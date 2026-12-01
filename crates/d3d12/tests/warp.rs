@@ -104,15 +104,15 @@ fn read_back(off: &Offscreen, drawn: u64) -> Vec<u32> {
         )]);
         list.Close().unwrap();
     }
-    let done = Event::new().unwrap();
+    let mut done = Event::new().unwrap();
     let timeline = gpu.queue().timeline();
-    timeline.wait(drawn, &done).unwrap();
+    timeline.wait(drawn, &mut done).unwrap();
     let read = gpu
         .queue()
         .submit(vec![list.cast().unwrap()])
         .unwrap()
         .value;
-    timeline.wait(read, &done).unwrap();
+    timeline.wait(read, &mut done).unwrap();
     let mut mapped = std::ptr::null_mut();
     let all = D3D12_RANGE {
         Begin: 0,
@@ -230,13 +230,13 @@ fn a_frame_without_pixels_leaves_only_the_bars() {
 fn a_fence_value_never_sent_is_refused_not_waited_for() {
     let gpu = require_gpu!(warp());
     let timeline = gpu.queue().timeline();
-    let event = Event::new().unwrap();
+    let mut event = Event::new().unwrap();
     let past = timeline.sent() + 1;
-    let e = timeline.wait(past, &event).unwrap_err();
+    let e = timeline.wait(past, &mut event).unwrap_err();
     assert!(e.contains("never come"), "{e}");
     // An empty submission still signals, and is waited for.
     let value = gpu.queue().submit(Vec::new()).unwrap().value;
-    timeline.wait(value, &event).unwrap();
+    timeline.wait(value, &mut event).unwrap();
     assert!(timeline.completed() >= value);
     assert!(gpu.health().check("the test").is_none());
 }

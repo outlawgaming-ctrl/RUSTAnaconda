@@ -440,7 +440,7 @@ impl Blitter {
             upload.ring.retire(queue.timeline().completed());
             match upload.ring.alloc(layout.bytes) {
                 Ok(offset) => return Ok(offset),
-                Err(Full::WaitFor(value)) => queue.timeline().wait(value, &self.event)?,
+                Err(Full::WaitFor(value)) => queue.timeline().wait(value, &mut self.event)?,
                 Err(Full::TooLarge) => {
                     // Room held by pieces of a submission never made (a
                     // frame whose recording failed): start a ring afresh.
@@ -456,7 +456,7 @@ impl Blitter {
     fn remake_upload(&mut self, queue: &Queue, size: u64) -> Result<(), String> {
         queue
             .timeline()
-            .wait(queue.timeline().sent(), &self.event)?;
+            .wait(queue.timeline().sent(), &mut self.event)?;
         // The old ring goes first: both are never held at once.
         self.upload = None;
         self.upload = Some(UploadBuffer::new(&self.device, size)?);
@@ -475,7 +475,7 @@ impl Blitter {
         }
         queue
             .timeline()
-            .wait(queue.timeline().sent(), &self.event)?;
+            .wait(queue.timeline().sent(), &mut self.event)?;
         let resource = committed(
             &self.device,
             D3D12_HEAP_TYPE_DEFAULT,

@@ -139,7 +139,7 @@ impl Queue {
     /// rare waits (a resize, a release): it makes an event of its own, so
     /// callers on several threads never share one.
     pub fn wait_idle(&self) -> Result<(), String> {
-        self.timeline.wait(self.timeline.sent(), &Event::new()?)
+        self.timeline.wait(self.timeline.sent(), &mut Event::new()?)
     }
 }
 

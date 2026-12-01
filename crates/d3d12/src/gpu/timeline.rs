@@ -8,17 +8,20 @@
 //! keep waiting until the value is reached, the device is removed, or the
 //! submitter failed, which they block on too (an event of its own), so a
 //! failure ends every wait at once.
+//!
+//! Every event the fence is asked to signal awaits one value at a time and
+//! stays open until that signal is taken ([`crate::fence_event`]): the
+//! fence may signal it after its value already reads reached, and a closed
+//! handle's value is the next one made in the process.
 
 use super::context::Health;
 use super::event::{wait_handles, wait_watched, Event, Waited};
+use crate::fence_event::{Woken, FENCE_REMOVED};
 use crate::watch::{Ring, UNFINISHED};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Fence, D3D12_FENCE_FLAG_NONE};
-
-/// The value a fence reads once its device is removed.
-const REMOVED_VALUE: u64 = u64::MAX;
 
 /// How long the watch thread blocks when nothing is in flight: until a
 /// submission or the stop, in effect forever.
@@ -58,7 +61,7 @@ impl Shared {
             let mut ring = lock(&self.ring);
             let slow = ring.finished(completed, now);
             let late = ring.late(now);
-            let suspect = completed == REMOVED_VALUE || !late.is_empty();
+            let suspect = completed == FENCE_REMOVED || !late.is_empty();
             let dump = if suspect { ring.dump(now) } else { Vec::new() };
             (slow, late, suspect, dump)
         };
@@ -161,8 +164,9 @@ impl Timeline {
     /// Blocks until the GPU reaches `value`, on `event` (the caller's own,
     /// so waiters on several threads never share one). An error when the
     /// value was never sent, the device was removed or the submitter
-    /// failed.
-    pub fn wait(&self, value: u64, event: &Event) -> Result<(), String> {
+    /// failed; `event` then may still await the value, and refuses another
+    /// until its signal is taken.
+    pub fn wait(&self, value: u64, event: &mut Event) -> Result<(), String> {
         let sent = self.sent();
         if value > sent {
             return Err(format!(
@@ -170,30 +174,34 @@ impl Timeline {
             ));
         }
         if self.completed() < value {
-            // SAFETY: the fence and the event are live; the event stays
-            // open until this function returns.
-            unsafe {
-                self.shared
-                    .fence
-                    .SetEventOnCompletion(value, event.handle())
-            }
-            .map_err(|e| format!("cannot wait on fence value {value}: {e}"))?;
+            event.signal_at(&self.shared.fence, value)?;
             const FAILED: usize = 1;
             let handles = [event.handle(), self.shared.failed_event.handle()];
-            // The watch thread logs the late submission; this waiter keeps
-            // waiting unless the GPU cannot come.
-            let woken = wait_watched(&handles, UNFINISHED, || {
-                match self.shared.health.check("a fence wait") {
-                    Some(r) => Err(r.to_string()),
-                    None => Ok(()),
+            loop {
+                // The watch thread logs the late submission; this waiter
+                // keeps waiting unless the GPU cannot come.
+                let woken = wait_watched(&handles, UNFINISHED, || {
+                    match self.shared.health.check("a fence wait") {
+                        Some(r) => Err(r.to_string()),
+                        None => Ok(()),
+                    }
+                })?;
+                if woken == FAILED {
+                    let why = lock(&self.shared.failed).clone();
+                    return Err(why.unwrap_or_else(|| "the submitter failed".into()));
                 }
-            })?;
-            if woken == FAILED {
-                let why = lock(&self.shared.failed).clone();
-                return Err(why.unwrap_or_else(|| "the submitter failed".into()));
+                // Only the fence reaching the value ends the wait: a stray
+                // signal must not let the caller free what the GPU reads.
+                if event.woken() == Woken::Reached {
+                    break;
+                }
+                eprintln!(
+                    "d3d12: a wait for fence value {value} was woken at {}: waiting on",
+                    self.completed()
+                );
             }
         }
-        if self.completed() == REMOVED_VALUE {
+        if self.completed() == FENCE_REMOVED {
             let why = self.shared.health.check("a fence wait");
             return Err(why.map_or("the fence reads removed".into(), |r| r.to_string()));
         }
@@ -215,7 +223,8 @@ impl Drop for Timeline {
 /// [`UNFINISHED`] as the timeout, or, with nothing in flight, on the next
 /// submission; looks at the fence after each wake.
 fn watch(s: &Shared) {
-    let Ok(reached) = Event::new() else {
+    // Dropped on return only once the fence's signal on it is taken.
+    let Ok(mut reached) = Event::new() else {
         eprintln!("d3d12: no GPU hang watch: cannot create its event");
         return;
     };
@@ -223,11 +232,13 @@ fn watch(s: &Shared) {
         let oldest = lock(&s.ring).oldest_unfinished();
         let waited = match oldest {
             Some(value) => {
-                // SAFETY: the fence and event are live while this thread
-                // runs.
-                if let Err(e) = unsafe { s.fence.SetEventOnCompletion(value, reached.handle()) } {
-                    eprintln!("d3d12: the GPU hang watch stops: {e}");
-                    return;
+                // Asked once per value: one asked for before, finished or
+                // not, is still to be taken first.
+                if reached.awaiting().is_none() {
+                    if let Err(e) = reached.signal_at(&s.fence, value) {
+                        eprintln!("d3d12: the GPU hang watch stops: {e}");
+                        return;
+                    }
                 }
                 wait_handles(&[reached.handle(), s.stop.handle()], UNFINISHED)
             }
@@ -236,7 +247,15 @@ fn watch(s: &Shared) {
         const STOP: usize = 1;
         match waited {
             Ok(Waited::Signalled(STOP)) => return,
-            Ok(_) => s.look(Instant::now()),
+            Ok(Waited::Signalled(_)) => {
+                // Either event: `submitted` takes no fence signal, and a
+                // stray wake of `reached` leaves its value awaited.
+                if oldest.is_some() {
+                    reached.woken();
+                }
+                s.look(Instant::now());
+            }
+            Ok(Waited::TimedOut) => s.look(Instant::now()),
             Err(e) => {
                 eprintln!("d3d12: the GPU hang watch stops: {e}");
                 return;
@@ -252,10 +271,10 @@ fn watch(s: &Shared) {
 #[cfg(test)]
 mod tests {
     use crate::gpu::context::{Adapter, AdapterKind, GpuContext};
-    use crate::gpu::event::Event;
+    use crate::gpu::event::{Event, Waited};
     use crate::watch::UNFINISHED;
     use anaconda_harness::require_gpu;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     fn warp() -> Result<GpuContext, String> {
         GpuContext::new(&Adapter::enumerate(AdapterKind::Warp, false)?)
@@ -270,11 +289,44 @@ mod tests {
         timeline.sending(never);
         timeline.fail("the test's submitter failed".into());
         let started = Instant::now();
-        let e = timeline.wait(never, &Event::new().unwrap()).unwrap_err();
+        let e = timeline
+            .wait(never, &mut Event::new().unwrap())
+            .unwrap_err();
         assert!(e.contains("the test's submitter failed"), "{e}");
         // Blocked on the failure's event, not woken by a timeout to see it.
         assert!(started.elapsed() < UNFINISHED, "{:?}", started.elapsed());
         // And it stays failed for every later wait.
-        assert!(timeline.wait(never, &Event::new().unwrap()).is_err());
+        assert!(timeline.wait(never, &mut Event::new().unwrap()).is_err());
+    }
+
+    #[test]
+    fn an_event_still_awaiting_a_value_is_not_asked_for_another() {
+        let gpu = require_gpu!(warp());
+        let timeline = gpu.queue().timeline();
+        let never = timeline.sent() + 1;
+        timeline.sending(never);
+        timeline.fail("the test's submitter failed".into());
+        let mut event = Event::new().unwrap();
+        assert!(timeline.wait(never, &mut event).is_err());
+        // The fence may still signal it at `never`: it keeps that value,
+        // and is dropped open, so no later handle gets that signal.
+        assert_eq!(event.awaiting(), Some(never));
+        let e = timeline.wait(never, &mut event).unwrap_err();
+        assert!(e.contains(&format!("awaiting fence value {never}")), "{e}");
+    }
+
+    #[test]
+    fn a_wait_takes_the_fences_signal_and_leaves_none_behind() {
+        let gpu = require_gpu!(warp());
+        let queue = gpu.queue();
+        let mut event = Event::new().unwrap();
+        for _ in 0..3 {
+            let value = queue.submit(Vec::new()).unwrap().value;
+            queue.timeline().wait(value, &mut event).unwrap();
+            assert!(queue.timeline().completed() >= value);
+            assert_eq!(event.awaiting(), None);
+        }
+        // No signal waits on the event for a later wait to take.
+        assert_eq!(event.wait(Duration::ZERO), Ok(Waited::TimedOut));
     }
 }
