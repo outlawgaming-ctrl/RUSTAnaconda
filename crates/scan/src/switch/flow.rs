@@ -34,15 +34,15 @@
 //! a function other than at its start.
 
 use super::{
-    image_rva, is_immediate, JumpTable, BYTE_ENTRY_SIZE, ENTRY_SCALE, ENTRY_SIZE, MAX_ENTRIES, WHAT,
+    byte_table_max, image_rva, is_immediate, writes, JumpTable, BYTE_ENTRY_SIZE, ENTRY_SCALE,
+    ENTRY_SIZE, MAX_ENTRIES,
 };
 use crate::code::CodeMap;
 use crate::walk::{BITNESS, DECODER_OPTIONS};
 use anaconda_loader::pdata::RuntimeFunction;
 use anaconda_loader::Executable;
 use iced_x86::{
-    Code, Decoder, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpAccess, OpKind,
-    Register,
+    Code, Decoder, FlowControl, Instruction, InstructionInfoFactory, Mnemonic, OpKind, Register,
 };
 use std::collections::hash_map::Entry as Slot;
 use std::collections::{HashMap, HashSet};
@@ -491,14 +491,8 @@ impl Flow<'_, '_, '_> {
             .then(|| gpr(instr.op0_register()))
             .flatten();
         for used in self.info.info(instr).used_registers() {
-            let writes = matches!(
-                used.access(),
-                OpAccess::Write
-                    | OpAccess::CondWrite
-                    | OpAccess::ReadWrite
-                    | OpAccess::ReadCondWrite
-            );
-            let Some(r) = gpr(used.register()).filter(|&r| writes && Some(r) != kept) else {
+            let written = writes(used.access());
+            let Some(r) = gpr(used.register()).filter(|&r| written && Some(r) != kept) else {
                 continue;
             };
             let value = if Some(r) == dst32 {
@@ -681,11 +675,7 @@ impl Flow<'_, '_, '_> {
             return None;
         }
         let va = anchor.wrapping_add(instr.memory_displacement64());
-        let bytes = self
-            .exe
-            .file_slice_at_rva(image_rva(self.exe, va)?, entries as usize, WHAT)
-            .ok()?;
-        Some(Value::Max(u64::from(*bytes.iter().max()?)))
+        byte_table_max(self.exe, va, entries).map(|max| Value::Max(u64::from(max)))
     }
 }
 
