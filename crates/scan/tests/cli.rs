@@ -11,6 +11,9 @@ const USAGE_ERROR: i32 = 2;
 const REFUSED: i32 = 1;
 /// `mov rax, gs:[0x58]`
 const MOV_RAX_GS_58: [u8; 9] = [0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00];
+/// `mov eax, gs:[0x1234]`: a TEB offset the plan cannot know, refused on
+/// any host.
+const MOV_EAX_GS_1234: [u8; 8] = [0x65, 0x8b, 0x04, 0x25, 0x34, 0x12, 0x00, 0x00];
 /// `ret`
 const RET: u8 = 0xc3;
 
@@ -109,13 +112,9 @@ fn plan_prints_the_patches_and_writes_the_json() {
 
 #[test]
 fn a_refused_plan_lists_every_refusal_and_exits_with_1() {
-    // .text + 0x20 is function 2 of with_pdata; the ret ends descent there,
-    // so the gs:[0x58] after it is found only by the sweep.
-    let mut code = vec![0xcc; 0x20];
+    let mut code = MOV_EAX_GS_1234.to_vec();
     code.push(RET);
-    code.extend_from_slice(&MOV_RAX_GS_58);
-    code.push(RET);
-    let file = TestPe::new().with_pdata().with_code(&code).build();
+    let file = TestPe::new().with_code(&code).build();
     let exe = test_file("scan-cli-refused.exe", &file);
     let out = Command::new(env!("CARGO_BIN_EXE_anaconda-scan"))
         .args(["plan", exe.to_str().unwrap()])
@@ -125,7 +124,7 @@ fn a_refused_plan_lists_every_refusal_and_exits_with_1() {
     assert_eq!(out.status.code(), Some(REFUSED));
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
-        text.contains("rva 0x00001021 mov      9 bytes Tls: found only by the sweep"),
+        text.contains("rva 0x00001000 mov      8 bytes Teb: TEB access the plan cannot know"),
         "{text}"
     );
     assert!(text.contains("PLAN REFUSED"), "{text}");

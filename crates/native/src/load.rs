@@ -123,7 +123,7 @@ impl Loaded {
     pub fn banner(&self) -> String {
         let c = &self.applied.counts;
         format!(
-            "[native] image at {:#x} ({}); {} patches (TLS {}, in place {}, island {}, trap {}); arena {:#x} bytes (trampolines {:#x}, island {:#x})\n",
+            "[native] image at {:#x} ({}); {} patches (TLS {}, in place {}, island {}, trap {}; sweep-only {}); arena {:#x} bytes (trampolines {:#x}, island {:#x})\n",
             self.base(),
             if self.moved { "moved" } else { "preferred base" },
             c.tls + c.in_place + c.island + c.trap,
@@ -131,6 +131,7 @@ impl Loaded {
             c.in_place,
             c.island,
             c.trap,
+            c.sweep_only,
             self.arena.trampolines + self.arena.island,
             self.arena.trampolines,
             self.arena.island,
@@ -180,7 +181,8 @@ impl Loaded {
 /// stub trampoline, applies `patching`'s plan, and sets each range's
 /// protection.
 ///
-/// Stubs log to `stubs` and count `Hatch::StubReturned` in `hatches`.
+/// Stubs log to `stubs` and count `Hatch::StubReturned` in `hatches`;
+/// each sweep-only patch applied counts `Hatch::SweepOnlyPatch` there.
 pub fn load(
     exe: &Executable,
     table: &HostTable,
@@ -223,7 +225,7 @@ pub fn load(
     exe.map_into(image, base)?;
     bind(image, trampolines, base + arena_at as u64, &plan, &sites)?;
     let island_base = base + (arena_at + arena.trampolines) as u64;
-    let applied = patch::apply(image, base, island, island_base, patching)?;
+    let applied = patch::apply(image, base, island, island_base, patching, &bridge.hatches)?;
 
     for (range, protection) in regions {
         space
@@ -465,7 +467,7 @@ mod tests {
         let loaded = load_unpatched(&exe).unwrap();
         let banner = loaded.banner();
         assert!(
-            banner.contains("(moved); 0 patches (TLS 0, in place 0, island 0, trap 0); arena 0x1000 bytes (trampolines 0x1000, island 0x0)"),
+            banner.contains("(moved); 0 patches (TLS 0, in place 0, island 0, trap 0; sweep-only 0); arena 0x1000 bytes (trampolines 0x1000, island 0x0)"),
             "{banner}"
         );
     }

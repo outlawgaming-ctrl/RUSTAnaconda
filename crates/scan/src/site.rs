@@ -125,6 +125,11 @@ pub struct TebSite {
     pub access: Access,
     /// How the site was reached.
     pub origin: Origin,
+    /// Whether a byte after the instruction's first was already inside an
+    /// instruction decoded before it: the bytes decode two ways, and at
+    /// most one of them is code. Descent decodes before the sweep, so a
+    /// sweep site with it set runs into code descent may have proved.
+    pub overlaps_decoded: bool,
 }
 
 /// An instruction that needs a cpuid feature outside the baseline

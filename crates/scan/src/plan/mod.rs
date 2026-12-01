@@ -33,14 +33,21 @@
 //!
 //! Elsewhere such a site becomes a trap.
 //!
-//! The planner refuses a site found only by the linear sweep (it may be
-//! data decoded as code, and a DVRT fix-up, which marks only calls and
-//! jumps, cannot confirm it), a site whose patch would touch a prolog
-//! (`SizeOfProlog`) or a version 2 epilog, and a site whose bytes hold a
-//! base relocation. Every refusal is listed with
-//! its reason, and a plan with any refusal is a loud error
+//! A site found only by the linear sweep may be data decoded as code, and
+//! a DVRT fix-up, which marks only calls and jumps, cannot confirm it. The
+//! planner refuses such a site, except a `gs:[0x58]` TLS rewrite: left
+//! alone, that read gets the wrong TLS block, and its rewrite changes only
+//! the displacement, keeping the length, so it is planned with
+//! [`Patch::sweep_only`] set and apply counts it as an escape hatch
+//! (coding rule 21). Such a read is still refused when its bytes run into
+//! an instruction decoded before it ([`Reason::OverlapsDecoded`]): the two
+//! decodings cannot both be code, and the rewrite could change the
+//! other's bytes. Every site, sweep-only or not, is refused when its
+//! patch would touch a prolog (`SizeOfProlog`) or a version 2 epilog, or
+//! its bytes hold a base relocation. Every refusal is listed with its
+//! reason, and a plan with any refusal is a loud error
 //! ([`PlanError::Refused`]): each refused site is one the run would get
-//! wrong, never one to drop silently (coding rule 21).
+//! wrong, never one to drop silently.
 //!
 //! The plan describes the player's own executable. It is stored as JSON in
 //! `$ANACONDA_WORK/<sha256>/` and never committed (DATA-RULES.md).
@@ -58,7 +65,8 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// The plan file's format version; a plan of another version is refused.
-pub const FORMAT: u32 = 1;
+/// Version 2 added [`Patch::sweep_only`].
+pub const FORMAT: u32 = 2;
 /// The plan's file name in `$ANACONDA_WORK/<sha256>/`.
 pub const FILE_NAME: &str = "patch-plan.json";
 /// Island routines start on this boundary.
@@ -208,6 +216,12 @@ pub struct Patch {
     pub replace: Vec<u8>,
     /// How apply uses `replace`.
     pub kind: PatchKind,
+    /// The site was found only by the linear sweep, so its bytes may be
+    /// data decoded as code and the patch could change data: an escape
+    /// hatch, counted at apply. Only a [`PatchKind::TlsSlot`] rewrite may
+    /// rest on the sweep alone. Required: a plan without it is not one
+    /// of this format ([`PatchPlan::from_json`] reads the format first).
+    pub sweep_only: bool,
 }
 
 impl Patch {
@@ -256,6 +270,12 @@ impl Patch {
         let len = self.expect.len();
         if len == 0 {
             return Err("no expected bytes".into());
+        }
+        if self.sweep_only && !matches!(self.kind, PatchKind::TlsSlot { .. }) {
+            return Err(format!(
+                "only a TLS rewrite may rest on the sweep alone; this patch is {:?}",
+                self.kind
+            ));
         }
         let same_length = || {
             if self.replace.len() == len {
@@ -345,6 +365,11 @@ pub enum SiteClass {
 pub enum Reason {
     /// Found only by the linear sweep: the bytes may be data.
     SweepOnly,
+    /// Found only by the linear sweep, and its bytes run into an
+    /// instruction decoded before it ([`crate::site::TebSite::overlaps_decoded`]):
+    /// they decode two ways, so this one may well not be code, and its
+    /// rewrite would change bytes of the other.
+    OverlapsDecoded,
     /// The patch would touch the prolog of the function starting at
     /// `function`, which the unwinder reads by offset.
     InProlog {
@@ -380,6 +405,9 @@ impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Reason::SweepOnly => write!(f, "found only by the sweep"),
+            Reason::OverlapsDecoded => {
+                write!(f, "found only by the sweep, inside another instruction")
+            }
             Reason::InProlog { function } => write!(f, "in the prolog of {function:#x}"),
             Reason::InEpilog { function } => write!(f, "in an epilog of {function:#x}"),
             Reason::Relocated => write!(f, "holds a base relocation"),
@@ -484,6 +512,25 @@ pub struct Counts {
     pub trap: usize,
     /// Bytes the island takes, before rounding to pages.
     pub island_bytes: usize,
+    /// TLS rewrites whose site only the sweep found
+    /// ([`Patch::sweep_only`]): each is a counted escape hatch.
+    pub sweep_only: usize,
+}
+
+/// The one field every plan format shares, read before the rest.
+#[derive(Deserialize)]
+struct Versioned {
+    format: u32,
+}
+
+/// Refuses a plan `format` other than [`FORMAT`].
+fn check_format(format: u32) -> Result<(), String> {
+    if format != FORMAT {
+        return Err(format!(
+            "patch plan format {format} is not {FORMAT}; make the plan again"
+        ));
+    }
+    Ok(())
 }
 
 impl PatchPlan {
@@ -492,8 +539,13 @@ impl PatchPlan {
         serde_json::to_string_pretty(self).expect("a patch plan always serializes")
     }
 
-    /// A plan read from JSON, checked ([`Self::validate`]).
+    /// A plan read from JSON, checked ([`Self::validate`]). The format is
+    /// read and checked first, so a plan of another format is refused for
+    /// that, not for the fields it lacks.
     pub fn from_json(text: &str) -> Result<PatchPlan, String> {
+        let versioned: Versioned =
+            serde_json::from_str(text).map_err(|e| format!("not a patch plan: {e}"))?;
+        check_format(versioned.format)?;
         let plan: PatchPlan =
             serde_json::from_str(text).map_err(|e| format!("not a patch plan: {e}"))?;
         plan.validate()?;
@@ -504,12 +556,7 @@ impl PatchPlan {
     /// writes, each patch's shape, RVA order with no overlap, and no
     /// refusal.
     pub fn validate(&self) -> Result<(), String> {
-        if self.format != FORMAT {
-            return Err(format!(
-                "patch plan format {} is not {FORMAT}; make the plan again",
-                self.format
-            ));
-        }
+        check_format(self.format)?;
         if self.tls_slot_rule != TlsSlotRule::TEB_INLINE {
             return Err(format!(
                 "patch plan TLS rule {:?} is not the TEB's inline slots",
@@ -622,6 +669,7 @@ impl PatchPlan {
                 PatchKind::Trap => c.trap += 1,
             }
             c.island_bytes += p.island_bytes();
+            c.sweep_only += usize::from(p.sweep_only);
         }
         c
     }
@@ -693,6 +741,7 @@ mod tests {
                 disp_offset: 5,
                 disp_size: 4,
             },
+            sweep_only: false,
         }
     }
 
@@ -743,12 +792,14 @@ mod tests {
             expect: vec![0xf2, 0x0f, 0x78, 0xc1, 0x10, 0x20],
             replace: vec![0x9c, 0x9d],
             kind: PatchKind::Island { site_len: 6 },
+            sweep_only: false,
         };
         let trap = Patch {
             rva: 0x3000,
             expect: vec![0x0f, 0x01, 0xfc],
             replace: vec![INT3, 0x01, 0xfc],
             kind: PatchKind::Trap,
+            sweep_only: false,
         };
         let mut plan = plan_with(vec![tls_patch(), island, trap]);
         plan.refusals.push(Refusal {
@@ -855,6 +906,7 @@ mod tests {
             expect: covered.clone(),
             replace: replace.to_vec(),
             kind: PatchKind::Island { site_len },
+            sweep_only: false,
         };
         let routine_and_copy = [&[0x90][..], &covered[3..]].concat();
         assert_eq!(
@@ -888,6 +940,68 @@ mod tests {
     }
 
     #[test]
+    fn a_sweep_only_patch_round_trips_and_counts() {
+        let swept = Patch {
+            sweep_only: true,
+            ..tls_patch()
+        };
+        let plan = plan_with(vec![swept]);
+        let text = plan.to_json();
+        assert!(text.contains("\"sweep_only\": true"), "{text}");
+        assert_eq!(PatchPlan::from_json(&text).unwrap(), plan);
+        assert_eq!(plan.counts().sweep_only, 1);
+        assert_eq!(plan_with(vec![tls_patch()]).counts().sweep_only, 0);
+    }
+
+    #[test]
+    fn a_plan_of_the_format_before_sweep_only_is_refused_for_its_format() {
+        // A format 1 plan has no sweep_only field.
+        const OLD_FORMAT: u32 = 1;
+        let mut value: serde_json::Value =
+            serde_json::from_str(&plan_with(vec![tls_patch()]).to_json()).unwrap();
+        value["format"] = OLD_FORMAT.into();
+        for patch in value["patches"].as_array_mut().unwrap() {
+            patch.as_object_mut().unwrap().remove("sweep_only");
+        }
+        let e = PatchPlan::from_json(&value.to_string()).unwrap_err();
+        assert!(e.contains("format 1 is not 2"), "{e}");
+    }
+
+    #[test]
+    fn a_plan_of_this_format_without_sweep_only_is_not_a_plan() {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&plan_with(vec![tls_patch()]).to_json()).unwrap();
+        for patch in value["patches"].as_array_mut().unwrap() {
+            patch.as_object_mut().unwrap().remove("sweep_only");
+        }
+        let e = PatchPlan::from_json(&value.to_string()).unwrap_err();
+        assert!(e.contains("missing field `sweep_only`"), "{e}");
+    }
+
+    #[test]
+    fn only_a_tls_rewrite_may_be_sweep_only() {
+        let in_place = Patch {
+            replace: vec![0x90; 9],
+            kind: PatchKind::InPlace,
+            sweep_only: true,
+            ..tls_patch()
+        };
+        let e = PatchPlan::from_json(&plan_with(vec![in_place]).to_json()).unwrap_err();
+        assert!(
+            e.contains("only a TLS rewrite may rest on the sweep alone; this patch is InPlace"),
+            "{e}"
+        );
+        let trap = Patch {
+            replace: [&[INT3][..], &tls_patch().expect[1..]].concat(),
+            kind: PatchKind::Trap,
+            sweep_only: true,
+            ..tls_patch()
+        };
+        let e = PatchPlan::from_json(&plan_with(vec![trap]).to_json()).unwrap_err();
+        assert!(e.contains("this patch is Trap"), "{e}");
+    }
+
+    #[test]
     fn a_plan_is_checked_against_the_file_and_the_host() {
         let plan = plan_with(vec![tls_patch()]);
         let sha = "00".repeat(32);
@@ -906,6 +1020,7 @@ mod tests {
             expect: vec![0x90; 6],
             replace: vec![0x90; len],
             kind: PatchKind::Island { site_len: 6 },
+            sweep_only: false,
         };
         let plan = plan_with(vec![tls_patch(), routine(0x2000, 11), routine(0x3000, 12)]);
         // 11 + 5 = 16; 12 + 5 = 17, rounded to 32.

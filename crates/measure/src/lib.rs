@@ -94,13 +94,20 @@ pub enum Hatch {
     /// Tearing presents were asked for (`ANACONDA_D3D12_SYNC=tearing`) but
     /// the display cannot tear, so presents wait for the vertical blank.
     TearingUnsupported,
+    /// A patch-plan site found only by the linear sweep, never by
+    /// recursive descent, patched at load: the bytes may be data decoded
+    /// as code, so the rewrite could change data. Counted once per such
+    /// patch applied. Removed when descent proves each site is code, for
+    /// example by bounding the jump table in front of it through its
+    /// caller.
+    SweepOnlyPatch,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 12] = [
+    pub const ALL: [Hatch; 13] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -113,6 +120,7 @@ impl Hatch {
         Hatch::PresentFallback,
         Hatch::VblankFromClock,
         Hatch::TearingUnsupported,
+        Hatch::SweepOnlyPatch,
     ];
 
     /// The hatch's position in [`Self::ALL`].

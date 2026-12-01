@@ -189,7 +189,16 @@ impl<'e, 'a> Planner<'e, 'a> {
         let (class, reason) = match teb_plan(site) {
             TebPlan::Native => return Ok(()),
             TebPlan::Refuse(class, reason) => (class, reason),
-            TebPlan::Rewrite => match self.problem(site.rva, site.len, site.origin)? {
+            // A sweep-only TLS read whose bytes run into another decoded
+            // instruction cannot both be code with it; rewriting it could
+            // change that instruction's bytes.
+            TebPlan::Rewrite if site.origin != Origin::Descent && site.overlaps_decoded => {
+                (SiteClass::Tls, Reason::OverlapsDecoded)
+            }
+            // Otherwise a sweep-only TLS read is still rewritten, as a
+            // counted hatch ([`Patch::sweep_only`]): left alone it reads
+            // the wrong TLS block, and the rewrite keeps its length.
+            TebPlan::Rewrite => match self.layout_problem(site.rva, site.len)? {
                 Some(reason) => (SiteClass::Tls, reason),
                 None => return self.rewrite_tls(site),
             },
@@ -234,6 +243,7 @@ impl<'e, 'a> Planner<'e, 'a> {
                 disp_offset,
                 disp_size,
             },
+            sweep_only: site.origin != Origin::Descent,
         });
         Ok(())
     }
@@ -267,6 +277,7 @@ impl<'e, 'a> Planner<'e, 'a> {
                 expect,
                 replace,
                 kind: PatchKind::InPlace,
+                sweep_only: false,
             },
             Replacement::Routine(routine) => match self.island(rva, len, origin, target_free)? {
                 Some(covered) => {
@@ -277,6 +288,7 @@ impl<'e, 'a> Planner<'e, 'a> {
                         expect: covered,
                         replace,
                         kind: PatchKind::Island { site_len: len },
+                        sweep_only: false,
                     }
                 }
                 None => {
@@ -287,6 +299,7 @@ impl<'e, 'a> Planner<'e, 'a> {
                         expect,
                         replace,
                         kind: PatchKind::Trap,
+                        sweep_only: false,
                     }
                 }
             },
@@ -402,7 +415,8 @@ impl<'e, 'a> Planner<'e, 'a> {
     }
 
     /// Why a patch of `span` bytes at `rva`, over a site reached by
-    /// `origin`, would be wrong, if it would.
+    /// `origin`, would be wrong, if it would: [`Reason::SweepOnly`] unless
+    /// descent reached it, else [`Self::layout_problem`].
     ///
     /// Only descent shows bytes are code. A DVRT fix-up does not confirm a
     /// sweep site: fix-ups mark only calls and jumps, so one inside a TEB
@@ -411,6 +425,13 @@ impl<'e, 'a> Planner<'e, 'a> {
         if origin != Origin::Descent {
             return Ok(Some(Reason::SweepOnly));
         }
+        self.layout_problem(rva, span)
+    }
+
+    /// Why a patch of `span` bytes at `rva` would be wrong wherever the
+    /// site came from, if it would: it holds a base relocation, or touches
+    /// a prolog or a version 2 epilog.
+    fn layout_problem(&self, rva: u32, span: u8) -> Result<Option<Reason>, LoadError> {
         let end = u64::from(rva) + u64::from(span);
         let first = self
             .relocations
@@ -542,6 +563,7 @@ mod tests {
             form: TebForm::Absolute,
             access: Access::Read,
             origin: Origin::Descent,
+            overlaps_decoded: false,
         }
     }
 

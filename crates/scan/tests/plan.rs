@@ -53,6 +53,9 @@ const ADD_RAX_40: &[u8] = &[0x48, 0x83, 0xc0, 0x40];
 const NOP_DWORD_RAX: &[u8] = &[0x0f, 0x1f, 0x00];
 /// `jmp rcx` with REX.W: a tail call by the x64 unwind convention.
 const REX_W_JMP_RCX: &[u8] = &[0x48, 0xff, 0xe1];
+/// `pop rax; add [rax], al; add [rax], al`: how descent decodes the
+/// displacement of a `gs:[0x58]` read and one zero byte after it.
+const POP_RAX_ADD_ADD: &[u8] = &[0x58, 0x00, 0x00, 0x00, 0x00];
 /// The relocation type that is padding (IMAGE_REL_BASED_ABSOLUTE).
 const RELOC_PADDING: u16 = 0;
 
@@ -158,8 +161,17 @@ fn teb_accesses_the_rewrite_cannot_know_are_refused() {
     );
 }
 
+/// The sites of `plan`'s patches that rest on the sweep alone.
+fn sweep_only(plan: &PatchPlan) -> Vec<u32> {
+    plan.patches
+        .iter()
+        .filter(|p| p.sweep_only)
+        .map(|p| p.rva)
+        .collect()
+}
+
 #[test]
-fn a_site_only_the_sweep_found_is_refused() {
+fn a_tls_site_only_the_sweep_found_is_planned_as_sweep_only() {
     // Function 2 (.text + 0x20) has no prolog of its own; descent from its
     // start stops at the ret, the sweep goes on.
     let swept = Asm::new()
@@ -167,12 +179,92 @@ fn a_site_only_the_sweep_found_is_refused() {
         .raw(RET)
         .raw(MOV_RAX_GS_58)
         .raw(RET);
-    assert_eq!(
-        refusals(&with_pdata(&swept)),
-        [(text(0x21), SiteClass::Tls, Reason::SweepOnly)]
-    );
+    let plan = plan_of(&with_pdata(&swept));
+    assert_eq!(plan.tls_sites(), [text(0x21)]);
+    assert_eq!(sweep_only(&plan), [text(0x21)]);
+    assert_eq!(plan.counts().sweep_only, 1);
     let reached = Asm::new().pad_to(text(0x20)).raw(MOV_RAX_GS_58).raw(RET);
-    assert_eq!(plan_of(&with_pdata(&reached)).tls_sites(), [text(0x20)]);
+    let plan = plan_of(&with_pdata(&reached));
+    assert_eq!(plan.tls_sites(), [text(0x20)]);
+    assert!(sweep_only(&plan).is_empty());
+}
+
+#[test]
+fn a_sweep_only_tls_site_in_a_prolog_is_refused_for_the_prolog() {
+    // Function 0's prolog is 5 bytes; the ret ends descent at once.
+    let inside = Asm::new().raw(RET).raw(MOV_RAX_GS_58).raw(RET);
+    assert_eq!(
+        refusals(&with_pdata(&inside)),
+        [(
+            text(1),
+            SiteClass::Tls,
+            Reason::InProlog { function: text(0) }
+        )]
+    );
+    let after = Asm::new()
+        .raw(RET)
+        .repeat(NOP, 4)
+        .raw(MOV_RAX_GS_58)
+        .raw(RET);
+    assert_eq!(sweep_only(&plan_of(&with_pdata(&after))), [text(5)]);
+}
+
+#[test]
+fn a_sweep_only_tls_site_holding_a_relocation_is_refused_for_it() {
+    // Past function 0's prolog and its ret, over .text + 8 .. 16.
+    let code = Asm::new()
+        .raw(PUSH_RBX)
+        .raw(SUB_RSP_28)
+        .raw(RET)
+        .raw(MOV_RAX_GS_58)
+        .raw(RET);
+    let mut f = TestPe::new()
+        .with_pdata()
+        .reloc_type(RELOC_PADDING)
+        .with_code(code.bytes())
+        .build();
+    let unrelocated = f.clone();
+    put32(&mut f, testpe::RELOC_FILE, TestPe::TEXT_RVA);
+    assert_eq!(refusals(&f), [(text(6), SiteClass::Tls, Reason::Relocated)]);
+    assert_eq!(sweep_only(&plan_of(&unrelocated)), [text(6)]);
+}
+
+#[test]
+fn a_sweep_only_tls_site_running_into_a_decoded_instruction_is_refused() {
+    // Function 2 (.text + 0x20) jumps over the site's first 5 bytes, so
+    // descent decodes its displacement `58 00 00 00` as `pop rax` and
+    // `add [rax], al` twice; the sweep then decodes the site over them.
+    const SITE: u32 = 0x22;
+    let (head, displacement) = MOV_RAX_GS_58.split_at(5);
+    assert!(POP_RAX_ADD_ADD.starts_with(displacement));
+    let into_site = Asm::new()
+        .pad_to(text(0x20))
+        .raw(&[JMP_REL8, head.len() as u8])
+        .raw(head)
+        .raw(POP_RAX_ADD_ADD)
+        .raw(RET);
+    match plan_with(&with_pdata(&into_site), &[]) {
+        Err(PlanError::Refused(p)) => {
+            let refused: Vec<_> = p
+                .refusals
+                .iter()
+                .map(|r| (r.rva, r.class, r.reason))
+                .collect();
+            assert_eq!(
+                refused,
+                [(text(SITE), SiteClass::Tls, Reason::OverlapsDecoded)]
+            );
+            assert!(sweep_only(&p).is_empty());
+        }
+        other => panic!("expected the overlapping site refused, got {other:?}"),
+    }
+    // Jumping past the whole site leaves its bytes to the sweep alone.
+    let past_site = Asm::new()
+        .pad_to(text(0x20))
+        .raw(&[JMP_REL8, MOV_RAX_GS_58.len() as u8])
+        .raw(MOV_RAX_GS_58)
+        .raw(RET);
+    assert_eq!(sweep_only(&plan_of(&with_pdata(&past_site))), [text(SITE)]);
 }
 
 #[test]
@@ -260,6 +352,33 @@ fn a_site_in_a_version_2_epilog_is_refused() {
     assert_eq!(
         plan_of(&with_epilogs(&code, &before)).tls_sites(),
         [text(7)]
+    );
+}
+
+#[test]
+fn a_sweep_only_tls_site_in_a_version_2_epilog_is_refused_for_it() {
+    // The ret ends descent at once; the site is function 0's bytes 5..0x0e,
+    // past its 5-byte prolog.
+    let code = Asm::new()
+        .raw(RET)
+        .repeat(NOP, 4)
+        .raw(MOV_RAX_GS_58)
+        .raw(RET);
+    // A 2-byte epilog 0x0b bytes before the end overlaps the site's start.
+    let over = [epilog(2, 0), epilog(0x0b, 0)];
+    assert_eq!(
+        refusals(&with_epilogs(&code, &over)),
+        [(
+            text(5),
+            SiteClass::Tls,
+            Reason::InEpilog { function: text(0) }
+        )]
+    );
+    // One 0x0d bytes before the end ends at the site's start.
+    let before = [epilog(2, 0), epilog(0x0d, 0)];
+    assert_eq!(
+        sweep_only(&plan_of(&with_epilogs(&code, &before))),
+        [text(5)]
     );
 }
 
@@ -550,24 +669,28 @@ fn a_host_that_has_the_feature_runs_the_site_natively() {
 }
 
 #[test]
-fn the_summary_lists_patches_and_every_refusal() {
+fn the_summary_lists_patches_sweep_only_patches_and_every_refusal() {
+    // Past the ret, the gs:[0x58] and the insertq are found by the sweep
+    // alone, within function 2 (.text + 0x20 .. 0x30).
     let code = Asm::new()
         .pad_to(text(0x20))
-        .raw(MOV_RAX_GS_58)
         .raw(RET)
         .raw(MOV_RAX_GS_58)
+        .raw(INSERTQ)
         .raw(RET);
     let Err(PlanError::Refused(p)) = plan_with(&with_pdata(&code), &[]) else {
-        panic!("the swept site must be refused");
+        panic!("the swept insertq must be refused");
     };
     let rule = p.tls_slot_rule;
     let text = plan::render(&p, Some(rule.slot(2).unwrap()));
     for want in [
         "patches: 1 (TLS slot rewrites 1, in place 0, island jumps 0, traps 0)",
         "slot 2 is gs:[0x1490]",
+        "sweep-only patches (counted as hatches at apply): 1",
+        "rva 0x00001021 mov      9 bytes tls",
         "refusals: 1",
         "sweep only               1",
-        "rva 0x0000102a mov      9 bytes Tls: found only by the sweep",
+        "rva 0x0000102a insertq  6 bytes Isa: found only by the sweep",
         "PLAN REFUSED",
     ] {
         assert!(text.contains(want), "{want:?} missing from:\n{text}");

@@ -11,6 +11,10 @@
 //! anything written: a mismatch names the RVA and both byte strings, and
 //! leaves the image as it was.
 //!
+//! A patch whose site only the sweep found ([`Patch::sweep_only`]) may
+//! change data decoded as code; each one applied is counted as
+//! [`Hatch::SweepOnlyPatch`].
+//!
 //! Island routines go in the patch island, which follows the stub
 //! trampolines in the arena right after the image, so every `jmp rel32`
 //! reaches (both are well inside ±2 GiB).
@@ -23,6 +27,7 @@
 //! [`PatchPlan::island_layout`], before frame-based dispatch walks on.
 
 use anaconda_loader::Executable;
+use anaconda_measure::{Hatch, HatchTally};
 use anaconda_scan::encode::{jmp_rel32, JMP_REL32_SIZE};
 use anaconda_scan::isa::HostIsa;
 use anaconda_scan::plan::{exe_sha256, hex, Counts, Patch, PatchKind, PatchPlan, TlsSlot, INT3};
@@ -117,7 +122,7 @@ impl std::error::Error for PatchError {}
 /// reporters check.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Applied {
-    /// Patches by kind.
+    /// Patches by kind, and how many rest on the sweep alone.
     pub counts: Counts,
     /// RVAs of the rewritten TLS sites, sorted.
     pub tls_sites: Vec<u32>,
@@ -153,13 +158,15 @@ fn in_code(exe: &Executable, p: &Patch) -> bool {
 /// Applies `patching` (already [`check`]ed) to `image`, mapped at
 /// `image_base`, laying its routines out in `island` at `island_base`.
 /// Works out every write first, so a mismatched `expect` or a routine out
-/// of reach leaves both untouched.
+/// of reach leaves both untouched. Once written, each sweep-only patch is
+/// counted once as [`Hatch::SweepOnlyPatch`] in `hatches`.
 pub fn apply(
     image: &mut [u8],
     image_base: u64,
     island: &mut [u8],
     island_base: u64,
     patching: &Patching,
+    hatches: &HatchTally,
 ) -> Result<Applied, PatchError> {
     let plan = patching.plan;
     let (offsets, island_used) = plan.island_layout();
@@ -216,6 +223,9 @@ pub fn apply(
     }
     for (at, bytes) in island_writes {
         island[at..at + bytes.len()].copy_from_slice(&bytes);
+    }
+    for _ in plan.patches.iter().filter(|p| p.sweep_only) {
+        hatches.add(Hatch::SweepOnlyPatch);
     }
     Ok(Applied {
         counts: plan.counts(),
@@ -276,6 +286,7 @@ mod tests {
                     disp_offset: 5,
                     disp_size: 4,
                 },
+                sweep_only: false,
             },
             Patch {
                 rva: ISLAND_RVA,
@@ -283,6 +294,7 @@ mod tests {
                 // A stand-in routine (`nop`) and the moved `mov eax, 1`.
                 replace: [&[0x90][..], &CLZERO_MOV[3..]].concat(),
                 kind: PatchKind::Island { site_len: 3 },
+                sweep_only: false,
             },
         ]
     }
@@ -300,7 +312,15 @@ mod tests {
         let mut image = image();
         let mut island = vec![0u8; PAGE_SIZE];
         let island_base = BASE + 0x1000;
-        let applied = apply(&mut image, BASE, &mut island, island_base, &patching).unwrap();
+        let applied = apply(
+            &mut image,
+            BASE,
+            &mut island,
+            island_base,
+            &patching,
+            &HatchTally::new(),
+        )
+        .unwrap();
         assert_eq!(applied.tls_sites, [TLS_RVA]);
         assert_eq!((applied.counts.tls, applied.counts.island), (1, 1));
         // gs:[0x1490]: the same length.
@@ -320,6 +340,64 @@ mod tests {
     }
 
     #[test]
+    fn each_sweep_only_patch_applied_is_counted_once() {
+        let host = HostIsa::default();
+        let tally_of = |sweep_only: bool| {
+            let mut patches = patches();
+            patches[0].sweep_only = sweep_only;
+            let p = plan(patches);
+            let patching = Patching {
+                plan: &p,
+                tls_slot: TlsSlotRule::TEB_INLINE.slot(0).ok(),
+                host: &host,
+            };
+            let hatches = HatchTally::new();
+            let mut island = vec![0u8; PAGE_SIZE];
+            let applied = apply(
+                &mut image(),
+                BASE,
+                &mut island,
+                BASE + 0x1000,
+                &patching,
+                &hatches,
+            )
+            .unwrap();
+            assert_eq!(applied.counts.sweep_only, usize::from(sweep_only));
+            hatches.get(Hatch::SweepOnlyPatch)
+        };
+        assert_eq!(tally_of(true), 1);
+        assert_eq!(tally_of(false), 0);
+    }
+
+    #[test]
+    fn a_sweep_only_patch_not_applied_is_not_counted() {
+        let mut patches = patches();
+        patches[0].sweep_only = true;
+        let p = plan(patches);
+        let host = HostIsa::default();
+        let patching = Patching {
+            plan: &p,
+            tls_slot: TlsSlotRule::TEB_INLINE.slot(0).ok(),
+            host: &host,
+        };
+        let mut image = image();
+        // The island patch after it does not match, so nothing is written.
+        image[ISLAND_RVA as usize] = 0x90;
+        let hatches = HatchTally::new();
+        let mut island = vec![0u8; PAGE_SIZE];
+        apply(
+            &mut image,
+            BASE,
+            &mut island,
+            BASE + 0x1000,
+            &patching,
+            &hatches,
+        )
+        .unwrap_err();
+        assert_eq!(hatches.get(Hatch::SweepOnlyPatch), 0);
+    }
+
+    #[test]
     fn a_mismatched_expect_names_both_and_writes_nothing() {
         let p = plan(patches());
         let host = HostIsa::default();
@@ -332,7 +410,15 @@ mod tests {
         image[ISLAND_RVA as usize] = 0x90;
         let before = image.clone();
         let mut island = vec![0u8; PAGE_SIZE];
-        let e = apply(&mut image, BASE, &mut island, BASE + 0x1000, &patching).unwrap_err();
+        let e = apply(
+            &mut image,
+            BASE,
+            &mut island,
+            BASE + 0x1000,
+            &patching,
+            &HatchTally::new(),
+        )
+        .unwrap_err();
         assert_eq!(
             e,
             PatchError::Expect {
@@ -361,7 +447,15 @@ mod tests {
             tls_slot: TlsSlotRule::TEB_INLINE.slot(0).ok(),
             host: &host,
         };
-        let e = apply(&mut image(), BASE, &mut island, BASE + 0x1000, &patching).unwrap_err();
+        let e = apply(
+            &mut image(),
+            BASE,
+            &mut island,
+            BASE + 0x1000,
+            &patching,
+            &HatchTally::new(),
+        )
+        .unwrap_err();
         assert_eq!(e, PatchError::OutsideImage { rva: 0xfc });
 
         let p = plan(patches());
@@ -370,7 +464,15 @@ mod tests {
             tls_slot: None,
             host: &host,
         };
-        let e = apply(&mut image(), BASE, &mut island, BASE + 0x1000, &patching).unwrap_err();
+        let e = apply(
+            &mut image(),
+            BASE,
+            &mut island,
+            BASE + 0x1000,
+            &patching,
+            &HatchTally::new(),
+        )
+        .unwrap_err();
         assert_eq!(e, PatchError::NoTlsSlot { sites: 1 });
     }
 
@@ -397,7 +499,15 @@ mod tests {
         for island_base in [above, below] {
             let before = image();
             let mut patched = image();
-            let e = apply(&mut patched, BASE, &mut island, island_base, &patching).unwrap_err();
+            let e = apply(
+                &mut patched,
+                BASE,
+                &mut island,
+                island_base,
+                &patching,
+                &HatchTally::new(),
+            )
+            .unwrap_err();
             assert_eq!(e, PatchError::OutOfReach { rva: ISLAND_RVA });
             assert_eq!(patched, before);
         }
@@ -413,7 +523,15 @@ mod tests {
             host: &host,
         };
         let mut island = vec![0u8; 1];
-        let e = apply(&mut image(), BASE, &mut island, BASE + 0x1000, &patching).unwrap_err();
+        let e = apply(
+            &mut image(),
+            BASE,
+            &mut island,
+            BASE + 0x1000,
+            &patching,
+            &HatchTally::new(),
+        )
+        .unwrap_err();
         assert!(
             e.to_string()
                 .contains("the island needs 0x10 bytes, more than its 0x1"),
@@ -478,6 +596,7 @@ mod tests {
             expect: vec![0x90; 4],
             replace: vec![0xcc; 4],
             kind: PatchKind::InPlace,
+            sweep_only: false,
         };
         let check_at = |rva: u32| {
             let mut p = plan(vec![in_place(rva)]);

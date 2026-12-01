@@ -1,5 +1,6 @@
 //! The text `anaconda-scan plan` prints: patch counts by kind and
-//! instruction, the island's size, the TLS rule, and every refusal. It
+//! instruction, the island's size, the TLS rule, every patch that rests
+//! on the sweep alone, and every refusal. It
 //! describes the player's own executable; keep it in the local work
 //! folder, never in git.
 
@@ -61,22 +62,53 @@ pub fn render(plan: &PatchPlan, slot: Option<TlsSlot>) -> String {
             plan.native_features.join(" ")
         }
     );
+    write_sweep_only(&mut out, plan);
     write_refusals(&mut out, plan);
     out
+}
+
+/// Each patch whose site only the sweep found: a counted escape hatch,
+/// listed so each one can be checked by hand.
+fn write_sweep_only(out: &mut String, plan: &PatchPlan) {
+    let sweep_only: Vec<_> = plan.patches.iter().filter(|p| p.sweep_only).collect();
+    let _ = writeln!(
+        out,
+        "sweep-only patches (counted as hatches at apply): {}",
+        sweep_only.len()
+    );
+    for p in sweep_only {
+        let _ = writeln!(
+            out,
+            "  rva {:#010x} {:<8} {} bytes {}",
+            p.rva,
+            crate::census::mnemonic(decode(&p.expect).code()),
+            p.expect.len(),
+            kind_name(p.kind)
+        );
+    }
+}
+
+/// The first instruction of `bytes`.
+fn decode(bytes: &[u8]) -> iced_x86::Instruction {
+    Decoder::new(BITNESS, bytes, DECODER_OPTIONS).decode()
+}
+
+/// The short name of a patch kind, as the summary prints it.
+fn kind_name(kind: PatchKind) -> &'static str {
+    match kind {
+        PatchKind::TlsSlot { .. } => "tls",
+        PatchKind::InPlace => "in-place",
+        PatchKind::Island { .. } => "island",
+        PatchKind::Trap => "trap",
+    }
 }
 
 /// Patches by kind and instruction mnemonic.
 fn by_instruction(plan: &PatchPlan) -> BTreeMap<(&'static str, String), usize> {
     let mut out = BTreeMap::new();
     for p in &plan.patches {
-        let kind = match p.kind {
-            PatchKind::TlsSlot { .. } => "tls",
-            PatchKind::InPlace => "in-place",
-            PatchKind::Island { .. } => "island",
-            PatchKind::Trap => "trap",
-        };
-        let instr = Decoder::new(BITNESS, &p.expect, DECODER_OPTIONS).decode();
-        *out.entry((kind, crate::census::mnemonic(instr.code())))
+        let instr = decode(&p.expect);
+        *out.entry((kind_name(p.kind), crate::census::mnemonic(instr.code())))
             .or_default() += 1;
     }
     out
@@ -111,6 +143,7 @@ fn write_refusals(out: &mut String, plan: &PatchPlan) {
 fn reason_kind(reason: &Reason) -> &'static str {
     match reason {
         Reason::SweepOnly => "sweep only",
+        Reason::OverlapsDecoded => "overlaps a decoded instruction",
         Reason::InProlog { .. } => "in a prolog",
         Reason::InEpilog { .. } => "in an epilog",
         Reason::Relocated => "holds a relocation",

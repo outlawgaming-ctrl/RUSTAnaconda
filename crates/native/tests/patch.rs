@@ -233,7 +233,7 @@ fn a_moved_image_gets_its_relocations_and_runs_its_patches() {
     assert!(line.iter().all(|&b| b == 0), "{line:02x?}");
     let banner = loaded.banner();
     assert!(
-        banner.contains("(moved); 3 patches (TLS 0, in place 1, island 2, trap 0); arena 0x1000 bytes (trampolines 0x0, island 0x1000)"),
+        banner.contains("(moved); 3 patches (TLS 0, in place 1, island 2, trap 0; sweep-only 0); arena 0x1000 bytes (trampolines 0x0, island 0x1000)"),
         "{banner}"
     );
 }

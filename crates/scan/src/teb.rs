@@ -167,6 +167,8 @@ impl TebFinder {
             form,
             access,
             origin,
+            // Known to the walk, which sets it (crate::walk).
+            overlaps_decoded: false,
         })
     }
 
@@ -199,6 +201,8 @@ impl TebFinder {
             form,
             access,
             origin,
+            // Known to the walk, which sets it (crate::walk).
+            overlaps_decoded: false,
         })
     }
 

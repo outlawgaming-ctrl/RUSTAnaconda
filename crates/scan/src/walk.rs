@@ -13,7 +13,7 @@ use crate::code::{CodeMap, INT3};
 use crate::iat::{self, ImportSlots};
 use crate::site::{
     ends_fallthrough, BranchKind, BranchSite, ByOrigin, Failure, IsaSite, Origin, Sites,
-    SpecialKind, SpecialSite,
+    SpecialKind, SpecialSite, TebSite,
 };
 use crate::switch::flow::{self, Analysis, Arrivals, Resolution};
 use crate::switch::{IndexBound, JumpTable, SwitchTracker};
@@ -371,7 +371,7 @@ impl<'w> Walker<'w, '_> {
                 return Stop::Failed(off);
             }
             let len = instr.len();
-            self.mark(code, section, off, len, origin);
+            let overlaps_decoded = self.mark(code, section, off, len, origin);
             let int3_padding = instr.code() == Code::Int3
                 && (prev_flow.is_some_and(ends_fallthrough)
                     || data.get(off + 1) == Some(&INT3)
@@ -381,14 +381,8 @@ impl<'w> Walker<'w, '_> {
                 switch = SwitchTracker::default();
             }
             let table = switch.step(self.exe, &mut self.info, &instr);
-            self.inspect(
-                &instr,
-                rva,
-                origin,
-                int3_padding,
-                table.is_some(),
-                &mut track,
-            );
+            self.teb_site(&instr, rva, origin, overlaps_decoded, &mut track);
+            self.inspect(&instr, rva, origin, int3_padding, table.is_some());
             if self.full {
                 return Stop::Done(off + len);
             }
@@ -427,20 +421,33 @@ impl<'w> Walker<'w, '_> {
     }
 
     /// Marks `len` bytes at `off` as decoded, `off` as an instruction start.
-    fn mark(&mut self, code: &mut CodeMap, section: usize, off: usize, len: usize, origin: Origin) {
+    /// Returns whether a byte after `off` was already inside an instruction
+    /// decoded before ([`TebSite::overlaps_decoded`]).
+    fn mark(
+        &mut self,
+        code: &mut CodeMap,
+        section: usize,
+        off: usize,
+        len: usize,
+        origin: Origin,
+    ) -> bool {
         let s = &mut code.sections[section];
         s.starts.set(off);
         let mut overlaps = false;
+        let mut overlaps_decoded = false;
         for i in off..off + len {
-            if s.covered.set(i) {
+            let newly = s.covered.set(i);
+            if newly {
                 *self.stats.covered.get_mut(origin) += 1;
             }
             overlaps |= i > off && s.starts.get(i);
+            overlaps_decoded |= i > off && !newly;
         }
         if overlaps {
             self.stats.overlapping_instructions += 1;
         }
         *self.stats.instructions.get_mut(origin) += 1;
+        overlaps_decoded
     }
 
     /// Whether one more site record fits under [`Caps::site_records`];
@@ -454,8 +461,28 @@ impl<'w> Walker<'w, '_> {
         true
     }
 
-    /// Records the sites `instr` is. `switch` says it dispatches a jump
-    /// table the walk resolved.
+    /// Records the TEB access `instr` is, if it is one. `overlaps_decoded`
+    /// is what [`Self::mark`] found for it.
+    fn teb_site(
+        &mut self,
+        instr: &Instruction,
+        rva: u32,
+        origin: Origin,
+        overlaps_decoded: bool,
+        track: &mut SelfTracker,
+    ) {
+        if let Some(site) = self.teb.inspect(instr, rva, origin, track) {
+            if self.room() {
+                self.sites.teb.push(TebSite {
+                    overlaps_decoded,
+                    ..site
+                });
+            }
+        }
+    }
+
+    /// Records the other sites `instr` is. `switch` says it dispatches a
+    /// jump table the walk resolved.
     fn inspect(
         &mut self,
         instr: &Instruction,
@@ -463,14 +490,8 @@ impl<'w> Walker<'w, '_> {
         origin: Origin,
         int3_padding: bool,
         switch: bool,
-        track: &mut SelfTracker,
     ) {
         let len = instr.len() as u8;
-        if let Some(site) = self.teb.inspect(instr, rva, origin, track) {
-            if self.room() {
-                self.sites.teb.push(site);
-            }
-        }
         let code = instr.code();
         if isa::extensions(code).next().is_some() && self.room() {
             self.sites.isa.push(IsaSite {
