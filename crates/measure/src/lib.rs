@@ -91,13 +91,16 @@ pub enum Hatch {
     /// could not be opened, failed, was late or ran at another rate), so
     /// frame events only approximate it.
     VblankFromClock,
+    /// Tearing presents were asked for (`ANACONDA_D3D12_SYNC=tearing`) but
+    /// the display cannot tear, so presents wait for the vertical blank.
+    TearingUnsupported,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 11] = [
+    pub const ALL: [Hatch; 12] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -109,6 +112,7 @@ impl Hatch {
         Hatch::FrameDropped,
         Hatch::PresentFallback,
         Hatch::VblankFromClock,
+        Hatch::TearingUnsupported,
     ];
 
     /// The hatch's position in [`Self::ALL`].

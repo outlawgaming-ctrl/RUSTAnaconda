@@ -5,6 +5,12 @@
 //! when it is unset. With `ANACONDA_REQUIRE_GAME=1` an unset folder fails the
 //! test instead, so a run on a machine that has the game cannot pass by skipping.
 //!
+//! A test that needs a GPU calls [`require_gpu!`] with the expression that
+//! makes its device (WARP, the software adapter, counts, so CI runners with
+//! no graphics card run it too). An error skips the test with the reason,
+//! or fails it with `ANACONDA_REQUIRE_GPU=1`. The harness itself never
+//! touches a GPU: the caller says how to make one.
+//!
 //! What such a test checks is a property of the game's files or of our
 //! output: a SHA-256, a count, a size. Expected values that would describe
 //! the game (an executable's hash, a file count) live in the local work
@@ -63,6 +69,46 @@ macro_rules! require_game {
                 return;
             }
             $crate::GameDir::Fail(why) => panic!("{why}"),
+        }
+    }};
+}
+
+/// What a test should do about the GPU it tried to make.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Gpu<T> {
+    /// It was made: run the test with it.
+    Made(T),
+    /// None could be made and none is required: skip, saying why.
+    Skip(String),
+    /// None could be made but `ANACONDA_REQUIRE_GPU=1` asks for one.
+    Fail(String),
+}
+
+/// Decides [`Gpu`] from the run's switches and the attempt to make one.
+pub fn gpu_check<T>(switches: &Switches, made: Result<T, String>) -> Gpu<T> {
+    match made {
+        Ok(gpu) => Gpu::Made(gpu),
+        Err(why) if switches.flag("ANACONDA_REQUIRE_GPU") => {
+            Gpu::Fail(format!("ANACONDA_REQUIRE_GPU=1 but no GPU: {why}"))
+        }
+        Err(why) => Gpu::Skip(format!("skipped: no GPU ({why})")),
+    }
+}
+
+/// Gives a test the GPU `$make` builds (an expression of type
+/// `Result<T, String>`), or skips or fails it (see the crate docs). Use at
+/// the top of a `#[test]` function that returns `()`.
+#[macro_export]
+macro_rules! require_gpu {
+    ($make:expr) => {{
+        let switches = $crate::switches_for_tests();
+        match $crate::gpu_check(&switches, $make) {
+            $crate::Gpu::Made(gpu) => gpu,
+            $crate::Gpu::Skip(why) => {
+                eprintln!("{why}");
+                return;
+            }
+            $crate::Gpu::Fail(why) => panic!("{why}"),
         }
     }};
 }
@@ -150,6 +196,35 @@ mod tests {
             game_dir(&switches(&[("ANACONDA_REQUIRE_GAME", "1")])),
             GameDir::Fail(_)
         ));
+    }
+
+    #[test]
+    fn a_missing_gpu_skips_unless_required() {
+        let none: Result<(), String> = Err("no adapter".into());
+        assert_eq!(
+            gpu_check(&switches(&[]), none.clone()),
+            Gpu::Skip("skipped: no GPU (no adapter)".into())
+        );
+        let required = switches(&[("ANACONDA_REQUIRE_GPU", "1")]);
+        assert!(matches!(gpu_check(&required, none), Gpu::Fail(m) if m.contains("no adapter")));
+        assert_eq!(gpu_check(&required, Ok(7)), Gpu::Made(7));
+    }
+
+    #[test]
+    fn the_gpu_macro_skips_by_returning() {
+        fn body(ran: &mut bool) {
+            // The switches of this test process: ANACONDA_REQUIRE_GPU unset
+            // here, else the macro panics, as it should.
+            if switches_for_tests().flag("ANACONDA_REQUIRE_GPU") {
+                *ran = true;
+                return;
+            }
+            let _gpu: () = require_gpu!(Err::<(), String>("none here".into()));
+            unreachable!("a missing GPU returns early");
+        }
+        let mut ran = false;
+        body(&mut ran);
+        assert!(!ran);
     }
 
     #[test]
