@@ -167,6 +167,19 @@ impl Timeline {
     /// failed; `event` then may still await the value, and refuses another
     /// until its signal is taken.
     pub fn wait(&self, value: u64, event: &mut Event) -> Result<(), String> {
+        self.wait_with(value, event, || {})
+    }
+
+    /// [`Timeline::wait`], running `before_block` each time the wait has
+    /// asked the fence to signal `event` and is about to block on it. A
+    /// test hook: it lets a test hold the GPU until the wait is pending,
+    /// or has taken a stray wake, with no sleep or poll.
+    fn wait_with(
+        &self,
+        value: u64,
+        event: &mut Event,
+        mut before_block: impl FnMut(),
+    ) -> Result<(), String> {
         let sent = self.sent();
         if value > sent {
             return Err(format!(
@@ -178,6 +191,7 @@ impl Timeline {
             const FAILED: usize = 1;
             let handles = [event.handle(), self.shared.failed_event.handle()];
             loop {
+                before_block();
                 // The watch thread logs the late submission; this waiter
                 // keeps waiting unless the GPU cannot come.
                 let woken = wait_watched(&handles, UNFINISHED, || {
@@ -270,14 +284,78 @@ fn watch(s: &Shared) {
 
 #[cfg(test)]
 mod tests {
+    use super::Timeline;
     use crate::gpu::context::{Adapter, AdapterKind, GpuContext};
     use crate::gpu::event::{Event, Waited};
+    use crate::gpu::queue::Queue;
     use crate::watch::UNFINISHED;
     use anaconda_harness::require_gpu;
     use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE};
+    use windows::Win32::Graphics::Direct3D12::{ID3D12Fence, D3D12_FENCE_FLAG_NONE};
+    use windows::Win32::System::Threading::GetCurrentProcess;
 
     fn warp() -> Result<GpuContext, String> {
         GpuContext::new(&Adapter::enumerate(AdapterKind::Warp, false)?)
+    }
+
+    /// The value a gate's fence is signalled to, to open it.
+    const OPEN: u64 = 1;
+
+    /// A fence the queue waits on, GPU side, before whatever is submitted
+    /// next, signalled from the CPU: it holds that submission unfinished
+    /// until the test opens it. Opened on drop too, so a failed test does
+    /// not leave the context's release waiting on the GPU for ever (declare
+    /// it after the context, so it drops first).
+    struct Gate {
+        fence: ID3D12Fence,
+    }
+
+    impl Gate {
+        fn close(gpu: &GpuContext) -> Gate {
+            // SAFETY: the device is live.
+            let fence: ID3D12Fence =
+                unsafe { gpu.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+            let queue: &Queue = gpu.queue();
+            // SAFETY: the queue and the fence are live. Queued from this
+            // thread before the next submission is sent, so ahead of its
+            // signal.
+            unsafe { queue.raw().Wait(&fence, OPEN) }.unwrap();
+            Gate { fence }
+        }
+
+        fn open(&self) {
+            // SAFETY: the fence is live.
+            unsafe { self.fence.Signal(OPEN) }.unwrap();
+        }
+    }
+
+    impl Drop for Gate {
+        fn drop(&mut self) {
+            // SAFETY: the fence is live. Opening twice changes nothing.
+            let _ = unsafe { self.fence.Signal(OPEN) };
+        }
+    }
+
+    /// The same kernel event as `event` under a handle of its own, to look
+    /// at its state once `event` has closed its handle.
+    fn twin(event: &Event) -> Event {
+        let mut twin = HANDLE::default();
+        // SAFETY: both process handles are this process's pseudo handle;
+        // the source handle is live, and the copy is owned by the result.
+        unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                event.handle(),
+                GetCurrentProcess(),
+                &mut twin,
+                0,
+                false,
+                DUPLICATE_SAME_ACCESS,
+            )
+        }
+        .unwrap();
+        Event::from_owned(twin).unwrap()
     }
 
     #[test]
@@ -321,12 +399,72 @@ mod tests {
         let queue = gpu.queue();
         let mut event = Event::new().unwrap();
         for _ in 0..3 {
+            let gate = Gate::close(&gpu);
             let value = queue.submit(Vec::new()).unwrap().value;
-            queue.timeline().wait(value, &mut event).unwrap();
+            let mut blocks = 0;
+            // The gate holds the fence below `value` until the wait has
+            // asked for its signal and is about to block on it.
+            queue
+                .timeline()
+                .wait_with(value, &mut event, || {
+                    blocks += 1;
+                    gate.open();
+                })
+                .unwrap();
+            assert_eq!(blocks, 1, "pending once, woken by the fence");
             assert!(queue.timeline().completed() >= value);
             assert_eq!(event.awaiting(), None);
         }
         // No signal waits on the event for a later wait to take.
         assert_eq!(event.wait(Duration::ZERO), Ok(Waited::TimedOut));
+    }
+
+    #[test]
+    fn a_stray_wake_does_not_end_a_wait_before_the_fence_reaches_its_value() {
+        let gpu = require_gpu!(warp());
+        let gate = Gate::close(&gpu);
+        let timeline: &Timeline = gpu.queue().timeline();
+        let value = gpu.queue().submit(Vec::new()).unwrap().value;
+        let mut event = Event::new().unwrap();
+        // Another thread signals the event while the gate holds the fence
+        // below `value`: the wait's first block takes that signal.
+        std::thread::scope(|s| s.spawn(|| event.set()).join())
+            .unwrap()
+            .unwrap();
+        let mut seen = Vec::new();
+        timeline
+            .wait_with(value, &mut event, || {
+                seen.push(timeline.completed());
+                // Blocking again after the stray wake: only now may the
+                // fence go on.
+                if seen.len() == 2 {
+                    gate.open();
+                }
+            })
+            .unwrap();
+        assert!(timeline.completed() >= value);
+        assert_eq!(seen.len(), 2, "blocked again after the stray wake");
+        assert!(seen.iter().all(|&c| c < value), "{seen:?} below {value}");
+        assert_eq!(event.awaiting(), None, "the fence's signal was taken");
+    }
+
+    #[test]
+    fn a_dropped_event_takes_the_fences_signal_before_it_closes() {
+        let gpu = require_gpu!(warp());
+        let queue = gpu.queue();
+        let value = queue.submit(Vec::new()).unwrap().value;
+        let mut event = Event::new().unwrap();
+        event.signal_at(queue.timeline().fence(), value).unwrap();
+        let twin = twin(&event);
+        // Takes the fence's signal through the twin and puts it back: the
+        // value is then reached and its signal is surely on the event, not
+        // taken by a wait on `event` itself.
+        assert_eq!(twin.wait(UNFINISHED), Ok(Waited::Signalled(0)));
+        twin.set().unwrap();
+        assert!(queue.timeline().completed() >= value);
+        assert_eq!(event.awaiting(), Some(value));
+        drop(event);
+        // The drop returned having taken the signal: none is left behind.
+        assert_eq!(twin.wait(Duration::ZERO), Ok(Waited::TimedOut));
     }
 }
