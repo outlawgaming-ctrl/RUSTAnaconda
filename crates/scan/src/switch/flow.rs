@@ -31,7 +31,11 @@
 //! the function: at its start, and at a byte the walk saw a seed, call,
 //! `lea` or another function's branch reach. Ways in the walk never saw
 //! (an unresolved indirect branch elsewhere) are assumed not to land inside
-//! a function other than at its start.
+//! a function other than at its start. That does not hold for an indirect
+//! jump of the function's own that neither the walk nor the analysis
+//! resolved, such as a table it refused: unless it is marked as a tail
+//! call, it may land anywhere in the function, so nothing is resolved in
+//! a function that holds one.
 
 use super::{
     byte_table_max, image_rva, is_immediate, writes, JumpTable, BYTE_ENTRY_SIZE, ENTRY_SCALE,
@@ -68,6 +72,13 @@ const VOLATILE: [Register; 7] = [
 ];
 /// Registers that name bits 8 to 15 of another.
 const HIGH_BYTES: [Register; 4] = [Register::AH, Register::BH, Register::CH, Register::DH];
+/// The opcode of an indirect `jmp` (`FF /4`), and its ModRM reg field.
+const INDIRECT_JMP: u8 = 0xff;
+const MODRM_REG: u8 = 0x38;
+const JMP_REG_FIELD: u8 = 4 << 3;
+/// A REX prefix with W set, under the mask that ignores R, X and B.
+const REX_W_MASK: u8 = 0xf8;
+const REX_W: u8 = 0x48;
 
 /// What the analysis made of one `jmp reg` it found dispatching a table.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,6 +94,10 @@ pub(crate) enum Resolution {
 pub(crate) enum Analysis {
     /// The fixed point, with each `jmp` that dispatches a table, by RVA.
     Done(HashMap<u32, Resolution>),
+    /// A `jmp` goes where neither the walk nor the analysis can tell,
+    /// inside the function as far as anyone knows: no bound found in the
+    /// function holds, so only the tables refused, by RVA, are kept.
+    UnknownJump(HashMap<u32, Resolution>),
     /// More instruction visits than the cap allowed: nothing resolved.
     OverCap,
 }
@@ -123,9 +138,15 @@ pub(crate) fn analyse(
         .filter(|rva| known.outside.contains(rva))
         .chain([f.begin])
         .collect();
-    match flow.fixed_point(&roots) {
-        Some(states) => Analysis::Done(flow.resolutions(&states)),
-        None => Analysis::OverCap,
+    let Some(states) = flow.fixed_point(&roots) else {
+        return Analysis::OverCap;
+    };
+    let mut resolutions = flow.resolutions(&states);
+    if flow.reaches_unknown_jump(&states, &resolutions) {
+        resolutions.retain(|_, r| *r == Resolution::Refused);
+        Analysis::UnknownJump(resolutions)
+    } else {
+        Analysis::Done(resolutions)
     }
 }
 
@@ -363,6 +384,48 @@ impl Flow<'_, '_, '_> {
             .iter()
             .filter_map(|(&rva, state)| Some((rva, self.successors(rva, state).1?)))
             .collect()
+    }
+
+    /// Whether an indirect `jmp` is reached whose targets are not known
+    /// and which is not a tail call.
+    fn reaches_unknown_jump(
+        &mut self,
+        states: &HashMap<u32, State>,
+        resolutions: &HashMap<u32, Resolution>,
+    ) -> bool {
+        states.keys().any(|&rva| {
+            let resolved = matches!(resolutions.get(&rva), Some(Resolution::Table(..)))
+                || self.tables.contains_key(&rva);
+            !resolved
+                && self.decode(rva).is_some_and(|instr| {
+                    instr.flow_control() == FlowControl::IndirectBranch
+                        && !self.tail_call(rva, &instr)
+                })
+        })
+    }
+
+    /// Whether the indirect `jmp` `instr` at `rva` has a REX.W prefix:
+    /// the Windows x64 unwinder reads `rex.w jmp` as the end of an
+    /// epilogue, a tail call out of the function, and compilers emit it
+    /// for nothing else (a switch's `jmp` has none).
+    fn tail_call(&self, rva: u32, instr: &Instruction) -> bool {
+        let Some((section, off)) = self.code.locate(rva) else {
+            return false;
+        };
+        let Some(bytes) = self.code.sections[section].data.get(off..off + instr.len()) else {
+            return false;
+        };
+        // Prefixes and REX are never 0xff, so the first is the opcode.
+        let Some(op) = bytes.iter().position(|&b| b == INDIRECT_JMP) else {
+            return false;
+        };
+        let rex_w = op
+            .checked_sub(1)
+            .is_some_and(|i| bytes[i] & REX_W_MASK == REX_W);
+        let jmp = bytes
+            .get(op + 1)
+            .is_some_and(|&modrm| modrm & MODRM_REG == JMP_REG_FIELD);
+        rex_w && jmp
     }
 
     /// The instruction at `rva`, or `None` where it does not decode or is

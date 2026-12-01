@@ -56,9 +56,19 @@ pub struct WalkStats {
     /// pointed outside every executable section (or, for a table found
     /// across a function, outside that function): none of them walked.
     pub jump_tables_refused: u64,
+    /// Tables the function-wide analysis resolved and walked, then no
+    /// longer resolved the same way once the walk found more ways into
+    /// their function: their `jmp`s count as unresolved again, their cases
+    /// stay walked.
+    pub jump_tables_withdrawn: u64,
     /// Functions the function-wide jump table analysis gave up on at
     /// [`Caps::switch_flow_visits`]: their jumps stay unresolved.
     pub switch_flow_over_cap: u64,
+    /// Functions in which the function-wide jump table analysis resolved
+    /// nothing because one of their own jumps goes where neither it nor
+    /// the walk can tell (a table refused, an unbounded index), and may
+    /// land anywhere in them.
+    pub switch_flow_unknown_jumps: u64,
 }
 
 /// How control arrives at a queued target.
@@ -183,45 +193,67 @@ impl<'w> Walker<'w, '_> {
     }
 
     /// Resolves the jumps descent left unresolved with the function-wide
-    /// analysis ([`flow`]) and walks the cases by descent, until a round
-    /// resolves nothing more. A table once walked stays walked, so the
-    /// analysis judges it by the ways in the walk knew of then.
+    /// analysis ([`flow`]) and walks the cases by descent, round after
+    /// round, until a round changes nothing. Each round analyses afresh,
+    /// with the ways in the rounds before found, and checks the tables the
+    /// rounds before resolved too: a table no longer resolved the same way
+    /// is withdrawn (its cases stay walked) and never resolved again, so
+    /// the rounds end, and those left hold for every way in the walk knows
+    /// at the end.
     fn resolve_across_functions(&mut self, code: &mut CodeMap) {
         let mut refused: HashSet<u32> = HashSet::new();
+        let mut over_cap: HashSet<u32> = HashSet::new();
+        let mut unknown_jumps: HashSet<u32> = HashSet::new();
+        // The tables resolved here, by `jmp`, with their targets.
+        let mut resolved: HashMap<u32, Vec<u64>> = HashMap::new();
+        let mut withdrawn: HashSet<u32> = HashSet::new();
         loop {
-            // Analysed afresh each round: the rounds before may have found
-            // more ways into a function.
             let mut analysed: HashMap<u32, HashMap<u32, Resolution>> = HashMap::new();
-            let mut resolved = false;
+            let mut changed = false;
             for i in 0..self.sites.branches.len() {
                 let site = self.sites.branches[i];
-                if site.kind != BranchKind::Jmp || site.origin != Origin::Descent {
+                let open = site.kind == BranchKind::Jmp && !withdrawn.contains(&site.rva);
+                let ours = resolved.contains_key(&site.rva);
+                if site.origin != Origin::Descent || !(open || ours) {
                     continue;
                 }
                 let Some(f) = self.function_of(site.rva) else {
                     continue;
                 };
-                let tables = analysed.entry(f.begin).or_insert_with(|| {
-                    let known = Arrivals {
-                        outside: &self.entered_from_outside,
-                        tables: &self.tables,
-                    };
-                    let analysis =
-                        flow::analyse(self.exe, code, f, &known, self.caps.switch_flow_visits);
-                    match analysis {
-                        Analysis::Done(tables) => tables,
-                        Analysis::OverCap => {
-                            self.stats.switch_flow_over_cap += 1;
-                            HashMap::new()
-                        }
+                let tables =
+                    analysed
+                        .entry(f.begin)
+                        .or_insert_with(|| match self.analyse(code, f) {
+                            Analysis::Done(tables) => tables,
+                            Analysis::UnknownJump(refused) => {
+                                unknown_jumps.insert(f.begin);
+                                refused
+                            }
+                            Analysis::OverCap => {
+                                over_cap.insert(f.begin);
+                                HashMap::new()
+                            }
+                        });
+                let resolution = tables.remove(&site.rva);
+                if let Some(before) = resolved.get(&site.rva) {
+                    let same =
+                        matches!(&resolution, Some(Resolution::Table(_, now)) if now == before);
+                    if !same {
+                        let entries = before.len();
+                        resolved.remove(&site.rva);
+                        withdrawn.insert(site.rva);
+                        self.withdraw(i, entries);
+                        changed = true;
                     }
-                });
-                match tables.remove(&site.rva) {
+                    continue;
+                }
+                match resolution {
                     Some(Resolution::Table(_, targets)) => {
                         self.sites.branches[i].kind = BranchKind::SwitchJmp;
                         *self.stats.jump_tables.get_mut(Origin::Descent) += 1;
                         self.walk_entries(code, site.rva, &targets);
-                        resolved = true;
+                        resolved.insert(site.rva, targets);
+                        changed = true;
                     }
                     Some(Resolution::Refused) if refused.insert(site.rva) => {
                         self.stats.jump_tables_refused += 1;
@@ -229,11 +261,34 @@ impl<'w> Walker<'w, '_> {
                     _ => {}
                 }
             }
-            if !resolved || self.full {
-                return;
+            if !changed || self.full {
+                break;
             }
             self.drain(code, Origin::Descent);
         }
+        self.stats.switch_flow_over_cap = over_cap.len() as u64;
+        self.stats.switch_flow_unknown_jumps = unknown_jumps.len() as u64;
+    }
+
+    /// The function-wide analysis of `f`, with the ways in the walk knows.
+    fn analyse(&self, code: &CodeMap, f: &RuntimeFunction) -> Analysis {
+        let known = Arrivals {
+            outside: &self.entered_from_outside,
+            tables: &self.tables,
+        };
+        flow::analyse(self.exe, code, f, &known, self.caps.switch_flow_visits)
+    }
+
+    /// Takes back the table of `entries` entries that branch site `i`, a
+    /// `jmp`, was resolved to. Its cases stay walked: the `jmp` reaches
+    /// them, though maybe not only them.
+    fn withdraw(&mut self, i: usize, entries: usize) {
+        let site = &mut self.sites.branches[i];
+        site.kind = BranchKind::Jmp;
+        self.tables.remove(&site.rva);
+        *self.stats.jump_tables.get_mut(Origin::Descent) -= 1;
+        self.stats.jump_table_entries -= entries as u64;
+        self.stats.jump_tables_withdrawn += 1;
     }
 
     /// Decodes `f`'s range from start to end, skipping bytes already

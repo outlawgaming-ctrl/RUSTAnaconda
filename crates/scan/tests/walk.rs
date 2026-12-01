@@ -1078,6 +1078,190 @@ fn a_way_in_only_the_walk_knows_drops_what_the_analysis_knew() {
     assert_eq!(flow_outcome(&f), (Origin::Sweep, 1, 0));
 }
 
+/// `test esi, esi; jne other; mov eax, ecx; and eax, 3;
+/// lea rcx, [rip+table]; movsxd rax, [rcx+rax*4]; add rax, rcx; jmp rax`
+/// then, at .text + 0x40, `other: ` the jump `other` names: a function
+/// with a switch and another indirect jump; and the file, its switch's
+/// four cases the last a gs read.
+fn switch_beside(other: &[u8]) -> Vec<u8> {
+    let at = text(0x40);
+    let code = Asm::new()
+        .raw(TEST_ESI)
+        .rel8(JNE_REL8, at)
+        .raw(MOV_EAX_ECX)
+        .raw(AND_EAX_IMM8)
+        .raw(&[3])
+        .rel32(LEA_RCX_RIP, flow_table())
+        .raw(MOVSXD_RAX_RCX_TABLE)
+        .raw(ADD_RAX_RCX)
+        .raw(JMP_RAX)
+        .pad_to(at)
+        .raw(other);
+    let (code, cases) = flow_cases(code, 4);
+    flow_file(&code, &cases)
+}
+
+#[test]
+fn an_unresolved_jump_in_the_function_leaves_its_tables_unresolved() {
+    // A jump to an unknown place may land in the dispatch with any index.
+    let f = switch_beside(JMP_RAX);
+    assert_eq!(flow_outcome(&f), (Origin::Sweep, 0, 0));
+    assert_eq!(scan_file(&f).walk.switch_flow_unknown_jumps, 1);
+    // A far jump is not a tail call, REX.W or not.
+    let f = switch_beside(REX_W_JMP_FAR_RAX);
+    assert_eq!(flow_outcome(&f), (Origin::Sweep, 0, 0));
+    // A tail call leaves the function.
+    let f = switch_beside(REX_W_JMP_RAX);
+    assert_eq!(flow_outcome(&f), (Origin::Descent, 1, 0));
+    assert_eq!(scan_file(&f).walk.switch_flow_unknown_jumps, 0);
+}
+
+#[test]
+fn a_jump_whose_table_the_walk_resolved_is_followed_not_feared() {
+    // lea r12, [rip+table]; test esi, esi; jne second; then a switch on
+    // ecx the run's tracker resolves (the analysis does not: `cmp ecx, 1`
+    // says nothing of rcx's upper half), both cases a `ret`; second:
+    // mov eax, edx; cmp eax, 2; ja default; the r12 dispatch.
+    let walked = flow_table() + 0x20;
+    let second = text(0x40);
+    let default = text(0x60);
+    let start = Asm::new()
+        .rel32(LEA_R12_RIP, flow_table())
+        .raw(TEST_ESI)
+        .rel8(JNE_REL8, second);
+    let code = dispatch(start.bound(1, default), walked)
+        .pad_to(second)
+        .raw(MOV_EAX_EDX);
+    let code = eax_at_most_2(code, default)
+        .raw(MOVSXD_RAX_R12_TABLE)
+        .raw(ADD_RAX_R12)
+        .raw(JMP_RAX)
+        .pad_to(default)
+        .raw(RET);
+    let (code, cases) = flow_cases(code, 3);
+    let mut f = flow_file(&code, &cases);
+    for i in 0..2 {
+        put32(
+            &mut f,
+            testpe::rdata_file(walked - TestPe::RDATA_RVA) + 4 * i,
+            default,
+        );
+    }
+    assert_eq!(flow_outcome(&f), (Origin::Descent, 2, 0));
+}
+
+#[test]
+fn a_case_of_a_refused_table_may_reach_another_dispatch_unbounded() {
+    // lea r12, [rip+table]; call f; test esi, esi; jne other;
+    // mov eax, edx; and eax, 1; jmp dispatch; dispatch: the r12 table;
+    // other: movzx eax, byte [rcx]; and a table of 256 entries at the end
+    // of .rdata, refused, whose readable entries name x: mov eax, edx;
+    // jmp dispatch. Through x, the dispatch's index is unbounded.
+    let dispatch = text(0x30);
+    let other = text(0x40);
+    let x = text(0x60);
+    let callee = text(0x70);
+    let refused = testpe::rdata_rva(testpe::RDATA_SIZE - 8);
+    let code = Asm::new()
+        .rel32(LEA_R12_RIP, flow_table())
+        .rel32(CALL_REL, callee)
+        .raw(TEST_ESI)
+        .rel8(JNE_REL8, other)
+        .raw(MOV_EAX_EDX)
+        .raw(AND_EAX_IMM8)
+        .raw(&[1])
+        .rel8(JMP_REL8, dispatch)
+        .pad_to(dispatch)
+        .raw(MOVSXD_RAX_R12_TABLE)
+        .raw(ADD_RAX_R12)
+        .raw(JMP_RAX)
+        .pad_to(other)
+        .raw(MOVZX_EAX_BYTE_RCX)
+        .rel32(LEA_RCX_RIP, refused)
+        .raw(MOVSXD_RAX_RCX_TABLE)
+        .raw(ADD_RAX_RCX)
+        .raw(JMP_RAX)
+        .pad_to(x)
+        .raw(MOV_EAX_EDX)
+        .rel8(JMP_REL8, dispatch)
+        .pad_to(callee)
+        .raw(RET);
+    let (code, cases) = flow_cases(code, 3);
+    let mut f = flow_file(&code, &cases);
+    for i in 0..2 {
+        put32(
+            &mut f,
+            testpe::rdata_file(testpe::RDATA_SIZE - 8) + 4 * i,
+            x.wrapping_sub(refused),
+        );
+    }
+    assert_eq!(flow_outcome(&f), (Origin::Sweep, 0, 1));
+}
+
+#[test]
+fn a_table_a_later_round_no_longer_resolves_is_withdrawn() {
+    // lea r12, [rip+second]; call f; mov eax, ecx; and eax, 1;
+    // lea rcx, [rip+first]; the rcx dispatch: the first table, cases a
+    // and b. a: mov eax, edx; and eax, 1; jmp dispatch; dispatch: the r12
+    // dispatch, of the second table: found only once the first table is
+    // walked, and resolved in the next round. Its case 0 calls the
+    // dispatch, with eax unknown, found only once the second table is
+    // walked: then the second table is not two entries long, and, its
+    // jump unresolved, the first table's bound does not hold either.
+    let dispatch = text(0x30);
+    let case_a = text(0x40);
+    let case_b = text(0x50);
+    let callee = text(0x60);
+    let first = flow_table() + 0x40;
+    let code = Asm::new()
+        .rel32(LEA_R12_RIP, flow_table())
+        .rel32(CALL_REL, callee)
+        .raw(MOV_EAX_ECX)
+        .raw(AND_EAX_IMM8)
+        .raw(&[1])
+        .rel32(LEA_RCX_RIP, first)
+        .raw(MOVSXD_RAX_RCX_TABLE)
+        .raw(ADD_RAX_RCX)
+        .raw(JMP_RAX)
+        .pad_to(dispatch)
+        .raw(MOVSXD_RAX_R12_TABLE)
+        .raw(ADD_RAX_R12)
+        .raw(JMP_RAX)
+        .pad_to(case_a)
+        .raw(MOV_EAX_EDX)
+        .raw(AND_EAX_IMM8)
+        .raw(&[1])
+        .rel8(JMP_REL8, dispatch)
+        .pad_to(case_b)
+        .raw(RET)
+        .pad_to(callee)
+        .raw(RET)
+        .pad_to(text(FLOW_CASES))
+        .rel32(CALL_REL, dispatch)
+        .raw(RET);
+    let cases: Vec<u32> = (0..3)
+        .map(|i| text(FLOW_CASES + i * FLOW_CASE_SPACING))
+        .collect();
+    let code = code
+        .pad_to(cases[1])
+        .raw(RET)
+        .pad_to(cases[2])
+        .raw(MOV_RAX_GS_58)
+        .raw(RET);
+    let mut f = flow_file(&code, &cases);
+    for (i, case) in [case_a, case_b].into_iter().enumerate() {
+        put32(
+            &mut f,
+            testpe::rdata_file(first - TestPe::RDATA_RVA) + 4 * i,
+            case.wrapping_sub(first),
+        );
+    }
+    assert_eq!(flow_outcome(&f), (Origin::Sweep, 0, 0));
+    let walk = scan_file(&f).walk;
+    assert_eq!(walk.jump_tables_withdrawn, 2);
+    assert_eq!(walk.jump_table_entries, 0);
+}
+
 #[test]
 fn a_block_entered_from_outside_the_function_knows_nothing() {
     // A relocated pointer names the cmp in the dispatch block: arriving

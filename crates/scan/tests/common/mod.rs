@@ -175,6 +175,10 @@ pub const MOVSXD_RAX_RCX_TABLE: &[u8] = &[0x48, 0x63, 0x04, 0x81];
 pub const ADD_RAX_RCX: &[u8] = &[0x48, 0x01, 0xc8];
 /// `jmp rax`
 pub const JMP_RAX: &[u8] = &[0xff, 0xe0];
+/// `rex.w jmp rax`: the tail call that ends an epilogue.
+pub const REX_W_JMP_RAX: &[u8] = &[0x48, 0xff, 0xe0];
+/// `rex.w jmp far [rax]`
+pub const REX_W_JMP_FAR_RAX: &[u8] = &[0x48, 0xff, 0x28];
 /// `mov eax, ecx`
 pub const MOV_EAX_ECX: &[u8] = &[0x89, 0xc8];
 /// `cmp eax, imm8`, before its immediate.
