@@ -1,10 +1,8 @@
 //! Laying the executable out in memory, as the console's loader would.
 
 use crate::pe::Executable;
+use crate::reloc::DIR64_SIZE;
 use crate::LoadError;
-
-/// Bytes a DIR64 relocation rewrites.
-const FIXUP_SIZE: usize = 8;
 
 /// The executable laid out at `base`: headers and sections at their RVAs,
 /// uninitialised space zeroed, relocations applied for `base`.
@@ -21,7 +19,7 @@ impl Image {
     pub fn u64_at(&self, rva: u32) -> Option<u64> {
         let at = rva as usize;
         Some(u64::from_le_bytes(
-            self.bytes.get(at..at + FIXUP_SIZE)?.try_into().ok()?,
+            self.bytes.get(at..at + DIR64_SIZE)?.try_into().ok()?,
         ))
     }
 }
@@ -58,7 +56,7 @@ impl Executable<'_> {
         let delta = base.wrapping_sub(self.image_base);
         // parse() checked every fix-up lies inside the image.
         for &rva in &self.relocations {
-            let slot = &mut bytes[rva as usize..][..FIXUP_SIZE];
+            let slot = &mut bytes[rva as usize..][..DIR64_SIZE];
             let value =
                 u64::from_le_bytes((&*slot).try_into().expect("8 bytes")).wrapping_add(delta);
             slot.copy_from_slice(&value.to_le_bytes());
@@ -95,6 +93,15 @@ mod tests {
         );
         assert_eq!(moved.bytes[TestPe::TEXT_RVA as usize], TestPe::CODE[0]);
         assert_eq!(moved.u64_at(TestPe::DATA_RVA + 16), Some(0));
+    }
+
+    #[test]
+    fn map_copies_the_headers() {
+        let file = TestPe::new().build();
+        let exe = Executable::parse(&file).unwrap();
+        let image = exe.map(TestPe::IMAGE_BASE).unwrap();
+        let n = exe.size_of_headers as usize;
+        assert_eq!(image.bytes[..n], file[..n]);
     }
 
     #[test]

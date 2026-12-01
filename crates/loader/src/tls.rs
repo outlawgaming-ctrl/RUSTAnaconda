@@ -1,21 +1,24 @@
 //! The TLS directory: the per-thread data template and the callbacks run
 //! before the entry point and at thread start and exit.
 
-use crate::pe::{dir, Executable};
+use crate::pe::{dir, malformed as malformed_in, Executable};
 use crate::LoadError;
 
 const WHAT: &str = "TLS directory";
 
-/// Field offsets of IMAGE_TLS_DIRECTORY64.
+/// Field offsets of IMAGE_TLS_DIRECTORY64, and its size.
 pub(crate) mod field {
     pub const START: u32 = 0;
     pub const END: u32 = 8;
     pub const INDEX: u32 = 16;
     pub const CALLBACKS: u32 = 24;
     pub const ZERO_FILL: u32 = 32;
+    pub const DIRECTORY_SIZE: u32 = 40;
 }
 
 const CALLBACK_SIZE: u32 = 8;
+/// Bytes of the slot the loader writes the TLS index into (a u32).
+const INDEX_SIZE: u64 = 4;
 /// More callbacks than this is a corrupt table.
 pub(crate) const MAX_CALLBACKS: u32 = 1024;
 
@@ -36,48 +39,66 @@ pub(crate) fn read(exe: &Executable) -> Result<Option<Tls>, LoadError> {
     let Some(d) = exe.directory(dir::TLS) else {
         return Ok(None);
     };
-    let at = |off: u32| {
-        d.rva
-            .checked_add(off)
-            .ok_or_else(|| malformed(format!("directory at {:#x} overflows", d.rva)))
-    };
-    let start = va_to_rva(exe, exe.u64_at_rva(at(field::START)?, WHAT)?)?;
-    let end = va_to_rva(exe, exe.u64_at_rva(at(field::END)?, WHAT)?)?;
-    if end < start {
+    if d.size < field::DIRECTORY_SIZE {
         return Err(malformed(format!(
-            "template ends ({end:#x}) before it starts ({start:#x})"
+            "directory at {:#x} is {:#x} bytes, under the {:#x} it needs",
+            d.rva,
+            d.size,
+            field::DIRECTORY_SIZE
         )));
     }
-    let index_rva = va_to_rva(exe, exe.u64_at_rva(at(field::INDEX)?, WHAT)?)?;
-    let callbacks_va = exe.u64_at_rva(at(field::CALLBACKS)?, WHAT)?;
-    let zero_fill = exe.u32_at_rva(at(field::ZERO_FILL)?, WHAT)?;
+    // START is at offset 0, so once it is read d.rva is inside the image
+    // (under 2^30 bytes) and the later field offsets cannot overflow.
+    let at = |off: u32| d.rva + off;
+    let start_va = exe.u64_at_rva(at(field::START), WHAT)?;
+    let end_va = exe.u64_at_rva(at(field::END), WHAT)?;
+    let start = va_to_rva(exe, start_va)?;
+    // The end is exclusive: a template may end exactly at the image's end.
+    let len = end_va.checked_sub(start_va).ok_or_else(|| {
+        malformed(format!(
+            "template ends ({end_va:#x}) before it starts ({start_va:#x})"
+        ))
+    })?;
+    exe.check_span(u64::from(start), len, WHAT)?;
+    let index_rva = exe.check_span(
+        u64::from(va_to_rva(exe, exe.u64_at_rva(at(field::INDEX), WHAT)?)?),
+        INDEX_SIZE,
+        WHAT,
+    )?;
+    let callbacks_va = exe.u64_at_rva(at(field::CALLBACKS), WHAT)?;
+    let zero_fill = exe.u32_at_rva(at(field::ZERO_FILL), WHAT)?;
     let callbacks = if callbacks_va == 0 {
         Vec::new()
     } else {
-        read_callbacks(exe, va_to_rva(exe, callbacks_va)?)?
+        read_callbacks(exe, va_to_rva(exe, callbacks_va)?, MAX_CALLBACKS)?
     };
     Ok(Some(Tls {
-        template: start..end,
+        // check_span proved start + len is inside the image, so it fits a u32.
+        template: start..start + len as u32,
         zero_fill,
         index_rva,
         callbacks,
     }))
 }
 
-/// The zero-terminated list of callback addresses at `list`, as RVAs.
-fn read_callbacks(exe: &Executable, list: u32) -> Result<Vec<u32>, LoadError> {
+/// The zero-terminated list of callback addresses at `list`, as RVAs; at
+/// most `max` of them.
+fn read_callbacks(exe: &Executable, list: u32, max: u32) -> Result<Vec<u32>, LoadError> {
     let mut callbacks = Vec::new();
-    for i in 0..MAX_CALLBACKS {
-        let rva = list
-            .checked_add(i * CALLBACK_SIZE)
-            .ok_or_else(|| malformed(format!("callback list at {list:#x} overflows")))?;
-        let va = exe.u64_at_rva(rva, WHAT)?;
+    loop {
+        // Up to `max`, checked before each push.
+        let i = callbacks.len() as u32;
+        // Entry i - 1 was read inside the image (under 2^30 bytes), so this
+        // cannot overflow.
+        let va = exe.u64_at_rva(list + i * CALLBACK_SIZE, WHAT)?;
         if va == 0 {
             return Ok(callbacks);
         }
+        if i == max {
+            return Err(malformed(format!("more than {max} callbacks")));
+        }
         callbacks.push(va_to_rva(exe, va)?);
     }
-    Err(malformed(format!("more than {MAX_CALLBACKS} callbacks")))
 }
 
 /// An address at the preferred base, as an RVA inside the image.
@@ -89,7 +110,7 @@ fn va_to_rva(exe: &Executable, va: u64) -> Result<u32, LoadError> {
 }
 
 fn malformed(detail: String) -> LoadError {
-    LoadError::Malformed { what: WHAT, detail }
+    malformed_in(WHAT, detail)
 }
 
 #[cfg(test)]
@@ -180,5 +201,84 @@ mod tests {
         // The walk runs off the end of .rdata rather than finding a 0.
         let e = Executable::parse(&f).unwrap_err();
         assert!(matches!(e, LoadError::Malformed { what: WHAT, .. }), "{e}");
+    }
+
+    const IMAGE_END: u64 = TestPe::IMAGE_BASE + TestPe::SIZE_OF_IMAGE as u64;
+
+    fn tls_err(off: u32, va: u64) -> String {
+        let f = tls_file(|f| put64(f, tls_field(off), va));
+        Executable::parse(&f).unwrap_err().to_string()
+    }
+
+    fn tls_ok(off: u32, va: u64) -> Tls {
+        let f = tls_file(|f| put64(f, tls_field(off), va));
+        Executable::parse(&f).unwrap().tls.unwrap()
+    }
+
+    #[test]
+    fn template_ending_at_the_image_end_is_accepted() {
+        let tls = tls_ok(field::END, IMAGE_END);
+        assert_eq!(tls.template.end, TestPe::SIZE_OF_IMAGE);
+    }
+
+    #[test]
+    fn template_ending_past_the_image_is_refused() {
+        let e = tls_err(field::END, IMAGE_END + 0x10);
+        assert!(e.contains("outside the image"), "{e}");
+    }
+
+    #[test]
+    fn empty_template_is_accepted() {
+        let start = TestPe::IMAGE_BASE + TestPe::DATA_RVA as u64 + 0x100;
+        assert!(tls_ok(field::END, start).template.is_empty());
+    }
+
+    #[test]
+    fn index_slot_must_fit_in_the_image() {
+        let last = IMAGE_END - INDEX_SIZE;
+        assert_eq!(
+            tls_ok(field::INDEX, last).index_rva as u64,
+            last - TestPe::IMAGE_BASE
+        );
+        let e = tls_err(field::INDEX, IMAGE_END - 1);
+        assert!(e.contains("outside the image"), "{e}");
+    }
+
+    #[test]
+    fn callback_outside_the_image_is_refused() {
+        let f = tls_file(|f| put64(f, testpe::rdata_file(testpe::TLS_CALLBACKS), IMAGE_END));
+        let e = Executable::parse(&f).unwrap_err();
+        assert!(e.to_string().contains("outside the image"), "{e}");
+    }
+
+    #[test]
+    fn callback_count_is_capped() {
+        // Two callbacks: allowed with a cap of 2, refused with a cap of 1.
+        let f = tls_file(|f| {
+            put64(
+                f,
+                testpe::rdata_file(testpe::TLS_CALLBACKS + CALLBACK_SIZE),
+                TestPe::IMAGE_BASE + TestPe::TEXT_RVA as u64,
+            )
+        });
+        let exe = Executable::parse(&f).unwrap();
+        let list = testpe::rdata_rva(testpe::TLS_CALLBACKS);
+        assert_eq!(read_callbacks(&exe, list, 2).unwrap().len(), 2);
+        let e = read_callbacks(&exe, list, 1).unwrap_err();
+        assert!(e.to_string().contains("more than 1 callbacks"), "{e}");
+    }
+
+    #[test]
+    fn short_directory_is_refused() {
+        let f = tls_file(|f| {
+            testpe::set_directory(
+                f,
+                dir::TLS,
+                testpe::rdata_rva(testpe::TLS_DIRECTORY),
+                field::DIRECTORY_SIZE - 1,
+            )
+        });
+        let e = Executable::parse(&f).unwrap_err();
+        assert!(e.to_string().contains("under the"), "{e}");
     }
 }

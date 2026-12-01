@@ -1,7 +1,7 @@
 //! The import and delay-import tables, and binding imports to host
 //! functions or loud stubs.
 
-use crate::pe::{dir, Executable};
+use crate::pe::{dir, malformed, rva_plus, Executable};
 use crate::LoadError;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -35,11 +35,14 @@ const ORDINAL_RESERVED: u64 = !(ORDINAL_FLAG | ORDINAL_MASK);
 pub(crate) const HINT_SIZE: u32 = 2;
 /// Longest DLL or function name read. Mangled C++ names run long.
 const MAX_NAME_LEN: usize = 4096;
-/// Most DLLs in one table, and most functions across both tables. Real
-/// titles import a few thousand functions from under a hundred DLLs; the
-/// caps keep a small hostile file from producing millions of entries.
+/// Most DLLs in one table, most functions across both tables, and most
+/// bytes of DLL and function names across both. Real titles import a few
+/// thousand functions from under a hundred DLLs, with well under 1 MiB of
+/// names; the caps keep a small hostile file from producing millions of
+/// entries or hundreds of MiB of names.
 const MAX_DLLS: u32 = 4096;
 pub(crate) const MAX_TOTAL_IMPORTS: usize = 65536;
+const MAX_NAME_BYTES: usize = 16 << 20;
 
 /// How a function is imported.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -77,12 +80,24 @@ pub struct ImportDll {
     pub functions: Vec<Import>,
 }
 
-/// Imports still allowed across both tables of one executable.
-pub(crate) struct Budget(usize);
+/// What the import tables of one executable may still hold. Passed in, so
+/// tests can lower each cap.
+pub(crate) struct Budget {
+    /// Imported functions left, across both tables.
+    imports: usize,
+    /// Bytes of DLL and function names left, across both tables.
+    name_bytes: usize,
+    /// Most DLLs in one table.
+    max_dlls: u32,
+}
 
 impl Default for Budget {
     fn default() -> Self {
-        Budget(MAX_TOTAL_IMPORTS)
+        Budget {
+            imports: MAX_TOTAL_IMPORTS,
+            name_bytes: MAX_NAME_BYTES,
+            max_dlls: MAX_DLLS,
+        }
     }
 }
 
@@ -107,7 +122,7 @@ pub(crate) fn read_imports(
         return Ok(Vec::new());
     };
     read_table(exe, budget, d.rva, desc::SIZE, WHAT, |at| {
-        let field = |off: u32| exe.u32_at_rva(entry_field(at, off, WHAT)?, WHAT);
+        let field = |off: u32| exe.u32_at_rva(rva_plus(at, off, WHAT)?, WHAT);
         let (lookup, name, slots) = (
             field(desc::LOOKUP)?,
             field(desc::NAME)?,
@@ -135,7 +150,7 @@ pub(crate) fn read_delay_imports(
         return Ok(Vec::new());
     };
     read_table(exe, budget, d.rva, delay::SIZE, WHAT, |at| {
-        let field = |off: u32| exe.u32_at_rva(entry_field(at, off, WHAT)?, WHAT);
+        let field = |off: u32| exe.u32_at_rva(rva_plus(at, off, WHAT)?, WHAT);
         let name = field(delay::NAME)?;
         if name == 0 {
             return Ok(None);
@@ -165,20 +180,59 @@ fn read_table(
     next: impl Fn(u32) -> Result<Option<Descriptor>, LoadError>,
 ) -> Result<Vec<ImportDll>, LoadError> {
     let mut dlls = Vec::new();
-    for i in 0..MAX_DLLS {
-        let at = entry_field(start, i * size, what)?;
-        let Some(d) = next(at)? else {
+    loop {
+        // At most the DLL cap, checked below before each push.
+        let i = dlls.len() as u32;
+        let in_descriptor = |e: LoadError| e.in_context(format_args!("descriptor {i}"));
+        // Descriptor i - 1 was read inside the image (under 2^30 bytes) and
+        // i is at most the DLL cap, so this cannot overflow.
+        let at = start + i * size;
+        let Some(d) = next(at).map_err(in_descriptor)? else {
             return Ok(dlls);
         };
-        dlls.push(ImportDll {
-            dll: exe.c_str_at_rva(d.name, MAX_NAME_LEN, what)?,
-            functions: read_thunks(exe, budget, &d, what)?,
-        });
+        if i == budget.max_dlls {
+            return Err(malformed(
+                what,
+                format!("more than {} DLLs or no terminating entry", budget.max_dlls),
+            ));
+        }
+        // The system loader stops at a descriptor without a name or slots;
+        // anything but the all-zero terminator like that is a corrupt table.
+        if d.name == 0 {
+            return Err(malformed(what, format!("descriptor {i} has no DLL name")));
+        }
+        let dll = read_name(exe, budget, d.name, what).map_err(in_descriptor)?;
+        if d.slots == 0 {
+            return Err(malformed(
+                what,
+                format!("descriptor {i} ({dll}) has no address slots"),
+            ));
+        }
+        let functions = read_thunks(exe, budget, &d, what)
+            .map_err(|e| e.in_context(format_args!("descriptor {i} ({dll})")))?;
+        dlls.push(ImportDll { dll, functions });
     }
-    Err(LoadError::Malformed {
-        what,
-        detail: format!("more than {MAX_DLLS} DLLs or no terminating entry"),
-    })
+}
+
+/// A DLL or function name at `rva`, charged to the name budget. An empty
+/// name cannot be imported, so it is a corrupt table.
+fn read_name(
+    exe: &Executable,
+    budget: &mut Budget,
+    rva: u32,
+    what: &'static str,
+) -> Result<String, LoadError> {
+    let name = exe.c_str_at_rva(rva, MAX_NAME_LEN, what)?;
+    if name.is_empty() {
+        return Err(malformed(what, format!("empty name at RVA {rva:#x}")));
+    }
+    budget.name_bytes = budget.name_bytes.checked_sub(name.len()).ok_or_else(|| {
+        malformed(
+            what,
+            format!("more than {MAX_NAME_BYTES} bytes of names, at RVA {rva:#x}"),
+        )
+    })?;
+    Ok(name)
 }
 
 fn read_thunks(
@@ -188,85 +242,73 @@ fn read_thunks(
     what: &'static str,
 ) -> Result<Vec<Import>, LoadError> {
     let mut functions = Vec::new();
-    for i in 0.. {
-        let offset = entry_offset(i, what)?;
-        let thunk = exe.u64_at_rva(entry_field(d.lookup, offset, what)?, what)?;
+    // Stepping offsets, not multiplying an index, so nothing can overflow.
+    for offset in (0..=u32::MAX).step_by(THUNK_SIZE as usize) {
+        // Thunk `offset - 8` was read inside the image (under 2^30 bytes),
+        // so this cannot overflow.
+        let thunk = exe.u64_at_rva(d.lookup + offset, what)?;
         if thunk == 0 {
             return Ok(functions);
         }
-        budget.0 = budget
-            .0
-            .checked_sub(1)
-            .ok_or_else(|| LoadError::Malformed {
+        budget.imports = budget.imports.checked_sub(1).ok_or_else(|| {
+            malformed(
                 what,
-                detail: format!("more than {MAX_TOTAL_IMPORTS} imported functions"),
-            })?;
+                format!("more than {MAX_TOTAL_IMPORTS} imported functions"),
+            )
+        })?;
         functions.push(Import {
-            symbol: symbol(exe, thunk, what)?,
+            symbol: symbol(exe, budget, thunk, what)?,
             slot_rva: slot_rva(exe, d.slots, offset, what)?,
         });
     }
-    unreachable!("the loop returns or errors before i overflows")
+    unreachable!("the import budget ends the walk long before 2^29 thunks")
 }
 
-fn symbol(exe: &Executable, thunk: u64, what: &'static str) -> Result<Symbol, LoadError> {
+fn symbol(
+    exe: &Executable,
+    budget: &mut Budget,
+    thunk: u64,
+    what: &'static str,
+) -> Result<Symbol, LoadError> {
     if thunk & ORDINAL_FLAG != 0 {
         if thunk & ORDINAL_RESERVED != 0 {
-            return Err(LoadError::Malformed {
+            return Err(malformed(
                 what,
-                detail: format!("ordinal thunk {thunk:#x} has reserved bits set"),
-            });
+                format!("ordinal thunk {thunk:#x} has reserved bits set"),
+            ));
         }
         return Ok(Symbol::Ordinal((thunk & ORDINAL_MASK) as u16));
     }
-    let hint_name = u32::try_from(thunk).map_err(|_| LoadError::Malformed {
-        what,
-        detail: format!("name thunk {thunk:#x} is not an RVA"),
-    })?;
-    let name_rva = entry_field(hint_name, HINT_SIZE, what)?;
-    Ok(Symbol::Name(exe.c_str_at_rva(
-        name_rva,
-        MAX_NAME_LEN,
-        what,
-    )?))
+    let hint_name = u32::try_from(thunk)
+        .map_err(|_| malformed(what, format!("name thunk {thunk:#x} is not an RVA")))?;
+    let name_rva = rva_plus(hint_name, HINT_SIZE, what)?;
+    Ok(Symbol::Name(read_name(exe, budget, name_rva, what)?))
 }
 
 /// The address slot `offset` bytes into a slot table, checked to lie inside
-/// the image: the host writes a function address there.
+/// one section: the host writes a function address there, so it must not
+/// land in the headers, a gap between sections or past the image.
 fn slot_rva(
     exe: &Executable,
     slots: u32,
     offset: u32,
     what: &'static str,
 ) -> Result<u32, LoadError> {
-    slots
-        .checked_add(offset)
-        .filter(|s| {
-            s.checked_add(THUNK_SIZE)
-                .is_some_and(|end| end <= exe.size_of_image)
-        })
-        .ok_or_else(|| LoadError::Malformed {
+    let slot = exe.check_span(
+        u64::from(slots) + u64::from(offset),
+        u64::from(THUNK_SIZE),
+        what,
+    )?;
+    let in_one_section = exe
+        .section_of(slot)
+        .is_some_and(|s| s.rva_range().end >= u64::from(slot) + u64::from(THUNK_SIZE));
+    if !in_one_section {
+        return Err(malformed(
             what,
-            detail: format!("address slot at {slots:#x} + {offset:#x} is outside the image"),
-        })
-}
-
-/// Byte offset of thunk `i`, with overflow as an error.
-fn entry_offset(i: u32, what: &'static str) -> Result<u32, LoadError> {
-    i.checked_mul(THUNK_SIZE)
-        .ok_or_else(|| LoadError::Malformed {
-            what,
-            detail: "thunk table without end".into(),
-        })
-}
-
-/// `base + offset` as an RVA, with overflow as an error.
-fn entry_field(base: u32, offset: u32, what: &'static str) -> Result<u32, LoadError> {
-    base.checked_add(offset)
-        .ok_or_else(|| LoadError::Malformed {
-            what,
-            detail: format!("RVA {base:#x} + {offset:#x} overflows"),
-        })
+            format!("address slot at {slot:#x} is not inside one section"),
+        ));
+    }
+    Ok(slot)
 }
 
 /// How the imports of an executable are served.
@@ -312,6 +354,7 @@ pub fn bind<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pe::sec;
     use crate::testpe::{self, put32, put64, TestPe};
 
     fn parse(f: &[u8]) -> Result<Executable<'_>, LoadError> {
@@ -466,14 +509,17 @@ mod tests {
         // The file has 4 imports; with room for only 1 the walk must stop.
         let file = TestPe::new().with_imports().build();
         let exe = parse(&file).unwrap();
-        let mut budget = Budget(1);
+        let mut budget = Budget {
+            imports: 1,
+            ..Budget::default()
+        };
         let e = read_imports(&exe, &mut budget).unwrap_err();
         assert!(e.to_string().contains("imported functions"), "{e}");
         // The default budget covers the file, delay imports included.
         let mut budget = Budget::default();
         read_imports(&exe, &mut budget).unwrap();
         read_delay_imports(&exe, &mut budget).unwrap();
-        assert_eq!(budget.0, MAX_TOTAL_IMPORTS - 4);
+        assert_eq!(budget.imports, MAX_TOTAL_IMPORTS - 4);
     }
 
     #[test]
@@ -488,5 +534,229 @@ mod tests {
         assert_eq!(b.stubbed["xmem.dll"], ["xmem.dll!XMemFree"]);
         assert_eq!(b.stubbed["ordinals.dll"], ["ordinals.dll!#7"]);
         assert_eq!(b.stubbed["late.dll"], ["late.dll!LateCall"]);
+    }
+
+    /// File offset of field `off` of import descriptor `index`.
+    fn descriptor(index: u32, off: u32) -> usize {
+        testpe::rdata_file(testpe::IMPORT_DESCRIPTORS + index * desc::SIZE + off)
+    }
+
+    fn import_err(patch: impl FnOnce(&mut Vec<u8>)) -> String {
+        let mut f = TestPe::new().with_imports().build();
+        patch(&mut f);
+        parse(&f).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn descriptor_without_a_name_is_refused() {
+        let e = import_err(|f| put32(f, descriptor(1, desc::NAME), 0));
+        assert!(e.contains("descriptor 1 has no DLL name"), "{e}");
+    }
+
+    #[test]
+    fn descriptor_without_slots_is_refused() {
+        // Without slots, then without slots or a lookup table: only an
+        // all-zero descriptor ends the table.
+        let e = import_err(|f| put32(f, descriptor(1, desc::SLOTS), 0));
+        assert!(
+            e.contains("descriptor 1 (Ordinals.dll) has no address slots"),
+            "{e}"
+        );
+        let e = import_err(|f| {
+            put32(f, descriptor(1, desc::SLOTS), 0);
+            put32(f, descriptor(1, desc::LOOKUP), 0);
+        });
+        assert!(
+            e.contains("descriptor 1 (Ordinals.dll) has no address slots"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn slots_must_lie_inside_one_section() {
+        // In the headers, and straddling the end of .data into a gap.
+        for slots in [0x100, TestPe::DATA_RVA + 0x1fc] {
+            let e = import_err(|f| put32(f, descriptor(1, desc::SLOTS), slots));
+            assert!(e.contains("not inside one section"), "{slots:#x}: {e}");
+        }
+    }
+
+    #[test]
+    fn single_slot_outside_the_image_is_refused() {
+        for slots in [u32::MAX - 4, TestPe::SIZE_OF_IMAGE - 4] {
+            let e = import_err(|f| put32(f, descriptor(1, desc::SLOTS), slots));
+            assert!(e.contains("outside the image"), "{slots:#x}: {e}");
+        }
+    }
+
+    #[test]
+    fn slot_ending_at_the_image_end_is_accepted() {
+        let mut f = TestPe::new().with_imports().build();
+        // .reloc's memory reaches the image's end, so the slot is in a section.
+        put32(
+            &mut f,
+            testpe::section_header(testpe::RELOC_SECTION) + sec::VIRTUAL_SIZE,
+            0x1000,
+        );
+        let last = TestPe::SIZE_OF_IMAGE - THUNK_SIZE;
+        put32(&mut f, descriptor(1, desc::SLOTS), last);
+        let exe = parse(&f).unwrap();
+        assert_eq!(exe.imports[1].functions[0].slot_rva, last);
+    }
+
+    #[test]
+    fn hint_rva_overflow_is_refused() {
+        let e = import_err(|f| {
+            put64(
+                f,
+                testpe::rdata_file(testpe::LOOKUP_XMEM),
+                u64::from(u32::MAX - 1),
+            )
+        });
+        assert!(e.contains("overflows"), "{e}");
+    }
+
+    #[test]
+    fn delay_descriptor_field_overflow_is_refused() {
+        let mut f = TestPe::new().with_imports().build();
+        testpe::set_directory(&mut f, dir::DELAY_IMPORT, u32::MAX - 1, delay::SIZE);
+        let e = parse(&f).unwrap_err().to_string();
+        assert!(e.contains("overflows"), "{e}");
+    }
+
+    #[test]
+    fn name_thunk_above_u32_is_refused() {
+        let e = import_err(|f| {
+            put64(
+                f,
+                testpe::rdata_file(testpe::LOOKUP_XMEM),
+                1 << 32 | u64::from(testpe::rdata_rva(testpe::HINT_ALLOC)),
+            )
+        });
+        assert!(e.contains("not an RVA"), "{e}");
+    }
+
+    #[test]
+    fn ordinal_reserved_bits_are_checked_across_bits_16_to_62() {
+        for bit in [16, 40, 62] {
+            let e = import_err(|f| {
+                put64(
+                    f,
+                    testpe::rdata_file(testpe::LOOKUP_ORDINALS),
+                    ORDINAL_FLAG | 1 << bit | 7,
+                )
+            });
+            assert!(e.contains("reserved bits"), "bit {bit}: {e}");
+        }
+    }
+
+    #[test]
+    fn ordinal_uses_all_16_bits() {
+        const WIDE_ORDINAL: u16 = 0xfffe;
+        let mut f = TestPe::new().with_imports().build();
+        put64(
+            &mut f,
+            testpe::rdata_file(testpe::LOOKUP_ORDINALS),
+            ORDINAL_FLAG | u64::from(WIDE_ORDINAL),
+        );
+        let exe = parse(&f).unwrap();
+        assert_eq!(
+            exe.imports[1].functions[0].symbol,
+            Symbol::Ordinal(WIDE_ORDINAL)
+        );
+    }
+
+    #[test]
+    fn thunk_errors_name_the_descriptor_and_dll() {
+        let e = import_err(|f| {
+            put64(
+                f,
+                testpe::rdata_file(testpe::LOOKUP_ORDINALS),
+                ORDINAL_FLAG | 1 << 20 | 7,
+            )
+        });
+        assert!(e.contains("descriptor 1 (Ordinals.dll): "), "{e}");
+    }
+
+    #[test]
+    fn dll_count_is_capped() {
+        let file = TestPe::new().with_imports().build();
+        let exe = parse(&file).unwrap();
+        let mut budget = Budget {
+            max_dlls: 2,
+            ..Budget::default()
+        };
+        assert_eq!(read_imports(&exe, &mut budget).unwrap().len(), 2);
+        let mut budget = Budget {
+            max_dlls: 1,
+            ..Budget::default()
+        };
+        let e = read_imports(&exe, &mut budget).unwrap_err();
+        assert!(e.to_string().contains("more than 1 DLLs"), "{e}");
+    }
+
+    #[test]
+    fn name_bytes_are_capped() {
+        // Every name of the import table, then one byte less.
+        let names = ["xmem.dll", "XMemAlloc", "XMemFree", "Ordinals.dll"];
+        let total: usize = names.iter().map(|n| n.len()).sum();
+        let file = TestPe::new().with_imports().build();
+        let exe = parse(&file).unwrap();
+        let mut budget = Budget {
+            name_bytes: total,
+            ..Budget::default()
+        };
+        read_imports(&exe, &mut budget).unwrap();
+        assert_eq!(budget.name_bytes, 0);
+        let mut budget = Budget {
+            name_bytes: total - 1,
+            ..Budget::default()
+        };
+        let e = read_imports(&exe, &mut budget).unwrap_err();
+        assert!(e.to_string().contains("bytes of names"), "{e}");
+    }
+
+    /// The import test file with .rdata's memory twice its file data, so
+    /// RVAs from `RDATA_SIZE` on are zero fill.
+    fn rdata_with_zero_fill() -> Vec<u8> {
+        let mut f = TestPe::new().with_imports().build();
+        put32(
+            &mut f,
+            testpe::section_header(testpe::RDATA_SECTION) + sec::VIRTUAL_SIZE,
+            2 * testpe::RDATA_SIZE,
+        );
+        f
+    }
+
+    #[test]
+    fn name_ending_in_zero_fill_is_read() {
+        const NAME: &str = "Zero.dll";
+        let mut f = rdata_with_zero_fill();
+        // No terminator in the file: the zero fill after it ends the name.
+        let at = testpe::RDATA_SIZE - NAME.len() as u32;
+        f[testpe::rdata_file(at)..][..NAME.len()].copy_from_slice(NAME.as_bytes());
+        put32(&mut f, descriptor(1, desc::NAME), testpe::rdata_rva(at));
+        assert_eq!(parse(&f).unwrap().imports[1].dll, NAME);
+    }
+
+    #[test]
+    fn empty_names_are_refused() {
+        let in_zero_fill = testpe::rdata_rva(testpe::RDATA_SIZE + 0x100);
+        let mut f = rdata_with_zero_fill();
+        put32(&mut f, descriptor(1, desc::NAME), in_zero_fill);
+        let e = parse(&f).unwrap_err().to_string();
+        assert!(
+            e.contains("descriptor 1: ") && e.contains("empty name"),
+            "{e}"
+        );
+
+        let mut f = rdata_with_zero_fill();
+        put64(
+            &mut f,
+            testpe::rdata_file(testpe::LOOKUP_XMEM),
+            u64::from(in_zero_fill),
+        );
+        let e = parse(&f).unwrap_err().to_string();
+        assert!(e.contains("empty name"), "{e}");
     }
 }

@@ -70,4 +70,23 @@ impl fmt::Display for LoadError {
     }
 }
 
+impl LoadError {
+    /// The error with `context` (which entry of a table was being read) put
+    /// before its detail. A truncation names a file offset, which says where
+    /// already, so it is returned unchanged.
+    pub(crate) fn in_context(self, context: impl fmt::Display) -> LoadError {
+        match self {
+            LoadError::Malformed { what, detail } => LoadError::Malformed {
+                what,
+                detail: format!("{context}: {detail}"),
+            },
+            LoadError::Unsupported { what, detail } => LoadError::Unsupported {
+                what,
+                detail: format!("{context}: {detail}"),
+            },
+            truncated @ LoadError::Truncated { .. } => truncated,
+        }
+    }
+}
+
 impl std::error::Error for LoadError {}

@@ -11,13 +11,12 @@
 
 use crate::imports::{delay, desc, HINT_SIZE, ORDINAL_FLAG, THUNK_SIZE};
 use crate::pe::{
-    coff, dir, opt, scn, sec, COFF_HEADER_SIZE, DATA_DIRECTORY_SIZE, DOS_LFANEW, MACHINE_X86_64,
-    MAX_DATA_DIRECTORIES, PE32_PLUS_MAGIC, PE_SIGNATURE, SECTION_HEADER_SIZE,
+    coff, dd, dir, opt, scn, sec, COFF_HEADER_SIZE, DATA_DIRECTORY_SIZE, DOS_LFANEW, DOS_MAGIC,
+    MACHINE_X86_64, MAX_DATA_DIRECTORIES, PE32_PLUS_MAGIC, PE_SIGNATURE, SECTION_HEADER_SIZE,
 };
 use crate::reloc::{BLOCK_HEADER_SIZE, BLOCK_SIZE_FIELD, ENTRY_SIZE, REL_DIR64, TYPE_SHIFT};
 use crate::tls::field as tls_field;
 
-const DOS_MAGIC: u16 = 0x5a4d;
 const FILE_ALIGNMENT: u32 = 0x200;
 const SECTION_ALIGNMENT: u32 = 0x1000;
 const PE_OFFSET: usize = 0x80;
@@ -35,7 +34,9 @@ const WINDOWS_GUI_SUBSYSTEM: u16 = 2;
 
 /// Header indexes of the sections.
 pub const TEXT_SECTION: usize = 0;
+pub const RDATA_SECTION: usize = 1;
 pub const DATA_SECTION: usize = 2;
+pub const RELOC_SECTION: usize = 3;
 const SECTION_COUNT: u16 = 4;
 
 const TEXT_FILE: usize = 0x400;
@@ -52,7 +53,7 @@ pub const IMPORT_DESCRIPTORS: u32 = 0x000;
 pub const NAME_XMEM: u32 = 0x080;
 const NAME_ORDINALS: u32 = 0x090;
 const NAME_LATE: u32 = 0x0a0;
-const LOOKUP_XMEM: u32 = 0x100;
+pub const LOOKUP_XMEM: u32 = 0x100;
 pub const LOOKUP_ORDINALS: u32 = 0x140;
 const LOOKUP_LATE: u32 = 0x160;
 pub const HINT_ALLOC: u32 = 0x180;
@@ -334,8 +335,12 @@ fn write_tls(f: &mut [u8]) {
         rdata_file(TLS_CALLBACKS),
         va(TestPe::TEXT_RVA + TLS_CALLBACK_IN_TEXT),
     );
-    const TLS_DIRECTORY_SIZE: u32 = 40;
-    set_directory(f, dir::TLS, rdata_rva(TLS_DIRECTORY), TLS_DIRECTORY_SIZE);
+    set_directory(
+        f,
+        dir::TLS,
+        rdata_rva(TLS_DIRECTORY),
+        tls_field::DIRECTORY_SIZE,
+    );
 }
 
 /// File offset of section header `index`.
@@ -361,8 +366,8 @@ pub fn data_file(rva: u32) -> usize {
 /// Points data directory `index` at `rva`, `size` bytes long.
 pub fn set_directory(f: &mut [u8], index: usize, rva: u32, size: u32) {
     let at = OPT + opt::DATA_DIRECTORIES + index * DATA_DIRECTORY_SIZE;
-    put32(f, at, rva);
-    put32(f, at + 4, size);
+    put32(f, at + dd::RVA, rva);
+    put32(f, at + dd::SIZE, size);
 }
 
 pub fn put16(f: &mut [u8], at: usize, v: u16) {
