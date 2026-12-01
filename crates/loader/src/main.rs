@@ -11,8 +11,9 @@ const USAGE: &str = "\
 usage:
   anaconda-loader census <executable>
       Checks that the executable loads (headers, sections, imports, delay
-      imports, relocations, TLS, layout) and prints its sections and every
-      import by DLL. Every import is a loud stub until the host implements it.";
+      imports, relocations, TLS, layout) and prints its sections with their
+      page protection, and every import by DLL. Every import is a loud stub
+      until the host implements it.";
 
 fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
@@ -49,8 +50,12 @@ fn run(args: Vec<String>) -> Result<(), String> {
     );
     println!("{} sections:", exe.sections.len());
     for s in &exe.sections {
+        // A W+X section is a census finding first; loading refuses it.
+        let protection = s
+            .protection()
+            .map_or_else(|_| "W+X (load refuses it)".to_string(), |p| p.to_string());
         println!(
-            "  {:<8} rva {:#010x} size {:#010x} flags {:#010x}",
+            "  {:<8} rva {:#010x} size {:#010x} flags {:#010x} {protection}",
             s.name,
             s.virtual_address,
             s.memory_size(),

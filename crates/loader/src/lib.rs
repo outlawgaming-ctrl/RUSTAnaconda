@@ -24,7 +24,7 @@ pub(crate) mod testpe;
 pub mod tls;
 
 pub use imports::{Import, ImportDll, Symbol};
-pub use pe::{Executable, Section};
+pub use pe::{Executable, Protection, Section};
 
 use std::fmt;
 
