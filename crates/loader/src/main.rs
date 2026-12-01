@@ -102,8 +102,9 @@ fn print_exceptions(exe: &Executable) -> Result<(), String> {
         .map(|(v, n)| format!("v{v}: {n}"))
         .collect();
     println!(
-        "exception table: {} functions; unwind versions {}; {} chained ({} to a parent with a handler); {} v2 with epilogs",
+        "exception table: {} functions, {} distinct unwind infos; unwind versions {}; {} chained ({} to a parent with a handler); {} v2 with epilogs",
         census.functions,
+        census.unwind_infos,
         if versions.is_empty() { "none".to_string() } else { versions.join(", ") },
         census.chained,
         census.chained_to_handler,

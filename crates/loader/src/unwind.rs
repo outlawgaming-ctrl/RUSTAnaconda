@@ -1,7 +1,17 @@
-//! UNWIND_INFO, versions 1 and 2, as Microsoft's x64 exception-handling
-//! documentation describes it: the prolog's unwind codes, the frame
-//! register, an exception or termination handler with its language data,
-//! or a chained parent entry.
+//! UNWIND_INFO: the prolog's unwind codes, the frame register, an
+//! exception or termination handler with its language data, or a chained
+//! parent entry. Version 1 is read as Microsoft's public x64
+//! exception-handling documentation describes it.
+//!
+//! Version 2 adds epilog descriptors (op 6) at the front of the code
+//! array. Microsoft's public documentation does not describe them, so
+//! their layout here (`add_epilog`) is unverified: no real file has been
+//! compared against it (the one title checked so far has no version 2
+//! entries), and llvm-readobj 18 crashes on any version 2 UNWIND_INFO, so
+//! it cannot cross-check them either. Only this module's own tests check
+//! the layout until a newer llvm-readobj (one that prints UOP_Epilog) is
+//! available to compare against. The census counts version 2 functions so
+//! a file that has them shows up.
 //!
 //! A parser and census only. On Windows the system unwinds title frames
 //! from the registered table; this module checks that every entry can be
@@ -10,7 +20,7 @@
 use crate::pdata::{self, field as entry_field, RuntimeFunction};
 use crate::pe::{malformed as malformed_in, Executable};
 use crate::LoadError;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 const WHAT: &str = "unwind info";
 
@@ -179,7 +189,9 @@ pub struct UnwindInfo {
     pub codes: Vec<UnwindCode>,
     /// Version 2: bytes of each epilog, if the function lists epilogs.
     pub epilog_size: Option<u8>,
-    /// Version 2: where each epilog starts, as bytes before the function's end.
+    /// Version 2: where each epilog starts, as bytes before the function's
+    /// end. Each is at least `epilog_size`; [`census`] also checks that it
+    /// is inside the function, which `parse` alone cannot know.
     pub epilogs: Vec<u16>,
     /// The handler or the chained parent.
     pub tail: Tail,
@@ -240,21 +252,6 @@ pub fn parse(exe: &Executable, rva: u32) -> Result<UnwindInfo, LoadError> {
     })
 }
 
-/// The unwind info at `rva` and every chained parent's, from the
-/// function's own to the primary one, following at most `max_depth` links.
-pub fn chain(exe: &Executable, rva: u32, max_depth: u32) -> Result<Vec<UnwindInfo>, LoadError> {
-    let mut infos = vec![parse(exe, rva)?];
-    while let Tail::Chained(parent) = infos.last().expect("one info").tail {
-        if infos.len() as u32 > max_depth {
-            return Err(malformed(format!(
-                "chain from {rva:#x} is longer than {max_depth} links (a loop?)"
-            )));
-        }
-        infos.push(parse(exe, parent.unwind_info)?);
-    }
-    Ok(infos)
-}
-
 /// Counts over every function's unwind info.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Census {
@@ -275,6 +272,9 @@ pub struct Census {
     pub chained_to_handler: usize,
     /// Version 2 functions that list epilogs.
     pub with_epilogs: usize,
+    /// Unwind infos parsed, chained parents included: each distinct one
+    /// once, however many functions share it.
+    pub unwind_infos: usize,
 }
 
 impl Census {
@@ -285,7 +285,12 @@ impl Census {
 }
 
 /// Parses every function's unwind info, following chains at most
-/// `max_depth` links, and counts versions, chains and handlers.
+/// `max_depth` links, checks that version 2 epilogs lie inside their
+/// function, and counts versions, chains and handlers.
+///
+/// Each distinct unwind info is parsed and its chain resolved once, so
+/// functions that share an info or a deep chain cost no more than
+/// functions that do not.
 pub fn census(
     exe: &Executable,
     functions: &[RuntimeFunction],
@@ -295,17 +300,18 @@ pub fn census(
         functions: functions.len(),
         ..Census::default()
     };
+    let mut resolver = Resolver::new(exe, max_depth);
     for f in functions {
-        let infos = chain(exe, f.unwind_info, max_depth)
+        let own = resolver
+            .resolve(f.unwind_info)
+            .and_then(|own| check_epilogs(f, own.farthest_epilog).map(|()| own))
             .map_err(|e| e.in_context(format_args!("function {:#x}", f.begin)))?;
-        let own = &infos[0];
         *census.versions.entry(own.version).or_default() += 1;
-        if !own.epilogs.is_empty() {
+        if own.farthest_epilog.is_some() {
             census.with_epilogs += 1;
         }
-        let primary = infos.last().expect("one info");
-        match (own.tail, primary.tail) {
-            (Tail::Handler { handler, .. }, _) => {
+        match (own.handler, own.parent) {
+            (Some(handler), _) => {
                 *census.handlers.entry(handler).or_default() += 1;
                 if own.flags & flag::EXCEPTION_HANDLER != 0 {
                     census.exception_handlers += 1;
@@ -314,15 +320,130 @@ pub fn census(
                     census.termination_handlers += 1;
                 }
             }
-            (Tail::Chained(_), Tail::Handler { .. }) => {
+            (None, Some(_)) => {
                 census.chained += 1;
-                census.chained_to_handler += 1;
+                if own.primary_handler {
+                    census.chained_to_handler += 1;
+                }
             }
-            (Tail::Chained(_), _) => census.chained += 1,
-            (Tail::None, _) => {}
+            (None, None) => {}
         }
     }
+    census.unwind_infos = resolver.parsed;
     Ok(census)
+}
+
+/// What the census keeps of one unwind info once its chain is resolved.
+#[derive(Clone, Copy)]
+struct Resolved {
+    version: u8,
+    flags: u8,
+    /// Version 2: the largest epilog distance from the function's end.
+    farthest_epilog: Option<u16>,
+    /// The handler RVA, when this info names one.
+    handler: Option<u32>,
+    /// The parent entry, when this info is chained.
+    parent: Option<RuntimeFunction>,
+    /// Chain links from this info to its primary one.
+    links: u32,
+    /// Whether the primary info names a handler.
+    primary_handler: bool,
+}
+
+impl Resolved {
+    /// `info` on its own; [`Resolver::resolve`] fills in the chain fields.
+    fn own(info: &UnwindInfo) -> Self {
+        let (handler, parent) = match info.tail {
+            Tail::None => (None, None),
+            Tail::Handler { handler, .. } => (Some(handler), None),
+            Tail::Chained(parent) => (None, Some(parent)),
+        };
+        Resolved {
+            version: info.version,
+            flags: info.flags,
+            farthest_epilog: info.epilogs.iter().max().copied(),
+            handler,
+            parent,
+            links: 0,
+            primary_handler: handler.is_some(),
+        }
+    }
+}
+
+/// Resolves unwind infos for the census, each once.
+struct Resolver<'e, 'a> {
+    exe: &'e Executable<'a>,
+    /// Most chain links followed from one info.
+    max_depth: u32,
+    /// Every info resolved so far, by RVA.
+    resolved: HashMap<u32, Resolved>,
+    /// Infos parsed so far.
+    parsed: usize,
+}
+
+impl<'e, 'a> Resolver<'e, 'a> {
+    fn new(exe: &'e Executable<'a>, max_depth: u32) -> Self {
+        Resolver {
+            exe,
+            max_depth,
+            resolved: HashMap::new(),
+            parsed: 0,
+        }
+    }
+
+    /// The info at `rva` with its chain resolved, from `resolved` when it
+    /// is there. Otherwise parses each info up the chain until one already
+    /// resolved or the primary one, refusing more than `max_depth` links
+    /// (which also ends a loop), and records each.
+    fn resolve(&mut self, rva: u32) -> Result<Resolved, LoadError> {
+        let max_depth = self.max_depth;
+        let too_long = || {
+            malformed(format!(
+                "chain from {rva:#x} is longer than {max_depth} links (a loop?)"
+            ))
+        };
+        let mut pending: Vec<(u32, Resolved)> = Vec::new();
+        let mut next = Some(rva);
+        while let Some(at) = next.filter(|at| !self.resolved.contains_key(at)) {
+            // Every pending info is chained, so this many links are taken.
+            if pending.len() as u32 > max_depth {
+                return Err(too_long());
+            }
+            let own = Resolved::own(&parse(self.exe, at)?);
+            self.parsed += 1;
+            next = own.parent.map(|p| p.unwind_info);
+            pending.push((at, own));
+        }
+        // From the primary end back to `rva`, so each parent is resolved
+        // first.
+        for (at, mut own) in pending.into_iter().rev() {
+            if let Some(parent) = own.parent {
+                let up = self.resolved[&parent.unwind_info];
+                check_epilogs(&parent, up.farthest_epilog)
+                    .map_err(|e| e.in_context("chained parent"))?;
+                own.links = up.links + 1;
+                if own.links > max_depth {
+                    return Err(too_long());
+                }
+                own.primary_handler = up.primary_handler;
+            }
+            self.resolved.insert(at, own);
+        }
+        Ok(self.resolved[&rva])
+    }
+}
+
+/// Checks that version 2 epilogs lie inside `f`: the farthest one starts
+/// no more than the function's length before its end.
+fn check_epilogs(f: &RuntimeFunction, farthest: Option<u16>) -> Result<(), LoadError> {
+    let length = f.end.saturating_sub(f.begin);
+    match farthest {
+        Some(distance) if u32::from(distance) > length => Err(malformed(format!(
+            "epilog {distance:#x} bytes before the end of {:#x}..{:#x} starts before the function",
+            f.begin, f.end
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// The decoded code array.
@@ -421,8 +542,11 @@ fn decode(
                 0,
             ),
             op::PUSH_MACHFRAME => return Err(bad(format!("machine frame with op info {info}"))),
+            op::EPILOG if version >= EPILOG_VERSION && !out.codes.is_empty() => {
+                return Err(bad("epilog descriptor after the prolog codes".into()))
+            }
             op::EPILOG if version >= EPILOG_VERSION => {
-                add_epilog(&mut out, prolog_offset, info);
+                add_epilog(&mut out, prolog_offset, info).map_err(bad)?;
                 i += 1;
                 continue;
             }
@@ -450,22 +574,31 @@ fn decode(
 /// epilog shares and, with [`EPILOG_AT_END`], an epilog ending the
 /// function; each later one gives an epilog's start as a 12-bit distance
 /// before the function's end (low 8 bits in the offset byte, high 4 in the
-/// op info). A distance of 0 describes no epilog: it pads the list.
-fn add_epilog(out: &mut Decoded, offset_byte: u8, info: u8) {
-    match out.epilog_size {
-        None => {
-            out.epilog_size = Some(offset_byte);
-            if info & EPILOG_AT_END != 0 {
-                out.epilogs.push(u16::from(offset_byte));
-            }
+/// op info). A distance of 0 describes no epilog: it pads the list. A
+/// distance shorter than the epilog size would run past the function's
+/// end, and is refused.
+///
+/// This layout is not in Microsoft's public documentation and has not been
+/// checked against a real file (see the module documentation).
+fn add_epilog(out: &mut Decoded, offset_byte: u8, info: u8) -> Result<(), String> {
+    let Some(size) = out.epilog_size else {
+        out.epilog_size = Some(offset_byte);
+        if info & EPILOG_AT_END != 0 {
+            out.epilogs.push(u16::from(offset_byte));
         }
-        Some(_) => {
-            let distance = u16::from(offset_byte) | u16::from(info) << 8;
-            if distance != 0 {
-                out.epilogs.push(distance);
-            }
-        }
+        return Ok(());
+    };
+    let distance = u16::from(offset_byte) | u16::from(info) << 8;
+    if distance == 0 {
+        return Ok(());
     }
+    if distance < u16::from(size) {
+        return Err(format!(
+            "epilog {distance:#x} bytes before the end is shorter than the {size}-byte epilog"
+        ));
+    }
+    out.epilogs.push(distance);
+    Ok(())
 }
 
 /// The handler or parent entry at `at`, as `flags` says.
@@ -499,7 +632,7 @@ fn malformed(detail: String) -> LoadError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testpe::{self, put32, TestPe};
+    use crate::testpe::{self, put16, put32, TestPe};
 
     /// Unwind codes as slots: (prolog offset, op, op info).
     const fn code(offset: u8, operation: u8, info: u8) -> u16 {
@@ -569,14 +702,12 @@ mod tests {
             info.tail,
             Tail::Handler {
                 handler: TestPe::HANDLER_THUNK_RVA,
-                data: handled.unwind_info + 8 + 4,
+                data: handled.unwind_info + field::CODES + 2 * CODE_SIZE + HANDLER_SIZE,
             }
         );
 
-        let infos = chain(&exe, chained.unwind_info, MAX_CHAIN_DEPTH).unwrap();
-        assert_eq!(infos.len(), 2);
-        assert_eq!(infos[0].tail, Tail::Chained(plain));
-        assert_eq!(infos[1], parse(&exe, plain.unwind_info).unwrap());
+        let info = parse(&exe, chained.unwind_info).unwrap();
+        assert_eq!(info.tail, Tail::Chained(plain));
     }
 
     #[test]
@@ -591,6 +722,165 @@ mod tests {
         assert_eq!(c.handlers, BTreeMap::from([(TestPe::HANDLER_THUNK_RVA, 1)]));
         assert_eq!(c.with_handler(), 1);
         assert_eq!((c.exception_handlers, c.termination_handlers), (1, 1));
+        assert_eq!(c.with_epilogs, 0);
+        // The chained function's parent is the plain function's info.
+        assert_eq!(c.unwind_infos, 3);
+    }
+
+    #[test]
+    fn census_splits_exception_and_termination_handlers() {
+        for (handler_flag, split) in [
+            (flag::EXCEPTION_HANDLER, (1, 0)),
+            (flag::TERMINATION_HANDLER, (0, 1)),
+        ] {
+            let mut f = TestPe::new().with_imports().with_pdata().build();
+            f[testpe::rdata_file(testpe::UNWIND_HANDLER)] = V1 | handler_flag << FLAGS_SHIFT;
+            let exe = Executable::parse(&f).unwrap();
+            let c = census(&exe, &exe.functions, MAX_CHAIN_DEPTH).unwrap();
+            assert_eq!(c.with_handler(), 1, "{handler_flag}");
+            assert_eq!(
+                (c.exception_handlers, c.termination_handlers),
+                split,
+                "{handler_flag}"
+            );
+        }
+    }
+
+    /// The test file with function 0's info rewritten as version 2 with
+    /// `epilogs` before its two prolog codes.
+    fn with_version_2_plain(epilogs: &[u16]) -> Vec<u8> {
+        let mut f = TestPe::new().with_imports().with_pdata().build();
+        let at = testpe::rdata_file(testpe::UNWIND_PLAIN);
+        let codes = at + field::CODES as usize;
+        let prolog = [code(5, op::ALLOC_SMALL, 4), code(1, op::PUSH_NONVOL, RBX)];
+        let slots: Vec<u16> = epilogs.iter().chain(&prolog).copied().collect();
+        f[at] = V2;
+        f[at + field::CODE_COUNT] = slots.len() as u8;
+        for (i, slot) in slots.iter().enumerate() {
+            put16(&mut f, codes + i * CODE_SIZE as usize, *slot);
+        }
+        f
+    }
+
+    #[test]
+    fn census_counts_version_2_epilogs() {
+        // One 1-byte epilog at the end of function 0.
+        let f = with_version_2_plain(&[code(1, op::EPILOG, EPILOG_AT_END)]);
+        let exe = Executable::parse(&f).unwrap();
+        let c = census(&exe, &exe.functions, MAX_CHAIN_DEPTH).unwrap();
+        assert_eq!(c.versions, BTreeMap::from([(1, 2), (2, 1)]));
+        assert_eq!(c.with_epilogs, 1);
+    }
+
+    #[test]
+    fn epilogs_must_lie_inside_the_function() {
+        // Function 0 is 0x10 bytes: an epilog 0x10 bytes before its end
+        // starts at its first byte; 0x11 bytes is before it.
+        let [plain, _, chained] = TestPe::functions();
+        let length = (plain.end - plain.begin) as u8;
+        let epilogs = |distance: u8| {
+            with_version_2_plain(&[
+                code(2, op::EPILOG, EPILOG_AT_END),
+                code(distance, op::EPILOG, 0),
+            ])
+        };
+        let f = epilogs(length);
+        let exe = Executable::parse(&f).unwrap();
+        assert!(census(&exe, &exe.functions, MAX_CHAIN_DEPTH).is_ok());
+        let f = epilogs(length + 1);
+        let exe = Executable::parse(&f).unwrap();
+        let e = census(&exe, &exe.functions, MAX_CHAIN_DEPTH)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(&format!("function {:#x}", plain.begin))
+                && e.contains("starts before the function"),
+            "{e}"
+        );
+        // The chained function's parent entry is checked too: here it
+        // names only the first 8 bytes of function 0.
+        let mut f = epilogs(length);
+        let parent = testpe::rdata_file(testpe::UNWIND_CHAINED) + field::CODES as usize;
+        put32(&mut f, parent + entry_field::END, plain.begin + 8);
+        let exe = Executable::parse(&f).unwrap();
+        let e = census(&exe, &exe.functions, MAX_CHAIN_DEPTH)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(&format!("function {:#x}", chained.begin))
+                && e.contains("chained parent")
+                && e.contains("starts before the function"),
+            "{e}"
+        );
+    }
+
+    /// Writes `count` chained infos at the start of
+    /// [`testpe::UNWIND_SCRATCH`], each the parent of the one before, the
+    /// last chained to function 0. Returns their RVAs, first to last.
+    fn scratch_chain(f: &mut [u8], count: u32) -> Vec<u32> {
+        const CHAINED_INFO_SIZE: u32 = field::CODES + entry_field::ENTRY_SIZE as u32;
+        let [plain, ..] = TestPe::functions();
+        let rvas: Vec<u32> = (0..count)
+            .map(|i| testpe::rdata_rva(testpe::UNWIND_SCRATCH + i * CHAINED_INFO_SIZE))
+            .collect();
+        for (i, &rva) in rvas.iter().enumerate() {
+            let at = testpe::rdata_file(rva - TestPe::RDATA_RVA);
+            f[at] = V1 | flag::CHAINED << FLAGS_SHIFT;
+            let parent = RuntimeFunction {
+                unwind_info: rvas.get(i + 1).copied().unwrap_or(plain.unwind_info),
+                ..plain
+            };
+            put_entry(f, at + field::CODES as usize, &parent);
+        }
+        rvas
+    }
+
+    fn put_entry(f: &mut [u8], at: usize, e: &RuntimeFunction) {
+        put32(f, at + entry_field::BEGIN, e.begin);
+        put32(f, at + entry_field::END, e.end);
+        put32(f, at + entry_field::UNWIND_INFO, e.unwind_info);
+    }
+
+    #[test]
+    fn census_parses_each_shared_info_once() {
+        // Many functions share one 4-link chain: each of its 5 infos is
+        // parsed once, not once per function.
+        const SHARERS: usize = 10_000;
+        let mut f = TestPe::new().with_imports().with_pdata().build();
+        let rvas = scratch_chain(&mut f, 4);
+        let exe = Executable::parse(&f).unwrap();
+        let [_, _, last] = TestPe::functions();
+        let sharer = RuntimeFunction {
+            unwind_info: rvas[0],
+            ..last
+        };
+        let c = census(&exe, &vec![sharer; SHARERS], MAX_CHAIN_DEPTH).unwrap();
+        assert_eq!((c.functions, c.chained), (SHARERS, SHARERS));
+        assert_eq!(c.unwind_infos, rvas.len() + 1);
+    }
+
+    #[test]
+    fn chain_depth_counts_links_already_resolved() {
+        let mut f = TestPe::new().with_imports().with_pdata().build();
+        let rvas = scratch_chain(&mut f, 4);
+        let exe = Executable::parse(&f).unwrap();
+        let [_, _, last] = TestPe::functions();
+        let via = |rva: u32| RuntimeFunction {
+            unwind_info: rva,
+            ..last
+        };
+        assert!(census(&exe, &[via(rvas[0])], 4).is_ok());
+        let e = census(&exe, &[via(rvas[0])], 3).unwrap_err().to_string();
+        assert!(e.contains("longer than 3 links"), "{e}");
+        // The 3-link chain from the second info is resolved first; the
+        // first info adds a fourth link on top of it.
+        let e = census(&exe, &[via(rvas[1]), via(rvas[0])], 3)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("longer than 3 links") && e.contains(&format!("function {:#x}", last.begin)),
+            "{e}"
+        );
     }
 
     #[test]
@@ -598,10 +888,8 @@ mod tests {
         // The chained function's parent becomes the function with a handler.
         let [_, handled, _] = TestPe::functions();
         let mut f = TestPe::new().with_imports().with_pdata().build();
-        let parent = testpe::rdata_file(testpe::UNWIND_CHAINED) + 4;
-        put32(&mut f, parent, handled.begin);
-        put32(&mut f, parent + 4, handled.end);
-        put32(&mut f, parent + 8, handled.unwind_info);
+        let parent = testpe::rdata_file(testpe::UNWIND_CHAINED) + field::CODES as usize;
+        put_entry(&mut f, parent, &handled);
         let exe = Executable::parse(&f).unwrap();
         let c = census(&exe, &exe.functions, MAX_CHAIN_DEPTH).unwrap();
         assert_eq!(
@@ -778,6 +1066,38 @@ mod tests {
     }
 
     #[test]
+    fn version_2_epilogs_come_before_the_prolog_codes() {
+        let e = scratch_err(
+            [V2, 1, 0],
+            &[
+                code(2, op::EPILOG, EPILOG_AT_END),
+                code(1, op::PUSH_NONVOL, RBX),
+                code(0, op::EPILOG, 0),
+            ],
+        );
+        assert!(
+            e.contains("code 2: epilog descriptor after the prolog codes"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn version_2_epilogs_fit_before_the_end() {
+        // A 4-byte epilog cannot start 3 bytes before the end; 4 is fine.
+        let e = scratch_err(
+            [V2, 0, 0],
+            &[code(4, op::EPILOG, EPILOG_AT_END), code(3, op::EPILOG, 0)],
+        );
+        assert!(e.contains("shorter than the 4-byte epilog"), "{e}");
+        let f = with_info(
+            [V2, 0, 0],
+            &[code(4, op::EPILOG, EPILOG_AT_END), code(4, op::EPILOG, 0)],
+            &[],
+        );
+        assert_eq!(parse_scratch(&f).unwrap().epilogs, [4, 4]);
+    }
+
+    #[test]
     fn version_2_first_descriptor_without_end_flag_lists_no_epilog() {
         let slots = [code(4, op::EPILOG, 0), code(0x40, op::EPILOG, 0)];
         let info = parse_scratch(&with_info([V2, 0, 0], &slots, &[])).unwrap();
@@ -856,24 +1176,30 @@ mod tests {
         // The chained function's info names itself as its parent: a loop.
         let [_, _, chained] = TestPe::functions();
         let mut f = TestPe::new().with_pdata().build();
+        let parent = testpe::rdata_file(testpe::UNWIND_CHAINED) + field::CODES as usize;
         put32(
             &mut f,
-            testpe::rdata_file(testpe::UNWIND_CHAINED) + 4 + 8,
+            parent + entry_field::UNWIND_INFO,
             chained.unwind_info,
         );
         let exe = Executable::parse(&f).unwrap();
-        let e = chain(&exe, chained.unwind_info, MAX_CHAIN_DEPTH)
+        let e = census(&exe, &exe.functions, MAX_CHAIN_DEPTH)
             .unwrap_err()
             .to_string();
         assert!(
             e.contains(&format!("longer than {MAX_CHAIN_DEPTH} links")),
             "{e}"
         );
+        // The loop is refused once it has taken more than the cap's links,
+        // after one parse per link plus the first.
+        let mut resolver = Resolver::new(&exe, MAX_CHAIN_DEPTH);
+        assert!(resolver.resolve(chained.unwind_info).is_err());
+        assert_eq!(resolver.parsed, MAX_CHAIN_DEPTH as usize + 1);
         // The test file's one link passes a cap of 1 and fails a cap of 0.
         let file = TestPe::new().with_pdata().build();
         let exe = Executable::parse(&file).unwrap();
-        assert_eq!(chain(&exe, chained.unwind_info, 1).unwrap().len(), 2);
-        let e = chain(&exe, chained.unwind_info, 0).unwrap_err().to_string();
+        assert!(census(&exe, &exe.functions, 1).is_ok());
+        let e = census(&exe, &exe.functions, 0).unwrap_err().to_string();
         assert!(e.contains("longer than 0 links"), "{e}");
     }
 }
