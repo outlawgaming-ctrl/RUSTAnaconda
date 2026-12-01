@@ -114,7 +114,7 @@ fn stops_in_the_island(code: &[u8], kind: PatchKind) {
 fn a_trap_clzero_on_an_unmapped_line_stops_naming_its_site() {
     stops_in_the_island(&[&XOR_EAX_EAX[..], &CLZERO, &RET].concat(), PatchKind::Trap);
     // Nothing was left behind: a second image loads and runs.
-    let (again, _) = loaded(&RET);
+    let (again, _) = loaded(&[&XOR_EAX_EAX[..], &RET].concat());
     // SAFETY: as above.
     assert_eq!(unsafe { again.run() }.unwrap(), Outcome::Exited(0));
 }
