@@ -112,6 +112,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "File the run's measurement summary (JSON) is written to at exit.",
     },
     Switch {
+        name: "ANACONDA_REQUIRE_LLVM",
+        kind: Kind::Setup,
+        default: Default::Flag(false),
+        doc: "1: anaconda-rdna's llvm-mc cross-check tests fail instead of skipping when llvm-mc is not on PATH.",
+    },
+    Switch {
         name: "ANACONDA_REGRESS_PROGRAM",
         kind: Kind::Setup,
         default: Default::Text(""),

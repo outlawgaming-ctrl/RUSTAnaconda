@@ -1,0 +1,11 @@
+[package]
+name = "anaconda-rdna"
+description = "RDNA2 (gfx1030) instruction decoder and disassembler: exact operands for every encoding, tables generated from LLVM llvm-mc and cross-checked against it. No window, sound or GPU."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dev-dependencies]
+anaconda-switch = { path = "../switch" }

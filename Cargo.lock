@@ -103,6 +103,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "anaconda-rdna"
+version = "0.0.0"
+dependencies = [
+ "anaconda-switch",
+]
+
+[[package]]
 name = "anaconda-regress"
 version = "0.0.0"
 dependencies = [
