@@ -19,7 +19,7 @@ pub mod synthetic;
 
 use anaconda_compare::capture::CaptureSpec;
 use anaconda_measure::{Recorder, Summary};
-use anaconda_stub::{Policy, StubLog};
+use anaconda_stub::{Policy, Sink, StubLog};
 use anaconda_switch::Switches;
 use std::path::{Path, PathBuf};
 
@@ -48,9 +48,10 @@ pub struct Run {
 }
 
 impl Run {
-    /// Builds the run from its switches. Fails with a message on any switch
-    /// that does not fit together with the others.
-    pub fn new(switches: Switches) -> Result<Run, String> {
+    /// Builds the run from its switches. A stub's first-call line goes to
+    /// `stub_sink` (the host passes its [`log::Log`]). Fails with a message
+    /// on any switch that does not fit together with the others.
+    pub fn new(switches: Switches, stub_sink: Sink) -> Result<Run, String> {
         let stubs_word = switches.choice("ANACONDA_STUBS");
         let policy = Policy::from_switch(stubs_word)
             .ok_or_else(|| format!("ANACONDA_STUBS={stubs_word} has no stub policy"))?;
@@ -60,7 +61,7 @@ impl Run {
         )?;
         let measure_out = switches.text("ANACONDA_MEASURE_OUT").map(PathBuf::from);
         Ok(Run {
-            stubs: StubLog::new(policy),
+            stubs: StubLog::with_sink(policy, stub_sink),
             measure: Recorder::new(),
             capture,
             measure_out,
@@ -106,7 +107,7 @@ mod tests {
     #[test]
     fn the_build_id_is_baked_in_and_stamps_the_summary() {
         assert!(!BUILD.is_empty());
-        let run = Run::new(switches(&[])).unwrap();
+        let run = Run::new(switches(&[]), Box::new(|_| ())).unwrap();
         assert_eq!(run.summary().build, BUILD);
     }
 

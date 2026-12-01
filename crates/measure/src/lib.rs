@@ -20,7 +20,7 @@ pub mod memory;
 pub mod pace;
 pub mod utc;
 
-pub use pace::{Pacing, Refreshes, Spread};
+pub use pace::{Pacing, Spread};
 pub use utc::utc_now;
 
 use serde::{Deserialize, Serialize};
@@ -325,12 +325,23 @@ impl fmt::Display for Worse {
     }
 }
 
+/// Counter families that are only in a summary when they were sampled
+/// (memory) or summed up (pacing). A baseline without one did not measure
+/// it, which is not the same as measuring zero: baselines saved before these
+/// counters existed must not make every run worse.
+const SAMPLED_FAMILIES: [&str; 2] = ["mem.", "pace."];
+
 /// Counters whose mean grew past `slack`, plus any hatch or stub that went
-/// from zero to non-zero (a new hatch is worse at any size).
+/// from zero to non-zero (a new hatch is worse at any size). A sampled
+/// counter ([`SAMPLED_FAMILIES`]) the baseline lacks is not compared.
 pub fn compare(baseline: &Summary, now: &Summary, slack: Slack) -> Vec<Worse> {
     let mut worse = Vec::new();
     for (name, stat) in &now.stats {
-        let base = baseline.stats.get(name).map_or(0.0, |s| s.mean);
+        let base = match baseline.stats.get(name) {
+            Some(s) => s.mean,
+            None if SAMPLED_FAMILIES.iter().any(|f| name.starts_with(f)) => continue,
+            None => 0.0,
+        };
         let is_hatch = name.starts_with("hatch.");
         let grew = if is_hatch {
             stat.mean > base
@@ -509,6 +520,43 @@ mod tests {
         let w = compare(&base, &now, Slack::default());
         assert_eq!(w.len(), 1);
         assert!(w[0].counter.contains("NewCall"));
+    }
+
+    #[test]
+    fn a_baseline_from_before_memory_and_pacing_is_still_compared() {
+        // Saved before builds, memory and pacing were recorded.
+        let old = r#"{"frames": 2, "stats": {
+            "copied.Texture": {"mean": 100.0, "p95": 100.0, "max": 100.0, "total": 200.0},
+            "hatch.DrawDropped": {"mean": 0.0, "p95": 0.0, "max": 0.0, "total": 0.0}
+        }, "stubs": {}}"#;
+        let base = Summary::from_json(old).unwrap();
+        let mut r = run(&[(100, 0, 0), (100, 0, 1)]);
+        r.memory(1 << 20, Some(1 << 24));
+        let interval = std::time::Duration::from_millis(16);
+        let mut pacing = Pacing::new(interval).unwrap();
+        let t = std::time::Instant::now();
+        pacing.mark(t);
+        pacing.mark(t + 3 * interval);
+        r.pace(pacing.take().unwrap());
+        r.end_frame();
+        let now = r.summary();
+        assert!(now.stats.contains_key("mem.rust_heap_bytes"));
+        assert!(now.stats.contains_key("pace.hitches"));
+        let w = compare(&base, &now, Slack::default());
+        let names: Vec<_> = w.iter().map(|w| w.counter.as_str()).collect();
+        // The new hatch is still caught; the unmeasured families are not.
+        assert_eq!(names, ["hatch.DrawDropped"], "{w:?}");
+        // Once a baseline has them, they are compared.
+        let mut grown = now.clone();
+        for stat in grown.stats.values_mut() {
+            stat.mean *= 2.0;
+        }
+        let w = compare(&now, &grown, Slack::default());
+        assert!(
+            w.iter().any(|w| w.counter == "mem.rust_heap_bytes"),
+            "{w:?}"
+        );
+        assert!(w.iter().any(|w| w.counter == "pace.max_ms"), "{w:?}");
     }
 
     #[test]

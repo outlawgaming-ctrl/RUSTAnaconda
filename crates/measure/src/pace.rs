@@ -1,6 +1,5 @@
 //! How evenly frames reach the screen: the spread of the intervals between
-//! presented frames, summed up once a second, and how many new frames each
-//! display refresh got.
+//! presented frames, summed up once a second.
 //!
 //! A hitch is an interval longer than [`HITCH_NUMERATOR`] /
 //! [`HITCH_DENOMINATOR`] of the frame interval the title asked for, so the
@@ -18,43 +17,13 @@ pub const SUMMARY_PERIOD: Duration = Duration::from_secs(1);
 /// shown on time is never counted, and a frame that waited one more refresh
 /// always is.
 pub const HITCH_NUMERATOR: u32 = 3;
+/// See [`HITCH_NUMERATOR`]: the limit is 3/2 of the requested interval.
 pub const HITCH_DENOMINATOR: u32 = 2;
 
 /// Percentiles a [`Spread`] reports.
 const P50: usize = 50;
 const P99: usize = 99;
 const PERCENT: usize = 100;
-
-/// How many new frames each display refresh got: counted at each vertical
-/// blank from the window's running total of presents. With frames made one
-/// a refresh, all are 1; a 0 is a frame shown twice, a 2+ (with a mailbox
-/// swap chain) a frame never shown.
-#[derive(Clone, Default, Debug, PartialEq)]
-pub struct Refreshes {
-    last: Option<u32>,
-    /// Refreshes with 0, 1 and 2 or more new frames since the last take.
-    pub counts: [u32; 3],
-}
-
-impl Refreshes {
-    /// No refresh seen yet.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// A vertical blank came, with `presents` presented so far in all.
-    pub fn refresh(&mut self, presents: u32) {
-        let most = self.counts.len() - 1;
-        if let Some(last) = self.last.replace(presents) {
-            self.counts[(presents.wrapping_sub(last) as usize).min(most)] += 1;
-        }
-    }
-
-    /// The counts since the last take, and zero again.
-    pub fn take(&mut self) -> [u32; 3] {
-        std::mem::take(&mut self.counts)
-    }
-}
 
 /// The intervals between presented frames since the last summary.
 #[derive(Clone, Debug)]
@@ -65,15 +34,19 @@ pub struct Pacing {
     gaps: Vec<Duration>,
 }
 
-/// One summary's intervals: how many, their median, 99th percentile,
-/// longest and shortest, and how many were hitches.
+/// One summary's intervals: how many, their median, 99th percentile and
+/// longest, and how many were hitches.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spread {
+    /// Intervals summed up: one per frame presented after the first.
     pub frames: usize,
+    /// Median interval (nearest rank).
     pub p50: Duration,
+    /// 99th percentile interval (nearest rank).
     pub p99: Duration,
+    /// Longest interval.
     pub max: Duration,
-    pub min: Duration,
+    /// Intervals longer than [`Spread::hitch_limit`].
     pub hitches: usize,
     /// The interval past which one counted as a hitch.
     pub hitch_limit: Duration,
@@ -159,7 +132,6 @@ fn spread(mut gaps: Vec<Duration>, hitch_limit: Duration) -> Option<Spread> {
         p50: rank(P50),
         p99: rank(P99),
         max,
-        min: gaps[0],
         hitches: gaps.iter().filter(|&&g| g > hitch_limit).count(),
         hitch_limit,
     })
@@ -253,7 +225,7 @@ mod tests {
             }
         }
         let s = p.take().unwrap();
-        assert_eq!((s.frames, s.min, s.max, s.p50), (4, ms(2), ms(17), ms(16)));
+        assert_eq!((s.frames, s.max, s.p50), (4, ms(17), ms(16)));
         // Taken: the next take starts from the last mark.
         p.mark(t + ms(69));
         assert_eq!(p.take().unwrap().frames, 1);
@@ -276,28 +248,12 @@ mod tests {
     }
 
     #[test]
-    fn refresh_counts() {
-        let mut r = Refreshes::new();
-        // The first only sets the start; then 1, 0, 2, 1, 3 new frames.
-        for p in [5, 6, 6, 8, 9, 12] {
-            r.refresh(p);
-        }
-        assert_eq!(r.take(), [1, 2, 2]);
-        assert_eq!(r.take(), [0, 0, 0]);
-        // The total wrapping around still counts one.
-        let mut w = Refreshes::default();
-        w.refresh(u32::MAX);
-        w.refresh(0);
-        assert_eq!(w.counts, [0, 1, 0]);
-    }
-
-    #[test]
     fn spread_ranks() {
         assert_eq!(spread(Vec::new(), ms(24)), None);
         let one = spread(vec![ms(40)], ms(24)).unwrap();
         assert_eq!(
-            (one.p50, one.p99, one.max, one.min, one.hitches),
-            (ms(40), ms(40), ms(40), ms(40), 1)
+            (one.p50, one.p99, one.max, one.hitches),
+            (ms(40), ms(40), ms(40), 1)
         );
         // 1..=100 ms: the median is 50, the 99th 99; 76 are over 24 ms.
         let s = spread((1..=100).rev().map(ms).collect(), ms(24)).unwrap();

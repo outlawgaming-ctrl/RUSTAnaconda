@@ -114,7 +114,11 @@ mod tests {
 
     fn run_with(pairs: &[(&str, &str)]) -> Run {
         let vars = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string()));
-        Run::new(Switches::from_vars(REGISTRY, vars).unwrap()).unwrap()
+        Run::new(
+            Switches::from_vars(REGISTRY, vars).unwrap(),
+            Box::new(|_| ()),
+        )
+        .unwrap()
     }
 
     #[test]

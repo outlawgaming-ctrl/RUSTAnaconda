@@ -17,7 +17,8 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   `.prev.log` log keeping in `crates/host/src/lib.rs` became
   `crates/host/src/log.rs`; `crates/window/src/pace.rs` became
   `crates/measure/src/pace.rs` (hitch limit made relative to the requested
-  frame interval); the counting allocator, `rust_heap` and `host_rss` in
+  frame interval; its per-refresh counts and shortest interval left out
+  until the window, port plan step C7, needs them); the counting allocator, `rust_heap` and `host_rss` in
   `crates/host/src/lib.rs` became `crates/measure/src/memory.rs`; and
   `utc_now` and `utc_text` in `crates/draw/src/lib.rs` became
   `crates/measure/src/utc.rs`.

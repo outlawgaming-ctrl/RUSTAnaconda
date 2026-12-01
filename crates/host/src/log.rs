@@ -2,11 +2,16 @@
 //! stamped with the build id and the seconds since the run started. The
 //! last run's log is kept as `anaconda-host.prev.log`: a run that crashed
 //! was otherwise overwritten by the next start before anyone read it.
+//!
+//! A [`Log`] is shared by reference (`Arc<Log>`) between the host and the
+//! stub log's sink, so every line, a stub's first call included, reaches the
+//! file stamped.
 
 use crate::BUILD;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 
 /// File name of the current run's log.
@@ -14,10 +19,11 @@ pub const LOG_NAME: &str = "anaconda-host.log";
 /// File name the previous run's log is moved to.
 pub const PREV_LOG_NAME: &str = "anaconda-host.prev.log";
 
-/// The run log. Passed to whoever logs; there is no global logger.
+/// The run log. Passed to whoever logs; there is no global logger. Lines
+/// from several threads are written whole, one at a time.
 pub struct Log {
     start: Instant,
-    file: Option<File>,
+    file: Mutex<Option<File>>,
     path: PathBuf,
 }
 
@@ -35,14 +41,14 @@ impl Log {
         match File::create(&path) {
             Ok(file) => Log {
                 start,
-                file: Some(file),
+                file: Mutex::new(Some(file)),
                 path,
             },
             Err(e) => {
                 let why = format!("{}: {e}; logging to stderr only", path.display());
-                let mut log = Log {
+                let log = Log {
                     start,
-                    file: None,
+                    file: Mutex::new(None),
                     path,
                 };
                 log.line(&why);
@@ -57,12 +63,14 @@ impl Log {
     }
 
     /// Writes `text`, one stamped line per line of it.
-    pub fn line(&mut self, text: &str) {
+    pub fn line(&self, text: &str) {
         let secs = self.start.elapsed().as_secs_f64();
+        // A thread that panicked mid-line leaves the file usable.
+        let mut file = self.file.lock().unwrap_or_else(|p| p.into_inner());
         for line in text.lines() {
             let stamped = format!("[{BUILD} {secs:8.3}] {line}");
             eprintln!("{stamped}");
-            if let Some(f) = &mut self.file {
+            if let Some(f) = file.as_mut() {
                 // A full disk must not stop the run; stderr still has it.
                 let _ = writeln!(f, "{stamped}");
             }
@@ -84,10 +92,10 @@ mod tests {
     #[test]
     fn lines_carry_the_build_and_the_last_log_is_kept() {
         let dir = temp_dir("keep");
-        let mut first = Log::open(&dir);
+        let first = Log::open(&dir);
         first.line("first run\nsecond line");
         drop(first);
-        let mut second = Log::open(&dir);
+        let second = Log::open(&dir);
         second.line("second run");
         drop(second);
 
@@ -108,9 +116,9 @@ mod tests {
     #[test]
     fn a_log_that_cannot_be_made_still_logs() {
         let dir = temp_dir("missing").join("not-made");
-        let mut log = Log::open(&dir);
+        let log = Log::open(&dir);
         log.line("still here");
-        assert!(log.file.is_none());
+        assert!(log.file.lock().unwrap().is_none());
         assert!(!log.path().exists());
     }
 }
