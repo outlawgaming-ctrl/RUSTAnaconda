@@ -170,10 +170,12 @@ const LEA_RAX_RIP: [u8; 3] = [0x48, 0x8d, 0x05];
 const MOV_RAX_8_RAX: [u8; 4] = [0x48, 0x89, 0x40, 0x08];
 /// `mwaitx`
 const MWAITX: [u8; 3] = [0x0f, 0x01, 0xfb];
+/// `movq rcx, xmm0`: keeps the result while rax names the line.
+const MOVQ_RCX_XMM0: [u8; 5] = [0x66, 0x48, 0x0f, 0x7e, 0xc1];
 /// `clzero`
 const CLZERO: [u8; 3] = [0x0f, 0x01, 0xfc];
-/// `movq rax, xmm0`: moved into the island with `clzero`.
-const MOVQ_RAX_XMM0: [u8; 5] = [0x66, 0x48, 0x0f, 0x7e, 0xc0];
+/// `mov rax, rcx`: moved into the island with `clzero`.
+const MOV_RAX_RCX: [u8; 3] = [0x48, 0x89, 0xc8];
 /// A 64-byte line in .data that `clzero` zeroes.
 const LINE_RVA: u32 = TestPe::DATA_RVA + 0x1c0;
 const LINE: usize = 64;
@@ -185,12 +187,13 @@ fn moved_run_code() -> Vec<u8> {
         &MOV_RAX_SRC,
         &MOVQ_XMM1_RAX,
         &INSERTQ,
+        &MOVQ_RCX_XMM0,
         &LEA_RAX_RIP,
     ]
     .concat();
     let next = TestPe::TEXT_RVA + code.len() as u32 + 4;
     code.extend_from_slice(&LINE_RVA.wrapping_sub(next).to_le_bytes());
-    for part in [&MOV_RAX_8_RAX[..], &MWAITX, &CLZERO, &MOVQ_RAX_XMM0, &RET] {
+    for part in [&MOV_RAX_8_RAX[..], &MWAITX, &CLZERO, &MOV_RAX_RCX, &RET] {
         code.extend_from_slice(part);
     }
     code
@@ -208,11 +211,8 @@ fn a_moved_image_gets_its_relocations_and_runs_its_patches() {
             PatchKind::Island { site_len: 3 },
         ]
     );
-    // clzero took the movq after it into the island.
-    assert_eq!(
-        plan.patches[2].expect,
-        [&CLZERO[..], &MOVQ_RAX_XMM0].concat()
-    );
+    // clzero took the mov after it into the island.
+    assert_eq!(plan.patches[2].expect, [&CLZERO[..], &MOV_RAX_RCX].concat());
     let loaded = load_with(&file, &plan, None, Placement::Moved).unwrap();
     let base = loaded.base();
     assert_ne!(base, TestPe::IMAGE_BASE);

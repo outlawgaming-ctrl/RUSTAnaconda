@@ -30,6 +30,31 @@ const EPILOG_AT_END: u16 = 1;
 /// Function 0's prolog codes in [`TestPe::with_pdata`]: `sub rsp, 0x28`
 /// ending at 5 and `push rbx` ending at 1, as unwind code slots.
 const PLAIN_PROLOG: [u16; 2] = [0x4205, 0x3001];
+/// `add rsp, 0x28` and `pop rbx`: function 0's epilog before its `ret`.
+const ADD_RSP_28: &[u8] = &[0x48, 0x83, 0xc4, 0x28];
+const POP_RBX: &[u8] = &[0x5b];
+/// `mov rax, imm64` with a zero immediate, which a relocation may cover.
+const MOV_RAX_IMM64_0: &[u8] = &[0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0];
+/// Offset of that immediate in the instruction.
+const IMM64_OFFSET: u32 = 2;
+/// `mov eax, [rcx]`: may fault.
+const MOV_EAX_RCX: &[u8] = &[0x8b, 0x01];
+/// `div ecx`: faults on zero.
+const DIV_ECX: &[u8] = &[0xf7, 0xf1];
+/// `addsd xmm0, xmm1`: SSE, which can raise an unmasked exception.
+const ADDSD: &[u8] = &[0xf2, 0x0f, 0x58, 0xc1];
+/// `wrfsbase rax` and `wrgsbase rax`: write the segment bases the host
+/// and the TLS rewrite rely on.
+const WRFSBASE_RAX: &[u8] = &[0xf3, 0x48, 0x0f, 0xae, 0xd0];
+const WRGSBASE_RAX: &[u8] = &[0xf3, 0x48, 0x0f, 0xae, 0xd8];
+/// `add rax, 0x40`: general registers and an immediate.
+const ADD_RAX_40: &[u8] = &[0x48, 0x83, 0xc0, 0x40];
+/// `nop dword [rax]`: a memory operand that touches no memory.
+const NOP_DWORD_RAX: &[u8] = &[0x0f, 0x1f, 0x00];
+/// `jmp rcx` with REX.W: a tail call by the x64 unwind convention.
+const REX_W_JMP_RCX: &[u8] = &[0x48, 0xff, 0xe1];
+/// The relocation type that is padding (IMAGE_REL_BASED_ABSOLUTE).
+const RELOC_PADDING: u16 = 0;
 
 /// The plan of `file` for a host with `features`, or its refusal.
 fn plan_with(file: &[u8], features: &[CpuidFeature]) -> Result<PatchPlan, PlanError> {
@@ -292,6 +317,14 @@ fn the_island_stops_before_a_branch_target() {
     };
     assert_eq!(plan_for_target(1), PatchKind::Trap);
     assert_eq!(plan_for_target(2), PatchKind::Island { site_len: 3 });
+    // A target inside the site itself.
+    let into_site = Asm::new()
+        .rel8(JE_REL8, text(2) + 1)
+        .raw(CLZERO)
+        .repeat(NOP, 3)
+        .raw(RET);
+    let plan = plan_of(&TestPe::new().with_code(into_site.bytes()).build());
+    assert_eq!(kinds(&plan), [(text(2), PatchKind::Trap)]);
     // A loop back to a nop already decoded: clzero; nop; L: nop; nop;
     // je L; ret.
     let looped = |back_to: u32| {
@@ -305,27 +338,172 @@ fn the_island_stops_before_a_branch_target() {
 
 #[test]
 fn the_island_takes_no_instruction_that_does_not_run_the_same_moved() {
-    let island_or_trap = |after: Asm| {
-        let code = Asm::new().raw(CLZERO);
-        let code = Asm::new()
-            .raw(&[code.bytes(), after.bytes()].concat())
-            .raw(RET);
-        let plan = plan_of(&TestPe::new().with_code(code.bytes()).build());
+    let island_or_trap_with = |after: &[&[u8]], features: &[CpuidFeature]| {
+        let code = Asm::new().raw(CLZERO).raw(&after.concat()).raw(RET);
+        let plan = plan_with(&TestPe::new().with_code(code.bytes()).build(), features)
+            .unwrap_or_else(|e| panic!("{e}"));
         plan.patches[0].kind
     };
+    let island_or_trap = |after: &[&[u8]]| island_or_trap_with(after, &[]);
+    let island = PatchKind::Island { site_len: 3 };
     // A rip-relative load names an address from where it is.
     let rip = Asm::new().rel32(MOV_RAX_RIP, TestPe::DATA_RVA);
-    assert_eq!(island_or_trap(rip), PatchKind::Trap);
+    assert_eq!(island_or_trap(&[rip.bytes()]), PatchKind::Trap);
     // A gs access belongs to the TLS rewrite.
-    let gs = Asm::new().raw(MOV_RAX_GS_58);
-    assert_eq!(island_or_trap(gs), PatchKind::Trap);
+    assert_eq!(island_or_trap(&[MOV_RAX_GS_58]), PatchKind::Trap);
     // An instruction the host lacks is a site of its own.
-    assert_eq!(island_or_trap(Asm::new().raw(INSERTQ)), PatchKind::Trap);
-    // A branch.
-    assert_eq!(island_or_trap(Asm::new().raw(CALL_RAX)), PatchKind::Trap);
-    // A plain move is taken.
+    assert_eq!(island_or_trap(&[INSERTQ]), PatchKind::Trap);
+    // A branch, and a jump (a tail call, so not an unseen entry).
+    assert_eq!(island_or_trap(&[CALL_RAX]), PatchKind::Trap);
+    assert_eq!(island_or_trap(&[REX_W_JMP_RCX]), PatchKind::Trap);
+    // Bytes that do not decode.
+    assert_eq!(island_or_trap(&[INVALID, NOP, NOP]), PatchKind::Trap);
+    // What may fault in the island, where no unwind data covers it: a
+    // load, the stack (push), a division, an SSE operation, a privileged
+    // instruction, and implicit state (xgetbv, which has no operand).
+    for faulting in [
+        &[MOV_EAX_RCX][..],
+        &[PUSH_RBX, NOP],
+        &[DIV_ECX],
+        &[ADDSD],
+        &[IN_AL_DX, NOP],
+        &[XGETBV],
+    ] {
+        assert_eq!(island_or_trap(faulting), PatchKind::Trap, "{faulting:02x?}");
+    }
+    // A write of a segment base, even on a host that has the instruction.
+    for base_write in [WRFSBASE_RAX, WRGSBASE_RAX] {
+        assert_eq!(
+            island_or_trap_with(&[base_write], &[CpuidFeature::FSGSBASE]),
+            PatchKind::Trap
+        );
+    }
+    // General registers and immediates, and a nop whose memory operand
+    // touches nothing, are taken.
+    assert_eq!(island_or_trap(&[MOV_EAX_1]), island);
+    assert_eq!(island_or_trap(&[ADD_RAX_40]), island);
+    assert_eq!(island_or_trap(&[NOP_DWORD_RAX]), island);
+}
+
+#[test]
+fn the_island_moves_nothing_where_the_walk_may_not_see_every_entry() {
+    let island = PatchKind::Island { site_len: 3 };
+    // No exception table: the code is one gap. An indirect jump the walk
+    // could not resolve may land on the mov the island would take; a
+    // REX.W jump is a tail call to another function.
+    let in_gap = |tail: &[u8]| {
+        let code = Asm::new().raw(CLZERO).raw(MOV_EAX_1).raw(tail);
+        plan_of(&TestPe::new().with_code(code.bytes()).build()).patches[0].kind
+    };
+    assert_eq!(in_gap(JMP_RCX), PatchKind::Trap);
+    assert_eq!(in_gap(REX_W_JMP_RCX), island);
+    assert_eq!(in_gap(RET), island);
+    // Function 0 is plain, function 1 has a handler (whose continuations
+    // the unwinder enters), function 2 is chained to function 0.
+    let function_0 = |then: Asm| {
+        let code = Asm::new()
+            .raw(PUSH_RBX)
+            .raw(SUB_RSP_28)
+            .raw(CLZERO)
+            .raw(MOV_EAX_1)
+            .raw(RET)
+            .raw(then.bytes());
+        plan_of(&with_pdata(&code)).patches[0].kind
+    };
+    assert_eq!(function_0(Asm::new()), island);
+    let in_part = Asm::new().pad_to(text(0x20)).raw(JMP_RCX);
+    assert_eq!(function_0(in_part), PatchKind::Trap);
+    let in_other = Asm::new().pad_to(text(0x10)).raw(JMP_RCX);
+    assert_eq!(function_0(in_other), island);
+    let with_handler = Asm::new()
+        .pad_to(text(0x10))
+        .raw(SUB_RSP_28)
+        .raw(CLZERO)
+        .raw(MOV_EAX_1)
+        .raw(RET);
     assert_eq!(
-        island_or_trap(Asm::new().raw(MOV_EAX_1)),
+        kinds(&plan_of(&with_pdata(&with_handler))),
+        [(text(0x14), PatchKind::Trap)]
+    );
+    // A site in the chained part, with the jump in its primary.
+    let in_primary = Asm::new()
+        .raw(PUSH_RBX)
+        .raw(SUB_RSP_28)
+        .raw(JMP_RCX)
+        .pad_to(text(0x20))
+        .raw(CLZERO)
+        .raw(MOV_EAX_1)
+        .raw(RET);
+    assert_eq!(
+        kinds(&plan_of(&with_pdata(&in_primary))),
+        [(text(0x20), PatchKind::Trap)]
+    );
+}
+
+/// A test file with `code` whose relocation block sits on .text with one
+/// DIR64 entry, at .text + 8.
+fn relocated_at_text_8(code: &Asm) -> Vec<u8> {
+    let mut f = TestPe::new()
+        .reloc_type(RELOC_PADDING)
+        .with_code(code.bytes())
+        .build();
+    put32(&mut f, testpe::RELOC_FILE, TestPe::TEXT_RVA);
+    f
+}
+
+#[test]
+fn the_island_takes_no_relocated_or_epilog_bytes() {
+    let island = PatchKind::Island { site_len: 3 };
+    // clzero at 3 needs the mov after it, whose immediate is at 8.
+    let code = Asm::new()
+        .repeat(NOP, 3)
+        .raw(CLZERO)
+        .raw(MOV_RAX_IMM64_0)
+        .raw(RET);
+    assert_eq!(text(3 + 3) + IMM64_OFFSET, text(8));
+    let plain = TestPe::new()
+        .reloc_type(RELOC_PADDING)
+        .with_code(code.bytes())
+        .build();
+    assert_eq!(plan_of(&plain).patches[0].kind, island);
+    assert_eq!(
+        plan_of(&relocated_at_text_8(&code)).patches[0].kind,
+        PatchKind::Trap
+    );
+    // clzero at 5 needs the add after it, at 8, where an epilog starts.
+    let code = Asm::new()
+        .raw(PUSH_RBX)
+        .raw(SUB_RSP_28)
+        .raw(CLZERO)
+        .raw(ADD_RSP_28)
+        .raw(POP_RBX)
+        .raw(RET);
+    assert_eq!(plan_of(&with_pdata(&code)).patches[0].kind, island);
+    // A 6-byte epilog 8 bytes before function 0's end (0x10).
+    let epilog_at_8 = [epilog(6, 0), epilog(8, 0)];
+    assert_eq!(
+        plan_of(&with_epilogs(&code, &epilog_at_8)).patches[0].kind,
+        PatchKind::Trap
+    );
+}
+
+#[test]
+fn a_relocation_starting_before_a_site_is_found() {
+    // The relocation changes .text + 8 .. 16.
+    let at = |site: usize| {
+        let code = Asm::new()
+            .repeat(NOP, site)
+            .raw(CLZERO)
+            .raw(MOV_EAX_1)
+            .raw(RET);
+        relocated_at_text_8(&code)
+    };
+    assert_eq!(
+        refusals(&at(12)),
+        [(text(12), SiteClass::Isa, Reason::Relocated)]
+    );
+    assert_eq!(
+        plan_of(&at(16)).patches[0].kind,
         PatchKind::Island { site_len: 3 }
     );
 }

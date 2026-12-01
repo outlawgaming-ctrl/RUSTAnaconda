@@ -50,6 +50,17 @@
 //! Routines save every register and flag they use (`pushfq`, `push`) and
 //! restore them, so the instruction's effect is the only change. They use
 //! SSE4.1 (`pinsrq`, `pextrq`), which every supported host has.
+//!
+//! **Faults in the island.** The island has no unwind data, so a fault
+//! there cannot reach the title's own `__try` or `catch` the way a fault
+//! at the site would, and the unwinder, finding no entry for it, would
+//! read a saved register as the return address. The `insertq` and
+//! `extrq` routines touch only registers and their own stack slots, and
+//! the planner moves only instructions that cannot fault
+//! ([`crate::plan`]), so the one routine that can fault is `clzero`'s, on
+//! an address it may not write. That fault is not exact: the patch-site
+//! handler (PR 5 of the step 1 design), which sees it first, must end the
+//! run naming the site rather than let dispatch walk on.
 
 use crate::encode::{nops, Emitter, Gpr, Xmm, PAUSE};
 use iced_x86::{Code, Instruction, OpKind, Register};

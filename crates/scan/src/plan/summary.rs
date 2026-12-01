@@ -3,8 +3,8 @@
 //! describes the player's own executable; keep it in the local work
 //! folder, never in git.
 
-use super::{PatchKind, PatchPlan, Reason, TlsSlot};
-use iced_x86::{Decoder, DecoderOptions};
+use super::{PatchKind, PatchPlan, Reason, TlsSlot, BITNESS, DECODER_OPTIONS};
+use iced_x86::Decoder;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -78,7 +78,7 @@ fn by_instruction(plan: &PatchPlan) -> BTreeMap<(&'static str, String), usize> {
             PatchKind::Island { .. } => "island",
             PatchKind::Trap => "trap",
         };
-        let instr = Decoder::new(64, &p.expect, DecoderOptions::AMD).decode();
+        let instr = Decoder::new(BITNESS, &p.expect, DECODER_OPTIONS).decode();
         *out.entry((kind, crate::census::mnemonic(instr.code())))
             .or_default() += 1;
     }

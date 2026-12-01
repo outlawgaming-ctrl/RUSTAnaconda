@@ -14,6 +14,25 @@
 //!   a `jmp rel32`, or, where 5 bytes cannot be had safely, an `int3` for
 //!   the patch-site vectored handler (PR 5 of the step 1 design).
 //!
+//! A site shorter than the jump borrows the whole instructions after it,
+//! which the island runs after the routine. That is safe only if no
+//! control arrives inside the borrowed bytes and they run the same from
+//! the island, so the planner borrows only:
+//! - instructions that cannot fault (general registers and immediates,
+//!   no memory, no `div`, nothing privileged): no unwind data covers the
+//!   island;
+//! - before the next byte the walk saw any branch, table, seed or `lea`
+//!   name, and clear of relocations, the prolog and version 2 epilogs;
+//! - in code the walk sees every entry to: a function with no exception
+//!   or termination handler (whose `__except` and `catch` continuations
+//!   the unwinder enters unseen) and no indirect jump the walk could not
+//!   resolve in it or its chained parts, or, for code with no exception
+//!   table entry, in the gap between the entries around it. A `jmp` with
+//!   REX.W is a tail call out of its function by the x64 unwind
+//!   convention, and does not count.
+//!
+//! Elsewhere such a site becomes a trap.
+//!
 //! The planner refuses a site found only by the linear sweep (it may be
 //! data decoded as code, and a DVRT fix-up, which marks only calls and
 //! jumps, cannot confirm it), a site whose patch would touch a prolog
@@ -33,8 +52,8 @@ pub use build::{build, exe_sha256};
 pub use summary::render;
 
 use crate::isa::HostIsa;
-use crate::teb::offset::{TLS_SLOTS, TLS_SLOTS_SIZE};
-use iced_x86::CpuidFeature;
+use crate::teb::offset::{TLS_POINTER, TLS_SLOTS, TLS_SLOTS_SIZE};
+use iced_x86::{CpuidFeature, Decoder, DecoderOptions, Register};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -51,6 +70,30 @@ const SLOT_SIZE: u32 = 8;
 const DISP_SIZES: [u8; 2] = [4, 8];
 /// `int3`: the first byte of a trap patch.
 pub const INT3: u8 = 0xcc;
+/// Decode as the console's (AMD) CPU does, like the walk.
+const DECODER_OPTIONS: u32 = DecoderOptions::AMD;
+const BITNESS: u32 = 64;
+/// Bytes of the widest displacement, a moffs64.
+const WIDEST_DISP: usize = 8;
+
+/// Where the displacement of `bytes` lies, as (offset, size), when they
+/// are exactly one instruction reading or writing `gs:[0x58]` (the TLS
+/// pointer) by absolute address: no base or index register.
+pub(crate) fn tls_displacement(bytes: &[u8]) -> Option<(u8, u8)> {
+    let mut d = Decoder::new(BITNESS, bytes, DECODER_OPTIONS);
+    let i = d.decode();
+    let absolute = i.memory_base() == Register::None && i.memory_index() == Register::None;
+    if i.is_invalid() || i.len() != bytes.len() || i.segment_prefix() != Register::GS || !absolute {
+        return None;
+    }
+    let offsets = d.get_constant_offsets(&i);
+    let (at, size) = (offsets.displacement_offset(), offsets.displacement_size());
+    let mut wide = [0u8; WIDEST_DISP];
+    wide.get_mut(..size)?
+        .copy_from_slice(bytes.get(at..at + size)?);
+    // Both lie inside an instruction of at most 15 bytes.
+    (u64::from_le_bytes(wide) == u64::from(TLS_POINTER)).then_some((at as u8, size as u8))
+}
 
 /// Where the TLS rewrite points `gs:[0x58]` sites: the TEB's inline
 /// `TlsSlots` array.
