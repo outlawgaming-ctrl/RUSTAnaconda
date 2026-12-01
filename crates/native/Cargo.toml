@@ -25,3 +25,6 @@ windows-sys = { version = "0.59", features = [
 
 [dev-dependencies]
 anaconda-loader = { path = "../loader", features = ["testpe"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

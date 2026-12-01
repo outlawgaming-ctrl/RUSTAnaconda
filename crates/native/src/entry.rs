@@ -11,6 +11,11 @@
 //!   never a Rust frame: it runs only after the Rust code that asked for it
 //!   has returned. It skips title destructors and does not release title
 //!   locks, which is acceptable only because every abandon ends the run.
+//!   It is a leaf at every instruction, so a stack walk anywhere in it (a
+//!   debugger, a profiler sample, a fault) finds the right caller: `[rsp]`
+//!   is its caller's return address until it moves rsp, and then enter's
+//!   resume point, which its last instruction, a `ret`, takes. Callers must
+//!   free their own frames before jumping to it.
 //! - `anaconda_stub_entry`, reached from a trampoline with the `Site` in
 //!   r10, calls `stub_hit` with the site, the title's return address and
 //!   an action slot. A null action returns rax to the title; otherwise the
@@ -220,6 +225,9 @@ macro_rules! unwind {
     (restore) => {
         ""
     };
+    (frame_freed) => {
+        ""
+    };
     (end_proc) => {
         ".seh_endproc"
     };
@@ -255,6 +263,13 @@ macro_rules! unwind {
     };
     (restore) => {
         ".cfi_restore_state"
+    };
+    // Every frame freed: only the return address is left, as at entry.
+    // Stated outright, not as an adjustment: LLVM's assembler does not take
+    // `.cfi_restore_state` back into the offset it adjusts from, so an
+    // adjustment after a restore lands on the wrong CFA.
+    (frame_freed) => {
+        ".cfi_def_cfa_offset 8"
     };
     (end_proc) => {
         ".cfi_endproc"
@@ -336,6 +351,14 @@ macro_rules! restore_xmms {
     };
 }
 
+/// Bytes of a return address: where enter's `call` pushed its resume point,
+/// below the rsp it recorded.
+macro_rules! return_address {
+    () => {
+        "8"
+    };
+}
+
 /// Bytes the stub entry allocates: a 0x20 shadow area, the 8-byte action
 /// slot and 0x10 more, so rsp (8 mod 16 on entry) is 16-aligned.
 macro_rules! stub_alloc {
@@ -408,12 +431,19 @@ global_asm!(
     "ret",
     unwind!(end_proc),
     // ---- anaconda_title_abandon(frame, code) -> returns from frame's enter ----
+    // A leaf throughout: until the `lea`, [rsp] is the caller's return
+    // address; after it, [rsp] is enter's resume point, which the `ret`
+    // takes. Enter's `call` pushed that address to the same slot; writing it
+    // again covers title code that reused the slot.
     function!("anaconda_title_abandon"),
     unwind!(proc "anaconda_title_abandon"),
     unwind!(end_prologue),
     "mov rax, rdx",
-    "mov rsp, qword ptr [rcx]",
-    "jmp .Lanaconda_enter_resume",
+    "mov rcx, qword ptr [rcx]",
+    "lea rdx, [rip + .Lanaconda_enter_resume]",
+    concat!("mov qword ptr [rcx - ", return_address!(), "], rdx"),
+    concat!("lea rsp, [rcx - ", return_address!(), "]"),
+    "ret",
     unwind!(end_proc),
     // ---- anaconda_stub_entry: r10 = &Site, [rsp] = the title's return address ----
     function!("anaconda_stub_entry"),
@@ -433,8 +463,13 @@ global_asm!(
     unwind!(free stub_alloc!()),
     "ret",
     unwind!(restore),
+    // Free the frame before leaving for abandon, so [rsp] is the title's
+    // return address there; `add rsp` then a `jmp` out of the function is
+    // an epilog to the Windows unwinder, and the CFI says the same.
     ".Lanaconda_stub_stop:",
     "xor edx, edx",
+    concat!("add rsp, ", stub_alloc!()),
+    unwind!(frame_freed),
     "jmp anaconda_title_abandon",
     unwind!(end_proc),
     stub_hit = sym stub_hit,
