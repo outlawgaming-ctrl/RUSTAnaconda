@@ -15,9 +15,10 @@
 //!   the patch-site vectored handler (PR 5 of the step 1 design).
 //!
 //! The planner refuses a site found only by the linear sweep (it may be
-//! data decoded as code) unless a DVRT fix-up lies inside it, a site whose
-//! patch would touch a prolog (`SizeOfProlog`) or a version 2 epilog, and
-//! a site whose bytes hold a base relocation. Every refusal is listed with
+//! data decoded as code, and a DVRT fix-up, which marks only calls and
+//! jumps, cannot confirm it), a site whose patch would touch a prolog
+//! (`SizeOfProlog`) or a version 2 epilog, and a site whose bytes hold a
+//! base relocation. Every refusal is listed with
 //! its reason, and a plan with any refusal is a loud error
 //! ([`PlanError::Refused`]): each refused site is one the run would get
 //! wrong, never one to drop silently (coding rule 21).
@@ -259,8 +260,7 @@ pub enum SiteClass {
 /// Why a site was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Reason {
-    /// Found only by the linear sweep, and no DVRT fix-up confirms it: the
-    /// bytes may be data.
+    /// Found only by the linear sweep: the bytes may be data.
     SweepOnly,
     /// The patch would touch the prolog of the function starting at
     /// `function`, which the unwinder reads by offset.

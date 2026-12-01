@@ -11,7 +11,6 @@ use crate::routine::{self, Refuse, Replacement};
 use crate::site::{Access, IsaSite, Origin, Segment, TebForm, TebSite};
 use crate::teb::{field_name, offset::TLS_POINTER};
 use crate::Scan;
-use anaconda_loader::loadcfg::{import_transfers, indirect_transfers, switch_branches};
 use anaconda_loader::pdata::RuntimeFunction;
 use anaconda_loader::{unwind, Executable, LoadError};
 use iced_x86::{Code, Decoder, DecoderOptions, FlowControl, Instruction, Register};
@@ -101,25 +100,11 @@ fn teb_plan(site: &TebSite) -> TebPlan {
     }
 }
 
-/// Whether a site reached by `origin` at `rva..rva + len` is trusted to be
-/// code: found by descent, or holding a DVRT fix-up (`fixups`, sorted).
-pub(crate) fn trusted(origin: Origin, rva: u32, len: u8, fixups: &[u32]) -> bool {
-    if origin == Origin::Descent {
-        return true;
-    }
-    let first = fixups.partition_point(|&f| f < rva);
-    fixups
-        .get(first)
-        .is_some_and(|&f| u64::from(f) < u64::from(rva) + u64::from(len))
-}
-
 struct Planner<'e, 'a> {
     exe: &'e Executable<'a>,
     host: &'e HostIsa,
     /// Base relocation RVAs, sorted.
     relocations: Vec<u32>,
-    /// DVRT control-transfer fix-up RVAs, sorted.
-    fixups: Vec<u32>,
     patches: Vec<Patch>,
     refusals: Vec<Refusal>,
 }
@@ -128,18 +113,10 @@ impl<'e, 'a> Planner<'e, 'a> {
     fn new(exe: &'e Executable<'a>, host: &'e HostIsa) -> Result<Self, LoadError> {
         let mut relocations = exe.relocations.clone();
         relocations.sort_unstable();
-        let mut fixups = Vec::new();
-        if let Some(dvrt) = exe.load_config.as_ref().and_then(|lc| lc.dvrt.as_ref()) {
-            fixups.extend(import_transfers(exe, dvrt)?.iter().map(|f| f.rva));
-            fixups.extend(indirect_transfers(exe, dvrt)?.iter().map(|f| f.rva));
-            fixups.extend(switch_branches(exe, dvrt)?.iter().map(|f| f.rva));
-        }
-        fixups.sort_unstable();
         Ok(Planner {
             exe,
             host,
             relocations,
-            fixups,
             patches: Vec::new(),
             refusals: Vec::new(),
         })
@@ -179,7 +156,7 @@ impl<'e, 'a> Planner<'e, 'a> {
         let (class, reason) = match teb_plan(site) {
             TebPlan::Native => return Ok(()),
             TebPlan::Refuse(class, reason) => (class, reason),
-            TebPlan::Rewrite => match self.problem(site.rva, site.len, site.origin, site.len)? {
+            TebPlan::Rewrite => match self.problem(site.rva, site.len, site.origin)? {
                 Some(reason) => (SiteClass::Tls, reason),
                 None => return self.rewrite_tls(site),
             },
@@ -250,7 +227,7 @@ impl<'e, 'a> Planner<'e, 'a> {
             }
             Err(Refuse::Unsupported) => return refuse(self, Reason::NoExactReplacement),
         };
-        if let Some(reason) = self.problem(rva, len, origin, len)? {
+        if let Some(reason) = self.problem(rva, len, origin)? {
             return refuse(self, reason);
         }
         let expect = self.bytes(rva, usize::from(len))?;
@@ -313,7 +290,7 @@ impl<'e, 'a> Planner<'e, 'a> {
             return Ok(None);
         }
         let span = total as u8;
-        if self.problem(rva, span, origin, len)?.is_some() {
+        if self.problem(rva, span, origin)?.is_some() {
             return Ok(None);
         }
         Ok(Some(self.bytes(rva, total)?))
@@ -329,16 +306,14 @@ impl<'e, 'a> Planner<'e, 'a> {
             && self.host.runs(instr.code())
     }
 
-    /// Why a patch of `span` bytes at `rva`, over a site of `site_len`
-    /// bytes reached by `origin`, would be wrong, if it would.
-    fn problem(
-        &self,
-        rva: u32,
-        span: u8,
-        origin: Origin,
-        site_len: u8,
-    ) -> Result<Option<Reason>, LoadError> {
-        if !trusted(origin, rva, site_len, &self.fixups) {
+    /// Why a patch of `span` bytes at `rva`, over a site reached by
+    /// `origin`, would be wrong, if it would.
+    ///
+    /// Only descent shows bytes are code. A DVRT fix-up does not confirm a
+    /// sweep site: fix-ups mark only calls and jumps, so one inside a TEB
+    /// or ISA site would show the sweep out of step, not in it.
+    fn problem(&self, rva: u32, span: u8, origin: Origin) -> Result<Option<Reason>, LoadError> {
+        if origin != Origin::Descent {
             return Ok(Some(Reason::SweepOnly));
         }
         let end = u64::from(rva) + u64::from(span);
@@ -386,22 +361,4 @@ impl<'e, 'a> Planner<'e, 'a> {
 
 fn malformed(detail: String) -> LoadError {
     LoadError::Malformed { what: WHAT, detail }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_sweep_site_is_trusted_only_with_a_dvrt_fixup_inside_it() {
-        let fixups = [0x1000, 0x2008];
-        assert!(trusted(Origin::Descent, 0x3000, 9, &fixups));
-        assert!(!trusted(Origin::Sweep, 0x3000, 9, &fixups));
-        // A fix-up at the first byte, the last byte, and one past it.
-        assert!(trusted(Origin::Sweep, 0x1000, 9, &fixups));
-        assert!(trusted(Origin::Sweep, 0x2000, 9, &fixups));
-        assert!(!trusted(Origin::Sweep, 0x1ff8, 8, &fixups));
-        assert!(!trusted(Origin::Sweep, 0x2009, 9, &fixups));
-        assert!(!trusted(Origin::Sweep, 0x2000, 8, &fixups));
-    }
 }
