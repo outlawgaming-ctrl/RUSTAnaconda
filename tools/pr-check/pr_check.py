@@ -13,6 +13,8 @@ could not run (API failure, bad hash list); it fails closed.
 Standard library only, so it runs on a bare runner with `python -I`.
 """
 
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -168,6 +170,37 @@ def word_problems(where, text, hashes):
     return [f"{where}: contains a denied word (sha256 {word_hash(w)[:12]}...)" for w in hits]
 
 
+# Key under which `fetch` puts the whole head-commit text of a file whose
+# patch GitHub left out. It is not an API field, so the API cannot set it.
+FULL_TEXT = "pr_check_full_text"
+
+
+def needs_full_text(f):
+    """Whether a changed file's added text is missing from its patch: GitHub
+    leaves the patch out for binary files and very large diffs."""
+    return (
+        f.get("status") != "removed"
+        and f.get("patch") is None
+        and f.get("changes") != 0
+        and not is_doc_image(f["filename"])
+    )
+
+
+def blob_text(get, repo, sha):
+    """The blob's content as UTF-8 text, or None when it is not text."""
+    blob = get(f"/repos/{repo}/git/blobs/{sha}")
+    if not isinstance(blob, dict) or blob.get("encoding") != "base64" or not isinstance(blob.get("content"), str):
+        raise CheckError(f"GitHub API returned no base64 content for blob {sha}")
+    try:
+        raw = base64.b64decode(blob["content"], validate=False)
+    except (binascii.Error, ValueError) as error:
+        raise CheckError(f"blob {sha} is not valid base64: {error}") from error
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
 def check(pr, files, sizes, messages, hashes):
     """Applies every rule to one pull request; returns the problem list.
 
@@ -192,10 +225,16 @@ def check(pr, files, sizes, messages, hashes):
         problems += path_problems(path)
         problems += word_problems(f"path {path}", path, hashes)
         problems += word_problems(f"added lines of {path}", "\n".join(added_lines(f.get("patch"))), hashes)
-        if f.get("patch") is None and f.get("changes") != 0 and not is_doc_image(path):
+        if needs_full_text(f):
             # GitHub leaves the patch out for binary files and very large
-            # diffs; their added text cannot be checked, so they fail.
-            problems.append(f"{path}: no diff from the API (binary or too large), so it cannot be checked")
+            # diffs. `fetch` then reads the whole file at the head commit:
+            # text is checked in full, and anything else cannot be checked,
+            # so it fails.
+            text = f.get(FULL_TEXT)
+            if text is None:
+                problems.append(f"{path}: no diff from the API and not UTF-8 text, so it cannot be checked")
+            else:
+                problems += word_problems(f"text of {path}", text, hashes)
         size = sizes.get(path)
         if not isinstance(size, int):
             problems.append(f"{path}: size unknown at the head commit")
@@ -255,7 +294,16 @@ def fetch(get, repo, number):
     tree = get(f"/repos/{repo}/git/trees/{pr['head']['sha']}?recursive=1")
     if not isinstance(tree, dict) or tree.get("truncated") or "tree" not in tree:
         raise CheckError("GitHub API returned no complete tree of the head commit")
-    sizes = {e["path"]: e.get("size") for e in tree["tree"] if e.get("type") == "blob"}
+    blobs = {e["path"]: e for e in tree["tree"] if e.get("type") == "blob"}
+    sizes = {path: e.get("size") for path, e in blobs.items()}
+    for f in files:
+        f.pop(FULL_TEXT, None)
+        entry = blobs.get(f.get("filename"))
+        size = sizes.get(f.get("filename"))
+        # Only files within the size limit are read: a larger one fails on
+        # size anyway, and reading it would cost the runner for nothing.
+        if needs_full_text(f) and entry and isinstance(size, int) and size <= MAX_FILE_BYTES:
+            f[FULL_TEXT] = blob_text(get, repo, entry.get("sha"))
     return pr, files, sizes, messages
 
 

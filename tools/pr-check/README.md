@@ -9,8 +9,10 @@ request:
   Rust), or a `games/` path other than `games/<sha256>/hooks.toml`,
   `games/<sha256>/tests/<name>/test.toml` and `games/README.md`;
 - adds or changes a file over 1 MB (sizes from the head commit's tree);
-- adds or changes a file the API gives no diff for (binary or too large),
-  other than a `docs/` PNG image;
+- adds or changes a file the API gives no diff for (binary or too large)
+  that is not UTF-8 text, other than a `docs/` PNG image. A large text file
+  under the size limit is read whole from the head commit, and every word in
+  it is checked against the denied list below;
 - has a body without text under each of the headings `Compiled`,
   `Unit tested`, `Run in game` and `Seen by a person`;
 - has a word in its title, body, branch name, commit messages, changed paths
