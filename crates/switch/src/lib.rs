@@ -94,6 +94,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "Unimplemented calls: log the first call of each by name, or stop the run at the first one.",
     },
     Switch {
+        name: "ANACONDA_IMAGE_BASE",
+        kind: Kind::Debug,
+        default: Default::Choice(&["preferred", "moved"]),
+        doc: "Where the title's image is mapped: its preferred base, or moved elsewhere to exercise the relocated path. What runs never changes.",
+    },
+    Switch {
         name: "ANACONDA_CAPTURE_FRAMES",
         kind: Kind::Debug,
         default: Default::Text(""),

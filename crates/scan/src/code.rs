@@ -1,6 +1,7 @@
 //! The executable sections the walk decodes, each with its file data and
-//! three bitmaps: which bytes start a decoded instruction, which bytes any
-//! decoded instruction covers, and which bytes failed to decode.
+//! four bitmaps: which bytes start a decoded instruction, which bytes any
+//! decoded instruction covers, which bytes failed to decode, and which
+//! bytes code jumps to.
 
 use crate::bits::Bits;
 use anaconda_loader::pdata::RuntimeFunction;
@@ -26,6 +27,9 @@ pub(crate) struct CodeSection<'a> {
     /// Bytes where decoding failed, so each failure is counted once
     /// however many runs reach it.
     pub failed: Bits,
+    /// Bytes where a run started or that a branch, jump table, seed or
+    /// `lea` names: where control may arrive other than by falling through.
+    pub targets: Bits,
 }
 
 /// Every executable section of the image, in RVA order.
@@ -35,8 +39,7 @@ pub(crate) struct CodeMap<'a> {
 
 impl<'a> CodeMap<'a> {
     /// The executable sections of `exe`, refusing more than `cap` bytes of
-    /// them in all: the three bitmaps cost three eighths of a byte per byte
-    /// of code.
+    /// them in all: the four bitmaps cost half a byte per byte of code.
     pub fn new(exe: &Executable<'a>, cap: u64) -> Result<CodeMap<'a>, LoadError> {
         let executable: Vec<_> = exe.sections.iter().filter(|s| s.is_executable()).collect();
         let total: u64 = executable.iter().map(|s| u64::from(s.memory_size())).sum();
@@ -57,6 +60,7 @@ impl<'a> CodeMap<'a> {
                     starts: Bits::new(size),
                     covered: Bits::new(size),
                     failed: Bits::new(size),
+                    targets: Bits::new(size),
                 }
             })
             .collect();
@@ -71,6 +75,34 @@ impl<'a> CodeMap<'a> {
             let off = rva.checked_sub(s.rva)? as usize;
             (off < s.size).then_some((i, off))
         })
+    }
+
+    /// The targets (see [`CodeSection::targets`]) in `begin..end`, an RVA
+    /// range inside one section.
+    pub fn targets_in(&self, begin: u32, end: u32) -> Vec<u32> {
+        let Some((i, off)) = self.locate(begin) else {
+            return Vec::new();
+        };
+        let s = &self.sections[i];
+        let len = (end.saturating_sub(begin) as usize).min(s.size - off);
+        (0..len)
+            .filter(|&k| s.targets.get(off + k))
+            .map(|k| begin + k as u32)
+            .collect()
+    }
+
+    /// Bytes from `rva`, at most `window`, before the next target after
+    /// `rva` itself, and inside its section's file data. 0 when `rva` is
+    /// outside the code.
+    pub fn target_free(&self, rva: u32, window: u8) -> u8 {
+        let Some((i, off)) = self.locate(rva) else {
+            return 0;
+        };
+        let s = &self.sections[i];
+        let end = (off + usize::from(window)).min(s.data.len());
+        let next = (off + 1..end).find(|&o| s.targets.get(o)).unwrap_or(end);
+        // At most `window` bytes, which is a u8.
+        (next.saturating_sub(off)) as u8
     }
 
     /// Bytes of executable memory in all.

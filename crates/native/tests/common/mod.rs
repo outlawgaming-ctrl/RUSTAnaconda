@@ -7,7 +7,10 @@
 use anaconda_loader::testpe::TestPe;
 use anaconda_loader::Executable;
 use anaconda_measure::HatchTally;
-use anaconda_native::{load, HostTable, Loaded, Placement};
+use anaconda_native::{load, HostTable, Loaded, Patching, Placement};
+use anaconda_scan::isa::HostIsa;
+use anaconda_scan::plan::{self, PatchPlan};
+use anaconda_scan::{scan, Caps};
 use anaconda_stub::{Policy, StubLog};
 use std::sync::{Arc, Mutex};
 
@@ -118,10 +121,18 @@ pub fn load_with_log(
 ) -> Run {
     let exe = Executable::parse(file).unwrap();
     let hatches = Arc::new(HatchTally::new());
+    let plan = plan_for(&exe, &HostIsa::default());
+    let host = HostIsa::default();
+    let patching = Patching {
+        plan: &plan,
+        tls_slot: None,
+        host: &host,
+    };
     let loaded = load(
         &exe,
         table,
         placement,
+        &patching,
         Arc::clone(&stubs),
         Arc::clone(&hatches),
     )
@@ -141,6 +152,12 @@ impl Run {
         // SAFETY: .data is mapped read-write for as long as `loaded` lives.
         unsafe { *((self.loaded.base() + u64::from(FLAG_RVA)) as *const u8) }
     }
+}
+
+/// The patch plan for `exe` on `host`.
+pub fn plan_for(exe: &Executable, host: &HostIsa) -> PatchPlan {
+    let scanned = scan(exe, &Caps::default()).unwrap();
+    plan::build(exe, &scanned, host).unwrap()
 }
 
 /// A TestPe with imports whose entry point is `code`, entered at `entry_rva`.

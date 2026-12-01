@@ -147,6 +147,9 @@ pub struct TestPe {
     reloc_type: u16,
     reloc_block_size: u32,
     pdata: bool,
+    /// Where each function ends, the first starting at .text and each
+    /// other where the one before ends ([`Self::with_functions`]).
+    function_ends: Option<Vec<u32>>,
     load_config: bool,
 }
 
@@ -219,6 +222,7 @@ impl TestPe {
             reloc_type: REL_DIR64,
             reloc_block_size: RELOC_BLOCK_SIZE,
             pdata: false,
+            function_ends: None,
             load_config: false,
         }
     }
@@ -228,6 +232,23 @@ impl TestPe {
     /// overwrites the last bytes of [`Self::with_code`]'s room.
     pub fn with_pdata(mut self) -> Self {
         self.pdata = true;
+        self
+    }
+
+    /// Adds an exception table of one function: function 0 of
+    /// [`Self::functions`], from the start of .text to `end` (an RVA), with
+    /// its unwind info; for code that needs a function longer than 0x10
+    /// bytes.
+    pub fn with_one_function(self, end: u32) -> Self {
+        self.with_functions(&[end])
+    }
+
+    /// Adds an exception table of functions one after another from the
+    /// start of .text, each ending at the next of `ends` (RVAs), all with
+    /// function 0's unwind info.
+    pub fn with_functions(mut self, ends: &[u32]) -> Self {
+        self.pdata = true;
+        self.function_ends = Some(ends.to_vec());
         self
     }
 
@@ -416,7 +437,7 @@ impl TestPe {
             write_tls(&mut f);
         }
         if self.pdata {
-            write_pdata(&mut f);
+            write_pdata(&mut f, self.function_ends.as_deref());
         }
         if self.load_config {
             write_load_config(&mut f);
@@ -518,9 +539,23 @@ fn write_tls(f: &mut [u8]) {
     );
 }
 
-fn write_pdata(f: &mut [u8]) {
-    let functions = TestPe::functions();
-    for (i, func) in functions.iter().enumerate() {
+fn write_pdata(f: &mut [u8], function_ends: Option<&[u32]>) {
+    let all = TestPe::functions();
+    let listed: Vec<RuntimeFunction> = match function_ends {
+        Some(ends) => {
+            let begins = std::iter::once(TestPe::TEXT_RVA).chain(ends.iter().copied());
+            begins
+                .zip(ends)
+                .map(|(begin, &end)| RuntimeFunction {
+                    begin,
+                    end,
+                    ..all[0]
+                })
+                .collect()
+        }
+        None => all.to_vec(),
+    };
+    for (i, func) in listed.iter().enumerate() {
         let at = rdata_file(PDATA) + i * pdata_field::ENTRY_SIZE;
         write_entry(f, at, func);
     }
@@ -528,7 +563,7 @@ fn write_pdata(f: &mut [u8]) {
         f,
         dir::EXCEPTION,
         rdata_rva(PDATA),
-        (functions.len() * pdata_field::ENTRY_SIZE) as u32,
+        (listed.len() * pdata_field::ENTRY_SIZE) as u32,
     );
     let version_1 = |flags: u8| 1 | flags << FLAGS_SHIFT;
     let codes = unwind_field::CODES as usize;
@@ -564,7 +599,7 @@ fn write_pdata(f: &mut [u8]) {
 
     let at = rdata_file(UNWIND_CHAINED);
     f[at..at + codes].copy_from_slice(&[version_1(unwind_flag::CHAINED), 0, 0, 0]);
-    write_entry(f, at + codes, &functions[0]);
+    write_entry(f, at + codes, &listed[0]);
 
     let thunk = text_file(TestPe::HANDLER_THUNK_RVA);
     f[thunk..thunk + 2].copy_from_slice(&JMP_RIP_INDIRECT);

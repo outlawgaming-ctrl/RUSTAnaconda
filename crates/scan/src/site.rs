@@ -125,6 +125,11 @@ pub struct TebSite {
     pub access: Access,
     /// How the site was reached.
     pub origin: Origin,
+    /// Whether a byte after the instruction's first was already inside an
+    /// instruction decoded before it: the bytes decode two ways, and at
+    /// most one of them is code. Descent decodes before the sweep, so a
+    /// sweep site with it set runs into code descent may have proved.
+    pub overlaps_decoded: bool,
 }
 
 /// An instruction that needs a cpuid feature outside the baseline
@@ -139,7 +144,17 @@ pub struct IsaSite {
     pub len: u8,
     /// How the site was reached.
     pub origin: Origin,
+    /// Bytes from the site's start, at most [`TARGET_WINDOW`], before the
+    /// next byte any branch, jump table, seed or taken address names: how
+    /// far a patch at the site may reach without cutting under a jump
+    /// into it. Every byte of a window with no such target counts.
+    pub target_free: u8,
 }
+
+/// How far past an ISA site [`IsaSite::target_free`] looks: the most bytes
+/// a patch there takes (a `jmp rel32` needs 5, and the instructions it
+/// covers end within one maximal instruction of that).
+pub const TARGET_WINDOW: u8 = 16;
 
 /// What a special instruction is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

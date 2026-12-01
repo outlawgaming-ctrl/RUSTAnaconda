@@ -16,9 +16,14 @@
 //!
 //! The case blocks are reached only through the table, so without it they
 //! would be found by the sweep alone, and the patch plan refuses sweep-only
-//! sites. [`SwitchTracker`] follows that idiom along one straight-line run
-//! of the walk and hands back the table at the `jmp`; anything else it
-//! does not resolve, and the jump stays an unresolved indirect branch.
+//! sites, apart from TLS reads, which it patches as counted escape hatches.
+//! [`SwitchTracker`] follows that idiom along one straight-line run
+//! of the walk and hands back the table at the `jmp`. A `jmp` it leaves
+//! unresolved is tried again by [`flow`], which follows the idiom across
+//! the blocks of the whole function; what neither resolves stays an
+//! unresolved indirect branch.
+
+pub(crate) mod flow;
 
 use anaconda_loader::{Executable, LoadError};
 use iced_x86::{
@@ -158,14 +163,7 @@ impl SwitchTracker {
         // `instr` itself does.
         if self.active() {
             for r in info.info(instr).used_registers() {
-                let writes = matches!(
-                    r.access(),
-                    OpAccess::Write
-                        | OpAccess::CondWrite
-                        | OpAccess::ReadWrite
-                        | OpAccess::ReadCondWrite
-                );
-                if writes {
+                if writes(r.access()) {
                     self.forget(r.register().full_register());
                 }
             }
@@ -315,10 +313,7 @@ impl SwitchTracker {
                 },
             )),
             (BYTE_ENTRY_SIZE, BYTE_ENTRY_SIZE) if instr.mnemonic() == Mnemonic::Movzx => {
-                let bytes = exe
-                    .file_slice_at_rva(image_rva(exe, va)?, entries as usize, WHAT)
-                    .ok()?;
-                let max = bytes.iter().copied().max()?;
+                let max = byte_table_max(exe, va, entries)?;
                 Some(Effect::Bounded(dest, u32::from(max)))
             }
             _ => None,
@@ -334,6 +329,23 @@ enum Effect {
     Anchor(Register, u64),
     Entry(Register, JumpTable),
     Target(Register, JumpTable),
+}
+
+/// Whether a register used with `access` is written.
+fn writes(access: OpAccess) -> bool {
+    matches!(
+        access,
+        OpAccess::Write | OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite
+    )
+}
+
+/// The largest of the `entries` bytes of a byte table of indices at `va`,
+/// if they can all be read: the bound on the index they give.
+fn byte_table_max(exe: &Executable, va: u64, entries: u32) -> Option<u8> {
+    let bytes = exe
+        .file_slice_at_rva(image_rva(exe, va)?, entries as usize, WHAT)
+        .ok()?;
+    bytes.iter().copied().max()
 }
 
 fn is_immediate(kind: OpKind) -> bool {

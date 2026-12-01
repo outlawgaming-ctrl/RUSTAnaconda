@@ -7,14 +7,17 @@
 //! host CPU may lack ([`isa`]), system calls, fast fails, `int3`,
 //! privileged instructions, and calls through import slots. It decodes
 //! with recursive descent from the seeds ([`seeds`]), the addresses code
-//! takes with `lea reg, [rip+X]` and the jump tables it resolves, then
+//! takes with `lea reg, [rip+X]` and the jump tables it resolves (along
+//! one run, or across a whole function), then
 //! sweeps every function range of the exception table ([`scan`]), and
 //! keeps compact site
 //! records ([`site`]), never decoded instructions. It also reports W+X
 //! sections, decode failures, a DVRT cross-check ([`dvrt`]) and coverage.
 //!
-//! The patch plan (PR 4) is built from these records. The scan changes
-//! nothing and runs nothing; [`census`] prints what it found.
+//! The patch plan ([`plan`], PR 4) is built from these records, with exact
+//! replacements ([`routine`]) for instructions the host lacks, encoded by
+//! [`encode`]. The scan changes nothing and runs nothing; [`census`]
+//! prints what it found.
 //!
 //! The executable is the player's own file. Census output describes it and
 //! stays in the local work folder (DATA-RULES.md).
@@ -25,8 +28,11 @@ mod bits;
 pub mod census;
 mod code;
 pub mod dvrt;
+pub mod encode;
 pub mod iat;
 pub mod isa;
+pub mod plan;
+pub mod routine;
 pub mod seeds;
 pub mod site;
 mod switch;
@@ -58,6 +64,11 @@ pub struct Caps {
     /// Most decode failures, missed DVRT fix-ups and undecoded runs listed
     /// by RVA (all are counted).
     pub failures_listed: usize,
+    /// Most instruction visits the function-wide jump table analysis
+    /// makes in one function. Each visit keeps about 700 bytes of state
+    /// per instruction of the function until the function is done; real
+    /// functions converge in a few visits per instruction.
+    pub switch_flow_visits: usize,
 }
 
 impl Default for Caps {
@@ -66,6 +77,7 @@ impl Default for Caps {
             code_bytes: 512 << 20,
             site_records: 1 << 22,
             failures_listed: 32,
+            switch_flow_visits: 1 << 20,
         }
     }
 }
@@ -111,8 +123,11 @@ pub fn scan(exe: &Executable, caps: &Caps) -> Result<Scan, LoadError> {
     let mut code = CodeMap::new(exe, caps.code_bytes)?;
     let slots = ImportSlots::new(exe);
     let (seeds, mut seed_counts) = seeds::collect(exe, &code)?;
-    let walked = walk::walk(exe, &mut code, &slots, seeds, caps)?;
+    let mut walked = walk::walk(exe, &mut code, &slots, seeds, caps)?;
     seed_counts.lea_targets = walked.lea_targets;
+    for site in &mut walked.sites.isa {
+        site.target_free = code.target_free(site.rva, site::TARGET_WINDOW);
+    }
     let (unexplained_bytes, unexplained_runs) =
         code.unexplained(&exe.functions, caps.failures_listed);
     let coverage = Coverage {

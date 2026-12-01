@@ -2,6 +2,7 @@
 //! its entry point.
 
 use crate::entry::{self, Bridge, Site};
+use crate::patch::{self, Applied, PatchError, Patching};
 use crate::plan::{SlotPlan, Target};
 use crate::run_end::{Outcome, RunEnd, StopReason};
 use crate::space::{Placement, Space};
@@ -25,6 +26,8 @@ const SLOT_SIZE: usize = 8;
 pub enum Error {
     /// The executable cannot be laid out or bound as it is.
     Image(LoadError),
+    /// The patch plan cannot be applied to it.
+    Patch(PatchError),
     /// The OS refused a step.
     Os {
         /// The step.
@@ -38,6 +41,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Image(e) => write!(f, "{e}"),
+            Error::Patch(e) => write!(f, "{e}"),
             Error::Os { what, source } => write!(f, "{what}: {source}"),
         }
     }
@@ -51,17 +55,36 @@ impl From<LoadError> for Error {
     }
 }
 
+impl From<PatchError> for Error {
+    fn from(e: PatchError) -> Error {
+        Error::Patch(e)
+    }
+}
+
 /// An `Error::Os` for the step `what`.
 fn os(what: &'static str) -> impl FnOnce(io::Error) -> Error {
     move |source| Error::Os { what, source }
 }
 
-/// An executable mapped, bound and protected in this process.
+/// Bytes of the arena after the image, by use. Each part is whole pages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ArenaSize {
+    /// Stub trampolines.
+    pub trampolines: usize,
+    /// The patch island.
+    pub island: usize,
+}
+
+/// An executable mapped, bound, patched and protected in this process.
 pub struct Loaded {
     space: Space,
     /// The stubs' sites: their trampolines hold their addresses.
     _sites: Box<[Site]>,
     entry: u64,
+    /// Whether the image is away from its preferred base.
+    moved: bool,
+    applied: Applied,
+    arena: ArenaSize,
 }
 
 impl fmt::Debug for Loaded {
@@ -83,6 +106,36 @@ impl Loaded {
     /// The address of the entry point.
     pub fn entry(&self) -> u64 {
         self.entry
+    }
+
+    /// What the patch plan changed.
+    pub fn applied(&self) -> &Applied {
+        &self.applied
+    }
+
+    /// The arena's size, by use.
+    pub fn arena(&self) -> ArenaSize {
+        self.arena
+    }
+
+    /// The line the host prints at start: where the image is, how many
+    /// patches the plan applied by kind, and the arena's size.
+    pub fn banner(&self) -> String {
+        let c = &self.applied.counts;
+        format!(
+            "[native] image at {:#x} ({}); {} patches (TLS {}, in place {}, island {}, trap {}; sweep-only {}); arena {:#x} bytes (trampolines {:#x}, island {:#x})\n",
+            self.base(),
+            if self.moved { "moved" } else { "preferred base" },
+            c.tls + c.in_place + c.island + c.trap,
+            c.tls,
+            c.in_place,
+            c.island,
+            c.trap,
+            c.sweep_only,
+            self.arena.trampolines + self.arena.island,
+            self.arena.trampolines,
+            self.arena.island,
+        )
     }
 
     /// Runs the entry point on a title thread and blocks until the run ends.
@@ -122,25 +175,34 @@ impl Loaded {
     }
 }
 
-/// Loads `exe` into this process: reserves its space (with the trampoline
-/// arena right after the image), lays it out, binds every import and
-/// delay-import slot to its host function or a stub trampoline, and sets
-/// each range's protection.
+/// Loads `exe` into this process: reserves its space (with the arena of
+/// stub trampolines and the patch island right after the image), lays it
+/// out, binds every import and delay-import slot to its host function or a
+/// stub trampoline, applies `patching`'s plan, and sets each range's
+/// protection.
 ///
-/// Stubs log to `stubs` and count `Hatch::StubReturned` in `hatches`.
+/// Stubs log to `stubs` and count `Hatch::StubReturned` in `hatches`;
+/// each sweep-only patch applied counts `Hatch::SweepOnlyPatch` there.
 pub fn load(
     exe: &Executable,
     table: &HostTable,
     placement: Placement,
+    patching: &Patching,
     stubs: Arc<StubLog>,
     hatches: Arc<HatchTally>,
 ) -> Result<Loaded, Error> {
     let plan = SlotPlan::new(exe, table)?;
-    // Before anything is reserved, so a W+X section costs nothing.
+    // Before anything is reserved, so a W+X section or a plan for another
+    // file costs nothing.
     let regions = image_protection(exe)?;
+    patch::check(exe, patching)?;
     let image_len = exe.size_of_image as usize;
     let arena_at = whole_pages(image_len);
-    let arena_len = thunk::arena_size(plan.stub_count());
+    let arena = ArenaSize {
+        trampolines: thunk::arena_size(plan.stub_count()),
+        island: patching.plan.island_size(),
+    };
+    let arena_len = arena.trampolines + arena.island;
     let mut space = Space::reserve(exe.image_base, arena_at + arena_len, placement)
         .map_err(os("reserving the title's address space"))?;
     let base = space.base();
@@ -157,15 +219,13 @@ pub fn load(
         })
         .collect();
 
-    let (image, arena) = space.bytes_mut().split_at_mut(arena_at);
-    exe.map_into(&mut image[..image_len], base)?;
-    bind(
-        &mut image[..image_len],
-        arena,
-        base + arena_at as u64,
-        &plan,
-        &sites,
-    )?;
+    let (image, rest) = space.bytes_mut().split_at_mut(arena_at);
+    let (trampolines, island) = rest.split_at_mut(arena.trampolines);
+    let image = &mut image[..image_len];
+    exe.map_into(image, base)?;
+    bind(image, trampolines, base + arena_at as u64, &plan, &sites)?;
+    let island_base = base + (arena_at + arena.trampolines) as u64;
+    let applied = patch::apply(image, base, island, island_base, patching, &bridge.hatches)?;
 
     for (range, protection) in regions {
         space
@@ -174,14 +234,17 @@ pub fn load(
     }
     space
         .protect(arena_at..arena_at + arena_len, Protection::ReadExecute)
-        .map_err(os("protecting the trampoline arena"))?;
+        .map_err(os("protecting the trampoline arena and patch island"))?;
     space
         .flush_code()
         .map_err(os("flushing the instruction cache"))?;
     Ok(Loaded {
         entry: base + u64::from(exe.entry_rva),
+        moved: base != exe.image_base,
         space,
         _sites: sites,
+        applied,
+        arena,
     })
 }
 
@@ -269,8 +332,35 @@ mod tests {
     use super::*;
     use anaconda_loader::pe::scn;
     use anaconda_loader::testpe::{TestPe, DATA_SECTION};
+    use anaconda_scan::isa::HostIsa;
+    use anaconda_scan::plan::{self, PatchPlan};
+    use anaconda_scan::{scan, Caps};
 
     const PAGE: usize = PAGE_SIZE;
+
+    /// The plan for `exe` on a host with no extensions.
+    fn plan_for(exe: &Executable) -> PatchPlan {
+        let scanned = scan(exe, &Caps::default()).unwrap();
+        plan::build(exe, &scanned, &HostIsa::default()).unwrap()
+    }
+
+    fn load_unpatched(exe: &Executable) -> Result<Loaded, Error> {
+        let plan = plan_for(exe);
+        let host = HostIsa::default();
+        let patching = Patching {
+            plan: &plan,
+            tls_slot: None,
+            host: &host,
+        };
+        load(
+            exe,
+            &HostTable::new(),
+            Placement::Moved,
+            &patching,
+            Arc::new(StubLog::new(anaconda_stub::Policy::Log)),
+            Arc::new(HatchTally::new()),
+        )
+    }
 
     #[test]
     fn image_protection_covers_headers_and_sections_in_order() {
@@ -325,14 +415,7 @@ mod tests {
         // The loader checked every slot, but these fields are public.
         const LAST_WORD: u32 = 4;
         exe.imports[0].functions[0].slot_rva = exe.size_of_image - LAST_WORD;
-        let e = load(
-            &exe,
-            &HostTable::new(),
-            Placement::Moved,
-            Arc::new(StubLog::new(anaconda_stub::Policy::Log)),
-            Arc::new(HatchTally::new()),
-        )
-        .unwrap_err();
+        let e = load_unpatched(&exe).unwrap_err();
         assert!(
             matches!(e, Error::Image(LoadError::Malformed { .. })),
             "{e}"
@@ -345,17 +428,47 @@ mod tests {
         let file = TestPe::new().build();
         let mut exe = Executable::parse(&file).unwrap();
         exe.sections[DATA_SECTION].characteristics |= scn::MEM_EXECUTE;
+        let e = load_unpatched(&exe).unwrap_err();
+        assert!(
+            matches!(e, Error::Image(LoadError::Unsupported { .. })),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_plan_for_another_file_is_refused_before_anything_is_reserved() {
+        let file = TestPe::new().build();
+        let exe = Executable::parse(&file).unwrap();
+        let mut plan = plan_for(&exe);
+        plan.exe_sha256 = "ab".repeat(32);
+        let host = HostIsa::default();
+        let patching = Patching {
+            plan: &plan,
+            tls_slot: None,
+            host: &host,
+        };
         let e = load(
             &exe,
             &HostTable::new(),
             Placement::Moved,
+            &patching,
             Arc::new(StubLog::new(anaconda_stub::Policy::Log)),
             Arc::new(HatchTally::new()),
         )
         .unwrap_err();
+        assert!(matches!(e, Error::Patch(PatchError::Plan(_))), "{e}");
+        assert!(e.to_string().contains("is for executable abab"), "{e}");
+    }
+
+    #[test]
+    fn the_banner_names_the_placement_patches_and_arena() {
+        let file = TestPe::new().with_imports().build();
+        let exe = Executable::parse(&file).unwrap();
+        let loaded = load_unpatched(&exe).unwrap();
+        let banner = loaded.banner();
         assert!(
-            matches!(e, Error::Image(LoadError::Unsupported { .. })),
-            "{e}"
+            banner.contains("(moved); 0 patches (TLS 0, in place 0, island 0, trap 0; sweep-only 0); arena 0x1000 bytes (trampolines 0x1000, island 0x0)"),
+            "{banner}"
         );
     }
 }

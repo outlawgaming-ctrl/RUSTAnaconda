@@ -10,6 +10,7 @@
 
 use crate::PAGE_SIZE;
 use anaconda_loader::Protection;
+use anaconda_switch::Switches;
 use std::io;
 use std::ops::Range;
 
@@ -21,6 +22,23 @@ pub enum Placement {
     Preferred,
     /// Wherever the OS chooses, to exercise the relocated path.
     Moved,
+}
+
+/// The switch that forces [`Placement::Moved`].
+const IMAGE_BASE_SWITCH: &str = "ANACONDA_IMAGE_BASE";
+/// Its value that does.
+const MOVED: &str = "moved";
+
+impl Placement {
+    /// The placement `ANACONDA_IMAGE_BASE` asks for: `moved` forces the
+    /// relocated path, `preferred` (the default) tries the preferred base.
+    pub fn from_switches(switches: &Switches) -> Placement {
+        if switches.choice(IMAGE_BASE_SWITCH) == MOVED {
+            Placement::Moved
+        } else {
+            Placement::Preferred
+        }
+    }
 }
 
 /// Committed memory at a fixed address, freed on drop.
@@ -317,6 +335,22 @@ mod tests {
         }
         s.protect(PAGE_SIZE..2 * PAGE_SIZE, Protection::ReadExecute)
             .unwrap();
+    }
+
+    #[test]
+    fn the_image_base_switch_picks_the_placement() {
+        let with = |vars: &[(&str, &str)]| {
+            let vars = vars.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            Placement::from_switches(&Switches::from_vars(anaconda_switch::REGISTRY, vars).unwrap())
+        };
+        assert_eq!(with(&[]), Placement::Preferred);
+        assert_eq!(
+            with(&[(IMAGE_BASE_SWITCH, "preferred")]),
+            Placement::Preferred
+        );
+        assert_eq!(with(&[(IMAGE_BASE_SWITCH, MOVED)]), Placement::Moved);
+        let vars = [(IMAGE_BASE_SWITCH.to_string(), "elsewhere".to_string())];
+        assert!(Switches::from_vars(anaconda_switch::REGISTRY, vars).is_err());
     }
 
     #[test]

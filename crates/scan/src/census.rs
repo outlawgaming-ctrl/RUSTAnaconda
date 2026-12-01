@@ -234,13 +234,16 @@ fn write_walk(out: &mut String, exe: &Executable, scan: &Scan) {
     };
     let _ = writeln!(
         out,
-        "indirect branches (not import sites): calls {}, jumps {}; jump tables resolved {} with {} entries, refused {}; switch jumps {}",
+        "indirect branches (not import sites): calls {}, jumps {}; jump tables resolved {} with {} entries, refused {}, withdrawn {}; switch jumps {}; functions over the jump table analysis cap {}, with a jump it cannot follow {}",
         branches(BranchKind::Call),
         branches(BranchKind::Jmp),
         origins(&w.jump_tables),
         w.jump_table_entries,
         w.jump_tables_refused,
-        branches(BranchKind::SwitchJmp)
+        w.jump_tables_withdrawn,
+        branches(BranchKind::SwitchJmp),
+        w.switch_flow_over_cap,
+        w.switch_flow_unknown_jumps
     );
     let _ = writeln!(
         out,
