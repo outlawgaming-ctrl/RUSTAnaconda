@@ -191,11 +191,22 @@ fn a_scaled_frame_matches_the_cpu_blit() {
 fn the_upload_ring_is_reused_and_grown_across_frames_and_sizes() {
     let gpu = require_gpu!(warp());
     let mut off = Offscreen::new(gpu, 8, 8).unwrap();
-    // More frames than the ring holds, then a larger frame (the ring
-    // grows), then a smaller one: each shows only its own colour.
-    let sizes = [(2, 2), (2, 2), (2, 2), (2, 2), (2, 2), (8, 8), (4, 4)];
+    // More frames than the ring holds, then a frame larger than the first
+    // but smaller than the ring (made again all the same), then one larger
+    // than the ring, then a smaller one: each shows only its own colour.
+    let sizes = [
+        (2, 2),
+        (2, 2),
+        (2, 2),
+        (2, 2),
+        (2, 2),
+        (3, 3),
+        (3, 3),
+        (8, 8),
+        (4, 4),
+    ];
     for (n, &(w, h)) in sizes.iter().enumerate() {
-        let shade = 30 * (n as u8 + 1);
+        let shade = 25 * (n as u8 + 1);
         let rgba = [shade, 255 - shade, 7, 255].repeat((w * h) as usize);
         let (drawn, placed) = off.present(&image(w, h, rgba)).unwrap();
         assert_eq!(placed.map(|p| (p.width, p.height)), Some((8, 8)));

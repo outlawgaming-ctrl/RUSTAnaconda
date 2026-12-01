@@ -10,7 +10,7 @@
 use super::event::Event;
 use super::queue::Queue;
 use crate::placement::Placement;
-use crate::upload_ring::{texture_layout, Full, TextureLayout, UploadRing};
+use crate::upload_ring::{ring_to_make, texture_layout, Full, TextureLayout, UploadRing};
 use anaconda_window::Image;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -382,8 +382,9 @@ struct FrameTexture {
     height: u32,
 }
 
-/// How many frames' worth of bytes the upload ring holds: the frames in
-/// flight, so a frame never waits for the GPU to read an older one.
+/// How many frames' worth of bytes the upload ring holds, of the frame
+/// being uploaded: the frames in flight, so a frame never waits for the GPU
+/// to read an older one.
 const RING_FRAMES: u64 = 3;
 
 /// Draws CPU frames into targets.
@@ -426,31 +427,40 @@ impl Blitter {
     }
 
     /// `layout.bytes` of the upload ring, waiting for the GPU to finish
-    /// with older pieces, or making a larger ring when it cannot hold them.
+    /// with older pieces. The ring is made again, once the GPU no longer
+    /// reads the old one, when it cannot hold [`RING_FRAMES`] such pieces
+    /// ([`ring_to_make`]), or when a piece cannot be had at all.
     fn upload_space(&mut self, queue: &Queue, layout: TextureLayout) -> Result<u64, String> {
+        let capacity = self.upload.as_ref().map(|u| u.ring.capacity());
+        if let Some(size) = ring_to_make(capacity, layout.bytes, RING_FRAMES) {
+            self.remake_upload(queue, size)?;
+        }
         loop {
-            let got = match self.upload.as_mut() {
-                Some(u) => {
-                    u.ring.retire(queue.timeline().completed());
-                    u.ring.alloc(layout.bytes)
-                }
-                None => Err(Full::TooLarge),
-            };
-            match got {
+            let upload = self.upload.as_mut().ok_or("no upload ring")?;
+            upload.ring.retire(queue.timeline().completed());
+            match upload.ring.alloc(layout.bytes) {
                 Ok(offset) => return Ok(offset),
                 Err(Full::WaitFor(value)) => queue.timeline().wait(value, &self.event)?,
                 Err(Full::TooLarge) => {
-                    // The old ring may still be read: let the GPU finish.
-                    queue
-                        .timeline()
-                        .wait(queue.timeline().sent(), &self.event)?;
-                    let size = layout
-                        .bytes
-                        .next_multiple_of(crate::upload_ring::PLACEMENT_ALIGN);
-                    self.upload = Some(UploadBuffer::new(&self.device, size * RING_FRAMES)?);
+                    // Room held by pieces of a submission never made (a
+                    // frame whose recording failed): start a ring afresh.
+                    let size = upload.ring.capacity();
+                    self.remake_upload(queue, size)?;
                 }
             }
         }
+    }
+
+    /// A new upload ring of `size` bytes, once the GPU no longer reads the
+    /// old one.
+    fn remake_upload(&mut self, queue: &Queue, size: u64) -> Result<(), String> {
+        queue
+            .timeline()
+            .wait(queue.timeline().sent(), &self.event)?;
+        // The old ring goes first: both are never held at once.
+        self.upload = None;
+        self.upload = Some(UploadBuffer::new(&self.device, size)?);
+        Ok(())
     }
 
     /// The frame texture at `width` x `height`: kept when the size is the

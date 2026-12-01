@@ -149,6 +149,21 @@ impl UploadRing {
     }
 }
 
+/// The capacity of a new ring to make for pieces of `bytes`, so that
+/// `frames` of them fit at once; none when the ring there is (of
+/// `capacity`, none: no ring yet) already holds them. Sized by the frame
+/// being uploaded, not only grown when a piece no longer fits at all: a
+/// frame larger than the one a ring was made for but still smaller than
+/// the ring would leave room for fewer frames in flight, and every frame
+/// would then wait for the GPU to read the one before.
+pub fn ring_to_make(capacity: Option<u64>, bytes: u64, frames: u64) -> Option<u64> {
+    let needed = bytes.max(1).next_multiple_of(PLACEMENT_ALIGN) * frames;
+    match capacity {
+        Some(have) if have >= needed => None,
+        _ => Some(needed),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,5 +278,35 @@ mod tests {
         assert_eq!(r.alloc(P), Err(Full::WaitFor(2)));
         r.retire(2);
         assert_eq!(r.in_use(), 0);
+    }
+
+    /// Frames in flight the tests size rings for.
+    const FRAMES: u64 = 3;
+
+    #[test]
+    fn a_ring_is_made_for_the_frames_in_flight_of_the_frame_uploaded() {
+        let small = texture_layout(1280, 720).unwrap().bytes;
+        let large = texture_layout(1920, 1080).unwrap().bytes;
+        let first = ring_to_make(None, small, FRAMES).unwrap();
+        assert_eq!(first, small.next_multiple_of(P) * FRAMES);
+        assert_eq!(ring_to_make(Some(first), small, FRAMES), None);
+        assert_eq!(ring_to_make(Some(first), small / 2, FRAMES), None);
+        // Larger than 1.5 times the first frame but still smaller than the
+        // ring: the ring is made again all the same.
+        assert!(large < first && 2 * large > first);
+        let second = ring_to_make(Some(first), large, FRAMES).unwrap();
+        assert_eq!(second, large.next_multiple_of(P) * FRAMES);
+        // Why: in the first ring a second such frame waits for the one
+        // before it; in the one made for it, three are in flight at once.
+        let mut old = UploadRing::new(first).unwrap();
+        assert!(old.alloc(large).is_ok());
+        old.close(1);
+        assert_eq!(old.alloc(large), Err(Full::WaitFor(1)));
+        let mut new = UploadRing::new(second).unwrap();
+        for fence in 1..=FRAMES {
+            assert!(new.alloc(large).is_ok(), "frame {fence}");
+            new.close(fence);
+        }
+        assert_eq!(ring_to_make(Some(second), large, FRAMES), None);
     }
 }
