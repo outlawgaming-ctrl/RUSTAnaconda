@@ -50,6 +50,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "anaconda-native"
+version = "0.0.0"
+dependencies = [
+ "anaconda-loader",
+ "anaconda-measure",
+ "anaconda-stub",
+ "libc",
+ "windows-sys",
+]
+
+[[package]]
 name = "anaconda-regress"
 version = "0.0.0"
 dependencies = [

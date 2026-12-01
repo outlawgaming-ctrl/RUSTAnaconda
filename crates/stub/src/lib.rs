@@ -102,6 +102,18 @@ impl StubLog {
     /// Logs the first call of each name. Under [`Policy::Trap`] every call
     /// is still counted, then refused.
     pub fn hit(&self, name: &str, caller: u64) -> Result<Hit, Unimplemented> {
+        self.hit_noting(name, caller, String::new)
+    }
+
+    /// [`Self::hit`], with `note()` added to the first call's log line, for
+    /// what the caller does about the call (such as the value it returns
+    /// under [`Policy::Log`]). `note` runs only for the first call.
+    pub fn hit_noting(
+        &self,
+        name: &str,
+        caller: u64,
+        note: impl FnOnce() -> String,
+    ) -> Result<Hit, Unimplemented> {
         let hit = {
             let mut counts = self.counts.lock().unwrap_or_else(|p| p.into_inner());
             match counts.get_mut(name) {
@@ -123,9 +135,15 @@ impl StubLog {
             }
         };
         if hit == Hit::First {
-            (self.sink)(&format!(
+            let mut line = format!(
                 "[stub] unimplemented: {name} (first call, from {caller:#x}); later calls are counted"
-            ));
+            );
+            let note = note();
+            if !note.is_empty() {
+                line.push_str("; ");
+                line.push_str(&note);
+            }
+            (self.sink)(&line);
         }
         match self.policy {
             Policy::Log => Ok(hit),
@@ -190,6 +208,23 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("FnA") && lines[0].contains("0x1000"));
         assert!(lines[1].contains("FnB"));
+    }
+
+    #[test]
+    fn note_goes_on_the_first_line_only() {
+        let (log, lines) = collecting(Policy::Log);
+        let mut notes = 0;
+        for _ in 0..2 {
+            log.hit_noting("FnN", 0x10, || {
+                notes += 1;
+                "returns 0".to_string()
+            })
+            .unwrap();
+        }
+        assert_eq!(notes, 1, "the note is built for the first call only");
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].ends_with("; returns 0"), "{}", lines[0]);
     }
 
     #[test]

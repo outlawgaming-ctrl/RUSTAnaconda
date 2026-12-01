@@ -10,7 +10,8 @@
 //! the import census that orders later work.
 //!
 //! The executable is the player's own file and is never stored (DATA-RULES.md).
-//! Tests build small PE files by hand (`testpe`).
+//! Tests build small PE files by hand (`testpe`; other crates' tests turn it
+//! on with the `testpe` cargo feature).
 
 #![deny(missing_docs)]
 
@@ -19,12 +20,12 @@ pub mod imports;
 pub mod map;
 pub mod pe;
 pub mod reloc;
-#[cfg(test)]
-pub(crate) mod testpe;
+#[cfg(any(test, feature = "testpe"))]
+pub mod testpe;
 pub mod tls;
 
 pub use imports::{Import, ImportDll, Symbol};
-pub use pe::{Executable, Section};
+pub use pe::{Executable, Protection, Section};
 
 use std::fmt;
 

@@ -326,6 +326,33 @@ impl Binding {
     }
 }
 
+/// One import address slot: the function it is for and where the host
+/// writes that function's address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportSlot<'a> {
+    /// The DLL as the executable spells it.
+    pub dll: &'a str,
+    /// The `dll!function` key, as [`stub_name`] gives it: the stub log, the
+    /// census and the host table all use it.
+    pub name: String,
+    /// RVA of the 8-byte address slot.
+    pub slot_rva: u32,
+}
+
+/// Every address slot of `dlls`, in table order. The one loop over the
+/// imports: [`bind`] and the host's slot plan are both built on it.
+pub fn slots<'a>(
+    dlls: impl IntoIterator<Item = &'a ImportDll>,
+) -> impl Iterator<Item = ImportSlot<'a>> {
+    dlls.into_iter().flat_map(|d| {
+        d.functions.iter().map(move |f| ImportSlot {
+            dll: &d.dll,
+            name: stub_name(&d.dll, &f.symbol),
+            slot_rva: f.slot_rva,
+        })
+    })
+}
+
 /// Splits `dlls` into imports `implemented` says the host has and the rest,
 /// which are loud stubs. DLL names compare without case, as Windows does.
 pub fn bind<'a>(
@@ -333,18 +360,15 @@ pub fn bind<'a>(
     implemented: &dyn Fn(&str) -> bool,
 ) -> Binding {
     let mut binding = Binding::default();
-    for d in dlls {
-        for f in &d.functions {
-            let name = stub_name(&d.dll, &f.symbol);
-            if implemented(&name) {
-                binding.implemented.push(name);
-            } else {
-                binding
-                    .stubbed
-                    .entry(d.dll.to_ascii_lowercase())
-                    .or_default()
-                    .push(name);
-            }
+    for slot in slots(dlls) {
+        if implemented(&slot.name) {
+            binding.implemented.push(slot.name);
+        } else {
+            binding
+                .stubbed
+                .entry(slot.dll.to_ascii_lowercase())
+                .or_default()
+                .push(slot.name);
         }
     }
     binding
@@ -533,6 +557,30 @@ mod tests {
         assert_eq!(b.stubbed["xmem.dll"], ["xmem.dll!XMemFree"]);
         assert_eq!(b.stubbed["ordinals.dll"], ["ordinals.dll!#7"]);
         assert_eq!(b.stubbed["late.dll"], ["late.dll!LateCall"]);
+    }
+
+    #[test]
+    fn slots_list_every_function_with_its_key_and_slot() {
+        let file = TestPe::new().with_imports().build();
+        let exe = parse(&file).unwrap();
+        let got: Vec<_> = slots(exe.imports.iter().chain(&exe.delay_imports))
+            .map(|s| (s.dll, s.name, s.slot_rva))
+            .collect();
+        let want = [
+            ("xmem.dll", "xmem.dll!XMemAlloc", TestPe::SLOTS_RVA),
+            (
+                "xmem.dll",
+                "xmem.dll!XMemFree",
+                TestPe::SLOTS_RVA + THUNK_SIZE,
+            ),
+            ("Ordinals.dll", "ordinals.dll!#7", TestPe::ORDINAL_SLOT_RVA),
+            ("Late.dll", "late.dll!LateCall", TestPe::DELAY_SLOT_RVA),
+        ];
+        let want: Vec<_> = want
+            .into_iter()
+            .map(|(d, n, r)| (d, n.to_string(), r))
+            .collect();
+        assert_eq!(got, want);
     }
 
     /// File offset of field `off` of import descriptor `index`.

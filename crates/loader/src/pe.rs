@@ -133,6 +133,55 @@ impl Section {
     pub fn is_executable(&self) -> bool {
         self.characteristics & scn::MEM_EXECUTE != 0
     }
+
+    /// The page protection the section's memory gets once it is laid out.
+    ///
+    /// Memory that may be both written and run (W+X) is refused: no title
+    /// has been shown to need it, and the census reports it first.
+    pub fn protection(&self) -> Result<Protection, LoadError> {
+        let flag = |bit: u32| self.characteristics & bit != 0;
+        match (
+            flag(scn::MEM_READ),
+            flag(scn::MEM_WRITE),
+            flag(scn::MEM_EXECUTE),
+        ) {
+            (_, true, true) => Err(LoadError::Unsupported {
+                what: "section table",
+                detail: format!("{} is writable and executable (W+X)", self.name),
+            }),
+            // x86-64 pages that run can always be read.
+            (_, false, true) => Ok(Protection::ReadExecute),
+            // x86-64 pages that can be written can always be read.
+            (_, true, false) => Ok(Protection::ReadWrite),
+            (true, false, false) => Ok(Protection::ReadOnly),
+            (false, false, false) => Ok(Protection::NoAccess),
+        }
+    }
+}
+
+/// How a range of the laid-out image may be used, as the system loader
+/// sets it from the section flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Protection {
+    /// No access at all.
+    NoAccess,
+    /// Read only (constants, import names, the headers).
+    ReadOnly,
+    /// Read and write (data).
+    ReadWrite,
+    /// Read and run (code).
+    ReadExecute,
+}
+
+impl std::fmt::Display for Protection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Protection::NoAccess => "-",
+            Protection::ReadOnly => "R",
+            Protection::ReadWrite => "RW",
+            Protection::ReadExecute => "RX",
+        })
+    }
 }
 
 /// One data directory: an RVA range holding a table.
@@ -544,6 +593,57 @@ mod tests {
         assert!(exe.sections[0].is_executable());
         assert_eq!(exe.section_of(TestPe::TEXT_RVA + 1).unwrap().name, ".text");
         assert_eq!(exe.section_of(0x10), None);
+    }
+
+    #[test]
+    fn section_flags_map_to_protection() {
+        let with = |characteristics: u32| Section {
+            name: ".s".into(),
+            virtual_address: TestPe::TEXT_RVA,
+            virtual_size: 0,
+            raw_offset: 0,
+            raw_size: 0,
+            characteristics,
+        };
+        let (r, w, x) = (scn::MEM_READ, scn::MEM_WRITE, scn::MEM_EXECUTE);
+        let cases = [
+            (r | x | scn::CODE, Protection::ReadExecute),
+            (x, Protection::ReadExecute),
+            (r, Protection::ReadOnly),
+            (r | w, Protection::ReadWrite),
+            (w, Protection::ReadWrite),
+            (scn::UNINITIALIZED_DATA, Protection::NoAccess),
+        ];
+        for (flags, want) in cases {
+            assert_eq!(with(flags).protection(), Ok(want), "flags {flags:#x}");
+        }
+        for wx in [w | x, r | w | x] {
+            let e = with(wx).protection().unwrap_err();
+            assert!(
+                matches!(e, LoadError::Unsupported { .. }) && e.to_string().contains("W+X"),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_file_sections_are_rx_r_rw_r() {
+        let file = TestPe::new().build();
+        let exe = Executable::parse(&file).unwrap();
+        let got: Vec<_> = exe
+            .sections
+            .iter()
+            .map(|s| s.protection().unwrap())
+            .collect();
+        assert_eq!(
+            got,
+            [
+                Protection::ReadExecute,
+                Protection::ReadOnly,
+                Protection::ReadWrite,
+                Protection::ReadOnly
+            ]
+        );
     }
 
     #[test]

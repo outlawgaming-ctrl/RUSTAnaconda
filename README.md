@@ -20,7 +20,10 @@ VRAM, following the plan in [docs/design.md](docs/design.md).
 > Step 1 has started: `anaconda-loader` loads a console executable's
 > headers, imports, relocations and TLS and lays it out at any base (tested
 > on hand-built files, and checked locally on a real title through
-> `ANACONDA_GAME_DIR`). Nothing has run in a game yet.
+> `ANACONDA_GAME_DIR`). `anaconda-native` maps such a file into the host
+> process, binds every import to a host function or a loud stub trampoline,
+> protects its pages and runs hand-written x86-64 test code through it
+> (tested on Linux; Windows is checked by CI). Nothing has run in a game yet.
 
 ## AI agents
 
@@ -39,11 +42,12 @@ your machine. See [DATA-RULES.md](DATA-RULES.md).
 |---|---|
 | `crates/switch` | `anaconda-switch`: the switch census. Every `ANACONDA_*` variable with its kind (setup, debug, performance, compare, escape hatch), default and the build step that deletes it. Unknown or malformed switches stop the run; non-default ones are printed at start |
 | `crates/stub` | `anaconda-stub`: loud stubs. Unimplemented calls log once by name with the caller, are counted, and are reported by frequency; `ANACONDA_STUBS=trap` stops at the first |
-| `crates/measure` | `anaconda-measure`: bytes copied per frame by category, unchanged and dirty bytes, escape hatches, per-thread time, Rust heap and resident memory (counting allocator), frame pacing (interval p50/p99/max and hitches past 1.5 requested intervals); summaries stamped with the host's build id, saved as a JSON baseline and compared (memory and pacing counters an older baseline lacks are not compared) |
+| `crates/measure` | `anaconda-measure`: bytes copied per frame by category, unchanged and dirty bytes, escape hatches (counted from any thread through `HatchTally`), per-thread time, Rust heap and resident memory (counting allocator), frame pacing (interval p50/p99/max and hitches past 1.5 requested intervals); summaries stamped with the host's build id, saved as a JSON baseline and compared (memory and pacing counters an older baseline lacks are not compared) |
 | `crates/compare` | `anaconda-compare`: frame capture naming, per-pixel diff with a tolerance, side-by-side sheet, blink image, and frame N of two builds' capture folders |
 | `crates/regress` | `anaconda-regress`: the regression runner. Runs a program headless for each `games/<sha256>/tests/<name>/test.toml`, passes the capture and measurement switches, stops it at the test's time limit (on Windows through a job object, so nothing it started outlives a run; elsewhere only the program itself is stopped), compares its frames with the expected ones in `ANACONDA_WORK`, and fails on any frame outside tolerance or any escape hatch counted |
 | `crates/harness` | `anaconda-harness`: tests against the player's game folder from `ANACONDA_GAME_DIR`; skip when unset (fail with `ANACONDA_REQUIRE_GAME=1`); hashes and counts, never pictures |
-| `crates/loader` | `anaconda-loader`: the executable loader. Reads x86-64 PE32+ headers, sections, imports and delay imports, base relocations and TLS with every read bounds-checked; lays the image out at any base; splits imports into host functions and loud stubs. `anaconda-loader census <exe>` prints it all |
+| `crates/loader` | `anaconda-loader`: the executable loader. Reads x86-64 PE32+ headers, sections, imports and delay imports, base relocations and TLS with every read bounds-checked; lays the image out at any base, in its own buffer or in memory the host placed; gives each section's page protection; lists every import slot and splits imports into host functions and loud stubs. `anaconda-loader census <exe>` prints it all. Its hand-built test executables are shared with other crates' tests through the `testpe` feature |
+| `crates/native` | `anaconda-native`: the title's image running in this process. Maps it, binds every import and delay-import slot to a host function or a 32-byte stub trampoline, sets page protection, and crosses into title code and back (`global_asm!` enter, abandon and stub entry with unwind info). A stub under `ANACONDA_STUBS=trap` ends the run; under `log` it returns its declared failure or 0, counted as a hatch. Real runs need Windows; Linux x86-64 runs the bridge tests |
 | `crates/host` | `anaconda-host`: the host program. Owns the run's switches, stub log and recorder; bakes its build id (git commit, `-dirty`) into every log line, stub first calls and the error that stopped a run included; writes `anaconda-host.log` (the last run's kept as `anaconda-host.prev.log`) to `ANACONDA_WORK` or beside the program; for now runs the stand-in title (`--synthetic`) |
 | `games/<sha256>/` | Per-game `hooks.toml` and regression `tests/<name>/test.toml` files (run by `anaconda-regress`). The only per-game files in git |
 | `tools/pr-check` | Pull request check against DATA-RULES.md, run by the `pr-check` workflow |

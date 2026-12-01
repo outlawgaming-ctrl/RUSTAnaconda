@@ -1,6 +1,9 @@
-//! Builds small x86-64 PE32+ files by hand for the loader's tests. No game
-//! bytes: every byte here is written below. Tests change single fields of a
-//! built file with the `put*` helpers and the offsets exported here.
+//! Builds small x86-64 PE32+ files by hand for tests. No game bytes: every
+//! byte here is written below. Tests change single fields of a built file
+//! with the `put*` helpers and the offsets exported here.
+//!
+//! The loader's own tests use it, and other crates' tests reuse this one
+//! builder through the `testpe` cargo feature instead of copying it.
 //!
 //! | Section | RVA    | File   | Holds |
 //! |---------|--------|--------|-------|
@@ -32,10 +35,13 @@ const SECTION_SIZE: u32 = 0x200;
 pub const RDATA_SIZE: u32 = 0x400;
 const WINDOWS_GUI_SUBSYSTEM: u16 = 2;
 
-/// Header indexes of the sections.
+/// Header index of .text.
 pub const TEXT_SECTION: usize = 0;
+/// Header index of .rdata.
 pub const RDATA_SECTION: usize = 1;
+/// Header index of .data.
 pub const DATA_SECTION: usize = 2;
+/// Header index of .reloc.
 pub const RELOC_SECTION: usize = 3;
 const SECTION_COUNT: u16 = 4;
 
@@ -49,24 +55,35 @@ const FILE_SIZE: usize = RELOC_FILE + SECTION_SIZE as usize;
 const RELOC_BLOCK_SIZE: u32 = 16;
 
 // Offsets inside .rdata.
+/// Offset in .rdata of the import descriptors.
 pub const IMPORT_DESCRIPTORS: u32 = 0x000;
+/// Offset in .rdata of the name `xmem.dll`.
 pub const NAME_XMEM: u32 = 0x080;
 const NAME_ORDINALS: u32 = 0x090;
 const NAME_LATE: u32 = 0x0a0;
+/// Offset in .rdata of xmem.dll's lookup table.
 pub const LOOKUP_XMEM: u32 = 0x100;
+/// Offset in .rdata of Ordinals.dll's lookup table.
 pub const LOOKUP_ORDINALS: u32 = 0x140;
 const LOOKUP_LATE: u32 = 0x160;
+/// Offset in .rdata of the hint and name `XMemAlloc`.
 pub const HINT_ALLOC: u32 = 0x180;
+/// Offset in .rdata of the hint and name `XMemFree`.
 pub const HINT_FREE: u32 = 0x1a0;
 const HINT_LATE: u32 = 0x1c0;
+/// Offset in .rdata of the delay-import descriptors.
 pub const DELAY_DESCRIPTORS: u32 = 0x200;
+/// Offset in .rdata of the TLS directory.
 pub const TLS_DIRECTORY: u32 = 0x300;
+/// Offset in .rdata of the TLS callback list.
 pub const TLS_CALLBACKS: u32 = 0x340;
 const ORDINAL: u64 = 7;
 
 // Offsets inside .data.
-const ORDINAL_SLOTS: u32 = 0x60;
-const DELAY_SLOTS: u32 = 0x80;
+/// Offset in .data of Ordinals.dll's address slot.
+pub const ORDINAL_SLOTS: u32 = 0x60;
+/// Offset in .data of Late.dll's delay-import address slot.
+pub const DELAY_SLOTS: u32 = 0x80;
 const DELAY_MODULE_HANDLE: u32 = 0x90;
 /// Offset of the module-handle RVA in a delay descriptor (the loader does not read it).
 const DELAY_MODULE_HANDLE_FIELD: usize = 8;
@@ -77,8 +94,9 @@ const TLS_ZERO_FILL: u32 = 0x20;
 const TLS_CALLBACK_IN_TEXT: u32 = 0x10;
 
 /// Options for one test file; `new()` gives the plain layout above.
-pub(crate) struct TestPe {
+pub struct TestPe {
     entry: u32,
+    code: Vec<u8>,
     imports: bool,
     tls: bool,
     relocations: bool,
@@ -88,21 +106,42 @@ pub(crate) struct TestPe {
     reloc_block_size: u32,
 }
 
+impl Default for TestPe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TestPe {
+    /// The preferred base.
     pub const IMAGE_BASE: u64 = 0x1_4000_0000;
+    /// RVA of .text, which is also the default entry point.
     pub const TEXT_RVA: u32 = 0x1000;
+    /// RVA of .rdata.
     pub const RDATA_RVA: u32 = 0x2000;
+    /// RVA of .data.
     pub const DATA_RVA: u32 = 0x3000;
+    /// RVA of .reloc.
     pub const RELOC_RVA: u32 = 0x4000;
+    /// Bytes the image takes in memory.
     pub const SIZE_OF_IMAGE: u32 = 0x5000;
-    /// RVA of xmem.dll's first address slot.
+    /// Most bytes of code [`Self::with_code`] takes: the size of .text.
+    pub const MAX_CODE: usize = SECTION_SIZE as usize;
+    /// RVA of xmem.dll's first address slot (`XMemAlloc`; `XMemFree`
+    /// follows it).
     pub const SLOTS_RVA: u32 = Self::DATA_RVA + 0x40;
-    /// `ret` then padding.
+    /// RVA of Ordinals.dll's address slot (`#7`).
+    pub const ORDINAL_SLOT_RVA: u32 = Self::DATA_RVA + ORDINAL_SLOTS;
+    /// RVA of Late.dll's delay-import address slot (`LateCall`).
+    pub const DELAY_SLOT_RVA: u32 = Self::DATA_RVA + DELAY_SLOTS;
+    /// `ret` then padding: the code unless [`Self::with_code`] replaces it.
     pub const CODE: [u8; 4] = [0xc3, 0xcc, 0xcc, 0xcc];
 
+    /// The plain layout: four sections, relocations, no imports or TLS.
     pub fn new() -> Self {
         TestPe {
             entry: Self::TEXT_RVA,
+            code: Self::CODE.to_vec(),
             imports: false,
             tls: false,
             relocations: true,
@@ -113,39 +152,64 @@ impl TestPe {
         }
     }
 
+    /// Adds the import tables: xmem.dll (`XMemAlloc`, `XMemFree`),
+    /// Ordinals.dll (`#7`) and the delay-loaded Late.dll (`LateCall`).
     pub fn with_imports(mut self) -> Self {
         self.imports = true;
         self
     }
+    /// Adds a TLS directory with one callback at .text + 0x10.
     pub fn with_tls(mut self) -> Self {
         self.tls = true;
         self
     }
+    /// Puts `code` at the start of .text, in place of [`Self::CODE`].
+    ///
+    /// # Panics
+    ///
+    /// When `code` is longer than [`Self::MAX_CODE`]: a bug in the test.
+    pub fn with_code(mut self, code: &[u8]) -> Self {
+        assert!(
+            code.len() <= Self::MAX_CODE,
+            "{} bytes of code do not fit in .text ({} bytes)",
+            code.len(),
+            Self::MAX_CODE
+        );
+        self.code = code.to_vec();
+        self
+    }
+    /// Leaves the relocation directory out.
     pub fn without_relocations(mut self) -> Self {
         self.relocations = false;
         self
     }
+    /// Sets the entry point RVA.
     pub fn entry(mut self, rva: u32) -> Self {
         self.entry = rva;
         self
     }
+    /// Starts .data inside .rdata, an overlap the loader refuses.
     pub fn overlap_data_with_rdata(mut self) -> Self {
         self.overlap = true;
         self
     }
+    /// Puts a non-ASCII byte in the name `xmem.dll`.
     pub fn corrupt_import_name(mut self) -> Self {
         self.corrupt_name = true;
         self
     }
+    /// Sets the type of the first relocation entry.
     pub fn reloc_type(mut self, t: u16) -> Self {
         self.reloc_type = t;
         self
     }
+    /// Sets the size field of the relocation block.
     pub fn reloc_block_size(mut self, size: u32) -> Self {
         self.reloc_block_size = size;
         self
     }
 
+    /// The file.
     pub fn build(&self) -> Vec<u8> {
         let mut f = vec![0u8; FILE_SIZE];
         put16(&mut f, 0, DOS_MAGIC);
@@ -217,7 +281,7 @@ impl TestPe {
             put32(&mut f, at + sec::CHARACTERISTICS, flags);
         }
 
-        f[TEXT_FILE..TEXT_FILE + Self::CODE.len()].copy_from_slice(&Self::CODE);
+        f[TEXT_FILE..TEXT_FILE + self.code.len()].copy_from_slice(&self.code);
         put64(&mut f, DATA_FILE, Self::IMAGE_BASE + Self::TEXT_RVA as u64);
         put64(
             &mut f,
@@ -386,12 +450,15 @@ pub fn set_directory(f: &mut [u8], index: usize, rva: u32, size: u32) {
     put32(f, at + dd::SIZE, size);
 }
 
+/// Writes `v` little-endian at file offset `at`.
 pub fn put16(f: &mut [u8], at: usize, v: u16) {
     f[at..at + 2].copy_from_slice(&v.to_le_bytes());
 }
+/// Writes `v` little-endian at file offset `at`.
 pub fn put32(f: &mut [u8], at: usize, v: u32) {
     f[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
+/// Writes `v` little-endian at file offset `at`.
 pub fn put64(f: &mut [u8], at: usize, v: u64) {
     f[at..at + 8].copy_from_slice(&v.to_le_bytes());
 }
