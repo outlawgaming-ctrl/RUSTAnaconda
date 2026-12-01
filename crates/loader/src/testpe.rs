@@ -17,7 +17,7 @@ use crate::imports::{
 };
 use crate::loadcfg::{
     dvrt_symbol, field as lc_field, guard_flag, DVRT_HEADER_SIZE, DVRT_SIZE_FIELD, DVRT_VERSION,
-    NEWEST_KNOWN_SIZE,
+    NEWEST_KNOWN_SIZE, SWITCH_REGISTER_SHIFT,
 };
 use crate::pdata::{field as pdata_field, RuntimeFunction};
 use crate::pe::{
@@ -113,6 +113,9 @@ const ORDINAL: u64 = 7;
 pub const ORDINAL_SLOTS: u32 = 0x60;
 /// Offset in .data of Late.dll's delay-import address slot.
 pub const DELAY_SLOTS: u32 = 0x80;
+/// Bytes of the import address table directory: xmem.dll's slots and
+/// Ordinals.dll's, each list ending in a null slot (not the delay slots).
+const IAT_SIZE: u32 = TestPe::DATA_RVA + ORDINAL_SLOTS + 2 * THUNK_SIZE - TestPe::SLOTS_RVA;
 const DELAY_MODULE_HANDLE: u32 = 0x90;
 /// Offset of the module-handle RVA in a delay descriptor (the loader does not read it).
 const DELAY_MODULE_HANDLE_FIELD: usize = 8;
@@ -193,6 +196,13 @@ impl TestPe {
         (dvrt_symbol::IMPORT_CONTROL_TRANSFER, 2, Some(3)),
         (dvrt_symbol::SWITCHABLE_BRANCH, 1, Some(1)),
     ];
+    /// Offsets in .text of the DVRT's import transfer fix-ups: the first
+    /// record holds the first two, the second record the third. Each is a
+    /// jump (the call bit is clear) through import slot index 0.
+    pub const DVRT_IMPORT_SITES: [u32; 3] = [0x10, 0x20, 0x30];
+    /// Offset in .text of the DVRT's one switchable branch fix-up, and the
+    /// register (by x64 number, 1 is rcx) it names.
+    pub const DVRT_SWITCH_SITE: (u32, u8) = (0x50, 1);
     /// `ret` then padding: the code unless [`Self::with_code`] replaces it.
     pub const CODE: [u8; 4] = [0xc3, 0xcc, 0xcc, 0xcc];
 
@@ -416,6 +426,7 @@ impl TestPe {
 
     fn write_imports(&self, f: &mut [u8]) {
         let slots = Self::SLOTS_RVA;
+        set_directory(f, dir::IAT, slots, IAT_SIZE);
         let d0 = rdata_file(IMPORT_DESCRIPTORS);
         let d1 = d0 + desc::SIZE as usize;
         put32(f, d0 + desc::LOOKUP as usize, rdata_rva(LOOKUP_XMEM));
@@ -635,20 +646,25 @@ fn write_dvrt(f: &mut [u8]) {
         b.extend_from_slice(entries);
         b
     };
-    // Two 4-byte import transfer fix-ups at .text + 0x10 and + 0x20.
-    let imports: Vec<u8> = [0x10u32, 0x20]
+    let [first, second, third] = TestPe::DVRT_IMPORT_SITES;
+    // Two 4-byte import transfer fix-ups.
+    let imports: Vec<u8> = [first, second]
         .iter()
         .flat_map(|e| e.to_le_bytes())
         .collect();
     record(dvrt_symbol::IMPORT_CONTROL_TRANSFER, &block(&imports));
     // A second import record, so counts add up across records: one more
-    // fix-up at .text + 0x30.
+    // fix-up.
     record(
         dvrt_symbol::IMPORT_CONTROL_TRANSFER,
-        &block(&0x30u32.to_le_bytes()),
+        &block(&third.to_le_bytes()),
     );
-    // One 2-byte switchable branch (register 1 at + 0x12) and a zero pad.
-    record(dvrt_symbol::SWITCHABLE_BRANCH, &block(&[0x12, 0x10, 0, 0]));
+    // One 2-byte switchable branch and a zero pad.
+    let (site, register) = TestPe::DVRT_SWITCH_SITE;
+    let switch = site as u16 | u16::from(register) << SWITCH_REGISTER_SHIFT;
+    let mut switch = switch.to_le_bytes().to_vec();
+    switch.extend_from_slice(&[0, 0]);
+    record(dvrt_symbol::SWITCHABLE_BRANCH, &block(&switch));
     // An RF prologue record: a byte count and its bytes, not read.
     record(dvrt_symbol::GUARD_RF_PROLOGUE, &[3, 0x90, 0x90, 0x90]);
 

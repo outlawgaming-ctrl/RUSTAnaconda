@@ -174,8 +174,14 @@ impl Guard {
 /// The DVRT's records, counted by symbol.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Dvrt {
+    /// RVA of the table (its header).
+    pub rva: u32,
     /// The table's version.
     pub version: u32,
+    /// Bytes of the records, as the header gives them. Checked against the
+    /// cap when the table was read, so each later walk of the records
+    /// ([`import_transfers`] ...) reads these bytes and keeps that cap.
+    pub records_size: u32,
     /// Records and fix-ups, by [`dvrt_symbol`].
     pub symbols: BTreeMap<u64, DvrtCount>,
 }
@@ -350,8 +356,34 @@ fn dvrt_rva(exe: &Executable, fields: &Fields) -> Result<Option<u32>, LoadError>
     }
 }
 
-/// The DVRT at `rva`, its records at most `max_bytes` long.
-fn read_dvrt(exe: &Executable, rva: u32, max_bytes: u32) -> Result<Dvrt, LoadError> {
+/// One DVRT record: its symbol and its fix-up bytes.
+struct Record<'t> {
+    symbol: u64,
+    /// RVA of the record header.
+    rva: u32,
+    /// The bytes after the record header.
+    fixups: &'t [u8],
+}
+
+impl Record<'_> {
+    /// RVA of the bytes after the record header.
+    fn fixups_rva(&self) -> u32 {
+        // Inside the records, which were read inside the image.
+        self.rva + DVRT_RECORD_HEADER_SIZE as u32
+    }
+}
+
+/// Gives each record of the DVRT at `rva` to `visit`, in table order, and
+/// returns the table's version and the bytes of its records, which are at
+/// most `max_bytes`.
+/// Each record is visited before the next is read, so the first error in
+/// table order is the one returned.
+fn for_each_record<'a>(
+    exe: &Executable<'a>,
+    rva: u32,
+    max_bytes: u32,
+    mut visit: impl FnMut(Record<'a>) -> Result<(), LoadError>,
+) -> Result<(u32, u32), LoadError> {
     let version = exe.u32_at_rva(rva, DVRT_WHAT)?;
     // The version was read, so rva is inside the image and this cannot
     // overflow.
@@ -368,16 +400,12 @@ fn read_dvrt(exe: &Executable, rva: u32, max_bytes: u32) -> Result<Dvrt, LoadErr
         )));
     }
     let records_at = rva + DVRT_HEADER_SIZE;
-    let records = exe.file_slice_at_rva(records_at, size as usize, DVRT_WHAT)?;
-    let mut dvrt = Dvrt {
-        version,
-        symbols: BTreeMap::new(),
-    };
+    let bytes = exe.file_slice_at_rva(records_at, size as usize, DVRT_WHAT)?;
     let mut at = 0;
-    while at < records.len() {
+    while at < bytes.len() {
         // Inside the records, which were read inside the image.
         let record_rva = records_at + at as u32;
-        let rest = &records[at..];
+        let rest = &bytes[at..];
         if rest.len() < DVRT_RECORD_HEADER_SIZE {
             return Err(dvrt_malformed(format!(
                 "{:#x} trailing bytes at {record_rva:#x}, too few for a record",
@@ -399,26 +427,201 @@ fn read_dvrt(exe: &Executable, rva: u32, max_bytes: u32) -> Result<Dvrt, LoadErr
                     "record at {record_rva:#x} claims {fixups_size:#x} bytes, past the table"
                 ))
             })?;
-        let entries = match fixup_size(symbol) {
+        visit(Record {
+            symbol,
+            rva: record_rva,
+            fixups,
+        })?;
+        at += DVRT_RECORD_HEADER_SIZE + fixups_size;
+    }
+    Ok((version, size))
+}
+
+/// The DVRT at `rva`, its records at most `max_bytes` long.
+fn read_dvrt(exe: &Executable, rva: u32, max_bytes: u32) -> Result<Dvrt, LoadError> {
+    let mut symbols = BTreeMap::new();
+    let (version, records_size) = for_each_record(exe, rva, max_bytes, |record| {
+        let entries = match fixup_size(record.symbol) {
             Some(entry_size) => Some(
-                count_fixups(
-                    exe,
-                    fixups,
-                    record_rva + DVRT_RECORD_HEADER_SIZE as u32,
-                    entry_size,
-                )
-                .map_err(|e| e.in_context(format_args!("record at {record_rva:#x}")))?,
+                count_fixups(exe, record.fixups, record.fixups_rva(), entry_size)
+                    .map_err(|e| e.in_context(format_args!("record at {:#x}", record.rva)))?,
             ),
             None => None,
         };
-        let count = dvrt.symbols.entry(symbol).or_default();
+        let count: &mut DvrtCount = symbols.entry(record.symbol).or_default();
         count.records += 1;
         if let Some(n) = entries {
             *count.entries.get_or_insert(0) += n;
         }
-        at += DVRT_RECORD_HEADER_SIZE + fixups_size;
+        Ok(())
+    })?;
+    Ok(Dvrt {
+        rva,
+        version,
+        records_size,
+        symbols,
+    })
+}
+
+/// The site's offset in its page: the low bits of every fix-up entry.
+const FIXUP_PAGE_OFFSET_MASK: u32 = 0xfff;
+
+/// Bit layout of an IMPORT_CONTROL_TRANSFER fix-up
+/// (IMAGE_IMPORT_CONTROL_TRANSFER_DYNAMIC_RELOCATION).
+mod import_fixup {
+    /// Set for a `call`, clear for a `jmp`.
+    pub const INDIRECT_CALL_BIT: u32 = 1 << 12;
+    /// The import slot's index in the import address table, above the bits
+    /// before it.
+    pub const IAT_INDEX_SHIFT: u32 = 13;
+}
+
+/// One IMPORT_CONTROL_TRANSFER fix-up: a site the linker says transfers
+/// control through an import slot (`call/jmp [rip+X]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImportTransfer {
+    /// RVA of the site, checked to lie inside the image.
+    pub rva: u32,
+    /// Whether the site is a call (else a jump).
+    pub call: bool,
+    /// Index of the slot in the import address table.
+    pub iat_index: u32,
+}
+
+/// Every IMPORT_CONTROL_TRANSFER fix-up of `dvrt`, in table order: the
+/// scan's independent list of import call sites. `dvrt` is the one
+/// [`Executable::parse`] read from `exe`, so its records were checked.
+pub fn import_transfers(exe: &Executable, dvrt: &Dvrt) -> Result<Vec<ImportTransfer>, LoadError> {
+    fixups(
+        exe,
+        dvrt,
+        dvrt_symbol::IMPORT_CONTROL_TRANSFER,
+        |rva, entry| ImportTransfer {
+            rva,
+            call: entry & import_fixup::INDIRECT_CALL_BIT != 0,
+            iat_index: entry >> import_fixup::IAT_INDEX_SHIFT,
+        },
+    )
+}
+
+/// Bit layout of an INDIR_CONTROL_TRANSFER fix-up
+/// (IMAGE_INDIR_CONTROL_TRANSFER_DYNAMIC_RELOCATION), above the page offset.
+mod indirect_fixup {
+    /// Set for a `call`, clear for a `jmp`.
+    pub const CALL_BIT: u32 = 1 << 12;
+    /// The instruction has a REX.W prefix.
+    pub const REX_W_BIT: u32 = 1 << 13;
+    /// The site is a CFG check.
+    pub const CFG_CHECK_BIT: u32 = 1 << 14;
+}
+
+/// One INDIR_CONTROL_TRANSFER fix-up: a call or jump through a register or
+/// memory that is not an import slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndirectTransfer {
+    /// RVA of the site, checked to lie inside the image.
+    pub rva: u32,
+    /// Whether the site is a call (else a jump).
+    pub call: bool,
+    /// Whether the instruction has a REX.W prefix.
+    pub rex_w: bool,
+    /// Whether the site is a CFG check.
+    pub cfg_check: bool,
+}
+
+/// Every INDIR_CONTROL_TRANSFER fix-up of `dvrt`, in table order.
+pub fn indirect_transfers(
+    exe: &Executable,
+    dvrt: &Dvrt,
+) -> Result<Vec<IndirectTransfer>, LoadError> {
+    fixups(
+        exe,
+        dvrt,
+        dvrt_symbol::INDIR_CONTROL_TRANSFER,
+        |rva, entry| IndirectTransfer {
+            rva,
+            call: entry & indirect_fixup::CALL_BIT != 0,
+            rex_w: entry & indirect_fixup::REX_W_BIT != 0,
+            cfg_check: entry & indirect_fixup::CFG_CHECK_BIT != 0,
+        },
+    )
+}
+
+/// The register number of a SWITCHABLE_BRANCH fix-up
+/// (IMAGE_SWITCHTABLE_BRANCH_DYNAMIC_RELOCATION), above the page offset.
+pub(crate) const SWITCH_REGISTER_SHIFT: u32 = 12;
+
+/// One SWITCHABLE_BRANCH fix-up: the `jmp reg` of a switch's jump table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwitchBranch {
+    /// RVA of the site, checked to lie inside the image.
+    pub rva: u32,
+    /// The register jumped through, by x64 encoding number (0 is rax).
+    pub register: u8,
+}
+
+/// Every SWITCHABLE_BRANCH fix-up of `dvrt`, in table order.
+pub fn switch_branches(exe: &Executable, dvrt: &Dvrt) -> Result<Vec<SwitchBranch>, LoadError> {
+    fixups(exe, dvrt, dvrt_symbol::SWITCHABLE_BRANCH, |rva, entry| {
+        SwitchBranch {
+            rva,
+            // Four bits above the shift: a register number.
+            register: (entry >> SWITCH_REGISTER_SHIFT) as u8,
+        }
+    })
+}
+
+/// Every fix-up of `dvrt`'s records with `symbol`, in table order, made by
+/// `make` from the site's RVA and the whole entry. `symbol` is one whose
+/// records are fix-up blocks ([`fixup_size`]).
+fn fixups<T>(
+    exe: &Executable,
+    dvrt: &Dvrt,
+    symbol: u64,
+    make: impl Fn(u32, u32) -> T,
+) -> Result<Vec<T>, LoadError> {
+    let entry_size = fixup_size(symbol).expect("a symbol whose records are fix-up blocks");
+    let mut out = Vec::new();
+    for_each_record(exe, dvrt.rva, dvrt.records_size, |record| {
+        if record.symbol != symbol {
+            return Ok(());
+        }
+        let in_record = |e: LoadError| e.in_context(format_args!("record at {:#x}", record.rva));
+        let blocks = reloc::blocks(
+            exe,
+            record.fixups,
+            record.fixups_rva(),
+            entry_size,
+            DVRT_WHAT,
+        )
+        .map_err(in_record)?;
+        for block in blocks {
+            for entry in block_entries(block.entries, entry_size) {
+                let rva = u64::from(block.page) + u64::from(entry & FIXUP_PAGE_OFFSET_MASK);
+                let rva = exe.check_span(rva, 1, DVRT_WHAT).map_err(in_record)?;
+                out.push(make(rva, entry));
+            }
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// The entries of one fix-up block, little-endian, `entry_size` bytes each.
+/// Blocks stay 4-byte aligned, so a block of an even number of 2-byte
+/// entries may end in one zero entry of padding, which is left out.
+fn block_entries(entries: &[u8], entry_size: usize) -> impl Iterator<Item = u32> + '_ {
+    let mut n = entries.len() / entry_size;
+    let padded =
+        entry_size == SHORT_FIXUP_SIZE && n % 2 == 0 && entries.ends_with(&[0; SHORT_FIXUP_SIZE]);
+    if padded {
+        n -= 1;
     }
-    Ok(dvrt)
+    entries.chunks_exact(entry_size).take(n).map(|e| {
+        let mut wide = [0u8; std::mem::size_of::<u32>()];
+        wide[..e.len()].copy_from_slice(e);
+        u32::from_le_bytes(wide)
+    })
 }
 
 /// Bytes of one fix-up for symbols whose records are fix-up blocks.
@@ -433,9 +636,8 @@ fn fixup_size(symbol: u64) -> Option<usize> {
 }
 
 /// The fix-ups in `blocks`, which start at `blocks_rva` and are laid out
-/// like base relocation blocks with `entry_size`-byte entries. Blocks stay
-/// 4-byte aligned, so a block of an even number of 2-byte entries may end
-/// in one zero entry of padding, which is not counted.
+/// like base relocation blocks with `entry_size`-byte entries (padding left
+/// out, see [`block_entries`]).
 fn count_fixups(
     exe: &Executable,
     blocks: &[u8],
@@ -444,15 +646,7 @@ fn count_fixups(
 ) -> Result<u64, LoadError> {
     let mut count = 0u64;
     for block in reloc::blocks(exe, blocks, blocks_rva, entry_size, DVRT_WHAT)? {
-        let entries = block.entries;
-        let mut n = (entries.len() / entry_size) as u64;
-        let padded = entry_size == SHORT_FIXUP_SIZE
-            && n % 2 == 0
-            && entries.ends_with(&[0; SHORT_FIXUP_SIZE]);
-        if padded {
-            n -= 1;
-        }
-        count += n;
+        count += block_entries(block.entries, entry_size).count() as u64;
     }
     Ok(count)
 }
@@ -801,6 +995,169 @@ mod tests {
         assert_eq!(
             count_fixups(&exe, &b, TestPe::TEXT_RVA, IMPORT_FIXUP_SIZE).unwrap(),
             2
+        );
+    }
+
+    /// File offset of the first import transfer fix-up.
+    const FIRST_IMPORT_FIXUP: usize = BLOCK_PAGE + BLOCK_HEADER_SIZE;
+
+    fn transfers(f: &[u8]) -> Result<Vec<ImportTransfer>, LoadError> {
+        let exe = Executable::parse(f).unwrap();
+        import_transfers(
+            &exe,
+            exe.load_config.as_ref().unwrap().dvrt.as_ref().unwrap(),
+        )
+    }
+
+    #[test]
+    fn import_transfers_list_every_fixup_of_every_record() {
+        let got = transfers(&TestPe::new().with_load_config().build()).unwrap();
+        let want: Vec<_> = TestPe::DVRT_IMPORT_SITES
+            .iter()
+            .map(|&off| ImportTransfer {
+                rva: TestPe::TEXT_RVA + off,
+                call: false,
+                iat_index: 0,
+            })
+            .collect();
+        assert_eq!(got, want);
+        // The switchable branch and RF prologue records are not listed.
+        let lc = config(&TestPe::new().with_load_config().build());
+        let dvrt = lc.dvrt.unwrap();
+        assert_eq!(dvrt.rva, testpe::rdata_rva(testpe::DVRT));
+    }
+
+    #[test]
+    fn import_transfer_bits_are_split() {
+        let index = 0x7_ffff;
+        let entry =
+            0x123 | import_fixup::INDIRECT_CALL_BIT | index << import_fixup::IAT_INDEX_SHIFT;
+        let f = config_file(|f| put32(f, dvrt_at(FIRST_IMPORT_FIXUP), entry));
+        let got = transfers(&f).unwrap()[0];
+        assert_eq!(
+            got,
+            ImportTransfer {
+                rva: TestPe::TEXT_RVA + 0x123,
+                call: true,
+                iat_index: index,
+            }
+        );
+    }
+
+    /// Offset in the DVRT of the switchable branch record: after the
+    /// header and the two import records (two fix-ups, then one).
+    const SWITCH_RECORD: usize = DVRT_HEADER_SIZE as usize
+        + (DVRT_RECORD_HEADER_SIZE + BLOCK_HEADER_SIZE + 2 * IMPORT_FIXUP_SIZE)
+        + (DVRT_RECORD_HEADER_SIZE + BLOCK_HEADER_SIZE + IMPORT_FIXUP_SIZE);
+
+    fn dvrt_of(exe: &Executable) -> Dvrt {
+        exe.load_config.as_ref().unwrap().dvrt.clone().unwrap()
+    }
+
+    #[test]
+    fn switch_branches_and_indirect_transfers_are_listed() {
+        let f = TestPe::new().with_load_config().build();
+        let exe = Executable::parse(&f).unwrap();
+        let dvrt = dvrt_of(&exe);
+        // The one switchable branch; the zero entry after it is padding.
+        let (site, register) = TestPe::DVRT_SWITCH_SITE;
+        assert_eq!(
+            switch_branches(&exe, &dvrt).unwrap(),
+            [SwitchBranch {
+                rva: TestPe::TEXT_RVA + site,
+                register,
+            }]
+        );
+        assert!(indirect_transfers(&exe, &dvrt).unwrap().is_empty());
+        // The same record read as an indirect transfer: register 1's bit
+        // is the call bit, with no REX.W and no CFG check.
+        let f = config_file(|f| {
+            put64(
+                f,
+                dvrt_at(SWITCH_RECORD),
+                dvrt_symbol::INDIR_CONTROL_TRANSFER,
+            )
+        });
+        let exe = Executable::parse(&f).unwrap();
+        let dvrt = dvrt_of(&exe);
+        assert_eq!(
+            indirect_transfers(&exe, &dvrt).unwrap(),
+            [IndirectTransfer {
+                rva: TestPe::TEXT_RVA + site,
+                call: true,
+                rex_w: false,
+                cfg_check: false,
+            }]
+        );
+        assert!(switch_branches(&exe, &dvrt).unwrap().is_empty());
+    }
+
+    #[test]
+    fn indirect_transfer_bits_are_split() {
+        let entry = 0x345 | indirect_fixup::REX_W_BIT | indirect_fixup::CFG_CHECK_BIT;
+        let f = config_file(|f| {
+            put64(
+                f,
+                dvrt_at(SWITCH_RECORD),
+                dvrt_symbol::INDIR_CONTROL_TRANSFER,
+            );
+            put16(
+                f,
+                dvrt_at(SWITCH_RECORD + DVRT_RECORD_HEADER_SIZE + BLOCK_HEADER_SIZE),
+                entry as u16,
+            );
+        });
+        let exe = Executable::parse(&f).unwrap();
+        assert_eq!(
+            indirect_transfers(&exe, &dvrt_of(&exe)).unwrap(),
+            [IndirectTransfer {
+                rva: TestPe::TEXT_RVA + 0x345,
+                call: false,
+                rex_w: true,
+                cfg_check: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_rewalk_keeps_the_records_size_the_table_was_read_with() {
+        let f = TestPe::new().with_load_config().build();
+        let exe = Executable::parse(&f).unwrap();
+        let mut dvrt = dvrt_of(&exe);
+        assert_eq!(dvrt.records_size, records_size(&f));
+        // A table read under a lower cap: every walk of it keeps that cap.
+        dvrt.records_size -= 1;
+        for e in [
+            import_transfers(&exe, &dvrt).map(drop),
+            indirect_transfers(&exe, &dvrt).map(drop),
+            switch_branches(&exe, &dvrt).map(drop),
+        ] {
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains("more than"), "{e}");
+        }
+    }
+
+    #[test]
+    fn import_transfer_sites_must_be_inside_the_image() {
+        // With 0x200-byte section alignment the image can end mid-page:
+        // .reloc's page is in the image, offset 0x300 of it is not.
+        let f = config_file(|f| {
+            put32(f, testpe::OPT + crate::pe::opt::SECTION_ALIGNMENT, 0x200);
+            put32(f, testpe::OPT + crate::pe::opt::SIZE_OF_IMAGE, 0x4200);
+            put32(f, dvrt_at(BLOCK_PAGE), TestPe::RELOC_RVA);
+            put32(f, dvrt_at(FIRST_IMPORT_FIXUP), 0x1ff);
+        });
+        assert_eq!(transfers(&f).unwrap()[0].rva, TestPe::RELOC_RVA + 0x1ff);
+        let f = config_file(|f| {
+            put32(f, testpe::OPT + crate::pe::opt::SECTION_ALIGNMENT, 0x200);
+            put32(f, testpe::OPT + crate::pe::opt::SIZE_OF_IMAGE, 0x4200);
+            put32(f, dvrt_at(BLOCK_PAGE), TestPe::RELOC_RVA);
+            put32(f, dvrt_at(FIRST_IMPORT_FIXUP), 0x300);
+        });
+        let e = transfers(&f).unwrap_err().to_string();
+        assert!(
+            e.contains("outside the image") && e.contains("record at"),
+            "{e}"
         );
     }
 

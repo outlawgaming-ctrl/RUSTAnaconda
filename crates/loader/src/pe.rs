@@ -77,6 +77,9 @@ pub mod dir {
     pub const TLS: usize = 9;
     /// The load configuration directory.
     pub const LOAD_CONFIG: usize = 10;
+    /// The import address table: the slots of the import table, which a
+    /// DVRT import fix-up names by index.
+    pub const IAT: usize = 12;
     /// The delay-load import table.
     pub const DELAY_IMPORT: usize = 13;
 }
@@ -338,6 +341,17 @@ impl<'a> Executable<'a> {
             .ok_or_else(|| malformed(what, format!("address {va:#x} is outside the image")))
     }
 
+    /// The file data of `section`: the bytes that land at the start of its
+    /// memory. Memory past them is zero.
+    pub fn section_data(&self, section: &Section) -> &'a [u8] {
+        let start = section.raw_offset as usize;
+        let len = section.file_backed_size() as usize;
+        // check_layout proved every section's file data is inside the file;
+        // a section not from this executable gets what is in the file.
+        let start = start.min(self.file.len());
+        &self.file[start..(start + len).min(self.file.len())]
+    }
+
     /// The section holding `rva` in memory.
     pub fn section_of(&self, rva: u32) -> Option<&Section> {
         self.sections
@@ -392,7 +406,10 @@ impl<'a> Executable<'a> {
         Ok(u32::from_le_bytes(self.read_rva(rva, what)?))
     }
 
-    pub(crate) fn u64_at_rva(&self, rva: u32, what: &'static str) -> Result<u64, LoadError> {
+    /// The 8 bytes at `rva` as a little-endian u64, as the laid-out image
+    /// holds them: inside one section, zeros past its file data. `what`
+    /// names the structure in the error.
+    pub fn u64_at_rva(&self, rva: u32, what: &'static str) -> Result<u64, LoadError> {
         Ok(u64::from_le_bytes(self.read_rva(rva, what)?))
     }
 
@@ -424,7 +441,8 @@ impl<'a> Executable<'a> {
     }
 
     /// `len` bytes of file data at `rva`, all inside one region's file data.
-    pub(crate) fn file_slice_at_rva(
+    /// `what` names the structure in the error.
+    pub fn file_slice_at_rva(
         &self,
         rva: u32,
         len: usize,
@@ -646,6 +664,26 @@ mod tests {
                 "{e}"
             );
         }
+    }
+
+    #[test]
+    fn section_data_is_the_file_backed_bytes() {
+        let code = [0x90, 0x90, 0xc3];
+        let mut file = TestPe::new().with_code(&code).build();
+        // .text keeps 0x100 bytes of file data and 0x200 of memory.
+        put32(
+            &mut file,
+            testpe::section_header(testpe::TEXT_SECTION) + sec::RAW_SIZE,
+            0x100,
+        );
+        let exe = Executable::parse(&file).unwrap();
+        let text = exe.section_data(&exe.sections[testpe::TEXT_SECTION]);
+        assert_eq!(text.len(), 0x100);
+        assert_eq!(&text[..code.len()], code);
+        assert_eq!(
+            text.as_ptr(),
+            file[testpe::text_file(TestPe::TEXT_RVA)..].as_ptr()
+        );
     }
 
     #[test]
