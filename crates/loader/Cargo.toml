@@ -1,6 +1,6 @@
 [package]
 name = "anaconda-loader"
-description = "Executable loader: reads a console PE32+ executable's headers, sections, imports, relocations and TLS, lays it out in memory and lists its imports. Bounds-checked; no window, sound or GPU."
+description = "Executable loader: reads a console PE32+ executable's headers, sections, imports, relocations, TLS, exception table and load configuration, lays it out in memory and lists its imports. Bounds-checked; no window, sound or GPU."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

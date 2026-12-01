@@ -103,10 +103,7 @@ fn read_callbacks(exe: &Executable, list: u32, max: u32) -> Result<Vec<u32>, Loa
 
 /// An address at the preferred base, as an RVA inside the image.
 fn va_to_rva(exe: &Executable, va: u64) -> Result<u32, LoadError> {
-    va.checked_sub(exe.image_base)
-        .filter(|&rva| rva < exe.size_of_image as u64)
-        .map(|rva| rva as u32)
-        .ok_or_else(|| malformed(format!("address {va:#x} is outside the image")))
+    exe.va_to_rva(va, WHAT)
 }
 
 fn malformed(detail: String) -> LoadError {

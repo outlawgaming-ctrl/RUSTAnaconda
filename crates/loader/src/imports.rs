@@ -374,6 +374,28 @@ pub fn bind<'a>(
     binding
 }
 
+/// `jmp qword ptr [rip+rel32]`, the import thunk linkers emit: these
+/// opcode bytes, then the rel32 from the next instruction to the slot.
+pub(crate) const JMP_RIP_INDIRECT: [u8; 2] = [0xff, 0x25];
+/// Bytes of the thunk instruction.
+pub(crate) const JMP_RIP_INDIRECT_SIZE: u32 = 6;
+
+/// The address slot that the code at `rva` jumps through, when it is an
+/// import thunk (`jmp qword ptr [rip+rel32]`) whose slot lies in the image.
+/// `None` for any other code, and for an `rva` that cannot be read.
+pub fn thunk_slot(exe: &Executable, rva: u32) -> Option<u32> {
+    let bytes: [u8; JMP_RIP_INDIRECT_SIZE as usize] = exe.read_rva(rva, "import thunk").ok()?;
+    let (opcode, rel) = bytes.split_at(JMP_RIP_INDIRECT.len());
+    if opcode != JMP_RIP_INDIRECT {
+        return None;
+    }
+    let rel = i32::from_le_bytes(rel.try_into().expect("4 bytes"));
+    let slot = i64::from(rva) + i64::from(JMP_RIP_INDIRECT_SIZE) + i64::from(rel);
+    u32::try_from(slot)
+        .ok()
+        .filter(|&slot| slot < exe.size_of_image)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -885,5 +907,45 @@ mod tests {
             put32(&mut f, descriptor(1, desc::NAME), rva);
             assert_eq!(parse(&f).is_ok(), fits, "{len}");
         }
+    }
+
+    #[test]
+    fn thunk_slot_finds_the_slot_a_jump_goes_through() {
+        let file = TestPe::new().with_imports().with_pdata().build();
+        let exe = parse(&file).unwrap();
+        assert_eq!(
+            thunk_slot(&exe, TestPe::HANDLER_THUNK_RVA),
+            Some(TestPe::SLOTS_RVA)
+        );
+        // `ret`, and an RVA in no section.
+        assert_eq!(thunk_slot(&exe, TestPe::TEXT_RVA), None);
+        assert_eq!(thunk_slot(&exe, TestPe::SIZE_OF_IMAGE), None);
+    }
+
+    #[test]
+    fn thunk_slot_outside_the_image_is_none() {
+        let rel_at = |rva: u32| testpe::text_file(rva) + JMP_RIP_INDIRECT.len();
+        let next = TestPe::HANDLER_THUNK_RVA + JMP_RIP_INDIRECT_SIZE;
+        for target in [-1i64, i64::from(TestPe::SIZE_OF_IMAGE)] {
+            let mut file = TestPe::new().with_pdata().build();
+            let rel = (target - i64::from(next)) as i32;
+            put32(&mut file, rel_at(TestPe::HANDLER_THUNK_RVA), rel as u32);
+            let exe = parse(&file).unwrap();
+            assert_eq!(
+                thunk_slot(&exe, TestPe::HANDLER_THUNK_RVA),
+                None,
+                "{target}"
+            );
+        }
+        // The last slot inside the image.
+        let mut file = TestPe::new().with_pdata().build();
+        let last = TestPe::SIZE_OF_IMAGE - 1;
+        put32(
+            &mut file,
+            rel_at(TestPe::HANDLER_THUNK_RVA),
+            last.wrapping_sub(next),
+        );
+        let exe = parse(&file).unwrap();
+        assert_eq!(thunk_slot(&exe, TestPe::HANDLER_THUNK_RVA), Some(last));
     }
 }

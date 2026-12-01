@@ -2,6 +2,8 @@
 
 use crate::bytes::Bytes;
 use crate::imports::{self, ImportDll};
+use crate::loadcfg::{self, LoadConfig};
+use crate::pdata::{self, RuntimeFunction};
 use crate::reloc;
 use crate::tls::{self, Tls};
 use crate::LoadError;
@@ -67,10 +69,14 @@ pub(crate) mod sec {
 pub mod dir {
     /// The import table.
     pub const IMPORT: usize = 1;
+    /// The exception table (`.pdata`): RUNTIME_FUNCTION entries.
+    pub const EXCEPTION: usize = 3;
     /// The base relocation table.
     pub const BASE_RELOC: usize = 5;
     /// The TLS directory.
     pub const TLS: usize = 9;
+    /// The load configuration directory.
+    pub const LOAD_CONFIG: usize = 10;
     /// The delay-load import table.
     pub const DELAY_IMPORT: usize = 13;
 }
@@ -225,6 +231,10 @@ pub struct Executable<'a> {
     pub relocations: Vec<u32>,
     /// The TLS directory, if any.
     pub tls: Option<Tls>,
+    /// The exception table's functions, sorted by start RVA.
+    pub functions: Vec<RuntimeFunction>,
+    /// The load configuration directory, if any.
+    pub load_config: Option<LoadConfig>,
 }
 
 impl<'a> Executable<'a> {
@@ -287,6 +297,8 @@ impl<'a> Executable<'a> {
             delay_imports: Vec::new(),
             relocations: Vec::new(),
             tls: None,
+            functions: Vec::new(),
+            load_config: None,
         };
         exe.check_layout()?;
         let mut budget = imports::Budget::default();
@@ -294,6 +306,8 @@ impl<'a> Executable<'a> {
         exe.delay_imports = imports::read_delay_imports(&exe, &mut budget)?;
         exe.relocations = reloc::read(&exe)?;
         exe.tls = tls::read(&exe)?;
+        exe.functions = pdata::read(&exe, pdata::MAX_FUNCTIONS)?;
+        exe.load_config = loadcfg::read(&exe, &loadcfg::Caps::default())?;
         Ok(exe)
     }
 
@@ -314,6 +328,14 @@ impl<'a> Executable<'a> {
             let into = rva.checked_sub(s.virtual_address)?;
             (into < s.file_backed_size()).then(|| s.raw_offset as usize + into as usize)
         })
+    }
+
+    /// An address at the preferred base, as an RVA inside the image.
+    pub(crate) fn va_to_rva(&self, va: u64, what: &'static str) -> Result<u32, LoadError> {
+        va.checked_sub(self.image_base)
+            .filter(|&rva| rva < u64::from(self.size_of_image))
+            .map(|rva| rva as u32)
+            .ok_or_else(|| malformed(what, format!("address {va:#x} is outside the image")))
     }
 
     /// The section holding `rva` in memory.
@@ -702,12 +724,39 @@ mod tests {
 
     #[test]
     fn every_truncation_is_an_error_not_a_panic() {
-        let file = TestPe::new().with_imports().with_tls().build();
+        let file = TestPe::new()
+            .with_imports()
+            .with_tls()
+            .with_pdata()
+            .with_load_config()
+            .build();
         for len in 0..file.len() {
             assert!(
                 Executable::parse(&file[..len]).is_err(),
                 "parsed with only {len} bytes"
             );
+        }
+    }
+
+    #[test]
+    fn corrupt_exception_and_load_config_bytes_never_panic() {
+        // Every byte of the exception table, unwind info, load config,
+        // guard table and DVRT set to each of a few values: parsing and the
+        // unwind census give a result or an error, never a panic.
+        let file = TestPe::new()
+            .with_imports()
+            .with_pdata()
+            .with_load_config()
+            .build();
+        for off in testpe::PDATA..testpe::RDATA_SIZE {
+            for value in [0x00, 0x01, 0x7f, 0x80, 0xff] {
+                let mut f = file.clone();
+                f[testpe::rdata_file(off)] = value;
+                if let Ok(exe) = Executable::parse(&f) {
+                    let _ =
+                        crate::unwind::census(&exe, &exe.functions, crate::unwind::MAX_CHAIN_DEPTH);
+                }
+            }
         }
     }
 

@@ -3,8 +3,10 @@
 //!
 //! The console runs x86-64 PE32+ executables, the same format as Windows.
 //! [`Executable::parse`] reads one: headers, sections, the import and
-//! delay-import tables, base relocations and the TLS directory, with every
-//! read bounds-checked. [`Executable::map`] lays it out at an address of our
+//! delay-import tables, base relocations, the TLS directory, the exception
+//! table (`pdata`) and the load configuration (`loadcfg`), with every read
+//! bounds-checked. [`unwind`] parses the unwind info the exception table
+//! points at, for the census. [`Executable::map`] lays it out at an address of our
 //! choosing and applies its relocations. [`imports::bind`] splits the imports
 //! into those the host implements and those that become loud stubs, which is
 //! the import census that orders later work.
@@ -17,12 +19,15 @@
 
 mod bytes;
 pub mod imports;
+pub mod loadcfg;
 pub mod map;
+pub mod pdata;
 pub mod pe;
 pub mod reloc;
 #[cfg(any(test, feature = "testpe"))]
 pub mod testpe;
 pub mod tls;
+pub mod unwind;
 
 pub use imports::{Import, ImportDll, Symbol};
 pub use pe::{Executable, Protection, Section};
