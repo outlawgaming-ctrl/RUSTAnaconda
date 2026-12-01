@@ -340,12 +340,24 @@ impl fmt::Display for Worse {
 /// counters existed must not make every run worse.
 const SAMPLED_FAMILIES: [&str; 2] = ["mem.", "pace."];
 
+/// Counters that are reported but never compared. The host's resident size
+/// is the operating system's figure: it moves by several percent between two
+/// runs of the same build (Windows working-set trimming, loader and runtime
+/// pages), so a slack small enough to catch real growth would fail clean
+/// runs. `mem.rust_heap_bytes` counts our own allocations exactly and is
+/// compared instead.
+const REPORT_ONLY: [&str; 1] = ["mem.host_rss_bytes"];
+
 /// Counters whose mean grew past `slack`, plus any hatch or stub that went
 /// from zero to non-zero (a new hatch is worse at any size). A sampled
-/// counter ([`SAMPLED_FAMILIES`]) the baseline lacks is not compared.
+/// counter ([`SAMPLED_FAMILIES`]) the baseline lacks is not compared, and
+/// [`REPORT_ONLY`] counters never are.
 pub fn compare(baseline: &Summary, now: &Summary, slack: Slack) -> Vec<Worse> {
     let mut worse = Vec::new();
     for (name, stat) in &now.stats {
+        if REPORT_ONLY.contains(&name.as_str()) {
+            continue;
+        }
         let base = match baseline.stats.get(name) {
             Some(s) => s.mean,
             None if SAMPLED_FAMILIES.iter().any(|f| name.starts_with(f)) => continue,
@@ -584,6 +596,15 @@ mod tests {
             "{w:?}"
         );
         assert!(w.iter().any(|w| w.counter == "pace.max_ms"), "{w:?}");
+        // Resident size is reported, never compared.
+        assert!(
+            now.stats.contains_key("mem.host_rss_bytes")
+                || cfg!(not(any(target_os = "linux", windows)))
+        );
+        assert!(
+            !w.iter().any(|w| w.counter == "mem.host_rss_bytes"),
+            "{w:?}"
+        );
     }
 
     #[test]
