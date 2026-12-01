@@ -1,6 +1,6 @@
 [package]
 name = "anaconda-window"
-description = "The game window and present loop: a bounded frame queue, a CPU fallback presenter (bilinear, letterboxed), a text stop screen, borderless full screen, XInput pad reading, and a vertical-blank thread that signals the title's frame event. The D3D12 presenter plugs in through the Presenter trait."
+description = "The game window and present loop: the newest frame wins, a CPU fallback presenter (bilinear, letterboxed), a text stop screen, borderless full screen, XInput pad reading, and a vertical-blank thread that signals the title's frame event. The D3D12 presenter plugs in through the Presenter trait."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

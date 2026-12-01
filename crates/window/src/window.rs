@@ -1,16 +1,15 @@
 //! The window itself: a winit event loop on its own thread that presents the
-//! queued frames, reads the controller, notes the monitor, and shows the
-//! stop screen. Needs a display, so it holds only glue; the logic it calls
-//! ([`crate::blit`], [`crate::text`], [`crate::pad`], [`crate::Link`]) is
-//! tested headless.
+//! newest frame, notes the monitor, and shows the stop screen. It sleeps
+//! until something wakes it (a frame, text, a presenter hand-over, a close
+//! request or a window event): no timer, so nothing here polls. Needs a
+//! display, so it holds only glue; the logic it calls ([`crate::blit`],
+//! [`crate::text`], [`crate::Link`]) is tested headless.
 
 use crate::blit::{orgb_to_image, Image};
 use crate::link::Link;
-use crate::pad::{filtered, Pad, BUTTON_B, BUTTON_BACK};
 use crate::present::{Presenter, SoftPresenter};
 use crate::text::text;
-use crate::xinput;
-use anaconda_measure::Pacing;
+use anaconda_measure::{HatchTally, Pacing};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -19,13 +18,9 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
-/// How often the controller is read while no frame is waiting: about
-/// 250 Hz. XInput has no change notification, so it can only be asked;
-/// frames do not wait for this, they wake the loop when handed over.
-const INPUT_POLL: Duration = Duration::from_millis(4);
-
-/// How often the window logs frames handed over, dropped and presented,
-/// and looks at its monitor again.
+/// How often, at most, the window logs frames handed over, dropped and
+/// presented, and looks at its monitor again. Checked when the loop wakes,
+/// never on a timer of its own.
 const LOG_PERIOD: Duration = Duration::from_secs(1);
 
 /// The console's usual output size, and a 60 Hz title's frame interval.
@@ -68,19 +63,22 @@ impl Drop for CloseOnDrop {
     }
 }
 
-/// Opens the window on a new thread. `on_close` runs on that thread when the
-/// player closes it, or after printing why no window could be opened. Fails
-/// on a size or frame interval of zero, or when no thread can start.
+/// Opens the window on a new thread. Hatches (frames never shown, failed
+/// presenter hand-overs) are counted in `hatches`. `on_close` runs on that
+/// thread when the player closes it, or after printing why no window could
+/// be opened. Fails on a size or frame interval of zero, or when no thread
+/// can start.
 pub fn spawn(
     title: String,
     cfg: Config,
+    hatches: Arc<HatchTally>,
     on_close: impl FnOnce() + Send + 'static,
 ) -> Result<Arc<Link>, String> {
     if cfg.width == 0 || cfg.height == 0 {
         return Err(format!("window size {}x{} is empty", cfg.width, cfg.height));
     }
     let pace = Pacing::new(cfg.frame_interval)?;
-    let link = Arc::new(Link::default());
+    let link = Arc::new(Link::new(hatches));
     let l = link.clone();
     std::thread::Builder::new()
         .name("window".into())
@@ -121,24 +119,19 @@ struct App {
     title: String,
     cfg: Config,
     link: Arc<Link>,
-    /// The last pad state written to the log: buttons and triggers.
-    logged: (u16, u8, u8),
-    pad: xinput::Reader,
     window: Option<Arc<Window>>,
     /// Made when first drawn with: the CPU one unless a GPU one was handed
     /// over.
     presenter: Option<Box<dyn Presenter>>,
     /// Kept so a resize can redraw it.
     last: Option<Image>,
-    /// Text shown instead of frames, and whether the close buttons have
-    /// been seen up since (so a button held at the stop does not close it).
-    text: Option<(Vec<String>, bool)>,
+    /// Text shown instead of frames, for good.
+    text: Option<Vec<String>>,
     /// Intervals between new frames as they are presented.
     pace: Pacing,
-    /// Frames presented, and the most queued at once, since `counted`,
-    /// when the window last logged frames handed over, dropped and shown.
+    /// Frames presented since `counted`, when the window last logged frames
+    /// handed over, dropped and shown.
     presented: u32,
-    queued: usize,
     counted: Instant,
 }
 
@@ -148,15 +141,12 @@ impl App {
             title,
             cfg,
             link,
-            logged: (0, 0, 0),
-            pad: xinput::Reader::default(),
             window: None,
             presenter: None,
             last: None,
             text: None,
             pace,
             presented: 0,
-            queued: 0,
             counted: Instant::now(),
         }
     }
@@ -189,7 +179,7 @@ impl App {
             return false;
         }
         let picture = match (&self.text, &self.last) {
-            (Some((lines, _)), _) => {
+            (Some(lines), _) => {
                 let mut buf = vec![0; ww as usize * wh as usize];
                 text(lines, &mut buf, ww, wh);
                 orgb_to_image(&buf, ww, wh)
@@ -212,12 +202,12 @@ impl App {
     /// Serves a pending presenter hand-over: the new presenter takes the
     /// window over from the CPU path, or frames stay on the CPU.
     fn serve_attach(&mut self) {
-        let Some((make, answer)) = self.link.take_attach() else {
+        // No window yet: the request waits in the link until there is one
+        // (resumed wakes the loop again by creating it).
+        let Some(w) = self.window.clone() else {
             return;
         };
-        let Some(w) = self.window.clone() else {
-            // No window yet: asked again next turn.
-            self.link.put_back_attach(make, answer);
+        let Some((make, answer)) = self.link.take_attach() else {
             return;
         };
         // The CPU surface lets go of the window first.
@@ -232,34 +222,34 @@ impl App {
         self.draw();
     }
 
-    /// One line per change of buttons or triggers, so a log shows what the
-    /// title was given when controls misbehave.
-    fn log_pad(&mut self, pad: Pad) {
-        let key = (pad.buttons, pad.lt, pad.rt);
-        if key != self.logged {
-            self.logged = key;
-            eprintln!(
-                "window: pad buttons {:#06x} lt {} rt {}",
-                key.0, key.1, key.2
-            );
+    /// Presents the newest frame handed over, if any. A frame taken but not
+    /// shown (the window is minimised, or the present failed) is counted as
+    /// dropped. With the stop screen up, frames are taken and let go
+    /// uncounted on purpose: the run has stopped, so they are not work the
+    /// title expected to see, and the text stays on screen for good.
+    fn present_next(&mut self) {
+        if self.window.is_none() {
+            // Kept in the link: a newer one replaces it (counted) or the
+            // window shows it once it opens.
+            return;
         }
-    }
-
-    /// Presents the oldest queued frame, if any; whether more wait.
-    fn present_next(&mut self) -> bool {
-        let (fresh, more) = self.link.next_frame(&mut self.queued);
-        if let Some(img) = fresh.filter(|_| self.text.is_none()) {
-            self.last = Some(img);
-            if self.draw() {
-                self.presented += 1;
-                self.link.presented();
-                if let Some(s) = self.pace.frame(Instant::now()) {
-                    eprintln!("window: {s}");
-                    self.link.pace(s);
-                }
-            }
+        let Some(img) = self.link.take_frame() else {
+            return;
+        };
+        if self.text.is_some() {
+            return;
         }
-        more
+        self.last = Some(img);
+        if !self.draw() {
+            self.link.not_shown();
+            return;
+        }
+        self.presented += 1;
+        self.link.presented();
+        if let Some(s) = self.pace.frame(Instant::now()) {
+            eprintln!("window: {s}");
+            self.link.pace(s);
+        }
     }
 
     fn log_frames(&mut self) {
@@ -271,11 +261,11 @@ impl App {
         let (handed, dropped) = self.link.take_log_counts();
         if handed + self.presented > 0 {
             eprintln!(
-                "window: [frames] handed over {handed}, dropped {dropped}, presented {}, queued at most {}",
-                self.presented, self.queued
+                "window: [frames] handed over {handed}, dropped {dropped}, presented {}",
+                self.presented
             );
         }
-        (self.presented, self.queued) = (0, 0);
+        self.presented = 0;
     }
 }
 
@@ -302,6 +292,9 @@ impl ApplicationHandler for App {
             Ok(w) => {
                 self.window = Some(Arc::new(w));
                 self.note_monitor();
+                // Serve what waited for the window.
+                self.serve_attach();
+                self.present_next();
             }
             Err(e) => {
                 eprintln!("window: {e}");
@@ -313,6 +306,7 @@ impl ApplicationHandler for App {
     fn window_event(&mut self, ev: &ActiveEventLoop, _: WindowId, e: WindowEvent) {
         match e {
             WindowEvent::CloseRequested => ev.exit(),
+            WindowEvent::Moved(_) => self.note_monitor(),
             WindowEvent::KeyboardInput { event, .. } => {
                 let escape = event.physical_key == PhysicalKey::Code(KeyCode::Escape);
                 if escape && event.state == ElementState::Pressed && self.text.is_some() {
@@ -327,30 +321,21 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, ev: &ActiveEventLoop) {
-        let pad = filtered(self.pad.read());
-        self.log_pad(pad);
-        self.link.set_pad(pad);
+        if self.link.close_asked() {
+            ev.exit();
+            return;
+        }
         self.serve_attach();
         if let Some(lines) = self.link.take_text() {
-            self.text = Some((lines, false));
+            self.text = Some(lines);
             self.draw();
         }
-        if let Some((_, armed)) = self.text.as_mut() {
-            let held = pad.buttons & (BUTTON_B | BUTTON_BACK) != 0;
-            if *armed && held {
-                ev.exit();
-            }
-            *armed |= !held;
-        }
-        // One frame a turn, oldest first: with a GPU presenter's swapchain
-        // full, a present waits for the next refresh, so queued frames are
-        // shown one a refresh, in order.
-        let more = self.present_next();
+        // The newest frame only: frames never queue up. With a GPU
+        // presenter, the swapchain's waitable object paces presents to the
+        // refresh; the CPU path shows each frame as it comes.
+        self.present_next();
         self.log_frames();
-        ev.set_control_flow(match more {
-            true => ControlFlow::Poll,
-            false => ControlFlow::WaitUntil(Instant::now() + INPUT_POLL),
-        });
+        ev.set_control_flow(ControlFlow::Wait);
     }
 }
 
@@ -364,12 +349,13 @@ mod tests {
             width: 0,
             ..Config::default()
         };
-        assert!(spawn("t".into(), empty, || {}).is_err());
+        let hatches = Arc::new(HatchTally::new());
+        assert!(spawn("t".into(), empty, hatches.clone(), || {}).is_err());
         let unpaced = Config {
             frame_interval: Duration::ZERO,
             ..Config::default()
         };
-        assert!(spawn("t".into(), unpaced, || {}).is_err());
+        assert!(spawn("t".into(), unpaced, hatches, || {}).is_err());
         assert_eq!(
             Config::default().frame_interval,
             Duration::from_nanos(16_666_666)

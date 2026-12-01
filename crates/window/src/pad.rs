@@ -1,26 +1,10 @@
 //! Controller state the host reports to the title: one XInput-shaped reading,
-//! radial stick dead zones, and merging two sources into one.
+//! radial stick dead zones, and the stop screen's close buttons.
 //!
-//! Pure logic only, unit tested headless; the window's XInput reader feeds it.
+//! Pure logic only, unit tested headless; [`crate::Link::pad`] feeds it
+//! XInput readings.
 
-/// Button bits of the gamepad state, with their short names. Bit for bit
-/// XInput's layout, which is also the console's.
-pub const BUTTONS: [(&str, u16); 14] = [
-    ("up", 0x0001),
-    ("down", 0x0002),
-    ("left", 0x0004),
-    ("right", 0x0008),
-    ("start", 0x0010),
-    ("back", 0x0020),
-    ("lthumb", 0x0040),
-    ("rthumb", 0x0080),
-    ("lb", 0x0100),
-    ("rb", 0x0200),
-    ("a", 0x1000),
-    ("b", 0x2000),
-    ("x", 0x4000),
-    ("y", 0x8000),
-];
+// Button bits are XInput's layout, which is also the console's.
 
 /// The Back button.
 pub const BUTTON_BACK: u16 = 0x0020;
@@ -83,45 +67,23 @@ pub fn filtered(p: Pad) -> Pad {
     }
 }
 
-/// Two sources together: buttons from either, the further-pressed trigger,
-/// and each stick from whichever source pushes it further.
-pub fn merge(a: Pad, b: Pad) -> Pad {
-    let far = |a: (i16, i16), b: (i16, i16)| {
-        let m = |s: (i16, i16)| (s.0 as i64).pow(2) + (s.1 as i64).pow(2);
-        if m(b) > m(a) {
-            b
-        } else {
-            a
-        }
-    };
-    let (lx, ly) = far((a.lx, a.ly), (b.lx, b.ly));
-    let (rx, ry) = far((a.rx, a.ry), (b.rx, b.ry));
-    Pad {
-        buttons: a.buttons | b.buttons,
-        lt: a.lt.max(b.lt),
-        rt: a.rt.max(b.rt),
-        lx,
-        ly,
-        rx,
-        ry,
-    }
+/// Whether `buttons` close the stop screen: B or Back pressed, once
+/// `armed`. A button already held when the screen came up arms nothing, so
+/// a press meant for the title does not close it at once; `armed` turns on
+/// the first time neither is held.
+pub fn closes_stop_screen(armed: &mut bool, buttons: u16) -> bool {
+    let held = buttons & (BUTTON_B | BUTTON_BACK) != 0;
+    let closes = *armed && held;
+    *armed |= !held;
+    closes
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn named_buttons_match_the_table() {
-        let bit = |name: &str| BUTTONS.iter().find(|b| b.0 == name).unwrap().1;
-        assert_eq!((bit("back"), bit("b")), (BUTTON_BACK, BUTTON_B));
-        // Every bit once, and the guide button is not a title button.
-        let all = BUTTONS.iter().fold(0u16, |acc, b| {
-            assert_eq!(acc & b.1, 0, "{} shares a bit", b.0);
-            acc | b.1
-        });
-        assert_eq!(all & BUTTON_GUIDE, 0);
-    }
+    /// The A button, as any button that is not a close button.
+    const BUTTON_A: u16 = 0x1000;
 
     #[test]
     fn dead_zones() {
@@ -154,26 +116,18 @@ mod tests {
     }
 
     #[test]
-    fn merging() {
-        let pad = Pad {
-            buttons: 0x1000,
-            lt: 100,
-            lx: 20000,
-            ry: -5000,
-            ..Pad::default()
-        };
-        let other = Pad {
-            buttons: 0x0010,
-            lt: 255,
-            ly: 32767,
-            ..Pad::default()
-        };
-        let m = merge(pad, other);
-        assert_eq!(m.buttons, 0x1010);
-        assert_eq!((m.lt, m.rt), (255, 0));
-        assert_eq!((m.lx, m.ly), (0, 32767)); // the other pushes further
-        assert_eq!((m.rx, m.ry), (0, -5000)); // pad's stick kept
-        assert_eq!(merge(pad, Pad::default()), pad);
-        assert_eq!(merge(Pad::default(), pad), pad);
+    fn stop_screen_closes_on_a_fresh_press_only() {
+        let mut armed = false;
+        // Held when the screen came up: not a close, and not armed yet.
+        assert!(!closes_stop_screen(&mut armed, BUTTON_B));
+        assert!(!closes_stop_screen(&mut armed, BUTTON_BACK | BUTTON_A));
+        assert!(!armed);
+        // Let go, then pressed again: closes.
+        assert!(!closes_stop_screen(&mut armed, BUTTON_A));
+        assert!(armed);
+        assert!(closes_stop_screen(&mut armed, BUTTON_BACK));
+        assert!(closes_stop_screen(&mut armed, BUTTON_B));
+        // Other buttons and the guide button never close it.
+        assert!(!closes_stop_screen(&mut armed, BUTTON_A | BUTTON_GUIDE));
     }
 }

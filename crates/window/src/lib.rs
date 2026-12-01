@@ -1,17 +1,21 @@
 //! `anaconda-window`: the game window and the present loop (port plan C7,
 //! `docs/design.md` §5 step 3).
 //!
-//! - [`Link`] is what the host and the window share: a frame queue bounded
-//!   at [`QUEUE`] (a full queue drops the oldest frame, counted as a hatch),
-//!   the stop screen's text, the pad and the monitor.
+//! - [`Link`] is what the host and the window share: the newest frame (a
+//!   newer one replaces it, counted as a hatch, so frames never queue up),
+//!   the stop screen's text, the controller (read when the title asks) and
+//!   the monitor.
 //! - [`spawn`] opens the window on its own thread. Frames are presented
 //!   through a [`Presenter`]: the CPU one ([`SoftPresenter`]: bilinear,
 //!   letterboxed) until a GPU presenter is handed over with
 //!   [`Link::attach`]. The D3D12 presenter (port plan C8) implements the
 //!   trait; a failed hand-over is a counted hatch and frames stay on the CPU.
 //! - [`Vblank`] is a thread that signals the title's [`FrameEvent`] once a
-//!   frame, from the monitor's vertical blank ([`Vsync`]) or a [`Pacer`]
-//!   clock. Title threads block on the event; nothing here spins or polls.
+//!   frame, from the monitor's vertical blank ([`Vsync`], waited on by a
+//!   thread of its own that follows the window between monitors) or a
+//!   [`Pacer`] clock standing in when the display is late, at another rate
+//!   or missing. Title threads block on the event; nothing in this crate
+//!   spins or polls, the window's event loop included.
 //!
 //! Everything but [`spawn`] and [`SoftPresenter`] runs and is tested with
 //! no window, so the host can run headless ([`PresentMode::Headless`]).
@@ -30,11 +34,11 @@ mod xinput;
 
 pub use blit::{Image, Pixels};
 pub use frame_event::{Closed, FrameEvent};
-pub use link::{push_bounded, Link, QUEUE};
+pub use link::{Link, Monitor};
 pub use pacer::Pacer;
 pub use pad::Pad;
 pub use present::{MakePresenter, Presenter, SoftPresenter};
-pub use vblank::{Source, Vblank, WaitVblank};
+pub use vblank::{Display, OpenVblank, Vblank, WaitVblank};
 pub use vsync::Vsync;
 pub use window::{spawn, Config};
 
