@@ -31,13 +31,17 @@ use std::time::{Duration, Instant};
 
 /// A display's vertical blank to block on.
 pub trait WaitVblank: Send {
-    /// Blocks until the next vertical blank; false when the driver failed.
-    fn wait(&mut self) -> bool;
+    /// Blocks until the next vertical blank and gives its time; none when
+    /// the driver failed. The driver's wait gives no time, so the real
+    /// display stamps the wake-up; a test display gives the blank's own
+    /// deadline, so its intervals do not carry the test machine's wake-up
+    /// jitter.
+    fn wait(&mut self) -> Option<Instant>;
 }
 
 impl WaitVblank for Vsync {
-    fn wait(&mut self) -> bool {
-        Vsync::wait(self)
+    fn wait(&mut self) -> Option<Instant> {
+        Vsync::wait(self).then(Instant::now)
     }
 }
 
@@ -341,10 +345,10 @@ fn follow(
     raiser: &Sender<ToRaiser>,
 ) -> Followed {
     loop {
-        if !vblank.wait() {
+        let Some(blank) = vblank.wait() else {
             return Followed::Failed;
-        }
-        if raiser.send(ToRaiser::Blank(Instant::now())).is_err() {
+        };
+        if raiser.send(ToRaiser::Blank(blank)).is_err() {
             return Followed::Stopped;
         }
         // Only the newest report counts.
@@ -378,6 +382,11 @@ mod tests {
     const HZ_MHZ: u32 = 100_000;
     /// A display at another rate.
     const OTHER_MHZ: u32 = 144_000;
+    /// A slow title rate for tests that measure the display's intervals:
+    /// [`INTERVAL_MATCH`] of its period (10 ms) is far more than a loaded
+    /// machine's wake-up jitter, which at [`HZ`] (1 ms) it is not.
+    const SLOW_HZ: f64 = 10.0;
+    const SLOW_HZ_MHZ: u32 = 10_000;
 
     fn period() -> Duration {
         Duration::from_secs_f64(1.0 / HZ)
@@ -447,13 +456,14 @@ mod tests {
     }
 
     impl WaitVblank for Ticking {
-        fn wait(&mut self) -> bool {
+        fn wait(&mut self) -> Option<Instant> {
             let left = self.next.saturating_duration_since(Instant::now());
             if !matches!(self.gone.recv_timeout(left), Err(RecvTimeoutError::Timeout)) {
-                return false;
+                return None;
             }
+            let blank = self.next;
             self.next += self.period;
-            true
+            Some(blank)
         }
     }
 
@@ -461,10 +471,10 @@ mod tests {
     struct Stalled(Receiver<()>);
 
     impl WaitVblank for Stalled {
-        fn wait(&mut self) -> bool {
+        fn wait(&mut self) -> Option<Instant> {
             // Blocks until the test ends and drops the sender.
             let _ = self.0.recv();
-            false
+            None
         }
     }
 
@@ -548,15 +558,15 @@ mod tests {
 
     #[test]
     fn a_display_at_the_title_rate_drives_frames_and_still_stops() {
-        const FRAMES: u64 = 20;
+        const FRAMES: u64 = 12;
         let hatches = Arc::new(HatchTally::new());
         let event = Arc::new(FrameEvent::new());
-        let (_alive, display) = Ticking::new(period());
+        let (_alive, display) = Ticking::new(Duration::from_secs_f64(1.0 / SLOW_HZ));
         let d = Display {
-            link: link_on(monitor("a", HZ_MHZ)),
+            link: link_on(monitor("a", SLOW_HZ_MHZ)),
             open: opens_once(display),
         };
-        let v = Vblank::spawn(HZ, Some(d), event.clone(), hatches.clone()).unwrap();
+        let v = Vblank::spawn(SLOW_HZ, Some(d), event.clone(), hatches.clone()).unwrap();
         let start = event.count();
         frames_until(&event, || event.count() >= start + FRAMES);
         // The clock stands in only until the display's first interval is
@@ -646,11 +656,8 @@ mod tests {
     }
 
     impl WaitVblank for Failing {
-        fn wait(&mut self) -> bool {
-            self.good = match self.good.checked_sub(1) {
-                Some(n) => n,
-                None => return false,
-            };
+        fn wait(&mut self) -> Option<Instant> {
+            self.good = self.good.checked_sub(1)?;
             self.on_time.wait()
         }
     }
