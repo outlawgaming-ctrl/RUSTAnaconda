@@ -1,0 +1,15 @@
+[package]
+name = "anaconda-loader"
+description = "Executable loader: reads a console PE32+ executable's headers, sections, imports, relocations and TLS, lays it out in memory and lists its imports. Bounds-checked; no window, sound or GPU."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dev-dependencies]
+anaconda-harness = { path = "../harness" }
+
+[[bin]]
+name = "anaconda-loader"
+path = "src/main.rs"

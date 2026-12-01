@@ -87,15 +87,32 @@ one shared pool work on that split without copying everything every frame.
   force at present. A deadlock is a bug: it is logged with both sides and
   stops the run in tests.
 - Shaders: the console's bytecode to the host's, ahead of time where
-  possible, with a disk pipeline cache. Every pipeline subobject is parsed; an
-  unknown one is an error, never "ignore the rest". A draw whose pipeline is
+  possible, with a disk pipeline cache. Every pipeline subobject is parsed,
+  including the console-only types (25 and up), whose sizes must be known
+  rather than skipped; an unknown one is an error, never "ignore the rest",
+  and never a pipeline handed back anyway. Serialized console pipelines
+  (graphics and compute) are deserialized, not refused. A draw whose pipeline is
   still compiling is counted, and the count must reach zero with preload.
 - wave64: each console wave runs as two host wave32 halves (or one host lane
   for console lanes t and t+32), with exact lane masks and cross-lane
-  operations. There is no approximate form, not even as a fallback.
-- Ray tracing: the game may traverse its own BVH in compute shaders rather
-  than use a ray tracing API. Find out which before planning that step.
-  Lighting is never patched with an ambient term.
+  operations. There is no approximate form, not even as a fallback. The
+  exact form is known to be costly, so its cost is designed for from the
+  start (measured per program, with the translator's choices shared by every
+  program) rather than avoided with a cheaper wrong path.
+- Streaming and texture switches are judged by what they do, not their
+  names: a rule that marks views stale is correctness, a cache of unmapped
+  ranges is performance, and only a texture drawn in place of the real one
+  is a placeholder.
+- Ray tracing: the console's BVH builder library (`XboxBvhBuilder.dll`) is
+  itself a set of compute programs, and titles may traverse the console's
+  BVH nodes in their own compute shaders with the GPU's intersect
+  instruction, rather than through a host ray tracing API. Serve the builder
+  library and emulate the instruction exactly; check the import census
+  before planning that step. Lighting is never patched with an ambient term,
+  and dark mirrors or probes are a ray tracing bug first, not a format bug.
+- GPU results the title reads back (for example a BVH's compacted size) are
+  waited for. A result that lands frames late and is read unwaited is a
+  sync hatch, counted like a forced wait.
 - Guard shader loops so a runaway one cannot hang the GPU.
 
 ### Open decision: the host graphics API
