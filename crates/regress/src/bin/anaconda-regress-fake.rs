@@ -72,7 +72,11 @@ fn run() -> Result<ExitCode, String> {
             _ => return Err(format!("unknown option {a}")),
         }
     }
-    let mut run = Run::new(Switches::from_env().map_err(|e| e.to_string())?)?;
+    let mut run = Run::new(
+        Switches::from_env().map_err(|e| e.to_string())?,
+        // The fake has no run log; first stub calls go to stderr.
+        Box::new(|line| eprintln!("{line}")),
+    )?;
     let spec = run.capture.clone().ok_or("no frames to capture")?;
     let last = spec.frames.last().copied().unwrap_or_default();
     if o.hatch {
