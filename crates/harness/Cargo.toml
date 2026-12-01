@@ -1,6 +1,6 @@
 [package]
 name = "anaconda-harness"
-description = "Test harness that stores no game data: game paths come from switches, tests skip when unset, and checks are hashes and counts, never pictures. No window, sound or GPU."
+description = "Test harness that stores no game data: game paths come from switches, tests skip when unset, and checks are hashes and counts, never pictures. Tests that need a GPU skip when none can be made. No window, sound or GPU of its own."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

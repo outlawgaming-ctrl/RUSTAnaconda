@@ -7,7 +7,7 @@
 
 use crate::blit::{orgb_to_image, Image};
 use crate::link::Link;
-use crate::present::{Presenter, SoftPresenter};
+use crate::present::{Presenter, Presenting, SoftPresenter};
 use crate::text::text;
 use anaconda_measure::{HatchTally, Pacing};
 use std::sync::Arc;
@@ -120,9 +120,9 @@ struct App {
     cfg: Config,
     link: Arc<Link>,
     window: Option<Arc<Window>>,
-    /// Made when first drawn with: the CPU one unless a GPU one was handed
-    /// over.
-    presenter: Option<Box<dyn Presenter>>,
+    /// The CPU presenter, made when first drawn with, unless a GPU one was
+    /// handed over.
+    presenting: Presenting,
     /// Kept so a resize can redraw it.
     last: Option<Image>,
     /// Text shown instead of frames, for good.
@@ -142,7 +142,7 @@ impl App {
             cfg,
             link,
             window: None,
-            presenter: None,
+            presenting: Presenting::default(),
             last: None,
             text: None,
             pace,
@@ -158,9 +158,7 @@ impl App {
             return;
         };
         let mhz = m.refresh_rate_millihertz().unwrap_or(0);
-        if let Some(p) = self.presenter.as_mut() {
-            p.follow_refresh(mhz);
-        }
+        self.presenting.follow_refresh(mhz);
         #[cfg(windows)]
         {
             use winit::platform::windows::MonitorHandleExtWindows;
@@ -187,16 +185,8 @@ impl App {
             (None, Some(img)) => img.clone(),
             (None, None) => return false,
         };
-        let p = self
-            .presenter
-            .get_or_insert_with(|| Box::new(SoftPresenter::new(w)));
-        match p.present(&picture, ww, wh) {
-            Ok(shown) => shown,
-            Err(e) => {
-                eprintln!("window: present: {e}");
-                false
-            }
-        }
+        let cpu = || Box::new(SoftPresenter::new(w.clone())) as Box<dyn Presenter>;
+        self.presenting.present(&picture, ww, wh, cpu, &self.link)
     }
 
     /// Serves a pending presenter hand-over: the new presenter takes the
@@ -211,8 +201,8 @@ impl App {
             return;
         };
         // The CPU surface lets go of the window first.
-        self.presenter = None;
-        let made = make(w).map(|p| self.presenter = Some(p));
+        self.presenting.release();
+        let made = make(w).map(|p| self.presenting.hand_over(p));
         self.note_monitor();
         if let Err(e) = &made {
             eprintln!("window: frames stay on the CPU: {e}");

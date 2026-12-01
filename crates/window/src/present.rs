@@ -6,6 +6,7 @@
 //! implements the same trait.
 
 use crate::blit::{blit, Image};
+use crate::link::Link;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use winit::window::Window;
@@ -71,5 +72,165 @@ impl Presenter for SoftPresenter {
 
     fn follow_refresh(&mut self, _refresh_mhz: u32) {
         // A CPU copy is shown when it is made; nothing to pace.
+    }
+}
+
+/// The presenter the window draws through: the CPU one until a presenter
+/// is handed over, and the CPU one again, counted, once that one fails.
+/// Holds the window's choice so it is tested without a window.
+#[derive(Default)]
+pub(crate) struct Presenting {
+    current: Option<Box<dyn Presenter>>,
+    /// `current` is the presenter handed over, not the CPU one.
+    handed_over: bool,
+}
+
+impl Presenting {
+    /// Lets go of the presenter, so another can take the window over.
+    pub(crate) fn release(&mut self) {
+        self.current = None;
+        self.handed_over = false;
+    }
+
+    /// Draws through `presenter`, handed over, from now on.
+    pub(crate) fn hand_over(&mut self, presenter: Box<dyn Presenter>) {
+        self.current = Some(presenter);
+        self.handed_over = true;
+    }
+
+    /// Has the presenter follow the monitor's refresh (`refresh_mhz`).
+    pub(crate) fn follow_refresh(&mut self, refresh_mhz: u32) {
+        if let Some(p) = self.current.as_mut() {
+            p.follow_refresh(refresh_mhz);
+        }
+    }
+
+    /// Shows `frame` in a `width` x `height` window; whether it reached the
+    /// screen. With no presenter yet, the CPU one `cpu` makes is used. A
+    /// presenter handed over that fails (for good: the D3D12 one rebuilds
+    /// on its own after a device loss) is replaced by the CPU one and
+    /// counted once by `link` as a `PresentFallback`, rather than dropping
+    /// every frame from then on; a failing CPU one has nothing to fall back
+    /// to and is kept.
+    pub(crate) fn present(
+        &mut self,
+        frame: &Image,
+        width: u32,
+        height: u32,
+        cpu: impl FnOnce() -> Box<dyn Presenter>,
+        link: &Link,
+    ) -> bool {
+        let p = self.current.get_or_insert_with(cpu);
+        match p.present(frame, width, height) {
+            Ok(shown) => shown,
+            Err(e) => {
+                eprintln!("window: present: {e}");
+                if self.handed_over {
+                    eprintln!("window: frames go to the CPU from now on");
+                    // Released before the CPU one is made: it takes the
+                    // window over on its first frame.
+                    self.release();
+                    link.fell_back();
+                }
+                false
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pad::Pad;
+    use anaconda_measure::{Hatch, HatchTally};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// Which stub presented, in order.
+    type Calls = Rc<RefCell<Vec<&'static str>>>;
+
+    /// A presenter that answers every present with `result`.
+    struct Stub {
+        name: &'static str,
+        result: Result<bool, String>,
+        calls: Calls,
+    }
+
+    impl Presenter for Stub {
+        fn present(&mut self, _: &Image, _: u32, _: u32) -> Result<bool, String> {
+            self.calls.borrow_mut().push(self.name);
+            self.result.clone()
+        }
+
+        fn follow_refresh(&mut self, _refresh_mhz: u32) {}
+    }
+
+    fn stub(name: &'static str, result: Result<bool, String>, calls: &Calls) -> Box<dyn Presenter> {
+        Box::new(Stub {
+            name,
+            result,
+            calls: calls.clone(),
+        })
+    }
+
+    fn link() -> (Arc<HatchTally>, Link) {
+        let hatches = Arc::new(HatchTally::new());
+        let l = Link::with_reader(hatches.clone(), Box::new(Pad::default));
+        (hatches, l)
+    }
+
+    fn frame() -> Image {
+        Image {
+            width: 1,
+            height: 1,
+            rgba8: Arc::new(vec![0; 4]),
+        }
+    }
+
+    #[test]
+    fn a_failing_handed_over_presenter_gives_way_to_the_cpu_counted_once() {
+        let (hatches, link) = link();
+        let calls = Calls::default();
+        let mut p = Presenting::default();
+        p.hand_over(stub("gpu", Err("device gone".into()), &calls));
+        let cpu = || stub("cpu", Ok(true), &calls);
+        assert!(!p.present(&frame(), 4, 4, cpu, &link), "not shown");
+        assert_eq!(hatches.get(Hatch::PresentFallback), 1);
+        // From now on the CPU presents, and nothing more is counted.
+        for _ in 0..2 {
+            assert!(p.present(&frame(), 4, 4, cpu, &link));
+        }
+        assert_eq!(hatches.get(Hatch::PresentFallback), 1);
+        assert_eq!(*calls.borrow(), ["gpu", "cpu", "cpu"]);
+    }
+
+    #[test]
+    fn a_failing_cpu_presenter_is_kept_and_not_counted() {
+        let (hatches, link) = link();
+        let calls = Calls::default();
+        let mut p = Presenting::default();
+        let first = || stub("cpu 1", Err("no surface".into()), &calls);
+        assert!(!p.present(&frame(), 4, 4, first, &link));
+        let second = || stub("cpu 2", Ok(true), &calls);
+        assert!(!p.present(&frame(), 4, 4, second, &link));
+        assert_eq!(hatches.get(Hatch::PresentFallback), 0);
+        assert_eq!(*calls.borrow(), ["cpu 1", "cpu 1"]);
+    }
+
+    #[test]
+    fn a_working_handed_over_presenter_stays() {
+        let (hatches, link) = link();
+        let calls = Calls::default();
+        let mut p = Presenting::default();
+        p.hand_over(stub("gpu", Ok(true), &calls));
+        let cpu = || stub("cpu", Ok(true), &calls);
+        assert!(p.present(&frame(), 4, 4, cpu, &link));
+        assert!(p.present(&frame(), 4, 4, cpu, &link));
+        assert_eq!(hatches.get(Hatch::PresentFallback), 0);
+        assert_eq!(*calls.borrow(), ["gpu", "gpu"]);
+        // Released for another hand-over: the CPU draws until then.
+        p.release();
+        assert!(p.present(&frame(), 4, 4, cpu, &link));
+        assert_eq!(*calls.borrow(), ["gpu", "gpu", "cpu"]);
     }
 }

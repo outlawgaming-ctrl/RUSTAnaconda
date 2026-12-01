@@ -51,6 +51,23 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   - `crates/window/src/vsync.rs` became `crates/window/src/vsync.rs`.
   - `crates/input/src/lib.rs`: `Pad`, the dead zones, `dead_zone` and
     `filtered` became `crates/window/src/pad.rs`.
+- D3D12 presenter (port plan C8, design.md §5 step 3), patterns only (the
+  RustXenon code is wgpu; this crate is new D3D12 code), from RustXenon
+  commit `22254b71d6471eba4754a25e27591f7b56eda59e`, in `crates/d3d12`
+  (`anaconda-d3d12`):
+  - `crates/draw/src/watch.rs`: `Ring`, `KEPT`, `UNFINISHED`, `SLOW`,
+    `describe` and their tests became `crates/d3d12/src/watch.rs`, one ring
+    per timeline fence keyed by fence value; finishes are seen when the
+    fence's event fires instead of by a 50 ms look, so the "seen late"
+    bound (`LATE_LOOK`, `seen_open`) was left out.
+  - `crates/draw/src/lib.rs`: the `Submitter` pattern (one submit thread
+    fed by a channel, jobs queued behind the first merged into one submit)
+    became the queue's submitter thread in `crates/d3d12/src/gpu/queue.rs`.
+  - `crates/window/src/gpu.rs`: the present settings (non-sRGB format,
+    frame latency 2, swapchain remade when stale or lost, frames drawn
+    bilinear into the `fit` rectangle over black) and its WGSL present
+    shader, rewritten in HLSL, became `crates/d3d12/src/gpu/presenter.rs`
+    and `crates/d3d12/src/gpu/blit.rs`.
 
 ## N64Rusty
 

@@ -123,6 +123,30 @@ pub const REGISTRY: &[Switch] = &[
         default: Default::Choice(&["window", "fullscreen", "none"]),
         doc: "Where frames are shown: a window, borderless full screen, or none (headless; the frame event runs on the clock).",
     },
+    Switch {
+        name: "ANACONDA_PRESENTER",
+        kind: Kind::Compare { delete_in_step: 3 },
+        default: Default::Choice(&["d3d12", "cpu"]),
+        doc: "How frames reach the window: the D3D12 presenter, or the CPU copy (counted as a PresentFallback hatch) to compare against it.",
+    },
+    Switch {
+        name: "ANACONDA_D3D12_SYNC",
+        kind: Kind::Performance,
+        default: Default::Choice(&["vsync", "tearing"]),
+        doc: "D3D12 presents: wait for the vertical blank, or tear (shown at once; counted as TearingUnsupported when the display cannot).",
+    },
+    Switch {
+        name: "ANACONDA_D3D12_DEBUG",
+        kind: Kind::Debug,
+        default: Default::Flag(false),
+        doc: "1: the D3D12 debug layer and DRED (breadcrumbs and page faults logged when the device is removed). Slow.",
+    },
+    Switch {
+        name: "ANACONDA_REQUIRE_GPU",
+        kind: Kind::Setup,
+        default: Default::Flag(false),
+        doc: "1: a test that needs a D3D12 device (WARP counts) fails instead of skipping when none can be made.",
+    },
 ];
 
 /// A parsed switch value.
