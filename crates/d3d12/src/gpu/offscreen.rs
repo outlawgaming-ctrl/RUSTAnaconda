@@ -94,7 +94,7 @@ impl Offscreen {
             width: self.width,
             height: self.height,
         };
-        let submitted = self.renderer.draw(&self.gpu, frame, &target, None)?;
+        let submitted = self.renderer.draw(&self.gpu, frame, &target, false)?;
         let placed = Placement::of(frame.width, frame.height, self.width, self.height)
             .filter(|_| frame.bytes().is_some());
         Ok((submitted.value, placed))

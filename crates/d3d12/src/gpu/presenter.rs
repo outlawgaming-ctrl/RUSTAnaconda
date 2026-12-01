@@ -3,14 +3,15 @@
 //! swapchain's waitable object (blocked on before each frame, never spun
 //! on), tearing as a mode of its own, and a CPU frame drawn into the back
 //! buffer through the upload ring and a letterboxed GPU blit, with no
-//! readback. A resize remakes the back buffers; a removed device is
-//! recorded with its reason, and the device, swapchain and everything on
-//! them are made again on the same adapter.
+//! readback. Presents are made on the window's thread, never waited for
+//! on another (see [`super::queue`]). A resize remakes the back buffers; a
+//! removed device is recorded with its reason, everything made on it is
+//! released, and the device, swapchain and renderer are made again on the
+//! same adapter (found again when DXGI says it is stale).
 
 use super::blit::{Target, FRAME_FORMAT};
 use super::context::{Adapter, GpuContext};
-use super::event::{Event, Waited};
-use super::queue::PresentRequest;
+use super::event::{wait_watched, Event};
 use super::render::Renderer;
 use crate::options::{Options, SyncMode};
 use crate::removal::{present_outcome, PresentOutcome};
@@ -42,11 +43,11 @@ const FRAME_LATENCY: u32 = 2;
 /// Back buffers: one per frame queued, and one being drawn.
 const BACK_BUFFERS: u32 = FRAME_LATENCY + 1;
 
-/// How long a frame waits on the swapchain's waitable object before it is
-/// given up as not shown (counted as a dropped frame by the window): a
-/// display that never takes a frame is checked for a removed device each
-/// time.
-const WAITABLE_TIMEOUT: std::time::Duration = UNFINISHED;
+/// How often a frame still waiting on the swapchain's waitable object is
+/// logged and the device checked for removal. The frame keeps waiting: a
+/// timeout that let it go on would hide what stalled the display (coding
+/// rule 21).
+const WAITABLE_CHECK: std::time::Duration = UNFINISHED;
 
 /// Vertical blanks a vsync present waits; a tearing one waits none.
 const VSYNC_INTERVAL: u32 = 1;
@@ -220,19 +221,36 @@ impl Swap {
     }
 }
 
+/// What is made on one device. Dropped together, in field order: the
+/// swapchain, then the renderer, then the context, so that nothing holds
+/// a removed device when it is made again.
+struct OnDevice {
+    /// Made with the first frame, at the window's size then.
+    swap: Option<Swap>,
+    renderer: Renderer,
+    gpu: Arc<GpuContext>,
+}
+
+impl OnDevice {
+    fn new(gpu: Arc<GpuContext>) -> Result<OnDevice, String> {
+        Ok(OnDevice {
+            swap: None,
+            renderer: Renderer::new(&gpu, BACK_BUFFERS as usize)?,
+            gpu,
+        })
+    }
+}
+
 /// Presents frames in a window through D3D12.
 pub struct D3D12Presenter {
     /// Kept so the window, and so `hwnd`, outlives the swapchain.
     _window: Arc<Window>,
     hwnd: HWND,
-    adapter: Adapter,
-    debug: bool,
     /// Presents tear: asked for and the display can.
     tearing: bool,
-    gpu: Arc<GpuContext>,
-    /// Made with the first frame, at the window's size then.
-    swap: Option<Swap>,
-    renderer: Renderer,
+    /// None only after a device could not be made again: every present
+    /// then fails, and the window goes back to the CPU.
+    on: Option<OnDevice>,
 }
 
 impl D3D12Presenter {
@@ -256,8 +274,7 @@ impl D3D12Presenter {
                 }
                 can
             };
-        let gpu = Arc::new(GpuContext::new(&adapter, options.debug)?);
-        let renderer = Renderer::new(&gpu, BACK_BUFFERS as usize)?;
+        let on = OnDevice::new(Arc::new(GpuContext::new(&adapter)?))?;
         eprintln!(
             "d3d12: frames presented on {} ({}, frame latency {FRAME_LATENCY})",
             adapter.name(),
@@ -266,59 +283,51 @@ impl D3D12Presenter {
         Ok(D3D12Presenter {
             _window: window,
             hwnd,
-            adapter,
-            debug: options.debug,
             tearing,
-            gpu,
-            swap: None,
-            renderer,
+            on: Some(on),
         })
     }
 
-    /// How presents meet the display.
-    fn present_request(&self, chain: &IDXGISwapChain3) -> PresentRequest {
-        let (sync_interval, flags) = if self.tearing {
+    /// The sync interval and flags presents meet the display with.
+    fn present_mode(&self) -> (u32, DXGI_PRESENT) {
+        if self.tearing {
             (TEARING_INTERVAL, DXGI_PRESENT_ALLOW_TEARING)
         } else {
             (VSYNC_INTERVAL, DXGI_PRESENT(0))
-        };
-        PresentRequest {
-            swapchain: chain.clone(),
-            sync_interval,
-            flags,
-        }
-    }
-
-    /// A swapchain of `width` x `height`: made, resized or kept.
-    fn fit_swap(&mut self, width: u32, height: u32) -> Result<(), String> {
-        match self.swap.as_mut() {
-            Some(s) if (s.width, s.height) != (width, height) => s.resize(&self.gpu, width, height),
-            Some(_) => Ok(()),
-            None => {
-                self.swap = Some(Swap::new(
-                    &self.gpu,
-                    self.hwnd,
-                    width,
-                    height,
-                    self.tearing,
-                )?);
-                Ok(())
-            }
         }
     }
 
     /// One present; an error the caller checks for a removed device.
     fn try_present(&mut self, frame: &Image, width: u32, height: u32) -> Result<bool, String> {
-        self.fit_swap(width, height)?;
-        let swap = self.swap.as_ref().ok_or("no swapchain")?;
-        // Frame latency: block until the display can take another frame.
-        if swap.waitable.wait(WAITABLE_TIMEOUT)? == Waited::TimedOut {
-            if let Some(r) = self.gpu.health().check("the swapchain's waitable object") {
-                return Err(r.to_string());
+        let (sync_interval, flags) = self.present_mode();
+        let on = self
+            .on
+            .as_mut()
+            .ok_or("no D3D12 device: it was removed and could not be made again")?;
+        let swap = match on.swap.as_mut() {
+            Some(s) => {
+                if (s.width, s.height) != (width, height) {
+                    s.resize(&on.gpu, width, height)?;
+                }
+                s
             }
-            return Ok(false);
-        }
-        // SAFETY: the swapchain is live.
+            None => on
+                .swap
+                .insert(Swap::new(&on.gpu, self.hwnd, width, height, self.tearing)?),
+        };
+        // Frame latency: block until the display can take another frame,
+        // however long that is, unless the device is gone.
+        let health = on.gpu.health();
+        wait_watched(&[swap.waitable.handle()], WAITABLE_CHECK, || {
+            eprintln!(
+                "d3d12: the display has taken no frame for {WAITABLE_CHECK:?}: still waiting"
+            );
+            match health.check("the swapchain's waitable object") {
+                Some(r) => Err(r.to_string()),
+                None => Ok(()),
+            }
+        })?;
+        // SAFETY: the swapchain is live; only this thread uses it.
         let index = unsafe { swap.chain.GetCurrentBackBufferIndex() } as usize;
         let buffer = swap
             .buffers
@@ -331,15 +340,11 @@ impl D3D12Presenter {
             width,
             height,
         };
-        let request = self.present_request(&swap.chain);
-        let submitted = self
-            .renderer
-            .draw(&self.gpu, frame, &target, Some(request))?;
-        let code = submitted
-            .presented
-            .ok_or("the present was not made")?
-            .recv()
-            .map_err(|_| "the submit thread stopped before presenting".to_string())?;
+        // On the queue when this returns: the present below follows it.
+        on.renderer.draw(&on.gpu, frame, &target, true)?;
+        // Made here, on the window's thread, never waited for elsewhere.
+        // SAFETY: the swapchain is live; only this thread uses it.
+        let code = unsafe { swap.chain.Present(sync_interval, flags) };
         match present_outcome(code.0 as u32) {
             PresentOutcome::Shown => Ok(true),
             PresentOutcome::Hidden => Ok(false),
@@ -350,16 +355,22 @@ impl D3D12Presenter {
         }
     }
 
-    /// Makes the device, swapchain and renderer again on the same adapter,
-    /// after the device was removed.
+    /// Makes the device, swapchain and renderer again after the device was
+    /// removed: everything made on the removed device is released first
+    /// ([`GpuContext::remake`]).
     fn rebuild(&mut self) -> Result<(), String> {
-        // The old swapchain lets go of the window before a new one is made
-        // for it.
-        self.swap = None;
-        let gpu = Arc::new(GpuContext::new(&self.adapter, self.debug)?);
-        self.renderer = Renderer::new(&gpu, BACK_BUFFERS as usize)?;
-        self.gpu = gpu;
-        eprintln!("d3d12: device made again on {}", self.adapter.name());
+        let OnDevice {
+            swap,
+            renderer,
+            gpu,
+        } = self.on.take().ok_or("no device to make again")?;
+        // The swapchain first: it lets go of the window too, before a new
+        // one is made for it.
+        drop(swap);
+        drop(renderer);
+        let gpu = Arc::new(GpuContext::remake(gpu)?);
+        eprintln!("d3d12: device made again on {}", gpu.adapter().name());
+        self.on = Some(OnDevice::new(gpu)?);
         Ok(())
     }
 }
@@ -375,7 +386,11 @@ impl Presenter for D3D12Presenter {
                 // A removed device (recorded with its reason by the check)
                 // is made again; this frame is not shown. Anything else is
                 // the window's to handle.
-                if self.gpu.health().check("a present").is_none() {
+                let removed = self
+                    .on
+                    .as_ref()
+                    .and_then(|on| on.gpu.health().check("a present"));
+                if removed.is_none() {
                     return Err(e);
                 }
                 self.rebuild()?;
@@ -393,8 +408,10 @@ impl Presenter for D3D12Presenter {
 impl Drop for D3D12Presenter {
     fn drop(&mut self) {
         // The back buffers may still be read by the GPU or the display.
-        if let Err(e) = self.gpu.queue().wait_idle() {
-            eprintln!("d3d12: presenter release: {e}");
+        if let Some(on) = &self.on {
+            if let Err(e) = on.gpu.queue().wait_idle() {
+                eprintln!("d3d12: presenter release: {e}");
+            }
         }
     }
 }

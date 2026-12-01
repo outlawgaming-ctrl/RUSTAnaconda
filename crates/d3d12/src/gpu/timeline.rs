@@ -6,10 +6,11 @@
 //! finished after that long is logged, and the device is checked for
 //! removal. A timeout never lets a waiter go on (coding rule 21): waiters
 //! keep waiting until the value is reached, the device is removed, or the
-//! submitter failed.
+//! submitter failed, which they block on too (an event of its own), so a
+//! failure ends every wait at once.
 
 use super::context::Health;
-use super::event::{wait_handles, Event, Waited};
+use super::event::{wait_handles, wait_watched, Event, Waited};
 use crate::watch::{Ring, UNFINISHED};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -36,6 +37,8 @@ struct Shared {
     sent: Mutex<u64>,
     /// Why the submitter stopped signalling, once it has.
     failed: Mutex<Option<String>>,
+    /// Signalled, for good, once `failed` is set: waiters block on it.
+    failed_event: Event,
     /// Signalled for each submission noted, to wake an idle watch.
     submitted: Event,
     /// Signalled to stop the watch thread.
@@ -45,22 +48,30 @@ struct Shared {
 impl Shared {
     /// Notes what the fence reached by `now` in the ring and logs what is
     /// due: a new longest submission, one still unfinished after
-    /// [`UNFINISHED`], or the device's removal with the ring's dump.
+    /// [`UNFINISHED`], or the device's removal with the ring's dump. The
+    /// ring is locked only to read it: the submitter locks it after every
+    /// signal, so it never waits behind the log or the removal check.
     fn look(&self, now: Instant) {
         // SAFETY: the fence is live.
         let completed = unsafe { self.fence.GetCompletedValue() };
-        let mut ring = lock(&self.ring);
-        if let Some(slow) = ring.finished(completed, now) {
+        let (slow, late, suspect, dump) = {
+            let mut ring = lock(&self.ring);
+            let slow = ring.finished(completed, now);
+            let late = ring.late(now);
+            let suspect = completed == REMOVED_VALUE || !late.is_empty();
+            let dump = if suspect { ring.dump(now) } else { Vec::new() };
+            (slow, late, suspect, dump)
+        };
+        if let Some(slow) = slow {
             eprintln!("d3d12: {slow}");
         }
-        let late = ring.late(now);
         for line in &late {
             eprintln!("d3d12: {line}");
         }
-        if completed == REMOVED_VALUE || !late.is_empty() {
+        if suspect {
             let first = self.health.recorded().is_none();
             if self.health.check("the GPU hang watch").is_some() && first {
-                for line in ring.dump(now) {
+                for line in dump {
                     eprintln!("d3d12:   {line}");
                 }
             }
@@ -91,6 +102,7 @@ impl Timeline {
             ring: Mutex::new(Ring::default()),
             sent: Mutex::new(0),
             failed: Mutex::new(None),
+            failed_event: Event::manual()?,
             submitted: Event::new()?,
             stop: Event::new()?,
         });
@@ -137,8 +149,12 @@ impl Timeline {
     /// The submitter can no longer signal: every waiter stops with `why`.
     pub(crate) fn fail(&self, why: String) {
         lock(&self.shared.failed).get_or_insert(why);
-        // Wake the watch so it looks at once; waiters see the failure at
-        // their next timeout.
+        // Ends every wait, now and later; a failure to signal leaves the
+        // waiters to their removal check each UNFINISHED, logged.
+        if let Err(e) = self.shared.failed_event.set() {
+            eprintln!("d3d12: cannot wake the fence's waiters: {e}");
+        }
+        // Wakes the watch so it looks at once.
         let _ = self.shared.submitted.set();
     }
 
@@ -162,15 +178,19 @@ impl Timeline {
                     .SetEventOnCompletion(value, event.handle())
             }
             .map_err(|e| format!("cannot wait on fence value {value}: {e}"))?;
-            while event.wait(UNFINISHED)? == Waited::TimedOut {
-                // The watch thread logs the late submission; this waiter
-                // keeps waiting unless the GPU cannot come.
-                if let Some(r) = self.shared.health.check("a fence wait") {
-                    return Err(r.to_string());
+            const FAILED: usize = 1;
+            let handles = [event.handle(), self.shared.failed_event.handle()];
+            // The watch thread logs the late submission; this waiter keeps
+            // waiting unless the GPU cannot come.
+            let woken = wait_watched(&handles, UNFINISHED, || {
+                match self.shared.health.check("a fence wait") {
+                    Some(r) => Err(r.to_string()),
+                    None => Ok(()),
                 }
-                if let Some(why) = lock(&self.shared.failed).clone() {
-                    return Err(why);
-                }
+            })?;
+            if woken == FAILED {
+                let why = lock(&self.shared.failed).clone();
+                return Err(why.unwrap_or_else(|| "the submitter failed".into()));
             }
         }
         if self.completed() == REMOVED_VALUE {
@@ -226,5 +246,35 @@ fn watch(s: &Shared) {
             // A removed device finishes nothing more: nothing to watch.
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::gpu::context::{Adapter, AdapterKind, GpuContext};
+    use crate::gpu::event::Event;
+    use crate::watch::UNFINISHED;
+    use anaconda_harness::require_gpu;
+    use std::time::Instant;
+
+    fn warp() -> Result<GpuContext, String> {
+        GpuContext::new(&Adapter::enumerate(AdapterKind::Warp, false)?)
+    }
+
+    #[test]
+    fn a_failed_submitter_ends_a_wait_at_once_not_at_a_timeout() {
+        let gpu = require_gpu!(warp());
+        let timeline = gpu.queue().timeline();
+        // A value sent but never to be signalled: the submitter failed.
+        let never = timeline.sent() + 1;
+        timeline.sending(never);
+        timeline.fail("the test's submitter failed".into());
+        let started = Instant::now();
+        let e = timeline.wait(never, &Event::new().unwrap()).unwrap_err();
+        assert!(e.contains("the test's submitter failed"), "{e}");
+        // Blocked on the failure's event, not woken by a timeout to see it.
+        assert!(started.elapsed() < UNFINISHED, "{:?}", started.elapsed());
+        // And it stays failed for every later wait.
+        assert!(timeline.wait(never, &Event::new().unwrap()).is_err());
     }
 }

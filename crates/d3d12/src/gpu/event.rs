@@ -28,11 +28,22 @@ unsafe impl Send for Event {}
 unsafe impl Sync for Event {}
 
 impl Event {
-    /// A new unsignalled auto-reset event.
+    /// A new unsignalled auto-reset event: one wait takes each signal.
     pub fn new() -> Result<Event, String> {
+        Event::create(false)
+    }
+
+    /// A new unsignalled manual-reset event: once signalled, every wait on
+    /// it, now or later, ends at once (a state that never ends, such as a
+    /// failure).
+    pub fn manual() -> Result<Event, String> {
+        Event::create(true)
+    }
+
+    fn create(manual_reset: bool) -> Result<Event, String> {
         // SAFETY: no attributes and no name; the handle is owned by the
         // returned value.
-        unsafe { CreateEventW(None, false, false, None) }
+        unsafe { CreateEventW(None, manual_reset, false, None) }
             .map(Event)
             .map_err(|e| format!("cannot create an event: {e}"))
     }
@@ -101,4 +112,69 @@ pub fn wait_handles(handles: &[HANDLE], timeout: Duration) -> Result<Waited, Str
         got.0,
         windows::core::Error::from_win32()
     ))
+}
+
+/// Blocks until one of `handles` is signalled and returns its index. A
+/// timeout never ends the wait (coding rule 21: one that let the caller go
+/// on would hide what stalled it): every `period` without a signal,
+/// `on_late` runs, to log or to check that what is awaited can still come,
+/// and its error ends the wait instead.
+pub fn wait_watched(
+    handles: &[HANDLE],
+    period: Duration,
+    mut on_late: impl FnMut() -> Result<(), String>,
+) -> Result<usize, String> {
+    loop {
+        match wait_handles(handles, period)? {
+            Waited::Signalled(index) => return Ok(index),
+            Waited::TimedOut => on_late()?,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A period short enough for tests to wait through several.
+    const SHORT: Duration = Duration::from_millis(5);
+
+    #[test]
+    fn a_watched_wait_outlasts_its_timeouts_until_signalled() {
+        let event = Event::new().unwrap();
+        let mut late = 0;
+        let got = wait_watched(&[event.handle()], SHORT, || {
+            late += 1;
+            // Signalled only after two timeouts, which did not end the wait.
+            if late == 2 {
+                event.set()?;
+            }
+            Ok(())
+        });
+        assert_eq!(got, Ok(0));
+        assert_eq!(late, 2);
+    }
+
+    #[test]
+    fn a_watched_wait_ends_when_the_late_check_fails() {
+        let event = Event::new().unwrap();
+        let got = wait_watched(&[event.handle()], SHORT, || Err("removed".into()));
+        assert_eq!(got, Err("removed".into()));
+    }
+
+    #[test]
+    fn a_watched_wait_names_the_handle_signalled() {
+        let (first, second) = (Event::new().unwrap(), Event::manual().unwrap());
+        second.set().unwrap();
+        let handles = [first.handle(), second.handle()];
+        let never_late = || -> Result<(), String> { panic!("signalled already") };
+        assert_eq!(wait_watched(&handles, SHORT, never_late), Ok(1));
+        // A manual-reset event stays signalled for every later wait.
+        assert_eq!(wait_watched(&handles, SHORT, never_late), Ok(1));
+        first.set().unwrap();
+        assert_eq!(wait_watched(&handles, SHORT, never_late), Ok(0));
+        // An auto-reset one was taken by that wait.
+        assert_eq!(second.wait(SHORT), Ok(Waited::Signalled(0)));
+        assert_eq!(first.wait(SHORT), Ok(Waited::TimedOut));
+    }
 }

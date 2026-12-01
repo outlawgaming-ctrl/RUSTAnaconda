@@ -31,7 +31,7 @@ const BILINEAR_TOLERANCE: u8 = 2;
 fn warp() -> Result<Arc<GpuContext>, String> {
     let adapter = Adapter::enumerate(AdapterKind::Warp, false)?;
     assert_eq!(adapter.kind(), AdapterKind::Warp);
-    GpuContext::new(&adapter, false).map(Arc::new)
+    GpuContext::new(&adapter).map(Arc::new)
 }
 
 fn image(width: u32, height: u32, rgba: Vec<u8>) -> Image {
@@ -109,7 +109,7 @@ fn read_back(off: &Offscreen, drawn: u64) -> Vec<u32> {
     timeline.wait(drawn, &done).unwrap();
     let read = gpu
         .queue()
-        .submit(vec![list.cast().unwrap()], None)
+        .submit(vec![list.cast().unwrap()])
         .unwrap()
         .value;
     timeline.wait(read, &done).unwrap();
@@ -235,7 +235,7 @@ fn a_fence_value_never_sent_is_refused_not_waited_for() {
     let e = timeline.wait(past, &event).unwrap_err();
     assert!(e.contains("never come"), "{e}");
     // An empty submission still signals, and is waited for.
-    let value = gpu.queue().submit(Vec::new(), None).unwrap().value;
+    let value = gpu.queue().submit(Vec::new()).unwrap().value;
     timeline.wait(value, &event).unwrap();
     assert!(timeline.completed() >= value);
     assert!(gpu.health().check("the test").is_none());

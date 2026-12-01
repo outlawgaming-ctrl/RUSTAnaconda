@@ -1,11 +1,11 @@
 //! One frame's work, shared by the window's presenter and the offscreen
 //! target: wait for a free slot, record the frame into a target, submit
-//! (with a present after it, for a swapchain).
+//! (on the queue before returning, for a swapchain to present after).
 
 use super::blit::{Blitter, Target};
 use super::commands::Commands;
 use super::context::GpuContext;
-use super::queue::{PresentRequest, Submitted};
+use super::queue::Submitted;
 use anaconda_window::Image;
 use windows::core::Interface;
 
@@ -24,13 +24,15 @@ impl Renderer {
         })
     }
 
-    /// Records `frame` into `target` and submits it, then `present`.
+    /// Records `frame` into `target` and submits it. With
+    /// `before_present`, returns once the submission is on the queue, so a
+    /// present made next follows it.
     pub fn draw(
         &mut self,
         gpu: &GpuContext,
         frame: &Image,
         target: &Target,
-        present: Option<PresentRequest>,
+        before_present: bool,
     ) -> Result<Submitted, String> {
         let queue = gpu.queue();
         let list = self.commands.begin(queue.timeline())?.clone();
@@ -42,7 +44,11 @@ impl Renderer {
         let list = list
             .cast()
             .map_err(|e| format!("a graphics command list is no command list: {e}"))?;
-        let submitted = queue.submit(vec![list], present)?;
+        let submitted = if before_present {
+            queue.submit_before_present(vec![list])?
+        } else {
+            queue.submit(vec![list])?
+        };
         self.commands.submitted(submitted.value);
         self.blitter.submitted(submitted.value);
         Ok(submitted)

@@ -1,10 +1,12 @@
 //! The adapter (enumerated once, then passed around), the device made on
-//! it, and the record of the device's removal.
+//! it, the record of the device's removal, and a device made again after
+//! one.
 
 use super::queue::Queue;
 use crate::removal::Removal;
 use std::sync::{Arc, Mutex, PoisonError};
 use windows::core::Interface;
+use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12CreateDevice, D3D12GetDebugInterface, ID3D12Debug, ID3D12Device,
@@ -42,14 +44,29 @@ pub enum AdapterKind {
 pub struct Adapter {
     factory: IDXGIFactory4,
     adapter: IDXGIAdapter1,
+    /// Finds the same adapter again from a new factory.
+    luid: LUID,
     name: String,
     kind: AdapterKind,
+    /// The debug layer and DRED are on (turned on before any device).
+    debug: bool,
 }
 
 impl Adapter {
-    /// Finds the adapter of `kind`. `debug` makes the DXGI factory a
-    /// debug one.
+    /// Finds the adapter of `kind`. `debug` turns on the D3D12 debug layer
+    /// and DRED, here, before any device is made: turned on while a device
+    /// exists, the debug layer removes it. So call this once per process
+    /// with `debug`, before the first device.
     pub fn enumerate(kind: AdapterKind, debug: bool) -> Result<Adapter, String> {
+        if debug {
+            enable_debug()?;
+        }
+        Adapter::find(kind, None, debug)
+    }
+
+    /// A new factory and in it the adapter of `kind`: the one of `luid`
+    /// when given and still there.
+    fn find(kind: AdapterKind, luid: Option<LUID>, debug: bool) -> Result<Adapter, String> {
         let flags = if debug {
             DXGI_CREATE_FACTORY_DEBUG
         } else {
@@ -58,11 +75,14 @@ impl Adapter {
         // SAFETY: plain factory creation; the result is an owned interface.
         let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(flags) }
             .map_err(|e| format!("cannot create a DXGI factory: {e}"))?;
-        let adapter = match kind {
+        // SAFETY: factory is live; a LUID no longer listed is an error.
+        let same = luid.and_then(|l| unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter1>(l) }.ok());
+        let adapter = match (same, kind) {
+            (Some(a), _) => a,
             // SAFETY: factory is live; WARP is always present on Windows 10+.
-            AdapterKind::Warp => unsafe { factory.EnumWarpAdapter::<IDXGIAdapter1>() }
+            (None, AdapterKind::Warp) => unsafe { factory.EnumWarpAdapter::<IDXGIAdapter1>() }
                 .map_err(|e| format!("no WARP adapter: {e}"))?,
-            AdapterKind::Hardware => hardware_adapter(&factory)?,
+            (None, AdapterKind::Hardware) => hardware_adapter(&factory)?,
         };
         // SAFETY: adapter is live.
         let desc = unsafe { adapter.GetDesc1() }.map_err(|e| e.to_string())?;
@@ -74,9 +94,24 @@ impl Adapter {
         Ok(Adapter {
             factory,
             adapter,
+            luid: desc.AdapterLuid,
             name: String::from_utf16_lossy(&desc.Description[..len]),
             kind,
+            debug,
         })
+    }
+
+    /// This adapter when its factory is still current, else the same one
+    /// (or, gone, another of its kind) from a new factory: after a driver
+    /// update removes the device, the old factory and adapter are stale.
+    /// Never turns the debug layer on again.
+    fn current(&self) -> Result<Adapter, String> {
+        // SAFETY: the factory is live.
+        if unsafe { self.factory.IsCurrent() }.as_bool() {
+            return Ok(self.clone());
+        }
+        eprintln!("d3d12: the adapters changed: finding {} again", self.name);
+        Adapter::find(self.kind, Some(self.luid), self.debug)
     }
 
     /// The adapter's name, for the log.
@@ -87,6 +122,11 @@ impl Adapter {
     /// Which kind of adapter it is.
     pub fn kind(&self) -> AdapterKind {
         self.kind
+    }
+
+    /// Whether the debug layer and DRED are on.
+    pub fn debug(&self) -> bool {
+        self.debug
     }
 
     /// The DXGI factory it came from (swapchains are made with it).
@@ -140,7 +180,7 @@ fn hardware_adapter(factory: &IDXGIFactory4) -> Result<IDXGIAdapter1, String> {
     Err("no hardware adapter can make a D3D12 device".into())
 }
 
-/// Turns on the debug layer and DRED, before the device is made.
+/// Turns on the debug layer and DRED, before any device is made.
 fn enable_debug() -> Result<(), String> {
     let mut debug: Option<ID3D12Debug> = None;
     // SAFETY: out pointer to a local Option.
@@ -258,30 +298,48 @@ pub struct GpuContext {
     device: ID3D12Device,
     queue: Queue,
     health: Arc<Health>,
-    debug: bool,
 }
 
 impl GpuContext {
-    /// Makes a device on `adapter`, with the debug layer and DRED when
-    /// `debug` (the [`crate::options::DEBUG_SWITCH`] switch).
-    pub fn new(adapter: &Adapter, debug: bool) -> Result<GpuContext, String> {
-        if debug {
-            enable_debug()?;
-        }
+    /// Makes a device on `adapter`, with DRED's output in the removal
+    /// record when the adapter was enumerated with the debug layer on.
+    pub fn new(adapter: &Adapter) -> Result<GpuContext, String> {
         let mut device: Option<ID3D12Device> = None;
         // SAFETY: the adapter is live; out pointer to a local Option.
         unsafe { D3D12CreateDevice(&adapter.adapter, FEATURE_LEVEL, &mut device) }
             .map_err(|e| format!("cannot make a D3D12 device on {}: {e}", adapter.name))?;
         let device = device.ok_or("D3D12CreateDevice gave no device")?;
-        let health = Arc::new(Health::new(device.clone(), debug));
+        let health = Arc::new(Health::new(device.clone(), adapter.debug));
         let queue = Queue::new(&device, health.clone())?;
         Ok(GpuContext {
             adapter: adapter.clone(),
             device,
             queue,
             health,
-            debug,
         })
+    }
+
+    /// Makes the context again after its device was removed. `old` must be
+    /// the last reference to the context, and whatever was made on its
+    /// device must be released already: D3D12 makes one device per adapter
+    /// in a process, so while anything holds the removed one, a new device
+    /// on the adapter is that removed one again. The adapter is found again
+    /// when DXGI says it is stale; the debug layer is not turned on again
+    /// (that would remove the new device).
+    pub fn remake(old: Arc<GpuContext>) -> Result<GpuContext, String> {
+        let old = Arc::into_inner(old).ok_or(
+            "the removed device's context is still shared: a new device would be the removed one",
+        )?;
+        let adapter = old.adapter.clone();
+        // The queue's threads, the fence and the device go here.
+        drop(old);
+        let gpu = GpuContext::new(&adapter.current()?)?;
+        if let Some(r) = gpu.health.check("a device made again") {
+            return Err(format!(
+                "the device made again is the removed one ({r}): something made on it is still held"
+            ));
+        }
+        Ok(gpu)
     }
 
     /// The adapter the device is on.
@@ -306,7 +364,7 @@ impl GpuContext {
 
     /// Whether the debug layer is on.
     pub fn debug(&self) -> bool {
-        self.debug
+        self.adapter.debug
     }
 }
 

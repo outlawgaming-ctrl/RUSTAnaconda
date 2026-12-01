@@ -1,10 +1,17 @@
 //! A command queue and its one submitter thread. Every submission to the
-//! queue goes through the thread, in order, so command lists, presents and
-//! fence signals reach the driver from one thread (port plan, 60 fps:
-//! submit from one thread, merged per queue; a submit racing another
-//! thread on a driver lock cost RustXenon 20-230 ms). Submissions sent
-//! while the thread was busy are merged into one `ExecuteCommandLists`
-//! and one signal, up to the next present.
+//! queue goes through the thread, in order, so command lists and fence
+//! signals reach the driver from one thread (port plan, 60 fps: submit
+//! from one thread, merged per queue; a submit racing another thread on a
+//! driver lock cost RustXenon 20-230 ms). Submissions sent while the thread
+//! was busy are merged into one `ExecuteCommandLists` and one signal, up to
+//! the next one a present follows.
+//!
+//! Presents are not made here: the window's thread makes them itself, once
+//! [`Queue::submit_before_present`] says the frame's lists are on the
+//! queue. DXGI may send the window messages from inside `Present`, so the
+//! window's thread, which runs the message pump, must never wait on a
+//! thread that presents; this thread never touches a swapchain, so waiting
+//! on it is safe.
 //!
 //! The pattern follows RustXenon's `Submitter` in `crates/draw/src/lib.rs`
 //! (see CREDITS.md): a channel of jobs, merged on the thread.
@@ -15,30 +22,20 @@ use super::timeline::Timeline;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use windows::core::HRESULT;
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandList, ID3D12CommandQueue, ID3D12Device, D3D12_COMMAND_LIST_TYPE_DIRECT,
     D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAG_NONE,
 };
-use windows::Win32::Graphics::Dxgi::{IDXGISwapChain3, DXGI_PRESENT};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// A present to make after a submission's command lists.
-pub struct PresentRequest {
-    pub swapchain: IDXGISwapChain3,
-    /// Vertical blanks to wait: 1 for vsync, 0 to tear.
-    pub sync_interval: u32,
-    pub flags: DXGI_PRESENT,
-}
-
-/// One submission: command lists, an optional present after them, the
-/// fence value it signals, and where the present's result goes.
+/// One submission: command lists, the fence value it signals, and, when a
+/// present follows it, where to say its lists are on the queue.
 struct Job {
     lists: Vec<Option<ID3D12CommandList>>,
-    present: Option<(PresentRequest, Sender<HRESULT>)>,
+    queued: Option<Sender<()>>,
     value: u64,
 }
 
@@ -46,8 +43,6 @@ struct Job {
 pub struct Submitted {
     /// The fence value the submission signals once the GPU is done with it.
     pub value: u64,
-    /// The present's result (`Present`'s `HRESULT`), when one was asked.
-    pub presented: Option<Receiver<HRESULT>>,
 }
 
 /// A direct command queue, its timeline fence and its submitter thread.
@@ -97,26 +92,39 @@ impl Queue {
         &self.timeline
     }
 
-    /// Sends `lists` (closed command lists) to the submitter thread, and a
-    /// present after them when asked. Returns at once with the fence value
-    /// the submission signals.
-    pub fn submit(
+    /// Sends `lists` (closed command lists) to the submitter thread.
+    /// Returns at once with the fence value the submission signals.
+    pub fn submit(&self, lists: Vec<ID3D12CommandList>) -> Result<Submitted, String> {
+        self.send(lists, None)
+    }
+
+    /// Sends `lists` as [`Queue::submit`] does, then blocks until the
+    /// submitter thread has put them (and any sent before) on the queue,
+    /// so that a present the caller makes next follows them there. The
+    /// thread runs them at once rather than merging later ones in.
+    pub fn submit_before_present(
         &self,
         lists: Vec<ID3D12CommandList>,
-        present: Option<PresentRequest>,
+    ) -> Result<Submitted, String> {
+        let (tx, rx) = mpsc::channel();
+        let submitted = self.send(lists, Some(tx))?;
+        // The thread only runs command lists and signals: it never waits
+        // on this one, nor presents.
+        rx.recv()
+            .map_err(|_| "the submit thread stopped before running the frame".to_string())?;
+        Ok(submitted)
+    }
+
+    fn send(
+        &self,
+        lists: Vec<ID3D12CommandList>,
+        queued: Option<Sender<()>>,
     ) -> Result<Submitted, String> {
         let mut send = lock(&self.send);
         let value = send.1 + 1;
-        let (reply, presented) = match present {
-            Some(p) => {
-                let (tx, rx) = mpsc::channel();
-                (Some((p, tx)), Some(rx))
-            }
-            None => (None, None),
-        };
         let job = Job {
             lists: lists.into_iter().map(Some).collect(),
-            present: reply,
+            queued,
             value,
         };
         let tx = send.0.as_ref().ok_or("the submit thread was stopped")?;
@@ -124,7 +132,7 @@ impl Queue {
             .map_err(|_| "the submit thread has stopped".to_string())?;
         send.1 = value;
         self.timeline.sending(value);
-        Ok(Submitted { value, presented })
+        Ok(Submitted { value })
     }
 
     /// Blocks until the GPU has finished every submission sent so far. For
@@ -146,8 +154,8 @@ impl Drop for Queue {
 }
 
 /// The submitter thread: takes each job and those queued behind it, runs
-/// their command lists in one call up to each present, presents, and
-/// signals the last value of each run.
+/// their command lists in one call up to each job a present follows, says
+/// that one is on the queue, and signals the last value of each run.
 fn submit_thread(queue: &ID3D12CommandQueue, timeline: &Timeline, jobs: &Receiver<Job>) {
     while let Ok(first) = jobs.recv() {
         let batch = std::iter::once(first).chain(jobs.try_iter());
@@ -156,22 +164,23 @@ fn submit_thread(queue: &ID3D12CommandQueue, timeline: &Timeline, jobs: &Receive
         for job in batch {
             lists.extend(job.lists);
             last = Some(job.value);
-            if let Some((p, reply)) = job.present {
-                let r = run(queue, timeline, &mut lists, job.value, Some(&p));
-                // The asker may have stopped listening: nothing to tell.
-                let _ = reply.send(r.as_ref().map_or_else(|e| e.code(), |hr| *hr));
-                if let Err(e) = r {
+            if let Some(queued) = job.queued {
+                // On a failure the sender is dropped unsent: the asker
+                // hears the thread stopped.
+                if let Err(e) = run(queue, timeline, &mut lists, job.value) {
                     timeline.fail(format!(
                         "the submit thread could not signal {}: {e}",
                         job.value
                     ));
                     return;
                 }
+                // The asker may have stopped listening: nothing to tell.
+                let _ = queued.send(());
                 last = None;
             }
         }
         if let Some(value) = last {
-            if let Err(e) = run(queue, timeline, &mut lists, value, None) {
+            if let Err(e) = run(queue, timeline, &mut lists, value) {
                 timeline.fail(format!("the submit thread could not signal {value}: {e}"));
                 return;
             }
@@ -179,17 +188,15 @@ fn submit_thread(queue: &ID3D12CommandQueue, timeline: &Timeline, jobs: &Receive
     }
 }
 
-/// Runs `lists` (emptied), presents with `present`, and signals `value`.
-/// Returns the present's result (`S_OK` without one); an error only when
-/// the signal failed, which a device removal causes (its fence then reads
+/// Runs `lists` (emptied) and signals `value`. An error only when the
+/// signal failed, which a device removal causes (its fence then reads
 /// removed, so no waiter is stranded).
 fn run(
     queue: &ID3D12CommandQueue,
     timeline: &Timeline,
     lists: &mut Vec<Option<ID3D12CommandList>>,
     value: u64,
-    present: Option<&PresentRequest>,
-) -> windows::core::Result<HRESULT> {
+) -> windows::core::Result<()> {
     let count = lists.len();
     // SAFETY: every list is closed and owned by this job; the queue is
     // live and only this thread submits to it.
@@ -198,14 +205,11 @@ fn run(
             queue.ExecuteCommandLists(lists);
         }
         lists.clear();
-        let shown = present.map_or(HRESULT(0), |p| {
-            p.swapchain.Present(p.sync_interval, p.flags)
-        });
         queue.Signal(timeline.fence(), value)?;
-        // A failed note only loses this submission's hang-watch timing.
-        if let Err(e) = timeline.signalled(value, count) {
-            eprintln!("d3d12: hang watch: {e}");
-        }
-        Ok(shown)
     }
+    // A failed note only loses this submission's hang-watch timing.
+    if let Err(e) = timeline.signalled(value, count) {
+        eprintln!("d3d12: hang watch: {e}");
+    }
+    Ok(())
 }
