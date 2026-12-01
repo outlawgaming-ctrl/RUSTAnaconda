@@ -30,13 +30,13 @@ impl CaptureSpec {
             .filter(|s| !s.is_empty())
             .map(|s| {
                 s.parse::<u64>()
-                    .map_err(|_| format!("ANACONDA_CAPTURE_FRAMES: {s:?} is not a frame number"))
+                    .map_err(|_| format!("{FRAMES_SWITCH}: {s:?} is not a frame number"))
             })
             .collect::<Result<BTreeSet<_>, _>>()?;
         if frames.is_empty() {
             return Ok(None);
         }
-        let dir = dir.ok_or("ANACONDA_CAPTURE_FRAMES is set but ANACONDA_CAPTURE_DIR is not")?;
+        let dir = dir.ok_or(format!("{FRAMES_SWITCH} is set but {DIR_SWITCH} is not"))?;
         Ok(Some(CaptureSpec {
             frames,
             dir: PathBuf::from(dir),
@@ -80,8 +80,8 @@ pub fn frame_file_name(n: u64) -> String {
     format!("frame-{n:0FRAME_DIGITS$}.png")
 }
 
-/// Milliseconds each image shows in a blink picture.
-const BLINK_MS: u16 = 500;
+/// Milliseconds each image shows in a blink picture, unless asked otherwise.
+pub const DEFAULT_BLINK_MS: u16 = 500;
 
 /// The result of comparing one frame of two builds.
 #[derive(Clone, Debug, PartialEq)]
@@ -167,7 +167,12 @@ fn save_pictures(
     let stem = name.strip_suffix(".png").unwrap_or(name);
     let sheet = dir.join(format!("{stem}.sheet.png"));
     save_png(&sheet, &side_by_side(&[a, b, diff_image]))?;
-    save_blink(&dir.join(format!("{stem}.blink.png")), a, b, BLINK_MS)?;
+    save_blink(
+        &dir.join(format!("{stem}.blink.png")),
+        a,
+        b,
+        DEFAULT_BLINK_MS,
+    )?;
     Ok(sheet)
 }
 

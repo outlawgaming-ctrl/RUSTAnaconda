@@ -29,6 +29,7 @@ version = "0.0.0"
 dependencies = [
  "anaconda-compare",
  "anaconda-measure",
+ "anaconda-regress",
  "anaconda-stub",
  "anaconda-switch",
 ]
@@ -53,6 +54,7 @@ name = "anaconda-regress"
 version = "0.0.0"
 dependencies = [
  "anaconda-compare",
+ "anaconda-host",
  "anaconda-measure",
  "anaconda-switch",
  "libc",

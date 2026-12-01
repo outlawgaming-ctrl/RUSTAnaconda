@@ -1,12 +1,16 @@
 //! A Windows job object that kills every process in it when its last handle
-//! closes. The runner puts each test's program in one, so a run that times
-//! out, or a runner that crashes or is killed, never leaves the program
-//! holding the GPU or the capture folder.
+//! closes. On Windows the runner puts each test's program in one, so a run
+//! that times out, or a runner that crashes or is killed, never leaves the
+//! program or anything it started holding the GPU or the capture folder.
 //!
 //! Ported from RustXenon `crates/play/src/job.rs` (see CREDITS.md).
 //!
-//! Elsewhere [`Job`] is a no-op with the same API; there the runner stops a
-//! program that ran too long by its process id (see `wait.rs`).
+//! Elsewhere [`Job`] is a no-op with the same API, and only the program
+//! itself is stopped at the time limit (see `wait.rs`): a process it started
+//! outlives a timeout there. Putting the program in its own process group
+//! would let the runner kill the group, but would also keep a Ctrl-C at the
+//! runner's terminal from reaching the program, which then outlives the
+//! runner; not worth it while the program starts no helpers.
 
 #[cfg(windows)]
 pub use windows::Job;

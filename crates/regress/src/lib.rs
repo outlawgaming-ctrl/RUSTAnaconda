@@ -17,23 +17,30 @@
 //! The runner starts
 //!
 //! ```text
-//! <program> <args after --> <test args> [--press <input>]
+//! <program> <args after --> <test args>
 //! ```
 //!
 //! with `ANACONDA_CAPTURE_FRAMES`, `ANACONDA_CAPTURE_DIR` and
-//! `ANACONDA_MEASURE_OUT` set, the same switches the host reads. It expects
-//! the program to save every listed frame (`CaptureSpec`), write
-//! its measurement summary, and exit with status 0. Anything else fails the
-//! test. Its output goes to `<work>/regress/<sha256>/<name>/run/program.log`.
+//! `ANACONDA_MEASURE_OUT` set, the switches `anaconda_host::Run` reads. It
+//! expects the program to save every listed frame (`CaptureSpec`), write a
+//! measurement summary that covers at least every frame up to the last one
+//! listed, and exit with status 0. Anything else fails the test. Its output
+//! goes to `<work>/regress/<sha256>/<name>/run/program.log`.
+//!
+//! Not yet here: scripted input (port plan, ported later), and the noise
+//! band (repeated runs reporting the run-to-run spread of the timing
+//! statistics), which waits for timing worth banding: the per-thread
+//! profiler (port plan A3) and GPU timestamps from the D3D12 presenter (C8).
 //!
 //! Pure logic and child processes only: no window, sound or GPU here.
 
+pub mod fake;
 pub mod job;
 pub mod wait;
 
 use anaconda_compare::capture::{compare_dirs, frame_file_name, CaptureSpec, FrameResult};
 use anaconda_compare::Tolerance;
-use anaconda_measure::Summary;
+use anaconda_measure::{Summary, OUT_SWITCH};
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
@@ -46,8 +53,6 @@ use wait::{wait_or_stop, Ended};
 pub const TEST_FILE: &str = "test.toml";
 /// The folder under `games/<sha256>/` that holds a game's tests.
 pub const TESTS_FOLDER: &str = "tests";
-/// Switch the runner sets to where the program writes its summary.
-pub const MEASURE_OUT_SWITCH: &str = "ANACONDA_MEASURE_OUT";
 /// Length of a SHA-256 in lowercase hex: the name of a game's folder.
 const SHA256_HEX_LEN: usize = 64;
 /// Time limit of a test that names none. Generous: a cold start of a title
@@ -60,9 +65,6 @@ const HATCH_PREFIX: &str = "hatch.";
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct TestDef {
-    /// Controller script, passed as `--press` (`<ms>:<button>,...`).
-    #[serde(default)]
-    pub input: Option<String>,
     /// Frame numbers to capture and compare, counted as the host counts them
     /// for `ANACONDA_CAPTURE_FRAMES`.
     pub frames: BTreeSet<u64>,
@@ -307,9 +309,16 @@ impl Runner {
             dir: paths.actual.clone(),
         };
         self.run_program(&def, &capture, &paths)?;
-        outcome.hatches = nonzero_hatches(&read_summary(&paths.summary)?);
+        let summary = read_summary(&paths.summary)?;
+        check_measured(&summary, &def.frames)?;
+        outcome.hatches = nonzero_hatches(&summary);
 
         let wanted: BTreeSet<String> = def.frames.iter().map(|&n| frame_file_name(n)).collect();
+        if self.bless && !outcome.hatches.is_empty() {
+            // Its frames may be approximated; as the baseline they would
+            // make later hatch-free runs fail, or hide a wrong frame.
+            return Err("not blessing: the run counted escape hatches".into());
+        }
         if self.bless {
             outcome.blessed = bless(&wanted, &paths.actual, &paths.expected)?;
         } else if !paths.expected.is_dir() {
@@ -350,11 +359,8 @@ impl Runner {
             .map_err(|e| format!("{}: {e}", log.display()))?;
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.program_args).args(&def.args);
-        if let Some(input) = &def.input {
-            cmd.arg("--press").arg(input);
-        }
         cmd.envs(capture.switch_values())
-            .env(MEASURE_OUT_SWITCH, &paths.summary)
+            .env(OUT_SWITCH, &paths.summary)
             .stdin(Stdio::null())
             .stdout(log_file)
             .stderr(log_err);
@@ -415,6 +421,22 @@ fn read_summary(path: &Path) -> Result<Summary, String> {
         )
     })?;
     Summary::from_json(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Fails when the summary covers fewer frames than the run captured: the
+/// hatch count would then say nothing about the frames it left out.
+fn check_measured(summary: &Summary, frames: &BTreeSet<u64>) -> Result<(), String> {
+    let Some(&last) = frames.last() else {
+        return Ok(());
+    };
+    if summary.frames > last {
+        return Ok(());
+    }
+    Err(format!(
+        "the measurement summary covers {} frames, but frame {last} was captured; \
+         its hatch count would miss frames",
+        summary.frames
+    ))
 }
 
 /// Every `hatch.*` counter with any non-zero statistic. A regression run
@@ -484,7 +506,6 @@ mod tests {
     fn parse_full_definition() {
         let d = TestDef::parse(
             r#"
-            input = "5000:start,9000:a"
             frames = [600, 300, 300]
             args = ["--skip-intro"]
             timeout_secs = 60
@@ -495,7 +516,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d.frames.into_iter().collect::<Vec<_>>(), [300, 600]);
-        assert_eq!(d.input.as_deref(), Some("5000:start,9000:a"));
         assert_eq!(d.timeout_secs, 60);
         assert_eq!(d.tolerance.channel, 8);
     }
@@ -504,7 +524,7 @@ mod tests {
     fn defaults_and_frame_zero() {
         let d = TestDef::parse(&format!("frames = [0]\n{TOL}")).unwrap();
         assert_eq!(d.timeout_secs, DEFAULT_TIMEOUT_SECS);
-        assert!(d.input.is_none() && d.args.is_empty());
+        assert!(d.args.is_empty());
     }
 
     #[test]
@@ -515,6 +535,8 @@ mod tests {
     #[test]
     fn unknown_keys_and_bad_values_are_refused() {
         assert!(TestDef::parse(&format!("frames = [1]\npixels = []\n{TOL}")).is_err());
+        // No program takes scripted input yet.
+        assert!(TestDef::parse(&format!("frames = [1]\ninput = \"100:a\"\n{TOL}")).is_err());
         assert!(TestDef::parse(&format!("frames = []\n{TOL}")).is_err());
         assert!(TestDef::parse(&format!("frames = [1]\ntimeout_secs = 0\n{TOL}")).is_err());
         for bad in ["2.0", "-0.1", "nan"] {
@@ -567,6 +589,16 @@ mod tests {
         let mut s = summary_with(0);
         s.stats.get_mut("hatch.CopySkipped").unwrap().max = 1.0;
         assert_eq!(nonzero_hatches(&s).len(), 1);
+    }
+
+    #[test]
+    fn a_summary_must_cover_every_captured_frame() {
+        let frames: BTreeSet<u64> = [0, 1].into();
+        // summary_with closes two frames: 0 and 1.
+        assert!(check_measured(&summary_with(0), &frames).is_ok());
+        let e = check_measured(&summary_with(0), &[0, 2].into()).unwrap_err();
+        assert!(e.contains("covers 2 frames"), "{e}");
+        assert!(check_measured(&Recorder::new().summary(), &[0].into()).is_err());
     }
 
     #[test]

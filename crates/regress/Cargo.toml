@@ -9,6 +9,8 @@ license.workspace = true
 
 [dependencies]
 anaconda-compare = { path = "../compare" }
+# The fake program runs through the host's own run context (switches and summary).
+anaconda-host = { path = "../host" }
 anaconda-measure = { path = "../measure" }
 anaconda-switch = { path = "../switch" }
 serde = { version = "1", features = ["derive"] }
