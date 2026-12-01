@@ -35,7 +35,9 @@ fn run(text: &str, wave: Wave) -> BTreeSet<Encoding> {
     let mut seen = BTreeSet::new();
     let mut mismatches = Vec::new();
     for (line, answer) in assembled.iter().zip(answers) {
-        let answer = answer.unwrap_or_else(|| panic!("llvm-mc cannot disassemble {}", line.source));
+        let common::Answer::Decoded(answer) = answer else {
+            panic!("llvm-mc cannot disassemble {}: {answer:?}", line.source);
+        };
         seen.extend(identify(line.words[0]));
         let theirs = common::normalize(&answer.text);
         match decode_wave(&line.words, 0, wave) {

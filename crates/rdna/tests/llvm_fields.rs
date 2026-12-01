@@ -5,7 +5,7 @@
 
 mod common;
 
-use anaconda_rdna::{decode_wave, table, Encoding, Wave};
+use anaconda_rdna::{table, Encoding, Wave};
 
 /// All values of a 16-bit immediate.
 const IMM16_VALUES: u32 = 1 << 16;
@@ -51,37 +51,39 @@ fn sopk(name: &str, sdst: u32, imm: u32) -> Vec<u32> {
     vec![SOPK_PREFIX | opcode(Encoding::Sopk, name) << 23 | sdst << 16 | imm]
 }
 
-/// Checks each probe that llvm-mc decodes against our text and size;
-/// returns how many llvm-mc decoded.
+/// Checks every probe with [`common::cross_check`]; returns how many
+/// llvm-mc and we both decoded.
 fn check(what: &str, probes: Vec<Vec<u32>>) -> usize {
     let Some(llvm) = common::llvm_mc() else {
         return 0;
     };
-    let answers = common::disassemble(llvm, &probes, Wave::Wave32);
-    let mut valid = 0;
-    let mut mismatches = Vec::new();
-    for (words, answer) in probes.iter().zip(answers) {
-        let Some(answer) = answer else { continue };
-        if common::llvm_flags_invalid(&answer.text) {
-            continue;
-        }
-        valid += 1;
-        let ours = decode_wave(&common::with_fillers(words), 0, Wave::Wave32)
-            .map(|(inst, len)| (common::normalize(&inst.to_string()), len));
-        let theirs = (common::normalize(&answer.text), answer.dwords);
-        if ours.as_ref() != Ok(&theirs) {
-            mismatches.push(format!("{words:08x?}: llvm {theirs:?} | ours {ours:?}"));
-        }
-    }
+    let outcomes = common::cross_check(llvm, &probes, Wave::Wave32);
+    let matched = outcomes
+        .iter()
+        .filter(|o| **o == common::Outcome::Matched)
+        .count();
+    let mismatches: Vec<&String> = outcomes
+        .iter()
+        .filter_map(|o| match o {
+            common::Outcome::Differs(m) => Some(m),
+            _ => None,
+        })
+        .collect();
     const SHOWN: usize = 40;
     assert!(
         mismatches.is_empty(),
-        "{what}: {} of {valid} values differ from llvm-mc; first {SHOWN}:\n{}",
+        "{what}: {} of {} values differ from llvm-mc; first {SHOWN}:\n{}",
         mismatches.len(),
-        mismatches[..mismatches.len().min(SHOWN)].join("\n")
+        probes.len(),
+        mismatches
+            .iter()
+            .take(SHOWN)
+            .map(|m| m.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
     );
-    eprintln!("{what}: {valid} values llvm-mc decodes, all matched");
-    valid
+    eprintln!("{what}: {matched} values decoded by both, none differ");
+    matched
 }
 
 #[test]

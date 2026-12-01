@@ -1,9 +1,11 @@
 //! Random words of every encoding, decoded by us and by llvm-mc.
 //!
 //! For each opcode in our tables, and for opcode values outside them, the
-//! other bits are filled from a fixed-seed generator. Every probe llvm-mc
-//! accepts must decode to the same text and size here; an opcode llvm-mc
-//! accepts that our tables lack shows up as a refused probe.
+//! other bits are filled from a fixed-seed generator and compared by
+//! [`common::cross_check`]: llvm-mc's text must be ours, a word it flags as
+//! invalid must be refused or printed the same, and a word only we decode
+//! must print text llvm-mc assembles. An opcode llvm-mc accepts that our
+//! tables lack shows up as a difference.
 
 mod common;
 
@@ -134,13 +136,11 @@ fn opcode_in_range(encoding: Encoding, op: u32) -> bool {
 #[derive(Default)]
 struct Tally {
     probes: usize,
-    valid: usize,
     matched: usize,
-    llvm_invalid_operand: usize,
-    /// Probes llvm-mc refuses that we decode (stray bits it checks and we
-    /// ignore); reported, not failed.
-    ours_only: usize,
-    opcodes_seen: BTreeSet<u16>,
+    refused: usize,
+    stray_bits: usize,
+    assembler_only: usize,
+    llvm_crashed: usize,
     opcodes_matched: BTreeSet<u16>,
     mismatches: Vec<String>,
 }
@@ -168,46 +168,23 @@ fn run(wave: Wave) {
         }
     }
     let words: Vec<Vec<u32>> = probes.iter().map(|(_, w)| w.clone()).collect();
-    let answers = common::disassemble(llvm, &words, wave);
+    let outcomes = common::cross_check(llvm, &words, wave);
     let mut tallies: BTreeMap<String, Tally> = BTreeMap::new();
-    for ((encoding, words), answer) in probes.iter().zip(answers) {
+    for ((encoding, words), outcome) in probes.iter().zip(outcomes) {
         let tally = tallies.entry(encoding.to_string()).or_default();
         tally.probes += 1;
-        // llvm-mc saw the probe followed by fillers; a literal comes from them.
-        let stream = common::with_fillers(words);
-        let Some(answer) = answer else {
-            if decode_wave(&stream, 0, wave).is_ok_and(|(_, len)| len == words.len()) {
-                tally.ours_only += 1;
-            }
-            continue;
-        };
-        if common::llvm_flags_invalid(&answer.text) {
-            tally.llvm_invalid_operand += 1;
-            continue;
-        }
-        tally.valid += 1;
-        let hex: Vec<String> = words.iter().map(|w| format!("{w:08x}")).collect();
-        match decode_wave(&stream, 0, wave) {
-            Err(e) => tally.mismatches.push(format!(
-                "[{}] llvm: {} | ours: {e}",
-                hex.join(" "),
-                answer.text
-            )),
-            Ok((inst, len)) => {
-                tally.opcodes_seen.insert(inst.info.op);
-                let ours = common::normalize(&inst.to_string());
-                let theirs = common::normalize(&answer.text);
-                if ours == theirs && len == answer.dwords {
-                    tally.matched += 1;
+        match outcome {
+            common::Outcome::Matched => {
+                tally.matched += 1;
+                if let Ok((inst, _)) = decode_wave(&common::with_fillers(words), 0, wave) {
                     tally.opcodes_matched.insert(inst.info.op);
-                } else {
-                    tally.mismatches.push(format!(
-                        "[{}] llvm: {theirs} ({} dw) | ours: {ours} ({len} dw)",
-                        hex.join(" "),
-                        answer.dwords
-                    ));
                 }
             }
+            common::Outcome::Refused => tally.refused += 1,
+            common::Outcome::StrayBits => tally.stray_bits += 1,
+            common::Outcome::AssemblerOnly => tally.assembler_only += 1,
+            common::Outcome::LlvmCrashed => tally.llvm_crashed += 1,
+            common::Outcome::Differs(m) => tally.mismatches.push(m),
         }
     }
     let mut report = format!("llvm-mc fuzz cross-check ({wave:?}):\n");
@@ -218,12 +195,14 @@ fn run(wave: Wave) {
             .find(|e| e.to_string() == *name)
             .map_or(0, |e| table::opcodes(*e).len());
         report.push_str(&format!(
-            "  {name:8} probes {:6} llvm-valid {:6} matched {:6} (llvm-flagged {:5}, refused by llvm-mc only {:5}); opcodes matched {:4} of {:4} in table\n",
+            "  {name:8} probes {:6} matched {:6} both refuse {:6} stray bits {:5} assembler-only {:5} llvm-mc crashed {:2} differ {:5}; opcodes matched {:4} of {:4} in table\n",
             t.probes,
-            t.valid,
             t.matched,
-            t.llvm_invalid_operand,
-            t.ours_only,
+            t.refused,
+            t.stray_bits,
+            t.assembler_only,
+            t.llvm_crashed,
+            t.mismatches.len(),
             t.opcodes_matched.len(),
             table_ops,
         ));
@@ -252,4 +231,71 @@ fn random_words_match_llvm_mc_wave32() {
 #[test]
 fn random_words_match_llvm_mc_wave64() {
     run(Wave::Wave64);
+}
+
+/// Each assembler-only rule the comparison allows is one llvm-mc's own
+/// disassembler breaks: it decodes the proof word, unflagged, to our text,
+/// and its assembler refuses that text with the rule's error.
+#[test]
+fn assembler_only_rules_hold() {
+    let Some(llvm) = common::llvm_mc() else {
+        return;
+    };
+    let wave = Wave::Wave32;
+    let proofs: Vec<Vec<u32>> = common::ASSEMBLER_ONLY_RULES
+        .iter()
+        .map(|r| r.proof.to_vec())
+        .collect();
+    let outcomes = common::cross_check(llvm, &proofs, wave);
+    let mut texts = Vec::new();
+    for (rule, outcome) in common::ASSEMBLER_ONLY_RULES.iter().zip(outcomes) {
+        assert_eq!(
+            outcome,
+            common::Outcome::Matched,
+            "{}: {:08x?}",
+            rule.error,
+            rule.proof
+        );
+        let (inst, _) = decode_wave(&common::with_fillers(rule.proof), 0, wave)
+            .unwrap_or_else(|e| panic!("{}: {e}", rule.error));
+        let text = common::normalize(&inst.to_string());
+        assert!(
+            (rule.applies)(&text),
+            "{}: the rule does not cover {text}",
+            rule.error
+        );
+        texts.push(text);
+    }
+    let errors = common::assembly_errors(llvm, &texts, wave);
+    for ((rule, text), error) in common::ASSEMBLER_ONLY_RULES.iter().zip(&texts).zip(errors) {
+        assert_eq!(error.as_deref(), Some(rule.error), "{text}");
+    }
+}
+
+/// A probe llvm-mc crashes on is reported as such, and the probes after it
+/// in the same batch are still compared.
+#[test]
+fn an_llvm_mc_crash_does_not_hide_later_probes() {
+    let Some(llvm) = common::llvm_mc() else {
+        return;
+    };
+    // VOPC SDWA words llvm-mc 18 crashes on.
+    const CRASHERS: [[u32; 2]; 2] = [[0x7dfa_00f9, 0x00c7_4d2f], [0x7d80_02f9, 0xcf42_0198]];
+    let s_nop = vec![0xbf80_0000];
+    let v_mov = vec![0x7e00_0280];
+    let mut probes = vec![s_nop.clone()];
+    probes.extend(CRASHERS.iter().map(|w| w.to_vec()));
+    probes.push(v_mov);
+    probes.push(s_nop);
+    let answers = common::disassemble(llvm, &probes, Wave::Wave32);
+    for (i, answer) in answers.iter().enumerate() {
+        let crasher = (1..=CRASHERS.len()).contains(&i);
+        match answer {
+            common::Answer::Decoded(_) => assert!(!crasher, "probe {i}: {answer:?}"),
+            // A newer llvm-mc may refuse the crash words instead.
+            common::Answer::Crashed | common::Answer::Refused => {
+                assert!(crasher, "probe {i} was not compared: {answer:?}")
+            }
+        }
+    }
 }
