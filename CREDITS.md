@@ -108,3 +108,16 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
     llvm-mc on random words of every encoding, on every value of the fields
     with their own syntax, and on assembly written for this project.
 - No TableGen file and no AMD manual text or table was read or copied.
+
+## iced-x86
+
+- Project: https://github.com/icedland/iced (x86/x64 decoder)
+- Licence: MIT, Copyright (C) 2018-present iced project and contributors.
+  The text is in
+  [`third_party/licenses/iced-x86-LICENSE-MIT`](third_party/licenses/iced-x86-LICENSE-MIT)
+  (from the project's repository; the crate archive ships none).
+- Use: a crates.io dependency of `crates/scan` (`anaconda-scan`, design
+  step 1 PR 3), version 1.22.0 pinned in `Cargo.lock`, with default
+  features off and only `std`, `decoder` and `instr_info` on. No iced code
+  is copied into this repository. It pulls in `lazy_static` 1.5.1 (MIT OR
+  Apache-2.0), used under MIT.
