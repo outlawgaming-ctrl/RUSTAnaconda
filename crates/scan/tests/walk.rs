@@ -771,6 +771,36 @@ fn a_bound_from_before_a_join_is_not_carried_into_it() {
         .all(|&(_, origin)| origin == Origin::Descent));
 }
 
+#[test]
+fn a_bound_on_one_of_two_ways_to_the_run_start_is_not_used() {
+    // test edi, edi; jne dispatch; cmp ecx, 1; jbe dispatch; ret;
+    // dispatch: ...: the jne reaches the dispatch with ecx unbounded, so
+    // the table is not two entries long, though the jbe is queued last.
+    let start = Asm::new().raw(TEST_EDI);
+    let at = start.here() + 2 + 3 + 2 + 1;
+    let code = start
+        .rel8(JNE_REL8, at)
+        .raw(CMP_ECX_IMM8)
+        .raw(&[1])
+        .rel8(JBE_REL8, at)
+        .raw(RET);
+    let table = text(0x40);
+    let code = dispatch(code, table).raw(RET).pad_to(table).dwords(&CASES);
+    let scan = scan_code(&cases(code));
+    assert_eq!(scan.walk.jump_tables.total(), 0);
+    assert!(special_origins(&scan)
+        .iter()
+        .all(|&(_, origin)| origin == Origin::Sweep));
+    // cmp ecx, 1; jbe dispatch; ret; dispatch: ..., with a relocated
+    // pointer to the dispatch: a seed, queued before the jbe.
+    let start = Asm::new().raw(CMP_ECX_IMM8).raw(&[1]);
+    let at = start.here() + 2 + 1;
+    let code = start.rel8(JBE_REL8, at).raw(RET);
+    let code = cases(dispatch(code, table).raw(RET).pad_to(table).dwords(&CASES));
+    let scan = scan_file(&file_with(&code, |f| relocated_pointer_to(f, at)));
+    assert_eq!(scan.walk.jump_tables.total(), 0);
+}
+
 /// How the one gs:[0x58] read was found, and the jump tables the walk
 /// resolved and refused.
 fn flow_outcome(file: &[u8]) -> (Origin, u64, u64) {

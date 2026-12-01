@@ -114,8 +114,7 @@ pub(crate) fn walk(
         full: false,
     };
     for rva in seeds {
-        w.arrive(rva, Arrival::Outside);
-        w.pending.push((rva, None));
+        w.queue_rva(code, rva, None, Arrival::Outside);
     }
     w.drain(code, Origin::Descent);
     w.resolve_across_functions(code);
@@ -480,10 +479,25 @@ impl<'w> Walker<'w, '_> {
         arrival: Arrival,
     ) -> Option<bool> {
         let rva = self.code_rva(code, va)?;
+        self.queue_rva(code, rva, bound, arrival)
+    }
+
+    /// [`Self::queue_bounded`] for code at `rva`.
+    fn queue_rva(
+        &mut self,
+        code: &mut CodeMap,
+        rva: u32,
+        bound: Option<IndexBound>,
+        arrival: Arrival,
+    ) -> Option<bool> {
         let (section, off) = code.locate(rva)?;
         self.arrive(rva, arrival);
         // Marked even when decoded already: a patch must not cover it.
-        code.sections[section].targets.set(off);
+        // Marked before, the target has another way in, which may not
+        // bound the index, so the run there must not start with this
+        // bound: the pending stack walks the later of two ways in first.
+        let joined = !code.sections[section].targets.set(off);
+        let bound = bound.filter(|_| !joined);
         if code.sections[section].starts.get(off) {
             return Some(false);
         }
