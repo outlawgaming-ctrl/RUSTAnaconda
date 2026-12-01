@@ -81,11 +81,23 @@ pub enum Hatch {
     /// `ANACONDA_STUBS=log` (its declared failure, else 0) so the run could
     /// go on. Deleted in step 11, when the stub report is empty.
     StubReturned,
+    /// A finished frame never shown: a newer one replaced it before the
+    /// window took it, or the window took it but could not present it.
+    FrameDropped,
+    /// A GPU presenter could not be attached, so frames were copied to the
+    /// window with the CPU instead.
+    PresentFallback,
+    /// A clock stood in for the monitor's vertical blank (the display wait
+    /// could not be opened, failed, was late or ran at another rate), so
+    /// frame events only approximate it.
+    VblankFromClock,
 }
 
 impl Hatch {
-    /// Every hatch, in declaration order: `ALL[h.index()] == h`.
-    pub const ALL: [Hatch; 8] = [
+    /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
+    /// missing here has no summary line, so a gate on hatch counts would not
+    /// see it.
+    pub const ALL: [Hatch; 11] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -94,6 +106,9 @@ impl Hatch {
         Hatch::ReadbackDropped,
         Hatch::PlaceholderTexture,
         Hatch::StubReturned,
+        Hatch::FrameDropped,
+        Hatch::PresentFallback,
+        Hatch::VblankFromClock,
     ];
 
     /// The hatch's position in [`Self::ALL`].
@@ -497,6 +512,17 @@ mod tests {
         // Every category and hatch has a line, even at zero.
         assert_eq!(s.stats["copied.Readback"].total, 0.0);
         assert_eq!(s.stats["hatch.SyncForcedPass"].total, 0.0);
+    }
+
+    #[test]
+    fn every_listed_hatch_has_a_summary_line() {
+        // hatch_index_matches_all already proves each hatch is listed once.
+        let mut r = Recorder::new();
+        r.end_frame();
+        let s = r.summary();
+        for h in Hatch::ALL {
+            assert_eq!(s.stats[&format!("hatch.{h:?}")].total, 0.0, "{h:?}");
+        }
     }
 
     #[test]
