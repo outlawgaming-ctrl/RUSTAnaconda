@@ -93,7 +93,7 @@ fn compare_capture_dirs(
     b: &std::path::Path,
     tol: &Tolerance,
 ) -> Result<ExitCode, String> {
-    let results = compare_dirs(a, b, tol)?;
+    let results = compare_dirs(a, b, tol, None)?;
     if results.is_empty() {
         return Err("no frame-NNNNNN.png files in either folder".into());
     }
@@ -103,6 +103,7 @@ fn compare_capture_dirs(
                 name,
                 pass,
                 bad_fraction,
+                ..
             } => println!(
                 "{}: {name} ({:.4}% of pixels differ)",
                 if *pass { "PASS" } else { "FAIL" },

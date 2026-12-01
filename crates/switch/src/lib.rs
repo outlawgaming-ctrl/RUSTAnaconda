@@ -111,6 +111,12 @@ pub const REGISTRY: &[Switch] = &[
         default: Default::Text(""),
         doc: "File the run's measurement summary (JSON) is written to at exit.",
     },
+    Switch {
+        name: "ANACONDA_REGRESS_PROGRAM",
+        kind: Kind::Setup,
+        default: Default::Text(""),
+        doc: "Program anaconda-regress runs for each test when --program is not given.",
+    },
 ];
 
 /// A parsed switch value.

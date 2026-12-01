@@ -22,3 +22,9 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   `crates/host/src/lib.rs` became `crates/measure/src/memory.rs`; and
   `utc_now` and `utc_text` in `crates/draw/src/lib.rs` became
   `crates/measure/src/utc.rs`.
+- Regression runner: `crates/regress/src/{lib,main}.rs`,
+  `crates/regress/src/bin/xenon-regress-fake.rs` and
+  `crates/regress/tests/runner.rs`, plus the job object in
+  `crates/play/src/job.rs`, at commit
+  22254b71d6471eba4754a25e27591f7b56eda59e, adapted into `crates/regress`
+  (`anaconda-regress`).
