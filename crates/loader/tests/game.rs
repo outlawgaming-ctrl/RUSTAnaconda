@@ -2,6 +2,7 @@
 //! when it is unset; checks counts only and stores nothing about the game.
 
 use anaconda_harness::require_game;
+use anaconda_loader::unwind::{census, MAX_CHAIN_DEPTH};
 use anaconda_loader::Executable;
 
 #[test]
@@ -23,12 +24,17 @@ fn every_executable_in_the_game_folder_loads() {
             const MOVED_BASE: u64 = 0x7ff6_0000_0000;
             exe.map(MOVED_BASE).unwrap();
         }
+        // Every function's unwind info parses, chains included.
+        let unwind = census(&exe, &exe.functions, MAX_CHAIN_DEPTH)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         eprintln!(
-            "{}: {} sections, {} import DLLs, {} relocations",
+            "{}: {} sections, {} import DLLs, {} relocations, {} functions ({} with a handler)",
             path.display(),
             exe.sections.len(),
             exe.imports.len() + exe.delay_imports.len(),
-            exe.relocations.len()
+            exe.relocations.len(),
+            unwind.functions,
+            unwind.with_handler()
         );
     }
 }
