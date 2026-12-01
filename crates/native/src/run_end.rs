@@ -6,17 +6,49 @@ use std::fmt;
 use std::sync::{Condvar, Mutex};
 
 /// Why title code was stopped before it returned.
+///
+/// The patch-site handler ([`crate::fault`]) builds the variants a fault
+/// raises inside exception dispatch, so those hold integers only and are
+/// made without allocating.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StopReason {
     /// Host code called from title code panicked. The panic is caught before
     /// it can unwind into title frames.
     HostPanic(String),
+    /// The island routine of the patch at `rva` faulted (only `clzero`'s
+    /// can, on a line it may not write). The island has no unwind data, so
+    /// the title's own handlers could not see the fault as the original's.
+    IslandFault {
+        /// RVA of the patch site.
+        rva: u32,
+    },
+    /// Title code faulted on a thread the host did not create, so it never
+    /// got the run's TLS slot: a TLS read with no slot.
+    ForeignThread {
+        /// RVA of the faulting instruction.
+        rva: u32,
+        /// The nearest rewritten TLS site at or before it, if any.
+        tls_site: Option<u32>,
+    },
 }
 
 impl fmt::Display for StopReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StopReason::HostPanic(message) => write!(f, "host panic: {message}"),
+            StopReason::IslandFault { rva } => {
+                write!(f, "fault in the island routine of the patch at {rva:#x}")
+            }
+            StopReason::ForeignThread { rva, tls_site } => {
+                write!(
+                    f,
+                    "title code faulted at {rva:#x} on a thread the host did not create (a TLS read with no slot; "
+                )?;
+                match tls_site {
+                    Some(site) => write!(f, "nearest TLS site {site:#x})"),
+                    None => write!(f, "no TLS site before it)"),
+                }
+            }
         }
     }
 }
@@ -138,5 +170,25 @@ mod tests {
             caller: 1,
         };
         assert_eq!(Outcome::from(Stop::Trapped(u.clone())), Outcome::Trapped(u));
+    }
+
+    #[test]
+    fn fault_stops_name_their_rvas_in_hex() {
+        let island = StopReason::IslandFault { rva: 0x2a0 }.to_string();
+        assert!(island.contains("patch at 0x2a0"), "{island}");
+        let foreign = |tls_site| {
+            StopReason::ForeignThread {
+                rva: 0x1f0,
+                tls_site,
+            }
+            .to_string()
+        };
+        let near = foreign(Some(0x1e0));
+        assert!(
+            near.contains("at 0x1f0") && near.contains("did not create"),
+            "{near}"
+        );
+        assert!(near.contains("nearest TLS site 0x1e0"), "{near}");
+        assert!(foreign(None).contains("no TLS site before it"));
     }
 }

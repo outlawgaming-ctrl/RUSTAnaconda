@@ -11,8 +11,9 @@
 //!   `i` comes from `TlsAlloc` at start, so apply computes the bytes.
 //! - **instructions the host CPU lacks**: an exact replacement
 //!   ([`crate::routine`]) in place, or a routine in the patch island behind
-//!   a `jmp rel32`, or, where 5 bytes cannot be had safely, an `int3` for
-//!   the patch-site vectored handler (PR 5 of the step 1 design).
+//!   a `jmp rel32`, or, where 5 bytes cannot be had safely, an `int3`
+//!   from which the patch-site handler (`anaconda-native`, PR 5 of the
+//!   step 1 design) sends rip to the same routine in the island.
 //!
 //! A site shorter than the jump borrows the whole instructions after it,
 //! which the island runs after the routine. That is safe only if no
@@ -59,6 +60,7 @@ pub use build::{build, exe_sha256};
 pub use summary::render;
 
 use crate::isa::HostIsa;
+use crate::routine::routine_for;
 use crate::teb::offset::{TLS_POINTER, TLS_SLOTS, TLS_SLOTS_SIZE};
 use iced_x86::{CpuidFeature, Decoder, DecoderOptions, Register};
 use serde::{Deserialize, Serialize};
@@ -196,10 +198,11 @@ pub enum PatchKind {
         /// Bytes of the instruction the routine replaces.
         site_len: u8,
     },
-    /// `replace` is `int3` then the rest of `expect`: the patch-site
-    /// vectored handler (PR 5 of the step 1 design) emulates the
-    /// instruction from `expect`. Until it exists, running one stops the
-    /// run with a fault at the site.
+    /// `replace` is `int3` then the rest of `expect`, which is the one
+    /// instruction. Apply puts the routine built from `expect`
+    /// ([`crate::routine::routine_for`]) in the island with a jump back to
+    /// the end of `expect`, and the patch-site handler (PR 5 of the step 1
+    /// design) sends rip from the `int3` to that routine.
     Trap,
 }
 
@@ -248,15 +251,24 @@ impl Patch {
         Some(out)
     }
 
-    /// Bytes this patch takes in the island: the routine and its jump
-    /// back, rounded up to [`ISLAND_ALIGN`]. 0 for other kinds.
-    pub fn island_bytes(&self) -> usize {
+    /// The code this patch puts in the island before its jump back: an
+    /// island patch's `replace`, or the routine for a trap's instruction.
+    /// `None` for other kinds, and for a trap with no routine (which
+    /// [`PatchPlan::validate`] refuses).
+    pub fn island_code(&self) -> Option<Vec<u8>> {
         match self.kind {
-            PatchKind::Island { .. } => {
-                (self.replace.len() + crate::encode::JMP_REL32_SIZE).next_multiple_of(ISLAND_ALIGN)
-            }
-            _ => 0,
+            PatchKind::Island { .. } => Some(self.replace.clone()),
+            PatchKind::Trap => routine_for(&self.expect).ok(),
+            _ => None,
         }
+    }
+
+    /// Bytes this patch takes in the island: its code and the jump back,
+    /// rounded up to [`ISLAND_ALIGN`]. 0 for patches with none.
+    pub fn island_bytes(&self) -> usize {
+        self.island_code().map_or(0, |code| {
+            (code.len() + crate::encode::JMP_REL32_SIZE).next_multiple_of(ISLAND_ALIGN)
+        })
     }
 
     /// Checks the patch's own shape against what apply relies on for its
@@ -288,11 +300,12 @@ impl Patch {
             PatchKind::InPlace => same_length(),
             PatchKind::Trap => {
                 same_length()?;
-                if self.replace[0] == INT3 {
-                    Ok(())
-                } else {
-                    Err("a trap must start with int3".into())
+                if self.replace[0] != INT3 {
+                    return Err("a trap must start with int3".into());
                 }
+                routine_for(&self.expect)
+                    .map(|_| ())
+                    .map_err(|why| format!("a trap's instruction has no routine: {why:?}"))
             }
             PatchKind::TlsSlot {
                 disp_offset,
@@ -620,8 +633,8 @@ impl PatchPlan {
             .collect()
     }
 
-    /// RVAs of the trap patches, sorted: what the patch-site handler
-    /// emulates.
+    /// RVAs of the trap patches, sorted: the `int3`s the patch-site
+    /// handler sends to their island routines.
     pub fn trap_sites(&self) -> Vec<u32> {
         self.patches
             .iter()
@@ -864,6 +877,15 @@ mod tests {
             ..tls_patch()
         };
         check(plan_with(vec![trap]), "int3");
+        let no_routine = Patch {
+            replace: [&[INT3][..], &tls_patch().expect[1..]].concat(),
+            kind: PatchKind::Trap,
+            ..tls_patch()
+        };
+        check(
+            plan_with(vec![no_routine]),
+            "a trap's instruction has no routine",
+        );
         let short_trap = Patch {
             replace: vec![INT3],
             kind: PatchKind::Trap,
@@ -1029,5 +1051,25 @@ mod tests {
         assert_eq!(plan.island_size(), PAGE_SIZE);
         assert_eq!(plan_with(vec![tls_patch()]).island_size(), 0);
         assert_eq!(plan.tls_sites(), [0x1000]);
+    }
+
+    #[test]
+    fn a_trap_takes_its_routine_into_the_island() {
+        // `clzero`: its routine and the jump back.
+        let clzero = [0x0f, 0x01, 0xfc];
+        let trap = Patch {
+            rva: 0x2000,
+            expect: clzero.to_vec(),
+            replace: vec![INT3, 0x01, 0xfc],
+            kind: PatchKind::Trap,
+            sweep_only: false,
+        };
+        let routine = crate::routine::routine_for(&clzero).unwrap();
+        assert_eq!(trap.island_code(), Some(routine.clone()));
+        let size = (routine.len() + crate::encode::JMP_REL32_SIZE).next_multiple_of(ISLAND_ALIGN);
+        let plan = plan_with(vec![tls_patch(), trap]);
+        assert_eq!(plan.island_layout(), (vec![None, Some(0)], size));
+        assert_eq!(plan.trap_sites(), [0x2000]);
+        assert_eq!(tls_patch().island_code(), None);
     }
 }

@@ -63,7 +63,8 @@
 //! run naming the site rather than let dispatch walk on.
 
 use crate::encode::{nops, Emitter, Gpr, Xmm, PAUSE};
-use iced_x86::{Code, Instruction, OpKind, Register};
+use crate::walk::{BITNESS, DECODER_OPTIONS};
+use iced_x86::{Code, Decoder, Instruction, OpKind, Register};
 
 /// Bits in a quadword: the most a field can span.
 const QWORD_BITS: u32 = 64;
@@ -189,6 +190,20 @@ pub fn replacement(instr: &Instruction) -> Result<Replacement, Refuse> {
             Ok(Replacement::InPlace(bytes))
         }
         _ => Err(Refuse::Unsupported),
+    }
+}
+
+/// The routine for the one instruction `bytes` hold, decoded as the walk
+/// decodes: what a trap site's handler runs in the island. Refused unless
+/// `bytes` are exactly one instruction whose replacement is a routine.
+pub fn routine_for(bytes: &[u8]) -> Result<Vec<u8>, Refuse> {
+    let instr = Decoder::new(BITNESS, bytes, DECODER_OPTIONS).decode();
+    if instr.is_invalid() || instr.len() != bytes.len() {
+        return Err(Refuse::Unsupported);
+    }
+    match replacement(&instr)? {
+        Replacement::Routine(routine) => Ok(routine),
+        Replacement::InPlace(_) => Err(Refuse::Unsupported),
     }
 }
 
@@ -511,5 +526,23 @@ mod tests {
             insertq(dst, [0xabcd, 0], 8, 4)
         );
         assert_eq!(clzero_line(0x1234_5678), 0x1234_5640..0x1234_5680);
+    }
+
+    #[test]
+    fn routine_for_is_the_replacement_routine_of_exactly_one_instruction() {
+        for bytes in [&INSERTQ[..], &EXTRQ, &DS_CLZERO] {
+            let Ok(Replacement::Routine(want)) = replacement(&decode(bytes)) else {
+                panic!("{bytes:02x?} has a routine");
+            };
+            assert_eq!(routine_for(bytes), Ok(want));
+        }
+        // In place, none written, a refused prefix, and trailing bytes.
+        assert_eq!(routine_for(&MWAITX), Err(Refuse::Unsupported));
+        assert_eq!(routine_for(&RDPID), Err(Refuse::Unsupported));
+        assert_eq!(routine_for(&GS_CLZERO), Err(Refuse::Unsupported));
+        assert_eq!(
+            routine_for(&[&DS_CLZERO[..], &[0x90]].concat()),
+            Err(Refuse::Unsupported)
+        );
     }
 }
