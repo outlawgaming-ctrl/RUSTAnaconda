@@ -103,8 +103,20 @@ pub struct Run {
 
 /// Loads `file` with `table`, its stubs under `policy`.
 pub fn load_file(file: &[u8], table: &HostTable, placement: Placement, policy: Policy) -> Run {
-    let exe = Executable::parse(file).unwrap();
     let (stubs, lines) = collecting_log(policy);
+    load_with_log(file, table, placement, stubs, lines)
+}
+
+/// Loads `file` with `table`, its stubs logging to `stubs`; `lines` is what
+/// that log's sink collects, if anything.
+pub fn load_with_log(
+    file: &[u8],
+    table: &HostTable,
+    placement: Placement,
+    stubs: Arc<StubLog>,
+    lines: Arc<Mutex<Vec<String>>>,
+) -> Run {
+    let exe = Executable::parse(file).unwrap();
     let hatches = Arc::new(HatchTally::new());
     let loaded = load(
         &exe,

@@ -8,11 +8,14 @@ use anaconda_loader::testpe::TestPe;
 use anaconda_measure::Hatch;
 use anaconda_native::entry::enter;
 use anaconda_native::table::E_NOTIMPL;
-use anaconda_native::{Failure, HostTable, Outcome, Placement, Stop};
-use anaconda_stub::{Policy, Unimplemented};
-use common::{image, load_file, Asm, ADD_EAX_1, ADD_RSP_28, FLAG_SET, RET, SUB_RSP_28};
+use anaconda_native::{Failure, HostTable, Outcome, Placement, Stop, StopReason};
+use anaconda_stub::{Policy, StubLog, Unimplemented};
+use common::{
+    image, load_file, load_with_log, Asm, ADD_EAX_1, ADD_RSP_28, FLAG_SET, RET, SUB_RSP_28,
+};
 use std::arch::global_asm;
 use std::ffi::c_void;
+use std::sync::Arc;
 
 /// The stubbed or host-bound import every program calls.
 const XMEM_ALLOC: &str = "xmem.dll!XMemAlloc";
@@ -143,6 +146,32 @@ fn b_log_returns_a_declared_failure() {
     );
     assert_eq!(run(&r), Outcome::Exited(0x8000_4001));
     assert_eq!(r.hatches.get(Hatch::StubReturned), 1);
+}
+
+#[test]
+fn b_a_panic_in_a_stub_stops_the_run_as_a_host_panic() {
+    const BOOM: &str = "sink boom";
+    let (code, _) = call_five(false);
+    // The stub log calls its sink on the stub's first call, inside stub_hit.
+    let stubs = Arc::new(StubLog::with_sink(
+        Policy::Log,
+        Box::new(|_: &str| panic!("{BOOM}")),
+    ));
+    let r = load_with_log(
+        &image(&code, TestPe::TEXT_RVA),
+        &HostTable::new(),
+        Placement::Preferred,
+        stubs,
+        Arc::default(),
+    );
+    match run(&r) {
+        Outcome::Stopped(StopReason::HostPanic(message)) => {
+            assert!(message.contains(BOOM), "{message}");
+        }
+        other => panic!("expected a host panic, got {other:?}"),
+    }
+    assert_eq!(r.flag(), 0, "title code ran on past a panicking stub");
+    assert_eq!(r.hatches.get(Hatch::StubReturned), 0);
 }
 
 #[test]
