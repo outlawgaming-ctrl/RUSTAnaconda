@@ -177,6 +177,12 @@ impl Link {
         answer
     }
 
+    /// The presenter handed over failed and frames went back to the CPU
+    /// one: counted as [`Hatch::PresentFallback`].
+    pub(crate) fn fell_back(&self) {
+        self.hatches.add(Hatch::PresentFallback);
+    }
+
     /// Replaces the picture with these lines of text (green on dark, the
     /// newest at the bottom) for good: later frames are ignored. Esc closes
     /// the window, and so do B or Back when the controller is next read
@@ -416,6 +422,13 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[test]
+    fn a_presenter_failing_after_the_hand_over_is_counted() {
+        let (hatches, link) = link();
+        link.fell_back();
+        assert_eq!(hatches.get(Hatch::PresentFallback), 1);
     }
 
     #[test]

@@ -123,6 +123,8 @@ struct App {
     /// Made when first drawn with: the CPU one unless a GPU one was handed
     /// over.
     presenter: Option<Box<dyn Presenter>>,
+    /// The presenter is the one handed over, not the CPU one.
+    on_gpu: bool,
     /// Kept so a resize can redraw it.
     last: Option<Image>,
     /// Text shown instead of frames, for good.
@@ -143,6 +145,7 @@ impl App {
             link,
             window: None,
             presenter: None,
+            on_gpu: false,
             last: None,
             text: None,
             pace,
@@ -189,11 +192,20 @@ impl App {
         };
         let p = self
             .presenter
-            .get_or_insert_with(|| Box::new(SoftPresenter::new(w)));
+            .get_or_insert_with(|| Box::new(SoftPresenter::new(w.clone())));
         match p.present(&picture, ww, wh) {
             Ok(shown) => shown,
             Err(e) => {
                 eprintln!("window: present: {e}");
+                if self.on_gpu {
+                    // A GPU presenter that fails for good (it rebuilds on
+                    // its own after a device loss) hands the window back to
+                    // the CPU, counted, rather than dropping every frame.
+                    eprintln!("window: frames go to the CPU from now on");
+                    self.on_gpu = false;
+                    self.presenter = Some(Box::new(SoftPresenter::new(w)));
+                    self.link.fell_back();
+                }
                 false
             }
         }
@@ -213,6 +225,7 @@ impl App {
         // The CPU surface lets go of the window first.
         self.presenter = None;
         let made = make(w).map(|p| self.presenter = Some(p));
+        self.on_gpu = made.is_ok();
         self.note_monitor();
         if let Err(e) = &made {
             eprintln!("window: frames stay on the CPU: {e}");

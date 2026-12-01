@@ -9,7 +9,9 @@
 //!   through a [`Presenter`]: the CPU one ([`SoftPresenter`]: bilinear,
 //!   letterboxed) until a GPU presenter is handed over with
 //!   [`Link::attach`]. The D3D12 presenter (port plan C8) implements the
-//!   trait; a failed hand-over is a counted hatch and frames stay on the CPU.
+//!   trait; a failed hand-over is a counted hatch and frames stay on the CPU,
+//!   and a GPU presenter that fails later hands frames back to the CPU,
+//!   counted the same way.
 //! - [`Vblank`] is a thread that signals the title's [`FrameEvent`] once a
 //!   frame, from the monitor's vertical blank ([`Vsync`], waited on by a
 //!   thread of its own that follows the window between monitors) or a
