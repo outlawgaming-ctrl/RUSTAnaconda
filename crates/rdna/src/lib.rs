@@ -1,7 +1,7 @@
 //! `anaconda-rdna`: an exact RDNA2 (gfx1030) instruction decoder and
 //! disassembler, step 1 of the shader translator (design.md §5 step 5).
 //!
-//! [`decode`] turns the words at a dword offset into an [`Instruction`] with
+//! [`decode()`] turns the words at a dword offset into an [`Instruction`] with
 //! exact operands: SGPR, VGPR and TTMP ranges, the special registers (VCC,
 //! EXEC, M0, null, ...), inline constants and literals, and every modifier of
 //! its encoding. Its `Display` follows llvm-mc's syntax closely enough to
@@ -18,8 +18,10 @@
 //! error with the offset and word, never skipped.
 //!
 //! Lane masks (VCC, EXEC, compare results, carries) are one SGPR in wave32
-//! and a pair in wave64; [`decode`] assumes wave32, as llvm-mc does for
+//! and a pair in wave64; [`decode()`] assumes wave32, as llvm-mc does for
 //! gfx1030, and [`decode_wave`] takes the wave size.
+
+#![deny(missing_docs)]
 
 mod decode;
 mod display;
