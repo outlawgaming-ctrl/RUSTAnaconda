@@ -259,8 +259,14 @@ pub fn masked_switch() -> Asm {
 /// [`FLOW_END`], and whose table at [`flow_table`] has `targets` as
 /// offsets from the table (clang's form).
 pub fn flow_file(code: &Asm, targets: &[u32]) -> Vec<u8> {
+    flow_file_of(&[text(FLOW_END)], code, targets)
+}
+
+/// [`flow_file`] with functions one after another from .text + 0, each
+/// ending at the next of `ends`.
+pub fn flow_file_of(ends: &[u32], code: &Asm, targets: &[u32]) -> Vec<u8> {
     let mut f = TestPe::new()
-        .with_one_function(text(FLOW_END))
+        .with_functions(ends)
         .with_code(code.bytes())
         .build();
     let table = flow_table();

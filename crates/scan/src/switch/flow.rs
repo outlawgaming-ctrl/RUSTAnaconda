@@ -39,7 +39,7 @@
 
 use super::{
     byte_table_max, image_rva, is_immediate, writes, JumpTable, BYTE_ENTRY_SIZE, ENTRY_SCALE,
-    ENTRY_SIZE, MAX_ENTRIES,
+    MAX_ENTRIES,
 };
 use crate::code::CodeMap;
 use crate::walk::{BITNESS, DECODER_OPTIONS};
@@ -648,15 +648,12 @@ impl Flow<'_, '_, '_> {
             Mnemonic::And if is_immediate(instr.op1_kind()) => {
                 let imm = instr.immediate(1);
                 let old = state.values[dst];
+                // The immediate is sign extended to the destination: a
+                // negative 64-bit mask bounds by its own large value.
                 let mask = match dst_bits {
                     32 => imm & U32_MAX,
-                    64 if imm <= i64::MAX as u64 => imm,
-                    // A negative 64-bit mask may keep any value.
-                    64 => {
-                        return old
-                            .max_within(u64::MAX)
-                            .map(|m| Effect::Set(dst, Value::Max(m)))
-                    }
+                    64 => imm,
+                    // Bits above an 8 or 16-bit destination stay as they were.
                     _ => return None,
                 };
                 let max = old
@@ -675,9 +672,11 @@ impl Flow<'_, '_, '_> {
                 };
                 Some(Effect::Set(dst, Value::Target(target)))
             }
+            // A negative immediate comes sign extended past the compare's
+            // width: a larger bound than the compare's, which still holds.
             Mnemonic::Cmp if is_immediate(instr.op1_kind()) => Some(Effect::Flags(Compare {
                 reg: dst,
-                imm: instr.immediate(1) & width_max(dst_bits),
+                imm: instr.immediate(1),
                 bits: dst_bits,
             })),
             _ => None,
@@ -702,7 +701,9 @@ impl Flow<'_, '_, '_> {
         Some((anchor, entries))
     }
 
-    /// `instr` loads a dword table entry into `dst`.
+    /// `instr` loads a dword table entry into `dst`. Its callers pass
+    /// only loads that read a dword (`mov r32` and `movsxd r64`), so the
+    /// scale is what says the entries are dwords.
     fn table_read(
         &self,
         state: &State,
@@ -711,9 +712,7 @@ impl Flow<'_, '_, '_> {
         zero_extended: bool,
     ) -> Option<Effect> {
         let (anchor, entries) = self.table_operand(state, instr)?;
-        if instr.memory_size().size() as u32 != ENTRY_SIZE
-            || instr.memory_index_scale() != ENTRY_SCALE
-        {
+        if instr.memory_index_scale() != ENTRY_SCALE {
             return None;
         }
         let table = JumpTable {
@@ -765,6 +764,294 @@ fn branch_bounds(instr: &Instruction, c: Compare, taken: &mut State, fall: &mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use anaconda_loader::testpe::{self, TestPe};
+
+    /// Registers by x64 number.
+    const RAX: usize = 0;
+    const RCX: usize = 1;
+    const RDX: usize = 2;
+    /// Bytes of the analysed range in [`with_flow`]'s function.
+    const RANGE: u32 = 0x10;
+    /// A table address in .rdata, and its file offset.
+    const TABLE: u64 =
+        TestPe::IMAGE_BASE + TestPe::RDATA_RVA as u64 + testpe::UNWIND_SCRATCH as u64;
+
+    fn table_file() -> usize {
+        testpe::rdata_file(testpe::UNWIND_SCRATCH)
+    }
+
+    /// Runs `f` on a [`Flow`] over `file`'s .text, for a function of
+    /// [`RANGE`] bytes from its start.
+    fn with_flow<R>(file: &[u8], f: impl FnOnce(&mut Flow) -> R) -> R {
+        let exe = Executable::parse(file).unwrap();
+        let code = CodeMap::new(&exe, u64::MAX).unwrap();
+        let tables = HashMap::new();
+        let mut flow = Flow {
+            exe: &exe,
+            code: &code,
+            tables: &tables,
+            begin: TestPe::TEXT_RVA,
+            end: TestPe::TEXT_RVA + RANGE,
+            info: InstructionInfoFactory::new(),
+            decoded: HashMap::new(),
+            visits_left: usize::MAX,
+        };
+        f(&mut flow)
+    }
+
+    /// The state after `code`, at the start of `file`'s .text, run
+    /// straight through from `start`.
+    fn run_in(file: &[u8], code: &[u8], start: State) -> State {
+        with_flow(file, |flow| {
+            let mut state = start;
+            let mut rva = TestPe::TEXT_RVA;
+            while rva < TestPe::TEXT_RVA + code.len() as u32 {
+                let instr = flow.decode(rva).expect("test code decodes");
+                flow.transfer(&mut state, &instr);
+                rva += instr.len() as u32;
+            }
+            state
+        })
+    }
+
+    /// [`run_in`] a plain test file holding `code`.
+    fn run(code: &[u8], start: State) -> State {
+        run_in(&TestPe::new().with_code(code).build(), code, start)
+    }
+
+    /// Nothing known but `values`.
+    fn knowing(values: &[(usize, Value)]) -> State {
+        let mut s = State::unknown();
+        for &(r, v) in values {
+            s.values[r] = v;
+        }
+        s
+    }
+
+    /// A table anchor in rcx and an index of at most 2 in rax.
+    fn table_ready() -> State {
+        knowing(&[(RCX, Value::Addr(TABLE)), (RAX, Value::Max(2))])
+    }
+
+    fn compare(reg: usize) -> Compare {
+        Compare {
+            reg,
+            imm: 3,
+            bits: u64::BITS,
+        }
+    }
+
+    #[test]
+    fn a_join_drops_flags_that_differ() {
+        let mut a = State::unknown();
+        a.flags = Some(compare(RAX));
+        let mut b = a.clone();
+        assert!(!a.meet(&b));
+        b.flags = Some(compare(RCX));
+        assert!(a.meet(&b));
+        assert_eq!(a.flags, None);
+    }
+
+    #[test]
+    fn writing_the_compared_register_drops_the_flags() {
+        let mut s = State::unknown();
+        s.flags = Some(compare(RAX));
+        s.set(RCX, Value::Unknown);
+        assert_eq!(s.flags, Some(compare(RAX)));
+        s.set(RAX, Value::Unknown);
+        assert_eq!(s.flags, None);
+    }
+
+    /// `cmp eax, 2`
+    const CMP_EAX_2: [u8; 3] = [0x83, 0xf8, 0x02];
+
+    #[test]
+    fn an_instruction_that_sets_flags_drops_the_compare() {
+        // cmp eax, 2; mov ecx, edx: the flags are still the cmp's.
+        let s = run(&[&CMP_EAX_2[..], &[0x89, 0xd1]].concat(), State::unknown());
+        assert!(s.flags.is_some());
+        // cmp eax, 2; add ecx, 1
+        let s = run(
+            &[&CMP_EAX_2[..], &[0x83, 0xc1, 0x01]].concat(),
+            State::unknown(),
+        );
+        assert_eq!(s.flags, None);
+    }
+
+    #[test]
+    fn sign_extension_keeps_only_a_non_negative_value() {
+        const CDQE: &[u8] = &[0x48, 0x98];
+        const MOVSXD_RAX_ECX: &[u8] = &[0x48, 0x63, 0xc1];
+        let small = Value::Max(5);
+        let any32 = Value::Max(U32_MAX);
+        assert_eq!(run(CDQE, knowing(&[(RAX, small)])).values[RAX], small);
+        assert_eq!(
+            run(CDQE, knowing(&[(RAX, any32)])).values[RAX],
+            Value::Unknown
+        );
+        let s = run(MOVSXD_RAX_ECX, knowing(&[(RCX, small)]));
+        assert_eq!(s.values[RAX], small);
+        let s = run(MOVSXD_RAX_ECX, knowing(&[(RCX, any32)]));
+        assert_eq!(s.values[RAX], Value::Unknown);
+    }
+
+    #[test]
+    fn only_a_64_bit_movsxd_sign_extends_an_entry() {
+        // movsxd rax, dword [rcx+rax*4]
+        let s = run(&[0x48, 0x63, 0x04, 0x81], table_ready());
+        assert!(matches!(s.values[RAX], Value::Entry(l) if !l.zero_extended));
+        // movsxd eax, dword [rcx+rax*4]: a 32-bit write zero extends.
+        let s = run(&[0x63, 0x04, 0x81], table_ready());
+        assert_eq!(s.values[RAX], Value::Max(U32_MAX));
+    }
+
+    #[test]
+    fn a_table_read_needs_dword_entries_and_no_segment() {
+        // movsxd rax, dword [rcx+rax*8]
+        let s = run(&[0x48, 0x63, 0x04, 0xc1], table_ready());
+        assert_eq!(s.values[RAX], Value::Unknown);
+        // movsxd rax, dword gs:[rcx+rax*4]
+        let s = run(&[0x65, 0x48, 0x63, 0x04, 0x81], table_ready());
+        assert_eq!(s.values[RAX], Value::Unknown);
+    }
+
+    #[test]
+    fn a_byte_table_needs_a_byte_scale() {
+        let file_with = |code: &[u8]| {
+            let mut f = TestPe::new().with_code(code).build();
+            f[table_file()..table_file() + 3].copy_from_slice(&[1, 0, 1]);
+            f
+        };
+        // movzx eax, byte [rcx+rax]: the largest of three bytes.
+        let code = [0x0f, 0xb6, 0x04, 0x01];
+        let s = run_in(&file_with(&code), &code, table_ready());
+        assert_eq!(s.values[RAX], Value::Max(1));
+        // movzx eax, byte [rcx+rax*4]: not a byte table, only a byte.
+        let code = [0x0f, 0xb6, 0x04, 0x81];
+        let s = run_in(&file_with(&code), &code, table_ready());
+        assert_eq!(s.values[RAX], Value::Max(U8_MAX));
+    }
+
+    #[test]
+    fn movzx_is_bounded_by_its_source_width() {
+        // movzx eax, word [rcx]; movzx eax, byte [rcx]
+        let s = run(&[0x0f, 0xb7, 0x01], State::unknown());
+        assert_eq!(s.values[RAX], Value::Max(U16_MAX));
+        let s = run(&[0x0f, 0xb6, 0x01], State::unknown());
+        assert_eq!(s.values[RAX], Value::Max(U8_MAX));
+    }
+
+    #[test]
+    fn movzx_of_a_register_copies_only_a_value_that_fits() {
+        // movzx eax, cl
+        const MOVZX_EAX_CL: &[u8] = &[0x0f, 0xb6, 0xc1];
+        let s = run(MOVZX_EAX_CL, knowing(&[(RCX, Value::Max(7))]));
+        assert_eq!(s.values[RAX], Value::Max(7));
+        assert_eq!(s.class[RAX], s.class[RCX]);
+        let s = run(MOVZX_EAX_CL, knowing(&[(RCX, Value::Addr(TABLE))]));
+        assert_eq!(s.values[RAX], Value::Max(U8_MAX));
+        assert_ne!(s.class[RAX], s.class[RCX]);
+    }
+
+    #[test]
+    fn an_and_mask_bounds_by_the_destination_width() {
+        // and rax, 0xf; and rax, -16
+        let s = run(&[0x48, 0x83, 0xe0, 0x0f], State::unknown());
+        assert_eq!(s.values[RAX], Value::Max(0xf));
+        let s = run(
+            &[0x48, 0x83, 0xe0, 0xf0],
+            knowing(&[(RAX, Value::Max(0x20))]),
+        );
+        assert_eq!(s.values[RAX], Value::Max(0x20));
+        // and al, 3; and ax, 3: the bits above stay as they were.
+        let s = run(&[0x24, 0x03], State::unknown());
+        assert_eq!(s.values[RAX], Value::Unknown);
+        let s = run(&[0x66, 0x83, 0xe0, 0x03], State::unknown());
+        assert_eq!(s.values[RAX], Value::Unknown);
+    }
+
+    #[test]
+    fn an_entry_plus_another_address_is_no_target() {
+        let load = Load {
+            table: JumpTable {
+                va: TABLE,
+                entries: 3,
+                anchor: TABLE,
+            },
+            zero_extended: false,
+        };
+        // add rax, rcx
+        const ADD_RAX_RCX: &[u8] = &[0x48, 0x01, 0xc8];
+        let entry = (RAX, Value::Entry(load));
+        let s = run(ADD_RAX_RCX, knowing(&[entry, (RCX, Value::Addr(TABLE))]));
+        assert_eq!(s.values[RAX], Value::Target(load));
+        let s = run(
+            ADD_RAX_RCX,
+            knowing(&[entry, (RCX, Value::Addr(TABLE + 4))]),
+        );
+        assert_eq!(s.values[RAX], Value::Unknown);
+    }
+
+    #[test]
+    fn jae_and_jb_bound_one_below_the_immediate() {
+        // jae, jb after `cmp rdx, 3`; and after `cmp rdx, 0`.
+        for (jcc, on_taken) in [(0x73, false), (0x72, true)] {
+            let instr = Decoder::new(BITNESS, &[jcc, 0], DECODER_OPTIONS).decode();
+            let (mut taken, mut fall) = (State::unknown(), State::unknown());
+            branch_bounds(&instr, compare(RDX), &mut taken, &mut fall);
+            let bounded = if on_taken { &taken } else { &fall };
+            assert_eq!(bounded.values[RDX], Value::Max(2));
+            let (mut taken, mut fall) = (State::unknown(), State::unknown());
+            let zero = Compare {
+                imm: 0,
+                ..compare(RDX)
+            };
+            branch_bounds(&instr, zero, &mut taken, &mut fall);
+            assert_eq!([taken.values[RDX], fall.values[RDX]], [Value::Unknown; 2]);
+        }
+    }
+
+    #[test]
+    fn a_table_has_at_most_the_most_entries() {
+        // movsxd rax, dword [rcx+rax*4]
+        let code = [0x48, 0x63, 0x04, 0x81];
+        with_flow(&TestPe::new().with_code(&code).build(), |flow| {
+            let instr = flow.decode(TestPe::TEXT_RVA).unwrap();
+            let most = u64::from(MAX_ENTRIES);
+            let s = knowing(&[(RCX, Value::Addr(TABLE)), (RAX, Value::Max(most - 1))]);
+            assert_eq!(flow.table_operand(&s, &instr), Some((TABLE, MAX_ENTRIES)));
+            let s = knowing(&[(RCX, Value::Addr(TABLE)), (RAX, Value::Max(most))]);
+            assert_eq!(flow.table_operand(&s, &instr), None);
+        });
+    }
+
+    #[test]
+    fn a_branch_out_of_the_function_has_no_successor() {
+        // jmp rel32 to the function's end, then to its last byte.
+        let to = |target: u32| {
+            let mut code = vec![0xe9];
+            code.extend_from_slice(&(target as i32 - 5).to_le_bytes());
+            code
+        };
+        for (target, inside) in [(RANGE, false), (RANGE - 1, true)] {
+            let code = to(target);
+            with_flow(&TestPe::new().with_code(&code).build(), |flow| {
+                let (next, _) = flow.successors(TestPe::TEXT_RVA, &State::unknown());
+                assert_eq!(next.len(), usize::from(inside));
+            });
+        }
+    }
+
+    #[test]
+    fn an_interrupt_is_assumed_to_return() {
+        // int3
+        with_flow(&TestPe::new().with_code(&[0xcc, 0x90]).build(), |flow| {
+            let (next, _) = flow.successors(TestPe::TEXT_RVA, &State::unknown());
+            let to: Vec<u32> = next.iter().map(|&(t, _)| t).collect();
+            assert_eq!(to, [TestPe::TEXT_RVA + 1]);
+        });
+    }
 
     #[test]
     fn a_join_keeps_the_looser_bound_and_drops_what_differs() {

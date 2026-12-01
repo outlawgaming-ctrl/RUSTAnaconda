@@ -1346,6 +1346,28 @@ fn a_table_running_off_its_section_is_refused_whole() {
 }
 
 #[test]
+fn a_table_refused_in_every_round_is_counted_once() {
+    // Function 0 holds a table running off .rdata, refused; function 1 a
+    // switch the analysis resolves, so a second round analyses function 0
+    // again.
+    let second = text(0x40);
+    let anchor = testpe::rdata_rva(testpe::RDATA_SIZE - 8);
+    let switch = |code: Asm, table: u32| {
+        code.raw(MOV_EAX_ECX)
+            .raw(AND_EAX_IMM8)
+            .raw(&[3])
+            .rel32(LEA_RCX_RIP, table)
+            .raw(MOVSXD_RAX_RCX_TABLE)
+            .raw(ADD_RAX_RCX)
+            .raw(JMP_RAX)
+    };
+    let code = switch(switch(Asm::new(), anchor).pad_to(second), flow_table());
+    let (code, cases) = flow_cases(code, 4);
+    let f = flow_file_of(&[second, text(FLOW_END)], &code, &cases);
+    assert_eq!(flow_outcome(&f), (Origin::Descent, 1, 1));
+}
+
+#[test]
 fn a_function_past_the_visit_cap_is_left_unresolved() {
     let (code, cases) = flow_cases(masked_switch(), 4);
     let exe_file = flow_file(&code, &cases);
