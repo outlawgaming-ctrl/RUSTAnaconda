@@ -97,7 +97,10 @@ version = "0.0.0"
 dependencies = [
  "anaconda-loader",
  "anaconda-measure",
+ "anaconda-scan",
  "anaconda-stub",
+ "anaconda-switch",
+ "iced-x86",
  "libc",
  "windows-sys 0.59.0",
 ]
@@ -129,7 +132,11 @@ version = "0.0.0"
 dependencies = [
  "anaconda-harness",
  "anaconda-loader",
+ "anaconda-switch",
  "iced-x86",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

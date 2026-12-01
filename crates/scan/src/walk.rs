@@ -199,6 +199,7 @@ impl Walker<'_, '_> {
         let mut track = SelfTracker::default();
         let mut switch = SwitchTracker::entered(bound);
         let mut off = start;
+        code.sections[section].targets.set(start);
         if off < data.len() {
             decoder
                 .set_position(off)
@@ -328,6 +329,8 @@ impl Walker<'_, '_> {
                 code,
                 len,
                 origin,
+                // Known once the walk is done (crate::scan fills it in).
+                target_free: 0,
             });
         }
         if let Some(kind) = SpecialKind::of(instr, int3_padding) {
@@ -369,19 +372,21 @@ impl Walker<'_, '_> {
     /// Queues the code at `va` for descent unless it is decoded. `None`
     /// when `va` is outside every executable section; else whether it was
     /// queued.
-    fn queue(&mut self, code: &CodeMap, va: u64) -> Option<bool> {
+    fn queue(&mut self, code: &mut CodeMap, va: u64) -> Option<bool> {
         self.queue_bounded(code, va, None)
     }
 
     /// [`Self::queue`], with what the branch says about a switch index.
     fn queue_bounded(
         &mut self,
-        code: &CodeMap,
+        code: &mut CodeMap,
         va: u64,
         bound: Option<IndexBound>,
     ) -> Option<bool> {
         let rva = self.code_rva(code, va)?;
         let (section, off) = code.locate(rva)?;
+        // Marked even when decoded already: a patch must not cover it.
+        code.sections[section].targets.set(off);
         if code.sections[section].starts.get(off) {
             return Some(false);
         }
@@ -398,7 +403,13 @@ impl Walker<'_, '_> {
     }
 
     /// Queues a direct branch target for descent, unless it is decoded.
-    fn push_target(&mut self, code: &CodeMap, va: u64, origin: Origin, bound: Option<IndexBound>) {
+    fn push_target(
+        &mut self,
+        code: &mut CodeMap,
+        va: u64,
+        origin: Origin,
+        bound: Option<IndexBound>,
+    ) {
         if self.queue_bounded(code, va, bound).is_none() {
             *self.stats.targets_outside_code.get_mut(origin) += 1;
         }
@@ -407,7 +418,7 @@ impl Walker<'_, '_> {
     /// Queues every entry of `table` for descent, or none of them if any
     /// cannot be read or lies outside every executable section: a table
     /// that does not check out was not one.
-    fn walk_table(&mut self, code: &CodeMap, table: JumpTable, origin: Origin) {
+    fn walk_table(&mut self, code: &mut CodeMap, table: JumpTable, origin: Origin) {
         let targets = match table.targets(self.exe) {
             Ok(targets) if targets.iter().all(|&va| self.code_rva(code, va).is_some()) => targets,
             _ => {

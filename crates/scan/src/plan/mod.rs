@@ -1,0 +1,756 @@
+//! The per-title patch plan (§5 step 1, PR 4 of the step 1 design): the
+//! only ahead-of-time output. [`build`] makes it from a [`crate::Scan`];
+//! `anaconda-native` applies it to the mapped image before page protection
+//! is set, checking each patch's `expect` bytes first.
+//!
+//! It covers:
+//! - **the TLS rewrite**: every `gs:[0x58]` (`ThreadLocalStoragePointer`)
+//!   site in absolute form gets its displacement rewritten to the TEB's
+//!   inline `TlsSlots[i]` (`0x1480 + 8 * i`, `i < 64`), the same length.
+//!   The plan holds the site and the [`TlsSlotRule`]; the host's slot index
+//!   `i` comes from `TlsAlloc` at start, so apply computes the bytes.
+//! - **instructions the host CPU lacks**: an exact replacement
+//!   ([`crate::routine`]) in place, or a routine in the patch island behind
+//!   a `jmp rel32`, or, where 5 bytes cannot be had safely, an `int3` for
+//!   the patch-site vectored handler (PR 5 of the step 1 design).
+//!
+//! The planner refuses a site found only by the linear sweep (it may be
+//! data decoded as code) unless a DVRT fix-up lies inside it, a site whose
+//! patch would touch a prolog (`SizeOfProlog`) or a version 2 epilog, and
+//! a site whose bytes hold a base relocation. Every refusal is listed with
+//! its reason, and a plan with any refusal is a loud error
+//! ([`PlanError::Refused`]): each refused site is one the run would get
+//! wrong, never one to drop silently (coding rule 21).
+//!
+//! The plan describes the player's own executable. It is stored as JSON in
+//! `$ANACONDA_WORK/<sha256>/` and never committed (DATA-RULES.md).
+
+mod build;
+mod summary;
+
+pub use build::{build, exe_sha256};
+pub use summary::render;
+
+use crate::isa::HostIsa;
+use crate::teb::offset::{TLS_SLOTS, TLS_SLOTS_SIZE};
+use iced_x86::CpuidFeature;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// The plan file's format version; a plan of another version is refused.
+pub const FORMAT: u32 = 1;
+/// The plan's file name in `$ANACONDA_WORK/<sha256>/`.
+pub const FILE_NAME: &str = "patch-plan.json";
+/// Island routines start on this boundary.
+pub const ISLAND_ALIGN: usize = 16;
+/// Bytes of a TEB slot.
+const SLOT_SIZE: u32 = 8;
+/// Displacement sizes a TLS site may have: disp32, or a moffs64 below
+/// 4 GiB.
+const DISP_SIZES: [u8; 2] = [4, 8];
+/// `int3`: the first byte of a trap patch.
+pub const INT3: u8 = 0xcc;
+
+/// Where the TLS rewrite points `gs:[0x58]` sites: the TEB's inline
+/// `TlsSlots` array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TlsSlotRule {
+    /// TEB offset of slot 0.
+    pub first_slot: u32,
+    /// Bytes per slot.
+    pub slot_size: u32,
+    /// Slots inline in the TEB; a `TlsAlloc` index at or past this lives
+    /// in `TlsExpansionSlots`, which no displacement can name.
+    pub slots: u32,
+}
+
+impl TlsSlotRule {
+    /// The x64 TEB's inline slots: `0x1480 + 8 * i` for `i < 64`.
+    pub const TEB_INLINE: TlsSlotRule = TlsSlotRule {
+        first_slot: TLS_SLOTS,
+        slot_size: SLOT_SIZE,
+        slots: TLS_SLOTS_SIZE / SLOT_SIZE,
+    };
+
+    /// The slot `index`, if the rule has it.
+    pub fn slot(&self, index: u32) -> Result<TlsSlot, SlotOutOfRange> {
+        if index < self.slots {
+            Ok(TlsSlot(index))
+        } else {
+            Err(SlotOutOfRange {
+                index,
+                slots: self.slots,
+            })
+        }
+    }
+
+    /// The TEB offset of `slot`. The rule's own numbers are small, so this
+    /// cannot overflow for a slot it made.
+    pub fn offset(&self, slot: TlsSlot) -> u32 {
+        self.first_slot + self.slot_size * slot.0
+    }
+}
+
+/// A TLS slot index a [`TlsSlotRule`] accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TlsSlot(u32);
+
+impl TlsSlot {
+    /// The `TlsAlloc` index.
+    pub fn index(self) -> u32 {
+        self.0
+    }
+}
+
+/// A TLS slot index past the TEB's inline slots: the run refuses loudly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotOutOfRange {
+    /// The index asked for.
+    pub index: u32,
+    /// Slots the rule has.
+    pub slots: u32,
+}
+
+impl fmt::Display for SlotOutOfRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "TLS slot {} is not one of the TEB's {} inline slots; the TLS rewrite cannot name it",
+            self.index, self.slots
+        )
+    }
+}
+
+impl std::error::Error for SlotOutOfRange {}
+
+/// What a patch writes, and how apply finishes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PatchKind {
+    /// `replace` is written over `expect` as it is (same length).
+    InPlace,
+    /// `replace` is `expect`; apply sets its `disp_size`-byte displacement
+    /// at `disp_offset` to the TEB offset of the run's TLS slot.
+    TlsSlot {
+        /// Offset of the displacement in the instruction.
+        disp_offset: u8,
+        /// Bytes of the displacement: 4, or 8 for a moffs64.
+        disp_size: u8,
+    },
+    /// `replace` is a routine for the island, then copies of the whole
+    /// instructions after the site that the jump covers (`expect` past
+    /// `site_len`). Apply puts a `jmp rel32` to the routine at the site,
+    /// `int3` over the rest of `expect`, and a jump back to the end of
+    /// `expect` after the routine.
+    Island {
+        /// Bytes of the instruction the routine replaces.
+        site_len: u8,
+    },
+    /// `replace` is `int3` then the rest of `expect`: the patch-site
+    /// vectored handler (PR 5 of the step 1 design) emulates the
+    /// instruction from `expect`. Until it exists, running one stops the
+    /// run with a fault at the site.
+    Trap,
+}
+
+/// One change to the image.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Patch {
+    /// RVA of the first byte.
+    pub rva: u32,
+    /// The bytes the image must hold there before the patch.
+    #[serde(with = "hex_bytes")]
+    pub expect: Vec<u8>,
+    /// What replaces them; see [`PatchKind`].
+    #[serde(with = "hex_bytes")]
+    pub replace: Vec<u8>,
+    /// How apply uses `replace`.
+    pub kind: PatchKind,
+}
+
+impl Patch {
+    /// RVA just past the bytes the patch changes in the image.
+    pub fn end(&self) -> u64 {
+        u64::from(self.rva) + self.expect.len() as u64
+    }
+
+    /// The bytes a [`PatchKind::TlsSlot`] patch writes for `slot` under
+    /// `rule`; `None` for other kinds.
+    pub fn tls_bytes(&self, rule: &TlsSlotRule, slot: TlsSlot) -> Option<Vec<u8>> {
+        let PatchKind::TlsSlot {
+            disp_offset,
+            disp_size,
+        } = self.kind
+        else {
+            return None;
+        };
+        let mut out = self.replace.clone();
+        let at = usize::from(disp_offset);
+        let offset = u64::from(rule.offset(slot)).to_le_bytes();
+        let size = usize::from(disp_size);
+        out.get_mut(at..at + size)?.copy_from_slice(&offset[..size]);
+        Some(out)
+    }
+
+    /// Bytes this patch takes in the island: the routine and its jump
+    /// back, rounded up to [`ISLAND_ALIGN`]. 0 for other kinds.
+    pub fn island_bytes(&self) -> usize {
+        match self.kind {
+            PatchKind::Island { .. } => {
+                (self.replace.len() + crate::encode::JMP_REL32_SIZE).next_multiple_of(ISLAND_ALIGN)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Checks the patch's own shape: lengths, displacement and site size.
+    fn validate(&self) -> Result<(), String> {
+        let len = self.expect.len();
+        let bad = |why: String| Err(format!("patch at {:#x}: {why}", self.rva));
+        if len == 0 {
+            return bad("no expected bytes".into());
+        }
+        match self.kind {
+            PatchKind::InPlace | PatchKind::Trap | PatchKind::TlsSlot { .. }
+                if self.replace.len() != len =>
+            {
+                bad(format!(
+                    "replaces {len} bytes with {}",
+                    self.replace.len()
+                ))
+            }
+            PatchKind::TlsSlot {
+                disp_offset,
+                disp_size,
+            } if !DISP_SIZES.contains(&disp_size)
+                || usize::from(disp_offset) + usize::from(disp_size) > len =>
+            {
+                bad(format!(
+                    "a {disp_size}-byte displacement at {disp_offset} does not fit {len} bytes"
+                ))
+            }
+            PatchKind::Trap if self.replace[0] != INT3 => bad("a trap must start with int3".into()),
+            PatchKind::Island { site_len }
+                if len < crate::encode::JMP_REL32_SIZE
+                    || usize::from(site_len) > len
+                    || site_len == 0
+                    || self.replace.is_empty() =>
+            {
+                bad(format!(
+                    "an island patch needs a routine and at least {} bytes for its jump; it has {len} bytes, the site {site_len}",
+                    crate::encode::JMP_REL32_SIZE
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// What kind of site was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SiteClass {
+    /// A `gs:[0x58]` site the TLS rewrite needs.
+    Tls,
+    /// A TEB access whose field the plan cannot know or keep.
+    Teb,
+    /// An instruction the host CPU lacks.
+    Isa,
+}
+
+/// Why a site was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Reason {
+    /// Found only by the linear sweep, and no DVRT fix-up confirms it: the
+    /// bytes may be data.
+    SweepOnly,
+    /// The patch would touch the prolog of the function starting at
+    /// `function`, which the unwinder reads by offset.
+    InProlog {
+        /// RVA of the function.
+        function: u32,
+    },
+    /// The patch would touch a version 2 epilog of the function starting
+    /// at `function`.
+    InEpilog {
+        /// RVA of the function.
+        function: u32,
+    },
+    /// A base relocation lies inside the bytes: they change with the base.
+    Relocated,
+    /// `insertq`/`extrq` immediates the APM leaves undefined.
+    UndefinedFields {
+        /// The field length (1 to 64).
+        len: u32,
+        /// The bit index.
+        index: u32,
+    },
+    /// The host lacks the instruction and no exact replacement exists.
+    NoExactReplacement,
+    /// A `gs:[0x58]` read through the TEB's own address, or a write-less,
+    /// read-less form (`lea`): no displacement to rewrite.
+    TlsNotRewritable,
+    /// A TEB access at an offset the design does not list, or whose
+    /// offset depends on a register, or through `fs:`.
+    UnknownTebAccess,
+}
+
+impl fmt::Display for Reason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Reason::SweepOnly => write!(f, "found only by the sweep"),
+            Reason::InProlog { function } => write!(f, "in the prolog of {function:#x}"),
+            Reason::InEpilog { function } => write!(f, "in an epilog of {function:#x}"),
+            Reason::Relocated => write!(f, "holds a base relocation"),
+            Reason::UndefinedFields { len, index } => {
+                write!(f, "field of {len} bits at bit {index} is undefined")
+            }
+            Reason::NoExactReplacement => write!(f, "no exact replacement"),
+            Reason::TlsNotRewritable => {
+                write!(f, "TLS pointer use with no displacement to rewrite")
+            }
+            Reason::UnknownTebAccess => write!(f, "TEB access the plan cannot know"),
+        }
+    }
+}
+
+/// A site the plan needed to patch and could not.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refusal {
+    /// RVA of the instruction.
+    pub rva: u32,
+    /// Bytes of the instruction.
+    pub len: u8,
+    /// Its mnemonic, as assemblers write it.
+    pub mnemonic: String,
+    /// What the site is.
+    pub class: SiteClass,
+    /// Why it was refused.
+    pub reason: Reason,
+}
+
+/// The plan for one executable.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatchPlan {
+    /// [`FORMAT`].
+    pub format: u32,
+    /// SHA-256 of the executable file, lower-case hex.
+    pub exe_sha256: String,
+    /// Where TLS sites point.
+    pub tls_slot_rule: TlsSlotRule,
+    /// Features beyond the baseline that sites left native need: a host
+    /// lacking any of them cannot use this plan.
+    pub native_features: Vec<String>,
+    /// The patches, by RVA, none overlapping.
+    pub patches: Vec<Patch>,
+    /// The sites refused; a usable plan has none.
+    pub refusals: Vec<Refusal>,
+}
+
+/// Why a plan could not be made.
+#[derive(Debug)]
+pub enum PlanError {
+    /// The executable could not be read as the plan needs.
+    Image(anaconda_loader::LoadError),
+    /// Sites the plan must patch were refused. The plan is here, with
+    /// every refusal, for the report; it is not usable.
+    Refused(Box<PatchPlan>),
+}
+
+impl fmt::Display for PlanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PlanError::Image(e) => write!(f, "{e}"),
+            PlanError::Refused(plan) => {
+                write!(
+                    f,
+                    "{} site(s) the plan must patch were refused",
+                    plan.refusals.len()
+                )?;
+                if let Some(r) = plan.refusals.first() {
+                    write!(
+                        f,
+                        ", the first {} at {:#x}: {}",
+                        r.mnemonic, r.rva, r.reason
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for PlanError {}
+
+impl From<anaconda_loader::LoadError> for PlanError {
+    fn from(e: anaconda_loader::LoadError) -> PlanError {
+        PlanError::Image(e)
+    }
+}
+
+/// Patch counts by kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// TLS slot rewrites.
+    pub tls: usize,
+    /// Same-length replacements.
+    pub in_place: usize,
+    /// Jumps to island routines.
+    pub island: usize,
+    /// Of those, instructions after the site moved into the island.
+    pub relocated_bytes: usize,
+    /// `int3` traps for the patch-site handler.
+    pub trap: usize,
+    /// Bytes the island takes, before rounding to pages.
+    pub island_bytes: usize,
+}
+
+impl PatchPlan {
+    /// The plan as pretty JSON.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("a patch plan always serializes")
+    }
+
+    /// A plan read from JSON, checked ([`Self::validate`]).
+    pub fn from_json(text: &str) -> Result<PatchPlan, String> {
+        let plan: PatchPlan =
+            serde_json::from_str(text).map_err(|e| format!("not a patch plan: {e}"))?;
+        plan.validate()?;
+        Ok(plan)
+    }
+
+    /// Checks what apply relies on: the format, the TLS rule this code
+    /// writes, each patch's shape, RVA order with no overlap, and no
+    /// refusal.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.format != FORMAT {
+            return Err(format!(
+                "patch plan format {} is not {FORMAT}; make the plan again",
+                self.format
+            ));
+        }
+        if self.tls_slot_rule != TlsSlotRule::TEB_INLINE {
+            return Err(format!(
+                "patch plan TLS rule {:?} is not the TEB's inline slots",
+                self.tls_slot_rule
+            ));
+        }
+        for p in &self.patches {
+            p.validate()?;
+        }
+        for pair in self.patches.windows(2) {
+            if pair[0].end() > u64::from(pair[1].rva) {
+                return Err(format!(
+                    "patches at {:#x} and {:#x} overlap or are out of order",
+                    pair[0].rva, pair[1].rva
+                ));
+            }
+        }
+        if let Some(r) = self.refusals.first() {
+            return Err(format!(
+                "the plan refused {} site(s), the first {} at {:#x}: {}; it cannot be applied",
+                self.refusals.len(),
+                r.mnemonic,
+                r.rva,
+                r.reason
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks the plan is for the file with SHA-256 `sha256` and that
+    /// `host` runs every site it leaves native.
+    pub fn check_for(&self, sha256: &str, host: &HostIsa) -> Result<(), String> {
+        if self.exe_sha256 != sha256 {
+            return Err(format!(
+                "the patch plan is for executable {}, not {sha256}",
+                self.exe_sha256
+            ));
+        }
+        let missing: Vec<&str> = self
+            .native_features
+            .iter()
+            .filter(|name| !feature_named(name).is_some_and(|f| host.has(f)))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "this host lacks {} that the patch plan leaves native; make the plan on this host",
+                missing.join(", ")
+            ));
+        }
+        Ok(())
+    }
+
+    /// RVAs of the sites the TLS rewrite changes, sorted: a fault at one on
+    /// a thread the host did not create is a TLS read with no slot.
+    pub fn tls_sites(&self) -> Vec<u32> {
+        self.patches
+            .iter()
+            .filter(|p| matches!(p.kind, PatchKind::TlsSlot { .. }))
+            .map(|p| p.rva)
+            .collect()
+    }
+
+    /// RVAs of the trap patches, sorted: what the patch-site handler
+    /// emulates.
+    pub fn trap_sites(&self) -> Vec<u32> {
+        self.patches
+            .iter()
+            .filter(|p| p.kind == PatchKind::Trap)
+            .map(|p| p.rva)
+            .collect()
+    }
+
+    /// Offsets in the island of each patch's routine (`None` for patches
+    /// without one), and the island's size.
+    pub fn island_layout(&self) -> (Vec<Option<usize>>, usize) {
+        let mut at = 0;
+        let offsets = self
+            .patches
+            .iter()
+            .map(|p| {
+                let size = p.island_bytes();
+                (size > 0).then(|| {
+                    let here = at;
+                    at += size;
+                    here
+                })
+            })
+            .collect();
+        (offsets, at)
+    }
+
+    /// Patches by kind.
+    pub fn counts(&self) -> Counts {
+        let mut c = Counts::default();
+        for p in &self.patches {
+            match p.kind {
+                PatchKind::TlsSlot { .. } => c.tls += 1,
+                PatchKind::InPlace => c.in_place += 1,
+                PatchKind::Island { site_len } => {
+                    c.island += 1;
+                    c.relocated_bytes += p.expect.len() - usize::from(site_len);
+                }
+                PatchKind::Trap => c.trap += 1,
+            }
+            c.island_bytes += p.island_bytes();
+        }
+        c
+    }
+}
+
+/// The cpuid feature whose debug name is `name`.
+fn feature_named(name: &str) -> Option<CpuidFeature> {
+    CpuidFeature::values().find(|f| format!("{f:?}") == name)
+}
+
+/// The name a plan stores for `feature`.
+pub(crate) fn feature_name(feature: CpuidFeature) -> String {
+    format!("{feature:?}")
+}
+
+/// Byte strings as lower-case hex in JSON, so a plan reads as the bytes.
+mod hex_bytes {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::fmt::Write as _;
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&super::hex(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(d)?;
+        unhex(&text).map_err(serde::de::Error::custom)
+    }
+
+    pub(super) fn to_hex(bytes: &[u8]) -> String {
+        bytes.iter().fold(String::new(), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+    }
+
+    fn unhex(text: &str) -> Result<Vec<u8>, String> {
+        if text.len() % 2 != 0 {
+            return Err(format!("{text:?} is not whole bytes of hex"));
+        }
+        (0..text.len())
+            .step_by(2)
+            .map(|i| {
+                text.get(i..i + 2)
+                    .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                    .ok_or_else(|| format!("{text:?} is not hex"))
+            })
+            .collect()
+    }
+}
+
+/// `bytes` as lower-case hex.
+pub fn hex(bytes: &[u8]) -> String {
+    hex_bytes::to_hex(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tls_patch() -> Patch {
+        // mov rax, gs:[0x58]
+        let bytes = vec![0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00];
+        Patch {
+            rva: 0x1000,
+            expect: bytes.clone(),
+            replace: bytes,
+            kind: PatchKind::TlsSlot {
+                disp_offset: 5,
+                disp_size: 4,
+            },
+        }
+    }
+
+    fn plan_with(patches: Vec<Patch>) -> PatchPlan {
+        PatchPlan {
+            format: FORMAT,
+            exe_sha256: "00".repeat(32),
+            tls_slot_rule: TlsSlotRule::TEB_INLINE,
+            native_features: vec!["ADX".into()],
+            patches,
+            refusals: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn slots_are_the_teb_inline_array() {
+        let rule = TlsSlotRule::TEB_INLINE;
+        assert_eq!(rule.offset(rule.slot(0).unwrap()), 0x1480);
+        assert_eq!(rule.offset(rule.slot(63).unwrap()), 0x1678);
+        let e = rule.slot(64).unwrap_err();
+        assert_eq!(
+            e,
+            SlotOutOfRange {
+                index: 64,
+                slots: 64
+            }
+        );
+        assert!(e.to_string().contains("64 inline slots"), "{e}");
+    }
+
+    #[test]
+    fn tls_bytes_keep_the_length_and_set_the_displacement() {
+        let rule = TlsSlotRule::TEB_INLINE;
+        let p = tls_patch();
+        let got = p.tls_bytes(&rule, rule.slot(3).unwrap()).unwrap();
+        assert_eq!(got, [0x65, 0x48, 0x8b, 0x04, 0x25, 0x98, 0x14, 0x00, 0x00]);
+        let other = Patch {
+            kind: PatchKind::InPlace,
+            ..tls_patch()
+        };
+        assert_eq!(other.tls_bytes(&rule, rule.slot(3).unwrap()), None);
+    }
+
+    #[test]
+    fn a_plan_round_trips_through_json() {
+        let island = Patch {
+            rva: 0x2000,
+            expect: vec![0xf2, 0x0f, 0x78, 0xc1, 0x10, 0x20],
+            replace: vec![0x9c, 0x9d],
+            kind: PatchKind::Island { site_len: 6 },
+        };
+        let trap = Patch {
+            rva: 0x3000,
+            expect: vec![0x0f, 0x01, 0xfc],
+            replace: vec![INT3, 0x01, 0xfc],
+            kind: PatchKind::Trap,
+        };
+        let mut plan = plan_with(vec![tls_patch(), island, trap]);
+        plan.refusals.push(Refusal {
+            rva: 0x4000,
+            len: 9,
+            mnemonic: "mov".into(),
+            class: SiteClass::Tls,
+            reason: Reason::InProlog { function: 0x3ff0 },
+        });
+        let text = plan.to_json();
+        assert!(
+            text.contains("\"expect\": \"65488b042558000000\""),
+            "{text}"
+        );
+        let back: PatchPlan = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, plan);
+        // A plan with a refusal does not load for applying.
+        let e = PatchPlan::from_json(&text).unwrap_err();
+        assert!(e.contains("cannot be applied"), "{e}");
+        plan.refusals.clear();
+        assert_eq!(PatchPlan::from_json(&plan.to_json()).unwrap(), plan);
+    }
+
+    #[test]
+    fn bad_plans_are_refused_with_the_reason() {
+        let check = |plan: PatchPlan, want: &str| {
+            let e = PatchPlan::from_json(&plan.to_json()).unwrap_err();
+            assert!(e.contains(want), "{want:?} not in {e}");
+        };
+        let mut p = plan_with(vec![tls_patch()]);
+        p.format = FORMAT + 1;
+        check(p, "format");
+        let mut p = plan_with(vec![tls_patch()]);
+        p.tls_slot_rule.slots = 1088;
+        check(p, "TLS rule");
+        check(plan_with(vec![tls_patch(), tls_patch()]), "overlap");
+        let mut short = tls_patch();
+        short.replace.pop();
+        check(plan_with(vec![short]), "replaces 9 bytes with 8");
+        let mut wide = tls_patch();
+        wide.kind = PatchKind::TlsSlot {
+            disp_offset: 6,
+            disp_size: 4,
+        };
+        check(plan_with(vec![wide]), "does not fit");
+        let trap = Patch {
+            kind: PatchKind::Trap,
+            ..tls_patch()
+        };
+        check(plan_with(vec![trap]), "int3");
+        let island = Patch {
+            rva: 0,
+            expect: vec![0x0f, 0x01, 0xfc],
+            replace: vec![0x90],
+            kind: PatchKind::Island { site_len: 3 },
+        };
+        check(plan_with(vec![island]), "at least 5 bytes");
+        assert!(PatchPlan::from_json("{}")
+            .unwrap_err()
+            .contains("not a patch plan"));
+        let mut odd = plan_with(vec![tls_patch()]).to_json();
+        odd = odd.replace("65488b042558000000", "65488b04255800000");
+        assert!(PatchPlan::from_json(&odd)
+            .unwrap_err()
+            .contains("whole bytes"));
+    }
+
+    #[test]
+    fn a_plan_is_checked_against_the_file_and_the_host() {
+        let plan = plan_with(vec![tls_patch()]);
+        let sha = "00".repeat(32);
+        let adx = HostIsa::with(&[CpuidFeature::ADX]);
+        assert_eq!(plan.check_for(&sha, &adx), Ok(()));
+        let e = plan.check_for(&"11".repeat(32), &adx).unwrap_err();
+        assert!(e.contains("not 1111"), "{e}");
+        let e = plan.check_for(&sha, &HostIsa::default()).unwrap_err();
+        assert!(e.contains("lacks ADX"), "{e}");
+    }
+
+    #[test]
+    fn island_layout_aligns_each_routine() {
+        let routine = |rva: u32, len: usize| Patch {
+            rva,
+            expect: vec![0x90; 6],
+            replace: vec![0x90; len],
+            kind: PatchKind::Island { site_len: 6 },
+        };
+        let plan = plan_with(vec![tls_patch(), routine(0x2000, 11), routine(0x3000, 12)]);
+        // 11 + 5 = 16; 12 + 5 = 17, rounded to 32.
+        assert_eq!(plan.island_layout(), (vec![None, Some(0), Some(16)], 48));
+        assert_eq!(plan.counts().island_bytes, 48);
+        assert_eq!(plan.tls_sites(), [0x1000]);
+    }
+}

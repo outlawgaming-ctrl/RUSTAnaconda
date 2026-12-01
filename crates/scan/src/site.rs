@@ -139,7 +139,17 @@ pub struct IsaSite {
     pub len: u8,
     /// How the site was reached.
     pub origin: Origin,
+    /// Bytes from the site's start, at most [`TARGET_WINDOW`], before the
+    /// next byte any branch, jump table, seed or taken address names: how
+    /// far a patch at the site may reach without cutting under a jump
+    /// into it. Every byte of a window with no such target counts.
+    pub target_free: u8,
 }
+
+/// How far past an ISA site [`IsaSite::target_free`] looks: the most bytes
+/// a patch there takes (a `jmp rel32` needs 5, and the instructions it
+/// covers end within one maximal instruction of that).
+pub const TARGET_WINDOW: u8 = 16;
 
 /// What a special instruction is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -1,0 +1,408 @@
+//! Patch plan tests on hand-assembled code: which sites become which
+//! patches, and each refusal rule, every one shown both ways (refused, and
+//! planned once the reason is gone).
+
+mod common;
+
+use anaconda_loader::testpe::{self, put16, put32, TestPe};
+use anaconda_loader::Executable;
+use anaconda_scan::isa::HostIsa;
+use anaconda_scan::plan::{self, PatchKind, PatchPlan, PlanError, Reason, SiteClass, INT3};
+use anaconda_scan::{scan, Caps};
+use common::*;
+use iced_x86::CpuidFeature;
+
+/// `push rbx`
+const PUSH_RBX: &[u8] = &[0x53];
+/// `sub rsp, 0x28`
+const SUB_RSP_28: &[u8] = &[0x48, 0x83, 0xec, 0x28];
+/// `lea rax, gs:[0x58]`: names the field without reading it.
+const LEA_RAX_GS_58: &[u8] = &[0x65, 0x48, 0x8d, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00];
+/// `mov eax, 1`: five bytes that run the same anywhere.
+const MOV_EAX_1: &[u8] = &[0xb8, 0x01, 0x00, 0x00, 0x00];
+/// `insertq xmm0, xmm1, 0x10, 0x38`: 16 bits at bit 56 runs past bit 63.
+const INSERTQ_UNDEFINED: &[u8] = &[0xf2, 0x0f, 0x78, 0xc1, 0x10, 0x38];
+/// UNWIND_INFO version 2 and its epilog descriptor op (UWOP_EPILOG).
+const UNWIND_V2: u8 = 2;
+const UWOP_EPILOG: u16 = 6;
+/// The first epilog descriptor's flag: an epilog ends the function.
+const EPILOG_AT_END: u16 = 1;
+/// Function 0's prolog codes in [`TestPe::with_pdata`]: `sub rsp, 0x28`
+/// ending at 5 and `push rbx` ending at 1, as unwind code slots.
+const PLAIN_PROLOG: [u16; 2] = [0x4205, 0x3001];
+
+/// The plan of `file` for a host with `features`, or its refusal.
+fn plan_with(file: &[u8], features: &[CpuidFeature]) -> Result<PatchPlan, PlanError> {
+    let exe = Executable::parse(file).unwrap();
+    let scanned = scan(&exe, &Caps::default()).unwrap();
+    plan::build(&exe, &scanned, &HostIsa::with(features))
+}
+
+/// The plan of `file` for a host with no extensions.
+fn plan_of(file: &[u8]) -> PatchPlan {
+    plan_with(file, &[]).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The refusals of `file`'s plan, as (rva, class, reason).
+fn refusals(file: &[u8]) -> Vec<(u32, SiteClass, Reason)> {
+    match plan_with(file, &[]) {
+        Err(PlanError::Refused(p)) => p
+            .refusals
+            .iter()
+            .map(|r| (r.rva, r.class, r.reason))
+            .collect(),
+        other => panic!("expected refusals, got {other:?}"),
+    }
+}
+
+fn kinds(plan: &PatchPlan) -> Vec<(u32, PatchKind)> {
+    plan.patches.iter().map(|p| (p.rva, p.kind)).collect()
+}
+
+fn with_pdata(code: &Asm) -> Vec<u8> {
+    TestPe::new().with_pdata().with_code(code.bytes()).build()
+}
+
+#[test]
+fn every_tls_form_is_planned_with_its_displacement() {
+    let code = Asm::new()
+        .raw(MOV_RAX_GS_58)
+        .raw(MOV_RAX_GS_MOFFS_58)
+        .raw(RET);
+    let plan = plan_of(TestPe::new().with_code(code.bytes()).build().as_slice());
+    assert_eq!(
+        kinds(&plan),
+        [
+            (
+                text(0),
+                PatchKind::TlsSlot {
+                    disp_offset: 5,
+                    disp_size: 4
+                }
+            ),
+            (
+                text(9),
+                PatchKind::TlsSlot {
+                    disp_offset: 3,
+                    disp_size: 8
+                }
+            ),
+        ]
+    );
+    assert_eq!(plan.patches[0].expect, MOV_RAX_GS_58);
+    assert_eq!(plan.tls_sites(), [text(0), text(9)]);
+}
+
+#[test]
+fn teb_accesses_the_rewrite_cannot_know_are_refused() {
+    let code = Asm::new()
+        .raw(MOV_EAX_GS_1234)
+        .raw(LEA_RAX_GS_58)
+        .raw(MOV_RAX_GS_30)
+        .raw(MOV_RCX_RAX_58)
+        .raw(MOV_RCX_GS_RAX_10)
+        .raw(MOV_RAX_FS_0)
+        .raw(RET);
+    let at = |n: usize| text(n as u32);
+    let (a, b, c) = (
+        MOV_EAX_GS_1234.len(),
+        LEA_RAX_GS_58.len(),
+        MOV_RAX_GS_30.len(),
+    );
+    let d = MOV_RCX_RAX_58.len();
+    let e = MOV_RCX_GS_RAX_10.len();
+    assert_eq!(
+        refusals(&TestPe::new().with_code(code.bytes()).build()),
+        [
+            // gs:[0x1234]: not a listed field.
+            (at(0), SiteClass::Teb, Reason::UnknownTebAccess),
+            // lea of gs:[0x58]: no read or write to redirect.
+            (at(a), SiteClass::Tls, Reason::TlsNotRewritable),
+            // gs:[0x30] itself is the listed Self field: left native.
+            // [rax+0x58] after it: the TLS pointer through Self.
+            (at(a + b + c), SiteClass::Tls, Reason::TlsNotRewritable),
+            // gs:[rax+0x10]: the offset depends on rax.
+            (at(a + b + c + d), SiteClass::Teb, Reason::UnknownTebAccess),
+            // fs: is foreign to x64 code.
+            (
+                at(a + b + c + d + e),
+                SiteClass::Teb,
+                Reason::UnknownTebAccess
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_site_only_the_sweep_found_is_refused() {
+    // Function 2 (.text + 0x20) has no prolog of its own; descent from its
+    // start stops at the ret, the sweep goes on.
+    let swept = Asm::new()
+        .pad_to(text(0x20))
+        .raw(RET)
+        .raw(MOV_RAX_GS_58)
+        .raw(RET);
+    assert_eq!(
+        refusals(&with_pdata(&swept)),
+        [(text(0x21), SiteClass::Tls, Reason::SweepOnly)]
+    );
+    let reached = Asm::new().pad_to(text(0x20)).raw(MOV_RAX_GS_58).raw(RET);
+    assert_eq!(plan_of(&with_pdata(&reached)).tls_sites(), [text(0x20)]);
+}
+
+#[test]
+fn a_sweep_isa_site_is_refused_too() {
+    let swept = Asm::new().pad_to(text(0x20)).raw(RET).raw(INSERTQ).raw(RET);
+    assert_eq!(
+        refusals(&with_pdata(&swept)),
+        [(text(0x21), SiteClass::Isa, Reason::SweepOnly)]
+    );
+}
+
+#[test]
+fn a_site_in_a_prolog_is_refused() {
+    // Function 0's prolog is 5 bytes: push rbx; sub rsp, 0x28.
+    let inside = Asm::new().raw(PUSH_RBX).raw(MOV_RAX_GS_58).raw(RET);
+    assert_eq!(
+        refusals(&with_pdata(&inside)),
+        [(
+            text(1),
+            SiteClass::Tls,
+            Reason::InProlog { function: text(0) }
+        )]
+    );
+    let after = Asm::new()
+        .raw(PUSH_RBX)
+        .raw(SUB_RSP_28)
+        .raw(MOV_RAX_GS_58)
+        .raw(RET);
+    assert_eq!(plan_of(&with_pdata(&after)).tls_sites(), [text(5)]);
+}
+
+/// The file with function 0's unwind info made version 2 with `epilogs`
+/// (unwind code slots) before its prolog codes.
+fn with_epilogs(code: &Asm, epilogs: &[u16]) -> Vec<u8> {
+    let mut f = with_pdata(code);
+    let at = testpe::rdata_file(testpe::UNWIND_PLAIN);
+    let slots: Vec<u16> = epilogs.iter().chain(&PLAIN_PROLOG).copied().collect();
+    f[at] = UNWIND_V2;
+    f[at + 2] = slots.len() as u8;
+    for (i, slot) in slots.iter().enumerate() {
+        put16(&mut f, at + 4 + 2 * i, *slot);
+    }
+    f
+}
+
+/// An epilog descriptor slot: `offset` byte and op info `info`.
+fn epilog(offset: u16, info: u16) -> u16 {
+    offset | UWOP_EPILOG << 8 | info << 12
+}
+
+#[test]
+fn a_site_in_a_version_2_epilog_is_refused() {
+    // Function 0 is .text + 0..0x10; the site is its bytes 7..0x10.
+    let code = Asm::new()
+        .raw(PUSH_RBX)
+        .raw(SUB_RSP_28)
+        .raw(NOP)
+        .raw(NOP)
+        .raw(MOV_RAX_GS_58)
+        .raw(RET);
+    let in_epilog = [(
+        text(7),
+        SiteClass::Tls,
+        Reason::InEpilog { function: text(0) },
+    )];
+    // A 1-byte epilog at the function's end overlaps the site's last byte.
+    assert_eq!(
+        refusals(&with_epilogs(&code, &[epilog(1, EPILOG_AT_END)])),
+        in_epilog
+    );
+    // A 2-byte epilog 9 bytes before the end overlaps its start.
+    let listed = [epilog(2, 0), epilog(9, 0)];
+    assert_eq!(refusals(&with_epilogs(&code, &listed)), in_epilog);
+    // An epilog 0x0b bytes before the end ends at the site's start.
+    let before = [epilog(2, 0), epilog(0x0b, 0)];
+    assert_eq!(
+        plan_of(&with_epilogs(&code, &before)).tls_sites(),
+        [text(7)]
+    );
+}
+
+#[test]
+fn a_site_holding_a_relocation_is_refused() {
+    let code = Asm::new().raw(MOV_RAX_GS_58).raw(RET);
+    let mut f = TestPe::new().with_code(code.bytes()).build();
+    // Move TestPe's relocation block (entries at +0 and +8) onto .text.
+    put32(&mut f, testpe::RELOC_FILE, TestPe::TEXT_RVA);
+    assert_eq!(refusals(&f), [(text(0), SiteClass::Tls, Reason::Relocated)]);
+}
+
+#[test]
+fn isa_sites_get_an_island_a_trap_or_bytes_in_place() {
+    let code = Asm::new()
+        .raw(INSERTQ) // 6 bytes: its own room for the jump
+        .raw(CLZERO)
+        .raw(MOV_EAX_1) // moved into the island with it
+        .raw(MWAITX)
+        .raw(MONITORX)
+        .raw(CLZERO)
+        .raw(RET); // a ret cannot move: a trap
+    let plan = plan_of(&TestPe::new().with_code(code.bytes()).build());
+    let at = |n: usize| text(n as u32);
+    let clzero_2 = 6 + 3 + 5 + 3 + 3;
+    assert_eq!(
+        kinds(&plan),
+        [
+            (at(0), PatchKind::Island { site_len: 6 }),
+            (at(6), PatchKind::Island { site_len: 3 }),
+            (at(14), PatchKind::InPlace),
+            (at(17), PatchKind::InPlace),
+            (at(clzero_2), PatchKind::Trap),
+        ]
+    );
+    assert_eq!(plan.patches[1].expect, [CLZERO, MOV_EAX_1].concat());
+    assert!(plan.patches[1].replace.ends_with(MOV_EAX_1));
+    assert_eq!(plan.patches[2].replace, [0xf3, 0x90, 0x90]);
+    assert_eq!(plan.patches[4].replace, [INT3, 0x01, 0xfc]);
+    assert_eq!(plan.trap_sites(), [at(clzero_2)]);
+    let c = plan.counts();
+    assert_eq!(
+        (c.island, c.in_place, c.trap, c.relocated_bytes),
+        (2, 2, 1, 5)
+    );
+    assert_eq!(PatchPlan::from_json(&plan.to_json()).unwrap(), plan);
+}
+
+#[test]
+fn the_island_stops_before_a_branch_target() {
+    // je to `target`; clzero; nop; nop; nop; ret. clzero needs the two
+    // nops after it: a target at the second one makes it a trap.
+    let plan_for_target = |target_nop: u32| {
+        let clzero_at = text(2);
+        let target = clzero_at + 3 + target_nop;
+        let code = Asm::new()
+            .rel8(JE_REL8, target)
+            .raw(CLZERO)
+            .repeat(NOP, 3)
+            .raw(RET);
+        let plan = plan_of(&TestPe::new().with_code(code.bytes()).build());
+        assert_eq!(plan.patches.len(), 1);
+        plan.patches[0].kind
+    };
+    assert_eq!(plan_for_target(1), PatchKind::Trap);
+    assert_eq!(plan_for_target(2), PatchKind::Island { site_len: 3 });
+    // A loop back to a nop already decoded: clzero; nop; L: nop; nop;
+    // je L; ret.
+    let looped = |back_to: u32| {
+        let code = Asm::new().raw(CLZERO).repeat(NOP, 3);
+        let code = code.rel8(JE_REL8, text(back_to)).raw(RET);
+        plan_of(&TestPe::new().with_code(code.bytes()).build()).patches[0].kind
+    };
+    assert_eq!(looped(4), PatchKind::Trap);
+    assert_eq!(looped(5), PatchKind::Island { site_len: 3 });
+}
+
+#[test]
+fn the_island_takes_no_instruction_that_does_not_run_the_same_moved() {
+    let island_or_trap = |after: Asm| {
+        let code = Asm::new().raw(CLZERO);
+        let code = Asm::new()
+            .raw(&[code.bytes(), after.bytes()].concat())
+            .raw(RET);
+        let plan = plan_of(&TestPe::new().with_code(code.bytes()).build());
+        plan.patches[0].kind
+    };
+    // A rip-relative load names an address from where it is.
+    let rip = Asm::new().rel32(MOV_RAX_RIP, TestPe::DATA_RVA);
+    assert_eq!(island_or_trap(rip), PatchKind::Trap);
+    // A gs access belongs to the TLS rewrite.
+    let gs = Asm::new().raw(MOV_RAX_GS_58);
+    assert_eq!(island_or_trap(gs), PatchKind::Trap);
+    // An instruction the host lacks is a site of its own.
+    assert_eq!(island_or_trap(Asm::new().raw(INSERTQ)), PatchKind::Trap);
+    // A branch.
+    assert_eq!(island_or_trap(Asm::new().raw(CALL_RAX)), PatchKind::Trap);
+    // A plain move is taken.
+    assert_eq!(
+        island_or_trap(Asm::new().raw(MOV_EAX_1)),
+        PatchKind::Island { site_len: 3 }
+    );
+}
+
+#[test]
+fn instructions_without_an_exact_replacement_are_refused() {
+    let code = Asm::new().raw(RDPID).raw(INSERTQ_UNDEFINED).raw(RET);
+    assert_eq!(
+        refusals(&TestPe::new().with_code(code.bytes()).build()),
+        [
+            (text(0), SiteClass::Isa, Reason::NoExactReplacement),
+            (
+                text(RDPID.len() as u32),
+                SiteClass::Isa,
+                Reason::UndefinedFields { len: 16, index: 56 }
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_host_that_has_the_feature_runs_the_site_natively() {
+    let code = Asm::new().raw(INSERTQ).raw(RET);
+    let f = TestPe::new().with_code(code.bytes()).build();
+    let plan = plan_with(&f, &[CpuidFeature::SSE4A]).unwrap();
+    assert!(plan.patches.is_empty());
+    assert_eq!(plan.native_features, ["SSE4A"]);
+    // So a host without it cannot use the plan.
+    let exe = Executable::parse(&f).unwrap();
+    let sha = plan::exe_sha256(&exe);
+    assert!(plan
+        .check_for(&sha, &HostIsa::default())
+        .unwrap_err()
+        .contains("SSE4A"));
+}
+
+#[test]
+fn the_summary_lists_patches_and_every_refusal() {
+    let code = Asm::new()
+        .pad_to(text(0x20))
+        .raw(MOV_RAX_GS_58)
+        .raw(RET)
+        .raw(MOV_RAX_GS_58)
+        .raw(RET);
+    let Err(PlanError::Refused(p)) = plan_with(&with_pdata(&code), &[]) else {
+        panic!("the swept site must be refused");
+    };
+    let rule = p.tls_slot_rule;
+    let text = plan::render(&p, Some(rule.slot(2).unwrap()));
+    for want in [
+        "patches: 1 (TLS slot rewrites 1, in place 0, island jumps 0, traps 0)",
+        "slot 2 is gs:[0x1490]",
+        "refusals: 1",
+        "sweep only               1",
+        "rva 0x0000102a mov      9 bytes Tls: found only by the sweep",
+        "PLAN REFUSED",
+    ] {
+        assert!(text.contains(want), "{want:?} missing from:\n{text}");
+    }
+}
+
+#[test]
+fn the_island_stops_before_the_next_function() {
+    // clzero at .text + 0xc needs 5 bytes; function 1 starts at 0x10.
+    const PROLOG: usize = 5;
+    const FUNCTION_1: usize = 0x10;
+    let plan_at = |clzero: usize| {
+        let code = Asm::new()
+            .raw(PUSH_RBX)
+            .raw(SUB_RSP_28)
+            .repeat(NOP, clzero - PROLOG)
+            .raw(CLZERO)
+            .repeat(NOP, FUNCTION_1 - clzero - CLZERO.len())
+            .repeat(NOP, 4)
+            .raw(RET);
+        plan_of(&with_pdata(&code)).patches[0].kind
+    };
+    assert_eq!(plan_at(0xb), PatchKind::Island { site_len: 3 });
+    assert_eq!(plan_at(0xc), PatchKind::Trap);
+}

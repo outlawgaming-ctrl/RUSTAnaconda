@@ -1,6 +1,6 @@
 [package]
 name = "anaconda-scan"
-description = "Read-only code census of a console executable: recursive descent plus a sweep of the exception table's function ranges, and compact site records for TEB accesses, instruction-set extensions, system and privileged instructions and import calls, with a DVRT cross-check and a coverage figure. No window, sound or GPU."
+description = "Read-only code census of a console executable: recursive descent plus a sweep of the exception table's function ranges, and compact site records for TEB accesses, instruction-set extensions, system and privileged instructions and import calls, with a DVRT cross-check and a coverage figure; and the per-title patch plan built from them (TLS rewrite, exact replacements for instructions the host lacks). No window, sound or GPU."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,12 @@ anaconda-loader = { path = "../loader" }
 # The decoder and instruction info only (cpuid features, register and
 # memory use); no encoder or formatters.
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
+# The patch plan's JSON and the executable's hash, as the other crates
+# use them (versions pinned in Cargo.lock).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+anaconda-switch = { path = "../switch" }
 
 [dev-dependencies]
 anaconda-harness = { path = "../harness" }

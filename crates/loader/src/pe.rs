@@ -314,6 +314,12 @@ impl<'a> Executable<'a> {
         Ok(exe)
     }
 
+    /// The whole file this executable was parsed from: what a per-title
+    /// plan names by its SHA-256.
+    pub fn file(&self) -> &'a [u8] {
+        self.file
+    }
+
     /// The data directory `index`, if present and non-empty.
     pub fn directory(&self, index: usize) -> Option<DataDirectory> {
         self.directories
