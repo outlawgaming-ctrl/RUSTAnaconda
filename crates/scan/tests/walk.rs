@@ -751,6 +751,26 @@ fn a_call_clears_the_jump_table_idiom() {
     assert_eq!(scan.sites.branches[0].kind, BranchKind::Jmp);
 }
 
+#[test]
+fn a_bound_from_before_a_join_is_not_carried_into_it() {
+    // cmp ecx, 1; ja join; nop; join: cmp ecx, 2; ja default; dispatch:
+    // ecx <= 1 holds on the fall-through only, so the table has three
+    // entries, not two.
+    let table = text(0x40);
+    let start = Asm::new().raw(CMP_ECX_IMM8).raw(&[1]);
+    let join = start.here() + 2 + 1;
+    let code = start.rel8(JA_REL8, join).raw(NOP);
+    let default = join + 3 + 2 + 7 + 3 + 7 + 3 + 2;
+    let code = dispatch(code.bound(2, default), table).raw(RET);
+    let scan = scan_code(&cases(code.pad_to(table).dwords(&CASES)));
+    assert_eq!(scan.walk.jump_tables.descent, 1);
+    assert_eq!(scan.walk.jump_table_entries, 3);
+    assert_eq!(special_origins(&scan).len(), 3);
+    assert!(special_origins(&scan)
+        .iter()
+        .all(|&(_, origin)| origin == Origin::Descent));
+}
+
 /// How the one gs:[0x58] read was found, and the jump tables the walk
 /// resolved and refused.
 fn flow_outcome(file: &[u8]) -> (Origin, u64, u64) {

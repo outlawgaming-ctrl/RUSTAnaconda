@@ -322,6 +322,10 @@ impl<'w> Walker<'w, '_> {
                 && (prev_flow.is_some_and(ends_fallthrough)
                     || data.get(off + 1) == Some(&INT3)
                     || (off > 0 && data[off - 1] == INT3));
+            // Another way in: what the run learned may not hold on it.
+            if off != start && code.sections[section].targets.get(off) {
+                switch = SwitchTracker::default();
+            }
             let table = switch.step(self.exe, &mut self.info, &instr);
             self.inspect(
                 &instr,
