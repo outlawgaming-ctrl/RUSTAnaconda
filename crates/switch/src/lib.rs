@@ -117,6 +117,12 @@ pub const REGISTRY: &[Switch] = &[
         default: Default::Text(""),
         doc: "Program anaconda-regress runs for each test when --program is not given.",
     },
+    Switch {
+        name: "ANACONDA_PRESENT",
+        kind: Kind::Setup,
+        default: Default::Choice(&["window", "fullscreen", "none"]),
+        doc: "Where frames are shown: a window, borderless full screen, or none (headless; the frame event runs on the clock).",
+    },
 ];
 
 /// A parsed switch value.

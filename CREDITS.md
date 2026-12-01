@@ -28,3 +28,40 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   `crates/play/src/job.rs`, at commit
   22254b71d6471eba4754a25e27591f7b56eda59e, adapted into `crates/regress`
   (`anaconda-regress`).
+- Window and present loop (port plan C7, design.md §5 step 3), from
+  RustXenon commit `22254b71d6471eba4754a25e27591f7b56eda59e`, adapted into
+  `crates/window` (`anaconda-window`):
+  - `crates/window/src/lib.rs`: `Link` became `crates/window/src/link.rs`,
+    holding only the newest frame (port plan: the newest frame wins); the CPU bilinear blit, `fit` and `taps`
+    became `crates/window/src/blit.rs`; the text stop screen (`tail`,
+    `text`) became `crates/window/src/text.rs`; the event loop with
+    borderless full screen and monitor detection became
+    `crates/window/src/window.rs`; the XInput port search became
+    `crates/window/src/xinput.rs`. The wgpu presenter (`gpu.rs`), the
+    keyboard and mouse controls, the vehicle state and the window icon were
+    left out; a `Presenter` trait takes the GPU presenter's place.
+  - `crates/window/src/pace.rs`: `near_sixty` became `refresh_matches`
+    (reported rate) and `interval_matches` (measured interval) in
+    `crates/window/src/vblank.rs`, for any title rate.
+  - `crates/host/src/kernel/video.rs`: `start_vblank`, `start_display_vsync`,
+    `display_raises` and `DISPLAY_SLACK` became the raiser, the display
+    waiter, `display_blank` and `DISPLAY_SLACK_SHARE` in
+    `crates/window/src/vblank.rs`, with the waiter's timed retries replaced
+    by waiting for the window to report another monitor.
+  - `crates/window/src/vsync.rs` became `crates/window/src/vsync.rs`.
+  - `crates/input/src/lib.rs`: `Pad`, the dead zones, `dead_zone` and
+    `filtered` became `crates/window/src/pad.rs`.
+
+## N64Rusty
+
+- Project: https://github.com/mobdon/n64rusty (the owner's own N64
+  recompiler)
+- Licence: MIT OR Apache-2.0, Copyright (c) 2026 The N64Rusty contributors.
+  Both texts and its notice are in
+  [`third_party/licenses/`](third_party/licenses/) (`N64Rusty-LICENSE-MIT`,
+  `N64Rusty-LICENSE-APACHE`, `N64Rusty-NOTICE`); used here under MIT.
+- Use: `Pacer` and its test in `crates/host/src/session.rs`, at commit
+  `de348d533d49dce5f62f2e4062763a61624a8f4c`, became
+  `crates/window/src/pacer.rs` (port plan C7), with the frame rate now
+  checked so a zero or unusable rate (period zero or over an hour) is an
+  error instead of a busy loop or an overflow.
