@@ -1,0 +1,16 @@
+[package]
+name = "anaconda-native"
+description = "Runs the title's x86-64 code natively in this process: maps the image, binds every import slot to a host function or a loud stub trampoline, protects the pages, and crosses into title code and back. Windows runs titles; Linux x86-64 runs the bridge tests."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+anaconda-loader = { path = "../loader" }
+anaconda-measure = { path = "../measure" }
+anaconda-stub = { path = "../stub" }
+
+[dev-dependencies]
+anaconda-loader = { path = "../loader", features = ["testpe"] }
