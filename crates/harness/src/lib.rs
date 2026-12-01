@@ -212,19 +212,20 @@ mod tests {
 
     #[test]
     fn the_gpu_macro_skips_by_returning() {
-        fn body(ran: &mut bool) {
-            // The switches of this test process: ANACONDA_REQUIRE_GPU unset
-            // here, else the macro panics, as it should.
-            if switches_for_tests().flag("ANACONDA_REQUIRE_GPU") {
-                *ran = true;
-                return;
-            }
-            let _gpu: () = require_gpu!(Err::<(), String>("none here".into()));
-            unreachable!("a missing GPU returns early");
+        // The macro reads this test process's switches. With
+        // ANACONDA_REQUIRE_GPU=1 (as CI runs) it panics instead, as it
+        // should: that branch is gpu_check's, tested above, so only the
+        // skip is tested here.
+        if switches_for_tests().flag("ANACONDA_REQUIRE_GPU") {
+            return;
         }
-        let mut ran = false;
-        body(&mut ran);
-        assert!(!ran);
+        fn body(ran_on: &mut bool) {
+            let _gpu: () = require_gpu!(Err::<(), String>("none here".into()));
+            *ran_on = true;
+        }
+        let mut ran_on = false;
+        body(&mut ran_on);
+        assert!(!ran_on, "a missing GPU returns before the test's body");
     }
 
     #[test]
