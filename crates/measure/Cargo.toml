@@ -1,6 +1,6 @@
 [package]
 name = "anaconda-measure"
-description = "Measurement: bytes copied per frame by category, unchanged and dirty bytes, escape hatches, per-thread time; run summaries saved as a baseline and compared. No window, sound or GPU."
+description = "Measurement: bytes copied per frame by category, unchanged and dirty bytes, escape hatches, per-thread time, Rust heap and resident memory, frame pacing; run summaries saved as a baseline and compared. No window, sound or GPU."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

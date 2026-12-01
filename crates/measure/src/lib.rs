@@ -7,12 +7,21 @@
 //! - dirty bytes found by write watching;
 //! - every [`Hatch`]: a wait, draw, copy, readback or shader that was
 //!   skipped, forced or approximated;
-//! - CPU time per named thread.
+//! - CPU time per named thread;
+//! - the bytes the Rust heap and the whole process hold ([`memory`]);
+//! - and, once a second, how evenly frames were presented ([`pace`]).
 //!
 //! [`Recorder::summary`] turns that into a [`Summary`]: mean, p95, max and
-//! total per counter. A summary saved from a known-good run is the baseline;
-//! [`compare`] lists what got worse. Summaries hold game behaviour, so they
+//! total per counter. The host stamps it with its build id. A summary saved
+//! from a known-good run is the baseline; [`compare`] lists what got worse. Summaries hold game behaviour, so they
 //! live in the local work folder, never in git (DATA-RULES.md).
+
+pub mod memory;
+pub mod pace;
+pub mod utc;
+
+pub use pace::{Pacing, Spread};
+pub use utc::utc_now;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -81,6 +90,11 @@ pub struct Frame {
     pub dirty_bytes: u64,
     pub hatches: BTreeMap<Hatch, u64>,
     pub thread_ms: BTreeMap<String, f64>,
+    /// Bytes the Rust heap held at the end of the frame, when sampled.
+    pub rust_heap_bytes: Option<u64>,
+    /// Resident bytes of the process at the end of the frame, when sampled
+    /// and known on this system.
+    pub host_rss_bytes: Option<u64>,
 }
 
 /// Collects counters frame by frame. Owned by the frame loop and passed to
@@ -89,6 +103,7 @@ pub struct Frame {
 pub struct Recorder {
     done: Vec<Frame>,
     current: Frame,
+    spreads: Vec<Spread>,
 }
 
 impl Recorder {
@@ -121,6 +136,23 @@ impl Recorder {
             .thread_ms
             .entry(thread.to_string())
             .or_default() += ms;
+    }
+
+    /// Records the memory held now: the Rust heap ([`memory::rust_heap`])
+    /// and the process's resident bytes ([`memory::host_rss`]).
+    pub fn memory(&mut self, rust_heap: u64, host_rss: Option<u64>) {
+        self.current.rust_heap_bytes = Some(rust_heap);
+        self.current.host_rss_bytes = host_rss;
+    }
+
+    /// Records one summary of frame pacing from [`Pacing`].
+    pub fn pace(&mut self, spread: Spread) {
+        self.spreads.push(spread);
+    }
+
+    /// Pacing summaries recorded so far.
+    pub fn spreads(&self) -> &[Spread] {
+        &self.spreads
     }
 
     /// Closes the current frame and starts the next.
@@ -159,7 +191,32 @@ impl Recorder {
                 push(format!("thread_ms.{t}"), i, *ms);
             }
         }
+        // Sampled values only: a frame without a sample is not a zero.
+        let sampled = |get: fn(&Frame) -> Option<u64>| -> Vec<f64> {
+            self.done.iter().filter_map(get).map(|b| b as f64).collect()
+        };
+        for (name, get) in [
+            (
+                "mem.rust_heap_bytes",
+                (|f| f.rust_heap_bytes) as fn(&Frame) -> _,
+            ),
+            ("mem.host_rss_bytes", |f| f.host_rss_bytes),
+        ] {
+            let values = sampled(get);
+            if !values.is_empty() {
+                series.insert(name.into(), values);
+            }
+        }
+        // One value per pacing summary (about one a second).
+        if !self.spreads.is_empty() {
+            let per_spread = |get: fn(&Spread) -> f64| self.spreads.iter().map(get).collect();
+            series.insert("pace.p50_ms".into(), per_spread(|s| pace::ms(s.p50)));
+            series.insert("pace.p99_ms".into(), per_spread(|s| pace::ms(s.p99)));
+            series.insert("pace.max_ms".into(), per_spread(|s| pace::ms(s.max)));
+            series.insert("pace.hitches".into(), per_spread(|s| s.hitches as f64));
+        }
         Summary {
+            build: String::new(),
             frames: n as u64,
             stats: series.into_iter().map(|(k, v)| (k, Stat::of(v))).collect(),
             stubs: BTreeMap::new(),
@@ -206,10 +263,18 @@ impl Stat {
 /// A run's measurement: the baseline file format.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Summary {
+    /// Build id of the host that ran (`git` commit, `-dirty` with local
+    /// edits), so a baseline says which build it came from. Empty in
+    /// summaries saved before it was recorded.
+    #[serde(default)]
+    pub build: String,
     pub frames: u64,
     /// Counter name → statistics. Names are `copied.<Category>`,
     /// `unchanged.<Category>`, `dirty_bytes`, `hatch.<Hatch>` and
-    /// `thread_ms.<thread>`.
+    /// `thread_ms.<thread>`, one value per frame; `mem.rust_heap_bytes` and
+    /// `mem.host_rss_bytes`, one per frame that sampled them; and
+    /// `pace.p50_ms`, `pace.p99_ms`, `pace.max_ms` and `pace.hitches`, one
+    /// per pacing summary.
     pub stats: BTreeMap<String, Stat>,
     /// Unimplemented calls by name → call count (from `anaconda-stub`).
     #[serde(default)]
@@ -260,12 +325,23 @@ impl fmt::Display for Worse {
     }
 }
 
+/// Counter families that are only in a summary when they were sampled
+/// (memory) or summed up (pacing). A baseline without one did not measure
+/// it, which is not the same as measuring zero: baselines saved before these
+/// counters existed must not make every run worse.
+const SAMPLED_FAMILIES: [&str; 2] = ["mem.", "pace."];
+
 /// Counters whose mean grew past `slack`, plus any hatch or stub that went
-/// from zero to non-zero (a new hatch is worse at any size).
+/// from zero to non-zero (a new hatch is worse at any size). A sampled
+/// counter ([`SAMPLED_FAMILIES`]) the baseline lacks is not compared.
 pub fn compare(baseline: &Summary, now: &Summary, slack: Slack) -> Vec<Worse> {
     let mut worse = Vec::new();
     for (name, stat) in &now.stats {
-        let base = baseline.stats.get(name).map_or(0.0, |s| s.mean);
+        let base = match baseline.stats.get(name) {
+            Some(s) => s.mean,
+            None if SAMPLED_FAMILIES.iter().any(|f| name.starts_with(f)) => continue,
+            None => 0.0,
+        };
         let is_hatch = name.starts_with("hatch.");
         let grew = if is_hatch {
             stat.mean > base
@@ -358,8 +434,62 @@ mod tests {
     fn json_round_trip() {
         let mut s = run(&[(10, 5, 1)]).summary();
         s.stubs.insert("SomeCall".into(), 3);
+        s.build = "0123456789ab-dirty".into();
         assert_eq!(Summary::from_json(&s.to_json()).unwrap(), s);
         assert!(Summary::from_json("{}").is_err());
+    }
+
+    #[test]
+    fn a_summary_without_a_build_still_reads() {
+        let s = Summary::from_json(r#"{"frames": 2, "stats": {}}"#).unwrap();
+        assert_eq!((s.build.as_str(), s.frames), ("", 2));
+    }
+
+    #[test]
+    fn memory_stats_cover_sampled_frames_only() {
+        let mut r = Recorder::new();
+        r.memory(100, Some(1000));
+        r.end_frame();
+        // Not sampled: not a zero in the statistics.
+        r.end_frame();
+        r.memory(300, None);
+        r.end_frame();
+        let s = r.summary();
+        let heap = s.stats["mem.rust_heap_bytes"];
+        assert_eq!((heap.mean, heap.max), (200.0, 300.0));
+        assert_eq!(s.stats["mem.host_rss_bytes"].mean, 1000.0);
+        assert_eq!(r.frames()[1].rust_heap_bytes, None);
+        // A run that never sampled has no memory lines at all.
+        assert!(!run(&[(1, 0, 0)])
+            .summary()
+            .stats
+            .contains_key("mem.rust_heap_bytes"));
+    }
+
+    #[test]
+    fn pace_stats_are_one_value_per_spread() {
+        use std::time::{Duration, Instant};
+        let ms = Duration::from_millis;
+        let mut pacing = Pacing::new(ms(16)).unwrap();
+        let mut r = Recorder::new();
+        assert!(!r.summary().stats.contains_key("pace.p99_ms"));
+        let t = Instant::now();
+        for (i, d) in [0, 16, 32, 80, 96].into_iter().enumerate() {
+            pacing.mark(t + ms(d));
+            // Two summaries: the first after the 48 ms hitch.
+            if i == 3 {
+                r.pace(pacing.take().unwrap());
+            }
+        }
+        r.pace(pacing.take().unwrap());
+        assert_eq!(r.spreads().len(), 2);
+        let s = r.summary();
+        assert_eq!(s.stats["pace.hitches"].total, 1.0);
+        assert_eq!(s.stats["pace.hitches"].max, 1.0);
+        assert_eq!(s.stats["pace.p99_ms"].max, 48.0);
+        assert_eq!(s.stats["pace.p99_ms"].mean, 32.0);
+        assert_eq!(s.stats["pace.p50_ms"].total, 32.0);
+        assert_eq!(s.stats["pace.max_ms"].max, 48.0);
     }
 
     #[test]
@@ -390,6 +520,43 @@ mod tests {
         let w = compare(&base, &now, Slack::default());
         assert_eq!(w.len(), 1);
         assert!(w[0].counter.contains("NewCall"));
+    }
+
+    #[test]
+    fn a_baseline_from_before_memory_and_pacing_is_still_compared() {
+        // Saved before builds, memory and pacing were recorded.
+        let old = r#"{"frames": 2, "stats": {
+            "copied.Texture": {"mean": 100.0, "p95": 100.0, "max": 100.0, "total": 200.0},
+            "hatch.DrawDropped": {"mean": 0.0, "p95": 0.0, "max": 0.0, "total": 0.0}
+        }, "stubs": {}}"#;
+        let base = Summary::from_json(old).unwrap();
+        let mut r = run(&[(100, 0, 0), (100, 0, 1)]);
+        r.memory(1 << 20, Some(1 << 24));
+        let interval = std::time::Duration::from_millis(16);
+        let mut pacing = Pacing::new(interval).unwrap();
+        let t = std::time::Instant::now();
+        pacing.mark(t);
+        pacing.mark(t + 3 * interval);
+        r.pace(pacing.take().unwrap());
+        r.end_frame();
+        let now = r.summary();
+        assert!(now.stats.contains_key("mem.rust_heap_bytes"));
+        assert!(now.stats.contains_key("pace.hitches"));
+        let w = compare(&base, &now, Slack::default());
+        let names: Vec<_> = w.iter().map(|w| w.counter.as_str()).collect();
+        // The new hatch is still caught; the unmeasured families are not.
+        assert_eq!(names, ["hatch.DrawDropped"], "{w:?}");
+        // Once a baseline has them, they are compared.
+        let mut grown = now.clone();
+        for stat in grown.stats.values_mut() {
+            stat.mean *= 2.0;
+        }
+        let w = compare(&now, &grown, Slack::default());
+        assert!(
+            w.iter().any(|w| w.counter == "mem.rust_heap_bytes"),
+            "{w:?}"
+        );
+        assert!(w.iter().any(|w| w.counter == "pace.max_ms"), "{w:?}");
     }
 
     #[test]
