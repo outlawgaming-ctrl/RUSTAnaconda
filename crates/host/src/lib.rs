@@ -17,8 +17,8 @@
 pub mod log;
 pub mod synthetic;
 
-use anaconda_compare::capture::CaptureSpec;
-use anaconda_measure::{Recorder, Summary};
+use anaconda_compare::capture::{CaptureSpec, DIR_SWITCH, FRAMES_SWITCH};
+use anaconda_measure::{Recorder, Summary, OUT_SWITCH};
 use anaconda_stub::{Policy, Sink, StubLog};
 use anaconda_switch::Switches;
 use std::path::{Path, PathBuf};
@@ -55,11 +55,8 @@ impl Run {
         let stubs_word = switches.choice("ANACONDA_STUBS");
         let policy = Policy::from_switch(stubs_word)
             .ok_or_else(|| format!("ANACONDA_STUBS={stubs_word} has no stub policy"))?;
-        let capture = CaptureSpec::parse(
-            switches.text("ANACONDA_CAPTURE_FRAMES"),
-            switches.text("ANACONDA_CAPTURE_DIR"),
-        )?;
-        let measure_out = switches.text("ANACONDA_MEASURE_OUT").map(PathBuf::from);
+        let capture = CaptureSpec::parse(switches.text(FRAMES_SWITCH), switches.text(DIR_SWITCH))?;
+        let measure_out = switches.text(OUT_SWITCH).map(PathBuf::from);
         Ok(Run {
             stubs: StubLog::with_sink(policy, stub_sink),
             measure: Recorder::new(),

@@ -1,27 +1,35 @@
 //! `anaconda-compare`: diff and blink two frames from the command line.
 
-use anaconda_compare::capture::{compare_dirs, FrameResult};
+use anaconda_compare::capture::{compare_dirs, FrameResult, DEFAULT_BLINK_MS, DIR_SWITCH};
 use anaconda_compare::{diff, load_png, save_blink, save_png, side_by_side, Tolerance};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-const USAGE: &str = "\
+/// The usage text, with the defaults the code actually uses.
+fn usage() -> String {
+    let tol = Tolerance::default();
+    format!(
+        "\
 usage:
   anaconda-compare diff <expected.png> <actual.png> [--out sheet.png] [--channel N] [--max-bad F]
-      Prints how many pixels differ by more than N (default 8) in any of R, G, B.
-      Exits 1 when more than fraction F (default 0.001) of pixels differ.
+      Prints how many pixels differ by more than N (default {channel}) in any of R, G, B.
+      Exits 1 when more than fraction F (default {max_bad}) of pixels differ.
       --out writes expected | actual | diff side by side (bad pixels in red).
   anaconda-compare blink <a.png> <b.png> --out blink.png [--ms N]
-      Writes an animated PNG flipping between a and b every N ms (default 500).
+      Writes an animated PNG flipping between a and b every N ms (default {DEFAULT_BLINK_MS}).
   anaconda-compare dirs <build-a captures> <build-b captures> [--channel N] [--max-bad F]
       Compares every frame-NNNNNN.png of two builds' capture folders
-      (ANACONDA_CAPTURE_DIR). Exits 1 when any frame fails or is in one folder only.";
+      ({DIR_SWITCH}). Exits 1 when any frame fails or is in one folder only.",
+        channel = tol.channel,
+        max_bad = tol.max_bad_fraction,
+    )
+}
 
 fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("anaconda-compare: {e}\n\n{USAGE}");
+            eprintln!("anaconda-compare: {e}\n\n{}", usage());
             ExitCode::from(2)
         }
     }
@@ -31,7 +39,7 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
     let mut files = Vec::new();
     let mut out = None;
     let mut tol = Tolerance::default();
-    let mut ms = 500u16;
+    let mut ms = DEFAULT_BLINK_MS;
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
         let mut val = || it.next().ok_or(format!("{a} needs a value"));
@@ -93,7 +101,7 @@ fn compare_capture_dirs(
     b: &std::path::Path,
     tol: &Tolerance,
 ) -> Result<ExitCode, String> {
-    let results = compare_dirs(a, b, tol)?;
+    let results = compare_dirs(a, b, tol, None)?;
     if results.is_empty() {
         return Err("no frame-NNNNNN.png files in either folder".into());
     }
@@ -103,6 +111,7 @@ fn compare_capture_dirs(
                 name,
                 pass,
                 bad_fraction,
+                ..
             } => println!(
                 "{}: {name} ({:.4}% of pixels differ)",
                 if *pass { "PASS" } else { "FAIL" },

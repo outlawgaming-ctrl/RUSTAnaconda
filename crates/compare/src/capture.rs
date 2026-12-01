@@ -1,9 +1,14 @@
 //! Which frames a run saves, and the file names both the capturing run and
 //! the comparison use, so two builds' capture folders line up frame by frame.
 
-use crate::{diff, load_png, save_png, Image, Tolerance};
+use crate::{diff, load_png, save_blink, save_png, side_by_side, Image, Tolerance};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+
+/// Switch that lists the frames to save.
+pub const FRAMES_SWITCH: &str = "ANACONDA_CAPTURE_FRAMES";
+/// Switch that names the folder they are saved in.
+pub const DIR_SWITCH: &str = "ANACONDA_CAPTURE_DIR";
 
 /// The frames to save and where.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,17 +30,28 @@ impl CaptureSpec {
             .filter(|s| !s.is_empty())
             .map(|s| {
                 s.parse::<u64>()
-                    .map_err(|_| format!("ANACONDA_CAPTURE_FRAMES: {s:?} is not a frame number"))
+                    .map_err(|_| format!("{FRAMES_SWITCH}: {s:?} is not a frame number"))
             })
             .collect::<Result<BTreeSet<_>, _>>()?;
         if frames.is_empty() {
             return Ok(None);
         }
-        let dir = dir.ok_or("ANACONDA_CAPTURE_FRAMES is set but ANACONDA_CAPTURE_DIR is not")?;
+        let dir = dir.ok_or(format!("{FRAMES_SWITCH} is set but {DIR_SWITCH} is not"))?;
         Ok(Some(CaptureSpec {
             frames,
             dir: PathBuf::from(dir),
         }))
+    }
+
+    /// The switch values that ask a run for this capture: the inverse of
+    /// [`Self::parse`], for a program that starts another one (the
+    /// regression runner).
+    pub fn switch_values(&self) -> [(&'static str, String); 2] {
+        let frames: Vec<String> = self.frames.iter().map(u64::to_string).collect();
+        [
+            (FRAMES_SWITCH, frames.join(",")),
+            (DIR_SWITCH, self.dir.to_string_lossy().into_owned()),
+        ]
     }
 
     /// Whether frame `n` is saved.
@@ -64,6 +80,9 @@ pub fn frame_file_name(n: u64) -> String {
     format!("frame-{n:0FRAME_DIGITS$}.png")
 }
 
+/// Milliseconds each image shows in a blink picture, unless asked otherwise.
+pub const DEFAULT_BLINK_MS: u16 = 500;
+
 /// The result of comparing one frame of two builds.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FrameResult {
@@ -73,6 +92,10 @@ pub enum FrameResult {
         name: String,
         pass: bool,
         bad_fraction: f64,
+        /// Largest per-channel difference anywhere in the frame.
+        max_channel_delta: u8,
+        /// `a | b | diff` side by side, when pictures were asked for.
+        sheet: Option<PathBuf>,
     },
     /// Only one build saved it, or it could not be read.
     Missing { name: String, why: String },
@@ -82,27 +105,75 @@ impl FrameResult {
     pub fn passes(&self) -> bool {
         matches!(self, FrameResult::Compared { pass: true, .. })
     }
+
+    /// The frame's file name.
+    pub fn name(&self) -> &str {
+        match self {
+            FrameResult::Compared { name, .. } | FrameResult::Missing { name, .. } => name,
+        }
+    }
 }
 
 /// Compares every captured frame in `a` with the frame of the same name in
 /// `b` (frame N of two builds). A frame in only one folder is a failure.
-pub fn compare_dirs(a: &Path, b: &Path, tol: &Tolerance) -> Result<Vec<FrameResult>, String> {
+///
+/// With `pictures`, each compared frame also gets `<frame>.sheet.png`
+/// (`a | b | diff`) and `<frame>.blink.png` there; failing to write them is
+/// an error, since the caller asked for them.
+pub fn compare_dirs(
+    a: &Path,
+    b: &Path,
+    tol: &Tolerance,
+    pictures: Option<&Path>,
+) -> Result<Vec<FrameResult>, String> {
     let mut names = frame_names(a)?;
     names.extend(frame_names(b)?);
-    Ok(names
+    names
         .into_iter()
         .map(|name| {
             let pair = load_png(&a.join(&name)).and_then(|x| Ok((x, load_png(&b.join(&name))?)));
-            match pair.and_then(|(x, y)| diff(&x, &y, tol.channel)) {
-                Ok(d) => FrameResult::Compared {
-                    pass: d.passes(tol),
-                    bad_fraction: d.bad_fraction(),
-                    name,
-                },
-                Err(why) => FrameResult::Missing { name, why },
-            }
+            let (x, y) = match pair {
+                Ok(pair) => pair,
+                Err(why) => return Ok(FrameResult::Missing { name, why }),
+            };
+            let d = match diff(&x, &y, tol.channel) {
+                Ok(d) => d,
+                Err(why) => return Ok(FrameResult::Missing { name, why }),
+            };
+            let sheet = match pictures {
+                Some(dir) => Some(save_pictures(dir, &name, &x, &y, &d.image)?),
+                None => None,
+            };
+            Ok(FrameResult::Compared {
+                pass: d.passes(tol),
+                bad_fraction: d.bad_fraction(),
+                max_channel_delta: d.max_channel_delta,
+                sheet,
+                name,
+            })
         })
-        .collect())
+        .collect()
+}
+
+/// Writes the sheet and blink pictures of frame `name`; returns the sheet.
+fn save_pictures(
+    dir: &Path,
+    name: &str,
+    a: &Image,
+    b: &Image,
+    diff_image: &Image,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let stem = name.strip_suffix(".png").unwrap_or(name);
+    let sheet = dir.join(format!("{stem}.sheet.png"));
+    save_png(&sheet, &side_by_side(&[a, b, diff_image]))?;
+    save_blink(
+        &dir.join(format!("{stem}.blink.png")),
+        a,
+        b,
+        DEFAULT_BLINK_MS,
+    )?;
+    Ok(sheet)
 }
 
 fn frame_names(dir: &Path) -> Result<BTreeSet<String>, String> {
@@ -144,6 +215,21 @@ mod tests {
     }
 
     #[test]
+    fn switch_values_parse_back_to_the_same_spec() {
+        let spec = CaptureSpec {
+            frames: [0, 7, 300].into(),
+            dir: PathBuf::from("caps"),
+        };
+        let [(f_name, frames), (d_name, dir)] = spec.switch_values();
+        assert_eq!((f_name, d_name), (FRAMES_SWITCH, DIR_SWITCH));
+        assert_eq!(frames, "0,7,300");
+        assert_eq!(
+            CaptureSpec::parse(Some(&frames), Some(&dir)).unwrap(),
+            Some(spec)
+        );
+    }
+
+    #[test]
     fn names_sort_in_frame_order() {
         assert_eq!(frame_file_name(42), "frame-000042.png");
         assert!(frame_file_name(9) < frame_file_name(10));
@@ -166,7 +252,7 @@ mod tests {
         // An extra frame only build b has.
         save_png(&b.join(frame_file_name(7)), &grey).unwrap();
 
-        let results = compare_dirs(&a, &b, &Tolerance::default()).unwrap();
+        let results = compare_dirs(&a, &b, &Tolerance::default(), None).unwrap();
         let summary: Vec<_> = results
             .iter()
             .map(|r| match r {
@@ -183,7 +269,41 @@ mod tests {
             ]
         );
         assert!(matches!(results[2], FrameResult::Missing { .. }));
+        assert!(results
+            .iter()
+            .all(|r| !matches!(r, FrameResult::Compared { sheet: Some(_), .. })));
         std::fs::remove_dir_all(a).unwrap();
         std::fs::remove_dir_all(b).unwrap();
+    }
+
+    #[test]
+    fn pictures_are_written_when_asked_for() {
+        let (a, b, pics) = (temp_dir("pa"), temp_dir("pb"), temp_dir("pp"));
+        let grey = Image::filled(4, 4, [9, 9, 9, 255]);
+        let mut changed = grey.clone();
+        changed.set_pixel(1, 1, [200, 9, 9, 255]);
+        for (dir, img) in [(&a, &grey), (&b, &changed)] {
+            std::fs::create_dir_all(dir).unwrap();
+            save_png(&dir.join(frame_file_name(3)), img).unwrap();
+        }
+        let results = compare_dirs(&a, &b, &Tolerance::default(), Some(&pics)).unwrap();
+        let FrameResult::Compared {
+            pass,
+            max_channel_delta,
+            sheet: Some(sheet),
+            ..
+        } = &results[0]
+        else {
+            panic!("{results:?}");
+        };
+        assert!(!pass);
+        assert_eq!(*max_channel_delta, 200 - 9);
+        assert_eq!(sheet, &pics.join("frame-000003.sheet.png"));
+        let sheet = load_png(sheet).unwrap();
+        assert_eq!((sheet.width, sheet.height), (4 * 3 + 2 * crate::GAP, 4));
+        assert!(pics.join("frame-000003.blink.png").is_file());
+        for d in [a, b, pics] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
     }
 }

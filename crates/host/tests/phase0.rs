@@ -75,11 +75,11 @@ fn capture_compare_and_baseline() {
         channel: 0,
         max_bad_fraction: 0.0,
     };
-    assert!(compare_dirs(&a, &b, &exact)
+    assert!(compare_dirs(&a, &b, &exact, None)
         .unwrap()
         .iter()
         .all(|r| r.passes()));
-    let changed = compare_dirs(&a, &c, &exact).unwrap();
+    let changed = compare_dirs(&a, &c, &exact, None).unwrap();
     assert_eq!(changed.len(), 2);
     assert!(changed.iter().all(|r| !r.passes()));
 

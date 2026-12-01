@@ -27,6 +27,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
+/// Switch naming the file a run writes its [`Summary`] to. The host reads it;
+/// a program that starts another one (the regression runner) sets it.
+pub const OUT_SWITCH: &str = "ANACONDA_MEASURE_OUT";
+
 /// What a CPU ↔ GPU copy was for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Category {
@@ -165,14 +169,19 @@ impl Recorder {
         &self.done
     }
 
-    /// Statistics over every closed frame.
+    /// Statistics over every closed frame, plus the open frame when anything
+    /// was recorded in it: work counted after the last [`Self::end_frame`]
+    /// (a hatch on the way out, say) must not vanish from the summary, or a
+    /// gate on hatch counts would pass a run that used one.
     pub fn summary(&self) -> Summary {
+        let open = (self.current != Frame::default()).then_some(&self.current);
+        let frames: Vec<&Frame> = self.done.iter().chain(open).collect();
         let mut series: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-        let n = self.done.len();
+        let n = frames.len();
         let mut push = |key: String, i: usize, v: f64| {
             series.entry(key).or_insert_with(|| vec![0.0; n])[i] = v;
         };
-        for (i, f) in self.done.iter().enumerate() {
+        for (i, f) in frames.iter().enumerate() {
             for c in Category::ALL {
                 let copied = f.copied.get(&c).copied().unwrap_or(0);
                 let unchanged = f.unchanged.get(&c).copied().unwrap_or(0);
@@ -331,12 +340,24 @@ impl fmt::Display for Worse {
 /// counters existed must not make every run worse.
 const SAMPLED_FAMILIES: [&str; 2] = ["mem.", "pace."];
 
+/// Counters that are reported but never compared. The host's resident size
+/// is the operating system's figure: it moves by several percent between two
+/// runs of the same build (Windows working-set trimming, loader and runtime
+/// pages), so a slack small enough to catch real growth would fail clean
+/// runs. `mem.rust_heap_bytes` counts our own allocations exactly and is
+/// compared instead.
+const REPORT_ONLY: [&str; 1] = ["mem.host_rss_bytes"];
+
 /// Counters whose mean grew past `slack`, plus any hatch or stub that went
 /// from zero to non-zero (a new hatch is worse at any size). A sampled
-/// counter ([`SAMPLED_FAMILIES`]) the baseline lacks is not compared.
+/// counter ([`SAMPLED_FAMILIES`]) the baseline lacks is not compared, and
+/// [`REPORT_ONLY`] counters never are.
 pub fn compare(baseline: &Summary, now: &Summary, slack: Slack) -> Vec<Worse> {
     let mut worse = Vec::new();
     for (name, stat) in &now.stats {
+        if REPORT_ONLY.contains(&name.as_str()) {
+            continue;
+        }
         let base = match baseline.stats.get(name) {
             Some(s) => s.mean,
             None if SAMPLED_FAMILIES.iter().any(|f| name.starts_with(f)) => continue,
@@ -428,6 +449,24 @@ mod tests {
         let s = Recorder::new().summary();
         assert_eq!(s.frames, 0);
         assert!(s.stats.is_empty());
+    }
+
+    #[test]
+    fn work_in_the_open_frame_is_summarized() {
+        let mut r = run(&[(10, 0, 0)]);
+        // Nothing recorded since the last end_frame: no extra frame.
+        assert_eq!(r.summary().frames, 1);
+        r.hatch(Hatch::CopySkipped);
+        let s = r.summary();
+        assert_eq!(s.frames, 2);
+        assert_eq!(s.stats["hatch.CopySkipped"].total, 1.0);
+        assert_eq!(s.stats["copied.Texture"].total, 10.0);
+
+        let mut only_open = Recorder::new();
+        only_open.hatch(Hatch::DrawDropped);
+        let s = only_open.summary();
+        assert_eq!(s.frames, 1);
+        assert_eq!(s.stats["hatch.DrawDropped"].total, 1.0);
     }
 
     #[test]
@@ -557,6 +596,15 @@ mod tests {
             "{w:?}"
         );
         assert!(w.iter().any(|w| w.counter == "pace.max_ms"), "{w:?}");
+        // Resident size is reported, never compared.
+        assert!(
+            now.stats.contains_key("mem.host_rss_bytes")
+                || cfg!(not(any(target_os = "linux", windows)))
+        );
+        assert!(
+            !w.iter().any(|w| w.counter == "mem.host_rss_bytes"),
+            "{w:?}"
+        );
     }
 
     #[test]

@@ -12,3 +12,7 @@ anaconda-compare = { path = "../compare" }
 anaconda-measure = { path = "../measure" }
 anaconda-stub = { path = "../stub" }
 anaconda-switch = { path = "../switch" }
+
+[dev-dependencies]
+# Runs the host through the regression runner: the program contract test.
+anaconda-regress = { path = "../regress" }
