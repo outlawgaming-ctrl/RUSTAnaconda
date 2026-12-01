@@ -2,8 +2,10 @@
 //! ([`crate::routine`]) are built from, as machine code bytes. Nothing is
 //! assembled at run time; the tests decode every form back with iced.
 //!
-//! Register operands only, plus one memory form (`[base + disp8]`), so
-//! each encoding is a REX prefix, an opcode and a register-direct ModRM.
+//! Register operands, plus two memory forms: `[base + disp8]` for the
+//! zero stores and `[rsp + disp8]` (with its SIB byte) for the stack
+//! slots a routine keeps, so each encoding is a REX prefix, an opcode, a
+//! ModRM and at most a SIB byte and a displacement.
 
 /// A 64-bit general register, by its x86-64 number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +78,8 @@ const MOD_REGISTER: u8 = 0b11;
 const MOD_DISP8: u8 = 0b01;
 /// ModRM.rm value that means a SIB byte follows.
 const RM_SIB: u8 = 0b100;
+/// SIB byte for `[rsp]`: no index, rsp as the base.
+const SIB_RSP: u8 = 0x24;
 const OPERAND_SIZE: u8 = 0x66;
 const TWO_BYTE: u8 = 0x0f;
 
@@ -85,6 +89,9 @@ const PUSH_R64: u8 = 0x50;
 const POP_R64: u8 = 0x58;
 const MOV_R64_IMM64: u8 = 0xb8;
 const MOV_RM_R: u8 = 0x89;
+const MOV_R_RM: u8 = 0x8b;
+const OR_R_RM: u8 = 0x0b;
+const LEA: u8 = 0x8d;
 const AND_RM_R: u8 = 0x21;
 const OR_RM_R: u8 = 0x09;
 /// Group 1 with an 8-bit immediate; /4 is `and`.
@@ -304,6 +311,36 @@ impl Emitter {
         self.raw(&[imm])
     }
 
+    /// A 64-bit operation on `[rsp + disp]`: REX.W, `opcode`, ModRM, SIB.
+    fn rsp_disp8(&mut self, opcode: u8, reg: u8, disp: i8) -> &mut Self {
+        self.bytes.push(rex(true, reg, Gpr::Rsp as u8));
+        self.bytes.push(opcode);
+        self.bytes.push(modrm(MOD_DISP8, reg, RM_SIB));
+        self.bytes.push(SIB_RSP);
+        self.raw(&disp.to_le_bytes())
+    }
+
+    /// `lea rsp, [rsp + disp]`: moves the stack pointer without changing
+    /// a flag.
+    pub fn lea_rsp(&mut self, disp: i8) -> &mut Self {
+        self.rsp_disp8(LEA, Gpr::Rsp as u8, disp)
+    }
+
+    /// `mov dst, qword ptr [rsp + disp]`
+    pub fn load_rsp(&mut self, dst: Gpr, disp: i8) -> &mut Self {
+        self.rsp_disp8(MOV_R_RM, dst as u8, disp)
+    }
+
+    /// `mov qword ptr [rsp + disp], src`
+    pub fn store_rsp(&mut self, disp: i8, src: Gpr) -> &mut Self {
+        self.rsp_disp8(MOV_RM_R, src as u8, disp)
+    }
+
+    /// `or dst, qword ptr [rsp + disp]`
+    pub fn or_rsp(&mut self, dst: Gpr, disp: i8) -> &mut Self {
+        self.rsp_disp8(OR_R_RM, dst as u8, disp)
+    }
+
     /// `mov qword ptr [base + disp], 0`.
     ///
     /// # Panics
@@ -508,6 +545,43 @@ mod tests {
                 assert_eq!(i.memory_base(), gpr(r));
                 assert_eq!(i.memory_displacement64(), disp as i64 as u64);
                 assert_eq!(i.immediate32to64(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn stack_slot_forms_name_rsp_and_their_displacement() {
+        let i = encoded(|e| {
+            e.lea_rsp(-64);
+        });
+        assert_eq!(
+            (i.code(), i.op0_register()),
+            (Code::Lea_r64_m, Register::RSP)
+        );
+        assert_eq!(
+            (i.memory_base(), i.memory_displacement64()),
+            (Register::RSP, -64i64 as u64)
+        );
+        for r in ALL {
+            for disp in [0i8, 8, 64, 72, -8] {
+                for (op, code, memory_operand) in [
+                    (
+                        Emitter::load_rsp as fn(&mut Emitter, Gpr, i8) -> &mut Emitter,
+                        Code::Mov_r64_rm64,
+                        1,
+                    ),
+                    (Emitter::or_rsp, Code::Or_r64_rm64, 1),
+                    (|e, r, d| e.store_rsp(d, r), Code::Mov_rm64_r64, 0),
+                ] {
+                    let i = encoded(|e| {
+                        op(e, r, disp);
+                    });
+                    let register = i.op_register(1 - memory_operand);
+                    assert_eq!((i.code(), register), (code, gpr(r)));
+                    assert_eq!(i.memory_base(), Register::RSP);
+                    assert_eq!(i.memory_index(), Register::None);
+                    assert_eq!(i.memory_displacement64(), disp as i64 as u64);
+                }
             }
         }
     }

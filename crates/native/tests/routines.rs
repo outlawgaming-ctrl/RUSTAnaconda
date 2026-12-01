@@ -19,6 +19,8 @@ use std::arch::x86_64::__m128i;
 
 /// `ret`, where the routine's jump back lands.
 const RET: u8 = 0xc3;
+/// `jmp r11`: the way out for a routine run on a stack of the test's own.
+const JMP_R11: [u8; 3] = [0x41, 0xff, 0xe3];
 /// Registers an SSE encoding without EVEX names.
 const XMM_COUNT: usize = 16;
 /// Values per field combination.
@@ -87,14 +89,19 @@ struct Mapped {
 
 impl Mapped {
     fn new(routine: &[u8]) -> Mapped {
+        Mapped::with_exit(routine, &[RET])
+    }
+
+    /// The routine with its jump back aimed at `exit`, at the page's end.
+    fn with_exit(routine: &[u8], exit: &[u8]) -> Mapped {
         let mut space = Space::reserve(0, PAGE_SIZE, Placement::Moved).unwrap();
         let base = space.base();
-        let ret_at = PAGE_SIZE - 1;
+        let exit_at = PAGE_SIZE - exit.len();
         let bytes = space.bytes_mut();
         bytes[..routine.len()].copy_from_slice(routine);
-        let back = jmp_rel32(base + routine.len() as u64, base + ret_at as u64).unwrap();
+        let back = jmp_rel32(base + routine.len() as u64, base + exit_at as u64).unwrap();
         bytes[routine.len()..routine.len() + JMP_REL32_SIZE].copy_from_slice(&back);
-        bytes[ret_at] = RET;
+        bytes[exit_at..].copy_from_slice(exit);
         space
             .protect(0..PAGE_SIZE, Protection::ReadExecute)
             .unwrap();
@@ -407,4 +414,96 @@ fn clzero_with_a_32_bit_address_uses_eax() {
     let buffer = &mut space.bytes_mut()[..LINES * LINE];
     let address = va + LINE as u64 + 5;
     check_clzero(&mapped, buffer, va, HIGH_GARBAGE | address, address);
+}
+
+/// Runs `mapped` (a `clzero` routine ending in `jmp r11`) with rsp at
+/// `rsp`, on a stack of the test's own, and `gpr` and `flags` set; returns
+/// the registers and flags after it.
+fn run_on_stack(
+    mapped: &Mapped,
+    rsp: u64,
+    gpr: [u64; GPR_COUNT],
+    flags: u64,
+) -> ([u64; GPR_COUNT], u64) {
+    let mut g = gpr;
+    let flags_out: u64;
+    // SAFETY: rsp moves to a writable page the test owns and back; the
+    // routine keeps it balanced and leaves through `jmp r11` to the label,
+    // and every register it may change is an operand here. r12 holds the
+    // host rsp meanwhile. The flags set keep DF clear.
+    unsafe {
+        asm!(
+            "mov r12, rsp",
+            "mov rsp, {stack}",
+            "push {set}",
+            "popfq",
+            "lea r11, [rip + 2f]",
+            "jmp {f}",
+            "2:",
+            "pushfq",
+            "pop {after}",
+            "mov rsp, r12",
+            f = in(reg) mapped.space.base(),
+            stack = in(reg) rsp,
+            set = in(reg) flags,
+            after = out(reg) flags_out,
+            out("r11") _,
+            out("r12") _,
+            inout("rax") g[0],
+            inout("rcx") g[1],
+            inout("rdx") g[2],
+            inout("r8") g[3],
+            inout("r9") g[4],
+        );
+    }
+    (g, flags_out)
+}
+
+#[test]
+fn clzero_keeps_its_saves_when_the_line_holds_the_stack() {
+    /// `clzero`
+    const CLZERO: [u8; 3] = [0x0f, 0x01, 0xfc];
+    /// rsp, as an offset in the stack page: 16 mod 64, so the line
+    /// holding it also holds bytes below it.
+    const RSP_AT: usize = PAGE_SIZE / 2 + 16;
+    /// Addresses from this far below rsp, past the routine's frame, up to
+    /// a line above it.
+    const BELOW: usize = 3 * LINE;
+    let i = Decoder::new(64, &CLZERO, DecoderOptions::AMD).decode();
+    let Ok(Replacement::Routine(routine)) = replacement(&i) else {
+        panic!("clzero has a routine");
+    };
+    let mapped = Mapped::with_exit(&routine, &JMP_R11);
+    let mut stack = Space::reserve(0, PAGE_SIZE, Placement::Moved).unwrap();
+    let base = stack.base();
+    let rsp = base + RSP_AT as u64;
+    let mut rng = Rng(0x5851_f42d_4c95_7f2d);
+    for flags in [FLAGS_SET, FLAGS_CLEAR] {
+        for k in 0..BELOW + LINE {
+            let rax = rsp - BELOW as u64 + k as u64;
+            stack.bytes_mut().fill(FILL);
+            let mut gpr = rng.state(flags).gpr;
+            gpr[0] = rax;
+            let (after, flags_out) = run_on_stack(&mapped, rsp, gpr, flags);
+            assert_eq!(
+                after,
+                gpr,
+                "registers, rax at rsp{:+}",
+                k as i64 - BELOW as i64
+            );
+            assert_eq!(
+                flags_out & ARITHMETIC_FLAGS,
+                flags & ARITHMETIC_FLAGS,
+                "flags, rax at rsp{:+}",
+                k as i64 - BELOW as i64
+            );
+            // At and above rsp, exactly the line is zero; below it is dead.
+            let line = model::clzero_line(rax);
+            for (at, &b) in stack.bytes_mut().iter().enumerate().skip(RSP_AT) {
+                let va = base + at as u64;
+                let want = if line.contains(&va) { 0 } else { FILL };
+                assert_eq!(b, want, "byte at rsp+{} with rax {rax:#x}", at - RSP_AT);
+            }
+        }
+    }
 }

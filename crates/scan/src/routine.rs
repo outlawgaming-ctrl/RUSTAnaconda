@@ -25,9 +25,15 @@
 //!   register form's are bits 5:0 and 13:8 of the source's low quadword);
 //!   the same undefined cases, the same choice for the upper quadword.
 //! - **`clzero`** zeroes the naturally aligned 64-byte line holding the
-//!   address in rAX (eAX with an address-size prefix). The routine stores
-//!   eight zero quadwords there; the memory effect is the same. Like the
-//!   original it faults on an address it may not write.
+//!   address in rAX (eAX with an address-size prefix). The routine
+//!   stores eight zero quadwords there. The line may hold the routine's
+//!   own saved rcx and flags, which sit below the title's rsp, so it
+//!   keeps each of them twice, [`CLZERO_LINE`] bytes apart: no line holds
+//!   both copies of a byte, and after the stores each value is the two
+//!   copies or-ed (a zeroed copy adds nothing). Every byte at or above
+//!   the title's rsp ends as `clzero` leaves it; bytes below it are dead
+//!   (Windows x64 has no red zone), and the routine's frame there may
+//!   differ. Like the original it faults on an address it may not write.
 //! - **`monitorx`** arms address monitoring for a later `mwaitx` and
 //!   changes no register, flag or memory: it becomes NOPs of the same
 //!   length. Its fault on an unusable address is not kept.
@@ -53,8 +59,16 @@ const FIELD_MASK: u8 = 0x3f;
 const INDEX_SHIFT: u8 = 8;
 /// Bytes of a cache line `clzero` zeroes.
 pub const CLZERO_LINE: u64 = 64;
-/// Bytes of one zero store `clzero`'s routine makes.
+/// Bytes of one zero store `clzero`'s routine makes, and of a stack slot.
 const QWORD_BYTES: i8 = 8;
+/// `clzero`'s routine frame, from its rsp: the saved flags and rcx, then
+/// their copies [`CLZERO_LINE`] bytes higher, just below the title's rsp.
+const SAVED_FLAGS: i8 = 0;
+const SAVED_RCX: i8 = QWORD_BYTES;
+const COPY_DISTANCE: i8 = CLZERO_LINE as i8;
+/// Bytes the routine moves rsp down before its two pushes: the copies
+/// take the frame's top 16 bytes, up to the title's rsp.
+const CLZERO_GAP: i8 = COPY_DISTANCE;
 /// The 64-bit lanes of an xmm register.
 const LOW_LANE: u8 = 0;
 const HIGH_LANE: u8 = 1;
@@ -255,10 +269,18 @@ fn extract(dst: Xmm, fields: Fields) -> Vec<u8> {
     e.into_bytes()
 }
 
-/// `clzero`, with a 64-bit (`wide`) or 32-bit address in rAX.
+/// `clzero`, with a 64-bit (`wide`) or 32-bit address in rAX. The line
+/// may hold the saved rcx and flags (see the module doc), so each is kept
+/// twice, [`COPY_DISTANCE`] bytes apart, and restored as the two copies
+/// or-ed. Every save stays at or above rsp while it is live.
 fn clzero(wide: bool) -> Vec<u8> {
     let mut e = Emitter::new();
-    e.pushfq().push(Gpr::Rcx);
+    e.lea_rsp(-CLZERO_GAP)
+        .push(Gpr::Rcx)
+        .pushfq()
+        .store_rsp(SAVED_RCX + COPY_DISTANCE, Gpr::Rcx)
+        .load_rsp(Gpr::Rcx, SAVED_FLAGS)
+        .store_rsp(SAVED_FLAGS + COPY_DISTANCE, Gpr::Rcx);
     if wide {
         e.mov(Gpr::Rcx, Gpr::Rax);
     } else {
@@ -268,7 +290,15 @@ fn clzero(wide: bool) -> Vec<u8> {
     for disp in (0..CLZERO_LINE as i8).step_by(QWORD_BYTES as usize) {
         e.store_zero_qword(Gpr::Rcx, disp);
     }
-    e.pop(Gpr::Rcx).popfq();
+    e.load_rsp(Gpr::Rcx, SAVED_FLAGS)
+        .or_rsp(Gpr::Rcx, SAVED_FLAGS + COPY_DISTANCE)
+        .store_rsp(SAVED_FLAGS, Gpr::Rcx)
+        .load_rsp(Gpr::Rcx, SAVED_RCX)
+        .or_rsp(Gpr::Rcx, SAVED_RCX + COPY_DISTANCE)
+        .popfq()
+        // popfq took the flags slot; lea drops the rcx slot and the gap
+        // and changes no flag.
+        .lea_rsp(QWORD_BYTES + CLZERO_GAP);
     e.into_bytes()
 }
 
@@ -361,7 +391,6 @@ mod tests {
     const MONITORX_32: [u8; 4] = [0x67, 0x0f, 0x01, 0xfa];
     /// `rdpid rax`: no replacement is written for it.
     const RDPID: [u8; 4] = [0xf3, 0x0f, 0xc7, 0xf8];
-
     #[test]
     fn fields_follow_the_apm() {
         assert_eq!((field_len(0), field_len(1), field_len(63)), (64, 1, 63));
