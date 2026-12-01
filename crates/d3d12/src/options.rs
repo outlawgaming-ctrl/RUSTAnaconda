@@ -1,0 +1,146 @@
+//! What the run's switches ask of the GPU: which presenter, how presents
+//! meet the vertical blank, and whether the debug layer runs. Parsed once,
+//! at start, and passed to whoever builds the presenter.
+
+use anaconda_switch::Switches;
+
+/// Switch choosing the presenter.
+pub const PRESENTER_SWITCH: &str = "ANACONDA_PRESENTER";
+/// Switch choosing vertical-blank waits or tearing.
+pub const SYNC_SWITCH: &str = "ANACONDA_D3D12_SYNC";
+/// Switch turning on the debug layer and DRED.
+pub const DEBUG_SWITCH: &str = "ANACONDA_D3D12_DEBUG";
+
+/// How frames reach the window, from [`PRESENTER_SWITCH`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresenterChoice {
+    /// The D3D12 presenter; the CPU one only when it cannot be made.
+    D3d12,
+    /// The CPU presenter, on purpose: counted as a fallback all the same.
+    Cpu,
+}
+
+impl PresenterChoice {
+    /// The choice a switch word names.
+    pub fn from_word(word: &str) -> Option<PresenterChoice> {
+        match word {
+            "d3d12" => Some(PresenterChoice::D3d12),
+            "cpu" => Some(PresenterChoice::Cpu),
+            _ => None,
+        }
+    }
+}
+
+/// How a D3D12 present meets the display, from [`SYNC_SWITCH`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncMode {
+    /// Each present waits for a vertical blank: no tearing.
+    Vsync,
+    /// Presents are shown at once, tearing, where the display allows it
+    /// (flip model, `DXGI_FEATURE_PRESENT_ALLOW_TEARING`); otherwise they
+    /// wait as [`SyncMode::Vsync`] does, counted as a hatch.
+    Tearing,
+}
+
+impl SyncMode {
+    /// The mode a switch word names.
+    pub fn from_word(word: &str) -> Option<SyncMode> {
+        match word {
+            "vsync" => Some(SyncMode::Vsync),
+            "tearing" => Some(SyncMode::Tearing),
+            _ => None,
+        }
+    }
+}
+
+/// Everything the switches say about the GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    pub presenter: PresenterChoice,
+    pub sync: SyncMode,
+    /// The D3D12 debug layer and DRED, from [`DEBUG_SWITCH`].
+    pub debug: bool,
+}
+
+impl Options {
+    /// The options the run's switches ask for.
+    pub fn from_switches(switches: &Switches) -> Result<Options, String> {
+        let word = switches.choice(PRESENTER_SWITCH);
+        let presenter = PresenterChoice::from_word(word)
+            .ok_or_else(|| format!("{PRESENTER_SWITCH}={word} names no presenter"))?;
+        let word = switches.choice(SYNC_SWITCH);
+        let sync = SyncMode::from_word(word)
+            .ok_or_else(|| format!("{SYNC_SWITCH}={word} names no sync mode"))?;
+        Ok(Options {
+            presenter,
+            sync,
+            debug: switches.flag(DEBUG_SWITCH),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anaconda_switch::{Default as SwitchDefault, REGISTRY};
+
+    fn words(name: &str) -> &'static [&'static str] {
+        let switch = REGISTRY
+            .iter()
+            .find(|s| s.name == name)
+            .expect("registered");
+        let SwitchDefault::Choice(words) = switch.default else {
+            panic!("{name} is a choice");
+        };
+        words
+    }
+
+    fn switches(pairs: &[(&str, &str)]) -> Switches {
+        Switches::from_vars(
+            REGISTRY,
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn every_registered_word_has_a_meaning() {
+        for word in words(PRESENTER_SWITCH) {
+            assert!(PresenterChoice::from_word(word).is_some(), "{word}");
+        }
+        for word in words(SYNC_SWITCH) {
+            assert!(SyncMode::from_word(word).is_some(), "{word}");
+        }
+        assert_eq!(SyncMode::from_word("Tearing"), None);
+        assert_eq!(PresenterChoice::from_word(""), None);
+    }
+
+    #[test]
+    fn defaults_are_d3d12_with_vsync_and_no_debug_layer() {
+        assert_eq!(
+            Options::from_switches(&Switches::defaults()),
+            Ok(Options {
+                presenter: PresenterChoice::D3d12,
+                sync: SyncMode::Vsync,
+                debug: false,
+            })
+        );
+    }
+
+    #[test]
+    fn each_switch_reaches_its_option() {
+        let s = switches(&[
+            (PRESENTER_SWITCH, "cpu"),
+            (SYNC_SWITCH, "tearing"),
+            (DEBUG_SWITCH, "1"),
+        ]);
+        assert_eq!(
+            Options::from_switches(&s),
+            Ok(Options {
+                presenter: PresenterChoice::Cpu,
+                sync: SyncMode::Tearing,
+                debug: true,
+            })
+        );
+    }
+}

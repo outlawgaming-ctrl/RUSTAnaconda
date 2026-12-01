@@ -1,0 +1,115 @@
+//! `anaconda-d3d12`: the host's GPU, D3D12 (port plan C8, `docs/design.md`
+//! §5 step 3).
+//!
+//! - A `GpuContext` holds one device on an adapter enumerated once and
+//!   passed around (no statics), at the lowest feature level the work
+//!   needs. `ANACONDA_D3D12_DEBUG=1` turns on the debug layer and DRED.
+//! - Each queue has one submitter thread; its timeline fence is waited on
+//!   with `SetEventOnCompletion` and a blocking wait, never a spin, and a
+//!   watch thread per fence logs a submission the GPU has not finished
+//!   after a second ([`watch`]).
+//! - The `D3D12Presenter` implements [`anaconda_window::Presenter`]: a
+//!   flip-model swapchain (`FLIP_DISCARD`), non-sRGB, frame latency 2
+//!   through its waitable object, tearing as a mode of its own
+//!   (`ANACONDA_D3D12_SYNC`), resize and device removal handled by making
+//!   things again (the removal recorded with its reason). CPU frames go
+//!   through a persistent upload ring ([`upload_ring`]) and a letterboxed
+//!   GPU blit ([`placement`]); nothing is read back.
+//! - [`attach`] hands the presenter to the window, or leaves frames on the
+//!   CPU presenter, counted as `PresentFallback`.
+//!
+//! Everything that can be decided without a GPU (switch parsing, ring
+//! sub-allocation, frame slots, letterbox placement, the hang watch,
+//! present results) is in modules built and unit tested on every platform.
+//! The D3D12 code builds on Windows only; its tests run on WARP, headless.
+
+pub mod fence_ring;
+pub mod options;
+pub mod placement;
+pub mod removal;
+pub mod upload_ring;
+pub mod watch;
+
+#[cfg(windows)]
+pub mod gpu;
+
+#[cfg(windows)]
+pub use gpu::context::{Adapter, AdapterKind, GpuContext};
+#[cfg(windows)]
+pub use gpu::offscreen::Offscreen;
+#[cfg(windows)]
+pub use gpu::presenter::{make_presenter, D3D12Presenter};
+pub use options::{Options, PresenterChoice, SyncMode};
+
+use anaconda_measure::{Hatch, HatchTally};
+use anaconda_window::Link;
+use std::sync::Arc;
+
+/// Has the window present through the presenter `options` choose, and
+/// blocks until it answers. The D3D12 presenter is made on the window's
+/// thread on the fastest hardware adapter; when that fails (no adapter, no
+/// device, not Windows) frames stay on the CPU presenter, counted as
+/// [`Hatch::PresentFallback`] in `hatches` (the window's tally) and
+/// returned as the error. [`PresenterChoice::Cpu`] leaves them there on
+/// purpose, counted all the same: the CPU copies every frame either way.
+pub fn attach(link: &Link, options: Options, hatches: Arc<HatchTally>) -> Result<(), String> {
+    match options.presenter {
+        PresenterChoice::Cpu => {
+            hatches.add(Hatch::PresentFallback);
+            Ok(())
+        }
+        PresenterChoice::D3d12 => attach_d3d12(link, options, hatches),
+    }
+}
+
+#[cfg(windows)]
+fn attach_d3d12(link: &Link, options: Options, hatches: Arc<HatchTally>) -> Result<(), String> {
+    match Adapter::enumerate(AdapterKind::Hardware, options.debug) {
+        // A failed hand-over is counted by the link.
+        Ok(adapter) => link.attach(make_presenter(adapter, options, hatches)),
+        Err(e) => {
+            hatches.add(Hatch::PresentFallback);
+            Err(e)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_d3d12(_link: &Link, _options: Options, hatches: Arc<HatchTally>) -> Result<(), String> {
+    hatches.add(Hatch::PresentFallback);
+    Err("the D3D12 presenter needs Windows".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(presenter: PresenterChoice) -> Options {
+        Options {
+            presenter,
+            sync: SyncMode::Vsync,
+            debug: false,
+        }
+    }
+
+    #[test]
+    fn the_cpu_presenter_chosen_is_counted_as_a_fallback() {
+        let hatches = Arc::new(HatchTally::new());
+        let link = Link::new(hatches.clone());
+        assert_eq!(
+            attach(&link, options(PresenterChoice::Cpu), hatches.clone()),
+            Ok(())
+        );
+        assert_eq!(hatches.get(Hatch::PresentFallback), 1);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn without_windows_d3d12_falls_back_counted() {
+        let hatches = Arc::new(HatchTally::new());
+        let link = Link::new(hatches.clone());
+        let e = attach(&link, options(PresenterChoice::D3d12), hatches.clone()).unwrap_err();
+        assert!(e.contains("Windows"), "{e}");
+        assert_eq!(hatches.get(Hatch::PresentFallback), 1);
+    }
+}
