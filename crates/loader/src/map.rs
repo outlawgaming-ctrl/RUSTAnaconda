@@ -3,11 +3,16 @@
 use crate::pe::Executable;
 use crate::LoadError;
 
+/// Bytes a DIR64 relocation rewrites.
+const FIXUP_SIZE: usize = 8;
+
 /// The executable laid out at `base`: headers and sections at their RVAs,
 /// uninitialised space zeroed, relocations applied for `base`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
+    /// The address the image was laid out for.
     pub base: u64,
+    /// The image's memory, `size_of_image` bytes from `base`.
     pub bytes: Vec<u8>,
 }
 
@@ -16,7 +21,7 @@ impl Image {
     pub fn u64_at(&self, rva: u32) -> Option<u64> {
         let at = rva as usize;
         Some(u64::from_le_bytes(
-            self.bytes.get(at..at + 8)?.try_into().ok()?,
+            self.bytes.get(at..at + FIXUP_SIZE)?.try_into().ok()?,
         ))
     }
 }
@@ -36,28 +41,26 @@ impl Executable<'_> {
                 ),
             });
         }
+        // parse() capped size_of_image at MAX_SIZE_OF_IMAGE.
         let mut bytes = vec![0u8; self.size_of_image as usize];
-        let headers = (self.size_of_headers as usize)
-            .min(self.file.len())
-            .min(bytes.len());
+        let headers = (self.size_of_headers as usize).min(self.file.len());
         bytes[..headers].copy_from_slice(&self.file[..headers]);
         for s in &self.sections {
-            // Raw data past the virtual size is file padding, not image.
-            let len = s.raw_size.min(s.memory_size()) as usize;
-            let src = self
-                .bytes()
-                .slice(s.raw_offset as usize, len, "section data")?;
+            let len = s.file_backed_size() as usize;
+            if len == 0 {
+                // No file data (a .bss-style section): its raw offset means nothing.
+                continue;
+            }
+            let src = &self.file[s.raw_offset as usize..][..len];
             let dst = s.virtual_address as usize;
             bytes[dst..dst + len].copy_from_slice(src);
         }
         let delta = base.wrapping_sub(self.image_base);
+        // parse() checked every fix-up lies inside the image.
         for &rva in &self.relocations {
-            let at = rva as usize;
-            let slot = bytes.get_mut(at..at + 8).ok_or(LoadError::Malformed {
-                what: "relocation table",
-                detail: format!("fix-up at {rva:#x} is outside the image"),
-            })?;
-            let value = u64::from_le_bytes((&*slot).try_into().unwrap()).wrapping_add(delta);
+            let slot = &mut bytes[rva as usize..][..FIXUP_SIZE];
+            let value =
+                u64::from_le_bytes((&*slot).try_into().expect("8 bytes")).wrapping_add(delta);
             slot.copy_from_slice(&value.to_le_bytes());
         }
         Ok(Image { base, bytes })
@@ -90,7 +93,6 @@ mod tests {
             moved.u64_at(TestPe::DATA_RVA + 8),
             Some(NEW_BASE + TestPe::DATA_RVA as u64)
         );
-        // Code is copied, and the rest of the image is zero.
         assert_eq!(moved.bytes[TestPe::TEXT_RVA as usize], TestPe::CODE[0]);
         assert_eq!(moved.u64_at(TestPe::DATA_RVA + 16), Some(0));
     }

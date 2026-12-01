@@ -1,4 +1,4 @@
-//! PE32+ headers and sections.
+//! PE32+ headers and sections, and reads by RVA through the image's layout.
 
 use crate::bytes::Bytes;
 use crate::imports::{self, ImportDll};
@@ -7,65 +7,111 @@ use crate::tls::{self, Tls};
 use crate::LoadError;
 
 const DOS_MAGIC: u16 = 0x5a4d; // "MZ"
-const DOS_LFANEW_OFFSET: usize = 0x3c;
-const PE_SIGNATURE: &[u8; 4] = b"PE\0\0";
+pub(crate) const DOS_LFANEW: usize = 0x3c;
+pub(crate) const PE_SIGNATURE: &[u8; 4] = b"PE\0\0";
 /// IMAGE_FILE_MACHINE_AMD64: the console's CPU.
 pub const MACHINE_X86_64: u16 = 0x8664;
-const PE32_PLUS_MAGIC: u16 = 0x20b;
-const COFF_HEADER_SIZE: usize = 20;
-const SECTION_HEADER_SIZE: usize = 40;
+pub(crate) const PE32_PLUS_MAGIC: u16 = 0x20b;
+pub(crate) const COFF_HEADER_SIZE: usize = 20;
+pub(crate) const SECTION_HEADER_SIZE: usize = 40;
 const SECTION_NAME_SIZE: usize = 8;
-const DATA_DIRECTORY_SIZE: usize = 8;
+pub(crate) const DATA_DIRECTORY_SIZE: usize = 8;
 /// More than this many sections is not a real executable.
-const MAX_SECTIONS: u16 = 96;
+pub(crate) const MAX_SECTIONS: u16 = 96;
 /// The format defines 16 data directories; more is malformed.
-const MAX_DATA_DIRECTORIES: u32 = 16;
+pub(crate) const MAX_DATA_DIRECTORIES: u32 = 16;
+/// Largest image the loader lays out. Real titles are a few hundred MB in
+/// memory; the cap stops a hostile header from making us allocate 4 GiB.
+pub const MAX_SIZE_OF_IMAGE: u32 = 1 << 30;
 
-// Offsets in the PE32+ optional header.
-const OPT_MAGIC: usize = 0x00;
-const OPT_ENTRY_POINT: usize = 0x10;
-const OPT_IMAGE_BASE: usize = 0x18;
-const OPT_SECTION_ALIGNMENT: usize = 0x20;
-const OPT_FILE_ALIGNMENT: usize = 0x24;
-const OPT_SIZE_OF_IMAGE: usize = 0x38;
-const OPT_SIZE_OF_HEADERS: usize = 0x3c;
-const OPT_SUBSYSTEM: usize = 0x44;
-const OPT_NUMBER_OF_RVA_AND_SIZES: usize = 0x6c;
-const OPT_DATA_DIRECTORIES: usize = 0x70;
+/// Field offsets in the COFF file header.
+pub(crate) mod coff {
+    pub const MACHINE: usize = 0;
+    pub const NUMBER_OF_SECTIONS: usize = 2;
+    pub const SIZE_OF_OPTIONAL_HEADER: usize = 16;
+}
+
+/// Field offsets in the PE32+ optional header.
+pub(crate) mod opt {
+    pub const MAGIC: usize = 0x00;
+    pub const ENTRY_POINT: usize = 0x10;
+    pub const IMAGE_BASE: usize = 0x18;
+    pub const SECTION_ALIGNMENT: usize = 0x20;
+    pub const FILE_ALIGNMENT: usize = 0x24;
+    pub const SIZE_OF_IMAGE: usize = 0x38;
+    pub const SIZE_OF_HEADERS: usize = 0x3c;
+    pub const SUBSYSTEM: usize = 0x44;
+    pub const NUMBER_OF_RVA_AND_SIZES: usize = 0x6c;
+    pub const DATA_DIRECTORIES: usize = 0x70;
+}
+
+/// Field offsets in a section header.
+pub(crate) mod sec {
+    pub const VIRTUAL_SIZE: usize = 8;
+    pub const VIRTUAL_ADDRESS: usize = 12;
+    pub const RAW_SIZE: usize = 16;
+    pub const RAW_OFFSET: usize = 20;
+    pub const CHARACTERISTICS: usize = 36;
+}
 
 /// Indexes of the data directories this loader reads.
 pub mod dir {
+    /// The import table.
     pub const IMPORT: usize = 1;
+    /// The base relocation table.
     pub const BASE_RELOC: usize = 5;
+    /// The TLS directory.
     pub const TLS: usize = 9;
+    /// The delay-load import table.
     pub const DELAY_IMPORT: usize = 13;
 }
 
 /// Section characteristics bits.
 pub mod scn {
+    /// The section holds code.
     pub const CODE: u32 = 0x0000_0020;
+    /// The section holds uninitialised data.
     pub const UNINITIALIZED_DATA: u32 = 0x0000_0080;
+    /// The section's memory may run as code.
     pub const MEM_EXECUTE: u32 = 0x2000_0000;
+    /// The section's memory may be read.
     pub const MEM_READ: u32 = 0x4000_0000;
+    /// The section's memory may be written.
     pub const MEM_WRITE: u32 = 0x8000_0000;
 }
 
 /// One section of the image.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Section {
+    /// Up to 8 bytes of name, such as `.text`.
     pub name: String,
+    /// RVA where the section starts in memory.
     pub virtual_address: u32,
+    /// Bytes the section takes in memory (0 means `raw_size`).
     pub virtual_size: u32,
+    /// File offset of the section's data.
     pub raw_offset: u32,
+    /// Bytes of data in the file, padded to the file alignment.
     pub raw_size: u32,
+    /// `scn` flags.
     pub characteristics: u32,
 }
 
 impl Section {
-    /// Bytes the section takes in memory (raw data may be larger than the
-    /// virtual size when padded to the file alignment).
+    /// Bytes the section takes in memory: its virtual size, or its raw size
+    /// when the virtual size is 0 (as the system loader does).
     pub fn memory_size(&self) -> u32 {
-        self.virtual_size.max(self.raw_size)
+        if self.virtual_size == 0 {
+            self.raw_size
+        } else {
+            self.virtual_size
+        }
+    }
+
+    /// Bytes of file data that land in memory. Raw data past the memory size
+    /// is file-alignment padding and is not loaded; memory past it is zero.
+    pub fn file_backed_size(&self) -> u32 {
+        self.raw_size.min(self.memory_size())
     }
 
     /// The RVA range the section covers in memory.
@@ -74,6 +120,7 @@ impl Section {
         start..start + self.memory_size() as u64
     }
 
+    /// Whether the section's memory may run as code.
     pub fn is_executable(&self) -> bool {
         self.characteristics & scn::MEM_EXECUTE != 0
     }
@@ -82,7 +129,9 @@ impl Section {
 /// One data directory: an RVA range holding a table.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DataDirectory {
+    /// RVA of the table.
     pub rva: u32,
+    /// Size of the table in bytes.
     pub size: u32,
 }
 
@@ -90,21 +139,33 @@ pub struct DataDirectory {
 #[derive(Clone, Debug)]
 pub struct Executable<'a> {
     pub(crate) file: &'a [u8],
+    /// COFF machine type; always [`MACHINE_X86_64`].
     pub machine: u16,
+    /// RVA of the entry point.
     pub entry_rva: u32,
     /// Where the image asks to be placed; relocations move it elsewhere.
     pub image_base: u64,
+    /// Alignment of sections in memory.
     pub section_alignment: u32,
+    /// Alignment of section data in the file.
     pub file_alignment: u32,
+    /// Bytes the whole image takes in memory.
     pub size_of_image: u32,
+    /// Bytes of headers at the start of the file and the image.
     pub size_of_headers: u32,
+    /// Windows subsystem number.
     pub subsystem: u16,
+    /// The data directories present in the header.
     pub directories: Vec<DataDirectory>,
+    /// The sections, in header order.
     pub sections: Vec<Section>,
+    /// Functions imported at load time, by DLL.
     pub imports: Vec<ImportDll>,
+    /// Functions imported on first call, by DLL.
     pub delay_imports: Vec<ImportDll>,
     /// RVAs of the 64-bit addresses to adjust when the image moves.
     pub relocations: Vec<u32>,
+    /// The TLS directory, if any.
     pub tls: Option<Tls>,
 }
 
@@ -113,76 +174,55 @@ impl<'a> Executable<'a> {
     pub fn parse(file: &'a [u8]) -> Result<Executable<'a>, LoadError> {
         let b = Bytes(file);
         if b.u16(0, "DOS header")? != DOS_MAGIC {
-            return Err(LoadError::Malformed {
-                what: "DOS header",
-                detail: "no MZ signature".into(),
-            });
+            return Err(malformed("DOS header", "no MZ signature".into()));
         }
-        let pe = b.u32(DOS_LFANEW_OFFSET, "DOS header")? as usize;
+        let pe = b.u32(DOS_LFANEW, "DOS header")? as usize;
         if b.slice(pe, PE_SIGNATURE.len(), "PE signature")? != PE_SIGNATURE {
-            return Err(LoadError::Malformed {
-                what: "PE signature",
-                detail: format!("no PE signature at {pe:#x}"),
-            });
+            return Err(malformed(
+                "PE signature",
+                format!("no PE signature at {pe:#x}"),
+            ));
         }
-        let coff = pe + PE_SIGNATURE.len();
-        let machine = b.u16(coff, "COFF header")?;
+        let coff_at = pe + PE_SIGNATURE.len();
+        let machine = b.u16(coff_at + coff::MACHINE, "COFF header")?;
         if machine != MACHINE_X86_64 {
             return Err(LoadError::Unsupported {
                 what: "COFF header",
                 detail: format!("machine {machine:#06x}, expected x86-64"),
             });
         }
-        let section_count = b.u16(coff + 2, "COFF header")?;
+        let section_count = b.u16(coff_at + coff::NUMBER_OF_SECTIONS, "COFF header")?;
         if section_count > MAX_SECTIONS {
-            return Err(LoadError::Malformed {
-                what: "COFF header",
-                detail: format!("{section_count} sections"),
-            });
+            return Err(malformed(
+                "COFF header",
+                format!("{section_count} sections"),
+            ));
         }
-        let optional_size = b.u16(coff + 16, "COFF header")? as usize;
-        let opt = coff + COFF_HEADER_SIZE;
-        let magic = b.u16(opt + OPT_MAGIC, "optional header")?;
+        let optional_size = b.u16(coff_at + coff::SIZE_OF_OPTIONAL_HEADER, "COFF header")? as usize;
+        let opt_at = coff_at + COFF_HEADER_SIZE;
+        let magic = b.u16(opt_at + opt::MAGIC, "optional header")?;
         if magic != PE32_PLUS_MAGIC {
             return Err(LoadError::Unsupported {
                 what: "optional header",
                 detail: format!("magic {magic:#x}, expected PE32+"),
             });
         }
-        let dir_count = b.u32(opt + OPT_NUMBER_OF_RVA_AND_SIZES, "optional header")?;
-        if dir_count > MAX_DATA_DIRECTORIES
-            || OPT_DATA_DIRECTORIES + dir_count as usize * DATA_DIRECTORY_SIZE > optional_size
-        {
-            return Err(LoadError::Malformed {
-                what: "optional header",
-                detail: format!(
-                    "{dir_count} data directories do not fit its {optional_size} bytes"
-                ),
-            });
-        }
-        let directories = (0..dir_count as usize)
-            .map(|i| {
-                let at = opt + OPT_DATA_DIRECTORIES + i * DATA_DIRECTORY_SIZE;
-                Ok(DataDirectory {
-                    rva: b.u32(at, "data directory")?,
-                    size: b.u32(at + 4, "data directory")?,
-                })
-            })
-            .collect::<Result<Vec<_>, LoadError>>()?;
+        let directories = read_directories(b, opt_at, optional_size)?;
         let sections = (0..section_count as usize)
-            .map(|i| read_section(b, opt + optional_size + i * SECTION_HEADER_SIZE))
+            .map(|i| read_section(b, opt_at + optional_size + i * SECTION_HEADER_SIZE))
             .collect::<Result<Vec<_>, _>>()?;
+        let field32 = |at: usize| b.u32(opt_at + at, "optional header");
 
         let mut exe = Executable {
             file,
             machine,
-            entry_rva: b.u32(opt + OPT_ENTRY_POINT, "optional header")?,
-            image_base: b.u64(opt + OPT_IMAGE_BASE, "optional header")?,
-            section_alignment: b.u32(opt + OPT_SECTION_ALIGNMENT, "optional header")?,
-            file_alignment: b.u32(opt + OPT_FILE_ALIGNMENT, "optional header")?,
-            size_of_image: b.u32(opt + OPT_SIZE_OF_IMAGE, "optional header")?,
-            size_of_headers: b.u32(opt + OPT_SIZE_OF_HEADERS, "optional header")?,
-            subsystem: b.u16(opt + OPT_SUBSYSTEM, "optional header")?,
+            entry_rva: field32(opt::ENTRY_POINT)?,
+            image_base: b.u64(opt_at + opt::IMAGE_BASE, "optional header")?,
+            section_alignment: field32(opt::SECTION_ALIGNMENT)?,
+            file_alignment: field32(opt::FILE_ALIGNMENT)?,
+            size_of_image: field32(opt::SIZE_OF_IMAGE)?,
+            size_of_headers: field32(opt::SIZE_OF_HEADERS)?,
+            subsystem: b.u16(opt_at + opt::SUBSYSTEM, "optional header")?,
             directories,
             sections,
             imports: Vec::new(),
@@ -190,9 +230,10 @@ impl<'a> Executable<'a> {
             relocations: Vec::new(),
             tls: None,
         };
-        exe.check_sections()?;
-        exe.imports = imports::read_imports(&exe)?;
-        exe.delay_imports = imports::read_delay_imports(&exe)?;
+        exe.check_layout()?;
+        let mut budget = imports::Budget::default();
+        exe.imports = imports::read_imports(&exe, &mut budget)?;
+        exe.delay_imports = imports::read_delay_imports(&exe, &mut budget)?;
         exe.relocations = reloc::read(&exe)?;
         exe.tls = tls::read(&exe)?;
         Ok(exe)
@@ -206,27 +247,15 @@ impl<'a> Executable<'a> {
             .filter(|d| d.rva != 0 && d.size != 0)
     }
 
-    /// The file offset holding `rva`, if a section's raw data covers it.
+    /// The file offset holding `rva`, if file data backs it.
     pub fn rva_to_offset(&self, rva: u32) -> Option<usize> {
         if rva < self.size_of_headers {
-            return Some(rva as usize);
+            return Some(rva as usize).filter(|&o| o < self.file.len());
         }
         self.sections.iter().find_map(|s| {
             let into = rva.checked_sub(s.virtual_address)?;
-            (into < s.raw_size.min(s.memory_size())).then(|| s.raw_offset as usize + into as usize)
+            (into < s.file_backed_size()).then(|| s.raw_offset as usize + into as usize)
         })
-    }
-
-    /// Reads at `rva` through the file, with the structure's name for errors.
-    pub(crate) fn at_rva(&self, rva: u32, what: &'static str) -> Result<usize, LoadError> {
-        self.rva_to_offset(rva).ok_or(LoadError::Malformed {
-            what,
-            detail: format!("RVA {rva:#x} is in no section's file data"),
-        })
-    }
-
-    pub(crate) fn bytes(&self) -> Bytes<'a> {
-        Bytes(self.file)
     }
 
     /// The section holding `rva` in memory.
@@ -236,11 +265,121 @@ impl<'a> Executable<'a> {
             .find(|s| s.rva_range().contains(&(rva as u64)))
     }
 
-    fn check_sections(&self) -> Result<(), LoadError> {
-        let bad = |detail: String| LoadError::Malformed {
-            what: "section table",
-            detail,
+    /// The image's memory from `rva` to the end of its region (the headers or
+    /// one section): the file-backed bytes, then how many zero bytes follow.
+    fn region_at(&self, rva: u32) -> Option<(&'a [u8], u64)> {
+        if rva < self.size_of_headers {
+            let file_end = (self.size_of_headers as usize).min(self.file.len());
+            let backed = self.file.get(rva as usize..file_end).unwrap_or(&[]);
+            return Some((
+                backed,
+                (self.size_of_headers - rva) as u64 - backed.len() as u64,
+            ));
+        }
+        let s = self.section_of(rva)?;
+        let into = rva - s.virtual_address;
+        let backed_len = s.file_backed_size().saturating_sub(into) as usize;
+        let start = s.raw_offset as usize + into as usize;
+        // check_layout proved the section's file data is inside the file.
+        let backed = &self.file[start.min(self.file.len())..][..backed_len];
+        Some((backed, (s.memory_size() - into) as u64 - backed_len as u64))
+    }
+
+    /// Reads `N` bytes of the image at `rva`, as the system loader would lay
+    /// them out: file data, or zeros past a section's file data.
+    ///
+    /// shortcut: a read must stay inside one section (or the headers). Real
+    /// tables never span sections; if one does, read across them here.
+    pub(crate) fn read_rva<const N: usize>(
+        &self,
+        rva: u32,
+        what: &'static str,
+    ) -> Result<[u8; N], LoadError> {
+        let (backed, zeros) = self.region_at(rva).ok_or_else(|| outside(what, rva))?;
+        if (N as u64) > backed.len() as u64 + zeros {
+            return Err(malformed(
+                what,
+                format!("{N} bytes at RVA {rva:#x} run past the end of its section"),
+            ));
+        }
+        let mut out = [0u8; N];
+        let n = N.min(backed.len());
+        out[..n].copy_from_slice(&backed[..n]);
+        Ok(out)
+    }
+
+    pub(crate) fn u32_at_rva(&self, rva: u32, what: &'static str) -> Result<u32, LoadError> {
+        Ok(u32::from_le_bytes(self.read_rva(rva, what)?))
+    }
+
+    pub(crate) fn u64_at_rva(&self, rva: u32, what: &'static str) -> Result<u64, LoadError> {
+        Ok(u64::from_le_bytes(self.read_rva(rva, what)?))
+    }
+
+    /// A NUL-terminated ASCII string at `rva`, of at most `max` bytes.
+    pub(crate) fn c_str_at_rva(
+        &self,
+        rva: u32,
+        max: usize,
+        what: &'static str,
+    ) -> Result<String, LoadError> {
+        let (backed, zeros) = self.region_at(rva).ok_or_else(|| outside(what, rva))?;
+        let window = &backed[..backed.len().min(max)];
+        let end = match window.iter().position(|&b| b == 0) {
+            Some(end) => end,
+            // Memory past the file data is zero, so the string ends there.
+            None if window.len() == backed.len() && zeros > 0 => backed.len(),
+            None => {
+                return Err(malformed(
+                    what,
+                    format!("no terminator within {max} bytes at RVA {rva:#x}"),
+                ))
+            }
         };
+        let s = &window[..end];
+        if !s.is_ascii() {
+            return Err(malformed(what, format!("non-ASCII name at RVA {rva:#x}")));
+        }
+        Ok(String::from_utf8(s.to_vec()).expect("ASCII is UTF-8"))
+    }
+
+    /// `len` bytes of file data at `rva`, all inside one region's file data.
+    pub(crate) fn file_slice_at_rva(
+        &self,
+        rva: u32,
+        len: usize,
+        what: &'static str,
+    ) -> Result<&'a [u8], LoadError> {
+        let (backed, _) = self.region_at(rva).ok_or_else(|| outside(what, rva))?;
+        backed.get(..len).ok_or_else(|| {
+            malformed(
+                what,
+                format!("{len:#x} bytes at RVA {rva:#x} run past its file data"),
+            )
+        })
+    }
+
+    fn check_layout(&self) -> Result<(), LoadError> {
+        let bad = |detail: String| malformed("section table", detail);
+        if !self.section_alignment.is_power_of_two() {
+            return Err(malformed(
+                "optional header",
+                format!("section alignment {:#x}", self.section_alignment),
+            ));
+        }
+        if self.size_of_image == 0
+            || self.size_of_image > MAX_SIZE_OF_IMAGE
+            || self.size_of_image % self.section_alignment != 0
+            || self.size_of_headers > self.size_of_image
+        {
+            return Err(malformed(
+                "optional header",
+                format!(
+                    "image size {:#x} (headers {:#x}) must be a multiple of {:#x} up to {MAX_SIZE_OF_IMAGE:#x}",
+                    self.size_of_image, self.size_of_headers, self.section_alignment
+                ),
+            ));
+        }
         let mut previous_end = self.size_of_headers as u64;
         for s in &self.sections {
             let range = s.rva_range();
@@ -253,20 +392,16 @@ impl<'a> Executable<'a> {
             if range.end > self.size_of_image as u64 {
                 return Err(bad(format!("{} ends past the image size", s.name)));
             }
-            if s.raw_size != 0 {
-                Bytes(self.file).slice(
-                    s.raw_offset as usize,
-                    s.raw_size as usize,
-                    "section data",
-                )?;
+            let backed = s.file_backed_size();
+            if backed != 0 {
+                Bytes(self.file).slice(s.raw_offset as usize, backed as usize, "section data")?;
             }
             previous_end = range.end;
         }
-        if !self
-            .sections
-            .iter()
-            .any(|s| s.rva_range().contains(&(self.entry_rva as u64)) && s.is_executable())
-        {
+        let entry_in_code = self
+            .section_of(self.entry_rva)
+            .is_some_and(Section::is_executable);
+        if !entry_in_code {
             return Err(bad(format!(
                 "entry point {:#x} is in no executable section",
                 self.entry_rva
@@ -276,26 +411,64 @@ impl<'a> Executable<'a> {
     }
 }
 
+fn malformed(what: &'static str, detail: String) -> LoadError {
+    LoadError::Malformed { what, detail }
+}
+
+fn outside(what: &'static str, rva: u32) -> LoadError {
+    malformed(what, format!("RVA {rva:#x} is in no section"))
+}
+
+fn read_directories(
+    b: Bytes,
+    opt_at: usize,
+    optional_size: usize,
+) -> Result<Vec<DataDirectory>, LoadError> {
+    let count = b.u32(opt_at + opt::NUMBER_OF_RVA_AND_SIZES, "optional header")?;
+    if count > MAX_DATA_DIRECTORIES
+        || opt::DATA_DIRECTORIES + count as usize * DATA_DIRECTORY_SIZE > optional_size
+    {
+        return Err(malformed(
+            "optional header",
+            format!("{count} data directories do not fit its {optional_size} bytes"),
+        ));
+    }
+    (0..count as usize)
+        .map(|i| {
+            let at = opt_at + opt::DATA_DIRECTORIES + i * DATA_DIRECTORY_SIZE;
+            Ok(DataDirectory {
+                rva: b.u32(at, "data directory")?,
+                size: b.u32(at + 4, "data directory")?,
+            })
+        })
+        .collect()
+}
+
 fn read_section(b: Bytes, at: usize) -> Result<Section, LoadError> {
-    let raw_name = b.slice(at, SECTION_NAME_SIZE, "section header")?;
+    const WHAT: &str = "section header";
+    let raw_name = b.slice(at, SECTION_NAME_SIZE, WHAT)?;
     let len = raw_name
         .iter()
         .position(|&c| c == 0)
         .unwrap_or(SECTION_NAME_SIZE);
     Ok(Section {
         name: String::from_utf8_lossy(&raw_name[..len]).into_owned(),
-        virtual_size: b.u32(at + 8, "section header")?,
-        virtual_address: b.u32(at + 12, "section header")?,
-        raw_size: b.u32(at + 16, "section header")?,
-        raw_offset: b.u32(at + 20, "section header")?,
-        characteristics: b.u32(at + 36, "section header")?,
+        virtual_size: b.u32(at + sec::VIRTUAL_SIZE, WHAT)?,
+        virtual_address: b.u32(at + sec::VIRTUAL_ADDRESS, WHAT)?,
+        raw_size: b.u32(at + sec::RAW_SIZE, WHAT)?,
+        raw_offset: b.u32(at + sec::RAW_OFFSET, WHAT)?,
+        characteristics: b.u32(at + sec::CHARACTERISTICS, WHAT)?,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testpe::TestPe;
+    use crate::testpe::{self, put16, put32, TestPe};
+
+    fn parse_err(f: &[u8]) -> LoadError {
+        Executable::parse(f).unwrap_err()
+    }
 
     #[test]
     fn reads_headers_and_sections() {
@@ -331,22 +504,38 @@ mod tests {
             Err(LoadError::Truncated { .. })
         ));
         assert!(matches!(
-            Executable::parse(&[0u8; 256]),
-            Err(LoadError::Malformed {
+            parse_err(&[0u8; 256]),
+            LoadError::Malformed {
                 what: "DOS header",
                 ..
-            })
+            }
         ));
         let mut arm = TestPe::new().build();
-        let coff = u32::from_le_bytes(arm[0x3c..0x40].try_into().unwrap()) as usize + 4;
-        arm[coff..coff + 2].copy_from_slice(&0xaa64u16.to_le_bytes());
+        put16(&mut arm, testpe::COFF + coff::MACHINE, 0xaa64);
         assert!(matches!(
-            Executable::parse(&arm),
-            Err(LoadError::Unsupported {
+            parse_err(&arm),
+            LoadError::Unsupported {
                 what: "COFF header",
                 ..
-            })
+            }
         ));
+    }
+
+    #[test]
+    fn truncation_error_says_what_was_needed() {
+        let e = Executable::parse(b"MZ").unwrap_err();
+        assert_eq!(
+            e,
+            LoadError::Truncated {
+                what: "DOS header",
+                offset: DOS_LFANEW,
+                len: 4
+            }
+        );
+        assert!(
+            e.to_string().contains("needs 0x4 bytes at offset 0x3c"),
+            "{e}"
+        );
     }
 
     #[test]
@@ -363,14 +552,167 @@ mod tests {
     #[test]
     fn entry_outside_code_is_refused() {
         let file = TestPe::new().entry(TestPe::DATA_RVA).build();
-        let e = Executable::parse(&file).unwrap_err();
-        assert!(e.to_string().contains("entry point"), "{e}");
+        assert!(parse_err(&file).to_string().contains("entry point"));
     }
 
     #[test]
     fn overlapping_sections_are_refused() {
         let file = TestPe::new().overlap_data_with_rdata().build();
-        let e = Executable::parse(&file).unwrap_err();
-        assert!(e.to_string().contains("overlaps"), "{e}");
+        assert!(parse_err(&file).to_string().contains("overlaps"));
+    }
+
+    #[test]
+    fn section_past_image_size_is_refused() {
+        let mut f = TestPe::new().build();
+        put32(&mut f, testpe::OPT + opt::SIZE_OF_IMAGE, TestPe::RELOC_RVA);
+        assert!(parse_err(&f)
+            .to_string()
+            .contains("ends past the image size"));
+    }
+
+    #[test]
+    fn image_size_is_capped_and_aligned() {
+        for size in [0, MAX_SIZE_OF_IMAGE + 0x1000, TestPe::SIZE_OF_IMAGE + 1] {
+            let mut f = TestPe::new().build();
+            put32(&mut f, testpe::OPT + opt::SIZE_OF_IMAGE, size);
+            assert!(
+                matches!(
+                    parse_err(&f),
+                    LoadError::Malformed {
+                        what: "optional header",
+                        ..
+                    }
+                ),
+                "{size:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn section_and_directory_counts_are_capped() {
+        let mut f = TestPe::new().build();
+        put16(
+            &mut f,
+            testpe::COFF + coff::NUMBER_OF_SECTIONS,
+            MAX_SECTIONS + 1,
+        );
+        assert!(matches!(
+            parse_err(&f),
+            LoadError::Malformed {
+                what: "COFF header",
+                ..
+            }
+        ));
+
+        let mut f = TestPe::new().build();
+        put32(
+            &mut f,
+            testpe::OPT + opt::NUMBER_OF_RVA_AND_SIZES,
+            MAX_DATA_DIRECTORIES + 1,
+        );
+        assert!(matches!(
+            parse_err(&f),
+            LoadError::Malformed {
+                what: "optional header",
+                ..
+            }
+        ));
+
+        // Directories that do not fit the optional header's declared size.
+        let mut f = TestPe::new().build();
+        put16(
+            &mut f,
+            testpe::COFF + coff::SIZE_OF_OPTIONAL_HEADER,
+            opt::DATA_DIRECTORIES as u16,
+        );
+        assert!(matches!(
+            parse_err(&f),
+            LoadError::Malformed {
+                what: "optional header",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn raw_data_past_virtual_size_is_padding() {
+        // .data: 0x10 bytes in memory, 0x200 in the file, a marker in the padding.
+        let mut f = TestPe::new().build();
+        let data_header = testpe::section_header(testpe::DATA_SECTION);
+        put32(&mut f, data_header + sec::VIRTUAL_SIZE, 0x10);
+        f[testpe::DATA_FILE + 0x100] = 0xab;
+        let exe = Executable::parse(&f).unwrap();
+        assert_eq!(exe.sections[2].memory_size(), 0x10);
+        assert_eq!(exe.rva_to_offset(TestPe::DATA_RVA + 0x100), None);
+        let image = exe.map(TestPe::IMAGE_BASE).unwrap();
+        assert_eq!(image.bytes[(TestPe::DATA_RVA + 0x100) as usize], 0);
+    }
+
+    #[test]
+    fn raw_data_reaching_the_next_section_is_not_an_overlap() {
+        // .text: 0x10 bytes in memory, raw data longer than its whole page.
+        let mut f = TestPe::new().build();
+        let text_header = testpe::section_header(testpe::TEXT_SECTION);
+        put32(&mut f, text_header + sec::VIRTUAL_SIZE, 0x10);
+        put32(&mut f, text_header + sec::RAW_SIZE, 0x1200);
+        let exe = Executable::parse(&f).unwrap();
+        assert_eq!(
+            exe.sections[0].rva_range(),
+            TestPe::TEXT_RVA as u64..TestPe::TEXT_RVA as u64 + 0x10
+        );
+    }
+
+    #[test]
+    fn zero_virtual_size_means_raw_size() {
+        let mut f = TestPe::new().build();
+        put32(
+            &mut f,
+            testpe::section_header(testpe::DATA_SECTION) + sec::VIRTUAL_SIZE,
+            0,
+        );
+        let exe = Executable::parse(&f).unwrap();
+        assert_eq!(exe.sections[2].memory_size(), exe.sections[2].raw_size);
+    }
+
+    #[test]
+    fn section_without_file_data_ignores_its_file_offset() {
+        // A .bss-style section: no raw data and a bogus raw offset.
+        let mut f = TestPe::new().build();
+        let h = testpe::section_header(testpe::DATA_SECTION);
+        put32(&mut f, h + sec::RAW_SIZE, 0);
+        put32(&mut f, h + sec::RAW_OFFSET, 0x10_0000);
+        let exe = Executable::parse(&f).unwrap();
+        let image = exe.map(TestPe::IMAGE_BASE).unwrap();
+        // Relocations add the base delta (0 here) to zeros.
+        assert_eq!(image.u64_at(TestPe::DATA_RVA), Some(0));
+    }
+
+    #[test]
+    fn reads_by_rva_zero_fill_and_stop_at_the_section_end() {
+        let mut f = TestPe::new().build();
+        put32(
+            &mut f,
+            testpe::section_header(testpe::DATA_SECTION) + sec::RAW_SIZE,
+            0x10,
+        );
+        put32(
+            &mut f,
+            testpe::section_header(testpe::DATA_SECTION) + sec::VIRTUAL_SIZE,
+            0x200,
+        );
+        let exe = Executable::parse(&f).unwrap();
+        // Inside the file data, then straddling into the zero fill.
+        assert_eq!(
+            exe.u64_at_rva(TestPe::DATA_RVA, "t").unwrap(),
+            TestPe::IMAGE_BASE + TestPe::TEXT_RVA as u64
+        );
+        assert_eq!(
+            exe.u64_at_rva(TestPe::DATA_RVA + 0xc, "t").unwrap(),
+            (TestPe::IMAGE_BASE >> 32) & 0xffff_ffff
+        );
+        assert_eq!(exe.u64_at_rva(TestPe::DATA_RVA + 0x100, "t").unwrap(), 0);
+        // Past the section's memory, and outside every section.
+        assert!(exe.u64_at_rva(TestPe::DATA_RVA + 0x1fc, "t").is_err());
+        assert!(exe.u32_at_rva(0x7fff_0000, "t").is_err());
     }
 }

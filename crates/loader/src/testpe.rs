@@ -1,47 +1,81 @@
 //! Builds small x86-64 PE32+ files by hand for the loader's tests. No game
-//! bytes: every byte here is written below.
-//!
-//! Layout (RVA = file offset + 0xc00 for sections):
+//! bytes: every byte here is written below. Tests change single fields of a
+//! built file with the `put*` helpers and the offsets exported here.
 //!
 //! | Section | RVA    | File   | Holds |
 //! |---------|--------|--------|-------|
 //! | .text   | 0x1000 | 0x400  | `CODE`, the entry point, a TLS callback at +0x10 |
 //! | .rdata  | 0x2000 | 0x600  | import, delay-import and TLS tables |
 //! | .data   | 0x3000 | 0xa00  | two relocated pointers, import slots, TLS data |
-//! | .reloc  | 0x4000 | 0xc00  | one relocation block for .data |
+//! | .reloc  | 0x4000 | 0xc00  | one 16-byte relocation block for .data |
 
+use crate::imports::{delay, desc, HINT_SIZE, ORDINAL_FLAG, THUNK_SIZE};
+use crate::pe::{
+    coff, dir, opt, scn, sec, COFF_HEADER_SIZE, DATA_DIRECTORY_SIZE, DOS_LFANEW, MACHINE_X86_64,
+    MAX_DATA_DIRECTORIES, PE32_PLUS_MAGIC, PE_SIGNATURE, SECTION_HEADER_SIZE,
+};
+use crate::reloc::{BLOCK_HEADER_SIZE, BLOCK_SIZE_FIELD, ENTRY_SIZE, REL_DIR64, TYPE_SHIFT};
+use crate::tls::field as tls_field;
+
+const DOS_MAGIC: u16 = 0x5a4d;
 const FILE_ALIGNMENT: u32 = 0x200;
 const SECTION_ALIGNMENT: u32 = 0x1000;
 const PE_OFFSET: usize = 0x80;
-const COFF: usize = PE_OFFSET + 4;
-const OPT: usize = COFF + 20;
-const OPT_SIZE: usize = 0x70 + 16 * 8;
-const SECTIONS: usize = OPT + OPT_SIZE;
+/// File offset of the COFF header.
+pub const COFF: usize = PE_OFFSET + PE_SIGNATURE.len();
+/// File offset of the optional header.
+pub const OPT: usize = COFF + COFF_HEADER_SIZE;
+const OPT_SIZE: usize = opt::DATA_DIRECTORIES + MAX_DATA_DIRECTORIES as usize * DATA_DIRECTORY_SIZE;
+const SECTION_TABLE: usize = OPT + OPT_SIZE;
 const HEADERS_SIZE: u32 = 0x400;
-const SECTION_RAW_SIZE: u32 = 0x200;
-const RDATA_RAW_SIZE: u32 = 0x400;
-const SIZE_OF_IMAGE: u32 = 0x5000;
+const SECTION_SIZE: u32 = 0x200;
+/// Size of .rdata in the file and in memory.
+pub const RDATA_SIZE: u32 = 0x400;
+const WINDOWS_GUI_SUBSYSTEM: u16 = 2;
 
-const RDATA_RVA: u32 = 0x2000;
-const RELOC_RVA: u32 = 0x4000;
-const ORDINAL_FLAG: u64 = 1 << 63;
-const REL_DIR64: u16 = 10;
+/// Header indexes of the sections.
+pub const TEXT_SECTION: usize = 0;
+pub const DATA_SECTION: usize = 2;
+const SECTION_COUNT: u16 = 4;
+
+const TEXT_FILE: usize = 0x400;
+const RDATA_FILE: usize = 0x600;
+/// File offset of .data's raw data.
+pub const DATA_FILE: usize = 0xa00;
+/// File offset of .reloc's raw data: the relocation block.
+pub const RELOC_FILE: usize = 0xc00;
+const FILE_SIZE: usize = RELOC_FILE + SECTION_SIZE as usize;
+const RELOC_BLOCK_SIZE: u32 = 16;
 
 // Offsets inside .rdata.
-const IMPORT_DESCRIPTORS: u32 = 0x000;
-const NAME_XMEM: u32 = 0x080;
+pub const IMPORT_DESCRIPTORS: u32 = 0x000;
+pub const NAME_XMEM: u32 = 0x080;
 const NAME_ORDINALS: u32 = 0x090;
 const NAME_LATE: u32 = 0x0a0;
 const LOOKUP_XMEM: u32 = 0x100;
-const LOOKUP_ORDINALS: u32 = 0x140;
+pub const LOOKUP_ORDINALS: u32 = 0x140;
 const LOOKUP_LATE: u32 = 0x160;
-const HINT_ALLOC: u32 = 0x180;
-const HINT_FREE: u32 = 0x1a0;
+pub const HINT_ALLOC: u32 = 0x180;
+pub const HINT_FREE: u32 = 0x1a0;
 const HINT_LATE: u32 = 0x1c0;
-const DELAY_DESCRIPTORS: u32 = 0x200;
-const TLS_DIRECTORY: u32 = 0x300;
-const TLS_CALLBACKS: u32 = 0x340;
+pub const DELAY_DESCRIPTORS: u32 = 0x200;
+pub const TLS_DIRECTORY: u32 = 0x300;
+pub const TLS_CALLBACKS: u32 = 0x340;
+const ORDINAL: u64 = 7;
 
+// Offsets inside .data.
+const ORDINAL_SLOTS: u32 = 0x60;
+const DELAY_SLOTS: u32 = 0x80;
+const DELAY_MODULE_HANDLE: u32 = 0x90;
+/// Offset of the module-handle RVA in a delay descriptor (the loader does not read it).
+const DELAY_MODULE_HANDLE_FIELD: usize = 8;
+const TLS_TEMPLATE: u32 = 0x100;
+const TLS_TEMPLATE_SIZE: u32 = 0x10;
+const TLS_INDEX: u32 = 0x120;
+const TLS_ZERO_FILL: u32 = 0x20;
+const TLS_CALLBACK_IN_TEXT: u32 = 0x10;
+
+/// Options for one test file; `new()` gives the plain layout above.
 pub(crate) struct TestPe {
     entry: u32,
     imports: bool,
@@ -50,13 +84,18 @@ pub(crate) struct TestPe {
     overlap: bool,
     corrupt_name: bool,
     reloc_type: u16,
-    reloc_block_size: Option<u32>,
+    reloc_block_size: u32,
 }
 
 impl TestPe {
     pub const IMAGE_BASE: u64 = 0x1_4000_0000;
     pub const TEXT_RVA: u32 = 0x1000;
+    pub const RDATA_RVA: u32 = 0x2000;
     pub const DATA_RVA: u32 = 0x3000;
+    pub const RELOC_RVA: u32 = 0x4000;
+    pub const SIZE_OF_IMAGE: u32 = 0x5000;
+    /// RVA of xmem.dll's first address slot.
+    pub const SLOTS_RVA: u32 = Self::DATA_RVA + 0x40;
     /// `ret` then padding.
     pub const CODE: [u8; 4] = [0xc3, 0xcc, 0xcc, 0xcc];
 
@@ -69,7 +108,7 @@ impl TestPe {
             overlap: false,
             corrupt_name: false,
             reloc_type: REL_DIR64,
-            reloc_block_size: None,
+            reloc_block_size: RELOC_BLOCK_SIZE,
         }
     }
 
@@ -102,31 +141,38 @@ impl TestPe {
         self
     }
     pub fn reloc_block_size(mut self, size: u32) -> Self {
-        self.reloc_block_size = Some(size);
+        self.reloc_block_size = size;
         self
     }
 
     pub fn build(&self) -> Vec<u8> {
-        let mut f = vec![0u8; (0xc00 + SECTION_RAW_SIZE) as usize];
-        put16(&mut f, 0, 0x5a4d);
-        put32(&mut f, 0x3c, PE_OFFSET as u32);
-        f[PE_OFFSET..PE_OFFSET + 4].copy_from_slice(b"PE\0\0");
-        put16(&mut f, COFF, 0x8664);
-        put16(&mut f, COFF + 2, 4);
-        put16(&mut f, COFF + 16, OPT_SIZE as u16);
-        put16(&mut f, OPT, 0x20b);
-        put32(&mut f, OPT + 0x10, self.entry);
-        put64(&mut f, OPT + 0x18, Self::IMAGE_BASE);
-        put32(&mut f, OPT + 0x20, SECTION_ALIGNMENT);
-        put32(&mut f, OPT + 0x24, FILE_ALIGNMENT);
-        put32(&mut f, OPT + 0x38, SIZE_OF_IMAGE);
-        put32(&mut f, OPT + 0x3c, HEADERS_SIZE);
-        put16(&mut f, OPT + 0x44, 2);
-        put32(&mut f, OPT + 0x6c, 16);
+        let mut f = vec![0u8; FILE_SIZE];
+        put16(&mut f, 0, DOS_MAGIC);
+        put32(&mut f, DOS_LFANEW, PE_OFFSET as u32);
+        f[PE_OFFSET..COFF].copy_from_slice(PE_SIGNATURE);
+        put16(&mut f, COFF + coff::MACHINE, MACHINE_X86_64);
+        put16(&mut f, COFF + coff::NUMBER_OF_SECTIONS, SECTION_COUNT);
+        put16(
+            &mut f,
+            COFF + coff::SIZE_OF_OPTIONAL_HEADER,
+            OPT_SIZE as u16,
+        );
+        put16(&mut f, OPT + opt::MAGIC, PE32_PLUS_MAGIC);
+        put32(&mut f, OPT + opt::ENTRY_POINT, self.entry);
+        put64(&mut f, OPT + opt::IMAGE_BASE, Self::IMAGE_BASE);
+        put32(&mut f, OPT + opt::SECTION_ALIGNMENT, SECTION_ALIGNMENT);
+        put32(&mut f, OPT + opt::FILE_ALIGNMENT, FILE_ALIGNMENT);
+        put32(&mut f, OPT + opt::SIZE_OF_IMAGE, Self::SIZE_OF_IMAGE);
+        put32(&mut f, OPT + opt::SIZE_OF_HEADERS, HEADERS_SIZE);
+        put16(&mut f, OPT + opt::SUBSYSTEM, WINDOWS_GUI_SUBSYSTEM);
+        put32(
+            &mut f,
+            OPT + opt::NUMBER_OF_RVA_AND_SIZES,
+            MAX_DATA_DIRECTORIES,
+        );
 
-        use crate::pe::scn::*;
         let data_rva = if self.overlap {
-            RDATA_RVA + 0x200
+            Self::RDATA_RVA + 0x200
         } else {
             Self::DATA_RVA
         };
@@ -134,119 +180,198 @@ impl TestPe {
             (
                 ".text",
                 Self::TEXT_RVA,
-                0x400,
-                SECTION_RAW_SIZE,
-                CODE | MEM_EXECUTE | MEM_READ,
+                TEXT_FILE,
+                SECTION_SIZE,
+                scn::CODE | scn::MEM_EXECUTE | scn::MEM_READ,
             ),
-            (".rdata", RDATA_RVA, 0x600, RDATA_RAW_SIZE, MEM_READ),
+            (
+                ".rdata",
+                Self::RDATA_RVA,
+                RDATA_FILE,
+                RDATA_SIZE,
+                scn::MEM_READ,
+            ),
             (
                 ".data",
                 data_rva,
-                0xa00,
-                SECTION_RAW_SIZE,
-                MEM_READ | MEM_WRITE,
+                DATA_FILE,
+                SECTION_SIZE,
+                scn::MEM_READ | scn::MEM_WRITE,
             ),
-            (".reloc", RELOC_RVA, 0xc00, SECTION_RAW_SIZE, MEM_READ),
+            (
+                ".reloc",
+                Self::RELOC_RVA,
+                RELOC_FILE,
+                SECTION_SIZE,
+                scn::MEM_READ,
+            ),
         ];
         for (i, (name, rva, raw, size, flags)) in sections.into_iter().enumerate() {
-            let at = SECTIONS + i * 40;
+            let at = section_header(i);
             f[at..at + name.len()].copy_from_slice(name.as_bytes());
-            put32(&mut f, at + 8, size);
-            put32(&mut f, at + 12, rva);
-            put32(&mut f, at + 16, size);
-            put32(&mut f, at + 20, raw);
-            put32(&mut f, at + 36, flags);
+            put32(&mut f, at + sec::VIRTUAL_SIZE, size);
+            put32(&mut f, at + sec::VIRTUAL_ADDRESS, rva);
+            put32(&mut f, at + sec::RAW_SIZE, size);
+            put32(&mut f, at + sec::RAW_OFFSET, raw as u32);
+            put32(&mut f, at + sec::CHARACTERISTICS, flags);
         }
 
-        f[0x400..0x404].copy_from_slice(&Self::CODE);
-        let data = 0xa00;
-        put64(&mut f, data, Self::IMAGE_BASE + Self::TEXT_RVA as u64);
-        put64(&mut f, data + 8, Self::IMAGE_BASE + Self::DATA_RVA as u64);
+        f[TEXT_FILE..TEXT_FILE + Self::CODE.len()].copy_from_slice(&Self::CODE);
+        put64(&mut f, DATA_FILE, Self::IMAGE_BASE + Self::TEXT_RVA as u64);
+        put64(
+            &mut f,
+            DATA_FILE + 8,
+            Self::IMAGE_BASE + Self::DATA_RVA as u64,
+        );
 
         if self.relocations {
-            let block = self.reloc_block_size.unwrap_or(16);
-            put32(&mut f, 0xc00, Self::DATA_RVA);
-            put32(&mut f, 0xc04, block);
-            put16(&mut f, 0xc08, self.reloc_type << 12);
-            put16(&mut f, 0xc0a, (REL_DIR64 << 12) | 8);
-            // Two padding entries (type 0) end the block.
-            directory(&mut f, 5, RELOC_RVA, 16);
+            put32(&mut f, RELOC_FILE, Self::DATA_RVA);
+            put32(&mut f, RELOC_FILE + BLOCK_SIZE_FIELD, self.reloc_block_size);
+            put16(
+                &mut f,
+                RELOC_FILE + BLOCK_HEADER_SIZE,
+                self.reloc_type << TYPE_SHIFT,
+            );
+            put16(
+                &mut f,
+                RELOC_FILE + BLOCK_HEADER_SIZE + ENTRY_SIZE,
+                REL_DIR64 << TYPE_SHIFT | 8,
+            );
+            // The block's last two entries stay 0: padding.
+            set_directory(&mut f, dir::BASE_RELOC, Self::RELOC_RVA, RELOC_BLOCK_SIZE);
         }
         if self.imports {
             self.write_imports(&mut f);
         }
         if self.tls {
-            self.write_tls(&mut f);
+            write_tls(&mut f);
         }
         f
     }
 
     fn write_imports(&self, f: &mut [u8]) {
-        let r = |off: u32| 0x600 + off as usize;
-        let rva = |off: u32| RDATA_RVA + off;
-        let slots = Self::DATA_RVA + 0x40;
-        // Import descriptors: lookup, time, forwarder, name, slots.
-        let d0 = r(IMPORT_DESCRIPTORS);
-        put32(f, d0, rva(LOOKUP_XMEM));
-        put32(f, d0 + 12, rva(NAME_XMEM));
-        put32(f, d0 + 16, slots);
-        put32(f, d0 + 20, rva(LOOKUP_ORDINALS));
-        put32(f, d0 + 32, rva(NAME_ORDINALS));
-        put32(f, d0 + 36, slots + 0x20);
+        let slots = Self::SLOTS_RVA;
+        let d0 = rdata_file(IMPORT_DESCRIPTORS);
+        let d1 = d0 + desc::SIZE as usize;
+        put32(f, d0 + desc::LOOKUP as usize, rdata_rva(LOOKUP_XMEM));
+        put32(f, d0 + desc::NAME as usize, rdata_rva(NAME_XMEM));
+        put32(f, d0 + desc::SLOTS as usize, slots);
+        put32(f, d1 + desc::LOOKUP as usize, rdata_rva(LOOKUP_ORDINALS));
+        put32(f, d1 + desc::NAME as usize, rdata_rva(NAME_ORDINALS));
+        put32(f, d1 + desc::SLOTS as usize, Self::DATA_RVA + ORDINAL_SLOTS);
         let xmem: &[u8] = if self.corrupt_name {
             b"xm\xffm.dll\0"
         } else {
             b"xmem.dll\0"
         };
-        f[r(NAME_XMEM)..r(NAME_XMEM) + xmem.len()].copy_from_slice(xmem);
-        put_str(f, r(NAME_ORDINALS), "Ordinals.dll");
-        put_str(f, r(NAME_LATE), "Late.dll");
-        put_str(f, r(HINT_ALLOC) + 2, "XMemAlloc");
-        put_str(f, r(HINT_FREE) + 2, "XMemFree");
-        put_str(f, r(HINT_LATE) + 2, "LateCall");
-        put64(f, r(LOOKUP_XMEM), rva(HINT_ALLOC) as u64);
-        put64(f, r(LOOKUP_XMEM) + 8, rva(HINT_FREE) as u64);
-        put64(f, r(LOOKUP_ORDINALS), ORDINAL_FLAG | 7);
-        put64(f, r(LOOKUP_LATE), rva(HINT_LATE) as u64);
-        directory(f, 1, rva(IMPORT_DESCRIPTORS), 60);
+        f[rdata_file(NAME_XMEM)..][..xmem.len()].copy_from_slice(xmem);
+        put_str(f, rdata_file(NAME_ORDINALS), "Ordinals.dll");
+        put_str(f, rdata_file(NAME_LATE), "Late.dll");
+        put_str(f, rdata_file(HINT_ALLOC + HINT_SIZE), "XMemAlloc");
+        put_str(f, rdata_file(HINT_FREE + HINT_SIZE), "XMemFree");
+        put_str(f, rdata_file(HINT_LATE + HINT_SIZE), "LateCall");
+        put64(f, rdata_file(LOOKUP_XMEM), rdata_rva(HINT_ALLOC) as u64);
+        put64(
+            f,
+            rdata_file(LOOKUP_XMEM + THUNK_SIZE),
+            rdata_rva(HINT_FREE) as u64,
+        );
+        put64(f, rdata_file(LOOKUP_ORDINALS), ORDINAL_FLAG | ORDINAL);
+        put64(f, rdata_file(LOOKUP_LATE), rdata_rva(HINT_LATE) as u64);
+        // Two descriptors and the all-zero terminator.
+        set_directory(
+            f,
+            dir::IMPORT,
+            rdata_rva(IMPORT_DESCRIPTORS),
+            3 * desc::SIZE,
+        );
 
-        // Delay descriptor: attributes, name, module handle, slots, names.
-        let dd = r(DELAY_DESCRIPTORS);
-        put32(f, dd, 1);
-        put32(f, dd + 4, rva(NAME_LATE));
-        put32(f, dd + 8, Self::DATA_RVA + 0x90);
-        put32(f, dd + 12, Self::DATA_RVA + 0x80);
-        put32(f, dd + 16, rva(LOOKUP_LATE));
-        directory(f, 13, rva(DELAY_DESCRIPTORS), 64);
-    }
-
-    fn write_tls(&self, f: &mut [u8]) {
-        let r = |off: u32| 0x600 + off as usize;
-        let va = |rva: u32| Self::IMAGE_BASE + rva as u64;
-        let t = r(TLS_DIRECTORY);
-        put64(f, t, va(Self::DATA_RVA + 0x100));
-        put64(f, t + 8, va(Self::DATA_RVA + 0x110));
-        put64(f, t + 16, va(Self::DATA_RVA + 0x120));
-        put64(f, t + 24, va(RDATA_RVA + TLS_CALLBACKS));
-        put32(f, t + 32, 0x20);
-        put64(f, r(TLS_CALLBACKS), va(Self::TEXT_RVA + 0x10));
-        directory(f, 9, RDATA_RVA + TLS_DIRECTORY, 40);
+        let dd = rdata_file(DELAY_DESCRIPTORS);
+        put32(f, dd + delay::ATTRIBUTES as usize, delay::RVA_BASED);
+        put32(f, dd + delay::NAME as usize, rdata_rva(NAME_LATE));
+        put32(
+            f,
+            dd + DELAY_MODULE_HANDLE_FIELD,
+            Self::DATA_RVA + DELAY_MODULE_HANDLE,
+        );
+        put32(f, dd + delay::SLOTS as usize, Self::DATA_RVA + DELAY_SLOTS);
+        put32(f, dd + delay::LOOKUP as usize, rdata_rva(LOOKUP_LATE));
+        set_directory(
+            f,
+            dir::DELAY_IMPORT,
+            rdata_rva(DELAY_DESCRIPTORS),
+            2 * delay::SIZE,
+        );
     }
 }
 
-fn directory(f: &mut [u8], index: usize, rva: u32, size: u32) {
-    let at = OPT + 0x70 + index * 8;
+fn write_tls(f: &mut [u8]) {
+    let va = |rva: u32| TestPe::IMAGE_BASE + rva as u64;
+    let t = rdata_file(TLS_DIRECTORY);
+    put64(
+        f,
+        t + tls_field::START as usize,
+        va(TestPe::DATA_RVA + TLS_TEMPLATE),
+    );
+    put64(
+        f,
+        t + tls_field::END as usize,
+        va(TestPe::DATA_RVA + TLS_TEMPLATE + TLS_TEMPLATE_SIZE),
+    );
+    put64(
+        f,
+        t + tls_field::INDEX as usize,
+        va(TestPe::DATA_RVA + TLS_INDEX),
+    );
+    put64(
+        f,
+        t + tls_field::CALLBACKS as usize,
+        va(rdata_rva(TLS_CALLBACKS)),
+    );
+    put32(f, t + tls_field::ZERO_FILL as usize, TLS_ZERO_FILL);
+    put64(
+        f,
+        rdata_file(TLS_CALLBACKS),
+        va(TestPe::TEXT_RVA + TLS_CALLBACK_IN_TEXT),
+    );
+    const TLS_DIRECTORY_SIZE: u32 = 40;
+    set_directory(f, dir::TLS, rdata_rva(TLS_DIRECTORY), TLS_DIRECTORY_SIZE);
+}
+
+/// File offset of section header `index`.
+pub fn section_header(index: usize) -> usize {
+    SECTION_TABLE + index * SECTION_HEADER_SIZE
+}
+
+/// File offset of `.rdata` + `off`.
+pub fn rdata_file(off: u32) -> usize {
+    RDATA_FILE + off as usize
+}
+
+/// RVA of `.rdata` + `off`.
+pub fn rdata_rva(off: u32) -> u32 {
+    TestPe::RDATA_RVA + off
+}
+
+/// File offset of an RVA inside `.data`.
+pub fn data_file(rva: u32) -> usize {
+    DATA_FILE + (rva - TestPe::DATA_RVA) as usize
+}
+
+/// Points data directory `index` at `rva`, `size` bytes long.
+pub fn set_directory(f: &mut [u8], index: usize, rva: u32, size: u32) {
+    let at = OPT + opt::DATA_DIRECTORIES + index * DATA_DIRECTORY_SIZE;
     put32(f, at, rva);
     put32(f, at + 4, size);
 }
 
-fn put16(f: &mut [u8], at: usize, v: u16) {
+pub fn put16(f: &mut [u8], at: usize, v: u16) {
     f[at..at + 2].copy_from_slice(&v.to_le_bytes());
 }
-fn put32(f: &mut [u8], at: usize, v: u32) {
+pub fn put32(f: &mut [u8], at: usize, v: u32) {
     f[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
-fn put64(f: &mut [u8], at: usize, v: u64) {
+pub fn put64(f: &mut [u8], at: usize, v: u64) {
     f[at..at + 8].copy_from_slice(&v.to_le_bytes());
 }
 fn put_str(f: &mut [u8], at: usize, s: &str) {

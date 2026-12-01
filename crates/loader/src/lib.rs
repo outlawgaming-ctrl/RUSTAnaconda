@@ -12,6 +12,8 @@
 //! The executable is the player's own file and is never stored (DATA-RULES.md).
 //! Tests build small PE files by hand (`testpe`).
 
+#![deny(missing_docs)]
+
 mod bytes;
 pub mod imports;
 pub mod map;
@@ -30,20 +32,38 @@ use std::fmt;
 /// being read, so the message says where the file is wrong.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadError {
-    /// A read past the end of the file or of the mapped image.
-    Truncated { what: &'static str, offset: usize },
+    /// A read of `len` bytes at `offset` that runs past the end of the file.
+    Truncated {
+        /// The structure being read.
+        what: &'static str,
+        /// File offset of the read.
+        offset: usize,
+        /// Bytes the read needed.
+        len: usize,
+    },
     /// A structure whose contents break the format's rules.
-    Malformed { what: &'static str, detail: String },
+    Malformed {
+        /// The structure being read.
+        what: &'static str,
+        /// What is wrong with it.
+        detail: String,
+    },
     /// A valid file of a kind we do not load (not x86-64, not PE32+).
-    Unsupported { what: &'static str, detail: String },
+    Unsupported {
+        /// The structure being read.
+        what: &'static str,
+        /// The feature we do not support.
+        detail: String,
+    },
 }
 
 impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            LoadError::Truncated { what, offset } => {
-                write!(f, "{what}: file ends before offset {offset:#x}")
-            }
+            LoadError::Truncated { what, offset, len } => write!(
+                f,
+                "{what}: needs {len:#x} bytes at offset {offset:#x}, past the end of the file"
+            ),
             LoadError::Malformed { what, detail } => write!(f, "{what}: {detail}"),
             LoadError::Unsupported { what, detail } => write!(f, "{what}: unsupported: {detail}"),
         }
