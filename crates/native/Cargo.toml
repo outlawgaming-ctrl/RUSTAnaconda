@@ -1,6 +1,6 @@
 [package]
 name = "anaconda-native"
-description = "Runs the title's x86-64 code natively in this process: maps the image, binds every import slot to a host function or a loud stub trampoline, protects the pages, and crosses into title code and back. Windows runs titles; Linux x86-64 runs the bridge tests."
+description = "Runs the title's x86-64 code natively in this process: maps the image, binds every import slot to a host function or a loud stub trampoline, applies the patch plan, protects the pages, and crosses into title code and back. Windows runs titles; Linux x86-64 runs the bridge tests."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,9 @@ license.workspace = true
 [dependencies]
 anaconda-loader = { path = "../loader" }
 anaconda-measure = { path = "../measure" }
+anaconda-scan = { path = "../scan" }
 anaconda-stub = { path = "../stub" }
+anaconda-switch = { path = "../switch" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -25,6 +27,8 @@ windows-sys = { version = "0.59", features = [
 
 [dev-dependencies]
 anaconda-loader = { path = "../loader", features = ["testpe"] }
+# Decodes patched bytes back in the tests.
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
