@@ -343,6 +343,22 @@ fn write_tls(f: &mut [u8]) {
     );
 }
 
+/// Grows .reloc, the last section, by `len` zeroed bytes of file data and
+/// the image to match. Returns the RVA and file offset of the new bytes.
+pub fn grow_last_section(f: &mut Vec<u8>, len: u32) -> (u32, usize) {
+    let h = section_header(RELOC_SECTION);
+    let size = SECTION_SIZE + len;
+    put32(f, h + sec::VIRTUAL_SIZE, size);
+    put32(f, h + sec::RAW_SIZE, size);
+    put32(
+        f,
+        OPT + opt::SIZE_OF_IMAGE,
+        TestPe::RELOC_RVA + size.next_multiple_of(SECTION_ALIGNMENT),
+    );
+    f.resize(FILE_SIZE + len as usize, 0);
+    (TestPe::RELOC_RVA + SECTION_SIZE, FILE_SIZE)
+}
+
 /// File offset of section header `index`.
 pub fn section_header(index: usize) -> usize {
     SECTION_TABLE + index * SECTION_HEADER_SIZE

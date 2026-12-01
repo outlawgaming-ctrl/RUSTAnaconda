@@ -122,12 +122,11 @@ pub(crate) fn read_imports(
         return Ok(Vec::new());
     };
     read_table(exe, budget, d.rva, desc::SIZE, WHAT, |at| {
-        let field = |off: u32| exe.u32_at_rva(rva_plus(at, off, WHAT)?, WHAT);
-        let (lookup, name, slots) = (
-            field(desc::LOOKUP)?,
-            field(desc::NAME)?,
-            field(desc::SLOTS)?,
-        );
+        // LOOKUP, at offset 0, is read first; once it is inside the image
+        // (under 2^30 bytes), the later field offsets cannot overflow.
+        let field = |off: u32| exe.u32_at_rva(at + off, WHAT);
+        let lookup = field(desc::LOOKUP)?;
+        let (name, slots) = (field(desc::NAME)?, field(desc::SLOTS)?);
         if lookup == 0 && name == 0 && slots == 0 {
             return Ok(None);
         }
@@ -758,5 +757,85 @@ mod tests {
         );
         let e = parse(&f).unwrap_err().to_string();
         assert!(e.contains("empty name"), "{e}");
+    }
+
+    #[test]
+    fn descriptor_with_only_a_lookup_table_or_only_slots_is_refused() {
+        for kept in [desc::LOOKUP, desc::SLOTS] {
+            let e = import_err(|f| {
+                for off in [desc::LOOKUP, desc::NAME, desc::SLOTS] {
+                    if off != kept {
+                        put32(f, descriptor(1, off), 0);
+                    }
+                }
+            });
+            assert!(e.contains("descriptor 1 has no DLL name"), "{kept}: {e}");
+        }
+    }
+
+    #[test]
+    fn unsupported_descriptor_names_the_descriptor() {
+        let mut f = TestPe::new().with_imports().build();
+        put32(
+            &mut f,
+            testpe::rdata_file(testpe::DELAY_DESCRIPTORS) + delay::ATTRIBUTES as usize,
+            0,
+        );
+        let e = parse(&f).unwrap_err().to_string();
+        assert!(e.contains("descriptor 0: "), "{e}");
+    }
+
+    /// The import test file grown by `len` bytes; the RVA and file offset
+    /// of the new bytes.
+    fn imports_with_room(len: u32) -> (Vec<u8>, u32, usize) {
+        let mut f = TestPe::new().with_imports().build();
+        let (rva, at) = testpe::grow_last_section(&mut f, len);
+        (f, rva, at)
+    }
+
+    #[test]
+    fn default_dll_cap_is_max_dlls() {
+        let count = MAX_DLLS + 1;
+        let (mut f, rva, at) = imports_with_room(count * desc::SIZE);
+        let d0 = descriptor(0, 0);
+        let first = f[d0..d0 + desc::SIZE as usize].to_vec();
+        for chunk in f[at..].chunks_exact_mut(desc::SIZE as usize) {
+            chunk.copy_from_slice(&first);
+        }
+        testpe::set_directory(&mut f, dir::IMPORT, rva, count * desc::SIZE);
+        let e = parse(&f).unwrap_err().to_string();
+        assert!(e.contains(&format!("more than {MAX_DLLS} DLLs")), "{e}");
+    }
+
+    #[test]
+    fn default_name_byte_cap_is_max_name_bytes() {
+        // Descriptor 0 imports the longest readable name, enough times to
+        // pass the cap; its lookup table and slots are one table, followed
+        // by the hint/name entry, in the grown last section.
+        let len = MAX_NAME_LEN - 1;
+        let count = (MAX_NAME_BYTES / len + 1) as u32;
+        let table = (count + 1) * THUNK_SIZE;
+        let (mut f, rva, at) = imports_with_room(table + HINT_SIZE + len as u32 + 1);
+        let hint_name = rva + table;
+        for i in 0..count as usize {
+            put64(&mut f, at + i * THUNK_SIZE as usize, u64::from(hint_name));
+        }
+        let name = at + (table + HINT_SIZE) as usize;
+        f[name..name + len].fill(b'A');
+        put32(&mut f, descriptor(0, desc::LOOKUP), rva);
+        put32(&mut f, descriptor(0, desc::SLOTS), rva);
+        let e = parse(&f).unwrap_err().to_string();
+        assert!(e.contains("bytes of names"), "{e}");
+    }
+
+    #[test]
+    fn names_are_read_up_to_max_name_len() {
+        // A name one byte under the limit is read; one at it is not.
+        for (len, fits) in [(MAX_NAME_LEN - 1, true), (MAX_NAME_LEN, false)] {
+            let (mut f, rva, at) = imports_with_room(len as u32 + 1);
+            f[at..at + len].fill(b'A');
+            put32(&mut f, descriptor(1, desc::NAME), rva);
+            assert_eq!(parse(&f).is_ok(), fits, "{len}");
+        }
     }
 }

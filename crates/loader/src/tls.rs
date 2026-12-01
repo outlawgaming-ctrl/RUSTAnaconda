@@ -281,4 +281,25 @@ mod tests {
         let e = Executable::parse(&f).unwrap_err();
         assert!(e.to_string().contains("under the"), "{e}");
     }
+
+    #[test]
+    fn default_callback_cap_is_max_callbacks() {
+        let count = MAX_CALLBACKS + 1;
+        let mut f = TestPe::new().with_tls().build();
+        let (rva, at) = testpe::grow_last_section(&mut f, (count + 1) * CALLBACK_SIZE);
+        let text = TestPe::IMAGE_BASE + TestPe::TEXT_RVA as u64;
+        for i in 0..count as usize {
+            put64(&mut f, at + i * CALLBACK_SIZE as usize, text);
+        }
+        put64(
+            &mut f,
+            tls_field(field::CALLBACKS),
+            TestPe::IMAGE_BASE + rva as u64,
+        );
+        let e = Executable::parse(&f).unwrap_err().to_string();
+        assert!(
+            e.contains(&format!("more than {MAX_CALLBACKS} callbacks")),
+            "{e}"
+        );
+    }
 }
