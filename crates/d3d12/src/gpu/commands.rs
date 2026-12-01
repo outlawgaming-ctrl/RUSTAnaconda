@@ -37,7 +37,7 @@ impl Commands {
     /// its allocator.
     pub fn begin(&mut self, timeline: &Timeline) -> Result<&ID3D12GraphicsCommandList, String> {
         let (at, busy_until) = self.slots.next();
-        timeline.wait(busy_until, &self.event)?;
+        timeline.wait(busy_until, &mut self.event)?;
         let (allocator, list) = &self.slots_made[at];
         // SAFETY: the GPU is done with the slot's last submission (waited
         // above), so its list was run and may be reset, and is closed.

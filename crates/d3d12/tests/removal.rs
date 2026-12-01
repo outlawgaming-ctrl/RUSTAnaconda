@@ -40,7 +40,7 @@ fn draws(gpu: Arc<GpuContext>) -> Result<(), String> {
     let gpu = off.gpu().clone();
     gpu.queue()
         .timeline()
-        .wait(drawn, &anaconda_d3d12::gpu::event::Event::new()?)
+        .wait(drawn, &mut anaconda_d3d12::gpu::event::Event::new()?)
 }
 
 #[test]

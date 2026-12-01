@@ -1,8 +1,16 @@
 //! A Win32 event owned and closed on drop, and blocking waits on events
 //! (never a spin, coding rule 22).
+//!
+//! An event a fence was asked to signal is closed only once that signal
+//! can no longer reach it ([`crate::fence_event`]): the fence keeps the
+//! raw handle value, which Win32 reuses for the next handle made in the
+//! process as soon as it is closed.
 
+use crate::fence_event::{Registration, Release, Woken};
+use crate::watch::UNFINISHED;
 use std::time::Duration;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
 use windows::Win32::System::Threading::{
     CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
@@ -17,14 +25,21 @@ pub enum Waited {
 }
 
 /// An owned waitable handle (an auto-reset event this crate made, or one
-/// handed over), closed when dropped.
-pub struct Event(HANDLE);
+/// handed over), closed when dropped once no fence signal can still reach
+/// it.
+pub struct Event {
+    handle: HANDLE,
+    /// The fence asked to signal it, while its signal may still come.
+    fence: Option<ID3D12Fence>,
+    registration: Registration,
+}
 
 // SAFETY: an event handle may be waited on, signalled and closed from any
-// thread; this type closes it once, on drop.
+// thread, and a fence may be read from any thread; this type closes the
+// handle once, on drop.
 unsafe impl Send for Event {}
 // SAFETY: as above: waits and SetEvent on one handle from several threads
-// at once are allowed.
+// at once are allowed; the registration changes only through `&mut`.
 unsafe impl Sync for Event {}
 
 impl Event {
@@ -44,8 +59,16 @@ impl Event {
         // SAFETY: no attributes and no name; the handle is owned by the
         // returned value.
         unsafe { CreateEventW(None, manual_reset, false, None) }
-            .map(Event)
+            .map(Event::owning)
             .map_err(|e| format!("cannot create an event: {e}"))
+    }
+
+    fn owning(handle: HANDLE) -> Event {
+        Event {
+            handle,
+            fence: None,
+            registration: Registration::default(),
+        }
     }
 
     /// Takes ownership of `handle`, a waitable handle someone else made for
@@ -54,31 +77,114 @@ impl Event {
         if handle.is_invalid() {
             return Err("no waitable handle".into());
         }
-        Ok(Event(handle))
+        Ok(Event::owning(handle))
     }
 
-    /// The raw handle, for D3D12 and DXGI calls that signal it.
+    /// The raw handle, for waits and for DXGI calls that signal it. A fence
+    /// is asked to signal it only through [`Event::signal_at`].
     pub fn handle(&self) -> HANDLE {
-        self.0
+        self.handle
+    }
+
+    /// Asks `fence` to signal this (auto-reset) event once it reaches
+    /// `value`. One value at a time: the wait that takes the signal tells
+    /// [`Event::woken`], and until then the event stays open even when
+    /// dropped.
+    pub fn signal_at(&mut self, fence: &ID3D12Fence, value: u64) -> Result<(), String> {
+        self.registration.register(value)?;
+        // SAFETY: the fence and the handle are live, and the handle stays
+        // open until the fence's signal is taken (see Drop).
+        if let Err(e) = unsafe { fence.SetEventOnCompletion(value, self.handle) } {
+            self.registration.refused();
+            return Err(format!("cannot wait on fence value {value}: {e}"));
+        }
+        self.fence = Some(fence.clone());
+        Ok(())
+    }
+
+    /// The fence value [`Event::signal_at`] asked for, while its signal may
+    /// still come.
+    pub fn awaiting(&self) -> Option<u64> {
+        self.registration.awaiting()
+    }
+
+    /// A wait just took a signal on this event: whether it was the fence's.
+    pub fn woken(&mut self) -> Woken {
+        let completed = self.completed();
+        let woken = self.registration.woken(completed);
+        if woken == Woken::Reached {
+            self.fence = None;
+        }
+        woken
+    }
+
+    /// What the fence asked to signal this event reads (0 when none was).
+    fn completed(&self) -> u64 {
+        // SAFETY: the fence is live (held here).
+        self.fence
+            .as_ref()
+            .map_or(0, |f| unsafe { f.GetCompletedValue() })
     }
 
     /// Signals the event.
     pub fn set(&self) -> Result<(), String> {
         // SAFETY: the handle is a live event owned by self.
-        unsafe { SetEvent(self.0) }.map_err(|e| format!("cannot signal an event: {e}"))
+        unsafe { SetEvent(self.handle) }.map_err(|e| format!("cannot signal an event: {e}"))
     }
 
     /// Blocks until the event is signalled or `timeout` passes.
     pub fn wait(&self, timeout: Duration) -> Result<Waited, String> {
-        wait_handles(&[self.0], timeout)
+        wait_handles(&[self.handle], timeout)
+    }
+
+    /// Blocks until the fence's signal, which surely comes, is taken.
+    /// An error when the device is removed first: its signal may never
+    /// come.
+    fn drain(&mut self) -> Result<(), String> {
+        let value = self.awaiting().unwrap_or_default();
+        loop {
+            wait_watched(&[self.handle], UNFINISHED, || {
+                match self.registration.release(self.completed()) {
+                    Release::KeepOpen => Err(format!(
+                        "the fence will not signal value {value}: the device was removed"
+                    )),
+                    _ => {
+                        eprintln!("d3d12: still waiting for fence value {value}'s signal");
+                        Ok(())
+                    }
+                }
+            })?;
+            if self.woken() == Woken::Reached {
+                return Ok(());
+            }
+        }
     }
 }
 
 impl Drop for Event {
     fn drop(&mut self) {
-        // SAFETY: the handle is owned by self and closed only here. A
-        // failure leaks one handle; nothing more can be done in a drop.
-        let _ = unsafe { CloseHandle(self.0) };
+        let release = self.registration.release(self.completed());
+        let closable = match release {
+            Release::Close => true,
+            Release::Drain => self
+                .drain()
+                .map_err(|e| eprintln!("d3d12: an event stays open: {e}"))
+                .is_ok(),
+            Release::KeepOpen => {
+                let value = self.awaiting().unwrap_or_default();
+                eprintln!(
+                    "d3d12: an event stays open: fence value {value} may still signal it \
+                     (one handle, never reused)"
+                );
+                false
+            }
+        };
+        if closable {
+            // SAFETY: the handle is owned by self and closed only here, and
+            // no fence signal can reach it any more. A failure leaks one
+            // handle; nothing more can be done in a drop.
+            let _ = unsafe { CloseHandle(self.handle) };
+        }
     }
 }
 
