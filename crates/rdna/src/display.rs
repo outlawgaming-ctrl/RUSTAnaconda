@@ -289,8 +289,11 @@ fn sdwa(out: &mut String, inst: &Instruction, s: &Sdwa) {
 }
 
 fn dpp16(out: &mut String, d: &Dpp16) {
-    out.push(' ');
-    out.push_str(&special::dpp_ctrl(d.ctrl));
+    // The decoder refuses controls without a name.
+    if let Some(ctrl) = special::dpp_ctrl(d.ctrl) {
+        out.push(' ');
+        out.push_str(&ctrl);
+    }
     let _ = write!(
         out,
         " row_mask:0x{:x} bank_mask:0x{:x}",

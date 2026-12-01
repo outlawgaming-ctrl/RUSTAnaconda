@@ -202,6 +202,11 @@ v_add_nc_u32_sdwa v0, sext(v1), v2 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:
 v_cmp_eq_f32_sdwa vcc_lo, v1, v2 src0_sel:WORD_1 src1_sel:BYTE_2
 v_cmp_lt_i32_sdwa s4, v1, s2 src0_sel:DWORD src1_sel:DWORD
 v_cvt_f32_f16_sdwa v0, |v1| dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:WORD_1
+// VOP1 SDWA with clamp, omod and sign extension.
+v_mov_b32_sdwa v1, v0 clamp dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD
+v_log_f32_sdwa v18, v34 mul:2 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD
+v_cvt_f32_i32_sdwa v1, sext(v0) clamp div:2 dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE src0_sel:BYTE_2
+v_mov_b32_sdwa v1, sext(v0) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD
 // DPP16
 v_add_f32_dpp v0, v1, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
 v_add_f32_dpp v0, -v1, |v2| row_shl:1 row_mask:0xa bank_mask:0x5 bound_ctrl:0

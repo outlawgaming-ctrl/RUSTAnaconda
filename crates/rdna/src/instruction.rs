@@ -176,6 +176,7 @@ pub struct Flat {
     pub glc: bool,
     pub slc: bool,
     pub dlc: bool,
+    /// GLOBAL/SCRATCH: the load writes LDS instead of a VGPR.
     pub lds: bool,
 }
 

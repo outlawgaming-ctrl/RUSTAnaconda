@@ -6,6 +6,10 @@ use std::fmt;
 
 /// Highest SGPR number (s0..s105).
 pub const SGPR_LAST: u16 = 105;
+/// Trap-handler SGPRs: ttmp0..ttmp15.
+const TTMP_COUNT: u16 = 16;
+/// VGPRs: v0..v255.
+const VGPR_COUNT: u16 = 256;
 const VCC_LO: u16 = 106;
 const VCC_HI: u16 = 107;
 const TTMP_FIRST: u16 = 108;
@@ -16,6 +20,7 @@ const EXEC_LO: u16 = 126;
 const EXEC_HI: u16 = 127;
 const INLINE_ZERO: u16 = 128;
 const INLINE_POSITIVE_LAST: u16 = 192;
+const INLINE_NEGATIVE_FIRST: u16 = 193;
 const INLINE_NEGATIVE_LAST: u16 = 208;
 const SHARED_BASE: u16 = 235;
 const SHARED_LIMIT: u16 = 236;
@@ -41,23 +46,132 @@ pub const DPP8_FI: u16 = 234;
 /// Source codes from here on are VGPRs.
 pub const VGPR_FIRST: u16 = 256;
 
+/// The kind of operand a scalar or source code names, as far as which
+/// operands an instruction field accepts goes (see `table::Accepts`).
+///
+/// The order is the generator's (`OPERAND_CLASS_NAMES` in `tables.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperandClass {
+    /// s0..s105.
+    Sgpr,
+    /// `vcc_lo` (or `vcc` as a pair).
+    VccLo,
+    /// `vcc_hi`.
+    VccHi,
+    /// ttmp0..ttmp15.
+    Ttmp,
+    /// `m0`.
+    M0,
+    /// `null`.
+    Null,
+    /// `exec_lo` (or `exec` as a pair).
+    ExecLo,
+    /// `exec_hi`.
+    ExecHi,
+    /// Inline integers -16..64.
+    InlineInt,
+    /// `src_shared_base`, `src_shared_limit`, `src_private_base`,
+    /// `src_private_limit`.
+    Aperture,
+    /// `src_pops_exiting_wave_id`.
+    PopsExitingWaveId,
+    /// Inline floating-point constants.
+    InlineFloat,
+    /// `src_vccz`.
+    Vccz,
+    /// `src_execz`.
+    Execz,
+    /// `src_scc`.
+    Scc,
+    /// `src_lds_direct`.
+    LdsDirect,
+    /// A literal constant.
+    Literal,
+    /// A VGPR.
+    Vgpr,
+}
+
+impl OperandClass {
+    /// Every class, in bit order.
+    pub const ALL: [OperandClass; 18] = [
+        OperandClass::Sgpr,
+        OperandClass::VccLo,
+        OperandClass::VccHi,
+        OperandClass::Ttmp,
+        OperandClass::M0,
+        OperandClass::Null,
+        OperandClass::ExecLo,
+        OperandClass::ExecHi,
+        OperandClass::InlineInt,
+        OperandClass::Aperture,
+        OperandClass::PopsExitingWaveId,
+        OperandClass::InlineFloat,
+        OperandClass::Vccz,
+        OperandClass::Execz,
+        OperandClass::Scc,
+        OperandClass::LdsDirect,
+        OperandClass::Literal,
+        OperandClass::Vgpr,
+    ];
+
+    /// The class of a scalar or source `code`; `None` for reserved codes.
+    pub fn of(code: u16) -> Option<OperandClass> {
+        Some(match code {
+            0..=SGPR_LAST => OperandClass::Sgpr,
+            VCC_LO => OperandClass::VccLo,
+            VCC_HI => OperandClass::VccHi,
+            TTMP_FIRST..=TTMP_LAST => OperandClass::Ttmp,
+            M0 => OperandClass::M0,
+            NULL => OperandClass::Null,
+            EXEC_LO => OperandClass::ExecLo,
+            EXEC_HI => OperandClass::ExecHi,
+            INLINE_ZERO..=INLINE_NEGATIVE_LAST => OperandClass::InlineInt,
+            SHARED_BASE..=PRIVATE_LIMIT => OperandClass::Aperture,
+            POPS_EXITING_WAVE_ID => OperandClass::PopsExitingWaveId,
+            FLOAT_FIRST..=FLOAT_LAST => OperandClass::InlineFloat,
+            VCCZ => OperandClass::Vccz,
+            EXECZ => OperandClass::Execz,
+            SCC => OperandClass::Scc,
+            LDS_DIRECT => OperandClass::LdsDirect,
+            LITERAL => OperandClass::Literal,
+            VGPR_FIRST.. => OperandClass::Vgpr,
+            _ => return None,
+        })
+    }
+}
+
 /// A special scalar register or read-only value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Special {
+    /// `vcc_lo`, or `vcc` as a pair.
     VccLo,
+    /// `vcc_hi`.
     VccHi,
+    /// `m0`.
     M0,
+    /// `null`.
     Null,
+    /// `exec_lo`, or `exec` as a pair.
     ExecLo,
+    /// `exec_hi`.
     ExecHi,
+    /// `src_shared_base`.
     SharedBase,
+    /// `src_shared_limit`.
     SharedLimit,
+    /// `src_private_base`.
     PrivateBase,
+    /// `src_private_limit`.
     PrivateLimit,
+    /// `src_pops_exiting_wave_id`.
     PopsExitingWaveId,
+    /// `src_vccz`.
     Vccz,
+    /// `src_execz`.
     Execz,
+    /// `src_scc`.
     Scc,
+    /// `src_lds_direct`.
     LdsDirect,
 }
 
@@ -88,13 +202,21 @@ impl Special {
 /// An inline floating-point constant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InlineFloat {
+    /// 0.5.
     Half,
+    /// -0.5.
     NegHalf,
+    /// 1.0.
     One,
+    /// -1.0.
     NegOne,
+    /// 2.0.
     Two,
+    /// -2.0.
     NegTwo,
+    /// 4.0.
     Four,
+    /// -4.0.
     NegFour,
     /// 1 / (2 * pi).
     InvTwoPi,
@@ -182,15 +304,35 @@ impl InlineFloat {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
     /// SGPRs `first..first+count`.
-    Sgpr { first: u8, count: u8 },
+    Sgpr {
+        /// The first SGPR.
+        first: u8,
+        /// How many.
+        count: u8,
+    },
     /// Trap-handler SGPRs `ttmp[first..first+count]`.
-    Ttmp { first: u8, count: u8 },
+    Ttmp {
+        /// The first TTMP.
+        first: u8,
+        /// How many.
+        count: u8,
+    },
     /// VGPRs `first..first+count`.
-    Vgpr { first: u8, count: u8 },
+    Vgpr {
+        /// The first VGPR.
+        first: u8,
+        /// How many.
+        count: u8,
+    },
     /// Separate VGPRs, one per address dword (MIMG non-sequential address).
     VgprList(Vec<u8>),
     /// A special register; `count` 2 for the VCC and EXEC pairs.
-    Special { reg: Special, count: u8 },
+    Special {
+        /// The register.
+        reg: Special,
+        /// Its size in dwords.
+        count: u8,
+    },
     /// An inline integer constant (-16 to 64).
     InlineInt(i8),
     /// An inline floating-point constant.
@@ -200,7 +342,12 @@ pub enum Value {
     /// An immediate field (SOPK/SOPP simm16, SMEM probe mask).
     Imm(u32),
     /// Interpolation attribute and channel (0..3 for x, y, z, w).
-    Attr { attr: u8, chan: u8 },
+    Attr {
+        /// Attribute number.
+        attr: u8,
+        /// Channel.
+        chan: u8,
+    },
     /// Interpolation parameter of `v_interp_mov_f32` (0 p10, 1 p20, 2 p0).
     InterpParam(u16),
     /// An address or base that is not used (`off`).
@@ -222,19 +369,45 @@ impl Value {
 
     /// The operand named by a scalar or 9-bit source `code`, `count` dwords
     /// wide. A literal code takes `literal`.
+    ///
+    /// Refused, as llvm-mc refuses them: a register tuple that runs past the
+    /// last SGPR, TTMP or VGPR, and a tuple that starts on a register with
+    /// no tuple form (`vcc_hi`, `m0`, `exec_hi`, `src_lds_direct`; `vcc_lo`
+    /// and `exec_lo` only as pairs).
     pub fn from_code(code: u16, count: u8, literal: u32) -> Result<Value, BadCode> {
         let narrow = |c: u16| u8::try_from(c).map_err(|_| BadCode(code));
+        let fits = |first: u16, file_size: u16| {
+            if first + u16::from(count.max(1)) <= file_size {
+                Ok(())
+            } else {
+                Err(BadCode(code))
+            }
+        };
+        const PAIR: u8 = 2;
+        let single_only = matches!(code, VCC_HI | M0 | EXEC_HI | LDS_DIRECT);
+        let pair_at_most = matches!(code, VCC_LO | EXEC_LO);
+        if (single_only && count > 1) || (pair_at_most && count > PAIR) {
+            return Err(BadCode(code));
+        }
         Ok(match code {
-            0..=SGPR_LAST => Value::Sgpr {
-                first: narrow(align(code, count))?,
-                count,
-            },
+            0..=SGPR_LAST => {
+                let first = align(code, count);
+                fits(first, SGPR_LAST + 1)?;
+                Value::Sgpr {
+                    first: narrow(first)?,
+                    count,
+                }
+            }
             VCC_LO => special(Special::VccLo, count),
             VCC_HI => special(Special::VccHi, count),
-            TTMP_FIRST..=TTMP_LAST => Value::Ttmp {
-                first: narrow(align(code - TTMP_FIRST, count))?,
-                count,
-            },
+            TTMP_FIRST..=TTMP_LAST => {
+                let first = align(code - TTMP_FIRST, count);
+                fits(first, TTMP_COUNT)?;
+                Value::Ttmp {
+                    first: narrow(first)?,
+                    count,
+                }
+            }
             M0 => special(Special::M0, count),
             NULL => special(Special::Null, count),
             EXEC_LO => special(Special::ExecLo, count),
@@ -242,7 +415,7 @@ impl Value {
             INLINE_ZERO..=INLINE_POSITIVE_LAST => {
                 Value::InlineInt(i8::try_from(code - INLINE_ZERO).map_err(|_| BadCode(code))?)
             }
-            193..=INLINE_NEGATIVE_LAST => Value::InlineInt(
+            INLINE_NEGATIVE_FIRST..=INLINE_NEGATIVE_LAST => Value::InlineInt(
                 -i8::try_from(code - INLINE_POSITIVE_LAST).map_err(|_| BadCode(code))?,
             ),
             SHARED_BASE => special(Special::SharedBase, count),
@@ -258,12 +431,24 @@ impl Value {
             SCC => special(Special::Scc, count),
             LDS_DIRECT => special(Special::LdsDirect, count),
             LITERAL => Value::Literal(literal),
-            VGPR_FIRST.. => Value::Vgpr {
-                first: narrow(code - VGPR_FIRST)?,
-                count,
-            },
+            VGPR_FIRST.. => {
+                fits(code - VGPR_FIRST, VGPR_COUNT)?;
+                Value::Vgpr {
+                    first: narrow(code - VGPR_FIRST)?,
+                    count,
+                }
+            }
             _ => return Err(BadCode(code)),
         })
+    }
+
+    /// VGPRs `first..first+count`; refused when they run past v255.
+    pub fn vgprs(first: u8, count: u8) -> Result<Value, BadCode> {
+        if u16::from(first) + u16::from(count.max(1)) <= VGPR_COUNT {
+            Ok(Value::Vgpr { first, count })
+        } else {
+            Err(BadCode(VGPR_FIRST + u16::from(first)))
+        }
     }
 
     /// Prints the value, constants in `style`.
@@ -332,7 +517,9 @@ fn range(f: &mut fmt::Formatter<'_>, prefix: &str, first: u8, count: u8) -> fmt:
 /// How an operand prints its constants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Consts {
+    /// How the 1/(2*pi) inline constant prints.
     pub inline: InlineStyle,
+    /// How a literal prints.
     pub literal: LiteralClass,
 }
 
@@ -503,6 +690,66 @@ mod tests {
         assert_eq!(text(258, 3), "v[2:4]");
         assert_eq!(text(235, 1), "src_shared_base");
         assert_eq!(text(254, 1), "src_lds_direct");
+    }
+
+    /// llvm-mc refuses each of these (s_mov_b64 sources, s_load sdata,
+    /// buffer resources, VOP3 64-bit sources), and so do we.
+    #[test]
+    fn tuples_need_a_register_with_a_tuple_form() {
+        for code in [VCC_HI, M0, EXEC_HI, LDS_DIRECT] {
+            assert!(Value::from_code(code, 1, 0).is_ok(), "{code} as one dword");
+            assert_eq!(Value::from_code(code, 2, 0), Err(BadCode(code)));
+        }
+        for code in [VCC_LO, EXEC_LO] {
+            assert!(Value::from_code(code, 2, 0).is_ok(), "{code} as a pair");
+            assert_eq!(Value::from_code(code, 4, 0), Err(BadCode(code)));
+        }
+        // null and constants have every width.
+        assert!(Value::from_code(NULL, 16, 0).is_ok());
+        assert!(Value::from_code(INLINE_ZERO, 2, 0).is_ok());
+    }
+
+    #[test]
+    fn tuples_stay_inside_their_register_file() {
+        // s[104:107] runs past s105; s[100:103] does not.
+        assert_eq!(Value::from_code(104, 4, 0), Err(BadCode(104)));
+        assert_eq!(text(100, 4), "s[100:103]");
+        assert_eq!(text(105, 1), "s105");
+        // ttmp[12:19] runs past ttmp15.
+        assert_eq!(Value::from_code(TTMP_FIRST + 12, 8, 0), Err(BadCode(120)));
+        assert_eq!(text(TTMP_FIRST + 12, 4), "ttmp[12:15]");
+        // v[255:256] runs past v255.
+        assert_eq!(Value::from_code(511, 2, 0), Err(BadCode(511)));
+        assert_eq!(text(510, 2), "v[254:255]");
+        assert_eq!(Value::vgprs(254, 4), Err(BadCode(510)));
+        assert_eq!(
+            Value::vgprs(252, 4),
+            Ok(Value::Vgpr {
+                first: 252,
+                count: 4
+            })
+        );
+    }
+
+    #[test]
+    fn every_code_has_its_class() {
+        let cases = [
+            (0, OperandClass::Sgpr),
+            (SGPR_LAST, OperandClass::Sgpr),
+            (VCC_LO, OperandClass::VccLo),
+            (TTMP_LAST, OperandClass::Ttmp),
+            (INLINE_NEGATIVE_LAST, OperandClass::InlineInt),
+            (PRIVATE_LIMIT, OperandClass::Aperture),
+            (FLOAT_LAST, OperandClass::InlineFloat),
+            (LDS_DIRECT, OperandClass::LdsDirect),
+            (LITERAL, OperandClass::Literal),
+            (VGPR_FIRST, OperandClass::Vgpr),
+        ];
+        for (code, class) in cases {
+            assert_eq!(OperandClass::of(code), Some(class), "{code}");
+        }
+        assert_eq!(OperandClass::of(INLINE_NEGATIVE_LAST + 1), None);
+        assert_eq!(OperandClass::of(SDWA), None);
     }
 
     #[test]

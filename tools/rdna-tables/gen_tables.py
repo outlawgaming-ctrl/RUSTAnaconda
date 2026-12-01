@@ -608,9 +608,19 @@ VOP3_MOD_BITS = {
     "opsel2": (0, 13),
     "opsel3": (0, 14),
 }
+# VOP3 interpolation: bit 8 of src0, next to the attribute, reads the high
+# half. llvm-mc text with an attribute (attrN.c) marks these opcodes.
+INTERP_MOD_BITS = {
+    "interp_high": (1, 8),
+}
+ATTR_TEXT = re.compile(r"\battr\d+\.[xyzw]\b")
 BUFFER_MOD_BITS = {
     "tfe": (1, 23),
     "lds": (0, 16),
+}
+# GLOBAL and SCRATCH loads that can write LDS instead of a VGPR.
+FLAT_MOD_BITS = {
+    "lds": (0, 13),
 }
 VOP3P_MOD_BITS = {
     "clamp": (0, 15),
@@ -646,6 +656,7 @@ def modifier_support(bases, mod_bits, wave64=False):
 # DWORD and the identity quad permutation, and their modifier bits.
 SRC_SDWA = 249
 SRC_DPP16 = 250
+SRC_DPP8 = 233
 SDWA_DWORD_SELECT = 6
 SDWA_DST_SEL_SHIFT, SDWA_SRC0_SEL_SHIFT, SDWA_SRC1_SEL_SHIFT = 8, 16, 24
 SDWA_BASE = (
@@ -653,8 +664,13 @@ SDWA_BASE = (
     | bits(SDWA_DWORD_SELECT, SDWA_SRC0_SEL_SHIFT)
     | bits(SDWA_DWORD_SELECT, SDWA_SRC1_SEL_SHIFT)
 )
-# VOPC has no destination select (its bits hold sdst).
+# VOPC has no destination select (its bits hold sdst); VOP1 has no src1,
+# and llvm-mc refuses a src1 select there.
 SDWA_BASE_VOPC = bits(SDWA_DWORD_SELECT, SDWA_SRC0_SEL_SHIFT) | bits(SDWA_DWORD_SELECT, SDWA_SRC1_SEL_SHIFT)
+SDWA_BASE_VOP1 = bits(SDWA_DWORD_SELECT, SDWA_DST_SEL_SHIFT) | bits(SDWA_DWORD_SELECT, SDWA_SRC0_SEL_SHIFT)
+SDWA_BASES = {"VOP1": SDWA_BASE_VOP1, "VOP2": SDWA_BASE, "VOPC": SDWA_BASE_VOPC}
+# DPP8 dword with every lane reading lane 0 and src0 v0.
+DPP8_BASE = 0
 DPP_IDENTITY_QUAD_PERM = 0xE4
 DPP_CTRL_SHIFT = 8
 DPP_ALL_BANKS, DPP_BANK_MASK_SHIFT, DPP_ROW_MASK_SHIFT = 0xF, 24, 28
@@ -668,9 +684,15 @@ SDWA_MOD_BITS = {"sext0": 19, "neg0": 20, "abs0": 21, "sext1": 27, "neg1": 28, "
 
 
 def extension_support(encoding, bases):
-    """Which DPP and SDWA modifiers llvm-mc prints for each VOP1/2/C opcode."""
+    """Which extensions (DPP16, DPP8, SDWA) each VOP1/2/C opcode takes, and
+    which DPP and SDWA modifiers llvm-mc prints for it.
+
+    An opcode takes an extension when llvm-mc decodes its base word with
+    src0 asking for it and a plain extension dword (identity selects and
+    permutation, src0 v0).
+    """
     ops = sorted(bases)
-    sdwa_base = SDWA_BASE_VOPC if encoding == "VOPC" else SDWA_BASE
+    sdwa_base = SDWA_BASES[encoding]
     probes, keys = [], []
     for op in ops:
         head = set_field(bases[op][:1], F_SRC0_VOP, SRC_DPP16)
@@ -685,10 +707,16 @@ def extension_support(encoding, bases):
         for name, bit in SDWA_MOD_BITS.items():
             probes.append(head + [sdwa_base | (1 << bit)])
             keys.append((op, ("sdwa", name)))
+        probes.append(set_field(bases[op][:1], F_SRC0_VOP, SRC_DPP8) + [DPP8_BASE])
+        keys.append((op, "dpp8"))
+        # An opcode without operands (v_nop) takes only an all-zero dword.
+        for kind, code in (("dpp16", SRC_DPP16), ("sdwa", SRC_SDWA)):
+            probes.append(set_field(bases[op][:1], F_SRC0_VOP, code) + [0])
+            keys.append((op, ("zero", kind)))
     texts = dict(zip(keys, llvm_mc.disassemble(probes)))
     found = {(op, kind): set() for op in ops for kind in ("dpp", "sdwa")}
     for (op, key), result in texts.items():
-        if not isinstance(key, tuple) or result is None:
+        if not isinstance(key, tuple) or key[0] == "zero" or result is None:
             continue
         base = texts[(op, None) if key[0] == "dpp" else (op, "sdwa")]
         if base is not None and result[0] != base[0]:
@@ -708,6 +736,9 @@ def extension_support(encoding, bases):
             if dpp & shared != sdwa & shared:
                 raise SystemExit(f"{encoding} {op:#x}: DPP {sorted(dpp)} and SDWA {sorted(sdwa)} modifiers differ")
         support[op] = dpp | sdwa
+        for flag, key in (("dpp16", (op, None)), ("dpp8", (op, "dpp8")), ("sdwa", (op, "sdwa"))):
+            if texts[key] is not None or texts.get((op, ("zero", flag))) is not None:
+                support[op].add(flag)
         # An opcode without operands that still decodes with an extension
         # dword (v_nop); others ignore the src0 field (v_clrexcp).
         dpp_text = texts[(op, None)]
@@ -852,6 +883,45 @@ def image_sizes(text):
     return (data[2] if data else 0), (reg[2] if reg else 0)
 
 
+# Image flags probed one at a time from the base word: (word, bit). The
+# order is the bit order of ImageShape's `required` and `forbidden` masks.
+MIMG_FLAG_BITS = [
+    ("unorm", 0, MIMG_UNORM_BIT),
+    ("glc", 0, 13),
+    ("slc", 0, 25),
+    ("dlc", 0, 7),
+    ("r128", 0, MIMG_R128_BIT),
+    ("tfe", 0, 16),
+    ("lwe", 0, 17),
+    ("a16", MIMG_A16_WORD, MIMG_A16_BIT),
+]
+
+
+def mimg_flags(bases):
+    """{op: (required, forbidden)}: masks over MIMG_FLAG_BITS of the flags
+    llvm-mc refuses to see cleared (required) or set (forbidden), each
+    changed alone from the base word."""
+    ops = sorted(bases)
+    probes = []
+    for op in ops:
+        for _, word, bit in MIMG_FLAG_BITS:
+            words = list(bases[op])
+            words[word] ^= 1 << bit
+            probes.append(set_field(words, F_BUF_VDATA, PROBE_REG))
+    results = llvm_mc.disassemble(probes)
+    out = {}
+    for n, op in enumerate(ops):
+        required = forbidden = 0
+        for f, (_, word, bit) in enumerate(MIMG_FLAG_BITS):
+            if results[n * len(MIMG_FLAG_BITS) + f] is None:
+                if bases[op][word] >> bit & 1:
+                    required |= 1 << f
+                else:
+                    forbidden |= 1 << f
+        out[op] = (required, forbidden)
+    return out
+
+
 def mimg_layout(bases, data4, data_shapes, ray):
     """For each image opcode: (address counts by a16*8+dim, the address
     count of the default form, NSA caps by NSA dword count).
@@ -933,7 +1003,8 @@ def mimg_layout(bases, data4, data_shapes, ray):
             expect = (wanted_data, want) if ok else (fallback, default_address if nsa == 0 else caps[nsa - 1])
             if sizes != expect:
                 raise SystemExit(f"MIMG {op:#x} nsa {nsa} a16 {a16} dim {dim}: printed {sizes}, rule says {expect}")
-        out[op] = (address, default_address, caps)
+        # No probe printed the default form: llvm-mc refuses instead.
+        out[op] = (address, default_address, caps, bool(fallback_address))
     return out
 
 
@@ -967,6 +1038,97 @@ def ds_offset_shapes(bases):
         elif "swizzle(" in text:
             out[op] = "ds_swizzle"
     return out
+
+
+def ds_gds_and_offset(bases):
+    """DS opcodes that need gds, refuse gds, or refuse an offset."""
+    ops = sorted(bases)
+    probes = []
+    for op in ops:
+        head = bases[op][0]
+        probes.append([head & ~bits(1, DS_GDS_BIT)] + bases[op][1:])
+        probes.append([head | bits(1, DS_GDS_BIT)] + bases[op][1:])
+        probes.append([head | DS_OFFSET_PROBE] + bases[op][1:])
+    results = llvm_mc.disassemble(probes)
+    out = {}
+    for n, op in enumerate(ops):
+        without, with_gds, with_offset = results[3 * n : 3 * n + 3]
+        flags = out.setdefault(op, set())
+        if without is None and with_gds is not None:
+            flags.add("ds_gds_required")
+        if with_gds is None and without is not None:
+            flags.add("ds_no_gds")
+        if with_offset is None:
+            flags.add("ds_no_offset")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Operand classes: which kinds of register or constant each operand takes
+# ---------------------------------------------------------------------------
+
+# One code per class, in the order of `OperandClass` in crates/rdna (checked
+# there against OPERAND_CLASS_NAMES). A class's bit in a slot's mask is set
+# when llvm-mc decodes the opcode's base word, with that code in the slot's
+# field, without flagging it.
+OPERAND_CLASSES = [
+    ("Sgpr", PROBE_REG),
+    ("VccLo", 106),
+    ("VccHi", 107),
+    ("Ttmp", 108),
+    ("M0", 124),
+    ("Null", 125),
+    ("ExecLo", 126),
+    ("ExecHi", 127),
+    ("InlineInt", 129),
+    ("Aperture", 235),
+    ("PopsExitingWaveId", 239),
+    ("InlineFloat", 242),
+    ("Vccz", 251),
+    ("Execz", 252),
+    ("Scc", 253),
+    ("LdsDirect", 254),
+    ("Literal", SRC_LITERAL),
+    ("Vgpr", SRC_VGPR_BASE + PROBE_REG),
+]
+ALL_CLASSES = (1 << len(OPERAND_CLASSES)) - 1
+# How many scalar codes one step of a field covers.
+FIELD_SCALE = {"reg": 1, "src": 1, "ssrc": 1, "pair": SGPR_PAIR, "quad": SGPR_QUAD}
+
+
+def operand_classes(encoding, bases, claimed, wave64=False):
+    """{(op, slot index): mask} of the operand classes llvm-mc accepts in each
+    scalar or source slot. A class the field cannot hold is left out."""
+    fields = {f[0]: f for e, _, _, fl in ENCODINGS if e == encoding for f in fl}
+    probes, keys = [], []
+    for op, slots in claimed.items():
+        for i, fname in slots.items():
+            if isinstance(i, tuple) or claimed[op][("width", i)][0] != "s" and fields[fname][4] not in CONSTANT_UNITS:
+                continue
+            field = fields[fname]
+            scale = FIELD_SCALE[field[4]]
+            for c, (_, code) in enumerate(OPERAND_CLASSES):
+                if code % scale or code // scale >= 1 << field[3]:
+                    continue
+                words = set_field(bases[op], field, code // scale)
+                probes.append(with_literal(words, LITERAL_PROBE) if code == SRC_LITERAL else words)
+                keys.append((op, i, c))
+    flags = {}
+    for key, result in zip(keys, llvm_mc.disassemble(probes, wave64)):
+        if result is not None:
+            flags[key] = result[0].count("/*")
+    # Some opcodes have no base word llvm-mc leaves unflagged (an operand
+    # with register rules of its own elsewhere), so a class is accepted when
+    # its probe decodes with no more flags than the slot's best probe.
+    fewest = {}
+    for (op, i, _), count in flags.items():
+        fewest[(op, i)] = min(count, fewest.get((op, i), count))
+    masks = {}
+    for op, i, c in keys:
+        masks.setdefault((op, i), 0)
+        if (op, i, c) in flags and flags[(op, i, c)] == fewest[(op, i)]:
+            masks[(op, i)] |= 1 << c
+    return masks
 
 
 # ---------------------------------------------------------------------------
@@ -1138,12 +1300,12 @@ def register_file(encoding, fname, kind):
     return "V" if kind == "v" else "S"
 
 
-def build_slots(encoding, op, text32, claimed32, claimed64, styles):
+def build_slots(encoding, op, text32, claimed32, claimed64, styles, classes):
     name, operands, mods = split_operands(text32)
     slots = []
 
     def other(fname, width=0, lane=False, file="None", style=("Short", "I32F32")):
-        slots.append((fname, width, lane, style, file))
+        slots.append((fname, width, lane, style, file, ALL_CLASSES))
 
     for i, token in enumerate(operands):
         if i in claimed32[op]:
@@ -1152,7 +1314,8 @@ def build_slots(encoding, op, text32, claimed32, claimed64, styles):
             w64 = claimed64.get(op, {}).get(("width", i), (kind, width))[1]
             lane = encoding in VECTOR_ALU | SCALAR and w64 != width
             file = register_file(encoding, fname, kind)
-            slots.append((fname, width, lane, styles.get((op, i), ("Short", "I32F32")), file))
+            accepts = classes.get((op, i), ALL_CLASSES)
+            slots.append((fname, width, lane, styles.get((op, i), ("Short", "I32F32")), file, accepts))
         elif token == "gds" and encoding == "DS":
             # A DS opcode without operands parses its gds modifier as one.
             continue
@@ -1183,9 +1346,10 @@ def rust_str(s):
 
 
 def emit_slot(slot):
-    fname, width, lane, (inline, literal), file = slot
+    fname, width, lane, (inline, literal), file, accepts = slot
     lane_s = "true" if lane else "false"
-    return f"s(F::{fname}, R::{file}, {width}, {lane_s}, C::{inline}, L::{literal})"
+    accepts_s = "A::ALL" if accepts == ALL_CLASSES else f"A({accepts:#07x})"
+    return f"s(F::{fname}, R::{file}, {width}, {lane_s}, C::{inline}, L::{literal}, {accepts_s})"
 
 
 # The llvm-mc major version CREDITS.md names as the tables' source.
@@ -1252,7 +1416,7 @@ def generate(llvm_version):
     w(f"// llvm-mc (-triple=amdgcn -mcpu=gfx1030; {llvm_version.replace('LLVM version', 'version')}) with probe words.")
     w("// No LLVM source and no AMD manual text was copied. See CREDITS.md.")
     w("")
-    w("use crate::table::{s, Field as F, ImageShape, ImmFormat as I, InlineStyle as C, LiteralClass as L, Mods as M, OpInfo, RegFile as R};")
+    w("use crate::table::{s, Accepts as A, Field as F, ImageShape, ImmFormat as I, InlineStyle as C, LiteralClass as L, Mods as M, OpInfo, RegFile as R};")
     w("")
 
     summary = []
@@ -1264,11 +1428,15 @@ def generate(llvm_version):
             bases64 = {op: words for op, words in bases.items()}
             texts64, claimed64 = slot_map(encoding, fields, bases64, True)
         styles = const_styles(encoding, bases, claimed32)
+        classes = operand_classes(encoding, bases, claimed32)
         for op, literal in literal_k_classes(bases).items():
             styles[(op, "K")] = literal
         mods = {}
         if encoding == "VOP3":
             mods = modifier_support(bases, VOP3_MOD_BITS)
+            interp = {op: words for op, words in bases.items() if ATTR_TEXT.search(texts32[op][0])}
+            for op, found in modifier_support(interp, INTERP_MOD_BITS).items():
+                mods[op] |= found
         elif encoding == "VOP3P":
             mods = modifier_support(bases, VOP3P_MOD_BITS)
         elif encoding == "MUBUF":
@@ -1278,12 +1446,16 @@ def generate(llvm_version):
             mods = modifier_support(bases, {"tfe": BUFFER_MOD_BITS["tfe"]})
         imm = imm_formats(encoding, bases) if encoding in ("SOPP", "SOPK") else {}
         returns = flat_returns(bases) if encoding in ("FLAT", "SCRATCH", "GLOBAL") else {}
+        if encoding in ("FLAT", "SCRATCH", "GLOBAL"):
+            mods = modifier_support(bases, FLAT_MOD_BITS)
         literal_k = {op for op, words in bases.items() if has_literal_k(words)}
         if encoding in ("VOP1", "VOP2", "VOPC"):
             mods = extension_support(encoding, bases)
         if encoding == "DS":
             for op, flag in ds_offset_shapes(bases).items():
                 mods.setdefault(op, set()).add(flag)
+            for op, flags in ds_gds_and_offset(bases).items():
+                mods.setdefault(op, set()).update(flags)
         if encoding == "VOP3P":
             for op in bases:
                 if "op_sel_hi:" in texts32[op][0]:
@@ -1306,10 +1478,10 @@ def generate(llvm_version):
             text = texts32[op]
             if text is None:
                 raise SystemExit(f"{encoding} {op:#x}: base word stopped decoding")
-            name, slots, _ = build_slots(encoding, op, text[0], claimed32, claimed64, styles)
+            name, slots, _ = build_slots(encoding, op, text[0], claimed32, claimed64, styles, classes)
             flags = set(mods.get(op, ()))
             if op in returns:
-                slots = [("Vdst", returns[op], False, ("Short", "I32F32"), "V")] + slots
+                slots = [("Vdst", returns[op], False, ("Short", "I32F32"), "V", ALL_CLASSES)] + slots
                 flags.add("glc_returns")
             if op in literal_k:
                 flags.add("literal_k")
@@ -1329,16 +1501,19 @@ def generate(llvm_version):
         if encoding == "MIMG":
             ray = {op for op in bases if "dim:" not in texts32[op][0]}
             layout = mimg_layout(bases, data4, data_shapes, ray)
+            flags = mimg_flags(bases)
             w("/// Image shapes by opcode; see `ImageShape`.")
             w("pub(crate) const MIMG_SHAPES: &[ImageShape] = &[")
             for op in sorted(layout):
-                a, default_address, caps = layout[op]
+                a, default_address, caps, has_fallback = layout[op]
+                required, forbidden = flags[op]
                 allowed, default, d16 = data_shapes[op]
                 mask = sum(1 << n for n in allowed)
                 w(
                     f"    ImageShape {{ op: {op:#05x}, address: [{a[:8]}, {a[8:]}], data_sizes: {mask:#04x}, "
                     f"data_fallback: {default}, address_fallback: {default_address}, "
-                    f"d16: {'true' if d16 else 'false'}, nsa_caps: {caps} }},"
+                    f"d16: {'true' if d16 else 'false'}, nsa_caps: {caps}, "
+                    f"has_fallback: {'true' if has_fallback else 'false'}, required: {required:#04x}, forbidden: {forbidden:#04x} }},"
                 )
             w("];")
             w("")
@@ -1377,6 +1552,13 @@ def generate(llvm_version):
     w("/// Image dimension names, by the 3-bit dim field.")
     w("pub(crate) const MIMG_DIMS: [&str; 8] = [")
     for n in mimg_dims():
+        w(f"    {rust_str(n)},")
+    w("];")
+    w("")
+    w("/// Operand class names, in the bit order of the slots' `Accepts` masks.")
+    w("#[cfg(test)]")
+    w("pub(crate) const OPERAND_CLASS_NAMES: &[&str] = &[")
+    for n, _ in OPERAND_CLASSES:
         w(f"    {rust_str(n)},")
     w("];")
     w("")

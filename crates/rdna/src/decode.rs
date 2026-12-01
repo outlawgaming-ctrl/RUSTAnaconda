@@ -8,7 +8,8 @@ use crate::error::{DecodeError, ErrorKind};
 use crate::instruction::{
     Buffer, Dpp16, Dpp8, Encoding, Export, Flat, Image, Instruction, Modifiers, Sdwa, Wave,
 };
-use crate::operand::{self, Consts, InputMods, Operand, Special, Value};
+use crate::operand::{self, Consts, InputMods, Operand, OperandClass, Special, Value};
+use crate::special;
 use crate::table::{self, Field, ImageShape, ImmFormat, Mods, OpInfo, RegFile, Slot};
 
 /// The export instruction has no opcode field; this is its table entry.
@@ -168,6 +169,23 @@ impl Cursor<'_> {
         self.error(ErrorKind::BadOperand { field, code })
     }
 
+    fn bad_modifier(&self, modifier: &'static str, value: u32) -> DecodeError {
+        self.error(ErrorKind::BadModifier { modifier, value })
+    }
+
+    /// Refuses a scalar or source `code` of a class `slot` does not take.
+    fn accept(&self, slot: &Slot, code: u16) -> Result<(), DecodeError> {
+        match OperandClass::of(code) {
+            Some(class) if slot.accepts.contains(class) => Ok(()),
+            _ => Err(self.bad(slot.field, code)),
+        }
+    }
+
+    /// VGPRs `first..first+count` of `field`, refused past v255.
+    fn vgprs(&self, field: Field, first: u8, count: u8) -> Result<Value, DecodeError> {
+        Value::vgprs(first, count).map_err(|e| self.bad(field, e.0))
+    }
+
     /// The operand a scalar or source code names, `count` dwords wide.
     fn code(&mut self, field: Field, code: u16, count: u8) -> Result<Value, DecodeError> {
         let literal = if code == operand::LITERAL {
@@ -186,11 +204,14 @@ impl Cursor<'_> {
             slot.dwords
         };
         match slot.file {
-            RegFile::V => Ok(Value::Vgpr {
-                first: u8::try_from(raw).map_err(|_| self.bad(slot.field, raw))?,
-                count,
-            }),
-            RegFile::S | RegFile::Src => self.code(slot.field, raw, count),
+            RegFile::V => {
+                let first = u8::try_from(raw).map_err(|_| self.bad(slot.field, raw))?;
+                self.vgprs(slot.field, first, count)
+            }
+            RegFile::S | RegFile::Src => {
+                self.accept(slot, raw)?;
+                self.code(slot.field, raw, count)
+            }
             RegFile::None => match slot.field {
                 Field::Vcc => Ok(Value::Special {
                     reg: Special::VccLo,
@@ -357,6 +378,16 @@ enum Extension {
     Dpp8 { fi: bool },
 }
 
+/// The opcode flag that allows `ext`, and the extension's name.
+fn extension_flag(ext: Extension) -> Option<(Mods, &'static str)> {
+    match ext {
+        Extension::None => None,
+        Extension::Sdwa => Some((Mods::SDWA, "sdwa")),
+        Extension::Dpp16 => Some((Mods::DPP16, "dpp16")),
+        Extension::Dpp8 { .. } => Some((Mods::DPP8, "dpp8")),
+    }
+}
+
 fn extension(src0: u16) -> Extension {
     match src0 {
         operand::SDWA => Extension::Sdwa,
@@ -407,6 +438,15 @@ fn vop12c(c: &mut Cursor, encoding: Encoding, opcode: u16) -> Result<Instruction
         ext = Extension::None;
         ext_word = 0;
     }
+    if let Some((flag, name)) = extension_flag(ext) {
+        if !info.mods.contains(flag) {
+            return Err(c.error(ErrorKind::UnsupportedExtension {
+                encoding,
+                opcode,
+                extension: name,
+            }));
+        }
+    }
     if ext != Extension::None {
         c.base = 2;
     }
@@ -422,8 +462,12 @@ fn vop12c(c: &mut Cursor, encoding: Encoding, opcode: u16) -> Result<Instruction
         Extension::Sdwa => sdwa(c, encoding, info, ext_word, &mut operands)?,
         Extension::Dpp16 => {
             dpp_input_mods(info, ext_word, &mut operands);
+            let ctrl = field(ext_word, 8, 9);
+            if special::dpp_ctrl(ctrl).is_none() {
+                return Err(c.bad_modifier("dpp_ctrl", u32::from(ctrl)));
+            }
             Modifiers::Dpp16(Dpp16 {
-                ctrl: field(ext_word, 8, 9),
+                ctrl,
                 fi: bit(ext_word, 18),
                 bound_ctrl: bit(ext_word, 19),
                 bank_mask: byte(ext_word, 24, 4),
@@ -566,13 +610,17 @@ fn vop3(c: &mut Cursor, w0: u32) -> Result<Instruction, DecodeError> {
         }
     }
     let has_attr = info.slot(Field::Attr).is_some();
+    let high = has_attr && bit(u32::from(srcs[0]), INTERP_HIGH_BIT);
+    if high && !info.mods.contains(Mods::INTERP_HIGH) {
+        return Err(c.bad_modifier("high", 1));
+    }
     let modifiers = Modifiers::Vop3 {
         clamp: bit(w0, 15),
         omod: byte(w1, 27, 2),
         op_sel: if vop3b { 0 } else { byte(w0, 11, 4) },
         abs,
         neg,
-        high: has_attr && bit(u32::from(srcs[0]), INTERP_HIGH_BIT),
+        high,
     };
     Ok(c.finish(Encoding::Vop3, info, operands, modifiers))
 }
@@ -682,10 +730,19 @@ fn ds(c: &mut Cursor, w0: u32) -> Result<Instruction, DecodeError> {
         Field::Data0 => field(w1, 8, 8),
         _ => field(w1, 0, 8),
     })?;
+    let (offset0, offset1, gds) = (byte(w0, 0, 8), byte(w0, 8, 8), bit(w0, 17));
+    if gds && info.mods.contains(Mods::DS_NO_GDS)
+        || !gds && info.mods.contains(Mods::DS_GDS_REQUIRED)
+    {
+        return Err(c.bad_modifier("gds", u32::from(gds)));
+    }
+    if (offset0 | offset1) != 0 && info.mods.contains(Mods::DS_NO_OFFSET) {
+        return Err(c.bad_modifier("offset", u32::from(offset0) | u32::from(offset1) << 8));
+    }
     let modifiers = Modifiers::Ds {
-        offset0: byte(w0, 0, 8),
-        offset1: byte(w0, 8, 8),
-        gds: bit(w0, 17),
+        offset0,
+        offset1,
+        gds,
     };
     Ok(c.finish(Encoding::Ds, info, operands, modifiers))
 }
@@ -704,15 +761,21 @@ fn buffer(c: &mut Cursor, encoding: Encoding, w0: u32) -> Result<Instruction, De
         (field(w0, 18, 8), None)
     };
     let info = c.lookup(encoding, opcode)?;
+    let lds = info.mods.contains(Mods::LDS) && bit(w0, 16);
+    let tfe = info.mods.contains(Mods::TFE) && bit(w1, 23);
+    // A load to LDS returns no status dword.
+    if lds && tfe {
+        return Err(c.bad_modifier("tfe", 1));
+    }
     let m = Buffer {
         offset: field(w0, 0, 12),
         offen: bit(w0, 12),
         idxen: bit(w0, 13),
         glc: bit(w0, 14),
         dlc: bit(w0, 15),
-        lds: info.mods.contains(Mods::LDS) && bit(w0, 16),
+        lds,
         slc: bit(w1, 22),
-        tfe: info.mods.contains(Mods::TFE) && bit(w1, 23),
+        tfe,
         format,
     };
     let mut operands = Vec::with_capacity(info.slots.len());
@@ -727,16 +790,10 @@ fn buffer(c: &mut Cursor, encoding: Encoding, w0: u32) -> Result<Instruction, De
                 if count == 0 {
                     Value::Off
                 } else {
-                    Value::Vgpr {
-                        first: byte(w1, 0, 8),
-                        count,
-                    }
+                    c.vgprs(slot.field, byte(w1, 0, 8), count)?
                 }
             }
-            Field::Vdata => Value::Vgpr {
-                first: byte(w1, 8, 8),
-                count: slot.dwords + u8::from(m.tfe),
-            },
+            Field::Vdata => c.vgprs(slot.field, byte(w1, 8, 8), slot.dwords + u8::from(m.tfe))?,
             Field::Srsrc => c.slot_value(slot, field(w1, 16, 5) * SGPR_QUAD)?,
             _ => c.slot_value(slot, field(w1, 24, 8))?,
         };
@@ -776,19 +833,20 @@ fn mimg(c: &mut Cursor, w0: u32) -> Result<Instruction, DecodeError> {
         })
     })?;
     if m.d16 && !shape.d16 {
-        return Err(c.error(ErrorKind::BadModifier {
-            modifier: "d16",
-            value: 1,
-        }));
+        return Err(c.bad_modifier("d16", 1));
+    }
+    let flags = [m.unorm, m.glc, m.slc, m.dlc, m.r128, m.tfe, m.lwe, m.a16];
+    for (i, (on, name)) in flags.iter().zip(ImageShape::FLAGS).enumerate() {
+        let wrong = if *on { shape.forbidden } else { shape.required };
+        if wrong & (1 << i) != 0 {
+            return Err(c.bad_modifier(name, u32::from(*on)));
+        }
     }
     let (data, addresses) = image_sizes(c, info, shape, &m, [byte(w1, 8, 8), byte(w1, 0, 8)])?;
     let mut operands = Vec::with_capacity(info.slots.len());
     for slot in info.slots {
         let value = match slot.field {
-            Field::Vdata => Value::Vgpr {
-                first: byte(w1, 8, 8),
-                count: data,
-            },
+            Field::Vdata => c.vgprs(slot.field, byte(w1, 8, 8), data)?,
             Field::Vaddr => image_address(c, &m, byte(w1, 0, 8), addresses)?,
             _ => {
                 let code = match slot.field {
@@ -833,12 +891,7 @@ fn image_sizes(
     let fits = |first: u8, count: u8| usize::from(first) + usize::from(count) <= VGPR_COUNT;
     /// An NSA form has at least two addresses.
     const NSA_MIN_ADDRESSES: u8 = 2;
-    let dim = if info.mods.contains(Mods::RAY) {
-        0
-    } else {
-        m.dim
-    };
-    let wanted_addresses = shape.address[usize::from(m.a16)][usize::from(dim)];
+    let wanted_addresses = shape.address[usize::from(m.a16)][usize::from(m.dim)];
     if wanted_addresses == 0 {
         return Err(c.error(ErrorKind::BadModifier {
             modifier: "dim",
@@ -863,16 +916,20 @@ fn image_sizes(
         None => wanted_addresses != ImageShape::TOO_MANY && fits(first[1], wanted_addresses),
         Some(cap) => (NSA_MIN_ADDRESSES..=cap).contains(&wanted_addresses),
     };
-    Ok(if data_ok && address_ok {
-        (wanted_data, wanted_addresses)
+    if data_ok && address_ok {
+        Ok((wanted_data, wanted_addresses))
+    } else if shape.has_fallback {
+        Ok((shape.data_fallback, cap.unwrap_or(shape.address_fallback)))
+    } else if !data_ok {
+        Err(c.bad_modifier("dmask", u32::from(m.dmask)))
     } else {
-        (shape.data_fallback, cap.unwrap_or(shape.address_fallback))
-    })
+        Err(c.bad_modifier("nsa", u32::from(m.nsa_dwords)))
+    }
 }
 
 fn image_address(c: &mut Cursor, m: &Image, first: u8, count: u8) -> Result<Value, DecodeError> {
     if m.nsa_dwords == 0 {
-        return Ok(Value::Vgpr { first, count });
+        return c.vgprs(Field::Vaddr, first, count);
     }
     let mut regs = Vec::with_capacity(usize::from(count));
     regs.push(first);
@@ -885,6 +942,7 @@ fn image_address(c: &mut Cursor, m: &Image, first: u8, count: u8) -> Result<Valu
 }
 
 const FLAT_OFFSET_BITS: u32 = 12;
+const FLAT_LDS_BIT: u32 = 13;
 /// The scratch saddr code for "no address at all".
 const SCRATCH_NO_ADDRESS: u16 = 0x7f;
 const FLAT_ADDRESS_DWORDS: u8 = 2;
@@ -905,8 +963,12 @@ fn flat(c: &mut Cursor, encoding: Encoding, w0: u32) -> Result<Instruction, Deco
         glc: bit(w0, 16),
         slc: bit(w0, 17),
         dlc: bit(w0, 12),
-        lds: bit(w0, 13),
+        lds: bit(w0, FLAT_LDS_BIT),
     };
+    // Only some GLOBAL and SCRATCH loads can write LDS.
+    if m.lds && !info.mods.contains(Mods::LDS) {
+        return Err(c.bad_modifier("lds", 1));
+    }
     let saddr = field(w1, 16, 7);
     // Scratch with saddr 0x7f has neither a VGPR nor an SGPR address.
     let no_address = encoding == Encoding::Scratch && saddr == SCRATCH_NO_ADDRESS;
@@ -926,16 +988,13 @@ fn flat(c: &mut Cursor, encoding: Encoding, w0: u32) -> Result<Instruction, Deco
             Field::Addr => {
                 let first = byte(w1, 0, 8);
                 match encoding {
-                    Encoding::Flat => Value::Vgpr {
-                        first,
-                        count: FLAT_ADDRESS_DWORDS,
-                    },
+                    Encoding::Flat => c.vgprs(slot.field, first, FLAT_ADDRESS_DWORDS)?,
                     Encoding::Scratch if saddr_used || no_address => Value::Off,
-                    Encoding::Scratch => Value::Vgpr { first, count: 1 },
-                    _ => Value::Vgpr {
-                        first,
-                        count: if saddr_used { 1 } else { FLAT_ADDRESS_DWORDS },
-                    },
+                    Encoding::Scratch => c.vgprs(slot.field, first, 1)?,
+                    _ => {
+                        let count = if saddr_used { 1 } else { FLAT_ADDRESS_DWORDS };
+                        c.vgprs(slot.field, first, count)?
+                    }
                 }
             }
             _ if !saddr_used => Value::Off,

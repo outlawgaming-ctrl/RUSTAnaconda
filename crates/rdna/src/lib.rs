@@ -37,7 +37,7 @@ pub use error::{DecodeError, ErrorKind};
 pub use instruction::{
     Buffer, Dpp16, Dpp8, Encoding, Export, Flat, Image, Instruction, Modifiers, Sdwa, Wave,
 };
-pub use operand::{InlineFloat, InputMods, Operand, Special, Value};
+pub use operand::{InlineFloat, InputMods, Operand, OperandClass, Special, Value};
 
 /// Decodes the instruction at dword `at` of `words` (wave32). Returns it and
 /// its size in dwords.

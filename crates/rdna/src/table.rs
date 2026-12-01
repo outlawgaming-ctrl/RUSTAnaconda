@@ -5,6 +5,7 @@
 //! slot names the instruction field it comes from and its size in dwords.
 
 use crate::instruction::Encoding;
+use crate::operand::OperandClass;
 use crate::tables;
 
 /// The instruction field an operand is read from.
@@ -139,24 +140,35 @@ pub enum ImmFormat {
 
 /// Modifier support and shape flags of an opcode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Mods(u32);
+pub struct Mods(u64);
 
 impl Mods {
+    /// No flags.
     pub const NONE: Mods = Mods(0);
     /// VOP3/VOP3P (and SDWA for VOP1/VOP2/VOPC): clamp prints.
     pub const CLAMP: Mods = Mods(1 << 0);
     /// VOP3 (and SDWA): output modifier prints.
     pub const OMOD: Mods = Mods(1 << 1);
-    // Source modifiers: VOP3, and DPP/SDWA for VOP1/VOP2/VOPC.
+    /// Source 0's absolute value prints (VOP3, and DPP/SDWA for
+    /// VOP1/VOP2/VOPC).
     pub const ABS0: Mods = Mods(1 << 2);
+    /// As `ABS0`, for source 1.
     pub const ABS1: Mods = Mods(1 << 3);
+    /// As `ABS0`, for source 2.
     pub const ABS2: Mods = Mods(1 << 4);
+    /// Source 0's negate prints (VOP3, and DPP/SDWA for VOP1/VOP2/VOPC).
     pub const NEG0: Mods = Mods(1 << 5);
+    /// As `NEG0`, for source 1.
     pub const NEG1: Mods = Mods(1 << 6);
+    /// As `NEG0`, for source 2.
     pub const NEG2: Mods = Mods(1 << 7);
+    /// VOP3 `op_sel` bit of source 0 prints.
     pub const OPSEL0: Mods = Mods(1 << 8);
+    /// As `OPSEL0`, for source 1.
     pub const OPSEL1: Mods = Mods(1 << 9);
+    /// As `OPSEL0`, for source 2.
     pub const OPSEL2: Mods = Mods(1 << 10);
+    /// VOP3 `op_sel` bit of the destination prints.
     pub const OPSEL3: Mods = Mods(1 << 11);
     /// VOP3P: `neg_hi` prints.
     pub const NEGHI0: Mods = Mods(1 << 12);
@@ -183,6 +195,10 @@ impl Mods {
     pub const SEXT1: Mods = Mods(1 << 22);
     /// VOP3: src2's negate bit prints as sign extension.
     pub const SEXT2: Mods = Mods(1 << 23);
+    /// MUBUF: `tfe` prints and adds a data dword.
+    pub const TFE: Mods = Mods(1 << 24);
+    /// MUBUF: `lds` prints, and the data goes to LDS instead of `vdata`.
+    pub const LDS: Mods = Mods(1 << 25);
     /// DPP: src0's negate bit prints as sign extension (an integer source).
     pub const DPP_SEXT0: Mods = Mods(1 << 26);
     /// As `DPP_SEXT0`, for src1.
@@ -190,10 +206,20 @@ impl Mods {
     /// VOP1/VOP2/VOPC without operands: an extension source code still
     /// takes an extension dword (`v_nop`). Other such opcodes ignore it.
     pub const BARE_EXTENSIONS: Mods = Mods(1 << 28);
-    /// MUBUF: `tfe` prints and adds a data dword.
-    pub const TFE: Mods = Mods(1 << 24);
-    /// MUBUF: `lds` prints, and the data goes to LDS instead of `vdata`.
-    pub const LDS: Mods = Mods(1 << 25);
+    /// VOP1/VOP2/VOPC: the opcode has a DPP16 form.
+    pub const DPP16: Mods = Mods(1 << 29);
+    /// VOP1/VOP2/VOPC: the opcode has a DPP8 form.
+    pub const DPP8: Mods = Mods(1 << 30);
+    /// VOP1/VOP2/VOPC: the opcode has an SDWA form.
+    pub const SDWA: Mods = Mods(1 << 31);
+    /// DS: decodes only with `gds` set (global wave sync).
+    pub const DS_GDS_REQUIRED: Mods = Mods(1 << 32);
+    /// DS: does not decode with `gds` set.
+    pub const DS_NO_GDS: Mods = Mods(1 << 33);
+    /// DS: does not decode with a non-zero offset (`ds_nop`).
+    pub const DS_NO_OFFSET: Mods = Mods(1 << 34);
+    /// VOP3 interpolation: `high` (src0 bit 8) decodes (the f16 forms).
+    pub const INTERP_HIGH: Mods = Mods(1 << 35);
 
     /// True when every flag of `other` is set.
     pub const fn contains(self, other: Mods) -> bool {
@@ -214,6 +240,24 @@ impl Mods {
     }
 }
 
+/// The operand classes a slot accepts: bit `n` is `OperandClass::ALL[n]`.
+///
+/// Generated from llvm-mc: a class is accepted when llvm-mc decodes the
+/// opcode with a code of that class in the slot's field without flagging it
+/// as invalid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Accepts(pub(crate) u32);
+
+impl Accepts {
+    /// Every class: slots that are not scalar or source codes.
+    pub const ALL: Accepts = Accepts((1 << OperandClass::ALL.len()) - 1);
+
+    /// Whether the slot takes operands of `class`.
+    pub const fn contains(self, class: OperandClass) -> bool {
+        self.0 & (1 << class as u32) != 0
+    }
+}
+
 /// One printed operand of an opcode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slot {
@@ -229,6 +273,8 @@ pub struct Slot {
     pub inline: InlineStyle,
     /// How a literal prints.
     pub literal: LiteralClass,
+    /// The kinds of register and constant the field may name.
+    pub accepts: Accepts,
 }
 
 /// Builds a [`Slot`]; short, so the generated table stays readable.
@@ -239,6 +285,7 @@ pub(crate) const fn s(
     lane_mask: bool,
     inline: InlineStyle,
     literal: LiteralClass,
+    accepts: Accepts,
 ) -> Slot {
     Slot {
         field,
@@ -247,6 +294,7 @@ pub(crate) const fn s(
         lane_mask,
         inline,
         literal,
+        accepts,
     }
 }
 
@@ -273,7 +321,6 @@ impl OpInfo {
 }
 
 /// Every valid opcode of `encoding`, sorted by opcode.
-/// The opcode table of `encoding`, sorted by opcode.
 pub fn opcodes(encoding: Encoding) -> &'static [OpInfo] {
     match encoding {
         Encoding::Sop2 => tables::SOP2,
@@ -315,24 +362,38 @@ pub(crate) fn find(table: &'static [OpInfo], op: u16) -> Option<&'static OpInfo>
 /// and `address_fallback` addresses (an NSA encoding: its cap).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageShape {
+    /// The image opcode.
     pub op: u16,
     /// Addresses by `[a16][dim]`: 0 where llvm-mc refuses the dim,
     /// [`ImageShape::TOO_MANY`] where no form holds them.
     pub address: [[u8; 8]; 2],
     /// Bit `n` set: a form with `n` data dwords exists.
     pub data_sizes: u8,
+    /// Data dwords of the default form, printed when no form fits.
     pub data_fallback: u8,
+    /// Addresses of the default (non-NSA) form, printed when no form fits.
     pub address_fallback: u8,
     /// Whether d16 decodes.
     pub d16: bool,
     /// By NSA dword count 1-3: the most addresses an NSA form holds, 0 when
     /// that count does not decode.
     pub nsa_caps: [u8; 3],
+    /// Whether llvm-mc prints the default form when no form fits; when not,
+    /// it refuses the word.
+    pub has_fallback: bool,
+    /// [`ImageShape::FLAGS`] that must be set.
+    pub required: u8,
+    /// [`ImageShape::FLAGS`] that must be clear.
+    pub forbidden: u8,
 }
 
 impl ImageShape {
     /// An address count no form of the opcode holds.
     pub const TOO_MANY: u8 = 0xFF;
+    /// The flags of `required` and `forbidden`, in bit order (the
+    /// generator's `MIMG_FLAG_BITS`).
+    pub const FLAGS: [&'static str; 8] =
+        ["unorm", "glc", "slc", "dlc", "r128", "tfe", "lwe", "a16"];
 }
 
 /// The shape of image opcode `op`.
@@ -368,6 +429,17 @@ mod tests {
         assert!(
             tables::MIMG_SHAPES.windows(2).all(|w| w[0].op < w[1].op),
             "MIMG_SHAPES is not sorted by opcode"
+        );
+    }
+
+    /// The generated masks and [`OperandClass`] must use one bit order.
+    #[test]
+    fn operand_classes_match_the_generator() {
+        let ours: Vec<String> = OperandClass::ALL.iter().map(|c| format!("{c:?}")).collect();
+        assert_eq!(ours, tables::OPERAND_CLASS_NAMES);
+        assert_eq!(
+            Accepts::ALL.0.count_ones() as usize,
+            OperandClass::ALL.len()
         );
     }
 

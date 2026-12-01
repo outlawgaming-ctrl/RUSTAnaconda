@@ -210,11 +210,12 @@ const DPP_ROW_SHARE: u16 = 0x150;
 const DPP_ROW_XMASK: u16 = 0x160;
 const DPP_ROW_GROUP: u16 = 0x10;
 
-/// A DPP16 control as llvm-mc names it.
-pub fn dpp_ctrl(ctrl: u16) -> String {
+/// A DPP16 control as llvm-mc names it, or `None` for a value llvm-mc flags
+/// as invalid.
+pub fn dpp_ctrl(ctrl: u16) -> Option<String> {
     let group = ctrl & !(DPP_ROW_GROUP - 1);
     let amount = ctrl & (DPP_ROW_GROUP - 1);
-    match ctrl {
+    Some(match ctrl {
         0..=DPP_QUAD_PERM_LAST => {
             let lanes: Vec<String> = (0..SWIZZLE_QUAD_LANES)
                 .map(|i| field(ctrl, i * SWIZZLE_LANE_BITS, SWIZZLE_LANE_BITS).to_string())
@@ -228,8 +229,8 @@ pub fn dpp_ctrl(ctrl: u16) -> String {
         _ if amount != 0 && group == DPP_ROW_ROR => format!("row_ror:{amount}"),
         _ if group == DPP_ROW_SHARE => format!("row_share:{amount}"),
         _ if group == DPP_ROW_XMASK => format!("row_xmask:{amount}"),
-        _ => format!("/* invalid dpp_ctrl {ctrl:#x} */"),
-    }
+        _ => return None,
+    })
 }
 
 // Export targets.
@@ -301,12 +302,17 @@ mod tests {
 
     #[test]
     fn dpp_controls() {
-        assert_eq!(dpp_ctrl(0xe4), "quad_perm:[0,1,2,3]");
-        assert_eq!(dpp_ctrl(0x101), "row_shl:1");
-        assert_eq!(dpp_ctrl(0x11f), "row_shr:15");
-        assert_eq!(dpp_ctrl(0x123), "row_ror:3");
-        assert_eq!(dpp_ctrl(0x140), "row_mirror");
-        assert_eq!(dpp_ctrl(0x153), "row_share:3");
-        assert_eq!(dpp_ctrl(0x163), "row_xmask:3");
+        let name = |c| dpp_ctrl(c).unwrap_or_else(|| panic!("{c:#x}"));
+        assert_eq!(name(0xe4), "quad_perm:[0,1,2,3]");
+        assert_eq!(name(0x101), "row_shl:1");
+        assert_eq!(name(0x11f), "row_shr:15");
+        assert_eq!(name(0x123), "row_ror:3");
+        assert_eq!(name(0x140), "row_mirror");
+        assert_eq!(name(0x153), "row_share:3");
+        assert_eq!(name(0x163), "row_xmask:3");
+        // Shifts by 0, and values outside every group, have no name.
+        for invalid in [0x100, 0x110, 0x120, 0x130, 0x142, 0x178, 0x1ff] {
+            assert_eq!(dpp_ctrl(invalid), None, "{invalid:#x}");
+        }
     }
 }

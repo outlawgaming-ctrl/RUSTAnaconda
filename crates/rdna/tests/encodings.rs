@@ -101,6 +101,11 @@ const RULES: &[(&[u32], &str)] = &[
         &[0xf247_1342, 0x0000_02c0, 0xf591_b0fa],
         "image_atomic_add v2, [v192, v250, v176, v145], s[0:7] dmask:0x3 dim:SQ_RSRC_IMG_1D unorm slc tfe lwe",
     ),
+    // Data past v255: the default form again.
+    (
+        &[0xf000_0300, 0x0000_ff01],
+        "image_load v255, v1, s[0:7] dmask:0x3 dim:SQ_RSRC_IMG_1D",
+    ),
     // Addresses past v255: the default form again.
     (
         &[0xf1bc_0a00, 0x7545_e9fc],
@@ -150,6 +155,56 @@ const RULES: &[(&[u32], &str)] = &[
     (&[0xd866_0000, 0x0000_0000], "ds_gws_init v0 gds"),
     // SGPR pairs align down to an even register.
     (&[0xbe83_0403], "s_mov_b64 s[2:3], s[2:3]"),
+    // VOP1 SDWA prints clamp, omod and src0 sign extension, as VOP2 does.
+    (
+        &[0x7e02_02f9, 0x0006_2600],
+        "v_mov_b32_sdwa v1, v0 clamp dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD",
+    ),
+    (
+        &[0x7e24_4ef9, 0x0000_4022],
+        "v_log_f32_sdwa v18, v34 mul:2 dst_sel:BYTE_0 dst_unused:UNUSED_PAD src0_sel:BYTE_0",
+    ),
+    (
+        &[0x7e02_02f9, 0x000e_0600],
+        "v_mov_b32_sdwa v1, sext(v0) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD",
+    ),
+    (
+        &[0x0202_dcf9, 0x0616_2600],
+        "v_cndmask_b32_sdwa v1, -v0, v110, vcc_lo clamp dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD",
+    ),
+    // v_nop keeps an SDWA dword whose only bits are destination selects.
+    (&[0x7e00_00f9, 0x0000_1f00], "v_nop"),
+    // VOPC SDWA writes an SGPR when bit 15 is set, else VCC.
+    (
+        &[0x7c02_04f9, 0x0006_8601],
+        "v_cmp_lt_f32_sdwa s6, v1, v2 src0_sel:DWORD src1_sel:BYTE_0",
+    ),
+    (
+        &[0x7c02_04f9, 0x0006_0601],
+        "v_cmp_lt_f32_sdwa vcc_lo, v1, v2 src0_sel:DWORD src1_sel:BYTE_0",
+    ),
+    // VOP3b: the abs bits hold the carry-out SGPR.
+    (&[0xd70f_0100, 0x0002_0501], "v_add_co_u32 v0, s1, v1, v2"),
+    // s_endpgm prints its immediate when it is not zero.
+    (&[0xbf81_0005], "s_endpgm 5"),
+    // A FLAT atomic without glc returns nothing.
+    (&[0xdcc8_0000, 0x017d_0402], "flat_atomic_add v[2:3], v4"),
+    // A GLOBAL load to LDS writes no VGPR.
+    (
+        &[0xde21_a488, 0x007d_0010],
+        "global_load_ubyte v[16:17], off offset:1160 glc lds",
+    ),
+    // An NSA form holds at least two addresses: one address prints the
+    // default form, four addresses.
+    (
+        &[0xf000_0102, 0x0000_0201, 0x0403_0201],
+        "image_load v2, [v1, v1, v2, v3], s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_1D",
+    ),
+    // More addresses than any form holds: the default form.
+    (
+        &[0xf004_0138, 0x0000_0201],
+        "image_load_mip v2, v1, s[0:7] dmask:0x1 dim:SQ_RSRC_IMG_2D_MSAA_ARRAY",
+    ),
 ];
 
 fn check(table: &[(&[u32], &str)]) {
@@ -329,6 +384,269 @@ fn image_fields_an_opcode_cannot_take_are_errors() {
             value: 2
         }
     );
+}
+
+/// Words llvm-mc 18 refuses ("invalid instruction encoding"), and why we do.
+const REFUSED: &[(&[u32], ErrorKind)] = &[
+    // A tuple that starts on a register with no tuple form.
+    (
+        &[0xbe80_046b],
+        ErrorKind::BadOperand {
+            field: Field::Ssrc0,
+            code: 107,
+        },
+    ),
+    (
+        &[0xbe80_047c],
+        ErrorKind::BadOperand {
+            field: Field::Ssrc0,
+            code: 124,
+        },
+    ),
+    (
+        &[0xbefc_0480],
+        ErrorKind::BadOperand {
+            field: Field::Sdst,
+            code: 124,
+        },
+    ),
+    (
+        &[0x7c40_006b],
+        ErrorKind::BadOperand {
+            field: Field::Src0,
+            code: 107,
+        },
+    ),
+    (
+        &[0xe80f_0000, 0x001f_0000],
+        ErrorKind::BadOperand {
+            field: Field::Srsrc,
+            code: 124,
+        },
+    ),
+    (
+        &[0xf40c_1af6, 0x045b_a161],
+        ErrorKind::BadOperand {
+            field: Field::Sdata,
+            code: 107,
+        },
+    ),
+    // Tuples past the last VGPR, SGPR or TTMP.
+    (
+        &[0x7c40_01ff],
+        ErrorKind::BadOperand {
+            field: Field::Src0,
+            code: 511,
+        },
+    ),
+    (
+        &[0xdc38_8000, 0xfe7d_0000],
+        ErrorKind::BadOperand {
+            field: Field::Vdst,
+            code: 510,
+        },
+    ),
+    (
+        &[0xe80f_0000, 0x2fc6_fec1],
+        ErrorKind::BadOperand {
+            field: Field::Vdata,
+            code: 510,
+        },
+    ),
+    (
+        &[0xf42f_f992, 0x4400_0100],
+        ErrorKind::BadOperand {
+            field: Field::Sdata,
+            code: 102,
+        },
+    ),
+    (
+        &[0xf40f_5ee2, 0xbde3_f9b3],
+        ErrorKind::BadOperand {
+            field: Field::Sdata,
+            code: 123,
+        },
+    ),
+    // Operand kinds the opcode's field does not take (flagged by llvm-mc).
+    (
+        &[0xd400_00a1, 0x0000_5981],
+        ErrorKind::BadOperand {
+            field: Field::Vdst,
+            code: 161,
+        },
+    ),
+    (
+        &[0xbee6_2081],
+        ErrorKind::BadOperand {
+            field: Field::Ssrc0,
+            code: 129,
+        },
+    ),
+    (
+        &[0x8800_41fe],
+        ErrorKind::BadOperand {
+            field: Field::Ssrc0,
+            code: 254,
+        },
+    ),
+    (
+        &[0x7ed0_8646],
+        ErrorKind::BadOperand {
+            field: Field::Src0,
+            code: 70,
+        },
+    ),
+    // Extensions the opcode does not have.
+    (
+        &[0x7c04_00e9, 0x0101_0000],
+        ErrorKind::UnsupportedExtension {
+            encoding: Encoding::Vopc,
+            opcode: 0x02,
+            extension: "dpp8",
+        },
+    ),
+    (
+        &[0x7c45_7ef9, 0x0060_1401],
+        ErrorKind::UnsupportedExtension {
+            encoding: Encoding::Vopc,
+            opcode: 0x22,
+            extension: "sdwa",
+        },
+    ),
+    (
+        &[0x7e00_04ea, 0x8246_0405],
+        ErrorKind::UnsupportedExtension {
+            encoding: Encoding::Vop1,
+            opcode: 0x02,
+            extension: "dpp8",
+        },
+    ),
+    (
+        &[0x78eb_a8e9, 0x4229_58d5],
+        ErrorKind::UnsupportedExtension {
+            encoding: Encoding::Vop2,
+            opcode: 0x3c,
+            extension: "dpp8",
+        },
+    ),
+    (
+        &[0x7e80_20f9, 0x2000_0810],
+        ErrorKind::UnsupportedExtension {
+            encoding: Encoding::Vop1,
+            opcode: 0x10,
+            extension: "sdwa",
+        },
+    ),
+    // Modifiers the opcode does not take.
+    (
+        &[0xdc20_2000, 0x007d_0000],
+        ErrorKind::BadModifier {
+            modifier: "lds",
+            value: 1,
+        },
+    ),
+    (
+        &[0xdc58_a000, 0x0a7d_a607],
+        ErrorKind::BadModifier {
+            modifier: "lds",
+            value: 1,
+        },
+    ),
+    (
+        &[0x1a00_9afa, 0x24d1_78c9],
+        ErrorKind::BadModifier {
+            modifier: "dpp_ctrl",
+            value: 0x178,
+        },
+    ),
+    // v_interp_mov_f32_e64 has no high half.
+    (
+        &[0xd602_c2e7, 0x101a_81cd],
+        ErrorKind::BadModifier {
+            modifier: "high",
+            value: 1,
+        },
+    ),
+    // ds_nop takes neither gds nor an offset; ds_gws_init needs gds.
+    (
+        &[0xd852_0000, 0x0000_0000],
+        ErrorKind::BadModifier {
+            modifier: "gds",
+            value: 1,
+        },
+    ),
+    (
+        &[0xd850_0005, 0x0000_0000],
+        ErrorKind::BadModifier {
+            modifier: "offset",
+            value: 5,
+        },
+    ),
+    (
+        &[0xd864_0000, 0x0000_0000],
+        ErrorKind::BadModifier {
+            modifier: "gds",
+            value: 0,
+        },
+    ),
+    // A buffer load to LDS has no status dword.
+    (
+        &[0xe001_0000, 0x0080_0000],
+        ErrorKind::BadModifier {
+            modifier: "tfe",
+            value: 1,
+        },
+    ),
+    // A ray test takes dim 0 only, no dlc, and no default form.
+    (
+        &[0xf198_9f09, 0x0000_0400],
+        ErrorKind::BadModifier {
+            modifier: "dim",
+            value: 1,
+        },
+    ),
+    (
+        &[0xf198_9f81, 0x0000_0400],
+        ErrorKind::BadModifier {
+            modifier: "dlc",
+            value: 1,
+        },
+    ),
+    (
+        &[0xf198_9f05, 0x0000_0400, 0, 0],
+        ErrorKind::BadModifier {
+            modifier: "nsa",
+            value: 2,
+        },
+    ),
+];
+
+#[test]
+fn words_llvm_mc_refuses_are_errors() {
+    for (words, kind) in REFUSED {
+        let e = decode(words, 0).expect_err(&format!("{words:08x?} decoded"));
+        assert_eq!(e.kind, *kind, "{words:08x?}");
+    }
+}
+
+/// llvm-mc decodes v_nop alone when the DPP16 or SDWA dword names a source,
+/// has source modifiers or sets a select v_nop lacks (it warns on the next
+/// dword).
+#[test]
+fn v_nop_with_an_extension_dword_it_cannot_take_is_one_dword() {
+    for words in [
+        [0x7e00_00fa, 0xff10_e400],
+        [0x7e00_00fa, 0xff00_e401],
+        [0x7e00_00f9, 0x0006_0000],
+        [0x7e00_00f9, 0x0020_0000],
+    ] {
+        let (inst, len) = decode(&words, 0).unwrap();
+        assert_eq!(
+            (inst.to_string(), len),
+            ("v_nop".to_string(), 1),
+            "{words:08x?}"
+        );
+    }
 }
 
 #[test]

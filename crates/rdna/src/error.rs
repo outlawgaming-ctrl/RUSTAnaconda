@@ -11,16 +11,46 @@ pub enum ErrorKind {
     /// `at` is past the end of the program.
     OutOfRange,
     /// The instruction needs more dwords than the program has left.
-    Truncated { needed: usize, available: usize },
+    Truncated {
+        /// Dwords the instruction needs.
+        needed: usize,
+        /// Dwords left from its offset.
+        available: usize,
+    },
     /// The high bits match no encoding.
     UnknownEncoding,
     /// The encoding is known but this opcode is not valid on gfx1030.
-    UnknownOpcode { encoding: Encoding, opcode: u16 },
-    /// A field holds a code that names no operand.
-    BadOperand { field: Field, code: u16 },
+    UnknownOpcode {
+        /// The encoding.
+        encoding: Encoding,
+        /// The opcode field's value.
+        opcode: u16,
+    },
+    /// A field holds a code that names no operand the opcode takes there.
+    BadOperand {
+        /// The field.
+        field: Field,
+        /// The code it holds.
+        code: u16,
+    },
     /// A modifier field holds a value the opcode cannot take, such as an
     /// image dim with no address form.
-    BadModifier { modifier: &'static str, value: u32 },
+    BadModifier {
+        /// The modifier's name as llvm-mc prints it.
+        modifier: &'static str,
+        /// The value it holds.
+        value: u32,
+    },
+    /// The src0 code asks for an extension (DPP16, DPP8 or SDWA) that this
+    /// opcode does not have.
+    UnsupportedExtension {
+        /// The opcode's encoding.
+        encoding: Encoding,
+        /// The opcode.
+        opcode: u16,
+        /// `dpp16`, `dpp8` or `sdwa`.
+        extension: &'static str,
+    },
 }
 
 /// A decode failure at a dword offset.
@@ -53,6 +83,14 @@ impl fmt::Display for DecodeError {
             ErrorKind::BadModifier { modifier, value } => {
                 write!(f, "{modifier} {value} is not valid for this opcode")
             }
+            ErrorKind::UnsupportedExtension {
+                encoding,
+                opcode,
+                extension,
+            } => write!(
+                f,
+                "{encoding} opcode {opcode:#x} has no {extension} form on gfx1030"
+            ),
         }
     }
 }
