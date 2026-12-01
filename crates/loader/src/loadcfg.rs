@@ -9,6 +9,7 @@
 //! rest for the census.
 
 use crate::pe::{malformed as malformed_in, Executable};
+use crate::reloc;
 use crate::LoadError;
 use std::collections::BTreeMap;
 
@@ -86,18 +87,17 @@ const POINTER_SIZE: u64 = 8;
 /// Bytes of a guard table entry before its extra bytes.
 const GUARD_ENTRY_RVA_SIZE: u64 = 4;
 /// The only DVRT version whose records this module reads.
-const DVRT_VERSION: u32 = 1;
+pub(crate) const DVRT_VERSION: u32 = 1;
 /// Bytes of the DVRT header: version, then size of the records.
-const DVRT_HEADER_SIZE: u32 = 8;
+pub(crate) const DVRT_HEADER_SIZE: u32 = 8;
+/// Offset in the DVRT header of the size of the records, after the version.
+pub(crate) const DVRT_SIZE_FIELD: u32 = 4;
 /// Bytes of a version 1 record header: a u64 symbol, then the size of its
 /// fix-up blocks.
 const DVRT_RECORD_HEADER_SIZE: usize = 12;
-const DVRT_RECORD_SIZE_FIELD: usize = 8;
-/// Bytes of a fix-up block header: page RVA, then the block's size.
-const BLOCK_HEADER_SIZE: usize = 8;
-const BLOCK_SIZE_FIELD: usize = 4;
-/// Fix-up blocks cover one 4 KiB page each.
-const PAGE_SIZE: u32 = 0x1000;
+/// Bytes of a record's symbol, which starts the record header.
+const DVRT_SYMBOL_SIZE: usize = 8;
+const DVRT_RECORD_SIZE_FIELD: usize = DVRT_SYMBOL_SIZE;
 /// Bytes of an IMPORT_CONTROL_TRANSFER fix-up.
 const IMPORT_FIXUP_SIZE: usize = 4;
 /// Bytes of an INDIR_CONTROL_TRANSFER or SWITCHABLE_BRANCH fix-up.
@@ -289,9 +289,9 @@ impl Fields<'_, '_> {
         let Some(va) = self.u64(off)?.filter(|&va| va != 0) else {
             return Ok(None);
         };
-        let rva = self.exe.va_to_rva(va, WHAT)?;
         self.exe
-            .check_span(u64::from(rva), POINTER_SIZE, WHAT)
+            .va_to_rva(va, WHAT)
+            .and_then(|rva| self.exe.check_span(u64::from(rva), POINTER_SIZE, WHAT))
             .map(Some)
             .map_err(|e| e.in_context(format_args!("field {off:#x}")))
     }
@@ -342,7 +342,10 @@ fn dvrt_rva(exe: &Executable, fields: &Fields) -> Result<Option<u32>, LoadError>
         return Ok(Some(s.virtual_address + offset));
     }
     match fields.u64(field::DVRT)?.filter(|&va| va != 0) {
-        Some(va) => exe.va_to_rva(va, WHAT).map(Some),
+        Some(va) => exe
+            .va_to_rva(va, WHAT)
+            .map(Some)
+            .map_err(|e| e.in_context("DVRT address")),
         None => Ok(None),
     }
 }
@@ -352,7 +355,7 @@ fn read_dvrt(exe: &Executable, rva: u32, max_bytes: u32) -> Result<Dvrt, LoadErr
     let version = exe.u32_at_rva(rva, DVRT_WHAT)?;
     // The version was read, so rva is inside the image and this cannot
     // overflow.
-    let size = exe.u32_at_rva(rva + 4, DVRT_WHAT)?;
+    let size = exe.u32_at_rva(rva + DVRT_SIZE_FIELD, DVRT_WHAT)?;
     if version != DVRT_VERSION {
         return Err(LoadError::Unsupported {
             what: DVRT_WHAT,
@@ -372,7 +375,8 @@ fn read_dvrt(exe: &Executable, rva: u32, max_bytes: u32) -> Result<Dvrt, LoadErr
     };
     let mut at = 0;
     while at < records.len() {
-        let record_rva = u64::from(records_at) + at as u64;
+        // Inside the records, which were read inside the image.
+        let record_rva = records_at + at as u32;
         let rest = &records[at..];
         if rest.len() < DVRT_RECORD_HEADER_SIZE {
             return Err(dvrt_malformed(format!(
@@ -380,8 +384,14 @@ fn read_dvrt(exe: &Executable, rva: u32, max_bytes: u32) -> Result<Dvrt, LoadErr
                 rest.len()
             )));
         }
-        let symbol = u64::from_le_bytes(rest[..8].try_into().expect("8 bytes"));
-        let fixups_size = le32(rest, DVRT_RECORD_SIZE_FIELD) as usize;
+        let symbol = u64::from_le_bytes(
+            rest[..DVRT_SYMBOL_SIZE]
+                .try_into()
+                .expect("DVRT_SYMBOL_SIZE bytes"),
+        );
+        let size_field = &rest[DVRT_RECORD_SIZE_FIELD..DVRT_RECORD_HEADER_SIZE];
+        let fixups_size =
+            u32::from_le_bytes(size_field.try_into().expect("4 bytes of size")) as usize;
         let fixups = rest[DVRT_RECORD_HEADER_SIZE..]
             .get(..fixups_size)
             .ok_or_else(|| {
@@ -391,8 +401,13 @@ fn read_dvrt(exe: &Executable, rva: u32, max_bytes: u32) -> Result<Dvrt, LoadErr
             })?;
         let entries = match fixup_size(symbol) {
             Some(entry_size) => Some(
-                count_fixups(exe, fixups, entry_size)
-                    .map_err(|e| e.in_context(format_args!("record at {record_rva:#x}")))?,
+                count_fixups(
+                    exe,
+                    fixups,
+                    record_rva + DVRT_RECORD_HEADER_SIZE as u32,
+                    entry_size,
+                )
+                .map_err(|e| e.in_context(format_args!("record at {record_rva:#x}")))?,
             ),
             None => None,
         };
@@ -417,37 +432,19 @@ fn fixup_size(symbol: u64) -> Option<usize> {
     }
 }
 
-/// The fix-ups in `blocks`, page blocks laid out like base relocation
-/// blocks with `entry_size`-byte entries. Blocks stay 4-byte aligned, so a
-/// block of 2-byte entries may end in one zero entry of padding, which is
-/// not counted.
-fn count_fixups(exe: &Executable, blocks: &[u8], entry_size: usize) -> Result<u64, LoadError> {
+/// The fix-ups in `blocks`, which start at `blocks_rva` and are laid out
+/// like base relocation blocks with `entry_size`-byte entries. Blocks stay
+/// 4-byte aligned, so a block of an even number of 2-byte entries may end
+/// in one zero entry of padding, which is not counted.
+fn count_fixups(
+    exe: &Executable,
+    blocks: &[u8],
+    blocks_rva: u32,
+    entry_size: usize,
+) -> Result<u64, LoadError> {
     let mut count = 0u64;
-    let mut at = 0;
-    while at < blocks.len() {
-        let rest = &blocks[at..];
-        if rest.len() < BLOCK_HEADER_SIZE {
-            return Err(dvrt_malformed(format!(
-                "{:#x} trailing bytes, too few for a block header",
-                rest.len()
-            )));
-        }
-        let page = le32(rest, 0);
-        let block_size = le32(rest, BLOCK_SIZE_FIELD) as usize;
-        if block_size < BLOCK_HEADER_SIZE
-            || block_size > rest.len()
-            || (block_size - BLOCK_HEADER_SIZE) % entry_size != 0
-        {
-            return Err(dvrt_malformed(format!(
-                "block for page {page:#x} has size {block_size:#x}"
-            )));
-        }
-        if page % PAGE_SIZE != 0 || page >= exe.size_of_image {
-            return Err(dvrt_malformed(format!(
-                "block names page {page:#x}, not an aligned page of the image"
-            )));
-        }
-        let entries = &rest[BLOCK_HEADER_SIZE..block_size];
+    for block in reloc::blocks(exe, blocks, blocks_rva, entry_size, DVRT_WHAT)? {
+        let entries = block.entries;
         let mut n = (entries.len() / entry_size) as u64;
         let padded = entry_size == SHORT_FIXUP_SIZE
             && n % 2 == 0
@@ -456,13 +453,8 @@ fn count_fixups(exe: &Executable, blocks: &[u8], entry_size: usize) -> Result<u6
             n -= 1;
         }
         count += n;
-        at += block_size;
     }
     Ok(count)
-}
-
-fn le32(bytes: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
 }
 
 fn malformed(detail: String) -> LoadError {
@@ -477,6 +469,7 @@ fn dvrt_malformed(detail: String) -> LoadError {
 mod tests {
     use super::*;
     use crate::pe::dir;
+    use crate::reloc::{BLOCK_HEADER_SIZE, BLOCK_SIZE_FIELD};
     use crate::testpe::{self, put16, put32, put64, TestPe};
 
     fn config_file(patch: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
@@ -488,6 +481,14 @@ mod tests {
     /// File offset of load config field `off`.
     fn at(off: u32) -> usize {
         testpe::rdata_file(testpe::LOAD_CONFIG + off)
+    }
+
+    /// Offset in the DVRT of its records' size field.
+    const SIZE_AT: usize = DVRT_SIZE_FIELD as usize;
+
+    /// The DVRT's records size field in file `f`.
+    fn records_size(f: &[u8]) -> u32 {
+        u32::from_le_bytes(f[dvrt_at(SIZE_AT)..][..4].try_into().unwrap())
     }
 
     /// File offset of byte `off` of the DVRT.
@@ -558,6 +559,11 @@ mod tests {
             lc.guard.check_function_pointer,
             Some(TestPe::GUARD_CHECK_RVA)
         );
+        // The dispatch pointer ends exactly at Size, so it is present.
+        assert_eq!(
+            lc.guard.dispatch_function_pointer,
+            Some(TestPe::GUARD_DISPATCH_RVA)
+        );
         assert_eq!(lc.dvrt, None);
         // Ends one byte into the cookie: no cookie.
         let lc = config(&config_file(|f| {
@@ -588,14 +594,41 @@ mod tests {
             field::GUARD_CF_CHECK_FUNCTION,
             field::GUARD_CF_DISPATCH_FUNCTION,
         ] {
+            let field = format!("field {off:#x}");
             let e = err(|f| put64(f, at(off), va(TestPe::SIZE_OF_IMAGE)));
-            assert!(e.contains("outside the image"), "{off:#x}: {e}");
+            assert!(
+                e.contains("outside the image") && e.contains(&field),
+                "{off:#x}: {e}"
+            );
+            // Below the image base.
+            let e = err(|f| put64(f, at(off), 1));
+            assert!(
+                e.contains("outside the image") && e.contains(&field),
+                "{off:#x}: {e}"
+            );
             // The last 8 bytes of the image are fine; 4 bytes before the end are not.
             let ok = config_file(|f| put64(f, at(off), va(TestPe::SIZE_OF_IMAGE - 8)));
             assert!(Executable::parse(&ok).is_ok(), "{off:#x}");
             let e = err(|f| put64(f, at(off), va(TestPe::SIZE_OF_IMAGE - 4)));
-            assert!(e.contains("outside the image"), "{off:#x}: {e}");
+            assert!(
+                e.contains("outside the image") && e.contains(&field),
+                "{off:#x}: {e}"
+            );
         }
+    }
+
+    #[test]
+    fn zero_pointers_are_absent() {
+        let lc = config(&config_file(|f| put64(f, at(field::SECURITY_COOKIE), 0)));
+        assert_eq!(lc.security_cookie, None);
+        let lc = config(&config_file(|f| {
+            put64(f, at(field::GUARD_CF_CHECK_FUNCTION), 0)
+        }));
+        assert_eq!(lc.guard.check_function_pointer, None);
+        let lc = config(&config_file(|f| {
+            put64(f, at(field::GUARD_CF_DISPATCH_FUNCTION), 0)
+        }));
+        assert_eq!(lc.guard.dispatch_function_pointer, None);
     }
 
     #[test]
@@ -658,6 +691,15 @@ mod tests {
         assert_eq!(lc.dvrt.unwrap().symbols.len(), TestPe::DVRT_COUNTS.len());
         let lc = config(&config_file(|f| put16(f, at(field::DVRT_SECTION), 0)));
         assert_eq!(lc.dvrt, None);
+        // An address outside the image names the DVRT.
+        let e = err(|f| {
+            put16(f, at(field::DVRT_SECTION), 0);
+            put64(f, at(field::DVRT), va(TestPe::SIZE_OF_IMAGE));
+        });
+        assert!(
+            e.contains("DVRT address") && e.contains("outside the image"),
+            "{e}"
+        );
     }
 
     #[test]
@@ -680,19 +722,19 @@ mod tests {
     fn dvrt_size_is_capped_and_checked() {
         let f = TestPe::new().with_load_config().build();
         let exe = Executable::parse(&f).unwrap();
-        let size = u32::from_le_bytes(f[dvrt_at(4)..dvrt_at(8)].try_into().unwrap());
+        let size = records_size(&f);
         let rva = testpe::rdata_rva(testpe::DVRT);
         assert!(read_dvrt(&exe, rva, size).is_ok());
         let e = read_dvrt(&exe, rva, size - 1).unwrap_err().to_string();
         assert!(e.contains("more than"), "{e}");
         // Records running past the end of .rdata's file data.
-        let e = err(|f| put32(f, dvrt_at(4), testpe::RDATA_SIZE));
+        let e = err(|f| put32(f, dvrt_at(SIZE_AT), testpe::RDATA_SIZE));
         assert!(e.contains("run past its file data"), "{e}");
     }
 
     /// The first record's fix-up size field, and its first block's fields.
-    const RECORD_SIZE: usize = 8 + DVRT_RECORD_SIZE_FIELD;
-    const BLOCK_PAGE: usize = 8 + DVRT_RECORD_HEADER_SIZE;
+    const RECORD_SIZE: usize = DVRT_HEADER_SIZE as usize + DVRT_RECORD_SIZE_FIELD;
+    const BLOCK_PAGE: usize = DVRT_HEADER_SIZE as usize + DVRT_RECORD_HEADER_SIZE;
     const BLOCK_SIZE: usize = BLOCK_PAGE + BLOCK_SIZE_FIELD;
 
     #[test]
@@ -702,8 +744,8 @@ mod tests {
         assert!(e.contains("past the table"), "{e}");
         // A table ending inside a record header.
         let e = err(|f| {
-            let size = u32::from_le_bytes(f[dvrt_at(4)..dvrt_at(8)].try_into().unwrap());
-            put32(f, dvrt_at(4), size + 4);
+            let size = records_size(f);
+            put32(f, dvrt_at(SIZE_AT), size + 4);
         });
         assert!(e.contains("too few for a record"), "{e}");
     }
@@ -711,7 +753,8 @@ mod tests {
     #[test]
     fn dvrt_blocks_are_checked() {
         // Under the header, not whole entries, past the record.
-        for size in [4, 8 + 3, 8 + 12] {
+        let header = BLOCK_HEADER_SIZE as u32;
+        for size in [4, header + 3, header + 12] {
             let e = err(|f| put32(f, dvrt_at(BLOCK_SIZE), size));
             assert!(e.contains("has size"), "{size}: {e}");
         }
@@ -738,12 +781,15 @@ mod tests {
             b.extend(entries.iter().flat_map(|e| e.to_le_bytes()));
             b
         };
-        let count =
-            |entries: &[u16]| count_fixups(&exe, &block(entries), SHORT_FIXUP_SIZE).unwrap();
+        let count = |entries: &[u16]| {
+            count_fixups(&exe, &block(entries), TestPe::TEXT_RVA, SHORT_FIXUP_SIZE).unwrap()
+        };
         assert_eq!(count(&[0x12, 0]), 1);
         assert_eq!(count(&[0x12, 0x14]), 2);
         assert_eq!(count(&[0x12, 0x14, 0x16, 0]), 3);
         assert_eq!(count(&[]), 0);
+        // Three entries keep the block aligned: a zero at the end is not padding.
+        assert_eq!(count(&[0x12, 0x14, 0]), 3);
         // Import fix-ups are 4 bytes: no padding, a zero entry counts.
         let wide = [0x10u32, 0]
             .iter()
@@ -752,7 +798,10 @@ mod tests {
         let mut b = TestPe::TEXT_RVA.to_le_bytes().to_vec();
         b.extend_from_slice(&((BLOCK_HEADER_SIZE + wide.len()) as u32).to_le_bytes());
         b.extend_from_slice(&wide);
-        assert_eq!(count_fixups(&exe, &b, IMPORT_FIXUP_SIZE).unwrap(), 2);
+        assert_eq!(
+            count_fixups(&exe, &b, TestPe::TEXT_RVA, IMPORT_FIXUP_SIZE).unwrap(),
+            2
+        );
     }
 
     #[test]

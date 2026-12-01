@@ -4,6 +4,7 @@
 use crate::pe::{dir, malformed as malformed_in, Executable};
 use crate::LoadError;
 
+/// Bytes of a block header: the page RVA, then the block's size.
 pub(crate) const BLOCK_HEADER_SIZE: usize = 8;
 /// Offset of the block size in a block header, after the page RVA.
 pub(crate) const BLOCK_SIZE_FIELD: usize = 4;
@@ -23,6 +24,73 @@ const FIELD_SIZE: usize = std::mem::size_of::<u32>();
 
 const WHAT: &str = "relocation table";
 
+/// One page block of a base-relocation-style table.
+pub(crate) struct Block<'t> {
+    /// The page's RVA, 4 KiB aligned and inside the image.
+    pub page: u32,
+    /// The entry bytes after the header: whole entries only.
+    pub entries: &'t [u8],
+}
+
+/// The page blocks of `table`, which starts at `table_rva`, each with
+/// `entry_size`-byte entries. Base relocations and the DVRT's fix-up
+/// records share this layout; `what` names the table in errors.
+pub(crate) fn blocks<'t>(
+    exe: &Executable,
+    table: &'t [u8],
+    table_rva: u32,
+    entry_size: usize,
+    what: &'static str,
+) -> Result<Vec<Block<'t>>, LoadError> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at < table.len() {
+        let block_rva = u64::from(table_rva) + at as u64;
+        let rest = &table[at..];
+        if rest.len() < BLOCK_HEADER_SIZE {
+            return Err(malformed_in(
+                what,
+                format!(
+                    "{:#x} trailing bytes at {block_rva:#x}, too few for a block header",
+                    rest.len()
+                ),
+            ));
+        }
+        let field = |off: usize| {
+            u32::from_le_bytes(
+                rest[off..off + FIELD_SIZE]
+                    .try_into()
+                    .expect("FIELD_SIZE bytes"),
+            )
+        };
+        let page = field(0);
+        let block_size = field(BLOCK_SIZE_FIELD) as usize;
+        if block_size < BLOCK_HEADER_SIZE
+            || block_size > rest.len()
+            || (block_size - BLOCK_HEADER_SIZE) % entry_size != 0
+        {
+            return Err(malformed_in(
+                what,
+                format!("block at {block_rva:#x} has size {block_size:#x}"),
+            ));
+        }
+        if page % PAGE_SIZE != 0 || page >= exe.size_of_image {
+            return Err(malformed_in(
+                what,
+                format!(
+                    "block at {block_rva:#x} names page {page:#x}, not an aligned page of the image"
+                ),
+            ));
+        }
+        out.push(Block {
+            page,
+            entries: &rest[BLOCK_HEADER_SIZE..block_size],
+        });
+        at += block_size;
+    }
+    Ok(out)
+}
+
 /// RVAs of every 64-bit address to adjust, in table order. Each is checked
 /// to lie inside the image, so applying them cannot go out of bounds.
 pub(crate) fn read(exe: &Executable) -> Result<Vec<u32>, LoadError> {
@@ -31,38 +99,8 @@ pub(crate) fn read(exe: &Executable) -> Result<Vec<u32>, LoadError> {
     };
     let table = exe.file_slice_at_rva(d.rva, d.size as usize, WHAT)?;
     let mut fixups = Vec::new();
-    let mut at = 0usize;
-    while at < table.len() {
-        let block_rva = d.rva as usize + at;
-        if table.len() - at < BLOCK_HEADER_SIZE {
-            return Err(malformed(format!(
-                "{:#x} trailing bytes at {block_rva:#x}, too few for a block header",
-                table.len() - at
-            )));
-        }
-        let field = |off: usize| {
-            u32::from_le_bytes(
-                table[off..off + FIELD_SIZE]
-                    .try_into()
-                    .expect("FIELD_SIZE bytes"),
-            )
-        };
-        let page = field(at);
-        let block_size = field(at + BLOCK_SIZE_FIELD) as usize;
-        if block_size < BLOCK_HEADER_SIZE
-            || block_size > table.len() - at
-            || block_size % ENTRY_SIZE != 0
-        {
-            return Err(malformed(format!(
-                "block at {block_rva:#x} has size {block_size:#x}"
-            )));
-        }
-        if page % PAGE_SIZE != 0 || page >= exe.size_of_image {
-            return Err(malformed(format!(
-                "block at {block_rva:#x} names page {page:#x}, not an aligned page of the image"
-            )));
-        }
-        for entry in table[at + BLOCK_HEADER_SIZE..at + block_size].chunks_exact(ENTRY_SIZE) {
+    for Block { page, entries } in blocks(exe, table, d.rva, ENTRY_SIZE, WHAT)? {
+        for entry in entries.chunks_exact(ENTRY_SIZE) {
             let entry = u16::from_le_bytes([entry[0], entry[1]]);
             match entry >> TYPE_SHIFT {
                 REL_ABSOLUTE => {}
@@ -78,13 +116,8 @@ pub(crate) fn read(exe: &Executable) -> Result<Vec<u32>, LoadError> {
                 }
             }
         }
-        at += block_size;
     }
     Ok(fixups)
-}
-
-fn malformed(detail: String) -> LoadError {
-    malformed_in(WHAT, detail)
 }
 
 #[cfg(test)]

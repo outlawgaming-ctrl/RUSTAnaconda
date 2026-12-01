@@ -27,9 +27,10 @@ pub(crate) mod field {
 /// Bytes of one unwind code slot.
 pub(crate) const CODE_SIZE: u32 = 2;
 /// Bytes of the handler RVA after the code array.
-const HANDLER_SIZE: u32 = 4;
+pub(crate) const HANDLER_SIZE: u32 = 4;
 const VERSION_MASK: u8 = 0x07;
-const FLAGS_SHIFT: u8 = 3;
+/// The flags sit above the version in the header's first byte.
+pub(crate) const FLAGS_SHIFT: u8 = 3;
 const NIBBLE_MASK: u8 = 0x0f;
 const NIBBLE_SHIFT: u8 = 4;
 /// The frame offset field counts 16-byte units.

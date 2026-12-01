@@ -15,7 +15,10 @@
 use crate::imports::{
     delay, desc, HINT_SIZE, JMP_RIP_INDIRECT, JMP_RIP_INDIRECT_SIZE, ORDINAL_FLAG, THUNK_SIZE,
 };
-use crate::loadcfg::{dvrt_symbol, field as lc_field, guard_flag, NEWEST_KNOWN_SIZE};
+use crate::loadcfg::{
+    dvrt_symbol, field as lc_field, guard_flag, DVRT_HEADER_SIZE, DVRT_SIZE_FIELD, DVRT_VERSION,
+    NEWEST_KNOWN_SIZE,
+};
 use crate::pdata::{field as pdata_field, RuntimeFunction};
 use crate::pe::{
     coff, dd, dir, opt, scn, sec, COFF_HEADER_SIZE, DATA_DIRECTORY_SIZE, DOS_LFANEW, DOS_MAGIC,
@@ -23,7 +26,10 @@ use crate::pe::{
 };
 use crate::reloc::{BLOCK_HEADER_SIZE, BLOCK_SIZE_FIELD, ENTRY_SIZE, REL_DIR64, TYPE_SHIFT};
 use crate::tls::field as tls_field;
-use crate::unwind::{flag as unwind_flag, op as unwind_op};
+use crate::unwind::{
+    field as unwind_field, flag as unwind_flag, op as unwind_op, CODE_SIZE, FLAGS_SHIFT,
+    HANDLER_SIZE,
+};
 
 const FILE_ALIGNMENT: u32 = 0x200;
 const SECTION_ALIGNMENT: u32 = 0x1000;
@@ -179,11 +185,12 @@ impl TestPe {
     /// RVA of the CFG dispatch function pointer.
     pub const GUARD_DISPATCH_RVA: u32 = Self::DATA_RVA + GUARD_DISPATCH_POINTER;
     /// The DVRT's records, by symbol: (symbol, records, fix-up entries).
-    /// Two import transfers; one switchable branch padded to two slots;
-    /// one RF prologue record, whose layout is not read.
+    /// Two import transfer records, of two fix-ups and one; one switchable
+    /// branch padded to two slots; one RF prologue record, whose layout is
+    /// not read.
     pub const DVRT_COUNTS: [(u64, usize, Option<u64>); 3] = [
         (dvrt_symbol::GUARD_RF_PROLOGUE, 1, None),
-        (dvrt_symbol::IMPORT_CONTROL_TRANSFER, 1, Some(2)),
+        (dvrt_symbol::IMPORT_CONTROL_TRANSFER, 2, Some(3)),
         (dvrt_symbol::SWITCHABLE_BRANCH, 1, Some(1)),
     ];
     /// `ret` then padding: the code unless [`Self::with_code`] replaces it.
@@ -512,27 +519,41 @@ fn write_pdata(f: &mut [u8]) {
         rdata_rva(PDATA),
         (functions.len() * pdata_field::ENTRY_SIZE) as u32,
     );
-    let version_1 = |flags: u8| 1 | flags << 3;
+    let version_1 = |flags: u8| 1 | flags << FLAGS_SHIFT;
+    let codes = unwind_field::CODES as usize;
     let code = |offset: u16, op: u8, info: u16| offset | u16::from(op) << 8 | info << 12;
 
     // push rbx (ends at 1); sub rsp, 0x28 (ends at 5).
     let at = rdata_file(UNWIND_PLAIN);
-    f[at..at + 4].copy_from_slice(&[version_1(0), 5, 2, 0]);
-    put16(f, at + 4, code(5, unwind_op::ALLOC_SMALL, RSP_ALLOC_0X28));
-    put16(f, at + 6, code(1, unwind_op::PUSH_NONVOL, RBX));
+    f[at..at + codes].copy_from_slice(&[version_1(0), 5, 2, 0]);
+    put16(
+        f,
+        at + codes,
+        code(5, unwind_op::ALLOC_SMALL, RSP_ALLOC_0X28),
+    );
+    put16(
+        f,
+        at + codes + CODE_SIZE as usize,
+        code(1, unwind_op::PUSH_NONVOL, RBX),
+    );
 
     // sub rsp, 0x28 (ends at 4); one code padded to two slots, then the
     // handler RVA and 4 bytes of language data.
     let at = rdata_file(UNWIND_HANDLER);
     let handlers = unwind_flag::EXCEPTION_HANDLER | unwind_flag::TERMINATION_HANDLER;
-    f[at..at + 4].copy_from_slice(&[version_1(handlers), 4, 1, 0]);
-    put16(f, at + 4, code(4, unwind_op::ALLOC_SMALL, RSP_ALLOC_0X28));
-    put32(f, at + 8, TestPe::HANDLER_THUNK_RVA);
-    put32(f, at + 12, 0x1234_5678);
+    f[at..at + codes].copy_from_slice(&[version_1(handlers), 4, 1, 0]);
+    put16(
+        f,
+        at + codes,
+        code(4, unwind_op::ALLOC_SMALL, RSP_ALLOC_0X28),
+    );
+    let handler = at + codes + 2 * CODE_SIZE as usize;
+    put32(f, handler, TestPe::HANDLER_THUNK_RVA);
+    put32(f, handler + HANDLER_SIZE as usize, 0x1234_5678);
 
     let at = rdata_file(UNWIND_CHAINED);
-    f[at..at + 4].copy_from_slice(&[version_1(unwind_flag::CHAINED), 0, 0, 0]);
-    write_entry(f, at + 4, &functions[0]);
+    f[at..at + codes].copy_from_slice(&[version_1(unwind_flag::CHAINED), 0, 0, 0]);
+    write_entry(f, at + codes, &functions[0]);
 
     let thunk = text_file(TestPe::HANDLER_THUNK_RVA);
     f[thunk..thunk + 2].copy_from_slice(&JMP_RIP_INDIRECT);
@@ -602,7 +623,6 @@ fn write_load_config(f: &mut [u8]) {
 
 /// The DVRT: a version 1 header, then (symbol, fix-up bytes) records.
 fn write_dvrt(f: &mut [u8]) {
-    const BLOCK_HEADER: usize = 8;
     let mut records = Vec::new();
     let mut record = |symbol: u64, fixups: &[u8]| {
         records.extend_from_slice(&symbol.to_le_bytes());
@@ -611,7 +631,7 @@ fn write_dvrt(f: &mut [u8]) {
     };
     let block = |entries: &[u8]| {
         let mut b = TestPe::TEXT_RVA.to_le_bytes().to_vec();
-        b.extend_from_slice(&((BLOCK_HEADER + entries.len()) as u32).to_le_bytes());
+        b.extend_from_slice(&((BLOCK_HEADER_SIZE + entries.len()) as u32).to_le_bytes());
         b.extend_from_slice(entries);
         b
     };
@@ -621,15 +641,22 @@ fn write_dvrt(f: &mut [u8]) {
         .flat_map(|e| e.to_le_bytes())
         .collect();
     record(dvrt_symbol::IMPORT_CONTROL_TRANSFER, &block(&imports));
+    // A second import record, so counts add up across records: one more
+    // fix-up at .text + 0x30.
+    record(
+        dvrt_symbol::IMPORT_CONTROL_TRANSFER,
+        &block(&0x30u32.to_le_bytes()),
+    );
     // One 2-byte switchable branch (register 1 at + 0x12) and a zero pad.
     record(dvrt_symbol::SWITCHABLE_BRANCH, &block(&[0x12, 0x10, 0, 0]));
     // An RF prologue record: a byte count and its bytes, not read.
     record(dvrt_symbol::GUARD_RF_PROLOGUE, &[3, 0x90, 0x90, 0x90]);
 
     let at = rdata_file(DVRT);
-    put32(f, at, 1);
-    put32(f, at + 4, records.len() as u32);
-    f[at + 8..at + 8 + records.len()].copy_from_slice(&records);
+    put32(f, at, DVRT_VERSION);
+    put32(f, at + DVRT_SIZE_FIELD as usize, records.len() as u32);
+    let records_at = at + DVRT_HEADER_SIZE as usize;
+    f[records_at..records_at + records.len()].copy_from_slice(&records);
 }
 
 /// Grows .reloc, the last section, by `len` zeroed bytes of file data and
