@@ -58,9 +58,9 @@
 //! `extrq` routines touch only registers and their own stack slots, and
 //! the planner moves only instructions that cannot fault
 //! ([`crate::plan`]), so the one routine that can fault is `clzero`'s, on
-//! an address it may not write. That fault is not exact: the patch-site
-//! handler (PR 5 of the step 1 design), which sees it first, must end the
-//! run naming the site rather than let dispatch walk on.
+//! an address it may not write. That fault is not exact, so the patch-site
+//! handler (`anaconda-native`'s `fault` module), which sees it first,
+//! ends the run naming the site rather than let dispatch walk on.
 
 use crate::encode::{nops, Emitter, Gpr, Xmm, PAUSE};
 use crate::walk::{BITNESS, DECODER_OPTIONS};

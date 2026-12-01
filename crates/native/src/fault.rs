@@ -147,9 +147,8 @@ pub(crate) mod veh {
     use std::io;
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT};
     use windows_sys::Win32::System::Diagnostics::Debug::{
-        AddVectoredExceptionHandler, RemoveVectoredExceptionHandler, CONTEXT_CONTROL_AMD64,
-        CONTEXT_INTEGER_AMD64, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
-        EXCEPTION_POINTERS, PVECTORED_EXCEPTION_HANDLER,
+        AddVectoredExceptionHandler, RemoveVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION,
+        EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, PVECTORED_EXCEPTION_HANDLER,
     };
 
     const _: () = assert!(BREAKPOINT == EXCEPTION_BREAKPOINT);
@@ -177,7 +176,8 @@ pub(crate) mod veh {
     ) -> i32 {
         let guard = AbortOnUnwind;
         // SAFETY: the system passes valid pointers, and the Loaded that
-        // owns `faults` removes this handler before freeing them.
+        // owns `faults` keeps them while the handler is registered (see the
+        // shortcut on `Loaded` for calls still running at its removal).
         let answer = unsafe { handle(&mut *pointers, &*faults) };
         std::mem::forget(guard);
         answer
@@ -185,10 +185,6 @@ pub(crate) mod veh {
 
     unsafe fn handle(pointers: &mut EXCEPTION_POINTERS, faults: &Faults) -> i32 {
         let (record, context) = (&*pointers.ExceptionRecord, &mut *pointers.ContextRecord);
-        let needed = CONTEXT_CONTROL_AMD64 | CONTEXT_INTEGER_AMD64;
-        if context.ContextFlags & needed != needed {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
         let at = record.ExceptionAddress as u64;
         match faults.classify(record.ExceptionCode, at, in_enter()) {
             Action::Pass => EXCEPTION_CONTINUE_SEARCH,

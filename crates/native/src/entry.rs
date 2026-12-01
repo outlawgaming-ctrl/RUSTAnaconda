@@ -532,6 +532,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_fault_abandons_to_the_innermost_enter_once() {
+        let mut frame = EnterFrame {
+            rsp: 0x1000,
+            stop: None,
+        };
+        let at = ptr::addr_of_mut!(frame);
+        let outer = INNERMOST.with(|i| i.replace(at));
+        let first = Stop::Stopped(StopReason::IslandFault { rva: 1 });
+        let to = abandon_from_fault(first.clone());
+        // On the way out a second fault is passed on, keeping the first.
+        let again = abandon_from_fault(Stop::Stopped(StopReason::IslandFault { rva: 2 }));
+        let inside = in_enter();
+        INNERMOST.with(|i| i.set(outer));
+        let want = Redirect {
+            rip: anaconda_title_abandon as *const () as u64,
+            rsp: 0x1000 - RETURN_ADDRESS,
+            rcx: at as u64,
+            rdx: 0,
+        };
+        assert_eq!(to, Some(want));
+        assert_eq!(again, None);
+        assert!(inside && !in_enter());
+        assert_eq!(frame.stop, Some(first));
+    }
+
+    #[test]
     fn panic_text_reads_str_and_string_payloads() {
         assert_eq!(panic_text(&"a"), "a");
         assert_eq!(panic_text(&String::from("b")), "b");

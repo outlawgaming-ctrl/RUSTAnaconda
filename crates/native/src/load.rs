@@ -80,6 +80,12 @@ pub struct ArenaSize {
 ///
 /// Fields drop in order: the patch-site handler is removed before its
 /// state and code are freed.
+///
+/// shortcut: removing a vectored handler does not wait for a call of it
+/// already running on another thread, which could then read freed state;
+/// safe while images are not dropped as other threads raise exceptions
+/// (one image per run). Revisit when title threads arrive (step 1, TLS and
+/// threads), before any image is unloaded during a run.
 pub struct Loaded {
     #[cfg(windows)]
     _handler: crate::fault::veh::Registration,

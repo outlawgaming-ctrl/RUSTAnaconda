@@ -38,6 +38,8 @@ const LINE: usize = 64;
 /// The child test [`a_foreign_thread_fault_ends_the_process_naming_it`]
 /// runs.
 const CHILD: &str = "foreign_thread_child";
+/// Set by the parent, so a plain `--ignored` run skips the child.
+const CHILD_MARK: &str = "NATIVE_FAULT_TEST_CHILD";
 
 /// Loads `code` with its plan on a host with no extensions, at a moved base.
 fn loaded(code: &[u8]) -> (Loaded, PatchPlan) {
@@ -130,6 +132,9 @@ fn an_island_clzero_on_an_unmapped_line_stops_naming_its_site() {
 #[test]
 #[ignore = "run as a child process by a_foreign_thread_fault_ends_the_process_naming_it"]
 fn foreign_thread_child() {
+    if std::env::var_os(CHILD_MARK).is_none() {
+        return;
+    }
     let (loaded, _) = loaded(&[&XOR_EAX_EAX[..], &LOAD_RAX, &RET].concat());
     // SAFETY: the code follows the Win64 ABI; it faults before returning.
     let f: extern "win64" fn() -> u64 = unsafe { std::mem::transmute(loaded.entry()) };
@@ -141,6 +146,7 @@ fn foreign_thread_child() {
 fn a_foreign_thread_fault_ends_the_process_naming_it() {
     let out = Command::new(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", CHILD, "--nocapture"])
+        .env(CHILD_MARK, "1")
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
