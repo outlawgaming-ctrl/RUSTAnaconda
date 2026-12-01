@@ -25,15 +25,18 @@
 //!   register form's are bits 5:0 and 13:8 of the source's low quadword);
 //!   the same undefined cases, the same choice for the upper quadword.
 //! - **`clzero`** zeroes the naturally aligned 64-byte line holding the
-//!   address in rAX (eAX with an address-size prefix). The routine
-//!   stores eight zero quadwords there. The line may hold the routine's
-//!   own saved rcx and flags, which sit below the title's rsp, so it
-//!   keeps each of them twice, [`CLZERO_LINE`] bytes apart: no line holds
-//!   both copies of a byte, and after the stores each value is the two
-//!   copies or-ed (a zeroed copy adds nothing). Every byte at or above
-//!   the title's rsp ends as `clzero` leaves it; bytes below it are dead
-//!   (Windows x64 has no red zone), and the routine's frame there may
-//!   differ. Like the original it faults on an address it may not write.
+//!   address in rAX (eAX with an address-size prefix), through DS: an
+//!   `fs` or `gs` override names another base, and such a `clzero` is
+//!   refused ([`Refuse::Unsupported`]); the other segments have base 0.
+//!   The routine stores eight zero quadwords there. The line may hold the
+//!   routine's own saved rcx and flags, which sit below the title's rsp,
+//!   so it keeps each of them twice, [`CLZERO_LINE`] bytes apart: no line
+//!   holds both copies of a byte, and after the stores each value is the
+//!   two copies or-ed (a zeroed copy adds nothing). Every byte at or
+//!   above the title's rsp ends as `clzero` leaves it; bytes below it are
+//!   dead (Windows x64 has no red zone), and the routine's frame there
+//!   may differ. Like the original it faults on an address it may not
+//!   write.
 //! - **`monitorx`** arms address monitoring for a later `mwaitx` and
 //!   changes no register, flag or memory: it becomes NOPs of the same
 //!   length. Its fault on an unusable address is not kept.
@@ -158,6 +161,11 @@ pub fn replacement(instr: &Instruction) -> Result<Replacement, Refuse> {
                 lane: LOW_LANE,
             };
             Ok(Replacement::Routine(extract(xmm(instr, 0)?, fields)))
+        }
+        Code::Clzeroq | Code::Clzerod
+            if matches!(instr.segment_prefix(), Register::FS | Register::GS) =>
+        {
+            Err(Refuse::Unsupported)
         }
         Code::Clzeroq => Ok(Replacement::Routine(clzero(true))),
         Code::Clzerod => Ok(Replacement::Routine(clzero(false))),
@@ -391,6 +399,14 @@ mod tests {
     const MONITORX_32: [u8; 4] = [0x67, 0x0f, 0x01, 0xfa];
     /// `rdpid rax`: no replacement is written for it.
     const RDPID: [u8; 4] = [0xf3, 0x0f, 0xc7, 0xf8];
+    /// `clzero` with a `gs` override: the line is at gs base + rax.
+    const GS_CLZERO: [u8; 4] = [0x65, 0x0f, 0x01, 0xfc];
+    /// `clzero` with `fs` and an address-size prefix (eax).
+    const FS_CLZERO_32: [u8; 5] = [0x64, 0x67, 0x0f, 0x01, 0xfc];
+    /// `clzero` with `ds` and `ss` overrides: base 0, as without one.
+    const DS_CLZERO: [u8; 4] = [0x3e, 0x0f, 0x01, 0xfc];
+    const SS_CLZERO: [u8; 4] = [0x36, 0x0f, 0x01, 0xfc];
+
     #[test]
     fn fields_follow_the_apm() {
         assert_eq!((field_len(0), field_len(1), field_len(63)), (64, 1, 63));
@@ -438,6 +454,25 @@ mod tests {
             Ok(Replacement::Routine(_))
         ));
         assert_eq!(replacement(&decode(&RDPID)), Err(Refuse::Unsupported));
+    }
+
+    #[test]
+    fn clzero_through_fs_or_gs_is_refused() {
+        for (bytes, code) in [
+            (&GS_CLZERO[..], Code::Clzeroq),
+            (&FS_CLZERO_32[..], Code::Clzerod),
+        ] {
+            let i = decode(bytes);
+            assert_eq!((i.code(), i.len()), (code, bytes.len()));
+            assert_eq!(replacement(&i), Err(Refuse::Unsupported), "{bytes:02x?}");
+        }
+        for bytes in [&DS_CLZERO[..], &SS_CLZERO[..]] {
+            assert_eq!(
+                replacement(&decode(bytes)),
+                Ok(Replacement::Routine(clzero(true))),
+                "{bytes:02x?}"
+            );
+        }
     }
 
     #[test]
