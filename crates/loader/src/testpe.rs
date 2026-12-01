@@ -65,8 +65,8 @@ pub const TLS_CALLBACKS: u32 = 0x340;
 const ORDINAL: u64 = 7;
 
 // Offsets inside .data.
-const ORDINAL_SLOTS: u32 = 0x60;
-const DELAY_SLOTS: u32 = 0x80;
+pub const ORDINAL_SLOTS: u32 = 0x60;
+pub const DELAY_SLOTS: u32 = 0x80;
 const DELAY_MODULE_HANDLE: u32 = 0x90;
 /// Offset of the module-handle RVA in a delay descriptor (the loader does not read it).
 const DELAY_MODULE_HANDLE_FIELD: usize = 8;
