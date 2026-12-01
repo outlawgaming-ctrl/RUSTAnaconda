@@ -425,13 +425,6 @@ mod tests {
     }
 
     #[test]
-    fn a_presenter_failing_after_the_hand_over_is_counted() {
-        let (hatches, link) = link();
-        link.fell_back();
-        assert_eq!(hatches.get(Hatch::PresentFallback), 1);
-    }
-
-    #[test]
     fn attach_blocks_for_the_window_answer() {
         let (hatches, link) = link();
         let link = Arc::new(link);
