@@ -65,9 +65,6 @@ pub const FILE_NAME: &str = "patch-plan.json";
 pub const ISLAND_ALIGN: usize = 16;
 /// Bytes of a TEB slot.
 const SLOT_SIZE: u32 = 8;
-/// Displacement sizes a TLS site may have: disp32, or a moffs64 below
-/// 4 GiB.
-const DISP_SIZES: [u8; 2] = [4, 8];
 /// `int3`: the first byte of a trap patch.
 pub const INT3: u8 = 0xcc;
 /// Decode as the console's (AMD) CPU does, like the walk.
@@ -246,46 +243,87 @@ impl Patch {
         }
     }
 
-    /// Checks the patch's own shape: lengths, displacement and site size.
+    /// Checks the patch's own shape against what apply relies on for its
+    /// kind (see [`PatchKind`]).
     fn validate(&self) -> Result<(), String> {
+        self.shape()
+            .map_err(|why| format!("patch at {:#x}: {why}", self.rva))
+    }
+
+    fn shape(&self) -> Result<(), String> {
         let len = self.expect.len();
-        let bad = |why: String| Err(format!("patch at {:#x}: {why}", self.rva));
         if len == 0 {
-            return bad("no expected bytes".into());
+            return Err("no expected bytes".into());
         }
+        let same_length = || {
+            if self.replace.len() == len {
+                Ok(())
+            } else {
+                Err(format!("replaces {len} bytes with {}", self.replace.len()))
+            }
+        };
         match self.kind {
-            PatchKind::InPlace | PatchKind::Trap | PatchKind::TlsSlot { .. }
-                if self.replace.len() != len =>
-            {
-                bad(format!(
-                    "replaces {len} bytes with {}",
-                    self.replace.len()
-                ))
+            PatchKind::InPlace => same_length(),
+            PatchKind::Trap => {
+                same_length()?;
+                if self.replace[0] == INT3 {
+                    Ok(())
+                } else {
+                    Err("a trap must start with int3".into())
+                }
             }
             PatchKind::TlsSlot {
                 disp_offset,
                 disp_size,
-            } if !DISP_SIZES.contains(&disp_size)
-                || usize::from(disp_offset) + usize::from(disp_size) > len =>
-            {
-                bad(format!(
-                    "a {disp_size}-byte displacement at {disp_offset} does not fit {len} bytes"
-                ))
+            } => {
+                same_length()?;
+                self.tls_shape(disp_offset, disp_size)
             }
-            PatchKind::Trap if self.replace[0] != INT3 => bad("a trap must start with int3".into()),
-            PatchKind::Island { site_len }
-                if len < crate::encode::JMP_REL32_SIZE
-                    || usize::from(site_len) > len
-                    || site_len == 0
-                    || self.replace.is_empty() =>
-            {
-                bad(format!(
-                    "an island patch needs a routine and at least {} bytes for its jump; it has {len} bytes, the site {site_len}",
-                    crate::encode::JMP_REL32_SIZE
-                ))
-            }
-            _ => Ok(()),
+            PatchKind::Island { site_len } => self.island_shape(site_len),
         }
+    }
+
+    /// A TLS rewrite starts from its own bytes, which must be one
+    /// `gs:[0x58]` access with its displacement where the patch says.
+    fn tls_shape(&self, disp_offset: u8, disp_size: u8) -> Result<(), String> {
+        if self.replace != self.expect {
+            return Err("a TLS rewrite's replace must be its expect".into());
+        }
+        if tls_displacement(&self.expect) != Some((disp_offset, disp_size)) {
+            return Err(format!(
+                "the expected bytes are not a gs:[{TLS_POINTER:#x}] access with a {disp_size}-byte displacement at {disp_offset}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// An island patch covers at least the jump, holds its site, and
+    /// replaces it with a routine followed by copies of the bytes it moves.
+    fn island_shape(&self, site_len: u8) -> Result<(), String> {
+        let len = self.expect.len();
+        let site_len = usize::from(site_len);
+        if len < crate::encode::JMP_REL32_SIZE {
+            return Err(format!(
+                "an island patch needs at least {} bytes for its jump; it has {len}",
+                crate::encode::JMP_REL32_SIZE
+            ));
+        }
+        if site_len == 0 || site_len > len {
+            return Err(format!(
+                "its site of {site_len} bytes is not inside its {len} bytes"
+            ));
+        }
+        let moved = &self.expect[site_len..];
+        if self.replace.len() <= moved.len() {
+            return Err("it has no routine before the bytes it moves".into());
+        }
+        if !self.replace.ends_with(moved) {
+            return Err(format!(
+                "its replace does not end with the {} bytes it moves",
+                moved.len()
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -726,6 +764,13 @@ mod tests {
         assert_eq!(PatchPlan::from_json(&plan.to_json()).unwrap(), plan);
     }
 
+    /// A plan with [`tls_patch`] changed by `change`.
+    fn bad_tls(change: impl FnOnce(&mut Patch)) -> PatchPlan {
+        let mut p = tls_patch();
+        change(&mut p);
+        plan_with(vec![p])
+    }
+
     #[test]
     fn bad_plans_are_refused_with_the_reason() {
         let check = |plan: PatchPlan, want: &str| {
@@ -739,27 +784,91 @@ mod tests {
         p.tls_slot_rule.slots = 1088;
         check(p, "TLS rule");
         check(plan_with(vec![tls_patch(), tls_patch()]), "overlap");
+        let empty = Patch {
+            expect: Vec::new(),
+            replace: Vec::new(),
+            kind: PatchKind::InPlace,
+            ..tls_patch()
+        };
+        check(plan_with(vec![empty]), "no expected bytes");
         let mut short = tls_patch();
         short.replace.pop();
         check(plan_with(vec![short]), "replaces 9 bytes with 8");
-        let mut wide = tls_patch();
-        wide.kind = PatchKind::TlsSlot {
-            disp_offset: 6,
-            disp_size: 4,
+        let in_place = Patch {
+            replace: vec![0x90],
+            kind: PatchKind::InPlace,
+            ..tls_patch()
         };
-        check(plan_with(vec![wide]), "does not fit");
+        check(plan_with(vec![in_place]), "replaces 9 bytes with 1");
         let trap = Patch {
             kind: PatchKind::Trap,
             ..tls_patch()
         };
         check(plan_with(vec![trap]), "int3");
-        let island = Patch {
-            rva: 0,
-            expect: vec![0x0f, 0x01, 0xfc],
-            replace: vec![0x90],
-            kind: PatchKind::Island { site_len: 3 },
+        let short_trap = Patch {
+            replace: vec![INT3],
+            kind: PatchKind::Trap,
+            ..tls_patch()
         };
-        check(plan_with(vec![island]), "at least 5 bytes");
+        check(plan_with(vec![short_trap]), "replaces 9 bytes with 1");
+        check(
+            bad_tls(|p| p.replace[5] = 0x30),
+            "replace must be its expect",
+        );
+        let not_tls = "not a gs:[0x58] access";
+        // The displacement elsewhere, of another size, past the end.
+        for (disp_offset, disp_size) in [(4, 4), (5, 2), (6, 4)] {
+            let moved = bad_tls(|p| {
+                p.kind = PatchKind::TlsSlot {
+                    disp_offset,
+                    disp_size,
+                }
+            });
+            check(moved, not_tls);
+        }
+        // gs:[0x30], and gs:[rax+0x58].
+        let gs_30 = [0x65, 0x48, 0x8b, 0x04, 0x25, 0x30, 0x00, 0x00, 0x00];
+        let gs_rax_58 = [0x65, 0x48, 0x8b, 0x80, 0x58, 0x00, 0x00, 0x00];
+        for bytes in [&gs_30[..], &gs_rax_58[..]] {
+            let other = bad_tls(|p| {
+                p.expect = bytes.to_vec();
+                p.replace = bytes.to_vec();
+                p.kind = PatchKind::TlsSlot {
+                    disp_offset: (bytes.len() - 4) as u8,
+                    disp_size: 4,
+                };
+            });
+            check(other, not_tls);
+        }
+        // clzero; mov eax, 1, and a routine (nop) with the mov's copy.
+        let covered = vec![0x0f, 0x01, 0xfc, 0xb8, 0x01, 0x00, 0x00, 0x00];
+        let island = |site_len: u8, replace: &[u8]| Patch {
+            rva: 0,
+            expect: covered.clone(),
+            replace: replace.to_vec(),
+            kind: PatchKind::Island { site_len },
+        };
+        let routine_and_copy = [&[0x90][..], &covered[3..]].concat();
+        assert_eq!(
+            PatchPlan::from_json(&plan_with(vec![island(3, &routine_and_copy)]).to_json())
+                .map(|_| ()),
+            Ok(())
+        );
+        let short = Patch {
+            expect: covered[..3].to_vec(),
+            ..island(3, &[0x90])
+        };
+        check(plan_with(vec![short]), "at least 5 bytes");
+        check(plan_with(vec![island(0, &routine_and_copy)]), "not inside");
+        check(plan_with(vec![island(9, &routine_and_copy)]), "not inside");
+        check(plan_with(vec![island(3, &covered[3..])]), "no routine");
+        check(plan_with(vec![island(3, &[])]), "no routine");
+        let mut altered = routine_and_copy.clone();
+        altered[2] = 0x02;
+        check(
+            plan_with(vec![island(3, &altered)]),
+            "does not end with the 5 bytes",
+        );
         assert!(PatchPlan::from_json("{}")
             .unwrap_err()
             .contains("not a patch plan"));

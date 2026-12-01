@@ -136,7 +136,11 @@ fn a_plan_with_tls_sites_needs_a_slot() {
 #[test]
 fn a_mismatched_expect_is_refused_naming_the_site() {
     let (file, mut plan) = planned(&[TLS_FORMS[0], &RET].concat());
-    plan.patches[0].expect[0] = 0x64;
+    // A REX.R the image does not hold: still a well-formed TLS patch
+    // (mov r8, gs:[0x58]), so only the image check can refuse it.
+    const REX_WR: u8 = 0x4c;
+    plan.patches[0].expect[1] = REX_WR;
+    plan.patches[0].replace[1] = REX_WR;
     let e = load_with(&file, &plan, Some(slot()), Placement::Moved).unwrap_err();
     let Error::Patch(PatchError::Expect {
         rva,
@@ -147,8 +151,8 @@ fn a_mismatched_expect_is_refused_naming_the_site() {
         panic!("{e}");
     };
     assert_eq!(rva, &TestPe::TEXT_RVA);
-    assert_eq!((expected[0], found[0]), (0x64, 0x65));
-    assert!(e.to_string().contains("expected 64488b"), "{e}");
+    assert_eq!((expected[1], found[1]), (REX_WR, 0x48));
+    assert!(e.to_string().contains("expected 654c8b"), "{e}");
 }
 
 // Title code for the moved-base run, each line a named constant.
