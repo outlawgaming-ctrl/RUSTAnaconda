@@ -8,8 +8,13 @@ next line holds filler `s_nop 0` words and a numbered marker
 its line and prints one instruction followed only by fillers before the next
 marker; the fillers it did not print were taken as a literal constant.
 
--show-encoding is not used: it shows llvm-mc's re-encoding, which can differ
-from the input (an inline constant may come back as a literal).
+-show-encoding is not used here: it shows llvm-mc's re-encoding, which can
+differ from the input (an inline constant may come back as a literal).
+
+llvm-mc 18 crashes on a few words. A crash ends its output, so every probe
+after the crashing one would read as refused; a batch that crashes is split
+in halves until the crashing probe is alone, and that probe is reported as
+refused with a note on stderr.
 
 Only llvm-mc's output is used: no LLVM source is read or copied.
 """
@@ -18,6 +23,7 @@ import concurrent.futures
 import os
 import re
 import subprocess
+import sys
 
 LLVM_MC = os.environ.get("LLVM_MC", "llvm-mc")
 TRIPLE = "amdgcn"
@@ -52,7 +58,16 @@ def _hex_line(words):
     return ",".join(f"0x{b:02x}" for b in _bytes_of(words))
 
 
+# What llvm-mc prints when it crashes, before it dies.
+CRASH_BANNER = "PLEASE submit a bug report"
+
+
+class Crashed(Exception):
+    """llvm-mc crashed on a batch."""
+
+
 def _run_chunk(probes, wave64):
+    """Results for one llvm-mc run; raises Crashed when llvm-mc crashed."""
     lines = []
     for index, words in enumerate(probes):
         lines.append(_hex_line(words))
@@ -62,8 +77,11 @@ def _run_chunk(probes, wave64):
         input="\n".join(lines) + "\n",
         capture_output=True,
         text=True,
-        check=True,
     )
+    if proc.returncode < 0 or CRASH_BANNER in proc.stderr:
+        raise Crashed()
+    if proc.returncode != 0:
+        raise SystemExit(f"llvm-mc --disassemble exited with {proc.returncode}:\n{proc.stderr[:2000]}")
     warned = set()
     for line in proc.stderr.splitlines():
         match = WARNING.match(line)
@@ -95,14 +113,30 @@ def _run_chunk(probes, wave64):
     return results
 
 
+def _run_or_bisect(probes, wave64):
+    """_run_chunk, halving the batch around a crash until the crashing probe
+    is alone; that probe reads as refused."""
+    try:
+        return _run_chunk(probes, wave64)
+    except Crashed:
+        if len(probes) == 1:
+            words = " ".join(f"{w:08x}" for w in probes[0])
+            sys.stderr.write(f"note: llvm-mc crashed on [{words}]; counted as refused\n")
+            return [None]
+        half = len(probes) // 2
+        return _run_or_bisect(probes[:half], wave64) + _run_or_bisect(probes[half:], wave64)
+
+
 def disassemble(probes, wave64=False):
     """Disassembles each probe (a list of 32-bit words).
 
-    Returns, per probe, None when llvm-mc rejects it, or (text, dwords) where
-    dwords counts the words the instruction used (a literal adds one).
+    Returns, per probe, None when llvm-mc rejects it (or crashes on it), or
+    (text, dwords) where dwords counts the words the instruction used (a
+    literal adds one).
     """
+    if PROBES_PER_PROCESS > MARKER_INDEX_LIMIT:
+        raise SystemExit(f"PROBES_PER_PROCESS {PROBES_PER_PROCESS} exceeds the marker's {MARKER_INDEX_LIMIT} indices")
     chunks = [probes[i : i + PROBES_PER_PROCESS] for i in range(0, len(probes), PROBES_PER_PROCESS)]
-    assert PROBES_PER_PROCESS <= MARKER_INDEX_LIMIT
     with concurrent.futures.ThreadPoolExecutor() as pool:
-        parts = list(pool.map(lambda c: _run_chunk(c, wave64), chunks))
+        parts = list(pool.map(lambda c: _run_or_bisect(c, wave64), chunks))
     return [r for part in parts for r in part]

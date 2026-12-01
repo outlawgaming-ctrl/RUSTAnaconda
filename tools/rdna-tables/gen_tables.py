@@ -1,6 +1,11 @@
 """Generates crates/rdna/src/tables.rs by querying LLVM llvm-mc 18.
 
-    python3 -I tools/rdna-tables/gen_tables.py > crates/rdna/src/tables.rs
+    python3 -I tools/rdna-tables/gen_tables.py --out crates/rdna/src/tables.rs
+
+The table is written to a temporary file next to --out and renamed over it
+only when generation succeeds, so a failed run leaves the committed table as
+it was. An llvm-mc other than version 18 is refused unless --any-llvm-version
+is given.
 
 Method (see CREDITS.md): for every encoding the opcode field is swept and
 each word is disassembled with `llvm-mc -triple=amdgcn -mcpu=gfx1030
@@ -18,14 +23,19 @@ a16, dim and NSA; the image rule is checked against every probe before the
 table is written.
 
 Only llvm-mc's output is used. No LLVM source and no AMD manual text or table
-is read or copied. The output is deterministic: probes are made in a fixed
+is read or copied. The encoding layouts the probes are built from (prefixes,
+opcode and register field positions, modifier bit positions) were worked out
+by hand from llvm-mc -show-encoding output; they are not generated, and the
+llvm-mc cross-check tests in crates/rdna check them. The output is deterministic: probes are made in a fixed
 order and every table is sorted by opcode.
 """
 
+import argparse
 import os
 import re
 import subprocess
 import sys
+import tempfile
 
 # Run with `python3 -I`, which leaves the script's folder off the path.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -49,8 +59,47 @@ SGPR_QUAD = 4
 SGPR_NULL = 0x7D
 LITERAL_PROBE = 0x12345678
 
-# Encodings: name, prefix value, prefix shift, opcode positions.
-# Every value below was found with llvm-mc's assembler (-show-encoding).
+# Encoding layouts: each encoding's fixed prefix and where its opcode sits.
+# These were worked out by hand from llvm-mc -show-encoding output (assembling
+# one instruction of each encoding) and are checked by the probes below:
+# a wrong prefix or opcode position finds no opcodes. The same values are
+# named in crates/rdna/src/decode.rs, where the llvm-mc cross-check tests
+# check them again.
+SCALAR_PREFIX, SCALAR_PREFIX_SHIFT = 0b10, 30
+SOPK_PREFIX, SOPK_PREFIX_SHIFT = 0b1011, 28
+SOP_PREFIX_SHIFT = 23
+SOP1_PREFIX, SOPC_PREFIX, SOPP_PREFIX = 0x17D, 0x17E, 0x17F
+VOP_PREFIX_SHIFT = 25
+VOP1_PREFIX, VOPC_PREFIX = 0x3F, 0x3E
+VOP3P_PREFIX, VOP3P_PREFIX_SHIFT = 0xCC, 24
+WIDE_PREFIX_SHIFT = 26
+VOP3_PREFIX = 0b110101
+VINTRP_PREFIX = 0b110010
+DS_PREFIX = 0b110110
+FLAT_PREFIX = 0b110111
+MUBUF_PREFIX = 0b111000
+MTBUF_PREFIX = 0b111010
+MIMG_PREFIX = 0b111100
+SMEM_PREFIX = 0b111101
+# Opcode field shifts (bit 0 of the opcode).
+SOP2_OP_SHIFT = SOPK_OP_SHIFT = 23
+SOP1_OP_SHIFT = 8
+SOPC_OP_SHIFT = SOPP_OP_SHIFT = 16
+SMEM_OP_SHIFT = 18
+VOP2_OP_SHIFT = 25
+VOP1_OP_SHIFT = 9
+VOPC_OP_SHIFT = 17
+VOP3_OP_SHIFT = VOP3P_OP_SHIFT = VINTRP_OP_SHIFT = 16
+DS_OP_SHIFT = MUBUF_OP_SHIFT = FLAT_OP_SHIFT = 18
+MTBUF_OP_SHIFT = 16
+MTBUF_OP_HIGH_SHIFT = 21
+MIMG_OP_SHIFT = 18
+FLAT_SEG_SHIFT = 14
+# SMEM soffset, FLAT saddr.
+SMEM_SOFFSET_SHIFT = 25
+FLAT_SADDR_SHIFT = 16
+# VOP3 and VOP3P source fields in the second dword.
+VOP3_SRC1_SHIFT, VOP3_SRC2_SHIFT = 9, 18
 
 
 def bits(value, shift):
@@ -58,58 +107,62 @@ def bits(value, shift):
 
 
 def sop2(op):
-    return [[bits(0b10, 30) | bits(op, 23)]]
+    return [[bits(SCALAR_PREFIX, SCALAR_PREFIX_SHIFT) | bits(op, SOP2_OP_SHIFT)]]
 
 
 def sopk(op):
-    return [[bits(0b1011, 28) | bits(op, 23)]]
+    return [[bits(SOPK_PREFIX, SOPK_PREFIX_SHIFT) | bits(op, SOPK_OP_SHIFT)]]
 
 
 def sop1(op):
-    return [[bits(0x17D, 23) | bits(op, 8)]]
+    return [[bits(SOP1_PREFIX, SOP_PREFIX_SHIFT) | bits(op, SOP1_OP_SHIFT)]]
 
 
 def sopc(op):
-    return [[bits(0x17E, 23) | bits(op, 16)]]
+    return [[bits(SOPC_PREFIX, SOP_PREFIX_SHIFT) | bits(op, SOPC_OP_SHIFT)]]
 
 
 def sopp(op):
-    return [[bits(0x17F, 23) | bits(op, 16)]]
+    return [[bits(SOPP_PREFIX, SOP_PREFIX_SHIFT) | bits(op, SOPP_OP_SHIFT)]]
 
 
 def smem(op):
-    return [[bits(0b111101, 26) | bits(op, 18), bits(SGPR_NULL, 25)], [bits(0b111101, 26) | bits(op, 18), 0]]
+    head = bits(SMEM_PREFIX, WIDE_PREFIX_SHIFT) | bits(op, SMEM_OP_SHIFT)
+    return [[head, bits(SGPR_NULL, SMEM_SOFFSET_SHIFT)], [head, 0]]
 
 
 def vop2(op):
-    return [[bits(op, 25) | SRC_VGPR_BASE], [bits(op, 25)]]
+    return [[bits(op, VOP2_OP_SHIFT) | SRC_VGPR_BASE], [bits(op, VOP2_OP_SHIFT)]]
 
 
 def vop1(op):
-    return [[bits(0x3F, 25) | bits(op, 9) | SRC_VGPR_BASE], [bits(0x3F, 25) | bits(op, 9)]]
+    head = bits(VOP1_PREFIX, VOP_PREFIX_SHIFT) | bits(op, VOP1_OP_SHIFT)
+    return [[head | SRC_VGPR_BASE], [head]]
 
 
 def vopc(op):
-    return [[bits(0x3E, 25) | bits(op, 17) | SRC_VGPR_BASE], [bits(0x3E, 25) | bits(op, 17)]]
+    head = bits(VOPC_PREFIX, VOP_PREFIX_SHIFT) | bits(op, VOPC_OP_SHIFT)
+    return [[head | SRC_VGPR_BASE], [head]]
 
 
 # v_cmpx in VOP3 form names exec_lo as its destination.
 SGPR_EXEC_LO = 0x7E
+# Every VOP3/VOP3P source a VGPR (v0).
+VOP3_VGPR_SOURCES = SRC_VGPR_BASE | bits(SRC_VGPR_BASE, VOP3_SRC1_SHIFT) | bits(SRC_VGPR_BASE, VOP3_SRC2_SHIFT)
 
 
 def vop3(op):
-    head = bits(0b110101, 26) | bits(op, 16)
-    vgprs = SRC_VGPR_BASE | bits(SRC_VGPR_BASE, 9) | bits(SRC_VGPR_BASE, 18)
-    return [[head, 0], [head, vgprs], [head | SGPR_EXEC_LO, 0]]
+    head = bits(VOP3_PREFIX, WIDE_PREFIX_SHIFT) | bits(op, VOP3_OP_SHIFT)
+    return [[head, 0], [head, VOP3_VGPR_SOURCES], [head | SGPR_EXEC_LO, 0]]
 
 
 def vop3p(op):
-    head = bits(0xCC, 24) | bits(op, 16)
-    return [[head, 0], [head, SRC_VGPR_BASE | bits(SRC_VGPR_BASE, 9) | bits(SRC_VGPR_BASE, 18)]]
+    head = bits(VOP3P_PREFIX, VOP3P_PREFIX_SHIFT) | bits(op, VOP3P_OP_SHIFT)
+    return [[head, 0], [head, VOP3_VGPR_SOURCES]]
 
 
 def vintrp(op):
-    return [[bits(0b110010, 26) | bits(op, 16)]]
+    return [[bits(VINTRP_PREFIX, WIDE_PREFIX_SHIFT) | bits(op, VINTRP_OP_SHIFT)]]
 
 
 # DS global wave sync opcodes decode only with the gds bit set.
@@ -117,12 +170,12 @@ DS_GDS_BIT = 17
 
 
 def ds(op):
-    head = bits(0b110110, 26) | bits(op, 18)
+    head = bits(DS_PREFIX, WIDE_PREFIX_SHIFT) | bits(op, DS_OP_SHIFT)
     return [[head, 0], [head | bits(1, DS_GDS_BIT), 0]]
 
 
 def mubuf(op):
-    return [[bits(0b111000, 26) | bits(op, 18), 0]]
+    return [[bits(MUBUF_PREFIX, WIDE_PREFIX_SHIFT) | bits(op, MUBUF_OP_SHIFT), 0]]
 
 
 MTBUF_OP_LOW_BITS = 3
@@ -131,26 +184,32 @@ MTBUF_OP_LOW_BITS = 3
 def mtbuf(op):
     low = op & ((1 << MTBUF_OP_LOW_BITS) - 1)
     high = op >> MTBUF_OP_LOW_BITS
-    return [[bits(0b111010, 26) | bits(low, 16), bits(high, 21)]]
+    return [[bits(MTBUF_PREFIX, WIDE_PREFIX_SHIFT) | bits(low, MTBUF_OP_SHIFT), bits(high, MTBUF_OP_HIGH_SHIFT)]]
 
 
 MIMG_OP_LOW_BITS = 7
+MIMG_DMASK_SHIFT = 8
+MIMG_DMASK_BITS = 4
+MIMG_DMASK_ALL = (1 << MIMG_DMASK_BITS) - 1
+MIMG_UNORM_BIT = 12
+MIMG_R128_BIT = 15
 
 
 # Ray intersection opcodes take a full dmask, unorm and a 128-bit resource.
-MIMG_RAY_BITS = bits(0xF, 8) | bits(1, 12) | bits(1, 15)
+MIMG_RAY_BITS = bits(MIMG_DMASK_ALL, MIMG_DMASK_SHIFT) | bits(1, MIMG_UNORM_BIT) | bits(1, MIMG_R128_BIT)
 
 
 def mimg(op):
     low = op & ((1 << MIMG_OP_LOW_BITS) - 1)
     high = op >> MIMG_OP_LOW_BITS
-    head = bits(0b111100, 26) | bits(low, 18) | high
-    return [[head | bits(1, 8), 0], [head | MIMG_RAY_BITS, 0]]
+    head = bits(MIMG_PREFIX, WIDE_PREFIX_SHIFT) | bits(low, MIMG_OP_SHIFT) | high
+    return [[head | bits(1, MIMG_DMASK_SHIFT), 0], [head | MIMG_RAY_BITS, 0]]
 
 
 def flat_seg(seg):
     def make(op):
-        return [[bits(0b110111, 26) | bits(op, 18) | bits(seg, 14), bits(SGPR_NULL, 16)]]
+        head = bits(FLAT_PREFIX, WIDE_PREFIX_SHIFT) | bits(op, FLAT_OP_SHIFT) | bits(seg, FLAT_SEG_SHIFT)
+        return [[head, bits(SGPR_NULL, FLAT_SADDR_SHIFT)]]
 
     return make
 
@@ -457,8 +516,12 @@ def literal_k_classes(bases, wave64=False):
     base_texts, rest = results[: len(ops)], results[len(ops):]
     classes = {}
     for n, op in enumerate(ops):
+        if base_texts[n] is None:
+            raise SystemExit(f"{op:#x}: base word {bases[op]} with a literal constant stopped decoding")
         _, operands, _ = split_operands(base_texts[n][0])
-        index = next(i for i, t in enumerate(operands) if t.startswith(f"0x{LITERAL_PROBE:x}"))
+        index = next((i for i, t in enumerate(operands) if t.startswith(f"0x{LITERAL_PROBE:x}")), None)
+        if index is None:
+            raise SystemExit(f"{op:#x}: no literal 0x{LITERAL_PROBE:x} among the operands of {base_texts[n][0]!r}")
         seen = {}
         for v, value in enumerate(LITERAL_PROBES):
             result = rest[n * len(LITERAL_PROBES) + v]
@@ -583,9 +646,23 @@ def modifier_support(bases, mod_bits, wave64=False):
 # DWORD and the identity quad permutation, and their modifier bits.
 SRC_SDWA = 249
 SRC_DPP16 = 250
-SDWA_BASE = (6 << 8) | (6 << 16) | (6 << 24)
-SDWA_BASE_VOPC = (6 << 16) | (6 << 24)
-DPP16_BASE = (0xE4 << 8) | (0xF << 24) | (0xF << 28)
+SDWA_DWORD_SELECT = 6
+SDWA_DST_SEL_SHIFT, SDWA_SRC0_SEL_SHIFT, SDWA_SRC1_SEL_SHIFT = 8, 16, 24
+SDWA_BASE = (
+    bits(SDWA_DWORD_SELECT, SDWA_DST_SEL_SHIFT)
+    | bits(SDWA_DWORD_SELECT, SDWA_SRC0_SEL_SHIFT)
+    | bits(SDWA_DWORD_SELECT, SDWA_SRC1_SEL_SHIFT)
+)
+# VOPC has no destination select (its bits hold sdst).
+SDWA_BASE_VOPC = bits(SDWA_DWORD_SELECT, SDWA_SRC0_SEL_SHIFT) | bits(SDWA_DWORD_SELECT, SDWA_SRC1_SEL_SHIFT)
+DPP_IDENTITY_QUAD_PERM = 0xE4
+DPP_CTRL_SHIFT = 8
+DPP_ALL_BANKS, DPP_BANK_MASK_SHIFT, DPP_ROW_MASK_SHIFT = 0xF, 24, 28
+DPP16_BASE = (
+    bits(DPP_IDENTITY_QUAD_PERM, DPP_CTRL_SHIFT)
+    | bits(DPP_ALL_BANKS, DPP_BANK_MASK_SHIFT)
+    | bits(DPP_ALL_BANKS, DPP_ROW_MASK_SHIFT)
+)
 DPP_MOD_BITS = {"neg0": 20, "abs0": 21, "neg1": 22, "abs1": 23}
 SDWA_MOD_BITS = {"sext0": 19, "neg0": 20, "abs0": 21, "sext1": 27, "neg1": 28, "abs1": 29, "clamp": 13, "omod": 14}
 
@@ -670,8 +747,7 @@ MIMG_A16_WORD, MIMG_A16_BIT = 1, 30
 MIMG_FIXED_DATA_DWORDS = 4
 
 
-MIMG_DMASK_SHIFT = 8
-MIMG_DMASK_COUNT = 16
+MIMG_DMASK_COUNT = 1 << MIMG_DMASK_BITS
 MIMG_TFE_BIT = 16
 MIMG_D16_BIT = 31
 MIMG_NSA_SHIFT = 1
@@ -704,7 +780,7 @@ def mimg_data_shapes(bases, data4):
             for tfe in (0, 1):
                 for d16 in (0, 1):
                     words = list(bases[op])
-                    words[0] = (words[0] & ~(0xF << MIMG_DMASK_SHIFT)) | dmask << MIMG_DMASK_SHIFT | tfe << MIMG_TFE_BIT
+                    words[0] = (words[0] & ~bits(MIMG_DMASK_ALL, MIMG_DMASK_SHIFT)) | dmask << MIMG_DMASK_SHIFT | tfe << MIMG_TFE_BIT
                     words[1] |= d16 << MIMG_D16_BIT
                     probes.append(set_field(words, F_BUF_VDATA, PROBE_REG))
                     keys.append((op, dmask, tfe, d16))
@@ -758,7 +834,7 @@ def failing_fields(allowed, d16_ok, data4):
 
 def image_probe(words, dmask, tfe, a16, dim, nsa, d16=0):
     out = list(words)
-    out[0] = (out[0] & ~(0xF << MIMG_DMASK_SHIFT)) | dmask << MIMG_DMASK_SHIFT | tfe << MIMG_TFE_BIT
+    out[0] = (out[0] & ~bits(MIMG_DMASK_ALL, MIMG_DMASK_SHIFT)) | dmask << MIMG_DMASK_SHIFT | tfe << MIMG_TFE_BIT
     out[0] |= dim << MIMG_DIM_SHIFT | nsa << MIMG_NSA_SHIFT
     out[MIMG_A16_WORD] |= a16 << MIMG_A16_BIT | d16 << MIMG_D16_BIT
     out = set_field(set_field(out, F_MIMG_VADDR, PROBE_REG), F_BUF_VDATA, PROBE_REG)
@@ -792,7 +868,7 @@ def mimg_layout(bases, data4, data_shapes, ray):
         allowed, fallback, _ = data_shapes[op]
         if op in ray:
             # Ray tests take the full dmask of their base word only.
-            dmask, tfe = (bases[op][0] >> MIMG_DMASK_SHIFT) & 0xF, 0
+            dmask, tfe = (bases[op][0] >> MIMG_DMASK_SHIFT) & MIMG_DMASK_ALL, 0
         else:
             dmask, tfe = detecting_fields(allowed, fallback, op in data4)
         fields[op] = (dmask, tfe)
@@ -950,11 +1026,17 @@ def imm_formats(encoding, bases):
 # ---------------------------------------------------------------------------
 
 HWREG_ID_COUNT = 64
-HWREG_FULL = 31 << 11  # size - 1 = 31: the whole register, so only the name prints
+HWREG_SIZE_SHIFT = 11
+HWREG_FULL = bits(31, HWREG_SIZE_SHIFT)  # size - 1 = 31: the whole register, so only the name prints
+# SOPK s_getreg_b32, SOPP s_sendmsg and s_waitcnt_depctr opcodes (from the sweeps).
+S_GETREG_OP = 0x12
+S_SENDMSG_OP = 0x10
+S_WAITCNT_DEPCTR_OP = 0x23
 
 
 def hwreg_names():
-    probes = [[bits(0b1011, 28) | bits(0x12, 23) | HWREG_FULL | i] for i in range(HWREG_ID_COUNT)]
+    probes = [sopk(S_GETREG_OP)[0][0] | HWREG_FULL | i for i in range(HWREG_ID_COUNT)]
+    probes = [[w] for w in probes]
     names = []
     for i, result in enumerate(llvm_mc.disassemble(probes)):
         m = re.search(r"hwreg\((HW_REG_[A-Z0-9_]+)\)", result[0]) if result else None
@@ -973,7 +1055,7 @@ def sendmsg_names():
     probes = []
     for msg in range(SENDMSG_ID_COUNT):
         for op in range(SENDMSG_OP_COUNT):
-            probes.append([bits(0x17F, 23) | bits(0x10, 16) | msg | (op << SENDMSG_OP_SHIFT)])
+            probes.append([sopp(S_SENDMSG_OP)[0][0] | msg | bits(op, SENDMSG_OP_SHIFT)])
     msgs, ops = {}, {}
     for i, result in enumerate(llvm_mc.disassemble(probes)):
         msg, op = divmod(i, SENDMSG_OP_COUNT)
@@ -990,8 +1072,12 @@ DEPCTR_BITS = 16
 
 def depctr_fields():
     """(name, shift, width) of each s_waitcnt_depctr counter, from single bits."""
-    probes = [[bits(0x17F, 23) | bits(0x23, 16) | (1 << b)] for b in range(DEPCTR_BITS)]
-    zero = llvm_mc.disassemble([[bits(0x17F, 23) | bits(0x23, 16)]])[0][0]
+    head = sopp(S_WAITCNT_DEPCTR_OP)[0][0]
+    probes = [[head | bits(1, b)] for b in range(DEPCTR_BITS)]
+    zero = llvm_mc.disassemble([[head]])[0]
+    if zero is None:
+        raise SystemExit(f"s_waitcnt_depctr 0 ({head:#010x}) does not decode")
+    zero = zero[0]
     order = re.findall(r"(depctr_[a-z_]+)\(", zero)
     lows, highs = {}, {}
     for b, result in enumerate(llvm_mc.disassemble(probes)):
@@ -1009,8 +1095,12 @@ def depctr_fields():
     return [(name, lows[name], highs[name] - lows[name] + 1) for name in order]
 
 
+MTBUF_FORMAT_SHIFT = 19
+MTBUF_FORMAT_COUNT = 1 << 7
+
+
 def mtbuf_formats():
-    probes = [[bits(0b111010, 26) | bits(f, 19), 0] for f in range(128)]
+    probes = [[mtbuf(0)[0][0] | bits(f, MTBUF_FORMAT_SHIFT), 0] for f in range(MTBUF_FORMAT_COUNT)]
     out = []
     for f, result in enumerate(llvm_mc.disassemble(probes)):
         m = re.search(r"format:\[([A-Z0-9_]+)\]", result[0]) if result else None
@@ -1020,8 +1110,15 @@ def mtbuf_formats():
 
 
 def mimg_dims():
-    probes = [[bits(0b111100, 26) | bits(1, 8) | (d << MIMG_DIM_SHIFT), 0] for d in range(MIMG_DIM_COUNT)]
-    return [re.search(r"dim:([A-Z0-9_]+)", r[0]).group(1) for r in llvm_mc.disassemble(probes)]
+    # image_load (opcode 0) with dmask 1, one probe per dim.
+    probes = [[mimg(0)[0][0] | bits(d, MIMG_DIM_SHIFT), 0] for d in range(MIMG_DIM_COUNT)]
+    names = []
+    for d, r in enumerate(llvm_mc.disassemble(probes)):
+        m = re.search(r"dim:([A-Z0-9_]+)", r[0]) if r else None
+        if m is None:
+            raise SystemExit(f"MIMG dim {d}: no dim name in llvm-mc's answer {r!r}")
+        names.append(m.group(1))
+    return names
 
 
 # ---------------------------------------------------------------------------
@@ -1091,20 +1188,65 @@ def emit_slot(slot):
     return f"s(F::{fname}, R::{file}, {width}, {lane_s}, C::{inline}, L::{literal})"
 
 
-def main():
-    version = subprocess.run([llvm_mc.LLVM_MC, "--version"], capture_output=True, text=True, check=True).stdout
-    m = re.search(r"LLVM version (\d+)\.(\d+)\.(\d+)", version)
-    llvm_version = m.group(0) if m else "LLVM version unknown"
-    major = int(m.group(1)) if m else 0
-    if major != 18:
-        sys.stderr.write(f"warning: tables were made with llvm-mc 18; this is {llvm_version}\n")
+# The llvm-mc major version CREDITS.md names as the tables' source.
+LLVM_MAJOR = 18
 
+
+def llvm_version(allow_other):
+    """llvm-mc's version text; exits unless it is LLVM_MAJOR or allow_other."""
+    try:
+        proc = subprocess.run([llvm_mc.LLVM_MC, "--version"], capture_output=True, text=True, check=True)
+    except (OSError, subprocess.CalledProcessError) as e:
+        raise SystemExit(f"cannot run {llvm_mc.LLVM_MC} --version: {e}")
+    m = re.search(r"LLVM version (\d+)\.(\d+)\.(\d+)", proc.stdout)
+    if m is None:
+        raise SystemExit(f"no LLVM version in {llvm_mc.LLVM_MC} --version:\n{proc.stdout}")
+    if int(m.group(1)) != LLVM_MAJOR and not allow_other:
+        raise SystemExit(
+            f"the tables come from llvm-mc {LLVM_MAJOR}, but {llvm_mc.LLVM_MC} is {m.group(0)}; "
+            "set LLVM_MC to an llvm-mc 18, or pass --any-llvm-version"
+        )
+    return m.group(0)
+
+
+def write_atomically(path, text):
+    """Writes `text` to a temporary file beside `path` and renames it over
+    `path`, so `path` is never left half written."""
+    folder = os.path.dirname(os.path.abspath(path))
+    fd, temp = tempfile.mkstemp(dir=folder, prefix=".tables-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", newline="\n") as f:
+            f.write(text)
+        os.replace(temp, path)
+    except BaseException:
+        os.unlink(temp)
+        raise
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--out", required=True, help="the tables.rs to write (replaced only on success)")
+    parser.add_argument(
+        "--any-llvm-version",
+        action="store_true",
+        help=f"allow an llvm-mc other than version {LLVM_MAJOR} (the result is not what CREDITS.md describes)",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv):
+    args = parse_args(argv)
+    write_atomically(args.out, generate(llvm_version(args.any_llvm_version)))
+
+
+def generate(llvm_version):
+    """The whole tables.rs text."""
     out = []
     w = out.append
     w("// @generated by tools/rdna-tables/gen_tables.py. Do not edit by hand.")
     w("//")
     w("// Regenerate with:")
-    w("//     python3 -I tools/rdna-tables/gen_tables.py > crates/rdna/src/tables.rs")
+    w("//     python3 -I tools/rdna-tables/gen_tables.py --out crates/rdna/src/tables.rs")
     w("//")
     w(f"// Opcode numbers, mnemonics and operand shapes were found by querying LLVM")
     w(f"// llvm-mc (-triple=amdgcn -mcpu=gfx1030; {llvm_version.replace('LLVM version', 'version')}) with probe words.")
@@ -1243,8 +1385,8 @@ def main():
     for e, n, c in summary:
         w(f"    ({rust_str(e)}, {n}, {c}),")
     w("];")
-    sys.stdout.write("\n".join(out) + "\n")
+    return "\n".join(out) + "\n"
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv[1:])

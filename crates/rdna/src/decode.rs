@@ -1,7 +1,8 @@
 //! Decoding: from words to an [`Instruction`] with exact operands.
 //!
-//! The field positions of each encoding were found with llvm-mc's assembler
-//! (`-show-encoding`) and are checked by the llvm-mc cross-check tests.
+//! The field positions of each encoding were worked out by hand from
+//! llvm-mc's assembler output (`-show-encoding`); they are not generated, and
+//! the llvm-mc cross-check tests check them.
 
 use crate::error::{DecodeError, ErrorKind};
 use crate::instruction::{
