@@ -5,35 +5,43 @@
 
 mod common;
 
+use anaconda_rdna::layout::{buffer, dpp16, ds, exp, mtbuf, sop, sopk, sopp, vop, vop1, Bits};
 use anaconda_rdna::{table, Encoding, Wave};
 
 /// All values of a 16-bit immediate.
-const IMM16_VALUES: u32 = 1 << 16;
+const IMM16_VALUES: u32 = 1 << sop::SIMM16.width;
 /// All DPP16 control values.
-const DPP_CTRL_VALUES: u32 = 1 << 9;
+const DPP_CTRL_VALUES: u32 = 1 << dpp16::CTRL.width;
 /// All MTBUF format values.
-const BUFFER_FORMAT_VALUES: u32 = 1 << 7;
+const BUFFER_FORMAT_VALUES: u32 = 1 << mtbuf::FORMAT.width;
 /// All export targets.
-const EXPORT_TARGET_VALUES: u32 = 1 << 6;
+const EXPORT_TARGET_VALUES: u32 = 1 << exp::TARGET.width;
 
-// Encoding prefixes (the fixed high bits of each encoding).
-const SOPP_PREFIX: u32 = 0xbf80_0000;
-const SOPK_PREFIX: u32 = 0xb000_0000;
-const DS_PREFIX: u32 = 0xd800_0000;
-const VOP1_PREFIX: u32 = 0x7e00_0000;
-const MTBUF_PREFIX: u32 = 0xe800_0000;
-const EXP_PREFIX: u32 = 0xf800_0000;
-/// The src0 code asking for a DPP16 dword.
-const SRC_DPP16: u32 = 250;
 /// Second dwords naming small registers (v1, v2, ...), so every probe is
 /// valid apart from the field under test.
-const DS_REGISTERS: u32 = 0x0100_0002;
-const MTBUF_REGISTERS: u32 = 0x0000_0100;
-const EXPORT_SOURCES: u32 = 0x0302_0100;
+const DS_REGISTERS: u32 = ds::VDST.put(ds::ADDR.put(0, 2), 1);
+const MTBUF_REGISTERS: u32 = buffer::VDATA.put(0, 1);
+const EXPORT_SOURCES: u32 = exp::vsrc(3).put(exp::vsrc(2).put(exp::vsrc(1).put(0, 1), 2), 3);
 /// DPP16 dword with src0 v1, and full row and bank masks.
-const DPP16_BASE: u32 = 1 | 0xff00_0000;
-/// Export enable mask: all four sources.
-const EXPORT_ALL_SOURCES: u32 = 0xf;
+const DPP16_BASE: u32 = dpp16::SRC0.put(0, 1) | dpp16::BANK_MASK.mask() | dpp16::ROW_MASK.mask();
+
+/// `word` with each `(field, value)` written in.
+fn with(word: u32, fields: &[(Bits, u32)]) -> u32 {
+    fields.iter().fold(word, |w, (f, v)| f.put(w, *v))
+}
+
+/// Every combination of the one-bit `flags`, each as the word bits it sets.
+fn flag_sets(flags: &[Bits]) -> Vec<u32> {
+    (0..1u32 << flags.len())
+        .map(|set| {
+            flags
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| set & (1 << i) != 0)
+                .fold(0, |w, (_, f)| w | f.mask())
+        })
+        .collect()
+}
 
 fn opcode(encoding: Encoding, name: &str) -> u32 {
     table::opcodes(encoding)
@@ -44,11 +52,24 @@ fn opcode(encoding: Encoding, name: &str) -> u32 {
 }
 
 fn sopp(name: &str, imm: u32) -> Vec<u32> {
-    vec![SOPP_PREFIX | opcode(Encoding::Sopp, name) << 16 | imm]
+    vec![with(
+        sopp::PREFIX.put(0),
+        &[
+            (sopp::OPCODE, opcode(Encoding::Sopp, name)),
+            (sop::SIMM16, imm),
+        ],
+    )]
 }
 
 fn sopk(name: &str, sdst: u32, imm: u32) -> Vec<u32> {
-    vec![SOPK_PREFIX | opcode(Encoding::Sopk, name) << 23 | sdst << 16 | imm]
+    vec![with(
+        sopk::PREFIX.put(0),
+        &[
+            (sopk::OPCODE, opcode(Encoding::Sopk, name)),
+            (sop::SDST, sdst),
+            (sop::SIMM16, imm),
+        ],
+    )]
 }
 
 /// Checks every probe with [`common::cross_check`]; returns how many
@@ -145,7 +166,13 @@ fn plain_immediate_values() {
 fn swizzle_values() {
     let op = opcode(Encoding::Ds, "ds_swizzle_b32");
     let probes = (0..IMM16_VALUES)
-        .map(|v| vec![DS_PREFIX | op << 18 | v, DS_REGISTERS])
+        .map(|v| {
+            let offset = [(ds::OFFSET0, v), (ds::OFFSET1, v >> ds::OFFSET0.width)];
+            vec![
+                with(ds::PREFIX.put(ds::OPCODE.put(0, op)), &offset),
+                DS_REGISTERS,
+            ]
+        })
         .collect();
     check("ds_swizzle_b32", probes);
 }
@@ -155,10 +182,14 @@ fn dpp_control_values() {
     let op = opcode(Encoding::Vop1, "v_mov_b32_e32");
     let mut probes = Vec::new();
     for ctrl in 0..DPP_CTRL_VALUES {
-        for flags in 0..4u32 {
-            // bound_ctrl and fi, with full row and bank masks.
-            let dpp = DPP16_BASE | ctrl << 8 | flags << 18;
-            probes.push(vec![VOP1_PREFIX | op << 9 | SRC_DPP16, dpp]);
+        for flags in flag_sets(&[dpp16::BOUND_CTRL, dpp16::FI]) {
+            let dpp = dpp16::CTRL.put(DPP16_BASE, ctrl) | flags;
+            let src0 = u32::from(vop::SRC0_DPP16);
+            let vop1 = with(
+                vop1::PREFIX.put(0),
+                &[(vop1::OPCODE, op), (vop::SRC0, src0)],
+            );
+            probes.push(vec![vop1, dpp]);
         }
     }
     check("DPP16 controls", probes);
@@ -168,7 +199,10 @@ fn dpp_control_values() {
 fn buffer_format_values() {
     let op = opcode(Encoding::Mtbuf, "tbuffer_load_format_x");
     let probes = (0..BUFFER_FORMAT_VALUES)
-        .map(|f| vec![MTBUF_PREFIX | f << 19 | op << 16, MTBUF_REGISTERS])
+        .map(|f| {
+            let fields = [(mtbuf::FORMAT, f), (mtbuf::OPCODE_LOW, op)];
+            vec![with(mtbuf::PREFIX.put(0), &fields), MTBUF_REGISTERS]
+        })
         .collect();
     check("MTBUF formats", probes);
 }
@@ -177,12 +211,9 @@ fn buffer_format_values() {
 fn export_target_values() {
     let mut probes = Vec::new();
     for target in 0..EXPORT_TARGET_VALUES {
-        for flags in 0..8u32 {
-            // compr, done and vm.
-            probes.push(vec![
-                EXP_PREFIX | EXPORT_ALL_SOURCES | target << 4 | flags << 10,
-                EXPORT_SOURCES,
-            ]);
+        for flags in flag_sets(&[exp::COMPR, exp::DONE, exp::VM]) {
+            let w0 = exp::TARGET.put(exp::PREFIX.put(0), target) | exp::ENABLE.mask() | flags;
+            probes.push(vec![w0, EXPORT_SOURCES]);
         }
     }
     check("export targets", probes);

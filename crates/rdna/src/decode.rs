@@ -1,12 +1,15 @@
 //! Decoding: from words to an [`Instruction`] with exact operands.
 //!
-//! The field positions of each encoding were worked out by hand from
-//! llvm-mc's assembler output (`-show-encoding`); they are not generated, and
-//! the llvm-mc cross-check tests check them.
+//! Field positions come from [`crate::layout`].
 
 use crate::error::{DecodeError, ErrorKind};
 use crate::instruction::{
     Buffer, Dpp16, Dpp8, Encoding, Export, Flat, Image, Instruction, Modifiers, Sdwa, Wave,
+};
+use crate::layout::{
+    buffer, class, dpp16, dpp8, ds, exp, flat, mimg, mtbuf, mubuf, sdwa as sdwa_bits, smem, sop,
+    sop1, sop2, sopc, sopk, sopp, vintrp, vop, vop1, vop2, vop3, vop3_sources as vop3_src, vop3p,
+    vopc, Bits, LONG_DWORDS,
 };
 use crate::operand::{self, Consts, InputMods, Operand, OperandClass, Special, Value};
 use crate::special;
@@ -21,58 +24,30 @@ pub(crate) const EXP_INFO: OpInfo = OpInfo {
     imm: ImmFormat::None,
 };
 
-/// Bits `shift..shift+width` of `word`.
-fn bits(word: u32, shift: u32, width: u32) -> u32 {
-    (word >> shift) & ((1u32 << width) - 1)
+/// Field `f` of `word`.
+fn bits(word: u32, f: Bits) -> u32 {
+    f.get(word)
 }
 
-fn bit(word: u32, shift: u32) -> bool {
-    bits(word, shift, 1) == 1
+/// One-bit field `f` of `word`.
+fn bit(word: u32, f: Bits) -> bool {
+    f.is_set(word)
 }
 
 /// [`bits`] for fields of at most 16 bits.
-fn field(word: u32, shift: u32, width: u32) -> u16 {
-    debug_assert!(width <= u16::BITS);
-    bits(word, shift, width) as u16
+fn field(word: u32, f: Bits) -> u16 {
+    debug_assert!(f.width <= u16::BITS);
+    f.get(word) as u16
 }
 
 /// [`bits`] for fields of at most 8 bits.
-fn byte(word: u32, shift: u32, width: u32) -> u8 {
-    debug_assert!(width <= u8::BITS);
-    bits(word, shift, width) as u8
+fn byte(word: u32, f: Bits) -> u8 {
+    debug_assert!(f.width <= u8::BITS);
+    f.get(word) as u8
 }
 
-// Encoding prefixes.
-const TOP_BIT: u32 = 31;
-const VOP1_PREFIX: u32 = 0x3f;
-const VOPC_PREFIX: u32 = 0x3e;
-const VOP_PREFIX_SHIFT: u32 = 25;
-const VOP_PREFIX_BITS: u32 = 7;
-const SCALAR_PREFIX: u32 = 0b10;
-const SOP_PREFIX_SHIFT: u32 = 23;
-const SOP_PREFIX_BITS: u32 = 9;
-const SOP1_PREFIX: u32 = 0x17d;
-const SOPC_PREFIX: u32 = 0x17e;
-const SOPP_PREFIX: u32 = 0x17f;
-const SOPK_PREFIX: u32 = 0b1011;
-const SOPK_PREFIX_SHIFT: u32 = 28;
-const VOP3P_PREFIX: u32 = 0xcc;
-const VOP3P_PREFIX_SHIFT: u32 = 24;
-const WIDE_PREFIX_SHIFT: u32 = 26;
-const WIDE_PREFIX_BITS: u32 = 6;
-const VOP3_PREFIX: u32 = 0b110101;
-const VINTRP_PREFIX: u32 = 0b110010;
-const DS_PREFIX: u32 = 0b110110;
-const FLAT_PREFIX: u32 = 0b110111;
-const MUBUF_PREFIX: u32 = 0b111000;
-const MTBUF_PREFIX: u32 = 0b111010;
-const MIMG_PREFIX: u32 = 0b111100;
-const EXP_PREFIX: u32 = 0b111110;
-const SMEM_PREFIX: u32 = 0b111101;
-const FLAT_SEG_SHIFT: u32 = 14;
-const FLAT_SEG_FLAT: u32 = 0;
-const FLAT_SEG_SCRATCH: u32 = 1;
-const FLAT_SEG_GLOBAL: u32 = 2;
+/// 16-bit values per dword (compressed exports, d16 image data).
+const HALVES_PER_DWORD: u32 = 2;
 
 /// Scalar code of the null register, which some fields use for "none".
 const SGPR_NULL: u16 = 125;
@@ -80,44 +55,57 @@ const SGPR_NULL: u16 = 125;
 const SGPR_PAIR: u16 = 2;
 const SGPR_QUAD: u16 = 4;
 
+/// The 64-bit encodings told apart by [`class::WIDE`] alone.
+const WIDE_ENCODINGS: [(crate::layout::Prefix, Encoding); 8] = [
+    (vop3::PREFIX, Encoding::Vop3),
+    (vintrp::PREFIX, Encoding::Vintrp),
+    (ds::PREFIX, Encoding::Ds),
+    (mubuf::PREFIX, Encoding::Mubuf),
+    (mtbuf::PREFIX, Encoding::Mtbuf),
+    (mimg::PREFIX, Encoding::Mimg),
+    (exp::PREFIX, Encoding::Exp),
+    (smem::PREFIX, Encoding::Smem),
+];
+
 /// The encoding a first word belongs to.
 pub fn identify(word: u32) -> Option<Encoding> {
-    if !bit(word, TOP_BIT) {
-        return Some(match bits(word, VOP_PREFIX_SHIFT, VOP_PREFIX_BITS) {
-            VOP1_PREFIX => Encoding::Vop1,
-            VOPC_PREFIX => Encoding::Vopc,
-            _ => Encoding::Vop2,
+    if class::VECTOR_ALU.matches(word) {
+        return Some(if vop1::PREFIX.matches(word) {
+            Encoding::Vop1
+        } else if vopc::PREFIX.matches(word) {
+            Encoding::Vopc
+        } else {
+            Encoding::Vop2
         });
     }
-    if bits(word, 30, 2) == SCALAR_PREFIX {
-        return Some(match bits(word, SOP_PREFIX_SHIFT, SOP_PREFIX_BITS) {
-            SOP1_PREFIX => Encoding::Sop1,
-            SOPC_PREFIX => Encoding::Sopc,
-            SOPP_PREFIX => Encoding::Sopp,
-            _ if bits(word, SOPK_PREFIX_SHIFT, 4) == SOPK_PREFIX => Encoding::Sopk,
-            _ => Encoding::Sop2,
+    if class::SCALAR_ALU.matches(word) {
+        return Some(if sop1::PREFIX.matches(word) {
+            Encoding::Sop1
+        } else if sopc::PREFIX.matches(word) {
+            Encoding::Sopc
+        } else if sopp::PREFIX.matches(word) {
+            Encoding::Sopp
+        } else if sopk::PREFIX.matches(word) {
+            Encoding::Sopk
+        } else {
+            Encoding::Sop2
         });
     }
-    if bits(word, VOP3P_PREFIX_SHIFT, 8) == VOP3P_PREFIX {
+    if vop3p::PREFIX.matches(word) {
         return Some(Encoding::Vop3p);
     }
-    Some(match bits(word, WIDE_PREFIX_SHIFT, WIDE_PREFIX_BITS) {
-        VOP3_PREFIX => Encoding::Vop3,
-        VINTRP_PREFIX => Encoding::Vintrp,
-        DS_PREFIX => Encoding::Ds,
-        FLAT_PREFIX => match bits(word, FLAT_SEG_SHIFT, 2) {
-            FLAT_SEG_FLAT => Encoding::Flat,
-            FLAT_SEG_SCRATCH => Encoding::Scratch,
-            FLAT_SEG_GLOBAL => Encoding::Global,
-            _ => return None,
-        },
-        MUBUF_PREFIX => Encoding::Mubuf,
-        MTBUF_PREFIX => Encoding::Mtbuf,
-        MIMG_PREFIX => Encoding::Mimg,
-        EXP_PREFIX => Encoding::Exp,
-        SMEM_PREFIX => Encoding::Smem,
-        _ => return None,
-    })
+    if flat::PREFIX.matches(word) {
+        return match bits(word, flat::SEG) {
+            flat::SEG_FLAT => Some(Encoding::Flat),
+            flat::SEG_SCRATCH => Some(Encoding::Scratch),
+            flat::SEG_GLOBAL => Some(Encoding::Global),
+            _ => None,
+        };
+    }
+    WIDE_ENCODINGS
+        .iter()
+        .find(|(prefix, _)| prefix.matches(word))
+        .map(|(_, encoding)| *encoding)
 }
 
 /// Reading position: the program, the instruction's offset and the wave.
@@ -287,15 +275,15 @@ pub fn decode_wave(
     };
     let encoding = identify(first).ok_or_else(|| c.error(ErrorKind::UnknownEncoding))?;
     let inst = match encoding {
-        Encoding::Sop2 => scalar(&mut c, encoding, field(first, 23, 7))?,
-        Encoding::Sopk => scalar(&mut c, encoding, field(first, 23, 5))?,
-        Encoding::Sop1 => scalar(&mut c, encoding, field(first, 8, 8))?,
-        Encoding::Sopc => scalar(&mut c, encoding, field(first, 16, 7))?,
+        Encoding::Sop2 => scalar(&mut c, encoding, field(first, sop2::OPCODE))?,
+        Encoding::Sopk => scalar(&mut c, encoding, field(first, sopk::OPCODE))?,
+        Encoding::Sop1 => scalar(&mut c, encoding, field(first, sop1::OPCODE))?,
+        Encoding::Sopc => scalar(&mut c, encoding, field(first, sopc::OPCODE))?,
         Encoding::Sopp => sopp(&mut c, first)?,
         Encoding::Smem => smem(&mut c, first)?,
-        Encoding::Vop2 => vop12c(&mut c, encoding, field(first, 25, 6))?,
-        Encoding::Vop1 => vop12c(&mut c, encoding, field(first, 9, 8))?,
-        Encoding::Vopc => vop12c(&mut c, encoding, field(first, 17, 8))?,
+        Encoding::Vop2 => vop12c(&mut c, encoding, field(first, vop2::OPCODE))?,
+        Encoding::Vop1 => vop12c(&mut c, encoding, field(first, vop1::OPCODE))?,
+        Encoding::Vopc => vop12c(&mut c, encoding, field(first, vopc::OPCODE))?,
         Encoding::Vop3 => vop3(&mut c, first)?,
         Encoding::Vop3p => vop3p(&mut c, first)?,
         Encoding::Vintrp => vintrp(&mut c, first)?,
@@ -316,17 +304,17 @@ fn scalar(c: &mut Cursor, encoding: Encoding, opcode: u16) -> Result<Instruction
     let w = c.word(0)?;
     let info = c.lookup(encoding, opcode)?;
     let operands = c.operands(info, |f| match f {
-        Field::Sdst => field(w, 16, 7),
-        Field::Ssrc0 => field(w, 0, 8),
-        Field::Ssrc1 => field(w, 8, 8),
-        _ => field(w, 0, 16),
+        Field::Sdst => field(w, sop::SDST),
+        Field::Ssrc0 => field(w, sop::SSRC0),
+        Field::Ssrc1 => field(w, sop::SSRC1),
+        _ => field(w, sop::SIMM16),
     })?;
     Ok(c.finish(encoding, info, operands, Modifiers::None))
 }
 
 fn sopp(c: &mut Cursor, w: u32) -> Result<Instruction, DecodeError> {
-    let info = c.lookup(Encoding::Sopp, field(w, 16, 7))?;
-    let imm = field(w, 0, 16);
+    let info = c.lookup(Encoding::Sopp, field(w, sopp::OPCODE))?;
+    let imm = field(w, sop::SIMM16);
     let mut operands = c.operands(info, |_| imm)?;
     // Opcodes llvm-mc prints bare when the immediate is zero (s_endpgm)
     // still carry it when it is not.
@@ -343,21 +331,19 @@ fn sopp(c: &mut Cursor, w: u32) -> Result<Instruction, DecodeError> {
 
 // --- Scalar memory ----------------------------------------------------------
 
-const SMEM_OFFSET_BITS: u32 = 21;
-
 fn smem(c: &mut Cursor, w0: u32) -> Result<Instruction, DecodeError> {
-    c.base = 2;
+    c.base = LONG_DWORDS;
     let w1 = c.word(1)?;
-    let info = c.lookup(Encoding::Smem, field(w0, 18, 8))?;
+    let info = c.lookup(Encoding::Smem, field(w0, smem::OPCODE))?;
     let operands = c.operands(info, |f| match f {
-        Field::Sbase => field(w0, 0, 6) * SGPR_PAIR,
-        Field::Soffset => field(w1, 25, 7),
-        _ => field(w0, 6, 7),
+        Field::Sbase => field(w0, smem::SBASE) * SGPR_PAIR,
+        Field::Soffset => field(w1, smem::SOFFSET),
+        _ => field(w0, smem::SDATA),
     })?;
     let modifiers = Modifiers::Smem {
-        glc: bit(w0, 16),
-        dlc: bit(w0, 14),
-        offset: sign_extend(bits(w1, 0, SMEM_OFFSET_BITS), SMEM_OFFSET_BITS),
+        glc: bit(w0, smem::GLC),
+        dlc: bit(w0, smem::DLC),
+        offset: sign_extend(bits(w1, smem::OFFSET), smem::OFFSET.width),
     };
     Ok(c.finish(Encoding::Smem, info, operands, modifiers))
 }
@@ -390,24 +376,30 @@ fn extension_flag(ext: Extension) -> Option<(Mods, &'static str)> {
 
 fn extension(src0: u16) -> Extension {
     match src0 {
-        operand::SDWA => Extension::Sdwa,
-        operand::DPP16 => Extension::Dpp16,
-        operand::DPP8 => Extension::Dpp8 { fi: false },
-        operand::DPP8_FI => Extension::Dpp8 { fi: true },
+        vop::SRC0_SDWA => Extension::Sdwa,
+        vop::SRC0_DPP16 => Extension::Dpp16,
+        vop::SRC0_DPP8 => Extension::Dpp8 { fi: false },
+        vop::SRC0_DPP8_FI => Extension::Dpp8 { fi: true },
         _ => Extension::None,
     }
 }
 
 /// SDWA bits an opcode without operands may have set (the destination
 /// selects, which it does not print).
-const BARE_SDWA_BITS: u32 = 0x1f << 8 | 1 << 22 | 1 << 30;
+const BARE_SDWA_BITS: u32 = sdwa_bits::DST_SEL.mask()
+    | sdwa_bits::DST_UNUSED.mask()
+    | sdwa_bits::SRC0_SPARE.mask()
+    | sdwa_bits::SRC1_SPARE.mask();
 /// DPP16 source modifier bits, which an opcode without operands cannot have.
-const DPP16_SOURCE_MOD_BITS: u32 = 0xf << 20;
+const DPP16_SOURCE_MOD_BITS: u32 = dpp16::SRC0_NEG.mask()
+    | dpp16::SRC0_ABS.mask()
+    | dpp16::SRC1_NEG.mask()
+    | dpp16::SRC1_ABS.mask();
 
 /// Whether an opcode without operands takes extension dword `e`: llvm-mc
 /// wants no source register and no bits for fields it lacks.
 fn bare_extension_fits(ext: Extension, e: u32) -> bool {
-    byte(e, 0, 8) == 0
+    bits(e, dpp16::SRC0) == 0
         && match ext {
             Extension::None | Extension::Dpp8 { .. } => true,
             Extension::Sdwa => e & !BARE_SDWA_BITS == 0,
@@ -418,7 +410,7 @@ fn bare_extension_fits(ext: Extension, e: u32) -> bool {
 fn vop12c(c: &mut Cursor, encoding: Encoding, opcode: u16) -> Result<Instruction, DecodeError> {
     let w = c.word(0)?;
     let info = c.lookup(encoding, opcode)?;
-    let src0 = field(w, 0, 9);
+    let src0 = field(w, vop::SRC0);
     // An opcode without src0 reads its src0 field as nothing at all, unless
     // it keeps its extensions.
     let has_src0 = info.slot(Field::Src0).is_some();
@@ -448,13 +440,13 @@ fn vop12c(c: &mut Cursor, encoding: Encoding, opcode: u16) -> Result<Instruction
         }
     }
     if ext != Extension::None {
-        c.base = 2;
+        c.base = LONG_DWORDS;
     }
     let mut operands = c.operands(info, |f| match f {
-        Field::Vdst => field(w, 17, 8),
-        Field::Vsrc1 => field(w, 9, 8),
+        Field::Vdst => field(w, vop::VDST),
+        Field::Vsrc1 => field(w, vop::VSRC1),
         // An extension's src0 is a VGPR named by the extension dword.
-        Field::Src0 if ext != Extension::None => operand::VGPR_FIRST + field(ext_word, 0, 8),
+        Field::Src0 if ext != Extension::None => operand::VGPR_FIRST + field(ext_word, dpp16::SRC0),
         _ => src0,
     })?;
     let modifiers = match ext {
@@ -462,23 +454,22 @@ fn vop12c(c: &mut Cursor, encoding: Encoding, opcode: u16) -> Result<Instruction
         Extension::Sdwa => sdwa(c, encoding, info, ext_word, &mut operands)?,
         Extension::Dpp16 => {
             dpp_input_mods(info, ext_word, &mut operands);
-            let ctrl = field(ext_word, 8, 9);
+            let ctrl = field(ext_word, dpp16::CTRL);
             if special::dpp_ctrl(ctrl).is_none() {
                 return Err(c.bad_modifier("dpp_ctrl", u32::from(ctrl)));
             }
             Modifiers::Dpp16(Dpp16 {
                 ctrl,
-                fi: bit(ext_word, 18),
-                bound_ctrl: bit(ext_word, 19),
-                bank_mask: byte(ext_word, 24, 4),
-                row_mask: byte(ext_word, 28, 4),
+                fi: bit(ext_word, dpp16::FI),
+                bound_ctrl: bit(ext_word, dpp16::BOUND_CTRL),
+                bank_mask: byte(ext_word, dpp16::BANK_MASK),
+                row_mask: byte(ext_word, dpp16::ROW_MASK),
             })
         }
         Extension::Dpp8 { fi } => {
-            const LANE_BITS: u32 = 3;
-            let mut lanes = [0u8; 8];
+            let mut lanes = [0u8; dpp8::LANES as usize];
             for (i, lane) in (0u32..).zip(lanes.iter_mut()) {
-                *lane = byte(ext_word, 8 + i * LANE_BITS, LANE_BITS);
+                *lane = byte(ext_word, dpp8::lane(i));
             }
             Modifiers::Dpp8(Dpp8 { lanes, fi })
         }
@@ -496,9 +487,19 @@ fn sdwa(
 ) -> Result<Modifiers, DecodeError> {
     let vopc = encoding == Encoding::Vopc;
     for op in operands.iter_mut() {
-        let (shift, scalar_bit) = match op.field {
-            Field::Src0 => (19, 23),
-            Field::Vsrc1 => (27, 31),
+        let [sext_bit, neg_bit, abs_bit, scalar_bit] = match op.field {
+            Field::Src0 => [
+                sdwa_bits::SRC0_SEXT,
+                sdwa_bits::SRC0_NEG,
+                sdwa_bits::SRC0_ABS,
+                sdwa_bits::SRC0_SCALAR,
+            ],
+            Field::Vsrc1 => [
+                sdwa_bits::SRC1_SEXT,
+                sdwa_bits::SRC1_NEG,
+                sdwa_bits::SRC1_ABS,
+                sdwa_bits::SRC1_SCALAR,
+            ],
             _ => continue,
         };
         if bit(e, scalar_bit) {
@@ -510,12 +511,12 @@ fn sdwa(
         }
         let [sext, neg, abs] = extension_flags(op.field).unwrap_or([Mods::NONE; 3]);
         op.input = InputMods {
-            sext: info.mods.contains(sext) && bit(e, shift),
-            neg: info.mods.contains(neg) && bit(e, shift + 1),
-            abs: info.mods.contains(abs) && bit(e, shift + 2),
+            sext: info.mods.contains(sext) && bit(e, sext_bit),
+            neg: info.mods.contains(neg) && bit(e, neg_bit),
+            abs: info.mods.contains(abs) && bit(e, abs_bit),
         };
     }
-    let sdst = (vopc && bit(e, 15)).then(|| byte(e, 8, 7));
+    let sdst = (vopc && bit(e, sdwa_bits::SDST_ENABLE)).then(|| byte(e, sdwa_bits::SDST));
     if let Some(code) = sdst {
         for op in operands.iter_mut().filter(|o| o.field == Field::Vcc) {
             let count = c.wave.mask_dwords();
@@ -523,16 +524,20 @@ fn sdwa(
         }
     }
     Ok(Modifiers::Sdwa(Sdwa {
-        dst_sel: if vopc { 0 } else { byte(e, 8, 3) },
-        dst_unused: if vopc { 0 } else { byte(e, 11, 2) },
-        clamp: info.mods.contains(Mods::CLAMP) && bit(e, 13),
+        dst_sel: if vopc { 0 } else { byte(e, sdwa_bits::DST_SEL) },
+        dst_unused: if vopc {
+            0
+        } else {
+            byte(e, sdwa_bits::DST_UNUSED)
+        },
+        clamp: info.mods.contains(Mods::CLAMP) && bit(e, sdwa_bits::CLAMP),
         omod: if vopc || !info.mods.contains(Mods::OMOD) {
             0
         } else {
-            byte(e, 14, 2)
+            byte(e, sdwa_bits::OMOD)
         },
-        src0_sel: byte(e, 16, 3),
-        src1_sel: byte(e, 24, 3),
+        src0_sel: byte(e, sdwa_bits::SRC0_SEL),
+        src1_sel: byte(e, sdwa_bits::SRC1_SEL),
         sdst,
     }))
 }
@@ -549,15 +554,15 @@ fn extension_flags(field: Field) -> Option<[Mods; 3]> {
 
 fn dpp_input_mods(info: &OpInfo, e: u32, operands: &mut [Operand]) {
     for op in operands.iter_mut() {
-        let (shift, sext) = match op.field {
-            Field::Src0 => (20, Mods::DPP_SEXT0),
-            Field::Vsrc1 => (22, Mods::DPP_SEXT1),
+        let (neg_bit, abs_bit, sext) = match op.field {
+            Field::Src0 => (dpp16::SRC0_NEG, dpp16::SRC0_ABS, Mods::DPP_SEXT0),
+            Field::Vsrc1 => (dpp16::SRC1_NEG, dpp16::SRC1_ABS, Mods::DPP_SEXT1),
             _ => continue,
         };
         let [_, neg, abs] = extension_flags(op.field).unwrap_or([Mods::NONE; 3]);
-        op.input.neg = info.mods.contains(neg) && bit(e, shift);
-        op.input.sext = info.mods.contains(sext) && bit(e, shift);
-        op.input.abs = info.mods.contains(abs) && bit(e, shift + 1);
+        op.input.neg = info.mods.contains(neg) && bit(e, neg_bit);
+        op.input.sext = info.mods.contains(sext) && bit(e, neg_bit);
+        op.input.abs = info.mods.contains(abs) && bit(e, abs_bit);
     }
 }
 
@@ -567,30 +572,26 @@ const SRC_FIELDS: [Field; 3] = [Field::Src0, Field::Src1, Field::Src2];
 const ABS_FLAGS: [Mods; 3] = [Mods::ABS0, Mods::ABS1, Mods::ABS2];
 const NEG_FLAGS: [Mods; 3] = [Mods::NEG0, Mods::NEG1, Mods::NEG2];
 const SEXT_FLAGS: [Mods; 3] = [Mods::SEXT0, Mods::SEXT1, Mods::SEXT2];
-/// VOP3 interpolation packs the attribute into src0.
-const INTERP_ATTR_BITS: u32 = 6;
-const INTERP_CHAN_SHIFT: u32 = 6;
-const INTERP_HIGH_BIT: u32 = 8;
 
 fn vop3_sources(w1: u32) -> [u16; 3] {
-    [field(w1, 0, 9), field(w1, 9, 9), field(w1, 18, 9)]
+    vop3_src::SRC.map(|f| field(w1, f))
 }
 
 fn vop3(c: &mut Cursor, w0: u32) -> Result<Instruction, DecodeError> {
-    c.base = 2;
+    c.base = LONG_DWORDS;
     let w1 = c.word(1)?;
-    let info = c.lookup(Encoding::Vop3, field(w0, 16, 10))?;
+    let info = c.lookup(Encoding::Vop3, field(w0, vop3::OPCODE))?;
     let srcs = vop3_sources(w1);
     let mut operands = Vec::with_capacity(info.slots.len());
     for slot in info.slots {
         let value = match slot.field {
             Field::Attr => Value::Attr {
-                attr: byte(u32::from(srcs[0]), 0, INTERP_ATTR_BITS),
-                chan: byte(u32::from(srcs[0]), INTERP_CHAN_SHIFT, 2),
+                attr: byte(u32::from(srcs[0]), vop3::INTERP_ATTR),
+                chan: byte(u32::from(srcs[0]), vop3::INTERP_CHAN),
             },
             Field::InterpParam => Value::InterpParam(srcs[1]),
-            Field::Vdst => c.slot_value(slot, field(w0, 0, 8))?,
-            Field::Sdst => c.slot_value(slot, field(w0, 8, 7))?,
+            Field::Vdst => c.slot_value(slot, field(w0, vop3::VDST))?,
+            Field::Sdst => c.slot_value(slot, field(w0, vop3::SDST))?,
             f => {
                 let i = src_index(f);
                 c.slot_value(slot, srcs[i])?
@@ -600,8 +601,8 @@ fn vop3(c: &mut Cursor, w0: u32) -> Result<Instruction, DecodeError> {
     }
     // VOP3b keeps a scalar destination where VOP3a has abs and op_sel.
     let vop3b = info.slot(Field::Sdst).is_some();
-    let abs = if vop3b { 0 } else { byte(w0, 8, 3) };
-    let neg = byte(w1, 29, 3);
+    let abs = if vop3b { 0 } else { byte(w0, vop3::ABS) };
+    let neg = byte(w1, vop3::NEG);
     for op in operands.iter_mut() {
         if let Some(i) = SRC_FIELDS.iter().position(|f| *f == op.field) {
             op.input.abs = info.mods.contains(ABS_FLAGS[i]) && abs & (1 << i) != 0;
@@ -610,14 +611,14 @@ fn vop3(c: &mut Cursor, w0: u32) -> Result<Instruction, DecodeError> {
         }
     }
     let has_attr = info.slot(Field::Attr).is_some();
-    let high = has_attr && bit(u32::from(srcs[0]), INTERP_HIGH_BIT);
+    let high = has_attr && bit(u32::from(srcs[0]), vop3::INTERP_HIGH);
     if high && !info.mods.contains(Mods::INTERP_HIGH) {
         return Err(c.bad_modifier("high", 1));
     }
     let modifiers = Modifiers::Vop3 {
-        clamp: bit(w0, 15),
-        omod: byte(w1, 27, 2),
-        op_sel: if vop3b { 0 } else { byte(w0, 11, 4) },
+        clamp: bit(w0, vop3::CLAMP),
+        omod: byte(w1, vop3::OMOD),
+        op_sel: if vop3b { 0 } else { byte(w0, vop3::OP_SEL) },
         abs,
         neg,
         high,
@@ -630,17 +631,18 @@ fn src_index(f: Field) -> usize {
 }
 
 fn vop3p(c: &mut Cursor, w0: u32) -> Result<Instruction, DecodeError> {
-    c.base = 2;
+    c.base = LONG_DWORDS;
     let w1 = c.word(1)?;
-    let info = c.lookup(Encoding::Vop3p, field(w0, 16, 7))?;
+    let info = c.lookup(Encoding::Vop3p, field(w0, vop3p::OPCODE))?;
     let srcs = vop3_sources(w1);
     let mut operands = c.operands(info, |f| match f {
-        Field::Vdst => field(w0, 0, 8),
+        Field::Vdst => field(w0, vop3p::VDST),
         f => srcs[src_index(f)],
     })?;
-    let neg_lo = byte(w1, 29, 3);
-    let neg_hi = byte(w0, 8, 3);
-    let op_sel_hi = byte(w1, 27, 2) | byte(w0, 14, 1) << 2;
+    let neg_lo = byte(w1, vop3p::NEG_LO);
+    let neg_hi = byte(w0, vop3p::NEG_HI);
+    let op_sel_hi =
+        byte(w1, vop3p::OP_SEL_HI) | byte(w0, vop3p::OP_SEL_HI2) << vop3p::OP_SEL_HI.width;
     // Mixed-precision FMAs (op_sel_hi defaulting to zero) show neg_lo and
     // neg_hi as each source's negate and absolute value.
     if !info.mods.contains(Mods::OPSELHI_ONE) {
@@ -652,8 +654,8 @@ fn vop3p(c: &mut Cursor, w0: u32) -> Result<Instruction, DecodeError> {
         }
     }
     let modifiers = Modifiers::Vop3p {
-        clamp: bit(w0, 15),
-        op_sel: byte(w0, 11, 3),
+        clamp: bit(w0, vop3p::CLAMP),
+        op_sel: byte(w0, vop3p::OP_SEL),
         op_sel_hi,
         neg_lo,
         neg_hi,
@@ -664,38 +666,36 @@ fn vop3p(c: &mut Cursor, w0: u32) -> Result<Instruction, DecodeError> {
 // --- Interpolation and export -------------------------------------------------
 
 fn vintrp(c: &mut Cursor, w: u32) -> Result<Instruction, DecodeError> {
-    let info = c.lookup(Encoding::Vintrp, field(w, 16, 2))?;
+    let info = c.lookup(Encoding::Vintrp, field(w, vintrp::OPCODE))?;
     let mut operands = Vec::with_capacity(info.slots.len());
     for slot in info.slots {
         let value = match slot.field {
             Field::Attr => Value::Attr {
-                attr: byte(w, 10, 6),
-                chan: byte(w, 8, 2),
+                attr: byte(w, vintrp::ATTR),
+                chan: byte(w, vintrp::CHAN),
             },
-            Field::InterpParam => Value::InterpParam(field(w, 0, 8)),
-            Field::Vdst => c.slot_value(slot, field(w, 18, 8))?,
-            _ => c.slot_value(slot, field(w, 0, 8))?,
+            Field::InterpParam => Value::InterpParam(field(w, vintrp::VSRC)),
+            Field::Vdst => c.slot_value(slot, field(w, vintrp::VDST))?,
+            _ => c.slot_value(slot, field(w, vintrp::VSRC))?,
         };
         operands.push(plain(slot, value));
     }
     Ok(c.finish(Encoding::Vintrp, info, operands, Modifiers::None))
 }
 
-const EXPORT_SOURCES: u32 = 4;
-
 fn export(c: &mut Cursor, w0: u32) -> Result<Instruction, DecodeError> {
-    c.base = 2;
+    c.base = LONG_DWORDS;
     let w1 = c.word(1)?;
-    let enable = byte(w0, 0, 4);
-    let compr = bit(w0, 10);
-    let mut operands = Vec::with_capacity(EXPORT_SOURCES as usize);
-    for i in 0..EXPORT_SOURCES {
+    let enable = byte(w0, exp::ENABLE);
+    let compr = bit(w0, exp::COMPR);
+    let mut operands = Vec::with_capacity(exp::SOURCES as usize);
+    for i in 0..exp::SOURCES {
         // Compressed exports pack two halves per register: sources 0 and 1
         // read vsrc0, 2 and 3 read vsrc1.
-        let reg = if compr { i / 2 } else { i };
-        let value = if bit(u32::from(enable), i) {
+        let reg = if compr { i / HALVES_PER_DWORD } else { i };
+        let value = if bit(u32::from(enable), Bits::bit(i)) {
             Value::Vgpr {
-                first: byte(w1, reg * 8, 8),
+                first: byte(w1, exp::vsrc(reg)),
                 count: 1,
             }
         } else {
@@ -709,11 +709,11 @@ fn export(c: &mut Cursor, w0: u32) -> Result<Instruction, DecodeError> {
         });
     }
     let modifiers = Modifiers::Export(Export {
-        target: byte(w0, 4, 6),
+        target: byte(w0, exp::TARGET),
         enable,
         compr,
-        done: bit(w0, 11),
-        vm: bit(w0, 12),
+        done: bit(w0, exp::DONE),
+        vm: bit(w0, exp::VM),
     });
     Ok(c.finish(Encoding::Exp, &EXP_INFO, operands, modifiers))
 }
@@ -721,23 +721,30 @@ fn export(c: &mut Cursor, w0: u32) -> Result<Instruction, DecodeError> {
 // --- Memory -------------------------------------------------------------------
 
 fn ds(c: &mut Cursor, w0: u32) -> Result<Instruction, DecodeError> {
-    c.base = 2;
+    c.base = LONG_DWORDS;
     let w1 = c.word(1)?;
-    let info = c.lookup(Encoding::Ds, field(w0, 18, 8))?;
+    let info = c.lookup(Encoding::Ds, field(w0, ds::OPCODE))?;
     let operands = c.operands(info, |f| match f {
-        Field::Vdst => field(w1, 24, 8),
-        Field::Data1 => field(w1, 16, 8),
-        Field::Data0 => field(w1, 8, 8),
-        _ => field(w1, 0, 8),
+        Field::Vdst => field(w1, ds::VDST),
+        Field::Data1 => field(w1, ds::DATA1),
+        Field::Data0 => field(w1, ds::DATA0),
+        _ => field(w1, ds::ADDR),
     })?;
-    let (offset0, offset1, gds) = (byte(w0, 0, 8), byte(w0, 8, 8), bit(w0, 17));
+    let (offset0, offset1, gds) = (
+        byte(w0, ds::OFFSET0),
+        byte(w0, ds::OFFSET1),
+        bit(w0, ds::GDS),
+    );
     if gds && info.mods.contains(Mods::DS_NO_GDS)
         || !gds && info.mods.contains(Mods::DS_GDS_REQUIRED)
     {
         return Err(c.bad_modifier("gds", u32::from(gds)));
     }
     if (offset0 | offset1) != 0 && info.mods.contains(Mods::DS_NO_OFFSET) {
-        return Err(c.bad_modifier("offset", u32::from(offset0) | u32::from(offset1) << 8));
+        return Err(c.bad_modifier(
+            "offset",
+            u32::from(offset0) | u32::from(offset1) << ds::OFFSET0.width,
+        ));
     }
     let modifiers = Modifiers::Ds {
         offset0,
@@ -747,34 +754,31 @@ fn ds(c: &mut Cursor, w0: u32) -> Result<Instruction, DecodeError> {
     Ok(c.finish(Encoding::Ds, info, operands, modifiers))
 }
 
-const MTBUF_OP_HIGH_SHIFT: u32 = 21;
-const MTBUF_OP_LOW_BITS: u32 = 3;
-
 fn buffer(c: &mut Cursor, encoding: Encoding, w0: u32) -> Result<Instruction, DecodeError> {
-    c.base = 2;
+    c.base = LONG_DWORDS;
     let w1 = c.word(1)?;
     let (opcode, format) = if encoding == Encoding::Mtbuf {
-        let op = field(w0, 16, MTBUF_OP_LOW_BITS)
-            | field(w1, MTBUF_OP_HIGH_SHIFT, 1) << MTBUF_OP_LOW_BITS;
-        (op, Some(byte(w0, 19, 7)))
+        let op =
+            field(w0, mtbuf::OPCODE_LOW) | field(w1, mtbuf::OPCODE_HIGH) << mtbuf::OPCODE_LOW.width;
+        (op, Some(byte(w0, mtbuf::FORMAT)))
     } else {
-        (field(w0, 18, 8), None)
+        (field(w0, mubuf::OPCODE), None)
     };
     let info = c.lookup(encoding, opcode)?;
-    let lds = info.mods.contains(Mods::LDS) && bit(w0, 16);
-    let tfe = info.mods.contains(Mods::TFE) && bit(w1, 23);
+    let lds = info.mods.contains(Mods::LDS) && bit(w0, mubuf::LDS);
+    let tfe = info.mods.contains(Mods::TFE) && bit(w1, buffer::TFE);
     // A load to LDS returns no status dword.
     if lds && tfe {
         return Err(c.bad_modifier("tfe", 1));
     }
     let m = Buffer {
-        offset: field(w0, 0, 12),
-        offen: bit(w0, 12),
-        idxen: bit(w0, 13),
-        glc: bit(w0, 14),
-        dlc: bit(w0, 15),
+        offset: field(w0, buffer::OFFSET),
+        offen: bit(w0, buffer::OFFEN),
+        idxen: bit(w0, buffer::IDXEN),
+        glc: bit(w0, buffer::GLC),
+        dlc: bit(w0, buffer::DLC),
         lds,
-        slc: bit(w1, 22),
+        slc: bit(w1, buffer::SLC),
         tfe,
         format,
     };
@@ -790,40 +794,42 @@ fn buffer(c: &mut Cursor, encoding: Encoding, w0: u32) -> Result<Instruction, De
                 if count == 0 {
                     Value::Off
                 } else {
-                    c.vgprs(slot.field, byte(w1, 0, 8), count)?
+                    c.vgprs(slot.field, byte(w1, buffer::VADDR), count)?
                 }
             }
-            Field::Vdata => c.vgprs(slot.field, byte(w1, 8, 8), slot.dwords + u8::from(m.tfe))?,
-            Field::Srsrc => c.slot_value(slot, field(w1, 16, 5) * SGPR_QUAD)?,
-            _ => c.slot_value(slot, field(w1, 24, 8))?,
+            Field::Vdata => c.vgprs(
+                slot.field,
+                byte(w1, buffer::VDATA),
+                slot.dwords + u8::from(m.tfe),
+            )?,
+            Field::Srsrc => c.slot_value(slot, field(w1, buffer::SRSRC) * SGPR_QUAD)?,
+            _ => c.slot_value(slot, field(w1, buffer::SOFFSET))?,
         };
         operands.push(plain(slot, value));
     }
     Ok(c.finish(encoding, info, operands, Modifiers::Buffer(m)))
 }
 
-const MIMG_OP_HIGH_SHIFT: u32 = 7;
-const NSA_ADDRESSES_PER_DWORD: usize = 4;
 const VGPR_COUNT: usize = 256;
 
 fn mimg(c: &mut Cursor, w0: u32) -> Result<Instruction, DecodeError> {
-    let nsa_dwords = byte(w0, 1, 2);
-    c.base = 2 + usize::from(nsa_dwords);
+    let nsa_dwords = byte(w0, mimg::NSA);
+    c.base = LONG_DWORDS + usize::from(nsa_dwords);
     let w1 = c.word(1)?;
-    let opcode = field(w0, 18, 7) | field(w0, 0, 1) << MIMG_OP_HIGH_SHIFT;
+    let opcode = field(w0, mimg::OPCODE) | field(w0, mimg::OPCODE_HIGH) << mimg::OPCODE.width;
     let info = c.lookup(Encoding::Mimg, opcode)?;
     let m = Image {
-        dmask: byte(w0, 8, 4),
-        dim: byte(w0, 3, 3),
-        unorm: bit(w0, 12),
-        glc: bit(w0, 13),
-        slc: bit(w0, 25),
-        dlc: bit(w0, 7),
-        r128: bit(w0, 15),
-        tfe: bit(w0, 16),
-        lwe: bit(w0, 17),
-        a16: bit(w1, 30),
-        d16: bit(w1, 31),
+        dmask: byte(w0, mimg::DMASK),
+        dim: byte(w0, mimg::DIM),
+        unorm: bit(w0, mimg::UNORM),
+        glc: bit(w0, mimg::GLC),
+        slc: bit(w0, mimg::SLC),
+        dlc: bit(w0, mimg::DLC),
+        r128: bit(w0, mimg::R128),
+        tfe: bit(w0, mimg::TFE),
+        lwe: bit(w0, mimg::LWE),
+        a16: bit(w1, mimg::A16),
+        d16: bit(w1, mimg::D16),
         nsa_dwords,
     };
     let shape = table::image_shape(opcode).ok_or_else(|| {
@@ -842,16 +848,22 @@ fn mimg(c: &mut Cursor, w0: u32) -> Result<Instruction, DecodeError> {
             return Err(c.bad_modifier(name, u32::from(*on)));
         }
     }
-    let (data, addresses) = image_sizes(c, info, shape, &m, [byte(w1, 8, 8), byte(w1, 0, 8)])?;
+    let (data, addresses) = image_sizes(
+        c,
+        info,
+        shape,
+        &m,
+        [byte(w1, mimg::VDATA), byte(w1, mimg::VADDR)],
+    )?;
     let mut operands = Vec::with_capacity(info.slots.len());
     for slot in info.slots {
         let value = match slot.field {
-            Field::Vdata => c.vgprs(slot.field, byte(w1, 8, 8), data)?,
-            Field::Vaddr => image_address(c, &m, byte(w1, 0, 8), addresses)?,
+            Field::Vdata => c.vgprs(slot.field, byte(w1, mimg::VDATA), data)?,
+            Field::Vaddr => image_address(c, &m, byte(w1, mimg::VADDR), addresses)?,
             _ => {
                 let code = match slot.field {
-                    Field::Srsrc => field(w1, 16, 5),
-                    _ => field(w1, 21, 5),
+                    Field::Srsrc => field(w1, mimg::SRSRC),
+                    _ => field(w1, mimg::SSAMP),
                 };
                 c.slot_value(slot, code * SGPR_QUAD)?
             }
@@ -871,7 +883,7 @@ fn image_data_dwords(info: &OpInfo, m: &Image) -> u8 {
         (m.dmask.count_ones() as u8).max(1)
     };
     let dwords = if m.d16 {
-        components.div_ceil(2)
+        components.div_ceil(HALVES_PER_DWORD as u8)
     } else {
         components
     };
@@ -935,14 +947,12 @@ fn image_address(c: &mut Cursor, m: &Image, first: u8, count: u8) -> Result<Valu
     regs.push(first);
     for i in 1..usize::from(count) {
         let k = i - 1;
-        let word = c.word(2 + k / NSA_ADDRESSES_PER_DWORD)?;
-        regs.push(byte(word, (k % NSA_ADDRESSES_PER_DWORD) as u32 * 8, 8));
+        let word = c.word(LONG_DWORDS + k / mimg::NSA_ADDRESSES_PER_DWORD)?;
+        regs.push(byte(word, mimg::nsa_address(k)));
     }
     Ok(Value::VgprList(regs))
 }
 
-const FLAT_OFFSET_BITS: u32 = 12;
-const FLAT_LDS_BIT: u32 = 13;
 /// The scratch saddr code for "no address at all".
 const SCRATCH_NO_ADDRESS: u16 = 0x7f;
 const FLAT_ADDRESS_DWORDS: u8 = 2;
@@ -950,26 +960,26 @@ const SCRATCH_SADDR_DWORDS: u8 = 1;
 const GLOBAL_SADDR_DWORDS: u8 = 2;
 
 fn flat(c: &mut Cursor, encoding: Encoding, w0: u32) -> Result<Instruction, DecodeError> {
-    c.base = 2;
+    c.base = LONG_DWORDS;
     let w1 = c.word(1)?;
-    let info = c.lookup(encoding, field(w0, 18, 7))?;
-    let raw_offset = bits(w0, 0, FLAT_OFFSET_BITS);
+    let info = c.lookup(encoding, field(w0, flat::OPCODE))?;
+    let raw_offset = bits(w0, flat::OFFSET);
     let m = Flat {
         offset: if encoding == Encoding::Flat {
             raw_offset as i16
         } else {
-            sign_extend(raw_offset, FLAT_OFFSET_BITS) as i16
+            sign_extend(raw_offset, flat::OFFSET.width) as i16
         },
-        glc: bit(w0, 16),
-        slc: bit(w0, 17),
-        dlc: bit(w0, 12),
-        lds: bit(w0, FLAT_LDS_BIT),
+        glc: bit(w0, flat::GLC),
+        slc: bit(w0, flat::SLC),
+        dlc: bit(w0, flat::DLC),
+        lds: bit(w0, flat::LDS),
     };
     // Only some GLOBAL and SCRATCH loads can write LDS.
     if m.lds && !info.mods.contains(Mods::LDS) {
         return Err(c.bad_modifier("lds", 1));
     }
-    let saddr = field(w1, 16, 7);
+    let saddr = field(w1, flat::SADDR);
     // Scratch with saddr 0x7f has neither a VGPR nor an SGPR address.
     let no_address = encoding == Encoding::Scratch && saddr == SCRATCH_NO_ADDRESS;
     let saddr_used = encoding != Encoding::Flat && saddr != SGPR_NULL && !no_address;
@@ -983,10 +993,10 @@ fn flat(c: &mut Cursor, encoding: Encoding, w0: u32) -> Result<Instruction, Deco
             continue;
         }
         let value = match slot.field {
-            Field::Vdst => c.slot_value(slot, field(w1, 24, 8))?,
-            Field::Data => c.slot_value(slot, field(w1, 8, 8))?,
+            Field::Vdst => c.slot_value(slot, field(w1, flat::VDST))?,
+            Field::Data => c.slot_value(slot, field(w1, flat::DATA))?,
             Field::Addr => {
-                let first = byte(w1, 0, 8);
+                let first = byte(w1, flat::ADDR);
                 match encoding {
                     Encoding::Flat => c.vgprs(slot.field, first, FLAT_ADDRESS_DWORDS)?,
                     Encoding::Scratch if saddr_used || no_address => Value::Off,

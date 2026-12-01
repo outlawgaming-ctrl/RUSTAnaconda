@@ -25,6 +25,7 @@ mod decode;
 mod display;
 mod error;
 mod instruction;
+pub mod layout;
 mod operand;
 mod special;
 pub mod table;

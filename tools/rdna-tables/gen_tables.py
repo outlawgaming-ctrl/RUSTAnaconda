@@ -63,7 +63,7 @@ LITERAL_PROBE = 0x12345678
 # These were worked out by hand from llvm-mc -show-encoding output (assembling
 # one instruction of each encoding) and are checked by the probes below:
 # a wrong prefix or opcode position finds no opcodes. The same values are
-# named in crates/rdna/src/decode.rs, where the llvm-mc cross-check tests
+# named in crates/rdna/src/layout.rs, where the llvm-mc cross-check tests
 # check them again.
 SCALAR_PREFIX, SCALAR_PREFIX_SHIFT = 0b10, 30
 SOPK_PREFIX, SOPK_PREFIX_SHIFT = 0b1011, 28

@@ -103,7 +103,7 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
     (encoding prefixes, opcode and register field positions, modifier bit
     positions, and the whole EXP encoding) were read off llvm-mc
     `-show-encoding` output for instructions assembled one at a time. They
-    are written in `gen_tables.py` and `crates/rdna/src/decode.rs`, and the
+    are written in `gen_tables.py` and `crates/rdna/src/layout.rs`, and the
     `crates/rdna` llvm-mc cross-check tests check them: those tests run
     llvm-mc on random words of every encoding, on every value of the fields
     with their own syntax, and on assembly written for this project.
