@@ -46,6 +46,7 @@ your machine. See [DATA-RULES.md](DATA-RULES.md).
 | `crates/host` | `anaconda-host`: the host program. Owns the run's switches, stub log and recorder; for now runs the stand-in title (`--synthetic`) |
 | `games/<sha256>/` | Per-game `hooks.toml` and regression `test.toml` files. The only per-game files in git |
 | `tools/pr-check` | Pull request check against DATA-RULES.md, run by the `pr-check` workflow |
+| `tools/claude-kit` | Claude Code tool kit: cloud Setup script, install and check of the plugins, MCP servers and hooks, headless workers; [RULES.md](tools/claude-kit/RULES.md) says how sessions use it |
 | `docs/design.md` | The design and the build order |
 
 ## Build

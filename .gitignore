@@ -85,3 +85,6 @@ Thumbs.db
 .idea/
 .vscode/
 __pycache__/
+
+# --- Claude Code kit (tools/claude-kit): local code map, rebuilt per session ---
+/graphify-out/
