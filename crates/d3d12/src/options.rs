@@ -82,7 +82,7 @@ impl Options {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anaconda_switch::{Default as SwitchDefault, REGISTRY};
+    use anaconda_switch::{Default as SwitchDefault, Kind, REGISTRY};
 
     fn words(name: &str) -> &'static [&'static str] {
         let switch = REGISTRY
@@ -142,5 +142,22 @@ mod tests {
                 debug: true,
             })
         );
+    }
+
+    #[test]
+    fn the_cpu_presenter_is_an_old_path_with_a_deletion_step() {
+        // It changes what is drawn (another blit) and turns on a counted
+        // hatch, so the start banner must flag it and name its step.
+        let s = switches(&[(PRESENTER_SWITCH, "cpu")]);
+        let banner = s.banner();
+        assert!(
+            banner.contains("ANACONDA_PRESENTER=cpu  old path for comparing, deleted in step 3"),
+            "{banner}"
+        );
+        let switch = REGISTRY.iter().find(|s| s.name == PRESENTER_SWITCH);
+        assert!(matches!(
+            switch.map(|s| s.kind),
+            Some(Kind::Compare { delete_in_step: 3 })
+        ));
     }
 }

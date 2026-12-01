@@ -125,7 +125,7 @@ pub const REGISTRY: &[Switch] = &[
     },
     Switch {
         name: "ANACONDA_PRESENTER",
-        kind: Kind::Debug,
+        kind: Kind::Compare { delete_in_step: 3 },
         default: Default::Choice(&["d3d12", "cpu"]),
         doc: "How frames reach the window: the D3D12 presenter, or the CPU copy (counted as a PresentFallback hatch) to compare against it.",
     },
