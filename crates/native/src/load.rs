@@ -198,7 +198,7 @@ pub fn load(
     let arena_at = whole_pages(image_len);
     let arena = ArenaSize {
         trampolines: thunk::arena_size(plan.stub_count()),
-        island: patch::island_size(patching.plan),
+        island: patching.plan.island_size(),
     };
     let arena_len = arena.trampolines + arena.island;
     let mut space = Space::reserve(exe.image_base, arena_at + arena_len, placement)

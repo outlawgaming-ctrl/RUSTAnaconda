@@ -63,6 +63,8 @@ pub const FORMAT: u32 = 1;
 pub const FILE_NAME: &str = "patch-plan.json";
 /// Island routines start on this boundary.
 pub const ISLAND_ALIGN: usize = 16;
+/// The x86-64 base page: the island takes whole pages of the arena.
+pub const PAGE_SIZE: usize = 0x1000;
 /// Bytes of a TEB slot.
 const SLOT_SIZE: u32 = 8;
 /// `int3`: the first byte of a trap patch.
@@ -600,6 +602,12 @@ impl PatchPlan {
         (offsets, at)
     }
 
+    /// Bytes the island takes in the arena: its routines, rounded up to
+    /// whole pages ([`PAGE_SIZE`]).
+    pub fn island_size(&self) -> usize {
+        self.island_layout().1.next_multiple_of(PAGE_SIZE)
+    }
+
     /// Patches by kind.
     pub fn counts(&self) -> Counts {
         let mut c = Counts::default();
@@ -903,6 +911,8 @@ mod tests {
         // 11 + 5 = 16; 12 + 5 = 17, rounded to 32.
         assert_eq!(plan.island_layout(), (vec![None, Some(0), Some(16)], 48));
         assert_eq!(plan.counts().island_bytes, 48);
+        assert_eq!(plan.island_size(), PAGE_SIZE);
+        assert_eq!(plan_with(vec![tls_patch()]).island_size(), 0);
         assert_eq!(plan.tls_sites(), [0x1000]);
     }
 }

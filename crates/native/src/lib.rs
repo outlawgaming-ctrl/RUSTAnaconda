@@ -45,5 +45,5 @@ pub use space::Placement;
 pub use table::{Failure, HostTable};
 
 /// The x86-64 base page size: the unit of page protection on Windows and
-/// Linux.
-pub const PAGE_SIZE: usize = 0x1000;
+/// Linux, and of the patch island the plan sizes.
+pub use anaconda_scan::plan::PAGE_SIZE;

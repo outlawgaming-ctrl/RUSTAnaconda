@@ -3,13 +3,10 @@
 //! describes the player's own executable; keep it in the local work
 //! folder, never in git.
 
-use super::{PatchKind, PatchPlan, Reason, TlsSlot, BITNESS, DECODER_OPTIONS};
+use super::{PatchKind, PatchPlan, Reason, TlsSlot, BITNESS, DECODER_OPTIONS, PAGE_SIZE};
 use iced_x86::Decoder;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-
-/// The x86-64 base page: the island is whole pages of the arena.
-const PAGE_SIZE: usize = 0x1000;
 
 /// The plan's text. With `slot`, the TLS sites' new displacement is shown.
 pub fn render(plan: &PatchPlan, slot: Option<TlsSlot>) -> String {
@@ -47,7 +44,7 @@ pub fn render(plan: &PatchPlan, slot: Option<TlsSlot>) -> String {
         out,
         "island: {:#x} bytes ({} page(s)), {} bytes of moved instructions",
         c.island_bytes,
-        c.island_bytes.div_ceil(PAGE_SIZE),
+        plan.island_size() / PAGE_SIZE,
         c.relocated_bytes
     );
     let _ = writeln!(

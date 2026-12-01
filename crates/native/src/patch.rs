@@ -19,8 +19,6 @@ use anaconda_scan::isa::HostIsa;
 use anaconda_scan::plan::{exe_sha256, hex, Counts, PatchKind, PatchPlan, TlsSlot, INT3};
 use std::fmt;
 
-use crate::PAGE_SIZE;
-
 /// What [`crate::load`] needs to patch the image.
 #[derive(Clone, Copy, Debug)]
 pub struct Patching<'p> {
@@ -122,11 +120,6 @@ pub fn check(exe: &Executable, patching: &Patching) -> Result<(), PatchError> {
     Ok(())
 }
 
-/// Bytes the island takes in the arena: whole pages.
-pub fn island_size(plan: &PatchPlan) -> usize {
-    plan.island_layout().1.next_multiple_of(PAGE_SIZE)
-}
-
 /// Applies `patching` (already [`check`]ed) to `image`, mapped at
 /// `image_base`, laying its routines out in `island` at `island_base`.
 /// Works out every write first, so a mismatched `expect` or a routine out
@@ -213,6 +206,7 @@ fn span(image: &[u8], rva: u32, len: usize) -> Result<&[u8], PatchError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PAGE_SIZE;
     use anaconda_scan::plan::{Patch, TlsSlotRule, FORMAT};
 
     const BASE: u64 = 0x1_4000_0000;
@@ -399,11 +393,5 @@ mod tests {
         });
         let e = check(&exe, &patching(&p, slot, &host)).unwrap_err();
         assert!(e.to_string().contains("cannot be applied"), "{e}");
-    }
-
-    #[test]
-    fn island_size_is_whole_pages() {
-        assert_eq!(island_size(&plan(Vec::new())), 0);
-        assert_eq!(island_size(&plan(patches())), PAGE_SIZE);
     }
 }
