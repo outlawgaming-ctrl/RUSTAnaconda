@@ -1,0 +1,8 @@
+[package]
+name = "anaconda-switch"
+description = "The switch census: every ANACONDA_* environment switch, its kind, default and the build step that deletes it. Reads and checks the environment once. No window, sound or GPU."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true

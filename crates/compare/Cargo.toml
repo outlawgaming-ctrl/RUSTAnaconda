@@ -1,0 +1,11 @@
+[package]
+name = "anaconda-compare"
+description = "Frame capture and comparison: which frames to save, per-pixel difference with a tolerance, frame N of two builds side by side, blink image. No window or GPU."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+png = "0.17"

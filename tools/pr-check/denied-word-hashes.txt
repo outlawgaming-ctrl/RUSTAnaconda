@@ -1,0 +1,11 @@
+# Words no pull request may contain (DATA-RULES.md "Public wording").
+#
+# Only SHA-256 digests go here, never the words: this file is public.
+# One lowercase hex digest per line; `#` starts a comment. The checker
+# lowercases each word of a pull request (runs of a-z and 0-9) and fails on
+# a digest match. Make a digest locally, then paste only the digest:
+#
+#   printf '%s' 'word' | tr '[:upper:]' '[:lower:]' | sha256sum
+#
+# A word made of several parts (split by spaces or punctuation) is checked
+# part by part, so add a digest for each part that is specific enough.

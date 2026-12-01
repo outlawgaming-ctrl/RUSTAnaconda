@@ -1,0 +1,87 @@
+# ---------------------------------------------------------------------------
+# RUSTAnaconda ignore rules. See DATA-RULES.md.
+# Game data, generated code, extracted assets, captures, shader dumps and
+# built games NEVER go in git.
+# ---------------------------------------------------------------------------
+
+# Rust build output
+/target/
+**/target/
+
+# --- Per-game folder: only README.md, <hash>/hooks.toml and test.toml -------
+/games/**
+!/games/
+!/games/README.md
+!/games/*/
+!/games/*/hooks.toml
+!/games/*/tests/
+!/games/*/tests/*/
+!/games/*/tests/*/test.toml
+
+# --- Player's game files, wherever they are put -------------------------
+/game-data/
+/gamedata/
+/input/
+*.xvc
+*.msixvc
+*.xvd
+*.xsp
+*.iso
+*.pak
+*.data
+*.img
+*.zip
+*.7z
+*.rar
+
+# --- Generated code and its workspace --------------------------------------
+/generated/
+/gen/
+/out/
+**/generated/
+*.gen.rs
+
+# --- Extracted assets and shader dumps --------------------------------------
+/extracted/
+/assets/
+/dumps/
+/shader-dumps/
+*.dds
+*.bk2
+*.bik
+*.wav
+*.ogg
+*.opus
+*.wem
+*.bnk
+*.dxil
+*.dxbc
+*.cso
+*.spv
+
+# --- Built games, run output, captures and baselines ----------------------
+/build-game/
+/dist/
+/captures/
+/runs/
+/recordings/
+/saves/
+/baselines/
+*.rdc
+*.wpix
+*.png
+!/docs/**/*.png
+**/expected/
+*.log
+*.trace
+
+# --- Local tooling -------------------------------------------------------
+/.local/
+.env
+.env.*
+*.local.toml
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+__pycache__/

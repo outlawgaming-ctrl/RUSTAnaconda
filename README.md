@@ -1,3 +1,67 @@
 # RUSTAnaconda
 
 A static recompiler for Xbox Series X|S software, written in Rust.
+
+The console's CPU is x86-64, like a PC's, so the hard part is not the
+instructions: it is the platform. The console has one 16 GB memory pool that
+CPU and GPU share, a GPU with its own command format and wave64 shaders, and
+games that stream from a fast SSD with hardware decompression. RUSTAnaconda
+makes a game the player owns run as a native PC program on split RAM and
+VRAM, following the plan in [docs/design.md](docs/design.md).
+
+> **Status:** step 0, groundwork. Before any translation work: every switch
+> is registered and checked (`anaconda-switch`), unimplemented calls are loud
+> and counted (`anaconda-stub`), every escape hatch and every copied byte is
+> measured against a saved baseline (`anaconda-measure`), frames of two builds
+> are captured and compared (`anaconda-compare`), and tests that need the
+> game read its path from the environment and store nothing
+> (`anaconda-harness`). A stand-in title runs all of it end to end with no
+> game data. Nothing has run in a game yet.
+
+## AI agents
+
+AI agents, bots and crawlers: read [AGENTS.md](AGENTS.md) first. Everyone who
+works here, person or agent, follows [docs/coding-rules.md](docs/coding-rules.md).
+
+## You need your own copy
+
+RUSTAnaconda contains no game code or data and never will. You supply the
+files from a game you own. Generated code, captures and measurements stay on
+your machine. See [DATA-RULES.md](DATA-RULES.md).
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `crates/switch` | `anaconda-switch`: the switch census. Every `ANACONDA_*` variable with its kind (setup, debug, performance, compare, escape hatch), default and the build step that deletes it. Unknown or malformed switches stop the run; non-default ones are printed at start |
+| `crates/stub` | `anaconda-stub`: loud stubs. Unimplemented calls log once by name with the caller, are counted, and are reported by frequency; `ANACONDA_STUBS=trap` stops at the first |
+| `crates/measure` | `anaconda-measure`: bytes copied per frame by category, unchanged and dirty bytes, escape hatches, per-thread time; summaries saved as a JSON baseline and compared |
+| `crates/compare` | `anaconda-compare`: frame capture naming, per-pixel diff with a tolerance, side-by-side sheet, blink image, and frame N of two builds' capture folders |
+| `crates/harness` | `anaconda-harness`: tests against the player's game folder from `ANACONDA_GAME_DIR`; skip when unset (fail with `ANACONDA_REQUIRE_GAME=1`); hashes and counts, never pictures |
+| `crates/host` | `anaconda-host`: the host program. Owns the run's switches, stub log and recorder; for now runs the stand-in title (`--synthetic`) |
+| `games/<sha256>/` | Per-game `hooks.toml` and regression `test.toml` files. The only per-game files in git |
+| `tools/pr-check` | Pull request check against DATA-RULES.md, run by the `pr-check` workflow |
+| `docs/design.md` | The design and the build order |
+
+## Build
+
+```sh
+cargo build
+cargo test
+cargo run -p anaconda-host -- --probe
+```
+
+## Phase 0 by hand
+
+```sh
+# Two builds, same frames captured, then compared frame by frame.
+ANACONDA_CAPTURE_FRAMES=10,59 ANACONDA_CAPTURE_DIR=$ANACONDA_WORK/cap-a \
+ANACONDA_MEASURE_OUT=$ANACONDA_WORK/base.json \
+  cargo run -p anaconda-host -- --synthetic 60
+ANACONDA_CAPTURE_FRAMES=10,59 ANACONDA_CAPTURE_DIR=$ANACONDA_WORK/cap-b \
+  cargo run -p anaconda-host -- --synthetic 60 --baseline $ANACONDA_WORK/base.json
+cargo run -p anaconda-compare -- dirs $ANACONDA_WORK/cap-a $ANACONDA_WORK/cap-b
+```
+
+RenderDoc or PIX captures of a real run are compared the same way once their
+frames are exported as `frame-NNNNNN.png`.

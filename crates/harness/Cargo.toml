@@ -1,0 +1,12 @@
+[package]
+name = "anaconda-harness"
+description = "Test harness that stores no game data: game paths come from switches, tests skip when unset, and checks are hashes and counts, never pictures. No window, sound or GPU."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+anaconda-switch = { path = "../switch" }
+sha2 = "0.10"

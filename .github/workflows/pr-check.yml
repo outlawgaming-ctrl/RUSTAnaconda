@@ -1,0 +1,29 @@
+name: pr-check
+# Checks each pull request against DATA-RULES.md: no game data paths, no file
+# over 1 MB, the "what was checked" body sections, and no denied words.
+#
+# pull_request_target runs this file and the checker as they are on the base
+# branch, so a pull request cannot change its own check. Only the checker
+# folder of the base commit is checked out; the pull request's code is never
+# fetched or run, and it is read only as data through the API.
+on:
+  pull_request_target:
+    types: [opened, edited, synchronize, reopened]
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  data:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          sparse-checkout: tools/pr-check
+          persist-credentials: false
+      # The pull request's text reaches the checker only through the API,
+      # never through this command line.
+      - run: python3 -I tools/pr-check/pr_check.py
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}

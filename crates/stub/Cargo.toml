@@ -1,0 +1,8 @@
+[package]
+name = "anaconda-stub"
+description = "Loud stubs: every unimplemented console call is logged by name on its first call, counted, and reported by frequency. No window, sound or GPU."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
