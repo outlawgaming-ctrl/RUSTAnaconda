@@ -419,6 +419,11 @@ fn write_dvrt(out: &mut String, exe: &Executable, scan: &Scan) {
                 &m.imports,
             );
             let _ = writeln!(out, "  IAT index of matched import fix-ups: {slots}");
+            let _ = writeln!(
+                out,
+                "  call bit of matched import fix-ups: {} disagree with their site",
+                m.wrong_kind
+            );
             write_fixups(
                 out,
                 "indirect fix-ups (type 4)",

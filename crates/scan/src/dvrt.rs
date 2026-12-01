@@ -6,7 +6,7 @@
 //! (type 5) against the jump-table `jmp`s the walk resolved. Each measures
 //! how complete the disassembly is, independently of the walk.
 
-use crate::site::{BranchKind, Sites};
+use crate::site::{BranchKind, IatKind, Sites};
 use anaconda_loader::loadcfg::{import_transfers, indirect_transfers, switch_branches};
 use anaconda_loader::pe::dir;
 use anaconda_loader::{Executable, LoadError};
@@ -32,6 +32,9 @@ pub struct DvrtMatch {
     /// site's; `None` when the image has no import address table
     /// directory to index.
     pub wrong_slot: Option<usize>,
+    /// Matched import fix-ups whose call bit disagrees with the site: a
+    /// call fix-up on a `jmp [rip+slot]`, or a jump fix-up on a call.
+    pub wrong_kind: usize,
     /// INDIR_CONTROL_TRANSFER fix-ups against the indirect calls and jumps
     /// that are neither import sites nor resolved jump tables.
     pub indirect: FixupMatch,
@@ -80,6 +83,12 @@ pub fn cross_check(exe: &Executable, sites: &Sites, listed: usize) -> Result<Dvr
             })
             .count()
     });
+    let wrong_kind = import_fixups
+        .iter()
+        .zip(&hits)
+        .filter_map(|(f, hit)| Some((f, direct[(*hit)?])))
+        .filter(|(f, site)| f.call != (site.kind == IatKind::Call))
+        .count();
     let branches = |kinds: &'static [BranchKind]| {
         sites
             .branches
@@ -100,6 +109,7 @@ pub fn cross_check(exe: &Executable, sites: &Sites, listed: usize) -> Result<Dvr
     Ok(DvrtCheck::Compared(DvrtMatch {
         imports,
         wrong_slot,
+        wrong_kind,
         indirect,
         switches,
     }))

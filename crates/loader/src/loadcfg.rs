@@ -610,6 +610,13 @@ fn fixups<T>(
 /// The entries of one fix-up block, little-endian, `entry_size` bytes each.
 /// Blocks stay 4-byte aligned, so a block of an even number of 2-byte
 /// entries may end in one zero entry of padding, which is left out.
+///
+/// A real 2-byte fix-up of 0 (page offset 0, and register 0 for a
+/// switchable branch) has the same bytes as that padding. Read as padding,
+/// it is lost only if the block lists it last; with entries in ascending
+/// offset order, as linkers write them, an offset-0 entry comes first, so a
+/// last one would mean every entry is at offset 0, and one instruction
+/// holds at most one fix-up. A zero entry anywhere else is kept.
 fn block_entries(entries: &[u8], entry_size: usize) -> impl Iterator<Item = u32> + '_ {
     let mut n = entries.len() / entry_size;
     let padded =

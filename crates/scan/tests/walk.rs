@@ -341,6 +341,8 @@ fn dvrt_import_fixups_are_checked_against_the_walk() {
             // Both matched fix-ups name slot 0, xmem.dll's first: the
             // site's slot.
             wrong_slot: Some(0),
+            // The DVRT's import fix-ups are jumps, as both matched sites are.
+            wrong_kind: 0,
             indirect: FixupMatch::default(),
             // The switchable branch fix-up lies in padding, not on a
             // resolved jump table.
@@ -813,6 +815,37 @@ fn a_dvrt_import_fixup_naming_another_slot_is_counted() {
     };
     assert_eq!(m.imports.matched, 3);
     assert_eq!(m.wrong_slot, Some(2));
+}
+
+#[test]
+fn a_dvrt_jump_fixup_on_a_call_is_counted() {
+    // The DVRT's import fix-ups are jumps (call bit clear); the first
+    // site is a call through the same slot.
+    let [first, second, third] = TestPe::DVRT_IMPORT_SITES;
+    let code = Asm::new()
+        .pad_to(text(first))
+        .rel32(CALL_RIP, TestPe::SLOTS_RVA)
+        .pad_to(text(second))
+        .rel32(JMP_RIP, TestPe::SLOTS_RVA)
+        .pad_to(text(third))
+        .rel32(JMP_RIP, TestPe::SLOTS_RVA)
+        .pad_to(DVRT_ENTRY)
+        .rel32(CALL_REL, text(first))
+        .rel32(CALL_REL, text(second))
+        .rel32(CALL_REL, text(third))
+        .raw(RET);
+    let f = TestPe::new()
+        .with_imports()
+        .with_load_config()
+        .with_code(code.bytes())
+        .entry(DVRT_ENTRY)
+        .build();
+    let DvrtCheck::Compared(m) = scan_file(&f).dvrt else {
+        panic!("no DVRT");
+    };
+    assert_eq!(m.imports.matched, 3);
+    assert_eq!(m.wrong_slot, Some(0));
+    assert_eq!(m.wrong_kind, 1);
 }
 
 #[test]
