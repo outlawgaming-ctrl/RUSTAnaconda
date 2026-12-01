@@ -21,6 +21,7 @@
 use crate::frame_event::FrameEvent;
 use crate::link::{Link, Monitor};
 use crate::pacer::Pacer;
+use crate::timer::FineTimer;
 use crate::vsync::Vsync;
 use anaconda_measure::{Hatch, HatchTally};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -135,6 +136,9 @@ pub struct Vblank {
     waiter: Option<Sender<ToWaiter>>,
     event: Arc<FrameEvent>,
     thread: Option<JoinHandle<()>>,
+    /// Keeps timed waits fine-grained on Windows while frames are raised;
+    /// dropped after the thread has stopped (fields drop after `drop`).
+    _timer: FineTimer,
 }
 
 impl Vblank {
@@ -151,6 +155,7 @@ impl Vblank {
         hatches: Arc<HatchTally>,
     ) -> Result<Vblank, String> {
         let clock = Pacer::new(hz, Instant::now())?;
+        let timer = FineTimer::raise();
         let (raiser, raiser_rx) = mpsc::channel();
         let e = event.clone();
         let thread = std::thread::Builder::new()
@@ -162,6 +167,7 @@ impl Vblank {
             waiter: None,
             event,
             thread: Some(thread),
+            _timer: timer,
         };
         if let Some(d) = display {
             v.waiter = Some(start_waiter(hz, d, v.raiser.clone())?);

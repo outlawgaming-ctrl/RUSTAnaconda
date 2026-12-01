@@ -27,6 +27,7 @@ pub mod pacer;
 pub mod pad;
 pub mod present;
 pub mod text;
+pub mod timer;
 pub mod vblank;
 pub mod vsync;
 mod window;
