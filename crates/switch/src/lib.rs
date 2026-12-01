@@ -1,0 +1,511 @@
+//! `anaconda-switch`: the switch census.
+//!
+//! Every environment variable the project reads is an `ANACONDA_*` switch
+//! listed in [`REGISTRY`], with its kind, its default and, for switches that
+//! keep an old path or an escape hatch alive, the build step that deletes it
+//! (see `docs/design.md` §5). The environment is read once, by
+//! [`Switches::from_env`], and checked:
+//!
+//! - an `ANACONDA_*` variable that is not registered is an error, so a typo
+//!   or a switch removed from the code cannot silently do nothing;
+//! - a value of the wrong type or outside its choices is an error;
+//! - every switch set away from its default is listed by [`Switches::banner`],
+//!   which the host prints at start, so what was tested and what ran can
+//!   always be told apart.
+//!
+//! **Why:** a project that adds switches and never deletes them ends up
+//! running, by default, something other than what its code says. The
+//! `census` test fails if the code names a switch that is not registered.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// Prefix shared by every switch.
+pub const PREFIX: &str = "ANACONDA_";
+
+/// The last step of the build order in `docs/design.md` §5.
+pub const LAST_STEP: u8 = 11;
+
+/// What a switch is for. Decides whether it may stay for good.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Where files are. Never changes what runs.
+    Setup,
+    /// Logging, capture and checks. Never changes what is drawn.
+    Debug,
+    /// A speed or memory trade-off. Both settings must give the same frames.
+    Performance,
+    /// Selects an old path kept only to pixel-compare against the new one.
+    /// Deleted, with the old path, in the given step.
+    Compare { delete_in_step: u8 },
+    /// Turns on a skip, force or approximation (an escape hatch). Every time
+    /// it acts it is counted in `anaconda-measure`. Deleted in the given step.
+    Hatch { delete_in_step: u8 },
+}
+
+/// The type and default of a switch's value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Default {
+    /// `0` or `1`.
+    Flag(bool),
+    /// A whole number.
+    Count(u64),
+    /// Free text, such as a path. Empty means unset.
+    Text(&'static str),
+    /// One of a fixed list of words; the first is the default.
+    Choice(&'static [&'static str]),
+}
+
+/// One registered switch.
+#[derive(Clone, Copy, Debug)]
+pub struct Switch {
+    pub name: &'static str,
+    pub kind: Kind,
+    pub default: Default,
+    /// One line: what it does, in the words a tester would use.
+    pub doc: &'static str,
+}
+
+/// Every switch the project reads. Add a switch here in the same commit that
+/// first reads it, and remove it in the commit that deletes its last reader.
+pub const REGISTRY: &[Switch] = &[
+    Switch {
+        name: "ANACONDA_GAME_DIR",
+        kind: Kind::Setup,
+        default: Default::Text(""),
+        doc: "The player's own unpacked game folder. Tests that need it skip when it is unset.",
+    },
+    Switch {
+        name: "ANACONDA_REQUIRE_GAME",
+        kind: Kind::Setup,
+        default: Default::Flag(false),
+        doc: "1: a test that needs ANACONDA_GAME_DIR fails instead of skipping when it is unset.",
+    },
+    Switch {
+        name: "ANACONDA_WORK",
+        kind: Kind::Setup,
+        default: Default::Text(""),
+        doc: "Local work folder for builds, captures and baselines (never in git).",
+    },
+    Switch {
+        name: "ANACONDA_STUBS",
+        kind: Kind::Debug,
+        default: Default::Choice(&["log", "trap"]),
+        doc: "Unimplemented calls: log the first call of each by name, or stop the run at the first one.",
+    },
+    Switch {
+        name: "ANACONDA_CAPTURE_FRAMES",
+        kind: Kind::Debug,
+        default: Default::Text(""),
+        doc: "Comma-separated frame numbers to save as PNG in ANACONDA_CAPTURE_DIR.",
+    },
+    Switch {
+        name: "ANACONDA_CAPTURE_DIR",
+        kind: Kind::Setup,
+        default: Default::Text(""),
+        doc: "Folder for captured frames. Needed when ANACONDA_CAPTURE_FRAMES is set.",
+    },
+    Switch {
+        name: "ANACONDA_MEASURE_OUT",
+        kind: Kind::Setup,
+        default: Default::Text(""),
+        doc: "File the run's measurement summary (JSON) is written to at exit.",
+    },
+];
+
+/// A parsed switch value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Value {
+    Flag(bool),
+    Count(u64),
+    Text(String),
+    Choice(&'static str),
+}
+
+impl Value {
+    fn default_of(default: Default) -> Value {
+        match default {
+            Default::Flag(b) => Value::Flag(b),
+            Default::Count(n) => Value::Count(n),
+            Default::Text(t) => Value::Text(t.to_string()),
+            Default::Choice(words) => Value::Choice(words[0]),
+        }
+    }
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Flag(b) => write!(f, "{}", u8::from(*b)),
+            Value::Count(n) => write!(f, "{n}"),
+            Value::Text(t) => write!(f, "{t:?}"),
+            Value::Choice(w) => write!(f, "{w}"),
+        }
+    }
+}
+
+/// Why the environment was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SwitchError {
+    /// An `ANACONDA_*` variable that is not in the registry.
+    Unknown(String),
+    /// A registered switch with a value it cannot take.
+    BadValue {
+        name: &'static str,
+        value: String,
+        expected: String,
+    },
+}
+
+impl fmt::Display for SwitchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SwitchError::Unknown(name) => write!(
+                f,
+                "{name} is not a registered switch (see crates/switch/src/lib.rs); unset it"
+            ),
+            SwitchError::BadValue {
+                name,
+                value,
+                expected,
+            } => write!(f, "{name}={value:?}: expected {expected}"),
+        }
+    }
+}
+
+impl std::error::Error for SwitchError {}
+
+/// The switch values of one run, read once at start.
+#[derive(Clone, Debug)]
+pub struct Switches {
+    registry: &'static [Switch],
+    values: BTreeMap<&'static str, Value>,
+}
+
+impl Switches {
+    /// Reads and checks the process environment against [`REGISTRY`].
+    pub fn from_env() -> Result<Self, SwitchError> {
+        let vars = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.to_string_lossy().into_owned())));
+        Self::from_vars(REGISTRY, vars)
+    }
+
+    /// Every switch at its default.
+    pub fn defaults() -> Self {
+        Self::from_vars(REGISTRY, std::iter::empty()).expect("defaults always parse")
+    }
+
+    /// Checks `vars` against `registry`. Variables without [`PREFIX`] are
+    /// ignored; an empty value counts as unset.
+    pub fn from_vars(
+        registry: &'static [Switch],
+        vars: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<Self, SwitchError> {
+        let mut values: BTreeMap<&'static str, Value> = registry
+            .iter()
+            .map(|s| (s.name, Value::default_of(s.default)))
+            .collect();
+        for (name, raw) in vars {
+            if !name.starts_with(PREFIX) {
+                continue;
+            }
+            let switch = registry
+                .iter()
+                .find(|s| s.name == name)
+                .ok_or_else(|| SwitchError::Unknown(name.clone()))?;
+            if raw.is_empty() {
+                continue;
+            }
+            values.insert(switch.name, parse(switch, &raw)?);
+        }
+        Ok(Switches { registry, values })
+    }
+
+    fn value(&self, name: &str) -> &Value {
+        self.values
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} is read but not registered in anaconda-switch"))
+    }
+
+    /// The value of a [`Default::Flag`] switch.
+    ///
+    /// Panics when `name` is not a registered flag: that is a bug in the
+    /// caller, which the `census` test also catches.
+    pub fn flag(&self, name: &str) -> bool {
+        match self.value(name) {
+            Value::Flag(b) => *b,
+            other => panic!("{name} is not a flag switch (it holds {other})"),
+        }
+    }
+
+    /// The value of a [`Default::Count`] switch. Panics like [`Self::flag`].
+    pub fn count(&self, name: &str) -> u64 {
+        match self.value(name) {
+            Value::Count(n) => *n,
+            other => panic!("{name} is not a count switch (it holds {other})"),
+        }
+    }
+
+    /// The value of a [`Default::Text`] switch, `None` when unset or empty.
+    /// Panics like [`Self::flag`].
+    pub fn text(&self, name: &str) -> Option<&str> {
+        match self.value(name) {
+            Value::Text(t) if t.is_empty() => None,
+            Value::Text(t) => Some(t),
+            other => panic!("{name} is not a text switch (it holds {other})"),
+        }
+    }
+
+    /// The value of a [`Default::Choice`] switch. Panics like [`Self::flag`].
+    pub fn choice(&self, name: &str) -> &'static str {
+        match self.value(name) {
+            Value::Choice(w) => w,
+            other => panic!("{name} is not a choice switch (it holds {other})"),
+        }
+    }
+
+    /// Switches set away from their default, in registry order.
+    pub fn non_default(&self) -> Vec<(&'static Switch, &Value)> {
+        self.registry
+            .iter()
+            .filter_map(|s| {
+                let v = &self.values[s.name];
+                (*v != Value::default_of(s.default)).then_some((s, v))
+            })
+            .collect()
+    }
+
+    /// The lines printed at start: every non-default switch, with escape
+    /// hatches and compare paths marked so they cannot go unnoticed.
+    pub fn banner(&self) -> String {
+        let changed = self.non_default();
+        if changed.is_empty() {
+            return "[switch] all switches at their defaults\n".to_string();
+        }
+        let mut out = format!("[switch] {} switch(es) away from default:\n", changed.len());
+        for (s, v) in changed {
+            let note = match s.kind {
+                Kind::Hatch { delete_in_step } => {
+                    format!("  ESCAPE HATCH, deleted in step {delete_in_step}")
+                }
+                Kind::Compare { delete_in_step } => {
+                    format!("  old path for comparing, deleted in step {delete_in_step}")
+                }
+                _ => String::new(),
+            };
+            out.push_str(&format!("[switch]   {}={v}{note}\n", s.name));
+        }
+        out
+    }
+}
+
+fn parse(switch: &'static Switch, raw: &str) -> Result<Value, SwitchError> {
+    let bad = |expected: String| SwitchError::BadValue {
+        name: switch.name,
+        value: raw.to_string(),
+        expected,
+    };
+    match switch.default {
+        Default::Flag(_) => match raw {
+            "0" => Ok(Value::Flag(false)),
+            "1" => Ok(Value::Flag(true)),
+            _ => Err(bad("0 or 1".into())),
+        },
+        Default::Count(_) => raw
+            .parse()
+            .map(Value::Count)
+            .map_err(|_| bad("a whole number".into())),
+        Default::Text(_) => Ok(Value::Text(raw.to_string())),
+        Default::Choice(words) => words
+            .iter()
+            .find(|w| **w == raw)
+            .map(|w| Value::Choice(w))
+            .ok_or_else(|| bad(format!("one of {}", words.join(", ")))),
+    }
+}
+
+/// Checks the registry's own rules. Returns one line per problem.
+pub fn registry_problems(registry: &[Switch]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (i, s) in registry.iter().enumerate() {
+        if !s.name.starts_with(PREFIX) || s.name.len() == PREFIX.len() {
+            problems.push(format!("{}: name must start with {PREFIX}", s.name));
+        }
+        if registry[..i].iter().any(|o| o.name == s.name) {
+            problems.push(format!("{}: registered twice", s.name));
+        }
+        if s.doc.trim().is_empty() {
+            problems.push(format!("{}: needs a doc line", s.name));
+        }
+        if let Kind::Compare { delete_in_step } | Kind::Hatch { delete_in_step } = s.kind {
+            if delete_in_step == 0 || delete_in_step > LAST_STEP {
+                problems.push(format!(
+                    "{}: delete_in_step must be a build step from 1 to {LAST_STEP}",
+                    s.name
+                ));
+            }
+        }
+        if let Default::Choice(words) = s.default {
+            if words.is_empty() {
+                problems.push(format!("{}: a choice needs at least one word", s.name));
+            }
+        }
+    }
+    problems
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_REGISTRY: &[Switch] = &[
+        Switch {
+            name: "ANACONDA_T_FLAG",
+            kind: Kind::Debug,
+            default: Default::Flag(false),
+            doc: "a flag",
+        },
+        Switch {
+            name: "ANACONDA_T_COUNT",
+            kind: Kind::Performance,
+            default: Default::Count(24),
+            doc: "a count",
+        },
+        Switch {
+            name: "ANACONDA_T_MODE",
+            kind: Kind::Debug,
+            default: Default::Choice(&["log", "trap"]),
+            doc: "a choice",
+        },
+        Switch {
+            name: "ANACONDA_T_HATCH",
+            kind: Kind::Hatch { delete_in_step: 3 },
+            default: Default::Flag(false),
+            doc: "a hatch",
+        },
+    ];
+
+    fn vars(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn real_registry_follows_its_rules() {
+        assert_eq!(registry_problems(REGISTRY), Vec::<String>::new());
+    }
+
+    #[test]
+    fn defaults_when_nothing_is_set() {
+        let s = Switches::from_vars(TEST_REGISTRY, vars(&[("PATH", "/bin")])).unwrap();
+        assert!(!s.flag("ANACONDA_T_FLAG"));
+        assert_eq!(s.count("ANACONDA_T_COUNT"), 24);
+        assert_eq!(s.choice("ANACONDA_T_MODE"), "log");
+        assert!(s.non_default().is_empty());
+        assert!(s.banner().contains("all switches at their defaults"));
+    }
+
+    #[test]
+    fn values_are_parsed_and_listed() {
+        let s = Switches::from_vars(
+            TEST_REGISTRY,
+            vars(&[("ANACONDA_T_COUNT", "8"), ("ANACONDA_T_MODE", "trap")]),
+        )
+        .unwrap();
+        assert_eq!(s.count("ANACONDA_T_COUNT"), 8);
+        assert_eq!(s.choice("ANACONDA_T_MODE"), "trap");
+        let names: Vec<_> = s.non_default().iter().map(|(sw, _)| sw.name).collect();
+        assert_eq!(names, ["ANACONDA_T_COUNT", "ANACONDA_T_MODE"]);
+    }
+
+    #[test]
+    fn setting_a_switch_to_its_default_is_not_listed() {
+        let s = Switches::from_vars(TEST_REGISTRY, vars(&[("ANACONDA_T_COUNT", "24")])).unwrap();
+        assert!(s.non_default().is_empty());
+    }
+
+    #[test]
+    fn empty_value_counts_as_unset() {
+        let s = Switches::from_vars(TEST_REGISTRY, vars(&[("ANACONDA_T_COUNT", "")])).unwrap();
+        assert_eq!(s.count("ANACONDA_T_COUNT"), 24);
+    }
+
+    #[test]
+    fn unknown_switch_is_refused() {
+        let e = Switches::from_vars(TEST_REGISTRY, vars(&[("ANACONDA_T_FLAGG", "1")])).unwrap_err();
+        assert_eq!(e, SwitchError::Unknown("ANACONDA_T_FLAGG".into()));
+        assert!(e.to_string().contains("not a registered switch"));
+    }
+
+    #[test]
+    fn bad_values_are_refused_with_context() {
+        for (name, raw) in [
+            ("ANACONDA_T_FLAG", "yes"),
+            ("ANACONDA_T_COUNT", "-1"),
+            ("ANACONDA_T_MODE", "LOG"),
+        ] {
+            let e = Switches::from_vars(TEST_REGISTRY, vars(&[(name, raw)])).unwrap_err();
+            assert!(
+                matches!(&e, SwitchError::BadValue { name: n, value, .. } if *n == name && value == raw),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn hatches_are_marked_in_the_banner() {
+        let s = Switches::from_vars(TEST_REGISTRY, vars(&[("ANACONDA_T_HATCH", "1")])).unwrap();
+        let banner = s.banner();
+        assert!(banner.contains("ANACONDA_T_HATCH=1"), "{banner}");
+        assert!(
+            banner.contains("ESCAPE HATCH, deleted in step 3"),
+            "{banner}"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "not registered")]
+    fn reading_an_unregistered_switch_panics() {
+        Switches::from_vars(TEST_REGISTRY, vars(&[]))
+            .unwrap()
+            .flag("ANACONDA_NOPE");
+    }
+
+    #[test]
+    #[should_panic(expected = "not a count switch")]
+    fn reading_with_the_wrong_type_panics() {
+        Switches::from_vars(TEST_REGISTRY, vars(&[]))
+            .unwrap()
+            .count("ANACONDA_T_FLAG");
+    }
+
+    #[test]
+    fn registry_rules_catch_each_problem() {
+        const BAD: &[Switch] = &[
+            Switch {
+                name: "OTHER_X",
+                kind: Kind::Debug,
+                default: Default::Flag(false),
+                doc: "x",
+            },
+            Switch {
+                name: "ANACONDA_A",
+                kind: Kind::Compare { delete_in_step: 0 },
+                default: Default::Flag(false),
+                doc: " ",
+            },
+            Switch {
+                name: "ANACONDA_A",
+                kind: Kind::Hatch {
+                    delete_in_step: LAST_STEP + 1,
+                },
+                default: Default::Choice(&[]),
+                doc: "x",
+            },
+        ];
+        let p = registry_problems(BAD);
+        assert_eq!(p.len(), 6, "{p:#?}");
+    }
+}

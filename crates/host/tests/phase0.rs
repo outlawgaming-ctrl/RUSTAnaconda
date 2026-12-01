@@ -1,0 +1,109 @@
+//! Phase 0 end to end, headless and with no game data: two runs of the
+//! stand-in title capture frames, the frames of two "builds" are compared,
+//! and a measurement baseline catches a change.
+
+use anaconda_compare::capture::compare_dirs;
+use anaconda_compare::Tolerance;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn host() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_anaconda-host"));
+    // Start from a clean switch set whatever the caller's shell holds.
+    for (k, _) in std::env::vars() {
+        if k.starts_with("ANACONDA_") {
+            c.env_remove(k);
+        }
+    }
+    c
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("anaconda-phase0-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn synthetic(capture: &Path, summary: &Path, extra: &[&str]) -> std::process::Output {
+    host()
+        .args(["--synthetic", "60"])
+        .args(extra)
+        .env("ANACONDA_CAPTURE_FRAMES", "10,59")
+        .env("ANACONDA_CAPTURE_DIR", capture)
+        .env("ANACONDA_MEASURE_OUT", summary)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn capture_compare_and_baseline() {
+    let root = temp_dir("run");
+    let (a, b, c) = (root.join("a"), root.join("b"), root.join("c"));
+    let base = root.join("base.json");
+
+    let out = synthetic(&a, &base, &[]);
+    assert!(out.status.success(), "{out:?}");
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(log.contains("unimplemented: StandInFrameBegin"), "{log}");
+    assert!(a.join("frame-000010.png").exists());
+    assert!(!a.join("frame-000011.png").exists());
+
+    // The same build again matches the baseline and its frames.
+    let again = root.join("again.json");
+    let out = synthetic(&b, &again, &["--baseline", base.to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+
+    // A "build" that draws differently fails the frame compare.
+    let out = synthetic(&c, &root.join("c.json"), &["--shift", "40"]);
+    assert!(out.status.success(), "{out:?}");
+
+    let exact = Tolerance {
+        channel: 0,
+        max_bad_fraction: 0.0,
+    };
+    assert!(compare_dirs(&a, &b, &exact)
+        .unwrap()
+        .iter()
+        .all(|r| r.passes()));
+    let changed = compare_dirs(&a, &c, &exact).unwrap();
+    assert_eq!(changed.len(), 2);
+    assert!(changed.iter().all(|r| !r.passes()));
+
+    let summary_text = std::fs::read_to_string(&base).unwrap();
+    assert!(summary_text.contains("hatch.DrawDropped"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn probe_lists_switches_and_unknown_switch_fails() {
+    let out = host().arg("--probe").output().unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("ANACONDA_GAME_DIR"));
+
+    let out = host()
+        .arg("--probe")
+        // Misspelled on purpose, and split so the census does not read it.
+        .env(concat!("ANACONDA_", "GAME_DRI"), "x")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not a registered switch"));
+}
+
+#[test]
+fn baseline_catches_a_worse_run() {
+    let root = temp_dir("worse");
+    let base = root.join("base.json");
+    // A baseline with no hatches at all: the stand-in's dropped draws are new.
+    std::fs::write(&base, r#"{"frames": 1, "stats": {}, "stubs": {}}"#).unwrap();
+    let out = host()
+        .args(["--synthetic", "30", "--baseline", base.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("WORSE: hatch.DrawDropped"), "{stdout}");
+    assert!(stdout.contains("StandInFrameBegin (new)"), "{stdout}");
+    std::fs::remove_dir_all(root).unwrap();
+}

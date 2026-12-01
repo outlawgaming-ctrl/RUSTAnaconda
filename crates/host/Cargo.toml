@@ -1,0 +1,14 @@
+[package]
+name = "anaconda-host"
+description = "Host program: reads the switches, owns the stub log and the measurement recorder, and (for now) runs a synthetic title loop that exercises capture and measurement with no game data."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+anaconda-compare = { path = "../compare" }
+anaconda-measure = { path = "../measure" }
+anaconda-stub = { path = "../stub" }
+anaconda-switch = { path = "../switch" }
