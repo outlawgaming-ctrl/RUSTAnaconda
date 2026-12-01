@@ -1,0 +1,15 @@
+[package]
+name = "anaconda-window"
+description = "The game window and present loop: a bounded frame queue, a CPU fallback presenter (bilinear, letterboxed), a text stop screen, borderless full screen, XInput pad reading, and a vertical-blank thread that signals the title's frame event. The D3D12 presenter plugs in through the Presenter trait."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+anaconda-measure = { path = "../measure" }
+anaconda-switch = { path = "../switch" }
+font8x8 = { version = "0.3", default-features = false }
+softbuffer = "0.4"
+winit = "0.30"
