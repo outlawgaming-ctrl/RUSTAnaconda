@@ -85,7 +85,7 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_WORK",
         kind: Kind::Setup,
         default: Default::Text(""),
-        doc: "Local work folder for builds, captures and baselines (never in git).",
+        doc: "Local work folder for builds, captures, baselines and the host's run log (never in git).",
     },
     Switch {
         name: "ANACONDA_STUBS",

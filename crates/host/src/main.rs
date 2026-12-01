@@ -1,11 +1,22 @@
 //! `anaconda-host`: the host program.
 
+use anaconda_host::log::Log;
 use anaconda_host::synthetic::{self, Options};
-use anaconda_host::Run;
-use anaconda_measure::{compare, Slack, Summary};
+use anaconda_host::{log_dir, Run, BUILD};
+use anaconda_measure::memory::{host_rss, rust_heap, Counting};
+use anaconda_measure::{compare, utc_now, Slack, Summary};
 use anaconda_switch::{Switches, REGISTRY};
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+/// Counts the bytes the Rust heap holds, so the measurement can tell Rust
+/// heap growth from memory a driver or C library takes. Declared here, not
+/// in a library: only the program decides its allocator, and a library
+/// declaring one would clash with any other binary that links it.
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+const BYTES_PER_MB: u64 = 1 << 20;
 
 const USAGE: &str = "\
 usage:
@@ -21,7 +32,8 @@ fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("anaconda-host: {e}\n\n{USAGE}");
+            // The build id here too: a bad switch stops before the log opens.
+            eprintln!("anaconda-host (build {BUILD}): {e}\n\n{USAGE}");
             ExitCode::from(2)
         }
     }
@@ -29,13 +41,16 @@ fn main() -> ExitCode {
 
 fn run(args: Vec<String>) -> Result<ExitCode, String> {
     let switches = Switches::from_env().map_err(|e| e.to_string())?;
-    eprint!("{}", switches.banner());
+    let program = std::env::current_exe().unwrap_or_default();
+    let mut log = Log::open(&log_dir(&switches, &program));
+    log.line(&format!("build {BUILD}, started {}", utc_now()));
+    log.line(&switches.banner());
     match args.first().map(String::as_str) {
         Some("--probe") => {
             probe();
             Ok(ExitCode::SUCCESS)
         }
-        Some("--synthetic") => synthetic_run(switches, &args[1..]),
+        Some("--synthetic") => synthetic_run(switches, &mut log, &args[1..]),
         _ => Err("first argument must be --probe or --synthetic".into()),
     }
 }
@@ -47,10 +62,11 @@ fn probe() {
     }
 }
 
-fn synthetic_run(switches: Switches, args: &[String]) -> Result<ExitCode, String> {
+fn synthetic_run(switches: Switches, log: &mut Log, args: &[String]) -> Result<ExitCode, String> {
     let mut options = Options {
         frames: 0,
         pattern_shift: 0,
+        frame_interval: synthetic::FRAME_INTERVAL,
     };
     let mut baseline = None;
     let mut it = args.iter();
@@ -73,9 +89,13 @@ fn synthetic_run(switches: Switches, args: &[String]) -> Result<ExitCode, String
     let result = synthetic::run(&mut run, options);
     // The report and summary are written even when a trapped stub stopped
     // the run: they say where it stopped.
-    eprint!("{}", run.stubs.report_text());
+    log.line(&run.stubs.report_text());
+    for spread in run.measure.spreads() {
+        log.line(&spread.to_string());
+    }
+    log.line(&memory_line());
     if let Some(path) = run.save_summary()? {
-        eprintln!("[measure] summary written to {}", path.display());
+        log.line(&format!("[measure] summary written to {}", path.display()));
     }
     result?;
 
@@ -89,13 +109,27 @@ fn synthetic_run(switches: Switches, args: &[String]) -> Result<ExitCode, String
         println!("WORSE: {w}");
     }
     println!(
-        "{} counter(s) worse than baseline {}",
+        "{} counter(s) worse than baseline {} (build {})",
         worse.len(),
-        path.display()
+        path.display(),
+        if base.build.is_empty() {
+            "not recorded"
+        } else {
+            &base.build
+        }
     );
     Ok(if worse.is_empty() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// The memory held at the end of the run, for the log.
+fn memory_line() -> String {
+    let rss = host_rss().map_or("?".into(), |b| (b / BYTES_PER_MB).to_string());
+    format!(
+        "[measure] host {rss} MB resident, Rust heap {} MB",
+        rust_heap() as u64 / BYTES_PER_MB
+    )
 }

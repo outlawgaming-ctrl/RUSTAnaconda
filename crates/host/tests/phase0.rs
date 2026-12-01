@@ -107,3 +107,38 @@ fn baseline_catches_a_worse_run() {
     assert!(stdout.contains("StandInFrameBegin (new)"), "{stdout}");
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn the_log_and_summary_carry_the_build_and_the_last_log_is_kept() {
+    let root = temp_dir("log");
+    let summary = root.join("summary.json");
+    let run = |frames: &str| {
+        let out = host()
+            .args(["--synthetic", frames])
+            .env("ANACONDA_WORK", &root)
+            .env("ANACONDA_MEASURE_OUT", &summary)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    run("3");
+    run("90");
+    let log = std::fs::read_to_string(root.join("anaconda-host.log")).unwrap();
+    let prev = std::fs::read_to_string(root.join("anaconda-host.prev.log")).unwrap();
+    assert!(prev.contains("  3  StandInFrameBegin"), "{prev}");
+    assert!(log.contains("  90  StandInFrameBegin"), "{log}");
+    assert!(log.contains("over 25.0 ms: 1"), "{log}");
+
+    let saved =
+        anaconda_measure::Summary::from_json(&std::fs::read_to_string(&summary).unwrap()).unwrap();
+    assert!(!saved.build.is_empty());
+    let first = log.lines().next().unwrap();
+    assert!(first.starts_with(&format!("[{} ", saved.build)), "{first}");
+    assert!(
+        first.contains(&format!("build {}, started 20", saved.build)),
+        "{first}"
+    );
+    assert_eq!(saved.stats["pace.hitches"].total, 2.0);
+    assert!(saved.stats["mem.rust_heap_bytes"].max > 0.0);
+    std::fs::remove_dir_all(root).unwrap();
+}
