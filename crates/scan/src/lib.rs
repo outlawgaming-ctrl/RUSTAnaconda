@@ -7,7 +7,8 @@
 //! host CPU may lack ([`isa`]), system calls, fast fails, `int3`,
 //! privileged instructions, and calls through import slots. It decodes
 //! with recursive descent from the seeds ([`seeds`]), the addresses code
-//! takes with `lea reg, [rip+X]` and the jump tables it resolves, then
+//! takes with `lea reg, [rip+X]` and the jump tables it resolves (along
+//! one run, or across a whole function), then
 //! sweeps every function range of the exception table ([`scan`]), and
 //! keeps compact site
 //! records ([`site`]), never decoded instructions. It also reports W+X
@@ -63,6 +64,11 @@ pub struct Caps {
     /// Most decode failures, missed DVRT fix-ups and undecoded runs listed
     /// by RVA (all are counted).
     pub failures_listed: usize,
+    /// Most instruction visits the function-wide jump table analysis
+    /// makes in one function. Each visit keeps about 700 bytes of state
+    /// per instruction of the function until the function is done; real
+    /// functions converge in a few visits per instruction.
+    pub switch_flow_visits: usize,
 }
 
 impl Default for Caps {
@@ -71,6 +77,7 @@ impl Default for Caps {
             code_bytes: 512 << 20,
             site_records: 1 << 22,
             failures_listed: 32,
+            switch_flow_visits: 1 << 20,
         }
     }
 }

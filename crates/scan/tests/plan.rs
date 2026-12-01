@@ -176,6 +176,15 @@ fn a_site_only_the_sweep_found_is_refused() {
 }
 
 #[test]
+fn a_site_behind_a_jump_table_only_the_whole_function_shows_is_planned() {
+    // The mask bounds the index; no compare does, so only the
+    // function-wide analysis resolves the table.
+    let (code, cases) = flow_cases(masked_switch(), 4);
+    let file = flow_file(&code, &cases);
+    assert_eq!(plan_of(&file).tls_sites(), [cases[3]]);
+}
+
+#[test]
 fn a_sweep_isa_site_is_refused_too() {
     let swept = Asm::new().pad_to(text(0x20)).raw(RET).raw(INSERTQ).raw(RET);
     assert_eq!(

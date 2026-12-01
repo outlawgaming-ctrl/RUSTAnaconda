@@ -4,7 +4,7 @@
 
 #![allow(dead_code)]
 
-use anaconda_loader::testpe::TestPe;
+use anaconda_loader::testpe::{self, put32, TestPe};
 use anaconda_loader::Executable;
 use anaconda_scan::{scan, Caps, Scan};
 
@@ -162,6 +162,113 @@ pub const JMP_REL: &[u8] = &[0xe9];
 pub const JE_REL8: u8 = 0x74;
 /// `jmp rel8`
 pub const JMP_REL8: u8 = 0xeb;
+
+/// `lea r12, [rip+rel32]`
+pub const LEA_R12_RIP: &[u8] = &[0x4c, 0x8d, 0x25];
+/// `movsxd rax, dword [r12+rax*4]`
+pub const MOVSXD_RAX_R12_TABLE: &[u8] = &[0x49, 0x63, 0x04, 0x84];
+/// `add rax, r12`
+pub const ADD_RAX_R12: &[u8] = &[0x4c, 0x01, 0xe0];
+/// `movsxd rax, dword [rcx+rax*4]`
+pub const MOVSXD_RAX_RCX_TABLE: &[u8] = &[0x48, 0x63, 0x04, 0x81];
+/// `add rax, rcx`
+pub const ADD_RAX_RCX: &[u8] = &[0x48, 0x01, 0xc8];
+/// `jmp rax`
+pub const JMP_RAX: &[u8] = &[0xff, 0xe0];
+/// `mov eax, ecx`
+pub const MOV_EAX_ECX: &[u8] = &[0x89, 0xc8];
+/// `cmp eax, imm8`, before its immediate.
+pub const CMP_EAX_IMM8: &[u8] = &[0x83, 0xf8];
+/// `and eax, imm8`, before its immediate.
+pub const AND_EAX_IMM8: &[u8] = &[0x83, 0xe0];
+/// `movzx ebp, byte [rcx]`
+pub const MOVZX_EBP_BYTE_RCX: &[u8] = &[0x0f, 0xb6, 0x29];
+/// `mov eax, ebp`
+pub const MOV_EAX_EBP: &[u8] = &[0x89, 0xe8];
+/// `cmp ebp, imm8`, before its immediate.
+pub const CMP_EBP_IMM8: &[u8] = &[0x83, 0xfd];
+/// `test edi, edi`
+pub const TEST_EDI: &[u8] = &[0x85, 0xff];
+/// `test esi, esi`
+pub const TEST_ESI: &[u8] = &[0x85, 0xf6];
+/// `mov eax, edx`
+pub const MOV_EAX_EDX: &[u8] = &[0x89, 0xd0];
+/// `mov rax, rcx`
+pub const MOV_RAX_RCX: &[u8] = &[0x48, 0x89, 0xc8];
+/// `mov ecx, dword [r12+rax*4]`: an entry zero extended.
+pub const MOV_ECX_R12_TABLE: &[u8] = &[0x41, 0x8b, 0x0c, 0x84];
+/// `add rcx, r12`
+pub const ADD_RCX_R12: &[u8] = &[0x4c, 0x01, 0xe1];
+/// `movzx eax, byte [rcx]`
+pub const MOVZX_EAX_BYTE_RCX: &[u8] = &[0x0f, 0xb6, 0x01];
+/// `movzx ax, byte [rcx]`: keeps rax's upper bits.
+pub const MOVZX_AX_BYTE_RCX: &[u8] = &[0x66, 0x0f, 0xb6, 0x01];
+/// `cmp ah, imm8`, before its immediate.
+pub const CMP_AH_IMM8: &[u8] = &[0x80, 0xfc];
+/// `jne rel8`
+pub const JNE_REL8: u8 = 0x75;
+
+/// Offset in .text of the first case block of the function-wide jump
+/// table tests, the space between case blocks, and the function's end.
+pub const FLOW_CASES: u32 = 0x100;
+pub const FLOW_CASE_SPACING: u32 = 0x10;
+pub const FLOW_END: u32 = 0x180;
+
+/// RVA of the function-wide tests' jump table, in .rdata's scratch room:
+/// tables in .rdata are not code a `lea` of them could start.
+pub fn flow_table() -> u32 {
+    testpe::rdata_rva(testpe::UNWIND_SCRATCH)
+}
+
+/// `n` case blocks at .text + [`FLOW_CASES`] on, each a `ret` but the
+/// last, which reads gs:[0x58] first; and their RVAs.
+pub fn flow_cases(code: Asm, n: u32) -> (Asm, Vec<u32>) {
+    let rvas: Vec<u32> = (0..n)
+        .map(|i| text(FLOW_CASES + i * FLOW_CASE_SPACING))
+        .collect();
+    let mut code = code;
+    for (i, &rva) in rvas.iter().enumerate() {
+        code = code.pad_to(rva);
+        if i + 1 == rvas.len() {
+            code = code.raw(MOV_RAX_GS_58);
+        }
+        code = code.raw(RET);
+    }
+    (code, rvas)
+}
+
+/// `mov eax, ecx; and eax, 3; lea rcx, [rip+table];
+/// movsxd rax, [rcx+rax*4]; add rax, rcx; jmp rax`: a switch of four
+/// entries bounded by a mask, with its table at [`flow_table`].
+pub fn masked_switch() -> Asm {
+    Asm::new()
+        .raw(MOV_EAX_ECX)
+        .raw(AND_EAX_IMM8)
+        .raw(&[3])
+        .rel32(LEA_RCX_RIP, flow_table())
+        .raw(MOVSXD_RAX_RCX_TABLE)
+        .raw(ADD_RAX_RCX)
+        .raw(JMP_RAX)
+}
+
+/// A file whose exception table holds one function, .text + 0 to
+/// [`FLOW_END`], and whose table at [`flow_table`] has `targets` as
+/// offsets from the table (clang's form).
+pub fn flow_file(code: &Asm, targets: &[u32]) -> Vec<u8> {
+    let mut f = TestPe::new()
+        .with_one_function(text(FLOW_END))
+        .with_code(code.bytes())
+        .build();
+    let table = flow_table();
+    for (i, &target) in targets.iter().enumerate() {
+        put32(
+            &mut f,
+            testpe::rdata_file(testpe::UNWIND_SCRATCH) + 4 * i,
+            target.wrapping_sub(table),
+        );
+    }
+    f
+}
 
 /// Code for .text, built from its start.
 pub struct Asm {

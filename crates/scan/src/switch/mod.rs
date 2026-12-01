@@ -17,8 +17,12 @@
 //! The case blocks are reached only through the table, so without it they
 //! would be found by the sweep alone, and the patch plan refuses sweep-only
 //! sites. [`SwitchTracker`] follows that idiom along one straight-line run
-//! of the walk and hands back the table at the `jmp`; anything else it
-//! does not resolve, and the jump stays an unresolved indirect branch.
+//! of the walk and hands back the table at the `jmp`. A `jmp` it leaves
+//! unresolved is tried again by [`flow`], which follows the idiom across
+//! the blocks of the whole function; what neither resolves stays an
+//! unresolved indirect branch.
+
+pub(crate) mod flow;
 
 use anaconda_loader::{Executable, LoadError};
 use iced_x86::{

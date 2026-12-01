@@ -77,6 +77,20 @@ impl<'a> CodeMap<'a> {
         })
     }
 
+    /// The targets (see [`CodeSection::targets`]) in `begin..end`, an RVA
+    /// range inside one section.
+    pub fn targets_in(&self, begin: u32, end: u32) -> Vec<u32> {
+        let Some((i, off)) = self.locate(begin) else {
+            return Vec::new();
+        };
+        let s = &self.sections[i];
+        let len = (end.saturating_sub(begin) as usize).min(s.size - off);
+        (0..len)
+            .filter(|&k| s.targets.get(off + k))
+            .map(|k| begin + k as u32)
+            .collect()
+    }
+
     /// Bytes from `rva`, at most `window`, before the next target after
     /// `rva` itself, and inside its section's file data. 0 when `rva` is
     /// outside the code.

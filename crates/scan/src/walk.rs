@@ -2,10 +2,12 @@
 //! function range in the exception table, then descent again from the
 //! branch targets the sweep found. Descent follows direct branches, the
 //! addresses `lea reg, [rip+X]` takes in code, and the jump tables
-//! [`crate::switch`] resolves. Bitmaps per executable section say which
-//! bytes start and which bytes are inside a decoded instruction, so no
-//! byte is decoded twice as the start of an instruction, and which bytes
-//! failed to decode, so each failure is counted once.
+//! [`crate::switch`] resolves: along each run as it is decoded, then, for
+//! the jumps still unresolved, across the whole function. Bitmaps per
+//! executable section say which bytes start and which bytes are inside a
+//! decoded instruction, so no byte is decoded twice as the start of an
+//! instruction, and which bytes failed to decode, so each failure is
+//! counted once.
 
 use crate::code::{CodeMap, INT3};
 use crate::iat::{self, ImportSlots};
@@ -13,6 +15,7 @@ use crate::site::{
     ends_fallthrough, BranchKind, BranchSite, ByOrigin, Failure, IsaSite, Origin, Sites,
     SpecialKind, SpecialSite,
 };
+use crate::switch::flow::{self, Analysis, Arrivals, Resolution};
 use crate::switch::{IndexBound, JumpTable, SwitchTracker};
 use crate::teb::{SelfTracker, TebFinder};
 use crate::{isa, Caps};
@@ -22,10 +25,11 @@ use iced_x86::{
     Code, Decoder, DecoderOptions, FlowControl, Instruction, InstructionInfoFactory, Mnemonic,
     OpKind,
 };
+use std::collections::{HashMap, HashSet};
 
 /// The console's CPU is AMD: decode as AMD parts do where vendors differ.
-const DECODER_OPTIONS: u32 = DecoderOptions::AMD;
-const BITNESS: u32 = 64;
+pub(crate) const DECODER_OPTIONS: u32 = DecoderOptions::AMD;
+pub(crate) const BITNESS: u32 = 64;
 
 /// Counts the walk keeps besides the sites.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -49,8 +53,21 @@ pub struct WalkStats {
     /// Entries of them, each queued for descent.
     pub jump_table_entries: u64,
     /// Jump tables the idiom named but whose entries could not be read or
-    /// pointed outside every executable section: none of them walked.
+    /// pointed outside every executable section (or, for a table found
+    /// across a function, outside that function): none of them walked.
     pub jump_tables_refused: u64,
+    /// Functions the function-wide jump table analysis gave up on at
+    /// [`Caps::switch_flow_visits`]: their jumps stay unresolved.
+    pub switch_flow_over_cap: u64,
+}
+
+/// How control arrives at a queued target.
+#[derive(Clone, Copy)]
+enum Arrival {
+    /// From a seed, a call or a `lea`: from anywhere.
+    Outside,
+    /// By a jump or jump table at this RVA.
+    From(u32),
 }
 
 /// Why a run stopped, and the offset where it did.
@@ -90,11 +107,18 @@ pub(crate) fn walk(
         sites: Sites::default(),
         stats: WalkStats::default(),
         lea_targets: ByOrigin::default(),
-        pending: seeds.into_iter().map(|rva| (rva, None)).collect(),
+        pending: Vec::new(),
+        entered_from_outside: HashSet::new(),
+        tables: HashMap::new(),
         records: 0,
         full: false,
     };
+    for rva in seeds {
+        w.arrive(rva, Arrival::Outside);
+        w.pending.push((rva, None));
+    }
     w.drain(code, Origin::Descent);
+    w.resolve_across_functions(code);
     for f in &exe.functions {
         if w.full {
             break;
@@ -132,6 +156,13 @@ struct Walker<'w, 'a> {
     /// Branch targets not walked yet, each with the bound a conditional
     /// branch to it puts on a switch index (see [`SwitchTracker::taken`]).
     pending: Vec<(u32, Option<IndexBound>)>,
+    /// Bytes inside a function, other than its start, that control may
+    /// reach from outside the function's own branches and jump tables: a
+    /// seed, a call, a `lea`, or a branch in another function. The
+    /// function-wide jump table analysis knows nothing on arrival there.
+    entered_from_outside: HashSet<u32>,
+    /// The RVAs each resolved jump table's `jmp` (by RVA) goes to.
+    tables: HashMap<u32, Vec<u32>>,
     /// Site records kept, of every kind.
     records: usize,
     /// Whether a site past [`Caps::site_records`] was found: the walk
@@ -139,7 +170,7 @@ struct Walker<'w, 'a> {
     full: bool,
 }
 
-impl Walker<'_, '_> {
+impl<'w> Walker<'w, '_> {
     /// Walks every pending target, and every target found on the way.
     fn drain(&mut self, code: &mut CodeMap, origin: Origin) {
         while let Some((rva, bound)) = self.pending.pop() {
@@ -149,6 +180,60 @@ impl Walker<'_, '_> {
             if let Some((section, off)) = code.locate(rva) {
                 self.run(code, section, off, origin, None, bound);
             }
+        }
+    }
+
+    /// Resolves the jumps descent left unresolved with the function-wide
+    /// analysis ([`flow`]) and walks the cases by descent, until a round
+    /// resolves nothing more. A table once walked stays walked, so the
+    /// analysis judges it by the ways in the walk knew of then.
+    fn resolve_across_functions(&mut self, code: &mut CodeMap) {
+        let mut refused: HashSet<u32> = HashSet::new();
+        loop {
+            // Analysed afresh each round: the rounds before may have found
+            // more ways into a function.
+            let mut analysed: HashMap<u32, HashMap<u32, Resolution>> = HashMap::new();
+            let mut resolved = false;
+            for i in 0..self.sites.branches.len() {
+                let site = self.sites.branches[i];
+                if site.kind != BranchKind::Jmp || site.origin != Origin::Descent {
+                    continue;
+                }
+                let Some(f) = self.function_of(site.rva) else {
+                    continue;
+                };
+                let tables = analysed.entry(f.begin).or_insert_with(|| {
+                    let known = Arrivals {
+                        outside: &self.entered_from_outside,
+                        tables: &self.tables,
+                    };
+                    let analysis =
+                        flow::analyse(self.exe, code, f, &known, self.caps.switch_flow_visits);
+                    match analysis {
+                        Analysis::Done(tables) => tables,
+                        Analysis::OverCap => {
+                            self.stats.switch_flow_over_cap += 1;
+                            HashMap::new()
+                        }
+                    }
+                });
+                match tables.remove(&site.rva) {
+                    Some(Resolution::Table(_, targets)) => {
+                        self.sites.branches[i].kind = BranchKind::SwitchJmp;
+                        *self.stats.jump_tables.get_mut(Origin::Descent) += 1;
+                        self.walk_entries(code, site.rva, &targets);
+                        resolved = true;
+                    }
+                    Some(Resolution::Refused) if refused.insert(site.rva) => {
+                        self.stats.jump_tables_refused += 1;
+                    }
+                    _ => {}
+                }
+            }
+            if !resolved || self.full {
+                return;
+            }
+            self.drain(code, Origin::Descent);
         }
     }
 
@@ -258,16 +343,22 @@ impl Walker<'_, '_> {
                     | FlowControl::XbeginXabortXend
             ) && instr.op0_kind() == OpKind::NearBranch64
             {
-                self.push_target(code, instr.near_branch_target(), origin, switch.taken());
+                let arrival = if flow == FlowControl::Call {
+                    Arrival::Outside
+                } else {
+                    Arrival::From(rva)
+                };
+                let target = instr.near_branch_target();
+                self.push_target(code, target, origin, switch.taken(), arrival);
             }
             if instr.mnemonic() == Mnemonic::Lea
                 && instr.is_ip_rel_memory_operand()
-                && self.queue(code, instr.ip_rel_memory_address()) == Some(true)
+                && self.queue(code, instr.ip_rel_memory_address(), Arrival::Outside) == Some(true)
             {
                 *self.lea_targets.get_mut(origin) += 1;
             }
             if let Some(table) = table {
-                self.walk_table(code, table, origin);
+                self.walk_table(code, table, origin, rva);
             }
             off += len;
             if sweep_end.is_none() && ends_path(&instr, flow, int3_padding) {
@@ -369,11 +460,11 @@ impl Walker<'_, '_> {
         }
     }
 
-    /// Queues the code at `va` for descent unless it is decoded. `None`
-    /// when `va` is outside every executable section; else whether it was
-    /// queued.
-    fn queue(&mut self, code: &mut CodeMap, va: u64) -> Option<bool> {
-        self.queue_bounded(code, va, None)
+    /// Queues the code at `va`, reached by `arrival`, for descent unless
+    /// it is decoded. `None` when `va` is outside every executable section;
+    /// else whether it was queued.
+    fn queue(&mut self, code: &mut CodeMap, va: u64, arrival: Arrival) -> Option<bool> {
+        self.queue_bounded(code, va, None, arrival)
     }
 
     /// [`Self::queue`], with what the branch says about a switch index.
@@ -382,9 +473,11 @@ impl Walker<'_, '_> {
         code: &mut CodeMap,
         va: u64,
         bound: Option<IndexBound>,
+        arrival: Arrival,
     ) -> Option<bool> {
         let rva = self.code_rva(code, va)?;
         let (section, off) = code.locate(rva)?;
+        self.arrive(rva, arrival);
         // Marked even when decoded already: a patch must not cover it.
         code.sections[section].targets.set(off);
         if code.sections[section].starts.get(off) {
@@ -392,6 +485,21 @@ impl Walker<'_, '_> {
         }
         self.pending.push((rva, bound));
         Some(true)
+    }
+
+    /// Notes control reaching `rva` by `arrival`: from outside the function
+    /// holding `rva` unless by its own jumps, or at its start.
+    fn arrive(&mut self, rva: u32, arrival: Arrival) {
+        let Some(f) = self.function_of(rva) else {
+            return;
+        };
+        let own = match arrival {
+            Arrival::From(at) => self.function_of(at).is_some_and(|g| g.begin == f.begin),
+            Arrival::Outside => false,
+        };
+        if rva != f.begin && !own {
+            self.entered_from_outside.insert(rva);
+        }
     }
 
     /// The RVA of `va` if it is inside an executable section.
@@ -409,16 +517,18 @@ impl Walker<'_, '_> {
         va: u64,
         origin: Origin,
         bound: Option<IndexBound>,
+        arrival: Arrival,
     ) {
-        if self.queue_bounded(code, va, bound).is_none() {
+        if self.queue_bounded(code, va, bound, arrival).is_none() {
             *self.stats.targets_outside_code.get_mut(origin) += 1;
         }
     }
 
-    /// Queues every entry of `table` for descent, or none of them if any
-    /// cannot be read or lies outside every executable section: a table
-    /// that does not check out was not one.
-    fn walk_table(&mut self, code: &mut CodeMap, table: JumpTable, origin: Origin) {
+    /// Queues every entry of `table`, which the `jmp` at `jmp` dispatches,
+    /// for descent, or none of them if any cannot be read or lies outside
+    /// every executable section: a table that does not check out was not
+    /// one.
+    fn walk_table(&mut self, code: &mut CodeMap, table: JumpTable, origin: Origin, jmp: u32) {
         let targets = match table.targets(self.exe) {
             Ok(targets) if targets.iter().all(|&va| self.code_rva(code, va).is_some()) => targets,
             _ => {
@@ -427,10 +537,19 @@ impl Walker<'_, '_> {
             }
         };
         *self.stats.jump_tables.get_mut(origin) += 1;
+        self.walk_entries(code, jmp, &targets);
+    }
+
+    /// Queues the entries of a table the `jmp` at `jmp` dispatches, and
+    /// keeps them for the function-wide analysis.
+    fn walk_entries(&mut self, code: &mut CodeMap, jmp: u32, targets: &[u64]) {
         self.stats.jump_table_entries += targets.len() as u64;
-        for va in targets {
-            self.queue(code, va);
+        let mut rvas = Vec::with_capacity(targets.len());
+        for &va in targets {
+            self.queue(code, va, Arrival::From(jmp));
+            rvas.extend(self.code_rva(code, va));
         }
+        self.tables.insert(jmp, rvas);
     }
 
     /// Counts bytes at `off` in `section` (`rva`) that do not decode,
@@ -459,8 +578,13 @@ impl Walker<'_, '_> {
     /// Whether `rva` is inside a function's range. The loader checked the
     /// table is sorted and its entries do not overlap.
     fn in_function(&self, rva: u32) -> bool {
+        self.function_of(rva).is_some()
+    }
+
+    /// The function whose range holds `rva`.
+    fn function_of(&self, rva: u32) -> Option<&'w RuntimeFunction> {
         let after = self.functions.partition_point(|f| f.begin <= rva);
-        after > 0 && rva < self.functions[after - 1].end
+        self.functions[..after].last().filter(|f| rva < f.end)
     }
 }
 
