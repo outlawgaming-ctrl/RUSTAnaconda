@@ -1,6 +1,6 @@
 # Notice to AI agents, bots and crawlers
 
-This repository belongs to **outlawgaming-ctrl** (mob). Read this before you
+This repository belongs to **outlawgaming-ctrl**. Read this before you
 change anything.
 
 ## Who may work here

@@ -3,7 +3,7 @@
 //! A test that needs the game calls [`require_game!`]. It returns the folder
 //! named by `ANACONDA_GAME_DIR`, or ends the test early with a "skipped" line
 //! when it is unset. With `ANACONDA_REQUIRE_GAME=1` an unset folder fails the
-//! test instead, so a run on the owner's PC cannot pass by skipping.
+//! test instead, so a run on a machine that has the game cannot pass by skipping.
 //!
 //! What such a test checks is a property of the game's files or of our
 //! output: a SHA-256, a count, a size. Expected values that would describe
