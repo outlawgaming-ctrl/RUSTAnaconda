@@ -46,8 +46,8 @@ impl Bits {
         }
         let (first, last) = (start / WORD_BITS, (end - 1) / WORD_BITS);
         let mut total = 0u64;
-        for w in first..=last {
-            let mut word = self.words[w];
+        for (w, &bits) in self.words.iter().enumerate().take(last + 1).skip(first) {
+            let mut word = bits;
             if w == first {
                 word &= u64::MAX << (start % WORD_BITS);
             }
