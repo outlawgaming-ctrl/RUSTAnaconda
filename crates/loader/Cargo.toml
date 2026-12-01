@@ -7,6 +7,10 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+# The hand-built test executables (src/testpe.rs), for other crates' tests.
+testpe = []
+
 [dev-dependencies]
 anaconda-harness = { path = "../harness" }
 

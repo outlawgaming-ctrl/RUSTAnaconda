@@ -573,16 +573,8 @@ mod tests {
                 "xmem.dll!XMemFree",
                 TestPe::SLOTS_RVA + THUNK_SIZE,
             ),
-            (
-                "Ordinals.dll",
-                "ordinals.dll!#7",
-                TestPe::DATA_RVA + testpe::ORDINAL_SLOTS,
-            ),
-            (
-                "Late.dll",
-                "late.dll!LateCall",
-                TestPe::DATA_RVA + testpe::DELAY_SLOTS,
-            ),
+            ("Ordinals.dll", "ordinals.dll!#7", TestPe::ORDINAL_SLOT_RVA),
+            ("Late.dll", "late.dll!LateCall", TestPe::DELAY_SLOT_RVA),
         ];
         let want: Vec<_> = want
             .into_iter()

@@ -195,6 +195,24 @@ mod tests {
     }
 
     #[test]
+    fn with_code_puts_the_code_at_the_start_of_text() {
+        const CODE: [u8; 3] = [0x90, 0x90, 0xc3]; // nop; nop; ret
+        let file = TestPe::new().with_code(&CODE).build();
+        let image = Executable::parse(&file)
+            .unwrap()
+            .map(TestPe::IMAGE_BASE)
+            .unwrap();
+        let text = TestPe::TEXT_RVA as usize;
+        assert_eq!(image.bytes[text..text + CODE.len()], CODE);
+    }
+
+    #[test]
+    #[should_panic(expected = "do not fit")]
+    fn with_code_refuses_code_larger_than_text() {
+        let _ = TestPe::new().with_code(&[0xcc; TestPe::MAX_CODE + 1]);
+    }
+
+    #[test]
     fn map_copies_the_headers() {
         let file = TestPe::new().build();
         let exe = Executable::parse(&file).unwrap();
