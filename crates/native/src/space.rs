@@ -304,7 +304,14 @@ mod tests {
     #[test]
     fn protect_takes_whole_pages_inside_the_space_only() {
         let mut s = Space::reserve(0, 2 * PAGE_SIZE, Placement::Moved).unwrap();
-        for bad in [1..PAGE_SIZE, 0..PAGE_SIZE + 1, 0..3 * PAGE_SIZE] {
+        for bad in [
+            1..PAGE_SIZE,
+            0..PAGE_SIZE + 1,
+            0..3 * PAGE_SIZE,
+            // Whole pages, inside, but inverted: not an empty range to skip.
+            #[allow(clippy::reversed_empty_ranges)]
+            (2 * PAGE_SIZE..PAGE_SIZE),
+        ] {
             let e = s.protect(bad.clone(), Protection::ReadOnly).unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
         }

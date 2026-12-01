@@ -319,6 +319,28 @@ mod tests {
     }
 
     #[test]
+    fn a_slot_outside_the_image_is_refused_not_written() {
+        let file = TestPe::new().with_imports().build();
+        let mut exe = Executable::parse(&file).unwrap();
+        // The loader checked every slot, but these fields are public.
+        const LAST_WORD: u32 = 4;
+        exe.imports[0].functions[0].slot_rva = exe.size_of_image - LAST_WORD;
+        let e = load(
+            &exe,
+            &HostTable::new(),
+            Placement::Moved,
+            Arc::new(StubLog::new(anaconda_stub::Policy::Log)),
+            Arc::new(HatchTally::new()),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(e, Error::Image(LoadError::Malformed { .. })),
+            "{e}"
+        );
+        assert!(e.to_string().contains("outside the image"), "{e}");
+    }
+
+    #[test]
     fn a_wx_section_is_refused_before_anything_is_reserved() {
         let file = TestPe::new().build();
         let mut exe = Executable::parse(&file).unwrap();
