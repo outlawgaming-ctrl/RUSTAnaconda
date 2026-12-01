@@ -1,0 +1,26 @@
+name: ci
+on:
+  # Pushes to main and pull requests only.
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      # Unit tests of the pull request data check (Python standard library).
+      - run: python3 -I tools/pr-check/test_pr_check.py
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --no-fail-fast
+  windows:
+    # The console's platform is Windows-shaped; the host will be too.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --no-fail-fast
