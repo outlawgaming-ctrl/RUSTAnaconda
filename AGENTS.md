@@ -43,6 +43,9 @@ call.
   traffic, and compare against the local baseline.
 - **Say what was checked.** Every report states whether the work was compiled,
   unit tested, run in the game, or seen by a person.
+- **Use the tool kit.** Claude Code sessions follow
+  [tools/claude-kit/RULES.md](tools/claude-kit/RULES.md) for the installed
+  tools (graphify, Serena, claude-mem, workers).
 
 ## Build and test
 
