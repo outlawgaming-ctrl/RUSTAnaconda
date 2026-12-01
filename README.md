@@ -16,7 +16,11 @@ VRAM, following the plan in [docs/design.md](docs/design.md).
 > are captured and compared (`anaconda-compare`), and tests that need the
 > game read its path from the environment and store nothing
 > (`anaconda-harness`). A stand-in title runs all of it end to end with no
-> game data. Nothing has run in a game yet.
+> game data.
+> Step 1 has started: `anaconda-loader` loads a console executable's
+> headers, imports, relocations and TLS and lays it out at any base (tested
+> on hand-built files, and checked locally on a real title through
+> `ANACONDA_GAME_DIR`). Nothing has run in a game yet.
 
 ## AI agents
 
@@ -38,6 +42,7 @@ your machine. See [DATA-RULES.md](DATA-RULES.md).
 | `crates/measure` | `anaconda-measure`: bytes copied per frame by category, unchanged and dirty bytes, escape hatches, per-thread time; summaries saved as a JSON baseline and compared |
 | `crates/compare` | `anaconda-compare`: frame capture naming, per-pixel diff with a tolerance, side-by-side sheet, blink image, and frame N of two builds' capture folders |
 | `crates/harness` | `anaconda-harness`: tests against the player's game folder from `ANACONDA_GAME_DIR`; skip when unset (fail with `ANACONDA_REQUIRE_GAME=1`); hashes and counts, never pictures |
+| `crates/loader` | `anaconda-loader`: the executable loader. Reads x86-64 PE32+ headers, sections, imports and delay imports, base relocations and TLS with every read bounds-checked; lays the image out at any base; splits imports into host functions and loud stubs. `anaconda-loader census <exe>` prints it all |
 | `crates/host` | `anaconda-host`: the host program. Owns the run's switches, stub log and recorder; for now runs the stand-in title (`--synthetic`) |
 | `games/<sha256>/` | Per-game `hooks.toml` and regression `test.toml` files. The only per-game files in git |
 | `tools/pr-check` | Pull request check against DATA-RULES.md, run by the `pr-check` workflow |

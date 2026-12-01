@@ -34,6 +34,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "anaconda-loader"
+version = "0.0.0"
+dependencies = [
+ "anaconda-harness",
+]
+
+[[package]]
 name = "anaconda-measure"
 version = "0.0.0"
 dependencies = [
