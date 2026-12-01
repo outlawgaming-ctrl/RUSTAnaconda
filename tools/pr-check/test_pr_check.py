@@ -3,6 +3,7 @@
     python3 -I tools/pr-check/test_pr_check.py
 """
 
+import base64
 import os
 import sys
 import unittest
@@ -115,6 +116,18 @@ class PatchRule(unittest.TestCase):
                 problems = run_check(files=[changed(path, patch=None)])
                 self.assertEqual(len(problems), 1, problems)
                 self.assertIn("no diff", problems[0])
+
+    def test_large_text_is_checked_in_full(self):
+        clean = dict(changed("crates/x/tables.rs", patch=None), **{pr_check.FULL_TEXT: "pub const A: u8 = 1;"})
+        self.assertEqual(run_check(files=[clean]), [])
+        secret = dict(changed("crates/x/tables.rs", patch=None), **{pr_check.FULL_TEXT: f"// {SECRET}"})
+        problems = run_check(files=[secret], hashes=WordRule.HASHES)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("text of crates/x/tables.rs", problems[0])
+
+    def test_non_text_without_patch_fails(self):
+        binary = dict(changed("crates/x/dump.bin", patch=None), **{pr_check.FULL_TEXT: None})
+        self.assertIn("not UTF-8 text", run_check(files=[binary])[0])
 
     def test_doc_image_and_unchanged_rename_pass(self):
         rename = dict(changed("crates/x/b.rs", patch=None, status="renamed"), changes=0)
@@ -247,6 +260,68 @@ class Main(unittest.TestCase):
 
         def get(path):
             return [{"sha": "no commit object"}] if "/commits?" in path else commits_bad(path)
+
+        self.assertEqual(self.quiet_main(self.ENV, get), 2)
+
+    def blob_get(self, files, blobs, sizes=None):
+        """A fake API whose tree holds `files` with blob shas, and whose
+        blobs endpoint serves `blobs` (sha -> bytes); records blob reads."""
+        sizes = sizes or {}
+        tree = {
+            "truncated": False,
+            "tree": [
+                {"path": f["filename"], "type": "blob", "size": sizes.get(f["filename"], 5), "sha": "sha-" + f["filename"].replace("/", "-")}
+                for f in files
+            ],
+        }
+        base = self.fake_get(files, tree=tree)
+        reads = []
+
+        def get(path):
+            if "/git/blobs/" in path:
+                sha = path.rsplit("/", 1)[1]
+                reads.append(sha)
+                return {"encoding": "base64", "content": base64.b64encode(blobs[sha]).decode()}
+            return base(path)
+
+        return get, reads
+
+    def test_large_text_file_is_read_and_checked(self):
+        files = [changed("crates/x/tables.rs", patch=None)]
+        get, reads = self.blob_get(files, {"sha-crates-x-tables.rs": b"pub const A: u8 = 1;\n"})
+        self.assertEqual(self.quiet_main(self.ENV, get), 0)
+        self.assertEqual(reads, ["sha-crates-x-tables.rs"])
+
+    def test_large_binary_file_fails(self):
+        files = [changed("crates/x/tables.rs", patch=None)]
+        get, _ = self.blob_get(files, {"sha-crates-x-tables.rs": b"\xff\xfe\x00binary"})
+        self.assertEqual(self.quiet_main(self.ENV, get), 1)
+
+    def test_files_with_a_patch_or_over_the_limit_are_not_read(self):
+        files = [changed("a.rs"), changed("crates/x/big.rs", patch=None)]
+        get, reads = self.blob_get(files, {}, sizes={"crates/x/big.rs": pr_check.MAX_FILE_BYTES + 1})
+        self.assertEqual(self.quiet_main(self.ENV, get), 1)
+        self.assertEqual(reads, [])
+
+    def test_api_cannot_supply_the_full_text(self):
+        # A file list entry that already carries the key is not trusted.
+        planted = dict(changed("crates/x/dump.bin", patch=None), **{pr_check.FULL_TEXT: "clean"})
+        get, _ = self.blob_get([planted], {"sha-crates-x-dump.bin": b"\xff\x00"})
+        self.assertEqual(self.quiet_main(self.ENV, get), 1)
+
+    def test_fetch_drops_a_planted_full_text_it_did_not_read(self):
+        planted = dict(changed("crates/x/big.rs", patch=None), **{pr_check.FULL_TEXT: "clean"})
+        get, reads = self.blob_get([planted], {}, sizes={"crates/x/big.rs": pr_check.MAX_FILE_BYTES + 1})
+        _, files, _, _ = pr_check.fetch(get, "o/r", "7")
+        self.assertEqual(reads, [])
+        self.assertNotIn(pr_check.FULL_TEXT, files[0])
+
+    def test_bad_blob_response_fails_closed(self):
+        files = [changed("crates/x/tables.rs", patch=None)]
+        base = self.fake_get(files, tree={"truncated": False, "tree": [{"path": "crates/x/tables.rs", "type": "blob", "size": 5, "sha": "s"}]})
+
+        def get(path):
+            return {"message": "Not Found"} if "/git/blobs/" in path else base(path)
 
         self.assertEqual(self.quiet_main(self.ENV, get), 2)
 
