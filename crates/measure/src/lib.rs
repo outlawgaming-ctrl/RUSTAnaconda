@@ -11,6 +11,10 @@
 //! - the bytes the Rust heap and the whole process hold ([`memory`]);
 //! - and, once a second, how evenly frames were presented ([`pace`]).
 //!
+//! Title threads cannot reach the frame loop's `&mut Recorder`, so they count
+//! their hatches in a shared [`HatchTally`], which [`Recorder::absorb`] folds
+//! in at the end of each frame and of the run.
+//!
 //! [`Recorder::summary`] turns that into a [`Summary`]: mean, p95, max and
 //! total per counter. The host stamps it with its build id. A summary saved
 //! from a known-good run is the baseline; [`compare`] lists what got worse. Summaries hold game behaviour, so they
@@ -26,6 +30,7 @@ pub use utc::utc_now;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Switch naming the file a run writes its [`Summary`] to. The host reads it;
 /// a program that starts another one (the regression runner) sets it.
@@ -72,10 +77,15 @@ pub enum Hatch {
     ReadbackDropped,
     /// A placeholder or neutral texture drawn instead of the real one.
     PlaceholderTexture,
+    /// An unimplemented console function that returned a value under
+    /// `ANACONDA_STUBS=log` (its declared failure, else 0) so the run could
+    /// go on. Deleted in step 11, when the stub report is empty.
+    StubReturned,
 }
 
 impl Hatch {
-    pub const ALL: [Hatch; 7] = [
+    /// Every hatch, in declaration order: `ALL[h.index()] == h`.
+    pub const ALL: [Hatch; 8] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -83,7 +93,47 @@ impl Hatch {
         Hatch::CopySkipped,
         Hatch::ReadbackDropped,
         Hatch::PlaceholderTexture,
+        Hatch::StubReturned,
     ];
+
+    /// The hatch's position in [`Self::ALL`].
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Hatch counts from threads that cannot reach the [`Recorder`], such as
+/// title threads: one atomic counter per hatch. The run owns it and passes
+/// it to whoever counts (an `Arc`, not a static); [`Recorder::absorb`] moves
+/// its counts into the current frame.
+#[derive(Debug, Default)]
+pub struct HatchTally {
+    counts: [AtomicU64; Hatch::ALL.len()],
+}
+
+impl HatchTally {
+    /// A tally with every count at zero.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records one use of `hatch`. Safe to call from any thread.
+    pub fn add(&self, hatch: Hatch) {
+        // Relaxed: each count is independent and only its total matters; the
+        // atomic add itself loses no update.
+        self.counts[hatch.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Uses of `hatch` not yet absorbed.
+    pub fn get(&self, hatch: Hatch) -> u64 {
+        self.counts[hatch.index()].load(Ordering::Relaxed)
+    }
+
+    /// Uses of `hatch` not yet absorbed, setting its count back to zero in
+    /// the same atomic step, so an `add` racing with it is never lost.
+    fn take(&self, hatch: Hatch) -> u64 {
+        self.counts[hatch.index()].swap(0, Ordering::Relaxed)
+    }
 }
 
 /// The counters of one frame.
@@ -131,6 +181,18 @@ impl Recorder {
     /// Records one use of an escape hatch.
     pub fn hatch(&mut self, hatch: Hatch) {
         *self.current.hatches.entry(hatch).or_default() += 1;
+    }
+
+    /// Moves the counts of `tally` into the current frame. Called at the end
+    /// of each frame and at the end of the run, so hatches from title
+    /// threads land in the frame they happened in (or the one after).
+    pub fn absorb(&mut self, tally: &HatchTally) {
+        for hatch in Hatch::ALL {
+            let n = tally.take(hatch);
+            if n > 0 {
+                *self.current.hatches.entry(hatch).or_default() += n;
+            }
+        }
     }
 
     /// Records CPU time a named thread spent in this frame.
@@ -605,6 +667,58 @@ mod tests {
             !w.iter().any(|w| w.counter == "mem.host_rss_bytes"),
             "{w:?}"
         );
+    }
+
+    #[test]
+    fn hatch_index_matches_all() {
+        for (i, h) in Hatch::ALL.into_iter().enumerate() {
+            assert_eq!(h.index(), i, "{h:?}");
+        }
+    }
+
+    #[test]
+    fn hatch_tally_sums_counts_from_four_threads() {
+        const THREADS: u64 = 4;
+        const ADDS: u64 = 10_000;
+        let tally = HatchTally::new();
+        std::thread::scope(|s| {
+            for _ in 0..THREADS {
+                s.spawn(|| {
+                    for _ in 0..ADDS {
+                        tally.add(Hatch::StubReturned);
+                    }
+                });
+            }
+        });
+        assert_eq!(tally.get(Hatch::StubReturned), THREADS * ADDS);
+        assert_eq!(tally.get(Hatch::DrawDropped), 0);
+    }
+
+    #[test]
+    fn absorb_moves_tally_counts_into_the_current_frame() {
+        let tally = HatchTally::new();
+        let mut r = Recorder::new();
+        tally.add(Hatch::StubReturned);
+        tally.add(Hatch::StubReturned);
+        r.hatch(Hatch::StubReturned);
+        r.absorb(&tally);
+        assert_eq!(
+            tally.get(Hatch::StubReturned),
+            0,
+            "absorb empties the tally"
+        );
+        r.end_frame();
+        // An empty tally adds nothing, not even a zero entry.
+        r.absorb(&tally);
+        r.end_frame();
+        assert_eq!(r.frames()[0].hatches[&Hatch::StubReturned], 3);
+        assert!(r.frames()[1].hatches.is_empty());
+        assert_eq!(r.summary().stats["hatch.StubReturned"].total, 3.0);
+        // Absorbed after the last end_frame (a title thread's hatch on the
+        // way out), the count still reaches the summary.
+        tally.add(Hatch::StubReturned);
+        r.absorb(&tally);
+        assert_eq!(r.summary().stats["hatch.StubReturned"].total, 4.0);
     }
 
     #[test]
