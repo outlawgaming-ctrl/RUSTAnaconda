@@ -25,7 +25,9 @@
 //! calls stubs with no spare argument for host state, so a stub finds the
 //! innermost enter of its thread through the thread-local `INNERMOST`. The
 //! Site itself carries the run's shared state (stub log and hatch tally), so
-//! nothing else is reached that way.
+//! nothing else is reached that way. The patch-site handler
+//! ([`crate::fault`]) reads `INNERMOST` too, only to find the enter to
+//! abandon to; its own state comes through its trampoline, as a Site's does.
 
 use crate::run_end::{Stop, StopReason};
 use crate::table::Failure;
@@ -171,6 +173,49 @@ fn innermost_with(stop: Stop) -> *mut EnterFrame {
     frame
 }
 
+/// Whether this thread is inside an [`enter`]. Title code running on a
+/// thread that is not was started by a thread the host did not create.
+#[cfg_attr(not(windows), allow(dead_code))] // used by the Windows fault handler
+pub(crate) fn in_enter() -> bool {
+    !INNERMOST.with(Cell::get).is_null()
+}
+
+/// The registers a fault handler sets so the faulting thread resumes in
+/// `anaconda_title_abandon`, which returns from its innermost enter.
+#[cfg_attr(not(windows), allow(dead_code))] // used by the Windows fault handler
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Redirect {
+    pub rip: u64,
+    pub rsp: u64,
+    /// The enter frame abandon reads.
+    pub rcx: u64,
+    /// What that enter returns in rax.
+    pub rdx: u64,
+}
+
+/// Records `stop` in this thread's innermost enter and returns where a
+/// fault handler resumes the thread to abandon to it: rsp at the slot
+/// enter's `call` pushed, which abandon rewrites, so it stays a leaf. With
+/// no enter, aborts naming `stop` ([`innermost_with`]). `None`, recording
+/// nothing, when that enter is already being abandoned (a fault on the
+/// way out): the caller passes the fault on.
+#[cfg_attr(not(windows), allow(dead_code))] // used by the Windows fault handler
+pub(crate) fn abandon_from_fault(stop: Stop) -> Option<Redirect> {
+    let frame = INNERMOST.with(Cell::get);
+    // SAFETY: INNERMOST holds a live frame or null.
+    if !frame.is_null() && unsafe { (*frame).stop.is_some() } {
+        return None;
+    }
+    let frame = innermost_with(stop);
+    Some(Redirect {
+        rip: anaconda_title_abandon as *const () as u64,
+        // SAFETY: as above; enter's assembly wrote rsp before title code ran.
+        rsp: unsafe { (*frame).rsp } - RETURN_ADDRESS,
+        rcx: frame as u64,
+        rdx: 0,
+    })
+}
+
 /// The message of a panic payload.
 fn panic_text(payload: &(dyn Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
@@ -192,7 +237,14 @@ extern "win64" {
         frame_rsp: *mut u64,
     ) -> u64;
     fn anaconda_stub_entry();
+    // Reached only by jumps and redirected faults, never called from Rust.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn anaconda_title_abandon();
 }
+
+/// Bytes of a return address ([`return_address!`] in the assembly).
+#[cfg_attr(not(windows), allow(dead_code))] // used by the Windows fault handler
+const RETURN_ADDRESS: u64 = 8;
 
 // Unwind directives, written once for both object formats.
 #[cfg(windows)]
@@ -478,6 +530,32 @@ global_asm!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fault_abandons_to_the_innermost_enter_once() {
+        let mut frame = EnterFrame {
+            rsp: 0x1000,
+            stop: None,
+        };
+        let at = ptr::addr_of_mut!(frame);
+        let outer = INNERMOST.with(|i| i.replace(at));
+        let first = Stop::Stopped(StopReason::IslandFault { rva: 1 });
+        let to = abandon_from_fault(first.clone());
+        // On the way out a second fault is passed on, keeping the first.
+        let again = abandon_from_fault(Stop::Stopped(StopReason::IslandFault { rva: 2 }));
+        let inside = in_enter();
+        INNERMOST.with(|i| i.set(outer));
+        let want = Redirect {
+            rip: anaconda_title_abandon as *const () as u64,
+            rsp: 0x1000 - RETURN_ADDRESS,
+            rcx: at as u64,
+            rdx: 0,
+        };
+        assert_eq!(to, Some(want));
+        assert_eq!(again, None);
+        assert!(inside && !in_enter());
+        assert_eq!(frame.stop, Some(first));
+    }
 
     #[test]
     fn panic_text_reads_str_and_string_payloads() {

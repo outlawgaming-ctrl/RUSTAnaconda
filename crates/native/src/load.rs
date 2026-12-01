@@ -2,6 +2,7 @@
 //! its entry point.
 
 use crate::entry::{self, Bridge, Site};
+use crate::fault::Faults;
 use crate::patch::{self, Applied, PatchError, Patching};
 use crate::plan::{SlotPlan, Target};
 use crate::run_end::{Outcome, RunEnd, StopReason};
@@ -76,7 +77,20 @@ pub struct ArenaSize {
 }
 
 /// An executable mapped, bound, patched and protected in this process.
+///
+/// Fields drop in order: the patch-site handler is removed before its
+/// state and code are freed.
+///
+/// shortcut: removing a vectored handler does not wait for a call of it
+/// already running on another thread, which could then read freed state;
+/// safe while images are not dropped as other threads raise exceptions
+/// (one image per run). Revisit when title threads arrive (step 1, TLS and
+/// threads), before any image is unloaded during a run.
 pub struct Loaded {
+    #[cfg(windows)]
+    _handler: crate::fault::veh::Registration,
+    /// The patch-site handler's state: its trampoline holds the address.
+    _faults: Box<Faults>,
     space: Space,
     /// The stubs' sites: their trampolines hold their addresses.
     _sites: Box<[Site]>,
@@ -199,7 +213,8 @@ pub fn load(
     let image_len = exe.size_of_image as usize;
     let arena_at = whole_pages(image_len);
     let arena = ArenaSize {
-        trampolines: thunk::arena_size(plan.stub_count()),
+        // The last slot is the patch-site handler's trampoline.
+        trampolines: thunk::arena_size(plan.stub_count() + 1),
         island: patching.plan.island_size(),
     };
     let arena_len = arena.trampolines + arena.island;
@@ -226,6 +241,23 @@ pub fn load(
     bind(image, trampolines, base + arena_at as u64, &plan, &sites)?;
     let island_base = base + (arena_at + arena.trampolines) as u64;
     let applied = patch::apply(image, base, island, island_base, patching, &bridge.hatches)?;
+    let faults = Box::new(Faults::new(
+        patching.plan,
+        base..base + image_len as u64,
+        island_base,
+    ));
+    // Off Windows the slot stays empty: nothing is registered there.
+    #[cfg(windows)]
+    let handler_at = thunk::trampoline_offset(plan.stub_count());
+    #[cfg(windows)]
+    trampolines[handler_at..handler_at + TRAMPOLINE_SIZE].copy_from_slice(
+        &thunk::encode_handler_trampoline(
+            &*faults as *const Faults as u64,
+            crate::fault::veh::fault_hit as *const () as u64,
+        ),
+    );
+    #[cfg(windows)]
+    let handler_va = base + (arena_at + handler_at) as u64;
 
     for (range, protection) in regions {
         space
@@ -238,7 +270,15 @@ pub fn load(
     space
         .flush_code()
         .map_err(os("flushing the instruction cache"))?;
+    // SAFETY: the trampoline was written above and is now executable; the
+    // Loaded keeps `faults` and the space until the registration drops.
+    #[cfg(windows)]
+    let handler = unsafe { crate::fault::veh::Registration::register(handler_va) }
+        .map_err(os("registering the patch-site handler"))?;
     Ok(Loaded {
+        #[cfg(windows)]
+        _handler: handler,
+        _faults: faults,
         entry: base + u64::from(exe.entry_rva),
         moved: base != exe.image_base,
         space,

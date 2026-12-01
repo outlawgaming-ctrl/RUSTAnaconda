@@ -16,6 +16,7 @@
 //! | [`table`] | the host table and declared stub failures (pure) |
 //! | [`plan`] | what each import slot will hold (pure) |
 //! | [`patch`] | the patch plan applied to the mapped image, and its island |
+//! | [`fault`] | the patch-site handler: trap sites, island faults, foreign threads |
 //! | [`space`] | the title's address space: Windows and unix backends |
 //! | [`entry`] | the assembly crossings: stub entry, enter, abandon |
 //! | [`mod@load`] | map, bind, protect; run the entry point |
@@ -30,6 +31,7 @@
 compile_error!("anaconda-native runs x86-64 title code natively, so it needs an x86-64 host");
 
 pub mod entry;
+pub mod fault;
 pub mod load;
 pub mod patch;
 pub mod plan;

@@ -50,7 +50,7 @@ pub fn render(plan: &PatchPlan, slot: Option<TlsSlot>) -> String {
     );
     let _ = writeln!(
         out,
-        "traps needing the patch-site handler (PR 5 of the step 1 design): {}",
+        "traps sent to their island routine by the patch-site handler: {}",
         c.trap
     );
     let _ = writeln!(

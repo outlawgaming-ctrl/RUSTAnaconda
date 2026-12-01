@@ -19,12 +19,14 @@
 //! trampolines in the arena right after the image, so every `jmp rel32`
 //! reaches (both are well inside ±2 GiB).
 //!
+//! A trap's routine goes in the island too, with its jump back to the end
+//! of the site; the site keeps its `int3`, from which the patch-site
+//! handler ([`crate::fault`]) sends rip to the routine.
+//!
 //! The island has no unwind data. Only `clzero`'s routine can fault there
 //! ([`anaconda_scan::routine`]), and such a fault is not the original's:
-//! the title's handlers cannot see it. The patch-site vectored handler
-//! (PR 5 of the step 1 design) must treat a fault whose rip is in the
-//! island as a stop naming the site, found from
-//! [`PatchPlan::island_layout`], before frame-based dispatch walks on.
+//! the title's handlers cannot see it. The patch-site handler stops the
+//! run naming the site before frame-based dispatch walks on.
 
 use anaconda_loader::Executable;
 use anaconda_measure::{Hatch, HatchTally};
@@ -188,6 +190,27 @@ pub fn apply(
             });
         }
         let site_va = image_base + u64::from(p.rva);
+        // An island patch's routine and moved bytes, or a trap's routine,
+        // with the jump back to the end of `expect`.
+        let routine_va = match (p.island_code(), offset) {
+            (Some(code), Some(offset)) => {
+                let routine_va = island_base + offset as u64;
+                let back = jmp_rel32(
+                    routine_va + code.len() as u64,
+                    site_va + p.expect.len() as u64,
+                )
+                .ok_or(PatchError::OutOfReach { rva: p.rva })?;
+                island_writes.push((offset, [code.as_slice(), &back].concat()));
+                Some(routine_va)
+            }
+            (None, None) => None,
+            _ => {
+                return Err(PatchError::Plan(format!(
+                    "no island room for the patch at {:#x}",
+                    p.rva
+                )))
+            }
+        };
         let bytes = match p.kind {
             PatchKind::InPlace | PatchKind::Trap => p.replace.clone(),
             PatchKind::TlsSlot { .. } => {
@@ -198,18 +221,11 @@ pub fn apply(
                     .ok_or_else(|| PatchError::Plan(format!("bad TLS patch at {:#x}", p.rva)))?
             }
             PatchKind::Island { .. } => {
-                let offset = offset.ok_or_else(|| {
+                let routine_va = routine_va.ok_or_else(|| {
                     PatchError::Plan(format!("no island room for the patch at {:#x}", p.rva))
                 })?;
-                let routine_va = island_base + offset as u64;
-                let out_of_reach = PatchError::OutOfReach { rva: p.rva };
-                let back = jmp_rel32(
-                    routine_va + p.replace.len() as u64,
-                    site_va + p.expect.len() as u64,
-                )
-                .ok_or_else(|| out_of_reach.clone())?;
-                let jump = jmp_rel32(site_va, routine_va).ok_or(out_of_reach)?;
-                island_writes.push((offset, [p.replace.as_slice(), &back].concat()));
+                let jump =
+                    jmp_rel32(site_va, routine_va).ok_or(PatchError::OutOfReach { rva: p.rva })?;
                 let mut site = vec![INT3; p.expect.len()];
                 site[..JMP_REL32_SIZE].copy_from_slice(&jump);
                 site
@@ -337,6 +353,47 @@ mod tests {
         assert_eq!(island[..6], [0x90, 0xb8, 0x01, 0x00, 0x00, 0x00]);
         let back = jmp_rel32(island_base + 6, BASE + u64::from(ISLAND_RVA) + 8).unwrap();
         assert_eq!(island[6..11], back);
+    }
+
+    #[test]
+    fn a_trap_keeps_its_int3_and_gets_its_routine_with_a_jump_back() {
+        // `clzero` alone at the island patch's site, as a trap.
+        let clzero = &CLZERO_MOV[..3];
+        let p = plan(vec![Patch {
+            rva: ISLAND_RVA,
+            expect: clzero.to_vec(),
+            replace: vec![INT3, 0x01, 0xfc],
+            kind: PatchKind::Trap,
+            sweep_only: false,
+        }]);
+        let host = HostIsa::default();
+        let patching = Patching {
+            plan: &p,
+            tls_slot: None,
+            host: &host,
+        };
+        let mut image = image();
+        let mut island = vec![0u8; PAGE_SIZE];
+        let island_base = BASE + 0x1000;
+        let applied = apply(
+            &mut image,
+            BASE,
+            &mut island,
+            island_base,
+            &patching,
+            &HatchTally::new(),
+        )
+        .unwrap();
+        assert_eq!(applied.trap_sites, [ISLAND_RVA]);
+        assert_eq!(image[ISLAND_RVA as usize..][..3], [INT3, 0x01, 0xfc]);
+        let routine = anaconda_scan::routine::routine_for(clzero).unwrap();
+        assert_eq!(island[..routine.len()], routine[..]);
+        let back = jmp_rel32(
+            island_base + routine.len() as u64,
+            BASE + u64::from(ISLAND_RVA) + 3,
+        )
+        .unwrap();
+        assert_eq!(island[routine.len()..][..JMP_REL32_SIZE], back);
     }
 
     #[test]
