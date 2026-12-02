@@ -36,6 +36,7 @@ use anaconda_native::HostTable;
 
 #[cfg(windows)]
 mod modules;
+mod registry;
 mod startup;
 
 /// The kernel functions forwarded to the host's `kernel32.dll`, from
@@ -306,6 +307,7 @@ pub fn table<'a>(dlls: impl IntoIterator<Item = &'a ImportDll>) -> HostTable {
     #[cfg(not(windows))]
     let mut table = HostTable::new();
     startup::serve(&mut table, dlls.iter().copied());
+    registry::serve(&mut table, dlls.iter().copied());
     #[cfg(windows)]
     modules::serve(&mut table, dlls);
     table

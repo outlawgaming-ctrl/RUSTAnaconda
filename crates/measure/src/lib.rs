@@ -116,13 +116,17 @@ pub enum Hatch {
     /// has it loaded. Counted once per such call. Removed when every
     /// console DLL the title names is served.
     ModuleNotServed,
+    /// The title opened a registry key the host does not serve, and was
+    /// told it is missing, where the console may have it. Counted once per
+    /// such open. Removed when every key the title reads is served.
+    RegistryKeyNotServed,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 16] = [
+    pub const ALL: [Hatch; 17] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -139,6 +143,7 @@ impl Hatch {
         Hatch::TlsCallbackListChanged,
         Hatch::AtExitDropped,
         Hatch::ModuleNotServed,
+        Hatch::RegistryKeyNotServed,
     ];
 
     /// The hatch's position in [`Self::ALL`].
