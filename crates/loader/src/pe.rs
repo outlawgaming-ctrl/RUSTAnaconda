@@ -45,6 +45,7 @@ pub(crate) mod opt {
     pub const FILE_ALIGNMENT: usize = 0x24;
     pub const SIZE_OF_IMAGE: usize = 0x38;
     pub const SIZE_OF_HEADERS: usize = 0x3c;
+    pub const SIZE_OF_STACK_RESERVE: usize = 0x48;
     pub const SUBSYSTEM: usize = 0x44;
     pub const NUMBER_OF_RVA_AND_SIZES: usize = 0x6c;
     pub const DATA_DIRECTORIES: usize = 0x70;
@@ -222,6 +223,8 @@ pub struct Executable<'a> {
     pub size_of_headers: u32,
     /// Windows subsystem number.
     pub subsystem: u16,
+    /// Bytes of stack the main thread reserves.
+    pub stack_reserve: u64,
     /// The data directories present in the header.
     pub directories: Vec<DataDirectory>,
     /// The sections, in header order.
@@ -294,6 +297,7 @@ impl<'a> Executable<'a> {
             size_of_image: field32(opt::SIZE_OF_IMAGE)?,
             size_of_headers: field32(opt::SIZE_OF_HEADERS)?,
             subsystem: b.u16(opt_at + opt::SUBSYSTEM, "optional header")?,
+            stack_reserve: b.u64(opt_at + opt::SIZE_OF_STACK_RESERVE, "optional header")?,
             directories,
             sections,
             imports: Vec::new(),
@@ -639,6 +643,22 @@ mod tests {
         assert!(exe.sections[0].is_executable());
         assert_eq!(exe.section_of(TestPe::TEXT_RVA + 1).unwrap().name, ".text");
         assert_eq!(exe.section_of(0x10), None);
+    }
+
+    #[test]
+    fn reads_the_stack_reserve() {
+        let mut file = TestPe::new().build();
+        assert_eq!(
+            Executable::parse(&file).unwrap().stack_reserve,
+            TestPe::STACK_RESERVE
+        );
+        const EIGHT_MIB: u64 = 0x80_0000;
+        testpe::put64(
+            &mut file,
+            testpe::OPT + opt::SIZE_OF_STACK_RESERVE,
+            EIGHT_MIB,
+        );
+        assert_eq!(Executable::parse(&file).unwrap().stack_reserve, EIGHT_MIB);
     }
 
     #[test]

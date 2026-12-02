@@ -5,19 +5,27 @@ use crate::entry::{self, Bridge, Site};
 use crate::fault::Faults;
 use crate::patch::{self, Applied, PatchError, Patching};
 use crate::plan::{SlotPlan, Target};
-use crate::run_end::{Outcome, RunEnd, StopReason};
+use crate::run_end::{Outcome, RunEnd, Stop, StopReason};
 use crate::space::{Placement, Space};
 use crate::table::HostTable;
 use crate::thunk::{self, encode_trampoline, TRAMPOLINE_SIZE};
+use crate::tls::{self, RunSlot, ThreadTls};
 use crate::PAGE_SIZE;
+use anaconda_loader::tls::Tls;
 use anaconda_loader::{Executable, LoadError, Protection};
 use anaconda_measure::HatchTally;
+use anaconda_scan::plan::{SlotOutOfRange, TlsSlot};
 use anaconda_stub::StubLog;
 use std::fmt;
 use std::io;
 use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
+
+/// The least stack a title thread reserves: the Windows linker default.
+/// Host stub and panic code runs on it too, and more than the title asks
+/// for is not an approximation.
+const MIN_TITLE_STACK: usize = 1 << 20;
 
 /// Bytes of one import address slot: a 64-bit address.
 const SLOT_SIZE: usize = 8;
@@ -29,6 +37,8 @@ pub enum Error {
     Image(LoadError),
     /// The patch plan cannot be applied to it.
     Patch(PatchError),
+    /// The OS gave the run a TLS slot the rewrite cannot name.
+    TlsSlot(SlotOutOfRange),
     /// The OS refused a step.
     Os {
         /// The step.
@@ -43,6 +53,7 @@ impl fmt::Display for Error {
         match self {
             Error::Image(e) => write!(f, "{e}"),
             Error::Patch(e) => write!(f, "{e}"),
+            Error::TlsSlot(e) => write!(f, "{e}"),
             Error::Os { what, source } => write!(f, "{what}: {source}"),
         }
     }
@@ -91,6 +102,12 @@ pub struct Loaded {
     _handler: crate::fault::veh::Registration,
     /// The patch-site handler's state: its trampoline holds the address.
     _faults: Box<Faults>,
+    /// The run's TLS slot, when the plan rewrites TLS sites; freed after
+    /// the handler is removed.
+    slot: Option<RunSlot>,
+    tls: Option<Tls>,
+    /// Bytes of stack each title thread reserves.
+    stack: usize,
     space: Space,
     /// The stubs' sites: their trampolines hold their addresses.
     _sites: Box<[Site]>,
@@ -120,6 +137,11 @@ impl Loaded {
     /// The address of the entry point.
     pub fn entry(&self) -> u64 {
         self.entry
+    }
+
+    /// The run's TLS slot, when the plan rewrites TLS sites.
+    pub fn tls_slot(&self) -> Option<TlsSlot> {
+        self.slot.as_ref().map(RunSlot::slot)
     }
 
     /// What the patch plan changed.
@@ -154,9 +176,10 @@ impl Loaded {
 
     /// Runs the entry point on a title thread and blocks until the run ends.
     ///
-    /// shortcut: the title thread is a plain host thread with the default
-    /// stack until title threads arrive (step 1, TLS and threads), which
-    /// size it from the executable's stack reserve and run its TLS callbacks.
+    /// The thread reserves the executable's stack, gets its TLS block in
+    /// the run's slot, and runs the TLS callbacks with `DLL_PROCESS_ATTACH`
+    /// before the entry point and `DLL_PROCESS_DETACH` after it returns. A
+    /// stop skips what is left, as a process ending at once would.
     ///
     /// # Safety
     ///
@@ -164,14 +187,24 @@ impl Loaded {
     /// full access to this process.
     pub unsafe fn run(&self) -> Result<Outcome, Error> {
         let end = RunEnd::new();
-        let entry = self.entry;
+        let (entry, base) = (self.entry, self.base());
+        let (tls, slot) = (self.tls.as_ref(), self.tls_slot());
         std::thread::scope(|s| {
             std::thread::Builder::new()
                 .name("title-main".into())
+                .stack_size(self.stack)
                 .spawn_scoped(s, || {
                     // SAFETY: the caller's contract; `self` outlives the scope.
                     let ran = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
-                        entry::enter(entry, [0; 3])
+                        let _thread = tls.zip(slot).map(|(t, s)| ThreadTls::install(base, t, s));
+                        if let Some(t) = tls {
+                            tls::run_callbacks(base, t, tls::DLL_PROCESS_ATTACH)?;
+                        }
+                        let rax = entry::enter(entry, [0; 3])?;
+                        if let Some(t) = tls {
+                            tls::run_callbacks(base, t, tls::DLL_PROCESS_DETACH)?;
+                        }
+                        Ok::<u64, Stop>(rax)
                     }));
                     let outcome = match ran {
                         // The entry point's int exit code is in eax.
@@ -210,6 +243,9 @@ pub fn load(
     // file costs nothing.
     let regions = image_protection(exe)?;
     patch::check(exe, patching)?;
+    let slot = (patching.plan.counts().tls > 0)
+        .then(RunSlot::alloc)
+        .transpose()?;
     let image_len = exe.size_of_image as usize;
     let arena_at = whole_pages(image_len);
     let arena = ArenaSize {
@@ -238,9 +274,20 @@ pub fn load(
     let (trampolines, island) = rest.split_at_mut(arena.trampolines);
     let image = &mut image[..image_len];
     exe.map_into(image, base)?;
+    if let Some(t) = &exe.tls {
+        tls::write_index(image, t)?;
+    }
     bind(image, trampolines, base + arena_at as u64, &plan, &sites)?;
     let island_base = base + (arena_at + arena.trampolines) as u64;
-    let applied = patch::apply(image, base, island, island_base, patching, &bridge.hatches)?;
+    let applied = patch::apply(
+        image,
+        base,
+        island,
+        island_base,
+        patching,
+        slot.as_ref().map(RunSlot::slot),
+        &bridge.hatches,
+    )?;
     let faults = Box::new(Faults::new(
         patching.plan,
         base..base + image_len as u64,
@@ -279,6 +326,11 @@ pub fn load(
         #[cfg(windows)]
         _handler: handler,
         _faults: faults,
+        slot,
+        tls: exe.tls.clone(),
+        stack: usize::try_from(exe.stack_reserve)
+            .unwrap_or(usize::MAX)
+            .max(MIN_TITLE_STACK),
         entry: base + u64::from(exe.entry_rva),
         moved: base != exe.image_base,
         space,
@@ -389,7 +441,6 @@ mod tests {
         let host = HostIsa::default();
         let patching = Patching {
             plan: &plan,
-            tls_slot: None,
             host: &host,
         };
         load(
@@ -484,7 +535,6 @@ mod tests {
         let host = HostIsa::default();
         let patching = Patching {
             plan: &plan,
-            tls_slot: None,
             host: &host,
         };
         let e = load(

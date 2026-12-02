@@ -49,7 +49,6 @@ fn loaded(code: &[u8]) -> (Loaded, PatchPlan) {
     let plan = plan_for(&exe, &host);
     let patching = Patching {
         plan: &plan,
-        tls_slot: None,
         host: &host,
     };
     let loaded = load(

@@ -17,6 +17,7 @@
 //! | [`plan`] | what each import slot will hold (pure) |
 //! | [`patch`] | the patch plan applied to the mapped image, and its island |
 //! | [`fault`] | the patch-site handler: trap sites, island faults, foreign threads |
+//! | [`tls`] | implicit TLS: the run's slot, each title thread's block, TLS callbacks |
 //! | [`space`] | the title's address space: Windows and unix backends |
 //! | [`entry`] | the assembly crossings: stub entry, enter, abandon |
 //! | [`mod@load`] | map, bind, protect; run the entry point |
@@ -39,6 +40,7 @@ pub mod run_end;
 pub mod space;
 pub mod table;
 pub mod thunk;
+pub mod tls;
 
 pub use load::{load, Loaded};
 pub use patch::{Applied, PatchError, Patching};
