@@ -35,8 +35,8 @@ impl WriteWatch {
 
     /// Collects the pages written since the last call, clears the OS's
     /// record of them, and takes them with any still dirty, as
-    /// [`DirtyPages::take`] does. On an error, the pages collected so far
-    /// stay dirty for the next call.
+    /// [`DirtyPages::take`] does. When the OS refuses a query, the pages
+    /// collected by the queries before it stay dirty for the next call.
     pub fn take(&mut self) -> Result<Vec<Range<u64>>, WatchError> {
         let Range { mut start, end } = self.dirty.range.clone();
         while start < end {
@@ -146,19 +146,20 @@ mod tests {
     }
 
     #[test]
-    fn writes_on_either_side_of_a_query_boundary_are_joined() {
+    fn every_page_of_a_full_query_comes_back_joined_to_the_next() {
+        // Every page of the first query, so its address buffer is full, and
+        // the first page of the second.
         let boundary = PAGES_PER_QUERY * PAGE_SIZE;
         let len = boundary + 2 * PAGE_SIZE;
         let memory = Memory::new(len, true);
         let start = memory.address();
         let mut watch = WriteWatch::new(start, len).unwrap();
         watch.take().unwrap();
-        memory.write(boundary - 1);
-        memory.write(boundary);
-        assert_eq!(
-            watch.take().unwrap(),
-            [start + boundary - PAGE_SIZE..start + boundary + PAGE_SIZE]
-        );
+        for offset in (0..=boundary).step_by(PAGE_SIZE as usize) {
+            memory.write(offset);
+        }
+        assert_eq!(watch.take().unwrap(), [start..start + boundary + PAGE_SIZE]);
+        assert_eq!(watch.take().unwrap(), []);
     }
 
     #[test]
