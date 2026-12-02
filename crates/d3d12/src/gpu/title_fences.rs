@@ -3,11 +3,13 @@
 //! signals it from the queue; a wait the planner gave the GPU is a queue
 //! wait; any other wait blocks on the CPU until the memory meets it, woken
 //! each time the fence of that address advances, never by polling.
+//! [`TitleQueue`] runs the title's command buffers that way on one queue.
 
 use super::event::{wait_watched, Event};
 use crate::fence_event::Woken;
 use crate::watch::UNFINISHED;
 use anaconda_pm4::fences::FenceId;
+use anaconda_pm4::run::Target;
 use std::sync::Mutex;
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandQueue, ID3D12Device, ID3D12Fence, D3D12_FENCE_FLAG_NONE,
@@ -119,5 +121,44 @@ impl TitleFences {
                 }
             }
         }
+    }
+}
+
+/// A host queue running the title's command buffers: the packet runner's
+/// target, over the title's memory in place.
+pub struct TitleQueue<'a> {
+    pub queue: &'a ID3D12CommandQueue,
+    pub fences: &'a TitleFences,
+}
+
+impl Target for TitleQueue<'_> {
+    fn signal(&self, fence: FenceId, value: u64) -> Result<(), String> {
+        self.fences.signal(self.queue, fence, value)
+    }
+
+    fn gpu_wait(&self, fence: FenceId, value: u64) -> Result<(), String> {
+        self.fences.gpu_wait(self.queue, fence, value)
+    }
+
+    fn cpu_wait(&self, writer: Option<FenceId>, met: &dyn Fn() -> bool) -> Result<(), String> {
+        self.fences.cpu_wait(writer, met, &mut Event::new()?)
+    }
+
+    fn read(&self, address: u64) -> u32 {
+        // SAFETY: the title's GPU addresses are its own, mapped in place in
+        // this process; the GPU or another title thread may write it, so
+        // it is read once, as it is now.
+        unsafe { std::ptr::read_volatile(address as *const u32) }
+    }
+
+    fn commands(&self, address: u64, dwords: u32) -> Result<Vec<u32>, String> {
+        if address == 0 || address % 4 != 0 {
+            return Err(format!(
+                "indirect buffer at {address:#x} is not a dword address"
+            ));
+        }
+        // SAFETY: as `read`: title memory the title handed the GPU.
+        let words = unsafe { std::slice::from_raw_parts(address as *const u32, dwords as usize) };
+        Ok(words.to_vec())
     }
 }
