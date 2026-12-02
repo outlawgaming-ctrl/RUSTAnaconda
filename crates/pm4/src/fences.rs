@@ -60,6 +60,12 @@ impl Fences {
         Some((fence.id, value))
     }
 
+    /// The fence that stands for `address`, once a release wrote to it:
+    /// what wakes a CPU wait on that address.
+    pub fn fence_at(&self, address: u64) -> Option<FenceId> {
+        self.by_address.get(&address).map(|f| f.id)
+    }
+
     /// How `wait` is done, given the releases recorded so far.
     pub fn plan(&self, wait: &WaitRegMem) -> WaitPlan {
         if wait.compare == Compare::Always {
@@ -124,6 +130,8 @@ mod tests {
             Some((FenceId(0), 2))
         );
         assert_eq!(release(&mut f, AT, ReleaseData::None), None);
+        assert_eq!(f.fence_at(AT + 8), Some(FenceId(1)));
+        assert_eq!(f.fence_at(AT + 4), None);
     }
 
     #[test]
