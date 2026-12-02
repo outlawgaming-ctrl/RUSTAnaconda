@@ -8,8 +8,12 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+anaconda-api = { path = "../api" }
 anaconda-compare = { path = "../compare" }
+anaconda-loader = { path = "../loader" }
 anaconda-measure = { path = "../measure" }
+anaconda-native = { path = "../native" }
+anaconda-scan = { path = "../scan" }
 anaconda-stub = { path = "../stub" }
 anaconda-switch = { path = "../switch" }
 

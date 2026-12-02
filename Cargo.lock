@@ -78,9 +78,13 @@ dependencies = [
 name = "anaconda-host"
 version = "0.0.0"
 dependencies = [
+ "anaconda-api",
  "anaconda-compare",
+ "anaconda-loader",
  "anaconda-measure",
+ "anaconda-native",
  "anaconda-regress",
+ "anaconda-scan",
  "anaconda-stub",
  "anaconda-switch",
 ]

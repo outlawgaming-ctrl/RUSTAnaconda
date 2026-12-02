@@ -16,8 +16,9 @@
 //!   threads;
 //! - exception machinery (language handlers, throw, unhandled-exception
 //!   filters, unwinding), whose boundary is [`anaconda_native::seh`];
-//! - C runtime start-up and exit, which would register title callbacks in
-//!   the host's runtime;
+//! - C runtime start-up and exit that reach the host process (`_crt_atexit`,
+//!   `exit`, the command line), though `_initterm` and the on-exit table
+//!   helpers, which only walk title data, are forwarded;
 //! - code page and locale conversions, whose defaults may differ;
 //! - thread priorities, whose console meaning differs.
 //!
@@ -103,11 +104,20 @@ const KERNEL: &[&str] = &[
 
 /// C runtime functions forwarded from API sets whose other functions are
 /// not all forwarded.
+///
+/// The start-up helpers here work only on what the title passes them: its
+/// initialiser lists and its own on-exit table. Those that touch the host
+/// process (`_crt_atexit`, `exit`, the command line) stay stubs.
 const CRT_RUNTIME: &[&str] = &[
     "_errno",
+    "_execute_onexit_table",
     "_get_errno",
+    "_initialize_onexit_table",
+    "_initterm",
+    "_initterm_e",
     "_invalid_parameter_noinfo",
     "_invalid_parameter_noinfo_noreturn",
+    "_register_onexit_function",
     "_set_errno",
 ];
 /// String formatting and scanning only: no `FILE` stream.
@@ -262,7 +272,7 @@ pub fn forward(name: &str) -> Option<Forward<'_>> {
 /// The host table for an executable with imports `dlls`: each forwarded
 /// import the host's DLL exports is served by it. Off Windows the table is
 /// empty: titles run only there.
-pub fn table(dlls: &[ImportDll]) -> HostTable {
+pub fn table<'a>(dlls: impl IntoIterator<Item = &'a ImportDll>) -> HostTable {
     #[cfg(windows)]
     return os::table(dlls);
     #[cfg(not(windows))]
@@ -293,7 +303,7 @@ mod os {
         modules: HashMap<&'static str, HMODULE>,
     }
 
-    pub(super) fn table(dlls: &[ImportDll]) -> HostTable {
+    pub(super) fn table<'a>(dlls: impl IntoIterator<Item = &'a ImportDll>) -> HostTable {
         let mut table = HostTable::new();
         let mut resolver = Resolver::default();
         for slot in slots(dlls) {
@@ -391,7 +401,7 @@ mod tests {
             "api-ms-win-core-processthreads-l1-1-0.dll!SetThreadPriority",
             "api-ms-win-core-string-l1-1-0.dll!WideCharToMultiByte",
             "api-ms-win-crt-runtime-l1-1-0.dll!exit",
-            "api-ms-win-crt-runtime-l1-1-0.dll!_initterm",
+            "api-ms-win-crt-runtime-l1-1-0.dll!_crt_atexit",
             "api-ms-win-crt-stdio-l1-1-0.dll!fopen",
             "api-ms-win-crt-stdio-l1-1-0.dll!__stdio_common_vfprintf",
             "vcruntime140.dll!__CxxFrameHandler3",
@@ -413,6 +423,7 @@ mod tests {
             "api-ms-win-crt-utility-l1-1-0.dll!qsort",
             "api-ms-win-crt-heap-l1-1-0.dll!malloc",
             "api-ms-win-crt-runtime-l1-1-0.dll!_errno",
+            "api-ms-win-crt-runtime-l1-1-0.dll!_initterm",
             "api-ms-win-crt-stdio-l1-1-0.dll!__stdio_common_vsprintf",
             "api-ms-win-crt-time-l1-1-0.dll!_time64",
         ] {
