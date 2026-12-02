@@ -182,12 +182,30 @@ const CRT_TIME: &[&str] = &[
     "_mktime64",
     "_time64",
 ];
-/// `vcruntime140.dll`'s memory and string functions; its exception
-/// machinery stays a stub.
+/// `vcruntime140.dll`'s memory and string functions, and the C language
+/// handler that runs the title's `__try`/`__except` scopes (bound
+/// directly, see [`DIRECT`]); its C++ exception machinery stays a stub.
 const VCRUNTIME: &[&str] = &[
-    "memchr", "memcmp", "memcpy", "memmove", "memset", "strchr", "strrchr", "strstr", "wcschr",
-    "wcsrchr", "wcsstr",
+    "__C_specific_handler",
+    "memchr",
+    "memcmp",
+    "memcpy",
+    "memmove",
+    "memset",
+    "strchr",
+    "strrchr",
+    "strstr",
+    "wcschr",
+    "wcsrchr",
+    "wcsstr",
 ];
+
+/// Forwards bound straight to the host export, with no host-call
+/// trampoline, as the Windows loader binds them: the system calls these
+/// during exception dispatch, and they run the title's filters and unwind
+/// through its frames, which a trampoline frame must not sit between.
+#[cfg(windows)]
+const DIRECT: &[&str] = &["__C_specific_handler"];
 
 /// The C++ standard library's exports that stay stubs, by name prefix:
 /// the `_X*` and `_Throw*` helpers throw (exception machinery),
@@ -347,7 +365,7 @@ pub fn table<'a>(dlls: impl IntoIterator<Item = &'a ImportDll>) -> HostTable {
 
 #[cfg(windows)]
 mod os {
-    use super::{forward, Forward};
+    use super::{forward, Forward, DIRECT};
     use anaconda_loader::imports::{slots, ImportDll};
     use anaconda_native::HostTable;
     use std::collections::HashMap;
@@ -370,7 +388,10 @@ mod os {
         let mut table = HostTable::new();
         let mut resolver = Resolver::default();
         for slot in slots(dlls) {
-            let Some(address) = forward(&slot.name).and_then(|f| resolver.resolve(f)) else {
+            let Some(f) = forward(&slot.name) else {
+                continue;
+            };
+            let Some(address) = resolver.resolve(f) else {
                 continue;
             };
             // SAFETY: the host export is the console one with the same
@@ -378,7 +399,7 @@ mod os {
             // unloaded; no function in the batch takes more than four
             // register and twelve stack arguments.
             unsafe {
-                if executable(address) {
+                if executable(address) && !DIRECT.contains(&f.function) {
                     table.insert(&slot.name, address)
                 } else {
                     table.insert_data(&slot.name, address)
@@ -613,5 +634,15 @@ mod tests {
         let first = unsafe { *(vtable as *const *const ()) };
         assert!(os::executable(first));
         assert_ne!(dtor.address(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_the_language_handler_is_bound_directly() {
+        const HANDLER: &str = "vcruntime140.dll!__C_specific_handler";
+        let t = table(&imports(&[("vcruntime140.dll", &HANDLER[17..])]));
+        let address = t.data(HANDLER).expect("vcruntime140 exports it");
+        assert_eq!(t.function(HANDLER), None, "no host-call trampoline");
+        assert!(os::executable(address as *const ()));
     }
 }
