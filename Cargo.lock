@@ -183,6 +183,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "anaconda-watch"
+version = "0.0.0"
+dependencies = [
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "anaconda-window"
 version = "0.0.0"
 dependencies = [
