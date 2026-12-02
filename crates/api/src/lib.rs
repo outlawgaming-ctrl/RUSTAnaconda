@@ -19,9 +19,13 @@
 //! - C runtime start-up and exit, which would register title callbacks in
 //!   the host's runtime;
 //! - code page and locale conversions, whose defaults may differ;
-//! - thread priorities, whose console meaning differs;
-//! - the C++ standard library (`msvcp140.dll`), whose classes tie the
-//!   title to one runtime's layout.
+//! - thread priorities, whose console meaning differs.
+//!
+//! The second batch is the C++ standard library (`msvcp140.dll`), the
+//! largest group left by call sites, but for the parts in [`MSVCP_NOT`].
+//! Its data exports (vtables, facet ids) are served as data: their slots
+//! hold the host object's address, told apart from functions by whether
+//! the host address is executable.
 //!
 //! A forward is exact, so it counts no hatch. A function the host lacks
 //! stays a stub.
@@ -137,12 +141,28 @@ const VCRUNTIME: &[&str] = &[
     "wcsrchr", "wcsstr",
 ];
 
+/// The C++ standard library's exports that stay stubs, by name prefix:
+/// the `_X*` and `_Throw*` helpers throw (exception machinery),
+/// `uncaught_exception` reads it, `_Fiopen` opens files (step 8) and
+/// `_Thrd_` starts threads the host would not know. Everything else (the
+/// streams, locales, `_Lockit`, `_Mtx_*`) is the same library the console
+/// links, and its classes keep one layout across runtime versions.
+const MSVCP_NOT: &[&str] = &[
+    "?_X",
+    "?_Throw",
+    "?uncaught_exception",
+    "?_Fiopen",
+    "_Thrd_",
+];
+
 /// Which functions of the DLLs a rule matches.
 enum Functions {
     /// Every function: the whole API set behaves the same on the host.
     All,
     /// Only these.
     Only(&'static [&'static str]),
+    /// Every function but those beginning with one of these.
+    AllBut(&'static [&'static str]),
 }
 
 /// Imports from DLLs named `dlls` (a name ending in `-` matches every DLL
@@ -191,6 +211,11 @@ const RULES: &[Rule] = &[
         host: UCRT,
     },
     Rule {
+        dlls: &["msvcp140.dll"],
+        functions: Functions::AllBut(MSVCP_NOT),
+        host: "msvcp140.dll",
+    },
+    Rule {
         dlls: &["vcruntime140.dll"],
         functions: Functions::Only(VCRUNTIME),
         host: "vcruntime140.dll",
@@ -226,6 +251,7 @@ pub fn forward(name: &str) -> Option<Forward<'_>> {
         .filter(|r| match r.functions {
             Functions::All => true,
             Functions::Only(list) => list.binary_search(&function).is_ok(),
+            Functions::AllBut(prefixes) => !prefixes.iter().any(|p| function.starts_with(p)),
         })
         .map(|r| Forward {
             host: r.host,
@@ -255,6 +281,10 @@ mod os {
     use std::ffi::CString;
     use windows_sys::Win32::Foundation::HMODULE;
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::Memory::{
+        VirtualQuery, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+    };
 
     /// The host DLLs loaded so far, by name. They stay loaded for the life
     /// of the process.
@@ -270,13 +300,36 @@ mod os {
             let Some(address) = forward(&slot.name).and_then(|f| resolver.resolve(f)) else {
                 continue;
             };
-            // SAFETY: the host function has the console function's Win64
-            // signature (the batch is chosen so), is never unloaded, and
-            // none in the batch takes more than four register and twelve
-            // stack arguments.
-            unsafe { table.insert(&slot.name, address) };
+            // SAFETY: the host export is the console one with the same
+            // signature or layout (the batch is chosen so) and is never
+            // unloaded; no function in the batch takes more than four
+            // register and twelve stack arguments.
+            unsafe {
+                if executable(address) {
+                    table.insert(&slot.name, address)
+                } else {
+                    table.insert_data(&slot.name, address)
+                }
+            }
         }
         table
+    }
+
+    /// Whether `address` is in executable memory: a function export, not
+    /// data.
+    pub(super) fn executable(address: *const ()) -> bool {
+        // SAFETY: zeroes are a valid MEMORY_BASIC_INFORMATION.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of_val(&info);
+        // SAFETY: a query only, into a buffer of `size` bytes.
+        let got = unsafe { VirtualQuery(address.cast(), &mut info, size) };
+        got != 0
+            && info.Protect
+                & (PAGE_EXECUTE
+                    | PAGE_EXECUTE_READ
+                    | PAGE_EXECUTE_READWRITE
+                    | PAGE_EXECUTE_WRITECOPY)
+                != 0
     }
 
     impl Resolver {
@@ -344,6 +397,9 @@ mod tests {
             "vcruntime140.dll!__CxxFrameHandler3",
             "vcruntime140.dll!_CxxThrowException",
             "msvcp140.dll!?_Xlength_error@std@@YAXPEBD@Z",
+            "msvcp140.dll!?_Throw_C_error@std@@YAXH@Z",
+            "msvcp140.dll!?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z",
+            "msvcp140.dll!?uncaught_exception@std@@YA_NXZ",
         ] {
             assert_eq!(forward(name), None, "{name}");
         }
@@ -366,6 +422,22 @@ mod tests {
             forward("vcruntime140.dll!memcpy").map(|f| f.host),
             Some("vcruntime140.dll")
         );
+    }
+
+    #[test]
+    fn the_cpp_library_forwards_but_for_throwing_files_and_threads() {
+        for name in [
+            "msvcp140.dll!??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ",
+            "msvcp140.dll!??_7ios_base@std@@6B@",
+            "MSVCP140.dll!_Mtx_lock",
+        ] {
+            assert_eq!(
+                forward(name).map(|f| f.host),
+                Some("msvcp140.dll"),
+                "{name}"
+            );
+        }
+        assert_eq!(forward("msvcp140.dll!_Thrd_create"), None);
     }
 
     #[test]
@@ -431,5 +503,27 @@ mod tests {
             unsafe { std::mem::transmute(strlen.address() as *const ()) };
         assert_eq!(f(c"four".as_ptr()), 4);
         assert!(t.function("vcruntime140.dll!memcmp").is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_data_exports_are_served_as_data() {
+        const VTABLE: &str = "msvcp140.dll!??_7ios_base@std@@6B@";
+        const DTOR: &str = "msvcp140.dll!??1ios_base@std@@UEAA@XZ";
+        let t = table(&imports(&[
+            ("msvcp140.dll", &VTABLE[13..]),
+            ("msvcp140.dll", &DTOR[13..]),
+        ]));
+        let vtable = t.data(VTABLE).expect("msvcp140 exports ios_base's vtable");
+        assert_eq!(t.function(VTABLE), None);
+        let dtor = t
+            .function(DTOR)
+            .expect("msvcp140 exports ios_base's destructor");
+        assert_eq!(t.data(DTOR), None);
+        // SAFETY: a vtable's first entry is a code pointer (the deleting
+        // destructor), readable for as long as msvcp140 is loaded.
+        let first = unsafe { *(vtable as *const *const ()) };
+        assert!(os::executable(first));
+        assert_ne!(dtor.address(), 0);
     }
 }

@@ -731,3 +731,24 @@ fn delay_slots_are_bound_at_load_like_the_others() {
         );
     }
 }
+
+#[test]
+fn title_code_reads_a_data_import_through_its_slot() {
+    static OBJECT: u32 = 0x5eed;
+    let mut table = HostTable::new();
+    // SAFETY: OBJECT is a static u32, which is all the title reads.
+    unsafe { table.insert_data("xmem.dll!XMemFree", &OBJECT as *const u32 as *const ()) };
+    // mov rax, qword ptr [rip + XMemFree's slot]; mov eax, dword ptr [rax]; ret
+    let slot = TestPe::SLOTS_RVA + 8;
+    let mut code = vec![0x48, 0x8b, 0x05];
+    let next = TestPe::TEXT_RVA + 7;
+    code.extend_from_slice(&slot.wrapping_sub(next).to_le_bytes());
+    code.extend_from_slice(&[0x8b, 0x00, 0xc3]);
+    let r = load_file(
+        &image(&Asm::new().put(&code), TestPe::TEXT_RVA),
+        &table,
+        Placement::Moved,
+        Policy::Trap,
+    );
+    assert_eq!(run(&r), Outcome::Exited(0x5eed));
+}
