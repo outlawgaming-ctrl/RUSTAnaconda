@@ -6,6 +6,7 @@ use crate::fault::Faults;
 use crate::patch::{self, Applied, PatchError, Patching};
 use crate::plan::{SlotPlan, Target};
 use crate::run_end::{Outcome, RunEnd, Stop, StopReason};
+use crate::seh;
 use crate::space::{Placement, Space};
 use crate::table::HostTable;
 use crate::thunk::{self, encode_trampoline, TRAMPOLINE_SIZE};
@@ -95,11 +96,15 @@ pub struct ArenaSize {
 /// shortcut: removing a vectored handler does not wait for a call of it
 /// already running on another thread, which could then read freed state;
 /// safe while images are not dropped as other threads raise exceptions
-/// (one image per run). Revisit when title threads arrive (step 1, TLS and
-/// threads), before any image is unloaded during a run.
+/// (one image per run). `RtlDeleteFunctionTable` likewise does not wait
+/// for an unwind already walking the table. Revisit when title threads
+/// arrive (step 11), before any image is unloaded during a run.
 pub struct Loaded {
     #[cfg(windows)]
     _handler: crate::fault::veh::Registration,
+    /// The title's exception table, known to the system.
+    #[cfg(windows)]
+    _functions: Option<seh::os::Registration>,
     /// The patch-site handler's state: its trampoline holds the address.
     _faults: Box<Faults>,
     /// The run's TLS slot, when the plan rewrites TLS sites; freed after
@@ -246,6 +251,7 @@ pub fn load(
     // Before anything is reserved, so a W+X section or a plan for another
     // file costs nothing.
     let regions = image_protection(exe)?;
+    let functions = seh::function_table(exe)?;
     patch::check(exe, patching)?;
     let slot = (patching.plan.counts().tls > 0)
         .then(RunSlot::alloc)
@@ -324,6 +330,15 @@ pub fn load(
     space
         .flush_code()
         .map_err(os("flushing the instruction cache"))?;
+    // SAFETY: the table lies in the mapped image, which the Loaded keeps
+    // until the registration drops.
+    #[cfg(windows)]
+    let functions = functions
+        .map(|t| unsafe { seh::os::Registration::register(base, t) })
+        .transpose()
+        .map_err(os("registering the title's exception table"))?;
+    #[cfg(not(windows))]
+    let _ = functions;
     // SAFETY: the trampoline was written above and is now executable; the
     // Loaded keeps `faults` and the space until the registration drops.
     #[cfg(windows)]
@@ -332,6 +347,8 @@ pub fn load(
     Ok(Loaded {
         #[cfg(windows)]
         _handler: handler,
+        #[cfg(windows)]
+        _functions: functions,
         _faults: faults,
         slot,
         tls: exe.tls.clone(),

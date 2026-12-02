@@ -20,7 +20,9 @@
 //!    aborts ([`crate::entry::abandon_from_fault`]).
 //!
 //! Everything else is passed on unchanged: host faults, the title's own
-//! `int3`s and faults inside an enter, which its handlers may expect.
+//! `int3`s and faults inside an enter. Those go to the title's own
+//! handlers, through its registered exception table, and to the enter's
+//! handler if none takes them ([`crate::seh`]).
 //!
 //! [`Faults`] is pure and tested on every platform; the handler itself
 //! (`veh`) is Windows only. On Linux nothing is registered, and a trap
@@ -141,14 +143,15 @@ pub(crate) mod veh {
     //! debugger must pass on.
 
     use super::{Action, Faults, ACCESS_VIOLATION, BREAKPOINT};
-    use crate::entry::{abandon_from_fault, in_enter};
+    use crate::entry::{abandon_from_fault, in_enter, Redirect};
     use crate::run_end::Stop;
     use std::ffi::c_void;
     use std::io;
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT};
     use windows_sys::Win32::System::Diagnostics::Debug::{
-        AddVectoredExceptionHandler, RemoveVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION,
-        EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS, PVECTORED_EXCEPTION_HANDLER,
+        AddVectoredExceptionHandler, RemoveVectoredExceptionHandler, CONTEXT,
+        EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
+        PVECTORED_EXCEPTION_HANDLER,
     };
 
     const _: () = assert!(BREAKPOINT == EXCEPTION_BREAKPOINT);
@@ -158,8 +161,8 @@ pub(crate) mod veh {
     /// Ask to be called before handlers already registered.
     const FIRST: u32 = 1;
 
-    /// Ends the process if a panic tries to unwind out of the handler.
-    struct AbortOnUnwind;
+    /// Ends the process if a panic tries to unwind out of a handler.
+    pub(crate) struct AbortOnUnwind;
 
     impl Drop for AbortOnUnwind {
         fn drop(&mut self) {
@@ -195,15 +198,20 @@ pub(crate) mod veh {
             Action::Stop(reason) => match abandon_from_fault(Stop::Stopped(reason)) {
                 None => EXCEPTION_CONTINUE_SEARCH,
                 Some(to) => {
-                    context.Rip = to.rip;
-                    context.Rsp = to.rsp;
-                    context.Rcx = to.rcx;
-                    context.Rdx = to.rdx;
-                    context.EFlags &= !DIRECTION_FLAG;
+                    apply(context, to);
                     EXCEPTION_CONTINUE_EXECUTION
                 }
             },
         }
+    }
+
+    /// Sets `context` so the thread resumes in abandon, as `to` says.
+    pub(crate) fn apply(context: &mut CONTEXT, to: Redirect) {
+        context.Rip = to.rip;
+        context.Rsp = to.rsp;
+        context.Rcx = to.rcx;
+        context.Rdx = to.rdx;
+        context.EFlags &= !DIRECTION_FLAG;
     }
 
     /// The handler registered at a trampoline; removed on drop.
