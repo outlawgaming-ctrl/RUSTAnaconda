@@ -150,6 +150,7 @@ const CRT_RUNTIME: &[&str] = &[
     "_invalid_parameter_noinfo",
     "_invalid_parameter_noinfo_noreturn",
     "_register_onexit_function",
+    "_seh_filter_exe",
     "_set_app_type",
     "_set_errno",
 ];
