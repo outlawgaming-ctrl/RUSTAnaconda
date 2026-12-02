@@ -63,6 +63,7 @@ dependencies = [
  "anaconda-harness",
  "anaconda-measure",
  "anaconda-memory",
+ "anaconda-pm4",
  "anaconda-switch",
  "anaconda-window",
  "windows",

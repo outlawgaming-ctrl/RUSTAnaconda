@@ -10,4 +10,5 @@ pub mod presenter;
 pub mod queue;
 mod render;
 pub mod timeline;
+pub mod title_fences;
 pub mod title_memory;
