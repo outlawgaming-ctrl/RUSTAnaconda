@@ -34,6 +34,8 @@
 use anaconda_loader::imports::ImportDll;
 use anaconda_native::HostTable;
 
+#[cfg(windows)]
+mod modules;
 mod startup;
 
 /// The kernel functions forwarded to the host's `kernel32.dll`, from
@@ -262,17 +264,7 @@ pub fn forward(name: &str) -> Option<Forward<'_>> {
     if function.starts_with('#') {
         return None;
     }
-    let dll = dll.to_ascii_lowercase();
-    let matches = |d: &str| {
-        if d.ends_with('-') {
-            dll.starts_with(d)
-        } else {
-            dll == d
-        }
-    };
-    RULES
-        .iter()
-        .find(|r| r.dlls.iter().any(|d| matches(d)))
+    rule(dll)
         .filter(|r| match r.functions {
             Functions::All => true,
             Functions::Only(list) => list.binary_search(&function).is_ok(),
@@ -284,6 +276,26 @@ pub fn forward(name: &str) -> Option<Forward<'_>> {
         })
 }
 
+/// The rule for imports from `dll` (any case), if any.
+fn rule(dll: &str) -> Option<&'static Rule> {
+    let dll = dll.to_ascii_lowercase();
+    RULES.iter().find(|r| {
+        r.dlls.iter().any(|d| {
+            if d.ends_with('-') {
+                dll.starts_with(d)
+            } else {
+                dll == *d
+            }
+        })
+    })
+}
+
+/// The host DLL that serves imports from `dll` (any case), if any.
+#[cfg_attr(not(windows), allow(dead_code))] // used by the Windows modules
+fn host_dll(dll: &str) -> Option<&'static str> {
+    rule(dll).map(|r| r.host)
+}
+
 /// The host table for an executable with imports `dlls`: each forwarded
 /// import the host's DLL exports is served by it. Off Windows the table is
 /// empty: titles run only there.
@@ -293,7 +305,9 @@ pub fn table<'a>(dlls: impl IntoIterator<Item = &'a ImportDll>) -> HostTable {
     let mut table = os::table(dlls.iter().copied());
     #[cfg(not(windows))]
     let mut table = HostTable::new();
-    startup::serve(&mut table, dlls);
+    startup::serve(&mut table, dlls.iter().copied());
+    #[cfg(windows)]
+    modules::serve(&mut table, dlls);
     table
 }
 

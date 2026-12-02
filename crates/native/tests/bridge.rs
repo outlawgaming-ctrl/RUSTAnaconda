@@ -752,3 +752,28 @@ fn title_code_reads_a_data_import_through_its_slot() {
     );
     assert_eq!(run(&r), Outcome::Exited(0x5eed));
 }
+
+extern "win64" fn host_base() -> u64 {
+    anaconda_native::with_run(|r| r.base).unwrap_or(0)
+}
+
+#[test]
+fn a_host_function_knows_the_run_calling_it() {
+    let mut table = HostTable::new();
+    // SAFETY: host_base has the win64 signature the program calls.
+    unsafe { table.insert(XMEM_ALLOC, host_base as *const ()) };
+    let code = Asm::new()
+        .put(&SUB_RSP_28)
+        .call_slot(TestPe::SLOTS_RVA)
+        .put(&ADD_RSP_28)
+        .put(&RET);
+    let r = load_file(
+        &image(&code, TestPe::TEXT_RVA),
+        &table,
+        Placement::Moved,
+        Policy::Trap,
+    );
+    // The entry point's exit code is eax: the base's low half.
+    assert_eq!(run(&r), Outcome::Exited(r.loaded.base() as u32));
+    assert_eq!(host_base(), 0, "no run outside one");
+}

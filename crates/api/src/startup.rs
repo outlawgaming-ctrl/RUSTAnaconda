@@ -1,10 +1,11 @@
-//! The title's command line, served by the host (§5 step 1, host
+//! The title's command line and `atexit`, served by the host (§5 step 1, host
 //! functions). The C runtime's own functions would hand the title the
 //! host's command line (`anaconda-host --title ...`); a console title is
 //! started with none, so it sees only its own name.
 
 use anaconda_loader::imports::{slots, ImportDll};
-use anaconda_native::HostTable;
+use anaconda_measure::Hatch;
+use anaconda_native::{with_run, HostTable};
 use std::ffi::{c_char, c_int};
 
 /// The name the title's `argv[0]` holds.
@@ -40,11 +41,20 @@ extern "win64" fn narrow_winmain_command_line() -> *const c_char {
     c"".as_ptr()
 }
 
+/// Registers a function to run at exit: accepted, and counted as dropped.
+// shortcut: the function never runs, as the host does not serve `exit`
+// yet; keep the list and run it there when it does.
+extern "win64" fn crt_atexit(_function: *const ()) -> c_int {
+    with_run(|r| r.hatches.add(Hatch::AtExitDropped));
+    0
+}
+
 /// The functions served here, by their C runtime name.
 const OWN: &[(&str, *const ())] = &[
     ("__p___argc", p_argc as *const ()),
     ("__p___argv", p_argv as *const ()),
     ("_configure_narrow_argv", configure_narrow_argv as *const ()),
+    ("_crt_atexit", crt_atexit as *const ()),
     (
         "_get_narrow_winmain_command_line",
         narrow_winmain_command_line as *const (),
@@ -91,6 +101,7 @@ mod tests {
             assert_eq!(CStr::from_ptr(narrow_winmain_command_line()), c"");
         }
         assert_eq!(configure_narrow_argv(1), 0);
+        assert_eq!(crt_atexit(std::ptr::null()), 0);
     }
 
     #[test]

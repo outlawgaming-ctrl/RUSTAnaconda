@@ -1,6 +1,7 @@
 //! Loading an executable into this process (map, bind, protect) and running
 //! its entry point.
 
+use crate::context::{Current, RunContext};
 use crate::entry::{self, Bridge, Site};
 use crate::fault::Faults;
 use crate::patch::{self, Applied, PatchError, Patching};
@@ -197,12 +198,18 @@ impl Loaded {
         let (entry, base) = (self.entry, self.base());
         let (tls, slot) = (self.tls.as_ref(), self.tls_slot());
         let hatches = &*self.hatches;
+        let shared_hatches = Arc::clone(&self.hatches);
         std::thread::scope(|s| {
             std::thread::Builder::new()
                 .name("title-main".into())
                 .stack_size(self.stack)
                 .spawn_scoped(s, || {
                     // SAFETY: the caller's contract; `self` outlives the scope.
+                    let context = RunContext {
+                        base,
+                        hatches: shared_hatches,
+                    };
+                    let _current = Current::set(&context);
                     let ran = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
                         let _thread = slot.map(|s| ThreadTls::install(base, tls, s));
                         if let Some(t) = tls {

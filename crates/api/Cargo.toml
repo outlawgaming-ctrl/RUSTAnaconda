@@ -9,7 +9,8 @@ license.workspace = true
 
 [dependencies]
 anaconda-loader = { path = "../loader" }
+anaconda-measure = { path = "../measure" }
 anaconda-native = { path = "../native" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_LibraryLoader", "Win32_System_Memory"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_LibraryLoader", "Win32_System_Memory"] }

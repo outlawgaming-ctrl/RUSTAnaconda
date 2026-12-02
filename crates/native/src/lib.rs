@@ -32,6 +32,7 @@
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("anaconda-native runs x86-64 title code natively, so it needs an x86-64 host");
 
+pub mod context;
 pub mod entry;
 pub mod fault;
 pub mod load;
@@ -44,6 +45,7 @@ pub mod table;
 pub mod thunk;
 pub mod tls;
 
+pub use context::{with_run, RunContext};
 pub use load::{load, Loaded};
 pub use patch::{Applied, PatchError, Patching};
 pub use run_end::{Outcome, Stop, StopReason};

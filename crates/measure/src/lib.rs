@@ -107,13 +107,22 @@ pub enum Hatch {
     /// changed it. Removed when the host walks the live list, which needs
     /// relocated list entries to be told from preferred-base ones.
     TlsCallbackListChanged,
+    /// The title registered a function to run at exit (`atexit`); the host
+    /// does not serve `exit` yet, so it never runs. Counted once per
+    /// function registered. Removed when the host serves `exit`.
+    AtExitDropped,
+    /// The title asked for a module the host does not serve
+    /// (`GetModuleHandle` of a console DLL), and got none, where the console
+    /// has it loaded. Counted once per such call. Removed when every
+    /// console DLL the title names is served.
+    ModuleNotServed,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 14] = [
+    pub const ALL: [Hatch; 16] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -128,6 +137,8 @@ impl Hatch {
         Hatch::TearingUnsupported,
         Hatch::SweepOnlyPatch,
         Hatch::TlsCallbackListChanged,
+        Hatch::AtExitDropped,
+        Hatch::ModuleNotServed,
     ];
 
     /// The hatch's position in [`Self::ALL`].
