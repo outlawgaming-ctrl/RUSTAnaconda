@@ -20,6 +20,7 @@ use crate::entry;
 use crate::run_end::Stop;
 use anaconda_loader::tls::Tls;
 use anaconda_loader::LoadError;
+use anaconda_measure::{Hatch, HatchTally};
 use anaconda_scan::plan::{TlsSlot, TlsSlotRule};
 
 /// `DLL_PROCESS_DETACH`: the reason a TLS callback gets as the run ends.
@@ -131,28 +132,30 @@ impl RunSlot {
 /// dropped on the thread that installed it.
 pub(crate) struct ThreadTls {
     os: os::Installed,
-    /// `ThreadLocalStoragePointer`'s stand-in: one block per module.
-    _vector: Box<[u64; 1]>,
-    _block: Block,
+    /// `ThreadLocalStoragePointer`'s stand-in (one block per module) and
+    /// the block, when the image has TLS.
+    _data: Option<(Box<[u64; 1]>, Block)>,
 }
 
 impl ThreadTls {
     /// Gives this thread a block copied from the image at `base` and puts
-    /// its vector in `slot`.
+    /// its vector in `slot`. With no `tls` the slot holds null, as
+    /// `ThreadLocalStoragePointer` does for an image without TLS.
     ///
     /// # Safety
     ///
     /// The image at `base` must hold `tls`'s template, mapped and readable.
-    pub(crate) unsafe fn install(base: u64, tls: &Tls, slot: TlsSlot) -> ThreadTls {
-        let start = (base + u64::from(tls.template.start)) as *const u8;
-        let template = std::slice::from_raw_parts(start, tls.template.len());
-        let block = Block::new(template, tls.zero_fill);
-        let vector = Box::new([block.address()]);
-        let os = os::Installed::new(slot, vector.as_ptr() as u64);
+    pub(crate) unsafe fn install(base: u64, tls: Option<&Tls>, slot: TlsSlot) -> ThreadTls {
+        let data = tls.map(|tls| {
+            let start = (base + u64::from(tls.template.start)) as *const u8;
+            let template = std::slice::from_raw_parts(start, tls.template.len());
+            let block = Block::new(template, tls.zero_fill);
+            (Box::new([block.address()]), block)
+        });
+        let vector = data.as_ref().map_or(0, |(v, _)| v.as_ptr() as u64);
         ThreadTls {
-            os,
-            _vector: vector,
-            _block: block,
+            os: os::Installed::new(slot, vector),
+            _data: data,
         }
     }
 }
@@ -165,18 +168,35 @@ impl Drop for ThreadTls {
 }
 
 /// Calls each TLS callback of the image at `base`, in order, with `reason`
-/// (`DllHandle` is the image base).
-///
-/// shortcut: runs the parsed callback list; Windows re-reads the list in
-/// memory after each call, so a callback a title adds at run time is
-/// missed. Read the live list when a census shows a writable one.
+/// (`DllHandle` is the image base). Runs the list parsed at load; a
+/// callback that changes the list in the image counts
+/// [`Hatch::TlsCallbackListChanged`] in `hatches`.
 ///
 /// # Safety
 ///
-/// As [`entry::enter`].
-pub(crate) unsafe fn run_callbacks(base: u64, tls: &Tls, reason: u64) -> Result<(), Stop> {
+/// As [`entry::enter`], and the image at `base` must hold `tls`'s
+/// callback list, mapped and readable.
+pub(crate) unsafe fn run_callbacks(
+    base: u64,
+    tls: &Tls,
+    reason: u64,
+    hatches: &HatchTally,
+) -> Result<(), Stop> {
+    // The parsed entries and their terminator, as mapped (relocated).
+    let live = || {
+        tls.callback_list.map(|rva| {
+            let at = (base + u64::from(rva)) as *const u64;
+            std::slice::from_raw_parts(at, tls.callbacks.len() + 1).to_vec()
+        })
+    };
+    let mut before = live();
     for rva in &tls.callbacks {
         entry::enter(base + u64::from(*rva), [base, reason, 0])?;
+        let after = live();
+        if after != before {
+            hatches.add(Hatch::TlsCallbackListChanged);
+            before = after;
+        }
     }
     Ok(())
 }
@@ -263,6 +283,7 @@ mod tests {
             zero_fill,
             index_rva,
             callbacks: Vec::new(),
+            callback_list: None,
         }
     }
 
@@ -296,7 +317,7 @@ mod tests {
         let base = image.as_ptr() as u64;
         let slot = RunSlot::alloc().unwrap().slot();
         let before = os::gs();
-        let installed = unsafe { ThreadTls::install(base, &tls(0x8..0x10, 4, 0), slot) };
+        let installed = unsafe { ThreadTls::install(base, Some(&tls(0x8..0x10, 4, 0)), slot) };
         let teb = os::gs();
         assert_ne!(teb, before);
         // SAFETY: gs points at this thread's fake TEB while installed.
@@ -316,8 +337,9 @@ mod tests {
         let image = [7u8; 8];
         let run = RunSlot::alloc().unwrap();
         let index = run.slot().index();
-        let installed =
-            unsafe { ThreadTls::install(image.as_ptr() as u64, &tls(0..8, 0, 0), run.slot()) };
+        let installed = unsafe {
+            ThreadTls::install(image.as_ptr() as u64, Some(&tls(0..8, 0, 0)), run.slot())
+        };
         // SAFETY: the run's own slot.
         let vector = unsafe { TlsGetValue(index) } as *const u64;
         let block = unsafe { *vector } as *const u8;

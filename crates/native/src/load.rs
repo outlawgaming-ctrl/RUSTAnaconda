@@ -106,6 +106,8 @@ pub struct Loaded {
     /// the handler is removed.
     slot: Option<RunSlot>,
     tls: Option<Tls>,
+    /// Where the TLS callbacks count their hatch.
+    hatches: Arc<HatchTally>,
     /// Bytes of stack each title thread reserves.
     stack: usize,
     space: Space,
@@ -189,6 +191,7 @@ impl Loaded {
         let end = RunEnd::new();
         let (entry, base) = (self.entry, self.base());
         let (tls, slot) = (self.tls.as_ref(), self.tls_slot());
+        let hatches = &*self.hatches;
         std::thread::scope(|s| {
             std::thread::Builder::new()
                 .name("title-main".into())
@@ -196,13 +199,13 @@ impl Loaded {
                 .spawn_scoped(s, || {
                     // SAFETY: the caller's contract; `self` outlives the scope.
                     let ran = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
-                        let _thread = tls.zip(slot).map(|(t, s)| ThreadTls::install(base, t, s));
+                        let _thread = slot.map(|s| ThreadTls::install(base, tls, s));
                         if let Some(t) = tls {
-                            tls::run_callbacks(base, t, tls::DLL_PROCESS_ATTACH)?;
+                            tls::run_callbacks(base, t, tls::DLL_PROCESS_ATTACH, hatches)?;
                         }
                         let rax = entry::enter(entry, [0; 3])?;
                         if let Some(t) = tls {
-                            tls::run_callbacks(base, t, tls::DLL_PROCESS_DETACH)?;
+                            tls::run_callbacks(base, t, tls::DLL_PROCESS_DETACH, hatches)?;
                         }
                         Ok::<u64, Stop>(rax)
                     }));
@@ -229,7 +232,8 @@ impl Loaded {
 /// protection.
 ///
 /// Stubs log to `stubs` and count `Hatch::StubReturned` in `hatches`;
-/// each sweep-only patch applied counts `Hatch::SweepOnlyPatch` there.
+/// each sweep-only patch applied counts `Hatch::SweepOnlyPatch` there,
+/// and a TLS callback that changes its list `Hatch::TlsCallbackListChanged`.
 pub fn load(
     exe: &Executable,
     table: &HostTable,
@@ -258,7 +262,10 @@ pub fn load(
         .map_err(os("reserving the title's address space"))?;
     let base = space.base();
 
-    let bridge = Arc::new(Bridge { stubs, hatches });
+    let bridge = Arc::new(Bridge {
+        stubs,
+        hatches: Arc::clone(&hatches),
+    });
     let sites: Box<[Site]> = plan
         .slots()
         .iter()
@@ -328,6 +335,7 @@ pub fn load(
         _faults: faults,
         slot,
         tls: exe.tls.clone(),
+        hatches,
         stack: usize::try_from(exe.stack_reserve)
             .unwrap_or(usize::MAX)
             .max(MIN_TITLE_STACK),

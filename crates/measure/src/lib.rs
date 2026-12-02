@@ -101,13 +101,19 @@ pub enum Hatch {
     /// example by bounding the jump table in front of it through its
     /// caller.
     SweepOnlyPatch,
+    /// A TLS callback changed the image's callback list. Windows re-reads
+    /// the list after each callback; the host runs the list parsed at load,
+    /// so an added callback is not run. Counted once per callback that
+    /// changed it. Removed when the host walks the live list, which needs
+    /// relocated list entries to be told from preferred-base ones.
+    TlsCallbackListChanged,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 13] = [
+    pub const ALL: [Hatch; 14] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -121,6 +127,7 @@ impl Hatch {
         Hatch::VblankFromClock,
         Hatch::TearingUnsupported,
         Hatch::SweepOnlyPatch,
+        Hatch::TlsCallbackListChanged,
     ];
 
     /// The hatch's position in [`Self::ALL`].

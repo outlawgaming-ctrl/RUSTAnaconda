@@ -653,11 +653,7 @@ mod tests {
             TestPe::STACK_RESERVE
         );
         const EIGHT_MIB: u64 = 0x80_0000;
-        testpe::put64(
-            &mut file,
-            testpe::OPT + opt::SIZE_OF_STACK_RESERVE,
-            EIGHT_MIB,
-        );
+        testpe::put64(&mut file, testpe::STACK_RESERVE_AT, EIGHT_MIB);
         assert_eq!(Executable::parse(&file).unwrap().stack_reserve, EIGHT_MIB);
     }
 

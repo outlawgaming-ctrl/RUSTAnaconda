@@ -33,6 +33,8 @@ pub struct Tls {
     pub index_rva: u32,
     /// RVAs of the callback functions, in order.
     pub callbacks: Vec<u32>,
+    /// RVA of the zero-terminated callback list, if there is one.
+    pub callback_list: Option<u32>,
 }
 
 pub(crate) fn read(exe: &Executable) -> Result<Option<Tls>, LoadError> {
@@ -67,10 +69,21 @@ pub(crate) fn read(exe: &Executable) -> Result<Option<Tls>, LoadError> {
     )?;
     let callbacks_va = exe.u64_at_rva(at(field::CALLBACKS), WHAT)?;
     let zero_fill = exe.u32_at_rva(at(field::ZERO_FILL), WHAT)?;
-    let callbacks = if callbacks_va == 0 {
-        Vec::new()
-    } else {
-        read_callbacks(exe, va_to_rva(exe, callbacks_va)?, MAX_CALLBACKS)?
+    // Each title thread allocates this block, so a corrupt size must not
+    // reach it: no real block is larger than the image it comes from.
+    if len + u64::from(zero_fill) > u64::from(exe.size_of_image) {
+        return Err(malformed(format!(
+            "template ({len:#x} bytes) and zero fill ({zero_fill:#x}) are larger than the image ({:#x})",
+            exe.size_of_image
+        )));
+    }
+    let callback_list = match callbacks_va {
+        0 => None,
+        va => Some(va_to_rva(exe, va)?),
+    };
+    let callbacks = match callback_list {
+        None => Vec::new(),
+        Some(list) => read_callbacks(exe, list, MAX_CALLBACKS)?,
     };
     Ok(Some(Tls {
         // check_span proved start + len is inside the image, so it fits a u32.
@@ -78,6 +91,7 @@ pub(crate) fn read(exe: &Executable) -> Result<Option<Tls>, LoadError> {
         zero_fill,
         index_rva,
         callbacks,
+        callback_list,
     }))
 }
 
@@ -136,6 +150,21 @@ mod tests {
         assert_eq!(tls.index_rva, TestPe::DATA_RVA + 0x120);
         assert_eq!(tls.zero_fill, 0x20);
         assert_eq!(tls.callbacks, [TestPe::TEXT_RVA + 0x10]);
+        assert_eq!(
+            tls.callback_list,
+            Some(testpe::rdata_rva(testpe::TLS_CALLBACKS))
+        );
+    }
+
+    #[test]
+    fn a_block_larger_than_the_image_is_refused() {
+        let f = tls_file(|f| testpe::put32(f, tls_field(field::ZERO_FILL), u32::MAX));
+        let e = Executable::parse(&f).unwrap_err();
+        assert!(e.to_string().contains("larger than the image"), "{e}");
+        // The largest block that fits is accepted.
+        let fits = TestPe::SIZE_OF_IMAGE - testpe::TLS_TEMPLATE_SIZE;
+        let f = tls_file(|f| testpe::put32(f, tls_field(field::ZERO_FILL), fits));
+        assert_eq!(Executable::parse(&f).unwrap().tls.unwrap().zero_fill, fits);
     }
 
     #[test]
@@ -147,12 +176,9 @@ mod tests {
     #[test]
     fn no_callback_list_means_no_callbacks() {
         let f = tls_file(|f| put64(f, tls_field(field::CALLBACKS), 0));
-        assert!(Executable::parse(&f)
-            .unwrap()
-            .tls
-            .unwrap()
-            .callbacks
-            .is_empty());
+        let tls = Executable::parse(&f).unwrap().tls.unwrap();
+        assert!(tls.callbacks.is_empty());
+        assert_eq!(tls.callback_list, None);
     }
 
     #[test]
