@@ -34,6 +34,8 @@
 use anaconda_loader::imports::ImportDll;
 use anaconda_native::HostTable;
 
+#[cfg(windows)]
+mod files;
 mod gameinput;
 #[cfg(windows)]
 mod modules;
@@ -336,6 +338,8 @@ pub fn table<'a>(dlls: impl IntoIterator<Item = &'a ImportDll>) -> HostTable {
     xmem::serve(&mut table, dlls.iter().copied());
     #[cfg(windows)]
     threads::serve(&mut table, dlls.iter().copied());
+    #[cfg(windows)]
+    files::serve(&mut table, dlls.iter().copied());
     #[cfg(windows)]
     modules::serve(&mut table, dlls);
     table
