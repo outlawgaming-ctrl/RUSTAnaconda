@@ -12,6 +12,8 @@
 
 use std::fmt;
 
+pub mod fences;
+
 /// `NOP`: filler, or data the driver embeds in the stream.
 const OP_NOP: u8 = 0x10;
 /// `WAIT_REG_MEM`: block until a register or memory value compares true.
