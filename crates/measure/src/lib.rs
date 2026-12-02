@@ -140,13 +140,17 @@ pub enum Hatch {
     /// console's controllers are not read yet. Counted once per input
     /// object made. Removed when input dispatch serves devices (step 11).
     InputNotServed,
+    /// A call on the title's storage factory, which the host gives so
+    /// start-up has it but does not serve yet. Counted once per call.
+    /// Removed in step 8, when streaming serves the console's storage APIs.
+    StorageNotServed,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 21] = [
+    pub const ALL: [Hatch; 22] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -168,6 +172,7 @@ impl Hatch {
         Hatch::TitleBreakpointSkipped,
         Hatch::ExceptionFilterNotRun,
         Hatch::InputNotServed,
+        Hatch::StorageNotServed,
     ];
 
     /// The hatch's position in [`Self::ALL`].
