@@ -120,13 +120,18 @@ pub enum Hatch {
     /// told it is missing, where the console may have it. Counted once per
     /// such open. Removed when every key the title reads is served.
     RegistryKeyNotServed,
+    /// Console memory the GPU sees (graphics page protection, or the GPU
+    /// virtual memory layout) served as plain CPU memory, which no GPU
+    /// resource tracks yet. Counted once per such allocation or layout
+    /// call. Removed in step 2, when GPU allocations become GPU resources.
+    GpuMemoryNotTracked,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 17] = [
+    pub const ALL: [Hatch; 18] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -144,6 +149,7 @@ impl Hatch {
         Hatch::AtExitDropped,
         Hatch::ModuleNotServed,
         Hatch::RegistryKeyNotServed,
+        Hatch::GpuMemoryNotTracked,
     ];
 
     /// The hatch's position in [`Self::ALL`].

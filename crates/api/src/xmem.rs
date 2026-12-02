@@ -1,0 +1,153 @@
+//! The console's virtual memory calls, served with the host's (§5 step 1,
+//! host functions; step 2 makes the GPU's part real). The title reserves
+//! its GPU address ranges and commits its memory pools at start-up:
+//! `D3D12ConfigureVirtualMemoryX`, then `XMemVirtualAlloc`.
+//!
+//! The console's flags beyond the host's are dropped: large pages
+//! (address space on the console, a privilege on the PC), physical memory
+//! (step 2 maps it) and the graphics protections, which no GPU resource
+//! tracks yet. Memory the GPU would see is counted as
+//! `Hatch::GpuMemoryNotTracked`.
+
+use anaconda_loader::imports::{slots, ImportDll};
+use anaconda_measure::Hatch;
+use anaconda_native::{with_run, HostTable};
+use std::ffi::c_void;
+
+/// `MEM_COMMIT`, `MEM_RESERVE` and `MEM_TOP_DOWN`: the allocation types
+/// the host's `VirtualAlloc` takes as the console means them.
+const HOST_ALLOCATION: u32 = 0x1000 | 0x2000 | 0x10_0000;
+/// The base page protections (`PAGE_NOACCESS` to `PAGE_EXECUTE_WRITECOPY`)
+/// and `PAGE_GUARD`, `PAGE_NOCACHE` and `PAGE_WRITECOMBINE`.
+const HOST_PROTECTION: u32 = 0x7ff;
+/// The console's `PAGE_GRAPHICS_*` protections: the GPU sees the memory.
+const GRAPHICS_PROTECTION: u32 = 0x7f_f800;
+
+/// The host's allocation type and protection for the console's.
+fn host_flags(allocation: u32, protection: u32) -> (u32, u32) {
+    (allocation & HOST_ALLOCATION, protection & HOST_PROTECTION)
+}
+
+/// Whether memory with `protection` is GPU visible on the console.
+fn gpu_visible(protection: u32) -> bool {
+    protection & GRAPHICS_PROTECTION != 0
+}
+
+/// `XMemVirtualAlloc(address, size, allocation, attributes, protection)`.
+/// The attributes (the allocating component and its memory type) only
+/// matter to step 2.
+extern "win64" fn x_mem_virtual_alloc(
+    address: *mut c_void,
+    size: usize,
+    allocation: u32,
+    _attributes: u64,
+    protection: u32,
+) -> *mut c_void {
+    if gpu_visible(protection) {
+        with_run(|r| r.hatches.add(Hatch::GpuMemoryNotTracked));
+    }
+    let (allocation, protection) = host_flags(allocation, protection);
+    os::virtual_alloc(address, size, allocation, protection)
+}
+
+/// The GPU virtual memory layout: accepted with `S_OK`, as there is no GPU
+/// address space to lay out yet; counted.
+extern "win64" fn d3d12_configure_virtual_memory_x(_config: *const c_void) -> i32 {
+    with_run(|r| r.hatches.add(Hatch::GpuMemoryNotTracked));
+    0
+}
+
+#[cfg(windows)]
+mod os {
+    use std::ffi::c_void;
+    use windows_sys::Win32::System::Memory::{VirtualAlloc, PAGE_PROTECTION_FLAGS};
+
+    pub(super) fn virtual_alloc(
+        address: *mut c_void,
+        size: usize,
+        allocation: u32,
+        protection: u32,
+    ) -> *mut c_void {
+        // SAFETY: the title's own request, with only flags the host takes;
+        // the host refuses a bad one by returning null, as the console does.
+        unsafe {
+            VirtualAlloc(
+                address,
+                size,
+                allocation,
+                protection as PAGE_PROTECTION_FLAGS,
+            )
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod os {
+    use std::ffi::c_void;
+
+    /// Titles run only on Windows.
+    pub(super) fn virtual_alloc(_: *mut c_void, _: usize, _: u32, _: u32) -> *mut c_void {
+        std::ptr::null_mut()
+    }
+}
+
+const OWN: &[(&str, *const c_void)] = &[
+    (
+        "xmem.dll!XMemVirtualAlloc",
+        x_mem_virtual_alloc as *const c_void,
+    ),
+    (
+        "d3d12_xs.dll!D3D12ConfigureVirtualMemoryX",
+        d3d12_configure_virtual_memory_x as *const c_void,
+    ),
+];
+
+/// Serves each import of `dlls` that is one of these.
+pub(crate) fn serve<'a>(table: &mut HostTable, dlls: impl IntoIterator<Item = &'a ImportDll>) {
+    for slot in slots(dlls) {
+        if let Some(&(_, f)) = OWN.iter().find(|(n, _)| *n == slot.name) {
+            // SAFETY: each has the console function's signature, takes at
+            // most one stack argument and lives as long as the program.
+            unsafe { table.insert(&slot.name, f.cast()) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_title_s_start_up_requests_keep_only_host_flags() {
+        // A physical, large-page reserve with no CPU or GPU access.
+        assert_eq!(host_flags(0x2040_2000, 0x801), (0x2000, 0x01));
+        // A large-page commit, read-write, GPU read-write and coherent.
+        assert_eq!(host_flags(0x2000_3000, 0x2_2004), (0x3000, 0x04));
+        // Write-combined stays, as the host honours it.
+        assert_eq!(host_flags(0x2000_3000, 0x2404), (0x3000, 0x404));
+    }
+
+    #[test]
+    fn graphics_protection_marks_gpu_memory() {
+        assert!(gpu_visible(0x801));
+        assert!(gpu_visible(0x2_2004));
+        assert!(!gpu_visible(0x404));
+        assert_eq!(d3d12_configure_virtual_memory_x(std::ptr::null()), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_a_reserve_and_a_commit_are_served() {
+        const GIB: usize = 1 << 30;
+        let reserved =
+            x_mem_virtual_alloc(std::ptr::null_mut(), 24 * GIB, 0x2040_2000, 0x21, 0x801);
+        assert!(!reserved.is_null());
+        let pool = x_mem_virtual_alloc(std::ptr::null_mut(), 1 << 20, 0x2000_3000, 0x183, 0x2_2004);
+        assert!(!pool.is_null());
+        // SAFETY: committed read-write memory of 1 MiB.
+        unsafe {
+            assert_eq!(*(pool as *const u64), 0);
+            *(pool as *mut u64) = 7;
+        }
+    }
+}

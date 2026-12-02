@@ -38,6 +38,7 @@ use anaconda_native::HostTable;
 mod modules;
 mod registry;
 mod startup;
+mod xmem;
 
 /// The kernel functions forwarded to the host's `kernel32.dll`, from
 /// `kernel32.dll`, `kernelbase.dll` or any `api-ms-win-core-*` API set.
@@ -308,6 +309,7 @@ pub fn table<'a>(dlls: impl IntoIterator<Item = &'a ImportDll>) -> HostTable {
     let mut table = HostTable::new();
     startup::serve(&mut table, dlls.iter().copied());
     registry::serve(&mut table, dlls.iter().copied());
+    xmem::serve(&mut table, dlls.iter().copied());
     #[cfg(windows)]
     modules::serve(&mut table, dlls);
     table
