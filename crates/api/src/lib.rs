@@ -35,15 +35,22 @@ use anaconda_loader::imports::ImportDll;
 use anaconda_native::HostTable;
 
 #[cfg(windows)]
+mod files;
+mod gameinput;
+#[cfg(windows)]
 mod modules;
 mod registry;
 mod startup;
+mod storage;
+#[cfg(windows)]
+mod threads;
 mod xmem;
 
 /// The kernel functions forwarded to the host's `kernel32.dll`, from
 /// `kernel32.dll`, `kernelbase.dll` or any `api-ms-win-core-*` API set.
 /// The processor topology is the host's: the title's threads run on this
-/// PC's processors, so its worker counts and affinity masks fit them.
+/// PC's processors, so its worker counts and affinity masks fit them. The
+/// thread functions work on the handles the served `CreateThread` gives.
 const KERNEL: &[&str] = &[
     "AcquireSRWLockExclusive",
     "AcquireSRWLockShared",
@@ -62,15 +69,21 @@ const KERNEL: &[&str] = &[
     "GetCurrentProcessId",
     "GetCurrentThread",
     "GetCurrentThreadId",
+    "GetExitCodeThread",
     "GetLastError",
     "GetLocalTime",
     "GetLogicalProcessorInformation",
     "GetLogicalProcessorInformationEx",
+    "GetStartupInfoW",
     "GetSystemTime",
     "GetSystemTimeAsFileTime",
     "GetSystemTimePreciseAsFileTime",
+    "GetThreadGroupAffinity",
+    "GetThreadId",
+    "GetThreadPriority",
     "GetTickCount",
     "GetTickCount64",
+    "GetUserDefaultGeoName",
     "InitializeConditionVariable",
     "InitializeCriticalSection",
     "InitializeCriticalSectionAndSpinCount",
@@ -83,6 +96,7 @@ const KERNEL: &[&str] = &[
     "IsDebuggerPresent",
     "IsProcessorFeaturePresent",
     "LeaveCriticalSection",
+    "OpenThread",
     "OutputDebugStringA",
     "OutputDebugStringW",
     "QueryDepthSList",
@@ -93,12 +107,18 @@ const KERNEL: &[&str] = &[
     "ReleaseSRWLockShared",
     "ReleaseSemaphore",
     "ResetEvent",
+    "ResumeThread",
     "SetEvent",
     "SetLastError",
+    "SetProcessPriorityBoost",
+    "SetThreadAffinityMask",
+    "SetThreadGroupAffinity",
+    "SetThreadPriority",
     "Sleep",
     "SleepConditionVariableCS",
     "SleepConditionVariableSRW",
     "SleepEx",
+    "SuspendThread",
     "SwitchToThread",
     "SystemTimeToFileTime",
     "TryAcquireSRWLockExclusive",
@@ -130,6 +150,7 @@ const CRT_RUNTIME: &[&str] = &[
     "_invalid_parameter_noinfo",
     "_invalid_parameter_noinfo_noreturn",
     "_register_onexit_function",
+    "_seh_filter_exe",
     "_set_app_type",
     "_set_errno",
 ];
@@ -162,12 +183,30 @@ const CRT_TIME: &[&str] = &[
     "_mktime64",
     "_time64",
 ];
-/// `vcruntime140.dll`'s memory and string functions; its exception
-/// machinery stays a stub.
+/// `vcruntime140.dll`'s memory and string functions, and the C language
+/// handler that runs the title's `__try`/`__except` scopes (bound
+/// directly, see [`DIRECT`]); its C++ exception machinery stays a stub.
 const VCRUNTIME: &[&str] = &[
-    "memchr", "memcmp", "memcpy", "memmove", "memset", "strchr", "strrchr", "strstr", "wcschr",
-    "wcsrchr", "wcsstr",
+    "__C_specific_handler",
+    "memchr",
+    "memcmp",
+    "memcpy",
+    "memmove",
+    "memset",
+    "strchr",
+    "strrchr",
+    "strstr",
+    "wcschr",
+    "wcsrchr",
+    "wcsstr",
 ];
+
+/// Forwards bound straight to the host export, with no host-call
+/// trampoline, as the Windows loader binds them: the system calls these
+/// during exception dispatch, and they run the title's filters and unwind
+/// through its frames, which a trampoline frame must not sit between.
+#[cfg(windows)]
+const DIRECT: &[&str] = &["__C_specific_handler"];
 
 /// The C++ standard library's exports that stay stubs, by name prefix:
 /// the `_X*` and `_Throw*` helpers throw (exception machinery),
@@ -312,8 +351,14 @@ pub fn table<'a>(dlls: impl IntoIterator<Item = &'a ImportDll>) -> HostTable {
     #[cfg(not(windows))]
     let mut table = HostTable::new();
     startup::serve(&mut table, dlls.iter().copied());
+    gameinput::serve(&mut table, dlls.iter().copied());
+    storage::serve(&mut table, dlls.iter().copied());
     registry::serve(&mut table, dlls.iter().copied());
     xmem::serve(&mut table, dlls.iter().copied());
+    #[cfg(windows)]
+    threads::serve(&mut table, dlls.iter().copied());
+    #[cfg(windows)]
+    files::serve(&mut table, dlls.iter().copied());
     #[cfg(windows)]
     modules::serve(&mut table, dlls);
     table
@@ -321,7 +366,7 @@ pub fn table<'a>(dlls: impl IntoIterator<Item = &'a ImportDll>) -> HostTable {
 
 #[cfg(windows)]
 mod os {
-    use super::{forward, Forward};
+    use super::{forward, Forward, DIRECT};
     use anaconda_loader::imports::{slots, ImportDll};
     use anaconda_native::HostTable;
     use std::collections::HashMap;
@@ -344,7 +389,10 @@ mod os {
         let mut table = HostTable::new();
         let mut resolver = Resolver::default();
         for slot in slots(dlls) {
-            let Some(address) = forward(&slot.name).and_then(|f| resolver.resolve(f)) else {
+            let Some(f) = forward(&slot.name) else {
+                continue;
+            };
+            let Some(address) = resolver.resolve(f) else {
                 continue;
             };
             // SAFETY: the host export is the console one with the same
@@ -352,7 +400,7 @@ mod os {
             // unloaded; no function in the batch takes more than four
             // register and twelve stack arguments.
             unsafe {
-                if executable(address) {
+                if executable(address) && !DIRECT.contains(&f.function) {
                     table.insert(&slot.name, address)
                 } else {
                     table.insert_data(&slot.name, address)
@@ -442,7 +490,6 @@ mod tests {
             "api-ms-win-core-memory-l1-1-0.dll!VirtualAlloc",
             "api-ms-win-core-libraryloader-l1-2-0.dll!GetProcAddress",
             "api-ms-win-core-processthreads-l1-1-0.dll!CreateThread",
-            "api-ms-win-core-processthreads-l1-1-0.dll!SetThreadPriority",
             "api-ms-win-core-string-l1-1-0.dll!WideCharToMultiByte",
             "api-ms-win-crt-runtime-l1-1-0.dll!exit",
             "api-ms-win-crt-runtime-l1-1-0.dll!_crt_atexit",
@@ -531,13 +578,10 @@ mod tests {
     #[test]
     fn the_table_serves_only_forwarded_imports() {
         let t = table(&imports(&[
-            ("api-ms-win-core-file-l1-1-0.dll", "CreateFileW"),
+            ("api-ms-win-core-file-l1-1-0.dll", "ReadFile"),
             ("xmem.dll", "XMemAlloc"),
         ]));
-        assert_eq!(
-            t.function("api-ms-win-core-file-l1-1-0.dll!CreateFileW"),
-            None
-        );
+        assert_eq!(t.function("api-ms-win-core-file-l1-1-0.dll!ReadFile"), None);
         assert_eq!(t.function("xmem.dll!XMemAlloc"), None);
     }
 
@@ -591,5 +635,15 @@ mod tests {
         let first = unsafe { *(vtable as *const *const ()) };
         assert!(os::executable(first));
         assert_ne!(dtor.address(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_the_language_handler_is_bound_directly() {
+        const HANDLER: &str = "vcruntime140.dll!__C_specific_handler";
+        let t = table(&imports(&[("vcruntime140.dll", &HANDLER[17..])]));
+        let address = t.data(HANDLER).expect("vcruntime140 exports it");
+        assert_eq!(t.function(HANDLER), None, "no host-call trampoline");
+        assert!(os::executable(address as *const ()));
     }
 }

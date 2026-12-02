@@ -1,7 +1,7 @@
 //! Loading an executable into this process (map, bind, protect) and running
 //! its entry point.
 
-use crate::context::{Current, RunContext};
+use crate::context::{Current, RunContext, Threads};
 use crate::entry::{self, Bridge, Site};
 use crate::fault::Faults;
 use crate::patch::{self, Applied, PatchError, Patching};
@@ -194,11 +194,17 @@ impl Loaded {
     /// The image is trusted to follow the Win64 ABI: title code runs with
     /// full access to this process.
     pub unsafe fn run(&self) -> Result<Outcome, Error> {
-        let end = RunEnd::new();
+        let end = Arc::new(RunEnd::new());
         let (entry, base) = (self.entry, self.base());
         let (tls, slot) = (self.tls.as_ref(), self.tls_slot());
         let hatches = &*self.hatches;
         let shared_hatches = Arc::clone(&self.hatches);
+        let threads = Arc::new(Threads {
+            tls: self.tls.clone(),
+            slot,
+            stack: self.stack,
+            end: Arc::clone(&end),
+        });
         std::thread::scope(|s| {
             std::thread::Builder::new()
                 .name("title-main".into())
@@ -208,6 +214,7 @@ impl Loaded {
                     let context = RunContext {
                         base,
                         hatches: shared_hatches,
+                        threads: Some(threads),
                     };
                     let _current = Current::set(&context);
                     let ran = panic::catch_unwind(AssertUnwindSafe(|| unsafe {

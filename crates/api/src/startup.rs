@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 /// The name the title's `argv[0]` holds.
 // shortcut: a fixed name, not the executable's; pass the real one when a
 // title is found to read it.
-const ARGV0: &std::ffi::CStr = c"title.exe";
+pub(crate) const ARGV0: &std::ffi::CStr = c"title.exe";
 
 /// A pointer the title only reads, shared by every thread.
 #[repr(transparent)]
@@ -84,6 +84,12 @@ extern "win64" fn crt_atexit(_function: *const ()) -> c_int {
     0
 }
 
+/// Registers the main thread's `thread_local` destructors, run at exit:
+/// accepted, and counted as dropped, as `_crt_atexit`.
+extern "win64" fn register_thread_local_exe_atexit_callback(_callback: *const ()) {
+    with_run(|r| r.hatches.add(Hatch::AtExitDropped));
+}
+
 /// The functions served here, by their C runtime name.
 const CRT: &[(&str, *const ())] = &[
     ("__p___argc", p_argc as *const ()),
@@ -93,6 +99,10 @@ const CRT: &[(&str, *const ())] = &[
     (
         "_get_narrow_winmain_command_line",
         narrow_winmain_command_line as *const (),
+    ),
+    (
+        "_register_thread_local_exe_atexit_callback",
+        register_thread_local_exe_atexit_callback as *const (),
     ),
 ];
 
@@ -155,6 +165,7 @@ mod tests {
         }
         assert_eq!(configure_narrow_argv(1), 0);
         assert_eq!(crt_atexit(std::ptr::null()), 0);
+        register_thread_local_exe_atexit_callback(std::ptr::null());
     }
 
     #[test]

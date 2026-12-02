@@ -10,7 +10,9 @@ use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
 use anaconda_native::{with_run, HostTable};
 use std::ffi::{c_char, c_void, CStr};
-use windows_sys::Win32::Foundation::{SetLastError, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND};
+use windows_sys::Win32::Foundation::{
+    SetLastError, ERROR_INSUFFICIENT_BUFFER, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND,
+};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetProcAddress, LoadLibraryW};
 
 /// The module handle for a module `name` (a DLL name, `.dll` optional), or
@@ -56,6 +58,44 @@ extern "win64" fn get_module_handle_a(name: *const c_char) -> *mut c_void {
     module(&unsafe { CStr::from_ptr(name) }.to_string_lossy())
 }
 
+/// `LoadLibraryW(name)`, `LoadLibraryExW(name, file, flags)`: as
+/// `GetModuleHandleW`, as the host DLLs served are loaded already and a
+/// console DLL the host does not serve cannot be loaded.
+extern "win64" fn load_library_w(name: *const u16) -> *mut c_void {
+    if name.is_null() {
+        // SAFETY: sets this thread's last error only.
+        unsafe { SetLastError(ERROR_MOD_NOT_FOUND) };
+        return std::ptr::null_mut();
+    }
+    get_module_handle_w(name)
+}
+
+extern "win64" fn load_library_ex_w(
+    name: *const u16,
+    _file: *mut c_void,
+    _flags: u32,
+) -> *mut c_void {
+    load_library_w(name)
+}
+
+/// `LoadLibraryA` and `LoadLibraryExA`, as the wide forms.
+extern "win64" fn load_library_a(name: *const c_char) -> *mut c_void {
+    if name.is_null() {
+        // SAFETY: sets this thread's last error only.
+        unsafe { SetLastError(ERROR_MOD_NOT_FOUND) };
+        return std::ptr::null_mut();
+    }
+    get_module_handle_a(name)
+}
+
+extern "win64" fn load_library_ex_a(
+    name: *const c_char,
+    _file: *mut c_void,
+    _flags: u32,
+) -> *mut c_void {
+    load_library_a(name)
+}
+
 /// The lower-case file name of the host module `module`, if it is one.
 fn module_file_name(module: *mut c_void) -> Option<String> {
     let mut path = [0u16; 260];
@@ -95,11 +135,59 @@ extern "win64" fn get_proc_address(module: *mut c_void, name: *const c_char) -> 
     }
 }
 
+/// The title's own path: its `argv[0]` name beside the host program, so
+/// it names a directory as the console's does.
+fn own_path() -> String {
+    let name = crate::startup::ARGV0.to_string_lossy();
+    match std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(&*name)))
+    {
+        Some(path) => path.to_string_lossy().into_owned(),
+        None => format!("C:\\{name}"),
+    }
+}
+
+/// `GetModuleFileNameW(module, buffer, size)`: the title's own path for
+/// null or its image, the host's answer for a host module.
+extern "win64" fn get_module_file_name_w(module: *mut c_void, buffer: *mut u16, size: u32) -> u32 {
+    if !module.is_null() && Some(module as u64) != with_run(|r| r.base) {
+        // SAFETY: the title's buffer of `size` units.
+        return unsafe { GetModuleFileNameW(module, buffer, size) };
+    }
+    if size == 0 || buffer.is_null() {
+        // SAFETY: sets this thread's last error only.
+        unsafe { SetLastError(ERROR_INSUFFICIENT_BUFFER) };
+        return 0;
+    }
+    let path: Vec<u16> = own_path().encode_utf16().collect();
+    // As Windows: a path too long is cut to `size - 1` units, NUL-ended,
+    // and `size` is returned with ERROR_INSUFFICIENT_BUFFER.
+    let len = path.len().min(size as usize - 1);
+    // SAFETY: the title's buffer holds `size` units; `len < size`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(path.as_ptr(), buffer, len);
+        *buffer.add(len) = 0;
+    }
+    if len < path.len() {
+        // SAFETY: sets this thread's last error only.
+        unsafe { SetLastError(ERROR_INSUFFICIENT_BUFFER) };
+        size
+    } else {
+        len as u32
+    }
+}
+
 /// The functions served here.
 const OWN: &[(&str, *const ())] = &[
     ("GetModuleHandleA", get_module_handle_a as *const ()),
     ("GetModuleHandleW", get_module_handle_w as *const ()),
+    ("GetModuleFileNameW", get_module_file_name_w as *const ()),
     ("GetProcAddress", get_proc_address as *const ()),
+    ("LoadLibraryA", load_library_a as *const ()),
+    ("LoadLibraryExA", load_library_ex_a as *const ()),
+    ("LoadLibraryExW", load_library_ex_w as *const ()),
+    ("LoadLibraryW", load_library_w as *const ()),
 ];
 
 fn own(name: &str) -> Option<*const ()> {
@@ -133,6 +221,38 @@ mod tests {
     }
 
     #[test]
+    fn loading_a_library_gives_only_what_is_served() {
+        let served = load_library_ex_w(
+            wide("api-ms-win-core-synch-l1-2-0.dll").as_ptr(),
+            std::ptr::null_mut(),
+            0x800,
+        );
+        assert_eq!(module_file_name(served).as_deref(), Some("kernel32.dll"));
+        assert_eq!(
+            load_library_ex_a(c"kernel32.dll".as_ptr(), std::ptr::null_mut(), 0x800),
+            served
+        );
+        assert!(load_library_w(wide("xgameruntime.dll").as_ptr()).is_null());
+        assert!(load_library_a(std::ptr::null()).is_null());
+    }
+
+    #[test]
+    fn the_title_s_own_file_name_is_its_name_in_a_directory() {
+        let mut buffer = [0u16; 260];
+        let len = get_module_file_name_w(std::ptr::null_mut(), buffer.as_mut_ptr(), 260);
+        let path = String::from_utf16(&buffer[..len as usize]).unwrap();
+        assert!(path.ends_with("\\title.exe"), "{path}");
+        assert_eq!(buffer[len as usize], 0);
+        // Too short: cut, NUL-ended, and the size returned.
+        let mut short = [0xffffu16; 4];
+        assert_eq!(
+            get_module_file_name_w(std::ptr::null_mut(), short.as_mut_ptr(), 4),
+            4
+        );
+        assert_eq!(short[3], 0);
+    }
+
+    #[test]
     fn a_console_api_set_gives_the_host_module_that_serves_it() {
         let h = get_module_handle_w(wide("api-ms-win-core-synch-l1-2-0.dll").as_ptr());
         assert!(!h.is_null());
@@ -156,8 +276,9 @@ mod tests {
     fn only_kernel_imports_are_served() {
         assert!(own("api-ms-win-core-libraryloader-l1-2-0.dll!GetProcAddress").is_some());
         assert!(own("KERNEL32.dll!GetModuleHandleW").is_some());
+        assert!(own("api-ms-win-core-libraryloader-l1-2-0.dll!LoadLibraryW").is_some());
         assert_eq!(
-            own("api-ms-win-core-libraryloader-l1-2-0.dll!LoadLibraryW"),
+            own("api-ms-win-core-libraryloader-l1-2-0.dll!FreeLibrary"),
             None
         );
         assert_eq!(own("other.dll!GetProcAddress"), None);

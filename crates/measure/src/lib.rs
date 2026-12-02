@@ -136,13 +136,25 @@ pub enum Hatch {
     /// per filter set. Removed when the host runs the filter before
     /// stopping.
     ExceptionFilterNotRun,
+    /// The title's input object has no devices and no readings: the
+    /// console's controllers are not read yet. Counted once per input
+    /// object made. Removed when input dispatch serves devices (step 11).
+    InputNotServed,
+    /// A call on the title's storage factory, which the host gives so
+    /// start-up has it but does not serve yet. Counted once per call.
+    /// Removed in step 8, when streaming serves the console's storage APIs.
+    StorageNotServed,
+    /// The title asked for a file and was told it does not exist, where the
+    /// console has its packaged files. Counted once per open or lookup.
+    /// Removed in step 8, when the title's files are served.
+    FileNotServed,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 20] = [
+    pub const ALL: [Hatch; 23] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -163,6 +175,9 @@ impl Hatch {
         Hatch::GpuMemoryNotTracked,
         Hatch::TitleBreakpointSkipped,
         Hatch::ExceptionFilterNotRun,
+        Hatch::InputNotServed,
+        Hatch::StorageNotServed,
+        Hatch::FileNotServed,
     ];
 
     /// The hatch's position in [`Self::ALL`].
