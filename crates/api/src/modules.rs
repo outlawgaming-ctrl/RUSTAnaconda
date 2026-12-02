@@ -10,7 +10,9 @@ use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
 use anaconda_native::{with_run, HostTable};
 use std::ffi::{c_char, c_void, CStr};
-use windows_sys::Win32::Foundation::{SetLastError, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND};
+use windows_sys::Win32::Foundation::{
+    SetLastError, ERROR_INSUFFICIENT_BUFFER, ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND,
+};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetProcAddress, LoadLibraryW};
 
 /// The module handle for a module `name` (a DLL name, `.dll` optional), or
@@ -95,10 +97,54 @@ extern "win64" fn get_proc_address(module: *mut c_void, name: *const c_char) -> 
     }
 }
 
+/// The title's own path: its `argv[0]` name beside the host program, so
+/// it names a directory as the console's does.
+fn own_path() -> String {
+    let name = crate::startup::ARGV0.to_string_lossy();
+    match std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(&*name)))
+    {
+        Some(path) => path.to_string_lossy().into_owned(),
+        None => format!("C:\\{name}"),
+    }
+}
+
+/// `GetModuleFileNameW(module, buffer, size)`: the title's own path for
+/// null or its image, the host's answer for a host module.
+extern "win64" fn get_module_file_name_w(module: *mut c_void, buffer: *mut u16, size: u32) -> u32 {
+    if !module.is_null() && Some(module as u64) != with_run(|r| r.base) {
+        // SAFETY: the title's buffer of `size` units.
+        return unsafe { GetModuleFileNameW(module, buffer, size) };
+    }
+    if size == 0 || buffer.is_null() {
+        // SAFETY: sets this thread's last error only.
+        unsafe { SetLastError(ERROR_INSUFFICIENT_BUFFER) };
+        return 0;
+    }
+    let path: Vec<u16> = own_path().encode_utf16().collect();
+    // As Windows: a path too long is cut to `size - 1` units, NUL-ended,
+    // and `size` is returned with ERROR_INSUFFICIENT_BUFFER.
+    let len = path.len().min(size as usize - 1);
+    // SAFETY: the title's buffer holds `size` units; `len < size`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(path.as_ptr(), buffer, len);
+        *buffer.add(len) = 0;
+    }
+    if len < path.len() {
+        // SAFETY: sets this thread's last error only.
+        unsafe { SetLastError(ERROR_INSUFFICIENT_BUFFER) };
+        size
+    } else {
+        len as u32
+    }
+}
+
 /// The functions served here.
 const OWN: &[(&str, *const ())] = &[
     ("GetModuleHandleA", get_module_handle_a as *const ()),
     ("GetModuleHandleW", get_module_handle_w as *const ()),
+    ("GetModuleFileNameW", get_module_file_name_w as *const ()),
     ("GetProcAddress", get_proc_address as *const ()),
 ];
 
@@ -130,6 +176,22 @@ mod tests {
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
+    }
+
+    #[test]
+    fn the_title_s_own_file_name_is_its_name_in_a_directory() {
+        let mut buffer = [0u16; 260];
+        let len = get_module_file_name_w(std::ptr::null_mut(), buffer.as_mut_ptr(), 260);
+        let path = String::from_utf16(&buffer[..len as usize]).unwrap();
+        assert!(path.ends_with("\\title.exe"), "{path}");
+        assert_eq!(buffer[len as usize], 0);
+        // Too short: cut, NUL-ended, and the size returned.
+        let mut short = [0xffffu16; 4];
+        assert_eq!(
+            get_module_file_name_w(std::ptr::null_mut(), short.as_mut_ptr(), 4),
+            4
+        );
+        assert_eq!(short[3], 0);
     }
 
     #[test]

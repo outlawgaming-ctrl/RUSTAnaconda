@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 /// The name the title's `argv[0]` holds.
 // shortcut: a fixed name, not the executable's; pass the real one when a
 // title is found to read it.
-const ARGV0: &std::ffi::CStr = c"title.exe";
+pub(crate) const ARGV0: &std::ffi::CStr = c"title.exe";
 
 /// A pointer the title only reads, shared by every thread.
 #[repr(transparent)]
