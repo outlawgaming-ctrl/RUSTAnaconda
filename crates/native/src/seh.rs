@@ -184,7 +184,7 @@ pub(crate) mod os {
     }
 
     /// `anaconda_stub_entry`'s and `anaconda_host_call`'s language
-    /// handler: host code the title called
+    /// handler: host code the title called, or title code it called back,
     /// raised, and nothing past here may take it.
     #[no_mangle]
     unsafe extern "system" fn anaconda_host_exception(
@@ -194,7 +194,7 @@ pub(crate) mod os {
         _dispatcher: *mut c_void,
     ) -> EXCEPTION_DISPOSITION {
         let _guard = AbortOnUnwind;
-        end(&*record, "raised in host code the title called");
+        end(&*record, "raised under a host function the title called (in it, or in title code it called back, such as an `_initterm` initialiser)");
     }
 
     #[cfg(test)]

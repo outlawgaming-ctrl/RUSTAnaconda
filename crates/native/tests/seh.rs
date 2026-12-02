@@ -225,7 +225,7 @@ fn an_exception_in_a_host_function_ends_the_process() {
     assert!(!out.status.success(), "{stderr}");
     assert!(
         stderr.contains(&format!("title exception {HOST_RAISES:#x}"))
-            && stderr.contains("raised in host code the title called"),
+            && stderr.contains("raised under a host function the title called"),
         "{stderr}"
     );
 }
