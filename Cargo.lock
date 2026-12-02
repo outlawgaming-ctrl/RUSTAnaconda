@@ -190,6 +190,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "anaconda-wave"
+version = "0.0.0"
+dependencies = [
+ "anaconda-rdna",
+]
+
+[[package]]
 name = "anaconda-window"
 version = "0.0.0"
 dependencies = [

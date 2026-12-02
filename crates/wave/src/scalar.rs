@@ -1,0 +1,330 @@
+//! Scalar instructions (SOP1, SOP2, SOPC, SOPK) and program control (SOPP).
+//! Scalar state belongs to the wave, so these see all 64 bits of a lane
+//! mask.
+
+use crate::access::{DWORD_BITS, LOW_DWORD};
+use crate::{Flow, Refusal, Wave64};
+use anaconda_rdna::table::Field;
+use anaconda_rdna::{Instruction, Operand, Value};
+
+/// Shift amounts and bit numbers of 32-bit values read their low 5 bits.
+const BIT_32: u64 = 31;
+/// Shift amounts and bit numbers of 64-bit values read their low 6 bits.
+const BIT_64: u64 = 63;
+/// What `s_ff*` and `s_flbit*` give when no bit is found: -1.
+const NOT_FOUND: u64 = LOW_DWORD;
+/// Lanes in a quad, and bits per quad in a lane mask.
+const QUAD_LANES: u32 = 4;
+/// One quad's bits in a lane mask.
+const QUAD_BITS: u64 = (1 << QUAD_LANES) - 1;
+
+/// A scalar operation: its result and new SCC (`None`: unchanged) from
+/// source 0, source 1 and SCC. Sources are zero-extended to 64 bits; a
+/// 32-bit result keeps to the low dword.
+type Pure = fn(u64, u64, bool) -> (u64, Option<bool>);
+
+/// A result that sets SCC when it is not zero.
+fn nonzero(result: u64) -> (u64, Option<bool>) {
+    (result, Some(result != 0))
+}
+
+/// A result that leaves SCC alone.
+fn keep(result: u64) -> (u64, Option<bool>) {
+    (result, None)
+}
+
+/// A compare: no result, SCC set to `condition`.
+fn test(condition: bool) -> (u64, Option<bool>) {
+    (0, Some(condition))
+}
+
+/// A 32-bit unsigned sum or difference, with SCC its carry or borrow.
+fn carry(wide: u64, carried: bool) -> (u64, Option<bool>) {
+    (wide & LOW_DWORD, Some(carried))
+}
+
+/// A 32-bit signed sum or difference, with SCC its overflow.
+fn overflow(exact: i64) -> (u64, Option<bool>) {
+    let wrapped = exact as i32;
+    (u64::from(wrapped as u32), Some(i64::from(wrapped) != exact))
+}
+
+fn signed(value: u64) -> i64 {
+    i64::from(value as u32 as i32)
+}
+
+fn first_set(bits: u64) -> u64 {
+    if bits == 0 {
+        NOT_FOUND
+    } else {
+        u64::from(bits.trailing_zeros())
+    }
+}
+
+/// Zero bits above the highest set bit of a `width`-bit value.
+fn leading_zeros(bits: u64, width: u32) -> u64 {
+    if bits == 0 {
+        NOT_FOUND
+    } else {
+        u64::from(bits.leading_zeros() - (u64::BITS - width))
+    }
+}
+
+/// Every lane of each quad with an active lane (`s_wqm`).
+fn whole_quads(mask: u64) -> u64 {
+    (0..u64::BITS / QUAD_LANES)
+        .filter(|quad| mask >> (quad * QUAD_LANES) & QUAD_BITS != 0)
+        .fold(0, |whole, quad| whole | QUAD_BITS << (quad * QUAD_LANES))
+}
+
+/// One bit per quad with an active lane (`s_quadmask`).
+fn quad_mask(mask: u64) -> u64 {
+    (0..u64::BITS / QUAD_LANES)
+        .filter(|quad| mask >> (quad * QUAD_LANES) & QUAD_BITS != 0)
+        .fold(0, |quads, quad| quads | 1 << quad)
+}
+
+/// The scalar operations that are a function of their sources and SCC.
+const PURE: &[(&str, Pure)] = &[
+    // SOP1
+    ("s_mov_b32", |a, _, _| keep(a)),
+    ("s_mov_b64", |a, _, _| keep(a)),
+    ("s_not_b32", |a, _, _| nonzero(!a & LOW_DWORD)),
+    ("s_not_b64", |a, _, _| nonzero(!a)),
+    ("s_bcnt0_i32_b32", |a, _, _| {
+        nonzero(u64::from((!a & LOW_DWORD).count_ones()))
+    }),
+    ("s_bcnt0_i32_b64", |a, _, _| {
+        nonzero(u64::from(a.count_zeros()))
+    }),
+    ("s_bcnt1_i32_b32", |a, _, _| {
+        nonzero(u64::from(a.count_ones()))
+    }),
+    ("s_bcnt1_i32_b64", |a, _, _| {
+        nonzero(u64::from(a.count_ones()))
+    }),
+    ("s_ff0_i32_b32", |a, _, _| keep(first_set(!a & LOW_DWORD))),
+    ("s_ff0_i32_b64", |a, _, _| keep(first_set(!a))),
+    ("s_ff1_i32_b32", |a, _, _| keep(first_set(a))),
+    ("s_ff1_i32_b64", |a, _, _| keep(first_set(a))),
+    ("s_flbit_i32_b32", |a, _, _| {
+        keep(leading_zeros(a, DWORD_BITS))
+    }),
+    ("s_flbit_i32_b64", |a, _, _| {
+        keep(leading_zeros(a, u64::BITS))
+    }),
+    ("s_wqm_b32", |a, _, _| nonzero(whole_quads(a))),
+    ("s_wqm_b64", |a, _, _| nonzero(whole_quads(a))),
+    ("s_quadmask_b32", |a, _, _| nonzero(quad_mask(a))),
+    ("s_quadmask_b64", |a, _, _| nonzero(quad_mask(a))),
+    // SOP2
+    ("s_add_u32", |a, b, _| carry(a + b, a + b > LOW_DWORD)),
+    ("s_sub_u32", |a, b, _| carry(a.wrapping_sub(b), b > a)),
+    ("s_addc_u32", |a, b, c| {
+        let sum = a + b + u64::from(c);
+        carry(sum, sum > LOW_DWORD)
+    }),
+    ("s_subb_u32", |a, b, c| {
+        let taken = b + u64::from(c);
+        carry(a.wrapping_sub(taken), taken > a)
+    }),
+    ("s_add_i32", |a, b, _| overflow(signed(a) + signed(b))),
+    ("s_sub_i32", |a, b, _| overflow(signed(a) - signed(b))),
+    ("s_mul_i32", |a, b, _| {
+        keep(u64::from((a as u32).wrapping_mul(b as u32)))
+    }),
+    ("s_and_b32", |a, b, _| nonzero(a & b)),
+    ("s_and_b64", |a, b, _| nonzero(a & b)),
+    ("s_or_b32", |a, b, _| nonzero(a | b)),
+    ("s_or_b64", |a, b, _| nonzero(a | b)),
+    ("s_xor_b32", |a, b, _| nonzero(a ^ b)),
+    ("s_xor_b64", |a, b, _| nonzero(a ^ b)),
+    ("s_andn2_b32", |a, b, _| nonzero(a & !b & LOW_DWORD)),
+    ("s_andn2_b64", |a, b, _| nonzero(a & !b)),
+    ("s_orn2_b32", |a, b, _| nonzero((a | !b) & LOW_DWORD)),
+    ("s_orn2_b64", |a, b, _| nonzero(a | !b)),
+    ("s_nand_b32", |a, b, _| nonzero(!(a & b) & LOW_DWORD)),
+    ("s_nand_b64", |a, b, _| nonzero(!(a & b))),
+    ("s_nor_b32", |a, b, _| nonzero(!(a | b) & LOW_DWORD)),
+    ("s_nor_b64", |a, b, _| nonzero(!(a | b))),
+    ("s_xnor_b32", |a, b, _| nonzero(!(a ^ b) & LOW_DWORD)),
+    ("s_xnor_b64", |a, b, _| nonzero(!(a ^ b))),
+    ("s_lshl_b32", |a, b, _| {
+        nonzero(a << (b & BIT_32) & LOW_DWORD)
+    }),
+    ("s_lshl_b64", |a, b, _| nonzero(a << (b & BIT_64))),
+    ("s_lshr_b32", |a, b, _| nonzero(a >> (b & BIT_32))),
+    ("s_lshr_b64", |a, b, _| nonzero(a >> (b & BIT_64))),
+    ("s_ashr_i32", |a, b, _| {
+        nonzero(u64::from((signed(a) >> (b & BIT_32)) as u32))
+    }),
+    ("s_ashr_i64", |a, b, _| {
+        nonzero(((a as i64) >> (b & BIT_64)) as u64)
+    }),
+    ("s_cselect_b32", |a, b, scc| keep(if scc { a } else { b })),
+    ("s_cselect_b64", |a, b, scc| keep(if scc { a } else { b })),
+    // SOPC
+    ("s_cmp_eq_i32", |a, b, _| test(a == b)),
+    ("s_cmp_lg_i32", |a, b, _| test(a != b)),
+    ("s_cmp_gt_i32", |a, b, _| test(signed(a) > signed(b))),
+    ("s_cmp_ge_i32", |a, b, _| test(signed(a) >= signed(b))),
+    ("s_cmp_lt_i32", |a, b, _| test(signed(a) < signed(b))),
+    ("s_cmp_le_i32", |a, b, _| test(signed(a) <= signed(b))),
+    ("s_cmp_eq_u32", |a, b, _| test(a == b)),
+    ("s_cmp_lg_u32", |a, b, _| test(a != b)),
+    ("s_cmp_gt_u32", |a, b, _| test(a > b)),
+    ("s_cmp_ge_u32", |a, b, _| test(a >= b)),
+    ("s_cmp_lt_u32", |a, b, _| test(a < b)),
+    ("s_cmp_le_u32", |a, b, _| test(a <= b)),
+    ("s_cmp_eq_u64", |a, b, _| test(a == b)),
+    ("s_cmp_lg_u64", |a, b, _| test(a != b)),
+    ("s_bitcmp0_b32", |a, b, _| test(a >> (b & BIT_32) & 1 == 0)),
+    ("s_bitcmp1_b32", |a, b, _| test(a >> (b & BIT_32) & 1 == 1)),
+    ("s_bitcmp0_b64", |a, b, _| test(a >> (b & BIT_64) & 1 == 0)),
+    ("s_bitcmp1_b64", |a, b, _| test(a >> (b & BIT_64) & 1 == 1)),
+];
+
+/// Which EXEC an EXEC operation leaves in its destination.
+#[derive(Clone, Copy)]
+enum Saved {
+    /// EXEC from before (`s_*_saveexec_b64`).
+    Before,
+    /// The new EXEC (`s_*_wrexec_b64`).
+    After,
+}
+
+/// The new EXEC from source 0 and EXEC.
+type ExecOp = fn(u64, u64) -> u64;
+
+/// The EXEC operations: the new EXEC from source 0 and EXEC. Each sets SCC
+/// when the new EXEC is not zero.
+const EXEC_OPS: &[(&str, ExecOp, Saved)] = &[
+    ("s_and_saveexec_b64", |s, e| s & e, Saved::Before),
+    ("s_or_saveexec_b64", |s, e| s | e, Saved::Before),
+    ("s_xor_saveexec_b64", |s, e| s ^ e, Saved::Before),
+    ("s_andn2_saveexec_b64", |s, e| s & !e, Saved::Before),
+    ("s_orn2_saveexec_b64", |s, e| s | !e, Saved::Before),
+    ("s_nand_saveexec_b64", |s, e| !(s & e), Saved::Before),
+    ("s_nor_saveexec_b64", |s, e| !(s | e), Saved::Before),
+    ("s_xnor_saveexec_b64", |s, e| !(s ^ e), Saved::Before),
+    ("s_andn1_saveexec_b64", |s, e| !s & e, Saved::Before),
+    ("s_orn1_saveexec_b64", |s, e| !s | e, Saved::Before),
+    ("s_andn1_wrexec_b64", |s, e| !s & e, Saved::After),
+    ("s_andn2_wrexec_b64", |s, e| s & !e, Saved::After),
+];
+
+impl Wave64 {
+    /// A SOP1, SOP2, SOPC or SOPK instruction.
+    pub(crate) fn scalar(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
+        if let Some((_, op, saved)) = EXEC_OPS.iter().find(|(n, _, _)| *n == name) {
+            return self.exec_op(inst, *op, *saved);
+        }
+        match name {
+            "s_movk_i32" => return self.move_constant(inst),
+            "s_cmov_b32" | "s_cmov_b64" => return self.conditional_move(inst),
+            "s_bitset0_b32" | "s_bitset0_b64" => return self.set_bit(inst, false),
+            "s_bitset1_b32" | "s_bitset1_b64" => return self.set_bit(inst, true),
+            _ => {}
+        }
+        let (_, op) = PURE
+            .iter()
+            .find(|(n, _)| *n == name)
+            .ok_or(Refusal::Opcode)?;
+        let a = self.source(inst, Field::Ssrc0)?;
+        let b = self.source(inst, Field::Ssrc1)?;
+        let (result, scc) = op(a, b, self.scc);
+        if let Some(dst) = inst.operand(Field::Sdst) {
+            self.write(inst, dst, result)?;
+        }
+        if let Some(scc) = scc {
+            self.scc = scc;
+        }
+        Ok(())
+    }
+
+    /// The value of source `field`, 0 when the opcode has none.
+    fn source(&self, inst: &Instruction, field: Field) -> Result<u64, Refusal> {
+        inst.operand(field).map_or(Ok(0), |op| self.read(inst, op))
+    }
+
+    fn exec_op(&mut self, inst: &Instruction, op: ExecOp, saved: Saved) -> Result<(), Refusal> {
+        let before = self.exec;
+        let after = op(self.source(inst, Field::Ssrc0)?, before);
+        let kept = match saved {
+            Saved::Before => before,
+            Saved::After => after,
+        };
+        self.write(inst, destination(inst)?, kept)?;
+        self.exec = after;
+        self.scc = after != 0;
+        Ok(())
+    }
+
+    /// `s_movk_i32`: the sign-extended 16-bit immediate.
+    fn move_constant(&mut self, inst: &Instruction) -> Result<(), Refusal> {
+        let imm = immediate(inst)?;
+        self.write(inst, destination(inst)?, u64::from(i32::from(imm) as u32))
+    }
+
+    /// `s_cmov`: a move when SCC is set.
+    fn conditional_move(&mut self, inst: &Instruction) -> Result<(), Refusal> {
+        let value = self.source(inst, Field::Ssrc0)?;
+        if self.scc {
+            self.write(inst, destination(inst)?, value)?;
+        }
+        Ok(())
+    }
+
+    /// `s_bitset0`/`s_bitset1`: one bit of the destination, numbered by
+    /// source 0.
+    fn set_bit(&mut self, inst: &Instruction, set: bool) -> Result<(), Refusal> {
+        let dst = destination(inst)?;
+        let old = self.read(inst, dst)?;
+        let number = if is_64(inst) { BIT_64 } else { BIT_32 };
+        let bit = 1 << (self.source(inst, Field::Ssrc0)? & number);
+        self.write(inst, dst, if set { old | bit } else { old & !bit })
+    }
+
+    /// An SOPP instruction.
+    pub(crate) fn program_control(&self, inst: &Instruction, name: &str) -> Result<Flow, Refusal> {
+        let branch_if = |taken: bool| -> Result<Flow, Refusal> {
+            Ok(if taken {
+                Flow::Branch(immediate(inst)?)
+            } else {
+                Flow::Next
+            })
+        };
+        match name {
+            "s_endpgm" => Ok(Flow::End),
+            // Nothing is ever outstanding: each instruction completes
+            // before the next starts.
+            "s_nop" | "s_waitcnt" => Ok(Flow::Next),
+            "s_branch" => branch_if(true),
+            "s_cbranch_scc0" => branch_if(!self.scc),
+            "s_cbranch_scc1" => branch_if(self.scc),
+            "s_cbranch_vccz" => branch_if(self.vcc == 0),
+            "s_cbranch_vccnz" => branch_if(self.vcc != 0),
+            "s_cbranch_execz" => branch_if(self.exec == 0),
+            "s_cbranch_execnz" => branch_if(self.exec != 0),
+            _ => Err(Refusal::Opcode),
+        }
+    }
+}
+
+/// The scalar destination.
+fn destination(inst: &Instruction) -> Result<&Operand, Refusal> {
+    inst.operand(Field::Sdst).ok_or(Refusal::Operand)
+}
+
+/// Whether a scalar opcode works on 64-bit values (its name ends `_b64`).
+fn is_64(inst: &Instruction) -> bool {
+    inst.info.name.ends_with("_b64")
+}
+
+/// The signed 16-bit immediate of an SOPK or SOPP instruction.
+fn immediate(inst: &Instruction) -> Result<i16, Refusal> {
+    match inst.operand(Field::Imm).map(|op| &op.value) {
+        Some(Value::Imm(bits)) => Ok(*bits as u16 as i16),
+        _ => Err(Refusal::Operand),
+    }
+}

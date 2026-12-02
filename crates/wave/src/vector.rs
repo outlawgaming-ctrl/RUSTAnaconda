@@ -1,0 +1,338 @@
+//! The vector ALU, run as two wave32 halves: each half computes its 32
+//! lanes from the state before the instruction, then both halves' results
+//! are written.
+//!
+//! Lane masks a vector instruction writes (compare results, carries, EXEC
+//! for `v_cmpx`) have 0 for every lane it does not run, so an inactive half
+//! writes zeros.
+
+use crate::access::vgpr;
+use crate::{lane_set, Half, Refusal, Wave64, HALF_LANES};
+use anaconda_rdna::table::Field;
+use anaconda_rdna::{InputMods, Instruction, Modifiers, Operand, Value};
+
+/// Shift amounts of 32-bit values read their low 5 bits.
+const SHIFT_MASK: u32 = 31;
+
+/// What a vector instruction computes in one lane from source 0, source 1
+/// and, for opcodes that read one, the lane's bit of a mask.
+#[derive(Clone, Copy)]
+enum Lanewise {
+    /// D = f(S0, S1); S1 is 0 for one-source opcodes.
+    Value(fn(u32, u32) -> u32),
+    /// D = f(wave lane number, S0, S1).
+    Numbered(fn(u32, u32, u32) -> u32),
+    /// A lane-mask bit = f(S0, S1); no VGPR is written.
+    Compare(Compare),
+    /// D and a carry-out bit = f(S0, S1).
+    CarryOut(fn(u32, u32) -> (u32, bool)),
+    /// D and a carry-out bit = f(S0, S1, carry-in bit).
+    CarryIn(fn(u32, u32, bool) -> (u32, bool)),
+    /// D = the mask bit ? S1 : S0.
+    Select,
+}
+
+impl Lanewise {
+    /// The lane's VGPR result and lane-mask bit, where the opcode has them.
+    fn apply(self, lane: usize, a: u32, b: u32, mask_bit: bool) -> (Option<u32>, Option<bool>) {
+        match self {
+            Lanewise::Value(f) => (Some(f(a, b)), None),
+            Lanewise::Numbered(f) => (Some(f(lane as u32, a, b)), None),
+            Lanewise::Compare(f) => (None, Some(f(a, b))),
+            Lanewise::CarryOut(f) => {
+                let (d, carry) = f(a, b);
+                (Some(d), Some(carry))
+            }
+            Lanewise::CarryIn(f) => {
+                let (d, carry) = f(a, b, mask_bit);
+                (Some(d), Some(carry))
+            }
+            Lanewise::Select => (Some(if mask_bit { b } else { a }), None),
+        }
+    }
+}
+
+/// Wave lanes below `lane`, as a wave lane mask (`v_mbcnt`).
+fn lanes_below(lane: u32) -> u64 {
+    (1u64 << lane) - 1
+}
+
+fn add_with_carry(a: u32, b: u32, carry: bool) -> (u32, bool) {
+    let (sum, first) = a.overflowing_add(b);
+    let (sum, second) = sum.overflowing_add(u32::from(carry));
+    (sum, first || second)
+}
+
+fn subtract_with_borrow(a: u32, b: u32, borrow: bool) -> (u32, bool) {
+    let (difference, first) = a.overflowing_sub(b);
+    let (difference, second) = difference.overflowing_sub(u32::from(borrow));
+    (difference, first || second)
+}
+
+/// The vector opcodes computed lane by lane, by name without `_e32`/`_e64`.
+const LANEWISE: &[(&str, Lanewise)] = &[
+    ("v_mov_b32", Lanewise::Value(|a, _| a)),
+    ("v_not_b32", Lanewise::Value(|a, _| !a)),
+    ("v_add_nc_u32", Lanewise::Value(u32::wrapping_add)),
+    ("v_sub_nc_u32", Lanewise::Value(u32::wrapping_sub)),
+    ("v_subrev_nc_u32", Lanewise::Value(|a, b| b.wrapping_sub(a))),
+    ("v_and_b32", Lanewise::Value(|a, b| a & b)),
+    ("v_or_b32", Lanewise::Value(|a, b| a | b)),
+    ("v_xor_b32", Lanewise::Value(|a, b| a ^ b)),
+    ("v_xnor_b32", Lanewise::Value(|a, b| !(a ^ b))),
+    (
+        "v_lshlrev_b32",
+        Lanewise::Value(|a, b| b << (a & SHIFT_MASK)),
+    ),
+    (
+        "v_lshrrev_b32",
+        Lanewise::Value(|a, b| b >> (a & SHIFT_MASK)),
+    ),
+    (
+        "v_ashrrev_i32",
+        Lanewise::Value(|a, b| ((b as i32) >> (a & SHIFT_MASK)) as u32),
+    ),
+    (
+        "v_mbcnt_lo_u32_b32",
+        Lanewise::Numbered(|lane, a, b| {
+            (a & lanes_below(lane) as u32).count_ones().wrapping_add(b)
+        }),
+    ),
+    (
+        "v_mbcnt_hi_u32_b32",
+        Lanewise::Numbered(|lane, a, b| {
+            (a & (lanes_below(lane) >> u32::BITS) as u32)
+                .count_ones()
+                .wrapping_add(b)
+        }),
+    ),
+    ("v_add_co_u32", Lanewise::CarryOut(u32::overflowing_add)),
+    ("v_sub_co_u32", Lanewise::CarryOut(u32::overflowing_sub)),
+    (
+        "v_subrev_co_u32",
+        Lanewise::CarryOut(|a, b| b.overflowing_sub(a)),
+    ),
+    ("v_add_co_ci_u32", Lanewise::CarryIn(add_with_carry)),
+    ("v_sub_co_ci_u32", Lanewise::CarryIn(subtract_with_borrow)),
+    (
+        "v_subrev_co_ci_u32",
+        Lanewise::CarryIn(|a, b, borrow| subtract_with_borrow(b, a, borrow)),
+    ),
+    ("v_cndmask_b32", Lanewise::Select),
+];
+
+/// A lane's compare result from source 0 and source 1.
+type Compare = fn(u32, u32) -> bool;
+
+/// The 32-bit integer compares, by name after `v_cmp_`/`v_cmpx_`.
+const COMPARES: &[(&str, Compare)] = &[
+    ("f_i32", |_, _| false),
+    ("lt_i32", |a, b| (a as i32) < (b as i32)),
+    ("eq_i32", |a, b| a == b),
+    ("le_i32", |a, b| (a as i32) <= (b as i32)),
+    ("gt_i32", |a, b| (a as i32) > (b as i32)),
+    ("ne_i32", |a, b| a != b),
+    ("ge_i32", |a, b| (a as i32) >= (b as i32)),
+    ("t_i32", |_, _| true),
+    ("f_u32", |_, _| false),
+    ("lt_u32", |a, b| a < b),
+    ("eq_u32", |a, b| a == b),
+    ("le_u32", |a, b| a <= b),
+    ("gt_u32", |a, b| a > b),
+    ("ne_u32", |a, b| a != b),
+    ("ge_u32", |a, b| a >= b),
+    ("t_u32", |_, _| true),
+];
+
+/// A lane-wise opcode by name, and whether it writes EXEC (`v_cmpx`).
+fn lanewise(name: &str) -> Option<(Lanewise, bool)> {
+    if let Some((_, op)) = LANEWISE.iter().find(|(n, _)| *n == name) {
+        return Some((*op, false));
+    }
+    let (condition, writes_exec) = match name.strip_prefix("v_cmpx_") {
+        Some(condition) => (condition, true),
+        None => (name.strip_prefix("v_cmp_")?, false),
+    };
+    let (_, compare) = COMPARES.iter().find(|(n, _)| *n == condition)?;
+    Some((Lanewise::Compare(*compare), writes_exec))
+}
+
+/// One half's results of a lane-wise instruction.
+#[derive(Clone, Copy, Default)]
+struct HalfResult {
+    /// The destination's new value in each lane written.
+    values: [u32; HALF_LANES],
+    /// The lanes whose destination is written.
+    written: u32,
+    /// The half's lane-mask bits.
+    mask: u32,
+}
+
+impl Wave64 {
+    /// A VOP1, VOP2, VOPC or VOP3 instruction.
+    pub(crate) fn vector(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
+        match name {
+            "v_nop" => Ok(()),
+            "v_readlane_b32" => self.read_lane(inst),
+            "v_readfirstlane_b32" => self.read_first_lane(inst),
+            "v_writelane_b32" => self.write_lane(inst),
+            "v_permlane16_b32" => self.permute_rows(inst, false),
+            "v_permlanex16_b32" => self.permute_rows(inst, true),
+            _ => {
+                let (op, writes_exec) = lanewise(name).ok_or(Refusal::Opcode)?;
+                self.lanewise(inst, op, writes_exec)
+            }
+        }
+    }
+
+    /// A lane-wise instruction: each half computes its lanes, then the mask
+    /// destination, the VGPR destination and EXEC are written, in that
+    /// order (the scalar write is the only one that can be refused).
+    fn lanewise(
+        &mut self,
+        inst: &Instruction,
+        op: Lanewise,
+        writes_exec: bool,
+    ) -> Result<(), Refusal> {
+        plain(inst, 0)?;
+        let (destinations, sources) = split(inst);
+        let vector_dst = destinations
+            .iter()
+            .find(|o| matches!(o.value, Value::Vgpr { .. }))
+            .map(vgpr)
+            .transpose()?;
+        let mask_dst = destinations
+            .iter()
+            .find(|o| !matches!(o.value, Value::Vgpr { .. }));
+        let mask_in = match sources.get(2) {
+            Some(op) => self.read(inst, op)?,
+            None => 0,
+        };
+        let writes_mask = mask_dst.is_some() || writes_exec;
+        let mut results = [HalfResult::default(); 2];
+        for half in Half::BOTH {
+            results[half.index()] =
+                self.lanewise_half(inst, op, sources, mask_in, half, writes_mask)?;
+        }
+        let mask = Half::join(results.map(|r| r.mask));
+        if let Some(dst) = mask_dst {
+            self.write(inst, dst, mask)?;
+        }
+        if let Some(reg) = vector_dst {
+            for half in Half::BOTH {
+                let result = &results[half.index()];
+                for lane in (0..HALF_LANES).filter(|l| lane_set(result.written, *l)) {
+                    self.set_vgpr_in(half, reg, lane, result.values[lane]);
+                }
+            }
+        }
+        if writes_exec {
+            self.exec = mask;
+        }
+        Ok(())
+    }
+
+    /// One half of a lane-wise instruction, from the state before it.
+    fn lanewise_half(
+        &self,
+        inst: &Instruction,
+        op: Lanewise,
+        sources: &[Operand],
+        mask_in: u64,
+        half: Half,
+        writes_mask: bool,
+    ) -> Result<HalfResult, Refusal> {
+        let exec = half.bits(self.exec);
+        let mask_in = half.bits(mask_in);
+        let src0 = sources.first().ok_or(Refusal::Operand)?;
+        let mut out = HalfResult::default();
+        for lane in (0..HALF_LANES).filter(|l| lane_set(exec, *l)) {
+            let Some(a) = self.source0(inst, src0, half, lane)? else {
+                if writes_mask {
+                    return Err(Refusal::Unestablished(
+                        "the lane-mask bit of an active lane whose write DPP disables",
+                    ));
+                }
+                continue;
+            };
+            let b = match sources.get(1) {
+                Some(op) => self.lane_value(inst, op, half, lane)?,
+                None => 0,
+            };
+            let (value, bit) = op.apply(half.wave_lane(lane), a, b, lane_set(mask_in, lane));
+            if let Some(value) = value {
+                out.values[lane] = value;
+                out.written |= 1 << lane;
+            }
+            if bit == Some(true) {
+                out.mask |= 1 << lane;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Source 0 of `lane`, moved across lanes by DPP16 or DPP8; `None`
+    /// where DPP disables the lane's write.
+    fn source0(
+        &self,
+        inst: &Instruction,
+        src0: &Operand,
+        half: Half,
+        lane: usize,
+    ) -> Result<Option<u32>, Refusal> {
+        match &inst.modifiers {
+            Modifiers::Dpp16(dpp) => self.dpp16(dpp, src0, half, lane),
+            Modifiers::Dpp8(dpp) => self.dpp8(dpp, src0, half, lane).map(Some),
+            _ => self.lane_value(inst, src0, half, lane).map(Some),
+        }
+    }
+}
+
+/// The destinations of a vector or DS instruction (the operands llvm-mc
+/// prints before its first source), and its sources.
+pub(crate) fn split(inst: &Instruction) -> (&[Operand], &[Operand]) {
+    let first_source = inst
+        .operands
+        .iter()
+        .position(|o| !matches!(o.field, Field::Vdst | Field::Sdst | Field::Vcc))
+        .unwrap_or(inst.operands.len());
+    inst.operands.split_at(first_source)
+}
+
+/// Refuses the modifiers the interpreter does not apply: SDWA, source
+/// modifiers, and any VOP3 clamp, omod, abs or neg bit, or op_sel bit
+/// outside `op_sel_used`.
+pub(crate) fn plain(inst: &Instruction, op_sel_used: u8) -> Result<(), Refusal> {
+    if let Modifiers::Sdwa(_) = inst.modifiers {
+        return Err(Refusal::Modifier("sdwa"));
+    }
+    if let Modifiers::Vop3 {
+        clamp,
+        omod,
+        op_sel,
+        abs,
+        neg,
+        high,
+    } = inst.modifiers
+    {
+        let unused = [
+            (clamp, "clamp"),
+            (omod != 0, "omod"),
+            (op_sel & !op_sel_used != 0, "op_sel"),
+            (abs != 0, "abs"),
+            (neg != 0, "neg"),
+            (high, "high"),
+        ];
+        if let Some((_, name)) = unused.iter().find(|(set, _)| *set) {
+            return Err(Refusal::Modifier(name));
+        }
+    }
+    if inst
+        .operands
+        .iter()
+        .any(|o| o.input != InputMods::default())
+    {
+        return Err(Refusal::Modifier("source abs, neg or sext"));
+    }
+    Ok(())
+}
