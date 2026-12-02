@@ -455,6 +455,7 @@ fn vop12c(c: &mut Cursor, encoding: Encoding, opcode: u16) -> Result<Instruction
             }
             Modifiers::Dpp16(Dpp16 {
                 ctrl,
+                source_mods: ext_word & dpp16::SOURCE_MODS != 0,
                 fi: bit(ext_word, dpp16::FI),
                 bound_ctrl: bit(ext_word, dpp16::BOUND_CTRL),
                 bank_mask: byte(ext_word, dpp16::BANK_MASK),
@@ -610,6 +611,7 @@ fn vop3(c: &mut Cursor, w0: u32) -> Result<Instruction, DecodeError> {
     if high && !info.mods.contains(Mods::INTERP_HIGH) {
         return Err(c.bad_modifier("high", 1));
     }
+    let has_dst = info.slot(Field::Vdst).is_some();
     let modifiers = Modifiers::Vop3 {
         clamp: bit(w0, vop3::CLAMP),
         omod: byte(w1, vop3::OMOD),
@@ -617,6 +619,7 @@ fn vop3(c: &mut Cursor, w0: u32) -> Result<Instruction, DecodeError> {
         abs,
         neg,
         high,
+        unused_dst: (!has_dst).then(|| byte(w0, vop3::VDST)),
     };
     Ok(c.finish(Encoding::Vop3, info, operands, modifiers))
 }
@@ -805,8 +808,6 @@ fn buffer(c: &mut Cursor, encoding: Encoding, w0: u32) -> Result<Instruction, De
     Ok(c.finish(encoding, info, operands, Modifiers::Buffer(m)))
 }
 
-const VGPR_COUNT: usize = 256;
-
 fn mimg(c: &mut Cursor, w0: u32) -> Result<Instruction, DecodeError> {
     let nsa_dwords = byte(w0, mimg::NSA);
     c.base = LONG_DWORDS + usize::from(nsa_dwords);
@@ -895,7 +896,7 @@ fn image_sizes(
     m: &Image,
     first: [u8; 2],
 ) -> Result<(u8, u8), DecodeError> {
-    let fits = |first: u8, count: u8| usize::from(first) + usize::from(count) <= VGPR_COUNT;
+    let fits = |first: u8, count: u8| u16::from(first) + u16::from(count) <= operand::VGPR_COUNT;
     /// An NSA form has at least two addresses.
     const NSA_MIN_ADDRESSES: u8 = 2;
     let wanted_addresses = shape.address[usize::from(m.a16)][usize::from(m.dim)];

@@ -248,7 +248,11 @@ fn operands_are_exact() {
     assert_eq!(inst.encoding, Encoding::Sop2);
     assert_eq!(
         inst.operand(Field::Sdst).unwrap().value,
-        Value::Sgpr { first: 0, count: 1 }
+        Value::Sgpr {
+            first: 0,
+            count: 1,
+            misaligned: false
+        }
     );
     assert_eq!(
         inst.operand(Field::Ssrc1).unwrap().value,

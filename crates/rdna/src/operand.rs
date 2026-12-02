@@ -9,7 +9,7 @@ pub const SGPR_LAST: u16 = 105;
 /// Trap-handler SGPRs: ttmp0..ttmp15.
 const TTMP_COUNT: u16 = 16;
 /// VGPRs: v0..v255.
-const VGPR_COUNT: u16 = 256;
+pub const VGPR_COUNT: u16 = 256;
 const VCC_LO: u16 = 106;
 const VCC_HI: u16 = 107;
 const TTMP_FIRST: u16 = 108;
@@ -322,6 +322,9 @@ pub enum Value {
         first: u8,
         /// How many.
         count: u8,
+        /// The encoding named a register this tuple cannot start on; `first`
+        /// is that number with its low bits cleared, as llvm-mc prints it.
+        misaligned: bool,
     },
     /// Trap-handler SGPRs `ttmp[first..first+count]`.
     Ttmp {
@@ -329,6 +332,8 @@ pub enum Value {
         first: u8,
         /// How many.
         count: u8,
+        /// As for [`Value::Sgpr`].
+        misaligned: bool,
     },
     /// VGPRs `first..first+count`.
     Vgpr {
@@ -409,16 +414,19 @@ impl Value {
                 Value::Sgpr {
                     first: narrow(first)?,
                     count,
+                    misaligned: first != code,
                 }
             }
             VCC_LO => special(Special::VccLo, count),
             VCC_HI => special(Special::VccHi, count),
             TTMP_FIRST..=TTMP_LAST => {
-                let first = align(code - TTMP_FIRST, count);
+                let number = code - TTMP_FIRST;
+                let first = align(number, count);
                 fits(first, TTMP_COUNT)?;
                 Value::Ttmp {
                     first: narrow(first)?,
                     count,
+                    misaligned: first != number,
                 }
             }
             M0 => special(Special::M0, count),
@@ -467,8 +475,8 @@ impl Value {
     /// Prints the value, constants in `style`.
     pub fn write(&self, f: &mut fmt::Formatter<'_>, consts: Consts) -> fmt::Result {
         match self {
-            Value::Sgpr { first, count } => range(f, "s", *first, *count),
-            Value::Ttmp { first, count } => range(f, "ttmp", *first, *count),
+            Value::Sgpr { first, count, .. } => range(f, "s", *first, *count),
+            Value::Ttmp { first, count, .. } => range(f, "ttmp", *first, *count),
             Value::Vgpr { first, count } => range(f, "v", *first, *count),
             Value::VgprList(regs) => {
                 f.write_str("[")?;
@@ -503,7 +511,8 @@ impl Value {
 
 /// Scalar register tuples are aligned: pairs to an even register, larger
 /// tuples to a multiple of four. The low bits of a misaligned number are
-/// ignored, as llvm-mc's decoder does.
+/// cleared, as llvm-mc's decoder prints it; the operand records that they
+/// were set.
 fn align(number: u16, count: u8) -> u16 {
     const QUAD: u8 = 4;
     let alignment = match count {
@@ -687,6 +696,25 @@ mod tests {
         assert_eq!(text(7, 8), "s[4:11]");
         assert_eq!(text(109, 2), "ttmp[0:1]");
         assert_eq!(text(5, 1), "s5");
+    }
+
+    #[test]
+    fn misaligned_tuples_say_so() {
+        let sgpr = |code, count| match Value::from_code(code, count, 0) {
+            Ok(Value::Sgpr { misaligned, .. }) => misaligned,
+            other => panic!("{code}: {other:?}"),
+        };
+        assert!(sgpr(5, 2));
+        assert!(sgpr(6, 4));
+        assert!(!sgpr(4, 2));
+        assert!(!sgpr(8, 4));
+        assert!(!sgpr(5, 1));
+        let ttmp = |code, count| match Value::from_code(code, count, 0) {
+            Ok(Value::Ttmp { misaligned, .. }) => misaligned,
+            other => panic!("{code}: {other:?}"),
+        };
+        assert!(ttmp(TTMP_FIRST + 1, 2));
+        assert!(!ttmp(TTMP_FIRST + 2, 2));
     }
 
     #[test]
