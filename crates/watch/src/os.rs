@@ -1,0 +1,176 @@
+//! The OS's write watching on Windows: `GetWriteWatch` over memory
+//! allocated with `MEM_WRITE_WATCH`.
+
+use crate::{DirtyPages, WatchError, PAGE_SIZE};
+use std::ffi::c_void;
+use std::io;
+use std::ops::Range;
+use windows_sys::Win32::System::Memory::GetWriteWatch;
+use windows_sys::Win32::System::SystemServices::WRITE_WATCH_FLAG_RESET;
+
+/// Most pages one `GetWriteWatch` call covers (64 MiB), so the address
+/// buffer stays small however large the watched range is.
+const PAGES_PER_QUERY: u64 = 16 * 1024;
+
+/// One range of memory the OS watches for writes, and its [`DirtyPages`].
+#[derive(Debug)]
+pub struct WriteWatch {
+    dirty: DirtyPages,
+    /// Room for one query's page addresses: one entry for every page it
+    /// covers.
+    addresses: Vec<usize>,
+}
+
+impl WriteWatch {
+    /// Watches the `len` bytes at `start`, which must be whole pages of one
+    /// allocation made with `MEM_WRITE_WATCH`, with every page dirty.
+    pub fn new(start: u64, len: u64) -> Result<Self, WatchError> {
+        let dirty = DirtyPages::new(start, len)?;
+        let entries = (len / PAGE_SIZE).min(PAGES_PER_QUERY);
+        Ok(Self {
+            dirty,
+            addresses: vec![0; entries as usize],
+        })
+    }
+
+    /// Collects the pages written since the last call, clears the OS's
+    /// record of them, and takes them with any still dirty, as
+    /// [`DirtyPages::take`] does. On an error, the pages collected so far
+    /// stay dirty for the next call.
+    pub fn take(&mut self) -> Result<Vec<Range<u64>>, WatchError> {
+        let Range { mut start, end } = self.dirty.range.clone();
+        while start < end {
+            let len = (end - start).min(PAGES_PER_QUERY * PAGE_SIZE);
+            // Room for every page of the query: the OS does not say what
+            // its reset does to written pages that do not fit.
+            let mut count = (len / PAGE_SIZE) as usize;
+            let mut granularity = 0u32;
+            // The reset is part of the read, so a write made between the two
+            // cannot be lost, as it could with a separate `ResetWriteWatch`.
+            // SAFETY: `addresses` has room for `count` entries, each the size
+            // of a pointer; the OS checks that the range is watched memory.
+            let failed = unsafe {
+                GetWriteWatch(
+                    WRITE_WATCH_FLAG_RESET,
+                    start as usize as *const c_void,
+                    len as usize,
+                    self.addresses.as_mut_ptr().cast(),
+                    &mut count,
+                    &mut granularity,
+                )
+            };
+            if failed != 0 {
+                return Err(WatchError::Os {
+                    what: "GetWriteWatch",
+                    source: io::Error::last_os_error(),
+                });
+            }
+            if u64::from(granularity) != PAGE_SIZE {
+                return Err(WatchError::Granularity {
+                    bytes: granularity.into(),
+                });
+            }
+            for &address in &self.addresses[..count] {
+                self.dirty.mark(address as u64)?;
+            }
+            start += len;
+        }
+        Ok(self.dirty.take())
+    }
+}
+
+// An expected list of dirty ranges often holds one range.
+#[allow(clippy::single_range_in_vec_init)]
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::REGION_SIZE;
+    use windows_sys::Win32::System::Memory::{
+        VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+    };
+    use windows_sys::Win32::System::SystemServices::MEM_WRITE_WATCH;
+
+    /// Read-write memory, freed when dropped.
+    struct Memory {
+        start: *mut u8,
+    }
+
+    impl Memory {
+        fn new(len: u64, watched: bool) -> Self {
+            let kind = MEM_RESERVE | MEM_COMMIT | if watched { MEM_WRITE_WATCH } else { 0 };
+            // SAFETY: a new allocation, which replaces nothing.
+            let start =
+                unsafe { VirtualAlloc(std::ptr::null(), len as usize, kind, PAGE_READWRITE) };
+            assert!(!start.is_null(), "{}", io::Error::last_os_error());
+            Self {
+                start: start.cast(),
+            }
+        }
+
+        fn address(&self) -> u64 {
+            self.start as u64
+        }
+
+        fn write(&self, offset: u64) {
+            // SAFETY: the tests write only inside the allocation.
+            unsafe { self.start.add(offset as usize).write_volatile(1) };
+        }
+    }
+
+    impl Drop for Memory {
+        fn drop(&mut self) {
+            // SAFETY: the allocation is no longer used.
+            unsafe { VirtualFree(self.start.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
+    #[test]
+    fn written_pages_come_back_once() {
+        let len = 2 * REGION_SIZE;
+        let memory = Memory::new(len, true);
+        let start = memory.address();
+        let mut watch = WriteWatch::new(start, len).unwrap();
+        assert_eq!(watch.take().unwrap(), [start..start + len]);
+        assert_eq!(watch.take().unwrap(), []);
+        for offset in [5 * PAGE_SIZE + 0x10, 6 * PAGE_SIZE, REGION_SIZE + 0x7ff] {
+            memory.write(offset);
+        }
+        assert_eq!(
+            watch.take().unwrap(),
+            [
+                start + 5 * PAGE_SIZE..start + 7 * PAGE_SIZE,
+                start + REGION_SIZE..start + REGION_SIZE + PAGE_SIZE,
+            ]
+        );
+        assert_eq!(watch.take().unwrap(), []);
+    }
+
+    #[test]
+    fn writes_on_either_side_of_a_query_boundary_are_joined() {
+        let boundary = PAGES_PER_QUERY * PAGE_SIZE;
+        let len = boundary + 2 * PAGE_SIZE;
+        let memory = Memory::new(len, true);
+        let start = memory.address();
+        let mut watch = WriteWatch::new(start, len).unwrap();
+        watch.take().unwrap();
+        memory.write(boundary - 1);
+        memory.write(boundary);
+        assert_eq!(
+            watch.take().unwrap(),
+            [start + boundary - PAGE_SIZE..start + boundary + PAGE_SIZE]
+        );
+    }
+
+    #[test]
+    fn memory_not_allocated_for_watching_is_an_error() {
+        let memory = Memory::new(REGION_SIZE, false);
+        let mut watch = WriteWatch::new(memory.address(), REGION_SIZE).unwrap();
+        assert!(matches!(
+            watch.take(),
+            Err(WatchError::Os {
+                what: "GetWriteWatch",
+                ..
+            })
+        ));
+    }
+}

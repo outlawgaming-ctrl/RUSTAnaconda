@@ -1,0 +1,11 @@
+[package]
+name = "anaconda-watch"
+description = "Write watching for memory the CPU writes and the GPU reads, headless: dirty pages kept in three levels (2 MiB regions, 64 KiB blocks, 4 KiB pages) and taken as joined address ranges, filled on Windows from the OS's write watching. No window, sound or GPU."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_SystemServices"] }
