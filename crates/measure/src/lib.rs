@@ -130,13 +130,19 @@ pub enum Hatch {
     /// asserts carry on past it. Counted once per breakpoint hit. Under
     /// `trap` the run stops there instead. Removed when no assert fires.
     TitleBreakpointSkipped,
+    /// The title set an unhandled-exception filter
+    /// (`SetUnhandledExceptionFilter`); the host keeps it but never calls
+    /// it, as a title exception nobody handles stops the run. Counted once
+    /// per filter set. Removed when the host runs the filter before
+    /// stopping.
+    ExceptionFilterNotRun,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 19] = [
+    pub const ALL: [Hatch; 20] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -156,6 +162,7 @@ impl Hatch {
         Hatch::RegistryKeyNotServed,
         Hatch::GpuMemoryNotTracked,
         Hatch::TitleBreakpointSkipped,
+        Hatch::ExceptionFilterNotRun,
     ];
 
     /// The hatch's position in [`Self::ALL`].
