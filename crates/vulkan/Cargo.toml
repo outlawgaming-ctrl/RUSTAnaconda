@@ -1,0 +1,13 @@
+[package]
+name = "anaconda-vulkan"
+description = "The Vulkan candidate for the host graphics API (§3, open decision): only the two-queue sync test so far, run beside the D3D12 one to choose between them at the start of step 3."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+ash = "0.38"
