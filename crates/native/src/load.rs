@@ -259,8 +259,8 @@ pub fn load(
     let image_len = exe.size_of_image as usize;
     let arena_at = whole_pages(image_len);
     let arena = ArenaSize {
-        // The last slot is the patch-site handler's trampoline.
-        trampolines: thunk::arena_size(plan.stub_count() + 1),
+        // One per slot, then the patch-site handler's trampoline.
+        trampolines: thunk::arena_size(plan.slots().len() + 1),
         island: patching.plan.island_size(),
     };
     let arena_len = arena.trampolines + arena.island;
@@ -308,7 +308,7 @@ pub fn load(
     ));
     // Off Windows the slot stays empty: nothing is registered there.
     #[cfg(windows)]
-    let handler_at = thunk::trampoline_offset(plan.stub_count());
+    let handler_at = thunk::trampoline_offset(plan.slots().len());
     #[cfg(windows)]
     trampolines[handler_at..handler_at + TRAMPOLINE_SIZE].copy_from_slice(
         &thunk::encode_handler_trampoline(
@@ -365,10 +365,10 @@ pub fn load(
     })
 }
 
-/// Writes every slot of `plan` into `image`: a host function's address, or
-/// the address of a new trampoline in `arena` (at `arena_base`) that enters
-/// the stub entry with its site. `sites` holds one site per stub slot, in
-/// plan order.
+/// Writes every slot of `plan` into `image`: the address of a new
+/// trampoline in `arena` (at `arena_base`), one per slot in plan order,
+/// that enters the host call with its host function or the stub entry with
+/// its site. `sites` holds one site per stub slot, in plan order.
 fn bind(
     image: &mut [u8],
     arena: &mut [u8],
@@ -376,19 +376,20 @@ fn bind(
     plan: &SlotPlan,
     sites: &[Site],
 ) -> Result<(), LoadError> {
-    let stub_entry = entry::stub_entry_address();
-    let mut sites = sites.iter().enumerate();
-    for slot in plan.slots() {
-        let target = match slot.target {
-            Target::Host(function) => function.address(),
+    let mut sites = sites.iter();
+    for (index, slot) in plan.slots().iter().enumerate() {
+        let trampoline = match slot.target {
+            Target::Host(function) => {
+                encode_trampoline(function.address(), entry::host_call_address())
+            }
             Target::Stub { .. } => {
-                let (index, site) = sites.next().expect("one site per stub slot");
-                let at = thunk::trampoline_offset(index);
-                let trampoline = encode_trampoline(site as *const Site as u64, stub_entry);
-                arena[at..at + TRAMPOLINE_SIZE].copy_from_slice(&trampoline);
-                arena_base + at as u64
+                let site = sites.next().expect("one site per stub slot");
+                encode_trampoline(site as *const Site as u64, entry::stub_entry_address())
             }
         };
+        let at = thunk::trampoline_offset(index);
+        arena[at..at + TRAMPOLINE_SIZE].copy_from_slice(&trampoline);
+        let target = arena_base + at as u64;
         let rva = slot.slot_rva as usize;
         // The loader checked each slot lies inside a section, but the
         // executable's fields are public: check again rather than panic.

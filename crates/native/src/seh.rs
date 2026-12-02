@@ -8,23 +8,18 @@
 //! and call the title's language handlers, as they would for an image the
 //! system loaded.
 //!
-//! **No dispatch and no unwind crosses into the host frames under enter
-//! or a stub.** Two language handlers, named by the unwind info of the
-//! assembly in [`crate::entry`], keep that true:
+//! **No dispatch and no unwind crosses into host frames.** Language
+//! handlers named by the unwind info of the assembly in [`crate::entry`]
+//! keep that true:
 //! - `anaconda_title_enter`'s handler takes a continuable exception that
 //!   reached it (`escape` decides) and redirects the thread to abandon,
 //!   so the run stops with
 //!   [`crate::run_end::StopReason::TitleException`]. An unwind about
 //!   to cross it, or a non-continuable exception, ends the process.
-//! - `anaconda_stub_entry`'s handler ends the process: an exception in host
-//!   code under a stub must not reach a title `__except`, which would skip
-//!   Rust frames.
-//!
-//! shortcut: a host function from [`crate::HostTable::insert`] is called
-//! straight from title code, with no boundary frame, so its exceptions are
-//! not guarded (its safety contract forbids them). Route host functions
-//! through a thunk naming `anaconda_host_exception` before the first one
-//! that can fault lands.
+//! - `anaconda_stub_entry`'s and `anaconda_host_call`'s handler ends the
+//!   process: an exception in host code the title called (a stub, or a
+//!   host function from [`crate::HostTable::insert`]) must not reach a
+//!   title `__except`, which would skip Rust frames.
 //!
 //! Linux has no SEH dispatcher: nothing is registered there, and only the
 //! pure parts below are tested on it.
@@ -188,7 +183,8 @@ pub(crate) mod os {
         ExceptionContinueExecution
     }
 
-    /// `anaconda_stub_entry`'s language handler: host code under a stub
+    /// `anaconda_stub_entry`'s and `anaconda_host_call`'s language
+    /// handler: host code the title called
     /// raised, and nothing past here may take it.
     #[no_mangle]
     unsafe extern "system" fn anaconda_host_exception(
@@ -198,7 +194,7 @@ pub(crate) mod os {
         _dispatcher: *mut c_void,
     ) -> EXCEPTION_DISPOSITION {
         let _guard = AbortOnUnwind;
-        end(&*record, "raised in host code inside a stub call");
+        end(&*record, "raised in host code the title called");
     }
 
     #[cfg(test)]
@@ -233,6 +229,10 @@ pub(crate) mod os {
                     EXCEPT | UNWIND,
                     anaconda_enter_exception as *const () as u64
                 )
+            );
+            assert_eq!(
+                handler_of(crate::entry::host_call_address()),
+                (EXCEPT, anaconda_host_exception as *const () as u64)
             );
             assert_eq!(
                 handler_of(crate::entry::stub_entry_address()),

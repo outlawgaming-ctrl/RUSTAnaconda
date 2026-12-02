@@ -16,6 +16,12 @@
 //!   is its caller's return address until it moves rsp, and then enter's
 //!   resume point, which its last instruction, a `ret`, takes. Callers must
 //!   free their own frames before jumping to it.
+//! - `anaconda_host_call`, reached from a trampoline with a host function
+//!   in r10, calls it with the title's arguments: the four in registers
+//!   and the first [`HOST_STACK_ARGS`] on the stack, copied into its own
+//!   frame. That frame is the boundary [`crate::seh`] needs: its language
+//!   handler ends the process on any exception in the host function, so
+//!   none reaches a title handler that would unwind through Rust frames.
 //! - `anaconda_stub_entry`, reached from a trampoline with the `Site` in
 //!   r10, calls `stub_hit` with the site, the title's return address and
 //!   an action slot. A null action returns rax to the title; otherwise the
@@ -135,9 +141,18 @@ pub unsafe fn enter(target: u64, args: [u64; 3]) -> Result<u64, Stop> {
     }
 }
 
-/// The address trampolines jump to.
+/// The address stub trampolines jump to.
 pub(crate) fn stub_entry_address() -> u64 {
     anaconda_stub_entry as *const () as u64
+}
+
+/// How many stack arguments (after the four in registers) a host function
+/// gets: `anaconda_host_call` copies this many into its own frame.
+pub const HOST_STACK_ARGS: usize = 12;
+
+/// The address host-function trampolines jump to.
+pub(crate) fn host_call_address() -> u64 {
+    anaconda_host_call as *const () as u64
 }
 
 /// The address of `anaconda_title_enter`, for the unwind info tests.
@@ -257,6 +272,7 @@ extern "win64" {
         frame_rsp: *mut u64,
     ) -> u64;
     fn anaconda_stub_entry();
+    fn anaconda_host_call();
     // Reached only by jumps and redirected faults, never called from Rust.
     #[cfg_attr(not(windows), allow(dead_code))]
     fn anaconda_title_abandon();
@@ -454,6 +470,30 @@ macro_rules! stub_action {
     };
 }
 
+/// Bytes the host call allocates: a 0x20 shadow area and
+/// [`HOST_STACK_ARGS`] copied arguments (0x60), and 8 so rsp (8 mod 16 on
+/// entry) is 16-aligned.
+macro_rules! host_alloc {
+    () => {
+        "0x88"
+    };
+}
+
+/// Copies the title's stack arguments 5 to 16 into the host call's frame:
+/// from above the title's return address and shadow area (0x88 + 8 + 0x20
+/// = 0xb0) to above its own shadow area (0x20). rax is free: it carries no
+/// argument.
+macro_rules! copy_host_args {
+    ($($from:literal $to:literal),*) => {
+        concat!($(
+            "mov rax, qword ptr [rsp + ", $from, "]\n",
+            "mov qword ptr [rsp + ", $to, "], rax\n",
+        )*)
+    };
+}
+
+const _: () = assert!(HOST_STACK_ARGS == 12, "copy_host_args lists 12 slots");
+
 global_asm!(
     ".text",
     // ---- anaconda_title_enter(target, rcx, rdx, r8, frame) -> rax ----
@@ -524,6 +564,23 @@ global_asm!(
     "lea rdx, [rip + .Lanaconda_enter_resume]",
     concat!("mov qword ptr [rcx - ", return_address!(), "], rdx"),
     concat!("lea rsp, [rcx - ", return_address!(), "]"),
+    "ret",
+    unwind!(end_proc),
+    // ---- anaconda_host_call: r10 = the host function, [rsp] = the title's return address ----
+    function!("anaconda_host_call"),
+    unwind!(proc "anaconda_host_call"),
+    unwind!(handler "anaconda_host_exception", "@except"),
+    concat!("sub rsp, ", host_alloc!()),
+    unwind!(alloc host_alloc!()),
+    unwind!(end_prologue),
+    copy_host_args!(
+        "0xb0" "0x20", "0xb8" "0x28", "0xc0" "0x30", "0xc8" "0x38",
+        "0xd0" "0x40", "0xd8" "0x48", "0xe0" "0x50", "0xe8" "0x58",
+        "0xf0" "0x60", "0xf8" "0x68", "0x100" "0x70", "0x108" "0x78"
+    ),
+    "call r10",
+    concat!("add rsp, ", host_alloc!()),
+    unwind!(free host_alloc!()),
     "ret",
     unwind!(end_proc),
     // ---- anaconda_stub_entry: r10 = &Site, [rsp] = the title's return address ----
