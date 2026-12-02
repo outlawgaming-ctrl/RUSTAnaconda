@@ -115,13 +115,19 @@ one shared pool work on that split without copying everything every frame.
   sync hatch, counted like a forced wait.
 - Guard shader loops so a runaway one cannot hang the GPU.
 
-### Open decision: the host graphics API
+### Decision: the host graphics API is D3D12
 
 The older recompilers draw through a headless wgpu drawer. This console's
 work needs timeline fences, several queues, wave size control, mesh shaders
 and placed resources, which wgpu does not all expose. The choice between
-Vulkan (through `ash`) and D3D12 (through `windows`) is made at the start of
-step 3, from a small test of each against the two-queue sync test below.
+Vulkan (through `ash`) and D3D12 (through `windows`) was made from a small
+test of each against the two-queue sync test of step 3. Both passed (D3D12 on
+WARP, Vulkan on an RTX 5070 across a transfer and a graphics family), so the
+test did not decide it. D3D12 was chosen (2026-12-02): `anaconda-d3d12`
+already has the device, queues, fences and presenter; the console's own
+graphics API is D3D12's shape; and a heap can be opened over memory the
+title already owns, so the title's GPU memory can be read in place.
+`anaconda-vulkan` keeps only its sync test.
 
 ## 4. Lessons carried over
 
