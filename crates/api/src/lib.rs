@@ -34,6 +34,11 @@
 use anaconda_loader::imports::ImportDll;
 use anaconda_native::HostTable;
 
+#[cfg(windows)]
+mod modules;
+mod registry;
+mod startup;
+
 /// The kernel functions forwarded to the host's `kernel32.dll`, from
 /// `kernel32.dll`, `kernelbase.dll` or any `api-ms-win-core-*` API set.
 const KERNEL: &[&str] = &[
@@ -112,16 +117,21 @@ const CRT_RUNTIME: &[&str] = &[
     "_errno",
     "_execute_onexit_table",
     "_get_errno",
+    "_initialize_narrow_environment",
     "_initialize_onexit_table",
+    "_initialize_wide_environment",
     "_initterm",
     "_initterm_e",
     "_invalid_parameter_noinfo",
     "_invalid_parameter_noinfo_noreturn",
     "_register_onexit_function",
+    "_set_app_type",
     "_set_errno",
 ];
 /// String formatting and scanning only: no `FILE` stream.
 const CRT_STDIO: &[&str] = &[
+    "__p__commode",
+    "__p__fmode",
     "__stdio_common_vsnprintf_s",
     "__stdio_common_vsnwprintf_s",
     "__stdio_common_vsprintf",
@@ -132,7 +142,10 @@ const CRT_STDIO: &[&str] = &[
     "__stdio_common_vswprintf_p",
     "__stdio_common_vswprintf_s",
     "__stdio_common_vswscanf",
+    "_set_fmode",
 ];
+/// The thread's own locale switch only: the conversions stay stubs.
+const CRT_LOCALE: &[&str] = &["_configthreadlocale"];
 const CRT_TIME: &[&str] = &[
     "_difftime64",
     "_ftime64",
@@ -216,6 +229,11 @@ const RULES: &[Rule] = &[
         host: UCRT,
     },
     Rule {
+        dlls: &["api-ms-win-crt-locale-"],
+        functions: Functions::Only(CRT_LOCALE),
+        host: UCRT,
+    },
+    Rule {
         dlls: &["api-ms-win-crt-time-"],
         functions: Functions::Only(CRT_TIME),
         host: UCRT,
@@ -247,17 +265,7 @@ pub fn forward(name: &str) -> Option<Forward<'_>> {
     if function.starts_with('#') {
         return None;
     }
-    let dll = dll.to_ascii_lowercase();
-    let matches = |d: &str| {
-        if d.ends_with('-') {
-            dll.starts_with(d)
-        } else {
-            dll == d
-        }
-    };
-    RULES
-        .iter()
-        .find(|r| r.dlls.iter().any(|d| matches(d)))
+    rule(dll)
         .filter(|r| match r.functions {
             Functions::All => true,
             Functions::Only(list) => list.binary_search(&function).is_ok(),
@@ -269,17 +277,40 @@ pub fn forward(name: &str) -> Option<Forward<'_>> {
         })
 }
 
+/// The rule for imports from `dll` (any case), if any.
+fn rule(dll: &str) -> Option<&'static Rule> {
+    let dll = dll.to_ascii_lowercase();
+    RULES.iter().find(|r| {
+        r.dlls.iter().any(|d| {
+            if d.ends_with('-') {
+                dll.starts_with(d)
+            } else {
+                dll == *d
+            }
+        })
+    })
+}
+
+/// The host DLL that serves imports from `dll` (any case), if any.
+#[cfg_attr(not(windows), allow(dead_code))] // used by the Windows modules
+fn host_dll(dll: &str) -> Option<&'static str> {
+    rule(dll).map(|r| r.host)
+}
+
 /// The host table for an executable with imports `dlls`: each forwarded
 /// import the host's DLL exports is served by it. Off Windows the table is
 /// empty: titles run only there.
 pub fn table<'a>(dlls: impl IntoIterator<Item = &'a ImportDll>) -> HostTable {
+    let dlls: Vec<&ImportDll> = dlls.into_iter().collect();
     #[cfg(windows)]
-    return os::table(dlls);
+    let mut table = os::table(dlls.iter().copied());
     #[cfg(not(windows))]
-    {
-        let _ = dlls;
-        HostTable::new()
-    }
+    let mut table = HostTable::new();
+    startup::serve(&mut table, dlls.iter().copied());
+    registry::serve(&mut table, dlls.iter().copied());
+    #[cfg(windows)]
+    modules::serve(&mut table, dlls);
+    table
 }
 
 #[cfg(windows)]
@@ -367,7 +398,14 @@ mod tests {
 
     #[test]
     fn the_lists_are_sorted_for_lookup() {
-        for list in [KERNEL, CRT_RUNTIME, CRT_STDIO, CRT_TIME, VCRUNTIME] {
+        for list in [
+            KERNEL,
+            CRT_RUNTIME,
+            CRT_STDIO,
+            CRT_LOCALE,
+            CRT_TIME,
+            VCRUNTIME,
+        ] {
             assert!(list.windows(2).all(|w| w[0] < w[1]), "{list:?}");
         }
     }
@@ -471,6 +509,17 @@ mod tests {
                 }],
             })
             .collect()
+    }
+
+    #[test]
+    fn the_command_line_is_served_on_every_platform() {
+        let t = table(&imports(&[(
+            "api-ms-win-crt-runtime-l1-1-0.dll",
+            "__p___argc",
+        )]));
+        assert!(t
+            .function("api-ms-win-crt-runtime-l1-1-0.dll!__p___argc")
+            .is_some());
     }
 
     #[test]

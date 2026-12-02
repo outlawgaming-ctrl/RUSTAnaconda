@@ -43,6 +43,7 @@ name = "anaconda-api"
 version = "0.0.0"
 dependencies = [
  "anaconda-loader",
+ "anaconda-measure",
  "anaconda-native",
  "windows-sys 0.59.0",
 ]
