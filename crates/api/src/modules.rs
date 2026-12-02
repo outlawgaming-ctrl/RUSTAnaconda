@@ -58,6 +58,44 @@ extern "win64" fn get_module_handle_a(name: *const c_char) -> *mut c_void {
     module(&unsafe { CStr::from_ptr(name) }.to_string_lossy())
 }
 
+/// `LoadLibraryW(name)`, `LoadLibraryExW(name, file, flags)`: as
+/// `GetModuleHandleW`, as the host DLLs served are loaded already and a
+/// console DLL the host does not serve cannot be loaded.
+extern "win64" fn load_library_w(name: *const u16) -> *mut c_void {
+    if name.is_null() {
+        // SAFETY: sets this thread's last error only.
+        unsafe { SetLastError(ERROR_MOD_NOT_FOUND) };
+        return std::ptr::null_mut();
+    }
+    get_module_handle_w(name)
+}
+
+extern "win64" fn load_library_ex_w(
+    name: *const u16,
+    _file: *mut c_void,
+    _flags: u32,
+) -> *mut c_void {
+    load_library_w(name)
+}
+
+/// `LoadLibraryA` and `LoadLibraryExA`, as the wide forms.
+extern "win64" fn load_library_a(name: *const c_char) -> *mut c_void {
+    if name.is_null() {
+        // SAFETY: sets this thread's last error only.
+        unsafe { SetLastError(ERROR_MOD_NOT_FOUND) };
+        return std::ptr::null_mut();
+    }
+    get_module_handle_a(name)
+}
+
+extern "win64" fn load_library_ex_a(
+    name: *const c_char,
+    _file: *mut c_void,
+    _flags: u32,
+) -> *mut c_void {
+    load_library_a(name)
+}
+
 /// The lower-case file name of the host module `module`, if it is one.
 fn module_file_name(module: *mut c_void) -> Option<String> {
     let mut path = [0u16; 260];
@@ -146,6 +184,10 @@ const OWN: &[(&str, *const ())] = &[
     ("GetModuleHandleW", get_module_handle_w as *const ()),
     ("GetModuleFileNameW", get_module_file_name_w as *const ()),
     ("GetProcAddress", get_proc_address as *const ()),
+    ("LoadLibraryA", load_library_a as *const ()),
+    ("LoadLibraryExA", load_library_ex_a as *const ()),
+    ("LoadLibraryExW", load_library_ex_w as *const ()),
+    ("LoadLibraryW", load_library_w as *const ()),
 ];
 
 fn own(name: &str) -> Option<*const ()> {
@@ -176,6 +218,22 @@ mod tests {
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
+    }
+
+    #[test]
+    fn loading_a_library_gives_only_what_is_served() {
+        let served = load_library_ex_w(
+            wide("api-ms-win-core-synch-l1-2-0.dll").as_ptr(),
+            std::ptr::null_mut(),
+            0x800,
+        );
+        assert_eq!(module_file_name(served).as_deref(), Some("kernel32.dll"));
+        assert_eq!(
+            load_library_ex_a(c"kernel32.dll".as_ptr(), std::ptr::null_mut(), 0x800),
+            served
+        );
+        assert!(load_library_w(wide("xgameruntime.dll").as_ptr()).is_null());
+        assert!(load_library_a(std::ptr::null()).is_null());
     }
 
     #[test]
