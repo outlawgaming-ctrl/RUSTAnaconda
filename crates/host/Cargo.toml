@@ -17,6 +17,11 @@ anaconda-scan = { path = "../scan" }
 anaconda-stub = { path = "../stub" }
 anaconda-switch = { path = "../switch" }
 
+[target.'cfg(windows)'.dependencies]
+# The title's GPU-visible memory, opened in place (§2.1).
+anaconda-d3d12 = { path = "../d3d12" }
+anaconda-memory = { path = "../memory" }
+
 [dev-dependencies]
 # Runs the host through the regression runner: the program contract test.
 anaconda-regress = { path = "../regress" }

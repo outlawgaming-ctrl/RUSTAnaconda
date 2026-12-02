@@ -57,6 +57,14 @@ impl fmt::Display for MapError {
 
 impl std::error::Error for MapError {}
 
+/// Where a run puts the title's GPU-visible memory: the host GPU side,
+/// called from the console's allocation functions as the title commits.
+pub trait GpuMemory: Send + Sync + fmt::Debug {
+    /// Makes the `len` bytes the title committed at `address` a GPU
+    /// resource, mapped in the run's address map, or says why not.
+    fn commit(&self, address: u64, len: u64) -> Result<(), String>;
+}
+
 /// One mapped range: where it ends and what its first byte is.
 #[derive(Clone, Copy, Debug)]
 struct Mapped {

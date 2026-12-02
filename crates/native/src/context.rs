@@ -12,6 +12,7 @@ use crate::run_end::{Outcome, RunEnd, StopReason};
 use crate::tls::{self, ThreadTls};
 use anaconda_loader::tls::Tls;
 use anaconda_measure::HatchTally;
+use anaconda_memory::GpuMemory;
 use anaconda_scan::plan::TlsSlot;
 use std::cell::Cell;
 use std::panic::{self, AssertUnwindSafe};
@@ -27,6 +28,8 @@ pub struct RunContext {
     pub hatches: Arc<HatchTally>,
     /// What a new title thread needs, when the run can start them.
     pub(crate) threads: Option<Arc<Threads>>,
+    /// Where the title's GPU-visible commits go, when the run has a GPU.
+    pub(crate) gpu: Option<Arc<dyn GpuMemory>>,
 }
 
 /// What every title thread of a run shares.
@@ -46,10 +49,26 @@ const DLL_THREAD_ATTACH: u64 = 2;
 const DLL_THREAD_DETACH: u64 = 3;
 
 impl RunContext {
+    /// A run that starts no title threads: for host functions called
+    /// outside a loaded title, as in their tests.
+    pub fn new(base: u64, hatches: Arc<HatchTally>, gpu: Option<Arc<dyn GpuMemory>>) -> Self {
+        RunContext {
+            base,
+            hatches,
+            threads: None,
+            gpu,
+        }
+    }
+
     /// The stack a title thread reserves when it asks for the default, or
     /// `None` when this run starts no threads.
     pub fn default_stack(&self) -> Option<usize> {
         self.threads.as_ref().map(|t| t.stack)
+    }
+
+    /// The run's GPU memory, or `None` when the run has no GPU.
+    pub fn gpu(&self) -> Option<&dyn GpuMemory> {
+        self.gpu.as_deref()
     }
 
     /// The body of a new title thread that calls `start(param)`, to run on
@@ -73,12 +92,13 @@ impl RunContext {
         param: u64,
     ) -> Option<impl FnOnce() -> u32 + Send + 'static> {
         let threads = Arc::clone(self.threads.as_ref()?);
-        let (base, hatches) = (self.base, Arc::clone(&self.hatches));
+        let (base, hatches, gpu) = (self.base, Arc::clone(&self.hatches), self.gpu.clone());
         Some(move || {
             let context = RunContext {
                 base,
                 hatches,
                 threads: Some(Arc::clone(&threads)),
+                gpu,
             };
             let _current = Current::set(&context);
             let ran = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
@@ -154,11 +174,7 @@ mod tests {
     #[test]
     fn the_run_is_known_only_while_it_is_current() {
         assert!(with_run(|r| r.base).is_none());
-        let context = RunContext {
-            base: 0x1_4000_0000,
-            hatches: Arc::new(HatchTally::new()),
-            threads: None,
-        };
+        let context = RunContext::new(0x1_4000_0000, Arc::new(HatchTally::new()), None);
         {
             let _current = Current::set(&context);
             assert_eq!(with_run(|r| r.base), Some(0x1_4000_0000));
@@ -168,11 +184,7 @@ mod tests {
 
     #[test]
     fn a_run_without_threads_starts_none() {
-        let context = RunContext {
-            base: 0,
-            hatches: Arc::new(HatchTally::new()),
-            threads: None,
-        };
+        let context = RunContext::new(0, Arc::new(HatchTally::new()), None);
         assert_eq!(context.default_stack(), None);
         // SAFETY: no title code runs, as no body is made.
         assert!(unsafe { context.title_thread(0, 0) }.is_none());

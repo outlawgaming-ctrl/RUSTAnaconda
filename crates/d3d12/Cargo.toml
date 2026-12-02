@@ -9,6 +9,7 @@ license.workspace = true
 
 [dependencies]
 anaconda-measure = { path = "../measure" }
+anaconda-memory = { path = "../memory" }
 anaconda-switch = { path = "../switch" }
 anaconda-window = { path = "../window" }
 winit = "0.30"

@@ -44,6 +44,7 @@ version = "0.0.0"
 dependencies = [
  "anaconda-loader",
  "anaconda-measure",
+ "anaconda-memory",
  "anaconda-native",
  "windows-sys 0.59.0",
 ]
@@ -61,6 +62,7 @@ version = "0.0.0"
 dependencies = [
  "anaconda-harness",
  "anaconda-measure",
+ "anaconda-memory",
  "anaconda-switch",
  "anaconda-window",
  "windows",
@@ -81,8 +83,10 @@ version = "0.0.0"
 dependencies = [
  "anaconda-api",
  "anaconda-compare",
+ "anaconda-d3d12",
  "anaconda-loader",
  "anaconda-measure",
+ "anaconda-memory",
  "anaconda-native",
  "anaconda-regress",
  "anaconda-scan",
@@ -115,6 +119,7 @@ version = "0.0.0"
 dependencies = [
  "anaconda-loader",
  "anaconda-measure",
+ "anaconda-memory",
  "anaconda-scan",
  "anaconda-stub",
  "anaconda-switch",

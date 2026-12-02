@@ -5,15 +5,17 @@
 //!
 //! The console's flags beyond the host's are dropped: large pages
 //! (address space on the console, a privilege on the PC), physical memory
-//! (step 2 maps it) and the graphics protections, which no GPU resource
-//! tracks yet. Memory the GPU would see is counted as
-//! `Hatch::GpuMemoryNotTracked`.
+//! and the graphics protections. A commit the GPU sees goes to the run's
+//! GPU memory (§2.1), which opens it in place; one it cannot take, or a
+//! run with no GPU, is counted as `Hatch::GpuMemoryNotTracked`.
 
 use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
-use anaconda_native::{with_run, HostTable};
+use anaconda_native::{with_run, HostTable, RunContext};
 use std::ffi::c_void;
 
+/// `MEM_COMMIT`: the request commits memory, not only address space.
+const MEM_COMMIT: u32 = 0x1000;
 /// `MEM_COMMIT`, `MEM_RESERVE` and `MEM_TOP_DOWN`: the allocation types
 /// the host's `VirtualAlloc` takes as the console means them.
 const HOST_ALLOCATION: u32 = 0x1000 | 0x2000 | 0x10_0000;
@@ -43,11 +45,26 @@ extern "win64" fn x_mem_virtual_alloc(
     _attributes: u64,
     protection: u32,
 ) -> *mut c_void {
-    if gpu_visible(protection) {
-        with_run(|r| r.hatches.add(Hatch::GpuMemoryNotTracked));
-    }
+    let gpu = gpu_visible(protection) && allocation & MEM_COMMIT != 0;
     let (allocation, protection) = host_flags(allocation, protection);
-    os::virtual_alloc(address, size, allocation, protection)
+    let memory = os::virtual_alloc(address, size, allocation, protection);
+    if gpu && !memory.is_null() {
+        with_run(|r| track(r, memory as u64, size as u64));
+    }
+    memory
+}
+
+/// Hands a GPU-visible commit to the run's GPU memory; counts it when the
+/// run has none or it is refused.
+fn track(run: &RunContext, address: u64, len: u64) {
+    let refused = match run.gpu() {
+        None => return run.hatches.add(Hatch::GpuMemoryNotTracked),
+        Some(gpu) => gpu.commit(address, len),
+    };
+    if let Err(e) = refused {
+        eprintln!("GPU memory: {len:#x} bytes at {address:#x} not tracked: {e}");
+        run.hatches.add(Hatch::GpuMemoryNotTracked);
+    }
 }
 
 /// The GPU virtual memory layout: accepted with `S_OK`, as there is no GPU
@@ -116,6 +133,9 @@ pub(crate) fn serve<'a>(table: &mut HostTable, dlls: impl IntoIterator<Item = &'
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anaconda_measure::HatchTally;
+    use anaconda_memory::GpuMemory;
+    use std::sync::Arc;
 
     #[test]
     fn the_title_s_start_up_requests_keep_only_host_flags() {
@@ -133,6 +153,36 @@ mod tests {
         assert!(gpu_visible(0x2_2004));
         assert!(!gpu_visible(0x404));
         assert_eq!(d3d12_configure_virtual_memory_x(std::ptr::null()), 0);
+    }
+
+    /// Takes commits below `limit`, refuses the rest.
+    #[derive(Debug)]
+    struct Below(u64, std::sync::Mutex<Vec<(u64, u64)>>);
+
+    impl GpuMemory for Below {
+        fn commit(&self, address: u64, len: u64) -> Result<(), String> {
+            if address >= self.0 {
+                return Err("too high".into());
+            }
+            self.1.lock().unwrap().push((address, len));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_gpu_commit_goes_to_the_run_s_gpu_and_a_refusal_is_counted() {
+        let hatches = Arc::new(HatchTally::new());
+        let gpu = Arc::new(Below(0x1000, Default::default()));
+        let run = RunContext::new(0, Arc::clone(&hatches), Some(gpu.clone()));
+        track(&run, 0x800, 0x100);
+        assert_eq!(*gpu.1.lock().unwrap(), [(0x800, 0x100)]);
+        assert_eq!(hatches.get(Hatch::GpuMemoryNotTracked), 0);
+        track(&run, 0x2000, 0x100);
+        assert_eq!(hatches.get(Hatch::GpuMemoryNotTracked), 1);
+        // A run with no GPU counts every GPU commit.
+        let bare = RunContext::new(0, Arc::clone(&hatches), None);
+        track(&bare, 0x800, 0x100);
+        assert_eq!(hatches.get(Hatch::GpuMemoryNotTracked), 2);
     }
 
     #[cfg(windows)]
