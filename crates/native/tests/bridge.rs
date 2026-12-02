@@ -7,7 +7,9 @@ mod common;
 use anaconda_loader::testpe::TestPe;
 use anaconda_measure::Hatch;
 use anaconda_native::entry::enter;
+use anaconda_native::entry::HOST_STACK_ARGS;
 use anaconda_native::table::E_NOTIMPL;
+use anaconda_native::thunk;
 use anaconda_native::{Failure, HostTable, Outcome, Placement, Stop, StopReason};
 use anaconda_stub::{Policy, StubLog, Unimplemented};
 use common::{
@@ -627,6 +629,70 @@ fn g_the_same_image_run_twice_gives_identical_stub_reports() {
     assert_eq!(first, report());
 }
 
+/// Arguments 1 to 16: four in registers and every stack slot the host
+/// call copies.
+const ALL_ARGS: usize = 4 + HOST_STACK_ARGS;
+
+#[allow(clippy::too_many_arguments)]
+extern "win64" fn host_sixteen(
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+    a8: u64,
+    a9: u64,
+    a10: u64,
+    a11: u64,
+    a12: u64,
+    a13: u64,
+    a14: u64,
+    a15: u64,
+    a16: u64,
+) -> u64 {
+    let got = [
+        a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16,
+    ];
+    let want: Vec<u64> = (1..=ALL_ARGS as u64).collect();
+    if got[..] == want[..] {
+        HOST_RETURNS
+    } else {
+        WRONG_ARGS
+    }
+}
+
+#[test]
+fn a_host_function_gets_every_stack_argument_the_host_call_copies() {
+    // sub rsp, 0x88; ecx, edx, r8d, r9d = 1..4;
+    // mov qword ptr [rsp + 0x20 + 8 * i], 5 + i for each stack argument;
+    // call qword ptr [rip + XMemAlloc slot]; add rsp, 0x88; ret
+    let mut asm = Asm::new()
+        .put(&[0x48, 0x81, 0xec, 0x88, 0, 0, 0])
+        .put(&[0xb9, 1, 0, 0, 0])
+        .put(&[0xba, 2, 0, 0, 0])
+        .put(&[0x41, 0xb8, 3, 0, 0, 0])
+        .put(&[0x41, 0xb9, 4, 0, 0, 0]);
+    for i in 0..HOST_STACK_ARGS as u8 {
+        asm = asm.put(&[0x48, 0xc7, 0x44, 0x24, 0x20 + 8 * i, 5 + i, 0, 0, 0]);
+    }
+    let code = asm
+        .call_slot(TestPe::SLOTS_RVA)
+        .put(&[0x48, 0x81, 0xc4, 0x88, 0, 0, 0])
+        .put(&RET);
+    let mut table = HostTable::new();
+    // SAFETY: host_sixteen has the win64 signature the program calls.
+    unsafe { table.insert(XMEM_ALLOC, host_sixteen as *const ()) };
+    let r = load_file(
+        &image(&code, TestPe::TEXT_RVA),
+        &table,
+        Placement::Moved,
+        Policy::Trap,
+    );
+    assert_eq!(run(&r), Outcome::Exited(HOST_RETURNS as u32));
+}
+
 #[test]
 fn delay_slots_are_bound_at_load_like_the_others() {
     let mut table = host_table();
@@ -641,13 +707,20 @@ fn delay_slots_are_bound_at_load_like_the_others() {
     let base = r.loaded.base();
     // SAFETY: .data, which holds every slot, is mapped read-write.
     let slot = |rva: u32| unsafe { *((base + u64::from(rva)) as *const u64) };
+    // Host slots hold a trampoline into the host call, naming the function.
     let host = host_five as *const () as u64;
+    let names = |rva: u32| {
+        let t = slot(rva) as *const u8;
+        // SAFETY: the arena is mapped readable; the trampoline is 32 bytes.
+        let read = |at: usize| unsafe { (t.add(at) as *const u64).read_unaligned() };
+        read(thunk::SITE_OFFSET)
+    };
     assert_eq!(
-        slot(TestPe::DELAY_SLOT_RVA),
+        names(TestPe::DELAY_SLOT_RVA),
         host,
         "the delay helper never runs"
     );
-    assert_eq!(slot(TestPe::SLOTS_RVA), host);
+    assert_eq!(names(TestPe::SLOTS_RVA), host);
     let image_end = base + u64::from(TestPe::SIZE_OF_IMAGE);
     // XMemFree (the slot after XMemAlloc) and the ordinal import are stubs.
     const XMEM_FREE_SLOT_RVA: u32 = TestPe::SLOTS_RVA + 8;

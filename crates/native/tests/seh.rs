@@ -1,10 +1,12 @@
 //! Title exceptions on Windows (§5 step 1, exceptions), with hand-assembled
 //! TestPe images: the title's exception table is registered while it is
-//! loaded, its own handler on the faulting function resumes the fault, and an exception
-//! no title handler takes stops the run at the enter, naming its code and
-//! address, also when the handler is a stubbed import. Linux has no SEH
-//! dispatcher, so these run on the Windows CI job only; the pure parts are
-//! unit tested in `seh.rs` and `plan.rs` on every platform.
+//! loaded; its own handler on the faulting function resumes the fault; an
+//! exception no title handler takes stops the run at the enter, naming its
+//! code and address, also when the handler is a stubbed import; and an
+//! exception in a host function ends the process before any title handler
+//! sees it. Linux has no SEH dispatcher, so these run on the Windows CI job
+//! only; the pure parts are unit tested in `seh.rs` and `plan.rs` on every
+//! platform.
 
 #![cfg(windows)]
 
@@ -15,7 +17,8 @@ use anaconda_measure::Hatch;
 use anaconda_native::{HostTable, Outcome, Placement, StopReason};
 use anaconda_stub::Policy;
 use common::{load_file, Run};
-use windows_sys::Win32::System::Diagnostics::Debug::RtlLookupFunctionEntry;
+use std::process::Command;
+use windows_sys::Win32::System::Diagnostics::Debug::{RaiseException, RtlLookupFunctionEntry};
 
 /// `EXCEPTION_ACCESS_VIOLATION` and `EXCEPTION_ILLEGAL_INSTRUCTION`.
 const ACCESS_VIOLATION: u32 = 0xc000_0005;
@@ -158,4 +161,71 @@ fn the_table_is_registered_while_the_image_is_loaded() {
     assert_eq!(lookup(), Some(base));
     drop(r);
     assert_eq!(lookup(), None);
+}
+
+/// What the host function raises in [`host_exception_child`].
+const HOST_RAISES: u32 = 0xe000_0001;
+/// The child test, and the variable that makes it run.
+const CHILD: &str = "host_exception_child";
+const CHILD_MARK: &str = "NATIVE_SEH_TEST_CHILD";
+
+extern "win64" fn host_raise() -> u64 {
+    // SAFETY: a plain raise; the host call's handler ends the process.
+    unsafe { RaiseException(HOST_RAISES, 0, 0, std::ptr::null()) };
+    unreachable!("the raise ends the process");
+}
+
+/// Run only by [`an_exception_in_a_host_function_ends_the_process`], in a
+/// child process: function 1 (whose handler passes everything on) calls a
+/// host function that raises. Without the host call's frame the exception
+/// would reach the title's handler, then the enter's, and the run would
+/// stop normally.
+#[test]
+#[ignore = "run as a child process by an_exception_in_a_host_function_ends_the_process"]
+fn host_exception_child() {
+    if std::env::var_os(CHILD_MARK).is_none() {
+        return;
+    }
+    // Function 1 is the entry point: an entry from enter is 16-byte
+    // aligned after its `sub rsp, 0x28`, as the system's raise needs.
+    // Function 0's room is padding.
+    let mut code = vec![0xcc; 0x10];
+    // fn1: sub rsp, 0x28; call qword ptr [rip + XMemAlloc slot]
+    code.extend_from_slice(&[0x48, 0x83, 0xec, 0x28, 0xff, 0x15]);
+    let next = text(code.len() as u32 + 4);
+    code.extend_from_slice(&TestPe::SLOTS_RVA.wrapping_sub(next).to_le_bytes());
+    // add rsp, 0x28; ret
+    code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x28, 0xc3]);
+    code.resize(HANDLER_IN_TEXT as usize, 0xcc);
+    // The title's handler: mov eax, 1 (ExceptionContinueSearch); ret
+    code.extend_from_slice(&[0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3]);
+    let file = TestPe::new()
+        .with_imports()
+        .with_code(&code)
+        .with_pdata()
+        .with_handler(text(HANDLER_IN_TEXT))
+        .entry(text(0x10))
+        .build();
+    let mut table = HostTable::new();
+    // SAFETY: host_raise has the win64 signature the program calls.
+    unsafe { table.insert("xmem.dll!XMemAlloc", host_raise as *const ()) };
+    let r = load_file(&file, &table, Placement::Moved, Policy::Trap);
+    let outcome = run(&r);
+    panic!("the raise did not end the process: {outcome:?}");
+}
+
+#[test]
+fn an_exception_in_a_host_function_ends_the_process() {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", CHILD, "--nocapture"])
+        .env(CHILD_MARK, "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!("title exception {HOST_RAISES:#x}"))
+            && stderr.contains("raised in host code the title called"),
+        "{stderr}"
+    );
 }
