@@ -34,7 +34,10 @@ pub enum AdapterKind {
     /// The fastest hardware adapter that can make a D3D12 device.
     Hardware,
     /// WARP, the software adapter every Windows has: for tests on machines
-    /// with no GPU, headless.
+    /// with no GPU, headless. It compiles a pipeline's shaders while a queue
+    /// runs its first draw, and crashes when two queues of one device do so
+    /// at once: tests that draw on it in parallel take turns
+    /// (`tests/warp.rs`).
     Warp,
 }
 

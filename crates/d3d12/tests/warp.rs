@@ -3,6 +3,12 @@
 //! window), a known frame uploaded through the ring and drawn letterboxed,
 //! then read back here, in the test only (the presenter never reads back),
 //! and compared pixel by pixel.
+//!
+//! The tests take turns at WARP ([`WARP_TURN`]): libtest runs them on
+//! parallel threads, D3D12 gives every context on an adapter the same
+//! device, and WARP's shader compiler, which runs while a queue executes
+//! its first draw with a pipeline, crashes (an access violation inside
+//! `d3d10warp`) when two queues of one device compile at once.
 
 #![cfg(windows)]
 
@@ -11,7 +17,7 @@ use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext, Offscreen};
 use anaconda_harness::require_gpu;
 use anaconda_window::blit::{blit, Image};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandAllocator, ID3D12GraphicsCommandList, D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -28,10 +34,20 @@ const PIXEL: usize = 4;
 /// 256ths, rounded differently.
 const BILINEAR_TOLERANCE: u8 = 2;
 
-fn warp() -> Result<Arc<GpuContext>, String> {
+/// Held by each test while it uses WARP (see the file's docs). A static,
+/// since libtest gives its tests nothing else to share; the device it
+/// guards is the process's own.
+static WARP_TURN: Mutex<()> = Mutex::new(());
+
+/// A turn at WARP and a context on it. Bind the turn first, so that it
+/// ends last, after everything made on the device is released.
+fn warp() -> Result<(MutexGuard<'static, ()>, Arc<GpuContext>), String> {
+    // A test that panicked in its turn poisons the lock; WARP is unharmed.
+    let turn = WARP_TURN.lock().unwrap_or_else(PoisonError::into_inner);
     let adapter = Adapter::enumerate(AdapterKind::Warp, false)?;
     assert_eq!(adapter.kind(), AdapterKind::Warp);
-    GpuContext::new(&adapter).map(Arc::new)
+    let gpu = GpuContext::new(&adapter)?;
+    Ok((turn, Arc::new(gpu)))
 }
 
 fn image(width: u32, height: u32, rgba: Vec<u8>) -> Image {
@@ -146,7 +162,7 @@ fn channel_gap(a: u32, b: u32) -> u8 {
 
 #[test]
 fn a_frame_at_its_own_size_is_copied_exactly_between_black_bars() {
-    let gpu = require_gpu!(warp());
+    let (_turn, gpu) = require_gpu!(warp());
     assert_eq!(FRAME_FORMAT.0, 28, "RGBA8 UNORM, not sRGB");
     // 4x2 into 4x4: a black row above and below.
     let mut off = Offscreen::new(gpu, 4, 4).unwrap();
@@ -166,7 +182,7 @@ fn a_frame_at_its_own_size_is_copied_exactly_between_black_bars() {
 
 #[test]
 fn a_scaled_frame_matches_the_cpu_blit() {
-    let gpu = require_gpu!(warp());
+    let (_turn, gpu) = require_gpu!(warp());
     // 2x1, red then blue, into 4x4, as the CPU blit's own test.
     let frame = image(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]);
     let mut off = Offscreen::new(gpu, 4, 4).unwrap();
@@ -189,7 +205,7 @@ fn a_scaled_frame_matches_the_cpu_blit() {
 
 #[test]
 fn the_upload_ring_is_reused_and_grown_across_frames_and_sizes() {
-    let gpu = require_gpu!(warp());
+    let (_turn, gpu) = require_gpu!(warp());
     let mut off = Offscreen::new(gpu, 8, 8).unwrap();
     // More frames than the ring holds, then a frame larger than the first
     // but smaller than the ring (made again all the same), then one larger
@@ -218,7 +234,7 @@ fn the_upload_ring_is_reused_and_grown_across_frames_and_sizes() {
 
 #[test]
 fn a_frame_without_pixels_leaves_only_the_bars() {
-    let gpu = require_gpu!(warp());
+    let (_turn, gpu) = require_gpu!(warp());
     let mut off = Offscreen::new(gpu, 4, 4).unwrap();
     // Claims 4x4 but holds one pixel: never drawn.
     let (drawn, placed) = off.present(&image(4, 4, vec![255; 4])).unwrap();
@@ -228,7 +244,7 @@ fn a_frame_without_pixels_leaves_only_the_bars() {
 
 #[test]
 fn a_fence_value_never_sent_is_refused_not_waited_for() {
-    let gpu = require_gpu!(warp());
+    let (_turn, gpu) = require_gpu!(warp());
     let timeline = gpu.queue().timeline();
     let mut event = Event::new().unwrap();
     let past = timeline.sent() + 1;
