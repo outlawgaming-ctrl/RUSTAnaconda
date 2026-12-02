@@ -38,12 +38,15 @@ use anaconda_native::HostTable;
 mod modules;
 mod registry;
 mod startup;
+#[cfg(windows)]
+mod threads;
 mod xmem;
 
 /// The kernel functions forwarded to the host's `kernel32.dll`, from
 /// `kernel32.dll`, `kernelbase.dll` or any `api-ms-win-core-*` API set.
 /// The processor topology is the host's: the title's threads run on this
-/// PC's processors, so its worker counts and affinity masks fit them.
+/// PC's processors, so its worker counts and affinity masks fit them. The
+/// thread functions work on the handles the served `CreateThread` gives.
 const KERNEL: &[&str] = &[
     "AcquireSRWLockExclusive",
     "AcquireSRWLockShared",
@@ -62,6 +65,7 @@ const KERNEL: &[&str] = &[
     "GetCurrentProcessId",
     "GetCurrentThread",
     "GetCurrentThreadId",
+    "GetExitCodeThread",
     "GetLastError",
     "GetLocalTime",
     "GetLogicalProcessorInformation",
@@ -69,6 +73,9 @@ const KERNEL: &[&str] = &[
     "GetSystemTime",
     "GetSystemTimeAsFileTime",
     "GetSystemTimePreciseAsFileTime",
+    "GetThreadGroupAffinity",
+    "GetThreadId",
+    "GetThreadPriority",
     "GetTickCount",
     "GetTickCount64",
     "InitializeConditionVariable",
@@ -93,12 +100,17 @@ const KERNEL: &[&str] = &[
     "ReleaseSRWLockShared",
     "ReleaseSemaphore",
     "ResetEvent",
+    "ResumeThread",
     "SetEvent",
     "SetLastError",
+    "SetThreadAffinityMask",
+    "SetThreadGroupAffinity",
+    "SetThreadPriority",
     "Sleep",
     "SleepConditionVariableCS",
     "SleepConditionVariableSRW",
     "SleepEx",
+    "SuspendThread",
     "SwitchToThread",
     "SystemTimeToFileTime",
     "TryAcquireSRWLockExclusive",
@@ -315,6 +327,8 @@ pub fn table<'a>(dlls: impl IntoIterator<Item = &'a ImportDll>) -> HostTable {
     registry::serve(&mut table, dlls.iter().copied());
     xmem::serve(&mut table, dlls.iter().copied());
     #[cfg(windows)]
+    threads::serve(&mut table, dlls.iter().copied());
+    #[cfg(windows)]
     modules::serve(&mut table, dlls);
     table
 }
@@ -442,7 +456,6 @@ mod tests {
             "api-ms-win-core-memory-l1-1-0.dll!VirtualAlloc",
             "api-ms-win-core-libraryloader-l1-2-0.dll!GetProcAddress",
             "api-ms-win-core-processthreads-l1-1-0.dll!CreateThread",
-            "api-ms-win-core-processthreads-l1-1-0.dll!SetThreadPriority",
             "api-ms-win-core-string-l1-1-0.dll!WideCharToMultiByte",
             "api-ms-win-crt-runtime-l1-1-0.dll!exit",
             "api-ms-win-crt-runtime-l1-1-0.dll!_crt_atexit",

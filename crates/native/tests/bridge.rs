@@ -13,7 +13,7 @@ use anaconda_native::thunk;
 use anaconda_native::{Failure, HostTable, Outcome, Placement, Stop, StopReason};
 use anaconda_stub::{Policy, StubLog, Unimplemented};
 use common::{
-    image, load_file, load_with_log, Asm, ADD_EAX_1, ADD_RSP_28, FLAG_SET, RET, SUB_RSP_28,
+    image, load_file, load_with_log, Asm, Run, ADD_EAX_1, ADD_RSP_28, FLAG_SET, RET, SUB_RSP_28,
 };
 use std::arch::global_asm;
 use std::ffi::c_void;
@@ -776,4 +776,64 @@ fn a_host_function_knows_the_run_calling_it() {
     // The entry point's exit code is eax: the base's low half.
     assert_eq!(run(&r), Outcome::Exited(r.loaded.base() as u32));
     assert_eq!(host_base(), 0, "no run outside one");
+}
+
+/// Where the thread function sits in the image of the test below.
+static THREAD_START_RVA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Starts a title thread at the program's thread function with `param`,
+/// waits for it, and returns its exit code.
+extern "win64" fn host_start_thread(param: u64) -> u64 {
+    anaconda_native::with_run(|r| {
+        let start = r.base + u64::from(THREAD_START_RVA.load(std::sync::atomic::Ordering::Relaxed));
+        // SAFETY: the start is the program's own thread function.
+        let body = unsafe { r.title_thread(start, param) }.expect("the run starts threads");
+        u64::from(std::thread::spawn(body).join().unwrap())
+    })
+    .unwrap_or(WRONG_ARGS)
+}
+
+/// A program whose main starts a title thread with 41 and returns its exit
+/// code, and whose thread function is `thread`.
+fn thread_program(thread: impl FnOnce(Asm) -> Asm) -> Run {
+    let mut table = HostTable::new();
+    // SAFETY: host_start_thread has the win64 signature the program calls.
+    unsafe { table.insert(XMEM_ALLOC, host_start_thread as *const ()) };
+    let code = Asm::new()
+        .put(&SUB_RSP_28)
+        .put(&[0xb9, 41, 0, 0, 0]) // mov ecx, 41
+        .call_slot(TestPe::SLOTS_RVA)
+        .put(&ADD_RSP_28)
+        .put(&RET);
+    // Every program here has the same main, so the same thread RVA.
+    THREAD_START_RVA.store(code.here(), std::sync::atomic::Ordering::Relaxed);
+    let code = thread(code);
+    load_file(
+        &image(&code, TestPe::TEXT_RVA),
+        &table,
+        Placement::Moved,
+        Policy::Trap,
+    )
+}
+
+#[test]
+fn a_title_thread_runs_title_code_in_the_run() {
+    // lea eax, [rcx + 1]; ret
+    let r = thread_program(|a| a.put(&[0x8d, 0x41, 0x01]).put(&RET));
+    assert_eq!(run(&r), Outcome::Exited(42));
+}
+
+#[test]
+fn a_stop_on_a_title_thread_ends_the_run() {
+    // Calls XMemFree, a stub, which stops the run under trap.
+    let r = thread_program(|a| {
+        a.put(&SUB_RSP_28)
+            .call_slot(TestPe::SLOTS_RVA + 8)
+            .put(&ADD_RSP_28)
+            .put(&RET)
+    });
+    assert!(
+        matches!(run(&r), Outcome::Trapped(_)),
+        "the thread's stop wins over main's exit"
+    );
 }
