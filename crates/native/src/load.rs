@@ -17,7 +17,7 @@ use anaconda_loader::tls::Tls;
 use anaconda_loader::{Executable, LoadError, Protection};
 use anaconda_measure::HatchTally;
 use anaconda_scan::plan::{SlotOutOfRange, TlsSlot};
-use anaconda_stub::StubLog;
+use anaconda_stub::{Policy, StubLog};
 use std::fmt;
 use std::io;
 use std::ops::Range;
@@ -312,6 +312,7 @@ pub fn load(
         patching.plan,
         base..base + image_len as u64,
         island_base,
+        (bridge.stubs.policy() == Policy::Log).then(|| Arc::clone(&hatches)),
     ));
     // Off Windows the slot stays empty: nothing is registered there.
     #[cfg(windows)]

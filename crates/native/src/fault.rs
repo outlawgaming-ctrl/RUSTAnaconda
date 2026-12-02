@@ -29,8 +29,10 @@
 //! still ends the test process with `SIGTRAP`.
 
 use crate::run_end::StopReason;
+use anaconda_measure::HatchTally;
 use anaconda_scan::plan::{PatchKind, PatchPlan};
 use std::ops::Range;
+use std::sync::Arc;
 
 /// `EXCEPTION_BREAKPOINT`: an `int3`.
 pub const BREAKPOINT: i32 = 0x8000_0003_u32 as i32;
@@ -59,6 +61,9 @@ pub struct Faults {
     routines: Box<[Routine]>,
     /// Sorted.
     tls_sites: Box<[u32]>,
+    /// Where a title `int3` stepped over is counted, when they are
+    /// (`ANACONDA_STUBS=log`).
+    step_over: Option<Arc<HatchTally>>,
 }
 
 /// What to do about one exception.
@@ -68,14 +73,22 @@ pub enum Action {
     Pass,
     /// Continue at this address.
     Resume(u64),
+    /// A title `int3` at this address: continue after it, if it is one.
+    StepOver(u64),
     /// End the run.
     Stop(StopReason),
 }
 
 impl Faults {
     /// The handler's view of `plan` applied to the image at `image` with
-    /// its island at `island_base`.
-    pub fn new(plan: &PatchPlan, image: Range<u64>, island_base: u64) -> Faults {
+    /// its island at `island_base`. With `step_over`, a title `int3` inside
+    /// an enter is stepped over and counted there.
+    pub fn new(
+        plan: &PatchPlan,
+        image: Range<u64>,
+        island_base: u64,
+        step_over: Option<Arc<HatchTally>>,
+    ) -> Faults {
         let (offsets, used) = plan.island_layout();
         let routines = plan
             .patches
@@ -94,6 +107,7 @@ impl Faults {
             island: island_base..island_base + used as u64,
             routines,
             tls_sites: plan.tls_sites().into(),
+            step_over,
         }
     }
 
@@ -115,12 +129,17 @@ impl Faults {
             return Action::Pass;
         };
         if code == BREAKPOINT {
+            let title_own = || match &self.step_over {
+                Some(_) if in_enter => Action::StepOver(at),
+                _ => Action::Pass,
+            };
             return match self.routines.binary_search_by_key(&rva, |r| r.rva) {
                 Ok(k) => match self.routines.get(k) {
                     Some(r) if r.trap => Action::Resume(self.island.start + r.offset),
+                    // A patch site that is no trap holds no int3 of its own.
                     _ => Action::Pass,
                 },
-                Err(_) => Action::Pass,
+                Err(_) => title_own(),
             };
         }
         if code == ACCESS_VIOLATION && !in_enter {
@@ -143,6 +162,9 @@ pub(crate) mod veh {
     //! debugger must pass on.
 
     use super::{Action, Faults, ACCESS_VIOLATION, BREAKPOINT};
+    use anaconda_measure::Hatch;
+    /// The one-byte `int3`.
+    const INT3_BYTE: u8 = 0xcc;
     use crate::entry::{abandon_from_fault, in_enter, Redirect};
     use crate::run_end::Stop;
     use std::ffi::c_void;
@@ -195,6 +217,16 @@ pub(crate) mod veh {
                 context.Rip = rip;
                 EXCEPTION_CONTINUE_EXECUTION
             }
+            // Only a one-byte `int3` is stepped over: `int 3` and `int 0x29`
+            // (a fast fail) go on to dispatch.
+            Action::StepOver(at) if *(at as *const u8) == INT3_BYTE => {
+                if let Some(hatches) = &faults.step_over {
+                    hatches.add(Hatch::TitleBreakpointSkipped);
+                }
+                context.Rip = at + 1;
+                EXCEPTION_CONTINUE_EXECUTION
+            }
+            Action::StepOver(_) => EXCEPTION_CONTINUE_SEARCH,
             Action::Stop(reason) => match abandon_from_fault(Stop::Stopped(reason)) {
                 None => EXCEPTION_CONTINUE_SEARCH,
                 Some(to) => {
@@ -261,6 +293,10 @@ mod tests {
     const TLS_RVA: u32 = 0x80;
 
     fn faults() -> Faults {
+        faults_stepping(None)
+    }
+
+    fn faults_stepping(step_over: Option<Arc<HatchTally>>) -> Faults {
         let tls = [0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00];
         let routine = anaconda_scan::routine::routine_for(&CLZERO).unwrap();
         let plan = PatchPlan {
@@ -297,7 +333,23 @@ mod tests {
             refusals: Vec::new(),
         };
         plan.validate().unwrap();
-        Faults::new(&plan, IMAGE..IMAGE + 0x1000, ISLAND)
+        Faults::new(&plan, IMAGE..IMAGE + 0x1000, ISLAND, step_over)
+    }
+
+    #[test]
+    fn title_int3s_are_stepped_over_only_when_asked_and_inside_an_enter() {
+        let f = faults_stepping(Some(Arc::new(HatchTally::new())));
+        let own = IMAGE + 0x300;
+        assert_eq!(f.classify(BREAKPOINT, own, true), Action::StepOver(own));
+        assert_eq!(f.classify(BREAKPOINT, own, false), Action::Pass);
+        // A trap still goes to its routine; an island site is not ours.
+        let trap = IMAGE + u64::from(TRAP_RVA);
+        assert_eq!(f.classify(BREAKPOINT, trap, true), Action::Resume(ISLAND));
+        let island_site = IMAGE + u64::from(ISLAND_RVA);
+        assert_eq!(f.classify(BREAKPOINT, island_site, true), Action::Pass);
+        // Outside the image, or without the step-over: dispatch goes on.
+        assert_eq!(f.classify(BREAKPOINT, IMAGE + 0x2000, true), Action::Pass);
+        assert_eq!(faults().classify(BREAKPOINT, own, true), Action::Pass);
     }
 
     #[test]

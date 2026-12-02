@@ -125,13 +125,18 @@ pub enum Hatch {
     /// resource tracks yet. Counted once per such allocation or layout
     /// call. Removed in step 2, when GPU allocations become GPU resources.
     GpuMemoryNotTracked,
+    /// A title `int3` (a debug assert, as `__debugbreak` compiles to) was
+    /// stepped over under `ANACONDA_STUBS=log`, as the console's retail
+    /// asserts carry on past it. Counted once per breakpoint hit. Under
+    /// `trap` the run stops there instead. Removed when no assert fires.
+    TitleBreakpointSkipped,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 18] = [
+    pub const ALL: [Hatch; 19] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -150,6 +155,7 @@ impl Hatch {
         Hatch::ModuleNotServed,
         Hatch::RegistryKeyNotServed,
         Hatch::GpuMemoryNotTracked,
+        Hatch::TitleBreakpointSkipped,
     ];
 
     /// The hatch's position in [`Self::ALL`].

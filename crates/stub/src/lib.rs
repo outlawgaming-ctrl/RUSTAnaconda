@@ -97,6 +97,11 @@ impl StubLog {
         }
     }
 
+    /// What happens when a stub is called.
+    pub fn policy(&self) -> Policy {
+        self.policy
+    }
+
     /// Records one call of the stub `name` from title address `caller`.
     ///
     /// Logs the first call of each name. Under [`Policy::Trap`] every call
