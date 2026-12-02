@@ -5,10 +5,13 @@
 //! assembled it to (gfx1030, wave64). [`program`] checks that every line
 //! decodes to its text, and the decoder's text is cross-checked against
 //! llvm-mc's, so the words do what the text says without llvm-mc at test
-//! time.
+//! time. The refusal table also holds words llvm-mc only disassembles, or
+//! refuses, and each such line says so.
 
-use crate::{Error, Refusal, Wave64, LANES};
-use anaconda_rdna::{decode_wave, ErrorKind, Wave};
+use crate::scalar::PURE;
+use crate::vector::{plain, COMPARES, LANEWISE};
+use crate::{base_name, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES};
+use anaconda_rdna::{decode_wave, ErrorKind, Instruction, Modifiers, Wave};
 
 /// One instruction: its text and its words.
 type Line = (&'static str, &'static [u32]);
@@ -21,6 +24,8 @@ const STEP_LIMIT: u64 = 1_000;
 const ALL_LANES: u64 = u64::MAX;
 /// A value no test writes: a lane that still holds it was left alone.
 const UNTOUCHED: u32 = 0xdead_beef;
+/// An SGPR pair that holds `UNTOUCHED` in both dwords.
+const UNTOUCHED_PAIR: u64 = (UNTOUCHED as u64) << u32::BITS | UNTOUCHED as u64;
 /// What the tests put in v0: lane `l` holds `SOURCE + l`.
 const SOURCE: u32 = 100;
 
@@ -48,6 +53,29 @@ fn program(lines: &[Line]) -> Vec<u32> {
 
 fn run(wave: &mut Wave64, lines: &[Line]) -> Result<u64, Error> {
     wave.run(&program(lines), STEP_LIMIT)
+}
+
+/// The decoded instruction of `line`.
+fn decoded(line: Line) -> Instruction {
+    program(&[line]);
+    decode_wave(line.1, 0, Wave::Wave64).unwrap().0
+}
+
+/// Everything a test program can change: the scalar state and v0..v2 of
+/// every lane.
+fn snapshot(wave: &Wave64) -> (Vec<u32>, u64, u64, u32, bool, Vec<u32>) {
+    let vgprs = (0..3)
+        .flat_map(|reg| (0..LANES).map(move |l| (reg, l)))
+        .map(|(reg, l)| wave.vgpr(reg, l))
+        .collect();
+    (
+        wave.sgprs.to_vec(),
+        wave.vcc,
+        wave.exec,
+        wave.m0,
+        wave.scc,
+        vgprs,
+    )
 }
 
 /// Sets VGPR `reg` of every lane to `value(lane)`.
@@ -257,6 +285,342 @@ fn saveexec_runs_an_if_and_an_else_then_restores_exec() {
     assert!(wave.scc, "the else had lanes");
 }
 
+// --- Every lane-wise opcode ------------------------------------------------
+
+/// Source 0 (v0) and source 1 (v2) of lane `l`: entry `l % 4`. Shift
+/// amounts of 20, 0, 33 and 31; sums and differences that carry or borrow.
+const LANEWISE_INPUTS: [(u32, u32); 4] = [
+    (0x0000_0014, 0xffff_fffe),
+    (0x8000_0000, 0x8000_0000),
+    (0x0000_0021, 0x8000_00f0),
+    (0xffff_ffff, 0x0000_0000),
+];
+/// The carry-in and select mask, in VCC and s[4:5]: inputs 0 and 2 in the
+/// low half and 1 and 3 in the high half, so the halves differ.
+const MASK_IN: u64 = 0xaaaa_aaaa_5555_5555;
+
+/// Where a lane-wise opcode writes its lane mask.
+#[derive(Clone, Copy, Debug)]
+enum MaskTo {
+    Vcc,
+    Exec,
+    S4,
+}
+
+/// A lane-wise opcode with its v1 results and lane-mask bits, by input:
+/// the low half's four, then the high half's. `None`: it writes no VGPR or
+/// no lane mask.
+type LanewiseCase = (
+    Line,
+    Option<[u32; HALVES * LANEWISE_INPUTS.len()]>,
+    Option<(MaskTo, u8)>,
+);
+
+/// The results the ISA gives for [`LANEWISE_INPUTS`], worked out apart from
+/// the interpreter.
+const LANEWISE_CASES: &[LanewiseCase] = &[
+    (
+        ("v_mov_b32_e32 v1, v0", &[0x7e020300]),
+        Some([
+            0x00000014, 0x80000000, 0x00000021, 0xffffffff, 0x00000014, 0x80000000, 0x00000021,
+            0xffffffff,
+        ]),
+        None,
+    ),
+    (
+        ("v_not_b32_e32 v1, v0", &[0x7e026f00]),
+        Some([
+            0xffffffeb, 0x7fffffff, 0xffffffde, 0x00000000, 0xffffffeb, 0x7fffffff, 0xffffffde,
+            0x00000000,
+        ]),
+        None,
+    ),
+    (
+        ("v_add_nc_u32_e32 v1, v0, v2", &[0x4a020500]),
+        Some([
+            0x00000012, 0x00000000, 0x80000111, 0xffffffff, 0x00000012, 0x00000000, 0x80000111,
+            0xffffffff,
+        ]),
+        None,
+    ),
+    (
+        ("v_sub_nc_u32_e32 v1, v0, v2", &[0x4c020500]),
+        Some([
+            0x00000016, 0x00000000, 0x7fffff31, 0xffffffff, 0x00000016, 0x00000000, 0x7fffff31,
+            0xffffffff,
+        ]),
+        None,
+    ),
+    (
+        ("v_subrev_nc_u32_e32 v1, v0, v2", &[0x4e020500]),
+        Some([
+            0xffffffea, 0x00000000, 0x800000cf, 0x00000001, 0xffffffea, 0x00000000, 0x800000cf,
+            0x00000001,
+        ]),
+        None,
+    ),
+    (
+        ("v_and_b32_e32 v1, v0, v2", &[0x36020500]),
+        Some([
+            0x00000014, 0x80000000, 0x00000020, 0x00000000, 0x00000014, 0x80000000, 0x00000020,
+            0x00000000,
+        ]),
+        None,
+    ),
+    (
+        ("v_or_b32_e32 v1, v0, v2", &[0x38020500]),
+        Some([
+            0xfffffffe, 0x80000000, 0x800000f1, 0xffffffff, 0xfffffffe, 0x80000000, 0x800000f1,
+            0xffffffff,
+        ]),
+        None,
+    ),
+    (
+        ("v_xor_b32_e32 v1, v0, v2", &[0x3a020500]),
+        Some([
+            0xffffffea, 0x00000000, 0x800000d1, 0xffffffff, 0xffffffea, 0x00000000, 0x800000d1,
+            0xffffffff,
+        ]),
+        None,
+    ),
+    (
+        ("v_xnor_b32_e32 v1, v0, v2", &[0x3c020500]),
+        Some([
+            0x00000015, 0xffffffff, 0x7fffff2e, 0x00000000, 0x00000015, 0xffffffff, 0x7fffff2e,
+            0x00000000,
+        ]),
+        None,
+    ),
+    (
+        ("v_lshlrev_b32_e32 v1, v0, v2", &[0x34020500]),
+        Some([
+            0xffe00000, 0x80000000, 0x000001e0, 0x00000000, 0xffe00000, 0x80000000, 0x000001e0,
+            0x00000000,
+        ]),
+        None,
+    ),
+    (
+        ("v_lshrrev_b32_e32 v1, v0, v2", &[0x2c020500]),
+        Some([
+            0x00000fff, 0x80000000, 0x40000078, 0x00000000, 0x00000fff, 0x80000000, 0x40000078,
+            0x00000000,
+        ]),
+        None,
+    ),
+    (
+        ("v_ashrrev_i32_e32 v1, v0, v2", &[0x30020500]),
+        Some([
+            0xffffffff, 0x80000000, 0xc0000078, 0x00000000, 0xffffffff, 0x80000000, 0xc0000078,
+            0x00000000,
+        ]),
+        None,
+    ),
+    (
+        ("v_add_co_u32 v1, vcc, v0, v2", &[0xd70f6a01, 0x00020500]),
+        Some([
+            0x00000012, 0x00000000, 0x80000111, 0xffffffff, 0x00000012, 0x00000000, 0x80000111,
+            0xffffffff,
+        ]),
+        Some((MaskTo::Vcc, 0b00110011)),
+    ),
+    (
+        ("v_sub_co_u32 v1, vcc, v0, v2", &[0xd7106a01, 0x00020500]),
+        Some([
+            0x00000016, 0x00000000, 0x7fffff31, 0xffffffff, 0x00000016, 0x00000000, 0x7fffff31,
+            0xffffffff,
+        ]),
+        Some((MaskTo::Vcc, 0b01010101)),
+    ),
+    (
+        ("v_subrev_co_u32 v1, vcc, v0, v2", &[0xd7196a01, 0x00020500]),
+        Some([
+            0xffffffea, 0x00000000, 0x800000cf, 0x00000001, 0xffffffea, 0x00000000, 0x800000cf,
+            0x00000001,
+        ]),
+        Some((MaskTo::Vcc, 0b10001000)),
+    ),
+    (
+        ("v_add_co_ci_u32_e32 v1, vcc, v0, v2, vcc", &[0x50020500]),
+        Some([
+            0x00000013, 0x00000000, 0x80000112, 0xffffffff, 0x00000012, 0x00000001, 0x80000111,
+            0x00000000,
+        ]),
+        Some((MaskTo::Vcc, 0b10110011)),
+    ),
+    (
+        ("v_sub_co_ci_u32_e32 v1, vcc, v0, v2, vcc", &[0x52020500]),
+        Some([
+            0x00000015, 0x00000000, 0x7fffff30, 0xffffffff, 0x00000016, 0xffffffff, 0x7fffff31,
+            0xfffffffe,
+        ]),
+        Some((MaskTo::Vcc, 0b01110101)),
+    ),
+    (
+        ("v_subrev_co_ci_u32_e32 v1, vcc, v0, v2, vcc", &[0x54020500]),
+        Some([
+            0xffffffe9, 0x00000000, 0x800000ce, 0x00000001, 0xffffffea, 0xffffffff, 0x800000cf,
+            0x00000000,
+        ]),
+        Some((MaskTo::Vcc, 0b10101000)),
+    ),
+    (
+        ("v_cndmask_b32_e32 v1, v0, v2, vcc", &[0x02020500]),
+        Some([
+            0xfffffffe, 0x80000000, 0x800000f0, 0xffffffff, 0x00000014, 0x80000000, 0x00000021,
+            0x00000000,
+        ]),
+        None,
+    ),
+    (
+        (
+            "v_cndmask_b32_e64 v1, v0, v2, s[4:5]",
+            &[0xd5010001, 0x00120500],
+        ),
+        Some([
+            0xfffffffe, 0x80000000, 0x800000f0, 0xffffffff, 0x00000014, 0x80000000, 0x00000021,
+            0x00000000,
+        ]),
+        None,
+    ),
+    (
+        ("v_cmp_f_i32_e32 vcc, v0, v2", &[0x7d000500]),
+        None,
+        Some((MaskTo::Vcc, 0b00000000)),
+    ),
+    (
+        ("v_cmp_lt_i32_e32 vcc, v0, v2", &[0x7d020500]),
+        None,
+        Some((MaskTo::Vcc, 0b10001000)),
+    ),
+    (
+        ("v_cmp_eq_i32_e32 vcc, v0, v2", &[0x7d040500]),
+        None,
+        Some((MaskTo::Vcc, 0b00100010)),
+    ),
+    (
+        ("v_cmp_le_i32_e32 vcc, v0, v2", &[0x7d060500]),
+        None,
+        Some((MaskTo::Vcc, 0b10101010)),
+    ),
+    (
+        ("v_cmp_gt_i32_e32 vcc, v0, v2", &[0x7d080500]),
+        None,
+        Some((MaskTo::Vcc, 0b01010101)),
+    ),
+    (
+        ("v_cmp_ne_i32_e32 vcc, v0, v2", &[0x7d0a0500]),
+        None,
+        Some((MaskTo::Vcc, 0b11011101)),
+    ),
+    (
+        ("v_cmp_ge_i32_e32 vcc, v0, v2", &[0x7d0c0500]),
+        None,
+        Some((MaskTo::Vcc, 0b01110111)),
+    ),
+    (
+        ("v_cmp_t_i32_e32 vcc, v0, v2", &[0x7d0e0500]),
+        None,
+        Some((MaskTo::Vcc, 0b11111111)),
+    ),
+    (
+        ("v_cmp_f_u32_e32 vcc, v0, v2", &[0x7d800500]),
+        None,
+        Some((MaskTo::Vcc, 0b00000000)),
+    ),
+    (
+        ("v_cmp_lt_u32_e32 vcc, v0, v2", &[0x7d820500]),
+        None,
+        Some((MaskTo::Vcc, 0b01010101)),
+    ),
+    (
+        ("v_cmp_eq_u32_e32 vcc, v0, v2", &[0x7d840500]),
+        None,
+        Some((MaskTo::Vcc, 0b00100010)),
+    ),
+    (
+        ("v_cmp_le_u32_e32 vcc, v0, v2", &[0x7d860500]),
+        None,
+        Some((MaskTo::Vcc, 0b01110111)),
+    ),
+    (
+        ("v_cmp_gt_u32_e32 vcc, v0, v2", &[0x7d880500]),
+        None,
+        Some((MaskTo::Vcc, 0b10001000)),
+    ),
+    (
+        ("v_cmp_ne_u32_e32 vcc, v0, v2", &[0x7d8a0500]),
+        None,
+        Some((MaskTo::Vcc, 0b11011101)),
+    ),
+    (
+        ("v_cmp_ge_u32_e32 vcc, v0, v2", &[0x7d8c0500]),
+        None,
+        Some((MaskTo::Vcc, 0b10101010)),
+    ),
+    (
+        ("v_cmp_t_u32_e32 vcc, v0, v2", &[0x7d8e0500]),
+        None,
+        Some((MaskTo::Vcc, 0b11111111)),
+    ),
+    (
+        ("v_cmp_lt_i32_e64 s[4:5], v0, v2", &[0xd4810004, 0x00020500]),
+        None,
+        Some((MaskTo::S4, 0b10001000)),
+    ),
+    (
+        ("v_cmpx_lt_i32_e32 v0, v2", &[0x7d220500]),
+        None,
+        Some((MaskTo::Exec, 0b10001000)),
+    ),
+    (
+        ("v_cmpx_ge_u32_e64 v0, v2", &[0xd4d6007e, 0x00020500]),
+        None,
+        Some((MaskTo::Exec, 0b10101010)),
+    ),
+];
+
+/// The index of lane `l` in a case's results.
+fn case_index(l: usize) -> usize {
+    l / HALF_LANES * LANEWISE_INPUTS.len() + l % LANEWISE_INPUTS.len()
+}
+
+/// `v_mbcnt`, whose result depends on the lane number, has its own test.
+#[test]
+fn every_lanewise_opcode_gives_the_isa_result_in_both_halves() {
+    for (line, values, mask) in LANEWISE_CASES {
+        let mut wave = Wave64::new();
+        wave.exec = ALL_LANES;
+        wave.vcc = MASK_IN;
+        set_pair(&mut wave, 4, MASK_IN);
+        fill(&mut wave, 0, |l| {
+            LANEWISE_INPUTS[l % LANEWISE_INPUTS.len()].0
+        });
+        fill(&mut wave, 1, |_| UNTOUCHED);
+        fill(&mut wave, 2, |l| {
+            LANEWISE_INPUTS[l % LANEWISE_INPUTS.len()].1
+        });
+        run(&mut wave, &[*line, ENDPGM]).unwrap_or_else(|e| panic!("{}: {e}", line.0));
+        let got: Vec<u32> = (0..LANES).map(|l| wave.vgpr(1, l)).collect();
+        let want: Vec<u32> = (0..LANES)
+            .map(|l| values.map_or(UNTOUCHED, |v| v[case_index(l)]))
+            .collect();
+        assert_eq!(got, want, "{}: v1 by lane", line.0);
+        let (mut vcc, mut exec, mut s4) = (MASK_IN, ALL_LANES, MASK_IN);
+        if let Some((to, bits)) = mask {
+            let lanes = (0..LANES).filter(|l| bits >> case_index(*l) & 1 == 1);
+            let written = lanes.fold(0, |m, l| m | 1 << l);
+            match to {
+                MaskTo::Vcc => vcc = written,
+                MaskTo::Exec => exec = written,
+                MaskTo::S4 => s4 = written,
+            }
+        }
+        assert_eq!(wave.vcc, vcc, "{}: VCC", line.0);
+        assert_eq!(wave.exec, exec, "{}: EXEC", line.0);
+        assert_eq!(pair(&wave, 4), s4, "{}: s[4:5]", line.0);
+    }
+}
+
 // --- Between the halves ----------------------------------------------------
 
 const READLANE_40: Line = ("v_readlane_b32 s0, v0, 40", &[0xd7600000, 0x00015100]);
@@ -302,9 +666,9 @@ const DPP_SHR_BOUND: Line = (
     "v_mov_b32_dpp v1, v0 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1",
     &[0x7e0202fa, 0xff091100],
 );
-const DPP_SHR_ROWS_0_2: Line = (
-    "v_mov_b32_dpp v1, v0 row_shr:1 row_mask:0x5 bank_mask:0xf bound_ctrl:1",
-    &[0x7e0202fa, 0x5f091100],
+const DPP_SHR_ROWS_0_3: Line = (
+    "v_mov_b32_dpp v1, v0 row_shr:1 row_mask:0x9 bank_mask:0xf bound_ctrl:1",
+    &[0x7e0202fa, 0x9f091100],
 );
 const DPP_SHR_BANK_0: Line = (
     "v_mov_b32_dpp v1, v0 row_shr:1 row_mask:0xf bank_mask:0x1 bound_ctrl:1",
@@ -353,8 +717,10 @@ fn dpp16_moves_lanes_within_rows() {
     let cases: [(Line, ByLane<u32>); 11] = [
         (DPP_SHR, |l| shifted_right(l).unwrap_or(UNTOUCHED)),
         (DPP_SHR_BOUND, |l| shifted_right(l).unwrap_or(0)),
-        (DPP_SHR_ROWS_0_2, |l| match l / 16 {
-            1 | 3 => UNTOUCHED,
+        // The row mask counts the wave's rows: row 0 of the low half and
+        // row 1 of the high half.
+        (DPP_SHR_ROWS_0_3, |l| match l / 16 {
+            1 | 2 => UNTOUCHED,
             _ => shifted_right(l).unwrap_or(0),
         }),
         (DPP_SHR_BANK_0, |l| match l % 16 {
@@ -390,9 +756,10 @@ fn dpp16_moves_lanes_within_rows() {
 
 #[test]
 fn dpp16_inactive_sources_follow_fi_and_bound_ctrl() {
-    // Lanes 5 and 37 are off: lanes 6 and 38 read them.
-    let exec = ALL_LANES & !(1 << 5 | 1 << 37);
-    let read_off = |l: usize| l == 6 || l == 38;
+    // Lanes 5 and 40 are off: lanes 6 and 41 read them. Each half reads
+    // its own EXEC bits.
+    let exec = ALL_LANES & !(1 << 5 | 1 << 40);
+    let read_off = |l: usize| l == 6 || l == 41;
     let cases: [(Line, ByLane<Option<u32>>); 3] = [
         (DPP_SHR, |_| None),
         (DPP_SHR_BOUND, |_| Some(0)),
@@ -445,20 +812,26 @@ fn dpp8_moves_lanes_within_groups_of_eight() {
     run(&mut wave, &[DPP8_REVERSE, ENDPGM]).unwrap();
     expect(&wave, 1, reversed);
 
-    // Lane 3 is off; lane 4 reads it.
-    let exec = ALL_LANES & !(1 << 3);
-    let mut wave = source_wave();
-    wave.exec = exec;
-    run(&mut wave, &[DPP8_REVERSE_FI, ENDPGM]).unwrap();
-    expect(&wave, 1, |l| if l == 3 { UNTOUCHED } else { reversed(l) });
+    // One lane off, in either half; the lane of its group's mirror reads
+    // it. Each half reads its own EXEC bits.
+    for off in [3, 35] {
+        let exec = ALL_LANES & !(1 << off);
+        let mut wave = source_wave();
+        wave.exec = exec;
+        run(&mut wave, &[DPP8_REVERSE_FI, ENDPGM]).unwrap();
+        expect(&wave, 1, |l| if l == off { UNTOUCHED } else { reversed(l) });
 
-    let mut wave = source_wave();
-    wave.exec = exec;
-    assert!(matches!(
-        refusal(run(&mut wave, &[DPP8_REVERSE, ENDPGM])),
-        Refusal::Unestablished(_)
-    ));
-    expect(&wave, 1, |_| UNTOUCHED);
+        let mut wave = source_wave();
+        wave.exec = exec;
+        assert!(
+            matches!(
+                refusal(run(&mut wave, &[DPP8_REVERSE, ENDPGM])),
+                Refusal::Unestablished(_)
+            ),
+            "lane {off} off"
+        );
+        expect(&wave, 1, |_| UNTOUCHED);
+    }
 }
 
 // --- Row permutes ----------------------------------------------------------
@@ -705,19 +1078,433 @@ fn scalar_arithmetic_sets_scc_as_each_opcode_defines() {
     assert_eq!(wave.sgprs[14], UNTOUCHED, "nothing is below 0 unsigned");
 }
 
+/// The scalar sources: s0..s3.
+/// Shift amounts and bit numbers: s1 is 20 in 32 bits and 52 in 64, s2 is
+/// 7 in 32 bits and 39 in 64.
+const SCALAR_INPUTS: [u32; 4] = [0x8000_0f20, 0x0000_0034, 0x0000_0067, 0xffff_0000];
+
+/// A scalar opcode with s[4:5] (which start untouched) and SCC after it,
+/// for SCC clear then set before it.
+type ScalarCase = (Line, [(u64, bool); 2]);
+
+/// The results the ISA gives for [`SCALAR_INPUTS`], worked out apart from
+/// the interpreter.
+const SCALAR_CASES: &[ScalarCase] = &[
+    (
+        ("s_mov_b32 s4, s0", &[0xbe840300]),
+        [(0xdeadbeef_80000f20, false), (0xdeadbeef_80000f20, true)],
+    ),
+    (
+        ("s_mov_b64 s[4:5], s[0:1]", &[0xbe840400]),
+        [(0x00000034_80000f20, false), (0x00000034_80000f20, true)],
+    ),
+    (
+        ("s_not_b32 s4, s0", &[0xbe840700]),
+        [(0xdeadbeef_7ffff0df, true), (0xdeadbeef_7ffff0df, true)],
+    ),
+    (
+        ("s_not_b64 s[4:5], s[0:1]", &[0xbe840800]),
+        [(0xffffffcb_7ffff0df, true), (0xffffffcb_7ffff0df, true)],
+    ),
+    (
+        ("s_bcnt0_i32_b32 s4, s0", &[0xbe840d00]),
+        [(0xdeadbeef_0000001a, true), (0xdeadbeef_0000001a, true)],
+    ),
+    (
+        ("s_bcnt0_i32_b64 s4, s[0:1]", &[0xbe840e00]),
+        [(0xdeadbeef_00000037, true), (0xdeadbeef_00000037, true)],
+    ),
+    (
+        ("s_bcnt1_i32_b32 s4, s0", &[0xbe840f00]),
+        [(0xdeadbeef_00000006, true), (0xdeadbeef_00000006, true)],
+    ),
+    (
+        ("s_bcnt1_i32_b64 s4, s[0:1]", &[0xbe841000]),
+        [(0xdeadbeef_00000009, true), (0xdeadbeef_00000009, true)],
+    ),
+    (
+        ("s_ff0_i32_b32 s4, s0", &[0xbe841100]),
+        [(0xdeadbeef_00000000, false), (0xdeadbeef_00000000, true)],
+    ),
+    (
+        ("s_ff0_i32_b64 s4, s[2:3]", &[0xbe841202]),
+        [(0xdeadbeef_00000003, false), (0xdeadbeef_00000003, true)],
+    ),
+    (
+        ("s_ff1_i32_b32 s4, s0", &[0xbe841300]),
+        [(0xdeadbeef_00000005, false), (0xdeadbeef_00000005, true)],
+    ),
+    (
+        ("s_ff1_i32_b64 s4, s[2:3]", &[0xbe841402]),
+        [(0xdeadbeef_00000000, false), (0xdeadbeef_00000000, true)],
+    ),
+    (
+        ("s_flbit_i32_b32 s4, s1", &[0xbe841501]),
+        [(0xdeadbeef_0000001a, false), (0xdeadbeef_0000001a, true)],
+    ),
+    (
+        ("s_flbit_i32_b64 s4, s[0:1]", &[0xbe841600]),
+        [(0xdeadbeef_0000001a, false), (0xdeadbeef_0000001a, true)],
+    ),
+    (
+        ("s_wqm_b32 s4, s0", &[0xbe840900]),
+        [(0xdeadbeef_f0000ff0, true), (0xdeadbeef_f0000ff0, true)],
+    ),
+    (
+        ("s_wqm_b64 s[4:5], s[0:1]", &[0xbe840a00]),
+        [(0x000000ff_f0000ff0, true), (0x000000ff_f0000ff0, true)],
+    ),
+    (
+        ("s_quadmask_b32 s4, s0", &[0xbe842c00]),
+        [(0xdeadbeef_00000086, true), (0xdeadbeef_00000086, true)],
+    ),
+    (
+        ("s_quadmask_b64 s[4:5], s[2:3]", &[0xbe842d02]),
+        [(0x00000000_0000f003, true), (0x00000000_0000f003, true)],
+    ),
+    (
+        ("s_add_u32 s4, s0, s3", &[0x80040300]),
+        [(0xdeadbeef_7fff0f20, true), (0xdeadbeef_7fff0f20, true)],
+    ),
+    (
+        ("s_sub_u32 s4, s0, s3", &[0x80840300]),
+        [(0xdeadbeef_80010f20, true), (0xdeadbeef_80010f20, true)],
+    ),
+    (
+        ("s_addc_u32 s4, s0, s3", &[0x82040300]),
+        [(0xdeadbeef_7fff0f20, true), (0xdeadbeef_7fff0f21, true)],
+    ),
+    (
+        ("s_subb_u32 s4, s1, s0", &[0x82840001]),
+        [(0xdeadbeef_7ffff114, true), (0xdeadbeef_7ffff113, true)],
+    ),
+    (
+        ("s_add_i32 s4, s0, s3", &[0x81040300]),
+        [(0xdeadbeef_7fff0f20, true), (0xdeadbeef_7fff0f20, true)],
+    ),
+    (
+        ("s_sub_i32 s4, s1, s0", &[0x81840001]),
+        [(0xdeadbeef_7ffff114, false), (0xdeadbeef_7ffff114, false)],
+    ),
+    (
+        ("s_mul_i32 s4, s0, s3", &[0x93040300]),
+        [(0xdeadbeef_f0e00000, false), (0xdeadbeef_f0e00000, true)],
+    ),
+    (
+        ("s_and_b32 s4, s0, s3", &[0x87040300]),
+        [(0xdeadbeef_80000000, true), (0xdeadbeef_80000000, true)],
+    ),
+    (
+        ("s_and_b64 s[4:5], s[0:1], s[2:3]", &[0x87840200]),
+        [(0x00000000_00000020, true), (0x00000000_00000020, true)],
+    ),
+    (
+        ("s_or_b32 s4, s0, s3", &[0x88040300]),
+        [(0xdeadbeef_ffff0f20, true), (0xdeadbeef_ffff0f20, true)],
+    ),
+    (
+        ("s_or_b64 s[4:5], s[0:1], s[2:3]", &[0x88840200]),
+        [(0xffff0034_80000f67, true), (0xffff0034_80000f67, true)],
+    ),
+    (
+        ("s_xor_b32 s4, s0, s3", &[0x89040300]),
+        [(0xdeadbeef_7fff0f20, true), (0xdeadbeef_7fff0f20, true)],
+    ),
+    (
+        ("s_xor_b64 s[4:5], s[0:1], s[2:3]", &[0x89840200]),
+        [(0xffff0034_80000f47, true), (0xffff0034_80000f47, true)],
+    ),
+    (
+        ("s_andn2_b32 s4, s0, s3", &[0x8a040300]),
+        [(0xdeadbeef_00000f20, true), (0xdeadbeef_00000f20, true)],
+    ),
+    (
+        ("s_andn2_b64 s[4:5], s[0:1], s[2:3]", &[0x8a840200]),
+        [(0x00000034_80000f00, true), (0x00000034_80000f00, true)],
+    ),
+    (
+        ("s_orn2_b32 s4, s0, s3", &[0x8b040300]),
+        [(0xdeadbeef_8000ffff, true), (0xdeadbeef_8000ffff, true)],
+    ),
+    (
+        ("s_orn2_b64 s[4:5], s[0:1], s[2:3]", &[0x8b840200]),
+        [(0x0000ffff_ffffffb8, true), (0x0000ffff_ffffffb8, true)],
+    ),
+    (
+        ("s_nand_b32 s4, s0, s3", &[0x8c040300]),
+        [(0xdeadbeef_7fffffff, true), (0xdeadbeef_7fffffff, true)],
+    ),
+    (
+        ("s_nand_b64 s[4:5], s[0:1], s[2:3]", &[0x8c840200]),
+        [(0xffffffff_ffffffdf, true), (0xffffffff_ffffffdf, true)],
+    ),
+    (
+        ("s_nor_b32 s4, s0, s3", &[0x8d040300]),
+        [(0xdeadbeef_0000f0df, true), (0xdeadbeef_0000f0df, true)],
+    ),
+    (
+        ("s_nor_b64 s[4:5], s[0:1], s[2:3]", &[0x8d840200]),
+        [(0x0000ffcb_7ffff098, true), (0x0000ffcb_7ffff098, true)],
+    ),
+    (
+        ("s_xnor_b32 s4, s0, s3", &[0x8e040300]),
+        [(0xdeadbeef_8000f0df, true), (0xdeadbeef_8000f0df, true)],
+    ),
+    (
+        ("s_xnor_b64 s[4:5], s[0:1], s[2:3]", &[0x8e840200]),
+        [(0x0000ffcb_7ffff0b8, true), (0x0000ffcb_7ffff0b8, true)],
+    ),
+    (
+        ("s_lshl_b32 s4, s0, s1", &[0x8f040100]),
+        [(0xdeadbeef_f2000000, true), (0xdeadbeef_f2000000, true)],
+    ),
+    (
+        ("s_lshl_b64 s[4:5], s[0:1], s2", &[0x8f840200]),
+        [(0x00079000_00000000, true), (0x00079000_00000000, true)],
+    ),
+    (
+        ("s_lshr_b32 s4, s0, s1", &[0x90040100]),
+        [(0xdeadbeef_00000800, true), (0xdeadbeef_00000800, true)],
+    ),
+    (
+        ("s_lshr_b64 s[4:5], s[0:1], s2", &[0x90840200]),
+        [(0x00000000_00000000, false), (0x00000000_00000000, false)],
+    ),
+    (
+        ("s_ashr_i32 s4, s0, s1", &[0x91040100]),
+        [(0xdeadbeef_fffff800, true), (0xdeadbeef_fffff800, true)],
+    ),
+    (
+        ("s_ashr_i64 s[4:5], s[2:3], s2", &[0x91840202]),
+        [(0xffffffff_fffffe00, true), (0xffffffff_fffffe00, true)],
+    ),
+    (
+        ("s_cselect_b32 s4, s0, s3", &[0x85040300]),
+        [(0xdeadbeef_ffff0000, false), (0xdeadbeef_80000f20, true)],
+    ),
+    (
+        ("s_cselect_b64 s[4:5], s[0:1], s[2:3]", &[0x85840200]),
+        [(0xffff0000_00000067, false), (0x00000034_80000f20, true)],
+    ),
+    (
+        ("s_cmp_eq_i32 s0, s1", &[0xbf000100]),
+        [(0xdeadbeef_deadbeef, false), (0xdeadbeef_deadbeef, false)],
+    ),
+    (
+        ("s_cmp_lg_i32 s0, s1", &[0xbf010100]),
+        [(0xdeadbeef_deadbeef, true), (0xdeadbeef_deadbeef, true)],
+    ),
+    (
+        ("s_cmp_gt_i32 s0, s1", &[0xbf020100]),
+        [(0xdeadbeef_deadbeef, false), (0xdeadbeef_deadbeef, false)],
+    ),
+    (
+        ("s_cmp_ge_i32 s0, s1", &[0xbf030100]),
+        [(0xdeadbeef_deadbeef, false), (0xdeadbeef_deadbeef, false)],
+    ),
+    (
+        ("s_cmp_lt_i32 s0, s1", &[0xbf040100]),
+        [(0xdeadbeef_deadbeef, true), (0xdeadbeef_deadbeef, true)],
+    ),
+    (
+        ("s_cmp_le_i32 s0, s1", &[0xbf050100]),
+        [(0xdeadbeef_deadbeef, true), (0xdeadbeef_deadbeef, true)],
+    ),
+    (
+        ("s_cmp_eq_u32 s0, s1", &[0xbf060100]),
+        [(0xdeadbeef_deadbeef, false), (0xdeadbeef_deadbeef, false)],
+    ),
+    (
+        ("s_cmp_lg_u32 s0, s1", &[0xbf070100]),
+        [(0xdeadbeef_deadbeef, true), (0xdeadbeef_deadbeef, true)],
+    ),
+    (
+        ("s_cmp_gt_u32 s0, s1", &[0xbf080100]),
+        [(0xdeadbeef_deadbeef, true), (0xdeadbeef_deadbeef, true)],
+    ),
+    (
+        ("s_cmp_ge_u32 s0, s1", &[0xbf090100]),
+        [(0xdeadbeef_deadbeef, true), (0xdeadbeef_deadbeef, true)],
+    ),
+    (
+        ("s_cmp_lt_u32 s0, s1", &[0xbf0a0100]),
+        [(0xdeadbeef_deadbeef, false), (0xdeadbeef_deadbeef, false)],
+    ),
+    (
+        ("s_cmp_le_u32 s0, s1", &[0xbf0b0100]),
+        [(0xdeadbeef_deadbeef, false), (0xdeadbeef_deadbeef, false)],
+    ),
+    (
+        ("s_cmp_eq_u64 s[0:1], s[2:3]", &[0xbf120200]),
+        [(0xdeadbeef_deadbeef, false), (0xdeadbeef_deadbeef, false)],
+    ),
+    (
+        ("s_cmp_lg_u64 s[0:1], s[2:3]", &[0xbf130200]),
+        [(0xdeadbeef_deadbeef, true), (0xdeadbeef_deadbeef, true)],
+    ),
+    (
+        ("s_bitcmp0_b32 s3, s1", &[0xbf0c0103]),
+        [(0xdeadbeef_deadbeef, false), (0xdeadbeef_deadbeef, false)],
+    ),
+    (
+        ("s_bitcmp1_b32 s3, s1", &[0xbf0d0103]),
+        [(0xdeadbeef_deadbeef, true), (0xdeadbeef_deadbeef, true)],
+    ),
+    (
+        ("s_bitcmp0_b64 s[2:3], s1", &[0xbf0e0102]),
+        [(0xdeadbeef_deadbeef, false), (0xdeadbeef_deadbeef, false)],
+    ),
+    (
+        ("s_bitcmp1_b64 s[2:3], s1", &[0xbf0f0102]),
+        [(0xdeadbeef_deadbeef, true), (0xdeadbeef_deadbeef, true)],
+    ),
+    (
+        ("s_cmov_b64 s[4:5], s[2:3]", &[0xbe840602]),
+        [(0xdeadbeef_deadbeef, false), (0xffff0000_00000067, true)],
+    ),
+    (
+        ("s_bitset0_b32 s4, s2", &[0xbe841b02]),
+        [(0xdeadbeef_deadbe6f, false), (0xdeadbeef_deadbe6f, true)],
+    ),
+    (
+        ("s_bitset1_b32 s4, s1", &[0xbe841d01]),
+        [(0xdeadbeef_debdbeef, false), (0xdeadbeef_debdbeef, true)],
+    ),
+    (
+        ("s_bitset0_b64 s[4:5], s2", &[0xbe841c02]),
+        [(0xdeadbe6f_deadbeef, false), (0xdeadbe6f_deadbeef, true)],
+    ),
+    (
+        ("s_movk_i32 s4, 0x7fff", &[0xb0047fff]),
+        [(0xdeadbeef_00007fff, false), (0xdeadbeef_00007fff, true)],
+    ),
+    (
+        ("s_add_u32 s4, 0x7fffffff, 1", &[0x800481ff, 0x7fffffff]),
+        [(0xdeadbeef_80000000, false), (0xdeadbeef_80000000, false)],
+    ),
+    (
+        ("s_add_i32 s4, s3, -1", &[0x8104c103]),
+        [(0xdeadbeef_fffeffff, false), (0xdeadbeef_fffeffff, false)],
+    ),
+    (
+        ("s_not_b32 s4, -1", &[0xbe8407c1]),
+        [(0xdeadbeef_00000000, false), (0xdeadbeef_00000000, false)],
+    ),
+    (
+        ("s_ff0_i32_b32 s4, -1", &[0xbe8411c1]),
+        [(0xdeadbeef_ffffffff, false), (0xdeadbeef_ffffffff, true)],
+    ),
+    (
+        ("s_flbit_i32_b32 s4, 0", &[0xbe841580]),
+        [(0xdeadbeef_ffffffff, false), (0xdeadbeef_ffffffff, true)],
+    ),
+    (
+        ("s_cmov_b32 s4, s1", &[0xbe840501]),
+        [(0xdeadbeef_deadbeef, false), (0xdeadbeef_00000034, true)],
+    ),
+    (
+        ("s_bitset1_b64 s[4:5], s1", &[0xbe841e01]),
+        [(0xdebdbeef_deadbeef, false), (0xdebdbeef_deadbeef, true)],
+    ),
+];
+
+#[test]
+fn every_scalar_opcode_gives_the_isa_result_and_scc() {
+    for (line, results) in SCALAR_CASES {
+        for (scc, want) in [false, true].into_iter().zip(results) {
+            let mut wave = Wave64::new();
+            wave.sgprs[..SCALAR_INPUTS.len()].copy_from_slice(&SCALAR_INPUTS);
+            set_pair(&mut wave, 4, UNTOUCHED_PAIR);
+            wave.scc = scc;
+            run(&mut wave, &[*line, ENDPGM]).unwrap_or_else(|e| panic!("{}: {e}", line.0));
+            assert_eq!(
+                (pair(&wave, 4), wave.scc),
+                *want,
+                "{} with SCC {scc}",
+                line.0
+            );
+            assert_eq!(
+                wave.sgprs[..SCALAR_INPUTS.len()],
+                SCALAR_INPUTS,
+                "{}",
+                line.0
+            );
+        }
+    }
+}
+
+/// Every opcode of the interpreter's tables has a row in a case table, so
+/// a new opcode cannot go untested.
+#[test]
+fn every_table_opcode_has_a_case() {
+    let names = |cases: &mut dyn Iterator<Item = Line>| -> Vec<String> {
+        cases
+            .map(|(text, _)| base_name(text.split_whitespace().next().unwrap()).to_string())
+            .collect()
+    };
+    let lanewise = names(&mut LANEWISE_CASES.iter().map(|case| case.0));
+    let scalar = names(&mut SCALAR_CASES.iter().map(|case| case.0));
+    let mbcnt = |name: &&str| name.starts_with("v_mbcnt");
+    for name in LANEWISE.iter().map(|(n, _)| *n).filter(|n| !mbcnt(n)) {
+        assert!(lanewise.iter().any(|n| n == name), "{name}");
+    }
+    for (condition, _) in COMPARES {
+        let name = format!("v_cmp_{condition}");
+        assert!(lanewise.contains(&name), "{name}");
+    }
+    for (name, _) in PURE {
+        assert!(scalar.iter().any(|n| n == name), "{name}");
+    }
+}
+
 #[test]
 fn exec_operations_save_the_old_or_new_exec_and_set_scc() {
     let source = 0x00ff_00ff_0f0f_0f0fu64;
     let exec = 0x0000_ffff_ffff_0000u64;
-    let cases: [(Line, u64, u64); 4] = [
+    let cases: [(Line, u64, u64); 12] = [
         (
             ("s_and_saveexec_b64 s[2:3], s[0:1]", &[0xbe822400]),
             source & exec,
             exec,
         ),
         (
+            ("s_or_saveexec_b64 s[2:3], s[0:1]", &[0xbe822500]),
+            source | exec,
+            exec,
+        ),
+        (
+            ("s_xor_saveexec_b64 s[2:3], s[0:1]", &[0xbe822600]),
+            source ^ exec,
+            exec,
+        ),
+        (
             ("s_andn2_saveexec_b64 s[2:3], s[0:1]", &[0xbe822700]),
             source & !exec,
+            exec,
+        ),
+        (
+            ("s_orn2_saveexec_b64 s[2:3], s[0:1]", &[0xbe822800]),
+            source | !exec,
+            exec,
+        ),
+        (
+            ("s_nand_saveexec_b64 s[2:3], s[0:1]", &[0xbe822900]),
+            !(source & exec),
+            exec,
+        ),
+        (
+            ("s_nor_saveexec_b64 s[2:3], s[0:1]", &[0xbe822a00]),
+            !(source | exec),
+            exec,
+        ),
+        (
+            ("s_xnor_saveexec_b64 s[2:3], s[0:1]", &[0xbe822b00]),
+            !(source ^ exec),
+            exec,
+        ),
+        (
+            ("s_andn1_saveexec_b64 s[2:3], s[0:1]", &[0xbe823700]),
+            !source & exec,
             exec,
         ),
         (
@@ -729,6 +1516,11 @@ fn exec_operations_save_the_old_or_new_exec_and_set_scc() {
             ("s_andn1_wrexec_b64 s[2:3], s[0:1]", &[0xbe823900]),
             !source & exec,
             !source & exec,
+        ),
+        (
+            ("s_andn2_wrexec_b64 s[2:3], s[0:1]", &[0xbe823a00]),
+            source & !exec,
+            source & !exec,
         ),
     ];
     for (line, new_exec, saved) in cases {
@@ -848,9 +1640,25 @@ fn constants_read_at_their_operand_width() {
 // --- Refusals --------------------------------------------------------------
 
 #[test]
-fn what_is_not_run_exactly_is_refused_by_name() {
-    let cases: [(Line, Refusal); 5] = [
+fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
+    let misaligned = Refusal::Unestablished("a misaligned SGPR tuple");
+    let dpp16_source_mods = Refusal::Modifier("DPP16 source neg or abs");
+    let cases: [(Line, Refusal); 25] = [
         (("v_add_f32_e32 v0, v1, v2", &[0x06000501]), Refusal::Opcode),
+        (
+            ("s_load_dword s0, s[0:1], null", &[0xf4000000, 0xfa000000]),
+            Refusal::Opcode,
+        ),
+        (("s_brev_b32 s0, s1", &[0xbe800b01]), Refusal::Opcode),
+        (("s_barrier", &[0xbf8a0000]), Refusal::Opcode),
+        (
+            ("ds_read_b32 v1, v0", &[0xd8d80000, 0x01000000]),
+            Refusal::Opcode,
+        ),
+        (
+            ("s_mov_b32 s0, src_shared_base", &[0xbe8003eb]),
+            Refusal::Operand,
+        ),
         (
             (
                 "v_add_nc_u32_e64 v0, v1, v2 clamp",
@@ -866,17 +1674,90 @@ fn what_is_not_run_exactly_is_refused_by_name() {
             Refusal::Modifier("sdwa"),
         ),
         (("s_mov_b32 s0, ttmp0", &[0xbe80036c]), Refusal::Operand),
-        // Bit 20 (src0 neg) is set; the decoder does not show it here.
+        (
+            ("s_and_saveexec_b64 exec, s[0:1]", &[0xbefe2400]),
+            Refusal::Unestablished("a saveexec whose destination is EXEC"),
+        ),
+        // The encodings name s5, s3 and s5: llvm-mc prints the aligned pairs.
+        (("s_mov_b64 s[4:5], s[2:3]", &[0xbe850402]), misaligned),
+        (("s_mov_b64 s[4:5], s[2:3]", &[0xbe840403]), misaligned),
+        (
+            ("v_cmp_eq_u32_e64 s[4:5], v0, v1", &[0xd4c20005, 0x00020300]),
+            misaligned,
+        ),
+        // A lane read's source is a VGPR. llvm-mc's assembler refuses the
+        // first three texts (it takes src_lds_direct) but disassembles the
+        // words to them.
+        (
+            ("v_readlane_b32 s0, src_scc, s1", &[0xd7600000, 0x000002fd]),
+            Refusal::Operand,
+        ),
+        (
+            ("v_readfirstlane_b32 s0, src_scc", &[0x7e0004fd]),
+            Refusal::Operand,
+        ),
+        (
+            ("v_readfirstlane_b32 s0, null", &[0x7e00047d]),
+            Refusal::Operand,
+        ),
+        (
+            ("v_readfirstlane_b32 s0, src_lds_direct", &[0x7e0004fe]),
+            Refusal::Operand,
+        ),
+        // The destination field names s4, not exec_lo; llvm-mc ignores it.
+        (
+            ("v_cmpx_ge_u32_e64 v0, v2", &[0xd4d60004, 0x00020500]),
+            Refusal::Unestablished("a v_cmpx_e64 destination field other than exec_lo"),
+        ),
+        (
+            (
+                "ds_swizzle_b32 v1, v0 offset:swizzle(SWAP,16) gds",
+                &[0xd8d6401f, 0x01000000],
+            ),
+            Refusal::Modifier("gds"),
+        ),
+        // op_sel bit 2, which llvm-mc does not print for v_permlane16_b32.
+        (
+            ("v_permlane16_b32 v1, v0, s0, s1", &[0xd7772001, 0x00040100]),
+            Refusal::Modifier("op_sel"),
+        ),
+        // llvm-mc refuses the words below for bits the opcode has no
+        // modifier for; the decoder takes them (its cross-check calls them
+        // stray bits) and reports them, but cannot print them.
+        (
+            ("v_add_nc_u32_e64 v0, v1, v2", &[0xd5250000, 0x08020501]),
+            Refusal::Modifier("omod"),
+        ),
+        (
+            ("v_add_nc_u32_e64 v0, v1, v2", &[0xd5250100, 0x00020501]),
+            Refusal::Modifier("abs"),
+        ),
+        (
+            ("v_add_nc_u32_e64 v0, v1, v2", &[0xd5250000, 0x20020501]),
+            Refusal::Modifier("neg"),
+        ),
+        // DPP16 src0 neg (bit 20), then src1 neg (bit 22).
         (
             (
                 "v_mov_b32_dpp v1, v0 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1",
                 &[0x7e0202fa, 0xff191100],
             ),
-            Refusal::Modifier("DPP16 source neg or abs"),
+            dpp16_source_mods,
+        ),
+        (
+            (
+                "v_add_nc_u32_dpp v1, v0, v2 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf",
+                &[0x4a0204fa, 0xff40b100],
+            ),
+            dpp16_source_mods,
         ),
     ];
     for (line, want) in cases {
         let mut wave = source_wave();
+        for (s, value) in (0u32..).zip(wave.sgprs.iter_mut()) {
+            *value = SOURCE + s;
+        }
+        let before = snapshot(&wave);
         let result = run(&mut wave, &[NOP, line, ENDPGM]);
         assert_eq!(
             result,
@@ -888,7 +1769,39 @@ fn what_is_not_run_exactly_is_refused_by_name() {
             "{}",
             line.0
         );
+        assert!(snapshot(&wave) == before, "{} wrote something", line.0);
     }
+}
+
+const LOAD_DWORDX4: Line = (
+    "s_load_dwordx4 s[0:3], s[0:1], null",
+    &[0xf4080000, 0xfa000000],
+);
+
+/// Refusals for what the decoder can give but no opcode the interpreter
+/// runs has, checked on decoded instructions changed by hand.
+#[test]
+fn source_modifiers_interpolation_halves_and_wide_tuples_are_refused() {
+    let mut inst = decoded(ADD_V2_10);
+    inst.operands[1].input.neg = true;
+    assert_eq!(
+        plain(&inst, 0),
+        Err(Refusal::Modifier("source abs, neg or sext"))
+    );
+
+    let mut inst = decoded(ADD_CO_OVER_ITS_SOURCE);
+    if let Modifiers::Vop3 { high, .. } = &mut inst.modifiers {
+        *high = true;
+    }
+    assert_eq!(plain(&inst, 0), Err(Refusal::Modifier("high")));
+
+    let inst = decoded(LOAD_DWORDX4);
+    let mut wave = Wave64::new();
+    assert_eq!(wave.read(&inst, &inst.operands[0]), Err(Refusal::Operand));
+    assert_eq!(
+        wave.write(&inst, &inst.operands[0], 0),
+        Err(Refusal::Operand)
+    );
 }
 
 const DPP_CARRY_SHR: Line = (
@@ -938,5 +1851,15 @@ fn errors_name_the_instruction() {
     assert_eq!(
         error.to_string(),
         "dword 1: v_add_f32_e32 v0, v1, v2: opcode not run by the reference interpreter"
+    );
+    let error = run(&mut wave, &[BRANCH_SELF]).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "dword 0: still running after 1000 instructions"
+    );
+    let error = run(&mut wave, &[("s_branch 5", &[0xbf820005]), ENDPGM]).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "dword 0: branch to dword 6, outside the program"
     );
 }
