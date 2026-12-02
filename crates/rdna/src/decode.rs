@@ -390,12 +390,6 @@ const BARE_SDWA_BITS: u32 = sdwa_bits::DST_SEL.mask()
     | sdwa_bits::DST_UNUSED.mask()
     | sdwa_bits::SRC0_SPARE.mask()
     | sdwa_bits::SRC1_SPARE.mask();
-/// DPP16 source modifier bits, which an opcode without operands cannot have.
-const DPP16_SOURCE_MOD_BITS: u32 = dpp16::SRC0_NEG.mask()
-    | dpp16::SRC0_ABS.mask()
-    | dpp16::SRC1_NEG.mask()
-    | dpp16::SRC1_ABS.mask();
-
 /// Whether an opcode without operands takes extension dword `e`: llvm-mc
 /// wants no source register and no bits for fields it lacks.
 fn bare_extension_fits(ext: Extension, e: u32) -> bool {
@@ -403,7 +397,8 @@ fn bare_extension_fits(ext: Extension, e: u32) -> bool {
         && match ext {
             Extension::None | Extension::Dpp8 { .. } => true,
             Extension::Sdwa => e & !BARE_SDWA_BITS == 0,
-            Extension::Dpp16 => e & DPP16_SOURCE_MOD_BITS == 0,
+            // An opcode without operands cannot have DPP16 source modifiers.
+            Extension::Dpp16 => e & dpp16::SOURCE_MODS == 0,
         }
 }
 
@@ -455,7 +450,7 @@ fn vop12c(c: &mut Cursor, encoding: Encoding, opcode: u16) -> Result<Instruction
         Extension::Dpp16 => {
             dpp_input_mods(info, ext_word, &mut operands);
             let ctrl = field(ext_word, dpp16::CTRL);
-            if special::dpp_ctrl(ctrl).is_none() {
+            if special::DppCtrl::from_bits(ctrl).is_none() {
                 return Err(c.bad_modifier("dpp_ctrl", u32::from(ctrl)));
             }
             Modifiers::Dpp16(Dpp16 {

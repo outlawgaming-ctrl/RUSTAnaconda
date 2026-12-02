@@ -298,6 +298,9 @@ pub mod dpp16 {
     pub const SRC1_NEG: Bits = Bits::bit(22);
     /// Absolute value of src1.
     pub const SRC1_ABS: Bits = Bits::bit(23);
+    /// Every source modifier bit: neg and abs of src0 and src1.
+    pub const SOURCE_MODS: u32 =
+        SRC0_NEG.mask() | SRC0_ABS.mask() | SRC1_NEG.mask() | SRC1_ABS.mask();
     /// Banks written.
     pub const BANK_MASK: Bits = Bits::at(24, 4);
     /// Rows written.

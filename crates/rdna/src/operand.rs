@@ -288,15 +288,28 @@ impl InlineFloat {
         }
     }
 
-    /// The IEEE single-precision bits of the constant.
-    fn single_bits(self) -> u32 {
+    /// The IEEE single-precision bits of the constant: what a 32-bit
+    /// operand reads.
+    pub fn single_bits(self) -> u32 {
         (self.value() as f32).to_bits()
+    }
+
+    /// The IEEE double-precision bits of the constant: what a 64-bit
+    /// operand reads.
+    pub fn double_bits(self) -> u64 {
+        /// The hardware's 1/(2*pi) is one below the correctly rounded
+        /// double that `value()` computes.
+        const INV_TWO_PI_BITS: u64 = 0x3fc4_5f30_6dc9_c882;
+        match self {
+            InlineFloat::InvTwoPi => INV_TWO_PI_BITS,
+            other => other.value().to_bits(),
+        }
     }
 
     /// The high dword of the IEEE double-precision constant.
     fn double_high_bits(self) -> u32 {
         const HIGH_DWORD_SHIFT: u32 = 32;
-        (self.value().to_bits() >> HIGH_DWORD_SHIFT) as u32
+        (self.double_bits() >> HIGH_DWORD_SHIFT) as u32
     }
 }
 
@@ -757,6 +770,15 @@ mod tests {
         for code in [209, 220, 232] {
             assert_eq!(Value::from_code(code, 1, 0), Err(BadCode(code)));
         }
+    }
+
+    #[test]
+    fn inline_floats_have_the_hardware_bits() {
+        assert_eq!(InlineFloat::One.single_bits(), 0x3f80_0000);
+        assert_eq!(InlineFloat::NegHalf.double_bits(), 0xbfe0_0000_0000_0000);
+        assert_eq!(InlineFloat::InvTwoPi.single_bits(), 0x3e22_f983);
+        // llvm-mc encodes only this double as the inline constant.
+        assert_eq!(InlineFloat::InvTwoPi.double_bits(), 0x3fc4_5f30_6dc9_c882);
     }
 
     #[test]

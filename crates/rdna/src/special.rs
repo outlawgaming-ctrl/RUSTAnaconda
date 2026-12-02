@@ -1,5 +1,6 @@
-//! Text of packed immediates: wait counters, messages, hardware registers,
-//! dependency counters, DS swizzles, DPP controls and export targets.
+//! Packed immediates: the text of wait counters, messages, hardware
+//! registers, dependency counters and export targets, and the fields and
+//! text of DS swizzles and DPP controls.
 //!
 //! Field layouts were found by setting one bit at a time and reading
 //! llvm-mc's text; names come from the generated tables.
@@ -143,7 +144,6 @@ pub fn hwreg(imm: u16) -> String {
 // ds_swizzle_b32 offsets.
 const SWIZZLE_QUAD_PERM_BIT: u16 = 1 << 15;
 const SWIZZLE_LANE_BITS: u32 = 2;
-const SWIZZLE_QUAD_LANES: u32 = 4;
 const SWIZZLE_MASK_BITS: u32 = 5;
 const SWIZZLE_OR_SHIFT: u32 = 5;
 const SWIZZLE_XOR_SHIFT: u32 = 10;
@@ -153,21 +153,58 @@ const SWIZZLE_ALL_LANES: u16 = (1 << SWIZZLE_MASK_BITS) - 1;
 /// bit set have no `swizzle(...)` form.
 const SWIZZLE_QUAD_PERM_LAST: u16 = SWIZZLE_QUAD_PERM_BIT | 0xff;
 
+/// The lane pattern of a `ds_swizzle_b32` offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Swizzle {
+    /// Lane `i` of each quad reads the quad's lane `lanes[i]`.
+    QuadPerm([u8; 4]),
+    /// Lane `i` of each group of 32 reads lane `((i & and) | or) ^ xor`.
+    BitMasks {
+        /// Lane-id bits kept.
+        and: u8,
+        /// Lane-id bits set.
+        or: u8,
+        /// Lane-id bits inverted.
+        xor: u8,
+    },
+}
+
+impl Swizzle {
+    /// The pattern of `offset`, or `None` for a value with the quad bit set
+    /// above the low byte, which llvm-mc gives no `swizzle(...)` form.
+    pub fn from_offset(offset: u16) -> Option<Swizzle> {
+        if offset & SWIZZLE_QUAD_PERM_BIT != 0 {
+            return (offset <= SWIZZLE_QUAD_PERM_LAST)
+                .then(|| Swizzle::QuadPerm(quad_lanes(offset)));
+        }
+        let mask = |shift| field(offset, shift, SWIZZLE_MASK_BITS) as u8;
+        Some(Swizzle::BitMasks {
+            and: mask(0),
+            or: mask(SWIZZLE_OR_SHIFT),
+            xor: mask(SWIZZLE_XOR_SHIFT),
+        })
+    }
+}
+
+/// The four 2-bit lane selects of a quad permutation, lane 0 first.
+fn quad_lanes(bits: u16) -> [u8; 4] {
+    std::array::from_fn(|i| field(bits, i as u32 * SWIZZLE_LANE_BITS, SWIZZLE_LANE_BITS) as u8)
+}
+
+fn lane_list(lanes: [u8; 4]) -> String {
+    lanes.map(|l| l.to_string()).join(",")
+}
+
 /// A `ds_swizzle_b32` offset as `swizzle(...)`, or in decimal when it has no
 /// such form.
 pub fn swizzle(offset: u16) -> String {
-    if offset & SWIZZLE_QUAD_PERM_BIT != 0 {
-        if offset > SWIZZLE_QUAD_PERM_LAST {
-            return offset.to_string();
+    let (and, or, xor) = match Swizzle::from_offset(offset) {
+        None => return offset.to_string(),
+        Some(Swizzle::QuadPerm(lanes)) => {
+            return format!("swizzle(QUAD_PERM,{})", lane_list(lanes))
         }
-        let lanes: Vec<String> = (0..SWIZZLE_QUAD_LANES)
-            .map(|i| field(offset, i * SWIZZLE_LANE_BITS, SWIZZLE_LANE_BITS).to_string())
-            .collect();
-        return format!("swizzle(QUAD_PERM,{})", lanes.join(","));
-    }
-    let and = field(offset, 0, SWIZZLE_MASK_BITS);
-    let or = field(offset, SWIZZLE_OR_SHIFT, SWIZZLE_MASK_BITS);
-    let xor = field(offset, SWIZZLE_XOR_SHIFT, SWIZZLE_MASK_BITS);
+        Some(Swizzle::BitMasks { and, or, xor }) => (u16::from(and), u16::from(or), u16::from(xor)),
+    };
     if and == SWIZZLE_ALL_LANES && or == 0 && xor.is_power_of_two() {
         return format!("swizzle(SWAP,{xor})");
     }
@@ -210,26 +247,60 @@ const DPP_ROW_SHARE: u16 = 0x150;
 const DPP_ROW_XMASK: u16 = 0x160;
 const DPP_ROW_GROUP: u16 = 0x10;
 
+/// A DPP16 lane movement (`dpp_ctrl`). Lanes move only within their row
+/// of 16.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DppCtrl {
+    /// `quad_perm`: lane `i` of each quad reads the quad's lane `lanes[i]`.
+    QuadPerm([u8; 4]),
+    /// `row_shl`: each lane reads the lane this many above it in its row.
+    RowShl(u8),
+    /// `row_shr`: each lane reads the lane this many below it in its row.
+    RowShr(u8),
+    /// `row_ror`: as `row_shr`, wrapping around the row.
+    RowRor(u8),
+    /// `row_mirror`: lane `i` of a row reads lane `15 - i`.
+    RowMirror,
+    /// `row_half_mirror`: lane `i` of each half row reads lane `7 - i`.
+    RowHalfMirror,
+    /// `row_share`: every lane of a row reads the row's lane of this number.
+    RowShare(u8),
+    /// `row_xmask`: lane `i` of a row reads lane `i ^ mask`.
+    RowXmask(u8),
+}
+
+impl DppCtrl {
+    /// The control `ctrl` names, or `None` for a value llvm-mc flags as
+    /// invalid.
+    pub fn from_bits(ctrl: u16) -> Option<DppCtrl> {
+        let group = ctrl & !(DPP_ROW_GROUP - 1);
+        let amount = (ctrl & (DPP_ROW_GROUP - 1)) as u8;
+        Some(match ctrl {
+            0..=DPP_QUAD_PERM_LAST => DppCtrl::QuadPerm(quad_lanes(ctrl)),
+            DPP_ROW_MIRROR => DppCtrl::RowMirror,
+            DPP_ROW_HALF_MIRROR => DppCtrl::RowHalfMirror,
+            _ if amount != 0 && group == DPP_ROW_SHL => DppCtrl::RowShl(amount),
+            _ if amount != 0 && group == DPP_ROW_SHR => DppCtrl::RowShr(amount),
+            _ if amount != 0 && group == DPP_ROW_ROR => DppCtrl::RowRor(amount),
+            _ if group == DPP_ROW_SHARE => DppCtrl::RowShare(amount),
+            _ if group == DPP_ROW_XMASK => DppCtrl::RowXmask(amount),
+            _ => return None,
+        })
+    }
+}
+
 /// A DPP16 control as llvm-mc names it, or `None` for a value llvm-mc flags
 /// as invalid.
 pub fn dpp_ctrl(ctrl: u16) -> Option<String> {
-    let group = ctrl & !(DPP_ROW_GROUP - 1);
-    let amount = ctrl & (DPP_ROW_GROUP - 1);
-    Some(match ctrl {
-        0..=DPP_QUAD_PERM_LAST => {
-            let lanes: Vec<String> = (0..SWIZZLE_QUAD_LANES)
-                .map(|i| field(ctrl, i * SWIZZLE_LANE_BITS, SWIZZLE_LANE_BITS).to_string())
-                .collect();
-            format!("quad_perm:[{}]", lanes.join(","))
-        }
-        DPP_ROW_MIRROR => "row_mirror".to_string(),
-        DPP_ROW_HALF_MIRROR => "row_half_mirror".to_string(),
-        _ if amount != 0 && group == DPP_ROW_SHL => format!("row_shl:{amount}"),
-        _ if amount != 0 && group == DPP_ROW_SHR => format!("row_shr:{amount}"),
-        _ if amount != 0 && group == DPP_ROW_ROR => format!("row_ror:{amount}"),
-        _ if group == DPP_ROW_SHARE => format!("row_share:{amount}"),
-        _ if group == DPP_ROW_XMASK => format!("row_xmask:{amount}"),
-        _ => return None,
+    Some(match DppCtrl::from_bits(ctrl)? {
+        DppCtrl::QuadPerm(lanes) => format!("quad_perm:[{}]", lane_list(lanes)),
+        DppCtrl::RowShl(n) => format!("row_shl:{n}"),
+        DppCtrl::RowShr(n) => format!("row_shr:{n}"),
+        DppCtrl::RowRor(n) => format!("row_ror:{n}"),
+        DppCtrl::RowMirror => "row_mirror".to_string(),
+        DppCtrl::RowHalfMirror => "row_half_mirror".to_string(),
+        DppCtrl::RowShare(n) => format!("row_share:{n}"),
+        DppCtrl::RowXmask(n) => format!("row_xmask:{n}"),
     })
 }
 
@@ -298,6 +369,36 @@ mod tests {
         assert_eq!(swizzle(0x0062), "swizzle(BITMASK_PERM,\"00011\")");
         assert_eq!(swizzle(0x0420), "swizzle(BITMASK_PERM,\"00000\")");
         assert_eq!(swizzle(0x8100), "33024");
+    }
+
+    #[test]
+    fn swizzle_offsets_have_their_fields() {
+        assert_eq!(
+            Swizzle::from_offset(0x80b1),
+            Some(Swizzle::QuadPerm([1, 0, 3, 2]))
+        );
+        assert_eq!(
+            Swizzle::from_offset(0x401f),
+            Some(Swizzle::BitMasks {
+                and: 0x1f,
+                or: 0,
+                xor: 0x10
+            })
+        );
+        assert_eq!(Swizzle::from_offset(0x8100), None);
+    }
+
+    #[test]
+    fn dpp_controls_have_their_fields() {
+        assert_eq!(
+            DppCtrl::from_bits(0x1b),
+            Some(DppCtrl::QuadPerm([3, 2, 1, 0]))
+        );
+        assert_eq!(DppCtrl::from_bits(0x111), Some(DppCtrl::RowShr(1)));
+        assert_eq!(DppCtrl::from_bits(0x12f), Some(DppCtrl::RowRor(15)));
+        assert_eq!(DppCtrl::from_bits(0x150), Some(DppCtrl::RowShare(0)));
+        assert_eq!(DppCtrl::from_bits(0x16f), Some(DppCtrl::RowXmask(15)));
+        assert_eq!(DppCtrl::from_bits(0x100), None);
     }
 
     #[test]

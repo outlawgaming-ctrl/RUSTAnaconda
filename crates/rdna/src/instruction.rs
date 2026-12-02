@@ -316,6 +316,19 @@ pub enum Modifiers {
     Export(Export),
 }
 
+impl Modifiers {
+    /// The 16-bit offset of a DS instruction that has one (`offset1` is its
+    /// high byte); `None` for other encodings.
+    pub fn ds_offset(&self) -> Option<u16> {
+        match *self {
+            Modifiers::Ds {
+                offset0, offset1, ..
+            } => Some(u16::from_le_bytes([offset0, offset1])),
+            _ => None,
+        }
+    }
+}
+
 /// One decoded instruction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Instruction {
