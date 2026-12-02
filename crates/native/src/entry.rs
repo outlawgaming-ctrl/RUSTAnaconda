@@ -579,6 +579,10 @@ global_asm!(
         "0xf0" "0x60", "0xf8" "0x68", "0x100" "0x70", "0x108" "0x78"
     ),
     "call r10",
+    // The return address must not start the epilog: the Windows unwinder
+    // treats a pc on `add rsp; ret` as already leaving and calls no
+    // handler for this frame (the reason MSVC puts a nop after such calls).
+    "nop",
     concat!("add rsp, ", host_alloc!()),
     unwind!(free host_alloc!()),
     "ret",
