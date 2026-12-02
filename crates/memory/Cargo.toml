@@ -1,0 +1,8 @@
+[package]
+name = "anaconda-memory"
+description = "The title's GPU memory, headless: the many-to-one map from title addresses to GPU resources and offsets, which translated GPU commands use to find the resource behind any title address. No window, sound or GPU."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true

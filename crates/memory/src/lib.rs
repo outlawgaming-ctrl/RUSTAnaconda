@@ -1,0 +1,262 @@
+//! `anaconda-memory`: the title's GPU memory, as pure logic (§2.1, §5
+//! step 2).
+//!
+//! The title places GPU data itself, at addresses it chooses, and hands
+//! those addresses to the GPU. Each GPU allocation becomes a host GPU
+//! resource; [`AddressMap`] answers, for any title address, which resource
+//! and which offset in it. The console maps one physical page at several
+//! addresses, so the map is many-to-one: several title ranges may name the
+//! same bytes of one resource.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::ops::Range;
+
+/// A host GPU resource, by the number its owner gave it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ResourceId(pub u64);
+
+/// Where a title address lives: a resource and a byte offset in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placement {
+    pub resource: ResourceId,
+    pub offset: u64,
+}
+
+/// Why a range could not be mapped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MapError {
+    /// The range has no bytes.
+    Empty { start: u64 },
+    /// The range runs past the end of the address space, or its offset
+    /// past the end of the resource's.
+    Overflow { start: u64, len: u64 },
+    /// Part of the range is mapped already, by the range that starts at
+    /// `existing.start`.
+    Overlaps { start: u64, existing: Range<u64> },
+}
+
+impl fmt::Display for MapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MapError::Empty { start } => write!(f, "an empty range at {start:#x}"),
+            MapError::Overflow { start, len } => {
+                write!(
+                    f,
+                    "{len:#x} bytes at {start:#x} run past the end of the address space"
+                )
+            }
+            MapError::Overlaps { start, existing } => write!(
+                f,
+                "the range at {start:#x} overlaps {:#x}..{:#x}, mapped already",
+                existing.start, existing.end
+            ),
+        }
+    }
+}
+
+impl std::error::Error for MapError {}
+
+/// One mapped range: where it ends and what its first byte is.
+#[derive(Clone, Copy, Debug)]
+struct Mapped {
+    end: u64,
+    at: Placement,
+}
+
+/// The map from title address ranges to resource placements. Ranges never
+/// overlap; any number of them may name the same resource.
+#[derive(Debug, Default)]
+pub struct AddressMap {
+    /// Each range by its first address.
+    ranges: BTreeMap<u64, Mapped>,
+}
+
+impl AddressMap {
+    /// An empty map.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Maps the `len` bytes at title address `start` to `resource` from
+    /// byte `offset` on.
+    pub fn map(
+        &mut self,
+        start: u64,
+        len: u64,
+        resource: ResourceId,
+        offset: u64,
+    ) -> Result<(), MapError> {
+        if len == 0 {
+            return Err(MapError::Empty { start });
+        }
+        let (Some(end), Some(_)) = (start.checked_add(len), offset.checked_add(len)) else {
+            return Err(MapError::Overflow { start, len });
+        };
+        // The nearest range starting before `end` is the only one that can
+        // overlap, as ranges never overlap each other.
+        if let Some((&s, m)) = self.ranges.range(..end).next_back() {
+            if m.end > start {
+                return Err(MapError::Overlaps {
+                    start,
+                    existing: s..m.end,
+                });
+            }
+        }
+        self.ranges.insert(
+            start,
+            Mapped {
+                end,
+                at: Placement { resource, offset },
+            },
+        );
+        Ok(())
+    }
+
+    /// Unmaps the range that starts at `start`, returning its addresses and
+    /// first placement, or `None` when no range starts there.
+    pub fn unmap(&mut self, start: u64) -> Option<(Range<u64>, Placement)> {
+        self.ranges.remove(&start).map(|m| (start..m.end, m.at))
+    }
+
+    /// Where the title address `address` lives, or `None` when it is in no
+    /// mapped range.
+    pub fn find(&self, address: u64) -> Option<Placement> {
+        let (&start, m) = self.ranges.range(..=address).next_back()?;
+        (address < m.end).then(|| Placement {
+            resource: m.at.resource,
+            offset: m.at.offset + (address - start),
+        })
+    }
+
+    /// Every title range that names `resource`, in address order.
+    pub fn aliases(&self, resource: ResourceId) -> impl Iterator<Item = Range<u64>> + '_ {
+        self.ranges
+            .iter()
+            .filter(move |(_, m)| m.at.resource == resource)
+            .map(|(&s, m)| s..m.end)
+    }
+
+    /// How many ranges are mapped.
+    pub fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    /// Whether no range is mapped.
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: ResourceId = ResourceId(1);
+    const B: ResourceId = ResourceId(2);
+    const PAGE: u64 = 0x1000;
+
+    #[test]
+    fn an_address_finds_its_resource_and_offset() {
+        let mut map = AddressMap::new();
+        map.map(0x10_0000, 4 * PAGE, A, 0x200).unwrap();
+        assert_eq!(
+            map.find(0x10_0000),
+            Some(Placement {
+                resource: A,
+                offset: 0x200
+            })
+        );
+        assert_eq!(
+            map.find(0x10_0123),
+            Some(Placement {
+                resource: A,
+                offset: 0x323
+            })
+        );
+        let last = 0x10_0000 + 4 * PAGE - 1;
+        assert_eq!(map.find(last).unwrap().offset, 0x200 + 4 * PAGE - 1);
+        // The end is exclusive, and nothing below the start is mapped.
+        assert_eq!(map.find(last + 1), None);
+        assert_eq!(map.find(0x10_0000 - 1), None);
+    }
+
+    #[test]
+    fn one_resource_may_be_mapped_at_several_addresses() {
+        let mut map = AddressMap::new();
+        map.map(0x10_0000, PAGE, A, 0).unwrap();
+        map.map(0x80_0000, PAGE, A, 0).unwrap();
+        map.map(0x90_0000, PAGE, B, 0).unwrap();
+        assert_eq!(map.find(0x10_0010), map.find(0x80_0010));
+        let aliases: Vec<_> = map.aliases(A).collect();
+        assert_eq!(aliases, [0x10_0000..0x10_1000, 0x80_0000..0x80_1000]);
+    }
+
+    #[test]
+    fn overlapping_ranges_are_refused() {
+        let mut map = AddressMap::new();
+        map.map(0x10_0000, 2 * PAGE, A, 0).unwrap();
+        let existing = 0x10_0000..0x10_2000;
+        // Into its tail, over its head, inside it, and around it.
+        for (start, len) in [
+            (0x10_1000, 2 * PAGE),
+            (0xf_f000, 2 * PAGE),
+            (0x10_0800, 8),
+            (0xf_0000, 0x20_0000),
+        ] {
+            assert_eq!(
+                map.map(start, len, B, 0),
+                Err(MapError::Overlaps {
+                    start,
+                    existing: existing.clone()
+                }),
+                "{start:#x}+{len:#x}"
+            );
+        }
+        // Touching it on either side is fine.
+        map.map(0x10_2000, PAGE, B, 0).unwrap();
+        map.map(0xf_f000, PAGE, B, 0).unwrap();
+        assert_eq!(map.len(), 3);
+    }
+
+    #[test]
+    fn empty_and_wrapping_ranges_are_refused() {
+        let mut map = AddressMap::new();
+        assert_eq!(map.map(PAGE, 0, A, 0), Err(MapError::Empty { start: PAGE }));
+        assert_eq!(
+            map.map(u64::MAX - 1, 4, A, 0),
+            Err(MapError::Overflow {
+                start: u64::MAX - 1,
+                len: 4
+            })
+        );
+        assert_eq!(
+            map.map(PAGE, 4, A, u64::MAX - 1),
+            Err(MapError::Overflow {
+                start: PAGE,
+                len: 4
+            })
+        );
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn an_unmapped_range_is_gone_and_its_space_free() {
+        let mut map = AddressMap::new();
+        map.map(0x10_0000, PAGE, A, 0x40).unwrap();
+        assert_eq!(map.unmap(0x10_0001), None, "only a range's start unmaps it");
+        assert_eq!(
+            map.unmap(0x10_0000),
+            Some((
+                0x10_0000..0x10_1000,
+                Placement {
+                    resource: A,
+                    offset: 0x40
+                }
+            ))
+        );
+        assert_eq!(map.find(0x10_0000), None);
+        map.map(0x10_0000, PAGE, B, 0).unwrap();
+        assert_eq!(map.find(0x10_0000).unwrap().resource, B);
+    }
+}
