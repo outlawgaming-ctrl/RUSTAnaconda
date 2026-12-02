@@ -97,8 +97,8 @@ pub struct ArenaSize {
 /// already running on another thread, which could then read freed state;
 /// safe while images are not dropped as other threads raise exceptions
 /// (one image per run). `RtlDeleteFunctionTable` likewise does not wait
-/// for an unwind already walking the table. Revisit when title threads
-/// arrive (step 11), before any image is unloaded during a run.
+/// for an unwind already walking the table. Revisit before any image is
+/// unloaded while other threads of the run still execute.
 pub struct Loaded {
     #[cfg(windows)]
     _handler: crate::fault::veh::Registration,

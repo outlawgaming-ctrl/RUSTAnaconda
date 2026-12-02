@@ -28,6 +28,8 @@
 //! nothing else is reached that way. The patch-site handler
 //! ([`crate::fault`]) reads `INNERMOST` too, only to find the enter to
 //! abandon to; its own state comes through its trampoline, as a Site's does.
+//! Enter's language handler ([`crate::seh`]) reads it for the same reason,
+//! and to check the exception reached this thread's innermost enter.
 
 use crate::run_end::{Stop, StopReason};
 use crate::table::Failure;

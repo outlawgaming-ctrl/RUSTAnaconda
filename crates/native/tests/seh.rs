@@ -1,6 +1,6 @@
 //! Title exceptions on Windows (§5 step 1, exceptions), with hand-assembled
 //! TestPe images: the title's exception table is registered while it is
-//! loaded, its own handler two frames up resumes a fault, and an exception
+//! loaded, its own handler on the faulting function resumes the fault, and an exception
 //! no title handler takes stops the run at the enter, naming its code and
 //! address, also when the handler is a stubbed import. Linux has no SEH
 //! dispatcher, so these run on the Windows CI job only; the pure parts are
@@ -82,7 +82,7 @@ fn stopped(run: &Run, code: u32, offset: u32) -> Outcome {
 }
 
 #[test]
-fn a_title_handler_two_frames_up_resumes_the_fault() {
+fn a_title_handler_on_the_faulting_function_resumes_the_fault() {
     let mut code = vec![0xcc; (HANDLER_IN_TEXT as usize) + RESUMING_HANDLER.len()];
     code[..TWO_FRAMES.len()].copy_from_slice(&TWO_FRAMES);
     code[HANDLER_IN_TEXT as usize..].copy_from_slice(&RESUMING_HANDLER);
