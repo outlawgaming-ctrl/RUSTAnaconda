@@ -186,14 +186,12 @@ fn host_exception_child() {
     if std::env::var_os(CHILD_MARK).is_none() {
         return;
     }
-    #[rustfmt::skip]
-    let mut code = vec![
-        // fn0: push rbx; sub rsp, 0x28; call fn1; add rsp, 0x28; pop rbx; ret
-        0x53, 0x48, 0x83, 0xec, 0x28, 0xe8, 0x06, 0x00, 0x00, 0x00,
-        0x48, 0x83, 0xc4, 0x28, 0x5b, 0xc3,
-        // fn1: sub rsp, 0x28; call qword ptr [rip + XMemAlloc slot]
-        0x48, 0x83, 0xec, 0x28, 0xff, 0x15,
-    ];
+    // Function 1 is the entry point: an entry from enter is 16-byte
+    // aligned after its `sub rsp, 0x28`, as the system's raise needs.
+    // Function 0's room is padding.
+    let mut code = vec![0xcc; 0x10];
+    // fn1: sub rsp, 0x28; call qword ptr [rip + XMemAlloc slot]
+    code.extend_from_slice(&[0x48, 0x83, 0xec, 0x28, 0xff, 0x15]);
     let next = text(code.len() as u32 + 4);
     code.extend_from_slice(&TestPe::SLOTS_RVA.wrapping_sub(next).to_le_bytes());
     // add rsp, 0x28; ret
@@ -206,6 +204,7 @@ fn host_exception_child() {
         .with_code(&code)
         .with_pdata()
         .with_handler(text(HANDLER_IN_TEXT))
+        .entry(text(0x10))
         .build();
     let mut table = HostTable::new();
     // SAFETY: host_raise has the win64 signature the program calls.
