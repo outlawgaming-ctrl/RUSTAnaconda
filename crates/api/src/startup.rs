@@ -1,4 +1,4 @@
-//! The title's command line and `atexit`, served by the host (§5 step 1, host
+//! The title's command line, `atexit` and unhandled-exception filter, served by the host (§5 step 1, host
 //! functions). The C runtime's own functions would hand the title the
 //! host's command line (`anaconda-host --title ...`); a console title is
 //! started with none, so it sees only its own name.
@@ -7,6 +7,7 @@ use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
 use anaconda_native::{with_run, HostTable};
 use std::ffi::{c_char, c_int};
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 /// The name the title's `argv[0]` holds.
 // shortcut: a fixed name, not the executable's; pass the real one when a
@@ -41,6 +42,40 @@ extern "win64" fn narrow_winmain_command_line() -> *const c_char {
     c"".as_ptr()
 }
 
+/// The whole command line, as `GetCommandLineA` gives it: the program name
+/// alone, matching `argv`, so no switch the title tests for is on.
+const COMMAND_LINE: &std::ffi::CStr = ARGV0;
+/// The same, in UTF-16 (the name is ASCII), for `GetCommandLineW`.
+static COMMAND_LINE_W: [u16; COMMAND_LINE.to_bytes().len() + 1] = {
+    let mut w = [0u16; COMMAND_LINE.to_bytes().len() + 1];
+    let mut i = 0;
+    while i < COMMAND_LINE.to_bytes().len() {
+        w[i] = COMMAND_LINE.to_bytes()[i] as u16;
+        i += 1;
+    }
+    w
+};
+
+extern "win64" fn get_command_line_a() -> *const c_char {
+    COMMAND_LINE.as_ptr()
+}
+
+extern "win64" fn get_command_line_w() -> *const u16 {
+    COMMAND_LINE_W.as_ptr()
+}
+
+/// The filter the title last set.
+// shortcut: one per process, as on the console; move it into the run
+// context if two titles ever share a process.
+static FILTER: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Keeps the title's unhandled-exception filter and returns the one before
+/// it. Counted, as the host never calls it.
+extern "win64" fn set_unhandled_exception_filter(filter: *mut ()) -> *mut () {
+    with_run(|r| r.hatches.add(Hatch::ExceptionFilterNotRun));
+    FILTER.swap(filter, Ordering::AcqRel)
+}
+
 /// Registers a function to run at exit: accepted, and counted as dropped.
 // shortcut: the function never runs, as the host does not serve `exit`
 // yet; keep the list and run it there when it does.
@@ -50,7 +85,7 @@ extern "win64" fn crt_atexit(_function: *const ()) -> c_int {
 }
 
 /// The functions served here, by their C runtime name.
-const OWN: &[(&str, *const ())] = &[
+const CRT: &[(&str, *const ())] = &[
     ("__p___argc", p_argc as *const ()),
     ("__p___argv", p_argv as *const ()),
     ("_configure_narrow_argv", configure_narrow_argv as *const ()),
@@ -61,15 +96,33 @@ const OWN: &[(&str, *const ())] = &[
     ),
 ];
 
+/// The functions served here, by their Win32 name.
+const WIN32: &[(&str, *const ())] = &[
+    ("GetCommandLineA", get_command_line_a as *const ()),
+    ("GetCommandLineW", get_command_line_w as *const ()),
+    (
+        "SetUnhandledExceptionFilter",
+        set_unhandled_exception_filter as *const (),
+    ),
+];
+
 /// The host function for the import `name` (`dll!function`), if it is one
-/// of these, from the C runtime's API set or DLL.
+/// of these, from the DLL or API set that exports it.
 fn own(name: &str) -> Option<*const ()> {
     let (dll, function) = name.split_once('!')?;
     let dll = dll.to_ascii_lowercase();
-    if !(dll.starts_with("api-ms-win-crt-runtime-") || dll == "ucrtbase.dll") {
+    let list = if dll.starts_with("api-ms-win-crt-runtime-") || dll == "ucrtbase.dll" {
+        CRT
+    } else if dll.starts_with("api-ms-win-core-processenvironment-")
+        || dll.starts_with("api-ms-win-core-errorhandling-")
+        || dll == "kernel32.dll"
+        || dll == "kernelbase.dll"
+    {
+        WIN32
+    } else {
         return None;
-    }
-    OWN.iter().find(|(n, _)| *n == function).map(|&(_, f)| f)
+    };
+    list.iter().find(|(n, _)| *n == function).map(|&(_, f)| f)
 }
 
 /// Serves each import of `dlls` that is one of these, replacing any
@@ -105,7 +158,28 @@ mod tests {
     }
 
     #[test]
-    fn only_the_c_runtime_imports_are_served() {
+    fn the_command_line_is_the_program_name_in_both_widths() {
+        // SAFETY: both name the statics above, NUL-terminated.
+        unsafe {
+            assert_eq!(CStr::from_ptr(get_command_line_a()), ARGV0);
+            let w = get_command_line_w();
+            let len = (0..).take_while(|&i| *w.add(i) != 0).count();
+            let text = String::from_utf16(std::slice::from_raw_parts(w, len)).unwrap();
+            assert_eq!(text.as_bytes(), ARGV0.to_bytes());
+        }
+    }
+
+    #[test]
+    fn the_exception_filter_returns_the_one_before() {
+        let a = 0x1000 as *mut ();
+        let b = 0x2000 as *mut ();
+        let before = set_unhandled_exception_filter(a);
+        assert_eq!(set_unhandled_exception_filter(b), a);
+        assert_eq!(set_unhandled_exception_filter(before), b);
+    }
+
+    #[test]
+    fn only_these_imports_are_served() {
         assert_eq!(
             own("api-ms-win-crt-runtime-l1-1-0.dll!__p___argv"),
             Some(p_argv as *const ())
@@ -113,5 +187,17 @@ mod tests {
         assert!(own("UCRTBASE.dll!_configure_narrow_argv").is_some());
         assert_eq!(own("other.dll!__p___argv"), None);
         assert_eq!(own("api-ms-win-crt-runtime-l1-1-0.dll!exit"), None);
+        assert_eq!(
+            own("api-ms-win-core-processenvironment-l1-1-0.dll!GetCommandLineA"),
+            Some(get_command_line_a as *const ())
+        );
+        assert!(
+            own("api-ms-win-core-errorhandling-l1-1-0.dll!SetUnhandledExceptionFilter").is_some()
+        );
+        assert_eq!(
+            own("api-ms-win-crt-runtime-l1-1-0.dll!GetCommandLineA"),
+            None
+        );
+        assert_eq!(own("kernel32.dll!__p___argv"), None);
     }
 }
