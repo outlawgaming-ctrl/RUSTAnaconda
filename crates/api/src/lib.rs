@@ -38,9 +38,12 @@ use anaconda_native::HostTable;
 mod modules;
 mod registry;
 mod startup;
+mod xmem;
 
 /// The kernel functions forwarded to the host's `kernel32.dll`, from
 /// `kernel32.dll`, `kernelbase.dll` or any `api-ms-win-core-*` API set.
+/// The processor topology is the host's: the title's threads run on this
+/// PC's processors, so its worker counts and affinity masks fit them.
 const KERNEL: &[&str] = &[
     "AcquireSRWLockExclusive",
     "AcquireSRWLockShared",
@@ -61,6 +64,8 @@ const KERNEL: &[&str] = &[
     "GetCurrentThreadId",
     "GetLastError",
     "GetLocalTime",
+    "GetLogicalProcessorInformation",
+    "GetLogicalProcessorInformationEx",
     "GetSystemTime",
     "GetSystemTimeAsFileTime",
     "GetSystemTimePreciseAsFileTime",
@@ -308,6 +313,7 @@ pub fn table<'a>(dlls: impl IntoIterator<Item = &'a ImportDll>) -> HostTable {
     let mut table = HostTable::new();
     startup::serve(&mut table, dlls.iter().copied());
     registry::serve(&mut table, dlls.iter().copied());
+    xmem::serve(&mut table, dlls.iter().copied());
     #[cfg(windows)]
     modules::serve(&mut table, dlls);
     table

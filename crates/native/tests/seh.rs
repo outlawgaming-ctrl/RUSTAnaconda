@@ -229,3 +229,18 @@ fn an_exception_in_a_host_function_ends_the_process() {
         "{stderr}"
     );
 }
+
+/// `int3`, then `mov eax, 5; ret`: an assert that carries on.
+const ASSERT_THEN_FIVE: [u8; 7] = [0xcc, 0xb8, 0x05, 0x00, 0x00, 0x00, 0xc3];
+const BREAKPOINT: u32 = 0x8000_0003;
+
+#[test]
+fn a_title_int3_is_stepped_over_and_counted_under_log_only() {
+    let file = TestPe::new().with_code(&ASSERT_THEN_FIVE).build();
+    let r = load_file(&file, &HostTable::new(), Placement::Moved, Policy::Log);
+    assert_eq!(run(&r), Outcome::Exited(5));
+    assert_eq!(r.hatches.get(Hatch::TitleBreakpointSkipped), 1);
+    let r = load_file(&file, &HostTable::new(), Placement::Moved, Policy::Trap);
+    assert_eq!(run(&r), stopped(&r, BREAKPOINT, 0));
+    assert_eq!(r.hatches.get(Hatch::TitleBreakpointSkipped), 0);
+}
