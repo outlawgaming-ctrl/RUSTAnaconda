@@ -70,7 +70,10 @@ impl HostTable {
     ///
     /// `function` must be an `extern "win64"` function with the console
     /// function's exact signature, alive for as long as any image bound with
-    /// this table runs: title code calls it directly.
+    /// this table runs: title code calls it directly. It must not fault or
+    /// raise: no boundary frame stands between it and the title's
+    /// exception handlers, which could take the exception and unwind
+    /// through its Rust frames.
     ///
     /// # Panics
     ///

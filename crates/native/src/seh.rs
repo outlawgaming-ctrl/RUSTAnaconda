@@ -3,22 +3,28 @@
 //! have crossed.
 //!
 //! The host maps the image itself, so on Windows the system does not know
-//! its exception table. [`os::Registration`] hands the mapped `.pdata` to
+//! its exception table. `os::Registration` hands the mapped `.pdata` to
 //! `RtlAddFunctionTable`, so the dispatcher and unwinder walk title frames
 //! and call the title's language handlers, as they would for an image the
 //! system loaded.
 //!
-//! **No dispatch and no unwind crosses into host frames.** Two language
-//! handlers, named by the unwind info of the assembly in
-//! [`crate::entry`], keep that true:
+//! **No dispatch and no unwind crosses into the host frames under enter
+//! or a stub.** Two language handlers, named by the unwind info of the
+//! assembly in [`crate::entry`], keep that true:
 //! - `anaconda_title_enter`'s handler takes a continuable exception that
-//!   reached it ([`escape`] decides) and redirects the thread to abandon,
+//!   reached it (`escape` decides) and redirects the thread to abandon,
 //!   so the run stops with
 //!   [`crate::run_end::StopReason::TitleException`]. An unwind about
 //!   to cross it, or a non-continuable exception, ends the process.
 //! - `anaconda_stub_entry`'s handler ends the process: an exception in host
 //!   code under a stub must not reach a title `__except`, which would skip
 //!   Rust frames.
+//!
+//! shortcut: a host function from [`crate::HostTable::insert`] is called
+//! straight from title code, with no boundary frame, so its exceptions are
+//! not guarded (its safety contract forbids them). Route host functions
+//! through a thunk naming `anaconda_host_exception` before the first one
+//! that can fault lands.
 //!
 //! Linux has no SEH dispatcher: nothing is registered there, and only the
 //! pure parts below are tested on it.
