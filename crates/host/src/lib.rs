@@ -8,14 +8,14 @@
 //! [`BUILD`] names the source commit the host was built from; it stamps
 //! every [`log::Log`] line and every saved [`Summary`].
 //!
-//! Until the executable loader exists (step 1 of `docs/design.md`),
-//! [`synthetic`] stands in for a title: a frame loop that calls stubs, makes
+//! [`title`] runs a title's executable. [`synthetic`] stands in for a title: a frame loop that calls stubs, makes
 //! copies, uses one escape hatch and draws a frame on the CPU, so the whole
 //! Phase 0 path (switch banner, loud stubs, capture, compare, baseline) runs
 //! end to end without any game data.
 
 pub mod log;
 pub mod synthetic;
+pub mod title;
 
 use anaconda_compare::capture::{CaptureSpec, DIR_SWITCH, FRAMES_SWITCH};
 use anaconda_measure::{Recorder, Summary, OUT_SWITCH};

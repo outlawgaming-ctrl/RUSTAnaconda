@@ -1,6 +1,6 @@
 [package]
 name = "anaconda-api"
-description = "Host functions for the title's imports. The first batch forwards console imports whose host Windows function behaves the same (synchronisation, time, error codes, C runtime string, math, conversion, heap and formatting) to the host's own DLLs; every other import stays a loud stub."
+description = "Host functions for the title's imports: console imports whose host Windows export behaves the same (kernel synchronisation, time and error codes; the C runtime; vcruntime140 memory and string functions; the C++ standard library) are served by the host's own DLLs, data exports as data; every other import stays a loud stub."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,4 +12,4 @@ anaconda-loader = { path = "../loader" }
 anaconda-native = { path = "../native" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_LibraryLoader"] }
+windows-sys = { version = "0.59", features = ["Win32_System_LibraryLoader", "Win32_System_Memory"] }

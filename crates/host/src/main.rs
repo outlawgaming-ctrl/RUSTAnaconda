@@ -2,11 +2,14 @@
 
 use anaconda_host::log::Log;
 use anaconda_host::synthetic::{self, Options};
+use anaconda_host::title;
 use anaconda_host::{log_dir, Run, BUILD};
 use anaconda_measure::memory::{host_rss, rust_heap, Counting};
 use anaconda_measure::{compare, utc_now, Slack, Summary};
+use anaconda_native::Placement;
+use anaconda_stub::Policy;
 use anaconda_switch::{Switches, REGISTRY};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -28,7 +31,13 @@ usage:
       Runs the Phase 0 stand-in title (no game data). Captures frames named by
       ANACONDA_CAPTURE_FRAMES into ANACONDA_CAPTURE_DIR and writes the
       measurement summary to ANACONDA_MEASURE_OUT. With --baseline, exits 1
-      when anything measured got worse than that saved summary.";
+      when anything measured got worse than that saved summary.
+  anaconda-host --title <executable>
+      Loads the title's executable with the host functions served so far
+      (every other import a loud stub, under ANACONDA_STUBS), runs its entry
+      point and logs how the run ended, the stub report and the escape
+      hatches counted. Exits 1 unless the title exited by itself. Title runs
+      need Windows.";
 
 fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
@@ -54,7 +63,8 @@ fn run(args: Vec<String>) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         Some("--synthetic") => synthetic_run(switches, &log, &args[1..]),
-        _ => Err("first argument must be --probe or --synthetic".into()),
+        Some("--title") => title_run(switches, &log, &args[1..]),
+        _ => Err("first argument must be --probe, --synthetic or --title".into()),
     };
     // Why a run stopped is what the kept log is read for.
     if let Err(e) = &result {
@@ -128,6 +138,32 @@ fn synthetic_run(switches: Switches, log: &Arc<Log>, args: &[String]) -> Result<
         }
     );
     Ok(if worse.is_empty() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn title_run(switches: Switches, log: &Arc<Log>, args: &[String]) -> Result<ExitCode, String> {
+    let [path] = args else {
+        return Err("--title needs the executable's path".into());
+    };
+    let stubs_word = switches.choice("ANACONDA_STUBS");
+    let policy = Policy::from_switch(stubs_word)
+        .ok_or_else(|| format!("ANACONDA_STUBS={stubs_word} has no stub policy"))?;
+    let stub_log = Arc::clone(log);
+    let ended = title::run(
+        Path::new(path),
+        policy,
+        Placement::from_switches(&switches),
+        Box::new(move |line| stub_log.line(line)),
+    )?;
+    for text in [&ended.outcome, &ended.stubs, &ended.hatches] {
+        log.line(text);
+    }
+    log.line(&memory_line());
+    println!("{}", ended.outcome);
+    Ok(if ended.outcome.starts_with("the title exited") {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

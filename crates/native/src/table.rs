@@ -53,6 +53,7 @@ impl HostFn {
 #[derive(Clone, Debug, Default)]
 pub struct HostTable {
     functions: HashMap<String, HostFn>,
+    data: HashMap<String, u64>,
     failures: HashMap<String, Failure>,
 }
 
@@ -81,6 +82,23 @@ impl HostTable {
         self.functions.insert(key(name), HostFn(function as u64));
     }
 
+    /// Serves the data import `name` (`dll!symbol`, DLL in any case), such
+    /// as a C++ class's vtable, with the host's object at `address`: its
+    /// slot holds `address` itself, not a trampoline.
+    ///
+    /// # Safety
+    ///
+    /// `address` must be the host's object of the console symbol's exact
+    /// type and layout, alive for as long as any image bound with this
+    /// table runs.
+    ///
+    /// # Panics
+    ///
+    /// When `name` has no `!`: a bug in the table.
+    pub unsafe fn insert_data(&mut self, name: &str, address: *const ()) {
+        self.data.insert(key(name), address as u64);
+    }
+
     /// Declares what the stub of `name` returns under `ANACONDA_STUBS=log`.
     ///
     /// # Panics
@@ -93,6 +111,11 @@ impl HostTable {
     /// The host function serving `name`, if any.
     pub fn function(&self, name: &str) -> Option<HostFn> {
         self.functions.get(&key(name)).copied()
+    }
+
+    /// The host object serving the data import `name`, if any.
+    pub fn data(&self, name: &str) -> Option<u64> {
+        self.data.get(&key(name)).copied()
     }
 
     /// The declared failure of `name`'s stub, if any.
@@ -126,6 +149,17 @@ mod tests {
         assert_eq!(t.function("xmem.dll!XMemAlloc"), want);
         assert_eq!(t.function("XMEM.dll!XMemAlloc"), want);
         assert_eq!(t.function("xmem.dll!xmemalloc"), None);
+    }
+
+    #[test]
+    fn data_imports_are_kept_apart_from_functions() {
+        static OBJECT: u64 = 7;
+        let mut t = HostTable::new();
+        // SAFETY: the test never runs title code.
+        unsafe { t.insert_data("Lib.dll!Object", &OBJECT as *const u64 as *const ()) };
+        assert_eq!(t.data("lib.dll!Object"), Some(&OBJECT as *const u64 as u64));
+        assert_eq!(t.function("lib.dll!Object"), None);
+        assert_eq!(t.data("lib.dll!Other"), None);
     }
 
     #[test]

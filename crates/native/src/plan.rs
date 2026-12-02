@@ -16,6 +16,9 @@ pub const EXCEPTION_CONTINUE_SEARCH: u64 = 1;
 pub enum Target {
     /// A host function the title calls directly.
     Host(HostFn),
+    /// A host object (a data import, such as a vtable) whose address the
+    /// slot holds.
+    Data(u64),
     /// A loud stub trampoline, returning `failure` (else 0) under
     /// `ANACONDA_STUBS=log`.
     Stub {
@@ -78,12 +81,13 @@ impl SlotPlan {
                     ),
                 });
             }
-            let target = match table.function(&slot.name) {
-                Some(f) => Target::Host(f),
-                None if handler_slots.contains(&slot.slot_rva) => Target::Stub {
+            let target = match (table.function(&slot.name), table.data(&slot.name)) {
+                (Some(f), _) => Target::Host(f),
+                (None, Some(address)) => Target::Data(address),
+                _ if handler_slots.contains(&slot.slot_rva) => Target::Stub {
                     failure: Some(Failure::Value(EXCEPTION_CONTINUE_SEARCH)),
                 },
-                None => Target::Stub {
+                _ => Target::Stub {
                     failure: table.failure(&slot.name),
                 },
             };
@@ -165,6 +169,18 @@ mod tests {
         let stub = Target::Stub { failure: None };
         assert_eq!(targets, [stub, host, stub, host]);
         assert_eq!(plan.stub_count(), 2);
+    }
+
+    #[test]
+    fn data_imports_hold_the_host_address() {
+        let file = TestPe::new().with_imports().build();
+        let exe = Executable::parse(&file).unwrap();
+        let mut table = HostTable::new();
+        // SAFETY: the test never runs title code.
+        unsafe { table.insert_data("xmem.dll!XMemFree", 0x1234 as *const ()) };
+        let plan = SlotPlan::new(&exe, &table).unwrap();
+        assert_eq!(plan.slots()[1].target, Target::Data(0x1234));
+        assert_eq!(plan.stub_count(), 3);
     }
 
     #[test]

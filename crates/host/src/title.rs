@@ -1,0 +1,115 @@
+//! Runs a title's executable (§5 step 1): loads it with the host functions
+//! `anaconda-api` serves, every other import a loud stub, applies the patch
+//! plan made for this machine, and runs its entry point on a title thread.
+//! What the run ends with and the stub report are what step 2 onwards are
+//! chosen from.
+
+use anaconda_loader::Executable;
+use anaconda_measure::{Hatch, HatchTally};
+use anaconda_native::{load, Outcome, Patching, Placement};
+use anaconda_scan::isa::HostIsa;
+use anaconda_scan::{plan, scan, Caps};
+use anaconda_stub::{Policy, Sink, StubLog};
+use std::path::Path;
+use std::sync::Arc;
+
+/// What a title run ended with.
+pub struct Ended {
+    /// How the entry point's run ended, in one line.
+    pub outcome: String,
+    /// The stub report, by frequency.
+    pub stubs: String,
+    /// The escape hatches the run counted, one `name count` per line.
+    pub hatches: String,
+}
+
+/// Loads and runs the executable at `path`, its stubs under `policy`
+/// writing their first calls to `sink`, placed as `placement` says.
+pub fn run(path: &Path, policy: Policy, placement: Placement, sink: Sink) -> Result<Ended, String> {
+    let at = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let file = std::fs::read(path).map_err(|e| at(&e))?;
+    let exe = Executable::parse(&file).map_err(|e| at(&e))?;
+    let host = HostIsa::detect();
+    let scanned = scan(&exe, &Caps::default()).map_err(|e| at(&e))?;
+    let plan = plan::build(&exe, &scanned, &host).map_err(|e| at(&e))?;
+    let table = anaconda_api::table(exe.imports.iter().chain(&exe.delay_imports));
+    let stubs = Arc::new(StubLog::with_sink(policy, sink));
+    let hatches = Arc::new(HatchTally::new());
+    let patching = Patching {
+        plan: &plan,
+        host: &host,
+    };
+    let loaded = load(
+        &exe,
+        &table,
+        placement,
+        &patching,
+        Arc::clone(&stubs),
+        Arc::clone(&hatches),
+    )
+    .map_err(|e| at(&e))?;
+    // SAFETY: the title is x86-64 Win64 code; this is what the host is for.
+    let outcome = unsafe { loaded.run() }.map_err(|e| at(&e))?;
+    Ok(Ended {
+        outcome: outcome_text(&outcome),
+        stubs: stubs.report_text(),
+        hatches: hatch_text(&hatches),
+    })
+}
+
+fn outcome_text(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Exited(code) => format!("the title exited with {code:#x}"),
+        Outcome::Trapped(u) => format!("the run trapped: {u}"),
+        Outcome::Stopped(reason) => format!("the run stopped: {reason}"),
+    }
+}
+
+fn hatch_text(hatches: &HatchTally) -> String {
+    Hatch::ALL
+        .into_iter()
+        .filter(|&h| hatches.get(h) != 0)
+        .map(|h| format!("{h:?} {}\n", hatches.get(h)))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anaconda_stub::Unimplemented;
+
+    #[test]
+    fn outcomes_read_as_one_line() {
+        assert_eq!(
+            outcome_text(&Outcome::Exited(3)),
+            "the title exited with 0x3"
+        );
+        let trapped = outcome_text(&Outcome::Trapped(Unimplemented {
+            name: "xmem.dll!XMemAlloc".into(),
+            caller: 0x1400_0100,
+        }));
+        assert!(trapped.contains("xmem.dll!XMemAlloc"), "{trapped}");
+    }
+
+    #[test]
+    fn only_counted_hatches_are_listed() {
+        let t = HatchTally::new();
+        assert_eq!(hatch_text(&t), "");
+        t.add(Hatch::StubReturned);
+        t.add(Hatch::StubReturned);
+        assert_eq!(hatch_text(&t), "StubReturned 2\n");
+    }
+
+    #[test]
+    fn an_unreadable_file_names_its_path() {
+        let e = run(
+            Path::new("/no/such/title.exe"),
+            Policy::Log,
+            Placement::Preferred,
+            Box::new(|_| ()),
+        )
+        .err()
+        .unwrap();
+        assert!(e.starts_with("/no/such/title.exe: "), "{e}");
+    }
+}

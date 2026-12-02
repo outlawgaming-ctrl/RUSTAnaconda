@@ -4,7 +4,7 @@
 use crate::entry::{self, Bridge, Site};
 use crate::fault::Faults;
 use crate::patch::{self, Applied, PatchError, Patching};
-use crate::plan::{SlotPlan, Target};
+use crate::plan::{PlannedSlot, SlotPlan, Target};
 use crate::run_end::{Outcome, RunEnd, Stop, StopReason};
 use crate::seh;
 use crate::space::{Placement, Space};
@@ -279,7 +279,7 @@ pub fn load(
             Target::Stub { failure } => {
                 Some(Site::new(s.name.clone(), failure, Arc::clone(&bridge)))
             }
-            Target::Host(_) => None,
+            Target::Host(_) | Target::Data(_) => None,
         })
         .collect();
 
@@ -368,7 +368,8 @@ pub fn load(
 /// Writes every slot of `plan` into `image`: the address of a new
 /// trampoline in `arena` (at `arena_base`), one per slot in plan order,
 /// that enters the host call with its host function or the stub entry with
-/// its site. `sites` holds one site per stub slot, in plan order.
+/// its site; a data slot holds its host object's address instead. `sites`
+/// holds one site per stub slot, in plan order.
 fn bind(
     image: &mut [u8],
     arena: &mut [u8],
@@ -386,21 +387,31 @@ fn bind(
                 let site = sites.next().expect("one site per stub slot");
                 encode_trampoline(site as *const Site as u64, entry::stub_entry_address())
             }
+            // The slot's trampoline space stays unused.
+            Target::Data(address) => {
+                write_slot(image, slot, address)?;
+                continue;
+            }
         };
         let at = thunk::trampoline_offset(index);
         arena[at..at + TRAMPOLINE_SIZE].copy_from_slice(&trampoline);
-        let target = arena_base + at as u64;
-        let rva = slot.slot_rva as usize;
-        // The loader checked each slot lies inside a section, but the
-        // executable's fields are public: check again rather than panic.
-        let dst = image
-            .get_mut(rva..rva + SLOT_SIZE)
-            .ok_or_else(|| LoadError::Malformed {
-                what: "import slots",
-                detail: format!("{}'s slot {rva:#x} is outside the image", slot.name),
-            })?;
-        dst.copy_from_slice(&target.to_le_bytes());
+        write_slot(image, slot, arena_base + at as u64)?;
     }
+    Ok(())
+}
+
+/// Writes `value` into `slot`'s 8 bytes in `image`.
+fn write_slot(image: &mut [u8], slot: &PlannedSlot, value: u64) -> Result<(), LoadError> {
+    let rva = slot.slot_rva as usize;
+    // The loader checked each slot lies inside a section, but the
+    // executable's fields are public: check again rather than panic.
+    let dst = image
+        .get_mut(rva..rva + SLOT_SIZE)
+        .ok_or_else(|| LoadError::Malformed {
+            what: "import slots",
+            detail: format!("{}'s slot {rva:#x} is outside the image", slot.name),
+        })?;
+    dst.copy_from_slice(&value.to_le_bytes());
     Ok(())
 }
 
