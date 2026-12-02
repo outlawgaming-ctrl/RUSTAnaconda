@@ -129,6 +129,16 @@ graphics API is D3D12's shape; and a heap can be opened over memory the
 title already owns, so the title's GPU memory can be read in place.
 `anaconda-vulkan` keeps only its sync test.
 
+### Decision: memory-value waits are fence waits where they can be
+
+Chosen 2026-12-02. Each address the title's GPU work releases a value to
+(`RELEASE_MEM`) is a D3D12 fence, and the release also signals it. A wait
+on such an address that a fence expresses (the full value at least, or
+above, a reference, with values that only rise) is a queue wait on the
+fence, so the GPU waits with no CPU stall. Every other wait holds its
+queue's submission on the CPU until the memory meets it, woken by fence
+completions, never by spinning. Both are real waits; neither has a timeout.
+
 ## 4. Lessons carried over
 
 - Measure before building: bytes per frame per category, unchanged bytes,
