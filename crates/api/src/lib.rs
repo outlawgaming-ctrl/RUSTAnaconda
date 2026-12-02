@@ -42,6 +42,8 @@ mod xmem;
 
 /// The kernel functions forwarded to the host's `kernel32.dll`, from
 /// `kernel32.dll`, `kernelbase.dll` or any `api-ms-win-core-*` API set.
+/// The processor topology is the host's: the title's threads run on this
+/// PC's processors, so its worker counts and affinity masks fit them.
 const KERNEL: &[&str] = &[
     "AcquireSRWLockExclusive",
     "AcquireSRWLockShared",
@@ -62,6 +64,8 @@ const KERNEL: &[&str] = &[
     "GetCurrentThreadId",
     "GetLastError",
     "GetLocalTime",
+    "GetLogicalProcessorInformation",
+    "GetLogicalProcessorInformationEx",
     "GetSystemTime",
     "GetSystemTimeAsFileTime",
     "GetSystemTimePreciseAsFileTime",
