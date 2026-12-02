@@ -84,8 +84,13 @@ pub const HINT_FREE: u32 = 0x1a0;
 const HINT_LATE: u32 = 0x1c0;
 /// Offset in .rdata of the delay-import descriptors.
 pub const DELAY_DESCRIPTORS: u32 = 0x200;
+/// File offset of `SizeOfStackReserve`, which [`TestPe::build`] sets to
+/// [`TestPe::STACK_RESERVE`].
+pub const STACK_RESERVE_AT: usize = OPT + opt::SIZE_OF_STACK_RESERVE;
 /// Offset in .rdata of the TLS directory.
 pub const TLS_DIRECTORY: u32 = 0x300;
+/// Offset in .rdata of the TLS directory's pointer to its callback list.
+pub const TLS_CALLBACKS_POINTER: u32 = TLS_DIRECTORY + tls_field::CALLBACKS;
 /// Offset in .rdata of the TLS callback list.
 pub const TLS_CALLBACKS: u32 = 0x340;
 /// Offset in .rdata of the exception table: [`TestPe::functions`].
