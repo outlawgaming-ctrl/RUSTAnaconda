@@ -122,6 +122,10 @@ impl fmt::Debug for TitleHeaps {
     }
 }
 
+// shortcut: opening a region makes all of it resident (the title's
+// start-up pools, ~4.6 GiB, became resident on the PC though barely
+// touched); open each on its first GPU use once step 3 translates GPU
+// commands, before step 9 sets a residency budget.
 // shortcut: a region the title frees stays opened (the heap then names
 // freed pages); unmap it from the console's free call once the title is
 // seen to free GPU memory.
