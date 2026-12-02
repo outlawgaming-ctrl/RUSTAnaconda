@@ -1,0 +1,8 @@
+[package]
+name = "anaconda-pm4"
+description = "The console GPU's command packets (PM4), headless: walks a command buffer packet by packet, decodes the register writes, memory-value waits, fence writes and indirect buffers the first translator needs, and makes a malformed or reserved field an error. No window, sound or GPU."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
