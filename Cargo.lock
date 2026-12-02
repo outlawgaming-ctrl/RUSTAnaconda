@@ -39,6 +39,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "anaconda-api"
+version = "0.0.0"
+dependencies = [
+ "anaconda-loader",
+ "anaconda-native",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "anaconda-compare"
 version = "0.0.0"
 dependencies = [

@@ -5,8 +5,7 @@
 //! the DLL in lower case, so the stub log, the census and this table share
 //! one key. Function names keep their case: exports are case-sensitive.
 //!
-//! Tests fill the table by hand; `anaconda-api` fills it once real host
-//! functions exist (step 1, later pull requests).
+//! Tests fill the table by hand; `anaconda-api` fills it for a title.
 
 use std::collections::HashMap;
 
