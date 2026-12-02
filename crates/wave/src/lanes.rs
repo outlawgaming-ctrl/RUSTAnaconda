@@ -8,18 +8,15 @@
 //! Across the halves: `v_readlane_b32`, `v_writelane_b32` and
 //! `v_readfirstlane_b32`, which ignore EXEC and address all 64 lanes.
 
-use crate::access::vgpr;
+use crate::access::{vgpr, DWORD_BITS};
 use crate::vector::{plain, split};
-use crate::{lane_set, Half, Refusal, Wave64, HALF_LANES, LANES};
-use anaconda_rdna::layout::dpp16;
+use crate::{lane_set, Half, Refusal, Wave64, HALF_LANES, HALVES, LANES, QUAD_LANES};
 use anaconda_rdna::{Dpp16, Dpp8, DppCtrl, Instruction, Modifiers, Operand, Swizzle};
 
 /// Lanes in a DPP row, and in each `v_permlane16_b32` group.
 const ROW_LANES: usize = 16;
 /// Lanes in a DPP bank.
 const BANK_LANES: usize = 4;
-/// Lanes in a quad.
-const QUAD_LANES: usize = 4;
 /// Lanes in half a row (`row_half_mirror`).
 const HALF_ROW_LANES: usize = 8;
 /// Lanes in a DPP8 group.
@@ -32,8 +29,6 @@ const PERMLANE_FI: u8 = 1 << 0;
 const PERMLANE_BOUND_CTRL: u8 = 1 << 1;
 /// Bytes per lane in a `ds_permute_b32`/`ds_bpermute_b32` address.
 const PERMUTE_LANE_BYTES: u32 = 4;
-/// The dword of a VOP1/VOP2 instruction that holds its DPP16 fields.
-const DPP16_DWORD: usize = 1;
 
 /// The lane of its half that `lane` reads under DPP16 control `ctrl`, or
 /// `None` when that falls outside its row.
@@ -76,18 +71,6 @@ fn permlane_source(lane: usize, selects: u64, across: bool) -> usize {
     let select = (selects >> (i * PERMLANE_SELECT_BITS)) as usize % ROW_LANES;
     let source_row = if across { row ^ 1 } else { row };
     source_row * ROW_LANES + select
-}
-
-/// Refuses a DPP16 instruction with source modifier bits set: on integer
-/// opcodes the decoder neither prints nor reports them, and what they do
-/// there is not established.
-pub(crate) fn refuse_dpp16_source_mods(inst: &Instruction, words: &[u32]) -> Result<(), Refusal> {
-    match (&inst.modifiers, words.get(DPP16_DWORD)) {
-        (Modifiers::Dpp16(_), Some(word)) if word & dpp16::SOURCE_MODS != 0 => {
-            Err(Refusal::Modifier("DPP16 source neg or abs"))
-        }
-        _ => Ok(()),
-    }
 }
 
 impl Wave64 {
@@ -138,18 +121,17 @@ impl Wave64 {
         Ok(self.vgpr_in(half, vgpr(src0)?, source))
     }
 
-    /// `v_readlane_b32`: one lane's value, whatever EXEC holds. The lane
-    /// select is taken modulo 64.
+    /// `v_readlane_b32`: one lane's VGPR value, whatever EXEC holds. The
+    /// lane select is taken modulo 64.
     pub(crate) fn read_lane(&mut self, inst: &Instruction) -> Result<(), Refusal> {
         plain(inst, 0)?;
         let (dst, [src, select]) = one_destination(inst)?;
         let (half, lane) = Half::of(self.read(inst, select)? as usize % LANES);
-        let value = self.lane_value(inst, src, half, lane)?;
-        self.write(inst, dst, u64::from(value))
+        self.lane_to_scalar(inst, dst, src, half, lane)
     }
 
-    /// `v_readfirstlane_b32`: the value of the lowest active lane, or of
-    /// lane 0 when no lane is active.
+    /// `v_readfirstlane_b32`: the VGPR value of the lowest active lane, or
+    /// of lane 0 when no lane is active.
     pub(crate) fn read_first_lane(&mut self, inst: &Instruction) -> Result<(), Refusal> {
         plain(inst, 0)?;
         let (dst, [src]) = one_destination(inst)?;
@@ -159,7 +141,21 @@ impl Wave64 {
             self.exec.trailing_zeros() as usize
         };
         let (half, lane) = Half::of(first);
-        let value = self.lane_value(inst, src, half, lane)?;
+        self.lane_to_scalar(inst, dst, src, half, lane)
+    }
+
+    /// Writes VGPR `src` of one lane to scalar `dst`. The ISA defines the
+    /// source of a lane read only as a VGPR: any other operand the encoding
+    /// can name (`null`, `src_scc` ...) is refused.
+    fn lane_to_scalar(
+        &mut self,
+        inst: &Instruction,
+        dst: &Operand,
+        src: &Operand,
+        half: Half,
+        lane: usize,
+    ) -> Result<(), Refusal> {
+        let value = self.vgpr_in(half, vgpr(src)?, lane);
         self.write(inst, dst, u64::from(value))
     }
 
@@ -188,7 +184,7 @@ impl Wave64 {
         let (fi, bound_ctrl) = (op_sel & PERMLANE_FI != 0, op_sel & PERMLANE_BOUND_CTRL != 0);
         let (dst, [src, low, high]) = one_destination(inst)?;
         let (dst, src) = (vgpr(dst)?, vgpr(src)?);
-        let selects = self.read(inst, low)? | self.read(inst, high)? << u32::BITS;
+        let selects = self.read(inst, low)? | self.read(inst, high)? << DWORD_BITS;
         self.gather(dst, |wave, half, lane, exec| {
             let source = permlane_source(lane, selects, across);
             Ok(if fi || lane_set(exec, source) {
@@ -257,7 +253,7 @@ impl Wave64 {
     fn forward_permute(&mut self, inst: &Instruction, offset: u16) -> Result<(), Refusal> {
         let (dst, [address, data]) = one_destination(inst)?;
         let (dst, address, data) = (vgpr(dst)?, vgpr(address)?, vgpr(data)?);
-        let mut received = [[0u32; HALF_LANES]; 2];
+        let mut received = [[0u32; HALF_LANES]; HALVES];
         for half in Half::BOTH {
             let exec = half.bits(self.exec);
             for lane in (0..HALF_LANES).filter(|l| lane_set(exec, *l)) {
@@ -279,7 +275,7 @@ impl Wave64 {
         dst: u8,
         value: impl Fn(&Wave64, Half, usize, u32) -> Result<Option<u32>, Refusal>,
     ) -> Result<(), Refusal> {
-        let mut results = [[None; HALF_LANES]; 2];
+        let mut results = [[None; HALF_LANES]; HALVES];
         for half in Half::BOTH {
             let exec = half.bits(self.exec);
             for lane in (0..HALF_LANES).filter(|l| lane_set(exec, *l)) {

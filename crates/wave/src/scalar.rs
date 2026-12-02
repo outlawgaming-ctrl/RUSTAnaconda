@@ -3,25 +3,19 @@
 //! mask.
 
 use crate::access::{DWORD_BITS, LOW_DWORD};
-use crate::{Flow, Refusal, Wave64};
+use crate::{Flow, Refusal, Wave64, LANES, QUAD_LANES};
 use anaconda_rdna::table::Field;
-use anaconda_rdna::{Instruction, Operand, Value};
+use anaconda_rdna::{Instruction, Operand, Special, Value};
 
-/// Shift amounts and bit numbers of 32-bit values read their low 5 bits.
-const BIT_32: u64 = 31;
-/// Shift amounts and bit numbers of 64-bit values read their low 6 bits.
-const BIT_64: u64 = 63;
 /// What `s_ff*` and `s_flbit*` give when no bit is found: -1.
 const NOT_FOUND: u64 = LOW_DWORD;
-/// Lanes in a quad, and bits per quad in a lane mask.
-const QUAD_LANES: u32 = 4;
 /// One quad's bits in a lane mask.
 const QUAD_BITS: u64 = (1 << QUAD_LANES) - 1;
 
 /// A scalar operation: its result and new SCC (`None`: unchanged) from
 /// source 0, source 1 and SCC. Sources are zero-extended to 64 bits; a
 /// 32-bit result keeps to the low dword.
-type Pure = fn(u64, u64, bool) -> (u64, Option<bool>);
+pub(crate) type Pure = fn(u64, u64, bool) -> (u64, Option<bool>);
 
 /// A result that sets SCC when it is not zero.
 fn nonzero(result: u64) -> (u64, Option<bool>) {
@@ -70,22 +64,25 @@ fn leading_zeros(bits: u64, width: u32) -> u64 {
     }
 }
 
+/// The first lane of each quad with an active lane.
+fn active_quads(mask: u64) -> impl Iterator<Item = usize> {
+    (0..LANES)
+        .step_by(QUAD_LANES)
+        .filter(move |first| mask >> first & QUAD_BITS != 0)
+}
+
 /// Every lane of each quad with an active lane (`s_wqm`).
 fn whole_quads(mask: u64) -> u64 {
-    (0..u64::BITS / QUAD_LANES)
-        .filter(|quad| mask >> (quad * QUAD_LANES) & QUAD_BITS != 0)
-        .fold(0, |whole, quad| whole | QUAD_BITS << (quad * QUAD_LANES))
+    active_quads(mask).fold(0, |whole, first| whole | QUAD_BITS << first)
 }
 
 /// One bit per quad with an active lane (`s_quadmask`).
 fn quad_mask(mask: u64) -> u64 {
-    (0..u64::BITS / QUAD_LANES)
-        .filter(|quad| mask >> (quad * QUAD_LANES) & QUAD_BITS != 0)
-        .fold(0, |quads, quad| quads | 1 << quad)
+    active_quads(mask).fold(0, |quads, first| quads | 1 << (first / QUAD_LANES))
 }
 
 /// The scalar operations that are a function of their sources and SCC.
-const PURE: &[(&str, Pure)] = &[
+pub(crate) const PURE: &[(&str, Pure)] = &[
     // SOP1
     ("s_mov_b32", |a, _, _| keep(a)),
     ("s_mov_b64", |a, _, _| keep(a)),
@@ -149,17 +146,21 @@ const PURE: &[(&str, Pure)] = &[
     ("s_nor_b64", |a, b, _| nonzero(!(a | b))),
     ("s_xnor_b32", |a, b, _| nonzero(!(a ^ b) & LOW_DWORD)),
     ("s_xnor_b64", |a, b, _| nonzero(!(a ^ b))),
+    // `wrapping_shl` and `wrapping_shr` read the low 5 (32-bit) or 6
+    // (64-bit) bits of the shift amount, as the hardware does.
     ("s_lshl_b32", |a, b, _| {
-        nonzero(a << (b & BIT_32) & LOW_DWORD)
+        nonzero(u64::from((a as u32).wrapping_shl(b as u32)))
     }),
-    ("s_lshl_b64", |a, b, _| nonzero(a << (b & BIT_64))),
-    ("s_lshr_b32", |a, b, _| nonzero(a >> (b & BIT_32))),
-    ("s_lshr_b64", |a, b, _| nonzero(a >> (b & BIT_64))),
+    ("s_lshl_b64", |a, b, _| nonzero(a.wrapping_shl(b as u32))),
+    ("s_lshr_b32", |a, b, _| {
+        nonzero(u64::from((a as u32).wrapping_shr(b as u32)))
+    }),
+    ("s_lshr_b64", |a, b, _| nonzero(a.wrapping_shr(b as u32))),
     ("s_ashr_i32", |a, b, _| {
-        nonzero(u64::from((signed(a) >> (b & BIT_32)) as u32))
+        nonzero(u64::from((a as i32).wrapping_shr(b as u32) as u32))
     }),
     ("s_ashr_i64", |a, b, _| {
-        nonzero(((a as i64) >> (b & BIT_64)) as u64)
+        nonzero((a as i64).wrapping_shr(b as u32) as u64)
     }),
     ("s_cselect_b32", |a, b, scc| keep(if scc { a } else { b })),
     ("s_cselect_b64", |a, b, scc| keep(if scc { a } else { b })),
@@ -178,10 +179,18 @@ const PURE: &[(&str, Pure)] = &[
     ("s_cmp_le_u32", |a, b, _| test(a <= b)),
     ("s_cmp_eq_u64", |a, b, _| test(a == b)),
     ("s_cmp_lg_u64", |a, b, _| test(a != b)),
-    ("s_bitcmp0_b32", |a, b, _| test(a >> (b & BIT_32) & 1 == 0)),
-    ("s_bitcmp1_b32", |a, b, _| test(a >> (b & BIT_32) & 1 == 1)),
-    ("s_bitcmp0_b64", |a, b, _| test(a >> (b & BIT_64) & 1 == 0)),
-    ("s_bitcmp1_b64", |a, b, _| test(a >> (b & BIT_64) & 1 == 1)),
+    ("s_bitcmp0_b32", |a, b, _| {
+        test((a as u32).wrapping_shr(b as u32) & 1 == 0)
+    }),
+    ("s_bitcmp1_b32", |a, b, _| {
+        test((a as u32).wrapping_shr(b as u32) & 1 == 1)
+    }),
+    ("s_bitcmp0_b64", |a, b, _| {
+        test(a.wrapping_shr(b as u32) & 1 == 0)
+    }),
+    ("s_bitcmp1_b64", |a, b, _| {
+        test(a.wrapping_shr(b as u32) & 1 == 1)
+    }),
 ];
 
 /// Which EXEC an EXEC operation leaves in its destination.
@@ -248,13 +257,22 @@ impl Wave64 {
     }
 
     fn exec_op(&mut self, inst: &Instruction, op: ExecOp, saved: Saved) -> Result<(), Refusal> {
+        let dst = destination(inst)?;
         let before = self.exec;
         let after = op(self.source(inst, Field::Ssrc0)?, before);
         let kept = match saved {
+            // AMD's descriptions write the old EXEC to the destination and
+            // the new one to EXEC, in no stated order: when the destination
+            // is EXEC, which write lands is not established.
+            Saved::Before if is_exec(dst) => {
+                return Err(Refusal::Unestablished(
+                    "a saveexec whose destination is EXEC",
+                ))
+            }
             Saved::Before => before,
             Saved::After => after,
         };
-        self.write(inst, destination(inst)?, kept)?;
+        self.write(inst, dst, kept)?;
         self.exec = after;
         self.scc = after != 0;
         Ok(())
@@ -280,8 +298,8 @@ impl Wave64 {
     fn set_bit(&mut self, inst: &Instruction, set: bool) -> Result<(), Refusal> {
         let dst = destination(inst)?;
         let old = self.read(inst, dst)?;
-        let number = if is_64(inst) { BIT_64 } else { BIT_32 };
-        let bit = 1 << (self.source(inst, Field::Ssrc0)? & number);
+        let width = if is_64(inst) { u64::BITS } else { DWORD_BITS };
+        let bit = 1 << (self.source(inst, Field::Ssrc0)? % u64::from(width));
         self.write(inst, dst, if set { old | bit } else { old & !bit })
     }
 
@@ -314,6 +332,17 @@ impl Wave64 {
 /// The scalar destination.
 fn destination(inst: &Instruction) -> Result<&Operand, Refusal> {
     inst.operand(Field::Sdst).ok_or(Refusal::Operand)
+}
+
+/// Whether `op` is EXEC.
+fn is_exec(op: &Operand) -> bool {
+    matches!(
+        op.value,
+        Value::Special {
+            reg: Special::ExecLo | Special::ExecHi,
+            ..
+        }
+    )
 }
 
 /// Whether a scalar opcode works on 64-bit values (its name ends `_b64`).

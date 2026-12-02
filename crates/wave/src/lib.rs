@@ -39,16 +39,20 @@ mod tests;
 
 pub use error::{Error, Refusal};
 
-use anaconda_rdna::{decode_wave, Encoding, Instruction, Wave};
+use anaconda_rdna::{decode_wave, Encoding, Instruction, Wave, SGPR_LAST, VGPR_COUNT};
 
 /// Lanes in a wave32 half.
 pub const HALF_LANES: usize = 32;
+/// Wave32 halves in the wave.
+const HALVES: usize = 2;
 /// Lanes in the wave.
-pub const LANES: usize = 2 * HALF_LANES;
+pub const LANES: usize = HALVES * HALF_LANES;
 /// SGPRs addressed by number: s0..s105.
-pub const SGPRS: usize = 106;
+pub const SGPRS: usize = SGPR_LAST as usize + 1;
 /// VGPRs: v0..v255.
-pub const VGPRS: usize = 256;
+pub const VGPRS: usize = VGPR_COUNT as usize;
+/// Lanes in a quad.
+const QUAD_LANES: usize = 4;
 
 /// One wave of 64 lanes, as two wave32 halves.
 ///
@@ -67,7 +71,7 @@ pub struct Wave64 {
     /// The scalar condition code.
     pub scc: bool,
     /// The VGPRs of lanes 0..32, then of lanes 32..64.
-    halves: [HalfLanes; 2],
+    halves: [HalfLanes; HALVES],
 }
 
 /// The VGPRs of one half: `vgprs[reg][lane]`, `lane` counted within the
@@ -87,7 +91,7 @@ enum Half {
 }
 
 impl Half {
-    const BOTH: [Half; 2] = [Half::Low, Half::High];
+    const BOTH: [Half; HALVES] = [Half::Low, Half::High];
 
     /// The half wave lane `lane` is in, and its lane within that half.
     ///
@@ -117,7 +121,7 @@ impl Half {
     }
 
     /// A wave lane mask from each half's 32 bits.
-    fn join(bits: [u32; 2]) -> u64 {
+    fn join(bits: [u32; HALVES]) -> u64 {
         u64::from(bits[Half::Low.index()]) | u64::from(bits[Half::High.index()]) << HALF_LANES
     }
 }
@@ -200,13 +204,11 @@ impl Wave64 {
             }
             let (inst, len) = decode_wave(program, at, Wave::Wave64).map_err(Error::Decode)?;
             steps += 1;
-            let flow = self
-                .execute(&inst, &program[at..at + len])
-                .map_err(|refusal| Error::Refused {
-                    offset: at,
-                    instruction: inst.to_string(),
-                    refusal,
-                })?;
+            let flow = self.execute(&inst).map_err(|refusal| Error::Refused {
+                offset: at,
+                instruction: inst.to_string(),
+                refusal,
+            })?;
             let next = at + len;
             at = match flow {
                 Flow::End => return Ok(steps),
@@ -222,8 +224,8 @@ impl Wave64 {
         }
     }
 
-    /// Runs one instruction; `words` are its dwords.
-    fn execute(&mut self, inst: &Instruction, words: &[u32]) -> Result<Flow, Refusal> {
+    /// Runs one instruction.
+    fn execute(&mut self, inst: &Instruction) -> Result<Flow, Refusal> {
         let name = base_name(inst.info.name);
         match inst.encoding {
             Encoding::Sopp => self.program_control(inst, name),
@@ -231,7 +233,6 @@ impl Wave64 {
                 self.scalar(inst, name).map(|()| Flow::Next)
             }
             Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 => {
-                lanes::refuse_dpp16_source_mods(inst, words)?;
                 self.vector(inst, name).map(|()| Flow::Next)
             }
             Encoding::Ds => self.data_share(inst, name).map(|()| Flow::Next),

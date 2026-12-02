@@ -21,8 +21,10 @@ impl Wave64 {
         let wide = wide(inst, op)?;
         let narrow = |value: u64| if wide { value } else { value & LOW_DWORD };
         Ok(match op.value {
-            Value::Sgpr { first, .. } => {
-                let first = usize::from(first);
+            Value::Sgpr {
+                first, misaligned, ..
+            } => {
+                let first = first_sgpr(first, misaligned)?;
                 let low = u64::from(self.sgprs[first]);
                 if wide {
                     low | u64::from(self.sgprs[first + 1]) << DWORD_BITS
@@ -65,8 +67,10 @@ impl Wave64 {
     ) -> Result<(), Refusal> {
         let wide = wide(inst, op)?;
         match op.value {
-            Value::Sgpr { first, .. } => {
-                let first = usize::from(first);
+            Value::Sgpr {
+                first, misaligned, ..
+            } => {
+                let first = first_sgpr(first, misaligned)?;
                 self.sgprs[first] = value as u32;
                 if wide {
                     self.sgprs[first + 1] = (value >> DWORD_BITS) as u32;
@@ -103,6 +107,16 @@ impl Wave64 {
             _ => Ok(self.read(inst, op)? as u32),
         }
     }
+}
+
+/// The first SGPR of a tuple. A misaligned tuple is refused: llvm-mc
+/// prints it as the aligned tuple, but what the hardware reads or writes
+/// for it is not established.
+fn first_sgpr(first: u8, misaligned: bool) -> Result<usize, Refusal> {
+    if misaligned {
+        return Err(Refusal::Unestablished("a misaligned SGPR tuple"));
+    }
+    Ok(usize::from(first))
 }
 
 /// The VGPR a 32-bit operand names; VGPR tuples are not modelled.

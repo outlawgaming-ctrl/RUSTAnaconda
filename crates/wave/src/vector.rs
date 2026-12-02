@@ -6,18 +6,18 @@
 //! for `v_cmpx`) have 0 for every lane it does not run, so an inactive half
 //! writes zeros.
 
-use crate::access::vgpr;
-use crate::{lane_set, Half, Refusal, Wave64, HALF_LANES};
+use crate::access::{vgpr, DWORD_BITS};
+use crate::{lane_set, Half, Refusal, Wave64, HALF_LANES, HALVES};
 use anaconda_rdna::table::Field;
-use anaconda_rdna::{InputMods, Instruction, Modifiers, Operand, Value};
+use anaconda_rdna::{Dpp16, InputMods, Instruction, Modifiers, Operand, Special, Value};
 
-/// Shift amounts of 32-bit values read their low 5 bits.
-const SHIFT_MASK: u32 = 31;
+/// The source that holds a carry-in or select mask: the third.
+const MASK_SOURCE: usize = 2;
 
 /// What a vector instruction computes in one lane from source 0, source 1
 /// and, for opcodes that read one, the lane's bit of a mask.
 #[derive(Clone, Copy)]
-enum Lanewise {
+pub(crate) enum Lanewise {
     /// D = f(S0, S1); S1 is 0 for one-source opcodes.
     Value(fn(u32, u32) -> u32),
     /// D = f(wave lane number, S0, S1).
@@ -70,7 +70,7 @@ fn subtract_with_borrow(a: u32, b: u32, borrow: bool) -> (u32, bool) {
 }
 
 /// The vector opcodes computed lane by lane, by name without `_e32`/`_e64`.
-const LANEWISE: &[(&str, Lanewise)] = &[
+pub(crate) const LANEWISE: &[(&str, Lanewise)] = &[
     ("v_mov_b32", Lanewise::Value(|a, _| a)),
     ("v_not_b32", Lanewise::Value(|a, _| !a)),
     ("v_add_nc_u32", Lanewise::Value(u32::wrapping_add)),
@@ -80,17 +80,13 @@ const LANEWISE: &[(&str, Lanewise)] = &[
     ("v_or_b32", Lanewise::Value(|a, b| a | b)),
     ("v_xor_b32", Lanewise::Value(|a, b| a ^ b)),
     ("v_xnor_b32", Lanewise::Value(|a, b| !(a ^ b))),
-    (
-        "v_lshlrev_b32",
-        Lanewise::Value(|a, b| b << (a & SHIFT_MASK)),
-    ),
-    (
-        "v_lshrrev_b32",
-        Lanewise::Value(|a, b| b >> (a & SHIFT_MASK)),
-    ),
+    // `wrapping_shl` and `wrapping_shr` read the low 5 bits of the shift
+    // amount, as the hardware does.
+    ("v_lshlrev_b32", Lanewise::Value(|a, b| b.wrapping_shl(a))),
+    ("v_lshrrev_b32", Lanewise::Value(|a, b| b.wrapping_shr(a))),
     (
         "v_ashrrev_i32",
-        Lanewise::Value(|a, b| ((b as i32) >> (a & SHIFT_MASK)) as u32),
+        Lanewise::Value(|a, b| (b as i32).wrapping_shr(a) as u32),
     ),
     (
         "v_mbcnt_lo_u32_b32",
@@ -101,7 +97,7 @@ const LANEWISE: &[(&str, Lanewise)] = &[
     (
         "v_mbcnt_hi_u32_b32",
         Lanewise::Numbered(|lane, a, b| {
-            (a & (lanes_below(lane) >> u32::BITS) as u32)
+            (a & (lanes_below(lane) >> DWORD_BITS) as u32)
                 .count_ones()
                 .wrapping_add(b)
         }),
@@ -122,10 +118,10 @@ const LANEWISE: &[(&str, Lanewise)] = &[
 ];
 
 /// A lane's compare result from source 0 and source 1.
-type Compare = fn(u32, u32) -> bool;
+pub(crate) type Compare = fn(u32, u32) -> bool;
 
 /// The 32-bit integer compares, by name after `v_cmp_`/`v_cmpx_`.
-const COMPARES: &[(&str, Compare)] = &[
+pub(crate) const COMPARES: &[(&str, Compare)] = &[
     ("f_i32", |_, _| false),
     ("lt_i32", |a, b| (a as i32) < (b as i32)),
     ("eq_i32", |a, b| a == b),
@@ -195,6 +191,9 @@ impl Wave64 {
         writes_exec: bool,
     ) -> Result<(), Refusal> {
         plain(inst, 0)?;
+        if writes_exec {
+            refuse_cmpx_destination_field(inst)?;
+        }
         let (destinations, sources) = split(inst);
         let vector_dst = destinations
             .iter()
@@ -204,12 +203,12 @@ impl Wave64 {
         let mask_dst = destinations
             .iter()
             .find(|o| !matches!(o.value, Value::Vgpr { .. }));
-        let mask_in = match sources.get(2) {
+        let mask_in = match sources.get(MASK_SOURCE) {
             Some(op) => self.read(inst, op)?,
             None => 0,
         };
         let writes_mask = mask_dst.is_some() || writes_exec;
-        let mut results = [HalfResult::default(); 2];
+        let mut results = [HalfResult::default(); HALVES];
         for half in Half::BOTH {
             results[half.index()] =
                 self.lanewise_half(inst, op, sources, mask_in, half, writes_mask)?;
@@ -288,6 +287,25 @@ impl Wave64 {
     }
 }
 
+/// Refuses a `v_cmpx_e64` whose destination field is not `exec_lo`: llvm-mc
+/// encodes `exec_lo` there and ignores the field when decoding, but what
+/// the hardware does with another value is not established.
+fn refuse_cmpx_destination_field(inst: &Instruction) -> Result<(), Refusal> {
+    let exec_lo = Value::Special {
+        reg: Special::ExecLo,
+        count: 1,
+    };
+    match inst.modifiers {
+        Modifiers::Vop3 {
+            unused_dst: Some(code),
+            ..
+        } if Value::from_code(u16::from(code), 1, 0) != Ok(exec_lo) => Err(Refusal::Unestablished(
+            "a v_cmpx_e64 destination field other than exec_lo",
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// The destinations of a vector or DS instruction (the operands llvm-mc
 /// prints before its first source), and its sources.
 pub(crate) fn split(inst: &Instruction) -> (&[Operand], &[Operand]) {
@@ -300,11 +318,15 @@ pub(crate) fn split(inst: &Instruction) -> (&[Operand], &[Operand]) {
 }
 
 /// Refuses the modifiers the interpreter does not apply: SDWA, source
-/// modifiers, and any VOP3 clamp, omod, abs or neg bit, or op_sel bit
-/// outside `op_sel_used`.
+/// modifiers (DPP16's too, which integer opcodes do not report), and any
+/// VOP3 clamp, omod, abs or neg bit, or op_sel bit outside `op_sel_used`.
 pub(crate) fn plain(inst: &Instruction, op_sel_used: u8) -> Result<(), Refusal> {
-    if let Modifiers::Sdwa(_) = inst.modifiers {
-        return Err(Refusal::Modifier("sdwa"));
+    match inst.modifiers {
+        Modifiers::Sdwa(_) => return Err(Refusal::Modifier("sdwa")),
+        Modifiers::Dpp16(Dpp16 {
+            source_mods: true, ..
+        }) => return Err(Refusal::Modifier("DPP16 source neg or abs")),
+        _ => {}
     }
     if let Modifiers::Vop3 {
         clamp,
@@ -313,6 +335,7 @@ pub(crate) fn plain(inst: &Instruction, op_sel_used: u8) -> Result<(), Refusal> 
         abs,
         neg,
         high,
+        ..
     } = inst.modifiers
     {
         let unused = [
