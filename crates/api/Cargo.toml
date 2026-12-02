@@ -10,6 +10,7 @@ license.workspace = true
 [dependencies]
 anaconda-loader = { path = "../loader" }
 anaconda-measure = { path = "../measure" }
+anaconda-memory = { path = "../memory" }
 anaconda-native = { path = "../native" }
 
 [target.'cfg(windows)'.dependencies]

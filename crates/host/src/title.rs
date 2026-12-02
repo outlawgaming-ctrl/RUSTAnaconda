@@ -39,7 +39,8 @@ pub fn run(path: &Path, policy: Policy, placement: Placement, sink: Sink) -> Res
         plan: &plan,
         host: &host,
     };
-    let loaded = load(
+    #[cfg_attr(not(windows), allow(unused_mut))] // a GPU is set only on Windows
+    let mut loaded = load(
         &exe,
         &table,
         placement,
@@ -48,6 +49,11 @@ pub fn run(path: &Path, policy: Policy, placement: Placement, sink: Sink) -> Res
         Arc::clone(&hatches),
     )
     .map_err(|e| at(&e))?;
+    #[cfg(windows)]
+    match title_gpu() {
+        Ok(gpu) => loaded.set_gpu(gpu),
+        Err(e) => eprintln!("no GPU for the title's memory, its GPU commits are counted: {e}"),
+    }
     // SAFETY: the title is x86-64 Win64 code; this is what the host is for.
     let outcome = unsafe { loaded.run() }.map_err(|e| at(&e))?;
     Ok(Ended {
@@ -55,6 +61,15 @@ pub fn run(path: &Path, policy: Policy, placement: Placement, sink: Sink) -> Res
         stubs: stubs.report_text(),
         hatches: hatch_text(&hatches),
     })
+}
+
+/// Where the title's GPU-visible commits go: the fastest hardware adapter.
+#[cfg(windows)]
+fn title_gpu() -> Result<Arc<dyn anaconda_memory::GpuMemory>, String> {
+    use anaconda_d3d12::gpu::title_memory::TitleHeaps;
+    use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
+    let gpu = GpuContext::new(&Adapter::enumerate(AdapterKind::Hardware, false)?)?;
+    Ok(Arc::new(TitleHeaps::new(gpu.device().clone())))
 }
 
 fn outcome_text(outcome: &Outcome) -> String {

@@ -16,6 +16,7 @@ use crate::PAGE_SIZE;
 use anaconda_loader::tls::Tls;
 use anaconda_loader::{Executable, LoadError, Protection};
 use anaconda_measure::HatchTally;
+use anaconda_memory::GpuMemory;
 use anaconda_scan::plan::{SlotOutOfRange, TlsSlot};
 use anaconda_stub::{Policy, StubLog};
 use std::fmt;
@@ -114,6 +115,8 @@ pub struct Loaded {
     tls: Option<Tls>,
     /// Where the TLS callbacks count their hatch.
     hatches: Arc<HatchTally>,
+    /// Where the title's GPU-visible commits go; none until set.
+    gpu: Option<Arc<dyn GpuMemory>>,
     /// Bytes of stack each title thread reserves.
     stack: usize,
     space: Space,
@@ -137,6 +140,11 @@ impl fmt::Debug for Loaded {
 }
 
 impl Loaded {
+    /// Sends the title's GPU-visible commits to `gpu` in the runs to come.
+    pub fn set_gpu(&mut self, gpu: Arc<dyn GpuMemory>) {
+        self.gpu = Some(gpu);
+    }
+
     /// Where the image was placed.
     pub fn base(&self) -> u64 {
         self.space.base()
@@ -199,6 +207,7 @@ impl Loaded {
         let (tls, slot) = (self.tls.as_ref(), self.tls_slot());
         let hatches = &*self.hatches;
         let shared_hatches = Arc::clone(&self.hatches);
+        let gpu = self.gpu.clone();
         let threads = Arc::new(Threads {
             tls: self.tls.clone(),
             slot,
@@ -215,6 +224,7 @@ impl Loaded {
                         base,
                         hatches: shared_hatches,
                         threads: Some(threads),
+                        gpu,
                     };
                     let _current = Current::set(&context);
                     let ran = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
@@ -368,6 +378,7 @@ pub fn load(
         slot,
         tls: exe.tls.clone(),
         hatches,
+        gpu: None,
         stack: usize::try_from(exe.stack_reserve)
             .unwrap_or(usize::MAX)
             .max(MIN_TITLE_STACK),

@@ -122,8 +122,9 @@ pub enum Hatch {
     RegistryKeyNotServed,
     /// Console memory the GPU sees (graphics page protection, or the GPU
     /// virtual memory layout) served as plain CPU memory, which no GPU
-    /// resource tracks yet. Counted once per such allocation or layout
-    /// call. Removed in step 2, when GPU allocations become GPU resources.
+    /// resource tracks: a commit the run's GPU memory refused, or a run
+    /// with no GPU. Counted once per such commit or layout call. Removed
+    /// in step 2, when every GPU allocation becomes a GPU resource.
     GpuMemoryNotTracked,
     /// A title `int3` (a debug assert, as `__debugbreak` compiles to) was
     /// stepped over under `ANACONDA_STUBS=log`, as the console's retail
