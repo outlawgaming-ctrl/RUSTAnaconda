@@ -61,8 +61,9 @@ impl SlotPlan {
     /// shortcut: a stubbed language handler passes every exception on, so
     /// the run stops ([`crate::seh`]) where the title would have caught it.
     /// Handlers linked into the title that call stubs are not found here;
-    /// `trap` shows them. Upgrade with host CRT handlers
-    /// (`__C_specific_handler`, `__CxxFrameHandler3`/`4`).
+    /// `trap` shows them. Upgrade with host CRT handlers: `anaconda-api`
+    /// binds `__C_specific_handler` (as data, so no trampoline sits in the
+    /// dispatch); `__CxxFrameHandler3`/`4` remain.
     pub fn new(exe: &Executable, table: &HostTable) -> Result<SlotPlan, LoadError> {
         let handler_slots: BTreeSet<u32> = census(exe, &exe.functions, MAX_CHAIN_DEPTH)?
             .handlers

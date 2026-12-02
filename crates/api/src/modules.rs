@@ -276,8 +276,9 @@ mod tests {
     fn only_kernel_imports_are_served() {
         assert!(own("api-ms-win-core-libraryloader-l1-2-0.dll!GetProcAddress").is_some());
         assert!(own("KERNEL32.dll!GetModuleHandleW").is_some());
+        assert!(own("api-ms-win-core-libraryloader-l1-2-0.dll!LoadLibraryW").is_some());
         assert_eq!(
-            own("api-ms-win-core-libraryloader-l1-2-0.dll!LoadLibraryW"),
+            own("api-ms-win-core-libraryloader-l1-2-0.dll!FreeLibrary"),
             None
         );
         assert_eq!(own("other.dll!GetProcAddress"), None);
