@@ -3,8 +3,7 @@
 //! replacements run natively at a moved base, and plans that do not match
 //! the image refused before anything runs.
 //!
-//! The TLS sites are not run here: on Linux gs has no TEB until the TLS
-//! step brings the test FakeTeb.
+//! The TLS sites are run in `tls.rs`, through the run's TLS block.
 
 mod common;
 
@@ -14,7 +13,7 @@ use anaconda_measure::HatchTally;
 use anaconda_native::load::Error;
 use anaconda_native::{load, HostTable, Outcome, PatchError, Patching, Placement};
 use anaconda_scan::isa::HostIsa;
-use anaconda_scan::plan::{PatchKind, PatchPlan, TlsSlot, TlsSlotRule};
+use anaconda_scan::plan::{PatchKind, PatchPlan, TlsSlotRule};
 use anaconda_stub::{Policy, StubLog};
 use common::plan_for;
 use iced_x86::{Decoder, DecoderOptions, Instruction, OpKind};
@@ -41,26 +40,14 @@ const TLS_FORMS: [&[u8]; 7] = [
     // cmp qword ptr gs:[0x58], 0
     &[0x65, 0x48, 0x83, 0x3c, 0x25, 0x58, 0x00, 0x00, 0x00, 0x00],
 ];
-/// The run's TLS slot in these tests.
-const SLOT: u32 = 5;
-
-fn slot() -> TlsSlot {
-    TlsSlotRule::TEB_INLINE.slot(SLOT).unwrap()
-}
-
 fn load_with(
     file: &[u8],
     plan: &PatchPlan,
-    slot: Option<TlsSlot>,
     placement: Placement,
 ) -> Result<anaconda_native::Loaded, Error> {
     let exe = Executable::parse(file).unwrap();
     let host = HostIsa::default();
-    let patching = Patching {
-        plan,
-        tls_slot: slot,
-        host: &host,
-    };
+    let patching = Patching { plan, host: &host };
     load(
         &exe,
         &HostTable::new(),
@@ -104,9 +91,10 @@ fn gs_0x58_sites_are_rewritten_to_the_slot_at_the_same_length() {
         at += form.len() as u32;
     }
     assert_eq!(plan.tls_sites(), rvas);
-    let loaded = load_with(&file, &plan, Some(slot()), Placement::Moved).unwrap();
+    let loaded = load_with(&file, &plan, Placement::Moved).unwrap();
     assert_eq!(loaded.applied().tls_sites, rvas);
-    let want_disp = u64::from(TlsSlotRule::TEB_INLINE.offset(slot()));
+    let slot = loaded.tls_slot().expect("the run's slot");
+    let want_disp = u64::from(TlsSlotRule::TEB_INLINE.offset(slot));
     for (form, rva) in TLS_FORMS.iter().zip(&rvas) {
         // SAFETY: .text is mapped read-execute while `loaded` lives.
         let now = unsafe {
@@ -124,16 +112,6 @@ fn gs_0x58_sites_are_rewritten_to_the_slot_at_the_same_length() {
 }
 
 #[test]
-fn a_plan_with_tls_sites_needs_a_slot() {
-    let (file, plan) = planned(&[TLS_FORMS[0], &RET].concat());
-    let e = load_with(&file, &plan, None, Placement::Moved).unwrap_err();
-    assert!(
-        matches!(e, Error::Patch(PatchError::NoTlsSlot { sites: 1 })),
-        "{e}"
-    );
-}
-
-#[test]
 fn a_mismatched_expect_is_refused_naming_the_site() {
     let (file, mut plan) = planned(&[TLS_FORMS[0], &RET].concat());
     // A REX.R the image does not hold: still a well-formed TLS patch
@@ -141,7 +119,7 @@ fn a_mismatched_expect_is_refused_naming_the_site() {
     const REX_WR: u8 = 0x4c;
     plan.patches[0].expect[1] = REX_WR;
     plan.patches[0].replace[1] = REX_WR;
-    let e = load_with(&file, &plan, Some(slot()), Placement::Moved).unwrap_err();
+    let e = load_with(&file, &plan, Placement::Moved).unwrap_err();
     let Error::Patch(PatchError::Expect {
         rva,
         expected,
@@ -217,7 +195,7 @@ fn a_moved_image_gets_its_relocations_and_runs_its_patches() {
     );
     // clzero took the mov after it into the island.
     assert_eq!(plan.patches[2].expect, [&CLZERO[..], &MOV_RAX_RCX].concat());
-    let loaded = load_with(&file, &plan, None, Placement::Moved).unwrap();
+    let loaded = load_with(&file, &plan, Placement::Moved).unwrap();
     let base = loaded.base();
     assert_ne!(base, TestPe::IMAGE_BASE);
     // TestPe's first relocated pointer names .text.

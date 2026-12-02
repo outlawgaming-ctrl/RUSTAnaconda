@@ -119,11 +119,16 @@ const IAT_SIZE: u32 = TestPe::DATA_RVA + ORDINAL_SLOTS + 2 * THUNK_SIZE - TestPe
 const DELAY_MODULE_HANDLE: u32 = 0x90;
 /// Offset of the module-handle RVA in a delay descriptor (the loader does not read it).
 const DELAY_MODULE_HANDLE_FIELD: usize = 8;
-const TLS_TEMPLATE: u32 = 0x100;
-const TLS_TEMPLATE_SIZE: u32 = 0x10;
-const TLS_INDEX: u32 = 0x120;
-const TLS_ZERO_FILL: u32 = 0x20;
-const TLS_CALLBACK_IN_TEXT: u32 = 0x10;
+/// Offset in .data of the TLS template ([`TestPe::with_tls`]).
+pub const TLS_TEMPLATE: u32 = 0x100;
+/// Bytes of the TLS template.
+pub const TLS_TEMPLATE_SIZE: u32 = 0x10;
+/// Offset in .data of the TLS index slot.
+pub const TLS_INDEX: u32 = 0x120;
+/// Bytes of zeros after the TLS template.
+pub const TLS_ZERO_FILL: u32 = 0x20;
+/// Offset in .text of the one TLS callback.
+pub const TLS_CALLBACK_IN_TEXT: u32 = 0x10;
 const SECURITY_COOKIE: u32 = 0x180;
 const GUARD_CHECK_POINTER: u32 = 0x190;
 const GUARD_DISPATCH_POINTER: u32 = 0x198;
@@ -162,6 +167,8 @@ impl Default for TestPe {
 impl TestPe {
     /// The preferred base.
     pub const IMAGE_BASE: u64 = 0x1_4000_0000;
+    /// The main thread's stack reserve: the Windows linker default.
+    pub const STACK_RESERVE: u64 = 0x10_0000;
     /// RVA of .text, which is also the default entry point.
     pub const TEXT_RVA: u32 = 0x1000;
     /// RVA of .rdata.
@@ -355,6 +362,11 @@ impl TestPe {
         put32(&mut f, OPT + opt::SIZE_OF_IMAGE, Self::SIZE_OF_IMAGE);
         put32(&mut f, OPT + opt::SIZE_OF_HEADERS, HEADERS_SIZE);
         put16(&mut f, OPT + opt::SUBSYSTEM, WINDOWS_GUI_SUBSYSTEM);
+        put64(
+            &mut f,
+            OPT + opt::SIZE_OF_STACK_RESERVE,
+            Self::STACK_RESERVE,
+        );
         put32(
             &mut f,
             OPT + opt::NUMBER_OF_RVA_AND_SIZES,

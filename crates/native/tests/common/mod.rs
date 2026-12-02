@@ -125,7 +125,6 @@ pub fn load_with_log(
     let host = HostIsa::default();
     let patching = Patching {
         plan: &plan,
-        tls_slot: None,
         host: &host,
     };
     let loaded = load(

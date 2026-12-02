@@ -40,8 +40,6 @@ use std::fmt;
 pub struct Patching<'p> {
     /// The executable's plan.
     pub plan: &'p PatchPlan,
-    /// The run's TLS slot (`TlsAlloc`), when the plan rewrites TLS sites.
-    pub tls_slot: Option<TlsSlot>,
     /// This host's features, which the plan's native sites need.
     pub host: &'p HostIsa,
 }
@@ -141,10 +139,6 @@ pub fn check(exe: &Executable, patching: &Patching) -> Result<(), PatchError> {
     if let Some(p) = plan.patches.iter().find(|p| !in_code(exe, p)) {
         return Err(PatchError::NotCode { rva: p.rva });
     }
-    let sites = plan.counts().tls;
-    if sites > 0 && patching.tls_slot.is_none() {
-        return Err(PatchError::NoTlsSlot { sites });
-    }
     Ok(())
 }
 
@@ -158,7 +152,8 @@ fn in_code(exe: &Executable, p: &Patch) -> bool {
 }
 
 /// Applies `patching` (already [`check`]ed) to `image`, mapped at
-/// `image_base`, laying its routines out in `island` at `island_base`.
+/// `image_base`, laying its routines out in `island` at `island_base` and
+/// pointing its TLS sites at `tls_slot`, the run's slot.
 /// Works out every write first, so a mismatched `expect` or a routine out
 /// of reach leaves both untouched. Once written, each sweep-only patch is
 /// counted once as [`Hatch::SweepOnlyPatch`] in `hatches`.
@@ -168,6 +163,7 @@ pub fn apply(
     island: &mut [u8],
     island_base: u64,
     patching: &Patching,
+    tls_slot: Option<TlsSlot>,
     hatches: &HatchTally,
 ) -> Result<Applied, PatchError> {
     let plan = patching.plan;
@@ -214,7 +210,7 @@ pub fn apply(
         let bytes = match p.kind {
             PatchKind::InPlace | PatchKind::Trap => p.replace.clone(),
             PatchKind::TlsSlot { .. } => {
-                let slot = patching.tls_slot.ok_or(PatchError::NoTlsSlot {
+                let slot = tls_slot.ok_or(PatchError::NoTlsSlot {
                     sites: plan.counts().tls,
                 })?;
                 p.tls_bytes(&plan.tls_slot_rule, slot)
@@ -322,7 +318,6 @@ mod tests {
         let slot = TlsSlotRule::TEB_INLINE.slot(2).ok();
         let patching = Patching {
             plan: &p,
-            tls_slot: slot,
             host: &host,
         };
         let mut image = image();
@@ -334,6 +329,7 @@ mod tests {
             &mut island,
             island_base,
             &patching,
+            slot,
             &HatchTally::new(),
         )
         .unwrap();
@@ -369,7 +365,6 @@ mod tests {
         let host = HostIsa::default();
         let patching = Patching {
             plan: &p,
-            tls_slot: None,
             host: &host,
         };
         let mut image = image();
@@ -381,6 +376,7 @@ mod tests {
             &mut island,
             island_base,
             &patching,
+            None,
             &HatchTally::new(),
         )
         .unwrap();
@@ -405,7 +401,6 @@ mod tests {
             let p = plan(patches);
             let patching = Patching {
                 plan: &p,
-                tls_slot: TlsSlotRule::TEB_INLINE.slot(0).ok(),
                 host: &host,
             };
             let hatches = HatchTally::new();
@@ -416,6 +411,7 @@ mod tests {
                 &mut island,
                 BASE + 0x1000,
                 &patching,
+                TlsSlotRule::TEB_INLINE.slot(0).ok(),
                 &hatches,
             )
             .unwrap();
@@ -434,7 +430,6 @@ mod tests {
         let host = HostIsa::default();
         let patching = Patching {
             plan: &p,
-            tls_slot: TlsSlotRule::TEB_INLINE.slot(0).ok(),
             host: &host,
         };
         let mut image = image();
@@ -448,6 +443,7 @@ mod tests {
             &mut island,
             BASE + 0x1000,
             &patching,
+            TlsSlotRule::TEB_INLINE.slot(0).ok(),
             &hatches,
         )
         .unwrap_err();
@@ -460,7 +456,6 @@ mod tests {
         let host = HostIsa::default();
         let patching = Patching {
             plan: &p,
-            tls_slot: TlsSlotRule::TEB_INLINE.slot(0).ok(),
             host: &host,
         };
         let mut image = image();
@@ -473,6 +468,7 @@ mod tests {
             &mut island,
             BASE + 0x1000,
             &patching,
+            TlsSlotRule::TEB_INLINE.slot(0).ok(),
             &HatchTally::new(),
         )
         .unwrap_err();
@@ -501,7 +497,6 @@ mod tests {
         let mut island = vec![0u8; PAGE_SIZE];
         let patching = Patching {
             plan: &p,
-            tls_slot: TlsSlotRule::TEB_INLINE.slot(0).ok(),
             host: &host,
         };
         let e = apply(
@@ -510,6 +505,7 @@ mod tests {
             &mut island,
             BASE + 0x1000,
             &patching,
+            TlsSlotRule::TEB_INLINE.slot(0).ok(),
             &HatchTally::new(),
         )
         .unwrap_err();
@@ -518,7 +514,6 @@ mod tests {
         let p = plan(patches());
         let patching = Patching {
             plan: &p,
-            tls_slot: None,
             host: &host,
         };
         let e = apply(
@@ -527,6 +522,7 @@ mod tests {
             &mut island,
             BASE + 0x1000,
             &patching,
+            None,
             &HatchTally::new(),
         )
         .unwrap_err();
@@ -539,7 +535,6 @@ mod tests {
         let host = HostIsa::default();
         let patching = Patching {
             plan: &p,
-            tls_slot: TlsSlotRule::TEB_INLINE.slot(0).ok(),
             host: &host,
         };
         let mut island = vec![0u8; PAGE_SIZE];
@@ -562,6 +557,7 @@ mod tests {
                 &mut island,
                 island_base,
                 &patching,
+                TlsSlotRule::TEB_INLINE.slot(0).ok(),
                 &HatchTally::new(),
             )
             .unwrap_err();
@@ -576,7 +572,6 @@ mod tests {
         let host = HostIsa::default();
         let patching = Patching {
             plan: &p,
-            tls_slot: TlsSlotRule::TEB_INLINE.slot(0).ok(),
             host: &host,
         };
         let mut island = vec![0u8; 1];
@@ -586,6 +581,7 @@ mod tests {
             &mut island,
             BASE + 0x1000,
             &patching,
+            TlsSlotRule::TEB_INLINE.slot(0).ok(),
             &HatchTally::new(),
         )
         .unwrap_err();
@@ -606,30 +602,18 @@ mod tests {
     }
 
     #[test]
-    fn check_refuses_a_plan_with_refusals_or_tls_sites_and_no_slot() {
+    fn check_refuses_a_plan_with_refusals() {
         use anaconda_scan::plan::{Reason, Refusal, SiteClass};
         let file = TestPe::new().build();
         let exe = Executable::parse(&file).unwrap();
         let host = HostIsa::default();
         let mut p = plan(text_patches());
         p.exe_sha256 = exe_sha256(&exe);
-        fn patching<'p>(
-            plan: &'p PatchPlan,
-            tls_slot: Option<TlsSlot>,
-            host: &'p HostIsa,
-        ) -> Patching<'p> {
-            Patching {
-                plan,
-                tls_slot,
-                host,
-            }
-        }
-        assert_eq!(
-            check(&exe, &patching(&p, None, &host)),
-            Err(PatchError::NoTlsSlot { sites: 1 })
-        );
-        let slot = TlsSlotRule::TEB_INLINE.slot(1).ok();
-        assert_eq!(check(&exe, &patching(&p, slot, &host)), Ok(()));
+        let ok = Patching {
+            plan: &p,
+            host: &host,
+        };
+        assert_eq!(check(&exe, &ok), Ok(()));
         p.refusals.push(Refusal {
             rva: TestPe::TEXT_RVA + TLS_RVA,
             len: 9,
@@ -637,7 +621,14 @@ mod tests {
             class: SiteClass::Tls,
             reason: Reason::SweepOnly,
         });
-        let e = check(&exe, &patching(&p, slot, &host)).unwrap_err();
+        let e = check(
+            &exe,
+            &Patching {
+                plan: &p,
+                host: &host,
+            },
+        )
+        .unwrap_err();
         assert!(e.to_string().contains("cannot be applied"), "{e}");
     }
 
@@ -660,7 +651,6 @@ mod tests {
             p.exe_sha256 = exe_sha256(&exe);
             let patching = Patching {
                 plan: &p,
-                tls_slot: None,
                 host: &host,
             };
             check(&exe, &patching)
