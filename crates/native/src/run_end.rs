@@ -30,6 +30,15 @@ pub enum StopReason {
         /// The nearest rewritten TLS site at or before it, if any.
         tls_site: Option<u32>,
     },
+    /// An exception in title code that no title handler took, caught at
+    /// the enter it would have crossed ([`crate::seh`]).
+    TitleException {
+        /// The exception code.
+        code: u32,
+        /// Where it was raised: an address, since it may be outside the
+        /// image.
+        at: u64,
+    },
 }
 
 impl fmt::Display for StopReason {
@@ -49,6 +58,10 @@ impl fmt::Display for StopReason {
                     None => write!(f, "no TLS site before it)"),
                 }
             }
+            StopReason::TitleException { code, at } => write!(
+                f,
+                "title exception {code:#x} at {at:#x} that no title handler took"
+            ),
         }
     }
 }
@@ -190,5 +203,14 @@ mod tests {
         );
         assert!(near.contains("nearest TLS site 0x1e0"), "{near}");
         assert!(foreign(None).contains("no TLS site before it"));
+        let exception = StopReason::TitleException {
+            code: 0xc000_0005,
+            at: 0x1_4000_100f,
+        }
+        .to_string();
+        assert!(
+            exception.contains("0xc0000005 at 0x14000100f"),
+            "{exception}"
+        );
     }
 }

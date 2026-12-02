@@ -157,6 +157,8 @@ pub struct TestPe {
     reloc_type: u16,
     reloc_block_size: u32,
     pdata: bool,
+    /// The language handler function 1 names, if not the thunk.
+    handler: Option<u32>,
     /// Where each function ends, the first starting at .text and each
     /// other where the one before ends ([`Self::with_functions`]).
     function_ends: Option<Vec<u32>>,
@@ -234,6 +236,7 @@ impl TestPe {
             reloc_type: REL_DIR64,
             reloc_block_size: RELOC_BLOCK_SIZE,
             pdata: false,
+            handler: None,
             function_ends: None,
             load_config: false,
         }
@@ -244,6 +247,13 @@ impl TestPe {
     /// overwrites the last bytes of [`Self::with_code`]'s room.
     pub fn with_pdata(mut self) -> Self {
         self.pdata = true;
+        self
+    }
+
+    /// Makes function 1's language handler the code at `rva` instead of the
+    /// thunk at [`Self::HANDLER_THUNK_RVA`] (with [`Self::with_pdata`]).
+    pub fn with_handler(mut self, rva: u32) -> Self {
+        self.handler = Some(rva);
         self
     }
 
@@ -454,7 +464,11 @@ impl TestPe {
             write_tls(&mut f);
         }
         if self.pdata {
-            write_pdata(&mut f, self.function_ends.as_deref());
+            write_pdata(
+                &mut f,
+                self.function_ends.as_deref(),
+                self.handler.unwrap_or(Self::HANDLER_THUNK_RVA),
+            );
         }
         if self.load_config {
             write_load_config(&mut f);
@@ -556,7 +570,7 @@ fn write_tls(f: &mut [u8]) {
     );
 }
 
-fn write_pdata(f: &mut [u8], function_ends: Option<&[u32]>) {
+fn write_pdata(f: &mut [u8], function_ends: Option<&[u32]>, handler_rva: u32) {
     let all = TestPe::functions();
     let listed: Vec<RuntimeFunction> = match function_ends {
         Some(ends) => {
@@ -611,7 +625,7 @@ fn write_pdata(f: &mut [u8], function_ends: Option<&[u32]>) {
         code(4, unwind_op::ALLOC_SMALL, RSP_ALLOC_0X28),
     );
     let handler = at + codes + 2 * CODE_SIZE as usize;
-    put32(f, handler, TestPe::HANDLER_THUNK_RVA);
+    put32(f, handler, handler_rva);
     put32(f, handler + HANDLER_SIZE as usize, 0x1234_5678);
 
     let at = rdata_file(UNWIND_CHAINED);

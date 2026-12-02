@@ -1,9 +1,15 @@
 //! The slot plan (pure): what every import address slot will hold.
 
 use crate::table::{Failure, HostFn, HostTable};
-use anaconda_loader::imports::slots;
+use anaconda_loader::imports::{slots, thunk_slot};
+use anaconda_loader::unwind::{census, MAX_CHAIN_DEPTH};
 use anaconda_loader::{Executable, LoadError};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+
+/// `ExceptionContinueSearch`: what a stubbed language handler returns, so
+/// the exception goes on to the next handler instead of resuming the fault
+/// forever.
+pub const EXCEPTION_CONTINUE_SEARCH: u64 = 1;
 
 /// What an import slot points at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +49,23 @@ impl SlotPlan {
     ///
     /// Two imports sharing one slot is refused: one would silently get the
     /// other's function.
+    ///
+    /// A stubbed import that the exception table names as a language
+    /// handler (through its import thunk) returns
+    /// [`EXCEPTION_CONTINUE_SEARCH`] under `log`, whatever the table
+    /// declares; under `trap` it stops the run from inside the dispatcher.
+    ///
+    /// shortcut: a stubbed language handler passes every exception on, so
+    /// the run stops ([`crate::seh`]) where the title would have caught it.
+    /// Handlers linked into the title that call stubs are not found here;
+    /// `trap` shows them. Upgrade with host CRT handlers
+    /// (`__C_specific_handler`, `__CxxFrameHandler3`/`4`).
     pub fn new(exe: &Executable, table: &HostTable) -> Result<SlotPlan, LoadError> {
+        let handler_slots: BTreeSet<u32> = census(exe, &exe.functions, MAX_CHAIN_DEPTH)?
+            .handlers
+            .keys()
+            .filter_map(|&rva| thunk_slot(exe, rva))
+            .collect();
         let mut seen = HashSet::new();
         let mut planned = Vec::new();
         for slot in slots(exe.imports.iter().chain(&exe.delay_imports)) {
@@ -58,6 +80,9 @@ impl SlotPlan {
             }
             let target = match table.function(&slot.name) {
                 Some(f) => Target::Host(f),
+                None if handler_slots.contains(&slot.slot_rva) => Target::Stub {
+                    failure: Some(Failure::Value(EXCEPTION_CONTINUE_SEARCH)),
+                },
                 None => Target::Stub {
                     failure: table.failure(&slot.name),
                 },
@@ -167,6 +192,38 @@ mod tests {
                 failure: Some(Failure::Hresult(E_NOTIMPL))
             }
         );
+    }
+
+    #[test]
+    fn a_stubbed_language_handler_passes_exceptions_on() {
+        // Function 1's handler is the thunk through XMemAlloc's slot.
+        let mut t = HostTable::new();
+        t.declare_failure("xmem.dll!XMemAlloc", Failure::Hresult(E_NOTIMPL));
+        let first = |pe: TestPe, t: &HostTable| {
+            let file = pe.build();
+            let exe = Executable::parse(&file).unwrap();
+            SlotPlan::new(&exe, t).unwrap().slots()[0].target
+        };
+        let search = Target::Stub {
+            failure: Some(Failure::Value(EXCEPTION_CONTINUE_SEARCH)),
+        };
+        assert_eq!(first(TestPe::new().with_imports().with_pdata(), &t), search);
+        // Not without the table, nor when the handler is not a thunk.
+        let declared = Target::Stub {
+            failure: Some(Failure::Hresult(E_NOTIMPL)),
+        };
+        assert_eq!(first(TestPe::new().with_imports(), &t), declared);
+        let own = TestPe::new()
+            .with_imports()
+            .with_pdata()
+            .with_handler(TestPe::TEXT_RVA + 0x100);
+        assert_eq!(first(own, &t), declared);
+        // A host function stays one.
+        let host = host_table(&["xmem.dll!XMemAlloc"]);
+        assert!(matches!(
+            first(TestPe::new().with_imports().with_pdata(), &host),
+            Target::Host(_)
+        ));
     }
 
     #[test]

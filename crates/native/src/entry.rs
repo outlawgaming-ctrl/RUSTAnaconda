@@ -138,6 +138,12 @@ pub(crate) fn stub_entry_address() -> u64 {
     anaconda_stub_entry as *const () as u64
 }
 
+/// The address of `anaconda_title_enter`, for the unwind info tests.
+#[cfg(all(windows, test))]
+pub(crate) fn enter_address() -> u64 {
+    anaconda_title_enter as *const () as u64
+}
+
 /// Called by `anaconda_stub_entry` for every call of a stubbed import.
 /// Returns the stub's rax; writes to `action` null to return to the title,
 /// or the frame to abandon to.
@@ -178,6 +184,15 @@ fn innermost_with(stop: Stop) -> *mut EnterFrame {
 #[cfg_attr(not(windows), allow(dead_code))] // used by the Windows fault handler
 pub(crate) fn in_enter() -> bool {
     !INNERMOST.with(Cell::get).is_null()
+}
+
+/// rsp after the prolog of this thread's innermost enter: its establisher
+/// frame, as the system's dispatcher names it.
+#[cfg(windows)]
+pub(crate) fn innermost_rsp() -> Option<u64> {
+    let frame = INNERMOST.with(Cell::get);
+    // SAFETY: INNERMOST holds a live frame or null.
+    (!frame.is_null()).then(|| unsafe { (*frame).rsp })
 }
 
 /// The registers a fault handler sets so the faulting thread resumes in
@@ -227,6 +242,9 @@ fn panic_text(payload: &(dyn Any + Send)) -> String {
     }
 }
 
+// No exception dispatch and no unwind ever crosses enter or the stub entry:
+// their language handlers ([`crate::seh`]) stop the run or end the process
+// first. That is what keeps these declarations, which cannot unwind, true.
 extern "win64" {
     fn anaconda_title_enter(
         target: u64,
@@ -251,6 +269,10 @@ const RETURN_ADDRESS: u64 = 8;
 macro_rules! unwind {
     (proc $name:literal) => {
         concat!(".seh_proc ", $name)
+    };
+    // A language handler ([`crate::seh`]), by its unmangled name.
+    (handler $sym:literal, $flags:literal) => {
+        concat!(".seh_handler ", $sym, ", ", $flags)
     };
     (push $reg:literal) => {
         concat!(".seh_pushreg ", $reg)
@@ -289,6 +311,10 @@ macro_rules! unwind {
 macro_rules! unwind {
     (proc $name:literal) => {
         ".cfi_startproc"
+    };
+    // No SEH dispatcher, so no language handlers.
+    (handler $sym:literal, $flags:literal) => {
+        ""
     };
     (push $reg:literal) => {
         concat!(".cfi_adjust_cfa_offset 8\n.cfi_rel_offset ", $reg, ", 0")
@@ -431,6 +457,7 @@ global_asm!(
     // ---- anaconda_title_enter(target, rcx, rdx, r8, frame) -> rax ----
     function!("anaconda_title_enter"),
     unwind!(proc "anaconda_title_enter"),
+    unwind!(handler "anaconda_enter_exception", "@except, @unwind"),
     "push rbp",
     unwind!(push "rbp"),
     "push rbx",
@@ -500,6 +527,7 @@ global_asm!(
     // ---- anaconda_stub_entry: r10 = &Site, [rsp] = the title's return address ----
     function!("anaconda_stub_entry"),
     unwind!(proc "anaconda_stub_entry"),
+    unwind!(handler "anaconda_host_exception", "@except"),
     concat!("sub rsp, ", stub_alloc!()),
     unwind!(alloc stub_alloc!()),
     unwind!(end_prologue),
