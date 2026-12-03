@@ -32,7 +32,7 @@
 //! of the same instruction.
 //!
 //! The rules it runs by are public ([`access`], [`scalar`], [`vector`],
-//! [`lanes`], [`input`], [`export`], [`memory`]): what an operand names, the opcode tables and the lane a
+//! [`lanes`], [`input`], [`export`], [`memory`], [`launch`]): what an operand names, the opcode tables and the lane a
 //! cross-lane operation reads. `anaconda-shader` lowers by them, so the
 //! shaders and their reference cannot come to differ on a rule.
 
@@ -43,6 +43,7 @@ mod error;
 pub mod export;
 pub mod input;
 pub mod lanes;
+pub mod launch;
 pub mod memory;
 pub mod scalar;
 pub mod vector;
@@ -105,6 +106,9 @@ pub struct Wave64 {
     pub exports: BTreeMap<u8, export::Exported>,
     /// The memory the wave reads (see [`memory`]).
     pub memory: memory::Memory,
+    /// How many lanes the wave was launched with, from lane 0: all 64, or
+    /// fewer for the wave of a draw's one vertex or pixel (see [`launch`]).
+    pub launched: usize,
 }
 
 /// The VGPRs of one half: `vgprs[reg][lane]`, `lane` counted within the
@@ -198,6 +202,7 @@ impl Wave64 {
             attributes: BTreeMap::new(),
             exports: BTreeMap::new(),
             memory: memory::Memory::default(),
+            launched: LANES,
         }
     }
 
@@ -261,7 +266,8 @@ impl Wave64 {
     /// ([`lanes::DPP8_INACTIVE_SOURCE`], [`lanes::PERMUTE_ACROSS_HALVES`],
     /// [`vector::MASK_BIT_OF_DISABLED_LANE`], [`vector::PACKED_NAN`],
     /// [`input::NOT_THE_PRIM_MASK`], [`export::REPEATED`],
-    /// [`memory::DESCRIPTOR`] and [`memory::NOT_GIVEN`]).
+    /// [`memory::DESCRIPTOR`] and [`memory::NOT_GIVEN`]), and those of a
+    /// wave not launched whole ([`launch`]), which come before any other.
     ///
     /// The first five need an active lane and [`export::REPEATED`] an
     /// earlier export, so running `inst` on a new wave finds exactly the
@@ -278,6 +284,9 @@ impl Wave64 {
 
     /// Runs one instruction.
     fn execute(&mut self, inst: &Instruction) -> Result<Flow, Refusal> {
+        if let Some(refusal) = self.launch_refusal(inst) {
+            return Err(refusal);
+        }
         let name = base_name(inst.info.name);
         match inst.encoding {
             Encoding::Sopp => self.program_control(inst, name),

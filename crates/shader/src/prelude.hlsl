@@ -17,11 +17,11 @@ StructuredBuffer<uint> memory : register(t0);
 // The first dword of the wave this thread runs.
 static uint wave_base;
 // The destination's new value by lane, held until every lane has read.
-static uint lane_result[LANES];
+static uint lane_result[HELD];
 // What each lane was sent by ds_permute_b32.
-static uint lane_received[LANES];
-// A lane load's dwords: dword i of each lane at i * LANES + lane.
-static uint lane_loaded[4 * LANES];
+static uint lane_received[HELD];
+// A lane load's dwords: dword i of each lane at i * HELD + lane.
+static uint lane_loaded[4 * HELD];
 
 uint ld(uint index)
 {
@@ -104,11 +104,19 @@ uint2 mem_dword(uint2 address)
     return given ? uint2(value, 1u) : uint2(0u, 0u);
 }
 
+// Whether a lane is active that the wave was not launched with: one past
+// the lanes the state holds (see emit.rs, `Emitter::instruction`).
+bool outside_launched()
+{
+    uint2 exec = pair(EXEC);
+    return (exec.x & ~LAUNCHED_LOW) != 0u || (exec.y & ~LAUNCHED_HIGH) != 0u;
+}
+
 // An export's source: each lane of `exec` the VGPR at `from`, and 0 in
 // the others, into the lanes at `at`.
 void export_lanes(uint at, uint from, uint2 exec)
 {
-    [loop] for (uint lane = 0u; lane < LANES; lane++)
+    [loop] for (uint lane = 0u; lane < HELD; lane++)
     {
         st(at + lane, lane_bit(exec, lane) ? ld(from + lane) : 0u);
     }
@@ -117,7 +125,7 @@ void export_lanes(uint at, uint from, uint2 exec)
 // Writes the lanes of `written` their results, into the VGPR at `first`.
 void write_lanes(uint first, uint2 written)
 {
-    [loop] for (uint lane = 0u; lane < LANES; lane++)
+    [loop] for (uint lane = 0u; lane < HELD; lane++)
     {
         if (lane_bit(written, lane))
         {
@@ -126,11 +134,11 @@ void write_lanes(uint first, uint2 written)
     }
 }
 
-// Dword `from / LANES` of a lane load into the VGPR at `first`, in the
+// Dword `from / HELD` of a lane load into the VGPR at `first`, in the
 // lanes of `exec`.
 void write_loaded(uint first, uint from, uint2 exec)
 {
-    [loop] for (uint lane = 0u; lane < LANES; lane++)
+    [loop] for (uint lane = 0u; lane < HELD; lane++)
     {
         if (lane_bit(exec, lane))
         {
@@ -141,7 +149,7 @@ void write_loaded(uint first, uint from, uint2 exec)
 
 void clear_received()
 {
-    [loop] for (uint lane = 0u; lane < LANES; lane++)
+    [loop] for (uint lane = 0u; lane < HELD; lane++)
     {
         lane_received[lane] = 0u;
     }

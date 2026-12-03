@@ -10,10 +10,11 @@ mod corpus;
 #[cfg(windows)]
 mod warp;
 
-use anaconda_shader::{lower, Stop};
+use anaconda_shader::{lower, lower_lane, Lowered, Stop};
+use anaconda_wave::launch::{packing_difference, CROSSES_UNLAUNCHED, LANE_NOT_LAUNCHED};
 use anaconda_wave::scalar::{EXEC_OPS, PURE};
 use anaconda_wave::vector::{Lanewise, COMPARES, LANEWISE};
-use anaconda_wave::{Error, LANES};
+use anaconda_wave::{Error, Refusal, LANES};
 
 /// Instructions in the interpreter's tests when this was written; the
 /// corpus reads them from that file's source, and a change of its layout
@@ -33,7 +34,8 @@ fn the_corpus_is_the_interpreters_tests_and_every_program_lowers() {
     let mut named = String::new();
     for program in &programs {
         let lowered = lower(program, corpus::STEP_LIMIT);
-        for stop in lowered.stops() {
+        let lane_form = lower_lane(program, corpus::STEP_LIMIT);
+        for stop in lowered.stops().iter().chain(lane_form.stops()) {
             assert!(
                 !matches!(stop, Stop::NotLowered { .. }),
                 "{program:#x?}: the interpreter runs what the translator does not: {stop}"
@@ -67,22 +69,90 @@ fn the_corpus_is_the_interpreters_tests_and_every_program_lowers() {
 #[test]
 fn a_shader_names_each_stop_as_the_interpreter_does() {
     // However a wave stops on the interpreter, but for the step limit,
-    // the shader has that stop to give.
-    let worlds = corpus::worlds();
+    // the shader has that stop to give: a whole wave in the wave form, and
+    // a lane alone in the form of one lane.
+    type Form = fn(&[u32], u32) -> Lowered;
+    let forms: [(Form, _); 2] = [
+        (lower, corpus::worlds()),
+        (lower_lane, corpus::lone_worlds()),
+    ];
     for program in corpus::programs() {
-        let lowered = lower(&program, corpus::STEP_LIMIT);
-        for world in &worlds {
-            let limit = u64::from(corpus::STEP_LIMIT);
-            let stopped = match world.clone().run(&program, limit) {
-                Err(Error::StepLimit { .. }) | Ok(_) => continue,
-                Err(stopped) => Stop::Program(stopped),
-            };
-            assert!(
-                lowered.stops().contains(&stopped),
-                "{program:#x?}: {stopped} is not in {:?}",
-                lowered.stops()
-            );
+        for (form, worlds) in &forms {
+            let lowered = form(&program, corpus::STEP_LIMIT);
+            let launched = lowered.layout.lanes();
+            for world in worlds {
+                let limit = u64::from(corpus::STEP_LIMIT);
+                let stopped = match world.clone().run(&program, limit) {
+                    Err(Error::StepLimit { .. }) | Ok(_) => continue,
+                    Err(stopped) => Stop::Program(stopped),
+                };
+                assert!(
+                    lowered.stops().contains(&stopped),
+                    "{program:#x?}, {launched} lanes: {stopped} is not in {:?}",
+                    lowered.stops()
+                );
+            }
         }
+    }
+}
+
+/// How many lanes alone of the worlds end `program` with `refusal`, and
+/// how many run it whole.
+fn alone(program: &[u32], refusal: Refusal) -> (usize, usize) {
+    let runs = corpus::lone_worlds().into_iter().map(|mut lane| {
+        assert_eq!(lane.launched, 1);
+        lane.run(program, u64::from(corpus::STEP_LIMIT))
+    });
+    let (mut refused, mut whole) = (0, 0);
+    for ran in runs {
+        match ran {
+            Err(Error::Refused { refusal: why, .. }) if why == refusal => refused += 1,
+            Ok(_) => whole += 1,
+            Err(_) => {}
+        }
+    }
+    (refused, whole)
+}
+
+#[test]
+fn lanes_alone_run_the_shapes_and_stop_where_a_wave_of_one_lane_must() {
+    let lanes = corpus::lone_worlds().len();
+    assert_eq!(lanes, corpus::worlds().len() * corpus::ALONE.len());
+    // The vertex shape runs in every lane; the pixel shape where the
+    // world's M0 is its primitive mask and no NaN is packed.
+    assert_eq!(alone(corpus::VERTEX_SHAPE, LANE_NOT_LAUNCHED), (0, lanes));
+    let (_, pixels) = alone(corpus::PIXEL_SHAPE, LANE_NOT_LAUNCHED);
+    assert!(pixels > lanes / 4, "{pixels} of {lanes}");
+    // s_mov_b64 exec, -1 then a lane instruction: no lane alone runs it.
+    let widened = [0xbefe_04c1, 0x7e02_0287, 0xbf81_0000];
+    assert_eq!(alone(&widened, LANE_NOT_LAUNCHED), (lanes, 0));
+    // ds_swizzle_b32 onto its own source: whatever the lane holds.
+    let crossing = [0xd8d4_401f, 0x0000_0000, 0xbf81_0000];
+    assert_eq!(alone(&crossing, CROSSES_UNLAUNCHED), (lanes, 0));
+    for program in [&widened[..], &crossing] {
+        assert!(corpus::programs().iter().any(|p| p == program));
+    }
+}
+
+#[test]
+fn a_lane_of_the_shapes_hands_on_the_same_alone_as_in_its_wave() {
+    for (name, shape) in [
+        ("vertex", corpus::VERTEX_SHAPE),
+        ("pixel", corpus::PIXEL_SHAPE),
+    ] {
+        let mut compared = 0;
+        for (index, world) in corpus::worlds().iter().enumerate() {
+            match packing_difference(shape, world, u64::from(corpus::STEP_LIMIT)) {
+                Ok(lane) => {
+                    assert_eq!(lane, None, "{name} shape, world {index}");
+                    compared += usize::from(world.exec != 0);
+                }
+                // A world whose M0 is not its mask, or that packs a NaN.
+                Err(Error::Refused { .. }) => {}
+                Err(other) => panic!("{name} shape, world {index}: {other}"),
+            }
+        }
+        assert!(compared > 1, "{name} shape: {compared} worlds compared");
     }
 }
 

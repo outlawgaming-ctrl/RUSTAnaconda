@@ -5,7 +5,9 @@
 use anaconda_harness::require_game;
 use anaconda_rdna::{Program, Wave};
 use anaconda_shader::container::read;
-use anaconda_shader::lower;
+use anaconda_shader::{lower, lower_lane, Stop};
+use anaconda_wave::launch::{CROSSES_UNLAUNCHED, MASK_AS_NUMBER};
+use anaconda_wave::Error;
 
 /// The step limit the shaders are lowered with: only the stops are read.
 const STEP_LIMIT: u32 = 1 << 16;
@@ -40,8 +42,19 @@ fn every_shader_container_in_the_executables_reads_and_decodes() {
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap_or_else(|e| panic!("container at {at:#x}: {e}"));
             let stops = lower(&shader.program, STEP_LIMIT).stops().len();
+            // The instructions a draw's form of one lane never runs.
+            let lane = lower_lane(&shader.program, STEP_LIMIT);
+            let never = lane.stops().iter().filter_map(|stop| match stop {
+                Stop::Program(Error::Refused {
+                    instruction,
+                    refusal,
+                    ..
+                }) if [CROSSES_UNLAUNCHED, MASK_AS_NUMBER].contains(refusal) => Some(instruction),
+                _ => None,
+            });
+            let never: Vec<_> = never.collect();
             eprintln!(
-                "container at {at:#x}: hardware stage {}, {} dwords, {} instructions, {stops} the translator stops at",
+                "container at {at:#x}: hardware stage {}, {} dwords, {} instructions, {stops} the translator stops at; one lane never runs {never:?}",
                 shader.hardware_stage,
                 shader.program.len(),
                 decoded.len()

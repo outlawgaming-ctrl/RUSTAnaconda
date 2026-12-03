@@ -6,7 +6,7 @@
 //! interpreter runs, every modifier, and every word it refuses.
 
 use anaconda_measure::{Hatch, HatchTally};
-use anaconda_shader::{lower, memory_image, Lowered, Stop};
+use anaconda_shader::{lower, lower_lane, memory_image, Lowered, Stop};
 use anaconda_wave::memory::Memory;
 use anaconda_wave::{Wave64, HALF_LANES, LANES, SGPRS, VGPRS};
 
@@ -61,6 +61,19 @@ pub const VERTEX_SHAPE: &[u32] = &[
     0x0003_0201,
     0xf800_020f,
     0x0706_0504,
+    ENDPGM,
+];
+
+/// A pixel shader's shape, after it has copied its primitive mask to M0
+/// (the worlds give M0 already): two attribute channels packed into half
+/// floats and exported as a colour. exp mrt0 v0, v0, off, off done compr
+/// vm.
+pub const PIXEL_SHAPE: &[u32] = &[
+    0xc80a_0002,
+    0xc80e_0102,
+    0x5e00_0702,
+    0xf800_1c03,
+    0x0000_0000,
     ENDPGM,
 ];
 
@@ -173,18 +186,13 @@ pub const FLOWS: &[&[u32]] = &[
     &[0xdac8_0000, 0x0000_0002, ENDPGM],
     &[0x7e00_02ea, 0x0539_7700, ENDPGM],
     &[0xd777_0000, 0x0004_0100, ENDPGM],
-    // A pixel shader's shape, after it has copied its primitive mask to
-    // M0 (the worlds give M0 already): two attribute channels packed into
-    // half floats and exported as a colour. exp mrt0 v0, v0, off, off done
-    // compr vm.
-    &[
-        0xc80a_0002,
-        0xc80e_0102,
-        0x5e00_0702,
-        0xf800_1c03,
-        0x0000_0000,
-        ENDPGM,
-    ],
+    PIXEL_SHAPE,
+    // s_mov_b64 exec, -1, then a lane instruction: v_mov_b32 v1, 7, and
+    // one the interpreter refuses whatever a wave holds (v_add_f32 v0, v1,
+    // v2). A wave launched with one lane stops at either for the lanes
+    // that were not launched.
+    &[0xbefe_04c1, 0x7e02_0287, ENDPGM],
+    &[0xbefe_04c1, 0x0600_0501, ENDPGM],
     // A target exported twice, and a position after the done one: exp
     // param0 v4, v5, v6, v7 twice; exp pos0 v1, v2, v3, v0 done then exp
     // pos1 v0, v0, v0, v0 done.
@@ -465,58 +473,87 @@ pub fn worlds() -> Vec<Wave64> {
         .collect()
 }
 
-/// Runs every program on every world, on the interpreter and as a lowered
-/// shader, and compares all a wave holds and how its run ended.
-///
-/// `run` runs a shader on the waves whose states are given end to end, one
-/// thread a wave, with the memory image given, and gives the states back.
+/// The lanes of each world that are also run alone, as a draw runs a
+/// vertex or a pixel: the ends of both halves and lanes between, active in
+/// some worlds and not in others.
+pub const ALONE: [usize; 7] = [0, 2, 9, 31, 32, 47, 63];
+
+/// Each lane of [`ALONE`] of each world as a wave of its own.
+pub fn lone_worlds() -> Vec<Wave64> {
+    let worlds = worlds();
+    let lanes = worlds
+        .iter()
+        .flat_map(|world| ALONE.map(|lane| world.alone(lane)));
+    lanes.collect()
+}
+
+/// A shader runner: runs a shader on the waves whose states are given end
+/// to end, one thread a wave, with the memory image given, and gives the
+/// states back.
 // Only the WARP test has something to run a shader on.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn check_all(mut run: impl FnMut(&Lowered, &[u32], &[u32], usize) -> Vec<u32>) {
-    let worlds = worlds();
+pub trait Run: FnMut(&Lowered, &[u32], &[u32], usize) -> Vec<u32> {}
+impl<F: FnMut(&Lowered, &[u32], &[u32], usize) -> Vec<u32>> Run for F {}
+
+/// Runs every program on every world, on the interpreter and as a lowered
+/// shader, and compares all a wave holds and how its run ended: the whole
+/// waves in the wave form, then lanes alone in the form of one lane.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn check_all(mut run: impl Run) {
+    let (whole, alone) = (worlds(), lone_worlds());
     let image = memory_image(&memory());
     for program in programs() {
-        let lowered = lower(&program, STEP_LIMIT);
-        let before: Vec<u32> = worlds
-            .iter()
-            .flat_map(|world| lowered.layout.store(world))
-            .collect();
-        let after = run(&lowered, &before, &image, worlds.len());
-        assert_eq!(after.len(), before.len(), "{program:#x?}: states back");
+        let wave_form = lower(&program, STEP_LIMIT);
+        check(&wave_form, &program, &whole, &image, &mut run);
+        let lane_form = lower_lane(&program, STEP_LIMIT);
+        check(&lane_form, &program, &alone, &image, &mut run);
+    }
+}
 
-        let tally = HatchTally::new();
-        let mut stopped = 0;
-        let states = after.chunks_exact(lowered.layout.wave_dwords());
-        for (index, (world, state)) in worlds.iter().zip(states).enumerate() {
-            let mut expected = world.clone();
-            let ran = expected
-                .run(&program, u64::from(STEP_LIMIT))
-                .map_err(Stop::Program);
-            stopped += u64::from(ran.is_err());
-            let mut shader = world.clone();
-            lowered.layout.load(state, &mut shader);
-            let at = format!("{program:#x?}, world {index}");
-            assert_eq!(lowered.outcome(state, &tally), ran, "{at}: outcome");
-            assert_eq!(shader.sgprs, expected.sgprs, "{at}: SGPRs");
-            assert_eq!(shader.vcc, expected.vcc, "{at}: VCC");
-            assert_eq!(shader.exec, expected.exec, "{at}: EXEC");
-            assert_eq!(shader.m0, expected.m0, "{at}: M0");
-            assert_eq!(shader.scc, expected.scc, "{at}: SCC");
-            assert_eq!(shader.exports, expected.exports, "{at}: exports");
-            for reg in 0..=u8::MAX {
-                for lane in 0..LANES {
-                    assert_eq!(
-                        shader.vgpr(reg, lane),
-                        expected.vgpr(reg, lane),
-                        "{at}: v{reg} lane {lane}"
-                    );
-                }
+/// Runs `program`, lowered as `lowered`, on `worlds` both ways and
+/// compares them.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn check(lowered: &Lowered, program: &[u32], worlds: &[Wave64], image: &[u32], run: &mut impl Run) {
+    let before: Vec<u32> = worlds
+        .iter()
+        .flat_map(|world| lowered.layout.store(world))
+        .collect();
+    let after = run(lowered, &before, image, worlds.len());
+    assert_eq!(after.len(), before.len(), "{program:#x?}: states back");
+
+    let tally = HatchTally::new();
+    let mut stopped = 0;
+    let states = after.chunks_exact(lowered.layout.wave_dwords());
+    for (index, (world, state)) in worlds.iter().zip(states).enumerate() {
+        let mut expected = world.clone();
+        let ran = expected
+            .run(program, u64::from(STEP_LIMIT))
+            .map_err(Stop::Program);
+        stopped += u64::from(ran.is_err());
+        let mut shader = world.clone();
+        lowered.layout.load(state, &mut shader);
+        let held = lowered.layout.lanes();
+        let at = format!("{program:#x?}, {held} lanes, world {index}");
+        assert_eq!(lowered.outcome(state, &tally), ran, "{at}: outcome");
+        assert_eq!(shader.sgprs, expected.sgprs, "{at}: SGPRs");
+        assert_eq!(shader.vcc, expected.vcc, "{at}: VCC");
+        assert_eq!(shader.exec, expected.exec, "{at}: EXEC");
+        assert_eq!(shader.m0, expected.m0, "{at}: M0");
+        assert_eq!(shader.scc, expected.scc, "{at}: SCC");
+        assert_eq!(shader.exports, expected.exports, "{at}: exports");
+        for reg in 0..=u8::MAX {
+            for lane in 0..LANES {
+                assert_eq!(
+                    shader.vgpr(reg, lane),
+                    expected.vgpr(reg, lane),
+                    "{at}: v{reg} lane {lane}"
+                );
             }
         }
-        assert_eq!(
-            tally.get(Hatch::ShaderStopped),
-            stopped,
-            "{program:#x?}: every stopped wave is counted"
-        );
     }
+    assert_eq!(
+        tally.get(Hatch::ShaderStopped),
+        stopped,
+        "{program:#x?}: every stopped wave is counted"
+    );
 }

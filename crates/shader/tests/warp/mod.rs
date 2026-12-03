@@ -11,7 +11,7 @@ use anaconda_d3d12::gpu::blit::{buffer_desc, committed, transition};
 use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
-use anaconda_shader::{lower, Lowered, ENTRY, PROFILE};
+use anaconda_shader::{lower, lower_lane, Lowered, ENTRY, PROFILE};
 use std::ffi::{c_void, CString};
 use windows::core::{s, Interface, PCSTR};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
@@ -44,12 +44,15 @@ fn every_program_leaves_each_wave_as_the_interpreter_does() {
     let root = root_signature(&gpu);
     // Every shader the host's compiler refuses, before any is run: one run
     // of the test names them all.
-    let refused: Vec<String> = corpus::programs()
-        .iter()
-        .filter_map(|program| {
-            let lowered = lower(program, corpus::STEP_LIMIT);
+    let programs = corpus::programs();
+    let lowerings = programs.iter().flat_map(|program| {
+        [lower, lower_lane].map(|form| (program, form(program, corpus::STEP_LIMIT)))
+    });
+    let refused: Vec<String> = lowerings
+        .filter_map(|(program, lowered)| {
             let error = compile(&lowered).err()?;
-            Some(format!("{program:#x?}: {error}"))
+            let held = lowered.layout.lanes();
+            Some(format!("{program:#x?}, {held} lanes: {error}"))
         })
         .collect();
     assert!(refused.is_empty(), "{}", refused.join("\n"));
