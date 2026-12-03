@@ -906,16 +906,18 @@ extern "win64" fn xg_create_texture_computer(
 /// resource's first byte. A copy that cannot be done (a layout that is not
 /// rows, a format with no size, a second plane, a subresource the texture
 /// does not have, pitches smaller than the rows) copies nothing, is named
-/// on stderr and is counted.
+/// on stderr and is counted. The pitches are 32-bit: the title stores only
+/// the low half of their stack slots (run 44).
 extern "win64" fn copy_into_subresource(
     this: *const TextureComputer,
     destination: *mut u8,
     plane: u32,
     subresource: u32,
     source: *const u8,
-    row_pitch: u64,
-    slice_pitch: u64,
+    row_pitch: u32,
+    slice_pitch: u32,
 ) -> u32 {
+    let (row_pitch, slice_pitch) = (u64::from(row_pitch), u64::from(slice_pitch));
     // SAFETY: an object `xg_create_texture_computer` made.
     let desc = Description::from_bytes(unsafe { &(*this).desc });
     let place = match (Layout::from_field(desc.layout), texel(desc.format)) {
@@ -1868,7 +1870,12 @@ mod tests {
         // Mip 0's rows are 3 apart in the source; mip 1 is the fifth byte.
         let (source, mut resource) = ([1u8, 2, 0xee, 3, 4], [0u8; 6]);
         let to = resource.as_mut_ptr();
-        assert_eq!(copy(computer, to, 0, 0, source.as_ptr(), 3, 0), S_OK);
+        // The pitches' stack slots keep a stale high half (run 44).
+        let stale = 1 << 32;
+        assert_eq!(
+            copy(computer, to, 0, 0, source.as_ptr(), stale | 3, stale),
+            S_OK
+        );
         assert_eq!(copy(computer, to, 0, 1, [5u8].as_ptr(), 1, 0), S_OK);
         assert_eq!(resource, [1, 2, 3, 4, 5, 0]);
         let wrong = [9u8; 5];
