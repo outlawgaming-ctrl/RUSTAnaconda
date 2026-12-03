@@ -1,0 +1,17 @@
+[package]
+name = "anaconda-pipeline"
+description = "The console's pipeline state streams, headless: walks a stream subobject by subobject, decodes every type whose layout is established, and makes an unknown type, a truncated record or a pipeline that is neither graphics nor compute an error. No window, sound or GPU."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# The layout check: the tests' generated records against the host's own
+# D3D12 structures.
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.61", features = [
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D12",
+  "Win32_Graphics_Dxgi_Common",
+] }
