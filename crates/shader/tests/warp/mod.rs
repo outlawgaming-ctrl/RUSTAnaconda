@@ -96,6 +96,10 @@ fn root_signature(gpu: &GpuContext) -> ID3D12RootSignature {
 /// (`anaconda_d3d12::gpu::blit`, whose compile is its own), or the
 /// compiler's messages.
 fn compile(lowered: &Lowered) -> Result<ID3DBlob, String> {
+    compile_with(lowered, D3DCOMPILE_OPTIMIZATION_LEVEL3)
+}
+
+fn compile_with(lowered: &Lowered, flags: u32) -> Result<ID3DBlob, String> {
     let (entry, profile) = (CString::new(ENTRY).unwrap(), CString::new(PROFILE).unwrap());
     let mut code = None;
     let mut errors = None;
@@ -110,7 +114,7 @@ fn compile(lowered: &Lowered) -> Result<ID3DBlob, String> {
             None,
             PCSTR(entry.as_ptr() as *const u8),
             PCSTR(profile.as_ptr() as *const u8),
-            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            flags,
             0,
             &mut code,
             Some(&mut errors),
@@ -230,4 +234,123 @@ fn run(
         readback.Unmap(0, Some(&none));
         after
     }
+}
+
+// TEMPORARY (removed before the PR is ready): which form of the loop FXC
+// accepts for the programs it refuses.
+#[test]
+fn zz_probe_fxc_forms() {
+    use windows::Win32::Graphics::Direct3D::Fxc::{
+        D3DCOMPILE_OPTIMIZATION_LEVEL0, D3DCOMPILE_OPTIMIZATION_LEVEL1,
+        D3DCOMPILE_SKIP_OPTIMIZATION,
+    };
+    let ifs = |hlsl: &str, chain: bool| {
+        let mut first = true;
+        hlsl.lines()
+            .map(|line| {
+                let t = line.trim();
+                if t == "switch (pc)" {
+                    String::new()
+                } else if let Some(n) = t.strip_prefix("case ").and_then(|r| r.strip_suffix(":")) {
+                    let head = if chain && !first { "else if" } else { "if" };
+                    first = false;
+                    format!("{head} (pc == {n}) {{")
+                } else if t == "break;" {
+                    "}".to_string()
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    type Form = Box<dyn Fn(&str) -> String>;
+    let forms: Vec<(&str, Form, u32)> = vec![
+        (
+            "as is",
+            Box::new(|h| h.to_string()),
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+        ),
+        (
+            "O0",
+            Box::new(|h| h.to_string()),
+            D3DCOMPILE_OPTIMIZATION_LEVEL0,
+        ),
+        (
+            "O1",
+            Box::new(|h| h.to_string()),
+            D3DCOMPILE_OPTIMIZATION_LEVEL1,
+        ),
+        (
+            "skip opt",
+            Box::new(|h| h.to_string()),
+            D3DCOMPILE_SKIP_OPTIMIZATION,
+        ),
+        (
+            "ifs",
+            Box::new(move |h| ifs(h, false)),
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+        ),
+        (
+            "else ifs",
+            Box::new(move |h| ifs(h, true)),
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+        ),
+        (
+            "no [loop]",
+            Box::new(|h| h.replace("[loop] while", "while")),
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+        ),
+        (
+            "[forcecase]",
+            Box::new(|h| h.replace("switch (pc)", "[forcecase] switch (pc)")),
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+        ),
+        (
+            "[branch]",
+            Box::new(|h| h.replace("switch (pc)", "[branch] switch (pc)")),
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+        ),
+        (
+            "[call]",
+            Box::new(|h| h.replace("switch (pc)", "[call] switch (pc)")),
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+        ),
+        (
+            "[flatten]",
+            Box::new(|h| h.replace("switch (pc)", "[flatten] switch (pc)")),
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+        ),
+        (
+            "pc copy",
+            Box::new(|h| h.replace("switch (pc)", "uint here = pc;\nswitch (here)")),
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+        ),
+        (
+            "for loop",
+            Box::new(|h| {
+                h.replace(
+                    "[loop] while (stop == RUNNING)",
+                    "[loop] for (uint turn = 0u; turn <= STEP_LIMIT && stop == RUNNING; turn++)",
+                )
+            }),
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+        ),
+    ];
+    let mut report = String::new();
+    for program in corpus::programs() {
+        let lowered = lower(&program, corpus::STEP_LIMIT);
+        if compile(&lowered).is_ok() {
+            continue;
+        }
+        for (name, form, flags) in &forms {
+            let mut changed = lowered.clone();
+            changed.hlsl = form(&lowered.hlsl);
+            let result = compile_with(&changed, *flags)
+                .map(|_| ())
+                .map_err(|e| e.replace("\n", " "));
+            report += &format!("PROBE {:#x} {name}: {result:?}\n", program[0]);
+        }
+    }
+    panic!("{report}");
 }
