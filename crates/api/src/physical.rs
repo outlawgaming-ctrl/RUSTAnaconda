@@ -16,6 +16,9 @@ use std::sync::Mutex;
 
 /// The console's physical page: 64 KiB.
 const PAGE: u64 = 1 << 16;
+/// A page's number is its first 4 KiB frame's: the title keeps `number >>
+/// 4` and gives back `(number >> 4) << 4` (run 43c), so numbers step by 16.
+const FRAMES_PER_PAGE: u64 = PAGE >> 12;
 
 /// One allocation: pages `first..first + count`, backed by one section.
 struct Section {
@@ -126,7 +129,7 @@ extern "win64" fn allocate(_attributes: u64, count: *mut u64, pages: *mut u64) -
     });
     for i in 0..n {
         // SAFETY: the title's array of `*count` page numbers.
-        unsafe { *pages.add(i as usize) = first + i };
+        unsafe { *pages.add(i as usize) = (first + i) * FRAMES_PER_PAGE };
     }
     1
 }
@@ -141,11 +144,15 @@ extern "win64" fn map(address: *mut c_void, count: u64, pages: *const u64) -> *m
         return std::ptr::null_mut();
     }
     // SAFETY: the title's array of `count` page numbers.
-    let pages = unsafe { std::slice::from_raw_parts(pages, count as usize) };
+    let numbers = unsafe { std::slice::from_raw_parts(pages, count as usize) };
+    if numbers.iter().any(|n| n % FRAMES_PER_PAGE != 0) {
+        return std::ptr::null_mut();
+    }
+    let pages: Vec<u64> = numbers.iter().map(|n| n / FRAMES_PER_PAGE).collect();
     let mut guard = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
     let p = &mut *guard;
     let mut at = address as u64;
-    for (page, n) in runs(pages) {
+    for (page, n) in runs(&pages) {
         let Some(section) = p
             .sections
             .iter()
@@ -364,7 +371,9 @@ mod tests {
         let mut pages = [0u64; 4];
         assert_eq!(allocate(0x280, &mut n, pages.as_mut_ptr()), 1);
         assert_eq!(n, 4);
-        assert_eq!(pages[1..], [pages[0] + 1, pages[0] + 2, pages[0] + 3]);
+        // Numbered as 4 KiB frames, 16 to a page (run 43c).
+        assert_eq!(pages[0] % 16, 0);
+        assert_eq!(pages[1..], [pages[0] + 16, pages[0] + 32, pages[0] + 48]);
         // The last page first, then the first two out of order: three views
         // in the second range.
         assert_eq!(map(base, 1, pages[3..].as_ptr()), base);
@@ -380,6 +389,8 @@ mod tests {
         }
         // A page cannot be mapped twice over the same place.
         assert!(map(base, 1, pages[3..].as_ptr()).is_null());
+        // A number inside a page names no page.
+        assert!(map(base, 1, [pages[0] + 1].as_ptr()).is_null());
     }
 
     #[cfg(windows)]
@@ -408,6 +419,28 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn on_windows_scattered_pages_map_one_at_a_time_and_may_repeat() {
+        // Two pages through the title's own arithmetic, `(n >> 4) << 4`
+        // (run 43c): each keeps its own memory.
+        let two = super::super::xmem::virtual_alloc_for_test(
+            std::ptr::null_mut(),
+            2 << 16,
+            0x2040_2000,
+            0x23,
+            0x2004,
+        );
+        assert!(!two.is_null());
+        let mut n = 2;
+        let mut got = [0u64; 2];
+        assert_eq!(allocate(0x380, &mut n, got.as_mut_ptr()), 1);
+        let kept = got.map(|p| (p >> 4) << 4);
+        let places = [two as u64, two as u64 + (1 << 16)];
+        assert_eq!(map_scatter(places.as_ptr(), 2, kept.as_ptr()), 1);
+        // SAFETY: two mapped read-write pages.
+        unsafe {
+            *(places[0] as *mut u64) = 5;
+            assert_eq!(*(places[1] as *const u64), 0);
+        }
+
         let at = super::super::xmem::virtual_alloc_for_test(
             std::ptr::null_mut(),
             3 << 16,
