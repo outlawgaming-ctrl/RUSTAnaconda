@@ -1,6 +1,6 @@
 # Design: memory, streaming and the build order
 
-RUSTAnaconda is a static recompiler for Xbox Series X|S software: a large
+RUSTAnaconda is a static recompiler for next gen console software: a large
 current-generation game (installs of 100 to 200 GB) on a console with one
 unified memory pool, running as a native PC program. This file is the plan
 every change is checked against. Section numbers (§2.1 and so on) are used in
@@ -103,7 +103,7 @@ one shared pool work on that split without copying everything every frame.
   names: a rule that marks views stale is correctness, a cache of unmapped
   ranges is performance, and only a texture drawn in place of the real one
   is a placeholder.
-- Ray tracing: the console's BVH builder library (`XboxBvhBuilder.dll`) is
+- Ray tracing: the console's BVH builder library is
   itself a set of compute programs, and titles may traverse the console's
   BVH nodes in their own compute shaders with the GPU's intersect
   instruction, rather than through a host ray tracing API. Serve the builder

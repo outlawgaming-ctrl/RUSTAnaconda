@@ -1,4 +1,4 @@
-//! The title's graphics device (§5 step 3): `D3D12XboxCreateDevice` gives a
+//! The title's graphics device (§5 step 3): the console's device-creation call gives a
 //! device object so the title's start-up gets past device creation and a
 //! run shows, method by method, what the translator must serve first.
 //!
@@ -338,7 +338,7 @@ static VTABLES: [Vtable; KINDS.len()] = [
     list_vtable(),
 ];
 
-/// `D3D12XboxCreateDevice(adapter, parameters, riid, out)`: the one device,
+/// The device-creation call `(adapter, parameters, riid, out)`: the one device,
 /// for any interface, its parameters named on stderr.
 // shortcut: any interface id is taken as the device interface and the
 // parameters are only logged; check both when the translator serves the
@@ -363,7 +363,7 @@ extern "win64" fn create_device(
     S_OK
 }
 
-/// Serves `D3D12XboxCreateDevice`.
+/// Serves the console's device-creation call.
 pub(crate) fn serve<'a>(table: &mut HostTable, dlls: impl IntoIterator<Item = &'a ImportDll>) {
     for slot in slots(dlls) {
         let name = slot.name.to_ascii_lowercase();

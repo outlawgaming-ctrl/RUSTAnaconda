@@ -4,7 +4,7 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
 
 ## RustXenon
 
-- Project: https://github.com/mobdon/RustXenon (the owner's own Xbox 360
+- Project: https://github.com/mobdon/RustXenon (the owner's own previous-generation console
   recompiler)
 - Licence: MIT, Copyright (c) 2026 mobdon. Same text as this repository's
   [LICENSE](LICENSE).

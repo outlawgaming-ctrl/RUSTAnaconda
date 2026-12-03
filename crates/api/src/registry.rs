@@ -16,8 +16,8 @@ const OEM_KEY: &str = r"software\microsoft\windows nt\currentversion\oem";
 const OEM_HANDLE: u64 = 0x0000_0000_0e30_0001;
 /// The value under it naming the console model.
 const CONSOLE_MODE: &str = "consolemode";
-/// The model the host presents: the Series X console.
-const SERIES_X: u32 = 0x64;
+/// The model the host presents: the higher-spec next gen console.
+const HIGH_MODEL: u32 = 0x64;
 
 const ERROR_SUCCESS: u32 = 0;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -87,7 +87,7 @@ extern "win64" fn reg_query_value_ex_w(
         if room < DWORD_SIZE {
             return ERROR_MORE_DATA;
         }
-        data.cast::<u32>().write_unaligned(SERIES_X);
+        data.cast::<u32>().write_unaligned(HIGH_MODEL);
     }
     ERROR_SUCCESS
 }
@@ -151,7 +151,7 @@ mod tests {
             (&mut value as *mut u32).cast(),
             &mut size,
         );
-        assert_eq!((got, kind, value, size), (0, REG_DWORD, SERIES_X, 4));
+        assert_eq!((got, kind, value, size), (0, REG_DWORD, HIGH_MODEL, 4));
         assert_eq!(reg_close_key(key), 0);
     }
 

@@ -1,6 +1,6 @@
 # RUSTAnaconda
 
-A static recompiler for Xbox Series X|S software, written in Rust.
+A static recompiler for next gen console software, written in Rust.
 
 The console's CPU is x86-64, like a PC's, so the hard part is not the
 instructions: it is the platform. The console has one 16 GB memory pool that

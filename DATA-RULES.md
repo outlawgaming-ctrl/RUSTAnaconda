@@ -1,6 +1,6 @@
 # Data rules
 
-RUSTAnaconda is a general Xbox Series X|S recompiler. It works only from the
+RUSTAnaconda is a general next gen console recompiler. It works only from the
 player's own legally obtained copy of a game. These rules apply to every
 commit, branch, issue, pull request and release.
 
@@ -31,7 +31,7 @@ not permission: check `git status` before every commit.
   character: not code, comments, file or folder names, commit messages,
   branch names, issue titles, pull request text or release notes.
 - Per-game files are named by the SHA-256 of the main executable.
-- The project is described as a general Xbox Series X|S recompiler.
+- The project is described as a general next gen console recompiler.
 
 ## What per-game config may be in git
 
