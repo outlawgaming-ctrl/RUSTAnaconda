@@ -46,6 +46,8 @@ dependencies = [
  "anaconda-measure",
  "anaconda-memory",
  "anaconda-native",
+ "anaconda-pipeline",
+ "anaconda-shader",
  "anaconda-texture",
  "miniz_oxide 0.8.9",
  "windows-sys 0.59.0",

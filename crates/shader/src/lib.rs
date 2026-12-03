@@ -51,6 +51,11 @@ pub const ENTRY: &str = "main";
 /// and no 64-bit integers, so every Direct3D 12 driver runs it.
 pub const PROFILE: &str = "cs_5_0";
 
+/// What [`Lowered::stops_by_name`] calls a word that does not decode.
+pub const UNDECODED: &str = "(undecoded word)";
+/// What it calls a branch outside the program.
+pub const OTHER_STOP: &str = "(branch outside the program)";
+
 /// The helpers every lowered shader starts with.
 const PRELUDE: &str = include_str!("prelude.hlsl");
 /// Spaces a nested block is indented by.
@@ -227,6 +232,26 @@ impl Lowered {
         &self.reasons
     }
 
+    /// [`stops`](Lowered::stops) counted by what stops the wave: the
+    /// mnemonic of an instruction that is refused or not lowered, or the
+    /// kind of fault in the program. This is the list of what the
+    /// translator still owes the program.
+    pub fn stops_by_name(&self) -> BTreeMap<&str, usize> {
+        let mut counts = BTreeMap::new();
+        for stop in &self.reasons {
+            let name = match stop {
+                Stop::Program(Error::Refused { instruction, .. })
+                | Stop::NotLowered { instruction, .. } => {
+                    instruction.split_whitespace().next().unwrap_or_default()
+                }
+                Stop::Program(Error::Decode(_)) => UNDECODED,
+                _ => OTHER_STOP,
+            };
+            *counts.entry(name).or_default() += 1;
+        }
+        counts
+    }
+
     /// How the wave whose `state` the shader left ran: the number of
     /// instructions, as `Wave64::run` gives it, or why the wave stopped.
     /// A stopped wave keeps the state the last completed instruction left,
@@ -328,6 +353,33 @@ mod tests {
         );
         assert!(lowered.hlsl.contains("uint2 at_2()"));
         assert!(!lowered.hlsl.contains("uint2 at_1()"));
+    }
+
+    #[test]
+    fn stops_are_counted_by_the_instruction_or_fault_that_makes_them() {
+        /// `v_add_f32_e32 v0, v1, v2`, which the interpreter refuses.
+        const FLOAT_ADD: u32 = 0x0600_0501;
+        /// No encoding has these high bits.
+        const NO_ENCODING: u32 = 0xec44_60cd;
+        // Branches lead to each fault: two float adds, a word that does
+        // not decode and a branch outside.
+        let program = [
+            0xbf85_0002, // s_cbranch_scc1 2
+            FLOAT_ADD,
+            ENDPGM,
+            0xbf85_0001, // s_cbranch_scc1 1
+            FLOAT_ADD,
+            0xbf85_0001, // s_cbranch_scc1 1
+            NO_ENCODING,
+            BRANCH_5,
+        ];
+        let lowered = lower(&program, STEP_LIMIT);
+        let counts: Vec<_> = lowered.stops_by_name().into_iter().collect();
+        assert_eq!(
+            counts,
+            [(OTHER_STOP, 1), (UNDECODED, 1), ("v_add_f32_e32", 2)]
+        );
+        assert!(lower(&[ENDPGM], STEP_LIMIT).stops_by_name().is_empty());
     }
 
     #[test]

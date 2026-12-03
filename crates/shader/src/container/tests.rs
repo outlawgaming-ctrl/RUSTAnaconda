@@ -488,3 +488,21 @@ fn each_tables_sizes_bound_what_is_read() {
     let cut = with_dword(good(), b"DXIL", 4, rows);
     truncated("packed shader block", read(&cut));
 }
+
+#[test]
+fn a_report_names_the_stage_the_size_and_what_stops_the_program() {
+    /// `v_add_f32_e32 v0, v1, v2`, which the interpreter refuses.
+    const FLOAT_ADD: u32 = 0x0600_0501;
+    assert_eq!(
+        report(&container(&[NOP, ENDPGM])),
+        "hardware stage 5, 2 dwords, 2 instructions lowered, runs whole"
+    );
+    assert_eq!(
+        report(&container(&[FLOAT_ADD, ENDPGM])),
+        "hardware stage 5, 2 dwords, 0 instructions lowered, stops at: v_add_f32_e32 x1"
+    );
+    assert_eq!(
+        report(b"DXB"),
+        "not read: container tag: needs 0x4 bytes at offset 0x0, past the end"
+    );
+}
