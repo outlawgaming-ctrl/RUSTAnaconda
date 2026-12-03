@@ -22,6 +22,9 @@
 //! - code page and locale conversions, whose defaults may differ;
 //! - thread priorities, whose console meaning differs.
 //!
+//! The title's window and message loop forward to the host's `user32.dll`
+//! ([`USER`]).
+//!
 //! The second batch is the C++ standard library (`msvcp140.dll`), the
 //! largest group left by call sites, but for the parts in [`MSVCP_NOT`].
 //! Its data exports (vtables, facet ids) are served as data: their slots
@@ -96,6 +99,7 @@ const KERNEL: &[&str] = &[
     "GetTickCount",
     "GetTickCount64",
     "GetUserDefaultGeoName",
+    "GetUserDefaultLocaleName",
     "InitializeConditionVariable",
     "InitializeCriticalSection",
     "InitializeCriticalSectionAndSpinCount",
@@ -197,6 +201,22 @@ const CRT_TIME: &[&str] = &[
     "_mktime64",
     "_time64",
 ];
+/// The window and message functions the title imports, forwarded to the
+/// host's `user32.dll` (§5 step 11): the title's window is a host window and
+/// its message loop pumps it. The window procedure is title code the host's
+/// `DispatchMessageA` and `CreateWindowExA` call.
+// shortcut: the window procedure runs under host frames, so an exception
+// in it ends the process (as `qsort`'s comparison); revisit if a title
+// throws through one, or when the host's own window (step 3) takes over.
+const USER: &[&str] = &[
+    "CreateWindowExA",
+    "DefWindowProcA",
+    "DispatchMessageA",
+    "PeekMessageA",
+    "RegisterClassExA",
+    "ShowWindow",
+    "TranslateMessage",
+];
 /// `vcruntime140.dll`'s memory and string functions, and the C language
 /// handler that runs the title's `__try`/`__except` scopes (bound
 /// directly, see [`DIRECT`]); its C++ exception machinery stays a stub.
@@ -295,6 +315,11 @@ const RULES: &[Rule] = &[
         dlls: &["api-ms-win-crt-time-"],
         functions: Functions::Only(CRT_TIME),
         host: UCRT,
+    },
+    Rule {
+        dlls: &["user32.dll", "ext-ms-win-rtcore-ntuser-"],
+        functions: Functions::Only(USER),
+        host: "user32.dll",
     },
     Rule {
         dlls: &["msvcp140.dll"],
@@ -473,6 +498,7 @@ mod tests {
             CRT_STDIO,
             CRT_LOCALE,
             CRT_TIME,
+            USER,
             VCRUNTIME,
         ] {
             assert!(list.windows(2).all(|w| w[0] < w[1]), "{list:?}");
@@ -555,6 +581,18 @@ mod tests {
             );
         }
         assert_eq!(forward("msvcp140.dll!_Thrd_create"), None);
+    }
+
+    #[test]
+    fn the_title_s_window_functions_forward_to_user32() {
+        for name in [
+            "ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll!RegisterClassExA",
+            "ext-ms-win-rtcore-ntuser-message-l1-1-0.dll!TranslateMessage",
+            "user32.dll!PeekMessageA",
+        ] {
+            assert_eq!(forward(name).map(|f| f.host), Some("user32.dll"), "{name}");
+        }
+        assert_eq!(forward("user32.dll!MessageBoxA"), None);
     }
 
     #[test]
