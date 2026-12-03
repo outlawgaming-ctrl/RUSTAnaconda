@@ -36,6 +36,34 @@ pub const READ_MEMORY: &[u32] = &[
     ENDPGM,
 ];
 
+/// A vertex shader's shape: builds the descriptor of [`READ_MEMORY`],
+/// takes each lane's byte offset from v0 (`v_and_b32 v1, 0x3f0, v0`, so
+/// every lane reads inside the memory), loads four dwords into v[4:7] and
+/// three over the offset into v[1:3], sets v0 to 1.0, waits, and exports
+/// the position and one parameter.
+pub const VERTEX_SHAPE: &[u32] = &[
+    0xbe80_03ff,
+    0xffff_ff00,
+    0xbe81_03ff,
+    0x0001_0001,
+    0xbe82_03c1,
+    0xbe83_03ff,
+    0x1101_4fac,
+    0x3602_00ff,
+    0x0000_03f0,
+    0xe038_1000,
+    0x8000_0401,
+    0xe03c_1000,
+    0x8000_0101,
+    0x7e00_02f2,
+    0xbf8c_3f70,
+    0xf800_08cf,
+    0x0003_0201,
+    0xf800_020f,
+    0x0706_0504,
+    ENDPGM,
+];
+
 /// Programs the interpreter's tests have no line for: what a wave does
 /// next over several instructions, and forms of operands and modifiers
 /// that complete on some world where the interpreter's own line is always
@@ -205,6 +233,53 @@ pub const FLOWS: &[&[u32]] = &[
         0x1101_4fad,
         0xf420_0100,
         0xfa00_0100,
+        ENDPGM,
+    ],
+    // A lane load in a vertex shader's shape, then with each lane's offset
+    // moved 16 bytes on (lanes at 0x3f0 read past the end), unaligned
+    // (v_and_b32 v1, 0x3f2, v0), and through the descriptor with s3
+    // changed.
+    VERTEX_SHAPE,
+    &[
+        0xbe80_03ff,
+        0xffff_ff00,
+        0xbe81_03ff,
+        0x0001_0001,
+        0xbe82_03c1,
+        0xbe83_03ff,
+        0x1101_4fac,
+        0x3602_00ff,
+        0x0000_03f0,
+        0xe038_1010,
+        0x8000_0401,
+        ENDPGM,
+    ],
+    &[
+        0xbe80_03ff,
+        0xffff_ff00,
+        0xbe81_03ff,
+        0x0001_0001,
+        0xbe82_03c1,
+        0xbe83_03ff,
+        0x1101_4fac,
+        0x3602_00ff,
+        0x0000_03f2,
+        0xe038_1000,
+        0x8000_0401,
+        ENDPGM,
+    ],
+    &[
+        0xbe80_03ff,
+        0xffff_ff00,
+        0xbe81_03ff,
+        0x0001_0001,
+        0xbe82_03c1,
+        0xbe83_03ff,
+        0x1101_4fad,
+        0x3602_00ff,
+        0x0000_03f0,
+        0xe038_1000,
+        0x8000_0401,
         ENDPGM,
     ],
     // 64-bit results onto their own sources: s_and_b64 s[4:5], s[4:5],

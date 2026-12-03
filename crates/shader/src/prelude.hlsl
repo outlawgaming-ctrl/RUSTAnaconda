@@ -20,6 +20,8 @@ static uint wave_base;
 static uint lane_result[LANES];
 // What each lane was sent by ds_permute_b32.
 static uint lane_received[LANES];
+// A lane load's dwords: dword i of each lane at i * LANES + lane.
+static uint lane_loaded[4 * LANES];
 
 uint ld(uint index)
 {
@@ -120,6 +122,19 @@ void write_lanes(uint first, uint2 written)
         if (lane_bit(written, lane))
         {
             st(first + lane, lane_result[lane]);
+        }
+    }
+}
+
+// Dword `from / LANES` of a lane load into the VGPR at `first`, in the
+// lanes of `exec`.
+void write_loaded(uint first, uint from, uint2 exec)
+{
+    [loop] for (uint lane = 0u; lane < LANES; lane++)
+    {
+        if (lane_bit(exec, lane))
+        {
+            st(first + lane, lane_loaded[from + lane]);
         }
     }
 }

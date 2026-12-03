@@ -13,7 +13,7 @@ mod warp;
 use anaconda_shader::{lower, Stop};
 use anaconda_wave::scalar::{EXEC_OPS, PURE};
 use anaconda_wave::vector::{Lanewise, COMPARES, LANEWISE};
-use anaconda_wave::Error;
+use anaconda_wave::{Error, LANES};
 
 /// Instructions in the interpreter's tests when this was written; the
 /// corpus reads them from that file's source, and a change of its layout
@@ -95,6 +95,30 @@ fn every_world_reads_its_memory_through_the_descriptor_it_builds() {
         let read = [wave.sgprs[4], wave.sgprs[5], wave.sgprs[0]];
         assert_eq!(read, [dwords[64], dwords[255], dwords[0]], "world {index}");
     }
+}
+
+#[test]
+fn every_lane_of_a_world_runs_the_vertex_shape_and_exports_what_it_loaded() {
+    let mut loaded = 0;
+    for (index, mut wave) in corpus::worlds().into_iter().enumerate() {
+        let before = wave.clone();
+        wave.run(corpus::VERTEX_SHAPE, u64::from(corpus::STEP_LIMIT))
+            .unwrap_or_else(|e| panic!("world {index}: {e}"));
+        for lane in (0..LANES).filter(|lane| before.exec >> lane & 1 == 1) {
+            let first = (before.vgpr(0, lane) & 0x3f0) as usize / 4;
+            let dwords = &before.memory.dwords;
+            let read: Vec<u32> = (1..8).map(|reg| wave.vgpr(reg, lane)).collect();
+            let want: Vec<u32> = [&dwords[first..first + 3], &dwords[first..first + 4]].concat();
+            assert_eq!(read, want, "world {index} lane {lane}");
+            loaded += 1;
+        }
+        assert_eq!(
+            wave.exports.len(),
+            2,
+            "world {index}: position and parameter"
+        );
+    }
+    assert!(loaded > 0, "no world has a lane active");
 }
 
 #[test]

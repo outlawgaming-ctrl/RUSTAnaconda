@@ -25,7 +25,7 @@ use anaconda_wave::lanes::{
     dpp16_source, one_destination, swizzle_pattern, swizzle_source, DPP8_INACTIVE_SOURCE,
     PERMLANE_BOUND_CTRL, PERMLANE_FI, PERMUTE_ACROSS_HALVES, ROW_LANES,
 };
-use anaconda_wave::memory::{ScalarLoad, DESCRIPTOR, NOT_GIVEN};
+use anaconda_wave::memory::{LaneLoad, ScalarLoad, DESCRIPTOR, NOT_GIVEN};
 use anaconda_wave::scalar::{
     destination, immediate, is_64, Condition, Control, Saved, EXEC_OPS, PURE,
 };
@@ -128,6 +128,7 @@ impl<'a> Emitter<'a> {
             Encoding::Vintrp => self.interpolated(inst, name),
             Encoding::Exp => self.exported(inst),
             Encoding::Smem => scalar_load(inst, name),
+            Encoding::Mubuf => self.lane_load(inst, name),
             _ => None,
         };
         let Some(body) = body else {
@@ -214,6 +215,42 @@ impl<'a> Emitter<'a> {
             compute: mask_differs + &each_active_lane(&lane),
             commit: format!("write_lanes({dst}u, exec);\n"),
             refusals: vec![NOT_THE_PRIM_MASK],
+        })
+    }
+
+    /// A MUBUF instruction: each active lane's dwords at its offset, read
+    /// before any is written. With no lane active the descriptor is not
+    /// read.
+    fn lane_load(&mut self, inst: &Instruction, name: &str) -> Option<Body> {
+        let load = LaneLoad::of(inst, name).ok()?;
+        self.cost.lane_loops += 1;
+        let offset = self.layout.vgpr(load.offset_vgpr);
+        let mut lane = format!(
+            "uint2 at = add_pair(add_pair(base.xy, ld({offset}u + lane)), {}u);\n",
+            load.offset
+        );
+        let mut commit = String::new();
+        for i in 0..load.dwords {
+            lane += &format!(
+                "uint2 loaded_{i} = mem_dword(add_pair(at, {}u));\nif (loaded_{i}.y == 0u)\n{{\nrefused = 2u;\n}}\nlane_loaded[{}u + lane] = loaded_{i}.x;\n",
+                u32::from(i) * 4,
+                usize::from(i) * LANES
+            );
+            commit += &format!(
+                "write_loaded({}u, {}u, exec);\n",
+                self.layout.vgpr(load.dst + i),
+                usize::from(i) * LANES
+            );
+        }
+        let compute = format!(
+            "uint2 exec = pair(EXEC);\nuint3 base = nonzero(exec) ? descriptor_base({}u) : uint3(0u, 0u, 1u);\nif (base.z == 0u)\n{{\nrefused = 1u;\n}}\nelse\n{}",
+            load.descriptor,
+            each_active_lane(&lane)
+        );
+        Some(Body {
+            compute,
+            commit,
+            refusals: vec![DESCRIPTOR, NOT_GIVEN],
         })
     }
 

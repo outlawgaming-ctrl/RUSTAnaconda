@@ -2450,3 +2450,197 @@ fn errors_name_the_instruction() {
         "dword 0: branch to dword 6, outside the program"
     );
 }
+
+// --- Lane buffer loads -------------------------------------------------------
+
+const LOAD_X4: Line = (
+    "buffer_load_dwordx4 v[4:7], v1, s[0:3], 0 offen",
+    &[0xe0381000, 0x80000401],
+);
+const LOAD_X4_16: Line = (
+    "buffer_load_dwordx4 v[4:7], v1, s[0:3], 0 offen offset:16",
+    &[0xe0381010, 0x80000401],
+);
+/// Writes the register its offset is in.
+const LOAD_X3_OVER_OFFSET: Line = (
+    "buffer_load_dwordx3 v[1:3], v1, s[0:3], 0 offen",
+    &[0xe03c1000, 0x80000101],
+);
+/// Lanes 0, 5, 32 and 63.
+const SOME_LANES: u64 = 1 | 1 << 5 | 1 << 32 | 1 << 63;
+
+/// v0..v8 of every lane.
+fn low_vgprs(wave: &Wave64) -> Vec<u32> {
+    (0..9)
+        .flat_map(|reg| (0..LANES).map(move |l| wave.vgpr(reg, l)))
+        .collect()
+}
+
+/// [`memory_wave`] with v0..v8 of every lane [`UNTOUCHED`], v1 of lane `l`
+/// set to `offset(l)` and [`SOME_LANES`] active.
+fn lane_load_wave(offset: impl Fn(usize) -> u32) -> Wave64 {
+    let mut wave = memory_wave();
+    for lane in 0..LANES {
+        for reg in 0..9 {
+            wave.set_vgpr(reg, lane, UNTOUCHED);
+        }
+        wave.set_vgpr(1, lane, offset(lane));
+    }
+    wave.exec = SOME_LANES;
+    wave
+}
+
+#[test]
+fn a_lane_load_reads_each_active_lanes_dwords_at_its_offset() {
+    // Lane l reads from byte 16 * l: dwords 4l..4l+3, the last lane's the
+    // last four given.
+    let mut wave = lane_load_wave(|lane| 16 * lane as u32);
+    run(&mut wave, &[LOAD_X4, ENDPGM]).unwrap();
+    for lane in 0..LANES {
+        for i in 0..4 {
+            let want = if SOME_LANES >> lane & 1 == 1 {
+                0x5000 + 4 * lane as u32 + i
+            } else {
+                UNTOUCHED
+            };
+            assert_eq!(wave.vgpr(4 + i as u8, lane), want, "lane {lane} v{}", 4 + i);
+        }
+    }
+
+    // The instruction's offset adds to each lane's.
+    let mut wave = lane_load_wave(|lane| 4 * lane as u32);
+    run(&mut wave, &[LOAD_X4_16, ENDPGM]).unwrap();
+    assert_eq!(wave.vgpr(4, 5), 0x5000 + 5 + 4);
+    assert_eq!(wave.vgpr(7, 63), 0x5000 + 63 + 4 + 3);
+
+    // Every lane's offset is read before any result is written over it.
+    let mut wave = lane_load_wave(|lane| 12 * lane as u32);
+    run(&mut wave, &[LOAD_X3_OVER_OFFSET, ENDPGM]).unwrap();
+    for lane in [0, 5, 32, 63] {
+        let first = 0x5000 + 3 * lane as u32;
+        let got: Vec<u32> = (1..4).map(|reg| wave.vgpr(reg, lane)).collect();
+        assert_eq!(got, [first, first + 1, first + 2], "lane {lane}");
+    }
+    assert_eq!(wave.vgpr(1, 1), 12, "an inactive lane's offset kept");
+    assert_eq!(Wave64::refusal(&decoded(LOAD_X4)), None);
+}
+
+#[test]
+fn a_lane_load_past_the_memory_or_through_another_descriptor_writes_nothing() {
+    // Lane 63 one dword past the end, lane 32 unaligned, and lane 5 with
+    // an offset that would wrap back into the memory in 32 bits: it is
+    // added in 64.
+    let cases: [(&str, Wave64, Line); 3] = [
+        (
+            "past the end",
+            lane_load_wave(|lane| 16 * lane as u32),
+            LOAD_X4_16,
+        ),
+        (
+            "unaligned",
+            lane_load_wave(|lane| if lane == 32 { 2 } else { 0 }),
+            LOAD_X4,
+        ),
+        (
+            "past 2^32",
+            lane_load_wave(|lane| if lane == 5 { u32::MAX - 3 } else { 0 }),
+            LOAD_X4,
+        ),
+    ];
+    for (what, mut wave, line) in cases {
+        let before = (snapshot(&wave), low_vgprs(&wave));
+        assert_eq!(
+            refusal(run(&mut wave, &[line, ENDPGM])),
+            NOT_GIVEN,
+            "{what}"
+        );
+        assert!(
+            (snapshot(&wave), low_vgprs(&wave)) == before,
+            "{what} wrote"
+        );
+    }
+
+    let mut wave = lane_load_wave(|_| 0);
+    wave.sgprs[2] = 0x100;
+    let before = low_vgprs(&wave);
+    assert_eq!(refusal(run(&mut wave, &[LOAD_X4, ENDPGM])), DESCRIPTOR);
+    assert!(low_vgprs(&wave) == before, "a refused descriptor wrote");
+
+    // With no lane active nothing is read, the descriptor included.
+    wave.exec = 0;
+    run(&mut wave, &[LOAD_X4, ENDPGM]).unwrap();
+    assert!(low_vgprs(&wave) == before, "no lane active, and it wrote");
+}
+
+#[test]
+fn lane_memory_forms_not_modelled_are_refused_whatever_the_wave_holds() {
+    let cases: [(Line, Refusal); 8] = [
+        (
+            (
+                "buffer_load_dwordx4 v[4:7], v1, s[0:3], 0 idxen",
+                &[0xe0382000, 0x80000401],
+            ),
+            Refusal::Modifier("idxen"),
+        ),
+        (
+            (
+                "buffer_load_dwordx4 v[4:7], off, s[0:3], 0",
+                &[0xe0380000, 0x80000400],
+            ),
+            Refusal::Modifier("offen"),
+        ),
+        (
+            (
+                "buffer_load_dwordx4 v[4:7], v1, s[0:3], 0 offen glc",
+                &[0xe0385000, 0x80000401],
+            ),
+            Refusal::Modifier("glc"),
+        ),
+        (
+            (
+                "buffer_load_dwordx4 v[4:7], v1, s[0:3], 0 offen slc",
+                &[0xe0381000, 0x80400401],
+            ),
+            Refusal::Modifier("slc"),
+        ),
+        (
+            (
+                "buffer_load_dwordx4 v[4:7], v1, s[0:3], 0 offen dlc",
+                &[0xe0389000, 0x80000401],
+            ),
+            Refusal::Modifier("dlc"),
+        ),
+        (
+            (
+                "buffer_load_dwordx4 v[4:7], v1, s[0:3], 4 offen",
+                &[0xe0381000, 0x84000401],
+            ),
+            Refusal::Operand,
+        ),
+        (
+            (
+                "buffer_load_dwordx2 v[4:5], v1, s[0:3], 0 offen",
+                &[0xe0341000, 0x80000401],
+            ),
+            Refusal::Opcode,
+        ),
+        (
+            (
+                "buffer_store_dwordx4 v[4:7], v1, s[0:3], 0 offen",
+                &[0xe0781000, 0x80000401],
+            ),
+            Refusal::Opcode,
+        ),
+    ];
+    for (line, want) in cases {
+        let mut wave = lane_load_wave(|_| 0);
+        let before = (snapshot(&wave), low_vgprs(&wave));
+        assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), want, "{}", line.0);
+        assert!(
+            (snapshot(&wave), low_vgprs(&wave)) == before,
+            "{} wrote",
+            line.0
+        );
+        assert_eq!(Wave64::refusal(&decoded(line)), Some(want), "{}", line.0);
+    }
+}

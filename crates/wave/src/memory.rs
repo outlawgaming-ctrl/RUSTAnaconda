@@ -15,7 +15,7 @@
 //! established here, so it is refused.
 
 use crate::access::{first_sgpr, Register};
-use crate::{Refusal, Wave64};
+use crate::{Refusal, Wave64, LANES};
 use anaconda_rdna::{Instruction, Modifiers, Special, Value};
 
 /// Bytes in a dword.
@@ -153,7 +153,103 @@ impl ScalarLoad {
     }
 }
 
+/// A `buffer_load_dwordx3` or `x4` with `offen`: what each active lane
+/// reads and where it goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaneLoad {
+    /// The first VGPR written.
+    pub dst: u8,
+    /// Dwords each lane reads, into `dst..dst + dwords`.
+    pub dwords: u8,
+    /// The VGPR holding each lane's byte offset.
+    pub offset_vgpr: u8,
+    /// The descriptor's first SGPR.
+    pub descriptor: usize,
+    /// The instruction's own byte offset, added to each lane's.
+    pub offset: u32,
+}
+
+impl LaneLoad {
+    /// The load of MUBUF instruction `inst`, named `name`, or why it is not
+    /// run: other opcodes (stores, one and two dwords, formats), no `offen`
+    /// or an index (`idxen`), the cache and LDS modifiers, and an SGPR
+    /// offset (`soffset` other than 0).
+    pub fn of(inst: &Instruction, name: &str) -> Result<LaneLoad, Refusal> {
+        let dwords = match name {
+            "buffer_load_dwordx3" => 3,
+            "buffer_load_dwordx4" => 4,
+            _ => return Err(Refusal::Opcode),
+        };
+        let Modifiers::Buffer(m) = inst.modifiers else {
+            return Err(Refusal::Opcode);
+        };
+        for (set, name) in [
+            (m.idxen, "idxen"),
+            (!m.offen, "offen"),
+            (m.glc, "glc"),
+            (m.slc, "slc"),
+            (m.dlc, "dlc"),
+            (m.lds, "lds"),
+            (m.tfe, "tfe"),
+        ] {
+            if set {
+                return Err(Refusal::Modifier(name));
+            }
+        }
+        let [data, address, base, soffset] = inst.operands.as_slice() else {
+            return Err(Refusal::Operand);
+        };
+        let Value::Vgpr { first: dst, count } = data.value else {
+            return Err(Refusal::Operand);
+        };
+        if count != dwords || soffset.value != Value::InlineInt(0) {
+            return Err(Refusal::Operand);
+        }
+        let Value::Sgpr {
+            first,
+            count: 4,
+            misaligned,
+        } = base.value
+        else {
+            return Err(Refusal::Operand);
+        };
+        Ok(LaneLoad {
+            dst,
+            dwords,
+            offset_vgpr: crate::access::vgpr(address)?,
+            descriptor: first_sgpr(first, misaligned)?,
+            offset: u32::from(m.offset),
+        })
+    }
+}
+
 impl Wave64 {
+    /// A MUBUF instruction. With no lane active nothing is read, the
+    /// descriptor included; otherwise every active lane's dwords must be
+    /// given before any is written, so a refused load writes nothing.
+    pub(crate) fn lane_memory(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
+        let load = LaneLoad::of(inst, name)?;
+        if self.exec == 0 {
+            return Ok(());
+        }
+        let words = std::array::from_fn(|i| self.sgprs[load.descriptor + i]);
+        let base = descriptor_base(words)?;
+        let exec = self.exec;
+        let mut read = Vec::new();
+        for lane in (0..LANES).filter(|lane| exec >> lane & 1 == 1) {
+            let at = base + u64::from(self.vgpr(load.offset_vgpr, lane)) + u64::from(load.offset);
+            for i in 0..load.dwords {
+                let address = at + u64::from(i) * DWORD_BYTES;
+                let value = self.memory.dword(address).ok_or(NOT_GIVEN)?;
+                read.push((load.dst + i, lane, value));
+            }
+        }
+        for (reg, lane, value) in read {
+            self.set_vgpr(reg, lane, value);
+        }
+        Ok(())
+    }
+
     /// An SMEM instruction.
     pub(crate) fn scalar_memory(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
         let load = ScalarLoad::of(inst, name)?;
