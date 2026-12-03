@@ -45,6 +45,7 @@ mod gameinput;
 mod modules;
 mod network;
 // Used by the Windows-only file functions; tested on every platform.
+mod footprint;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod paths;
 mod physical;

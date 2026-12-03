@@ -17,7 +17,9 @@
 //! 133 makes a resource at an address; a resource serves `Map`, `Unmap` and
 //! `GetGPUVirtualAddress` (slots 8, 9 and 11). Run 32's showed slot 14 is
 //! `CreateDescriptorHeap`, as on the PC; a heap serves its description and
-//! start handles (slots 8 to 10). Every other method of every object is counted, and
+//! start handles (slots 8 to 10). Run 34's showed slot 127 makes a
+//! committed resource and slot 25 is `GetResourceAllocationInfo` (buffer
+//! first). Every other method of every object is counted, and
 //! named once on stderr with its first call's arguments.
 //!
 //! The console's graphics objects keep their reference count in the object
@@ -33,6 +35,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const S_OK: u32 = 0;
 const E_NOTIMPL: u32 = 0x8000_4001;
 const E_POINTER: u32 = 0x8000_4003;
+const E_INVALIDARG: u32 = 0x8007_0057;
+const E_OUTOFMEMORY: u32 = 0x8007_000e;
 
 /// Vtable slots, `IUnknown`'s three included: more than the console's
 /// device interfaces have, so a call past their end still lands here.
@@ -79,12 +83,20 @@ const CREATE_COMMAND_LIST_X: usize = 73;
 /// site: `(address, desc, state, clear value, riid, out)`, the description
 /// a `D3D12_RESOURCE_DESC`.
 const CREATE_RESOURCE_AT_ADDRESS: usize = 133;
+/// The console's committed resource creation, from run 34's call site,
+/// in the PC's `CreateCommittedResource3` shape: `(heap properties, heap
+/// flags, desc, layout, clear value, protected session, castable format
+/// count, castable formats, riid, out)`.
+const CREATE_COMMITTED_RESOURCE: usize = 127;
+/// `GetResourceAllocationInfo(visible mask, count, descs)`, buffer first
+/// (run 34's call site).
+const GET_RESOURCE_ALLOCATION_INFO: usize = 25;
 /// A resource's `Map`, `Unmap` and `GetGPUVirtualAddress`, as on the PC.
 const MAP: usize = 8;
 const UNMAP: usize = 9;
 const GET_GPU_VIRTUAL_ADDRESS: usize = 11;
 /// Bytes of a `D3D12_RESOURCE_DESC`.
-const RESOURCE_DESC_BYTES: usize = 56;
+const RESOURCE_DESC_BYTES: usize = crate::footprint::DESC_BYTES;
 /// `CreateDescriptorHeap(desc, riid, out)`, as on the PC (run 32).
 const CREATE_DESCRIPTOR_HEAP: usize = 14;
 /// A descriptor heap's `GetDesc` and handles for its start, as on the PC.
@@ -258,6 +270,88 @@ extern "win64" fn create_resource_at_address(
     eprintln!(
         "[graphics] resource made at {address:#x} for interface {:02x?}, state {state:#x}, \
          description {:02x?}",
+        bytes(iid),
+        bytes(desc)
+    );
+    let resource: &'static Resource = Box::leak(Box::new(Resource {
+        object: Object::new(&VTABLES[RESOURCE_KIND]),
+        address,
+    }));
+    // SAFETY: the title's out-pointer, not null.
+    unsafe { *out = (resource as *const Resource).cast() };
+    S_OK
+}
+
+/// The size and alignment of `desc`, counting a format the table does not
+/// know.
+fn sized(desc: &[u8; RESOURCE_DESC_BYTES]) -> (u64, u64) {
+    let (size, alignment, known) = crate::footprint::footprint(desc);
+    if !known {
+        with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+    }
+    (size, alignment)
+}
+
+/// `GetResourceAllocationInfo(visibleMask, count, descs)`, buffer first:
+/// `{size, alignment}`, the descriptions laid end to end, each at its own
+/// alignment.
+extern "win64" fn get_resource_allocation_info(
+    ret: *mut [u64; 2],
+    _this: *const Object,
+    _visible: u32,
+    count: u32,
+    descs: *const [u8; RESOURCE_DESC_BYTES],
+) -> *mut [u64; 2] {
+    let (mut size, mut alignment) = (0u64, 0u64);
+    for i in 0..count as usize {
+        // SAFETY: the title's `count` descriptions.
+        let (s, a) = sized(unsafe { &*descs.add(i) });
+        (size, alignment) = (size.next_multiple_of(a) + s, alignment.max(a));
+    }
+    // SAFETY: the title's return buffer.
+    unsafe { *ret = [size, alignment] };
+    ret
+}
+
+/// The console's committed resource creation: a resource over new zeroed
+/// memory of the description's size, its GPU address its CPU address.
+// shortcut: the memory is never freed and the heap properties, flags,
+// layout and clear value are only logged; the translator makes a host
+// resource (step 3).
+#[allow(clippy::too_many_arguments)]
+extern "win64" fn create_committed_resource(
+    _this: *const Object,
+    _heap: *const c_void,
+    flags: u32,
+    desc: *const [u8; RESOURCE_DESC_BYTES],
+    layout: u32,
+    _clear: *const c_void,
+    _session: *const c_void,
+    _castable_count: u32,
+    _castable: *const c_void,
+    iid: *const [u8; 16],
+    out: *mut *const c_void,
+) -> u32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: the title's description, when not null.
+    let Some(d) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    let (size, alignment) = sized(d);
+    let Ok(memory) = std::alloc::Layout::from_size_align(size as usize, alignment as usize) else {
+        return E_OUTOFMEMORY;
+    };
+    // SAFETY: a non-zero size; the memory is leaked on purpose.
+    let address = unsafe { std::alloc::alloc_zeroed(memory) } as u64;
+    if address == 0 {
+        return E_OUTOFMEMORY;
+    }
+    with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+    eprintln!(
+        "[graphics] committed resource made at {address:#x} ({size:#x} bytes) for interface \
+         {:02x?}, heap flags {flags:#x}, layout {layout:#x}, description {:02x?}",
         bytes(iid),
         bytes(desc)
     );
@@ -585,6 +679,8 @@ const fn device_vtable() -> Vtable {
     v.0[CREATE_COMMAND_LIST_X] = create_command_list as *const ();
     v.0[SET_FRAME_INTERVAL] = set_frame_interval as *const ();
     v.0[CREATE_RESOURCE_AT_ADDRESS] = create_resource_at_address as *const ();
+    v.0[CREATE_COMMITTED_RESOURCE] = create_committed_resource as *const ();
+    v.0[GET_RESOURCE_ALLOCATION_INFO] = get_resource_allocation_info as *const ();
     v.0[CREATE_DESCRIPTOR_HEAP] = create_descriptor_heap as *const ();
     v.0[GET_DESCRIPTOR_HANDLE_INCREMENT_SIZE] = get_descriptor_handle_increment_size as *const ();
     v.0[SCHEDULE_FRAME_EVENT] = schedule_frame_event as *const ();
@@ -707,7 +803,7 @@ mod tests {
             ),
             E_POINTER
         );
-        for n in [0, 3, 25, SLOTS - 1] {
+        for n in [0, 3, 24, SLOTS - 1] {
             assert_eq!(call(device, n), E_NOTIMPL, "{n}");
         }
         // AddRef and Release keep the device.
@@ -932,6 +1028,95 @@ mod tests {
         assert_eq!(map(r, 0, null, std::ptr::null_mut()), S_OK);
         unmap(r, 0, null);
         assert_eq!(call(r.cast(), 10), E_NOTIMPL);
+    }
+
+    #[test]
+    fn a_committed_resource_gets_zeroed_memory_of_its_footprint() {
+        let device: *const c_void = (&DEVICE as *const Object).cast();
+        // SAFETY: the served slots' signatures.
+        let create: extern "win64" fn(
+            *const Object,
+            *const c_void,
+            u32,
+            *const [u8; RESOURCE_DESC_BYTES],
+            u32,
+            *const c_void,
+            *const c_void,
+            u32,
+            *const c_void,
+            *const [u8; 16],
+            *mut *const c_void,
+        ) -> u32 = unsafe { std::mem::transmute(slot(device, CREATE_COMMITTED_RESOURCE)) };
+        let info: extern "win64" fn(
+            *mut [u64; 2],
+            *const Object,
+            u32,
+            u32,
+            *const [u8; RESOURCE_DESC_BYTES],
+        ) -> *mut [u64; 2] =
+            unsafe { std::mem::transmute(slot(device, GET_RESOURCE_ALLOCATION_INFO)) };
+        // A 256 x 256 RGBA8 texture, one mip: 256 KiB at 64 KiB.
+        let mut desc = [0u8; RESOURCE_DESC_BYTES];
+        desc[0] = 3;
+        desc[16..24].copy_from_slice(&256u64.to_le_bytes());
+        desc[24..28].copy_from_slice(&256u32.to_le_bytes());
+        desc[28] = 1;
+        desc[30] = 1;
+        desc[32] = 28;
+        desc[36] = 1;
+        let mut got = [0u64; 2];
+        assert_eq!(info(&mut got, &DEVICE, 1, 1, &desc), &mut got as *mut _);
+        assert_eq!(got, [0x4_0000, 0x1_0000]);
+        // Two laid end to end.
+        let two = [desc, desc];
+        info(&mut got, &DEVICE, 1, 2, two.as_ptr());
+        assert_eq!(got, [0x8_0000, 0x1_0000]);
+
+        let null = std::ptr::null();
+        let mut r = null;
+        assert_eq!(
+            create(&DEVICE, null, 8, &desc, 0, null, null, 0, null, &[0; 16], &mut r),
+            S_OK
+        );
+        let address = get_gpu_virtual_address(r.cast());
+        assert_eq!(address % 0x1_0000, 0);
+        // SAFETY: the resource's memory, 256 KiB.
+        unsafe {
+            assert_eq!(*((address + 0x3_fff8) as *const u64), 0);
+            *((address + 0x3_fff8) as *mut u64) = 1;
+        }
+        assert_eq!(
+            create(
+                &DEVICE,
+                null,
+                8,
+                std::ptr::null(),
+                0,
+                null,
+                null,
+                0,
+                null,
+                &[0; 16],
+                &mut r
+            ),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            create(
+                &DEVICE,
+                null,
+                8,
+                &desc,
+                0,
+                null,
+                null,
+                0,
+                null,
+                &[0; 16],
+                std::ptr::null_mut()
+            ),
+            E_POINTER
+        );
     }
 
     #[test]
