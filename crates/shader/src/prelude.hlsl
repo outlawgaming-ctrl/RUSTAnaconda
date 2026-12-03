@@ -95,11 +95,11 @@ uint2 mem_dword(uint2 address)
     uint low = address.x - base.x;
     uint high = address.y - base.y - (address.x < base.x ? 1u : 0u);
     uint index = low / 4u;
-    if (high != 0u || (low & 3u) != 0u || index >= memory[2])
-    {
-        return uint2(0u, 0u);
-    }
-    return uint2(memory[3u + index], 1u);
+    bool given = high == 0u && (low & 3u) == 0u && index < memory[2];
+    // A root view has no bounds, and the compiler may run both sides of a
+    // branch, so the read itself never leaves the image.
+    uint value = memory[given ? 3u + index : 0u];
+    return given ? uint2(value, 1u) : uint2(0u, 0u);
 }
 
 // An export's source: each lane of `exec` the VGPR at `from`, and 0 in
