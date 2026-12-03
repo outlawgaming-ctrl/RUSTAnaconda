@@ -132,10 +132,11 @@ pub enum Hatch {
     /// `trap` the run stops there instead. Removed when no assert fires.
     TitleBreakpointSkipped,
     /// The title set an unhandled-exception filter
-    /// (`SetUnhandledExceptionFilter`); the host keeps it but never calls
-    /// it, as a title exception nobody handles stops the run. Counted once
-    /// per filter set. Removed when the host runs the filter before
-    /// stopping.
+    /// (`SetUnhandledExceptionFilter`) or a C runtime error handler
+    /// (`_set_invalid_parameter_handler`, `_set_purecall_handler`); the host
+    /// keeps it but never calls it, as a title exception nobody handles
+    /// stops the run. Counted once per handler set. Removed when the host
+    /// runs the handler before stopping.
     ExceptionFilterNotRun,
     /// The title's input object has no devices and no readings: the
     /// console's controllers are not read yet. Counted once per input
