@@ -375,4 +375,24 @@ mod tests {
             assert_eq!(*((at as u64 + (1 << 16)) as *const u64), 7);
         }
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_a_physical_commit_is_usable_memory() {
+        // MEM_LARGE_PAGES | MEM_PHYSICAL | MEM_RESERVE | MEM_COMMIT, read-write
+        // (run 36's static initialiser).
+        let at = super::super::xmem::virtual_alloc_for_test(
+            std::ptr::null_mut(),
+            2 << 16,
+            0x2040_3000,
+            0x181,
+            4,
+        );
+        assert!(!at.is_null());
+        // SAFETY: two committed read-write pages.
+        unsafe {
+            *((at as u64 + 0x10) as *mut u32) = 7;
+            assert_eq!(*((at as u64 + 0x10) as *const u32), 7);
+        }
+    }
 }
