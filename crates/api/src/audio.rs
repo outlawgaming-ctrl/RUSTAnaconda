@@ -2,8 +2,9 @@
 //! frequency"). The host has no console audio processor, but the title
 //! treats a failed set-up as fatal to engine init (run 47: about 25 init
 //! steps skipped, then null writes), so the set-up is served with host
-//! memory: heap creation succeeds, and shape-context allocation hands out a
-//! zeroed buffer. Both are counted, since no audio is processed.
+//! memory: heap creation succeeds, and shape-context allocation and heap
+//! allocation hand out zeroed blocks. All are counted, since no audio is
+//! processed.
 
 use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
@@ -48,7 +49,11 @@ extern "win64" fn allocate_shape_contexts(contexts: *mut u8) -> u32 {
             .collect();
         (words[COUNT_AT / 4] as usize, others)
     };
-    let Some(buffer) = shape_buffer(count) else {
+    let Some(buffer) = count
+        .max(1)
+        .checked_mul(CONTEXT_BYTES)
+        .and_then(|bytes| zeroed(bytes, 64))
+    else {
         return E_OUTOFMEMORY;
     };
     // SAFETY: as above; the field may be unaligned in principle.
@@ -66,11 +71,46 @@ extern "win64" fn allocate_shape_contexts(contexts: *mut u8) -> u32 {
     S_OK
 }
 
-/// A zeroed, 64-byte aligned buffer for `count` contexts, never freed.
-// shortcut: shape-context release is not served, so the buffer is leaked;
-// free it once a run shows the release call.
-fn shape_buffer(count: usize) -> Option<u64> {
-    let layout = Layout::from_size_align(count.max(1).checked_mul(CONTEXT_BYTES)?, 64).ok()?;
+/// `ApuAlloc(out, apu_address, bytes, alignment, kind)`: a zeroed block from
+/// host memory, written at `out`. The title never checks the result and
+/// carves its shape-context parts straight out of the block (run 48).
+// shortcut: kind (1 cached, 2 non-cached by size) and the heap capacities
+// are not enforced, and `ApuFree` is not served (no call site seen).
+extern "win64" fn alloc(
+    out: *mut u64,
+    apu_address: *mut u32,
+    bytes: u32,
+    alignment: u32,
+    kind: u32,
+) -> u32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(block) = zeroed(bytes.max(1) as usize, alignment.max(16) as usize) else {
+        return E_OUTOFMEMORY;
+    };
+    // SAFETY: the title's out-pointers; the second is optional.
+    unsafe {
+        out.write_unaligned(block);
+        // Identity mapping: the audio address is the low half of the host
+        // one, a guess until a run shows the title reading it.
+        if let Some(apu) = apu_address.as_mut() {
+            *apu = block as u32;
+        }
+    }
+    eprintln!(
+        "[audio] served without audio: {bytes:#x} bytes of kind {kind} at {block:#x}, \
+         alignment {alignment:#x}"
+    );
+    with_run(|r| r.hatches.add(Hatch::ModuleNotServed));
+    S_OK
+}
+
+/// A zeroed block of `bytes` aligned to `alignment`, never freed.
+// shortcut: nothing the title gets here is released yet (shape-context
+// release and ApuFree unseen); free once a run shows a release call.
+fn zeroed(bytes: usize, alignment: usize) -> Option<u64> {
+    let layout = Layout::from_size_align(bytes, alignment).ok()?;
     // SAFETY: the layout has a non-zero size.
     let address = unsafe { alloc_zeroed(layout) } as u64;
     (address != 0).then_some(address)
@@ -81,6 +121,7 @@ fn shape_buffer(count: usize) -> Option<u64> {
 fn served(name: &str) -> Option<*const ()> {
     match name.split_once('!')?.1 {
         "ApuCreateHeap" => Some(create_heap as *const ()),
+        "ApuAlloc" => Some(alloc as *const ()),
         "AcpHalAllocateShapeContexts" => Some(allocate_shape_contexts as *const ()),
         _ => None,
     }
@@ -105,6 +146,7 @@ mod tests {
     fn set_up_exports_are_served_by_name() {
         assert!(served("acphal.dll!ApuCreateHeap").is_some());
         assert!(served("acphal.dll!AcpHalAllocateShapeContexts").is_some());
+        assert!(served("acphal.dll!ApuAlloc").is_some());
         assert!(served("acphal.dll!ApuFree").is_none());
         assert_eq!(create_heap(4 << 20, 0x226e00), S_OK);
     }
@@ -122,5 +164,25 @@ mod tests {
         let bytes = unsafe { std::slice::from_raw_parts(buffer, 350 * CONTEXT_BYTES) };
         assert!(bytes.iter().all(|&b| b == 0));
         assert_eq!(allocate_shape_contexts(std::ptr::null_mut()), E_INVALIDARG);
+    }
+
+    #[test]
+    fn heap_alloc_writes_an_aligned_zeroed_block() {
+        let mut out = 0u64;
+        let mut apu = 0u32;
+        assert_eq!(alloc(&mut out, &mut apu, 0x222e00, 0x800, 2), S_OK);
+        assert_ne!(out, 0);
+        assert_eq!(out % 0x800, 0);
+        assert_eq!(apu, out as u32);
+        // SAFETY: the block just handed out.
+        let bytes = unsafe { std::slice::from_raw_parts(out as *const u8, 0x222e00) };
+        assert!(bytes.iter().all(|&b| b == 0));
+        let mut only = 0u64;
+        assert_eq!(alloc(&mut only, std::ptr::null_mut(), 0x40, 0, 1), S_OK);
+        assert_ne!(only, 0);
+        assert_eq!(
+            alloc(std::ptr::null_mut(), &mut apu, 0x40, 0x800, 1),
+            E_INVALIDARG
+        );
     }
 }
