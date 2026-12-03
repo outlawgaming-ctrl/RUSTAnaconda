@@ -81,7 +81,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// The statements that run the instruction at dword `at` and set the
-    /// place the wave goes next (`go`) or the stop. The dwords the program may go to next
+    /// place the wave goes next (`go`) or the reason it stops (`stop`). The dwords the program may go to next
     /// are added to `successors`.
     pub(crate) fn case(&mut self, at: usize, successors: &mut Vec<usize>) -> String {
         let (inst, dwords) = match decode_wave(self.program, at, Wave::Wave64) {

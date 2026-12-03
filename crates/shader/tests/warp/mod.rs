@@ -11,7 +11,7 @@ use anaconda_d3d12::gpu::blit::{buffer_desc, committed, transition};
 use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
-use anaconda_shader::{Lowered, ENTRY, PROFILE};
+use anaconda_shader::{lower, Lowered, ENTRY, PROFILE};
 use std::ffi::{c_void, CString};
 use windows::core::{s, Interface, PCSTR};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
@@ -39,6 +39,17 @@ fn every_program_leaves_each_wave_as_the_interpreter_does() {
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
     let root = root_signature(&gpu);
+    // Every shader the host's compiler refuses, before any is run: one run
+    // of the test names them all.
+    let refused: Vec<String> = corpus::programs()
+        .iter()
+        .filter_map(|program| {
+            let lowered = lower(program, corpus::STEP_LIMIT);
+            let error = compile(&lowered).err()?;
+            Some(format!("{program:#x?}: {error}"))
+        })
+        .collect();
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
     corpus::check_all(|lowered, before, waves| run(&gpu, &root, lowered, before, waves));
 }
 
@@ -81,13 +92,10 @@ fn root_signature(gpu: &GpuContext) -> ID3D12RootSignature {
     .unwrap()
 }
 
-/// `lowered` as a compute pipeline, compiled the way the present shader
-/// is (`anaconda_d3d12::gpu::blit`, whose compile is its own).
-fn pipeline(
-    gpu: &GpuContext,
-    root: &ID3D12RootSignature,
-    lowered: &Lowered,
-) -> ID3D12PipelineState {
+/// `lowered` compiled the way the present shader is
+/// (`anaconda_d3d12::gpu::blit`, whose compile is its own), or the
+/// compiler's messages.
+fn compile(lowered: &Lowered) -> Result<ID3DBlob, String> {
     let (entry, profile) = (CString::new(ENTRY).unwrap(), CString::new(PROFILE).unwrap());
     let mut code = None;
     let mut errors = None;
@@ -108,13 +116,22 @@ fn pipeline(
             Some(&mut errors),
         )
     };
-    if let Err(e) = compiled {
+    compiled.map_err(|e| {
         let detail = errors
             .map(|blob| String::from_utf8_lossy(blob_bytes(&blob)).into_owned())
             .unwrap_or_default();
-        panic!("{e} {detail}\n{}", lowered.hlsl);
-    }
-    let code = code.unwrap();
+        format!("{e} {detail}")
+    })?;
+    Ok(code.unwrap())
+}
+
+/// `lowered` as a compute pipeline.
+fn pipeline(
+    gpu: &GpuContext,
+    root: &ID3D12RootSignature,
+    lowered: &Lowered,
+) -> ID3D12PipelineState {
+    let code = compile(lowered).unwrap();
     let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         // A borrowed pointer: not released when desc drops.
         pRootSignature: unsafe { std::mem::transmute_copy(root) },

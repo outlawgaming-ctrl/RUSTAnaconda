@@ -126,9 +126,15 @@ pub fn lower(program: &[u32], step_limit: u32) -> Lowered {
     }
     text += PRELUDE;
     text += &emitter.tables;
-    text += MAIN_START;
     for (at, case) in &cases {
-        let _ = write!(text, "case {at}u:\n{{\n{case}}}\nbreak;\n");
+        let _ = write!(
+            text,
+            "\nuint2 at_{at}()\n{{\nuint go = {at}u;\nuint stop = RUNNING;\n{case}return uint2(go, stop);\n}}\n"
+        );
+    }
+    text += MAIN_START;
+    for at in cases.keys() {
+        let _ = writeln!(text, "case {at}u:\nnext = at_{at}();\nbreak;");
     }
     text += MAIN_END;
 
@@ -142,9 +148,13 @@ pub fn lower(program: &[u32], step_limit: u32) -> Lowered {
 }
 
 /// The entry point down to the first case: the wave runs one instruction a
-/// turn until it stops, and the step limit is tested before each. A case
-/// sets `go`, where the wave goes next, and not `pc`: FXC fails ("l-value
-/// expected") on an assignment to the variable a switch is on.
+/// turn until it stops, and the step limit is tested before each.
+///
+/// Each instruction is a function of its own (`at_` and its dword), which
+/// gives where the wave goes next and whether it stops, and a case only
+/// takes that pair. FXC fails ("internal error: l-value expected") on an
+/// assignment, from inside a block of a case, to a variable the loop
+/// carries.
 const MAIN_START: &str = "
 [numthreads(1, 1, 1)]
 void main(uint3 wave : SV_DispatchThreadID)
@@ -162,18 +172,16 @@ stop = STEP_LIMITED;
 else
 {
 steps++;
-uint go = pc;
+uint2 next = uint2(pc, NO_CASE);
 switch (pc)
 {
 ";
 
 /// The entry point after the last case: how the run ended, for
 /// [`Lowered::outcome`].
-const MAIN_END: &str = "default:
-stop = NO_CASE;
-break;
-}
-pc = go;
+const MAIN_END: &str = "}
+pc = next.x;
+stop = next.y;
 }
 }
 st(STATUS, stop);
@@ -312,8 +320,8 @@ mod tests {
                 cross_lane: 0
             }
         );
-        assert!(lowered.hlsl.contains("case 2u:"));
-        assert!(!lowered.hlsl.contains("case 1u:"));
+        assert!(lowered.hlsl.contains("uint2 at_2()"));
+        assert!(!lowered.hlsl.contains("uint2 at_1()"));
     }
 
     #[test]
