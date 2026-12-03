@@ -1,12 +1,16 @@
 //! The title's graphics device (§5 step 3): `D3D12XboxCreateDevice` gives a
 //! device object so the title's start-up gets past device creation and a
-//! run shows, method by method, what the translator must serve first. No
-//! method is served yet: each is counted, and named once on stderr with its
-//! first call's arguments.
+//! run shows, method by method, what the translator must serve first.
+//!
+//! The device serves `AddRef`/`Release` (the device lives as long as the
+//! process) and `CreateCommandQueue` (slot 8, as on the PC's device, which
+//! run 21 confirmed by its arguments), which gives a queue object of the
+//! same kind. Every other method of either object is counted, and named
+//! once on stderr with its first call's arguments.
 //!
 //! The console's graphics objects keep their reference count in the object
 //! itself, which the title's inline `AddRef` and `Release` change directly,
-//! so the object holds zeroed room for such fields after its vtable.
+//! so each object holds zeroed room for such fields after its vtable.
 
 use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
@@ -24,64 +28,129 @@ const SLOTS: usize = 256;
 
 /// Bytes of the title's creation parameters named on stderr.
 const PARAMETER_BYTES: usize = 64;
+/// Bytes of a command queue's description (`D3D12_COMMAND_QUEUE_DESC`).
+const QUEUE_DESC_BYTES: usize = 16;
+
+/// The kinds of object, by index: their names on stderr.
+const KINDS: [&str; 2] = ["device", "command queue"];
+const DEVICE_KIND: usize = 0;
+const QUEUE_KIND: usize = 1;
+
+/// `AddRef`, `Release` and `CreateCommandQueue` on the device.
+const ADD_REF: usize = 1;
+const RELEASE: usize = 2;
+const CREATE_COMMAND_QUEUE: usize = 8;
 
 #[repr(transparent)]
 struct Vtable([*const (); SLOTS]);
 // SAFETY: immutable, and it names only functions.
 unsafe impl Sync for Vtable {}
 
-/// The device: its vtable, then room for the fields the title's inline
-/// methods touch.
-// shortcut: one device for the process, its fields never read by the
-// host; give each device its own state when the translator serves one.
+/// A graphics object: its vtable, then room for the fields the title's
+/// inline methods touch.
 #[repr(C)]
-struct Device {
+struct Object {
     vtable: &'static Vtable,
     _fields: [AtomicU64; 31],
 }
 
-static DEVICE: Device = Device {
-    vtable: &VTABLE,
-    _fields: [const { AtomicU64::new(0) }; 31],
-};
+impl Object {
+    const fn new(vtable: &'static Vtable) -> Object {
+        Object {
+            vtable,
+            _fields: [const { AtomicU64::new(0) }; 31],
+        }
+    }
+}
 
-/// Which methods have been named on stderr, one bit each.
-static NAMED: [AtomicU64; SLOTS / 64] = [const { AtomicU64::new(0) }; SLOTS / 64];
+/// The one device.
+// shortcut: one device for the process, its fields never read by the
+// host; give each device its own state when the translator serves one.
+static DEVICE: Object = Object::new(&DEVICE_VTABLE);
 
-/// A call on method `n` with its first three argument registers, printed
-/// and never read through: counted, named once, answered `E_NOTIMPL`.
-fn unserved(n: usize, args: [usize; 3]) -> u32 {
+/// Which methods of each kind have been named on stderr, one bit each.
+static NAMED: [[AtomicU64; SLOTS / 64]; KINDS.len()] =
+    [const { [const { AtomicU64::new(0) }; SLOTS / 64] }; KINDS.len()];
+
+/// A call on method `n` of a `kind` object with its first three argument
+/// registers, printed and never read through: counted, named once,
+/// answered `E_NOTIMPL`.
+fn unserved(kind: usize, n: usize, args: [usize; 3]) -> u32 {
     with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
     let bit = 1 << (n % 64);
-    if NAMED[n / 64].fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+    if NAMED[kind][n / 64].fetch_or(bit, Ordering::Relaxed) & bit == 0 {
         let [a, b, c] = args;
         eprintln!(
-            "[graphics] device method {n} (vtable +{:#x}) not served; first call's \
+            "[graphics] {} method {n} (vtable +{:#x}) not served; first call's \
              arguments {a:#x} {b:#x} {c:#x}",
+            KINDS[kind],
             n * 8
         );
     }
     E_NOTIMPL
 }
 
-extern "win64" fn method<const N: usize>(
-    _this: *const Device,
+extern "win64" fn method<const K: usize, const N: usize>(
+    _this: *const Object,
     a: usize,
     b: usize,
     c: usize,
 ) -> u32 {
-    unserved(N, [a, b, c])
+    unserved(K, N, [a, b, c])
+}
+
+/// `AddRef`/`Release` on an object that lives as long as the process.
+extern "win64" fn one_reference(_this: *const Object) -> u32 {
+    1
+}
+
+/// Reads `N` bytes the title points at, when not null.
+fn bytes<const N: usize>(at: *const [u8; N]) -> Option<[u8; N]> {
+    // SAFETY: the title's structure, when not null.
+    unsafe { at.as_ref() }.copied()
+}
+
+/// `CreateCommandQueue(desc, riid, out)`: a new queue object, its
+/// description and interface named on stderr.
+// shortcut: the queue only names its methods, and lives as long as the
+// process; the translator gives it a host queue (step 3).
+extern "win64" fn create_command_queue(
+    _this: *const Object,
+    desc: *const [u8; QUEUE_DESC_BYTES],
+    iid: *const [u8; 16],
+    out: *mut *const c_void,
+) -> u32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+    eprintln!(
+        "[graphics] command queue made for interface {:02x?}, description {:02x?}",
+        bytes(iid),
+        bytes(desc)
+    );
+    let queue: &'static Object = Box::leak(Box::new(Object::new(&QUEUE_VTABLE)));
+    // SAFETY: the title's out-pointer, not null.
+    unsafe { *out = (queue as *const Object).cast() };
+    S_OK
 }
 
 macro_rules! vtable {
-    ($($n:literal)*) => {
-        Vtable([$(method::<$n> as *const (),)*])
+    ($k:expr; $($n:literal)*) => {
+        Vtable([$(method::<{ $k }, $n> as *const (),)*])
     };
 }
 
-/// Every slot is unserved, `IUnknown`'s too: the console's device answers
-/// them inline or through its own, and run 21 shows which the title calls.
-static VTABLE: Vtable = vtable!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226 227 228 229 230 231 232 233 234 235 236 237 238 239 240 241 242 243 244 245 246 247 248 249 250 251 252 253 254 255);
+const fn device_vtable() -> Vtable {
+    let mut v = vtable!(DEVICE_KIND; 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226 227 228 229 230 231 232 233 234 235 236 237 238 239 240 241 242 243 244 245 246 247 248 249 250 251 252 253 254 255);
+    v.0[ADD_REF] = one_reference as *const ();
+    v.0[RELEASE] = one_reference as *const ();
+    v.0[CREATE_COMMAND_QUEUE] = create_command_queue as *const ();
+    v
+}
+
+static DEVICE_VTABLE: Vtable = device_vtable();
+static QUEUE_VTABLE: Vtable = vtable!(QUEUE_KIND; 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226 227 228 229 230 231 232 233 234 235 236 237 238 239 240 241 242 243 244 245 246 247 248 249 250 251 252 253 254 255);
 
 /// `D3D12XboxCreateDevice(adapter, parameters, riid, out)`: the one device,
 /// for any interface, its parameters named on stderr.
@@ -98,11 +167,13 @@ extern "win64" fn create_device(
         return E_POINTER;
     }
     with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
-    // SAFETY: the title's IID and parameters, when not null.
-    let (iid, parameters) = unsafe { (iid.as_ref(), parameters.as_ref()) };
-    eprintln!("[graphics] device made for interface {iid:02x?}, parameters {parameters:02x?}");
+    eprintln!(
+        "[graphics] device made for interface {:02x?}, parameters {:02x?}",
+        bytes(iid),
+        bytes(parameters)
+    );
     // SAFETY: the title's out-pointer, not null.
-    unsafe { *out = (&DEVICE as *const Device).cast() };
+    unsafe { *out = (&DEVICE as *const Object).cast() };
     S_OK
 }
 
@@ -124,21 +195,34 @@ pub(crate) fn serve<'a>(table: &mut HostTable, dlls: impl IntoIterator<Item = &'
 mod tests {
     use super::*;
 
+    type Method = extern "win64" fn(*const Object, usize, usize, usize) -> u32;
+
+    fn slot(object: *const c_void, n: usize) -> *const () {
+        // SAFETY: an object made here.
+        unsafe { (*object.cast::<Object>()).vtable.0[n] }
+    }
+
+    fn call(object: *const c_void, n: usize) -> u32 {
+        // SAFETY: an unserved slot takes `this` and three values.
+        let f: Method = unsafe { std::mem::transmute(slot(object, n)) };
+        f(object.cast(), 1, 2, 3)
+    }
+
     #[test]
-    fn the_device_is_given_and_its_methods_are_unserved() {
-        let mut out = std::ptr::null();
+    fn the_device_is_given_and_its_unserved_methods_answer_not_implemented() {
+        let mut device = std::ptr::null();
         let parameters = [7u8; PARAMETER_BYTES];
         assert_eq!(
-            create_device(std::ptr::null(), &parameters, &[1; 16], &mut out),
+            create_device(std::ptr::null(), &parameters, &[1; 16], &mut device),
             S_OK
         );
-        assert_eq!(out, (&DEVICE as *const Device).cast());
+        assert_eq!(device, (&DEVICE as *const Object).cast());
         assert_eq!(
             create_device(
                 std::ptr::null(),
                 std::ptr::null(),
                 std::ptr::null(),
-                &mut out
+                &mut device
             ),
             S_OK
         );
@@ -151,11 +235,52 @@ mod tests {
             ),
             E_POINTER
         );
-        for n in [0, 3, 200, SLOTS - 1] {
-            // SAFETY: every slot takes `this` and three values.
-            let f: extern "win64" fn(*const Device, usize, usize, usize) -> u32 =
-                unsafe { std::mem::transmute(DEVICE.vtable.0[n]) };
-            assert_eq!(f(&DEVICE, 1, 2, 3), E_NOTIMPL, "{n}");
+        for n in [0, 3, 26, SLOTS - 1] {
+            assert_eq!(call(device, n), E_NOTIMPL, "{n}");
+        }
+        // AddRef and Release keep the device.
+        // SAFETY: both take only `this`.
+        let one: extern "win64" fn(*const Object) -> u32 =
+            unsafe { std::mem::transmute(slot(device, RELEASE)) };
+        assert_eq!(one(device.cast()), 1);
+        assert_eq!(slot(device, ADD_REF), slot(device, RELEASE));
+    }
+
+    #[test]
+    fn each_command_queue_is_its_own_object_with_unserved_methods() {
+        // SAFETY: the served slot's signature.
+        let create: extern "win64" fn(
+            *const Object,
+            *const [u8; QUEUE_DESC_BYTES],
+            *const [u8; 16],
+            *mut *const c_void,
+        ) -> u32 = unsafe {
+            std::mem::transmute(slot(
+                (&DEVICE as *const Object).cast(),
+                CREATE_COMMAND_QUEUE,
+            ))
+        };
+        let (mut a, mut b) = (std::ptr::null(), std::ptr::null());
+        assert_eq!(
+            create(&DEVICE, &[0; QUEUE_DESC_BYTES], &[2; 16], &mut a),
+            S_OK
+        );
+        assert_eq!(
+            create(&DEVICE, std::ptr::null(), std::ptr::null(), &mut b),
+            S_OK
+        );
+        assert!(!a.is_null() && a != b);
+        assert_eq!(
+            create(
+                &DEVICE,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut()
+            ),
+            E_POINTER
+        );
+        for n in [1, 2, 8, SLOTS - 1] {
+            assert_eq!(call(a, n), E_NOTIMPL, "{n}");
         }
     }
 }
