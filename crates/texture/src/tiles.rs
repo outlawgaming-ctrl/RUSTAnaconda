@@ -5,7 +5,8 @@
 //! The rules are the GPU family's thin 64 KiB block layout (block shape,
 //! mip tail size and placement), from the vendor's public address library
 //! (MIT). The mip tail sits in the first block and larger mips follow,
-//! smallest first, so mip 0's tiles are the last.
+//! smallest first, so mip 0's tiles are the last. An array's slices
+//! follow one another, each a whole chain with its own tail.
 // shortcut: the tile order (tail first) is the GPU's memory order; that the
 // console's query reports this order is a lead, not checked. Check it
 // against a streamed texture's tile mappings once a run shows one.
@@ -61,26 +62,27 @@ pub struct SubresourceTiles {
 pub struct Tiles {
     /// Every tile of the texture.
     pub count: u32,
-    /// The mips in the tail.
+    /// The mips in each slice's tail; `start` is slice 0's.
     pub packed: PackedMips,
     /// One tile's size in texels.
     pub shape: TileShape,
-    /// Mip 0 first.
-    pub mips: Vec<SubresourceTiles>,
+    /// One per subresource, in D3D12's order: slice 0's mips, mip 0
+    /// first, then slice 1's.
+    pub subresources: Vec<SubresourceTiles>,
 }
 
 impl Tiles {
     /// The tiles of `desc` in the thin 64 KiB layout, its elements sized by
     /// `texel`. `None` for what the layout is not known for here: anything
-    /// but a single 2D texture of one sample, an element that is not a
+    /// but a 2D texture or array of one sample, an element that is not a
     /// power of two bytes, more mips than the full chain, or counts past
     /// the answer's fields.
     pub fn new(desc: &Description, texel: Texel) -> Option<Self> {
-        let single_2d = !desc.is_buffer() && !desc.is_3d() && desc.depth_or_array == 1;
+        let is_2d = !desc.is_buffer() && !desc.is_3d();
         let element = texel.element_bytes();
         let mip_count = desc.mip_count();
         let full_chain = Description { mips: 0, ..*desc }.mip_count();
-        if !single_2d || desc.samples != 1 || !element.is_power_of_two() || mip_count > full_chain {
+        if !is_2d || desc.samples != 1 || !element.is_power_of_two() || mip_count > full_chain {
             return None;
         }
         // The block's elements: as square as it gets, wider when not.
@@ -113,25 +115,30 @@ impl Tiles {
             *start = next;
             next = next.checked_add(across.checked_mul(down)?)?;
         }
-        let mut mips = Vec::new();
-        for (&(across, down), &start) in sizes.iter().zip(&starts) {
-            mips.push(SubresourceTiles {
-                width: u32::try_from(across).ok()?,
-                height: u16::try_from(down).ok()?,
-                depth: 1,
-                start: u32::try_from(start).ok()?,
-            });
-        }
+        let slice_tiles = next;
+        let slices = u64::from(desc.depth_or_array);
+        let count = u32::try_from(slice_tiles.checked_mul(slices)?).ok()?;
         let in_tail = SubresourceTiles {
             width: 0,
             height: 0,
             depth: 0,
             start: PACKED_TILE,
         };
-        mips.resize((mip_count) as usize, in_tail);
+        let mut subresources = Vec::new();
+        for slice in 0..slices {
+            for (&(across, down), &start) in sizes.iter().zip(&starts) {
+                subresources.push(SubresourceTiles {
+                    width: u32::try_from(across).ok()?,
+                    height: u16::try_from(down).ok()?,
+                    depth: 1,
+                    start: u32::try_from(slice * slice_tiles + start).ok()?,
+                });
+            }
+            subresources.extend((sizes.len() as u32..mip_count).map(|_| in_tail));
+        }
         let block_texels = |elements: u64| if texel.block { elements * 4 } else { elements };
         Some(Self {
-            count: u32::try_from(next).ok()?,
+            count,
             packed: PackedMips {
                 standard: u8::try_from(first_in_tail).ok()?,
                 packed: u8::try_from(mip_count - first_in_tail).ok()?,
@@ -143,7 +150,7 @@ impl Tiles {
                 height: u32::try_from(block_texels(block_height)).ok()?,
                 depth: 1,
             },
-            mips,
+            subresources,
         })
     }
 }
@@ -212,13 +219,13 @@ mod tests {
             }
         );
         assert_eq!(
-            t.mips[..3],
+            t.subresources[..3],
             [whole(4, 4, 6), whole(2, 2, 2), whole(1, 1, 1)]
         );
-        assert!(t.mips[3..]
+        assert!(t.subresources[3..]
             .iter()
             .all(|m| m.start == PACKED_TILE && m.width == 0));
-        assert_eq!((t.mips.len(), t.count), (11, 1 + 1 + 4 + 16));
+        assert_eq!((t.subresources.len(), t.count), (11, 1 + 1 + 4 + 16));
     }
 
     #[test]
@@ -234,7 +241,7 @@ mod tests {
                 start: 0
             }
         );
-        assert_eq!((t.mips, t.count), (vec![whole(1, 1, 0)], 1));
+        assert_eq!((t.subresources, t.count), (vec![whole(1, 1, 0)], 1));
         // 64 x 128 would fit a tail, but a lone mip gets a tile of its own.
         let t = tiles(64, 128, 1, 28).unwrap();
         assert_eq!(
@@ -246,10 +253,16 @@ mod tests {
                 start: 0
             }
         );
-        assert_eq!((t.mips, t.count), (vec![whole(1, 1, 0)], 1));
-        assert_eq!(tiles(128, 128, 1, 98).unwrap().mips, [whole(1, 1, 0)]);
+        assert_eq!((t.subresources, t.count), (vec![whole(1, 1, 0)], 1));
+        assert_eq!(
+            tiles(128, 128, 1, 98).unwrap().subresources,
+            [whole(1, 1, 0)]
+        );
         // 300 x 200 BC1 (75 x 50 blocks): 1 x 1 tiles, rounded up.
-        assert_eq!(tiles(300, 200, 1, 71).unwrap().mips, [whole(1, 1, 0)]);
+        assert_eq!(
+            tiles(300, 200, 1, 71).unwrap().subresources,
+            [whole(1, 1, 0)]
+        );
     }
 
     #[test]
@@ -262,14 +275,53 @@ mod tests {
     }
 
     #[test]
+    fn an_array_s_slices_follow_one_another_each_with_its_tail() {
+        // 256 x 256 BC7 (98), 3 slices, 4 mips: 64, 32, 16, 8 blocks a side.
+        // Mip 0 has 1 tile; mips 1 to 3 fit the tail (32 x 64 blocks). A
+        // slice is 2 tiles: its tail, then mip 0.
+        let mut bytes = [0u8; DESCRIPTION_BYTES];
+        (
+            bytes[0], bytes[17], bytes[25], bytes[28], bytes[30], bytes[32],
+        ) = (3, 1, 1, 3, 4, 98);
+        let t = Tiles::new(&Description::from_bytes(&bytes), texel(98).unwrap()).unwrap();
+        assert_eq!(t.count, 6);
+        assert_eq!(
+            t.packed,
+            PackedMips {
+                standard: 1,
+                packed: 3,
+                tiles: 1,
+                start: 0
+            }
+        );
+        assert_eq!(t.subresources.len(), 12);
+        let starts: Vec<u32> = t.subresources.iter().map(|s| s.start).collect();
+        let p = PACKED_TILE;
+        assert_eq!(starts, [1, p, p, p, 3, p, p, p, 5, p, p, p]);
+        assert_eq!(t.subresources[8], whole(1, 1, 5));
+        // Slices whose tiles pass a u32 are refused, before any is listed:
+        // 65536 x 65536 BC7, one mip, is 256 x 256 tiles a slice, and 65535
+        // such slices fit; 131072 texels across makes 2^17 a slice, too many.
+        bytes[16..24].copy_from_slice(&(1u64 << 16).to_le_bytes());
+        bytes[24..28].copy_from_slice(&(1u32 << 16).to_le_bytes());
+        bytes[28..30].copy_from_slice(&u16::MAX.to_le_bytes());
+        bytes[30] = 1;
+        let t = Tiles::new(&Description::from_bytes(&bytes), texel(98).unwrap()).unwrap();
+        assert_eq!(t.count, 0xffff_0000);
+        bytes[16..24].copy_from_slice(&(1u64 << 17).to_le_bytes());
+        assert_eq!(
+            Tiles::new(&Description::from_bytes(&bytes), texel(98).unwrap()),
+            None
+        );
+    }
+
+    #[test]
     fn what_the_layout_is_not_known_for_is_refused() {
         let mut bytes = [0u8; DESCRIPTION_BYTES];
         (
             bytes[0], bytes[16], bytes[24], bytes[28], bytes[30], bytes[36],
         ) = (3, 64, 64, 2, 1, 1);
         let rgba = texel(28).unwrap();
-        // An array of two.
-        assert_eq!(Tiles::new(&Description::from_bytes(&bytes), rgba), None);
         // A 3D texture, a buffer, 4 samples.
         for (at, value) in [(0, 4), (0, 1), (36, 4)] {
             let mut other = bytes;
