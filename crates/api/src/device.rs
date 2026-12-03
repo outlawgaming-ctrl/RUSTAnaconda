@@ -23,7 +23,9 @@
 //! heaps and command signatures, and slot 74 registers a physical-page
 //! range. Run 37's showed slot 27 is the PC's `CreateCommittedResource`;
 //! the console's texture computer (`XGCreateTextureComputer`) gives an
-//! object whose slot 8 copies into a subresource. Run 39's showed slot 108
+//! object whose slot 8 copies into a subresource; run 47's showed its slot
+//! 10 is D3D12's `GetResourceTiling` without the resource, answered for
+//! textures in the 64 KiB tile mode (layout 0x10a). Run 39's showed slot 108
 //! is `GetResourceAllocationInfo1` (buffer first). Every other method of every object is counted, and
 //! named once on stderr with its first call's arguments.
 //!
@@ -1054,27 +1056,33 @@ extern "win64" fn get_resource_tiling(
         }
         if !packed.is_null() {
             let p = tiles.packed;
-            packed.write(p.standard);
-            packed.add(1).write(p.packed);
-            packed.add(4).cast::<u32>().write_unaligned(p.tiles);
-            packed.add(8).cast::<u32>().write_unaligned(p.start);
+            packed
+                .cast::<PackedMipInfo>()
+                .write_unaligned(PackedMipInfo {
+                    standard: p.standard,
+                    packed: p.packed,
+                    tiles: p.tiles,
+                    start: p.start,
+                });
         }
         if !shape.is_null() {
             let t = tiles.shape;
-            for (i, side) in [t.width, t.height, t.depth].into_iter().enumerate() {
-                shape.add(4 * i).cast::<u32>().write_unaligned(side);
-            }
+            shape
+                .cast::<[u32; 3]>()
+                .write_unaligned([t.width, t.height, t.depth]);
         }
         if let Some(count) = subresources.as_mut() {
             let wanted = tiles.mips.get(first as usize..).unwrap_or_default();
             let written = wanted.len().min(*count as usize);
             if !tilings.is_null() {
+                let to = tilings.cast::<SubresourceTiling>();
                 for (i, mip) in wanted[..written].iter().enumerate() {
-                    let at = tilings.add(SUBRESOURCE_TILING_BYTES * i);
-                    at.cast::<u32>().write_unaligned(mip.width);
-                    at.add(4).cast::<u16>().write_unaligned(mip.height);
-                    at.add(6).cast::<u16>().write_unaligned(mip.depth);
-                    at.add(8).cast::<u32>().write_unaligned(mip.start);
+                    to.add(i).write_unaligned(SubresourceTiling {
+                        width: mip.width,
+                        height: mip.height,
+                        depth: mip.depth,
+                        start: mip.start,
+                    });
                 }
             }
             *count = written as u32;
@@ -1083,8 +1091,27 @@ extern "win64" fn get_resource_tiling(
     S_OK
 }
 
+/// `D3D12_PACKED_MIP_INFO`.
+#[repr(C)]
+struct PackedMipInfo {
+    standard: u8,
+    packed: u8,
+    tiles: u32,
+    start: u32,
+}
+
+/// `D3D12_SUBRESOURCE_TILING`.
+#[repr(C)]
+struct SubresourceTiling {
+    width: u32,
+    height: u16,
+    depth: u16,
+    start: u32,
+}
+
 /// `D3D12_SUBRESOURCE_TILING`'s bytes.
-const SUBRESOURCE_TILING_BYTES: usize = 12;
+const SUBRESOURCE_TILING_BYTES: usize = std::mem::size_of::<SubresourceTiling>();
+const _: () = assert!(std::mem::size_of::<PackedMipInfo>() == 12 && SUBRESOURCE_TILING_BYTES == 12);
 
 /// The console mode whose order is rows: what `XGSuggestSwizzleMode`
 /// answers.
@@ -1949,6 +1976,8 @@ mod tests {
         );
     }
 
+    use anaconda_texture::PACKED_TILE;
+
     /// Slot 10's signature.
     type TilingQuery =
         extern "win64" fn(*const c_void, *mut u32, *mut u8, *mut u8, *mut u32, u32, *mut u8) -> u32;
@@ -1990,22 +2019,31 @@ mod tests {
         // Mips 0 to 2 have 4 x 4, 2 x 2 and 1 x 1 tiles; 8 mips share the
         // tail in tile 0; mip 0's tiles are the last.
         assert_eq!(count, 22);
-        assert_eq!(packed[..12], [3, 8, 0xee, 0xee, 1, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            (packed[0], packed[1], dwords(&packed[4..12])),
+            (3, 8, vec![1, 0])
+        );
         assert_eq!(dwords(&shape[..12]), [256, 256, 1]);
         assert_eq!(asked, 11);
-        let mip = |t: &[u8], i: usize| dwords(&t[i * 12..i * 12 + 12]);
+        let mip = |t: &[u8], i: usize| {
+            dwords(&t[i * SUBRESOURCE_TILING_BYTES..(i + 1) * SUBRESOURCE_TILING_BYTES])
+        };
         assert_eq!(mip(&tilings, 0), [4, 4 | 1 << 16, 6]);
         assert_eq!(mip(&tilings, 2), [1, 1 | 1 << 16, 1]);
-        assert_eq!(mip(&tilings, 3), [0, 0, u32::MAX]);
-        assert!(tilings[11 * 12..].iter().all(|&b| b == 0xee));
+        assert_eq!(mip(&tilings, 3), [0, 0, PACKED_TILE]);
+        assert!(tilings[11 * SUBRESOURCE_TILING_BYTES..]
+            .iter()
+            .all(|&b| b == 0xee));
         // From mip 9, at most 5 asked: 2 written. From past the end: none.
         let (mut asked, mut few) = (5u32, [0xeeu8; 3 * SUBRESOURCE_TILING_BYTES]);
         assert_eq!(
             query(computer, &mut count, p, t, &mut asked, 9, few.as_mut_ptr()),
             S_OK
         );
-        assert_eq!((asked, mip(&few, 1)), (2, vec![0, 0, u32::MAX]));
-        assert!(few[24..].iter().all(|&b| b == 0xee));
+        assert_eq!((asked, mip(&few, 1)), (2, vec![0, 0, PACKED_TILE]));
+        assert!(few[2 * SUBRESOURCE_TILING_BYTES..]
+            .iter()
+            .all(|&b| b == 0xee));
         asked = 5;
         assert_eq!(
             query(computer, &mut count, p, t, &mut asked, 11, few.as_mut_ptr()),

@@ -21,8 +21,11 @@ pub const PACKED_TILE: u32 = u32::MAX;
 /// A tile's size in texels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TileShape {
+    /// Texels across.
     pub width: u32,
+    /// Texels down.
     pub height: u32,
+    /// Texels deep.
     pub depth: u32,
 }
 
@@ -43,9 +46,13 @@ pub struct PackedMips {
 /// none and starts at [`PACKED_TILE`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SubresourceTiles {
+    /// Tiles across (not texels).
     pub width: u32,
+    /// Tiles down.
     pub height: u16,
+    /// Tiles deep.
     pub depth: u16,
+    /// The mip's first tile, or [`PACKED_TILE`] for a mip in the tail.
     pub start: u32,
 }
 
@@ -54,7 +61,9 @@ pub struct SubresourceTiles {
 pub struct Tiles {
     /// Every tile of the texture.
     pub count: u32,
+    /// The mips in the tail.
     pub packed: PackedMips,
+    /// One tile's size in texels.
     pub shape: TileShape,
     /// Mip 0 first.
     pub mips: Vec<SubresourceTiles>,
@@ -81,7 +90,8 @@ impl Tiles {
             1u64 << (elements_log2 / 2),
         );
         // The tail holds a mip no wider than half a block and no taller
-        // than a block. (The layout also caps the tail at 12 mips; a 2D
+        // than a block, and only a texture with more than one mip has one.
+        // (The layout also caps the tail at 12 mips; a 2D
         // chain whose first mip fits has at most 9 left, so it never binds.)
         let (tail_width, tail_height) = (block_width / 2, block_height);
         let mut sizes = Vec::new();
@@ -89,7 +99,7 @@ impl Tiles {
         for mip in 0..mip_count {
             let width = texel.elements((desc.width >> mip).max(1));
             let height = texel.elements((u64::from(desc.height) >> mip).max(1));
-            if width <= tail_width && height <= tail_height {
+            if mip_count > 1 && width <= tail_width && height <= tail_height {
                 first_in_tail = mip;
                 break;
             }
@@ -101,7 +111,7 @@ impl Tiles {
         let mut starts = vec![0; sizes.len()];
         for (start, &(across, down)) in starts.iter_mut().zip(&sizes).rev() {
             *start = next;
-            next += across * down;
+            next = next.checked_add(across.checked_mul(down)?)?;
         }
         let mut mips = Vec::new();
         for (&(across, down), &start) in sizes.iter().zip(&starts) {
@@ -212,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn one_mip_has_no_tail_unless_it_fits_one() {
+    fn one_mip_has_no_tail() {
         // 128 x 128 RGBA8, one mip: exactly one block, too wide for a tail.
         let t = tiles(128, 128, 1, 28).unwrap();
         assert_eq!(
@@ -225,18 +235,19 @@ mod tests {
             }
         );
         assert_eq!((t.mips, t.count), (vec![whole(1, 1, 0)], 1));
-        // 64 x 128 fits the tail: no whole tiles, one tile for the tail.
+        // 64 x 128 would fit a tail, but a lone mip gets a tile of its own.
         let t = tiles(64, 128, 1, 28).unwrap();
         assert_eq!(
             t.packed,
             PackedMips {
-                standard: 0,
-                packed: 1,
-                tiles: 1,
+                standard: 1,
+                packed: 0,
+                tiles: 0,
                 start: 0
             }
         );
-        assert_eq!(t.count, 1);
+        assert_eq!((t.mips, t.count), (vec![whole(1, 1, 0)], 1));
+        assert_eq!(tiles(128, 128, 1, 98).unwrap().mips, [whole(1, 1, 0)]);
         // 300 x 200 BC1 (75 x 50 blocks): 1 x 1 tiles, rounded up.
         assert_eq!(tiles(300, 200, 1, 71).unwrap().mips, [whole(1, 1, 0)]);
     }
@@ -265,6 +276,23 @@ mod tests {
             (other[28], other[at]) = (1, value);
             assert_eq!(Tiles::new(&Description::from_bytes(&other), rgba), None);
         }
+        // Counts past the answer's fields: BC7 tiles are 256 texels down,
+        // so 0xff_ff00 texels is 0xffff tiles, fine; 0x100_0000 is 0x1_0000,
+        // past a u16. A
+        // texture whose tiles pass a u64 is refused too.
+        let mut tall = bytes;
+        (tall[28], tall[32]) = (1, 98);
+        tall[24..28].copy_from_slice(&0xff_ff00u32.to_le_bytes());
+        let bc7 = texel(98).unwrap();
+        assert!(Tiles::new(&Description::from_bytes(&tall), bc7).is_some());
+        tall[24..28].copy_from_slice(&0x100_0000u32.to_le_bytes());
+        assert_eq!(Tiles::new(&Description::from_bytes(&tall), bc7), None);
+        tall[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+        tall[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            Tiles::new(&Description::from_bytes(&tall), texel(61).unwrap()),
+            None
+        );
         // More mips than the full chain (64 x 64 has 7).
         bytes[28] = 1;
         bytes[30] = 8;
