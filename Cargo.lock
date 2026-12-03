@@ -46,6 +46,7 @@ dependencies = [
  "anaconda-measure",
  "anaconda-memory",
  "anaconda-native",
+ "anaconda-texture",
  "miniz_oxide 0.8.9",
  "windows-sys 0.59.0",
 ]
@@ -193,6 +194,10 @@ version = "0.0.0"
 
 [[package]]
 name = "anaconda-switch"
+version = "0.0.0"
+
+[[package]]
+name = "anaconda-texture"
 version = "0.0.0"
 
 [[package]]

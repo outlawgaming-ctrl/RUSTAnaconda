@@ -8,84 +8,70 @@
 // console size can be larger; the translator takes sizes from the console's
 // layout rules (step 3) and these become a host-side lower bound.
 
-/// The description's fields, at their `D3D12_RESOURCE_DESC` offsets.
-pub(crate) const DESC_BYTES: usize = 56;
+use anaconda_texture::format::{texel, Texel};
+use anaconda_texture::{Description, DESCRIPTION_BYTES};
 
-/// `D3D12_RESOURCE_DIMENSION_BUFFER` and `_TEXTURE3D`.
-const BUFFER: u32 = 1;
-const TEXTURE_3D: u32 = 4;
+/// A `D3D12_RESOURCE_DESC`'s bytes: the description, then its flags.
+pub(crate) const DESC_BYTES: usize = 56;
 
 /// 64 KiB, the default placement alignment, and the small and MSAA ones.
 const DEFAULT_ALIGNMENT: u64 = 0x1_0000;
 const SMALL_ALIGNMENT: u64 = 0x1000;
 const MSAA_ALIGNMENT: u64 = 0x40_0000;
 
-/// A resource's size in bytes, its alignment, and whether its format is
-/// one this table knows (when not, it is sized at 16 bytes a texel, the
-/// most any format takes, and the caller counts it).
-pub(crate) fn footprint(desc: &[u8; DESC_BYTES]) -> (u64, u64, bool) {
-    let u32_at = |o: usize| u32::from_le_bytes(desc[o..o + 4].try_into().unwrap());
-    let u64_at = |o: usize| u64::from_le_bytes(desc[o..o + 8].try_into().unwrap());
-    let u16_at = |o: usize| u64::from(u16::from_le_bytes([desc[o], desc[o + 1]]));
-    let (dimension, asked) = (u32_at(0), u64_at(8));
-    let (width, height) = (u64_at(16), u64::from(u32_at(24)).max(1));
-    let (depth_or_array, mips) = (u16_at(28).max(1), u16_at(30));
-    let samples = u64::from(u32_at(36)).max(1);
+/// The size an unknown format is given: 16 bytes a texel, the most any
+/// format takes.
+const LARGEST_TEXEL: Texel = Texel {
+    bits: 128,
+    block: false,
+};
 
-    let (bits, block, known) = match format_bits(u32_at(32)) {
-        Some((bits, block)) => (bits, block, true),
-        None => (128, false, false),
-    };
-    let size = if dimension == BUFFER {
-        width
+/// A resource's size in bytes, its alignment, and whether its format is
+/// one the format table knows (when not, it is sized at 16 bytes a texel
+/// and the caller counts it).
+pub(crate) fn footprint(desc: &[u8; DESC_BYTES]) -> (u64, u64, bool) {
+    let description: &[u8; DESCRIPTION_BYTES] = desc[..DESCRIPTION_BYTES].try_into().unwrap();
+    let d = Description::from_bytes(description);
+    let (height, depth_or_array) = (u64::from(d.height), u64::from(d.depth_or_array));
+    let samples = u64::from(d.samples);
+
+    let format = texel(d.format);
+    let sized = format.unwrap_or(LARGEST_TEXEL);
+    let size = if d.is_buffer() {
+        d.width
     } else {
-        let full_chain = 64 - width.max(height).max(1).leading_zeros() as u64;
-        let mips = if mips == 0 { full_chain } else { mips };
-        let (slices, mut depth) = if dimension == TEXTURE_3D {
+        let (slices, mut depth) = if d.is_3d() {
             (1, depth_or_array)
         } else {
             (depth_or_array, 1)
         };
-        let (mut w, mut h, mut total) = (width.max(1), height, 0u64);
-        for _ in 0..mips {
-            let (bw, bh) = if block {
-                (w.div_ceil(4) * 4, h.div_ceil(4) * 4)
-            } else {
-                (w, h)
-            };
-            total += (bw * bh * bits).div_ceil(8) * depth;
+        let (mut w, mut h, mut total) = (d.width.max(1), height, 0u64);
+        for _ in 0..d.mip_count() {
+            let elements = sized.elements(w) * sized.elements(h);
+            total += elements * u64::from(sized.element_bytes()) * depth;
             (w, h, depth) = ((w / 2).max(1), (h / 2).max(1), (depth / 2).max(1));
         }
         total * slices * samples
     };
-    let alignment = match asked {
+    let alignment = match d.alignment {
         SMALL_ALIGNMENT if samples == 1 && size <= DEFAULT_ALIGNMENT => SMALL_ALIGNMENT,
         DEFAULT_ALIGNMENT if samples > 1 && size <= MSAA_ALIGNMENT => DEFAULT_ALIGNMENT,
         _ if samples > 1 => MSAA_ALIGNMENT,
         _ => DEFAULT_ALIGNMENT,
     };
-    (size.max(1).next_multiple_of(alignment), alignment, known)
-}
-
-/// A `DXGI_FORMAT`'s bits a texel and whether it is a 4x4 block format.
-fn format_bits(format: u32) -> Option<(u64, bool)> {
-    Some(match format {
-        1..=4 => (128, false),
-        5..=8 => (96, false),
-        9..=22 => (64, false),
-        23..=47 | 67..=69 | 87..=93 => (32, false),
-        48..=59 | 85 | 86 | 115 => (16, false),
-        60..=65 => (8, false),
-        // BC1 and BC4: 8 bytes a block; BC2, 3, 5, 6H and 7: 16.
-        70..=72 | 79..=81 => (4, true),
-        73..=78 | 82..=84 | 94..=99 => (8, true),
-        _ => return None,
-    })
+    (
+        size.max(1).next_multiple_of(alignment),
+        alignment,
+        format.is_some(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BUFFER: u32 = 1;
+    const TEXTURE_3D: u32 = 4;
 
     fn desc(
         dimension: u32,
@@ -139,6 +125,17 @@ mod tests {
         let mut volume = desc(TEXTURE_3D, 4, 4, 4, 0, 61);
         volume[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
         assert_eq!(footprint(&volume), (0x1000, 0x1000, true));
+        // A 3D texture's full chain follows its longest side, depth too:
+        // 1 x 1 x 300 R8 is 300 + 150 + 75 + ... + 1 = 596 bytes; were
+        // the chain one mip long it would be 300.
+        let deep = desc(TEXTURE_3D, 1, 1, 300, 0, 61);
+        let mut one = deep;
+        one[30] = 1;
+        assert_eq!(
+            Description::from_bytes(deep[..48].try_into().unwrap()).mip_count(),
+            9
+        );
+        assert_eq!(footprint(&deep).0, footprint(&one).0);
     }
 
     #[test]
