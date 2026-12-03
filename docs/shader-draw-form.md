@@ -197,8 +197,18 @@ there is no state buffer to read it from, so:
   stopped pixel is discarded, so a lane that did not do its work draws
   nothing rather than something wrong.
 
-A vertex shader that writes a buffer needs Direct3D feature level 11_1,
-and the device is made at 11_0 today; raising it is part of this step.
+A vertex shader that writes a buffer needs a device of Direct3D feature
+level 11_1 or above. The level `D3D12CreateDevice` is given is only the
+least it accepts, so the device stays requested at 11_0 (crates/d3d12,
+`FEATURE_LEVEL`); the host pipelines check the device's highest level
+(`D3D12_FEATURE_FEATURE_LEVELS`) where they are made (step 6). WARP has
+12_1.
+
+The buffer has a slot per reason (`Lowered::draw_stop_slots`): the step
+limit, an export with no meaning in its stage (what `export::meaning`
+refuses, a target the stage has no output for, a missing `pos0` or colour
+target), then each of `Lowered::stops` in order. `Lowered::draw_outcome`
+reads it back.
 
 `Lowered::stops` still lists every stop a program can reach before it runs.
 
@@ -236,9 +246,10 @@ one turn, so a vector instruction costs one lane's work. What remains:
 - the test of EXEC before each lane instruction, left out of a program
   that never writes EXEC wider;
 - **late depth test**: a pixel shader that writes the stops buffer cannot
-  be skipped for hidden pixels. Only a pipeline whose program lists a stop
-  binds it, so the cost goes as stops are established or proven
-  unreachable;
+  be skipped for hidden pixels. Every draw entry has the buffer for now,
+  since the step limit and an export with no meaning can stop any
+  program; leaving it out of programs that provably cannot stop is for
+  when measurement asks;
 - compile time of the host compiler, measured per program on CI.
 
 `Cost` reports per program.
@@ -262,7 +273,11 @@ one turn, so a vector instruction costs one lane's work. What remains:
    float target and compares it with `export::meaning` of the
    interpreter's exports; a pixel's inputs follow the vertex's outputs
    by register, so a pixel that skips a parameter is step 6's.
-5. The stops buffer, its hatch count and the feature level.
+5. The stops buffer, its hatch count and the feature level. **Done:**
+   `stops` (u0) in both entries, `Lowered::draw_stop_slots` and
+   `draw_outcome` (one `Hatch::ShaderStopped` per reason reached); the
+   WARP draw test draws a vertex that stops and finds it counted under the
+   interpreter's reason.
 6. `anaconda-api`: host pipelines from the translated shaders in place of
    the pipeline-state stand-ins, with the launch block filled from the
    console's draw state, and the packing check on the title's shaders.
