@@ -10,7 +10,8 @@
 //!
 //! Types 0 to 22 have the layout of the public D3D12 structures. The types
 //! above them are the console's own and are listed in [`CONSOLE_RECORDS`]
-//! once their sizes are established.
+//! once their sizes are established, or decoded where their layout is read
+//! out of real streams (type 0x18, a shader record).
 //!
 //! Pointers in a record are title addresses. They are handed over as numbers:
 //! reading the shader code, input elements and other arrays they name is the
@@ -50,6 +51,11 @@ const FLAGS: u32 = 20;
 /// The depth-stencil state with the depth bounds test.
 const DEPTH_STENCIL_1: u32 = 21;
 const VIEW_INSTANCING: u32 = 22;
+/// The console's shader record that holds code in the vertex shader's
+/// place: a tag, four zero bytes, then the code's address and length, the
+/// layout of a shader record (2,930 of the 58,011 streams of run 53c, which
+/// have it at byte 16 where the others have the vertex shader).
+const PRIMITIVE_SHADER: u32 = 0x18;
 
 /// A console-only subobject type and the bytes of its record, tag and
 /// padding included.
@@ -80,6 +86,11 @@ pub enum Stage {
     Hull,
     Geometry,
     Compute,
+    /// The code of a [`PRIMITIVE_SHADER`] record, in the vertex shader's
+    /// place. Which hardware stage it runs at is read from its container's
+    /// stage slot; the name is a guess (a vertex shader run as the GPU's
+    /// primitive shader) until a run shows it.
+    Primitive,
 }
 
 /// Bytes in title memory: shader code or a cached pipeline.
@@ -448,6 +459,7 @@ impl<'a> Record<'a> {
             DOMAIN_SHADER => self.shader(id, Stage::Domain)?,
             HULL_SHADER => self.shader(id, Stage::Hull)?,
             GEOMETRY_SHADER => self.shader(id, Stage::Geometry)?,
+            PRIMITIVE_SHADER => self.shader(id, Stage::Primitive)?,
             COMPUTE_SHADER => self.shader(id, Stage::Compute)?,
             STREAM_OUTPUT => Subobject::StreamOutput(StreamOutput {
                 declarations: self.u64()?,

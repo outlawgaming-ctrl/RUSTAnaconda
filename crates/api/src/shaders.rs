@@ -104,7 +104,9 @@ pub(crate) fn of_stream(address: u64, size: u64) -> Vec<String> {
             } => {
                 lines.push(of_code(*stage, code.address, code.len));
                 match stage {
-                    Stage::Vertex => vertex = Some(*code),
+                    // The console's own record stands where the vertex
+                    // shader does (run 53c).
+                    Stage::Vertex | Stage::Primitive => vertex = Some(*code),
                     Stage::Pixel => pixel = Some(*code),
                     _ => {}
                 }
@@ -199,8 +201,9 @@ fn entries_of(vertex: Blob, pixel: Blob, targets: &[u32]) -> Result<(String, Str
 }
 
 /// The export format a pixel shader writes a render target of the DXGI
-/// `format` with: the 32-bit float formats channel for channel, and those
-/// of at most 16 bits a channel as half floats.
+/// `format` with: the 32-bit float formats channel for channel, and the
+/// float and normalised ones of at most 16 bits a channel as half floats.
+/// Integer targets have none until the pixel entry writes integers.
 // shortcut: assumed, not read from the console's pipeline state; a wrong
 // one is counted as an export with no meaning when the entry runs. Read the
 // export formats when a real shader needs them (§8 step 7).
@@ -214,8 +217,8 @@ fn export_format(format: u32) -> Option<ColourFormat> {
         41 => ColourFormat::R32,
         // R16G16B16A16_FLOAT, R10G10B10A2_UNORM, R11G11B10_FLOAT,
         // R8G8B8A8_UNORM(_SRGB), R16G16_FLOAT, R8G8_UNORM, R16_FLOAT,
-        // R8_UNORM, B8G8R8A8_UNORM(_SRGB)
-        10 | 24 | 26 | 28 | 29 | 34 | 49 | 54 | 61 | 87 | 91 => ColourFormat::Abgr16Float,
+        // R8_UNORM, A8_UNORM, B5G5R5A1_UNORM, B8G8R8A8_UNORM(_SRGB)
+        10 | 24 | 26 | 28 | 29 | 34 | 49 | 54 | 61 | 65 | 86 | 87 | 91 => ColourFormat::Abgr16Float,
         _ => return None,
     })
 }
