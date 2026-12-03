@@ -10,6 +10,7 @@
 
 use crate::export::{Exported, REPEATED, SOURCES};
 use crate::input::NOT_THE_PRIM_MASK;
+use crate::memory::{Memory, DESCRIPTOR, NOT_GIVEN, NO_BOUND, RAW_DWORDS};
 use crate::scalar::PURE;
 use crate::vector::{plain, COMPARES, LANEWISE, PACKED_NAN};
 use crate::{base_name, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES};
@@ -984,6 +985,183 @@ fn exports_to_targets_not_modelled_are_refused_whatever_the_wave_holds() {
     let mut wave = numbered_wave(ALL_LANES);
     run(&mut wave, &[last, ENDPGM]).unwrap();
     assert_eq!(wave.exports[&63].values[0][5], 305);
+}
+
+// --- Scalar buffer loads -----------------------------------------------------
+
+const LOAD_0X100: Line = (
+    "s_buffer_load_dword s4, s[0:3], 0x100",
+    &[0xf4200100, 0xfa000100],
+);
+const LOAD_0X3FC: Line = (
+    "s_buffer_load_dword s4, s[0:3], 0x3fc",
+    &[0xf4200100, 0xfa0003fc],
+);
+const LOAD_0X400: Line = (
+    "s_buffer_load_dword s4, s[0:3], 0x400",
+    &[0xf4200100, 0xfa000400],
+);
+const LOAD_INTO_S0: Line = (
+    "s_buffer_load_dword s0, s[0:3], null",
+    &[0xf4200000, 0xfa000000],
+);
+const LOAD_INTO_NULL: Line = (
+    "s_buffer_load_dword null, s[0:3], null",
+    &[0xf4201f40, 0xfa000000],
+);
+const LOAD_UNALIGNED: Line = (
+    "s_buffer_load_dword s4, s[0:3], 0x1",
+    &[0xf4200100, 0xfa000001],
+);
+/// The base the tests' memory starts at: the low dword carries into the
+/// high one 0x100 bytes in.
+const MEMORY_BASE: u64 = 0x1_ffff_ff00;
+/// Dwords of the tests' memory.
+const MEMORY_DWORDS: u32 = 256;
+
+/// A wave given [`MEMORY_DWORDS`] dwords at [`MEMORY_BASE`], dword `i`
+/// holding `0x5000 + i`, with s[0:3] its descriptor.
+fn memory_wave() -> Wave64 {
+    let mut wave = Wave64::new();
+    wave.memory = Memory {
+        base: MEMORY_BASE,
+        dwords: (0..MEMORY_DWORDS).map(|i| 0x5000 + i).collect(),
+    };
+    let high = (MEMORY_BASE >> u32::BITS) as u32 | 1 << 16;
+    wave.sgprs[..4].copy_from_slice(&[MEMORY_BASE as u32, high, NO_BOUND, RAW_DWORDS]);
+    wave.sgprs[4] = UNTOUCHED;
+    wave
+}
+
+#[test]
+fn a_scalar_load_reads_the_dword_its_descriptor_and_offset_name() {
+    assert_eq!(
+        RAW_DWORDS, 0x1101_4fac,
+        "the fields compose the shaders' word"
+    );
+    // Whatever EXEC holds: none, here.
+    let mut wave = memory_wave();
+    run(&mut wave, &[LOAD_0X100, ENDPGM]).unwrap();
+    assert_eq!(wave.sgprs[4], 0x5040, "past the carry into the high dword");
+    run(&mut wave, &[LOAD_0X3FC, ENDPGM]).unwrap();
+    assert_eq!(wave.sgprs[4], 0x50ff, "the last dword given");
+
+    // The result may replace the descriptor's own first dword, and a load
+    // into null is dropped.
+    run(&mut wave, &[LOAD_INTO_S0, ENDPGM]).unwrap();
+    assert_eq!(wave.sgprs[0], 0x5000);
+    let mut wave = memory_wave();
+    let before = snapshot(&wave);
+    run(&mut wave, &[LOAD_INTO_NULL, ENDPGM]).unwrap();
+    assert!(snapshot(&wave) == before, "null wrote");
+}
+
+#[test]
+fn a_load_through_another_descriptor_or_outside_the_memory_is_refused() {
+    // Each descriptor field changed by one bit alone.
+    for (word, bit) in [
+        (1, 16),
+        (1, 17),
+        (1, 30),
+        (1, 31),
+        (2, 0),
+        (3, 0),
+        (3, 24),
+        (3, 28),
+        (3, 30),
+    ] {
+        let mut wave = memory_wave();
+        wave.sgprs[word] ^= 1 << bit;
+        let before = snapshot(&wave);
+        assert_eq!(
+            refusal(run(&mut wave, &[LOAD_0X100, ENDPGM])),
+            DESCRIPTOR,
+            "word {word} bit {bit}"
+        );
+        assert!(snapshot(&wave) == before, "word {word} bit {bit} wrote");
+    }
+    // One past the end, unaligned, and below the base.
+    let mut below = memory_wave();
+    below.sgprs[0] = (MEMORY_BASE as u32).wrapping_sub(0x200);
+    let cases = [
+        (memory_wave(), LOAD_0X400),
+        (memory_wave(), LOAD_UNALIGNED),
+        (below, LOAD_0X100),
+    ];
+    for (mut wave, line) in cases {
+        let before = snapshot(&wave);
+        assert_eq!(
+            refusal(run(&mut wave, &[line, ENDPGM])),
+            NOT_GIVEN,
+            "{}",
+            line.0
+        );
+        assert!(snapshot(&wave) == before, "{} wrote", line.0);
+    }
+    assert_eq!(Wave64::refusal(&decoded(LOAD_0X100)), None);
+}
+
+#[test]
+fn scalar_memory_forms_not_modelled_are_refused_whatever_the_wave_holds() {
+    let cases: [(Line, Refusal); 5] = [
+        (
+            (
+                "s_buffer_load_dword s4, s[0:3], s5",
+                &[0xf4200100, 0x0a000000],
+            ),
+            Refusal::Operand,
+        ),
+        (
+            (
+                "s_buffer_load_dword s4, s[0:3], 0x10 glc",
+                &[0xf4210100, 0xfa000010],
+            ),
+            Refusal::Modifier("glc"),
+        ),
+        (
+            (
+                "s_buffer_load_dword s4, s[0:3], 0x4 dlc",
+                &[0xf4204100, 0xfa000004],
+            ),
+            Refusal::Modifier("dlc"),
+        ),
+        (
+            (
+                "s_buffer_load_dwordx2 s[4:5], s[0:3], null",
+                &[0xf4240100, 0xfa000000],
+            ),
+            Refusal::Opcode,
+        ),
+        // A negative offset: llvm-mc assembles none, but disassembles this.
+        (
+            (
+                "s_buffer_load_dword s4, s[0:3], -0x4",
+                &[0xf4200100, 0xfa1ffffc],
+            ),
+            Refusal::Operand,
+        ),
+    ];
+    for (line, want) in cases {
+        let mut wave = memory_wave();
+        let before = snapshot(&wave);
+        assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), want, "{}", line.0);
+        assert!(snapshot(&wave) == before, "{} wrote", line.0);
+        assert_eq!(Wave64::refusal(&decoded(line)), Some(want), "{}", line.0);
+    }
+}
+
+#[test]
+fn memory_gives_aligned_dwords_inside_it_only() {
+    let memory = memory_wave().memory;
+    assert_eq!(memory.dword(MEMORY_BASE), Some(0x5000));
+    assert_eq!(memory.dword(MEMORY_BASE + 4), Some(0x5001));
+    assert_eq!(memory.dword(MEMORY_BASE + 2), None);
+    assert_eq!(memory.dword(MEMORY_BASE - 4), None);
+    assert_eq!(
+        memory.dword(MEMORY_BASE + 4 * u64::from(MEMORY_DWORDS)),
+        None
+    );
+    assert_eq!(Memory::default().dword(0), None);
 }
 
 // --- Between the halves ----------------------------------------------------

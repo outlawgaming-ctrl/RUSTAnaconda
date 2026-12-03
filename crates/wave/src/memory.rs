@@ -1,0 +1,168 @@
+//! Memory a wave reads, and the buffer descriptors it reads it through.
+//!
+//! A buffer load names a four-dword descriptor in SGPRs. Its fields, by
+//! the register layout AMD published for gfx10.3 (`SQ_BUF_RSRC_WORD0..3`,
+//! as Mesa's `src/amd/registers/gfx10-rsrc.json` gives it): word 0 the
+//! base address's low dword; word 1 the base's high 16 bits (bits 15:0),
+//! the stride (29:16), cache swizzle (30) and swizzle enable (31); word 2
+//! the number of records; word 3 the channel selects (11:0), the format
+//! (18:12), the index stride (22:21), add-thread-id (23), the resource
+//! level (24), the bounds-check mode (29:28) and the type (31:30).
+//!
+//! Only the one descriptor shape the first real shaders build is read: a
+//! stride of 1, no bound (every record) and 32-bit unsigned dwords with
+//! the channels in order. How the hardware reads through any other is not
+//! established here, so it is refused.
+
+use crate::access::{first_sgpr, Register};
+use crate::{Refusal, Wave64};
+use anaconda_rdna::{Instruction, Modifiers, Special, Value};
+
+/// Bytes in a dword.
+pub const DWORD_BYTES: u64 = 4;
+/// Word 1's base-address bits, the base's bits 47:32.
+pub const BASE_HIGH: u32 = 0xffff;
+/// Where word 1's stride starts; above it are the swizzle bits.
+pub const STRIDE_SHIFT: u32 = 16;
+/// Word 1 above the base: a stride of 1, no swizzle.
+pub const STRIDE_ONE: u32 = 1;
+/// Word 2 of a buffer with no bound.
+pub const NO_BOUND: u32 = u32::MAX;
+
+/// Word 3's fields.
+const SELECT_X: u32 = 4;
+const SELECT_Y: u32 = 5;
+const SELECT_Z: u32 = 6;
+const SELECT_W: u32 = 7;
+const SELECT_BITS: u32 = 3;
+const FORMAT_SHIFT: u32 = 12;
+/// `GFX10_FORMAT_32_UINT`.
+const FORMAT_32_UINT: u32 = 20;
+const RESOURCE_LEVEL: u32 = 1 << 24;
+const OOB_SELECT_SHIFT: u32 = 28;
+/// `OOB_SELECT_STRUCTURED`: only the index is bounds-checked.
+const OOB_SELECT_STRUCTURED: u32 = 1;
+
+/// Word 3 of a buffer of raw dwords: each channel its own, 32-bit unsigned,
+/// bounds-checked by index only (`0x11014fac`).
+pub const RAW_DWORDS: u32 = SELECT_X
+    | SELECT_Y << SELECT_BITS
+    | SELECT_Z << (2 * SELECT_BITS)
+    | SELECT_W << (3 * SELECT_BITS)
+    | FORMAT_32_UINT << FORMAT_SHIFT
+    | RESOURCE_LEVEL
+    | OOB_SELECT_STRUCTURED << OOB_SELECT_SHIFT;
+
+/// What the interpreter gives a load through another descriptor.
+pub const DESCRIPTOR: Refusal =
+    Refusal::Unestablished("a buffer descriptor other than raw dwords with no bound");
+/// What it gives a load from memory the wave was not given, or from an
+/// address that is not dword-aligned.
+pub const NOT_GIVEN: Refusal =
+    Refusal::Unestablished("a load from memory the wave was not given, or not dword-aligned");
+
+/// The memory a wave is given: one run of dwords from `base`.
+// shortcut: one run, grow to a list when a program reads two far-apart
+// ranges.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Memory {
+    /// The address of the first dword; a multiple of 4.
+    pub base: u64,
+    /// The dwords.
+    pub dwords: Vec<u32>,
+}
+
+impl Memory {
+    /// The dword at `address`, when it is dword-aligned and given.
+    pub fn dword(&self, address: u64) -> Option<u32> {
+        let offset = address.checked_sub(self.base)?;
+        if offset % DWORD_BYTES != 0 {
+            return None;
+        }
+        let index = usize::try_from(offset / DWORD_BYTES).ok()?;
+        self.dwords.get(index).copied()
+    }
+}
+
+/// The base address of the buffer descriptor `words`, or [`DESCRIPTOR`]
+/// when it is not the one shape read.
+pub fn descriptor_base(words: [u32; 4]) -> Result<u64, Refusal> {
+    let [low, high, records, format] = words;
+    if high >> STRIDE_SHIFT != STRIDE_ONE || records != NO_BOUND || format != RAW_DWORDS {
+        return Err(DESCRIPTOR);
+    }
+    Ok(u64::from(low) | u64::from(high & BASE_HIGH) << u32::BITS)
+}
+
+/// An `s_buffer_load_dword`: what it reads and writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScalarLoad {
+    /// The register written.
+    pub dst: Register,
+    /// The descriptor's first SGPR.
+    pub descriptor: usize,
+    /// The byte offset from the base.
+    pub offset: u32,
+}
+
+impl ScalarLoad {
+    /// The load of SMEM instruction `inst`, named `name`, or why it is not
+    /// run: other scalar memory opcodes, `glc` and `dlc`, an SGPR offset
+    /// and a negative one.
+    pub fn of(inst: &Instruction, name: &str) -> Result<ScalarLoad, Refusal> {
+        if name != "s_buffer_load_dword" {
+            return Err(Refusal::Opcode);
+        }
+        let Modifiers::Smem { glc, dlc, offset } = inst.modifiers else {
+            return Err(Refusal::Opcode);
+        };
+        for (set, name) in [(glc, "glc"), (dlc, "dlc")] {
+            if set {
+                return Err(Refusal::Modifier(name));
+            }
+        }
+        let offset = u32::try_from(offset).map_err(|_| Refusal::Operand)?;
+        let [dst, base, soffset] = inst.operands.as_slice() else {
+            return Err(Refusal::Operand);
+        };
+        let null = Value::Special {
+            reg: Special::Null,
+            count: 1,
+        };
+        if soffset.value != null {
+            return Err(Refusal::Operand);
+        }
+        let Value::Sgpr {
+            first,
+            count: 4,
+            misaligned,
+        } = base.value
+        else {
+            return Err(Refusal::Operand);
+        };
+        let descriptor = first_sgpr(first, misaligned)?;
+        let (dst, wide) = Register::written(inst, dst)?;
+        if wide {
+            return Err(Refusal::Operand);
+        }
+        Ok(ScalarLoad {
+            dst,
+            descriptor,
+            offset,
+        })
+    }
+}
+
+impl Wave64 {
+    /// An SMEM instruction.
+    pub(crate) fn scalar_memory(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
+        let load = ScalarLoad::of(inst, name)?;
+        let words = std::array::from_fn(|i| self.sgprs[load.descriptor + i]);
+        let address = descriptor_base(words)? + u64::from(load.offset);
+        let value = self.memory.dword(address).ok_or(NOT_GIVEN)?;
+        let [dst, ..] = inst.operands.as_slice() else {
+            return Err(Refusal::Operand);
+        };
+        self.write(inst, dst, u64::from(value))
+    }
+}

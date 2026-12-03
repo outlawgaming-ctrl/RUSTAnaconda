@@ -25,6 +25,7 @@ use anaconda_wave::lanes::{
     dpp16_source, one_destination, swizzle_pattern, swizzle_source, DPP8_INACTIVE_SOURCE,
     PERMLANE_BOUND_CTRL, PERMLANE_FI, PERMUTE_ACROSS_HALVES, ROW_LANES,
 };
+use anaconda_wave::memory::{ScalarLoad, DESCRIPTOR, NOT_GIVEN};
 use anaconda_wave::scalar::{
     destination, immediate, is_64, Condition, Control, Saved, EXEC_OPS, PURE,
 };
@@ -45,9 +46,11 @@ pub(crate) const NO_LANE: u32 = u32::MAX;
 struct Body {
     compute: String,
     commit: String,
-    /// The refusal the wave's values can bring. `compute` then declares
-    /// `refused` and sets it when they do, and nothing is written.
-    refusal: Option<Refusal>,
+    /// The refusals the wave's values can bring, in the order the
+    /// interpreter checks them. `compute` then has `refused`, sets it to
+    /// the number of the first that applies (from 1), and nothing is
+    /// written.
+    refusals: Vec<Refusal>,
 }
 
 /// How a lane gets its source 0.
@@ -124,6 +127,7 @@ impl<'a> Emitter<'a> {
             Encoding::Ds => self.data_share(at, inst, name),
             Encoding::Vintrp => self.interpolated(inst, name),
             Encoding::Exp => self.exported(inst),
+            Encoding::Smem => scalar_load(inst, name),
             _ => None,
         };
         let Some(body) = body else {
@@ -131,15 +135,15 @@ impl<'a> Emitter<'a> {
         };
         successors.push(next);
         let advance = format!("go = {next}u;\n");
-        match body.refusal {
-            None => format!("{}{}{advance}", body.compute, body.commit),
-            Some(refusal) => format!(
-                "bool refused = false;\n{}if (refused)\n{{\n{}}}\nelse\n{{\n{}{advance}}}\n",
-                body.compute,
-                self.stop(refused(refusal)),
-                body.commit
-            ),
+        if body.refusals.is_empty() {
+            return format!("{}{}{advance}", body.compute, body.commit);
         }
+        let mut text = format!("uint refused = 0u;\n{}", body.compute);
+        for (number, refusal) in (1..).zip(body.refusals) {
+            let stop = self.stop(refused(refusal));
+            text += &format!("if (refused == {number}u)\n{{\n{stop}}}\nelse ");
+        }
+        text + &format!("\n{{\n{}{advance}}}\n", body.commit)
     }
 
     /// The statement that stops the wave for `reason`.
@@ -203,13 +207,13 @@ impl<'a> Emitter<'a> {
         let from = self.layout.slot(Slot::Attribute(read.attr, read.chan));
         let dst = self.layout.vgpr(read.dst);
         let mask_differs = format!(
-            "uint2 exec = pair(EXEC);\nif (nonzero(exec) && ld({M0}u) != ld({PRIM_MASK}u))\n{{\nrefused = true;\n}}\n"
+            "uint2 exec = pair(EXEC);\nif (nonzero(exec) && ld({M0}u) != ld({PRIM_MASK}u))\n{{\nrefused = 1u;\n}}\n"
         );
         let lane = format!("lane_result[lane] = ld({from}u + lane);\n");
         Some(Body {
             compute: mask_differs + &each_active_lane(&lane),
             commit: format!("write_lanes({dst}u, exec);\n"),
-            refusal: Some(NOT_THE_PRIM_MASK),
+            refusals: vec![NOT_THE_PRIM_MASK],
         })
     }
 
@@ -222,7 +226,7 @@ impl<'a> Emitter<'a> {
         let slot = self.layout.slot(Slot::Export(plan.how.target));
         let done = done_bit(plan.kind);
         let compute = format!(
-            "uint2 exec = pair(EXEC);\nif (ld({slot}u) != 0u || (ld({EXPORTS_DONE}u) & {done}u) != 0u)\n{{\nrefused = true;\n}}\n"
+            "uint2 exec = pair(EXEC);\nif (ld({slot}u) != 0u || (ld({EXPORTS_DONE}u) & {done}u) != 0u)\n{{\nrefused = 1u;\n}}\n"
         );
         let mut commit = format!(
             "st({slot}u, {}u);\nstore_pair({}u, exec);\n",
@@ -242,7 +246,7 @@ impl<'a> Emitter<'a> {
         Some(Body {
             compute,
             commit,
-            refusal: Some(REPEATED),
+            refusals: vec![REPEATED],
         })
     }
 
@@ -308,7 +312,7 @@ impl<'a> Emitter<'a> {
             Lanewise::Value(_) => result(&format!("{name}(a, b)")),
             Lanewise::Numbered(_) => result(&format!("{name}(lane, a, b)")),
             Lanewise::Checked(..) => format!(
-                "if ({name}_refuses(a, b))\n{{\nrefused = true;\n}}\nelse\n{{\n{}}}\n",
+                "if ({name}_refuses(a, b))\n{{\nrefused = 1u;\n}}\nelse\n{{\n{}}}\n",
                 result(&format!("{name}(a, b)"))
             ),
             Lanewise::Compare(_) => {
@@ -334,7 +338,7 @@ impl<'a> Emitter<'a> {
             (false, _) => format!("{}{run}", fetch.lines),
             (true, false) => format!("{}if (have)\n{{\n{run}}}\n", fetch.lines),
             (true, true) => format!(
-                "{}if (have)\n{{\n{run}}}\nelse\n{{\nrefused = true;\n}}\n",
+                "{}if (have)\n{{\n{run}}}\nelse\n{{\nrefused = 1u;\n}}\n",
                 fetch.lines
             ),
         };
@@ -361,7 +365,12 @@ impl<'a> Emitter<'a> {
         Some(Body {
             compute,
             commit,
-            refusal: fetch.refusal.or(disabled).or(unestablished),
+            refusals: fetch
+                .refusal
+                .or(disabled)
+                .or(unestablished)
+                .into_iter()
+                .collect(),
         })
     }
 
@@ -439,7 +448,7 @@ have = {bound_ctrl};
                 let inactive = if dpp.fi {
                     ""
                 } else {
-                    "if (!lane_bit(exec, source))\n{\nrefused = true;\n}\n"
+                    "if (!lane_bit(exec, source))\n{\nrefused = 1u;\n}\n"
                 };
                 Some(Fetch {
                     lines: format!(
@@ -487,7 +496,7 @@ have = {bound_ctrl};
         Some(Body {
             compute: format!("uint2 value = uint2(ld({first}u + {select}.x % LANES), 0u);\n"),
             commit: write(inst, dst, "value")?,
-            refusal: None,
+            refusals: Vec::new(),
         })
     }
 
@@ -500,7 +509,7 @@ have = {bound_ctrl};
         Some(Body {
             compute: format!("uint2 value = uint2(ld({first}u + first_lane(pair(EXEC))), 0u);\n"),
             commit: write(inst, dst, "value")?,
-            refusal: None,
+            refusals: Vec::new(),
         })
     }
 
@@ -512,7 +521,7 @@ have = {bound_ctrl};
         Some(Body {
             compute: format!("uint value = {scalar}.x;\nuint select = {select}.x % LANES;\n"),
             commit: format!("st({first}u + select, value);\n"),
-            refusal: None,
+            refusals: Vec::new(),
         })
     }
 
@@ -553,7 +562,7 @@ uint source = ((lane - position) ^ {other_row}) + select;
                 each_active_lane(&lane)
             ),
             commit: format!("write_lanes({dst}u, written);\n"),
-            refusal: None,
+            refusals: Vec::new(),
         })
     }
 
@@ -637,7 +646,7 @@ fn gathered(dst: usize, lanes: &str, refusal: Option<Refusal>) -> Body {
     Body {
         compute: format!("uint2 exec = pair(EXEC);\nuint2 written = {ZERO};\n{lanes}"),
         commit: format!("write_lanes({dst}u, written);\n"),
-        refusal,
+        refusals: refusal.into_iter().collect(),
     }
 }
 
@@ -656,10 +665,25 @@ fn named_lane(address: usize, offset: u16) -> String {
         "uint named = (ld({address}u + lane) + {offset}u) / PERMUTE_LANE_BYTES % LANES;
 if (named / HALF_LANES != lane / HALF_LANES)
 {{
-refused = true;
+refused = 1u;
 }}
 "
     )
+}
+
+/// An SMEM instruction: the dword its descriptor and offset name, from the
+/// wave's memory.
+fn scalar_load(inst: &Instruction, name: &str) -> Option<Body> {
+    let load = ScalarLoad::of(inst, name).ok()?;
+    let compute = format!(
+        "uint3 base = descriptor_base({}u);\nuint2 loaded = mem_dword(add_pair(base.xy, {}u));\nif (base.z == 0u)\n{{\nrefused = 1u;\n}}\nelse if (loaded.y == 0u)\n{{\nrefused = 2u;\n}}\n",
+        load.descriptor, load.offset
+    );
+    Some(Body {
+        compute,
+        commit: write(inst, inst.operands.first()?, "uint2(loaded.x, 0u)")?,
+        refusals: vec![DESCRIPTOR, NOT_GIVEN],
+    })
 }
 
 /// A SOP1, SOP2, SOPC or SOPK instruction.
@@ -683,7 +707,7 @@ fn scalar(inst: &Instruction, name: &str) -> Option<Body> {
     Some(Body {
         compute: format!("bool scc = ld(SCC) != 0u;\nuint2 result = {name}({a}, {b}, scc);\n"),
         commit: format!("{store}st(SCC, scc ? 1u : 0u);\n"),
-        refusal: None,
+        refusals: Vec::new(),
     })
 }
 
@@ -703,7 +727,7 @@ fn exec_op(inst: &Instruction, name: &str, saved: Saved) -> Option<Body> {
             "{}store_pair(EXEC, after);\nst(SCC, nonzero(after) ? 1u : 0u);\n",
             write(inst, destination(inst).ok()?, kept)?
         ),
-        refusal: None,
+        refusals: Vec::new(),
     })
 }
 
@@ -716,7 +740,7 @@ fn move_constant(inst: &Instruction) -> Option<Body> {
             value(Source::Constant(constant), false)
         ),
         commit: write(inst, destination(inst).ok()?, "value")?,
-        refusal: None,
+        refusals: Vec::new(),
     })
 }
 
@@ -728,7 +752,7 @@ fn conditional_move(inst: &Instruction) -> Option<Body> {
             "if (ld(SCC) != 0u)\n{{\n{}}}\n",
             write(inst, destination(inst).ok()?, "value")?
         ),
-        refusal: None,
+        refusals: Vec::new(),
     })
 }
 
@@ -745,7 +769,7 @@ fn set_bit(inst: &Instruction, change: &str) -> Option<Body> {
             source(inst, Field::Ssrc0)?
         ),
         commit: write(inst, dst, "result")?,
-        refusal: None,
+        refusals: Vec::new(),
     })
 }
 

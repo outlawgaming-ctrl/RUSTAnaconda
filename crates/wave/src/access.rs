@@ -212,7 +212,7 @@ impl Wave64 {
 /// The first SGPR of a tuple. A misaligned tuple is refused: llvm-mc
 /// prints it as the aligned tuple, but what the hardware reads or writes
 /// for it is not established.
-fn first_sgpr(first: u8, misaligned: bool) -> Result<usize, Refusal> {
+pub(crate) fn first_sgpr(first: u8, misaligned: bool) -> Result<usize, Refusal> {
     if misaligned {
         return Err(Refusal::Unestablished("a misaligned SGPR tuple"));
     }
