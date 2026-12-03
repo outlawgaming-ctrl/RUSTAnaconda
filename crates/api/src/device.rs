@@ -191,8 +191,8 @@ const GET_GPU_START: usize = 10;
 /// A command list's `Close`.
 const CLOSE: usize = 9;
 /// List methods served (docs/shader-draw-form.md §9.2): run 62 settled each
-/// signature and run 63 read each call site. `RSSetViewports(u32 count,
-/// *const D3D12_VIEWPORT)`.
+/// signature and run 63 or run 68 read each call site.
+/// `RSSetViewports(u32 count, *const D3D12_VIEWPORT)`.
 const RS_SET_VIEWPORTS: usize = 21;
 /// `RSSetScissorRects(u32 count, *const RECT)`.
 const RS_SET_SCISSOR_RECTS: usize = 22;
@@ -203,6 +203,15 @@ const SET_PIPELINE_STATE: usize = 25;
 /// `OMSetRenderTargets(u32 count, *const CPU handle, BOOL single range,
 /// *const CPU handle or null)`, PC slot 46.
 const OM_SET_RENDER_TARGETS: usize = 50;
+/// `SetDescriptorHeaps(u32 count, *const *heap)`, PC slot 28 (run 68).
+const SET_DESCRIPTOR_HEAPS: usize = 32;
+/// `SetComputeRootSignature(root signature object)`, PC slot 29 (run 68).
+const SET_COMPUTE_ROOT_SIGNATURE: usize = 33;
+/// `SetGraphicsRootSignature(root signature object)`, PC slot 30 (run 68).
+const SET_GRAPHICS_ROOT_SIGNATURE: usize = 34;
+/// `ClearRenderTargetView(CPU handle, *const [f32; 4], u32 rects, *const
+/// RECT)`, PC slot 48 (run 68).
+const CLEAR_RENDER_TARGET_VIEW: usize = 52;
 /// The console's frame pacing, read from run 26's call sites:
 /// `(output, interval in microseconds, period in intervals, flags)` (the
 /// title passes 33 333 us, a 30 Hz interval, with period 3 or 2), then
@@ -1521,6 +1530,10 @@ const fn list_vtable() -> Vtable {
     v.0[OM_SET_BLEND_FACTOR] = list::set_blend_factor as *const ();
     v.0[SET_PIPELINE_STATE] = list::set_pipeline_state as *const ();
     v.0[OM_SET_RENDER_TARGETS] = list::set_render_targets as *const ();
+    v.0[SET_DESCRIPTOR_HEAPS] = list::set_descriptor_heaps as *const ();
+    v.0[SET_COMPUTE_ROOT_SIGNATURE] = list::set_compute_root_signature as *const ();
+    v.0[SET_GRAPHICS_ROOT_SIGNATURE] = list::set_graphics_root_signature as *const ();
+    v.0[CLEAR_RENDER_TARGET_VIEW] = list::clear_render_target_view as *const ();
     v
 }
 

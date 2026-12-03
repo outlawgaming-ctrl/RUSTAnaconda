@@ -1,10 +1,11 @@
 //! The typed command list and the list methods it serves
 //! (docs/shader-draw-form.md §9.5, §9.9 step 5).
 //!
-//! A method is served only when run 62 settled its signature and run 63
-//! read its call site (§9.2): slots 21, 22, 23, 25 and 50. Each handler
-//! checks every argument and records one [`Command`]; payloads passed by
-//! pointer are copied through [`title_bytes`] at call time. A failed check,
+//! A method is served only when run 62 settled its signature and run 63 or
+//! run 68 read its call site (§9.2): slots 21, 22, 23, 25, 32, 33, 34, 50
+//! and 52. Each handler checks every argument and records one [`Command`];
+//! payloads passed by pointer are copied through [`title_bytes`] at call
+//! time. A failed check,
 //! or recording off (`ANACONDA_DRAW_REPLAY`, through
 //! [`GpuMemory::replays_lists`](anaconda_memory::GpuMemory::replays_lists)),
 //! goes to `unserved` as before: counted, `E_NOTIMPL`. Every call marks the
@@ -14,12 +15,15 @@
 //! recorded and none is counted as dropped yet.
 
 use super::{
-    is_kind, trace, unserved, Object, Pipeline, LIST_KIND, OM_SET_BLEND_FACTOR,
-    OM_SET_RENDER_TARGETS, PIPELINE_KIND, RS_SET_SCISSOR_RECTS, RS_SET_VIEWPORTS,
-    SET_PIPELINE_STATE, S_OK,
+    is_kind, trace, unserved, Heap, Object, Pipeline, CLEAR_RENDER_TARGET_VIEW, HEAP_KIND,
+    LIST_KIND, OM_SET_BLEND_FACTOR, OM_SET_RENDER_TARGETS, PIPELINE_KIND, ROOT_SIGNATURE_KIND,
+    RS_SET_SCISSOR_RECTS, RS_SET_VIEWPORTS, SET_COMPUTE_ROOT_SIGNATURE, SET_DESCRIPTOR_HEAPS,
+    SET_GRAPHICS_ROOT_SIGNATURE, SET_PIPELINE_STATE, S_OK,
 };
 use crate::shaders::title_bytes;
-use anaconda_memory::list::{self as recorded, Command, Recording, RenderTargets};
+use anaconda_memory::list::{
+    self as recorded, Command, Recording, RenderTargets, DESCRIPTOR_HEAPS_MAX,
+};
 use anaconda_native::with_run;
 use std::ffi::c_void;
 use std::sync::{Mutex, PoisonError};
@@ -39,6 +43,15 @@ const VIEWPORTS_MAX: u32 = 16;
 /// The most render targets one call binds
 /// (`D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT`).
 const RENDER_TARGETS_MAX: u32 = 8;
+/// The bytes of a clear colour: four f32.
+const CLEAR_COLOR_BYTES: usize = 16;
+/// The bytes of one object pointer in an array the title passes.
+const POINTER_BYTES: usize = 8;
+/// The descriptor heap types a list binds
+/// (`D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV` and `_SAMPLER`).
+const SHADER_HEAP_TYPES: [u32; 2] = [0, 1];
+/// `D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE`.
+const SHADER_VISIBLE: u32 = 1;
 
 /// A command list: the object, then its recording. Close keeps the
 /// recording; the reset clears it.
@@ -253,6 +266,102 @@ fn render_targets(on: bool, this: *const List, words: Words) -> u32 {
     })
 }
 
+handler!(
+    /// Slot 32 (PC slot 28), `SetDescriptorHeaps(u32 count, *const *heap)`.
+    /// Each heap is one this module made, shader visible, and of a type no
+    /// other heap in the call has, as D3D12 requires.
+    set_descriptor_heaps,
+    descriptor_heaps
+);
+
+fn descriptor_heaps(on: bool, this: *const List, words: Words) -> u32 {
+    let (count, at) = (words[0] as u32, words[1] as u64);
+    record(on, this, SET_DESCRIPTOR_HEAPS, words, |_| {
+        let bytes = counted(count, DESCRIPTOR_HEAPS_MAX as u32, POINTER_BYTES, at)?;
+        let mut heaps = [None; DESCRIPTOR_HEAPS_MAX];
+        let mut seen = [false; SHADER_HEAP_TYPES.len()];
+        for (entry, heap) in bytes.chunks_exact(POINTER_BYTES).zip(&mut heaps) {
+            let id = u64::from_le_bytes(entry.try_into().ok()?);
+            let p = id as *const c_void;
+            // The entry came from title memory: refuse it unless readable.
+            title_bytes(id, POINTER_BYTES as u64)?;
+            if !is_kind(p, HEAP_KIND) {
+                return None;
+            }
+            // SAFETY: a heap this module made, alive for the process.
+            let [heap_type, _, flags, _] = unsafe { &*p.cast::<Heap>() }.desc;
+            if !SHADER_HEAP_TYPES.contains(&heap_type)
+                || flags & SHADER_VISIBLE == 0
+                || seen[heap_type as usize]
+            {
+                return None;
+            }
+            seen[heap_type as usize] = true;
+            *heap = Some(id);
+        }
+        Some(Command::DescriptorHeaps(heaps))
+    })
+}
+
+/// The id of the root signature `words` pass first, when it is one this
+/// module made: its address.
+fn root_signature(words: Words) -> Option<u64> {
+    is_kind(words[0] as *const c_void, ROOT_SIGNATURE_KIND).then_some(words[0] as u64)
+}
+
+handler!(
+    /// Slot 33 (PC slot 29), `SetComputeRootSignature(root signature
+    /// object)`. No dispatch is served, so nothing reads it yet; the
+    /// dispatch is counted unserved.
+    set_compute_root_signature,
+    compute_root_signature
+);
+
+fn compute_root_signature(on: bool, this: *const List, words: Words) -> u32 {
+    record(on, this, SET_COMPUTE_ROOT_SIGNATURE, words, |_| {
+        Some(Command::ComputeRootSignature(root_signature(words)?))
+    })
+}
+
+handler!(
+    /// Slot 34 (PC slot 30), `SetGraphicsRootSignature(root signature
+    /// object)`.
+    set_graphics_root_signature,
+    graphics_root_signature
+);
+
+fn graphics_root_signature(on: bool, this: *const List, words: Words) -> u32 {
+    record(on, this, SET_GRAPHICS_ROOT_SIGNATURE, words, |_| {
+        Some(Command::GraphicsRootSignature(root_signature(words)?))
+    })
+}
+
+handler!(
+    /// Slot 52 (PC slot 48), `ClearRenderTargetView(CPU handle, *const
+    /// [f32; 4], u32 rects, *const RECT)`. Run 68's call site passes no
+    /// rectangle, the whole target, so only that form is served.
+    clear_render_target_view,
+    clear_render_target
+);
+
+fn clear_render_target(on: bool, this: *const List, words: Words) -> u32 {
+    let (handle, color) = (words[0] as u64, words[1] as u64);
+    let (rects, rect_at) = (words[2] as u32, words[3]);
+    record(on, this, CLEAR_RENDER_TARGET_VIEW, words, |r| {
+        if handle == 0 || rects != 0 || rect_at != 0 {
+            return None;
+        }
+        let color = title_bytes(color, CLEAR_COLOR_BYTES as u64)?;
+        let color = r.copy(&color).ok()?;
+        let rects = r.copy(&[]).ok()?;
+        Some(Command::ClearRenderTarget {
+            handle,
+            color,
+            rects,
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{CLOSE, E_NOTIMPL, LIST_RESET_X, VTABLES};
@@ -429,6 +538,107 @@ mod tests {
         assert!(commands(l).is_empty());
     }
 
+    /// A heap as the creator makes it, of `heap_type` with `flags`.
+    fn heap(heap_type: u32, flags: u32) -> usize {
+        let heap = Box::leak(Box::new(Heap {
+            object: Object::new(&VTABLES[HEAP_KIND]),
+            desc: [heap_type, 1, flags, 0],
+            start: 0,
+        }));
+        address(heap)
+    }
+
+    #[test]
+    fn descriptor_heaps_are_recorded_by_id_in_order() {
+        let l = list();
+        let (views, samplers) = (heap(0, SHADER_VISIBLE), heap(1, SHADER_VISIBLE));
+        let both = [views, samplers];
+        assert_eq!(descriptor_heaps(true, l, w(&[2, address(&both)])), S_OK);
+        assert_eq!(descriptor_heaps(true, l, w(&[1, address(&both)])), S_OK);
+        assert_eq!(
+            commands(l),
+            [
+                Command::DescriptorHeaps([Some(views as u64), Some(samplers as u64)]),
+                Command::DescriptorHeaps([Some(views as u64), None]),
+            ]
+        );
+    }
+
+    #[test]
+    fn bad_descriptor_heaps_are_not_served() {
+        let l = list();
+        let views = heap(0, SHADER_VISIBLE);
+        let before = calls(SET_DESCRIPTOR_HEAPS);
+        let refused: [[usize; 3]; 6] = [
+            [views, views, 2],
+            [views, heap(2, SHADER_VISIBLE), 2],
+            [heap(1, 0), views, 1],
+            [views, list() as usize, 2],
+            [views, 0, 2],
+            [views, heap(1, SHADER_VISIBLE), 3],
+        ];
+        for [a, b, count] in refused {
+            let pair = [a, b];
+            let words = w(&[count, address(&pair)]);
+            assert_eq!(descriptor_heaps(true, l, words), E_NOTIMPL, "{count}");
+        }
+        assert_eq!(descriptor_heaps(true, l, w(&[0, 0])), E_NOTIMPL);
+        assert_eq!(descriptor_heaps(true, l, w(&[1, 0])), E_NOTIMPL);
+        assert!(calls(SET_DESCRIPTOR_HEAPS) >= before + 8);
+        assert!(commands(l).is_empty());
+    }
+
+    #[test]
+    fn root_signatures_are_recorded_by_id_and_nothing_else_is() {
+        let l = list();
+        let signature = Object::new(&VTABLES[ROOT_SIGNATURE_KIND]);
+        let id = address(&signature);
+        assert_eq!(graphics_root_signature(true, l, w(&[id])), S_OK);
+        assert_eq!(compute_root_signature(true, l, w(&[id])), S_OK);
+        let not_one = Object::new(&VTABLES[PIPELINE_KIND]);
+        for words in [w(&[address(&not_one)]), w(&[0])] {
+            assert_eq!(graphics_root_signature(true, l, words), E_NOTIMPL);
+            assert_eq!(compute_root_signature(true, l, words), E_NOTIMPL);
+        }
+        assert_eq!(
+            commands(l),
+            [
+                Command::GraphicsRootSignature(id as u64),
+                Command::ComputeRootSignature(id as u64),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_whole_target_clear_is_recorded_with_its_colour() {
+        let l = list();
+        let color = [0.0f32, 0.25, 0.5, 1.0];
+        let at = address(&color);
+        assert_eq!(clear_render_target(true, l, w(&[0x100, at, 0, 0])), S_OK);
+        let [Command::ClearRenderTarget {
+            handle,
+            color: span,
+            rects,
+        }] = commands(l)[..]
+        else {
+            panic!("{:?}", commands(l));
+        };
+        assert_eq!(handle, 0x100);
+        assert_eq!(bytes(l, span), f32_bytes(&color));
+        assert_eq!(rects.len, 0);
+        let rect = [0i32, 0, 8, 8];
+        for words in [
+            w(&[0, at, 0, 0]),
+            w(&[0x100, 0, 0, 0]),
+            w(&[0x100, at, 1, address(&rect)]),
+            w(&[0x100, at, 0, address(&rect)]),
+            w(&[0x100, at, 1, 0]),
+        ] {
+            assert_eq!(clear_render_target(true, l, words), E_NOTIMPL);
+        }
+        assert_eq!(commands(l).len(), 1);
+    }
+
     #[test]
     fn with_recording_off_every_served_slot_is_unserved_and_counted() {
         // No run is current in a test, so the vtable's handlers find
@@ -444,6 +654,10 @@ mod tests {
             OM_SET_BLEND_FACTOR,
             SET_PIPELINE_STATE,
             OM_SET_RENDER_TARGETS,
+            SET_DESCRIPTOR_HEAPS,
+            SET_COMPUTE_ROOT_SIGNATURE,
+            SET_GRAPHICS_ROOT_SIGNATURE,
+            CLEAR_RENDER_TARGET_VIEW,
         ] {
             let before = calls(n);
             // SAFETY: every served slot takes `this` and eight words; the
@@ -470,6 +684,22 @@ mod tests {
         assert_eq!(slot(OM_SET_BLEND_FACTOR), set_blend_factor as *const ());
         assert_eq!(slot(SET_PIPELINE_STATE), set_pipeline_state as *const ());
         assert_eq!(slot(OM_SET_RENDER_TARGETS), set_render_targets as *const ());
+        assert_eq!(
+            slot(SET_DESCRIPTOR_HEAPS),
+            set_descriptor_heaps as *const ()
+        );
+        assert_eq!(
+            slot(SET_COMPUTE_ROOT_SIGNATURE),
+            set_compute_root_signature as *const ()
+        );
+        assert_eq!(
+            slot(SET_GRAPHICS_ROOT_SIGNATURE),
+            set_graphics_root_signature as *const ()
+        );
+        assert_eq!(
+            slot(CLEAR_RENDER_TARGET_VIEW),
+            clear_render_target_view as *const ()
+        );
     }
 
     #[test]
