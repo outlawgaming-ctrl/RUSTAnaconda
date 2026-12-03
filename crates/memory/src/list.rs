@@ -10,9 +10,9 @@
 //! A variant is added only for a slot whose signature a run settled on the
 //! trace side (§9.3). Slot numbers below are the console list's; run 62 settled
 //! each one on the trace side. `anaconda-api` serves slots 21, 22, 23, 25
-//! and 50, whose call sites run 63 read, and 32, 33, 34 and 52, whose call
-//! sites run 68 read; the others are not served until their call site is
-//! read (§9.2).
+//! and 50, whose call sites run 63 read, 32, 33, 34 and 52, whose call
+//! sites run 68 read, and 12 and 48, whose call sites run 69 read; the
+//! others are not served until their call site is read (§9.2).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -87,6 +87,15 @@ pub struct RenderTargets {
 /// numbers the api side gives; payloads passed by pointer are [`Span`]s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
+    /// Slot 12, `DrawInstanced(u32 vertices, u32 instances, u32 start
+    /// vertex, u32 start instance)`. A draw is work, not bound state; its
+    /// numbers go to [`draw_refusal`] with the state bound before it.
+    Draw {
+        vertices: u32,
+        instances: u32,
+        start_vertex: u32,
+        start_instance: u32,
+    },
     /// Slot 21, `RSSetViewports(u32 count, *const D3D12_VIEWPORT)`: the
     /// viewports, 24 bytes each.
     Viewports(Span),
@@ -256,7 +265,7 @@ impl Bound {
                 views,
             } => self.bind_vertex_buffers(start, count, views),
             Command::RenderTargets(targets) => self.render_targets = targets,
-            Command::ClearRenderTarget { .. } => {}
+            Command::ClearRenderTarget { .. } | Command::Draw { .. } => {}
         }
     }
 
@@ -529,6 +538,19 @@ mod tests {
             rects: r.copy(&[]).unwrap(),
         });
         assert_eq!(bound, Bound::default());
+    }
+
+    #[test]
+    fn a_draw_binds_nothing() {
+        let (_, bound) = drawable();
+        let mut after = bound.clone();
+        after.apply(Command::Draw {
+            vertices: 6,
+            instances: 2,
+            start_vertex: 4,
+            start_instance: 5,
+        });
+        assert_eq!(after, bound);
     }
 
     #[test]

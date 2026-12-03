@@ -430,10 +430,11 @@ A list, queue or allocator method is served only when all four hold:
 4. The method's effect is real, or its drop is counted by a `Hatch`.
 
 Served so far (§9.9 step 5), each settled by run 62 with its call site
-read in run 63 or run 68:
+read in run 63, run 68 or run 69:
 
 | Slot | Signature |
 |---|---|
+| list 12 | `DrawInstanced(u32 vertices, u32 instances, u32 start vertex, u32 start instance)`; call site read in run 69; nothing replays yet, so each recorded draw counts `Hatch::DrawDropped` |
 | list 21 | `RSSetViewports(u32 count, *const D3D12_VIEWPORT)` |
 | list 22 | `RSSetScissorRects(u32 count, *const RECT)` |
 | list 23 | `OMSetBlendFactor(*const [f32; 4])` |
@@ -441,6 +442,7 @@ read in run 63 or run 68:
 | list 32 | `SetDescriptorHeaps(u32 count, *const *heap)` (PC slot 28); call site read in run 68 |
 | list 33 | `SetComputeRootSignature(root signature object)` (PC slot 29); call site read in run 68 |
 | list 34 | `SetGraphicsRootSignature(root signature object)` (PC slot 30); call site read in run 68 |
+| list 48 | `IASetVertexBuffers(u32 start, u32 count, *const D3D12_VERTEX_BUFFER_VIEW)` (PC slot 44); call site read in run 69, which always starts at slot 0 and passes at least one packed view, so only that form is served |
 | list 50 | `OMSetRenderTargets(u32 count, *const CPU handle, BOOL single range, *const CPU handle or null)` (PC slot 46) |
 | list 52 | `ClearRenderTargetView(CPU handle by value, *const [f32; 4], u32 rects, *const RECT)` (PC slot 48); call site read in run 68, which passes no rectangle, so only a whole-target clear is served |
 
@@ -465,7 +467,7 @@ still not served until its call site is read (§9.2 item 1). From slot 32 to
 
 | Slot | PC method (same slot; N−4 from 32 to 52) | Evidence (run 59 first call; run 62) | What settles it |
 |---|---|---|---|
-| list 12 | `DrawInstanced` | fits, three of four words seen; run 62 logged all four words of every call: one value set only, three a frame, full-screen passes, one call site; no scene draw seen | The fourth word (on the stack). The count for each frame. |
+| list 12 | `DrawInstanced` | fits, three of four words seen; run 62 logged all four words of every call: one value set only, three a frame, full-screen passes, one call site; no scene draw seen; **proven by run 69 call site**: `(u32 vertices, u32 instances, u32 start vertex, u32 start instance)`, the start instance a dword on the stack | Served. Whether it carries the scene's draws. |
 | list 14 | `Dispatch` | fits for two words; third unconfirmed; run 62: one value set and one call site, once a frame | Call site. Four calls. |
 | list 20 | `IASetPrimitiveTopology` | fits, rdx only; run 62: one of its two values is outside the PC enum, so the range test fails until a console mapping is known; run 68 read the call site: it sets rdx only, not proven while that value has no mapping | A console mapping for the value outside the enum. |
 | list 21 | `RSSetViewports` | **settled by run 62**: `(u32 count, *const D3D12_VIEWPORT)` | Served; call site read in run 63. |
@@ -480,7 +482,7 @@ still not served until its call site is read (§9.2 item 1). From slot 32 to
 | list 36 | PC 32 `SetGraphicsRootDescriptorTable` | **settled by run 62**: `(u32 index, u64 GPU descriptor handle)`; run 68 read one call site, not proven: a second call site is not logged and sets no visible index, and the handle's place in the bound heaps is not known | The second call site. Whether the handle lies in a bound heap. The root signature's parameter types. |
 | list 44 | PC 40 `SetGraphicsRootShaderResourceView` | open: `(u32, u64)` fits a root table, CBV, SRV or UAV alike; a third register is unexplained | The root signature's parameter types, or the call site. |
 | list 47 | PC 43 `IASetIndexBuffer` | open: it only ever passed a null view, which fits other one-argument methods too; run 68 read the call site, not proven: the non-null path's view is built outside the window read | The code that builds the view. A call with a view. |
-| list 48 | PC 44 `IASetVertexBuffers` | **settled by run 62**: `(u32 start, u32 count, *const D3D12_VERTEX_BUFFER_VIEW)`; run 68 read the call site, not proven: the code that sets the count is outside the window read | The code from the loop head to the call. |
+| list 48 | PC 44 `IASetVertexBuffers` | **settled by run 62**: `(u32 start, u32 count, *const D3D12_VERTEX_BUFFER_VIEW)`; **proven by run 69 call site**: one call site, start always 0, the count is the number of non-null views, packed with no gap, never 0 at the call | Served, start-0 form only. |
 | list 50 | PC 46 `OMSetRenderTargets` | **settled by run 62**: `(u32 count, *const CPU handle, BOOL single range, *const CPU handle or null)` | Served; call site read in run 63. What the descriptors behind the handles are. |
 | list 52 | PC 48 `ClearRenderTargetView` | **settled by run 62**: `(CPU handle by value, *const [f32; 4], u32 rects, *const RECT)`; **proven by run 68 call site** (no rectangles passed) | Served, whole-target form only. A call with rectangles. |
 | list 70, 71, 72, 74, 75 | meta command names (70, 71), `BuildRaytracingAccelerationStructure` (72), `CopyRaytracingAccelerationStructure` (74), `SetPipelineState1` (75) | do not fit as logged; candidates like the rest. The title uses ray tracing: `bvh.rs` serves the prebuild sizes of its structure builder. | Call site and four calls. For 72 and 74: the bytes behind the pointers read as build inputs or as structure addresses. For 75: the object kind of the pointer. Call order in a frame. |
@@ -497,7 +499,8 @@ slots of the indexed draw (13), the descriptor heaps (28), the root
 signature (30), the index buffer (43) or the render targets (46), nor at
 queue slots 10 and 12. Slots 35, 44 and 47 stay open: the shape of 35 and
 44 cannot tell a root table from a root view, and 47 has only ever passed
-a null view. Slots 12, 14 and 24 are likely but not settled. Slot 20 is
+a null view. Slots 14 and 24 are likely but not settled; run 69's call
+site proved slot 12. Slot 20 is
 likely except for one value outside the PC topology enum, which needs a
 mapping. No draw is
 replayed before the target binding's call site is read.
@@ -694,6 +697,8 @@ method is proven.
 - Whether every inline fast path tests the same two limits. Run 63 read
   two of them.
 - Whether slot 12 carries the scene's draws, and how many a frame makes.
+  Run 69 proved its signature; it never saw the indexed draw (slot 13)
+  called.
 - Where index buffers are bound, and whether slots 35 and 44 bind root
   tables or root views.
 - How the list's slots shift above slot 52.
@@ -708,7 +713,7 @@ method is proven.
 
 ### 9.9 Order of changes
 
-This is a plan. Changes 1, 3 and 4 are built, and change 5 for nine
+This is a plan. Changes 1, 3 and 4 are built, and change 5 for eleven
 slots. Each later change may be altered by what the runs before it show.
 Runs happen on the owner's machine, and their logs stay out of git.
 
@@ -735,16 +740,17 @@ Runs happen on the owner's machine, and their logs stay out of git.
 4. **Recording types (built).** `anaconda_memory::list` holds `Command`,
    `Span`, `Recording`, `Bound` and `draw_refusal`. `Command` has one
    variant for each slot run 62 settled: 21, 22, 23, 25, 32, 33, 34, 36,
-   48, 50 and 52. Slot 12 is not settled, so there is no draw command;
-   `draw_refusal` takes the draw's numbers. The pipeline command carries
+   48, 50 and 52. Slot 12 was not settled then, so there was no draw
+   command; step 5 adds it once run 69 proved it. `draw_refusal` takes the
+   draw's numbers. The pipeline command carries
    whether the host carries its state, set by the api side from the
    description. A start instance other than 0 and a draw with no graphics
    root signature are refused too. Run 62 saw no list field set, so no
    command copies fields.
    `GpuMemory::replays_lists` is added and answers false. No api edits.
    Proof: compiled and unit tested. Not run in the game.
-5. **List handlers (built for slots 21, 22, 23, 25, 32, 33, 34, 50 and
-   52).** A child
+5. **List handlers (built for slots 12, 21, 22, 23, 25, 32, 33, 34, 48,
+   50 and 52).** A child
    module of the device module (`device/list.rs`) holds the typed list and
    the proven state methods; the device module's close and reset handlers
    keep the recording and clear it. `ANACONDA_DRAW_REPLAY` is registered
@@ -752,23 +758,25 @@ Runs happen on the owner's machine, and their logs stay out of git.
    module gains one constant and one vtable line for each served slot. Its
    list creator, close line, reset line and their tests change once.
    Served are the slots whose signature run 62 settled and whose call site
-   run 63 or run 68 read (§9.2): 21, 22, 23, 25 and 50 (run 63), and 32,
-   33, 34 and 52 (run 68). Slot 32 takes only heaps made here, shader
+   run 63, run 68 or run 69 read (§9.2): 21, 22, 23, 25 and 50 (run 63),
+   32, 33, 34 and 52 (run 68), and 12 and 48 (run 69). Slot 32 takes only heaps made here, shader
    visible, of distinct CBV/SRV/UAV or sampler type; slots 33 and 34 take
    only root signatures made here, by address; slot 52 is served for a
-   whole-target clear only, the one form run 68's call site passes. Not
-   served: slot 12, whose signature is not settled, so there is no draw
-   method yet and no draw counts `Hatch::DrawDropped`; slots 36 and 48,
-   whose run 68 call-site reads did not prove them; slots 20, 24, 47 and
-   146, which run 68 also did not prove; and every slot §9.3 leaves
-   open. The pipeline command carries no state yet
+   whole-target clear only, the one form run 68's call site passes; slot
+   48 is served from start slot 0 with 1 to 32 views only, the one form
+   run 69's call site passes. Slot 12 records each draw as a `Draw`
+   command; no replayer exists until step 10, so each recorded draw is
+   dropped and counts `Hatch::DrawDropped`. Not served: slot 13, the
+   indexed draw, which run 69 never saw called; slot 36, whose run 68
+   call-site read did not prove it; slots 20, 24, 47 and 146, which run 68
+   also did not prove; and every slot §9.3 leaves open. The pipeline command carries no state yet
    (step 9), so every draw would be refused. A pipeline with no description
    number (a compute pipeline, or a graphics pipeline whose draw entries
    were not made) stays unserved, and the recording keeps the pipeline
-   bound before it; an unbind must be recorded before the draw method is
-   served. Proof: compiled and unit tested. Not run in the game. A run in
-   the game shows any new slots the title calls once methods succeed;
-   refusals and draws for each frame wait for the draw method.
+   bound before it; an unbind must be recorded before a draw is replayed
+   (step 10). Proof: compiled and unit tested. Not run in the game. A run
+   in the game shows any new slots the title calls once methods succeed,
+   and the draws dropped each frame.
 6. **Bounded draw dump.** The first 16 distinct pipelines drawn are logged:
    bound state, root arguments, the bytes behind table values, and the
    region of each address. Proof: a run in the game. It answers the launch
