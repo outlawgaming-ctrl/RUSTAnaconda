@@ -47,6 +47,7 @@ mod network;
 // Used by the Windows-only file functions; tested on every platform.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod paths;
+mod physical;
 mod registry;
 #[cfg(windows)]
 mod runtime;

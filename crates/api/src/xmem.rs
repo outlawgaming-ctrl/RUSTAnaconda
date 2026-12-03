@@ -19,6 +19,9 @@ const MEM_COMMIT: u32 = 0x1000;
 /// `MEM_RESERVE_PLACEHOLDER`: a reserve the title later splits with
 /// `VirtualFree(.., MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)` (run 28).
 const MEM_RESERVE_PLACEHOLDER: u32 = 0x4_0000;
+/// `MEM_PHYSICAL | MEM_REPLACE_PLACEHOLDER`: a placeholder becomes a range
+/// for physical pages (run 28), served by `physical`.
+const PHYSICAL_RANGE: u32 = 0x40_0000 | 0x4000;
 /// `MEM_COMMIT`, `MEM_RESERVE`, `MEM_RESERVE_PLACEHOLDER` and
 /// `MEM_TOP_DOWN`: the allocation types the host takes as the console
 /// means them.
@@ -35,7 +38,7 @@ fn host_flags(allocation: u32, protection: u32) -> (u32, u32) {
 }
 
 /// Whether memory with `protection` is GPU visible on the console.
-fn gpu_visible(protection: u32) -> bool {
+pub(crate) fn gpu_visible(protection: u32) -> bool {
     protection & GRAPHICS_PROTECTION != 0
 }
 
@@ -49,6 +52,9 @@ extern "win64" fn x_mem_virtual_alloc(
     _attributes: u64,
     protection: u32,
 ) -> *mut c_void {
+    if allocation & PHYSICAL_RANGE == PHYSICAL_RANGE {
+        return super::physical::reserve(address, size, protection);
+    }
     let gpu = gpu_visible(protection) && allocation & MEM_COMMIT != 0;
     let (allocation, protection) = host_flags(allocation, protection);
     let memory = os::virtual_alloc(address, size, allocation, protection);
@@ -60,7 +66,7 @@ extern "win64" fn x_mem_virtual_alloc(
 
 /// Hands a GPU-visible commit to the run's GPU memory; counts it when the
 /// run has none or it is refused.
-fn track(run: &RunContext, address: u64, len: u64) {
+pub(crate) fn track(run: &RunContext, address: u64, len: u64) {
     let refused = match run.gpu() {
         None => return run.hatches.add(Hatch::GpuMemoryNotTracked),
         Some(gpu) => gpu.commit(address, len),
@@ -141,12 +147,25 @@ const OWN: &[(&str, *const c_void)] = &[
 /// Serves each import of `dlls` that is one of these.
 pub(crate) fn serve<'a>(table: &mut HostTable, dlls: impl IntoIterator<Item = &'a ImportDll>) {
     for slot in slots(dlls) {
-        if let Some(&(_, f)) = OWN.iter().find(|(n, _)| *n == slot.name) {
+        let own = OWN.iter().chain(super::physical::OWN);
+        if let Some(&(_, f)) = own.into_iter().find(|(n, _)| *n == slot.name) {
             // SAFETY: each has the console function's signature, takes at
             // most one stack argument and lives as long as the program.
             unsafe { table.insert(&slot.name, f.cast()) };
         }
     }
+}
+
+/// `XMemVirtualAlloc`, for other modules' tests.
+#[cfg(all(test, windows))]
+pub(crate) fn virtual_alloc_for_test(
+    address: *mut c_void,
+    size: usize,
+    allocation: u32,
+    attributes: u64,
+    protection: u32,
+) -> *mut c_void {
+    x_mem_virtual_alloc(address, size, allocation, attributes, protection)
 }
 
 #[cfg(test)]
