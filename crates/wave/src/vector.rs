@@ -6,18 +6,24 @@
 //! for `v_cmpx`) have 0 for every lane it does not run, so an inactive half
 //! writes zeros.
 
-use crate::access::{vgpr, DWORD_BITS};
+use crate::access::{vgpr, Register, DWORD_BITS};
 use crate::{lane_set, Half, Refusal, Wave64, HALF_LANES, HALVES};
 use anaconda_rdna::table::Field;
-use anaconda_rdna::{Dpp16, InputMods, Instruction, Modifiers, Operand, Special, Value};
+use anaconda_rdna::{Dpp16, DppCtrl, InputMods, Instruction, Modifiers, Operand, Special, Value};
+
+/// What the interpreter gives a lane-mask write when DPP disables the write
+/// of an active lane: what that lane's bit is on the hardware is not
+/// established.
+pub const MASK_BIT_OF_DISABLED_LANE: Refusal =
+    Refusal::Unestablished("the lane-mask bit of an active lane whose write DPP disables");
 
 /// The source that holds a carry-in or select mask: the third.
-const MASK_SOURCE: usize = 2;
+pub const MASK_SOURCE: usize = 2;
 
 /// What a vector instruction computes in one lane from source 0, source 1
 /// and, for opcodes that read one, the lane's bit of a mask.
 #[derive(Clone, Copy)]
-pub(crate) enum Lanewise {
+pub enum Lanewise {
     /// D = f(S0, S1); S1 is 0 for one-source opcodes.
     Value(fn(u32, u32) -> u32),
     /// D = f(wave lane number, S0, S1).
@@ -70,7 +76,7 @@ fn subtract_with_borrow(a: u32, b: u32, borrow: bool) -> (u32, bool) {
 }
 
 /// The vector opcodes computed lane by lane, by name without `_e32`/`_e64`.
-pub(crate) const LANEWISE: &[(&str, Lanewise)] = &[
+pub const LANEWISE: &[(&str, Lanewise)] = &[
     ("v_mov_b32", Lanewise::Value(|a, _| a)),
     ("v_not_b32", Lanewise::Value(|a, _| !a)),
     ("v_add_nc_u32", Lanewise::Value(u32::wrapping_add)),
@@ -118,10 +124,10 @@ pub(crate) const LANEWISE: &[(&str, Lanewise)] = &[
 ];
 
 /// A lane's compare result from source 0 and source 1.
-pub(crate) type Compare = fn(u32, u32) -> bool;
+pub type Compare = fn(u32, u32) -> bool;
 
 /// The 32-bit integer compares, by name after `v_cmp_`/`v_cmpx_`.
-pub(crate) const COMPARES: &[(&str, Compare)] = &[
+pub const COMPARES: &[(&str, Compare)] = &[
     ("f_i32", |_, _| false),
     ("lt_i32", |a, b| (a as i32) < (b as i32)),
     ("eq_i32", |a, b| a == b),
@@ -140,8 +146,9 @@ pub(crate) const COMPARES: &[(&str, Compare)] = &[
     ("t_u32", |_, _| true),
 ];
 
-/// A lane-wise opcode by name, and whether it writes EXEC (`v_cmpx`).
-fn lanewise(name: &str) -> Option<(Lanewise, bool)> {
+/// A lane-wise opcode by name (see [`base_name`](crate::base_name)), and
+/// whether it writes EXEC (`v_cmpx`).
+pub fn lanewise(name: &str) -> Option<(Lanewise, bool)> {
     if let Some((_, op)) = LANEWISE.iter().find(|(n, _)| *n == name) {
         return Some((*op, false));
     }
@@ -208,6 +215,12 @@ impl Wave64 {
             None => 0,
         };
         let writes_mask = mask_dst.is_some() || writes_exec;
+        // What the sources and the mask destination name is checked before
+        // any lane runs, so a refusal for it does not depend on EXEC.
+        self.check_sources(inst, sources)?;
+        if let Some(dst) = mask_dst {
+            Register::written(inst, dst)?;
+        }
         let mut results = [HalfResult::default(); HALVES];
         for half in Half::BOTH {
             results[half.index()] =
@@ -248,9 +261,7 @@ impl Wave64 {
         for lane in (0..HALF_LANES).filter(|l| lane_set(exec, *l)) {
             let Some(a) = self.source0(inst, src0, half, lane)? else {
                 if writes_mask {
-                    return Err(Refusal::Unestablished(
-                        "the lane-mask bit of an active lane whose write DPP disables",
-                    ));
+                    return Err(MASK_BIT_OF_DISABLED_LANE);
                 }
                 continue;
             };
@@ -270,6 +281,27 @@ impl Wave64 {
         Ok(out)
     }
 
+    /// Refuses what the sources name, as running a lane would.
+    fn check_sources(&self, inst: &Instruction, sources: &[Operand]) -> Result<(), Refusal> {
+        let src0 = sources.first().ok_or(Refusal::Operand)?;
+        match &inst.modifiers {
+            Modifiers::Dpp16(dpp) => {
+                dpp16_ctrl(dpp)?;
+                vgpr(src0)?;
+            }
+            Modifiers::Dpp8(_) => {
+                vgpr(src0)?;
+            }
+            _ => {
+                self.lane_value(inst, src0, Half::Low, 0)?;
+            }
+        }
+        if let Some(src1) = sources.get(1) {
+            self.lane_value(inst, src1, Half::Low, 0)?;
+        }
+        Ok(())
+    }
+
     /// Source 0 of `lane`, moved across lanes by DPP16 or DPP8; `None`
     /// where DPP disables the lane's write.
     fn source0(
@@ -285,6 +317,12 @@ impl Wave64 {
             _ => self.lane_value(inst, src0, half, lane).map(Some),
         }
     }
+}
+
+/// The lane-movement control of a DPP16 instruction; a reserved control is
+/// refused.
+pub fn dpp16_ctrl(dpp: &Dpp16) -> Result<DppCtrl, Refusal> {
+    DppCtrl::from_bits(dpp.ctrl).ok_or(Refusal::Modifier("dpp_ctrl"))
 }
 
 /// Refuses a `v_cmpx_e64` whose destination field is not `exec_lo`: llvm-mc
@@ -308,7 +346,7 @@ fn refuse_cmpx_destination_field(inst: &Instruction) -> Result<(), Refusal> {
 
 /// The destinations of a vector or DS instruction (the operands llvm-mc
 /// prints before its first source), and its sources.
-pub(crate) fn split(inst: &Instruction) -> (&[Operand], &[Operand]) {
+pub fn split(inst: &Instruction) -> (&[Operand], &[Operand]) {
     let first_source = inst
         .operands
         .iter()

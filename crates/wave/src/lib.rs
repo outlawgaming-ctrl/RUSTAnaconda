@@ -25,14 +25,19 @@
 //! Each instruction reads all its sources before it writes anything, as one
 //! wave64 instruction does, so a half never sees the other half's results
 //! of the same instruction.
+//!
+//! The rules it runs by are public ([`access`], [`scalar`], [`vector`],
+//! [`lanes`]): what an operand names, the opcode tables and the lane a
+//! cross-lane operation reads. `anaconda-shader` lowers by them, so the
+//! shaders and their reference cannot come to differ on a rule.
 
 #![deny(missing_docs)]
 
-mod access;
+pub mod access;
 mod error;
-mod lanes;
-mod scalar;
-mod vector;
+pub mod lanes;
+pub mod scalar;
+pub mod vector;
 
 #[cfg(test)]
 mod tests;
@@ -52,7 +57,7 @@ pub const SGPRS: usize = SGPR_LAST as usize + 1;
 /// VGPRs: v0..v255.
 pub const VGPRS: usize = VGPR_COUNT as usize;
 /// Lanes in a quad.
-const QUAD_LANES: usize = 4;
+pub const QUAD_LANES: usize = 4;
 
 /// One wave of 64 lanes, as two wave32 halves.
 ///
@@ -224,6 +229,18 @@ impl Wave64 {
         }
     }
 
+    /// The refusal `inst` gets whatever the wave holds: for its opcode, a
+    /// modifier, or what an operand names. `None` when the interpreter runs
+    /// it, which leaves only the refusals that depend on the wave's values
+    /// ([`lanes::DPP8_INACTIVE_SOURCE`], [`lanes::PERMUTE_ACROSS_HALVES`]
+    /// and [`vector::MASK_BIT_OF_DISABLED_LANE`]).
+    ///
+    /// Those three need an active lane, so running `inst` on a wave with
+    /// none finds exactly the others.
+    pub fn refusal(inst: &Instruction) -> Option<Refusal> {
+        Wave64::new().execute(inst).err()
+    }
+
     /// Runs one instruction.
     fn execute(&mut self, inst: &Instruction) -> Result<Flow, Refusal> {
         let name = base_name(inst.info.name);
@@ -243,7 +260,7 @@ impl Wave64 {
 
 /// The mnemonic without the `_e32`/`_e64` that llvm-mc adds to name the
 /// encoding.
-fn base_name(name: &str) -> &str {
+pub fn base_name(name: &str) -> &str {
     const ENCODING_SUFFIXES: [&str; 2] = ["_e32", "_e64"];
     ENCODING_SUFFIXES
         .iter()

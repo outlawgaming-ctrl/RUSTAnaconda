@@ -9,30 +9,40 @@
 //! `v_readfirstlane_b32`, which ignore EXEC and address all 64 lanes.
 
 use crate::access::{vgpr, DWORD_BITS};
-use crate::vector::{plain, split};
+use crate::vector::{dpp16_ctrl, plain, split};
 use crate::{lane_set, Half, Refusal, Wave64, HALF_LANES, HALVES, LANES, QUAD_LANES};
 use anaconda_rdna::{Dpp16, Dpp8, DppCtrl, Instruction, Modifiers, Operand, Swizzle};
 
 /// Lanes in a DPP row, and in each `v_permlane16_b32` group.
-const ROW_LANES: usize = 16;
+pub const ROW_LANES: usize = 16;
 /// Lanes in a DPP bank.
-const BANK_LANES: usize = 4;
+pub const BANK_LANES: usize = 4;
 /// Lanes in half a row (`row_half_mirror`).
 const HALF_ROW_LANES: usize = 8;
 /// Lanes in a DPP8 group.
-const DPP8_LANES: usize = 8;
+pub const DPP8_LANES: usize = 8;
 /// Bits per lane select of `v_permlane16_b32`.
-const PERMLANE_SELECT_BITS: usize = 4;
+pub const PERMLANE_SELECT_BITS: usize = 4;
 /// `v_permlane16_b32` op_sel bit 0: fetch inactive lanes.
-const PERMLANE_FI: u8 = 1 << 0;
+pub const PERMLANE_FI: u8 = 1 << 0;
 /// `v_permlane16_b32` op_sel bit 1: read zero from an inactive lane.
-const PERMLANE_BOUND_CTRL: u8 = 1 << 1;
+pub const PERMLANE_BOUND_CTRL: u8 = 1 << 1;
 /// Bytes per lane in a `ds_permute_b32`/`ds_bpermute_b32` address.
-const PERMUTE_LANE_BYTES: u32 = 4;
+pub const PERMUTE_LANE_BYTES: u32 = 4;
+
+/// What the interpreter gives a DPP8 read of an inactive lane without
+/// `fi`: DPP8 has no `bound_ctrl`, and its result is not established.
+pub const DPP8_INACTIVE_SOURCE: Refusal =
+    Refusal::Unestablished("a DPP8 read of an inactive lane without fi");
+
+/// What the interpreter gives a wave64 `ds_permute_b32`/`ds_bpermute_b32`
+/// whose address names a lane in the other half (see `permute_lane`).
+pub const PERMUTE_ACROSS_HALVES: Refusal =
+    Refusal::Unestablished("a wave64 ds_permute_b32/ds_bpermute_b32 lane in the other half");
 
 /// The lane of its half that `lane` reads under DPP16 control `ctrl`, or
 /// `None` when that falls outside its row.
-fn dpp16_source(ctrl: DppCtrl, lane: usize) -> Option<usize> {
+pub fn dpp16_source(ctrl: DppCtrl, lane: usize) -> Option<usize> {
     let row = lane - lane % ROW_LANES;
     let i = lane % ROW_LANES;
     let within = match ctrl {
@@ -51,7 +61,7 @@ fn dpp16_source(ctrl: DppCtrl, lane: usize) -> Option<usize> {
 }
 
 /// The lane of its half that `lane` reads under `pattern`.
-fn swizzle_source(pattern: Swizzle, lane: usize) -> usize {
+pub fn swizzle_source(pattern: Swizzle, lane: usize) -> usize {
     match pattern {
         Swizzle::QuadPerm(lanes) => {
             lane - lane % QUAD_LANES + usize::from(lanes[lane % QUAD_LANES])
@@ -86,7 +96,7 @@ impl Wave64 {
         half: Half,
         lane: usize,
     ) -> Result<Option<u32>, Refusal> {
-        let ctrl = DppCtrl::from_bits(dpp.ctrl).ok_or(Refusal::Modifier("dpp_ctrl"))?;
+        let ctrl = dpp16_ctrl(dpp)?;
         let row = half.wave_lane(lane) / ROW_LANES;
         let bank = lane % ROW_LANES / BANK_LANES;
         if dpp.row_mask >> row & 1 == 0 || dpp.bank_mask >> bank & 1 == 0 {
@@ -114,9 +124,7 @@ impl Wave64 {
     ) -> Result<u32, Refusal> {
         let source = lane - lane % DPP8_LANES + usize::from(dpp.lanes[lane % DPP8_LANES]);
         if !dpp.fi && !lane_set(half.bits(self.exec), source) {
-            return Err(Refusal::Unestablished(
-                "a DPP8 read of an inactive lane without fi",
-            ));
+            return Err(DPP8_INACTIVE_SOURCE);
         }
         Ok(self.vgpr_in(half, vgpr(src0)?, source))
     }
@@ -217,9 +225,7 @@ impl Wave64 {
     /// `ds_swizzle_b32`: each active lane reads the lane of its half the
     /// pattern names; an inactive source reads 0.
     fn swizzle(&mut self, inst: &Instruction, offset: u16) -> Result<(), Refusal> {
-        let pattern = Swizzle::from_offset(offset).ok_or(Refusal::Unestablished(
-            "a ds_swizzle_b32 offset with the quad bit set above the low byte",
-        ))?;
+        let pattern = swizzle_pattern(offset)?;
         let (dst, [src]) = one_destination(inst)?;
         let (dst, src) = (vgpr(dst)?, vgpr(src)?);
         self.gather(dst, |wave, half, lane, exec| {
@@ -293,6 +299,14 @@ impl Wave64 {
     }
 }
 
+/// The pattern of a `ds_swizzle_b32` offset; an offset with the quad bit
+/// set above the low byte is refused, its result not being established.
+pub fn swizzle_pattern(offset: u16) -> Result<Swizzle, Refusal> {
+    Swizzle::from_offset(offset).ok_or(Refusal::Unestablished(
+        "a ds_swizzle_b32 offset with the quad bit set above the low byte",
+    ))
+}
+
 /// The lane of `half` a `ds_permute_b32`/`ds_bpermute_b32` address names.
 ///
 /// The ISA takes the lane modulo 64, but on this hardware a wave64 permute
@@ -303,14 +317,12 @@ fn permute_lane(address: u32, offset: u16, half: Half) -> Result<usize, Refusal>
     let lane = (address.wrapping_add(u32::from(offset)) / PERMUTE_LANE_BYTES) as usize % LANES;
     match Half::of(lane) {
         (named, lane) if named == half => Ok(lane),
-        _ => Err(Refusal::Unestablished(
-            "a wave64 ds_permute_b32/ds_bpermute_b32 lane in the other half",
-        )),
+        _ => Err(PERMUTE_ACROSS_HALVES),
     }
 }
 
 /// The one destination and `N` sources of a cross-lane instruction.
-fn one_destination<const N: usize>(
+pub fn one_destination<const N: usize>(
     inst: &Instruction,
 ) -> Result<(&Operand, [&Operand; N]), Refusal> {
     match split(inst) {
