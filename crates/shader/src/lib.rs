@@ -202,6 +202,11 @@ fn lowered(program: &[u32], step_limit: u32, launched: usize) -> Lowered {
 /// tries to flatten it and fails ("internal error: l-value expected") on
 /// programs with several conditional branches, and on an assignment from
 /// inside a block of a case to a variable the loop carries.
+///
+/// The loop has no `[loop]` mark: its count is not known, so FXC keeps it
+/// a loop anyway, and with the mark FXC refuses some programs lowered for
+/// one lane ("can't unroll loops marked with loop attribute", seen on CI
+/// for `v_cmpx` then `exp`).
 const MAIN_START: &str = "
 [numthreads(1, 1, 1)]
 void main(uint3 wave : SV_DispatchThreadID)
@@ -210,7 +215,7 @@ wave_base = wave.x * WAVE_DWORDS;
 uint pc = 0u;
 uint steps = 0u;
 uint stop = RUNNING;
-[loop] while (stop == RUNNING)
+while (stop == RUNNING)
 {
 if (steps == STEP_LIMIT)
 {
