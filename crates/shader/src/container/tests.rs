@@ -488,3 +488,21 @@ fn each_tables_sizes_bound_what_is_read() {
     let cut = with_dword(good(), b"DXIL", 4, rows);
     truncated("packed shader block", read(&cut));
 }
+
+#[test]
+fn a_report_names_the_stage_the_size_and_what_stops_the_program() {
+    /// `s_inst_prefetch 0x3`, which the interpreter refuses.
+    const PREFETCH: u32 = 0xbfa0_0003;
+    assert_eq!(
+        report(&container(&[NOP, ENDPGM])),
+        "hardware stage 5, 2 dwords, 2 instructions lowered, runs whole"
+    );
+    assert_eq!(
+        report(&container(&[PREFETCH, ENDPGM])),
+        "hardware stage 5, 2 dwords, 0 instructions lowered, stops at: s_inst_prefetch x1"
+    );
+    assert_eq!(
+        report(b"DXB"),
+        "not read: container tag: needs 0x4 bytes at offset 0x0, past the end"
+    );
+}
