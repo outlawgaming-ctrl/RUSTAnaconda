@@ -21,7 +21,9 @@
 //! committed resource and slot 25 is `GetResourceAllocationInfo` (buffer
 //! first). Run 35's showed slots 16, 39 and 41 make root signatures, query
 //! heaps and command signatures, and slot 74 registers a physical-page
-//! range. Every other method of every object is counted, and
+//! range. Run 37's showed slot 27 is the PC's `CreateCommittedResource`;
+//! the console's texture computer (`XGCreateTextureComputer`) gives an
+//! object whose slot 8 copies into a subresource. Every other method of every object is counted, and
 //! named once on stderr with its first call's arguments.
 //!
 //! The console's graphics objects keep their reference count in the object
@@ -53,7 +55,7 @@ const QUEUE_DESC_BYTES: usize = 16;
 const LIST_DESC_BYTES: usize = 16;
 
 /// The kinds of object, by index: their names on stderr.
-const KINDS: [&str; 10] = [
+const KINDS: [&str; 11] = [
     "device",
     "command queue",
     "command allocator",
@@ -64,6 +66,7 @@ const KINDS: [&str; 10] = [
     "root signature",
     "command signature",
     "query heap",
+    "texture computer",
 ];
 const DEVICE_KIND: usize = 0;
 const QUEUE_KIND: usize = 1;
@@ -75,6 +78,7 @@ const HEAP_KIND: usize = 6;
 const ROOT_SIGNATURE_KIND: usize = 7;
 const COMMAND_SIGNATURE_KIND: usize = 8;
 const QUERY_HEAP_KIND: usize = 9;
+const TEXTURE_COMPUTER_KIND: usize = 10;
 
 /// `AddRef` and `Release` on every object.
 const ADD_REF: usize = 1;
@@ -96,6 +100,14 @@ const CREATE_RESOURCE_AT_ADDRESS: usize = 133;
 /// flags, desc, layout, clear value, protected session, castable format
 /// count, castable formats, riid, out)`.
 const CREATE_COMMITTED_RESOURCE: usize = 127;
+/// The PC's `CreateCommittedResource(heap properties, heap flags, desc,
+/// state, clear value, riid, out)`, at the PC's slot (run 37: a readback
+/// buffer).
+const CREATE_COMMITTED_RESOURCE_PC: usize = 27;
+/// A texture computer's copy of linear data into one subresource (run 37's
+/// call site): `(destination, plane, subresource, source, row pitch, slice
+/// pitch)`.
+const COPY_INTO_SUBRESOURCE: usize = 8;
 /// `GetResourceAllocationInfo(visible mask, count, descs)`, buffer first
 /// (run 34's call site).
 const GET_RESOURCE_ALLOCATION_INFO: usize = 25;
@@ -350,6 +362,32 @@ extern "win64" fn create_committed_resource(
     iid: *const [u8; 16],
     out: *mut *const c_void,
 ) -> u32 {
+    committed(flags, desc, layout, iid, out)
+}
+
+/// The PC's `CreateCommittedResource(heap, flags, desc, state, clear,
+/// riid, out)`: as the console's.
+extern "win64" fn create_committed_resource_pc(
+    _this: *const Object,
+    _heap: *const c_void,
+    flags: u32,
+    desc: *const [u8; RESOURCE_DESC_BYTES],
+    state: u32,
+    _clear: *const c_void,
+    iid: *const [u8; 16],
+    out: *mut *const c_void,
+) -> u32 {
+    committed(flags, desc, state, iid, out)
+}
+
+/// A committed resource of `desc`, its initial layout or state `layout`.
+fn committed(
+    flags: u32,
+    desc: *const [u8; RESOURCE_DESC_BYTES],
+    layout: u32,
+    iid: *const [u8; 16],
+    out: *mut *const c_void,
+) -> u32 {
     if out.is_null() {
         return E_POINTER;
     }
@@ -369,7 +407,7 @@ extern "win64" fn create_committed_resource(
     with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
     eprintln!(
         "[graphics] committed resource made at {address:#x} ({size:#x} bytes) for interface \
-         {:02x?}, heap flags {flags:#x}, layout {layout:#x}, description {:02x?}",
+         {:02x?}, heap flags {flags:#x}, layout or state {layout:#x}, description {:02x?}",
         bytes(iid),
         bytes(desc)
     );
@@ -606,6 +644,47 @@ extern "win64" fn register_page_range(
     S_OK
 }
 
+/// The console's texture computer: `XGCreateTextureComputer(desc, out)`,
+/// the description 48 bytes (run 37's call site).
+// shortcut: the computer copies nothing, so texture data the title uploads
+// through it stays zero; the translator lays textures out (step 3).
+extern "win64" fn xg_create_texture_computer(
+    desc: *const [u8; 48],
+    out: *mut *const c_void,
+) -> u32 {
+    made(
+        TEXTURE_COMPUTER_KIND,
+        std::ptr::null(),
+        format!("description {:02x?}", bytes(desc)),
+        out,
+    )
+}
+
+/// A texture computer's copy into one subresource: taken and counted.
+extern "win64" fn copy_into_subresource(
+    _this: *const Object,
+    _destination: *mut c_void,
+    _plane: u32,
+    _subresource: u32,
+    _source: *const c_void,
+    _row_pitch: u64,
+    _slice_pitch: u64,
+) -> u32 {
+    with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+    S_OK
+}
+
+/// `XGSuggestSwizzleMode(..)`: the linear mode (0), written to its out
+/// value (run 37: the third argument), counted.
+extern "win64" fn xg_suggest_swizzle_mode(_a: usize, _b: usize, out: *mut u32) -> u32 {
+    with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+    // SAFETY: the title's out value, when not null.
+    if let Some(out) = unsafe { out.as_mut() } {
+        *out = 0;
+    }
+    S_OK
+}
+
 /// `D3D12_HEAP_PROPERTIES`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -761,6 +840,7 @@ const fn device_vtable() -> Vtable {
     v.0[SET_FRAME_INTERVAL] = set_frame_interval as *const ();
     v.0[CREATE_RESOURCE_AT_ADDRESS] = create_resource_at_address as *const ();
     v.0[CREATE_COMMITTED_RESOURCE] = create_committed_resource as *const ();
+    v.0[CREATE_COMMITTED_RESOURCE_PC] = create_committed_resource_pc as *const ();
     v.0[GET_RESOURCE_ALLOCATION_INFO] = get_resource_allocation_info as *const ();
     v.0[CREATE_ROOT_SIGNATURE] = create_root_signature as *const ();
     v.0[CREATE_QUERY_HEAP] = create_query_heap as *const ();
@@ -788,6 +868,12 @@ const fn resource_vtable() -> Vtable {
     v
 }
 
+const fn texture_computer_vtable() -> Vtable {
+    let mut v = kind_vtable::<TEXTURE_COMPUTER_KIND>();
+    v.0[COPY_INTO_SUBRESOURCE] = copy_into_subresource as *const ();
+    v
+}
+
 const fn list_vtable() -> Vtable {
     let mut v = kind_vtable::<LIST_KIND>();
     v.0[CLOSE] = close as *const ();
@@ -806,6 +892,7 @@ static VTABLES: [Vtable; KINDS.len()] = [
     kind_vtable::<ROOT_SIGNATURE_KIND>(),
     kind_vtable::<COMMAND_SIGNATURE_KIND>(),
     kind_vtable::<QUERY_HEAP_KIND>(),
+    texture_computer_vtable(),
 ];
 
 /// The device-creation call `(adapter, parameters, riid, out)`: the one device,
@@ -843,6 +930,15 @@ pub(crate) fn serve<'a>(table: &mut HostTable, dlls: impl IntoIterator<Item = &'
             // SAFETY: the console function's signature, no stack arguments,
             // and it lives as long as the program.
             unsafe { table.insert(&slot.name, create_device as *const ()) };
+        }
+        let xg: Option<*const ()> = match name.as_str() {
+            "xg_xs.dll!xgcreatetexturecomputer" => Some(xg_create_texture_computer as *const ()),
+            "xg_xs.dll!xgsuggestswizzlemode" => Some(xg_suggest_swizzle_mode as *const ()),
+            _ => None,
+        };
+        if let Some(f) = xg {
+            // SAFETY: as above: the signatures run 37's call sites showed.
+            unsafe { table.insert(&slot.name, f) };
         }
     }
 }
@@ -1248,6 +1344,69 @@ mod tests {
             range(&DEVICE, 0xdd_4780_0000, 0x185c0, std::ptr::null_mut()),
             S_OK
         );
+    }
+
+    #[test]
+    fn the_pc_committed_resource_and_the_texture_computer_are_served() {
+        let device: *const c_void = (&DEVICE as *const Object).cast();
+        let null = std::ptr::null();
+        // SAFETY: the served slot's signature.
+        let create: extern "win64" fn(
+            *const Object,
+            *const c_void,
+            u32,
+            *const [u8; RESOURCE_DESC_BYTES],
+            u32,
+            *const c_void,
+            *const [u8; 16],
+            *mut *const c_void,
+        ) -> u32 = unsafe { std::mem::transmute(slot(device, CREATE_COMMITTED_RESOURCE_PC)) };
+        // A 256-byte readback buffer (run 37).
+        let mut desc = [0u8; RESOURCE_DESC_BYTES];
+        desc[0] = 1;
+        desc[16] = 0;
+        desc[17] = 1;
+        let mut r = null;
+        assert_eq!(
+            create(&DEVICE, null, 0, &desc, 0x400, null, &[0; 16], &mut r),
+            S_OK
+        );
+        assert_ne!(get_gpu_virtual_address(r.cast()), 0);
+        assert_eq!(
+            create(
+                &DEVICE,
+                null,
+                0,
+                std::ptr::null(),
+                0,
+                null,
+                &[0; 16],
+                &mut r
+            ),
+            E_INVALIDARG
+        );
+
+        let mut computer = null;
+        assert_eq!(xg_create_texture_computer(&[0; 48], &mut computer), S_OK);
+        assert!(xg_create_texture_computer(&[0; 48], std::ptr::null_mut()) == E_POINTER);
+        // SAFETY: slot 8's signature.
+        let copy: extern "win64" fn(
+            *const Object,
+            *mut c_void,
+            u32,
+            u32,
+            *const c_void,
+            u64,
+            u64,
+        ) -> u32 = unsafe { std::mem::transmute(slot(computer, COPY_INTO_SUBRESOURCE)) };
+        assert_eq!(
+            copy(computer.cast(), std::ptr::null_mut(), 0, 3, null, 256, 0),
+            S_OK
+        );
+        let mut mode = 7u32;
+        assert_eq!(xg_suggest_swizzle_mode(0, 0, &mut mode), S_OK);
+        assert_eq!(mode, 0);
+        assert_eq!(xg_suggest_swizzle_mode(0, 0, std::ptr::null_mut()), S_OK);
     }
 
     #[test]
