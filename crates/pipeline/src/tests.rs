@@ -775,10 +775,34 @@ fn the_older_depth_stencil_record_has_no_depth_bounds_test() {
     assert_decodes(newer_depth_stencil(0), off);
 }
 
+/// A stream shaped like run 53c's with the console's shader record: the
+/// root signature, the record where the vertex shader stands, then the
+/// pixel shader and the rest.
+#[test]
+fn the_console_s_shader_record_gives_its_code_in_the_vertex_shader_s_place() {
+    let mut stream = root_signature();
+    stream.extend(shader(PRIMITIVE_SHADER, 0x7811_db65, 0xa9c));
+    stream.extend(shader(PIXEL_SHADER, 0x7811_eca9, 0x8d0));
+    stream.extend(render_target_formats(2));
+    let pipeline = parse(&stream).unwrap();
+    assert_eq!(pipeline.kind, Kind::Graphics);
+    assert_eq!(
+        pipeline.subobjects[1],
+        Subobject::Shader {
+            stage: Stage::Primitive,
+            code: Some(Blob {
+                address: 0x7811_db65,
+                len: 0xa9c
+            }),
+        }
+    );
+    assert_eq!(shader(PRIMITIVE_SHADER, 0, 0).len(), 24);
+}
+
 #[test]
 fn every_type_above_the_public_ones_is_refused_where_it_stands() {
     let vertex = shader(VERTEX_SHADER, 0x1000, 16);
-    for id in [23, 24, 25, 26, 27, 28, 29, 30, 31, 0x8000_0000, u32::MAX] {
+    for id in [23, 25, 26, 27, 28, 29, 30, 31, 0x8000_0000, u32::MAX] {
         // A valid record on each side: neither is handed back.
         let mut stream = vertex.clone();
         stream.extend(dword(id, 0));
