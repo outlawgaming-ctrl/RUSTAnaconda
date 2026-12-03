@@ -1,8 +1,10 @@
 //! The title's storage factory, served by the host (§5 step 1, host
 //! functions): `DStorageGetFactory` gives one factory object so the
-//! title's start-up gets the object it dereferences. Its methods are not
-//! served until streaming (§5 step 8): each call is counted and named once
-//! on stderr, so a run shows which ones the title needs.
+//! title's start-up gets the object it dereferences. Its file open is
+//! served from the game folder (§5 step 8, `file`); its other methods are
+//! not served yet: each call is counted and named once on stderr with its
+//! first arguments, so a run shows which ones the title needs and how it
+//! calls them.
 
 use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
@@ -10,8 +12,13 @@ use anaconda_native::{with_run, HostTable};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(windows)]
+mod file;
+
 const S_OK: u32 = 0;
 const E_NOTIMPL: u32 = 0x8000_4001;
+#[cfg(windows)]
+const E_FAIL: u32 = 0x8000_4005;
 const E_NOINTERFACE: u32 = 0x8000_4002;
 const E_POINTER: u32 = 0x8000_4003;
 
@@ -26,6 +33,10 @@ const IID_FACTORY: [u8; 16] = [
 /// How many methods the vtable holds past `IUnknown`'s three; more than
 /// the interface has, so a call past its end still lands here.
 const SLOTS: usize = 32;
+
+/// The factory's file open, `OpenFile(path, riid, out)`, at this slot.
+#[cfg(windows)]
+const OPEN_FILE: usize = 4;
 
 /// The method whose single argument the title sets at start-up (32 MiB):
 /// a buffer size, accepted.
@@ -78,23 +89,40 @@ extern "win64" fn release(_this: *const Object) -> u32 {
     1
 }
 
-/// Which methods have been named on stderr, one bit each.
+/// Which factory methods have been named on stderr, one bit each.
 static NAMED: AtomicU64 = AtomicU64::new(0);
 
-/// A call on method `N`: counted, named once, and answered `answer`.
-fn unserved(n: usize, answer: u32) -> u32 {
+/// A call on `object`'s method `n`, with its first three arguments as the
+/// raw register values: counted, named once with them on `named`'s bit,
+/// and answered `answer`. The arguments are printed, never read through:
+/// a method may take fewer.
+pub(crate) fn unserved(
+    object: &str,
+    named: &AtomicU64,
+    n: usize,
+    args: [usize; 3],
+    answer: u32,
+) -> u32 {
     with_run(|r| r.hatches.add(Hatch::StorageNotServed));
-    if NAMED.fetch_or(1 << n, Ordering::Relaxed) & (1 << n) == 0 {
+    if named.fetch_or(1 << n, Ordering::Relaxed) & (1 << n) == 0 {
+        let [a, b, c] = args;
         eprintln!(
-            "[api] storage factory method {n} (vtable +{:#x}) not served, answered {answer:#x}",
+            "[api] storage {object} method {n} (vtable +{:#x}) not served, answered \
+             {answer:#x}; first call's arguments {a:#x} {b:#x} {c:#x}",
             n * 8
         );
     }
     answer
 }
 
-extern "win64" fn method<const N: usize>(_this: *const Object) -> u32 {
-    unserved(N, if N == SIZE_SETTER { S_OK } else { E_NOTIMPL })
+extern "win64" fn method<const N: usize>(
+    _this: *const Object,
+    a: usize,
+    b: usize,
+    c: usize,
+) -> u32 {
+    let answer = if N == SIZE_SETTER { S_OK } else { E_NOTIMPL };
+    unserved("factory", &NAMED, N, [a, b, c], answer)
 }
 
 macro_rules! vtable {
@@ -108,8 +136,16 @@ macro_rules! vtable {
     };
 }
 
-static VTABLE: Vtable =
-    vtable!(3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
+static VTABLE: Vtable = {
+    #[allow(unused_mut)] // set only on Windows
+    let mut v =
+        vtable!(3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
+    #[cfg(windows)]
+    {
+        v.0[OPEN_FILE] = file::open_file as *const ();
+    }
+    v
+};
 
 /// `DStorageGetFactory(riid, factory)`: the one factory, for its own
 /// interface.
@@ -137,10 +173,10 @@ mod tests {
 
     fn call(object: *const c_void, n: usize) -> u32 {
         let object = object.cast::<Object>();
-        // SAFETY: every method past IUnknown takes only `this`.
-        let f: extern "win64" fn(*const Object) -> u32 =
+        // SAFETY: every unserved method takes `this` and three values.
+        let f: extern "win64" fn(*const Object, usize, usize, usize) -> u32 =
             unsafe { std::mem::transmute((*object).vtable.0[n]) };
-        f(object)
+        f(object, 1, 2, 3)
     }
 
     #[test]
@@ -158,6 +194,7 @@ mod tests {
         let object = (&OBJECT as *const Object).cast();
         assert_eq!(call(object, SIZE_SETTER), S_OK);
         assert_eq!(call(object, 3), E_NOTIMPL);
+        assert_eq!(call(object, 5), E_NOTIMPL);
         assert_eq!(call(object, SLOTS - 1), E_NOTIMPL);
     }
 }
