@@ -8,8 +8,13 @@
 //! the same instruction.
 //!
 //! What the interpreter refuses whatever a wave holds is asked of it
-//! ([`Wave64::refusal`]) rather than decided again here; the six
-//! refusals that depend on a wave's values are tested by the shader.
+//! ([`Wave64::refusal`]) rather than decided again here; the refusals
+//! that depend on a wave's values are tested by the shader.
+//!
+//! A lowering for a wave launched with only some lanes (the draw form,
+//! docs/shader-draw-form.md) is the same lowering with shorter lane loops,
+//! and with that wave's two refusals as `anaconda-wave` gives them, before
+//! any other.
 
 use crate::state::{
     done_bit, ExportFlags, ExportSlot, Layout, Slot, Stop, EXEC, EXPORTS_DONE, M0, PRIM_MASK, SCC,
@@ -25,6 +30,7 @@ use anaconda_wave::lanes::{
     dpp16_source, one_destination, swizzle_pattern, swizzle_source, DPP8_INACTIVE_SOURCE,
     PERMLANE_BOUND_CTRL, PERMLANE_FI, PERMUTE_ACROSS_HALVES, ROW_LANES,
 };
+use anaconda_wave::launch::{refusal_unlaunched, runs_lanes, LANE_NOT_LAUNCHED};
 use anaconda_wave::memory::{LaneLoad, ScalarLoad, DESCRIPTOR, NOT_GIVEN};
 use anaconda_wave::scalar::{
     destination, immediate, is_64, Condition, Control, Saved, EXEC_OPS, PURE,
@@ -77,10 +83,11 @@ pub(crate) struct Emitter<'a> {
 }
 
 impl<'a> Emitter<'a> {
-    pub(crate) fn new(program: &'a [u32]) -> Self {
+    /// An emitter for `program` in waves launched with `launched` lanes.
+    pub(crate) fn new(program: &'a [u32], launched: usize) -> Self {
         Emitter {
             program,
-            layout: Layout::default(),
+            layout: Layout::holding(launched),
             reasons: Vec::new(),
             cost: Cost::default(),
             tables: String::new(),
@@ -113,8 +120,21 @@ impl<'a> Emitter<'a> {
                 refusal,
             })
         };
-        if let Some(refusal) = Wave64::refusal(inst) {
+        // A wave not launched whole refuses first what no such wave runs,
+        // then a lane instruction run with a lane active that was not
+        // launched (`Wave64::launch_refusal`).
+        let partial = self.layout.lanes() < LANES;
+        if let Some(refusal) = refusal_unlaunched(inst).filter(|_| partial) {
             return self.stop(refused(refusal));
+        }
+        let unlaunched = partial && runs_lanes(inst);
+        if let Some(refusal) = Wave64::refusal(inst) {
+            let stop = self.stop(refused(refusal));
+            if !unlaunched {
+                return stop;
+            }
+            let not_launched = self.stop(refused(LANE_NOT_LAUNCHED));
+            return format!("if (outside_launched())\n{{\n{not_launched}}}\nelse\n{{\n{stop}}}\n");
         }
         self.cost.instructions += 1;
         let name = base_name(inst.info.name);
@@ -131,9 +151,17 @@ impl<'a> Emitter<'a> {
             Encoding::Mubuf => self.lane_load(inst, name),
             _ => None,
         };
-        let Some(body) = body else {
+        let Some(mut body) = body else {
             return self.not_lowered(at, inst);
         };
+        if unlaunched {
+            // Tested last and overriding: it comes before the body's own.
+            body.refusals.push(LANE_NOT_LAUNCHED);
+            body.compute += &format!(
+                "if (outside_launched())\n{{\nrefused = {}u;\n}}\n",
+                body.refusals.len()
+            );
+        }
         successors.push(next);
         let advance = format!("go = {next}u;\n");
         if body.refusals.is_empty() {
@@ -234,12 +262,12 @@ impl<'a> Emitter<'a> {
             lane += &format!(
                 "uint2 loaded_{i} = mem_dword(add_pair(at, {}u));\nif (loaded_{i}.y == 0u)\n{{\nrefused = 2u;\n}}\nlane_loaded[{}u + lane] = loaded_{i}.x;\n",
                 u32::from(i) * 4,
-                usize::from(i) * LANES
+                usize::from(i) * self.layout.lanes()
             );
             commit += &format!(
                 "write_loaded({}u, {}u, exec);\n",
                 self.layout.vgpr(load.dst + i),
-                usize::from(i) * LANES
+                usize::from(i) * self.layout.lanes()
             );
         }
         let compute = format!(
@@ -271,7 +299,7 @@ impl<'a> Emitter<'a> {
             slot + ExportSlot::LANES_AT
         );
         for (index, source) in plan.sources.iter().enumerate() {
-            let at = slot + ExportSlot::VALUES_AT + index * LANES;
+            let at = self.layout.export_value(slot, index, 0);
             commit += &match source {
                 Some(reg) => format!("export_lanes({at}u, {}u, exec);\n", self.layout.vgpr(*reg)),
                 None => format!("export_lanes({at}u, 0u, uint2(0u, 0u));\n"),
@@ -538,13 +566,17 @@ have = {bound_ctrl};
     }
 
     /// `v_readfirstlane_b32`: the VGPR value of the lowest active lane, or
-    /// of lane 0 when no lane is active.
+    /// of lane 0 when no lane is active. The read stays inside the lanes
+    /// held: a wave with a lane active beyond them is refused, but only
+    /// after this has run.
     fn read_first_lane(&mut self, inst: &Instruction) -> Option<Body> {
         self.cost.cross_lane += 1;
         let (dst, [src]) = one_destination(inst).ok()?;
         let first = self.vgpr(src)?;
         Some(Body {
-            compute: format!("uint2 value = uint2(ld({first}u + first_lane(pair(EXEC))), 0u);\n"),
+            compute: format!(
+                "uint2 value = uint2(ld({first}u + min(first_lane(pair(EXEC)), HELD - 1u)), 0u);\n"
+            ),
             commit: write(inst, dst, "value")?,
             refusals: Vec::new(),
         })
@@ -687,11 +719,12 @@ fn gathered(dst: usize, lanes: &str, refusal: Option<Refusal>) -> Body {
     }
 }
 
-/// Runs `lane` for each active lane, lowest first. The loop has a block of
-/// its own: FXC keeps a loop's counter declared after the loop.
+/// Runs `lane` for each active lane the state holds, lowest first. The
+/// loop has a block of its own: FXC keeps a loop's counter declared after
+/// the loop.
 fn each_active_lane(lane: &str) -> String {
     format!(
-        "{{\n[loop] for (uint lane = 0u; lane < LANES; lane++)\n{{\nif (lane_bit(exec, lane))\n{{\n{lane}}}\n}}\n}}\n"
+        "{{\n[loop] for (uint lane = 0u; lane < HELD; lane++)\n{{\nif (lane_bit(exec, lane))\n{{\n{lane}}}\n}}\n}}\n"
     )
 }
 

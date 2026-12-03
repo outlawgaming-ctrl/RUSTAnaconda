@@ -18,9 +18,12 @@
 //! wave that stopped did not do its work; reading its outcome counts
 //! `Hatch::ShaderStopped`.
 //!
-//! This is the wave form: a program run for its register results. The
-//! forms a draw needs (inputs, exports, memory) come with the instructions
-//! the interpreter still refuses.
+//! [`lower`] gives the wave form: a whole wave of 64 lanes. A draw runs
+//! each vertex or pixel in a host invocation of its own, as a wave
+//! launched with that one lane; [`lower_lane`] gives that lowering, the
+//! draw form (docs/shader-draw-form.md). It is the same lowering with a
+//! state and lane loops of the one lane, and it stops where the
+//! interpreter refuses such a wave (`anaconda_wave::launch`).
 //!
 //! [`container::read`] gives the program of a shader as the title hands it
 //! to pipeline creation.
@@ -106,7 +109,22 @@ pub struct Lowered {
 /// instruction has no lowering, the shader stops the wave with that reason
 /// ([`Lowered::stops`]) if the wave gets there.
 pub fn lower(program: &[u32], step_limit: u32) -> Lowered {
-    let mut emitter = Emitter::new(program);
+    lowered(program, step_limit, LANES)
+}
+
+/// As [`lower`], for a wave launched with lane 0 alone
+/// (`Wave64::launched` 1, as `Wave64::alone` gives): the wave of one
+/// vertex or pixel of a draw. The state holds only that lane
+/// ([`Layout::lanes`]).
+pub fn lower_lane(program: &[u32], step_limit: u32) -> Lowered {
+    lowered(program, step_limit, 1)
+}
+
+/// `program` lowered for waves launched with their first `launched` lanes.
+// Only 1 and 64 are public: a launch of a pixel's quad needs more than
+// the count (docs/shader-draw-form.md, the quad launch).
+fn lowered(program: &[u32], step_limit: u32, launched: usize) -> Lowered {
+    let mut emitter = Emitter::new(program, launched);
     let mut cases = BTreeMap::new();
     let mut reached = vec![0];
     while let Some(at) = reached.pop() {
@@ -116,9 +134,13 @@ pub fn lower(program: &[u32], step_limit: u32) -> Lowered {
     }
 
     let layout = emitter.layout;
+    let launched_mask = u64::MAX >> (LANES - launched);
     let mut text = String::new();
     for (name, value) in [
         ("LANES", LANES),
+        ("HELD", launched),
+        ("LAUNCHED_LOW", launched_mask as u32 as usize),
+        ("LAUNCHED_HIGH", (launched_mask >> u32::BITS) as usize),
         ("HALF_LANES", HALF_LANES),
         ("QUAD_LANES", QUAD_LANES),
         ("ROW_LANES", ROW_LANES),
@@ -375,6 +397,65 @@ mod tests {
         );
         assert!(lowered.hlsl.contains("uint2 at_2()"));
         assert!(!lowered.hlsl.contains("uint2 at_1()"));
+    }
+
+    #[test]
+    fn a_lowering_for_one_lane_holds_one_lane_and_has_that_waves_stops() {
+        use anaconda_wave::launch::{CROSSES_UNLAUNCHED, LANE_NOT_LAUNCHED};
+        /// `v_mov_b32 v1, 7`.
+        const MOVE: u32 = 0x7e02_0287;
+        /// `v_readlane_b32 s0, v0, 40`.
+        const READ_LANE: [u32; 2] = [0xd760_0000, 0x0001_5100];
+        let program = [MOVE, READ_LANE[0], READ_LANE[1], ENDPGM];
+        let refused = |offset, instruction: &str, refusal| {
+            Stop::Program(Error::Refused {
+                offset,
+                instruction: instruction.to_string(),
+                refusal,
+            })
+        };
+
+        let whole = lower(&program, STEP_LIMIT);
+        assert_eq!(whole.layout.lanes(), LANES);
+        assert!(whole.stops().is_empty());
+        assert!(whole.hlsl.contains("static const uint HELD = 64u;"));
+        let tests = |hlsl: &str| hlsl.matches("if (outside_launched())").count();
+        assert_eq!(tests(&whole.hlsl), 0, "launched whole, no lane is outside");
+
+        let lane = lower_lane(&program, STEP_LIMIT);
+        assert_eq!(lane.layout.lanes(), 1);
+        assert_eq!(lane.layout.wave_dwords(), state::SLOTS + 1, "v1, one lane");
+        assert!(lane.hlsl.contains("static const uint HELD = 1u;"));
+        assert!(lane.hlsl.contains("static const uint LAUNCHED_LOW = 1u;"));
+        assert!(lane.hlsl.contains("static const uint LAUNCHED_HIGH = 0u;"));
+        assert_eq!(
+            lane.stops(),
+            [
+                refused(0, "v_mov_b32_e32 v1, 7", LANE_NOT_LAUNCHED),
+                refused(1, "v_readlane_b32 s0, v0, 40", CROSSES_UNLAUNCHED),
+            ]
+        );
+        assert_eq!(tests(&lane.hlsl), 1, "the move's");
+        // What comes after an instruction that always stops is not lowered.
+        assert!(!lane.hlsl.contains("uint2 at_3()"));
+
+        // An instruction refused whatever the wave holds still stops first
+        // for a lane that was not launched, as the interpreter does.
+        /// `v_add_f32_e32 v0, v1, v2`.
+        const FLOAT_ADD: u32 = 0x0600_0501;
+        let lane = lower_lane(&[FLOAT_ADD, ENDPGM], STEP_LIMIT);
+        let reasons = lane.stops().iter().map(|stop| match stop {
+            Stop::Program(Error::Refused { refusal, .. }) => *refusal,
+            other => panic!("{other}"),
+        });
+        let reasons: Vec<_> = reasons.collect();
+        assert_eq!(reasons, [anaconda_wave::Refusal::Opcode, LANE_NOT_LAUNCHED]);
+        assert_eq!(tests(&lane.hlsl), 1);
+        let high = lowered(&[ENDPGM], STEP_LIMIT, 33);
+        assert!(high
+            .hlsl
+            .contains("static const uint LAUNCHED_LOW = 4294967295u;"));
+        assert!(high.hlsl.contains("static const uint LAUNCHED_HIGH = 1u;"));
     }
 
     #[test]

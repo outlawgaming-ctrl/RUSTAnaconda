@@ -40,16 +40,19 @@ pub(crate) fn done_bit(kind: Kind) -> u32 {
 }
 
 /// An export slot's dwords: its flags (see [`ExportFlags`]), the lanes
-/// active (two dwords), then each source's dword by lane.
+/// active (two dwords), then each source's dword by lane the state holds.
 pub(crate) struct ExportSlot;
 
 impl ExportSlot {
     /// The lanes active, low dword; the high dword follows.
     pub(crate) const LANES_AT: usize = 1;
-    /// Source 0's lane 0; each source takes [`LANES`] dwords.
+    /// Source 0's lane 0; each source takes a dword for each lane held.
     pub(crate) const VALUES_AT: usize = 3;
-    /// Dwords of the slot.
-    const DWORDS: usize = Self::VALUES_AT + SOURCES * LANES;
+
+    /// Dwords of the slot in a state that holds `lanes` lanes.
+    const fn dwords(lanes: usize) -> usize {
+        Self::VALUES_AT + SOURCES * lanes
+    }
 }
 
 /// The bits of an export slot's flags dword.
@@ -95,21 +98,21 @@ impl ExportFlags {
 /// What a program names that has state of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
-    /// A VGPR: a dword for each lane.
+    /// A VGPR: a dword for each lane held.
     Vgpr(u8),
     /// A channel of an attribute a pixel shader reads, by its number and
-    /// its channel: a dword for each lane.
+    /// its channel: a dword for each lane held.
     Attribute(u8, u8),
     /// An export target, by number (see [`ExportSlot`]).
     Export(u8),
 }
 
 impl Slot {
-    /// Dwords of the slot's state.
-    fn dwords(self) -> usize {
+    /// Dwords of the slot's state where `lanes` lanes are held.
+    fn dwords(self, lanes: usize) -> usize {
         match self {
-            Slot::Vgpr(_) | Slot::Attribute(..) => LANES,
-            Slot::Export(_) => ExportSlot::DWORDS,
+            Slot::Vgpr(_) | Slot::Attribute(..) => lanes,
+            Slot::Export(_) => ExportSlot::dwords(lanes),
         }
     }
 }
@@ -195,16 +198,49 @@ impl std::error::Error for Stop {}
 /// state, so a wave costs what its program uses rather than all 256
 /// registers. They are laid out in the order the program first names them,
 /// so one keeps its place when a later one is added.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// The state holds the lanes the wave is launched with, from lane 0: all
+/// 64, or fewer in the draw form (`lower_lanes`). The other lanes of such
+/// a wave are never active, so they have nothing to hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
     /// What has state, in state order.
     slots: Vec<Slot>,
+    /// Lanes held.
+    lanes: usize,
+}
+
+impl Default for Layout {
+    /// The layout of a wave launched whole.
+    fn default() -> Self {
+        Layout::holding(LANES)
+    }
 }
 
 impl Layout {
+    /// A layout with no slot yet, for waves launched with `lanes` lanes.
+    ///
+    /// Panics unless that is 1 to 64 lanes.
+    pub(crate) fn holding(lanes: usize) -> Layout {
+        assert!(
+            (1..=LANES).contains(&lanes),
+            "a wave is launched with 1 to {LANES} lanes, not {lanes}"
+        );
+        Layout {
+            slots: Vec::new(),
+            lanes,
+        }
+    }
+
+    /// Lanes of a wave the state holds: the lanes it is launched with.
+    pub fn lanes(&self) -> usize {
+        self.lanes
+    }
+
     /// Dwords of one wave's state.
     pub fn wave_dwords(&self) -> usize {
-        SLOTS + self.slots.iter().map(|slot| slot.dwords()).sum::<usize>()
+        let slots = self.slots.iter().map(|slot| slot.dwords(self.lanes));
+        SLOTS + slots.sum::<usize>()
     }
 
     /// What the program names, in the order its state is laid out.
@@ -227,7 +263,7 @@ impl Layout {
     fn placed(&self) -> impl Iterator<Item = (Slot, usize)> + '_ {
         self.slots.iter().scan(SLOTS, |at, slot| {
             let first = *at;
-            *at += slot.dwords();
+            *at += slot.dwords(self.lanes);
             Some((*slot, first))
         })
     }
@@ -237,11 +273,19 @@ impl Layout {
         self.slot(Slot::Vgpr(reg))
     }
 
-    /// Each slot with a dword for each lane, with the state dword of its
-    /// lane `lane`.
-    fn lanes(&self) -> impl Iterator<Item = (Slot, usize, usize)> + '_ {
-        let lanes = self.placed().filter(|(slot, _)| slot.dwords() == LANES);
-        lanes.flat_map(|(slot, first)| (0..LANES).map(move |lane| (slot, lane, first + lane)))
+    /// Each slot with a dword for each lane held, with the state dword of
+    /// its lane `lane`.
+    fn by_lane(&self) -> impl Iterator<Item = (Slot, usize, usize)> + '_ {
+        let slots = self
+            .placed()
+            .filter(|(slot, _)| !matches!(slot, Slot::Export(_)));
+        slots.flat_map(|(slot, first)| (0..self.lanes).map(move |lane| (slot, lane, first + lane)))
+    }
+
+    /// The state dword of source `source`, lane `lane`, of the export slot
+    /// at `first`.
+    pub(crate) fn export_value(&self, first: usize, source: usize, lane: usize) -> usize {
+        first + ExportSlot::VALUES_AT + source * self.lanes + lane
     }
 
     /// Each export target with its first dword.
@@ -252,7 +296,8 @@ impl Layout {
         })
     }
 
-    /// One wave's state from `wave`, marked as not run yet.
+    /// One wave's state from `wave`, marked as not run yet. Of a lane the
+    /// state does not hold, nothing is stored.
     pub fn store(&self, wave: &Wave64) -> Vec<u32> {
         let mut state = vec![0; self.wave_dwords()];
         state[..SGPRS].copy_from_slice(&wave.sgprs);
@@ -262,7 +307,7 @@ impl Layout {
         state[SCC] = u32::from(wave.scc);
         state[STATUS] = Status::NOT_RUN;
         state[PRIM_MASK] = wave.prim_mask;
-        for (slot, lane, at) in self.lanes() {
+        for (slot, lane, at) in self.by_lane() {
             state[at] = match slot {
                 Slot::Vgpr(reg) => wave.vgpr(reg, lane),
                 Slot::Attribute(attr, chan) => wave.attribute(attr, chan, lane),
@@ -275,12 +320,11 @@ impl Layout {
             };
             state[first] = ExportFlags::of(&exported.how);
             store_pair(&mut state, first + ExportSlot::LANES_AT, exported.lanes);
-            let values = exported.values.iter().flatten();
-            let at = first + ExportSlot::VALUES_AT;
-            state[at..first + ExportSlot::DWORDS]
-                .iter_mut()
-                .zip(values)
-                .for_each(|(dword, value)| *dword = *value);
+            for (source, values) in exported.values.iter().enumerate() {
+                for (lane, value) in values.iter().take(self.lanes).enumerate() {
+                    state[self.export_value(first, source, lane)] = *value;
+                }
+            }
         }
         for exported in wave.exports.values().filter(|e| e.how.done) {
             if let Some(kind) = Kind::of(exported.how.target) {
@@ -290,8 +334,9 @@ impl Layout {
         state
     }
 
-    /// Sets `wave`'s scalar registers, the VGPRs the program names and its
-    /// exports to the targets the program names from one wave's `state`.
+    /// Sets `wave`'s scalar registers, the VGPRs the program names in the
+    /// lanes held and its exports to the targets the program names from
+    /// one wave's `state`; an export's dwords in a lane not held are 0.
     /// Other VGPRs and exports keep their values, and so does what the wave
     /// was given (its primitive mask and attributes): the program cannot
     /// have changed them.
@@ -304,7 +349,7 @@ impl Layout {
         wave.exec = pair(state, EXEC);
         wave.m0 = state[M0];
         wave.scc = state[SCC] != 0;
-        for (slot, lane, at) in self.lanes() {
+        for (slot, lane, at) in self.by_lane() {
             if let Slot::Vgpr(reg) = slot {
                 wave.set_vgpr(reg, lane, state[at]);
             }
@@ -314,9 +359,15 @@ impl Layout {
                 wave.exports.remove(&target);
                 continue;
             };
-            let at = first + ExportSlot::VALUES_AT;
+            let held = |source, lane| state[self.export_value(first, source, lane)];
             let values = std::array::from_fn(|source| {
-                std::array::from_fn(|lane| state[at + source * LANES + lane])
+                std::array::from_fn(|lane| {
+                    if lane < self.lanes {
+                        held(source, lane)
+                    } else {
+                        0
+                    }
+                })
             });
             let lanes = pair(state, first + ExportSlot::LANES_AT);
             let exported = Exported { how, lanes, values };
@@ -416,15 +467,15 @@ mod tests {
         assert_eq!(layout.vgpr(1), SLOTS);
         let pos0 = layout.slot(Slot::Export(12));
         assert_eq!(pos0, SLOTS + LANES);
-        assert_eq!(layout.vgpr(2), pos0 + ExportSlot::DWORDS);
+        assert_eq!(layout.vgpr(2), pos0 + ExportSlot::dwords(LANES));
         assert_eq!(
             layout.slot(Slot::Export(32)),
-            pos0 + ExportSlot::DWORDS + LANES
+            pos0 + ExportSlot::dwords(LANES) + LANES
         );
         assert_eq!(layout.slot(Slot::Export(12)), pos0, "pos0 keeps its place");
         assert_eq!(
             layout.wave_dwords(),
-            SLOTS + 2 * LANES + 2 * ExportSlot::DWORDS
+            SLOTS + 2 * LANES + 2 * ExportSlot::dwords(LANES)
         );
 
         let how = Export {
@@ -447,7 +498,7 @@ mod tests {
         assert_eq!(state[pos0], ExportFlags::of(&how));
         assert_eq!(state[pos0 + ExportSlot::VALUES_AT + 2 * LANES + 7], 207);
         assert_eq!(state[EXPORTS_DONE], done_bit(Kind::Position));
-        let param0 = pos0 + ExportSlot::DWORDS + LANES;
+        let param0 = pos0 + ExportSlot::dwords(LANES) + LANES;
         assert_eq!(state[param0], 0, "param0 was not exported");
 
         let mut loaded = Wave64::new();
@@ -455,6 +506,61 @@ mod tests {
         assert_eq!(loaded.exports.len(), 1);
         assert_eq!(loaded.exports[&12], exported);
         assert_eq!(ExportFlags::how(12, 0), None);
+    }
+
+    #[test]
+    fn a_layout_of_one_lane_holds_lane_0_and_leaves_the_others_alone() {
+        let mut layout = Layout::holding(1);
+        assert_eq!(layout.lanes(), 1);
+        assert_eq!(layout.vgpr(7), SLOTS);
+        let pos0 = layout.slot(Slot::Export(12));
+        assert_eq!(pos0, SLOTS + 1);
+        assert_eq!(
+            layout.slot(Slot::Attribute(3, 1)),
+            pos0 + ExportSlot::dwords(1)
+        );
+        assert_eq!(ExportSlot::dwords(1), ExportSlot::VALUES_AT + SOURCES);
+        assert_eq!(layout.wave_dwords(), SLOTS + 2 + ExportSlot::dwords(1));
+
+        let how = Export {
+            target: 12,
+            enable: 0xf,
+            compr: false,
+            done: true,
+            vm: false,
+        };
+        let mut wave = Wave64::new();
+        wave.exec = 1;
+        wave.set_vgpr(7, 0, 70);
+        wave.set_vgpr(7, 1, 71);
+        wave.set_attribute(3, 1, 0, 31);
+        let mut values = [[0; LANES]; SOURCES];
+        for (source, lanes) in values.iter_mut().enumerate() {
+            lanes[0] = 100 + source as u32;
+        }
+        let exported = Exported {
+            how,
+            lanes: 1,
+            values,
+        };
+        wave.exports.insert(12, exported.clone());
+        let state = layout.store(&wave);
+        assert_eq!(state[SLOTS], 70);
+        assert_eq!(state[layout.export_value(pos0, 3, 0)], 103);
+        assert_eq!(state[pos0 + ExportSlot::dwords(1)], 31);
+
+        let mut loaded = Wave64::new();
+        loaded.set_vgpr(7, 1, 0x99);
+        layout.load(&state, &mut loaded);
+        assert_eq!(loaded.vgpr(7, 0), 70);
+        assert_eq!(loaded.vgpr(7, 1), 0x99, "a lane not held is left alone");
+        assert_eq!(loaded.exports[&12], exported);
+    }
+
+    #[test]
+    #[should_panic(expected = "a wave is launched with 1 to 64 lanes")]
+    fn a_layout_holds_at_least_one_lane() {
+        Layout::holding(0);
     }
 
     #[test]
