@@ -788,8 +788,17 @@ extern "win64" fn create_pipeline_state_stream(
     )
 }
 
-/// The console's device method 80 `(0, 0, 0, 2, out)`: an object that
-/// names its methods.
+/// An object the title makes every frame (device method 80, run 45): the
+/// object, then its references, so its last `Release` frees it.
+#[repr(C)]
+struct Counted {
+    object: Object,
+    references: AtomicU64,
+}
+
+/// The console's device method 80, `(0, 0, 0, 2, out)` or `(2, -1, 0, 0,
+/// out)` once a frame (run 45): an object that names its methods, named on
+/// stderr the first time only.
 extern "win64" fn device_80(
     _this: *const Object,
     a: usize,
@@ -798,12 +807,41 @@ extern "win64" fn device_80(
     d: usize,
     out: *mut *const c_void,
 ) -> u32 {
-    made(
-        DEVICE_80_KIND,
-        std::ptr::null(),
-        format!("arguments {a:#x} {b:#x} {c:#x} {d:#x}"),
-        out,
-    )
+    static NAMED_ONCE: std::sync::Once = std::sync::Once::new();
+    if out.is_null() {
+        return E_POINTER;
+    }
+    with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+    NAMED_ONCE.call_once(|| {
+        eprintln!(
+            "[graphics] {} made (named once), arguments {a:#x} {b:#x} {c:#x} {d:#x}",
+            KINDS[DEVICE_80_KIND]
+        )
+    });
+    let object = Box::into_raw(Box::new(Counted {
+        object: Object::new(&VTABLES[DEVICE_80_KIND]),
+        references: AtomicU64::new(1),
+    }));
+    // SAFETY: the title's out-pointer, not null.
+    unsafe { *out = object.cast_const().cast() };
+    S_OK
+}
+
+/// `AddRef` on a counted object.
+extern "win64" fn counted_add_ref(this: *const Counted) -> u32 {
+    // SAFETY: an object `device_80` made, still referenced.
+    (unsafe { &(*this).references }.fetch_add(1, Ordering::Relaxed) + 1) as u32
+}
+
+/// `Release` on a counted object: the last one frees it.
+extern "win64" fn counted_release(this: *const Counted) -> u32 {
+    // SAFETY: an object `device_80` made, still referenced.
+    let left = unsafe { &(*this).references }.fetch_sub(1, Ordering::AcqRel) - 1;
+    if left == 0 {
+        // SAFETY: made by `Box::into_raw` in `device_80`; no reference is left.
+        drop(unsafe { Box::from_raw(this.cast_mut()) });
+    }
+    left as u32
 }
 
 /// `CreateRootSignature(nodeMask, bytes, size, riid, out)`.
@@ -1156,6 +1194,13 @@ const fn queue_vtable() -> Vtable {
     v
 }
 
+const fn counted_vtable() -> Vtable {
+    let mut v = kind_vtable::<DEVICE_80_KIND>();
+    v.0[ADD_REF] = counted_add_ref as *const ();
+    v.0[RELEASE] = counted_release as *const ();
+    v
+}
+
 const fn fence_vtable() -> Vtable {
     let mut v = kind_vtable::<FENCE_KIND>();
     v.0[GET_COMPLETED_VALUE] = get_completed_value as *const ();
@@ -1208,7 +1253,7 @@ static VTABLES: [Vtable; KINDS.len()] = [
     kind_vtable::<COMMAND_SIGNATURE_KIND>(),
     kind_vtable::<QUERY_HEAP_KIND>(),
     texture_computer_vtable(),
-    kind_vtable::<DEVICE_80_KIND>(),
+    counted_vtable(),
     kind_vtable::<PIPELINE_KIND>(),
 ];
 
@@ -1483,8 +1528,19 @@ mod tests {
         ) -> u32 = unsafe { std::mem::transmute(slot(device, DEVICE_80)) };
         let mut object = std::ptr::null();
         assert_eq!(give(&DEVICE, 0, 0, 0, 2, &mut object), S_OK);
-        assert_eq!(slot(object, RELEASE), one_reference as *const ());
         assert_eq!(call(object, 8), E_NOTIMPL);
+        // Counted: freed on its last release.
+        type Count = extern "win64" fn(*const c_void) -> u32;
+        // SAFETY: the served slots' signature.
+        let (add_ref, release): (Count, Count) = unsafe {
+            (
+                std::mem::transmute::<*const (), Count>(slot(object, ADD_REF)),
+                std::mem::transmute::<*const (), Count>(slot(object, RELEASE)),
+            )
+        };
+        assert_eq!(add_ref(object), 2);
+        assert_eq!(release(object), 1);
+        assert_eq!(release(object), 0);
         assert_eq!(give(&DEVICE, 0, 0, 0, 2, std::ptr::null_mut()), E_POINTER);
         assert_eq!(VTABLES[LIST_KIND].0[LIST_RESET_X], close as *const ());
     }
