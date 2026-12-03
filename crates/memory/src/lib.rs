@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 
+pub mod list;
+
 /// A host GPU resource, by the number its owner gave it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ResourceId(pub u64);
@@ -77,6 +79,13 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
     /// Whether [`draw_pipeline`](GpuMemory::draw_pipeline) makes any: a
     /// graphics pipeline whose entries are not made is then one missing.
     fn makes_draw_pipelines(&self) -> bool {
+        false
+    }
+
+    /// Whether this GPU replays the title's command lists
+    /// (docs/shader-draw-form.md §9.6). While it does not, list methods stay
+    /// unserved and nothing is recorded.
+    fn replays_lists(&self) -> bool {
         false
     }
 }
