@@ -593,10 +593,13 @@ mod tests {
     #[test]
     fn the_table_serves_only_forwarded_imports() {
         let t = table(&imports(&[
-            ("api-ms-win-core-file-l1-1-0.dll", "ReadFile"),
+            ("api-ms-win-core-file-l1-1-0.dll", "WriteFile"),
             ("xmem.dll", "XMemAlloc"),
         ]));
-        assert_eq!(t.function("api-ms-win-core-file-l1-1-0.dll!ReadFile"), None);
+        assert_eq!(
+            t.function("api-ms-win-core-file-l1-1-0.dll!WriteFile"),
+            None
+        );
         assert_eq!(t.function("xmem.dll!XMemAlloc"), None);
     }
 
