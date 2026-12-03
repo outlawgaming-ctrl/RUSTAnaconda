@@ -60,12 +60,12 @@ pub(crate) struct ExportFlags;
 
 impl ExportFlags {
     /// The target was exported.
-    const WRITTEN: u32 = 1;
+    pub(crate) const WRITTEN: u32 = 1;
     /// The instruction's four enable bits start here.
-    const ENABLE_SHIFT: u32 = 1;
-    const COMPR: u32 = 1 << 5;
+    pub(crate) const ENABLE_SHIFT: u32 = 1;
+    pub(crate) const COMPR: u32 = 1 << 5;
     const DONE: u32 = 1 << 6;
-    const VM: u32 = 1 << 7;
+    pub(crate) const VM: u32 = 1 << 7;
 
     /// The flags of an export with fields `how`.
     pub(crate) fn of(how: &Export) -> u32 {
@@ -260,12 +260,17 @@ impl Layout {
     }
 
     /// Each slot with its first dword.
-    fn placed(&self) -> impl Iterator<Item = (Slot, usize)> + '_ {
+    pub(crate) fn placed(&self) -> impl Iterator<Item = (Slot, usize)> + '_ {
         self.slots.iter().scan(SLOTS, |at, slot| {
             let first = *at;
             *at += slot.dwords(self.lanes);
             Some((*slot, first))
         })
+    }
+
+    /// The first dword of `slot`'s state, if it has any.
+    pub(crate) fn first(&self, slot: Slot) -> Option<usize> {
+        self.placed().find(|(s, _)| *s == slot).map(|(_, at)| at)
     }
 
     /// The first dword of VGPR `reg`'s lanes; it gets state if it had none.

@@ -31,9 +31,13 @@
 #![deny(missing_docs)]
 
 pub mod container;
+mod draw;
 mod emit;
 mod state;
 
+pub use draw::{
+    ColourTarget, DrawError, Launch, Linkage, PARAMETERS_OUT, PIXEL_PROFILE, VERTEX_PROFILE,
+};
 pub use state::{memory_image, Layout, Slot, Stop};
 
 use anaconda_measure::{Hatch, HatchTally};
@@ -96,6 +100,11 @@ pub struct Lowered {
     pub layout: Layout,
     /// What the shader costs to run.
     pub cost: Cost,
+    /// The constants the program's text uses, before the state it is run on.
+    head: String,
+    /// The program's text after its state: the prelude, the tables, a
+    /// function per instruction and `run`, the whole run.
+    program: String,
     /// Why the shader stops, by status number less one.
     reasons: Vec<Stop>,
     step_limit: u32,
@@ -170,22 +179,24 @@ fn lowered(program: &[u32], step_limit: u32, launched: usize) -> Lowered {
     ] {
         let _ = writeln!(text, "static const uint {name} = {value}u;");
     }
-    text += PRELUDE;
-    text += &emitter.tables;
+    let mut program = String::from(PRELUDE);
+    program += &emitter.tables;
     for (at, case) in &cases {
         let _ = write!(
-            text,
+            program,
             "\nuint2 at_{at}()\n{{\nuint go = {at}u;\nuint stop = RUNNING;\n{case}return uint2(go, stop);\n}}\n"
         );
     }
-    text += MAIN_START;
+    program += RUN_START;
     for at in cases.keys() {
-        let _ = writeln!(text, "case {at}u:\nnext = at_{at}();\nbreak;");
+        let _ = writeln!(program, "case {at}u:\nnext = at_{at}();\nbreak;");
     }
-    text += MAIN_END;
+    program += RUN_END;
 
     Lowered {
-        hlsl: indented(&text),
+        hlsl: indented(&(text.clone() + COMPUTE_STATE + &program + COMPUTE_MAIN)),
+        head: text,
+        program,
         layout,
         cost: emitter.cost,
         reasons: emitter.reasons,
@@ -193,8 +204,37 @@ fn lowered(program: &[u32], step_limit: u32, launched: usize) -> Lowered {
     }
 }
 
-/// The entry point down to the first case: the wave runs one instruction a
-/// turn until it stops, and the step limit is tested before each.
+/// The compute entry's state: the waves' states end to end in `waves`,
+/// thread `x` running wave `x`.
+const COMPUTE_STATE: &str = "
+RWStructuredBuffer<uint> waves : register(u0);
+// The first dword of the wave this thread runs.
+static uint wave_base;
+
+uint ld(uint index)
+{
+return waves[wave_base + index];
+}
+
+void st(uint index, uint value)
+{
+waves[wave_base + index] = value;
+}
+";
+
+/// The compute entry: thread `x` runs wave `x`.
+const COMPUTE_MAIN: &str = "
+[numthreads(1, 1, 1)]
+void main(uint3 wave : SV_DispatchThreadID)
+{
+wave_base = wave.x * WAVE_DWORDS;
+run();
+}
+";
+
+/// The run of the wave in the state, down to the first case: the wave runs
+/// one instruction a turn until it stops, and the step limit is tested
+/// before each.
 ///
 /// Each instruction is a function of its own (`at_` and its dword), which
 /// gives where the wave goes next and whether it stops, and a case only
@@ -207,11 +247,9 @@ fn lowered(program: &[u32], step_limit: u32, launched: usize) -> Lowered {
 /// a loop anyway, and with the mark FXC refuses some programs lowered for
 /// one lane ("can't unroll loops marked with loop attribute", seen on CI
 /// for `v_cmpx` then `exp`).
-const MAIN_START: &str = "
-[numthreads(1, 1, 1)]
-void main(uint3 wave : SV_DispatchThreadID)
+const RUN_START: &str = "
+void run()
 {
-wave_base = wave.x * WAVE_DWORDS;
 uint pc = 0u;
 uint steps = 0u;
 uint stop = RUNNING;
@@ -229,9 +267,8 @@ uint2 next = uint2(pc, NO_CASE);
 {
 ";
 
-/// The entry point after the last case: how the run ended, for
-/// [`Lowered::outcome`].
-const MAIN_END: &str = "}
+/// The run after the last case: how it ended, for [`Lowered::outcome`].
+const RUN_END: &str = "}
 pc = next.x;
 stop = next.y;
 }

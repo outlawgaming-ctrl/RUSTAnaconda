@@ -9,29 +9,19 @@
 // Each function named after an opcode gives what anaconda-wave's table
 // entry of that name gives; the two are compared lane by lane in the tests.
 
-RWStructuredBuffer<uint> waves : register(u0);
+// Where the wave's state is (`ld`, `st`) comes before this text: a buffer
+// of waves for the compute entry, the invocation's own array for a draw's.
+//
 // The memory every wave is given (see state.rs, memory_image): its base
 // address as a pair, its dwords' count, then the dwords.
 StructuredBuffer<uint> memory : register(t0);
 
-// The first dword of the wave this thread runs.
-static uint wave_base;
 // The destination's new value by lane, held until every lane has read.
 static uint lane_result[HELD];
 // What each lane was sent by ds_permute_b32.
 static uint lane_received[HELD];
 // A lane load's dwords: dword i of each lane at i * HELD + lane.
 static uint lane_loaded[4 * HELD];
-
-uint ld(uint index)
-{
-    return waves[wave_base + index];
-}
-
-void st(uint index, uint value)
-{
-    waves[wave_base + index] = value;
-}
 
 uint2 single(uint index)
 {
