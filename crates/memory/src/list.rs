@@ -17,6 +17,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+pub mod dump;
+
 /// The most payload bytes one recording keeps. A copy past it is refused,
 /// never cut short, so a replay never reads half a payload.
 pub const ARENA_BYTES_MAX: usize = 1 << 20;
@@ -28,6 +30,18 @@ pub const DESCRIPTOR_HEAPS_MAX: usize = 2;
 /// The bytes of one `D3D12_VERTEX_BUFFER_VIEW`: a u64 address, a u32 size
 /// and a u32 stride.
 pub const VERTEX_BUFFER_VIEW_BYTES: usize = 16;
+
+/// The bytes of one `D3D12_VIEWPORT`: six f32.
+pub const VIEWPORT_BYTES: usize = 24;
+
+/// The bytes of one `RECT`: four i32.
+pub const RECT_BYTES: usize = 16;
+
+/// The bytes of a blend factor: four f32.
+pub const BLEND_FACTOR_BYTES: usize = 16;
+
+/// The bytes of one CPU descriptor handle.
+pub const CPU_HANDLE_BYTES: usize = 8;
 
 /// The input assembler's vertex buffer slots
 /// (`D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT`).
@@ -239,6 +253,15 @@ pub struct Bound {
 }
 
 impl Bound {
+    /// The state `commands` bind, folded in call order.
+    pub fn fold(commands: &[Command]) -> Bound {
+        let mut bound = Bound::default();
+        for &command in commands {
+            bound.apply(command);
+        }
+        bound
+    }
+
     /// Folds one command in. The last write of each piece of state wins.
     pub fn apply(&mut self, command: Command) {
         match command {
@@ -379,14 +402,6 @@ mod tests {
         }
     }
 
-    fn fold(recording: &Recording) -> Bound {
-        let mut bound = Bound::default();
-        for &command in recording.commands() {
-            bound.apply(command);
-        }
-        bound
-    }
-
     #[test]
     fn the_last_write_wins() {
         let mut r = Recording::new();
@@ -404,7 +419,7 @@ mod tests {
         r.push(Command::ComputeRootSignature(2));
         r.push(Command::DescriptorHeaps([Some(5), Some(6)]));
         r.push(Command::DescriptorHeaps([Some(7), None]));
-        let bound = fold(&r);
+        let bound = Bound::fold(r.commands());
         assert_eq!(bound.viewports, Some(second));
         assert_eq!(bound.pipeline, Some(other));
         assert_eq!(bound.compute_root_signature, Some(2));
@@ -662,7 +677,7 @@ mod tests {
             index: 0,
             handle: 0x40,
         });
-        let bound = fold(&r);
+        let bound = Bound::fold(r.commands());
         (r, bound)
     }
 
