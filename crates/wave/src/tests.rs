@@ -10,6 +10,10 @@
 
 use crate::export::{Exported, REPEATED, SOURCES};
 use crate::input::NOT_THE_PRIM_MASK;
+use crate::launch::{
+    crosses, packing_difference, reads_mask_as_number, CROSSES_UNLAUNCHED, LANE_NOT_LAUNCHED,
+    MASK_AS_NUMBER,
+};
 use crate::memory::{Memory, DESCRIPTOR, NOT_GIVEN, NO_BOUND, RAW_DWORDS};
 use crate::scalar::PURE;
 use crate::vector::{plain, COMPARES, LANEWISE, PACKED_NAN};
@@ -2643,4 +2647,200 @@ fn lane_memory_forms_not_modelled_are_refused_whatever_the_wave_holds() {
         );
         assert_eq!(Wave64::refusal(&decoded(line)), Some(want), "{}", line.0);
     }
+}
+
+// --- A wave launched with only some lanes ----------------------------------
+
+const MOV_V1_S0: Line = ("v_mov_b32_e32 v1, s0", &[0x7e020200]);
+const EXPORT_PARAM0_V1: Line = ("exp param0 v1, v1, v1, v1", &[0xf800020f, 0x01010101]);
+const ADD_V1_V0_10: Line = ("v_add_nc_u32_e32 v1, 10, v0", &[0x4a02008a]);
+const MOV_S1_EXEC_LO: Line = ("s_mov_b32 s1, exec_lo", &[0xbe81037e]);
+const MOV_EXEC_2: Line = ("s_mov_b64 exec, 2", &[0xbefe0482]);
+const WQM_EXEC_EXEC: Line = ("s_wqm_b64 exec, exec", &[0xbefe0a7e]);
+const MOV_S4_EXEC: Line = ("s_mov_b64 s[4:5], exec", &[0xbe84047e]);
+const BCNT1_S4: Line = ("s_bcnt1_i32_b64 s0, s[4:5]", &[0xbe801004]);
+const MOV_V1_VCC_LO: Line = ("v_mov_b32_e32 v1, vcc_lo", &[0x7e02026a]);
+
+/// The instructions that reach another lane or read a lane's number.
+const CROSSING: [Line; 11] = [
+    MBCNT_LO_ALL,
+    MBCNT_HI_ALL,
+    READLANE_40,
+    WRITELANE_63,
+    DPP_SHR,
+    DPP_QUAD_REVERSE,
+    DPP8_REVERSE_FI,
+    PERMLANE,
+    SWIZZLE_QUAD,
+    BPERMUTE,
+    PERMUTE,
+];
+
+#[test]
+fn a_lane_alone_is_lane_0_of_a_wave_of_its_own_and_runs_as_it_did() {
+    let mut whole = source_wave();
+    whole.exec = 1 << 40 | 1 << 3;
+    whole.vcc = 1 << 40 | 1;
+    whole.sgprs[7] = 77;
+    whole.set_attribute(2, 1, 40, 0x21);
+    let mut alone = whole.alone(40);
+    assert_eq!((alone.launched, alone.exec), (1, 1));
+    assert_eq!(alone.vcc, 1, "its own bit of VCC, as lane 0's");
+    assert_eq!(whole.alone(3).vcc, 0);
+    assert_eq!(alone.sgprs[7], 77);
+    assert_eq!(alone.vgpr(0, 0), SOURCE + 40);
+    assert_eq!(alone.attribute(2, 1, 0), 0x21);
+    assert_eq!(alone.vgpr(0, 3), 0, "lane 3 was not launched");
+    assert_eq!(whole.alone(4).exec, 0, "a lane that was not active");
+
+    run(&mut whole, &[ADD_V1_V0_10, READFIRSTLANE, ENDPGM]).unwrap();
+    run(&mut alone, &[ADD_V1_V0_10, READFIRSTLANE, ENDPGM]).unwrap();
+    assert_eq!(alone.vgpr(1, 0), whole.vgpr(1, 40));
+    assert_eq!(alone.vgpr(1, 1), 0, "only its own lane is written");
+    // The first active lane of the wave of one lane is that lane.
+    assert_eq!(alone.sgprs[2], SOURCE + 40);
+    assert_eq!(whole.sgprs[2], SOURCE + 3);
+}
+
+#[test]
+fn a_lane_that_was_not_launched_may_not_become_active() {
+    let mut wave = source_wave().alone(5);
+    let before = snapshot(&wave);
+    // Scalar instructions run whatever EXEC holds; the next lane
+    // instruction is refused and writes nothing.
+    let widened = [MOV_EXEC_NEG_1, MOV_S1_EXEC_LO, MOV_V1_7, ENDPGM];
+    let stopped = refusal(run(&mut wave, &widened));
+    assert_eq!(stopped, LANE_NOT_LAUNCHED);
+    assert_eq!(wave.sgprs[1], u32::MAX, "the scalar move ran");
+    assert!(snapshot(&wave).5 == before.5, "wrote a VGPR");
+
+    // The lane read first would be lane 1, which was not launched; and a
+    // pixel's program that adds its quad's other lanes stops when they
+    // would run, unless the lane is not active itself.
+    let mut wave = source_wave().alone(5);
+    let stopped = refusal(run(&mut wave, &[MOV_EXEC_2, READFIRSTLANE, ENDPGM]));
+    assert_eq!(stopped, LANE_NOT_LAUNCHED);
+    let quad = [WQM_EXEC_EXEC, MOV_V1_7, ENDPGM];
+    let mut wave = source_wave().alone(5);
+    assert_eq!(refusal(run(&mut wave, &quad)), LANE_NOT_LAUNCHED);
+    assert_eq!(wave.exec, 0xf);
+    wave.exec = 0;
+    run(&mut wave, &quad).unwrap();
+
+    // An export is a lane instruction too.
+    let mut wave = source_wave().alone(5);
+    let stopped = refusal(run(&mut wave, &[MOV_EXEC_NEG_1, EXPORT_POS0, ENDPGM]));
+    assert_eq!(stopped, LANE_NOT_LAUNCHED);
+    assert!(wave.exports.is_empty());
+
+    // Launched whole, every lane may be active.
+    let mut wave = source_wave();
+    wave.exec = 1;
+    run(&mut wave, &[MOV_EXEC_NEG_1, MOV_V1_7, ENDPGM]).unwrap();
+    expect(&wave, 1, |_| 7);
+
+    // Two lanes launched: lane 1 may be active, lane 2 not.
+    let mut wave = source_wave();
+    (wave.launched, wave.exec) = (2, 0b11);
+    run(&mut wave, &[MOV_V1_7, ENDPGM]).unwrap();
+    wave.exec = 0b101;
+    assert_eq!(
+        refusal(run(&mut wave, &[MOV_V1_7, ENDPGM])),
+        LANE_NOT_LAUNCHED
+    );
+}
+
+#[test]
+fn nothing_reaches_across_lanes_in_a_wave_not_launched_whole() {
+    for line in CROSSING {
+        assert!(crosses(&decoded(line)), "{}", line.0);
+        // With no lane active too: the refusal is the instruction's.
+        for exec in [1, 0] {
+            let mut wave = source_wave().alone(5);
+            wave.exec = exec;
+            let before = snapshot(&wave);
+            let stopped = refusal(run(&mut wave, &[line, ENDPGM]));
+            assert_eq!(stopped, CROSSES_UNLAUNCHED, "{}", line.0);
+            assert!(snapshot(&wave) == before, "{}: wrote", line.0);
+        }
+        assert_eq!(Wave64::refusal(&decoded(line)), None, "{}", line.0);
+    }
+    for line in [MOV_V1_7, READFIRSTLANE, EXPORT_POS0, MOV_EXEC_NEG_1] {
+        assert!(!crosses(&decoded(line)), "{}", line.0);
+    }
+}
+
+#[test]
+fn a_lane_mask_is_not_read_as_a_number_in_a_wave_not_launched_whole() {
+    for line in [BCNT1_EXEC, FF1_EXEC, MOV_S1_EXECZ, MOV_V1_VCC_LO] {
+        assert!(reads_mask_as_number(&decoded(line)), "{}", line.0);
+        for exec in [1, 0] {
+            let mut wave = source_wave().alone(5);
+            wave.exec = exec;
+            let before = snapshot(&wave);
+            let stopped = refusal(run(&mut wave, &[line, ENDPGM]));
+            assert_eq!(stopped, MASK_AS_NUMBER, "{}", line.0);
+            assert!(snapshot(&wave) == before, "{}: wrote", line.0);
+        }
+        // Launched whole, it runs.
+        run(&mut source_wave(), &[line, ENDPGM]).unwrap();
+    }
+    // Masks moved and combined as masks, a mask read by lane (a carry in),
+    // and a count of something else are not such a read.
+    for line in [
+        MOV_S1_EXEC_LO,
+        MOV_S4_EXEC,
+        WQM_EXEC_EXEC,
+        AND_SAVEEXEC_VCC,
+        RESTORE_EXEC,
+        ADD_CO_CI,
+        BCNT1_S4,
+        MOV_V1_7,
+    ] {
+        assert!(!reads_mask_as_number(&decoded(line)), "{}", line.0);
+        let mut wave = source_wave().alone(5);
+        wave.exec = 0;
+        run(&mut wave, &[line, ENDPGM]).unwrap();
+    }
+}
+
+#[test]
+#[should_panic(expected = "a wave is launched with 1 to 64 lanes")]
+fn a_wave_launched_with_no_lane_is_not_run() {
+    let mut wave = Wave64::new();
+    wave.launched = 0;
+    let _ = run(&mut wave, &[MOV_V1_7, ENDPGM]);
+}
+
+#[test]
+fn a_program_that_counts_its_wave_hands_on_another_value_alone() {
+    let mut wave = source_wave();
+    wave.exec = 0b1100;
+    // Each lane exports its own value: the same alone and together.
+    let own = program(&[ADD_V1_V0_10, EXPORT_PARAM0_V1, ENDPGM]);
+    assert_eq!(packing_difference(&own, &wave, STEP_LIMIT), Ok(None));
+    // The number of active lanes is 2 together and 1 alone. Counted in a
+    // copy of EXEC, no instruction is refused alone: only the values tell.
+    let lines = [MOV_S4_EXEC, BCNT1_S4, MOV_V1_S0, EXPORT_PARAM0_V1, ENDPGM];
+    let counted = program(&lines);
+    assert_eq!(packing_difference(&counted, &wave, STEP_LIMIT), Ok(Some(2)));
+    let mut alone = wave.alone(2);
+    alone.run(&counted, STEP_LIMIT).unwrap();
+    assert_eq!(alone.exports[&32].values[0][0], 1);
+    // One active lane counts 1 either way.
+    wave.exec = 1 << 9;
+    assert_eq!(packing_difference(&counted, &wave, STEP_LIMIT), Ok(None));
+    // A lane that stops alone differs, and a whole wave that stops gives
+    // its error.
+    wave.exec = 0b1100;
+    let crossing = program(&[DPP_QUAD_REVERSE, EXPORT_PARAM0_V1, ENDPGM]);
+    assert_eq!(
+        packing_difference(&crossing, &wave, STEP_LIMIT),
+        Ok(Some(2))
+    );
+    let refused = program(&[SWIZZLE_NO_FORM, ENDPGM]);
+    assert!(packing_difference(&refused, &wave, STEP_LIMIT).is_err());
+    // With no lane active there is no lane to differ.
+    wave.exec = 0;
+    assert_eq!(packing_difference(&own, &wave, STEP_LIMIT), Ok(None));
 }
