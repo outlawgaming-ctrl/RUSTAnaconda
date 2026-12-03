@@ -23,7 +23,9 @@
 //! heaps and command signatures, and slot 74 registers a physical-page
 //! range. Run 37's showed slot 27 is the PC's `CreateCommittedResource`;
 //! the console's texture computer (`XGCreateTextureComputer`) gives an
-//! object whose slot 8 copies into a subresource. Run 39's showed slot 108
+//! object whose slot 8 copies into a subresource; run 47's showed its slot
+//! 10 is D3D12's `GetResourceTiling` without the resource, answered for
+//! textures in the 64 KiB tile mode (layout 0x10a). Run 39's showed slot 108
 //! is `GetResourceAllocationInfo1` (buffer first). Every other method of every object is counted, and
 //! named once on stderr with its first call's arguments.
 //!
@@ -36,7 +38,7 @@ use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
 use anaconda_native::{with_run, HostTable};
 use anaconda_texture::format::texel;
-use anaconda_texture::{Description, Layout, Rows, DESCRIPTION_BYTES};
+use anaconda_texture::{Description, Layout, Rows, Tiles, DESCRIPTION_BYTES};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -116,6 +118,14 @@ const CREATE_COMMITTED_RESOURCE_PC: usize = 27;
 /// call site): `(destination, plane, subresource, source, row pitch, slice
 /// pitch)`.
 const COPY_INTO_SUBRESOURCE: usize = 8;
+/// A texture computer's tiled-resource query (run 47's call site): D3D12's
+/// `GetResourceTiling` without its resource, `(tile count, packed mips,
+/// tile shape, subresource count (in and out), first subresource,
+/// subresource tilings)`.
+const GET_RESOURCE_TILING: usize = 10;
+/// The console's mode with 64 KiB tiles (run 47: layout 0x10a on every
+/// texture the title asks about tiles).
+const TILES_64K_MODE: u8 = 10;
 /// `GetResourceAllocationInfo(visible mask, count, descs)`, buffer first
 /// (run 34's call site).
 const GET_RESOURCE_ALLOCATION_INFO: usize = 25;
@@ -1002,6 +1012,107 @@ extern "win64" fn copy_into_subresource(
     S_OK
 }
 
+/// A texture computer's tiled-resource query: the computer's texture's
+/// 64 KiB tiles, for the 64 KiB tile mode, written as D3D12 writes them
+/// (`D3D12_PACKED_MIP_INFO`, `D3D12_TILE_SHAPE`, and one
+/// `D3D12_SUBRESOURCE_TILING` per mip from `first`, as many as
+/// `*subresources` asks and the texture has, that count written back). For
+/// any other texture it writes nothing but zero counts, names the call on
+/// stderr and counts it. Null out-pointers are skipped, as D3D12 allows.
+extern "win64" fn get_resource_tiling(
+    this: *const TextureComputer,
+    tile_count: *mut u32,
+    packed: *mut u8,
+    shape: *mut u8,
+    subresources: *mut u32,
+    first: u32,
+    tilings: *mut u8,
+) -> u32 {
+    // SAFETY: an object `xg_create_texture_computer` made.
+    let desc = Description::from_bytes(unsafe { &(*this).desc });
+    let tiles = match (Layout::from_field(desc.layout), texel(desc.format)) {
+        (Ok(Layout::Mode(TILES_64K_MODE)), Some(texel)) => Tiles::new(&desc, texel),
+        _ => None,
+    };
+    let Some(tiles) = tiles else {
+        with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+        eprintln!("[graphics] texture computer tiling not answered: {desc:?}");
+        // SAFETY: the title's out values, each when not null.
+        unsafe {
+            if let Some(count) = tile_count.as_mut() {
+                *count = 0;
+            }
+            if let Some(count) = subresources.as_mut() {
+                *count = 0;
+            }
+        }
+        return S_OK;
+    };
+    // SAFETY: the title's out values, each when not null, at the sizes of
+    // the D3D12 structures; `tilings` holds `*subresources` of them.
+    unsafe {
+        if let Some(count) = tile_count.as_mut() {
+            *count = tiles.count;
+        }
+        if !packed.is_null() {
+            let p = tiles.packed;
+            packed
+                .cast::<PackedMipInfo>()
+                .write_unaligned(PackedMipInfo {
+                    standard: p.standard,
+                    packed: p.packed,
+                    tiles: p.tiles,
+                    start: p.start,
+                });
+        }
+        if !shape.is_null() {
+            let t = tiles.shape;
+            shape
+                .cast::<[u32; 3]>()
+                .write_unaligned([t.width, t.height, t.depth]);
+        }
+        if let Some(count) = subresources.as_mut() {
+            let wanted = tiles.mips.get(first as usize..).unwrap_or_default();
+            let written = wanted.len().min(*count as usize);
+            if !tilings.is_null() {
+                let to = tilings.cast::<SubresourceTiling>();
+                for (i, mip) in wanted[..written].iter().enumerate() {
+                    to.add(i).write_unaligned(SubresourceTiling {
+                        width: mip.width,
+                        height: mip.height,
+                        depth: mip.depth,
+                        start: mip.start,
+                    });
+                }
+            }
+            *count = written as u32;
+        }
+    }
+    S_OK
+}
+
+/// `D3D12_PACKED_MIP_INFO`.
+#[repr(C)]
+struct PackedMipInfo {
+    standard: u8,
+    packed: u8,
+    tiles: u32,
+    start: u32,
+}
+
+/// `D3D12_SUBRESOURCE_TILING`.
+#[repr(C)]
+struct SubresourceTiling {
+    width: u32,
+    height: u16,
+    depth: u16,
+    start: u32,
+}
+
+/// `D3D12_SUBRESOURCE_TILING`'s bytes.
+const SUBRESOURCE_TILING_BYTES: usize = std::mem::size_of::<SubresourceTiling>();
+const _: () = assert!(std::mem::size_of::<PackedMipInfo>() == 12 && SUBRESOURCE_TILING_BYTES == 12);
+
 /// The console mode whose order is rows: what `XGSuggestSwizzleMode`
 /// answers.
 const ROWS_MODE: u8 = 0;
@@ -1228,6 +1339,7 @@ const fn resource_vtable() -> Vtable {
 const fn texture_computer_vtable() -> Vtable {
     let mut v = kind_vtable::<TEXTURE_COMPUTER_KIND>();
     v.0[COPY_INTO_SUBRESOURCE] = copy_into_subresource as *const ();
+    v.0[GET_RESOURCE_TILING] = get_resource_tiling as *const ();
     v
 }
 
@@ -1862,6 +1974,107 @@ mod tests {
             range(&DEVICE, 0xdd_4780_0000, 0x185c0, std::ptr::null_mut()),
             S_OK
         );
+    }
+
+    use anaconda_texture::PACKED_TILE;
+
+    /// Slot 10's signature.
+    type TilingQuery =
+        extern "win64" fn(*const c_void, *mut u32, *mut u8, *mut u8, *mut u32, u32, *mut u8) -> u32;
+
+    /// Little-endian dwords.
+    fn dwords(bytes: &[u8]) -> Vec<u32> {
+        bytes
+            .chunks(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn the_texture_computer_answers_a_64k_tiled_texture_s_tiles() {
+        // 1024 x 1024 BC7 (98), full chain, layout 0x10a, as run 47 showed.
+        let mut desc = [0u8; DESCRIPTION_BYTES];
+        (desc[0], desc[17], desc[25], desc[28], desc[32]) = (3, 4, 4, 1, 98);
+        desc[44..48].copy_from_slice(&0x10au32.to_le_bytes());
+        let mut computer = std::ptr::null();
+        assert_eq!(xg_create_texture_computer(&desc, &mut computer), S_OK);
+        // SAFETY: slot 10's signature.
+        let query: TilingQuery =
+            unsafe { std::mem::transmute(slot(computer, GET_RESOURCE_TILING)) };
+        let (mut count, mut packed, mut shape) = (7u32, [0xeeu8; 16], [0xeeu8; 16]);
+        let (mut asked, mut tilings) = (16u32, [0xeeu8; 16 * SUBRESOURCE_TILING_BYTES]);
+        let (p, t) = (packed.as_mut_ptr(), shape.as_mut_ptr());
+        assert_eq!(
+            query(
+                computer,
+                &mut count,
+                p,
+                t,
+                &mut asked,
+                0,
+                tilings.as_mut_ptr()
+            ),
+            S_OK
+        );
+        // Mips 0 to 2 have 4 x 4, 2 x 2 and 1 x 1 tiles; 8 mips share the
+        // tail in tile 0; mip 0's tiles are the last.
+        assert_eq!(count, 22);
+        assert_eq!(
+            (packed[0], packed[1], dwords(&packed[4..12])),
+            (3, 8, vec![1, 0])
+        );
+        assert_eq!(dwords(&shape[..12]), [256, 256, 1]);
+        assert_eq!(asked, 11);
+        let mip = |t: &[u8], i: usize| {
+            dwords(&t[i * SUBRESOURCE_TILING_BYTES..(i + 1) * SUBRESOURCE_TILING_BYTES])
+        };
+        assert_eq!(mip(&tilings, 0), [4, 4 | 1 << 16, 6]);
+        assert_eq!(mip(&tilings, 2), [1, 1 | 1 << 16, 1]);
+        assert_eq!(mip(&tilings, 3), [0, 0, PACKED_TILE]);
+        assert!(tilings[11 * SUBRESOURCE_TILING_BYTES..]
+            .iter()
+            .all(|&b| b == 0xee));
+        // From mip 9, at most 5 asked: 2 written. From past the end: none.
+        let (mut asked, mut few) = (5u32, [0xeeu8; 3 * SUBRESOURCE_TILING_BYTES]);
+        assert_eq!(
+            query(computer, &mut count, p, t, &mut asked, 9, few.as_mut_ptr()),
+            S_OK
+        );
+        assert_eq!((asked, mip(&few, 1)), (2, vec![0, 0, PACKED_TILE]));
+        assert!(few[2 * SUBRESOURCE_TILING_BYTES..]
+            .iter()
+            .all(|&b| b == 0xee));
+        asked = 5;
+        assert_eq!(
+            query(computer, &mut count, p, t, &mut asked, 11, few.as_mut_ptr()),
+            S_OK
+        );
+        assert_eq!(asked, 0);
+        // Null out-pointers are skipped.
+        let none: *mut u8 = std::ptr::null_mut();
+        assert_eq!(
+            query(computer, none.cast(), none, none, none.cast(), 0, none),
+            S_OK
+        );
+
+        // Another mode: nothing but zero counts.
+        desc[44] = 5;
+        let mut other = std::ptr::null();
+        assert_eq!(xg_create_texture_computer(&desc, &mut other), S_OK);
+        let (mut count, mut asked) = (7u32, 16u32);
+        let (mut packed, mut shape, mut tilings) = ([0xeeu8; 16], [0xeeu8; 16], [0xeeu8; 12]);
+        let (p, t, l) = (
+            packed.as_mut_ptr(),
+            shape.as_mut_ptr(),
+            tilings.as_mut_ptr(),
+        );
+        assert_eq!(query(other, &mut count, p, t, &mut asked, 0, l), S_OK);
+        assert_eq!((count, asked), (0, 0));
+        assert!(packed
+            .iter()
+            .chain(&shape)
+            .chain(&tilings)
+            .all(|&b| b == 0xee));
     }
 
     #[test]

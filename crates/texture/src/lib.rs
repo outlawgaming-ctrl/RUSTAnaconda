@@ -18,9 +18,11 @@ mod description;
 pub mod format;
 mod layout;
 mod rows;
+mod tiles;
 mod tiling;
 
 pub use description::{Description, DESCRIPTION_BYTES};
 pub use layout::{Layout, UnknownLayout};
 pub use rows::{CopyError, Rows, Subresource};
+pub use tiles::{PackedMips, SubresourceTiles, TileShape, Tiles, PACKED_TILE};
 pub use tiling::{AddressBit, Equation, Tiling, TilingError};

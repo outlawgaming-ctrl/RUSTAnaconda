@@ -6,7 +6,7 @@ use std::fmt;
 /// modes; the mode's number is in the bits below it.
 const CONSOLE_MODE: u32 = 0x100;
 /// The mode numbers runs have shown.
-const SEEN_MODES: [u8; 3] = [0, 2, 5];
+const SEEN_MODES: [u8; 4] = [0, 2, 5, 10];
 
 /// The element order a description asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,8 +31,8 @@ impl fmt::Display for UnknownLayout {
 impl std::error::Error for UnknownLayout {}
 
 impl Layout {
-    /// Reads a description's layout field. Runs have shown 0, 0x100, 0x102
-    /// and 0x105; the PC's own values (1 to 3) and anything else are
+    /// Reads a description's layout field. Runs have shown 0, 0x100, 0x102,
+    /// 0x105 and 0x10a; the PC's own values (1 to 3) and anything else are
     /// refused until a run shows them.
     pub fn from_field(field: u32) -> Result<Self, UnknownLayout> {
         match field {
@@ -56,6 +56,7 @@ mod tests {
         assert_eq!(Layout::from_field(0x100), Ok(Layout::Mode(0)));
         assert_eq!(Layout::from_field(0x102), Ok(Layout::Mode(2)));
         assert_eq!(Layout::from_field(0x105), Ok(Layout::Mode(5)));
+        assert_eq!(Layout::from_field(0x10a), Ok(Layout::Mode(10)));
     }
 
     #[test]
