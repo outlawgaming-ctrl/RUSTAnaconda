@@ -16,9 +16,13 @@ use std::ffi::c_void;
 
 /// `MEM_COMMIT`: the request commits memory, not only address space.
 const MEM_COMMIT: u32 = 0x1000;
-/// `MEM_COMMIT`, `MEM_RESERVE` and `MEM_TOP_DOWN`: the allocation types
-/// the host's `VirtualAlloc` takes as the console means them.
-const HOST_ALLOCATION: u32 = 0x1000 | 0x2000 | 0x10_0000;
+/// `MEM_RESERVE_PLACEHOLDER`: a reserve the title later splits with
+/// `VirtualFree(.., MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)` (run 28).
+const MEM_RESERVE_PLACEHOLDER: u32 = 0x4_0000;
+/// `MEM_COMMIT`, `MEM_RESERVE`, `MEM_RESERVE_PLACEHOLDER` and
+/// `MEM_TOP_DOWN`: the allocation types the host takes as the console
+/// means them.
+const HOST_ALLOCATION: u32 = 0x1000 | 0x2000 | MEM_RESERVE_PLACEHOLDER | 0x10_0000;
 /// The base page protections (`PAGE_NOACCESS` to `PAGE_EXECUTE_WRITECOPY`)
 /// and `PAGE_GUARD`, `PAGE_NOCACHE` and `PAGE_WRITECOMBINE`.
 const HOST_PROTECTION: u32 = 0x7ff;
@@ -76,8 +80,9 @@ extern "win64" fn d3d12_configure_virtual_memory_x(_config: *const c_void) -> i3
 
 #[cfg(windows)]
 mod os {
+    use super::MEM_RESERVE_PLACEHOLDER;
     use std::ffi::c_void;
-    use windows_sys::Win32::System::Memory::{VirtualAlloc, PAGE_PROTECTION_FLAGS};
+    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualAlloc2, PAGE_PROTECTION_FLAGS};
 
     pub(super) fn virtual_alloc(
         address: *mut c_void,
@@ -85,6 +90,20 @@ mod os {
         allocation: u32,
         protection: u32,
     ) -> *mut c_void {
+        if allocation & MEM_RESERVE_PLACEHOLDER != 0 {
+            // SAFETY: as below; only `VirtualAlloc2` makes placeholders.
+            return unsafe {
+                VirtualAlloc2(
+                    std::ptr::null_mut(),
+                    address,
+                    size,
+                    allocation,
+                    protection,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+        }
         // SAFETY: the title's own request, with only flags the host takes;
         // the host refuses a bad one by returning null, as the console does.
         unsafe {
@@ -145,6 +164,8 @@ mod tests {
         assert_eq!(host_flags(0x2000_3000, 0x2_2004), (0x3000, 0x04));
         // Write-combined stays, as the host honours it.
         assert_eq!(host_flags(0x2000_3000, 0x2404), (0x3000, 0x404));
+        // A placeholder reserve keeps its placeholder flag.
+        assert_eq!(host_flags(0x4_2000, 1), (0x4_2000, 1));
     }
 
     #[test]
@@ -198,6 +219,24 @@ mod tests {
         unsafe {
             assert_eq!(*(pool as *const u64), 0);
             *(pool as *mut u64) = 7;
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_a_placeholder_reserve_splits_as_the_title_splits_it() {
+        use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
+        const MEM_PRESERVE_PLACEHOLDER: u32 = 0x2;
+        let size = 4 << 20;
+        let reserved = x_mem_virtual_alloc(std::ptr::null_mut(), size, 0x4_2000, 7, 1);
+        assert!(!reserved.is_null());
+        // SAFETY: the placeholder made above, split at 1 MiB then released.
+        unsafe {
+            assert_ne!(
+                VirtualFree(reserved, 1 << 20, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER),
+                0
+            );
+            assert_ne!(VirtualFree(reserved, 0, MEM_RELEASE), 0);
         }
     }
 }
