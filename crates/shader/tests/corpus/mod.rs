@@ -260,14 +260,28 @@ const WORLDS: &[(u64, u64, bool, Fill)] = &[
     }),
 ];
 
+/// The attribute channels the worlds give values: the ones the
+/// interpreter's tests read but attr0.y, which reads as never set.
+const ATTRIBUTES: [(u8, u8); 2] = [(0, 0), (1, 1)];
+
 /// The waves of [`WORLDS`].
 pub fn worlds() -> Vec<Wave64> {
     WORLDS
         .iter()
-        .map(|(exec, vcc, scc, fill)| {
+        .enumerate()
+        .map(|(index, (exec, vcc, scc, fill))| {
             let mut wave = Wave64::new();
             (wave.exec, wave.vcc, wave.scc) = (*exec, *vcc, *scc);
             wave.m0 = fill(SGPRS, 0);
+            // Every other world is a pixel shader's wave that has copied
+            // its primitive mask to M0; the rest have another mask there.
+            wave.prim_mask = wave.m0 ^ (index % 2) as u32;
+            for (attr, chan) in ATTRIBUTES {
+                for lane in 0..LANES {
+                    let value = fill(VGPRS + usize::from(attr * 4 + chan), lane);
+                    wave.set_attribute(attr, chan, lane, value);
+                }
+            }
             for (reg, sgpr) in wave.sgprs.iter_mut().enumerate() {
                 // No lane of its own: an SGPR takes the value of a lane
                 // that differs by register.

@@ -1,6 +1,7 @@
 //! A wave's state as the lowered shader holds it: one run of dwords per
 //! wave in a buffer, the scalar registers first, then the status the shader
-//! leaves, then each VGPR the program names, lane by lane.
+//! leaves, then each VGPR and each attribute the program names, lane by
+//! lane.
 
 use anaconda_wave::access::DWORD_BITS;
 use anaconda_wave::{Error, Wave64, LANES, SGPRS};
@@ -23,8 +24,20 @@ pub(crate) const STATUS: usize = SCC + 1;
 pub(crate) const AT: usize = STATUS + 1;
 /// Instructions run.
 pub(crate) const STEPS: usize = AT + 1;
-/// The first VGPR's lane 0.
-pub(crate) const VGPRS: usize = STEPS + 1;
+/// The primitive mask the wave was launched with.
+pub(crate) const PRIM_MASK: usize = STEPS + 1;
+/// The first slot's lane 0.
+pub(crate) const SLOTS: usize = PRIM_MASK + 1;
+
+/// What a program names that holds a dword for each lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    /// A VGPR.
+    Vgpr(u8),
+    /// A channel of an attribute a pixel shader reads: its number and its
+    /// channel.
+    Attribute(u8, u8),
+}
 
 /// The status dword's values other than the number of a stop reason, which
 /// counts from 1.
@@ -86,36 +99,51 @@ impl std::error::Error for Stop {}
 
 /// Where a lowered program keeps a wave's registers.
 ///
-/// Only the VGPRs the program names have state, 64 dwords each, so a wave
-/// costs what its program uses rather than all 256 registers.
+/// Only the VGPRs and attributes the program names have state, 64 dwords
+/// each, so a wave costs what its program uses rather than all 256
+/// registers. They are laid out in the order the program first names them,
+/// so one keeps its place when a later one is added.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Layout {
-    /// The VGPRs with state, in state order.
-    pub(crate) vgprs: Vec<u8>,
+    /// What has state, in state order.
+    slots: Vec<Slot>,
 }
 
 impl Layout {
     /// Dwords of one wave's state.
     pub fn wave_dwords(&self) -> usize {
-        VGPRS + self.vgprs.len() * LANES
+        SLOTS + self.slots.len() * LANES
     }
 
-    /// The VGPRs the program names, in the order their state is laid out.
-    pub fn vgprs(&self) -> &[u8] {
-        &self.vgprs
+    /// What the program names, in the order its state is laid out.
+    pub fn slots(&self) -> &[Slot] {
+        &self.slots
+    }
+
+    /// The first dword of `slot`'s lanes; it gets state if it had none.
+    pub(crate) fn slot(&mut self, slot: Slot) -> usize {
+        let index = self
+            .slots
+            .iter()
+            .position(|s| *s == slot)
+            .unwrap_or_else(|| {
+                self.slots.push(slot);
+                self.slots.len() - 1
+            });
+        SLOTS + index * LANES
     }
 
     /// The first dword of VGPR `reg`'s lanes; it gets state if it had none.
     pub(crate) fn vgpr(&mut self, reg: u8) -> usize {
-        let slot = self
-            .vgprs
-            .iter()
-            .position(|r| *r == reg)
-            .unwrap_or_else(|| {
-                self.vgprs.push(reg);
-                self.vgprs.len() - 1
-            });
-        VGPRS + slot * LANES
+        self.slot(Slot::Vgpr(reg))
+    }
+
+    /// Each slot with the state dword of its lane `lane`.
+    fn lanes(&self) -> impl Iterator<Item = (Slot, usize, usize)> + '_ {
+        let slots = self.slots.iter().enumerate();
+        slots.flat_map(|(index, slot)| {
+            (0..LANES).map(move |lane| (*slot, lane, SLOTS + index * LANES + lane))
+        })
     }
 
     /// One wave's state from `wave`, marked as not run yet.
@@ -127,16 +155,19 @@ impl Layout {
         state[M0] = wave.m0;
         state[SCC] = u32::from(wave.scc);
         state[STATUS] = Status::NOT_RUN;
-        for (slot, reg) in self.vgprs.iter().enumerate() {
-            for lane in 0..LANES {
-                state[VGPRS + slot * LANES + lane] = wave.vgpr(*reg, lane);
-            }
+        state[PRIM_MASK] = wave.prim_mask;
+        for (slot, lane, at) in self.lanes() {
+            state[at] = match slot {
+                Slot::Vgpr(reg) => wave.vgpr(reg, lane),
+                Slot::Attribute(attr, chan) => wave.attribute(attr, chan, lane),
+            };
         }
         state
     }
 
     /// Sets `wave`'s scalar registers and the VGPRs the program names from
-    /// one wave's `state`. Other VGPRs keep their values: the program
+    /// one wave's `state`. Other VGPRs keep their values, and so does what
+    /// the wave was given (its primitive mask and attributes): the program
     /// cannot have changed them.
     ///
     /// Panics when `state` is not [`wave_dwords`](Layout::wave_dwords) long.
@@ -147,9 +178,9 @@ impl Layout {
         wave.exec = pair(state, EXEC);
         wave.m0 = state[M0];
         wave.scc = state[SCC] != 0;
-        for (slot, reg) in self.vgprs.iter().enumerate() {
-            for lane in 0..LANES {
-                wave.set_vgpr(*reg, lane, state[VGPRS + slot * LANES + lane]);
+        for (slot, lane, at) in self.lanes() {
+            if let Slot::Vgpr(reg) = slot {
+                wave.set_vgpr(reg, lane, state[at]);
             }
         }
     }
@@ -182,11 +213,20 @@ mod tests {
     #[test]
     fn a_wave_survives_store_and_load_with_only_named_vgprs_in_its_state() {
         let mut layout = Layout::default();
-        assert_eq!(layout.vgpr(7), VGPRS);
-        assert_eq!(layout.vgpr(2), VGPRS + LANES);
-        assert_eq!(layout.vgpr(7), VGPRS, "v7 keeps its place");
-        assert_eq!(layout.vgprs(), [7, 2]);
-        assert_eq!(layout.wave_dwords(), VGPRS + 2 * LANES);
+        assert_eq!(layout.vgpr(7), SLOTS);
+        assert_eq!(layout.slot(Slot::Attribute(3, 1)), SLOTS + LANES);
+        assert_eq!(layout.vgpr(2), SLOTS + 2 * LANES);
+        assert_eq!(layout.vgpr(7), SLOTS, "v7 keeps its place");
+        assert_eq!(
+            layout.slot(Slot::Attribute(3, 1)),
+            SLOTS + LANES,
+            "and so does attr3.y"
+        );
+        assert_eq!(
+            layout.slots(),
+            [Slot::Vgpr(7), Slot::Attribute(3, 1), Slot::Vgpr(2)]
+        );
+        assert_eq!(layout.wave_dwords(), SLOTS + 3 * LANES);
 
         let mut wave = Wave64::new();
         for (value, sgpr) in (1u32..).zip(wave.sgprs.iter_mut()) {
@@ -196,7 +236,10 @@ mod tests {
         wave.exec = 0xfedc_ba98_7654_3210;
         wave.m0 = 0x5555_aaaa;
         wave.scc = true;
+        wave.prim_mask = 0x0c03_8421;
         for lane in 0..LANES {
+            wave.set_attribute(3, 1, lane, 3100 + lane as u32);
+            wave.set_attribute(3, 2, lane, 3200 + lane as u32);
             wave.set_vgpr(7, lane, 700 + lane as u32);
             wave.set_vgpr(2, lane, 200 + lane as u32);
             wave.set_vgpr(3, lane, 300 + lane as u32);
@@ -204,8 +247,10 @@ mod tests {
         let state = layout.store(&wave);
         assert_eq!(state[STATUS], Status::NOT_RUN);
         assert_eq!(state[SCC], 1);
-        assert_eq!(state[VGPRS + 5], 705);
-        assert_eq!(state[VGPRS + LANES + 63], 263);
+        assert_eq!(state[PRIM_MASK], 0x0c03_8421);
+        assert_eq!(state[SLOTS + 5], 705);
+        assert_eq!(state[SLOTS + LANES + 9], 3109, "attr3.y, not attr3.z");
+        assert_eq!(state[SLOTS + 2 * LANES + 63], 263);
 
         let mut loaded = Wave64::new();
         loaded.set_vgpr(3, 9, 0x99);
