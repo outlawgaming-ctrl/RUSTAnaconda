@@ -121,3 +121,14 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   features off and only `std`, `decoder` and `instr_info` on. No iced code
   is copied into this repository. It pulls in `lazy_static` 1.5.1 (MIT OR
   Apache-2.0), used under MIT.
+
+## miniz_oxide
+
+- Project: https://github.com/Frommi/miniz_oxide (pure Rust deflate/zlib)
+- Licence: MIT OR Zlib OR Apache-2.0, used under MIT. The text is in
+  [`third_party/licenses/miniz_oxide-LICENSE-MIT`](third_party/licenses/miniz_oxide-LICENSE-MIT)
+  (from the crate archive).
+- Use: a crates.io dependency of `crates/api` (`anaconda-api`, design §5
+  step 8), version 0.8.9 pinned in `Cargo.lock` (already in the tree
+  through `png`), to inflate the title's zlib-compressed storage reads. No
+  miniz_oxide code is copied into this repository.

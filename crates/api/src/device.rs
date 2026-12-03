@@ -23,7 +23,8 @@
 //! heaps and command signatures, and slot 74 registers a physical-page
 //! range. Run 37's showed slot 27 is the PC's `CreateCommittedResource`;
 //! the console's texture computer (`XGCreateTextureComputer`) gives an
-//! object whose slot 8 copies into a subresource. Every other method of every object is counted, and
+//! object whose slot 8 copies into a subresource. Run 39's showed slot 108
+//! is `GetResourceAllocationInfo1` (buffer first). Every other method of every object is counted, and
 //! named once on stderr with its first call's arguments.
 //!
 //! The console's graphics objects keep their reference count in the object
@@ -111,6 +112,9 @@ const COPY_INTO_SUBRESOURCE: usize = 8;
 /// `GetResourceAllocationInfo(visible mask, count, descs)`, buffer first
 /// (run 34's call site).
 const GET_RESOURCE_ALLOCATION_INFO: usize = 25;
+/// `GetResourceAllocationInfo1(visible mask, count, descs, info)`, buffer
+/// first (run 39's call site).
+const GET_RESOURCE_ALLOCATION_INFO1: usize = 108;
 /// From run 35's call sites, in the PC's shapes: `CreateRootSignature(node
 /// mask, bytes, size, riid, out)`, `CreateQueryHeap(desc, riid, out)` and
 /// `CreateCommandSignature(desc, root signature, riid, out)`.
@@ -327,16 +331,35 @@ fn sized(desc: &[u8; RESOURCE_DESC_BYTES]) -> (u64, u64) {
 /// alignment.
 extern "win64" fn get_resource_allocation_info(
     ret: *mut [u64; 2],
+    this: *const Object,
+    visible: u32,
+    count: u32,
+    descs: *const [u8; RESOURCE_DESC_BYTES],
+) -> *mut [u64; 2] {
+    get_resource_allocation_info1(ret, this, visible, count, descs, std::ptr::null_mut())
+}
+
+/// `GetResourceAllocationInfo1(visibleMask, count, descs, info)`, buffer
+/// first (run 39): as `GetResourceAllocationInfo`, and each description's
+/// `{offset, alignment, size}` written to `info` when it is not null.
+extern "win64" fn get_resource_allocation_info1(
+    ret: *mut [u64; 2],
     _this: *const Object,
     _visible: u32,
     count: u32,
     descs: *const [u8; RESOURCE_DESC_BYTES],
+    info: *mut [u64; 3],
 ) -> *mut [u64; 2] {
     let (mut size, mut alignment) = (0u64, 0u64);
     for i in 0..count as usize {
         // SAFETY: the title's `count` descriptions.
         let (s, a) = sized(unsafe { &*descs.add(i) });
-        (size, alignment) = (size.next_multiple_of(a) + s, alignment.max(a));
+        let offset = size.next_multiple_of(a);
+        if !info.is_null() {
+            // SAFETY: the title's array of `count` entries, when not null.
+            unsafe { *info.add(i) = [offset, a, s] };
+        }
+        (size, alignment) = (offset + s, alignment.max(a));
     }
     // SAFETY: the title's return buffer.
     unsafe { *ret = [size, alignment] };
@@ -842,6 +865,7 @@ const fn device_vtable() -> Vtable {
     v.0[CREATE_COMMITTED_RESOURCE] = create_committed_resource as *const ();
     v.0[CREATE_COMMITTED_RESOURCE_PC] = create_committed_resource_pc as *const ();
     v.0[GET_RESOURCE_ALLOCATION_INFO] = get_resource_allocation_info as *const ();
+    v.0[GET_RESOURCE_ALLOCATION_INFO1] = get_resource_allocation_info1 as *const ();
     v.0[CREATE_ROOT_SIGNATURE] = create_root_signature as *const ();
     v.0[CREATE_QUERY_HEAP] = create_query_heap as *const ();
     v.0[CREATE_COMMAND_SIGNATURE] = create_command_signature as *const ();
@@ -1255,6 +1279,25 @@ mod tests {
         let two = [desc, desc];
         info(&mut got, &DEVICE, 1, 2, two.as_ptr());
         assert_eq!(got, [0x8_0000, 0x1_0000]);
+        // SAFETY: slot 108's signature.
+        let info1: extern "win64" fn(
+            *mut [u64; 2],
+            *const Object,
+            u32,
+            u32,
+            *const [u8; RESOURCE_DESC_BYTES],
+            *mut [u64; 3],
+        ) -> *mut [u64; 2] =
+            unsafe { std::mem::transmute(slot(device, GET_RESOURCE_ALLOCATION_INFO1)) };
+        let mut each = [[0u64; 3]; 2];
+        info1(&mut got, &DEVICE, 1, 2, two.as_ptr(), each.as_mut_ptr());
+        assert_eq!(got, [0x8_0000, 0x1_0000]);
+        assert_eq!(
+            each,
+            [[0, 0x1_0000, 0x4_0000], [0x4_0000, 0x1_0000, 0x4_0000]]
+        );
+        info1(&mut got, &DEVICE, 1, 1, &desc, std::ptr::null_mut());
+        assert_eq!(got, [0x4_0000, 0x1_0000]);
 
         let null = std::ptr::null();
         let mut r = null;

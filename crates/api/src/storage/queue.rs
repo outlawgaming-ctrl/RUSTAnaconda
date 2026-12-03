@@ -2,38 +2,151 @@
 //! call sites, in the PC's shapes: `CreateQueue(desc, riid, out)` (factory
 //! slot 10) and `CreateStatusArray(capacity, name, riid, out)` (slot 5).
 //!
-//! The queue takes every request, counts it and names the first few with
-//! their bytes on stderr, as the console's request layout is not known yet
-//! (its options and fields differ from the PC's). Nothing is read: a status
-//! array answers each entry complete with `E_NOTIMPL`, so the title sees
-//! the request failed rather than data that never came.
-// shortcut: requests are only named, never read; serve them from the game
-// folder once a run's named requests show the console's layout (step 8).
+//! The queue serves each request when it is enqueued: it reads the source
+//! (a range of a storage file, or title memory), inflates it when the
+//! request says it is zlib-compressed, and writes the destination. The
+//! console's request is 0x48 bytes (run 39), not the PC's layout:
+//!
+//! | offset | field |
+//! |---|---|
+//! | 0x00 | options: bit 0 zlib, bit 22 memory source |
+//! | 0x08 | destination address |
+//! | 0x18 | destination size (u32) |
+//! | 0x20 | source: a storage file, or a memory address |
+//! | 0x28 | file offset |
+//! | 0x30 | source size (u32) |
+//!
+//! A failed request is remembered by the queue; `EnqueueStatus(status,
+//! index)` hands the first failure since the last status to that entry,
+//! which `GetHResult` answers.
+// shortcut: requests are served on the title's thread as they are
+// enqueued, not on a worker at Submit; move them to a worker when a run
+// shows the title waiting on them.
 
 use super::{unserved, Object, Vtable, E_NOINTERFACE, E_NOTIMPL, E_POINTER, IID_IUNKNOWN, S_OK};
 use anaconda_measure::Hatch;
 use anaconda_native::with_run;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// The queue's `EnqueueRequest(request)`, `Close()`, and a status array's
-/// `IsComplete(index)` and `GetHResult(index)`, as on the PC.
+/// The queue's `EnqueueRequest(request)`, `EnqueueStatus(status, index)`,
+/// `Submit()` and `Close()`; a status array's `IsComplete(index)` and
+/// `GetHResult(index)`, as on the PC.
 const ENQUEUE_REQUEST: usize = 3;
+const ENQUEUE_STATUS: usize = 4;
+const SUBMIT: usize = 6;
 const CLOSE: usize = 8;
 const IS_COMPLETE: usize = 3;
 const GET_HRESULT: usize = 4;
 
-/// The bytes of a request named on stderr: more than the PC's request.
-const REQUEST_BYTES: usize = 0x60;
-/// How many requests are named with their bytes.
-const NAMED_REQUESTS: usize = 3;
+/// The console's request, in bytes.
+const REQUEST_BYTES: usize = 0x48;
+/// Options: the source is zlib-compressed; the source is title memory.
+const ZLIB: u64 = 1;
+const MEMORY_SOURCE: u64 = 0x40_0000;
+/// The option bits run 39 showed.
+const KNOWN_OPTIONS: u64 = ZLIB | MEMORY_SOURCE;
+
+/// `E_INVALIDARG` and `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`.
+const E_INVALIDARG: u32 = 0x8007_0057;
+const E_INVALID_DATA: u32 = 0x8007_000d;
 
 static QUEUE_NAMED: AtomicU64 = AtomicU64::new(0);
 static STATUS_NAMED: AtomicU64 = AtomicU64::new(0);
-static REQUESTS: AtomicUsize = AtomicUsize::new(0);
 
-/// `QueryInterface`: only `IUnknown` and the interface the object was made
-/// for are answered, the object itself.
+/// A queue: the object, then the first failure since the last status.
+#[repr(C)]
+struct Queue {
+    object: Object,
+    failure: AtomicU32,
+}
+
+/// A status array: the object, then each entry's result.
+#[repr(C)]
+struct Status {
+    object: Object,
+    results: Box<[AtomicU32]>,
+}
+
+/// One console request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Request {
+    options: u64,
+    destination: u64,
+    destination_size: u32,
+    source: u64,
+    offset: u64,
+    source_size: u32,
+}
+
+impl Request {
+    fn parse(b: &[u8; REQUEST_BYTES]) -> Request {
+        let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        Request {
+            options: u64_at(0),
+            destination: u64_at(8),
+            destination_size: u32_at(0x18),
+            source: u64_at(0x20),
+            offset: u64_at(0x28),
+            source_size: u32_at(0x30),
+        }
+    }
+}
+
+/// Serves `request` into `destination`, reading a file source with
+/// `read_file(file, offset, buffer)`.
+fn serve(
+    request: &Request,
+    destination: &mut [u8],
+    read_file: impl FnOnce(u64, u64, &mut [u8]) -> Result<(), u32>,
+) -> Result<(), u32> {
+    if request.options & !KNOWN_OPTIONS != 0 || request.source == 0 {
+        return Err(E_INVALIDARG);
+    }
+    let mut owned;
+    let source: &[u8] = if request.options & MEMORY_SOURCE != 0 {
+        // SAFETY: title memory the request names, `source_size` bytes.
+        unsafe {
+            std::slice::from_raw_parts(request.source as *const u8, request.source_size as usize)
+        }
+    } else {
+        owned = vec![0; request.source_size as usize];
+        read_file(request.source, request.offset, &mut owned)?;
+        &owned
+    };
+    if request.options & ZLIB == 0 {
+        let n = source.len().min(destination.len());
+        destination[..n].copy_from_slice(&source[..n]);
+        return Ok(());
+    }
+    use miniz_oxide::inflate::core::inflate_flags::{
+        TINFL_FLAG_PARSE_ZLIB_HEADER, TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+    };
+    use miniz_oxide::inflate::core::{decompress, DecompressorOxide};
+    use miniz_oxide::inflate::TINFLStatus;
+    let flags = TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+    let (status, _, _) = decompress(&mut DecompressorOxide::new(), source, destination, 0, flags);
+    match status {
+        TINFLStatus::Done => Ok(()),
+        _ => Err(E_INVALID_DATA),
+    }
+}
+
+/// A storage file's bytes at `offset`, when `file` is one of ours.
+fn read_file(file: u64, offset: u64, buffer: &mut [u8]) -> Result<(), u32> {
+    #[cfg(windows)]
+    {
+        super::file::read_at(file, offset, buffer)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (file, offset, buffer);
+        Err(E_NOTIMPL)
+    }
+}
+
+/// `QueryInterface`: `IUnknown` is answered with the object itself.
 // shortcut: the made-for interface is not kept, so only IUnknown answers;
 // keep it when a title asks for one.
 extern "win64" fn query_interface(
@@ -55,27 +168,68 @@ extern "win64" fn query_interface(
     }
 }
 
-extern "win64" fn enqueue_request(_this: *const Object, request: *const [u8; REQUEST_BYTES]) {
-    with_run(|r| r.hatches.add(Hatch::StorageNotServed));
-    let n = REQUESTS.fetch_add(1, Ordering::Relaxed);
-    if n < NAMED_REQUESTS {
-        // SAFETY: the title's request, when not null.
-        let bytes = unsafe { request.as_ref() }.copied();
-        eprintln!("[api] storage request {n} taken, not read: {bytes:02x?}");
+extern "win64" fn enqueue_request(this: *const Queue, request: *const [u8; REQUEST_BYTES]) {
+    // SAFETY: the title's request, when not null.
+    let result = match unsafe { request.as_ref() } {
+        None => Err(E_POINTER),
+        Some(bytes) => {
+            let request = Request::parse(bytes);
+            // SAFETY: the title's destination, `destination_size` bytes.
+            let destination = unsafe {
+                std::slice::from_raw_parts_mut(
+                    request.destination as *mut u8,
+                    request.destination_size as usize,
+                )
+            };
+            if request.destination == 0 {
+                Err(E_INVALIDARG)
+            } else {
+                serve(&request, destination, read_file).inspect_err(|e| {
+                    eprintln!("[api] storage request failed with {e:#x}: {request:x?}")
+                })
+            }
+        }
+    };
+    if let Err(e) = result {
+        with_run(|r| r.hatches.add(Hatch::StorageNotServed));
+        // SAFETY: a queue made here.
+        let _ = unsafe { &(*this).failure }.compare_exchange(
+            S_OK,
+            e,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
     }
 }
+
+/// `EnqueueStatus(status, index)`: requests are done when enqueued, so
+/// the entry takes the first failure since the last status now.
+extern "win64" fn enqueue_status(this: *const Queue, status: *const Status, index: u32) {
+    // SAFETY: a queue made here.
+    let failure = unsafe { &(*this).failure }.swap(S_OK, Ordering::AcqRel);
+    // SAFETY: a status array made here, when not null.
+    if let Some(entry) = unsafe { status.as_ref() }.and_then(|s| s.results.get(index as usize)) {
+        entry.store(failure, Ordering::Release);
+    }
+}
+
+/// `Submit()`: every request is already served.
+extern "win64" fn submit(_this: *const Queue) {}
 
 extern "win64" fn close(_this: *const Object) -> u32 {
     S_OK
 }
 
-extern "win64" fn is_complete(_this: *const Object, _index: u32) -> u32 {
+extern "win64" fn is_complete(_this: *const Status, _index: u32) -> u32 {
     1
 }
 
-extern "win64" fn get_hresult(_this: *const Object, _index: u32) -> u32 {
-    with_run(|r| r.hatches.add(Hatch::StorageNotServed));
-    E_NOTIMPL
+extern "win64" fn get_hresult(this: *const Status, index: u32) -> u32 {
+    // SAFETY: a status array made here.
+    let results = unsafe { &(*this).results };
+    results
+        .get(index as usize)
+        .map_or(E_INVALIDARG, |r| r.load(Ordering::Acquire))
 }
 
 extern "win64" fn queue_method<const N: usize>(
@@ -110,6 +264,8 @@ macro_rules! vtable {
 static QUEUE: Vtable = {
     let mut v = vtable!(queue_method; 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
     v.0[ENQUEUE_REQUEST] = enqueue_request as *const ();
+    v.0[ENQUEUE_STATUS] = enqueue_status as *const ();
+    v.0[SUBMIT] = submit as *const ();
     v.0[CLOSE] = close as *const ();
     v
 };
@@ -121,17 +277,16 @@ static STATUS: Vtable = {
     v
 };
 
-/// A new object with `vtable`, given through `out`, named on stderr.
+/// Gives `object` through `out`, named on stderr.
 // shortcut: objects live as long as the process.
-fn made(vtable: &'static Vtable, what: &str, detail: String, out: *mut *const c_void) -> u32 {
+fn give<T: 'static>(object: T, what: &str, detail: String, out: *mut *const c_void) -> u32 {
     if out.is_null() {
         return E_POINTER;
     }
-    with_run(|r| r.hatches.add(Hatch::StorageNotServed));
     eprintln!("[api] storage {what} made: {detail}");
-    let object: &'static Object = Box::leak(Box::new(Object { vtable }));
+    let object: &'static T = Box::leak(Box::new(object));
     // SAFETY: the title's out-pointer, not null.
-    unsafe { *out = (object as *const Object).cast() };
+    unsafe { *out = (object as *const T).cast() };
     S_OK
 }
 
@@ -145,7 +300,11 @@ pub(super) extern "win64" fn create_queue(
 ) -> u32 {
     // SAFETY: the title's description, when not null.
     let desc = unsafe { desc.as_ref() }.copied();
-    made(&QUEUE, "queue", format!("description {desc:02x?}"), out)
+    let queue = Queue {
+        object: Object { vtable: &QUEUE },
+        failure: AtomicU32::new(S_OK),
+    };
+    give(queue, "queue", format!("description {desc:02x?}"), out)
 }
 
 /// The factory's `CreateStatusArray(capacity, name, riid, out)`.
@@ -156,7 +315,11 @@ pub(super) extern "win64" fn create_status_array(
     _iid: *const [u8; 16],
     out: *mut *const c_void,
 ) -> u32 {
-    made(&STATUS, "status array", format!("capacity {capacity}"), out)
+    let status = Status {
+        object: Object { vtable: &STATUS },
+        results: (0..capacity).map(|_| AtomicU32::new(S_OK)).collect(),
+    };
+    give(status, "status array", format!("capacity {capacity}"), out)
 }
 
 #[cfg(test)]
@@ -168,8 +331,77 @@ mod tests {
         unsafe { (*object.cast::<Object>()).vtable.0[n] }
     }
 
+    fn request_bytes(r: &Request) -> [u8; REQUEST_BYTES] {
+        let mut b = [0u8; REQUEST_BYTES];
+        b[0..8].copy_from_slice(&r.options.to_le_bytes());
+        b[8..16].copy_from_slice(&r.destination.to_le_bytes());
+        b[0x18..0x1c].copy_from_slice(&r.destination_size.to_le_bytes());
+        b[0x20..0x28].copy_from_slice(&r.source.to_le_bytes());
+        b[0x28..0x30].copy_from_slice(&r.offset.to_le_bytes());
+        b[0x30..0x34].copy_from_slice(&r.source_size.to_le_bytes());
+        b
+    }
+
     #[test]
-    fn a_queue_takes_requests_and_a_status_array_answers_them_failed() {
+    fn a_request_parses_at_run_39_s_offsets() {
+        let r = Request {
+            options: 1,
+            destination: 0xc49e_d800,
+            destination_size: 0x1_0000,
+            source: 0xd50_1570,
+            offset: 0x1057_d7c0,
+            source_size: 0x4594,
+        };
+        assert_eq!(Request::parse(&request_bytes(&r)), r);
+    }
+
+    #[test]
+    fn zlib_and_plain_sources_are_served_from_files_and_memory() {
+        let data: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
+        let mut out = vec![0u8; data.len()];
+        // A zlib file range: the reader is asked for the source's bytes.
+        let request = Request {
+            options: ZLIB,
+            destination: 1,
+            destination_size: data.len() as u32,
+            source: 7,
+            offset: 40,
+            source_size: packed.len() as u32,
+        };
+        serve(&request, &mut out, |file, offset, buffer| {
+            assert_eq!((file, offset, buffer.len()), (7, 40, packed.len()));
+            buffer.copy_from_slice(&packed);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(out, data);
+        // A plain memory source.
+        let mut plain = vec![0u8; 16];
+        let from_memory = Request {
+            options: MEMORY_SOURCE,
+            source: data.as_ptr() as u64,
+            source_size: 16,
+            ..request
+        };
+        serve(&from_memory, &mut plain, |_, _, _| unreachable!()).unwrap();
+        assert_eq!(plain, data[..16]);
+        // Bad data, a read failure and unknown options fail.
+        let bad = Request {
+            options: ZLIB | MEMORY_SOURCE,
+            ..from_memory
+        };
+        assert_eq!(serve(&bad, &mut out, |_, _, _| Ok(())), Err(E_INVALID_DATA));
+        assert_eq!(serve(&request, &mut out, |_, _, _| Err(5)), Err(5));
+        let odd = Request {
+            options: 2,
+            ..request
+        };
+        assert_eq!(serve(&odd, &mut out, |_, _, _| Ok(())), Err(E_INVALIDARG));
+    }
+
+    #[test]
+    fn a_failed_request_reaches_the_next_status_entry_only() {
         let null: *const Object = std::ptr::null();
         let mut queue: *const c_void = std::ptr::null();
         assert_eq!(create_queue(null, &[0; 32], &[0; 16], &mut queue), S_OK);
@@ -177,30 +409,56 @@ mod tests {
             create_queue(null, &[0; 32], &[0; 16], std::ptr::null_mut()),
             E_POINTER
         );
-        // SAFETY: the served slots' signatures.
-        let enqueue: extern "win64" fn(*const Object, *const [u8; REQUEST_BYTES]) =
-            unsafe { std::mem::transmute(slot(queue, ENQUEUE_REQUEST)) };
-        enqueue(queue.cast(), &[1; REQUEST_BYTES]);
-        enqueue(queue.cast(), std::ptr::null());
-        let close: extern "win64" fn(*const Object) -> u32 =
-            unsafe { std::mem::transmute(slot(queue, CLOSE)) };
-        assert_eq!(close(queue.cast()), S_OK);
-        let other: extern "win64" fn(*const Object, usize, usize, usize) -> u32 =
-            unsafe { std::mem::transmute(slot(queue, 6)) };
-        assert_eq!(other(queue.cast(), 0, 0, 0), E_NOTIMPL);
-
         let mut status: *const c_void = std::ptr::null();
         assert_eq!(
-            create_status_array(null, 1, std::ptr::null(), &[0; 16], &mut status),
+            create_status_array(null, 2, std::ptr::null(), &[0; 16], &mut status),
             S_OK
         );
-        let index: extern "win64" fn(*const Object, u32) -> u32 =
-            unsafe { std::mem::transmute(slot(status, IS_COMPLETE)) };
-        assert_eq!(index(status.cast(), 0), 1);
-        let index: extern "win64" fn(*const Object, u32) -> u32 =
+        // SAFETY: the served slots' signatures.
+        let enqueue: extern "win64" fn(*const c_void, *const [u8; REQUEST_BYTES]) =
+            unsafe { std::mem::transmute(slot(queue, ENQUEUE_REQUEST)) };
+        let mark: extern "win64" fn(*const c_void, *const c_void, u32) =
+            unsafe { std::mem::transmute(slot(queue, ENQUEUE_STATUS)) };
+        let submit: extern "win64" fn(*const c_void) =
+            unsafe { std::mem::transmute(slot(queue, SUBMIT)) };
+        let result: extern "win64" fn(*const c_void, u32) -> u32 =
             unsafe { std::mem::transmute(slot(status, GET_HRESULT)) };
-        assert_eq!(index(status.cast(), 0), E_NOTIMPL);
+        let done: extern "win64" fn(*const c_void, u32) -> u32 =
+            unsafe { std::mem::transmute(slot(status, IS_COMPLETE)) };
 
+        // A memory copy succeeds.
+        let source = [9u8; 8];
+        let mut destination = [0u8; 8];
+        let good = Request {
+            options: MEMORY_SOURCE,
+            destination: destination.as_mut_ptr() as u64,
+            destination_size: 8,
+            source: source.as_ptr() as u64,
+            offset: 0,
+            source_size: 8,
+        };
+        enqueue(queue, &request_bytes(&good));
+        mark(queue, status, 0);
+        submit(queue);
+        assert_eq!(destination, source);
+        assert_eq!((done(status, 0), result(status, 0)), (1, S_OK));
+
+        // Unknown options fail; the next status entry sees it.
+        enqueue(queue, &request_bytes(&Request { options: 2, ..good }));
+        enqueue(queue, std::ptr::null());
+        mark(queue, status, 1);
+        assert_eq!(result(status, 1), E_INVALIDARG);
+        assert_eq!(result(status, 2), E_INVALIDARG, "past the capacity");
+        // And it is not carried to a later one.
+        mark(queue, status, 0);
+        assert_eq!(result(status, 0), S_OK);
+
+        let close: extern "win64" fn(*const c_void) -> u32 =
+            unsafe { std::mem::transmute(slot(queue, CLOSE)) };
+        assert_eq!(close(queue), S_OK);
+        let other: extern "win64" fn(*const c_void, usize, usize, usize) -> u32 =
+            unsafe { std::mem::transmute(slot(queue, 7)) };
+        assert_eq!(other(queue, 0, 0, 0), E_NOTIMPL);
         let mut again: *const c_void = std::ptr::null();
         assert_eq!(
             query_interface(status.cast(), &IID_IUNKNOWN, &mut again),
