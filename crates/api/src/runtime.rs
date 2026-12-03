@@ -201,6 +201,8 @@ extern "win64" fn query_api_impl(
         Some(p) if p == CONNECTIVITY => Some(connectivity_interface()),
         Some(p) if p == crate::user::USER => Some(crate::user::interface()),
         Some(p) if p == crate::user::GAMERTAG => Some(crate::user::gamertag_interface()),
+        Some(p) if p == crate::save::SAVE => Some(crate::save::interface()),
+        Some(p) if p == crate::save::TITLE_ID => Some(crate::save::title_id_interface()),
         _ => None,
     };
     if let Some(object) = served {

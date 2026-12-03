@@ -57,6 +57,8 @@ mod root_signature;
 // Used by the Windows-only module functions; tested on every platform.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod runtime;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod save;
 mod shaders;
 mod sound;
 mod startup;
@@ -65,6 +67,8 @@ mod storage;
 mod threads;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod user;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod xasync;
 mod xmem;
 
 /// The kernel functions forwarded to the host's `kernel32.dll`, from
