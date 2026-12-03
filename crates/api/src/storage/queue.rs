@@ -126,9 +126,23 @@ fn serve(
     use miniz_oxide::inflate::core::{decompress, DecompressorOxide};
     use miniz_oxide::inflate::TINFLStatus;
     let flags = TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
-    let (status, _, _) = decompress(&mut DecompressorOxide::new(), source, destination, 0, flags);
+    // Inflate reads its own output back (back-references, the checksum),
+    // and a destination may be write-combined title memory, slow to read
+    // (run 40: 3 ms a block against 0.1 ms): inflate into host memory, then
+    // copy once.
+    let mut inflated = vec![0u8; destination.len()];
+    let (status, _, written) = decompress(
+        &mut DecompressorOxide::new(),
+        source,
+        &mut inflated,
+        0,
+        flags,
+    );
     match status {
-        TINFLStatus::Done => Ok(()),
+        TINFLStatus::Done => {
+            destination[..written].copy_from_slice(&inflated[..written]);
+            Ok(())
+        }
         _ => Err(E_INVALID_DATA),
     }
 }

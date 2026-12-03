@@ -56,7 +56,7 @@ const QUEUE_DESC_BYTES: usize = 16;
 const LIST_DESC_BYTES: usize = 16;
 
 /// The kinds of object, by index: their names on stderr.
-const KINDS: [&str; 11] = [
+const KINDS: [&str; 12] = [
     "device",
     "command queue",
     "command allocator",
@@ -68,6 +68,7 @@ const KINDS: [&str; 11] = [
     "command signature",
     "query heap",
     "texture computer",
+    "device method 80 object",
 ];
 const DEVICE_KIND: usize = 0;
 const QUEUE_KIND: usize = 1;
@@ -80,6 +81,7 @@ const ROOT_SIGNATURE_KIND: usize = 7;
 const COMMAND_SIGNATURE_KIND: usize = 8;
 const QUERY_HEAP_KIND: usize = 9;
 const TEXTURE_COMPUTER_KIND: usize = 10;
+const DEVICE_80_KIND: usize = 11;
 
 /// `AddRef` and `Release` on every object.
 const ADD_REF: usize = 1;
@@ -125,10 +127,29 @@ const CREATE_COMMAND_SIGNATURE: usize = 41;
 /// from run 35's call site: `(address, page count, out)`. The title breaks
 /// when it fails.
 const REGISTER_PAGE_RANGE: usize = 74;
-/// A resource's `Map`, `Unmap` and `GetGPUVirtualAddress`, as on the PC.
+/// A resource's `Map`, `Unmap`, `GetDesc` and `GetGPUVirtualAddress`, as
+/// on the PC.
 const MAP: usize = 8;
 const UNMAP: usize = 9;
+const GET_RESOURCE_DESC: usize = 10;
 const GET_GPU_VIRTUAL_ADDRESS: usize = 11;
+/// A fence's `GetCompletedValue` and `Signal(value)`, as on the PC, and the
+/// console's address of its completed value (run 40: the title's fence wait
+/// reads the value through it and compares its low 56 bits).
+const GET_COMPLETED_VALUE: usize = 8;
+const FENCE_SIGNAL: usize = 10;
+const COMPLETED_VALUE_ADDRESS: usize = 12;
+/// A queue's `Signal(fence, value)`, `Wait(fence, value)` and
+/// `GetTimestampFrequency(out)`: the PC's slots 14 to 16, two on (run 40).
+const QUEUE_SIGNAL: usize = 16;
+const QUEUE_WAIT: usize = 17;
+const GET_TIMESTAMP_FREQUENCY: usize = 18;
+/// A console device method that gives an object (run 40's call site:
+/// `(0, 0, 0, 2, out)`); the title breaks when it fails.
+const DEVICE_80: usize = 80;
+/// A console command list method the title breaks on when it fails (run
+/// 40), called where the PC resets a list.
+const LIST_RESET_X: usize = 139;
 /// Bytes of a `D3D12_RESOURCE_DESC`.
 const RESOURCE_DESC_BYTES: usize = crate::footprint::DESC_BYTES;
 /// `CreateDescriptorHeap(desc, riid, out)`, as on the PC (run 32).
@@ -281,6 +302,7 @@ fn made(kind: usize, iid: *const [u8; 16], detail: String, out: *mut *const c_vo
 struct Resource {
     object: Object,
     address: u64,
+    desc: [u8; RESOURCE_DESC_BYTES],
 }
 
 /// The console's `CreateResourceAtAddress(address, desc, state, clear,
@@ -310,6 +332,7 @@ extern "win64" fn create_resource_at_address(
     let resource: &'static Resource = Box::leak(Box::new(Resource {
         object: Object::new(&VTABLES[RESOURCE_KIND]),
         address,
+        desc: bytes(desc).unwrap_or([0; RESOURCE_DESC_BYTES]),
     }));
     // SAFETY: the title's out-pointer, not null.
     unsafe { *out = (resource as *const Resource).cast() };
@@ -437,6 +460,7 @@ fn committed(
     let resource: &'static Resource = Box::leak(Box::new(Resource {
         object: Object::new(&VTABLES[RESOURCE_KIND]),
         address,
+        desc: bytes(desc).unwrap_or([0; RESOURCE_DESC_BYTES]),
     }));
     // SAFETY: the title's out-pointer, not null.
     unsafe { *out = (resource as *const Resource).cast() };
@@ -459,6 +483,18 @@ extern "win64" fn map(
 
 /// A resource's `Unmap(subresource, range)`: nothing to write back.
 extern "win64" fn unmap(_this: *const Resource, _sub: u32, _range: *const c_void) {}
+
+/// A resource's `GetDesc()`, buffer after `this`: its description.
+extern "win64" fn get_resource_desc(
+    this: *const Resource,
+    out: *mut [u8; RESOURCE_DESC_BYTES],
+) -> *mut [u8; RESOURCE_DESC_BYTES] {
+    // SAFETY: a resource made here; the title's buffer, when not null.
+    if let Some(out) = unsafe { out.as_mut() } {
+        *out = unsafe { (*this).desc };
+    }
+    out
+}
 
 /// A resource's `GetGPUVirtualAddress()`: its address.
 extern "win64" fn get_gpu_virtual_address(this: *const Resource) -> u64 {
@@ -591,6 +627,13 @@ extern "win64" fn create_command_allocator(
     made(ALLOCATOR_KIND, iid, format!("type {list_type}"), out)
 }
 
+/// A fence: the object, then its completed value.
+#[repr(C)]
+struct Fence {
+    object: Object,
+    value: AtomicU64,
+}
+
 /// `CreateFence(initial, flags, riid, out)`.
 extern "win64" fn create_fence(
     _this: *const Object,
@@ -599,10 +642,97 @@ extern "win64" fn create_fence(
     iid: *const [u8; 16],
     out: *mut *const c_void,
 ) -> u32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    eprintln!(
+        "[graphics] fence made for interface {:02x?}, initial {initial:#x}, flags {flags:#x}",
+        bytes(iid)
+    );
+    let fence: &'static Fence = Box::leak(Box::new(Fence {
+        object: Object::new(&VTABLES[FENCE_KIND]),
+        value: AtomicU64::new(initial),
+    }));
+    // SAFETY: the title's out-pointer, not null.
+    unsafe { *out = (fence as *const Fence).cast() };
+    S_OK
+}
+
+/// A fence's `GetCompletedValue()`.
+extern "win64" fn get_completed_value(this: *const Fence) -> u64 {
+    // SAFETY: a fence made here.
+    unsafe { &(*this).value }.load(Ordering::Acquire)
+}
+
+/// A fence's `Signal(value)` from the CPU.
+extern "win64" fn fence_signal(this: *const Fence, value: u64) -> u32 {
+    // SAFETY: a fence made here.
+    unsafe { &(*this).value }.store(value, Ordering::Release);
+    S_OK
+}
+
+/// The console's address of a fence's completed value, which the title
+/// reads itself.
+extern "win64" fn completed_value_address(this: *const Fence) -> *const AtomicU64 {
+    // SAFETY: a fence made here.
+    unsafe { &(*this).value }
+}
+
+/// A queue's `Signal(fence, value)`: the fence completes at once.
+// shortcut: queues run nothing yet, so the work before a signal is done when
+// the signal is queued; complete the fence when the host queue reaches it
+// once the translator submits work (step 3).
+extern "win64" fn queue_signal(_this: *const Object, fence: *const Fence, value: u64) -> u32 {
+    if !is_fence(fence) {
+        return E_INVALIDARG;
+    }
+    fence_signal(fence, value)
+}
+
+/// A queue's `Wait(fence, value)`: nothing queued after it can start early,
+/// as nothing runs.
+// shortcut: as `queue_signal`, make the host queue wait (step 3).
+extern "win64" fn queue_wait(_this: *const Object, fence: *const Fence, _value: u64) -> u32 {
+    if !is_fence(fence) {
+        return E_INVALIDARG;
+    }
+    S_OK
+}
+
+/// Whether `p` is a fence made here.
+fn is_fence(p: *const Fence) -> bool {
+    // SAFETY: a non-null pointer the title passed as a fence.
+    !p.is_null() && std::ptr::eq(unsafe { (*p).object.vtable }, &VTABLES[FENCE_KIND])
+}
+
+/// A queue's `GetTimestampFrequency(out)`, in ticks a second.
+// shortcut: no timestamp is written yet, so any nonzero rate does; give the
+// host queue's rate when the translator runs queues (step 3).
+extern "win64" fn get_timestamp_frequency(_this: *const Object, out: *mut u64) -> u32 {
+    // SAFETY: the title's out-pointer, when not null.
+    match unsafe { out.as_mut() } {
+        Some(out) => {
+            *out = 10_000_000;
+            S_OK
+        }
+        None => E_POINTER,
+    }
+}
+
+/// The console's device method 80 `(0, 0, 0, 2, out)`: an object that
+/// names its methods.
+extern "win64" fn device_80(
+    _this: *const Object,
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+    out: *mut *const c_void,
+) -> u32 {
     made(
-        FENCE_KIND,
-        iid,
-        format!("initial {initial:#x}, flags {flags:#x}"),
+        DEVICE_80_KIND,
+        std::ptr::null(),
+        format!("arguments {a:#x} {b:#x} {c:#x} {d:#x}"),
         out,
     )
 }
@@ -873,6 +1003,23 @@ const fn device_vtable() -> Vtable {
     v.0[CREATE_DESCRIPTOR_HEAP] = create_descriptor_heap as *const ();
     v.0[GET_DESCRIPTOR_HANDLE_INCREMENT_SIZE] = get_descriptor_handle_increment_size as *const ();
     v.0[SCHEDULE_FRAME_EVENT] = schedule_frame_event as *const ();
+    v.0[DEVICE_80] = device_80 as *const ();
+    v
+}
+
+const fn queue_vtable() -> Vtable {
+    let mut v = kind_vtable::<QUEUE_KIND>();
+    v.0[QUEUE_SIGNAL] = queue_signal as *const ();
+    v.0[QUEUE_WAIT] = queue_wait as *const ();
+    v.0[GET_TIMESTAMP_FREQUENCY] = get_timestamp_frequency as *const ();
+    v
+}
+
+const fn fence_vtable() -> Vtable {
+    let mut v = kind_vtable::<FENCE_KIND>();
+    v.0[GET_COMPLETED_VALUE] = get_completed_value as *const ();
+    v.0[FENCE_SIGNAL] = fence_signal as *const ();
+    v.0[COMPLETED_VALUE_ADDRESS] = completed_value_address as *const ();
     v
 }
 
@@ -888,6 +1035,7 @@ const fn resource_vtable() -> Vtable {
     let mut v = kind_vtable::<RESOURCE_KIND>();
     v.0[MAP] = map as *const ();
     v.0[UNMAP] = unmap as *const ();
+    v.0[GET_RESOURCE_DESC] = get_resource_desc as *const ();
     v.0[GET_GPU_VIRTUAL_ADDRESS] = get_gpu_virtual_address as *const ();
     v
 }
@@ -901,15 +1049,17 @@ const fn texture_computer_vtable() -> Vtable {
 const fn list_vtable() -> Vtable {
     let mut v = kind_vtable::<LIST_KIND>();
     v.0[CLOSE] = close as *const ();
+    // A list records nothing, so a reset has nothing to drop either.
+    v.0[LIST_RESET_X] = close as *const ();
     v
 }
 
 /// Each kind's vtable, by kind.
 static VTABLES: [Vtable; KINDS.len()] = [
     device_vtable(),
-    kind_vtable::<QUEUE_KIND>(),
+    queue_vtable(),
     kind_vtable::<ALLOCATOR_KIND>(),
-    kind_vtable::<FENCE_KIND>(),
+    fence_vtable(),
     list_vtable(),
     resource_vtable(),
     heap_vtable(),
@@ -917,6 +1067,7 @@ static VTABLES: [Vtable; KINDS.len()] = [
     kind_vtable::<COMMAND_SIGNATURE_KIND>(),
     kind_vtable::<QUERY_HEAP_KIND>(),
     texture_computer_vtable(),
+    kind_vtable::<DEVICE_80_KIND>(),
 ];
 
 /// The device-creation call `(adapter, parameters, riid, out)`: the one device,
@@ -1118,7 +1269,82 @@ mod tests {
                 &VTABLES[FENCE_KIND]
             ));
         }
-        assert_eq!(call(fence, 8), E_NOTIMPL);
+        assert_eq!(call(fence, 9), E_NOTIMPL);
+    }
+
+    #[test]
+    fn a_fence_completes_when_a_queue_or_the_cpu_signals_it() {
+        let device: *const c_void = (&DEVICE as *const Object).cast();
+        // SAFETY: the served slots' signatures.
+        let create_fence: extern "win64" fn(
+            *const Object,
+            u64,
+            u32,
+            *const [u8; 16],
+            *mut *const c_void,
+        ) -> u32 = unsafe { std::mem::transmute(slot(device, CREATE_FENCE)) };
+        let create_queue: extern "win64" fn(
+            *const Object,
+            *const [u8; QUEUE_DESC_BYTES],
+            *const [u8; 16],
+            *mut *const c_void,
+        ) -> u32 = unsafe { std::mem::transmute(slot(device, CREATE_COMMAND_QUEUE)) };
+        let (mut fence, mut queue) = (std::ptr::null(), std::ptr::null());
+        assert_eq!(create_fence(&DEVICE, 5, 0, &[4; 16], &mut fence), S_OK);
+        assert_eq!(
+            create_queue(&DEVICE, std::ptr::null(), std::ptr::null(), &mut queue),
+            S_OK
+        );
+        type Value = extern "win64" fn(*const c_void) -> u64;
+        type Address = extern "win64" fn(*const c_void) -> *const u64;
+        type Signal = extern "win64" fn(*const c_void, u64) -> u32;
+        // SAFETY: the served slots' signatures.
+        let completed: Value = unsafe { std::mem::transmute(slot(fence, GET_COMPLETED_VALUE)) };
+        let address: Address = unsafe { std::mem::transmute(slot(fence, COMPLETED_VALUE_ADDRESS)) };
+        let signal: Signal = unsafe { std::mem::transmute(slot(fence, FENCE_SIGNAL)) };
+        let read = || unsafe { *address(fence) };
+        assert_eq!((completed(fence), read()), (5, 5));
+        assert_eq!(signal(fence, 6), S_OK);
+        assert_eq!((completed(fence), read()), (6, 6));
+        type OnFence = extern "win64" fn(*const c_void, *const c_void, u64) -> u32;
+        type Frequency = extern "win64" fn(*const c_void, *mut u64) -> u32;
+        // SAFETY: the served slots' signatures.
+        let queue_signal: OnFence = unsafe { std::mem::transmute(slot(queue, QUEUE_SIGNAL)) };
+        let queue_wait: OnFence = unsafe { std::mem::transmute(slot(queue, QUEUE_WAIT)) };
+        let frequency: Frequency =
+            unsafe { std::mem::transmute(slot(queue, GET_TIMESTAMP_FREQUENCY)) };
+        assert_eq!(queue_signal(queue, fence, 9), S_OK);
+        assert_eq!(read(), 9);
+        assert_eq!(queue_wait(queue, fence, 10), S_OK);
+        // Not a fence: refused, nothing written.
+        assert_eq!(queue_signal(queue, queue, 11), E_INVALIDARG);
+        assert_eq!(queue_signal(queue, std::ptr::null(), 11), E_INVALIDARG);
+        assert_eq!(queue_wait(queue, std::ptr::null(), 11), E_INVALIDARG);
+        assert_eq!(read(), 9);
+        let mut hz = 0;
+        assert_eq!(frequency(queue, &mut hz), S_OK);
+        assert_ne!(hz, 0);
+        assert_eq!(frequency(queue, std::ptr::null_mut()), E_POINTER);
+    }
+
+    #[test]
+    fn device_method_80_gives_an_object_and_a_list_resets() {
+        let device: *const c_void = (&DEVICE as *const Object).cast();
+        // SAFETY: the served slot's signature.
+        let give: extern "win64" fn(
+            *const Object,
+            usize,
+            usize,
+            usize,
+            usize,
+            *mut *const c_void,
+        ) -> u32 = unsafe { std::mem::transmute(slot(device, DEVICE_80)) };
+        let mut object = std::ptr::null();
+        assert_eq!(give(&DEVICE, 0, 0, 0, 2, &mut object), S_OK);
+        assert_eq!(slot(object, RELEASE), one_reference as *const ());
+        assert_eq!(call(object, 8), E_NOTIMPL);
+        assert_eq!(give(&DEVICE, 0, 0, 0, 2, std::ptr::null_mut()), E_POINTER);
+        assert_eq!(VTABLES[LIST_KIND].0[LIST_RESET_X], close as *const ());
     }
 
     #[test]
@@ -1235,7 +1461,7 @@ mod tests {
         assert_eq!(data, 0x0001_2f2f_0000);
         assert_eq!(map(r, 0, null, std::ptr::null_mut()), S_OK);
         unmap(r, 0, null);
-        assert_eq!(call(r.cast(), 10), E_NOTIMPL);
+        assert_eq!(call(r.cast(), 12), E_NOTIMPL);
     }
 
     #[test]
@@ -1307,6 +1533,16 @@ mod tests {
         );
         let address = get_gpu_virtual_address(r.cast());
         assert_eq!(address % 0x1_0000, 0);
+        // SAFETY: slot 10's signature.
+        let get_desc: extern "win64" fn(
+            *const c_void,
+            *mut [u8; RESOURCE_DESC_BYTES],
+        ) -> *mut [u8; RESOURCE_DESC_BYTES] =
+            unsafe { std::mem::transmute(slot(r, GET_RESOURCE_DESC)) };
+        let mut back = [0u8; RESOURCE_DESC_BYTES];
+        assert_eq!(get_desc(r, &mut back), &mut back as *mut _);
+        assert_eq!(back, desc);
+        assert!(get_desc(r, std::ptr::null_mut()).is_null());
         // SAFETY: the resource's memory, 256 KiB.
         unsafe {
             assert_eq!(*((address + 0x3_fff8) as *const u64), 0);
