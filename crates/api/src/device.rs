@@ -196,14 +196,21 @@ unsafe impl Sync for Vtable {}
 #[repr(C)]
 struct Object {
     vtable: &'static Vtable,
-    _fields: [AtomicU64; 31],
+    _fields: [AtomicU64; OBJECT_BYTES / 8 - 1],
 }
+
+/// Bytes of an object. The title writes a command list's fields up to
+/// +0x564 itself (run 42: a bound pipeline's 32 bytes at +0x544).
+// shortcut: one page for every kind, as no console object's size is known;
+// size each kind from the console's layout when the translator serves its
+// fields (step 3).
+const OBJECT_BYTES: usize = 0x1000;
 
 impl Object {
     const fn new(vtable: &'static Vtable) -> Object {
         Object {
             vtable,
-            _fields: [const { AtomicU64::new(0) }; 31],
+            _fields: [const { AtomicU64::new(0) }; OBJECT_BYTES / 8 - 1],
         }
     }
 }
@@ -1400,6 +1407,12 @@ mod tests {
         assert_eq!(call(object, 8), E_NOTIMPL);
         assert_eq!(give(&DEVICE, 0, 0, 0, 2, std::ptr::null_mut()), E_POINTER);
         assert_eq!(VTABLES[LIST_KIND].0[LIST_RESET_X], close as *const ());
+    }
+
+    #[test]
+    fn an_object_holds_the_fields_the_title_writes_itself() {
+        assert_eq!(std::mem::size_of::<Object>(), OBJECT_BYTES);
+        const { assert!(0x544 + 32 <= OBJECT_BYTES) };
     }
 
     #[test]
