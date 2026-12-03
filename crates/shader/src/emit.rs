@@ -8,14 +8,18 @@
 //! the same instruction.
 //!
 //! What the interpreter refuses whatever a wave holds is asked of it
-//! ([`Wave64::refusal`]) rather than decided again here; the five
+//! ([`Wave64::refusal`]) rather than decided again here; the six
 //! refusals that depend on a wave's values are tested by the shader.
 
-use crate::state::{Layout, Slot, Stop, EXEC, M0, PRIM_MASK, SCC, VCC};
+use crate::state::{
+    done_bit, ExportFlags, ExportSlot, Layout, Slot, Stop, EXEC, EXPORTS_DONE, M0, PRIM_MASK, SCC,
+    VCC,
+};
 use crate::Cost;
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{decode_wave, Encoding, Instruction, Modifiers, Operand, Value, Wave};
 use anaconda_wave::access::{vgpr, LaneSource, Register, Source, DWORD_BITS};
+use anaconda_wave::export::{Plan, REPEATED};
 use anaconda_wave::input::{Interpolated, NOT_THE_PRIM_MASK};
 use anaconda_wave::lanes::{
     dpp16_source, one_destination, swizzle_pattern, swizzle_source, DPP8_INACTIVE_SOURCE,
@@ -27,6 +31,7 @@ use anaconda_wave::scalar::{
 use anaconda_wave::vector::{
     dpp16_ctrl, lanewise, split, Lanewise, MASK_BIT_OF_DISABLED_LANE, MASK_SOURCE,
 };
+use anaconda_wave::LANES;
 use anaconda_wave::{base_name, branch_target, Error, Refusal, Wave64, HALF_LANES};
 
 /// A 64-bit zero, the value of a source an opcode does not have.
@@ -118,6 +123,7 @@ impl<'a> Emitter<'a> {
             }
             Encoding::Ds => self.data_share(at, inst, name),
             Encoding::Vintrp => self.interpolated(inst, name),
+            Encoding::Exp => self.exported(inst),
             _ => None,
         };
         let Some(body) = body else {
@@ -204,6 +210,39 @@ impl<'a> Emitter<'a> {
             compute: mask_differs + &each_active_lane(&lane),
             commit: format!("write_lanes({dst}u, exec);\n"),
             refusal: Some(NOT_THE_PRIM_MASK),
+        })
+    }
+
+    /// An EXP instruction: its fields, EXEC and each source's lanes are
+    /// recorded in its target's slot, unless the target was exported or
+    /// its kind is done.
+    fn exported(&mut self, inst: &Instruction) -> Option<Body> {
+        let plan = Plan::of(inst).ok()?;
+        self.cost.lane_loops += 1;
+        let slot = self.layout.slot(Slot::Export(plan.how.target));
+        let done = done_bit(plan.kind);
+        let compute = format!(
+            "uint2 exec = pair(EXEC);\nif (ld({slot}u) != 0u || (ld({EXPORTS_DONE}u) & {done}u) != 0u)\n{{\nrefused = true;\n}}\n"
+        );
+        let mut commit = format!(
+            "st({slot}u, {}u);\nstore_pair({}u, exec);\n",
+            ExportFlags::of(&plan.how),
+            slot + ExportSlot::LANES_AT
+        );
+        for (index, source) in plan.sources.iter().enumerate() {
+            let at = slot + ExportSlot::VALUES_AT + index * LANES;
+            commit += &match source {
+                Some(reg) => format!("export_lanes({at}u, {}u, exec);\n", self.layout.vgpr(*reg)),
+                None => format!("export_lanes({at}u, 0u, uint2(0u, 0u));\n"),
+            };
+        }
+        if plan.how.done {
+            commit += &format!("st({EXPORTS_DONE}u, ld({EXPORTS_DONE}u) | {done}u);\n");
+        }
+        Some(Body {
+            compute,
+            commit,
+            refusal: Some(REPEATED),
         })
     }
 

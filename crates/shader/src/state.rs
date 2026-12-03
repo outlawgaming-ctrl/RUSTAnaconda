@@ -1,9 +1,10 @@
 //! A wave's state as the lowered shader holds it: one run of dwords per
 //! wave in a buffer, the scalar registers first, then the status the shader
-//! leaves, then each VGPR and each attribute the program names, lane by
-//! lane.
+//! leaves, then each VGPR, attribute and export target the program names.
 
+use anaconda_rdna::Export;
 use anaconda_wave::access::DWORD_BITS;
+use anaconda_wave::export::{Exported, Kind, SOURCES};
 use anaconda_wave::{Error, Wave64, LANES, SGPRS};
 use std::fmt;
 
@@ -26,17 +27,90 @@ pub(crate) const AT: usize = STATUS + 1;
 pub(crate) const STEPS: usize = AT + 1;
 /// The primitive mask the wave was launched with.
 pub(crate) const PRIM_MASK: usize = STEPS + 1;
-/// The first slot's lane 0.
-pub(crate) const SLOTS: usize = PRIM_MASK + 1;
+/// A bit for each kind of export target whose `done` export was made (see
+/// [`done_bit`]).
+pub(crate) const EXPORTS_DONE: usize = PRIM_MASK + 1;
+/// The first slot's first dword.
+pub(crate) const SLOTS: usize = EXPORTS_DONE + 1;
 
-/// What a program names that holds a dword for each lane.
+/// The bit of [`EXPORTS_DONE`] for `kind`.
+pub(crate) fn done_bit(kind: Kind) -> u32 {
+    1 << kind as u32
+}
+
+/// An export slot's dwords: its flags (see [`ExportFlags`]), the lanes
+/// active (two dwords), then each source's dword by lane.
+pub(crate) struct ExportSlot;
+
+impl ExportSlot {
+    /// The lanes active, low dword; the high dword follows.
+    pub(crate) const LANES_AT: usize = 1;
+    /// Source 0's lane 0; each source takes [`LANES`] dwords.
+    pub(crate) const VALUES_AT: usize = 3;
+    /// Dwords of the slot.
+    const DWORDS: usize = Self::VALUES_AT + SOURCES * LANES;
+}
+
+/// The bits of an export slot's flags dword.
+pub(crate) struct ExportFlags;
+
+impl ExportFlags {
+    /// The target was exported.
+    const WRITTEN: u32 = 1;
+    /// The instruction's four enable bits start here.
+    const ENABLE_SHIFT: u32 = 1;
+    const COMPR: u32 = 1 << 5;
+    const DONE: u32 = 1 << 6;
+    const VM: u32 = 1 << 7;
+
+    /// The flags of an export with fields `how`.
+    pub(crate) fn of(how: &Export) -> u32 {
+        let bits = [
+            (how.compr, Self::COMPR),
+            (how.done, Self::DONE),
+            (how.vm, Self::VM),
+        ];
+        let set = bits
+            .iter()
+            .filter(|(on, _)| *on)
+            .fold(0, |all, (_, bit)| all | bit);
+        Self::WRITTEN | u32::from(how.enable) << Self::ENABLE_SHIFT | set
+    }
+
+    /// The fields of export target `target` with flags `flags`; `None`
+    /// when it was not exported.
+    fn how(target: u8, flags: u32) -> Option<Export> {
+        const ENABLE: u32 = 0xf;
+        (flags & Self::WRITTEN != 0).then_some(Export {
+            target,
+            enable: (flags >> Self::ENABLE_SHIFT & ENABLE) as u8,
+            compr: flags & Self::COMPR != 0,
+            done: flags & Self::DONE != 0,
+            vm: flags & Self::VM != 0,
+        })
+    }
+}
+
+/// What a program names that has state of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
-    /// A VGPR.
+    /// A VGPR: a dword for each lane.
     Vgpr(u8),
-    /// A channel of an attribute a pixel shader reads: its number and its
-    /// channel.
+    /// A channel of an attribute a pixel shader reads, by its number and
+    /// its channel: a dword for each lane.
     Attribute(u8, u8),
+    /// An export target, by number (see [`ExportSlot`]).
+    Export(u8),
+}
+
+impl Slot {
+    /// Dwords of the slot's state.
+    fn dwords(self) -> usize {
+        match self {
+            Slot::Vgpr(_) | Slot::Attribute(..) => LANES,
+            Slot::Export(_) => ExportSlot::DWORDS,
+        }
+    }
 }
 
 /// The status dword's values other than the number of a stop reason, which
@@ -99,8 +173,8 @@ impl std::error::Error for Stop {}
 
 /// Where a lowered program keeps a wave's registers.
 ///
-/// Only the VGPRs and attributes the program names have state, 64 dwords
-/// each, so a wave costs what its program uses rather than all 256
+/// Only the VGPRs, attributes and export targets the program names have
+/// state, so a wave costs what its program uses rather than all 256
 /// registers. They are laid out in the order the program first names them,
 /// so one keeps its place when a later one is added.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -112,7 +186,7 @@ pub struct Layout {
 impl Layout {
     /// Dwords of one wave's state.
     pub fn wave_dwords(&self) -> usize {
-        SLOTS + self.slots.len() * LANES
+        SLOTS + self.slots.iter().map(|slot| slot.dwords()).sum::<usize>()
     }
 
     /// What the program names, in the order its state is laid out.
@@ -120,17 +194,24 @@ impl Layout {
         &self.slots
     }
 
-    /// The first dword of `slot`'s lanes; it gets state if it had none.
+    /// The first dword of `slot`'s state; it gets state if it had none.
     pub(crate) fn slot(&mut self, slot: Slot) -> usize {
-        let index = self
-            .slots
-            .iter()
-            .position(|s| *s == slot)
-            .unwrap_or_else(|| {
-                self.slots.push(slot);
-                self.slots.len() - 1
-            });
-        SLOTS + index * LANES
+        if !self.slots.contains(&slot) {
+            self.slots.push(slot);
+        }
+        self.placed()
+            .find(|(s, _)| *s == slot)
+            .map(|(_, at)| at)
+            .expect("placed")
+    }
+
+    /// Each slot with its first dword.
+    fn placed(&self) -> impl Iterator<Item = (Slot, usize)> + '_ {
+        self.slots.iter().scan(SLOTS, |at, slot| {
+            let first = *at;
+            *at += slot.dwords();
+            Some((*slot, first))
+        })
     }
 
     /// The first dword of VGPR `reg`'s lanes; it gets state if it had none.
@@ -138,11 +219,18 @@ impl Layout {
         self.slot(Slot::Vgpr(reg))
     }
 
-    /// Each slot with the state dword of its lane `lane`.
+    /// Each slot with a dword for each lane, with the state dword of its
+    /// lane `lane`.
     fn lanes(&self) -> impl Iterator<Item = (Slot, usize, usize)> + '_ {
-        let slots = self.slots.iter().enumerate();
-        slots.flat_map(|(index, slot)| {
-            (0..LANES).map(move |lane| (*slot, lane, SLOTS + index * LANES + lane))
+        let lanes = self.placed().filter(|(slot, _)| slot.dwords() == LANES);
+        lanes.flat_map(|(slot, first)| (0..LANES).map(move |lane| (slot, lane, first + lane)))
+    }
+
+    /// Each export target with its first dword.
+    fn exports(&self) -> impl Iterator<Item = (u8, usize)> + '_ {
+        self.placed().filter_map(|(slot, first)| match slot {
+            Slot::Export(target) => Some((target, first)),
+            _ => None,
         })
     }
 
@@ -160,15 +248,35 @@ impl Layout {
             state[at] = match slot {
                 Slot::Vgpr(reg) => wave.vgpr(reg, lane),
                 Slot::Attribute(attr, chan) => wave.attribute(attr, chan, lane),
+                Slot::Export(_) => unreachable!("an export has no lanes of its own"),
             };
+        }
+        for (target, first) in self.exports() {
+            let Some(exported) = wave.exports.get(&target) else {
+                continue;
+            };
+            state[first] = ExportFlags::of(&exported.how);
+            store_pair(&mut state, first + ExportSlot::LANES_AT, exported.lanes);
+            let values = exported.values.iter().flatten();
+            let at = first + ExportSlot::VALUES_AT;
+            state[at..first + ExportSlot::DWORDS]
+                .iter_mut()
+                .zip(values)
+                .for_each(|(dword, value)| *dword = *value);
+        }
+        for exported in wave.exports.values().filter(|e| e.how.done) {
+            if let Some(kind) = Kind::of(exported.how.target) {
+                state[EXPORTS_DONE] |= done_bit(kind);
+            }
         }
         state
     }
 
-    /// Sets `wave`'s scalar registers and the VGPRs the program names from
-    /// one wave's `state`. Other VGPRs keep their values, and so does what
-    /// the wave was given (its primitive mask and attributes): the program
-    /// cannot have changed them.
+    /// Sets `wave`'s scalar registers, the VGPRs the program names and its
+    /// exports to the targets the program names from one wave's `state`.
+    /// Other VGPRs and exports keep their values, and so does what the wave
+    /// was given (its primitive mask and attributes): the program cannot
+    /// have changed them.
     ///
     /// Panics when `state` is not [`wave_dwords`](Layout::wave_dwords) long.
     pub fn load(&self, state: &[u32], wave: &mut Wave64) {
@@ -182,6 +290,19 @@ impl Layout {
             if let Slot::Vgpr(reg) = slot {
                 wave.set_vgpr(reg, lane, state[at]);
             }
+        }
+        for (target, first) in self.exports() {
+            let Some(how) = ExportFlags::how(target, state[first]) else {
+                wave.exports.remove(&target);
+                continue;
+            };
+            let at = first + ExportSlot::VALUES_AT;
+            let values = std::array::from_fn(|source| {
+                std::array::from_fn(|lane| state[at + source * LANES + lane])
+            });
+            let lanes = pair(state, first + ExportSlot::LANES_AT);
+            let exported = Exported { how, lanes, values };
+            wave.exports.insert(target, exported);
         }
     }
 
@@ -269,6 +390,53 @@ mod tests {
             0x99,
             "a VGPR with no state is left alone"
         );
+    }
+
+    #[test]
+    fn an_export_survives_store_and_load_and_slots_after_it_keep_their_place() {
+        let mut layout = Layout::default();
+        assert_eq!(layout.vgpr(1), SLOTS);
+        let pos0 = layout.slot(Slot::Export(12));
+        assert_eq!(pos0, SLOTS + LANES);
+        assert_eq!(layout.vgpr(2), pos0 + ExportSlot::DWORDS);
+        assert_eq!(
+            layout.slot(Slot::Export(32)),
+            pos0 + ExportSlot::DWORDS + LANES
+        );
+        assert_eq!(layout.slot(Slot::Export(12)), pos0, "pos0 keeps its place");
+        assert_eq!(
+            layout.wave_dwords(),
+            SLOTS + 2 * LANES + 2 * ExportSlot::DWORDS
+        );
+
+        let how = Export {
+            target: 12,
+            enable: 0b1011,
+            compr: true,
+            done: true,
+            vm: false,
+        };
+        let mut wave = Wave64::new();
+        let values =
+            std::array::from_fn(|source| std::array::from_fn(|lane| (source * 100 + lane) as u32));
+        let exported = Exported {
+            how,
+            lanes: 0x8000_0000_0000_0003,
+            values,
+        };
+        wave.exports.insert(12, exported.clone());
+        let state = layout.store(&wave);
+        assert_eq!(state[pos0], ExportFlags::of(&how));
+        assert_eq!(state[pos0 + ExportSlot::VALUES_AT + 2 * LANES + 7], 207);
+        assert_eq!(state[EXPORTS_DONE], done_bit(Kind::Position));
+        let param0 = pos0 + ExportSlot::DWORDS + LANES;
+        assert_eq!(state[param0], 0, "param0 was not exported");
+
+        let mut loaded = Wave64::new();
+        layout.load(&state, &mut loaded);
+        assert_eq!(loaded.exports.len(), 1);
+        assert_eq!(loaded.exports[&12], exported);
+        assert_eq!(ExportFlags::how(12, 0), None);
     }
 
     #[test]

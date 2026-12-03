@@ -19,17 +19,18 @@
 //!
 //! It runs the instructions around the wave operations: the scalar ALU and
 //! compares on 32- and 64-bit values, program control, and the 32-bit
-//! integer vector ALU, the pack of two single floats into half floats, and
-//! a pixel shader's read of a flat attribute ([`input`]).
+//! integer vector ALU, the pack of two single floats into half floats, a
+//! pixel shader's read of a flat attribute ([`input`]) and exports
+//! ([`export`]).
 //! Floating-point arithmetic, 16- and 64-bit vector
-//! operations, memory, exports and SDWA are refused for now.
+//! operations, memory and SDWA are refused for now.
 //!
 //! Each instruction reads all its sources before it writes anything, as one
 //! wave64 instruction does, so a half never sees the other half's results
 //! of the same instruction.
 //!
 //! The rules it runs by are public ([`access`], [`scalar`], [`vector`],
-//! [`lanes`], [`input`]): what an operand names, the opcode tables and the lane a
+//! [`lanes`], [`input`], [`export`]): what an operand names, the opcode tables and the lane a
 //! cross-lane operation reads. `anaconda-shader` lowers by them, so the
 //! shaders and their reference cannot come to differ on a rule.
 
@@ -37,6 +38,7 @@
 
 pub mod access;
 mod error;
+pub mod export;
 pub mod input;
 pub mod lanes;
 pub mod scalar;
@@ -96,6 +98,8 @@ pub struct Wave64 {
     halves: [HalfLanes; HALVES],
     /// The attributes set, by attribute and channel: each lane's value.
     attributes: BTreeMap<(u8, u8), [u32; LANES]>,
+    /// What the program exported, by target (see [`export`]).
+    pub exports: BTreeMap<u8, export::Exported>,
 }
 
 /// The VGPRs of one half: `vgprs[reg][lane]`, `lane` counted within the
@@ -187,6 +191,7 @@ impl Wave64 {
             prim_mask: 0,
             halves: [half.clone(), half],
             attributes: BTreeMap::new(),
+            exports: BTreeMap::new(),
         }
     }
 
@@ -248,11 +253,11 @@ impl Wave64 {
     /// modifier, or what an operand names. `None` when the interpreter runs
     /// it, which leaves only the refusals that depend on the wave's values
     /// ([`lanes::DPP8_INACTIVE_SOURCE`], [`lanes::PERMUTE_ACROSS_HALVES`],
-    /// [`vector::MASK_BIT_OF_DISABLED_LANE`], [`vector::PACKED_NAN`] and
-    /// [`input::NOT_THE_PRIM_MASK`]).
+    /// [`vector::MASK_BIT_OF_DISABLED_LANE`], [`vector::PACKED_NAN`],
+    /// [`input::NOT_THE_PRIM_MASK`] and [`export::REPEATED`]).
     ///
-    /// Those five need an active lane, so running `inst` on a wave with
-    /// none finds exactly the others.
+    /// The first five need an active lane and the last an earlier export,
+    /// so running `inst` on a new wave finds exactly the others.
     pub fn refusal(inst: &Instruction) -> Option<Refusal> {
         Wave64::new().execute(inst).err()
     }
@@ -270,6 +275,7 @@ impl Wave64 {
             }
             Encoding::Ds => self.data_share(inst, name).map(|()| Flow::Next),
             Encoding::Vintrp => self.interpolate(inst, name).map(|()| Flow::Next),
+            Encoding::Exp => self.export(inst).map(|()| Flow::Next),
             _ => Err(Refusal::Opcode),
         }
     }
