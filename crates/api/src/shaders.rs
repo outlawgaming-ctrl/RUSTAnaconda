@@ -34,7 +34,7 @@ fn copied_len(len: u64) -> Option<usize> {
 /// description that is not laid out as expected costs a line in the log,
 /// not the run.
 #[cfg(windows)]
-fn title_bytes(address: u64, len: u64) -> Option<Vec<u8>> {
+pub(crate) fn title_bytes(address: u64, len: u64) -> Option<Vec<u8>> {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = vec![0u8; copied_len(len)?];
@@ -56,7 +56,7 @@ fn title_bytes(address: u64, len: u64) -> Option<Vec<u8>> {
 /// As on Windows, for the tests elsewhere: they name only their own
 /// arrays, so the bytes are read in place.
 #[cfg(not(windows))]
-fn title_bytes(address: u64, len: u64) -> Option<Vec<u8>> {
+pub(crate) fn title_bytes(address: u64, len: u64) -> Option<Vec<u8>> {
     let len = copied_len(len)?;
     let at = address as *const u8;
     // SAFETY: the tests' own arrays.

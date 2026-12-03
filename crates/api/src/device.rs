@@ -27,7 +27,8 @@
 //! 10 is D3D12's `GetResourceTiling` without the resource, answered for
 //! textures in the 64 KiB tile mode (layout 0x10a). Run 39's showed slot 108
 //! is `GetResourceAllocationInfo1` (buffer first). Every other method of every object is counted, and
-//! named once on stderr with its first call's arguments.
+//! its first calls are named on stderr with their arguments (the `trace`
+//! module).
 //!
 //! The console's graphics objects keep their reference count in the object
 //! itself, which the title's inline `AddRef` and `Release` change directly,
@@ -40,9 +41,11 @@ use anaconda_native::{with_run, HostTable};
 use anaconda_texture::format::texel;
 use anaconda_texture::{Description, Layout, Rows, Tiles, DESCRIPTION_BYTES};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+mod trace;
 
 const S_OK: u32 = 0;
 const E_NOTIMPL: u32 = 0x8000_4001;
@@ -233,27 +236,43 @@ impl Object {
 // host; give each device its own state when the translator serves one.
 static DEVICE: Object = Object::new(&VTABLES[DEVICE_KIND]);
 
-/// Which methods of each kind have been named on stderr, one bit each.
-static NAMED: [[AtomicU64; SLOTS / 64]; KINDS.len()] =
-    [const { [const { AtomicU64::new(0) }; SLOTS / 64] }; KINDS.len()];
+/// A call on method `n` of the `kind` object `this` with its argument
+/// words: counted, answered `E_NOTIMPL`. The first calls of each method
+/// and every call of the named frames are printed with each word
+/// described; a list's own fields follow at its first calls and at each
+/// draw-shaped call of those frames.
+fn unserved(kind: usize, n: usize, this: usize, args: [usize; trace::ARGS]) -> u32 {
+    not_served(kind, n, this, args, trace::seen(kind, n))
+}
 
-/// A call on method `n` of a `kind` object with its first three argument
-/// registers, printed and never read through: counted, named once,
-/// answered `E_NOTIMPL`.
-fn unserved(kind: usize, n: usize, args: [usize; 3]) -> u32 {
+/// As `unserved`, for a call already counted as `seen`.
+fn not_served(
+    kind: usize,
+    n: usize,
+    this: usize,
+    args: [usize; trace::ARGS],
+    seen: trace::Seen,
+) -> u32 {
     with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
-    let bit = 1 << (n % 64);
-    if NAMED[kind][n / 64].fetch_or(bit, Ordering::Relaxed) & bit == 0 {
-        let [a, b, c] = args;
-        eprintln!(
-            "[graphics] {} method {n} (vtable +{:#x}) not served; first call's \
-             arguments {a:#x} {b:#x} {c:#x}, callers {}",
-            KINDS[kind],
-            n * 8,
-            callers()
-        );
+    if seen.logged() {
+        let frame = seen.frame;
+        let words = trace::words(&args);
+        let line = trace::call_line(frame, KINDS[kind], n, this, &trace::thread(), &words);
+        eprintln!("[graphics] {line} not served, callers {}", callers());
+        if kind == LIST_KIND && is_kind(this as *const c_void, LIST_KIND) && seen.with_fields(n) {
+            // SAFETY: a list this module made, alive for the process.
+            let fields = set_fields(&fields_of(unsafe { &*(this as *const Object) }));
+            eprintln!("[graphics] frame {frame}: list {this:#x} fields set: {fields}");
+        }
     }
     E_NOTIMPL
+}
+
+/// Whether `p` is an object of `kind` made here, told by its vtable.
+fn is_kind(p: *const c_void, kind: usize) -> bool {
+    // SAFETY: a non-null pointer the title passed as an object or a
+    // buffer; both are at least a pointer long.
+    !p.is_null() && std::ptr::eq(unsafe { *p.cast::<*const Vtable>() }, &VTABLES[kind])
 }
 
 /// The return addresses above this call, as offsets into the title image
@@ -287,13 +306,23 @@ fn callers() -> &'static str {
     "(not walked off Windows)"
 }
 
+/// Any method not served. After `this` come the three argument registers
+/// and five stack words. The stack words lie above the shadow space in the
+/// caller's frame, which the caller owns, so reading them is safe whatever
+/// the title passed.
+#[allow(clippy::too_many_arguments)]
 extern "win64" fn method<const K: usize, const N: usize>(
-    _this: *const Object,
+    this: *const Object,
     a: usize,
     b: usize,
     c: usize,
+    s0: usize,
+    s1: usize,
+    s2: usize,
+    s3: usize,
+    s4: usize,
 ) -> u32 {
-    unserved(K, N, [a, b, c])
+    unserved(K, N, this as usize, [a, b, c, s0, s1, s2, s3, s4])
 }
 
 /// `AddRef`/`Release` on an object that lives as long as the process.
@@ -605,11 +634,7 @@ extern "win64" fn create_descriptor_heap(
 /// convention puts the buffer first (as `GetCustomHeapProperties` shows),
 /// the PC's puts `this` first; a heap is told by its vtable.
 fn heap_and_buffer<T>(a: *mut c_void, b: *mut c_void) -> Option<(&'static Heap, *mut T)> {
-    let is_heap = |p: *mut c_void| {
-        // SAFETY: a non-null pointer the title passed as an object or a
-        // buffer; both are at least a pointer long.
-        !p.is_null() && std::ptr::eq(unsafe { *p.cast::<*const Vtable>() }, &VTABLES[HEAP_KIND])
-    };
+    let is_heap = |p: *mut c_void| is_kind(p, HEAP_KIND);
     let (heap, buffer) = if is_heap(a) { (a, b) } else { (b, a) };
     if !is_heap(heap) || buffer.is_null() {
         return None;
@@ -713,28 +738,55 @@ extern "win64" fn completed_value_address(this: *const Fence) -> *const AtomicU6
 // shortcut: queues run nothing yet, so the work before a signal is done when
 // the signal is queued; complete the fence when the host queue reaches it
 // once the translator submits work (step 3).
-extern "win64" fn queue_signal(_this: *const Object, fence: *const Fence, value: u64) -> u32 {
-    if !is_fence(fence) {
+extern "win64" fn queue_signal(this: *const Object, fence: *const Fence, value: u64) -> u32 {
+    let words = [fence as usize, value as usize];
+    trace::mark(QUEUE_KIND, QUEUE_SIGNAL, this as usize, &words);
+    if !is_kind(fence.cast(), FENCE_KIND) {
         return E_INVALIDARG;
     }
     fence_signal(fence, value)
 }
 
 /// A queue's `Wait(fence, value)`: nothing queued after it can start early,
-/// as nothing runs.
+/// as nothing runs. A wait made before its fence reached `value` is
+/// counted, as the queue must hold its work for such a wait once it runs
+/// any (docs/shader-draw-form.md §9.6). The first unmet waits, and each
+/// one in a frame whose every call is logged, are named with the fence, the
+/// waited value and the completed value, to pair with the signal lines of
+/// that frame.
 // shortcut: as `queue_signal`, make the host queue wait (step 3).
-extern "win64" fn queue_wait(_this: *const Object, fence: *const Fence, _value: u64) -> u32 {
-    if !is_fence(fence) {
+extern "win64" fn queue_wait(this: *const Object, fence: *const Fence, value: u64) -> u32 {
+    let words = [fence as usize, value as usize];
+    let seen = trace::mark(QUEUE_KIND, QUEUE_WAIT, this as usize, &words);
+    if !is_kind(fence.cast(), FENCE_KIND) {
         return E_INVALIDARG;
+    }
+    // SAFETY: a fence made here.
+    let completed = unsafe { &(*fence).value }.load(Ordering::Acquire);
+    if unmet(completed, value) {
+        let before = UNMET_WAITS.fetch_add(1, Ordering::Relaxed);
+        if before < UNMET_LOGGED || seen.ordered {
+            let (kind, thread) = (KINDS[QUEUE_KIND], trace::thread());
+            let words = trace::words(&words);
+            let line =
+                trace::call_line(seen.frame, kind, QUEUE_WAIT, this as usize, &thread, &words);
+            eprintln!("[graphics] {line}, unmet: completed value {completed:#x}");
+        }
     }
     S_OK
 }
 
-/// Whether `p` is a fence made here.
-fn is_fence(p: *const Fence) -> bool {
-    // SAFETY: a non-null pointer the title passed as a fence.
-    !p.is_null() && std::ptr::eq(unsafe { (*p).object.vtable }, &VTABLES[FENCE_KIND])
+/// Whether a wait for `waited` is made before its fence, at `completed`,
+/// has reached it.
+fn unmet(completed: u64, waited: u64) -> bool {
+    completed < waited
 }
+
+/// Unmet queue waits named on stderr outside the frames logged in order.
+const UNMET_LOGGED: usize = 8;
+/// Queue waits made on a fence whose completed value was below the waited
+/// value.
+static UNMET_WAITS: AtomicUsize = AtomicUsize::new(0);
 
 /// A queue's `GetTimestampFrequency(out)`, in ticks a second.
 // shortcut: no timestamp is written yet, so any nonzero rate does; give the
@@ -825,7 +877,7 @@ fn frame_deadline(next: Option<Instant>, now: Instant, interval: Duration) -> (I
 // stands for, as queues run nothing yet; wait for the host queue's fence
 // when the translator submits work (step 3).
 extern "win64" fn device_80(
-    _this: *const Object,
+    this: *const Object,
     op: u32,
     _timeout: u32,
     _c: u32,
@@ -841,6 +893,7 @@ extern "win64" fn device_80(
             unsafe { *token = TOKENS.fetch_add(1, Ordering::Relaxed) + 1 };
         }
         2 => {
+            trace::mark(DEVICE_KIND, DEVICE_80, this as usize, &[]);
             with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
             let interval = Duration::from_micros(FRAME_MICROS.load(Ordering::Relaxed));
             let due = {
@@ -851,10 +904,27 @@ extern "win64" fn device_80(
             };
             std::thread::sleep(due.saturating_duration_since(Instant::now()));
         }
-        _ => return unserved(DEVICE_KIND, DEVICE_80, [op as usize, 0, token as usize]),
+        _ => {
+            let args = [op as usize, 0, token as usize, 0, 0, 0, 0, 0];
+            return not_served(DEVICE_KIND, DEVICE_80, this as usize, args, other_op());
+        }
     }
     S_OK
 }
+
+/// An unserved op of method 80 in the trace. The frame waits share the
+/// method's count, so the other ops keep their own: counted with the
+/// waits, the first unserved op would not be one of the first calls.
+fn other_op() -> trace::Seen {
+    let before = OTHER_OPS.fetch_add(1, Ordering::Relaxed);
+    trace::Seen {
+        before,
+        ..trace::seen(DEVICE_KIND, DEVICE_80)
+    }
+}
+
+/// Calls so far of method 80 with an op the host does not serve.
+static OTHER_OPS: AtomicU32 = AtomicU32::new(0);
 
 /// `CreateRootSignature(nodeMask, bytes, size, riid, out)`.
 extern "win64" fn create_root_signature(
@@ -1195,30 +1265,50 @@ extern "win64" fn create_command_list(
 }
 
 /// A command list's `Close()`: it records nothing, so there is nothing to
-/// end. The first closes name the fields the title's inline methods wrote,
-/// so a run shows where a list keeps its commands (§8 step 6 of
-/// docs/shader-draw-form.md).
-// shortcut: logged, never read; serve the fields once a run has named them.
+/// end.
 extern "win64" fn close(this: *const Object) -> u32 {
-    if CLOSES_NAMED.fetch_add(1, Ordering::Relaxed) < CLOSES_LOGGED {
-        // SAFETY: a list this module made, alive for the process.
-        let object = unsafe { &*this };
-        let fields: Vec<u64> = object
-            ._fields
-            .iter()
-            .map(|f| f.load(Ordering::Relaxed))
-            .collect();
+    closed(this, CLOSE)
+}
+
+/// The console's list reset: a list records nothing, so there is nothing
+/// to drop.
+extern "win64" fn reset(this: *const Object) -> u32 {
+    closed(this, LIST_RESET_X)
+}
+
+/// A close or reset (method `slot`) of the list `this`. Each one is checked
+/// for fields the title's inline methods wrote, so a run shows whether a
+/// list keeps its commands there (§8 step 6 of docs/shader-draw-form.md):
+/// run 42 saw fields written, and the report of run 59 saw none in the
+/// first eight close or reset calls. The first ones with a field set are
+/// named, and every one in a frame whose every call is logged.
+// shortcut: logged, never read; serve the fields once a run has named them.
+fn closed(this: *const Object, slot: usize) -> u32 {
+    let seen = trace::mark(LIST_KIND, slot, this as usize, &[]);
+    // SAFETY: a list this module made, alive for the process.
+    let fields = fields_of(unsafe { &*this });
+    let with_fields = fields.iter().any(|&field| field != 0)
+        && CLOSES_WITH_FIELDS.fetch_add(1, Ordering::Relaxed) < CLOSES_LOGGED;
+    if seen.ordered || with_fields {
         eprintln!(
-            "[graphics] list {this:p} closed; fields set: {}",
+            "[graphics] frame {}: list {this:p} method {slot} (close or reset); fields set: {}",
+            seen.frame,
             set_fields(&fields)
         );
     }
     S_OK
 }
 
-/// Closes (and resets) whose list fields are named on stderr.
+/// Closes and resets with a field set that are named on stderr.
 const CLOSES_LOGGED: usize = 8;
-static CLOSES_NAMED: AtomicUsize = AtomicUsize::new(0);
+/// Closes and resets so far that found a list field set.
+static CLOSES_WITH_FIELDS: AtomicUsize = AtomicUsize::new(0);
+
+/// The fields of `object` after its vtable, as they are now.
+fn fields_of(object: &Object) -> Vec<u64> {
+    let fields = object._fields.iter();
+    fields.map(|f| f.load(Ordering::Relaxed)).collect()
+}
 
 /// The nonzero `fields` of an object, by byte offset past its vtable.
 fn set_fields(fields: &[u64]) -> String {
@@ -1386,8 +1476,7 @@ const fn texture_computer_vtable() -> Vtable {
 const fn list_vtable() -> Vtable {
     let mut v = kind_vtable::<LIST_KIND>();
     v.0[CLOSE] = close as *const ();
-    // A list records nothing, so a reset has nothing to drop either.
-    v.0[LIST_RESET_X] = close as *const ();
+    v.0[LIST_RESET_X] = reset as *const ();
     v
 }
 
@@ -1459,7 +1548,17 @@ pub(crate) fn serve<'a>(table: &mut HostTable, dlls: impl IntoIterator<Item = &'
 mod tests {
     use super::*;
 
-    type Method = extern "win64" fn(*const Object, usize, usize, usize) -> u32;
+    type Method = extern "win64" fn(
+        *const Object,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+    ) -> u32;
 
     fn slot(object: *const c_void, n: usize) -> *const () {
         // SAFETY: an object made here.
@@ -1467,9 +1566,10 @@ mod tests {
     }
 
     fn call(object: *const c_void, n: usize) -> u32 {
-        // SAFETY: an unserved slot takes `this` and three values.
+        // SAFETY: an unserved slot takes `this` and eight words, so all
+        // eight are passed; a served slot called here takes only `this`.
         let f: Method = unsafe { std::mem::transmute(slot(object, n)) };
-        f(object.cast(), 1, 2, 3)
+        f(object.cast(), 1, 2, 3, 4, 5, 6, 7, 8)
     }
 
     #[test]
@@ -1571,6 +1671,78 @@ mod tests {
         ));
     }
 
+    /// Calls so far of method `n` of `kind`.
+    fn calls(kind: usize, n: usize) -> u32 {
+        trace::CALLS[kind][n].load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn an_unserved_method_is_counted_and_answers_not_implemented() {
+        // A slot no other test calls on this kind, so the count is exact.
+        const SLOT: usize = 200;
+        let object = Object::new(&VTABLES[QUERY_HEAP_KIND]);
+        let this: *const c_void = (&object as *const Object).cast();
+        let before = calls(QUERY_HEAP_KIND, SLOT);
+        // More calls than are logged in full: each is still counted.
+        for n in 1..=trace::LOGGED + 1 {
+            assert_eq!(call(this, SLOT), E_NOTIMPL);
+            assert_eq!(calls(QUERY_HEAP_KIND, SLOT), before + n);
+        }
+    }
+
+    #[test]
+    fn a_present_like_call_starts_a_frame_and_the_named_frames_are_logged() {
+        // No other test calls the present-like method, so this one owns
+        // the frame count.
+        let first = trace::ORDER_FRAMES[0];
+        let seen = |before, frame, ordered| trace::Seen {
+            before,
+            frame,
+            ordered,
+        };
+        let present = || trace::seen(QUEUE_KIND, trace::PRESENT_LIKE);
+        assert_eq!(present(), seen(0, first, true));
+        // Another method does not start a frame.
+        let other = trace::seen(QUEUE_KIND, trace::PRESENT_LIKE + 1);
+        assert_eq!((other.frame, other.ordered), (first, true));
+        assert_eq!(present(), seen(1, first + 1, false));
+    }
+
+    #[test]
+    fn an_unserved_op_of_method_80_stays_a_first_call_after_frame_waits() {
+        // What each frame wait does, more often than first calls are logged.
+        for _ in 0..=trace::LOGGED {
+            trace::mark(DEVICE_KIND, DEVICE_80, 0, &[]);
+        }
+        // This test and the method 80 test make one unserved op each.
+        assert!(other_op().first());
+    }
+
+    #[test]
+    fn a_wait_is_unmet_only_below_the_waited_value() {
+        assert!(unmet(9, 10));
+        assert!(!unmet(10, 10));
+        assert!(!unmet(11, 10));
+    }
+
+    #[test]
+    fn a_close_and_a_reset_are_counted_apart() {
+        let list = Object::new(&VTABLES[LIST_KIND]);
+        let resets = calls(LIST_KIND, LIST_RESET_X);
+        let closes = calls(LIST_KIND, CLOSE);
+        assert_eq!(close(&list), S_OK);
+        // Other tests close lists too, so a close only rises; no other
+        // test resets one.
+        assert!(calls(LIST_KIND, CLOSE) > closes);
+        assert_eq!(calls(LIST_KIND, LIST_RESET_X), resets);
+        assert_eq!(reset(&list), S_OK);
+        assert_eq!(calls(LIST_KIND, LIST_RESET_X), resets + 1);
+        // A list is known by its vtable, and nothing else is one.
+        assert!(is_kind((&list as *const Object).cast(), LIST_KIND));
+        assert!(!is_kind((&DEVICE as *const Object).cast(), LIST_KIND));
+        assert!(!is_kind(std::ptr::null(), LIST_KIND));
+    }
+
     #[test]
     fn the_fields_a_list_was_given_are_named_by_offset() {
         assert_eq!(set_fields(&[0, 0]), "none");
@@ -1658,7 +1830,13 @@ mod tests {
             unsafe { std::mem::transmute(slot(queue, GET_TIMESTAMP_FREQUENCY)) };
         assert_eq!(queue_signal(queue, fence, 9), S_OK);
         assert_eq!(read(), 9);
+        // No other test makes a queue wait, so the unmet count is exact.
+        let unmet = || UNMET_WAITS.load(Ordering::Relaxed);
+        let waits = unmet();
         assert_eq!(queue_wait(queue, fence, 10), S_OK);
+        assert_eq!(unmet(), waits + 1);
+        assert_eq!(queue_wait(queue, fence, 9), S_OK);
+        assert_eq!(unmet(), waits + 1);
         // Not a fence: refused, nothing written.
         assert_eq!(queue_signal(queue, queue, 11), E_INVALIDARG);
         assert_eq!(queue_signal(queue, std::ptr::null(), 11), E_INVALIDARG);
@@ -1691,7 +1869,7 @@ mod tests {
         // Behind it: no wait, and no burst to catch up.
         let late = now + 3 * tick;
         assert_eq!(frame_deadline(Some(next), late, tick), (late, late + tick));
-        assert_eq!(VTABLES[LIST_KIND].0[LIST_RESET_X], close as *const ());
+        assert_eq!(VTABLES[LIST_KIND].0[LIST_RESET_X], reset as *const ());
     }
 
     #[test]
