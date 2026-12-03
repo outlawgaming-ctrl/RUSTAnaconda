@@ -23,6 +23,7 @@ use std::fmt;
 use std::io;
 use std::ops::Range;
 use std::panic::{self, AssertUnwindSafe};
+use std::path::Path;
 use std::sync::Arc;
 
 /// The least stack a title thread reserves: the Windows linker default.
@@ -117,6 +118,8 @@ pub struct Loaded {
     hatches: Arc<HatchTally>,
     /// Where the title's GPU-visible commits go; none until set.
     gpu: Option<Arc<dyn GpuMemory>>,
+    /// Where the title's package drive is served from; none until set.
+    game_dir: Option<Arc<Path>>,
     /// Bytes of stack each title thread reserves.
     stack: usize,
     space: Space,
@@ -143,6 +146,11 @@ impl Loaded {
     /// Sends the title's GPU-visible commits to `gpu` in the runs to come.
     pub fn set_gpu(&mut self, gpu: Arc<dyn GpuMemory>) {
         self.gpu = Some(gpu);
+    }
+
+    /// Serves the title's package drive from `dir` in the runs to come.
+    pub fn set_game_dir(&mut self, dir: &Path) {
+        self.game_dir = Some(Arc::from(dir));
     }
 
     /// Where the image was placed.
@@ -208,6 +216,7 @@ impl Loaded {
         let hatches = &*self.hatches;
         let shared_hatches = Arc::clone(&self.hatches);
         let gpu = self.gpu.clone();
+        let game_dir = self.game_dir.clone();
         let threads = Arc::new(Threads {
             tls: self.tls.clone(),
             slot,
@@ -225,6 +234,7 @@ impl Loaded {
                         hatches: shared_hatches,
                         threads: Some(threads),
                         gpu,
+                        game_dir,
                     };
                     let _current = Current::set(&context);
                     let ran = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
@@ -379,6 +389,7 @@ pub fn load(
         tls: exe.tls.clone(),
         hatches,
         gpu: None,
+        game_dir: None,
         stack: usize::try_from(exe.stack_reserve)
             .unwrap_or(usize::MAX)
             .max(MIN_TITLE_STACK),

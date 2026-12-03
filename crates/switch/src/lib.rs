@@ -73,7 +73,7 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_GAME_DIR",
         kind: Kind::Setup,
         default: Default::Text(""),
-        doc: "The player's own unpacked game folder. Tests that need it skip when it is unset.",
+        doc: "The player's own unpacked game folder: the title's package drive (G:) is served from it, read-only. Tests that need it skip when it is unset.",
     },
     Switch {
         name: "ANACONDA_REQUIRE_GAME",

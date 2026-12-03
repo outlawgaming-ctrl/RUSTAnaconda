@@ -24,8 +24,15 @@ pub struct Ended {
 }
 
 /// Loads and runs the executable at `path`, its stubs under `policy`
-/// writing their first calls to `sink`, placed as `placement` says.
-pub fn run(path: &Path, policy: Policy, placement: Placement, sink: Sink) -> Result<Ended, String> {
+/// writing their first calls to `sink`, placed as `placement` says, its
+/// package drive served from `game_dir` when given.
+pub fn run(
+    path: &Path,
+    policy: Policy,
+    placement: Placement,
+    sink: Sink,
+    game_dir: Option<&Path>,
+) -> Result<Ended, String> {
     let at = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
     let file = std::fs::read(path).map_err(|e| at(&e))?;
     let exe = Executable::parse(&file).map_err(|e| at(&e))?;
@@ -39,7 +46,6 @@ pub fn run(path: &Path, policy: Policy, placement: Placement, sink: Sink) -> Res
         plan: &plan,
         host: &host,
     };
-    #[cfg_attr(not(windows), allow(unused_mut))] // a GPU is set only on Windows
     let mut loaded = load(
         &exe,
         &table,
@@ -49,6 +55,9 @@ pub fn run(path: &Path, policy: Policy, placement: Placement, sink: Sink) -> Res
         Arc::clone(&hatches),
     )
     .map_err(|e| at(&e))?;
+    if let Some(dir) = game_dir {
+        loaded.set_game_dir(dir);
+    }
     #[cfg(windows)]
     match title_gpu() {
         Ok(gpu) => loaded.set_gpu(gpu),
@@ -122,6 +131,7 @@ mod tests {
             Policy::Log,
             Placement::Preferred,
             Box::new(|_| ()),
+            None,
         )
         .err()
         .unwrap();

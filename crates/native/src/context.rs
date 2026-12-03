@@ -16,6 +16,7 @@ use anaconda_memory::GpuMemory;
 use anaconda_scan::plan::TlsSlot;
 use std::cell::Cell;
 use std::panic::{self, AssertUnwindSafe};
+use std::path::Path;
 use std::ptr;
 use std::sync::Arc;
 
@@ -30,6 +31,8 @@ pub struct RunContext {
     pub(crate) threads: Option<Arc<Threads>>,
     /// Where the title's GPU-visible commits go, when the run has a GPU.
     pub(crate) gpu: Option<Arc<dyn GpuMemory>>,
+    /// The player's game folder the title's package drive maps to.
+    pub(crate) game_dir: Option<Arc<Path>>,
 }
 
 /// What every title thread of a run shares.
@@ -57,6 +60,7 @@ impl RunContext {
             hatches,
             threads: None,
             gpu,
+            game_dir: None,
         }
     }
 
@@ -64,6 +68,17 @@ impl RunContext {
     /// `None` when this run starts no threads.
     pub fn default_stack(&self) -> Option<usize> {
         self.threads.as_ref().map(|t| t.stack)
+    }
+
+    /// This run, with its package drive served from `dir`.
+    pub fn with_game_dir(mut self, dir: &Path) -> Self {
+        self.game_dir = Some(Arc::from(dir));
+        self
+    }
+
+    /// The game folder the title's files are served from, when set.
+    pub fn game_dir(&self) -> Option<&Path> {
+        self.game_dir.as_deref()
     }
 
     /// The run's GPU memory, or `None` when the run has no GPU.
@@ -93,12 +108,14 @@ impl RunContext {
     ) -> Option<impl FnOnce() -> u32 + Send + 'static> {
         let threads = Arc::clone(self.threads.as_ref()?);
         let (base, hatches, gpu) = (self.base, Arc::clone(&self.hatches), self.gpu.clone());
+        let game_dir = self.game_dir.clone();
         Some(move || {
             let context = RunContext {
                 base,
                 hatches,
                 threads: Some(Arc::clone(&threads)),
                 gpu,
+                game_dir,
             };
             let _current = Current::set(&context);
             let ran = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
