@@ -315,7 +315,8 @@ one turn, so a vector instruction costs one lane's work. What remains:
 
 Status: design. The evidence step (§9.4) is built and was run in the game
 (run 62). The recording types (§9.9 step 4) are built, compiled and unit
-tested; nothing uses them yet. The slot list is from run 59, and run 62
+tested; nothing uses them yet. Pipeline identity (§9.9 step 3) is built,
+compiled and unit tested. The slot list is from run 59, and run 62
 settled part of it on the trace side (§9.3). §9.9 is the planned order of
 changes.
 
@@ -587,7 +588,7 @@ and no list field set, so no command copies fields.
   in `anaconda-api`'s shader module. Descriptions are shared, and `DRAWS`
   stays the only entry cache. Lowering stays at creation, because the title
   may free its shader code later. `container::draw_entries` also hands back
-  each entry's stop table, which it drops today.
+  each entry's stop table (built, §9.9 step 3).
 - Recording is on only when the run's GPU says it replays lists. Otherwise
   every handler falls to `unserved`: the old path, with the old counts.
 - While nothing replays, each recorded draw or dispatch counts
@@ -691,7 +692,7 @@ method is proven.
 
 ### 9.9 Order of changes
 
-This is a plan. Changes 1 and 4 are built. Each later change may be altered by
+This is a plan. Changes 1, 3 and 4 are built. Each later change may be altered by
 what the runs before it show. Runs happen on the owner's machine, and their
 logs stay out of git.
 
@@ -708,11 +709,13 @@ logs stay out of git.
    updated. The design's sentence on counting a draw whose pipeline is still
    compiling is not changed. Any rewording of it is put to the owner as its
    own item. Proof: read.
-3. **Pipeline identity.** `container::draw_entries` returns each entry's
-   stop table with its HLSL. The shader module shares descriptions and gives
-   each a number. The pipeline object becomes typed and keeps that number.
-   Proof: compiled and unit tested. In the game: memory for each pipeline is
-   measured.
+3. **Pipeline identity (built).** `container::draw_entries` returns each
+   entry's stop table with its HLSL (`DrawEntry`). The shader module keeps
+   each description once in `DRAWS`, beside the entries it shares, and its
+   number is its place there. A stream with no draw entries gets no number.
+   The pipeline object is typed and keeps that number; a compute pipeline
+   keeps none. Proof: compiled and unit tested. Not run in the game, and
+   memory for each pipeline is not measured yet.
 4. **Recording types (built).** `anaconda_memory::list` holds `Command`,
    `Span`, `Recording`, `Bound` and `draw_refusal`. `Command` has one
    variant for each slot run 62 settled: 21, 22, 23, 25, 32, 33, 34, 36,
