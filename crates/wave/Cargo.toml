@@ -1,0 +1,11 @@
+[package]
+name = "anaconda-wave"
+description = "The exact wave64 reference interpreter: runs one console wave of 64 lanes as two wave32 halves, with exact lane masks and cross-lane operations, and refuses by name what it does not run exactly. No window, sound or GPU."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+anaconda-rdna = { path = "../rdna" }

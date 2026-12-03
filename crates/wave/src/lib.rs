@@ -1,0 +1,252 @@
+//! `anaconda-wave`: the exact wave64 reference interpreter (design.md §3,
+//! wave64; §5 step 5).
+//!
+//! It runs one console wave of 64 lanes as two wave32 halves, the way the
+//! translator lowers it. Each half holds its 32 lanes' VGPRs and runs the
+//! vector ALU on its 32 bits of EXEC. The scalar registers and the lane
+//! masks (EXEC, VCC, compare results, carries) belong to the wave: a mask a
+//! vector instruction writes is the two halves' bits joined, and a scalar
+//! instruction sees all 64. Only `v_readlane_b32`, `v_writelane_b32` and
+//! `v_readfirstlane_b32` move a VGPR value between the halves; every other
+//! cross-lane operation (DPP16, DPP8, `v_permlane16_b32`,
+//! `v_permlanex16_b32`, `ds_swizzle_b32`, `ds_permute_b32`,
+//! `ds_bpermute_b32`) stays inside its half.
+//!
+//! Its results are the reference the generated shaders of step 5 are
+//! checked against, so it is exact or it refuses: an opcode, modifier or
+//! operand it does not run, and any case whose hardware result is not
+//! established, stops the run with a [`Refusal`] naming the instruction.
+//!
+//! It runs the instructions around the wave operations: the scalar ALU and
+//! compares on 32- and 64-bit values, program control, and the 32-bit
+//! integer vector ALU. Floating-point arithmetic, 16- and 64-bit vector
+//! operations, memory, exports and SDWA are refused for now.
+//!
+//! Each instruction reads all its sources before it writes anything, as one
+//! wave64 instruction does, so a half never sees the other half's results
+//! of the same instruction.
+
+#![deny(missing_docs)]
+
+mod access;
+mod error;
+mod lanes;
+mod scalar;
+mod vector;
+
+#[cfg(test)]
+mod tests;
+
+pub use error::{Error, Refusal};
+
+use anaconda_rdna::{decode_wave, Encoding, Instruction, Wave, SGPR_LAST, VGPR_COUNT};
+
+/// Lanes in a wave32 half.
+pub const HALF_LANES: usize = 32;
+/// Wave32 halves in the wave.
+const HALVES: usize = 2;
+/// Lanes in the wave.
+pub const LANES: usize = HALVES * HALF_LANES;
+/// SGPRs addressed by number: s0..s105.
+pub const SGPRS: usize = SGPR_LAST as usize + 1;
+/// VGPRs: v0..v255.
+pub const VGPRS: usize = VGPR_COUNT as usize;
+/// Lanes in a quad.
+const QUAD_LANES: usize = 4;
+
+/// One wave of 64 lanes, as two wave32 halves.
+///
+/// A new wave has every register zero and no lane active: set EXEC and the
+/// inputs, then [`run`](Wave64::run) a program.
+#[derive(Clone)]
+pub struct Wave64 {
+    /// s0..s105.
+    pub sgprs: [u32; SGPRS],
+    /// VCC; lane `n` is bit `n`.
+    pub vcc: u64,
+    /// EXEC; lane `n` is bit `n`.
+    pub exec: u64,
+    /// M0.
+    pub m0: u32,
+    /// The scalar condition code.
+    pub scc: bool,
+    /// The VGPRs of lanes 0..32, then of lanes 32..64.
+    halves: [HalfLanes; HALVES],
+}
+
+/// The VGPRs of one half: `vgprs[reg][lane]`, `lane` counted within the
+/// half.
+#[derive(Clone)]
+struct HalfLanes {
+    vgprs: Vec<[u32; HALF_LANES]>,
+}
+
+/// One wave32 half of the wave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Half {
+    /// Lanes 0..32.
+    Low,
+    /// Lanes 32..64.
+    High,
+}
+
+impl Half {
+    const BOTH: [Half; HALVES] = [Half::Low, Half::High];
+
+    /// The half wave lane `lane` is in, and its lane within that half.
+    ///
+    /// Panics when `lane` is not a lane of the wave.
+    fn of(lane: usize) -> (Half, usize) {
+        assert!(lane < LANES, "lane {lane} is not in a wave of {LANES}");
+        let half = if lane < HALF_LANES {
+            Half::Low
+        } else {
+            Half::High
+        };
+        (half, lane % HALF_LANES)
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The wave lane of this half's lane `lane`.
+    fn wave_lane(self, lane: usize) -> usize {
+        self.index() * HALF_LANES + lane
+    }
+
+    /// This half's 32 bits of a wave lane mask.
+    fn bits(self, mask: u64) -> u32 {
+        (mask >> self.wave_lane(0)) as u32
+    }
+
+    /// A wave lane mask from each half's 32 bits.
+    fn join(bits: [u32; HALVES]) -> u64 {
+        u64::from(bits[Half::Low.index()]) | u64::from(bits[Half::High.index()]) << HALF_LANES
+    }
+}
+
+/// Whether lane `lane` (counted within its half) is set in a half's mask.
+fn lane_set(bits: u32, lane: usize) -> bool {
+    bits >> lane & 1 == 1
+}
+
+/// What the program does after an instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flow {
+    /// The next instruction.
+    Next,
+    /// The instruction this many dwords after the next one.
+    Branch(i16),
+    /// `s_endpgm`.
+    End,
+}
+
+impl Default for Wave64 {
+    fn default() -> Self {
+        Wave64::new()
+    }
+}
+
+impl Wave64 {
+    /// A wave with every register zero and no lane active.
+    pub fn new() -> Wave64 {
+        let half = HalfLanes {
+            vgprs: vec![[0; HALF_LANES]; VGPRS],
+        };
+        Wave64 {
+            sgprs: [0; SGPRS],
+            vcc: 0,
+            exec: 0,
+            m0: 0,
+            scc: false,
+            halves: [half.clone(), half],
+        }
+    }
+
+    /// VGPR `reg` of wave lane `lane` (0..64). Panics on a lane past 63.
+    pub fn vgpr(&self, reg: u8, lane: usize) -> u32 {
+        let (half, lane) = Half::of(lane);
+        self.vgpr_in(half, reg, lane)
+    }
+
+    /// Sets VGPR `reg` of wave lane `lane` (0..64). Panics on a lane past
+    /// 63.
+    pub fn set_vgpr(&mut self, reg: u8, lane: usize, value: u32) {
+        let (half, lane) = Half::of(lane);
+        self.set_vgpr_in(half, reg, lane, value);
+    }
+
+    fn vgpr_in(&self, half: Half, reg: u8, lane: usize) -> u32 {
+        self.halves[half.index()].vgprs[usize::from(reg)][lane]
+    }
+
+    fn set_vgpr_in(&mut self, half: Half, reg: u8, lane: usize, value: u32) {
+        self.halves[half.index()].vgprs[usize::from(reg)][lane] = value;
+    }
+
+    /// Runs `program` from its first dword until `s_endpgm`, and returns the
+    /// number of instructions run.
+    ///
+    /// A program still running after `step_limit` instructions stops with
+    /// [`Error::StepLimit`], so a runaway loop cannot hang the caller. On
+    /// any error the wave keeps the state the last completed instruction
+    /// left.
+    pub fn run(&mut self, program: &[u32], step_limit: u64) -> Result<u64, Error> {
+        let mut at = 0;
+        let mut steps = 0;
+        loop {
+            if steps == step_limit {
+                return Err(Error::StepLimit {
+                    offset: at,
+                    limit: step_limit,
+                });
+            }
+            let (inst, len) = decode_wave(program, at, Wave::Wave64).map_err(Error::Decode)?;
+            steps += 1;
+            let flow = self.execute(&inst).map_err(|refusal| Error::Refused {
+                offset: at,
+                instruction: inst.to_string(),
+                refusal,
+            })?;
+            let next = at + len;
+            at = match flow {
+                Flow::End => return Ok(steps),
+                Flow::Next => next,
+                Flow::Branch(dwords) => {
+                    let target = next as i64 + i64::from(dwords);
+                    usize::try_from(target)
+                        .ok()
+                        .filter(|t| *t < program.len())
+                        .ok_or(Error::BranchOutside { offset: at, target })?
+                }
+            };
+        }
+    }
+
+    /// Runs one instruction.
+    fn execute(&mut self, inst: &Instruction) -> Result<Flow, Refusal> {
+        let name = base_name(inst.info.name);
+        match inst.encoding {
+            Encoding::Sopp => self.program_control(inst, name),
+            Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => {
+                self.scalar(inst, name).map(|()| Flow::Next)
+            }
+            Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 => {
+                self.vector(inst, name).map(|()| Flow::Next)
+            }
+            Encoding::Ds => self.data_share(inst, name).map(|()| Flow::Next),
+            _ => Err(Refusal::Opcode),
+        }
+    }
+}
+
+/// The mnemonic without the `_e32`/`_e64` that llvm-mc adds to name the
+/// encoding.
+fn base_name(name: &str) -> &str {
+    const ENCODING_SUFFIXES: [&str; 2] = ["_e32", "_e64"];
+    ENCODING_SUFFIXES
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .unwrap_or(name)
+}

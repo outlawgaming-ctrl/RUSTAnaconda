@@ -153,7 +153,7 @@ fn modifiers(f: &mut fmt::Formatter<'_>, inst: &Instruction) -> fmt::Result {
             offset0,
             offset1,
             gds,
-        } => ds(&mut out, inst.info, *offset0, *offset1, *gds),
+        } => ds(&mut out, inst, *offset0, *offset1, *gds),
         // Cache invalidations have no operands and print no modifiers.
         Modifiers::Buffer(_) if inst.info.slots.is_empty() => {}
         Modifiers::Buffer(b) => buffer(&mut out, b),
@@ -309,7 +309,8 @@ fn dpp8(out: &mut String, d: &Dpp8) {
     flag(out, d.fi, "fi:1");
 }
 
-fn ds(out: &mut String, info: &OpInfo, offset0: u8, offset1: u8, gds: bool) {
+fn ds(out: &mut String, inst: &Instruction, offset0: u8, offset1: u8, gds: bool) {
+    let info = inst.info;
     if info.mods.contains(Mods::DS_TWO_OFFSETS) {
         if offset0 != 0 {
             let _ = write!(out, " offset0:{offset0}");
@@ -318,7 +319,7 @@ fn ds(out: &mut String, info: &OpInfo, offset0: u8, offset1: u8, gds: bool) {
             let _ = write!(out, " offset1:{offset1}");
         }
     } else {
-        let offset = u16::from(offset0) | u16::from(offset1) << 8;
+        let offset = inst.modifiers.ds_offset().unwrap_or_default();
         if offset != 0 {
             if info.mods.contains(Mods::DS_SWIZZLE) {
                 let _ = write!(out, " offset:{}", special::swizzle(offset));

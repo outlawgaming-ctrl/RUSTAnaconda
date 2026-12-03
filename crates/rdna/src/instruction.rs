@@ -148,6 +148,10 @@ pub struct Sdwa {
 pub struct Dpp16 {
     /// The lane-movement control.
     pub ctrl: u16,
+    /// Whether any source neg or abs bit is set. The operands report them
+    /// only on opcodes that take them; on the rest they are stray bits,
+    /// which llvm-mc refuses and the decoder takes.
+    pub source_mods: bool,
     /// Rows written.
     pub row_mask: u8,
     /// Banks written.
@@ -277,6 +281,10 @@ pub enum Modifiers {
         neg: u8,
         /// Interpolation from the high half (src0 bit 8 of VOP3 interp).
         high: bool,
+        /// The destination field of an opcode with no destination operand
+        /// (`v_cmpx`, `v_nop` ...), which llvm-mc neither prints nor checks;
+        /// `None` when the opcode has a destination.
+        unused_dst: Option<u8>,
     },
     /// VOP3P.
     Vop3p {
@@ -314,6 +322,19 @@ pub enum Modifiers {
     Flat(Flat),
     /// EXP.
     Export(Export),
+}
+
+impl Modifiers {
+    /// The 16-bit offset of a DS instruction that has one (`offset1` is its
+    /// high byte); `None` for other encodings.
+    pub fn ds_offset(&self) -> Option<u16> {
+        match *self {
+            Modifiers::Ds {
+                offset0, offset1, ..
+            } => Some(u16::from_le_bytes([offset0, offset1])),
+            _ => None,
+        }
+    }
 }
 
 /// One decoded instruction.

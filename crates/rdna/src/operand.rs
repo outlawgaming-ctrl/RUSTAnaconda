@@ -9,7 +9,7 @@ pub const SGPR_LAST: u16 = 105;
 /// Trap-handler SGPRs: ttmp0..ttmp15.
 const TTMP_COUNT: u16 = 16;
 /// VGPRs: v0..v255.
-const VGPR_COUNT: u16 = 256;
+pub const VGPR_COUNT: u16 = 256;
 const VCC_LO: u16 = 106;
 const VCC_HI: u16 = 107;
 const TTMP_FIRST: u16 = 108;
@@ -288,15 +288,28 @@ impl InlineFloat {
         }
     }
 
-    /// The IEEE single-precision bits of the constant.
-    fn single_bits(self) -> u32 {
+    /// The IEEE single-precision bits of the constant: what a 32-bit
+    /// operand reads.
+    pub fn single_bits(self) -> u32 {
         (self.value() as f32).to_bits()
+    }
+
+    /// The IEEE double-precision bits of the constant: what a 64-bit
+    /// operand reads.
+    pub fn double_bits(self) -> u64 {
+        /// The hardware's 1/(2*pi) is one below the correctly rounded
+        /// double that `value()` computes.
+        const INV_TWO_PI_BITS: u64 = 0x3fc4_5f30_6dc9_c882;
+        match self {
+            InlineFloat::InvTwoPi => INV_TWO_PI_BITS,
+            other => other.value().to_bits(),
+        }
     }
 
     /// The high dword of the IEEE double-precision constant.
     fn double_high_bits(self) -> u32 {
         const HIGH_DWORD_SHIFT: u32 = 32;
-        (self.value().to_bits() >> HIGH_DWORD_SHIFT) as u32
+        (self.double_bits() >> HIGH_DWORD_SHIFT) as u32
     }
 }
 
@@ -309,6 +322,9 @@ pub enum Value {
         first: u8,
         /// How many.
         count: u8,
+        /// The encoding named a register this tuple cannot start on; `first`
+        /// is that number with its low bits cleared, as llvm-mc prints it.
+        misaligned: bool,
     },
     /// Trap-handler SGPRs `ttmp[first..first+count]`.
     Ttmp {
@@ -316,6 +332,8 @@ pub enum Value {
         first: u8,
         /// How many.
         count: u8,
+        /// As for [`Value::Sgpr`].
+        misaligned: bool,
     },
     /// VGPRs `first..first+count`.
     Vgpr {
@@ -396,16 +414,19 @@ impl Value {
                 Value::Sgpr {
                     first: narrow(first)?,
                     count,
+                    misaligned: first != code,
                 }
             }
             VCC_LO => special(Special::VccLo, count),
             VCC_HI => special(Special::VccHi, count),
             TTMP_FIRST..=TTMP_LAST => {
-                let first = align(code - TTMP_FIRST, count);
+                let number = code - TTMP_FIRST;
+                let first = align(number, count);
                 fits(first, TTMP_COUNT)?;
                 Value::Ttmp {
                     first: narrow(first)?,
                     count,
+                    misaligned: first != number,
                 }
             }
             M0 => special(Special::M0, count),
@@ -454,8 +475,8 @@ impl Value {
     /// Prints the value, constants in `style`.
     pub fn write(&self, f: &mut fmt::Formatter<'_>, consts: Consts) -> fmt::Result {
         match self {
-            Value::Sgpr { first, count } => range(f, "s", *first, *count),
-            Value::Ttmp { first, count } => range(f, "ttmp", *first, *count),
+            Value::Sgpr { first, count, .. } => range(f, "s", *first, *count),
+            Value::Ttmp { first, count, .. } => range(f, "ttmp", *first, *count),
             Value::Vgpr { first, count } => range(f, "v", *first, *count),
             Value::VgprList(regs) => {
                 f.write_str("[")?;
@@ -490,7 +511,8 @@ impl Value {
 
 /// Scalar register tuples are aligned: pairs to an even register, larger
 /// tuples to a multiple of four. The low bits of a misaligned number are
-/// ignored, as llvm-mc's decoder does.
+/// cleared, as llvm-mc's decoder prints it; the operand records that they
+/// were set.
 fn align(number: u16, count: u8) -> u16 {
     const QUAD: u8 = 4;
     let alignment = match count {
@@ -677,6 +699,25 @@ mod tests {
     }
 
     #[test]
+    fn misaligned_tuples_say_so() {
+        let sgpr = |code, count| match Value::from_code(code, count, 0) {
+            Ok(Value::Sgpr { misaligned, .. }) => misaligned,
+            other => panic!("{code}: {other:?}"),
+        };
+        assert!(sgpr(5, 2));
+        assert!(sgpr(6, 4));
+        assert!(!sgpr(4, 2));
+        assert!(!sgpr(8, 4));
+        assert!(!sgpr(5, 1));
+        let ttmp = |code, count| match Value::from_code(code, count, 0) {
+            Ok(Value::Ttmp { misaligned, .. }) => misaligned,
+            other => panic!("{code}: {other:?}"),
+        };
+        assert!(ttmp(TTMP_FIRST + 1, 2));
+        assert!(!ttmp(TTMP_FIRST + 2, 2));
+    }
+
+    #[test]
     fn constant_codes_name_constants() {
         assert_eq!(text(128, 1), "0");
         assert_eq!(text(192, 1), "64");
@@ -757,6 +798,15 @@ mod tests {
         for code in [209, 220, 232] {
             assert_eq!(Value::from_code(code, 1, 0), Err(BadCode(code)));
         }
+    }
+
+    #[test]
+    fn inline_floats_have_the_hardware_bits() {
+        assert_eq!(InlineFloat::One.single_bits(), 0x3f80_0000);
+        assert_eq!(InlineFloat::NegHalf.double_bits(), 0xbfe0_0000_0000_0000);
+        assert_eq!(InlineFloat::InvTwoPi.single_bits(), 0x3e22_f983);
+        // llvm-mc encodes only this double as the inline constant.
+        assert_eq!(InlineFloat::InvTwoPi.double_bits(), 0x3fc4_5f30_6dc9_c882);
     }
 
     #[test]
