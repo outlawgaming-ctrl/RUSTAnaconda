@@ -178,6 +178,11 @@ const CRT: &[(&str, *const ())] = &[
     ),
 ];
 
+/// The functions served here from `vcruntime140.dll`, which also exports
+/// the pure-call setter.
+const VCRUNTIME: &[(&str, *const ())] =
+    &[("_set_purecall_handler", set_purecall_handler as *const ())];
+
 /// The functions served here, by their Win32 name.
 const WIN32: &[(&str, *const ())] = &[
     ("GetCommandLineA", get_command_line_a as *const ()),
@@ -195,6 +200,8 @@ fn own(name: &str) -> Option<*const ()> {
     let dll = dll.to_ascii_lowercase();
     let list = if dll.starts_with("api-ms-win-crt-runtime-") || dll == "ucrtbase.dll" {
         CRT
+    } else if dll == "vcruntime140.dll" {
+        VCRUNTIME
     } else if dll.starts_with("api-ms-win-core-psm-appnotify-") {
         APP_NOTIFY
     } else if dll.starts_with("api-ms-win-core-processenvironment-")
@@ -290,6 +297,8 @@ mod tests {
                 .is_some()
         );
         assert!(own("api-ms-win-crt-runtime-l1-1-0.dll!_set_purecall_handler").is_some());
+        assert!(own("VCRUNTIME140.dll!_set_purecall_handler").is_some());
+        assert_eq!(own("vcruntime140.dll!memcpy"), None);
     }
 
     #[test]
