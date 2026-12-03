@@ -1072,7 +1072,7 @@ extern "win64" fn get_resource_tiling(
                 .write_unaligned([t.width, t.height, t.depth]);
         }
         if let Some(count) = subresources.as_mut() {
-            let wanted = tiles.mips.get(first as usize..).unwrap_or_default();
+            let wanted = tiles.subresources.get(first as usize..).unwrap_or_default();
             let written = wanted.len().min(*count as usize);
             if !tilings.is_null() {
                 let to = tilings.cast::<SubresourceTiling>();
