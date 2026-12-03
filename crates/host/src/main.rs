@@ -157,6 +157,7 @@ fn title_run(switches: Switches, log: &Arc<Log>, args: &[String]) -> Result<Exit
         policy,
         Placement::from_switches(&switches),
         Box::new(move |line| stub_log.line(line)),
+        switches.text("ANACONDA_GAME_DIR").map(Path::new),
     )?;
     for text in [&ended.outcome, &ended.stubs, &ended.hatches] {
         log.line(text);

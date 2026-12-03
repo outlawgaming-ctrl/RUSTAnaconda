@@ -1,52 +1,143 @@
-//! The title's file opens, answered by the host (§5 step 1, host
-//! functions) until streaming serves the title's files (§5 step 8): no file
-//! exists. The title then takes its not-found paths, where the console
-//! would have opened its packaged files. Each answer is counted.
+//! The title's file opens (§5 step 8). A read of its package drive is served
+//! from the player's game folder (`ANACONDA_GAME_DIR`), by the host's own
+//! file functions; the handle it gives then works with the host's
+//! `ReadFile` and the rest. Any other path, and any write to the game
+//! folder, is not served: the title gets "not found" or "access denied",
+//! each counted.
 //!
 //! Also the code-page conversions the title's paths go through, for UTF-8,
 //! which behave the same on the host.
 
+use crate::paths::game_path;
 use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
-use anaconda_native::{with_run, HostTable};
+use anaconda_native::{with_run, HostTable, RunContext};
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
 use windows_sys::Win32::Foundation::{
-    SetLastError, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE,
+    SetLastError, ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, HANDLE,
+    INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Globalization::{MultiByteToWideChar, WideCharToMultiByte};
+use windows_sys::Win32::Storage::FileSystem::{CreateFileW, GetFileAttributesW};
 
 /// `INVALID_FILE_ATTRIBUTES`.
 const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
 /// `CP_UTF8`.
 const CP_UTF8: u32 = 65001;
 
-fn not_found() {
-    with_run(|r| r.hatches.add(Hatch::FileNotServed));
+/// `OPEN_EXISTING`: the only disposition that never makes or changes a file.
+const OPEN_EXISTING: u32 = 3;
+/// The access rights that only read: `GENERIC_READ`, `GENERIC_EXECUTE`,
+/// `SYNCHRONIZE`, `READ_CONTROL`, `FILE_READ_ATTRIBUTES`, `FILE_EXECUTE`,
+/// `FILE_READ_EA` and `FILE_READ_DATA`.
+const READ_ACCESS: u32 = 0x8000_0000 | 0x2000_0000 | 0x10_0000 | 0x2_0000 | 0x80 | 0x20 | 0x8 | 0x1;
+
+/// Answers a path `run` does not serve: `error`, counted.
+fn not_served(run: &RunContext, path: &str, error: u32) {
+    eprintln!("[files] not served: {path}");
+    run.hatches.add(Hatch::FileNotServed);
+    // SAFETY: sets this thread's last error only.
+    unsafe { SetLastError(error) };
+}
+
+/// The title's NUL-ended wide `path`, as text.
+fn text(path: *const u16) -> String {
+    if path.is_null() {
+        return String::new();
+    }
+    // SAFETY: the title passes a NUL-ended string.
+    let len = (0..).take_while(|&i| unsafe { *path.add(i) } != 0).count();
+    // SAFETY: `len` units were just read.
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(path, len) })
+}
+
+/// Where `run` serves `path` from, as a NUL-ended wide host path.
+fn served(run: &RunContext, path: &str) -> Option<Vec<u16>> {
+    let mapped = game_path(path, run.game_dir()?)?;
+    let mut wide: Vec<u16> = mapped.as_os_str().encode_wide().collect();
+    wide.push(0);
+    Some(wide)
+}
+
+/// Opens `path` for `run`: a read of the package drive opens the game
+/// folder's file; anything else is not served.
+fn open(
+    run: &RunContext,
+    path: &str,
+    access: u32,
+    share: u32,
+    disposition: u32,
+    flags: u32,
+) -> HANDLE {
+    let Some(host) = served(run, path) else {
+        not_served(run, path, ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    };
+    // The game folder is the player's copy: never written through here.
+    if access & !READ_ACCESS != 0 || disposition != OPEN_EXISTING {
+        not_served(run, path, ERROR_ACCESS_DENIED);
+        return INVALID_HANDLE_VALUE;
+    }
+    // SAFETY: a NUL-ended host path; no security or template, which a read
+    // of an existing file does not use. The host sets the last error.
+    unsafe {
+        CreateFileW(
+            host.as_ptr(),
+            access,
+            share,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            flags,
+            std::ptr::null_mut(),
+        )
+    }
+}
+
+/// `path`'s attributes for `run`: the game folder's answer for the package
+/// drive.
+fn attributes(run: &RunContext, path: &str) -> u32 {
+    match served(run, path) {
+        // SAFETY: a NUL-ended host path; the host sets the last error.
+        Some(host) => unsafe { GetFileAttributesW(host.as_ptr()) },
+        None => {
+            not_served(run, path, ERROR_FILE_NOT_FOUND);
+            INVALID_FILE_ATTRIBUTES
+        }
+    }
+}
+
+/// Outside a run nothing is served.
+fn no_run() {
     // SAFETY: sets this thread's last error only.
     unsafe { SetLastError(ERROR_FILE_NOT_FOUND) };
 }
 
 /// `CreateFileW(path, access, share, security, disposition, flags,
-/// template)`: not found.
-// shortcut: every open fails, creating files included; serve the title's
-// files from ANACONDA_GAME_DIR in step 8.
+/// template)`.
 extern "win64" fn create_file_w(
-    _path: *const u16,
-    _access: u32,
-    _share: u32,
+    path: *const u16,
+    access: u32,
+    share: u32,
     _security: *const c_void,
-    _disposition: u32,
-    _flags: u32,
+    disposition: u32,
+    flags: u32,
     _template: *mut c_void,
-) -> *mut c_void {
-    not_found();
-    INVALID_HANDLE_VALUE
+) -> HANDLE {
+    let path = text(path);
+    with_run(|r| open(r, &path, access, share, disposition, flags)).unwrap_or_else(|| {
+        no_run();
+        INVALID_HANDLE_VALUE
+    })
 }
 
-/// `GetFileAttributesW(path)`: not found.
-extern "win64" fn get_file_attributes_w(_path: *const u16) -> u32 {
-    not_found();
-    INVALID_FILE_ATTRIBUTES
+/// `GetFileAttributesW(path)`.
+extern "win64" fn get_file_attributes_w(path: *const u16) -> u32 {
+    let path = text(path);
+    with_run(|r| attributes(r, &path)).unwrap_or_else(|| {
+        no_run();
+        INVALID_FILE_ATTRIBUTES
+    })
 }
 
 /// `MultiByteToWideChar`, for UTF-8 only: the console's other code pages
@@ -145,6 +236,56 @@ mod tests {
             std::ptr::null_mut(),
         );
         assert_eq!(h, INVALID_HANDLE_VALUE);
+    }
+
+    #[test]
+    fn the_package_drive_reads_from_the_game_folder_and_nothing_else() {
+        use anaconda_measure::HatchTally;
+        use std::sync::Arc;
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const FILE_SHARE_READ: u32 = 1;
+        let root = std::env::temp_dir().join(format!("anaconda-files-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(root.join("data").join("a.bin"), b"abc").unwrap();
+        let hatches = Arc::new(HatchTally::new());
+        let run = RunContext::new(0, Arc::clone(&hatches), None).with_game_dir(&root);
+        let read =
+            |path, access, disposition| open(&run, path, access, FILE_SHARE_READ, disposition, 0);
+
+        let h = read(r"G:\data\a.bin", GENERIC_READ, OPEN_EXISTING);
+        assert_ne!(h, INVALID_HANDLE_VALUE);
+        // SAFETY: the handle just opened.
+        unsafe { CloseHandle(h) };
+        assert_eq!(attributes(&run, r"G:\data") & 0x10, 0x10, "a folder");
+        assert_eq!(hatches.get(Hatch::FileNotServed), 0);
+
+        // A write, or a create, is refused and counted.
+        assert_eq!(
+            read(r"G:\data\a.bin", GENERIC_WRITE, OPEN_EXISTING),
+            INVALID_HANDLE_VALUE
+        );
+        // SAFETY: reads this thread's last error.
+        assert_eq!(unsafe { GetLastError() }, ERROR_ACCESS_DENIED);
+        assert_eq!(
+            read(r"G:\data\new.bin", GENERIC_READ, 1),
+            INVALID_HANDLE_VALUE
+        );
+        assert_eq!(
+            std::fs::read_dir(root.join("data")).unwrap().count(),
+            1,
+            "nothing made"
+        );
+        // Another drive is not served.
+        assert_eq!(
+            read(r"C:\Windows\notepad.exe", GENERIC_READ, OPEN_EXISTING),
+            INVALID_HANDLE_VALUE
+        );
+        // SAFETY: reads this thread's last error.
+        assert_eq!(unsafe { GetLastError() }, ERROR_FILE_NOT_FOUND);
+        assert_eq!(hatches.get(Hatch::FileNotServed), 3);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
