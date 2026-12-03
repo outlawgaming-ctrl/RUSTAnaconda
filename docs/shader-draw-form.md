@@ -383,10 +383,25 @@ named frames and in call order:
   recorded by methods got their draw state by methods, not by fields.
 - Run 62 saw no scene draw: only three full-screen draws a frame, at slot
   12. One list is set up once at load, never reset or recorded by any
-  method, and submitted every frame. That fits a buffer the title fills
-  itself, perhaps with packets. It is the main open lead.
-- No call site has been read for any slot. That gates serving (§9.2 item
-  1), not the recording types.
+  method, and submitted every frame.
+- Run 63 read that list at a submit. It holds only its vtable; every
+  other byte is zero. It carries no packets. The two console-only methods
+  that set it up (slots 131 and 132) take sizes and flags as plain numbers,
+  no pointer, and the title does not test their result.
+- Run 63 read the call sites of slots 12, 21, 22, 23, 25 and 50 and of
+  both queue execute sites. At the draw and pipeline sites the title first
+  compares one list field with another: a write cursor at +0x18 against a
+  limit at +0x28 or +0x30. Below the limit it writes the command into the
+  list's buffer itself and calls no method. At or past the limit it calls
+  the method. The host leaves every list field zero, so the cursor is never
+  below the limit and every command comes as a method call. This is why
+  run 42's inline writes are not seen.
+- **The host keeps those list fields zero on purpose.** Methods have the PC
+  shape and can be checked argument by argument. The inline form is the
+  console's own packet stream. So the host never gives a list a command
+  buffer, and slots 131 and 132 stay answered without one.
+- So the scene's draws are not hidden in a buffer. The title did not draw
+  a scene in these 60 second runs. What it waits for is not known.
 
 `anaconda-pm4` stays as it is. Its fences are used. Its draw decoding
 (`Target::draw`, `DrawCall`) is not extended. `DrawCall` carries a packet
@@ -658,8 +673,9 @@ method is proven.
 - Whether draw state ever arrives by fields the title writes into the list
   (run 42). Run 62 saw it arrive by methods only, in the lists recorded by
   methods.
-- Whether the scene's draws come as packets through the list that is set
-  up at load, never recorded by a method, and submitted every frame.
+- Why the title draws no scene in a 60 second run, and what it waits for.
+- Whether every inline fast path tests the same two limits. Run 63 read
+  two of them.
 - Whether slot 12 carries the scene's draws, and how many a frame makes.
 - Where index buffers are bound, and whether slots 35 and 44 bind root
   tables or root views.

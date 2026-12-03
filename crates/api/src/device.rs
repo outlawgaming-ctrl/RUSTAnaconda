@@ -208,7 +208,9 @@ struct Vtable([*const (); SLOTS]);
 unsafe impl Sync for Vtable {}
 
 /// A graphics object: its vtable, then room for the fields the title's
-/// inline methods touch.
+/// inline methods touch. A list's fields stay zero on purpose: the title
+/// then finds no room in the list's own buffer and makes every command a
+/// method call (run 63; docs/shader-draw-form.md §9.1).
 #[repr(C)]
 struct Object {
     vtable: &'static Vtable,
