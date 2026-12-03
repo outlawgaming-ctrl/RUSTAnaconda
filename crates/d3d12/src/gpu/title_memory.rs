@@ -5,9 +5,11 @@
 //! current.
 //!
 //! [`TitleHeaps`] is a run's set of them: the title's GPU-visible commits,
-//! each opened as it is made and mapped by address.
+//! mapped by address as they are made and opened on the GPU's first use of
+//! each (§2.5), as opening one makes all of it resident.
 
 use super::blit::buffer_desc;
+use crate::options::Opening;
 use anaconda_memory::{AddressMap, GpuMemory, Placement, ResourceId};
 use std::ffi::c_void;
 use std::fmt;
@@ -84,32 +86,89 @@ impl TitleMemory {
     }
 }
 
-/// The title's GPU-visible memory in a run: each commit opened in place,
-/// found by title address.
+/// The title's GPU-visible memory in a run: each commit mapped by title
+/// address, and opened in place when [`Opening`] says.
 pub struct TitleHeaps {
     device: ID3D12Device,
+    opening: Opening,
     held: Mutex<Held>,
 }
 
-/// The opened regions, a region's resource id its index.
+/// The committed regions, a region's resource id its index.
 #[derive(Default)]
 struct Held {
     map: AddressMap,
-    regions: Vec<TitleMemory>,
+    regions: Vec<Region>,
+}
+
+/// One whole title allocation the GPU may use.
+struct Region {
+    base: u64,
+    /// The bytes mapped at `base`.
+    len: u64,
+    /// The heap over it, once opened.
+    opened: Option<TitleMemory>,
+}
+
+impl Region {
+    /// The buffer over the region, opening it on `device` the first time.
+    fn buffer(&mut self, device: &ID3D12Device) -> Result<&ID3D12Resource, String> {
+        if self.opened.is_none() {
+            // SAFETY: the base of a whole allocation, checked at commit; the
+            // title keeps it while it uses it (see the shortcut on frees).
+            let memory = unsafe { TitleMemory::open(device, self.base as *const c_void) }?;
+            // The address map was made from the query at commit; a heap
+            // shorter than that would leave mapped addresses past its end.
+            if memory.size() < self.len {
+                return Err(format!(
+                    "the heap over {:#x} holds {:#x} bytes, fewer than the {:#x} committed",
+                    self.base,
+                    memory.size(),
+                    self.len
+                ));
+            }
+            self.opened = Some(memory);
+        }
+        Ok(self.opened.as_ref().expect("opened above").buffer())
+    }
 }
 
 impl TitleHeaps {
-    /// None yet, opened on `device` as the title commits.
+    /// None yet, opened on `device` on the GPU's first use of each.
     pub fn new(device: ID3D12Device) -> TitleHeaps {
+        TitleHeaps::with_opening(device, Opening::default())
+    }
+
+    /// None yet, opened on `device` when `opening` says.
+    pub fn with_opening(device: ID3D12Device, opening: Opening) -> TitleHeaps {
         TitleHeaps {
             device,
+            opening,
             held: Mutex::default(),
         }
     }
 
-    /// The region and offset behind a title address.
+    /// The region and offset behind a title address. Opens nothing.
     pub fn find(&self, address: u64) -> Option<Placement> {
         self.held.lock().unwrap().map.find(address)
+    }
+
+    /// For the GPU's use of a title address: the buffer over its region and
+    /// the offset in it, the region opened (made resident) if this is its
+    /// first use, or `None` when no commit holds the address.
+    pub fn use_at(&self, address: u64) -> Result<Option<(ID3D12Resource, u64)>, String> {
+        let mut held = self.held.lock().unwrap();
+        let Some(at) = held.map.find(address) else {
+            return Ok(None);
+        };
+        let region = &mut held.regions[at.resource.0 as usize];
+        Ok(Some((region.buffer(&self.device)?.clone(), at.offset)))
+    }
+
+    /// How many regions are open, and so resident.
+    pub fn opened(&self) -> usize {
+        let held = self.held.lock().unwrap();
+        held.regions.iter().filter(|r| r.opened.is_some()).count()
     }
 }
 
@@ -117,18 +176,19 @@ impl fmt::Debug for TitleHeaps {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let held = self.held.lock().unwrap();
         f.debug_struct("TitleHeaps")
+            .field("opening", &self.opening)
             .field("regions", &held.regions.len())
+            .field(
+                "opened",
+                &held.regions.iter().filter(|r| r.opened.is_some()).count(),
+            )
             .finish()
     }
 }
 
-// shortcut: opening a region makes all of it resident (the title's
-// start-up pools, ~4.6 GiB, became resident on the PC though barely
-// touched); open each on its first GPU use once step 3 translates GPU
-// commands, before step 9 sets a residency budget.
-// shortcut: a region the title frees stays opened (the heap then names
-// freed pages); unmap it from the console's free call once the title is
-// seen to free GPU memory.
+// shortcut: a region the title frees stays mapped, and opened if it was
+// (the heap then names freed pages); unmap it from the console's free call
+// once the title is seen to free GPU memory.
 impl GpuMemory for TitleHeaps {
     fn commit(&self, address: u64, _len: u64) -> Result<(), String> {
         let at = address as *const c_void;
@@ -146,13 +206,20 @@ impl GpuMemory for TitleHeaps {
                 info.AllocationBase
             ));
         }
-        // SAFETY: the base of a live allocation; the title keeps it while
-        // it uses it (see the shortcut above for frees).
-        let region = unsafe { TitleMemory::open(&self.device, at) }?;
+        // The committed pages from the base: the whole of a fresh commit.
+        let len = info.RegionSize as u64;
+        let mut region = Region {
+            base: address,
+            len,
+            opened: None,
+        };
+        if self.opening == Opening::AtCommit {
+            region.buffer(&self.device)?;
+        }
         let mut held = self.held.lock().unwrap();
         let id = ResourceId(held.regions.len() as u64);
         held.map
-            .map(address, region.size(), id, 0)
+            .map(address, len, id, 0)
             .map_err(|e| e.to_string())?;
         held.regions.push(region);
         Ok(())
