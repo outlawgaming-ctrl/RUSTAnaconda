@@ -19,7 +19,22 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Globalization::{MultiByteToWideChar, WideCharToMultiByte};
-use windows_sys::Win32::Storage::FileSystem::{CreateFileW, GetFileAttributesW};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FindClose, FindFirstFileW, FindNextFileW, GetFileAttributesExW,
+    GetFileAttributesW, WIN32_FIND_DATAW,
+};
+
+extern "C" {
+    /// The host C runtime's `_wstat64`, whose `struct _stat64` layout the
+    /// console's C runtime shares (both x64 UCRT).
+    fn _wstat64(path: *const u16, buffer: *mut c_void) -> i32;
+    /// The host C runtime's `errno`, which the title's C runtime imports
+    /// are forwarded to.
+    fn _errno() -> *mut i32;
+}
+
+/// `ENOENT`.
+const ENOENT: i32 = 2;
 
 /// `INVALID_FILE_ATTRIBUTES`.
 const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
@@ -116,6 +131,21 @@ fn attributes(run: &RunContext, path: &str) -> u32 {
     }
 }
 
+/// The first match of `pattern` (which may end in a wildcard) for `run`,
+/// with its find data in `data`: the game folder's answer for the package
+/// drive.
+fn find_first(run: &RunContext, pattern: &str, data: *mut WIN32_FIND_DATAW) -> HANDLE {
+    match served(run, pattern) {
+        // SAFETY: a NUL-ended host path and the title's find data; the host
+        // sets the last error.
+        Some(host) => unsafe { FindFirstFileW(host.as_ptr(), data) },
+        None => {
+            not_served(run, pattern, ERROR_FILE_NOT_FOUND);
+            INVALID_HANDLE_VALUE
+        }
+    }
+}
+
 /// Outside a run nothing is served.
 fn no_run() {
     // SAFETY: sets this thread's last error only.
@@ -147,6 +177,74 @@ extern "win64" fn get_file_attributes_w(path: *const u16) -> u32 {
         no_run();
         INVALID_FILE_ATTRIBUTES
     })
+}
+
+/// `FindFirstFileW(pattern, data)`: never 0, which the title takes as a
+/// match (run 51).
+extern "win64" fn find_first_file_w(pattern: *const u16, data: *mut WIN32_FIND_DATAW) -> HANDLE {
+    let pattern = text(pattern);
+    with_run(|r| find_first(r, &pattern, data)).unwrap_or_else(|| {
+        no_run();
+        INVALID_HANDLE_VALUE
+    })
+}
+
+/// `FindNextFileW(find, data)`: the host's, as every find handle the title
+/// holds came from the host's `FindFirstFileW`.
+extern "win64" fn find_next_file_w(find: HANDLE, data: *mut WIN32_FIND_DATAW) -> i32 {
+    // SAFETY: the title's find handle and find data.
+    unsafe { FindNextFileW(find, data) }
+}
+
+/// `FindClose(find)`: the host's, as above.
+extern "win64" fn find_close(find: HANDLE) -> i32 {
+    // SAFETY: the title's find handle.
+    unsafe { FindClose(find) }
+}
+
+/// `GetFileAttributesExW(path, level, info)`: the game folder's answer for
+/// the package drive.
+extern "win64" fn get_file_attributes_ex_w(path: *const u16, level: i32, info: *mut c_void) -> i32 {
+    let path = text(path);
+    let host = with_run(|r| {
+        served(r, &path).or_else(|| {
+            not_served(r, &path, ERROR_FILE_NOT_FOUND);
+            None
+        })
+    });
+    match host {
+        // SAFETY: a NUL-ended host path and the title's buffer for `level`;
+        // the host sets the last error.
+        Some(Some(host)) => unsafe { GetFileAttributesExW(host.as_ptr(), level, info) },
+        Some(None) => 0,
+        None => {
+            no_run();
+            0
+        }
+    }
+}
+
+/// `_wstat64(path, stat)`: the game folder's answer for the package drive,
+/// otherwise -1 with `ENOENT`.
+extern "win64" fn wstat64(path: *const u16, stat: *mut c_void) -> i32 {
+    let path = text(path);
+    let host = with_run(|r| {
+        served(r, &path).or_else(|| {
+            eprintln!("[files] not served: {path}");
+            r.hatches.add(Hatch::FileNotServed);
+            None
+        })
+    })
+    .flatten();
+    match host {
+        // SAFETY: a NUL-ended host path and the title's `struct _stat64`.
+        Some(host) => unsafe { _wstat64(host.as_ptr(), stat) },
+        None => {
+            // SAFETY: this thread's errno.
+            unsafe { *_errno() = ENOENT };
+            -1
+        }
+    }
 }
 
 /// `MultiByteToWideChar`, for UTF-8 only: the console's other code pages
@@ -193,6 +291,13 @@ extern "win64" fn wide_char_to_multi_byte(
 const OWN: &[(&str, *const ())] = &[
     ("CreateFileW", create_file_w as *const ()),
     ("GetFileAttributesW", get_file_attributes_w as *const ()),
+    (
+        "GetFileAttributesExW",
+        get_file_attributes_ex_w as *const (),
+    ),
+    ("FindFirstFileW", find_first_file_w as *const ()),
+    ("FindNextFileW", find_next_file_w as *const ()),
+    ("FindClose", find_close as *const ()),
     ("MultiByteToWideChar", multi_byte_to_wide_char as *const ()),
     ("WideCharToMultiByte", wide_char_to_multi_byte as *const ()),
 ];
@@ -200,6 +305,10 @@ const OWN: &[(&str, *const ())] = &[
 fn own(name: &str) -> Option<*const ()> {
     let (dll, function) = name.split_once('!')?;
     let dll = dll.to_ascii_lowercase();
+    let crt = dll == "ucrtbase.dll" || dll.starts_with("api-ms-win-crt-filesystem-");
+    if crt && function == "_wstat64" {
+        return Some(wstat64 as *const ());
+    }
     let kernel = dll == "kernel32.dll"
         || dll == "kernelbase.dll"
         || dll.starts_with("api-ms-win-core-file-")
@@ -268,6 +377,19 @@ mod tests {
         // SAFETY: the handle just opened.
         unsafe { CloseHandle(h) };
         assert_eq!(attributes(&run, r"G:\data") & 0x10, 0x10, "a folder");
+        // A folder search finds its file, and the find handle is the host's.
+        // SAFETY: find data is plain data, valid zeroed.
+        let mut found: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+        let find = find_first(&run, r"G:\data\*.bin", &mut found);
+        assert_ne!(find, INVALID_HANDLE_VALUE);
+        assert_eq!(text(found.cFileName.as_ptr()), "a.bin");
+        assert_eq!(find_next_file_w(find, &mut found), 0, "one file");
+        assert_ne!(find_close(find), 0);
+        assert_eq!(
+            find_first(&run, r"G:\data\*.txt", &mut found),
+            INVALID_HANDLE_VALUE,
+            "no match is -1, never 0"
+        );
         assert_eq!(hatches.get(Hatch::FileNotServed), 0);
 
         // A write, or a create, is refused and counted.
@@ -293,7 +415,11 @@ mod tests {
         );
         // SAFETY: reads this thread's last error.
         assert_eq!(unsafe { GetLastError() }, ERROR_FILE_NOT_FOUND);
-        assert_eq!(hatches.get(Hatch::FileNotServed), 3);
+        assert_eq!(
+            find_first(&run, r"C:\Windows\*", &mut found),
+            INVALID_HANDLE_VALUE
+        );
+        assert_eq!(hatches.get(Hatch::FileNotServed), 4);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -327,5 +453,8 @@ mod tests {
         assert!(own("api-ms-win-core-string-l1-1-0.dll!WideCharToMultiByte").is_some());
         assert_eq!(own("api-ms-win-core-file-l1-1-0.dll!ReadFile"), None);
         assert_eq!(own("other.dll!CreateFileW"), None);
+        assert!(own("api-ms-win-core-file-l1-1-0.dll!FindFirstFileW").is_some());
+        assert!(own("api-ms-win-crt-filesystem-l1-1-0.dll!_wstat64").is_some());
+        assert_eq!(own("api-ms-win-core-file-l1-1-0.dll!_wstat64"), None);
     }
 }
