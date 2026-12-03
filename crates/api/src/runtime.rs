@@ -30,10 +30,10 @@ extern "win64" fn x_game_runtime_initialize() -> i32 {
 /// `XGameRuntimeUninitialize()`: nothing to release.
 extern "win64" fn x_game_runtime_uninitialize() {}
 
-const S_OK: i32 = 0;
+pub(crate) const S_OK: i32 = 0;
 const E_NOINTERFACE: i32 = 0x8000_4002_u32 as i32;
 const E_NOTIMPL: i32 = 0x8000_4001_u32 as i32;
-const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
+pub(crate) const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
 
 // shortcut: the five functions below take the signatures of the public SDK's
 // runtime-init header (versions by value, GUIDs by pointer); their arguments
@@ -70,17 +70,17 @@ const CONNECTIVITY: ([u8; 16], [u8; 16]) = (
 
 /// Method slots a served interface's table holds; a slot not served is
 /// named and refused, never null.
-const SLOTS: usize = 32;
+pub(crate) const SLOTS: usize = 40;
 
 /// A served runtime interface: a table pointer, as COM lays it out. The
 /// title never calls `AddRef` and calls `Release` once a query, so each is
 /// static and `Release` does nothing.
 #[repr(C)]
-struct Interface {
-    methods: &'static [usize; SLOTS],
+pub(crate) struct Interface {
+    pub(crate) methods: &'static [usize; SLOTS],
 }
 
-fn table(served: &[(usize, *const ())]) -> [usize; SLOTS] {
+pub(crate) fn table(served: &[(usize, *const ())]) -> [usize; SLOTS] {
     let mut t = [not_served as *const () as usize; SLOTS];
     t[1] = add_ref as *const () as usize;
     t[2] = release as *const () as usize;
@@ -199,6 +199,8 @@ extern "win64" fn query_api_impl(
     let served = match pair {
         Some(p) if p == SANDBOX => Some(sandbox_interface()),
         Some(p) if p == CONNECTIVITY => Some(connectivity_interface()),
+        Some(p) if p == crate::user::USER => Some(crate::user::interface()),
+        Some(p) if p == crate::user::GAMERTAG => Some(crate::user::gamertag_interface()),
         _ => None,
     };
     if let Some(object) = served {

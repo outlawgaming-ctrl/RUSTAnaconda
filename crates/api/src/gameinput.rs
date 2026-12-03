@@ -405,7 +405,11 @@ const fn info_bytes() -> [u8; INFO_BYTES] {
 
 /// `GetDeviceInfo()`.
 extern "win64" fn get_device_info(_this: *const c_void) -> *const Info {
-    with_run(|r| r.hatches.add(Hatch::InputNotServed));
+    // Counted once: run 66 read it every frame once a player held the pad.
+    static COUNTED: std::sync::Once = std::sync::Once::new();
+    COUNTED.call_once(|| {
+        with_run(|r| r.hatches.add(Hatch::InputNotServed));
+    });
     &INFO
 }
 
