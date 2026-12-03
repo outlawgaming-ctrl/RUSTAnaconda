@@ -926,9 +926,10 @@ struct TextureComputer {
 /// The console's texture computer: `XGCreateTextureComputer(desc, out)`
 /// (run 37's call site).
 // shortcut: the computer answers no size or offset question yet, and copies
-// only into the rows layout (layout 0 or mode 0); a texture in another mode
-// gets no data, counted. It takes the console's layout rules when
-// `anaconda-texture` holds them (step 6).
+// every mode but the 64 KiB tiled one into the rows layout, the layout this
+// program sizes every resource in (`footprint`); a tiled texture gets no data,
+// counted. Modes 2 and 5 take the console's swizzle when `anaconda-texture`
+// holds its bit patterns and `footprint` its sizes (step 6).
 extern "win64" fn xg_create_texture_computer(
     desc: *const [u8; DESCRIPTION_BYTES],
     out: *mut *const c_void,
@@ -953,8 +954,9 @@ extern "win64" fn xg_create_texture_computer(
 
 /// A texture computer's copy into one subresource: the source's rows go to
 /// the subresource's place in the packed rows at `destination`, the
-/// resource's first byte. A copy that cannot be done (a layout that is not
-/// rows, a format with no size, a second plane, a subresource the texture
+/// resource's first byte, whatever mode the texture names but the 64 KiB
+/// tiled one (see `xg_create_texture_computer`). A copy that cannot be done
+/// (a tiled layout, a format with no size, a second plane, a subresource the texture
 /// does not have, pitches smaller than the rows) copies nothing, is named
 /// on stderr and is counted. The pitches are 32-bit: the title stores only
 /// the low half of their stack slots (run 44).
@@ -971,7 +973,10 @@ extern "win64" fn copy_into_subresource(
     // SAFETY: an object `xg_create_texture_computer` made.
     let desc = Description::from_bytes(unsafe { &(*this).desc });
     let place = match (Layout::from_field(desc.layout), texel(desc.format)) {
-        (Ok(Layout::Unspecified | Layout::Mode(ROWS_MODE)), Some(texel)) if plane == 0 => {
+        (Ok(Layout::Unspecified), Some(texel)) if plane == 0 => {
+            Rows::new(&desc, texel).subresource(subresource)
+        }
+        (Ok(Layout::Mode(mode)), Some(texel)) if plane == 0 && mode != TILES_64K_MODE => {
             Rows::new(&desc, texel).subresource(subresource)
         }
         _ => None,
@@ -2155,8 +2160,8 @@ mod tests {
         let mut longest = null;
         assert_eq!(xg_create_texture_computer(&huge, &mut longest), S_OK);
         assert_eq!(copy(longest, to, 0, 0, wrong.as_ptr(), 1 << 63, 0), S_OK);
-        // Nor in a mode that is not rows, or a format with no size.
-        for (at, value) in [(44, 5), (32, 0)] {
+        // Nor in the 64 KiB tiled mode, or a format with no size.
+        for (at, value) in [(44, TILES_64K_MODE), (32, 0)] {
             let mut other = desc;
             other[at] = value;
             let mut tiled = null;
@@ -2164,6 +2169,19 @@ mod tests {
             assert_eq!(copy(tiled, to, 0, 0, wrong.as_ptr(), 3, 0), S_OK);
         }
         assert_eq!(resource, [1, 2, 3, 4, 5, 0]);
+        // The swizzled modes are copied as rows, the layout `footprint`
+        // sized the resource in (run 53: 64 x 64 arrays in mode 5).
+        for swizzled in [2, 5] {
+            let mut other = desc;
+            other[44] = swizzled;
+            let mut computer = null;
+            assert_eq!(xg_create_texture_computer(&other, &mut computer), S_OK);
+            let mut resource = [0u8; 6];
+            let to = resource.as_mut_ptr();
+            assert_eq!(copy(computer, to, 0, 0, source.as_ptr(), 3, 0), S_OK);
+            assert_eq!(copy(computer, to, 0, 1, [5u8].as_ptr(), 1, 0), S_OK);
+            assert_eq!(resource, [1, 2, 3, 4, 5, 0]);
+        }
         let mut mode = 7u32;
         assert_eq!(xg_suggest_swizzle_mode(0, 0, &mut mode), S_OK);
         assert_eq!(mode, 0);
