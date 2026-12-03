@@ -21,7 +21,8 @@ const MEM_COMMIT: u32 = 0x1000;
 const MEM_RESERVE_PLACEHOLDER: u32 = 0x4_0000;
 /// `MEM_PHYSICAL`: a range for physical pages, served by `physical`. With
 /// `MEM_REPLACE_PLACEHOLDER` (run 28) it takes the title's placeholder;
-/// without (run 35) the host reserves one.
+/// without (run 35) the host reserves one. A physical commit is ordinary
+/// memory.
 const MEM_PHYSICAL: u32 = 0x40_0000;
 const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
 /// `MEM_COMMIT`, `MEM_RESERVE`, `MEM_RESERVE_PLACEHOLDER` and
@@ -54,7 +55,9 @@ extern "win64" fn x_mem_virtual_alloc(
     _attributes: u64,
     protection: u32,
 ) -> *mut c_void {
-    if allocation & MEM_PHYSICAL != 0 {
+    // With MEM_COMMIT the console gives usable memory (run 36's static
+    // initialiser): a plain commit below.
+    if allocation & MEM_PHYSICAL != 0 && allocation & MEM_COMMIT == 0 {
         let at = if allocation & MEM_REPLACE_PLACEHOLDER != 0 {
             address
         } else {
