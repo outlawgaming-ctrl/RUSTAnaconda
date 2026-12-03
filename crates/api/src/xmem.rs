@@ -75,6 +75,30 @@ extern "win64" fn x_mem_virtual_alloc(
     memory
 }
 
+/// `XMemAlloc(size, attributes)`: zeroed, committed read-write host memory,
+/// or null as the console answers when it has none. The title checks for
+/// null at one of its three call sites and writes straight in at the
+/// others (run 50: the audio set-up's 0x60000 bytes, then 0x1e00000 or
+/// 0xa00000, and 0x80).
+// shortcut: whole 64 KiB-aligned host allocations, and the attributes
+// (allocator id, memory type, alignment) dropped; decode them and pool
+// small blocks once a run shows many small or GPU-visible requests.
+extern "win64" fn x_mem_alloc(size: usize, attributes: u64) -> *mut c_void {
+    // MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE.
+    let memory = os::virtual_alloc(std::ptr::null_mut(), size.max(1), 0x3000, 0x04);
+    if memory.is_null() {
+        eprintln!("[xmem] XMemAlloc of {size:#x} bytes, attributes {attributes:#x}, refused");
+    }
+    memory
+}
+
+/// `XMemFree(address, attributes)`: releases what `x_mem_alloc` gave.
+extern "win64" fn x_mem_free(address: *mut c_void, _attributes: u64) {
+    if !address.is_null() {
+        os::virtual_free(address);
+    }
+}
+
 /// Hands a GPU-visible commit to the run's GPU memory; counts it when the
 /// run has none or it is refused.
 pub(crate) fn track(run: &RunContext, address: u64, len: u64) {
@@ -99,7 +123,16 @@ extern "win64" fn d3d12_configure_virtual_memory_x(_config: *const c_void) -> i3
 mod os {
     use super::MEM_RESERVE_PLACEHOLDER;
     use std::ffi::c_void;
-    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualAlloc2, PAGE_PROTECTION_FLAGS};
+    use windows_sys::Win32::System::Memory::{
+        VirtualAlloc, VirtualAlloc2, VirtualFree, MEM_RELEASE, PAGE_PROTECTION_FLAGS,
+    };
+
+    /// Releases a whole allocation made by `virtual_alloc`.
+    pub(super) fn virtual_free(address: *mut c_void) {
+        // SAFETY: the base of an allocation the host made for the title,
+        // which the title hands back once.
+        unsafe { VirtualFree(address, 0, MEM_RELEASE) };
+    }
 
     pub(super) fn virtual_alloc(
         address: *mut c_void,
@@ -142,9 +175,13 @@ mod os {
     pub(super) fn virtual_alloc(_: *mut c_void, _: usize, _: u32, _: u32) -> *mut c_void {
         std::ptr::null_mut()
     }
+
+    pub(super) fn virtual_free(_: *mut c_void) {}
 }
 
 const OWN: &[(&str, *const c_void)] = &[
+    ("xmem.dll!XMemAlloc", x_mem_alloc as *const c_void),
+    ("xmem.dll!XMemFree", x_mem_free as *const c_void),
     (
         "xmem.dll!XMemVirtualAlloc",
         x_mem_virtual_alloc as *const c_void,
@@ -250,6 +287,21 @@ mod tests {
             assert_eq!(*(pool as *const u64), 0);
             *(pool as *mut u64) = 7;
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_x_mem_alloc_gives_zeroed_memory_and_takes_it_back() {
+        for size in [0x60000, 0x80] {
+            let block = x_mem_alloc(size, 0xf081_4000);
+            assert!(!block.is_null());
+            // SAFETY: committed read-write memory of `size` bytes.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(block as *mut u8, size) };
+            assert!(bytes.iter().all(|&b| b == 0));
+            bytes[size - 1] = 7;
+            x_mem_free(block, 0xf081_4000);
+        }
+        x_mem_free(std::ptr::null_mut(), 0);
     }
 
     #[cfg(windows)]
