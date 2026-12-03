@@ -36,7 +36,7 @@ const CHANNELS: u16 = 2;
 const BLOCK: u16 = CHANNELS * 4;
 
 /// A GUID from its text form, as it lies in memory.
-const fn guid(text: &str) -> [u8; 16] {
+pub(crate) const fn guid(text: &str) -> [u8; 16] {
     let t = text.as_bytes();
     const fn hex(c: u8) -> u8 {
         match c {
