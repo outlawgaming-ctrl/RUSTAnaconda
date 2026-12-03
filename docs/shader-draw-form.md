@@ -300,11 +300,421 @@ one turn, so a vector instruction costs one lane's work. What remains:
    (`Linkage::handed_on`), so its inputs match the vertex's outputs
    register for register. The title's blend, rasteriser and
    depth-stencil state are not carried over yet. The packet reader decodes
-   draws and their index and instance state, and `run::Executor` hands each
-   to its queue (`Target::draw`). Next: find where the title's command
-   lists write their packets (the title fills a list's fields itself), then
-   draw each decoded draw with its pipeline, the launch block filled from
-   the draw's state.
+   draws and their index and instance state, but no run has found packets
+   in the title's lists. Run 42 saw the title write list fields itself. Run
+   59's report saw no field set in the first eight close or reset calls it
+   logged, and saw the title call list methods the host does not serve.
+   Which of these carries the draws is not known. Next: the trace run that
+   names each unserved method's arguments and rate, prints list fields at
+   draw-shaped calls and checks every close (§9).
 7. When a real shader needs them: the quad launch, the stage record's
    register map, the console's attribute map, export formats and
    provoking-vertex state.
+
+## 9. List methods and list fields: where draws may come from (step 6)
+
+Status: design. Only the evidence step (§9.4) is built. It is compiled and
+unit tested, and not yet run in the game. The slot list is from run 59. It
+was read, not compiled, tested or run again. §9.9 is the planned order of
+changes.
+
+### 9.1 What is known
+
+Step 6 assumed the title writes command packets into its lists. No run has
+found packets. Two other sources are open, and both stay open until the
+trace run (the first run in the game with the logger of §9.4):
+
+- **List methods.** The title calls list, queue and allocator methods that
+  the host answers `E_NOTIMPL` (run 59). Each call counts as
+  `Hatch::GraphicsNotServed`.
+- **List fields.** The title writes a list's fields itself, up to +0x564
+  (run 42: a bound pipeline's 32 bytes at +0x544). Run 59's report says the
+  first eight close or reset calls it logged showed no field set. Close and
+  the slot 139 reset share one handler and one counter, so those eight are
+  the first of either, early in the run. The kept run 59 notes hold no close
+  line, so this cannot be checked again from them.
+
+Limits of the run 59 evidence:
+
+- Only the first call of each method was logged.
+- Only three argument registers were logged (rdx, r8, r9). No stack
+  arguments. No float registers.
+- A register the call site did not set holds what the last host call left in
+  it. One r8, r9 pair repeats over seven methods, six of them in a row.
+  Other values repeat across unrelated methods too. The repeating pair's r9
+  value also shows up alone, so a lone r9 is not evidence. For most lines
+  only rdx is evidence, and for a few rdx and r8.
+- The run gave one `GraphicsNotServed` total. Part of it has a log line,
+  mostly objects made. Method calls are an unmeasured part of the rest,
+  which also holds frame waits. There is no count for any method. The
+  numbers are in the run notes.
+- The notes say 44 unserved methods were called. They hold lines for 33 (28
+  list, 3 queue, 2 allocator). The other 11 are not named.
+- Run 59 counted no queue method. Run 60 did, with a debugger, and nothing
+  else:
+  - The queue's execute-shaped method (slot 35) is called more than once
+    between presents, in every frame counted. The count began some time
+    after start-up. A frame submits several lists.
+  - One thread makes every submit, on one queue.
+  - The present, the submits and the start of the frame wait fall close
+    together. The wait fills the rest of the frame.
+  - Queue slot 31 was called a few times, all before the counted frames, on
+    another queue and from another thread. It was not called in a counted
+    frame.
+  - Run 60 logged no list method and no list field.
+  - The counts and times are in the run notes.
+- One draw-shaped call was seen, at PC slot 12. Its counts have the shape of
+  a full-screen pass. Its rate is unknown. No
+  indexed draw and no index buffer call was logged. Whether scene draws come
+  through slot 12, a console-only slot, list fields, or not yet at all is
+  not known.
+
+`anaconda-pm4` stays as it is. Its fences are used. Its draw decoding
+(`Target::draw`, `DrawCall`) is not extended. `DrawCall` carries a packet
+register map, so it cannot describe a method-recorded draw. Removing it is
+the owner's call, after a run has checked every close.
+
+### 9.2 The rule for serving a method
+
+The PC slot order is a hypothesis. It picks a name to test. It never picks a
+signature. The console queue is already known to differ: its `Signal`,
+`Wait` and `GetTimestampFrequency` sit two slots after the PC's (run 40),
+and the list's reset is at slot 139. So the console interfaces insert
+methods, and a shift may start at any slot.
+
+A list, queue or allocator method is served only when all four hold:
+
+1. The call site's code shows which registers and stack words the title
+   sets, and whether it tests the result.
+2. A run shows at least four calls whose argument words agree with that.
+   They come from more than one frame, and from more than one call site
+   where the method has several.
+3. The handler checks every argument. A failed check goes to `unserved`
+   (counted, `E_NOTIMPL`), as today.
+4. The method's effect is real, or its drop is counted by a `Hatch`.
+
+Call-site notes, run logs and argument values stay out of git (DATA-RULES).
+Code and docs cite run numbers, slot numbers and proven signatures only. A
+slot's signature is added to this section in the change that serves it, with
+the run that proved it.
+
+### 9.3 Slots to settle
+
+The run 59 notes list calls at these slots. Each PC name is a candidate
+only. PC names for list slots 9 to 79 were checked against the `windows`
+crate's vtable declarations. The PC queue ends at slot 18 and the PC
+allocator at slot 8. The first-call values and their fit are in the run
+notes, not here.
+
+| Slot | PC method at this slot | Run 59 first call | What settles it |
+|---|---|---|---|
+| list 12 | `DrawInstanced` | fits, three of four words seen | The fourth word (on the stack). The count for each frame. |
+| list 14 | `Dispatch` | fits for two words; third unconfirmed | Call site. Four calls. |
+| list 20 | `IASetPrimitiveTopology` | fits, rdx only | Call site sets rdx only. Values stay in the topology range. |
+| list 21 | `RSSetViewports` | fits (count, pointer) | The bytes behind the pointer read as six floats. |
+| list 22 | `RSSetScissorRects` | fits (count, pointer) | The bytes behind the pointer read as a rectangle. |
+| list 23 | `OMSetBlendFactor` | fits, rdx only | The bytes behind the pointer read as four floats. |
+| list 24 | `OMSetStencilRef` | weak (the logged value fits any method) | Call site. A nonzero call. |
+| list 25 | `SetPipelineState` | fits if the pointer is a pipeline object | The pointer's first 8 bytes equal the pipeline vtable. Run 42's inline pipeline bytes may be the real bind. |
+| list 32 | `SetGraphicsRootDescriptorTable` | unknown | Whether the second word is a handle or points at one. |
+| list 33 | `SetComputeRoot32BitConstant` | does not fit | Call site and four calls. |
+| list 34 | `SetGraphicsRoot32BitConstant` | does not fit (a pointer first) | Object kind of the pointer. |
+| list 35, 36 | `Set*Root32BitConstants` | do not fit (pointer where PC has a count) | Bytes behind the pointer. Stack words. |
+| list 44 | `IASetVertexBuffers` | does not fit (rdx, r8 only) | Bytes behind the pointer. Four calls. |
+| list 47, 48 | `ClearDepthStencilView`, `ClearRenderTargetView` | do not fit | Call site. Depth would arrive in a float register. |
+| list 50 | `ClearUnorderedAccessViewFloat` | does not fit | Call site. |
+| list 52 | `BeginQuery` | does not fit | Object kind of the pointer. |
+| list 70, 71, 72, 74, 75 | meta command names (70, 71), `BuildRaytracingAccelerationStructure` (72), `CopyRaytracingAccelerationStructure` (74), `SetPipelineState1` (75) | do not fit as logged; candidates like the rest. The title uses ray tracing: `bvh.rs` serves the prebuild sizes of its structure builder. | Call site and four calls. For 72 and 74: the bytes behind the pointers read as build inputs or as structure addresses. For 75: the object kind of the pointer. Call order in a frame. |
+| list 126, 131, 132, 142, 146 | none (the PC list ends at slot 85 in `windows` 0.61.3) | console only | Call site, bytes behind pointers, call order. 126 and 146 are candidates for target binding. |
+| queue 31 | none | console only; a few calls, all before the counted frames, on another queue and thread (run 60) | Call site. |
+| queue 32 | none | console only; once a frame in run 58 | Bytes behind both pointers. |
+| queue 35 | none (PC `ExecuteCommandLists` is slot 10) | rdx, r8 fit (count, lists); more than once a frame, several lists in all (run 60); unproven | The array's entries equal list `this` values in the trace (read from the printed bytes). The third and later words. |
+| allocator 8 | `Reset` | unknown | Call site sets no argument. |
+| allocator 9 | none | console only | Call site. |
+
+The notes hold no line for the PC slots of the indexed draw (13), descriptor
+heaps (28), root signature (30), index buffer (43) or render targets (46),
+nor for queue slots 10 and 12. Eleven methods are unnamed, so some of these
+may have been called. If they were not, targets, root signature and heaps
+are bound some other way: by a console-only slot, by the pipeline, by fields
+the title writes into the list itself (run 42), or by code the log did not
+see. No draw is replayed before the target binding is known.
+
+### 9.4 Evidence step
+
+The one existing logger (`unserved` in `anaconda-api`'s device module) is
+widened. No second logger. No switch: the output is bounded by named
+constants. Every line carries its frame number.
+
+- The generic method takes eight words after `this`: three registers and
+  five stack words. The stack words sit above the 32-byte shadow space in
+  the caller's frame. The caller owns that frame, so reading them cannot
+  fault. Words the title did not pass are leftovers. The log cannot tell
+  them apart; only the call site can. Eight words cover every PC list method
+  at a slot seen in run 59. If a call site shows more, the constant is
+  raised.
+- A count for each method replaces the named-once bit. The first four calls
+  of each method are logged in full: `this`, the thread, all eight words,
+  and the callers.
+- Each logged word is described. On Windows its first 8 bytes are read
+  through the system (`title_bytes`). If they equal one of the host's
+  vtables, the line names the object kind. Otherwise its first 64 bytes are
+  printed, when all 64 are readable. A word with fewer readable bytes behind
+  it is printed as a number. Off Windows no word is read through, because
+  tests pass plain numbers.
+- The present-like queue method counts frames. In three named frames
+  (`ORDER_FRAMES`) every call is logged in full, in call order, up to
+  `ORDER_CALLS` calls a frame. A frame lasts until the next present-like
+  call, so the cap bounds the log if the title stops presenting. One line
+  says when a frame was cut. The count table is printed at the start of
+  each named frame. This gives each method
+  samples from later frames and other call sites, not only its first four
+  calls at load.
+- Served methods mark the same trace: list close, list reset (told apart),
+  queue signal, queue wait and the frame wait. They are counted in the same
+  table. Without them a list cannot be delimited in the order trace. A queue
+  signal or wait line carries the fence and the value. The frame wait shares
+  its method with unserved ops, which keep their own count for their first
+  calls.
+- List fields are printed at a call, not only at close: at the first four
+  calls of each list method, and in the named frames at each draw-shaped
+  call and each close or reset. This shows which fields change between
+  draws.
+- Every close and reset is checked for set fields. The number with fields
+  set is printed with the table. The first eight of them are logged, not the
+  first eight calls.
+- Queue waits on a fence whose completed value is below the waited value are
+  counted. §9.6 needs this number. The first eight unmet waits, and each one
+  in a named frame, are logged with the fence, the waited value, the
+  completed value and the thread. In a named frame they can be matched with
+  the signal and submit lines by fence and thread. Outside one, the signal
+  is not logged.
+- Every unserved method still answers `E_NOTIMPL`. The title's behaviour
+  does not change.
+
+Float registers are not captured. They are added only if a call site shows a
+float argument.
+
+The trace run and the call-site reading must answer:
+
+- the signature and rate of every slot, the 11 unnamed ones included;
+- how many draw-shaped calls a frame makes, at slot 12 and at each
+  console-only slot;
+- the object kind of each pointer, and what lies behind each pointer
+  payload;
+- which list fields are set at a draw, and whether any close has fields set;
+- the call order in a frame and what precedes a draw;
+- how many threads record (run 60: one thread submits);
+- which results the title tests;
+- whether any queue wait is unmet when it is made.
+
+### 9.5 Recording
+
+The trace run decides the form. The plan below is for draw state that
+arrives by methods. If the trace run shows draw state in list fields, the
+draw command copies the named field ranges at call time instead (one named
+offset each), and the fold reads them.
+
+- `anaconda_memory::list` (headless, no dependencies) holds `Command`, a
+  `Copy` enum, and `Recording`: the commands plus one byte arena for copied
+  payloads. A variant is added only in the change that serves its proven
+  method. `Bound` folds commands into the draw state (pipeline, topology,
+  viewport, scissor, root arguments, targets). It is the only state fold,
+  and replay uses it. `draw_refusal` names why a draw cannot be made: no
+  pipeline, no targets, a start vertex other than 0, more than one instance
+  (§4), or pipeline state the host does not carry.
+- The list object becomes a typed object in the way resources, heaps and
+  fences are: the 4 KiB object first, host fields after it. It holds its
+  `Recording` behind one mutex. Reset clears it and keeps its capacity.
+  Close keeps it.
+- Handlers live in a child module of the device module, so they see its
+  private types with no visibility edits. Each served slot costs one named
+  constant and one vtable line in the device module. The typed list also
+  changes three places there once: the list creator, the close line and the
+  reset line.
+- Payloads the title passes by pointer (viewports, rectangles, constants)
+  are copied at call time through `title_bytes`, with a named byte cap.
+  Buffers named by address stay addresses; the GPU reads them at execute.
+- The pipeline object becomes typed too. It keeps one number: the index of
+  its description (entries, target formats, depth format, topology, samples)
+  in `anaconda-api`'s shader module. Descriptions are shared, and `DRAWS`
+  stays the only entry cache. Lowering stays at creation, because the title
+  may free its shader code later. `container::draw_entries` also hands back
+  each entry's stop table, which it drops today.
+- Recording is on only when the run's GPU says it replays lists. Otherwise
+  every handler falls to `unserved`: the old path, with the old counts.
+- While nothing replays, each recorded draw or dispatch counts
+  `Hatch::DrawDropped`. Methods with no real effect yet (clears, queries,
+  copies) stay unserved.
+
+### 9.6 Replay
+
+Replay happens inside the title's execute call on the queue, once that
+method is proven.
+
+- `GpuMemory` gains three methods with default bodies that refuse, as
+  `draw_pipeline` does: `replays_lists`, `execute(lists)` and `frame()`.
+  They take and return plain data.
+- `anaconda-api` checks each list pointer by its vtable before use, locks
+  the lists in order, and hands their recordings over. It turns the returned
+  numbers into hatches.
+- No draw is made with host default state. The title's blend, rasteriser and
+  depth-stencil state are carried into the host pipeline before the first
+  replayed draw. A draw whose description holds state that is not carried is
+  refused and counted `Hatch::DrawDropped`.
+- The host pipeline is made at first use of a description. The draw waits
+  for it and is still drawn. Each such wait is counted: `execute` returns
+  the number of draws that waited for a compile, and the run summary prints
+  it. The count must reach zero with preload (design §3). A disk cache of
+  compiled shaders under `ANACONDA_WORK` (never in git) is the preload.
+  `ANACONDA_DRAW_PIPELINES` keeps its meaning: make every pipeline at
+  creation, as a preload check.
+- The host side is a replayer owned by `TitleHeaps`. It keeps the
+  `GpuContext` alive and reuses `Queue`, `Commands`, `UploadRing`,
+  `draw::root_signature`, the blit module's resource helpers, and the stop
+  counter of the WARP draw test, which moves into the crate so the test uses
+  the same code.
+- After submitting, execute blocks on the timeline fence with an event. No
+  spin, no timeout. A queue signal made after it then completes at once and
+  is true, because the work is done. This is a marked shortcut until frame
+  time is measured.
+- Queue waits become real in the same change that first runs work. A queue
+  wait on a fence whose completed value is below the waited value is kept on
+  the queue. That queue's execute blocks on a condition variable until the
+  fence reaches the value. No spin, no timeout. Work never runs before its
+  wait is met. If the trace run shows unmet waits, and the same thread
+  signals the fence after execute, blocking would deadlock; the queue then
+  holds its recordings and replays them when the fence is signalled. The
+  trace run's count says whether any wait is unmet. Which thread signals is
+  read from a named frame's lines. If the unmet waits all fall outside the
+  named frames, that needs another run.
+- Launch block: one function in `anaconda-shader` builds it with
+  `Layout::store`, the only filler. Which root argument feeds which SGPR is
+  data on `Launch`, taken from a run and the stage record. A draw filled
+  from an assumed map counts `Hatch::ShaderApproximate`.
+- Memory at t0: the entries expect one buffer with a three-dword header.
+  Title memory in place has no header and is one buffer for each allocation.
+  The header moves to the tail of the launch block and t0 becomes raw
+  dwords. A draw binds the one region its buffer address lies in. A read
+  outside it is the existing out-of-range stop, counted
+  `Hatch::ShaderStopped`. Before this is built, a GPU test must show that a
+  root SRV can read a buffer placed in a heap opened over title memory. If
+  it cannot, the fallback is a copied image, measured.
+- Present-like call: `frame()` reads back the stop counts and the shown
+  target. The first proof is a captured frame, kept out of git. Showing it
+  in a window comes after, through the existing presenter, counted
+  `Hatch::PresentFallback` until the presenter takes a GPU texture.
+
+### 9.7 Switches and hatches
+
+- New `ANACONDA_DRAW_REPLAY`: `Kind::Hatch { delete_in_step: 3 }`, a flag,
+  off by default. Off is today's path: methods unserved, nothing drawn. On,
+  methods are recorded and each draw that is not replayed counts
+  `Hatch::DrawDropped`. It is registered in the change that first names it
+  in Rust code. When replay becomes the default, that change deletes it with
+  the unserved path, or replaces it with a compare choice whose first word
+  is the new path.
+- `ANACONDA_DRAW_PIPELINES`: kind unchanged. Its text is corrected when
+  draws use the pipelines.
+- No new hatch. Existing ones count every skip: `GraphicsNotServed`,
+  `DrawDropped`, `PipelineMissing`, `ShaderStopped`, `ShaderApproximate`,
+  `PresentFallback`. Draws that waited for a compile are a plain number in
+  the run summary, because nothing is skipped.
+
+### 9.8 Not known
+
+- Whether draw state arrives by methods, by fields the title writes into the
+  list (run 42), or both.
+- Whether slot 12 carries the scene's draws, and how many a frame makes.
+- Where render targets, the root signature, descriptor heaps and index
+  buffers are bound.
+- Whether the list's slots follow the PC order at all, and from which slot
+  they shift.
+- How the launch block is filled beyond the three registers §4 names.
+- Whether one memory region for each draw is enough.
+- Whether serving methods changes what the title calls next. Slots may
+  appear only once methods succeed.
+- Whether the title waits on a queue for a fence it signals later.
+- What the present-like call presents.
+- The cost of a system read for each pointer payload on the recording path.
+  It must be measured with `anaconda-measure`.
+
+### 9.9 Order of changes
+
+This is a plan. Only change 1 is built. Each later change may be altered by
+what the runs before it show. Runs happen on the owner's machine, and their
+logs stay out of git.
+
+1. **Trace (this change).** The unserved logger is widened as §9.4 says. The
+   last sentences of §8 step 6 are corrected. No slot is served. Proof:
+   compiled and unit tested. Clippy ran on Linux, and for the Windows
+   target by cross-check; CI runs clippy on Linux only. After it comes the
+   trace run, 60 s long, and the reading of the call sites.
+2. **Docs, after the trace run.** This section is updated from the trace
+   run: slot numbers, proven signatures and run numbers. No argument values
+   and no title addresses. The design gains two rules: lists are served
+   method by method or from fields, and packets are read only where the
+   title writes them. The README rows for the api, pm4 and d3d12 crates are
+   updated. The design's sentence on counting a draw whose pipeline is still
+   compiling is not changed. Any rewording of it is put to the owner as its
+   own item. Proof: read.
+3. **Pipeline identity.** `container::draw_entries` returns each entry's
+   stop table with its HLSL. The shader module shares descriptions and gives
+   each a number. The pipeline object becomes typed and keeps that number.
+   Proof: compiled and unit tested. In the game: memory for each pipeline is
+   measured.
+4. **Recording types. Gated on the trace run.** `anaconda_memory::list`
+   gains `Command`, `Span`, `Recording`, `Bound` and `draw_refusal`.
+   `Command` holds only variants whose method the trace run proved. If the
+   trace run shows draw state in fields, the draw command copies named field
+   ranges. `GpuMemory::replays_lists` is added and answers false. No api
+   edits. Proof: compiled and unit tested.
+5. **List handlers.** A child module of the device module holds the typed
+   list, the proven state methods, the draw method, reset and close.
+   `ANACONDA_DRAW_REPLAY` is registered (§9.7). Each recorded draw counts
+   `Hatch::DrawDropped` once. The device module gains one constant and one
+   vtable line for each served slot. Its list creator, close line, reset
+   line and their tests change once. Proof: unit tested. A run in the game
+   shows refusals, draws for each frame, and any new slots the title calls
+   once methods succeed.
+6. **Bounded draw dump.** The first 16 distinct pipelines drawn are logged:
+   bound state, root arguments, the bytes behind table values, and the
+   region of each address. Proof: a run in the game. It answers the launch
+   map, the target binding and the regions for each draw. Changes 10 to 12
+   do not start until the target binding is known.
+7. **Shader: memory header.** The header moves from t0 to the tail of the
+   launch block. A GPU test shows that a root SRV reads a buffer placed over
+   title memory. Proof: WARP tested, and the hardware test run locally. If
+   the GPU refuses, the fallback is a copied image, measured, and decided in
+   that change.
+8. **Shader: launch sources.** `Launch` gains the SGPR sources as data. The
+   launch block is built on `Layout::store`. An assumed map counts
+   `Hatch::ShaderApproximate`. Proof: unit tested. The packing check on the
+   title's shaders is a `require_game!` test.
+9. **Pipeline state.** The title's blend, rasteriser and depth-stencil state
+   are carried from the parsed stream into the host pipeline. This comes
+   before any replayed draw. A draw whose state is not carried is refused
+   and counted `Hatch::DrawDropped`. No new hatch. The
+   `ANACONDA_DRAW_PIPELINES` text is corrected. Proof: unit tested, and a
+   WARP pipeline test.
+10. **Replayer.** `GpuMemory::execute` and `frame` are added as plain data
+    and refuse by default. `execute` returns the draws made, the draws
+    refused and the draws that waited for a compile. The run summary prints
+    the last. The d3d12 replayer is owned by `TitleHeaps`. Proof: a WARP
+    replay test of one hand-built recording.
+11. **Queue execute.** The handler has a pure core, tested with a fake
+    `GpuMemory`. It blocks on the timeline fence. In the same change the
+    queue wait becomes real, as §9.6 says: a condition variable, or deferred
+    replay if the trace run showed same-thread signals after execute. A unit
+    test checks the order with a wait, an execute on one thread and a signal
+    on another. Proof: unit tested. A run in the game, with
+    `anaconda-measure` before and after.
+12. **Present-like handler.** `frame()` reads back the stops and the shown
+    target. Stops map to `Hatch::ShaderStopped`. Proof: a run in the game,
+    and a captured frame seen by a person. The capture stays out of git. The
+    window path comes after, counted `Hatch::PresentFallback`.
+13. **Disk cache.** Compiled shaders are cached under `ANACONDA_WORK`. The
+    key and path logic is pure and tested. A corrupt file is a miss.
+    Compiling happens outside the pipelines lock. Proof: a second run in the
+    game shows the waited-for-compile count at zero, and hitches are
+    measured.
