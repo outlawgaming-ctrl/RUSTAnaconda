@@ -8,14 +8,15 @@
 //! the same instruction.
 //!
 //! What the interpreter refuses whatever a wave holds is asked of it
-//! ([`Wave64::refusal`]) rather than decided again here; the four
+//! ([`Wave64::refusal`]) rather than decided again here; the five
 //! refusals that depend on a wave's values are tested by the shader.
 
-use crate::state::{Layout, Stop, EXEC, M0, SCC, VCC};
+use crate::state::{Layout, Slot, Stop, EXEC, M0, PRIM_MASK, SCC, VCC};
 use crate::Cost;
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{decode_wave, Encoding, Instruction, Modifiers, Operand, Value, Wave};
 use anaconda_wave::access::{vgpr, LaneSource, Register, Source, DWORD_BITS};
+use anaconda_wave::input::{Interpolated, NOT_THE_PRIM_MASK};
 use anaconda_wave::lanes::{
     dpp16_source, one_destination, swizzle_pattern, swizzle_source, DPP8_INACTIVE_SOURCE,
     PERMLANE_BOUND_CTRL, PERMLANE_FI, PERMUTE_ACROSS_HALVES, ROW_LANES,
@@ -116,6 +117,7 @@ impl<'a> Emitter<'a> {
                 self.vector(at, inst, name)
             }
             Encoding::Ds => self.data_share(at, inst, name),
+            Encoding::Vintrp => self.interpolated(inst, name),
             _ => None,
         };
         let Some(body) = body else {
@@ -185,6 +187,24 @@ impl<'a> Emitter<'a> {
         };
         successors.push(next);
         format!("if ({condition})\n{{\n{taken}}}\nelse\n{{\ngo = {next}u;\n}}\n")
+    }
+
+    /// A VINTRP instruction: every active lane takes its attribute value,
+    /// while M0 is the wave's primitive mask.
+    fn interpolated(&mut self, inst: &Instruction, name: &str) -> Option<Body> {
+        let read = Interpolated::of(inst, name).ok()?;
+        self.cost.lane_loops += 1;
+        let from = self.layout.slot(Slot::Attribute(read.attr, read.chan));
+        let dst = self.layout.vgpr(read.dst);
+        let mask_differs = format!(
+            "uint2 exec = pair(EXEC);\nif (nonzero(exec) && ld({M0}u) != ld({PRIM_MASK}u))\n{{\nrefused = true;\n}}\n"
+        );
+        let lane = format!("lane_result[lane] = ld({from}u + lane);\n");
+        Some(Body {
+            compute: mask_differs + &each_active_lane(&lane),
+            commit: format!("write_lanes({dst}u, exec);\n"),
+            refusal: Some(NOT_THE_PRIM_MASK),
+        })
     }
 
     /// The first dword of VGPR operand `op`'s lanes.

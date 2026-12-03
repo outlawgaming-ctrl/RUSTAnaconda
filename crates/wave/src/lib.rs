@@ -19,7 +19,8 @@
 //!
 //! It runs the instructions around the wave operations: the scalar ALU and
 //! compares on 32- and 64-bit values, program control, and the 32-bit
-//! integer vector ALU, and the pack of two single floats into half floats.
+//! integer vector ALU, the pack of two single floats into half floats, and
+//! a pixel shader's read of a flat attribute ([`input`]).
 //! Floating-point arithmetic, 16- and 64-bit vector
 //! operations, memory, exports and SDWA are refused for now.
 //!
@@ -28,7 +29,7 @@
 //! of the same instruction.
 //!
 //! The rules it runs by are public ([`access`], [`scalar`], [`vector`],
-//! [`lanes`]): what an operand names, the opcode tables and the lane a
+//! [`lanes`], [`input`]): what an operand names, the opcode tables and the lane a
 //! cross-lane operation reads. `anaconda-shader` lowers by them, so the
 //! shaders and their reference cannot come to differ on a rule.
 
@@ -36,6 +37,7 @@
 
 pub mod access;
 mod error;
+pub mod input;
 pub mod lanes;
 pub mod scalar;
 pub mod vector;
@@ -46,6 +48,7 @@ mod tests;
 pub use error::{Error, Refusal};
 
 use anaconda_rdna::{decode_wave, Encoding, Instruction, Wave, SGPR_LAST, VGPR_COUNT};
+use std::collections::BTreeMap;
 
 /// Lanes in a wave32 half.
 pub const HALF_LANES: usize = 32;
@@ -86,8 +89,13 @@ pub struct Wave64 {
     pub m0: u32,
     /// The scalar condition code.
     pub scc: bool,
+    /// The primitive mask a pixel shader's wave is launched with (see
+    /// [`input`]).
+    pub prim_mask: u32,
     /// The VGPRs of lanes 0..32, then of lanes 32..64.
     halves: [HalfLanes; HALVES],
+    /// The attributes set, by attribute and channel: each lane's value.
+    attributes: BTreeMap<(u8, u8), [u32; LANES]>,
 }
 
 /// The VGPRs of one half: `vgprs[reg][lane]`, `lane` counted within the
@@ -176,7 +184,9 @@ impl Wave64 {
             exec: 0,
             m0: 0,
             scc: false,
+            prim_mask: 0,
             halves: [half.clone(), half],
+            attributes: BTreeMap::new(),
         }
     }
 
@@ -238,9 +248,10 @@ impl Wave64 {
     /// modifier, or what an operand names. `None` when the interpreter runs
     /// it, which leaves only the refusals that depend on the wave's values
     /// ([`lanes::DPP8_INACTIVE_SOURCE`], [`lanes::PERMUTE_ACROSS_HALVES`],
-    /// [`vector::MASK_BIT_OF_DISABLED_LANE`] and [`vector::PACKED_NAN`]).
+    /// [`vector::MASK_BIT_OF_DISABLED_LANE`], [`vector::PACKED_NAN`] and
+    /// [`input::NOT_THE_PRIM_MASK`]).
     ///
-    /// Those four need an active lane, so running `inst` on a wave with
+    /// Those five need an active lane, so running `inst` on a wave with
     /// none finds exactly the others.
     pub fn refusal(inst: &Instruction) -> Option<Refusal> {
         Wave64::new().execute(inst).err()
@@ -258,6 +269,7 @@ impl Wave64 {
                 self.vector(inst, name).map(|()| Flow::Next)
             }
             Encoding::Ds => self.data_share(inst, name).map(|()| Flow::Next),
+            Encoding::Vintrp => self.interpolate(inst, name).map(|()| Flow::Next),
             _ => Err(Refusal::Opcode),
         }
     }

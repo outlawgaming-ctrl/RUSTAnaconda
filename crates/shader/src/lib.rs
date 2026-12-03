@@ -31,7 +31,7 @@ pub mod container;
 mod emit;
 mod state;
 
-pub use state::{Layout, Stop};
+pub use state::{Layout, Slot, Stop};
 
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_rdna::ErrorKind;
@@ -355,7 +355,7 @@ mod tests {
     fn only_what_the_program_reaches_is_lowered_and_only_its_vgprs_have_state() {
         // s_branch 1 over v_mov_b32 v9, 7 to v_mov_b32 v1, 7.
         let lowered = lower(&[0xbf82_0001, 0x7e12_0287, 0x7e02_0287, ENDPGM], STEP_LIMIT);
-        assert_eq!(lowered.layout.vgprs(), [1]);
+        assert_eq!(lowered.layout.slots(), [Slot::Vgpr(1)]);
         assert!(lowered.stops().is_empty());
         assert_eq!(
             lowered.cost,

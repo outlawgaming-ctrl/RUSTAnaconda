@@ -8,6 +8,7 @@
 //! time. The refusal table also holds words llvm-mc only disassembles, or
 //! refuses, and each such line says so.
 
+use crate::input::NOT_THE_PRIM_MASK;
 use crate::scalar::PURE;
 use crate::vector::{plain, COMPARES, LANEWISE, PACKED_NAN};
 use crate::{base_name, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES};
@@ -717,6 +718,122 @@ fn a_nan_in_an_active_lane_is_not_packed() {
 fn dpp_is_refused_on_the_pack_whatever_the_wave_holds() {
     let refusal = Refusal::Modifier("DPP on an opcode that refuses a value");
     assert_eq!(Wave64::refusal(&decoded(PACK_HALVES_DPP)), Some(refusal));
+}
+
+// --- A pixel shader's attributes ---------------------------------------------
+
+const ATTR0_X: Line = ("v_interp_mov_f32_e32 v2, p0, attr0.x", &[0xc80a0002]);
+const ATTR1_Y: Line = ("v_interp_mov_f32_e32 v1, p0, attr1.y", &[0xc8060502]);
+/// A primitive mask to launch a wave with.
+const PRIM_MASK: u32 = 0x8421_0c03;
+
+/// A wave launched with [`PRIM_MASK`] that has copied it to M0, as a pixel
+/// shader does first, with attr0.x = 500 + lane and attr1.y = 900 - lane.
+fn pixel_wave(exec: u64) -> Wave64 {
+    let mut wave = Wave64::new();
+    wave.exec = exec;
+    (wave.prim_mask, wave.m0) = (PRIM_MASK, PRIM_MASK);
+    fill(&mut wave, 1, |_| UNTOUCHED);
+    fill(&mut wave, 2, |_| UNTOUCHED);
+    for lane in 0..LANES {
+        wave.set_attribute(0, 0, lane, 500 + lane as u32);
+        wave.set_attribute(1, 1, lane, 900 - lane as u32);
+    }
+    wave
+}
+
+#[test]
+fn an_attribute_read_gives_each_active_lane_its_primitives_value() {
+    let exec = 0xf0f0_0000_8000_0005;
+    let active = |l: usize| exec >> l & 1 == 1;
+    let mut wave = pixel_wave(exec);
+    run(&mut wave, &[ATTR0_X, ATTR1_Y, ENDPGM]).unwrap();
+    expect(
+        &wave,
+        2,
+        |l| {
+            if active(l) {
+                500 + l as u32
+            } else {
+                UNTOUCHED
+            }
+        },
+    );
+    expect(
+        &wave,
+        1,
+        |l| {
+            if active(l) {
+                900 - l as u32
+            } else {
+                UNTOUCHED
+            }
+        },
+    );
+    assert_eq!(wave.m0, PRIM_MASK, "M0 is only read");
+
+    // The channel and the attribute both choose: attr0.y and attr1.x were
+    // never set, and one never set reads 0.
+    assert_eq!(wave.attribute(0, 1, 5), 0);
+    assert_eq!(wave.attribute(1, 0, 5), 0);
+    let attr0_y: Line = ("v_interp_mov_f32_e32 v2, p0, attr0.y", &[0xc80a0102]);
+    run(&mut wave, &[attr0_y, ENDPGM]).unwrap();
+    expect(&wave, 2, |l| if active(l) { 0 } else { UNTOUCHED });
+}
+
+#[test]
+fn an_attribute_is_not_read_while_m0_is_not_the_primitive_mask() {
+    let mut wave = pixel_wave(1 << 40);
+    wave.m0 = PRIM_MASK ^ 1;
+    let before = snapshot(&wave);
+    let stopped = refusal(run(&mut wave, &[ATTR0_X, ENDPGM]));
+    assert_eq!(stopped, NOT_THE_PRIM_MASK);
+    assert!(snapshot(&wave) == before, "wrote");
+
+    // No lane reads, so M0 is not asked about.
+    wave.exec = 0;
+    run(&mut wave, &[ATTR0_X, ENDPGM]).unwrap();
+    assert!(snapshot(&wave).5 == before.5, "wrote a VGPR");
+}
+
+#[test]
+fn interpolation_and_the_differences_are_refused_whatever_the_wave_holds() {
+    let cases: [(Line, Refusal); 6] = [
+        (
+            ("v_interp_mov_f32_e32 v2, p10, attr0.x", &[0xc80a0000]),
+            Refusal::Operand,
+        ),
+        (
+            ("v_interp_mov_f32_e32 v2, p20, attr0.x", &[0xc80a0001]),
+            Refusal::Operand,
+        ),
+        (
+            ("v_interp_mov_f32_e32 v2, p0, attr32.x", &[0xc80a8002]),
+            Refusal::Operand,
+        ),
+        (
+            ("v_interp_p1_f32_e32 v2, v0, attr0.x", &[0xc8080000]),
+            Refusal::Opcode,
+        ),
+        (
+            ("v_interp_p2_f32_e32 v2, v0, attr0.x", &[0xc8090000]),
+            Refusal::Opcode,
+        ),
+        (
+            (
+                "v_interp_mov_f32_e64 v2, p0, attr0.x",
+                &[0xd6020002, 0x00000400],
+            ),
+            Refusal::Opcode,
+        ),
+    ];
+    for (line, want) in cases {
+        let mut wave = pixel_wave(ALL_LANES);
+        let before = snapshot(&wave);
+        assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), want, "{}", line.0);
+        assert!(snapshot(&wave) == before, "{} wrote", line.0);
+        assert_eq!(Wave64::refusal(&decoded(line)), Some(want), "{}", line.0);
+    }
 }
 
 // --- Between the halves ----------------------------------------------------
@@ -1879,14 +1996,22 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
 }
 
 /// The translator asks [`Wave64::refusal`] what to refuse before any wave
-/// runs, so only the four refusals that need an active lane may depend on
+/// runs, so only the five refusals that need an active lane may depend on
 /// what a wave holds.
 #[test]
 fn only_a_refusal_that_needs_an_active_lane_depends_on_the_wave() {
     for (line, _, _) in LANEWISE_CASES {
         assert_eq!(Wave64::refusal(&decoded(*line)), None, "{}", line.0);
     }
-    for line in [DPP8_REVERSE, BPERMUTE, PERMUTE, DPP_CARRY_SHR, PACK_HALVES] {
+    for line in [
+        DPP8_REVERSE,
+        BPERMUTE,
+        PERMUTE,
+        DPP_CARRY_SHR,
+        PACK_HALVES,
+        ATTR0_X,
+        ATTR1_Y,
+    ] {
         assert_eq!(Wave64::refusal(&decoded(line)), None, "{}", line.0);
     }
 
