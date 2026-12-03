@@ -12,15 +12,12 @@ use super::queue::Queue;
 use crate::placement::Placement;
 use crate::upload_ring::{ring_to_make, texture_layout, Full, TextureLayout, UploadRing};
 use anaconda_window::Image;
-use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use windows::core::{s, PCSTR};
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
 };
 
 /// The frame texture's format: frame bytes as they are, RGBA8, no sRGB
@@ -165,41 +162,19 @@ pub fn committed(
 }
 
 /// Compiles one entry point of [`SHADER`].
-fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob, String> {
-    let mut code = None;
-    let mut errors = None;
-    // SAFETY: the source and names outlive the call; out pointers are to
-    // locals.
-    let r = unsafe {
-        D3DCompile(
-            SHADER.as_ptr() as *const c_void,
-            SHADER.len(),
-            s!("present"),
-            None,
-            None,
-            entry,
-            target,
-            D3DCOMPILE_OPTIMIZATION_LEVEL3,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
-    };
-    if let Err(e) = r {
-        let detail = errors.map(|b| blob_text(&b)).unwrap_or_default();
-        return Err(format!("cannot compile the present shader: {e} {detail}"));
-    }
-    code.ok_or_else(|| "D3DCompile gave no code".into())
+fn compile(entry: &str, target: &str) -> Result<ID3DBlob, String> {
+    super::draw::compile(SHADER, entry, target)
+        .map_err(|e| format!("cannot compile the present shader: {e}"))
 }
 
 /// A blob's bytes.
-fn blob_bytes(b: &ID3DBlob) -> &[u8] {
+pub(crate) fn blob_bytes(b: &ID3DBlob) -> &[u8] {
     // SAFETY: the blob owns this many bytes at this pointer while it lives.
     unsafe { std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()) }
 }
 
 /// A blob's bytes as text (compiler messages).
-fn blob_text(b: &ID3DBlob) -> String {
+pub(crate) fn blob_text(b: &ID3DBlob) -> String {
     String::from_utf8_lossy(blob_bytes(b)).into_owned()
 }
 
@@ -245,25 +220,7 @@ fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> 
         pStaticSamplers: &sampler,
         Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
     };
-    let mut blob = None;
-    let mut errors = None;
-    // SAFETY: desc and what it points to outlive the call.
-    unsafe {
-        D3D12SerializeRootSignature(
-            &desc,
-            D3D_ROOT_SIGNATURE_VERSION_1,
-            &mut blob,
-            Some(&mut errors),
-        )
-    }
-    .map_err(|e| {
-        let detail = errors.map(|b| blob_text(&b)).unwrap_or_default();
-        format!("cannot serialize the root signature: {e} {detail}")
-    })?;
-    let blob = blob.ok_or("no root signature blob")?;
-    // SAFETY: the blob holds a serialized root signature.
-    unsafe { device.CreateRootSignature(0, blob_bytes(&blob)) }
-        .map_err(|e| format!("cannot create the root signature: {e}"))
+    super::draw::created_root_signature(device, &desc, "root signature")
 }
 
 /// The pipeline: [`SHADER`] into a [`FRAME_FORMAT`] target, no blending,
@@ -272,49 +229,15 @@ fn pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
 ) -> Result<ID3D12PipelineState, String> {
-    let vs = compile(s!("vs"), s!("vs_5_0"))?;
-    let ps = compile(s!("ps"), s!("ps_5_0"))?;
-    let bytecode = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
-        // SAFETY: the blob lives until the pipeline is made.
-        pShaderBytecode: unsafe { b.GetBufferPointer() },
-        BytecodeLength: unsafe { b.GetBufferSize() },
+    let vs = compile("vs", "vs_5_0")?;
+    let ps = compile("ps", "ps_5_0")?;
+    let targets = super::draw::Targets {
+        formats: vec![FRAME_FORMAT],
+        depth: DXGI_FORMAT_UNKNOWN,
+        topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        samples: 1,
     };
-    let mut blend = D3D12_BLEND_DESC::default();
-    blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-        SrcBlend: D3D12_BLEND_ONE,
-        DestBlend: D3D12_BLEND_ZERO,
-        BlendOp: D3D12_BLEND_OP_ADD,
-        SrcBlendAlpha: D3D12_BLEND_ONE,
-        DestBlendAlpha: D3D12_BLEND_ZERO,
-        BlendOpAlpha: D3D12_BLEND_OP_ADD,
-        LogicOp: D3D12_LOGIC_OP_NOOP,
-        RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
-        ..Default::default()
-    };
-    let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-        // A borrowed pointer: not released when desc drops.
-        pRootSignature: unsafe { std::mem::transmute_copy(root) },
-        VS: bytecode(&vs),
-        PS: bytecode(&ps),
-        BlendState: blend,
-        SampleMask: D3D12_DEFAULT_SAMPLE_MASK,
-        RasterizerState: D3D12_RASTERIZER_DESC {
-            FillMode: D3D12_FILL_MODE_SOLID,
-            CullMode: D3D12_CULL_MODE_NONE,
-            DepthClipEnable: true.into(),
-            ..Default::default()
-        },
-        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-        NumRenderTargets: 1,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        ..Default::default()
-    };
-    desc.RTVFormats[0] = FRAME_FORMAT;
-    // SAFETY: desc and the blobs it points to outlive the call.
-    unsafe { device.CreateGraphicsPipelineState(&desc) }
+    super::draw::pipeline(device, root, &vs, &ps, &targets)
         .map_err(|e| format!("cannot create the present pipeline: {e}"))
 }
 

@@ -91,6 +91,7 @@ mod tests {
             sync: SyncMode::Vsync,
             debug: false,
             title_memory: Opening::FirstUse,
+            draw_pipelines: false,
         }
     }
 

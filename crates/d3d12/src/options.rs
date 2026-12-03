@@ -13,6 +13,8 @@ pub const SYNC_SWITCH: &str = "ANACONDA_D3D12_SYNC";
 pub const DEBUG_SWITCH: &str = "ANACONDA_D3D12_DEBUG";
 /// Switch choosing when the title's GPU-visible commits are opened.
 pub const TITLE_MEMORY_SWITCH: &str = "ANACONDA_TITLE_MEMORY_OPEN";
+/// Switch making host draw pipelines as the title makes graphics pipelines.
+pub const DRAW_PIPELINES_SWITCH: &str = "ANACONDA_DRAW_PIPELINES";
 
 /// How frames reach the window, from [`PRESENTER_SWITCH`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +91,8 @@ pub struct Options {
     pub debug: bool,
     /// When the title's GPU-visible commits are opened.
     pub title_memory: Opening,
+    /// Whether host draw pipelines are made, from [`DRAW_PIPELINES_SWITCH`].
+    pub draw_pipelines: bool,
 }
 
 impl Options {
@@ -108,6 +112,7 @@ impl Options {
             sync,
             debug: switches.flag(DEBUG_SWITCH),
             title_memory,
+            draw_pipelines: switches.flag(DRAW_PIPELINES_SWITCH),
         })
     }
 }
@@ -153,7 +158,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_d3d12_with_vsync_no_debug_layer_and_first_use_opening() {
+    fn defaults_are_d3d12_with_vsync_no_debug_layer_first_use_opening_and_no_draw_pipelines() {
         assert_eq!(
             Options::from_switches(&Switches::defaults()),
             Ok(Options {
@@ -161,6 +166,7 @@ mod tests {
                 sync: SyncMode::Vsync,
                 debug: false,
                 title_memory: Opening::FirstUse,
+                draw_pipelines: false,
             })
         );
     }
@@ -172,6 +178,7 @@ mod tests {
             (SYNC_SWITCH, "tearing"),
             (DEBUG_SWITCH, "1"),
             (TITLE_MEMORY_SWITCH, "commit"),
+            (DRAW_PIPELINES_SWITCH, "1"),
         ]);
         assert_eq!(
             Options::from_switches(&s),
@@ -180,6 +187,7 @@ mod tests {
                 sync: SyncMode::Tearing,
                 debug: true,
                 title_memory: Opening::AtCommit,
+                draw_pipelines: true,
             })
         );
     }

@@ -166,6 +166,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "When the title's GPU-visible memory is opened for the GPU (which makes it resident): on the GPU's first use of each commit, or every commit at once as it is made, to compare against.",
     },
     Switch {
+        name: "ANACONDA_DRAW_PIPELINES",
+        kind: Kind::Debug,
+        default: Default::Flag(false),
+        doc: "1: make a host draw pipeline (FXC and a D3D12 pipeline) for each graphics pipeline the title makes, and log whether it was made. Nothing is drawn with them yet; slows the start.",
+    },
+    Switch {
         name: "ANACONDA_REQUIRE_GPU",
         kind: Kind::Setup,
         default: Default::Flag(false),

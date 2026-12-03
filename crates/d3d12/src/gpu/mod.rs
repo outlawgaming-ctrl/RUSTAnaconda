@@ -4,6 +4,7 @@
 pub mod blit;
 mod commands;
 pub mod context;
+pub mod draw;
 pub mod event;
 pub mod offscreen;
 pub mod presenter;

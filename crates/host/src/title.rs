@@ -31,14 +31,15 @@ pub struct Ended {
 /// Loads and runs the executable at `path`, its stubs under `policy`
 /// writing their first calls to `sink`, placed as `placement` says, its
 /// package drive served from `game_dir` when given, its GPU memory opened
-/// as `opening` says, and ended at `limit` if it is still going.
+/// and its draw pipelines made as `gpu` says, and ended at `limit` if it is
+/// still going.
 pub fn run(
     path: &Path,
     policy: Policy,
     placement: Placement,
     sink: Sink,
     game_dir: Option<&Path>,
-    opening: anaconda_d3d12::Opening,
+    gpu: anaconda_d3d12::Options,
     limit: Option<Limit>,
 ) -> Result<Ended, String> {
     let at = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
@@ -67,9 +68,9 @@ pub fn run(
         loaded.set_game_dir(dir);
     }
     #[cfg(not(windows))]
-    let _ = opening;
+    let _ = gpu;
     #[cfg(windows)]
-    match title_gpu(opening) {
+    match title_gpu(gpu) {
         Ok(gpu) => loaded.set_gpu(gpu),
         Err(e) => eprintln!("no GPU for the title's memory, its GPU commits are counted: {e}"),
     }
@@ -96,18 +97,20 @@ pub fn run(
 }
 
 /// Where the title's GPU-visible commits go: the fastest hardware adapter,
-/// each region opened as `opening` says.
+/// each region opened, and draw pipelines made, as `options` says.
 #[cfg(windows)]
 fn title_gpu(
-    opening: anaconda_d3d12::Opening,
+    options: anaconda_d3d12::Options,
 ) -> Result<Arc<dyn anaconda_memory::GpuMemory>, String> {
     use anaconda_d3d12::gpu::title_memory::TitleHeaps;
     use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
     let gpu = GpuContext::new(&Adapter::enumerate(AdapterKind::Hardware, false)?)?;
-    Ok(Arc::new(TitleHeaps::with_opening(
-        gpu.device().clone(),
-        opening,
-    )))
+    let heaps = TitleHeaps::with_opening(gpu.device().clone(), options.title_memory);
+    Ok(Arc::new(if options.draw_pipelines {
+        heaps.with_draw_pipelines()
+    } else {
+        heaps
+    }))
 }
 
 fn outcome_text(outcome: &Outcome) -> String {
@@ -187,7 +190,7 @@ mod tests {
             Placement::Preferred,
             Box::new(|_| ()),
             None,
-            anaconda_d3d12::Opening::default(),
+            anaconda_d3d12::Options::from_switches(&anaconda_switch::Switches::defaults()).unwrap(),
             None,
         )
         .err()

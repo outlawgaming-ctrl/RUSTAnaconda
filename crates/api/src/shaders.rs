@@ -2,11 +2,15 @@
 //! pipeline creation (design.md §5 step 5): a line per shader for the run
 //! log, so a run shows which instructions the translator still owes the
 //! title's own shaders, and a line per graphics pipeline on whether its
-//! draw entries are made (docs/shader-draw-form.md §8 step 6). No host
-//! shader is built from them yet.
+//! draw entries are made (docs/shader-draw-form.md §8 step 6) and, where
+//! the run's GPU makes draw pipelines (`ANACONDA_DRAW_PIPELINES`), whether
+//! it made one from them.
 
+use anaconda_measure::Hatch;
+use anaconda_memory::DrawPipeline;
+use anaconda_native::with_run;
 use anaconda_pipeline::{parse, Blob, Stage, Subobject};
-use anaconda_shader::container::{draw_report, report};
+use anaconda_shader::container::{draw_entries, draw_line, report};
 use anaconda_shader::ColourFormat;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
@@ -85,7 +89,13 @@ pub(crate) fn of_stream(address: u64, size: u64) -> Vec<String> {
         Err(error) => return vec![format!("pipeline stream not parsed: {error}")],
     };
     let mut lines = Vec::new();
-    let (mut vertex, mut pixel, mut targets) = (None, None, &[][..]);
+    let (mut vertex, mut pixel) = (None, None);
+    let mut state = State {
+        targets: &[],
+        depth: 0,
+        topology: TRIANGLE,
+        samples: 1,
+    };
     for subobject in &pipeline.subobjects {
         match subobject {
             Subobject::Shader {
@@ -100,40 +110,92 @@ pub(crate) fn of_stream(address: u64, size: u64) -> Vec<String> {
                 }
             }
             Subobject::RenderTargetFormats { formats, count } => {
-                targets = formats.get(..*count as usize).unwrap_or(formats);
+                state.targets = formats.get(..*count as usize).unwrap_or(formats);
             }
+            Subobject::DepthStencilFormat(format) => state.depth = *format,
+            Subobject::PrimitiveTopology(topology) => state.topology = *topology,
+            Subobject::SampleDesc { count, .. } => state.samples = *count,
             _ => {}
         }
     }
     if let Some((vertex, pixel)) = vertex.zip(pixel) {
-        lines.push(of_draw(vertex, pixel, targets));
+        lines.push(of_draw(vertex, pixel, &state));
     }
     lines
 }
 
-/// The draw line of each vertex code, pixel code and target formats seen,
-/// so a pair of shaders many pipelines share is lowered once.
-type Draws = BTreeMap<(Vec<u8>, Vec<u8>, Vec<u32>), String>;
+/// D3D12's triangle topology type, a graphics pipeline's when its stream
+/// names none.
+const TRIANGLE: u32 = 3;
+
+/// What of a graphics pipeline's stream its host pipeline is made with,
+/// besides the shaders; as D3D12 numbers it.
+struct State<'a> {
+    /// Each render target's DXGI format.
+    targets: &'a [u32],
+    /// The depth target's DXGI format, 0 for none.
+    depth: u32,
+    topology: u32,
+    samples: u32,
+}
+
+/// The entries of each vertex code, pixel code and target formats seen, so
+/// a pair of shaders many pipelines share is lowered once.
+type Entries = (Result<String, String>, Result<String, String>);
+type Draws = BTreeMap<(Vec<u8>, Vec<u8>, Vec<u32>), Entries>;
 static DRAWS: Mutex<Draws> = Mutex::new(BTreeMap::new());
 
 /// The draw entries' line (docs/shader-draw-form.md §8 step 6) for a
-/// pipeline's vertex and pixel code drawing to render targets of the DXGI
-/// formats `targets`.
-fn of_draw(vertex: Blob, pixel: Blob, targets: &[u32]) -> String {
+/// pipeline's vertex and pixel code drawing with `state`, and, when the
+/// run's GPU makes draw pipelines, whether it made one from them.
+fn of_draw(vertex: Blob, pixel: Blob, state: &State<'_>) -> String {
+    let made = entries_of(vertex, pixel, state.targets).and_then(|(vertex, pixel)| {
+        let wanted = DrawPipeline {
+            vertex: &vertex,
+            pixel: &pixel,
+            targets: state.targets,
+            depth: state.depth,
+            topology: state.topology,
+            samples: state.samples,
+        };
+        let line = draw_line(&Ok(String::new()), &Ok(String::new()));
+        match with_run(|r| r.gpu()?.draw_pipeline(&wanted)).flatten() {
+            Some(Ok(n)) => Ok(format!("{line}; host pipeline {n}")),
+            Some(Err(e)) => Err(format!("{line}; host pipeline not made: {e}")),
+            None => Ok(line),
+        }
+    });
+    made.unwrap_or_else(|line| {
+        // Counted only where the run's GPU makes draw pipelines: elsewhere
+        // none is missing, none being asked for.
+        with_run(|r| {
+            if r.gpu().is_some_and(|gpu| gpu.makes_draw_pipelines()) {
+                r.hatches.add(Hatch::PipelineMissing);
+            }
+        });
+        line
+    })
+}
+
+/// The HLSL of the vertex and pixel entries of a pipeline's code drawing to
+/// render targets of the DXGI formats `targets`, or the line on why they are
+/// not made.
+fn entries_of(vertex: Blob, pixel: Blob, targets: &[u32]) -> Result<(String, String), String> {
     let code = title_bytes(vertex.address, vertex.len).zip(title_bytes(pixel.address, pixel.len));
-    let Some((vertex, pixel)) = code else {
-        return "draw entries: no readable code".to_string();
-    };
+    let (vertex, pixel) = code.ok_or("draw entries: no readable code")?;
     let formats: Option<Vec<_>> = targets.iter().map(|&f| export_format(f)).collect();
-    let Some(formats) = formats else {
-        return format!("draw entries: a target format of {targets:?} has no export format");
-    };
+    let formats = formats.ok_or_else(|| {
+        format!("draw entries: a target format of {targets:?} has no export format")
+    })?;
     let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
     let key = (vertex, pixel, targets.to_vec());
-    let line = draws
+    let (vertex, pixel) = draws
         .entry(key)
-        .or_insert_with_key(|(v, p, _)| draw_report(v, p, &formats));
-    line.clone()
+        .or_insert_with_key(|(v, p, _)| draw_entries(v, p, &formats));
+    match (vertex, pixel) {
+        (Ok(v), Ok(p)) => Ok((v.clone(), p.clone())),
+        (vertex, pixel) => Err(draw_line(vertex, pixel)),
+    }
 }
 
 /// The export format a pixel shader writes a render target of the DXGI
