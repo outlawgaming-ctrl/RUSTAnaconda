@@ -19,7 +19,9 @@
 //! `CreateDescriptorHeap`, as on the PC; a heap serves its description and
 //! start handles (slots 8 to 10). Run 34's showed slot 127 makes a
 //! committed resource and slot 25 is `GetResourceAllocationInfo` (buffer
-//! first). Every other method of every object is counted, and
+//! first). Run 35's showed slots 16, 39 and 41 make root signatures, query
+//! heaps and command signatures, and slot 74 registers a physical-page
+//! range. Every other method of every object is counted, and
 //! named once on stderr with its first call's arguments.
 //!
 //! The console's graphics objects keep their reference count in the object
@@ -51,7 +53,7 @@ const QUEUE_DESC_BYTES: usize = 16;
 const LIST_DESC_BYTES: usize = 16;
 
 /// The kinds of object, by index: their names on stderr.
-const KINDS: [&str; 7] = [
+const KINDS: [&str; 10] = [
     "device",
     "command queue",
     "command allocator",
@@ -59,6 +61,9 @@ const KINDS: [&str; 7] = [
     "command list",
     "resource",
     "descriptor heap",
+    "root signature",
+    "command signature",
+    "query heap",
 ];
 const DEVICE_KIND: usize = 0;
 const QUEUE_KIND: usize = 1;
@@ -67,6 +72,9 @@ const FENCE_KIND: usize = 3;
 const LIST_KIND: usize = 4;
 const RESOURCE_KIND: usize = 5;
 const HEAP_KIND: usize = 6;
+const ROOT_SIGNATURE_KIND: usize = 7;
+const COMMAND_SIGNATURE_KIND: usize = 8;
+const QUERY_HEAP_KIND: usize = 9;
 
 /// `AddRef` and `Release` on every object.
 const ADD_REF: usize = 1;
@@ -91,6 +99,16 @@ const CREATE_COMMITTED_RESOURCE: usize = 127;
 /// `GetResourceAllocationInfo(visible mask, count, descs)`, buffer first
 /// (run 34's call site).
 const GET_RESOURCE_ALLOCATION_INFO: usize = 25;
+/// From run 35's call sites, in the PC's shapes: `CreateRootSignature(node
+/// mask, bytes, size, riid, out)`, `CreateQueryHeap(desc, riid, out)` and
+/// `CreateCommandSignature(desc, root signature, riid, out)`.
+const CREATE_ROOT_SIGNATURE: usize = 16;
+const CREATE_QUERY_HEAP: usize = 39;
+const CREATE_COMMAND_SIGNATURE: usize = 41;
+/// The console's registration of a physical-page range with the device,
+/// from run 35's call site: `(address, page count, out)`. The title breaks
+/// when it fails.
+const REGISTER_PAGE_RANGE: usize = 74;
 /// A resource's `Map`, `Unmap` and `GetGPUVirtualAddress`, as on the PC.
 const MAP: usize = 8;
 const UNMAP: usize = 9;
@@ -398,7 +416,8 @@ struct Heap {
 
 /// The console's heap description (run 33): the PC's type, count, flags
 /// and node mask, then the memory the title gives the heap and its size,
-/// both zero when it gives none.
+/// both zero when it gives none. Some calls pass only the PC's 16 bytes
+/// (run 35), so the memory is taken only when its size is the heap's.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct HeapDesc {
@@ -427,7 +446,9 @@ extern "win64" fn create_descriptor_heap(
         return E_POINTER;
     };
     let [heap_type, count, flags, _] = desc.desc;
-    let start = if desc.address != 0 {
+    let given =
+        desc.address != 0 && desc.bytes == u64::from(count) * u64::from(increment(heap_type));
+    let start = if given {
         desc.address
     } else {
         let size = count as usize * increment(heap_type) as usize;
@@ -523,6 +544,66 @@ extern "win64" fn create_fence(
         format!("initial {initial:#x}, flags {flags:#x}"),
         out,
     )
+}
+
+/// `CreateRootSignature(nodeMask, bytes, size, riid, out)`.
+extern "win64" fn create_root_signature(
+    _this: *const Object,
+    node_mask: u32,
+    _bytes: *const c_void,
+    size: usize,
+    iid: *const [u8; 16],
+    out: *mut *const c_void,
+) -> u32 {
+    made(
+        ROOT_SIGNATURE_KIND,
+        iid,
+        format!("node mask {node_mask:#x}, {size} bytes"),
+        out,
+    )
+}
+
+/// `CreateQueryHeap(desc, riid, out)`: the description is the type, count
+/// and node mask.
+extern "win64" fn create_query_heap(
+    _this: *const Object,
+    desc: *const [u32; 3],
+    iid: *const [u8; 16],
+    out: *mut *const c_void,
+) -> u32 {
+    // SAFETY: the title's description, when not null.
+    let desc = unsafe { desc.as_ref() };
+    made(QUERY_HEAP_KIND, iid, format!("description {desc:?}"), out)
+}
+
+/// `CreateCommandSignature(desc, rootSignature, riid, out)`.
+extern "win64" fn create_command_signature(
+    _this: *const Object,
+    desc: *const [u8; 16],
+    root: *const c_void,
+    iid: *const [u8; 16],
+    out: *mut *const c_void,
+) -> u32 {
+    made(
+        COMMAND_SIGNATURE_KIND,
+        iid,
+        format!("description {:02x?}, root signature {root:p}", bytes(desc)),
+        out,
+    )
+}
+
+/// The console's physical-page range registration: taken and named.
+// shortcut: the GPU is not told of the range and `out` is left as the
+// title set it; the translator maps the range for the GPU (step 2).
+extern "win64" fn register_page_range(
+    _this: *const Object,
+    address: u64,
+    pages: u64,
+    _out: *mut c_void,
+) -> u32 {
+    with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+    eprintln!("[graphics] physical page range at {address:#x}, {pages:#x} pages, registered");
+    S_OK
 }
 
 /// `D3D12_HEAP_PROPERTIES`.
@@ -681,6 +762,10 @@ const fn device_vtable() -> Vtable {
     v.0[CREATE_RESOURCE_AT_ADDRESS] = create_resource_at_address as *const ();
     v.0[CREATE_COMMITTED_RESOURCE] = create_committed_resource as *const ();
     v.0[GET_RESOURCE_ALLOCATION_INFO] = get_resource_allocation_info as *const ();
+    v.0[CREATE_ROOT_SIGNATURE] = create_root_signature as *const ();
+    v.0[CREATE_QUERY_HEAP] = create_query_heap as *const ();
+    v.0[CREATE_COMMAND_SIGNATURE] = create_command_signature as *const ();
+    v.0[REGISTER_PAGE_RANGE] = register_page_range as *const ();
     v.0[CREATE_DESCRIPTOR_HEAP] = create_descriptor_heap as *const ();
     v.0[GET_DESCRIPTOR_HANDLE_INCREMENT_SIZE] = get_descriptor_handle_increment_size as *const ();
     v.0[SCHEDULE_FRAME_EVENT] = schedule_frame_event as *const ();
@@ -718,6 +803,9 @@ static VTABLES: [Vtable; KINDS.len()] = [
     list_vtable(),
     resource_vtable(),
     heap_vtable(),
+    kind_vtable::<ROOT_SIGNATURE_KIND>(),
+    kind_vtable::<COMMAND_SIGNATURE_KIND>(),
+    kind_vtable::<QUERY_HEAP_KIND>(),
 ];
 
 /// The device-creation call `(adapter, parameters, riid, out)`: the one device,
@@ -1120,6 +1208,49 @@ mod tests {
     }
 
     #[test]
+    fn root_signatures_query_heaps_command_signatures_and_page_ranges_are_taken() {
+        let device: *const c_void = (&DEVICE as *const Object).cast();
+        let null = std::ptr::null();
+        let mut out = null;
+        // SAFETY: the served slots' signatures.
+        let root: extern "win64" fn(
+            *const Object,
+            u32,
+            *const c_void,
+            usize,
+            *const [u8; 16],
+            *mut *const c_void,
+        ) -> u32 = unsafe { std::mem::transmute(slot(device, CREATE_ROOT_SIGNATURE)) };
+        assert_eq!(root(&DEVICE, 1, null, 64, &[0; 16], &mut out), S_OK);
+        assert!(!out.is_null());
+        let query: extern "win64" fn(
+            *const Object,
+            *const [u32; 3],
+            *const [u8; 16],
+            *mut *const c_void,
+        ) -> u32 = unsafe { std::mem::transmute(slot(device, CREATE_QUERY_HEAP)) };
+        assert_eq!(query(&DEVICE, &[1, 8, 1], &[0; 16], &mut out), S_OK);
+        let command: extern "win64" fn(
+            *const Object,
+            *const [u8; 16],
+            *const c_void,
+            *const [u8; 16],
+            *mut *const c_void,
+        ) -> u32 = unsafe { std::mem::transmute(slot(device, CREATE_COMMAND_SIGNATURE)) };
+        assert_eq!(command(&DEVICE, &[0; 16], null, &[0; 16], &mut out), S_OK);
+        assert_eq!(
+            command(&DEVICE, &[0; 16], null, &[0; 16], std::ptr::null_mut()),
+            E_POINTER
+        );
+        let range: extern "win64" fn(*const Object, u64, u64, *mut c_void) -> u32 =
+            unsafe { std::mem::transmute(slot(device, REGISTER_PAGE_RANGE)) };
+        assert_eq!(
+            range(&DEVICE, 0xdd_4780_0000, 0x185c0, std::ptr::null_mut()),
+            S_OK
+        );
+    }
+
+    #[test]
     fn a_descriptor_heap_answers_its_start_in_rax_and_uses_title_memory() {
         let device: *const c_void = (&DEVICE as *const Object).cast();
         // SAFETY: the served slot's signature.
@@ -1168,6 +1299,18 @@ mod tests {
         assert_eq!(create(&DEVICE, &given, &[0; 16], &mut heap), S_OK);
         assert_eq!(start(heap, GET_CPU_START), given.address);
         assert_eq!(start(heap, GET_GPU_START), given.address);
+
+        // Leftover bytes after a PC-sized description (run 35): host memory.
+        let stray = HeapDesc {
+            address: 0xffff_ffff_ffff_0000,
+            bytes: 0x461e_0401,
+            ..desc
+        };
+        assert_eq!(create(&DEVICE, &stray, &[0; 16], &mut heap), S_OK);
+        let host = start(heap, GET_CPU_START);
+        assert_ne!(host, stray.address);
+        // SAFETY: the heap's host memory, 64 descriptors of 32 bytes.
+        unsafe { *((host + 63 * 32) as *mut u64) = 1 };
     }
 
     #[test]

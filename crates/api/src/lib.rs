@@ -229,6 +229,12 @@ const USER: &[&str] = &[
 /// `vcruntime140.dll`'s memory and string functions, and the C language
 /// handler that runs the title's `__try`/`__except` scopes (bound
 /// directly, see [`DIRECT`]); its C++ exception machinery stays a stub.
+/// The console graphics runtime's functions the PC's `d3d12.dll` serves
+/// with the same signature (run 35).
+// shortcut: the console's root signature description is taken as the PC's;
+// a console-only field makes the host refuse it, which the title sees as a
+// failed call. Translate the description if a run shows one (step 4).
+const D3D12: &[&str] = &["D3D12SerializeVersionedRootSignature"];
 const VCRUNTIME: &[&str] = &[
     "__C_specific_handler",
     "memchr",
@@ -334,6 +340,11 @@ const RULES: &[Rule] = &[
         dlls: &["msvcp140.dll"],
         functions: Functions::AllBut(MSVCP_NOT),
         host: "msvcp140.dll",
+    },
+    Rule {
+        dlls: &["d3d12_xs.dll", "d3d12_x.dll"],
+        functions: Functions::Only(D3D12),
+        host: "d3d12.dll",
     },
     Rule {
         dlls: &["vcruntime140.dll"],
@@ -509,6 +520,7 @@ mod tests {
             CRT_LOCALE,
             CRT_TIME,
             USER,
+            D3D12,
             VCRUNTIME,
         ] {
             assert!(list.windows(2).all(|w| w[0] < w[1]), "{list:?}");
