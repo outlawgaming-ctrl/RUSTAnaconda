@@ -173,13 +173,28 @@ fn is_create(name: &str) -> bool {
         .is_some_and(|(_, function)| function == "CoCreateInstance")
 }
 
-/// Serves the title's `CoCreateInstance` import.
+/// `CoTaskMemFree(memory)`: the PC's, as the stand-in sound output and
+/// the PC's own objects give out its task memory (run 55).
+extern "win64" fn co_task_mem_free(memory: *mut c_void) {
+    crate::sound::os::task_free(memory);
+}
+
+fn is_task_free(name: &str) -> bool {
+    name.split_once('!')
+        .is_some_and(|(_, function)| function == "CoTaskMemFree")
+}
+
+/// Serves the title's `CoCreateInstance` and `CoTaskMemFree` imports.
 pub(crate) fn serve<'a>(table: &mut HostTable, dlls: impl IntoIterator<Item = &'a ImportDll>) {
     for slot in slots(dlls) {
         if is_create(&slot.name) {
             // SAFETY: the function's signature, one stack argument it reads
             // where the title puts it, and it lives as long as the program.
             unsafe { table.insert(&slot.name, co_create_instance as *const ()) };
+        } else if is_task_free(&slot.name) {
+            // SAFETY: the function's signature; it lives as long as the
+            // program.
+            unsafe { table.insert(&slot.name, co_task_mem_free as *const ()) };
         }
     }
 }
@@ -193,6 +208,8 @@ mod tests {
         assert!(is_create("combase.dll!CoCreateInstance"));
         assert!(is_create("api-ms-win-core-com-l1-1-0.dll!CoCreateInstance"));
         assert!(!is_create("combase.dll!CoInitializeEx"));
+        assert!(is_task_free("api-ms-win-core-com-l1-1-0.dll!CoTaskMemFree"));
+        assert!(!is_task_free("combase.dll!CoTaskMemAlloc"));
         let mut out: *const c_void = 8 as *const c_void;
         let null = std::ptr::null();
         assert_eq!(

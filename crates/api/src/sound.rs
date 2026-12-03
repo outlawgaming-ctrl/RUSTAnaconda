@@ -18,6 +18,7 @@ const S_OK: u32 = 0;
 const E_POINTER: u32 = 0x8000_4003;
 const E_NOINTERFACE: u32 = 0x8000_4002;
 const E_NOTIMPL: u32 = 0x8000_4001;
+const E_INVALIDARG: u32 = 0x8007_0057;
 /// `HRESULT_FROM_WIN32(ERROR_NOT_FOUND)`.
 const E_NOTFOUND: u32 = 0x8007_0490;
 const AUDCLNT_E_NOT_INITIALIZED: u32 = 0x8889_0001;
@@ -64,6 +65,12 @@ const IID_COLLECTION: [u8; 16] = guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E");
 const IID_DEVICE: [u8; 16] = guid("D666063F-1587-4E43-81F1-B948E807363F");
 const IID_AUDIO_CLIENT: [u8; 16] = guid("1CB9AD4C-DBFA-4C32-B178-C2F568A703B2");
 const IID_RENDER_CLIENT: [u8; 16] = guid("F294ACFC-3146-4483-A7BF-ADDCA7C260E2");
+const IID_SPATIAL_CLIENT: [u8; 16] = guid("BBF8E066-AAAA-49BE-9A4D-FD2A858EA27F");
+const IID_FORMAT_ENUMERATOR: [u8; 16] = guid("DCDAA858-895A-4A22-A5EB-67BDA506096D");
+const IID_SPATIAL_STREAM_BASE: [u8; 16] = guid("FEAAF403-C1D8-450D-AA05-E0CCEE7502A8");
+const IID_SPATIAL_STREAM: [u8; 16] = guid("BAB5F473-B423-477B-85F5-B5A332A04153");
+const IID_SPATIAL_OBJECT_BASE: [u8; 16] = guid("CCE0B8F2-8D4D-4EFB-A8CF-3D6ECF1C30E0");
+const IID_SPATIAL_OBJECT: [u8; 16] = guid("DDE28967-521B-46E5-8F00-BD6F2BC8AB1D");
 const IEEE_FLOAT: [u8; 16] = guid("00000003-0000-0010-8000-00AA00389B71");
 
 /// The stand-in's endpoint id, as `GetId` gives it.
@@ -78,7 +85,7 @@ struct Object {
 unsafe impl Sync for Object {}
 unsafe impl Send for Object {}
 
-/// The five objects, one each, made on first use.
+/// The nine objects, one each, made on first use.
 // shortcut: one endpoint and one client for the process; a title that opens
 // two streams would share one clock. Give each Activate its own client if a
 // run shows a second.
@@ -88,13 +95,17 @@ struct Objects {
     device: Object,
     client: Object,
     render: Object,
+    spatial: Object,
+    formats: Object,
+    spatial_stream: Object,
+    spatial_object: Object,
 }
 
 static OBJECTS: OnceLock<Box<Objects>> = OnceLock::new();
 // shortcut: process-wide, as the objects are (see `Objects`).
-static TABLES: OnceLock<[Vec<usize>; 5]> = OnceLock::new();
+static TABLES: OnceLock<[Vec<usize>; 9]> = OnceLock::new();
 
-fn tables() -> &'static [Vec<usize>; 5] {
+fn tables() -> &'static [Vec<usize>; 9] {
     TABLES.get_or_init(|| {
         let unknown = |qi: usize| {
             vec![
@@ -155,6 +166,50 @@ fn tables() -> &'static [Vec<usize>; 5] {
                     release_buffer as *const () as usize,
                 ],
             ),
+            with(
+                unknown(spatial_qi as *const () as usize),
+                &[
+                    static_position as *const () as usize,
+                    native_mask as *const () as usize,
+                    zero_count as *const () as usize,
+                    format_enumerator as *const () as usize,
+                    max_frames as *const () as usize,
+                    ok_0 as *const () as usize,
+                    ok_0 as *const () as usize,
+                    activate_stream as *const () as usize,
+                ],
+            ),
+            with(
+                unknown(formats_qi as *const () as usize),
+                &[
+                    one_count as *const () as usize,
+                    object_format as *const () as usize,
+                ],
+            ),
+            with(
+                unknown(spatial_stream_qi as *const () as usize),
+                &[
+                    zero_count as *const () as usize,
+                    no_service as *const () as usize,
+                    start as *const () as usize,
+                    stop as *const () as usize,
+                    reset as *const () as usize,
+                    begin_update as *const () as usize,
+                    ok_0 as *const () as usize,
+                    activate_object as *const () as usize,
+                ],
+            ),
+            with(
+                unknown(spatial_object_qi as *const () as usize),
+                &[
+                    object_buffer as *const () as usize,
+                    ok_0 as *const () as usize,
+                    is_active as *const () as usize,
+                    zero_count as *const () as usize,
+                    ok_0 as *const () as usize,
+                    ok_0 as *const () as usize,
+                ],
+            ),
         ]
     })
 }
@@ -177,6 +232,18 @@ fn objects() -> &'static Objects {
             },
             render: Object {
                 methods: t[4].as_ptr(),
+            },
+            spatial: Object {
+                methods: t[5].as_ptr(),
+            },
+            formats: Object {
+                methods: t[6].as_ptr(),
+            },
+            spatial_stream: Object {
+                methods: t[7].as_ptr(),
+            },
+            spatial_object: Object {
+                methods: t[8].as_ptr(),
             },
         })
     })
@@ -329,7 +396,8 @@ extern "win64" fn item(_: *const c_void, index: u32, out: *mut *const c_void) ->
     give(out, &objects().device)
 }
 
-/// `IMMDevice::Activate(iid, context, params, out)`: the audio client.
+/// `IMMDevice::Activate(iid, context, params, out)`: the audio client, or
+/// the spatial audio client (run 55).
 extern "win64" fn activate(
     _: *const c_void,
     iid: *const [u8; 16],
@@ -337,6 +405,11 @@ extern "win64" fn activate(
     _params: *const c_void,
     out: *mut *const c_void,
 ) -> u32 {
+    // SAFETY: the title's interface id, when not null.
+    if unsafe { iid.as_ref() } == Some(&IID_SPATIAL_CLIENT) {
+        eprintln!("[sound] spatial audio client");
+        return give(out, &objects().spatial);
+    }
     query(iid, &[IID_AUDIO_CLIENT], &objects().client, out)
 }
 
@@ -624,17 +697,195 @@ extern "win64" fn release_buffer(_: *const c_void, frames: u32, _flags: u32) -> 
     S_OK
 }
 
+/// Writes `value` through `out`, or `E_POINTER`.
+fn put<T>(out: *mut T, value: T) -> u32 {
+    // SAFETY: the title's out-pointer, when not null.
+    match unsafe { out.as_mut() } {
+        Some(out) => {
+            *out = value;
+            S_OK
+        }
+        None => E_POINTER,
+    }
+}
+
+extern "win64" fn ok_0(_: *const c_void) -> u32 {
+    S_OK
+}
+
+extern "win64" fn zero_count(_: *const c_void, out: *mut u32) -> u32 {
+    put(out, 0)
+}
+
+extern "win64" fn one_count(_: *const c_void, out: *mut u32) -> u32 {
+    put(out, 1)
+}
+
+// The spatial audio objects (run 55): the title activates
+// `ISpatialAudioClient` on the endpoint and renders through static
+// channel objects. Each period its event wakes it; it begins an update,
+// writes each object's buffer and ends it. The samples play nowhere.
+
+extern "win64" fn spatial_qi(
+    _: *const c_void,
+    iid: *const [u8; 16],
+    out: *mut *const c_void,
+) -> u32 {
+    query(iid, &[IID_SPATIAL_CLIENT], &objects().spatial, out)
+}
+
+extern "win64" fn formats_qi(
+    _: *const c_void,
+    iid: *const [u8; 16],
+    out: *mut *const c_void,
+) -> u32 {
+    query(iid, &[IID_FORMAT_ENUMERATOR], &objects().formats, out)
+}
+
+const STREAM_IDS: [[u8; 16]; 2] = [IID_SPATIAL_STREAM_BASE, IID_SPATIAL_STREAM];
+
+extern "win64" fn spatial_stream_qi(
+    _: *const c_void,
+    iid: *const [u8; 16],
+    out: *mut *const c_void,
+) -> u32 {
+    query(iid, &STREAM_IDS, &objects().spatial_stream, out)
+}
+
+extern "win64" fn spatial_object_qi(
+    _: *const c_void,
+    iid: *const [u8; 16],
+    out: *mut *const c_void,
+) -> u32 {
+    let ids = [IID_SPATIAL_OBJECT_BASE, IID_SPATIAL_OBJECT];
+    query(iid, &ids, &objects().spatial_object, out)
+}
+
+/// `GetStaticObjectPosition(type, x, y, z)`: every channel at the
+/// listener, as nothing is heard.
+extern "win64" fn static_position(
+    _: *const c_void,
+    _type: u32,
+    x: *mut f32,
+    y: *mut f32,
+    z: *mut f32,
+) -> u32 {
+    put(x, 0.0) | put(y, 0.0) | put(z, 0.0)
+}
+
+/// `GetNativeStaticObjectTypeMask(mask)`: front left and right.
+extern "win64" fn native_mask(_: *const c_void, out: *mut u32) -> u32 {
+    put(out, 0x6)
+}
+
+extern "win64" fn format_enumerator(_: *const c_void, out: *mut *const c_void) -> u32 {
+    give(out, &objects().formats)
+}
+
+/// Frames a period at 48 kHz.
+const OBJECT_FRAMES: u32 = RATE / 100;
+
+/// `GetMaxFrameCount(format, frames)`.
+extern "win64" fn max_frames(_: *const c_void, _format: *const u8, out: *mut u32) -> u32 {
+    put(out, OBJECT_FRAMES)
+}
+
+/// Mono 32-bit float at 48 kHz, a `WAVEFORMATEX` the enumerator owns.
+static OBJECT_FORMAT: [u8; 18] = [
+    3, 0, 1, 0, 0x80, 0xbb, 0, 0, 0x00, 0xee, 0x02, 0, 4, 0, 32, 0, 0, 0,
+];
+
+/// `IAudioFormatEnumerator::GetFormat(index, format)`.
+extern "win64" fn object_format(_: *const c_void, _index: u32, out: *mut *const u8) -> u32 {
+    put(out, OBJECT_FORMAT.as_ptr())
+}
+
+/// `ActivateSpatialAudioStream(params, iid, stream)`: params is a
+/// `PROPVARIANT` blob of activation parameters, its channel mask at +8 and
+/// its event at +24.
+extern "win64" fn activate_stream(
+    _: *const c_void,
+    params: *const u8,
+    iid: *const [u8; 16],
+    out: *mut *const c_void,
+) -> u32 {
+    if params.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: a PROPVARIANT: the blob's size at +8, its data at +16.
+    let (size, blob) = unsafe {
+        (
+            params.add(8).cast::<u32>().read_unaligned(),
+            params.add(16).cast::<*const u8>().read_unaligned(),
+        )
+    };
+    if blob.is_null() || size < 0x20 {
+        eprintln!("[sound] not served: spatial stream parameters of {size} bytes");
+        return E_INVALIDARG;
+    }
+    // SAFETY: the activation parameters, `size` bytes, at least 0x20.
+    let (mask, event) = unsafe {
+        (
+            blob.add(8).cast::<u32>().read_unaligned(),
+            blob.add(24).cast::<usize>().read_unaligned(),
+        )
+    };
+    eprintln!("[sound] spatial stream: channel mask {mask:#x}, event {event:#x}");
+    *STREAM.lock().unwrap() = Stream {
+        initialised: true,
+        rate: RATE,
+        frames: OBJECT_FRAMES,
+        event,
+        ..Stream::default()
+    };
+    query(iid, &STREAM_IDS, &objects().spatial_stream, out)
+}
+
+/// `GetService(iid, service)`: none.
+extern "win64" fn no_service(
+    _: *const c_void,
+    iid: *const [u8; 16],
+    out: *mut *const c_void,
+) -> u32 {
+    query(iid, &[], &objects().spatial_stream, out)
+}
+
+/// `BeginUpdatingAudioObjects(dynamic, frames)`: no dynamic objects.
+extern "win64" fn begin_update(_: *const c_void, dynamic: *mut u32, frames: *mut u32) -> u32 {
+    put(dynamic, 0) | put(frames, OBJECT_FRAMES)
+}
+
+/// `ActivateSpatialAudioObject(type, object)`: one object for every channel.
+extern "win64" fn activate_object(_: *const c_void, _type: u32, out: *mut *const c_void) -> u32 {
+    give(out, &objects().spatial_object)
+}
+
+/// `GetBuffer(buffer, bytes)`: one period of mono float, shared by every
+/// channel and never played.
+extern "win64" fn object_buffer(_: *const c_void, buffer: *mut *mut u8, bytes: *mut u32) -> u32 {
+    static SAMPLES: OnceLock<usize> = OnceLock::new();
+    let samples = *SAMPLES.get_or_init(|| {
+        Box::leak(vec![0f32; OBJECT_FRAMES as usize].into_boxed_slice()).as_mut_ptr() as usize
+    });
+    put(buffer, samples as *mut u8) | put(bytes, OBJECT_FRAMES * 4)
+}
+
+extern "win64" fn is_active(_: *const c_void, out: *mut i32) -> u32 {
+    put(out, 1)
+}
+
 #[cfg(windows)]
-mod os {
+pub(crate) mod os {
     use std::ffi::c_void;
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     use windows_sys::Win32::System::Threading::SetEvent;
 
     type Alloc = unsafe extern "system" fn(usize) -> *mut c_void;
+    type Free = unsafe extern "system" fn(*mut c_void);
     type Export = unsafe extern "system" fn() -> isize;
 
     /// `CoTaskMemAlloc`, as callers free with `CoTaskMemFree`.
-    pub(super) fn task_alloc(bytes: usize) -> Option<*mut c_void> {
+    pub(crate) fn task_alloc(bytes: usize) -> Option<*mut c_void> {
         let name: Vec<u16> = "combase.dll".encode_utf16().chain([0]).collect();
         // SAFETY: a NUL-ended system DLL name, kept loaded.
         let module = unsafe { LoadLibraryW(name.as_ptr()) };
@@ -653,6 +904,24 @@ mod os {
         (!memory.is_null()).then_some(memory)
     }
 
+    /// `CoTaskMemFree`, for memory the title or the PC made with
+    /// `CoTaskMemAlloc`.
+    pub(crate) fn task_free(memory: *mut c_void) {
+        let name: Vec<u16> = "combase.dll".encode_utf16().chain([0]).collect();
+        // SAFETY: a NUL-ended system DLL name, kept loaded.
+        let module = unsafe { LoadLibraryW(name.as_ptr()) };
+        if module.is_null() {
+            return;
+        }
+        // SAFETY: a loaded module and a NUL-ended name.
+        let Some(free) = (unsafe { GetProcAddress(module, c"CoTaskMemFree".as_ptr().cast()) })
+        else {
+            return;
+        };
+        // SAFETY: the export's type; null is allowed.
+        unsafe { std::mem::transmute::<Export, Free>(free)(memory) };
+    }
+
     /// Signals the title's event handle.
     pub(super) fn set_event(event: usize) {
         // SAFETY: the handle the title gave `SetEventHandle`.
@@ -661,16 +930,19 @@ mod os {
 }
 
 #[cfg(not(windows))]
-mod os {
+pub(crate) mod os {
     use std::ffi::c_void;
 
-    pub(super) fn task_alloc(bytes: usize) -> Option<*mut c_void> {
+    pub(crate) fn task_alloc(bytes: usize) -> Option<*mut c_void> {
         Some(
             Box::leak(vec![0u8; bytes].into_boxed_slice())
                 .as_mut_ptr()
                 .cast(),
         )
     }
+
+    // shortcut: the test build's task memory is leaked, never freed.
+    pub(crate) fn task_free(_: *mut c_void) {}
 
     pub(super) fn set_event(_: usize) {}
 }
@@ -717,8 +989,12 @@ mod tests {
         assert_eq!(listed(RENDER, 0x4), 0, "only active");
     }
 
+    /// The stream is process-wide: its tests take turns.
+    static TURN: Mutex<()> = Mutex::new(());
+
     #[test]
     fn the_endpoint_opens_a_client_that_takes_samples() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
         type Qi = extern "win64" fn(*const c_void, *const [u8; 16], *mut *const c_void) -> u32;
         let e = enumerator();
         // SAFETY: the stand-in's own objects and tables.
@@ -762,6 +1038,54 @@ mod tests {
         assert_eq!(
             get_buffer(render, 960, &mut data),
             AUDCLNT_E_BUFFER_TOO_LARGE
+        );
+    }
+
+    #[test]
+    fn the_endpoint_opens_a_spatial_stream_of_static_objects() {
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut device: *const c_void = std::ptr::null();
+        assert_eq!(default_endpoint(enumerator(), RENDER, 0, &mut device), S_OK);
+        let mut spatial: *const c_void = std::ptr::null();
+        let null = std::ptr::null();
+        assert_eq!(
+            activate(device, &IID_SPATIAL_CLIENT, 0x17, null, &mut spatial),
+            S_OK
+        );
+        let mut formats: *const c_void = std::ptr::null();
+        assert_eq!(format_enumerator(spatial, &mut formats), S_OK);
+        let mut format: *const u8 = std::ptr::null();
+        assert_eq!(object_format(formats, 0, &mut format), S_OK);
+        // SAFETY: the stand-in's own format, 18 bytes.
+        assert_eq!(
+            unsafe { format.add(4).cast::<u32>().read_unaligned() },
+            RATE
+        );
+        let mut blob = [0u8; 0x28];
+        blob[24..32].copy_from_slice(&7usize.to_le_bytes());
+        let mut params = [0u8; 24];
+        params[..2].copy_from_slice(&0x41u16.to_le_bytes());
+        params[8..12].copy_from_slice(&0x28u32.to_le_bytes());
+        params[16..24].copy_from_slice(&(blob.as_ptr() as usize).to_le_bytes());
+        let mut stream: *const c_void = std::ptr::null();
+        assert_eq!(
+            activate_stream(spatial, params.as_ptr(), &IID_SPATIAL_STREAM, &mut stream),
+            S_OK
+        );
+        assert_eq!(STREAM.lock().unwrap().event, 7);
+        let (mut dynamic, mut frames) = (9, 0);
+        assert_eq!(begin_update(stream, &mut dynamic, &mut frames), S_OK);
+        assert_eq!((dynamic, frames), (0, 480));
+        let mut object: *const c_void = std::ptr::null();
+        assert_eq!(activate_object(stream, 0x2, &mut object), S_OK);
+        let (mut buffer, mut bytes) = (std::ptr::null_mut(), 0);
+        assert_eq!(object_buffer(object, &mut buffer, &mut bytes), S_OK);
+        assert!(!buffer.is_null());
+        assert_eq!(bytes, 480 * 4);
+        let mut unknown: *const c_void = std::ptr::null();
+        assert_eq!(
+            activate(device, &[3; 16], 0x17, null, &mut unknown),
+            E_NOINTERFACE
         );
     }
 }
