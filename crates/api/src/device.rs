@@ -867,9 +867,10 @@ struct TextureComputer {
 
 /// The console's texture computer: `XGCreateTextureComputer(desc, out)`
 /// (run 37's call site).
-// shortcut: the computer answers no size or offset question yet, and lays
-// textures out as packed rows whatever mode was asked for; it takes the
-// console's layout rules when `anaconda-texture` holds them (step 6).
+// shortcut: the computer answers no size or offset question yet, and copies
+// only into the rows layout (layout 0 or mode 0); a texture in another mode
+// gets no data, counted. It takes the console's layout rules when
+// `anaconda-texture` holds them (step 6).
 extern "win64" fn xg_create_texture_computer(
     desc: *const [u8; DESCRIPTION_BYTES],
     out: *mut *const c_void,
@@ -916,8 +917,10 @@ extern "win64" fn copy_into_subresource(
         _ => None,
     };
     let lengths = place.and_then(|place| {
-        let source_len = usize::try_from(place.source_len(row_pitch, slice_pitch)?).ok()?;
-        let end = usize::try_from(place.offset.checked_add(place.size())?).ok()?;
+        // A slice is at most `isize::MAX` bytes.
+        let len = |bytes: u64| isize::try_from(bytes).ok().map(isize::unsigned_abs);
+        let source_len = len(place.source_len(row_pitch, slice_pitch)?)?;
+        let end = len(place.offset.checked_add(place.size())?)?;
         Some((place, source_len, end))
     });
     let Some((place, source_len, end)) = lengths.filter(|_| !destination.is_null()) else {
@@ -1871,6 +1874,12 @@ mod tests {
             S_OK
         );
         assert_eq!(copy(computer, to, 0, 0, std::ptr::null(), 3, 0), E_POINTER);
+        // Nor a texture past the largest slice: 2^63 R8 texels in a row.
+        let mut huge = desc;
+        (huge[16], huge[23], huge[24], huge[30]) = (0, 0x80, 1, 1);
+        let mut longest = null;
+        assert_eq!(xg_create_texture_computer(&huge, &mut longest), S_OK);
+        assert_eq!(copy(longest, to, 0, 0, wrong.as_ptr(), 1 << 63, 0), S_OK);
         // Nor in a mode that is not rows, or a format with no size.
         for (at, value) in [(44, 5), (32, 0)] {
             let mut other = desc;
