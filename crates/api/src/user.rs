@@ -242,9 +242,9 @@ mod tests {
         let (send, receive) = mpsc::channel();
         *DONE.lock().unwrap() = Some(send);
         let block = Box::leak(Box::new(Block {
-            queue: 0,
             context: 0x5150,
             callback: Some(routine),
+            ..Block::default()
         }));
         let add: extern "win64" fn(*const Interface, u32, *mut Block) -> i32 =
             method(interface(), 7);

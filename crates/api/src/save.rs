@@ -5,9 +5,10 @@
 //!
 //! The slots follow the order of the public `XGameSave.h` functions, from
 //! `XGameSaveInitializeProvider` at slot 3; slots 4 to 6 fit the shapes run
-//! 70 saw. Only opening and closing the provider is served: every
-//! container, blob and update call stays refused and counted, so the next
-//! run names the one the title needs.
+//! 70 saw. Opening and closing the provider is served, and run 71's first
+//! operation finds no containers: every other container, blob and update
+//! call stays refused and counted, so the next run names the one the title
+//! needs.
 
 use crate::runtime::{table, Interface, E_INVALIDARG, SLOTS, S_OK};
 use crate::sound::guid;
@@ -88,6 +89,22 @@ extern "win64" fn close_provider(_: *const Interface, _provider: usize) -> i32 {
     S_OK
 }
 
+/// Slot 13, `(provider, name, context, callback)`: run 71's first save
+/// operation, through `XAsyncRun`. Its shape fits
+/// `XGameSaveEnumerateContainerInfoByName`, a guess from the shape. No
+/// container is kept, so none is found and the callback is never called.
+/// Counted.
+extern "win64" fn enumerate_by_name(
+    _: *const Interface,
+    _provider: usize,
+    _name: *const c_char,
+    _context: usize,
+    _callback: usize,
+) -> i32 {
+    with_run(|r| r.hatches.add(Hatch::SaveNotKept));
+    S_OK
+}
+
 /// The save interface.
 pub(crate) fn interface() -> &'static Interface {
     static METHODS: OnceLock<[usize; SLOTS]> = OnceLock::new();
@@ -98,6 +115,7 @@ pub(crate) fn interface() -> &'static Interface {
                 (4, initialize_provider_async as *const ()),
                 (5, initialize_provider_result as *const ()),
                 (6, close_provider as *const ()),
+                (13, enumerate_by_name as *const ()),
             ])
         }),
     })
@@ -142,15 +160,17 @@ mod tests {
         let (send, receive) = mpsc::channel();
         *DONE.lock().unwrap() = Some(send);
         let block = Box::leak(Box::new(Block {
-            queue: 0,
-            context: 0,
             callback: Some(routine),
+            ..Block::default()
         }));
         let open: extern "win64" fn(*const Interface, usize, *const c_char, u8, *mut Block) -> i32 =
             method(interface(), 4);
         assert_eq!(open(interface(), 1, c"x".as_ptr(), 0, block), S_OK);
         let p = receive.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(p, provider());
+        let find: extern "win64" fn(*const Interface, usize, *const c_char, usize, usize) -> i32 =
+            method(interface(), 13);
+        assert_eq!(find(interface(), p, c"x".as_ptr(), 0, 0), S_OK);
         let close: extern "win64" fn(*const Interface, usize) -> i32 = method(interface(), 6);
         assert_eq!(close(interface(), p), S_OK);
     }

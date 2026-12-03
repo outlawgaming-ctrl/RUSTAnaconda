@@ -179,8 +179,9 @@ pub enum Hatch {
     /// user added. Stays while the host serves no account.
     UserStandIn,
     /// The title opened its save provider and got one with nothing behind
-    /// it: no save it writes is kept past the run. Counted once per
-    /// provider opened. Removed when saves are kept on disk.
+    /// it: no save it writes is kept past the run, and a look for its
+    /// containers finds none. Counted once per provider opened and per
+    /// look. Removed when saves are kept on disk.
     SaveNotKept,
 }
 
