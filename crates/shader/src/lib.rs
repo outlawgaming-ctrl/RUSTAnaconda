@@ -152,9 +152,10 @@ pub fn lower(program: &[u32], step_limit: u32) -> Lowered {
 ///
 /// Each instruction is a function of its own (`at_` and its dword), which
 /// gives where the wave goes next and whether it stops, and a case only
-/// takes that pair. FXC fails ("internal error: l-value expected") on an
-/// assignment, from inside a block of a case, to a variable the loop
-/// carries.
+/// takes that pair. The switch is marked `[branch]`: left to choose, FXC
+/// tries to flatten it and fails ("internal error: l-value expected") on
+/// programs with several conditional branches, and on an assignment from
+/// inside a block of a case to a variable the loop carries.
 const MAIN_START: &str = "
 [numthreads(1, 1, 1)]
 void main(uint3 wave : SV_DispatchThreadID)
@@ -173,7 +174,7 @@ else
 {
 steps++;
 uint2 next = uint2(pc, NO_CASE);
-switch (pc)
+[branch] switch (pc)
 {
 ";
 
