@@ -257,7 +257,11 @@ one turn, so a vector instruction costs one lane's work. What remains:
    by `export::meaning`'s rules in HLSL; a stopped or meaningless lane
    gives a NaN position or is discarded, uncounted until step 5. The WARP
    test prints each entry's compile times past the harness's capture.
-4. The draw test on WARP.
+4. The draw test on WARP. **Done:** crates/shader/tests/warp/draw.rs
+   draws the vertex and pixel shapes as points and a triangle into a
+   float target and compares it with `export::meaning` of the
+   interpreter's exports; a pixel's inputs follow the vertex's outputs
+   by register, so a pixel that skips a parameter is step 6's.
 5. The stops buffer, its hatch count and the feature level.
 6. `anaconda-api`: host pipelines from the translated shaders in place of
    the pipeline-state stand-ins, with the launch block filled from the
