@@ -2,20 +2,20 @@
 //! Scalar state belongs to the wave, so these see all 64 bits of a lane
 //! mask.
 
-use crate::access::{DWORD_BITS, LOW_DWORD};
+use crate::access::{Register, DWORD_BITS, LOW_DWORD};
 use crate::{Flow, Refusal, Wave64, LANES, QUAD_LANES};
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{Instruction, Operand, Special, Value};
 
 /// What `s_ff*` and `s_flbit*` give when no bit is found: -1.
-const NOT_FOUND: u64 = LOW_DWORD;
+pub const NOT_FOUND: u64 = LOW_DWORD;
 /// One quad's bits in a lane mask.
 const QUAD_BITS: u64 = (1 << QUAD_LANES) - 1;
 
 /// A scalar operation: its result and new SCC (`None`: unchanged) from
 /// source 0, source 1 and SCC. Sources are zero-extended to 64 bits; a
 /// 32-bit result keeps to the low dword.
-pub(crate) type Pure = fn(u64, u64, bool) -> (u64, Option<bool>);
+pub type Pure = fn(u64, u64, bool) -> (u64, Option<bool>);
 
 /// A result that sets SCC when it is not zero.
 fn nonzero(result: u64) -> (u64, Option<bool>) {
@@ -82,7 +82,7 @@ fn quad_mask(mask: u64) -> u64 {
 }
 
 /// The scalar operations that are a function of their sources and SCC.
-pub(crate) const PURE: &[(&str, Pure)] = &[
+pub const PURE: &[(&str, Pure)] = &[
     // SOP1
     ("s_mov_b32", |a, _, _| keep(a)),
     ("s_mov_b64", |a, _, _| keep(a)),
@@ -194,8 +194,8 @@ pub(crate) const PURE: &[(&str, Pure)] = &[
 ];
 
 /// Which EXEC an EXEC operation leaves in its destination.
-#[derive(Clone, Copy)]
-enum Saved {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Saved {
     /// EXEC from before (`s_*_saveexec_b64`).
     Before,
     /// The new EXEC (`s_*_wrexec_b64`).
@@ -203,11 +203,11 @@ enum Saved {
 }
 
 /// The new EXEC from source 0 and EXEC.
-type ExecOp = fn(u64, u64) -> u64;
+pub type ExecOp = fn(u64, u64) -> u64;
 
 /// The EXEC operations: the new EXEC from source 0 and EXEC. Each sets SCC
 /// when the new EXEC is not zero.
-const EXEC_OPS: &[(&str, ExecOp, Saved)] = &[
+pub const EXEC_OPS: &[(&str, ExecOp, Saved)] = &[
     ("s_and_saveexec_b64", |s, e| s & e, Saved::Before),
     ("s_or_saveexec_b64", |s, e| s | e, Saved::Before),
     ("s_xor_saveexec_b64", |s, e| s ^ e, Saved::Before),
@@ -261,14 +261,7 @@ impl Wave64 {
         let before = self.exec;
         let after = op(self.source(inst, Field::Ssrc0)?, before);
         let kept = match saved {
-            // AMD's descriptions write the old EXEC to the destination and
-            // the new one to EXEC, in no stated order: when the destination
-            // is EXEC, which write lands is not established.
-            Saved::Before if is_exec(dst) => {
-                return Err(Refusal::Unestablished(
-                    "a saveexec whose destination is EXEC",
-                ))
-            }
+            Saved::Before if is_exec(dst) => return Err(SAVEEXEC_TO_EXEC),
             Saved::Before => before,
             Saved::After => after,
         };
@@ -284,11 +277,14 @@ impl Wave64 {
         self.write(inst, destination(inst)?, u64::from(i32::from(imm) as u32))
     }
 
-    /// `s_cmov`: a move when SCC is set.
+    /// `s_cmov`: a move when SCC is set. A destination the interpreter
+    /// does not write is refused whatever SCC holds.
     fn conditional_move(&mut self, inst: &Instruction) -> Result<(), Refusal> {
         let value = self.source(inst, Field::Ssrc0)?;
+        let dst = destination(inst)?;
+        Register::written(inst, dst)?;
         if self.scc {
-            self.write(inst, destination(inst)?, value)?;
+            self.write(inst, dst, value)?;
         }
         Ok(())
     }
@@ -305,32 +301,86 @@ impl Wave64 {
 
     /// An SOPP instruction.
     pub(crate) fn program_control(&self, inst: &Instruction, name: &str) -> Result<Flow, Refusal> {
-        let branch_if = |taken: bool| -> Result<Flow, Refusal> {
-            Ok(if taken {
-                Flow::Branch(immediate(inst)?)
-            } else {
-                Flow::Next
-            })
-        };
-        match name {
-            "s_endpgm" => Ok(Flow::End),
-            // Nothing is ever outstanding: each instruction completes
-            // before the next starts.
-            "s_nop" | "s_waitcnt" => Ok(Flow::Next),
-            "s_branch" => branch_if(true),
-            "s_cbranch_scc0" => branch_if(!self.scc),
-            "s_cbranch_scc1" => branch_if(self.scc),
-            "s_cbranch_vccz" => branch_if(self.vcc == 0),
-            "s_cbranch_vccnz" => branch_if(self.vcc != 0),
-            "s_cbranch_execz" => branch_if(self.exec == 0),
-            "s_cbranch_execnz" => branch_if(self.exec != 0),
-            _ => Err(Refusal::Opcode),
+        Ok(match Control::of(inst, name)? {
+            Control::End => Flow::End,
+            Control::Next => Flow::Next,
+            Control::Branch { when, dwords } if self.meets(when) => Flow::Branch(dwords),
+            Control::Branch { .. } => Flow::Next,
+        })
+    }
+
+    /// Whether the wave meets a branch's condition.
+    fn meets(&self, when: Condition) -> bool {
+        match when {
+            Condition::Always => true,
+            Condition::Scc(set) => self.scc == set,
+            Condition::VccZero(zero) => (self.vcc == 0) == zero,
+            Condition::ExecZero(zero) => (self.exec == 0) == zero,
         }
     }
 }
 
+/// When a branch is taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Condition {
+    /// `s_branch`.
+    Always,
+    /// When SCC is this (`s_cbranch_scc0`, `s_cbranch_scc1`).
+    Scc(bool),
+    /// When "VCC is zero" is this (`s_cbranch_vccz`, `s_cbranch_vccnz`).
+    VccZero(bool),
+    /// When "EXEC is zero" is this (`s_cbranch_execz`, `s_cbranch_execnz`).
+    ExecZero(bool),
+}
+
+/// What an SOPP instruction does to the program counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control {
+    /// The next instruction.
+    Next,
+    /// `s_endpgm`.
+    End,
+    /// When `when` is met, the instruction `dwords` after the next one.
+    Branch {
+        /// The branch's condition.
+        when: Condition,
+        /// Its offset from the next instruction, in dwords.
+        dwords: i16,
+    },
+}
+
+impl Control {
+    /// What SOPP instruction `inst`, named `name` (see
+    /// [`base_name`](crate::base_name)), does.
+    pub fn of(inst: &Instruction, name: &str) -> Result<Control, Refusal> {
+        let when = match name {
+            "s_endpgm" => return Ok(Control::End),
+            // Nothing is ever outstanding: each instruction completes
+            // before the next starts.
+            "s_nop" | "s_waitcnt" => return Ok(Control::Next),
+            "s_branch" => Condition::Always,
+            "s_cbranch_scc0" => Condition::Scc(false),
+            "s_cbranch_scc1" => Condition::Scc(true),
+            "s_cbranch_vccz" => Condition::VccZero(true),
+            "s_cbranch_vccnz" => Condition::VccZero(false),
+            "s_cbranch_execz" => Condition::ExecZero(true),
+            "s_cbranch_execnz" => Condition::ExecZero(false),
+            _ => return Err(Refusal::Opcode),
+        };
+        Ok(Control::Branch {
+            when,
+            dwords: immediate(inst)?,
+        })
+    }
+}
+
+/// What the interpreter gives a `saveexec` whose destination is EXEC.
+/// AMD's descriptions write the old EXEC to the destination and the new one
+/// to EXEC, in no stated order, so which write lands is not established.
+const SAVEEXEC_TO_EXEC: Refusal = Refusal::Unestablished("a saveexec whose destination is EXEC");
+
 /// The scalar destination.
-fn destination(inst: &Instruction) -> Result<&Operand, Refusal> {
+pub fn destination(inst: &Instruction) -> Result<&Operand, Refusal> {
     inst.operand(Field::Sdst).ok_or(Refusal::Operand)
 }
 
@@ -346,12 +396,12 @@ fn is_exec(op: &Operand) -> bool {
 }
 
 /// Whether a scalar opcode works on 64-bit values (its name ends `_b64`).
-fn is_64(inst: &Instruction) -> bool {
+pub fn is_64(inst: &Instruction) -> bool {
     inst.info.name.ends_with("_b64")
 }
 
 /// The signed 16-bit immediate of an SOPK or SOPP instruction.
-fn immediate(inst: &Instruction) -> Result<i16, Refusal> {
+pub fn immediate(inst: &Instruction) -> Result<i16, Refusal> {
     match inst.operand(Field::Imm).map(|op| &op.value) {
         Some(Value::Imm(bits)) => Ok(*bits as u16 as i16),
         _ => Err(Refusal::Operand),

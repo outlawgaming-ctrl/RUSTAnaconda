@@ -1,0 +1,26 @@
+[package]
+name = "anaconda-shader"
+description = "The shader translator: lowers a decoded RDNA2 wave64 program to a host compute shader (HLSL) that runs each console wave exactly, both wave32 halves, with the lane masks and cross-lane operations of anaconda-wave, and stops by name where the interpreter refuses. No window, sound or GPU: the shaders are run on WARP in its tests."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+anaconda-measure = { path = "../measure" }
+anaconda-rdna = { path = "../rdna" }
+anaconda-wave = { path = "../wave" }
+
+[dev-dependencies]
+anaconda-harness = { path = "../harness" }
+
+[target.'cfg(windows)'.dev-dependencies]
+anaconda-d3d12 = { path = "../d3d12" }
+windows = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D_Fxc",
+  "Win32_Graphics_Direct3D12",
+  "Win32_Graphics_Dxgi_Common",
+] }

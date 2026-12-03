@@ -1,0 +1,740 @@
+//! One instruction as HLSL.
+//!
+//! Each kind of instruction is lowered the way `anaconda-wave` runs it,
+//! through the rules that crate shares: what an operand names
+//! ([`Source`], [`Register`], [`LaneSource`]), the opcode tables, and the
+//! lane an operation reads. The code first computes from the state before
+//! the instruction, then writes, so no lane sees another lane's result of
+//! the same instruction.
+//!
+//! What the interpreter refuses whatever a wave holds is asked of it
+//! ([`Wave64::refusal`]) rather than decided again here; the three
+//! refusals that depend on a wave's values are tested by the shader.
+
+use crate::state::{Layout, Stop, EXEC, M0, SCC, VCC};
+use crate::Cost;
+use anaconda_rdna::table::Field;
+use anaconda_rdna::{decode_wave, Encoding, Instruction, Modifiers, Operand, Value, Wave};
+use anaconda_wave::access::{vgpr, LaneSource, Register, Source, DWORD_BITS};
+use anaconda_wave::lanes::{
+    dpp16_source, one_destination, swizzle_pattern, swizzle_source, DPP8_INACTIVE_SOURCE,
+    PERMLANE_BOUND_CTRL, PERMLANE_FI, PERMUTE_ACROSS_HALVES, ROW_LANES,
+};
+use anaconda_wave::scalar::{
+    destination, immediate, is_64, Condition, Control, Saved, EXEC_OPS, PURE,
+};
+use anaconda_wave::vector::{
+    dpp16_ctrl, lanewise, split, Lanewise, MASK_BIT_OF_DISABLED_LANE, MASK_SOURCE,
+};
+use anaconda_wave::{base_name, branch_target, Error, Refusal, Wave64, HALF_LANES};
+
+/// A 64-bit zero, the value of a source an opcode does not have.
+const ZERO: &str = "uint2(0u, 0u)";
+/// What a lane pattern holds where a lane has no source.
+pub(crate) const NO_LANE: u32 = u32::MAX;
+
+/// One instruction's HLSL in two parts: what it computes from the state
+/// before it, then what it writes.
+#[derive(Default)]
+struct Body {
+    compute: String,
+    commit: String,
+    /// The refusal the wave's values can bring. `compute` then declares
+    /// `refused` and sets it when they do, and nothing is written.
+    refusal: Option<Refusal>,
+}
+
+/// How a lane gets its source 0.
+struct Fetch {
+    /// Lines, run for each active lane, that declare `a`.
+    lines: String,
+    /// The lines also declare `have`: false where DPP disables the lane.
+    guarded: bool,
+    /// The refusal the lines can raise by setting `refused`.
+    refusal: Option<Refusal>,
+}
+
+/// Lowers a program's instructions one by one, collecting what the whole
+/// shader needs: its VGPRs, lane patterns and stop reasons.
+pub(crate) struct Emitter<'a> {
+    program: &'a [u32],
+    pub(crate) layout: Layout,
+    /// Why the shader stops, by status number less one.
+    pub(crate) reasons: Vec<Stop>,
+    pub(crate) cost: Cost,
+    /// The lane patterns of DPP and swizzle instructions, as constant
+    /// arrays declared before the entry point.
+    pub(crate) tables: String,
+}
+
+impl<'a> Emitter<'a> {
+    pub(crate) fn new(program: &'a [u32]) -> Self {
+        Emitter {
+            program,
+            layout: Layout::default(),
+            reasons: Vec::new(),
+            cost: Cost::default(),
+            tables: String::new(),
+        }
+    }
+
+    /// The statements that run the instruction at dword `at` and set the
+    /// place the wave goes next (`go`) or the reason it stops (`stop`). The dwords the program may go to next
+    /// are added to `successors`.
+    pub(crate) fn case(&mut self, at: usize, successors: &mut Vec<usize>) -> String {
+        let (inst, dwords) = match decode_wave(self.program, at, Wave::Wave64) {
+            Ok(decoded) => decoded,
+            Err(e) => return self.stop(Stop::Program(Error::Decode(e))),
+        };
+        let code = self.instruction(at, &inst, at + dwords, successors);
+        format!("// {inst}\n{code}")
+    }
+
+    fn instruction(
+        &mut self,
+        at: usize,
+        inst: &Instruction,
+        next: usize,
+        successors: &mut Vec<usize>,
+    ) -> String {
+        let refused = |refusal| {
+            Stop::Program(Error::Refused {
+                offset: at,
+                instruction: inst.to_string(),
+                refusal,
+            })
+        };
+        if let Some(refusal) = Wave64::refusal(inst) {
+            return self.stop(refused(refusal));
+        }
+        self.cost.instructions += 1;
+        let name = base_name(inst.info.name);
+        let body = match inst.encoding {
+            Encoding::Sopp => return self.control(at, inst, name, next, successors),
+            Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => scalar(inst, name),
+            Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 => {
+                self.vector(at, inst, name)
+            }
+            Encoding::Ds => self.data_share(at, inst, name),
+            _ => None,
+        };
+        let Some(body) = body else {
+            return self.not_lowered(at, inst);
+        };
+        successors.push(next);
+        let advance = format!("go = {next}u;\n");
+        match body.refusal {
+            None => format!("{}{}{advance}", body.compute, body.commit),
+            Some(refusal) => format!(
+                "bool refused = false;\n{}if (refused)\n{{\n{}}}\nelse\n{{\n{}{advance}}}\n",
+                body.compute,
+                self.stop(refused(refusal)),
+                body.commit
+            ),
+        }
+    }
+
+    /// The statement that stops the wave for `reason`.
+    fn stop(&mut self, reason: Stop) -> String {
+        self.reasons.push(reason);
+        format!("stop = {}u;\n", self.reasons.len())
+    }
+
+    /// An instruction the interpreter runs and this module has no form
+    /// for: the wave stops there, by name.
+    fn not_lowered(&mut self, at: usize, inst: &Instruction) -> String {
+        self.stop(Stop::NotLowered {
+            offset: at,
+            instruction: inst.to_string(),
+        })
+    }
+
+    /// An SOPP instruction: the program counter after it.
+    fn control(
+        &mut self,
+        at: usize,
+        inst: &Instruction,
+        name: &str,
+        next: usize,
+        successors: &mut Vec<usize>,
+    ) -> String {
+        let (when, dwords) = match Control::of(inst, name) {
+            Ok(Control::End) => return "stop = ENDED;\n".to_string(),
+            Ok(Control::Next) => {
+                successors.push(next);
+                return format!("go = {next}u;\n");
+            }
+            Ok(Control::Branch { when, dwords }) => (when, dwords),
+            Err(_) => return self.not_lowered(at, inst),
+        };
+        let taken = match branch_target(at, next, dwords, self.program.len()) {
+            Ok(target) => {
+                successors.push(target);
+                format!("go = {target}u;\n")
+            }
+            Err(outside) => self.stop(Stop::Program(outside)),
+        };
+        let condition = match when {
+            Condition::Always => return taken,
+            Condition::Scc(true) => "ld(SCC) != 0u",
+            Condition::Scc(false) => "ld(SCC) == 0u",
+            Condition::VccZero(true) => "!nonzero(pair(VCC))",
+            Condition::VccZero(false) => "nonzero(pair(VCC))",
+            Condition::ExecZero(true) => "!nonzero(pair(EXEC))",
+            Condition::ExecZero(false) => "nonzero(pair(EXEC))",
+        };
+        successors.push(next);
+        format!("if ({condition})\n{{\n{taken}}}\nelse\n{{\ngo = {next}u;\n}}\n")
+    }
+
+    /// The first dword of VGPR operand `op`'s lanes.
+    fn vgpr(&mut self, op: &Operand) -> Option<usize> {
+        Some(self.layout.vgpr(vgpr(op).ok()?))
+    }
+
+    /// A VOP1, VOP2, VOPC or VOP3 instruction.
+    fn vector(&mut self, at: usize, inst: &Instruction, name: &str) -> Option<Body> {
+        match name {
+            "v_nop" => Some(Body::default()),
+            "v_readlane_b32" => self.read_lane(inst),
+            "v_readfirstlane_b32" => self.read_first_lane(inst),
+            "v_writelane_b32" => self.write_lane(inst),
+            "v_permlane16_b32" => self.permute_rows(inst, false),
+            "v_permlanex16_b32" => self.permute_rows(inst, true),
+            _ => {
+                let (op, writes_exec) = lanewise(name)?;
+                self.lanewise(at, inst, name, op, writes_exec)
+            }
+        }
+    }
+
+    /// A lane-wise instruction: every active lane computes, then the mask
+    /// destination, the VGPR destination and EXEC are written, in that
+    /// order.
+    fn lanewise(
+        &mut self,
+        at: usize,
+        inst: &Instruction,
+        name: &str,
+        op: Lanewise,
+        writes_exec: bool,
+    ) -> Option<Body> {
+        self.cost.lane_loops += 1;
+        let (destinations, sources) = split(inst);
+        let is_vgpr = |o: &&Operand| matches!(o.value, Value::Vgpr { .. });
+        let vector_dst = match destinations.iter().find(is_vgpr) {
+            Some(dst) => Some(self.vgpr(dst)?),
+            None => None,
+        };
+        let mask_dst = destinations.iter().find(|o| !is_vgpr(o));
+
+        let mask_in = match sources.get(MASK_SOURCE) {
+            Some(mask) => read(inst, mask)?,
+            None => ZERO.to_string(),
+        };
+        let mut compute = format!(
+            "uint2 exec = pair(EXEC);\nuint2 mask_in = {mask_in};\nuint2 mask = {ZERO};\nuint2 written = {ZERO};\n"
+        );
+        let b = match sources.get(1) {
+            Some(src1) => self.lane_source(inst, src1, "every_b", &mut compute)?,
+            None => "0u".to_string(),
+        };
+        let writes_mask = mask_dst.is_some() || writes_exec;
+        let fetch = self.source0(at, inst, sources.first()?, &mut compute)?;
+
+        let result =
+            |call: &str| format!("lane_result[lane] = {call};\nwritten |= lane_mask(lane);\n");
+        let carried = "if (carry)\n{\nmask |= lane_mask(lane);\n}\n";
+        let apply = match op {
+            Lanewise::Value(_) => result(&format!("{name}(a, b)")),
+            Lanewise::Numbered(_) => result(&format!("{name}(lane, a, b)")),
+            Lanewise::Compare(_) => {
+                let condition = name
+                    .strip_prefix("v_cmpx_")
+                    .or_else(|| name.strip_prefix("v_cmp_"))?;
+                format!("if (cmp_{condition}(a, b))\n{{\nmask |= lane_mask(lane);\n}}\n")
+            }
+            Lanewise::CarryOut(_) => {
+                format!(
+                    "bool carry;\n{}{carried}",
+                    result(&format!("{name}(a, b, carry)"))
+                )
+            }
+            Lanewise::CarryIn(_) => format!(
+                "bool carry;\n{}{carried}",
+                result(&format!("{name}(a, b, lane_bit(mask_in, lane), carry)"))
+            ),
+            Lanewise::Select => result("lane_bit(mask_in, lane) ? b : a"),
+        };
+        let run = format!("uint b = {b};\n{apply}");
+        let lane = match (fetch.guarded, writes_mask) {
+            (false, _) => format!("{}{run}", fetch.lines),
+            (true, false) => format!("{}if (have)\n{{\n{run}}}\n", fetch.lines),
+            (true, true) => format!(
+                "{}if (have)\n{{\n{run}}}\nelse\n{{\nrefused = true;\n}}\n",
+                fetch.lines
+            ),
+        };
+        compute += &each_active_lane(&lane);
+
+        let mut commit = String::new();
+        if let Some(dst) = mask_dst {
+            commit += &write(inst, dst, "mask")?;
+        }
+        if let Some(first) = vector_dst {
+            commit += &format!("write_lanes({first}u, written);\n");
+        }
+        if writes_exec {
+            commit += "store_pair(EXEC, mask);\n";
+        }
+        // A lane DPP16 disables has no mask bit to give; DPP8 disables none.
+        let disabled = (fetch.guarded && writes_mask).then_some(MASK_BIT_OF_DISABLED_LANE);
+        Some(Body {
+            compute,
+            commit,
+            refusal: fetch.refusal.or(disabled),
+        })
+    }
+
+    /// What `op` gives a lane, as an expression in the lane loop. A scalar
+    /// is read once, before the loop, into `every`.
+    fn lane_source(
+        &mut self,
+        inst: &Instruction,
+        op: &Operand,
+        every: &str,
+        before: &mut String,
+    ) -> Option<String> {
+        Some(match LaneSource::of(inst, op).ok()? {
+            LaneSource::Vgpr(reg) => format!("ld({}u + lane)", self.layout.vgpr(reg)),
+            LaneSource::Scalar(source) => {
+                *before += &format!("uint {every} = {}.x;\n", value(source, false));
+                every.to_string()
+            }
+        })
+    }
+
+    /// Source 0 of a lane, moved across lanes by DPP16 or DPP8.
+    fn source0(
+        &mut self,
+        at: usize,
+        inst: &Instruction,
+        src0: &Operand,
+        before: &mut String,
+    ) -> Option<Fetch> {
+        match &inst.modifiers {
+            Modifiers::Dpp16(dpp) => {
+                self.cost.cross_lane += 1;
+                let ctrl = dpp16_ctrl(dpp).ok()?;
+                let first = self.vgpr(src0)?;
+                let row = (0..ROW_LANES).map(|lane| dpp16_source(ctrl, lane));
+                let table = self.table(at, row);
+                // A source is invalid outside the row, or inactive without
+                // `fi`; an invalid one reads 0 with `bound_ctrl` and
+                // otherwise disables the lane's write.
+                let active = if dpp.fi {
+                    ""
+                } else {
+                    " && lane_bit(exec, source)"
+                };
+                let (row_mask, bank_mask, bound_ctrl) =
+                    (dpp.row_mask, dpp.bank_mask, dpp.bound_ctrl);
+                Some(Fetch {
+                    lines: format!(
+                        "bool have = (({row_mask}u >> (lane / ROW_LANES)) & 1u) != 0u
+    && (({bank_mask}u >> (lane % ROW_LANES / BANK_LANES)) & 1u) != 0u;
+uint a = 0u;
+if (have)
+{{
+uint from = {table}[lane % ROW_LANES];
+uint source = lane - lane % ROW_LANES + from % ROW_LANES;
+if (from != NO_LANE{active})
+{{
+a = ld({first}u + source);
+}}
+else
+{{
+have = {bound_ctrl};
+}}
+}}
+"
+                    ),
+                    guarded: true,
+                    refusal: None,
+                })
+            }
+            Modifiers::Dpp8(dpp) => {
+                self.cost.cross_lane += 1;
+                let first = self.vgpr(src0)?;
+                let table = self.table(at, dpp.lanes.iter().map(|l| Some(usize::from(*l))));
+                let inactive = if dpp.fi {
+                    ""
+                } else {
+                    "if (!lane_bit(exec, source))\n{\nrefused = true;\n}\n"
+                };
+                Some(Fetch {
+                    lines: format!(
+                        "uint source = lane - lane % DPP8_LANES + {table}[lane % DPP8_LANES];\n{inactive}uint a = ld({first}u + source);\n"
+                    ),
+                    guarded: false,
+                    refusal: (!dpp.fi).then_some(DPP8_INACTIVE_SOURCE),
+                })
+            }
+            _ => {
+                let a = self.lane_source(inst, src0, "every_a", before)?;
+                Some(Fetch {
+                    lines: format!("uint a = {a};\n"),
+                    guarded: false,
+                    refusal: None,
+                })
+            }
+        }
+    }
+
+    /// Declares the lane pattern of the instruction at `at` as a constant
+    /// array (`None`: no source lane) and gives its name.
+    fn table(&mut self, at: usize, lanes: impl Iterator<Item = Option<usize>>) -> String {
+        let entries: Vec<String> = lanes
+            .map(|lane| match lane {
+                Some(lane) => format!("{lane}u"),
+                None => "NO_LANE".to_string(),
+            })
+            .collect();
+        let name = format!("lanes_at_{at}");
+        self.tables += &format!(
+            "static const uint {name}[{}] = {{ {} }};\n",
+            entries.len(),
+            entries.join(", ")
+        );
+        name
+    }
+
+    /// `v_readlane_b32`: one lane's VGPR value, whatever EXEC holds. The
+    /// lane select is taken modulo 64.
+    fn read_lane(&mut self, inst: &Instruction) -> Option<Body> {
+        self.cost.cross_lane += 1;
+        let (dst, [src, select]) = one_destination(inst).ok()?;
+        let (first, select) = (self.vgpr(src)?, read(inst, select)?);
+        Some(Body {
+            compute: format!("uint2 value = uint2(ld({first}u + {select}.x % LANES), 0u);\n"),
+            commit: write(inst, dst, "value")?,
+            refusal: None,
+        })
+    }
+
+    /// `v_readfirstlane_b32`: the VGPR value of the lowest active lane, or
+    /// of lane 0 when no lane is active.
+    fn read_first_lane(&mut self, inst: &Instruction) -> Option<Body> {
+        self.cost.cross_lane += 1;
+        let (dst, [src]) = one_destination(inst).ok()?;
+        let first = self.vgpr(src)?;
+        Some(Body {
+            compute: format!("uint2 value = uint2(ld({first}u + first_lane(pair(EXEC))), 0u);\n"),
+            commit: write(inst, dst, "value")?,
+            refusal: None,
+        })
+    }
+
+    /// `v_writelane_b32`: a scalar into one lane, whatever EXEC holds.
+    fn write_lane(&mut self, inst: &Instruction) -> Option<Body> {
+        self.cost.cross_lane += 1;
+        let (dst, [scalar, select]) = one_destination(inst).ok()?;
+        let (first, scalar, select) = (self.vgpr(dst)?, read(inst, scalar)?, read(inst, select)?);
+        Some(Body {
+            compute: format!("uint value = {scalar}.x;\nuint select = {select}.x % LANES;\n"),
+            commit: format!("st({first}u + select, value);\n"),
+            refusal: None,
+        })
+    }
+
+    /// `v_permlane16_b32` and `v_permlanex16_b32` (`across`): each active
+    /// lane reads the lane its select names, in its own row or the half's
+    /// other row. op_sel bit 0 (`fi`) reads inactive lanes; otherwise an
+    /// inactive source reads 0 with op_sel bit 1 (`bound_ctrl`) and leaves
+    /// the destination as it was without.
+    fn permute_rows(&mut self, inst: &Instruction, across: bool) -> Option<Body> {
+        self.cost.lane_loops += 1;
+        self.cost.cross_lane += 1;
+        let Modifiers::Vop3 { op_sel, .. } = inst.modifiers else {
+            return None;
+        };
+        let (dst, [src, low, high]) = one_destination(inst).ok()?;
+        let (dst, src) = (self.vgpr(dst)?, self.vgpr(src)?);
+        let (low, high) = (read(inst, low)?, read(inst, high)?);
+        let other_row = if across { "ROW_LANES" } else { "0u" };
+        let take =
+            format!("lane_result[lane] = ld({src}u + source);\nwritten |= lane_mask(lane);\n");
+        let zero = "lane_result[lane] = 0u;\nwritten |= lane_mask(lane);\n";
+        let gather = match (op_sel & PERMLANE_FI != 0, op_sel & PERMLANE_BOUND_CTRL != 0) {
+            (true, _) => take,
+            (false, true) => {
+                format!("if (lane_bit(exec, source))\n{{\n{take}}}\nelse\n{{\n{zero}}}\n")
+            }
+            (false, false) => format!("if (lane_bit(exec, source))\n{{\n{take}}}\n"),
+        };
+        let lane = format!(
+            "uint position = lane % ROW_LANES;
+uint select = shift_right_64(selects, position * PERMLANE_SELECT_BITS).x % ROW_LANES;
+uint source = ((lane - position) ^ {other_row}) + select;
+{gather}"
+        );
+        Some(Body {
+            compute: format!(
+                "uint2 exec = pair(EXEC);\nuint2 selects = uint2({low}.x, {high}.x);\nuint2 written = {ZERO};\n{}",
+                each_active_lane(&lane)
+            ),
+            commit: format!("write_lanes({dst}u, written);\n"),
+            refusal: None,
+        })
+    }
+
+    /// A DS instruction that moves data between lanes without LDS memory.
+    fn data_share(&mut self, at: usize, inst: &Instruction, name: &str) -> Option<Body> {
+        let Modifiers::Ds { gds: false, .. } = inst.modifiers else {
+            return None;
+        };
+        let offset = inst.modifiers.ds_offset().unwrap_or_default();
+        self.cost.lane_loops += 1;
+        self.cost.cross_lane += 1;
+        match name {
+            "ds_swizzle_b32" => self.swizzle(at, inst, offset),
+            "ds_bpermute_b32" => self.backward_permute(inst, offset),
+            "ds_permute_b32" => self.forward_permute(inst, offset),
+            _ => None,
+        }
+    }
+
+    /// `ds_swizzle_b32`: each active lane reads the lane of its half the
+    /// pattern names; an inactive source reads 0.
+    fn swizzle(&mut self, at: usize, inst: &Instruction, offset: u16) -> Option<Body> {
+        let pattern = swizzle_pattern(offset).ok()?;
+        let (dst, [src]) = one_destination(inst).ok()?;
+        let (dst, src) = (self.vgpr(dst)?, self.vgpr(src)?);
+        let half = (0..HALF_LANES).map(|lane| Some(swizzle_source(pattern, lane)));
+        let table = self.table(at, half);
+        let lane = format!(
+            "uint source = lane - lane % HALF_LANES + {table}[lane % HALF_LANES];
+lane_result[lane] = lane_bit(exec, source) ? ld({src}u + source) : 0u;
+written |= lane_mask(lane);
+"
+        );
+        Some(gathered(dst, &each_active_lane(&lane), None))
+    }
+
+    /// `ds_bpermute_b32`: each active lane reads the lane its address names
+    /// (`(address + offset) / 4`, modulo 64); an inactive source reads 0.
+    fn backward_permute(&mut self, inst: &Instruction, offset: u16) -> Option<Body> {
+        let (dst, [address, data]) = one_destination(inst).ok()?;
+        let (dst, address, data) = (self.vgpr(dst)?, self.vgpr(address)?, self.vgpr(data)?);
+        let lane = format!(
+            "{}else
+{{
+lane_result[lane] = lane_bit(exec, named) ? ld({data}u + named) : 0u;
+written |= lane_mask(lane);
+}}
+",
+            named_lane(address, offset)
+        );
+        Some(gathered(
+            dst,
+            &each_active_lane(&lane),
+            Some(PERMUTE_ACROSS_HALVES),
+        ))
+    }
+
+    /// `ds_permute_b32`: each active lane sends its data to the lane its
+    /// address names; of two senders the higher lane wins, and an active
+    /// lane nobody sends to gets 0.
+    fn forward_permute(&mut self, inst: &Instruction, offset: u16) -> Option<Body> {
+        let (dst, [address, data]) = one_destination(inst).ok()?;
+        let (dst, address, data) = (self.vgpr(dst)?, self.vgpr(address)?, self.vgpr(data)?);
+        let send = format!(
+            "{}else\n{{\nlane_received[named] = ld({data}u + lane);\n}}\n",
+            named_lane(address, offset)
+        );
+        let receive = "lane_result[lane] = lane_received[lane];\nwritten |= lane_mask(lane);\n";
+        let lanes = format!(
+            "clear_received();\n{}{}",
+            each_active_lane(&send),
+            each_active_lane(receive)
+        );
+        Some(gathered(dst, &lanes, Some(PERMUTE_ACROSS_HALVES)))
+    }
+}
+
+/// The body of an instruction that gives each active lane a new value of
+/// the VGPR at `dst`: `lanes` fills `lane_result` and `written`.
+fn gathered(dst: usize, lanes: &str, refusal: Option<Refusal>) -> Body {
+    Body {
+        compute: format!("uint2 exec = pair(EXEC);\nuint2 written = {ZERO};\n{lanes}"),
+        commit: format!("write_lanes({dst}u, written);\n"),
+        refusal,
+    }
+}
+
+/// Runs `lane` for each active lane, lowest first. The loop has a block of
+/// its own: FXC keeps a loop's counter declared after the loop.
+fn each_active_lane(lane: &str) -> String {
+    format!(
+        "{{\n[loop] for (uint lane = 0u; lane < LANES; lane++)\n{{\nif (lane_bit(exec, lane))\n{{\n{lane}}}\n}}\n}}\n"
+    )
+}
+
+/// Declares `named`, the lane a `ds_permute_b32`/`ds_bpermute_b32` address
+/// names, and refuses one in the other half; the caller adds the `else`.
+fn named_lane(address: usize, offset: u16) -> String {
+    format!(
+        "uint named = (ld({address}u + lane) + {offset}u) / PERMUTE_LANE_BYTES % LANES;
+if (named / HALF_LANES != lane / HALF_LANES)
+{{
+refused = true;
+}}
+"
+    )
+}
+
+/// A SOP1, SOP2, SOPC or SOPK instruction.
+fn scalar(inst: &Instruction, name: &str) -> Option<Body> {
+    if let Some((_, _, saved)) = EXEC_OPS.iter().find(|(n, _, _)| *n == name) {
+        return exec_op(inst, name, *saved);
+    }
+    match name {
+        "s_movk_i32" => return move_constant(inst),
+        "s_cmov_b32" | "s_cmov_b64" => return conditional_move(inst),
+        "s_bitset0_b32" | "s_bitset0_b64" => return set_bit(inst, "old & ~bit"),
+        "s_bitset1_b32" | "s_bitset1_b64" => return set_bit(inst, "old | bit"),
+        _ => {}
+    }
+    PURE.iter().find(|(n, _)| *n == name)?;
+    let (a, b) = (source(inst, Field::Ssrc0)?, source(inst, Field::Ssrc1)?);
+    let store = match inst.operand(Field::Sdst) {
+        Some(dst) => write(inst, dst, "result")?,
+        None => String::new(),
+    };
+    Some(Body {
+        compute: format!("bool scc = ld(SCC) != 0u;\nuint2 result = {name}({a}, {b}, scc);\n"),
+        commit: format!("{store}st(SCC, scc ? 1u : 0u);\n"),
+        refusal: None,
+    })
+}
+
+/// An EXEC operation: the destination gets the old or the new EXEC, then
+/// EXEC and SCC are set.
+fn exec_op(inst: &Instruction, name: &str, saved: Saved) -> Option<Body> {
+    let kept = match saved {
+        Saved::Before => "before",
+        Saved::After => "after",
+    };
+    Some(Body {
+        compute: format!(
+            "uint2 before = pair(EXEC);\nuint2 after = {name}({}, before);\n",
+            source(inst, Field::Ssrc0)?
+        ),
+        commit: format!(
+            "{}store_pair(EXEC, after);\nst(SCC, nonzero(after) ? 1u : 0u);\n",
+            write(inst, destination(inst).ok()?, kept)?
+        ),
+        refusal: None,
+    })
+}
+
+/// `s_movk_i32`: the sign-extended 16-bit immediate.
+fn move_constant(inst: &Instruction) -> Option<Body> {
+    let constant = u64::from(i32::from(immediate(inst).ok()?) as u32);
+    Some(Body {
+        compute: format!(
+            "uint2 value = {};\n",
+            value(Source::Constant(constant), false)
+        ),
+        commit: write(inst, destination(inst).ok()?, "value")?,
+        refusal: None,
+    })
+}
+
+/// `s_cmov`: a move when SCC is set.
+fn conditional_move(inst: &Instruction) -> Option<Body> {
+    Some(Body {
+        compute: format!("uint2 value = {};\n", source(inst, Field::Ssrc0)?),
+        commit: format!(
+            "if (ld(SCC) != 0u)\n{{\n{}}}\n",
+            write(inst, destination(inst).ok()?, "value")?
+        ),
+        refusal: None,
+    })
+}
+
+/// `s_bitset0`/`s_bitset1`: one bit of the destination, numbered by source
+/// 0 modulo the destination's width; `change` gives the new value from
+/// `old` and `bit`.
+fn set_bit(inst: &Instruction, change: &str) -> Option<Body> {
+    let dst = destination(inst).ok()?;
+    let width = if is_64(inst) { u64::BITS } else { DWORD_BITS };
+    Some(Body {
+        compute: format!(
+            "uint2 old = {};\nuint2 bit = lane_mask({}.x % {width}u);\nuint2 result = {change};\n",
+            read(inst, dst)?,
+            source(inst, Field::Ssrc0)?
+        ),
+        commit: write(inst, dst, "result")?,
+        refusal: None,
+    })
+}
+
+/// The value of source `field`, 0 when the opcode has none.
+fn source(inst: &Instruction, field: Field) -> Option<String> {
+    match inst.operand(field) {
+        Some(op) => read(inst, op),
+        None => Some(ZERO.to_string()),
+    }
+}
+
+/// The value of scalar operand `op` of `inst`, as a `uint2` expression.
+fn read(inst: &Instruction, op: &Operand) -> Option<String> {
+    let (source, wide) = Source::of(inst, op).ok()?;
+    Some(value(source, wide))
+}
+
+/// The value of `source` as a `uint2` expression: its low dword, or two
+/// dwords when `wide`.
+fn value(source: Source, wide: bool) -> String {
+    let dwords = if wide { "pair" } else { "single" };
+    match source {
+        Source::Register(Register::Sgpr(first)) => format!("{dwords}({first}u)"),
+        Source::Register(Register::VccLo) => format!("{dwords}({VCC}u)"),
+        Source::Register(Register::VccHi) => format!("single({}u)", VCC + 1),
+        Source::Register(Register::ExecLo) => format!("{dwords}({EXEC}u)"),
+        Source::Register(Register::ExecHi) => format!("single({}u)", EXEC + 1),
+        Source::Register(Register::M0) => format!("single({M0}u)"),
+        Source::Register(Register::Null) => ZERO.to_string(),
+        Source::Vccz => "is_zero(pair(VCC))".to_string(),
+        Source::Execz => "is_zero(pair(EXEC))".to_string(),
+        Source::Scc => format!("single({SCC}u)"),
+        Source::Constant(value) => {
+            let high = if wide { value >> DWORD_BITS } else { 0 };
+            format!("uint2({:#x}u, {high:#x}u)", value as u32)
+        }
+    }
+}
+
+/// The statements that write `uint2` variable `value` to scalar destination
+/// `op` of `inst`: its low dword, or both for a 64-bit or lane-mask
+/// operand. `null` drops it.
+fn write(inst: &Instruction, op: &Operand, value: &str) -> Option<String> {
+    let (register, wide) = Register::written(inst, op).ok()?;
+    let low = |first: usize| {
+        if wide {
+            format!("store_pair({first}u, {value});\n")
+        } else {
+            format!("st({first}u, {value}.x);\n")
+        }
+    };
+    Some(match register {
+        Register::Sgpr(first) => low(first),
+        Register::VccLo => low(VCC),
+        Register::VccHi => format!("st({}u, {value}.x);\n", VCC + 1),
+        Register::ExecLo => low(EXEC),
+        Register::ExecHi => format!("st({}u, {value}.x);\n", EXEC + 1),
+        Register::M0 => format!("st({M0}u, {value}.x);\n"),
+        Register::Null => String::new(),
+    })
+}

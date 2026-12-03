@@ -1770,7 +1770,40 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
             line.0
         );
         assert!(snapshot(&wave) == before, "{} wrote something", line.0);
+        assert_eq!(
+            Wave64::refusal(&decoded(line)),
+            Some(want),
+            "{}: refused whatever the wave holds",
+            line.0
+        );
     }
+}
+
+/// The translator asks [`Wave64::refusal`] what to refuse before any wave
+/// runs, so only the three refusals that need an active lane may depend on
+/// what a wave holds.
+#[test]
+fn only_a_refusal_that_needs_an_active_lane_depends_on_the_wave() {
+    for (line, _, _) in LANEWISE_CASES {
+        assert_eq!(Wave64::refusal(&decoded(*line)), None, "{}", line.0);
+    }
+    for line in [DPP8_REVERSE, BPERMUTE, PERMUTE, DPP_CARRY_SHR] {
+        assert_eq!(Wave64::refusal(&decoded(line)), None, "{}", line.0);
+    }
+
+    // A source no lane reads, since none is active, is refused all the
+    // same, and so is the destination of a move SCC does not make.
+    let mut inst = decoded(ADD_V2_10);
+    inst.operands[1].input.neg = true;
+    let unread = Some(Refusal::Modifier("source abs, neg or sext"));
+    assert_eq!(Wave64::new().execute(&inst).err(), unread);
+    assert_eq!(Wave64::refusal(&inst), unread);
+
+    let mut inst = decoded(CMOV_9);
+    inst.operands[0] = decoded(LOAD_DWORDX4).operands[0].clone();
+    let mut wave = Wave64::new();
+    assert!(!wave.scc);
+    assert_eq!(wave.execute(&inst).err(), Some(Refusal::Operand));
 }
 
 const LOAD_DWORDX4: Line = (

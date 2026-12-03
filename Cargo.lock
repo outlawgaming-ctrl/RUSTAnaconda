@@ -175,6 +175,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "anaconda-shader"
+version = "0.0.0"
+dependencies = [
+ "anaconda-d3d12",
+ "anaconda-harness",
+ "anaconda-measure",
+ "anaconda-rdna",
+ "anaconda-wave",
+ "windows",
+]
+
+[[package]]
 name = "anaconda-stub"
 version = "0.0.0"
 
