@@ -122,3 +122,166 @@ impl Wave64 {
         Ok(())
     }
 }
+
+/// The export format a colour target is given, as the console's
+/// `SPI_SHADER_COL_FORMAT` field names it for that target (values as AMD's
+/// gfx10 register layout gives them, `SPI_SHADER_EX_FORMAT` in Mesa's
+/// `src/amd/registers/gfx10.json`). It says which dwords of an export hold
+/// which channels, and how.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColourFormat {
+    /// `SPI_SHADER_32_R`: red in dword 0.
+    R32,
+    /// `SPI_SHADER_32_GR`: red and green in dwords 0 and 1.
+    Gr32,
+    /// `SPI_SHADER_32_AR`: red in dword 0 and, from gfx10 on, alpha in
+    /// dword 1.
+    Ar32,
+    /// `SPI_SHADER_32_ABGR`: the four channels in dwords 0 to 3.
+    Abgr32,
+    /// `SPI_SHADER_FP16_ABGR`, compressed: red and green as half floats in
+    /// dword 0 (red low), blue and alpha in dword 1.
+    Abgr16Float,
+}
+
+impl ColourFormat {
+    /// The format a field value names; the 16-bit integer and normalised
+    /// formats, and a target that takes no export (`SPI_SHADER_ZERO`), are
+    /// refused until a shader is seen to use them.
+    pub fn of(field: u32) -> Result<ColourFormat, Refusal> {
+        match field {
+            1 => Ok(ColourFormat::R32),
+            2 => Ok(ColourFormat::Gr32),
+            3 => Ok(ColourFormat::Ar32),
+            4 => Ok(ColourFormat::Abgr16Float),
+            9 => Ok(ColourFormat::Abgr32),
+            _ => Err(FORMAT),
+        }
+    }
+
+    /// For each enable bit (source), the channel its dword holds; a
+    /// compressed format's two dwords each hold two channels.
+    fn channels(self) -> [Option<usize>; SOURCES] {
+        match self {
+            ColourFormat::R32 => [Some(0), None, None, None],
+            ColourFormat::Gr32 => [Some(0), Some(1), None, None],
+            ColourFormat::Ar32 => [Some(0), Some(ALPHA), None, None],
+            ColourFormat::Abgr32 => [Some(0), Some(1), Some(2), Some(ALPHA)],
+            ColourFormat::Abgr16Float => [Some(0), Some(0), Some(2), Some(2)],
+        }
+    }
+}
+
+/// The alpha channel.
+const ALPHA: usize = 3;
+/// A compressed export's sources: dword 0 is source 0's register and
+/// dword 1 source 2's (sources 1 and 3 name the same registers).
+const COMPRESSED_DWORDS: [usize; 2] = [0, 2];
+
+/// What [`meaning`] gives a colour target whose export format is not run.
+pub const FORMAT: Refusal = Refusal::Unestablished("a colour export format not seen in a shader");
+/// What it gives an export whose fields its format or kind does not take:
+/// `compr` where the format is not compressed or the reverse, a channel
+/// outside the format, no channel at all, or a position missing one.
+pub const FIELDS: Refusal =
+    Refusal::Unestablished("export fields its format or target kind does not take");
+/// What it gives a lane not active at a position or parameter export, or
+/// at a colour export without `vm`.
+pub const INACTIVE: Refusal =
+    Refusal::Unestablished("a lane not active at an export that does not discard it");
+
+/// What one lane hands on through one export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Output {
+    /// A position: x, y, z, w as single floats.
+    Position([u32; SOURCES]),
+    /// A parameter's dwords, by channel; `None` where it is not enabled.
+    Parameter([Option<u32>; SOURCES]),
+    /// A colour as single floats, red to alpha; `None` where the export
+    /// gives no value.
+    Colour([Option<u32>; SOURCES]),
+    /// The pixel is discarded: not active at a colour export with `vm`.
+    Discard,
+}
+
+/// What lane `lane` hands on through `exported`, a colour export read by
+/// `format` (ignored for the other kinds). Only `pos0` of the positions is
+/// a position the host draws with: the others (point size, layer, clip
+/// distances) are refused until they are needed.
+pub fn meaning(exported: &Exported, lane: usize, format: ColourFormat) -> Result<Output, Refusal> {
+    let how = exported.how;
+    let active = exported.lanes >> lane & 1 == 1;
+    let value = |source: usize| exported.values[source][lane];
+    let enabled = |source: usize| how.enable >> source & 1 == 1;
+    match Kind::of(how.target).ok_or(Refusal::Operand)? {
+        Kind::Colour if !active => how.vm.then_some(Output::Discard).ok_or(INACTIVE),
+        _ if !active => Err(INACTIVE),
+        Kind::Position if how.target != EXP_POS_FIRST => Err(FIELDS),
+        Kind::Position if how.compr || how.enable != 0xf => Err(FIELDS),
+        Kind::Position => Ok(Output::Position(std::array::from_fn(value))),
+        Kind::Parameter if how.compr => Err(FIELDS),
+        Kind::Parameter => Ok(Output::Parameter(std::array::from_fn(|source| {
+            enabled(source).then(|| value(source))
+        }))),
+        Kind::Colour => colour(exported, lane, format),
+    }
+}
+
+/// An active lane's colour through `format`.
+fn colour(exported: &Exported, lane: usize, format: ColourFormat) -> Result<Output, Refusal> {
+    let how = exported.how;
+    let compressed = format == ColourFormat::Abgr16Float;
+    let channels = format.channels();
+    let outside = (0..SOURCES).any(|s| how.enable >> s & 1 == 1 && channels[s].is_none());
+    if how.compr != compressed || how.enable == 0 || outside {
+        return Err(FIELDS);
+    }
+    let mut out = [None; SOURCES];
+    if compressed {
+        // Each dword is enabled by its two bits, both or neither.
+        for (pair, source) in COMPRESSED_DWORDS.into_iter().enumerate() {
+            let bits = how.enable >> (2 * pair) & 0b11;
+            match bits {
+                0 => {}
+                0b11 => {
+                    let dword = exported.values[source][lane];
+                    out[2 * pair] = Some(half_to_single(dword as u16));
+                    out[2 * pair + 1] = Some(half_to_single((dword >> 16) as u16));
+                }
+                _ => return Err(FIELDS),
+            }
+        }
+    } else {
+        for (source, channel) in channels.into_iter().enumerate() {
+            if let Some(channel) = channel.filter(|_| how.enable >> source & 1 == 1) {
+                out[channel] = Some(exported.values[source][lane]);
+            }
+        }
+    }
+    Ok(Output::Colour(out))
+}
+
+/// The single float of half float `half`, exactly: every half float is a
+/// single float, a NaN keeps its payload in the high mantissa bits.
+pub fn half_to_single(half: u16) -> u32 {
+    const HALF_MANTISSA: u32 = 10;
+    const MANTISSA_SHIFT: u32 = 23 - HALF_MANTISSA;
+    const HALF_EXPONENT_MAX: u32 = 0x1f;
+    // Single bias 127 less half bias 15.
+    const REBIAS: u32 = 112;
+    let sign = u32::from(half >> 15) << 31;
+    let exponent = u32::from(half >> HALF_MANTISSA) & HALF_EXPONENT_MAX;
+    let mantissa = u32::from(half) & ((1 << HALF_MANTISSA) - 1);
+    let magnitude = match (exponent, mantissa) {
+        (0, 0) => 0,
+        // A denormal half is a normal single: shift the leading one up.
+        (0, m) => {
+            let shift = m.leading_zeros() - (u32::BITS - HALF_MANTISSA - 1);
+            let m = (m << shift) & ((1 << HALF_MANTISSA) - 1);
+            (REBIAS + 1 - shift) << 23 | m << MANTISSA_SHIFT
+        }
+        (HALF_EXPONENT_MAX, m) => 0xff << 23 | m << MANTISSA_SHIFT,
+        (e, m) => (e + REBIAS) << 23 | m << MANTISSA_SHIFT,
+    };
+    sign | magnitude
+}

@@ -2844,3 +2844,191 @@ fn a_program_that_counts_its_wave_hands_on_another_value_alone() {
     wave.exec = 0;
     assert_eq!(packing_difference(&own, &wave, STEP_LIMIT), Ok(None));
 }
+
+/// An export to `target` with `enable`, `compr` and `vm`, active in `lanes`,
+/// whose source `s` holds `values[s]` in every lane.
+fn made_export(
+    target: u8,
+    enable: u8,
+    compr: bool,
+    vm: bool,
+    lanes: u64,
+    values: [u32; SOURCES],
+) -> Exported {
+    Exported {
+        how: anaconda_rdna::Export {
+            target,
+            enable,
+            compr,
+            done: true,
+            vm,
+        },
+        lanes,
+        values: values.map(|v| [v; LANES]),
+    }
+}
+
+const ONE: u32 = 0x3f80_0000;
+const TWO: u32 = 0x4000_0000;
+const HALF: u32 = 0x3f00_0000;
+const QUARTER: u32 = 0x3e80_0000;
+
+#[test]
+fn a_position_parameter_and_colour_mean_what_the_host_draws() {
+    use crate::export::{meaning, ColourFormat as F, Output, FIELDS};
+    let pos0 = made_export(12, 0xf, false, false, 1, [ONE, TWO, HALF, QUARTER]);
+    assert_eq!(
+        meaning(&pos0, 0, F::R32),
+        Ok(Output::Position([ONE, TWO, HALF, QUARTER]))
+    );
+    // pos1..pos3, or pos0 with a channel missing or compressed, are refused.
+    let pos1 = made_export(13, 0xf, false, false, 1, [ONE; SOURCES]);
+    assert_eq!(meaning(&pos1, 0, F::R32), Err(FIELDS));
+    for (enable, compr) in [(0x7, false), (0xf, true)] {
+        let pos0 = made_export(12, enable, compr, false, 1, [ONE; SOURCES]);
+        assert_eq!(
+            meaning(&pos0, 0, F::R32),
+            Err(FIELDS),
+            "{enable:#x} {compr}"
+        );
+    }
+
+    let param = made_export(33, 0b1010, false, false, 1, [1, 2, 3, 4]);
+    assert_eq!(
+        meaning(&param, 0, F::R32),
+        Ok(Output::Parameter([None, Some(2), None, Some(4)]))
+    );
+    let param = made_export(33, 0b0011, true, false, 1, [1, 1, 3, 3]);
+    assert_eq!(meaning(&param, 0, F::R32), Err(FIELDS));
+
+    // Each format puts its dwords in its channels.
+    let mrt = |enable, compr, values| made_export(2, enable, compr, false, 1, values);
+    let all = [ONE, TWO, HALF, QUARTER];
+    let cases = [
+        (F::R32, 0b0001, [Some(ONE), None, None, None]),
+        (F::Gr32, 0b0011, [Some(ONE), Some(TWO), None, None]),
+        (F::Gr32, 0b0010, [None, Some(TWO), None, None]),
+        (F::Ar32, 0b0011, [Some(ONE), None, None, Some(TWO)]),
+        (F::Abgr32, 0b1111, all.map(Some)),
+        (F::Abgr32, 0b0100, [None, None, Some(HALF), None]),
+    ];
+    for (format, enable, out) in cases {
+        let made = mrt(enable, false, all);
+        assert_eq!(
+            meaning(&made, 0, format),
+            Ok(Output::Colour(out)),
+            "{format:?}"
+        );
+    }
+    // Half floats: 1.0 and 2.0 in source 0, 0.5 and 0.25 in source 2.
+    let halves = [0x4000_3c00, 0x4000_3c00, 0x3400_3800, 0x3400_3800];
+    assert_eq!(
+        meaning(&mrt(0xf, true, halves), 0, F::Abgr16Float),
+        Ok(Output::Colour(all.map(Some)))
+    );
+    assert_eq!(
+        meaning(&mrt(0xc, true, halves), 0, F::Abgr16Float),
+        Ok(Output::Colour([None, None, Some(HALF), Some(QUARTER)]))
+    );
+    // Fields the format does not take.
+    let refused = [
+        (F::R32, 0b0010, false),
+        (F::R32, 0b0000, false),
+        (F::Gr32, 0b0100, false),
+        (F::Ar32, 0b1000, false),
+        (F::Abgr32, 0b1111, true),
+        (F::Abgr16Float, 0b1111, false),
+        (F::Abgr16Float, 0b0001, true),
+        (F::Abgr16Float, 0b0000, true),
+    ];
+    for (format, enable, compr) in refused {
+        let made = mrt(enable, compr, halves);
+        assert_eq!(
+            meaning(&made, 0, format),
+            Err(FIELDS),
+            "{format:?} {enable:#06b}"
+        );
+    }
+}
+
+#[test]
+fn a_lane_not_active_discards_only_at_a_colour_export_with_vm() {
+    use crate::export::{meaning, ColourFormat as F, Output, INACTIVE};
+    // Lane 1 is active, lane 0 is not.
+    let colour = |vm| made_export(0, 1, false, vm, 0b10, [ONE; SOURCES]);
+    assert_eq!(meaning(&colour(true), 0, F::R32), Ok(Output::Discard));
+    assert_eq!(meaning(&colour(false), 0, F::R32), Err(INACTIVE));
+    assert_eq!(
+        meaning(&colour(true), 1, F::R32),
+        Ok(Output::Colour([Some(ONE), None, None, None]))
+    );
+    for target in [12, 32] {
+        let made = made_export(target, 0xf, false, true, 0b10, [ONE; SOURCES]);
+        assert_eq!(meaning(&made, 0, F::R32), Err(INACTIVE), "target {target}");
+    }
+}
+
+#[test]
+fn only_the_colour_formats_shaders_use_are_read() {
+    use crate::export::{ColourFormat as F, FORMAT};
+    let read = [
+        (1, F::R32),
+        (2, F::Gr32),
+        (3, F::Ar32),
+        (4, F::Abgr16Float),
+        (9, F::Abgr32),
+    ];
+    for field in 0..16 {
+        let expected = read
+            .iter()
+            .find(|r| r.0 == field)
+            .map(|r| r.1)
+            .ok_or(FORMAT);
+        assert_eq!(F::of(field), expected, "field {field}");
+    }
+}
+
+#[test]
+fn every_half_float_is_its_single_float_exactly() {
+    use crate::export::half_to_single;
+    let cases = [
+        (0x0000, 0x0000_0000),
+        (0x8000, 0x8000_0000),
+        (0x3c00, ONE),
+        (0xc000, 0xc000_0000),
+        // Largest half, smallest normal, largest and smallest denormal.
+        (0x7bff, 0x477f_e000),
+        (0x0400, 0x3880_0000),
+        (0x03ff, 0x387f_c000),
+        (0x0001, 0x3380_0000),
+        (0x8001, 0xb380_0000),
+        (0x7c00, 0x7f80_0000),
+        (0xfc00, 0xff80_0000),
+        // A NaN keeps its payload.
+        (0x7e00, 0x7fc0_0000),
+        (0x7c01, 0x7f80_2000),
+    ];
+    for (half, single) in cases {
+        assert_eq!(half_to_single(half), single, "{half:#06x}");
+    }
+    // Every finite half against the host's own conversion of its value.
+    for half in (0..=u16::MAX).filter(|h| h & 0x7c00 != 0x7c00) {
+        let exponent = i32::from(half >> 10 & 0x1f);
+        let mantissa = f64::from(half & 0x3ff);
+        let magnitude = if exponent == 0 {
+            mantissa * 2f64.powi(-24)
+        } else {
+            (1024.0 + mantissa) * 2f64.powi(exponent - 25)
+        };
+        let value = if half >> 15 == 1 {
+            -magnitude
+        } else {
+            magnitude
+        };
+        assert_eq!(
+            half_to_single(half),
+            (value as f32).to_bits(),
+            "{half:#06x}"
+        );
+    }
+}

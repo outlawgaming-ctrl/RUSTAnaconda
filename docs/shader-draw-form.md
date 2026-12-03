@@ -133,8 +133,12 @@ shader and its reference agree on what an export means:
 | `mrtN` | the colour target its slot is mapped to, read by the target's export format: which channels a dword pair holds, and with `compr` whether the 16-bit halves are floats or integers |
 | lane not active at a colour export with `vm` | `discard` |
 
-`export::meaning` takes the target's export format and the slot-to-target
-map as inputs; both are console pipeline state (§4).
+`export::meaning` takes the export format of the target the slot is
+mapped to; the caller looks the target up in the slot-to-target map. Both
+are console pipeline state (§4). The formats read are `32_R`, `32_GR`,
+`32_AR` (alpha in dword 1, as from gfx10), `32_ABGR` and `FP16_ABGR`
+(compressed); the 16-bit integer and normalised formats are refused until a
+shader is seen to use them.
 
 Refused until established, as stops of their own: an export whose enabled
 channels are not the ones its format needs, an export from a lane not
@@ -245,7 +249,7 @@ one turn, so a vector instruction costs one lane's work. What remains:
    `lower_lane` and the sized `Layout`; the lane-by-lane tests. **Done
    with this file.** The title's ten first shaders lower for one lane with
    no instruction of rules 2 and 3.
-2. `export::meaning` in `anaconda-wave`, with tests.
+2. `export::meaning` in `anaconda-wave`, with tests. **Done.**
 3. The `state[]` storage and the vertex and pixel entries (`Launch`,
    `Linkage`); every corpus program compiled in all three profiles on CI,
    with its compile time.
