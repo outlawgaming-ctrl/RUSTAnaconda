@@ -31,6 +31,7 @@
 //! itself, which the title's inline `AddRef` and `Release` change directly,
 //! so each object holds zeroed room for such fields after its vtable.
 
+use crate::shaders;
 use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
 use anaconda_native::{with_run, HostTable};
@@ -751,6 +752,9 @@ extern "win64" fn create_pipeline_state(
     iid: *const [u8; 16],
     out: *mut *const c_void,
 ) -> u32 {
+    if let Some(desc) = bytes(desc) {
+        eprintln!("[shader] {}", shaders::of_compute(&desc));
+    }
     made(
         PIPELINE_KIND,
         iid,
@@ -772,6 +776,9 @@ extern "win64" fn create_pipeline_state_stream(
     let [size, stream] = bytes(desc.cast::<[u8; 16]>()).map_or([0; 2], |b| {
         [0, 8].map(|o| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()))
     });
+    for line in shaders::of_stream(stream, size) {
+        eprintln!("[shader] {line}");
+    }
     made(
         PIPELINE_KIND,
         iid,

@@ -26,7 +26,7 @@
 //! need are stepped over by the sizes their tables give.
 
 use anaconda_rdna::layout::{vop3, vop3_sources, LITERAL};
-use std::fmt;
+use std::fmt::{self, Write};
 
 /// A DXBC container's tag.
 const DXBC_TAG: u32 = u32::from_le_bytes(*b"DXBC");
@@ -100,6 +100,10 @@ const IDENTITY_GROUP: usize = 3;
 pub const IDENTITY_DWORDS: usize = 2 * IDENTITY_GROUP;
 /// `v_nop`'s opcode in VOP3.
 const VOP3_NOP: u32 = 0x180;
+
+/// The step limit [`report`] lowers with: it reads only what stops a
+/// wave, so no wave runs to it.
+const REPORT_STEP_LIMIT: u32 = u32::MAX;
 
 /// A console shader out of its container.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,6 +186,33 @@ pub fn read(container: &[u8]) -> Result<ConsoleShader, ContainerError> {
         identity,
         program,
     })
+}
+
+/// One line on how the translator takes `container`: where its program
+/// is and what in it stops a wave, by mnemonic and count, or why it gives
+/// no program. For the run log, as each pipeline is made.
+pub fn report(container: &[u8]) -> String {
+    let shader = match read(container) {
+        Ok(shader) => shader,
+        Err(error) => return format!("not read: {error}"),
+    };
+    let lowered = crate::lower(&shader.program, REPORT_STEP_LIMIT);
+    let mut line = format!(
+        "hardware stage {}, {} dwords, {} instructions lowered, ",
+        shader.hardware_stage,
+        shader.program.len(),
+        lowered.cost.instructions
+    );
+    let stops = lowered.stops_by_name();
+    if stops.is_empty() {
+        line += "runs whole";
+    } else {
+        line += "stops at:";
+        for (name, count) in stops {
+            let _ = write!(line, " {name} x{count}");
+        }
+    }
+    line
 }
 
 /// `len` bytes at `offset` of `bytes`. Every read goes through here, so a

@@ -12,6 +12,8 @@ anaconda-loader = { path = "../loader" }
 anaconda-measure = { path = "../measure" }
 anaconda-memory = { path = "../memory" }
 anaconda-native = { path = "../native" }
+anaconda-pipeline = { path = "../pipeline" }
+anaconda-shader = { path = "../shader" }
 anaconda-texture = { path = "../texture" }
 miniz_oxide = "0.8"
 

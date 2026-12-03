@@ -357,7 +357,9 @@ impl Control {
             "s_endpgm" => return Ok(Control::End),
             // Nothing is ever outstanding: each instruction completes
             // before the next starts.
-            "s_nop" | "s_waitcnt" => return Ok(Control::Next),
+            // A prefetch is a hint about the code that follows: it changes
+            // no register.
+            "s_nop" | "s_waitcnt" | "s_inst_prefetch" => return Ok(Control::Next),
             "s_branch" => Condition::Always,
             "s_cbranch_scc0" => Condition::Scc(false),
             "s_cbranch_scc1" => Condition::Scc(true),

@@ -52,6 +52,7 @@ mod physical;
 mod registry;
 #[cfg(windows)]
 mod runtime;
+mod shaders;
 mod startup;
 mod storage;
 #[cfg(windows)]

@@ -82,6 +82,7 @@ pub const LANEWISE: &[(&str, Lanewise)] = &[
     ("v_add_nc_u32", Lanewise::Value(u32::wrapping_add)),
     ("v_sub_nc_u32", Lanewise::Value(u32::wrapping_sub)),
     ("v_subrev_nc_u32", Lanewise::Value(|a, b| b.wrapping_sub(a))),
+    ("v_mul_lo_u32", Lanewise::Value(u32::wrapping_mul)),
     ("v_and_b32", Lanewise::Value(|a, b| a & b)),
     ("v_or_b32", Lanewise::Value(|a, b| a | b)),
     ("v_xor_b32", Lanewise::Value(|a, b| a ^ b)),
