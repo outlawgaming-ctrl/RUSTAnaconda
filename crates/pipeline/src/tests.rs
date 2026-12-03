@@ -238,7 +238,7 @@ fn depth_stencil_record<T>(id: u32, front: usize, back: usize) -> Generated {
         record::<T>(id),
         DepthStencilDesc {
             DepthEnable: 1u32,
-            DepthWriteMask: 1u32,
+            DepthWriteMask: 0u32,
             DepthFunc: 4u32,
             StencilEnable: 0x100u32,
             StencilReadMask: 0x0fu8,
@@ -257,7 +257,7 @@ fn depth_stencil_record<T>(id: u32, front: usize, back: usize) -> Generated {
 fn depth_stencil(depth_bounds_test: bool) -> DepthStencil {
     DepthStencil {
         depth: true,
-        depth_write_mask: 1,
+        depth_write_mask: 0,
         depth_function: 4,
         stencil: true,
         stencil_read_mask: 0x0f,
@@ -359,7 +359,7 @@ fn rasterizer() -> Vec<u8> {
         RasterizerDesc {
             FillMode: 3u32,
             CullMode: 2u32,
-            FrontCounterClockwise: 1u32,
+            FrontCounterClockwise: 0u32,
             DepthBias: -7i32,
             DepthBiasClamp: 0.5f32,
             SlopeScaledDepthBias: -1.25f32,
@@ -477,7 +477,7 @@ fn state_records() -> Vec<(Vec<u8>, Subobject<'static>)> {
             Subobject::Rasterizer(Rasterizer {
                 fill_mode: 3,
                 cull_mode: 2,
-                front_counter_clockwise: true,
+                front_counter_clockwise: false,
                 depth_bias: -7,
                 depth_bias_clamp: 0.5,
                 slope_scaled_depth_bias: -1.25,
@@ -570,6 +570,131 @@ fn full_graphics() -> (Vec<Vec<u8>>, Vec<Subobject<'static>>) {
     }
     (records, expected)
 }
+
+/// The type numbers as the public header gives them, written out here so
+/// that a wrong constant in the parser fails a test.
+#[test]
+fn each_type_number_is_the_public_header_s() {
+    let stages = [
+        (1, Stage::Vertex),
+        (2, Stage::Pixel),
+        (3, Stage::Domain),
+        (4, Stage::Hull),
+        (5, Stage::Geometry),
+        (6, Stage::Compute),
+    ];
+    for (id, stage) in stages {
+        let stream = shader(id, 0x4000, 0x80);
+        match parse(&stream).unwrap().subobjects[0] {
+            Subobject::Shader { stage: found, .. } => assert_eq!(found, stage),
+            ref other => panic!("{other:?}"),
+        }
+    }
+    let name = |record: Vec<u8>| {
+        let stream = before_a_shader(record);
+        let text = format!("{:?}", parse(&stream).unwrap().subobjects[0]);
+        text.split(|c: char| !c.is_alphanumeric())
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    for (id, variant) in [
+        (9, "SampleMask"),
+        (13, "StripCutValue"),
+        (14, "PrimitiveTopology"),
+        (16, "DepthStencilFormat"),
+        (18, "NodeMask"),
+        (20, "Flags"),
+    ] {
+        assert_eq!(name(dword(id, 0)), variant, "type {id}");
+    }
+    let by_first_byte = [
+        (root_signature(), 0, "RootSignature"),
+        (stream_output(), 7, "StreamOutput"),
+        (blend().0, 8, "Blend"),
+        (rasterizer(), 10, "Rasterizer"),
+        (older_depth_stencil(), 11, "DepthStencil"),
+        (input_layout(), 12, "InputLayout"),
+        (render_target_formats(0), 15, "RenderTargetFormats"),
+        (sample_desc(), 17, "SampleDesc"),
+        (cached_pipeline(0, 0), 19, "CachedPipeline"),
+        (newer_depth_stencil(0), 21, "DepthStencil"),
+        (view_instancing(), 22, "ViewInstancing"),
+    ];
+    for (record, id, variant) in by_first_byte {
+        assert_eq!(record[0], id, "{variant}");
+        assert_eq!(name(record), variant, "type {id}");
+    }
+}
+
+/// The same numbers against the host's header, checked while compiling for
+/// Windows.
+#[cfg(windows)]
+const _: () = {
+    let pairs = [
+        (
+            ROOT_SIGNATURE,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+        ),
+        (VERTEX_SHADER, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS),
+        (PIXEL_SHADER, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS),
+        (DOMAIN_SHADER, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS),
+        (HULL_SHADER, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS),
+        (GEOMETRY_SHADER, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS),
+        (COMPUTE_SHADER, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CS),
+        (
+            STREAM_OUTPUT,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT,
+        ),
+        (BLEND, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND),
+        (SAMPLE_MASK, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK),
+        (RASTERIZER, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER),
+        (
+            DEPTH_STENCIL,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL,
+        ),
+        (
+            INPUT_LAYOUT,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT,
+        ),
+        (
+            STRIP_CUT_VALUE,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE,
+        ),
+        (
+            PRIMITIVE_TOPOLOGY,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+        ),
+        (
+            RENDER_TARGET_FORMATS,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+        ),
+        (
+            DEPTH_STENCIL_FORMAT,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+        ),
+        (SAMPLE_DESC, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC),
+        (NODE_MASK, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK),
+        (
+            CACHED_PIPELINE,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO,
+        ),
+        (FLAGS, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS),
+        (
+            DEPTH_STENCIL_1,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
+        ),
+        (
+            VIEW_INSTANCING,
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING,
+        ),
+    ];
+    let mut i = 0;
+    while i < pairs.len() {
+        assert!(pairs[i].0 == pairs[i].1 .0 as u32);
+        i += 1;
+    }
+};
 
 #[test]
 fn each_state_record_decodes_to_its_fields() {
@@ -671,12 +796,28 @@ fn a_stream_cut_inside_any_record_is_truncated() {
     for record in &records {
         for cut in start + 1..start + record.len() {
             match parse(&stream[..cut]) {
-                Err(PipelineError::Truncated { at, .. }) => assert_eq!(at, start),
+                Err(PipelineError::Truncated { at, needs }) => {
+                    assert_eq!(at, start);
+                    // More than the cut holds, and no more than the record.
+                    assert!(needs > cut - start && needs <= record.len(), "{needs}");
+                }
                 other => panic!("cut at {cut}: {other:?}"),
             }
         }
         start += record.len();
     }
+}
+
+#[test]
+fn a_cut_field_says_how_far_the_record_reaches_at_least() {
+    let vertex = shader(VERTEX_SHADER, 0x1000, 16);
+    for (cut, needs) in [(2, 4), (12, 16), (20, 24)] {
+        let error = PipelineError::Truncated { at: 0, needs };
+        assert_eq!(parse(&vertex[..cut]), Err(error));
+    }
+    let text = PipelineError::Truncated { at: 24, needs: 16 }.to_string();
+    let expected = "the subobject at byte 24 is at least 16 bytes and the stream ends first";
+    assert_eq!(text, expected);
 }
 
 #[test]
@@ -701,15 +842,20 @@ fn a_second_record_of_a_type_is_refused() {
 
 #[test]
 fn the_two_depth_stencil_types_are_one_state() {
-    let mut stream = before_a_shader(older_depth_stencil());
-    let at = stream.len();
-    stream.extend(newer_depth_stencil(1));
-    let id = DEPTH_STENCIL_1;
-    assert_eq!(parse(&stream), Err(PipelineError::Duplicate { at, id }));
+    let (older, newer) = (older_depth_stencil(), newer_depth_stencil(1));
+    for (first, second) in [(&older, &newer), (&newer, &older)] {
+        let mut stream = before_a_shader(first.clone());
+        let at = stream.len();
+        stream.extend(second);
+        let id = u32::from(second[0]);
+        assert_eq!(parse(&stream), Err(PipelineError::Duplicate { at, id }));
+    }
 }
 
 #[test]
 fn half_a_blob_is_refused() {
+    let vertex = shader(VERTEX_SHADER, 0x1000, 16);
+    let at = vertex.len();
     for (address, len) in [(0, 16), (0x1000, 0)] {
         for record in [
             shader(PIXEL_SHADER, address, len),
@@ -717,23 +863,24 @@ fn half_a_blob_is_refused() {
         ] {
             let id = u32::from(record[0]);
             let error = PipelineError::Blob {
-                at: 0,
+                at,
                 id,
                 address,
                 len,
             };
-            assert_eq!(parse(&before_a_shader(record)), Err(error));
+            assert_eq!(parse(&[vertex.clone(), record].concat()), Err(error));
         }
     }
 }
 
 #[test]
 fn more_render_targets_than_a_pipeline_has_is_refused() {
+    let vertex = shader(VERTEX_SHADER, 0x1000, 16);
     let most = MAX_RENDER_TARGETS as u32;
-    assert!(parse(&before_a_shader(render_target_formats(most))).is_ok());
-    let count = most + 1;
-    let error = PipelineError::RenderTargets { at: 0, count };
-    let stream = before_a_shader(render_target_formats(count));
+    assert!(parse(&[vertex.clone(), render_target_formats(most)].concat()).is_ok());
+    let (at, count) = (vertex.len(), most + 1);
+    let error = PipelineError::RenderTargets { at, count };
+    let stream = [vertex, render_target_formats(count)].concat();
     assert_eq!(parse(&stream), Err(error));
 }
 

@@ -63,12 +63,12 @@ pub struct ConsoleRecord {
 
 /// The console-only subobject types whose sizes are established.
 ///
-/// Pending: none is established yet, so every type above 22 is refused. The
-/// public D3D12 headers do not define the console's types, and the console
-/// is reported to number even the amplification and mesh shaders differently
-/// from the PC (23 and 24, not 24 and 25), so nothing above 22 is taken from
-/// the PC header either. Add a row only from a size read out of real streams
-/// or the console's own parser, and credit that source in CREDITS.md.
+/// Pending: none is established yet, so every type above 22 is refused.
+/// The public D3D12 headers do not define the console's types, and whether
+/// the console numbers the types above 22 as the PC header does is not
+/// established either, so nothing above 22 is taken from that header. Add a
+/// row only from a size read out of real streams or the console's own
+/// parser, and credit that source in CREDITS.md.
 pub const CONSOLE_RECORDS: &[ConsoleRecord] = &[];
 
 /// A shader stage.
@@ -239,7 +239,8 @@ pub struct Pipeline<'a> {
 /// Why a stream is not a pipeline. `at` is the byte offset of the record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PipelineError {
-    /// A record needs `needs` bytes and the stream ends before that.
+    /// The stream ends inside a record: the record is at least `needs`
+    /// bytes, counted to the end of the field or padding that is missing.
     Truncated { at: usize, needs: usize },
     /// A type whose size is not established, so the walk cannot go on.
     Unknown { at: usize, id: u32 },
@@ -265,7 +266,7 @@ impl fmt::Display for PipelineError {
         match *self {
             PipelineError::Truncated { at, needs } => write!(
                 f,
-                "the subobject at byte {at} needs {needs} bytes and the stream ends first"
+                "the subobject at byte {at} is at least {needs} bytes and the stream ends first"
             ),
             PipelineError::Unknown { at, id } => write!(
                 f,
