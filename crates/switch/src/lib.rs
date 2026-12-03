@@ -154,6 +154,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "1: the D3D12 debug layer and DRED (breadcrumbs and page faults logged when the device is removed). Slow.",
     },
     Switch {
+        name: "ANACONDA_TITLE_MEMORY_OPEN",
+        kind: Kind::Compare { delete_in_step: 3 },
+        default: Default::Choice(&["first-use", "commit"]),
+        doc: "When the title's GPU-visible memory is opened for the GPU (which makes it resident): on the GPU's first use of each commit, or every commit at once as it is made, to compare against.",
+    },
+    Switch {
         name: "ANACONDA_REQUIRE_GPU",
         kind: Kind::Setup,
         default: Default::Flag(false),
