@@ -30,11 +30,30 @@ pub(crate) const TITLE_ID: ([u8; 16], [u8; 16]) = (
     guid("2549F142-6419-4A06-97B5-931AAB7C2F34"),
 );
 
-/// The title id the host reports.
-///
-/// shortcut: a fixed id, not the title's own; read it from the title's
-/// package configuration when saves are kept on disk under it.
-const ID: u32 = 0x4e41_4341;
+/// The title id the host reports when the title's package has none.
+const FALLBACK_ID: u32 = 0x4e41_4341;
+
+/// The title id from `MicrosoftGame.config` in the title's folder, which
+/// the save manager builds its configuration id from: the hex digits after
+/// the first `TitleId`, as element or attribute.
+fn title_id_from(config: &str) -> Option<u32> {
+    let rest = &config[config.find("TitleId")? + "TitleId".len()..];
+    let digits = rest.trim_start_matches(['>', '=', '"', '\'', ' ']);
+    let end = digits.find(|c: char| !c.is_ascii_hexdigit())?;
+    u32::from_str_radix(&digits[..end], 16).ok()
+}
+
+/// The title's id, read once.
+fn id() -> u32 {
+    static ID: OnceLock<u32> = OnceLock::new();
+    *ID.get_or_init(|| {
+        with_run(|r| r.game_dir().map(|d| d.join("MicrosoftGame.config")))
+            .flatten()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|c| title_id_from(&c))
+            .unwrap_or(FALLBACK_ID)
+    })
+}
 
 /// The one provider's handle: only its address is used.
 static PROVIDER: u8 = 0;
@@ -49,7 +68,7 @@ extern "win64" fn title_id(_: *const Interface, out: *mut u32) -> i32 {
         return E_INVALIDARG;
     }
     // SAFETY: the title's out-pointer.
-    unsafe { out.write_unaligned(ID) };
+    unsafe { out.write_unaligned(id()) };
     S_OK
 }
 
@@ -188,6 +207,19 @@ mod tests {
             method(title_id_interface(), 3);
         let mut v = 0;
         assert_eq!(id(title_id_interface(), &mut v), S_OK);
-        assert_eq!(v, ID);
+        assert_eq!(v, FALLBACK_ID, "no run, so no package");
+    }
+
+    #[test]
+    fn the_title_id_comes_from_the_package_config() {
+        assert_eq!(
+            title_id_from("<Game><TitleId>1234ABCD</TitleId></Game>"),
+            Some(0x1234_abcd)
+        );
+        assert_eq!(
+            title_id_from("<Game TitleId=\"00C0FFEE\">"),
+            Some(0x00c0_ffee)
+        );
+        assert_eq!(title_id_from("<Game></Game>"), None);
     }
 }
