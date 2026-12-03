@@ -11,8 +11,14 @@ use anaconda_d3d12::gpu::blit::{buffer_desc, committed, transition};
 use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
-use anaconda_shader::{lower, lower_lane, Lowered, ENTRY, PROFILE};
+use anaconda_shader::{
+    lower, lower_lane, ColourTarget, Launch, Linkage, Lowered, Slot, ENTRY, PIXEL_PROFILE, PROFILE,
+    VERTEX_PROFILE,
+};
+use anaconda_wave::export::ColourFormat;
 use std::ffi::{c_void, CString};
+use std::io::Write;
+use std::time::{Duration, Instant};
 use windows::core::{s, Interface, PCSTR};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -43,22 +49,83 @@ fn every_program_leaves_each_wave_as_the_interpreter_does() {
             .and_then(|adapter| GpuContext::new(&adapter)));
     let root = root_signature(&gpu);
     // Every shader the host's compiler refuses, before any is run: one run
-    // of the test names them all.
-    let programs = corpus::programs();
-    let lowerings = programs.iter().flat_map(|program| {
-        [lower, lower_lane].map(|form| (program, form(program, corpus::STEP_LIMIT)))
-    });
-    let refused: Vec<String> = lowerings
-        .filter_map(|(program, lowered)| {
-            let error = compile(&lowered).err()?;
-            let held = lowered.layout.lanes();
-            Some(format!("{program:#x?}, {held} lanes: {error}"))
-        })
-        .collect();
+    // of the test names them all. Each program is compiled as the wave
+    // form, and the draw form in all three of its entries.
+    let mut refused = Vec::new();
+    let mut times: Vec<Timed> = Vec::new();
+    for program in &corpus::programs() {
+        let whole = lower(program, corpus::STEP_LIMIT);
+        let lane = lower_lane(program, corpus::STEP_LIMIT);
+        let entries = [
+            ("wave", PROFILE, whole.hlsl.clone()),
+            ("lane", PROFILE, lane.hlsl.clone()),
+            ("vertex", VERTEX_PROFILE, lane.vertex(&LAUNCH).unwrap()),
+            ("pixel", PIXEL_PROFILE, pixel(&lane)),
+        ];
+        for (form, profile, hlsl) in entries {
+            let started = Instant::now();
+            let compiled = compile(&hlsl, profile);
+            times.push((form, started.elapsed(), program.len()));
+            if let Err(error) = compiled {
+                refused.push(format!("{program:#x?}, {form}: {error}"));
+            }
+        }
+    }
+    report(&times);
     assert!(refused.is_empty(), "{}", refused.join("\n"));
     corpus::check_all(|lowered, before, image, waves| {
         run(&gpu, &root, lowered, before, image, waves)
     });
+}
+
+/// A compile: the entry, how long it took and the program's dwords.
+type Timed = (&'static str, Duration, usize);
+
+/// Where the corpus's vertex programs are given the vertex index.
+const LAUNCH: Launch = Launch {
+    vertex_index: Some(0),
+};
+
+/// The pixel entry of `lane` with each attribute linked to the parameter
+/// of its number and each colour slot drawn to the target of its number.
+fn pixel(lane: &Lowered) -> String {
+    let linkage = Linkage {
+        parameters: (0..32).collect(),
+    };
+    let targets: Vec<ColourTarget> = lane
+        .layout
+        .slots()
+        .iter()
+        .filter_map(|slot| match slot {
+            Slot::Export(mrt @ 0..=7) => Some(ColourTarget {
+                slot: *mrt,
+                target: *mrt,
+                format: ColourFormat::Abgr32,
+            }),
+            _ => None,
+        })
+        .collect();
+    lane.pixel(&linkage, &targets).unwrap()
+}
+
+/// Writes each entry's compile times to the log, past the test harness's
+/// capture, so a passing run shows them (docs/shader-draw-form.md §7).
+fn report(times: &[Timed]) {
+    let mut log = std::io::stderr();
+    for form in ["wave", "lane", "vertex", "pixel"] {
+        let of: Vec<&Timed> = times.iter().filter(|t| t.0 == form).collect();
+        let total: Duration = of.iter().map(|t| t.1).sum();
+        let Some(slowest) = of.iter().max_by_key(|t| t.1) else {
+            continue;
+        };
+        let _ = writeln!(
+            log,
+            "compile {form}: {} programs, {total:.2?} in all, slowest {:.2?} ({} dwords)",
+            of.len(),
+            slowest.1,
+            slowest.2
+        );
+    }
 }
 
 /// A blob's bytes.
@@ -105,19 +172,19 @@ fn root_signature(gpu: &GpuContext) -> ID3D12RootSignature {
     .unwrap()
 }
 
-/// `lowered` compiled the way the present shader is
+/// `hlsl` compiled for `profile` the way the present shader is
 /// (`anaconda_d3d12::gpu::blit`, whose compile is its own), or the
 /// compiler's messages.
-fn compile(lowered: &Lowered) -> Result<ID3DBlob, String> {
-    let (entry, profile) = (CString::new(ENTRY).unwrap(), CString::new(PROFILE).unwrap());
+fn compile(hlsl: &str, profile: &str) -> Result<ID3DBlob, String> {
+    let (entry, profile) = (CString::new(ENTRY).unwrap(), CString::new(profile).unwrap());
     let mut code = None;
     let mut errors = None;
     // SAFETY: the source and names outlive the call; out pointers are to
     // locals.
     let compiled = unsafe {
         D3DCompile(
-            lowered.hlsl.as_ptr() as *const c_void,
-            lowered.hlsl.len(),
+            hlsl.as_ptr() as *const c_void,
+            hlsl.len(),
             s!("lowered"),
             None,
             None,
@@ -144,7 +211,7 @@ fn pipeline(
     root: &ID3D12RootSignature,
     lowered: &Lowered,
 ) -> ID3D12PipelineState {
-    let code = compile(lowered).unwrap();
+    let code = compile(&lowered.hlsl, PROFILE).unwrap();
     let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         // A borrowed pointer: not released when desc drops.
         pRootSignature: unsafe { std::mem::transmute_copy(root) },

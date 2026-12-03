@@ -113,8 +113,8 @@ What a draw entry is given:
 
 | input | from | into |
 |---|---|---|
-| launch scalars: the SGPRs the console sets before a wave starts, and the primitive mask | a `StructuredBuffer<uint>` with one image per draw, made by `Layout::store` from a `Wave64`, at a per-draw offset | SGPRs, `PRIM_MASK` |
-| vertex index | `SV_VertexID` plus the draw's base, a dword of the launch block | the VGPR the launch map names |
+| launch scalars: the SGPRs the console sets before a wave starts, and the primitive mask | `launch` (t1), the scalar head of a state as `Layout::store` makes it from a `Wave64`; a draw binds its own block by the root descriptor's address | SGPRs, VCC, M0, SCC, `PRIM_MASK` |
+| vertex index | `SV_VertexID` (a draw with a base vertex is refused, §4) | the VGPR `Launch::vertex_index` names |
 | a flat attribute channel | `nointerpolation uint4` input of the parameter it is linked to | its `Slot::Attribute` |
 | memory | `memory` (t0), as the wave form | `mem_dword` |
 
@@ -252,7 +252,11 @@ one turn, so a vector instruction costs one lane's work. What remains:
 2. `export::meaning` in `anaconda-wave`, with tests. **Done.**
 3. The `state[]` storage and the vertex and pixel entries (`Launch`,
    `Linkage`); every corpus program compiled in all three profiles on CI,
-   with its compile time.
+   with its compile time. **Done:** `Lowered::vertex` and
+   `Lowered::pixel` (crates/shader/src/draw.rs). The entries read exports
+   by `export::meaning`'s rules in HLSL; a stopped or meaningless lane
+   gives a NaN position or is discarded, uncounted until step 5. The WARP
+   test prints each entry's compile times past the harness's capture.
 4. The draw test on WARP.
 5. The stops buffer, its hatch count and the feature level.
 6. `anaconda-api`: host pipelines from the translated shaders in place of

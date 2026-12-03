@@ -159,6 +159,18 @@ impl ColourFormat {
         }
     }
 
+    /// The field value that names the format: what [`ColourFormat::of`]
+    /// reads.
+    pub fn field(self) -> u32 {
+        match self {
+            ColourFormat::R32 => 1,
+            ColourFormat::Gr32 => 2,
+            ColourFormat::Ar32 => 3,
+            ColourFormat::Abgr16Float => 4,
+            ColourFormat::Abgr32 => 9,
+        }
+    }
+
     /// For each enable bit (source), the channel its dword holds; a
     /// compressed format's two dwords each hold two channels.
     fn channels(self) -> [Option<usize>; SOURCES] {

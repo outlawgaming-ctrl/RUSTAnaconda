@@ -1,0 +1,549 @@
+//! The draw form's vertex and pixel entries (docs/shader-draw-form.md §3):
+//! a program lowered for one lane ([`lower_lane`](crate::lower_lane)) run
+//! as one vertex or one pixel of a draw.
+//!
+//! The wave's state is the invocation's own array, `static uint state[]`.
+//! The entry fills its scalar head from the draw's launch block, every
+//! other dword with zero and EXEC with the one lane, puts what the draw
+//! gives in the registers the launch map names, runs the same loop as the
+//! compute entry and turns the export slots into the stage's outputs by
+//! the rules of `anaconda_wave::export::meaning`. A lane that stops, or
+//! whose exports have no meaning there, draws nothing: a vertex gives a NaN
+//! position and a pixel is discarded (§5; counting them is a later step).
+
+use crate::state::{ExportFlags, ExportSlot, Slot, SLOTS};
+use crate::{indented, Lowered};
+use anaconda_rdna::{EXP_MRT_LAST, EXP_PARAM_FIRST, EXP_POS_FIRST};
+use anaconda_wave::export::{ColourFormat, Kind, SOURCES};
+use std::collections::BTreeSet;
+use std::fmt::{self, Write};
+
+/// The profile of the vertex entry.
+pub const VERTEX_PROFILE: &str = "vs_5_0";
+/// The profile of the pixel entry.
+pub const PIXEL_PROFILE: &str = "ps_5_0";
+
+/// Parameters a vertex entry can hand on: the stage's 32 output registers
+/// less the position's.
+pub const PARAMETERS_OUT: usize = 31;
+/// Parameter targets: `param0`..`param31`.
+const PARAMETERS: u8 = 32;
+/// Colour targets of a host pipeline.
+const TARGETS: u8 = 8;
+
+/// Where a vertex wave is given what the draw launches it with, other than
+/// the launch block (docs/shader-draw-form.md §4, launch map).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Launch {
+    /// The VGPR given the vertex index (`SV_VertexID`), if any.
+    pub vertex_index: Option<u8>,
+}
+
+/// What each attribute a pixel program reads is linked to
+/// (docs/shader-draw-form.md §4, attribute to parameter).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Linkage {
+    /// Entry `n` is the vertex parameter attribute `n` reads.
+    pub parameters: Vec<u8>,
+}
+
+/// A colour export slot and the host target it is drawn to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColourTarget {
+    /// The export target: `mrt0`..`mrt7`.
+    pub slot: u8,
+    /// The host render target, `SV_Target0`..`SV_Target7`.
+    pub target: u8,
+    /// The target's export format.
+    pub format: ColourFormat,
+}
+
+/// Why an entry is not made: what it is given does not fit the program or
+/// the host stage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DrawError {
+    /// The program was lowered for a wave of more than one lane.
+    NotOneLane(usize),
+    /// The program hands on more parameters than the vertex stage can.
+    TooManyParameters(usize),
+    /// The program reads an attribute the linkage does not link, or links
+    /// to a parameter that does not exist.
+    AttributeNotLinked(u8),
+    /// A colour slot or target that does not exist, or one named twice
+    /// (two slots for one target is dual-source blending, not established).
+    Targets(ColourTarget),
+}
+
+impl fmt::Display for DrawError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DrawError::NotOneLane(lanes) => {
+                write!(f, "a draw runs a wave of one lane, not {lanes}")
+            }
+            DrawError::TooManyParameters(n) => {
+                write!(
+                    f,
+                    "{n} parameters, the vertex stage hands on {PARAMETERS_OUT}"
+                )
+            }
+            DrawError::AttributeNotLinked(attr) => write!(f, "attribute {attr} is not linked"),
+            DrawError::Targets(t) => write!(f, "colour slot {} to target {}", t.slot, t.target),
+        }
+    }
+}
+
+impl std::error::Error for DrawError {}
+
+/// The invocation's state and the helpers both draw entries use.
+fn draw_state(lowered: &Lowered) -> String {
+    let mut text = String::new();
+    let constants = [
+        ("LAUNCH_DWORDS", SLOTS as u32),
+        ("EXPORT_WRITTEN", ExportFlags::WRITTEN),
+        ("EXPORT_ENABLE_SHIFT", ExportFlags::ENABLE_SHIFT),
+        ("EXPORT_COMPR", ExportFlags::COMPR),
+        ("EXPORT_VM", ExportFlags::VM),
+        ("EXPORT_LANES_AT", ExportSlot::LANES_AT as u32),
+        ("EXPORT_VALUES_AT", ExportSlot::VALUES_AT as u32),
+        ("FORMAT_R32", ColourFormat::R32.field()),
+        ("FORMAT_GR32", ColourFormat::Gr32.field()),
+        ("FORMAT_AR32", ColourFormat::Ar32.field()),
+        ("FORMAT_ABGR32", ColourFormat::Abgr32.field()),
+        ("FORMAT_FP16_ABGR", ColourFormat::Abgr16Float.field()),
+    ];
+    for (name, value) in constants {
+        let _ = writeln!(text, "static const uint {name} = {value}u;");
+    }
+    text += DRAW_STATE;
+    text += &lowered.program;
+    text += DRAW_HELPERS;
+    text
+}
+
+/// The state of a draw's invocation, and where its launch comes from.
+const DRAW_STATE: &str = "
+// The wave of this invocation.
+static uint state[WAVE_DWORDS];
+// The draw's launch block: the scalar head of a wave's state.
+StructuredBuffer<uint> launch : register(t1);
+
+uint ld(uint index)
+{
+return state[index];
+}
+
+void st(uint index, uint value)
+{
+state[index] = value;
+}
+";
+
+/// What both entries use after the program: the launch, and an export
+/// slot's fields and dwords (the one lane's).
+const DRAW_HELPERS: &str = "
+// The state as the draw launches the wave: the launch block's scalar head,
+// zero elsewhere, EXEC the one lane.
+void begin()
+{
+for (uint i = 0u; i < WAVE_DWORDS; i++)
+{
+state[i] = i < LAUNCH_DWORDS ? launch[i] : 0u;
+}
+st(EXEC, 1u);
+st(EXEC + 1u, 0u);
+}
+
+bool written(uint first)
+{
+return (ld(first) & EXPORT_WRITTEN) != 0u;
+}
+
+uint enabled(uint first)
+{
+return ld(first) >> EXPORT_ENABLE_SHIFT & 15u;
+}
+
+bool compressed(uint first)
+{
+return (ld(first) & EXPORT_COMPR) != 0u;
+}
+
+bool valid_mask(uint first)
+{
+return (ld(first) & EXPORT_VM) != 0u;
+}
+
+bool active(uint first)
+{
+return (ld(first + EXPORT_LANES_AT) & 1u) != 0u;
+}
+
+uint source(uint first, uint index)
+{
+return ld(first + EXPORT_VALUES_AT + index);
+}
+
+// The dwords of the export at first, zero where a source is not enabled.
+uint4 sources(uint first)
+{
+uint enable = enabled(first);
+uint4 on = uint4(enable & 1u, enable >> 1 & 1u, enable >> 2 & 1u, enable >> 3 & 1u);
+uint4 dwords = uint4(source(first, 0u), source(first, 1u), source(first, 2u), source(first, 3u));
+return dwords * on;
+}
+
+// An active lane's colour from the export at first, read by format as
+// export::meaning reads it; ok is cleared where it has none, and a channel
+// the export gives no value is zero.
+float4 colour(uint first, uint format, inout bool ok)
+{
+uint enable = enabled(first);
+bool packed = format == FORMAT_FP16_ABGR;
+if (compressed(first) != packed || enable == 0u)
+{
+ok = false;
+}
+uint4 dwords = sources(first);
+if (packed)
+{
+// Each dword is enabled by its two bits, both or neither: red and green
+// in source 0's register, blue and alpha in source 2's.
+uint low = enable & 3u;
+uint high = enable >> 2 & 3u;
+if ((low != 0u && low != 3u) || (high != 0u && high != 3u))
+{
+ok = false;
+}
+return f16tof32(uint4(dwords.x & 0xffffu, dwords.x >> 16, dwords.z & 0xffffu, dwords.z >> 16));
+}
+// The sources each 32-bit format takes.
+uint takes = 0u;
+if (format == FORMAT_R32)
+{
+takes = 1u;
+}
+else if (format == FORMAT_GR32 || format == FORMAT_AR32)
+{
+takes = 3u;
+}
+else if (format == FORMAT_ABGR32)
+{
+takes = 15u;
+}
+if ((enable & ~takes) != 0u)
+{
+ok = false;
+}
+float4 value = asfloat(dwords);
+// 32_AR: alpha is in dword 1.
+return format == FORMAT_AR32 ? float4(value.x, 0.0f, 0.0f, value.y) : value;
+}
+";
+
+/// The export slots of the program by kind, with their first dwords.
+fn exports(lowered: &Lowered, kind: Kind) -> Vec<(u8, usize)> {
+    let placed = lowered.layout.placed();
+    let slots = placed.filter_map(|(slot, first)| match slot {
+        Slot::Export(target) if Kind::of(target) == Some(kind) => Some((target, first)),
+        _ => None,
+    });
+    slots.collect()
+}
+
+/// Clears `ok` where any export to `slots` was made.
+fn refuse_written(text: &mut String, slots: &[(u8, usize)]) {
+    for (_, first) in slots {
+        let _ = writeln!(text, "if (written({first}u))\n{{\nok = false;\n}}");
+    }
+}
+
+impl Lowered {
+    /// The vertex entry of a program lowered for one lane: HLSL for
+    /// [`VERTEX_PROFILE`], entry point [`ENTRY`](crate::ENTRY). Its
+    /// bindings are `memory` (t0), as the compute entry's, and the draw's
+    /// launch block, `StructuredBuffer<uint> launch : register(t1)`. It
+    /// hands on `pos0` as `SV_Position` and each parameter `n` the program
+    /// exports as `nointerpolation uint4` `PARAMn`, its channels not
+    /// enabled zero.
+    pub fn vertex(&self, launch: &Launch) -> Result<String, DrawError> {
+        self.one_lane()?;
+        let parameters = exports(self, Kind::Parameter);
+        if parameters.len() > PARAMETERS_OUT {
+            return Err(DrawError::TooManyParameters(parameters.len()));
+        }
+        let positions = exports(self, Kind::Position);
+        let (pos0, others): (Vec<_>, Vec<_>) = positions
+            .into_iter()
+            .partition(|(target, _)| *target == EXP_POS_FIRST);
+
+        let mut text = draw_state(self);
+        text += "\nstruct Vertex\n{\nfloat4 position : SV_Position;\n";
+        for (target, _) in &parameters {
+            let n = target - EXP_PARAM_FIRST;
+            let _ = writeln!(text, "nointerpolation uint4 param{n} : PARAM{n};");
+        }
+        text += "};\n\nVertex main(uint vertex : SV_VertexID)\n{\nbegin();\n";
+        if let Some(reg) = launch.vertex_index {
+            if let Some(first) = self.layout.first(Slot::Vgpr(reg)) {
+                let _ = writeln!(text, "st({first}u, vertex);");
+            }
+        }
+        text += "run();\nVertex result;\nbool ok = ld(STATUS) == ENDED;\n";
+        // Only pos0 and parameters have a meaning in a vertex.
+        refuse_written(&mut text, &others);
+        refuse_written(&mut text, &exports(self, Kind::Colour));
+        for (target, first) in &parameters {
+            let n = target - EXP_PARAM_FIRST;
+            let _ = write!(
+                text,
+                "result.param{n} = uint4(0u, 0u, 0u, 0u);
+if (written({first}u))
+{{
+if (compressed({first}u) || !active({first}u))
+{{
+ok = false;
+}}
+result.param{n} = sources({first}u);
+}}
+"
+            );
+        }
+        match pos0.first() {
+            Some((_, first)) => {
+                let _ = write!(
+                    text,
+                    "if (!written({first}u) || enabled({first}u) != 15u || compressed({first}u) || !active({first}u))
+{{
+ok = false;
+}}
+uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first}u, 2u), source({first}u, 3u));
+"
+                );
+            }
+            None => text += "ok = false;\nuint4 position = uint4(0u, 0u, 0u, 0u);\n",
+        }
+        // A NaN position drops the vertex's primitives.
+        text += "result.position = asfloat(ok ? position : uint4(0x7fc00000u, 0x7fc00000u, 0x7fc00000u, 0x7fc00000u));\nreturn result;\n}\n";
+        Ok(indented(&(self.head.clone() + &text)))
+    }
+
+    /// The pixel entry of a program lowered for one lane: HLSL for
+    /// [`PIXEL_PROFILE`], entry point [`ENTRY`](crate::ENTRY), with the
+    /// vertex entry's bindings. Attribute `n` reads the
+    /// `nointerpolation uint4` input `PARAMp`, `p` its parameter in
+    /// `linkage`; each colour slot in `targets` is drawn to its target,
+    /// read by its format, as `SV_Targett`. A pixel not active at a colour
+    /// export with `vm` is discarded.
+    pub fn pixel(&self, linkage: &Linkage, targets: &[ColourTarget]) -> Result<String, DrawError> {
+        self.one_lane()?;
+        let (mut slots, mut ends) = (BTreeSet::new(), BTreeSet::new());
+        for t in targets {
+            let fits = t.slot <= EXP_MRT_LAST && t.target < TARGETS;
+            if !fits || !slots.insert(t.slot) || !ends.insert(t.target) {
+                return Err(DrawError::Targets(*t));
+            }
+        }
+        let attributes: Vec<(u8, u8, usize)> = self
+            .layout
+            .placed()
+            .filter_map(|(slot, first)| match slot {
+                Slot::Attribute(attr, chan) => Some((attr, chan, first)),
+                _ => None,
+            })
+            .collect();
+        let mut inputs = BTreeSet::new();
+        for (attr, _, _) in &attributes {
+            let parameter = linkage.parameters.get(usize::from(*attr)).copied();
+            match parameter.filter(|p| *p < PARAMETERS) {
+                Some(p) => inputs.insert(p),
+                None => return Err(DrawError::AttributeNotLinked(*attr)),
+            };
+        }
+
+        let mut text = draw_state(self);
+        text += "\nstruct Linked\n{\n";
+        for p in &inputs {
+            let _ = writeln!(text, "nointerpolation uint4 param{p} : PARAM{p};");
+        }
+        // A pixel entry with no input still takes its position, so the
+        // struct is never empty.
+        text += "float4 position : SV_Position;\n};\n\nstruct Pixel\n{\n";
+        for t in targets {
+            let _ = writeln!(text, "float4 target{0} : SV_Target{0};", t.target);
+        }
+        if targets.is_empty() {
+            // Not drawn: such a pixel is always discarded.
+            text += "float4 target0 : SV_Target0;\n";
+        }
+        text += "};\n\nPixel main(Linked linked)\n{\nbegin();\n";
+        for (attr, chan, first) in &attributes {
+            let p = linkage.parameters[usize::from(*attr)];
+            let _ = writeln!(text, "st({first}u, linked.param{p}[{chan}u]);");
+        }
+        text += "run();\nPixel result;\nbool ok = ld(STATUS) == ENDED;\nbool kill = false;\n";
+        if targets.is_empty() {
+            text += "result.target0 = float4(0.0f, 0.0f, 0.0f, 0.0f);\nok = false;\n";
+        }
+        // Only colour exports have a meaning in a pixel.
+        refuse_written(&mut text, &exports(self, Kind::Position));
+        refuse_written(&mut text, &exports(self, Kind::Parameter));
+        let colours = exports(self, Kind::Colour);
+        for (slot, first) in &colours {
+            if !slots.contains(slot) {
+                refuse_written(&mut text, &[(*slot, *first)]);
+            }
+        }
+        for t in targets {
+            let Some((_, first)) = colours.iter().find(|(slot, _)| *slot == t.slot) else {
+                // A target its pixels never export to.
+                let _ = writeln!(
+                    text,
+                    "result.target{} = float4(0.0f, 0.0f, 0.0f, 0.0f);\nok = false;",
+                    t.target
+                );
+                continue;
+            };
+            let _ = write!(
+                text,
+                "result.target{target} = float4(0.0f, 0.0f, 0.0f, 0.0f);
+if (!written({first}u))
+{{
+ok = false;
+}}
+else if (!active({first}u))
+{{
+if (valid_mask({first}u))
+{{
+kill = true;
+}}
+else
+{{
+ok = false;
+}}
+}}
+else
+{{
+result.target{target} = colour({first}u, {format}u, ok);
+}}
+",
+                target = t.target,
+                format = t.format.field(),
+            );
+        }
+        text += "if (kill || !ok)\n{\ndiscard;\n}\nreturn result;\n}\n";
+        Ok(indented(&(self.head.clone() + &text)))
+    }
+
+    fn one_lane(&self) -> Result<(), DrawError> {
+        match self.layout.lanes() {
+            1 => Ok(()),
+            lanes => Err(DrawError::NotOneLane(lanes)),
+        }
+    }
+}
+
+/// Sources of an export, as the entries' loops count them.
+const _: () = assert!(SOURCES == 4);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{lower, lower_lane};
+
+    /// `s_endpgm`.
+    const ENDPGM: u32 = 0xbf81_0000;
+    const STEP_LIMIT: u32 = 4;
+
+    /// A one-lane lowering of `s_endpgm` whose state also holds `slots`, as
+    /// a program naming them would.
+    fn naming(slots: &[Slot]) -> Lowered {
+        let mut lowered = lower_lane(&[ENDPGM], STEP_LIMIT);
+        for slot in slots {
+            lowered.layout.slot(*slot);
+        }
+        lowered
+    }
+
+    fn target(slot: u8, target: u8) -> ColourTarget {
+        let format = ColourFormat::Abgr32;
+        ColourTarget {
+            slot,
+            target,
+            format,
+        }
+    }
+
+    #[test]
+    fn only_a_one_lane_lowering_has_draw_entries() {
+        let whole = lower(&[ENDPGM], STEP_LIMIT);
+        let refused = Err(DrawError::NotOneLane(64));
+        assert_eq!(whole.vertex(&Launch::default()), refused);
+        assert_eq!(whole.pixel(&Linkage::default(), &[]), refused);
+        let lane = lower_lane(&[ENDPGM], STEP_LIMIT);
+        assert!(lane.vertex(&Launch::default()).is_ok());
+        assert!(lane.pixel(&Linkage::default(), &[target(0, 0)]).is_ok());
+    }
+
+    #[test]
+    fn a_vertex_hands_on_pos0_and_each_parameter_it_exports() {
+        let lowered = naming(&[
+            Slot::Vgpr(3),
+            Slot::Export(EXP_PARAM_FIRST + 5),
+            Slot::Export(EXP_POS_FIRST),
+        ]);
+        let v3 = lowered.layout.first(Slot::Vgpr(3)).unwrap();
+        let launch = Launch {
+            vertex_index: Some(3),
+        };
+        let text = lowered.vertex(&launch).unwrap();
+        assert!(text.contains("nointerpolation uint4 param5 : PARAM5;"));
+        assert!(text.contains(&format!("st({v3}u, vertex);")));
+        assert!(text.contains("float4 position : SV_Position;"));
+        // A VGPR the program never names is given nothing.
+        let unnamed = Launch {
+            vertex_index: Some(9),
+        };
+        assert!(!lowered.vertex(&unnamed).unwrap().contains(", vertex);"));
+        // With no pos0 export, no vertex is drawn.
+        let none = naming(&[]).vertex(&launch).unwrap();
+        let lines: Vec<&str> = none.lines().map(str::trim).collect();
+        let unset = ["ok = false;", "uint4 position = uint4(0u, 0u, 0u, 0u);"];
+        assert!(lines.windows(2).any(|pair| pair == unset));
+
+        let all: Vec<Slot> = (0..=PARAMETERS_OUT as u8)
+            .map(|n| Slot::Export(EXP_PARAM_FIRST + n))
+            .collect();
+        let refused = Err(DrawError::TooManyParameters(PARAMETERS_OUT + 1));
+        assert_eq!(naming(&all).vertex(&launch), refused);
+        assert!(naming(&all[1..]).vertex(&launch).is_ok());
+    }
+
+    #[test]
+    fn a_pixel_reads_its_attributes_by_linkage_and_draws_each_mapped_slot() {
+        let lowered = naming(&[Slot::Attribute(1, 2), Slot::Export(3)]);
+        let attr = lowered.layout.first(Slot::Attribute(1, 2)).unwrap();
+        let linkage = Linkage {
+            parameters: vec![0, 7],
+        };
+        let text = lowered.pixel(&linkage, &[target(3, 1)]).unwrap();
+        assert!(text.contains("nointerpolation uint4 param7 : PARAM7;"));
+        assert!(text.contains(&format!("st({attr}u, linked.param7[2u]);")));
+        assert!(text.contains("float4 target1 : SV_Target1;"));
+        assert!(text.contains(&format!("colour({}u, 9u, ok)", attr + 1)));
+
+        for parameters in [vec![0], vec![0, PARAMETERS]] {
+            let linkage = Linkage { parameters };
+            let refused = Err(DrawError::AttributeNotLinked(1));
+            assert_eq!(lowered.pixel(&linkage, &[target(3, 1)]), refused);
+        }
+        for targets in [
+            [target(3, 1), target(3, 2)],
+            [target(3, 1), target(2, 1)],
+            [target(3, 1), target(EXP_MRT_LAST + 1, 2)],
+            [target(3, 1), target(2, TARGETS)],
+        ] {
+            let refused = Err(DrawError::Targets(targets[1]));
+            assert_eq!(lowered.pixel(&linkage, &targets), refused);
+        }
+    }
+}

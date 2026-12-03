@@ -2985,6 +2985,9 @@ fn only_the_colour_formats_shaders_use_are_read() {
             .map(|r| r.1)
             .ok_or(FORMAT);
         assert_eq!(F::of(field), expected, "field {field}");
+        if let Ok(format) = expected {
+            assert_eq!(format.field(), field, "{format:?} names its own field");
+        }
     }
 }
 
