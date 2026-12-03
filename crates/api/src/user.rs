@@ -15,6 +15,9 @@ use anaconda_native::with_run;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+/// `E_OUTOFMEMORY`: no thread for the routine.
+const E_OUTOFMEMORY: i32 = 0x8007_000e_u32 as i32;
+
 /// The user family's provider and interface: the same GUID.
 pub(crate) const USER: ([u8; 16], [u8; 16]) = (
     guid("01ACD177-91F9-4763-A38E-CCBB55CE32E0"),
@@ -72,9 +75,10 @@ struct Block {
 }
 
 /// `XUserAddAsync(options, block)` (slot 7): accepted, and the block's
-/// routine called on a host thread, as the console's thread pool would.
-/// The title gives a thread-pool queue (or none) and never pumps it (run
-/// 67), and frees the block inside the routine.
+/// routine called on a new title thread, as the console's thread pool
+/// would. The title gives a thread-pool queue (or none) and never pumps it
+/// (run 67), and frees the block inside the routine, which takes title
+/// locks that read the thread's TLS (run 69), so it runs as a title thread.
 extern "win64" fn add_async(_: *const Interface, _options: u32, block: *mut Block) -> i32 {
     if block.is_null() {
         return E_INVALIDARG;
@@ -84,12 +88,30 @@ extern "win64" fn add_async(_: *const Interface, _options: u32, block: *mut Bloc
     let Some(callback) = (unsafe { (*block).callback }) else {
         return S_OK;
     };
-    let block = block as usize;
-    std::thread::spawn(move || {
-        // The routine runs after the call returns, as it does on the console.
-        std::thread::sleep(Duration::from_millis(50));
-        callback(block as *mut Block);
-    });
+    let address = block as usize;
+    // SAFETY: the title's own routine, run as a title thread.
+    let title = with_run(|r| {
+        unsafe { r.title_thread(callback as usize as u64, address as u64) }.zip(r.default_stack())
+    })
+    .flatten();
+    let delay = || std::thread::sleep(Duration::from_millis(50));
+    // The routine runs after the call returns, as it does on the console.
+    let spawned = match title {
+        Some((body, stack)) => std::thread::Builder::new()
+            .stack_size(stack)
+            .spawn(move || {
+                delay();
+                body();
+            }),
+        // No run (tests): the routine is host code.
+        None => std::thread::Builder::new().spawn(move || {
+            delay();
+            callback(address as *mut Block);
+        }),
+    };
+    if spawned.is_err() {
+        return E_OUTOFMEMORY;
+    }
     S_OK
 }
 
