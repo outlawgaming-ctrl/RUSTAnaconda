@@ -34,6 +34,7 @@ mod state;
 pub use state::{Layout, Stop};
 
 use anaconda_measure::{Hatch, HatchTally};
+use anaconda_rdna::ErrorKind;
 use anaconda_wave::lanes::{
     BANK_LANES, DPP8_LANES, PERMLANE_SELECT_BITS, PERMUTE_LANE_BYTES, ROW_LANES,
 };
@@ -53,8 +54,13 @@ pub const PROFILE: &str = "cs_5_0";
 
 /// What [`Lowered::stops_by_name`] calls a word that does not decode.
 pub const UNDECODED: &str = "(undecoded word)";
+/// What it calls a program that runs past its last dword: no `s_endpgm`
+/// on the way, or an instruction the end cuts.
+pub const PAST_END: &str = "(ran past the program end)";
 /// What it calls a branch outside the program.
-pub const OTHER_STOP: &str = "(branch outside the program)";
+pub const BRANCH_OUTSIDE: &str = "(branch outside the program)";
+/// What it calls a stop that is not a reason of the program's.
+const NO_REASON: &str = "(not a reason)";
 
 /// The helpers every lowered shader starts with.
 const PRELUDE: &str = include_str!("prelude.hlsl");
@@ -235,7 +241,8 @@ impl Lowered {
     /// [`stops`](Lowered::stops) counted by what stops the wave: the
     /// mnemonic of an instruction that is refused or not lowered, or the
     /// kind of fault in the program. This is the list of what the
-    /// translator still owes the program.
+    /// translator still owes the program, and of the instructions it
+    /// lowers that stop for some values a wave can hold.
     pub fn stops_by_name(&self) -> BTreeMap<&str, usize> {
         let mut counts = BTreeMap::new();
         for stop in &self.reasons {
@@ -244,8 +251,15 @@ impl Lowered {
                 | Stop::NotLowered { instruction, .. } => {
                     instruction.split_whitespace().next().unwrap_or_default()
                 }
-                Stop::Program(Error::Decode(_)) => UNDECODED,
-                _ => OTHER_STOP,
+                Stop::Program(Error::Decode(e)) => match e.kind {
+                    ErrorKind::OutOfRange | ErrorKind::Truncated { .. } => PAST_END,
+                    _ => UNDECODED,
+                },
+                Stop::Program(Error::BranchOutside { .. }) => BRANCH_OUTSIDE,
+                // The shader gives these for a run, never for a program.
+                Stop::Program(Error::StepLimit { .. }) | Stop::NotRun | Stop::BadStatus(_) => {
+                    NO_REASON
+                }
             };
             *counts.entry(name).or_default() += 1;
         }
@@ -377,8 +391,15 @@ mod tests {
         let counts: Vec<_> = lowered.stops_by_name().into_iter().collect();
         assert_eq!(
             counts,
-            [(OTHER_STOP, 1), (UNDECODED, 1), ("v_add_f32_e32", 2)]
+            [(BRANCH_OUTSIDE, 1), (UNDECODED, 1), ("v_add_f32_e32", 2)]
         );
+        // No `s_endpgm`, and a literal the end cuts (`s_mov_b32 s0, lit`).
+        const MOV_LITERAL: u32 = 0xbe80_03ff;
+        for program in [&[0xbf80_0000][..], &[MOV_LITERAL]] {
+            let lowered = lower(program, STEP_LIMIT);
+            let counts: Vec<_> = lowered.stops_by_name().into_iter().collect();
+            assert_eq!(counts, [(PAST_END, 1)], "{program:#x?}");
+        }
         assert!(lower(&[ENDPGM], STEP_LIMIT).stops_by_name().is_empty());
     }
 

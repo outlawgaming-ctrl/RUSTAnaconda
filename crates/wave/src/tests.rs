@@ -9,7 +9,7 @@
 //! refuses, and each such line says so.
 
 use crate::scalar::PURE;
-use crate::vector::{plain, COMPARES, LANEWISE};
+use crate::vector::{plain, COMPARES, LANEWISE, PACKED_NAN};
 use crate::{base_name, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES};
 use anaconda_rdna::{decode_wave, ErrorKind, Instruction, Modifiers, Wave};
 
@@ -627,6 +627,96 @@ fn every_lanewise_opcode_gives_the_isa_result_in_both_halves() {
         assert_eq!(wave.exec, exec, "{}: EXEC", line.0);
         assert_eq!(pair(&wave, 4), s4, "{}: s[4:5]", line.0);
     }
+}
+
+// --- Half floats ------------------------------------------------------------
+
+const PACK_HALVES: Line = ("v_cvt_pkrtz_f16_f32_e32 v1, v0, v2", &[0x5e020500]);
+/// The same with DPP (`quad_perm:[0,1,2,3]`): llvm-mc assembles it.
+const PACK_HALVES_DPP: Line = (
+    "v_cvt_pkrtz_f16_f32_dpp v1, v0, v2 quad_perm:[0,1,2,3] row_mask:0xf bank_mask:0xf",
+    &[0x5e0204fa, 0xff00e400],
+);
+
+/// Single floats and the half float each rounds to toward zero, worked
+/// out by hand: exact values, values between two half floats (0.1, and
+/// one unit below 1 + 2/1024, which rounding to nearest takes up), the
+/// largest half float and finite values past it, the infinities, both
+/// zeros, and the half floats without a leading one down to those too
+/// small for any.
+const HALVES_OF: [(u32, u32); 16] = [
+    (0x3f80_0000, 0x3c00), // 1.0
+    (0xc000_0000, 0xc000), // -2.0
+    (0x3dcc_cccd, 0x2e66), // 0.1
+    (0x3f80_3fff, 0x3c01),
+    (0x477f_e000, 0x7bff), // 65504, the largest half float
+    (0x477f_f000, 0x7bff), // 65520, which rounding to nearest makes infinite
+    (0x7f7f_ffff, 0x7bff),
+    (0xff7f_ffff, 0xfbff),
+    (0x7f80_0000, 0x7c00),
+    (0xff80_0000, 0xfc00),
+    (0x0000_0000, 0x0000),
+    (0x8000_0000, 0x8000),
+    (0x3880_0000, 0x0400), // 2^-14, the smallest with a leading one
+    (0x387f_ffff, 0x03ff),
+    (0x3380_0000, 0x0001), // 2^-24, the smallest half float
+    (0xb37f_ffff, 0x8000), // just under it, negative
+];
+/// A quiet NaN.
+const NAN: u32 = 0x7fc0_0000;
+
+/// The entry of [`HALVES_OF`] lane `l` has in v0, and in v2: the halves
+/// of the wave differ, and so do the two sources.
+fn half_case(l: usize, source: usize) -> (u32, u32) {
+    HALVES_OF[(l + l / HALF_LANES + 5 * source) % HALVES_OF.len()]
+}
+
+#[test]
+fn two_singles_pack_into_half_floats_rounded_toward_zero() {
+    let mut wave = Wave64::new();
+    wave.exec = ALL_LANES;
+    fill(&mut wave, 0, |l| half_case(l, 0).0);
+    fill(&mut wave, 2, |l| half_case(l, 1).0);
+    run(&mut wave, &[PACK_HALVES, ENDPGM]).unwrap();
+    expect(&wave, 1, |l| {
+        half_case(l, 0).1 | half_case(l, 1).1 << u16::BITS
+    });
+}
+
+#[test]
+fn a_nan_in_an_active_lane_is_not_packed() {
+    // In either source and either half; an inactive lane's is not read.
+    for (reg, lane) in [(0, 3), (2, 3), (0, 40), (2, 63)] {
+        let mut wave = Wave64::new();
+        wave.exec = ALL_LANES;
+        fill(&mut wave, 1, |_| UNTOUCHED);
+        wave.set_vgpr(reg, lane, NAN | lane as u32);
+        let before = snapshot(&wave);
+        let stopped = run(&mut wave, &[PACK_HALVES, ENDPGM]);
+        let refused = matches!(
+            stopped,
+            Err(Error::Refused { offset: 0, refusal, .. }) if refusal == PACKED_NAN
+        );
+        assert!(refused, "v{reg} lane {lane}: {stopped:?}");
+        assert!(snapshot(&wave) == before, "v{reg} lane {lane} wrote");
+
+        wave.exec = !(1 << lane);
+        run(&mut wave, &[PACK_HALVES, ENDPGM]).unwrap();
+        expect(&wave, 1, |l| if l == lane { UNTOUCHED } else { 0 });
+    }
+    // A signalling NaN and a negative one are NaNs too.
+    for nan in [0x7f80_0001, 0xffff_ffff] {
+        let mut wave = Wave64::new();
+        wave.exec = 1;
+        wave.set_vgpr(0, 0, nan);
+        assert!(run(&mut wave, &[PACK_HALVES, ENDPGM]).is_err(), "{nan:#x}");
+    }
+}
+
+#[test]
+fn dpp_is_refused_on_the_pack_whatever_the_wave_holds() {
+    let refusal = Refusal::Modifier("DPP on an opcode that refuses a value");
+    assert_eq!(Wave64::refusal(&decoded(PACK_HALVES_DPP)), Some(refusal));
 }
 
 // --- Between the halves ----------------------------------------------------
@@ -1452,8 +1542,9 @@ fn every_table_opcode_has_a_case() {
     };
     let lanewise = names(&mut LANEWISE_CASES.iter().map(|case| case.0));
     let scalar = names(&mut SCALAR_CASES.iter().map(|case| case.0));
-    let mbcnt = |name: &&str| name.starts_with("v_mbcnt");
-    for name in LANEWISE.iter().map(|(n, _)| *n).filter(|n| !mbcnt(n)) {
+    // `v_mbcnt` and the half-float pack have tests of their own.
+    let own = |name: &&str| name.starts_with("v_mbcnt") || PACK_HALVES.0.starts_with(name);
+    for name in LANEWISE.iter().map(|(n, _)| *n).filter(|n| !own(n)) {
         assert!(lanewise.iter().any(|n| n == name), "{name}");
     }
     for (condition, _) in COMPARES {
@@ -1788,14 +1879,14 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
 }
 
 /// The translator asks [`Wave64::refusal`] what to refuse before any wave
-/// runs, so only the three refusals that need an active lane may depend on
+/// runs, so only the four refusals that need an active lane may depend on
 /// what a wave holds.
 #[test]
 fn only_a_refusal_that_needs_an_active_lane_depends_on_the_wave() {
     for (line, _, _) in LANEWISE_CASES {
         assert_eq!(Wave64::refusal(&decoded(*line)), None, "{}", line.0);
     }
-    for line in [DPP8_REVERSE, BPERMUTE, PERMUTE, DPP_CARRY_SHR] {
+    for line in [DPP8_REVERSE, BPERMUTE, PERMUTE, DPP_CARRY_SHR, PACK_HALVES] {
         assert_eq!(Wave64::refusal(&decoded(line)), None, "{}", line.0);
     }
 

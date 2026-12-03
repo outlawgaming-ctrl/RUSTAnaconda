@@ -462,6 +462,36 @@ uint v_mbcnt_hi_u32_b32(uint lane, uint a, uint b)
     return countbits(a & below) + b;
 }
 
+// The half float nearest single float `bits` on the side of zero: a
+// finite value past the largest half float gives the largest. Not for a
+// NaN.
+uint half_toward_zero(uint bits)
+{
+    uint sign = (bits >> 16u) & 0x8000u;
+    uint exponent = (bits >> 23u) & 0xffu;
+    uint fraction = bits & 0x7fffffu;
+    uint normal = ((exponent - 112u) << 10u) | (fraction >> 13u);
+    // Below the smallest normal half float: the fraction with its leading
+    // one, in units of the smallest half float.
+    uint shift = 126u - exponent;
+    uint tiny = shift < 24u ? (fraction | 0x800000u) >> (shift & 31u) : 0u;
+    uint magnitude = exponent == 0xffu ? 0x7c00u
+        : exponent >= 143u ? 0x7bffu
+        : exponent > 112u ? normal
+        : tiny;
+    return sign | magnitude;
+}
+
+bool is_nan(uint bits) { return (bits & 0x7fffffffu) > 0x7f800000u; }
+
+// Which half float a NaN packs to is not established.
+bool v_cvt_pkrtz_f16_f32_refuses(uint a, uint b) { return is_nan(a) || is_nan(b); }
+
+uint v_cvt_pkrtz_f16_f32(uint a, uint b)
+{
+    return half_toward_zero(a) | (half_toward_zero(b) << 16u);
+}
+
 uint v_add_co_u32(uint a, uint b, out bool carry)
 {
     uint sum = a + b;

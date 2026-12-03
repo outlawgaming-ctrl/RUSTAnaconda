@@ -8,7 +8,7 @@
 //! the same instruction.
 //!
 //! What the interpreter refuses whatever a wave holds is asked of it
-//! ([`Wave64::refusal`]) rather than decided again here; the three
+//! ([`Wave64::refusal`]) rather than decided again here; the four
 //! refusals that depend on a wave's values are tested by the shader.
 
 use crate::state::{Layout, Stop, EXEC, M0, SCC, VCC};
@@ -248,6 +248,10 @@ impl<'a> Emitter<'a> {
         let apply = match op {
             Lanewise::Value(_) => result(&format!("{name}(a, b)")),
             Lanewise::Numbered(_) => result(&format!("{name}(lane, a, b)")),
+            Lanewise::Checked(..) => format!(
+                "if ({name}_refuses(a, b))\n{{\nrefused = true;\n}}\nelse\n{{\n{}}}\n",
+                result(&format!("{name}(a, b)"))
+            ),
             Lanewise::Compare(_) => {
                 let condition = name
                     .strip_prefix("v_cmpx_")
@@ -289,10 +293,16 @@ impl<'a> Emitter<'a> {
         }
         // A lane DPP16 disables has no mask bit to give; DPP8 disables none.
         let disabled = (fetch.guarded && writes_mask).then_some(MASK_BIT_OF_DISABLED_LANE);
+        // The interpreter refuses DPP on a checked opcode, so its refusal
+        // is the only one here.
+        let unestablished = match op {
+            Lanewise::Checked(_, refusal) => Some(refusal),
+            _ => None,
+        };
         Some(Body {
             compute,
             commit,
-            refusal: fetch.refusal.or(disabled),
+            refusal: fetch.refusal.or(disabled).or(unestablished),
         })
     }
 

@@ -161,7 +161,7 @@ const CREATE_PIPELINE_STATE_STREAM: usize = 86;
 const LIST_RESET_X: usize = 139;
 /// Bytes of the console's pipeline description named on stderr (run 41's
 /// call site fills 0x38).
-const PIPELINE_DESC_BYTES: usize = 0x38;
+pub(crate) const PIPELINE_DESC_BYTES: usize = 0x38;
 /// Bytes of a `D3D12_RESOURCE_DESC`.
 const RESOURCE_DESC_BYTES: usize = crate::footprint::DESC_BYTES;
 /// `CreateDescriptorHeap(desc, riid, out)`, as on the PC (run 32).
@@ -763,8 +763,9 @@ extern "win64" fn create_pipeline_state(
 
 /// `CreatePipelineState(&{size, stream}, riid, out)`, the stream form: a
 /// pipeline that names its methods.
-// shortcut: as `create_pipeline_state`; parse the stream with
-// `anaconda-pipeline` when the translator builds pipelines (step 4).
+// shortcut: as `create_pipeline_state`; the stream is parsed only to report
+// its shaders, build the host pipeline from that parse when the translator
+// builds pipelines (step 4).
 extern "win64" fn create_pipeline_state_stream(
     _this: *const Object,
     desc: *const [u64; 2],

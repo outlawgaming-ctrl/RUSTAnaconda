@@ -19,7 +19,8 @@
 //!
 //! It runs the instructions around the wave operations: the scalar ALU and
 //! compares on 32- and 64-bit values, program control, and the 32-bit
-//! integer vector ALU. Floating-point arithmetic, 16- and 64-bit vector
+//! integer vector ALU, and the pack of two single floats into half floats.
+//! Floating-point arithmetic, 16- and 64-bit vector
 //! operations, memory, exports and SDWA are refused for now.
 //!
 //! Each instruction reads all its sources before it writes anything, as one
@@ -236,10 +237,10 @@ impl Wave64 {
     /// The refusal `inst` gets whatever the wave holds: for its opcode, a
     /// modifier, or what an operand names. `None` when the interpreter runs
     /// it, which leaves only the refusals that depend on the wave's values
-    /// ([`lanes::DPP8_INACTIVE_SOURCE`], [`lanes::PERMUTE_ACROSS_HALVES`]
-    /// and [`vector::MASK_BIT_OF_DISABLED_LANE`]).
+    /// ([`lanes::DPP8_INACTIVE_SOURCE`], [`lanes::PERMUTE_ACROSS_HALVES`],
+    /// [`vector::MASK_BIT_OF_DISABLED_LANE`] and [`vector::PACKED_NAN`]).
     ///
-    /// Those three need an active lane, so running `inst` on a wave with
+    /// Those four need an active lane, so running `inst` on a wave with
     /// none finds exactly the others.
     pub fn refusal(inst: &Instruction) -> Option<Refusal> {
         Wave64::new().execute(inst).err()
