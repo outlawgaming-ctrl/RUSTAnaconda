@@ -142,7 +142,9 @@ pub fn lower(program: &[u32], step_limit: u32) -> Lowered {
 }
 
 /// The entry point down to the first case: the wave runs one instruction a
-/// turn until it stops, and the step limit is tested before each.
+/// turn until it stops, and the step limit is tested before each. A case
+/// sets `go`, where the wave goes next, and not `pc`: FXC fails ("l-value
+/// expected") on an assignment to the variable a switch is on.
 const MAIN_START: &str = "
 [numthreads(1, 1, 1)]
 void main(uint3 wave : SV_DispatchThreadID)
@@ -160,6 +162,7 @@ stop = STEP_LIMITED;
 else
 {
 steps++;
+uint go = pc;
 switch (pc)
 {
 ";
@@ -170,6 +173,7 @@ const MAIN_END: &str = "default:
 stop = NO_CASE;
 break;
 }
+pc = go;
 }
 }
 st(STATUS, stop);

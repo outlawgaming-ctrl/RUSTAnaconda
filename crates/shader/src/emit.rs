@@ -81,7 +81,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// The statements that run the instruction at dword `at` and set the
-    /// program counter or the stop. The dwords the program may go to next
+    /// place the wave goes next (`go`) or the stop. The dwords the program may go to next
     /// are added to `successors`.
     pub(crate) fn case(&mut self, at: usize, successors: &mut Vec<usize>) -> String {
         let (inst, dwords) = match decode_wave(self.program, at, Wave::Wave64) {
@@ -124,7 +124,7 @@ impl<'a> Emitter<'a> {
             return self.not_lowered(at, inst);
         };
         successors.push(next);
-        let advance = format!("pc = {next}u;\n");
+        let advance = format!("go = {next}u;\n");
         match body.refusal {
             None => format!("{}{}{advance}", body.compute, body.commit),
             Some(refusal) => format!(
@@ -164,7 +164,7 @@ impl<'a> Emitter<'a> {
             Ok(Control::End) => return "stop = ENDED;\n".to_string(),
             Ok(Control::Next) => {
                 successors.push(next);
-                return format!("pc = {next}u;\n");
+                return format!("go = {next}u;\n");
             }
             Ok(Control::Branch { when, dwords }) => (when, dwords),
             Err(_) => return self.not_lowered(at, inst),
@@ -176,7 +176,7 @@ impl<'a> Emitter<'a> {
         let taken = match inside {
             Some(target) => {
                 successors.push(target);
-                format!("pc = {target}u;\n")
+                format!("go = {target}u;\n")
             }
             None => self.stop(Stop::Program(Error::BranchOutside { offset: at, target })),
         };
@@ -190,7 +190,7 @@ impl<'a> Emitter<'a> {
             Condition::ExecZero(false) => "nonzero(pair(EXEC))",
         };
         successors.push(next);
-        format!("if ({condition})\n{{\n{taken}}}\nelse\n{{\npc = {next}u;\n}}\n")
+        format!("if ({condition})\n{{\n{taken}}}\nelse\n{{\ngo = {next}u;\n}}\n")
     }
 
     /// The first dword of VGPR operand `op`'s lanes.
