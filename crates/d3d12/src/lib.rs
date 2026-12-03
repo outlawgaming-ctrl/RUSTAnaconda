@@ -92,6 +92,7 @@ mod tests {
             debug: false,
             title_memory: Opening::FirstUse,
             draw_pipelines: false,
+            draw_replay: false,
         }
     }
 

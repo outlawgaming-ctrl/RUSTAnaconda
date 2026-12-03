@@ -9,8 +9,9 @@
 //!
 //! A variant is added only for a slot whose signature a run settled on the
 //! trace side (§9.3). Slot numbers below are the console list's; run 62 settled
-//! each one on the trace side. No call site has been read yet, so none is
-//! served (§9.2).
+//! each one on the trace side. `anaconda-api` serves slots 21, 22, 23, 25
+//! and 50, whose call sites run 63 read; the others are not served until
+//! their call site is read (§9.2).
 
 use std::collections::BTreeMap;
 use std::fmt;
