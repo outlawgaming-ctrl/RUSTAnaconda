@@ -125,6 +125,25 @@ pub const FLOWS: &[&[u32]] = &[
     &[0xdac8_0000, 0x0000_0002, ENDPGM],
     &[0x7e00_02ea, 0x0539_7700, ENDPGM],
     &[0xd777_0000, 0x0004_0100, ENDPGM],
+    // A pixel shader's shape, after it has copied its primitive mask to
+    // M0 (the worlds give M0 already): two attribute channels packed into
+    // half floats and exported as a colour. exp mrt0 v0, v0, off, off done
+    // compr vm.
+    &[
+        0xc80a_0002,
+        0xc80e_0102,
+        0x5e00_0702,
+        0xf800_1c03,
+        0x0000_0000,
+        ENDPGM,
+    ],
+    // A target exported twice, and a position after the done one: exp
+    // param0 v4, v5, v6, v7 twice; exp pos0 v1, v2, v3, v0 done then exp
+    // pos1 v0, v0, v0, v0 done.
+    &[0xf800_020f, 0x0706_0504, 0xf800_020f, 0x0706_0504, ENDPGM],
+    &[0xf800_08cf, 0x0003_0201, 0xf800_08df, 0x0000_0000, ENDPGM],
+    // v_cmpx narrows EXEC, then exp pos0: the lanes left export.
+    &[0x7da8_00a0, 0xf800_08cf, 0x0003_0201, ENDPGM],
     // 64-bit results onto their own sources: s_and_b64 s[4:5], s[4:5],
     // s[6:7]; s_lshl_b64 s[6:7], s[6:7], s2; s_not_b64 s[8:9], s[8:9].
     &[0x8784_0604, 0x8f86_0206, 0xbe88_0808, ENDPGM],
@@ -333,6 +352,7 @@ pub fn check_all(mut run: impl FnMut(&Lowered, &[u32], usize) -> Vec<u32>) {
             assert_eq!(shader.exec, expected.exec, "{at}: EXEC");
             assert_eq!(shader.m0, expected.m0, "{at}: M0");
             assert_eq!(shader.scc, expected.scc, "{at}: SCC");
+            assert_eq!(shader.exports, expected.exports, "{at}: exports");
             for reg in 0..=u8::MAX {
                 for lane in 0..LANES {
                     assert_eq!(

@@ -43,7 +43,7 @@ pub use instruction::{
 pub use operand::{
     InlineFloat, InputMods, Operand, OperandClass, Special, Value, SGPR_LAST, VGPR_COUNT,
 };
-pub use special::{DppCtrl, Swizzle};
+pub use special::{DppCtrl, Swizzle, EXP_MRT_LAST, EXP_PARAM_FIRST, EXP_PARAM_LAST, EXP_POS_FIRST};
 
 /// Decodes the instruction at dword `at` of `words` (wave32). Returns it and
 /// its size in dwords.

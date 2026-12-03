@@ -68,6 +68,16 @@ uint2 lane_mask(uint lane)
     return lane < HALF_LANES ? uint2(bit, 0u) : uint2(0u, bit);
 }
 
+// An export's source: each lane of `exec` the VGPR at `from`, and 0 in
+// the others, into the lanes at `at`.
+void export_lanes(uint at, uint from, uint2 exec)
+{
+    [loop] for (uint lane = 0u; lane < LANES; lane++)
+    {
+        st(at + lane, lane_bit(exec, lane) ? ld(from + lane) : 0u);
+    }
+}
+
 // Writes the lanes of `written` their results, into the VGPR at `first`.
 void write_lanes(uint first, uint2 written)
 {

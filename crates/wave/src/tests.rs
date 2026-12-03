@@ -8,6 +8,7 @@
 //! time. The refusal table also holds words llvm-mc only disassembles, or
 //! refuses, and each such line says so.
 
+use crate::export::{Exported, REPEATED, SOURCES};
 use crate::input::NOT_THE_PRIM_MASK;
 use crate::scalar::PURE;
 use crate::vector::{plain, COMPARES, LANEWISE, PACKED_NAN};
@@ -834,6 +835,155 @@ fn interpolation_and_the_differences_are_refused_whatever_the_wave_holds() {
         assert!(snapshot(&wave) == before, "{} wrote", line.0);
         assert_eq!(Wave64::refusal(&decoded(line)), Some(want), "{}", line.0);
     }
+}
+
+// --- Exports -----------------------------------------------------------------
+
+const EXPORT_POS0: Line = ("exp pos0 v1, v2, v3, v0 done", &[0xf80008cf, 0x00030201]);
+const EXPORT_PARAM0: Line = ("exp param0 v4, v5, v6, v7", &[0xf800020f, 0x07060504]);
+const EXPORT_MRT0: Line = (
+    "exp mrt0 v0, v0, off, off done compr vm",
+    &[0xf8001c03, 0x00000000],
+);
+const EXPORT_POS1: Line = ("exp pos1 v0, v0, v0, v0 done", &[0xf80008df, 0x00000000]);
+const EXPORT_MRT1: Line = ("exp mrt1 v1, off, v2, off", &[0xf8000015, 0x00020001]);
+
+/// A wave whose VGPR `reg` holds `100 * reg + lane` in every lane.
+fn numbered_wave(exec: u64) -> Wave64 {
+    let mut wave = Wave64::new();
+    wave.exec = exec;
+    for reg in 0..8 {
+        fill(&mut wave, reg, |l| 100 * u32::from(reg) + l as u32);
+    }
+    wave
+}
+
+/// The values an export of the VGPRs `sources` records in [`numbered_wave`]
+/// with EXEC `exec`.
+fn numbered_values(exec: u64, sources: [Option<u8>; SOURCES]) -> [[u32; LANES]; SOURCES] {
+    sources.map(|source| {
+        std::array::from_fn(|l| match source {
+            Some(reg) if exec >> l & 1 == 1 => 100 * u32::from(reg) + l as u32,
+            _ => 0,
+        })
+    })
+}
+
+#[test]
+fn an_export_records_its_fields_and_each_active_lanes_dwords() {
+    let exec = 0x8000_0001_0000_f00f;
+    let mut wave = numbered_wave(exec);
+    let before = snapshot(&wave);
+    run(
+        &mut wave,
+        &[EXPORT_POS0, EXPORT_PARAM0, EXPORT_MRT1, ENDPGM],
+    )
+    .unwrap();
+    assert!(snapshot(&wave) == before, "an export writes no register");
+    assert_eq!(
+        wave.exports.keys().copied().collect::<Vec<_>>(),
+        [1, 12, 32]
+    );
+
+    let pos0 = &wave.exports[&12];
+    assert!(pos0.how.done && !pos0.how.compr && !pos0.how.vm);
+    assert_eq!(pos0.how.enable, 0xf);
+    assert_eq!(pos0.lanes, exec);
+    assert_eq!(
+        pos0.values,
+        numbered_values(exec, [Some(1), Some(2), Some(3), Some(0)])
+    );
+    let param0 = &wave.exports[&32];
+    assert!(!param0.how.done);
+    assert_eq!(
+        param0.values,
+        numbered_values(exec, [Some(4), Some(5), Some(6), Some(7)])
+    );
+    // `off` records zeros.
+    let mrt1 = &wave.exports[&1];
+    assert_eq!(mrt1.how.enable, 0b0101);
+    assert_eq!(
+        mrt1.values,
+        numbered_values(exec, [Some(1), None, Some(2), None])
+    );
+}
+
+#[test]
+fn a_compressed_export_is_recorded_as_given_and_with_no_lane_too() {
+    let mut wave = numbered_wave(ALL_LANES);
+    run(&mut wave, &[EXPORT_MRT0, ENDPGM]).unwrap();
+    let mrt0 = &wave.exports[&0];
+    assert!(mrt0.how.compr && mrt0.how.done && mrt0.how.vm);
+    assert_eq!(
+        mrt0.values,
+        numbered_values(ALL_LANES, [Some(0), Some(0), None, None])
+    );
+
+    let mut wave = numbered_wave(0);
+    run(&mut wave, &[EXPORT_MRT0, ENDPGM]).unwrap();
+    let none = Exported {
+        how: mrt0.how,
+        lanes: 0,
+        values: [[0; LANES]; SOURCES],
+    };
+    assert_eq!(wave.exports[&0], none);
+}
+
+#[test]
+fn a_target_exported_twice_or_after_its_kinds_done_is_refused() {
+    let cases: [(&[Line], &[u8]); 4] = [
+        (&[EXPORT_PARAM0, EXPORT_PARAM0], &[32]),
+        (&[EXPORT_POS0, EXPORT_POS1], &[12]),
+        (&[EXPORT_MRT0, EXPORT_MRT1], &[0]),
+        // Done ends its own kind only, and a target not yet exported is
+        // still free.
+        (
+            &[EXPORT_POS0, EXPORT_PARAM0, EXPORT_MRT1, EXPORT_PARAM0],
+            &[1, 12, 32],
+        ),
+    ];
+    for (lines, kept) in cases {
+        let mut wave = numbered_wave(ALL_LANES);
+        let mut program = lines.to_vec();
+        program.push(ENDPGM);
+        let stopped = run(&mut wave, &program);
+        let last = (lines.len() - 1) * 2;
+        assert!(
+            matches!(stopped, Err(Error::Refused { offset, refusal, .. }) if offset == last && refusal == REPEATED),
+            "{lines:?}: {stopped:?}"
+        );
+        let targets: Vec<u8> = wave.exports.keys().copied().collect();
+        assert_eq!(targets, kept, "{lines:?}: the first exports are kept");
+    }
+}
+
+#[test]
+fn exports_to_targets_not_modelled_are_refused_whatever_the_wave_holds() {
+    let lines: [Line; 5] = [
+        ("exp mrtz v0, off, off, off", &[0xf8000081, 0x00000000]),
+        ("exp null off, off, off, off", &[0xf8000090, 0x00000000]),
+        ("exp pos4 v0, off, off, off", &[0xf8000101, 0x00000000]),
+        ("exp prim v0, off, off, off", &[0xf8000141, 0x00000000]),
+        (
+            "exp invalid_target_10 v0, off, off, off",
+            &[0xf80000a1, 0x00000000],
+        ),
+    ];
+    for line in lines {
+        let mut wave = numbered_wave(ALL_LANES);
+        assert_eq!(
+            refusal(run(&mut wave, &[line, ENDPGM])),
+            Refusal::Operand,
+            "{}",
+            line.0
+        );
+        assert!(wave.exports.is_empty(), "{}", line.0);
+        assert_eq!(Wave64::refusal(&decoded(line)), Some(Refusal::Operand));
+    }
+    let last: Line = ("exp param31 v3, off, off, off", &[0xf80003f1, 0x00000003]);
+    let mut wave = numbered_wave(ALL_LANES);
+    run(&mut wave, &[last, ENDPGM]).unwrap();
+    assert_eq!(wave.exports[&63].values[0][5], 305);
 }
 
 // --- Between the halves ----------------------------------------------------
@@ -2011,6 +2161,8 @@ fn only_a_refusal_that_needs_an_active_lane_depends_on_the_wave() {
         PACK_HALVES,
         ATTR0_X,
         ATTR1_Y,
+        EXPORT_POS0,
+        EXPORT_MRT0,
     ] {
         assert_eq!(Wave64::refusal(&decoded(line)), None, "{}", line.0);
     }
