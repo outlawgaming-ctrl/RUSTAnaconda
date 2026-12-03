@@ -130,6 +130,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "anaconda-pipeline"
+version = "0.0.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "anaconda-pm4"
 version = "0.0.0"
 

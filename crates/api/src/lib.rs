@@ -22,6 +22,9 @@
 //! - code page and locale conversions, whose defaults may differ;
 //! - thread priorities, whose console meaning differs.
 //!
+//! The title's window and message loop forward to the host's `user32.dll`
+//! ([`USER`]).
+//!
 //! The second batch is the C++ standard library (`msvcp140.dll`), the
 //! largest group left by call sites, but for the parts in [`MSVCP_NOT`].
 //! Its data exports (vtables, facet ids) are served as data: their slots
@@ -39,10 +42,13 @@ mod files;
 mod gameinput;
 #[cfg(windows)]
 mod modules;
+mod network;
 // Used by the Windows-only file functions; tested on every platform.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod paths;
 mod registry;
+#[cfg(windows)]
+mod runtime;
 mod startup;
 mod storage;
 #[cfg(windows)]
@@ -53,7 +59,9 @@ mod xmem;
 /// `kernel32.dll`, `kernelbase.dll` or any `api-ms-win-core-*` API set.
 /// The processor topology is the host's: the title's threads run on this
 /// PC's processors, so its worker counts and affinity masks fit them. The
-/// thread functions work on the handles the served `CreateThread` gives.
+/// thread functions work on the handles the served `CreateThread` gives,
+/// and the file functions, which only read, on the handles the served
+/// `CreateFileW` and storage file open give (step 8).
 const KERNEL: &[&str] = &[
     "AcquireSRWLockExclusive",
     "AcquireSRWLockShared",
@@ -73,6 +81,10 @@ const KERNEL: &[&str] = &[
     "GetCurrentThread",
     "GetCurrentThreadId",
     "GetExitCodeThread",
+    "GetFileInformationByHandle",
+    "GetFileSizeEx",
+    "GetFileTime",
+    "GetFileType",
     "GetLastError",
     "GetLocalTime",
     "GetLogicalProcessorInformation",
@@ -87,6 +99,7 @@ const KERNEL: &[&str] = &[
     "GetTickCount",
     "GetTickCount64",
     "GetUserDefaultGeoName",
+    "GetUserDefaultLocaleName",
     "InitializeConditionVariable",
     "InitializeCriticalSection",
     "InitializeCriticalSectionAndSpinCount",
@@ -105,6 +118,7 @@ const KERNEL: &[&str] = &[
     "QueryDepthSList",
     "QueryPerformanceCounter",
     "QueryPerformanceFrequency",
+    "ReadFile",
     "ReleaseMutex",
     "ReleaseSRWLockExclusive",
     "ReleaseSRWLockShared",
@@ -112,6 +126,7 @@ const KERNEL: &[&str] = &[
     "ResetEvent",
     "ResumeThread",
     "SetEvent",
+    "SetFilePointerEx",
     "SetLastError",
     "SetProcessPriorityBoost",
     "SetThreadAffinityMask",
@@ -185,6 +200,22 @@ const CRT_TIME: &[&str] = &[
     "_mkgmtime64",
     "_mktime64",
     "_time64",
+];
+/// The window and message functions the title imports, forwarded to the
+/// host's `user32.dll` (§5 step 11): the title's window is a host window and
+/// its message loop pumps it. The window procedure is title code the host's
+/// `DispatchMessageA` and `CreateWindowExA` call.
+// shortcut: the window procedure runs under host frames, so an exception
+// in it ends the process (as `qsort`'s comparison); revisit if a title
+// throws through one, or when the host's own window (step 3) takes over.
+const USER: &[&str] = &[
+    "CreateWindowExA",
+    "DefWindowProcA",
+    "DispatchMessageA",
+    "PeekMessageA",
+    "RegisterClassExA",
+    "ShowWindow",
+    "TranslateMessage",
 ];
 /// `vcruntime140.dll`'s memory and string functions, and the C language
 /// handler that runs the title's `__try`/`__except` scopes (bound
@@ -286,6 +317,11 @@ const RULES: &[Rule] = &[
         host: UCRT,
     },
     Rule {
+        dlls: &["user32.dll", "ext-ms-win-rtcore-ntuser-"],
+        functions: Functions::Only(USER),
+        host: "user32.dll",
+    },
+    Rule {
         dlls: &["msvcp140.dll"],
         functions: Functions::AllBut(MSVCP_NOT),
         host: "msvcp140.dll",
@@ -357,6 +393,7 @@ pub fn table<'a>(dlls: impl IntoIterator<Item = &'a ImportDll>) -> HostTable {
     gameinput::serve(&mut table, dlls.iter().copied());
     storage::serve(&mut table, dlls.iter().copied());
     registry::serve(&mut table, dlls.iter().copied());
+    network::serve(&mut table, dlls.iter().copied());
     xmem::serve(&mut table, dlls.iter().copied());
     #[cfg(windows)]
     threads::serve(&mut table, dlls.iter().copied());
@@ -461,6 +498,7 @@ mod tests {
             CRT_STDIO,
             CRT_LOCALE,
             CRT_TIME,
+            USER,
             VCRUNTIME,
         ] {
             assert!(list.windows(2).all(|w| w[0] < w[1]), "{list:?}");
@@ -546,6 +584,18 @@ mod tests {
     }
 
     #[test]
+    fn the_title_s_window_functions_forward_to_user32() {
+        for name in [
+            "ext-ms-win-rtcore-ntuser-window-ansi-l1-1-0.dll!RegisterClassExA",
+            "ext-ms-win-rtcore-ntuser-message-l1-1-0.dll!TranslateMessage",
+            "user32.dll!PeekMessageA",
+        ] {
+            assert_eq!(forward(name).map(|f| f.host), Some("user32.dll"), "{name}");
+        }
+        assert_eq!(forward("user32.dll!MessageBoxA"), None);
+    }
+
+    #[test]
     fn ordinals_and_case_changed_names_are_not_forwarded() {
         assert_eq!(forward("kernel32.dll!#1"), None);
         assert_eq!(forward("api-ms-win-crt-math-l1-1-0.dll!#3"), None);
@@ -581,10 +631,13 @@ mod tests {
     #[test]
     fn the_table_serves_only_forwarded_imports() {
         let t = table(&imports(&[
-            ("api-ms-win-core-file-l1-1-0.dll", "ReadFile"),
+            ("api-ms-win-core-file-l1-1-0.dll", "WriteFile"),
             ("xmem.dll", "XMemAlloc"),
         ]));
-        assert_eq!(t.function("api-ms-win-core-file-l1-1-0.dll!ReadFile"), None);
+        assert_eq!(
+            t.function("api-ms-win-core-file-l1-1-0.dll!WriteFile"),
+            None
+        );
         assert_eq!(t.function("xmem.dll!XMemAlloc"), None);
     }
 

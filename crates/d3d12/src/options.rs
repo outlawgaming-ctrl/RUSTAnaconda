@@ -1,6 +1,7 @@
 //! What the run's switches ask of the GPU: which presenter, how presents
-//! meet the vertical blank, and whether the debug layer runs. Parsed once,
-//! at start, and passed to whoever builds the presenter.
+//! meet the vertical blank, whether the debug layer runs, and when the
+//! title's memory is opened for the GPU. Parsed once, at start, and passed
+//! to whoever builds the presenter or the title's GPU memory.
 
 use anaconda_switch::Switches;
 
@@ -10,6 +11,8 @@ pub const PRESENTER_SWITCH: &str = "ANACONDA_PRESENTER";
 pub const SYNC_SWITCH: &str = "ANACONDA_D3D12_SYNC";
 /// Switch turning on the debug layer and DRED.
 pub const DEBUG_SWITCH: &str = "ANACONDA_D3D12_DEBUG";
+/// Switch choosing when the title's GPU-visible commits are opened.
+pub const TITLE_MEMORY_SWITCH: &str = "ANACONDA_TITLE_MEMORY_OPEN";
 
 /// How frames reach the window, from [`PRESENTER_SWITCH`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +56,30 @@ impl SyncMode {
     }
 }
 
+/// When a title commit is opened for the GPU (§2.1, §2.5), from
+/// [`TITLE_MEMORY_SWITCH`]. Opening one makes all of it resident.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Opening {
+    /// On the GPU's first use of it, so pools the GPU never touches stay
+    /// out of the working set.
+    #[default]
+    FirstUse,
+    /// As the title commits it: the old path, kept to compare against
+    /// until step 3 deletes it.
+    AtCommit,
+}
+
+impl Opening {
+    /// The opening a switch word names.
+    pub fn from_word(word: &str) -> Option<Opening> {
+        match word {
+            "first-use" => Some(Opening::FirstUse),
+            "commit" => Some(Opening::AtCommit),
+            _ => None,
+        }
+    }
+}
+
 /// Everything the switches say about the GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
@@ -60,6 +87,8 @@ pub struct Options {
     pub sync: SyncMode,
     /// The D3D12 debug layer and DRED, from [`DEBUG_SWITCH`].
     pub debug: bool,
+    /// When the title's GPU-visible commits are opened.
+    pub title_memory: Opening,
 }
 
 impl Options {
@@ -71,10 +100,14 @@ impl Options {
         let word = switches.choice(SYNC_SWITCH);
         let sync = SyncMode::from_word(word)
             .ok_or_else(|| format!("{SYNC_SWITCH}={word} names no sync mode"))?;
+        let word = switches.choice(TITLE_MEMORY_SWITCH);
+        let title_memory = Opening::from_word(word)
+            .ok_or_else(|| format!("{TITLE_MEMORY_SWITCH}={word} names no opening"))?;
         Ok(Options {
             presenter,
             sync,
             debug: switches.flag(DEBUG_SWITCH),
+            title_memory,
         })
     }
 }
@@ -111,18 +144,23 @@ mod tests {
         for word in words(SYNC_SWITCH) {
             assert!(SyncMode::from_word(word).is_some(), "{word}");
         }
+        for word in words(TITLE_MEMORY_SWITCH) {
+            assert!(Opening::from_word(word).is_some(), "{word}");
+        }
+        assert_eq!(Opening::from_word("First-use"), None);
         assert_eq!(SyncMode::from_word("Tearing"), None);
         assert_eq!(PresenterChoice::from_word(""), None);
     }
 
     #[test]
-    fn defaults_are_d3d12_with_vsync_and_no_debug_layer() {
+    fn defaults_are_d3d12_with_vsync_no_debug_layer_and_first_use_opening() {
         assert_eq!(
             Options::from_switches(&Switches::defaults()),
             Ok(Options {
                 presenter: PresenterChoice::D3d12,
                 sync: SyncMode::Vsync,
                 debug: false,
+                title_memory: Opening::FirstUse,
             })
         );
     }
@@ -133,6 +171,7 @@ mod tests {
             (PRESENTER_SWITCH, "cpu"),
             (SYNC_SWITCH, "tearing"),
             (DEBUG_SWITCH, "1"),
+            (TITLE_MEMORY_SWITCH, "commit"),
         ]);
         assert_eq!(
             Options::from_switches(&s),
@@ -140,6 +179,7 @@ mod tests {
                 presenter: PresenterChoice::Cpu,
                 sync: SyncMode::Tearing,
                 debug: true,
+                title_memory: Opening::AtCommit,
             })
         );
     }
@@ -155,6 +195,24 @@ mod tests {
             "{banner}"
         );
         let switch = REGISTRY.iter().find(|s| s.name == PRESENTER_SWITCH);
+        assert!(matches!(
+            switch.map(|s| s.kind),
+            Some(Kind::Compare { delete_in_step: 3 })
+        ));
+    }
+
+    #[test]
+    fn opening_title_memory_at_commit_is_an_old_path_with_a_deletion_step() {
+        assert_eq!(Opening::default(), Opening::FirstUse);
+        let s = switches(&[(TITLE_MEMORY_SWITCH, "commit")]);
+        let banner = s.banner();
+        assert!(
+            banner.contains(
+                "ANACONDA_TITLE_MEMORY_OPEN=commit  old path for comparing, deleted in step 3"
+            ),
+            "{banner}"
+        );
+        let switch = REGISTRY.iter().find(|s| s.name == TITLE_MEMORY_SWITCH);
         assert!(matches!(
             switch.map(|s| s.kind),
             Some(Kind::Compare { delete_in_step: 3 })

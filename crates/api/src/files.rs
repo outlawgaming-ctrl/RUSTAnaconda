@@ -42,7 +42,7 @@ fn not_served(run: &RunContext, path: &str, error: u32) {
 }
 
 /// The title's NUL-ended wide `path`, as text.
-fn text(path: *const u16) -> String {
+pub(crate) fn text(path: *const u16) -> String {
     if path.is_null() {
         return String::new();
     }
@@ -92,6 +92,15 @@ fn open(
             std::ptr::null_mut(),
         )
     }
+}
+
+/// Opens `path` to read for `run`, shared with other readers, as the
+/// storage factory's file open does; `INVALID_HANDLE_VALUE` and the last
+/// error when it is not served or not there.
+pub(crate) fn open_to_read(run: &RunContext, path: &str) -> HANDLE {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 1;
+    open(run, path, GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING, 0)
 }
 
 /// `path`'s attributes for `run`: the game folder's answer for the package

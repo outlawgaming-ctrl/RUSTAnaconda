@@ -40,7 +40,7 @@ pub use gpu::context::{Adapter, AdapterKind, GpuContext};
 pub use gpu::offscreen::Offscreen;
 #[cfg(windows)]
 pub use gpu::presenter::{make_presenter, D3D12Presenter};
-pub use options::{Options, PresenterChoice, SyncMode};
+pub use options::{Opening, Options, PresenterChoice, SyncMode};
 
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_window::Link;
@@ -90,6 +90,7 @@ mod tests {
             presenter,
             sync: SyncMode::Vsync,
             debug: false,
+            title_memory: Opening::FirstUse,
         }
     }
 

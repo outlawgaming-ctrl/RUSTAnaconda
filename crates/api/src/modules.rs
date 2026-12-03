@@ -22,6 +22,9 @@ fn module(name: &str) -> *mut c_void {
     if !dll.contains('.') {
         dll.push_str(".dll");
     }
+    if dll == crate::runtime::NAME {
+        return crate::runtime::handle();
+    }
     let Some(host) = host_dll(&dll) else {
         with_run(|r| r.hatches.add(Hatch::ModuleNotServed));
         // SAFETY: sets this thread's last error only.
@@ -112,8 +115,22 @@ extern "win64" fn get_proc_address(module: *mut c_void, name: *const c_char) -> 
         unsafe { SetLastError(ERROR_PROC_NOT_FOUND) };
         std::ptr::null()
     };
-    // An ordinal (a name pointer below 64 KiB) or the title's own exports.
-    if (name as usize) >> 16 == 0 || Some(module as u64) == with_run(|r| r.base) {
+    // An ordinal is a name pointer below 64 KiB.
+    let ordinal = (name as usize) >> 16 == 0;
+    if module == crate::runtime::handle() {
+        let function = if ordinal {
+            format!("#{}", name as usize)
+        } else {
+            // SAFETY: the title passes a NUL-terminated name.
+            unsafe { CStr::from_ptr(name) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let f = crate::runtime::proc(&function);
+        return if f.is_null() { not_found() } else { f };
+    }
+    // The title's own exports are not served.
+    if ordinal || Some(module as u64) == with_run(|r| r.base) {
         return not_found();
     }
     // SAFETY: the title passes a NUL-terminated name.
@@ -232,8 +249,19 @@ mod tests {
             load_library_ex_a(c"kernel32.dll".as_ptr(), std::ptr::null_mut(), 0x800),
             served
         );
-        assert!(load_library_w(wide("xgameruntime.dll").as_ptr()).is_null());
+        assert!(load_library_w(wide("xboxservices.dll").as_ptr()).is_null());
         assert!(load_library_a(std::ptr::null()).is_null());
+    }
+
+    #[test]
+    fn the_game_runtime_is_the_stand_in_and_gives_only_what_it_serves() {
+        let runtime = load_library_a(c"XGameRuntime.dll".as_ptr());
+        assert_eq!(runtime, crate::runtime::handle());
+        assert_eq!(get_module_handle_a(c"xgameruntime".as_ptr()), runtime);
+        assert!(!get_proc_address(runtime, c"XGameRuntimeInitialize".as_ptr()).is_null());
+        assert!(get_proc_address(runtime, c"XGameGetXboxTitleId".as_ptr()).is_null());
+        // An ordinal is named, not taken for a pointer.
+        assert!(get_proc_address(runtime, 5 as *const c_char).is_null());
     }
 
     #[test]

@@ -140,10 +140,11 @@ pub enum Hatch {
     /// `trap` the run stops there instead. Removed when no assert fires.
     TitleBreakpointSkipped,
     /// The title set an unhandled-exception filter
-    /// (`SetUnhandledExceptionFilter`); the host keeps it but never calls
-    /// it, as a title exception nobody handles stops the run. Counted once
-    /// per filter set. Removed when the host runs the filter before
-    /// stopping.
+    /// (`SetUnhandledExceptionFilter`) or a C runtime error handler
+    /// (`_set_invalid_parameter_handler`, `_set_purecall_handler`); the host
+    /// keeps it but never calls it, as a title exception nobody handles
+    /// stops the run. Counted once per handler set. Removed when the host
+    /// runs the handler before stopping.
     ExceptionFilterNotRun,
     /// The title's input object has no devices and no readings: the
     /// console's controllers are not read yet. Counted once per input
@@ -157,13 +158,23 @@ pub enum Hatch {
     /// console has its packaged files. Counted once per open or lookup.
     /// Removed in step 8, when the title's files are served.
     FileNotServed,
+    /// The title looked up a game runtime function the host's stand-in
+    /// does not serve, or asked the runtime for an interface it does not
+    /// serve, and got none. Counted once per lookup or query. Removed when
+    /// the runtime functions and interfaces the title uses are served
+    /// (step 11).
+    GameRuntimeNotServed,
+    /// The title started its network and was told it is not ready: the
+    /// host serves no network, so the title runs offline. Counted once per
+    /// start-up. Removed if a network is ever served.
+    NetworkNotServed,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 24] = [
+    pub const ALL: [Hatch; 26] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -188,6 +199,8 @@ impl Hatch {
         Hatch::InputNotServed,
         Hatch::StorageNotServed,
         Hatch::FileNotServed,
+        Hatch::GameRuntimeNotServed,
+        Hatch::NetworkNotServed,
     ];
 
     /// The hatch's position in [`Self::ALL`].

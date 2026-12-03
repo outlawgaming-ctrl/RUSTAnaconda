@@ -76,6 +76,73 @@ extern "win64" fn set_unhandled_exception_filter(filter: *mut ()) -> *mut () {
     FILTER.swap(filter, Ordering::AcqRel)
 }
 
+/// The C runtime's invalid-parameter and pure-call handlers the title last
+/// set.
+// shortcut: one per process, as FILTER.
+static INVALID_PARAMETER: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+static PURECALL: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+/// `_set_invalid_parameter_handler`: kept, counted as never run, and the
+/// one before returned.
+extern "win64" fn set_invalid_parameter_handler(handler: *mut ()) -> *mut () {
+    with_run(|r| r.hatches.add(Hatch::ExceptionFilterNotRun));
+    INVALID_PARAMETER.swap(handler, Ordering::AcqRel)
+}
+
+/// `_set_purecall_handler`: as `_set_invalid_parameter_handler`.
+extern "win64" fn set_purecall_handler(handler: *mut ()) -> *mut () {
+    with_run(|r| r.hatches.add(Hatch::ExceptionFilterNotRun));
+    PURECALL.swap(handler, Ordering::AcqRel)
+}
+
+/// What a lifecycle registration points at: only its address is used.
+static REGISTRATION: u8 = 0;
+
+/// `RegisterAppStateChangeNotification(routine, context, registration)` and
+/// `RegisterAppConstrainedChangeNotification`, same shape: accepted, with a
+/// registration the host owns. The routine is never called: the host never
+/// suspends or constrains the title, so the console would not call it
+/// either.
+// shortcut: no suspend or constrained state; call the routine when the host
+// pauses the title (a minimised window, say).
+extern "win64" fn register_change_notification(
+    _routine: *const (),
+    _context: *const (),
+    registration: *mut *const u8,
+) -> u32 {
+    if registration.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    // SAFETY: the title's out-pointer, not null.
+    unsafe { *registration = &REGISTRATION };
+    0
+}
+
+/// `Unregister...ChangeNotification(registration)`: nothing to release.
+extern "win64" fn unregister_change_notification(_registration: *const u8) {}
+
+const ERROR_INVALID_PARAMETER: u32 = 87;
+
+/// The lifecycle functions, by their name in the app-notify API set.
+const APP_NOTIFY: &[(&str, *const ())] = &[
+    (
+        "RegisterAppConstrainedChangeNotification",
+        register_change_notification as *const (),
+    ),
+    (
+        "RegisterAppStateChangeNotification",
+        register_change_notification as *const (),
+    ),
+    (
+        "UnregisterAppConstrainedChangeNotification",
+        unregister_change_notification as *const (),
+    ),
+    (
+        "UnregisterAppStateChangeNotification",
+        unregister_change_notification as *const (),
+    ),
+];
+
 /// Registers a function to run at exit: accepted, and counted as dropped.
 // shortcut: the function never runs, as the host does not serve `exit`
 // yet; keep the list and run it there when it does.
@@ -97,6 +164,11 @@ const CRT: &[(&str, *const ())] = &[
     ("_configure_narrow_argv", configure_narrow_argv as *const ()),
     ("_crt_atexit", crt_atexit as *const ()),
     (
+        "_set_invalid_parameter_handler",
+        set_invalid_parameter_handler as *const (),
+    ),
+    ("_set_purecall_handler", set_purecall_handler as *const ()),
+    (
         "_get_narrow_winmain_command_line",
         narrow_winmain_command_line as *const (),
     ),
@@ -105,6 +177,11 @@ const CRT: &[(&str, *const ())] = &[
         register_thread_local_exe_atexit_callback as *const (),
     ),
 ];
+
+/// The functions served here from `vcruntime140.dll`, which also exports
+/// the pure-call setter.
+const VCRUNTIME: &[(&str, *const ())] =
+    &[("_set_purecall_handler", set_purecall_handler as *const ())];
 
 /// The functions served here, by their Win32 name.
 const WIN32: &[(&str, *const ())] = &[
@@ -123,6 +200,10 @@ fn own(name: &str) -> Option<*const ()> {
     let dll = dll.to_ascii_lowercase();
     let list = if dll.starts_with("api-ms-win-crt-runtime-") || dll == "ucrtbase.dll" {
         CRT
+    } else if dll == "vcruntime140.dll" {
+        VCRUNTIME
+    } else if dll.starts_with("api-ms-win-core-psm-appnotify-") {
+        APP_NOTIFY
     } else if dll.starts_with("api-ms-win-core-processenvironment-")
         || dll.starts_with("api-ms-win-core-errorhandling-")
         || dll == "kernel32.dll"
@@ -187,6 +268,37 @@ mod tests {
         let before = set_unhandled_exception_filter(a);
         assert_eq!(set_unhandled_exception_filter(b), a);
         assert_eq!(set_unhandled_exception_filter(before), b);
+    }
+
+    #[test]
+    fn the_crt_handlers_return_the_ones_before() {
+        let a = 0x1000 as *mut ();
+        for set in [set_invalid_parameter_handler, set_purecall_handler] {
+            let before = set(a);
+            assert_eq!(set(before), a);
+        }
+    }
+
+    #[test]
+    fn lifecycle_registrations_are_accepted() {
+        let mut registration = std::ptr::null();
+        assert_eq!(
+            register_change_notification(std::ptr::null(), std::ptr::null(), &mut registration),
+            0
+        );
+        assert!(!registration.is_null());
+        unregister_change_notification(registration);
+        assert_eq!(
+            register_change_notification(std::ptr::null(), std::ptr::null(), std::ptr::null_mut()),
+            ERROR_INVALID_PARAMETER
+        );
+        assert!(
+            own("api-ms-win-core-psm-appnotify-l1-1-0.dll!RegisterAppStateChangeNotification")
+                .is_some()
+        );
+        assert!(own("api-ms-win-crt-runtime-l1-1-0.dll!_set_purecall_handler").is_some());
+        assert!(own("VCRUNTIME140.dll!_set_purecall_handler").is_some());
+        assert_eq!(own("vcruntime140.dll!memcpy"), None);
     }
 
     #[test]
