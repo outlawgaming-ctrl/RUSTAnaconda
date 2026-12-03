@@ -10,13 +10,10 @@
 
 use crate::runtime::{table, Interface, E_INVALIDARG, SLOTS, S_OK};
 use crate::sound::guid;
+use crate::xasync::{self, Block};
 use anaconda_measure::Hatch;
 use anaconda_native::with_run;
 use std::sync::OnceLock;
-use std::time::Duration;
-
-/// `E_OUTOFMEMORY`: no thread for the routine.
-const E_OUTOFMEMORY: i32 = 0x8007_000e_u32 as i32;
 
 /// The user family's provider and interface: the same GUID.
 pub(crate) const USER: ([u8; 16], [u8; 16]) = (
@@ -66,53 +63,14 @@ extern "win64" fn compare(_: *const Interface, a: usize, b: usize) -> i32 {
     a.cmp(&b) as i32
 }
 
-/// `XAsyncBlock`: the queue, the context, then the completion routine.
-#[repr(C)]
-struct Block {
-    queue: usize,
-    context: usize,
-    callback: Option<extern "win64" fn(*mut Block)>,
-}
-
 /// `XUserAddAsync(options, block)` (slot 7): accepted, and the block's
-/// routine called on a new title thread, as the console's thread pool
-/// would. The title gives a thread-pool queue (or none) and never pumps it
-/// (run 67), and frees the block inside the routine, which takes title
-/// locks that read the thread's TLS (run 69), so it runs as a title thread.
+/// routine called as the console's thread pool would.
 extern "win64" fn add_async(_: *const Interface, _options: u32, block: *mut Block) -> i32 {
     if block.is_null() {
         return E_INVALIDARG;
     }
     with_run(|r| r.hatches.add(Hatch::UserStandIn));
-    // SAFETY: the title's block, valid until its routine has run.
-    let Some(callback) = (unsafe { (*block).callback }) else {
-        return S_OK;
-    };
-    let address = block as usize;
-    // SAFETY: the title's own routine, run as a title thread.
-    let title = with_run(|r| {
-        unsafe { r.title_thread(callback as usize as u64, address as u64) }.zip(r.default_stack())
-    })
-    .flatten();
-    let delay = || std::thread::sleep(Duration::from_millis(50));
-    // The routine runs after the call returns, as it does on the console.
-    let spawned = match title {
-        Some((body, stack)) => std::thread::Builder::new()
-            .stack_size(stack)
-            .spawn(move || {
-                delay();
-                body();
-            }),
-        // No run (tests): the routine is host code.
-        None => std::thread::Builder::new().spawn(move || {
-            delay();
-            callback(address as *mut Block);
-        }),
-    };
-    if spawned.is_err() {
-        return E_OUTOFMEMORY;
-    }
-    S_OK
+    xasync::complete(block)
 }
 
 /// `XUserAddResult(block, out)` (slot 8): the one user.
@@ -257,6 +215,7 @@ mod tests {
     use std::ffi::c_void;
     use std::sync::mpsc;
     use std::sync::Mutex;
+    use std::time::Duration;
 
     /// Calls slot `i` of `object` as `F`.
     fn method<F: Copy>(object: &Interface, i: usize) -> F {
@@ -283,9 +242,9 @@ mod tests {
         let (send, receive) = mpsc::channel();
         *DONE.lock().unwrap() = Some(send);
         let block = Box::leak(Box::new(Block {
-            queue: 0,
             context: 0x5150,
             callback: Some(routine),
+            ..Block::default()
         }));
         let add: extern "win64" fn(*const Interface, u32, *mut Block) -> i32 =
             method(interface(), 7);

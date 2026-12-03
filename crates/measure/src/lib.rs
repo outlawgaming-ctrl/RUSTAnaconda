@@ -178,13 +178,18 @@ pub enum Hatch {
     /// user, who has no account, profile or saves online. Counted once per
     /// user added. Stays while the host serves no account.
     UserStandIn,
+    /// The title opened its save provider and got one with nothing behind
+    /// it: no save it writes is kept past the run, and a look for its
+    /// containers finds none. Counted once per provider opened and per
+    /// look. Removed when saves are kept on disk.
+    SaveNotKept,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 28] = [
+    pub const ALL: [Hatch; 29] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -213,6 +218,7 @@ impl Hatch {
         Hatch::NetworkNotServed,
         Hatch::GraphicsNotServed,
         Hatch::UserStandIn,
+        Hatch::SaveNotKept,
     ];
 
     /// The hatch's position in [`Self::ALL`].
