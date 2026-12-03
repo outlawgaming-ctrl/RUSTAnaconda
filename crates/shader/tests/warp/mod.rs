@@ -79,7 +79,7 @@ fn every_program_leaves_each_wave_as_the_interpreter_does() {
         for (form, profile, hlsl) in entries {
             let started = Instant::now();
             let compiled = compile(&hlsl, profile);
-            times.push((form, started.elapsed(), program.len()));
+            times.push((form, started.elapsed(), program.clone()));
             if let Err(error) = compiled {
                 refused.push(format!("{program:#x?}, {form}: {error}"));
             }
@@ -93,7 +93,7 @@ fn every_program_leaves_each_wave_as_the_interpreter_does() {
 }
 
 /// A compile: the entry, how long it took and the program's dwords.
-type Timed = (&'static str, Duration, usize);
+type Timed = (&'static str, Duration, Vec<u32>);
 
 /// Where the corpus's vertex programs are given the vertex index.
 const LAUNCH: Launch = Launch {
@@ -134,7 +134,7 @@ fn report(times: &[Timed]) {
         };
         let _ = writeln!(
             log,
-            "compile {form}: {} programs, {total:.2?} in all, slowest {:.2?} ({} dwords)",
+            "compile {form}: {} programs, {total:.2?} in all, slowest {:.2?}: {:x?}",
             of.len(),
             slowest.1,
             slowest.2
