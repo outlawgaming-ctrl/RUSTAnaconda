@@ -71,6 +71,14 @@ pub enum Hatch {
     PipelineMissing,
     /// A shader run in an approximate form (for example wave64 not exact).
     ShaderApproximate,
+    /// A wave of a lowered shader stopped before `s_endpgm`, or never ran:
+    /// it reached an instruction the translator refuses or does not lower
+    /// yet, a word that does not decode, a branch outside the program, or
+    /// the step limit that guards a runaway loop. What it had not yet done
+    /// was not done. Counted once per such wave, when its outcome is read
+    /// (`anaconda_shader::Lowered::outcome`). Removed when step 5's
+    /// translator lowers every instruction the title's shaders run.
+    ShaderStopped,
     /// A copy skipped because a target used a stand-in format.
     CopySkipped,
     /// A CPU read of GPU-written memory that was not read back.
@@ -155,11 +163,12 @@ impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 23] = [
+    pub const ALL: [Hatch; 24] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
         Hatch::ShaderApproximate,
+        Hatch::ShaderStopped,
         Hatch::CopySkipped,
         Hatch::ReadbackDropped,
         Hatch::PlaceholderTexture,
