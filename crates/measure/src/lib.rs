@@ -149,13 +149,17 @@ pub enum Hatch {
     /// console has its packaged files. Counted once per open or lookup.
     /// Removed in step 8, when the title's files are served.
     FileNotServed,
+    /// The title looked up a game runtime function the host's stand-in
+    /// does not serve, and got none. Counted once per lookup. Removed when
+    /// the runtime functions the title calls are served (step 11).
+    GameRuntimeNotServed,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 23] = [
+    pub const ALL: [Hatch; 24] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -179,6 +183,7 @@ impl Hatch {
         Hatch::InputNotServed,
         Hatch::StorageNotServed,
         Hatch::FileNotServed,
+        Hatch::GameRuntimeNotServed,
     ];
 
     /// The hatch's position in [`Self::ALL`].

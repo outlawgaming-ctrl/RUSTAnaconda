@@ -43,6 +43,8 @@ mod modules;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod paths;
 mod registry;
+#[cfg(windows)]
+mod runtime;
 mod startup;
 mod storage;
 #[cfg(windows)]
