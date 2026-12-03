@@ -14,6 +14,7 @@ anaconda-memory = { path = "../memory" }
 anaconda-native = { path = "../native" }
 anaconda-pipeline = { path = "../pipeline" }
 anaconda-shader = { path = "../shader" }
+anaconda-switch = { path = "../switch" }
 anaconda-texture = { path = "../texture" }
 miniz_oxide = "0.8"
 

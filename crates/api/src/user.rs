@@ -36,7 +36,7 @@ fn the_user() -> usize {
 /// The user's local id, as the console numbers local users from 1.
 const LOCAL_ID: u64 = 1;
 /// The user's id: any non-zero value, the same every run.
-const ID: u64 = 0x0009_0000_0000_0001;
+pub(crate) const ID: u64 = 0x0009_0000_0000_0001;
 /// What the title shows as the user's name.
 const GAMERTAG_TEXT: &[u8] = b"Player\0";
 

@@ -8,15 +8,17 @@
 //! Run 71: once its provider was open, the save manager ran its first
 //! operation through `XAsyncRun`, the runtime refused the family, and the
 //! manager gave up. The family's slots follow run 67's map, from
-//! `XAsyncGetStatus` at slot 3. Only the slots the title needs without a
+//! `XAsyncGetStatus` at slot 3. Run 73: a save read's routine asks the
+//! result's size before reading it. Only the slots the title needs without a
 //! queue are served; queues, `XAsyncBegin` and its providers stay refused
 //! and counted.
 
 use crate::runtime::{table, Interface, E_INVALIDARG, SLOTS, S_OK};
 use crate::sound::guid;
 use anaconda_native::with_run;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 /// The async family's provider and interface: the same GUID.
@@ -61,6 +63,27 @@ pub(crate) fn complete(block: *mut Block) -> i32 {
         return S_OK;
     }
     start(block, None)
+}
+
+/// Each completed call's result, by its block, until the title takes it.
+static RESULTS: Mutex<Option<HashMap<usize, Vec<u8>>>> = Mutex::new(None);
+
+fn results() -> std::sync::MutexGuard<'static, Option<HashMap<usize, Vec<u8>>>> {
+    RESULTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// As [`complete`], with `result` kept for `XAsyncGetResultSize` and
+/// [`take_result`].
+pub(crate) fn complete_with(block: *mut Block, result: Vec<u8>) -> i32 {
+    results()
+        .get_or_insert_with(HashMap::new)
+        .insert(block as usize, result);
+    complete(block)
+}
+
+/// The result [`complete_with`] kept for `block`, taken.
+pub(crate) fn take_result(block: *mut Block) -> Option<Vec<u8>> {
+    results().as_mut()?.remove(&(block as usize))
 }
 
 /// Starts `job` for `block` on a new title thread, about 50 ms from now.
@@ -130,6 +153,22 @@ extern "win64" fn get_status(_: *const Interface, block: *mut Block, wait: u8) -
     }
 }
 
+/// `XAsyncGetResultSize(block, size)` (slot 4): the size of the result
+/// kept for the block.
+extern "win64" fn get_result_size(_: *const Interface, block: *mut Block, out: *mut usize) -> i32 {
+    let size = results()
+        .as_ref()
+        .and_then(|r| r.get(&(block as usize)).map(Vec::len));
+    match (size, out.is_null()) {
+        (Some(size), false) => {
+            // SAFETY: the title's out-pointer.
+            unsafe { out.write_unaligned(size) };
+            S_OK
+        }
+        _ => E_INVALIDARG,
+    }
+}
+
 /// `XAsyncRun(block, work)` (slot 6): the work on a title thread, then the
 /// block's routine, as the console's thread pool would.
 extern "win64" fn run(_: *const Interface, block: *mut Block, work: Option<Work>) -> i32 {
@@ -162,6 +201,7 @@ pub(crate) fn interface() -> &'static Interface {
         methods: METHODS.get_or_init(|| {
             table(&[
                 (3, get_status as *const ()),
+                (4, get_result_size as *const ()),
                 (6, run as *const ()),
                 (25, process_queue as *const ()),
                 (29, nothing as *const ()),

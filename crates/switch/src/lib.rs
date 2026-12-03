@@ -76,6 +76,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "The player's own unpacked game folder: the title's package drive (G:) is served from it, read-only. Tests that need it skip when it is unset.",
     },
     Switch {
+        name: "ANACONDA_SAVE_DIR",
+        kind: Kind::Setup,
+        default: Default::Text(""),
+        doc: "The player's own saves folder, holding a folder per user id: the title's saves are read from it, never written. Unset, the title finds no saves.",
+    },
+    Switch {
         name: "ANACONDA_REQUIRE_GAME",
         kind: Kind::Setup,
         default: Default::Flag(false),

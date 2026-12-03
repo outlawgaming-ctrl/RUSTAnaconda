@@ -3,20 +3,28 @@
 //! set, the title's save manager opened its save provider, the runtime
 //! refused the family, and the manager stayed failed for the run.
 //!
-//! The slots follow the order of the public `XGameSave.h` functions, from
-//! `XGameSaveInitializeProvider` at slot 3; slots 4 to 6 fit the shapes run
-//! 70 saw. Opening and closing the provider is served, and run 71's first
-//! operation finds no containers: every other container, blob and update
-//! call stays refused and counted, so the next run names the one the title
-//! needs.
+//! The slots follow run 73's map of the title's 20 save thunks: the public
+//! `XGameSave.h` order from `XGameSaveInitializeProvider` at slot 3, except
+//! that the container calls run 13 `GetContainerInfo`, 14
+//! `EnumerateContainerInfo`, 15 `EnumerateContainerInfoByName`, 16
+//! `CreateContainer`, 17 `CloseContainer`.
+//!
+//! Saves are read, never written, from `ANACONDA_SAVE_DIR`, laid out as
+//! `<user id>/<configuration id>/<container>~<FNV-1a 64 of its name>/v<N>/`
+//! with a `manifest` of length-prefixed strings (the container's name, its
+//! display name, then its blob names) and one file per blob, named by its
+//! place in that list. Each container's highest `v<N>` is read. Lookups,
+//! containers and blob reads are served; enumerating, writing, deleting and
+//! the quota stay refused and counted.
 
 use crate::runtime::{table, Interface, E_INVALIDARG, SLOTS, S_OK};
 use crate::sound::guid;
 use crate::xasync::{self, Block};
 use anaconda_measure::Hatch;
 use anaconda_native::with_run;
-use std::ffi::c_char;
-use std::sync::OnceLock;
+use std::ffi::{c_char, CStr, CString};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 /// The save family's provider and interface.
 pub(crate) const SAVE: ([u8; 16], [u8; 16]) = (
@@ -72,19 +80,46 @@ extern "win64" fn title_id(_: *const Interface, out: *mut u32) -> i32 {
     S_OK
 }
 
+/// The configuration id the provider was opened with.
+static CONFIGURATION: Mutex<Option<String>> = Mutex::new(None);
+
+/// The folder of the one user's saves under `configuration`, when
+/// `ANACONDA_SAVE_DIR` is set.
+fn folder() -> Option<PathBuf> {
+    static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let root = ROOT.get_or_init(|| {
+        let switches = anaconda_switch::Switches::from_env().ok()?;
+        switches.text("ANACONDA_SAVE_DIR").map(PathBuf::from)
+    });
+    let configuration = CONFIGURATION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()?;
+    Some(
+        root.as_ref()?
+            .join(format!("{:016X}", crate::user::ID))
+            .join(configuration),
+    )
+}
+
 /// `XGameSaveInitializeProviderAsync(user, configuration, sync_on_demand,
 /// block)` (slot 4): accepted, the block completed as the console's thread
 /// pool would. Counted: nothing saved through it is kept.
 extern "win64" fn initialize_provider_async(
     _: *const Interface,
     _user: usize,
-    _configuration: *const c_char,
+    configuration: *const c_char,
     _sync_on_demand: u8,
     block: *mut Block,
 ) -> i32 {
-    if block.is_null() {
+    if block.is_null() || configuration.is_null() {
         return E_INVALIDARG;
     }
+    // SAFETY: the title's string.
+    let text = unsafe { CStr::from_ptr(configuration) }
+        .to_string_lossy()
+        .into_owned();
+    *CONFIGURATION.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
     with_run(|r| r.hatches.add(Hatch::SaveNotKept));
     xasync::complete(block)
 }
@@ -108,21 +143,229 @@ extern "win64" fn close_provider(_: *const Interface, _provider: usize) -> i32 {
     S_OK
 }
 
-/// Slot 13, `(provider, name, context, callback)`: run 71's first save
-/// operation, through `XAsyncRun`. Its shape fits
-/// `XGameSaveEnumerateContainerInfoByName`, a guess from the shape. No
-/// container is kept, so none is found and the callback is never called.
-/// Counted.
-extern "win64" fn enumerate_by_name(
+/// The 64-bit FNV-1a hash of `name`, which names its container's folder.
+fn fnv1a64(name: &str) -> u64 {
+    name.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// The newest version folder of container `name` in `folder`.
+fn version(folder: &Path, name: &str) -> Option<PathBuf> {
+    let dir = folder.join(format!("{name}~{:016x}", fnv1a64(name)));
+    let newest = std::fs::read_dir(&dir)
+        .ok()?
+        .filter_map(|e| {
+            e.ok()?
+                .file_name()
+                .to_str()?
+                .strip_prefix('v')?
+                .parse::<u64>()
+                .ok()
+        })
+        .max()?;
+    Some(dir.join(format!("v{newest}")))
+}
+
+/// A version folder's blobs: each name with its file, from the manifest.
+fn blobs(version: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(manifest) = std::fs::read(version.join("manifest")) else {
+        return Vec::new();
+    };
+    let mut strings = Vec::new();
+    let mut rest = manifest.as_slice();
+    while let Some((len, tail)) = rest.split_first_chunk::<4>() {
+        let len = u32::from_le_bytes(*len) as usize;
+        let Some(text) = tail.get(..len) else { break };
+        strings.push(String::from_utf8_lossy(text).into_owned());
+        rest = &tail[len..];
+    }
+    strings
+        .into_iter()
+        .skip(2)
+        .enumerate()
+        .map(|(i, name)| (name, version.join(i.to_string())))
+        .collect()
+}
+
+/// An open container: its version folder, if it has one on disk.
+struct Container {
+    version: Option<PathBuf>,
+}
+
+/// `XGameSaveContainerInfo`, as the title reads it.
+#[repr(C)]
+struct Info {
+    name: *const c_char,
+    display_name: *const c_char,
+    blob_count: u32,
+    total_size: u64,
+    last_modified: i64,
+    needs_sync: u8,
+}
+
+type InfoCallback = extern "win64" fn(*const Info, usize) -> u8;
+
+/// `XGameSaveGetContainerInfo(provider, name, context, callback)` (slot
+/// 13): the callback once, for the container named exactly `name`, if it
+/// is on disk (run 73: any other name fails the title's lookup).
+extern "win64" fn get_container_info(
     _: *const Interface,
     _provider: usize,
-    _name: *const c_char,
-    _context: usize,
-    _callback: usize,
+    name: *const c_char,
+    context: usize,
+    callback: Option<InfoCallback>,
 ) -> i32 {
-    with_run(|r| r.hatches.add(Hatch::SaveNotKept));
+    let (Some(callback), false) = (callback, name.is_null()) else {
+        return E_INVALIDARG;
+    };
+    // SAFETY: the title's string.
+    let text = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+    let Some(version) = folder().and_then(|f| version(&f, &text)) else {
+        return S_OK;
+    };
+    let blobs = blobs(&version);
+    let sizes = blobs.iter().filter_map(|(_, p)| std::fs::metadata(p).ok());
+    let modified = std::fs::metadata(&version)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs() as i64);
+    let info = Info {
+        name,
+        display_name: name,
+        blob_count: blobs.len() as u32,
+        total_size: sizes.map(|m| m.len()).sum(),
+        last_modified: modified,
+        needs_sync: 0,
+    };
+    callback(&info, context);
     S_OK
 }
+
+/// `XGameSaveCreateContainer(provider, name, out)` (slot 16): the
+/// container on disk, or an empty one.
+extern "win64" fn create_container(
+    _: *const Interface,
+    _provider: usize,
+    name: *const c_char,
+    out: *mut usize,
+) -> i32 {
+    if name.is_null() || out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: the title's string.
+    let text = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+    let version = folder().and_then(|f| version(&f, &text));
+    let handle = Box::into_raw(Box::new(Container { version })) as usize;
+    // SAFETY: the title's out-pointer.
+    unsafe { out.write_unaligned(handle) };
+    S_OK
+}
+
+/// `XGameSaveCloseContainer(container)` (slot 17).
+extern "win64" fn close_container(_: *const Interface, container: *mut Container) {
+    if !container.is_null() {
+        // SAFETY: a handle `create_container` made, closed once.
+        drop(unsafe { Box::from_raw(container) });
+    }
+}
+
+/// The result of a blob read, in the one buffer the title frees: an
+/// 0x18-byte entry per blob ({name, u32 size, data}), then the names and
+/// the data. Pointers hold offsets from the buffer, until `relocate`.
+fn layout(found: &[(CString, Vec<u8>)]) -> Vec<u8> {
+    let mut out = vec![0u8; found.len() * 0x18];
+    for (i, (name, data)) in found.iter().enumerate() {
+        let entry = i * 0x18;
+        let at = (out.len() as u64).to_le_bytes();
+        out[entry..entry + 8].copy_from_slice(&at);
+        out.extend_from_slice(name.as_bytes_with_nul());
+        out[entry + 8..entry + 0xc].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        let at = (out.len() as u64).to_le_bytes();
+        out[entry + 0x10..entry + 0x18].copy_from_slice(&at);
+        out.extend_from_slice(data);
+    }
+    out
+}
+
+/// Turns `layout`'s offsets into addresses at `base`; the entry count.
+fn relocate(buffer: &mut [u8], base: u64) -> u32 {
+    let Some(first) = buffer.first_chunk::<8>() else {
+        return 0;
+    };
+    let count = u64::from_le_bytes(*first) as usize / 0x18;
+    for i in 0..count {
+        for field in [i * 0x18, i * 0x18 + 0x10] {
+            let slot: &mut [u8; 8] = (&mut buffer[field..field + 8]).try_into().unwrap();
+            *slot = (u64::from_le_bytes(*slot) + base).to_le_bytes();
+        }
+    }
+    count as u32
+}
+
+/// `XGameSaveReadBlobDataAsync(container, names, count, block)` (slot
+/// 21): the named blobs on disk, and only those (run 73: a header-only
+/// read fails if it gets both). A blob not on disk is left out.
+extern "win64" fn read_blob_data_async(
+    _: *const Interface,
+    container: *const Container,
+    names: *const *const c_char,
+    count: u32,
+    block: *mut Block,
+) -> i32 {
+    if container.is_null() || block.is_null() || (names.is_null() && count != 0) {
+        return E_INVALIDARG;
+    }
+    // SAFETY: an open container and the title's array of `count` names.
+    let (container, names) = unsafe {
+        (
+            &*container,
+            std::slice::from_raw_parts(names, count as usize),
+        )
+    };
+    let on_disk = container.version.as_deref().map(blobs).unwrap_or_default();
+    let found: Vec<(CString, Vec<u8>)> = names
+        .iter()
+        .filter(|n| !n.is_null())
+        // SAFETY: the title's strings.
+        .map(|&n| unsafe { CStr::from_ptr(n) }.to_owned())
+        .filter_map(|n| {
+            let text = n.to_str().ok()?;
+            let (_, path) = on_disk.iter().find(|(b, _)| b == text)?;
+            Some((n.clone(), std::fs::read(path).ok()?))
+        })
+        .collect();
+    xasync::complete_with(block, layout(&found))
+}
+
+/// `XGameSaveReadBlobDataResult(block, size, buffer, count)` (slot 22):
+/// the read's blobs in the title's buffer.
+extern "win64" fn read_blob_data_result(
+    _: *const Interface,
+    block: *mut Block,
+    size: usize,
+    buffer: *mut u8,
+    count: *mut u32,
+) -> i32 {
+    let Some(mut result) = xasync::take_result(block) else {
+        return E_INVALIDARG;
+    };
+    if buffer.is_null() || size < result.len() {
+        return E_NOT_SUFFICIENT_BUFFER;
+    }
+    let n = relocate(&mut result, buffer as u64);
+    // SAFETY: the title's buffer of `size` bytes.
+    unsafe { std::ptr::copy_nonoverlapping(result.as_ptr(), buffer, result.len()) };
+    if !count.is_null() {
+        // SAFETY: the title's out-pointer.
+        unsafe { count.write_unaligned(n) };
+    }
+    S_OK
+}
+
+/// `E_NOT_SUFFICIENT_BUFFER`.
+const E_NOT_SUFFICIENT_BUFFER: i32 = 0x8007_007a_u32 as i32;
 
 /// The save interface.
 pub(crate) fn interface() -> &'static Interface {
@@ -134,7 +377,11 @@ pub(crate) fn interface() -> &'static Interface {
                 (4, initialize_provider_async as *const ()),
                 (5, initialize_provider_result as *const ()),
                 (6, close_provider as *const ()),
-                (13, enumerate_by_name as *const ()),
+                (13, get_container_info as *const ()),
+                (16, create_container as *const ()),
+                (17, close_container as *const ()),
+                (21, read_blob_data_async as *const ()),
+                (22, read_blob_data_result as *const ()),
             ])
         }),
     })
@@ -187,9 +434,6 @@ mod tests {
         assert_eq!(open(interface(), 1, c"x".as_ptr(), 0, block), S_OK);
         let p = receive.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(p, provider());
-        let find: extern "win64" fn(*const Interface, usize, *const c_char, usize, usize) -> i32 =
-            method(interface(), 13);
-        assert_eq!(find(interface(), p, c"x".as_ptr(), 0, 0), S_OK);
         let close: extern "win64" fn(*const Interface, usize) -> i32 = method(interface(), 6);
         assert_eq!(close(interface(), p), S_OK);
     }
@@ -221,5 +465,83 @@ mod tests {
             Some(0x00c0_ffee)
         );
         assert_eq!(title_id_from("<Game></Game>"), None);
+    }
+
+    #[test]
+    fn container_folders_are_named_by_fnv1a() {
+        assert_eq!(fnv1a64("Player"), 0x333d_c56d_dffd_8ea0);
+        assert_eq!(fnv1a64("SettingsProfileSettings"), 0x0b4e_25fc_a062_68d0);
+    }
+
+    /// A save folder in the temp dir with one container, `Box`, at v2 and v10.
+    fn folder_with_a_container() -> PathBuf {
+        let root = std::env::temp_dir().join(format!("anaconda-save-{}", std::process::id()));
+        let dir = root.join(format!("Box~{:016x}", fnv1a64("Box")));
+        for v in ["v2", "v10"] {
+            std::fs::create_dir_all(dir.join(v)).unwrap();
+        }
+        let mut manifest = Vec::new();
+        for s in ["Box", "Box", "Data", "Header"] {
+            manifest.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            manifest.extend_from_slice(s.as_bytes());
+        }
+        std::fs::write(dir.join("v10/manifest"), manifest).unwrap();
+        std::fs::write(dir.join("v10/0"), b"data!").unwrap();
+        std::fs::write(dir.join("v10/1"), b"hdr").unwrap();
+        root
+    }
+
+    #[test]
+    fn a_read_gives_only_the_named_blobs_of_the_newest_version() {
+        let root = folder_with_a_container();
+        let v = version(&root, "Box").unwrap();
+        assert!(v.ends_with("v10"));
+        assert_eq!(version(&root, "Other"), None);
+        let names: Vec<_> = blobs(&v).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["Data", "Header"]);
+
+        let container = Container { version: Some(v) };
+        let block = Box::leak(Box::<Block>::default());
+        let read: extern "win64" fn(
+            *const Interface,
+            *const Container,
+            *const *const c_char,
+            u32,
+            *mut Block,
+        ) -> i32 = method(interface(), 21);
+        let wanted = [c"Header".as_ptr(), c"Missing".as_ptr()];
+        assert_eq!(
+            read(interface(), &container, wanted.as_ptr(), 2, block),
+            S_OK
+        );
+
+        let mut buffer = vec![0u8; 0x18 + 7 + 3];
+        let result: extern "win64" fn(
+            *const Interface,
+            *mut Block,
+            usize,
+            *mut u8,
+            *mut u32,
+        ) -> i32 = method(interface(), 22);
+        let mut count = 0;
+        let base = buffer.as_mut_ptr();
+        assert_eq!(
+            result(interface(), block, buffer.len(), base, &mut count),
+            S_OK
+        );
+        assert_eq!(count, 1);
+        let at = |o: usize| {
+            u64::from_le_bytes(buffer[o..o + 8].try_into().unwrap()) as usize - base as usize
+        };
+        assert_eq!(&buffer[at(0)..at(0) + 7], b"Header\0");
+        assert_eq!(&buffer[8..12], &3u32.to_le_bytes());
+        assert_eq!(&buffer[at(0x10)..at(0x10) + 3], b"hdr");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_empty_read_has_no_entries() {
+        let mut empty = layout(&[]);
+        assert_eq!(relocate(&mut empty, 0x1000), 0);
     }
 }
