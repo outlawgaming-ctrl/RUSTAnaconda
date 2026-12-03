@@ -315,10 +315,11 @@ one turn, so a vector instruction costs one lane's work. What remains:
 
 Status: design. The evidence step (§9.4) is built and was run in the game
 (run 62). The recording types (§9.9 step 4) are built, compiled and unit
-tested; nothing uses them yet. Pipeline identity (§9.9 step 3) is built,
-compiled and unit tested. The slot list is from run 59, and run 62
-settled part of it on the trace side (§9.3). §9.9 is the planned order of
-changes.
+tested. The list handlers (§9.9 step 5) are built for slots 21, 22, 23,
+25 and 50, compiled and unit tested, behind `ANACONDA_DRAW_REPLAY`, and not
+run in the game. Pipeline identity (§9.9 step 3) is built, compiled and
+unit tested. The slot list is from run 59, and run 62 settled part of it
+on the trace side (§9.3). §9.9 is the planned order of changes.
 
 ### 9.1 What is known
 
@@ -428,6 +429,17 @@ A list, queue or allocator method is served only when all four hold:
    (counted, `E_NOTIMPL`), as today.
 4. The method's effect is real, or its drop is counted by a `Hatch`.
 
+Served so far (§9.9 step 5), each settled by run 62 with its call site
+read in run 63:
+
+| Slot | Signature |
+|---|---|
+| list 21 | `RSSetViewports(u32 count, *const D3D12_VIEWPORT)` |
+| list 22 | `RSSetScissorRects(u32 count, *const RECT)` |
+| list 23 | `OMSetBlendFactor(*const [f32; 4])` |
+| list 25 | `SetPipelineState(pipeline object)` |
+| list 50 | `OMSetRenderTargets(u32 count, *const CPU handle, BOOL single range, *const CPU handle or null)` (PC slot 46) |
+
 Call-site notes, run logs and argument values stay out of git (DATA-RULES).
 Code and docs cite run numbers, slot numbers and proven signatures only. A
 slot's signature is added to this section in the change that serves it, with
@@ -452,11 +464,11 @@ still not served until its call site is read (§9.2 item 1). From slot 32 to
 | list 12 | `DrawInstanced` | fits, three of four words seen; run 62 logged all four words of every call: one value set only, three a frame, full-screen passes, one call site; no scene draw seen | The fourth word (on the stack). The count for each frame. |
 | list 14 | `Dispatch` | fits for two words; third unconfirmed; run 62: one value set and one call site, once a frame | Call site. Four calls. |
 | list 20 | `IASetPrimitiveTopology` | fits, rdx only; run 62: one of its two values is outside the PC enum, so the range test fails until a console mapping is known | Call site sets rdx only. Values stay in the topology range. |
-| list 21 | `RSSetViewports` | **settled by run 62**: `(u32 count, *const D3D12_VIEWPORT)` | Call site. |
-| list 22 | `RSSetScissorRects` | **settled by run 62**: `(u32 count, *const RECT)` | Call site. |
-| list 23 | `OMSetBlendFactor` | **settled by run 62**: `(*const [f32; 4])` | Call site. |
+| list 21 | `RSSetViewports` | **settled by run 62**: `(u32 count, *const D3D12_VIEWPORT)` | Served; call site read in run 63. |
+| list 22 | `RSSetScissorRects` | **settled by run 62**: `(u32 count, *const RECT)` | Served; call site read in run 63. |
+| list 23 | `OMSetBlendFactor` | **settled by run 62**: `(*const [f32; 4])` | Served; call site read in run 63. |
 | list 24 | `OMSetStencilRef` | weak (the logged value fits any method); run 62 still saw only one value | Call site. A nonzero call. |
-| list 25 | `SetPipelineState` | **settled by run 62**: `(pipeline object)` | Call site. Whether run 42's inline pipeline bytes repeat this bind. |
+| list 25 | `SetPipelineState` | **settled by run 62**: `(pipeline object)` | Served; call site read in run 63. Whether run 42's inline pipeline bytes repeat this bind. |
 | list 32 | PC 28 `SetDescriptorHeaps` | **settled by run 62**: `(u32 count, *const *heap)` | Call site. |
 | list 33 | PC 29 `SetComputeRootSignature` | **settled by run 62**: `(root signature object)` | Call site. |
 | list 34 | PC 30 `SetGraphicsRootSignature` | **settled by run 62**: `(root signature object)` | Call site. |
@@ -465,7 +477,7 @@ still not served until its call site is read (§9.2 item 1). From slot 32 to
 | list 44 | PC 40 `SetGraphicsRootShaderResourceView` | open: `(u32, u64)` fits a root table, CBV, SRV or UAV alike; a third register is unexplained | The root signature's parameter types, or the call site. |
 | list 47 | PC 43 `IASetIndexBuffer` | open: it only ever passed a null view, which fits other one-argument methods too | Call site. A call with a view. |
 | list 48 | PC 44 `IASetVertexBuffers` | **settled by run 62**: `(u32 start, u32 count, *const D3D12_VERTEX_BUFFER_VIEW)` | Call site. |
-| list 50 | PC 46 `OMSetRenderTargets` | **settled by run 62**: `(u32 count, *const CPU handle, BOOL single range, *const CPU handle or null)` | Call site. What the descriptors behind the handles are. |
+| list 50 | PC 46 `OMSetRenderTargets` | **settled by run 62**: `(u32 count, *const CPU handle, BOOL single range, *const CPU handle or null)` | Served; call site read in run 63. What the descriptors behind the handles are. |
 | list 52 | PC 48 `ClearRenderTargetView` | **settled by run 62**: `(CPU handle by value, *const [f32; 4], u32 rects, *const RECT)` | Call site. |
 | list 70, 71, 72, 74, 75 | meta command names (70, 71), `BuildRaytracingAccelerationStructure` (72), `CopyRaytracingAccelerationStructure` (74), `SetPipelineState1` (75) | do not fit as logged; candidates like the rest. The title uses ray tracing: `bvh.rs` serves the prebuild sizes of its structure builder. | Call site and four calls. For 72 and 74: the bytes behind the pointers read as build inputs or as structure addresses. For 75: the object kind of the pointer. Call order in a frame. |
 | list 126, 131, 132, 142, 146 | none (the PC list ends at slot 85 in `windows` 0.61.3) | console only; run 62: 146 has the PC `Barrier` group shape and comes before every draw and the dispatch, likely, not settled; 131 and 132 are called at load only; 126 is called once a frame with a struct argument | Call site, bytes behind pointers, call order. |
@@ -692,9 +704,9 @@ method is proven.
 
 ### 9.9 Order of changes
 
-This is a plan. Changes 1, 3 and 4 are built. Each later change may be altered by
-what the runs before it show. Runs happen on the owner's machine, and their
-logs stay out of git.
+This is a plan. Changes 1, 3 and 4 are built, and change 5 for five
+slots. Each later change may be altered by what the runs before it show.
+Runs happen on the owner's machine, and their logs stay out of git.
 
 1. **Trace (this change).** The unserved logger is widened as §9.4 says. The
    last sentences of §8 step 6 are corrected. No slot is served. Proof:
@@ -727,14 +739,25 @@ logs stay out of git.
    command copies fields.
    `GpuMemory::replays_lists` is added and answers false. No api edits.
    Proof: compiled and unit tested. Not run in the game.
-5. **List handlers.** A child module of the device module holds the typed
-   list, the proven state methods, the draw method, reset and close.
-   `ANACONDA_DRAW_REPLAY` is registered (§9.7). Each recorded draw counts
-   `Hatch::DrawDropped` once. The device module gains one constant and one
-   vtable line for each served slot. Its list creator, close line, reset
-   line and their tests change once. Proof: unit tested. A run in the game
-   shows refusals, draws for each frame, and any new slots the title calls
-   once methods succeed.
+5. **List handlers (built for slots 21, 22, 23, 25 and 50).** A child
+   module of the device module (`device/list.rs`) holds the typed list and
+   the proven state methods; the device module's close and reset handlers
+   keep the recording and clear it. `ANACONDA_DRAW_REPLAY` is registered
+   (§9.7) and reaches the api as `GpuMemory::replays_lists`. The device
+   module gains one constant and one vtable line for each served slot. Its
+   list creator, close line, reset line and their tests change once.
+   Served are the slots whose signature run 62 settled and whose call site
+   run 63 read (§9.2). Not served: slot 12, whose signature is not settled,
+   so there is no draw method yet and no draw counts `Hatch::DrawDropped`;
+   slots 32, 33, 34, 36, 48 and 52, whose call sites are not read; and
+   every slot §9.3 leaves open. The pipeline command carries no state yet
+   (step 9), so every draw would be refused. A pipeline with no description
+   number (a compute pipeline, or a graphics pipeline whose draw entries
+   were not made) stays unserved, and the recording keeps the pipeline
+   bound before it; an unbind must be recorded before the draw method is
+   served. Proof: compiled and unit tested. Not run in the game. A run in
+   the game shows any new slots the title calls once methods succeed;
+   refusals and draws for each frame wait for the draw method.
 6. **Bounded draw dump.** The first 16 distinct pipelines drawn are logged:
    bound state, root arguments, the bytes behind table values, and the
    region of each address. Proof: a run in the game. It answers the launch

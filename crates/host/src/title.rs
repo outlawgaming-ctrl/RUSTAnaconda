@@ -97,7 +97,8 @@ pub fn run(
 }
 
 /// Where the title's GPU-visible commits go: the fastest hardware adapter,
-/// each region opened, and draw pipelines made, as `options` says.
+/// each region opened, draw pipelines made and lists recorded, as `options`
+/// says.
 #[cfg(windows)]
 fn title_gpu(
     options: anaconda_d3d12::Options,
@@ -106,8 +107,13 @@ fn title_gpu(
     use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
     let gpu = GpuContext::new(&Adapter::enumerate(AdapterKind::Hardware, false)?)?;
     let heaps = TitleHeaps::with_opening(gpu.device().clone(), options.title_memory);
-    Ok(Arc::new(if options.draw_pipelines {
+    let heaps = if options.draw_pipelines {
         heaps.with_draw_pipelines()
+    } else {
+        heaps
+    };
+    Ok(Arc::new(if options.draw_replay {
+        heaps.with_draw_replay()
     } else {
         heaps
     }))

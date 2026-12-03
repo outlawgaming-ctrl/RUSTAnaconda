@@ -172,6 +172,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "1: make a host draw pipeline (FXC and a D3D12 pipeline) for each graphics pipeline the title makes, and log whether it was made. Nothing is drawn with them yet; slows the start.",
     },
     Switch {
+        name: "ANACONDA_DRAW_REPLAY",
+        kind: Kind::Hatch { delete_in_step: 3 },
+        default: Default::Flag(false),
+        doc: "1: record the title's command lists from the list methods the host serves (docs/shader-draw-form.md §9.5); nothing is replayed yet. 0: those methods stay unserved, the old path. Deleted, or made a compare choice, when replay becomes the default.",
+    },
+    Switch {
         name: "ANACONDA_REQUIRE_GPU",
         kind: Kind::Setup,
         default: Default::Flag(false),

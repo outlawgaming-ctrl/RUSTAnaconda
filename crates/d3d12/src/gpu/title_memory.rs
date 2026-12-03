@@ -95,6 +95,8 @@ pub struct TitleHeaps {
     opening: Opening,
     held: Mutex<Held>,
     draws: Option<Mutex<DrawPipelines>>,
+    /// Whether the title's command lists are recorded (`ANACONDA_DRAW_REPLAY`).
+    replays: bool,
 }
 
 /// The committed regions, a region's resource id its index.
@@ -156,6 +158,7 @@ impl TitleHeaps {
             opening,
             held: Mutex::default(),
             draws: None,
+            replays: false,
         }
     }
 
@@ -163,6 +166,13 @@ impl TitleHeaps {
     /// pipelines (`ANACONDA_DRAW_PIPELINES`).
     pub fn with_draw_pipelines(mut self) -> TitleHeaps {
         self.draws = Some(Mutex::new(DrawPipelines::new(self.device.clone())));
+        self
+    }
+
+    /// These heaps, with the title's command lists recorded for replay
+    /// (`ANACONDA_DRAW_REPLAY`).
+    pub fn with_draw_replay(mut self) -> TitleHeaps {
+        self.replays = true;
         self
     }
 
@@ -235,6 +245,10 @@ impl GpuMemory for TitleHeaps {
 
     fn makes_draw_pipelines(&self) -> bool {
         self.draws.is_some()
+    }
+
+    fn replays_lists(&self) -> bool {
+        self.replays
     }
 }
 
