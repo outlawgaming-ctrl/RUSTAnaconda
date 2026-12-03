@@ -1,0 +1,97 @@
+//! The lowered shaders against the interpreter (design.md §5 step 5:
+//! "tested with generated shaders for each cross-lane operation").
+//!
+//! [`corpus`] holds the programs, the waves they start from and the
+//! comparison. Running a shader needs a GPU: on Windows the programs run
+//! on WARP, the software adapter, so CI needs no hardware ([`warp`]). What
+//! needs none is checked everywhere.
+
+mod corpus;
+#[cfg(windows)]
+mod warp;
+
+use anaconda_shader::{lower, Stop};
+use anaconda_wave::scalar::{EXEC_OPS, PURE};
+use anaconda_wave::vector::{Lanewise, COMPARES, LANEWISE};
+use anaconda_wave::{Error, Wave64};
+
+/// Instructions in the interpreter's tests when this was written; the
+/// corpus reads them from that file's source, and a change of its layout
+/// must not quietly empty the corpus.
+const INTERPRETER_INSTRUCTIONS: usize = 200;
+
+#[test]
+fn the_corpus_is_the_interpreters_tests_and_every_program_lowers() {
+    let programs = corpus::programs();
+    assert!(
+        programs.len() > INTERPRETER_INSTRUCTIONS,
+        "{} programs read from the interpreter's tests",
+        programs.len()
+    );
+    let mut named = String::new();
+    for program in &programs {
+        let lowered = lower(program, corpus::STEP_LIMIT);
+        for stop in lowered.stops() {
+            assert!(
+                !matches!(stop, Stop::NotLowered { .. }),
+                "{program:#x?}: the interpreter runs what the translator does not: {stop}"
+            );
+        }
+        named += &lowered.hlsl;
+    }
+    // Every opcode of the interpreter's tables is run by some program, as
+    // a call of the shader function of its name.
+    let tables = PURE.iter().map(|(name, _)| *name);
+    let tables = tables.chain(EXEC_OPS.iter().map(|(name, _, _)| *name));
+    // `v_cndmask_b32` is a choice the shader writes out, not a function.
+    let functions = LANEWISE
+        .iter()
+        .filter(|(_, op)| !matches!(op, Lanewise::Select));
+    let tables = tables.chain(functions.map(|(name, _)| *name));
+    for name in tables {
+        assert!(named.contains(&format!(" {name}(")), "{name}: no program");
+    }
+    for (name, _) in COMPARES {
+        assert!(
+            named.contains(&format!("cmp_{name}(")),
+            "{name}: no program"
+        );
+    }
+}
+
+#[test]
+fn a_shader_names_each_stop_as_the_interpreter_does() {
+    // A wave with no active lane meets every refusal a lowering knows
+    // without running: the interpreter's error there is one of its stops.
+    for program in corpus::programs() {
+        let limit = u64::from(corpus::STEP_LIMIT);
+        let stopped = match Wave64::new().run(&program, limit) {
+            Err(Error::StepLimit { .. }) | Ok(_) => continue,
+            Err(stopped) => Stop::Program(stopped),
+        };
+        let lowered = lower(&program, corpus::STEP_LIMIT);
+        assert!(
+            lowered.stops().contains(&stopped),
+            "{program:#x?}: {stopped} is not in {:?}",
+            lowered.stops()
+        );
+    }
+}
+
+#[test]
+fn the_worlds_differ_where_the_instructions_look() {
+    let worlds = corpus::worlds();
+    let execs: Vec<u64> = worlds.iter().map(|wave| wave.exec).collect();
+    assert!(execs.contains(&0), "no lane");
+    assert!(execs.contains(&u64::MAX), "every lane");
+    assert!(
+        execs.iter().any(|exec| *exec as u32 == 0 && *exec != 0),
+        "only the high half"
+    );
+    assert!(
+        execs
+            .iter()
+            .any(|exec| exec >> u32::BITS == 0 && *exec != 0),
+        "only the low half"
+    );
+}

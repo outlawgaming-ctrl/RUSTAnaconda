@@ -1,0 +1,267 @@
+//! The programs and waves the lowered shaders are checked with, and the
+//! check: a shader must leave every wave as `anaconda-wave` leaves it.
+//!
+//! The instructions are the ones the interpreter's own tests run, read
+//! from that file's source so the two stay one list: every opcode the
+//! interpreter runs, every modifier, and every word it refuses.
+
+use anaconda_measure::{Hatch, HatchTally};
+use anaconda_shader::{lower, Lowered, Stop};
+use anaconda_wave::{Wave64, HALF_LANES, LANES, SGPRS, VGPRS};
+
+/// The interpreter's tests: each `&[0x...]` in them is one instruction.
+const INTERPRETER_TESTS: &str = include_str!("../../../wave/src/tests.rs");
+/// `s_endpgm`.
+const ENDPGM: u32 = 0xbf81_0000;
+/// More steps than any program here takes, but the one that never ends.
+pub const STEP_LIMIT: u32 = 100;
+
+/// Programs of more than one instruction: what a wave does next.
+const FLOWS: &[&[u32]] = &[
+    // No instruction at all.
+    &[],
+    // s_nop 0, then off the end.
+    &[0xbf80_0000],
+    // s0 = 5; do { s1 += 2; s0 -= 1 } while (s0 != 0).
+    &[
+        0xbe80_0385,
+        0x8001_8201,
+        0x8080_8100,
+        0xbf07_8000,
+        0xbf85_fffc,
+        ENDPGM,
+    ],
+    // if (20 < v0) v1 = 1 else v1 = 2, by saveexec; then v2 = v1 + 10.
+    &[
+        0x7d82_0094,
+        0xbe80_246a,
+        0x7e02_0281,
+        0xbe82_2700,
+        0x7e02_0282,
+        0xbefe_0400,
+        0x4a04_028a,
+        ENDPGM,
+    ],
+    // v_cmpx narrows EXEC; s_cbranch_execz skips the body.
+    &[0x7da8_00a0, 0xbf88_0001, 0x7e02_0287, ENDPGM],
+    // s_cbranch_vccz and s_cbranch_vccnz each skip a move; then src_vccz
+    // and src_execz are read.
+    &[
+        0xbf86_0001,
+        0xbe82_0381,
+        0xbf87_0001,
+        0xbe80_03c1,
+        0xbe80_03fb,
+        0xbe81_03fc,
+        ENDPGM,
+    ],
+    // A branch into the second dword of a two-dword instruction: the
+    // program goes on from whatever that dword decodes to.
+    &[0xbf82_0001, 0xd765_0000, 0x0001_00c1, ENDPGM],
+    // do { s1 += 2 } forever: the step limit stops it after a counted
+    // number of additions.
+    &[0x8001_8201, 0xbf82_fffe],
+    // Each half of VCC and EXEC, and M0, written and read by itself:
+    // vcc_hi = s3; exec_hi = s4; s5 = vcc_hi; s6 = exec_hi; vcc_lo = s7;
+    // exec_lo = s8; m0 = s9; s10 = m0.
+    &[
+        0xbeeb_0303,
+        0xbeff_0304,
+        0xbe85_036b,
+        0xbe86_037f,
+        0xbeea_0307,
+        0xbefe_0308,
+        0xbefc_0309,
+        0xbe8a_037c,
+        ENDPGM,
+    ],
+    // ds_permute_b32, v_cmpx to leave fewer lanes, and the permute again:
+    // a lane sent to only the first time gets 0 the second.
+    &[
+        0xdac8_0000,
+        0x0100_0002,
+        0x7da8_00a0,
+        0xdac8_0000,
+        0x0100_0002,
+        ENDPGM,
+    ],
+    // s_cbranch_execnz, s_cbranch_scc0 and s_cbranch_scc1 each skip a
+    // move.
+    &[
+        0xbf89_0001,
+        0xbe82_0381,
+        0xbf84_0001,
+        0xbe83_0381,
+        0xbf85_0001,
+        0xbe84_0381,
+        ENDPGM,
+    ],
+];
+
+/// Every program: each instruction of the interpreter's tests followed by
+/// `s_endpgm`, then [`FLOWS`].
+pub fn programs() -> Vec<Vec<u32>> {
+    let mut programs: Vec<Vec<u32>> = INTERPRETER_TESTS
+        .split("&[")
+        .skip(1)
+        .filter_map(|rest| {
+            let (words, _) = rest.split_once(']')?;
+            let mut program = words
+                .split(',')
+                .map(str::trim)
+                .filter(|word| !word.is_empty())
+                .map(|word| {
+                    u32::from_str_radix(&word.strip_prefix("0x")?.replace('_', ""), 16).ok()
+                })
+                .collect::<Option<Vec<u32>>>()?;
+            program.push(ENDPGM);
+            Some(program)
+        })
+        .filter(|program| program.len() > 1)
+        .collect();
+    programs.sort();
+    programs.dedup();
+    programs.extend(FLOWS.iter().map(|flow| flow.to_vec()));
+    programs
+}
+
+/// Values at the edges of what the opcodes tell apart: zero, the sign bit,
+/// carries, and shift amounts and lane numbers around 32 and 64.
+const EDGES: [u32; 12] = [
+    0,
+    1,
+    0x7fff_ffff,
+    0x8000_0000,
+    0xffff_ffff,
+    31,
+    32,
+    33,
+    63,
+    64,
+    0xffff_fffe,
+    0x0001_0000,
+];
+
+/// A value with no pattern, from `seed`.
+fn scrambled(seed: u32) -> u32 {
+    let mixed = (seed ^ 0x9e37_79b9).wrapping_mul(0x85eb_ca6b);
+    (mixed ^ mixed >> 13).wrapping_mul(0xc2b2_ae35) ^ mixed >> 16
+}
+
+/// A lane's address, as `ds_permute_b32` reads it, of another lane of its
+/// own half.
+fn address_in_half(reg: usize, lane: usize) -> u32 {
+    let half = lane - lane % HALF_LANES;
+    ((half + (lane * 7 + reg) % HALF_LANES) * 4) as u32
+}
+
+/// What a world's registers hold: a value for SGPR or VGPR `reg` (and
+/// `lane`).
+type Fill = fn(usize, usize) -> u32;
+
+/// The waves each program starts from: EXEC, VCC, SCC and a fill. They
+/// cover no lane, one half, every lane and scattered lanes, with small
+/// counted values, the edges, in-half lane addresses and noise.
+const WORLDS: &[(u64, u64, bool, Fill)] = &[
+    (u64::MAX, 0xaaaa_aaaa_5555_5555, false, |reg, lane| {
+        (100 * reg + lane) as u32
+    }),
+    (0, 0, true, |reg, lane| (100 * reg + lane) as u32),
+    (0x0000_0000_ffff_ffff, u64::MAX, true, |reg, lane| {
+        EDGES[(reg + lane) % EDGES.len()]
+    }),
+    (
+        0xaaaa_5555_0f0f_3c3c,
+        0x0123_4567_89ab_cdef,
+        false,
+        |reg, lane| EDGES[(reg * 5 + lane * 7) % EDGES.len()],
+    ),
+    (u64::MAX, 0, true, address_in_half),
+    (0x8000_0001_f00f_0180, 1 << 40, false, address_in_half),
+    (
+        0xffff_ffff_0000_0000,
+        0xdead_beef_0bad_f00d,
+        false,
+        |reg, lane| scrambled((reg * LANES + lane) as u32),
+    ),
+    (u64::MAX, 0x0f0f_0f0f_f0f0_f0f0, true, |reg, lane| {
+        scrambled(!((reg * LANES + lane) as u32))
+    }),
+];
+
+/// The waves of [`WORLDS`].
+pub fn worlds() -> Vec<Wave64> {
+    WORLDS
+        .iter()
+        .map(|(exec, vcc, scc, fill)| {
+            let mut wave = Wave64::new();
+            (wave.exec, wave.vcc, wave.scc) = (*exec, *vcc, *scc);
+            wave.m0 = fill(SGPRS, 0);
+            for (reg, sgpr) in wave.sgprs.iter_mut().enumerate() {
+                // No lane of its own: an SGPR takes the value of a lane
+                // that differs by register.
+                *sgpr = fill(reg, reg % LANES);
+            }
+            for reg in 0..VGPRS {
+                for lane in 0..LANES {
+                    wave.set_vgpr(reg as u8, lane, fill(reg, lane));
+                }
+            }
+            wave
+        })
+        .collect()
+}
+
+/// Runs every program on every world, on the interpreter and as a lowered
+/// shader, and compares all a wave holds and how its run ended.
+///
+/// `run` runs a shader on the waves whose states are given end to end, one
+/// thread a wave, and gives the states back.
+// Only the WARP test has something to run a shader on.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn check_all(mut run: impl FnMut(&Lowered, &[u32], usize) -> Vec<u32>) {
+    let worlds = worlds();
+    for program in programs() {
+        let lowered = lower(&program, STEP_LIMIT);
+        let before: Vec<u32> = worlds
+            .iter()
+            .flat_map(|world| lowered.layout.store(world))
+            .collect();
+        let after = run(&lowered, &before, worlds.len());
+        assert_eq!(after.len(), before.len(), "{program:#x?}: states back");
+
+        let tally = HatchTally::new();
+        let mut stopped = 0;
+        let states = after.chunks_exact(lowered.layout.wave_dwords());
+        for (index, (world, state)) in worlds.iter().zip(states).enumerate() {
+            let mut expected = world.clone();
+            let ran = expected
+                .run(&program, u64::from(STEP_LIMIT))
+                .map_err(Stop::Program);
+            stopped += u64::from(ran.is_err());
+            let mut shader = world.clone();
+            lowered.layout.load(state, &mut shader);
+            let at = format!("{program:#x?}, world {index}");
+            assert_eq!(lowered.outcome(state, &tally), ran, "{at}: outcome");
+            assert_eq!(shader.sgprs, expected.sgprs, "{at}: SGPRs");
+            assert_eq!(shader.vcc, expected.vcc, "{at}: VCC");
+            assert_eq!(shader.exec, expected.exec, "{at}: EXEC");
+            assert_eq!(shader.m0, expected.m0, "{at}: M0");
+            assert_eq!(shader.scc, expected.scc, "{at}: SCC");
+            for reg in 0..=u8::MAX {
+                for lane in 0..LANES {
+                    assert_eq!(
+                        shader.vgpr(reg, lane),
+                        expected.vgpr(reg, lane),
+                        "{at}: v{reg} lane {lane}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            tally.get(Hatch::ShaderStopped),
+            stopped,
+            "{program:#x?}: every stopped wave is counted"
+        );
+    }
+}

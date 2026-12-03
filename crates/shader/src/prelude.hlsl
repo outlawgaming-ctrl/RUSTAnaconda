@@ -1,0 +1,507 @@
+// The helpers every lowered program starts with. The translator writes the
+// layout constants (LANES, VCC, EXEC ...) above this text and the program's
+// cases below it.
+//
+// A 64-bit value is a uint2: x holds the low dword and y the high one, so a
+// lane mask's x is the low wave32 half's lanes and its y the high half's.
+// A 32-bit value held in a uint2 has y = 0.
+//
+// Each function named after an opcode gives what anaconda-wave's table
+// entry of that name gives; the two are compared lane by lane in the tests.
+
+RWStructuredBuffer<uint> waves : register(u0);
+
+// The first dword of the wave this thread runs.
+static uint wave_base;
+// The destination's new value by lane, held until every lane has read.
+static uint lane_result[LANES];
+// What each lane was sent by ds_permute_b32.
+static uint lane_received[LANES];
+
+uint ld(uint index)
+{
+    return waves[wave_base + index];
+}
+
+void st(uint index, uint value)
+{
+    waves[wave_base + index] = value;
+}
+
+uint2 single(uint index)
+{
+    return uint2(ld(index), 0u);
+}
+
+uint2 pair(uint index)
+{
+    return uint2(ld(index), ld(index + 1u));
+}
+
+void store_pair(uint index, uint2 value)
+{
+    st(index, value.x);
+    st(index + 1u, value.y);
+}
+
+bool nonzero(uint2 value)
+{
+    return (value.x | value.y) != 0u;
+}
+
+uint2 is_zero(uint2 value)
+{
+    return uint2(nonzero(value) ? 0u : 1u, 0u);
+}
+
+// Whether `lane` (0..64) is set in a lane mask.
+bool lane_bit(uint2 mask, uint lane)
+{
+    uint bits = lane < HALF_LANES ? mask.x : mask.y;
+    return ((bits >> (lane & 31u)) & 1u) != 0u;
+}
+
+// The lane mask with only `lane` (0..64) set; also bit `lane` of 64.
+uint2 lane_mask(uint lane)
+{
+    uint bit = 1u << (lane & 31u);
+    return lane < HALF_LANES ? uint2(bit, 0u) : uint2(0u, bit);
+}
+
+// Writes the lanes of `written` their results, into the VGPR at `first`.
+void write_lanes(uint first, uint2 written)
+{
+    [loop] for (uint lane = 0u; lane < LANES; lane++)
+    {
+        if (lane_bit(written, lane))
+        {
+            st(first + lane, lane_result[lane]);
+        }
+    }
+}
+
+void clear_received()
+{
+    [loop] for (uint lane = 0u; lane < LANES; lane++)
+    {
+        lane_received[lane] = 0u;
+    }
+}
+
+// Zero bits below the lowest set bit of a value that is not zero.
+uint trailing_zeros(uint value)
+{
+    return countbits((value & (0u - value)) - 1u);
+}
+
+// Zero bits above the highest set bit of a value that is not zero.
+uint leading_zeros(uint value)
+{
+    uint zeros = 0u;
+    if ((value & 0xffff0000u) == 0u) { zeros += 16u; value <<= 16u; }
+    if ((value & 0xff000000u) == 0u) { zeros += 8u; value <<= 8u; }
+    if ((value & 0xf0000000u) == 0u) { zeros += 4u; value <<= 4u; }
+    if ((value & 0xc0000000u) == 0u) { zeros += 2u; value <<= 2u; }
+    if ((value & 0x80000000u) == 0u) { zeros += 1u; }
+    return zeros;
+}
+
+// The lowest set bit's number, or -1 when there is none.
+uint2 first_set(uint2 bits)
+{
+    if (bits.x != 0u) { return uint2(trailing_zeros(bits.x), 0u); }
+    if (bits.y != 0u) { return uint2(HALF_LANES + trailing_zeros(bits.y), 0u); }
+    return uint2(NOT_FOUND, 0u);
+}
+
+// Zero bits above the highest set bit of a 32-bit value, or -1 for zero.
+uint2 leading_zeros_32(uint2 bits)
+{
+    return uint2(bits.x != 0u ? leading_zeros(bits.x) : NOT_FOUND, 0u);
+}
+
+// Zero bits above the highest set bit of a 64-bit value, or -1 for zero.
+uint2 leading_zeros_64(uint2 bits)
+{
+    if (bits.y != 0u) { return uint2(leading_zeros(bits.y), 0u); }
+    if (bits.x != 0u) { return uint2(HALF_LANES + leading_zeros(bits.x), 0u); }
+    return uint2(NOT_FOUND, 0u);
+}
+
+// The first active lane, or lane 0 when none is (v_readfirstlane_b32).
+uint first_lane(uint2 exec)
+{
+    return nonzero(exec) ? first_set(exec).x : 0u;
+}
+
+// One bit per quad of a dword, at the quad's first lane: set when any lane
+// of the quad is.
+uint active_quads(uint mask)
+{
+    return (mask | (mask >> 1u) | (mask >> 2u) | (mask >> 3u)) & 0x11111111u;
+}
+
+// Every lane of each quad with an active lane.
+uint2 whole_quads(uint2 mask)
+{
+    return uint2(active_quads(mask.x) * 15u, active_quads(mask.y) * 15u);
+}
+
+// One bit per quad with an active lane, the wave's first quad lowest.
+uint quad_bits(uint mask)
+{
+    uint quads = active_quads(mask);
+    uint bits = 0u;
+    [loop] for (uint quad = 0u; quad < 8u; quad++)
+    {
+        bits |= ((quads >> (quad * 4u)) & 1u) << quad;
+    }
+    return bits;
+}
+
+uint2 quad_mask(uint2 mask)
+{
+    return uint2(quad_bits(mask.x) | (quad_bits(mask.y) << 8u), 0u);
+}
+
+// 64-bit shifts by the low 6 bits of `amount`, as the hardware reads them.
+uint2 shift_left_64(uint2 value, uint amount)
+{
+    amount &= 63u;
+    if (amount == 0u) { return value; }
+    if (amount < 32u)
+    {
+        return uint2(value.x << amount, (value.y << amount) | (value.x >> (32u - amount)));
+    }
+    return uint2(0u, value.x << (amount - 32u));
+}
+
+uint2 shift_right_64(uint2 value, uint amount)
+{
+    amount &= 63u;
+    if (amount == 0u) { return value; }
+    if (amount < 32u)
+    {
+        return uint2((value.x >> amount) | (value.y << (32u - amount)), value.y >> amount);
+    }
+    return uint2(value.y >> (amount - 32u), 0u);
+}
+
+uint arithmetic_shift_right(uint value, uint amount)
+{
+    return uint(int(value) >> (amount & 31u));
+}
+
+uint2 arithmetic_shift_right_64(uint2 value, uint amount)
+{
+    amount &= 63u;
+    if (amount == 0u) { return value; }
+    if (amount < 32u)
+    {
+        return uint2((value.x >> amount) | (value.y << (32u - amount)),
+                     arithmetic_shift_right(value.y, amount));
+    }
+    return uint2(arithmetic_shift_right(value.y, amount - 32u),
+                 arithmetic_shift_right(value.y, 31u));
+}
+
+// A result that sets SCC when it is not zero.
+uint2 flagged(uint2 result, inout bool scc)
+{
+    scc = nonzero(result);
+    return result;
+}
+
+// A compare: no result, SCC set to `condition`.
+uint2 test(bool condition, inout bool scc)
+{
+    scc = condition;
+    return uint2(0u, 0u);
+}
+
+// Whether a 32-bit signed sum or difference overflowed, from the sign bits
+// that must agree.
+bool sign_bit(uint value)
+{
+    return (value >> 31u) != 0u;
+}
+
+// --- SOP1 ------------------------------------------------------------------
+
+uint2 s_mov_b32(uint2 a, uint2 b, inout bool scc) { return a; }
+uint2 s_mov_b64(uint2 a, uint2 b, inout bool scc) { return a; }
+uint2 s_not_b32(uint2 a, uint2 b, inout bool scc) { return flagged(uint2(~a.x, 0u), scc); }
+uint2 s_not_b64(uint2 a, uint2 b, inout bool scc) { return flagged(~a, scc); }
+
+uint2 s_bcnt0_i32_b32(uint2 a, uint2 b, inout bool scc)
+{
+    return flagged(uint2(countbits(~a.x), 0u), scc);
+}
+
+uint2 s_bcnt0_i32_b64(uint2 a, uint2 b, inout bool scc)
+{
+    return flagged(uint2(countbits(~a.x) + countbits(~a.y), 0u), scc);
+}
+
+uint2 s_bcnt1_i32_b32(uint2 a, uint2 b, inout bool scc)
+{
+    return flagged(uint2(countbits(a.x), 0u), scc);
+}
+
+uint2 s_bcnt1_i32_b64(uint2 a, uint2 b, inout bool scc)
+{
+    return flagged(uint2(countbits(a.x) + countbits(a.y), 0u), scc);
+}
+
+uint2 s_ff0_i32_b32(uint2 a, uint2 b, inout bool scc) { return first_set(uint2(~a.x, 0u)); }
+uint2 s_ff0_i32_b64(uint2 a, uint2 b, inout bool scc) { return first_set(~a); }
+uint2 s_ff1_i32_b32(uint2 a, uint2 b, inout bool scc) { return first_set(a); }
+uint2 s_ff1_i32_b64(uint2 a, uint2 b, inout bool scc) { return first_set(a); }
+uint2 s_flbit_i32_b32(uint2 a, uint2 b, inout bool scc) { return leading_zeros_32(a); }
+uint2 s_flbit_i32_b64(uint2 a, uint2 b, inout bool scc) { return leading_zeros_64(a); }
+uint2 s_wqm_b32(uint2 a, uint2 b, inout bool scc) { return flagged(whole_quads(a), scc); }
+uint2 s_wqm_b64(uint2 a, uint2 b, inout bool scc) { return flagged(whole_quads(a), scc); }
+uint2 s_quadmask_b32(uint2 a, uint2 b, inout bool scc) { return flagged(quad_mask(a), scc); }
+uint2 s_quadmask_b64(uint2 a, uint2 b, inout bool scc) { return flagged(quad_mask(a), scc); }
+
+// --- SOP2 ------------------------------------------------------------------
+
+uint2 s_add_u32(uint2 a, uint2 b, inout bool scc)
+{
+    uint sum = a.x + b.x;
+    scc = sum < a.x;
+    return uint2(sum, 0u);
+}
+
+uint2 s_sub_u32(uint2 a, uint2 b, inout bool scc)
+{
+    scc = b.x > a.x;
+    return uint2(a.x - b.x, 0u);
+}
+
+uint2 s_addc_u32(uint2 a, uint2 b, inout bool scc)
+{
+    uint partial = a.x + b.x;
+    uint sum = partial + (scc ? 1u : 0u);
+    scc = partial < a.x || sum < partial;
+    return uint2(sum, 0u);
+}
+
+uint2 s_subb_u32(uint2 a, uint2 b, inout bool scc)
+{
+    uint borrow = scc ? 1u : 0u;
+    scc = b.x > a.x || (b.x == a.x && borrow != 0u);
+    return uint2(a.x - b.x - borrow, 0u);
+}
+
+uint2 s_add_i32(uint2 a, uint2 b, inout bool scc)
+{
+    uint sum = a.x + b.x;
+    scc = sign_bit(~(a.x ^ b.x) & (a.x ^ sum));
+    return uint2(sum, 0u);
+}
+
+uint2 s_sub_i32(uint2 a, uint2 b, inout bool scc)
+{
+    uint difference = a.x - b.x;
+    scc = sign_bit((a.x ^ b.x) & (a.x ^ difference));
+    return uint2(difference, 0u);
+}
+
+uint2 s_mul_i32(uint2 a, uint2 b, inout bool scc) { return uint2(a.x * b.x, 0u); }
+uint2 s_and_b32(uint2 a, uint2 b, inout bool scc) { return flagged(a & b, scc); }
+uint2 s_and_b64(uint2 a, uint2 b, inout bool scc) { return flagged(a & b, scc); }
+uint2 s_or_b32(uint2 a, uint2 b, inout bool scc) { return flagged(a | b, scc); }
+uint2 s_or_b64(uint2 a, uint2 b, inout bool scc) { return flagged(a | b, scc); }
+uint2 s_xor_b32(uint2 a, uint2 b, inout bool scc) { return flagged(a ^ b, scc); }
+uint2 s_xor_b64(uint2 a, uint2 b, inout bool scc) { return flagged(a ^ b, scc); }
+uint2 s_andn2_b32(uint2 a, uint2 b, inout bool scc) { return flagged(uint2(a.x & ~b.x, 0u), scc); }
+uint2 s_andn2_b64(uint2 a, uint2 b, inout bool scc) { return flagged(a & ~b, scc); }
+uint2 s_orn2_b32(uint2 a, uint2 b, inout bool scc) { return flagged(uint2(a.x | ~b.x, 0u), scc); }
+uint2 s_orn2_b64(uint2 a, uint2 b, inout bool scc) { return flagged(a | ~b, scc); }
+uint2 s_nand_b32(uint2 a, uint2 b, inout bool scc) { return flagged(uint2(~(a.x & b.x), 0u), scc); }
+uint2 s_nand_b64(uint2 a, uint2 b, inout bool scc) { return flagged(~(a & b), scc); }
+uint2 s_nor_b32(uint2 a, uint2 b, inout bool scc) { return flagged(uint2(~(a.x | b.x), 0u), scc); }
+uint2 s_nor_b64(uint2 a, uint2 b, inout bool scc) { return flagged(~(a | b), scc); }
+uint2 s_xnor_b32(uint2 a, uint2 b, inout bool scc) { return flagged(uint2(~(a.x ^ b.x), 0u), scc); }
+uint2 s_xnor_b64(uint2 a, uint2 b, inout bool scc) { return flagged(~(a ^ b), scc); }
+
+// 32-bit shifts read the low 5 bits of the amount, as the hardware does.
+uint2 s_lshl_b32(uint2 a, uint2 b, inout bool scc)
+{
+    return flagged(uint2(a.x << (b.x & 31u), 0u), scc);
+}
+
+uint2 s_lshl_b64(uint2 a, uint2 b, inout bool scc)
+{
+    return flagged(shift_left_64(a, b.x), scc);
+}
+
+uint2 s_lshr_b32(uint2 a, uint2 b, inout bool scc)
+{
+    return flagged(uint2(a.x >> (b.x & 31u), 0u), scc);
+}
+
+uint2 s_lshr_b64(uint2 a, uint2 b, inout bool scc)
+{
+    return flagged(shift_right_64(a, b.x), scc);
+}
+
+uint2 s_ashr_i32(uint2 a, uint2 b, inout bool scc)
+{
+    return flagged(uint2(arithmetic_shift_right(a.x, b.x), 0u), scc);
+}
+
+uint2 s_ashr_i64(uint2 a, uint2 b, inout bool scc)
+{
+    return flagged(arithmetic_shift_right_64(a, b.x), scc);
+}
+
+uint2 s_cselect_b32(uint2 a, uint2 b, inout bool scc) { return scc ? a : b; }
+uint2 s_cselect_b64(uint2 a, uint2 b, inout bool scc) { return scc ? a : b; }
+
+// --- SOPC ------------------------------------------------------------------
+
+uint2 s_cmp_eq_i32(uint2 a, uint2 b, inout bool scc) { return test(a.x == b.x, scc); }
+uint2 s_cmp_lg_i32(uint2 a, uint2 b, inout bool scc) { return test(a.x != b.x, scc); }
+uint2 s_cmp_gt_i32(uint2 a, uint2 b, inout bool scc) { return test(int(a.x) > int(b.x), scc); }
+uint2 s_cmp_ge_i32(uint2 a, uint2 b, inout bool scc) { return test(int(a.x) >= int(b.x), scc); }
+uint2 s_cmp_lt_i32(uint2 a, uint2 b, inout bool scc) { return test(int(a.x) < int(b.x), scc); }
+uint2 s_cmp_le_i32(uint2 a, uint2 b, inout bool scc) { return test(int(a.x) <= int(b.x), scc); }
+uint2 s_cmp_eq_u32(uint2 a, uint2 b, inout bool scc) { return test(a.x == b.x, scc); }
+uint2 s_cmp_lg_u32(uint2 a, uint2 b, inout bool scc) { return test(a.x != b.x, scc); }
+uint2 s_cmp_gt_u32(uint2 a, uint2 b, inout bool scc) { return test(a.x > b.x, scc); }
+uint2 s_cmp_ge_u32(uint2 a, uint2 b, inout bool scc) { return test(a.x >= b.x, scc); }
+uint2 s_cmp_lt_u32(uint2 a, uint2 b, inout bool scc) { return test(a.x < b.x, scc); }
+uint2 s_cmp_le_u32(uint2 a, uint2 b, inout bool scc) { return test(a.x <= b.x, scc); }
+
+uint2 s_cmp_eq_u64(uint2 a, uint2 b, inout bool scc)
+{
+    return test(a.x == b.x && a.y == b.y, scc);
+}
+
+uint2 s_cmp_lg_u64(uint2 a, uint2 b, inout bool scc)
+{
+    return test(a.x != b.x || a.y != b.y, scc);
+}
+
+uint2 s_bitcmp0_b32(uint2 a, uint2 b, inout bool scc)
+{
+    return test(!lane_bit(uint2(a.x, 0u), b.x & 31u), scc);
+}
+
+uint2 s_bitcmp1_b32(uint2 a, uint2 b, inout bool scc)
+{
+    return test(lane_bit(uint2(a.x, 0u), b.x & 31u), scc);
+}
+
+uint2 s_bitcmp0_b64(uint2 a, uint2 b, inout bool scc)
+{
+    return test(!lane_bit(a, b.x & 63u), scc);
+}
+
+uint2 s_bitcmp1_b64(uint2 a, uint2 b, inout bool scc)
+{
+    return test(lane_bit(a, b.x & 63u), scc);
+}
+
+// --- EXEC operations: the new EXEC from source 0 and EXEC ------------------
+
+uint2 s_and_saveexec_b64(uint2 s, uint2 e) { return s & e; }
+uint2 s_or_saveexec_b64(uint2 s, uint2 e) { return s | e; }
+uint2 s_xor_saveexec_b64(uint2 s, uint2 e) { return s ^ e; }
+uint2 s_andn2_saveexec_b64(uint2 s, uint2 e) { return s & ~e; }
+uint2 s_orn2_saveexec_b64(uint2 s, uint2 e) { return s | ~e; }
+uint2 s_nand_saveexec_b64(uint2 s, uint2 e) { return ~(s & e); }
+uint2 s_nor_saveexec_b64(uint2 s, uint2 e) { return ~(s | e); }
+uint2 s_xnor_saveexec_b64(uint2 s, uint2 e) { return ~(s ^ e); }
+uint2 s_andn1_saveexec_b64(uint2 s, uint2 e) { return ~s & e; }
+uint2 s_orn1_saveexec_b64(uint2 s, uint2 e) { return ~s | e; }
+uint2 s_andn1_wrexec_b64(uint2 s, uint2 e) { return ~s & e; }
+uint2 s_andn2_wrexec_b64(uint2 s, uint2 e) { return s & ~e; }
+
+// --- The vector ALU, one lane: D from source 0 and source 1 -----------------
+
+uint v_mov_b32(uint a, uint b) { return a; }
+uint v_not_b32(uint a, uint b) { return ~a; }
+uint v_add_nc_u32(uint a, uint b) { return a + b; }
+uint v_sub_nc_u32(uint a, uint b) { return a - b; }
+uint v_subrev_nc_u32(uint a, uint b) { return b - a; }
+uint v_and_b32(uint a, uint b) { return a & b; }
+uint v_or_b32(uint a, uint b) { return a | b; }
+uint v_xor_b32(uint a, uint b) { return a ^ b; }
+uint v_xnor_b32(uint a, uint b) { return ~(a ^ b); }
+uint v_lshlrev_b32(uint a, uint b) { return b << (a & 31u); }
+uint v_lshrrev_b32(uint a, uint b) { return b >> (a & 31u); }
+uint v_ashrrev_i32(uint a, uint b) { return arithmetic_shift_right(b, a); }
+
+// The lanes of `mask`'s low or high dword that are below wave lane `lane`,
+// counted, plus source 1.
+uint v_mbcnt_lo_u32_b32(uint lane, uint a, uint b)
+{
+    uint below = lane < HALF_LANES ? (1u << (lane & 31u)) - 1u : 0xffffffffu;
+    return countbits(a & below) + b;
+}
+
+uint v_mbcnt_hi_u32_b32(uint lane, uint a, uint b)
+{
+    uint below = lane > HALF_LANES ? (1u << (lane & 31u)) - 1u : 0u;
+    return countbits(a & below) + b;
+}
+
+uint v_add_co_u32(uint a, uint b, out bool carry)
+{
+    uint sum = a + b;
+    carry = sum < a;
+    return sum;
+}
+
+uint v_sub_co_u32(uint a, uint b, out bool carry)
+{
+    carry = b > a;
+    return a - b;
+}
+
+uint v_subrev_co_u32(uint a, uint b, out bool carry)
+{
+    carry = a > b;
+    return b - a;
+}
+
+uint v_add_co_ci_u32(uint a, uint b, bool carry_in, out bool carry)
+{
+    uint partial = a + b;
+    uint sum = partial + (carry_in ? 1u : 0u);
+    carry = partial < a || sum < partial;
+    return sum;
+}
+
+uint v_sub_co_ci_u32(uint a, uint b, bool borrow_in, out bool carry)
+{
+    carry = b > a || (b == a && borrow_in);
+    return a - b - (borrow_in ? 1u : 0u);
+}
+
+uint v_subrev_co_ci_u32(uint a, uint b, bool borrow_in, out bool carry)
+{
+    return v_sub_co_ci_u32(b, a, borrow_in, carry);
+}
+
+// --- The 32-bit integer compares, one lane ---------------------------------
+
+bool cmp_f_i32(uint a, uint b) { return false; }
+bool cmp_lt_i32(uint a, uint b) { return int(a) < int(b); }
+bool cmp_eq_i32(uint a, uint b) { return a == b; }
+bool cmp_le_i32(uint a, uint b) { return int(a) <= int(b); }
+bool cmp_gt_i32(uint a, uint b) { return int(a) > int(b); }
+bool cmp_ne_i32(uint a, uint b) { return a != b; }
+bool cmp_ge_i32(uint a, uint b) { return int(a) >= int(b); }
+bool cmp_t_i32(uint a, uint b) { return true; }
+bool cmp_f_u32(uint a, uint b) { return false; }
+bool cmp_lt_u32(uint a, uint b) { return a < b; }
+bool cmp_eq_u32(uint a, uint b) { return a == b; }
+bool cmp_le_u32(uint a, uint b) { return a <= b; }
+bool cmp_gt_u32(uint a, uint b) { return a > b; }
+bool cmp_ne_u32(uint a, uint b) { return a != b; }
+bool cmp_ge_u32(uint a, uint b) { return a >= b; }
+bool cmp_t_u32(uint a, uint b) { return true; }
