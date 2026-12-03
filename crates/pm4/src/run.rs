@@ -5,7 +5,7 @@
 //! not translated yet stops the buffer with an error.
 
 use crate::fences::{FenceId, Fences, WaitPlan};
-use crate::{Packet, Packets, Poll, WaitRegMem};
+use crate::{Draw, IndexType, Indices, Packet, Packets, Poll, WaitRegMem};
 use std::collections::BTreeMap;
 
 /// How deep indirect buffers nest: the main buffer runs one, which may run
@@ -26,6 +26,33 @@ pub trait Target {
     // shortcut: copies the commands; read them in place once a title's
     // indirect buffers are measured to cost.
     fn commands(&self, address: u64, dwords: u32) -> Result<Vec<u32>, String>;
+    /// Runs `draw` after the queue's work before it.
+    fn draw(&self, draw: &DrawCall<'_>) -> Result<(), String> {
+        let _ = draw;
+        Err("draws are not translated yet".into())
+    }
+}
+
+/// A draw, with the queue's state it is drawn with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrawCall<'a> {
+    /// Vertices an instance draws.
+    pub count: u32,
+    pub instances: u32,
+    /// Where the vertex indices are read; `None` for 0, 1, 2 and on.
+    pub indices: Option<IndexBuffer>,
+    /// Register values by byte address, as the buffers set them
+    /// ([`PRIMITIVE_TYPE`](crate::PRIMITIVE_TYPE) among them).
+    pub registers: &'a BTreeMap<u32, u32>,
+}
+
+/// The indices a draw may read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexBuffer {
+    pub address: u64,
+    pub kind: IndexType,
+    /// Indices that may be read from `address`.
+    pub len: u32,
 }
 
 /// A queue's translation state across the buffers it runs.
@@ -34,6 +61,10 @@ pub struct Executor {
     fences: Fences,
     /// Register values by byte address, as the buffers set them.
     registers: BTreeMap<u32, u32>,
+    /// What `INDEX_BASE`, `INDEX_TYPE` and `NUM_INSTANCES` last set.
+    index_base: Option<u64>,
+    index_type: Option<IndexType>,
+    instances: Option<u32>,
 }
 
 impl Executor {
@@ -75,6 +106,15 @@ impl Executor {
                         at_packet(format!("in the indirect buffer at {address:#x}: {e}"))
                     })?;
                 }
+                Packet::IndexBase(address) => self.index_base = Some(address),
+                // The offset draw names its buffer's size itself.
+                Packet::IndexBufferSize(_) => {}
+                Packet::IndexType(kind) => self.index_type = Some(kind),
+                Packet::Instances(n) => self.instances = Some(n),
+                Packet::Draw(draw) => {
+                    let call = self.call(&draw).map_err(at_packet)?;
+                    target.draw(&call).map_err(at_packet)?;
+                }
                 Packet::Other { opcode, .. } => {
                     return Err(at_packet(format!(
                         "packet {opcode:#04x} is not translated yet"
@@ -83,6 +123,41 @@ impl Executor {
             }
         }
         Ok(())
+    }
+
+    /// `draw` with the state it is drawn with.
+    fn call(&self, draw: &Draw) -> Result<DrawCall<'_>, String> {
+        // What the command processor holds before a buffer sets them is not
+        // established, so a draw before they are set is refused.
+        let kind = || {
+            self.index_type
+                .ok_or("an indexed draw with no index type set")
+        };
+        let indices = match draw.indices {
+            Indices::Auto => None,
+            Indices::Buffer { address, max } => Some(IndexBuffer {
+                address,
+                kind: kind()?,
+                len: max,
+            }),
+            Indices::Offset { offset, max } => {
+                let base = self
+                    .index_base
+                    .ok_or("an offset draw with no index base set")?;
+                let kind = kind()?;
+                Some(IndexBuffer {
+                    address: base + u64::from(offset) * kind.bytes(),
+                    kind,
+                    len: max.saturating_sub(offset),
+                })
+            }
+        };
+        Ok(DrawCall {
+            count: draw.count,
+            instances: self.instances.ok_or("a draw with no instance count set")?,
+            indices,
+            registers: &self.registers,
+        })
     }
 
     fn wait(&self, wait: &WaitRegMem, target: &impl Target) -> Result<(), String> {

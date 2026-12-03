@@ -299,8 +299,12 @@ one turn, so a vector instruction costs one lane's work. What remains:
    The pixel entry takes in every parameter its vertex hands on
    (`Linkage::handed_on`), so its inputs match the vertex's outputs
    register for register. The title's blend, rasteriser and
-   depth-stencil state are not carried over yet. Next: record the title's
-   draws and fill the launch block from them.
+   depth-stencil state are not carried over yet. The packet reader decodes
+   draws and their index and instance state, and `run::Executor` hands each
+   to its queue (`Target::draw`). Next: find where the title's command
+   lists write their packets (the title fills a list's fields itself), then
+   draw each decoded draw with its pipeline, the launch block filled from
+   the draw's state.
 7. When a real shader needs them: the quad launch, the stage record's
    register map, the console's attribute map, export formats and
    provoking-vertex state.

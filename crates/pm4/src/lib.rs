@@ -23,6 +23,22 @@ const OP_WAIT_REG_MEM: u8 = 0x3c;
 const OP_INDIRECT_BUFFER: u8 = 0x3f;
 /// `RELEASE_MEM`: at the end of the work before it, write a fence value.
 const OP_RELEASE_MEM: u8 = 0x49;
+/// `INDEX_BUFFER_SIZE`: how many indices the buffer of an offset draw holds.
+const OP_INDEX_BUFFER_SIZE: u8 = 0x13;
+/// `INDEX_BASE`: the address of the index buffer of an offset draw.
+const OP_INDEX_BASE: u8 = 0x26;
+/// `DRAW_INDEX_2`: a draw from the index buffer the packet names.
+const OP_DRAW_INDEX_2: u8 = 0x27;
+/// `INDEX_TYPE`: the size of the indices of later draws.
+const OP_INDEX_TYPE: u8 = 0x2a;
+/// `DRAW_INDEX_AUTO`: a draw of vertices 0, 1, 2 and on, with no index
+/// buffer.
+const OP_DRAW_INDEX_AUTO: u8 = 0x2d;
+/// `NUM_INSTANCES`: the instances of later draws.
+const OP_NUM_INSTANCES: u8 = 0x2f;
+/// `DRAW_INDEX_OFFSET_2`: a draw from the `INDEX_BASE` buffer, from an
+/// offset into it.
+const OP_DRAW_INDEX_OFFSET_2: u8 = 0x35;
 /// `SET_CONFIG_REG`.
 const OP_SET_CONFIG_REG: u8 = 0x68;
 /// `SET_CONTEXT_REG`.
@@ -38,6 +54,18 @@ const CONFIG_REG_BASE: u32 = 0x8000;
 const SH_REG_BASE: u32 = 0xb000;
 const CONTEXT_REG_BASE: u32 = 0x2_8000;
 const UCONFIG_REG_BASE: u32 = 0x3_0000;
+
+/// The draw initiator's source select: indices read from memory, or made
+/// from 0 on.
+const SOURCE_DMA: u32 = 0;
+const SOURCE_AUTO_INDEX: u32 = 2;
+/// The draw initiator's `USE_OPAQUE`: the count comes from stream output.
+const USE_OPAQUE: u32 = 1 << 6;
+
+/// `VGT_PRIMITIVE_TYPE`, by byte address: what later draws draw, as a
+/// `DI_PT_*` value (1 points, 2 lines, 4 triangles, 6 a triangle strip,
+/// 0x11 rectangles, and others).
+pub const PRIMITIVE_TYPE: u32 = 0x3_0908;
 
 /// Bytes in a dword: register offsets in packets count dwords.
 const DWORD: u32 = 4;
@@ -55,8 +83,56 @@ pub enum Packet<'a> {
     Release(ReleaseMem),
     /// Run `dwords` dwords of commands at `address`, then come back.
     IndirectBuffer { address: u64, dwords: u32 },
+    /// The address of the index buffer of later offset draws.
+    IndexBase(u64),
+    /// How many indices that buffer holds.
+    IndexBufferSize(u32),
+    /// The size of the indices of later draws.
+    IndexType(IndexType),
+    /// The instances of later draws.
+    Instances(u32),
+    /// A draw.
+    Draw(Draw),
     /// A type-3 packet not decoded yet: the translator refuses it.
     Other { opcode: u8, body: &'a [u32] },
+}
+
+/// The size of an index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexType {
+    U16,
+    U32,
+    U8,
+}
+
+impl IndexType {
+    /// Bytes in an index.
+    pub fn bytes(self) -> u64 {
+        match self {
+            IndexType::U8 => 1,
+            IndexType::U16 => 2,
+            IndexType::U32 => 4,
+        }
+    }
+}
+
+/// A draw of `count` vertices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Draw {
+    pub count: u32,
+    pub indices: Indices,
+}
+
+/// Where a draw's vertex indices come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Indices {
+    /// 0, 1, 2 and on.
+    Auto,
+    /// The buffer at `address`, which holds `max` indices.
+    Buffer { address: u64, max: u32 },
+    /// The `INDEX_BASE` buffer from index `offset` on, of which `max`
+    /// may be read.
+    Offset { offset: u32, max: u32 },
 }
 
 /// What a wait polls.
@@ -324,6 +400,60 @@ fn type3(at: usize, opcode: u8, body: &[u32]) -> Result<Packet<'_>, Pm4Error> {
                 address: address(body[0], body[1]),
                 dwords: body[2] & 0xf_ffff,
             }
+        }
+        OP_INDEX_BASE => {
+            need(2)?;
+            Packet::IndexBase(address(body[0], body[1]))
+        }
+        OP_INDEX_BUFFER_SIZE => {
+            need(1)?;
+            Packet::IndexBufferSize(body[0])
+        }
+        OP_INDEX_TYPE => {
+            need(1)?;
+            Packet::IndexType(match body[0] & 0x3 {
+                0 => IndexType::U16,
+                1 => IndexType::U32,
+                2 => IndexType::U8,
+                t => return Err(reserved("index type", t)),
+            })
+        }
+        OP_NUM_INSTANCES => {
+            need(1)?;
+            Packet::Instances(body[0])
+        }
+        OP_DRAW_INDEX_2 | OP_DRAW_INDEX_AUTO | OP_DRAW_INDEX_OFFSET_2 => {
+            let (count, initiator, source, indices) = match opcode {
+                OP_DRAW_INDEX_2 => {
+                    need(5)?;
+                    let indices = Indices::Buffer {
+                        address: address(body[1], body[2]),
+                        max: body[0],
+                    };
+                    (body[3], body[4], SOURCE_DMA, indices)
+                }
+                OP_DRAW_INDEX_OFFSET_2 => {
+                    need(4)?;
+                    let indices = Indices::Offset {
+                        offset: body[1],
+                        max: body[0],
+                    };
+                    (body[2], body[3], SOURCE_DMA, indices)
+                }
+                _ => {
+                    need(2)?;
+                    (body[0], body[1], SOURCE_AUTO_INDEX, Indices::Auto)
+                }
+            };
+            // shortcut: immediate indices and stream-output counts are
+            // refused; decode them when a title is seen to draw so.
+            if initiator & 0x3 != source {
+                return Err(reserved("source select", initiator & 0x3));
+            }
+            if initiator & USE_OPAQUE != 0 {
+                return Err(reserved("use opaque", 1));
+            }
+            Packet::Draw(Draw { count, indices })
         }
         _ => Packet::Other { opcode, body },
     })
