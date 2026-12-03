@@ -56,7 +56,7 @@ const QUEUE_DESC_BYTES: usize = 16;
 const LIST_DESC_BYTES: usize = 16;
 
 /// The kinds of object, by index: their names on stderr.
-const KINDS: [&str; 12] = [
+const KINDS: [&str; 13] = [
     "device",
     "command queue",
     "command allocator",
@@ -69,6 +69,7 @@ const KINDS: [&str; 12] = [
     "query heap",
     "texture computer",
     "device method 80 object",
+    "pipeline state",
 ];
 const DEVICE_KIND: usize = 0;
 const QUEUE_KIND: usize = 1;
@@ -82,6 +83,7 @@ const COMMAND_SIGNATURE_KIND: usize = 8;
 const QUERY_HEAP_KIND: usize = 9;
 const TEXTURE_COMPUTER_KIND: usize = 10;
 const DEVICE_80_KIND: usize = 11;
+const PIPELINE_KIND: usize = 12;
 
 /// `AddRef` and `Release` on every object.
 const ADD_REF: usize = 1;
@@ -147,9 +149,18 @@ const GET_TIMESTAMP_FREQUENCY: usize = 18;
 /// A console device method that gives an object (run 40's call site:
 /// `(0, 0, 0, 2, out)`); the title breaks when it fails.
 const DEVICE_80: usize = 80;
+/// The console's pipeline-state creations, from run 41's call sites: a
+/// description `(desc, 0, 0, riid, out)`, and the PC's stream form
+/// `(&{size, stream}, riid, out)`. The title's pipeline cache reads the
+/// objects they give.
+const CREATE_PIPELINE_STATE: usize = 62;
+const CREATE_PIPELINE_STATE_STREAM: usize = 86;
 /// A console command list method the title breaks on when it fails (run
 /// 40), called where the PC resets a list.
 const LIST_RESET_X: usize = 139;
+/// Bytes of the console's pipeline description named on stderr (run 41's
+/// call site fills 0x38).
+const PIPELINE_DESC_BYTES: usize = 0x38;
 /// Bytes of a `D3D12_RESOURCE_DESC`.
 const RESOURCE_DESC_BYTES: usize = crate::footprint::DESC_BYTES;
 /// `CreateDescriptorHeap(desc, riid, out)`, as on the PC (run 32).
@@ -719,6 +730,47 @@ extern "win64" fn get_timestamp_frequency(_this: *const Object, out: *mut u64) -
     }
 }
 
+/// The console's pipeline-state creation from a description `(desc, 0, 0,
+/// riid, out)`: a pipeline that names its methods.
+// shortcut: no host pipeline is built, counted; the console shaders need the
+// translator first (step 5), then this builds one (step 4).
+extern "win64" fn create_pipeline_state(
+    _this: *const Object,
+    desc: *const [u8; PIPELINE_DESC_BYTES],
+    _a: usize,
+    _b: usize,
+    iid: *const [u8; 16],
+    out: *mut *const c_void,
+) -> u32 {
+    made(
+        PIPELINE_KIND,
+        iid,
+        format!("from description {:02x?}", bytes(desc)),
+        out,
+    )
+}
+
+/// `CreatePipelineState(&{size, stream}, riid, out)`, the stream form: a
+/// pipeline that names its methods.
+// shortcut: as `create_pipeline_state`; parse the stream with
+// `anaconda-pipeline` when the translator builds pipelines (step 4).
+extern "win64" fn create_pipeline_state_stream(
+    _this: *const Object,
+    desc: *const [u64; 2],
+    iid: *const [u8; 16],
+    out: *mut *const c_void,
+) -> u32 {
+    let [size, stream] = bytes(desc.cast::<[u8; 16]>()).map_or([0; 2], |b| {
+        [0, 8].map(|o| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()))
+    });
+    made(
+        PIPELINE_KIND,
+        iid,
+        format!("from a {size:#x}-byte stream at {stream:#x}"),
+        out,
+    )
+}
+
 /// The console's device method 80 `(0, 0, 0, 2, out)`: an object that
 /// names its methods.
 extern "win64" fn device_80(
@@ -1004,6 +1056,8 @@ const fn device_vtable() -> Vtable {
     v.0[GET_DESCRIPTOR_HANDLE_INCREMENT_SIZE] = get_descriptor_handle_increment_size as *const ();
     v.0[SCHEDULE_FRAME_EVENT] = schedule_frame_event as *const ();
     v.0[DEVICE_80] = device_80 as *const ();
+    v.0[CREATE_PIPELINE_STATE] = create_pipeline_state as *const ();
+    v.0[CREATE_PIPELINE_STATE_STREAM] = create_pipeline_state_stream as *const ();
     v
 }
 
@@ -1068,6 +1122,7 @@ static VTABLES: [Vtable; KINDS.len()] = [
     kind_vtable::<QUERY_HEAP_KIND>(),
     texture_computer_vtable(),
     kind_vtable::<DEVICE_80_KIND>(),
+    kind_vtable::<PIPELINE_KIND>(),
 ];
 
 /// The device-creation call `(adapter, parameters, riid, out)`: the one device,
@@ -1345,6 +1400,50 @@ mod tests {
         assert_eq!(call(object, 8), E_NOTIMPL);
         assert_eq!(give(&DEVICE, 0, 0, 0, 2, std::ptr::null_mut()), E_POINTER);
         assert_eq!(VTABLES[LIST_KIND].0[LIST_RESET_X], close as *const ());
+    }
+
+    #[test]
+    fn pipeline_states_are_made_from_a_description_or_a_stream() {
+        let device: *const c_void = (&DEVICE as *const Object).cast();
+        type FromDesc = extern "win64" fn(
+            *const Object,
+            *const [u8; PIPELINE_DESC_BYTES],
+            usize,
+            usize,
+            *const [u8; 16],
+            *mut *const c_void,
+        ) -> u32;
+        type FromStream = extern "win64" fn(
+            *const Object,
+            *const [u64; 2],
+            *const [u8; 16],
+            *mut *const c_void,
+        ) -> u32;
+        // SAFETY: the served slots' signatures.
+        let from_desc: FromDesc =
+            unsafe { std::mem::transmute(slot(device, CREATE_PIPELINE_STATE)) };
+        let from_stream: FromStream =
+            unsafe { std::mem::transmute(slot(device, CREATE_PIPELINE_STATE_STREAM)) };
+        let (mut a, mut b) = (std::ptr::null(), std::ptr::null());
+        let desc = [0u8; PIPELINE_DESC_BYTES];
+        assert_eq!(from_desc(&DEVICE, &desc, 0, 0, &[6; 16], &mut a), S_OK);
+        let stream = [0u8; 0x2b0];
+        let sized = [0x2b0, stream.as_ptr() as u64];
+        assert_eq!(from_stream(&DEVICE, &sized, &[6; 16], &mut b), S_OK);
+        assert!(!a.is_null() && a != b);
+        for p in [a, b] {
+            // SAFETY: objects made here.
+            assert!(std::ptr::eq(
+                unsafe { (*p.cast::<Object>()).vtable },
+                &VTABLES[PIPELINE_KIND]
+            ));
+        }
+        let null = std::ptr::null_mut();
+        assert_eq!(from_desc(&DEVICE, &desc, 0, 0, &[6; 16], null), E_POINTER);
+        assert_eq!(
+            from_stream(&DEVICE, std::ptr::null(), &[6; 16], null),
+            E_POINTER
+        );
     }
 
     #[test]
