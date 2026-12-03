@@ -52,6 +52,7 @@ mod footprint;
 mod paths;
 mod physical;
 mod registry;
+mod root_signature;
 #[cfg(windows)]
 mod runtime;
 mod shaders;
@@ -234,9 +235,9 @@ const USER: &[&str] = &[
 /// directly, see [`DIRECT`]); its C++ exception machinery stays a stub.
 /// The console graphics runtime's functions the PC's `d3d12.dll` serves
 /// with the same signature (run 35).
-// shortcut: the console's root signature description is taken as the PC's;
-// a console-only field makes the host refuse it, which the title sees as a
-// failed call. Translate the description if a run shows one (step 4).
+// shortcut: the console's root signature description is taken as the PC's,
+// but for the directly-indexed flags the host refuses, which
+// `root_signature` clears over this forward (run 52c).
 const D3D12: &[&str] = &["D3D12SerializeVersionedRootSignature"];
 const VCRUNTIME: &[&str] = &[
     "__C_specific_handler",
@@ -421,6 +422,7 @@ pub fn table<'a>(dlls: impl IntoIterator<Item = &'a ImportDll>) -> HostTable {
     com::serve(&mut table, dlls.iter().copied());
     audio::serve(&mut table, dlls.iter().copied());
     xmem::serve(&mut table, dlls.iter().copied());
+    root_signature::serve(&mut table, dlls.iter().copied());
     #[cfg(windows)]
     threads::serve(&mut table, dlls.iter().copied());
     #[cfg(windows)]
