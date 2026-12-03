@@ -8,8 +8,11 @@
 //! `CreateCommandQueue` (slot 8), `CreateCommandAllocator` (9) and
 //! `CreateFence` (36); and slot 48, which the console's device uses as
 //! another queue creation with the queue interface. Each gives a new object
-//! of its kind. Every other method of every object is counted, and named
-//! once on stderr with its first call's arguments.
+//! of its kind. Run 25's call sites showed two more: slot 26 is
+//! `GetCustomHeapProperties`, and slot 73 the console's command list
+//! creation, which takes a 16-byte description. A command list serves
+//! `Close` (slot 9). Every other method of every object is counted, and
+//! named once on stderr with its first call's arguments.
 //!
 //! The console's graphics objects keep their reference count in the object
 //! itself, which the title's inline `AddRef` and `Release` change directly,
@@ -33,13 +36,23 @@ const SLOTS: usize = 256;
 const PARAMETER_BYTES: usize = 64;
 /// Bytes of a command queue's description (`D3D12_COMMAND_QUEUE_DESC`).
 const QUEUE_DESC_BYTES: usize = 16;
+/// Bytes of the console's command list description, as the title's call
+/// site fills it.
+const LIST_DESC_BYTES: usize = 16;
 
 /// The kinds of object, by index: their names on stderr.
-const KINDS: [&str; 4] = ["device", "command queue", "command allocator", "fence"];
+const KINDS: [&str; 5] = [
+    "device",
+    "command queue",
+    "command allocator",
+    "fence",
+    "command list",
+];
 const DEVICE_KIND: usize = 0;
 const QUEUE_KIND: usize = 1;
 const ALLOCATOR_KIND: usize = 2;
 const FENCE_KIND: usize = 3;
+const LIST_KIND: usize = 4;
 
 /// `AddRef` and `Release` on every object.
 const ADD_REF: usize = 1;
@@ -48,6 +61,12 @@ const RELEASE: usize = 2;
 const CREATE_COMMAND_QUEUE: usize = 8;
 const CREATE_COMMAND_ALLOCATOR: usize = 9;
 const CREATE_FENCE: usize = 36;
+const GET_CUSTOM_HEAP_PROPERTIES: usize = 26;
+/// The console's command list creation: `(desc, allocator, state, riid,
+/// out)`, as the title's call site passes them.
+const CREATE_COMMAND_LIST_X: usize = 73;
+/// A command list's `Close`.
+const CLOSE: usize = 9;
 /// The console's second queue creation, with the queue interface.
 // shortcut: taken as a queue creation from its arguments in run 22; check
 // its description when the translator serves queues.
@@ -211,6 +230,73 @@ extern "win64" fn create_fence(
     )
 }
 
+/// `D3D12_HEAP_PROPERTIES`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct HeapProperties {
+    heap_type: u32,
+    cpu_page: u32,
+    memory_pool: u32,
+    creation_nodes: u32,
+    visible_nodes: u32,
+}
+
+/// `GetCustomHeapProperties(nodeMask, heapType)`. It returns the structure,
+/// which the console's calling convention passes as a buffer in the first
+/// register, before `this`; the answer is the buffer.
+// shortcut: answers as a cache-coherent UMA adapter does (every heap in
+// L0; default not CPU-visible, upload write-combined, readback
+// write-back), counted; take the answer from the host adapter when the
+// translator serves heaps (step 3).
+extern "win64" fn get_custom_heap_properties(
+    ret: *mut HeapProperties,
+    _this: *const Object,
+    nodes: u32,
+    heap_type: u32,
+) -> *mut HeapProperties {
+    const CUSTOM: u32 = 4;
+    const L0: u32 = 1;
+    with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+    // DEFAULT, UPLOAD, READBACK: NOT_AVAILABLE, WRITE_COMBINE, WRITE_BACK.
+    let answer = match heap_type {
+        1..=3 => HeapProperties {
+            heap_type: CUSTOM,
+            cpu_page: heap_type,
+            memory_pool: L0,
+            creation_nodes: nodes,
+            visible_nodes: nodes,
+        },
+        _ => HeapProperties::default(),
+    };
+    // SAFETY: the title's return buffer, when not null.
+    if let Some(ret) = unsafe { ret.as_mut() } {
+        *ret = answer;
+    }
+    ret
+}
+
+/// The console's `CreateCommandList(desc, allocator, state, riid, out)`.
+extern "win64" fn create_command_list(
+    _this: *const Object,
+    desc: *const [u8; LIST_DESC_BYTES],
+    allocator: *const c_void,
+    state: *const c_void,
+    iid: *const [u8; 16],
+    out: *mut *const c_void,
+) -> u32 {
+    let detail = format!(
+        "description {:02x?}, allocator {allocator:p}, state {state:p}",
+        bytes(desc)
+    );
+    made(LIST_KIND, iid, detail, out)
+}
+
+/// A command list's `Close()`: it records nothing, so there is nothing to
+/// end.
+extern "win64" fn close(_this: *const Object) -> u32 {
+    S_OK
+}
+
 macro_rules! vtable {
     ($k:expr; $($n:literal)*) => {
         Vtable([$(method::<{ $k }, $n> as *const (),)*])
@@ -232,6 +318,14 @@ const fn device_vtable() -> Vtable {
     v.0[CREATE_COMMAND_ALLOCATOR] = create_command_allocator as *const ();
     v.0[CREATE_FENCE] = create_fence as *const ();
     v.0[CREATE_COMMAND_QUEUE_X] = create_command_queue::<CREATE_COMMAND_QUEUE_X> as *const ();
+    v.0[GET_CUSTOM_HEAP_PROPERTIES] = get_custom_heap_properties as *const ();
+    v.0[CREATE_COMMAND_LIST_X] = create_command_list as *const ();
+    v
+}
+
+const fn list_vtable() -> Vtable {
+    let mut v = kind_vtable::<LIST_KIND>();
+    v.0[CLOSE] = close as *const ();
     v
 }
 
@@ -241,6 +335,7 @@ static VTABLES: [Vtable; KINDS.len()] = [
     kind_vtable::<QUEUE_KIND>(),
     kind_vtable::<ALLOCATOR_KIND>(),
     kind_vtable::<FENCE_KIND>(),
+    list_vtable(),
 ];
 
 /// `D3D12XboxCreateDevice(adapter, parameters, riid, out)`: the one device,
@@ -326,7 +421,7 @@ mod tests {
             ),
             E_POINTER
         );
-        for n in [0, 3, 26, SLOTS - 1] {
+        for n in [0, 3, 25, SLOTS - 1] {
             assert_eq!(call(device, n), E_NOTIMPL, "{n}");
         }
         // AddRef and Release keep the device.
@@ -434,5 +529,76 @@ mod tests {
             ));
         }
         assert_eq!(call(fence, 8), E_NOTIMPL);
+    }
+
+    #[test]
+    fn custom_heap_properties_are_written_to_the_buffer_before_this() {
+        let device: *const c_void = (&DEVICE as *const Object).cast();
+        // SAFETY: the served slot's signature.
+        let get: extern "win64" fn(
+            *mut HeapProperties,
+            *const c_void,
+            u32,
+            u32,
+        ) -> *mut HeapProperties =
+            unsafe { std::mem::transmute(slot(device, GET_CUSTOM_HEAP_PROPERTIES)) };
+        let mut props = HeapProperties::default();
+        for (heap_type, cpu_page) in [(1, 1), (2, 2), (3, 3)] {
+            assert_eq!(get(&mut props, device, 1, heap_type), &mut props as *mut _);
+            assert_eq!(
+                props,
+                HeapProperties {
+                    heap_type: 4,
+                    cpu_page,
+                    memory_pool: 1,
+                    creation_nodes: 1,
+                    visible_nodes: 1
+                }
+            );
+        }
+        // Not a standard heap type: all unknown.
+        get(&mut props, device, 1, 4);
+        assert_eq!(props, HeapProperties::default());
+        // No buffer: nothing written, null back.
+        assert!(get(std::ptr::null_mut(), device, 1, 1).is_null());
+    }
+
+    #[test]
+    fn a_command_list_is_made_and_closes() {
+        let device: *const c_void = (&DEVICE as *const Object).cast();
+        // SAFETY: the served slot's signature.
+        let create: extern "win64" fn(
+            *const Object,
+            *const [u8; LIST_DESC_BYTES],
+            *const c_void,
+            *const c_void,
+            *const [u8; 16],
+            *mut *const c_void,
+        ) -> u32 = unsafe { std::mem::transmute(slot(device, CREATE_COMMAND_LIST_X)) };
+        let mut list = std::ptr::null();
+        let desc = [0u8; LIST_DESC_BYTES];
+        let null = std::ptr::null();
+        assert_eq!(
+            create(&DEVICE, &desc, null, null, &[5; 16], &mut list),
+            S_OK
+        );
+        // SAFETY: an object made here.
+        assert!(std::ptr::eq(
+            unsafe { (*list.cast::<Object>()).vtable },
+            &VTABLES[LIST_KIND]
+        ));
+        assert_eq!(
+            create(
+                &DEVICE,
+                std::ptr::null(),
+                null,
+                null,
+                std::ptr::null(),
+                std::ptr::null_mut()
+            ),
+            E_POINTER
+        );
+        assert_eq!(call(list, CLOSE), S_OK);
+        assert_eq!(call(list, 131), E_NOTIMPL);
     }
 }
