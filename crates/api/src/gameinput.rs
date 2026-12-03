@@ -946,7 +946,9 @@ mod tests {
             ..Default::default()
         };
         assert!(get_gamepad_state(reading, &mut state));
-        assert_eq!(state, pad::State::default(), "no controller off Windows");
+        // A PC may have a controller in slot 0; elsewhere there is none.
+        #[cfg(not(windows))]
+        assert_eq!(state, pad::State::default());
         assert_eq!(
             get_current_reading(&OBJECT, 0x10, std::ptr::null(), &mut reading),
             READING_NOT_FOUND
