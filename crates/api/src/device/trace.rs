@@ -93,7 +93,7 @@ pub(super) fn seen(kind: usize, n: usize) -> Seen {
             print_counts(frame);
         }
     }
-    let frame = FRAMES.load(Ordering::Relaxed);
+    let frame = frame();
     // Only a frame logged in order counts its calls, so the count cannot
     // wrap in a run.
     let ordered = ORDER_FRAMES.contains(&frame) && {
@@ -108,6 +108,11 @@ pub(super) fn seen(kind: usize, n: usize) -> Seen {
         frame,
         ordered,
     }
+}
+
+/// The frame so far: the present-like calls made.
+pub(super) fn frame() -> u64 {
+    FRAMES.load(Ordering::Relaxed)
 }
 
 /// The calls so far by kind and method, with the closes that had fields

@@ -713,7 +713,7 @@ method is proven.
 
 ### 9.9 Order of changes
 
-This is a plan. Changes 1, 3 and 4 are built, and change 5 for eleven
+This is a plan. Changes 1, 3, 4 and 6 are built, and change 5 for eleven
 slots. Each later change may be altered by what the runs before it show.
 Runs happen on the owner's machine, and their logs stay out of git.
 
@@ -777,11 +777,24 @@ Runs happen on the owner's machine, and their logs stay out of git.
    (step 10). Proof: compiled and unit tested. Not run in the game. A run
    in the game shows any new slots the title calls once methods succeed,
    and the draws dropped each frame.
-6. **Bounded draw dump.** The first 16 distinct pipelines drawn are logged:
-   bound state, root arguments, the bytes behind table values, and the
-   region of each address. Proof: a run in the game. It answers the launch
-   map, the target binding and the regions for each draw. Changes 10 to 12
-   do not start until the target binding is known.
+6. **Bounded draw dump (built).** With `ANACONDA_DRAW_REPLAY` on, the
+   first draw of each of the first 16 distinct pipeline descriptions drawn
+   in a run is logged; every other draw logs nothing. The block
+   (`anaconda_memory::list::dump`) has one `[graphics]` line for each
+   group, with the frame and the list: the draw's four numbers and its
+   `draw_refusal` reason; then, from `Bound::fold` of the list's recording
+   up to the draw, the pipeline's description number, the root signatures,
+   the descriptor heaps, the decoded viewports, scissor rectangles and blend
+   factor, each vertex buffer view's address, size and stride, and the
+   render targets' count, handles and depth. Each list is cut at 16
+   elements and the rest counted. Root tables read "not recorded", because
+   slot 36 is not served, so the bytes behind table values are not logged.
+   Addresses are logged as numbers: no helper on the recording side names
+   the region an address lies in. Proof: compiled and unit tested. Not run
+   in the game. A run in the game answers the target binding for each
+   draw; the launch map and the regions need slot 36 served and a region
+   lookup first. Changes 10 to 12 do not start until the target binding is
+   known.
 7. **Shader: memory header.** The header moves from t0 to the tail of the
    launch block. A GPU test shows that a root SRV reads a buffer placed over
    title memory. Proof: WARP tested, and the hardware test run locally. If

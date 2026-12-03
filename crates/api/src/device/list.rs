@@ -13,6 +13,8 @@
 //!
 //! Slot 12's draws are recorded, but nothing replays a recording yet
 //! (§9.9 step 10), so each recorded draw counts `Hatch::DrawDropped`.
+//! The first draws of each pipeline description are dumped with the state
+//! bound before them (§9.9 step 6, [`recorded::dump`]).
 
 use super::{
     is_kind, trace, unserved, Heap, Object, Pipeline, CLEAR_RENDER_TARGET_VIEW, DRAW_INSTANCED,
@@ -23,22 +25,15 @@ use super::{
 };
 use crate::shaders::title_bytes;
 use anaconda_measure::Hatch;
+use anaconda_memory::list::dump::Dumps;
 use anaconda_memory::list::{
-    self as recorded, Command, Recording, RenderTargets, DESCRIPTOR_HEAPS_MAX,
-    VERTEX_BUFFER_VIEW_BYTES, VERTEX_INPUT_SLOTS,
+    self as recorded, Command, Recording, RenderTargets, BLEND_FACTOR_BYTES, CPU_HANDLE_BYTES,
+    DESCRIPTOR_HEAPS_MAX, RECT_BYTES, VERTEX_BUFFER_VIEW_BYTES, VERTEX_INPUT_SLOTS, VIEWPORT_BYTES,
 };
 use anaconda_native::{with_run, RunContext};
 use std::ffi::c_void;
 use std::sync::{Mutex, PoisonError};
 
-/// The bytes of one `D3D12_VIEWPORT`: six f32.
-const VIEWPORT_BYTES: usize = 24;
-/// The bytes of one `RECT`: four i32.
-const RECT_BYTES: usize = 16;
-/// The bytes of a blend factor: four f32.
-const BLEND_FACTOR_BYTES: usize = 16;
-/// The bytes of one CPU descriptor handle.
-const CPU_HANDLE_BYTES: usize = 8;
 /// The most viewports or scissor rectangles one call sets
 /// (`D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE`). With
 /// [`VIEWPORT_BYTES`] it caps one copy at 384 bytes.
@@ -161,12 +156,20 @@ handler!(
     draw
 );
 
+/// The draws dumped so far in the run, across every list.
+// shortcut: one table for the process; move it into the run's context when
+// a second run in one process needs its own.
+static DUMPS: Mutex<Dumps> = Mutex::new(Dumps::new());
+
 fn draw(on: bool, this: *const List, words: Words) -> u32 {
     // Every u32 is a valid count or start, so the check is the width: the
     // call site writes 32 bits of each, and of the stack word only its low
     // dword, so the high bits are not the title's.
     let [vertices, instances, start_vertex, start_instance] = [0, 1, 2, 3].map(|i| words[i] as u32);
-    let status = record(on, this, DRAW_INSTANCED, words, |_| {
+    let mut dump = None;
+    let status = record(on, this, DRAW_INSTANCED, words, |r| {
+        dump =
+            recorded::dump::draw_dump(&DUMPS, r, vertices, instances, start_vertex, start_instance);
         Some(Command::Draw {
             vertices,
             instances,
@@ -174,6 +177,12 @@ fn draw(on: bool, this: *const List, words: Words) -> u32 {
             start_instance,
         })
     });
+    if let Some(lines) = dump {
+        let frame = trace::frame();
+        for line in lines {
+            eprintln!("[graphics] frame {frame}: list {:#x} {line}", this as usize);
+        }
+    }
     with_run(|r| dropped(r, status));
     status
 }
