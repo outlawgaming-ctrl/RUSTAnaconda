@@ -19,9 +19,11 @@ const MEM_COMMIT: u32 = 0x1000;
 /// `MEM_RESERVE_PLACEHOLDER`: a reserve the title later splits with
 /// `VirtualFree(.., MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)` (run 28).
 const MEM_RESERVE_PLACEHOLDER: u32 = 0x4_0000;
-/// `MEM_PHYSICAL | MEM_REPLACE_PLACEHOLDER`: a placeholder becomes a range
-/// for physical pages (run 28), served by `physical`.
-const PHYSICAL_RANGE: u32 = 0x40_0000 | 0x4000;
+/// `MEM_PHYSICAL`: a range for physical pages, served by `physical`. With
+/// `MEM_REPLACE_PLACEHOLDER` (run 28) it takes the title's placeholder;
+/// without (run 35) the host reserves one.
+const MEM_PHYSICAL: u32 = 0x40_0000;
+const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
 /// `MEM_COMMIT`, `MEM_RESERVE`, `MEM_RESERVE_PLACEHOLDER` and
 /// `MEM_TOP_DOWN`: the allocation types the host takes as the console
 /// means them.
@@ -52,8 +54,14 @@ extern "win64" fn x_mem_virtual_alloc(
     _attributes: u64,
     protection: u32,
 ) -> *mut c_void {
-    if allocation & PHYSICAL_RANGE == PHYSICAL_RANGE {
-        return super::physical::reserve(address, size, protection);
+    if allocation & MEM_PHYSICAL != 0 {
+        let at = if allocation & MEM_REPLACE_PLACEHOLDER != 0 {
+            address
+        } else {
+            // PAGE_NOACCESS, as a placeholder must be.
+            os::virtual_alloc(address, size, 0x2000 | MEM_RESERVE_PLACEHOLDER, 1)
+        };
+        return super::physical::reserve(at, size, protection);
     }
     let gpu = gpu_visible(protection) && allocation & MEM_COMMIT != 0;
     let (allocation, protection) = host_flags(allocation, protection);

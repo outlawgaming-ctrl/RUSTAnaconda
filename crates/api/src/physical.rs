@@ -352,4 +352,27 @@ mod tests {
         // A page cannot be mapped twice over the same place.
         assert!(map(base, 1, pages[3..].as_ptr()).is_null());
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_a_physical_reserve_without_a_placeholder_gets_one() {
+        // MEM_LARGE_PAGES | MEM_PHYSICAL | MEM_RESERVE, no address (run 35).
+        let at = super::super::xmem::virtual_alloc_for_test(
+            std::ptr::null_mut(),
+            2 << 16,
+            0x2040_2000,
+            0x23,
+            0x2004,
+        );
+        assert!(!at.is_null());
+        let mut n = 2;
+        let mut pages = [0u64; 2];
+        assert_eq!(allocate(0x380, &mut n, pages.as_mut_ptr()), 1);
+        assert_eq!(map(at, 2, pages.as_ptr()), at);
+        // SAFETY: two mapped read-write pages.
+        unsafe {
+            *((at as u64 + (1 << 16)) as *mut u64) = 7;
+            assert_eq!(*((at as u64 + (1 << 16)) as *const u64), 7);
+        }
+    }
 }
