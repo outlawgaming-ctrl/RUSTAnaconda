@@ -11,7 +11,8 @@
 //! of its kind. Run 25's call sites showed two more: slot 26 is
 //! `GetCustomHeapProperties`, and slot 73 the console's command list
 //! creation, which takes a 16-byte description. A command list serves
-//! `Close` (slot 9). Every other method of every object is counted, and
+//! `Close` (slot 9). Run 26's showed slots 78 and 79 set the frame interval
+//! and schedule frame events; both are taken. Every other method of every object is counted, and
 //! named once on stderr with its first call's arguments.
 //!
 //! The console's graphics objects keep their reference count in the object
@@ -67,6 +68,13 @@ const GET_CUSTOM_HEAP_PROPERTIES: usize = 26;
 const CREATE_COMMAND_LIST_X: usize = 73;
 /// A command list's `Close`.
 const CLOSE: usize = 9;
+/// The console's frame pacing, read from run 26's call sites:
+/// `(output, interval in microseconds, period in intervals, flags)` (the
+/// title passes 33 333 us, a 30 Hz interval, with period 3 or 2), then
+/// `(event kind, offset in microseconds, allowed periods, flags)`. The title
+/// breaks when the second fails.
+const SET_FRAME_INTERVAL: usize = 78;
+const SCHEDULE_FRAME_EVENT: usize = 79;
 /// The console's second queue creation, with the queue interface.
 // shortcut: taken as a queue creation from its arguments in run 22; check
 // its description when the translator serves queues.
@@ -297,6 +305,41 @@ extern "win64" fn close(_this: *const Object) -> u32 {
     S_OK
 }
 
+/// The device's frame interval, taken and named.
+// shortcut: taken and not paced, counted; the host raises no frame events
+// at the interval yet. Pace frames from it when present is served (step 3).
+extern "win64" fn set_frame_interval(
+    _this: *const Object,
+    output: *const c_void,
+    micros: u32,
+    period: u32,
+    flags: u32,
+) -> u32 {
+    with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+    eprintln!(
+        "[graphics] frame interval {micros} us, period {period}, flags {flags:#x}, \
+         output {output:p}"
+    );
+    S_OK
+}
+
+/// A frame event scheduled on the device, taken and named.
+// shortcut: as `set_frame_interval`, no event is raised yet (step 3).
+extern "win64" fn schedule_frame_event(
+    _this: *const Object,
+    kind: u32,
+    offset_micros: u32,
+    allowed: *const c_void,
+    flags: u32,
+) -> u32 {
+    with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+    eprintln!(
+        "[graphics] frame event {kind} scheduled at offset {offset_micros} us, \
+         allowed periods {allowed:p}, flags {flags:#x}"
+    );
+    S_OK
+}
+
 macro_rules! vtable {
     ($k:expr; $($n:literal)*) => {
         Vtable([$(method::<{ $k }, $n> as *const (),)*])
@@ -320,6 +363,8 @@ const fn device_vtable() -> Vtable {
     v.0[CREATE_COMMAND_QUEUE_X] = create_command_queue::<CREATE_COMMAND_QUEUE_X> as *const ();
     v.0[GET_CUSTOM_HEAP_PROPERTIES] = get_custom_heap_properties as *const ();
     v.0[CREATE_COMMAND_LIST_X] = create_command_list as *const ();
+    v.0[SET_FRAME_INTERVAL] = set_frame_interval as *const ();
+    v.0[SCHEDULE_FRAME_EVENT] = schedule_frame_event as *const ();
     v
 }
 
@@ -600,5 +645,17 @@ mod tests {
         );
         assert_eq!(call(list, CLOSE), S_OK);
         assert_eq!(call(list, 131), E_NOTIMPL);
+    }
+
+    #[test]
+    fn frame_pacing_calls_are_taken() {
+        let device: *const c_void = (&DEVICE as *const Object).cast();
+        for n in [SET_FRAME_INTERVAL, SCHEDULE_FRAME_EVENT] {
+            // SAFETY: both take `this` and four values, the last on the
+            // stack.
+            let f: extern "win64" fn(*const Object, usize, u32, usize, u32) -> u32 =
+                unsafe { std::mem::transmute(slot(device, n)) };
+            assert_eq!(f(&DEVICE, 0, 33_333, 3, 0), S_OK, "{n}");
+        }
     }
 }
