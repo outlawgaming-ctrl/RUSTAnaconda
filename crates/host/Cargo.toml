@@ -16,10 +16,11 @@ anaconda-native = { path = "../native" }
 anaconda-scan = { path = "../scan" }
 anaconda-stub = { path = "../stub" }
 anaconda-switch = { path = "../switch" }
+# The title's GPU-visible memory, opened in place (§2.1); its options build
+# everywhere.
+anaconda-d3d12 = { path = "../d3d12" }
 
 [target.'cfg(windows)'.dependencies]
-# The title's GPU-visible memory, opened in place (§2.1).
-anaconda-d3d12 = { path = "../d3d12" }
 anaconda-memory = { path = "../memory" }
 
 [dev-dependencies]
