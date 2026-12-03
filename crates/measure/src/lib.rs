@@ -151,16 +151,22 @@ pub enum Hatch {
     /// Removed in step 8, when the title's files are served.
     FileNotServed,
     /// The title looked up a game runtime function the host's stand-in
-    /// does not serve, and got none. Counted once per lookup. Removed when
-    /// the runtime functions the title calls are served (step 11).
+    /// does not serve, or asked the runtime for an interface it does not
+    /// serve, and got none. Counted once per lookup or query. Removed when
+    /// the runtime functions and interfaces the title uses are served
+    /// (step 11).
     GameRuntimeNotServed,
+    /// The title started its network and was told it is not ready: the
+    /// host serves no network, so the title runs offline. Counted once per
+    /// start-up. Removed if a network is ever served.
+    NetworkNotServed,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 24] = [
+    pub const ALL: [Hatch; 25] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -185,6 +191,7 @@ impl Hatch {
         Hatch::StorageNotServed,
         Hatch::FileNotServed,
         Hatch::GameRuntimeNotServed,
+        Hatch::NetworkNotServed,
     ];
 
     /// The hatch's position in [`Self::ALL`].

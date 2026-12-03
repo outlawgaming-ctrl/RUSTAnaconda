@@ -39,6 +39,7 @@ mod files;
 mod gameinput;
 #[cfg(windows)]
 mod modules;
+mod network;
 // Used by the Windows-only file functions; tested on every platform.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod paths;
@@ -55,7 +56,9 @@ mod xmem;
 /// `kernel32.dll`, `kernelbase.dll` or any `api-ms-win-core-*` API set.
 /// The processor topology is the host's: the title's threads run on this
 /// PC's processors, so its worker counts and affinity masks fit them. The
-/// thread functions work on the handles the served `CreateThread` gives.
+/// thread functions work on the handles the served `CreateThread` gives,
+/// and the file functions, which only read, on the handles the served
+/// `CreateFileW` and storage file open give (step 8).
 const KERNEL: &[&str] = &[
     "AcquireSRWLockExclusive",
     "AcquireSRWLockShared",
@@ -75,6 +78,10 @@ const KERNEL: &[&str] = &[
     "GetCurrentThread",
     "GetCurrentThreadId",
     "GetExitCodeThread",
+    "GetFileInformationByHandle",
+    "GetFileSizeEx",
+    "GetFileTime",
+    "GetFileType",
     "GetLastError",
     "GetLocalTime",
     "GetLogicalProcessorInformation",
@@ -107,6 +114,7 @@ const KERNEL: &[&str] = &[
     "QueryDepthSList",
     "QueryPerformanceCounter",
     "QueryPerformanceFrequency",
+    "ReadFile",
     "ReleaseMutex",
     "ReleaseSRWLockExclusive",
     "ReleaseSRWLockShared",
@@ -114,6 +122,7 @@ const KERNEL: &[&str] = &[
     "ResetEvent",
     "ResumeThread",
     "SetEvent",
+    "SetFilePointerEx",
     "SetLastError",
     "SetProcessPriorityBoost",
     "SetThreadAffinityMask",
@@ -359,6 +368,7 @@ pub fn table<'a>(dlls: impl IntoIterator<Item = &'a ImportDll>) -> HostTable {
     gameinput::serve(&mut table, dlls.iter().copied());
     storage::serve(&mut table, dlls.iter().copied());
     registry::serve(&mut table, dlls.iter().copied());
+    network::serve(&mut table, dlls.iter().copied());
     xmem::serve(&mut table, dlls.iter().copied());
     #[cfg(windows)]
     threads::serve(&mut table, dlls.iter().copied());
