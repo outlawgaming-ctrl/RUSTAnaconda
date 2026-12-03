@@ -23,7 +23,8 @@
 //! pixel shader's read of a flat attribute ([`input`]) and exports
 //! ([`export`]).
 //! Floating-point arithmetic, 16- and 64-bit vector
-//! operations, memory other than a scalar buffer load ([`memory`]) and SDWA
+//! operations, memory other than a scalar buffer load and the vertex fetch
+//! `buffer_load_dwordx3`/`x4` ([`memory`]) and SDWA
 //! are refused for now.
 //!
 //! Each instruction reads all its sources before it writes anything, as one
@@ -264,11 +265,13 @@ impl Wave64 {
     ///
     /// The first five need an active lane and [`export::REPEATED`] an
     /// earlier export, so running `inst` on a new wave finds exactly the
-    /// others; a scalar load is asked for its own.
+    /// others; a scalar or lane load is asked for its own.
     pub fn refusal(inst: &Instruction) -> Option<Refusal> {
         match inst.encoding {
             // A scalar load reads its descriptor whatever EXEC holds.
             Encoding::Smem => memory::ScalarLoad::of(inst, base_name(inst.info.name)).err(),
+            // So does a lane load with a lane active.
+            Encoding::Mubuf => memory::LaneLoad::of(inst, base_name(inst.info.name)).err(),
             _ => Wave64::new().execute(inst).err(),
         }
     }
@@ -288,6 +291,7 @@ impl Wave64 {
             Encoding::Vintrp => self.interpolate(inst, name).map(|()| Flow::Next),
             Encoding::Exp => self.export(inst).map(|()| Flow::Next),
             Encoding::Smem => self.scalar_memory(inst, name).map(|()| Flow::Next),
+            Encoding::Mubuf => self.lane_memory(inst, name).map(|()| Flow::Next),
             _ => Err(Refusal::Opcode),
         }
     }
