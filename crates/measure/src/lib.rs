@@ -168,6 +168,11 @@ pub enum Hatch {
     /// host serves no network, so the title runs offline. Counted once per
     /// start-up. Removed if a network is ever served.
     NetworkNotServed,
+    /// A call on the title's graphics device, which the host gives so
+    /// start-up gets past device creation but does not serve yet, or the
+    /// device's creation itself. Counted once per call. Removed in step 3,
+    /// when the translator serves the device.
+    GraphicsNotServed,
 }
 
 impl Hatch {
@@ -201,6 +206,7 @@ impl Hatch {
         Hatch::FileNotServed,
         Hatch::GameRuntimeNotServed,
         Hatch::NetworkNotServed,
+        Hatch::GraphicsNotServed,
     ];
 
     /// The hatch's position in [`Self::ALL`].

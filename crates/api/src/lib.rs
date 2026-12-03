@@ -37,6 +37,7 @@
 use anaconda_loader::imports::ImportDll;
 use anaconda_native::HostTable;
 
+mod device;
 #[cfg(windows)]
 mod files;
 mod gameinput;
@@ -112,6 +113,7 @@ const KERNEL: &[&str] = &[
     "IsDebuggerPresent",
     "IsProcessorFeaturePresent",
     "LeaveCriticalSection",
+    "LocaleNameToLCID",
     "OpenThread",
     "OutputDebugStringA",
     "OutputDebugStringW",
@@ -392,6 +394,7 @@ pub fn table<'a>(dlls: impl IntoIterator<Item = &'a ImportDll>) -> HostTable {
     startup::serve(&mut table, dlls.iter().copied());
     gameinput::serve(&mut table, dlls.iter().copied());
     storage::serve(&mut table, dlls.iter().copied());
+    device::serve(&mut table, dlls.iter().copied());
     registry::serve(&mut table, dlls.iter().copied());
     network::serve(&mut table, dlls.iter().copied());
     xmem::serve(&mut table, dlls.iter().copied());
