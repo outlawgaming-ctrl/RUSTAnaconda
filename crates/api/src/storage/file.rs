@@ -153,6 +153,35 @@ macro_rules! vtable {
 
 static VTABLE: Vtable = vtable!(5 6 7 8 9 10 11 12 13 14 15);
 
+/// `buffer.len()` bytes of storage file `file` at `offset`, when `file` is
+/// a file object made here and still open (run 39's requests name one).
+pub(super) fn read_at(file: u64, offset: u64, buffer: &mut [u8]) -> Result<(), u32> {
+    use std::os::windows::fs::FileExt;
+    use std::os::windows::io::FromRawHandle;
+    let file = file as *const File;
+    // SAFETY: a request's source, read as an object only when its vtable
+    // is ours.
+    if file.is_null() || !std::ptr::eq(unsafe { (*file).vtable }, &VTABLE) {
+        return Err(from_win32(ERROR_INVALID_HANDLE));
+    }
+    // SAFETY: as above, a live file object.
+    let h = unsafe { (*file).handle.load(Ordering::Acquire) };
+    if h.is_null() {
+        return Err(from_win32(ERROR_INVALID_HANDLE));
+    }
+    // SAFETY: the object's open handle, borrowed and never closed here.
+    let host = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(h) });
+    let mut done = 0;
+    while done < buffer.len() {
+        match host.seek_read(&mut buffer[done..], offset + done as u64) {
+            Ok(0) => return Err(from_win32(38)), // ERROR_HANDLE_EOF
+            Ok(n) => done += n,
+            Err(e) => return Err(from_win32(e.raw_os_error().unwrap_or(0) as u32)),
+        }
+    }
+    Ok(())
+}
+
 /// Opens `path` for `run` as interface `iid`: a new file object with one
 /// reference, or the failure as an `HRESULT`.
 // shortcut: any interface id is taken as the file interface, as the
@@ -224,6 +253,11 @@ mod tests {
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
         assert_eq!(get_file_information(file, &mut info), S_OK);
         assert_eq!((info.nFileSizeHigh, info.nFileSizeLow), (0, 5));
+        let mut two = [0u8; 2];
+        assert_eq!(read_at(file as u64, 2, &mut two), Ok(()));
+        assert_eq!(&two, b"cd");
+        assert_eq!(read_at(file as u64, 4, &mut two), Err(from_win32(38)));
+        assert!(read_at(0, 0, &mut two).is_err());
 
         // Asked again as its own interface, it is another reference.
         let mut again = std::ptr::null();
