@@ -38,6 +38,7 @@ use anaconda_loader::imports::ImportDll;
 use anaconda_native::HostTable;
 
 mod audio;
+mod bvh;
 mod com;
 mod device;
 #[cfg(windows)]
@@ -424,6 +425,7 @@ pub fn table<'a>(dlls: impl IntoIterator<Item = &'a ImportDll>) -> HostTable {
     audio::serve(&mut table, dlls.iter().copied());
     xmem::serve(&mut table, dlls.iter().copied());
     root_signature::serve(&mut table, dlls.iter().copied());
+    bvh::serve(&mut table, dlls.iter().copied());
     #[cfg(windows)]
     threads::serve(&mut table, dlls.iter().copied());
     #[cfg(windows)]
