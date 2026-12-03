@@ -1,6 +1,8 @@
 use super::*;
 use crate::{
-    OP_INDIRECT_BUFFER, OP_NOP, OP_RELEASE_MEM, OP_SET_SH_REG, OP_WAIT_REG_MEM, SH_REG_BASE,
+    OP_DRAW_INDEX_2, OP_DRAW_INDEX_AUTO, OP_DRAW_INDEX_OFFSET_2, OP_INDEX_BASE, OP_INDEX_TYPE,
+    OP_INDIRECT_BUFFER, OP_NOP, OP_NUM_INSTANCES, OP_RELEASE_MEM, OP_SET_SH_REG,
+    OP_SET_UCONFIG_REG, OP_WAIT_REG_MEM, PRIMITIVE_TYPE, SH_REG_BASE, UCONFIG_REG_BASE,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -148,7 +150,136 @@ fn indirect_buffers_run_in_place_to_their_depth() {
 #[test]
 fn a_packet_not_translated_stops_the_buffer() {
     let fake = Fake::default();
-    let words = [header(0x2d, 2), 4, 2, header(OP_NOP, 1), 0];
+    let words = [header(0x15, 2), 4, 2, header(OP_NOP, 1), 0];
     let e = Executor::default().run(&words, &fake).unwrap_err();
-    assert_eq!(e, "dword 0: packet 0x2d is not translated yet");
+    assert_eq!(e, "dword 0: packet 0x15 is not translated yet");
+    // A queue that draws nothing refuses a draw.
+    let words = [
+        header(OP_NUM_INSTANCES, 1),
+        1,
+        header(OP_DRAW_INDEX_AUTO, 2),
+        3,
+        2,
+    ];
+    let e = Executor::default().run(&words, &fake).unwrap_err();
+    assert_eq!(e, "dword 2: draws are not translated yet");
+}
+
+/// A draw as recorded: count, instances, indices, primitive type.
+type Drawn = (u32, u32, Option<IndexBuffer>, Option<u32>);
+
+/// A queue that draws, recording each draw.
+#[derive(Default)]
+struct Drawing {
+    fake: Fake,
+    draws: RefCell<Vec<Drawn>>,
+}
+
+impl Target for Drawing {
+    fn signal(&self, fence: FenceId, value: u64) -> Result<(), String> {
+        self.fake.signal(fence, value)
+    }
+    fn gpu_wait(&self, fence: FenceId, value: u64) -> Result<(), String> {
+        self.fake.gpu_wait(fence, value)
+    }
+    fn cpu_wait(&self, writer: Option<FenceId>, met: &dyn Fn() -> bool) -> Result<(), String> {
+        self.fake.cpu_wait(writer, met)
+    }
+    fn read(&self, address: u64) -> u32 {
+        self.fake.read(address)
+    }
+    fn commands(&self, address: u64, dwords: u32) -> Result<Vec<u32>, String> {
+        self.fake.commands(address, dwords)
+    }
+    fn draw(&self, draw: &DrawCall<'_>) -> Result<(), String> {
+        let primitive = draw.registers.get(&PRIMITIVE_TYPE).copied();
+        let row = (draw.count, draw.instances, draw.indices, primitive);
+        self.draws.borrow_mut().push(row);
+        Ok(())
+    }
+}
+
+#[test]
+fn draws_run_with_the_index_and_instance_state_set_before_them() {
+    let drawing = Drawing::default();
+    let triangles = 4;
+    let primitive = (PRIMITIVE_TYPE - UCONFIG_REG_BASE) / 4;
+    let words = [
+        header(OP_SET_UCONFIG_REG, 2),
+        primitive,
+        triangles,
+        header(OP_NUM_INSTANCES, 1),
+        2,
+        header(OP_DRAW_INDEX_AUTO, 2),
+        3,
+        2,
+        header(OP_INDEX_TYPE, 1),
+        1,
+        header(OP_DRAW_INDEX_2, 5),
+        30,
+        0x4000,
+        0,
+        6,
+        0,
+        header(OP_INDEX_BASE, 2),
+        0x8000,
+        0,
+        header(OP_DRAW_INDEX_OFFSET_2, 4),
+        30,
+        10,
+        6,
+        0,
+    ];
+    let mut executor = Executor::default();
+    executor.run(&words, &drawing).unwrap();
+    let u32s = |address, len| IndexBuffer {
+        address,
+        kind: IndexType::U32,
+        len,
+    };
+    assert_eq!(
+        *drawing.draws.borrow(),
+        [
+            (3, 2, None, Some(triangles)),
+            (6, 2, Some(u32s(0x4000, 30)), Some(triangles)),
+            // Ten 4-byte indices in, with twenty of the thirty left.
+            (6, 2, Some(u32s(0x8028, 20)), Some(triangles)),
+        ]
+    );
+}
+
+#[test]
+fn a_draw_before_its_state_is_set_is_refused() {
+    let drawing = Drawing::default();
+    let refused = |words: &[u32]| Executor::default().run(words, &drawing).unwrap_err();
+    let auto = [header(OP_DRAW_INDEX_AUTO, 2), 3, 2];
+    assert_eq!(refused(&auto), "dword 0: a draw with no instance count set");
+    let indexed = [
+        header(OP_NUM_INSTANCES, 1),
+        1,
+        header(OP_DRAW_INDEX_2, 5),
+        3,
+        0,
+        0,
+        3,
+        0,
+    ];
+    assert_eq!(
+        refused(&indexed),
+        "dword 2: an indexed draw with no index type set"
+    );
+    let offset = [
+        header(OP_INDEX_TYPE, 1),
+        0,
+        header(OP_DRAW_INDEX_OFFSET_2, 4),
+        3,
+        0,
+        3,
+        0,
+    ];
+    assert_eq!(
+        refused(&offset),
+        "dword 2: an offset draw with no index base set"
+    );
+    assert!(drawing.draws.borrow().is_empty());
 }

@@ -36,7 +36,7 @@ fn a_stream_is_walked_by_each_packet_s_length() {
         header(OP_NOP, 2),
         0xdead,
         0xbeef,
-        header(0x2d, 2), // a draw, not decoded yet
+        header(0x15, 2), // a dispatch, not decoded yet
         4,
         2,
     ];
@@ -56,7 +56,7 @@ fn a_stream_is_walked_by_each_packet_s_length() {
             (
                 8,
                 Packet::Other {
-                    opcode: 0x2d,
+                    opcode: 0x15,
                     body: &[4, 2]
                 }
             ),
@@ -206,4 +206,124 @@ fn malformed_packets_stop_the_walk() {
             dwords: 2
         })
     );
+}
+
+#[test]
+fn draws_and_their_index_state_are_decoded() {
+    let words = [
+        header(OP_INDEX_TYPE, 1),
+        1,
+        header(OP_NUM_INSTANCES, 1),
+        3,
+        header(OP_INDEX_BASE, 2),
+        0x1000_0002, // the low two bits are not address bits
+        0x1_0002,    // nor are the high sixteen
+        header(OP_INDEX_BUFFER_SIZE, 1),
+        600,
+        header(OP_DRAW_INDEX_2, 5),
+        300,
+        0x2000,
+        0x5,
+        36,
+        SOURCE_DMA,
+        header(OP_DRAW_INDEX_AUTO, 2),
+        4,
+        SOURCE_AUTO_INDEX,
+        header(OP_DRAW_INDEX_OFFSET_2, 4),
+        600,
+        12,
+        6,
+        SOURCE_DMA,
+    ];
+    let packets: Vec<Packet> = all(&words).unwrap().into_iter().map(|(_, p)| p).collect();
+    assert_eq!(
+        packets,
+        [
+            Packet::IndexType(IndexType::U32),
+            Packet::Instances(3),
+            Packet::IndexBase(0x2_1000_0000),
+            Packet::IndexBufferSize(600),
+            Packet::Draw(Draw {
+                count: 36,
+                indices: Indices::Buffer {
+                    address: 0x5_0000_2000,
+                    max: 300
+                },
+            }),
+            Packet::Draw(Draw {
+                count: 4,
+                indices: Indices::Auto
+            }),
+            Packet::Draw(Draw {
+                count: 6,
+                indices: Indices::Offset {
+                    offset: 12,
+                    max: 600
+                },
+            }),
+        ]
+    );
+    assert_eq!(IndexType::U8.bytes(), 1);
+}
+
+#[test]
+fn a_draw_whose_initiator_is_not_its_packet_s_is_refused() {
+    let refused = |words: &[u32]| all(words).unwrap_err();
+    // An auto draw that says its indices come from memory.
+    let e = refused(&[header(OP_DRAW_INDEX_AUTO, 2), 4, SOURCE_DMA]);
+    assert_eq!(
+        e,
+        Pm4Error::Reserved {
+            at: 0,
+            opcode: OP_DRAW_INDEX_AUTO,
+            field: "source select",
+            value: SOURCE_DMA
+        }
+    );
+    // Immediate indices.
+    let e = refused(&[header(OP_DRAW_INDEX_2, 5), 3, 0, 0, 3, 1]);
+    assert!(matches!(
+        e,
+        Pm4Error::Reserved {
+            field: "source select",
+            value: 1,
+            ..
+        }
+    ));
+    // A count from stream output.
+    let opaque = SOURCE_AUTO_INDEX | USE_OPAQUE;
+    let e = refused(&[header(OP_DRAW_INDEX_AUTO, 2), 0, opaque]);
+    assert!(matches!(
+        e,
+        Pm4Error::Reserved {
+            field: "use opaque",
+            ..
+        }
+    ));
+    // The reserved index type, and bodies too short.
+    let e = refused(&[header(OP_INDEX_TYPE, 1), 3]);
+    assert!(matches!(
+        e,
+        Pm4Error::Reserved {
+            field: "index type",
+            value: 3,
+            ..
+        }
+    ));
+    for (opcode, dwords) in [
+        (OP_DRAW_INDEX_2, 4),
+        (OP_DRAW_INDEX_OFFSET_2, 3),
+        (OP_INDEX_BASE, 1),
+    ] {
+        let mut words = vec![header(opcode, dwords)];
+        words.extend(vec![0; dwords]);
+        assert_eq!(
+            refused(&words),
+            Pm4Error::Short {
+                at: 0,
+                opcode,
+                dwords
+            }
+        );
+    }
 }
