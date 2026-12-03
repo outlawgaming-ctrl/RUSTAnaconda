@@ -27,12 +27,14 @@ struct Section {
     handle: usize,
 }
 
-/// A physical-page range, and the parts of its placeholder not mapped yet.
+/// A physical-page range, the parts of its placeholder not mapped yet,
+/// and the one-page views a scatter mapped, which a scatter may unmap.
 struct Range {
     start: u64,
     end: u64,
     protection: u32,
     holes: Vec<(u64, u64)>,
+    single: Vec<u64>,
 }
 
 struct Physical {
@@ -46,7 +48,8 @@ struct Physical {
 // pages yet); move it into the run's context when a second run in one
 // process needs its own.
 static PHYSICAL: Mutex<Physical> = Mutex::new(Physical {
-    next: 0,
+    // Page 0 is never given: a scatter's page 0 unmaps its slot (run 45).
+    next: 1,
     sections: Vec::new(),
     ranges: Vec::new(),
 });
@@ -99,6 +102,7 @@ pub(crate) fn reserve(address: *mut c_void, size: usize, protection: u32) -> *mu
         end,
         protection,
         holes: vec![(start, end)],
+        single: Vec::new(),
     });
     address
 }
@@ -186,10 +190,11 @@ extern "win64" fn map(address: *mut c_void, count: u64, pages: *const u64) -> *m
 }
 
 /// `XMemMapPhysicalPagesScatter(addresses, count, pages)`: maps page
-/// `pages[i]` at `addresses[i]`, one page each (run 38); `TRUE` when every
-/// page is mapped.
-// shortcut: a page mapped before a failing one stays mapped; undo them if a
-// title retries a failed scatter.
+/// `pages[i]` at `addresses[i]`, one page each (run 38), or unmaps the
+/// slot where the page is 0 (run 45); every slot is tried, and `TRUE` when
+/// every one is done.
+// shortcut: a slot that fails stays as it was and the others are still
+// done; undo them if a title retries a failed scatter.
 extern "win64" fn map_scatter(addresses: *const u64, count: u64, pages: *const u64) -> i32 {
     if addresses.is_null() || pages.is_null() {
         return 0;
@@ -201,11 +206,47 @@ extern "win64" fn map_scatter(addresses: *const u64, count: u64, pages: *const u
             std::slice::from_raw_parts(pages, count as usize),
         )
     };
-    let all = addresses
-        .iter()
-        .zip(pages)
-        .all(|(&at, page)| !map(at as *mut c_void, 1, page).is_null());
-    i32::from(all && count > 0)
+    let mut all = count > 0;
+    for (&at, page) in addresses.iter().zip(pages) {
+        let done = if *page == 0 {
+            unmap(at)
+        } else {
+            let mapped = !map(at as *mut c_void, 1, page).is_null();
+            if mapped {
+                let mut p = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(r) = p.ranges.iter_mut().find(|r| r.start <= at && at < r.end) {
+                    r.single.push(at);
+                }
+            }
+            mapped
+        };
+        all &= done;
+    }
+    i32::from(all)
+}
+
+/// Unmaps the one-page view a scatter mapped at `at`, its placeholder kept
+/// for the next map; a slot already unmapped is done.
+// shortcut: the freed page's placeholder is not joined to its neighbours,
+// so only one-page maps fit it again, as scatters make; join holes when a
+// run is mapped over unmapped slots.
+fn unmap(at: u64) -> bool {
+    let mut p = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(range) = p.ranges.iter_mut().find(|r| r.start <= at && at < r.end) else {
+        return false;
+    };
+    if range.holes.iter().any(|&(s, e)| s <= at && at < e) {
+        return true;
+    }
+    let Some(i) = range.single.iter().position(|&s| s == at) else {
+        return false;
+    };
+    if !os::unmap(at) {
+        return false;
+    }
+    range.single.swap_remove(i);
+    range.holes.push((at, at + PAGE));
+    true
 }
 
 pub(crate) const OWN: &[(&str, *const c_void)] = &[
@@ -225,8 +266,9 @@ mod os {
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Memory::{
-        CreateFileMappingW, MapViewOfFile3, VirtualFree, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
-        MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, SEC_COMMIT,
+        CreateFileMappingW, MapViewOfFile3, UnmapViewOfFile2, VirtualFree,
+        MEMORY_MAPPED_VIEW_ADDRESS, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+        PAGE_READWRITE, SEC_COMMIT,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -279,6 +321,20 @@ mod os {
         };
         !view.Value.is_null()
     }
+
+    /// Unmaps the view at `at`, leaving its placeholder.
+    pub(super) fn unmap(at: u64) -> bool {
+        // SAFETY: a view mapped here at `at`.
+        unsafe {
+            UnmapViewOfFile2(
+                GetCurrentProcess(),
+                MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: at as *mut c_void,
+                },
+                MEM_PRESERVE_PLACEHOLDER,
+            ) != 0
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -291,6 +347,9 @@ mod os {
         false
     }
     pub(super) fn view(_: usize, _: u64, _: u64, _: u64, _: u32) -> bool {
+        false
+    }
+    pub(super) fn unmap(_: u64) -> bool {
         false
     }
 }
@@ -464,6 +523,15 @@ mod tests {
         }
         // Outside any range: refused.
         assert_eq!(map_scatter([0x10u64].as_ptr(), 1, page.as_ptr()), 0);
+        // Page 0 unmaps a slot (run 45), and the slot maps again; a refused
+        // slot does not stop the others.
+        let unmap_both = [base + (2 << 16), base];
+        assert_eq!(map_scatter(unmap_both.as_ptr(), 2, [0, 0].as_ptr()), 1);
+        assert_eq!(map_scatter(unmap_both.as_ptr(), 2, [0, 0].as_ptr()), 1);
+        let mixed = [0x10, base + (1 << 16)];
+        assert_eq!(map_scatter(mixed.as_ptr(), 2, [page[0]; 2].as_ptr()), 0);
+        // SAFETY: the page mapped again in the middle slot.
+        unsafe { assert_eq!(*((base + (1 << 16)) as *const u64), 9) };
     }
 
     #[cfg(windows)]
