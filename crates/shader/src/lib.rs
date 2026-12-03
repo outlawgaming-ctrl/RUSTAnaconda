@@ -244,17 +244,18 @@ run();
 /// programs with several conditional branches, and on an assignment from
 /// inside a block of a case to a variable the loop carries.
 ///
-/// The loop has no `[loop]` mark: its count is not known, so FXC keeps it
-/// a loop anyway, and with the mark FXC refuses some programs lowered for
-/// one lane ("can't unroll loops marked with loop attribute", seen on CI
-/// for `v_cmpx` then `exp`).
+/// The loop is marked `[fastopt]`, which keeps FXC from unrolling it. With
+/// no mark, FXC unrolled the step limit's turns of one short program lowered
+/// for one lane (`v_cmpx` then `exp`) and took 136 s over it on CI. With
+/// `[loop]`, it refuses that program ("can't unroll loops marked with
+/// loop attribute").
 const RUN_START: &str = "
 void run()
 {
 uint pc = 0u;
 uint steps = 0u;
 uint stop = RUNNING;
-while (stop == RUNNING)
+[fastopt] while (stop == RUNNING)
 {
 if (steps == STEP_LIMIT)
 {
