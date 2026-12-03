@@ -121,7 +121,9 @@ fn caller_of(rip: u64) -> Option<u64> {
     ips.get(at + 1).copied()
 }
 
-/// The start of the function holding `pc`, from the unwind tables.
+/// The start of the function holding `pc`, from the unwind tables. The
+/// lookup is for `pc - 1`, as `pc` is taken to be a return address: a
+/// return address can sit just past its function's last instruction.
 fn function_of(pc: u64) -> u64 {
     // SAFETY: a lookup in the unwind tables; it reads no memory at `pc`.
     unsafe { _Unwind_FindEnclosingFunction(pc as *mut c_void) as u64 }
@@ -134,7 +136,10 @@ extern "C" fn on_step(_signal: c_int, _info: *mut libc::siginfo_t, context: *mut
     let rip = gregs[libc::REG_RIP as usize] as u64;
     let mut steps = STEPS.with(Cell::get);
     steps.taken += 1;
-    let function = function_of(rip);
+    // The interrupted instruction is at `rip` itself, not before it: at a
+    // function's first byte, `function_of(rip)` would name the function
+    // laid out just before it.
+    let function = function_of(rip + 1);
     let enter = anaconda_title_enter as *const () as u64;
     if function == anaconda_stub_entry as *const () as u64
         || function == anaconda_title_abandon as *const () as u64
@@ -209,7 +214,7 @@ fn every_instruction_of_the_stop_path_unwinds_to_the_right_caller() {
     if let Some((rip, caller)) = steps.wrong {
         panic!(
             "a walk at {rip:#x} ({:#x} into its function) found the caller {caller:#x}: {steps:?}",
-            rip - function_of(rip)
+            rip - function_of(rip + 1)
         );
     }
 }

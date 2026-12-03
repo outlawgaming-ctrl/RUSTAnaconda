@@ -1,0 +1,716 @@
+//! A command list's recording, as pure logic (docs/shader-draw-form.md
+//! §9.5, §9.9 step 4).
+//!
+//! The title records its lists by calling list methods. Each settled method
+//! becomes one [`Command`]; payloads the title passes by pointer are copied
+//! into the recording's byte arena at call time, as a [`Span`]. [`Bound`]
+//! folds commands into the state a draw would see, and [`draw_refusal`] says
+//! why a draw cannot be made from it.
+//!
+//! A variant is added only for a slot whose signature a run settled on the
+//! trace side (§9.3). Slot numbers below are the console list's; run 62 settled
+//! each one on the trace side. No call site has been read yet, so none is
+//! served (§9.2).
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// The most payload bytes one recording keeps. A copy past it is refused,
+/// never cut short, so a replay never reads half a payload.
+pub const ARENA_BYTES_MAX: usize = 1 << 20;
+
+/// The most descriptor heaps bound at once: D3D12 binds at most one
+/// shader-visible CBV/SRV/UAV heap and one sampler heap.
+pub const DESCRIPTOR_HEAPS_MAX: usize = 2;
+
+/// The bytes of one `D3D12_VERTEX_BUFFER_VIEW`: a u64 address, a u32 size
+/// and a u32 stride.
+pub const VERTEX_BUFFER_VIEW_BYTES: usize = 16;
+
+/// The input assembler's vertex buffer slots
+/// (`D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT`).
+pub const VERTEX_INPUT_SLOTS: u32 = 32;
+
+/// A byte range in a [`Recording`]'s arena.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Span {
+    /// The first byte's offset in the arena.
+    pub start: usize,
+    /// The number of bytes.
+    pub len: usize,
+}
+
+impl Span {
+    /// The `index`th element of `size` bytes in this span, or `None` when
+    /// it does not lie wholly inside the span. Arena bounds are checked when
+    /// the bytes are read ([`Recording::bytes`]).
+    pub fn element(self, index: usize, size: usize) -> Option<Span> {
+        let offset = index.checked_mul(size)?;
+        if offset.checked_add(size)? > self.len {
+            return None;
+        }
+        Some(Span {
+            start: self.start.checked_add(offset)?,
+            len: size,
+        })
+    }
+}
+
+/// A bound pipeline object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pipeline {
+    /// The number of its description in `anaconda-api`'s shader module.
+    pub description: usize,
+    /// Whether the host pipeline carries all of the title's pipeline state
+    /// (§9.6). The api side knows this from the description at bind time.
+    pub state_carried: bool,
+}
+
+/// Bound render targets and depth target, as `OMSetRenderTargets` takes
+/// them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RenderTargets {
+    /// How many render targets.
+    pub count: u32,
+    /// The CPU descriptor handles, u64 each: `count` of them, or one when
+    /// `single_range` is set. `None` when the title passed none.
+    pub handles: Option<Span>,
+    /// The handles are `count` descriptors in a row from the first one.
+    pub single_range: bool,
+    /// The depth target's CPU descriptor handle, `None` for none.
+    pub depth: Option<u64>,
+}
+
+/// One recorded list method. Handles and object identities are plain
+/// numbers the api side gives; payloads passed by pointer are [`Span`]s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Slot 21, `RSSetViewports(u32 count, *const D3D12_VIEWPORT)`: the
+    /// viewports, 24 bytes each.
+    Viewports(Span),
+    /// Slot 22, `RSSetScissorRects(u32 count, *const RECT)`: the
+    /// rectangles, 16 bytes each.
+    Scissors(Span),
+    /// Slot 23, `OMSetBlendFactor(*const [f32; 4])`: the 16 bytes.
+    BlendFactor(Span),
+    /// Slot 25, `SetPipelineState(pipeline object)`.
+    Pipeline(Pipeline),
+    /// Slot 32 (PC slot 28), `SetDescriptorHeaps(u32 count, *const *heap)`:
+    /// the heaps by id, in order, `None` past the count.
+    DescriptorHeaps([Option<u64>; DESCRIPTOR_HEAPS_MAX]),
+    /// Slot 33 (PC slot 29), `SetComputeRootSignature`, by id.
+    ComputeRootSignature(u64),
+    /// Slot 34 (PC slot 30), `SetGraphicsRootSignature`, by id.
+    GraphicsRootSignature(u64),
+    /// Slot 36 (PC slot 32), `SetGraphicsRootDescriptorTable(u32 index,
+    /// u64 GPU descriptor handle)`.
+    GraphicsRootTable { index: u32, handle: u64 },
+    /// Slot 48 (PC slot 44), `IASetVertexBuffers(u32 start, u32 count,
+    /// *const D3D12_VERTEX_BUFFER_VIEW)`: `count` views of
+    /// [`VERTEX_BUFFER_VIEW_BYTES`], or `None` to unbind `count` slots.
+    VertexBuffers {
+        start: u32,
+        count: u32,
+        views: Option<Span>,
+    },
+    /// Slot 50 (PC slot 46), `OMSetRenderTargets`.
+    RenderTargets(RenderTargets),
+    /// Slot 52 (PC slot 48), `ClearRenderTargetView(CPU handle, *const
+    /// [f32; 4], u32 rects, *const RECT)`: the 16 colour bytes and the
+    /// rectangles, 16 bytes each, an empty span for the whole target. A
+    /// clear is work, not bound state.
+    ClearRenderTarget {
+        handle: u64,
+        color: Span,
+        rects: Span,
+    },
+}
+
+/// Why a payload was not copied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArenaFull {
+    /// The payload's bytes.
+    pub needed: usize,
+    /// The bytes the arena held already.
+    pub used: usize,
+}
+
+impl fmt::Display for ArenaFull {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "a {}-byte payload does not fit: the list holds {} of {ARENA_BYTES_MAX} payload bytes",
+            self.needed, self.used
+        )
+    }
+}
+
+impl std::error::Error for ArenaFull {}
+
+/// A list's commands, in call order, and the payload bytes they name.
+#[derive(Debug, Default)]
+pub struct Recording {
+    commands: Vec<Command>,
+    arena: Vec<u8>,
+}
+
+impl Recording {
+    /// An empty recording.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends `command`.
+    pub fn push(&mut self, command: Command) {
+        self.commands.push(command);
+    }
+
+    /// Copies `bytes` into the arena, or refuses the whole copy when it
+    /// would pass [`ARENA_BYTES_MAX`].
+    pub fn copy(&mut self, bytes: &[u8]) -> Result<Span, ArenaFull> {
+        let used = self.arena.len();
+        if bytes.len() > ARENA_BYTES_MAX - used {
+            return Err(ArenaFull {
+                needed: bytes.len(),
+                used,
+            });
+        }
+        self.arena.extend_from_slice(bytes);
+        Ok(Span {
+            start: used,
+            len: bytes.len(),
+        })
+    }
+
+    /// The commands, in call order.
+    pub fn commands(&self) -> &[Command] {
+        &self.commands
+    }
+
+    /// The bytes `span` names, or `None` when it reaches past the arena.
+    pub fn bytes(&self, span: Span) -> Option<&[u8]> {
+        self.arena
+            .get(span.start..span.start.checked_add(span.len)?)
+    }
+
+    /// Empties the recording for the list's reset, keeping its capacity.
+    pub fn clear(&mut self) {
+        self.commands.clear();
+        self.arena.clear();
+    }
+}
+
+/// The state a list's commands have bound: the one fold, which replay uses
+/// too. Spans name bytes in the recording that was folded.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Bound {
+    /// The pipeline slot 25 bound.
+    pub pipeline: Option<Pipeline>,
+    /// The graphics root signature's id, bound by slot 34.
+    pub graphics_root_signature: Option<u64>,
+    /// The compute root signature's id, bound by slot 33.
+    pub compute_root_signature: Option<u64>,
+    /// The descriptor heaps' ids, bound by slot 32.
+    pub descriptor_heaps: [Option<u64>; DESCRIPTOR_HEAPS_MAX],
+    /// Graphics root descriptor tables, by root parameter index.
+    pub graphics_tables: BTreeMap<u32, u64>,
+    /// Vertex buffer views, one [`VERTEX_BUFFER_VIEW_BYTES`] span each, by
+    /// input slot.
+    pub vertex_buffers: BTreeMap<u32, Span>,
+    /// The render and depth targets slot 50 bound.
+    pub render_targets: RenderTargets,
+    /// The viewports slot 21 set, 24 bytes each.
+    pub viewports: Option<Span>,
+    /// The scissor rectangles slot 22 set, 16 bytes each.
+    pub scissors: Option<Span>,
+    /// The blend factor slot 23 set, 16 bytes.
+    pub blend_factor: Option<Span>,
+}
+
+impl Bound {
+    /// Folds one command in. The last write of each piece of state wins.
+    pub fn apply(&mut self, command: Command) {
+        match command {
+            Command::Viewports(span) => self.viewports = Some(span),
+            Command::Scissors(span) => self.scissors = Some(span),
+            Command::BlendFactor(span) => self.blend_factor = Some(span),
+            Command::Pipeline(pipeline) => self.pipeline = Some(pipeline),
+            Command::DescriptorHeaps(heaps) => self.descriptor_heaps = heaps,
+            Command::ComputeRootSignature(id) => self.compute_root_signature = Some(id),
+            Command::GraphicsRootSignature(id) => {
+                // D3D12: a different root signature leaves the old root
+                // arguments undefined; the same one keeps them.
+                if self.graphics_root_signature != Some(id) {
+                    self.graphics_tables.clear();
+                }
+                self.graphics_root_signature = Some(id);
+            }
+            Command::GraphicsRootTable { index, handle } => {
+                self.graphics_tables.insert(index, handle);
+            }
+            Command::VertexBuffers {
+                start,
+                count,
+                views,
+            } => self.bind_vertex_buffers(start, count, views),
+            Command::RenderTargets(targets) => self.render_targets = targets,
+            Command::ClearRenderTarget { .. } => {}
+        }
+    }
+
+    /// Binds only the views that lie in both the span and the input slots,
+    /// so a title's `count` never reads past its payload or loops past
+    /// [`VERTEX_INPUT_SLOTS`]. The handler refuses a mismatch before it
+    /// records; this keeps the fold bounded whatever it is given.
+    fn bind_vertex_buffers(&mut self, start: u32, count: u32, views: Option<Span>) {
+        let slots = start..start.saturating_add(count).min(VERTEX_INPUT_SLOTS);
+        match views {
+            Some(span) => {
+                for (i, slot) in slots.enumerate() {
+                    let Some(view) = span.element(i, VERTEX_BUFFER_VIEW_BYTES) else {
+                        break;
+                    };
+                    self.vertex_buffers.insert(slot, view);
+                }
+            }
+            None => self.vertex_buffers.retain(|slot, _| !slots.contains(slot)),
+        }
+    }
+}
+
+/// Why a draw cannot be made from the bound state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// No pipeline is bound.
+    NoPipeline,
+    /// No graphics root signature is bound.
+    NoRootSignature,
+    /// The bound pipeline holds state the host does not carry (§9.6).
+    StateNotCarried,
+    /// No render target and no depth target is bound.
+    NoTargets,
+    /// A start vertex other than 0 (§4: whether the console's index
+    /// includes it is not established).
+    StartVertex(u32),
+    /// More than one instance (§4).
+    Instances(u32),
+    /// A start instance other than 0, refused with instances (§4).
+    StartInstance(u32),
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Refusal::NoPipeline => write!(f, "no pipeline is bound"),
+            Refusal::NoRootSignature => write!(f, "no graphics root signature is bound"),
+            Refusal::StateNotCarried => {
+                write!(f, "the pipeline holds state the host does not carry")
+            }
+            Refusal::NoTargets => write!(f, "no render or depth target is bound"),
+            Refusal::StartVertex(v) => write!(f, "start vertex {v}, not 0"),
+            Refusal::Instances(n) => write!(f, "{n} instances, more than one"),
+            Refusal::StartInstance(i) => write!(f, "start instance {i}, not 0"),
+        }
+    }
+}
+
+/// Why an instanced draw from `start_vertex` cannot be made with `bound`,
+/// or `None` when it can. The vertex count refuses nothing: a draw of no
+/// vertices draws nothing.
+pub fn draw_refusal(
+    bound: &Bound,
+    instances: u32,
+    start_vertex: u32,
+    start_instance: u32,
+) -> Option<Refusal> {
+    let Some(pipeline) = bound.pipeline else {
+        return Some(Refusal::NoPipeline);
+    };
+    let targets = &bound.render_targets;
+    if bound.graphics_root_signature.is_none() {
+        Some(Refusal::NoRootSignature)
+    } else if !pipeline.state_carried {
+        Some(Refusal::StateNotCarried)
+    } else if targets.count == 0 && targets.depth.is_none() {
+        Some(Refusal::NoTargets)
+    } else if start_vertex != 0 {
+        Some(Refusal::StartVertex(start_vertex))
+    } else if instances > 1 {
+        Some(Refusal::Instances(instances))
+    } else if start_instance != 0 {
+        Some(Refusal::StartInstance(start_instance))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PIPELINE: Pipeline = Pipeline {
+        description: 3,
+        state_carried: true,
+    };
+    const TARGET: u64 = 0x100;
+    const DEPTH: u64 = 0x200;
+
+    fn f32_bytes(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn one_target(recording: &mut Recording) -> RenderTargets {
+        RenderTargets {
+            count: 1,
+            handles: Some(recording.copy(&TARGET.to_le_bytes()).unwrap()),
+            single_range: false,
+            depth: None,
+        }
+    }
+
+    fn fold(recording: &Recording) -> Bound {
+        let mut bound = Bound::default();
+        for &command in recording.commands() {
+            bound.apply(command);
+        }
+        bound
+    }
+
+    #[test]
+    fn the_last_write_wins() {
+        let mut r = Recording::new();
+        let first = r.copy(&f32_bytes(&[0.0, 0.0, 8.0, 8.0, 0.0, 1.0])).unwrap();
+        let second = r.copy(&f32_bytes(&[1.0, 1.0, 4.0, 4.0, 0.0, 1.0])).unwrap();
+        r.push(Command::Viewports(first));
+        r.push(Command::Pipeline(PIPELINE));
+        r.push(Command::Viewports(second));
+        let other = Pipeline {
+            description: 9,
+            ..PIPELINE
+        };
+        r.push(Command::Pipeline(other));
+        r.push(Command::ComputeRootSignature(1));
+        r.push(Command::ComputeRootSignature(2));
+        r.push(Command::DescriptorHeaps([Some(5), Some(6)]));
+        r.push(Command::DescriptorHeaps([Some(7), None]));
+        let bound = fold(&r);
+        assert_eq!(bound.viewports, Some(second));
+        assert_eq!(bound.pipeline, Some(other));
+        assert_eq!(bound.compute_root_signature, Some(2));
+        assert_eq!(bound.descriptor_heaps, [Some(7), None]);
+        assert_eq!(
+            r.bytes(second),
+            Some(&f32_bytes(&[1.0, 1.0, 4.0, 4.0, 0.0, 1.0])[..])
+        );
+    }
+
+    #[test]
+    fn tables_are_kept_by_index_until_the_root_signature_changes() {
+        let mut bound = Bound::default();
+        bound.apply(Command::GraphicsRootSignature(1));
+        bound.apply(Command::GraphicsRootTable {
+            index: 0,
+            handle: 10,
+        });
+        bound.apply(Command::GraphicsRootTable {
+            index: 1,
+            handle: 11,
+        });
+        bound.apply(Command::GraphicsRootTable {
+            index: 0,
+            handle: 12,
+        });
+        assert_eq!(bound.graphics_tables, BTreeMap::from([(0, 12), (1, 11)]));
+        bound.apply(Command::GraphicsRootSignature(1));
+        assert_eq!(
+            bound.graphics_tables.len(),
+            2,
+            "the same signature keeps them"
+        );
+        bound.apply(Command::GraphicsRootSignature(2));
+        assert!(
+            bound.graphics_tables.is_empty(),
+            "a new signature drops them"
+        );
+        assert_eq!(bound.graphics_root_signature, Some(2));
+    }
+
+    #[test]
+    fn vertex_buffers_bind_and_unbind_by_slot() {
+        let mut r = Recording::new();
+        let views = r.copy(&[0; 3 * VERTEX_BUFFER_VIEW_BYTES]).unwrap();
+        let mut bound = Bound::default();
+        bound.apply(Command::VertexBuffers {
+            start: 2,
+            count: 3,
+            views: Some(views),
+        });
+        let slots: Vec<_> = bound.vertex_buffers.keys().copied().collect();
+        assert_eq!(slots, [2, 3, 4]);
+        let last = bound.vertex_buffers[&4];
+        assert_eq!(
+            last,
+            Span {
+                start: 2 * VERTEX_BUFFER_VIEW_BYTES,
+                len: VERTEX_BUFFER_VIEW_BYTES
+            }
+        );
+        assert!(r.bytes(last).is_some());
+        bound.apply(Command::VertexBuffers {
+            start: 3,
+            count: u32::MAX,
+            views: None,
+        });
+        let slots: Vec<_> = bound.vertex_buffers.keys().copied().collect();
+        assert_eq!(slots, [2]);
+    }
+
+    #[test]
+    fn vertex_buffers_bind_only_views_in_the_span() {
+        let mut r = Recording::new();
+        let one = r.copy(&[1; VERTEX_BUFFER_VIEW_BYTES]).unwrap();
+        let neighbour = r.copy(&[2; 4 * VERTEX_BUFFER_VIEW_BYTES]).unwrap();
+        let mut bound = Bound::default();
+        bound.apply(Command::VertexBuffers {
+            start: 0,
+            count: 3,
+            views: Some(one),
+        });
+        assert_eq!(
+            bound.vertex_buffers,
+            BTreeMap::from([(0, one)]),
+            "slots 1 and 2 do not reach the neighbouring payload"
+        );
+        assert_eq!(r.bytes(neighbour).map(<[u8]>::len), Some(64));
+    }
+
+    #[test]
+    fn vertex_buffers_stop_at_the_input_slots() {
+        let mut r = Recording::new();
+        let views = r.copy(&[0; 40 * VERTEX_BUFFER_VIEW_BYTES]).unwrap();
+        let mut bound = Bound::default();
+        bound.apply(Command::VertexBuffers {
+            start: 0,
+            count: u32::MAX,
+            views: Some(views),
+        });
+        assert_eq!(bound.vertex_buffers.len(), VERTEX_INPUT_SLOTS as usize);
+        bound.apply(Command::VertexBuffers {
+            start: u32::MAX,
+            count: u32::MAX,
+            views: Some(views),
+        });
+        assert_eq!(bound.vertex_buffers.len(), VERTEX_INPUT_SLOTS as usize);
+    }
+
+    #[test]
+    fn an_element_outside_its_span_is_none() {
+        let span = Span { start: 8, len: 32 };
+        assert_eq!(span.element(1, 16), Some(Span { start: 24, len: 16 }));
+        assert_eq!(span.element(2, 16), None);
+        assert_eq!(span.element(usize::MAX, 16), None);
+        let far = Span {
+            start: usize::MAX - 4,
+            len: 32,
+        };
+        assert_eq!(far.element(1, 16), None);
+    }
+
+    #[test]
+    fn a_clear_binds_nothing() {
+        let mut r = Recording::new();
+        let color = r.copy(&f32_bytes(&[0.0; 4])).unwrap();
+        let mut bound = Bound::default();
+        bound.apply(Command::ClearRenderTarget {
+            handle: TARGET,
+            color,
+            rects: r.copy(&[]).unwrap(),
+        });
+        assert_eq!(bound, Bound::default());
+    }
+
+    #[test]
+    fn clear_empties_and_keeps_capacity() {
+        let mut r = Recording::new();
+        let span = r.copy(&[1; 64]).unwrap();
+        r.push(Command::BlendFactor(span));
+        let (commands, arena) = (r.commands.capacity(), r.arena.capacity());
+        r.clear();
+        assert!(r.commands().is_empty());
+        assert_eq!(r.bytes(span), None, "old spans name nothing");
+        assert_eq!(
+            (r.commands.capacity(), r.arena.capacity()),
+            (commands, arena)
+        );
+        assert_eq!(r.copy(&[2; 4]).unwrap(), Span { start: 0, len: 4 });
+    }
+
+    #[test]
+    fn spans_are_bounded_and_the_cap_refuses_whole_copies() {
+        let mut r = Recording::new();
+        let a = r.copy(&[1, 2, 3]).unwrap();
+        let b = r.copy(&[4, 5]).unwrap();
+        assert_eq!(b, Span { start: 3, len: 2 });
+        assert_eq!(r.bytes(a), Some(&[1, 2, 3][..]));
+        assert_eq!(r.bytes(b), Some(&[4, 5][..]));
+        assert_eq!(r.bytes(Span { start: 4, len: 2 }), None);
+        assert_eq!(
+            r.bytes(Span {
+                start: usize::MAX,
+                len: 2
+            }),
+            None
+        );
+        let rest = vec![0; ARENA_BYTES_MAX - 5];
+        r.copy(&rest).unwrap();
+        assert_eq!(
+            r.copy(&[9]),
+            Err(ArenaFull {
+                needed: 1,
+                used: ARENA_BYTES_MAX
+            })
+        );
+        assert_eq!(
+            r.copy(&[]),
+            Ok(Span {
+                start: ARENA_BYTES_MAX,
+                len: 0
+            })
+        );
+        assert_eq!(
+            r.arena.len(),
+            ARENA_BYTES_MAX,
+            "a refused copy writes nothing"
+        );
+    }
+
+    #[test]
+    fn a_copy_past_the_cap_is_refused_whole() {
+        let mut r = Recording::new();
+        let too_big = vec![0; ARENA_BYTES_MAX + 1];
+        assert_eq!(
+            r.copy(&too_big),
+            Err(ArenaFull {
+                needed: ARENA_BYTES_MAX + 1,
+                used: 0
+            })
+        );
+        assert!(r.arena.is_empty());
+    }
+
+    /// The state of a drawable list, the way a frame's list binds it.
+    fn drawable() -> (Recording, Bound) {
+        let mut r = Recording::new();
+        r.push(Command::DescriptorHeaps([Some(1), Some(2)]));
+        let viewport = r
+            .copy(&f32_bytes(&[0.0, 0.0, 64.0, 32.0, 0.0, 1.0]))
+            .unwrap();
+        r.push(Command::Viewports(viewport));
+        let scissor: Vec<u8> = [0i32, 0, 64, 32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let scissor = r.copy(&scissor).unwrap();
+        r.push(Command::Scissors(scissor));
+        let blend = r.copy(&f32_bytes(&[1.0; 4])).unwrap();
+        r.push(Command::BlendFactor(blend));
+        let clear = r.copy(&f32_bytes(&[0.0; 4])).unwrap();
+        let rects = r.copy(&[]).unwrap();
+        r.push(Command::ClearRenderTarget {
+            handle: TARGET,
+            color: clear,
+            rects,
+        });
+        r.push(Command::Pipeline(PIPELINE));
+        r.push(Command::GraphicsRootSignature(4));
+        let views = r.copy(&[0; VERTEX_BUFFER_VIEW_BYTES]).unwrap();
+        r.push(Command::VertexBuffers {
+            start: 0,
+            count: 1,
+            views: Some(views),
+        });
+        let targets = one_target(&mut r);
+        r.push(Command::RenderTargets(RenderTargets {
+            depth: Some(DEPTH),
+            ..targets
+        }));
+        r.push(Command::GraphicsRootTable {
+            index: 0,
+            handle: 0x40,
+        });
+        let bound = fold(&r);
+        (r, bound)
+    }
+
+    #[test]
+    fn a_full_draw_sequence_is_not_refused() {
+        let (r, bound) = drawable();
+        assert_eq!(draw_refusal(&bound, 1, 0, 0), None);
+        assert_eq!(draw_refusal(&bound, 0, 0, 0), None, "no instances");
+        assert_eq!(bound.graphics_tables[&0], 0x40);
+        assert_eq!(bound.render_targets.depth, Some(DEPTH));
+        let handles = r.bytes(bound.render_targets.handles.unwrap()).unwrap();
+        assert_eq!(handles, TARGET.to_le_bytes());
+        assert_eq!(
+            r.bytes(bound.blend_factor.unwrap()),
+            Some(&f32_bytes(&[1.0; 4])[..])
+        );
+    }
+
+    #[test]
+    fn each_refusal_is_named() {
+        let (_, bound) = drawable();
+        let without_pipeline = Bound {
+            pipeline: None,
+            ..bound.clone()
+        };
+        assert_eq!(
+            draw_refusal(&without_pipeline, 1, 0, 0),
+            Some(Refusal::NoPipeline)
+        );
+
+        let without_signature = Bound {
+            graphics_root_signature: None,
+            ..bound.clone()
+        };
+        assert_eq!(
+            draw_refusal(&without_signature, 1, 0, 0),
+            Some(Refusal::NoRootSignature)
+        );
+
+        let not_carried = Bound {
+            pipeline: Some(Pipeline {
+                state_carried: false,
+                ..PIPELINE
+            }),
+            ..bound.clone()
+        };
+        assert_eq!(
+            draw_refusal(&not_carried, 1, 0, 0),
+            Some(Refusal::StateNotCarried)
+        );
+
+        let mut untargeted = bound.clone();
+        untargeted.apply(Command::RenderTargets(RenderTargets::default()));
+        assert_eq!(draw_refusal(&untargeted, 1, 0, 0), Some(Refusal::NoTargets));
+        let depth_only = Bound {
+            render_targets: RenderTargets {
+                depth: Some(DEPTH),
+                ..RenderTargets::default()
+            },
+            ..bound.clone()
+        };
+        assert_eq!(
+            draw_refusal(&depth_only, 1, 0, 0),
+            None,
+            "a depth-only pass draws"
+        );
+
+        assert_eq!(draw_refusal(&bound, 1, 6, 0), Some(Refusal::StartVertex(6)));
+        assert_eq!(draw_refusal(&bound, 2, 0, 0), Some(Refusal::Instances(2)));
+        assert_eq!(
+            draw_refusal(&bound, 1, 0, 1),
+            Some(Refusal::StartInstance(1))
+        );
+    }
+}

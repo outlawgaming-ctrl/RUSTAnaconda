@@ -313,9 +313,10 @@ one turn, so a vector instruction costs one lane's work. What remains:
 
 ## 9. List methods and list fields: where draws may come from (step 6)
 
-Status: design. Only the evidence step (§9.4) is built. It is compiled and
-unit tested, and not yet run in the game. The slot list is from run 59. It
-was read, not compiled, tested or run again. §9.9 is the planned order of
+Status: design. The evidence step (§9.4) is built and was run in the game
+(run 62). The recording types (§9.9 step 4) are built, compiled and unit
+tested; nothing uses them yet. The slot list is from run 59, and run 62
+settled part of it on the trace side (§9.3). §9.9 is the planned order of
 changes.
 
 ### 9.1 What is known
@@ -369,6 +370,39 @@ Limits of the run 59 evidence:
   through slot 12, a console-only slot, list fields, or not yet at all is
   not known.
 
+Run 62 was the trace run. It logged every list method with its words, in
+named frames and in call order:
+
+- Slots 0 to 25 match the PC numbering. Slots 32 to 52 sit four slots
+  after the PC's: console slot N fits PC slot N−4 wherever the shape can be
+  checked. Above 52 the shift is not constant, and slots 126 to 146 are
+  console only.
+- Heaps, root signatures, root tables, vertex buffers and render targets
+  are bound by methods in that range (§9.3).
+- No close or reset in run 62 had a list field set. In that run the lists
+  recorded by methods got their draw state by methods, not by fields.
+- Run 62 saw no scene draw: only three full-screen draws a frame, at slot
+  12. One list is set up once at load, never reset or recorded by any
+  method, and submitted every frame.
+- Run 63 read that list at a submit. It holds only its vtable; every
+  other byte is zero. It carries no packets. The two console-only methods
+  that set it up (slots 131 and 132) take sizes and flags as plain numbers,
+  no pointer, and the title does not test their result.
+- Run 63 read the call sites of slots 12, 21, 22, 23, 25 and 50 and of
+  both queue execute sites. At the draw and pipeline sites the title first
+  compares one list field with another: a write cursor at +0x18 against a
+  limit at +0x28 or +0x30. Below the limit it writes the command into the
+  list's buffer itself and calls no method. At or past the limit it calls
+  the method. The host leaves every list field zero, so the cursor is never
+  below the limit and every command comes as a method call. This is why
+  run 42's inline writes are not seen.
+- **The host keeps those list fields zero on purpose.** Methods have the PC
+  shape and can be checked argument by argument. The inline form is the
+  console's own packet stream. So the host never gives a list a command
+  buffer, and slots 131 and 132 stay answered without one.
+- So the scene's draws are not hidden in a buffer. The title did not draw
+  a scene in these 60 second runs. What it waits for is not known.
+
 `anaconda-pm4` stays as it is. Its fences are used. Its draw decoding
 (`Target::draw`, `DrawCall`) is not extended. `DrawCall` carries a packet
 register map, so it cannot describe a method-recorded draw. Removing it is
@@ -406,39 +440,50 @@ crate's vtable declarations. The PC queue ends at slot 18 and the PC
 allocator at slot 8. The first-call values and their fit are in the run
 notes, not here.
 
-| Slot | PC method at this slot | Run 59 first call | What settles it |
+Run 62 settled eleven list slots on the trace side: the words of every
+logged call fit the signature below, and a skeptic pass found no other
+method that fits as well. Such a slot has a `Command` variant (§9.5). It is
+still not served until its call site is read (§9.2 item 1). From slot 32 to
+52 the PC name is the one four slots lower.
+
+| Slot | PC method (same slot; N−4 from 32 to 52) | Evidence (run 59 first call; run 62) | What settles it |
 |---|---|---|---|
-| list 12 | `DrawInstanced` | fits, three of four words seen | The fourth word (on the stack). The count for each frame. |
-| list 14 | `Dispatch` | fits for two words; third unconfirmed | Call site. Four calls. |
-| list 20 | `IASetPrimitiveTopology` | fits, rdx only | Call site sets rdx only. Values stay in the topology range. |
-| list 21 | `RSSetViewports` | fits (count, pointer) | The bytes behind the pointer read as six floats. |
-| list 22 | `RSSetScissorRects` | fits (count, pointer) | The bytes behind the pointer read as a rectangle. |
-| list 23 | `OMSetBlendFactor` | fits, rdx only | The bytes behind the pointer read as four floats. |
-| list 24 | `OMSetStencilRef` | weak (the logged value fits any method) | Call site. A nonzero call. |
-| list 25 | `SetPipelineState` | fits if the pointer is a pipeline object | The pointer's first 8 bytes equal the pipeline vtable. Run 42's inline pipeline bytes may be the real bind. |
-| list 32 | `SetGraphicsRootDescriptorTable` | unknown | Whether the second word is a handle or points at one. |
-| list 33 | `SetComputeRoot32BitConstant` | does not fit | Call site and four calls. |
-| list 34 | `SetGraphicsRoot32BitConstant` | does not fit (a pointer first) | Object kind of the pointer. |
-| list 35, 36 | `Set*Root32BitConstants` | do not fit (pointer where PC has a count) | Bytes behind the pointer. Stack words. |
-| list 44 | `IASetVertexBuffers` | does not fit (rdx, r8 only) | Bytes behind the pointer. Four calls. |
-| list 47, 48 | `ClearDepthStencilView`, `ClearRenderTargetView` | do not fit | Call site. Depth would arrive in a float register. |
-| list 50 | `ClearUnorderedAccessViewFloat` | does not fit | Call site. |
-| list 52 | `BeginQuery` | does not fit | Object kind of the pointer. |
+| list 12 | `DrawInstanced` | fits, three of four words seen; run 62 logged all four words of every call: one value set only, three a frame, full-screen passes, one call site; no scene draw seen | The fourth word (on the stack). The count for each frame. |
+| list 14 | `Dispatch` | fits for two words; third unconfirmed; run 62: one value set and one call site, once a frame | Call site. Four calls. |
+| list 20 | `IASetPrimitiveTopology` | fits, rdx only; run 62: one of its two values is outside the PC enum, so the range test fails until a console mapping is known | Call site sets rdx only. Values stay in the topology range. |
+| list 21 | `RSSetViewports` | **settled by run 62**: `(u32 count, *const D3D12_VIEWPORT)` | Call site. |
+| list 22 | `RSSetScissorRects` | **settled by run 62**: `(u32 count, *const RECT)` | Call site. |
+| list 23 | `OMSetBlendFactor` | **settled by run 62**: `(*const [f32; 4])` | Call site. |
+| list 24 | `OMSetStencilRef` | weak (the logged value fits any method); run 62 still saw only one value | Call site. A nonzero call. |
+| list 25 | `SetPipelineState` | **settled by run 62**: `(pipeline object)` | Call site. Whether run 42's inline pipeline bytes repeat this bind. |
+| list 32 | PC 28 `SetDescriptorHeaps` | **settled by run 62**: `(u32 count, *const *heap)` | Call site. |
+| list 33 | PC 29 `SetComputeRootSignature` | **settled by run 62**: `(root signature object)` | Call site. |
+| list 34 | PC 30 `SetGraphicsRootSignature` | **settled by run 62**: `(root signature object)` | Call site. |
+| list 35 | PC 31 `SetComputeRootDescriptorTable` | open: `(u32, u64)` fits a root table, CBV, SRV or UAV alike | The root signature's parameter types, or the call site. |
+| list 36 | PC 32 `SetGraphicsRootDescriptorTable` | **settled by run 62**: `(u32 index, u64 GPU descriptor handle)` | Call site. |
+| list 44 | PC 40 `SetGraphicsRootShaderResourceView` | open: `(u32, u64)` fits a root table, CBV, SRV or UAV alike; a third register is unexplained | The root signature's parameter types, or the call site. |
+| list 47 | PC 43 `IASetIndexBuffer` | open: it only ever passed a null view, which fits other one-argument methods too | Call site. A call with a view. |
+| list 48 | PC 44 `IASetVertexBuffers` | **settled by run 62**: `(u32 start, u32 count, *const D3D12_VERTEX_BUFFER_VIEW)` | Call site. |
+| list 50 | PC 46 `OMSetRenderTargets` | **settled by run 62**: `(u32 count, *const CPU handle, BOOL single range, *const CPU handle or null)` | Call site. What the descriptors behind the handles are. |
+| list 52 | PC 48 `ClearRenderTargetView` | **settled by run 62**: `(CPU handle by value, *const [f32; 4], u32 rects, *const RECT)` | Call site. |
 | list 70, 71, 72, 74, 75 | meta command names (70, 71), `BuildRaytracingAccelerationStructure` (72), `CopyRaytracingAccelerationStructure` (74), `SetPipelineState1` (75) | do not fit as logged; candidates like the rest. The title uses ray tracing: `bvh.rs` serves the prebuild sizes of its structure builder. | Call site and four calls. For 72 and 74: the bytes behind the pointers read as build inputs or as structure addresses. For 75: the object kind of the pointer. Call order in a frame. |
-| list 126, 131, 132, 142, 146 | none (the PC list ends at slot 85 in `windows` 0.61.3) | console only | Call site, bytes behind pointers, call order. 126 and 146 are candidates for target binding. |
+| list 126, 131, 132, 142, 146 | none (the PC list ends at slot 85 in `windows` 0.61.3) | console only; run 62: 146 has the PC `Barrier` group shape and comes before every draw and the dispatch, likely, not settled; 131 and 132 are called at load only; 126 is called once a frame with a struct argument | Call site, bytes behind pointers, call order. |
 | queue 31 | none | console only; a few calls, all before the counted frames, on another queue and thread (run 60) | Call site. |
 | queue 32 | none | console only; once a frame in run 58 | Bytes behind both pointers. |
 | queue 35 | none (PC `ExecuteCommandLists` is slot 10) | rdx, r8 fit (count, lists); more than once a frame, several lists in all (run 60); unproven | The array's entries equal list `this` values in the trace (read from the printed bytes). The third and later words. |
 | allocator 8 | `Reset` | unknown | Call site sets no argument. |
 | allocator 9 | none | console only | Call site. |
 
-The notes hold no line for the PC slots of the indexed draw (13), descriptor
-heaps (28), root signature (30), index buffer (43) or render targets (46),
-nor for queue slots 10 and 12. Eleven methods are unnamed, so some of these
-may have been called. If they were not, targets, root signature and heaps
-are bound some other way: by a console-only slot, by the pipeline, by fields
-the title writes into the list itself (run 42), or by code the log did not
-see. No draw is replayed before the target binding is known.
+Run 62 found heaps, root signatures and render targets at console slots
+32, 33, 34 and 50, four slots after the PC's. It saw no call at the PC
+slots of the indexed draw (13), the descriptor heaps (28), the root
+signature (30), the index buffer (43) or the render targets (46), nor at
+queue slots 10 and 12. Slots 35, 44 and 47 stay open: the shape of 35 and
+44 cannot tell a root table from a root view, and 47 has only ever passed
+a null view. Slots 12, 14 and 24 are likely but not settled. Slot 20 is
+likely except for one value outside the PC topology enum, which needs a
+mapping. No draw is
+replayed before the target binding's call site is read.
 
 ### 9.4 Evidence step
 
@@ -510,19 +555,21 @@ The trace run and the call-site reading must answer:
 
 ### 9.5 Recording
 
-The trace run decides the form. The plan below is for draw state that
-arrives by methods. If the trace run shows draw state in list fields, the
-draw command copies the named field ranges at call time instead (one named
-offset each), and the fold reads them.
+Run 62 saw draw state arrive by methods in the lists recorded by methods,
+and no list field set, so no command copies fields.
 
 - `anaconda_memory::list` (headless, no dependencies) holds `Command`, a
   `Copy` enum, and `Recording`: the commands plus one byte arena for copied
-  payloads. A variant is added only in the change that serves its proven
-  method. `Bound` folds commands into the draw state (pipeline, topology,
+  payloads. A variant is added once a run settles its method's signature on
+  the trace side (§9.3); serving it still waits for the call site (§9.2
+  item 1). `Bound` folds commands into the draw state (pipeline, topology,
   viewport, scissor, root arguments, targets). It is the only state fold,
-  and replay uses it. `draw_refusal` names why a draw cannot be made: no
-  pipeline, no targets, a start vertex other than 0, more than one instance
-  (§4), or pipeline state the host does not carry.
+  and replay uses it. The pipeline command carries whether the host carries
+  its state, set by the api side from the description at bind.
+  `draw_refusal` names why a draw cannot be made: no pipeline, no graphics
+  root signature, no targets, a start vertex other than 0, more than one
+  instance or a start instance other than 0 (§4), or pipeline state the
+  host does not carry.
 - The list object becomes a typed object in the way resources, heaps and
   fences are: the 4 KiB object first, host fields after it. It holds its
   `Recording` behind one mutex. Reset clears it and keeps its capacity.
@@ -623,13 +670,16 @@ method is proven.
 
 ### 9.8 Not known
 
-- Whether draw state arrives by methods, by fields the title writes into the
-  list (run 42), or both.
+- Whether draw state ever arrives by fields the title writes into the list
+  (run 42). Run 62 saw it arrive by methods only, in the lists recorded by
+  methods.
+- Why the title draws no scene in a 60 second run, and what it waits for.
+- Whether every inline fast path tests the same two limits. Run 63 read
+  two of them.
 - Whether slot 12 carries the scene's draws, and how many a frame makes.
-- Where render targets, the root signature, descriptor heaps and index
-  buffers are bound.
-- Whether the list's slots follow the PC order at all, and from which slot
-  they shift.
+- Where index buffers are bound, and whether slots 35 and 44 bind root
+  tables or root views.
+- How the list's slots shift above slot 52.
 - How the launch block is filled beyond the three registers §4 names.
 - Whether one memory region for each draw is enough.
 - Whether serving methods changes what the title calls next. Slots may
@@ -641,7 +691,7 @@ method is proven.
 
 ### 9.9 Order of changes
 
-This is a plan. Only change 1 is built. Each later change may be altered by
+This is a plan. Changes 1 and 4 are built. Each later change may be altered by
 what the runs before it show. Runs happen on the owner's machine, and their
 logs stay out of git.
 
@@ -663,12 +713,17 @@ logs stay out of git.
    each a number. The pipeline object becomes typed and keeps that number.
    Proof: compiled and unit tested. In the game: memory for each pipeline is
    measured.
-4. **Recording types. Gated on the trace run.** `anaconda_memory::list`
-   gains `Command`, `Span`, `Recording`, `Bound` and `draw_refusal`.
-   `Command` holds only variants whose method the trace run proved. If the
-   trace run shows draw state in fields, the draw command copies named field
-   ranges. `GpuMemory::replays_lists` is added and answers false. No api
-   edits. Proof: compiled and unit tested.
+4. **Recording types (built).** `anaconda_memory::list` holds `Command`,
+   `Span`, `Recording`, `Bound` and `draw_refusal`. `Command` has one
+   variant for each slot run 62 settled: 21, 22, 23, 25, 32, 33, 34, 36,
+   48, 50 and 52. Slot 12 is not settled, so there is no draw command;
+   `draw_refusal` takes the draw's numbers. The pipeline command carries
+   whether the host carries its state, set by the api side from the
+   description. A start instance other than 0 and a draw with no graphics
+   root signature are refused too. Run 62 saw no list field set, so no
+   command copies fields.
+   `GpuMemory::replays_lists` is added and answers false. No api edits.
+   Proof: compiled and unit tested. Not run in the game.
 5. **List handlers.** A child module of the device module holds the typed
    list, the proven state methods, the draw method, reset and close.
    `ANACONDA_DRAW_REPLAY` is registered (§9.7). Each recorded draw counts
