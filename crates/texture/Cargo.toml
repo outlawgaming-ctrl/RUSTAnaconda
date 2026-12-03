@@ -1,0 +1,8 @@
+[package]
+name = "anaconda-texture"
+description = "The console's texture layouts, headless: a resource description's fields, each format's texel size, the layout a description asks for, and the copy from the console's tiled element order to rows. No window, sound or GPU."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
