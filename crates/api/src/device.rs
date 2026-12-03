@@ -39,6 +39,8 @@ use anaconda_texture::format::texel;
 use anaconda_texture::{Description, Layout, Rows, DESCRIPTION_BYTES};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 const S_OK: u32 = 0;
 const E_NOTIMPL: u32 = 0x8000_4001;
@@ -59,7 +61,7 @@ const QUEUE_DESC_BYTES: usize = 16;
 const LIST_DESC_BYTES: usize = 16;
 
 /// The kinds of object, by index: their names on stderr.
-const KINDS: [&str; 13] = [
+const KINDS: [&str; 12] = [
     "device",
     "command queue",
     "command allocator",
@@ -71,7 +73,6 @@ const KINDS: [&str; 13] = [
     "command signature",
     "query heap",
     "texture computer",
-    "device method 80 object",
     "pipeline state",
 ];
 const DEVICE_KIND: usize = 0;
@@ -85,8 +86,7 @@ const ROOT_SIGNATURE_KIND: usize = 7;
 const COMMAND_SIGNATURE_KIND: usize = 8;
 const QUERY_HEAP_KIND: usize = 9;
 const TEXTURE_COMPUTER_KIND: usize = 10;
-const DEVICE_80_KIND: usize = 11;
-const PIPELINE_KIND: usize = 12;
+const PIPELINE_KIND: usize = 11;
 
 /// `AddRef` and `Release` on every object.
 const ADD_REF: usize = 1;
@@ -788,60 +788,62 @@ extern "win64" fn create_pipeline_state_stream(
     )
 }
 
-/// An object the title makes every frame (device method 80, run 45): the
-/// object, then its references, so its last `Release` frees it.
-#[repr(C)]
-struct Counted {
-    object: Object,
-    references: AtomicU64,
+// shortcut: one frame clock and token count for the process, as there is
+// one output; give each output its own when a title sets more than one
+// (step 3).
+/// The frame clock's interval in microseconds: the title's
+/// `set_frame_interval`, 30 Hz until it sets one.
+static FRAME_MICROS: AtomicU64 = AtomicU64::new(33_333);
+/// When the next frame-token wait may return.
+static NEXT_FRAME: Mutex<Option<Instant>> = Mutex::new(None);
+/// The last frame token handed out.
+static TOKENS: AtomicU64 = AtomicU64::new(0);
+
+/// When a frame wait asked `now` returns, and when the next one may: one
+/// interval after the last, or now if the title is behind (no catching up).
+fn frame_deadline(next: Option<Instant>, now: Instant, interval: Duration) -> (Instant, Instant) {
+    let due = next.map_or(now, |n| n.max(now));
+    (due, due + interval)
 }
 
-/// The console's device method 80, `(0, 0, 0, 2, out)` or `(2, -1, 0, 0,
-/// out)` once a frame (run 45): an object that names its methods, named on
-/// stderr the first time only.
+/// The console's device method 80 `(op, timeout, 0, op 0's 2, token)`,
+/// once each a frame (run 46): op 0 writes a new frame token through
+/// `token`; op 2 waits on the token `token` holds, with the timeout, before
+/// the title presents. The tokens are not objects: the title never releases
+/// them.
+// shortcut: op 2 waits for the frame clock, not for the GPU work the token
+// stands for, as queues run nothing yet; wait for the host queue's fence
+// when the translator submits work (step 3).
 extern "win64" fn device_80(
     _this: *const Object,
-    a: usize,
-    b: usize,
-    c: usize,
-    d: usize,
-    out: *mut *const c_void,
+    op: u32,
+    _timeout: u32,
+    _c: u32,
+    _d: u32,
+    token: *mut u64,
 ) -> u32 {
-    static NAMED_ONCE: std::sync::Once = std::sync::Once::new();
-    if out.is_null() {
+    if token.is_null() {
         return E_POINTER;
     }
-    with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
-    NAMED_ONCE.call_once(|| {
-        eprintln!(
-            "[graphics] {} made (named once), arguments {a:#x} {b:#x} {c:#x} {d:#x}",
-            KINDS[DEVICE_80_KIND]
-        )
-    });
-    let object = Box::into_raw(Box::new(Counted {
-        object: Object::new(&VTABLES[DEVICE_80_KIND]),
-        references: AtomicU64::new(1),
-    }));
-    // SAFETY: the title's out-pointer, not null.
-    unsafe { *out = object.cast_const().cast() };
-    S_OK
-}
-
-/// `AddRef` on a counted object.
-extern "win64" fn counted_add_ref(this: *const Counted) -> u32 {
-    // SAFETY: an object `device_80` made, still referenced.
-    (unsafe { &(*this).references }.fetch_add(1, Ordering::Relaxed) + 1) as u32
-}
-
-/// `Release` on a counted object: the last one frees it.
-extern "win64" fn counted_release(this: *const Counted) -> u32 {
-    // SAFETY: an object `device_80` made, still referenced.
-    let left = unsafe { &(*this).references }.fetch_sub(1, Ordering::AcqRel) - 1;
-    if left == 0 {
-        // SAFETY: made by `Box::into_raw` in `device_80`; no reference is left.
-        drop(unsafe { Box::from_raw(this.cast_mut()) });
+    match op {
+        0 => {
+            // SAFETY: the title's token, not null.
+            unsafe { *token = TOKENS.fetch_add(1, Ordering::Relaxed) + 1 };
+        }
+        2 => {
+            with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+            let interval = Duration::from_micros(FRAME_MICROS.load(Ordering::Relaxed));
+            let due = {
+                let mut next = NEXT_FRAME.lock().unwrap_or_else(|e| e.into_inner());
+                let (due, after) = frame_deadline(*next, Instant::now(), interval);
+                *next = Some(after);
+                due
+            };
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        }
+        _ => return unserved(DEVICE_KIND, DEVICE_80, [op as usize, 0, token as usize]),
     }
-    left as u32
+    S_OK
 }
 
 /// `CreateRootSignature(nodeMask, bytes, size, riid, out)`.
@@ -1109,9 +1111,10 @@ fn increment(heap_type: u32) -> u32 {
     }
 }
 
-/// The device's frame interval, taken and named.
-// shortcut: taken and not paced, counted; the host raises no frame events
-// at the interval yet. Pace frames from it when present is served (step 3).
+/// The device's frame interval: the frame clock that device method 80's
+/// waits keep (run 46), named.
+// shortcut: the period is taken and not used, and no frame event is raised
+// at the interval yet, counted (step 3).
 extern "win64" fn set_frame_interval(
     _this: *const Object,
     output: *const c_void,
@@ -1124,6 +1127,9 @@ extern "win64" fn set_frame_interval(
         "[graphics] frame interval {micros} us, period {period}, flags {flags:#x}, \
          output {output:p}"
     );
+    if micros > 0 {
+        FRAME_MICROS.store(u64::from(micros), Ordering::Relaxed);
+    }
     S_OK
 }
 
@@ -1194,13 +1200,6 @@ const fn queue_vtable() -> Vtable {
     v
 }
 
-const fn counted_vtable() -> Vtable {
-    let mut v = kind_vtable::<DEVICE_80_KIND>();
-    v.0[ADD_REF] = counted_add_ref as *const ();
-    v.0[RELEASE] = counted_release as *const ();
-    v
-}
-
 const fn fence_vtable() -> Vtable {
     let mut v = kind_vtable::<FENCE_KIND>();
     v.0[GET_COMPLETED_VALUE] = get_completed_value as *const ();
@@ -1253,7 +1252,6 @@ static VTABLES: [Vtable; KINDS.len()] = [
     kind_vtable::<COMMAND_SIGNATURE_KIND>(),
     kind_vtable::<QUERY_HEAP_KIND>(),
     texture_computer_vtable(),
-    counted_vtable(),
     kind_vtable::<PIPELINE_KIND>(),
 ];
 
@@ -1515,33 +1513,26 @@ mod tests {
     }
 
     #[test]
-    fn device_method_80_gives_an_object_and_a_list_resets() {
+    fn device_method_80_gives_frame_tokens_and_waits_on_the_frame_clock() {
         let device: *const c_void = (&DEVICE as *const Object).cast();
         // SAFETY: the served slot's signature.
-        let give: extern "win64" fn(
-            *const Object,
-            usize,
-            usize,
-            usize,
-            usize,
-            *mut *const c_void,
-        ) -> u32 = unsafe { std::mem::transmute(slot(device, DEVICE_80)) };
-        let mut object = std::ptr::null();
-        assert_eq!(give(&DEVICE, 0, 0, 0, 2, &mut object), S_OK);
-        assert_eq!(call(object, 8), E_NOTIMPL);
-        // Counted: freed on its last release.
-        type Count = extern "win64" fn(*const c_void) -> u32;
-        // SAFETY: the served slots' signature.
-        let (add_ref, release): (Count, Count) = unsafe {
-            (
-                std::mem::transmute::<*const (), Count>(slot(object, ADD_REF)),
-                std::mem::transmute::<*const (), Count>(slot(object, RELEASE)),
-            )
-        };
-        assert_eq!(add_ref(object), 2);
-        assert_eq!(release(object), 1);
-        assert_eq!(release(object), 0);
-        assert_eq!(give(&DEVICE, 0, 0, 0, 2, std::ptr::null_mut()), E_POINTER);
+        let frame: extern "win64" fn(*const Object, u32, u32, u32, u32, *mut u64) -> u32 =
+            unsafe { std::mem::transmute(slot(device, DEVICE_80)) };
+        let (mut a, mut b) = (0, 0);
+        assert_eq!(frame(&DEVICE, 0, 0, 0, 2, &mut a), S_OK);
+        assert_eq!(frame(&DEVICE, 0, 0, 0, 2, &mut b), S_OK);
+        assert!(a != 0 && b > a);
+        assert_eq!(frame(&DEVICE, 0, 0, 0, 2, std::ptr::null_mut()), E_POINTER);
+        assert_eq!(frame(&DEVICE, 9, 0, 0, 0, &mut a), E_NOTIMPL);
+        // The wait itself, on the clock's arithmetic.
+        let (now, tick) = (Instant::now(), Duration::from_millis(33));
+        assert_eq!(frame_deadline(None, now, tick), (now, now + tick));
+        // Ahead of the clock: wait for the next tick.
+        let next = now + tick;
+        assert_eq!(frame_deadline(Some(next), now, tick), (next, next + tick));
+        // Behind it: no wait, and no burst to catch up.
+        let late = now + 3 * tick;
+        assert_eq!(frame_deadline(Some(next), late, tick), (late, late + tick));
         assert_eq!(VTABLES[LIST_KIND].0[LIST_RESET_X], close as *const ());
     }
 
