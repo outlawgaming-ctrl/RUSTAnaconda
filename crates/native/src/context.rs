@@ -134,6 +134,9 @@ impl RunContext {
                 // A thread's DWORD exit code is in eax.
                 Ok(Ok(rax)) => rax as u32,
                 Ok(Err(stop)) => {
+                    // The run's end may not be reported while another
+                    // title thread still runs (run 33), so say it here.
+                    eprintln!("[native] a title thread {stop}");
                     threads.end.signal(stop.into());
                     0
                 }

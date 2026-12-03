@@ -302,14 +302,26 @@ struct Heap {
     start: u64,
 }
 
+/// The console's heap description (run 33): the PC's type, count, flags
+/// and node mask, then the memory the title gives the heap and its size,
+/// both zero when it gives none.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HeapDesc {
+    desc: [u32; 4],
+    address: u64,
+    bytes: u64,
+}
+
 /// `CreateDescriptorHeap(desc, riid, out)`: a heap whose descriptors live
-/// in zeroed host memory, its CPU and GPU start the same address, as on
-/// the console's one memory.
-// shortcut: the heap's memory is never freed, and the GPU does not read
-// it yet; the translator gives each heap a host heap (step 3).
+/// in the title's memory when it gives some (the title checks the start
+/// is that address), else in zeroed host memory. Its CPU and GPU start are
+/// the same address, as on the console's one memory.
+// shortcut: host memory made here is never freed, and the GPU does not
+// read a heap yet; the translator gives each heap a host heap (step 3).
 extern "win64" fn create_descriptor_heap(
     _this: *const Object,
-    desc: *const [u32; 4],
+    desc: *const HeapDesc,
     iid: *const [u8; 16],
     out: *mut *const c_void,
 ) -> u32 {
@@ -320,19 +332,25 @@ extern "win64" fn create_descriptor_heap(
     let Some(desc) = (unsafe { desc.as_ref() }).copied() else {
         return E_POINTER;
     };
-    let [heap_type, count, flags, _] = desc;
-    let size = count as usize * increment(heap_type) as usize;
-    let memory: &'static mut [u64] = Vec::leak(vec![0u64; size.div_ceil(8).max(1)]);
+    let [heap_type, count, flags, _] = desc.desc;
+    let start = if desc.address != 0 {
+        desc.address
+    } else {
+        let size = count as usize * increment(heap_type) as usize;
+        Vec::leak(vec![0u64; size.div_ceil(8).max(1)]).as_ptr() as u64
+    };
     with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
     eprintln!(
         "[graphics] descriptor heap made for interface {:02x?}: type {heap_type}, \
-         {count} descriptors, flags {flags:#x}",
-        bytes(iid)
+         {count} descriptors, flags {flags:#x}, title memory {:#x} ({:#x} bytes)",
+        bytes(iid),
+        desc.address,
+        desc.bytes
     );
     let heap: &'static Heap = Box::leak(Box::new(Heap {
         object: Object::new(&VTABLES[HEAP_KIND]),
-        desc,
-        start: memory.as_ptr() as u64,
+        desc: desc.desc,
+        start,
     }));
     // SAFETY: the title's out-pointer, not null.
     unsafe { *out = (heap as *const Heap).cast() };
@@ -368,14 +386,12 @@ extern "win64" fn heap_desc(a: *mut c_void, b: *mut c_void) -> *mut c_void {
 }
 
 /// `GetCPUDescriptorHandleForHeapStart()` and the GPU one: the heap's
-/// memory.
-extern "win64" fn heap_start(a: *mut c_void, b: *mut c_void) -> *mut c_void {
-    if let Some((heap, out)) = heap_and_buffer::<u64>(a, b) {
-        // SAFETY: the title's return buffer.
-        unsafe { *out = heap.start };
-        return out.cast();
-    }
-    std::ptr::null_mut()
+/// memory. The console returns the 8-byte handle in rax with the heap
+/// alone in rcx (run 33: rdx holds a stale lock word), so nothing is
+/// written through rdx.
+extern "win64" fn heap_start(this: *const Heap) -> u64 {
+    // SAFETY: only a heap's vtable has this method.
+    unsafe { (*this).start }
 }
 
 /// `CreateCommandQueue(desc, riid, out)`, at slot `SLOT`.
@@ -919,40 +935,54 @@ mod tests {
     }
 
     #[test]
-    fn a_descriptor_heap_answers_its_memory_in_either_argument_order() {
+    fn a_descriptor_heap_answers_its_start_in_rax_and_uses_title_memory() {
         let device: *const c_void = (&DEVICE as *const Object).cast();
         // SAFETY: the served slot's signature.
         let create: extern "win64" fn(
             *const Object,
-            *const [u32; 4],
+            *const HeapDesc,
             *const [u8; 16],
             *mut *const c_void,
         ) -> u32 = unsafe { std::mem::transmute(slot(device, CREATE_DESCRIPTOR_HEAP)) };
+        // SAFETY: the served slots' signature: the heap alone, the handle in rax.
+        let start = |heap: *const c_void, method| -> u64 {
+            let f: extern "win64" fn(*const c_void) -> u64 =
+                unsafe { std::mem::transmute(slot(heap, method)) };
+            f(heap)
+        };
         let mut heap = std::ptr::null();
-        let desc = [0, 64, 1, 1];
+        let desc = HeapDesc {
+            desc: [0, 64, 1, 1],
+            address: 0,
+            bytes: 0,
+        };
         assert_eq!(create(&DEVICE, &desc, &[0; 16], &mut heap), S_OK);
         assert_eq!(
             create(&DEVICE, std::ptr::null(), &[0; 16], &mut heap),
             E_POINTER
         );
-        let h = heap.cast_mut();
-        let (mut cpu, mut gpu) = (0u64, 0u64);
-        // The console's order (buffer, heap), then the PC's (heap, buffer).
-        let at = heap_start((&mut cpu as *mut u64).cast(), h);
-        assert_eq!(at, (&mut cpu as *mut u64).cast());
-        heap_start(h, (&mut gpu as *mut u64).cast());
-        assert!(cpu != 0 && cpu == gpu);
-        // 64 descriptors of 32 bytes, zeroed and writable.
+        let cpu = start(heap, GET_CPU_START);
+        assert!(cpu != 0 && cpu == start(heap, GET_GPU_START));
+        // No title memory: 64 descriptors of 32 bytes, zeroed and writable.
         // SAFETY: the heap's memory.
         unsafe {
             assert_eq!(*((cpu + 63 * 32) as *const u64), 0);
             *((cpu + 63 * 32) as *mut u64) = 5;
         }
         let mut got = [0u32; 4];
-        heap_desc((&mut got as *mut [u32; 4]).cast(), h);
-        assert_eq!(got, desc);
-        // Neither argument a heap: nothing written.
-        assert!(heap_start(device.cast_mut(), std::ptr::null_mut()).is_null());
+        heap_desc((&mut got as *mut [u32; 4]).cast(), heap.cast_mut());
+        assert_eq!(got, desc.desc);
+
+        // The title's own memory: the heap starts there (the title checks).
+        let memory = vec![0u64; 64 * 4];
+        let given = HeapDesc {
+            address: memory.as_ptr() as u64,
+            bytes: 64 * 32,
+            ..desc
+        };
+        assert_eq!(create(&DEVICE, &given, &[0; 16], &mut heap), S_OK);
+        assert_eq!(start(heap, GET_CPU_START), given.address);
+        assert_eq!(start(heap, GET_GPU_START), given.address);
     }
 
     #[test]
