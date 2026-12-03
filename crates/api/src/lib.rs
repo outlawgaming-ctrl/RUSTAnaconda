@@ -56,6 +56,7 @@ mod root_signature;
 #[cfg(windows)]
 mod runtime;
 mod shaders;
+mod sound;
 mod startup;
 mod storage;
 #[cfg(windows)]

@@ -33,7 +33,17 @@ extern "win64" fn co_create_instance(
     if class_id == Some(&MM_DEVICE_ENUMERATOR) {
         if let Some(created) = os::create(class, context, iid, out) {
             eprintln!("[com] audio device enumerator: the PC's, answered {created:#x}");
-            return created;
+            // SAFETY: the title's out-pointer, just written by the PC.
+            let made = unsafe { out.as_mut() }.filter(|_| created == 0);
+            match made {
+                // A PC with no active output gets the stand-in (run 54).
+                Some(made) if active_outputs(*made) == 0 => {
+                    release(*made);
+                    *made = crate::sound::enumerator();
+                }
+                _ => return created,
+            }
+            return 0;
         }
     }
     // SAFETY: the title's out-pointer, when not null.
@@ -47,6 +57,43 @@ extern "win64" fn co_create_instance(
     );
     with_run(|r| r.hatches.add(Hatch::ModuleNotServed));
     CLASS_NOT_REGISTERED
+}
+
+type Method = extern "system" fn(*const c_void, usize, usize, *mut *const c_void) -> u32;
+
+/// Slot `slot` of COM object `object`'s method table.
+fn method(object: *const c_void, slot: usize) -> Method {
+    // SAFETY: a live COM object, whose table holds at least `slot` + 1
+    // methods; every slot used here takes at most these arguments.
+    unsafe { std::mem::transmute::<usize, Method>(*(*(object as *const *const usize)).add(slot)) }
+}
+
+/// `Release` of COM object `object`.
+fn release(object: *const c_void) {
+    method(object, 2)(object, 0, 0, std::ptr::null_mut());
+}
+
+/// How many active render endpoints the PC's enumerator `enumerator`
+/// lists: `EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)`, then
+/// `GetCount`. Any failure counts as none.
+fn active_outputs(enumerator: *const c_void) -> u32 {
+    let mut collection: *const c_void = std::ptr::null();
+    if method(enumerator, 3)(enumerator, 0, 1, &mut collection) != 0 || collection.is_null() {
+        return 0;
+    }
+    let mut count = 0u32;
+    let got = method(collection, 3)(
+        collection,
+        &mut count as *mut u32 as usize,
+        0,
+        std::ptr::null_mut(),
+    );
+    release(collection);
+    if got == 0 {
+        count
+    } else {
+        0
+    }
 }
 
 #[cfg(windows)]
