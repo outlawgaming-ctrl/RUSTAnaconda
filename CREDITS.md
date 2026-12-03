@@ -134,3 +134,14 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   of `crates/shader` (`anaconda-shader`, design §5 step 5), to inflate the
   console shader packed in a shader container. No miniz_oxide code is
   copied into this repository.
+
+## Mesa register database (reference only)
+
+- Project: https://gitlab.freedesktop.org/mesa/mesa,
+  `src/amd/registers/gfx10-rsrc.json` (tag `mesa-24.0.0`)
+- Licence: MIT (Advanced Micro Devices, Inc. and Mesa contributors).
+- Use: the bit positions of the gfx10.3 buffer descriptor
+  (`SQ_BUF_RSRC_WORD1` and `SQ_BUF_RSRC_WORD3`, and the values
+  `GFX10_FORMAT_32_UINT` and `OOB_SELECT_STRUCTURED`) were read from it to
+  name the fields `crates/wave` (`anaconda-wave`, design §5 step 5) checks
+  in `memory.rs`. No Mesa code or file is copied into this repository.

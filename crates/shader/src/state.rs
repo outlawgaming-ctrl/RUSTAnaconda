@@ -5,6 +5,7 @@
 use anaconda_rdna::Export;
 use anaconda_wave::access::DWORD_BITS;
 use anaconda_wave::export::{Exported, Kind, SOURCES};
+use anaconda_wave::memory::Memory;
 use anaconda_wave::{Error, Wave64, LANES, SGPRS};
 use std::fmt;
 
@@ -131,6 +132,23 @@ impl Status {
     /// Every counter the shader sets has a case, so this is never stored
     /// either.
     pub(crate) const NO_CASE: u32 = u32::MAX - 3;
+}
+
+/// What a lowered shader binds as `memory` for waves given `memory`: the
+/// base address as a pair, the dwords' count, then the dwords. Never
+/// empty, so there is always a buffer to bind.
+///
+/// Panics when the memory has 2^32 dwords or more.
+pub fn memory_image(memory: &Memory) -> Vec<u32> {
+    let count = u32::try_from(memory.dwords.len()).expect("fewer than 2^32 dwords");
+    let base = [
+        memory.base as u32,
+        (memory.base >> DWORD_BITS) as u32,
+        count,
+    ];
+    base.into_iter()
+        .chain(memory.dwords.iter().copied())
+        .collect()
 }
 
 /// Why a wave's state holds no finished run.

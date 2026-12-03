@@ -23,14 +23,15 @@
 //! pixel shader's read of a flat attribute ([`input`]) and exports
 //! ([`export`]).
 //! Floating-point arithmetic, 16- and 64-bit vector
-//! operations, memory and SDWA are refused for now.
+//! operations, memory other than a scalar buffer load ([`memory`]) and SDWA
+//! are refused for now.
 //!
 //! Each instruction reads all its sources before it writes anything, as one
 //! wave64 instruction does, so a half never sees the other half's results
 //! of the same instruction.
 //!
 //! The rules it runs by are public ([`access`], [`scalar`], [`vector`],
-//! [`lanes`], [`input`], [`export`]): what an operand names, the opcode tables and the lane a
+//! [`lanes`], [`input`], [`export`], [`memory`]): what an operand names, the opcode tables and the lane a
 //! cross-lane operation reads. `anaconda-shader` lowers by them, so the
 //! shaders and their reference cannot come to differ on a rule.
 
@@ -41,6 +42,7 @@ mod error;
 pub mod export;
 pub mod input;
 pub mod lanes;
+pub mod memory;
 pub mod scalar;
 pub mod vector;
 
@@ -100,6 +102,8 @@ pub struct Wave64 {
     attributes: BTreeMap<(u8, u8), [u32; LANES]>,
     /// What the program exported, by target (see [`export`]).
     pub exports: BTreeMap<u8, export::Exported>,
+    /// The memory the wave reads (see [`memory`]).
+    pub memory: memory::Memory,
 }
 
 /// The VGPRs of one half: `vgprs[reg][lane]`, `lane` counted within the
@@ -192,6 +196,7 @@ impl Wave64 {
             halves: [half.clone(), half],
             attributes: BTreeMap::new(),
             exports: BTreeMap::new(),
+            memory: memory::Memory::default(),
         }
     }
 
@@ -254,12 +259,18 @@ impl Wave64 {
     /// it, which leaves only the refusals that depend on the wave's values
     /// ([`lanes::DPP8_INACTIVE_SOURCE`], [`lanes::PERMUTE_ACROSS_HALVES`],
     /// [`vector::MASK_BIT_OF_DISABLED_LANE`], [`vector::PACKED_NAN`],
-    /// [`input::NOT_THE_PRIM_MASK`] and [`export::REPEATED`]).
+    /// [`input::NOT_THE_PRIM_MASK`], [`export::REPEATED`],
+    /// [`memory::DESCRIPTOR`] and [`memory::NOT_GIVEN`]).
     ///
-    /// The first five need an active lane and the last an earlier export,
-    /// so running `inst` on a new wave finds exactly the others.
+    /// The first five need an active lane and [`export::REPEATED`] an
+    /// earlier export, so running `inst` on a new wave finds exactly the
+    /// others; a scalar load is asked for its own.
     pub fn refusal(inst: &Instruction) -> Option<Refusal> {
-        Wave64::new().execute(inst).err()
+        match inst.encoding {
+            // A scalar load reads its descriptor whatever EXEC holds.
+            Encoding::Smem => memory::ScalarLoad::of(inst, base_name(inst.info.name)).err(),
+            _ => Wave64::new().execute(inst).err(),
+        }
     }
 
     /// Runs one instruction.
@@ -276,6 +287,7 @@ impl Wave64 {
             Encoding::Ds => self.data_share(inst, name).map(|()| Flow::Next),
             Encoding::Vintrp => self.interpolate(inst, name).map(|()| Flow::Next),
             Encoding::Exp => self.export(inst).map(|()| Flow::Next),
+            Encoding::Smem => self.scalar_memory(inst, name).map(|()| Flow::Next),
             _ => Err(Refusal::Opcode),
         }
     }

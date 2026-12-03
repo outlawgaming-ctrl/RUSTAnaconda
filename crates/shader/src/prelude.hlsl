@@ -10,6 +10,9 @@
 // entry of that name gives; the two are compared lane by lane in the tests.
 
 RWStructuredBuffer<uint> waves : register(u0);
+// The memory every wave is given (see state.rs, memory_image): its base
+// address as a pair, its dwords' count, then the dwords.
+StructuredBuffer<uint> memory : register(t0);
 
 // The first dword of the wave this thread runs.
 static uint wave_base;
@@ -66,6 +69,37 @@ uint2 lane_mask(uint lane)
 {
     uint bit = 1u << (lane & 31u);
     return lane < HALF_LANES ? uint2(bit, 0u) : uint2(0u, bit);
+}
+
+// The base address of the buffer descriptor at SGPR `first`, as a pair,
+// with x of the result's third dword 1 when it is the one shape read.
+uint3 descriptor_base(uint first)
+{
+    bool raw = ld(first + 1u) >> STRIDE_SHIFT == STRIDE_ONE
+        && ld(first + 2u) == NO_BOUND && ld(first + 3u) == RAW_DWORDS;
+    return uint3(ld(first), ld(first + 1u) & BASE_HIGH, raw ? 1u : 0u);
+}
+
+// The pair `a` plus `b`.
+uint2 add_pair(uint2 a, uint b)
+{
+    uint low = a.x + b;
+    return uint2(low, a.y + (low < b ? 1u : 0u));
+}
+
+// The dword of the memory at `address`, with y 1 when it is given and
+// dword-aligned, else 0 and 0. A uint2 address has no 64-bit arithmetic.
+uint2 mem_dword(uint2 address)
+{
+    uint2 base = uint2(memory[0], memory[1]);
+    uint low = address.x - base.x;
+    uint high = address.y - base.y - (address.x < base.x ? 1u : 0u);
+    uint index = low / 4u;
+    bool given = high == 0u && (low & 3u) == 0u && index < memory[2];
+    // A root view has no bounds, and the compiler may run both sides of a
+    // branch, so the read itself never leaves the image.
+    uint value = memory[given ? 3u + index : 0u];
+    return given ? uint2(value, 1u) : uint2(0u, 0u);
 }
 
 // An export's source: each lane of `exec` the VGPR at `from`, and 0 in

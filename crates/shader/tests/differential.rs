@@ -87,6 +87,17 @@ fn a_shader_names_each_stop_as_the_interpreter_does() {
 }
 
 #[test]
+fn every_world_reads_its_memory_through_the_descriptor_it_builds() {
+    for (index, mut wave) in corpus::worlds().into_iter().enumerate() {
+        let dwords = wave.memory.dwords.clone();
+        wave.run(corpus::READ_MEMORY, u64::from(corpus::STEP_LIMIT))
+            .unwrap_or_else(|e| panic!("world {index}: {e}"));
+        let read = [wave.sgprs[4], wave.sgprs[5], wave.sgprs[0]];
+        assert_eq!(read, [dwords[64], dwords[255], dwords[0]], "world {index}");
+    }
+}
+
+#[test]
 fn the_worlds_differ_where_the_instructions_look() {
     let worlds = corpus::worlds();
     let execs: Vec<u64> = worlds.iter().map(|wave| wave.exec).collect();

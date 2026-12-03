@@ -6,7 +6,8 @@
 //! interpreter runs, every modifier, and every word it refuses.
 
 use anaconda_measure::{Hatch, HatchTally};
-use anaconda_shader::{lower, Lowered, Stop};
+use anaconda_shader::{lower, memory_image, Lowered, Stop};
+use anaconda_wave::memory::Memory;
 use anaconda_wave::{Wave64, HALF_LANES, LANES, SGPRS, VGPRS};
 
 /// The interpreter's tests: each `&[0x...]` in them is one instruction.
@@ -15,6 +16,25 @@ const INTERPRETER_TESTS: &str = include_str!("../../../wave/src/tests.rs");
 const ENDPGM: u32 = 0xbf81_0000;
 /// More steps than any program here takes, but the one that never ends.
 pub const STEP_LIMIT: u32 = 100;
+
+/// Builds a descriptor of the worlds' memory and reads three dwords
+/// through it (see [`FLOWS`]).
+pub const READ_MEMORY: &[u32] = &[
+    0xbe80_03ff,
+    0xffff_ff00,
+    0xbe81_03ff,
+    0x0001_0001,
+    0xbe82_03c1,
+    0xbe83_03ff,
+    0x1101_4fac,
+    0xf420_0100,
+    0xfa00_0100,
+    0xf420_0140,
+    0xfa00_03fc,
+    0xf420_0000,
+    0xfa00_0000,
+    ENDPGM,
+];
 
 /// Programs the interpreter's tests have no line for: what a wave does
 /// next over several instructions, and forms of operands and modifiers
@@ -144,6 +164,49 @@ pub const FLOWS: &[&[u32]] = &[
     &[0xf800_08cf, 0x0003_0201, 0xf800_08df, 0x0000_0000, ENDPGM],
     // v_cmpx narrows EXEC, then exp pos0: the lanes left export.
     &[0x7da8_00a0, 0xf800_08cf, 0x0003_0201, ENDPGM],
+    // A buffer descriptor for the worlds' memory in s[0:3] (s0 =
+    // 0xffffff00, s1 = 0x10001, s2 = -1, s3 = 0x11014fac), then
+    // s_buffer_load_dword s4 at 0x100 (past the low dword's carry), s5 at
+    // 0x3fc (the last dword) and s0 at 0 (over the descriptor's own first
+    // dword); then a load one past the end, one unaligned, and one through
+    // the descriptor with s3 changed.
+    READ_MEMORY,
+    &[
+        0xbe80_03ff,
+        0xffff_ff00,
+        0xbe81_03ff,
+        0x0001_0001,
+        0xbe82_03c1,
+        0xbe83_03ff,
+        0x1101_4fac,
+        0xf420_0100,
+        0xfa00_0400,
+        ENDPGM,
+    ],
+    &[
+        0xbe80_03ff,
+        0xffff_ff00,
+        0xbe81_03ff,
+        0x0001_0001,
+        0xbe82_03c1,
+        0xbe83_03ff,
+        0x1101_4fac,
+        0xf420_0100,
+        0xfa00_0001,
+        ENDPGM,
+    ],
+    &[
+        0xbe80_03ff,
+        0xffff_ff00,
+        0xbe81_03ff,
+        0x0001_0001,
+        0xbe82_03c1,
+        0xbe83_03ff,
+        0x1101_4fad,
+        0xf420_0100,
+        0xfa00_0100,
+        ENDPGM,
+    ],
     // 64-bit results onto their own sources: s_and_b64 s[4:5], s[4:5],
     // s[6:7]; s_lshl_b64 s[6:7], s[6:7], s2; s_not_b64 s[8:9], s[8:9].
     &[0x8784_0604, 0x8f86_0206, 0xbe88_0808, ENDPGM],
@@ -279,6 +342,16 @@ const WORLDS: &[(u64, u64, bool, Fill)] = &[
     }),
 ];
 
+/// The memory every world is given: 256 dwords from an address whose low
+/// dword carries 0x100 bytes in, as the descriptor programs of [`FLOWS`]
+/// name it.
+fn memory() -> Memory {
+    Memory {
+        base: 0x1_ffff_ff00,
+        dwords: (0..256).map(scrambled).collect(),
+    }
+}
+
 /// The attribute channels the worlds give values: the ones the
 /// interpreter's tests read but attr0.y, which reads as never set.
 const ATTRIBUTES: [(u8, u8); 2] = [(0, 0), (1, 1)];
@@ -295,6 +368,7 @@ pub fn worlds() -> Vec<Wave64> {
             // Every other world is a pixel shader's wave that has copied
             // its primitive mask to M0; the rest have another mask there.
             wave.prim_mask = wave.m0 ^ (index % 2) as u32;
+            wave.memory = memory();
             for (attr, chan) in ATTRIBUTES {
                 for lane in 0..LANES {
                     let value = fill(VGPRS + usize::from(attr * 4 + chan), lane);
@@ -320,18 +394,19 @@ pub fn worlds() -> Vec<Wave64> {
 /// shader, and compares all a wave holds and how its run ended.
 ///
 /// `run` runs a shader on the waves whose states are given end to end, one
-/// thread a wave, and gives the states back.
+/// thread a wave, with the memory image given, and gives the states back.
 // Only the WARP test has something to run a shader on.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn check_all(mut run: impl FnMut(&Lowered, &[u32], usize) -> Vec<u32>) {
+pub fn check_all(mut run: impl FnMut(&Lowered, &[u32], &[u32], usize) -> Vec<u32>) {
     let worlds = worlds();
+    let image = memory_image(&memory());
     for program in programs() {
         let lowered = lower(&program, STEP_LIMIT);
         let before: Vec<u32> = worlds
             .iter()
             .flat_map(|world| lowered.layout.store(world))
             .collect();
-        let after = run(&lowered, &before, worlds.len());
+        let after = run(&lowered, &before, &image, worlds.len());
         assert_eq!(after.len(), before.len(), "{program:#x?}: states back");
 
         let tally = HatchTally::new();

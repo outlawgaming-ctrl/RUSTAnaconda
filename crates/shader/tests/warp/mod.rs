@@ -17,21 +17,24 @@ use windows::core::{s, Interface, PCSTR};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12SerializeRootSignature, ID3D12CommandAllocator, ID3D12GraphicsCommandList,
+    D3D12SerializeRootSignature, ID3D12CommandAllocator, ID3D12Device, ID3D12GraphicsCommandList,
     ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature, D3D12_COMMAND_LIST_TYPE_DIRECT,
     D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
     D3D12_HEAP_TYPE_UPLOAD, D3D12_RANGE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
     D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
     D3D12_ROOT_DESCRIPTOR, D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0,
-    D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_SIGNATURE_DESC, D3D12_ROOT_SIGNATURE_FLAG_NONE,
-    D3D12_SHADER_BYTECODE, D3D12_SHADER_VISIBILITY_ALL, D3D_ROOT_SIGNATURE_VERSION_1,
+    D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_SIGNATURE_DESC,
+    D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_SHADER_BYTECODE, D3D12_SHADER_VISIBILITY_ALL,
+    D3D_ROOT_SIGNATURE_VERSION_1,
 };
 
 /// Bytes in a dword.
 const DWORD: usize = 4;
-/// The root parameter of the shader's one binding, `waves` (u0).
+/// The root parameters of the shader's bindings: `waves` (u0) and
+/// `memory` (t0).
 const WAVES: u32 = 0;
+const MEMORY: u32 = 1;
 
 #[test]
 fn every_program_leaves_each_wave_as_the_interpreter_does() {
@@ -50,7 +53,9 @@ fn every_program_leaves_each_wave_as_the_interpreter_does() {
         })
         .collect();
     assert!(refused.is_empty(), "{}", refused.join("\n"));
-    corpus::check_all(|lowered, before, waves| run(&gpu, &root, lowered, before, waves));
+    corpus::check_all(|lowered, before, image, waves| {
+        run(&gpu, &root, lowered, before, image, waves)
+    });
 }
 
 /// A blob's bytes.
@@ -61,10 +66,11 @@ fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
     }
 }
 
-/// The root signature of a lowered shader: `waves`, a UAV in the root.
+/// The root signature of a lowered shader: `waves`, a UAV, and `memory`,
+/// an SRV, both in the root.
 fn root_signature(gpu: &GpuContext) -> ID3D12RootSignature {
-    let waves = D3D12_ROOT_PARAMETER {
-        ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+    let parameter = |kind| D3D12_ROOT_PARAMETER {
+        ParameterType: kind,
         Anonymous: D3D12_ROOT_PARAMETER_0 {
             Descriptor: D3D12_ROOT_DESCRIPTOR {
                 ShaderRegister: 0,
@@ -73,9 +79,13 @@ fn root_signature(gpu: &GpuContext) -> ID3D12RootSignature {
         },
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
     };
+    let parameters = [
+        parameter(D3D12_ROOT_PARAMETER_TYPE_UAV),
+        parameter(D3D12_ROOT_PARAMETER_TYPE_SRV),
+    ];
     let desc = D3D12_ROOT_SIGNATURE_DESC {
-        NumParameters: 1,
-        pParameters: &waves,
+        NumParameters: parameters.len() as u32,
+        pParameters: parameters.as_ptr(),
         NumStaticSamplers: 0,
         pStaticSamplers: std::ptr::null(),
         Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
@@ -146,13 +156,15 @@ fn pipeline(
     unsafe { gpu.device().CreateComputePipelineState(&desc) }.unwrap()
 }
 
-/// Runs `lowered` on the `waves` waves of `before`, one thread a wave, and
-/// gives their states back: uploaded, run in place, and read back.
+/// Runs `lowered` on the `waves` waves of `before`, one thread a wave, with
+/// the memory `image`, and gives their states back: uploaded, run in place,
+/// and read back.
 fn run(
     gpu: &GpuContext,
     root: &ID3D12RootSignature,
     lowered: &Lowered,
     before: &[u32],
+    image: &[u32],
     waves: usize,
 ) -> Vec<u32> {
     let device = gpu.device();
@@ -166,15 +178,9 @@ fn run(
     let buffer =
         |heap, state| committed(device, heap, &buffer_desc(bytes as u64), state, None).unwrap();
 
-    let upload = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-    let mut mapped = std::ptr::null_mut();
-    // SAFETY: the buffer is `bytes` long, mapped until Unmap, and `before`
-    // is that long.
-    unsafe {
-        upload.Map(0, Some(&none), Some(&mut mapped)).unwrap();
-        std::ptr::copy_nonoverlapping(before.as_ptr(), mapped as *mut u32, before.len());
-        upload.Unmap(0, Some(&all));
-    }
+    let upload = uploaded(device, before);
+    // The shader reads the memory where it was uploaded.
+    let memory = uploaded(device, image);
     let mut desc = buffer_desc(bytes as u64);
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     let states: ID3D12Resource = committed(
@@ -203,6 +209,7 @@ fn run(
         list.SetComputeRootSignature(root);
         list.SetPipelineState(&pipeline);
         list.SetComputeRootUnorderedAccessView(WAVES, states.GetGPUVirtualAddress());
+        list.SetComputeRootShaderResourceView(MEMORY, memory.GetGPUVirtualAddress());
         list.Dispatch(waves as u32, 1, 1);
         list.ResourceBarrier(&[transition(
             &states,
@@ -230,4 +237,32 @@ fn run(
         readback.Unmap(0, Some(&none));
         after
     }
+}
+
+/// A buffer in an upload heap holding `dwords`.
+fn uploaded(device: &ID3D12Device, dwords: &[u32]) -> ID3D12Resource {
+    let bytes = std::mem::size_of_val(dwords);
+    let buffer = committed(
+        device,
+        D3D12_HEAP_TYPE_UPLOAD,
+        &buffer_desc(bytes as u64),
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+        None,
+    )
+    .unwrap();
+    let mut mapped = std::ptr::null_mut();
+    let all = D3D12_RANGE {
+        Begin: 0,
+        End: bytes,
+    };
+    // SAFETY: the buffer is `bytes` long, mapped until Unmap, and `dwords`
+    // is that long.
+    unsafe {
+        buffer
+            .Map(0, Some(&D3D12_RANGE::default()), Some(&mut mapped))
+            .unwrap();
+        std::ptr::copy_nonoverlapping(dwords.as_ptr(), mapped as *mut u32, dwords.len());
+        buffer.Unmap(0, Some(&all));
+    }
+    buffer
 }

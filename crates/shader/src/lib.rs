@@ -31,13 +31,14 @@ pub mod container;
 mod emit;
 mod state;
 
-pub use state::{Layout, Slot, Stop};
+pub use state::{memory_image, Layout, Slot, Stop};
 
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_rdna::ErrorKind;
 use anaconda_wave::lanes::{
     BANK_LANES, DPP8_LANES, PERMLANE_SELECT_BITS, PERMUTE_LANE_BYTES, ROW_LANES,
 };
+use anaconda_wave::memory::{BASE_HIGH, NO_BOUND, RAW_DWORDS, STRIDE_ONE, STRIDE_SHIFT};
 use anaconda_wave::scalar::NOT_FOUND;
 use anaconda_wave::{Error, HALF_LANES, LANES, QUAD_LANES};
 use emit::{Emitter, NO_LANE};
@@ -82,9 +83,11 @@ pub struct Cost {
 /// A program as a host shader.
 #[derive(Clone, Debug)]
 pub struct Lowered {
-    /// The shader: HLSL for [`PROFILE`], entry point [`ENTRY`]. Its one
-    /// binding is `RWStructuredBuffer<uint> waves : register(u0)`, the
-    /// waves' states end to end; thread `x` of a dispatch runs wave `x`.
+    /// The shader: HLSL for [`PROFILE`], entry point [`ENTRY`]. Its
+    /// bindings are `RWStructuredBuffer<uint> waves : register(u0)`, the
+    /// waves' states end to end, and `StructuredBuffer<uint> memory :
+    /// register(t0)`, the memory every wave is given
+    /// ([`memory_image`]); thread `x` of a dispatch runs wave `x`.
     pub hlsl: String,
     /// Where the shader keeps a wave's registers.
     pub layout: Layout,
@@ -137,6 +140,11 @@ pub fn lower(program: &[u32], step_limit: u32) -> Lowered {
         ("STEP_LIMITED", Status::STEP_LIMIT as usize),
         ("RUNNING", Status::RUNNING as usize),
         ("NO_CASE", Status::NO_CASE as usize),
+        ("STRIDE_SHIFT", STRIDE_SHIFT as usize),
+        ("STRIDE_ONE", STRIDE_ONE as usize),
+        ("NO_BOUND", NO_BOUND as usize),
+        ("RAW_DWORDS", RAW_DWORDS as usize),
+        ("BASE_HIGH", BASE_HIGH as usize),
     ] {
         let _ = writeln!(text, "static const uint {name} = {value}u;");
     }
