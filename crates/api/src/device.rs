@@ -12,7 +12,8 @@
 //! `GetCustomHeapProperties`, and slot 73 the console's command list
 //! creation, which takes a 16-byte description. A command list serves
 //! `Close` (slot 9). Run 26's showed slots 78 and 79 set the frame interval
-//! and schedule frame events; both are taken. Every other method of every object is counted, and
+//! and schedule frame events; both are taken. Run 27's showed slot 15 is
+//! `GetDescriptorHandleIncrementSize`, as on the PC. Every other method of every object is counted, and
 //! named once on stderr with its first call's arguments.
 //!
 //! The console's graphics objects keep their reference count in the object
@@ -74,6 +75,9 @@ const CLOSE: usize = 9;
 /// `(event kind, offset in microseconds, allowed periods, flags)`. The title
 /// breaks when the second fails.
 const SET_FRAME_INTERVAL: usize = 78;
+/// `GetDescriptorHandleIncrementSize(type)`, as on the PC; run 27's call
+/// sites ask for types 0 to 4 and size the title's descriptor heaps by it.
+const GET_DESCRIPTOR_HANDLE_INCREMENT_SIZE: usize = 15;
 const SCHEDULE_FRAME_EVENT: usize = 79;
 /// The console's second queue creation, with the queue interface.
 // shortcut: taken as a queue creation from its arguments in run 22; check
@@ -305,6 +309,28 @@ extern "win64" fn close(_this: *const Object) -> u32 {
     S_OK
 }
 
+/// `GetDescriptorHandleIncrementSize(type)`: the console GPU's own
+/// descriptor sizes for the two shader-visible types (an image resource
+/// descriptor is 32 bytes, a sampler 16), so descriptors the title writes
+/// itself keep their layout.
+// shortcut: render target, depth and the console's type 4 get 32 bytes,
+// room for the host's own handle, counted; take them from the console's
+// documented sizes when the translator serves those views (step 3).
+extern "win64" fn get_descriptor_handle_increment_size(
+    _this: *const Object,
+    heap_type: u32,
+) -> u32 {
+    const SAMPLER: u32 = 1;
+    if heap_type == SAMPLER {
+        16
+    } else {
+        if heap_type != 0 {
+            with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+        }
+        32
+    }
+}
+
 /// The device's frame interval, taken and named.
 // shortcut: taken and not paced, counted; the host raises no frame events
 // at the interval yet. Pace frames from it when present is served (step 3).
@@ -364,6 +390,7 @@ const fn device_vtable() -> Vtable {
     v.0[GET_CUSTOM_HEAP_PROPERTIES] = get_custom_heap_properties as *const ();
     v.0[CREATE_COMMAND_LIST_X] = create_command_list as *const ();
     v.0[SET_FRAME_INTERVAL] = set_frame_interval as *const ();
+    v.0[GET_DESCRIPTOR_HANDLE_INCREMENT_SIZE] = get_descriptor_handle_increment_size as *const ();
     v.0[SCHEDULE_FRAME_EVENT] = schedule_frame_event as *const ();
     v
 }
@@ -657,5 +684,15 @@ mod tests {
                 unsafe { std::mem::transmute(slot(device, n)) };
             assert_eq!(f(&DEVICE, 0, 33_333, 3, 0), S_OK, "{n}");
         }
+    }
+
+    #[test]
+    fn descriptor_sizes_are_the_console_gpu_s() {
+        let device: *const c_void = (&DEVICE as *const Object).cast();
+        // SAFETY: the served slot's signature.
+        let size: extern "win64" fn(*const Object, u32) -> u32 =
+            unsafe { std::mem::transmute(slot(device, GET_DESCRIPTOR_HANDLE_INCREMENT_SIZE)) };
+        let sizes: Vec<u32> = (0..5).map(|t| size(&DEVICE, t)).collect();
+        assert_eq!(sizes, [32, 16, 32, 32, 32]);
     }
 }
