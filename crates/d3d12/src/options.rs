@@ -15,6 +15,8 @@ pub const DEBUG_SWITCH: &str = "ANACONDA_D3D12_DEBUG";
 pub const TITLE_MEMORY_SWITCH: &str = "ANACONDA_TITLE_MEMORY_OPEN";
 /// Switch making host draw pipelines as the title makes graphics pipelines.
 pub const DRAW_PIPELINES_SWITCH: &str = "ANACONDA_DRAW_PIPELINES";
+/// Switch recording the title's command lists for replay.
+pub const DRAW_REPLAY_SWITCH: &str = "ANACONDA_DRAW_REPLAY";
 
 /// How frames reach the window, from [`PRESENTER_SWITCH`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +95,9 @@ pub struct Options {
     pub title_memory: Opening,
     /// Whether host draw pipelines are made, from [`DRAW_PIPELINES_SWITCH`].
     pub draw_pipelines: bool,
+    /// Whether the title's command lists are recorded for replay, from
+    /// [`DRAW_REPLAY_SWITCH`].
+    pub draw_replay: bool,
 }
 
 impl Options {
@@ -113,6 +118,7 @@ impl Options {
             debug: switches.flag(DEBUG_SWITCH),
             title_memory,
             draw_pipelines: switches.flag(DRAW_PIPELINES_SWITCH),
+            draw_replay: switches.flag(DRAW_REPLAY_SWITCH),
         })
     }
 }
@@ -158,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_d3d12_with_vsync_no_debug_layer_first_use_opening_and_no_draw_pipelines() {
+    fn defaults_are_d3d12_with_vsync_no_debug_layer_first_use_opening_and_no_draws() {
         assert_eq!(
             Options::from_switches(&Switches::defaults()),
             Ok(Options {
@@ -167,6 +173,7 @@ mod tests {
                 debug: false,
                 title_memory: Opening::FirstUse,
                 draw_pipelines: false,
+                draw_replay: false,
             })
         );
     }
@@ -179,6 +186,7 @@ mod tests {
             (DEBUG_SWITCH, "1"),
             (TITLE_MEMORY_SWITCH, "commit"),
             (DRAW_PIPELINES_SWITCH, "1"),
+            (DRAW_REPLAY_SWITCH, "1"),
         ]);
         assert_eq!(
             Options::from_switches(&s),
@@ -188,6 +196,7 @@ mod tests {
                 debug: true,
                 title_memory: Opening::AtCommit,
                 draw_pipelines: true,
+                draw_replay: true,
             })
         );
     }
@@ -207,6 +216,16 @@ mod tests {
             switch.map(|s| s.kind),
             Some(Kind::Compare { delete_in_step: 3 })
         ));
+    }
+
+    #[test]
+    fn draw_replay_is_a_hatch_with_a_deletion_step() {
+        let s = switches(&[(DRAW_REPLAY_SWITCH, "1")]);
+        let banner = s.banner();
+        assert!(
+            banner.contains("ANACONDA_DRAW_REPLAY=1  ESCAPE HATCH, deleted in step 3"),
+            "{banner}"
+        );
     }
 
     #[test]

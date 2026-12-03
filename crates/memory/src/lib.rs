@@ -82,9 +82,10 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
         false
     }
 
-    /// Whether this GPU replays the title's command lists
-    /// (docs/shader-draw-form.md §9.6). While it does not, list methods stay
-    /// unserved and nothing is recorded.
+    /// Whether the title's command lists are recorded for this GPU to
+    /// replay (docs/shader-draw-form.md §9.5, §9.6; `ANACONDA_DRAW_REPLAY`).
+    /// While it does not, list methods stay unserved and nothing is
+    /// recorded.
     fn replays_lists(&self) -> bool {
         false
     }

@@ -11,8 +11,10 @@
 //! of its kind. Run 25's call sites showed two more: slot 26 is
 //! `GetCustomHeapProperties`, and slot 73 the console's command list
 //! creation, which takes a 16-byte description. A command list serves
-//! `Close` (slot 9). Run 26's showed slots 78 and 79 set the frame interval
-//! and schedule frame events; both are taken. Run 27's showed slot 15 is
+//! `Close` (slot 9), its reset (slot 139) and, while lists are recorded,
+//! the state methods of the `list` module. Run 26's showed slots 78 and 79
+//! set the frame interval and schedule frame events; both are taken. Run
+//! 27's showed slot 15 is
 //! `GetDescriptorHandleIncrementSize`, as on the PC. Run 30's showed slot
 //! 133 makes a resource at an address; a resource serves `Map`, `Unmap` and
 //! `GetGPUVirtualAddress` (slots 8, 9 and 11). Run 32's showed slot 14 is
@@ -45,6 +47,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+mod list;
 mod trace;
 
 const S_OK: u32 = 0;
@@ -187,6 +190,28 @@ const GET_CPU_START: usize = 9;
 const GET_GPU_START: usize = 10;
 /// A command list's `Close`.
 const CLOSE: usize = 9;
+/// List methods served (docs/shader-draw-form.md §9.2): run 62 settled each
+/// signature and run 63 or run 68 read each call site.
+/// `RSSetViewports(u32 count, *const D3D12_VIEWPORT)`.
+const RS_SET_VIEWPORTS: usize = 21;
+/// `RSSetScissorRects(u32 count, *const RECT)`.
+const RS_SET_SCISSOR_RECTS: usize = 22;
+/// `OMSetBlendFactor(*const [f32; 4])`.
+const OM_SET_BLEND_FACTOR: usize = 23;
+/// `SetPipelineState(pipeline object)`.
+const SET_PIPELINE_STATE: usize = 25;
+/// `OMSetRenderTargets(u32 count, *const CPU handle, BOOL single range,
+/// *const CPU handle or null)`, PC slot 46.
+const OM_SET_RENDER_TARGETS: usize = 50;
+/// `SetDescriptorHeaps(u32 count, *const *heap)`, PC slot 28 (run 68).
+const SET_DESCRIPTOR_HEAPS: usize = 32;
+/// `SetComputeRootSignature(root signature object)`, PC slot 29 (run 68).
+const SET_COMPUTE_ROOT_SIGNATURE: usize = 33;
+/// `SetGraphicsRootSignature(root signature object)`, PC slot 30 (run 68).
+const SET_GRAPHICS_ROOT_SIGNATURE: usize = 34;
+/// `ClearRenderTargetView(CPU handle, *const [f32; 4], u32 rects, *const
+/// RECT)`, PC slot 48 (run 68).
+const CLEAR_RENDER_TARGET_VIEW: usize = 52;
 /// The console's frame pacing, read from run 26's call sites:
 /// `(output, interval in microseconds, period in intervals, flags)` (the
 /// title passes 33 333 us, a 30 Hz interval, with period 3 or 2), then
@@ -1285,19 +1310,18 @@ extern "win64" fn create_command_list(
         "description {:02x?}, allocator {allocator:p}, state {state:p}",
         bytes(desc)
     );
-    made(LIST_KIND, iid, detail, out)
+    made_as(LIST_KIND, iid, detail, out, list::List::new)
 }
 
-/// A command list's `Close()`: it records nothing, so there is nothing to
-/// end.
+/// A command list's `Close()`: the recording is kept for the queue.
 extern "win64" fn close(this: *const Object) -> u32 {
     closed(this, CLOSE)
 }
 
-/// The console's list reset: a list records nothing, so there is nothing
-/// to drop.
-extern "win64" fn reset(this: *const Object) -> u32 {
-    closed(this, LIST_RESET_X)
+/// The console's list reset: the recording is dropped.
+extern "win64" fn reset(this: *const list::List) -> u32 {
+    list::clear(this);
+    closed(this.cast(), LIST_RESET_X)
 }
 
 /// A close or reset (method `slot`) of the list `this`. Each one is checked
@@ -1501,6 +1525,15 @@ const fn list_vtable() -> Vtable {
     let mut v = kind_vtable::<LIST_KIND>();
     v.0[CLOSE] = close as *const ();
     v.0[LIST_RESET_X] = reset as *const ();
+    v.0[RS_SET_VIEWPORTS] = list::set_viewports as *const ();
+    v.0[RS_SET_SCISSOR_RECTS] = list::set_scissor_rects as *const ();
+    v.0[OM_SET_BLEND_FACTOR] = list::set_blend_factor as *const ();
+    v.0[SET_PIPELINE_STATE] = list::set_pipeline_state as *const ();
+    v.0[OM_SET_RENDER_TARGETS] = list::set_render_targets as *const ();
+    v.0[SET_DESCRIPTOR_HEAPS] = list::set_descriptor_heaps as *const ();
+    v.0[SET_COMPUTE_ROOT_SIGNATURE] = list::set_compute_root_signature as *const ();
+    v.0[SET_GRAPHICS_ROOT_SIGNATURE] = list::set_graphics_root_signature as *const ();
+    v.0[CLEAR_RENDER_TARGET_VIEW] = list::clear_render_target_view as *const ();
     v
 }
 
@@ -1696,7 +1729,7 @@ mod tests {
     }
 
     /// Calls so far of method `n` of `kind`.
-    fn calls(kind: usize, n: usize) -> u32 {
+    pub(super) fn calls(kind: usize, n: usize) -> u32 {
         trace::CALLS[kind][n].load(Ordering::Relaxed)
     }
 
@@ -1750,19 +1783,16 @@ mod tests {
     }
 
     #[test]
-    fn a_close_and_a_reset_are_counted_apart() {
-        let list = Object::new(&VTABLES[LIST_KIND]);
-        let resets = calls(LIST_KIND, LIST_RESET_X);
+    fn a_close_is_counted_and_a_list_is_known_by_its_vtable() {
+        let typed = list::List::new(Object::new(&VTABLES[LIST_KIND]));
+        let list: *const Object = (&typed as *const list::List).cast();
         let closes = calls(LIST_KIND, CLOSE);
-        assert_eq!(close(&list), S_OK);
-        // Other tests close lists too, so a close only rises; no other
-        // test resets one.
+        assert_eq!(close(list), S_OK);
+        // Other tests close lists too, so a close only rises. The list
+        // module's test counts the reset apart from it.
         assert!(calls(LIST_KIND, CLOSE) > closes);
-        assert_eq!(calls(LIST_KIND, LIST_RESET_X), resets);
-        assert_eq!(reset(&list), S_OK);
-        assert_eq!(calls(LIST_KIND, LIST_RESET_X), resets + 1);
         // A list is known by its vtable, and nothing else is one.
-        assert!(is_kind((&list as *const Object).cast(), LIST_KIND));
+        assert!(is_kind(list.cast(), LIST_KIND));
         assert!(!is_kind((&DEVICE as *const Object).cast(), LIST_KIND));
         assert!(!is_kind(std::ptr::null(), LIST_KIND));
     }
