@@ -35,6 +35,8 @@ use crate::shaders;
 use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
 use anaconda_native::{with_run, HostTable};
+use anaconda_texture::format::texel;
+use anaconda_texture::{Description, Layout, Rows, DESCRIPTION_BYTES};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -864,35 +866,103 @@ extern "win64" fn register_page_range(
     S_OK
 }
 
-/// The console's texture computer: `XGCreateTextureComputer(desc, out)`,
-/// the description 48 bytes (run 37's call site).
-// shortcut: the computer copies nothing, so texture data the title uploads
-// through it stays zero; the translator lays textures out (step 3).
-extern "win64" fn xg_create_texture_computer(
-    desc: *const [u8; 48],
-    out: *mut *const c_void,
-) -> u32 {
-    made(
-        TEXTURE_COMPUTER_KIND,
-        std::ptr::null(),
-        format!("description {:02x?}", bytes(desc)),
-        out,
-    )
+/// A texture computer: the object, then the description it was made for.
+#[repr(C)]
+struct TextureComputer {
+    object: Object,
+    desc: [u8; DESCRIPTION_BYTES],
 }
 
-/// A texture computer's copy into one subresource: taken and counted.
-extern "win64" fn copy_into_subresource(
-    _this: *const Object,
-    _destination: *mut c_void,
-    _plane: u32,
-    _subresource: u32,
-    _source: *const c_void,
-    _row_pitch: u64,
-    _slice_pitch: u64,
+/// The console's texture computer: `XGCreateTextureComputer(desc, out)`
+/// (run 37's call site).
+// shortcut: the computer answers no size or offset question yet, and copies
+// only into the rows layout (layout 0 or mode 0); a texture in another mode
+// gets no data, counted. It takes the console's layout rules when
+// `anaconda-texture` holds them (step 6).
+extern "win64" fn xg_create_texture_computer(
+    desc: *const [u8; DESCRIPTION_BYTES],
+    out: *mut *const c_void,
 ) -> u32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
     with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+    eprintln!(
+        "[graphics] {} made for interface None, description {:02x?}",
+        KINDS[TEXTURE_COMPUTER_KIND],
+        bytes(desc)
+    );
+    let computer: &'static TextureComputer = Box::leak(Box::new(TextureComputer {
+        object: Object::new(&VTABLES[TEXTURE_COMPUTER_KIND]),
+        desc: bytes(desc).unwrap_or([0; DESCRIPTION_BYTES]),
+    }));
+    // SAFETY: the title's out-pointer, not null.
+    unsafe { *out = (computer as *const TextureComputer).cast() };
     S_OK
 }
+
+/// A texture computer's copy into one subresource: the source's rows go to
+/// the subresource's place in the packed rows at `destination`, the
+/// resource's first byte. A copy that cannot be done (a layout that is not
+/// rows, a format with no size, a second plane, a subresource the texture
+/// does not have, pitches smaller than the rows) copies nothing, is named
+/// on stderr and is counted.
+extern "win64" fn copy_into_subresource(
+    this: *const TextureComputer,
+    destination: *mut u8,
+    plane: u32,
+    subresource: u32,
+    source: *const u8,
+    row_pitch: u64,
+    slice_pitch: u64,
+) -> u32 {
+    // SAFETY: an object `xg_create_texture_computer` made.
+    let desc = Description::from_bytes(unsafe { &(*this).desc });
+    let place = match (Layout::from_field(desc.layout), texel(desc.format)) {
+        (Ok(Layout::Unspecified | Layout::Mode(ROWS_MODE)), Some(texel)) if plane == 0 => {
+            Rows::new(&desc, texel).subresource(subresource)
+        }
+        _ => None,
+    };
+    let lengths = place.and_then(|place| {
+        // A slice is at most `isize::MAX` bytes.
+        let len = |bytes: u64| isize::try_from(bytes).ok().map(isize::unsigned_abs);
+        let source_len = len(place.source_len(row_pitch, slice_pitch)?)?;
+        let end = len(place.offset.checked_add(place.size())?)?;
+        Some((place, source_len, end))
+    });
+    let Some((place, source_len, end)) = lengths.filter(|_| !destination.is_null()) else {
+        with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+        eprintln!(
+            "[graphics] texture computer copy not done: plane {plane}, subresource \
+             {subresource}, row pitch {row_pitch:#x}, slice pitch {slice_pitch:#x}, {desc:?}"
+        );
+        return S_OK;
+    };
+    if source_len == 0 {
+        return S_OK;
+    }
+    if source.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: the title's source holds its rows at the pitches it gave, and
+    // its destination holds the resource, whose size it had from this
+    // program (`footprint`, the same packed rows).
+    let (source, resource) = unsafe {
+        (
+            std::slice::from_raw_parts(source, source_len),
+            std::slice::from_raw_parts_mut(destination, end),
+        )
+    };
+    place
+        .copy_in(source, row_pitch, slice_pitch, resource)
+        .expect("the lengths are the subresource's own");
+    S_OK
+}
+
+/// The console mode whose order is rows: what `XGSuggestSwizzleMode`
+/// answers.
+const ROWS_MODE: u8 = 0;
 
 /// `XGSuggestSwizzleMode(..)`: the linear mode (0), written to its out
 /// value (run 37: the third argument), counted.
@@ -900,7 +970,7 @@ extern "win64" fn xg_suggest_swizzle_mode(_a: usize, _b: usize, out: *mut u32) -
     with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
     // SAFETY: the title's out value, when not null.
     if let Some(out) = unsafe { out.as_mut() } {
-        *out = 0;
+        *out = u32::from(ROWS_MODE);
     }
     S_OK
 }
@@ -1785,23 +1855,48 @@ mod tests {
             E_INVALIDARG
         );
 
+        // A 2 x 2 R8 (61) texture with two mips, in the rows mode (0x100).
+        let mut desc = [0u8; DESCRIPTION_BYTES];
+        (desc[0], desc[16], desc[24], desc[30], desc[32]) = (3, 2, 2, 2, 61);
+        desc[44..48].copy_from_slice(&0x100u32.to_le_bytes());
         let mut computer = null;
-        assert_eq!(xg_create_texture_computer(&[0; 48], &mut computer), S_OK);
-        assert!(xg_create_texture_computer(&[0; 48], std::ptr::null_mut()) == E_POINTER);
+        assert_eq!(xg_create_texture_computer(&desc, &mut computer), S_OK);
+        assert!(xg_create_texture_computer(&desc, std::ptr::null_mut()) == E_POINTER);
         // SAFETY: slot 8's signature.
-        let copy: extern "win64" fn(
-            *const Object,
-            *mut c_void,
-            u32,
-            u32,
-            *const c_void,
-            u64,
-            u64,
-        ) -> u32 = unsafe { std::mem::transmute(slot(computer, COPY_INTO_SUBRESOURCE)) };
+        let copy: extern "win64" fn(*const c_void, *mut u8, u32, u32, *const u8, u64, u64) -> u32 =
+            unsafe { std::mem::transmute(slot(computer, COPY_INTO_SUBRESOURCE)) };
+        // Mip 0's rows are 3 apart in the source; mip 1 is the fifth byte.
+        let (source, mut resource) = ([1u8, 2, 0xee, 3, 4], [0u8; 6]);
+        let to = resource.as_mut_ptr();
+        assert_eq!(copy(computer, to, 0, 0, source.as_ptr(), 3, 0), S_OK);
+        assert_eq!(copy(computer, to, 0, 1, [5u8].as_ptr(), 1, 0), S_OK);
+        assert_eq!(resource, [1, 2, 3, 4, 5, 0]);
+        let wrong = [9u8; 5];
+        // Not done, and nothing written: a subresource it does not have, a
+        // second plane, a row pitch below a row, no destination.
+        assert_eq!(copy(computer, to, 0, 2, wrong.as_ptr(), 3, 0), S_OK);
+        assert_eq!(copy(computer, to, 1, 0, wrong.as_ptr(), 3, 0), S_OK);
+        assert_eq!(copy(computer, to, 0, 0, wrong.as_ptr(), 1, 0), S_OK);
         assert_eq!(
-            copy(computer.cast(), std::ptr::null_mut(), 0, 3, null, 256, 0),
+            copy(computer, std::ptr::null_mut(), 0, 0, wrong.as_ptr(), 3, 0),
             S_OK
         );
+        assert_eq!(copy(computer, to, 0, 0, std::ptr::null(), 3, 0), E_POINTER);
+        // Nor a texture past the largest slice: 2^63 R8 texels in a row.
+        let mut huge = desc;
+        (huge[16], huge[23], huge[24], huge[30]) = (0, 0x80, 1, 1);
+        let mut longest = null;
+        assert_eq!(xg_create_texture_computer(&huge, &mut longest), S_OK);
+        assert_eq!(copy(longest, to, 0, 0, wrong.as_ptr(), 1 << 63, 0), S_OK);
+        // Nor in a mode that is not rows, or a format with no size.
+        for (at, value) in [(44, 5), (32, 0)] {
+            let mut other = desc;
+            other[at] = value;
+            let mut tiled = null;
+            assert_eq!(xg_create_texture_computer(&other, &mut tiled), S_OK);
+            assert_eq!(copy(tiled, to, 0, 0, wrong.as_ptr(), 3, 0), S_OK);
+        }
+        assert_eq!(resource, [1, 2, 3, 4, 5, 0]);
         let mut mode = 7u32;
         assert_eq!(xg_suggest_swizzle_mode(0, 0, &mut mode), S_OK);
         assert_eq!(mode, 0);

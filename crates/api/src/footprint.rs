@@ -9,7 +9,7 @@
 // layout rules (step 3) and these become a host-side lower bound.
 
 use anaconda_texture::format::{texel, Texel};
-use anaconda_texture::{Description, DESCRIPTION_BYTES};
+use anaconda_texture::{Description, Rows, DESCRIPTION_BYTES};
 
 /// A `D3D12_RESOURCE_DESC`'s bytes: the description, then its flags.
 pub(crate) const DESC_BYTES: usize = 56;
@@ -32,27 +32,9 @@ const LARGEST_TEXEL: Texel = Texel {
 pub(crate) fn footprint(desc: &[u8; DESC_BYTES]) -> (u64, u64, bool) {
     let description: &[u8; DESCRIPTION_BYTES] = desc[..DESCRIPTION_BYTES].try_into().unwrap();
     let d = Description::from_bytes(description);
-    let (height, depth_or_array) = (u64::from(d.height), u64::from(d.depth_or_array));
     let samples = u64::from(d.samples);
-
     let format = texel(d.format);
-    let sized = format.unwrap_or(LARGEST_TEXEL);
-    let size = if d.is_buffer() {
-        d.width
-    } else {
-        let (slices, mut depth) = if d.is_3d() {
-            (1, depth_or_array)
-        } else {
-            (depth_or_array, 1)
-        };
-        let (mut w, mut h, mut total) = (d.width.max(1), height, 0u64);
-        for _ in 0..d.mip_count() {
-            let elements = sized.elements(w) * sized.elements(h);
-            total += elements * u64::from(sized.element_bytes()) * depth;
-            (w, h, depth) = ((w / 2).max(1), (h / 2).max(1), (depth / 2).max(1));
-        }
-        total * slices * samples
-    };
+    let size = Rows::new(&d, format.unwrap_or(LARGEST_TEXEL)).size();
     let alignment = match d.alignment {
         SMALL_ALIGNMENT if samples == 1 && size <= DEFAULT_ALIGNMENT => SMALL_ALIGNMENT,
         DEFAULT_ALIGNMENT if samples > 1 && size <= MSAA_ALIGNMENT => DEFAULT_ALIGNMENT,
@@ -60,7 +42,10 @@ pub(crate) fn footprint(desc: &[u8; DESC_BYTES]) -> (u64, u64, bool) {
         _ => DEFAULT_ALIGNMENT,
     };
     (
-        size.max(1).next_multiple_of(alignment),
+        // A size the title made up may not round; the largest never fits.
+        size.max(1)
+            .checked_next_multiple_of(alignment)
+            .unwrap_or(u64::MAX),
         alignment,
         format.is_some(),
     )
@@ -136,6 +121,12 @@ mod tests {
             9
         );
         assert_eq!(footprint(&deep).0, footprint(&one).0);
+    }
+
+    #[test]
+    fn a_size_past_a_u64_is_the_largest_not_a_panic() {
+        let (size, _, _) = footprint(&desc(3, u64::MAX, u32::MAX, 1, 1, 2));
+        assert_eq!(size, u64::MAX);
     }
 
     #[test]

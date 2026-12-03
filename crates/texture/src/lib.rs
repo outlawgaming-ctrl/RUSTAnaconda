@@ -6,8 +6,9 @@
 //! element's byte offset is the XOR of some bits of its coordinates. A PC
 //! GPU takes rows. This crate is the one place that converts between the
 //! two: [`Description`] reads what the title asked for, [`format`] sizes its
-//! elements, [`Layout`] names the order it asked for, and [`Tiling`] copies
-//! tiled elements out as rows.
+//! elements, [`Layout`] names the order it asked for, [`Tiling`] copies
+//! tiled elements out as rows, and [`Rows`] says where each subresource
+//! lies in those rows.
 //!
 //! The bit patterns of the console's own modes are not here yet: until they
 //! are checked against a real texture, [`Tiling`] takes its [`Equation`]
@@ -16,8 +17,10 @@
 mod description;
 pub mod format;
 mod layout;
+mod rows;
 mod tiling;
 
 pub use description::{Description, DESCRIPTION_BYTES};
 pub use layout::{Layout, UnknownLayout};
+pub use rows::{CopyError, Rows, Subresource};
 pub use tiling::{AddressBit, Equation, Tiling, TilingError};
