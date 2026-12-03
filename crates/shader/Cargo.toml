@@ -1,6 +1,6 @@
 [package]
 name = "anaconda-shader"
-description = "The shader translator: lowers a decoded RDNA2 wave64 program to a host compute shader (HLSL) that runs each console wave exactly, both wave32 halves, with the lane masks and cross-lane operations of anaconda-wave, and stops by name where the interpreter refuses. No window, sound or GPU: the shaders are run on WARP in its tests."
+description = "The shader translator: lowers a decoded RDNA2 wave64 program to a host compute shader (HLSL) that runs each console wave exactly, both wave32 halves, with the lane masks and cross-lane operations of anaconda-wave, and stops by name where the interpreter refuses; reads the program out of the shader container the title hands to pipeline creation. No window, sound or GPU: the shaders are run on WARP in its tests."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,7 @@ license.workspace = true
 anaconda-measure = { path = "../measure" }
 anaconda-rdna = { path = "../rdna" }
 anaconda-wave = { path = "../wave" }
+miniz_oxide = "0.8"
 
 [dev-dependencies]
 anaconda-harness = { path = "../harness" }

@@ -184,6 +184,7 @@ dependencies = [
  "anaconda-measure",
  "anaconda-rdna",
  "anaconda-wave",
+ "miniz_oxide 0.8.9",
  "windows",
 ]
 
