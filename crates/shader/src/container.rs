@@ -25,7 +25,7 @@
 //! [`read`] has no use for are not read, and blocks and parts it does not
 //! need are stepped over by the sizes their tables give.
 
-use crate::{ColourTarget, Launch, Linkage, Lowered, PARAMETERS_OUT};
+use crate::{ColourTarget, DrawError, Launch, Linkage, Lowered, Stop, PARAMETERS_OUT};
 use anaconda_rdna::layout::{vop3, vop3_sources, LITERAL};
 use anaconda_wave::export::ColourFormat;
 use std::fmt::{self, Write};
@@ -221,10 +221,21 @@ pub fn report(container: &[u8]) -> String {
 /// §4): the vertex index in v0.
 const VERTEX_INDEX: u8 = 0;
 
+/// A draw entry (docs/shader-draw-form.md §8 step 6) as [`draw_entries`]
+/// makes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrawEntry {
+    /// The entry's HLSL ([`Lowered::vertex`] or [`Lowered::pixel`]).
+    pub hlsl: String,
+    /// The program's stop table ([`Lowered::stops`]): what each of the
+    /// entry's `stops` buffer slots after the first two counts, in order.
+    pub stops: Vec<Stop>,
+}
+
 /// The draw entries (docs/shader-draw-form.md §8 step 6) of a graphics
 /// pipeline's vertex and pixel `containers`, whose colour slot `n` draws to
-/// render target `n` of export format `targets[n]`: each entry's HLSL, or
-/// why it is not made.
+/// render target `n` of export format `targets[n]`: each entry, or why it
+/// is not made.
 // shortcut: the launch map, a one-to-one attribute linkage and slot `n` to
 // target `n` are assumed, not read from the console's pipeline state; read
 // them when a real shader needs them (§8 step 7).
@@ -232,7 +243,7 @@ pub fn draw_entries(
     vertex: &[u8],
     pixel: &[u8],
     targets: &[ColourFormat],
-) -> (Result<String, String>, Result<String, String>) {
+) -> (Result<DrawEntry, String>, Result<DrawEntry, String>) {
     let lane = |container: &[u8]| {
         read(container)
             .map(|shader| crate::lower_lane(&shader.program, REPORT_STEP_LIMIT))
@@ -245,9 +256,7 @@ pub fn draw_entries(
         let launch = Launch {
             vertex_index: Some(VERTEX_INDEX),
         };
-        lowered
-            .vertex(&launch)
-            .map_err(|e| format!("not made: {e}"))
+        entry(lowered.vertex(&launch), &lowered)
     });
     let pixel = lane(pixel).and_then(|lowered| {
         let linkage = Linkage {
@@ -262,17 +271,24 @@ pub fn draw_entries(
                 format,
             })
             .collect();
-        lowered
-            .pixel(&linkage, &targets)
-            .map_err(|e| format!("not made: {e}"))
+        entry(lowered.pixel(&linkage, &targets), &lowered)
     });
     (vertex, pixel)
 }
 
+/// The entry of `lowered` whose HLSL is `hlsl`, or why it is not made.
+fn entry(hlsl: Result<String, DrawError>, lowered: &Lowered) -> Result<DrawEntry, String> {
+    let hlsl = hlsl.map_err(|e| format!("not made: {e}"))?;
+    Ok(DrawEntry {
+        hlsl,
+        stops: lowered.stops().to_vec(),
+    })
+}
+
 /// One line on [`draw_entries`]' `vertex` and `pixel`: whether each entry
 /// is made, or why not.
-pub fn draw_line(vertex: &Result<String, String>, pixel: &Result<String, String>) -> String {
-    let said = |entry: &Result<String, String>| match entry {
+pub fn draw_line<T>(vertex: &Result<T, String>, pixel: &Result<T, String>) -> String {
+    let said = |entry: &Result<T, String>| match entry {
         Ok(_) => "made".to_string(),
         Err(why) => why.clone(),
     };

@@ -9,6 +9,8 @@ use anaconda_rdna::decode;
 const NOP: u32 = 0xbf80_0000;
 /// `s_endpgm`.
 const ENDPGM: u32 = 0xbf81_0000;
+/// `v_add_f32_e32 v0, v1, v2`, which the interpreter refuses.
+const FLOAT_ADD: u32 = 0x0600_0501;
 /// The slot the title's pixel shaders use.
 const PIXEL_SLOT: usize = 5;
 /// Where the test shaders keep their stage record, clear of the slots.
@@ -491,8 +493,6 @@ fn each_tables_sizes_bound_what_is_read() {
 
 #[test]
 fn a_report_names_the_stage_the_size_and_what_stops_the_program() {
-    /// `v_add_f32_e32 v0, v1, v2`, which the interpreter refuses.
-    const FLOAT_ADD: u32 = 0x0600_0501;
     assert_eq!(
         report(&container(&[NOP, ENDPGM])),
         "hardware stage 5, 2 dwords, 2 instructions lowered, runs whole"
@@ -527,6 +527,20 @@ fn a_pipelines_draw_entries_are_made_or_say_why_not() {
         "{line}"
     );
     assert!(line.ends_with(", pixel made"), "{line}");
+}
+
+#[test]
+fn each_draw_entry_keeps_its_programs_stop_table() {
+    let stopping = container(&[FLOAT_ADD, ENDPGM]);
+    let whole = container(&[NOP, ENDPGM]);
+    let (vertex, pixel) = draw_entries(&stopping, &whole, &[ColourFormat::Abgr32]);
+    let (vertex, pixel) = (vertex.unwrap(), pixel.unwrap());
+    let refused =
+        |stop: &Stop| matches!(stop, Stop::Program(e) if e.to_string().contains("v_add_f32_e32"));
+    assert!(!vertex.stops.is_empty(), "{:?}", vertex.stops);
+    assert!(vertex.stops.iter().all(refused), "{:?}", vertex.stops);
+    assert!(pixel.stops.is_empty());
+    assert!(!vertex.hlsl.is_empty() && !pixel.hlsl.is_empty());
 }
 
 fn report_of(vertex: &[u8], pixel: &[u8], targets: &[ColourFormat]) -> String {

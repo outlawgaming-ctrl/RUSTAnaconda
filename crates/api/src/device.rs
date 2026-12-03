@@ -343,6 +343,18 @@ fn bytes<const N: usize>(at: *const [u8; N]) -> Option<[u8; N]> {
 // shortcut: these objects only name their methods, and live as long as the
 // process; the translator gives each a host object (step 3).
 fn made(kind: usize, iid: *const [u8; 16], detail: String, out: *mut *const c_void) -> u32 {
+    made_as(kind, iid, detail, out, |object| object)
+}
+
+/// As [`made`], for a typed object: `typed` puts the new object first in
+/// a `#[repr(C)]` type, its host fields after.
+fn made_as<T: 'static>(
+    kind: usize,
+    iid: *const [u8; 16],
+    detail: String,
+    out: *mut *const c_void,
+    typed: impl FnOnce(Object) -> T,
+) -> u32 {
     if out.is_null() {
         return E_POINTER;
     }
@@ -352,9 +364,9 @@ fn made(kind: usize, iid: *const [u8; 16], detail: String, out: *mut *const c_vo
         KINDS[kind],
         bytes(iid)
     );
-    let object: &'static Object = Box::leak(Box::new(Object::new(&VTABLES[kind])));
+    let object: &'static T = Box::leak(Box::new(typed(Object::new(&VTABLES[kind]))));
     // SAFETY: the title's out-pointer, not null.
-    unsafe { *out = (object as *const Object).cast() };
+    unsafe { *out = (object as *const T).cast() };
     S_OK
 }
 
@@ -804,8 +816,18 @@ extern "win64" fn get_timestamp_frequency(_this: *const Object, out: *mut u64) -
     }
 }
 
+/// A pipeline: the object, then the number of its description in the
+/// shader module (docs/shader-draw-form.md §9.5), none for a pipeline with
+/// no draw entries.
+#[repr(C)]
+struct Pipeline {
+    object: Object,
+    description: Option<usize>,
+}
+
 /// The console's pipeline-state creation from a description `(desc, 0, 0,
-/// riid, out)`: a pipeline that names its methods.
+/// riid, out)`: a typed pipeline that names its methods, with no description
+/// number since it is compute.
 // shortcut: no host pipeline is built, counted; the console shaders need the
 // translator first (step 5), then this builds one (step 4).
 extern "win64" fn create_pipeline_state(
@@ -819,16 +841,16 @@ extern "win64" fn create_pipeline_state(
     if let Some(desc) = bytes(desc) {
         eprintln!("[shader] {}", shaders::of_compute(&desc));
     }
-    made(
-        PIPELINE_KIND,
-        iid,
-        format!("from description {:02x?}", bytes(desc)),
-        out,
-    )
+    let detail = format!("from description {:02x?}", bytes(desc));
+    made_as(PIPELINE_KIND, iid, detail, out, |object| Pipeline {
+        object,
+        description: None,
+    })
 }
 
 /// `CreatePipelineState(&{size, stream}, riid, out)`, the stream form: a
-/// pipeline that names its methods.
+/// typed pipeline that names its methods and keeps the number of its
+/// description.
 // shortcut: as `create_pipeline_state`; the stream is parsed only to report
 // its shaders and whether their draw entries are made, build the host
 // pipeline from that parse next (docs/shader-draw-form.md §8 step 6).
@@ -841,15 +863,15 @@ extern "win64" fn create_pipeline_state_stream(
     let [size, stream] = bytes(desc.cast::<[u8; 16]>()).map_or([0; 2], |b| {
         [0, 8].map(|o| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()))
     });
-    for line in shaders::of_stream(stream, size) {
+    let (lines, description) = shaders::of_stream(stream, size);
+    for line in lines {
         eprintln!("[shader] {line}");
     }
-    made(
-        PIPELINE_KIND,
-        iid,
-        format!("from a {size:#x}-byte stream at {stream:#x}"),
-        out,
-    )
+    let detail = format!("from a {size:#x}-byte stream at {stream:#x}");
+    made_as(PIPELINE_KIND, iid, detail, out, |object| Pipeline {
+        object,
+        description,
+    })
 }
 
 // shortcut: one frame clock and token count for the process, as there is
@@ -1909,12 +1931,16 @@ mod tests {
         let sized = [0x2b0, stream.as_ptr() as u64];
         assert_eq!(from_stream(&DEVICE, &sized, &[6; 16], &mut b), S_OK);
         assert!(!a.is_null() && a != b);
-        for p in [a, b] {
-            // SAFETY: objects made here.
-            assert!(std::ptr::eq(
-                unsafe { (*p.cast::<Object>()).vtable },
-                &VTABLES[PIPELINE_KIND]
-            ));
+        let described = shaders::tests::described_stream(0);
+        let mut c = std::ptr::null();
+        let sized = [described.len() as u64, described.as_ptr() as u64];
+        assert_eq!(from_stream(&DEVICE, &sized, &[6; 16], &mut c), S_OK);
+        let (_, number) = shaders::of_stream(sized[1], sized[0]);
+        assert!(number.is_some());
+        for (p, description) in [(a, None), (b, None), (c, number)] {
+            assert!(is_kind(p, PIPELINE_KIND));
+            // SAFETY: pipelines made here.
+            assert_eq!(unsafe { (*p.cast::<Pipeline>()).description }, description);
         }
         let null = std::ptr::null_mut();
         assert_eq!(from_desc(&DEVICE, &desc, 0, 0, &[6; 16], null), E_POINTER);
