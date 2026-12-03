@@ -17,6 +17,10 @@ use anaconda_rdna::{Dpp16, DppCtrl, InputMods, Instruction, Modifiers, Operand, 
 pub const MASK_BIT_OF_DISABLED_LANE: Refusal =
     Refusal::Unestablished("the lane-mask bit of an active lane whose write DPP disables");
 
+/// What the interpreter gives `v_cvt_pkrtz_f16_f32` of a NaN in an active
+/// lane: which half-float NaN the hardware packs is not established.
+pub const PACKED_NAN: Refusal = Refusal::Unestablished("the half float a NaN packs to");
+
 /// The source that holds a carry-in or select mask: the third.
 pub const MASK_SOURCE: usize = 2;
 
@@ -28,6 +32,10 @@ pub enum Lanewise {
     Value(fn(u32, u32) -> u32),
     /// D = f(wave lane number, S0, S1).
     Numbered(fn(u32, u32, u32) -> u32),
+    /// D = f(S0, S1) where the hardware's result is established, and the
+    /// refusal for the other values. DPP is refused on these, so a lane
+    /// has one reason to stop.
+    Checked(fn(u32, u32) -> Option<u32>, Refusal),
     /// A lane-mask bit = f(S0, S1); no VGPR is written.
     Compare(Compare),
     /// D and a carry-out bit = f(S0, S1).
@@ -40,9 +48,16 @@ pub enum Lanewise {
 
 impl Lanewise {
     /// The lane's VGPR result and lane-mask bit, where the opcode has them.
-    fn apply(self, lane: usize, a: u32, b: u32, mask_bit: bool) -> (Option<u32>, Option<bool>) {
-        match self {
+    fn apply(
+        self,
+        lane: usize,
+        a: u32,
+        b: u32,
+        mask_bit: bool,
+    ) -> Result<(Option<u32>, Option<bool>), Refusal> {
+        Ok(match self {
             Lanewise::Value(f) => (Some(f(a, b)), None),
+            Lanewise::Checked(f, refusal) => (Some(f(a, b).ok_or(refusal)?), None),
             Lanewise::Numbered(f) => (Some(f(lane as u32, a, b)), None),
             Lanewise::Compare(f) => (None, Some(f(a, b))),
             Lanewise::CarryOut(f) => {
@@ -54,7 +69,7 @@ impl Lanewise {
                 (Some(d), Some(carry))
             }
             Lanewise::Select => (Some(if mask_bit { b } else { a }), None),
-        }
+        })
     }
 }
 
@@ -73,6 +88,48 @@ fn subtract_with_borrow(a: u32, b: u32, borrow: bool) -> (u32, bool) {
     let (difference, first) = a.overflowing_sub(b);
     let (difference, second) = difference.overflowing_sub(u32::from(borrow));
     (difference, first || second)
+}
+
+/// Bits of a single float's fraction, and of a half float's.
+const SINGLE_FRACTION_BITS: u32 = 23;
+const HALF_FRACTION_BITS: u32 = 10;
+/// The exponent field of an infinity or a NaN, single and half.
+const SINGLE_EXPONENT_MAX: u32 = 0xff;
+const HALF_EXPONENT_MAX: u32 = 0x1f;
+/// A single float's exponent field less the half float's of the same
+/// power of two: the biases' difference, 127 - 15.
+const EXPONENT_REBIAS: u32 = 112;
+/// A half float's sign bit.
+const HALF_SIGN: u32 = 1 << (u16::BITS - 1);
+
+/// The half float nearest single float `bits` on the side of zero, or
+/// `None` for a NaN. A finite value past the largest half float gives
+/// that largest one, as rounding toward zero does.
+fn half_toward_zero(bits: u32) -> Option<u32> {
+    let sign = bits >> u16::BITS & HALF_SIGN;
+    let exponent = bits >> SINGLE_FRACTION_BITS & SINGLE_EXPONENT_MAX;
+    let fraction = bits & ((1 << SINGLE_FRACTION_BITS) - 1);
+    let dropped = SINGLE_FRACTION_BITS - HALF_FRACTION_BITS;
+    let infinity = HALF_EXPONENT_MAX << HALF_FRACTION_BITS;
+    let magnitude = match exponent {
+        SINGLE_EXPONENT_MAX if fraction != 0 => return None,
+        SINGLE_EXPONENT_MAX => infinity,
+        e if e >= EXPONENT_REBIAS + HALF_EXPONENT_MAX => infinity - 1,
+        e if e > EXPONENT_REBIAS => {
+            (e - EXPONENT_REBIAS) << HALF_FRACTION_BITS | fraction >> dropped
+        }
+        // Below the smallest normal half float: the fraction with its
+        // leading one, in units of the smallest half float.
+        e => (fraction | 1 << SINGLE_FRACTION_BITS)
+            .checked_shr(dropped + 1 + EXPONENT_REBIAS - e)
+            .unwrap_or(0),
+    };
+    Some(sign | magnitude)
+}
+
+/// `v_cvt_pkrtz_f16_f32`: the half floats of S0, in the low word, and S1.
+fn pack_halves(a: u32, b: u32) -> Option<u32> {
+    Some(half_toward_zero(a)? | half_toward_zero(b)? << u16::BITS)
 }
 
 /// The vector opcodes computed lane by lane, by name without `_e32`/`_e64`.
@@ -122,6 +179,10 @@ pub const LANEWISE: &[(&str, Lanewise)] = &[
         Lanewise::CarryIn(|a, b, borrow| subtract_with_borrow(b, a, borrow)),
     ),
     ("v_cndmask_b32", Lanewise::Select),
+    (
+        "v_cvt_pkrtz_f16_f32",
+        Lanewise::Checked(pack_halves, PACKED_NAN),
+    ),
 ];
 
 /// A lane's compare result from source 0 and source 1.
@@ -199,6 +260,10 @@ impl Wave64 {
         writes_exec: bool,
     ) -> Result<(), Refusal> {
         plain(inst, 0)?;
+        let dpp = matches!(inst.modifiers, Modifiers::Dpp16(_) | Modifiers::Dpp8(_));
+        if dpp && matches!(op, Lanewise::Checked(..)) {
+            return Err(Refusal::Modifier("DPP on an opcode that refuses a value"));
+        }
         if writes_exec {
             refuse_cmpx_destination_field(inst)?;
         }
@@ -270,7 +335,7 @@ impl Wave64 {
                 Some(op) => self.lane_value(inst, op, half, lane)?,
                 None => 0,
             };
-            let (value, bit) = op.apply(half.wave_lane(lane), a, b, lane_set(mask_in, lane));
+            let (value, bit) = op.apply(half.wave_lane(lane), a, b, lane_set(mask_in, lane))?;
             if let Some(value) = value {
                 out.values[lane] = value;
                 out.written |= 1 << lane;

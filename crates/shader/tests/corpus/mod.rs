@@ -174,6 +174,30 @@ const EDGES: [u32; 12] = [
     0x0001_0000,
 ];
 
+/// Single floats at the edges of the half floats, and no NaN: exact
+/// values, values between two half floats, the largest half float and
+/// values past it, the infinities, both zeros, and values around the
+/// smallest half floats with and without a leading one.
+const FLOATS: [u32; 17] = [
+    0x3f80_0000,
+    0xc000_0000,
+    0x3dcc_cccd,
+    0x3f80_3fff,
+    0x477f_e000,
+    0x477f_f000,
+    0x7f7f_ffff,
+    0xff7f_ffff,
+    0x7f80_0000,
+    0xff80_0000,
+    0x0000_0000,
+    0x8000_0000,
+    0x3880_0000,
+    0x387f_ffff,
+    0x3380_0000,
+    0xb37f_ffff,
+    0x337f_ffff,
+];
+
 /// A value with no pattern, from `seed`.
 fn scrambled(seed: u32) -> u32 {
     let mixed = (seed ^ 0x9e37_79b9).wrapping_mul(0x85eb_ca6b);
@@ -203,8 +227,8 @@ type Fill = fn(usize, usize) -> u32;
 
 /// The waves each program starts from: EXEC, VCC, SCC and a fill. They
 /// cover no lane, one half, every lane and scattered lanes, with small
-/// counted values, the edges, in-half lane addresses, noise, and many
-/// senders to one lane.
+/// counted values, the edges, in-half lane addresses, noise, many senders
+/// to one lane, and floats.
 const WORLDS: &[(u64, u64, bool, Fill)] = &[
     (u64::MAX, 0xaaaa_aaaa_5555_5555, false, |reg, lane| {
         (100 * reg + lane) as u32
@@ -231,6 +255,9 @@ const WORLDS: &[(u64, u64, bool, Fill)] = &[
         scrambled(!((reg * LANES + lane) as u32))
     }),
     (0xaaaa_5555_0f0f_3c3c, 0, false, one_receiver),
+    (u64::MAX, 0, false, |reg, lane| {
+        FLOATS[(reg * 5 + lane * 7) % FLOATS.len()]
+    }),
 ];
 
 /// The waves of [`WORLDS`].
