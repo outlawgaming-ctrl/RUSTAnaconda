@@ -34,7 +34,7 @@ use anaconda_wave::lanes::{
     BANK_LANES, DPP8_LANES, PERMLANE_SELECT_BITS, PERMUTE_LANE_BYTES, ROW_LANES,
 };
 use anaconda_wave::scalar::NOT_FOUND;
-use anaconda_wave::{Error, HALF_LANES, LANES};
+use anaconda_wave::{Error, HALF_LANES, LANES, QUAD_LANES};
 use emit::{Emitter, NO_LANE};
 use state::{Status, AT, EXEC, SCC, STATUS, STEPS, VCC};
 use std::collections::btree_map::Entry;
@@ -102,6 +102,7 @@ pub fn lower(program: &[u32], step_limit: u32) -> Lowered {
     for (name, value) in [
         ("LANES", LANES),
         ("HALF_LANES", HALF_LANES),
+        ("QUAD_LANES", QUAD_LANES),
         ("ROW_LANES", ROW_LANES),
         ("BANK_LANES", BANK_LANES),
         ("DPP8_LANES", DPP8_LANES),

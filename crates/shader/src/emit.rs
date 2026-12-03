@@ -15,7 +15,7 @@ use crate::state::{Layout, Stop, EXEC, M0, SCC, VCC};
 use crate::Cost;
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{decode_wave, Encoding, Instruction, Modifiers, Operand, Value, Wave};
-use anaconda_wave::access::{vgpr, LaneSource, Register, Source};
+use anaconda_wave::access::{vgpr, LaneSource, Register, Source, DWORD_BITS};
 use anaconda_wave::lanes::{
     dpp16_source, one_destination, swizzle_pattern, swizzle_source, DPP8_INACTIVE_SOURCE,
     PERMLANE_BOUND_CTRL, PERMLANE_FI, PERMUTE_ACROSS_HALVES, ROW_LANES,
@@ -26,10 +26,8 @@ use anaconda_wave::scalar::{
 use anaconda_wave::vector::{
     dpp16_ctrl, lanewise, split, Lanewise, MASK_BIT_OF_DISABLED_LANE, MASK_SOURCE,
 };
-use anaconda_wave::{base_name, Error, Refusal, Wave64, HALF_LANES};
+use anaconda_wave::{base_name, branch_target, Error, Refusal, Wave64, HALF_LANES};
 
-/// Bits in a dword.
-const DWORD_BITS: u32 = 32;
 /// A 64-bit zero, the value of a source an opcode does not have.
 const ZERO: &str = "uint2(0u, 0u)";
 /// What a lane pattern holds where a lane has no source.
@@ -169,16 +167,12 @@ impl<'a> Emitter<'a> {
             Ok(Control::Branch { when, dwords }) => (when, dwords),
             Err(_) => return self.not_lowered(at, inst),
         };
-        let target = next as i64 + i64::from(dwords);
-        let inside = usize::try_from(target)
-            .ok()
-            .filter(|t| *t < self.program.len());
-        let taken = match inside {
-            Some(target) => {
+        let taken = match branch_target(at, next, dwords, self.program.len()) {
+            Ok(target) => {
                 successors.push(target);
                 format!("go = {target}u;\n")
             }
-            None => self.stop(Stop::Program(Error::BranchOutside { offset: at, target })),
+            Err(outside) => self.stop(Stop::Program(outside)),
         };
         let condition = match when {
             Condition::Always => return taken,

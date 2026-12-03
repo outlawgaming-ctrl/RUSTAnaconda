@@ -16,8 +16,11 @@ const ENDPGM: u32 = 0xbf81_0000;
 /// More steps than any program here takes, but the one that never ends.
 pub const STEP_LIMIT: u32 = 100;
 
-/// Programs of more than one instruction: what a wave does next.
-const FLOWS: &[&[u32]] = &[
+/// Programs the interpreter's tests have no line for: what a wave does
+/// next over several instructions, and forms of operands and modifiers
+/// that complete on some world where the interpreter's own line is always
+/// refused or changes nothing.
+pub const FLOWS: &[&[u32]] = &[
     // No instruction at all.
     &[],
     // s_nop 0, then off the end.
@@ -96,6 +99,35 @@ const FLOWS: &[&[u32]] = &[
         0xbe84_0381,
         ENDPGM,
     ],
+    // v_add_co_ci_u32_dpp v1, vcc, v0, v2, vcc with row_shr:1 and
+    // bound_ctrl:1, then with quad_perm:[1,0,3,2]: every lane has a
+    // source, so the carries and the sums are written.
+    &[0x5002_04fa, 0xff09_1100, ENDPGM],
+    &[0x5002_04fa, 0xff00_b100, ENDPGM],
+    // v_mov_b32_dpp v1, v0 row_shr:1 fi:1 without bound_ctrl.
+    &[0x7e02_02fa, 0xff05_1100, ENDPGM],
+    // s4 = -1; s_bitset0_b32 s4, s2: a bit that is set to clear.
+    &[0xbe84_03c1, 0xbe84_1b02, ENDPGM],
+    // s0 = src_scc; s0 = null; s_add_u32 null, s1, s2.
+    &[0xbe80_03fd, ENDPGM],
+    &[0xbe80_037d, 0x807d_0201, ENDPGM],
+    // v_writelane_b32 v1, s3, s10: a lane select of 64 or more.
+    &[0xd761_0001, 0x0000_1403, ENDPGM],
+    // v_permlanex16_b32 with op_sel [1,0] and [0,1]; v_permlane16_b32 with
+    // [1,1].
+    &[0xd778_0801, 0x0004_0100, ENDPGM],
+    &[0xd778_1001, 0x0004_0100, ENDPGM],
+    &[0xd777_1801, 0x0004_0100, ENDPGM],
+    // Cross-lane moves onto their own source, v0: ds_swizzle_b32,
+    // ds_bpermute_b32, ds_permute_b32, DPP8 and v_permlane16_b32.
+    &[0xd8d4_401f, 0x0000_0000, ENDPGM],
+    &[0xdacc_0000, 0x0000_0002, ENDPGM],
+    &[0xdac8_0000, 0x0000_0002, ENDPGM],
+    &[0x7e00_02ea, 0x0539_7700, ENDPGM],
+    &[0xd777_0000, 0x0004_0100, ENDPGM],
+    // 64-bit results onto their own sources: s_and_b64 s[4:5], s[4:5],
+    // s[6:7]; s_lshl_b64 s[6:7], s[6:7], s2; s_not_b64 s[8:9], s[8:9].
+    &[0x8784_0604, 0x8f86_0206, 0xbe88_0808, ENDPGM],
 ];
 
 /// Every program: each instruction of the interpreter's tests followed by
@@ -155,13 +187,24 @@ fn address_in_half(reg: usize, lane: usize) -> u32 {
     ((half + (lane * 7 + reg) % HALF_LANES) * 4) as u32
 }
 
+/// v2 names the first lane of the lane's half, so every active lane of a
+/// half sends there (`ds_permute_b32 v1, v2, v0`); other registers count.
+fn one_receiver(reg: usize, lane: usize) -> u32 {
+    if reg == 2 {
+        address_in_half(0, lane - lane % HALF_LANES)
+    } else {
+        (100 * reg + lane) as u32
+    }
+}
+
 /// What a world's registers hold: a value for SGPR or VGPR `reg` (and
 /// `lane`).
 type Fill = fn(usize, usize) -> u32;
 
 /// The waves each program starts from: EXEC, VCC, SCC and a fill. They
 /// cover no lane, one half, every lane and scattered lanes, with small
-/// counted values, the edges, in-half lane addresses and noise.
+/// counted values, the edges, in-half lane addresses, noise, and many
+/// senders to one lane.
 const WORLDS: &[(u64, u64, bool, Fill)] = &[
     (u64::MAX, 0xaaaa_aaaa_5555_5555, false, |reg, lane| {
         (100 * reg + lane) as u32
@@ -187,6 +230,7 @@ const WORLDS: &[(u64, u64, bool, Fill)] = &[
     (u64::MAX, 0x0f0f_0f0f_f0f0_f0f0, true, |reg, lane| {
         scrambled(!((reg * LANES + lane) as u32))
     }),
+    (0xaaaa_5555_0f0f_3c3c, 0, false, one_receiver),
 ];
 
 /// The waves of [`WORLDS`].

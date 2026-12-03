@@ -2,13 +2,12 @@
 //! wave in a buffer, the scalar registers first, then the status the shader
 //! leaves, then each VGPR the program names, lane by lane.
 
+use anaconda_wave::access::DWORD_BITS;
 use anaconda_wave::{Error, Wave64, LANES, SGPRS};
 use std::fmt;
 
 /// Dwords in a 64-bit register.
 const PAIR_DWORDS: usize = 2;
-/// Bits in a dword.
-const DWORD_BITS: u32 = 32;
 
 /// VCC's low dword, after the SGPRs; its high dword follows.
 pub(crate) const VCC: usize = SGPRS;
@@ -40,9 +39,10 @@ impl Status {
     pub(crate) const STEP_LIMIT: u32 = u32::MAX - 1;
     /// Still running: the shader's loop variable, never stored.
     pub(crate) const RUNNING: u32 = u32::MAX - 2;
-    /// The program counter named no instruction the shader has. Every
-    /// counter the shader sets has one, so this is never stored either;
-    /// the shader's `default` case needs a value.
+    /// The program counter named no instruction the shader has: what a
+    /// turn's status starts as, before the counter's case replaces it.
+    /// Every counter the shader sets has a case, so this is never stored
+    /// either.
     pub(crate) const NO_CASE: u32 = u32::MAX - 3;
 }
 

@@ -59,6 +59,16 @@ pub const VGPRS: usize = VGPR_COUNT as usize;
 /// Lanes in a quad.
 pub const QUAD_LANES: usize = 4;
 
+/// Where the branch at dword `at` goes: `dwords` from `next`, the dword
+/// after it, when that is inside a program of `len` dwords.
+pub fn branch_target(at: usize, next: usize, dwords: i16, len: usize) -> Result<usize, Error> {
+    let target = next as i64 + i64::from(dwords);
+    usize::try_from(target)
+        .ok()
+        .filter(|t| *t < len)
+        .ok_or(Error::BranchOutside { offset: at, target })
+}
+
 /// One wave of 64 lanes, as two wave32 halves.
 ///
 /// A new wave has every register zero and no lane active: set EXEC and the
@@ -218,13 +228,7 @@ impl Wave64 {
             at = match flow {
                 Flow::End => return Ok(steps),
                 Flow::Next => next,
-                Flow::Branch(dwords) => {
-                    let target = next as i64 + i64::from(dwords);
-                    usize::try_from(target)
-                        .ok()
-                        .filter(|t| *t < program.len())
-                        .ok_or(Error::BranchOutside { offset: at, target })?
-                }
+                Flow::Branch(dwords) => branch_target(at, next, dwords, program.len())?,
             };
         }
     }

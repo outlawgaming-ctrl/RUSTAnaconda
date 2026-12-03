@@ -13,20 +13,22 @@ mod warp;
 use anaconda_shader::{lower, Stop};
 use anaconda_wave::scalar::{EXEC_OPS, PURE};
 use anaconda_wave::vector::{Lanewise, COMPARES, LANEWISE};
-use anaconda_wave::{Error, Wave64};
+use anaconda_wave::Error;
 
 /// Instructions in the interpreter's tests when this was written; the
 /// corpus reads them from that file's source, and a change of its layout
-/// must not quietly empty the corpus.
-const INTERPRETER_INSTRUCTIONS: usize = 200;
+/// must not quietly drop any.
+const INTERPRETER_INSTRUCTIONS: usize = 243;
+/// How the function of a shader's first instruction starts.
+const INSTRUCTIONS: &str = "uint2 at_";
 
 #[test]
 fn the_corpus_is_the_interpreters_tests_and_every_program_lowers() {
     let programs = corpus::programs();
+    let read = programs.len() - corpus::FLOWS.len();
     assert!(
-        programs.len() > INTERPRETER_INSTRUCTIONS,
-        "{} programs read from the interpreter's tests",
-        programs.len()
+        read >= INTERPRETER_INSTRUCTIONS,
+        "{read} programs read from the interpreter's tests"
     );
     let mut named = String::new();
     for program in &programs {
@@ -37,7 +39,10 @@ fn the_corpus_is_the_interpreters_tests_and_every_program_lowers() {
                 "{program:#x?}: the interpreter runs what the translator does not: {stop}"
             );
         }
-        named += &lowered.hlsl;
+        // Only the program's own instructions: the helpers before them
+        // define every name.
+        let (_, instructions) = lowered.hlsl.split_once(INSTRUCTIONS).unwrap_or_default();
+        named += instructions;
     }
     // Every opcode of the interpreter's tables is run by some program, as
     // a call of the shader function of its name.
@@ -61,20 +66,23 @@ fn the_corpus_is_the_interpreters_tests_and_every_program_lowers() {
 
 #[test]
 fn a_shader_names_each_stop_as_the_interpreter_does() {
-    // A wave with no active lane meets every refusal a lowering knows
-    // without running: the interpreter's error there is one of its stops.
+    // However a wave stops on the interpreter, but for the step limit,
+    // the shader has that stop to give.
+    let worlds = corpus::worlds();
     for program in corpus::programs() {
-        let limit = u64::from(corpus::STEP_LIMIT);
-        let stopped = match Wave64::new().run(&program, limit) {
-            Err(Error::StepLimit { .. }) | Ok(_) => continue,
-            Err(stopped) => Stop::Program(stopped),
-        };
         let lowered = lower(&program, corpus::STEP_LIMIT);
-        assert!(
-            lowered.stops().contains(&stopped),
-            "{program:#x?}: {stopped} is not in {:?}",
-            lowered.stops()
-        );
+        for world in &worlds {
+            let limit = u64::from(corpus::STEP_LIMIT);
+            let stopped = match world.clone().run(&program, limit) {
+                Err(Error::StepLimit { .. }) | Ok(_) => continue,
+                Err(stopped) => Stop::Program(stopped),
+            };
+            assert!(
+                lowered.stops().contains(&stopped),
+                "{program:#x?}: {stopped} is not in {:?}",
+                lowered.stops()
+            );
+        }
     }
 }
 

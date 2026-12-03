@@ -134,17 +134,29 @@ uint first_lane(uint2 exec)
     return nonzero(exec) ? first_set(exec).x : 0u;
 }
 
+// The first lane of each quad of a dword.
+static const uint QUAD_FIRSTS = 0x11111111u;
+// The lanes of a dword's first quad.
+static const uint QUAD_BITS = (1u << QUAD_LANES) - 1u;
+// Quads in a dword.
+static const uint HALF_QUADS = HALF_LANES / QUAD_LANES;
+
 // One bit per quad of a dword, at the quad's first lane: set when any lane
 // of the quad is.
 uint active_quads(uint mask)
 {
-    return (mask | (mask >> 1u) | (mask >> 2u) | (mask >> 3u)) & 0x11111111u;
+    uint any = mask;
+    [loop] for (uint lane = 1u; lane < QUAD_LANES; lane++)
+    {
+        any |= mask >> lane;
+    }
+    return any & QUAD_FIRSTS;
 }
 
 // Every lane of each quad with an active lane.
 uint2 whole_quads(uint2 mask)
 {
-    return uint2(active_quads(mask.x) * 15u, active_quads(mask.y) * 15u);
+    return uint2(active_quads(mask.x) * QUAD_BITS, active_quads(mask.y) * QUAD_BITS);
 }
 
 // One bit per quad with an active lane, the wave's first quad lowest.
@@ -152,16 +164,16 @@ uint quad_bits(uint mask)
 {
     uint quads = active_quads(mask);
     uint bits = 0u;
-    [loop] for (uint quad = 0u; quad < 8u; quad++)
+    [loop] for (uint quad = 0u; quad < HALF_QUADS; quad++)
     {
-        bits |= ((quads >> (quad * 4u)) & 1u) << quad;
+        bits |= ((quads >> (quad * QUAD_LANES)) & 1u) << quad;
     }
     return bits;
 }
 
 uint2 quad_mask(uint2 mask)
 {
-    return uint2(quad_bits(mask.x) | (quad_bits(mask.y) << 8u), 0u);
+    return uint2(quad_bits(mask.x) | (quad_bits(mask.y) << HALF_QUADS), 0u);
 }
 
 // 64-bit shifts by the low 6 bits of `amount`, as the hardware reads them.

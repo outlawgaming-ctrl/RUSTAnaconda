@@ -10,7 +10,7 @@ use anaconda_rdna::table::LiteralClass;
 use anaconda_rdna::{Instruction, Operand, Special, Value};
 
 /// Bits in a dword.
-pub(crate) const DWORD_BITS: u32 = 32;
+pub const DWORD_BITS: u32 = 32;
 /// The low dword of a 64-bit value.
 pub(crate) const LOW_DWORD: u64 = 0xffff_ffff;
 /// The sign bit of a dword.
