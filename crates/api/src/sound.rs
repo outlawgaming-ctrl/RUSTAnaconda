@@ -628,10 +628,18 @@ extern "win64" fn start(_: *const c_void) -> u32 {
 }
 
 /// Wakes the title each device period while the stream plays, as a PC's
-/// event-driven endpoint does. It sleeps between periods.
+/// event-driven endpoint does. At the default 15.6 ms timer tick a 10 ms
+/// sleep woke it 64 times a second (run 56), so the thread asks for a 1 ms
+/// tick and sleeps to a deadline that does not drift.
 fn tick() {
+    os::fine_timer();
+    let period = Duration::from_nanos(PERIOD as u64 * 100);
+    let mut next = Instant::now() + period;
     loop {
-        std::thread::sleep(Duration::from_nanos(PERIOD as u64 * 100));
+        std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        let now = Instant::now();
+        let due = periods_due(next, now, period);
+        next += period * due;
         let event = {
             let s = STREAM.lock().unwrap();
             if s.since.is_none() {
@@ -639,10 +647,20 @@ fn tick() {
             }
             s.event
         };
-        if event != 0 {
+        // An auto-reset event holds one wake, so periods missed in a stall
+        // are skipped, not repeated.
+        if due > 0 && event != 0 {
             os::set_event(event);
         }
     }
+}
+
+/// Periods from `next` up to `now`, the one at `next` included.
+fn periods_due(next: Instant, now: Instant, period: Duration) -> u32 {
+    if now < next {
+        return 0;
+    }
+    (((now - next).as_nanos() / period.as_nanos()) as u32).saturating_add(1)
 }
 
 extern "win64" fn stop(_: *const c_void) -> u32 {
@@ -922,6 +940,21 @@ pub(crate) mod os {
         unsafe { std::mem::transmute::<Export, Free>(free)(memory) };
     }
 
+    /// Asks for a 1 ms system timer tick for the rest of the process, as
+    /// the clock thread never ends. The window crate's `FineTimer` does the
+    /// same for its vblank thread, scoped; that crate is not a dependency
+    /// here.
+    pub(super) fn fine_timer() {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(period: u32) -> u32;
+        }
+        // SAFETY: a plain call with no pointers.
+        if unsafe { timeBeginPeriod(1) } != 0 {
+            eprintln!("[sound] Windows refused a 1 ms timer; the stand-in's clock may run slow");
+        }
+    }
+
     /// Signals the title's event handle.
     pub(super) fn set_event(event: usize) {
         // SAFETY: the handle the title gave `SetEventHandle`.
@@ -943,6 +976,8 @@ pub(crate) mod os {
 
     // shortcut: the test build's task memory is leaked, never freed.
     pub(crate) fn task_free(_: *mut c_void) {}
+
+    pub(super) fn fine_timer() {}
 
     pub(super) fn set_event(_: usize) {}
 }
@@ -979,6 +1014,17 @@ mod tests {
         assert_eq!(s.padding(t0 + Duration::from_millis(100)), 0);
         s.written += 480;
         assert_eq!(s.padding(t0 + Duration::from_millis(100)), 480);
+    }
+
+    #[test]
+    fn the_clock_owes_one_wake_a_period_whatever_the_sleep() {
+        let t0 = Instant::now();
+        let p = Duration::from_millis(10);
+        assert_eq!(periods_due(t0 + p, t0, p), 0, "woke early");
+        assert_eq!(periods_due(t0, t0, p), 1);
+        // A 15.6 ms sleep owes one, and the next deadline catches up.
+        assert_eq!(periods_due(t0, t0 + Duration::from_micros(5_600), p), 1);
+        assert_eq!(periods_due(t0, t0 + Duration::from_micros(25_000), p), 3);
     }
 
     #[test]
