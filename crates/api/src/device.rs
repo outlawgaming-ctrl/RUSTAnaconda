@@ -13,7 +13,9 @@
 //! creation, which takes a 16-byte description. A command list serves
 //! `Close` (slot 9). Run 26's showed slots 78 and 79 set the frame interval
 //! and schedule frame events; both are taken. Run 27's showed slot 15 is
-//! `GetDescriptorHandleIncrementSize`, as on the PC. Every other method of every object is counted, and
+//! `GetDescriptorHandleIncrementSize`, as on the PC. Run 30's showed slot
+//! 133 makes a resource at an address; a resource serves `Map`, `Unmap` and
+//! `GetGPUVirtualAddress` (slots 8, 9 and 11). Every other method of every object is counted, and
 //! named once on stderr with its first call's arguments.
 //!
 //! The console's graphics objects keep their reference count in the object
@@ -43,18 +45,20 @@ const QUEUE_DESC_BYTES: usize = 16;
 const LIST_DESC_BYTES: usize = 16;
 
 /// The kinds of object, by index: their names on stderr.
-const KINDS: [&str; 5] = [
+const KINDS: [&str; 6] = [
     "device",
     "command queue",
     "command allocator",
     "fence",
     "command list",
+    "resource",
 ];
 const DEVICE_KIND: usize = 0;
 const QUEUE_KIND: usize = 1;
 const ALLOCATOR_KIND: usize = 2;
 const FENCE_KIND: usize = 3;
 const LIST_KIND: usize = 4;
+const RESOURCE_KIND: usize = 5;
 
 /// `AddRef` and `Release` on every object.
 const ADD_REF: usize = 1;
@@ -67,6 +71,16 @@ const GET_CUSTOM_HEAP_PROPERTIES: usize = 26;
 /// The console's command list creation: `(desc, allocator, state, riid,
 /// out)`, as the title's call site passes them.
 const CREATE_COMMAND_LIST_X: usize = 73;
+/// The console's resource creation at a given address, from run 30's call
+/// site: `(address, desc, state, clear value, riid, out)`, the description
+/// a `D3D12_RESOURCE_DESC`.
+const CREATE_RESOURCE_AT_ADDRESS: usize = 133;
+/// A resource's `Map`, `Unmap` and `GetGPUVirtualAddress`, as on the PC.
+const MAP: usize = 8;
+const UNMAP: usize = 9;
+const GET_GPU_VIRTUAL_ADDRESS: usize = 11;
+/// Bytes of a `D3D12_RESOURCE_DESC`.
+const RESOURCE_DESC_BYTES: usize = 56;
 /// A command list's `Close`.
 const CLOSE: usize = 9;
 /// The console's frame pacing, read from run 26's call sites:
@@ -203,6 +217,70 @@ fn made(kind: usize, iid: *const [u8; 16], detail: String, out: *mut *const c_vo
     // SAFETY: the title's out-pointer, not null.
     unsafe { *out = (object as *const Object).cast() };
     S_OK
+}
+
+/// A resource at a fixed address: the object, then what its methods
+/// answer.
+#[repr(C)]
+struct Resource {
+    object: Object,
+    address: u64,
+}
+
+/// The console's `CreateResourceAtAddress(address, desc, state, clear,
+/// riid, out)`: a resource over memory the title already holds; on the
+/// console's one memory its GPU address is its CPU address.
+// shortcut: the resource only answers its address; the translator places a
+// host resource over the memory (step 2).
+extern "win64" fn create_resource_at_address(
+    _this: *const Object,
+    address: u64,
+    desc: *const [u8; RESOURCE_DESC_BYTES],
+    state: u32,
+    _clear: *const c_void,
+    iid: *const [u8; 16],
+    out: *mut *const c_void,
+) -> u32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+    eprintln!(
+        "[graphics] resource made at {address:#x} for interface {:02x?}, state {state:#x}, \
+         description {:02x?}",
+        bytes(iid),
+        bytes(desc)
+    );
+    let resource: &'static Resource = Box::leak(Box::new(Resource {
+        object: Object::new(&VTABLES[RESOURCE_KIND]),
+        address,
+    }));
+    // SAFETY: the title's out-pointer, not null.
+    unsafe { *out = (resource as *const Resource).cast() };
+    S_OK
+}
+
+/// A resource's `Map(subresource, range, data)`: its own address.
+extern "win64" fn map(
+    this: *const Resource,
+    _sub: u32,
+    _range: *const c_void,
+    data: *mut u64,
+) -> u32 {
+    // SAFETY: a resource made here; the title's out-pointer, when not null.
+    if let Some(data) = unsafe { data.as_mut() } {
+        *data = unsafe { (*this).address };
+    }
+    S_OK
+}
+
+/// A resource's `Unmap(subresource, range)`: nothing to write back.
+extern "win64" fn unmap(_this: *const Resource, _sub: u32, _range: *const c_void) {}
+
+/// A resource's `GetGPUVirtualAddress()`: its address.
+extern "win64" fn get_gpu_virtual_address(this: *const Resource) -> u64 {
+    // SAFETY: a resource made here.
+    unsafe { (*this).address }
 }
 
 /// `CreateCommandQueue(desc, riid, out)`, at slot `SLOT`.
@@ -390,8 +468,17 @@ const fn device_vtable() -> Vtable {
     v.0[GET_CUSTOM_HEAP_PROPERTIES] = get_custom_heap_properties as *const ();
     v.0[CREATE_COMMAND_LIST_X] = create_command_list as *const ();
     v.0[SET_FRAME_INTERVAL] = set_frame_interval as *const ();
+    v.0[CREATE_RESOURCE_AT_ADDRESS] = create_resource_at_address as *const ();
     v.0[GET_DESCRIPTOR_HANDLE_INCREMENT_SIZE] = get_descriptor_handle_increment_size as *const ();
     v.0[SCHEDULE_FRAME_EVENT] = schedule_frame_event as *const ();
+    v
+}
+
+const fn resource_vtable() -> Vtable {
+    let mut v = kind_vtable::<RESOURCE_KIND>();
+    v.0[MAP] = map as *const ();
+    v.0[UNMAP] = unmap as *const ();
+    v.0[GET_GPU_VIRTUAL_ADDRESS] = get_gpu_virtual_address as *const ();
     v
 }
 
@@ -408,6 +495,7 @@ static VTABLES: [Vtable; KINDS.len()] = [
     kind_vtable::<ALLOCATOR_KIND>(),
     kind_vtable::<FENCE_KIND>(),
     list_vtable(),
+    resource_vtable(),
 ];
 
 /// The device-creation call `(adapter, parameters, riid, out)`: the one device,
@@ -684,6 +772,40 @@ mod tests {
                 unsafe { std::mem::transmute(slot(device, n)) };
             assert_eq!(f(&DEVICE, 0, 33_333, 3, 0), S_OK, "{n}");
         }
+    }
+
+    #[test]
+    fn a_resource_at_an_address_answers_that_address() {
+        let device: *const c_void = (&DEVICE as *const Object).cast();
+        // SAFETY: the served slot's signature.
+        let create: extern "win64" fn(
+            *const Object,
+            u64,
+            *const [u8; RESOURCE_DESC_BYTES],
+            u32,
+            *const c_void,
+            *const [u8; 16],
+            *mut *const c_void,
+        ) -> u32 = unsafe { std::mem::transmute(slot(device, CREATE_RESOURCE_AT_ADDRESS)) };
+        let null = std::ptr::null();
+        let mut r = null;
+        let desc = [0u8; RESOURCE_DESC_BYTES];
+        assert_eq!(
+            create(&DEVICE, 0x0001_2f2f_0000, &desc, !0, null, &[0; 16], &mut r),
+            S_OK
+        );
+        assert_eq!(
+            create(&DEVICE, 1, &desc, 0, null, &[0; 16], std::ptr::null_mut()),
+            E_POINTER
+        );
+        let r: *const Resource = r.cast();
+        assert_eq!(get_gpu_virtual_address(r), 0x0001_2f2f_0000);
+        let mut data = 0;
+        assert_eq!(map(r, 0, null, &mut data), S_OK);
+        assert_eq!(data, 0x0001_2f2f_0000);
+        assert_eq!(map(r, 0, null, std::ptr::null_mut()), S_OK);
+        unmap(r, 0, null);
+        assert_eq!(call(r.cast(), 10), E_NOTIMPL);
     }
 
     #[test]
