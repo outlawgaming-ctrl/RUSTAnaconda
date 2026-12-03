@@ -13,6 +13,7 @@
 use std::fmt;
 
 pub mod fences;
+pub mod run;
 
 /// `NOP`: filler, or data the driver embeds in the stream.
 const OP_NOP: u8 = 0x10;
