@@ -361,13 +361,16 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
         }
 
         let mut text = draw_state(self);
-        text += "\nstruct Linked\n{\n";
+        // The position first, then the parameters by number, as the vertex
+        // entry hands them on: the host matches a pixel's inputs to the
+        // vertex's outputs by register. A pixel that skips a parameter its
+        // vertex hands on does not match yet (docs/shader-draw-form.md §8,
+        // step 6).
+        text += "\nstruct Linked\n{\nfloat4 position : SV_Position;\n";
         for p in &inputs {
             let _ = writeln!(text, "nointerpolation uint4 param{p} : PARAM{p};");
         }
-        // A pixel entry with no input still takes its position, so the
-        // struct is never empty.
-        text += "float4 position : SV_Position;\n};\n\nstruct Pixel\n{\n";
+        text += "};\n\nstruct Pixel\n{\n";
         for t in targets {
             let _ = writeln!(text, "float4 target{0} : SV_Target{0};", t.target);
         }

@@ -2,9 +2,12 @@
 //! compiler and run as a compute pipeline over one buffer of waves, and
 //! the buffer is read back and compared with the interpreter's waves.
 //!
-//! This is the only test of this binary that uses WARP, so it needs no
-//! turn at it (see `crates/d3d12/tests/warp.rs`: two queues of one device
-//! must not compile shaders at once).
+//! The draws through the vertex and pixel entries are in [`draw`]. The
+//! tests of this binary take turns at WARP ([`turn`]; see
+//! `crates/d3d12/tests/warp.rs`: two queues of one device must not compile
+//! shaders at once).
+
+mod draw;
 
 use crate::corpus;
 use anaconda_d3d12::gpu::blit::{buffer_desc, committed, transition};
@@ -18,6 +21,7 @@ use anaconda_shader::{
 use anaconda_wave::export::ColourFormat;
 use std::ffi::{c_void, CString};
 use std::io::Write;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use windows::core::{s, Interface, PCSTR};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
@@ -42,8 +46,18 @@ const DWORD: usize = 4;
 const WAVES: u32 = 0;
 const MEMORY: u32 = 1;
 
+/// Held by each test while it uses WARP. Bind it before the context, so
+/// that it is released last.
+static WARP_TURN: Mutex<()> = Mutex::new(());
+
+/// A turn at WARP; a test that panicked in its turn leaves WARP unharmed.
+fn turn() -> MutexGuard<'static, ()> {
+    WARP_TURN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[test]
 fn every_program_leaves_each_wave_as_the_interpreter_does() {
+    let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
