@@ -30,8 +30,15 @@ pub const PIXEL_PROFILE: &str = "ps_5_0";
 pub const PARAMETERS_OUT: usize = 31;
 /// Parameter targets: `param0`..`param31`.
 const PARAMETERS: u8 = 32;
-/// Colour targets of a host pipeline.
-const TARGETS: u8 = 8;
+/// Colour targets a pixel entry draws to: `SV_Target0`..`SV_Target6`. A
+/// pixel shader's UAV registers are shared with its targets, and the
+/// eighth is its `stops` buffer ([`PIXEL_STOPS`]).
+const TARGETS: u8 = 7;
+/// The UAV register of the vertex entry's `stops` buffer.
+pub const VERTEX_STOPS: u8 = 0;
+/// The UAV register of the pixel entry's `stops` buffer: past every
+/// target, since a pixel shader's UAVs and targets share registers.
+pub const PIXEL_STOPS: u8 = TARGETS;
 
 /// Where a vertex wave is given what the draw launches it with, other than
 /// the launch block (docs/shader-draw-form.md §4, launch map).
@@ -155,7 +162,8 @@ impl Lowered {
 }
 
 /// The invocation's state and the helpers both draw entries use.
-fn draw_state(lowered: &Lowered) -> String {
+/// `stops` is the UAV register of the stops buffer.
+fn draw_state(lowered: &Lowered, stops: u8) -> String {
     let mut text = String::new();
     let constants = [
         ("LAUNCH_DWORDS", SLOTS as u32),
@@ -177,7 +185,7 @@ fn draw_state(lowered: &Lowered) -> String {
     for (name, value) in constants {
         let _ = writeln!(text, "static const uint {name} = {value}u;");
     }
-    text += DRAW_STATE;
+    text += &DRAW_STATE.replace("STOPS_REGISTER", &format!("u{stops}"));
     text += &lowered.program;
     text += DRAW_HELPERS;
     text
@@ -190,7 +198,7 @@ static uint state[WAVE_DWORDS];
 // The draw's launch block: the scalar head of a wave's state.
 StructuredBuffer<uint> launch : register(t1);
 // A count for each reason a lane stops (see DrawStop::slot).
-RWStructuredBuffer<uint> stops : register(u0);
+RWStructuredBuffer<uint> stops : register(STOPS_REGISTER);
 
 uint ld(uint index)
 {
@@ -344,8 +352,8 @@ impl Lowered {
     /// [`VERTEX_PROFILE`], entry point [`ENTRY`](crate::ENTRY). Its
     /// bindings are `memory` (t0), as the compute entry's, and the draw's
     /// launch block, `StructuredBuffer<uint> launch : register(t1)`, and
-    /// the counts of its lanes' stops, `RWStructuredBuffer<uint> stops :
-    /// register(u0)` of [`draw_stop_slots`](Lowered::draw_stop_slots)
+    /// the counts of its lanes' stops, `RWStructuredBuffer<uint> stops`
+    /// at UAV register [`VERTEX_STOPS`], of [`draw_stop_slots`](Lowered::draw_stop_slots)
     /// zeroed dwords (a vertex stage writing it needs a device of feature
     /// level 11_1 or above). It
     /// hands on `pos0` as `SV_Position` and each parameter `n` the program
@@ -362,7 +370,7 @@ impl Lowered {
             .into_iter()
             .partition(|(target, _)| *target == EXP_POS_FIRST);
 
-        let mut text = draw_state(self);
+        let mut text = draw_state(self, VERTEX_STOPS);
         text += "\nstruct Vertex\n{\nfloat4 position : SV_Position;\n";
         for (target, _) in &parameters {
             let n = target - EXP_PARAM_FIRST;
@@ -416,7 +424,8 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
 
     /// The pixel entry of a program lowered for one lane: HLSL for
     /// [`PIXEL_PROFILE`], entry point [`ENTRY`](crate::ENTRY), with the
-    /// vertex entry's bindings. Attribute `n` reads the
+    /// vertex entry's bindings but `stops`, at UAV register
+    /// [`PIXEL_STOPS`]. Attribute `n` reads the
     /// `nointerpolation uint4` input `PARAMp`, `p` its parameter in
     /// `linkage`; each colour slot in `targets` is drawn to its target,
     /// read by its format, as `SV_Targett`. A pixel not active at a colour
@@ -447,7 +456,7 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
             };
         }
 
-        let mut text = draw_state(self);
+        let mut text = draw_state(self, PIXEL_STOPS);
         // The position first, then the parameters by number, as the vertex
         // entry hands them on: the host matches a pixel's inputs to the
         // vertex's outputs by register. A pixel that skips a parameter its
@@ -652,6 +661,8 @@ mod tests {
         assert!(text.contains("nointerpolation uint4 param7 : PARAM7;"));
         assert!(text.contains(&format!("st({attr}u, linked.param7[2u]);")));
         assert!(text.contains("float4 target1 : SV_Target1;"));
+        // Past every target: a pixel shader's UAVs share their registers.
+        assert!(text.contains(&format!("stops : register(u{PIXEL_STOPS});")));
         assert!(text.contains(&format!("colour({}u, 9u, ok)", attr + 1)));
 
         for parameters in [vec![0], vec![0, PARAMETERS]] {

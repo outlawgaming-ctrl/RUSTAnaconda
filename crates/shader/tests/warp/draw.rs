@@ -14,8 +14,8 @@ use anaconda_harness::require_gpu;
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_rdna::{EXP_PARAM_FIRST, EXP_POS_FIRST};
 use anaconda_shader::{
-    lower_lane, ColourTarget, DrawStop, Launch, Linkage, Lowered, Stop, PIXEL_PROFILE,
-    VERTEX_PROFILE,
+    lower_lane, ColourTarget, DrawStop, Launch, Linkage, Lowered, Stop, PIXEL_PROFILE, PIXEL_STOPS,
+    VERTEX_PROFILE, VERTEX_STOPS,
 };
 use anaconda_wave::export::{meaning, ColourFormat, Output};
 use anaconda_wave::memory::Memory;
@@ -242,11 +242,11 @@ struct Draw {
 }
 
 /// Root parameters: `memory` (t0), `launch` (t1), and each stage's
-/// `stops` (u0).
+/// `stops` ([`VERTEX_STOPS`], [`PIXEL_STOPS`]).
 const MEMORY: u32 = 0;
 const LAUNCH: u32 = 1;
-const VERTEX_STOPS: u32 = 2;
-const PIXEL_STOPS: u32 = 3;
+const VERTEX_STOPS_ROOT: u32 = 2;
+const PIXEL_STOPS_ROOT: u32 = 3;
 
 impl Draw {
     fn new(gpu: &GpuContext, vs: &Lowered, ps: &Lowered, memory: &Memory) -> Draw {
@@ -382,7 +382,10 @@ impl Draw {
             list.SetPipelineState(&pipeline);
             list.SetGraphicsRootShaderResourceView(MEMORY, self.memory.GetGPUVirtualAddress());
             list.SetGraphicsRootShaderResourceView(LAUNCH, self.launch.GetGPUVirtualAddress());
-            for (parameter, counter) in [VERTEX_STOPS, PIXEL_STOPS].into_iter().zip(&counters) {
+            for (parameter, counter) in [VERTEX_STOPS_ROOT, PIXEL_STOPS_ROOT]
+                .into_iter()
+                .zip(&counters)
+            {
                 list.SetGraphicsRootUnorderedAccessView(
                     parameter,
                     counter.buffer.GetGPUVirtualAddress(),
@@ -585,7 +588,7 @@ impl Counter {
 }
 
 /// The root signature of the draw entries: `memory` (t0) and `launch`
-/// (t1), SRVs in the root for both stages, and each stage's `stops` (u0),
+/// (t1), SRVs in the root for both stages, and each stage's `stops`,
 /// a UAV in the root seen by that stage alone.
 fn root_signature(device: &ID3D12Device) -> ID3D12RootSignature {
     let parameter = |kind, register, visibility| D3D12_ROOT_PARAMETER {
@@ -602,8 +605,8 @@ fn root_signature(device: &ID3D12Device) -> ID3D12RootSignature {
     let parameters = [
         parameter(srv, 0, D3D12_SHADER_VISIBILITY_ALL),
         parameter(srv, 1, D3D12_SHADER_VISIBILITY_ALL),
-        parameter(uav, 0, D3D12_SHADER_VISIBILITY_VERTEX),
-        parameter(uav, 0, D3D12_SHADER_VISIBILITY_PIXEL),
+        parameter(uav, VERTEX_STOPS.into(), D3D12_SHADER_VISIBILITY_VERTEX),
+        parameter(uav, PIXEL_STOPS.into(), D3D12_SHADER_VISIBILITY_PIXEL),
     ];
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: parameters.len() as u32,

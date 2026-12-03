@@ -274,7 +274,9 @@ one turn, so a vector instruction costs one lane's work. What remains:
    interpreter's exports; a pixel's inputs follow the vertex's outputs
    by register, so a pixel that skips a parameter is step 6's.
 5. The stops buffer, its hatch count and the feature level. **Done:**
-   `stops` (u0) in both entries, `Lowered::draw_stop_slots` and
+   `stops` in both entries (UAV u0 in the vertex entry, u7 in the pixel
+   entry, since a pixel shader's UAVs share registers with its targets, so
+   a pixel entry draws to at most seven), `Lowered::draw_stop_slots` and
    `draw_outcome` (one `Hatch::ShaderStopped` per reason reached); the
    WARP draw test draws a vertex that stops and finds it counted under the
    interpreter's reason.
