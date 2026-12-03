@@ -15,7 +15,9 @@
 //! and schedule frame events; both are taken. Run 27's showed slot 15 is
 //! `GetDescriptorHandleIncrementSize`, as on the PC. Run 30's showed slot
 //! 133 makes a resource at an address; a resource serves `Map`, `Unmap` and
-//! `GetGPUVirtualAddress` (slots 8, 9 and 11). Every other method of every object is counted, and
+//! `GetGPUVirtualAddress` (slots 8, 9 and 11). Run 32's showed slot 14 is
+//! `CreateDescriptorHeap`, as on the PC; a heap serves its description and
+//! start handles (slots 8 to 10). Every other method of every object is counted, and
 //! named once on stderr with its first call's arguments.
 //!
 //! The console's graphics objects keep their reference count in the object
@@ -45,13 +47,14 @@ const QUEUE_DESC_BYTES: usize = 16;
 const LIST_DESC_BYTES: usize = 16;
 
 /// The kinds of object, by index: their names on stderr.
-const KINDS: [&str; 6] = [
+const KINDS: [&str; 7] = [
     "device",
     "command queue",
     "command allocator",
     "fence",
     "command list",
     "resource",
+    "descriptor heap",
 ];
 const DEVICE_KIND: usize = 0;
 const QUEUE_KIND: usize = 1;
@@ -59,6 +62,7 @@ const ALLOCATOR_KIND: usize = 2;
 const FENCE_KIND: usize = 3;
 const LIST_KIND: usize = 4;
 const RESOURCE_KIND: usize = 5;
+const HEAP_KIND: usize = 6;
 
 /// `AddRef` and `Release` on every object.
 const ADD_REF: usize = 1;
@@ -81,6 +85,12 @@ const UNMAP: usize = 9;
 const GET_GPU_VIRTUAL_ADDRESS: usize = 11;
 /// Bytes of a `D3D12_RESOURCE_DESC`.
 const RESOURCE_DESC_BYTES: usize = 56;
+/// `CreateDescriptorHeap(desc, riid, out)`, as on the PC (run 32).
+const CREATE_DESCRIPTOR_HEAP: usize = 14;
+/// A descriptor heap's `GetDesc` and handles for its start, as on the PC.
+const GET_DESC: usize = 8;
+const GET_CPU_START: usize = 9;
+const GET_GPU_START: usize = 10;
 /// A command list's `Close`.
 const CLOSE: usize = 9;
 /// The console's frame pacing, read from run 26's call sites:
@@ -283,6 +293,91 @@ extern "win64" fn get_gpu_virtual_address(this: *const Resource) -> u64 {
     unsafe { (*this).address }
 }
 
+/// A descriptor heap: the object, its description (type, count, flags,
+/// node mask) and the memory its descriptors live in.
+#[repr(C)]
+struct Heap {
+    object: Object,
+    desc: [u32; 4],
+    start: u64,
+}
+
+/// `CreateDescriptorHeap(desc, riid, out)`: a heap whose descriptors live
+/// in zeroed host memory, its CPU and GPU start the same address, as on
+/// the console's one memory.
+// shortcut: the heap's memory is never freed, and the GPU does not read
+// it yet; the translator gives each heap a host heap (step 3).
+extern "win64" fn create_descriptor_heap(
+    _this: *const Object,
+    desc: *const [u32; 4],
+    iid: *const [u8; 16],
+    out: *mut *const c_void,
+) -> u32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: the title's description, when not null.
+    let Some(desc) = (unsafe { desc.as_ref() }).copied() else {
+        return E_POINTER;
+    };
+    let [heap_type, count, flags, _] = desc;
+    let size = count as usize * increment(heap_type) as usize;
+    let memory: &'static mut [u64] = Vec::leak(vec![0u64; size.div_ceil(8).max(1)]);
+    with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+    eprintln!(
+        "[graphics] descriptor heap made for interface {:02x?}: type {heap_type}, \
+         {count} descriptors, flags {flags:#x}",
+        bytes(iid)
+    );
+    let heap: &'static Heap = Box::leak(Box::new(Heap {
+        object: Object::new(&VTABLES[HEAP_KIND]),
+        desc,
+        start: memory.as_ptr() as u64,
+    }));
+    // SAFETY: the title's out-pointer, not null.
+    unsafe { *out = (heap as *const Heap).cast() };
+    S_OK
+}
+
+/// A heap method that returns a structure: the heap and the return
+/// buffer, in whichever order the caller passed them. The console's
+/// convention puts the buffer first (as `GetCustomHeapProperties` shows),
+/// the PC's puts `this` first; a heap is told by its vtable.
+fn heap_and_buffer<T>(a: *mut c_void, b: *mut c_void) -> Option<(&'static Heap, *mut T)> {
+    let is_heap = |p: *mut c_void| {
+        // SAFETY: a non-null pointer the title passed as an object or a
+        // buffer; both are at least a pointer long.
+        !p.is_null() && std::ptr::eq(unsafe { *p.cast::<*const Vtable>() }, &VTABLES[HEAP_KIND])
+    };
+    let (heap, buffer) = if is_heap(a) { (a, b) } else { (b, a) };
+    if !is_heap(heap) || buffer.is_null() {
+        return None;
+    }
+    // SAFETY: a heap made here.
+    Some((unsafe { &*heap.cast::<Heap>() }, buffer.cast()))
+}
+
+/// `GetDesc()`: the heap's description.
+extern "win64" fn heap_desc(a: *mut c_void, b: *mut c_void) -> *mut c_void {
+    if let Some((heap, out)) = heap_and_buffer::<[u32; 4]>(a, b) {
+        // SAFETY: the title's return buffer.
+        unsafe { *out = heap.desc };
+        return out.cast();
+    }
+    std::ptr::null_mut()
+}
+
+/// `GetCPUDescriptorHandleForHeapStart()` and the GPU one: the heap's
+/// memory.
+extern "win64" fn heap_start(a: *mut c_void, b: *mut c_void) -> *mut c_void {
+    if let Some((heap, out)) = heap_and_buffer::<u64>(a, b) {
+        // SAFETY: the title's return buffer.
+        unsafe { *out = heap.start };
+        return out.cast();
+    }
+    std::ptr::null_mut()
+}
+
 /// `CreateCommandQueue(desc, riid, out)`, at slot `SLOT`.
 extern "win64" fn create_command_queue<const SLOT: usize>(
     _this: *const Object,
@@ -398,6 +493,11 @@ extern "win64" fn get_descriptor_handle_increment_size(
     _this: *const Object,
     heap_type: u32,
 ) -> u32 {
+    increment(heap_type)
+}
+
+/// Bytes per descriptor of `heap_type`.
+fn increment(heap_type: u32) -> u32 {
     const SAMPLER: u32 = 1;
     if heap_type == SAMPLER {
         16
@@ -469,8 +569,17 @@ const fn device_vtable() -> Vtable {
     v.0[CREATE_COMMAND_LIST_X] = create_command_list as *const ();
     v.0[SET_FRAME_INTERVAL] = set_frame_interval as *const ();
     v.0[CREATE_RESOURCE_AT_ADDRESS] = create_resource_at_address as *const ();
+    v.0[CREATE_DESCRIPTOR_HEAP] = create_descriptor_heap as *const ();
     v.0[GET_DESCRIPTOR_HANDLE_INCREMENT_SIZE] = get_descriptor_handle_increment_size as *const ();
     v.0[SCHEDULE_FRAME_EVENT] = schedule_frame_event as *const ();
+    v
+}
+
+const fn heap_vtable() -> Vtable {
+    let mut v = kind_vtable::<HEAP_KIND>();
+    v.0[GET_DESC] = heap_desc as *const ();
+    v.0[GET_CPU_START] = heap_start as *const ();
+    v.0[GET_GPU_START] = heap_start as *const ();
     v
 }
 
@@ -496,6 +605,7 @@ static VTABLES: [Vtable; KINDS.len()] = [
     kind_vtable::<FENCE_KIND>(),
     list_vtable(),
     resource_vtable(),
+    heap_vtable(),
 ];
 
 /// The device-creation call `(adapter, parameters, riid, out)`: the one device,
@@ -806,6 +916,43 @@ mod tests {
         assert_eq!(map(r, 0, null, std::ptr::null_mut()), S_OK);
         unmap(r, 0, null);
         assert_eq!(call(r.cast(), 10), E_NOTIMPL);
+    }
+
+    #[test]
+    fn a_descriptor_heap_answers_its_memory_in_either_argument_order() {
+        let device: *const c_void = (&DEVICE as *const Object).cast();
+        // SAFETY: the served slot's signature.
+        let create: extern "win64" fn(
+            *const Object,
+            *const [u32; 4],
+            *const [u8; 16],
+            *mut *const c_void,
+        ) -> u32 = unsafe { std::mem::transmute(slot(device, CREATE_DESCRIPTOR_HEAP)) };
+        let mut heap = std::ptr::null();
+        let desc = [0, 64, 1, 1];
+        assert_eq!(create(&DEVICE, &desc, &[0; 16], &mut heap), S_OK);
+        assert_eq!(
+            create(&DEVICE, std::ptr::null(), &[0; 16], &mut heap),
+            E_POINTER
+        );
+        let h = heap.cast_mut();
+        let (mut cpu, mut gpu) = (0u64, 0u64);
+        // The console's order (buffer, heap), then the PC's (heap, buffer).
+        let at = heap_start((&mut cpu as *mut u64).cast(), h);
+        assert_eq!(at, (&mut cpu as *mut u64).cast());
+        heap_start(h, (&mut gpu as *mut u64).cast());
+        assert!(cpu != 0 && cpu == gpu);
+        // 64 descriptors of 32 bytes, zeroed and writable.
+        // SAFETY: the heap's memory.
+        unsafe {
+            assert_eq!(*((cpu + 63 * 32) as *const u64), 0);
+            *((cpu + 63 * 32) as *mut u64) = 5;
+        }
+        let mut got = [0u32; 4];
+        heap_desc((&mut got as *mut [u32; 4]).cast(), h);
+        assert_eq!(got, desc);
+        // Neither argument a heap: nothing written.
+        assert!(heap_start(device.cast_mut(), std::ptr::null_mut()).is_null());
     }
 
     #[test]
