@@ -2,10 +2,13 @@
 //! device object so the title's start-up gets past device creation and a
 //! run shows, method by method, what the translator must serve first.
 //!
-//! The device serves `AddRef`/`Release` (the device lives as long as the
-//! process) and `CreateCommandQueue` (slot 8, as on the PC's device, which
-//! run 21 confirmed by its arguments), which gives a queue object of the
-//! same kind. Every other method of either object is counted, and named
+//! Every object serves `AddRef`/`Release` (each lives as long as the
+//! process). The device serves the creations runs 21 and 22 showed, at the
+//! PC device's slots where their arguments match its shape:
+//! `CreateCommandQueue` (slot 8), `CreateCommandAllocator` (9) and
+//! `CreateFence` (36); and slot 48, which the console's device uses as
+//! another queue creation with the queue interface. Each gives a new object
+//! of its kind. Every other method of every object is counted, and named
 //! once on stderr with its first call's arguments.
 //!
 //! The console's graphics objects keep their reference count in the object
@@ -32,14 +35,23 @@ const PARAMETER_BYTES: usize = 64;
 const QUEUE_DESC_BYTES: usize = 16;
 
 /// The kinds of object, by index: their names on stderr.
-const KINDS: [&str; 2] = ["device", "command queue"];
+const KINDS: [&str; 4] = ["device", "command queue", "command allocator", "fence"];
 const DEVICE_KIND: usize = 0;
 const QUEUE_KIND: usize = 1;
+const ALLOCATOR_KIND: usize = 2;
+const FENCE_KIND: usize = 3;
 
-/// `AddRef`, `Release` and `CreateCommandQueue` on the device.
+/// `AddRef` and `Release` on every object.
 const ADD_REF: usize = 1;
 const RELEASE: usize = 2;
+/// The device's creations.
 const CREATE_COMMAND_QUEUE: usize = 8;
+const CREATE_COMMAND_ALLOCATOR: usize = 9;
+const CREATE_FENCE: usize = 36;
+/// The console's second queue creation, with the queue interface.
+// shortcut: taken as a queue creation from its arguments in run 22; check
+// its description when the translator serves queues.
+const CREATE_COMMAND_QUEUE_X: usize = 48;
 
 #[repr(transparent)]
 struct Vtable([*const (); SLOTS]);
@@ -66,7 +78,7 @@ impl Object {
 /// The one device.
 // shortcut: one device for the process, its fields never read by the
 // host; give each device its own state when the translator serves one.
-static DEVICE: Object = Object::new(&DEVICE_VTABLE);
+static DEVICE: Object = Object::new(&VTABLES[DEVICE_KIND]);
 
 /// Which methods of each kind have been named on stderr, one bit each.
 static NAMED: [[AtomicU64; SLOTS / 64]; KINDS.len()] =
@@ -110,29 +122,61 @@ fn bytes<const N: usize>(at: *const [u8; N]) -> Option<[u8; N]> {
     unsafe { at.as_ref() }.copied()
 }
 
-/// `CreateCommandQueue(desc, riid, out)`: a new queue object, its
-/// description and interface named on stderr.
-// shortcut: the queue only names its methods, and lives as long as the
-// process; the translator gives it a host queue (step 3).
-extern "win64" fn create_command_queue(
-    _this: *const Object,
-    desc: *const [u8; QUEUE_DESC_BYTES],
-    iid: *const [u8; 16],
-    out: *mut *const c_void,
-) -> u32 {
+/// A new `kind` object for interface `iid`, given through `out` and named
+/// on stderr with `detail`.
+// shortcut: these objects only name their methods, and live as long as the
+// process; the translator gives each a host object (step 3).
+fn made(kind: usize, iid: *const [u8; 16], detail: String, out: *mut *const c_void) -> u32 {
     if out.is_null() {
         return E_POINTER;
     }
     with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
     eprintln!(
-        "[graphics] command queue made for interface {:02x?}, description {:02x?}",
-        bytes(iid),
-        bytes(desc)
+        "[graphics] {} made for interface {:02x?}, {detail}",
+        KINDS[kind],
+        bytes(iid)
     );
-    let queue: &'static Object = Box::leak(Box::new(Object::new(&QUEUE_VTABLE)));
+    let object: &'static Object = Box::leak(Box::new(Object::new(&VTABLES[kind])));
     // SAFETY: the title's out-pointer, not null.
-    unsafe { *out = (queue as *const Object).cast() };
+    unsafe { *out = (object as *const Object).cast() };
     S_OK
+}
+
+/// `CreateCommandQueue(desc, riid, out)`, at slot `SLOT`.
+extern "win64" fn create_command_queue<const SLOT: usize>(
+    _this: *const Object,
+    desc: *const [u8; QUEUE_DESC_BYTES],
+    iid: *const [u8; 16],
+    out: *mut *const c_void,
+) -> u32 {
+    let detail = format!("by slot {SLOT}, description {:02x?}", bytes(desc));
+    made(QUEUE_KIND, iid, detail, out)
+}
+
+/// `CreateCommandAllocator(type, riid, out)`.
+extern "win64" fn create_command_allocator(
+    _this: *const Object,
+    list_type: u32,
+    iid: *const [u8; 16],
+    out: *mut *const c_void,
+) -> u32 {
+    made(ALLOCATOR_KIND, iid, format!("type {list_type}"), out)
+}
+
+/// `CreateFence(initial, flags, riid, out)`.
+extern "win64" fn create_fence(
+    _this: *const Object,
+    initial: u64,
+    flags: u32,
+    iid: *const [u8; 16],
+    out: *mut *const c_void,
+) -> u32 {
+    made(
+        FENCE_KIND,
+        iid,
+        format!("initial {initial:#x}, flags {flags:#x}"),
+        out,
+    )
 }
 
 macro_rules! vtable {
@@ -141,16 +185,31 @@ macro_rules! vtable {
     };
 }
 
-const fn device_vtable() -> Vtable {
-    let mut v = vtable!(DEVICE_KIND; 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226 227 228 229 230 231 232 233 234 235 236 237 238 239 240 241 242 243 244 245 246 247 248 249 250 251 252 253 254 255);
+/// A `K` object's vtable: `AddRef` and `Release` served, every other slot
+/// named.
+const fn kind_vtable<const K: usize>() -> Vtable {
+    let mut v = vtable!(K; 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226 227 228 229 230 231 232 233 234 235 236 237 238 239 240 241 242 243 244 245 246 247 248 249 250 251 252 253 254 255);
     v.0[ADD_REF] = one_reference as *const ();
     v.0[RELEASE] = one_reference as *const ();
-    v.0[CREATE_COMMAND_QUEUE] = create_command_queue as *const ();
     v
 }
 
-static DEVICE_VTABLE: Vtable = device_vtable();
-static QUEUE_VTABLE: Vtable = vtable!(QUEUE_KIND; 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131 132 133 134 135 136 137 138 139 140 141 142 143 144 145 146 147 148 149 150 151 152 153 154 155 156 157 158 159 160 161 162 163 164 165 166 167 168 169 170 171 172 173 174 175 176 177 178 179 180 181 182 183 184 185 186 187 188 189 190 191 192 193 194 195 196 197 198 199 200 201 202 203 204 205 206 207 208 209 210 211 212 213 214 215 216 217 218 219 220 221 222 223 224 225 226 227 228 229 230 231 232 233 234 235 236 237 238 239 240 241 242 243 244 245 246 247 248 249 250 251 252 253 254 255);
+const fn device_vtable() -> Vtable {
+    let mut v = kind_vtable::<DEVICE_KIND>();
+    v.0[CREATE_COMMAND_QUEUE] = create_command_queue::<CREATE_COMMAND_QUEUE> as *const ();
+    v.0[CREATE_COMMAND_ALLOCATOR] = create_command_allocator as *const ();
+    v.0[CREATE_FENCE] = create_fence as *const ();
+    v.0[CREATE_COMMAND_QUEUE_X] = create_command_queue::<CREATE_COMMAND_QUEUE_X> as *const ();
+    v
+}
+
+/// Each kind's vtable, by kind.
+static VTABLES: [Vtable; KINDS.len()] = [
+    device_vtable(),
+    kind_vtable::<QUEUE_KIND>(),
+    kind_vtable::<ALLOCATOR_KIND>(),
+    kind_vtable::<FENCE_KIND>(),
+];
 
 /// `D3D12XboxCreateDevice(adapter, parameters, riid, out)`: the one device,
 /// for any interface, its parameters named on stderr.
@@ -279,8 +338,69 @@ mod tests {
             ),
             E_POINTER
         );
-        for n in [1, 2, 8, SLOTS - 1] {
+        for n in [3, 8, SLOTS - 1] {
             assert_eq!(call(a, n), E_NOTIMPL, "{n}");
         }
+        assert_eq!(slot(a, RELEASE), one_reference as *const ());
+        // The console's second queue creation gives a queue too.
+        // SAFETY: the same signature as slot 8.
+        let create_x: extern "win64" fn(
+            *const Object,
+            *const [u8; QUEUE_DESC_BYTES],
+            *const [u8; 16],
+            *mut *const c_void,
+        ) -> u32 = unsafe {
+            std::mem::transmute(slot(
+                (&DEVICE as *const Object).cast(),
+                CREATE_COMMAND_QUEUE_X,
+            ))
+        };
+        assert_eq!(
+            create_x(&DEVICE, std::ptr::null(), std::ptr::null(), &mut b),
+            S_OK
+        );
+        // SAFETY: an object made here.
+        assert!(std::ptr::eq(
+            unsafe { (*b.cast::<Object>()).vtable },
+            &VTABLES[QUEUE_KIND]
+        ));
+    }
+
+    #[test]
+    fn allocators_and_fences_are_made_as_their_own_kinds() {
+        let device: *const c_void = (&DEVICE as *const Object).cast();
+        let (mut allocator, mut fence) = (std::ptr::null(), std::ptr::null());
+        // SAFETY: the served slots' signatures.
+        let create_allocator: extern "win64" fn(
+            *const Object,
+            u32,
+            *const [u8; 16],
+            *mut *const c_void,
+        ) -> u32 = unsafe { std::mem::transmute(slot(device, CREATE_COMMAND_ALLOCATOR)) };
+        let create_fence: extern "win64" fn(
+            *const Object,
+            u64,
+            u32,
+            *const [u8; 16],
+            *mut *const c_void,
+        ) -> u32 = unsafe { std::mem::transmute(slot(device, CREATE_FENCE)) };
+        assert_eq!(create_allocator(&DEVICE, 0, &[3; 16], &mut allocator), S_OK);
+        assert_eq!(create_fence(&DEVICE, 0, 1, &[4; 16], &mut fence), S_OK);
+        assert_eq!(
+            create_fence(&DEVICE, 0, 1, &[4; 16], std::ptr::null_mut()),
+            E_POINTER
+        );
+        // SAFETY: objects made here.
+        unsafe {
+            assert!(std::ptr::eq(
+                (*allocator.cast::<Object>()).vtable,
+                &VTABLES[ALLOCATOR_KIND]
+            ));
+            assert!(std::ptr::eq(
+                (*fence.cast::<Object>()).vtable,
+                &VTABLES[FENCE_KIND]
+            ));
+        }
+        assert_eq!(call(fence, 8), E_NOTIMPL);
     }
 }

@@ -12,6 +12,11 @@ use anaconda_scan::{plan, scan, Caps};
 use anaconda_stub::{Policy, Sink, StubLog};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// A time limit on a run: after the duration, the run is reported to the
+/// function as it stands and the process ends.
+pub type Limit = (Duration, Box<dyn FnOnce(Ended) + Send>);
 
 /// What a title run ended with.
 pub struct Ended {
@@ -26,7 +31,7 @@ pub struct Ended {
 /// Loads and runs the executable at `path`, its stubs under `policy`
 /// writing their first calls to `sink`, placed as `placement` says, its
 /// package drive served from `game_dir` when given, its GPU memory opened
-/// as `opening` says.
+/// as `opening` says, and ended at `limit` if it is still going.
 pub fn run(
     path: &Path,
     policy: Policy,
@@ -34,6 +39,7 @@ pub fn run(
     sink: Sink,
     game_dir: Option<&Path>,
     opening: anaconda_d3d12::Opening,
+    limit: Option<Limit>,
 ) -> Result<Ended, String> {
     let at = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
     let file = std::fs::read(path).map_err(|e| at(&e))?;
@@ -67,6 +73,15 @@ pub fn run(
         Ok(gpu) => loaded.set_gpu(gpu),
         Err(e) => eprintln!("no GPU for the title's memory, its GPU commits are counted: {e}"),
     }
+    if let Some((after, report)) = limit {
+        let (stubs, hatches) = (Arc::clone(&stubs), Arc::clone(&hatches));
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            report(at_limit(after, &stubs, &hatches));
+            // The title's threads cannot be stopped one by one: the process ends.
+            std::process::exit(1);
+        });
+    }
     // SAFETY: the title is x86-64 Win64 code; this is what the host is for.
     let outcome = unsafe { loaded.run() }.map_err(|e| at(&e))?;
     Ok(Ended {
@@ -96,6 +111,18 @@ fn outcome_text(outcome: &Outcome) -> String {
         Outcome::Exited(code) => format!("the title exited with {code:#x}"),
         Outcome::Trapped(u) => format!("the run trapped: {u}"),
         Outcome::Stopped(reason) => format!("the run stopped: {reason}"),
+    }
+}
+
+/// A run's report at its time limit, `after`, as it stands.
+fn at_limit(after: Duration, stubs: &StubLog, hatches: &HatchTally) -> Ended {
+    Ended {
+        outcome: format!(
+            "the run stopped: still going after {} s (ANACONDA_RUN_SECONDS)",
+            after.as_secs()
+        ),
+        stubs: stubs.report_text(),
+        hatches: hatch_text(hatches),
     }
 }
 
@@ -135,6 +162,20 @@ mod tests {
     }
 
     #[test]
+    fn a_run_at_its_limit_reports_what_it_counted() {
+        let stubs = StubLog::with_sink(Policy::Log, Box::new(|_| ()));
+        let hatches = HatchTally::new();
+        hatches.add(Hatch::GraphicsNotServed);
+        let ended = at_limit(Duration::from_secs(300), &stubs, &hatches);
+        assert!(
+            ended.outcome.contains("still going after 300 s"),
+            "{}",
+            ended.outcome
+        );
+        assert_eq!(ended.hatches, "GraphicsNotServed 1\n");
+    }
+
+    #[test]
     fn an_unreadable_file_names_its_path() {
         let e = run(
             Path::new("/no/such/title.exe"),
@@ -143,6 +184,7 @@ mod tests {
             Box::new(|_| ()),
             None,
             anaconda_d3d12::Opening::default(),
+            None,
         )
         .err()
         .unwrap();

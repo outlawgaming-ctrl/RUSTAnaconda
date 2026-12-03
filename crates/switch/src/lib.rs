@@ -94,6 +94,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "Unimplemented calls: log the first call of each by name, or stop the run at the first one.",
     },
     Switch {
+        name: "ANACONDA_RUN_SECONDS",
+        kind: Kind::Debug,
+        default: Default::Count(0),
+        doc: "Seconds after which a title run still going is ended with its full report (outcome, stubs, hatches, memory), so a run that waits forever still reports. 0: no limit.",
+    },
+    Switch {
         name: "ANACONDA_IMAGE_BASE",
         kind: Kind::Debug,
         default: Default::Choice(&["preferred", "moved"]),

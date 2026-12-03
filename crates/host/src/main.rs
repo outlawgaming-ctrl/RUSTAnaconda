@@ -152,6 +152,13 @@ fn title_run(switches: Switches, log: &Arc<Log>, args: &[String]) -> Result<Exit
     let policy = Policy::from_switch(stubs_word)
         .ok_or_else(|| format!("ANACONDA_STUBS={stubs_word} has no stub policy"))?;
     let stub_log = Arc::clone(log);
+    let seconds = switches.count("ANACONDA_RUN_SECONDS");
+    let limit_log = Arc::clone(log);
+    let limit: Option<title::Limit> = (seconds > 0).then(|| {
+        let on_limit: Box<dyn FnOnce(title::Ended) + Send> =
+            Box::new(move |ended| report(&limit_log, &ended));
+        (std::time::Duration::from_secs(seconds), on_limit)
+    });
     let ended = title::run(
         Path::new(path),
         policy,
@@ -159,17 +166,23 @@ fn title_run(switches: Switches, log: &Arc<Log>, args: &[String]) -> Result<Exit
         Box::new(move |line| stub_log.line(line)),
         switches.text("ANACONDA_GAME_DIR").map(Path::new),
         anaconda_d3d12::Options::from_switches(&switches)?.title_memory,
+        limit,
     )?;
-    for text in [&ended.outcome, &ended.stubs, &ended.hatches] {
-        log.line(text);
-    }
-    log.line(&memory_line());
-    println!("{}", ended.outcome);
+    report(log, &ended);
     Ok(if ended.outcome.starts_with("the title exited") {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
     })
+}
+
+/// Writes a title run's end to the log, and its outcome to stdout.
+fn report(log: &Log, ended: &title::Ended) {
+    for text in [&ended.outcome, &ended.stubs, &ended.hatches] {
+        log.line(text);
+    }
+    log.line(&memory_line());
+    println!("{}", ended.outcome);
 }
 
 /// The memory held at the end of the run, for the log.
