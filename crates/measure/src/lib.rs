@@ -160,13 +160,18 @@ pub enum Hatch {
     /// host serves no network, so the title runs offline. Counted once per
     /// start-up. Removed if a network is ever served.
     NetworkNotServed,
+    /// A call on the title's graphics device, which the host gives so
+    /// start-up gets past device creation but does not serve yet, or the
+    /// device's creation itself. Counted once per call. Removed in step 3,
+    /// when the translator serves the device.
+    GraphicsNotServed,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 25] = [
+    pub const ALL: [Hatch; 26] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -192,6 +197,7 @@ impl Hatch {
         Hatch::FileNotServed,
         Hatch::GameRuntimeNotServed,
         Hatch::NetworkNotServed,
+        Hatch::GraphicsNotServed,
     ];
 
     /// The hatch's position in [`Self::ALL`].
