@@ -269,3 +269,48 @@ fn uploaded(device: &ID3D12Device, dwords: &[u32]) -> ID3D12Resource {
     }
     buffer
 }
+
+// TEMPORARY diagnostic: which change lets FXC compile the one-lane form of
+// v_cmpx then exp. Removed before merge.
+#[test]
+fn diagnose_fxc_one_lane_unroll() {
+    let program = [0x7da8_00a0, 0xf800_08cf, 0x0003_0201, 0xbf81_0000];
+    let base = lower_lane(&program, corpus::STEP_LIMIT);
+    let inner = "[loop] for (uint lane = 0u; lane < HELD; lane++)";
+    let split = |h: &str, f: &dyn Fn(&str) -> String, prelude: bool| {
+        let (head, tail) = h.split_once("uint2 at_").unwrap();
+        if prelude {
+            format!("{}uint2 at_{}", f(head), tail)
+        } else {
+            format!("{head}uint2 at_{}", f(tail))
+        }
+    };
+    let no_attr = |s: &str| s.replace(inner, "for (uint lane = 0u; lane < HELD; lane++)");
+    let unroll = |s: &str| s.replace(inner, "[unroll] for (uint lane = 0u; lane < HELD; lane++)");
+    let h = base.hlsl.clone();
+    let variants: Vec<(&str, String)> = vec![
+        ("original", h.clone()),
+        ("no [loop] anywhere", no_attr(&h)),
+        ("no [loop] in prelude", split(&h, &no_attr, true)),
+        ("no [loop] in program", split(&h, &no_attr, false)),
+        ("[unroll] anywhere", unroll(&h)),
+        ("no outside_launched", h.replace("if (outside_launched())", "if (false)")),
+        (
+            "arrays of LANES",
+            h.replace("[HELD]", "[LANES]").replace("[4 * HELD]", "[4 * LANES]"),
+        ),
+        ("no outer [loop]", h.replace("[loop] while", "while")),
+        ("HELD 2", h.replace("static const uint HELD = 1u;", "static const uint HELD = 2u;")),
+    ];
+    let mut report = String::new();
+    for (name, hlsl) in variants {
+        let mut lowered = base.clone();
+        lowered.hlsl = hlsl;
+        let outcome = match compile(&lowered) {
+            Ok(_) => "compiles".to_string(),
+            Err(e) => e,
+        };
+        report += &format!("{name}: {outcome}\n");
+    }
+    panic!("FXC variants:\n{report}");
+}
