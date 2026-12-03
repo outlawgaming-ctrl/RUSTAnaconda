@@ -94,12 +94,44 @@ fn unserved(kind: usize, n: usize, args: [usize; 3]) -> u32 {
         let [a, b, c] = args;
         eprintln!(
             "[graphics] {} method {n} (vtable +{:#x}) not served; first call's \
-             arguments {a:#x} {b:#x} {c:#x}",
+             arguments {a:#x} {b:#x} {c:#x}, callers {}",
             KINDS[kind],
-            n * 8
+            n * 8,
+            callers()
         );
     }
     E_NOTIMPL
+}
+
+/// The return addresses above this call, as offsets into the title image
+/// where they fall in it, so a run names the call sites to disassemble.
+#[cfg(windows)]
+fn callers() -> String {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    let base = with_run(|r| r.base).unwrap_or(0);
+    let mut frames = [std::ptr::null_mut(); 6];
+    // SAFETY: fills at most `frames.len()` entries of a local array.
+    let n = unsafe {
+        RtlCaptureStackBackTrace(
+            1,
+            frames.len() as u32,
+            frames.as_mut_ptr(),
+            std::ptr::null_mut(),
+        )
+    };
+    let named: Vec<String> = frames[..usize::from(n)]
+        .iter()
+        .map(|&f| match (f as u64).checked_sub(base) {
+            Some(rva) if base != 0 && rva < 1 << 32 => format!("title+{rva:#x}"),
+            _ => format!("{:#x}", f as u64),
+        })
+        .collect();
+    named.join(" ")
+}
+
+#[cfg(not(windows))]
+fn callers() -> &'static str {
+    "(not walked off Windows)"
 }
 
 extern "win64" fn method<const K: usize, const N: usize>(
