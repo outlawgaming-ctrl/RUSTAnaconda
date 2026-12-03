@@ -21,9 +21,13 @@
 //! This is the wave form: a program run for its register results. The
 //! forms a draw needs (inputs, exports, memory) come with the instructions
 //! the interpreter still refuses.
+//!
+//! [`container::read`] gives the program of a shader as the title hands it
+//! to pipeline creation.
 
 #![deny(missing_docs)]
 
+pub mod container;
 mod emit;
 mod state;
 

@@ -130,5 +130,7 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   (from the crate archive).
 - Use: a crates.io dependency of `crates/api` (`anaconda-api`, design §5
   step 8), version 0.8.9 pinned in `Cargo.lock` (already in the tree
-  through `png`), to inflate the title's zlib-compressed storage reads. No
-  miniz_oxide code is copied into this repository.
+  through `png`), to inflate the title's zlib-compressed storage reads, and
+  of `crates/shader` (`anaconda-shader`, design §5 step 5), to inflate the
+  console shader packed in a shader container. No miniz_oxide code is
+  copied into this repository.
