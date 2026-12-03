@@ -129,6 +129,16 @@ graphics API is D3D12's shape; and a heap can be opened over memory the
 title already owns, so the title's GPU memory can be read in place.
 `anaconda-vulkan` keeps only its sync test.
 
+### Decision: a draw runs each vertex and pixel as a wave of one lane
+
+Chosen 2026-12-03. The exact wave64 form is a compute shader that runs a
+whole wave, which a draw cannot call once a vertex or a pixel. A draw's
+shader runs the same lowering as a console wave launched with that one
+lane, checked against the interpreter running that wave, and stops by name
+where the program could tell what other lanes shared its wave. The rule,
+its limits and the build order are in
+[shader-draw-form.md](shader-draw-form.md).
+
 ### Decision: memory-value waits are fence waits where they can be
 
 Chosen 2026-12-02. Each address the title's GPU work releases a value to
