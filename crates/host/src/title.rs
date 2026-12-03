@@ -84,6 +84,10 @@ pub fn run(
     }
     // SAFETY: the title is x86-64 Win64 code; this is what the host is for.
     let outcome = unsafe { loaded.run() }.map_err(|e| at(&e))?;
+    // A stop ends the run while the title's other threads still run in its
+    // image (run 41); freeing it would fault them before the report. The
+    // process ends after the report, as at the time limit.
+    std::mem::forget(loaded);
     Ok(Ended {
         outcome: outcome_text(&outcome),
         stubs: stubs.report_text(),
