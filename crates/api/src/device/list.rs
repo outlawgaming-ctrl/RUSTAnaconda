@@ -1,9 +1,9 @@
 //! The typed command list and the list methods it serves
 //! (docs/shader-draw-form.md §9.5, §9.9 step 5).
 //!
-//! A method is served only when run 62 settled its signature and run 63 or
-//! run 68 read its call site (§9.2): slots 21, 22, 23, 25, 32, 33, 34, 50
-//! and 52. Each handler checks every argument and records one [`Command`];
+//! A method is served only when run 62 settled its signature and run 63,
+//! run 68 or run 69 read its call site (§9.2): slots 12, 21, 22, 23, 25,
+//! 32, 33, 34, 48, 50 and 52. Each handler checks every argument and records one [`Command`];
 //! payloads passed by pointer are copied through [`title_bytes`] at call
 //! time. A failed check,
 //! or recording off (`ANACONDA_DRAW_REPLAY`, through
@@ -11,20 +11,23 @@
 //! goes to `unserved` as before: counted, `E_NOTIMPL`. Every call marks the
 //! trace either way, so its counts stay whole.
 //!
-//! No draw is served: slot 12's signature is not settled, so no draw is
-//! recorded and none is counted as dropped yet.
+//! Slot 12's draws are recorded, but nothing replays a recording yet
+//! (§9.9 step 10), so each recorded draw counts `Hatch::DrawDropped`.
 
 use super::{
-    is_kind, trace, unserved, Heap, Object, Pipeline, CLEAR_RENDER_TARGET_VIEW, HEAP_KIND,
-    LIST_KIND, OM_SET_BLEND_FACTOR, OM_SET_RENDER_TARGETS, PIPELINE_KIND, ROOT_SIGNATURE_KIND,
-    RS_SET_SCISSOR_RECTS, RS_SET_VIEWPORTS, SET_COMPUTE_ROOT_SIGNATURE, SET_DESCRIPTOR_HEAPS,
-    SET_GRAPHICS_ROOT_SIGNATURE, SET_PIPELINE_STATE, S_OK,
+    is_kind, trace, unserved, Heap, Object, Pipeline, CLEAR_RENDER_TARGET_VIEW, DRAW_INSTANCED,
+    HEAP_KIND, IA_SET_VERTEX_BUFFERS, LIST_KIND, OM_SET_BLEND_FACTOR, OM_SET_RENDER_TARGETS,
+    PIPELINE_KIND, ROOT_SIGNATURE_KIND, RS_SET_SCISSOR_RECTS, RS_SET_VIEWPORTS,
+    SET_COMPUTE_ROOT_SIGNATURE, SET_DESCRIPTOR_HEAPS, SET_GRAPHICS_ROOT_SIGNATURE,
+    SET_PIPELINE_STATE, S_OK,
 };
 use crate::shaders::title_bytes;
+use anaconda_measure::Hatch;
 use anaconda_memory::list::{
     self as recorded, Command, Recording, RenderTargets, DESCRIPTOR_HEAPS_MAX,
+    VERTEX_BUFFER_VIEW_BYTES, VERTEX_INPUT_SLOTS,
 };
-use anaconda_native::with_run;
+use anaconda_native::{with_run, RunContext};
 use std::ffi::c_void;
 use std::sync::{Mutex, PoisonError};
 
@@ -151,6 +154,41 @@ macro_rules! handler {
 }
 
 handler!(
+    /// Slot 12, `DrawInstanced(u32 vertices, u32 instances, u32 start
+    /// vertex, u32 start instance)`, the start instance in the first stack
+    /// word (run 69).
+    draw_instanced,
+    draw
+);
+
+fn draw(on: bool, this: *const List, words: Words) -> u32 {
+    // Every u32 is a valid count or start, so the check is the width: the
+    // call site writes 32 bits of each, and of the stack word only its low
+    // dword, so the high bits are not the title's.
+    let [vertices, instances, start_vertex, start_instance] = [0, 1, 2, 3].map(|i| words[i] as u32);
+    let status = record(on, this, DRAW_INSTANCED, words, |_| {
+        Some(Command::Draw {
+            vertices,
+            instances,
+            start_vertex,
+            start_instance,
+        })
+    });
+    with_run(|r| dropped(r, status));
+    status
+}
+
+/// Counts a draw that `status` says was recorded as dropped.
+fn dropped(run: &RunContext, status: u32) {
+    if status == S_OK {
+        // shortcut: nothing replays a recording, so every recorded draw is
+        // dropped; count drops at replay instead when §9.9 step 10 adds the
+        // replayer.
+        run.hatches.add(Hatch::DrawDropped);
+    }
+}
+
+handler!(
     /// Slot 21, `RSSetViewports(u32 count, *const D3D12_VIEWPORT)`.
     set_viewports,
     viewports
@@ -207,7 +245,7 @@ fn pipeline_state(on: bool, this: *const List, words: Words) -> u32 {
         // shortcut: a pipeline with no description number (a compute
         // pipeline, or a graphics pipeline whose draw entries were not
         // made) stays unserved, so the recording keeps the pipeline bound
-        // before it; record an unbind before the draw method is served.
+        // before it; record an unbind before §9.9 step 10 replays draws.
         // SAFETY: a pipeline this module made, alive for the process.
         let description = unsafe { &*pipeline.cast::<Pipeline>() }.description?;
         // shortcut: the host carries none of the title's blend, rasteriser
@@ -218,6 +256,30 @@ fn pipeline_state(on: bool, this: *const List, words: Words) -> u32 {
             description,
             state_carried,
         }))
+    })
+}
+
+handler!(
+    /// Slot 48 (PC slot 44), `IASetVertexBuffers(u32 start, u32 count,
+    /// *const D3D12_VERTEX_BUFFER_VIEW)`. Run 69's call site always starts
+    /// at slot 0 and passes at least one packed view, so only that form is
+    /// served.
+    set_vertex_buffers,
+    vertex_buffers
+);
+
+fn vertex_buffers(on: bool, this: *const List, words: Words) -> u32 {
+    let (start, count, at) = (words[0] as u32, words[1] as u32, words[2] as u64);
+    record(on, this, IA_SET_VERTEX_BUFFERS, words, |r| {
+        if start != 0 {
+            return None;
+        }
+        let bytes = counted(count, VERTEX_INPUT_SLOTS, VERTEX_BUFFER_VIEW_BYTES, at)?;
+        Some(Command::VertexBuffers {
+            start,
+            count,
+            views: Some(r.copy(&bytes).ok()?),
+        })
     })
 }
 
@@ -640,6 +702,99 @@ mod tests {
     }
 
     #[test]
+    fn a_draw_is_recorded_with_its_four_numbers() {
+        let l = list();
+        assert_eq!(draw(true, l, w(&[5, 1, 7, 0])), S_OK);
+        // Only the low dword of the stack word is the title's.
+        let junk_high = 0xdead_beef_0000_0002;
+        assert_eq!(draw(true, l, w(&[6, 2, 4, junk_high])), S_OK);
+        assert_eq!(
+            commands(l),
+            [
+                Command::Draw {
+                    vertices: 5,
+                    instances: 1,
+                    start_vertex: 7,
+                    start_instance: 0,
+                },
+                Command::Draw {
+                    vertices: 6,
+                    instances: 2,
+                    start_vertex: 4,
+                    start_instance: 2,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn each_recorded_draw_counts_one_drop_and_a_refused_one_none() {
+        use anaconda_measure::HatchTally;
+        use std::sync::Arc;
+        let hatches = Arc::new(HatchTally::new());
+        let run = RunContext::new(0, Arc::clone(&hatches), None);
+        let l = list();
+        for _ in 0..2 {
+            dropped(&run, draw(true, l, w(&[6, 2, 4, 5])));
+        }
+        assert_eq!(hatches.get(Hatch::DrawDropped), 2);
+        dropped(&run, draw(false, l, w(&[6, 2, 4, 5])));
+        assert_eq!(hatches.get(Hatch::DrawDropped), 2);
+    }
+
+    /// `views` as the title packs them: address, size, stride.
+    fn view_bytes(views: &[(u64, u32, u32)]) -> Vec<u8> {
+        views
+            .iter()
+            .flat_map(|&(at, size, stride)| {
+                [
+                    &at.to_le_bytes()[..],
+                    &size.to_le_bytes(),
+                    &stride.to_le_bytes(),
+                ]
+                .concat()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn vertex_buffers_are_recorded_with_their_views() {
+        let l = list();
+        let views = view_bytes(&[(0x1000, 96, 12), (0x2000, 64, 8)]);
+        let at = views.as_ptr() as usize;
+        assert_eq!(vertex_buffers(true, l, w(&[0, 2, at])), S_OK);
+        let [Command::VertexBuffers {
+            start: 0,
+            count: 2,
+            views: Some(span),
+        }] = commands(l)[..]
+        else {
+            panic!("{:?}", commands(l));
+        };
+        assert_eq!(bytes(l, span), views);
+    }
+
+    #[test]
+    fn bad_vertex_buffer_arguments_are_not_served() {
+        let l = list();
+        let slots = VERTEX_INPUT_SLOTS as usize;
+        let views = vec![0u8; (slots + 1) * VERTEX_BUFFER_VIEW_BYTES];
+        let at = views.as_ptr() as usize;
+        let before = calls(IA_SET_VERTEX_BUFFERS);
+        for words in [
+            w(&[1, 1, at]),
+            w(&[0, 0, at]),
+            w(&[0, slots + 1, at]),
+            w(&[0, 1, 0]),
+        ] {
+            assert_eq!(vertex_buffers(true, l, words), E_NOTIMPL, "{words:?}");
+        }
+        assert!(calls(IA_SET_VERTEX_BUFFERS) >= before + 4);
+        assert!(commands(l).is_empty());
+        assert_eq!(vertex_buffers(true, l, w(&[0, slots, at])), S_OK);
+    }
+
+    #[test]
     fn with_recording_off_every_served_slot_is_unserved_and_counted() {
         // No run is current in a test, so the vtable's handlers find
         // recording off, as a run without `ANACONDA_DRAW_REPLAY` does.
@@ -649,6 +804,7 @@ mod tests {
         let factor = [1.0f32; 4];
         let slot = |n: usize| VTABLES[LIST_KIND].0[n];
         for n in [
+            DRAW_INSTANCED,
             RS_SET_VIEWPORTS,
             RS_SET_SCISSOR_RECTS,
             OM_SET_BLEND_FACTOR,
@@ -657,6 +813,7 @@ mod tests {
             SET_DESCRIPTOR_HEAPS,
             SET_COMPUTE_ROOT_SIGNATURE,
             SET_GRAPHICS_ROOT_SIGNATURE,
+            IA_SET_VERTEX_BUFFERS,
             CLEAR_RENDER_TARGET_VIEW,
         ] {
             let before = calls(n);
@@ -679,6 +836,8 @@ mod tests {
             assert!(calls(n) > before, "slot {n} is counted");
         }
         assert!(commands(l).is_empty());
+        assert_eq!(slot(DRAW_INSTANCED), draw_instanced as *const ());
+        assert_eq!(slot(IA_SET_VERTEX_BUFFERS), set_vertex_buffers as *const ());
         assert_eq!(slot(RS_SET_VIEWPORTS), set_viewports as *const ());
         assert_eq!(slot(RS_SET_SCISSOR_RECTS), set_scissor_rects as *const ());
         assert_eq!(slot(OM_SET_BLEND_FACTOR), set_blend_factor as *const ());

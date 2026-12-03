@@ -64,8 +64,8 @@ impl Category {
 pub enum Hatch {
     /// A fence or memory-value wait let work run before it was met.
     SyncForcedPass,
-    /// A draw or dispatch dropped because its pipeline was missing or still
-    /// compiling.
+    /// A draw or dispatch dropped: its pipeline was missing or still
+    /// compiling, or nothing replays it yet.
     DrawDropped,
     /// A pipeline the title asked for that could not be made.
     PipelineMissing,

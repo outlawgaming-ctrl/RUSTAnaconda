@@ -191,7 +191,10 @@ const GET_GPU_START: usize = 10;
 /// A command list's `Close`.
 const CLOSE: usize = 9;
 /// List methods served (docs/shader-draw-form.md §9.2): run 62 settled each
-/// signature and run 63 or run 68 read each call site.
+/// signature and run 63, run 68 or run 69 read each call site.
+/// `DrawInstanced(u32 vertices, u32 instances, u32 start vertex, u32 start
+/// instance)` (run 69).
+const DRAW_INSTANCED: usize = trace::DRAW_LIKE;
 /// `RSSetViewports(u32 count, *const D3D12_VIEWPORT)`.
 const RS_SET_VIEWPORTS: usize = 21;
 /// `RSSetScissorRects(u32 count, *const RECT)`.
@@ -200,6 +203,9 @@ const RS_SET_SCISSOR_RECTS: usize = 22;
 const OM_SET_BLEND_FACTOR: usize = 23;
 /// `SetPipelineState(pipeline object)`.
 const SET_PIPELINE_STATE: usize = 25;
+/// `IASetVertexBuffers(u32 start, u32 count, *const
+/// D3D12_VERTEX_BUFFER_VIEW)`, PC slot 44 (run 69).
+const IA_SET_VERTEX_BUFFERS: usize = 48;
 /// `OMSetRenderTargets(u32 count, *const CPU handle, BOOL single range,
 /// *const CPU handle or null)`, PC slot 46.
 const OM_SET_RENDER_TARGETS: usize = 50;
@@ -1525,10 +1531,12 @@ const fn list_vtable() -> Vtable {
     let mut v = kind_vtable::<LIST_KIND>();
     v.0[CLOSE] = close as *const ();
     v.0[LIST_RESET_X] = reset as *const ();
+    v.0[DRAW_INSTANCED] = list::draw_instanced as *const ();
     v.0[RS_SET_VIEWPORTS] = list::set_viewports as *const ();
     v.0[RS_SET_SCISSOR_RECTS] = list::set_scissor_rects as *const ();
     v.0[OM_SET_BLEND_FACTOR] = list::set_blend_factor as *const ();
     v.0[SET_PIPELINE_STATE] = list::set_pipeline_state as *const ();
+    v.0[IA_SET_VERTEX_BUFFERS] = list::set_vertex_buffers as *const ();
     v.0[OM_SET_RENDER_TARGETS] = list::set_render_targets as *const ();
     v.0[SET_DESCRIPTOR_HEAPS] = list::set_descriptor_heaps as *const ();
     v.0[SET_COMPUTE_ROOT_SIGNATURE] = list::set_compute_root_signature as *const ();
