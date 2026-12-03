@@ -283,7 +283,12 @@ one turn, so a vector instruction costs one lane's work. What remains:
 6. `anaconda-api`: host pipelines from the translated shaders in place of
    the pipeline-state stand-ins, with the launch block filled from the
    console's draw state, and the packing check on the title's shaders.
-   This step belongs with the run loop's owner.
+   This step belongs with the run loop's owner. **Begun:** each graphics
+   pipeline the title makes gets a run-log line on whether its vertex and
+   pixel entries are made (`container::draw_report`), with the launch map,
+   a one-to-one attribute linkage, slot `n` to target `n` and export
+   formats taken from the target formats all assumed. Next: compile the
+   entries and make the host pipeline from them.
 7. When a real shader needs them: the quad launch, the stage record's
    register map, the console's attribute map, export formats and
    provoking-vertex state.

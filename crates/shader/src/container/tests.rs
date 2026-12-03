@@ -506,3 +506,25 @@ fn a_report_names_the_stage_the_size_and_what_stops_the_program() {
         "not read: container tag: needs 0x4 bytes at offset 0x0, past the end"
     );
 }
+
+#[test]
+fn a_pipelines_draw_entries_are_made_or_say_why_not() {
+    let shader = container(&[NOP, ENDPGM]);
+    let one = [ColourFormat::Abgr32];
+    assert_eq!(
+        draw_report(&shader, &shader, &one),
+        "draw entries: vertex made, pixel made"
+    );
+    // A pixel entry draws to at most seven targets.
+    let line = draw_report(&shader, &shader, &[ColourFormat::R32; 8]);
+    assert!(
+        line.starts_with("draw entries: vertex made, pixel not made: "),
+        "{line}"
+    );
+    let line = draw_report(b"DXBC", &shader, &one);
+    assert!(
+        line.starts_with("draw entries: vertex not read: "),
+        "{line}"
+    );
+    assert!(line.ends_with(", pixel made"), "{line}");
+}
