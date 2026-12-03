@@ -9,8 +9,9 @@
 //! each (§2.5), as opening one makes all of it resident.
 
 use super::blit::buffer_desc;
+use super::draw::DrawPipelines;
 use crate::options::Opening;
-use anaconda_memory::{AddressMap, GpuMemory, Placement, ResourceId};
+use anaconda_memory::{AddressMap, DrawPipeline, GpuMemory, Placement, ResourceId};
 use std::ffi::c_void;
 use std::fmt;
 use std::sync::Mutex;
@@ -87,11 +88,13 @@ impl TitleMemory {
 }
 
 /// The title's GPU-visible memory in a run: each commit mapped by title
-/// address, and opened in place when [`Opening`] says.
+/// address, and opened in place when [`Opening`] says; and, when asked
+/// for, the draw pipelines that read it.
 pub struct TitleHeaps {
     device: ID3D12Device,
     opening: Opening,
     held: Mutex<Held>,
+    draws: Option<Mutex<DrawPipelines>>,
 }
 
 /// The committed regions, a region's resource id its index.
@@ -152,7 +155,15 @@ impl TitleHeaps {
             device,
             opening,
             held: Mutex::default(),
+            draws: None,
         }
+    }
+
+    /// These heaps, making draw pipelines when the title makes graphics
+    /// pipelines (`ANACONDA_DRAW_PIPELINES`).
+    pub fn with_draw_pipelines(mut self) -> TitleHeaps {
+        self.draws = Some(Mutex::new(DrawPipelines::new(self.device.clone())));
+        self
     }
 
     /// The region and offset behind a title address. Opens nothing.
@@ -215,6 +226,15 @@ impl GpuMemory for TitleHeaps {
             .map_err(|e| e.to_string())?;
         held.regions.push(region);
         Ok(())
+    }
+
+    fn draw_pipeline(&self, pipeline: &DrawPipeline<'_>) -> Option<Result<usize, String>> {
+        let draws = self.draws.as_ref()?;
+        Some(draws.lock().unwrap().make(pipeline))
+    }
+
+    fn makes_draw_pipelines(&self) -> bool {
+        self.draws.is_some()
     }
 }
 

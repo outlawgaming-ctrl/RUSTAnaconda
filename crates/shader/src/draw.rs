@@ -54,6 +54,12 @@ pub struct Launch {
 pub struct Linkage {
     /// Entry `n` is the vertex parameter attribute `n` reads.
     pub parameters: Vec<u8>,
+    /// The parameters the vertex entry drawn with hands on
+    /// ([`Lowered::handed_on`]): the pixel takes them all in, so its
+    /// inputs match the vertex's outputs register for register. `None`:
+    /// only the parameters read, which matches a vertex that hands on
+    /// just those.
+    pub handed_on: Option<Vec<u8>>,
 }
 
 /// A colour export slot and the host target it is drawn to.
@@ -422,6 +428,16 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
         Ok(indented(&(self.head.clone() + &text)))
     }
 
+    /// The parameters [`vertex`](Lowered::vertex) hands on, in order: those
+    /// the program exports.
+    pub fn handed_on(&self) -> Vec<u8> {
+        let parameters = exports(self, Kind::Parameter);
+        parameters
+            .iter()
+            .map(|(target, _)| target - EXP_PARAM_FIRST)
+            .collect()
+    }
+
     /// The pixel entry of a program lowered for one lane: HLSL for
     /// [`PIXEL_PROFILE`], entry point [`ENTRY`](crate::ENTRY), with the
     /// vertex entry's bindings but `stops`, at UAV register
@@ -450,7 +466,8 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
         let mut inputs = BTreeSet::new();
         for (attr, _, _) in &attributes {
             let parameter = linkage.parameters.get(usize::from(*attr)).copied();
-            match parameter.filter(|p| *p < PARAMETERS) {
+            let handed = |p: &u8| linkage.handed_on.as_ref().map_or(true, |h| h.contains(p));
+            match parameter.filter(|p| *p < PARAMETERS && handed(p)) {
                 Some(p) => inputs.insert(p),
                 None => return Err(DrawError::AttributeNotLinked(*attr)),
             };
@@ -459,9 +476,10 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
         let mut text = draw_state(self, PIXEL_STOPS);
         // The position first, then the parameters by number, as the vertex
         // entry hands them on: the host matches a pixel's inputs to the
-        // vertex's outputs by register. A pixel that skips a parameter its
-        // vertex hands on does not match yet (docs/shader-draw-form.md §8,
-        // step 6).
+        // vertex's outputs by register.
+        if let Some(handed) = &linkage.handed_on {
+            inputs.extend(handed.iter().filter(|p| **p < PARAMETERS));
+        }
         text += "\nstruct Linked\n{\nfloat4 position : SV_Position;\n";
         for p in &inputs {
             let _ = writeln!(text, "nointerpolation uint4 param{p} : PARAM{p};");
@@ -629,6 +647,7 @@ mod tests {
         };
         let text = lowered.vertex(&launch).unwrap();
         assert!(text.contains("nointerpolation uint4 param5 : PARAM5;"));
+        assert_eq!(lowered.handed_on(), [5]);
         assert!(text.contains(&format!("st({v3}u, vertex);")));
         assert!(text.contains("float4 position : SV_Position;"));
         // A VGPR the program never names is given nothing.
@@ -656,9 +675,27 @@ mod tests {
         let attr = lowered.layout.first(Slot::Attribute(1, 2)).unwrap();
         let linkage = Linkage {
             parameters: vec![0, 7],
+            handed_on: None,
         };
         let text = lowered.pixel(&linkage, &[target(3, 1)]).unwrap();
         assert!(text.contains("nointerpolation uint4 param7 : PARAM7;"));
+        assert!(!text.contains("PARAM2"));
+        // Every parameter its vertex hands on is taken in, read or not.
+        let handed = Linkage {
+            handed_on: Some(vec![2, 7, 9]),
+            ..linkage.clone()
+        };
+        let text = lowered.pixel(&handed, &[target(3, 1)]).unwrap();
+        for p in [2, 7, 9] {
+            assert!(text.contains(&format!("nointerpolation uint4 param{p} : PARAM{p};")));
+        }
+        // A parameter its vertex does not hand on is not linked.
+        let missing = Linkage {
+            handed_on: Some(vec![2]),
+            ..linkage.clone()
+        };
+        let refused = Err(DrawError::AttributeNotLinked(1));
+        assert_eq!(lowered.pixel(&missing, &[target(3, 1)]), refused);
         assert!(text.contains(&format!("st({attr}u, linked.param7[2u]);")));
         assert!(text.contains("float4 target1 : SV_Target1;"));
         // Past every target: a pixel shader's UAVs share their registers.
@@ -666,7 +703,10 @@ mod tests {
         assert!(text.contains(&format!("colour({}u, 9u, ok)", attr + 1)));
 
         for parameters in [vec![0], vec![0, PARAMETERS]] {
-            let linkage = Linkage { parameters };
+            let linkage = Linkage {
+                parameters,
+                handed_on: None,
+            };
             let refused = Err(DrawError::AttributeNotLinked(1));
             assert_eq!(lowered.pixel(&linkage, &[target(3, 1)]), refused);
         }

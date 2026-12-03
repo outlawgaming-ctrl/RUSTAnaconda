@@ -63,6 +63,40 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
     /// Makes the `len` bytes the title committed at `address` a GPU
     /// resource, mapped in the run's address map, or says why not.
     fn commit(&self, address: u64, len: u64) -> Result<(), String>;
+
+    /// Makes a host graphics pipeline of `pipeline`'s draw entries
+    /// (docs/shader-draw-form.md §8 step 6) and gives its number, the same
+    /// number for the same description, or says why not; `None` when this
+    /// GPU makes no draw pipelines. The GPU that holds the title's memory
+    /// makes them, so their draws can read it.
+    fn draw_pipeline(&self, pipeline: &DrawPipeline<'_>) -> Option<Result<usize, String>> {
+        let _ = pipeline;
+        None
+    }
+
+    /// Whether [`draw_pipeline`](GpuMemory::draw_pipeline) makes any: a
+    /// graphics pipeline whose entries are not made is then one missing.
+    fn makes_draw_pipelines(&self) -> bool {
+        false
+    }
+}
+
+/// A host graphics pipeline: a pair of draw entries and the state of the
+/// title's pipeline they are drawn with, in D3D12's numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrawPipeline<'a> {
+    /// The vertex entry's HLSL (`anaconda_shader::Lowered::vertex`).
+    pub vertex: &'a str,
+    /// The pixel entry's HLSL (`anaconda_shader::Lowered::pixel`).
+    pub pixel: &'a str,
+    /// The DXGI format of each render target, in order.
+    pub targets: &'a [u32],
+    /// The depth target's DXGI format, 0 for none.
+    pub depth: u32,
+    /// The D3D12 primitive topology type.
+    pub topology: u32,
+    /// Samples a pixel.
+    pub samples: u32,
 }
 
 /// One mapped range: where it ends and what its first byte is.

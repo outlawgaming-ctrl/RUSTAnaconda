@@ -165,7 +165,7 @@ fn title_run(switches: Switches, log: &Arc<Log>, args: &[String]) -> Result<Exit
         Placement::from_switches(&switches),
         Box::new(move |line| stub_log.line(line)),
         switches.text("ANACONDA_GAME_DIR").map(Path::new),
-        anaconda_d3d12::Options::from_switches(&switches)?.title_memory,
+        anaconda_d3d12::Options::from_switches(&switches)?,
         limit,
     )?;
     report(log, &ended);

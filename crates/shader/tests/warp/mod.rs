@@ -19,16 +19,14 @@ use anaconda_shader::{
     VERTEX_PROFILE,
 };
 use anaconda_wave::export::ColourFormat;
-use std::ffi::{c_void, CString};
 use std::io::Write;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-use windows::core::{s, Interface, PCSTR};
-use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
+use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12SerializeRootSignature, ID3D12CommandAllocator, ID3D12Device, ID3D12GraphicsCommandList,
-    ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature, D3D12_COMMAND_LIST_TYPE_DIRECT,
+    ID3D12CommandAllocator, ID3D12Device, ID3D12GraphicsCommandList, ID3D12PipelineState,
+    ID3D12Resource, ID3D12RootSignature, D3D12_COMMAND_LIST_TYPE_DIRECT,
     D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
     D3D12_HEAP_TYPE_UPLOAD, D3D12_RANGE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -36,7 +34,6 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_ROOT_DESCRIPTOR, D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0,
     D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_SIGNATURE_DESC,
     D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_SHADER_BYTECODE, D3D12_SHADER_VISIBILITY_ALL,
-    D3D_ROOT_SIGNATURE_VERSION_1,
 };
 
 /// Bytes in a dword.
@@ -105,6 +102,7 @@ const LAUNCH: Launch = Launch {
 fn pixel(lane: &Lowered) -> String {
     let linkage = Linkage {
         parameters: (0..32).collect(),
+        handed_on: None,
     };
     let targets: Vec<ColourTarget> = lane
         .layout
@@ -142,14 +140,6 @@ fn report(times: &[Timed]) {
     }
 }
 
-/// A blob's bytes.
-fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
-    // SAFETY: the blob owns this many bytes at this pointer while it lives.
-    unsafe {
-        std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())
-    }
-}
-
 /// The root signature of a lowered shader: `waves`, a UAV, and `memory`,
 /// an SRV, both in the root.
 fn root_signature(gpu: &GpuContext) -> ID3D12RootSignature {
@@ -174,49 +164,15 @@ fn root_signature(gpu: &GpuContext) -> ID3D12RootSignature {
         pStaticSamplers: std::ptr::null(),
         Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
     };
-    let mut blob = None;
-    // SAFETY: desc and what it points to outlive the call.
-    unsafe { D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None) }
-        .unwrap();
-    // SAFETY: the blob holds a serialized root signature.
-    unsafe {
-        gpu.device()
-            .CreateRootSignature(0, blob_bytes(&blob.unwrap()))
-    }
-    .unwrap()
+    anaconda_d3d12::gpu::draw::created_root_signature(gpu.device(), &desc, "root signature")
+        .unwrap()
 }
 
-/// `hlsl` compiled for `profile` the way the present shader is
-/// (`anaconda_d3d12::gpu::blit`, whose compile is its own), or the
-/// compiler's messages.
+/// `hlsl` compiled for `profile` the way the run compiles its draw
+/// entries (`anaconda_d3d12::gpu::draw::compile`), or the compiler's
+/// messages.
 fn compile(hlsl: &str, profile: &str) -> Result<ID3DBlob, String> {
-    let (entry, profile) = (CString::new(ENTRY).unwrap(), CString::new(profile).unwrap());
-    let mut code = None;
-    let mut errors = None;
-    // SAFETY: the source and names outlive the call; out pointers are to
-    // locals.
-    let compiled = unsafe {
-        D3DCompile(
-            hlsl.as_ptr() as *const c_void,
-            hlsl.len(),
-            s!("lowered"),
-            None,
-            None,
-            PCSTR(entry.as_ptr() as *const u8),
-            PCSTR(profile.as_ptr() as *const u8),
-            D3DCOMPILE_OPTIMIZATION_LEVEL3,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
-    };
-    compiled.map_err(|e| {
-        let detail = errors
-            .map(|blob| String::from_utf8_lossy(blob_bytes(&blob)).into_owned())
-            .unwrap_or_default();
-        format!("{e} {detail}")
-    })?;
-    Ok(code.unwrap())
+    anaconda_d3d12::gpu::draw::compile(hlsl, ENTRY, profile)
 }
 
 /// `lowered` as a compute pipeline.

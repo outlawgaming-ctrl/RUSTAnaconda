@@ -272,7 +272,8 @@ one turn, so a vector instruction costs one lane's work. What remains:
    draws the vertex and pixel shapes as points and a triangle into a
    float target and compares it with `export::meaning` of the
    interpreter's exports; a pixel's inputs follow the vertex's outputs
-   by register, so a pixel that skips a parameter is step 6's.
+   by register, so a pixel that skips a parameter is step 6's (done:
+   `Linkage::handed_on`).
 5. The stops buffer, its hatch count and the feature level. **Done:**
    `stops` in both entries (UAV u0 in the vertex entry, u7 in the pixel
    entry, since a pixel shader's UAVs share registers with its targets, so
@@ -285,10 +286,21 @@ one turn, so a vector instruction costs one lane's work. What remains:
    console's draw state, and the packing check on the title's shaders.
    This step belongs with the run loop's owner. **Begun:** each graphics
    pipeline the title makes gets a run-log line on whether its vertex and
-   pixel entries are made (`container::draw_report`), with the launch map,
+   pixel entries are made (`container::draw_entries`, reported by
+   `container::draw_line`), with the launch map,
    a one-to-one attribute linkage, slot `n` to target `n` and export
-   formats taken from the target formats all assumed. Next: compile the
-   entries and make the host pipeline from them.
+   formats taken from the target formats all assumed. Under
+   `ANACONDA_DRAW_PIPELINES=1` the run's GPU also compiles the entries and
+   makes a host pipeline from them (`anaconda_d3d12::gpu::draw`, reached
+   through `GpuMemory::draw_pipeline`), once for each description, on a
+   device whose highest feature level is at least 11_1; the line names the
+   pipeline's number or why it was not made, counted as
+   `Hatch::PipelineMissing` (so are entries not made, under that switch).
+   The pixel entry takes in every parameter its vertex hands on
+   (`Linkage::handed_on`), so its inputs match the vertex's outputs
+   register for register. The title's blend, rasteriser and
+   depth-stencil state are not carried over yet. Next: record the title's
+   draws and fill the launch block from them.
 7. When a real shader needs them: the quad launch, the stage record's
    register map, the console's attribute map, export formats and
    provoking-vertex state.

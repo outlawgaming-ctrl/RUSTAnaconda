@@ -5,17 +5,22 @@
 //! `export::meaning` makes of the interpreter's exports for each vertex and
 //! pixel.
 
-use super::{blob_bytes, compile, turn, uploaded};
+use super::{compile, turn, uploaded};
 use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT, VERTEX_SHAPE};
 use anaconda_d3d12::gpu::blit::{buffer_desc, committed, texture_desc, transition};
+use anaconda_d3d12::gpu::draw::{
+    pipeline, root_signature, DrawPipelines, Targets, LAUNCH_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT,
+    VERTEX_STOPS_ROOT,
+};
 use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
 use anaconda_measure::{Hatch, HatchTally};
+use anaconda_memory::DrawPipeline;
 use anaconda_rdna::{EXP_PARAM_FIRST, EXP_POS_FIRST};
 use anaconda_shader::{
-    lower_lane, ColourTarget, DrawStop, Launch, Linkage, Lowered, Stop, PIXEL_PROFILE, PIXEL_STOPS,
-    VERTEX_PROFILE, VERTEX_STOPS,
+    lower_lane, ColourTarget, DrawStop, Launch, Linkage, Lowered, Stop, PIXEL_PROFILE,
+    VERTEX_PROFILE,
 };
 use anaconda_wave::export::{meaning, ColourFormat, Output};
 use anaconda_wave::memory::Memory;
@@ -28,7 +33,7 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_UNKNOWN,
 };
 
 /// The target's width and height in pixels.
@@ -132,6 +137,61 @@ fn landing(position: [f32; 4]) -> (u32, u32) {
     let x = (position[0] / position[3] + 1.0) * size / 2.0;
     let y = (1.0 - position[1] / position[3]) * size / 2.0;
     (x.floor() as u32, y.floor() as u32)
+}
+
+/// The run's draw pipelines (`DrawPipelines`, what a title's graphics
+/// pipeline makes under `ANACONDA_DRAW_PIPELINES`): made on WARP from the
+/// shapes' entries, once for each description.
+#[test]
+fn draw_pipelines_are_made_once_for_each_description() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let vertex = lower_lane(VERTEX_SHAPE, STEP_LIMIT)
+        .vertex(&Launch {
+            vertex_index: Some(0),
+        })
+        .unwrap();
+    let targets = [ColourTarget {
+        slot: 0,
+        target: 0,
+        format: ColourFormat::Abgr16Float,
+    }];
+    let linkage = Linkage {
+        parameters: vec![0],
+        handed_on: Some(vec![0]),
+    };
+    let pixel = lower_lane(PIXEL_SHAPE, STEP_LIMIT)
+        .pixel(&linkage, &targets)
+        .unwrap();
+    let mut draws = DrawPipelines::new(gpu.device().clone());
+    let float = [DXGI_FORMAT_R32G32B32A32_FLOAT.0 as u32];
+    let described = |topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE| DrawPipeline {
+        vertex: &vertex,
+        pixel: &pixel,
+        targets: &float,
+        depth: 0,
+        topology: topology.0 as u32,
+        samples: 1,
+    };
+    let triangles = described(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+    assert_eq!(draws.make(&triangles), Ok(0));
+    assert_eq!(
+        draws.make(&described(D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT)),
+        Ok(1)
+    );
+    assert_eq!(draws.make(&triangles), Ok(0));
+    // An entry FXC refuses is named.
+    let broken = DrawPipeline {
+        pixel: "not hlsl",
+        ..triangles
+    };
+    let refused = draws.make(&broken).unwrap_err();
+    assert!(
+        refused.starts_with("the ps_5_0 entry does not compile: "),
+        "{refused}"
+    );
 }
 
 #[test]
@@ -241,13 +301,6 @@ struct Draw {
     rtv_heap: ID3D12DescriptorHeap,
 }
 
-/// Root parameters: `memory` (t0), `launch` (t1), and each stage's
-/// `stops` ([`VERTEX_STOPS`], [`PIXEL_STOPS`]).
-const MEMORY: u32 = 0;
-const LAUNCH: u32 = 1;
-const VERTEX_STOPS_ROOT: u32 = 2;
-const PIXEL_STOPS_ROOT: u32 = 3;
-
 impl Draw {
     fn new(gpu: &GpuContext, vs: &Lowered, ps: &Lowered, memory: &Memory) -> Draw {
         let device = gpu.device();
@@ -258,6 +311,7 @@ impl Draw {
             .unwrap();
         let linkage = Linkage {
             parameters: vec![0],
+            handed_on: Some(vs.handed_on()),
         };
         let targets = [ColourTarget {
             slot: 0,
@@ -300,7 +354,7 @@ impl Draw {
         Draw {
             vertex_slots: vs.draw_stop_slots(),
             pixel_slots: ps.draw_stop_slots(),
-            root: root_signature(device),
+            root: root_signature(device).unwrap(),
             vs: compile(&vertex, VERTEX_PROFILE).unwrap(),
             ps: compile(&pixel, PIXEL_PROFILE).unwrap(),
             memory: uploaded(device, &anaconda_shader::memory_image(memory)),
@@ -380,8 +434,8 @@ impl Draw {
             list.ClearRenderTargetView(rtv, &[CLEAR; CHANNELS], None);
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&pipeline);
-            list.SetGraphicsRootShaderResourceView(MEMORY, self.memory.GetGPUVirtualAddress());
-            list.SetGraphicsRootShaderResourceView(LAUNCH, self.launch.GetGPUVirtualAddress());
+            list.SetGraphicsRootShaderResourceView(MEMORY_ROOT, self.memory.GetGPUVirtualAddress());
+            list.SetGraphicsRootShaderResourceView(LAUNCH_ROOT, self.launch.GetGPUVirtualAddress());
             for (parameter, counter) in [VERTEX_STOPS_ROOT, PIXEL_STOPS_ROOT]
                 .into_iter()
                 .zip(&counters)
@@ -464,54 +518,19 @@ impl Draw {
         }
     }
 
-    /// The pipeline drawing `kind` primitives into the target: no
-    /// blending, no depth, no culling.
+    /// The pipeline drawing `kind` primitives into the target.
     fn pipeline(
         &self,
         device: &ID3D12Device,
         kind: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     ) -> ID3D12PipelineState {
-        let bytecode = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
-            // SAFETY: the blob lives until the pipeline is made.
-            pShaderBytecode: unsafe { b.GetBufferPointer() },
-            BytecodeLength: unsafe { b.GetBufferSize() },
+        let targets = Targets {
+            formats: vec![DXGI_FORMAT_R32G32B32A32_FLOAT],
+            depth: DXGI_FORMAT_UNKNOWN,
+            topology: kind,
+            samples: 1,
         };
-        let mut blend = D3D12_BLEND_DESC::default();
-        blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
-            SrcBlend: D3D12_BLEND_ONE,
-            DestBlend: D3D12_BLEND_ZERO,
-            BlendOp: D3D12_BLEND_OP_ADD,
-            SrcBlendAlpha: D3D12_BLEND_ONE,
-            DestBlendAlpha: D3D12_BLEND_ZERO,
-            BlendOpAlpha: D3D12_BLEND_OP_ADD,
-            LogicOp: D3D12_LOGIC_OP_NOOP,
-            RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
-            ..Default::default()
-        };
-        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-            // A borrowed pointer: not released when desc drops.
-            pRootSignature: unsafe { std::mem::transmute_copy(&self.root) },
-            VS: bytecode(&self.vs),
-            PS: bytecode(&self.ps),
-            BlendState: blend,
-            SampleMask: D3D12_DEFAULT_SAMPLE_MASK,
-            RasterizerState: D3D12_RASTERIZER_DESC {
-                FillMode: D3D12_FILL_MODE_SOLID,
-                CullMode: D3D12_CULL_MODE_NONE,
-                DepthClipEnable: true.into(),
-                ..Default::default()
-            },
-            PrimitiveTopologyType: kind,
-            NumRenderTargets: 1,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            ..Default::default()
-        };
-        desc.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
-        // SAFETY: desc and the blobs it points to outlive the call.
-        unsafe { device.CreateGraphicsPipelineState(&desc) }.unwrap()
+        pipeline(device, &self.root, &self.vs, &self.ps, &targets).unwrap()
     }
 }
 
@@ -585,40 +604,4 @@ impl Counter {
             counts
         }
     }
-}
-
-/// The root signature of the draw entries: `memory` (t0) and `launch`
-/// (t1), SRVs in the root for both stages, and each stage's `stops`,
-/// a UAV in the root seen by that stage alone.
-fn root_signature(device: &ID3D12Device) -> ID3D12RootSignature {
-    let parameter = |kind, register, visibility| D3D12_ROOT_PARAMETER {
-        ParameterType: kind,
-        Anonymous: D3D12_ROOT_PARAMETER_0 {
-            Descriptor: D3D12_ROOT_DESCRIPTOR {
-                ShaderRegister: register,
-                RegisterSpace: 0,
-            },
-        },
-        ShaderVisibility: visibility,
-    };
-    let (srv, uav) = (D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
-    let parameters = [
-        parameter(srv, 0, D3D12_SHADER_VISIBILITY_ALL),
-        parameter(srv, 1, D3D12_SHADER_VISIBILITY_ALL),
-        parameter(uav, VERTEX_STOPS.into(), D3D12_SHADER_VISIBILITY_VERTEX),
-        parameter(uav, PIXEL_STOPS.into(), D3D12_SHADER_VISIBILITY_PIXEL),
-    ];
-    let desc = D3D12_ROOT_SIGNATURE_DESC {
-        NumParameters: parameters.len() as u32,
-        pParameters: parameters.as_ptr(),
-        NumStaticSamplers: 0,
-        pStaticSamplers: std::ptr::null(),
-        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
-    };
-    let mut blob = None;
-    // SAFETY: desc and what it points to outlive the call.
-    unsafe { D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None) }
-        .unwrap();
-    // SAFETY: the blob holds a serialized root signature.
-    unsafe { device.CreateRootSignature(0, blob_bytes(&blob.unwrap())) }.unwrap()
 }
