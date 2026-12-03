@@ -1,0 +1,355 @@
+//! The console's physical pages (§5 step 1, host functions). Run 28's
+//! memory pool set-up reserves a placeholder, splits it, turns each part
+//! into a physical-page range (`XMemVirtualAlloc` with `MEM_PHYSICAL |
+//! MEM_REPLACE_PLACEHOLDER`), allocates 64 KiB physical pages with
+//! `XMemAllocatePhysicalPages` and maps them into the ranges with
+//! `XMemMapPhysicalPages`.
+//!
+//! The PC's own physical pages need a privilege a user does not hold, so
+//! each allocation is a section of the page file: a page number names a
+//! 64 KiB piece of one section, and a mapping maps views of the sections
+//! into the range's placeholder, split to fit.
+
+use anaconda_native::with_run;
+use std::ffi::c_void;
+use std::sync::Mutex;
+
+/// The console's physical page: 64 KiB.
+const PAGE: u64 = 1 << 16;
+
+/// One allocation: pages `first..first + count`, backed by one section.
+struct Section {
+    first: u64,
+    count: u64,
+    handle: usize,
+}
+
+/// A physical-page range, and the parts of its placeholder not mapped yet.
+struct Range {
+    start: u64,
+    end: u64,
+    protection: u32,
+    holes: Vec<(u64, u64)>,
+}
+
+struct Physical {
+    next: u64,
+    sections: Vec<Section>,
+    ranges: Vec<Range>,
+}
+
+/// The process's physical pages and ranges.
+// shortcut: one table for the process, never freed (the title frees no
+// pages yet); move it into the run's context when a second run in one
+// process needs its own.
+static PHYSICAL: Mutex<Physical> = Mutex::new(Physical {
+    next: 0,
+    sections: Vec::new(),
+    ranges: Vec::new(),
+});
+
+/// Runs of consecutive page numbers in `pages`: (first page, count).
+fn runs(pages: &[u64]) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for &p in pages {
+        match out.last_mut() {
+            Some((first, n)) if *first + *n == p => *n += 1,
+            _ => out.push((p, 1)),
+        }
+    }
+    out
+}
+
+/// Takes `[at, at + len)` out of the placeholder `holes`: the splits to
+/// make first, each `(address, length)` for `VirtualFree(.., MEM_RELEASE
+/// | MEM_PRESERVE_PLACEHOLDER)`, or `None` when no hole holds it all.
+fn carve(holes: &mut Vec<(u64, u64)>, at: u64, len: u64) -> Option<Vec<(u64, u64)>> {
+    let end = at.checked_add(len)?;
+    let i = holes.iter().position(|&(s, e)| s <= at && end <= e)?;
+    let (s, e) = holes.swap_remove(i);
+    let mut splits = Vec::new();
+    if s < at {
+        splits.push((s, at - s));
+        holes.push((s, at));
+    }
+    if end < e {
+        splits.push((at, len));
+        holes.push((end, e));
+    }
+    Some(splits)
+}
+
+/// `XMemVirtualAlloc` with `MEM_PHYSICAL | MEM_REPLACE_PLACEHOLDER`: the
+/// placeholder at `address` becomes a range for physical pages, mapped
+/// later with `protection`.
+pub(crate) fn reserve(address: *mut c_void, size: usize, protection: u32) -> *mut c_void {
+    let start = address as u64;
+    let Some(end) = start.checked_add(size as u64) else {
+        return std::ptr::null_mut();
+    };
+    if start == 0 || size == 0 {
+        return std::ptr::null_mut();
+    }
+    let mut p = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    p.ranges.push(Range {
+        start,
+        end,
+        protection,
+        holes: vec![(start, end)],
+    });
+    address
+}
+
+/// `XMemAllocatePhysicalPages(attributes, count, pages)`: `*count` pages,
+/// their numbers written to `pages`; `TRUE`, or `FALSE` with `*count` 0.
+extern "win64" fn allocate(_attributes: u64, count: *mut u64, pages: *mut u64) -> i32 {
+    // SAFETY: the title's in-out count, when not null.
+    let Some(n) = (unsafe { count.as_ref() }).copied() else {
+        return 0;
+    };
+    let handle = match n.checked_mul(PAGE) {
+        Some(bytes) if n > 0 && !pages.is_null() => os::section(bytes),
+        _ => None,
+    };
+    let Some(handle) = handle else {
+        // SAFETY: as above, not null.
+        unsafe { *count = 0 };
+        return 0;
+    };
+    let mut p = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    let first = p.next;
+    p.next += n;
+    p.sections.push(Section {
+        first,
+        count: n,
+        handle,
+    });
+    for i in 0..n {
+        // SAFETY: the title's array of `*count` page numbers.
+        unsafe { *pages.add(i as usize) = first + i };
+    }
+    1
+}
+
+/// `XMemMapPhysicalPages(address, count, pages)`: maps the pages, in order,
+/// from `address` in a physical-page range; the address, or null.
+// shortcut: a page is mapped once into a range, never remapped or
+// unmapped, and write-combining is dropped from the view; serve those when
+// a title remaps or the pool's speed is measured.
+extern "win64" fn map(address: *mut c_void, count: u64, pages: *const u64) -> *mut c_void {
+    if address.is_null() || pages.is_null() {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: the title's array of `count` page numbers.
+    let pages = unsafe { std::slice::from_raw_parts(pages, count as usize) };
+    let mut guard = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    let p = &mut *guard;
+    let mut at = address as u64;
+    for (page, n) in runs(pages) {
+        let Some(section) = p
+            .sections
+            .iter()
+            .find(|s| s.first <= page && page + n <= s.first + s.count)
+        else {
+            return std::ptr::null_mut();
+        };
+        let len = n * PAGE;
+        let Some(range) = p
+            .ranges
+            .iter_mut()
+            .find(|r| r.start <= at && at + len <= r.end)
+        else {
+            return std::ptr::null_mut();
+        };
+        let Some(splits) = carve(&mut range.holes, at, len) else {
+            return std::ptr::null_mut();
+        };
+        let offset = (page - section.first) * PAGE;
+        if !splits.iter().all(|&(a, l)| os::split(a, l))
+            || !os::view(section.handle, at, offset, len, range.protection)
+        {
+            return std::ptr::null_mut();
+        }
+        if super::xmem::gpu_visible(range.protection) {
+            with_run(|r| super::xmem::track(r, at, len));
+        }
+        at += len;
+    }
+    address
+}
+
+pub(crate) const OWN: &[(&str, *const c_void)] = &[
+    (
+        "xmem.dll!XMemAllocatePhysicalPages",
+        allocate as *const c_void,
+    ),
+    ("xmem.dll!XMemMapPhysicalPages", map as *const c_void),
+];
+
+#[cfg(windows)]
+mod os {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, MapViewOfFile3, VirtualFree, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+        MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, SEC_COMMIT,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    /// A page-file section of `bytes`, as a handle value.
+    pub(super) fn section(bytes: u64) -> Option<usize> {
+        // SAFETY: an unnamed page-file section; the handle lives as long as
+        // the process.
+        let h = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE | SEC_COMMIT,
+                (bytes >> 32) as u32,
+                bytes as u32,
+                std::ptr::null(),
+            )
+        };
+        (!h.is_null()).then_some(h as usize)
+    }
+
+    /// Splits the placeholder at `at` so that `[at, at + len)` is its own.
+    pub(super) fn split(at: u64, len: u64) -> bool {
+        // SAFETY: a placeholder in a range the title reserved.
+        unsafe {
+            VirtualFree(
+                at as *mut c_void,
+                len as usize,
+                MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
+            ) != 0
+        }
+    }
+
+    /// Maps `len` bytes of the section at `offset` over the placeholder at
+    /// `at`, with the base page protection of `protection`.
+    pub(super) fn view(handle: usize, at: u64, offset: u64, len: u64, protection: u32) -> bool {
+        // SAFETY: a section made here and a placeholder of exactly `len`
+        // bytes at `at`, carved for this view.
+        let view = unsafe {
+            MapViewOfFile3(
+                handle as _,
+                GetCurrentProcess(),
+                at as *const c_void,
+                offset,
+                len as usize,
+                MEM_REPLACE_PLACEHOLDER,
+                protection & 0xff,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        !view.Value.is_null()
+    }
+}
+
+#[cfg(not(windows))]
+mod os {
+    /// Titles run only on Windows.
+    pub(super) fn section(_: u64) -> Option<usize> {
+        None
+    }
+    pub(super) fn split(_: u64, _: u64) -> bool {
+        false
+    }
+    pub(super) fn view(_: usize, _: u64, _: u64, _: u64, _: u32) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_numbers_are_grouped_into_consecutive_runs() {
+        assert_eq!(runs(&[]), []);
+        assert_eq!(runs(&[4, 5, 6, 9, 10, 2]), [(4, 3), (9, 2), (2, 1)]);
+    }
+
+    #[test]
+    fn a_view_is_carved_out_of_its_placeholder() {
+        let mut holes = vec![(0x10_0000, 0x50_0000)];
+        // The front: one split, at its end.
+        assert_eq!(
+            carve(&mut holes, 0x10_0000, 0x10_0000),
+            Some(vec![(0x10_0000, 0x10_0000)])
+        );
+        assert_eq!(holes, [(0x20_0000, 0x50_0000)]);
+        // The middle: two splits.
+        assert_eq!(
+            carve(&mut holes, 0x30_0000, 0x10_0000),
+            Some(vec![(0x20_0000, 0x10_0000), (0x30_0000, 0x10_0000)])
+        );
+        holes.sort();
+        assert_eq!(holes, [(0x20_0000, 0x30_0000), (0x40_0000, 0x50_0000)]);
+        // A whole hole: no split.
+        assert_eq!(carve(&mut holes, 0x40_0000, 0x10_0000), Some(vec![]));
+        assert_eq!(holes, [(0x20_0000, 0x30_0000)]);
+        // Mapped already, or across holes: refused, holes kept.
+        assert_eq!(carve(&mut holes, 0x30_0000, 0x10_0000), None);
+        assert_eq!(carve(&mut holes, 0x2f_0000, 0x2_0000), None);
+        assert_eq!(holes, [(0x20_0000, 0x30_0000)]);
+    }
+
+    #[test]
+    fn bad_requests_are_refused() {
+        assert!(reserve(std::ptr::null_mut(), 1 << 16, 4).is_null());
+        assert!(reserve(0x1000 as *mut c_void, 0, 4).is_null());
+        assert_eq!(
+            allocate(0x280, std::ptr::null_mut(), std::ptr::null_mut()),
+            0
+        );
+        let mut n = 2;
+        assert_eq!(allocate(0x280, &mut n, std::ptr::null_mut()), 0);
+        assert_eq!(n, 0);
+        assert!(map(std::ptr::null_mut(), 1, [0].as_ptr()).is_null());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_pages_map_into_a_split_placeholder_as_the_title_maps_them() {
+        use windows_sys::Win32::System::Memory::{
+            VirtualFree, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+        };
+        let x_alloc = |a: *mut c_void, size: usize, alloc: u32, prot: u32| {
+            super::super::xmem::virtual_alloc_for_test(a, size, alloc, 0x27, prot)
+        };
+        // Reserve a 4-page placeholder and split it in two, as run 28 did.
+        let base = x_alloc(std::ptr::null_mut(), 4 << 16, 0x4_2000, 1);
+        assert!(!base.is_null());
+        // SAFETY: the placeholder made above.
+        assert_ne!(
+            unsafe { VirtualFree(base, 1 << 16, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) },
+            0
+        );
+        let second = (base as u64 + (1 << 16)) as *mut c_void;
+        assert_eq!(x_alloc(base, 1 << 16, 0x2040_6000, 0x1004), base);
+        assert_eq!(x_alloc(second, 3 << 16, 0x2040_6000, 0x404), second);
+
+        let mut n = 4;
+        let mut pages = [0u64; 4];
+        assert_eq!(allocate(0x280, &mut n, pages.as_mut_ptr()), 1);
+        assert_eq!(n, 4);
+        assert_eq!(pages[1..], [pages[0] + 1, pages[0] + 2, pages[0] + 3]);
+        // The last page first, then the first two out of order: three views
+        // in the second range.
+        assert_eq!(map(base, 1, pages[3..].as_ptr()), base);
+        let order = [pages[1], pages[2], pages[0]];
+        assert_eq!(map(second, 3, order.as_ptr()), second);
+        // SAFETY: four mapped read-write pages.
+        unsafe {
+            *(base as *mut u64) = 1;
+            *(second as *mut u64) = 2;
+            *((second as u64 + (2 << 16)) as *mut u64) = 3;
+            assert_eq!(*(base as *const u64), 1);
+            assert_eq!(*((second as u64 + (1 << 16)) as *const u64), 0);
+        }
+        // A page cannot be mapped twice over the same place.
+        assert!(map(base, 1, pages[3..].as_ptr()).is_null());
+    }
+}
