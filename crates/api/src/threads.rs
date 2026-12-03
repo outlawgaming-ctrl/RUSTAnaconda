@@ -9,7 +9,7 @@ use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_native::{with_run, HostTable};
 use std::ffi::c_void;
 use windows_sys::Win32::Foundation::{SetLastError, ERROR_NOT_SUPPORTED};
-use windows_sys::Win32::System::Threading::CreateThread;
+use windows_sys::Win32::System::Threading::{CreateThread, GetCurrentThreadId, GetThreadId};
 
 /// A title thread's body, boxed to pass through the OS start parameter.
 type Body = Box<dyn FnOnce() -> u32 + Send>;
@@ -17,7 +17,19 @@ type Body = Box<dyn FnOnce() -> u32 + Send>;
 unsafe extern "system" fn thread_start(body: *mut c_void) -> u32 {
     // SAFETY: `create_thread` passes a boxed body and gives it up.
     let body = unsafe { Box::from_raw(body.cast::<Body>()) };
-    body()
+    let code = body();
+    // SAFETY: reads this thread's id.
+    let id = unsafe { GetCurrentThreadId() };
+    eprintln!("[threads] title thread {id} ended, exit code {code:#x}");
+    code
+}
+
+/// `address` as an offset into the title image when it falls in it.
+fn in_title(address: u64, base: u64) -> String {
+    match address.checked_sub(base) {
+        Some(rva) if base != 0 && rva < 1 << 32 => format!("title+{rva:#x}"),
+        _ => format!("{address:#x}"),
+    }
 }
 
 /// `CreateThread(attributes, stack, start, param, flags, id)`. Fails with
@@ -56,6 +68,13 @@ extern "win64" fn create_thread(
         // SAFETY: no thread took it.
         drop(unsafe { Box::from_raw(body) });
     }
+    let base = with_run(|r| r.base).unwrap_or(0);
+    // SAFETY: reads the handle's thread id; 0 for a null handle.
+    let tid = unsafe { GetThreadId(handle) };
+    eprintln!(
+        "[threads] title thread {tid} made: start {}, parameter {param:#x}, flags {flags:#x}",
+        in_title(start, base)
+    );
     handle
 }
 
