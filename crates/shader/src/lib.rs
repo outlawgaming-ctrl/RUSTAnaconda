@@ -357,18 +357,18 @@ mod tests {
 
     #[test]
     fn stops_are_counted_by_the_instruction_or_fault_that_makes_them() {
-        /// `s_inst_prefetch 0x3`, which the interpreter refuses.
-        const PREFETCH: u32 = 0xbfa0_0003;
+        /// `v_add_f32_e32 v0, v1, v2`, which the interpreter refuses.
+        const FLOAT_ADD: u32 = 0x0600_0501;
         /// No encoding has these high bits.
         const NO_ENCODING: u32 = 0xec44_60cd;
-        // Branches lead to each fault: two prefetches, a word that does
+        // Branches lead to each fault: two float adds, a word that does
         // not decode and a branch outside.
         let program = [
             0xbf85_0002, // s_cbranch_scc1 2
-            PREFETCH,
+            FLOAT_ADD,
             ENDPGM,
             0xbf85_0001, // s_cbranch_scc1 1
-            PREFETCH,
+            FLOAT_ADD,
             0xbf85_0001, // s_cbranch_scc1 1
             NO_ENCODING,
             BRANCH_5,
@@ -377,7 +377,7 @@ mod tests {
         let counts: Vec<_> = lowered.stops_by_name().into_iter().collect();
         assert_eq!(
             counts,
-            [(OTHER_STOP, 1), (UNDECODED, 1), ("s_inst_prefetch", 2)]
+            [(OTHER_STOP, 1), (UNDECODED, 1), ("v_add_f32_e32", 2)]
         );
         assert!(lower(&[ENDPGM], STEP_LIMIT).stops_by_name().is_empty());
     }

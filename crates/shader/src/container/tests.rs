@@ -491,15 +491,15 @@ fn each_tables_sizes_bound_what_is_read() {
 
 #[test]
 fn a_report_names_the_stage_the_size_and_what_stops_the_program() {
-    /// `s_inst_prefetch 0x3`, which the interpreter refuses.
-    const PREFETCH: u32 = 0xbfa0_0003;
+    /// `v_add_f32_e32 v0, v1, v2`, which the interpreter refuses.
+    const FLOAT_ADD: u32 = 0x0600_0501;
     assert_eq!(
         report(&container(&[NOP, ENDPGM])),
         "hardware stage 5, 2 dwords, 2 instructions lowered, runs whole"
     );
     assert_eq!(
-        report(&container(&[PREFETCH, ENDPGM])),
-        "hardware stage 5, 2 dwords, 0 instructions lowered, stops at: s_inst_prefetch x1"
+        report(&container(&[FLOAT_ADD, ENDPGM])),
+        "hardware stage 5, 2 dwords, 0 instructions lowered, stops at: v_add_f32_e32 x1"
     );
     assert_eq!(
         report(b"DXB"),
