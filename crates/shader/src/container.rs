@@ -25,7 +25,9 @@
 //! [`read`] has no use for are not read, and blocks and parts it does not
 //! need are stepped over by the sizes their tables give.
 
+use crate::{ColourTarget, Launch, Linkage, PARAMETERS_OUT};
 use anaconda_rdna::layout::{vop3, vop3_sources, LITERAL};
+use anaconda_wave::export::ColourFormat;
 use std::fmt::{self, Write};
 
 /// A DXBC container's tag.
@@ -213,6 +215,55 @@ pub fn report(container: &[u8]) -> String {
         }
     }
     line
+}
+
+/// The launch map the title's first shaders show (docs/shader-draw-form.md
+/// §4): the vertex index in v0.
+const VERTEX_INDEX: u8 = 0;
+
+/// One line on the draw entries (docs/shader-draw-form.md §8 step 6) of a
+/// graphics pipeline's vertex and pixel `containers`, whose colour slot `n`
+/// draws to render target `n` of export format `targets[n]`: whether each
+/// entry is made, or why not.
+// shortcut: the launch map, a one-to-one attribute linkage and slot `n` to
+// target `n` are assumed, not read from the console's pipeline state; read
+// them when a real shader needs them (§8 step 7).
+pub fn draw_report(vertex: &[u8], pixel: &[u8], targets: &[ColourFormat]) -> String {
+    let lane = |container: &[u8]| {
+        read(container)
+            .map(|shader| crate::lower_lane(&shader.program, REPORT_STEP_LIMIT))
+            .map_err(|error| format!("not read: {error}"))
+    };
+    let vertex = lane(vertex).and_then(|lowered| {
+        let launch = Launch {
+            vertex_index: Some(VERTEX_INDEX),
+        };
+        lowered
+            .vertex(&launch)
+            .map_err(|e| format!("not made: {e}"))
+    });
+    let pixel = lane(pixel).and_then(|lowered| {
+        let linkage = Linkage {
+            parameters: (0..PARAMETERS_OUT as u8).collect(),
+        };
+        let targets: Vec<_> = (0u8..)
+            .zip(targets)
+            .map(|(n, &format)| ColourTarget {
+                slot: n,
+                target: n,
+                format,
+            })
+            .collect();
+        lowered
+            .pixel(&linkage, &targets)
+            .map_err(|e| format!("not made: {e}"))
+    });
+    let said = |entry: Result<String, String>| entry.map_or_else(|why| why, |_| "made".into());
+    format!(
+        "draw entries: vertex {}, pixel {}",
+        said(vertex),
+        said(pixel)
+    )
 }
 
 /// `len` bytes at `offset` of `bytes`. Every read goes through here, so a

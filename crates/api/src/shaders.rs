@@ -1,10 +1,13 @@
 //! What the shader translator makes of each shader the title gives
 //! pipeline creation (design.md §5 step 5): a line per shader for the run
 //! log, so a run shows which instructions the translator still owes the
-//! title's own shaders. No host shader is built from them yet.
+//! title's own shaders, and a line per graphics pipeline on whether its
+//! draw entries are made (docs/shader-draw-form.md §8 step 6). No host
+//! shader is built from them yet.
 
-use anaconda_pipeline::{parse, Stage, Subobject};
-use anaconda_shader::container::report;
+use anaconda_pipeline::{parse, Blob, Stage, Subobject};
+use anaconda_shader::container::{draw_report, report};
+use anaconda_shader::ColourFormat;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
@@ -81,17 +84,78 @@ pub(crate) fn of_stream(address: u64, size: u64) -> Vec<String> {
         Ok(pipeline) => pipeline,
         Err(error) => return vec![format!("pipeline stream not parsed: {error}")],
     };
-    let shaders = pipeline.subobjects.iter().filter_map(|subobject| {
-        let Subobject::Shader {
-            stage,
-            code: Some(code),
-        } = subobject
-        else {
-            return None;
-        };
-        Some(of_code(*stage, code.address, code.len))
-    });
-    shaders.collect()
+    let mut lines = Vec::new();
+    let (mut vertex, mut pixel, mut targets) = (None, None, &[][..]);
+    for subobject in &pipeline.subobjects {
+        match subobject {
+            Subobject::Shader {
+                stage,
+                code: Some(code),
+            } => {
+                lines.push(of_code(*stage, code.address, code.len));
+                match stage {
+                    Stage::Vertex => vertex = Some(*code),
+                    Stage::Pixel => pixel = Some(*code),
+                    _ => {}
+                }
+            }
+            Subobject::RenderTargetFormats { formats, count } => {
+                targets = formats.get(..*count as usize).unwrap_or(formats);
+            }
+            _ => {}
+        }
+    }
+    if let Some((vertex, pixel)) = vertex.zip(pixel) {
+        lines.push(of_draw(vertex, pixel, targets));
+    }
+    lines
+}
+
+/// The draw line of each vertex code, pixel code and target formats seen,
+/// so a pair of shaders many pipelines share is lowered once.
+type Draws = BTreeMap<(Vec<u8>, Vec<u8>, Vec<u32>), String>;
+static DRAWS: Mutex<Draws> = Mutex::new(BTreeMap::new());
+
+/// The draw entries' line (docs/shader-draw-form.md §8 step 6) for a
+/// pipeline's vertex and pixel code drawing to render targets of the DXGI
+/// formats `targets`.
+fn of_draw(vertex: Blob, pixel: Blob, targets: &[u32]) -> String {
+    let code = title_bytes(vertex.address, vertex.len).zip(title_bytes(pixel.address, pixel.len));
+    let Some((vertex, pixel)) = code else {
+        return "draw entries: no readable code".to_string();
+    };
+    let formats: Option<Vec<_>> = targets.iter().map(|&f| export_format(f)).collect();
+    let Some(formats) = formats else {
+        return format!("draw entries: a target format of {targets:?} has no export format");
+    };
+    let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
+    let key = (vertex, pixel, targets.to_vec());
+    let line = draws
+        .entry(key)
+        .or_insert_with_key(|(v, p, _)| draw_report(v, p, &formats));
+    line.clone()
+}
+
+/// The export format a pixel shader writes a render target of the DXGI
+/// `format` with: the 32-bit float formats channel for channel, and those
+/// of at most 16 bits a channel as half floats.
+// shortcut: assumed, not read from the console's pipeline state; a wrong
+// one is counted as an export with no meaning when the entry runs. Read the
+// export formats when a real shader needs them (§8 step 7).
+fn export_format(format: u32) -> Option<ColourFormat> {
+    Some(match format {
+        // R32G32B32A32_FLOAT
+        2 => ColourFormat::Abgr32,
+        // R32G32_FLOAT
+        16 => ColourFormat::Gr32,
+        // R32_FLOAT
+        41 => ColourFormat::R32,
+        // R16G16B16A16_FLOAT, R10G10B10A2_UNORM, R11G11B10_FLOAT,
+        // R8G8B8A8_UNORM(_SRGB), R16G16_FLOAT, R8G8_UNORM, R16_FLOAT,
+        // R8_UNORM, B8G8R8A8_UNORM(_SRGB)
+        10 | 24 | 26 | 28 | 29 | 34 | 49 | 54 | 61 | 87 | 91 => ColourFormat::Abgr16Float,
+        _ => return None,
+    })
 }
 
 /// The line for the shader of a compute pipeline description.
@@ -140,6 +204,45 @@ mod tests {
             cut[0].starts_with("pipeline stream not parsed: "),
             "{cut:?}"
         );
+    }
+
+    #[test]
+    fn a_pipeline_with_vertex_and_pixel_code_gets_a_draw_line() {
+        const PIXEL_SHADER: u32 = 2;
+        const RENDER_TARGET_FORMATS: u32 = 15;
+        let code = *b"not a container!";
+        let at = code.as_ptr() as u64;
+        let mut stream = Vec::new();
+        for tag in [VERTEX_SHADER, PIXEL_SHADER] {
+            stream.extend(tag.to_le_bytes());
+            stream.extend([0; 4]);
+            stream.extend(at.to_le_bytes());
+            stream.extend((code.len() as u64).to_le_bytes());
+        }
+        let formats_at = stream.len() + 4;
+        stream.extend(RENDER_TARGET_FORMATS.to_le_bytes());
+        stream.extend([0; 32]);
+        stream.extend(1u32.to_le_bytes());
+        // R32G32B32A32_FLOAT
+        stream[formats_at..formats_at + 4].copy_from_slice(&2u32.to_le_bytes());
+        let lines = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        let [_, _, draw] = lines.as_slice() else {
+            panic!("{lines:?}");
+        };
+        assert!(
+            draw.starts_with("draw entries: vertex not read: "),
+            "{draw}"
+        );
+        assert!(draw.contains(", pixel not read: "), "{draw}");
+
+        // A target format with no export format makes no entry.
+        stream[formats_at..formats_at + 4].copy_from_slice(&1u32.to_le_bytes());
+        let lines = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        assert_eq!(
+            lines[2],
+            "draw entries: a target format of [1] has no export format"
+        );
+        assert_eq!(export_format(87), Some(ColourFormat::Abgr16Float));
     }
 
     #[test]

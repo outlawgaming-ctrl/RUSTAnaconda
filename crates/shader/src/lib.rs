@@ -35,6 +35,7 @@ mod draw;
 mod emit;
 mod state;
 
+pub use anaconda_wave::export::ColourFormat;
 pub use draw::{
     ColourTarget, DrawError, DrawStop, Launch, Linkage, PARAMETERS_OUT, PIXEL_PROFILE, PIXEL_STOPS,
     VERTEX_PROFILE, VERTEX_STOPS,

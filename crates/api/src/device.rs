@@ -776,8 +776,8 @@ extern "win64" fn create_pipeline_state(
 /// `CreatePipelineState(&{size, stream}, riid, out)`, the stream form: a
 /// pipeline that names its methods.
 // shortcut: as `create_pipeline_state`; the stream is parsed only to report
-// its shaders, build the host pipeline from that parse when the translator
-// builds pipelines (step 4).
+// its shaders and whether their draw entries are made, build the host
+// pipeline from that parse next (docs/shader-draw-form.md §8 step 6).
 extern "win64" fn create_pipeline_state_stream(
     _this: *const Object,
     desc: *const [u64; 2],
