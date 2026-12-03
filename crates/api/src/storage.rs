@@ -1,7 +1,8 @@
 //! The title's storage factory, served by the host (§5 step 1, host
 //! functions): `DStorageGetFactory` gives one factory object so the
 //! title's start-up gets the object it dereferences. Its file open is
-//! served from the game folder (§5 step 8, `file`); its other methods are
+//! served from the game folder (§5 step 8, `file`), and its queue and
+//! status array are made (`queue`); its other methods are
 //! not served yet: each call is counted and named once on stderr with its
 //! first arguments, so a run shows which ones the title needs and how it
 //! calls them.
@@ -14,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(windows)]
 mod file;
+mod queue;
 
 const S_OK: u32 = 0;
 const E_NOTIMPL: u32 = 0x8000_4001;
@@ -37,6 +39,11 @@ const SLOTS: usize = 32;
 /// The factory's file open, `OpenFile(path, riid, out)`, at this slot.
 #[cfg(windows)]
 const OPEN_FILE: usize = 4;
+
+/// The factory's `CreateStatusArray(capacity, name, riid, out)` and
+/// `CreateQueue(desc, riid, out)`, at these slots (run 38).
+const CREATE_STATUS_ARRAY: usize = 5;
+const CREATE_QUEUE: usize = 10;
 
 /// The method whose single argument the title sets at start-up (32 MiB):
 /// a buffer size, accepted.
@@ -137,9 +144,10 @@ macro_rules! vtable {
 }
 
 static VTABLE: Vtable = {
-    #[allow(unused_mut)] // set only on Windows
     let mut v =
         vtable!(3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
+    v.0[CREATE_STATUS_ARRAY] = queue::create_status_array as *const ();
+    v.0[CREATE_QUEUE] = queue::create_queue as *const ();
     #[cfg(windows)]
     {
         v.0[OPEN_FILE] = file::open_file as *const ();
@@ -194,7 +202,7 @@ mod tests {
         let object = (&OBJECT as *const Object).cast();
         assert_eq!(call(object, SIZE_SETTER), S_OK);
         assert_eq!(call(object, 3), E_NOTIMPL);
-        assert_eq!(call(object, 5), E_NOTIMPL);
+        assert_eq!(call(object, 6), E_NOTIMPL);
         assert_eq!(call(object, SLOTS - 1), E_NOTIMPL);
     }
 }

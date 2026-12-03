@@ -178,12 +178,39 @@ extern "win64" fn map(address: *mut c_void, count: u64, pages: *const u64) -> *m
     address
 }
 
+/// `XMemMapPhysicalPagesScatter(addresses, count, pages)`: maps page
+/// `pages[i]` at `addresses[i]`, one page each (run 38); `TRUE` when every
+/// page is mapped.
+// shortcut: a page mapped before a failing one stays mapped; undo them if a
+// title retries a failed scatter.
+extern "win64" fn map_scatter(addresses: *const u64, count: u64, pages: *const u64) -> i32 {
+    if addresses.is_null() || pages.is_null() {
+        return 0;
+    }
+    // SAFETY: the title's two arrays of `count` entries.
+    let (addresses, pages) = unsafe {
+        (
+            std::slice::from_raw_parts(addresses, count as usize),
+            std::slice::from_raw_parts(pages, count as usize),
+        )
+    };
+    let all = addresses
+        .iter()
+        .zip(pages)
+        .all(|(&at, page)| !map(at as *mut c_void, 1, page).is_null());
+    i32::from(all && count > 0)
+}
+
 pub(crate) const OWN: &[(&str, *const c_void)] = &[
     (
         "xmem.dll!XMemAllocatePhysicalPages",
         allocate as *const c_void,
     ),
     ("xmem.dll!XMemMapPhysicalPages", map as *const c_void),
+    (
+        "xmem.dll!XMemMapPhysicalPagesScatter",
+        map_scatter as *const c_void,
+    ),
 ];
 
 #[cfg(windows)]
@@ -308,6 +335,8 @@ mod tests {
         assert_eq!(allocate(0x280, &mut n, std::ptr::null_mut()), 0);
         assert_eq!(n, 0);
         assert!(map(std::ptr::null_mut(), 1, [0].as_ptr()).is_null());
+        assert_eq!(map_scatter(std::ptr::null(), 1, [0].as_ptr()), 0);
+        assert_eq!(map_scatter([0u64].as_ptr(), 1, std::ptr::null()), 0);
     }
 
     #[cfg(windows)]
@@ -374,6 +403,34 @@ mod tests {
             *((at as u64 + (1 << 16)) as *mut u64) = 7;
             assert_eq!(*((at as u64 + (1 << 16)) as *const u64), 7);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_scattered_pages_map_one_at_a_time_and_may_repeat() {
+        let at = super::super::xmem::virtual_alloc_for_test(
+            std::ptr::null_mut(),
+            3 << 16,
+            0x2040_2000,
+            0x23,
+            0x2004,
+        );
+        assert!(!at.is_null());
+        let mut n = 1;
+        let mut page = [0u64; 1];
+        assert_eq!(allocate(0x380, &mut n, page.as_mut_ptr()), 1);
+        // The same page at the third and first places (run 38 repeats one).
+        let base = at as u64;
+        let addresses = [base + (2 << 16), base];
+        let pages = [page[0], page[0]];
+        assert_eq!(map_scatter(addresses.as_ptr(), 2, pages.as_ptr()), 1);
+        // SAFETY: two views of one read-write page.
+        unsafe {
+            *(base as *mut u64) = 9;
+            assert_eq!(*((base + (2 << 16)) as *const u64), 9);
+        }
+        // Outside any range: refused.
+        assert_eq!(map_scatter([0x10u64].as_ptr(), 1, page.as_ptr()), 0);
     }
 
     #[cfg(windows)]
