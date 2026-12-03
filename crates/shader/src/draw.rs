@@ -9,10 +9,12 @@
 //! compute entry and turns the export slots into the stage's outputs by
 //! the rules of `anaconda_wave::export::meaning`. A lane that stops, or
 //! whose exports have no meaning there, draws nothing: a vertex gives a NaN
-//! position and a pixel is discarded (§5; counting them is a later step).
+//! position and a pixel is discarded, and the entry counts it in its
+//! `stops` buffer by reason (§5; [`Lowered::draw_outcome`]).
 
 use crate::state::{ExportFlags, ExportSlot, Slot, SLOTS};
-use crate::{indented, Lowered};
+use crate::{indented, Lowered, Stop};
+use anaconda_measure::{Hatch, HatchTally};
 use anaconda_rdna::{EXP_MRT_LAST, EXP_PARAM_FIRST, EXP_POS_FIRST};
 use anaconda_wave::export::{ColourFormat, Kind, SOURCES};
 use std::collections::BTreeSet;
@@ -28,8 +30,15 @@ pub const PIXEL_PROFILE: &str = "ps_5_0";
 pub const PARAMETERS_OUT: usize = 31;
 /// Parameter targets: `param0`..`param31`.
 const PARAMETERS: u8 = 32;
-/// Colour targets of a host pipeline.
-const TARGETS: u8 = 8;
+/// Colour targets a pixel entry draws to: `SV_Target0`..`SV_Target6`. A
+/// pixel shader's UAV registers are shared with its targets, and the
+/// eighth is its `stops` buffer ([`PIXEL_STOPS`]).
+const TARGETS: u8 = 7;
+/// The UAV register of the vertex entry's `stops` buffer.
+pub const VERTEX_STOPS: u8 = 0;
+/// The UAV register of the pixel entry's `stops` buffer: past every
+/// target, since a pixel shader's UAVs and targets share registers.
+pub const PIXEL_STOPS: u8 = TARGETS;
 
 /// Where a vertex wave is given what the draw launches it with, other than
 /// the launch block (docs/shader-draw-form.md §4, launch map).
@@ -94,8 +103,67 @@ impl fmt::Display for DrawError {
 
 impl std::error::Error for DrawError {}
 
+/// The slot of the `stops` buffer that counts lanes stopped by the step
+/// limit.
+const STEP_LIMIT_SLOT: usize = 0;
+/// The slot that counts lanes that ran to the end but whose exports have
+/// no meaning in the stage (what `export::meaning` refuses, an export to a
+/// target the stage has no output for, or none where it needs one).
+const NO_MEANING_SLOT: usize = 1;
+/// The slot of the first of the program's stop reasons
+/// ([`Lowered::stops`]), the others following in order.
+const FIRST_REASON_SLOT: usize = 2;
+
+/// Why lanes of a draw drew nothing, as the `stops` buffer counts them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DrawStop {
+    /// The step limit.
+    StepLimit,
+    /// The run ended, but an export has no meaning in the stage.
+    NoMeaning,
+    /// One of the program's stop reasons ([`Lowered::stops`]).
+    Program(Stop),
+}
+
+impl Lowered {
+    /// Dwords of a draw entry's `stops` buffer: one per [`DrawStop`] the
+    /// program can give.
+    pub fn draw_stop_slots(&self) -> usize {
+        FIRST_REASON_SLOT + self.stops().len()
+    }
+
+    /// Each reason with lanes stopped in `counts`, a draw's `stops` buffer
+    /// read back, with their number. Each such reason is counted once in
+    /// `tally` as `Hatch::ShaderStopped`: how often the host shades a
+    /// vertex is its own choice, so the count says only that a reason was
+    /// reached.
+    ///
+    /// Panics when `counts` is not [`draw_stop_slots`](Lowered::draw_stop_slots)
+    /// long.
+    pub fn draw_outcome(&self, counts: &[u32], tally: &HatchTally) -> Vec<(DrawStop, u32)> {
+        assert_eq!(
+            counts.len(),
+            self.draw_stop_slots(),
+            "a stops buffer of this program"
+        );
+        let reasons = self.stops().iter().cloned().map(DrawStop::Program);
+        let stops = [DrawStop::StepLimit, DrawStop::NoMeaning]
+            .into_iter()
+            .chain(reasons);
+        let reached: Vec<(DrawStop, u32)> = stops
+            .zip(counts.iter().copied())
+            .filter(|(_, count)| *count != 0)
+            .collect();
+        for _ in &reached {
+            tally.add(Hatch::ShaderStopped);
+        }
+        reached
+    }
+}
+
 /// The invocation's state and the helpers both draw entries use.
-fn draw_state(lowered: &Lowered) -> String {
+/// `stops` is the UAV register of the stops buffer.
+fn draw_state(lowered: &Lowered, stops: u8) -> String {
     let mut text = String::new();
     let constants = [
         ("LAUNCH_DWORDS", SLOTS as u32),
@@ -110,11 +178,14 @@ fn draw_state(lowered: &Lowered) -> String {
         ("FORMAT_AR32", ColourFormat::Ar32.field()),
         ("FORMAT_ABGR32", ColourFormat::Abgr32.field()),
         ("FORMAT_FP16_ABGR", ColourFormat::Abgr16Float.field()),
+        ("STOP_STEP_LIMIT", STEP_LIMIT_SLOT as u32),
+        ("STOP_NO_MEANING", NO_MEANING_SLOT as u32),
+        ("STOP_FIRST_REASON", FIRST_REASON_SLOT as u32),
     ];
     for (name, value) in constants {
         let _ = writeln!(text, "static const uint {name} = {value}u;");
     }
-    text += DRAW_STATE;
+    text += &DRAW_STATE.replace("STOPS_REGISTER", &format!("u{stops}"));
     text += &lowered.program;
     text += DRAW_HELPERS;
     text
@@ -126,6 +197,8 @@ const DRAW_STATE: &str = "
 static uint state[WAVE_DWORDS];
 // The draw's launch block: the scalar head of a wave's state.
 StructuredBuffer<uint> launch : register(t1);
+// A count for each reason a lane stops (see DrawStop::slot).
+RWStructuredBuffer<uint> stops : register(STOPS_REGISTER);
 
 uint ld(uint index)
 {
@@ -141,6 +214,23 @@ state[index] = value;
 /// What both entries use after the program: the launch, and an export
 /// slot's fields and dwords (the one lane's).
 const DRAW_HELPERS: &str = "
+// Counts the lane as stopped, by its status: the step limit, a reason of
+// the program's, or an export with no meaning where the run ended.
+void count_stop()
+{
+uint status = ld(STATUS);
+uint slot = STOP_NO_MEANING;
+if (status == STEP_LIMITED)
+{
+slot = STOP_STEP_LIMIT;
+}
+else if (status != ENDED)
+{
+slot = STOP_FIRST_REASON + status - 1u;
+}
+InterlockedAdd(stops[slot], 1u);
+}
+
 // The state as the draw launches the wave: the launch block's scalar head,
 // zero elsewhere, EXEC the one lane.
 void begin()
@@ -261,7 +351,11 @@ impl Lowered {
     /// The vertex entry of a program lowered for one lane: HLSL for
     /// [`VERTEX_PROFILE`], entry point [`ENTRY`](crate::ENTRY). Its
     /// bindings are `memory` (t0), as the compute entry's, and the draw's
-    /// launch block, `StructuredBuffer<uint> launch : register(t1)`. It
+    /// launch block, `StructuredBuffer<uint> launch : register(t1)`, and
+    /// the counts of its lanes' stops, `RWStructuredBuffer<uint> stops`
+    /// at UAV register [`VERTEX_STOPS`], of [`draw_stop_slots`](Lowered::draw_stop_slots)
+    /// zeroed dwords (a vertex stage writing it needs a device of feature
+    /// level 11_1 or above). It
     /// hands on `pos0` as `SV_Position` and each parameter `n` the program
     /// exports as `nointerpolation uint4` `PARAMn`, its channels not
     /// enabled zero.
@@ -276,7 +370,7 @@ impl Lowered {
             .into_iter()
             .partition(|(target, _)| *target == EXP_POS_FIRST);
 
-        let mut text = draw_state(self);
+        let mut text = draw_state(self, VERTEX_STOPS);
         text += "\nstruct Vertex\n{\nfloat4 position : SV_Position;\n";
         for (target, _) in &parameters {
             let n = target - EXP_PARAM_FIRST;
@@ -323,13 +417,15 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
             None => text += "ok = false;\nuint4 position = uint4(0u, 0u, 0u, 0u);\n",
         }
         // A NaN position drops the vertex's primitives.
+        text += "if (!ok)\n{\ncount_stop();\n}\n";
         text += "result.position = asfloat(ok ? position : uint4(0x7fc00000u, 0x7fc00000u, 0x7fc00000u, 0x7fc00000u));\nreturn result;\n}\n";
         Ok(indented(&(self.head.clone() + &text)))
     }
 
     /// The pixel entry of a program lowered for one lane: HLSL for
     /// [`PIXEL_PROFILE`], entry point [`ENTRY`](crate::ENTRY), with the
-    /// vertex entry's bindings. Attribute `n` reads the
+    /// vertex entry's bindings but `stops`, at UAV register
+    /// [`PIXEL_STOPS`]. Attribute `n` reads the
     /// `nointerpolation uint4` input `PARAMp`, `p` its parameter in
     /// `linkage`; each colour slot in `targets` is drawn to its target,
     /// read by its format, as `SV_Targett`. A pixel not active at a colour
@@ -360,7 +456,7 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
             };
         }
 
-        let mut text = draw_state(self);
+        let mut text = draw_state(self, PIXEL_STOPS);
         // The position first, then the parameters by number, as the vertex
         // entry hands them on: the host matches a pixel's inputs to the
         // vertex's outputs by register. A pixel that skips a parameter its
@@ -433,7 +529,8 @@ result.target{target} = colour({first}u, {format}u, ok);
                 format = t.format.field(),
             );
         }
-        text += "if (kill || !ok)\n{\ndiscard;\n}\nreturn result;\n}\n";
+        text +=
+            "if (!ok)\n{\ncount_stop();\n}\nif (kill || !ok)\n{\ndiscard;\n}\nreturn result;\n}\n";
         Ok(indented(&(self.head.clone() + &text)))
     }
 
@@ -455,6 +552,8 @@ mod tests {
 
     /// `s_endpgm`.
     const ENDPGM: u32 = 0xbf81_0000;
+    /// `s_branch 5`: in a program of one dword, a branch outside it.
+    const BRANCH_5: u32 = 0xbf82_0005;
     const STEP_LIMIT: u32 = 4;
 
     /// A one-lane lowering of `s_endpgm` whose state also holds `slots`, as
@@ -473,6 +572,36 @@ mod tests {
             slot,
             target,
             format,
+        }
+    }
+
+    #[test]
+    fn a_draws_stops_are_read_by_slot_and_each_reason_reached_counted_once() {
+        let lowered = lower_lane(&[BRANCH_5], STEP_LIMIT);
+        let [reason] = lowered.stops() else {
+            panic!("{:?}", lowered.stops());
+        };
+        assert_eq!(lowered.draw_stop_slots(), 3);
+        let tally = HatchTally::new();
+        assert_eq!(lowered.draw_outcome(&[0, 0, 0], &tally), []);
+        assert_eq!(tally.get(Hatch::ShaderStopped), 0);
+        let reached = lowered.draw_outcome(&[4, 0, 9], &tally);
+        let program = DrawStop::Program(reason.clone());
+        assert_eq!(reached, [(DrawStop::StepLimit, 4), (program, 9)]);
+        assert_eq!(tally.get(Hatch::ShaderStopped), 2);
+        assert_eq!(
+            lowered.draw_outcome(&[0, 1, 0], &tally),
+            [(DrawStop::NoMeaning, 1)]
+        );
+        assert_eq!(tally.get(Hatch::ShaderStopped), 3);
+        // The shader's slots are the ones read here.
+        let text = lowered.vertex(&Launch::default()).unwrap();
+        for (name, slot) in [
+            ("STOP_STEP_LIMIT", STEP_LIMIT_SLOT),
+            ("STOP_NO_MEANING", NO_MEANING_SLOT),
+            ("STOP_FIRST_REASON", FIRST_REASON_SLOT),
+        ] {
+            assert!(text.contains(&format!("static const uint {name} = {slot}u;")));
         }
     }
 
@@ -532,6 +661,8 @@ mod tests {
         assert!(text.contains("nointerpolation uint4 param7 : PARAM7;"));
         assert!(text.contains(&format!("st({attr}u, linked.param7[2u]);")));
         assert!(text.contains("float4 target1 : SV_Target1;"));
+        // Past every target: a pixel shader's UAVs share their registers.
+        assert!(text.contains(&format!("stops : register(u{PIXEL_STOPS});")));
         assert!(text.contains(&format!("colour({}u, 9u, ok)", attr + 1)));
 
         for parameters in [vec![0], vec![0, PARAMETERS]] {

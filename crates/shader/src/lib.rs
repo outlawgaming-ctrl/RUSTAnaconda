@@ -36,7 +36,8 @@ mod emit;
 mod state;
 
 pub use draw::{
-    ColourTarget, DrawError, Launch, Linkage, PARAMETERS_OUT, PIXEL_PROFILE, VERTEX_PROFILE,
+    ColourTarget, DrawError, DrawStop, Launch, Linkage, PARAMETERS_OUT, PIXEL_PROFILE, PIXEL_STOPS,
+    VERTEX_PROFILE, VERTEX_STOPS,
 };
 pub use state::{memory_image, Layout, Slot, Stop};
 

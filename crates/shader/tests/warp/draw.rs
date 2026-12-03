@@ -11,9 +11,11 @@ use anaconda_d3d12::gpu::blit::{buffer_desc, committed, texture_desc, transition
 use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
+use anaconda_measure::{Hatch, HatchTally};
 use anaconda_rdna::{EXP_PARAM_FIRST, EXP_POS_FIRST};
 use anaconda_shader::{
-    lower_lane, ColourTarget, Launch, Linkage, Lowered, PIXEL_PROFILE, VERTEX_PROFILE,
+    lower_lane, ColourTarget, DrawStop, Launch, Linkage, Lowered, Stop, PIXEL_PROFILE, PIXEL_STOPS,
+    VERTEX_PROFILE, VERTEX_STOPS,
 };
 use anaconda_wave::export::{meaning, ColourFormat, Output};
 use anaconda_wave::memory::Memory;
@@ -46,6 +48,10 @@ const PARAMETER_W: u32 = 0x1234_5678;
 /// The vertex shape reads at the vertex index's bits 4 to 9, as a byte
 /// offset: a vertex's four dwords are at index / 4.
 const INDEX_STEP: u32 = 16;
+
+/// A vertex index whose dwords are past the memory the vertex is given: its
+/// load is refused, so the vertex stops.
+const OUTSIDE: u32 = 0x3f0;
 
 /// The pixels three points are drawn at.
 const POINTS: [(u32, u32); 3] = [(1, 2), (5, 3), (6, 6)];
@@ -113,6 +119,13 @@ fn pixel(memory: &Memory, parameter: [u32; 4]) -> [u32; CHANNELS] {
     }
 }
 
+/// Why the interpreter stops vertex `index`.
+fn vertex_stop(memory: &Memory, index: u32) -> Stop {
+    let mut wave = launched(memory);
+    wave.set_vgpr(0, 0, index);
+    Stop::Program(wave.run(VERTEX_SHAPE, u64::from(STEP_LIMIT)).unwrap_err())
+}
+
 /// The pixel `position` lands on, by the viewport over the whole target.
 fn landing(position: [f32; 4]) -> (u32, u32) {
     let size = SIZE as f32;
@@ -155,7 +168,24 @@ fn points_and_a_triangle_draw_what_the_interpreter_exports() {
         expected[(at.1 * SIZE + at.0) as usize] = pixel(&memory, parameter);
     }
     let drawn = draw.run(&gpu, D3D_PRIMITIVE_TOPOLOGY_POINTLIST, &points);
-    assert_eq!(drawn, expected, "points");
+    assert_eq!(drawn.pixels, expected, "points");
+    let tally = HatchTally::new();
+    assert_eq!(vs.draw_outcome(&drawn.vertex_stops, &tally), []);
+    assert_eq!(ps.draw_outcome(&drawn.pixel_stops, &tally), []);
+
+    // A vertex that stops draws nothing, and is counted by its reason.
+    let mut more = points.clone();
+    more.push(OUTSIDE);
+    let drawn = draw.run(&gpu, D3D_PRIMITIVE_TOPOLOGY_POINTLIST, &more);
+    assert_eq!(drawn.pixels, expected, "points and one that stops");
+    let reached = vs.draw_outcome(&drawn.vertex_stops, &tally);
+    let stop = DrawStop::Program(vertex_stop(&memory, OUTSIDE));
+    assert!(
+        matches!(&reached[..], [(s, n)] if *s == stop && *n >= 1),
+        "{reached:?}, the interpreter's {stop:?}"
+    );
+    assert_eq!(tally.get(Hatch::ShaderStopped), 1);
+    assert_eq!(ps.draw_outcome(&drawn.pixel_stops, &tally), []);
 
     // The triangle's pixels take the provoking vertex's parameter: those
     // whose centre is inside are drawn, those outside are not, and those
@@ -163,8 +193,10 @@ fn points_and_a_triangle_draw_what_the_interpreter_exports() {
     let corner: Vec<[f32; 4]> = corners.iter().map(|i| vertex(&memory, *i).0).collect();
     let colour = pixel(&memory, vertex(&memory, corners[0]).1);
     let drawn = draw.run(&gpu, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &corners);
+    assert_eq!(vs.draw_outcome(&drawn.vertex_stops, &tally), []);
+    assert_eq!(ps.draw_outcome(&drawn.pixel_stops, &tally), []);
     let mut inside = 0;
-    for (at, got) in drawn.iter().enumerate() {
+    for (at, got) in drawn.pixels.iter().enumerate() {
         let at = (at as u32 % SIZE, at as u32 / SIZE);
         let (x, y) = centre(at);
         let side =
@@ -186,9 +218,20 @@ fn points_and_a_triangle_draw_what_the_interpreter_exports() {
     assert!(inside > 0, "the triangle covers pixel centres");
 }
 
+/// What a draw left: the target and each stage's stops buffer.
+struct Drawn {
+    /// Each pixel's four channels' dwords, row by row.
+    pixels: Vec<[u32; CHANNELS]>,
+    vertex_stops: Vec<u32>,
+    pixel_stops: Vec<u32>,
+}
+
 /// What the draws share: the pipelines' shaders, root signature, memory,
 /// launch block and target.
 struct Draw {
+    /// Each stage's stops buffer's dwords.
+    vertex_slots: usize,
+    pixel_slots: usize,
     root: ID3D12RootSignature,
     vs: ID3DBlob,
     ps: ID3DBlob,
@@ -198,9 +241,12 @@ struct Draw {
     rtv_heap: ID3D12DescriptorHeap,
 }
 
-/// Root parameters: `memory` (t0) and `launch` (t1).
+/// Root parameters: `memory` (t0), `launch` (t1), and each stage's
+/// `stops` ([`VERTEX_STOPS`], [`PIXEL_STOPS`]).
 const MEMORY: u32 = 0;
 const LAUNCH: u32 = 1;
+const VERTEX_STOPS_ROOT: u32 = 2;
+const PIXEL_STOPS_ROOT: u32 = 3;
 
 impl Draw {
     fn new(gpu: &GpuContext, vs: &Lowered, ps: &Lowered, memory: &Memory) -> Draw {
@@ -252,6 +298,8 @@ impl Draw {
             )
         };
         Draw {
+            vertex_slots: vs.draw_stop_slots(),
+            pixel_slots: ps.draw_stop_slots(),
             root: root_signature(device),
             vs: compile(&vertex, VERTEX_PROFILE).unwrap(),
             ps: compile(&pixel, PIXEL_PROFILE).unwrap(),
@@ -262,14 +310,9 @@ impl Draw {
         }
     }
 
-    /// The target after `indices` are drawn as `topology` into it cleared,
-    /// each pixel's four channels' dwords, row by row.
-    fn run(
-        &self,
-        gpu: &GpuContext,
-        topology: D3D_PRIMITIVE_TOPOLOGY,
-        indices: &[u32],
-    ) -> Vec<[u32; CHANNELS]> {
+    /// What `indices` drawn as `topology` leave, into the target cleared
+    /// and stops buffers zeroed.
+    fn run(&self, gpu: &GpuContext, topology: D3D_PRIMITIVE_TOPOLOGY, indices: &[u32]) -> Drawn {
         let device = gpu.device();
         let kind = if topology == D3D_PRIMITIVE_TOPOLOGY_POINTLIST {
             D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
@@ -325,15 +368,29 @@ impl Draw {
             },
         };
         let size = std::mem::size_of_val(indices) as u32;
+        let counters =
+            [self.vertex_slots, self.pixel_slots].map(|slots| Counter::new(device, slots));
         // SAFETY: every resource recorded lives until the GPU has run the
         // list.
         unsafe {
+            for counter in &counters {
+                counter.zero(&list);
+            }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.ClearRenderTargetView(rtv, &[CLEAR; CHANNELS], None);
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&pipeline);
             list.SetGraphicsRootShaderResourceView(MEMORY, self.memory.GetGPUVirtualAddress());
             list.SetGraphicsRootShaderResourceView(LAUNCH, self.launch.GetGPUVirtualAddress());
+            for (parameter, counter) in [VERTEX_STOPS_ROOT, PIXEL_STOPS_ROOT]
+                .into_iter()
+                .zip(&counters)
+            {
+                list.SetGraphicsRootUnorderedAccessView(
+                    parameter,
+                    counter.buffer.GetGPUVirtualAddress(),
+                );
+            }
             list.RSSetViewports(&[D3D12_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
@@ -366,6 +423,9 @@ impl Draw {
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_RENDER_TARGET,
             )]);
+            for counter in &counters {
+                counter.copy_out(&list);
+            }
             list.Close().unwrap();
         }
         let ran = gpu
@@ -396,7 +456,12 @@ impl Draw {
             }));
         }
         unsafe { readback.Unmap(0, None) };
-        out
+        let [vertex_stops, pixel_stops] = counters.map(|counter| counter.read());
+        Drawn {
+            pixels: out,
+            vertex_stops,
+            pixel_stops,
+        }
     }
 
     /// The pipeline drawing `kind` primitives into the target: no
@@ -450,20 +515,99 @@ impl Draw {
     }
 }
 
+/// A stage's `stops` buffer: zeroed before a draw and read back after it.
+struct Counter {
+    buffer: ID3D12Resource,
+    zeros: ID3D12Resource,
+    readback: ID3D12Resource,
+    slots: usize,
+}
+
+impl Counter {
+    fn new(device: &ID3D12Device, slots: usize) -> Counter {
+        let bytes = (slots * 4) as u64;
+        let mut desc = buffer_desc(bytes);
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        Counter {
+            buffer: committed(
+                device,
+                D3D12_HEAP_TYPE_DEFAULT,
+                &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+            )
+            .unwrap(),
+            zeros: uploaded(device, &vec![0; slots]),
+            readback: committed(
+                device,
+                D3D12_HEAP_TYPE_READBACK,
+                &buffer_desc(bytes),
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+            )
+            .unwrap(),
+            slots,
+        }
+    }
+
+    /// Records zeroing the buffer and readying it for the draw.
+    unsafe fn zero(&self, list: &ID3D12GraphicsCommandList) {
+        list.CopyResource(&self.buffer, &self.zeros);
+        list.ResourceBarrier(&[transition(
+            &self.buffer,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )]);
+    }
+
+    /// Records copying the counts out after the draw.
+    unsafe fn copy_out(&self, list: &ID3D12GraphicsCommandList) {
+        list.ResourceBarrier(&[transition(
+            &self.buffer,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+        list.CopyResource(&self.readback, &self.buffer);
+    }
+
+    /// The counts, once the list has run.
+    fn read(&self) -> Vec<u32> {
+        let mut mapped = std::ptr::null_mut();
+        let all = D3D12_RANGE {
+            Begin: 0,
+            End: self.slots * 4,
+        };
+        // SAFETY: the buffer is `slots` dwords, mapped until Unmap.
+        unsafe {
+            self.readback.Map(0, Some(&all), Some(&mut mapped)).unwrap();
+            let counts = std::slice::from_raw_parts(mapped as *const u32, self.slots).to_vec();
+            self.readback.Unmap(0, None);
+            counts
+        }
+    }
+}
+
 /// The root signature of the draw entries: `memory` (t0) and `launch`
-/// (t1), both SRVs in the root.
+/// (t1), SRVs in the root for both stages, and each stage's `stops`,
+/// a UAV in the root seen by that stage alone.
 fn root_signature(device: &ID3D12Device) -> ID3D12RootSignature {
-    let parameter = |register| D3D12_ROOT_PARAMETER {
-        ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+    let parameter = |kind, register, visibility| D3D12_ROOT_PARAMETER {
+        ParameterType: kind,
         Anonymous: D3D12_ROOT_PARAMETER_0 {
             Descriptor: D3D12_ROOT_DESCRIPTOR {
                 ShaderRegister: register,
                 RegisterSpace: 0,
             },
         },
-        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        ShaderVisibility: visibility,
     };
-    let parameters = [parameter(0), parameter(1)];
+    let (srv, uav) = (D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
+    let parameters = [
+        parameter(srv, 0, D3D12_SHADER_VISIBILITY_ALL),
+        parameter(srv, 1, D3D12_SHADER_VISIBILITY_ALL),
+        parameter(uav, VERTEX_STOPS.into(), D3D12_SHADER_VISIBILITY_VERTEX),
+        parameter(uav, PIXEL_STOPS.into(), D3D12_SHADER_VISIBILITY_PIXEL),
+    ];
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: parameters.len() as u32,
         pParameters: parameters.as_ptr(),
