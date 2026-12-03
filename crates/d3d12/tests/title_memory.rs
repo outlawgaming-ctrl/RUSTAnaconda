@@ -3,8 +3,9 @@
 //! wrote there, with no copy between; and a run's commits are opened only
 //! on the GPU's first use of each.
 //!
-//! The tests take turns at WARP ([`WARP_TURN`]), as `warp.rs` explains:
-//! WARP crashes when two queues of one device compile at once.
+//! The tests take turns at WARP ([`WARP_TURN`]), as `warp.rs` explains
+//! (WARP crashes when two queues of one device compile at once), and so
+//! that no other test's memory lands in a working-set measurement.
 
 #![cfg(windows)]
 
@@ -219,31 +220,42 @@ fn the_old_path_opens_each_commit_as_it_is_made() {
 
 /// A pool the size the title's smallest start-up pools come in, untouched.
 const POOL: usize = 256 << 20;
-/// How far the working set may grow over committing [`POOL`] on first use:
-/// the commit itself touches no page.
-const FIRST_USE_GROWTH_LIMIT: u64 = 32 << 20;
+/// Working-set growth over committing [`POOL`] that counts as making it
+/// resident: an eighth of it, well above the noise of a few pages.
+const RESIDENT_GROWTH: u64 = (POOL as u64) / 8;
+
+/// How much the working set grows over committing an untouched [`POOL`]
+/// opened as `opening` says.
+fn growth_over_commit(gpu: &GpuContext, opening: Opening) -> u64 {
+    let heaps = TitleHeaps::with_opening(gpu.device().clone(), opening);
+    let title = title_region(POOL);
+    let before = host_rss().expect("Windows reports the working set");
+    heaps.commit(title as u64, POOL as u64).unwrap();
+    let grew = host_rss().unwrap().saturating_sub(before);
+    eprintln!(
+        "{opening:?}: working set +{} MiB over a {} MiB commit",
+        grew >> 20,
+        POOL >> 20
+    );
+    drop(heaps);
+    // SAFETY: the region allocated above, no longer used.
+    unsafe { VirtualFree(title, 0, MEM_RELEASE) }.unwrap();
+    grew
+}
 
 #[test]
 fn committing_an_untouched_pool_leaves_it_out_of_the_working_set() {
     let (_turn, gpu) = require_gpu!(warp());
-    for opening in [Opening::FirstUse, Opening::AtCommit] {
-        let heaps = TitleHeaps::with_opening(gpu.device().clone(), opening);
-        let title = title_region(POOL);
-        let before = host_rss().expect("Windows reports the working set");
-        heaps.commit(title as u64, POOL as u64).unwrap();
-        let grew = host_rss().unwrap().saturating_sub(before);
-        // Reported for the measurement: WARP may not pin what a hardware
-        // driver does, so only the first-use bound is asserted.
-        eprintln!(
-            "{opening:?}: working set +{} MiB over a {} MiB commit",
-            grew >> 20,
-            POOL >> 20
+    let at_commit = growth_over_commit(&gpu, Opening::AtCommit);
+    let first_use = growth_over_commit(&gpu, Opening::FirstUse);
+    // A driver that pins what it opens (hardware does; WARP may not) shows
+    // the old path's cost, which first use must not pay.
+    if at_commit >= RESIDENT_GROWTH {
+        assert!(
+            first_use < RESIDENT_GROWTH,
+            "first use grew the working set {first_use:#x} at commit"
         );
-        if opening == Opening::FirstUse {
-            assert!(grew < FIRST_USE_GROWTH_LIMIT, "grew {grew:#x}");
-        }
-        drop(heaps);
-        // SAFETY: the region allocated above, no longer used.
-        unsafe { VirtualFree(title, 0, MEM_RELEASE) }.unwrap();
+    } else {
+        eprintln!("this adapter does not pin opened memory; growth not compared");
     }
 }

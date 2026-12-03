@@ -78,13 +78,6 @@ impl Opening {
             _ => None,
         }
     }
-
-    /// The opening the run's switches ask for.
-    pub fn from_switches(switches: &Switches) -> Result<Opening, String> {
-        let word = switches.choice(TITLE_MEMORY_SWITCH);
-        Opening::from_word(word)
-            .ok_or_else(|| format!("{TITLE_MEMORY_SWITCH}={word} names no opening"))
-    }
 }
 
 /// Everything the switches say about the GPU.
@@ -94,6 +87,8 @@ pub struct Options {
     pub sync: SyncMode,
     /// The D3D12 debug layer and DRED, from [`DEBUG_SWITCH`].
     pub debug: bool,
+    /// When the title's GPU-visible commits are opened.
+    pub title_memory: Opening,
 }
 
 impl Options {
@@ -105,10 +100,14 @@ impl Options {
         let word = switches.choice(SYNC_SWITCH);
         let sync = SyncMode::from_word(word)
             .ok_or_else(|| format!("{SYNC_SWITCH}={word} names no sync mode"))?;
+        let word = switches.choice(TITLE_MEMORY_SWITCH);
+        let title_memory = Opening::from_word(word)
+            .ok_or_else(|| format!("{TITLE_MEMORY_SWITCH}={word} names no opening"))?;
         Ok(Options {
             presenter,
             sync,
             debug: switches.flag(DEBUG_SWITCH),
+            title_memory,
         })
     }
 }
@@ -154,13 +153,14 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_d3d12_with_vsync_and_no_debug_layer() {
+    fn defaults_are_d3d12_with_vsync_no_debug_layer_and_first_use_opening() {
         assert_eq!(
             Options::from_switches(&Switches::defaults()),
             Ok(Options {
                 presenter: PresenterChoice::D3d12,
                 sync: SyncMode::Vsync,
                 debug: false,
+                title_memory: Opening::FirstUse,
             })
         );
     }
@@ -171,6 +171,7 @@ mod tests {
             (PRESENTER_SWITCH, "cpu"),
             (SYNC_SWITCH, "tearing"),
             (DEBUG_SWITCH, "1"),
+            (TITLE_MEMORY_SWITCH, "commit"),
         ]);
         assert_eq!(
             Options::from_switches(&s),
@@ -178,6 +179,7 @@ mod tests {
                 presenter: PresenterChoice::Cpu,
                 sync: SyncMode::Tearing,
                 debug: true,
+                title_memory: Opening::AtCommit,
             })
         );
     }
@@ -200,14 +202,9 @@ mod tests {
     }
 
     #[test]
-    fn title_memory_opens_on_first_use_unless_the_old_path_is_asked_for() {
-        assert_eq!(
-            Opening::from_switches(&Switches::defaults()),
-            Ok(Opening::FirstUse)
-        );
+    fn opening_title_memory_at_commit_is_an_old_path_with_a_deletion_step() {
         assert_eq!(Opening::default(), Opening::FirstUse);
         let s = switches(&[(TITLE_MEMORY_SWITCH, "commit")]);
-        assert_eq!(Opening::from_switches(&s), Ok(Opening::AtCommit));
         let banner = s.banner();
         assert!(
             banner.contains(

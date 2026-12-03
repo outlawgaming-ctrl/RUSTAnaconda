@@ -90,6 +90,7 @@ mod tests {
             presenter,
             sync: SyncMode::Vsync,
             debug: false,
+            title_memory: Opening::FirstUse,
         }
     }
 

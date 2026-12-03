@@ -101,6 +101,13 @@ struct Held {
     regions: Vec<Region>,
 }
 
+impl Held {
+    /// How many regions are open, and so resident.
+    fn opened(&self) -> usize {
+        self.regions.iter().filter(|r| r.opened.is_some()).count()
+    }
+}
+
 /// One whole title allocation the GPU may use.
 struct Region {
     base: u64,
@@ -167,8 +174,7 @@ impl TitleHeaps {
 
     /// How many regions are open, and so resident.
     pub fn opened(&self) -> usize {
-        let held = self.held.lock().unwrap();
-        held.regions.iter().filter(|r| r.opened.is_some()).count()
+        self.held.lock().unwrap().opened()
     }
 }
 
@@ -178,10 +184,7 @@ impl fmt::Debug for TitleHeaps {
         f.debug_struct("TitleHeaps")
             .field("opening", &self.opening)
             .field("regions", &held.regions.len())
-            .field(
-                "opened",
-                &held.regions.iter().filter(|r| r.opened.is_some()).count(),
-            )
+            .field("opened", &held.opened())
             .finish()
     }
 }
@@ -191,23 +194,12 @@ impl fmt::Debug for TitleHeaps {
 // once the title is seen to free GPU memory.
 impl GpuMemory for TitleHeaps {
     fn commit(&self, address: u64, _len: u64) -> Result<(), String> {
-        let at = address as *const c_void;
-        let mut info = MEMORY_BASIC_INFORMATION::default();
-        // SAFETY: a query only; `info` outlives the call.
-        let got =
-            unsafe { VirtualQuery(Some(at), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
-        if got == 0 {
-            return Err(format!("no memory at {address:#x}"));
-        }
-        // A heap opens over a whole allocation, never part of one.
-        if info.AllocationBase as u64 != address {
-            return Err(format!(
-                "inside the allocation at {:p}; only whole allocations open in place",
-                info.AllocationBase
-            ));
-        }
-        // The committed pages from the base: the whole of a fresh commit.
-        let len = info.RegionSize as u64;
+        // Refused here, as when every commit opened at once, rather than
+        // only at the GPU's first use: the device cannot open any.
+        self.device
+            .cast::<ID3D12Device3>()
+            .map_err(|e| format!("the device cannot open heaps over existing memory: {e}"))?;
+        let len = allocation_len(address)?;
         let mut region = Region {
             base: address,
             len,
@@ -224,4 +216,28 @@ impl GpuMemory for TitleHeaps {
         held.regions.push(region);
         Ok(())
     }
+}
+
+/// The bytes of the whole allocation that starts at `address`, as the heap
+/// opened over it spans: every run of pages that shares its base.
+fn allocation_len(address: u64) -> Result<u64, String> {
+    let mut len = 0u64;
+    loop {
+        let at = address.wrapping_add(len) as *const c_void;
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a query only; `info` outlives the call.
+        let got =
+            unsafe { VirtualQuery(Some(at), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if got == 0 || info.AllocationBase as u64 != address {
+            break;
+        }
+        len += info.RegionSize as u64;
+    }
+    if len == 0 {
+        // A heap opens over a whole allocation, never part of one.
+        return Err(format!(
+            "no allocation starts at {address:#x}; only whole allocations open in place"
+        ));
+    }
+    Ok(len)
 }
