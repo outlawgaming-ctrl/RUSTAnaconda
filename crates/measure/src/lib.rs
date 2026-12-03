@@ -146,9 +146,10 @@ pub enum Hatch {
     /// stops the run. Counted once per handler set. Removed when the host
     /// runs the handler before stopping.
     ExceptionFilterNotRun,
-    /// The title's input object has no devices and no readings: the
-    /// console's controllers are not read yet. Counted once per input
-    /// object made. Removed when input dispatch serves devices (step 11).
+    /// The title's input has one gamepad, read from the PC's controller or
+    /// keyboard, whose device description is a stand-in. Counted once per
+    /// input object made and once on the first description read. Removed
+    /// when the description is filled from the PC's device.
     InputNotServed,
     /// A call on the title's storage factory, which the host gives so
     /// start-up has it but does not serve yet. Counted once per call.
@@ -173,13 +174,17 @@ pub enum Hatch {
     /// device's creation itself. Counted once per call. Removed in step 3,
     /// when the translator serves the device.
     GraphicsNotServed,
+    /// The title asked for a signed-in user and got the host's one local
+    /// user, who has no account, profile or saves online. Counted once per
+    /// user added. Stays while the host serves no account.
+    UserStandIn,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 27] = [
+    pub const ALL: [Hatch; 28] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -207,6 +212,7 @@ impl Hatch {
         Hatch::GameRuntimeNotServed,
         Hatch::NetworkNotServed,
         Hatch::GraphicsNotServed,
+        Hatch::UserStandIn,
     ];
 
     /// The hatch's position in [`Self::ALL`].

@@ -54,7 +54,8 @@ mod paths;
 mod physical;
 mod registry;
 mod root_signature;
-#[cfg(windows)]
+// Used by the Windows-only module functions; tested on every platform.
+#[cfg_attr(not(windows), allow(dead_code))]
 mod runtime;
 mod shaders;
 mod sound;
@@ -62,6 +63,8 @@ mod startup;
 mod storage;
 #[cfg(windows)]
 mod threads;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod user;
 mod xmem;
 
 /// The kernel functions forwarded to the host's `kernel32.dll`, from
