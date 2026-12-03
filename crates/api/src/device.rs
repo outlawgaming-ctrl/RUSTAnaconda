@@ -40,7 +40,7 @@ use anaconda_native::{with_run, HostTable};
 use anaconda_texture::format::texel;
 use anaconda_texture::{Description, Layout, Rows, Tiles, DESCRIPTION_BYTES};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -1195,9 +1195,44 @@ extern "win64" fn create_command_list(
 }
 
 /// A command list's `Close()`: it records nothing, so there is nothing to
-/// end.
-extern "win64" fn close(_this: *const Object) -> u32 {
+/// end. The first closes name the fields the title's inline methods wrote,
+/// so a run shows where a list keeps its commands (§8 step 6 of
+/// docs/shader-draw-form.md).
+// shortcut: logged, never read; serve the fields once a run has named them.
+extern "win64" fn close(this: *const Object) -> u32 {
+    if CLOSES_NAMED.fetch_add(1, Ordering::Relaxed) < CLOSES_LOGGED {
+        // SAFETY: a list this module made, alive for the process.
+        let object = unsafe { &*this };
+        let fields: Vec<u64> = object
+            ._fields
+            .iter()
+            .map(|f| f.load(Ordering::Relaxed))
+            .collect();
+        eprintln!(
+            "[graphics] list {this:p} closed; fields set: {}",
+            set_fields(&fields)
+        );
+    }
     S_OK
+}
+
+/// Closes (and resets) whose list fields are named on stderr.
+const CLOSES_LOGGED: usize = 8;
+static CLOSES_NAMED: AtomicUsize = AtomicUsize::new(0);
+
+/// The nonzero `fields` of an object, by byte offset past its vtable.
+fn set_fields(fields: &[u64]) -> String {
+    let set: Vec<String> = (8..)
+        .step_by(8)
+        .zip(fields)
+        .filter(|(_, v)| **v != 0)
+        .map(|(at, v)| format!("+{at:#x}={v:#x}"))
+        .collect();
+    if set.is_empty() {
+        "none".into()
+    } else {
+        set.join(" ")
+    }
 }
 
 /// `GetDescriptorHandleIncrementSize(type)`: the console GPU's own
@@ -1534,6 +1569,12 @@ mod tests {
             unsafe { (*b.cast::<Object>()).vtable },
             &VTABLES[QUEUE_KIND]
         ));
+    }
+
+    #[test]
+    fn the_fields_a_list_was_given_are_named_by_offset() {
+        assert_eq!(set_fields(&[0, 0]), "none");
+        assert_eq!(set_fields(&[0, 0x10, 0, 7]), "+0x10=0x10 +0x20=0x7");
     }
 
     #[test]
