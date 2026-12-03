@@ -2,14 +2,16 @@
 //! frequency"). The host has no console audio processor, but the title
 //! treats a failed set-up as fatal to engine init (run 47: about 25 init
 //! steps skipped, then null writes), so the set-up is served with host
-//! memory: heap creation succeeds, and shape-context allocation and heap
-//! allocation hand out zeroed blocks. All are counted, since no audio is
-//! processed.
+//! memory: heap creation succeeds, shape-context and heap allocation hand
+//! out zeroed blocks, the processor is an object whose methods all succeed,
+//! and the connection hands back zeroed records and a handle. All are
+//! counted, since no audio is processed.
 
 use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
 use anaconda_native::{with_run, HostTable};
 use std::alloc::{alloc_zeroed, Layout};
+use std::sync::OnceLock;
 
 /// `S_OK`.
 const S_OK: u32 = 0;
@@ -106,6 +108,80 @@ extern "win64" fn alloc(
     S_OK
 }
 
+/// Methods on the audio processor object: the title checks slot 0 `(this,
+/// 0x1000, 0x1000)` and slot 2 `(this, command, a, b, &dword, flag)`, and
+/// calls slots 1 and 5 at shutdown (run 49). Room for more, all succeeding.
+const PROCESSOR_SLOTS: usize = 16;
+
+/// Any processor method but slot 2: success, nothing written.
+extern "win64" fn processor_ok() -> u32 {
+    S_OK
+}
+
+/// Slot 2, a command: logged, so runs show what the title sends.
+extern "win64" fn processor_command(_this: *const u8, command: u32, a: u32, b: u32) -> u32 {
+    eprintln!("[audio] served without audio: processor command {command:#x} ({a:#x}, {b:#x})");
+    S_OK
+}
+
+/// The one processor object: just its method table pointer.
+#[repr(C)]
+struct Processor(*const usize);
+
+/// The processor's method table, built once.
+// shortcut: one process-wide table, fine while every processor behaves the
+// same; give each object its own once a run needs per-object state.
+static METHODS: OnceLock<[usize; PROCESSOR_SLOTS]> = OnceLock::new();
+
+/// `AcpHalCreate(out)`: a processor object whose methods all succeed.
+extern "win64" fn create(out: *mut *const Processor) -> u32 {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let methods = METHODS.get_or_init(|| {
+        let mut methods = [processor_ok as *const () as usize; PROCESSOR_SLOTS];
+        methods[2] = processor_command as *const () as usize;
+        methods
+    });
+    // shortcut: one leaked object per call; the title creates it once (run 49).
+    let object: &'static Processor = Box::leak(Box::new(Processor(methods.as_ptr())));
+    // SAFETY: the title's out-pointer, checked above.
+    unsafe { out.write_unaligned(object) };
+    eprintln!("[audio] served without audio: processor object");
+    with_run(|r| r.hatches.add(Hatch::ModuleNotServed));
+    S_OK
+}
+
+/// Bytes per record the connect export hands back; the title indexes them
+/// as `base + index * 0x280` (run 49).
+const RECORD_BYTES: usize = 0x280;
+/// Records handed back.
+// shortcut: the title's record count is unknown; 256 is a generous guess,
+// size it from a run once the title's highest index is seen.
+const RECORDS: usize = 256;
+/// The handle the connect export hands back; the second audio DLL's other
+/// imports take it and are not served.
+const CONNECTION: u64 = 0xa0d1_0001;
+
+/// `XApuConnect(info, records, handle)`: zeroed records and a
+/// non-zero handle.
+extern "win64" fn connect(_info: *const u8, records: *mut u64, handle: *mut u64) -> u32 {
+    if records.is_null() || handle.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(block) = zeroed(RECORDS * RECORD_BYTES, 64) else {
+        return E_OUTOFMEMORY;
+    };
+    // SAFETY: the title's out-pointers, checked above.
+    unsafe {
+        records.write_unaligned(block);
+        handle.write_unaligned(CONNECTION);
+    }
+    eprintln!("[audio] served without audio: connection, {RECORDS} records at {block:#x}");
+    with_run(|r| r.hatches.add(Hatch::ModuleNotServed));
+    S_OK
+}
+
 /// A zeroed block of `bytes` aligned to `alignment`, never freed.
 // shortcut: nothing the title gets here is released yet (shape-context
 // release and ApuFree unseen); free once a run shows a release call.
@@ -117,12 +193,15 @@ fn zeroed(bytes: usize, alignment: usize) -> Option<u64> {
 }
 
 /// The served set-up exports, by the names the console's audio hardware
-/// DLL gives them.
+/// DLLs give them. The connection's other calls stay generic stubs: the
+/// result count's 0 means nothing to dequeue (run 49).
 fn served(name: &str) -> Option<*const ()> {
     match name.split_once('!')?.1 {
         "ApuCreateHeap" => Some(create_heap as *const ()),
         "ApuAlloc" => Some(alloc as *const ()),
         "AcpHalAllocateShapeContexts" => Some(allocate_shape_contexts as *const ()),
+        "AcpHalCreate" => Some(create as *const ()),
+        "XApuConnect" => Some(connect as *const ()),
         _ => None,
     }
 }
@@ -147,6 +226,9 @@ mod tests {
         assert!(served("acphal.dll!ApuCreateHeap").is_some());
         assert!(served("acphal.dll!AcpHalAllocateShapeContexts").is_some());
         assert!(served("acphal.dll!ApuAlloc").is_some());
+        assert!(served("AcpHal.dll!AcpHalCreate").is_some());
+        assert!(served("xapu.dll!XApuConnect").is_some());
+        assert!(served("xapu.dll!XApuGetResultCount").is_none());
         assert!(served("acphal.dll!ApuFree").is_none());
         assert_eq!(create_heap(4 << 20, 0x226e00), S_OK);
     }
@@ -182,6 +264,40 @@ mod tests {
         assert_ne!(only, 0);
         assert_eq!(
             alloc(std::ptr::null_mut(), &mut apu, 0x40, 0x800, 1),
+            E_INVALIDARG
+        );
+    }
+
+    #[test]
+    fn processor_object_methods_succeed() {
+        type Method = extern "win64" fn(*const Processor, u32, u32, u32) -> u32;
+        let mut object: *const Processor = std::ptr::null();
+        assert_eq!(create(&mut object), S_OK);
+        // SAFETY: the object just handed out, and its table of 16 methods.
+        let methods = unsafe { std::slice::from_raw_parts((*object).0, PROCESSOR_SLOTS) };
+        for (slot, &method) in methods.iter().enumerate() {
+            // SAFETY: every slot takes at most these four register arguments.
+            let method: Method = unsafe { std::mem::transmute::<usize, Method>(method) };
+            assert_eq!(
+                method(object, 2, 0xf0f0_f0f0, u32::MAX),
+                S_OK,
+                "slot {slot}"
+            );
+        }
+        assert_eq!(create(std::ptr::null_mut()), E_INVALIDARG);
+    }
+
+    #[test]
+    fn connection_gives_zeroed_records_and_a_handle() {
+        let (mut records, mut handle) = (0u64, 0u64);
+        assert_eq!(connect(std::ptr::null(), &mut records, &mut handle), S_OK);
+        assert_ne!(handle, 0);
+        // SAFETY: the records just handed out.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(records as *const u8, RECORDS * RECORD_BYTES) };
+        assert!(bytes.iter().all(|&b| b == 0));
+        assert_eq!(
+            connect(std::ptr::null(), std::ptr::null_mut(), &mut handle),
             E_INVALIDARG
         );
     }
