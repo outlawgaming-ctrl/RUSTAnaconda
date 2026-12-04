@@ -13,9 +13,9 @@ fn register(index: u32, space: u32) -> Register {
 
 fn version_value(version: Version) -> u32 {
     match version {
-        Version::V1_0 => 1,
-        Version::V1_1 => 2,
-        Version::V1_2 => 3,
+        Version::V1_0 => VERSION_1_0,
+        Version::V1_1 => VERSION_1_1,
+        Version::V1_2 => VERSION_1_2,
     }
 }
 
@@ -65,11 +65,11 @@ fn serialise(layout: &RootLayout) -> Vec<u8> {
                     }
                     w.push(range.offset);
                 }
-                0
+                PARAMETER_TABLE
             }
             ParameterKind::Constants { register, count } => {
                 w.extend([register.index, register.space, *count]);
-                1
+                PARAMETER_CONSTANTS
             }
             ParameterKind::View {
                 kind,
@@ -81,9 +81,9 @@ fn serialise(layout: &RootLayout) -> Vec<u8> {
                     w.push(*flags);
                 }
                 match kind {
-                    Descriptor::Cbv => 2,
-                    Descriptor::Srv => 3,
-                    Descriptor::Uav => 4,
+                    Descriptor::Cbv => PARAMETER_CBV,
+                    Descriptor::Srv => PARAMETER_SRV,
+                    Descriptor::Uav => PARAMETER_UAV,
                     Descriptor::Sampler => unreachable!("not a root view"),
                 }
             }
@@ -597,4 +597,30 @@ fn the_host_serialiser_s_blob_reads_back() {
             }],
         })
     );
+}
+
+/// The named version and parameter type values are the host's.
+#[cfg(windows)]
+#[test]
+fn the_named_values_are_the_host_s() {
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    for (ours, host) in [
+        (VERSION_1_0, D3D_ROOT_SIGNATURE_VERSION_1_0.0),
+        (VERSION_1_1, D3D_ROOT_SIGNATURE_VERSION_1_1.0),
+        (VERSION_1_2, D3D_ROOT_SIGNATURE_VERSION_1_2.0),
+        (
+            PARAMETER_TABLE,
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE.0,
+        ),
+        (
+            PARAMETER_CONSTANTS,
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS.0,
+        ),
+        (PARAMETER_CBV, D3D12_ROOT_PARAMETER_TYPE_CBV.0),
+        (PARAMETER_SRV, D3D12_ROOT_PARAMETER_TYPE_SRV.0),
+        (PARAMETER_UAV, D3D12_ROOT_PARAMETER_TYPE_UAV.0),
+    ] {
+        assert_eq!(ours as i32, host);
+    }
 }

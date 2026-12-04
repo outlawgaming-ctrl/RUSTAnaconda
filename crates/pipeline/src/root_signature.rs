@@ -32,6 +32,27 @@ const RTS0_TAG: [u8; 4] = *b"RTS0";
 const DWORD: usize = 4;
 /// The bytes of a parameter's type, visibility and payload offset.
 const PARAMETER: usize = 3 * DWORD;
+/// Where a 1.1 or 1.2 root view keeps its flags, after register and space.
+const VIEW_FLAGS_AT: usize = 2 * DWORD;
+/// Where a descriptor range keeps, after type, count, register and space,
+/// its flags then offset (1.1 and 1.2) or its offset (1.0).
+const RANGE_FLAGS_AT: usize = 4 * DWORD;
+/// Where a static sampler keeps its register, space and visibility, after
+/// filter, three address modes, LOD bias, anisotropy, comparison, border
+/// colour and the two LOD bounds.
+const SAMPLER_REGISTER_AT: usize = 10 * DWORD;
+
+// D3D_ROOT_SIGNATURE_VERSION: the serialised form's first field.
+const VERSION_1_0: u32 = 1;
+const VERSION_1_1: u32 = 2;
+const VERSION_1_2: u32 = 3;
+
+// D3D12_ROOT_PARAMETER_TYPE: what a root parameter holds.
+const PARAMETER_TABLE: u32 = 0;
+const PARAMETER_CONSTANTS: u32 = 1;
+const PARAMETER_CBV: u32 = 2;
+const PARAMETER_SRV: u32 = 3;
+const PARAMETER_UAV: u32 = 4;
 
 /// The most root parameters: a root signature holds 64 dwords and every
 /// parameter costs at least one.
@@ -69,9 +90,9 @@ impl Version {
     /// The version the part's first field names.
     fn of(value: u32) -> Option<Version> {
         match value {
-            1 => Some(Version::V1_0),
-            2 => Some(Version::V1_1),
-            3 => Some(Version::V1_2),
+            VERSION_1_0 => Some(Version::V1_0),
+            VERSION_1_1 => Some(Version::V1_1),
+            VERSION_1_2 => Some(Version::V1_2),
             _ => None,
         }
     }
@@ -382,7 +403,7 @@ fn parameter(
         let [register, space] = words(fields, 0, "root view")?;
         let flags = match version {
             Version::V1_0 => 0,
-            Version::V1_1 | Version::V1_2 => words::<1>(fields, 2 * DWORD, "root view")?[0],
+            Version::V1_1 | Version::V1_2 => words::<1>(fields, VIEW_FLAGS_AT, "root view")?[0],
         };
         Ok(ParameterKind::View {
             kind,
@@ -394,8 +415,8 @@ fn parameter(
         })
     };
     let kind = match kind {
-        0 => table(part, version, index, payload)?,
-        1 => {
+        PARAMETER_TABLE => table(part, version, index, payload)?,
+        PARAMETER_CONSTANTS => {
             let [register, space, count] = words(part, payload, "root constants")?;
             ParameterKind::Constants {
                 register: Register {
@@ -405,9 +426,9 @@ fn parameter(
                 count,
             }
         }
-        2 => view(Descriptor::Cbv)?,
-        3 => view(Descriptor::Srv)?,
-        4 => view(Descriptor::Uav)?,
+        PARAMETER_CBV => view(Descriptor::Cbv)?,
+        PARAMETER_SRV => view(Descriptor::Srv)?,
+        PARAMETER_UAV => view(Descriptor::Uav)?,
         found => {
             return Err(RootSignatureError::ParameterType {
                 parameter: index,
@@ -437,9 +458,12 @@ fn table(
             let fields = bytes(part, at, version.range_bytes(), "descriptor range")?;
             let [kind, count, register, space] = words(fields, 0, "descriptor range")?;
             let (flags, offset) = match version {
-                Version::V1_0 => (0, words::<1>(fields, 4 * DWORD, "descriptor range")?[0]),
+                Version::V1_0 => (
+                    0,
+                    words::<1>(fields, RANGE_FLAGS_AT, "descriptor range")?[0],
+                ),
                 Version::V1_1 | Version::V1_2 => {
-                    let [flags, offset] = words(fields, 4 * DWORD, "descriptor range")?;
+                    let [flags, offset] = words(fields, RANGE_FLAGS_AT, "descriptor range")?;
                     (flags, offset)
                 }
             };
@@ -471,7 +495,7 @@ fn static_sampler(
     at: usize,
 ) -> Result<StaticSampler, RootSignatureError> {
     let fields = bytes(part, at, version.sampler_bytes(), "static sampler")?;
-    let [register, space, visibility] = words(fields, 10 * DWORD, "static sampler")?;
+    let [register, space, visibility] = words(fields, SAMPLER_REGISTER_AT, "static sampler")?;
     Ok(StaticSampler {
         register: Register {
             index: register,
