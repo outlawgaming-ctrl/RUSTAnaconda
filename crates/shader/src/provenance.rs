@@ -1,0 +1,870 @@
+//! Where a program's scalar values come from (docs/shader-draw-form.md §10;
+//! the shader resources plan, D2 and D5). Report only: lowering does not
+//! read it.
+//!
+//! One dataflow pass over the cases a survey reaches gives each SGPR dword,
+//! at each case, one [`Origin`]: from the launch block, a constant, a dword
+//! of a scalar load (a *site*), the return address of a call, a value
+//! computed by scalar operations from those only (`Uniform`), or unknown.
+//! The same pass follows the low byte of the float mode (MODE bits 7:0)
+//! from launch, where it is not known. From the values at each case it
+//! counts what the plan needs before scalar loads, resources and calls can
+//! be lowered: the base of each load, what reads each load's dwords, where
+//! each resource and call target comes from, how a return address is used,
+//! the mode each rounding float operation runs under, and the most
+//! distinct buffers, images and samplers a shader names.
+//!
+//! The pass knows only what `anaconda-wave` models and the ISA states
+//! (CREDITS.md); anything else it meets gives `Unknown`, never a guess:
+//!
+//! - A scalar operation gives `Uniform` only when the interpreter runs it
+//!   as a function of its sources (`scalar::PURE`, `s_mulk_i32`,
+//!   `s_bfe_u32`, `s_bitset*`) and every source, SCC included where the
+//!   ISA names it as an input, is `Launch`, `Const`, `Uniform` or `Loaded`
+//!   through an address that is not unknown. A `Uniform` value names the
+//!   instruction that made it, so two different ones meeting where paths
+//!   join are `Unknown`, as any two different values are.
+//! - A site's dwords carry its [`Address`]: a static chain only when its
+//!   base is a launch run, one static site's run or constants and it has
+//!   no offset register; the same for the whole draw when every dword of
+//!   base and offset is; else unknown, which a tuple holding one of them
+//!   is too.
+//! - The SOPK compares (`s_cmpk_*`) read their SDST operand and write SCC
+//!   only; `s_addk_i32` reads it as well as writing it.
+//! - VCC, EXEC and M0 are not followed: what is read from them is
+//!   `Unknown`. So is what a vector instruction writes to an SGPR.
+//! - A write to a tuple on a register it cannot start on, or to an SGPR an
+//!   index in M0 names (`s_movreld*`, `s_movrelsd_2_b32`), makes every SGPR
+//!   `Unknown`.
+//! - Behind a call with no callee linked every register and the mode are
+//!   `Unknown`, and what is found there is counted as an assumed return,
+//!   as the survey counts it.
+
+use crate::emit::{Behind, Reached, CALL_PLACE, CALL_REGISTER};
+use crate::survey::{count, hardware_register, loads, register_write, tallied, Tally};
+use anaconda_rdna::table::Field;
+use anaconda_rdna::{Encoding, Instruction, Operand, Special, Value};
+use anaconda_wave::access::Source;
+use anaconda_wave::float::Basis;
+use anaconda_wave::scalar::{
+    immediate, Pure, CLEAR_BIT, CLEAR_BIT_64, CONDITIONAL_MOVE, CONDITIONAL_MOVE_64, EXTRACT_FIELD,
+    MOVE_CONSTANT, MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64,
+};
+use anaconda_wave::vector::{lanewise, split, Lanewise};
+use anaconda_wave::{base_name, SGPRS};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
+use std::{fmt, iter};
+
+/// The hardware register `s_setreg` names by 1: MODE (ISA XML, the
+/// `HW_REG_MODE` value of the SIMM16 ID field).
+const MODE_REGISTER: u16 = 1;
+/// The bits of MODE the pass follows: 7:0, rounding and denormals (plan
+/// D5). Bits above them are not established.
+const MODE_BITS: u16 = 8;
+/// The SOPP instructions that set mode fields from an immediate. Where in
+/// MODE they put it is not established, so they leave the mode unknown.
+const MODE_IMMEDIATES: [&str; 2] = ["s_round_mode", "s_denorm_mode"];
+/// The writes of a register to a hardware register.
+const REGISTER_FROM_SGPR: &str = "s_setreg_b32";
+
+/// The scalar operations that add SCC to their sources though no operand
+/// names it (ISA XML: an implicit SCC input). The selects below and the
+/// conditional copies read it as well; `s_cmovk_i32` and the branches
+/// also do, and the pass follows no SGPR they write.
+const READS_SCC: [&str; 2] = ["s_addc_u32", "s_subb_u32"];
+/// The selects: source 0 when SCC is set, source 1 when not.
+const SELECTS: [&str; 2] = ["s_cselect_b32", "s_cselect_b64"];
+/// The scalar operations, beside [`PURE`], that the interpreter runs as a
+/// function of their sources and destination, and that leave SCC alone but
+/// for `s_bfe_u32` (`scalar.rs`).
+const READS_DESTINATION: [&str; 5] = [
+    MULTIPLY_CONSTANT,
+    CLEAR_BIT,
+    CLEAR_BIT_64,
+    SET_BIT,
+    SET_BIT_64,
+];
+/// The SOPK sum, which the interpreter does not run: it adds its
+/// immediate to its SDST operand (ISA XML), which it reads and the pass
+/// makes `Unknown`.
+const ADD_CONSTANT: &str = "s_addk_i32";
+/// How the SOPK compares' names start. Their SDST operand is a source:
+/// they write SCC only (ISA XML).
+const COMPARE_CONSTANT: &str = "s_cmpk_";
+/// The copies: what they write is what they read.
+const COPIES: [&str; 2] = ["s_mov_b32", "s_mov_b64"];
+/// The conditional copies: what they write is what they read or what the
+/// destination held, by SCC.
+const CONDITIONAL_COPIES: [&str; 2] = [CONDITIONAL_MOVE, CONDITIONAL_MOVE_64];
+/// The writes to an SGPR an index in M0 names (ISA XML: an implicit M0
+/// input to a relatively indexed destination).
+const INDEXED_WRITES: [&str; 3] = ["s_movreld_b32", "s_movreld_b64", "s_movrelsd_2_b32"];
+/// The jumps to a register's address: a call and a jump.
+const JUMPS: [&str; 2] = [CALL_REGISTER, RETURN];
+/// The jump a return is.
+const RETURN: &str = "s_setpc_b64";
+
+/// What an SGPR dword holds, as far as the pass can tell.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Origin {
+    /// SGPR `n` of the launch block, unchanged.
+    Launch(usize),
+    /// A constant.
+    Const(u32),
+    /// Dword `dword` of scalar load site `site`, whose address is
+    /// `address`.
+    Loaded {
+        site: usize,
+        dword: usize,
+        address: Address,
+    },
+    /// Dword `dword` of the return address of the calls at `calls`.
+    Link {
+        calls: BTreeSet<usize>,
+        dword: usize,
+    },
+    /// Dword `dword` of what the scalar operation at `at` made from values
+    /// that are the same for the whole draw: the same for the draw too,
+    /// but no chain of loads.
+    Uniform { at: usize, dword: usize },
+    /// Anything else, among it what lane data, compare masks or EXEC
+    /// made.
+    Unknown,
+}
+
+impl Origin {
+    /// What a dword holds where paths with `self` and `other` join: the
+    /// value they agree on, the return addresses of all the calls, one
+    /// site's dword through the less known address, or unknown.
+    fn join(&self, other: &Origin) -> Origin {
+        match (self, other) {
+            (one, two) if one == two => one.clone(),
+            (
+                Origin::Link { calls, dword },
+                Origin::Link {
+                    calls: more,
+                    dword: same,
+                },
+            ) if dword == same => Origin::Link {
+                calls: calls.union(more).copied().collect(),
+                dword: *dword,
+            },
+            (
+                Origin::Loaded {
+                    site,
+                    dword,
+                    address,
+                },
+                Origin::Loaded {
+                    site: one,
+                    dword: same,
+                    address: other,
+                },
+            ) if (site, dword) == (one, same) => Origin::Loaded {
+                site: *site,
+                dword: *dword,
+                address: *address.max(other),
+            },
+            _ => Origin::Unknown,
+        }
+    }
+
+    /// Whether a scalar operation from this gives a value the same for
+    /// the whole draw.
+    fn is_uniform(&self) -> bool {
+        match self {
+            Origin::Launch(_) | Origin::Const(_) | Origin::Uniform { .. } => true,
+            Origin::Loaded { address, .. } => *address != Address::Unknown,
+            Origin::Link { .. } | Origin::Unknown => false,
+        }
+    }
+}
+
+/// What a scalar load's address is, from its base and offset register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Address {
+    /// A static chain (plan D1): the base one launch run, one static
+    /// site's run or constants, and no offset register.
+    Static,
+    /// Else the same for the whole draw: each dword of base and offset is.
+    Uniform,
+    /// Anything else. The dwords loaded are counted as uses of the site
+    /// but are no value the pass can name.
+    Unknown,
+}
+
+/// The class of a register tuple: `launch` (a run of launch SGPRs in
+/// order), `loaded` (a run of one site's dwords in order), `const`,
+/// `uniform`, `link` (a return address), `unknown`, or `mixed` (values of
+/// the first three kinds that are no one run).
+fn class(tuple: &[Origin]) -> &'static str {
+    let ordered = |of: fn(&Origin) -> Option<(usize, usize)>| {
+        let first = tuple.first().and_then(of);
+        first.is_some_and(|(key, start)| {
+            (start..)
+                .zip(tuple)
+                .all(|(n, origin)| of(origin) == Some((key, n)))
+        })
+    };
+    let any = |address| {
+        tuple
+            .iter()
+            .any(|origin| matches!(origin, Origin::Loaded { address: at, .. } if *at == address))
+    };
+    if tuple.contains(&Origin::Unknown) || any(Address::Unknown) {
+        "unknown"
+    } else if tuple
+        .iter()
+        .any(|origin| matches!(origin, Origin::Link { .. }))
+    {
+        "link"
+    } else if any(Address::Uniform)
+        || tuple
+            .iter()
+            .any(|origin| matches!(origin, Origin::Uniform { .. }))
+    {
+        "uniform"
+    } else if ordered(|origin| match origin {
+        Origin::Launch(sgpr) => Some((0, *sgpr)),
+        _ => None,
+    }) {
+        "launch"
+    } else if ordered(|origin| match origin {
+        Origin::Loaded {
+            site,
+            dword,
+            address: Address::Static,
+        } => Some((*site, *dword)),
+        _ => None,
+    }) {
+        "loaded"
+    } else if tuple
+        .iter()
+        .all(|origin| matches!(origin, Origin::Const(_)))
+    {
+        "const"
+    } else {
+        "mixed"
+    }
+}
+
+/// MODE bits 7:0 as the pass follows them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    /// As launched: not known, the same for the whole run.
+    Launch,
+    /// Set by `s_setreg_imm32_b32` to this.
+    Set(u8),
+    /// Different on paths that join here.
+    NotStatic,
+    /// Changed in a way the pass does not follow.
+    Unknown,
+}
+
+impl Mode {
+    fn join(self, other: Mode) -> Mode {
+        match (self, other) {
+            (one, two) if one == two => one,
+            (Mode::Unknown, _) | (_, Mode::Unknown) => Mode::Unknown,
+            _ => Mode::NotStatic,
+        }
+    }
+}
+
+impl fmt::Display for Mode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Mode::Launch => f.write_str("launch"),
+            Mode::Set(bits) => write!(f, "{bits:#04x}"),
+            Mode::NotStatic => f.write_str("not static"),
+            Mode::Unknown => f.write_str("unknown"),
+        }
+    }
+}
+
+/// What the pass knows on entry to a case.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct State {
+    sgprs: Vec<Origin>,
+    scc: Origin,
+    mode: Mode,
+}
+
+impl State {
+    /// At the program's first dword: each SGPR as launched; SCC and the
+    /// mode not known.
+    fn launch() -> State {
+        State {
+            sgprs: (0..SGPRS).map(Origin::Launch).collect(),
+            scc: Origin::Unknown,
+            mode: Mode::Launch,
+        }
+    }
+
+    /// After a call with no callee linked: nothing known.
+    fn unknown() -> State {
+        State {
+            sgprs: vec![Origin::Unknown; SGPRS],
+            scc: Origin::Unknown,
+            mode: Mode::Unknown,
+        }
+    }
+
+    /// Joins `other` into this; whether anything changed.
+    fn join(&mut self, other: &State) -> bool {
+        let before = self.clone();
+        for (mine, theirs) in self.sgprs.iter_mut().zip(&other.sgprs) {
+            *mine = mine.join(theirs);
+        }
+        self.scc = self.scc.join(&other.scc);
+        self.mode = self.mode.join(other.mode);
+        *self != before
+    }
+
+    /// What operand `op` of `inst` reads, a dword each.
+    fn read(&self, inst: &Instruction, op: &Operand) -> Vec<Origin> {
+        let unknown = |count: u8| vec![Origin::Unknown; usize::from(count)];
+        match op.value {
+            Value::Sgpr {
+                first,
+                count,
+                misaligned: false,
+            } => {
+                let first = usize::from(first);
+                (first..first + usize::from(count))
+                    .map(|sgpr| self.sgprs.get(sgpr).cloned().unwrap_or(Origin::Unknown))
+                    .collect()
+            }
+            Value::Sgpr { count, .. } | Value::Ttmp { count, .. } => unknown(count),
+            Value::Special {
+                reg: Special::Null,
+                count,
+            } => vec![Origin::Const(0); usize::from(count)],
+            Value::Special { count, .. } => unknown(count),
+            _ => match Source::of(inst, op) {
+                Ok((Source::Constant(bits), wide)) => {
+                    let dwords = [bits as u32, (bits >> u32::BITS) as u32];
+                    let dwords = if wide { &dwords[..] } else { &dwords[..1] };
+                    dwords.iter().map(|&dword| Origin::Const(dword)).collect()
+                }
+                _ => unknown(1),
+            },
+        }
+    }
+
+    /// Writes `values` to destination `op`, `Unknown` past their end.
+    /// Only SGPRs are followed.
+    fn write(&mut self, op: &Operand, values: impl Iterator<Item = Origin>) {
+        match op.value {
+            Value::Sgpr {
+                first,
+                count,
+                misaligned: false,
+            } => {
+                let first = usize::from(first);
+                let values = values.chain(iter::repeat(Origin::Unknown));
+                for (sgpr, value) in (first..first + usize::from(count)).zip(values) {
+                    if let Some(slot) = self.sgprs.get_mut(sgpr) {
+                        *slot = value;
+                    }
+                }
+            }
+            // Which registers such a write reaches is not established.
+            Value::Sgpr { .. } => self.sgprs.fill(Origin::Unknown),
+            _ => {}
+        }
+    }
+
+    /// The state after `inst`, at dword `at`; `site` is its number when it
+    /// is a scalar load.
+    fn step(&mut self, at: usize, inst: &Instruction, site: Option<usize>) {
+        let name = base_name(inst.info.name);
+        if let Some(site) = site {
+            let address = self.address(inst);
+            if let Some(data) = inst.operand(Field::Sdata) {
+                let loaded = |dword| Origin::Loaded {
+                    site,
+                    dword,
+                    address,
+                };
+                self.write(data, (0..).map(loaded));
+            }
+            return;
+        }
+        let scalar = matches!(
+            inst.encoding,
+            Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk
+        );
+        if scalar && self.scalar(at, inst, name) {
+            return;
+        }
+        self.mode = self.mode_after(inst, name);
+        if INDEXED_WRITES.contains(&name) {
+            self.sgprs.fill(Origin::Unknown);
+        }
+        for dst in destinations(inst) {
+            self.write(dst, iter::empty());
+        }
+        if scalar {
+            // The operation may set SCC; how is not followed.
+            self.scc = Origin::Unknown;
+        }
+    }
+
+    /// The address of scalar load `inst`.
+    fn address(&self, inst: &Instruction) -> Address {
+        let read = |field| {
+            inst.operand(field)
+                .map_or_else(Vec::new, |op| self.read(inst, op))
+        };
+        let (base, offset) = (read(Field::Sbase), read(Field::Soffset));
+        let register = inst.operand(Field::Soffset).is_some_and(|op| {
+            !matches!(
+                op.value,
+                Value::Special {
+                    reg: Special::Null,
+                    ..
+                }
+            )
+        });
+        if !register && matches!(class(&base), "launch" | "loaded" | "const") {
+            Address::Static
+        } else if base.iter().chain(&offset).all(Origin::is_uniform) {
+            Address::Uniform
+        } else {
+            Address::Unknown
+        }
+    }
+
+    /// A scalar operation the pass follows; false for any other.
+    fn scalar(&mut self, at: usize, inst: &Instruction, name: &str) -> bool {
+        let source = |field| inst.operand(field);
+        let Some(dst) = source(Field::Sdst) else {
+            return self.computed(at, inst, name);
+        };
+        if name == CALL_REGISTER || name == CALL_PLACE {
+            let calls = BTreeSet::from([at]);
+            let link = (0..).map(|dword| Origin::Link {
+                calls: calls.clone(),
+                dword,
+            });
+            self.write(dst, link);
+            return true;
+        }
+        let Some(src0) = source(Field::Ssrc0) else {
+            return self.computed(at, inst, name);
+        };
+        if COPIES.contains(&name) {
+            let values = self.read(inst, src0);
+            self.write(dst, values.into_iter());
+        } else if CONDITIONAL_COPIES.contains(&name) {
+            let values = self.selected(at, inst, src0, dst);
+            self.write(dst, values.into_iter());
+        } else if SELECTS.contains(&name) {
+            let Some(src1) = source(Field::Ssrc1) else {
+                return false;
+            };
+            let values = self.selected(at, inst, src0, src1);
+            self.write(dst, values.into_iter());
+        } else {
+            return self.computed(at, inst, name);
+        }
+        true
+    }
+
+    /// A scalar operation the interpreter runs as a function of its
+    /// sources: `Uniform` from uniform sources, else `Unknown`, in its
+    /// destination and, when it sets it, SCC. False for any other.
+    fn computed(&mut self, at: usize, inst: &Instruction, name: &str) -> bool {
+        let pure = PURE.iter().find(|(n, _)| *n == name).map(|(_, op)| *op);
+        if name == MOVE_CONSTANT {
+            let (Some(dst), Ok(constant)) = (inst.operand(Field::Sdst), immediate(inst)) else {
+                return false;
+            };
+            self.write(dst, iter::once(Origin::Const(i32::from(constant) as u32)));
+            return true;
+        }
+        if pure.is_none() && name != EXTRACT_FIELD && !READS_DESTINATION.contains(&name) {
+            return false;
+        }
+        let dst = inst.operand(Field::Sdst);
+        let mut sources: Vec<Origin> = [Field::Ssrc0, Field::Ssrc1]
+            .iter()
+            .filter_map(|&field| inst.operand(field))
+            .chain(dst.filter(|_| READS_DESTINATION.contains(&name)))
+            .flat_map(|op| self.read(inst, op))
+            .collect();
+        if READS_SCC.contains(&name) {
+            sources.push(self.scc.clone());
+        }
+        let uniform = sources.iter().all(Origin::is_uniform);
+        let made = |dword| match uniform {
+            true => Origin::Uniform { at, dword },
+            false => Origin::Unknown,
+        };
+        if let Some(dst) = dst {
+            self.write(dst, (0..).map(made));
+        }
+        if pure.map_or(name == EXTRACT_FIELD, sets_scc) {
+            // SCC is a result of its own, after the destination's dwords.
+            self.scc = made(SCC_DWORD);
+        }
+        true
+    }
+
+    /// What a copy chosen by SCC gives: `first` when SCC is set, `second`
+    /// when not. Where they agree, that; where SCC is the same for the
+    /// whole draw and both are, `Uniform`; else `Unknown`.
+    fn selected(
+        &self,
+        at: usize,
+        inst: &Instruction,
+        first: &Operand,
+        second: &Operand,
+    ) -> Vec<Origin> {
+        let second = self.read(inst, second);
+        let scc = self.scc.is_uniform();
+        let made = |(dword, (one, two)): (usize, (Origin, &Origin))| match (one, two) {
+            (one, two) if one == *two => one,
+            (one, two) if scc && one.is_uniform() && two.is_uniform() => {
+                Origin::Uniform { at, dword }
+            }
+            _ => Origin::Unknown,
+        };
+        let pairs = self.read(inst, first).into_iter().zip(&second);
+        pairs.enumerate().map(made).collect()
+    }
+
+    /// The mode after `inst`.
+    fn mode_after(&self, inst: &Instruction, name: &str) -> Mode {
+        if MODE_IMMEDIATES.contains(&name) {
+            return Mode::Unknown;
+        }
+        if name == REGISTER_FROM_SGPR {
+            return match hardware_register(inst) {
+                Some(bits) if bits.id != MODE_REGISTER => self.mode,
+                _ => Mode::Unknown,
+            };
+        }
+        let Some((bits, literal)) = register_write(inst) else {
+            return self.mode;
+        };
+        if bits.id != MODE_REGISTER {
+            return self.mode;
+        }
+        if bits.offset + bits.size > MODE_BITS {
+            return Mode::Unknown;
+        }
+        // The literal's low `size` bits go to the field (ISA XML).
+        let field = ((1u32 << bits.size) - 1) << bits.offset;
+        let written = literal << bits.offset & field;
+        let whole = (1u32 << MODE_BITS) - 1;
+        match self.mode {
+            _ if field == whole => Mode::Set(written as u8),
+            Mode::Set(old) => Mode::Set((u32::from(old) & !field | written) as u8),
+            _ => Mode::Unknown,
+        }
+    }
+}
+
+/// The dword of a scalar operation's result that SCC is, apart from the
+/// destination's: no destination has this many.
+const SCC_DWORD: usize = usize::MAX;
+
+/// Whether a scalar operation of the interpreter's table sets SCC: each
+/// sets it for every input or for none.
+fn sets_scc(op: Pure) -> bool {
+    op(0, 0, false).1.is_some()
+}
+
+/// The operands `inst` writes: a scalar load's data, none for a SOPK
+/// compare, or the destinations before an instruction's sources. A source
+/// taken for one is only made `Unknown`.
+fn destinations(inst: &Instruction) -> Vec<&Operand> {
+    match inst.encoding {
+        Encoding::Smem => inst.operand(Field::Sdata).into_iter().collect(),
+        Encoding::Sopk if base_name(inst.info.name).starts_with(COMPARE_CONSTANT) => Vec::new(),
+        _ => split(inst).0.iter().collect(),
+    }
+}
+
+/// What reads a register tuple.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Use {
+    /// An image instruction's resource.
+    Image,
+    /// An image instruction's sampler.
+    Sampler,
+    /// A buffer instruction's resource, or a scalar buffer load's.
+    Buffer,
+    /// A scalar load's base address.
+    Address,
+    /// A call's or a jump's target.
+    Jump,
+    /// A copy: what it reads moves on.
+    Copy,
+    /// A scalar operation.
+    Scalar,
+    /// A vector operation: the same value in every lane.
+    Data,
+    /// Anything else.
+    Other,
+}
+
+impl Use {
+    /// Its name in the survey line.
+    fn name(self) -> &'static str {
+        match self {
+            Use::Image => "image",
+            Use::Sampler => "sampler",
+            Use::Buffer => "buffer",
+            Use::Address => "address",
+            Use::Jump => "jump",
+            Use::Copy => "copy",
+            Use::Scalar => "scalar",
+            Use::Data => "data",
+            Use::Other => "other",
+        }
+    }
+
+    /// What reads operand `op` of `inst`.
+    fn of(inst: &Instruction, name: &str, op: &Operand) -> Use {
+        let copy = COPIES.contains(&name) || CONDITIONAL_COPIES.contains(&name);
+        match (inst.encoding, op.field) {
+            (Encoding::Mimg, Field::Srsrc) => Use::Image,
+            (Encoding::Mimg, Field::Ssamp) => Use::Sampler,
+            (Encoding::Mubuf | Encoding::Mtbuf, Field::Srsrc) => Use::Buffer,
+            (Encoding::Smem, Field::Sbase) if name.starts_with("s_buffer_") => Use::Buffer,
+            (Encoding::Smem, Field::Sbase) => Use::Address,
+            (Encoding::Sop1, Field::Ssrc0) if JUMPS.contains(&name) => Use::Jump,
+            (Encoding::Sop1, _) if copy => Use::Copy,
+            (Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk, _) => Use::Scalar,
+            (
+                Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 | Encoding::Vop3p,
+                _,
+            ) => Use::Data,
+            _ => Use::Other,
+        }
+    }
+}
+
+/// The operands `inst` reads, with what reads them.
+fn reads<'a>(inst: &'a Instruction, name: &'a str) -> impl Iterator<Item = (&'a Operand, Use)> {
+    let written = destinations(inst);
+    let reads_destination = READS_DESTINATION.contains(&name) || name == ADD_CONSTANT;
+    inst.operands
+        .iter()
+        .filter(move |op| reads_destination || !written.iter().any(|dst| std::ptr::eq(*dst, *op)))
+        .map(move |op| (op, Use::of(inst, name, op)))
+}
+
+/// The most distinct register tuples a shader names as each kind of
+/// resource, counting only tuples of one launch run, one site's run or
+/// constants (shader resources plan D6, Q14).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Most {
+    /// Buffer descriptors: memory regions.
+    pub regions: usize,
+    /// Image descriptors.
+    pub images: usize,
+    /// Sampler descriptors.
+    pub samplers: usize,
+}
+
+/// What the provenance pass found in a program, counted as the survey
+/// counts (`~A` of `xN` behind a call with no callee linked).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Provenance {
+    /// Each scalar load, as `<mnemonic> <base class> -> <uses>`: the class
+    /// of its base tuple and what reads its dwords, joined by `+`.
+    pub sites: Tally,
+    /// Each resource tuple an instruction reads, as `<kind> <class>`.
+    pub resources: Tally,
+    /// Each call and register jump, as `<mnemonic> <target class>`.
+    pub calls: Tally,
+    /// Each read of a return address by something but a copy or a return,
+    /// as `read by <mnemonic>`.
+    pub links: Tally,
+    /// The mode at each float operation that rounds or runs a stand-in.
+    pub modes: Tally,
+    /// The most distinct static resource tuples.
+    pub most: Most,
+}
+
+/// Runs the pass over `cases`, a survey's.
+pub(crate) fn trace(cases: &BTreeMap<usize, Reached>) -> Provenance {
+    let sites: BTreeMap<usize, usize> = cases
+        .iter()
+        .filter(|(_, reached)| reached.case.inst.as_ref().is_some_and(is_load))
+        .enumerate()
+        .map(|(site, (&at, _))| (at, site))
+        .collect();
+    let states = flow(cases, &sites);
+    let mut found = Provenance::default();
+    let mut used = vec![BTreeSet::new(); sites.len()];
+    let mut bases = Vec::new();
+    let mut distinct: [BTreeSet<Vec<Origin>>; 3] = Default::default();
+    for (at, reached) in cases {
+        let (Some(inst), Some(state)) = (&reached.case.inst, states.get(at)) else {
+            continue;
+        };
+        let assumed = reached.behind == Behind::Call;
+        let name = base_name(inst.info.name);
+        for (op, kind) in reads(inst, name) {
+            let tuple = state.read(inst, op);
+            for origin in tuple.iter().filter(|_| kind != Use::Copy) {
+                if let Origin::Loaded { site, .. } = origin {
+                    used[*site].insert(kind.name());
+                }
+            }
+            let class = class(&tuple);
+            if op.field == Field::Sbase && sites.contains_key(at) {
+                bases.push((*at, inst.info.name, class, assumed));
+            }
+            let returns = name == RETURN && is_return(&tuple);
+            if class == "link" && kind != Use::Copy && !returns {
+                count(&mut found.links, format!("read by {name}"), assumed);
+            }
+            let resource = match kind {
+                Use::Buffer => Some(0),
+                Use::Image => Some(1),
+                Use::Sampler => Some(2),
+                Use::Jump => {
+                    count(&mut found.calls, format!("{name} {class}"), assumed);
+                    None
+                }
+                _ => None,
+            };
+            if let Some(resource) = resource {
+                let kind = kind.name();
+                count(&mut found.resources, format!("{kind} {class}"), assumed);
+                if matches!(class, "launch" | "loaded" | "const") {
+                    distinct[resource].insert(tuple);
+                }
+            }
+        }
+        if name == CALL_PLACE {
+            count(&mut found.calls, format!("{name} place"), assumed);
+        }
+        if rounds(inst, name) {
+            count(&mut found.modes, state.mode.to_string(), assumed);
+        }
+    }
+    for (at, mnemonic, base, assumed) in bases {
+        let uses: Vec<&str> = used[sites[&at]].iter().copied().collect();
+        let uses = if uses.is_empty() {
+            "unused".to_string()
+        } else {
+            uses.join("+")
+        };
+        count(
+            &mut found.sites,
+            format!("{mnemonic} {base} -> {uses}"),
+            assumed,
+        );
+    }
+    let [regions, images, samplers] = distinct.map(|tuples| tuples.len());
+    found.most = Most {
+        regions,
+        images,
+        samplers,
+    };
+    found
+}
+
+/// Whether `inst` is a scalar load: a site.
+fn is_load(inst: &Instruction) -> bool {
+    inst.encoding == Encoding::Smem && loads(inst)
+}
+
+/// Whether `tuple` is one return address whole: its two dwords in order.
+fn is_return(tuple: &[Origin]) -> bool {
+    match tuple {
+        [Origin::Link { calls, dword: 0 }, Origin::Link {
+            calls: same,
+            dword: 1,
+        }] => calls == same,
+        _ => false,
+    }
+}
+
+/// Whether `inst` is a float operation whose result rests on the mode:
+/// one that rounds, or a stand-in's (`float::Basis`).
+fn rounds(inst: &Instruction, name: &str) -> bool {
+    let vector = matches!(
+        inst.encoding,
+        Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3
+    );
+    vector && matches!(lanewise(name), Some((Lanewise::Float(op), _)) if op.basis != Basis::Exact)
+}
+
+/// The state on entry to each case of `cases` that a path from the first
+/// dword reaches; `sites` numbers the scalar loads.
+fn flow(
+    cases: &BTreeMap<usize, Reached>,
+    sites: &BTreeMap<usize, usize>,
+) -> BTreeMap<usize, State> {
+    let mut states = BTreeMap::from([(0, State::launch())]);
+    let mut work = vec![0];
+    while let Some(at) = work.pop() {
+        let (Some(reached), Some(state)) = (cases.get(&at), states.get(&at)) else {
+            continue;
+        };
+        let Some(inst) = &reached.case.inst else {
+            continue;
+        };
+        let mut after = state.clone();
+        after.step(at, inst, sites.get(&at).copied());
+        // What follows a call with no callee is an assumed return.
+        let next = match reached.case.adds() {
+            Behind::Call => State::unknown(),
+            _ => after.clone(),
+        };
+        let edges = reached.successors.iter().map(|&to| (to, &next));
+        for (to, state) in edges.chain(reached.called.map(|to| (to, &after))) {
+            let changed = match states.entry(to) {
+                Entry::Vacant(new) => {
+                    new.insert(state.clone());
+                    true
+                }
+                Entry::Occupied(mut old) => old.get_mut().join(state),
+            };
+            if changed {
+                work.push(to);
+            }
+        }
+    }
+    states
+}
+
+/// The pass's parts of the survey line, each after ` | ` when it holds
+/// something: `sites:`, `resources:`, `calls:`, `link:`, `mode:`, `most:`.
+impl fmt::Display for Provenance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (name, tally) in [
+            ("sites: ", &self.sites),
+            ("resources: ", &self.resources),
+            ("calls: ", &self.calls),
+            ("link: ", &self.links),
+            ("mode: ", &self.modes),
+        ] {
+            tallied(f, name, tally)?;
+        }
+        let Most {
+            regions,
+            images,
+            samplers,
+        } = self.most;
+        if self.most != Most::default() {
+            write!(
+                f,
+                " | most: regions {regions}, images {images}, samplers {samplers}"
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

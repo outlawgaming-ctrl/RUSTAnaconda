@@ -165,6 +165,17 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   count is masked, which bits a byte is, or where `s_bfe_u32`'s second
   source holds the offset and the width: those are from the guide below.
   No text or table of the file is copied into this repository.
+- Use, for the provenance pass of `crates/shader` (`provenance.rs`): the
+  value of `HW_REG_MODE` in the SIMM16 ID field (1); that
+  `S_SETREG_IMM32_B32` writes the low bits of its literal; which scalar
+  instructions take SCC as an implicit input (`S_ADDC_U32`, `S_SUBB_U32`,
+  `S_CSELECT_B32`/`_B64`, `S_CMOV_B32`/`_B64`, `S_CMOVK_I32`) and which
+  take M0 as one for a relatively indexed destination (`S_MOVRELD_B32`/
+  `_B64`, `S_MOVRELSD_2_B32`); and the descriptions of `S_SWAPPC_B64`,
+  `S_CALL_B64`, `S_SETPC_B64`, `S_ROUND_MODE` and `S_DENORM_MODE`; that
+  the `S_CMPK_*` compares read their SDST operand and write only SCC, and
+  that `S_ADDK_I32` adds to its SDST operand. Where `S_CALL_B64` jumps to
+  is from the guide below.
 
 ## AMD "RDNA 2" Instruction Set Architecture reference guide (reference only)
 
@@ -190,6 +201,9 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   bit 5 is ignored. The guide does not say what
   `S_BFE_U32` gives for a width of 32 or more, so the interpreter refuses
   that (`scalar::FIELD_WIDTH`).
+- Use, by opcode entry, for the survey of `crates/shader` (`emit.rs`):
+  `S_CALL_B64` goes to the instruction after it plus its signed immediate
+  in dwords, as a branch does, so a survey walks into that place.
 - The sentence under LLVM llvm-mc above ("no AMD manual text or table was
   read or copied") is about `crates/rdna`'s tables and still holds for
   them.

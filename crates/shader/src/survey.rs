@@ -19,6 +19,7 @@
 //! can reach.
 
 use crate::emit::{reach, Behind, Emitter};
+use crate::provenance::{trace, Provenance};
 use crate::{stop_name, Stop};
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{Hwreg, Image, Instruction, Modifiers, Special, Value};
@@ -77,13 +78,18 @@ pub struct Survey {
     pub exports: Tally,
     /// Each scalar memory load, by mnemonic and the flags of its address.
     pub loads: Tally,
+    /// Where its scalar loads, resources and call targets come from.
+    pub provenance: Provenance,
 }
 
 /// Surveys `program`, run from its first dword as a whole wave.
 pub fn survey(program: &[u32]) -> Survey {
     let mut emitter = Emitter::surveying(program);
     let cases = reach(&mut emitter);
-    let mut found = Survey::default();
+    let mut found = Survey {
+        provenance: trace(&cases),
+        ..Survey::default()
+    };
     for reached in cases.values() {
         let case = &reached.case;
         let assumed = reached.behind == Behind::Call;
@@ -141,7 +147,7 @@ pub fn survey(program: &[u32]) -> Survey {
 }
 
 /// One more of `kind` in `tally`.
-fn count(tally: &mut Tally, kind: String, assumed: bool) {
+pub(crate) fn count(tally: &mut Tally, kind: String, assumed: bool) {
     let count = tally.entry(kind).or_default();
     count.all += 1;
     count.assumed += u32::from(assumed);
@@ -174,17 +180,28 @@ fn flags(kind: &mut String, named: &[(bool, &str)]) {
 
 /// The `(id, offset, size, literal)` of an `s_setreg_imm32_b32`.
 fn set_register(inst: &Instruction) -> Option<String> {
+    let (Hwreg { id, offset, size }, literal) = register_write(inst)?;
+    Some(format!("({id}, {offset}, {size}, {literal:#x})"))
+}
+
+/// The bits an `s_setreg_imm32_b32` writes, and its literal.
+pub(crate) fn register_write(inst: &Instruction) -> Option<(Hwreg, u32)> {
     if base_name(inst.info.name) != SET_REGISTER {
         return None;
     }
-    let value = |field| inst.operand(field).map(|operand| &operand.value);
-    let (Some(Value::Imm(bits)), Some(Value::Literal(literal))) =
-        (value(Field::Imm), value(Field::Literal))
-    else {
-        return None;
-    };
-    let Hwreg { id, offset, size } = Hwreg::of(u16::try_from(*bits).ok()?);
-    Some(format!("({id}, {offset}, {size}, {literal:#x})"))
+    match inst.operand(Field::Literal).map(|operand| &operand.value) {
+        Some(Value::Literal(literal)) => Some((hardware_register(inst)?, *literal)),
+        _ => None,
+    }
+}
+
+/// The hardware register bits an `s_setreg` or `s_getreg` immediate
+/// names; none for an immediate wider than the field.
+pub(crate) fn hardware_register(inst: &Instruction) -> Option<Hwreg> {
+    match inst.operand(Field::Imm).map(|operand| &operand.value) {
+        Some(Value::Imm(bits)) => Some(Hwreg::of(u16::try_from(*bits).ok()?)),
+        _ => None,
+    }
 }
 
 /// An image instruction's mnemonic, dimension number and flags.
@@ -210,7 +227,7 @@ fn image_kind(inst: &Instruction, image: &Image) -> String {
 
 /// Whether SMEM instruction `inst` loads: it has a base and a data
 /// register, which the cache invalidations and timers do not.
-fn loads(inst: &Instruction) -> bool {
+pub(crate) fn loads(inst: &Instruction) -> bool {
     [Field::Sbase, Field::Sdata]
         .iter()
         .all(|&field| inst.operand(field).is_some())
@@ -293,17 +310,22 @@ impl fmt::Display for Survey {
             ("exp: ", &self.exports),
             ("load: ", &self.loads),
         ] {
-            let counts = tally.iter().map(|(kind, count)| {
-                let assumed = match count.assumed {
-                    0 => String::new(),
-                    assumed => format!("~{assumed}"),
-                };
-                format!("{kind} x{}{assumed}", count.all)
-            });
-            listed(f, name, MOST_KINDS, counts)?;
+            tallied(f, name, tally)?;
         }
-        Ok(())
+        write!(f, "{}", self.provenance)
     }
+}
+
+/// The first kinds of `tally` with their counts, as a part named `name`.
+pub(crate) fn tallied(f: &mut fmt::Formatter<'_>, name: &str, tally: &Tally) -> fmt::Result {
+    let counts = tally.iter().map(|(kind, count)| {
+        let assumed = match count.assumed {
+            0 => String::new(),
+            assumed => format!("~{assumed}"),
+        };
+        format!("{kind} x{}{assumed}", count.all)
+    });
+    listed(f, name, MOST_KINDS, counts)
 }
 
 #[cfg(test)]

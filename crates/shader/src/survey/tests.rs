@@ -135,7 +135,7 @@ fn what_is_reached_only_behind_an_unlinked_call_is_an_assumed_return() {
     assert_eq!(found.first_stops.len(), 1);
     assert!(found
         .to_string()
-        .ends_with("s_swappc_b64 x1; v_exp_f32_e32 x2~1"));
+        .contains(" | stops: s_swappc_b64 x1; v_exp_f32_e32 x2~1 | "));
 
     // A branch around the call: what follows is reached without it too,
     // so it is no assumed return, though the path by the call is walked
@@ -347,6 +347,19 @@ fn a_call_to_a_place_in_the_program_is_a_call_too() {
         found.stops,
         tally([one("s_call_b64", 0), one("v_exp_f32_e32", 1)])
     );
+    // The place it names is walked too, behind its refusal: the callee's
+    // registers are the caller's, so it is no assumed return.
+    let found = survey(&[CALL_PLACE, ENDPGM, FLOAT_EXP, ENDPGM]);
+    assert_eq!(found.reached, 4);
+    assert_eq!(
+        found.stops,
+        tally([one("s_call_b64", 0), one("v_exp_f32_e32", 0)])
+    );
+    // A place outside the program is not.
+    let outside = CALL_PLACE | 0x10;
+    let found = survey(&[outside, ENDPGM]);
+    assert_eq!(found.reached, 2);
+    assert_eq!(found.stops, tally([one("s_call_b64", 0)]));
 }
 
 #[test]

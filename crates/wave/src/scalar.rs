@@ -22,6 +22,22 @@ pub const FIELD_WIDTH: Refusal =
 /// The opcode that multiplies its destination by its immediate, and so
 /// reads the destination.
 pub const MULTIPLY_CONSTANT: &str = "s_mulk_i32";
+/// The opcode that writes its sign-extended immediate.
+pub const MOVE_CONSTANT: &str = "s_movk_i32";
+/// The bit field extract the interpreter runs.
+pub const EXTRACT_FIELD: &str = "s_bfe_u32";
+/// The moves made when SCC is set, of a dword and of two.
+pub const CONDITIONAL_MOVE: &str = "s_cmov_b32";
+/// See [`CONDITIONAL_MOVE`].
+pub const CONDITIONAL_MOVE_64: &str = "s_cmov_b64";
+/// The opcodes that clear one bit of their destination, and so read it.
+pub const CLEAR_BIT: &str = "s_bitset0_b32";
+/// See [`CLEAR_BIT`].
+pub const CLEAR_BIT_64: &str = "s_bitset0_b64";
+/// The opcodes that set one bit of their destination, and so read it.
+pub const SET_BIT: &str = "s_bitset1_b32";
+/// See [`SET_BIT`].
+pub const SET_BIT_64: &str = "s_bitset1_b64";
 
 /// The bits of `s_bfe_u32`'s second source that hold the field's first
 /// bit: 4:0, as the opcode's own entry in the vendor's guide has it. Bit 5
@@ -262,12 +278,12 @@ impl Wave64 {
             return self.exec_op(inst, *op, *saved);
         }
         match name {
-            "s_movk_i32" => return self.move_constant(inst),
+            MOVE_CONSTANT => return self.move_constant(inst),
             MULTIPLY_CONSTANT => return self.multiply_constant(inst),
-            "s_bfe_u32" => return self.extract_field(inst),
-            "s_cmov_b32" | "s_cmov_b64" => return self.conditional_move(inst),
-            "s_bitset0_b32" | "s_bitset0_b64" => return self.set_bit(inst, false),
-            "s_bitset1_b32" | "s_bitset1_b64" => return self.set_bit(inst, true),
+            EXTRACT_FIELD => return self.extract_field(inst),
+            CONDITIONAL_MOVE | CONDITIONAL_MOVE_64 => return self.conditional_move(inst),
+            CLEAR_BIT | CLEAR_BIT_64 => return self.set_bit(inst, false),
+            SET_BIT | SET_BIT_64 => return self.set_bit(inst, true),
             _ => {}
         }
         let (_, op) = PURE

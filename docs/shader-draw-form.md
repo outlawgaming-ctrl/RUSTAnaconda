@@ -1058,7 +1058,8 @@ Runs happen on the owner's machine, and their logs stay out of git.
 
 ## 10. The survey: what a shader holds behind its first stops
 
-Status: built, compiled and unit tested. Not run in the game.
+Status: built, compiled and unit tested, the provenance parts too. Not run
+in the game.
 
 Lowering follows only what a wave can reach, and an instruction that stops
 every wave has no successor. So the `stops at:` list of a shader's line is
@@ -1082,8 +1083,10 @@ on the title's shaders rests on what they hold.
   register, and the path itself assumes the callee returns to the next
   dword: such a finding is an **assumed return**, counted apart, and void
   until the callee is linked. A case reached both behind the call and
-  without it is not one. The survey does not walk into the place
-  `s_call_b64` names.
+  without it is not one. The survey also walks into the place
+  `s_call_b64` names, when it is in the program: that code is behind the
+  call's refusal, but its registers are the caller's, so it is no assumed
+  return.
 - **Where it is logged.** Only in a run with `ANACONDA_SHADER_SURVEY=1`
   (§9.7); without it no survey is made. One `[shader]` line the first time
   a shader's code is seen in the run, before that shader's first line, so a
@@ -1094,7 +1097,7 @@ on the title's shaders rests on what they hold.
 The line, with each part after the first left out when it holds nothing:
 
 ```
-[shader] <Stage> shader of <bytes> bytes: survey: hardware stage <n>, <n> dwords, <n> instructions reached | first stops: <stop>; <stop> | stops: <name> xN; ... | setreg: <tuple> xN; ... | image: <form> xN; ... | exp: <form> xN; ... | load: <form> xN; ...
+[shader] <Stage> shader of <bytes> bytes: survey: hardware stage <n>, <n> dwords, <n> instructions reached | first stops: <stop>; <stop> | stops: <name> xN; ... | setreg: <tuple> xN; ... | image: <form> xN; ... | exp: <form> xN; ... | load: <form> xN; ... | sites: <load> <class> -> <uses> xN; ... | resources: <kind> <class> xN; ... | calls: <call> <class> xN; ... | link: read by <mnemonic> xN; ... | mode: <mode> xN; ... | most: regions <n>, images <n>, samplers <n>
 ```
 
 - A count is `xN`, followed by `~A` when `A` of the `N` are assumed
@@ -1133,3 +1136,71 @@ The line, with each part after the first left out when it holds nothing:
   immediate offset), `misaligned` (a register tuple on a register it
   cannot start on), or `plain` for none.
 - Each tally lists at most 48 kinds, then `and <n> more`.
+
+### 10.1 Provenance: where scalar loads, resources and calls come from
+
+The parts from `sites:` on come from one dataflow pass
+(`provenance.rs`, the shader resources plan's D2 and D5) over the cases
+the survey reaches. It is a report: lowering does not read it.
+
+- **Values.** Each SGPR dword at each case holds one of: `launch` (the
+  launch block's SGPR, unchanged), a constant, `loaded` (a dword of a
+  scalar load, a *site*, numbered in dword order), `link` (the return
+  address a call wrote), `uniform` (computed by scalar operations from the
+  values before, so the same for the whole draw but no chain of loads), or
+  `unknown`. Copies (`s_mov_b32`, `s_mov_b64`) carry a value; where paths
+  join, equal values stay, two return addresses merge into one of both
+  calls, and anything else is `unknown`. A `uniform` value names the
+  instruction that made it, so two computations that meet are `unknown`.
+- **Sites.** A site's dwords carry its address: a static chain (plan D1)
+  when its base is one run of launch SGPRs, of a static site's dwords or
+  constants and it has no offset register; `uniform` when every dword of
+  base and offset register is the same for the whole draw; else
+  `unknown`. A tuple holding such a dword has that class, and its reads
+  are still uses of the site. One site's dword that meets itself through
+  two addresses keeps the less known, so a load whose base a loop changes
+  is `unknown`.
+- **What is followed.** A scalar operation is `uniform` only when the
+  interpreter runs it as a function of its sources (`scalar::PURE`,
+  `s_mulk_i32`, `s_bfe_u32`, `s_bitset*`) and every source is; SCC is a
+  source where the ISA names it as an implicit input (`s_addc_u32`,
+  `s_subb_u32`, the selects and `s_cmov*`), and is followed itself. The
+  SOPK compares (`s_cmpk_*`) read their SDST operand and write only SCC;
+  `s_addk_i32` reads it before it writes it. VCC,
+  EXEC and M0 are not followed, so what is read from them is `unknown`, as
+  is anything a vector instruction or a scalar operation not listed
+  writes. A write to a misaligned tuple or through an M0 index
+  (`s_movreld*`, `s_movrelsd_2_b32`) makes every SGPR `unknown`. Behind a
+  call with no callee linked every register and the mode are `unknown`,
+  and the findings there are assumed returns (`~A`).
+- **Mode.** MODE bits 7:0 start as `launch` (not known). An
+  `s_setreg_imm32_b32` of register 1 (MODE) that writes bits 0 to 7 sets
+  them; one inside them changes a known value and makes a launch one
+  `unknown`; one that reaches above bit 7, an `s_setreg_b32` of MODE,
+  `s_round_mode` and `s_denorm_mode` make it `unknown`. Writes to other
+  registers leave it. Different values on joining paths are `not static`.
+
+The parts, each left out when it holds nothing; a class of a register
+tuple is `launch` or `loaded` for one run of launch SGPRs or of one site's
+dwords in order, `const`, `uniform`, `link`, `unknown`, or `mixed` for
+other static values (as a site's dwords with one overwritten):
+
+- **sites:** each scalar load as `<mnemonic> <class of its base> ->
+  <uses>`, the uses of its dwords joined by `+`: `image` and `sampler` (an
+  image instruction's resource and sampler), `buffer` (a buffer
+  instruction's resource or a scalar buffer load's), `address` (a scalar
+  load's base: a pointer chain), `jump` (a call's or jump's target),
+  `scalar` (a scalar operation: plan Q11), `data` (a vector operation),
+  `other`, or `unused`. A copy is no use.
+- **resources:** each resource tuple an instruction reads, as `image`,
+  `sampler` or `buffer` and its class (`loaded` for an image or sampler is
+  one whole site run).
+- **calls:** each `s_swappc_b64` and `s_setpc_b64` with the class of its
+  target (`link` for a return), and each `s_call_b64` as `place`.
+- **link:** each read of a return address by anything but a copy or a
+  return, as `read by <mnemonic>` (the plan's `LINK_READ`).
+- **mode:** the mode, as above or its byte in hex, at each float operation
+  whose result rests on it (one that rounds or runs a stand-in,
+  `float::Basis`).
+- **most:** the distinct tuples of class `launch`, `loaded` or `const`
+  used as buffer resources (regions), images and samplers.

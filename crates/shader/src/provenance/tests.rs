@@ -1,0 +1,540 @@
+//! Programs here are hand-assembled from the encodings' field tables
+//! (`anaconda_rdna::layout`); `each_word_is_the_instruction_meant` checks
+//! the text every word decodes to.
+
+use super::*;
+use crate::emit::{reach, Emitter};
+use crate::{survey, Count};
+use anaconda_rdna::{decode_wave, Wave};
+
+/// `s_endpgm`.
+const ENDPGM: &[u32] = &[0xbf81_0000];
+/// `s_nop 0`.
+const NOP: &[u32] = &[0xbf80_0000];
+/// `s_cbranch_scc1 1`: past the one-dword instruction after it.
+const SKIP_ONE: &[u32] = &[0xbf85_0001];
+/// `s_cbranch_scc1 2`: past the two dwords after it.
+const SKIP_TWO: &[u32] = &[0xbf85_0002];
+/// `s_mov_b64 s[20:21], s[2:3]`.
+const COPY_PAIR: &[u32] = &[0xbe94_0402];
+/// `s_mov_b32 s9, 0`.
+const ZERO_S9: &[u32] = &[0xbe89_0380];
+/// `s_mov_b32 s3, s9`.
+const S9_TO_S3: &[u32] = &[0xbe83_0309];
+/// `s_add_u32 s2, s2, 16`.
+const ADD: &[u32] = &[0x8002_9002];
+/// `s_addc_u32 s2, s2, 16`: it adds SCC.
+const ADD_CARRY: &[u32] = &[0x8202_9002];
+/// `s_cselect_b32 s2, s2, s3`.
+const SELECT: &[u32] = &[0x8502_0302];
+/// `s_cmov_b32 s2, s3`.
+const CONDITIONAL_COPY: &[u32] = &[0xbe82_0503];
+/// `s_cmp_eq_u32 s2, 0`.
+const COMPARE: &[u32] = &[0xbf06_8002];
+/// `s_cmpk_eq_u32 s2, 0x0`: it reads s2 and writes SCC only.
+const COMPARE_CONSTANT_S2: &[u32] = &[0xb482_0000];
+/// `s_addk_i32 s30, 0x4`: it reads s30 too.
+const ADD_CONSTANT_LINK: &[u32] = &[0xb79e_0004];
+/// `s_add_u32 s0, s0, 1`.
+const COUNT_S0: &[u32] = &[0x8000_8100];
+/// `s_cmp_lg_u32 s0, 8`.
+const COMPARE_S0: &[u32] = &[0xbf07_8800];
+/// `s_cbranch_scc1 65533`: back three dwords before the next (-3).
+const BACK_THREE: &[u32] = &[0xbf85_fffd];
+/// `s_cbranch_scc1 65531`: back five (-5).
+const BACK_FIVE: &[u32] = &[0xbf85_fffb];
+/// `s_movk_i32 s2, 0x10`.
+const CONSTANT_S2: &[u32] = &[0xb002_0010];
+/// `s_getpc_b64 s[2:3]`.
+const GET_PC: &[u32] = &[0xbe82_1f00];
+/// `s_movreld_b32 s2, s0`.
+const INDEXED: &[u32] = &[0xbe82_3000];
+/// `s_and_saveexec_b64 s[2:3], vcc`.
+const SAVE_EXEC: &[u32] = &[0xbe82_246a];
+/// `s_and_saveexec_b64 s[4:5], vcc`: it sets SCC from EXEC.
+const SAVE_EXEC_4: &[u32] = &[0xbe84_246a];
+/// `s_branch 1`.
+const JUMP_ONE: &[u32] = &[0xbf82_0001];
+/// `v_readfirstlane_b32 s2, v0`.
+const FIRST_LANE: &[u32] = &[0x7e04_0500];
+/// `v_readfirstlane_b32 s9, v0`.
+const FIRST_LANE_S9: &[u32] = &[0x7e12_0500];
+/// `v_mov_b32_e32 v1, s8`.
+const VECTOR_COPY: &[u32] = &[0x7e02_0208];
+/// `v_add_f32_e32 v1, s8, v1`: it rounds.
+const FLOAT_ADD: &[u32] = &[0x0602_0208];
+/// `s_load_dwordx2 s[2:3], s[2:3], null`: offset 0, no offset register.
+const POINTER: &[u32] = &[0xf404_0081, 0xfa00_0000];
+/// `s_load_dwordx2 s[2:3], s[2:3], s9`: an offset register.
+const POINTER_OFFSET_S9: &[u32] = &[0xf404_0081, 0x1200_0000];
+/// `s_load_dwordx8 s[8:15], s[20:21], null`.
+const LOAD_8: &[u32] = &[0xf40c_020a, 0xfa00_0000];
+/// `s_load_dwordx4 s[16:19], s[20:21], 0x20`.
+const LOAD_4: &[u32] = &[0xf408_040a, 0xfa00_0020];
+/// `s_load_dwordx16 s[8:23], s[2:3], null`.
+const LOAD_16: &[u32] = &[0xf410_0201, 0xfa00_0000];
+/// `s_load_dwordx4 s[4:7], s[2:3], 0x20`, its data register encoded as
+/// s5, which no tuple of four starts on.
+const LOAD_MISALIGNED: &[u32] = &[0xf408_0141, 0xfa00_0020];
+/// `s_buffer_load_dword s24, s[16:19], null`.
+const BUFFER_SCALAR: &[u32] = &[0xf420_0608, 0xfa00_0000];
+/// `buffer_load_dword v1, v0, s[8:11], 0 offen`.
+const BUFFER_VECTOR: &[u32] = &[0xe030_1000, 0x8002_0100];
+/// `image_sample v[0:3], v[4:5], s[8:15], s[16:19] dmask:0xf` of a 2D
+/// image.
+const SAMPLE: &[u32] = &[0xf080_0f08, 0x0082_0004];
+/// `s_swappc_b64 s[30:31], s[2:3]`.
+const CALL_LOADED: &[u32] = &[0xbe9e_2102];
+/// `s_swappc_b64 s[30:31], s[8:9]`.
+const CALL_LAUNCHED: &[u32] = &[0xbe9e_2108];
+/// `s_call_b64 s[30:31], 1`.
+const CALL_PLACE_1: &[u32] = &[0xbb1e_0001];
+/// `s_call_b64 s[30:31], 2`.
+const CALL_PLACE_2: &[u32] = &[0xbb1e_0002];
+/// `s_setpc_b64 s[30:31]`.
+const RETURN_30: &[u32] = &[0xbe80_201e];
+/// `s_add_u32 s0, s30, 4`.
+const ADD_LINK: &[u32] = &[0x8000_841e];
+/// `s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 8), 0xf0`.
+const MODE_F0: &[u32] = &[0xba80_3801, 0x0000_00f0];
+/// `s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 2), 1`.
+const MODE_ROUND_1: &[u32] = &[0xba80_0801, 0x0000_0001];
+/// `s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 10), 0`.
+const MODE_WIDE: &[u32] = &[0xba80_4801, 0x0000_0000];
+/// `s_setreg_imm32_b32 hwreg(HW_REG_TRAPSTS, 0, 8), 0`.
+const TRAP_STATUS: &[u32] = &[0xba80_3803, 0x0000_0000];
+/// `s_setreg_b32 hwreg(HW_REG_MODE, 0, 8), s0`.
+const MODE_FROM_SGPR: &[u32] = &[0xb980_3801];
+/// `s_round_mode 0x1`.
+const ROUND_MODE: &[u32] = &[0xbfa4_0001];
+
+#[test]
+fn each_word_is_the_instruction_meant() {
+    for (words, text) in [
+        (COPY_PAIR, "s_mov_b64 s[20:21], s[2:3]"),
+        (ZERO_S9, "s_mov_b32 s9, 0"),
+        (S9_TO_S3, "s_mov_b32 s3, s9"),
+        (ADD, "s_add_u32 s2, s2, 16"),
+        (ADD_CARRY, "s_addc_u32 s2, s2, 16"),
+        (SELECT, "s_cselect_b32 s2, s2, s3"),
+        (CONDITIONAL_COPY, "s_cmov_b32 s2, s3"),
+        (COMPARE, "s_cmp_eq_u32 s2, 0"),
+        (COMPARE_CONSTANT_S2, "s_cmpk_eq_u32 s2, 0x0"),
+        (ADD_CONSTANT_LINK, "s_addk_i32 s30, 0x4"),
+        (COUNT_S0, "s_add_u32 s0, s0, 1"),
+        (COMPARE_S0, "s_cmp_lg_u32 s0, 8"),
+        (BACK_THREE, "s_cbranch_scc1 65533"),
+        (BACK_FIVE, "s_cbranch_scc1 65531"),
+        (CONSTANT_S2, "s_movk_i32 s2, 0x10"),
+        (GET_PC, "s_getpc_b64 s[2:3]"),
+        (INDEXED, "s_movreld_b32 s2, s0"),
+        (SAVE_EXEC, "s_and_saveexec_b64 s[2:3], vcc"),
+        (SAVE_EXEC_4, "s_and_saveexec_b64 s[4:5], vcc"),
+        (JUMP_ONE, "s_branch 1"),
+        (FIRST_LANE, "v_readfirstlane_b32 s2, v0"),
+        (FIRST_LANE_S9, "v_readfirstlane_b32 s9, v0"),
+        (VECTOR_COPY, "v_mov_b32_e32 v1, s8"),
+        (FLOAT_ADD, "v_add_f32_e32 v1, s8, v1"),
+        (POINTER, "s_load_dwordx2 s[2:3], s[2:3], null"),
+        (POINTER_OFFSET_S9, "s_load_dwordx2 s[2:3], s[2:3], s9"),
+        (LOAD_8, "s_load_dwordx8 s[8:15], s[20:21], null"),
+        (LOAD_4, "s_load_dwordx4 s[16:19], s[20:21], 0x20"),
+        (LOAD_16, "s_load_dwordx16 s[8:23], s[2:3], null"),
+        (LOAD_MISALIGNED, "s_load_dwordx4 s[4:7], s[2:3], 0x20"),
+        (BUFFER_SCALAR, "s_buffer_load_dword s24, s[16:19], null"),
+        (BUFFER_VECTOR, "buffer_load_dword v1, v0, s[8:11], 0 offen"),
+        (
+            SAMPLE,
+            "image_sample v[0:3], v[4:5], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
+        ),
+        (CALL_LOADED, "s_swappc_b64 s[30:31], s[2:3]"),
+        (CALL_LAUNCHED, "s_swappc_b64 s[30:31], s[8:9]"),
+        (CALL_PLACE_1, "s_call_b64 s[30:31], 1"),
+        (CALL_PLACE_2, "s_call_b64 s[30:31], 2"),
+        (RETURN_30, "s_setpc_b64 s[30:31]"),
+        (ADD_LINK, "s_add_u32 s0, s30, 4"),
+        (MODE_F0, "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 8), 0xf0"),
+        (
+            MODE_ROUND_1,
+            "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 2), 1",
+        ),
+        (MODE_WIDE, "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 10), 0"),
+        (
+            TRAP_STATUS,
+            "s_setreg_imm32_b32 hwreg(HW_REG_TRAPSTS, 0, 8), 0",
+        ),
+        (MODE_FROM_SGPR, "s_setreg_b32 hwreg(HW_REG_MODE, 0, 8), s0"),
+        (ROUND_MODE, "s_round_mode 0x1"),
+    ] {
+        let (inst, dwords) = decode_wave(words, 0, Wave::Wave64).unwrap();
+        assert_eq!(inst.to_string(), text);
+        assert_eq!(dwords, words.len(), "{text}");
+    }
+    // The register `MODE_REGISTER` names is the one the mode writes name.
+    let (inst, _) = decode_wave(MODE_F0, 0, Wave::Wave64).unwrap();
+    assert_eq!(hardware_register(&inst).unwrap().id, MODE_REGISTER);
+}
+
+/// What the pass finds in the program of `parts`.
+fn traced(parts: &[&[u32]]) -> Provenance {
+    survey(&parts.concat()).provenance
+}
+
+/// One of each kind, none behind a call.
+fn once<const N: usize>(kinds: [&str; N]) -> Tally {
+    kinds
+        .into_iter()
+        .map(|kind| (kind.to_string(), Count { all: 1, assumed: 0 }))
+        .collect()
+}
+
+/// The class of the base of the program's last scalar load.
+fn base(parts: &[&[u32]]) -> String {
+    let sites = traced(parts).sites;
+    let last = sites.keys().find(|kind| kind.starts_with("s_load_dwordx2"));
+    last.expect("a site").split(' ').nth(1).unwrap().to_string()
+}
+
+#[test]
+fn a_straight_chain_names_its_load_its_base_and_its_reader() {
+    let found = traced(&[LOAD_8, SAMPLE, ENDPGM]);
+    assert_eq!(found.sites, once(["s_load_dwordx8 launch -> image"]));
+    assert_eq!(found.resources, once(["image loaded", "sampler launch"]));
+    assert_eq!(
+        found.most,
+        Most {
+            regions: 0,
+            images: 1,
+            samplers: 1
+        }
+    );
+    assert_eq!(found.calls, Tally::new());
+    assert_eq!(found.links, Tally::new());
+}
+
+#[test]
+fn a_pointer_chain_is_a_site_whose_base_is_a_site() {
+    let found = traced(&[POINTER, LOAD_16, SAMPLE, ENDPGM]);
+    assert_eq!(
+        found.sites,
+        once([
+            "s_load_dwordx16 loaded -> image+sampler",
+            "s_load_dwordx2 launch -> address",
+        ])
+    );
+    // The image is dwords 0 to 7 of the second site, the sampler 8 to 11.
+    assert_eq!(found.resources, once(["image loaded", "sampler loaded"]));
+    // A copy carries the value: the base is still the first site's.
+    let found = traced(&[COPY_PAIR, LOAD_8, LOAD_4, BUFFER_SCALAR, ENDPGM]);
+    assert_eq!(
+        found.sites,
+        once([
+            "s_buffer_load_dword loaded -> unused",
+            "s_load_dwordx4 launch -> buffer",
+            "s_load_dwordx8 launch -> unused",
+        ])
+    );
+    assert_eq!(found.resources, once(["buffer loaded"]));
+    assert_eq!(found.most.regions, 1);
+}
+
+#[test]
+fn equal_values_merge_and_different_ones_are_unknown() {
+    assert_eq!(base(&[SKIP_ONE, NOP, POINTER, ENDPGM]), "launch");
+    // s3 is launch SGPR 3 on one path and 9 on the other.
+    assert_eq!(base(&[SKIP_ONE, S9_TO_S3, POINTER, ENDPGM]), "unknown");
+    // The same constant on both paths stays one.
+    assert_eq!(
+        base(&[
+            ZERO_S9,
+            SKIP_ONE,
+            ZERO_S9,
+            S9_TO_S3,
+            CONSTANT_S2,
+            POINTER,
+            ENDPGM
+        ]),
+        "const"
+    );
+}
+
+#[test]
+fn an_overwritten_or_misaligned_dword_breaks_a_run() {
+    let found = traced(&[LOAD_8, ZERO_S9, SAMPLE, ENDPGM]);
+    assert_eq!(found.resources, once(["image mixed", "sampler launch"]));
+    // No longer one site's run: not counted among the distinct images.
+    assert_eq!(found.most.images, 0);
+    // Which registers a misaligned tuple writes is not established.
+    let found = traced(&[LOAD_MISALIGNED, SAMPLE, ENDPGM]);
+    assert_eq!(found.resources, once(["image unknown", "sampler unknown"]));
+}
+
+#[test]
+fn a_tuple_read_two_ways_names_both() {
+    let found = traced(&[LOAD_8, VECTOR_COPY, SAMPLE, ENDPGM]);
+    assert_eq!(found.sites, once(["s_load_dwordx8 launch -> data+image"]));
+    // A copy is no reader: the value moves on.
+    let found = traced(&[LOAD_8, S9_TO_S3, ENDPGM]);
+    assert_eq!(found.sites, once(["s_load_dwordx8 launch -> unused"]));
+    // Read by a scalar operation (Q11), and so a computed base after:
+    // its low dword computed, its high one still the first site's.
+    let found = traced(&[POINTER, ADD, POINTER, ENDPGM]);
+    assert_eq!(
+        found.sites,
+        once([
+            "s_load_dwordx2 launch -> address+scalar",
+            "s_load_dwordx2 uniform -> unused",
+        ])
+    );
+}
+
+#[test]
+fn a_base_through_a_vgpr_is_unknown_and_one_computed_is_uniform() {
+    assert_eq!(base(&[FIRST_LANE, POINTER, ENDPGM]), "unknown");
+    assert_eq!(base(&[ADD, POINTER, ENDPGM]), "uniform");
+    // Two different computations that meet are no one value.
+    assert_eq!(
+        base(&[SKIP_TWO, ADD, JUMP_ONE, ADD, POINTER, ENDPGM]),
+        "unknown"
+    );
+    // One computation before a branch is the same on both paths.
+    assert_eq!(base(&[ADD, SKIP_ONE, NOP, POINTER, ENDPGM]), "uniform");
+    // What is not followed is unknown: the program counter, EXEC, an
+    // indexed write.
+    for unfollowed in [GET_PC, SAVE_EXEC, INDEXED] {
+        assert_eq!(base(&[unfollowed, POINTER, ENDPGM]), "unknown");
+    }
+    assert_eq!(base(&[CONSTANT_S2, POINTER, ENDPGM]), "mixed");
+    // An indexed write may reach any SGPR, not only the one it names.
+    assert_eq!(
+        traced(&[INDEXED, LOAD_8, ENDPGM]).sites,
+        once(["s_load_dwordx8 unknown -> unused"])
+    );
+}
+
+#[test]
+fn what_is_loaded_through_an_address_that_is_no_static_chain_is_not_loaded() {
+    let found = traced(&[FIRST_LANE, POINTER, LOAD_16, SAMPLE, ENDPGM]);
+    assert_eq!(
+        found.sites,
+        once([
+            "s_load_dwordx16 unknown -> image+sampler",
+            "s_load_dwordx2 unknown -> address",
+        ])
+    );
+    assert_eq!(found.resources, once(["image unknown", "sampler unknown"]));
+    assert_eq!(found.most, Most::default());
+    // A computed base, or an offset register, gives values the same for
+    // the whole draw but no chain.
+    for first in [&[ADD, POINTER][..], &[POINTER_OFFSET_S9]] {
+        let found = traced(&[first, &[LOAD_16, SAMPLE, ENDPGM]].concat());
+        assert_eq!(found.resources, once(["image uniform", "sampler uniform"]));
+        assert_eq!(found.most, Most::default());
+    }
+    // An offset register from a lane is no such value.
+    let found = traced(&[FIRST_LANE_S9, POINTER_OFFSET_S9, LOAD_16, SAMPLE, ENDPGM]);
+    assert_eq!(found.resources, once(["image unknown", "sampler unknown"]));
+    // So is what is computed from them.
+    assert_eq!(
+        base(&[FIRST_LANE, POINTER, ADD, POINTER, ENDPGM]),
+        "unknown"
+    );
+}
+
+#[test]
+fn a_loop_ends_and_what_it_changes_is_unknown_at_its_head() {
+    // s0 counts to 8.
+    let program = [COUNT_S0, COMPARE_S0, BACK_THREE, ENDPGM];
+    let head = &states(&program)[&0];
+    assert_eq!(head.sgprs[0], Origin::Unknown);
+    assert_eq!(head.sgprs[1], Origin::Launch(1));
+    // A load whose base the loop changes is no one value.
+    let found = traced(&[ADD, LOAD_16, COMPARE, BACK_FIVE, SAMPLE, ENDPGM]);
+    assert_eq!(
+        found.sites,
+        once(["s_load_dwordx16 unknown -> image+sampler"])
+    );
+    assert_eq!(found.most, Most::default());
+}
+
+#[test]
+fn a_constant_compare_reads_its_register_and_a_constant_add_reads_a_link() {
+    let found = traced(&[POINTER, COMPARE_CONSTANT_S2, POINTER, ENDPGM]);
+    assert_eq!(
+        found.sites,
+        once([
+            "s_load_dwordx2 launch -> address+scalar",
+            "s_load_dwordx2 loaded -> unused",
+        ])
+    );
+    assert_eq!(base(&[COMPARE_CONSTANT_S2, POINTER, ENDPGM]), "launch");
+    let found = traced(&[CALL_PLACE_1, ENDPGM, ADD_CONSTANT_LINK, RETURN_30]);
+    assert_eq!(found.links, once(["read by s_addk_i32"]));
+}
+
+#[test]
+fn a_choice_by_scc_is_uniform_only_when_scc_is() {
+    // At launch SCC is not known.
+    assert_eq!(base(&[SELECT, POINTER, ENDPGM]), "unknown");
+    assert_eq!(base(&[CONDITIONAL_COPY, POINTER, ENDPGM]), "unknown");
+    assert_eq!(base(&[ADD_CARRY, POINTER, ENDPGM]), "unknown");
+    // A compare of uniform values sets it.
+    assert_eq!(base(&[COMPARE, SELECT, POINTER, ENDPGM]), "uniform");
+    assert_eq!(base(&[COMPARE, ADD_CARRY, POINTER, ENDPGM]), "uniform");
+    // A scalar operation the pass does not follow may set SCC.
+    assert_eq!(
+        base(&[COMPARE, SAVE_EXEC_4, SELECT, POINTER, ENDPGM]),
+        "unknown"
+    );
+    assert_eq!(
+        base(&[COMPARE, CONDITIONAL_COPY, POINTER, ENDPGM]),
+        "uniform"
+    );
+}
+
+#[test]
+fn the_scalar_operations_that_read_scc_are_the_tables() {
+    let reads = |op: Pure| {
+        [(1, 0), (0, 1), (u64::from(u32::MAX), 1)]
+            .iter()
+            .any(|&(a, b)| op(a, b, false) != op(a, b, true))
+    };
+    let found: Vec<&str> = PURE
+        .iter()
+        .filter(|(_, op)| reads(*op))
+        .map(|(name, _)| *name)
+        .collect();
+    assert_eq!(found, [&READS_SCC[..], &SELECTS].concat());
+    assert!(!sets_scc(PURE[0].1), "s_mov_b32 leaves SCC alone");
+    assert!(sets_scc(
+        PURE.iter().find(|(n, _)| *n == "s_add_u32").unwrap().1
+    ));
+}
+
+/// The state on entry to each case of the program of `parts`.
+fn states(parts: &[&[u32]]) -> BTreeMap<usize, State> {
+    let program = parts.concat();
+    let mut emitter = Emitter::surveying(&program);
+    let cases = reach(&mut emitter);
+    let sites = BTreeMap::new();
+    flow(&cases, &sites)
+}
+
+#[test]
+fn two_calls_to_one_place_give_it_both_return_addresses() {
+    // Dwords 0 and 1 call dword 3, which returns.
+    let program = [CALL_PLACE_2, CALL_PLACE_1, ENDPGM, RETURN_30];
+    let link = |dword| Origin::Link {
+        calls: BTreeSet::from([0, 1]),
+        dword,
+    };
+    assert_eq!(states(&program)[&3].sgprs[30..32], [link(0), link(1)]);
+    let found = traced(&program);
+    // The second call follows the first: an assumed return.
+    assert_eq!(
+        found.calls,
+        [
+            ("s_call_b64 place".to_string(), Count { all: 2, assumed: 1 }),
+            ("s_setpc_b64 link".to_string(), Count { all: 1, assumed: 0 }),
+        ]
+        .into_iter()
+        .collect()
+    );
+    assert_eq!(found.links, Tally::new());
+}
+
+#[test]
+fn a_return_address_read_by_an_add_is_counted() {
+    let found = traced(&[CALL_PLACE_1, ENDPGM, ADD_LINK, RETURN_30]);
+    assert_eq!(found.links, once(["read by s_add_u32"]));
+}
+
+#[test]
+fn a_call_targets_class_is_named_and_nothing_is_known_behind_it() {
+    let found = traced(&[POINTER, CALL_LOADED, POINTER, ENDPGM]);
+    assert_eq!(found.calls, once(["s_swappc_b64 loaded"]));
+    assert_eq!(
+        found.sites,
+        [
+            (
+                "s_load_dwordx2 launch -> jump".to_string(),
+                Count { all: 1, assumed: 0 }
+            ),
+            (
+                "s_load_dwordx2 unknown -> unused".to_string(),
+                Count { all: 1, assumed: 1 }
+            ),
+        ]
+        .into_iter()
+        .collect()
+    );
+    assert_eq!(
+        traced(&[CALL_LAUNCHED, ENDPGM]).calls,
+        once(["s_swappc_b64 launch"])
+    );
+    // Behind the call the mode is not known either.
+    let found = traced(&[MODE_F0, CALL_LAUNCHED, FLOAT_ADD, ENDPGM]);
+    assert_eq!(
+        found.modes,
+        [("unknown".to_string(), Count { all: 1, assumed: 1 })]
+            .into_iter()
+            .collect()
+    );
+}
+
+#[test]
+fn the_mode_is_followed_through_its_accepted_writes() {
+    let mode = |parts: &[&[u32]]| {
+        let program = [parts, &[FLOAT_ADD, ENDPGM]].concat().concat();
+        let modes = survey(&program).provenance.modes;
+        modes.into_keys().collect::<Vec<_>>().join(", ")
+    };
+    assert_eq!(mode(&[]), "launch");
+    assert_eq!(mode(&[MODE_F0]), "0xf0");
+    // Part of the byte: known only after the whole byte is.
+    assert_eq!(mode(&[MODE_F0, MODE_ROUND_1]), "0xf1");
+    assert_eq!(mode(&[MODE_ROUND_1]), "unknown");
+    // Bits above 7, a register's value, an immediate whose place in MODE
+    // is not established: unknown.
+    for unknown in [MODE_WIDE, MODE_FROM_SGPR, ROUND_MODE] {
+        assert_eq!(mode(&[MODE_F0, unknown]), "unknown");
+    }
+    // Another hardware register leaves it alone.
+    assert_eq!(mode(&[TRAP_STATUS]), "launch");
+    // Set on one path only.
+    assert_eq!(mode(&[SKIP_TWO, MODE_F0]), "not static");
+    // An exact float operation does not rest on the mode.
+    assert_eq!(traced(&[VECTOR_COPY, ENDPGM]).modes, Tally::new());
+}
+
+#[test]
+fn a_vector_buffer_resource_is_a_region() {
+    let found = traced(&[BUFFER_VECTOR, LOAD_8, BUFFER_VECTOR, ENDPGM]);
+    assert_eq!(found.resources, once(["buffer launch", "buffer loaded"]));
+    assert_eq!(found.most.regions, 2);
+}
+
+#[test]
+fn the_parts_are_in_the_survey_line() {
+    let program = [
+        MODE_F0,
+        LOAD_8,
+        SAMPLE,
+        FLOAT_ADD,
+        CALL_PLACE_1,
+        ENDPGM,
+        ADD_LINK,
+        RETURN_30,
+    ]
+    .concat();
+    let line = survey(&program).to_string();
+    let parts = " | sites: s_load_dwordx8 launch -> data+image x1 | resources: image loaded x1; \
+                 sampler launch x1 | calls: s_call_b64 place x1; s_setpc_b64 link x1 | link: \
+                 read by s_add_u32 x1 | mode: 0xf0 x1 | most: regions 0, images 1, samplers 1";
+    assert!(line.ends_with(parts), "{line}");
+    // A program with nothing to say adds nothing.
+    assert_eq!(
+        survey(&[ENDPGM].concat()).to_string(),
+        "1 instructions reached"
+    );
+}
