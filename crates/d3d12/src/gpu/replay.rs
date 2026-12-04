@@ -40,6 +40,7 @@ use anaconda_memory::list::{
 };
 use std::collections::HashSet;
 use std::mem::{offset_of, size_of, ManuallyDrop};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
@@ -286,6 +287,18 @@ pub struct Arguments {
     /// [`PLACEHOLDER_FILL`] before the draw: only for a placeholder draw,
     /// behind `ANACONDA_PLACEHOLDER_FILL`.
     pub fill: bool,
+}
+
+/// Lines [`log_some`] prints in a run, at most.
+const LOGGED_MOST: u32 = 64;
+
+/// Logs `line`, for the first [`LOGGED_MOST`] calls of a run only: what
+/// the replay recorded into its host lists, for a run's notes.
+fn log_some(line: String) {
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    if LOGGED.fetch_add(1, Ordering::Relaxed) < LOGGED_MOST {
+        eprintln!("[graphics] replay: {line}");
+    }
 }
 
 /// The colour `ANACONDA_PLACEHOLDER_FILL` fills a placeholder target with:
@@ -729,6 +742,12 @@ impl Host for Recorder<'_> {
             list.IASetPrimitiveTopology(topology);
             if let Some(&view) = targets.first().filter(|_| arguments.fill) {
                 list.ClearRenderTargetView(view, &PLACEHOLDER_FILL, None);
+                if let Some(first) = draw.targets.first() {
+                    log_some(format!(
+                        "placeholder fill of target resource {:#x} before a draw of description {}",
+                        first.view.resource, draw.description
+                    ));
+                }
             }
             match indices {
                 // The base vertex is 0: the decode refuses any other.
@@ -757,6 +776,10 @@ impl Host for Recorder<'_> {
         // SAFETY: the list is open; the view is the resolver's, live and in
         // the render target state (see `Resolve`).
         unsafe { list.ClearRenderTargetView(view, &clear.color, None) };
+        log_some(format!(
+            "clear of target resource {:#x} to {:?}",
+            clear.target.view.resource, clear.color
+        ));
         Ok(())
     }
 
