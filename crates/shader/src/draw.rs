@@ -375,7 +375,9 @@ fn stage_fields<'a>(parameters: impl IntoIterator<Item = &'a u8>) -> String {
 /// integer comparisons. A rectangle is drawn as the three corners as
 /// given, then the fourth corner with the pivot's previous and next
 /// corners, each a strip of its own; every vertex carries vertex 0's
-/// parameters and the primitive's `SV_PrimitiveID`. Each
+/// parameters. It hands on the `Vertex` it takes and no `SV_PrimitiveID`,
+/// which no pixel entry reads yet: position and [`PARAMETERS_OUT`]
+/// parameters fill all 32 geometry output registers. Each
 /// [`RectStop`](crate::RectStop) reached is counted in
 /// `RWStructuredBuffer<uint> stops` at UAV register [`GEOMETRY_STOPS`],
 /// one zeroed dword per reason in [`RectStop::slot`](crate::RectStop::slot)
@@ -399,17 +401,12 @@ pub fn rectangle(handed_on: &[u8]) -> String {
 struct Vertex
 {{
 {fields}}};
-
-struct Corner
-{{
-{fields}uint primitive : SV_PrimitiveID;
-}};
 "
     );
     text += RECTANGLE_HELPERS;
     text += "
 [maxvertexcount(6)]
-void main(triangle Vertex v[3], uint primitive : SV_PrimitiveID, inout TriangleStream<Corner> strip)
+void main(triangle Vertex v[3], inout TriangleStream<Vertex> strip)
 {
 uint4 corners[3];
 for (uint i = 0u; i < 3u; i++)
@@ -425,8 +422,7 @@ if (!rect.drawn)
 {
 return;
 }
-Corner out_corner;
-out_corner.primitive = primitive;
+Vertex out_corner;
 ";
     for n in handed_on {
         let _ = writeln!(text, "out_corner.param{n} = v[0].param{n};");
@@ -937,9 +933,13 @@ mod tests {
         };
         // In and out, register for register as the vertex entry hands on.
         assert_eq!(fields(&text, "Vertex"), fields(&vertex, "Vertex"));
-        let mut corner = fields(&vertex, "Vertex");
-        corner.push("uint primitive : SV_PrimitiveID;".into());
-        assert_eq!(fields(&text, "Corner"), corner);
+        assert!(text.contains("TriangleStream<Vertex> strip"));
+        assert_eq!(text.matches("struct ").count(), 2, "Vertex and Rect only");
+        // With every parameter a vertex hands on, the output is position
+        // and 31 parameters: the 32 geometry output registers, none spare.
+        let all: Vec<u8> = (0..PARAMETERS_OUT as u8).collect();
+        assert_eq!(fields(&rectangle(&all), "Vertex").len(), 32);
+        assert!(!text.contains("SV_PrimitiveID"));
         assert!(text.contains("[maxvertexcount(6)]"));
         assert_eq!(text.matches("strip.Append(out_corner);").count(), 2);
         assert_eq!(text.matches("strip.RestartStrip();").count(), 2);
