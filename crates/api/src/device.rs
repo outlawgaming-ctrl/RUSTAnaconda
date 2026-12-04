@@ -38,6 +38,8 @@
 //! itself, which the title's inline `AddRef` and `Release` change directly,
 //! so each object holds zeroed room for such fields after its vtable.
 
+pub use capture::capture_frames;
+
 use crate::shaders;
 use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
@@ -50,6 +52,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+mod capture;
 mod list;
 mod queue;
 mod trace;

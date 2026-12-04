@@ -18,7 +18,7 @@
 //! legacy barrier on the host resource the resolver names: a transition
 //! between the states its layouts map to, or an unordered access barrier.
 
-use super::blit::transition;
+use super::blit::{buffer_desc, committed, transition};
 use super::commands::Commands;
 use super::context::GpuContext;
 use super::draw::{
@@ -31,7 +31,7 @@ use anaconda_memory::list::barrier::{
     TEXTURE_GROUP,
 };
 use anaconda_memory::list::replay::{
-    refuse_all, replay, Barrier, Clear, Draw, Executed, Host, Made, Stale, Unresolved,
+    refuse_all, replay, Barrier, Clear, Draw, Executed, Frame, Host, Made, Stale, Unresolved,
     VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::target::Target;
@@ -48,16 +48,21 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_GROUP, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
     D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
     D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_TYPE_TEXTURE, D3D12_CPU_DESCRIPTOR_HANDLE,
-    D3D12_INDEX_BUFFER_VIEW, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
+    D3D12_HEAP_TYPE_READBACK, D3D12_INDEX_BUFFER_VIEW, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    D3D12_RANGE, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
     D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_STATES,
-    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE,
     D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
     D3D12_RESOURCE_UAV_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT, D3D12_TEXTURE_BARRIER,
+    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
     D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE,
     D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MIN,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT,
+    DXGI_FORMAT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8B8A8_TYPELESS,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
 };
 
 // The headless decode checks the title's payloads against D3D12's limits
@@ -363,6 +368,126 @@ impl Replayer {
         }
     }
 
+    /// The pixels of `texture`, which is in the legacy `state` and is left
+    /// in it: copied to a read-back buffer after the work submitted so far,
+    /// and read once the GPU has run the copy. Only a 2D 8-bit RGBA texture
+    /// of one sample is read, its first subresource. A host failure here
+    /// ends the replay as one in [`Replayer::execute`] does.
+    pub fn read_back(
+        &mut self,
+        texture: &ID3D12Resource,
+        state: D3D12_RESOURCE_STATES,
+    ) -> Result<Frame, String> {
+        if let Some((e, _)) = &self.failed {
+            return Err(format!("nothing is replayed after {e}"));
+        }
+        // SAFETY: a live texture.
+        let desc = unsafe { texture.GetDesc() };
+        if !RGBA8_FORMATS.contains(&desc.Format) || desc.SampleDesc.Count != 1 {
+            return Err(format!(
+                "format {} with {} samples is not one 8-bit RGBA sample",
+                desc.Format.0, desc.SampleDesc.Count
+            ));
+        }
+        let device = self.gpu.device();
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total = 0u64;
+        // SAFETY: the description and out pointers outlive the call.
+        unsafe {
+            device.GetCopyableFootprints(
+                &desc,
+                0,
+                1,
+                0,
+                Some(&mut footprint),
+                None,
+                None,
+                Some(&mut total),
+            )
+        };
+        // shortcut: a read-back buffer for each frame read; keep one when
+        // frames are read every frame, not only the captured ones.
+        let buffer = committed(
+            device,
+            D3D12_HEAP_TYPE_READBACK,
+            &buffer_desc(total),
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+        )?;
+        let copied = self.copy(texture, state, &buffer, footprint);
+        if let Err(e) = copied {
+            eprintln!("[graphics] replay: {e}; nothing more is replayed in this run");
+            self.failed = Some((e.clone(), Vec::new()));
+            // The copy was not shown to have run: the GPU may still write
+            // the buffer, which the list holds no reference to. Leaked
+            // rather than released in flight, as `drop` leaks `kept`.
+            std::mem::forget(buffer);
+            return Err(e);
+        }
+        let mut mapped = std::ptr::null_mut();
+        let all = D3D12_RANGE {
+            Begin: 0,
+            End: total as usize,
+        };
+        // SAFETY: a read-back buffer the GPU is done with (the copy was
+        // waited on); the range is the whole buffer.
+        unsafe { buffer.Map(0, Some(&all), Some(&mut mapped)) }
+            .map_err(|e| format!("cannot map the read-back buffer: {e}"))?;
+        // SAFETY: the mapping holds `total` bytes until the unmap below.
+        let bytes = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), total as usize) };
+        let frame = Frame::from_rows(
+            desc.Width as u32,
+            desc.Height,
+            footprint.Footprint.RowPitch as usize,
+            &bytes[footprint.Offset as usize..],
+        );
+        // SAFETY: mapped above.
+        unsafe { buffer.Unmap(0, None) };
+        frame.ok_or_else(|| "the read-back rows do not fit their buffer".into())
+    }
+
+    /// Records, submits and waits for the copy of `texture`, in `state`,
+    /// into `buffer` at `footprint`.
+    fn copy(
+        &mut self,
+        texture: &ID3D12Resource,
+        state: D3D12_RESOURCE_STATES,
+        buffer: &ID3D12Resource,
+        footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    ) -> Result<(), String> {
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: borrowed, as `transition` borrows it: not released
+            // when the location drops (it holds a ManuallyDrop).
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
+        };
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above.
+            pResource: unsafe { std::mem::transmute_copy(buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: footprint,
+            },
+        };
+        let source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        let list = self.commands.begin(self.gpu.queue().timeline())?.clone();
+        // SAFETY: the list is open; the texture and buffer outlive the
+        // wait in `submit`, and the texture is in `state`.
+        unsafe {
+            if state != source {
+                list.ResourceBarrier(&[transition(texture, state, source)]);
+            }
+            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            if state != source {
+                list.ResourceBarrier(&[transition(texture, source, state)]);
+            }
+        }
+        self.submit()
+    }
+
     /// Closes the list begun, submits it and blocks until the GPU has run
     /// it.
     fn submit(&mut self) -> Result<(), String> {
@@ -399,6 +524,14 @@ impl Drop for Replayer {
         }
     }
 }
+
+/// The 8-bit RGBA formats a frame is read back from: typeless, unsigned
+/// normalised and its sRGB form, whose bytes are the same.
+const RGBA8_FORMATS: [DXGI_FORMAT; 3] = [
+    DXGI_FORMAT_R8G8B8A8_TYPELESS,
+    DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+];
 
 /// One execute's host list as it is recorded.
 struct Recorder<'a> {
@@ -489,7 +622,6 @@ impl Host for Recorder<'_> {
             ),
             None => None,
         };
-        let arguments = self.resolve.arguments(draw)?;
         let indices = match draw.indexed {
             Some(indexed) => {
                 let location = self
@@ -505,6 +637,10 @@ impl Host for Recorder<'_> {
             }
             None => None,
         };
+        // Last of what can be refused: the arguments take ring space and
+        // name the frame's shown target, so only a draw about to be made
+        // asks for them.
+        let arguments = self.resolve.arguments(draw)?;
         let viewports: Vec<D3D12_VIEWPORT> = draw
             .viewports
             .iter()
