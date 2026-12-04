@@ -9,8 +9,9 @@
 //!
 //! | offset | field |
 //! |---|---|
-//! | 0x00 | options: bit 0 zlib, bit 22 memory source |
-//! | 0x08 | destination address |
+//! | 0x00 | options: bit 0 zlib, bit 21 paged, bit 22 memory source |
+//! | 0x08 | destination address; paged, its first page's entry in the title's page-number table |
+//! | 0x10 | paged: the offset in the first page (u16) |
 //! | 0x18 | destination size (u32) |
 //! | 0x20 | source: a storage file, or a memory address |
 //! | 0x28 | file offset |
@@ -19,8 +20,16 @@
 //! A failed request is remembered by the queue; `EnqueueStatus(status,
 //! index)` hands the first failure since the last status to that entry,
 //! which `GetHResult` answers.
-// shortcut: requests are served on the title's thread as they are
-// enqueued, not on a worker at Submit; move them to a worker when a run
+//!
+//! A paged request (run 85) fills a run of the title's 64 KiB physical
+//! pages: page i's number is the table entry i after the one at +0x08.
+//! Bits 1 to 3 are the block's codec when it is not zlib; those codecs are
+//! not known, so such requests are refused, counted. The title fills some
+//! page entries only after the enqueue, before it enqueues the status
+//! (run 87: 61 requests found entry 0), so paged requests wait in the
+//! queue until `EnqueueStatus` or `Submit`.
+// shortcut: requests are served on the title's thread (paged ones at the
+// status or Submit), not on a worker; move them to a worker when a run
 // shows the title waiting on them.
 
 use super::{unserved, Object, Vtable, E_NOINTERFACE, E_NOTIMPL, E_POINTER, IID_IUNKNOWN, S_OK};
@@ -28,6 +37,7 @@ use anaconda_measure::Hatch;
 use anaconda_native::with_run;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// The queue's `EnqueueRequest(request)`, `EnqueueStatus(status, index)`,
 /// `Submit()` and `Close()`; a status array's `IsComplete(index)` and
@@ -44,8 +54,10 @@ const REQUEST_BYTES: usize = 0x48;
 /// Options: the source is zlib-compressed; the source is title memory.
 const ZLIB: u64 = 1;
 const MEMORY_SOURCE: u64 = 0x40_0000;
-/// The option bits run 39 showed.
-const KNOWN_OPTIONS: u64 = ZLIB | MEMORY_SOURCE;
+/// Option: the destination is a run of the title's physical pages.
+const PAGED: u64 = 0x20_0000;
+/// The option bits runs 39 and 85 showed and this queue serves.
+const KNOWN_OPTIONS: u64 = ZLIB | MEMORY_SOURCE | PAGED;
 
 /// `E_INVALIDARG` and `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`.
 const E_INVALIDARG: u32 = 0x8007_0057;
@@ -54,11 +66,13 @@ const E_INVALID_DATA: u32 = 0x8007_000d;
 static QUEUE_NAMED: AtomicU64 = AtomicU64::new(0);
 static STATUS_NAMED: AtomicU64 = AtomicU64::new(0);
 
-/// A queue: the object, then the first failure since the last status.
+/// A queue: the object, the first failure since the last status, and the
+/// paged requests not yet served.
 #[repr(C)]
 struct Queue {
     object: Object,
     failure: AtomicU32,
+    paged: Mutex<Vec<Request>>,
 }
 
 /// A status array: the object, then each entry's result.
@@ -73,6 +87,7 @@ struct Status {
 struct Request {
     options: u64,
     destination: u64,
+    page_offset: u16,
     destination_size: u32,
     source: u64,
     offset: u64,
@@ -86,6 +101,7 @@ impl Request {
         Request {
             options: u64_at(0),
             destination: u64_at(8),
+            page_offset: u16::from_le_bytes([b[0x10], b[0x11]]),
             destination_size: u32_at(0x18),
             source: u64_at(0x20),
             offset: u64_at(0x28),
@@ -139,7 +155,8 @@ fn serve(
         flags,
     );
     match status {
-        TINFLStatus::Done => {
+        // A request may take only the start of a block (run 85).
+        TINFLStatus::Done | TINFLStatus::HasMoreOutput => {
             destination[..written].copy_from_slice(&inflated[..written]);
             Ok(())
         }
@@ -183,52 +200,85 @@ extern "win64" fn query_interface(
 }
 
 extern "win64" fn enqueue_request(this: *const Queue, request: *const [u8; REQUEST_BYTES]) {
+    // SAFETY: a queue made here.
+    let queue = unsafe { &*this };
     // SAFETY: the title's request, when not null.
-    let result = match unsafe { request.as_ref() } {
-        None => Err(E_POINTER),
-        Some(bytes) => {
-            let request = Request::parse(bytes);
-            // SAFETY: the title's destination, `destination_size` bytes.
-            let destination = unsafe {
-                std::slice::from_raw_parts_mut(
-                    request.destination as *mut u8,
-                    request.destination_size as usize,
-                )
-            };
-            if request.destination == 0 {
-                Err(E_INVALIDARG)
-            } else {
-                serve(&request, destination, read_file).inspect_err(|e| {
-                    eprintln!("[api] storage request failed with {e:#x}: {request:x?}")
-                })
-            }
-        }
+    let Some(bytes) = (unsafe { request.as_ref() }) else {
+        return queue.fail(E_POINTER);
     };
-    if let Err(e) = result {
-        with_run(|r| r.hatches.add(Hatch::StorageNotServed));
-        // SAFETY: a queue made here.
-        let _ = unsafe { &(*this).failure }.compare_exchange(
-            S_OK,
-            e,
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        );
+    let request = Request::parse(bytes);
+    if request.options & PAGED != 0 && request.destination != 0 {
+        queue
+            .paged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(request);
+    } else {
+        queue.run(&request);
     }
 }
 
-/// `EnqueueStatus(status, index)`: requests are done when enqueued, so
-/// the entry takes the first failure since the last status now.
+impl Queue {
+    /// Serves `request` now, remembering a failure.
+    fn run(&self, request: &Request) {
+        let size = request.destination_size as usize;
+        let served = if request.destination == 0 {
+            Err(E_INVALIDARG)
+        } else if request.options & PAGED != 0 {
+            let mut data = vec![0; size];
+            serve(request, &mut data, read_file).and_then(|()| {
+                let entries = request.destination as *const u64;
+                crate::physical::write_pages(entries, request.page_offset.into(), &data)
+                    .then_some(())
+                    .ok_or(E_INVALIDARG)
+            })
+        } else {
+            // SAFETY: the title's destination, `destination_size` bytes.
+            let destination =
+                unsafe { std::slice::from_raw_parts_mut(request.destination as *mut u8, size) };
+            serve(request, destination, read_file)
+        };
+        if let Err(e) = served {
+            eprintln!("[api] storage request failed with {e:#x}: {request:x?}");
+            self.fail(e);
+        }
+    }
+
+    /// Remembers `e` when it is the first failure since the last status.
+    fn fail(&self, e: u32) {
+        with_run(|r| r.hatches.add(Hatch::StorageNotServed));
+        let _ = self
+            .failure
+            .compare_exchange(S_OK, e, Ordering::AcqRel, Ordering::Relaxed);
+    }
+
+    /// Serves the waiting paged requests, in order.
+    fn run_paged(&self) {
+        let waiting = std::mem::take(&mut *self.paged.lock().unwrap_or_else(|e| e.into_inner()));
+        for request in &waiting {
+            self.run(request);
+        }
+    }
+}
+
+/// `EnqueueStatus(status, index)`: the waiting paged requests are served,
+/// then the entry takes the first failure since the last status.
 extern "win64" fn enqueue_status(this: *const Queue, status: *const Status, index: u32) {
     // SAFETY: a queue made here.
-    let failure = unsafe { &(*this).failure }.swap(S_OK, Ordering::AcqRel);
+    let queue = unsafe { &*this };
+    queue.run_paged();
+    let failure = queue.failure.swap(S_OK, Ordering::AcqRel);
     // SAFETY: a status array made here, when not null.
     if let Some(entry) = unsafe { status.as_ref() }.and_then(|s| s.results.get(index as usize)) {
         entry.store(failure, Ordering::Release);
     }
 }
 
-/// `Submit()`: every request is already served.
-extern "win64" fn submit(_this: *const Queue) {}
+/// `Submit()`: serves the paged requests still waiting.
+extern "win64" fn submit(this: *const Queue) {
+    // SAFETY: a queue made here.
+    unsafe { &*this }.run_paged();
+}
 
 extern "win64" fn close(_this: *const Object) -> u32 {
     S_OK
@@ -317,6 +367,7 @@ pub(super) extern "win64" fn create_queue(
     let queue = Queue {
         object: Object { vtable: &QUEUE },
         failure: AtomicU32::new(S_OK),
+        paged: Mutex::new(Vec::new()),
     };
     give(queue, "queue", format!("description {desc:02x?}"), out)
 }
@@ -359,6 +410,7 @@ mod tests {
     #[test]
     fn a_request_parses_at_run_39_s_offsets() {
         let r = Request {
+            page_offset: 0,
             options: 1,
             destination: 0xc49e_d800,
             destination_size: 0x1_0000,
@@ -376,6 +428,7 @@ mod tests {
         let mut out = vec![0u8; data.len()];
         // A zlib file range: the reader is asked for the source's bytes.
         let request = Request {
+            page_offset: 0,
             options: ZLIB,
             destination: 1,
             destination_size: data.len() as u32,
@@ -393,6 +446,7 @@ mod tests {
         // A plain memory source.
         let mut plain = vec![0u8; 16];
         let from_memory = Request {
+            page_offset: 0,
             options: MEMORY_SOURCE,
             source: data.as_ptr() as u64,
             source_size: 16,
@@ -402,16 +456,37 @@ mod tests {
         assert_eq!(plain, data[..16]);
         // Bad data, a read failure and unknown options fail.
         let bad = Request {
+            page_offset: 0,
             options: ZLIB | MEMORY_SOURCE,
             ..from_memory
         };
         assert_eq!(serve(&bad, &mut out, |_, _, _| Ok(())), Err(E_INVALID_DATA));
         assert_eq!(serve(&request, &mut out, |_, _, _| Err(5)), Err(5));
         let odd = Request {
+            page_offset: 0,
             options: 2,
             ..request
         };
         assert_eq!(serve(&odd, &mut out, |_, _, _| Ok(())), Err(E_INVALIDARG));
+        // Paged zlib is served; a paged block of an unknown codec is not.
+        let feed = |_: u64, _: u64, b: &mut [u8]| {
+            b.copy_from_slice(&packed);
+            Ok(())
+        };
+        let paged = Request {
+            options: PAGED | ZLIB,
+            ..request
+        };
+        assert_eq!(serve(&paged, &mut out, feed), Ok(()));
+        let codec = Request {
+            options: PAGED | 0xa,
+            ..request
+        };
+        assert_eq!(serve(&codec, &mut out, feed), Err(E_INVALIDARG));
+        // A request for only the start of a block gets that start (run 85).
+        let mut start = vec![0u8; 1000];
+        assert_eq!(serve(&paged, &mut start, feed), Ok(()));
+        assert_eq!(start, data[..1000]);
     }
 
     #[test]
@@ -444,6 +519,7 @@ mod tests {
         let source = [9u8; 8];
         let mut destination = [0u8; 8];
         let good = Request {
+            page_offset: 0,
             options: MEMORY_SOURCE,
             destination: destination.as_mut_ptr() as u64,
             destination_size: 8,
@@ -466,6 +542,23 @@ mod tests {
         // And it is not carried to a later one.
         mark(queue, status, 0);
         assert_eq!(result(status, 0), S_OK);
+
+        // A paged request waits for the status (run 87), and its failure
+        // reaches that entry.
+        let entries = [0u64; 1];
+        let paged = Request {
+            options: PAGED | 0xa,
+            destination: entries.as_ptr() as u64,
+            ..good
+        };
+        enqueue(queue, &request_bytes(&paged));
+        // SAFETY: a queue made here.
+        let waiting = unsafe { &*queue.cast::<Queue>() };
+        assert_eq!(waiting.failure.load(Ordering::Acquire), S_OK);
+        assert_eq!(waiting.paged.lock().unwrap().len(), 1);
+        mark(queue, status, 1);
+        assert_eq!(result(status, 1), E_INVALIDARG);
+        assert!(waiting.paged.lock().unwrap().is_empty());
 
         let close: extern "win64" fn(*const c_void) -> u32 =
             unsafe { std::mem::transmute(slot(queue, CLOSE)) };
