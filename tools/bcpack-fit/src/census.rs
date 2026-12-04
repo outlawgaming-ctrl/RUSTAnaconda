@@ -198,23 +198,29 @@ const BC1_FIELDS: [Field; 6] = [
     field(6, 0, ENDPOINT_WIDTHS[4]),
     field(7, 0, ENDPOINT_WIDTHS[5]),
 ];
-const BC4_FIELDS: [Field; 2] = [field(2, 0, 8), field(3, 0, 8)];
+/// Field `k` of a BCn layout: its lane and symbol here, its width from the
+/// crate's layout.
+const fn bcn_field(layout: bcn::Layout, k: usize, lane: usize, symbol: usize) -> Field {
+    field(lane, symbol, layout.ep_bits[k] as u32)
+}
+
+const BC4_FIELDS: [Field; 2] = [bcn_field(bcn::BC4, 0, 2, 0), bcn_field(bcn::BC4, 1, 3, 0)];
 const BC5_FIELDS: [Field; 4] = [
-    field(2, 0, 8),
-    field(2, 1, 8),
-    field(3, 0, 8),
-    field(3, 1, 8),
+    bcn_field(bcn::BC5, 0, 2, 0),
+    bcn_field(bcn::BC5, 1, 2, 1),
+    bcn_field(bcn::BC5, 2, 3, 0),
+    bcn_field(bcn::BC5, 3, 3, 1),
 ];
 /// Alpha e0 e1, then R0 G0 B0 (E of lanes 7-9) and R1 G1 B1 (their O).
 const BC3_FIELDS: [Field; 8] = [
-    field(2, 0, 8),
-    field(2, 1, 8),
-    field(7, 0, 5),
-    field(8, 0, 6),
-    field(9, 0, 5),
-    field(7, 1, 5),
-    field(8, 1, 6),
-    field(9, 1, 5),
+    bcn_field(bcn::BC3, 0, 2, 0),
+    bcn_field(bcn::BC3, 1, 2, 1),
+    bcn_field(bcn::BC3, 2, 7, 0),
+    bcn_field(bcn::BC3, 3, 8, 0),
+    bcn_field(bcn::BC3, 4, 9, 0),
+    bcn_field(bcn::BC3, 5, 7, 1),
+    bcn_field(bcn::BC3, 6, 8, 1),
+    bcn_field(bcn::BC3, 7, 9, 1),
 ];
 
 /// The endpoint fields of a block state, in the crate's state order
@@ -487,18 +493,9 @@ pub mod tests {
         };
         let out = bc1::assemble(&l, &window, &QuadTable::from_codes([[0; 4]; 256]));
         for i in 0..4 {
-            let c0 = u16::from_le_bytes([out.blocks[8 * i], out.blocks[8 * i + 1]]);
-            let c1 = u16::from_le_bytes([out.blocks[8 * i + 2], out.blocks[8 * i + 3]]);
-            let ep = [
-                c0 >> 11,
-                c0 >> 5 & 63,
-                c0 & 31,
-                c1 >> 11,
-                c1 >> 5 & 63,
-                c1 & 31,
-            ];
+            let ep = bcn::unpack_colour(&out.blocks[8 * i..]);
             for (k, f) in BC1_FIELDS.iter().enumerate() {
-                assert_eq!(ep[k] as u8, format::residual(l.lane(f.lane)[i], f.bits));
+                assert_eq!(ep[k], format::residual(l.lane(f.lane)[i], f.bits));
             }
         }
     }

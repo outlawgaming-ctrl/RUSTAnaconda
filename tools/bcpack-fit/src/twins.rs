@@ -122,15 +122,7 @@ fn key<T: Hash + Eq>(mode: Mode, run: impl Iterator<Item = T>) -> Option<u64> {
 fn plain_endpoints(mode: Mode, block: &[u8]) -> Endpoints {
     let mut ep = [0u8; 8];
     if mode == Mode::Bc1 {
-        let c0 = u16::from_le_bytes([block[0], block[1]]);
-        let c1 = u16::from_le_bytes([block[2], block[3]]);
-        for (k, c) in [c0, c1].into_iter().enumerate() {
-            ep[3 * k..3 * k + 3].copy_from_slice(&[
-                (c >> 11) as u8,
-                (c >> 5 & 63) as u8,
-                (c & 31) as u8,
-            ]);
-        }
+        ep[..6].copy_from_slice(&bcn::unpack_colour(block));
     } else {
         let layout = bcn::Layout::of(mode).expect("BC3, BC4 or BC5");
         ep = bcn::unpack(layout, block).ep;
@@ -246,7 +238,9 @@ impl Twins {
                 let Some(start) = at.checked_sub(before) else {
                     continue;
                 };
-                let Some(twin) = stores[store].read_virtual(start, len)? else {
+                // A neighbouring plain chunk that does not inflate makes
+                // the range unreadable; pass 2 counted it already.
+                let Ok(Some(twin)) = stores[store].read_virtual(start, len) else {
                     t.unreadable += 1;
                     continue;
                 };

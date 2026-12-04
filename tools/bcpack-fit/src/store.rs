@@ -233,8 +233,14 @@ impl Store {
 /// Every store under `root` (itself, if it is a file), found by its magic,
 /// in path order.
 pub fn store_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    if !root.exists() {
+        return Err(format!("{}: not found", root.display()));
+    }
     let mut files = Vec::new();
     walk(root, &mut files).map_err(|e| format!("{}: {e}", root.display()))?;
+    if files.is_empty() {
+        return Err(format!("{}: holds no texture store", root.display()));
+    }
     files.sort();
     Ok(files)
 }
@@ -334,6 +340,15 @@ pub mod tests {
         assert_eq!(&both[PAGE as usize - 100..], &plain[..100]);
         assert_eq!(s.read_virtual(2 * PAGE, 2 * PAGE).unwrap(), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_root_without_stores_is_refused() {
+        let dir = scratch("empty");
+        std::fs::write(dir.join("not-a-store.bin"), b"RDS4....").unwrap();
+        assert!(store_files(&dir).unwrap_err().contains("no texture store"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(store_files(&dir).unwrap_err().contains("not found"));
     }
 
     #[test]
