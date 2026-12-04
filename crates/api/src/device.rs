@@ -266,7 +266,7 @@ const CLEAR_RENDER_TARGET_VIEW: usize = 52;
 const WRITE_VALUE: usize = 71;
 /// The enhanced barrier, `(u32 group count, *const D3D12_BARRIER_GROUP)`,
 /// read from its call site's registers (run 68, run 78) and its logged
-/// records (run 86); the record shape at the call site is pending run 88.
+/// records (run 86); run 88 read the record shape at both call sites.
 const BARRIER: usize = 146;
 /// The console's frame pacing, read from run 26's call sites:
 /// `(output, interval in microseconds, period in intervals, flags)` (the

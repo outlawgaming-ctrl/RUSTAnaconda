@@ -9,8 +9,18 @@
 //! written twice. `anaconda-d3d12` asserts every offset and value below
 //! against the Windows SDK's at build time.
 //!
-//! The record shape at the call site is pending run 88's read; the logged
-//! records (run 86) match it.
+//! Run 88 read the record shape at the call site, and the logged records
+//! (run 86 and run 88) match it. Two twin flush functions make the call
+//! with the group count and the group array and never test the result; the
+//! caller skips a count of 0. Every logged call passes one group. Texture
+//! groups hold 1 or 2 records 0x40 apart, each with flags 0 and every
+//! subresource. One buffer group of 8 records 0x28 apart was logged, and
+//! no global group: the title writes none. Layout 0x1f appears only on the
+//! frame target, with sync NONE and access NO_ACCESS on its side, and reads
+//! as a present-like layout (an inference). Six of the resources are marked
+//! as host-made and three are unproven. The buffer group and layout 0x1f
+//! stay refused and counted until a later PR. The flush clears the count
+//! but not the array, so only the counted groups are read.
 
 use super::{u32_at, u64_at};
 
@@ -33,10 +43,12 @@ pub const TEXTURE_BARRIER_BYTES: usize = 64;
 
 /// `D3D12_BARRIER_TYPE_TEXTURE`, the only group type served. Type 0
 /// (global) and type 2 (buffer) are refused until a run shows them served:
-/// run 86 logged no global group and one buffer group.
+/// run 86 logged no global group and one buffer group, and run 88 found
+/// that the title writes no global group.
 pub const TEXTURE_GROUP: u32 = 1;
 
-/// The group count served: every call run 86 logged passes exactly one.
+/// The group count served: every call run 86 and run 88 logged passes
+/// exactly one.
 pub const GROUPS_SERVED: u32 = 1;
 
 /// The most texture barriers one served group holds. It bounds the copy;

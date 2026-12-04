@@ -14,8 +14,9 @@
 //! sites run 68 read, 12 and 48, whose call sites run 69 read, 14, 20,
 //! 35 and 44, whose call sites run 78 read, 13, 40 and 47, whose call
 //! sites run 83 read, and 71, whose call site run 88 read; 146, whose
-//! record shape at the call site is pending run 88 (it is served only
-//! behind the recording switch); the others are not served until their
+//! record shape at the call site run 88 read (it is served only behind
+//! the recording switch, and its buffer group and layout 0x1f stay refused
+//! and counted until a later PR); the others are not served until their
 //! call site is read (§9.2).
 
 use anaconda_pipeline::root_signature::Descriptor;

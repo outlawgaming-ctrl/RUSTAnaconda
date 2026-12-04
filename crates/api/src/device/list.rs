@@ -4,8 +4,9 @@
 //! A method is served only when a run settled its signature and run 63,
 //! run 68, run 69, run 78, run 83 or run 88 read its call site (§9.2): slots
 //! 12, 13, 14, 20, 21, 22, 23, 25, 32, 33, 34, 35, 40, 44, 47, 48, 50, 52
-//! and 71, and slot 146, whose record shape at the call site is pending run
-//! 88 (run 86 logged its records). Each handler checks every argument and records one [`Command`];
+//! and 71, and slot 146, whose record shape at the call site run 88 read (run 86
+//! logged its records; its buffer group and layout 0x1f stay refused and
+//! counted until a later PR). Each handler checks every argument and records one [`Command`];
 //! payloads passed by pointer are copied through [`title_bytes`] at call
 //! time. A failed check,
 //! or recording off (`ANACONDA_DRAW_REPLAY`, through
@@ -964,9 +965,12 @@ handler!(
     /// Slot 146, `Barrier(u32 group count, *const D3D12_BARRIER_GROUP)`
     /// (§9.2): the one form run 86 logged, one texture group of 1 to
     /// [`TEXTURE_BARRIERS_MAX`] records, each with flags 0, every
-    /// subresource and a resource this module made. The record shape at the
-    /// call site is pending run 88. Every other form, global and buffer
-    /// groups among them, stays unserved and marks the list.
+    /// subresource and a resource this module made. Run 88 read the record
+    /// shape at both call sites: one group per call, texture records 0x40
+    /// apart with flags 0 and every subresource, the result never tested.
+    /// Every other form, global and buffer groups among them, stays
+    /// unserved and marks the list; the buffer group stays refused and
+    /// counted until a later PR.
     barrier,
     barriers
 );
