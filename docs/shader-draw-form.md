@@ -944,7 +944,11 @@ method is proven.
   carried (`Hatch::PlaceholderTexture`), and is made in the state the
   title's barriers left the resource in: a barrier on a resource with no
   texture yet is only noted (`Held::NotYet`), or else in the render target
-  or depth write state. Each texture made is logged with its title address
+  or depth write state. Two shortcuts, each refusing rather than guessing: a
+  barrier into the unordered access state is refused (`Unresolved::Resource`,
+  host textures allow no unordered access), and so is a barrier on a title
+  resource with host textures of two descriptions or kinds, whose states
+  are not told apart. Each texture made is logged with its title address
   and size. The shader inputs (`Resolve::arguments`): the launch SGPRs from
   the description's user-SGPR table by an assumed map
   (`anaconda_pipeline::launch`, `Hatch::ShaderApproximate`,
@@ -1046,7 +1050,7 @@ method is proven.
   `DrawDropped`, `PipelineMissing`, `ShaderStopped`, `ShaderApproximate`,
   `PresentFallback`. Draws that waited for a compile are a plain number in
   the run summary, because nothing is skipped.
-- New `ANACONDA_DRAW_RESOLVE`: `Kind::Hatch { delete_in_step: 11 }`,
+- New `ANACONDA_DRAW_RESOLVE`: `Kind::Hatch { delete_in_step: 4 }` (design §5 step 4: no dropped draws),
   comma-separated description numbers, empty by default, and refused
   without `ANACONDA_DRAW_REPLAY=1`. It turns on `DrawResolver` (§9.6) for those
   descriptions; the draws of every other description are refused and

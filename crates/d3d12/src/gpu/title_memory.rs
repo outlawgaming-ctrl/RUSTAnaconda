@@ -355,9 +355,11 @@ impl GpuMemory for TitleHeaps {
     }
 
     fn frame(&self) -> Option<Result<Frame, String>> {
+        // Under the replay lock, so no execute moves the texture's state
+        // between the read and the copy.
+        let mut replay = self.replay.as_ref()?.lock().unwrap();
         let (texture, state) = self.resolver.as_ref()?.shown()?;
-        let replay = self.replay.as_ref()?;
-        Some(replay.lock().unwrap().read_back(&texture, state))
+        Some(replay.read_back(&texture, state))
     }
 
     fn execute(&self, lists: &[&Recording]) -> Executed {

@@ -31,7 +31,9 @@ use super::draw::DrawPipelines;
 use super::replay::{self, Arguments, Pipeline, Resolve};
 use super::title_memory::Held;
 use crate::upload_ring::UploadRing;
-use anaconda_memory::list::barrier::{STATE_DEPTH_WRITE, STATE_RENDER_TARGET};
+use anaconda_memory::list::barrier::{
+    STATE_DEPTH_WRITE, STATE_RENDER_TARGET, STATE_UNORDERED_ACCESS,
+};
 use anaconda_memory::list::replay::{Barrier, Draw, Unresolved};
 use anaconda_memory::list::resolve::{
     placeholder, resource_description, stops_reached, target_refusal,
@@ -270,6 +272,11 @@ impl DrawResolver {
     pub fn shown(&self) -> Option<(ID3D12Resource, D3D12_RESOURCE_STATES)> {
         let inner = self.inner.lock().unwrap();
         let key = inner.shown?;
+        // Its state is the resource's only while it is the resource's one
+        // texture (see `resource`).
+        if inner.made_for(key.0) != 1 {
+            return None;
+        }
         let texture = inner.textures.get(&key)?.clone()?;
         let state = *inner.states.get(&key.0)?;
         Some((texture, D3D12_RESOURCE_STATES(state as i32)))
@@ -287,13 +294,18 @@ impl DrawResolver {
             Some(texture) => texture.clone(),
             None => {
                 let resource = target.view.resource;
-                let state = *inner
-                    .states
-                    .entry(resource)
-                    .or_insert(match target.view.kind {
-                        TargetKind::RenderTarget => STATE_RENDER_TARGET,
-                        TargetKind::Depth => STATE_DEPTH_WRITE,
-                    });
+                let used = match target.view.kind {
+                    TargetKind::RenderTarget => STATE_RENDER_TARGET,
+                    TargetKind::Depth => STATE_DEPTH_WRITE,
+                };
+                // The barriers noted before the resource's first texture
+                // say its state; a later texture of it starts in the state
+                // its draws use.
+                let state = match inner.states.get(&resource) {
+                    Some(&noted) if inner.made_for(resource) == 0 => noted,
+                    _ => used,
+                };
+                inner.states.insert(resource, state);
                 let made = texture(&self.device, target, state);
                 let texture = inner.logged_ok(made);
                 inner.textures.insert(key, texture.clone());
@@ -310,6 +322,15 @@ impl DrawResolver {
 }
 
 impl Inner {
+    /// How many host textures were made, or tried, for the title resource
+    /// object `resource`.
+    fn made_for(&self, resource: u64) -> usize {
+        self.textures
+            .keys()
+            .filter(|(r, ..)| *r == resource)
+            .count()
+    }
+
     /// `made`'s value, or `None` with its error logged the first time.
     fn logged_ok<T>(&mut self, made: Result<T, String>) -> Option<T> {
         made.map_err(|e| self.log_once(e)).ok()
@@ -456,16 +477,25 @@ impl Resolve for DrawResolver {
     }
 
     fn resource(&self, barrier: &Barrier) -> Option<replay::Held> {
+        // shortcut: host textures allow no unordered access, so a barrier
+        // into it is refused (the resource then stays out of step); carry
+        // the title's flag into the texture once a run shows one.
+        if barrier.kind.after() == STATE_UNORDERED_ACCESS {
+            return None;
+        }
         let mut inner = self.inner.lock().unwrap();
         let mut made = inner
             .textures
             .iter()
             .filter(|((r, ..), _)| *r == barrier.resource);
         // shortcut: a resource with textures of two descriptions or kinds
-        // transitions the first; tell them apart once a run shows one.
-        let held = match made.next() {
-            Some((_, texture)) => texture.clone().map(replay::Held::Made)?,
-            None => replay::Held::NotYet,
+        // has one state for both, so its barriers are refused; key the
+        // states by texture, and retire a reused address's old texture,
+        // once a run shows one.
+        let held = match (made.next(), made.next()) {
+            (None, _) => replay::Held::NotYet,
+            (Some((_, texture)), None) => texture.clone().map(replay::Held::Made)?,
+            (Some(_), Some(_)) => return None,
         };
         inner.states.insert(barrier.resource, barrier.kind.after());
         Some(held)

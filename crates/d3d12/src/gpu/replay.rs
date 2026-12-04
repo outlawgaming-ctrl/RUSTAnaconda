@@ -415,11 +415,15 @@ impl Replayer {
             None,
         )?;
         let copied = self.copy(texture, state, &buffer, footprint);
-        if let Err(e) = &copied {
+        if let Err(e) = copied {
             eprintln!("[graphics] replay: {e}; nothing more is replayed in this run");
             self.failed = Some((e.clone(), Vec::new()));
+            // The copy was not shown to have run: the GPU may still write
+            // the buffer, which the list holds no reference to. Leaked
+            // rather than released in flight, as `drop` leaks `kept`.
+            std::mem::forget(buffer);
+            return Err(e);
         }
-        copied?;
         let mut mapped = std::ptr::null_mut();
         let all = D3D12_RANGE {
             Begin: 0,
@@ -618,7 +622,6 @@ impl Host for Recorder<'_> {
             ),
             None => None,
         };
-        let arguments = self.resolve.arguments(draw)?;
         let indices = match draw.indexed {
             Some(indexed) => {
                 let location = self
@@ -634,6 +637,10 @@ impl Host for Recorder<'_> {
             }
             None => None,
         };
+        // Last of what can be refused: the arguments take ring space and
+        // name the frame's shown target, so only a draw about to be made
+        // asks for them.
+        let arguments = self.resolve.arguments(draw)?;
         let viewports: Vec<D3D12_VIEWPORT> = draw
             .viewports
             .iter()

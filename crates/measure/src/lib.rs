@@ -92,7 +92,9 @@ pub enum Hatch {
     /// (`anaconda_shader::Lowered::outcome`). Removed when step 5's
     /// translator lowers every instruction the title's shaders run.
     ShaderStopped,
-    /// A copy skipped because a target used a stand-in format.
+    /// A copy skipped because a target used a stand-in format, or a
+    /// captured frame whose shown target could not be read back (not one
+    /// 8-bit RGBA sample, or a host failure; first-draw PR L).
     CopySkipped,
     /// A CPU read of GPU-written memory that was not read back.
     ReadbackDropped,
@@ -106,7 +108,9 @@ pub enum Hatch {
     /// window took it, or the window took it but could not present it.
     FrameDropped,
     /// A GPU presenter could not be attached, so frames were copied to the
-    /// window with the CPU instead.
+    /// window with the CPU instead. Also each captured frame read from the
+    /// last draw's target, a stand-in for what the present-like call
+    /// presents (first-draw PR L), until that call is read.
     PresentFallback,
     /// A clock stood in for the monitor's vertical blank (the display wait
     /// could not be opened, failed, was late or ran at another rate), so

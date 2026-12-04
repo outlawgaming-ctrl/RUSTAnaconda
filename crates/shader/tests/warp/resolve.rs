@@ -165,6 +165,17 @@ fn list(description: usize, view: u32, address: u64, vertices: u32, clear: bool)
     )
 }
 
+/// The clear of a target of `format`: [`CLEAR`] for the float target, and
+/// mid grey for an 8-bit one, which shows apart from the triangle drawn on
+/// it ([`CLEAR`] would read back as the triangle's own bytes).
+fn clear_colour(format: u32) -> [f32; CHANNELS] {
+    if format == UNORM4 {
+        [0.5; CHANNELS]
+    } else {
+        [CLEAR; CHANNELS]
+    }
+}
+
 /// As [`list`], into a target of `format` over the title resource
 /// `resource`.
 fn list_into(
@@ -182,7 +193,7 @@ fn list_into(
     if clear {
         commands.push(Command::ClearRenderTarget {
             handle: HANDLE,
-            color: r.copy(&le(&[CLEAR; CHANNELS])).unwrap(),
+            color: r.copy(&le(&clear_colour(format))).unwrap(),
             rects: r.copy(&[]).unwrap(),
             view: render_target_entry(&mut r, format, resource),
         });

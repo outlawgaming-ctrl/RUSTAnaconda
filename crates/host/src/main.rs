@@ -160,8 +160,16 @@ fn title_run(switches: Switches, log: &Arc<Log>, args: &[String]) -> Result<Exit
             Box::new(move |ended| report(&limit_log, &ended));
         (std::time::Duration::from_secs(seconds), on_limit)
     });
+    let gpu = anaconda_d3d12::Options::from_switches(&switches)?;
     let capture = CaptureSpec::parse(switches.text(FRAMES_SWITCH), switches.text(DIR_SWITCH))?;
     if let Some(spec) = capture {
+        // Only a resolved draw's target is read back: without one a
+        // capture would save nothing.
+        if gpu.draw_resolve.is_empty() {
+            return Err(format!(
+                "{FRAMES_SWITCH} in a title run needs ANACONDA_DRAW_RESOLVE: only a drawn target is captured"
+            ));
+        }
         anaconda_api::capture_frames(spec);
     }
     let ended = title::run(
@@ -170,7 +178,7 @@ fn title_run(switches: Switches, log: &Arc<Log>, args: &[String]) -> Result<Exit
         Placement::from_switches(&switches),
         Box::new(move |line| stub_log.line(line)),
         switches.text("ANACONDA_GAME_DIR").map(Path::new),
-        anaconda_d3d12::Options::from_switches(&switches)?,
+        gpu,
         limit,
     )?;
     report(log, &ended);
