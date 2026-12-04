@@ -17,6 +17,7 @@ use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::DrawPipeline;
+use anaconda_pipeline::{Carried, OPAQUE};
 use anaconda_rdna::{EXP_PARAM_FIRST, EXP_POS_FIRST};
 use anaconda_shader::{
     lower_lane, ColourTarget, DrawStop, Launch, Linkage, Lowered, Stop, PIXEL_PROFILE,
@@ -33,7 +34,8 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_UNKNOWN,
+    DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_UINT,
+    DXGI_FORMAT_UNKNOWN,
 };
 
 /// The target's width and height in pixels.
@@ -139,6 +141,27 @@ fn landing(position: [f32; 4]) -> (u32, u32) {
     (x.floor() as u32, y.floor() as u32)
 }
 
+/// The state of a title pipeline that blends by source alpha, culls back
+/// faces and tests and writes depth: what `OPAQUE` leaves off.
+fn blended_deep() -> Carried {
+    let n = |value: i32| value as u32;
+    let mut state = OPAQUE;
+    for target in &mut state.blend.targets {
+        target.blend = true;
+        target.source = n(D3D12_BLEND_SRC_ALPHA.0);
+        target.destination = n(D3D12_BLEND_INV_SRC_ALPHA.0);
+    }
+    state.rasterizer.cull_mode = n(D3D12_CULL_MODE_BACK.0);
+    state.rasterizer.depth_bias_clamp = 0.5f32.to_bits();
+    let depth = &mut state.depth_stencil;
+    depth.depth = true;
+    depth.depth_write_mask = n(D3D12_DEPTH_WRITE_MASK_ALL.0);
+    depth.depth_function = n(D3D12_COMPARISON_FUNC_LESS_EQUAL.0);
+    depth.stencil = true;
+    depth.front.pass = n(D3D12_STENCIL_OP_REPLACE.0);
+    state
+}
+
 /// The run's draw pipelines (`DrawPipelines`, what a title's graphics
 /// pipeline makes under `ANACONDA_DRAW_PIPELINES`): made on WARP from the
 /// shapes' entries, once for each description.
@@ -174,6 +197,7 @@ fn draw_pipelines_are_made_once_for_each_description() {
         depth: 0,
         topology: topology.0 as u32,
         samples: 1,
+        state: &OPAQUE,
     };
     let triangles = described(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
     assert_eq!(draws.make(&triangles), Ok(0));
@@ -181,6 +205,27 @@ fn draw_pipelines_are_made_once_for_each_description() {
         draws.make(&described(D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT)),
         Ok(1)
     );
+    assert_eq!(draws.make(&triangles), Ok(0));
+    // The title's state is carried: the same entries blending, culling and
+    // testing depth into a depth target are another pipeline, made once.
+    let state = blended_deep();
+    let deep = DrawPipeline {
+        depth: DXGI_FORMAT_D24_UNORM_S8_UINT.0 as u32,
+        state: &state,
+        ..triangles
+    };
+    assert_eq!(draws.make(&deep), Ok(2));
+    assert_eq!(draws.make(&deep), Ok(2));
+    let culled_only = blended_deep();
+    let culled = DrawPipeline {
+        state: &Carried {
+            blend: OPAQUE.blend,
+            depth_stencil: OPAQUE.depth_stencil,
+            ..culled_only
+        },
+        ..triangles
+    };
+    assert_eq!(draws.make(&culled), Ok(3));
     assert_eq!(draws.make(&triangles), Ok(0));
     // An entry FXC refuses is named.
     let broken = DrawPipeline {
@@ -227,7 +272,7 @@ fn points_and_a_triangle_draw_what_the_interpreter_exports() {
         assert_eq!(landing(position), at, "vertex {index}");
         expected[(at.1 * SIZE + at.0) as usize] = pixel(&memory, parameter);
     }
-    let drawn = draw.run(&gpu, D3D_PRIMITIVE_TOPOLOGY_POINTLIST, &points);
+    let drawn = draw.run(&gpu, D3D_PRIMITIVE_TOPOLOGY_POINTLIST, &points, &OPAQUE);
     assert_eq!(drawn.pixels, expected, "points");
     let tally = HatchTally::new();
     assert_eq!(vs.draw_outcome(&drawn.vertex_stops, &tally), []);
@@ -236,7 +281,7 @@ fn points_and_a_triangle_draw_what_the_interpreter_exports() {
     // A vertex that stops draws nothing, and is counted by its reason.
     let mut more = points.clone();
     more.push(OUTSIDE);
-    let drawn = draw.run(&gpu, D3D_PRIMITIVE_TOPOLOGY_POINTLIST, &more);
+    let drawn = draw.run(&gpu, D3D_PRIMITIVE_TOPOLOGY_POINTLIST, &more, &OPAQUE);
     assert_eq!(drawn.pixels, expected, "points and one that stops");
     let reached = vs.draw_outcome(&drawn.vertex_stops, &tally);
     let stop = DrawStop::Program(vertex_stop(&memory, OUTSIDE));
@@ -252,7 +297,7 @@ fn points_and_a_triangle_draw_what_the_interpreter_exports() {
     // on an edge are left to the host's rules.
     let corner: Vec<[f32; 4]> = corners.iter().map(|i| vertex(&memory, *i).0).collect();
     let colour = pixel(&memory, vertex(&memory, corners[0]).1);
-    let drawn = draw.run(&gpu, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &corners);
+    let drawn = draw.run(&gpu, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &corners, &OPAQUE);
     assert_eq!(vs.draw_outcome(&drawn.vertex_stops, &tally), []);
     assert_eq!(ps.draw_outcome(&drawn.pixel_stops, &tally), []);
     let mut inside = 0;
@@ -276,6 +321,31 @@ fn points_and_a_triangle_draw_what_the_interpreter_exports() {
         }
     }
     assert!(inside > 0, "the triangle covers pixel centres");
+
+    // The title's state reaches the host pipeline (docs/shader-draw-form.md
+    // §9.9 step 9): a write mask of none leaves the target clear, and of
+    // culling front and back faces one removes the triangle and the other
+    // leaves it as drawn.
+    let untouched = vec![clear; (SIZE * SIZE) as usize];
+    let triangle = |state: &Carried| {
+        draw.run(&gpu, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &corners, state)
+            .pixels
+    };
+    let mut masked = OPAQUE;
+    for target in &mut masked.blend.targets {
+        target.write_mask = 0;
+    }
+    assert!(triangle(&masked) == untouched, "a write mask of none");
+    let [front, back] = [D3D12_CULL_MODE_FRONT, D3D12_CULL_MODE_BACK].map(|mode| {
+        let mut culled = OPAQUE;
+        culled.rasterizer.cull_mode = mode.0 as u32;
+        triangle(&culled)
+    });
+    assert!(
+        (front == untouched && back == drawn.pixels)
+            || (back == untouched && front == drawn.pixels),
+        "one cull mode removes the triangle, the other keeps it"
+    );
 }
 
 /// What a draw left: the target and each stage's stops buffer.
@@ -364,16 +434,22 @@ impl Draw {
         }
     }
 
-    /// What `indices` drawn as `topology` leave, into the target cleared
-    /// and stops buffers zeroed.
-    fn run(&self, gpu: &GpuContext, topology: D3D_PRIMITIVE_TOPOLOGY, indices: &[u32]) -> Drawn {
+    /// What `indices` drawn as `topology` with the title's `state` leave,
+    /// into the target cleared and stops buffers zeroed.
+    fn run(
+        &self,
+        gpu: &GpuContext,
+        topology: D3D_PRIMITIVE_TOPOLOGY,
+        indices: &[u32],
+        state: &Carried,
+    ) -> Drawn {
         let device = gpu.device();
         let kind = if topology == D3D_PRIMITIVE_TOPOLOGY_POINTLIST {
             D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
         } else {
             D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
         };
-        let pipeline = self.pipeline(device, kind);
+        let pipeline = self.pipeline(device, kind, state);
         let index_buffer = uploaded(device, indices);
         let desc = unsafe { self.target.GetDesc() };
         let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
@@ -518,11 +594,12 @@ impl Draw {
         }
     }
 
-    /// The pipeline drawing `kind` primitives into the target.
+    /// The pipeline drawing `kind` primitives into the target with `state`.
     fn pipeline(
         &self,
         device: &ID3D12Device,
         kind: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
+        state: &Carried,
     ) -> ID3D12PipelineState {
         let targets = Targets {
             formats: vec![DXGI_FORMAT_R32G32B32A32_FLOAT],
@@ -530,7 +607,7 @@ impl Draw {
             topology: kind,
             samples: 1,
         };
-        pipeline(device, &self.root, &self.vs, &self.ps, &targets).unwrap()
+        pipeline(device, &self.root, &self.vs, &self.ps, &targets, state).unwrap()
     }
 }
 

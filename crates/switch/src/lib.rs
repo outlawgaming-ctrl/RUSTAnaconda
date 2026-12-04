@@ -169,7 +169,7 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_DRAW_PIPELINES",
         kind: Kind::Debug,
         default: Default::Flag(false),
-        doc: "1: make a host draw pipeline (FXC and a D3D12 pipeline) for each graphics pipeline the title makes, and log whether it was made. Nothing is drawn with them yet; slows the start.",
+        doc: "1: make a host draw pipeline (FXC and a D3D12 pipeline) for each graphics pipeline the title makes, with the title's blend, sample mask, rasteriser and depth-stencil state, and log whether it was made. Nothing draws with them until replay is built (docs/shader-draw-form.md §9.9 step 10); slows the start.",
     },
     Switch {
         name: "ANACONDA_DRAW_REPLAY",

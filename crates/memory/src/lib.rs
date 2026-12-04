@@ -8,6 +8,7 @@
 //! addresses, so the map is many-to-one: several title ranges may name the
 //! same bytes of one resource.
 
+use anaconda_pipeline::Carried;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
@@ -107,6 +108,8 @@ pub struct DrawPipeline<'a> {
     pub topology: u32,
     /// Samples a pixel.
     pub samples: u32,
+    /// The title's blend, rasteriser and depth-stencil state.
+    pub state: &'a Carried,
 }
 
 /// One mapped range: where it ends and what its first byte is.

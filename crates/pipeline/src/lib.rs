@@ -19,6 +19,9 @@
 
 use std::fmt;
 
+mod carried;
+pub use carried::{carried, Carried, OPAQUE};
+
 /// The alignment of every record and of a payload that holds a pointer.
 const POINTER_ALIGN: usize = 8;
 /// The bytes of a record's type tag.
@@ -104,7 +107,7 @@ pub struct Blob {
 
 /// What a stencil test does and when it passes. The fields are D3D12 enum
 /// values, unchecked.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StencilOps {
     pub fail: u32,
     pub depth_fail: u32,
@@ -114,7 +117,7 @@ pub struct StencilOps {
 
 /// One render target's blend state. The factors and operations are D3D12
 /// enum values, unchecked.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TargetBlend {
     pub blend: bool,
     pub logic_op_enable: bool,
@@ -129,7 +132,7 @@ pub struct TargetBlend {
 }
 
 /// The blend state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Blend {
     pub alpha_to_coverage: bool,
     pub independent: bool,
@@ -137,14 +140,17 @@ pub struct Blend {
 }
 
 /// The rasterizer state. The modes are D3D12 enum values, unchecked.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Rasterizer {
     pub fill_mode: u32,
     pub cull_mode: u32,
     pub front_counter_clockwise: bool,
     pub depth_bias: i32,
-    pub depth_bias_clamp: f32,
-    pub slope_scaled_depth_bias: f32,
+    /// An `f32`'s bits, kept as read so the state compares and hashes
+    /// exactly (`f32::from_bits` gives the value).
+    pub depth_bias_clamp: u32,
+    /// An `f32`'s bits, as `depth_bias_clamp`.
+    pub slope_scaled_depth_bias: u32,
     pub depth_clip: bool,
     pub multisample: bool,
     pub antialiased_line: bool,
@@ -154,7 +160,7 @@ pub struct Rasterizer {
 
 /// The depth-stencil state. The mask and function are D3D12 enum values,
 /// unchecked.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DepthStencil {
     pub depth: bool,
     pub depth_write_mask: u32,
@@ -421,10 +427,6 @@ impl<'a> Record<'a> {
         Ok(i32::from_le_bytes(self.bytes()?))
     }
 
-    fn f32(&mut self) -> Result<f32, PipelineError> {
-        Ok(f32::from_le_bytes(self.bytes()?))
-    }
-
     /// A pointer or a `SIZE_T`.
     fn u64(&mut self) -> Result<u64, PipelineError> {
         Ok(u64::from_le_bytes(self.bytes()?))
@@ -572,8 +574,8 @@ impl<'a> Record<'a> {
             cull_mode: self.u32()?,
             front_counter_clockwise: self.bool()?,
             depth_bias: self.i32()?,
-            depth_bias_clamp: self.f32()?,
-            slope_scaled_depth_bias: self.f32()?,
+            depth_bias_clamp: self.u32()?,
+            slope_scaled_depth_bias: self.u32()?,
             depth_clip: self.bool()?,
             multisample: self.bool()?,
             antialiased_line: self.bool()?,

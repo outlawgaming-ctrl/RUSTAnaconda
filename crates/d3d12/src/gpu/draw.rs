@@ -4,6 +4,7 @@
 
 use super::blit::{blob_bytes, blob_text};
 use anaconda_memory::DrawPipeline;
+use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::{ENTRY, PIXEL_PROFILE, PIXEL_STOPS, VERTEX_PROFILE, VERTEX_STOPS};
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
@@ -159,16 +160,15 @@ pub struct Targets {
 }
 
 /// The pipeline of the compiled `vs` and `ps` entries over `root`,
-/// drawing to `targets`: every channel written, no blending, no depth or
-/// stencil test, no culling.
-// shortcut: the title's blend, rasteriser and depth-stencil state are not
-// carried over yet; carry them when draws are recorded (§8 step 6).
+/// drawing to `targets` with the title's blend, rasteriser and
+/// depth-stencil `state` (docs/shader-draw-form.md §9.9 step 9).
 pub fn pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
     vs: &ID3DBlob,
     ps: &ID3DBlob,
     targets: &Targets,
+    state: &Carried,
 ) -> Result<ID3D12PipelineState, String> {
     if targets.formats.len() > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT as usize {
         return Err(format!("{} render targets", targets.formats.len()));
@@ -178,33 +178,40 @@ pub fn pipeline(
         pShaderBytecode: unsafe { b.GetBufferPointer() },
         BytecodeLength: unsafe { b.GetBufferSize() },
     };
-    let mut blend = D3D12_BLEND_DESC {
-        IndependentBlendEnable: true.into(),
-        ..Default::default()
-    };
-    blend.RenderTarget = [D3D12_RENDER_TARGET_BLEND_DESC {
-        SrcBlend: D3D12_BLEND_ONE,
-        DestBlend: D3D12_BLEND_ZERO,
-        BlendOp: D3D12_BLEND_OP_ADD,
-        SrcBlendAlpha: D3D12_BLEND_ONE,
-        DestBlendAlpha: D3D12_BLEND_ZERO,
-        BlendOpAlpha: D3D12_BLEND_OP_ADD,
-        LogicOp: D3D12_LOGIC_OP_NOOP,
-        RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
-        ..Default::default()
-    }; 8];
+    let (blend, r, d) = (&state.blend, &state.rasterizer, &state.depth_stencil);
     let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
         // A borrowed pointer: not released when desc drops.
         pRootSignature: unsafe { std::mem::transmute_copy(root) },
         VS: bytecode(vs),
         PS: bytecode(ps),
-        BlendState: blend,
-        SampleMask: D3D12_DEFAULT_SAMPLE_MASK,
+        BlendState: D3D12_BLEND_DESC {
+            AlphaToCoverageEnable: blend.alpha_to_coverage.into(),
+            IndependentBlendEnable: blend.independent.into(),
+            RenderTarget: blend.targets.map(target_blend),
+        },
+        SampleMask: state.sample_mask,
         RasterizerState: D3D12_RASTERIZER_DESC {
-            FillMode: D3D12_FILL_MODE_SOLID,
-            CullMode: D3D12_CULL_MODE_NONE,
-            DepthClipEnable: true.into(),
-            ..Default::default()
+            FillMode: D3D12_FILL_MODE(r.fill_mode as i32),
+            CullMode: D3D12_CULL_MODE(r.cull_mode as i32),
+            FrontCounterClockwise: r.front_counter_clockwise.into(),
+            DepthBias: r.depth_bias,
+            DepthBiasClamp: f32::from_bits(r.depth_bias_clamp),
+            SlopeScaledDepthBias: f32::from_bits(r.slope_scaled_depth_bias),
+            DepthClipEnable: r.depth_clip.into(),
+            MultisampleEnable: r.multisample.into(),
+            AntialiasedLineEnable: r.antialiased_line.into(),
+            ForcedSampleCount: r.forced_sample_count,
+            ConservativeRaster: D3D12_CONSERVATIVE_RASTERIZATION_MODE(r.conservative as i32),
+        },
+        DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: d.depth.into(),
+            DepthWriteMask: D3D12_DEPTH_WRITE_MASK(d.depth_write_mask as i32),
+            DepthFunc: D3D12_COMPARISON_FUNC(d.depth_function as i32),
+            StencilEnable: d.stencil.into(),
+            StencilReadMask: d.stencil_read_mask,
+            StencilWriteMask: d.stencil_write_mask,
+            FrontFace: stencil_ops(&d.front),
+            BackFace: stencil_ops(&d.back),
         },
         PrimitiveTopologyType: targets.topology,
         NumRenderTargets: targets.formats.len() as u32,
@@ -221,6 +228,37 @@ pub fn pipeline(
         .map_err(|e| format!("cannot create the pipeline: {e}"))
 }
 
+/// One render target's blend state as D3D12 takes it.
+fn target_blend(t: TargetBlend) -> D3D12_RENDER_TARGET_BLEND_DESC {
+    D3D12_RENDER_TARGET_BLEND_DESC {
+        BlendEnable: t.blend.into(),
+        LogicOpEnable: t.logic_op_enable.into(),
+        SrcBlend: D3D12_BLEND(t.source as i32),
+        DestBlend: D3D12_BLEND(t.destination as i32),
+        BlendOp: D3D12_BLEND_OP(t.operation as i32),
+        SrcBlendAlpha: D3D12_BLEND(t.source_alpha as i32),
+        DestBlendAlpha: D3D12_BLEND(t.destination_alpha as i32),
+        BlendOpAlpha: D3D12_BLEND_OP(t.operation_alpha as i32),
+        LogicOp: D3D12_LOGIC_OP(t.logic_op as i32),
+        RenderTargetWriteMask: t.write_mask,
+    }
+}
+
+/// One face's stencil operations as D3D12 takes them.
+fn stencil_ops(ops: &StencilOps) -> D3D12_DEPTH_STENCILOP_DESC {
+    D3D12_DEPTH_STENCILOP_DESC {
+        StencilFailOp: D3D12_STENCIL_OP(ops.fail as i32),
+        StencilDepthFailOp: D3D12_STENCIL_OP(ops.depth_fail as i32),
+        StencilPassOp: D3D12_STENCIL_OP(ops.pass as i32),
+        StencilFunc: D3D12_COMPARISON_FUNC(ops.function as i32),
+    }
+}
+
+/// What a draw pipeline is made from: the vertex and pixel entries' HLSL,
+/// the target formats, the depth format, topology and samples, and the
+/// title's state.
+type Described = (String, String, Vec<u32>, [u32; 3], Carried);
+
 /// The draw pipelines a run has made, each made once: the entries compiled
 /// once each, over one root signature.
 pub struct DrawPipelines {
@@ -230,7 +268,7 @@ pub struct DrawPipelines {
     /// Each entry compiled, or FXC's refusal, so a refused entry many
     /// pipelines share is compiled once.
     compiled: HashMap<(String, &'static str), Result<ID3DBlob, String>>,
-    made: HashMap<(String, String, Vec<u32>, [u32; 3]), usize>,
+    made: HashMap<Described, usize>,
     pipelines: Vec<ID3D12PipelineState>,
 }
 
@@ -264,6 +302,7 @@ impl DrawPipelines {
             p.pixel.to_string(),
             p.targets.to_vec(),
             [p.depth, p.topology, p.samples],
+            *p.state,
         );
         if let Some(&n) = self.made.get(&key) {
             return Ok(n);
@@ -276,7 +315,7 @@ impl DrawPipelines {
         };
         let vs = self.compiled(pipeline.vertex, VERTEX_PROFILE)?;
         let ps = self.compiled(pipeline.pixel, PIXEL_PROFILE)?;
-        let made = self::pipeline(&self.device, &root, &vs, &ps, &targets)?;
+        let made = self::pipeline(&self.device, &root, &vs, &ps, &targets, p.state)?;
         let n = self.pipelines.len();
         self.pipelines.push(made);
         self.made.insert(key, n);

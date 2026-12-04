@@ -11,6 +11,7 @@ use super::event::Event;
 use super::queue::Queue;
 use crate::placement::Placement;
 use crate::upload_ring::{ring_to_make, texture_layout, Full, TextureLayout, UploadRing};
+use anaconda_pipeline::OPAQUE;
 use anaconda_window::Image;
 use std::mem::ManuallyDrop;
 use windows::Win32::Foundation::RECT;
@@ -223,8 +224,8 @@ fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> 
     super::draw::created_root_signature(device, &desc, "root signature")
 }
 
-/// The pipeline: [`SHADER`] into a [`FRAME_FORMAT`] target, no blending,
-/// no depth.
+/// The pipeline: [`SHADER`] into a [`FRAME_FORMAT`] target, drawn
+/// [`OPAQUE`].
 fn pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
@@ -237,7 +238,7 @@ fn pipeline(
         topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
         samples: 1,
     };
-    super::draw::pipeline(device, root, &vs, &ps, &targets)
+    super::draw::pipeline(device, root, &vs, &ps, &targets, &OPAQUE)
         .map_err(|e| format!("cannot create the present pipeline: {e}"))
 }
 

@@ -19,6 +19,7 @@ anaconda-harness = { path = "../harness" }
 [target.'cfg(windows)'.dev-dependencies]
 anaconda-d3d12 = { path = "../d3d12" }
 anaconda-memory = { path = "../memory" }
+anaconda-pipeline = { path = "../pipeline" }
 windows = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Graphics_Direct3D",
