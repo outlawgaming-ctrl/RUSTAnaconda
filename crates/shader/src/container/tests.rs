@@ -494,16 +494,42 @@ fn each_tables_sizes_bound_what_is_read() {
 #[test]
 fn a_report_names_the_stage_the_size_and_what_stops_the_program() {
     assert_eq!(
-        report(&container(&[NOP, ENDPGM])),
-        "hardware stage 5, 2 dwords, 2 instructions lowered, runs whole"
+        report(&container(&[NOP, ENDPGM]), true),
+        (
+            "hardware stage 5, 2 dwords, 2 instructions lowered, runs whole".to_string(),
+            Some("survey: hardware stage 5, 2 dwords, 2 instructions reached".to_string())
+        )
     );
+    // The survey line names the stop whole and goes on past it.
     assert_eq!(
-        report(&container(&[FLOAT_EXP, ENDPGM])),
-        "hardware stage 5, 2 dwords, 0 instructions lowered, stops at: v_exp_f32_e32 x1"
+        report(&container(&[FLOAT_EXP, ENDPGM]), true),
+        (
+            "hardware stage 5, 2 dwords, 0 instructions lowered, stops at: v_exp_f32_e32 x1"
+                .to_string(),
+            Some(
+                "survey: hardware stage 5, 2 dwords, 2 instructions reached | first stops: \
+                 dword 0: v_exp_f32_e32 v0, v1: opcode not run by the reference interpreter | \
+                 stops: v_exp_f32_e32 x1"
+                    .to_string()
+            )
+        )
     );
+    // A container that is not read has no program to survey.
     assert_eq!(
-        report(b"DXB"),
-        "not read: container tag: needs 0x4 bytes at offset 0x0, past the end"
+        report(b"DXB", true),
+        (
+            "not read: container tag: needs 0x4 bytes at offset 0x0, past the end".to_string(),
+            None
+        )
+    );
+    // Not asked for: the same first line, and no survey is made.
+    assert_eq!(
+        report(&container(&[FLOAT_EXP, ENDPGM]), false),
+        (
+            "hardware stage 5, 2 dwords, 0 instructions lowered, stops at: v_exp_f32_e32 x1"
+                .to_string(),
+            None
+        )
     );
 }
 

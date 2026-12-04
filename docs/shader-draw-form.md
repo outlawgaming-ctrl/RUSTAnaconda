@@ -793,6 +793,11 @@ method is proven.
   `DrawDropped`, `PipelineMissing`, `ShaderStopped`, `ShaderApproximate`,
   `PresentFallback`. Draws that waited for a compile are a plain number in
   the run summary, because nothing is skipped.
+- New `ANACONDA_SHADER_SURVEY`: `Kind::Debug`, a flag, off by default. On,
+  the survey (§10) is made and logged the first time each distinct shader
+  is seen: a second pass over the shader, so it slows the start. It has no
+  hatch: it skips, forces and approximates nothing, and what is lowered is
+  the same either way.
 
 ### 9.8 Not known
 
@@ -1039,3 +1044,81 @@ Runs happen on the owner's machine, and their logs stay out of git.
     Compiling happens outside the pipelines lock. Proof: a second run in the
     game shows the waited-for-compile count at zero, and hitches are
     measured.
+
+## 10. The survey: what a shader holds behind its first stops
+
+Status: built, compiled and unit tested. Not run in the game.
+
+Lowering follows only what a wave can reach, and an instruction that stops
+every wave has no successor. So the `stops at:` list of a shader's line is
+its first stop on each path, and what lies behind is unseen. The survey
+(`anaconda_shader::survey`) shows it, in counts, so the order of the work
+on the title's shaders rests on what they hold.
+
+- **One worklist.** The survey is lowering's own worklist (`emit::reach`)
+  in a mode that goes on to the dword after an instruction that stops every
+  wave: one the interpreter refuses whatever the wave holds, or one with no
+  lowering. There is no second decoder and no sweep of the code, so data in
+  the code is never decoded. A path ends at a word that does not decode
+  (its size is unknown), at the program's end, at a branch outside it, and
+  at a refused instruction no wave falls through: `s_setpc_b64`,
+  `s_rfe_b64`, `s_endpgm_saved`, `s_endpgm_ordered_ps_done` and
+  `s_code_end`.
+- **What a finding means.** Behind a stop the registers the stopped
+  instruction would have written hold something else, so the survey says
+  what instructions are there, never what a wave would do. Behind a call
+  with no callee linked (`s_swappc_b64`, `s_call_b64`) that is every
+  register, and the path itself assumes the callee returns to the next
+  dword: such a finding is an **assumed return**, counted apart, and void
+  until the callee is linked. A case reached both behind the call and
+  without it is not one. The survey does not walk into the place
+  `s_call_b64` names.
+- **Where it is logged.** Only in a run with `ANACONDA_SHADER_SURVEY=1`
+  (§9.7); without it no survey is made. One `[shader]` line the first time
+  a shader's code is seen in the run, before that shader's first line, so a
+  shader many pipelines share is surveyed and logged once. The line is
+  bounded by named constants. The lines are whole in themselves; a run's
+  totals are made by adding them up, as there is no line at the run's end.
+
+The line, with each part after the first left out when it holds nothing:
+
+```
+[shader] <Stage> shader of <bytes> bytes: survey: hardware stage <n>, <n> dwords, <n> instructions reached | first stops: <stop>; <stop> | stops: <name> xN; ... | setreg: <tuple> xN; ... | image: <form> xN; ... | exp: <form> xN; ... | load: <form> xN; ...
+```
+
+- A count is `xN`, followed by `~A` when `A` of the `N` are assumed
+  returns. Entries of a part are joined by `; `, parts by ` | `.
+- **first stops:** each always-stopping instruction a wave can reach, as
+  `dword <offset>: <instruction with its operands>: <why>`. These are the
+  always-stopping instructions among the stops of the shader's own line,
+  with their operands; that line's faults and the stops that depend on a
+  wave's values are not among them. At most 8 are named; then
+  `and <n> more`.
+- **stops:** every instruction that stops every wave, by mnemonic, and the
+  faults that end a path under the names of the shader's own line
+  (`(undecoded word)`, `(ran past the program end)`, `(branch outside the
+  program)`). A fault that only a path past a stop reaches has
+  `behind a stop ` before its name, as in
+  `behind a stop (ran past the program end)`: no wave gets there, and the
+  survey may have made it by walking into data or off the code, so it is
+  not counted with the program's own faults. Stops that depend on a
+  wave's values are not here: the survey goes on past those as lowering
+  does.
+- **setreg:** each `s_setreg_imm32_b32` as `(id, offset, size, literal)`:
+  the hardware register's number, the first bit and the number of bits
+  written, and the literal in hex.
+- **image:** each image instruction as its mnemonic, `dim:<n>` (the
+  instruction's dimension field) and the flags set of `unorm`, `glc`,
+  `slc`, `dlc`, `r128`, `tfe`, `lwe`, `a16`, `d16` and `nsa` (extra
+  address dwords).
+- **exp:** each export as its target's kind (`mrt`, `pos`, `param`, or
+  `target <n>` for one not modelled), `en:<mask>` of its sources, the
+  flags set of `compr`, `done` and `vm`, then `: lowered` or why it stops
+  every wave. A lowered export still stops a wave that exports its target
+  twice; that stop is in the shader's own line.
+- **load:** each scalar memory load (`s_load_dword*`,
+  `s_buffer_load_dword*`) as its mnemonic and what it carries of `glc`,
+  `dlc`, `soffset` (an offset register), `negative` and `unaligned` (its
+  immediate offset), `misaligned` (a register tuple on a register it
+  cannot start on), or `plain` for none.
+- Each tally lists at most 48 kinds, then `and <n> more`.

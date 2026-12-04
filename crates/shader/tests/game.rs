@@ -5,7 +5,7 @@
 use anaconda_harness::require_game;
 use anaconda_rdna::{Program, Wave};
 use anaconda_shader::container::read;
-use anaconda_shader::{lower, lower_lane, Stop};
+use anaconda_shader::{lower, lower_lane, survey, Stop};
 use anaconda_wave::launch::{CROSSES_UNLAUNCHED, MASK_AS_NUMBER};
 use anaconda_wave::Error;
 
@@ -59,6 +59,11 @@ fn every_shader_container_in_the_executables_reads_and_decodes() {
                 shader.program.len(),
                 decoded.len()
             );
+            // The survey goes on past the stops: it reaches no less than
+            // lowering does, and names no stop lowering does not have.
+            let found = survey(&shader.program);
+            assert!(found.first_stops.len() <= stops, "container at {at:#x}");
+            eprintln!("container at {at:#x}: survey: {found}");
             containers += 1;
         }
     }

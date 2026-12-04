@@ -178,6 +178,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "1: make a host draw pipeline (FXC and a D3D12 pipeline) for each graphics pipeline the title makes, with the title's blend, sample mask, rasteriser and depth-stencil state, and log whether it was made. Nothing draws with them until replay is built (docs/shader-draw-form.md §9.9 step 10); slows the start.",
     },
     Switch {
+        name: "ANACONDA_SHADER_SURVEY",
+        kind: Kind::Debug,
+        default: Default::Flag(false),
+        doc: "1: the first time a shader's code is seen at pipeline creation, also log one line on what it holds behind its first stops, in counts (docs/shader-draw-form.md §10). A second pass over each distinct shader; slows the start.",
+    },
+    Switch {
         name: "ANACONDA_DRAW_REPLAY",
         kind: Kind::Hatch { delete_in_step: 3 },
         default: Default::Flag(false),

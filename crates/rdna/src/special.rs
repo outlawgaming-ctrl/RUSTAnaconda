@@ -127,12 +127,33 @@ const HWREG_SIZE_SHIFT: u32 = 11;
 const HWREG_SIZE_BITS: u32 = 5;
 const HWREG_FULL_SIZE: u16 = 32;
 
+/// The fields of an `s_getreg_b32` or `s_setreg` immediate: a bit range of
+/// a hardware register.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hwreg {
+    /// The register's number.
+    pub id: u16,
+    /// The range's first bit.
+    pub offset: u16,
+    /// Its size in bits, 1 to 32.
+    pub size: u16,
+}
+
+impl Hwreg {
+    /// The fields of `imm`.
+    pub fn of(imm: u16) -> Hwreg {
+        Hwreg {
+            id: field(imm, 0, HWREG_ID_BITS),
+            offset: field(imm, HWREG_OFFSET_SHIFT, HWREG_OFFSET_BITS),
+            size: field(imm, HWREG_SIZE_SHIFT, HWREG_SIZE_BITS) + 1,
+        }
+    }
+}
+
 /// `hwreg(...)`: the register's name (or number), and the bit range unless
 /// it is the whole register.
 pub fn hwreg(imm: u16) -> String {
-    let id = field(imm, 0, HWREG_ID_BITS);
-    let offset = field(imm, HWREG_OFFSET_SHIFT, HWREG_OFFSET_BITS);
-    let size = field(imm, HWREG_SIZE_SHIFT, HWREG_SIZE_BITS) + 1;
+    let Hwreg { id, offset, size } = Hwreg::of(imm);
     let name = name_of(tables::HWREG_NAMES, id).map_or_else(|| id.to_string(), str::to_string);
     if offset == 0 && size == HWREG_FULL_SIZE {
         format!("hwreg({name})")
@@ -360,6 +381,10 @@ mod tests {
         assert_eq!(hwreg(0xf801), "hwreg(HW_REG_MODE)");
         assert_eq!(hwreg(0x20c1), "hwreg(HW_REG_MODE, 3, 5)");
         assert_eq!(hwreg(0xf800), "hwreg(0)");
+        let fields = |id, offset, size| Hwreg { id, offset, size };
+        assert_eq!(Hwreg::of(0x20c1), fields(1, 3, 5));
+        assert_eq!(Hwreg::of(0xffff), fields(63, 31, 32));
+        assert_eq!(Hwreg::of(0), fields(0, 0, 1));
     }
 
     #[test]
