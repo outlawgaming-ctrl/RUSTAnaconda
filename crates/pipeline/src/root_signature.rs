@@ -169,7 +169,9 @@ impl Descriptor {
         }
     }
 
-    fn name(self) -> &'static str {
+    /// The kind as the layout line prints it: `CBV`, `SRV`, `UAV` or
+    /// `sampler`.
+    pub fn name(self) -> &'static str {
         match self {
             Descriptor::Srv => "SRV",
             Descriptor::Uav => "UAV",

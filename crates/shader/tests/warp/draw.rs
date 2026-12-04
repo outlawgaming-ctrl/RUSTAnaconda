@@ -19,7 +19,8 @@ use anaconda_d3d12::gpu::title_memory::TitleMemory;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
 use anaconda_measure::{Hatch, HatchTally};
-use anaconda_memory::DrawPipeline;
+use anaconda_memory::list::replay::Unresolved;
+use anaconda_memory::{Descriptions, DrawPipeline};
 use anaconda_pipeline::{Carried, OPAQUE};
 use anaconda_rdna::{EXP_PARAM_FIRST, EXP_POS_FIRST};
 use anaconda_shader::{
@@ -29,6 +30,7 @@ use anaconda_shader::{
 use anaconda_wave::export::{meaning, ColourFormat, Output};
 use anaconda_wave::memory::Memory;
 use anaconda_wave::Wave64;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::{
@@ -246,6 +248,54 @@ fn draw_pipelines_are_made_once_for_each_description() {
         refused.starts_with("the ps_5_0 entry does not compile: "),
         "{refused}"
     );
+
+    // By the api's description number (first-draw PR I): made at its first
+    // use, which waited for the compile, then found; one made at creation
+    // is found and not waited for; a refusal is asked for once.
+    let lines = described(D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE);
+    let listed = Listed {
+        pipelines: vec![triangles, broken, lines],
+        asked: AtomicUsize::new(0),
+    };
+    let Ok(first) = draws.described(2, &listed) else {
+        panic!("description 2 not made");
+    };
+    assert!(first.waited);
+    let Ok(again) = draws.described(2, &listed) else {
+        panic!("description 2 not found");
+    };
+    assert!(!again.waited);
+    assert_eq!(again.state, first.state);
+    assert_eq!(listed.asked.load(Ordering::Relaxed), 1);
+    assert_eq!(draws.make(&lines), Ok(4));
+    let Ok(preloaded) = draws.described(0, &listed) else {
+        panic!("description 0 not found");
+    };
+    assert!(!preloaded.waited);
+    let not_made = Some(Unresolved::PipelineNotMade);
+    assert_eq!(draws.described(1, &listed).err(), not_made);
+    assert_eq!(draws.described(1, &listed).err(), not_made);
+    assert_eq!(draws.described(3, &listed).err(), not_made);
+    assert_eq!(listed.asked.load(Ordering::Relaxed), 4);
+}
+
+/// The api's descriptions as a test lists them, a description's number its
+/// place, counting each time one is asked for.
+struct Listed<'a> {
+    pipelines: Vec<DrawPipeline<'a>>,
+    asked: AtomicUsize,
+}
+
+impl Descriptions for Listed<'_> {
+    fn make(
+        &self,
+        description: usize,
+        make: &mut dyn FnMut(&DrawPipeline<'_>) -> Result<usize, String>,
+    ) -> Result<usize, String> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        let pipeline = self.pipelines.get(description).ok_or("no description")?;
+        make(pipeline)
+    }
 }
 
 /// The memory the vertex shape reads its vertices from: the points'

@@ -37,6 +37,8 @@
 use anaconda_loader::imports::ImportDll;
 use anaconda_native::HostTable;
 
+pub use shaders::Described;
+
 mod audio;
 mod bvh;
 mod com;

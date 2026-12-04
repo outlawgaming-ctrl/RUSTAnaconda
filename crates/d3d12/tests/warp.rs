@@ -536,12 +536,14 @@ struct Fixed {
 }
 
 impl Resolve for Fixed {
-    fn pipeline(&self, description: usize) -> Option<Pipeline> {
-        (description == KNOWN).then(|| Pipeline {
-            state: self.state.clone(),
-            root: self.root.clone(),
-            waited: true,
-        })
+    fn pipeline(&self, description: usize) -> Result<Pipeline, Unresolved> {
+        (description == KNOWN)
+            .then(|| Pipeline {
+                state: self.state.clone(),
+                root: self.root.clone(),
+                waited: true,
+            })
+            .ok_or(Unresolved::Pipeline)
     }
 
     fn render_target(&self, handle: u64) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {

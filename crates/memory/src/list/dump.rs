@@ -13,7 +13,7 @@
 
 use super::{
     draw_refusal, indexed_draw_refusal, u32_at, u64_at, Bound, Command, IndexBuffer, Recording,
-    Refusal, Span, Topology, BLEND_FACTOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES,
+    Refusal, RootView, Span, Topology, BLEND_FACTOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES,
     VERTEX_BUFFER_VIEW_BYTES, VIEWPORT_BYTES, WORD_BYTES,
 };
 use anaconda_pipeline::TOPOLOGY_TRIANGLE;
@@ -130,7 +130,7 @@ pub fn draw_dump(
     };
     let number = lock().admit(pipeline.description)?;
     let bound = Bound::fold(recording.commands());
-    lock().keep_views(bound.graphics_views.values().copied());
+    lock().keep_views(bound.graphics_views.values().map(|v| v.address));
     let marked = recording.marked_before(recording.commands().len());
     let (numbers, refused) = numbers(&bound, draw);
     let refusal = replay_refusal(marked, refused, &bound, pipeline.topology_type, indexed);
@@ -271,8 +271,8 @@ fn replay_refusal(
         Some(Topology::TriangleList) if topology_type != TOPOLOGY_TRIANGLE => {
             format!("refused: pipeline topology type {topology_type}")
         }
-        Some(Topology::TriangleList) if !bound.graphics_views.is_empty() => {
-            "refused: root view bound".to_string()
+        Some(Topology::TriangleList) if !bound.graphics_views.values().all(RootView::readable) => {
+            "refused: root view not a CBV or SRV".to_string()
         }
         Some(Topology::TriangleList) if !bound.graphics_constants.is_empty() => {
             "refused: root constants bound".to_string()
@@ -325,14 +325,19 @@ pub fn located(address: u64, region: &impl Fn(u64) -> Option<(u64, u64)>) -> Str
     }
 }
 
-/// The root views line: each view's index and address, located.
-fn root_views(views: &BTreeMap<u32, u64>, region: &impl Fn(u64) -> Option<(u64, u64)>) -> String {
+/// The root views line: each view's index, kind (`unknown` when the root
+/// signature did not give one) and address, located.
+fn root_views(
+    views: &BTreeMap<u32, RootView>,
+    region: &impl Fn(u64) -> Option<(u64, u64)>,
+) -> String {
     if views.is_empty() {
         return "root views: none".to_string();
     }
-    let shown = views
-        .iter()
-        .map(|(index, &address)| format!("{index}={}", located(address, region)));
+    let shown = views.iter().map(|(index, view)| {
+        let kind = view.kind.map_or("unknown", |k| k.name());
+        format!("{index}={kind} {}", located(view.address, region))
+    });
     format!("root views: {}", capped(shown, views.len()))
 }
 
@@ -448,6 +453,7 @@ mod tests {
     use super::super::fixtures::{indexed, le};
     use super::super::{Pipeline, RenderTargets};
     use super::*;
+    use anaconda_pipeline::root_signature::Descriptor;
 
     fn pipeline(description: usize) -> Command {
         Command::Pipeline(Pipeline {
@@ -543,8 +549,12 @@ mod tests {
             depth: Some(0x50),
         }));
         r.push(Command::Topology(Topology::RectangleList));
-        for (index, address) in [(1, 0x3000), (0, 0x1100)] {
-            r.push(Command::GraphicsRootView { index, address });
+        for (index, address, kind) in [(1, 0x3000, None), (0, 0x1100, Some(Descriptor::Srv))] {
+            r.push(Command::GraphicsRootView {
+                index,
+                address,
+                kind,
+            });
         }
         let values = r.copy(&le(&[0u32, 7], u32::to_le_bytes)).unwrap();
         r.push(Command::GraphicsRootConstants { index: 2, values });
@@ -585,7 +595,7 @@ mod tests {
                 "vertex buffers: slot 0: 0x1000 (region 0x1000 length 0x200) size 96 stride 12",
                 "render targets: 2, handles 0x40 0x48, depth 0x50",
                 "topology: rectangle list",
-                "root views: 0=0x1100 (region 0x1000 length 0x200) 1=0x3000 (not tracked)",
+                "root views: 0=SRV 0x1100 (region 0x1000 length 0x200) 1=unknown 0x3000 (not tracked)",
                 "compute root tables: 0=0x70 1=0x90",
                 "root constants: 2=[0 7]",
                 "index buffer: none",
@@ -627,7 +637,11 @@ mod tests {
         let mut r = Recording::new();
         r.push(pipeline(1));
         for (index, address) in [(0, 0x100), (1, 0x200)] {
-            r.push(Command::GraphicsRootView { index, address });
+            r.push(Command::GraphicsRootView {
+                index,
+                address,
+                kind: None,
+            });
         }
         dump(&dumps, &r).unwrap();
         let mut d = dumps.lock().unwrap();
@@ -639,6 +653,7 @@ mod tests {
         r.push(Command::GraphicsRootView {
             index: 0,
             address: 0x300,
+            kind: None,
         });
         dump(&dumps, &r).unwrap();
         let mut d = dumps.lock().unwrap();
@@ -717,13 +732,34 @@ mod tests {
             replay_refusal(None, None, &bound, line, None),
             "refused: pipeline topology type 2"
         );
+        // A CBV or SRV view is not refused; a UAV or unknown one is.
+        let mut readable = bound.clone();
+        readable.apply(Command::GraphicsRootView {
+            index: 1,
+            address: 0x2000,
+            kind: Some(Descriptor::Cbv),
+        });
+        assert_eq!(
+            replay_refusal(None, None, &readable, triangle, None),
+            "not refused"
+        );
+        readable.apply(Command::GraphicsRootView {
+            index: 0,
+            address: 0x1000,
+            kind: Some(Descriptor::Uav),
+        });
+        assert_eq!(
+            replay_refusal(None, None, &readable, triangle, None),
+            "refused: root view not a CBV or SRV"
+        );
         bound.apply(Command::GraphicsRootView {
             index: 0,
             address: 0x1000,
+            kind: None,
         });
         assert_eq!(
             replay_refusal(None, None, &bound, triangle, None),
-            "refused: root view bound"
+            "refused: root view not a CBV or SRV"
         );
         // The pipeline's type is named over a root view, as the decode does.
         assert_eq!(
@@ -735,7 +771,7 @@ mod tests {
         bound.apply(Command::GraphicsRootConstants { index: 1, values });
         assert_eq!(
             replay_refusal(None, None, &bound, triangle, None),
-            "refused: root view bound"
+            "refused: root view not a CBV or SRV"
         );
         bound.apply(Command::GraphicsRootSignature(9));
         bound.apply(Command::GraphicsRootConstants { index: 1, values });

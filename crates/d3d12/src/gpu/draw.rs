@@ -3,7 +3,9 @@
 //! signature, and the pipeline over them.
 
 use super::blit::{blob_bytes, blob_text};
-use anaconda_memory::DrawPipeline;
+use super::replay::Pipeline;
+use anaconda_memory::list::replay::Unresolved;
+use anaconda_memory::{Descriptions, DrawPipeline};
 use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::{ENTRY, PIXEL_PROFILE, PIXEL_STOPS, VERTEX_PROFILE, VERTEX_STOPS};
 use std::collections::HashMap;
@@ -259,7 +261,7 @@ fn stencil_ops(ops: &StencilOps) -> D3D12_DEPTH_STENCILOP_DESC {
 /// What a draw pipeline is made from: the vertex and pixel entries' HLSL,
 /// the target formats, the depth format, topology and samples, and the
 /// title's state.
-type Described = (String, String, Vec<u32>, [u32; 3], Carried);
+type PipelineKey = (String, String, Vec<u32>, [u32; 3], Carried);
 
 /// The draw pipelines a run has made, each made once: the entries compiled
 /// once each, over one root signature.
@@ -270,8 +272,12 @@ pub struct DrawPipelines {
     /// Each entry compiled, or FXC's refusal, so a refused entry many
     /// pipelines share is compiled once.
     compiled: HashMap<(String, &'static str), Result<ID3DBlob, String>>,
-    made: HashMap<Described, usize>,
+    made: HashMap<PipelineKey, usize>,
     pipelines: Vec<ID3D12PipelineState>,
+    /// Each api description number asked for, and the number of its
+    /// pipeline here or why it was not made, so a refused one is asked
+    /// for and logged once.
+    described: HashMap<usize, Result<usize, String>>,
 }
 
 impl DrawPipelines {
@@ -292,7 +298,51 @@ impl DrawPipelines {
             compiled: HashMap::new(),
             made: HashMap::new(),
             pipelines: Vec::new(),
+            described: HashMap::new(),
         }
+    }
+
+    /// The host pipeline of the api's description numbered `description`
+    /// (docs/shader-draw-form.md §9.6), made at its first use from what
+    /// `descriptions` holds of it, and whether this call made it: the draw
+    /// then waited for its compile. A pipeline made before, at creation
+    /// under `ANACONDA_DRAW_PIPELINES`, is only found. A failure is logged
+    /// the first time and refused as [`Unresolved::PipelineNotMade`].
+    pub fn described(
+        &mut self,
+        description: usize,
+        descriptions: &dyn Descriptions,
+    ) -> Result<Pipeline, Unresolved> {
+        let made_before = self.pipelines.len();
+        let made = match self.described.get(&description) {
+            Some(made) => made.clone(),
+            None => {
+                let made = descriptions.make(description, &mut |p| self.make(p));
+                if let Err(e) = &made {
+                    eprintln!("[graphics] description {description}: no host pipeline: {e}");
+                }
+                self.described.insert(description, made.clone());
+                made
+            }
+        };
+        let n = made.map_err(|_| Unresolved::PipelineNotMade)?;
+        // `descriptions` is outside code: a number `make` never gave is
+        // refused, not indexed.
+        let state = self
+            .pipelines
+            .get(n)
+            .ok_or(Unresolved::PipelineNotMade)?
+            .clone();
+        let root = self
+            .root
+            .as_ref()
+            .map_err(|_| Unresolved::PipelineNotMade)?;
+        Ok(Pipeline {
+            state,
+            root: root.clone(),
+            // `make` gives a new pipeline the next number.
+            waited: n >= made_before,
+        })
     }
 
     /// `pipeline`'s number, made now if it is new.

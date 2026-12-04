@@ -583,29 +583,48 @@ fn a_report_names_the_stage_the_size_and_what_stops_the_program() {
 #[test]
 fn a_pipelines_draw_entries_are_made_or_say_why_not() {
     let shader = container(&[NOP, ENDPGM]);
+    let pixel = patched_pixel(1);
     let one = [ColourFormat::Abgr32];
     assert_eq!(
-        report_of(&shader, &shader, &one),
-        "draw entries: vertex made, pixel made"
+        report_of(&shader, &pixel, &one),
+        "draw entries: vertex made (runs whole), pixel made (runs whole)"
+    );
+    // Each made entry names what stops its program, counted by its stop
+    // table, which has a row for each place the lane form stops.
+    let stopping = container(&[FLOAT_EXP, ENDPGM]);
+    assert_eq!(
+        report_of(&stopping, &pixel, &one),
+        "draw entries: vertex made (stops at: v_exp_f32_e32 x2), pixel made (runs whole)"
     );
     // A pixel entry draws to at most seven targets.
-    let line = report_of(&shader, &shader, &[ColourFormat::R32; 8]);
+    let line = report_of(&shader, &patched_pixel(8), &[ColourFormat::R32; 8]);
     assert!(
-        line.starts_with("draw entries: vertex made, pixel not made: "),
+        line.starts_with("draw entries: vertex made (runs whole), pixel not made: "),
         "{line}"
     );
-    let line = report_of(b"DXBC", &shader, &one);
+    let line = report_of(b"DXBC", &pixel, &one);
     assert!(
         line.starts_with("draw entries: vertex not read: "),
         "{line}"
     );
-    assert!(line.ends_with(", pixel made"), "{line}");
+    assert!(line.ends_with(", pixel made (runs whole)"), "{line}");
+    // A pixel shader whose export is not patched is read but not patched.
+    assert_eq!(
+        report_of(&shader, &shader, &one),
+        "draw entries: vertex made (runs whole), pixel not patched: export patch length: needs 0x4 bytes \
+         at offset 0x19c, past the end"
+    );
+    assert_eq!(
+        report_of(&shader, &pixel, &[ColourFormat::R32; 2]),
+        "draw entries: vertex made (runs whole), pixel not patched: target 1 is bound but the shader has no \
+         export patch for it"
+    );
 }
 
 #[test]
 fn each_draw_entry_keeps_its_programs_stop_table() {
     let stopping = container(&[FLOAT_EXP, ENDPGM]);
-    let whole = container(&[NOP, ENDPGM]);
+    let whole = patched_pixel(1);
     let (vertex, pixel) = draw_entries(&stopping, &whole, &[ColourFormat::Abgr32]);
     let (vertex, pixel) = (vertex.unwrap(), pixel.unwrap());
     let refused =
@@ -618,7 +637,7 @@ fn each_draw_entry_keeps_its_programs_stop_table() {
 
 fn report_of(vertex: &[u8], pixel: &[u8], targets: &[ColourFormat]) -> String {
     let (vertex, pixel) = draw_entries(vertex, pixel, targets);
-    draw_line(&vertex, &pixel)
+    draw_line(vertex.as_ref(), pixel.as_ref())
 }
 
 /// The slot the title's vertex shaders use.
@@ -847,19 +866,209 @@ fn snippet(format: u32) -> [u32; PATCH_DWORDS] {
 /// A pixel record whose export table writes target 0
 /// at dword `at` of `code` with format 4's snippet, and no other target.
 fn pixel_record(at: u32) -> Vec<u8> {
+    pixel_record_for(1, at)
+}
+
+/// A pixel record whose export table writes its first `targets` targets,
+/// each at dword `at` of `code`, and no other target.
+fn pixel_record_for(targets: u64, at: u32) -> Vec<u8> {
     let mut record = vec![0; PIXEL_RECORD_BYTES];
     put(&mut record, EXPORT_PATCH_DWORDS_AT, PATCH_DWORDS as u32);
     for target in 0..EXPORT_TARGETS {
-        let slot = EXPORT_TABLE_AT + target * EXPORT_SLOT_BYTES;
-        put(&mut record, slot, if target == 0 { at } else { NO_PATCH });
+        let slot = export_slot(target);
+        put(
+            &mut record,
+            slot,
+            if target < targets { at } else { NO_PATCH },
+        );
         for format in 0..EXPORT_FORMATS {
-            let snippet_at = slot + SECOND_DWORD + format * EXPORT_SNIPPET_BYTES;
-            for (n, dword) in snippet(format as u32).into_iter().enumerate() {
-                put(&mut record, snippet_at + (n * DWORD) as u64, dword);
-            }
+            put_snippet(&mut record, target, format, &snippet(format as u32));
         }
     }
     record
+}
+
+/// `record` with `dwords` as target `target`'s snippet for `format`.
+fn put_snippet(record: &mut [u8], target: u64, format: u64, dwords: &[u32]) {
+    let snippet_at = export_slot(target) + SECOND_DWORD + format * EXPORT_SNIPPET_BYTES;
+    for (n, &dword) in dwords.iter().enumerate() {
+        put(record, snippet_at + (n * DWORD) as u64, dword);
+    }
+}
+
+/// The program the test pixel containers ship: format 4's snippet right
+/// after the identity, then the end.
+fn shipped_pixel_program() -> Vec<u32> {
+    [&snippet(4)[..], &[ENDPGM]].concat()
+}
+
+/// A pixel container of [`shipped_pixel_program`] whose first `targets`
+/// targets are each patched at the program's first dword.
+fn patched_pixel(targets: u64) -> Vec<u8> {
+    let record = pixel_record_for(targets, IDENTITY_DWORDS as u32);
+    let code = code(&shipped_pixel_program());
+    container_of(&fssm_with(&[PIXEL_STAGE], &record, &code, &[]))
+}
+
+/// `exp mrt0 v0, v0, v1, v1 done compr vm`: the half floats of two
+/// registers.
+const EXPORT_COLOUR_HALVES: [u32; 2] = [0xf800_1c0f, 0x0000_0100];
+/// `exp mrt0 v0, v1, v2, v3 done vm`.
+const EXPORT_COLOUR: [u32; 2] = [0xf800_180f, 0x0302_0100];
+
+#[test]
+fn each_bound_target_is_patched_with_its_formats_snippet_and_nothing_else() {
+    // The patch in the program's second dword, the identity counted.
+    let at = IDENTITY_DWORDS as u32 + 1;
+    let program = [&[NOP][..], &snippet(4), &[ENDPGM; 3]].concat();
+    let code = code(&program);
+    let shader = evidence_of(&pixel_record_for(2, at), &code, &[]).unwrap();
+    let patched = |formats: &[ColourFormat]| shader.patched_program(formats);
+    let with = |format: u32| [&[NOP][..], &snippet(format), &[ENDPGM; 3]].concat();
+    assert_eq!(patched(&[ColourFormat::Abgr32]), Ok(with(9)));
+    assert_eq!(patched(&[ColourFormat::R32]), Ok(with(1)));
+    // No target bound: the code as shipped.
+    assert_eq!(patched(&[]), Ok(program.clone()));
+    // Both targets patch the same dwords here: the last bound wins.
+    assert_eq!(
+        patched(&[ColourFormat::Gr32, ColourFormat::Ar32]),
+        Ok(with(3))
+    );
+    // The shipped code is kept as it is.
+    assert_eq!(shader.program, program);
+
+    // A bound target with no patch, and one past the table.
+    let three = [ColourFormat::R32; 3];
+    assert_eq!(
+        patched(&three),
+        Err(ContainerError::NoExportPatch { target: 2 })
+    );
+    assert_eq!(
+        ContainerError::NoExportPatch { target: 2 }.to_string(),
+        "target 2 is bound but the shader has no export patch for it"
+    );
+    let all = [ColourFormat::R32; EXPORT_TARGETS as usize + 1];
+    assert_eq!(
+        patched(&all),
+        Err(ContainerError::Unexpected {
+            what: "bound render target count",
+            found: EXPORT_TARGETS + 1
+        })
+    );
+
+    // A format whose snippet is all zeros, and one with a zero dword.
+    let mut record = pixel_record_for(2, at);
+    put_snippet(&mut record, 1, 9, &[0; PATCH_DWORDS]);
+    put_snippet(&mut record, 0, 1, &[0, 0, 0, NOP]);
+    let shader = evidence_of(&record, &code, &[]).unwrap();
+    let formats = [ColourFormat::R32, ColourFormat::Abgr32];
+    assert_eq!(
+        shader.patched_program(&formats),
+        Err(ContainerError::NoExportSnippet {
+            target: 1,
+            format: 9
+        })
+    );
+    assert_eq!(
+        ContainerError::NoExportSnippet {
+            target: 1,
+            format: 9
+        }
+        .to_string(),
+        "target 1 has no export snippet for format 9"
+    );
+    assert_eq!(
+        shader.patched_program(&formats[..1]),
+        Ok([&[NOP][..], &[0, 0, 0, NOP], &[ENDPGM; 3]].concat())
+    );
+
+    // A patch over the identity.
+    let first = IDENTITY_DWORDS as u32;
+    for over in [first - 1, 0] {
+        let shader = evidence_of(&pixel_record(over), &code, &[]).unwrap();
+        assert_eq!(
+            shader.patched_program(&formats[..1]),
+            Err(ContainerError::Unexpected {
+                what: "export patch offset",
+                found: over.into()
+            })
+        );
+    }
+    let shader = evidence_of(&pixel_record(first), &code, &[]).unwrap();
+    assert!(shader.patched_program(&formats[..1]).is_ok());
+
+    // A patch that runs past the program, by one dword.
+    let past = (code.len() / DWORD - PATCH_DWORDS + 1) as u32;
+    let shader = evidence_of(&pixel_record(past), &code, &[]).unwrap();
+    assert_eq!(
+        shader.patched_program(&formats[..1]),
+        Err(ContainerError::Truncated {
+            what: "export patch",
+            offset: past.into(),
+            len: PATCH_DWORDS as u64
+        })
+    );
+    let shader = evidence_of(&pixel_record(past - 1), &code, &[]).unwrap();
+    assert!(shader.patched_program(&formats[..1]).is_ok());
+
+    // The length is checked as the evidence checks it.
+    let mut record = pixel_record(at);
+    put(&mut record, EXPORT_PATCH_DWORDS_AT, 0);
+    let shader = evidence_of(&record, &code, &[]).unwrap();
+    assert_eq!(
+        shader.patched_program(&formats[..1]).err(),
+        unexpected_patch(0).err()
+    );
+
+    // Another stage's code is not patched.
+    let shader = read(&container_of(&fssm_with(
+        &[VERTEX_SLOT],
+        &pixel_record(at),
+        &code,
+        &[],
+    )))
+    .unwrap();
+    assert_eq!(shader.patched_program(&formats), Ok(program));
+}
+
+#[test]
+fn a_pixel_entry_lowers_the_export_its_targets_format_patches_in() {
+    let vertex = container(&[NOP, ENDPGM]);
+    // Shipped with the half float export, as the title's are.
+    let mut record = pixel_record(IDENTITY_DWORDS as u32);
+    let half = [NOP, NOP, EXPORT_COLOUR_HALVES[0], EXPORT_COLOUR_HALVES[1]];
+    let full = [NOP, NOP, EXPORT_COLOUR[0], EXPORT_COLOUR[1]];
+    put_snippet(
+        &mut record,
+        0,
+        ColourFormat::Abgr16Float.field().into(),
+        &half,
+    );
+    put_snippet(&mut record, 0, ColourFormat::Abgr32.field().into(), &full);
+    let pixel = container_of(&fssm_with(
+        &[PIXEL_STAGE],
+        &record,
+        &code(&[&half[..], &[ENDPGM]].concat()),
+        &[],
+    ));
+    // The export's flags, as the entry stores them.
+    let flags = |compr| {
+        let how = anaconda_rdna::Export {
+            target: 0,
+            enable: 0xf,
+            compr,
+            done: true,
+            vm: true,
+        };
+        format!("u, {}u);", crate::state::ExportFlags::of(&how))
+    };
+    let hlsl = |format| draw_entries(&vertex, &pixel, &[format]).1.unwrap().hlsl;
+    let wide = hlsl(ColourFormat::Abgr32);
+    assert!(wide.contains(&flags(false)), "{wide}");
+    assert!(!wide.contains(&flags(true)), "{wide}");
+    let packed = hlsl(ColourFormat::Abgr16Float);
+    assert!(packed.contains(&flags(true)), "{packed}");
+    assert!(!packed.contains(&flags(false)), "{packed}");
 }
 
 #[test]
@@ -907,6 +1116,17 @@ fn a_pixel_record_says_where_each_target_is_patched_and_what_the_code_ships() {
     );
     let shader = evidence_of(&pixel_record(past - 1), &code, &[]).unwrap();
     assert!(shader.export_patches().is_ok());
+
+    // A patch over the identity is refused, as the draw refuses it.
+    let over = IDENTITY_DWORDS as u32 - 1;
+    let shader = evidence_of(&pixel_record(over), &code, &[]).unwrap();
+    assert_eq!(
+        shader.export_patches(),
+        Err(ContainerError::Unexpected {
+            what: "export patch offset",
+            found: over.into()
+        })
+    );
 
     // A patch of no dwords, and one longer than a snippet.
     let mut record = pixel_record(at);

@@ -309,6 +309,16 @@ st(STEPS, steps);
 }
 ";
 
+/// `stops` counted by [`stop_name`], as [`Lowered::stops_by_name`] gives
+/// them.
+pub(crate) fn stops_by_name(stops: &[Stop]) -> BTreeMap<&str, usize> {
+    let mut counts = BTreeMap::new();
+    for stop in stops {
+        *counts.entry(stop_name(stop)).or_default() += 1;
+    }
+    counts
+}
+
 /// What stops the wave at `stop`: the mnemonic of an instruction that is
 /// refused or not lowered, or the kind of fault in the program.
 pub(crate) fn stop_name(stop: &Stop) -> &str {
@@ -384,11 +394,7 @@ impl Lowered {
     /// translator still owes the program, and of the instructions it
     /// lowers that stop for some values a wave can hold.
     pub fn stops_by_name(&self) -> BTreeMap<&str, usize> {
-        let mut counts = BTreeMap::new();
-        for stop in &self.reasons {
-            *counts.entry(stop_name(stop)).or_default() += 1;
-        }
-        counts
+        stops_by_name(&self.reasons)
     }
 
     /// How the wave whose `state` the shader left ran: the number of

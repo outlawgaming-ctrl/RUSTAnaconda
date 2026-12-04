@@ -35,6 +35,7 @@ use anaconda_pipeline::dxbc::{self, PartError, DXBC_TAG};
 use anaconda_rdna::layout::{vop3, vop3_sources, LITERAL};
 use anaconda_wave::export::ColourFormat;
 use std::fmt::{self, Write};
+use std::ops::Range;
 
 /// Where a part, a block table row and both console headers keep their
 /// second dword: a part's size, a row's offset, the header's version.
@@ -256,38 +257,21 @@ impl ConsoleShader {
             return Ok(Vec::new());
         }
         let record = &self.evidence.record;
-        let len = u32_at(record, EXPORT_PATCH_DWORDS_AT, "export patch length")?;
-        // With no dwords, every snippet would match the shipped code.
-        if len == 0 || u64::from(len) * DWORD as u64 > EXPORT_SNIPPET_BYTES {
-            return Err(ContainerError::Unexpected {
-                what: "export patch length",
-                found: len.into(),
-            });
-        }
+        let len = export_patch_dwords(record)?;
         let mut patches = Vec::new();
         for target in 0..EXPORT_TARGETS {
-            let slot = EXPORT_TABLE_AT + target * EXPORT_SLOT_BYTES;
+            let slot = export_slot(target);
             let at = u32_at(record, slot, "export patch offset")?;
             if at == NO_PATCH {
                 continue;
             }
-            let code = self.identity.iter().chain(&self.program);
-            let shipped: Vec<u8> = code
-                .skip(at as usize)
-                .take(len as usize)
+            let shipped: Vec<u8> = self.program[self.patch_window(at, len)?]
+                .iter()
                 .flat_map(|dword| dword.to_le_bytes())
                 .collect();
-            if shipped.len() != len as usize * DWORD {
-                return Err(ContainerError::Truncated {
-                    what: "export patch",
-                    offset: at.into(),
-                    len: len.into(),
-                });
-            }
             let mut found = None;
             for format in 0..EXPORT_FORMATS {
-                let snippet = slot + SECOND_DWORD + format * EXPORT_SNIPPET_BYTES;
-                if slice(record, snippet, shipped.len() as u64, "export snippet")? == shipped {
+                if export_snippet(record, slot, format, len)? == shipped {
                     found.get_or_insert(format as u8);
                 }
             }
@@ -299,6 +283,103 @@ impl ConsoleShader {
         }
         Ok(patches)
     }
+
+    /// The program the console runs when render target `n` is bound with
+    /// export format `formats[n]`: each bound target's export patched in
+    /// with its format's snippet, as the runtime does. The shipped code
+    /// holds one format's export whatever the target is, so a draw lowers
+    /// this, never [`ConsoleShader::program`]. Shaders of other stages are
+    /// not patched.
+    pub fn patched_program(&self, formats: &[ColourFormat]) -> Result<Vec<u32>, ContainerError> {
+        let mut program = self.program.clone();
+        if self.hardware_stage != PIXEL_STAGE {
+            return Ok(program);
+        }
+        let record = &self.evidence.record;
+        let len = export_patch_dwords(record)?;
+        if formats.len() > EXPORT_TARGETS as usize {
+            return Err(ContainerError::Unexpected {
+                what: "bound render target count",
+                found: formats.len() as u64,
+            });
+        }
+        for (target, format) in (0u8..).zip(formats) {
+            let slot = export_slot(target.into());
+            let at = u32_at(record, slot, "export patch offset")?;
+            // shortcut: a bound target the shader does not write is refused,
+            // though leaving the code as it is may be right; relax it when a
+            // run shows a pipeline that binds one.
+            if at == NO_PATCH {
+                return Err(ContainerError::NoExportPatch { target });
+            }
+            let window = &mut program[self.patch_window(at, len)?];
+            let field = format.field();
+            let snippet = export_snippet(record, slot, field.into(), len)?;
+            if snippet.iter().all(|&byte| byte == 0) {
+                return Err(ContainerError::NoExportSnippet {
+                    target,
+                    format: field,
+                });
+            }
+            for (dword, bytes) in window.iter_mut().zip(snippet.chunks_exact(DWORD)) {
+                *dword = padded_dword(bytes);
+            }
+        }
+        Ok(program)
+    }
+
+    /// The dwords of [`ConsoleShader::program`] a patch of `len` dwords at
+    /// `at`, counted from the code's start, covers. The table counts the
+    /// identity, which is never patched, so a patch over it is refused, as
+    /// is one past the program.
+    fn patch_window(&self, at: u32, len: u32) -> Result<Range<usize>, ContainerError> {
+        let start =
+            (at as usize)
+                .checked_sub(IDENTITY_DWORDS)
+                .ok_or(ContainerError::Unexpected {
+                    what: "export patch offset",
+                    found: at.into(),
+                })?;
+        let window = start..start + len as usize;
+        if window.end > self.program.len() {
+            return Err(ContainerError::Truncated {
+                what: "export patch",
+                offset: at.into(),
+                len: len.into(),
+            });
+        }
+        Ok(window)
+    }
+}
+
+/// How many dwords a pixel `record` says each target's patch is.
+fn export_patch_dwords(record: &[u8]) -> Result<u32, ContainerError> {
+    let len = u32_at(record, EXPORT_PATCH_DWORDS_AT, "export patch length")?;
+    // With no dwords, every snippet would match the shipped code.
+    if len == 0 || u64::from(len) * DWORD as u64 > EXPORT_SNIPPET_BYTES {
+        return Err(ContainerError::Unexpected {
+            what: "export patch length",
+            found: len.into(),
+        });
+    }
+    Ok(len)
+}
+
+/// Where a pixel record's export table keeps render target `target`'s slot.
+fn export_slot(target: u64) -> u64 {
+    EXPORT_TABLE_AT + target * EXPORT_SLOT_BYTES
+}
+
+/// The first `len` dwords of the snippet for export format `format` in the
+/// export table `slot` of `record`.
+fn export_snippet(
+    record: &[u8],
+    slot: u64,
+    format: u64,
+    len: u32,
+) -> Result<&[u8], ContainerError> {
+    let at = slot + SECOND_DWORD + format * EXPORT_SNIPPET_BYTES;
+    slice(record, at, u64::from(len) * DWORD as u64, "export snippet")
 }
 
 /// Where a stage record keeps a table's offset in the payload and its row
@@ -340,6 +421,20 @@ pub enum ContainerError {
     },
     /// The hardware stage slots in use, when that is not exactly one.
     Stages(Vec<usize>),
+    /// Render target `target` is bound, and the pixel shader's export table
+    /// has no patch for it.
+    NoExportPatch {
+        /// The render target.
+        target: u8,
+    },
+    /// Render target `target` is bound with `SPI_SHADER_EX_FORMAT`
+    /// `format`, and the export table has no snippet for that format.
+    NoExportSnippet {
+        /// The render target.
+        target: u8,
+        /// The export format's field value.
+        format: u32,
+    },
 }
 
 impl fmt::Display for ContainerError {
@@ -360,6 +455,14 @@ impl fmt::Display for ContainerError {
             ContainerError::Stages(slots) => write!(
                 f,
                 "hardware stage slots {slots:?} are in use; exactly one is expected"
+            ),
+            ContainerError::NoExportPatch { target } => write!(
+                f,
+                "target {target} is bound but the shader has no export patch for it"
+            ),
+            ContainerError::NoExportSnippet { target, format } => write!(
+                f,
+                "target {target} has no export snippet for format {format}"
             ),
         }
     }
@@ -441,19 +544,11 @@ pub fn report(container: &[u8], surveyed: bool) -> (String, Vec<String>) {
         shader.hardware_stage,
         shader.program.len(),
     );
-    let mut line = format!(
-        "{place}{} instructions lowered, ",
-        lowered.cost.instructions
+    let line = format!(
+        "{place}{} instructions lowered, {}",
+        lowered.cost.instructions,
+        stops_said(lowered.stops())
     );
-    let stops = lowered.stops_by_name();
-    if stops.is_empty() {
-        line += "runs whole";
-    } else {
-        line += "stops at:";
-        for (name, count) in stops {
-            let _ = write!(line, " {name} x{count}");
-        }
-    }
     let survey = surveyed.then(|| format!("survey: {place}{}", crate::survey(&shader.program)));
     let first_seen = survey.into_iter().chain([evidence_line(&shader)]);
     (line, first_seen.collect())
@@ -568,7 +663,8 @@ pub struct DrawEntry {
 /// The draw entries (docs/shader-draw-form.md §8 step 6) of a graphics
 /// pipeline's vertex and pixel `containers`, whose colour slot `n` draws to
 /// render target `n` of export format `targets[n]`: each entry, or why it
-/// is not made.
+/// is not made. The pixel entry is lowered from the code patched for those
+/// formats ([`ConsoleShader::patched_program`]).
 // shortcut: the launch map, a one-to-one attribute linkage and slot `n` to
 // target `n` are assumed, not read from the console's pipeline state; read
 // them when a real shader needs them (§8 step 7).
@@ -577,12 +673,11 @@ pub fn draw_entries(
     pixel: &[u8],
     targets: &[ColourFormat],
 ) -> (Result<DrawEntry, String>, Result<DrawEntry, String>) {
-    let lane = |container: &[u8]| {
-        read(container)
-            .map(|shader| crate::lower_lane(&shader.program, REPORT_STEP_LIMIT))
-            .map_err(|error| format!("not read: {error}"))
+    let lane = |program: Result<Vec<u32>, String>| {
+        program.map(|program| crate::lower_lane(&program, REPORT_STEP_LIMIT))
     };
-    let vertex = lane(vertex);
+    let read = |container| read(container).map_err(|error| format!("not read: {error}"));
+    let vertex = lane(read(vertex).map(|shader| shader.program));
     // The pixel takes in what the vertex hands on (`Linkage::handed_on`).
     let handed_on = vertex.as_ref().ok().map(Lowered::handed_on);
     let vertex = vertex.and_then(|lowered| {
@@ -590,6 +685,12 @@ pub fn draw_entries(
             vertex_index: Some(VERTEX_INDEX),
         };
         entry(lowered.vertex(&launch), &lowered)
+    });
+    // The container is read; its export patch is what a refusal here names.
+    let pixel = read(pixel).and_then(|shader| {
+        shader
+            .patched_program(targets)
+            .map_err(|error| format!("not patched: {error}"))
     });
     let pixel = lane(pixel).and_then(|lowered| {
         let linkage = Linkage {
@@ -609,6 +710,19 @@ pub fn draw_entries(
     (vertex, pixel)
 }
 
+/// `stops` by mnemonic and count, or that the program runs whole.
+fn stops_said(stops: &[Stop]) -> String {
+    let counts = crate::stops_by_name(stops);
+    if counts.is_empty() {
+        return "runs whole".to_string();
+    }
+    let mut line = "stops at:".to_string();
+    for (name, count) in counts {
+        let _ = write!(line, " {name} x{count}");
+    }
+    line
+}
+
 /// The entry of `lowered` whose HLSL is `hlsl`, or why it is not made.
 fn entry(hlsl: Result<String, DrawError>, lowered: &Lowered) -> Result<DrawEntry, String> {
     let hlsl = hlsl.map_err(|e| format!("not made: {e}"))?;
@@ -619,10 +733,15 @@ fn entry(hlsl: Result<String, DrawError>, lowered: &Lowered) -> Result<DrawEntry
 }
 
 /// One line on [`draw_entries`]' `vertex` and `pixel`: whether each entry
-/// is made, or why not.
-pub fn draw_line<T>(vertex: &Result<T, String>, pixel: &Result<T, String>) -> String {
-    let said = |entry: &Result<T, String>| match entry {
-        Ok(_) => "made".to_string(),
+/// is made and what in its program stops a wave, or why it is not made.
+/// The pixel's stops are those of the code patched for the bound targets,
+/// which [`report`] does not lower.
+pub fn draw_line(
+    vertex: Result<&DrawEntry, &String>,
+    pixel: Result<&DrawEntry, &String>,
+) -> String {
+    let said = |entry: Result<&DrawEntry, &String>| match entry {
+        Ok(entry) => format!("made ({})", stops_said(&entry.stops)),
         Err(why) => why.clone(),
     };
     format!(

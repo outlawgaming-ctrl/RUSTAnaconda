@@ -21,8 +21,8 @@
 //! under the console's rectangle list, which D3D12 does not have, a
 //! triangle list under a pipeline of another topology type
 //! ([`Unresolved::TopologyType`]), and a draw with a graphics root view
-//! bound ([`Unresolved::RootView`]), whose kind and size the recording
-//! does not hold, or with graphics root constants bound
+//! bound that is not a CBV or SRV of the bound root signature
+//! ([`Unresolved::RootView`]), or with graphics root constants bound
 //! ([`Unresolved::RootConstants`]), which the replay's root signature has
 //! no parameter for. An indexed draw (slot 13) decodes as a draw does,
 //! then needs an index buffer bound (slot 47, [`Unresolved::IndexBuffer`])
@@ -33,10 +33,11 @@
 
 use super::{
     draw_refusal, indexed_draw_refusal, u32_at, u64_at, Bound, Command, IndexBuffer, Recording,
-    Span, Topology, BLEND_FACTOR_BYTES, CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES,
+    RootView, Span, Topology, BLEND_FACTOR_BYTES, CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES,
     RENDER_TARGETS_MAX, VIEWPORTS_MAX, VIEWPORT_BYTES, WORD_BYTES,
 };
 use anaconda_pipeline::TOPOLOGY_TRIANGLE;
+use std::collections::BTreeMap;
 
 /// The lowest viewport origin D3D12 takes (`D3D12_VIEWPORT_BOUNDS_MIN`).
 pub const VIEWPORT_BOUNDS_MIN: i32 = -32768;
@@ -73,14 +74,19 @@ pub enum Unresolved {
     TopologyType,
     /// No host pipeline for the description number.
     Pipeline,
+    /// The host pipeline of the description number could not be made
+    /// (logged once): an entry the host compiler refuses, a pipeline
+    /// D3D12 refuses, or a number with no description.
+    PipelineNotMade,
     /// A handle names no host view, or a single range of more than one
     /// target, whose later handles only the api side can step to.
     Targets,
     /// The shader inputs are not built: the memory (step 7), the launch
     /// block (step 8) and the stop counters (step 12).
     Arguments,
-    /// A graphics root view is bound (slot 44): its kind and byte size are
-    /// not recorded, so nothing can be bound for it.
+    /// A graphics root view is bound (slot 44) that is not a CBV or SRV
+    /// of the bound root signature: a UAV, which nothing writes back yet,
+    /// or a view whose kind the signature did not give.
     RootView,
     /// Graphics root constants are bound (slot 40): the replay's root
     /// signature has no constants parameter and the translated shaders do
@@ -180,6 +186,11 @@ impl Executed {
 pub struct Draw {
     /// The bound pipeline's description number.
     pub description: usize,
+    /// The bound graphics root signature's id.
+    pub root_signature: u64,
+    /// The graphics root views bound, by root parameter index, each a CBV
+    /// or SRV ([`RootView::readable`]).
+    pub views: BTreeMap<u32, RootView>,
     /// The vertices to draw, from vertex 0, or for an indexed draw the
     /// indices, from its start index.
     pub vertices: u32,
@@ -336,6 +347,8 @@ fn decode_draw(
     }
     // `draw_refusal` refused a draw with no pipeline.
     let pipeline = bound.pipeline.ok_or(Unresolved::State)?;
+    // `draw_refusal` refused a draw with no graphics root signature.
+    let root_signature = bound.graphics_root_signature.ok_or(Unresolved::State)?;
     let (Some(viewports), Some(scissors), Some(blend_factor)) =
         (bound.viewports, bound.scissors, bound.blend_factor)
     else {
@@ -377,7 +390,7 @@ fn decode_draw(
     if pipeline.topology_type != TOPOLOGY_TRIANGLE {
         return Err(Unresolved::TopologyType);
     }
-    if !bound.graphics_views.is_empty() {
+    if !bound.graphics_views.values().all(RootView::readable) {
         return Err(Unresolved::RootView);
     }
     if !bound.graphics_constants.is_empty() {
@@ -385,6 +398,8 @@ fn decode_draw(
     }
     Ok(Draw {
         description: pipeline.description,
+        root_signature,
+        views: bound.graphics_views.clone(),
         vertices,
         instances,
         topology,
@@ -498,6 +513,7 @@ mod tests {
     use super::super::fixtures::{indexed, le};
     use super::super::{Pipeline, RenderTargets};
     use super::*;
+    use anaconda_pipeline::root_signature::Descriptor;
     use anaconda_pipeline::TOPOLOGY_LINE;
 
     const DESCRIPTION: usize = 3;
@@ -627,6 +643,7 @@ mod tests {
             Unresolved::RectangleList,
             Unresolved::TopologyType,
             Unresolved::Pipeline,
+            Unresolved::PipelineNotMade,
             Unresolved::Targets,
             Unresolved::Arguments,
             Unresolved::RootView,
@@ -654,6 +671,7 @@ mod tests {
         r.push(Command::GraphicsRootView {
             index: 0,
             address: 0x1000,
+            kind: None,
         });
         r.push(Command::Draw {
             vertices: 3,
@@ -730,6 +748,8 @@ mod tests {
             host.draws,
             [Draw {
                 description: DESCRIPTION,
+                root_signature: 4,
+                views: BTreeMap::new(),
                 vertices: 3,
                 instances: 1,
                 topology: Topology::TriangleList,
@@ -880,6 +900,7 @@ mod tests {
         let view = Command::GraphicsRootView {
             index: 0,
             address: 0x1000,
+            kind: None,
         };
         let line = typed_pipeline(DESCRIPTION, TOPOLOGY_LINE);
         // No topology set, a line pipeline and a root view: Topology.
@@ -904,6 +925,7 @@ mod tests {
         let view = Command::GraphicsRootView {
             index: 0,
             address: 0x1000,
+            kind: None,
         };
         assert_eq!(refusal(&drawn(|_| vec![view])), Unresolved::RootView);
         // The topology is checked first: a rectangle list is named over it.
@@ -918,6 +940,59 @@ mod tests {
             let r = drawn(|_| vec![view, unbind]);
             assert_eq!(replay(&[&r], &mut Fake::default()).draws_made, 1);
         }
+    }
+
+    #[test]
+    fn a_cbv_or_srv_root_view_decodes_and_any_other_kind_is_refused() {
+        let view = |index, kind| Command::GraphicsRootView {
+            index,
+            address: 0x1000 * u64::from(index + 1),
+            kind,
+        };
+        let (srv, cbv, uav) = (
+            Some(Descriptor::Srv),
+            Some(Descriptor::Cbv),
+            Some(Descriptor::Uav),
+        );
+        let mut host = Fake::default();
+        let r = drawn(|_| vec![view(0, srv), view(1, cbv)]);
+        assert_eq!(replay(&[&r], &mut host).draws_made, 1);
+        let held = |index: u32, kind| RootView {
+            address: 0x1000 * u64::from(index + 1),
+            kind,
+        };
+        assert_eq!(
+            host.draws[0].views,
+            BTreeMap::from([(0, held(0, srv)), (1, held(1, cbv))])
+        );
+        assert_eq!(host.draws[0].root_signature, 4);
+        // A UAV, a view of unknown kind, or either beside a readable one.
+        for kinds in [vec![uav], vec![None], vec![srv, uav], vec![cbv, None]] {
+            let views = kinds.iter().zip(0u32..).map(|(&k, i)| view(i, k)).collect();
+            assert_eq!(
+                refusal(&drawn(|_| views)),
+                Unresolved::RootView,
+                "{kinds:?}"
+            );
+        }
+        // Readable views keep the decode's order: a rectangle list is still
+        // named, and root constants beside them still refuse.
+        let rectangles = drawn(|_| vec![view(0, srv), Command::Topology(Topology::RectangleList)]);
+        assert_eq!(refusal(&rectangles), Unresolved::RectangleList);
+        let constants = drawn(|r| {
+            let values = r.copy(&[0; 8]).unwrap();
+            vec![
+                view(0, srv),
+                Command::GraphicsRootConstants { index: 1, values },
+            ]
+        });
+        assert_eq!(refusal(&constants), Unresolved::RootConstants);
+        // A new root signature drops the view, so its draw carries none.
+        let mut host = Fake::default();
+        let r = drawn(|_| vec![view(0, uav), Command::GraphicsRootSignature(5)]);
+        assert_eq!(replay(&[&r], &mut host).draws_made, 1);
+        assert!(host.draws[0].views.is_empty());
+        assert_eq!(host.draws[0].root_signature, 5);
     }
 
     /// [`bound`], then `more`, then one indexed draw.
@@ -1021,6 +1096,7 @@ mod tests {
         let view = Command::GraphicsRootView {
             index: 0,
             address: 0x1000,
+            kind: None,
         };
         assert_eq!(
             refusal(&drawn_indexed(vec![view], indexed(0, 0))),
@@ -1050,6 +1126,7 @@ mod tests {
         let view = Command::GraphicsRootView {
             index: 0,
             address: 0x1000,
+            kind: None,
         };
         assert_eq!(
             refusal(&drawn(|r| vec![constants(r), view])),
