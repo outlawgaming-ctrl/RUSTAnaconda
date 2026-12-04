@@ -14,6 +14,7 @@ use super::{
     draw_refusal, u32_at, u64_at, Bound, Command, Recording, Span, Topology, BLEND_FACTOR_BYTES,
     CPU_HANDLE_BYTES, RECT_BYTES, VERTEX_BUFFER_VIEW_BYTES, VIEWPORT_BYTES, WORD_BYTES,
 };
+use anaconda_pipeline::TOPOLOGY_TRIANGLE;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
@@ -123,7 +124,7 @@ pub fn draw_dump(
     lock().keep_views(bound.graphics_views.values().copied());
     let refusal = match draw_refusal(&bound, instances, start_vertex, start_instance) {
         Some(why) => format!("refused: {why}"),
-        None => replay_refusal(&bound).to_string(),
+        None => replay_refusal(&bound, pipeline.topology_type),
     };
     let targets = &bound.render_targets;
     let handles = match targets.handles {
@@ -205,15 +206,19 @@ fn tables(bound: &Bound) -> String {
 }
 
 /// What replay makes of a draw `draw_refusal` passed, from the state the
-/// replay decode refuses whatever the payloads hold (`replay::Unresolved`).
-fn replay_refusal(bound: &Bound) -> &'static str {
+/// replay decode refuses whatever the payloads hold (`replay::Unresolved`),
+/// in the decode's order. `topology_type` is the bound pipeline's.
+fn replay_refusal(bound: &Bound, topology_type: u32) -> String {
     match bound.topology {
-        None => "refused: no topology set",
-        Some(Topology::RectangleList) => "refused: rectangle list",
-        Some(Topology::TriangleList) if !bound.graphics_views.is_empty() => {
-            "refused: root view bound"
+        None => "refused: no topology set".to_string(),
+        Some(Topology::RectangleList) => "refused: rectangle list".to_string(),
+        Some(Topology::TriangleList) if topology_type != TOPOLOGY_TRIANGLE => {
+            format!("refused: pipeline topology type {topology_type}")
         }
-        Some(Topology::TriangleList) => "not refused",
+        Some(Topology::TriangleList) if !bound.graphics_views.is_empty() => {
+            "refused: root view bound".to_string()
+        }
+        Some(Topology::TriangleList) => "not refused".to_string(),
     }
 }
 
@@ -563,19 +568,32 @@ mod tests {
 
     #[test]
     fn a_draw_the_replay_decode_refuses_is_not_called_not_refused() {
+        let triangle = TOPOLOGY_TRIANGLE;
+        let line = anaconda_pipeline::TOPOLOGY_LINE;
         let mut bound = Bound::default();
-        assert_eq!(replay_refusal(&bound), "refused: no topology set");
+        assert_eq!(replay_refusal(&bound, triangle), "refused: no topology set");
         bound.apply(Command::Topology(Topology::RectangleList));
-        assert_eq!(replay_refusal(&bound), "refused: rectangle list");
+        assert_eq!(replay_refusal(&bound, triangle), "refused: rectangle list");
+        // A rectangle list is named over the pipeline's type.
+        assert_eq!(replay_refusal(&bound, line), "refused: rectangle list");
         bound.apply(Command::Topology(Topology::TriangleList));
-        assert_eq!(replay_refusal(&bound), "not refused");
+        assert_eq!(replay_refusal(&bound, triangle), "not refused");
+        assert_eq!(
+            replay_refusal(&bound, line),
+            "refused: pipeline topology type 2"
+        );
         bound.apply(Command::GraphicsRootView {
             index: 0,
             address: 0x1000,
         });
-        assert_eq!(replay_refusal(&bound), "refused: root view bound");
+        assert_eq!(replay_refusal(&bound, triangle), "refused: root view bound");
+        // The pipeline's type is named over a root view, as the decode does.
+        assert_eq!(
+            replay_refusal(&bound, line),
+            "refused: pipeline topology type 2"
+        );
         bound.apply(Command::NoTopology);
-        assert_eq!(replay_refusal(&bound), "refused: no topology set");
+        assert_eq!(replay_refusal(&bound, triangle), "refused: no topology set");
         // The draw's line carries it.
         let mut r = Recording::new();
         r.push(Command::Pipeline(Pipeline {
