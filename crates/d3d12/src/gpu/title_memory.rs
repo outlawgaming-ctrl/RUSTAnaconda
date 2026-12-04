@@ -100,7 +100,9 @@ pub struct TitleHeaps {
     device: ID3D12Device,
     opening: Opening,
     held: Mutex<Held>,
-    draws: Option<Mutex<DrawPipelines>>,
+    /// The draw pipelines made as the title makes graphics pipelines
+    /// (`ANACONDA_DRAW_PIPELINES`), shared with the replay's resolver.
+    draws: Option<Arc<Mutex<DrawPipelines>>>,
     /// The replayer of the title's command lists, which are recorded when
     /// there is one (`ANACONDA_DRAW_REPLAY`). The last field: it keeps the
     /// GPU's queue alive, and so drops after everything made on the device.
@@ -173,10 +175,11 @@ impl TitleHeaps {
         }
     }
 
-    /// These heaps, making draw pipelines when the title makes graphics
-    /// pipelines (`ANACONDA_DRAW_PIPELINES`).
-    pub fn with_draw_pipelines(mut self) -> TitleHeaps {
-        self.draws = Some(Mutex::new(DrawPipelines::new(self.device.clone())));
+    /// These heaps, making draw pipelines in `pipelines` when the title
+    /// makes graphics pipelines (`ANACONDA_DRAW_PIPELINES`). `pipelines`
+    /// must be on the heaps' device.
+    pub fn with_draw_pipelines(mut self, pipelines: Arc<Mutex<DrawPipelines>>) -> TitleHeaps {
+        self.draws = Some(pipelines);
         self
     }
 

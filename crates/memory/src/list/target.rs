@@ -85,7 +85,7 @@ mod record {
 }
 
 /// Which view a [`TargetView`] is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TargetKind {
     /// A render target view (device method 20).
     RenderTarget,
@@ -106,7 +106,7 @@ impl TargetKind {
 /// A render target or depth view over a resource the host made, in one of
 /// the taken forms. A plane slice and depth flags are 0 in every taken
 /// form, so neither is kept.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TargetView {
     /// Render target or depth.
     pub kind: TargetKind,

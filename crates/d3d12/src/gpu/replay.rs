@@ -116,11 +116,13 @@ const REPLAY_SLOTS: usize = 1;
 ///   replayer binds by [`MEMORY_ROOT`] to [`GEOMETRY_STOPS_ROOT`], and each
 ///   of [`Arguments`]' addresses is a buffer of the kind that parameter
 ///   takes;
-/// - each resource [`Resolve::resource`] names is, at the first recorded
-///   barrier on it that the replayer applies, in the state that barrier's
-///   before-layout maps to; each view's resource is, at a draw or clear made
-///   before any barrier on it was applied, in the render target or depth
-///   write state; and each index buffer's is in a state the input assembler
+/// - each resource [`Resolve::resource`] names ([`Held::Made`]) is, at the
+///   first recorded barrier on it that the replayer applies, in the state
+///   that barrier's before-layout maps to; one it answers [`Held::NotYet`]
+///   for is made, when a view first names it, in the state the last such
+///   barrier left; each view's resource is, at a draw or clear made before
+///   any barrier on it was applied, in the render target or depth write
+///   state; and each index buffer's is in a state the input assembler
 ///   reads. From there the replayer keeps the states itself: it applies each
 ///   later barrier only while the resource is in step and refuses every draw
 ///   and clear while any resource is out of step ([`Stale`]), which no
@@ -137,7 +139,8 @@ const REPLAY_SLOTS: usize = 1;
 /// arguments are not served, and a served call whose
 /// check fails leaves the state before it bound, so a made draw would use
 /// stale state and a made clear would hit a target in an unknown state.
-/// That gate is built; an implementor other than [`Unproven`] still waits
+/// That gate is built; [`Resolver`](super::resolve::Resolver) is the first
+/// implementor a run uses, behind `ANACONDA_DRAW_RESOLVE`, and it still waits
 /// on the rest of step 11.
 pub trait Resolve: Send + Sync {
     /// The host pipeline of the description numbered `description`, or
@@ -176,12 +179,23 @@ pub trait Resolve: Send + Sync {
         None
     }
 
-    /// The host resource behind the title's resource object `id`, which a
-    /// recorded barrier names.
-    fn resource(&self, id: u64) -> Option<ID3D12Resource> {
-        let _ = id;
+    /// What the host holds for the title resource object `barrier`
+    /// names: its host resource, or [`Held::NotYet`] when the resolver has
+    /// made none and will make it in the state `barrier` leaves.
+    fn resource(&self, barrier: &Barrier) -> Option<Held> {
+        let _ = barrier;
         None
     }
+}
+
+/// What the host holds for the resource a recorded barrier names.
+pub enum Held {
+    /// The host resource, in the state the barrier's before-layout maps to.
+    Made(ID3D12Resource),
+    /// None yet: the resolver noted the state the barrier leaves and makes
+    /// the resource in it when a view first names it, so there is nothing
+    /// to apply.
+    NotYet,
 }
 
 /// A host pipeline and the root signature it was made over.
@@ -509,10 +523,10 @@ impl Host for Recorder<'_> {
     }
 
     fn barrier(&mut self, barrier: &Barrier) -> Result<(), Unresolved> {
-        let resource = self
-            .resolve
-            .resource(barrier.resource)
-            .ok_or(Unresolved::Resource)?;
+        let resource = match self.resolve.resource(barrier).ok_or(Unresolved::Resource)? {
+            Held::Made(resource) => resource,
+            Held::NotYet => return Ok(()),
+        };
         let host = match barrier.kind {
             HostBarrier::Transition { before, after } => {
                 transition(&resource, state(before), state(after))
