@@ -1,0 +1,330 @@
+//! `bcpack-fit`: the local-only tool of the clean BCPack tables plan (design
+//! §2.3, the storage reads of §5 step 8). It reads the player's texture
+//! stores, read only, from the folder or file `ANACONDA_BCPACK_STORES`
+//! names, and writes its report where `--out` says. A report describes the
+//! game, so it stays on the player's machine (DATA-RULES.md).
+//!
+//! ```text
+//! bcpack-fit census --out <file>
+//! ```
+//!
+//! `census` decodes the entropy layer of every BCPack chunk and counts what
+//! a clean-room fit of the format's tables can observe ([`census`]).
+//!
+//! Clean room: the tool never loads the tables shipped with
+//! `anaconda-bcpack` and never rebuilds a block with them; a test below
+//! fails if its source names them.
+
+mod census;
+mod store;
+mod twins;
+
+use anaconda_bcpack::format::Mode;
+use anaconda_bcpack::rans::LaneOutput;
+use anaconda_switch::Switches;
+use census::{Census, ModeCensus, MODES};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Instant;
+use store::{Codec, Store};
+use twins::{ModeTwins, Twins};
+
+/// The switch naming the stores to read.
+const STORES: &str = "ANACONDA_BCPACK_STORES";
+
+/// What the command line asks for.
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Census { out: PathBuf },
+}
+
+const USAGE: &str = "usage: bcpack-fit census --out <file>   (stores from ANACONDA_BCPACK_STORES)";
+
+fn parse_args(args: &[String]) -> Result<Command, String> {
+    match args {
+        [cmd, flag, out] if cmd == "census" && flag == "--out" => Ok(Command::Census {
+            out: PathBuf::from(out),
+        }),
+        _ => Err(USAGE.to_string()),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("bcpack-fit: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    let Command::Census { out } = parse_args(args)?;
+    let switches = Switches::from_env().map_err(|e| e.to_string())?;
+    let stores = switches
+        .text(STORES)
+        .ok_or_else(|| format!("set {STORES} to the folder of texture stores"))?;
+    let report = census_of(Path::new(stores))?;
+    let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+    std::fs::write(&out, text).map_err(|e| format!("writing {}: {e}", out.display()))?;
+    eprintln!("bcpack-fit: census written to {}", out.display());
+    Ok(())
+}
+
+/// How the stores were read.
+#[derive(Debug, Default)]
+struct Reading {
+    stores: u64,
+    /// Store files whose header or chunk table was refused, with why.
+    refused: Vec<String>,
+    /// Chunks per codec.
+    chunks: BTreeMap<&'static str, u64>,
+    /// BCPack chunks whose virtual size is not whole blocks.
+    uneven: u64,
+    /// Plain chunks whose data did not inflate.
+    plain_failures: u64,
+    plain_bytes: u64,
+    seconds: [f64; 3],
+}
+
+fn codec_name(c: Codec) -> &'static str {
+    match c {
+        Codec::Stored => "stored",
+        Codec::Zlib => "zlib",
+        Codec::Packed(m) => m.name(),
+        Codec::Unknown(_) => "unknown",
+    }
+}
+
+/// Chunk `k`'s lanes, or None when its size is not whole blocks or its
+/// entropy layer does not decode.
+fn decode(store: &Store, k: usize, mode: Mode) -> Result<Option<LaneOutput>, String> {
+    let c = store.chunks[k];
+    let bb = mode.block_bytes() as u64;
+    if c.vlen == 0 || c.vlen % bb != 0 {
+        return Ok(None);
+    }
+    let bytes = store.stored(k)?;
+    Ok(mode.decode_symbols(&bytes, (c.vlen / bb) as usize).ok())
+}
+
+/// Reads every store under `root`: the BCPack chunks for the census and
+/// the anchors of the twin search, then the plain chunks for twins, then
+/// confirms the candidates.
+fn census_of(root: &Path) -> Result<Value, String> {
+    let mut reading = Reading::default();
+    let mut stores = Vec::new();
+    for path in store::store_files(root)? {
+        match Store::open(&path) {
+            Ok(s) => stores.push(s),
+            Err(e) => reading.refused.push(e),
+        }
+    }
+    reading.stores = stores.len() as u64;
+    let (mut census, mut twins) = (Census::default(), Twins::default());
+    let clock = Instant::now();
+    for (s, store) in stores.iter().enumerate() {
+        for (k, chunk) in store.chunks.iter().enumerate() {
+            *reading.chunks.entry(codec_name(chunk.codec)).or_default() += 1;
+            let Codec::Packed(mode) = chunk.codec else {
+                continue;
+            };
+            if !MODES.contains(&mode) {
+                continue;
+            }
+            reading.uneven += (chunk.vlen % mode.block_bytes() as u64 != 0) as u64;
+            match decode(store, k, mode)? {
+                Some(lanes) => {
+                    census.add(mode, &lanes);
+                    twins.add_packed(s, k, mode, &lanes);
+                }
+                None => census.add_failure(mode),
+            }
+        }
+    }
+    reading.seconds[0] = clock.elapsed().as_secs_f64();
+    for (s, store) in stores.iter().enumerate() {
+        for (k, chunk) in store.chunks.iter().enumerate() {
+            match store.plain(k) {
+                Ok(Some(data)) => {
+                    reading.plain_bytes += data.len() as u64;
+                    twins.scan_plain(s, chunk.vstart, &data);
+                }
+                Ok(None) => {}
+                Err(_) => reading.plain_failures += 1,
+            }
+        }
+    }
+    reading.seconds[1] = clock.elapsed().as_secs_f64() - reading.seconds[0];
+    twins.verify(&stores, |s, k| match stores[s].chunks[k].codec {
+        Codec::Packed(mode) => decode(&stores[s], k, mode),
+        _ => Ok(None),
+    })?;
+    reading.seconds[2] = clock.elapsed().as_secs_f64() - reading.seconds[0] - reading.seconds[1];
+    Ok(report(&census, &twins, &reading))
+}
+
+/// The census as JSON: how the stores were read, then per mode the totals
+/// and the per-entry counts.
+fn report(census: &Census, twins: &Twins, reading: &Reading) -> Value {
+    let modes: serde_json::Map<String, Value> = MODES
+        .iter()
+        .filter_map(|m| {
+            let c = census.modes.get(m)?;
+            Some((m.name().to_string(), mode_report(c, twins.modes.get(m))))
+        })
+        .collect();
+    json!({
+        "reading": {
+            "stores": reading.stores,
+            "refused": reading.refused,
+            "chunks": reading.chunks,
+            "uneven_bcpack_chunks": reading.uneven,
+            "plain_failures": reading.plain_failures,
+            "plain_bytes": reading.plain_bytes,
+            "seconds_bcpack_plain_verify": reading.seconds,
+        },
+        "modes": modes,
+    })
+}
+
+fn mode_report(c: &ModeCensus, t: Option<&ModeTwins>) -> Value {
+    let seen = |v: &[u64]| v.iter().filter(|&&n| n != 0).count();
+    let truths = t.map(|t| {
+        let entries = |v: &[bool]| v.iter().filter(|&&b| b).count();
+        json!({
+            "anchored_chunks": t.anchored,
+            "candidates": t.candidates,
+            "candidates_dropped": t.dropped,
+            "candidates_unreadable": t.unreadable,
+            "twins": t.twins,
+            "endpoint_truths": t.endpoint_truths,
+            "index_truths": t.index_truths,
+            "endpoint_entries_with_truth": entries(&t.endpoint_entries),
+            "index_entries_with_truth": entries(&t.index_entries),
+        })
+    });
+    json!({
+        "chunks": c.chunks,
+        "failed_chunks": c.failed_chunks,
+        "blocks": c.blocks,
+        "index_refs": c.index_refs,
+        "index_refs_before_chunk": c.index_refs_before,
+        "table_free_blocks": c.table_free,
+        "cheapest_reference": {
+            "tested": c.cheapest.tested,
+            "violations": c.cheapest.violations,
+            "ties": c.cheapest.ties,
+        },
+        "plain_twins": truths,
+        "endpoint_roots": c.endpoint_roots.iter().sum::<u64>(),
+        "endpoint_entries_seen": seen(&c.endpoint_roots),
+        "index_roots": c.index_roots.iter().sum::<u64>(),
+        "index_entries_seen": seen(&c.index_roots),
+        "control_codes_seen": seen(&c.controls),
+        "per_entry": {
+            "endpoint_roots": c.endpoint_roots,
+            "index_roots": c.index_roots,
+            "controls": c.controls,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_line() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_args(&args(&["census", "--out", "c.json"])),
+            Ok(Command::Census {
+                out: PathBuf::from("c.json")
+            })
+        );
+        for bad in [
+            &[][..],
+            &["census"],
+            &["census", "--in", "x"],
+            &["fit", "--out", "x"],
+        ] {
+            assert_eq!(parse_args(&args(bad)), Err(USAGE.to_string()), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn census_of_a_store_with_a_twin() {
+        use crate::census::tests::{set_refs, stream};
+        use crate::store::tests::{build, scratch};
+        use crate::twins::tests::{bc4_chunk, bc4_plain};
+        let blocks = 1024;
+        let mut lanes = bc4_chunk(blocks);
+        set_refs(&mut lanes, Mode::Bc4, 0, 1, 0);
+        let packed = stream(Mode::Bc4, &lanes);
+        let mut plain: Vec<u8> = (0..4096).map(|i| (i * 31 % 251) as u8).collect();
+        plain.extend_from_slice(&bc4_plain(blocks, 42));
+        let zlib = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let dir = scratch("census");
+        let store = build(&[
+            (Mode::Bc4.codec(), packed, 0, blocks as u64 * 8),
+            (0x20, zlib, 0, plain.len() as u64),
+            (Mode::Bc5.codec(), vec![0xFF; 64], 0, 4096),
+        ]);
+        std::fs::write(dir.join("s.bin"), store).unwrap();
+        let r = census_of(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(r["reading"]["stores"], 1);
+        assert_eq!(r["reading"]["chunks"]["zlib"], 1);
+        let bc4 = &r["modes"]["bc4"];
+        assert_eq!(bc4["chunks"], 1);
+        assert_eq!(bc4["blocks"], blocks);
+        assert_eq!(bc4["table_free_blocks"], blocks - 2);
+        assert_eq!(bc4["cheapest_reference"]["tested"], blocks - 2);
+        assert_eq!(bc4["endpoint_roots"], 2);
+        assert_eq!(bc4["endpoint_entries_seen"], 1);
+        assert_eq!(bc4["plain_twins"]["twins"], 1);
+        assert_eq!(bc4["plain_twins"]["endpoint_truths"], 2);
+        assert_eq!(r["modes"]["bc5"]["failed_chunks"], 1);
+    }
+
+    /// The clean room's guard: no source file of this tool may name the
+    /// shipped tables, the decode that loads them, or the reference data.
+    #[test]
+    fn never_names_the_shipped_tables() {
+        // Spelled in pieces so this test does not name them itself.
+        let forbidden = [
+            ["default", "_table"].concat(),
+            ["default", "_for"].concat(),
+            ["DEFAULT", "_"].concat(),
+            ["decode", "_chunk"].concat(),
+            ["synthetic", "("].concat(),
+            ["data/", "reference"].concat(),
+        ];
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = 0;
+        for entry in std::fs::read_dir(&src).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "rs") {
+                files += 1;
+                let text = std::fs::read_to_string(&path).unwrap();
+                for word in &forbidden {
+                    assert!(
+                        !text.contains(word.as_str()),
+                        "{} names {word}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        assert!(
+            files >= 3,
+            "found {files} source files under {}",
+            src.display()
+        );
+    }
+}

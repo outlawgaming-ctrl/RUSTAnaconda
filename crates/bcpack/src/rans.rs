@@ -357,12 +357,26 @@ impl Lane {
     }
 }
 
+/// The model a fragment header selected: it codes the lane's symbols from
+/// `first` up to the next fragment's `first`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FragmentModel {
+    /// Index in the lane of the first symbol decoded with this model.
+    pub first: u32,
+    /// Alphabet index (bits - 1) after the header's narrowing.
+    pub eab: u8,
+    pub q: u8,
+}
+
 /// Per-lane statistics of a successful decode.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaneStats {
     pub bytes: u32,
     pub fragments: u32,
     pub final_state: u32,
+    /// One entry per fragment, in order: what prices a symbol of the lane
+    /// (see [`LaneOutput::model_of`]).
+    pub models: Vec<FragmentModel>,
 }
 
 /// Result of [`decode_lanes`]: `symbols[lane * target + i]` (lane major).
@@ -380,6 +394,15 @@ impl LaneOutput {
     /// Symbols of one lane.
     pub fn lane(&self, i: usize) -> &[u16] {
         &self.symbols[i * self.target..(i + 1) * self.target]
+    }
+
+    /// The model that coded symbol `at` of lane `lane`, if the decode
+    /// recorded one (outputs built by hand carry no stats).
+    pub fn model_of(&self, lane: usize, at: usize) -> Option<&'static Model> {
+        let models = &self.stats.get(lane)?.models;
+        let k = models.partition_point(|m| m.first as usize <= at);
+        let m = models.get(k.checked_sub(1)?)?;
+        Some(model(m.eab, m.q))
     }
 }
 
@@ -422,6 +445,7 @@ pub fn decode_lanes<S: ByteSource>(
         .try_reserve_exact(total_cap)
         .map_err(|_| DecodeError::Invalid(format!("cannot allocate {total_cap} symbols")))?;
     symbols.resize(total_cap, 0u16);
+    let mut models: Vec<Vec<FragmentModel>> = vec![Vec::new(); n];
     let m0 = model(0, 0);
     let mut lanes: Vec<Lane> = alphabet_bits
         .iter()
@@ -520,7 +544,7 @@ pub fn decode_lanes<S: ByteSource>(
         let mut state_sum = 0u32;
         for (i, ln) in lanes.iter_mut().enumerate() {
             if !ln.stall {
-                phase1(i, ln)?;
+                phase1(i, ln, &mut models[i])?;
             }
             let bit = 1u32 << i;
             if !(ln.done && !ln.sym_full && (slots & bit) == 0) {
@@ -543,10 +567,12 @@ pub fn decode_lanes<S: ByteSource>(
             }
             let stats = lanes
                 .iter()
-                .map(|l| LaneStats {
+                .zip(std::mem::take(&mut models))
+                .map(|(l, models)| LaneStats {
                     bytes: l.nbytes,
                     fragments: l.nfrags,
                     final_state: l.final_state,
+                    models,
                 })
                 .collect();
             return Ok(LaneOutput {
@@ -571,7 +597,7 @@ pub fn decode_lanes<S: ByteSource>(
 
 /// Phase 1 of one lane (header FSM, renormalisation, symbol decode).
 #[inline(always)]
-fn phase1(i: usize, ln: &mut Lane) -> Result<(), DecodeError> {
+fn phase1(i: usize, ln: &mut Lane, models: &mut Vec<FragmentModel>) -> Result<(), DecodeError> {
     {
         {
             match ln.state {
@@ -602,6 +628,11 @@ fn phase1(i: usize, ln: &mut Lane) -> Result<(), DecodeError> {
                                 eab: ln.eab,
                             });
                         }
+                        models.push(FragmentModel {
+                            first: ln.target - ln.out_rem,
+                            eab: ln.eab,
+                            q: ln.q,
+                        });
                     }
                 }
                 HDR1 => {
@@ -777,6 +808,7 @@ pub fn decode_lanes_fast(
         .try_reserve_exact(total_cap)
         .map_err(|_| DecodeError::Invalid(format!("cannot allocate {total_cap} symbols")))?;
     symbols.resize(total_cap, 0u16);
+    let mut models: Vec<Vec<FragmentModel>> = vec![Vec::new(); n];
     let t0 = model(0, 0).decode_table();
     let mut lanes: [FastLane; MAX_LANES] = std::array::from_fn(|i| FastLane {
         p1: 0,
@@ -975,7 +1007,7 @@ pub fn decode_lanes_fast(
                 }
                 _ => {
                     ln.sym_full = false;
-                    fast_phase1_hdr(i, ln, target as u32)?;
+                    fast_phase1_hdr(i, ln, target as u32, &mut models[i])?;
                     if ln.state == PROC {
                         proc_mask |= 1u32 << i;
                     }
@@ -1000,10 +1032,12 @@ pub fn decode_lanes_fast(
             }
             let stats = lanes
                 .iter()
-                .map(|l| LaneStats {
+                .zip(std::mem::take(&mut models))
+                .map(|(l, models)| LaneStats {
                     bytes: l.nbytes,
                     fragments: l.nfrags,
                     final_state: l.final_state,
+                    models,
                 })
                 .collect();
             return Ok(LaneOutput {
@@ -1026,7 +1060,12 @@ pub fn decode_lanes_fast(
 
 /// Phase 1 for IDLE/HDR0/HDR1/HDR2 on a fast lane.
 #[cold]
-fn fast_phase1_hdr(i: usize, ln: &mut FastLane, target: u32) -> Result<(), DecodeError> {
+fn fast_phase1_hdr(
+    i: usize,
+    ln: &mut FastLane,
+    target: u32,
+    models: &mut Vec<FragmentModel>,
+) -> Result<(), DecodeError> {
     match ln.state {
         IDLE => {
             if ln.go {
@@ -1054,6 +1093,11 @@ fn fast_phase1_hdr(i: usize, ln: &mut FastLane, target: u32) -> Result<(), Decod
                         eab: ln.eab,
                     });
                 }
+                models.push(FragmentModel {
+                    first: target - ln.out_rem,
+                    eab: ln.eab,
+                    q: ln.q,
+                });
             }
         }
         HDR1 => {

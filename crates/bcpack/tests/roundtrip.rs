@@ -7,7 +7,7 @@
 
 use anaconda_bcpack::bc1::{self, QuadTable, Window, BC1_ALPHABET_BITS};
 use anaconda_bcpack::encode::{self, Fragment};
-use anaconda_bcpack::rans::{self, DecodeError, SliceSource};
+use anaconda_bcpack::rans::{self, DecodeError, FragmentModel, SliceSource};
 use anaconda_bcpack::tables;
 use sha2::{Digest, Sha256};
 
@@ -249,6 +249,28 @@ fn hand_built_fragments() {
     for (l, frags) in lanes.iter().enumerate() {
         let want: Vec<u16> = frags.iter().flat_map(|f| f.symbols.clone()).collect();
         assert_eq!(out.lane(l), &want[..]);
+        // Each fragment's model is recorded from its first symbol on.
+        let mut first = 0;
+        let models: Vec<FragmentModel> = frags
+            .iter()
+            .map(|f| {
+                let eab = encode::header_model(BC1_ALPHABET_BITS[l], f.z).unwrap();
+                let m = FragmentModel { first, eab, q: f.q };
+                first += f.symbols.len() as u32;
+                m
+            })
+            .collect();
+        assert_eq!(out.stats[l].models, models, "lane {l}");
+        for m in &models {
+            let coded = out.model_of(l, m.first as usize).unwrap();
+            assert_eq!(
+                (coded.eab, coded.q),
+                (m.eab, m.q),
+                "lane {l} at {}",
+                m.first
+            );
+        }
+        assert!(out.model_of(l, blocks - 1).is_some());
     }
 }
 

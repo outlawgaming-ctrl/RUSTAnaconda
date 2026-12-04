@@ -411,9 +411,9 @@ pub fn record(
             unk.ix |= 3 << (base + 2 * k);
         }
     };
+    let (e, x) = format::block_references(layout.mode, lanes, i);
     match layout.mode {
         Mode::Bc4 => {
-            let (e, x) = format::references(lanes.lane(0)[i] as u8, lanes.lane(1)[i] as u8);
             st.ep[0] = format::residual(lanes.lane(2)[i], 8);
             st.ep[1] = format::residual(lanes.lane(3)[i], 8);
             for k in 0..8 {
@@ -423,9 +423,6 @@ pub fn record(
         }
         _ => {
             let eo = |lane: usize| (lanes.lane(lane)[2 * i], lanes.lane(lane)[2 * i + 1]);
-            let (d0, d1) = eo(0);
-            let (x0, x1) = eo(1);
-            let (e, x) = format::references(format::interleave(d0, d1), format::interleave(x0, x1));
             if layout.mode == Mode::Bc5 {
                 for c in 0..2 {
                     let (a, b) = eo(2 + c);
@@ -509,6 +506,16 @@ pub fn pack(layout: &Layout, st: &State, out: &mut [u8]) {
     }
 }
 
+/// A colour block's two RGB565 endpoints as R0 G0 B0 R1 G1 B1 (the BC1
+/// block, or the second half of a BC3 block).
+pub fn unpack_colour(block: &[u8]) -> [u8; 6] {
+    let c0 = u16::from_le_bytes([block[0], block[1]]);
+    let c1 = u16::from_le_bytes([block[2], block[3]]);
+    let split = |c: u16| [(c >> 11) as u8, (c >> 5 & 63) as u8, (c & 31) as u8];
+    let (a, b) = (split(c0), split(c1));
+    [a[0], a[1], a[2], b[0], b[1], b[2]]
+}
+
 /// Block bytes back to a state (inverse of [`pack`]).
 pub fn unpack(layout: &Layout, block: &[u8]) -> State {
     let mut st = State::default();
@@ -528,17 +535,8 @@ pub fn unpack(layout: &Layout, block: &[u8]) -> State {
         }
         _ => {
             alpha(&block[..8], &mut st.ep[0..2], &mut st.ix[..16]);
-            let c0 = u16::from_le_bytes([block[8], block[9]]);
-            let c1 = u16::from_le_bytes([block[10], block[11]]);
             let w = u32::from_le_bytes(block[12..16].try_into().unwrap());
-            st.ep[2..8].copy_from_slice(&[
-                (c0 >> 11) as u8,
-                (c0 >> 5 & 63) as u8,
-                (c0 & 31) as u8,
-                (c1 >> 11) as u8,
-                (c1 >> 5 & 63) as u8,
-                (c1 & 31) as u8,
-            ]);
+            st.ep[2..8].copy_from_slice(&unpack_colour(&block[8..]));
             for p in 0..16 {
                 st.ix[16 + p] = COLOUR_POSITION[(w >> (2 * p)) as usize & 3];
             }

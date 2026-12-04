@@ -206,8 +206,6 @@ pub fn assemble_with(
     mut root: impl FnMut(crate::format::Root),
 ) -> Bc1Output {
     let n = lanes.target;
-    let l0 = lanes.lane(0);
-    let l1 = lanes.lane(1);
     let res: [&[u16]; 6] = [
         lanes.lane(2),
         lanes.lane(3),
@@ -225,7 +223,7 @@ pub fn assemble_with(
     let mut prestart = 0usize;
     let mut lines = [0u32; 256];
     for i in 0..n {
-        let (d, x) = crate::format::references(l0[i] as u8, l1[i] as u8);
+        let (d, x) = crate::format::block_references(crate::format::Mode::Bc1, lanes, i);
         let (pred, t) = if d == 0 {
             ([0u8; 6], false)
         } else if d <= i {

@@ -111,6 +111,35 @@ fn bc4_references_by_hand() {
 }
 
 #[test]
+fn bc7_roots_need_no_control_table() {
+    // Two blocks, no controls known: block 1's endpoint reference 2 and index
+    // reference 5 both reach before the chunk (dictionary entries 0 and 3).
+    let mut l = lanes(16, 4);
+    let (d, x) = format::reference_codes(2, 5);
+    for (lane, byte) in [(0, d), (1, x)] {
+        let (e, o) = format::deinterleave(byte);
+        l.symbols[lane * 4 + 2] = e;
+        l.symbols[lane * 4 + 3] = o;
+    }
+    let mut roots = vec![];
+    let r = bc7::assemble_with(&l, &bc7::Tables::empty(), |r| roots.push(r));
+    assert_eq!(r.unknown_controls, 2);
+    assert_eq!(r.dictionary_refs, 2);
+    let root = |half, entry| format::Root {
+        block: 1,
+        half,
+        entry,
+    };
+    assert_eq!(
+        roots,
+        [
+            root(format::Half::Endpoints, 0),
+            root(format::Half::Indices, 3)
+        ]
+    );
+}
+
+#[test]
 fn bc7_mode6_by_hand() {
     let mut t = bc7::Tables::empty();
     let c6 = Control {
