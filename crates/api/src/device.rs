@@ -1181,7 +1181,7 @@ struct TextureComputer {
 // (`texel_offset`, `resource_layout`) and copies
 // every mode but the 64 KiB tiled one into the rows layout, the layout this
 // program sizes every resource in (`footprint`); a tiled texture gets no data,
-// counted. Modes 2 and 5 take the console's swizzle when `anaconda-texture`
+// counted. Modes 2, 5 and 9 take the console's swizzle when `anaconda-texture`
 // holds its bit patterns and `footprint` its sizes (step 6).
 extern "win64" fn xg_create_texture_computer(
     desc: *const [u8; DESCRIPTION_BYTES],
