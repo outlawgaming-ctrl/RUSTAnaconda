@@ -231,6 +231,24 @@ pub enum Source {
     Dictionary(usize),
 }
 
+/// The half of a block a reference sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Half {
+    Endpoints,
+    Indices,
+}
+
+/// A block whose endpoints or indices start from a table entry (a
+/// dictionary entry, or a BC1 preset window slot) rather than from another
+/// block or zero: what a table fit observes (clean tables plan, step 1).
+/// The block's finished bytes are at `block` in the assembled output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Root {
+    pub block: usize,
+    pub half: Half,
+    pub entry: usize,
+}
+
 /// Resolve reference `r` (0..=255) of block `i`.
 #[inline]
 pub fn source(i: usize, r: usize) -> Source {

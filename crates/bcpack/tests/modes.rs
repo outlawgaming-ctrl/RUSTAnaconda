@@ -89,6 +89,15 @@ fn bc4_references_by_hand() {
     set(0, 2, d as u16);
     set(1, 2, x as u16);
     let out = bcn::assemble(&l, &t);
+    let mut roots = vec![];
+    let seen = bcn::assemble_with(&l, &t, |r| roots.push(r));
+    assert_eq!(seen.blocks, out.blocks);
+    let root = format::Root {
+        block: 2,
+        half: format::Half::Endpoints,
+        entry: 0,
+    };
+    assert_eq!(roots, [root]);
     let st = |i: usize| bcn::unpack(&bcn::BC4, &out.blocks[i * 8..i * 8 + 8]);
     assert_eq!(out.blocks[0], 10 ^ 0x80);
     assert_eq!(out.blocks[1], (-3i8 as u8) ^ 0x80);
@@ -274,13 +283,22 @@ fn synthetic_streams_round_trip() {
             let decoded = mode.decode_symbols(&stream, blocks).unwrap();
             assert_eq!(decoded.symbols, expected.symbols);
             assert_eq!(decoded.consumed, consumed);
-            let reference = if mode == Mode::Bc7 {
-                let r = bc7::assemble(&expected, bc7::Tables::default_table());
+            let mut roots = vec![];
+            let (reference, refs) = if mode == Mode::Bc7 {
+                let r =
+                    bc7::assemble_with(&expected, bc7::Tables::default_table(), |r| roots.push(r));
                 assert_eq!(r.unknown_controls, 0);
-                r.blocks
+                (r.blocks, r.dictionary_refs)
             } else {
-                bcn::assemble(&expected, Tables::default_for(mode).unwrap()).blocks
+                let r = bcn::assemble_with(&expected, Tables::default_for(mode).unwrap(), |r| {
+                    roots.push(r)
+                });
+                (r.blocks, r.dictionary_refs)
             };
+            // One root per dictionary reference, in block order, each a real entry.
+            assert_eq!(roots.len(), refs);
+            assert!(roots.windows(2).all(|w| w[0].block <= w[1].block));
+            assert!(roots.iter().all(|r| r.entry < 255 && r.block < blocks));
             let rebuilt =
                 anaconda_bcpack::decode_chunk(mode, &stream, blocks, &window, &quads).unwrap();
             assert_eq!(rebuilt.blocks, reference);

@@ -194,6 +194,17 @@ pub struct Bc1Output {
 
 /// Turn the 12 decoded BC1 lanes into BC1 blocks.
 pub fn assemble(lanes: &LaneOutput, window: &Window, quads: &QuadTable) -> Bc1Output {
+    assemble_with(lanes, window, quads, |_| {})
+}
+
+/// [`assemble`], telling `root` of each block whose endpoints start from a
+/// preset window slot (`entry` is the slot).
+pub fn assemble_with(
+    lanes: &LaneOutput,
+    window: &Window,
+    quads: &QuadTable,
+    mut root: impl FnMut(crate::format::Root),
+) -> Bc1Output {
     let n = lanes.target;
     let l0 = lanes.lane(0);
     let l1 = lanes.lane(1);
@@ -222,6 +233,11 @@ pub fn assemble(lanes: &LaneOutput, window: &Window, quads: &QuadTable) -> Bc1Ou
         } else {
             prestart += 1;
             let slot = (i as isize - d as isize).rem_euclid(256) as usize;
+            root(crate::format::Root {
+                block: i,
+                half: crate::format::Half::Endpoints,
+                entry: slot,
+            });
             (window.slots[slot], !window.fitted[slot])
         };
         let mut e = [0u8; 6];

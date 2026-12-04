@@ -618,6 +618,16 @@ pub fn apply(
 
 /// Turn the decoded lanes of a BC7 chunk into blocks.
 pub fn assemble(lanes: &LaneOutput, t: &Tables) -> Rebuilt {
+    assemble_with(lanes, t, |_| {})
+}
+
+/// [`assemble`], telling `root` of each reference to a dictionary entry
+/// (none for a block whose control is unknown).
+pub fn assemble_with(
+    lanes: &LaneOutput,
+    t: &Tables,
+    mut root: impl FnMut(format::Root),
+) -> Rebuilt {
     let n = lanes.target / 2;
     let mut out = vec![0u8; n * 16];
     let mut hist: Vec<(State, Unknown)> = vec![(State::default(), Unknown::default()); 256];
@@ -645,8 +655,7 @@ pub fn assemble(lanes: &LaneOutput, t: &Tables) -> Rebuilt {
             continue;
         };
         let (es, xs) = (format::source(i, er), format::source(i, xr));
-        dict_refs += matches!(es, Source::Dictionary(_)) as usize
-            + matches!(xs, Source::Dictionary(_)) as usize;
+        dict_refs += crate::bcn::roots(i, es, xs, &mut root);
         let pick = |s: Source| -> (&State, Option<&Known>, &Unknown) {
             match s {
                 Source::Zero => (&zero.0, None, &zero.1),

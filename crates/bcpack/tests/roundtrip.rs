@@ -279,6 +279,16 @@ fn semantics_by_hand() {
         stats: vec![],
     };
     let out = bc1::assemble(&lanes, &w, &q);
+    let mut roots = vec![];
+    let seen = bc1::assemble_with(&lanes, &w, &q, |r| roots.push(r));
+    assert_eq!(seen.blocks, out.blocks);
+    // Block 2's d = 255 reaches back past block 0, to window slot 3.
+    let root = anaconda_bcpack::format::Root {
+        block: 2,
+        half: anaconda_bcpack::format::Half::Endpoints,
+        entry: 3,
+    };
+    assert_eq!(roots, [root]);
     let blk = |i: usize| {
         let b = &out.blocks[i * 8..i * 8 + 8];
         (
