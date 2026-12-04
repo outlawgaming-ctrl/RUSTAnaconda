@@ -129,19 +129,6 @@ const CREATE_COMMITTED_RESOURCE_PC: usize = 27;
 /// call site): `(destination, plane, subresource, source, row pitch, slice
 /// pitch)`.
 const COPY_INTO_SUBRESOURCE: usize = 8;
-/// A texture computer's texel offset (`this`, then its register arguments,
-/// all 0 in run 83: the first subresource, texel 0, 0): 0 bytes, exact for
-/// that texel in every layout.
-// shortcut: any other texel also answers 0, counted and logged; compute it
-// from `footprint` (rows layout) when a run shows one.
-extern "win64" fn texel_offset(_this: *const TextureComputer, a: u64, b: u64, c: u64) -> u64 {
-    if (a, b, c) != (0, 0, 0) {
-        with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
-        eprintln!("[graphics] texture computer texel offset not answered: {a:#x}, {b:#x}, {c:#x}; 0 given");
-    }
-    0
-}
-
 /// A texture computer's tiled-resource query (run 47's call site): D3D12's
 /// `GetResourceTiling` without its resource, `(tile count, packed mips,
 /// tile shape, subresource count (in and out), first subresource,
@@ -1219,6 +1206,56 @@ extern "win64" fn copy_into_subresource(
         .copy_in(source, row_pitch, slice_pitch, resource)
         .expect("the lengths are the subresource's own");
     S_OK
+}
+
+/// A texture computer's texel offset (`this`, `plane`, `mip`, `x`, `y`,
+/// `slice`; run 84's call site): the byte offset of the element holding
+/// texel (x, y) in the packed rows, the layout `copy_into_subresource`
+/// writes, so the title reads back what it wrote. A 3D texture's `slice` is
+/// its layer. Other planes and the 64 KiB tiled mode answer 0, counted.
+extern "win64" fn texel_offset(
+    this: *const TextureComputer,
+    plane: u64,
+    mip: u64,
+    x: u64,
+    y: u64,
+    slice: u64,
+) -> u64 {
+    // SAFETY: an object `xg_create_texture_computer` made.
+    let desc = Description::from_bytes(unsafe { &(*this).desc });
+    let rows = match (Layout::from_field(desc.layout), texel(desc.format)) {
+        (Ok(Layout::Unspecified), Some(t)) if plane == 0 => Some((Rows::new(&desc, t), t)),
+        (Ok(Layout::Mode(mode)), Some(t)) if plane == 0 && mode != TILES_64K_MODE => {
+            Some((Rows::new(&desc, t), t))
+        }
+        _ => None,
+    };
+    let three_d = desc.is_3d();
+    let place = rows.and_then(|(rows, t)| {
+        let mips = u64::from(desc.mip_count());
+        let (array, layer) = if three_d { (0, slice) } else { (slice, 0) };
+        let index = u32::try_from(array.checked_mul(mips)?.checked_add(mip)?).ok()?;
+        let sub = rows.subresource(index).filter(|_| mip < mips)?;
+        let element = u64::from(t.element_bytes()) * u64::from(desc.samples);
+        let (ex, ey) = match t.block {
+            true => (x / 4, y / 4),
+            false => (x, y),
+        };
+        layer
+            .checked_mul(sub.rows)?
+            .checked_add(ey)?
+            .checked_mul(sub.row_bytes)?
+            .checked_add(ex.checked_mul(element)?)?
+            .checked_add(sub.offset)
+    });
+    place.unwrap_or_else(|| {
+        with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+        eprintln!(
+            "[graphics] texture computer texel offset not answered: plane {plane}, mip {mip}, \
+             ({x}, {y}), slice {slice}, {desc:?}; 0 given"
+        );
+        0
+    })
 }
 
 /// A texture computer's tiled-resource query: the computer's texture's
@@ -2437,15 +2474,24 @@ mod tests {
     }
 
     #[test]
-    fn the_texture_computer_s_first_texel_is_at_offset_0() {
-        let desc = [0u8; DESCRIPTION_BYTES];
+    fn the_texture_computer_gives_a_texel_s_offset_in_the_packed_rows() {
+        // 128 x 64 R8G8B8A8 (28), 2 mips, 3 array slices: a slice's mip 0
+        // is 128 x 64 x 4 bytes, mip 1 64 x 32 x 4.
+        let mut desc = [0u8; DESCRIPTION_BYTES];
+        (desc[0], desc[16], desc[24], desc[28], desc[30], desc[32]) = (3, 128, 64, 3, 2, 28);
         let mut computer = std::ptr::null();
         assert_eq!(xg_create_texture_computer(&desc, &mut computer), S_OK);
         // SAFETY: slot 6's signature.
-        let offset: extern "win64" fn(*const c_void, u64, u64, u64) -> u64 =
+        let offset: extern "win64" fn(*const c_void, u64, u64, u64, u64, u64) -> u64 =
             unsafe { std::mem::transmute(slot(computer, TEXEL_OFFSET)) };
-        assert_eq!(offset(computer, 0, 0, 0), 0);
-        assert_eq!(offset(computer, 1, 2, 3), 0);
+        assert_eq!(offset(computer, 0, 0, 0, 0, 0), 0);
+        assert_eq!(offset(computer, 0, 0, 5, 2, 0), (2 * 128 + 5) * 4);
+        let slice = (128 * 64 + 64 * 32) * 4;
+        assert_eq!(
+            offset(computer, 0, 1, 1, 1, 2),
+            2 * slice + 128 * 64 * 4 + (64 + 1) * 4
+        );
+        assert_eq!(offset(computer, 0, 2, 0, 0, 0), 0, "no mip 2");
     }
 
     #[test]
