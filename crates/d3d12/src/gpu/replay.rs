@@ -38,10 +38,10 @@ use anaconda_memory::list::target::Target;
 use anaconda_memory::list::{
     IndexBuffer, IndexFormat, Recording, Topology, RENDER_TARGETS_MAX, VIEWPORTS_MAX,
 };
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::mem::{offset_of, size_of, ManuallyDrop};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
@@ -298,6 +298,16 @@ fn log_some(line: String) {
     static LOGGED: AtomicU32 = AtomicU32::new(0);
     if LOGGED.fetch_add(1, Ordering::Relaxed) < LOGGED_MOST {
         eprintln!("[graphics] replay: {line}");
+    }
+}
+
+/// Logs, once a run for each description and reason, why the host
+/// refused a draw of `description` that decoded whole: which step of the
+/// resolver each description reaches.
+fn log_refused(description: usize, why: Unresolved) {
+    static LOGGED: Mutex<BTreeSet<(usize, u32)>> = Mutex::new(BTreeSet::new());
+    if LOGGED.lock().unwrap().insert((description, why as u32)) {
+        eprintln!("[graphics] replay: description {description}: a draw refused: {why:?}");
     }
 }
 
@@ -648,6 +658,25 @@ fn index_format(format: IndexFormat) -> DXGI_FORMAT {
 
 impl Host for Recorder<'_> {
     fn draw(&mut self, draw: &Draw) -> Result<Made, Unresolved> {
+        let made = self.draw_on_host(draw);
+        if let Err(why) = made {
+            log_refused(draw.description, why);
+        }
+        made
+    }
+
+    fn clear(&mut self, clear: &Clear) -> Result<(), Unresolved> {
+        self.clear_on_host(clear)
+    }
+
+    fn barrier(&mut self, barrier: &Barrier) -> Result<(), Unresolved> {
+        self.barrier_on_host(barrier)
+    }
+}
+
+impl Recorder<'_> {
+    /// [`Host::draw`], without the log.
+    fn draw_on_host(&mut self, draw: &Draw) -> Result<Made, Unresolved> {
         // Everything resolves before the list is touched, so a refused
         // draw leaves no state behind.
         // The decode hands a rectangle draw on as a triangle list, once it has
@@ -767,7 +796,8 @@ impl Host for Recorder<'_> {
         })
     }
 
-    fn clear(&mut self, clear: &Clear) -> Result<(), Unresolved> {
+    /// [`Host::clear`].
+    fn clear_on_host(&mut self, clear: &Clear) -> Result<(), Unresolved> {
         let view = self
             .resolve
             .render_target(&clear.target)
@@ -783,7 +813,8 @@ impl Host for Recorder<'_> {
         Ok(())
     }
 
-    fn barrier(&mut self, barrier: &Barrier) -> Result<(), Unresolved> {
+    /// [`Host::barrier`].
+    fn barrier_on_host(&mut self, barrier: &Barrier) -> Result<(), Unresolved> {
         let resource = match self.resolve.resource(barrier).ok_or(Unresolved::Resource)? {
             Held::Made(resource) => resource,
             Held::NotYet => return Ok(()),
