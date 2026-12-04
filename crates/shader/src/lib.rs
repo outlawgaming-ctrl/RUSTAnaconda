@@ -42,6 +42,7 @@
 pub mod container;
 mod draw;
 mod emit;
+mod provenance;
 mod state;
 mod survey;
 
@@ -50,6 +51,7 @@ pub use draw::{
     ColourTarget, DrawError, DrawStop, Launch, Linkage, PARAMETERS_OUT, PIXEL_PROFILE, PIXEL_STOPS,
     VERTEX_PROFILE, VERTEX_STOPS,
 };
+pub use provenance::{Most, Provenance};
 pub use state::{memory_image, Layout, Slot, Stop};
 pub use survey::{survey, Count, Survey, Tally};
 

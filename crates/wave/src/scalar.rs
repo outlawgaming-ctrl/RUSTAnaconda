@@ -3,9 +3,9 @@
 //! mask.
 
 use crate::access::{Register, DWORD_BITS, LOW_DWORD};
-use crate::{Flow, Refusal, Wave64, LANES, QUAD_LANES};
+use crate::{base_name, Flow, Refusal, Wave64, LANES, QUAD_LANES};
 use anaconda_rdna::table::Field;
-use anaconda_rdna::{Instruction, Operand, Special, Value};
+use anaconda_rdna::{Hwreg, Instruction, Operand, Special, Value};
 
 /// What `s_ff*` and `s_flbit*` give when no bit is found: -1.
 pub const NOT_FOUND: u64 = LOW_DWORD;
@@ -22,6 +22,22 @@ pub const FIELD_WIDTH: Refusal =
 /// The opcode that multiplies its destination by its immediate, and so
 /// reads the destination.
 pub const MULTIPLY_CONSTANT: &str = "s_mulk_i32";
+/// The opcode that writes its sign-extended immediate.
+pub const MOVE_CONSTANT: &str = "s_movk_i32";
+/// The bit field extract the interpreter runs.
+pub const EXTRACT_FIELD: &str = "s_bfe_u32";
+/// The moves made when SCC is set, of a dword and of two.
+pub const CONDITIONAL_MOVE: &str = "s_cmov_b32";
+/// See [`CONDITIONAL_MOVE`].
+pub const CONDITIONAL_MOVE_64: &str = "s_cmov_b64";
+/// The opcodes that clear one bit of their destination, and so read it.
+pub const CLEAR_BIT: &str = "s_bitset0_b32";
+/// See [`CLEAR_BIT`].
+pub const CLEAR_BIT_64: &str = "s_bitset0_b64";
+/// The opcodes that set one bit of their destination, and so read it.
+pub const SET_BIT: &str = "s_bitset1_b32";
+/// See [`SET_BIT`].
+pub const SET_BIT_64: &str = "s_bitset1_b64";
 
 /// The bits of `s_bfe_u32`'s second source that hold the field's first
 /// bit: 4:0, as the opcode's own entry in the vendor's guide has it. Bit 5
@@ -43,6 +59,88 @@ pub fn field_width(field: u32) -> u32 {
 pub fn extracted(data: u32, field: u32) -> Option<u32> {
     let mask = 1u32.checked_shl(field_width(field))? - 1;
     Some(data >> (field & FIELD_OFFSET) & mask)
+}
+
+/// The write of a literal to hardware register bits.
+pub const SET_REGISTER: &str = "s_setreg_imm32_b32";
+/// The number an `s_setreg` immediate names MODE by (ISA XML: the
+/// `HW_REG_MODE` value of the SIMM16 ID field).
+pub const MODE_REGISTER: u16 = 1;
+/// MODE's bits 7:0: the round mode in 3:0 and the denormal mode in 7:4
+/// (the vendor's guide, CREDITS.md). What the bits above them do is not
+/// established from an open source.
+pub const MODE_FIELD_BITS: u16 = 8;
+/// MODE's single-float round mode, bits 1:0; 0 rounds to nearest even.
+const SINGLE_ROUND: u8 = 0b11;
+
+/// What the interpreter gives a write of hardware register bits other than
+/// MODE's round and denormal fields: another register, MODE's bits above
+/// 7, or a range reaching past them.
+pub const REGISTER_BITS: Refusal =
+    Refusal::Unestablished("a write of hardware register bits other than MODE bits 7:0");
+
+/// What it gives a write that sets the single-float round mode to other
+/// than nearest even: the float arithmetic that rounds runs nearest even
+/// only ([`float::Basis::NearestEven`](crate::float::Basis)).
+pub const MODE_ROUND: Refusal =
+    Refusal::Unestablished("a single-float round mode other than nearest even");
+
+/// The hardware register bits an `s_setreg` or `s_getreg` immediate
+/// names; none for an immediate wider than the field.
+pub fn hardware_register(inst: &Instruction) -> Option<Hwreg> {
+    match inst.operand(Field::Imm).map(|operand| &operand.value) {
+        Some(Value::Imm(bits)) => Some(Hwreg::of(u16::try_from(*bits).ok()?)),
+        _ => None,
+    }
+}
+
+/// The bits an `s_setreg_imm32_b32` writes, and its literal; none for any
+/// other instruction.
+pub fn register_write(inst: &Instruction) -> Option<(Hwreg, u32)> {
+    if base_name(inst.info.name) != SET_REGISTER {
+        return None;
+    }
+    match inst.operand(Field::Literal).map(|operand| &operand.value) {
+        Some(Value::Literal(literal)) => Some((hardware_register(inst)?, *literal)),
+        _ => None,
+    }
+}
+
+/// What a write of `literal` to `bits` does to MODE bits 7:0: the bits it
+/// covers, and their new values, the literal's low bits (ISA XML);
+/// [`REGISTER_BITS`] for a write of any other bits.
+pub fn mode_write(bits: Hwreg, literal: u32) -> Result<(u8, u8), Refusal> {
+    if bits.id != MODE_REGISTER || bits.offset + bits.size > MODE_FIELD_BITS {
+        return Err(REGISTER_BITS);
+    }
+    // At most 8 bits from bit 0, so neither shift passes bit 31.
+    let covered = (((1u32 << bits.size) - 1) << bits.offset) as u8;
+    Ok((covered, (literal << bits.offset) as u8 & covered))
+}
+
+/// `s_setreg_imm32_b32`, which the interpreter runs when what it runs
+/// after the write is what it ran before it, under the launch's mode.
+///
+/// The one field of MODE bits 7:0 it assumes a value of is the
+/// single-float round mode: its float arithmetic that rounds assumes
+/// nearest even. So a write may leave that field or set it to nearest
+/// even, and one that sets it to another mode is refused
+/// ([`MODE_ROUND`]). It reads none of the other fields: it refuses a
+/// single-float denormal in or out of float arithmetic by value
+/// ([`float::DENORMAL`](crate::float::DENORMAL)), runs no double-float
+/// and no half-float arithmetic, and its one half-float result,
+/// `v_cvt_pkrtz_f16_f32`'s, ignores the round mode (ISA XML) and refuses
+/// by value what the denormal mode decides, a value not zero below the
+/// smallest normal half float
+/// ([`vector::PACKED_HALF`](crate::vector::PACKED_HALF)). So the mode is
+/// not kept. A write of any other bits is refused ([`REGISTER_BITS`]).
+pub fn set_mode(inst: &Instruction) -> Result<(), Refusal> {
+    let (bits, literal) = register_write(inst).ok_or(Refusal::Operand)?;
+    let (_, written) = mode_write(bits, literal)?;
+    if written & SINGLE_ROUND != 0 {
+        return Err(MODE_ROUND);
+    }
+    Ok(())
 }
 
 /// A scalar operation: its result and new SCC (`None`: unchanged) from
@@ -262,12 +360,13 @@ impl Wave64 {
             return self.exec_op(inst, *op, *saved);
         }
         match name {
-            "s_movk_i32" => return self.move_constant(inst),
+            MOVE_CONSTANT => return self.move_constant(inst),
             MULTIPLY_CONSTANT => return self.multiply_constant(inst),
-            "s_bfe_u32" => return self.extract_field(inst),
-            "s_cmov_b32" | "s_cmov_b64" => return self.conditional_move(inst),
-            "s_bitset0_b32" | "s_bitset0_b64" => return self.set_bit(inst, false),
-            "s_bitset1_b32" | "s_bitset1_b64" => return self.set_bit(inst, true),
+            EXTRACT_FIELD => return self.extract_field(inst),
+            CONDITIONAL_MOVE | CONDITIONAL_MOVE_64 => return self.conditional_move(inst),
+            CLEAR_BIT | CLEAR_BIT_64 => return self.set_bit(inst, false),
+            SET_BIT | SET_BIT_64 => return self.set_bit(inst, true),
+            SET_REGISTER => return set_mode(inst),
             _ => {}
         }
         let (_, op) = PURE

@@ -36,8 +36,9 @@ use anaconda_wave::lanes::{
 use anaconda_wave::launch::{refusal_unlaunched, runs_lanes, LANE_NOT_LAUNCHED};
 use anaconda_wave::memory::{LaneLoad, ScalarLoad, DESCRIPTOR, NOT_GIVEN};
 use anaconda_wave::scalar::{
-    destination, immediate, is_64, Condition, Control, Saved, EXEC_OPS, FIELD_WIDTH,
-    MULTIPLY_CONSTANT, PURE,
+    destination, immediate, is_64, Condition, Control, Saved, CLEAR_BIT, CLEAR_BIT_64,
+    CONDITIONAL_MOVE, CONDITIONAL_MOVE_64, EXEC_OPS, EXTRACT_FIELD, FIELD_WIDTH, MOVE_CONSTANT,
+    MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64, SET_REGISTER,
 };
 use anaconda_wave::vector::{
     clamps, dpp16_ctrl, lanewise, split, Lanewise, MASK_BIT_OF_DISABLED_LANE, MASK_SOURCE,
@@ -79,10 +80,14 @@ struct Fetch {
 /// The calls, to a register's address and to a place in the program. No
 /// callee is linked for either: the code after one is reached only on the
 /// assumption that the callee returns there.
-// shortcut: a survey does not walk into the place `s_call_b64` names, so
-// code reached only through it is unseen; walk it when a title's stops
-// name that call (none has).
-const UNLINKED_CALLS: [&str; 2] = ["s_swappc_b64", "s_call_b64"];
+const UNLINKED_CALLS: [&str; 2] = [CALL_REGISTER, CALL_PLACE];
+/// The call to a register's address.
+pub(crate) const CALL_REGISTER: &str = "s_swappc_b64";
+/// The call to a place in the program: the dword after it plus its signed
+/// immediate in dwords, as for a branch (CREDITS.md). A survey walks into
+/// that place too, behind the call's refusal: the callee's registers are
+/// the caller's, not unknown.
+pub(crate) const CALL_PLACE: &str = "s_call_b64";
 /// The instructions no wave goes on from to the dword after them: a jump
 /// to a register's address, a return from a handler, the ends of a program
 /// other than `s_endpgm`, and the marker past a program's code. What
@@ -124,7 +129,7 @@ pub(crate) struct Case {
 
 impl Case {
     /// What a path through this case is behind that a path to it is not.
-    fn adds(&self) -> Behind {
+    pub(crate) fn adds(&self) -> Behind {
         let named = |inst: &Instruction| UNLINKED_CALLS.contains(&base_name(inst.info.name));
         match &self.inst {
             Some(inst) if self.always && named(inst) => Behind::Call,
@@ -140,7 +145,11 @@ pub(crate) struct Reached {
     /// The least any path to it is behind.
     pub(crate) behind: Behind,
     /// The dwords the program may go to next.
-    successors: Vec<usize>,
+    pub(crate) successors: Vec<usize>,
+    /// In a survey, the place an `s_call_b64` names, when it is in the
+    /// program: a successor that is behind the call's refusal, not an
+    /// assumed return.
+    pub(crate) called: Option<usize>,
 }
 
 /// Every case of `emitter`'s program that its first dword leads to, by
@@ -157,6 +166,7 @@ pub(crate) fn reach(emitter: &mut Emitter) -> BTreeMap<usize, Reached> {
                     case,
                     behind,
                     successors,
+                    called: emitter.called.take(),
                 })
             }
             // Reached before by a path behind no more: nothing changes.
@@ -169,6 +179,8 @@ pub(crate) fn reach(emitter: &mut Emitter) -> BTreeMap<usize, Reached> {
         };
         let beyond = behind.max(found.case.adds());
         reached.extend(found.successors.iter().map(|&to| (to, beyond)));
+        let callee = behind.max(Behind::Refusal);
+        reached.extend(found.called.map(|to| (to, callee)));
     }
     cases
 }
@@ -182,6 +194,8 @@ pub(crate) struct Emitter<'a> {
     survey: bool,
     /// Whether the case being made stops every wave that reaches it.
     always: bool,
+    /// In a survey, the place the case being made calls (`s_call_b64`).
+    called: Option<usize>,
     pub(crate) layout: Layout,
     /// Why the shader stops, by status number less one.
     pub(crate) reasons: Vec<Stop>,
@@ -201,6 +215,7 @@ impl<'a> Emitter<'a> {
             program,
             survey: false,
             always: false,
+            called: None,
             layout: Layout::holding(launched),
             reasons: Vec::new(),
             cost: Cost::default(),
@@ -242,12 +257,29 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Marks the case being made as one that stops every wave. A survey
-    /// goes on to `next`, the dword after `inst`, where a wave would.
-    fn stops_always(&mut self, inst: &Instruction, next: usize, successors: &mut Vec<usize>) {
+    /// Marks the case being made, at dword `at`, as one that stops every
+    /// wave. A survey goes on to `next`, the dword after `inst`, where a
+    /// wave would, and into the place an `s_call_b64` names.
+    fn stops_always(
+        &mut self,
+        at: usize,
+        inst: &Instruction,
+        next: usize,
+        successors: &mut Vec<usize>,
+    ) {
         self.always = true;
-        if self.survey && !NO_FALL_THROUGH.contains(&base_name(inst.info.name)) {
+        if !self.survey {
+            return;
+        }
+        let name = base_name(inst.info.name);
+        if !NO_FALL_THROUGH.contains(&name) {
             successors.push(next);
+        }
+        if name == CALL_PLACE {
+            // A place outside the program is not walked: there is no code.
+            let place = immediate(inst).ok();
+            self.called =
+                place.and_then(|dwords| branch_target(at, next, dwords, self.program.len()).ok());
         }
     }
 
@@ -270,12 +302,12 @@ impl<'a> Emitter<'a> {
         // launched (`Wave64::launch_refusal`).
         let partial = self.layout.lanes() < LANES;
         if let Some(refusal) = refusal_unlaunched(inst).filter(|_| partial) {
-            self.stops_always(inst, next, successors);
+            self.stops_always(at, inst, next, successors);
             return self.stop(refused(refusal));
         }
         let unlaunched = partial && runs_lanes(inst);
         if let Some(refusal) = Wave64::refusal(inst) {
-            self.stops_always(inst, next, successors);
+            self.stops_always(at, inst, next, successors);
             let stop = self.stop(refused(refusal));
             if !unlaunched {
                 return stop;
@@ -337,7 +369,7 @@ impl<'a> Emitter<'a> {
         next: usize,
         successors: &mut Vec<usize>,
     ) -> String {
-        self.stops_always(inst, next, successors);
+        self.stops_always(at, inst, next, successors);
         self.stop(Stop::NotLowered {
             offset: at,
             instruction: inst.to_string(),
@@ -970,12 +1002,15 @@ fn scalar(inst: &Instruction, name: &str) -> Option<Body> {
         return exec_op(inst, name, *saved);
     }
     match name {
-        "s_movk_i32" => return move_constant(inst),
+        MOVE_CONSTANT => return move_constant(inst),
         MULTIPLY_CONSTANT => return multiply_constant(inst),
-        "s_bfe_u32" => return extract_field(inst),
-        "s_cmov_b32" | "s_cmov_b64" => return conditional_move(inst),
-        "s_bitset0_b32" | "s_bitset0_b64" => return set_bit(inst, "old & ~bit"),
-        "s_bitset1_b32" | "s_bitset1_b64" => return set_bit(inst, "old | bit"),
+        EXTRACT_FIELD => return extract_field(inst),
+        CONDITIONAL_MOVE | CONDITIONAL_MOVE_64 => return conditional_move(inst),
+        CLEAR_BIT | CLEAR_BIT_64 => return set_bit(inst, "old & ~bit"),
+        SET_BIT | SET_BIT_64 => return set_bit(inst, "old | bit"),
+        // What the interpreter runs of it changes nothing it keeps
+        // (`scalar::set_mode`); the rest it refuses whatever a wave holds.
+        SET_REGISTER => return Some(Body::default()),
         _ => {}
     }
     PURE.iter().find(|(n, _)| *n == name)?;
