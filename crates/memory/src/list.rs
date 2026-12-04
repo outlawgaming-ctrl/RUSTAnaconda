@@ -402,7 +402,8 @@ pub struct Bound {
     /// view's GPU virtual address. An index holds a table or a view.
     pub graphics_views: BTreeMap<u32, u64>,
     /// Graphics root constants slot 40 set, by root parameter index: the
-    /// constants' span. An index holds a table, a view or constants.
+    /// last call's span, not the merged parameter. An index holds a table,
+    /// a view or constants.
     pub graphics_constants: BTreeMap<u32, Span>,
     /// Compute root descriptor tables slot 35 bound, by root parameter
     /// index.
@@ -474,6 +475,9 @@ impl Bound {
                 self.graphics_constants.remove(&index);
                 self.graphics_views.insert(index, address);
             }
+            // shortcut: a shorter later call replaces the whole span, where
+            // D3D12 keeps the parameter's dwords past its count; merge them
+            // before replay binds constants from here.
             Command::GraphicsRootConstants { index, values } => {
                 self.graphics_tables.remove(&index);
                 self.graphics_views.remove(&index);
@@ -618,14 +622,29 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
 /// What the tests of this module's children share.
 #[cfg(test)]
 mod fixtures {
+    use super::Command;
+
     /// `values` as little-endian payload bytes, `bytes` turning each.
     pub fn le<T: Copy, const N: usize>(values: &[T], bytes: fn(T) -> [u8; N]) -> Vec<u8> {
         values.iter().flat_map(|&v| bytes(v)).collect()
+    }
+
+    /// An indexed draw of one instance, as the title's one call site makes
+    /// it, from `base_vertex` and `start_instance`.
+    pub fn indexed(base_vertex: i32, start_instance: u32) -> Command {
+        Command::DrawIndexed {
+            indices: 6,
+            instances: 1,
+            start_index: 8,
+            base_vertex,
+            start_instance,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::fixtures::indexed;
     use super::*;
 
     const PIPELINE: Pipeline = Pipeline {
@@ -841,7 +860,7 @@ mod tests {
             start_instance: 0,
         });
         r.push(dispatch);
-        r.push(INDEXED);
+        r.push(indexed(0, 0));
         assert_eq!(r.work(), 4);
         r.clear();
         assert_eq!(r.work(), 0);
@@ -951,18 +970,9 @@ mod tests {
             start_vertex: 4,
             start_instance: 5,
         });
-        after.apply(INDEXED);
+        after.apply(indexed(0, 0));
         assert_eq!(after, bound);
     }
-
-    /// An indexed draw as the title's one call site makes it.
-    const INDEXED: Command = Command::DrawIndexed {
-        indices: 6,
-        instances: 1,
-        start_index: 8,
-        base_vertex: 0,
-        start_instance: 0,
-    };
 
     #[test]
     fn an_indexed_draw_is_refused_by_the_draw_rules_and_its_base_vertex() {

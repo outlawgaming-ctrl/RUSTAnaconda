@@ -463,7 +463,7 @@ fn scissor_valid(&[left, top, right, bottom]: &[i32; 4]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::fixtures::le;
+    use super::super::fixtures::{indexed, le};
     use super::super::{Pipeline, RenderTargets};
     use super::*;
     use anaconda_pipeline::TOPOLOGY_LINE;
@@ -883,17 +883,6 @@ mod tests {
         for unbind in [table, Command::GraphicsRootSignature(5)] {
             let r = drawn(|_| vec![view, unbind]);
             assert_eq!(replay(&[&r], &mut Fake::default()).draws_made, 1);
-        }
-    }
-
-    /// An indexed draw as the title's one call site makes it.
-    fn indexed(base_vertex: i32, start_instance: u32) -> Command {
-        Command::DrawIndexed {
-            indices: 6,
-            instances: 1,
-            start_index: 8,
-            base_vertex,
-            start_instance,
         }
     }
 

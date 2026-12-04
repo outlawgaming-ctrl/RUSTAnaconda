@@ -306,7 +306,7 @@ fn root_views(views: &BTreeMap<u32, u64>, region: &impl Fn(u64) -> Option<(u64, 
     format!("root views: {}", capped(shown, views.len()))
 }
 
-/// The root constants line: each index's constants as u32s.
+/// The root constants line: each index's last set constants as u32s.
 fn root_constants(recording: &Recording, bound: &Bound) -> String {
     if bound.graphics_constants.is_empty() {
         return "root constants: none".to_string();
@@ -415,7 +415,7 @@ fn words(bytes: &[u8], show: fn([u8; WORD_BYTES]) -> String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::fixtures::le;
+    use super::super::fixtures::{indexed, le};
     use super::super::{Pipeline, RenderTargets};
     use super::*;
 
@@ -783,24 +783,17 @@ mod tests {
             ..RenderTargets::default()
         }));
         r.push(Command::Topology(Topology::TriangleList));
-        let indexed = |base_vertex| Command::DrawIndexed {
-            indices: 6,
-            instances: 1,
-            start_index: 8,
-            base_vertex,
-            start_instance: 0,
-        };
         let first =
             |draw| draw_dump(&Mutex::new(Dumps::new()), &r, draw, |_| None).unwrap()[0].clone();
         assert_eq!(
-            first(indexed(0)),
+            first(indexed(0, 0)),
             format!(
                 "draw dump 1 of {DUMPS_MAX}: indexed draw: 6 indices, 1 instances, start index 8, \
                  base vertex 0, start instance 0; refused: no index buffer is bound"
             )
         );
         assert!(
-            first(indexed(-2)).ends_with("; refused: base vertex -2, not 0"),
+            first(indexed(-2, 0)).ends_with("; refused: base vertex -2, not 0"),
             "the draw rules are named first"
         );
         assert!(first(DRAW).ends_with("; not refused"), "a draw needs none");
