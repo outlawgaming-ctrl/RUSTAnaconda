@@ -48,7 +48,7 @@ pub const MODES: [Mode; 5] = [Mode::Bc1, Mode::Bc3, Mode::Bc4, Mode::Bc5, Mode::
 /// Ways an encoder might rank a block's endpoint references; lower ranks
 /// better under each. `bits` is O3 proper: the bits under the fragment
 /// models the chunk was coded with.
-pub const RULES: [&str; 7] = [
+pub const RULES: [&str; 8] = [
     "bits",
     "symbol_sum",
     "residual_zigzag_sum",
@@ -56,8 +56,11 @@ pub const RULES: [&str; 7] = [
     "nonzero_residuals",
     "max_abs_residual",
     // The distance of a reference that leaves every residual zero: the
-    // encoder takes the nearest exact copy when there is one.
+    // encoder takes the nearest exact copy when there is one, trying the
+    // zero reference (0) first.
     "nearest_exact_copy",
+    // The same, but the zero reference is tried after every block.
+    "nearest_block_copy",
 ];
 const RULE_COUNT: usize = RULES.len();
 const NONZERO: usize = 4;
@@ -91,11 +94,15 @@ impl Cheapest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuleTest {
     pub all: Cheapest,
-    /// Ties where no equally ranked reference is nearer than the chosen one.
+    /// Ties where no equally ranked reference is nearer than the chosen
+    /// one, the zero reference counting as nearest.
     pub nearest_ties: u64,
+    /// The same with the zero reference counting as farthest.
+    pub nearest_block_ties: u64,
     /// Per window of [`WINDOWS`].
     pub windows: [Cheapest; WINDOWS.len()],
-    /// On violations: blocks per distance of the nearest best reference.
+    /// On violations: blocks per distance of the nearest best reference
+    /// (0 = the zero reference, which wins a tie for best).
     pub better_at: Vec<u64>,
 }
 
@@ -115,6 +122,7 @@ impl References {
         let rule = RuleTest {
             all: Cheapest::default(),
             nearest_ties: 0,
+            nearest_block_ties: 0,
             windows: [Cheapest::default(); WINDOWS.len()],
             better_at: vec![0; MAX_REFERENCE + 1],
         };
@@ -366,10 +374,10 @@ impl BlockPrices<'_> {
             nonzero += (r != 0) as u32;
             max = max.max(r);
         }
-        let copy = if nonzero == 0 {
-            e as f64
-        } else {
-            f64::INFINITY
+        let (copy, block_copy) = match (nonzero, e) {
+            (0, 0) => (0.0, (MAX_REFERENCE + 1) as f64),
+            (0, _) => (e as f64, e as f64),
+            _ => (f64::INFINITY, f64::INFINITY),
         };
         [
             bits,
@@ -379,6 +387,7 @@ impl BlockPrices<'_> {
             nonzero as f64,
             max as f64,
             copy,
+            block_copy,
         ]
     }
 }
@@ -418,7 +427,9 @@ fn reference_rules_with(
         out.exact += (chosen[NONZERO] == 0.0) as u64;
         let mut best = [f64::INFINITY; RULE_COUNT];
         let mut best_at = [0usize; RULE_COUNT];
-        let (mut tie, mut nearer_tie) = ([false; RULE_COUNT], [false; RULE_COUNT]);
+        let mut tie = [false; RULE_COUNT];
+        // A tie nearer than the chosen reference: zero first, or zero last.
+        let (mut nearer, mut nearer_block) = ([false; RULE_COUNT], [false; RULE_COUNT]);
         let last = i.min(MAX_REFERENCE);
         let mut w = 0;
         for a in 0..=last {
@@ -428,9 +439,11 @@ fn reference_rules_with(
                     if costs[r] < best[r] - SAME_COST {
                         (best[r], best_at[r]) = (costs[r], a);
                     }
-                    if (costs[r] - chosen[r]).abs() <= SAME_COST {
+                    // `==` also ties two references a rule cannot rank (both infinite).
+                    if costs[r] == chosen[r] || (costs[r] - chosen[r]).abs() <= SAME_COST {
                         tie[r] = true;
-                        nearer_tie[r] |= a < e;
+                        nearer[r] |= a < e;
+                        nearer_block[r] |= a != 0 && (e == 0 || a < e);
                     }
                 }
             }
@@ -448,8 +461,9 @@ fn reference_rules_with(
         for (r, rule) in out.rules.iter_mut().enumerate() {
             if rule.all.add(chosen[r], best[r], tie[r]) {
                 rule.better_at[best_at[r]] += 1;
-            } else if tie[r] && !nearer_tie[r] {
-                rule.nearest_ties += 1;
+            } else if tie[r] {
+                rule.nearest_ties += !nearer[r] as u64;
+                rule.nearest_block_ties += !nearer_block[r] as u64;
             }
         }
     }
@@ -707,6 +721,7 @@ pub mod tests {
             };
             assert_eq!(rule.all, all, "{}", RULES[r]);
             assert_eq!(rule.nearest_ties, tie, "{}", RULES[r]);
+            assert_eq!(rule.nearest_block_ties, tie, "{}", RULES[r]);
             assert_eq!(rule.better_at[1], 1, "{}: block 1 had block 0", RULES[r]);
             assert_eq!(rule.windows[0], Cheapest { ties: 0, ..all }, "{}", RULES[r]);
             assert!(rule.windows[1..].iter().all(|w| *w == all), "{}", RULES[r]);
@@ -727,6 +742,122 @@ pub mod tests {
         assert_eq!(c.table_free, 1);
         assert_eq!(c.references.rules[0].all.tested, 1);
         assert_eq!(c.endpoint_roots[0], 1);
+    }
+
+    /// Runs the rules on a BC4 chunk whose blocks have these endpoints and
+    /// endpoint references.
+    fn rules_of(blocks: &[([i32; 2], usize)]) -> References {
+        let mode = Mode::Bc4;
+        let mut l = hand_lanes(mode, blocks.len());
+        let mut states: Vec<[i32; 2]> = Vec::new();
+        for (i, &(ep, e)) in blocks.iter().enumerate() {
+            let pred = if e == 0 { [0, 0] } else { states[i - e] };
+            set_refs(&mut l, mode, i, e, 0);
+            set(&mut l, 2, i, format::zigzag(ep[0] - pred[0]));
+            set(&mut l, 3, i, format::zigzag(ep[1] - pred[1]));
+            states.push(ep);
+        }
+        let mut census = Census::default();
+        census.add(mode, &encoded(mode, &l));
+        census.modes[&mode].references.clone()
+    }
+
+    fn rule<'a>(refs: &'a References, name: &str) -> &'a RuleTest {
+        &refs.rules[RULES.iter().position(|r| *r == name).unwrap()]
+    }
+
+    #[test]
+    fn the_zero_reference_ranks_first_or_last() {
+        // Three zero blocks, each a copy: of zero, of block 0, of block 0
+        // again (2 back) although block 1 is nearer.
+        let refs = rules_of(&[([0, 0], 0), ([0, 0], 1), ([0, 0], 2)]);
+        let zero_first = rule(&refs, "nearest_exact_copy");
+        assert_eq!(
+            zero_first.all,
+            Cheapest {
+                tested: 3,
+                violations: 2,
+                ties: 0
+            }
+        );
+        assert_eq!(zero_first.better_at[0], 2);
+        let zero_last = rule(&refs, "nearest_block_copy");
+        assert_eq!(
+            zero_last.all,
+            Cheapest {
+                tested: 3,
+                violations: 1,
+                ties: 0
+            }
+        );
+        assert_eq!(zero_last.better_at[1], 1);
+        // The 1-block window leaves out block 2, whose reference is 2 back.
+        assert_eq!(
+            zero_last.windows[0],
+            Cheapest {
+                tested: 2,
+                violations: 0,
+                ties: 0
+            }
+        );
+        assert_eq!(zero_last.windows[1], zero_last.all);
+        // Residual rules tie everything: block 1 is the nearest of its ties
+        // only when zero counts as farthest; block 2 never is.
+        let abs = rule(&refs, "residual_abs_sum");
+        assert_eq!(
+            abs.all,
+            Cheapest {
+                tested: 3,
+                violations: 0,
+                ties: 2
+            }
+        );
+        assert_eq!((abs.nearest_ties, abs.nearest_block_ties), (0, 1));
+    }
+
+    #[test]
+    fn references_no_rule_can_rank_tie() {
+        // Block 1 is not a copy of zero or of block 0.
+        let refs = rules_of(&[([10, 20], 0), ([11, 20], 0)]);
+        let copy = rule(&refs, "nearest_exact_copy");
+        assert_eq!(
+            copy.all,
+            Cheapest {
+                tested: 2,
+                violations: 0,
+                ties: 1
+            }
+        );
+        assert_eq!(copy.nearest_ties, 1);
+    }
+
+    #[test]
+    fn costs_follow_the_rules() {
+        let p = Prices::new();
+        let row = &p.bits[8 * 16];
+        let block = BlockPrices {
+            reference: [row; 2],
+            fields: [row; MAX_FIELDS],
+        };
+        // BC4, reference 2 (one lane-0 symbol, zigzag 4); residuals +3, -5.
+        let c = block.costs(Mode::Bc4, 2, 0, &[10, 20], &[13, 15]);
+        assert_eq!(
+            c[1..],
+            [
+                4.0 + 15.0,
+                15.0,
+                8.0,
+                2.0,
+                5.0,
+                f64::INFINITY,
+                f64::INFINITY
+            ]
+        );
+        // BC5 splits the reference symbol into E and O: 4 is E 2, O 0.
+        let c = block.costs(Mode::Bc5, 2, 0, &[1, 2, 3, 4], &[1, 2, 3, 4]);
+        assert_eq!(c[1..], [2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 2.0]);
+        let c = block.costs(Mode::Bc5, 0, 0, &[0; 4], &[0; 4]);
+        assert_eq!(c[6..], [0.0, 256.0]);
     }
 
     #[test]

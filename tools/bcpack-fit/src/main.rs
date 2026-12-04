@@ -209,6 +209,7 @@ fn reference_report(r: &References) -> Value {
             let rule = json!({
                 "all": tally(&t.all),
                 "nearest_ties": t.nearest_ties,
+                "nearest_block_ties": t.nearest_block_ties,
                 "windows": windows,
                 "better_at": t.better_at,
             });
