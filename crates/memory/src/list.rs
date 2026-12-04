@@ -15,6 +15,7 @@
 //! 35 and 44, whose call sites run 78 read, and 13, 40 and 47, whose call
 //! sites run 83 read; the others are not served until their call site is read (§9.2).
 
+use anaconda_pipeline::root_signature::Descriptor;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -313,10 +314,16 @@ pub enum Command {
     /// u64 GPU descriptor handle)`.
     GraphicsRootTable { index: u32, handle: u64 },
     /// Slot 44, a graphics root view: `(u32 index, u64 GPU virtual
-    /// address)`. Whether it is a constant buffer, shader resource or
-    /// unordered access view is the root signature's to say, and its byte
-    /// size is not passed, so replay refuses a draw that has one bound.
-    GraphicsRootView { index: u32, address: u64 },
+    /// address)`, with the kind the bound graphics root signature's
+    /// parameter at `index` gives it when the call is recorded: `None` when
+    /// no signature is bound, its layout was not read, the index is past
+    /// its parameters or the parameter is not a root view. Replay refuses
+    /// a draw with a view bound that is not a CBV or SRV.
+    GraphicsRootView {
+        index: u32,
+        address: u64,
+        kind: Option<Descriptor>,
+    },
     /// Slot 40 (PC slot 36), `SetGraphicsRoot32BitConstants(u32 index, u32
     /// count, *const u32, u32 offset)`, at offset 0, the only one served:
     /// the constants, [`ROOT_CONSTANT_BYTES`] each, copied at the call.
@@ -467,6 +474,25 @@ impl Recording {
     }
 }
 
+/// A graphics root view slot 44 bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootView {
+    /// The GPU virtual address, as the title gave it.
+    pub address: u64,
+    /// What the root signature makes it, `None` for unknown (see
+    /// [`Command::GraphicsRootView`]).
+    pub kind: Option<Descriptor>,
+}
+
+impl RootView {
+    /// Whether replay can bind it: a constant buffer or shader resource
+    /// view. A UAV is refused, because nothing writes title memory back
+    /// yet, and so is a view of unknown kind.
+    pub fn readable(&self) -> bool {
+        matches!(self.kind, Some(Descriptor::Cbv | Descriptor::Srv))
+    }
+}
+
 /// The state a list's commands have bound: the one fold, which replay uses
 /// too. Spans name bytes in the recording that was folded.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -481,9 +507,9 @@ pub struct Bound {
     pub descriptor_heaps: [Option<u64>; DESCRIPTOR_HEAPS_MAX],
     /// Graphics root descriptor tables, by root parameter index.
     pub graphics_tables: BTreeMap<u32, u64>,
-    /// Graphics root views slot 44 bound, by root parameter index: each
-    /// view's GPU virtual address. An index holds a table or a view.
-    pub graphics_views: BTreeMap<u32, u64>,
+    /// Graphics root views slot 44 bound, by root parameter index. An
+    /// index holds a table or a view.
+    pub graphics_views: BTreeMap<u32, RootView>,
     /// Graphics root constants slot 40 set, by root parameter index: the
     /// last call's span, not the merged parameter. An index holds a table,
     /// a view or constants.
@@ -555,10 +581,15 @@ impl Bound {
                 self.graphics_constants.remove(&index);
                 self.graphics_tables.insert(index, handle);
             }
-            Command::GraphicsRootView { index, address } => {
+            Command::GraphicsRootView {
+                index,
+                address,
+                kind,
+            } => {
                 self.graphics_tables.remove(&index);
                 self.graphics_constants.remove(&index);
-                self.graphics_views.insert(index, address);
+                self.graphics_views
+                    .insert(index, RootView { address, kind });
             }
             // shortcut: a shorter later call replaces the whole span, where
             // D3D12 keeps the parameter's dwords past its count; merge them
@@ -834,19 +865,29 @@ mod tests {
     fn a_root_index_holds_the_last_table_or_view_bound_there() {
         let mut bound = Bound::default();
         bound.apply(Command::GraphicsRootSignature(1));
-        let view = |index, address| Command::GraphicsRootView { index, address };
+        let (srv, cbv) = (Some(Descriptor::Srv), Some(Descriptor::Cbv));
+        let view = |index, address, kind| Command::GraphicsRootView {
+            index,
+            address,
+            kind,
+        };
         let table = |index, handle| Command::GraphicsRootTable { index, handle };
-        bound.apply(view(0, 0x1000));
-        bound.apply(view(1, 0x2000));
-        bound.apply(view(0, 0x3000));
+        let held = |address, kind| RootView { address, kind };
+        bound.apply(view(0, 0x1000, None));
+        bound.apply(view(1, 0x2000, cbv));
+        bound.apply(view(0, 0x3000, srv));
         assert_eq!(
             bound.graphics_views,
-            BTreeMap::from([(0, 0x3000), (1, 0x2000)])
+            BTreeMap::from([(0, held(0x3000, srv)), (1, held(0x2000, cbv))]),
+            "the last view at an index, with its kind"
         );
         bound.apply(table(1, 0x40));
-        assert_eq!(bound.graphics_views, BTreeMap::from([(0, 0x3000)]));
+        assert_eq!(
+            bound.graphics_views,
+            BTreeMap::from([(0, held(0x3000, srv))])
+        );
         assert_eq!(bound.graphics_tables, BTreeMap::from([(1, 0x40)]));
-        bound.apply(view(1, 0x5000));
+        bound.apply(view(1, 0x5000, None));
         assert!(bound.graphics_tables.is_empty());
         bound.apply(Command::GraphicsRootSignature(1));
         assert_eq!(bound.graphics_views.len(), 2, "the same signature keeps");
@@ -874,6 +915,7 @@ mod tests {
         bound.apply(Command::GraphicsRootView {
             index: 1,
             address: 0x1000,
+            kind: None,
         });
         bound.apply(Command::GraphicsRootTable {
             index: 0,
@@ -891,6 +933,7 @@ mod tests {
             Command::GraphicsRootView {
                 index: 1,
                 address: 0x2000,
+                kind: None,
             },
         ] {
             let mut after = bound.clone();

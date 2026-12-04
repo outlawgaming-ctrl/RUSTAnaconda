@@ -473,21 +473,43 @@ fn compute_root_table(on: bool, this: *const List, words: Words) -> u32 {
     })
 }
 
+/// The bound graphics root signature's parameter `index`, when a graphics
+/// root signature is bound, its layout was read and it has that parameter.
+fn graphics_parameter(r: &Recording, index: u32) -> Option<&'static ParameterKind> {
+    let signature = r.graphics_root_signature()? as *const RootSignature;
+    // SAFETY: slot 34 records only root signatures this module made,
+    // typed and alive for the process.
+    let layout = unsafe { &*signature }.layout.as_ref()?;
+    layout.parameters.get(index as usize).map(|p| &p.kind)
+}
+
 handler!(
     /// Slot 44, a graphics root view: `(u32 index, u64 GPU virtual
-    /// address)` (run 78). Which kind of view the root signature makes it
-    /// is not known, and its size is not passed, so replay refuses a draw
-    /// with one bound. A null address was never logged and is not served
-    /// as an unbind.
+    /// address)` (run 78). Its kind is the bound graphics root signature's
+    /// parameter's, or unknown when that parameter is not a root view; the
+    /// call is served either way and replay refuses a draw with a view that
+    /// is not a CBV or SRV. A null address was never logged and is not
+    /// served as an unbind.
     set_graphics_root_view,
     graphics_root_view
 );
 
 fn graphics_root_view(on: bool, this: *const List, words: Words) -> u32 {
     let address = words[1] as u64;
-    record(on, this, SET_GRAPHICS_ROOT_VIEW, words, |_| {
+    record(on, this, SET_GRAPHICS_ROOT_VIEW, words, |r| {
         let index = root_index(words[0])?;
-        (address != 0).then_some(Command::GraphicsRootView { index, address })
+        if address == 0 {
+            return None;
+        }
+        let kind = match graphics_parameter(r, index) {
+            Some(&ParameterKind::View { kind, .. }) => Some(kind),
+            _ => None,
+        };
+        Some(Command::GraphicsRootView {
+            index,
+            address,
+            kind,
+        })
     })
 }
 
@@ -508,11 +530,7 @@ fn graphics_root_constants(on: bool, this: *const List, words: Words) -> u32 {
         }
         // The index means a parameter of the bound graphics root signature
         // only, and must name constants that hold `count` dwords there.
-        let signature = r.graphics_root_signature()? as *const RootSignature;
-        // SAFETY: slot 34 records only root signatures this module made,
-        // typed and alive for the process.
-        let layout = unsafe { &*signature }.layout.as_ref()?;
-        match layout.parameters.get(index as usize)?.kind {
+        match *graphics_parameter(r, index)? {
             ParameterKind::Constants { count: held, .. } if count <= held => {}
             _ => return None,
         }
@@ -791,6 +809,7 @@ mod tests {
     use super::super::tests::Method;
     use super::super::{CLOSE, E_NOTIMPL, LIST_RESET_X, VTABLES};
     use super::*;
+    use anaconda_pipeline::root_signature::{Descriptor, Register};
 
     /// A list as the creator makes it, alive for the process.
     fn list() -> *const List {
@@ -1099,7 +1118,6 @@ mod tests {
     }
 
     fn constants(count: u32) -> ParameterKind {
-        use anaconda_pipeline::root_signature::Register;
         ParameterKind::Constants {
             register: Register { index: 0, space: 0 },
             count,
@@ -1517,11 +1535,13 @@ mod tests {
             [
                 Command::GraphicsRootView {
                     index: 0,
-                    address: 0x7000_1000
+                    address: 0x7000_1000,
+                    kind: None
                 },
                 Command::GraphicsRootView {
                     index: last as u32,
-                    address: 0x10
+                    address: 0x10,
+                    kind: None
                 },
             ]
         );
@@ -1535,6 +1555,62 @@ mod tests {
         }
         assert!(calls(SET_GRAPHICS_ROOT_VIEW) >= before + 3);
         assert_eq!(commands(l).len(), 2);
+    }
+
+    fn root_view(kind: Descriptor) -> ParameterKind {
+        ParameterKind::View {
+            kind,
+            register: Register { index: 0, space: 3 },
+            flags: 0,
+        }
+    }
+
+    /// The kind slot 44 records for a view at `index` on a list with
+    /// `bind` bound first.
+    fn view_kind(bind: impl FnOnce(*const List), index: usize) -> Option<Descriptor> {
+        let l = list();
+        bind(l);
+        assert_eq!(graphics_root_view(true, l, w(&[index, 0x7000_1000])), S_OK);
+        match commands(l).last() {
+            Some(&Command::GraphicsRootView { kind, .. }) => kind,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_graphics_root_view_takes_its_kind_from_the_bound_root_signature() {
+        let table = ParameterKind::Table(Vec::new());
+        let signature = typed_root_signature(vec![
+            root_view(Descriptor::Srv),
+            root_view(Descriptor::Cbv),
+            root_view(Descriptor::Uav),
+            table,
+            constants(4),
+        ]);
+        let graphics = |l| assert_eq!(graphics_root_signature(true, l, w(&[signature])), S_OK);
+        let kinds = [
+            Some(Descriptor::Srv),
+            Some(Descriptor::Cbv),
+            Some(Descriptor::Uav),
+            None,
+            None,
+            // Past the signature's parameters.
+            None,
+        ];
+        for (index, kind) in kinds.into_iter().enumerate() {
+            assert_eq!(view_kind(graphics, index), kind, "parameter {index}");
+        }
+        // Only a graphics root signature names the parameter.
+        let compute = |l| assert_eq!(compute_root_signature(true, l, w(&[signature])), S_OK);
+        assert_eq!(view_kind(compute, 0), None, "a compute signature");
+        assert_eq!(view_kind(|_| {}, 0), None, "no signature");
+        // A signature whose blob was not read gives no kind.
+        let unread = address(Box::leak(Box::new(RootSignature {
+            object: Object::new(&VTABLES[ROOT_SIGNATURE_KIND]),
+            layout: None,
+        })));
+        let unread = |l| assert_eq!(graphics_root_signature(true, l, w(&[unread])), S_OK);
+        assert_eq!(view_kind(unread, 0), None, "an unread layout");
     }
 
     /// `views` as the title packs them: address, size, stride.
