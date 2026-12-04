@@ -13,13 +13,15 @@
 //!   if some do;
 //! * the blocks that start from each table entry (a BC1 window slot or a
 //!   dictionary entry), per half: the observations a fit of that entry has;
-//! * BC7: the blocks per control code;
+//! * BC7: the blocks per control code, and the anchor rule (oracle O2) on
+//!   the control codes ([`crate::anchors`]);
 //! * the reference rules (oracle O3 and its variants) on table-free
 //!   endpoint halves: for each rule in [`RULES`], whether some other
 //!   reference the encoder could have used, known from the chunk alone,
 //!   ranks better than the one it chose, over all references and within
 //!   each search window of [`WINDOWS`]; and the distances it chose.
 
+use crate::anchors::Anchors;
 use anaconda_bcpack::bc1::{self, QuadTable, Window, ENDPOINT_WIDTHS};
 use anaconda_bcpack::format::{self, Half, Mode, Source, DICTIONARY};
 use anaconda_bcpack::rans::{self, LaneOutput};
@@ -159,6 +161,8 @@ pub struct ModeCensus {
     /// The reference rules on those blocks (not BC7, whose field widths
     /// need its controls).
     pub references: References,
+    /// BC7: the anchor rule on the control codes.
+    pub anchors: Option<Anchors>,
 }
 
 impl ModeCensus {
@@ -179,6 +183,7 @@ impl ModeCensus {
             controls: vec![0; if mode == Mode::Bc7 { CONTROL_CODES } else { 0 }],
             table_free: 0,
             references: References::new(),
+            anchors: (mode == Mode::Bc7).then(Anchors::new),
         }
     }
 }
@@ -223,6 +228,9 @@ impl Census {
             }
         }
         c.table_free += reference_rules(mode, lanes, &mut c.references);
+        if let Some(a) = &mut c.anchors {
+            a.add(lanes);
+        }
     }
 }
 

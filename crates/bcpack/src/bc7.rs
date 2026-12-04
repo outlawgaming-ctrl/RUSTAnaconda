@@ -160,6 +160,57 @@ impl Control {
     }
 }
 
+/// The modes of the 285 used lane-15 pairs in rank order (see
+/// [`ranked_codes`]). The runs were read from the lane widths on retail
+/// data (bcpack-rs `docs/findings/bc345-bc7.md` at commit 8b86a5e).
+pub const RANK_RUNS: [(u8, usize); 10] = [
+    (7, 64),
+    (6, 1),
+    (5, 4),
+    (4, 8),
+    (3, 64),
+    (2, 22),
+    (1, 64),
+    (0, 14),
+    (2, 42),
+    (0, 2),
+];
+
+/// The rank rule of the control codes: every used code with its mode, and
+/// its control where the rule settles it. Rank the lane-15 pairs (E < 32,
+/// O < 16) by ((E + 1)(O + 1), E), take the first 285 and split them into
+/// [`RANK_RUNS`]. Inside its runs a mode takes its controls in descending
+/// order: partitions for modes 1, 3 and 7, rotations for mode 5, (rotation,
+/// index selection) for mode 4. Modes 0 and 2 are left open (`None`).
+pub fn ranked_codes() -> Vec<(usize, u8, Option<Control>)> {
+    let mut pairs: Vec<(u16, u16)> = (0..32).flat_map(|e| (0..16).map(move |o| (e, o))).collect();
+    pairs.sort_by_key(|&(e, o)| ((e + 1) * (o + 1), e));
+    let mut seen = [0u8; 8];
+    let mut ranked = pairs.into_iter();
+    let mut out = Vec::new();
+    for (mode, n) in RANK_RUNS {
+        for (e, o) in ranked.by_ref().take(n) {
+            let k = seen[mode as usize];
+            seen[mode as usize] += 1;
+            let c = |partition, rotation, index_selection| Control {
+                mode,
+                partition,
+                rotation,
+                index_selection,
+            };
+            let control = match mode {
+                1 | 3 | 7 => Some(c((1u8 << PARTITION_BITS[mode as usize]) - 1 - k, 0, 0)),
+                4 => Some(c(0, 3 - k / 2, 1 - k % 2)),
+                5 => Some(c(0, 3 - k, 0)),
+                6 => Some(c(0, 0, 0)),
+                _ => None,
+            };
+            out.push((control_code(e, o), mode, control));
+        }
+    }
+    out
+}
+
 /// Lane-15 symbols (E, O) -> the 9-bit control code.
 #[inline]
 pub fn control_code(e: u16, o: u16) -> usize {
@@ -624,13 +675,28 @@ pub fn assemble(lanes: &LaneOutput, t: &Tables) -> Rebuilt {
 /// [`assemble`], telling `root` of each reference to a dictionary entry. A
 /// block whose control is unknown is reported too: its references are in
 /// lanes 0 and 1, which need no table, and fitting the controls needs them.
-pub fn assemble_with(
+pub fn assemble_with(lanes: &LaneOutput, t: &Tables, root: impl FnMut(format::Root)) -> Rebuilt {
+    let mut out = vec![0u8; lanes.target / 2 * 16];
+    let mut r = rebuild_with(lanes, t, root, |i, _, c, st, _| {
+        if let Some(c) = c {
+            pack(c, st, &mut out[i * 16..i * 16 + 16]);
+        }
+    });
+    r.blocks = out;
+    r
+}
+
+/// The rebuild of [`assemble_with`] without packing: `visit` gets each
+/// block's index, control code, control (`None` when the table lacks it;
+/// the state is then zero and wholly unknown), state and unknown values.
+/// The returned `blocks` is empty.
+pub fn rebuild_with(
     lanes: &LaneOutput,
     t: &Tables,
     mut root: impl FnMut(format::Root),
+    mut visit: impl FnMut(usize, usize, Option<Control>, &State, &Unknown),
 ) -> Rebuilt {
     let n = lanes.target / 2;
-    let mut out = vec![0u8; n * 16];
     let mut hist: Vec<(State, Unknown)> = vec![(State::default(), Unknown::default()); 256];
     let zero = (State::default(), Unknown::default());
     let (mut unfitted, mut dict_refs, mut bad_controls) = (0usize, 0usize, 0usize);
@@ -652,6 +718,7 @@ pub fn assemble_with(
                     ix: [0xFFFF; 2],
                 },
             );
+            visit(i, code, None, &hist[i & 255].0, &hist[i & 255].1);
             continue;
         };
         let pick = |s: Source| -> (&State, Option<&Known>, &Unknown) {
@@ -666,11 +733,11 @@ pub fn assemble_with(
         let mut unk = Unknown::default();
         let st = apply(c, lanes, i, e, ek, eu, x, xk, xu, &mut unk);
         unfitted += (unk != Unknown::default()) as usize;
-        pack(c, &st, &mut out[i * 16..i * 16 + 16]);
+        visit(i, code, Some(c), &st, &unk);
         hist[i & 255] = (st, unk);
     }
     Rebuilt {
-        blocks: out,
+        blocks: Vec::new(),
         unfitted_blocks: unfitted,
         dictionary_refs: dict_refs,
         unknown_controls: bad_controls,

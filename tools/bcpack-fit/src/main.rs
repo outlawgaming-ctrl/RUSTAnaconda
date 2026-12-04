@@ -15,6 +15,7 @@
 //! `anaconda-bcpack` and never rebuilds a block with them; a test below
 //! fails if its source names them.
 
+mod anchors;
 mod census;
 mod store;
 mod twins;
@@ -22,6 +23,7 @@ mod twins;
 use anaconda_bcpack::format::Mode;
 use anaconda_bcpack::rans::LaneOutput;
 use anaconda_switch::Switches;
+use anchors::Anchors;
 use census::{Census, Cheapest, ModeCensus, References, MODES, RULES, WINDOWS};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -192,6 +194,22 @@ fn report(census: &Census, twins: &Twins, reading: &Reading) -> Value {
     })
 }
 
+/// The anchor rule on the BC7 control codes: the ruled codes, then per open
+/// code its blocks and its violations per partition.
+fn anchor_report(a: &Anchors) -> Value {
+    let open: Vec<Value> = a
+        .open
+        .iter()
+        .map(|o| json!({"code": o.code, "mode": o.mode, "tested": o.tested, "violations": o.violations}))
+        .collect();
+    json!({
+        "ruled_tested": a.ruled_tested,
+        "ruled_violations": a.ruled_violations,
+        "descending_violations": a.descending_violations(),
+        "open": open,
+    })
+}
+
 /// The reference rules: chosen distances, then per rule its counts over all
 /// references and per search window.
 fn reference_report(r: &References) -> Value {
@@ -244,6 +262,7 @@ fn mode_report(c: &ModeCensus, t: Option<&ModeTwins>) -> Value {
         "table_free_blocks": c.table_free,
         "reference_rules": reference_report(&c.references),
         "plain_twins": truths,
+        "anchor_rule": c.anchors.as_ref().map(anchor_report),
         "endpoint_roots": c.endpoint_roots.iter().sum::<u64>(),
         "endpoint_entries_seen": seen(&c.endpoint_roots),
         "index_roots": c.index_roots.iter().sum::<u64>(),
