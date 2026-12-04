@@ -21,6 +21,10 @@
 //! as host-made and three are unproven. The buffer group and layout 0x1f
 //! stay refused and counted until a later PR. The flush clears the count
 //! but not the array, so only the counted groups are read.
+//!
+//! Run 96 logged texture records on part of a resource's subresources,
+//! most on one. They are taken and kept as read; replay applies only a
+//! record on every subresource, as the host keeps one state a resource.
 
 use super::{u32_at, u64_at};
 
@@ -132,12 +136,25 @@ pub struct TextureBarrier {
     pub access: [u32; 2],
     /// The layout before and after.
     pub layout: [u32; 2],
+    /// The subresource range, six u32 as the record holds them:
+    /// [`ALL_SUBRESOURCES`], or a part of the resource (run 96 logged
+    /// records that name one subresource).
+    pub range: [u32; 6],
+}
+
+impl TextureBarrier {
+    /// Whether the record names every subresource.
+    pub fn whole(&self) -> bool {
+        self.range == ALL_SUBRESOURCES
+    }
 }
 
 impl TextureBarrier {
     /// The record the [`TEXTURE_BARRIER_BYTES`] of `bytes` hold, when its
-    /// flags are 0, its range is [`ALL_SUBRESOURCES`] and its resource is
-    /// not null: the one form run 86 logged.
+    /// flags are 0 and its resource is not null: the form run 86 logged,
+    /// with every subresource, and run 96's, with part of them. The range
+    /// is kept as read; replay applies only a whole one
+    /// ([`TextureBarrier::whole`]).
     pub fn of_record(bytes: &[u8]) -> Option<TextureBarrier> {
         if bytes.len() != TEXTURE_BARRIER_BYTES || u32_at(bytes, FLAGS_AT) != 0 {
             return None;
@@ -145,7 +162,7 @@ impl TextureBarrier {
         let range: [u32; 6] =
             std::array::from_fn(|i| u32_at(bytes, SUBRESOURCES_AT + i * FIELD_BYTES));
         let resource = u64_at(bytes, RESOURCE_AT);
-        if range != ALL_SUBRESOURCES || resource == 0 {
+        if resource == 0 {
             return None;
         }
         let pair = |at: usize| [u32_at(bytes, at), u32_at(bytes, at + FIELD_BYTES)];
@@ -154,11 +171,12 @@ impl TextureBarrier {
             sync: pair(SYNC_AT),
             access: pair(ACCESS_AT),
             layout: pair(LAYOUT_AT),
+            range,
         })
     }
 
-    /// This record's bytes in the PC layout, with flags 0 and
-    /// [`ALL_SUBRESOURCES`]: what [`TextureBarrier::of_record`] reads back.
+    /// This record's bytes in the PC layout, with flags 0: what
+    /// [`TextureBarrier::of_record`] reads back.
     pub fn to_record(&self) -> [u8; TEXTURE_BARRIER_BYTES] {
         let mut r = [0; TEXTURE_BARRIER_BYTES];
         let mut put = |at: usize, words: &[u32]| {
@@ -170,7 +188,7 @@ impl TextureBarrier {
         put(SYNC_AT, &self.sync);
         put(ACCESS_AT, &self.access);
         put(LAYOUT_AT, &self.layout);
-        put(SUBRESOURCES_AT, &ALL_SUBRESOURCES);
+        put(SUBRESOURCES_AT, &self.range);
         r[RESOURCE_AT..RESOURCE_AT + 8].copy_from_slice(&self.resource.to_le_bytes());
         r
     }
@@ -236,6 +254,7 @@ pub(super) mod tests {
             sync: [0x1000, 0x40],
             access: [0x80, 0x8],
             layout,
+            range: ALL_SUBRESOURCES,
         }
         .to_record()
         .to_vec()
@@ -251,8 +270,20 @@ pub(super) mod tests {
                 sync: [0x1000, 0x40],
                 access: [0x80, 0x8],
                 layout: [6, 2],
+                range: ALL_SUBRESOURCES,
             })
         );
+        // Part of the resource: one subresource, by index or by range.
+        for range in [[5, 0, 0, 0, 0, 0], [0, 1, 0, 1, 0, 1]] {
+            let part = TextureBarrier {
+                range,
+                ..TextureBarrier::of_record(&bytes).unwrap()
+            };
+            let back = TextureBarrier::of_record(&part.to_record()).unwrap();
+            assert_eq!(back, part);
+            assert!(!back.whole());
+        }
+        assert!(TextureBarrier::of_record(&bytes).unwrap().whole());
     }
 
     #[test]
@@ -264,15 +295,6 @@ pub(super) mod tests {
             r
         };
         assert_eq!(TextureBarrier::of_record(&with(FLAGS_AT, 1)), None, "flags");
-        assert_eq!(
-            TextureBarrier::of_record(&with(SUBRESOURCES_AT, 0)),
-            None,
-            "range index"
-        );
-        for i in 1..ALL_SUBRESOURCES.len() {
-            let at = SUBRESOURCES_AT + i * FIELD_BYTES;
-            assert_eq!(TextureBarrier::of_record(&with(at, 1)), None, "range {i}");
-        }
         assert_eq!(TextureBarrier::of_record(&record(0, [6, 2])), None, "null");
         assert_eq!(TextureBarrier::of_record(&good[..63]), None, "short");
         let long = [good.clone(), vec![0]].concat();

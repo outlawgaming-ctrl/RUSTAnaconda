@@ -874,6 +874,7 @@ fn barrier_record(before: u32, after: u32) -> Vec<u8> {
         sync: [0, 0],
         access: [0, 0],
         layout: [before, after],
+        range: anaconda_memory::list::barrier::ALL_SUBRESOURCES,
     };
     barrier.to_record().to_vec()
 }
