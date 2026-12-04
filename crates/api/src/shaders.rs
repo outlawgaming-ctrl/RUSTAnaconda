@@ -294,6 +294,7 @@ fn of_draw(vertex: Blob, pixel: Blob, state: &State) -> (String, Option<usize>) 
     let made = entries_of(vertex, pixel, state).and_then(|(entries, described)| {
         number = Some(described);
         let line = draw_line::<()>(&Ok(()), &Ok(()));
+        let line = format!("{line}; description {described}");
         let carried = state
             .carried
             .as_ref()
@@ -623,11 +624,12 @@ pub(crate) mod tests {
         let stream = described_stream(0);
         let (lines, bare) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
         let line = lines.last().unwrap();
-        assert!(
-            line.ends_with("; state not carried: no blend record"),
-            "{line}"
-        );
         let bare = bare.expect("entries made");
+        let tail = format!(
+            "; description {}; state not carried: no blend record",
+            bare.description
+        );
+        assert!(line.ends_with(&tail), "{line}");
         assert!(!bare.state_carried);
         assert_ne!(bare.description, flat.description);
         // A cull mode the host has no meaning for is not carried.

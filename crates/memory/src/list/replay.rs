@@ -18,8 +18,8 @@
 //!
 //! A dispatch is refused: nothing replays compute work yet. So is a draw
 //! under the console's rectangle list, which D3D12 does not have, and a
-//! draw with a graphics root view bound, whose kind and size the recording
-//! does not hold.
+//! draw with a graphics root view bound ([`Unresolved::RootView`]), whose
+//! kind and size the recording does not hold.
 //!
 //! Vertex buffer views are not decoded: no host consumer exists until the
 //! shader's memory and launch inputs are built (§9.9 steps 7 and 8).
@@ -63,10 +63,11 @@ pub enum Unresolved {
     /// target, whose later handles only the api side can step to.
     Targets,
     /// The shader inputs are not built: the memory (step 7), the launch
-    /// block (step 8) and the stop counters (step 12). Also a draw with a
-    /// graphics root view bound (slot 44): its kind and byte size are not
-    /// recorded, so nothing can be bound for it.
+    /// block (step 8) and the stop counters (step 12).
     Arguments,
+    /// A graphics root view is bound (slot 44): its kind and byte size are
+    /// not recorded, so nothing can be bound for it.
+    RootView,
     /// A dispatch: nothing replays compute work yet.
     Compute,
     /// This GPU replays nothing, or a host graphics call failed (logged).
@@ -307,7 +308,7 @@ fn decode_draw(
         Some(topology @ Topology::TriangleList) => topology,
     };
     if !bound.graphics_views.is_empty() {
-        return Err(Unresolved::Arguments);
+        return Err(Unresolved::RootView);
     }
     Ok(Draw {
         description: pipeline.description,
@@ -518,6 +519,7 @@ mod tests {
             Unresolved::Pipeline,
             Unresolved::Targets,
             Unresolved::Arguments,
+            Unresolved::RootView,
             Unresolved::Compute,
             Unresolved::Host,
         ];
@@ -674,12 +676,15 @@ mod tests {
     }
 
     #[test]
-    fn a_draw_with_a_root_view_bound_is_refused_for_its_arguments() {
+    fn a_draw_with_a_root_view_bound_is_refused_by_name() {
         let view = Command::GraphicsRootView {
             index: 0,
             address: 0x1000,
         };
-        assert_eq!(refusal(&drawn(|_| vec![view])), Unresolved::Arguments);
+        assert_eq!(refusal(&drawn(|_| vec![view])), Unresolved::RootView);
+        // The topology is checked first: a rectangle list is named over it.
+        let rectangles = drawn(|_| vec![view, Command::Topology(Topology::RectangleList)]);
+        assert_eq!(refusal(&rectangles), Unresolved::RectangleList);
         // A table bound over it, or a new root signature, unbinds it.
         let table = Command::GraphicsRootTable {
             index: 0,
