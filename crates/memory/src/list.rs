@@ -22,6 +22,7 @@ use std::fmt;
 
 pub mod dump;
 pub mod replay;
+pub mod target;
 pub mod view;
 
 /// The most payload bytes one recording keeps. A copy past it is refused,
@@ -138,6 +139,13 @@ pub struct RenderTargets {
     pub single_range: bool,
     /// The depth target's CPU descriptor handle, `None` for none.
     pub depth: Option<u64>,
+    /// What each render target's descriptor held at the call, one
+    /// [`target::ENTRY_BYTES`] entry for each of `count` targets (stepped
+    /// one descriptor at a time for a single range); `None` with none.
+    pub views: Option<Span>,
+    /// What the depth target's descriptor held at the call, one
+    /// [`target::ENTRY_BYTES`] entry; `None` with no depth target.
+    pub depth_view: Option<Span>,
 }
 
 /// A primitive topology slot 20 sets. Only the two values run 78 proved
@@ -346,13 +354,15 @@ pub enum Command {
     /// Slot 50 (PC slot 46), `OMSetRenderTargets`.
     RenderTargets(RenderTargets),
     /// Slot 52 (PC slot 48), `ClearRenderTargetView(CPU handle, *const
-    /// [f32; 4], u32 rects, *const RECT)`: the 16 colour bytes and the
-    /// rectangles, 16 bytes each, an empty span for the whole target. A
-    /// clear is work, not bound state.
+    /// [f32; 4], u32 rects, *const RECT)`: the 16 colour bytes, the
+    /// rectangles, 16 bytes each, an empty span for the whole target, and
+    /// what the handle's descriptor held at the call, one
+    /// [`target::ENTRY_BYTES`] entry. A clear is work, not bound state.
     ClearRenderTarget {
         handle: u64,
         color: Span,
         rects: Span,
+        view: Span,
     },
     /// Slot 71, a 32-bit value the queue writes to `address` when the list
     /// is executed (run 88). It binds nothing and is not draw work: the
@@ -800,6 +810,8 @@ mod tests {
             handles: Some(recording.copy(&TARGET.to_le_bytes()).unwrap()),
             single_range: false,
             depth: None,
+            views: None,
+            depth_view: None,
         }
     }
 
@@ -1206,6 +1218,7 @@ mod tests {
             handle: TARGET,
             color,
             rects: r.copy(&[]).unwrap(),
+            view: Span::default(),
         });
         assert_eq!(bound, Bound::default());
     }
@@ -1343,6 +1356,7 @@ mod tests {
             handle: TARGET,
             color: clear,
             rects,
+            view: Span::default(),
         });
         r.push(Command::Pipeline(PIPELINE));
         r.push(Command::GraphicsRootSignature(4));

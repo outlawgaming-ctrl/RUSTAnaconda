@@ -39,6 +39,9 @@ use super::{Resource, RESOURCE_KIND};
 use crate::shaders::{title_bytes, title_writable};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::dump::Dumps;
+use anaconda_memory::list::target::{TargetView, ENTRY_BYTES};
+use anaconda_memory::list::u64_at;
+use anaconda_memory::list::view::DESCRIPTOR_BYTES;
 use anaconda_memory::list::{
     self as recorded, Command, IndexBuffer, Recording, RenderTargets, Topology, BLEND_FACTOR_BYTES,
     CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, DESCRIPTOR_HEAPS_MAX, DISPATCH_GROUPS_MAX,
@@ -709,36 +712,86 @@ fn render_targets(on: bool, this: *const List, words: Words) -> u32 {
     let (count, handles) = (words[0] as u32, words[1] as u64);
     let (single_range, depth) = (words[2] as u32, words[3] as u64);
     record(on, this, OM_SET_RENDER_TARGETS, words, |r| {
-        // A BOOL other than 0 or 1 is not what the call site passes.
-        let single_range = match single_range {
-            0 => false,
-            1 => true,
-            _ => return None,
-        };
-        if count > RENDER_TARGETS_MAX {
-            return None;
-        }
-        let depth = match depth {
-            0 => None,
-            at => Some(u64::from_le_bytes(
-                title_bytes(at, CPU_HANDLE_BYTES as u64)?.try_into().ok()?,
-            )),
-        };
-        let read = if single_range { 1 } else { count };
-        let handles = match count {
-            0 => None,
-            _ => {
-                let bytes = counted(read, RENDER_TARGETS_MAX, CPU_HANDLE_BYTES, handles)?;
-                Some(r.copy(&bytes).ok()?)
-            }
-        };
-        Some(Command::RenderTargets(RenderTargets {
-            count,
-            handles,
-            single_range,
-            depth,
-        }))
+        let targets = bound_targets(r, count, handles, single_range, depth)?;
+        Some(Command::RenderTargets(targets))
     })
+}
+
+/// What a slot 50 call passing these words binds, with the bytes behind
+/// each handle copied into `r` now, as D3D12 reads a CPU descriptor when
+/// the call is recorded; `None` when a word or a descriptor fails a check.
+fn bound_targets(
+    r: &mut Recording,
+    count: u32,
+    handles: u64,
+    single_range: u32,
+    depth: u64,
+) -> Option<RenderTargets> {
+    // A BOOL other than 0 or 1 is not what the call site passes.
+    let single_range = match single_range {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    if count > RENDER_TARGETS_MAX {
+        return None;
+    }
+    let depth = match depth {
+        0 => None,
+        at => Some(u64::from_le_bytes(
+            title_bytes(at, CPU_HANDLE_BYTES as u64)?.try_into().ok()?,
+        )),
+    };
+    let read = if single_range { 1 } else { count };
+    let (handles, views) = match count {
+        0 => (None, None),
+        _ => {
+            let bytes = counted(read, RENDER_TARGETS_MAX, CPU_HANDLE_BYTES, handles)?;
+            let listed: Vec<u64> = bytes
+                .chunks_exact(CPU_HANDLE_BYTES)
+                .map(|h| u64_at(h, 0))
+                .collect();
+            let mut entries = Vec::with_capacity(count as usize * ENTRY_BYTES);
+            for i in 0..count as usize {
+                // A single range's descriptors are one apart: 32 bytes, the
+                // increment of every heap but the sampler's.
+                let at = match single_range {
+                    true => listed[0].checked_add((i * DESCRIPTOR_BYTES) as u64)?,
+                    false => listed[i],
+                };
+                entries.extend(descriptor_entry(at)?);
+            }
+            (Some(r.copy(&bytes).ok()?), Some(r.copy(&entries).ok()?))
+        }
+    };
+    let depth_view = match depth {
+        Some(handle) => Some(r.copy(&descriptor_entry(handle)?).ok()?),
+        None => None,
+    };
+    Some(RenderTargets {
+        count,
+        handles,
+        single_range,
+        depth,
+        views,
+        depth_view,
+    })
+}
+
+/// What slot 50 or slot 52 copies for the descriptor at `handle`: its 32
+/// bytes and the description of the resource its view names, or all
+/// zero when it holds no view the host made over a resource the host
+/// made; `None` when its bytes are not readable.
+fn descriptor_entry(handle: u64) -> Option<Vec<u8>> {
+    let descriptor = title_bytes(handle, DESCRIPTOR_BYTES as u64)?;
+    let viewed = TargetView::from_descriptor(&descriptor)
+        .and_then(|view| super::view::host_resource(view.resource));
+    let mut entry = vec![0; ENTRY_BYTES];
+    if let Some(resource) = viewed {
+        entry[..DESCRIPTOR_BYTES].copy_from_slice(&descriptor);
+        entry[DESCRIPTOR_BYTES..].copy_from_slice(&resource.desc);
+    }
+    Some(entry)
 }
 
 handler!(
@@ -826,12 +879,15 @@ fn clear_render_target(on: bool, this: *const List, words: Words) -> u32 {
             return None;
         }
         let color = title_bytes(color, CLEAR_COLOR_BYTES as u64)?;
+        let view = descriptor_entry(handle)?;
         let color = r.copy(&color).ok()?;
         let rects = r.copy(&[]).ok()?;
+        let view = r.copy(&view).ok()?;
         Some(Command::ClearRenderTarget {
             handle,
             color,
             rects,
+            view,
         })
     })
 }
@@ -871,6 +927,10 @@ mod tests {
     use super::super::tests::Method;
     use super::super::{CLOSE, E_NOTIMPL, LIST_RESET_X, VTABLES};
     use super::*;
+    use anaconda_memory::list::target::fixture::{
+        depth_desc, entry, render_target_desc, texture_desc, COLOR_FORMAT, DEPTH_FORMAT,
+    };
+    use anaconda_memory::list::target::{TargetKind, DSV_TEXTURE2D};
     use anaconda_pipeline::root_signature::{Descriptor, Register};
 
     /// A list as the creator makes it, alive for the process.
@@ -1050,11 +1110,47 @@ mod tests {
         assert!(commands(off).is_empty());
     }
 
+    /// A resource as the creator makes it, described by `desc`.
+    fn resource(desc: Vec<u8>) -> &'static Resource {
+        Box::leak(Box::new(Resource {
+            object: Object::new(&VTABLES[RESOURCE_KIND]),
+            address: 0,
+            desc: desc.try_into().unwrap(),
+        }))
+    }
+
+    /// A descriptor holding a view of `kind` over a resource the host made,
+    /// and the entry slot 50 or 52 copies for it.
+    fn viewed(kind: TargetKind) -> ([u8; DESCRIPTOR_BYTES], Vec<u8>) {
+        let (desc, view) = match kind {
+            TargetKind::RenderTarget => (
+                texture_desc(COLOR_FORMAT, 1, 1),
+                render_target_desc(COLOR_FORMAT, 0),
+            ),
+            TargetKind::Depth => (
+                texture_desc(DEPTH_FORMAT, 1, 1),
+                depth_desc(DEPTH_FORMAT, DSV_TEXTURE2D, 0, 0, 0),
+            ),
+        };
+        let made = resource(desc.clone()) as *const Resource as u64;
+        let view = TargetView::checked(kind, made, &view, &desc).unwrap();
+        (view.descriptor(), entry(&view, &desc))
+    }
+
     #[test]
-    fn render_targets_are_recorded_with_their_handles_and_depth() {
+    fn render_targets_are_recorded_with_their_handles_views_and_depth() {
         let l = list();
-        let handles = [0x100u64, 0x200];
-        let depth = 0x300u64;
+        // Two descriptors in a row: a view the host made, then the title's
+        // own words, which name none.
+        let (first, first_entry) = viewed(TargetKind::RenderTarget);
+        let mut descriptors = [first, [0; DESCRIPTOR_BYTES]];
+        descriptors[1][..4].copy_from_slice(&0x0fu32.to_le_bytes());
+        let (depth_descriptor, depth_entry) = viewed(TargetKind::Depth);
+        let handles = [
+            address(&descriptors[0]) as u64,
+            address(&descriptors[1]) as u64,
+        ];
+        let depth = address(&depth_descriptor) as u64;
         let at = address(&handles);
         assert_eq!(
             render_targets(true, l, w(&[2, at, 0, address(&depth)])),
@@ -1076,20 +1172,53 @@ mod tests {
         );
         let handle_bytes: Vec<u8> = handles.iter().flat_map(|h| h.to_le_bytes()).collect();
         assert_eq!(bytes(l, two.handles.unwrap()), handle_bytes);
+        let mut entries = first_entry.clone();
+        entries.extend([0; ENTRY_BYTES]);
+        assert_eq!(bytes(l, two.views.unwrap()), entries);
+        assert_eq!(bytes(l, two.depth_view.unwrap()), depth_entry);
+        // A single range steps one descriptor at a time from the first.
         assert_eq!((range.single_range, range.depth), (true, None));
         assert_eq!(
             bytes(l, range.handles.unwrap()),
             handle_bytes[..CPU_HANDLE_BYTES]
         );
+        assert_eq!(bytes(l, range.views.unwrap()), entries);
+        assert_eq!((depth_only.count, depth_only.handles), (0, None));
+        assert_eq!(depth_only.views, None);
+        assert_eq!(bytes(l, depth_only.depth_view.unwrap()), depth_entry);
+    }
+
+    #[test]
+    fn a_view_over_a_resource_the_host_did_not_make_is_copied_as_none() {
+        let l = list();
+        let made = TargetView::from_descriptor(&viewed(TargetKind::RenderTarget).0).unwrap();
+        // The same record naming a word that is no resource object.
+        let other = [0u64; 8];
+        let forged = TargetView {
+            resource: address(&other) as u64,
+            ..made
+        };
+        let descriptor = forged.descriptor();
+        let handle = address(&descriptor);
         assert_eq!(
-            depth_only,
-            RenderTargets {
-                count: 0,
-                handles: None,
-                single_range: false,
-                depth: Some(depth),
-            }
+            render_targets(true, l, w(&[1, address(&handle), 0, 0])),
+            S_OK
         );
+        let [Command::RenderTargets(one)] = commands(l)[..] else {
+            panic!("{:?}", commands(l));
+        };
+        assert_eq!(bytes(l, one.views.unwrap()), [0; ENTRY_BYTES]);
+        // A handle whose bytes cannot be read is not served.
+        let null = 0u64;
+        assert_eq!(
+            render_targets(true, l, w(&[1, address(&null), 0, 0])),
+            E_NOTIMPL
+        );
+        assert_eq!(
+            render_targets(true, l, w(&[0, 0, 0, address(&null)])),
+            E_NOTIMPL
+        );
+        assert_eq!(commands(l).len(), 1);
     }
 
     #[test]
@@ -1316,25 +1445,29 @@ mod tests {
         let l = list();
         let color = [0.0f32, 0.25, 0.5, 1.0];
         let at = address(&color);
-        assert_eq!(clear_render_target(true, l, w(&[0x100, at, 0, 0])), S_OK);
+        let (descriptor, entry) = viewed(TargetKind::RenderTarget);
+        let target = address(&descriptor);
+        assert_eq!(clear_render_target(true, l, w(&[target, at, 0, 0])), S_OK);
         let [Command::ClearRenderTarget {
             handle,
             color: span,
             rects,
+            view,
         }] = commands(l)[..]
         else {
             panic!("{:?}", commands(l));
         };
-        assert_eq!(handle, 0x100);
+        assert_eq!(handle, target as u64);
         assert_eq!(bytes(l, span), f32_bytes(&color));
         assert_eq!(rects.len, 0);
+        assert_eq!(bytes(l, view), entry);
         let rect = [0i32, 0, 8, 8];
         for words in [
             w(&[0, at, 0, 0]),
-            w(&[0x100, 0, 0, 0]),
-            w(&[0x100, at, 1, address(&rect)]),
-            w(&[0x100, at, 0, address(&rect)]),
-            w(&[0x100, at, 1, 0]),
+            w(&[target, 0, 0, 0]),
+            w(&[target, at, 1, address(&rect)]),
+            w(&[target, at, 0, address(&rect)]),
+            w(&[target, at, 1, 0]),
         ] {
             assert_eq!(clear_render_target(true, l, words), E_NOTIMPL);
         }

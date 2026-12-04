@@ -1,6 +1,8 @@
-//! The console device's buffer view at an address
-//! (docs/shader-draw-form.md §9.2): the title describes a buffer and a
-//! view of it and names a descriptor to fill; no resource object exists.
+//! The console device's views (docs/shader-draw-form.md §9.2): the buffer
+//! view at an address (slot 70), where the title describes a buffer and a
+//! view of it and names a descriptor to fill and no resource object
+//! exists, and the render target and depth views of a resource the host
+//! made (slots 20 and 21).
 //!
 //! Run 78 read the two call sites that make one view each a frame. Only
 //! their two forms are served (`anaconda_memory::list::view`), with the
@@ -15,11 +17,29 @@
 //! copies descriptors into its root tables itself, so the record reaches
 //! whatever table the view is bound through. Nothing decodes a table yet,
 //! so each view made counts `Hatch::GraphicsNotServed`.
+//!
+//! Run 86 read the one call site of slot 20 and of slot 21: each builds
+//! the PC's description on its stack, never passes a null description or
+//! resource, and takes the handle from its own free list. Only the forms
+//! with at least four logged calls are served (`anaconda_memory::list::
+//! target`), over a resource the host made, the description's format the
+//! resource's and its 32 descriptor bytes readable and writable. The
+//! record goes into the descriptor, where slot 50 and slot 52 read it when
+//! a list binds or clears the target. No resolver makes a host view from
+//! one yet, so each view made counts `Hatch::GraphicsNotServed` too, and
+//! is logged as slot 70's are.
 
-use super::{callers, is_kind, trace, unserved, Object, CREATE_BUFFER_VIEW, DEVICE_KIND, S_OK};
+use super::list::POINTER_BYTES;
+use super::{
+    callers, is_kind, trace, unserved, Object, Resource, CREATE_BUFFER_VIEW,
+    CREATE_DEPTH_STENCIL_VIEW, CREATE_RENDER_TARGET_VIEW, DEVICE_KIND, RESOURCE_KIND, S_OK,
+};
 use crate::shaders::{title_bytes, title_write};
 use anaconda_measure::Hatch;
-use anaconda_memory::list::view::{BufferView, RESOURCE_DESC_BYTES, VIEW_DESC_BYTES};
+use anaconda_memory::list::target::{self, TargetKind, TargetView};
+use anaconda_memory::list::view::{
+    BufferView, DESCRIPTOR_BYTES, RESOURCE_DESC_BYTES, VIEW_DESC_BYTES,
+};
 use anaconda_native::{with_run, RunContext};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -27,12 +47,19 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// they are mapped, so this caps that copy; a larger view stays unserved.
 const VIEW_BYTES_MAX: u64 = 64 << 10;
 
-/// Served calls so far. The slot's own count in the trace also holds its
-/// unserved calls, which would use up the callers logged for the first
-/// served ones.
+/// The served device slots, in the order [`SERVED`] counts them.
+const SERVED_SLOTS: [usize; 3] = [
+    CREATE_BUFFER_VIEW,
+    CREATE_RENDER_TARGET_VIEW,
+    CREATE_DEPTH_STENCIL_VIEW,
+];
+
+/// Served calls so far, by slot in [`SERVED_SLOTS`]. A slot's own count in
+/// the trace also holds its unserved calls, which would use up the callers
+/// logged for the first served ones.
 // shortcut: one count for the process, like the trace's; it goes with the
 // caller line once the third call site is read.
-static SERVED: AtomicU32 = AtomicU32::new(0);
+static SERVED: [AtomicU32; SERVED_SLOTS.len()] = [const { AtomicU32::new(0) }; SERVED_SLOTS.len()];
 
 /// The words a device method is passed after `this`, as `method` logs
 /// them.
@@ -54,20 +81,93 @@ pub(super) extern "win64" fn create_buffer_view(
 ) -> u32 {
     let words = [a, b, c, s0, s1, s2, s3, s4];
     let made = with_run(|run| made_in(run, this, words)).flatten();
-    serve(made, this, words)
+    serve(
+        CREATE_BUFFER_VIEW,
+        made.map(|_| "buffer view".into()),
+        this,
+        words,
+    )
 }
 
-/// Answers the call: served when its view was `made`, else unserved with
-/// all its `words`.
-fn serve(made: Option<BufferView>, this: *const Object, words: Words) -> u32 {
-    if made.is_none() {
-        return unserved(DEVICE_KIND, CREATE_BUFFER_VIEW, this as usize, words);
+/// Slot 20, `CreateRenderTargetView(resource, *const description, CPU
+/// handle)`: three registers, no stack argument (run 86).
+#[allow(clippy::too_many_arguments)]
+pub(super) extern "win64" fn create_render_target_view(
+    this: *const Object,
+    a: usize,
+    b: usize,
+    c: usize,
+    s0: usize,
+    s1: usize,
+    s2: usize,
+    s3: usize,
+    s4: usize,
+) -> u32 {
+    let words = [a, b, c, s0, s1, s2, s3, s4];
+    serve_target(TargetKind::RenderTarget, this, words)
+}
+
+/// Slot 21, `CreateDepthStencilView(resource, *const description, CPU
+/// handle)`: three registers, no stack argument (run 86).
+#[allow(clippy::too_many_arguments)]
+pub(super) extern "win64" fn create_depth_stencil_view(
+    this: *const Object,
+    a: usize,
+    b: usize,
+    c: usize,
+    s0: usize,
+    s1: usize,
+    s2: usize,
+    s3: usize,
+    s4: usize,
+) -> u32 {
+    let words = [a, b, c, s0, s1, s2, s3, s4];
+    serve_target(TargetKind::Depth, this, words)
+}
+
+/// Answers a slot 20 or 21 call of `kind`.
+fn serve_target(kind: TargetKind, this: *const Object, words: Words) -> u32 {
+    let made = with_run(|run| target_made_in(run, kind, this, words)).flatten();
+    serve(
+        target_slot(kind),
+        made.map(|v| target_line(&v, words[2])),
+        this,
+        words,
+    )
+}
+
+/// The device slot that makes a view of `kind`.
+fn target_slot(kind: TargetKind) -> usize {
+    match kind {
+        TargetKind::RenderTarget => CREATE_RENDER_TARGET_VIEW,
+        TargetKind::Depth => CREATE_DEPTH_STENCIL_VIEW,
     }
-    let seen = trace::mark(DEVICE_KIND, CREATE_BUFFER_VIEW, this as usize, &words[..3]);
-    let served_before = SERVED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A made target view as logged: `handle -> resource, format, dimension`.
+fn target_line(view: &TargetView, handle: usize) -> String {
+    let kind = match view.kind {
+        TargetKind::RenderTarget => "render target view",
+        TargetKind::Depth => "depth view",
+    };
+    format!(
+        "{kind} {handle:#x} -> {:#x}, format {:#x}, dimension {}",
+        view.resource, view.format, view.dimension
+    )
+}
+
+/// Answers a call of device `slot`: served when it made what `made`
+/// names, else unserved with all its `words`.
+fn serve(slot: usize, made: Option<String>, this: *const Object, words: Words) -> u32 {
+    let Some(made) = made else {
+        return unserved(DEVICE_KIND, slot, this as usize, words);
+    };
+    let seen = trace::mark(DEVICE_KIND, slot, this as usize, &words[..3]);
+    let index = SERVED_SLOTS.iter().position(|&s| s == slot);
+    let served_before = index.map_or(0, |i| SERVED[i].fetch_add(1, Ordering::Relaxed));
     if names_callers(served_before, seen.ordered) {
         eprintln!(
-            "[graphics] frame {}: buffer view made, callers {}",
+            "[graphics] frame {}: {made} made, callers {}",
             seen.frame,
             callers()
         );
@@ -112,17 +212,65 @@ fn made(this: *const Object, words: Words) -> Option<BufferView> {
     title_write(descriptor, &made.descriptor()).then_some(made)
 }
 
+/// The view of `kind` the call makes in `run`, when its GPU has the lists
+/// recorded and every argument passes. Nothing makes a host view from it
+/// yet, so it is counted.
+fn target_made_in(
+    run: &RunContext,
+    kind: TargetKind,
+    this: *const Object,
+    words: Words,
+) -> Option<TargetView> {
+    run.gpu().filter(|gpu| gpu.replays_lists())?;
+    let made = target_made(kind, this, words)?;
+    run.hatches.add(Hatch::GraphicsNotServed);
+    Some(made)
+}
+
+/// The view of `kind` the call makes, its record written into the title's
+/// descriptor, or `None` when an argument fails a check. Nothing is
+/// written unless every check passed.
+fn target_made(kind: TargetKind, this: *const Object, words: Words) -> Option<TargetView> {
+    let [resource, view, descriptor] = [0, 1, 2].map(|i| words[i] as u64);
+    if !is_kind(this.cast(), DEVICE_KIND) {
+        return None;
+    }
+    let made_over = host_resource(resource)?;
+    let view = title_bytes(view, target::VIEW_DESC_BYTES as u64)?;
+    let made = TargetView::checked(kind, resource, &view, &made_over.desc)?;
+    // The handle names a descriptor the title will copy or bind: its bytes
+    // must be there to read back, not only to write.
+    title_bytes(descriptor, DESCRIPTOR_BYTES as u64)?;
+    title_write(descriptor, &made.descriptor()).then_some(made)
+}
+
+/// The resource the host made at `address`, or `None` when the address is
+/// not readable or names no such resource.
+pub(super) fn host_resource(address: u64) -> Option<&'static Resource> {
+    // The word came from the title: refuse it unless readable.
+    title_bytes(address, POINTER_BYTES as u64)?;
+    let p = address as *const std::ffi::c_void;
+    // SAFETY: its vtable is the resource's, so it is a resource made here,
+    // alive for the process.
+    is_kind(p, RESOURCE_KIND).then(|| unsafe { &*p.cast::<Resource>() })
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::tests::Method;
     use super::super::tests::{run, Replays};
     use super::super::{DEVICE, E_NOTIMPL, QUEUE_KIND, VTABLES};
     use super::*;
+    use anaconda_memory::list::target::fixture::{
+        depth_desc, render_target_desc, texture_desc, COLOR_FORMAT, DEPTH_FORMAT,
+    };
+    use anaconda_memory::list::target::{DSV_TEXTURE2D, DSV_TEXTURE2DARRAY, RTV_TEXTURE2D};
     use anaconda_memory::list::view::fixture::{resource_desc, view_desc, FORMAT_CODE};
-    use anaconda_memory::list::view::DESCRIPTOR_BYTES;
 
     /// The call as the vtable entry makes it, in `run`.
     fn call(run: &RunContext, this: *const Object, words: Words) -> u32 {
-        serve(made_in(run, this, words), this, words)
+        let made = made_in(run, this, words).map(|_| "buffer view".into());
+        serve(CREATE_BUFFER_VIEW, made, this, words)
     }
 
     fn address<T>(value: &T) -> usize {
@@ -255,6 +403,156 @@ mod tests {
         );
         let words = w([at(&resource), at(&view), d]);
         assert_eq!(call(&run, device(), words), E_NOTIMPL);
+        assert_eq!(descriptor, [0; DESCRIPTOR_BYTES]);
+    }
+
+    /// A slot 20 or 21 call as the vtable entry makes it, in `run`.
+    fn call_target(run: &RunContext, kind: TargetKind, this: *const Object, words: Words) -> u32 {
+        let made = target_made_in(run, kind, this, words).map(|v| target_line(&v, words[2]));
+        serve(target_slot(kind), made, this, words)
+    }
+
+    /// A resource as the creator makes it, described by `desc`.
+    fn resource(desc: Vec<u8>) -> usize {
+        let made: &'static Resource = Box::leak(Box::new(Resource {
+            object: Object::new(&super::super::VTABLES[RESOURCE_KIND]),
+            address: 0,
+            desc: desc.try_into().unwrap(),
+        }));
+        address(made)
+    }
+
+    #[test]
+    fn a_taken_target_view_writes_its_record_and_is_counted() {
+        let (run, hatches) = run(Some(Replays(true)));
+        let color = resource(texture_desc(COLOR_FORMAT, 1, 1));
+        let view = render_target_desc(COLOR_FORMAT, 0);
+        let mut descriptor = [0u8; DESCRIPTOR_BYTES];
+        let d = descriptor.as_mut_ptr() as usize;
+        let kind = TargetKind::RenderTarget;
+        assert_eq!(
+            call_target(&run, kind, device(), w([color, at(&view), d])),
+            S_OK
+        );
+        let made = TargetView::from_descriptor(&descriptor).unwrap();
+        assert_eq!(
+            (made.kind, made.resource, made.format, made.dimension),
+            (kind, color as u64, COLOR_FORMAT, RTV_TEXTURE2D)
+        );
+        assert_eq!(hatches.get(Hatch::GraphicsNotServed), 1);
+        // A depth view of a texture array, and of a 2D texture.
+        let depth = resource(texture_desc(DEPTH_FORMAT, 2, 1));
+        let view = depth_desc(DEPTH_FORMAT, DSV_TEXTURE2DARRAY, 0, 0, 2);
+        let kind = TargetKind::Depth;
+        assert_eq!(
+            call_target(&run, kind, device(), w([depth, at(&view), d])),
+            S_OK
+        );
+        let made = TargetView::from_descriptor(&descriptor).unwrap();
+        assert_eq!((made.kind, made.slices), (kind, 2));
+        let plain = resource(texture_desc(DEPTH_FORMAT, 1, 1));
+        let view = depth_desc(DEPTH_FORMAT, DSV_TEXTURE2D, 0, 0, 0);
+        assert_eq!(
+            call_target(&run, kind, device(), w([plain, at(&view), d])),
+            S_OK
+        );
+        assert_eq!(hatches.get(Hatch::GraphicsNotServed), 3);
+    }
+
+    #[test]
+    fn a_target_view_that_fails_a_check_leaves_the_descriptor_alone() {
+        let (on, hatches) = run(Some(Replays(true)));
+        let (off, off_hatches) = run(Some(Replays(false)));
+        let (no_gpu, no_gpu_hatches) = run(None);
+        let color = resource(texture_desc(COLOR_FORMAT, 1, 1));
+        let view = render_target_desc(COLOR_FORMAT, 0);
+        let mut descriptor = [0u8; DESCRIPTOR_BYTES];
+        let (r, v, d) = (color, at(&view), descriptor.as_mut_ptr() as usize);
+        // Not a resource object: a plain word, and the device.
+        let word = [0u64; 8];
+        let other_format = render_target_desc(COLOR_FORMAT + 1, 0);
+        let multisampled = with_dimension(&view, 6);
+        let depth_form = depth_desc(COLOR_FORMAT, DSV_TEXTURE2D, 0, 0, 0);
+        let queue = Object::new(&VTABLES[QUEUE_KIND]);
+        let kind = TargetKind::RenderTarget;
+        let before = target_calls(kind);
+        let refused: [(&RunContext, *const Object, [usize; 3]); 11] = [
+            (&off, device(), [r, v, d]),
+            (&no_gpu, device(), [r, v, d]),
+            (&on, &queue, [r, v, d]),
+            (&on, device(), [0, v, d]),
+            (&on, device(), [address(&word), v, d]),
+            (&on, device(), [device() as usize, v, d]),
+            (&on, device(), [r, 0, d]),
+            (&on, device(), [r, v, 0]),
+            (&on, device(), [r, at(&other_format), d]),
+            (&on, device(), [r, at(&multisampled), d]),
+            (&on, device(), [r, at(&depth_form), d]),
+        ];
+        for (n, (run, this, words)) in refused.into_iter().enumerate() {
+            assert_eq!(
+                call_target(run, kind, this, w(words)),
+                E_NOTIMPL,
+                "case {n}"
+            );
+        }
+        assert!(target_calls(kind) >= before + 11, "each is counted");
+        // A render target description is no depth view's.
+        let depth = TargetKind::Depth;
+        assert_eq!(call_target(&on, depth, device(), w([r, v, d])), E_NOTIMPL);
+        assert_eq!(descriptor, [0; DESCRIPTOR_BYTES]);
+        for tally in [&hatches, &off_hatches, &no_gpu_hatches] {
+            assert_eq!(tally.get(Hatch::GraphicsNotServed), 0, "no view made");
+        }
+        // The same call with nothing wrong is served.
+        assert_eq!(call_target(&on, kind, device(), w([r, v, d])), S_OK);
+        assert_ne!(descriptor, [0; DESCRIPTOR_BYTES]);
+        assert_eq!(hatches.get(Hatch::GraphicsNotServed), 1);
+    }
+
+    /// `view` with its dimension dword set to `dimension`.
+    fn with_dimension(view: &[u8], dimension: u32) -> Vec<u8> {
+        let mut bytes = view.to_vec();
+        bytes[4..8].copy_from_slice(&dimension.to_le_bytes());
+        bytes
+    }
+
+    fn target_calls(kind: TargetKind) -> u32 {
+        super::super::tests::calls(DEVICE_KIND, target_slot(kind))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_target_view_into_an_unmapped_descriptor_is_not_served() {
+        let (run, hatches) = run(Some(Replays(true)));
+        let unmapped = super::super::tests::reserved_page();
+        let color = resource(texture_desc(COLOR_FORMAT, 1, 1));
+        let view = render_target_desc(COLOR_FORMAT, 0);
+        let words = w([color, at(&view), unmapped]);
+        let kind = TargetKind::RenderTarget;
+        assert_eq!(call_target(&run, kind, device(), words), E_NOTIMPL);
+        assert_eq!(hatches.get(Hatch::GraphicsNotServed), 0);
+    }
+
+    #[test]
+    fn the_target_view_slots_serve_nothing_while_no_run_is_current() {
+        let color = resource(texture_desc(COLOR_FORMAT, 1, 1));
+        let view = render_target_desc(COLOR_FORMAT, 0);
+        let descriptor = [0u8; DESCRIPTOR_BYTES];
+        let [a, b, c, ..] = w([color, at(&view), address(&descriptor)]);
+        for (slot, f) in [
+            (
+                CREATE_RENDER_TARGET_VIEW,
+                create_render_target_view as Method,
+            ),
+            (
+                CREATE_DEPTH_STENCIL_VIEW,
+                create_depth_stencil_view as Method,
+            ),
+        ] {
+            assert_eq!(f(device(), a, b, c, 0, 0, 0, 0, 0), E_NOTIMPL);
+            assert_eq!(VTABLES[DEVICE_KIND].0[slot], f as *const ());
+        }
         assert_eq!(descriptor, [0; DESCRIPTOR_BYTES]);
     }
 
