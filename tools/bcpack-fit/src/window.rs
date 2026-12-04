@@ -395,11 +395,11 @@ pub fn fit(p2: &Pass2, s: usize) -> Fit {
         let tied = (0..ll.len()).filter(|&a| ll[a] >= ll[at] - TIE);
         let level = most(&p2.zero_votes(s, c), tied);
         (f.level[c], f.margin[c], f.ties[c]) = (level, margin, ties);
-        for h in 0..2 {
+        for (h, half) in f.halves.iter_mut().enumerate() {
             if p2.decided(s, c, &[h]) != 0 {
                 let ll = p2.profile(s, c, &[h]);
                 let at = best(&ll).0;
-                f.halves[h][c] = Some(if ll[level] >= ll[at] - TIE { level } else { at });
+                half[c] = Some(if ll[level] >= ll[at] - TIE { level } else { at });
             }
         }
     }
