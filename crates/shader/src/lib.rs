@@ -43,15 +43,17 @@ pub mod container;
 mod draw;
 mod emit;
 mod provenance;
+mod rect;
 mod state;
 mod survey;
 
 pub use anaconda_wave::export::ColourFormat;
 pub use draw::{
-    ColourTarget, DrawError, DrawStop, Launch, Linkage, PARAMETERS_OUT, PIXEL_PROFILE, PIXEL_STOPS,
-    VERTEX_PROFILE, VERTEX_STOPS,
+    rectangle, ColourTarget, DrawError, DrawStop, Launch, Linkage, GEOMETRY_PROFILE,
+    GEOMETRY_STOPS, PARAMETERS_OUT, PIXEL_PROFILE, PIXEL_STOPS, VERTEX_PROFILE, VERTEX_STOPS,
 };
 pub use provenance::{Most, Provenance};
+pub use rect::{fourth, Corner, Rect, RectStop};
 pub use state::{memory_image, Layout, Region, Slot, Stop};
 pub use survey::{survey, Count, Survey, Tally};
 

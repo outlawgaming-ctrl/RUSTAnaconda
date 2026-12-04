@@ -165,6 +165,50 @@ token read as a number is not refused there: that is the lowering's static
 links no callee: every call stops with `NO_CALLEE` and every
 `s_setpc_b64` with `CODE_NOT_GIVEN`.
 
+### Rectangle lists (headless part built)
+
+The design is design/rect-list.md in the project files: the console draws
+a rectangle-list primitive (topology 0x11) from three corners and makes the
+fourth itself, the corner opposite the right angle. The host keeps the
+vertex entry as it is, three runs per rectangle, and puts a geometry entry
+after it that draws each rectangle as two triangles.
+
+Built, in `anaconda-shader`, with no host path using it yet:
+
+- `rect::fourth(corners)` is the reference. Corners are the vertex entry's
+  positions as raw dwords. A corner with a NaN component (the vertex
+  entry's stop marker) or three corners that cover no area (two equal, or
+  all on one x or one y) give `Ok(None)`: dropped and counted nowhere.
+  Unequal z or w, or a w not above zero, is `RectStop::NotFlat`. Three
+  corners where none is an axis-aligned right angle are
+  `RectStop::NotAligned`. Otherwise it returns the pivot and the fourth
+  corner, chosen by selection, each component a bit copy: x of the
+  neighbour whose x differs from the pivot's, y of the one whose y
+  differs, z and w the pivot's. Equality is float equality done on the
+  bits, so +0 equals -0. `Rect::second` gives the second triangle, the
+  fourth corner then the pivot's previous and next corners in console
+  order, which shares the diagonal with the first and winds the same way.
+- `rectangle(handed_on)` is the geometry entry, for `GEOMETRY_PROFILE`
+  (`gs_5_0`), entry `main`. It takes `Vertex` as the vertex entry hands it
+  on (the same field text) and gives `Corner`, those fields then
+  `SV_PrimitiveID`. It makes `rect::fourth`'s choices with the same
+  integer comparisons, emits the three corners as given and then
+  `Rect::second`, each its own strip (`maxvertexcount(6)`), every vertex
+  with vertex 0's parameters (the console's flat read is P0). It counts
+  each `RectStop` in its own `stops` buffer at UAV register
+  `GEOMETRY_STOPS` (u1), one dword per reason in `RectStop::slot` order;
+  the vertex entry's buffer is not shared, because its length is the
+  program's `draw_stop_slots`.
+
+Checked: compiled and unit tested, each guard of `fourth` removed in turn
+to see a test fail. The generated text was compiled locally with
+glslang as a geometry shader, and its body run on lavapipe (as compute,
+with only the entry line and `Append` replaced) on about 120,000 corner
+sets against `fourth`, bit for bit, with each guard of the shader removed
+in turn to see the comparison fail. Not compiled with FXC, not run as a
+geometry stage, not run in the game. The pipeline, replay and Direct3D 12
+plumbing and the WARP tests are the design's second step.
+
 ## 4. Linking stages, and what is not established
 
 - **Launch map.** In the title's first shaders the vertex index arrives in
