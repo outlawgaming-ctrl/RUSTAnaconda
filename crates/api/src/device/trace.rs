@@ -3,7 +3,7 @@
 //! worded, which calls are worded at all, and the counts behind both.
 //! Nothing here serves a method.
 
-use super::{CLOSES_WITH_FIELDS, KINDS, QUEUE_KIND, SLOTS, UNMET_WAITS, VTABLES};
+use super::{CLOSES_WITH_FIELDS, DEVICE_KIND, KINDS, QUEUE_KIND, SLOTS, UNMET_WAITS, VTABLES};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Argument words logged after `this`: three registers and five stack
@@ -33,6 +33,35 @@ pub(super) const PRESENT_LIKE: usize = 32;
 
 /// The list method whose first call had a draw's shape (run 59).
 pub(super) const DRAW_LIKE: usize = 12;
+
+/// The device methods read as view creations and a descriptor copy
+/// (shader-resources PR 3): the PC's shader resource, unordered access,
+/// render target and depth views, and the simple copy.
+const VIEW_CREATIONS: [usize; 5] = [18, 19, 20, 21, 24];
+
+/// Calls of each view creation logged from the start of a run: the title
+/// makes its targets' views at start-up, before any frame logged in order,
+/// and the first [`LOGGED`] calls cannot say which handles they fill.
+const VIEW_CREATIONS_LOGGED: u32 = 256;
+
+/// The list method read as the enhanced barrier, `(u32 group count,
+/// *const group)` (first-draw plan, list 146).
+pub(super) const BARRIER_LIKE: usize = 146;
+
+/// Bytes of one barrier group: type, barrier count, then the pointer to
+/// its records.
+const BARRIER_GROUP_BYTES: usize = 16;
+
+/// Where a barrier group holds the pointer to its records.
+const BARRIER_RECORDS_AT: usize = 8;
+
+/// Bytes printed from behind a group's records pointer: two texture
+/// barriers, as the logged groups count one or two.
+const BARRIER_RECORD_BYTES: usize = 128;
+
+/// Groups of one barrier call whose records are printed; the rest are
+/// counted.
+const BARRIER_GROUPS_LOGGED: u32 = 4;
 
 /// Calls so far of each method of each kind: the unserved ones, and the
 /// served ones that mark the trace.
@@ -73,6 +102,12 @@ impl Seen {
     pub(super) fn with_fields(&self, slot: usize) -> bool {
         self.first() || slot == DRAW_LIKE
     }
+}
+
+/// Whether a call of `kind` method `n`, after `before` others, is one of
+/// the view creations logged past the first calls.
+pub(super) fn view_creation_logged(kind: usize, n: usize, before: u32) -> bool {
+    kind == DEVICE_KIND && VIEW_CREATIONS.contains(&n) && before < VIEW_CREATIONS_LOGGED
 }
 
 /// Whether a call of `frame` is logged in call order, after `logged`
@@ -165,11 +200,63 @@ fn described(word: usize, pointed: Option<&[u8]>, tables: &[u64]) -> String {
     if let Some(kind) = first.and_then(|first| kind_of(first, tables)) {
         return format!("{word:#x}({})", KINDS[kind]);
     }
-    let hex: String = bytes[..bytes.len().min(POINTED_BYTES)]
-        .iter()
-        .map(|b| format!("{b:02x}"))
+    format!(
+        "{word:#x}[{}]",
+        hex(&bytes[..bytes.len().min(POINTED_BYTES)])
+    )
+}
+
+/// `bytes` as lowercase hex, two digits a byte.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `address` and the `bytes` read behind it, or `unreadable`.
+pub(super) fn pointee(address: u64, bytes: Option<&[u8]>) -> String {
+    match bytes {
+        Some(bytes) => format!("{address:#x}: {}", hex(bytes)),
+        None => format!("{address:#x}: unreadable"),
+    }
+}
+
+/// The lines of a barrier-like call of `count` groups at `groups`: each
+/// group's type, barrier count and the bytes behind its records pointer,
+/// read by `read`, up to [`BARRIER_GROUPS_LOGGED`] groups.
+pub(super) fn barrier_lines(
+    count: u32,
+    groups: u64,
+    read: impl Fn(u64, usize) -> Option<Vec<u8>>,
+) -> Vec<String> {
+    let shown = count.min(BARRIER_GROUPS_LOGGED);
+    if shown == 0 {
+        return vec!["no barrier groups".to_string()];
+    }
+    let Some(bytes) = read(groups, shown as usize * BARRIER_GROUP_BYTES) else {
+        return vec![format!("barrier groups {}", pointee(groups, None))];
+    };
+    let mut lines: Vec<String> = bytes
+        .chunks_exact(BARRIER_GROUP_BYTES)
+        .enumerate()
+        .map(|(i, group)| {
+            let word = |at: usize| u32::from_le_bytes(group[at..at + 4].try_into().unwrap());
+            let records = u64::from_le_bytes(
+                group[BARRIER_RECORDS_AT..BARRIER_GROUP_BYTES]
+                    .try_into()
+                    .unwrap(),
+            );
+            let behind = read(records, BARRIER_RECORD_BYTES);
+            format!(
+                "barrier group {i}: type {}, {} barriers, records {}",
+                word(0),
+                word(4),
+                pointee(records, behind.as_deref())
+            )
+        })
         .collect();
-    format!("{word:#x}[{hex}]")
+    if count > shown {
+        lines.push(format!("and {} more barrier groups", count - shown));
+    }
+    lines
 }
 
 /// The bytes behind `word`, copied through the system, so a word that is
@@ -177,15 +264,22 @@ fn described(word: usize, pointed: Option<&[u8]>, tables: &[u64]) -> String {
 // shortcut: a pointee with fewer than `POINTED_BYTES` readable bytes is
 // logged as a plain number; read up to the page end if a run shows a
 // payload that close to one.
-#[cfg(windows)]
 fn pointed(word: usize) -> Option<Vec<u8>> {
-    crate::shaders::title_bytes(word as u64, POINTED_BYTES as u64)
+    read(word as u64, POINTED_BYTES)
+}
+
+/// `len` bytes of title memory at `address` for the log, copied through
+/// the system, so an address that is not readable costs nothing but the
+/// line.
+#[cfg(windows)]
+pub(super) fn read(address: u64, len: usize) -> Option<Vec<u8>> {
+    crate::shaders::title_bytes(address, len as u64)
 }
 
 /// Off Windows `title_bytes` reads in place, and the tests pass plain
-/// numbers as arguments, so no word is read through.
+/// numbers as addresses, so nothing is read through.
 #[cfg(not(windows))]
-fn pointed(_word: usize) -> Option<Vec<u8>> {
+pub(super) fn read(_address: u64, _len: usize) -> Option<Vec<u8>> {
     None
 }
 
@@ -323,6 +417,87 @@ mod tests {
             assert!(!orders(frame - 1, 0));
             assert!(!orders(frame + 1, 0));
         }
+    }
+
+    #[test]
+    fn a_pointee_prints_its_bytes_or_unreadable() {
+        assert_eq!(pointee(0x40, Some(&[0xab, 0x01])), "0x40: ab01");
+        assert_eq!(pointee(0x40, None), "0x40: unreadable");
+    }
+
+    /// Two groups at 0x100, records at 0x200 (readable, 3 bytes) and
+    /// 0x300 (not readable).
+    fn barrier_memory(address: u64, len: usize) -> Option<Vec<u8>> {
+        let group = |kind: u32, barriers: u32, records: u64| {
+            let mut g = kind.to_le_bytes().to_vec();
+            g.extend(barriers.to_le_bytes());
+            g.extend(records.to_le_bytes());
+            g
+        };
+        let mut groups = group(2, 1, 0x200);
+        groups.extend(group(0, 2, 0x300));
+        match address {
+            0x100 if len <= groups.len() => Some(groups[..len].to_vec()),
+            0x200 => Some(vec![0xaa, 0xbb, 0xcc]),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn barrier_groups_print_their_records_or_unreadable() {
+        assert_eq!(
+            barrier_lines(2, 0x100, barrier_memory),
+            [
+                "barrier group 0: type 2, 1 barriers, records 0x200: aabbcc",
+                "barrier group 1: type 0, 2 barriers, records 0x300: unreadable",
+            ]
+        );
+        assert_eq!(
+            barrier_lines(1, 0x500, barrier_memory),
+            ["barrier groups 0x500: unreadable"]
+        );
+        assert_eq!(
+            barrier_lines(0, 0x100, barrier_memory),
+            ["no barrier groups"]
+        );
+    }
+
+    #[test]
+    fn barrier_groups_past_the_cap_are_counted_not_read() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let read = |address, len| {
+            asked.borrow_mut().push((address, len));
+            None
+        };
+        let lines = barrier_lines(u32::MAX, 0x100, read);
+        assert_eq!(lines, ["barrier groups 0x100: unreadable"]);
+        assert_eq!(
+            asked.into_inner(),
+            [(0x100, BARRIER_GROUPS_LOGGED as usize * BARRIER_GROUP_BYTES)]
+        );
+        // Readable groups: the shown ones, then the rest counted.
+        let groups = |address, len: usize| (address == 0x100).then(|| vec![0; len]);
+        let lines = barrier_lines(BARRIER_GROUPS_LOGGED + 3, 0x100, groups);
+        assert_eq!(lines.len(), BARRIER_GROUPS_LOGGED as usize + 1);
+        assert_eq!(lines.last().unwrap(), "and 3 more barrier groups");
+    }
+
+    #[test]
+    fn view_creations_are_logged_past_the_first_calls_up_to_their_cap() {
+        for n in VIEW_CREATIONS {
+            assert!(view_creation_logged(DEVICE_KIND, n, LOGGED));
+            assert!(view_creation_logged(
+                DEVICE_KIND,
+                n,
+                VIEW_CREATIONS_LOGGED - 1
+            ));
+            assert!(!view_creation_logged(DEVICE_KIND, n, VIEW_CREATIONS_LOGGED));
+            assert!(
+                !view_creation_logged(QUEUE_KIND, n, 0),
+                "a device method only"
+            );
+        }
+        assert!(!view_creation_logged(DEVICE_KIND, 22, 0));
     }
 
     #[test]

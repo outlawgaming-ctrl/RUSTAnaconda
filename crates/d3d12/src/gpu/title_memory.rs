@@ -258,6 +258,13 @@ impl GpuMemory for TitleHeaps {
         Ok(())
     }
 
+    fn region(&self, address: u64) -> Option<(u64, u64)> {
+        let held = self.held.lock().unwrap();
+        let at = held.map.find(address)?;
+        let region = &held.regions[at.resource.0 as usize];
+        Some((region.base, region.len))
+    }
+
     fn draw_pipeline(&self, pipeline: &DrawPipeline<'_>) -> Option<Result<usize, String>> {
         let draws = self.draws.as_ref()?;
         Some(draws.lock().unwrap().make(pipeline))

@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::lower;
+use anaconda_pipeline::dxbc::{CONTAINER_SIZE_AT, PART_COUNT_AT, PART_HEADER};
 use anaconda_rdna::decode;
 
 /// `s_nop 0`.
@@ -95,18 +96,15 @@ fn dxil(blocks: &[(u32, &[u8])]) -> Vec<u8> {
 
 /// A DXBC container of `parts` (tag, data).
 fn dxbc(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
-    let header = DXBC_PARTS_AT as usize + 4 + parts.len() * 4;
-    let size: usize = parts
-        .iter()
-        .map(|(_, data)| PART_HEADER as usize + data.len())
-        .sum();
+    let header = PART_COUNT_AT + 4 + parts.len() * 4;
+    let size: usize = parts.iter().map(|(_, data)| PART_HEADER + data.len()).sum();
     let mut container = b"DXBC".to_vec();
     container.extend([0; 16]);
     container.extend(bytes(&[1, (header + size) as u32, parts.len() as u32]));
     let mut at = header;
     for (_, data) in parts {
         container.extend((at as u32).to_le_bytes());
-        at += PART_HEADER as usize + data.len();
+        at += PART_HEADER + data.len();
     }
     for (tag, data) in parts {
         container.extend_from_slice(*tag);
@@ -218,7 +216,7 @@ fn each_layers_tag_and_version_is_checked() {
         unexpected("container tag", 0x1234)
     );
     // The part header's tag and size come before the program header.
-    let program_tag = PART_HEADER as usize + PROGRAM_TAG_AT as usize;
+    let program_tag = PART_HEADER + PROGRAM_TAG_AT as usize;
     assert_eq!(
         read(&with_dword(good(), b"DXIL", program_tag, 5)),
         unexpected("program tag", 5)
@@ -425,7 +423,6 @@ fn the_layout_is_the_one_the_titles_shaders_have() {
     assert_eq!(NO_STAGE, 0xdead_beef_dead_beef);
     assert_eq!((XBCH_PACKED_AT, XBCH_UNPACKED_AT, XBCH_HEADER), (8, 16, 24));
     assert_eq!((FSSM_SIZE_AT, FSSM_HEADER, PROGRAM_HEADER), (8, 16, 24));
-    assert_eq!((DXBC_SIZE_AT, DXBC_PARTS_AT, PART_HEADER), (24, 28, 8));
     assert_eq!((XDAT_HEADER, XDAT_ROW, PROGRAM_TAG_AT), (12, 12, 8));
     assert_eq!((SECOND_DWORD, THIRD_DWORD, LITERAL), (4, 8, 255));
 }
@@ -442,17 +439,17 @@ fn each_tables_sizes_bound_what_is_read() {
     // The part after the DXIL part is 12 bytes and its header: one byte
     // more off the size cuts the DXIL part.
     let cut = PART_HEADER as u32 + 12 + 1;
-    let mut longer = with_dword(good(), b"DXBC", DXBC_SIZE_AT as usize, len - cut);
+    let mut longer = with_dword(good(), b"DXBC", CONTAINER_SIZE_AT, len - cut);
     longer.extend([0; 64]);
     truncated("DXIL part", read(&longer));
     truncated(
         "container",
-        read(&with_dword(good(), b"DXBC", DXBC_SIZE_AT as usize, len + 1)),
+        read(&with_dword(good(), b"DXBC", CONTAINER_SIZE_AT, len + 1)),
     );
     // A part's offset and size, a row's offset and size, the packed size.
-    let first_part = DXBC_PARTS_AT as usize + 4;
+    let first_part = PART_COUNT_AT + 4;
     truncated(
-        "part tag",
+        "part header",
         read(&with_dword(good(), b"DXBC", first_part, len)),
     );
     truncated("DXIL part", read(&with_dword(good(), b"DXIL", 4, len)));

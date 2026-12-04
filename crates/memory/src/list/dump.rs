@@ -4,14 +4,17 @@
 //! log lines. The topology, the root views and the compute root tables
 //! come last, so the earlier lines keep their places.
 //!
-//! Addresses are logged as numbers: nothing on the recording side names
-//! the memory region an address lies in (the title-image offset helper
-//! does not cover GPU or descriptor memory).
+//! Root view and vertex buffer addresses are logged with the committed
+//! region that holds them, as the run's GPU memory names it
+//! (`GpuMemory::region`), or as not tracked. The dumped root view
+//! addresses are kept, so the caller can log the bytes behind them in
+//! later frames.
 
 use super::{
     draw_refusal, u32_at, u64_at, Bound, Command, Recording, Span, Topology, BLEND_FACTOR_BYTES,
     CPU_HANDLE_BYTES, RECT_BYTES, VERTEX_BUFFER_VIEW_BYTES, VIEWPORT_BYTES, WORD_BYTES,
 };
+use anaconda_pipeline::TOPOLOGY_TRIANGLE;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
@@ -26,14 +29,45 @@ pub const ELEMENTS_MAX: usize = 16;
 #[derive(Debug, Default)]
 pub struct Dumps {
     described: Vec<usize>,
+    /// The distinct root view addresses dumped, at most [`VIEWS_MAX`].
+    views: Vec<u64>,
+    /// The frame [`Dumps::unshown_views`] last answered, and how many of
+    /// `views` it has given in that frame.
+    shown: (u64, usize),
 }
+
+/// The most root view addresses kept: every element of every dump.
+pub const VIEWS_MAX: usize = DUMPS_MAX * ELEMENTS_MAX;
 
 impl Dumps {
     /// None dumped yet.
     pub const fn new() -> Dumps {
         Dumps {
             described: Vec::new(),
+            views: Vec::new(),
+            shown: (0, 0),
         }
+    }
+
+    /// Keeps the root view `addresses` of a dump not kept already, up to
+    /// [`VIEWS_MAX`].
+    fn keep_views(&mut self, addresses: impl Iterator<Item = u64>) {
+        for address in addresses {
+            if self.views.len() < VIEWS_MAX && !self.views.contains(&address) {
+                self.views.push(address);
+            }
+        }
+    }
+
+    /// The dumped root view addresses not yet given in `frame`: all of
+    /// them at a frame's first ask, then only those dumped since.
+    pub fn unshown_views(&mut self, frame: u64) -> Vec<u64> {
+        if self.shown.0 != frame {
+            self.shown = (frame, 0);
+        }
+        let unshown = self.views[self.shown.1..].to_vec();
+        self.shown.1 = self.views.len();
+        unshown
     }
 
     /// Whether every dump is spent, so no draw needs looking at.
@@ -55,9 +89,10 @@ impl Dumps {
 /// The dump of a draw of these numbers at the end of `recording`, when
 /// `dumps` admits the description of the pipeline bound there; `None` for
 /// a draw with no pipeline, an already dumped description, and every draw
-/// once the dumps are spent. One line for each group of state. `dumps` is
-/// locked only to check and admit, so draws on other lists do not wait on
-/// this one's scan, fold or formatting.
+/// once the dumps are spent. One line for each group of state; `region`
+/// names the committed region of an address (`GpuMemory::region`). `dumps`
+/// is locked only to check, admit and keep the root views, so draws on
+/// other lists do not wait on this one's scan, fold or formatting.
 pub fn draw_dump(
     dumps: &Mutex<Dumps>,
     recording: &Recording,
@@ -65,6 +100,7 @@ pub fn draw_dump(
     instances: u32,
     start_vertex: u32,
     start_instance: u32,
+    region: impl Fn(u64) -> Option<(u64, u64)>,
 ) -> Option<Vec<String>> {
     let lock = || dumps.lock().unwrap_or_else(PoisonError::into_inner);
     // Only spares the scan once the dumps are spent; `admit` is the guard.
@@ -85,9 +121,10 @@ pub fn draw_dump(
     };
     let number = lock().admit(pipeline.description)?;
     let bound = Bound::fold(recording.commands());
+    lock().keep_views(bound.graphics_views.values().copied());
     let refusal = match draw_refusal(&bound, instances, start_vertex, start_instance) {
         Some(why) => format!("refused: {why}"),
-        None => replay_refusal(&bound).to_string(),
+        None => replay_refusal(&bound, pipeline.topology_type),
     };
     let targets = &bound.render_targets;
     let handles = match targets.handles {
@@ -127,7 +164,7 @@ pub fn draw_dump(
             "blend factor: {}",
             payload(recording, bound.blend_factor, BLEND_FACTOR_BYTES, f32s)
         ),
-        vertex_buffers(recording, &bound),
+        vertex_buffers(recording, &bound, &region),
         format!(
             "render targets: {}, handles {handles}{}, depth {}",
             targets.count,
@@ -144,7 +181,7 @@ pub fn draw_dump(
                 .topology
                 .map_or_else(|| "not set".to_string(), |t| t.to_string())
         ),
-        format!("root views: {}", by_index(&bound.graphics_views)),
+        root_views(&bound.graphics_views, &region),
         format!("compute root tables: {}", by_index(&bound.compute_tables)),
     ];
     Some(
@@ -169,15 +206,19 @@ fn tables(bound: &Bound) -> String {
 }
 
 /// What replay makes of a draw `draw_refusal` passed, from the state the
-/// replay decode refuses whatever the payloads hold (`replay::Unresolved`).
-fn replay_refusal(bound: &Bound) -> &'static str {
+/// replay decode refuses whatever the payloads hold (`replay::Unresolved`),
+/// in the decode's order. `topology_type` is the bound pipeline's.
+fn replay_refusal(bound: &Bound, topology_type: u32) -> String {
     match bound.topology {
-        None => "refused: no topology set",
-        Some(Topology::RectangleList) => "refused: rectangle list",
-        Some(Topology::TriangleList) if !bound.graphics_views.is_empty() => {
-            "refused: root view bound"
+        None => "refused: no topology set".to_string(),
+        Some(Topology::RectangleList) => "refused: rectangle list".to_string(),
+        Some(Topology::TriangleList) if topology_type != TOPOLOGY_TRIANGLE => {
+            format!("refused: pipeline topology type {topology_type}")
         }
-        Some(Topology::TriangleList) => "not refused",
+        Some(Topology::TriangleList) if !bound.graphics_views.is_empty() => {
+            "refused: root view bound".to_string()
+        }
+        Some(Topology::TriangleList) => "not refused".to_string(),
     }
 }
 
@@ -193,16 +234,41 @@ fn by_index(bound: &BTreeMap<u32, u64>) -> String {
     capped(shown, bound.len())
 }
 
-/// The vertex buffers line: each bound slot's address, size and stride.
-fn vertex_buffers(recording: &Recording, bound: &Bound) -> String {
+/// `address` with the committed region that holds it, as `region` names
+/// it, or as not tracked.
+fn located(address: u64, region: &impl Fn(u64) -> Option<(u64, u64)>) -> String {
+    match region(address) {
+        Some((base, len)) => format!("{address:#x} (region {base:#x} length {len:#x})"),
+        None => format!("{address:#x} (not tracked)"),
+    }
+}
+
+/// The root views line: each view's index and address, located.
+fn root_views(views: &BTreeMap<u32, u64>, region: &impl Fn(u64) -> Option<(u64, u64)>) -> String {
+    if views.is_empty() {
+        return "root views: none".to_string();
+    }
+    let shown = views
+        .iter()
+        .map(|(index, &address)| format!("{index}={}", located(address, region)));
+    format!("root views: {}", capped(shown, views.len()))
+}
+
+/// The vertex buffers line: each bound slot's address, located, size and
+/// stride.
+fn vertex_buffers(
+    recording: &Recording,
+    bound: &Bound,
+    region: &impl Fn(u64) -> Option<(u64, u64)>,
+) -> String {
     if bound.vertex_buffers.is_empty() {
         return "vertex buffers: none".to_string();
     }
     let shown = bound.vertex_buffers.iter().map(|(slot, &view)| {
         let view = match recording.bytes(view) {
             Some(b) if b.len() == VERTEX_BUFFER_VIEW_BYTES => format!(
-                "{:#x} size {} stride {}",
-                u64_at(b, 0),
+                "{} size {} stride {}",
+                located(u64_at(b, 0), region),
                 u32_at(b, 8),
                 u32_at(b, 12)
             ),
@@ -283,11 +349,12 @@ mod tests {
         Command::Pipeline(Pipeline {
             description,
             state_carried: false,
+            topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
         })
     }
 
     fn dump(dumps: &Mutex<Dumps>, r: &Recording) -> Option<Vec<String>> {
-        draw_dump(dumps, r, 3, 1, 0, 0)
+        draw_dump(dumps, r, 3, 1, 0, 0, |_| None)
     }
 
     #[test]
@@ -365,15 +432,20 @@ mod tests {
             depth: Some(0x50),
         }));
         r.push(Command::Topology(Topology::RectangleList));
-        r.push(Command::GraphicsRootView {
-            index: 1,
-            address: 0x3000,
-        });
+        for (index, address) in [(1, 0x3000), (0, 0x1100)] {
+            r.push(Command::GraphicsRootView { index, address });
+        }
         r.push(Command::ComputeRootSignature(0x60));
         for (index, handle) in [(1, 0x90), (0, 0x70)] {
             r.push(Command::ComputeRootTable { index, handle });
         }
-        let lines = draw_dump(&Mutex::new(Dumps::new()), &r, 6, 2, 0, 0).unwrap();
+        // One region, 0x1000 to 0x1200, is tracked.
+        let region = |address| {
+            (0x1000..0x1200)
+                .contains(&address)
+                .then_some((0x1000, 0x200))
+        };
+        let lines = draw_dump(&Mutex::new(Dumps::new()), &r, 6, 2, 0, 0, region).unwrap();
         let prefix = format!("draw dump 1 of {DUMPS_MAX}: ");
         let lines: Vec<&str> = lines
             .iter()
@@ -391,10 +463,10 @@ mod tests {
                 "viewports: [0 0 64 32 0 1]",
                 "scissors: [0 -1 64 32]",
                 "blend factor: [0.5 0.5 0.5 0.5]",
-                "vertex buffers: slot 0: 0x1000 size 96 stride 12",
+                "vertex buffers: slot 0: 0x1000 (region 0x1000 length 0x200) size 96 stride 12",
                 "render targets: 2, handles 0x40 0x48, depth 0x50",
                 "topology: rectangle list",
-                "root views: 1=0x3000",
+                "root views: 0=0x1100 (region 0x1000 length 0x200) 1=0x3000 (not tracked)",
                 "compute root tables: 0=0x70 1=0x90",
             ]
         );
@@ -424,6 +496,43 @@ mod tests {
         assert_eq!(tail(10), "topology: not set");
         assert_eq!(tail(11), "root views: none");
         assert_eq!(tail(12), "compute root tables: none");
+    }
+
+    #[test]
+    fn dumped_root_views_are_kept_once_and_given_once_a_frame() {
+        let dumps = Mutex::new(Dumps::new());
+        let mut r = Recording::new();
+        r.push(pipeline(1));
+        for (index, address) in [(0, 0x100), (1, 0x200)] {
+            r.push(Command::GraphicsRootView { index, address });
+        }
+        dump(&dumps, &r).unwrap();
+        let mut d = dumps.lock().unwrap();
+        assert_eq!(d.unshown_views(1), [0x100, 0x200]);
+        assert_eq!(d.unshown_views(1), [], "given once in a frame");
+        drop(d);
+        // A second dump binding one known and one new address.
+        r.push(pipeline(2));
+        r.push(Command::GraphicsRootView {
+            index: 0,
+            address: 0x300,
+        });
+        dump(&dumps, &r).unwrap();
+        let mut d = dumps.lock().unwrap();
+        assert_eq!(d.unshown_views(1), [0x300], "only the new one");
+        assert_eq!(
+            d.unshown_views(300),
+            [0x100, 0x200, 0x300],
+            "all in a new frame"
+        );
+    }
+
+    #[test]
+    fn root_views_are_kept_up_to_the_cap() {
+        let mut d = Dumps::new();
+        d.keep_views(0..VIEWS_MAX as u64 + 5);
+        d.keep_views(0..3);
+        assert_eq!(d.unshown_views(1).len(), VIEWS_MAX);
     }
 
     #[test]
@@ -459,24 +568,38 @@ mod tests {
 
     #[test]
     fn a_draw_the_replay_decode_refuses_is_not_called_not_refused() {
+        let triangle = TOPOLOGY_TRIANGLE;
+        let line = anaconda_pipeline::TOPOLOGY_LINE;
         let mut bound = Bound::default();
-        assert_eq!(replay_refusal(&bound), "refused: no topology set");
+        assert_eq!(replay_refusal(&bound, triangle), "refused: no topology set");
         bound.apply(Command::Topology(Topology::RectangleList));
-        assert_eq!(replay_refusal(&bound), "refused: rectangle list");
+        assert_eq!(replay_refusal(&bound, triangle), "refused: rectangle list");
+        // A rectangle list is named over the pipeline's type.
+        assert_eq!(replay_refusal(&bound, line), "refused: rectangle list");
         bound.apply(Command::Topology(Topology::TriangleList));
-        assert_eq!(replay_refusal(&bound), "not refused");
+        assert_eq!(replay_refusal(&bound, triangle), "not refused");
+        assert_eq!(
+            replay_refusal(&bound, line),
+            "refused: pipeline topology type 2"
+        );
         bound.apply(Command::GraphicsRootView {
             index: 0,
             address: 0x1000,
         });
-        assert_eq!(replay_refusal(&bound), "refused: root view bound");
+        assert_eq!(replay_refusal(&bound, triangle), "refused: root view bound");
+        // The pipeline's type is named over a root view, as the decode does.
+        assert_eq!(
+            replay_refusal(&bound, line),
+            "refused: pipeline topology type 2"
+        );
         bound.apply(Command::NoTopology);
-        assert_eq!(replay_refusal(&bound), "refused: no topology set");
+        assert_eq!(replay_refusal(&bound, triangle), "refused: no topology set");
         // The draw's line carries it.
         let mut r = Recording::new();
         r.push(Command::Pipeline(Pipeline {
             description: 5,
             state_carried: true,
+            topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
         }));
         r.push(Command::GraphicsRootSignature(0x20));
         r.push(Command::RenderTargets(RenderTargets {
@@ -486,7 +609,7 @@ mod tests {
             depth: Some(0x50),
         }));
         r.push(Command::Topology(Topology::RectangleList));
-        let lines = draw_dump(&Mutex::new(Dumps::new()), &r, 3, 1, 0, 0).unwrap();
+        let lines = draw_dump(&Mutex::new(Dumps::new()), &r, 3, 1, 0, 0, |_| None).unwrap();
         assert!(lines[0].ends_with("; refused: rectangle list"), "{lines:?}");
     }
 }

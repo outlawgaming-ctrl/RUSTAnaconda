@@ -9,6 +9,7 @@ license.workspace = true
 
 [dependencies]
 anaconda-measure = { path = "../measure" }
+anaconda-pipeline = { path = "../pipeline" }
 anaconda-rdna = { path = "../rdna" }
 anaconda-wave = { path = "../wave" }
 miniz_oxide = "0.8"
@@ -19,7 +20,6 @@ anaconda-harness = { path = "../harness" }
 [target.'cfg(windows)'.dev-dependencies]
 anaconda-d3d12 = { path = "../d3d12" }
 anaconda-memory = { path = "../memory" }
-anaconda-pipeline = { path = "../pipeline" }
 windows = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Graphics_Direct3D",

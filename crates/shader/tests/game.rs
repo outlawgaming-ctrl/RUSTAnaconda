@@ -3,6 +3,7 @@
 //! stores nothing about the game.
 
 use anaconda_harness::require_game;
+use anaconda_pipeline::dxbc::{DXBC_TAG, PART_COUNT_AT};
 use anaconda_rdna::{Program, Wave};
 use anaconda_shader::container::read;
 use anaconda_shader::{lower, lower_lane, survey, Stop};
@@ -11,9 +12,6 @@ use anaconda_wave::Error;
 
 /// The step limit the shaders are lowered with: only the stops are read.
 const STEP_LIMIT: u32 = 1 << 16;
-/// Where a container keeps its part count, after its tag, digest, version
-/// and size.
-const PARTS_AT: usize = 28;
 /// More parts than any container has: other bytes that spell the tag.
 const MAX_PARTS: u32 = 64;
 
@@ -30,9 +28,9 @@ fn every_shader_container_in_the_executables_reads_and_decodes() {
             continue;
         }
         let file = std::fs::read(&path).unwrap();
-        let tags = file.windows(4).enumerate().filter(|(_, w)| w == b"DXBC");
+        let tags = file.windows(4).enumerate().filter(|(_, w)| w == &DXBC_TAG);
         for (at, _) in tags {
-            let parts = file.get(at + PARTS_AT..at + PARTS_AT + 4);
+            let parts = file.get(at + PART_COUNT_AT..at + PART_COUNT_AT + 4);
             let parts = parts.map(|p| u32::from_le_bytes(p.try_into().unwrap()));
             if !parts.is_some_and(|parts| (1..MAX_PARTS).contains(&parts)) {
                 continue;

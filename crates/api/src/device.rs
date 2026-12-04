@@ -324,11 +324,16 @@ fn not_served(
     seen: trace::Seen,
 ) -> u32 {
     with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
-    if seen.logged() {
+    if seen.logged() || trace::view_creation_logged(kind, n, seen.before) {
         let frame = seen.frame;
         let words = trace::words(&args);
         let line = trace::call_line(frame, KINDS[kind], n, this, &trace::thread(), &words);
         eprintln!("[graphics] {line} not served, callers {}", callers());
+        if kind == LIST_KIND && n == trace::BARRIER_LIKE {
+            for line in trace::barrier_lines(args[0] as u32, args[1] as u64, trace::read) {
+                eprintln!("[graphics] frame {frame}: list {this:#x} method {n} {line}");
+            }
+        }
         if kind == LIST_KIND && is_kind(this as *const c_void, LIST_KIND) && seen.with_fields(n) {
             // SAFETY: a list this module made, alive for the process.
             let fields = set_fields(&fields_of(unsafe { &*(this as *const Object) }));
@@ -427,12 +432,13 @@ fn made_as<T: 'static>(
         return E_POINTER;
     }
     with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+    let object: &'static T = Box::leak(Box::new(typed(Object::new(&VTABLES[kind]))));
     eprintln!(
-        "[graphics] {} made for interface {:02x?}, {detail}",
+        "[graphics] {} {:p} made for interface {:02x?}, {detail}",
         KINDS[kind],
+        object,
         bytes(iid)
     );
-    let object: &'static T = Box::leak(Box::new(typed(Object::new(&VTABLES[kind]))));
     // SAFETY: the title's out-pointer, not null.
     unsafe { *out = (object as *const T).cast() };
     S_OK
@@ -1023,7 +1029,7 @@ static OTHER_OPS: AtomicU32 = AtomicU32::new(0);
 extern "win64" fn create_root_signature(
     _this: *const Object,
     node_mask: u32,
-    _bytes: *const c_void,
+    bytes: *const c_void,
     size: usize,
     iid: *const [u8; 16],
     out: *mut *const c_void,
@@ -1031,9 +1037,22 @@ extern "win64" fn create_root_signature(
     made(
         ROOT_SIGNATURE_KIND,
         iid,
-        format!("node mask {node_mask:#x}, {size} bytes"),
+        format!(
+            "node mask {node_mask:#x}, {size} bytes, {}",
+            root_layout(bytes as u64, size as u64)
+        ),
         out,
     )
+}
+
+/// The layout of the serialised root signature at `address`, or why it is
+/// not read.
+fn root_layout(address: u64, size: u64) -> String {
+    match shaders::title_bytes(address, size) {
+        Some(blob) => anaconda_pipeline::root_signature::parse(&blob)
+            .map_or_else(|e| format!("layout not read: {e}"), |l| l.to_string()),
+        None => "layout not read: the bytes are not readable".into(),
+    }
 }
 
 /// `CreateQueryHeap(desc, riid, out)`: the description is the type, count
@@ -2325,6 +2344,34 @@ mod tests {
         ) -> u32 = unsafe { std::mem::transmute(slot(device, CREATE_ROOT_SIGNATURE)) };
         assert_eq!(root(&DEVICE, 1, null, 64, &[0; 16], &mut out), S_OK);
         assert!(!out.is_null());
+        // A bare version 1.0 part with no parameters and no samplers.
+        let part: Vec<u8> = [1u32, 0, 24, 0, 24, 0]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        assert_eq!(
+            root(
+                &DEVICE,
+                1,
+                part.as_ptr().cast(),
+                part.len(),
+                &[0; 16],
+                &mut out
+            ),
+            S_OK
+        );
+        assert_eq!(
+            root_layout(part.as_ptr() as u64, part.len() as u64),
+            "root signature 1.0 flags 0x0, 0 parameters: 0 static samplers:"
+        );
+        assert_eq!(
+            root_layout(part.as_ptr() as u64, 4),
+            "layout not read: root signature header at byte 0 runs past the end"
+        );
+        assert_eq!(
+            root_layout(0, 64),
+            "layout not read: the bytes are not readable"
+        );
         let query: extern "win64" fn(
             *const Object,
             *const [u32; 3],
