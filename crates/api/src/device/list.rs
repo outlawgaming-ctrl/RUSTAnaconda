@@ -1560,7 +1560,7 @@ mod tests {
     fn root_view(kind: Descriptor) -> ParameterKind {
         ParameterKind::View {
             kind,
-            register: Register { index: 0, space: 3 },
+            register: Register { index: 0, space: 0 },
             flags: 0,
         }
     }
