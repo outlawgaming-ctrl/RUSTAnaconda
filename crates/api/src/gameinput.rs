@@ -125,31 +125,67 @@ extern "win64" fn get_current_reading(
         clear(out);
         return READING_NOT_FOUND;
     }
-    let state = pad::sample();
-    let mut last = lock(&LAST);
-    if !matches!(last.as_ref(), Some(r) if r.state == state) {
-        let sequence = last.as_ref().map_or(1, |r| r.sequence + 1);
-        *last = Some(Snapshot {
-            state,
-            sequence,
-            timestamp: get_current_timestamp(&OBJECT),
-        });
-    }
+    let sequence = lock(&HISTORY).sample(pad::sample(), get_current_timestamp(&OBJECT));
     // SAFETY: the title's out-pointer.
-    unsafe { *out = (&READING as *const Reading).cast() };
+    unsafe { *out = reading(sequence) };
     S_OK
 }
 
-/// `GetNextReading` and `GetPreviousReading(reference, kind, device, reading)`.
-extern "win64" fn get_relative_reading(
+/// `GetNextReading(reference, kind, device, reading)`: the reading after
+/// `reference`, taking the pad's state first so a press since then is seen.
+extern "win64" fn get_next_reading(
     _this: *const Input,
-    _reference: *const c_void,
-    _kind: u32,
-    _device: *const c_void,
+    reference: *const c_void,
+    kind: u32,
+    device: *const c_void,
     out: *mut *const c_void,
 ) -> u32 {
+    relative_reading(reference, kind, device, out, Step::Next)
+}
+
+/// `GetPreviousReading(reference, kind, device, reading)`.
+extern "win64" fn get_previous_reading(
+    _this: *const Input,
+    reference: *const c_void,
+    kind: u32,
+    device: *const c_void,
+    out: *mut *const c_void,
+) -> u32 {
+    relative_reading(reference, kind, device, out, Step::Previous)
+}
+
+/// Which neighbour of a reading `relative_reading` gives.
+#[derive(Clone, Copy)]
+enum Step {
+    Next,
+    Previous,
+}
+
+/// The gamepad reading `step` from `reference`, while it is held.
+fn relative_reading(
+    reference: *const c_void,
+    kind: u32,
+    device: *const c_void,
+    out: *mut *const c_void,
+    step: Step,
+) -> u32 {
+    if out.is_null() {
+        return E_POINTER;
+    }
     clear(out);
-    READING_NOT_FOUND
+    if kind & KIND_GAMEPAD == 0 || !(device.is_null() || device == gamepad()) {
+        return READING_NOT_FOUND;
+    }
+    let mut history = lock(&HISTORY);
+    history.sample(pad::sample(), get_current_timestamp(&OBJECT));
+    match history.step(reference, step) {
+        Some(sequence) => {
+            // SAFETY: the title's out-pointer.
+            unsafe { *out = reading(sequence) };
+            S_OK
+        }
+        None => READING_NOT_FOUND,
+    }
 }
 
 /// `GetTemporalReading(timestamp, device, reading)`.
@@ -303,8 +339,8 @@ static VTABLE: Vtable<22> = Vtable([
     release as *const (),
     get_current_timestamp as *const (),
     get_current_reading as *const (),
-    get_relative_reading as *const (), // GetNextReading
-    get_relative_reading as *const (), // GetPreviousReading
+    get_next_reading as *const (),
+    get_previous_reading as *const (),
     get_temporal_reading as *const (),
     register_reading_callback as *const (),
     register_device_callback as *const (),
@@ -465,25 +501,104 @@ static DEVICE_VTABLE: Vtable<22> = Vtable([
 
 // The reading: `IGameInputReading` (version 0).
 
-/// The one reading object; it shows the latest snapshot.
+/// The readings the title can hold: each new pad state gets the next one,
+/// so a reading the title kept keeps its own state (run 89: only the first
+/// press became an event while one shared reading showed every state).
 ///
-/// shortcut: one static reading, so a reading the title keeps changes when
-/// it asks for a newer one; give each snapshot its own object if the title
-/// is seen comparing two readings.
+/// shortcut: a reading's object is reused after `HELD_READINGS` newer
+/// states, so a reading kept that long shows a newer state; count the
+/// title's references if a run shows it keeping one.
 type Reading = Object<25>;
-static READING: Reading = Object {
-    vtable: &READING_VTABLE,
-};
+const HELD_READINGS: usize = 64;
+static READINGS: [Reading; HELD_READINGS] = [const {
+    Object {
+        vtable: &READING_VTABLE,
+    }
+}; HELD_READINGS];
 
-/// The gamepad's state when the title last asked, with its sequence number
-/// (new state, new number) and time.
+/// The reading object for `sequence`.
+fn reading(sequence: u64) -> *const c_void {
+    (&READINGS[History::slot(sequence)] as *const Reading).cast()
+}
+
+/// The pad's state when a reading was taken, with its sequence number (new
+/// state, new number) and time.
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Snapshot {
     state: pad::State,
     sequence: u64,
     timestamp: u64,
 }
 
-static LAST: Mutex<Option<Snapshot>> = Mutex::new(None);
+/// The last `HELD_READINGS` snapshots, by sequence number from 1; `latest`
+/// is 0 before the first.
+struct History {
+    snapshots: [Option<Snapshot>; HELD_READINGS],
+    latest: u64,
+}
+
+static HISTORY: Mutex<History> = Mutex::new(History::new());
+
+impl History {
+    const fn new() -> History {
+        History {
+            snapshots: [None; HELD_READINGS],
+            latest: 0,
+        }
+    }
+
+    fn slot(sequence: u64) -> usize {
+        (sequence % HELD_READINGS as u64) as usize
+    }
+
+    /// Takes the pad's `state`: a state unlike the latest one becomes a new
+    /// snapshot. Answers the latest sequence number.
+    fn sample(&mut self, state: pad::State, timestamp: u64) -> u64 {
+        if self.get(self.latest).map(|s| s.state) != Some(state) {
+            self.latest += 1;
+            self.snapshots[Self::slot(self.latest)] = Some(Snapshot {
+                state,
+                sequence: self.latest,
+                timestamp,
+            });
+        }
+        self.latest
+    }
+
+    /// The snapshot of `sequence`, while it is held.
+    fn get(&self, sequence: u64) -> Option<&Snapshot> {
+        let held = sequence != 0
+            && sequence <= self.latest
+            && self.latest - sequence < HELD_READINGS as u64;
+        if held {
+            self.snapshots[Self::slot(sequence)].as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// The snapshot the reading object `this` shows, when it is one of ours.
+    fn of(&self, this: *const c_void) -> Option<&Snapshot> {
+        let offset = (this as usize).wrapping_sub(READINGS.as_ptr() as usize);
+        let size = std::mem::size_of::<Reading>();
+        let slot = offset / size;
+        if offset % size == 0 && slot < HELD_READINGS {
+            self.snapshots[slot].as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// The sequence number `step` from the reading `reference`, while held.
+    fn step(&self, reference: *const c_void, step: Step) -> Option<u64> {
+        let from = self.of(reference)?.sequence;
+        let to = match step {
+            Step::Next => from + 1,
+            Step::Previous => from - 1,
+        };
+        self.get(to).map(|s| s.sequence)
+    }
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -495,16 +610,16 @@ extern "win64" fn get_input_kind(_this: *const c_void) -> u32 {
 }
 
 /// `GetSequenceNumber(kind)`.
-extern "win64" fn get_sequence_number(_this: *const c_void, kind: u32) -> u64 {
+extern "win64" fn get_sequence_number(this: *const c_void, kind: u32) -> u64 {
     if kind & KIND_GAMEPAD == 0 {
         return 0;
     }
-    lock(&LAST).as_ref().map_or(0, |r| r.sequence)
+    lock(&HISTORY).of(this).map_or(0, |r| r.sequence)
 }
 
 /// `GetTimestamp()`.
-extern "win64" fn get_timestamp(_this: *const c_void) -> u64 {
-    lock(&LAST).as_ref().map_or(0, |r| r.timestamp)
+extern "win64" fn get_timestamp(this: *const c_void) -> u64 {
+    lock(&HISTORY).of(this).map_or(0, |r| r.timestamp)
 }
 
 /// `GetDevice(device)`.
@@ -533,13 +648,13 @@ extern "win64" fn none_written(_this: *const c_void, _count: u32, _state: *mut c
 }
 
 /// `GetGamepadState(state)`.
-extern "win64" fn get_gamepad_state(_this: *const c_void, out: *mut pad::State) -> bool {
+extern "win64" fn get_gamepad_state(this: *const c_void, out: *mut pad::State) -> bool {
     if out.is_null() {
         return false;
     }
-    let state = lock(&LAST)
-        .as_ref()
-        .map_or_else(pad::State::default, |r| r.state);
+    let Some(state) = lock(&HISTORY).of(this).map(|r| r.state) else {
+        return false;
+    };
     // SAFETY: the title's `GameInputGamepadState`.
     unsafe { out.write_unaligned(state) };
     true
@@ -943,7 +1058,7 @@ mod tests {
             get_current_reading(&OBJECT, KIND_GAMEPAD, gamepad(), &mut reading),
             S_OK
         );
-        assert_eq!(reading, (&READING as *const Reading).cast());
+        assert!(lock(&HISTORY).of(reading).is_some());
         assert!(get_sequence_number(reading, KIND_GAMEPAD) >= 1);
         let mut state = pad::State {
             buttons: 7,
@@ -961,6 +1076,58 @@ mod tests {
         assert_eq!(get_device_status(gamepad()), CONNECTED);
         // supportedInput, at +0x68 of the info block.
         assert_eq!(INFO.0[0x68..0x6c], KIND_GAMEPAD.to_le_bytes());
+    }
+
+    #[test]
+    fn each_new_state_is_its_own_reading_with_neighbours() {
+        let pressed = pad::State {
+            buttons: pad::A,
+            ..Default::default()
+        };
+        let mut h = History::new();
+        assert_eq!(h.sample(pad::State::default(), 10), 1);
+        assert_eq!(
+            h.sample(pad::State::default(), 11),
+            1,
+            "same state, same reading"
+        );
+        assert_eq!(h.sample(pressed, 12), 2);
+        assert_eq!(h.sample(pad::State::default(), 13), 3);
+        // A kept reading still shows the press after the release.
+        let held = h.of(reading(2)).unwrap();
+        assert_eq!(
+            (held.state, held.sequence, held.timestamp),
+            (pressed, 2, 12)
+        );
+        assert_eq!(h.of(reading(3)).unwrap().state, pad::State::default());
+        assert_ne!(reading(2), reading(3));
+        // Next and previous walk the held readings and stop at either end.
+        assert_eq!(h.step(reading(2), Step::Next), Some(3));
+        assert_eq!(h.step(reading(2), Step::Previous), Some(1));
+        assert_eq!(h.step(reading(3), Step::Next), None);
+        assert_eq!(h.step(reading(1), Step::Previous), None);
+        // Not one of ours, or inside one: no reading.
+        assert!(h.of(std::ptr::null()).is_none());
+        assert!(h.of(reading(1).wrapping_byte_add(1)).is_none());
+        assert_eq!(h.step(gamepad(), Step::Next), None);
+    }
+
+    #[test]
+    fn a_reading_is_reused_only_after_the_held_count() {
+        let mut h = History::new();
+        for n in 0..=HELD_READINGS as u32 {
+            let state = pad::State {
+                buttons: n,
+                ..Default::default()
+            };
+            h.sample(state, 0);
+        }
+        let latest = HELD_READINGS as u64 + 1;
+        assert_eq!(reading(latest), reading(1));
+        assert!(h.get(1).is_none(), "the oldest is dropped");
+        assert_eq!(h.get(2).unwrap().sequence, 2);
+        assert_eq!(h.of(reading(latest)).unwrap().sequence, latest);
+        assert_eq!(h.step(reading(2), Step::Previous), None);
     }
 
     #[test]
