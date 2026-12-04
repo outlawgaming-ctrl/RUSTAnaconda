@@ -51,6 +51,12 @@ pub const DSV_TEXTURE2DARRAY: u32 = 4;
 /// `D3D12_RESOURCE_DIMENSION_TEXTURE2D`.
 const RESOURCE_TEXTURE2D: u32 = 3;
 
+/// The typeless DXGI formats a depth view may view in a depth format of
+/// their family, as `(resource, view)`: R32G8X24_TYPELESS as
+/// D32_FLOAT_S8X24_UINT (run 94 logged it), R32_TYPELESS as D32_FLOAT,
+/// R24G8_TYPELESS as D24_UNORM_S8_UINT and R16_TYPELESS as D16_UNORM.
+const DEPTH_FAMILIES: [(u32, u32); 4] = [(0x13, 0x14), (0x27, 0x28), (0x2c, 0x2d), (0x35, 0x37)];
+
 /// Field offsets in a render target view description.
 mod in_rtv {
     pub const FORMAT: usize = 0x00;
@@ -112,7 +118,8 @@ pub struct TargetView {
     pub kind: TargetKind,
     /// The resource object, by its address.
     pub resource: u64,
-    /// The view's DXGI format, the resource's own.
+    /// The view's DXGI format: the resource's own, or for a depth view
+    /// a depth format of the resource's typeless family.
     pub format: u32,
     /// The view dimension, as the kind's D3D12 enum numbers it.
     pub dimension: u32,
@@ -149,10 +156,10 @@ impl TargetView {
     /// texture of one sample in the view's format, the mip and slices in
     /// its range (a mip count of 0 is the full chain), and a 2D texture
     /// view only of a texture of one slice. The resource's flags (allow
-    /// render target, allow depth) are not checked.
-    // shortcut: a typed view of a typeless resource is refused, as the
-    // repository has no table of DXGI format families; add one when a run
-    // logs such a pair.
+    /// render target, allow depth) are not checked. A depth view may
+    /// also be its format's typeless family's ([`DEPTH_FAMILIES`]).
+    // shortcut: a typed render target view of a typeless resource is
+    // refused, as no run has logged one; add its family when one does.
     pub fn fits(&self, desc: &[u8]) -> bool {
         let Some(bytes) = desc.get(..DESCRIPTION_BYTES) else {
             return false;
@@ -161,7 +168,9 @@ impl TargetView {
         let array = u32::from(d.depth_or_array);
         let slices_end = self.first_slice.checked_add(self.slices);
         d.dimension == RESOURCE_TEXTURE2D
-            && d.format == self.format
+            && (d.format == self.format
+                || self.kind == TargetKind::Depth
+                    && DEPTH_FAMILIES.contains(&(d.format, self.format)))
             && d.samples == 1
             && self.format != FORMAT_UNKNOWN
             && self.mip < d.mip_count()
@@ -649,6 +658,24 @@ mod tests {
             let view = depth_desc(DEPTH_FORMAT, DSV_TEXTURE2DARRAY, 0, first, slices);
             assert_eq!(depth(&view, 2), None, "{first} {slices}");
         }
+        // A typed depth view of its typeless family's resource is taken;
+        // another family's, a typeless view and a render target view of
+        // such a pair are not.
+        let family = |resource: u32, view: u32, kind: TargetKind| {
+            let desc = texture_desc(resource, 1, 1);
+            let view = match kind {
+                TargetKind::Depth => depth_desc(view, DSV_TEXTURE2D, 0, 0, 0),
+                TargetKind::RenderTarget => render_target_desc(view, 0),
+            };
+            TargetView::checked(kind, RESOURCE, &view, &desc).is_some()
+        };
+        for (resource, view) in DEPTH_FAMILIES {
+            assert!(family(resource, view, TargetKind::Depth), "{resource:#x}");
+            assert!(!family(resource, view, TargetKind::RenderTarget));
+            assert!(!family(view, resource, TargetKind::Depth), "{view:#x}");
+        }
+        assert!(!family(0x13, 0x28, TargetKind::Depth));
+        assert!(!family(0x27, 0x14, TargetKind::Depth));
         // A depth description is no render target's.
         let desc = texture_desc(DEPTH_FORMAT, 1, 1);
         let as_color = TargetView::checked(TargetKind::RenderTarget, RESOURCE, &plain(), &desc);
