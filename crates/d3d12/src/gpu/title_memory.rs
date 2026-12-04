@@ -6,15 +6,21 @@
 //!
 //! [`TitleHeaps`] is a run's set of them: the title's GPU-visible commits,
 //! mapped by address as they are made and opened on the GPU's first use of
-//! each (§2.5), as opening one makes all of it resident.
+//! each (§2.5), as opening one makes all of it resident. With
+//! `ANACONDA_DRAW_REPLAY` it also owns the replayer of the title's recorded
+//! lists (docs/shader-draw-form.md §9.6).
 
 use super::blit::buffer_desc;
+use super::context::GpuContext;
 use super::draw::DrawPipelines;
+use super::replay::{Replayer, Resolve};
 use crate::options::Opening;
+use anaconda_memory::list::replay::{refuse_all, Executed};
+use anaconda_memory::list::Recording;
 use anaconda_memory::{AddressMap, DrawPipeline, GpuMemory, Placement, ResourceId};
 use std::ffi::c_void;
 use std::fmt;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12Device3, ID3D12Heap, ID3D12Resource,
@@ -95,8 +101,13 @@ pub struct TitleHeaps {
     opening: Opening,
     held: Mutex<Held>,
     draws: Option<Mutex<DrawPipelines>>,
-    /// Whether the title's command lists are recorded (`ANACONDA_DRAW_REPLAY`).
-    replays: bool,
+    /// The replayer of the title's command lists, which are recorded when
+    /// there is one (`ANACONDA_DRAW_REPLAY`). The last field: it keeps the
+    /// GPU's queue alive, and so drops after everything made on the device.
+    /// The lock is held for a whole execute, its fence wait included, so
+    /// executes run one at a time in call order; it is taken before `held`
+    /// or `draws`, never after.
+    replay: Option<Mutex<Replayer>>,
 }
 
 /// The committed regions, a region's resource id its index.
@@ -158,7 +169,7 @@ impl TitleHeaps {
             opening,
             held: Mutex::default(),
             draws: None,
-            replays: false,
+            replay: None,
         }
     }
 
@@ -169,11 +180,20 @@ impl TitleHeaps {
         self
     }
 
-    /// These heaps, with the title's command lists recorded for replay
-    /// (`ANACONDA_DRAW_REPLAY`).
-    pub fn with_draw_replay(mut self) -> TitleHeaps {
-        self.replays = true;
-        self
+    /// These heaps, with the title's command lists recorded and replayed
+    /// on `gpu`'s queue (`ANACONDA_DRAW_REPLAY`), `resolve` naming what a
+    /// recording does not. `gpu` must be the context of the heaps' device:
+    /// a replayed draw reads the memory opened on it.
+    pub fn with_draw_replay(
+        mut self,
+        gpu: Arc<GpuContext>,
+        resolve: Box<dyn Resolve>,
+    ) -> Result<TitleHeaps, String> {
+        if gpu.device() != &self.device {
+            return Err("the replay context is on another device than the title's heaps".into());
+        }
+        self.replay = Some(Mutex::new(Replayer::new(gpu, resolve)?));
+        Ok(self)
     }
 
     /// The region and offset behind a title address. Opens nothing.
@@ -248,7 +268,17 @@ impl GpuMemory for TitleHeaps {
     }
 
     fn replays_lists(&self) -> bool {
-        self.replays
+        self.replay.is_some()
+    }
+
+    fn execute(&self, lists: &[&Recording]) -> Executed {
+        match &self.replay {
+            // A panic inside an execute poisons the lock, as for `held`:
+            // the next execute then panics too rather than replay on a
+            // host list left half recorded.
+            Some(replayer) => replayer.lock().unwrap().execute(lists),
+            None => refuse_all(lists),
+        }
     }
 }
 

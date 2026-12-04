@@ -316,11 +316,13 @@ one turn, so a vector instruction costs one lane's work. What remains:
 
 Status: design. The evidence step (§9.4) is built and was run in the game
 (run 62). The recording types (§9.9 step 4) are built, compiled and unit
-tested. The list handlers (§9.9 step 5) are built for slots 21, 22, 23,
-25, 32, 33, 34, 50 and 52, compiled and unit tested, behind
+tested. The list handlers (§9.9 step 5) are built for eleven slots (12,
+21, 22, 23, 25, 32, 33, 34, 48, 50 and 52), compiled and unit tested, behind
 `ANACONDA_DRAW_REPLAY`, and not run in the game. Pipeline identity (§9.9 step 3) is built, compiled and
 unit tested. Pipeline state (§9.9 step 9) is built, compiled and unit
-tested. The slot list is from run 59, and run 62 settled part of it
+tested. The replayer (§9.9 step 10) is built with the limits that step
+names: compiled and unit tested, its WARP test compiled only, and in a run
+it refuses every draw and clear. The slot list is from run 59, and run 62 settled part of it
 on the trace side (§9.3). §9.9 is the planned order of changes.
 
 ### 9.1 What is known
@@ -584,10 +586,14 @@ and no list field set, so no command copies fields.
   `Copy` enum, and `Recording`: the commands plus one byte arena for copied
   payloads. A variant is added once a run settles its method's signature on
   the trace side (§9.3); serving it still waits for the call site (§9.2
-  item 1). `Bound` folds commands into the draw state (pipeline, topology,
-  viewport, scissor, root arguments, targets). It is the only state fold,
-  and replay uses it. The pipeline command carries whether the host carries
-  its state, set by the api side from the description at bind.
+  item 1). `Bound` folds commands into the draw state (pipeline,
+  viewport, scissor, root arguments, targets). It holds no topology yet:
+  the topology slot is not settled, so it has no command. It is the only
+  state fold, and replay uses it. The pipeline command carries whether the
+  host carries its state, set by the api side from the description at bind.
+  `NoPipeline` records slot 25 called with a pipeline that has no
+  description number, or with no pipeline object: the call stays unserved,
+  and the fold unbinds, so no draw after it uses the pipeline bound before.
   `draw_refusal` names why a draw cannot be made: no pipeline, no graphics
   root signature, no targets, a start vertex other than 0, more than one
   instance or a start instance other than 0 (§4), or pipeline state the
@@ -641,14 +647,48 @@ method is proven.
   `ANACONDA_DRAW_PIPELINES` keeps its meaning: make every pipeline at
   creation, as a preload check.
 - The host side is a replayer owned by `TitleHeaps`. It keeps the
-  `GpuContext` alive and reuses `Queue`, `Commands`, `UploadRing`,
-  `draw::root_signature`, the blit module's resource helpers, and the stop
-  counter of the WARP draw test, which moves into the crate so the test uses
-  the same code.
+  `GpuContext` alive, shared as an `Arc`, and reuses `Queue`, `Commands`,
+  `UploadRing`, `draw::root_signature`, the blit module's resource helpers,
+  and the stop counter of the WARP draw test, which moves into the crate so
+  the test uses the same code. Step 10 reuses `Queue`, `Commands` and
+  `Timeline` only; `UploadRing`, the blit helpers and the stop counter come
+  with steps 8 and 12, when something reaches them. The root signature
+  arrives with the pipeline, and must have `draw::root_signature`'s layout.
+- The pure side (`anaconda_memory::list::replay`) walks each list with
+  `Bound`, starting from nothing bound for each list, and decodes each draw
+  and whole-target clear. It refuses, with one reason each, a draw
+  `draw_refusal` refuses, one with no viewports, scissors or blend factor
+  set in its list, and one whose payload is unreadable, ragged, empty, over
+  D3D12's count caps, or holds a viewport or rectangle D3D12 does not take
+  (the bytes are the title's). A single range of more than one target is
+  refused: only the api side knows the heap's increment.
+- What a recording cannot name yet comes from a resolver (`Resolve`): the
+  topology, the host pipeline for a description number, the host view
+  behind a title handle, and the four buffers of the draw root signature.
+  Every answer defaults to none, and a run uses `Unproven`, which answers
+  none: no draw and no clear is made in a run. D3D12 checks nothing a
+  resolver promises (formats, the root signature's layout, resource
+  states, lifetimes), so no resolver but `Unproven` runs in a title until
+  the gate of §9.9 step 11 is built.
+- One execute makes one host list. Every made draw sets all the state it
+  uses (root signature, pipeline, the four root arguments, targets,
+  viewports, scissors, blend factor, topology), so nothing is left from an
+  earlier draw or list; the stencil reference stays at the list's reset
+  value, because no recorded command sets it. When nothing is made, nothing
+  is submitted. The resolved pipelines are kept until the GPU has run the
+  list; after a failed D3D12 call they are kept until the replayer drops,
+  as the GPU may still run it. A failed D3D12 call is logged once, counts
+  what the list held as not made, and stops replay for the run.
 - After submitting, execute blocks on the timeline fence with an event. No
   spin, no timeout. A queue signal made after it then completes at once and
   is true, because the work is done. This is a marked shortcut until frame
   time is measured.
+- Before a run's first replayed draw, a list call that was not recorded
+  must mark the recording, and a draw or clear after the mark must be
+  refused: the unserved calls include the stencil reference, root arguments
+  and barriers, and a served call whose check fails leaves the state before
+  it bound. A draw would use stale state, and a clear would hit a target
+  whose resource state is unknown. This is not built (§9.9 step 11).
 - Queue waits become real in the same change that first runs work. A queue
   wait on a fence whose completed value is below the waited value is kept on
   the queue. That queue's execute blocks on a condition variable until the
@@ -718,8 +758,8 @@ method is proven.
 
 ### 9.9 Order of changes
 
-This is a plan. Changes 1, 3, 4, 6 and 9 are built, and change 5 for eleven
-slots. Each later change may be altered by what the runs before it show.
+This is a plan. Changes 1, 3, 4, 6, 9 and 10 are built, and change 5 for
+eleven slots. Each later change may be altered by what the runs before it show.
 Runs happen on the owner's machine, and their logs stay out of git.
 
 1. **Trace (this change).** The unserved logger is widened as §9.4 says. The
@@ -770,17 +810,17 @@ Runs happen on the owner's machine, and their logs stay out of git.
    whole-target clear only, the one form run 68's call site passes; slot
    48 is served from start slot 0 with 1 to 32 views only, the one form
    run 69's call site passes. Slot 12 records each draw as a `Draw`
-   command; no replayer exists until step 10, so each recorded draw is
-   dropped and counts `Hatch::DrawDropped`. Not served: slot 13, the
+   command; nothing hands a recording to the replayer until step 11, so
+   each recorded draw is dropped and counts `Hatch::DrawDropped`. Not served: slot 13, the
    indexed draw, which run 69 never saw called; slot 36, whose run 68
    call-site read did not prove it; slots 20, 24, 47 and 146, which run 68
    also did not prove; and every slot §9.3 leaves open. The pipeline
    command carries whether the host carries the pipeline's state (step 9).
    A pipeline with no description
    number (a compute pipeline, or a graphics pipeline whose draw entries
-   were not made) stays unserved, and the recording keeps the pipeline
-   bound before it; an unbind must be recorded before a draw is replayed
-   (step 10). Proof: compiled and unit tested. Not run in the game. A run
+   were not made) stays unserved, and so does a pointer that is no
+   pipeline; either is recorded as an unbind (`NoPipeline`), so a draw
+   after it is refused. Proof: compiled and unit tested. Not run in the game. A run
    in the game shows any new slots the title calls once methods succeed,
    and the draws dropped each frame.
 6. **Bounded draw dump (built).** With `ANACONDA_DRAW_REPLAY` on, the
@@ -845,13 +885,45 @@ Runs happen on the owner's machine, and their logs stay out of git.
    numbers these enums as D3D12 does is assumed, as for the layouts.
    Compiled and unit tested; the WARP test is compiled, and runs on
    Windows CI. Not run in the game.
-10. **Replayer.** `GpuMemory::execute` and `frame` are added as plain data
-    and refuse by default. `execute` returns the draws made, the draws
-    refused and the draws that waited for a compile. The run summary prints
-    the last. The d3d12 replayer is owned by `TitleHeaps`. Proof: a WARP
-    replay test of one hand-built recording.
+10. **Replayer (built).** `GpuMemory::execute` and `frame` are added as
+    plain data and refuse by default. `execute` returns the draws and
+    clears made, those refused by reason, and the draws that waited for a
+    compile. The d3d12 replayer is owned by `TitleHeaps` and keeps the
+    `GpuContext` alive (§9.6). Limits:
+    - Nothing calls `execute` until step 11, so the api's count of each
+      recorded draw as `Hatch::DrawDropped` stays the only counter, and
+      the run summary prints no waited count yet.
+    - In a run the resolver is `Unproven`. Every draw is refused, first for
+      its topology (the topology slot is not settled); behind that, no host
+      pipeline is looked up by description number, no view creation is
+      served, so no handle names a host view, and the memory, launch and
+      stop buffers are not built (steps 7, 8 and 12). Every clear is
+      refused for its target.
+    - The unrecorded-call mark of §9.6 is not built.
+    - Vertex buffer views are not decoded: nothing on the host reads them
+      yet.
+    - `frame` answers none.
+    - The WARP test replays two hand-built lists through a test resolver:
+      one clear and one point draw are made, and it checks the pixels, the
+      marker each stage writes to its own stops buffer, each refusal's
+      reason, and that the fence wait happened inside `execute`. It runs
+      with the debug layer off, so it does not prove the calls valid to
+      D3D12. Not exercised: a depth target, more than one target, resource
+      state changes, and a context on another device.
+    Proof: compiled and unit tested, each guard of the decode removed in
+    turn to see its test fail. Clippy ran on Linux, and for the Windows
+    target by cross-check. The WARP test is compiled only; it runs on
+    Windows CI. Not run in the game.
 11. **Queue execute.** The handler has a pure core, tested with a fake
-    `GpuMemory`. It blocks on the timeline fence. In the same change the
+    `GpuMemory`. Its gate, before any resolver but `Unproven` runs in a
+    title: a list call that was not recorded marks the recording, a failed
+    check in a served slot included, and a draw or clear after the mark is
+    refused.
+    It maps description numbers to host pipelines, made at first use. It
+    turns `execute`'s numbers into hatches: each refused draw counts
+    `Hatch::DrawDropped` in place of the api's count at record time; which
+    hatch counts a refused clear is the owner's decision. The run summary
+    prints the waited count. It blocks on the timeline fence. In the same change the
     queue wait becomes real, as §9.6 says: a condition variable, or deferred
     replay if the trace run showed same-thread signals after execute. A unit
     test checks the order with a wait, an execute on one thread and a signal

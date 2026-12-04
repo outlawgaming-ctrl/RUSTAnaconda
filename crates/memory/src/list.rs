@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 pub mod dump;
+pub mod replay;
 
 /// The most payload bytes one recording keeps. A copy past it is refused,
 /// never cut short, so a replay never reads half a payload.
@@ -42,6 +43,21 @@ pub const BLEND_FACTOR_BYTES: usize = 16;
 
 /// The bytes of one CPU descriptor handle.
 pub const CPU_HANDLE_BYTES: usize = 8;
+
+/// The bytes of a clear colour: four f32.
+pub const CLEAR_COLOR_BYTES: usize = 16;
+
+/// The most viewports or scissor rectangles one call sets
+/// (`D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE`). With
+/// [`VIEWPORT_BYTES`] it caps one copy at 384 bytes.
+pub const VIEWPORTS_MAX: u32 = 16;
+
+/// The most render targets one call binds
+/// (`D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT`).
+pub const RENDER_TARGETS_MAX: u32 = 8;
+
+/// The bytes of one f32, i32 or u32 in a payload.
+const WORD_BYTES: usize = 4;
 
 /// The input assembler's vertex buffer slots
 /// (`D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT`).
@@ -120,6 +136,11 @@ pub enum Command {
     BlendFactor(Span),
     /// Slot 25, `SetPipelineState(pipeline object)`.
     Pipeline(Pipeline),
+    /// Slot 25 called with a pipeline the recording cannot describe: a
+    /// compute pipeline, a graphics pipeline whose draw entries were not
+    /// made, or no pipeline object at all. It unbinds, so no draw after it
+    /// is made with the pipeline bound before it.
+    NoPipeline,
     /// Slot 32 (PC slot 28), `SetDescriptorHeaps(u32 count, *const *heap)`:
     /// the heaps by id, in order, `None` past the count.
     DescriptorHeaps([Option<u64>; DESCRIPTOR_HEAPS_MAX]),
@@ -269,6 +290,7 @@ impl Bound {
             Command::Scissors(span) => self.scissors = Some(span),
             Command::BlendFactor(span) => self.blend_factor = Some(span),
             Command::Pipeline(pipeline) => self.pipeline = Some(pipeline),
+            Command::NoPipeline => self.pipeline = None,
             Command::DescriptorHeaps(heaps) => self.descriptor_heaps = heaps,
             Command::ComputeRootSignature(id) => self.compute_root_signature = Some(id),
             Command::GraphicsRootSignature(id) => {
@@ -375,6 +397,31 @@ pub fn draw_refusal(
         Some(Refusal::StartInstance(start_instance))
     } else {
         None
+    }
+}
+
+/// The little-endian u64 at `at` in `bytes`, which callers size to hold it.
+fn u64_at(bytes: &[u8], at: usize) -> u64 {
+    bytes
+        .get(at..at + std::mem::size_of::<u64>())
+        .and_then(|b| b.try_into().ok())
+        .map_or(0, u64::from_le_bytes)
+}
+
+/// The little-endian u32 at `at` in `bytes`, which callers size to hold it.
+fn u32_at(bytes: &[u8], at: usize) -> u32 {
+    bytes
+        .get(at..at + WORD_BYTES)
+        .and_then(|b| b.try_into().ok())
+        .map_or(0, u32::from_le_bytes)
+}
+
+/// What the tests of this module's children share.
+#[cfg(test)]
+mod fixtures {
+    /// `values` as little-endian payload bytes, `bytes` turning each.
+    pub fn le<T: Copy, const N: usize>(values: &[T], bytes: fn(T) -> [u8; N]) -> Vec<u8> {
+        values.iter().flat_map(|&v| bytes(v)).collect()
     }
 }
 
@@ -679,6 +726,17 @@ mod tests {
         });
         let bound = Bound::fold(r.commands());
         (r, bound)
+    }
+
+    #[test]
+    fn an_undescribed_pipeline_unbinds_the_one_before_it() {
+        let (_, mut bound) = drawable();
+        assert_eq!(draw_refusal(&bound, 1, 0, 0), None);
+        bound.apply(Command::NoPipeline);
+        assert_eq!(bound.pipeline, None);
+        assert_eq!(draw_refusal(&bound, 1, 0, 0), Some(Refusal::NoPipeline));
+        bound.apply(Command::Pipeline(PIPELINE));
+        assert_eq!(draw_refusal(&bound, 1, 0, 0), None, "a later bind draws");
     }
 
     #[test]

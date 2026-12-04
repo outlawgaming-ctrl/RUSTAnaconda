@@ -181,7 +181,7 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_DRAW_REPLAY",
         kind: Kind::Hatch { delete_in_step: 3 },
         default: Default::Flag(false),
-        doc: "1: record the title's command lists from the list methods the host serves (docs/shader-draw-form.md §9.5); nothing is replayed yet. 0: those methods stay unserved, the old path. Deleted, or made a compare choice, when replay becomes the default.",
+        doc: "1: record the title's command lists from the list methods the host serves (docs/shader-draw-form.md §9.5), and keep the GPU context (its queue, submit thread and fence watch) alive for the run under a replayer that resolves nothing, so every recorded draw and clear is refused and none is replayed yet (§9.9 step 10). 0: those methods stay unserved, the old path. Deleted, or made a compare choice, when replay becomes the default.",
     },
     Switch {
         name: "ANACONDA_REQUIRE_GPU",

@@ -90,6 +90,19 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
     fn replays_lists(&self) -> bool {
         false
     }
+
+    /// Replays the title's recorded `lists`, in order, and says what
+    /// became of each draw and clear (docs/shader-draw-form.md §9.6). A GPU
+    /// that replays nothing refuses them all.
+    fn execute(&self, lists: &[&list::Recording]) -> list::replay::Executed {
+        list::replay::refuse_all(lists)
+    }
+
+    /// What the present-like call reads back, or `None` when this GPU
+    /// shows no frame.
+    fn frame(&self) -> Option<list::replay::Frame> {
+        None
+    }
 }
 
 /// A host graphics pipeline: a pair of draw entries and the state of the

@@ -98,14 +98,21 @@ pub fn run(
 
 /// Where the title's GPU-visible commits go: the fastest hardware adapter,
 /// each region opened, draw pipelines made and lists recorded, as `options`
-/// says.
+/// says. With lists recorded, the context (its queue, submit thread and
+/// fence watch) lives for the run, owned by the heaps' replayer, which
+/// resolves nothing yet: every recorded draw and clear is refused
+/// (docs/shader-draw-form.md §9.9 step 10).
 #[cfg(windows)]
 fn title_gpu(
     options: anaconda_d3d12::Options,
 ) -> Result<Arc<dyn anaconda_memory::GpuMemory>, String> {
+    use anaconda_d3d12::gpu::replay::Unproven;
     use anaconda_d3d12::gpu::title_memory::TitleHeaps;
     use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
-    let gpu = GpuContext::new(&Adapter::enumerate(AdapterKind::Hardware, false)?)?;
+    let gpu = Arc::new(GpuContext::new(&Adapter::enumerate(
+        AdapterKind::Hardware,
+        false,
+    )?)?);
     let heaps = TitleHeaps::with_opening(gpu.device().clone(), options.title_memory);
     let heaps = if options.draw_pipelines {
         heaps.with_draw_pipelines()
@@ -113,7 +120,7 @@ fn title_gpu(
         heaps
     };
     Ok(Arc::new(if options.draw_replay {
-        heaps.with_draw_replay()
+        heaps.with_draw_replay(gpu, Box::new(Unproven))?
     } else {
         heaps
     }))

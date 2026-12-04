@@ -8,8 +8,8 @@
 //! does not cover GPU or descriptor memory).
 
 use super::{
-    draw_refusal, Bound, Command, Recording, Span, BLEND_FACTOR_BYTES, CPU_HANDLE_BYTES,
-    RECT_BYTES, VERTEX_BUFFER_VIEW_BYTES, VIEWPORT_BYTES,
+    draw_refusal, u32_at, u64_at, Bound, Command, Recording, Span, BLEND_FACTOR_BYTES,
+    CPU_HANDLE_BYTES, RECT_BYTES, VERTEX_BUFFER_VIEW_BYTES, VIEWPORT_BYTES, WORD_BYTES,
 };
 use std::sync::{Mutex, PoisonError};
 
@@ -19,9 +19,6 @@ pub const DUMPS_MAX: usize = 16;
 /// The most elements one line prints of a list of them (viewports,
 /// rectangles, handles, views, tables); the rest are counted.
 pub const ELEMENTS_MAX: usize = 16;
-
-/// The bytes of one f32 or i32 in a payload.
-const WORD_BYTES: usize = 4;
 
 /// The descriptions dumped so far, in order. At most [`DUMPS_MAX`].
 #[derive(Debug, Default)]
@@ -72,13 +69,18 @@ pub fn draw_dump(
     if lock().full() {
         return None;
     }
-    // The last pipeline command is the fold's pipeline, as no command
-    // clears it in `Bound::apply`; finding it from the end spares a whole
-    // fold for each draw of a dumped description.
-    let pipeline = recording.commands().iter().rev().find_map(|c| match c {
-        Command::Pipeline(p) => Some(*p),
-        _ => None,
-    })?;
+    // The last pipeline command is the fold's pipeline: a bind sets it and
+    // an undescribed bind (`NoPipeline`) clears it, in `Bound::apply`;
+    // finding it from the end spares a whole fold for each draw of a
+    // dumped description.
+    let last = recording
+        .commands()
+        .iter()
+        .rev()
+        .find(|c| matches!(c, Command::Pipeline(_) | Command::NoPipeline));
+    let Some(Command::Pipeline(pipeline)) = last else {
+        return None;
+    };
     let number = lock().admit(pipeline.description)?;
     let bound = Bound::fold(recording.commands());
     let refusal = match draw_refusal(&bound, instances, start_vertex, start_instance) {
@@ -243,24 +245,9 @@ fn words(bytes: &[u8], show: fn([u8; WORD_BYTES]) -> String) -> String {
         .join(" ")
 }
 
-/// The little-endian u64 at `at` in `bytes`, which callers size to hold it.
-fn u64_at(bytes: &[u8], at: usize) -> u64 {
-    bytes
-        .get(at..at + 8)
-        .and_then(|b| b.try_into().ok())
-        .map_or(0, u64::from_le_bytes)
-}
-
-/// The little-endian u32 at `at` in `bytes`, which callers size to hold it.
-fn u32_at(bytes: &[u8], at: usize) -> u32 {
-    bytes
-        .get(at..at + WORD_BYTES)
-        .and_then(|b| b.try_into().ok())
-        .map_or(0, u32::from_le_bytes)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::fixtures::le;
     use super::super::{Pipeline, RenderTargets};
     use super::*;
 
@@ -269,10 +256,6 @@ mod tests {
             description,
             state_carried: false,
         })
-    }
-
-    fn le<T: Copy, const N: usize>(values: &[T], bytes: fn(T) -> [u8; N]) -> Vec<u8> {
-        values.iter().flat_map(|&v| bytes(v)).collect()
     }
 
     fn dump(dumps: &Mutex<Dumps>, r: &Recording) -> Option<Vec<String>> {
@@ -307,6 +290,15 @@ mod tests {
         assert_eq!(
             lines[1],
             format!("draw dump 2 of {DUMPS_MAX}: pipeline: description 8, state carried false")
+        );
+        r.push(Command::NoPipeline);
+        r.push(Command::GraphicsRootSignature(4));
+        let fresh = Mutex::new(Dumps::new());
+        assert_eq!(dump(&fresh, &r), None, "an undescribed bind unbinds");
+        assert_eq!(
+            fresh.lock().unwrap().admit(8),
+            Some(1),
+            "and admits nothing"
         );
         let mut full = Dumps::new();
         for description in 0..DUMPS_MAX {
