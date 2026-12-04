@@ -1,8 +1,8 @@
 //! The bounded draw dump (docs/shader-draw-form.md §9.9 step 6): for the
 //! first [`DUMPS_MAX`] distinct pipeline descriptions drawn, the draw's
 //! numbers, why it would be refused, and the state bound before it, as
-//! log lines. The topology, the root views and the compute root tables
-//! come last, so the earlier lines keep their places.
+//! log lines. The topology, the root views, the compute root tables and
+//! the root constants come last, so the earlier lines keep their places.
 //!
 //! Root view and vertex buffer addresses are logged with the committed
 //! region that holds them, as the run's GPU memory names it
@@ -11,9 +11,9 @@
 //! later frames.
 
 use super::{
-    draw_refusal, u32_at, u64_at, Bound, Command, Recording, Refusal, Span, Topology,
-    BLEND_FACTOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES, VERTEX_BUFFER_VIEW_BYTES, VIEWPORT_BYTES,
-    WORD_BYTES,
+    draw_refusal, indexed_draw_refusal, u32_at, u64_at, Bound, Command, Recording, Refusal, Span,
+    Topology, BLEND_FACTOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES, VERTEX_BUFFER_VIEW_BYTES,
+    VIEWPORT_BYTES, WORD_BYTES,
 };
 use anaconda_pipeline::TOPOLOGY_TRIANGLE;
 use std::collections::BTreeMap;
@@ -87,22 +87,24 @@ impl Dumps {
     }
 }
 
-/// The dump of a draw of these numbers at the end of `recording`, when
+/// The dump of `draw`, a [`Command::Draw`] or [`Command::DrawIndexed`], at
+/// the end of `recording`, when
 /// `dumps` admits the description of the pipeline bound there; `None` for
-/// a draw with no pipeline, an already dumped description, and every draw
-/// once the dumps are spent. One line for each group of state; `region`
+/// a draw with no pipeline, an already dumped description, every draw
+/// once the dumps are spent, and a command that is no draw. One line for each group of state; `region`
 /// names the committed region of an address (`GpuMemory::region`). `dumps`
 /// is locked only to check, admit and keep the root views, so draws on
 /// other lists do not wait on this one's scan, fold or formatting.
 pub fn draw_dump(
     dumps: &Mutex<Dumps>,
     recording: &Recording,
-    vertices: u32,
-    instances: u32,
-    start_vertex: u32,
-    start_instance: u32,
+    draw: Command,
     region: impl Fn(u64) -> Option<(u64, u64)>,
 ) -> Option<Vec<String>> {
+    let indexed = matches!(draw, Command::DrawIndexed { .. });
+    if !indexed && !matches!(draw, Command::Draw { .. }) {
+        return None;
+    }
     let lock = || dumps.lock().unwrap_or_else(PoisonError::into_inner);
     // Only spares the scan once the dumps are spent; `admit` is the guard.
     if lock().full() {
@@ -124,12 +126,8 @@ pub fn draw_dump(
     let bound = Bound::fold(recording.commands());
     lock().keep_views(bound.graphics_views.values().copied());
     let marked = recording.marked_before(recording.commands().len());
-    let refusal = replay_refusal(
-        marked,
-        draw_refusal(&bound, instances, start_vertex, start_instance),
-        &bound,
-        pipeline.topology_type,
-    );
+    let (numbers, refused) = numbers(&bound, draw);
+    let refusal = replay_refusal(marked, refused, &bound, pipeline.topology_type, indexed);
     let targets = &bound.render_targets;
     let handles = match targets.handles {
         None => "none".to_string(),
@@ -138,10 +136,7 @@ pub fn draw_dump(
         }),
     };
     let lines = [
-        format!(
-            "draw: {vertices} vertices, {instances} instances, start vertex \
-             {start_vertex}, start instance {start_instance}; {refusal}"
-        ),
+        format!("{numbers}; {refusal}"),
         format!(
             "pipeline: description {}, state carried {}",
             pipeline.description, pipeline.state_carried
@@ -187,6 +182,7 @@ pub fn draw_dump(
         ),
         root_views(&bound.graphics_views, &region),
         format!("compute root tables: {}", by_index(&bound.compute_tables)),
+        root_constants(recording, &bound),
     ];
     Some(
         lines
@@ -194,6 +190,39 @@ pub fn draw_dump(
             .map(|line| format!("draw dump {number} of {DUMPS_MAX}: {line}"))
             .collect(),
     )
+}
+
+/// The draw line's numbers for `draw`, and the reason the draw rules
+/// refuse it with `bound`, if any.
+fn numbers(bound: &Bound, draw: Command) -> (String, Option<Refusal>) {
+    match draw {
+        Command::DrawIndexed {
+            indices,
+            instances,
+            start_index,
+            base_vertex,
+            start_instance,
+        } => (
+            format!(
+                "indexed draw: {indices} indices, {instances} instances, start index \
+                 {start_index}, base vertex {base_vertex}, start instance {start_instance}"
+            ),
+            indexed_draw_refusal(bound, instances, base_vertex, start_instance),
+        ),
+        Command::Draw {
+            vertices,
+            instances,
+            start_vertex,
+            start_instance,
+        } => (
+            format!(
+                "draw: {vertices} vertices, {instances} instances, start vertex \
+                 {start_vertex}, start instance {start_instance}"
+            ),
+            draw_refusal(bound, instances, start_vertex, start_instance),
+        ),
+        _ => (String::new(), None),
+    }
 }
 
 /// An id or handle as logged, `none` for none.
@@ -213,12 +242,14 @@ fn tables(bound: &Bound) -> String {
 /// whatever the payloads hold (`replay::Unresolved`), in the decode's
 /// order: first the slot of a list call before it that was not recorded
 /// (`marked`), then `draw_refusal`'s reason (`refused`), then the rest.
-/// `topology_type` is the bound pipeline's.
+/// `topology_type` is the bound pipeline's; an `indexed` draw that passes
+/// every other check is refused for its index buffer.
 fn replay_refusal(
     marked: Option<usize>,
     refused: Option<Refusal>,
     bound: &Bound,
     topology_type: u32,
+    indexed: bool,
 ) -> String {
     if let Some(slot) = marked {
         return format!("refused: list method {slot} was not recorded before it");
@@ -235,6 +266,10 @@ fn replay_refusal(
         Some(Topology::TriangleList) if !bound.graphics_views.is_empty() => {
             "refused: root view bound".to_string()
         }
+        Some(Topology::TriangleList) if !bound.graphics_constants.is_empty() => {
+            "refused: root constants bound".to_string()
+        }
+        Some(Topology::TriangleList) if indexed => "refused: no index buffer is bound".to_string(),
         Some(Topology::TriangleList) => "not refused".to_string(),
     }
 }
@@ -269,6 +304,23 @@ fn root_views(views: &BTreeMap<u32, u64>, region: &impl Fn(u64) -> Option<(u64, 
         .iter()
         .map(|(index, &address)| format!("{index}={}", located(address, region)));
     format!("root views: {}", capped(shown, views.len()))
+}
+
+/// The root constants line: each index's last set constants as u32s.
+fn root_constants(recording: &Recording, bound: &Bound) -> String {
+    if bound.graphics_constants.is_empty() {
+        return "root constants: none".to_string();
+    }
+    let shown = bound.graphics_constants.iter().map(|(index, &span)| {
+        let values = recording
+            .bytes(span)
+            .map_or_else(|| "unreadable".to_string(), u32s);
+        format!("{index}=[{values}]")
+    });
+    format!(
+        "root constants: {}",
+        capped(shown, bound.graphics_constants.len())
+    )
 }
 
 /// The vertex buffers line: each bound slot's address, located, size and
@@ -343,6 +395,11 @@ fn f32s(bytes: &[u8]) -> String {
     words(bytes, |w| f32::from_le_bytes(w).to_string())
 }
 
+/// `bytes` as little-endian u32s.
+fn u32s(bytes: &[u8]) -> String {
+    words(bytes, |w| u32::from_le_bytes(w).to_string())
+}
+
 /// `bytes` as little-endian i32s.
 fn i32s(bytes: &[u8]) -> String {
     words(bytes, |w| i32::from_le_bytes(w).to_string())
@@ -358,7 +415,7 @@ fn words(bytes: &[u8], show: fn([u8; WORD_BYTES]) -> String) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::fixtures::le;
+    use super::super::fixtures::{indexed, le};
     use super::super::{Pipeline, RenderTargets};
     use super::*;
 
@@ -371,8 +428,15 @@ mod tests {
     }
 
     fn dump(dumps: &Mutex<Dumps>, r: &Recording) -> Option<Vec<String>> {
-        draw_dump(dumps, r, 3, 1, 0, 0, |_| None)
+        draw_dump(dumps, r, DRAW, |_| None)
     }
+
+    const DRAW: Command = Command::Draw {
+        vertices: 3,
+        instances: 1,
+        start_vertex: 0,
+        start_instance: 0,
+    };
 
     #[test]
     fn each_description_is_dumped_once_and_only_the_first_sixteen() {
@@ -452,6 +516,8 @@ mod tests {
         for (index, address) in [(1, 0x3000), (0, 0x1100)] {
             r.push(Command::GraphicsRootView { index, address });
         }
+        let values = r.copy(&le(&[0u32, 7], u32::to_le_bytes)).unwrap();
+        r.push(Command::GraphicsRootConstants { index: 2, values });
         r.push(Command::ComputeRootSignature(0x60));
         for (index, handle) in [(1, 0x90), (0, 0x70)] {
             r.push(Command::ComputeRootTable { index, handle });
@@ -462,7 +528,13 @@ mod tests {
                 .contains(&address)
                 .then_some((0x1000, 0x200))
         };
-        let lines = draw_dump(&Mutex::new(Dumps::new()), &r, 6, 2, 0, 0, region).unwrap();
+        let draw = Command::Draw {
+            vertices: 6,
+            instances: 2,
+            start_vertex: 0,
+            start_instance: 0,
+        };
+        let lines = draw_dump(&Mutex::new(Dumps::new()), &r, draw, region).unwrap();
         let prefix = format!("draw dump 1 of {DUMPS_MAX}: ");
         let lines: Vec<&str> = lines
             .iter()
@@ -485,6 +557,7 @@ mod tests {
                 "topology: rectangle list",
                 "root views: 0=0x1100 (region 0x1000 length 0x200) 1=0x3000 (not tracked)",
                 "compute root tables: 0=0x70 1=0x90",
+                "root constants: 2=[0 7]",
             ]
         );
     }
@@ -513,6 +586,7 @@ mod tests {
         assert_eq!(tail(10), "topology: not set");
         assert_eq!(tail(11), "root views: none");
         assert_eq!(tail(12), "compute root tables: none");
+        assert_eq!(tail(13), "root constants: none");
     }
 
     #[test]
@@ -589,23 +663,26 @@ mod tests {
         let line = anaconda_pipeline::TOPOLOGY_LINE;
         let mut bound = Bound::default();
         assert_eq!(
-            replay_refusal(None, None, &bound, triangle),
+            replay_refusal(None, None, &bound, triangle, false),
             "refused: no topology set"
         );
         bound.apply(Command::Topology(Topology::RectangleList));
         assert_eq!(
-            replay_refusal(None, None, &bound, triangle),
+            replay_refusal(None, None, &bound, triangle, false),
             "refused: rectangle list"
         );
         // A rectangle list is named over the pipeline's type.
         assert_eq!(
-            replay_refusal(None, None, &bound, line),
+            replay_refusal(None, None, &bound, line, false),
             "refused: rectangle list"
         );
         bound.apply(Command::Topology(Topology::TriangleList));
-        assert_eq!(replay_refusal(None, None, &bound, triangle), "not refused");
         assert_eq!(
-            replay_refusal(None, None, &bound, line),
+            replay_refusal(None, None, &bound, triangle, false),
+            "not refused"
+        );
+        assert_eq!(
+            replay_refusal(None, None, &bound, line, false),
             "refused: pipeline topology type 2"
         );
         bound.apply(Command::GraphicsRootView {
@@ -613,17 +690,35 @@ mod tests {
             address: 0x1000,
         });
         assert_eq!(
-            replay_refusal(None, None, &bound, triangle),
+            replay_refusal(None, None, &bound, triangle, false),
             "refused: root view bound"
         );
         // The pipeline's type is named over a root view, as the decode does.
         assert_eq!(
-            replay_refusal(None, None, &bound, line),
+            replay_refusal(None, None, &bound, line, false),
             "refused: pipeline topology type 2"
+        );
+        // Root constants are named after a root view.
+        let values = Span { start: 0, len: 8 };
+        bound.apply(Command::GraphicsRootConstants { index: 1, values });
+        assert_eq!(
+            replay_refusal(None, None, &bound, triangle, false),
+            "refused: root view bound"
+        );
+        bound.apply(Command::GraphicsRootSignature(9));
+        bound.apply(Command::GraphicsRootConstants { index: 1, values });
+        assert_eq!(
+            replay_refusal(None, None, &bound, triangle, false),
+            "refused: root constants bound"
+        );
+        assert_eq!(
+            replay_refusal(None, None, &bound, triangle, true),
+            "refused: root constants bound",
+            "and before an index buffer"
         );
         bound.apply(Command::NoTopology);
         assert_eq!(
-            replay_refusal(None, None, &bound, triangle),
+            replay_refusal(None, None, &bound, triangle, false),
             "refused: no topology set"
         );
         // The draw's line carries it.
@@ -641,7 +736,7 @@ mod tests {
             depth: Some(0x50),
         }));
         r.push(Command::Topology(Topology::RectangleList));
-        let lines = draw_dump(&Mutex::new(Dumps::new()), &r, 3, 1, 0, 0, |_| None).unwrap();
+        let lines = draw_dump(&Mutex::new(Dumps::new()), &r, DRAW, |_| None).unwrap();
         assert!(lines[0].ends_with("; refused: rectangle list"), "{lines:?}");
     }
 
@@ -651,12 +746,12 @@ mod tests {
         let bound = Bound::default();
         let no_pipeline = Some(Refusal::NoPipeline);
         assert_eq!(
-            replay_refusal(Some(146), no_pipeline, &bound, triangle),
+            replay_refusal(Some(146), no_pipeline, &bound, triangle, false),
             "refused: list method 146 was not recorded before it",
             "the mark is named over every other reason"
         );
         assert_eq!(
-            replay_refusal(None, no_pipeline, &bound, triangle),
+            replay_refusal(None, no_pipeline, &bound, triangle, false),
             format!("refused: {}", Refusal::NoPipeline),
             "draw_refusal's reason is named over the decode's"
         );
@@ -671,6 +766,54 @@ mod tests {
             tail(&r).ends_with("; refused: list method 44 was not recorded before it"),
             "{}",
             tail(&r)
+        );
+    }
+
+    #[test]
+    fn an_indexed_draw_is_dumped_with_its_numbers_and_index_buffer() {
+        let mut r = Recording::new();
+        r.push(Command::Pipeline(Pipeline {
+            description: 5,
+            state_carried: true,
+            topology_type: TOPOLOGY_TRIANGLE,
+        }));
+        r.push(Command::GraphicsRootSignature(0x20));
+        r.push(Command::RenderTargets(RenderTargets {
+            depth: Some(0x50),
+            ..RenderTargets::default()
+        }));
+        r.push(Command::Topology(Topology::TriangleList));
+        let first =
+            |draw| draw_dump(&Mutex::new(Dumps::new()), &r, draw, |_| None).unwrap()[0].clone();
+        assert_eq!(
+            first(indexed(0, 0)),
+            format!(
+                "draw dump 1 of {DUMPS_MAX}: indexed draw: 6 indices, 1 instances, start index 8, \
+                 base vertex 0, start instance 0; refused: no index buffer is bound"
+            )
+        );
+        assert!(
+            first(indexed(-2, 0)).ends_with("; refused: base vertex -2, not 0"),
+            "the draw rules are named first"
+        );
+        assert!(first(DRAW).ends_with("; not refused"), "a draw needs none");
+        let triangle = TOPOLOGY_TRIANGLE;
+        let mut bound = Bound::default();
+        bound.apply(Command::Topology(Topology::TriangleList));
+        assert_eq!(
+            replay_refusal(None, None, &bound, triangle, true),
+            "refused: no index buffer is bound"
+        );
+        bound.apply(Command::NoTopology);
+        assert_eq!(
+            replay_refusal(None, None, &bound, triangle, true),
+            "refused: no topology set",
+            "the topology is named first"
+        );
+        let dispatch = Command::Dispatch { x: 1, y: 1, z: 1 };
+        assert_eq!(
+            draw_dump(&Mutex::new(Dumps::new()), &r, dispatch, |_| None),
+            None
         );
     }
 }

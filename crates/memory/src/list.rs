@@ -11,9 +11,9 @@
 //! trace side (§9.3). Slot numbers below are the console list's; run 62 settled
 //! each one on the trace side. `anaconda-api` serves slots 21, 22, 23, 25
 //! and 50, whose call sites run 63 read, 32, 33, 34 and 52, whose call
-//! sites run 68 read, 12 and 48, whose call sites run 69 read, and 14, 20,
-//! 35 and 44, whose call sites run 78 read; the others are not served
-//! until their call site is read (§9.2).
+//! sites run 68 read, 12 and 48, whose call sites run 69 read, 14, 20,
+//! 35 and 44, whose call sites run 78 read, and 13 and 40, whose call
+//! sites run 83 read; the others are not served until their call site is read (§9.2).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -72,6 +72,13 @@ pub const DISPATCH_GROUPS_MAX: u32 = 65535;
 /// The most parameters a root signature holds: D3D12 caps it at 64 dwords
 /// and each parameter costs at least one.
 pub const ROOT_PARAMETERS_MAX: u32 = 64;
+
+/// The most 32-bit root constants one call sets: a root signature holds at
+/// most 64 dwords.
+pub const ROOT_CONSTANTS_MAX: u32 = 64;
+
+/// The bytes of one 32-bit root constant.
+pub const ROOT_CONSTANT_BYTES: usize = WORD_BYTES;
 
 /// A byte range in a [`Recording`]'s arena.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -178,6 +185,17 @@ pub enum Command {
         start_vertex: u32,
         start_instance: u32,
     },
+    /// Slot 13, `DrawIndexedInstanced(u32 indices, u32 instances, u32 start
+    /// index, i32 base vertex, u32 start instance)`, the last two in stack
+    /// words. Work, as [`Command::Draw`] is; replay refuses it while no
+    /// index buffer can be bound (slot 47 is not served).
+    DrawIndexed {
+        indices: u32,
+        instances: u32,
+        start_index: u32,
+        base_vertex: i32,
+        start_instance: u32,
+    },
     /// Slot 14, `Dispatch(u32 x, u32 y, u32 z)`: the thread group counts,
     /// each 1 to [`DISPATCH_GROUPS_MAX`]. A dispatch is work, not bound
     /// state; replay refuses it until compute work is replayed.
@@ -220,6 +238,10 @@ pub enum Command {
     /// unordered access view is the root signature's to say, and its byte
     /// size is not passed, so replay refuses a draw that has one bound.
     GraphicsRootView { index: u32, address: u64 },
+    /// Slot 40 (PC slot 36), `SetGraphicsRoot32BitConstants(u32 index, u32
+    /// count, *const u32, u32 offset)`, at offset 0, the only one served:
+    /// the constants, [`ROOT_CONSTANT_BYTES`] each, copied at the call.
+    GraphicsRootConstants { index: u32, values: Span },
     /// Slot 48 (PC slot 44), `IASetVertexBuffers(u32 start, u32 count,
     /// *const D3D12_VERTEX_BUFFER_VIEW)`: `count` views of
     /// [`VERTEX_BUFFER_VIEW_BYTES`], or `None` to unbind `count` slots.
@@ -328,10 +350,23 @@ impl Recording {
         &self.commands
     }
 
+    /// The graphics root signature's id the last slot 34 call bound.
+    pub fn graphics_root_signature(&self) -> Option<u64> {
+        self.commands.iter().rev().find_map(|c| match c {
+            Command::GraphicsRootSignature(id) => Some(*id),
+            _ => None,
+        })
+    }
+
     /// How many draws and dispatches are recorded: the work that is
     /// dropped when the recording is never executed.
     pub fn work(&self) -> u64 {
-        let work = |c: &&Command| matches!(c, Command::Draw { .. } | Command::Dispatch { .. });
+        let work = |c: &&Command| {
+            matches!(
+                c,
+                Command::Draw { .. } | Command::DrawIndexed { .. } | Command::Dispatch { .. }
+            )
+        };
         self.commands.iter().filter(work).count() as u64
     }
 
@@ -366,6 +401,10 @@ pub struct Bound {
     /// Graphics root views slot 44 bound, by root parameter index: each
     /// view's GPU virtual address. An index holds a table or a view.
     pub graphics_views: BTreeMap<u32, u64>,
+    /// Graphics root constants slot 40 set, by root parameter index: the
+    /// last call's span, not the merged parameter. An index holds a table,
+    /// a view or constants.
+    pub graphics_constants: BTreeMap<u32, Span>,
     /// Compute root descriptor tables slot 35 bound, by root parameter
     /// index.
     pub compute_tables: BTreeMap<u32, u64>,
@@ -417,21 +456,32 @@ impl Bound {
                 if self.graphics_root_signature != Some(id) {
                     self.graphics_tables.clear();
                     self.graphics_views.clear();
+                    self.graphics_constants.clear();
                 }
                 self.graphics_root_signature = Some(id);
             }
             Command::ComputeRootTable { index, handle } => {
                 self.compute_tables.insert(index, handle);
             }
-            // A root parameter is a table or a view, so the last bind at
-            // an index replaces the other kind there.
+            // A root parameter is a table, a view or constants, so the last
+            // bind at an index replaces the other kinds there.
             Command::GraphicsRootTable { index, handle } => {
                 self.graphics_views.remove(&index);
+                self.graphics_constants.remove(&index);
                 self.graphics_tables.insert(index, handle);
             }
             Command::GraphicsRootView { index, address } => {
                 self.graphics_tables.remove(&index);
+                self.graphics_constants.remove(&index);
                 self.graphics_views.insert(index, address);
+            }
+            // shortcut: a shorter later call replaces the whole span, where
+            // D3D12 keeps the parameter's dwords past its count; merge them
+            // before replay binds constants from here.
+            Command::GraphicsRootConstants { index, values } => {
+                self.graphics_tables.remove(&index);
+                self.graphics_views.remove(&index);
+                self.graphics_constants.insert(index, values);
             }
             Command::VertexBuffers {
                 start,
@@ -439,8 +489,10 @@ impl Bound {
                 views,
             } => self.bind_vertex_buffers(start, count, views),
             Command::RenderTargets(targets) => self.render_targets = targets,
-            Command::ClearRenderTarget { .. } | Command::Draw { .. } | Command::Dispatch { .. } => {
-            }
+            Command::ClearRenderTarget { .. }
+            | Command::Draw { .. }
+            | Command::DrawIndexed { .. }
+            | Command::Dispatch { .. } => {}
         }
     }
 
@@ -478,6 +530,10 @@ pub enum Refusal {
     /// A start vertex other than 0 (§4: whether the console's index
     /// includes it is not established).
     StartVertex(u32),
+    /// An indexed draw's base vertex other than 0: every logged call passes
+    /// 0, and as with the start vertex, whether the console's index
+    /// includes it is not established.
+    BaseVertex(i32),
     /// More than one instance (§4).
     Instances(u32),
     /// A start instance other than 0, refused with instances (§4).
@@ -494,6 +550,7 @@ impl fmt::Display for Refusal {
             }
             Refusal::NoTargets => write!(f, "no render or depth target is bound"),
             Refusal::StartVertex(v) => write!(f, "start vertex {v}, not 0"),
+            Refusal::BaseVertex(v) => write!(f, "base vertex {v}, not 0"),
             Refusal::Instances(n) => write!(f, "{n} instances, more than one"),
             Refusal::StartInstance(i) => write!(f, "start instance {i}, not 0"),
         }
@@ -530,6 +587,22 @@ pub fn draw_refusal(
     }
 }
 
+/// Why an indexed draw from `base_vertex` cannot be made with `bound`, or
+/// `None` when the bound state can make it; the index buffer is replay's
+/// to check. The rules are [`draw_refusal`]'s, the base vertex in place of
+/// the start vertex, checked after the instances.
+pub fn indexed_draw_refusal(
+    bound: &Bound,
+    instances: u32,
+    base_vertex: i32,
+    start_instance: u32,
+) -> Option<Refusal> {
+    match draw_refusal(bound, instances, 0, start_instance) {
+        None if base_vertex != 0 => Some(Refusal::BaseVertex(base_vertex)),
+        why => why,
+    }
+}
+
 /// The little-endian u64 at `at` in `bytes`, which callers size to hold it.
 fn u64_at(bytes: &[u8], at: usize) -> u64 {
     bytes
@@ -549,14 +622,29 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
 /// What the tests of this module's children share.
 #[cfg(test)]
 mod fixtures {
+    use super::Command;
+
     /// `values` as little-endian payload bytes, `bytes` turning each.
     pub fn le<T: Copy, const N: usize>(values: &[T], bytes: fn(T) -> [u8; N]) -> Vec<u8> {
         values.iter().flat_map(|&v| bytes(v)).collect()
+    }
+
+    /// An indexed draw of one instance, as the title's one call site makes
+    /// it, from `base_vertex` and `start_instance`.
+    pub fn indexed(base_vertex: i32, start_instance: u32) -> Command {
+        Command::DrawIndexed {
+            indices: 6,
+            instances: 1,
+            start_index: 8,
+            base_vertex,
+            start_instance,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::fixtures::indexed;
     use super::*;
 
     const PIPELINE: Pipeline = Pipeline {
@@ -681,6 +769,59 @@ mod tests {
     }
 
     #[test]
+    fn root_constants_hold_their_index_until_the_root_signature_changes() {
+        let mut r = Recording::new();
+        assert_eq!(r.graphics_root_signature(), None);
+        r.push(Command::GraphicsRootSignature(1));
+        r.push(Command::ComputeRootSignature(7));
+        r.push(Command::GraphicsRootSignature(2));
+        r.push(Command::ComputeRootSignature(8));
+        assert_eq!(
+            r.graphics_root_signature(),
+            Some(2),
+            "the last graphics one"
+        );
+        let values = r.copy(&[0; 2 * ROOT_CONSTANT_BYTES]).unwrap();
+        let constants = Command::GraphicsRootConstants { index: 1, values };
+        let mut bound = Bound::default();
+        bound.apply(Command::GraphicsRootSignature(1));
+        bound.apply(Command::GraphicsRootView {
+            index: 1,
+            address: 0x1000,
+        });
+        bound.apply(Command::GraphicsRootTable {
+            index: 0,
+            handle: 0x40,
+        });
+        bound.apply(constants);
+        assert!(bound.graphics_views.is_empty(), "constants replace a view");
+        assert_eq!(bound.graphics_constants, BTreeMap::from([(1, values)]));
+        assert_eq!(bound.graphics_tables.len(), 1, "not at another index");
+        for replace in [
+            Command::GraphicsRootTable {
+                index: 1,
+                handle: 0x40,
+            },
+            Command::GraphicsRootView {
+                index: 1,
+                address: 0x2000,
+            },
+        ] {
+            let mut after = bound.clone();
+            after.apply(replace);
+            assert!(after.graphics_constants.is_empty(), "{replace:?}");
+        }
+        bound.apply(Command::GraphicsRootSignature(1));
+        assert_eq!(
+            bound.graphics_constants.len(),
+            1,
+            "the same signature keeps"
+        );
+        bound.apply(Command::GraphicsRootSignature(2));
+        assert!(bound.graphics_constants.is_empty(), "a new signature drops");
+    }
+
+    #[test]
     fn only_the_two_proven_topologies_are_named_and_the_last_wins() {
         assert_eq!(
             Topology::of(Topology::TRIANGLE_LIST_VALUE),
@@ -719,7 +860,8 @@ mod tests {
             start_instance: 0,
         });
         r.push(dispatch);
-        assert_eq!(r.work(), 3);
+        r.push(indexed(0, 0));
+        assert_eq!(r.work(), 4);
         r.clear();
         assert_eq!(r.work(), 0);
     }
@@ -828,7 +970,36 @@ mod tests {
             start_vertex: 4,
             start_instance: 5,
         });
+        after.apply(indexed(0, 0));
         assert_eq!(after, bound);
+    }
+
+    #[test]
+    fn an_indexed_draw_is_refused_by_the_draw_rules_and_its_base_vertex() {
+        let (_, bound) = drawable();
+        assert_eq!(indexed_draw_refusal(&bound, 1, 0, 0), None);
+        assert_eq!(
+            indexed_draw_refusal(&bound, 1, -3, 0),
+            Some(Refusal::BaseVertex(-3))
+        );
+        assert_eq!(
+            indexed_draw_refusal(&bound, 2, -3, 0),
+            Some(Refusal::Instances(2)),
+            "the instances are named first"
+        );
+        assert_eq!(
+            indexed_draw_refusal(&bound, 1, 0, 1),
+            Some(Refusal::StartInstance(1))
+        );
+        let without_pipeline = Bound {
+            pipeline: None,
+            ..bound
+        };
+        assert_eq!(
+            indexed_draw_refusal(&without_pipeline, 1, 5, 0),
+            Some(Refusal::NoPipeline)
+        );
+        assert_eq!(Refusal::BaseVertex(-3).to_string(), "base vertex -3, not 0");
     }
 
     #[test]

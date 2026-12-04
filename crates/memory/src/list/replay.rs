@@ -22,15 +22,19 @@
 //! triangle list under a pipeline of another topology type
 //! ([`Unresolved::TopologyType`]), and a draw with a graphics root view
 //! bound ([`Unresolved::RootView`]), whose kind and size the recording
-//! does not hold.
+//! does not hold, or with graphics root constants bound
+//! ([`Unresolved::RootConstants`]), which the replay's root signature has
+//! no parameter for. An indexed draw (slot 13) is refused for
+//! [`Unresolved::IndexBuffer`] once everything else decodes: slot 47,
+//! which binds the index buffer, is not served, so no recording names one.
 //!
 //! Vertex buffer views are not decoded: no host consumer exists until the
 //! shader's memory and launch inputs are built (§9.9 steps 7 and 8).
 
 use super::{
-    draw_refusal, u32_at, u64_at, Bound, Command, Recording, Span, Topology, BLEND_FACTOR_BYTES,
-    CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES, RENDER_TARGETS_MAX, VIEWPORTS_MAX,
-    VIEWPORT_BYTES, WORD_BYTES,
+    draw_refusal, indexed_draw_refusal, u32_at, u64_at, Bound, Command, Recording, Span, Topology,
+    BLEND_FACTOR_BYTES, CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES, RENDER_TARGETS_MAX,
+    VIEWPORTS_MAX, VIEWPORT_BYTES, WORD_BYTES,
 };
 use anaconda_pipeline::TOPOLOGY_TRIANGLE;
 
@@ -78,6 +82,14 @@ pub enum Unresolved {
     /// A graphics root view is bound (slot 44): its kind and byte size are
     /// not recorded, so nothing can be bound for it.
     RootView,
+    /// Graphics root constants are bound (slot 40): the replay's root
+    /// signature has no constants parameter and the translated shaders do
+    /// not read them, so a draw would run without them.
+    RootConstants,
+    /// An indexed draw with no index buffer bound: slot 47, which binds
+    /// one, is not served, so every indexed draw is refused for this once
+    /// the rest of it decodes.
+    IndexBuffer,
     /// A dispatch: nothing replays compute work yet.
     Compute,
     /// This GPU replays nothing, or a host graphics call failed (logged).
@@ -233,7 +245,9 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host) -> Executed {
         for (index, &command) in recording.commands().iter().enumerate() {
             let marked = recording.marked_before(index).is_some();
             match command {
-                Command::Draw { .. } if marked => executed.draws_refused.add(Unresolved::Marked),
+                Command::Draw { .. } | Command::DrawIndexed { .. } if marked => {
+                    executed.draws_refused.add(Unresolved::Marked)
+                }
                 Command::ClearRenderTarget { .. } if marked => {
                     executed.clears_refused.add(Unresolved::Marked)
                 }
@@ -255,6 +269,18 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host) -> Executed {
                         Err(why) => executed.draws_refused.add(why),
                     }
                 }
+                Command::DrawIndexed {
+                    indices,
+                    instances,
+                    base_vertex,
+                    start_instance,
+                    ..
+                } => executed.draws_refused.add(indexed_unresolved(
+                    recording,
+                    &bound,
+                    [indices, instances, start_instance],
+                    base_vertex,
+                )),
                 Command::ClearRenderTarget {
                     handle,
                     color,
@@ -331,6 +357,9 @@ fn decode_draw(
     if !bound.graphics_views.is_empty() {
         return Err(Unresolved::RootView);
     }
+    if !bound.graphics_constants.is_empty() {
+        return Err(Unresolved::RootConstants);
+    }
     Ok(Draw {
         description: pipeline.description,
         vertices,
@@ -345,6 +374,26 @@ fn decode_draw(
             .collect(),
         depth: targets.depth,
     })
+}
+
+/// Why the indexed draw of `numbers` (indices, instances, start instance)
+/// from `base_vertex` cannot be made with `bound`: the first reason the
+/// draw's state gives, as for a draw, or else that no index buffer is
+/// bound. Its index buffer is the last thing missing, so the dump and the
+/// counts name every other gap first.
+fn indexed_unresolved(
+    recording: &Recording,
+    bound: &Bound,
+    [indices, instances, start_instance]: [u32; 3],
+    base_vertex: i32,
+) -> Unresolved {
+    if indexed_draw_refusal(bound, instances, base_vertex, start_instance).is_some() {
+        return Unresolved::State;
+    }
+    match decode_draw(recording, bound, [indices, instances, 0, start_instance]) {
+        Err(why) => why,
+        Ok(_) => Unresolved::IndexBuffer,
+    }
 }
 
 /// The clear of the whole target at `handle`, or why it cannot be decoded.
@@ -414,7 +463,7 @@ fn scissor_valid(&[left, top, right, bottom]: &[i32; 4]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::fixtures::le;
+    use super::super::fixtures::{indexed, le};
     use super::super::{Pipeline, RenderTargets};
     use super::*;
     use anaconda_pipeline::TOPOLOGY_LINE;
@@ -549,6 +598,8 @@ mod tests {
             Unresolved::Targets,
             Unresolved::Arguments,
             Unresolved::RootView,
+            Unresolved::RootConstants,
+            Unresolved::IndexBuffer,
             Unresolved::Compute,
             Unresolved::Host,
         ];
@@ -831,6 +882,89 @@ mod tests {
         };
         for unbind in [table, Command::GraphicsRootSignature(5)] {
             let r = drawn(|_| vec![view, unbind]);
+            assert_eq!(replay(&[&r], &mut Fake::default()).draws_made, 1);
+        }
+    }
+
+    /// [`bound`], then `more`, then one indexed draw.
+    fn drawn_indexed(more: Vec<Command>, draw: Command) -> Recording {
+        let mut r = bound();
+        for command in more {
+            r.push(command);
+        }
+        r.push(draw);
+        r
+    }
+
+    #[test]
+    fn an_indexed_draw_is_refused_for_its_index_buffer_last() {
+        let whole = drawn_indexed(Vec::new(), indexed(0, 0));
+        assert_eq!(refusal(&whole), Unresolved::IndexBuffer);
+        // Every other reason is named over it, in the draw's order.
+        assert_eq!(
+            refusal(&drawn_indexed(Vec::new(), indexed(-1, 0))),
+            Unresolved::State,
+            "a base vertex"
+        );
+        assert_eq!(
+            refusal(&drawn_indexed(Vec::new(), indexed(0, 1))),
+            Unresolved::State,
+            "a start instance"
+        );
+        let mut marked = bound();
+        marked.mark(UNSERVED);
+        marked.push(indexed(-1, 0));
+        assert_eq!(refusal(&marked), Unresolved::Marked);
+        let view = Command::GraphicsRootView {
+            index: 0,
+            address: 0x1000,
+        };
+        assert_eq!(
+            refusal(&drawn_indexed(vec![view], indexed(0, 0))),
+            Unresolved::RootView
+        );
+        assert_eq!(
+            refusal(&drawn_indexed(vec![Command::NoTopology], indexed(0, 0))),
+            Unresolved::Topology
+        );
+        let mut unset = bound();
+        unset.commands.remove(1);
+        unset.push(indexed(0, 0));
+        assert_eq!(refusal(&unset), Unresolved::Unset);
+    }
+
+    #[test]
+    fn a_draw_with_root_constants_bound_is_refused_by_name() {
+        let constants = |r: &mut Recording| Command::GraphicsRootConstants {
+            index: 1,
+            values: r.copy(&[0; 8]).unwrap(),
+        };
+        assert_eq!(
+            refusal(&drawn(|r| vec![constants(r)])),
+            Unresolved::RootConstants
+        );
+        // A root view is named over it.
+        let view = Command::GraphicsRootView {
+            index: 0,
+            address: 0x1000,
+        };
+        assert_eq!(
+            refusal(&drawn(|r| vec![constants(r), view])),
+            Unresolved::RootView
+        );
+        // And it is named over an indexed draw's index buffer.
+        let mut r = bound();
+        let command = constants(&mut r);
+        r.push(command);
+        r.push(indexed(0, 0));
+        assert_eq!(refusal(&r), Unresolved::RootConstants);
+        // A table bound over it, or a new root signature, unbinds it.
+        let table = Command::GraphicsRootTable {
+            index: 1,
+            handle: 0x40,
+        };
+        for unbind in [table, Command::GraphicsRootSignature(5)] {
+            let r = drawn(|r| vec![constants(r), unbind]);
             assert_eq!(replay(&[&r], &mut Fake::default()).draws_made, 1);
         }
     }
