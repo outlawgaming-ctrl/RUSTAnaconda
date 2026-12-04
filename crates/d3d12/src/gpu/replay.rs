@@ -109,9 +109,13 @@ pub struct Pipeline {
 /// [`draw::root_signature`](super::draw::root_signature).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Arguments {
-    /// The title's memory, read at [`MEMORY_ROOT`].
+    /// The one region of title memory the draw reads, its dwords raw,
+    /// read at [`MEMORY_ROOT`]: an address in the buffer placed over that
+    /// region's allocation (`TitleHeaps::use_at`).
     pub memory: u64,
-    /// The launch block, read at [`LAUNCH_ROOT`].
+    /// The launch block (`anaconda_shader::Layout::launch`), read at
+    /// [`LAUNCH_ROOT`]: its tail says which console addresses `memory`
+    /// holds and how many dwords.
     pub launch: u64,
     /// The vertex entry's stop counters, written at [`VERTEX_STOPS_ROOT`].
     pub vertex_stops: u64,

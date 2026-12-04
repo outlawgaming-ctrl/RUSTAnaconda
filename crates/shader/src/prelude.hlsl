@@ -12,9 +12,13 @@
 // Where the wave's state is (`ld`, `st`) comes before this text: a buffer
 // of waves for the compute entry, the invocation's own array for a draw's.
 //
-// The memory every wave is given (see state.rs, memory_image): its base
-// address as a pair, its dwords' count, then the dwords.
+// The dwords of the one memory region every wave is given, raw (see
+// state.rs, memory_image): a buffer placed over title memory can be bound.
 StructuredBuffer<uint> memory : register(t0);
+// The launch block (see state.rs, Layout::launch): the scalar head a draw
+// launches its wave with, then the tail, which starts with the region's
+// header at LAUNCH_REGION: its base address as a pair, its dwords' count.
+StructuredBuffer<uint> launch : register(t1);
 
 // The destination's new value by lane, held until every lane has read.
 static uint lane_result[HELD];
@@ -83,14 +87,14 @@ uint2 add_pair(uint2 a, uint b)
 // dword-aligned, else 0 and 0. A uint2 address has no 64-bit arithmetic.
 uint2 mem_dword(uint2 address)
 {
-    uint2 base = uint2(memory[0], memory[1]);
+    uint2 base = uint2(launch[LAUNCH_REGION], launch[LAUNCH_REGION + 1u]);
     uint low = address.x - base.x;
     uint high = address.y - base.y - (address.x < base.x ? 1u : 0u);
     uint index = low / 4u;
-    bool given = high == 0u && (low & 3u) == 0u && index < memory[2];
+    bool given = high == 0u && (low & 3u) == 0u && index < launch[LAUNCH_REGION + 2u];
     // A root view has no bounds, and the compiler may run both sides of a
-    // branch, so the read itself never leaves the image.
-    uint value = memory[given ? 3u + index : 0u];
+    // branch, so the read itself never leaves the region.
+    uint value = memory[given ? index : 0u];
     return given ? uint2(value, 1u) : uint2(0u, 0u);
 }
 

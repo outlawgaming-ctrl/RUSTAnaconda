@@ -86,9 +86,11 @@ pub fn highest_level(device: &ID3D12Device) -> Result<D3D_FEATURE_LEVEL, String>
     Ok(data.MaxSupportedFeatureLevel)
 }
 
-/// The root signature of the draw entries: `memory` (t0) and `launch`
-/// (t1), SRVs in the root for both stages, and each stage's `stops`, a UAV
-/// in the root seen by that stage alone.
+/// The root signature of the draw entries: `memory` (t0), one region's
+/// dwords raw, so it can be a buffer placed over title memory, and
+/// `launch` (t1), whose tail holds that region's header; SRVs in the root
+/// for both stages; and each stage's `stops`, a UAV in the root seen by
+/// that stage alone.
 pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
     let parameter = |kind, register, visibility| D3D12_ROOT_PARAMETER {
         ParameterType: kind,
