@@ -687,6 +687,21 @@ fn filled_record(len: usize, code: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (record, tail)
 }
 
+#[test]
+fn the_user_sgpr_count_leaves_out_the_records_top_byte() {
+    // A third of the vertex records seen hold 0x04XX0004 here: the count is
+    // the low byte of the high half only.
+    let code = code(&[ENDPGM]);
+    let (mut record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
+    put(&mut record, USER_SGPRS_AT, 0x0409_0004);
+    let shader = evidence_of(&record, &code, &tail).unwrap();
+    assert_eq!(shader.evidence.user_sgprs(), Ok(9));
+    assert!(
+        evidence_line(&shader).contains("+0x14=04090004"),
+        "the raw field stays in the line"
+    );
+}
+
 fn evidence_of(record: &[u8], code: &[u8], tail: &[u8]) -> Result<ConsoleShader, ContainerError> {
     read(&container_of(&fssm_with(
         &[PIXEL_STAGE],
