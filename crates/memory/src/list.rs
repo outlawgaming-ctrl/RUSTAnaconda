@@ -12,7 +12,7 @@
 //! each one on the trace side. `anaconda-api` serves slots 21, 22, 23, 25
 //! and 50, whose call sites run 63 read, 32, 33, 34 and 52, whose call
 //! sites run 68 read, 12 and 48, whose call sites run 69 read, 14, 20,
-//! 35 and 44, whose call sites run 78 read, and 13 and 40, whose call
+//! 35 and 44, whose call sites run 78 read, and 13, 40 and 47, whose call
 //! sites run 83 read; the others are not served until their call site is read (§9.2).
 
 use std::collections::BTreeMap;
@@ -33,6 +33,10 @@ pub const DESCRIPTOR_HEAPS_MAX: usize = 2;
 /// The bytes of one `D3D12_VERTEX_BUFFER_VIEW`: a u64 address, a u32 size
 /// and a u32 stride.
 pub const VERTEX_BUFFER_VIEW_BYTES: usize = 16;
+
+/// The bytes of one `D3D12_INDEX_BUFFER_VIEW`: a u64 address, a u32 size
+/// and a u32 format.
+pub const INDEX_BUFFER_VIEW_BYTES: usize = 16;
 
 /// The bytes of one `D3D12_VIEWPORT`: six f32.
 pub const VIEWPORT_BYTES: usize = 24;
@@ -172,6 +176,81 @@ impl fmt::Display for Topology {
     }
 }
 
+/// An index format slot 47 binds: the two its one call site passes
+/// (run 78). Only R16 has logged calls (run 83), so only R16 is served.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexFormat {
+    /// `DXGI_FORMAT_R16_UINT`.
+    R16,
+    /// `DXGI_FORMAT_R32_UINT`.
+    R32,
+}
+
+impl IndexFormat {
+    /// `DXGI_FORMAT_R16_UINT`'s number.
+    pub const R16_VALUE: u32 = 0x39;
+    /// `DXGI_FORMAT_R32_UINT`'s number.
+    pub const R32_VALUE: u32 = 0x2a;
+
+    /// The format the view's `value` names, when it is the served one:
+    /// R16. R32 stays unserved, so it marks the list, until a run logs an
+    /// R32 view (§9.2 item 2).
+    pub fn of(value: u32) -> Option<IndexFormat> {
+        (value == Self::R16_VALUE).then_some(IndexFormat::R16)
+    }
+
+    /// The format's DXGI number.
+    pub fn value(self) -> u32 {
+        match self {
+            IndexFormat::R16 => Self::R16_VALUE,
+            IndexFormat::R32 => Self::R32_VALUE,
+        }
+    }
+
+    /// The bytes of one index.
+    pub fn bytes(self) -> u64 {
+        match self {
+            IndexFormat::R16 => 2,
+            IndexFormat::R32 => 4,
+        }
+    }
+}
+
+/// An index buffer view slot 47 binds, read from the title's 16 bytes at
+/// the call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexBuffer {
+    /// The buffer's GPU virtual address, as the title gave it.
+    pub address: u64,
+    /// The buffer's bytes, more than 0.
+    pub size: u32,
+    /// The index format.
+    pub format: IndexFormat,
+}
+
+impl IndexBuffer {
+    /// The view the [`INDEX_BUFFER_VIEW_BYTES`] of `view` hold, when its
+    /// format is served and its size is not 0; the address is the
+    /// caller's to check.
+    pub fn of_view(view: &[u8]) -> Option<IndexBuffer> {
+        if view.len() != INDEX_BUFFER_VIEW_BYTES {
+            return None;
+        }
+        let size = u32_at(view, 8);
+        Some(IndexBuffer {
+            address: u64_at(view, 0),
+            size: (size != 0).then_some(size)?,
+            format: IndexFormat::of(u32_at(view, 12))?,
+        })
+    }
+
+    /// Whether `indices` indices from `start_index` lie inside the buffer.
+    pub fn holds(&self, start_index: u32, indices: u32) -> bool {
+        let end = u64::from(start_index) + u64::from(indices);
+        end * self.format.bytes() <= u64::from(self.size)
+    }
+}
+
 /// One recorded list method. Handles and object identities are plain
 /// numbers the api side gives; payloads passed by pointer are [`Span`]s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,8 +266,8 @@ pub enum Command {
     },
     /// Slot 13, `DrawIndexedInstanced(u32 indices, u32 instances, u32 start
     /// index, i32 base vertex, u32 start instance)`, the last two in stack
-    /// words. Work, as [`Command::Draw`] is; replay refuses it while no
-    /// index buffer can be bound (slot 47 is not served).
+    /// words. Work, as [`Command::Draw`] is; replay refuses it with no
+    /// index buffer bound (slot 47), or with indices past the buffer.
     DrawIndexed {
         indices: u32,
         instances: u32,
@@ -242,6 +321,10 @@ pub enum Command {
     /// count, *const u32, u32 offset)`, at offset 0, the only one served:
     /// the constants, [`ROOT_CONSTANT_BYTES`] each, copied at the call.
     GraphicsRootConstants { index: u32, values: Span },
+    /// Slot 47 (PC slot 43), `IASetIndexBuffer(*const
+    /// D3D12_INDEX_BUFFER_VIEW)`: the view, or `None` for a null view,
+    /// which unbinds.
+    IndexBuffer(Option<IndexBuffer>),
     /// Slot 48 (PC slot 44), `IASetVertexBuffers(u32 start, u32 count,
     /// *const D3D12_VERTEX_BUFFER_VIEW)`: `count` views of
     /// [`VERTEX_BUFFER_VIEW_BYTES`], or `None` to unbind `count` slots.
@@ -413,6 +496,8 @@ pub struct Bound {
     /// Vertex buffer views, one [`VERTEX_BUFFER_VIEW_BYTES`] span each, by
     /// input slot.
     pub vertex_buffers: BTreeMap<u32, Span>,
+    /// The index buffer slot 47 bound.
+    pub index_buffer: Option<IndexBuffer>,
     /// The render and depth targets slot 50 bound.
     pub render_targets: RenderTargets,
     /// The viewports slot 21 set, 24 bytes each.
@@ -488,6 +573,7 @@ impl Bound {
                 count,
                 views,
             } => self.bind_vertex_buffers(start, count, views),
+            Command::IndexBuffer(buffer) => self.index_buffer = buffer,
             Command::RenderTargets(targets) => self.render_targets = targets,
             Command::ClearRenderTarget { .. }
             | Command::Draw { .. }
@@ -604,7 +690,7 @@ pub fn indexed_draw_refusal(
 }
 
 /// The little-endian u64 at `at` in `bytes`, which callers size to hold it.
-fn u64_at(bytes: &[u8], at: usize) -> u64 {
+pub fn u64_at(bytes: &[u8], at: usize) -> u64 {
     bytes
         .get(at..at + std::mem::size_of::<u64>())
         .and_then(|b| b.try_into().ok())
@@ -612,7 +698,7 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
 }
 
 /// The little-endian u32 at `at` in `bytes`, which callers size to hold it.
-fn u32_at(bytes: &[u8], at: usize) -> u32 {
+pub fn u32_at(bytes: &[u8], at: usize) -> u32 {
     bytes
         .get(at..at + WORD_BYTES)
         .and_then(|b| b.try_into().ok())
@@ -932,6 +1018,78 @@ mod tests {
             views: Some(views),
         });
         assert_eq!(bound.vertex_buffers.len(), VERTEX_INPUT_SLOTS as usize);
+    }
+
+    /// A view's 16 bytes: address, size, format.
+    fn index_view(address: u64, size: u32, format: u32) -> Vec<u8> {
+        let mut view = address.to_le_bytes().to_vec();
+        view.extend(size.to_le_bytes());
+        view.extend(format.to_le_bytes());
+        view
+    }
+
+    #[test]
+    fn an_index_buffer_view_is_taken_for_r16_and_a_size_only() {
+        let r16 = IndexBuffer::of_view(&index_view(0x1000, 0x60, 0x39));
+        assert_eq!(
+            r16,
+            Some(IndexBuffer {
+                address: 0x1000,
+                size: 0x60,
+                format: IndexFormat::R16
+            })
+        );
+        assert_eq!(IndexFormat::R32.value(), 0x2a);
+        assert_eq!(IndexFormat::R16.value(), 0x39);
+        // R32 has no logged call yet, so it is not served.
+        for format in [0, 0x29, 0x2a, 0x2b, 0x38, 0x3a, 0x3e, u32::MAX] {
+            assert_eq!(
+                IndexBuffer::of_view(&index_view(0x1000, 0x60, format)),
+                None,
+                "{format:#x}"
+            );
+        }
+        assert_eq!(IndexBuffer::of_view(&index_view(0x1000, 0, 0x39)), None);
+        let view = index_view(0x1000, 0x60, 0x39);
+        assert_eq!(IndexBuffer::of_view(&view[..15]), None);
+        assert_eq!(IndexBuffer::of_view(&[view, vec![0]].concat()), None);
+    }
+
+    #[test]
+    fn an_index_buffer_holds_indices_up_to_its_size() {
+        let r16 = IndexBuffer {
+            address: 0x1000,
+            size: 12,
+            format: IndexFormat::R16,
+        };
+        assert!(r16.holds(0, 6));
+        assert!(r16.holds(2, 4));
+        assert!(r16.holds(6, 0));
+        assert!(!r16.holds(0, 7));
+        assert!(!r16.holds(1, 6));
+        assert!(!r16.holds(u32::MAX, u32::MAX), "no overflow");
+        let r32 = IndexBuffer {
+            format: IndexFormat::R32,
+            ..r16
+        };
+        assert!(r32.holds(1, 2));
+        assert!(!r32.holds(1, 3));
+    }
+
+    #[test]
+    fn an_index_buffer_is_bound_and_a_null_view_unbinds_it() {
+        let buffer = IndexBuffer {
+            address: 0x1000,
+            size: 0x60,
+            format: IndexFormat::R16,
+        };
+        let mut bound = Bound::default();
+        bound.apply(Command::IndexBuffer(Some(buffer)));
+        assert_eq!(bound.index_buffer, Some(buffer));
+        bound.apply(Command::GraphicsRootSignature(2));
+        assert_eq!(bound.index_buffer, Some(buffer), "not root state");
+        bound.apply(Command::IndexBuffer(None));
+        assert_eq!(bound.index_buffer, None);
     }
 
     #[test]

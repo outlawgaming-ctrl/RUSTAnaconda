@@ -3,7 +3,11 @@
 //! worded, which calls are worded at all, and the counts behind both.
 //! Nothing here serves a method.
 
-use super::{CLOSES_WITH_FIELDS, DEVICE_KIND, KINDS, QUEUE_KIND, SLOTS, UNMET_WAITS, VTABLES};
+use super::{
+    CLOSES_WITH_FIELDS, DEVICE_KIND, KINDS, LIST_KIND, QUEUE_KIND, SLOTS, UNMET_WAITS, VTABLES,
+};
+use anaconda_memory::list::dump::located;
+use anaconda_memory::list::{u32_at, u64_at};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Argument words logged after `this`: three registers and five stack
@@ -62,6 +66,79 @@ const BARRIER_RECORD_BYTES: usize = 128;
 /// Groups of one barrier call whose records are printed; the rest are
 /// counted.
 const BARRIER_GROUPS_LOGGED: u32 = 4;
+
+/// The list method read as the index buffer, PC `IASetIndexBuffer(*const
+/// view)` (§9.2 evidence for slot 13's index buffer).
+pub(super) const INDEX_BUFFER_LIKE: usize = 47;
+
+/// Calls with a non-null view logged from any frame.
+const INDEX_VIEWS_LOGGED: u32 = 4;
+
+/// Bytes of an index buffer view: `{u64 address, u32 size, u32 format}`.
+const INDEX_VIEW_BYTES: usize = 16;
+
+/// Where a buffer view's address starts. An index and a vertex buffer
+/// view are both `{u64 address, u32 size, u32 format or stride}`.
+pub(super) const VIEW_ADDRESS_AT: usize = 0;
+/// Where a buffer view's size starts.
+const VIEW_SIZE_AT: usize = 8;
+/// Where a buffer view's last field, the index format or the vertex
+/// stride, starts.
+pub(super) const VIEW_LAST_AT: usize = 12;
+
+/// The list method read as `CopyBufferRegion(dst, dst offset, src, src
+/// offset, bytes)` by its shape.
+pub(super) const COPY_LIKE: usize = 15;
+
+/// Bytes printed from a copy's source at call time.
+const COPY_SOURCE_BYTES: u64 = 128;
+
+/// The list method whose callers the provers asked for (§9.2 evidence).
+pub(super) const LIST_62: usize = 62;
+
+/// List methods logged in full past the first [`LOGGED`] calls, with
+/// how many calls of each: every copy up to a cap, and slot 62's first
+/// calls.
+const LIST_EVIDENCE: [(usize, u32); 2] = [(COPY_LIKE, 64), (LIST_62, 16)];
+
+/// Calls of slot 20 with a value it does not serve logged from any frame,
+/// and slot 12 or 13 draws logged after such a value on the same list.
+pub(super) const TOPOLOGIES_LOGGED: u32 = 8;
+
+/// Vertices of vertex buffer slot 0 printed at a draw after an unserved
+/// topology: enough to tell a strip from a fan.
+const TOPOLOGY_VERTICES: u64 = 4;
+
+/// Bytes printed from vertex buffer slot 0 at most, whatever its stride.
+const TOPOLOGY_VERTEX_BYTES_MAX: u64 = 256;
+
+/// Index buffer calls with a non-null view so far.
+pub(super) static INDEX_VIEWS: AtomicU32 = AtomicU32::new(0);
+/// Slot 20 calls with an unserved value so far.
+pub(super) static TOPOLOGY_VALUES: AtomicU32 = AtomicU32::new(0);
+/// Draws after an unserved topology logged so far.
+pub(super) static TOPOLOGY_DRAWS: AtomicU32 = AtomicU32::new(0);
+
+/// Takes one of `cap` turns from `counter`: whether this call is under it.
+/// A call past the cap does not count, so the counter cannot wrap.
+pub(super) fn take(counter: &AtomicU32, cap: u32) -> bool {
+    counter.load(Ordering::Relaxed) < cap && counter.fetch_add(1, Ordering::Relaxed) < cap
+}
+
+/// Whether a call of `kind` method `n`, after `before` others, is one of
+/// the list methods logged past the first calls, or a non-null index
+/// buffer view in `args` under its cap.
+pub(super) fn evidence_logged(kind: usize, n: usize, before: u32, args: &[usize]) -> bool {
+    if kind != LIST_KIND {
+        return false;
+    }
+    if n == INDEX_BUFFER_LIKE {
+        return args[0] != 0 && take(&INDEX_VIEWS, INDEX_VIEWS_LOGGED);
+    }
+    LIST_EVIDENCE
+        .iter()
+        .any(|&(slot, cap)| slot == n && before < cap)
+}
 
 /// Calls so far of each method of each kind: the unserved ones, and the
 /// served ones that mark the trace.
@@ -219,6 +296,15 @@ pub(super) fn pointee(address: u64, bytes: Option<&[u8]>) -> String {
     }
 }
 
+/// `address` and `len` bytes behind it, read by `read`. No read is made
+/// for no bytes, so `unreadable` always means a read that failed.
+fn pointee_of(address: u64, len: usize, read: impl Fn(u64, usize) -> Option<Vec<u8>>) -> String {
+    if len == 0 {
+        return format!("{address:#x}: no bytes asked");
+    }
+    pointee(address, read(address, len).as_deref())
+}
+
 /// The lines of a barrier-like call of `count` groups at `groups`: each
 /// group's type, barrier count and the bytes behind its records pointer,
 /// read by `read`, up to [`BARRIER_GROUPS_LOGGED`] groups.
@@ -259,6 +345,135 @@ pub(super) fn barrier_lines(
     lines
 }
 
+/// The first qword at `address`, read by `read`.
+fn qword(address: u64, read: &impl Fn(u64, usize) -> Option<Vec<u8>>) -> Option<u64> {
+    let bytes = read(address, 8)?;
+    Some(u64::from_le_bytes(*bytes.first_chunk()?))
+}
+
+/// The kind of the host object `word` points at, told by its first qword
+/// (read by `read`) among the vtable addresses `tables`.
+pub(super) fn host_kind(
+    word: usize,
+    read: &impl Fn(u64, usize) -> Option<Vec<u8>>,
+    tables: &[u64],
+) -> Option<usize> {
+    kind_of(qword(word as u64, read)?, tables)
+}
+
+/// The index buffer view at `view`, read by `read`: its address, located
+/// by `region`, its size and its format.
+pub(super) fn index_view_line(
+    view: u64,
+    read: impl Fn(u64, usize) -> Option<Vec<u8>>,
+    region: impl Fn(u64) -> Option<(u64, u64)>,
+) -> String {
+    match read(view, INDEX_VIEW_BYTES) {
+        Some(b) if b.len() == INDEX_VIEW_BYTES => format!(
+            "index buffer view {view:#x}: address {} size {:#x} format {:#x}",
+            located(u64_at(&b, VIEW_ADDRESS_AT), &region),
+            u32_at(&b, VIEW_SIZE_AT),
+            u32_at(&b, VIEW_LAST_AT)
+        ),
+        _ => format!("index buffer view {}", pointee(view, None)),
+    }
+}
+
+/// A slot 20 call with a `value` it does not serve.
+pub(super) fn topology_line(value: u32) -> String {
+    format!("topology {value:#x} not served")
+}
+
+/// A `draw` after the unserved topology `value`, with the first
+/// [`TOPOLOGY_VERTICES`] vertices of vertex buffer slot 0, `(address,
+/// stride)`, read by `read`.
+pub(super) fn after_topology_line(
+    value: u32,
+    draw: &impl std::fmt::Debug,
+    vertex0: Option<(u64, u32)>,
+    read: impl Fn(u64, usize) -> Option<Vec<u8>>,
+) -> String {
+    let vertices = match vertex0 {
+        None => "none bound".to_string(),
+        Some((address, stride)) => {
+            let len = (TOPOLOGY_VERTICES * u64::from(stride)).min(TOPOLOGY_VERTEX_BYTES_MAX);
+            format!(
+                "stride {stride}, {}",
+                pointee_of(address, len as usize, read)
+            )
+        }
+    };
+    format!("{draw:?} after unserved topology {value:#x}: vertex buffer 0 {vertices}")
+}
+
+/// What the host knows of an object a word names.
+#[derive(Debug, PartialEq)]
+pub(super) enum Host {
+    /// An object of the kind with this index, not a resource.
+    Object(usize),
+    /// A resource, its memory at `address`, `size` bytes. Its heap type is
+    /// not kept by the host.
+    Resource { address: u64, size: u64 },
+}
+
+/// `word` with what the host knows of the object it names.
+fn named(word: usize, host: Option<&Host>) -> String {
+    match host {
+        None => format!("{word:#x} (not a host object)"),
+        Some(Host::Object(kind)) => format!("{word:#x} ({})", KINDS[*kind]),
+        Some(Host::Resource { address, size }) => {
+            format!("{word:#x} (resource at {address:#x}, {size:#x} bytes, heap type not kept)")
+        }
+    }
+}
+
+/// The lines of a copy-like call of `words` `(dst, dst offset, src, src
+/// offset, bytes)`: each object as `host` knows it, then up to
+/// [`COPY_SOURCE_BYTES`] bytes at the source, read by `read`.
+pub(super) fn copy_lines(
+    words: &[usize],
+    host: impl Fn(usize) -> Option<Host>,
+    read: impl Fn(u64, usize) -> Option<Vec<u8>>,
+) -> [String; 2] {
+    let [dst, dst_offset, src, src_offset, bytes] = [0, 1, 2, 3, 4].map(|i| words[i]);
+    let source = host(src);
+    let copy = format!(
+        "copy {bytes:#x} bytes to {} at {dst_offset:#x} from {} at {src_offset:#x}",
+        named(dst, host(dst).as_ref()),
+        named(src, source.as_ref())
+    );
+    let behind = match source {
+        Some(Host::Resource { address, .. }) => {
+            let at = address.wrapping_add(src_offset as u64);
+            let len = (bytes as u64).min(COPY_SOURCE_BYTES) as usize;
+            format!("copy source {}", pointee_of(at, len, read))
+        }
+        _ => "copy source not read: not a host resource".to_string(),
+    };
+    [copy, behind]
+}
+
+/// Slot 62's `rdx`, the first word: the host object it points at, told
+/// by its first qword (read by `read`) among `tables`, and that qword.
+pub(super) fn rdx_line(
+    rdx: usize,
+    read: impl Fn(u64, usize) -> Option<Vec<u8>>,
+    tables: &[u64],
+) -> String {
+    match qword(rdx as u64, &read) {
+        None => format!("rdx {rdx:#x}: unreadable"),
+        Some(first) => match kind_of(first, tables) {
+            Some(kind) => format!("rdx {rdx:#x}: a host {}, qword {first:#x}", KINDS[kind]),
+            None => format!("rdx {rdx:#x}: not a host object, qword {first:#x}"),
+        },
+    }
+}
+
+/// The vtable address of each kind, by kind.
+pub(super) fn tables() -> [u64; KINDS.len()] {
+    std::array::from_fn(|kind| std::ptr::from_ref(&VTABLES[kind]) as u64)
+}
+
 /// The bytes behind `word`, copied through the system, so a word that is
 /// not a pointer costs nothing but the call.
 // shortcut: a pointee with fewer than `POINTED_BYTES` readable bytes is
@@ -286,8 +501,7 @@ pub(super) fn read(_address: u64, _len: usize) -> Option<Vec<u8>> {
 /// Each of `args` as logged. A word the title did not pass is whatever the
 /// register or stack held, so only a call site says which words count.
 pub(super) fn words(args: &[usize]) -> Vec<String> {
-    let tables: [u64; KINDS.len()] =
-        std::array::from_fn(|kind| std::ptr::from_ref(&VTABLES[kind]) as u64);
+    let tables = tables();
     args.iter()
         .map(|&word| described(word, pointed(word).as_deref(), &tables))
         .collect()
@@ -498,6 +712,194 @@ mod tests {
             );
         }
         assert!(!view_creation_logged(DEVICE_KIND, 22, 0));
+    }
+
+    /// An index buffer view at 0x100 of `{0x1100, 0x60, 0x2a}`, a host
+    /// object of kind 1 at 0x400, a stray qword at 0x500, and 0x11 bytes
+    /// from 0x1000 on; nothing else is readable.
+    fn evidence_memory(address: u64, len: usize) -> Option<Vec<u8>> {
+        let bytes = match address {
+            0x100 => {
+                let mut view = 0x1100u64.to_le_bytes().to_vec();
+                view.extend(0x60u32.to_le_bytes());
+                view.extend(0x2au32.to_le_bytes());
+                view
+            }
+            0x400 => TABLES[1].to_le_bytes().to_vec(),
+            0x500 => 0x7777u64.to_le_bytes().to_vec(),
+            0x1000.. => vec![0x11; 0x400],
+            _ => return None,
+        };
+        bytes.get(..len).map(<[u8]>::to_vec)
+    }
+
+    /// One region, 0x1000 to 0x1200, is tracked.
+    fn region(address: u64) -> Option<(u64, u64)> {
+        (0x1000..0x1200)
+            .contains(&address)
+            .then_some((0x1000, 0x200))
+    }
+
+    #[test]
+    fn an_index_buffer_view_is_decoded_and_located_or_unreadable() {
+        assert_eq!(
+            index_view_line(0x100, evidence_memory, region),
+            "index buffer view 0x100: address 0x1100 (region 0x1000 length 0x200) size 0x60 \
+             format 0x2a"
+        );
+        assert_eq!(
+            index_view_line(0x100, evidence_memory, |_| None),
+            "index buffer view 0x100: address 0x1100 (not tracked) size 0x60 format 0x2a"
+        );
+        assert_eq!(
+            index_view_line(0x300, evidence_memory, region),
+            "index buffer view 0x300: unreadable"
+        );
+    }
+
+    #[test]
+    fn only_non_null_index_views_and_the_named_slots_raise_the_cap() {
+        let before = INDEX_VIEWS.load(Ordering::Relaxed);
+        assert!(!evidence_logged(
+            LIST_KIND,
+            INDEX_BUFFER_LIKE,
+            0,
+            &[0; ARGS]
+        ));
+        assert_eq!(
+            INDEX_VIEWS.load(Ordering::Relaxed),
+            before,
+            "a null view is not counted"
+        );
+        assert!(!evidence_logged(
+            QUEUE_KIND,
+            INDEX_BUFFER_LIKE,
+            0,
+            &[1; ARGS]
+        ));
+        for (slot, cap) in LIST_EVIDENCE {
+            assert!(evidence_logged(LIST_KIND, slot, cap - 1, &[0; ARGS]));
+            assert!(!evidence_logged(LIST_KIND, slot, cap, &[0; ARGS]));
+            assert!(!evidence_logged(DEVICE_KIND, slot, 0, &[0; ARGS]));
+        }
+        assert!(!evidence_logged(LIST_KIND, DRAW_LIKE, 0, &[1; ARGS]));
+        // Other tests may take turns too, but none past the cap: after
+        // one call more than the cap, the counter stands at it.
+        let logged: Vec<bool> = (0..=INDEX_VIEWS_LOGGED)
+            .map(|_| evidence_logged(LIST_KIND, INDEX_BUFFER_LIKE, LOGGED, &[1; ARGS]))
+            .collect();
+        assert_eq!(logged.last(), Some(&false), "a view past the cap");
+        assert_eq!(INDEX_VIEWS.load(Ordering::Relaxed), INDEX_VIEWS_LOGGED);
+    }
+
+    #[test]
+    fn a_turn_is_taken_up_to_the_cap_and_the_counter_stops_there() {
+        let counter = AtomicU32::new(0);
+        assert!((0..3).all(|_| take(&counter, 3)));
+        assert!(!take(&counter, 3));
+        assert!(!take(&counter, 3));
+        assert_eq!(counter.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn an_unserved_topology_names_its_value() {
+        assert_eq!(topology_line(5), "topology 0x5 not served");
+    }
+
+    #[test]
+    fn a_draw_after_an_unserved_topology_prints_four_vertices_of_slot_0() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let read = |address, len| {
+            asked.borrow_mut().push((address, len));
+            evidence_memory(address, len)
+        };
+        assert_eq!(
+            after_topology_line(5, &"Draw", Some((0x1000, 2)), read),
+            format!(
+                "\"Draw\" after unserved topology 0x5: vertex buffer 0 stride 2, 0x1000: {}",
+                "11".repeat(8)
+            )
+        );
+        assert_eq!(
+            after_topology_line(6, &"Draw", None, evidence_memory),
+            "\"Draw\" after unserved topology 0x6: vertex buffer 0 none bound"
+        );
+        assert_eq!(
+            after_topology_line(5, &"Draw", Some((0x1000, 0)), read),
+            "\"Draw\" after unserved topology 0x5: vertex buffer 0 stride 0, 0x1000: no bytes \
+             asked",
+            "a stride of 0 is not read"
+        );
+        // A wide stride is cut at the cap.
+        after_topology_line(5, &"Draw", Some((0x1000, u32::MAX)), read);
+        assert_eq!(
+            asked.into_inner(),
+            [(0x1000, 8), (0x1000, TOPOLOGY_VERTEX_BYTES_MAX as usize)]
+        );
+    }
+
+    #[test]
+    fn a_copy_names_its_objects_and_reads_a_host_resource_source() {
+        let host = |word| match word {
+            0x400 => Some(Host::Object(1)),
+            0x600 => Some(Host::Resource {
+                address: 0x1000,
+                size: 0x200,
+            }),
+            _ => None,
+        };
+        let [copy, source] = copy_lines(
+            &[0x400, 0x10, 0x600, 0x20, 3, 0, 0, 0],
+            host,
+            evidence_memory,
+        );
+        assert_eq!(
+            copy,
+            format!(
+                "copy 0x3 bytes to 0x400 ({}) at 0x10 from 0x600 (resource at 0x1000, 0x200 \
+                 bytes, heap type not kept) at 0x20",
+                KINDS[1]
+            )
+        );
+        assert_eq!(source, "copy source 0x1020: 111111");
+        // A source the host did not make is not read; a long copy is cut.
+        let [copy, source] = copy_lines(
+            &[0x600, 0, 0x700, 0, 0x1000, 0, 0, 0],
+            host,
+            evidence_memory,
+        );
+        assert!(copy.contains("from 0x700 (not a host object)"), "{copy}");
+        assert_eq!(source, "copy source not read: not a host resource");
+        let [_, source] = copy_lines(&[0, 0, 0x600, 0, 0x1000, 0, 0, 0], host, evidence_memory);
+        assert_eq!(
+            source,
+            format!(
+                "copy source 0x1000: {}",
+                "11".repeat(COPY_SOURCE_BYTES as usize)
+            )
+        );
+        let [_, source] = copy_lines(&[0, 0, 0x600, 0, 0, 0, 0, 0], host, |_, _| {
+            panic!("a copy of no bytes is not read")
+        });
+        assert_eq!(source, "copy source 0x1000: no bytes asked");
+    }
+
+    #[test]
+    fn slot_62_rdx_names_a_host_object_a_stray_qword_or_unreadable() {
+        assert_eq!(
+            rdx_line(0x400, evidence_memory, &TABLES),
+            format!("rdx 0x400: a host {}, qword 0x2000", KINDS[1])
+        );
+        assert_eq!(
+            rdx_line(0x500, evidence_memory, &TABLES),
+            "rdx 0x500: not a host object, qword 0x7777"
+        );
+        assert_eq!(
+            rdx_line(0x300, evidence_memory, &TABLES),
+            "rdx 0x300: unreadable"
+        );
+        assert_eq!(host_kind(0x400, &evidence_memory, &TABLES), Some(1));
+        assert_eq!(host_kind(0x500, &evidence_memory, &TABLES), None);
     }
 
     #[test]

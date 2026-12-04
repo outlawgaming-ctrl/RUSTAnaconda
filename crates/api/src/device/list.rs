@@ -3,7 +3,7 @@
 //!
 //! A method is served only when a run settled its signature and run 63,
 //! run 68, run 69, run 78 or run 83 read its call site (§9.2): slots 12,
-//! 13, 14, 20, 21, 22, 23, 25, 32, 33, 34, 35, 40, 44, 48, 50 and 52. Each handler checks every argument and records one [`Command`];
+//! 13, 14, 20, 21, 22, 23, 25, 32, 33, 34, 35, 40, 44, 47, 48, 50 and 52. Each handler checks every argument and records one [`Command`];
 //! payloads passed by pointer are copied through [`title_bytes`] at call
 //! time. A failed check,
 //! or recording off (`ANACONDA_DRAW_REPLAY`, through
@@ -26,20 +26,22 @@
 use super::{
     increment, is_kind, trace, unserved, Heap, Object, Pipeline, RootSignature,
     CLEAR_RENDER_TARGET_VIEW, DISPATCH, DRAW_INDEXED_INSTANCED, DRAW_INSTANCED, HEAP_KIND,
-    IA_SET_PRIMITIVE_TOPOLOGY, IA_SET_VERTEX_BUFFERS, LIST_KIND, OM_SET_BLEND_FACTOR,
-    OM_SET_RENDER_TARGETS, PIPELINE_KIND, ROOT_SIGNATURE_KIND, RS_SET_SCISSOR_RECTS,
-    RS_SET_VIEWPORTS, SET_COMPUTE_ROOT_DESCRIPTOR_TABLE, SET_COMPUTE_ROOT_SIGNATURE,
-    SET_DESCRIPTOR_HEAPS, SET_GRAPHICS_ROOT_32BIT_CONSTANTS, SET_GRAPHICS_ROOT_SIGNATURE,
-    SET_GRAPHICS_ROOT_VIEW, SET_PIPELINE_STATE, S_OK,
+    IA_SET_INDEX_BUFFER, IA_SET_PRIMITIVE_TOPOLOGY, IA_SET_VERTEX_BUFFERS, LIST_KIND,
+    OM_SET_BLEND_FACTOR, OM_SET_RENDER_TARGETS, PIPELINE_KIND, ROOT_SIGNATURE_KIND,
+    RS_SET_SCISSOR_RECTS, RS_SET_VIEWPORTS, SET_COMPUTE_ROOT_DESCRIPTOR_TABLE,
+    SET_COMPUTE_ROOT_SIGNATURE, SET_DESCRIPTOR_HEAPS, SET_GRAPHICS_ROOT_32BIT_CONSTANTS,
+    SET_GRAPHICS_ROOT_SIGNATURE, SET_GRAPHICS_ROOT_VIEW, SET_PIPELINE_STATE, S_OK,
 };
+use super::{Resource, RESOURCE_KIND};
 use crate::shaders::title_bytes;
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::dump::Dumps;
 use anaconda_memory::list::{
-    self as recorded, Command, Recording, RenderTargets, Topology, BLEND_FACTOR_BYTES,
-    CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, DESCRIPTOR_HEAPS_MAX, DISPATCH_GROUPS_MAX, RECT_BYTES,
-    RENDER_TARGETS_MAX, ROOT_CONSTANTS_MAX, ROOT_CONSTANT_BYTES, ROOT_PARAMETERS_MAX,
-    VERTEX_BUFFER_VIEW_BYTES, VERTEX_INPUT_SLOTS, VIEWPORTS_MAX, VIEWPORT_BYTES,
+    self as recorded, Command, IndexBuffer, Recording, RenderTargets, Topology, BLEND_FACTOR_BYTES,
+    CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, DESCRIPTOR_HEAPS_MAX, DISPATCH_GROUPS_MAX,
+    INDEX_BUFFER_VIEW_BYTES, RECT_BYTES, RENDER_TARGETS_MAX, ROOT_CONSTANTS_MAX,
+    ROOT_CONSTANT_BYTES, ROOT_PARAMETERS_MAX, VERTEX_BUFFER_VIEW_BYTES, VERTEX_INPUT_SLOTS,
+    VIEWPORTS_MAX, VIEWPORT_BYTES,
 };
 use anaconda_native::with_run;
 use anaconda_pipeline::root_signature::ParameterKind;
@@ -63,6 +65,10 @@ pub(super) struct Recorded {
     /// execute last took it, since the last reset: what was not made of
     /// them is counted, so the reset counts only the work after them.
     executed: u64,
+    /// The value of the last slot 20 call when lists are recorded, while
+    /// it is one slot 20 does not serve: the draws after it are logged
+    /// (§9.2 evidence).
+    unserved_topology: Option<u32>,
 }
 
 impl Recorded {
@@ -117,6 +123,7 @@ impl List {
         let never_executed = recorded.work().saturating_sub(recorded.executed);
         recorded.clear();
         recorded.executed = 0;
+        recorded.unserved_topology = None;
         never_executed
     }
 }
@@ -280,20 +287,88 @@ fn draw_indexed(on: bool, this: *const List, words: Words) -> u32 {
 /// the first of its pipeline description, and logs the root views behind
 /// the dumps in a frame logged in order.
 fn record_draw(on: bool, this: *const List, slot: usize, words: Words, command: Command) -> u32 {
+    // SAFETY: a list this module made, alive for the process.
+    let after_topology = on
+        .then(|| unsafe { &*this }.recording().unserved_topology)
+        .flatten()
+        .filter(|_| trace::take(&trace::TOPOLOGY_DRAWS, trace::TOPOLOGIES_LOGGED));
     let mut dump = None;
+    let mut vertex0 = None;
     let status = record(on, this, slot, words, |r| {
-        let region = |address| with_run(|run| run.gpu()?.region(address)).flatten();
-        dump = recorded::dump::draw_dump(&DUMPS, r, command, region);
+        if after_topology.is_some() {
+            vertex0 = vertex_buffer_0(r);
+        }
+        dump = recorded::dump::draw_dump(&DUMPS, r, command, gpu_region);
         Some(command)
     });
+    let frame = trace::frame();
+    if let Some(value) = after_topology {
+        let line = trace::after_topology_line(value, &command, vertex0, trace::read);
+        eprintln!("[graphics] frame {frame}: list {:#x} {line}", this as usize);
+    }
     if let Some(lines) = dump {
-        let frame = trace::frame();
         for line in lines {
             eprintln!("[graphics] frame {frame}: list {:#x} {line}", this as usize);
         }
     }
     root_view_bytes(trace::frame());
     status
+}
+
+/// The committed region that holds `address`, as the run's GPU memory
+/// names it.
+fn gpu_region(address: u64) -> Option<(u64, u64)> {
+    with_run(|run| run.gpu()?.region(address)).flatten()
+}
+
+/// The `(address, stride)` of the vertex buffer `recording` binds at input
+/// slot 0.
+fn vertex_buffer_0(recording: &Recording) -> Option<(u64, u32)> {
+    let span = *recorded::Bound::fold(recording.commands())
+        .vertex_buffers
+        .get(&0)?;
+    let view = recording
+        .bytes(span)
+        .filter(|view| view.len() == VERTEX_BUFFER_VIEW_BYTES)?;
+    Some((
+        recorded::u64_at(view, trace::VIEW_ADDRESS_AT),
+        recorded::u32_at(view, trace::VIEW_LAST_AT),
+    ))
+}
+
+/// The lines logged after a logged unserved call of list method `slot`
+/// with `words` (§9.2 evidence): the index buffer view, the copy's
+/// objects and source bytes, or slot 62's first word.
+pub(super) fn evidence(slot: usize, words: &Words) -> Vec<String> {
+    match slot {
+        trace::INDEX_BUFFER_LIKE if words[0] != 0 => {
+            vec![trace::index_view_line(
+                words[0] as u64,
+                trace::read,
+                gpu_region,
+            )]
+        }
+        trace::COPY_LIKE => trace::copy_lines(words, host, trace::read).to_vec(),
+        trace::LIST_62 => vec![trace::rdx_line(words[0], trace::read, &trace::tables())],
+        _ => Vec::new(),
+    }
+}
+
+/// What the host knows of the object `word` names, told by its vtable read
+/// through the system, so a word that is no object costs only the read.
+fn host(word: usize) -> Option<trace::Host> {
+    let kind = trace::host_kind(word, &trace::read, &trace::tables())?;
+    if kind != RESOURCE_KIND {
+        return Some(trace::Host::Object(kind));
+    }
+    // SAFETY: its vtable is the resource's, so it is a resource made here,
+    // alive for the process.
+    let resource = unsafe { &*(word as *const Resource) };
+    let (size, _, _) = crate::footprint::footprint(&resource.desc);
+    Some(trace::Host::Resource {
+        address: resource.address,
+        size,
+    })
 }
 
 /// Bytes logged behind each dumped root view address.
@@ -349,6 +424,15 @@ handler!(
 fn primitive_topology(on: bool, this: *const List, words: Words) -> u32 {
     // The call site writes 32 bits, so the high bits are not the title's.
     let value = words[0] as u32;
+    let unserved = Topology::of(value).is_none();
+    if unserved && trace::take(&trace::TOPOLOGY_VALUES, trace::TOPOLOGIES_LOGGED) {
+        let (frame, line) = (trace::frame(), trace::topology_line(value));
+        eprintln!("[graphics] frame {frame}: list {:#x} {line}", this as usize);
+    }
+    if on {
+        // SAFETY: a list this module made, alive for the process.
+        unsafe { &*this }.recording().unserved_topology = unserved.then_some(value);
+    }
     record(on, this, IA_SET_PRIMITIVE_TOPOLOGY, words, |r| {
         let topology = Topology::of(value);
         if topology.is_none() {
@@ -503,6 +587,39 @@ fn pipeline_state(on: bool, this: *const List, words: Words) -> u32 {
         }
         described.map(Command::Pipeline)
     })
+}
+
+handler!(
+    /// Slot 47 (PC slot 43), `IASetIndexBuffer(*const
+    /// D3D12_INDEX_BUFFER_VIEW)` (run 83). Its one call site passes rdx
+    /// only: null, or a view it builds of an address, a size and one of two
+    /// formats.
+    set_index_buffer,
+    index_buffer
+);
+
+fn index_buffer(on: bool, this: *const List, words: Words) -> u32 {
+    let at = words[0] as u64;
+    record(on, this, IA_SET_INDEX_BUFFER, words, |_| {
+        index_view(at, gpu_region)
+    })
+}
+
+/// What a slot 47 call passing `at` records: an unbind for a null view;
+/// otherwise the view, read once now, when its format is served (R16), its
+/// size is not 0 and its bytes lie inside one region `region` tracks.
+fn index_view(at: u64, region: impl Fn(u64) -> Option<(u64, u64)>) -> Option<Command> {
+    if at == 0 {
+        return Some(Command::IndexBuffer(None));
+    }
+    let view = title_bytes(at, INDEX_BUFFER_VIEW_BYTES as u64)?;
+    let buffer = IndexBuffer::of_view(&view)?;
+    let (start, len) = region(buffer.address)?;
+    let end = buffer
+        .address
+        .checked_sub(start)?
+        .checked_add(u64::from(buffer.size))?;
+    (end <= len).then_some(Command::IndexBuffer(Some(buffer)))
 }
 
 handler!(
@@ -1305,6 +1422,54 @@ mod tests {
     }
 
     #[test]
+    fn an_unserved_topology_is_kept_for_the_draws_after_it_until_reset() {
+        let l = list();
+        // SAFETY: a list made for the test, alive for the process.
+        let unserved = || unsafe { &*l }.recording().unserved_topology;
+        primitive_topology(true, l, w(&[5]));
+        assert_eq!(unserved(), Some(5));
+        let triangles = Topology::TRIANGLE_LIST_VALUE as usize;
+        primitive_topology(true, l, w(&[triangles]));
+        assert_eq!(unserved(), None, "a served value ends it");
+        primitive_topology(true, l, w(&[6]));
+        // SAFETY: as above.
+        unsafe { &*l }.reset();
+        assert_eq!(unserved(), None, "the reset ends it");
+    }
+
+    #[test]
+    fn unserved_topologies_and_the_draws_after_them_are_logged_up_to_the_cap() {
+        let l = list();
+        // Other tests may take turns too, but none past the cap: after one
+        // call more than the cap, each counter stands at it.
+        for _ in 0..=trace::TOPOLOGIES_LOGGED {
+            primitive_topology(true, l, w(&[5]));
+            draw(true, l, w(&[3, 1, 0, 0]));
+        }
+        let taken = |counter: &std::sync::atomic::AtomicU32| {
+            counter.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        assert_eq!(taken(&trace::TOPOLOGY_VALUES), trace::TOPOLOGIES_LOGGED);
+        assert_eq!(taken(&trace::TOPOLOGY_DRAWS), trace::TOPOLOGIES_LOGGED);
+    }
+
+    #[test]
+    fn vertex_buffer_0_is_read_from_the_bound_view() {
+        let mut r = Recording::new();
+        assert_eq!(vertex_buffer_0(&r), None);
+        let mut view = 0x1000u64.to_le_bytes().to_vec();
+        view.extend(96u32.to_le_bytes());
+        view.extend(12u32.to_le_bytes());
+        let span = r.copy(&view).unwrap();
+        r.push(Command::VertexBuffers {
+            start: 0,
+            count: 1,
+            views: Some(span),
+        });
+        assert_eq!(vertex_buffer_0(&r), Some((0x1000, 12)));
+    }
+
+    #[test]
     fn a_compute_root_table_is_recorded_by_index_and_handle() {
         let l = list();
         let table = [0u8; 64];
@@ -1424,6 +1589,65 @@ mod tests {
         assert_eq!(vertex_buffers(true, l, w(&[0, slots, at])), S_OK);
     }
 
+    /// One region, 0x1000 to 0x1200, is tracked.
+    fn region(address: u64) -> Option<(u64, u64)> {
+        (0x1000..0x1200)
+            .contains(&address)
+            .then_some((0x1000, 0x200))
+    }
+
+    #[test]
+    fn an_index_buffer_view_is_read_once_and_checked() {
+        let view = view_bytes(&[(0x1100, 0x60, 0x39)]);
+        let at = view.as_ptr() as u64;
+        let buffer = IndexBuffer {
+            address: 0x1100,
+            size: 0x60,
+            format: recorded::IndexFormat::R16,
+        };
+        assert_eq!(
+            index_view(at, region),
+            Some(Command::IndexBuffer(Some(buffer)))
+        );
+        assert_eq!(index_view(0, region), Some(Command::IndexBuffer(None)));
+        let last = view_bytes(&[(0x1100, 0x100, 0x39)]);
+        assert!(index_view(last.as_ptr() as u64, region).is_some());
+        for (address, size, format) in [
+            (0x1100, 0x60, 0x2a),
+            (0x1100, 0x200, 0x39),
+            (0x11ff, u32::MAX, 0x39),
+            (0x1100, 0x60, 0x3e),
+            (0x1100, 0x60, 0),
+            (0x1100, 0, 0x39),
+            (0x1200, 0x60, 0x39),
+            (0, 0x60, 0x39),
+        ] {
+            let bad = view_bytes(&[(address, size, format)]);
+            assert_eq!(
+                index_view(bad.as_ptr() as u64, region),
+                None,
+                "{address:#x} {size:#x} {format:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_null_index_buffer_view_is_recorded_as_an_unbind_and_others_mark() {
+        let l = list();
+        assert_eq!(index_buffer(true, l, w(&[0])), S_OK);
+        assert_eq!(commands(l), [Command::IndexBuffer(None)]);
+        // No run is current, so no region is tracked: a view is not served.
+        let view = view_bytes(&[(0x1100, 0x60, 0x39)]);
+        let before = calls(IA_SET_INDEX_BUFFER);
+        assert_eq!(
+            index_buffer(true, l, w(&[view.as_ptr() as usize])),
+            E_NOTIMPL
+        );
+        assert!(calls(IA_SET_INDEX_BUFFER) > before);
+        assert_eq!(commands(l).len(), 1);
+        assert_eq!(marked(l).1, Some(IA_SET_INDEX_BUFFER));
+    }
+
     #[test]
     fn with_recording_off_every_served_slot_is_unserved_and_counted() {
         // No run is current in a test, so the vtable's handlers find
@@ -1446,6 +1670,7 @@ mod tests {
             SET_GRAPHICS_ROOT_SIGNATURE,
             SET_GRAPHICS_ROOT_32BIT_CONSTANTS,
             IA_SET_VERTEX_BUFFERS,
+            IA_SET_INDEX_BUFFER,
             CLEAR_RENDER_TARGET_VIEW,
             DISPATCH,
             IA_SET_PRIMITIVE_TOPOLOGY,
@@ -1467,6 +1692,7 @@ mod tests {
             draw_indexed_instanced as *const ()
         );
         assert_eq!(slot(IA_SET_VERTEX_BUFFERS), set_vertex_buffers as *const ());
+        assert_eq!(slot(IA_SET_INDEX_BUFFER), set_index_buffer as *const ());
         assert_eq!(slot(RS_SET_VIEWPORTS), set_viewports as *const ());
         assert_eq!(slot(RS_SET_SCISSOR_RECTS), set_scissor_rects as *const ());
         assert_eq!(slot(OM_SET_BLEND_FACTOR), set_blend_factor as *const ());

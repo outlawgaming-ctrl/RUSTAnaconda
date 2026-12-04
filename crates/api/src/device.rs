@@ -216,6 +216,8 @@ const DRAW_INSTANCED: usize = trace::DRAW_LIKE;
 const DRAW_INDEXED_INSTANCED: usize = 13;
 /// `Dispatch(u32 x, u32 y, u32 z)` (run 78).
 const DISPATCH: usize = 14;
+/// `IASetIndexBuffer(*const D3D12_INDEX_BUFFER_VIEW)` (run 83).
+const IA_SET_INDEX_BUFFER: usize = trace::INDEX_BUFFER_LIKE;
 /// `IASetPrimitiveTopology(u32 topology)` (run 78).
 const IA_SET_PRIMITIVE_TOPOLOGY: usize = 20;
 /// `RSSetViewports(u32 count, *const D3D12_VIEWPORT)`.
@@ -321,13 +323,20 @@ fn not_served(
     if kind == LIST_KIND && is_kind(this as *const c_void, LIST_KIND) {
         list::mark(this as *const list::List, n);
     }
-    if seen.logged() || trace::view_creation_logged(kind, n, seen.before) {
+    // Counted first: the index buffer's cap counts its non-null views.
+    let evidence = trace::evidence_logged(kind, n, seen.before, &args);
+    if seen.logged() || trace::view_creation_logged(kind, n, seen.before) || evidence {
         let frame = seen.frame;
         let words = trace::words(&args);
         let line = trace::call_line(frame, KINDS[kind], n, this, &trace::thread(), &words);
         eprintln!("[graphics] {line} not served, callers {}", callers());
         if kind == LIST_KIND && n == trace::BARRIER_LIKE {
             for line in trace::barrier_lines(args[0] as u32, args[1] as u64, trace::read) {
+                eprintln!("[graphics] frame {frame}: list {this:#x} method {n} {line}");
+            }
+        }
+        if kind == LIST_KIND {
+            for line in list::evidence(n, &args) {
                 eprintln!("[graphics] frame {frame}: list {this:#x} method {n} {line}");
             }
         }
@@ -1657,6 +1666,7 @@ const fn list_vtable() -> Vtable {
     v.0[OM_SET_BLEND_FACTOR] = list::set_blend_factor as *const ();
     v.0[SET_PIPELINE_STATE] = list::set_pipeline_state as *const ();
     v.0[IA_SET_VERTEX_BUFFERS] = list::set_vertex_buffers as *const ();
+    v.0[IA_SET_INDEX_BUFFER] = list::set_index_buffer as *const ();
     v.0[OM_SET_RENDER_TARGETS] = list::set_render_targets as *const ();
     v.0[SET_DESCRIPTOR_HEAPS] = list::set_descriptor_heaps as *const ();
     v.0[SET_COMPUTE_ROOT_SIGNATURE] = list::set_compute_root_signature as *const ();

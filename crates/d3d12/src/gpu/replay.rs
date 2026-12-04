@@ -5,8 +5,8 @@
 //!
 //! The topology is the one the list recorded: a triangle list, the only
 //! one the decode lets through. What a recording cannot name yet (the host
-//! pipeline, the host views behind the title's handles, the shader inputs)
-//! comes from a
+//! pipeline, the host views behind the title's handles, the host buffer
+//! behind an index buffer's address, the shader inputs) comes from a
 //! [`Resolve`]. A run uses [`Unproven`], which resolves nothing, so a run
 //! makes no draw and no clear and submits nothing.
 
@@ -18,16 +18,21 @@ use anaconda_memory::list::replay::{
     refuse_all, replay, Clear, Draw, Executed, Host, Made, Unresolved, VIEWPORT_BOUNDS_MAX,
     VIEWPORT_BOUNDS_MIN,
 };
-use anaconda_memory::list::{Recording, Topology, RENDER_TARGETS_MAX, VIEWPORTS_MAX};
+use anaconda_memory::list::{
+    IndexBuffer, IndexFormat, Recording, Topology, RENDER_TARGETS_MAX, VIEWPORTS_MAX,
+};
 use std::sync::Arc;
 use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12RootSignature,
-    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT, D3D12_VIEWPORT,
-    D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE, D3D12_VIEWPORT_BOUNDS_MAX,
-    D3D12_VIEWPORT_BOUNDS_MIN,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_INDEX_BUFFER_VIEW, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT,
+    D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE,
+    D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MIN,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT,
 };
 
 // The headless decode checks the title's payloads against D3D12's limits
@@ -37,6 +42,8 @@ const _: () = {
     assert!(VIEWPORTS_MAX == D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
     assert!(VIEWPORT_BOUNDS_MIN == D3D12_VIEWPORT_BOUNDS_MIN);
     assert!(VIEWPORT_BOUNDS_MAX as u32 == D3D12_VIEWPORT_BOUNDS_MAX);
+    assert!(IndexFormat::R16_VALUE == DXGI_FORMAT_R16_UINT.0 as u32);
+    assert!(IndexFormat::R32_VALUE == DXGI_FORMAT_R32_UINT.0 as u32);
 };
 
 /// The host lists a replayer keeps.
@@ -57,9 +64,10 @@ const REPLAY_SLOTS: usize = 1;
 ///   of [`Arguments`]' addresses is a buffer of the kind that parameter
 ///   takes;
 /// - each view's resource is in the render target (or depth write) state
-///   when the list runs;
+///   when the list runs, and each index buffer's in a state the input
+///   assembler reads;
 /// - the views, their resources and the buffers behind the addresses stay
-///   alive until `execute` returns, and after an execute that failed on
+///   (index buffers included) alive until `execute` returns, and after an execute that failed on
 ///   the host (the GPU may still run its list) until the heaps that own
 ///   the replayer drop.
 ///
@@ -87,6 +95,13 @@ pub trait Resolve: Send + Sync {
     /// The host depth view behind the title's CPU `handle`.
     fn depth_target(&self, handle: u64) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         let _ = handle;
+        None
+    }
+
+    /// The host GPU virtual address of the index buffer the title placed
+    /// at `buffer.address`, holding its `buffer.size` bytes.
+    fn index_buffer(&self, buffer: &IndexBuffer) -> Option<u64> {
+        let _ = buffer;
         None
     }
 
@@ -267,6 +282,14 @@ impl Recorder<'_> {
     }
 }
 
+/// The DXGI format of an index format.
+fn index_format(format: IndexFormat) -> DXGI_FORMAT {
+    match format {
+        IndexFormat::R16 => DXGI_FORMAT_R16_UINT,
+        IndexFormat::R32 => DXGI_FORMAT_R32_UINT,
+    }
+}
+
 impl Host for Recorder<'_> {
     fn draw(&mut self, draw: &Draw) -> Result<Made, Unresolved> {
         // Everything resolves before the list is touched, so a refused
@@ -296,6 +319,21 @@ impl Host for Recorder<'_> {
             None => None,
         };
         let arguments = self.resolve.arguments(draw).ok_or(Unresolved::Arguments)?;
+        let indices = match draw.indexed {
+            Some(indexed) => {
+                let location = self
+                    .resolve
+                    .index_buffer(&indexed.buffer)
+                    .ok_or(Unresolved::IndexBuffer)?;
+                let view = D3D12_INDEX_BUFFER_VIEW {
+                    BufferLocation: location,
+                    SizeInBytes: indexed.buffer.size,
+                    Format: index_format(indexed.buffer.format),
+                };
+                Some((view, indexed.start_index))
+            }
+            None => None,
+        };
         let viewports: Vec<D3D12_VIEWPORT> = draw
             .viewports
             .iter()
@@ -322,8 +360,8 @@ impl Host for Recorder<'_> {
         // SAFETY: the list is open. The pipeline and root signature are
         // kept until the GPU has run the list; the views and addresses are
         // the resolver's, live until `execute` returns (see `Resolve`).
-        // The decode capped every count and checked every viewport and
-        // rectangle. The draw sets all the state it uses, so none is left
+        // The decode capped every count, checked every viewport and
+        // rectangle, and checked that an index buffer holds the indices. The draw sets all the state it uses, so none is left
         // from an earlier draw; the stencil reference stays at the list's
         // reset value, as no recorded command sets it.
         unsafe {
@@ -343,7 +381,14 @@ impl Host for Recorder<'_> {
             list.RSSetScissorRects(&scissors);
             list.OMSetBlendFactor(Some(&draw.blend_factor));
             list.IASetPrimitiveTopology(topology);
-            list.DrawInstanced(draw.vertices, draw.instances, 0, 0);
+            match indices {
+                // The base vertex is 0: the decode refuses any other.
+                Some((view, start_index)) => {
+                    list.IASetIndexBuffer(Some(&view));
+                    list.DrawIndexedInstanced(draw.vertices, draw.instances, start_index, 0, 0);
+                }
+                None => list.DrawInstanced(draw.vertices, draw.instances, 0, 0),
+            }
         }
         let waited = pipeline.waited;
         self.kept.push(pipeline);

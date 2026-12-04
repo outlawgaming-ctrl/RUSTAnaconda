@@ -22,7 +22,9 @@ use anaconda_d3d12::gpu::title_memory::TitleHeaps;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext, Offscreen};
 use anaconda_harness::require_gpu;
 use anaconda_memory::list::replay::{Draw, Executed, Unresolved};
-use anaconda_memory::list::{self as recorded, Command, Recording, RenderTargets, Topology};
+use anaconda_memory::list::{
+    self as recorded, Command, IndexBuffer, IndexFormat, Recording, RenderTargets, Topology,
+};
 use anaconda_memory::GpuMemory;
 use anaconda_pipeline::OPAQUE;
 use anaconda_shader::{ENTRY, PIXEL_PROFILE, PIXEL_STOPS, VERTEX_PROFILE, VERTEX_STOPS};
@@ -314,6 +316,12 @@ const KNOWN: usize = 7;
 const UNKNOWN: usize = 8;
 const TARGET_HANDLE: u64 = 0x100;
 const UNKNOWN_HANDLE: u64 = 0x200;
+/// The R16 indices of the indexed draw's buffer, two to a dword: the
+/// first point's corners, then the third point's.
+const INDICES: [u32; 3] = [1 << 16, 2 | (6 << 16), 7 | (8 << 16)];
+/// The title address the indexed draw's buffer is recorded at; only the
+/// resolver gives it meaning.
+const TITLE_INDICES: u64 = 0x3000;
 
 /// What the replay tests draw with and into: a target in the render target
 /// state, the four buffers behind the draw root signature's parameters,
@@ -327,6 +335,8 @@ struct Scene {
     points: ID3D12Resource,
     /// The vertex and the pixel entry's `stops`.
     stops: [ID3D12Resource; 2],
+    /// The index buffer, holding [`INDICES`].
+    indices: ID3D12Resource,
     root: ID3D12RootSignature,
     state: ID3D12PipelineState,
 }
@@ -430,6 +440,7 @@ float4 main() : SV_Target
             colours: uploaded(gpu, &[COLOUR]),
             points: uploaded(gpu, POINTS.as_flattened()),
             stops,
+            indices: uploaded(gpu, &INDICES),
             root,
             state,
         }
@@ -449,6 +460,7 @@ float4 main() : SV_Target
                 vertex_stops: address(&self.stops[0]),
                 pixel_stops: address(&self.stops[1]),
             },
+            index: Some(address(&self.indices)),
         }
     }
 }
@@ -511,7 +523,8 @@ fn first_dword(gpu: &GpuContext, buffer: &ID3D12Resource) -> u32 {
 }
 
 /// The answers for one [`Scene`]: its pipeline for [`KNOWN`], its target
-/// for [`TARGET_HANDLE`], and its four buffers. The one root
+/// for [`TARGET_HANDLE`], its four buffers and its index buffer, when
+/// `index` names one, for any title index buffer. The one root
 /// signature object is the pipeline's and the draw's, and the scene keeps
 /// every resource alive and the target in the render target state.
 struct Fixed {
@@ -519,6 +532,7 @@ struct Fixed {
     root: ID3D12RootSignature,
     view: D3D12_CPU_DESCRIPTOR_HANDLE,
     arguments: Arguments,
+    index: Option<u64>,
 }
 
 impl Resolve for Fixed {
@@ -534,39 +548,39 @@ impl Resolve for Fixed {
         (handle == TARGET_HANDLE).then_some(self.view)
     }
 
+    fn index_buffer(&self, _buffer: &IndexBuffer) -> Option<u64> {
+        self.index
+    }
+
     fn arguments(&self, _draw: &Draw) -> Option<Arguments> {
         Some(self.arguments)
     }
 }
 
-/// Two hand-built lists. The first clears the target, draws the points,
-/// then makes three draws that must be refused: from start vertex 1, with
-/// an unknown description, and to an unknown target. The second is a lone
-/// draw, which inherits nothing from the first.
-fn recordings() -> [Recording; 2] {
+/// The recorded pipeline command for the description numbered
+/// `description`.
+fn pipeline(description: usize) -> Command {
+    Command::Pipeline(recorded::Pipeline {
+        description,
+        state_carried: true,
+        topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
+    })
+}
+
+/// The recorded command binding the one render target at `handle`.
+fn target(r: &mut Recording, handle: u64) -> Command {
+    Command::RenderTargets(RenderTargets {
+        count: 1,
+        handles: Some(r.copy(&handle.to_le_bytes()).unwrap()),
+        single_range: false,
+        depth: None,
+    })
+}
+
+/// The commands that clear the target and set every piece of state a draw
+/// into it needs, the known pipeline and the known target last.
+fn prologue(r: &mut Recording) -> Vec<Command> {
     let le = |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
-    let pipeline = |description| {
-        Command::Pipeline(recorded::Pipeline {
-            description,
-            state_carried: true,
-            topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
-        })
-    };
-    let draw = |start_vertex| Command::Draw {
-        vertices: POINTS.len() as u32 * CORNERS,
-        instances: 1,
-        start_vertex,
-        start_instance: 0,
-    };
-    let mut r = Recording::new();
-    let target = |r: &mut Recording, handle: u64| {
-        Command::RenderTargets(RenderTargets {
-            count: 1,
-            handles: Some(r.copy(&handle.to_le_bytes()).unwrap()),
-            single_range: false,
-            depth: None,
-        })
-    };
     let side = SIDE as f32;
     let color = r.copy(&le(&CLEAR)).unwrap();
     let rects = r.copy(&[]).unwrap();
@@ -577,9 +591,7 @@ fn recordings() -> [Recording; 2] {
         .collect();
     let scissor = r.copy(&scissor).unwrap();
     let factor = r.copy(&le(&[1.0; 4])).unwrap();
-    let known = target(&mut r, TARGET_HANDLE);
-    let unknown = target(&mut r, UNKNOWN_HANDLE);
-    for command in [
+    vec![
         Command::ClearRenderTarget {
             handle: TARGET_HANDLE,
             color,
@@ -591,7 +603,25 @@ fn recordings() -> [Recording; 2] {
         Command::Topology(Topology::TriangleList),
         pipeline(KNOWN),
         Command::GraphicsRootSignature(1),
-        known,
+        target(r, TARGET_HANDLE),
+    ]
+}
+
+/// Two hand-built lists. The first clears the target, draws the points,
+/// then makes three draws that must be refused: from start vertex 1, with
+/// an unknown description, and to an unknown target. The second is a lone
+/// draw, which inherits nothing from the first.
+fn recordings() -> [Recording; 2] {
+    let draw = |start_vertex| Command::Draw {
+        vertices: POINTS.len() as u32 * CORNERS,
+        instances: 1,
+        start_vertex,
+        start_instance: 0,
+    };
+    let mut r = Recording::new();
+    let mut commands = prologue(&mut r);
+    let unknown = target(&mut r, UNKNOWN_HANDLE);
+    commands.extend([
         draw(0),
         draw(1),
         pipeline(UNKNOWN),
@@ -599,7 +629,8 @@ fn recordings() -> [Recording; 2] {
         pipeline(KNOWN),
         unknown,
         draw(0),
-    ] {
+    ]);
+    for command in commands {
         r.push(command);
     }
     let mut lone = Recording::new();
@@ -705,4 +736,80 @@ fn a_run_resolver_makes_nothing_and_submits_nothing() {
     assert_eq!(executed.clears_refused.of(Unresolved::Host), 1);
     assert_eq!(timeline.sent(), sent);
     assert!(plain.frame().is_none() && heaps.frame().is_none());
+}
+
+/// One list that binds an R16 index buffer at [`TITLE_INDICES`] and makes
+/// one indexed draw of its last three indices: the third point's corners.
+fn indexed_recording() -> Recording {
+    let mut r = Recording::new();
+    let mut commands = prologue(&mut r);
+    commands.extend([
+        Command::IndexBuffer(Some(IndexBuffer {
+            address: TITLE_INDICES,
+            size: (INDICES.len() * DWORD) as u32,
+            format: IndexFormat::R16,
+        })),
+        Command::DrawIndexed {
+            indices: CORNERS,
+            instances: 1,
+            start_index: CORNERS,
+            base_vertex: 0,
+            start_instance: 0,
+        },
+    ]);
+    for command in commands {
+        r.push(command);
+    }
+    r
+}
+
+/// What this proves: the replayer binds the host index buffer its resolver
+/// names, in the recorded format, and draws from the recorded start index,
+/// so only the third point is drawn; with no host buffer named, the draw is
+/// refused and nothing is drawn. On WARP, with the debug layer off.
+#[test]
+fn an_indexed_draw_uses_the_resolved_index_buffer_or_is_refused_without_one() {
+    let (_turn, gpu) = require_gpu!(warp());
+    let scene = Scene::new(&gpu);
+    let list = indexed_recording();
+    let timeline = gpu.queue().timeline();
+
+    let heaps = TitleHeaps::new(gpu.device().clone())
+        .with_draw_replay(gpu.clone(), Box::new(scene.resolver()))
+        .unwrap();
+    let executed = heaps.execute(&[&list]);
+    assert_eq!(executed.draws_made, 1, "{executed:?}");
+    refused(&executed, &[]);
+    let pixels = read_back(
+        &gpu,
+        &scene.target,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        timeline.sent(),
+    );
+    let mut want = vec![CLEARED; (SIDE * SIDE) as usize];
+    let [x, y] = POINTS[2];
+    want[(y * SIDE + x) as usize] = COLOUR;
+    assert_eq!(pixels, want, "{pixels:06x?}");
+    drop(heaps);
+
+    let unnamed = TitleHeaps::new(gpu.device().clone())
+        .with_draw_replay(
+            gpu.clone(),
+            Box::new(Fixed {
+                index: None,
+                ..scene.resolver()
+            }),
+        )
+        .unwrap();
+    let executed = unnamed.execute(&[&list]);
+    assert_eq!((executed.draws_made, executed.clears_made), (0, 1));
+    refused(&executed, &[(Unresolved::IndexBuffer, 1)]);
+    let pixels = read_back(
+        &gpu,
+        &scene.target,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        timeline.sent(),
+    );
+    assert_eq!(pixels, vec![CLEARED; (SIDE * SIDE) as usize]);
+    drop(unnamed);
 }
