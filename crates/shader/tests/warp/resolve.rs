@@ -374,6 +374,52 @@ fn the_frame_reads_back_the_last_drawn_rgba8_target() {
     );
 }
 
+/// What this proves: with placeholder fill on, a placeholder target is
+/// filled with magenta before its first draw only, so the pixels the
+/// triangle did not cover read back magenta; a later list's clear is not
+/// overwritten by a second fill.
+#[test]
+fn a_placeholder_target_is_filled_once_before_its_first_draw() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let title = Title::new(&gpu);
+    title.heaps().resolver().unwrap().fill_placeholders();
+    let magenta = [255, 0, 255, 255];
+    let drawn = |clear: bool| {
+        let list = list_into(
+            UNORM4,
+            RGBA8_RESOURCE,
+            OTHER_FORMAT,
+            0,
+            title.address,
+            3,
+            clear,
+        );
+        let executed = title.execute(&list);
+        assert_eq!(
+            (executed.draws_made, executed.draws_placeholder),
+            (1, 1),
+            "{executed:?}"
+        );
+        let frame = title.heaps().frame().unwrap().unwrap();
+        let pixels: Vec<[u8; 4]> = frame
+            .rgba
+            .chunks_exact(4)
+            .map(|p| p.try_into().unwrap())
+            .collect();
+        pixels.iter().filter(|&&p| p == magenta).count()
+    };
+    let filled = drawn(false);
+    assert!(
+        filled > 0 && filled < (SIDE * SIDE) as usize,
+        "magenta around the triangle: {filled}"
+    );
+    assert_eq!(drawn(true), 0, "the clear is not filled over");
+}
+
 /// What this proves: each refusal the resolver adds is counted under its
 /// own reason, a vertex that reads past its region stops and is counted,
 /// and the rings are free again for the next execute.

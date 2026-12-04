@@ -1079,6 +1079,16 @@ method is proven.
   list. Deleted when those slots are served. Slots 24, 70, 75, 126 and 142
   are served for their logged values (first-draw PR N, §9.2), so only 72,
   74 and 131 still need it.
+- New `ANACONDA_PLACEHOLDER_FILL`: `Kind::Hatch { delete_in_step: 4 }`, a
+  flag, off by default (first-draw PR Q). Run 97 made 147 of description
+  3's draws and captured an all-black target, which may be what they wrote
+  or the texture's first contents. On, the resolver fills a placeholder
+  render target with opaque magenta before the first draw made on it, so
+  a capture shows which pixels the draws wrote. Only a placeholder draw's
+  target is filled, so what it changes is counted with those draws as
+  `Hatch::PlaceholderTexture`. The pipeline's draw line also names the
+  carried depth and stencil tests, cull mode and first target's blend and
+  write mask. Deleted when target contents are carried.
 - New `ANACONDA_SHADER_SURVEY`: `Kind::Debug`, a flag, off by default. On,
   the survey (§10) is made and logged the first time each distinct shader
   is seen: a second pass over the shader, so it slows the start. It has no

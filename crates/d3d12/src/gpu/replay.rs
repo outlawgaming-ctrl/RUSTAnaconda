@@ -282,7 +282,16 @@ pub struct Arguments {
     /// Whether the draw's targets' earlier contents count and are not
     /// carried (`Hatch::PlaceholderTexture`).
     pub placeholder: bool,
+    /// Whether the first render target is cleared to
+    /// [`PLACEHOLDER_FILL`] before the draw: only for a placeholder draw,
+    /// behind `ANACONDA_PLACEHOLDER_FILL`.
+    pub fill: bool,
 }
+
+/// The colour `ANACONDA_PLACEHOLDER_FILL` fills a placeholder target with:
+/// opaque magenta, which no untouched texture holds, so a capture shows
+/// which pixels the draws wrote.
+pub const PLACEHOLDER_FILL: [f32; 4] = [1.0, 0.0, 1.0, 1.0];
 
 /// Resolves nothing: what a run uses until each answer is proven.
 pub struct Unproven;
@@ -718,6 +727,9 @@ impl Host for Recorder<'_> {
             list.RSSetScissorRects(&scissors);
             list.OMSetBlendFactor(Some(&draw.blend_factor));
             list.IASetPrimitiveTopology(topology);
+            if let Some(&view) = targets.first().filter(|_| arguments.fill) {
+                list.ClearRenderTargetView(view, &PLACEHOLDER_FILL, None);
+            }
             match indices {
                 // The base vertex is 0: the decode refuses any other.
                 Some((view, start_index)) => {
