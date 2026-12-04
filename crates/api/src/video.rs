@@ -4,8 +4,11 @@
 //! wait never ends. The open is served with a host handle that decodes
 //! nothing: one frame at 30 frames a second, no audio tracks. The frame
 //! buffers info gives a size, which the title needs to make the movie's
-//! texture, and no buffer sets. Every other video import stays a stub that
-//! answers 0, as before.
+//! texture, and no buffer sets. Next frame moves the handle's frame number
+//! on: run 90 showed the title waits for it to reach the frame count before
+//! it leaves the title screen, and with it stuck at 0 no later press had an
+//! input map to reach. Every other video import stays a stub that answers
+//! 0, as before.
 
 use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
@@ -46,6 +49,21 @@ extern "win64" fn open(_source: usize, _options: usize, _flags: usize) -> *mut u
     handle
 }
 
+/// Next frame (`handle`): the frame number (+0x10) goes up by one, up to
+/// the frame count (+0x8), which the title reads as the movie's end
+/// (title+0x2ef341, run 90g). Nothing is decoded.
+extern "win64" fn next_frame(handle: *mut u8) {
+    if handle.is_null() {
+        return;
+    }
+    // SAFETY: a handle `open` made (0x200 bytes, 16-byte aligned).
+    unsafe {
+        let frames = handle.add(0x8).cast::<u32>().read();
+        let frame = handle.add(0x10).cast::<u32>();
+        frame.write(frame.read().saturating_add(1).min(frames));
+    }
+}
+
 /// Get frame buffers info (`handle`, `out`): the size, and no buffer sets.
 extern "win64" fn frame_buffers_info(_handle: usize, out: *mut u8) {
     if out.is_null() {
@@ -71,11 +89,12 @@ fn served(name: &str) -> Option<*const ()> {
     match &function[4..] {
         "OpenWithOptions" => Some(open as *const ()),
         "GetFrameBuffersInfo" => Some(frame_buffers_info as *const ()),
+        "NextFrame" => Some(next_frame as *const ()),
         _ => None,
     }
 }
 
-/// Serves the title's video open and frame buffers info imports.
+/// Serves the title's video open, frame buffers info and next frame imports.
 pub(crate) fn serve<'a>(table: &mut HostTable, dlls: impl IntoIterator<Item = &'a ImportDll>) {
     for slot in slots(dlls) {
         if let Some(function) = served(&slot.name) {
@@ -94,6 +113,7 @@ mod tests {
     fn the_open_and_info_are_served_by_name() {
         assert!(served("Abcd2Movies.dll!AbcdOpenWithOptions").is_some());
         assert!(served("abcd2movies.dll!AbcdGetFrameBuffersInfo").is_some());
+        assert!(served("Abcd2Movies.dll!AbcdNextFrame").is_some());
         assert!(served("Abcd2Movies.dll!AbcdClose").is_none());
         assert!(served("other.dll!AbcdOpenWithOptions").is_none());
         assert!(served("ab.dll!ab").is_none());
@@ -110,6 +130,19 @@ mod tests {
             (1, 0, 30, 1)
         );
         assert_eq!((dword(0x38), dword(0x11c)), (0, 0));
+    }
+
+    #[test]
+    fn next_frame_moves_the_frame_number_to_the_end_and_stops() {
+        let h = open(0, 0, 0);
+        // SAFETY: the handle just made, 0x200 bytes.
+        let frame = || unsafe { h.add(0x10).cast::<u32>().read() };
+        assert_eq!(frame(), 0);
+        next_frame(h);
+        assert_eq!(frame(), 1, "the one frame's end");
+        next_frame(h);
+        assert_eq!(frame(), 1, "not past the frame count");
+        next_frame(std::ptr::null_mut());
     }
 
     #[test]
