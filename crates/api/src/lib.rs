@@ -215,7 +215,7 @@ const CRT_STDIO: &[&str] = &[
     "_set_fmode",
 ];
 /// The thread's own locale switch only: the conversions stay stubs.
-const CRT_LOCALE: &[&str] = &["_configthreadlocale"];
+const CRT_LOCALE: &[&str] = &["_configthreadlocale", "localeconv"];
 const CRT_TIME: &[&str] = &[
     "_difftime64",
     "_ftime64",
@@ -602,6 +602,7 @@ mod tests {
             "api-ms-win-crt-runtime-l1-1-0.dll!_initterm",
             "api-ms-win-crt-stdio-l1-1-0.dll!__stdio_common_vsprintf",
             "api-ms-win-crt-time-l1-1-0.dll!_time64",
+            "api-ms-win-crt-locale-l1-1-0.dll!localeconv",
         ] {
             assert_eq!(forward(name).map(|f| f.host), Some(UCRT), "{name}");
         }
