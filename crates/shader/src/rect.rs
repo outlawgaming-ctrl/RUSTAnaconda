@@ -12,6 +12,7 @@
 //! rectangles, not stated by any source; docs/shader-draw-form.md §3
 //! (rectangle lists) cites them (Mesa, MIT, behaviour only).
 
+use anaconda_measure::{Hatch, HatchTally};
 use anaconda_wave::float::is_nan;
 pub(crate) use anaconda_wave::float::INFINITY;
 
@@ -39,6 +40,26 @@ impl RectStop {
     /// The dword of the geometry entry's `stops` buffer that counts it.
     pub fn slot(self) -> usize {
         self as usize
+    }
+
+    /// Each reason with primitives stopped in `counts`, a geometry entry's
+    /// `stops` buffer read back, with their number. Each such reason is
+    /// counted once in `tally` as `Hatch::ShaderStopped`, as a vertex or
+    /// pixel entry's reasons are
+    /// ([`Lowered::draw_outcome`](crate::Lowered::draw_outcome)).
+    ///
+    /// Panics when `counts` is not one dword per reason long.
+    pub fn outcome(counts: &[u32], tally: &HatchTally) -> Vec<(RectStop, u32)> {
+        assert_eq!(counts.len(), Self::ALL.len(), "a geometry stops buffer");
+        let reached: Vec<(RectStop, u32)> = Self::ALL
+            .into_iter()
+            .map(|stop| (stop, counts[stop.slot()]))
+            .filter(|(_, count)| *count != 0)
+            .collect();
+        for _ in &reached {
+            tally.add(Hatch::ShaderStopped);
+        }
+        reached
     }
 }
 
@@ -146,6 +167,19 @@ mod tests {
             Ok(Some(rect)) => rect,
             other => panic!("{corners:x?}: {other:?}"),
         }
+    }
+
+    #[test]
+    fn each_reason_a_geometry_entry_reached_is_counted_once() {
+        let tally = HatchTally::new();
+        assert_eq!(RectStop::outcome(&[0, 0], &tally), []);
+        assert_eq!(tally.get(Hatch::ShaderStopped), 0);
+        let reached = RectStop::outcome(&[0, 4], &tally);
+        assert_eq!(reached, [(RectStop::NotAligned, 4)]);
+        assert_eq!(tally.get(Hatch::ShaderStopped), 1);
+        let reached = RectStop::outcome(&[2, 1], &tally);
+        assert_eq!(reached, [(RectStop::NotFlat, 2), (RectStop::NotAligned, 1)]);
+        assert_eq!(tally.get(Hatch::ShaderStopped), 3);
     }
 
     #[test]

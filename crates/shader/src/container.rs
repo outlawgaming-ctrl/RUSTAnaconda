@@ -661,6 +661,10 @@ pub struct DrawEntry {
     /// The program's stop table ([`Lowered::stops`]): what each of the
     /// entry's `stops` buffer slots after the first two counts, in order.
     pub stops: Vec<Stop>,
+    /// The parameters the entry hands on ([`Lowered::handed_on`]): what a
+    /// geometry entry after a vertex entry takes ([`rectangle`](crate::rectangle));
+    /// none for a pixel entry.
+    pub handed_on: Vec<u8>,
 }
 
 /// The draw entries (docs/shader-draw-form.md §8 step 6) of a graphics
@@ -732,6 +736,7 @@ fn entry(hlsl: Result<String, DrawError>, lowered: &Lowered) -> Result<DrawEntry
     Ok(DrawEntry {
         hlsl,
         stops: lowered.stops().to_vec(),
+        handed_on: lowered.handed_on(),
     })
 }
 

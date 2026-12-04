@@ -238,7 +238,7 @@ fn pipeline(
         topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
         samples: 1,
     };
-    super::draw::pipeline(device, root, &vs, &ps, &targets, &OPAQUE)
+    super::draw::pipeline(device, root, &vs, None, &ps, &targets, &OPAQUE)
         .map_err(|e| format!("cannot create the present pipeline: {e}"))
 }
 

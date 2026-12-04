@@ -3,8 +3,10 @@
 //! draws and clears that resolve into one host command list, submits it
 //! and blocks until the GPU has run it.
 //!
-//! The topology is the one the list recorded: a triangle list, the only
-//! one the decode lets through. What a recording cannot name yet (the host
+//! The topology is a triangle list, the only one the decode hands on: a
+//! draw under the console's rectangle list comes as a triangle list under
+//! a rectangle pipeline, whose geometry entry makes each fourth corner
+//! (design/rect-list.md §5). What a recording cannot name yet (the host
 //! pipeline, the host views behind the title's handles, the host buffer
 //! behind an index buffer's address, the shader inputs) comes from a
 //! [`Resolve`]. A run uses [`Unproven`], which resolves nothing, so a run
@@ -12,7 +14,9 @@
 
 use super::commands::Commands;
 use super::context::GpuContext;
-use super::draw::{LAUNCH_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT};
+use super::draw::{
+    GEOMETRY_STOPS_ROOT, LAUNCH_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT,
+};
 use super::event::Event;
 use anaconda_memory::list::replay::{
     refuse_all, replay, Clear, Draw, Executed, Host, Made, Unresolved, VIEWPORT_BOUNDS_MAX,
@@ -60,7 +64,7 @@ const REPLAY_SLOTS: usize = 1;
 ///   needs, and its formats are the views';
 /// - [`Pipeline::root`] has the layout of
 ///   [`draw::root_signature`](super::draw::root_signature), since the
-///   replayer binds by [`MEMORY_ROOT`] to [`PIXEL_STOPS_ROOT`], and each
+///   replayer binds by [`MEMORY_ROOT`] to [`GEOMETRY_STOPS_ROOT`], and each
 ///   of [`Arguments`]' addresses is a buffer of the kind that parameter
 ///   takes;
 /// - each view's resource is in the render target (or depth write) state
@@ -125,7 +129,7 @@ pub struct Pipeline {
     pub waited: bool,
 }
 
-/// The GPU addresses of the buffers behind the four parameters of
+/// The GPU addresses of the buffers behind the five parameters of
 /// [`draw::root_signature`](super::draw::root_signature).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Arguments {
@@ -141,6 +145,10 @@ pub struct Arguments {
     pub vertex_stops: u64,
     /// The pixel entry's stop counters, written at [`PIXEL_STOPS_ROOT`].
     pub pixel_stops: u64,
+    /// A rectangle pipeline's geometry entry's stop counters, one per
+    /// `anaconda_shader::RectStop` (read back with `RectStop::outcome`),
+    /// written at [`GEOMETRY_STOPS_ROOT`]; unread by any other pipeline.
+    pub geometry_stops: u64,
 }
 
 /// Resolves nothing: what a run uses until each answer is proven.
@@ -297,11 +305,13 @@ impl Host for Recorder<'_> {
     fn draw(&mut self, draw: &Draw) -> Result<Made, Unresolved> {
         // Everything resolves before the list is touched, so a refused
         // draw leaves no state behind.
+        // The decode hands a rectangle draw on as a triangle list, once it has
+        // checked the pipeline is a rectangle one. A rectangle list here
+        // skipped that check, and this recorder cannot see the pipeline's
+        // type, so it is refused rather than drawn as half of each rectangle.
         let topology = match draw.topology {
             Topology::TriangleList => D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-            // The decode refuses it before any host; as triangles it would
-            // cover half of each rectangle.
-            Topology::RectangleList => return Err(Unresolved::RectangleList),
+            Topology::RectangleList => return Err(Unresolved::RectangleTopologyType),
         };
         let pipeline = self.resolve.pipeline(draw.description)?;
         let targets = draw
@@ -371,6 +381,7 @@ impl Host for Recorder<'_> {
             list.SetGraphicsRootShaderResourceView(LAUNCH_ROOT, arguments.launch);
             list.SetGraphicsRootUnorderedAccessView(VERTEX_STOPS_ROOT, arguments.vertex_stops);
             list.SetGraphicsRootUnorderedAccessView(PIXEL_STOPS_ROOT, arguments.pixel_stops);
+            list.SetGraphicsRootUnorderedAccessView(GEOMETRY_STOPS_ROOT, arguments.geometry_stops);
             list.OMSetRenderTargets(
                 targets.len() as u32,
                 (!targets.is_empty()).then_some(targets.as_ptr()),

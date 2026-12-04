@@ -27,7 +27,10 @@ use anaconda_memory::list::{
 };
 use anaconda_memory::GpuMemory;
 use anaconda_pipeline::OPAQUE;
-use anaconda_shader::{ENTRY, PIXEL_PROFILE, PIXEL_STOPS, VERTEX_PROFILE, VERTEX_STOPS};
+use anaconda_shader::{
+    ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS, PIXEL_PROFILE, PIXEL_STOPS, VERTEX_PROFILE,
+    VERTEX_STOPS,
+};
 use anaconda_window::blit::{blit, Image};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use windows::core::Interface;
@@ -310,6 +313,7 @@ const CORNERS: u32 = 3;
 /// What each entry writes to the first dword of its own `stops` buffer.
 const VERTEX_MARKER: u32 = 0x5645_5254;
 const PIXEL_MARKER: u32 = 0x5049_5845;
+const GEOMETRY_MARKER: u32 = 0x4745_4F4D;
 /// The description number and the title handle the test's resolver knows,
 /// and ones it does not. Title handles are plain numbers to the host.
 const KNOWN: usize = 7;
@@ -325,7 +329,8 @@ const TITLE_INDICES: u64 = 0x3000;
 
 /// What the replay tests draw with and into: a target in the render target
 /// state, the four buffers behind the draw root signature's parameters,
-/// and a triangle pipeline whose entries read or write each of them.
+/// and a triangle pipeline whose entries read or write each of them, a
+/// geometry entry among them as a rectangle pipeline has.
 struct Scene {
     target: ID3D12Resource,
     rtv_heap: ID3D12DescriptorHeap,
@@ -333,8 +338,8 @@ struct Scene {
     colours: ID3D12Resource,
     /// `launch` (t1): the points.
     points: ID3D12Resource,
-    /// The vertex and the pixel entry's `stops`.
-    stops: [ID3D12Resource; 2],
+    /// The vertex, the pixel and the geometry entry's `stops`.
+    stops: [ID3D12Resource; 3],
     /// The index buffer, holding [`INDICES`].
     indices: ID3D12Resource,
     root: ID3D12RootSignature,
@@ -405,11 +410,29 @@ float4 main() : SV_Target
 }}
 "
         );
+        // The replayer cannot tell a rectangle pipeline from a triangle one:
+        // a geometry entry that hands each triangle on unchanged proves it
+        // binds that entry's stops.
+        let geometry = format!(
+            "struct Corner {{ float4 position : SV_Position; }};
+RWStructuredBuffer<uint> stops : register(u{GEOMETRY_STOPS});
+[maxvertexcount({CORNERS})]
+void main(triangle Corner corners[{CORNERS}], inout TriangleStream<Corner> output)
+{{
+    stops[0] = {GEOMETRY_MARKER}u;
+    for (uint i = 0u; i < {CORNERS}u; i++)
+    {{
+        output.Append(corners[i]);
+    }}
+}}
+"
+        );
         let root = draw::root_signature(device).unwrap();
         let state = draw::pipeline(
             device,
             &root,
             &draw::compile(&vertex, ENTRY, VERTEX_PROFILE).unwrap(),
+            Some(&draw::compile(&geometry, ENTRY, GEOMETRY_PROFILE).unwrap()),
             &draw::compile(&pixel, ENTRY, PIXEL_PROFILE).unwrap(),
             &Targets {
                 formats: vec![FRAME_FORMAT],
@@ -424,7 +447,7 @@ float4 main() : SV_Target
         stops.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         // Made in the common state, which every buffer decays to after a
         // list: the draw's root UAV and the test's copy each promote it.
-        let stops = [(); 2].map(|()| {
+        let stops = [(); 3].map(|()| {
             committed(
                 device,
                 D3D12_HEAP_TYPE_DEFAULT,
@@ -459,6 +482,7 @@ float4 main() : SV_Target
                 launch: address(&self.points),
                 vertex_stops: address(&self.stops[0]),
                 pixel_stops: address(&self.stops[1]),
+                geometry_stops: address(&self.stops[2]),
             },
             index: Some(address(&self.indices)),
         }
@@ -697,14 +721,15 @@ fn a_recorded_list_is_replayed_into_its_target_and_the_rest_refused() {
     // Each stage wrote its own buffer: swapped parameters would swap these.
     assert_eq!(first_dword(&gpu, &scene.stops[0]), VERTEX_MARKER);
     assert_eq!(first_dword(&gpu, &scene.stops[1]), PIXEL_MARKER);
+    assert_eq!(first_dword(&gpu, &scene.stops[2]), GEOMETRY_MARKER);
 
     // A second execute reuses the one slot, its last list long run.
     let again = heaps.execute(&[&first]);
     assert_eq!((again.draws_made, again.clears_made), (1, 1));
     assert_eq!(
         timeline.sent(),
-        sent + 5,
-        "the first list, three reads, then one more list"
+        sent + 6,
+        "the first list, four reads, then one more list"
     );
     drop(heaps);
 }

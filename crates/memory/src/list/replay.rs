@@ -17,10 +17,16 @@
 //! mark lasts to the list's reset, since the dropped call may have set
 //! state any later draw depends on.
 //!
-//! A dispatch is refused: nothing replays compute work yet. So is a draw
-//! under the console's rectangle list, which D3D12 does not have, a
-//! triangle list under a pipeline of another topology type
-//! ([`Unresolved::TopologyType`]), and a draw with a graphics root view
+//! A dispatch is refused: nothing replays compute work yet. A draw under
+//! the console's rectangle list is handed to the host as a triangle list,
+//! three vertices a rectangle, for a rectangle pipeline's geometry entry to
+//! complete (design/rect-list.md §5); it is refused under a pipeline that
+//! is not a rectangle pipeline ([`Unresolved::RectangleTopologyType`]) and
+//! for a vertex count that is not whole rectangles
+//! ([`Unresolved::RectangleVertices`]). So is a triangle list under a
+//! rectangle pipeline ([`Unresolved::TrianglesUnderRectangles`]) or a
+//! pipeline of another topology type ([`Unresolved::TopologyType`]), and a
+//! draw with a graphics root view
 //! bound that is not a CBV or SRV of the bound root signature
 //! ([`Unresolved::RootView`]), or with graphics root constants bound
 //! ([`Unresolved::RootConstants`]), which the replay's root signature has
@@ -36,7 +42,7 @@ use super::{
     RootView, Span, Topology, BLEND_FACTOR_BYTES, CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES,
     RENDER_TARGETS_MAX, VIEWPORTS_MAX, VIEWPORT_BYTES, WORD_BYTES,
 };
-use anaconda_pipeline::TOPOLOGY_TRIANGLE;
+use anaconda_pipeline::{TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE};
 use std::collections::BTreeMap;
 
 /// The lowest viewport origin D3D12 takes (`D3D12_VIEWPORT_BOUNDS_MIN`).
@@ -66,9 +72,18 @@ pub enum Unresolved {
     /// No primitive topology is set: slot 20 was not called in this list,
     /// or its last call passed a value that is not served.
     Topology,
-    /// The console's rectangle list: the host does not expand its three
-    /// corners into triangles yet.
-    RectangleList,
+    /// The console's rectangle list under a pipeline whose topology type
+    /// is not the rectangle list: the host pipeline has no geometry entry
+    /// to make each fourth corner, and as triangles it would cover half of
+    /// each rectangle.
+    RectangleTopologyType,
+    /// The console's rectangle list with a vertex count that is not a
+    /// multiple of three, whole rectangles: no logged draw has one, and
+    /// what the console does with the remainder is not established.
+    RectangleVertices,
+    /// A triangle list under a rectangle-list pipeline, whose geometry
+    /// entry would draw each triangle as a rectangle.
+    TrianglesUnderRectangles,
     /// The bound pipeline's topology type is not the triangle a triangle
     /// list draws under; D3D12 does not check this.
     TopologyType,
@@ -196,8 +211,10 @@ pub struct Draw {
     pub vertices: u32,
     /// The instances: 0 or 1 ([`draw_refusal`] refuses more).
     pub instances: u32,
-    /// The primitive topology set before the draw. The decode refuses a
-    /// [`Topology::RectangleList`], so a host is never handed one.
+    /// The primitive topology the host draws with. The decode hands a draw
+    /// under the console's rectangle list on as a
+    /// [`Topology::TriangleList`] under a rectangle pipeline, so a host is
+    /// never handed a [`Topology::RectangleList`].
     pub topology: Topology,
     /// Each viewport: left, top, width, height, least and most depth.
     pub viewports: Vec<[f32; 6]>,
@@ -381,14 +398,9 @@ fn decode_draw(
     if handles.len() != targets.count as usize * CPU_HANDLE_BYTES {
         return Err(Unresolved::Payload);
     }
-    let topology = match bound.topology {
-        None => return Err(Unresolved::Topology),
-        // Drawn as a triangle list it would cover half the rectangle.
-        Some(Topology::RectangleList) => return Err(Unresolved::RectangleList),
-        Some(topology @ Topology::TriangleList) => topology,
-    };
-    if pipeline.topology_type != TOPOLOGY_TRIANGLE {
-        return Err(Unresolved::TopologyType);
+    let topology = bound.topology.ok_or(Unresolved::Topology)?;
+    if let Some(why) = topology_refusal(topology, pipeline.topology_type, vertices) {
+        return Err(why);
     }
     if !bound.graphics_views.values().all(RootView::readable) {
         return Err(Unresolved::RootView);
@@ -402,7 +414,9 @@ fn decode_draw(
         views: bound.graphics_views.clone(),
         vertices,
         instances,
-        topology,
+        // The rectangle pipeline's geometry entry takes the rectangle's
+        // three corners as a triangle.
+        topology: Topology::TriangleList,
         viewports,
         scissors,
         blend_factor,
@@ -413,6 +427,34 @@ fn decode_draw(
         depth: targets.depth,
         indexed: None,
     })
+}
+
+/// Why a draw of `vertices` under `topology` cannot be drawn by a pipeline
+/// of `topology_type`, or `None`: a triangle list draws under a triangle
+/// pipeline, and the console's rectangle list, whole rectangles of three
+/// vertices, under a rectangle pipeline.
+pub(super) fn topology_refusal(
+    topology: Topology,
+    topology_type: u32,
+    vertices: u32,
+) -> Option<Unresolved> {
+    /// The vertices of one rectangle: three of its corners.
+    const RECTANGLE_VERTICES: u32 = 3;
+    match topology {
+        Topology::RectangleList if topology_type != TOPOLOGY_RECTANGLE => {
+            Some(Unresolved::RectangleTopologyType)
+        }
+        Topology::RectangleList if vertices % RECTANGLE_VERTICES != 0 => {
+            Some(Unresolved::RectangleVertices)
+        }
+        Topology::TriangleList if topology_type == TOPOLOGY_RECTANGLE => {
+            Some(Unresolved::TrianglesUnderRectangles)
+        }
+        Topology::TriangleList if topology_type != TOPOLOGY_TRIANGLE => {
+            Some(Unresolved::TopologyType)
+        }
+        Topology::RectangleList | Topology::TriangleList => None,
+    }
 }
 
 /// The indexed draw of `numbers` (indices, instances, start index, start
@@ -640,7 +682,9 @@ mod tests {
             Unresolved::Payload,
             Unresolved::Rectangles,
             Unresolved::Topology,
-            Unresolved::RectangleList,
+            Unresolved::RectangleTopologyType,
+            Unresolved::RectangleVertices,
+            Unresolved::TrianglesUnderRectangles,
             Unresolved::TopologyType,
             Unresolved::Pipeline,
             Unresolved::PipelineNotMade,
@@ -837,7 +881,7 @@ mod tests {
         assert_eq!(refusal(&whole), Unresolved::Topology);
 
         let rectangles = drawn(|_| vec![Command::Topology(Topology::RectangleList)]);
-        assert_eq!(refusal(&rectangles), Unresolved::RectangleList);
+        assert_eq!(refusal(&rectangles), Unresolved::RectangleTopologyType);
 
         // The last topology set is the draw's, and a list inherits none.
         let back = drawn(|_| {
@@ -896,6 +940,67 @@ mod tests {
     }
 
     #[test]
+    fn a_rectangle_list_draws_as_triangles_under_a_rectangle_pipeline_only() {
+        let rectangle_pipeline = typed_pipeline(DESCRIPTION, TOPOLOGY_RECTANGLE);
+        let rectangles = Command::Topology(Topology::RectangleList);
+        // Under a rectangle pipeline: handed on as a triangle list, the
+        // vertex count the console's.
+        let r = drawn(|_| vec![rectangle_pipeline, rectangles]);
+        let mut host = Fake::default();
+        assert_eq!(replay(&[&r], &mut host).draws_made, 1);
+        assert_eq!(host.draws[0].topology, Topology::TriangleList);
+        assert_eq!(host.draws[0].vertices, 3);
+        // Under a triangle pipeline, and a triangle list under a
+        // rectangle pipeline: each refused by name.
+        let under_triangles = drawn(|_| vec![rectangles]);
+        assert_eq!(refusal(&under_triangles), Unresolved::RectangleTopologyType);
+        let triangles = drawn(|_| vec![rectangle_pipeline]);
+        assert_eq!(refusal(&triangles), Unresolved::TrianglesUnderRectangles);
+        // A count that is not whole rectangles, drawn or indexed.
+        for vertices in [1, 2, 4, 5] {
+            let mut r = bound();
+            r.push(rectangle_pipeline);
+            r.push(rectangles);
+            r.push(Command::Draw {
+                vertices,
+                instances: 1,
+                start_vertex: 0,
+                start_instance: 0,
+            });
+            assert_eq!(refusal(&r), Unresolved::RectangleVertices, "{vertices}");
+        }
+        for vertices in [0, 6] {
+            let mut r = bound();
+            r.push(rectangle_pipeline);
+            r.push(rectangles);
+            r.push(Command::Draw {
+                vertices,
+                instances: 1,
+                start_vertex: 0,
+                start_instance: 0,
+            });
+            assert_eq!(replay(&[&r], &mut Fake::default()).draws_made, 1);
+        }
+        // Indexed: the index count is the count checked.
+        let buffer = Command::IndexBuffer(Some(index_buffer(28)));
+        let four = Command::DrawIndexed {
+            indices: 4,
+            instances: 1,
+            start_index: 8,
+            base_vertex: 0,
+            start_instance: 0,
+        };
+        let r = drawn_indexed(vec![rectangle_pipeline, rectangles, buffer], four);
+        assert_eq!(refusal(&r), Unresolved::RectangleVertices);
+        let r = drawn_indexed(vec![rectangle_pipeline, rectangles, buffer], indexed(0, 0));
+        let mut host = Fake::default();
+        assert_eq!(replay(&[&r], &mut host).draws_made, 1);
+        assert_eq!(host.draws[0].topology, Topology::TriangleList);
+        assert_eq!(host.draws[0].vertices, 6);
+        assert!(host.draws[0].indexed.is_some());
+    }
+
+    #[test]
     fn the_topology_refusals_come_in_their_order() {
         let view = Command::GraphicsRootView {
             index: 0,
@@ -912,7 +1017,7 @@ mod tests {
         assert_eq!(refusal(&unset), Unresolved::Topology);
         // A rectangle list is named over the pipeline's type.
         let rectangles = drawn(|_| vec![line, view, Command::Topology(Topology::RectangleList)]);
-        assert_eq!(refusal(&rectangles), Unresolved::RectangleList);
+        assert_eq!(refusal(&rectangles), Unresolved::RectangleTopologyType);
         // The pipeline's type is named over a root view.
         assert_eq!(
             refusal(&drawn(|_| vec![line, view])),
@@ -930,7 +1035,7 @@ mod tests {
         assert_eq!(refusal(&drawn(|_| vec![view])), Unresolved::RootView);
         // The topology is checked first: a rectangle list is named over it.
         let rectangles = drawn(|_| vec![view, Command::Topology(Topology::RectangleList)]);
-        assert_eq!(refusal(&rectangles), Unresolved::RectangleList);
+        assert_eq!(refusal(&rectangles), Unresolved::RectangleTopologyType);
         // A table bound over it, or a new root signature, unbinds it.
         let table = Command::GraphicsRootTable {
             index: 0,
@@ -978,7 +1083,7 @@ mod tests {
         // Readable views keep the decode's order: a rectangle list is still
         // named, and root constants beside them still refuse.
         let rectangles = drawn(|_| vec![view(0, srv), Command::Topology(Topology::RectangleList)]);
-        assert_eq!(refusal(&rectangles), Unresolved::RectangleList);
+        assert_eq!(refusal(&rectangles), Unresolved::RectangleTopologyType);
         let constants = drawn(|r| {
             let values = r.copy(&[0; 8]).unwrap();
             vec![
