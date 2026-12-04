@@ -165,7 +165,7 @@ token read as a number is not refused there: that is the lowering's static
 links no callee: every call stops with `NO_CALLEE` and every
 `s_setpc_b64` with `CODE_NOT_GIVEN`.
 
-### Rectangle lists (headless part built)
+### Rectangle lists (built)
 
 The design is design/rect-list.md in the project files: the console draws
 a rectangle-list primitive (topology 0x11) from three corners and makes the
@@ -185,7 +185,7 @@ list as the output primitive type (`src/gallium/drivers/radeonsi/si_pipe.h`,
 only; no code was taken from them. No picture has shown the rule on the
 console, so corners that are not an axis-aligned right angle are refused.
 
-Built, in `anaconda-shader`, with no host path using it yet:
+Built, in `anaconda-shader` (the first step):
 
 - `rect::fourth(corners)` is the reference. Corners are the vertex entry's
   positions as raw dwords. A corner with a NaN component (the vertex
@@ -223,8 +223,43 @@ glslang does not check Direct3D's register limits), and its body run on lavapipe
 with only the entry line and `Append` replaced) on about 120,000 corner
 sets against `fourth`, bit for bit, with each guard of the shader removed
 in turn to see the comparison fail. Not compiled with FXC, not run as a
-geometry stage, not run in the game. The pipeline, replay and Direct3D 12
-plumbing and the WARP tests are the design's second step.
+geometry stage, not run in the game.
+
+The second step carries it to the host (design/rect-list.md §5):
+
+- `anaconda_pipeline::carried` takes topology type 19
+  (`TOPOLOGY_RECTANGLE`) as a rectangle pipeline, refused as "rectangle
+  with cull mode N" unless the cull mode is none, since how the console
+  culls a rectangle and which way it faces is not established;
+  conservative rasterisation is refused for every topology already.
+  `host_topology` gives the host type, triangle, and the description
+  keeps 19 as its mark.
+- The api's draw line builds the vertex, geometry and pixel entries for a
+  rectangle pipeline (", geometry made for a rectangle list"); the
+  geometry entry is `rectangle` of what the vertex entry hands on
+  (`DrawEntry::handed_on`), made when the description's pipeline is made,
+  and `DrawPipeline::geometry` carries it. `DrawPipelines` compiles it for
+  `GEOMETRY_PROFILE` and `draw::pipeline` sets it as the pipeline's GS.
+- The draw root signature has a fifth parameter, `GEOMETRY_STOPS_ROOT`, a
+  root UAV at `GEOMETRY_STOPS` seen by the geometry stage only;
+  `Arguments::geometry_stops` names its buffer, and `RectStop::outcome`
+  reads it back and counts each reason reached once as
+  `Hatch::ShaderStopped`, as `draw_outcome` does for the other stages.
+- The replay decode hands a draw under the rectangle list on as a
+  triangle list, its vertex count the console's, under a rectangle
+  pipeline only. It refuses by name a rectangle list under any other
+  pipeline (`Unresolved::RectangleTopologyType`), a triangle list under a
+  rectangle pipeline (`Unresolved::TrianglesUnderRectangles`) and a
+  rectangle list whose vertex count is not a multiple of three
+  (`Unresolved::RectangleVertices`); the draw dump names the same.
+
+Checked: compiled for Linux and for Windows (clippy), unit tested, each
+of the cull and vertex-count guards removed in turn to see a test fail;
+the generated geometry text compiled with glslang. The WARP tests (each
+corner order covering each pixel once by additive blending with vertex
+0's parameter, a rotated and an unflat rectangle drawing nothing and
+counting once, a stopped corner counted as the vertex's stop only) are
+compiled, not run here; they run on Windows CI. Not run in the game.
 
 ## 4. Linking stages, and what is not established
 
@@ -649,7 +684,7 @@ still not served until its call site is read (§9.2 item 1). From slot 32 to
 |---|---|---|---|
 | list 12 | `DrawInstanced` | fits, three of four words seen; run 62 logged all four words of every call: one value set only, three a frame, full-screen passes, one call site; no scene draw seen; **proven by run 69 call site**: `(u32 vertices, u32 instances, u32 start vertex, u32 start instance)`, the start instance a dword on the stack | Served. Whether it carries the scene's draws. |
 | list 14 | `Dispatch` | fits for two words; third unconfirmed; run 62: one value set and one call site, once a frame; **proven by run 78 call site**: `(u32 x, u32 y, u32 z)`, the three registers passed straight through one wrapper; one of the wrapper's many callers is logged | Served. A call with other counts. Whether anything calls the slot without the wrapper. |
-| list 20 | `IASetPrimitiveTopology` | fits, rdx only; run 62: one of its two values is outside the PC enum; run 68 read the call site: it sets rdx only; **proven by run 78 call site**: the title's own table for the inline form maps the value outside the PC enum to the console GPU's rectangle list, and the vertices of the draws under it are three corners of a rectangle | Served for the two logged values. How the console GPU places the fourth corner is inferred, not seen in a picture, so a draw under the rectangle list is refused at replay. |
+| list 20 | `IASetPrimitiveTopology` | fits, rdx only; run 62: one of its two values is outside the PC enum; run 68 read the call site: it sets rdx only; **proven by run 78 call site**: the title's own table for the inline form maps the value outside the PC enum to the console GPU's rectangle list, and the vertices of the draws under it are three corners of a rectangle | Served for the two logged values. A draw under the rectangle list replays as a triangle list under a rectangle pipeline's geometry entry (§3, rectangle lists); how the console GPU places the fourth corner is inferred, not seen in a picture, so corners that are not an axis-aligned right angle are counted and not drawn. |
 | list 21 | `RSSetViewports` | **settled by run 62**: `(u32 count, *const D3D12_VIEWPORT)` | Served; call site read in run 63. |
 | list 22 | `RSSetScissorRects` | **settled by run 62**: `(u32 count, *const RECT)` | Served; call site read in run 63. |
 | list 23 | `OMSetBlendFactor` | **settled by run 62**: `(*const [f32; 4])` | Served; call site read in run 63. |
@@ -845,9 +880,12 @@ method is proven.
   set in its list, and one whose payload is unreadable, ragged, empty, over
   D3D12's count caps, or holds a viewport or rectangle D3D12 does not take
   (the bytes are the title's). It refuses a draw with no topology set in
-  its list, and by its own reason a draw under the console's rectangle
-  list: D3D12 has none, and drawn as triangles it would cover half of each
-  rectangle. It refuses a draw with a graphics root view bound that is a
+  its list. A draw under the console's rectangle list is handed on as a
+  triangle list under a rectangle pipeline, whose geometry entry makes
+  each fourth corner (§3, rectangle lists), and refused by its own reason
+  under any other pipeline or for a vertex count that is not whole
+  rectangles; a triangle list under a rectangle pipeline is refused too.
+  It refuses a draw with a graphics root view bound that is a
   UAV or of unknown kind (`Unresolved::RootView`); CBV and SRV views pass
   to the host in `Draw.views`, with the bound graphics root signature's id
   in `Draw.root_signature` (§9.9 step 11, first-draw PR G). It refuses
@@ -1138,8 +1176,10 @@ Runs happen on the owner's machine, and their logs stay out of git.
    test; a depth format that is not one, or a depth or stencil test with no
    depth format; hull, domain or geometry code, stream output, view
    instancing, pipeline flags, a sample count of 0 or sample quality, a
-   topology type other than point, line or triangle, a strip cut value and
-   a console record. The input layout is not read, as before. The
+   topology type other than point, line, triangle or the console's
+   rectangle list (19, carried only with no culling; §3, rectangle lists),
+   a strip cut value and a console record. The input layout is not read,
+   as before. The
    description keeps the result, so pipelines that differ only in state
    get different numbers, and the pipeline object keeps whether the state
    is carried for the pipeline command. A description whose state is not
@@ -1162,7 +1202,8 @@ Runs happen on the owner's machine, and their logs stay out of git.
     - The queue's execute calls `execute` (step 11). The run summary
       prints no waited count yet.
     - In a run the resolver is `Unproven`. Every draw is refused: one with
-      no topology set, under the rectangle list or with a UAV or
+      no topology set, a rectangle list or triangle list under a pipeline
+      of the other kind, or with a UAV or
       unknown-kind root view bound (`Unresolved::RootView`) by the decode,
       while CBV and SRV views pass to the host in `Draw.views` (step 11,
       first-draw PR G), one with root constants bound, an indexed draw
