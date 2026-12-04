@@ -403,6 +403,20 @@ pub fn index_pair(sym: u16, row: usize) -> (u16, u16) {
     }
 }
 
+/// Block `i`'s 16 residual codes of index set `set`, in pixel order.
+#[inline]
+pub fn index_codes(lanes: &LaneOutput, i: usize, set: usize) -> [u16; 16] {
+    let mut out = [0; 16];
+    for (row, &lane) in INDEX_LANES[set].iter().enumerate() {
+        for half in 0..2 {
+            let (l, r) = index_pair(lanes.lane(lane)[2 * i + half], row);
+            out[4 * row + 2 * half] = l;
+            out[4 * row + 2 * half + 1] = r;
+        }
+    }
+    out
+}
+
 /// The index symbol holding the residual codes `left` and `right` in row `row`.
 #[inline]
 pub fn index_symbol(left: u16, right: u16, row: usize) -> u16 {
@@ -639,28 +653,20 @@ pub fn apply(
             }
         }
     }
-    let bits = c.index_bits();
-    for set in 0..2 {
-        let b = bits[set];
+    for (set, b) in c.index_bits().into_iter().enumerate() {
         if b == 0 {
             continue;
         }
-        for (row, &lane) in INDEX_LANES[set].iter().enumerate() {
-            for half in 0..2 {
-                let (l, r) = index_pair(lanes.lane(lane)[2 * i + half], row);
-                for (h, code) in [l, r].into_iter().enumerate() {
-                    let p = 4 * row + 2 * half + h;
-                    let res = format::residual(code, b as u32);
-                    let base = xr.ix[set][p] >> (4 - b);
-                    st.ix[set][p] = (base.wrapping_add(res) & (0xF >> (4 - b))) << (4 - b);
-                    let bad = match xr_known {
-                        Some(k) => k.ix[set][p] < b,
-                        None => xr_unk.ix[set] >> p & 1 != 0,
-                    };
-                    if bad {
-                        unk.ix[set] |= 1 << p;
-                    }
-                }
+        for (p, &code) in index_codes(lanes, i, set).iter().enumerate() {
+            let res = format::residual(code, b as u32);
+            let base = xr.ix[set][p] >> (4 - b);
+            st.ix[set][p] = (base.wrapping_add(res) & (0xF >> (4 - b))) << (4 - b);
+            let bad = match xr_known {
+                Some(k) => k.ix[set][p] < b,
+                None => xr_unk.ix[set] >> p & 1 != 0,
+            };
+            if bad {
+                unk.ix[set] |= 1 << p;
             }
         }
     }

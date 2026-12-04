@@ -47,7 +47,7 @@ pub struct Anchors {
 
 /// The ruled controls, a placeholder partition 0 for the open codes, and
 /// for each control code its index among the open codes.
-fn tables() -> &'static (bc7::Tables, Vec<Option<usize>>) {
+pub(crate) fn tables() -> &'static (bc7::Tables, Vec<Option<usize>>) {
     static T: std::sync::OnceLock<(bc7::Tables, Vec<Option<usize>>)> = std::sync::OnceLock::new();
     T.get_or_init(|| {
         let mut tables = bc7::Tables::empty();
@@ -71,7 +71,7 @@ fn tables() -> &'static (bc7::Tables, Vec<Option<usize>>) {
 }
 
 /// Whether `st`'s index sets break the anchor rule under `c`.
-fn breaks(c: Control, st: &bc7::State) -> bool {
+pub(crate) fn breaks(c: Control, st: &bc7::State) -> bool {
     let set0 = (0..16).any(|p| c.anchors() >> p & 1 != 0 && st.ix[0][p] & TOP != 0);
     // A second index set (modes 4 and 5) has one subset: its anchor is pixel 0.
     let set1 = c.index_bits()[1] != 0 && st.ix[1][0] & TOP != 0;
@@ -151,20 +151,20 @@ impl Anchors {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::census::tests::{hand_lanes, set};
     use anaconda_bcpack::format::{self, Mode};
 
     /// Sets block `i`'s control code.
-    fn set_code(l: &mut LaneOutput, i: usize, code: usize) {
+    pub(crate) fn set_code(l: &mut LaneOutput, i: usize, code: usize) {
         set(l, 15, 2 * i, (code & 31) as u16);
         set(l, 15, 2 * i + 1, (code >> 5) as u16);
     }
 
     /// Sets the residual of pixel `p` of index set 0 of block `i`
     /// (references zero, so it is the pixel's value modulo 2^bits).
-    fn set_index(l: &mut LaneOutput, i: usize, p: usize, v: i32) {
+    pub(crate) fn set_index(l: &mut LaneOutput, i: usize, p: usize, v: i32) {
         let (row, col) = (p / 4, p % 4);
         let lane = bc7::INDEX_LANES[0][row];
         let at = 2 * i + col / 2;

@@ -11,12 +11,18 @@
 //! `census` decodes the entropy layer of every BCPack chunk and counts what
 //! a clean-room fit of the format's tables can observe ([`census`]).
 //!
-//! Clean room: the tool never loads the tables shipped with
-//! `anaconda-bcpack` and never rebuilds a block with them; a test below
-//! fails if its source names them.
+//! Clean room: the tool never loads the GPL-derived reference tables the
+//! plan replaces, or the crate loaders that read them, and
+//! never rebuilds a block with a dictionary or window value. The only
+//! tables it reads are clean ones: BC1's quad codebook and the measured
+//! pair ranks ([`conventions`]). A test below fails if its source names
+//! anything else.
 
 mod anchors;
 mod census;
+mod conventions;
+mod flat;
+mod spare;
 mod store;
 mod twins;
 
@@ -25,7 +31,10 @@ use anaconda_bcpack::rans::LaneOutput;
 use anaconda_switch::Switches;
 use anchors::Anchors;
 use census::{Census, Cheapest, ModeCensus, References, MODES, RULES, WINDOWS};
+use conventions::{Channel, Conventions};
+use flat::Flat;
 use serde_json::{json, Value};
+use spare::{Range, Spare};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -237,6 +246,89 @@ fn reference_report(r: &References) -> Value {
     json!({"chosen": r.chosen, "exact": r.exact, "rules": rules})
 }
 
+/// Order counts as `[codes used, e0 > e1, e0 == e1, e0 < e1]`, nonzero rows only.
+fn order_rows(order: &[[u64; 3]]) -> Value {
+    order
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| o.iter().any(|&n| n != 0))
+        .map(|(mask, o)| json!([mask, o[0], o[1], o[2]]))
+        .collect()
+}
+
+fn channel_report(ch: &Channel) -> Value {
+    let pairs = |m: &BTreeMap<u32, u64>| -> Vec<Value> {
+        m.iter()
+            .map(|(&pair, &n)| json!([pair >> 16, pair & 0xFFFF, n]))
+            .collect()
+    };
+    json!({
+        "name": ch.name,
+        "order": order_rows(&ch.order),
+        "order_signed": order_rows(&ch.order_signed),
+        "unused": {"code0_only": ch.unused[0], "code1_only": ch.unused[1]},
+        "free_pairs": pairs(&ch.free),
+        "free_other": ch.free_other,
+        "free_pairs_signed": pairs(&ch.free_signed),
+        "free_signed_other": ch.free_signed_other,
+    })
+}
+
+fn conventions_report(c: &Conventions) -> Value {
+    let channels: Vec<Value> = c.channels.iter().map(channel_report).collect();
+    json!({"tested": c.tested, "channels": channels})
+}
+
+fn range_rows(ranges: &[Range]) -> Value {
+    ranges
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.codes.iter().any(|&n| n != 0))
+        .map(|(bits, r)| {
+            let last = r.codes.iter().rposition(|&n| n != 0).unwrap_or(0);
+            json!({
+                "bits": bits,
+                "codes": r.codes.iter().sum::<u64>(),
+                "beyond": r.beyond(bits as u32),
+                "max_code": last,
+                "tested": r.tested,
+                "wraps": r.wraps,
+                "histogram": &r.codes[..=last],
+            })
+        })
+        .collect()
+}
+
+fn spare_report(s: &Spare) -> Value {
+    json!({"endpoints": range_rows(&s.endpoints), "indices": range_rows(&s.indices)})
+}
+
+fn flat_report(t: &Flat) -> Value {
+    let ruled: Vec<Value> = t
+        .ruled
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.tested != 0)
+        .map(|(mode, r)| json!({"mode": mode, "tested": r.tested, "breaks": r.breaks, "uncopied": r.uncopied}))
+        .collect();
+    let open: Vec<Value> = t
+        .open
+        .iter()
+        .map(|o| {
+            json!({
+                "code": o.code,
+                "mode": o.mode,
+                "tested": o.tested,
+                "breaks": o.breaks,
+                "uncopied": o.uncopied,
+                "roughness": o.roughness,
+                "wins": o.wins,
+            })
+        })
+        .collect();
+    json!({"ruled": ruled, "open": open})
+}
+
 fn mode_report(c: &ModeCensus, t: Option<&ModeTwins>) -> Value {
     let seen = |v: &[u64]| v.iter().filter(|&&n| n != 0).count();
     let truths = t.map(|t| {
@@ -263,6 +355,9 @@ fn mode_report(c: &ModeCensus, t: Option<&ModeTwins>) -> Value {
         "reference_rules": reference_report(&c.references),
         "plain_twins": truths,
         "anchor_rule": c.anchors.as_ref().map(anchor_report),
+        "conventions": c.conventions.as_ref().map(conventions_report),
+        "spare_range": c.spare.as_ref().map(spare_report),
+        "flat_rule": c.flat.as_ref().map(flat_report),
         "endpoint_roots": c.endpoint_roots.iter().sum::<u64>(),
         "endpoint_entries_seen": seen(&c.endpoint_roots),
         "index_roots": c.index_roots.iter().sum::<u64>(),
@@ -272,6 +367,8 @@ fn mode_report(c: &ModeCensus, t: Option<&ModeTwins>) -> Value {
             "endpoint_roots": c.endpoint_roots,
             "index_roots": c.index_roots,
             "controls": c.controls,
+            "endpoint_trees": c.endpoint_trees,
+            "index_trees": c.index_trees,
         },
     })
 }
@@ -350,6 +447,9 @@ mod tests {
             ["synthetic", "("].concat(),
             ["data/", "reference"].concat(),
         ];
+        // The crate data files it may include: the clean ones.
+        let data = ["bcpack", "/data/"].concat();
+        let allowed = ["bc1_quad_table.json", "measured/"];
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = 0;
         for entry in std::fs::read_dir(&src).unwrap() {
@@ -362,6 +462,15 @@ mod tests {
                         !text.contains(word.as_str()),
                         "{} names {word}",
                         path.display()
+                    );
+                }
+                for (at, _) in text.match_indices(data.as_str()) {
+                    let rest = &text[at + data.len()..];
+                    assert!(
+                        allowed.iter().any(|a| rest.starts_with(a)),
+                        "{} reads crate data outside the clean files: {}",
+                        path.display(),
+                        &rest[..rest.len().min(40)]
                     );
                 }
             }

@@ -2,9 +2,11 @@
 //! chunks offer a clean-room fit of the format's tables, before any value is
 //! fitted.
 //!
-//! It reads each chunk's lanes and references only. Every table it hands to
-//! the crate is empty, so nothing it counts depends on the tables that are
-//! to be replaced.
+//! It reads each chunk's lanes and references. No dictionary or window
+//! value is handed to the crate; the only filled tables are the clean index
+//! tables of the block conventions ([`crate::conventions`]: BC1's quad
+//! codebook and the measured pair ranks). Nothing it counts depends on the
+//! tables that are to be replaced.
 //!
 //! Per mode it counts:
 //!
@@ -13,8 +15,13 @@
 //!   if some do;
 //! * the blocks that start from each table entry (a BC1 window slot or a
 //!   dictionary entry), per half: the observations a fit of that entry has;
+//! * the blocks that descend from each table entry: its whole tree;
 //! * BC7: the blocks per control code, and the anchor rule (oracle O2) on
 //!   the control codes ([`crate::anchors`]);
+//! * BC7: the spare range of the residual codes ([`crate::spare`]), and
+//!   the flat rule on the indices (oracle O6, [`crate::flat`]);
+//! * the other modes: the encoder's block conventions on table-free blocks
+//!   (oracle O5, [`crate::conventions`]);
 //! * the reference rules (oracle O3 and its variants) on table-free
 //!   endpoint halves: for each rule in [`RULES`], whether some other
 //!   reference the encoder could have used, known from the chunk alone,
@@ -22,6 +29,9 @@
 //!   each search window of [`WINDOWS`]; and the distances it chose.
 
 use crate::anchors::Anchors;
+use crate::conventions::Conventions;
+use crate::flat::Flat;
+use crate::spare::Spare;
 use anaconda_bcpack::bc1::{self, QuadTable, Window, ENDPOINT_WIDTHS};
 use anaconda_bcpack::format::{self, Half, Mode, Source, DICTIONARY};
 use anaconda_bcpack::rans::{self, LaneOutput};
@@ -153,6 +163,12 @@ pub struct ModeCensus {
     /// Blocks per dictionary entry their indices start from (BC1 has no
     /// index table: its early index references are in `index_refs_before`).
     pub index_roots: Vec<u64>,
+    /// Blocks per table entry whose endpoints descend from it: the entry's
+    /// whole tree, its roots and every block that copies one of them, which
+    /// is what a rule seen through the tree can say about the entry.
+    pub endpoint_trees: Vec<u64>,
+    /// The same for the indices.
+    pub index_trees: Vec<u64>,
     /// BC7: blocks per control code; empty for the other modes.
     pub controls: Vec<u64>,
     /// Blocks whose endpoints follow from the chunk alone: no table entry on
@@ -163,6 +179,12 @@ pub struct ModeCensus {
     pub references: References,
     /// BC7: the anchor rule on the control codes.
     pub anchors: Option<Anchors>,
+    /// BC1, BC3, BC4, BC5: the encoder's block conventions (oracle O5).
+    pub conventions: Option<Conventions>,
+    /// BC7: the spare range of the residual codes.
+    pub spare: Option<Spare>,
+    /// BC7: the flat rule (oracle O6).
+    pub flat: Option<Flat>,
 }
 
 impl ModeCensus {
@@ -180,10 +202,15 @@ impl ModeCensus {
             index_refs_before: 0,
             endpoint_roots: vec![0; entries],
             index_roots: vec![0; if mode == Mode::Bc1 { 0 } else { DICTIONARY }],
+            endpoint_trees: vec![0; entries],
+            index_trees: vec![0; if mode == Mode::Bc1 { 0 } else { DICTIONARY }],
             controls: vec![0; if mode == Mode::Bc7 { CONTROL_CODES } else { 0 }],
             table_free: 0,
             references: References::new(),
             anchors: (mode == Mode::Bc7).then(Anchors::new),
+            conventions: Conventions::new(mode),
+            spare: (mode == Mode::Bc7).then(Spare::new),
+            flat: (mode == Mode::Bc7).then(Flat::new),
         }
     }
 }
@@ -221,6 +248,14 @@ impl Census {
             Half::Endpoints => c.endpoint_roots[root.entry] += 1,
             Half::Indices => c.index_roots[root.entry] += 1,
         });
+        for [e, x] in tree_roots(mode, lanes) {
+            if let Some(k) = e {
+                c.endpoint_trees[k] += 1;
+            }
+            if let (Some(k), false) = (x, c.index_trees.is_empty()) {
+                c.index_trees[k] += 1;
+            }
+        }
         if mode == Mode::Bc7 {
             let l15 = lanes.lane(15);
             for i in 0..blocks {
@@ -230,6 +265,15 @@ impl Census {
         c.table_free += reference_rules(mode, lanes, &mut c.references);
         if let Some(a) = &mut c.anchors {
             a.add(lanes);
+        }
+        if let Some(o) = &mut c.conventions {
+            o.add(mode, lanes);
+        }
+        if let Some(s) = &mut c.spare {
+            s.add(lanes);
+        }
+        if let Some(f) = &mut c.flat {
+            f.add(lanes);
         }
     }
 }
@@ -254,6 +298,30 @@ pub(crate) fn for_each_root(mode: Mode, lanes: &LaneOutput, root: impl FnMut(for
             bcn::assemble_with(lanes, &bcn::Tables::empty(layout), root);
         }
     }
+}
+
+/// Per block, the table entry its endpoints, then its indices, descend
+/// from: a BC1 window slot or a dictionary entry; None when the chain ends
+/// at the zero reference. BC1's index references before the chunk name no
+/// entry (BC1 has no index table) and give None.
+pub fn tree_roots(mode: Mode, lanes: &LaneOutput) -> Vec<[Option<usize>; 2]> {
+    let blocks = lanes.target / mode.symbols_per_block();
+    let mut roots: Vec<[Option<usize>; 2]> = Vec::with_capacity(blocks);
+    for i in 0..blocks {
+        let (e, x) = format::block_references(mode, lanes, i);
+        let root = |r: usize, half: usize| match format::source(i, r) {
+            Source::Zero => None,
+            Source::Block(j) => roots[j][half],
+            Source::Dictionary(_) if mode == Mode::Bc1 && half == 1 => None,
+            Source::Dictionary(_) if mode == Mode::Bc1 => {
+                Some((i as isize - r as isize).rem_euclid(WINDOW_SLOTS as isize) as usize)
+            }
+            Source::Dictionary(k) => Some(k),
+        };
+        let pair = [root(e, 0), root(x, 1)];
+        roots.push(pair);
+    }
+    roots
 }
 
 /// Where one endpoint field's residual is: its lane, which of the block's
@@ -682,6 +750,35 @@ pub mod tests {
         assert_eq!(c.references, References::new(), "BC7 is not ranked");
         census.add_failure(Mode::Bc7);
         assert_eq!(census.modes[&Mode::Bc7].failed_chunks, 1);
+    }
+
+    #[test]
+    fn trees_follow_copies_to_their_entry() {
+        // BC5 block 1 starts from entry 0 (endpoints) and entry 3 (indices);
+        // block 2 copies both halves of block 1, block 3 its endpoints only.
+        let mut l = hand_lanes(Mode::Bc5, 4);
+        set_refs(&mut l, Mode::Bc5, 1, 2, 5);
+        set_refs(&mut l, Mode::Bc5, 2, 1, 1);
+        set_refs(&mut l, Mode::Bc5, 3, 1, 0);
+        let expected = [
+            [None, None],
+            [Some(0), Some(3)],
+            [Some(0), Some(3)],
+            [Some(0), None],
+        ];
+        assert_eq!(tree_roots(Mode::Bc5, &l), expected);
+        let mut census = Census::default();
+        census.add(Mode::Bc5, &l);
+        let c = &census.modes[&Mode::Bc5];
+        assert_eq!((c.endpoint_trees[0], c.index_trees[3]), (3, 2));
+        assert_eq!(c.endpoint_trees.iter().sum::<u64>(), 3);
+        assert_eq!(c.index_trees.iter().sum::<u64>(), 2);
+
+        // BC1 block 2: d = 255 reaches window slot 3, and its index
+        // reference 5, before the chunk, names no table (BC1 has none).
+        let mut l = hand_lanes(Mode::Bc1, 3);
+        set_refs(&mut l, Mode::Bc1, 2, 255, 5);
+        assert_eq!(tree_roots(Mode::Bc1, &l)[2], [Some(3), None]);
     }
 
     #[test]
