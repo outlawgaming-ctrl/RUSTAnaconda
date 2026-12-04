@@ -2,8 +2,9 @@
 //! (docs/shader-draw-form.md §9.5, §9.9 step 5).
 //!
 //! A method is served only when a run settled its signature and run 63,
-//! run 68, run 69, run 78 or run 83 read its call site (§9.2): slots 12,
-//! 13, 14, 20, 21, 22, 23, 25, 32, 33, 34, 35, 40, 44, 47, 48, 50 and 52. Each handler checks every argument and records one [`Command`];
+//! run 68, run 69, run 78, run 83 or run 88 read its call site (§9.2): slots
+//! 12, 13, 14, 20, 21, 22, 23, 25, 32, 33, 34, 35, 40, 44, 47, 48, 50, 52
+//! and 71. Each handler checks every argument and records one [`Command`];
 //! payloads passed by pointer are copied through [`title_bytes`] at call
 //! time. A failed check,
 //! or recording off (`ANACONDA_DRAW_REPLAY`, through
@@ -19,7 +20,9 @@
 //! replayer and counts what it refuses as `Hatch::DrawDropped`; work in a
 //! recording that is reset before any execute took it is counted at the
 //! reset, so each recorded draw or dispatch that is not made is counted
-//! once.
+//! once. Slot 71's value writes are the queue's to make at the execute;
+//! writes in a recording reset before any execute took it are counted
+//! `Hatch::GraphicsNotServed` at the reset.
 //! The first draws of each pipeline description are dumped with the state
 //! bound before them (§9.9 step 6, [`recorded::dump`]).
 
@@ -30,10 +33,10 @@ use super::{
     OM_SET_BLEND_FACTOR, OM_SET_RENDER_TARGETS, PIPELINE_KIND, ROOT_SIGNATURE_KIND,
     RS_SET_SCISSOR_RECTS, RS_SET_VIEWPORTS, SET_COMPUTE_ROOT_DESCRIPTOR_TABLE,
     SET_COMPUTE_ROOT_SIGNATURE, SET_DESCRIPTOR_HEAPS, SET_GRAPHICS_ROOT_32BIT_CONSTANTS,
-    SET_GRAPHICS_ROOT_SIGNATURE, SET_GRAPHICS_ROOT_VIEW, SET_PIPELINE_STATE, S_OK,
+    SET_GRAPHICS_ROOT_SIGNATURE, SET_GRAPHICS_ROOT_VIEW, SET_PIPELINE_STATE, S_OK, WRITE_VALUE,
 };
 use super::{Resource, RESOURCE_KIND};
-use crate::shaders::title_bytes;
+use crate::shaders::{title_bytes, title_writable};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::dump::Dumps;
 use anaconda_memory::list::{
@@ -65,6 +68,9 @@ pub(super) struct Recorded {
     /// execute last took it, since the last reset: what was not made of
     /// them is counted, so the reset counts only the work after them.
     executed: u64,
+    /// The value writes (slot 71) the recording held when an execute last
+    /// took it, since the last reset: the execute made them.
+    executed_writes: u64,
     /// The value of the last slot 20 call when lists are recorded, while
     /// it is one slot 20 does not serve: the draws after it are logged
     /// (§9.2 evidence).
@@ -75,6 +81,7 @@ impl Recorded {
     /// Notes that an execute took the recording as it is now.
     pub(super) fn mark_executed(&mut self) {
         self.executed = self.recording.work();
+        self.executed_writes = self.recording.writes().count() as u64;
     }
 }
 
@@ -119,12 +126,21 @@ impl List {
     /// Empties the recording for the list's reset and returns the draws
     /// and dispatches it held that no execute took.
     pub(super) fn reset(&self) -> u64 {
+        self.reset_dropped().0
+    }
+
+    /// Empties the recording for the list's reset and returns the draws
+    /// and dispatches, then the value writes, it held that no execute took.
+    fn reset_dropped(&self) -> (u64, u64) {
         let mut recorded = self.recording();
-        let never_executed = recorded.work().saturating_sub(recorded.executed);
+        let work = recorded.work().saturating_sub(recorded.executed);
+        let writes = recorded.writes().count() as u64;
+        let writes = writes.saturating_sub(recorded.executed_writes);
         recorded.clear();
         recorded.executed = 0;
+        recorded.executed_writes = 0;
         recorded.unserved_topology = None;
-        never_executed
+        (work, writes)
     }
 }
 
@@ -140,11 +156,13 @@ pub(super) fn clear(this: *const List) {
     }
 }
 
-/// Resets the list `this` and counts in `hatches` the work no execute
-/// took.
+/// Resets the list `this` and counts in `hatches` the work and the value
+/// writes no execute took.
 fn cleared(hatches: &HatchTally, this: *const List) {
     // SAFETY: a list this module made, alive for the process.
-    count_dropped(hatches, unsafe { &*this }.reset());
+    let (work, writes) = unsafe { &*this }.reset_dropped();
+    count_dropped(hatches, work);
+    count(hatches, Hatch::GraphicsNotServed, writes);
 }
 
 /// Marks the recording of the list `this`: method `slot` was called and
@@ -156,8 +174,13 @@ pub(super) fn mark(this: *const List, slot: usize) {
 
 /// Counts `work` draws or dispatches that were recorded and not made.
 pub(super) fn count_dropped(hatches: &HatchTally, work: u64) {
-    for _ in 0..work {
-        hatches.add(Hatch::DrawDropped);
+    count(hatches, Hatch::DrawDropped, work);
+}
+
+/// Counts `hatch` `n` times in `hatches`.
+fn count(hatches: &HatchTally, hatch: Hatch, n: u64) {
+    for _ in 0..n {
+        hatches.add(hatch);
     }
 }
 
@@ -592,18 +615,27 @@ handler!(
 fn pipeline_state(on: bool, this: *const List, words: Words) -> u32 {
     let pipeline = words[0] as *const c_void;
     record(on, this, SET_PIPELINE_STATE, words, |r| {
-        let described = is_kind(pipeline, PIPELINE_KIND)
-            // SAFETY: a pipeline this module made, alive for the process.
-            .then(|| unsafe { &*pipeline.cast::<Pipeline>() }.description)
-            .flatten();
-        if described.is_none() {
-            // Not a pipeline, or one with no description number (a compute
-            // pipeline, or a graphics pipeline whose draw entries were not
-            // made): the call stays unserved, and the unbind is recorded so
-            // no replayed draw uses the pipeline bound before it.
-            r.push(Command::NoPipeline);
+        // SAFETY: a pipeline this module made, alive for the process.
+        let made =
+            is_kind(pipeline, PIPELINE_KIND).then(|| unsafe { &*pipeline.cast::<Pipeline>() });
+        match made {
+            // A compute pipeline (run 88: set before a served dispatch)
+            // replaces the graphics one, so a later draw finds none bound;
+            // dispatches are refused and counted by replay.
+            Some(p) if p.compute => Some(Command::NoPipeline),
+            Some(Pipeline {
+                description: Some(d),
+                ..
+            }) => Some(Command::Pipeline(*d)),
+            _ => {
+                // Not a pipeline, or a graphics pipeline whose draw entries
+                // were not made: the call stays unserved, and the unbind is
+                // recorded so no replayed draw uses the pipeline bound before
+                // it.
+                r.push(Command::NoPipeline);
+                None
+            }
         }
-        described.map(Command::Pipeline)
     })
 }
 
@@ -804,6 +836,36 @@ fn clear_render_target(on: bool, this: *const List, words: Words) -> u32 {
     })
 }
 
+handler!(
+    /// Slot 71, a value write `(u64 address, u32 value, u32 0, stack dword
+    /// 0)` (run 88): the call site's one form, the value zero-extended from
+    /// a 32-bit register, the third word zeroed whole and only the low
+    /// dword of the stack word written. The queue writes the value at the
+    /// execute (the `queue` module).
+    write_value,
+    value_written
+);
+
+fn value_written(on: bool, this: *const List, words: Words) -> u32 {
+    let (address, value, third, s0) = (words[0] as u64, words[1] as u64, words[2], words[3]);
+    record(on, this, WRITE_VALUE, words, |_| {
+        let form = value >> u32::BITS == 0 && third == 0 && s0 as u32 == 0;
+        if !form || address == 0 || address % VALUE_BYTES != 0 {
+            return None;
+        }
+        // A write that cannot land at the execute is counted there; one
+        // whose destination is not writable now is not served.
+        title_writable(address, VALUE_BYTES).then_some(())?;
+        Some(Command::WriteValue {
+            address,
+            value: value as u32,
+        })
+    })
+}
+
+/// The bytes slot 71 writes: one u32.
+pub(super) const VALUE_BYTES: u64 = 4;
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::Method;
@@ -906,6 +968,7 @@ mod tests {
                 state_carried,
                 topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
             }),
+            compute: false,
         });
         for pipeline in &pipelines {
             let p: *const c_void = (pipeline as *const Pipeline).cast();
@@ -913,18 +976,40 @@ mod tests {
         }
         let bound = pipelines.map(|p| Command::Pipeline(p.description.unwrap()));
         assert_eq!(commands(l), bound);
-        let compute = Pipeline {
+        let undescribed = Pipeline {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
             description: None,
+            compute: false,
         };
-        let c: *const c_void = (&compute as *const Pipeline).cast();
-        assert_eq!(pipeline_state(true, l, w(&[c as usize])), E_NOTIMPL);
+        let u: *const c_void = (&undescribed as *const Pipeline).cast();
+        assert_eq!(pipeline_state(true, l, w(&[u as usize])), E_NOTIMPL);
         let not_one = Object::new(&VTABLES[LIST_KIND]);
         let n: *const c_void = (&not_one as *const Object).cast();
         assert_eq!(pipeline_state(true, l, w(&[n as usize])), E_NOTIMPL);
         assert_eq!(pipeline_state(true, l, w(&[0])), E_NOTIMPL);
         assert_eq!(commands(l)[..2], bound);
         assert_eq!(commands(l)[2..], [Command::NoPipeline; 3]);
+    }
+
+    #[test]
+    fn a_compute_pipeline_is_served_as_a_graphics_unbind() {
+        let l = list();
+        let compute = Pipeline {
+            object: Object::new(&VTABLES[PIPELINE_KIND]),
+            description: None,
+            compute: true,
+        };
+        let c = &compute as *const Pipeline as usize;
+        assert_eq!(pipeline_state(true, l, w(&[c])), S_OK);
+        assert_eq!(commands(l), [Command::NoPipeline]);
+        assert_eq!(
+            marked(l),
+            (0, None),
+            "a compute pipeline does not mark the list"
+        );
+        // With recording off it stays unserved.
+        let off = list();
+        assert_eq!(pipeline_state(false, off, w(&[c])), E_NOTIMPL);
     }
 
     #[test]
@@ -935,14 +1020,18 @@ mod tests {
             state_carried: true,
             topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
         };
-        let [graphics, compute] = [Some(described), None].map(|description| Pipeline {
+        let [graphics, undescribed] = [Some(described), None].map(|description| Pipeline {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
             description,
+            compute: false,
         });
         let address = |p: &Pipeline| p as *const Pipeline as usize;
         let before = calls(SET_PIPELINE_STATE);
         assert_eq!(pipeline_state(true, l, w(&[address(&graphics)])), S_OK);
-        assert_eq!(pipeline_state(true, l, w(&[address(&compute)])), E_NOTIMPL);
+        assert_eq!(
+            pipeline_state(true, l, w(&[address(&undescribed)])),
+            E_NOTIMPL
+        );
         assert!(calls(SET_PIPELINE_STATE) > before, "counted unserved");
         assert_eq!(
             commands(l),
@@ -951,7 +1040,7 @@ mod tests {
         // With recording off, nothing is pushed, the unbind included.
         let off = list();
         assert_eq!(
-            pipeline_state(false, off, w(&[address(&compute)])),
+            pipeline_state(false, off, w(&[address(&undescribed)])),
             E_NOTIMPL
         );
         assert_eq!(
@@ -1375,6 +1464,67 @@ mod tests {
     }
 
     #[test]
+    fn a_value_write_is_recorded_for_its_one_form() {
+        let l = list();
+        let slots = [0u32; 2];
+        let [at, next] = [0, 1].map(|i| &slots[i] as *const u32 as usize);
+        // The stack word's high half is stale.
+        let stale_high = 0x0000_0123_0000_0000;
+        assert_eq!(value_written(true, l, w(&[at, 0x29])), S_OK);
+        assert_eq!(
+            value_written(true, l, w(&[next, u32::MAX as usize, 0, stale_high, 9])),
+            S_OK
+        );
+        let write = |address: usize, value| Command::WriteValue {
+            address: address as u64,
+            value,
+        };
+        assert_eq!(commands(l), [write(at, 0x29), write(next, u32::MAX)]);
+        assert_eq!(marked(l).1, None);
+        let before = calls(WRITE_VALUE);
+        for (words, why) in [
+            (w(&[0, 1]), "a null address"),
+            (w(&[at + 2, 1]), "a misaligned address"),
+            (w(&[at, 1 << 32]), "a value past 32 bits"),
+            (w(&[at, 1, 1]), "a third word"),
+            (w(&[at, 1, 0, 1]), "a stack dword"),
+        ] {
+            let off = list();
+            assert_eq!(value_written(true, off, words), E_NOTIMPL, "{why}");
+            assert!(commands(off).is_empty(), "{why}");
+            assert_eq!(marked(off).1, Some(WRITE_VALUE), "{why}");
+        }
+        assert!(calls(WRITE_VALUE) >= before + 5, "each is counted");
+        // Off, it is unserved and marks the list.
+        let off = list();
+        assert_eq!(value_written(false, off, w(&[at, 1])), E_NOTIMPL);
+        assert_eq!(marked(off).1, Some(WRITE_VALUE));
+    }
+
+    #[test]
+    fn a_reset_counts_the_value_writes_no_execute_took() {
+        let l = list();
+        // SAFETY: a list made by `list`.
+        let typed = unsafe { &*l };
+        let slot = 0u32;
+        let at = &slot as *const u32 as usize;
+        let hatches = HatchTally::new();
+        assert_eq!(value_written(true, l, w(&[at, 1])), S_OK);
+        typed.recording().mark_executed();
+        assert_eq!(value_written(true, l, w(&[at, 2])), S_OK);
+        assert_eq!(value_written(true, l, w(&[at, 3])), S_OK);
+        cleared(&hatches, l);
+        assert_eq!(
+            hatches.get(Hatch::GraphicsNotServed),
+            2,
+            "after the execute"
+        );
+        assert_eq!(hatches.get(Hatch::DrawDropped), 0, "a write is not work");
+        cleared(&hatches, l);
+        assert_eq!(hatches.get(Hatch::GraphicsNotServed), 2, "nothing twice");
+    }
+
+    #[test]
     fn a_dispatch_is_recorded_with_its_three_counts() {
         let l = list();
         let max = DISPATCH_GROUPS_MAX as usize;
@@ -1752,6 +1902,7 @@ mod tests {
             IA_SET_PRIMITIVE_TOPOLOGY,
             SET_COMPUTE_ROOT_DESCRIPTOR_TABLE,
             SET_GRAPHICS_ROOT_VIEW,
+            WRITE_VALUE,
         ] {
             let before = calls(n);
             // SAFETY: every served slot takes `this` and eight words; the
@@ -1807,6 +1958,7 @@ mod tests {
             slot(SET_GRAPHICS_ROOT_VIEW),
             set_graphics_root_view as *const ()
         );
+        assert_eq!(slot(WRITE_VALUE), write_value as *const ());
     }
 
     /// The draws `l`'s recording refuses for its mark, and its marking slot.

@@ -12,8 +12,9 @@
 //! each one on the trace side. `anaconda-api` serves slots 21, 22, 23, 25
 //! and 50, whose call sites run 63 read, 32, 33, 34 and 52, whose call
 //! sites run 68 read, 12 and 48, whose call sites run 69 read, 14, 20,
-//! 35 and 44, whose call sites run 78 read, and 13, 40 and 47, whose call
-//! sites run 83 read; the others are not served until their call site is read (§9.2).
+//! 35 and 44, whose call sites run 78 read, 13, 40 and 47, whose call
+//! sites run 83 read, and 71, whose call site run 88 read; the others are not
+//! served until their call site is read (§9.2).
 
 use anaconda_pipeline::root_signature::Descriptor;
 use std::collections::BTreeMap;
@@ -353,6 +354,10 @@ pub enum Command {
         color: Span,
         rects: Span,
     },
+    /// Slot 71, a 32-bit value the queue writes to `address` when the list
+    /// is executed (run 88). It binds nothing and is not draw work: the
+    /// queue makes it from [`Recording::writes`], replay skips it.
+    WriteValue { address: u64, value: u32 },
 }
 
 /// Why a payload was not copied.
@@ -460,6 +465,16 @@ impl Recording {
             )
         };
         self.commands.iter().filter(work).count() as u64
+    }
+
+    /// The value writes (slot 71) as `(address, value)`, in call order,
+    /// whether or not they come after the mark: a write reads no bound
+    /// state.
+    pub fn writes(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
+        self.commands.iter().filter_map(|c| match *c {
+            Command::WriteValue { address, value } => Some((address, value)),
+            _ => None,
+        })
     }
 
     /// The bytes `span` names, or `None` when it reaches past the arena.
@@ -609,6 +624,7 @@ impl Bound {
             Command::IndexBuffer(buffer) => self.index_buffer = buffer,
             Command::RenderTargets(targets) => self.render_targets = targets,
             Command::ClearRenderTarget { .. }
+            | Command::WriteValue { .. }
             | Command::Draw { .. }
             | Command::DrawIndexed { .. }
             | Command::Dispatch { .. } => {}
@@ -813,6 +829,37 @@ mod tests {
             r.bytes(second),
             Some(&f32_bytes(&[1.0, 1.0, 4.0, 4.0, 0.0, 1.0])[..])
         );
+    }
+
+    #[test]
+    fn a_value_write_binds_nothing_and_is_not_work() {
+        let mut r = Recording::new();
+        r.push(Command::Pipeline(PIPELINE));
+        let before = Bound::fold(r.commands());
+        r.push(Command::WriteValue {
+            address: 0x1000,
+            value: 7,
+        });
+        assert_eq!(Bound::fold(r.commands()), before);
+        assert_eq!(r.work(), 0);
+    }
+
+    #[test]
+    fn writes_come_in_call_order_marked_or_not() {
+        let mut r = Recording::new();
+        r.push(Command::WriteValue {
+            address: 0x1000,
+            value: 1,
+        });
+        r.push(Command::Pipeline(PIPELINE));
+        r.mark(70);
+        r.push(Command::WriteValue {
+            address: 0x1004,
+            value: 2,
+        });
+        assert_eq!(r.writes().collect::<Vec<_>>(), [(0x1000, 1), (0x1004, 2)]);
+        r.clear();
+        assert_eq!(r.writes().count(), 0);
     }
 
     #[test]

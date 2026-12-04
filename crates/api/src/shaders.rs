@@ -75,14 +75,65 @@ pub(crate) fn title_bytes(address: u64, len: u64) -> Option<Vec<u8>> {
     (!at.is_null()).then(|| unsafe { std::slice::from_raw_parts(at, len) }.to_vec())
 }
 
+/// Whether all `len` bytes at `address` are committed title memory that is
+/// writable as it stands: not code, not read-only data, not a guard page.
+/// `WriteProcessMemory` would lift a read-only protection to write, so a
+/// misread address could patch code; this check refuses it first.
+#[cfg(windows)]
+pub(crate) fn title_writable(address: u64, len: u64) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READWRITE, PAGE_WRITECOPY,
+    };
+    const WRITABLE: u32 =
+        PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    let Some(end) = address.checked_add(len) else {
+        return false;
+    };
+    let mut at = address;
+    while at < end {
+        // SAFETY: zeroes are a valid MEMORY_BASIC_INFORMATION.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of_val(&info);
+        // SAFETY: a query only, into a buffer of `size` bytes.
+        let got = unsafe { VirtualQuery(at as *const _, &mut info, size) };
+        if got == 0
+            || info.State != MEM_COMMIT
+            || info.Protect & PAGE_GUARD != 0
+            || info.Protect & WRITABLE == 0
+        {
+            return false;
+        }
+        let region_end = (info.BaseAddress as u64).saturating_add(info.RegionSize as u64);
+        if region_end <= at {
+            return false;
+        }
+        at = region_end;
+    }
+    true
+}
+
+/// As on Windows, for the tests elsewhere: they name only their own
+/// arrays, so any address but null is writable.
+#[cfg(not(windows))]
+pub(crate) fn title_writable(address: u64, _len: u64) -> bool {
+    address != 0
+}
+
 /// Writes `bytes` into title memory at `address`, and says whether all of
 /// them were written. The write is made through the system, so a
 /// destination that is not writable costs the call its effect, not the
-/// run.
+/// run; a destination that is not writable as it stands
+/// ([`title_writable`]) is refused, never made writable.
 #[cfg(windows)]
 pub(crate) fn title_write(address: u64, bytes: &[u8]) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // shortcut: the protection can change between this query and the
+    // write; hold the title's threads if a run shows a write racing one.
+    if !title_writable(address, bytes.len() as u64) {
+        return false;
+    }
     let mut written = 0;
     // SAFETY: a copy out of `bytes`, of its length; an unwritable
     // destination is the call's failure.
@@ -103,7 +154,7 @@ pub(crate) fn title_write(address: u64, bytes: &[u8]) -> bool {
 #[cfg(not(windows))]
 pub(crate) fn title_write(address: u64, bytes: &[u8]) -> bool {
     let at = address as *mut u8;
-    if at.is_null() {
+    if !title_writable(address, bytes.len() as u64) {
         return false;
     }
     // SAFETY: the tests' own arrays.

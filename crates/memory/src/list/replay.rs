@@ -34,6 +34,9 @@
 //! then needs an index buffer bound (slot 47, [`Unresolved::IndexBuffer`])
 //! that holds its indices ([`Unresolved::IndexRange`]).
 //!
+//! A value write (slot 71) is the queue's to make at the execute, not
+//! replay's: replay skips it.
+//!
 //! Vertex buffer views are not decoded: no host consumer exists until the
 //! shader's memory and launch inputs are built (§9.9 steps 7 and 8).
 
@@ -751,6 +754,19 @@ mod tests {
         assert_eq!(executed.draws_refused.total(), 2);
         assert_eq!(executed.dispatches_refused.total(), 1);
         assert!(host.draws.is_empty() && host.clears.is_empty());
+    }
+
+    #[test]
+    fn a_value_write_is_neither_made_nor_refused() {
+        let write = Command::WriteValue {
+            address: 0x1000,
+            value: 1,
+        };
+        let plain = drawn(|_| Vec::new());
+        let written = drawn(|_| vec![write]);
+        let [mut a, mut b] = [Fake::default(), Fake::default()];
+        assert_eq!(replay(&[&written], &mut b), replay(&[&plain], &mut a));
+        assert_eq!(b.draws.len(), 1);
     }
 
     #[test]

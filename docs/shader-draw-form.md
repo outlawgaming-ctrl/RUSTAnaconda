@@ -638,7 +638,7 @@ A list, queue, allocator or device method is served only when all four hold:
 4. The method's effect is real, or its drop is counted by a `Hatch`.
 
 Served so far (§9.9 steps 5 and 11), each with its call site read in
-run 63, run 68, run 69, run 78 or run 83:
+run 63, run 68, run 69, run 78, run 83 or run 88:
 
 | Slot | Signature |
 |---|---|
@@ -660,6 +660,7 @@ run 63, run 68, run 69, run 78 or run 83:
 | list 48 | `IASetVertexBuffers(u32 start, u32 count, *const D3D12_VERTEX_BUFFER_VIEW)` (PC slot 44); call site read in run 69, which always starts at slot 0 and passes at least one packed view, so only that form is served |
 | list 50 | `OMSetRenderTargets(u32 count, *const CPU handle, BOOL single range, *const CPU handle or null)` (PC slot 46) |
 | list 52 | `ClearRenderTargetView(CPU handle by value, *const [f32; 4], u32 rects, *const RECT)` (PC slot 48); call site read in run 68, which passes no rectangle, so only a whole-target clear is served |
+| list 71 | a value write, `(u64 address, u32 value, u32 0, stack dword 0)`; call site read in run 88: one vtable call site, the value zero-extended from a 32-bit register, the third register zeroed whole, only the low dword of the stack word written, and the result not read; 10 logged calls from four frames agree; served for that form only, the address not null, 4-aligned and in committed memory writable as it stands (not code, read-only data or a guard page; checked again at the write, which never lifts a protection); recorded as `Command::WriteValue`, which binds nothing and is not work; the queue's execute writes the 32-bit value on the CPU after the GPU takes the lists, in list order and call order, so a signal queued after the execute sees it (a shortcut: the write lands at submission, not when the host GPU reaches it, as `queue_signal` completes its fence at once); every write counts `Hatch::GraphicsNotServed` once: one made, since its effect is a reading no run has shown and it lands early; one that cannot be made; and one in a list reset before any execute took it; PC candidate `WriteBufferImmediate` (PC slot 66) by meaning, not by slot; that the CPU reads these values is not proven |
 | queue 35 | the console's execute, `(u32 count, *const *list, u64 frame token, u32 flags)`, the flags a dword on the stack; both call sites read (run 63 and run 78) and both logged; served for the form of the site that submits a frame's lists only: its flags, 1 to 256 lists made here, none twice, and a frame token device method 80 handed out; the other site's form (other flags, a list no served method records) stays unserved |
 | device 70 | a buffer view at an address, `(*const D3D12_RESOURCE_DESC, *const view description, *mut descriptor)`, no stack argument; two call sites read in run 78, a third at load is not; served for the two forms those sites build only: a structured view and a raw view of dwords over a plain buffer, the elements filling the buffer, the buffer's bytes readable (at most 64 KiB) and the descriptor writable; the host writes its own 32-byte record into the descriptor, and each view made counts `Hatch::GraphicsNotServed` until a root table is decoded; the first four served calls, and each served call of a frame logged in order, name their callers, so a run shows a call from the unread site that passed the checks |
 
@@ -691,7 +692,7 @@ still not served until its call site is read (§9.2 item 1). From slot 32 to
 | list 22 | `RSSetScissorRects` | **settled by run 62**: `(u32 count, *const RECT)` | Served; call site read in run 63. |
 | list 23 | `OMSetBlendFactor` | **settled by run 62**: `(*const [f32; 4])` | Served; call site read in run 63. |
 | list 24 | `OMSetStencilRef` | weak (the logged value fits any method); run 62 still saw only one value; run 68 read the call site: one u32 from title state, not proven, its layout is not known | A nonzero call, or the console packet it stands in for. |
-| list 25 | `SetPipelineState` | **settled by run 62**: `(pipeline object)` | Served; call site read in run 63. Whether run 42's inline pipeline bytes repeat this bind. |
+| list 25 | `SetPipelineState` | **settled by run 62**: `(pipeline object)` | Served; call site read in run 63. Whether run 42's inline pipeline bytes repeat this bind. Run 88 read the call site that binds a compute pipeline (2 logged calls of that form among the method's 15): the pipeline object now records that the description form (compute only) made it, so that bind is served as a graphics unbind (`NoPipeline`) and no longer marks the list; a later draw is refused for no pipeline, and the dispatch after it stays refused as compute. A stream pipeline with no description number stays unserved. |
 | list 32 | PC 28 `SetDescriptorHeaps` | **settled by run 62**: `(u32 count, *const *heap)`; **proven by run 68 call site** | Served. |
 | list 33 | PC 29 `SetComputeRootSignature` | **settled by run 62**: `(root signature object)`; **proven by run 68 call site** | Served. No dispatch is served, so nothing reads it yet. |
 | list 34 | PC 30 `SetGraphicsRootSignature` | **settled by run 62**: `(root signature object)`; **proven by run 68 call site** | Served. |
@@ -702,7 +703,7 @@ still not served until its call site is read (§9.2 item 1). From slot 32 to
 | list 48 | PC 44 `IASetVertexBuffers` | **settled by run 62**: `(u32 start, u32 count, *const D3D12_VERTEX_BUFFER_VIEW)`; **proven by run 69 call site**: one call site, start always 0, the count is the number of non-null views, packed with no gap, never 0 at the call | Served, start-0 form only. |
 | list 50 | PC 46 `OMSetRenderTargets` | **settled by run 62**: `(u32 count, *const CPU handle, BOOL single range, *const CPU handle or null)` | Served; call site read in run 63. What the descriptors behind the handles are. |
 | list 52 | PC 48 `ClearRenderTargetView` | **settled by run 62**: `(CPU handle by value, *const [f32; 4], u32 rects, *const RECT)`; **proven by run 68 call site** (no rectangles passed) | Served, whole-target form only. A call with rectangles. |
-| list 70, 71, 72, 74, 75 | meta command names (70, 71), `BuildRaytracingAccelerationStructure` (72), `CopyRaytracingAccelerationStructure` (74), `SetPipelineState1` (75) | do not fit as logged; candidates like the rest. The title uses ray tracing: `bvh.rs` serves the prebuild sizes of its structure builder. | Call site and four calls. For 72 and 74: the bytes behind the pointers read as build inputs or as structure addresses. For 75: the object kind of the pointer. Call order in a frame. |
+| list 70, 72, 74, 75 | a meta command name (70), `BuildRaytracingAccelerationStructure` (72), `CopyRaytracingAccelerationStructure` (74), `SetPipelineState1` (75) | do not fit as logged; candidates like the rest. The title uses ray tracing: `bvh.rs` serves the prebuild sizes of its structure builder. | Call site and four calls. For 72 and 74: the bytes behind the pointers read as build inputs or as structure addresses. For 75: the object kind of the pointer. Call order in a frame. |
 | list 126, 131, 132, 142, 146 | none (the PC list ends at slot 85 in `windows` 0.61.3) | console only; run 62: 146 has the PC `Barrier` group shape and comes before every draw and the dispatch, likely, not settled; run 68 and run 78 read its call site: `(u32 group count, *const group)`, no other argument; not proven: the barrier records behind the groups are not logged, their value ranges are not known, and a second call site is not logged; 131 and 132 are called at load only; 126 is called once a frame with a struct argument | Call site, bytes behind pointers, call order. For 146: the bytes of the records behind each group, from four calls of two frames. |
 | queue 31 | none | console only; a few calls, all before the counted frames, on another queue and thread (run 60) | Call site. |
 | queue 32 | none | console only; once a frame in run 58 | Bytes behind both pointers. |
@@ -806,8 +807,9 @@ and no list field set, so no command copies fields.
   the only state fold, and replay uses it. The pipeline command carries whether the
   host carries its state, set by the api side from the description at bind.
   `NoPipeline` records slot 25 called with a pipeline that has no
-  description number, or with no pipeline object: the call stays unserved,
-  and the fold unbinds, so no draw after it uses the pipeline bound before.
+  description number, or with no pipeline object: the call stays unserved
+  (a compute pipeline is the one exception, served as this unbind), and the
+  fold unbinds, so no draw after it uses the pipeline bound before.
   `draw_refusal` names why a draw cannot be made: no pipeline, no graphics
   root signature, no targets, a start vertex other than 0, more than one
   instance or a start instance other than 0 (§4), or pipeline state the

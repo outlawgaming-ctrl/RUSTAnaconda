@@ -12,16 +12,24 @@
 //! `Hatch::DrawDropped` here, at execute time. Which hatch counts a
 //! refused clear is the owner's decision (§9.9 step 11), so none does.
 //!
+//! Each value write (list slot 71) the lists hold is made on the CPU after
+//! the GPU took them, in list order and call order, so a `Signal` the
+//! title queues after the execute sees it. Each write counts
+//! `Hatch::GraphicsNotServed`, made or not: its effect is not yet shown
+//! by a run, and a made write lands at submission, not when the host GPU
+//! reaches it. A destination not writable as it stands is not written.
+//!
 //! The mark for list calls that were not recorded is built
 //! (`Unresolved::Marked`). Not built yet, and needed before any resolver
 //! but the run's `Unproven` one makes a draw (§9.9 step 11): host
 //! pipelines by description number, and queue waits that hold work.
 
-use super::list::{self, List, POINTER_BYTES};
+use super::list::{self, List, POINTER_BYTES, VALUE_BYTES};
 use super::{
     is_kind, trace, unserved, Object, EXECUTE_COMMAND_LISTS, LIST_KIND, QUEUE_KIND, S_OK, TOKENS,
 };
-use crate::shaders::title_bytes;
+use crate::shaders::{title_bytes, title_write};
+use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::replay::Executed;
 use anaconda_memory::list::Recording;
 use anaconda_memory::GpuMemory;
@@ -78,7 +86,7 @@ pub(super) extern "win64" fn execute_command_lists(
 fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64) -> Option<()> {
     let gpu = run.gpu().filter(|gpu| gpu.replays_lists())?;
     let lists = submitted(this, words, last_token)?;
-    let executed = hand_over(gpu, &lists);
+    let executed = hand_over(gpu, &lists, &run.hatches);
     list::count_dropped(&run.hatches, not_made(&executed));
     Some(())
 }
@@ -120,12 +128,25 @@ fn submitted(this: *const Object, words: Words, last_token: u64) -> Option<Vec<&
 }
 
 /// Hands the recordings of `lists` to `gpu`, in order, with every list
-/// locked until the GPU has answered, and notes on each list that an
-/// execute took it.
-fn hand_over(gpu: &dyn GpuMemory, lists: &[&List]) -> Executed {
+/// locked until the GPU has answered, makes their value writes, and notes
+/// on each list that an execute took it. Each write, made or not, is
+/// counted in `hatches`.
+fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Executed {
     let mut locked: Vec<_> = lists.iter().map(|list| list.recording()).collect();
     let recordings: Vec<&Recording> = locked.iter().map(|recorded| &***recorded).collect();
     let executed = gpu.execute(&recordings);
+    // shortcut: the value is written when the list is submitted, not when
+    // the host GPU reaches it; write it on the host queue's timeline once
+    // replayed work is waited on (step 3).
+    for (address, value) in recordings.iter().flat_map(|r| r.writes()) {
+        let bytes = value.to_le_bytes();
+        debug_assert_eq!(bytes.len() as u64, VALUE_BYTES);
+        // Each write is counted, made or not: what the call does is a
+        // reading of its call site that no run has shown, and a made write
+        // lands early (the shortcut above).
+        title_write(address, &bytes);
+        hatches.add(Hatch::GraphicsNotServed);
+    }
     for recorded in &mut locked {
         recorded.mark_executed();
     }
@@ -141,7 +162,6 @@ fn not_made(executed: &Executed) -> u64 {
 mod tests {
     use super::super::{E_NOTIMPL, HEAP_KIND, VTABLES};
     use super::*;
-    use anaconda_measure::{Hatch, HatchTally};
     use anaconda_memory::list::replay::{refuse_all, Unresolved};
     use anaconda_memory::list::Command;
     use std::sync::Mutex;
@@ -282,7 +302,7 @@ mod tests {
         let second = list(&[Command::NoPipeline]);
         let third = list(&[DRAW]);
         let gpu = Fake::default();
-        let executed = hand_over(&gpu, &[first, second, third]);
+        let executed = hand_over(&gpu, &[first, second, third], &HatchTally::new());
         assert_eq!(*gpu.handed.lock().unwrap(), [3, 1, 1]);
         // Nothing is bound, so each draw is refused for its state.
         assert_eq!(executed.draws_refused.of(Unresolved::State), 3);
@@ -298,11 +318,40 @@ mod tests {
         // list the work recorded after the execute.
         let untaken = list(&[DRAW, dispatch]);
         third.recording().push(DRAW);
-        assert_eq!(hand_over(&gpu, &[]).draws_refused.total(), 0);
+        assert_eq!(
+            hand_over(&gpu, &[], &HatchTally::new())
+                .draws_refused
+                .total(),
+            0
+        );
         for (list, never_executed) in [(first, 0), (second, 0), (third, 1), (untaken, 2)] {
             assert_eq!(list.reset(), never_executed);
             assert!(list.recording().commands().is_empty());
         }
+    }
+
+    #[test]
+    fn an_execute_writes_each_value_in_list_order() {
+        let mut slots = [0u32; 2];
+        let [at, next] = [0, 1].map(|i| &mut slots[i] as *mut u32 as u64);
+        let write = |address, value| Command::WriteValue { address, value };
+        let first = list(&[write(at, 1), DRAW, write(next, 7)]);
+        let second = list(&[write(at, 2)]);
+        let hatches = HatchTally::new();
+        hand_over(&Fake::default(), &[first, second], &hatches);
+        assert_eq!(slots, [2, 7], "the later list's write wins");
+        assert_eq!(hatches.get(Hatch::GraphicsNotServed), 3, "each made write");
+    }
+
+    #[test]
+    fn an_unwritable_value_is_counted() {
+        let unwritable = list(&[Command::WriteValue {
+            address: 0,
+            value: 1,
+        }]);
+        let hatches = HatchTally::new();
+        hand_over(&Fake::default(), &[unwritable], &hatches);
+        assert_eq!(hatches.get(Hatch::GraphicsNotServed), 1);
     }
 
     #[test]

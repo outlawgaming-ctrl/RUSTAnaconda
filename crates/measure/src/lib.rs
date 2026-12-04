@@ -187,6 +187,9 @@ pub enum Hatch {
     /// device's creation itself. Counted once per call. Also a served call
     /// whose effect nothing reads yet: a buffer view made at an address
     /// (docs/shader-draw-form.md §9.2), until a root table is decoded.
+    /// Also each list value write (slot 71): one an execute made, whose
+    /// effect no run has shown yet and which lands at submission; one it
+    /// could not write; and one no execute took.
     /// Removed in step 3, when the translator serves the device.
     GraphicsNotServed,
     /// The title asked for a signed-in user and got the host's one local

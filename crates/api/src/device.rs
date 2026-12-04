@@ -251,6 +251,11 @@ const SET_GRAPHICS_ROOT_VIEW: usize = 44;
 /// `ClearRenderTargetView(CPU handle, *const [f32; 4], u32 rects, *const
 /// RECT)`, PC slot 48 (run 68).
 const CLEAR_RENDER_TARGET_VIEW: usize = 52;
+/// A value write, `(u64 address, u32 value, u32 0, stack dword 0)`: the
+/// queue writes the 32-bit value to the address when the list is executed
+/// (run 88). PC candidate by meaning, not by slot: `WriteBufferImmediate`
+/// (PC slot 66).
+const WRITE_VALUE: usize = 71;
 /// The console's frame pacing, read from run 26's call sites:
 /// `(output, interval in microseconds, period in intervals, flags)` (the
 /// title passes 33 333 us, a 30 Hz interval, with period 3 or 2), then
@@ -904,6 +909,8 @@ extern "win64" fn get_timestamp_frequency(_this: *const Object, out: *mut u64) -
 struct Pipeline {
     object: Object,
     description: Option<anaconda_memory::list::Pipeline>,
+    /// Made by the description form, which makes only compute pipelines.
+    compute: bool,
 }
 
 /// The console's pipeline-state creation from a description `(desc, 0, 0,
@@ -926,6 +933,7 @@ extern "win64" fn create_pipeline_state(
     made_as(PIPELINE_KIND, iid, detail, out, |object| Pipeline {
         object,
         description: None,
+        compute: true,
     })
 }
 
@@ -952,6 +960,7 @@ extern "win64" fn create_pipeline_state_stream(
     made_as(PIPELINE_KIND, iid, detail, out, |object| Pipeline {
         object,
         description,
+        compute: false,
     })
 }
 
@@ -1677,6 +1686,7 @@ const fn list_vtable() -> Vtable {
     v.0[IA_SET_PRIMITIVE_TOPOLOGY] = list::set_primitive_topology as *const ();
     v.0[SET_COMPUTE_ROOT_DESCRIPTOR_TABLE] = list::set_compute_root_descriptor_table as *const ();
     v.0[SET_GRAPHICS_ROOT_VIEW] = list::set_graphics_root_view as *const ();
+    v.0[WRITE_VALUE] = list::write_value as *const ();
     v
 }
 
