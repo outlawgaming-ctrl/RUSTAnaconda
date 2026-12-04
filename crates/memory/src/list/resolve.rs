@@ -53,26 +53,39 @@ impl DrawFacts {
 
 /// The values `draw`'s launch SGPRs take by `launch`, as `(sgpr, value)`,
 /// and the address of its first root view, whose title region the draw
-/// reads as memory; or [`Unresolved::LaunchSgprs`] when a root view the
-/// map names is not bound, the map names no root view, or it names an
+/// reads as memory. Refused as [`Unresolved::RootConstants`] when the
+/// map names root constants the draw has none of, or fewer than it
+/// names, at that parameter; as [`Unresolved::LaunchSgprs`] when a root
+/// view it names is not bound, it names no root view, or it names an
 /// SGPR not filled yet.
-// shortcut: only root views are filled; root constants, descriptor tables
-// and the row kinds not known refuse the draw until their own steps (the
-// design note launch-map.md, parts B to D).
+// shortcut: descriptor tables and the row kinds not known refuse the draw
+// until their own steps (the design note launch-map.md, parts C and D).
 pub fn launch_sgprs(launch: &Launch, draw: &Draw) -> Result<(Vec<(u8, u32)>, u64), Unresolved> {
     let mut sgprs = Vec::new();
     let mut memory = None;
     for source in &launch.sources {
-        let SourceKind::View { parameter } = source.kind else {
-            return Err(Unresolved::LaunchSgprs);
-        };
-        let view = draw
-            .views
-            .get(&u32::from(parameter))
-            .ok_or(Unresolved::LaunchSgprs)?;
-        sgprs.push((source.first, view.address as u32));
-        sgprs.push((source.first + 1, (view.address >> u32::BITS) as u32));
-        memory.get_or_insert(view.address);
+        match source.kind {
+            SourceKind::View { parameter } => {
+                let view = draw
+                    .views
+                    .get(&u32::from(parameter))
+                    .ok_or(Unresolved::LaunchSgprs)?;
+                sgprs.push((source.first, view.address as u32));
+                sgprs.push((source.first + 1, (view.address >> u32::BITS) as u32));
+                memory.get_or_insert(view.address);
+            }
+            SourceKind::Constants { parameter, count } => {
+                let values = draw
+                    .constants
+                    .get(&u32::from(parameter))
+                    .and_then(|values| values.get(..usize::from(count)))
+                    .ok_or(Unresolved::RootConstants)?;
+                sgprs.extend((source.first..).zip(values.iter().copied()));
+            }
+            SourceKind::Table { .. } | SourceKind::Unknown { .. } => {
+                return Err(Unresolved::LaunchSgprs)
+            }
+        }
     }
     let memory = memory.ok_or(Unresolved::LaunchSgprs)?;
     Ok((sgprs, memory))
@@ -174,6 +187,7 @@ mod tests {
             description: 3,
             root_signature: 1,
             views: Default::default(),
+            constants: Default::default(),
             vertices: 3,
             instances: 1,
             topology: Topology::TriangleList,
@@ -369,10 +383,6 @@ mod tests {
         };
         assert_eq!(launch_sgprs(&none, &d), Err(Unresolved::LaunchSgprs));
         for kind in [
-            SourceKind::Constants {
-                parameter: 1,
-                count: 2,
-            },
             SourceKind::Table { parameter: 1 },
             SourceKind::Unknown { kind: 5 },
         ] {
@@ -386,5 +396,40 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn root_constants_fill_their_run_from_the_values_bound() {
+        let constants = Source {
+            first: 10,
+            kind: SourceKind::Constants {
+                parameter: 1,
+                count: 2,
+            },
+        };
+        let launch = Launch {
+            sources: vec![view_at(8, 0), constants],
+            prim_mask_sgpr: 12,
+        };
+        let mut d = draw(Vec::new(), None);
+        let srv = Some(Descriptor::Srv);
+        d.views.insert(
+            0,
+            RootView {
+                address: 0x1000,
+                kind: srv,
+            },
+        );
+        // None bound at the parameter.
+        assert_eq!(launch_sgprs(&launch, &d), Err(Unresolved::RootConstants));
+        // Fewer than the run names.
+        d.constants.insert(1, vec![5]);
+        assert_eq!(launch_sgprs(&launch, &d), Err(Unresolved::RootConstants));
+        // More than it names: the first ones.
+        d.constants.insert(1, vec![5, 6, 7]);
+        assert_eq!(
+            launch_sgprs(&launch, &d),
+            Ok((vec![(8, 0x1000), (9, 0), (10, 5), (11, 6)], 0x1000))
+        );
     }
 }

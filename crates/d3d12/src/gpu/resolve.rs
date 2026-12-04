@@ -17,8 +17,8 @@
 //!   (`Hatch::PlaceholderTexture`).
 //! - The launch SGPRs are filled from the root arguments the
 //!   description's user-SGPR tables name (§9.9 step 8,
-//!   [`anaconda_memory::list::resolve::launch_sgprs`]); root views only so
-//!   far. The primitive mask's SGPR is assumed
+//!   [`anaconda_memory::list::resolve::launch_sgprs`]): root views
+//!   and root constants so far. The primitive mask's SGPR is assumed
 //!   (`Hatch::ShaderApproximate`).
 //! - The memory is the title region the first root view's address lies
 //!   in, opened as `TitleHeaps::use_at` opens it; an address in none
@@ -543,9 +543,10 @@ impl Resolve for DrawResolver {
         };
         let (sgprs, address) = launch_sgprs(launch, draw).inspect_err(|_| {
             let line = format!(
-                "description {}: launch {launch} not filled from root views {:?}",
+                "description {}: launch {launch} not filled from root views {:?} and constants {:?}",
                 draw.description,
-                draw.views.keys().collect::<Vec<_>>()
+                draw.views.keys().collect::<Vec<_>>(),
+                draw.constants.keys().collect::<Vec<_>>()
             );
             self.inner.lock().unwrap().log_once(line);
         })?;
