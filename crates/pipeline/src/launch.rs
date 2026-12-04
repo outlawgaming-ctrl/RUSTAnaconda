@@ -1,12 +1,15 @@
 //! Which root argument feeds which launch SGPR of a draw's console shaders
-//! (docs/shader-draw-form.md §9.6, "Launch block"; §9.9 step 11,
-//! first-draw PR K item 2), read from each stage's user-SGPR table.
+//! (docs/shader-draw-form.md §9.6, "Launch block"; §9.9 step 8, launch
+//! sources as data), read from each stage's user-SGPR table.
 //!
-//! Only one row form is taken: `[1, 0, 2, 0, k]`, two SGPRs from `s[k]`,
-//! which the title's first shaders read as a raw 64-bit buffer address.
-//! Which root parameter feeds that pair is not read from anything: root
-//! parameter 0 is assumed, so a draw filled from it counts
-//! `Hatch::ShaderApproximate`. Every other form is refused by name.
+//! A row is five dwords `[kind, d1, d2, d3, d4]`. For root constants,
+//! root views and descriptor tables, `d4` holds the root parameter in bits
+//! 8 to 15 and the first SGPR in bits 0 to 7 (static 104: read for the
+//! structure in every title shader, inferred for the meaning from the
+//! draw dumps). A static sampler takes no SGPR. Two kinds of one SGPR each
+//! are not known; they are kept as [`SourceKind::Unknown`]. Every other
+//! form is refused by name. The primitive mask is assumed to be the SGPR
+//! after the pixel stage's user SGPRs.
 
 use std::fmt;
 
@@ -16,40 +19,134 @@ pub const ROW_DWORDS: usize = 5;
 /// The scalar registers a wave has: s0 to s105.
 pub const SGPR_FILE: u16 = 106;
 
-/// Dword 0 of the one row form taken.
-const ROW_KIND: u32 = 1;
-/// Dword 2 of the one row form taken: a pair, one 64-bit address.
-const PAIR: u32 = 2;
-/// The dwords of a row that are 0 in the form taken.
-const RESERVED_DWORDS: [usize; 2] = [1, 3];
-/// Where a row keeps its kind, its SGPR count and its first SGPR.
+/// The lowest SGPR a row names. Observed in every title shader (static
+/// 104), not read from a source: rows below it are refused.
+pub const FIRST_USER_SGPR: u16 = 8;
+
+/// The most root constants one root parameter holds (D3D12's 64 dwords).
+pub const ROOT_CONSTANTS_MAX: u32 = 64;
+
+/// Row kinds, dword 0.
+const KIND_CONSTANTS: u32 = 0;
+const KIND_VIEW: u32 = 1;
+const KIND_TABLE: u32 = 3;
+const KIND_STATIC_SAMPLER: u32 = 4;
+/// The two kinds of one SGPR each whose contents are not known.
+const KINDS_UNKNOWN: [u32; 2] = [5, 6];
+
+/// Where a row keeps each field.
 const KIND_AT: usize = 0;
+const SLOT_AT: usize = 1;
 const COUNT_AT: usize = 2;
-const FIRST_AT: usize = 4;
+const REGISTER_AT: usize = 3;
+const PLACE_AT: usize = 4;
 
-/// The root parameter assumed to feed the pair: the only choice with one
-/// root view, still an assumed map (first-draw PR K item 2).
-const ASSUMED_ROOT_PARAMETER: u32 = 0;
+/// `d4`: the first SGPR in bits 0 to 7, the root parameter in bits 8 to
+/// 15; nothing above.
+const FIRST_BITS: u32 = 0xff;
+const PARAMETER_SHIFT: u32 = 8;
+const PARAMETER_BITS: u32 = 0xff;
+const PLACE_BITS: u32 = 0xffff;
 
-/// Where one stage's address pair comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct SgprSource {
-    /// The root parameter whose root view's 64-bit address is the pair.
-    pub root_parameter: u32,
-    /// The pair's low SGPR: the address goes into `s[first:first+1]`.
+/// SGPRs of a root view: one 64-bit address.
+const VIEW_SGPRS: u32 = 2;
+/// SGPRs of a descriptor table, and of each unknown kind.
+const ONE_SGPR: u32 = 1;
+/// A table slot's dword offset (`d1`) is a multiple of this: descriptors
+/// of 32 bytes.
+const SLOT_DWORDS: u32 = 8;
+
+/// What fills a run of launch SGPRs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SourceKind {
+    /// The first `count` root constants of the parameter, one an SGPR.
+    Constants { parameter: u8, count: u8 },
+    /// The parameter's root view address, low dword first.
+    View { parameter: u8 },
+    /// The parameter's descriptor table, in one SGPR.
+    Table { parameter: u8 },
+    /// A row kind whose contents are not known, in one SGPR.
+    Unknown { kind: u8 },
+}
+
+impl SourceKind {
+    /// The SGPRs this kind fills.
+    pub fn sgprs(self) -> u8 {
+        match self {
+            SourceKind::Constants { count, .. } => count,
+            SourceKind::View { .. } => VIEW_SGPRS as u8,
+            SourceKind::Table { .. } | SourceKind::Unknown { .. } => ONE_SGPR as u8,
+        }
+    }
+}
+
+/// A run of launch SGPRs and what fills it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Source {
+    /// The first SGPR of the run.
     pub first: u8,
+    /// What fills it.
+    pub kind: SourceKind,
+}
+
+impl Source {
+    /// The SGPR after the run.
+    fn end(self) -> u16 {
+        u16::from(self.first) + u16::from(self.kind.sgprs())
+    }
+}
+
+impl fmt::Display for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let last = self.end() - 1;
+        if last == u16::from(self.first) {
+            write!(f, "s{}", self.first)?;
+        } else {
+            write!(f, "s[{}:{last}]", self.first)?;
+        }
+        match self.kind {
+            SourceKind::Constants { parameter, .. } => {
+                write!(f, " from root constants {parameter}")
+            }
+            SourceKind::View { parameter } => write!(f, " from root view {parameter}"),
+            SourceKind::Table { parameter } => write!(f, " from root table {parameter}"),
+            SourceKind::Unknown { kind } => write!(f, " from row kind {kind}"),
+        }
+    }
+}
+
+/// One stage's launch SGPRs, as its user-SGPR table names them.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StageMap {
     /// The user SGPRs the stage is launched with.
     pub user_sgprs: u16,
+    /// The runs it fills, by first SGPR, none sharing an SGPR.
+    pub sources: Vec<Source>,
 }
 
 /// How a draw's launch SGPRs are filled: one block feeds both entries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Launch {
-    /// The address pair.
-    pub source: SgprSource,
+    /// The runs of both stages, by first SGPR, none sharing an SGPR.
+    pub sources: Vec<Source>,
     /// The SGPR the pixel stage reads its primitive mask from: the first
-    /// after its user SGPRs (assumed, as the pair's source is).
+    /// after its user SGPRs (assumed).
     pub prim_mask_sgpr: u8,
+}
+
+impl fmt::Display for Launch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.sources.is_empty() {
+            f.write_str("no SGPRs")?;
+        }
+        for (n, source) in self.sources.iter().enumerate() {
+            if n > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{source}")?;
+        }
+        write!(f, ", primitive mask s{}", self.prim_mask_sgpr)
+    }
 }
 
 /// Why a stage's or a draw's launch SGPRs are not filled.
@@ -57,24 +154,21 @@ pub struct Launch {
 pub enum LaunchRefusal {
     /// The user-SGPR count or table was not read from the container.
     NotRead,
-    /// The table has no row.
-    NoRows,
-    /// The table has this many rows; one is taken.
-    Rows(u32),
-    /// Dword 0 of the row is not 1.
+    /// Dword 0 of a row is no kind known.
     Kind(u32),
-    /// Dword 1 or 3 of the row is not 0.
+    /// A dword of a row is not what its kind has there.
     Reserved { dword: u8, value: u32 },
-    /// The row's SGPR count is not 2.
+    /// A row's SGPR count is not one its kind has.
     Count(u32),
-    /// The pair starts at an odd SGPR.
-    Unaligned(u8),
-    /// The pair runs past the stage's user SGPRs or the SGPR file.
+    /// A row's SGPRs run below the user SGPRs or past the stage's user
+    /// SGPRs or the SGPR file.
     Range { first: u32, user_sgprs: u16 },
-    /// The vertex and pixel stages name different pairs.
+    /// Two rows of a stage fill one SGPR differently.
+    Overlap(u8),
+    /// The vertex and pixel stages fill one SGPR differently.
     StagesDiffer,
     /// The primitive mask SGPR (the pixel's user-SGPR count) is past the
-    /// SGPR file or inside the pair.
+    /// SGPR file or inside a run.
     PrimMask(u16),
 }
 
@@ -82,83 +176,152 @@ impl fmt::Display for LaunchRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LaunchRefusal::NotRead => f.write_str("the user-SGPR table was not read"),
-            LaunchRefusal::NoRows => f.write_str("the user-SGPR table has no row"),
-            LaunchRefusal::Rows(n) => write!(f, "the user-SGPR table has {n} rows, not 1"),
-            LaunchRefusal::Kind(kind) => write!(f, "row kind {kind:#x}, not {ROW_KIND}"),
+            LaunchRefusal::Kind(kind) => write!(f, "row kind {kind:#x}, which is not known"),
             LaunchRefusal::Reserved { dword, value } => {
-                write!(f, "row dword {dword} is {value:#x}, not 0")
+                write!(f, "row dword {dword} is {value:#x}, not what its kind has")
             }
-            LaunchRefusal::Count(n) => write!(f, "{n} SGPRs in the row, not {PAIR}"),
-            LaunchRefusal::Unaligned(first) => write!(f, "a pair from odd SGPR s{first}"),
+            LaunchRefusal::Count(n) => write!(f, "{n} SGPRs in a row, not what its kind has"),
             LaunchRefusal::Range { first, user_sgprs } => write!(
                 f,
-                "a pair from s{first} past {user_sgprs} user SGPRs or the SGPR file"
+                "SGPRs from s{first}, outside s{FIRST_USER_SGPR} to the {user_sgprs} user SGPRs or the SGPR file"
             ),
-            LaunchRefusal::StagesDiffer => f.write_str("the vertex and pixel pairs differ"),
+            LaunchRefusal::Overlap(sgpr) => write!(f, "two rows fill s{sgpr}"),
+            LaunchRefusal::StagesDiffer => f.write_str("the vertex and pixel stages fill an SGPR differently"),
             LaunchRefusal::PrimMask(sgpr) => {
-                write!(
-                    f,
-                    "a primitive mask in s{sgpr}, past the file or in the pair"
-                )
+                write!(f, "a primitive mask in s{sgpr}, past the file or in a run")
             }
         }
     }
 }
 
-/// Where a stage launched with `user_sgprs` user SGPRs, whose table holds
-/// `rows`, takes its address pair from, or why it is not taken.
-pub fn stage(user_sgprs: u16, rows: &[[u32; ROW_DWORDS]]) -> Result<SgprSource, LaunchRefusal> {
-    let row = match rows {
-        [] => return Err(LaunchRefusal::NoRows),
-        [row] => row,
-        _ => return Err(LaunchRefusal::Rows(rows.len() as u32)),
-    };
-    if row[KIND_AT] != ROW_KIND {
-        return Err(LaunchRefusal::Kind(row[KIND_AT]));
+/// The SGPRs a stage launched with `user_sgprs` user SGPRs, whose table
+/// holds `rows`, takes from its root arguments, or why they are not
+/// taken. A table with no row names no SGPR.
+pub fn stage(user_sgprs: u16, rows: &[[u32; ROW_DWORDS]]) -> Result<StageMap, LaunchRefusal> {
+    let mut sources = Vec::with_capacity(rows.len());
+    for row in rows {
+        if let Some(source) = source(row)? {
+            let end = u32::from(source.first) + u32::from(source.kind.sgprs());
+            let file = u32::from(user_sgprs.min(SGPR_FILE));
+            if u16::from(source.first) < FIRST_USER_SGPR || end > file {
+                return Err(LaunchRefusal::Range {
+                    first: u32::from(source.first),
+                    user_sgprs,
+                });
+            }
+            sources.push(source);
+        }
     }
-    if let Some(&dword) = RESERVED_DWORDS.iter().find(|&&at| row[at] != 0) {
-        return Err(LaunchRefusal::Reserved {
-            dword: dword as u8,
-            value: row[dword],
-        });
-    }
-    if row[COUNT_AT] != PAIR {
-        return Err(LaunchRefusal::Count(row[COUNT_AT]));
-    }
-    let first = row[FIRST_AT];
-    let end = u64::from(first) + u64::from(PAIR);
-    if end > u64::from(user_sgprs.min(SGPR_FILE)) {
-        return Err(LaunchRefusal::Range { first, user_sgprs });
-    }
-    // Below the SGPR file, so it fits a byte.
-    let first = first as u8;
-    if first % 2 != 0 {
-        return Err(LaunchRefusal::Unaligned(first));
-    }
-    Ok(SgprSource {
-        root_parameter: ASSUMED_ROOT_PARAMETER,
-        first,
+    let sources = merged(sources).map_err(LaunchRefusal::Overlap)?;
+    Ok(StageMap {
         user_sgprs,
+        sources,
     })
 }
 
-/// How a draw of the `vertex` and `pixel` stages is launched: both must
-/// name the same pair, as one launch block feeds both entries.
-pub fn combined(
-    vertex: &Result<SgprSource, LaunchRefusal>,
-    pixel: &Result<SgprSource, LaunchRefusal>,
-) -> Result<Launch, LaunchRefusal> {
-    let (vertex, pixel) = ((*vertex)?, (*pixel)?);
-    if (vertex.root_parameter, vertex.first) != (pixel.root_parameter, pixel.first) {
-        return Err(LaunchRefusal::StagesDiffer);
+/// The SGPRs `row` names, none for a static sampler, or why it is
+/// refused.
+fn source(row: &[u32; ROW_DWORDS]) -> Result<Option<Source>, LaunchRefusal> {
+    let reserved = |dword: usize, wanted: bool| {
+        if wanted {
+            Ok(())
+        } else {
+            Err(LaunchRefusal::Reserved {
+                dword: dword as u8,
+                value: row[dword],
+            })
+        }
+    };
+    let count = |wanted: bool| {
+        if wanted {
+            Ok(())
+        } else {
+            Err(LaunchRefusal::Count(row[COUNT_AT]))
+        }
+    };
+    let place = row[PLACE_AT];
+    // Below the SGPR file only once the range is checked; a byte here.
+    let first = (place & FIRST_BITS) as u8;
+    let parameter = ((place >> PARAMETER_SHIFT) & PARAMETER_BITS) as u8;
+    let kind = match row[KIND_AT] {
+        KIND_STATIC_SAMPLER => {
+            reserved(SLOT_AT, row[SLOT_AT] == 0)?;
+            count(row[COUNT_AT] == 0)?;
+            reserved(PLACE_AT, place & FIRST_BITS == 0)?;
+            return Ok(None);
+        }
+        KIND_CONSTANTS => {
+            reserved(SLOT_AT, row[SLOT_AT] == 0)?;
+            count((1..=ROOT_CONSTANTS_MAX).contains(&row[COUNT_AT]))?;
+            reserved(PLACE_AT, place <= PLACE_BITS)?;
+            SourceKind::Constants {
+                parameter,
+                count: row[COUNT_AT] as u8,
+            }
+        }
+        KIND_VIEW => {
+            reserved(SLOT_AT, row[SLOT_AT] == 0)?;
+            count(row[COUNT_AT] == VIEW_SGPRS)?;
+            reserved(PLACE_AT, place <= PLACE_BITS)?;
+            SourceKind::View { parameter }
+        }
+        KIND_TABLE => {
+            reserved(SLOT_AT, row[SLOT_AT] % SLOT_DWORDS == 0)?;
+            count(row[COUNT_AT] == ONE_SGPR)?;
+            reserved(PLACE_AT, place <= PLACE_BITS)?;
+            SourceKind::Table { parameter }
+        }
+        kind if KINDS_UNKNOWN.contains(&kind) => {
+            reserved(SLOT_AT, row[SLOT_AT] == 0)?;
+            count(row[COUNT_AT] == ONE_SGPR)?;
+            reserved(REGISTER_AT, row[REGISTER_AT] == 0)?;
+            reserved(PLACE_AT, place <= FIRST_BITS)?;
+            SourceKind::Unknown { kind: kind as u8 }
+        }
+        kind => return Err(LaunchRefusal::Kind(kind)),
+    };
+    Ok(Some(Source { first, kind }))
+}
+
+/// `sources` by first SGPR with equal ones once (a table's slots name one
+/// source each), or the first SGPR two different sources share.
+fn merged(mut sources: Vec<Source>) -> Result<Vec<Source>, u8> {
+    sources.sort_unstable();
+    sources.dedup();
+    match sources
+        .windows(2)
+        .find(|pair| pair[0].end() > u16::from(pair[1].first))
+    {
+        Some(pair) => Err(pair[1].first),
+        None => Ok(sources),
     }
+}
+
+/// How a draw of the `vertex` and `pixel` stages is launched: one launch
+/// block feeds both entries, so the two maps must agree on every SGPR
+/// both fill.
+pub fn combined(
+    vertex: &Result<StageMap, LaunchRefusal>,
+    pixel: &Result<StageMap, LaunchRefusal>,
+) -> Result<Launch, LaunchRefusal> {
+    let (vertex, pixel) = (
+        vertex.as_ref().map_err(|&e| e)?,
+        pixel.as_ref().map_err(|&e| e)?,
+    );
+    let both = vertex
+        .sources
+        .iter()
+        .chain(&pixel.sources)
+        .copied()
+        .collect();
+    let sources = merged(both).map_err(|_| LaunchRefusal::StagesDiffer)?;
     let prim_mask = pixel.user_sgprs;
-    let pair = u16::from(pixel.first)..u16::from(pixel.first) + PAIR as u16;
-    if prim_mask >= SGPR_FILE || pair.contains(&prim_mask) {
+    let inside = |s: &Source| (u16::from(s.first)..s.end()).contains(&prim_mask);
+    if prim_mask >= SGPR_FILE || sources.iter().any(inside) {
         return Err(LaunchRefusal::PrimMask(prim_mask));
     }
     Ok(Launch {
-        source: pixel,
+        sources,
         prim_mask_sgpr: prim_mask as u8,
     })
 }
@@ -167,119 +330,201 @@ pub fn combined(
 mod tests {
     use super::*;
 
-    /// The one row form taken: a pair from `s[first]`.
-    fn row(first: u32) -> [u32; ROW_DWORDS] {
-        [ROW_KIND, 0, PAIR, 0, first]
+    /// A row of `kind` with `count` SGPRs for root parameter `parameter`
+    /// from `s[first]`; slot and register 0.
+    fn row(kind: u32, count: u32, parameter: u32, first: u32) -> [u32; ROW_DWORDS] {
+        [kind, 0, count, 0, parameter << PARAMETER_SHIFT | first]
+    }
+    fn view(parameter: u32, first: u32) -> [u32; ROW_DWORDS] {
+        row(KIND_VIEW, VIEW_SGPRS, parameter, first)
+    }
+    fn table(parameter: u32, first: u32, slot: u32) -> [u32; ROW_DWORDS] {
+        let mut r = row(KIND_TABLE, ONE_SGPR, parameter, first);
+        r[SLOT_AT] = slot;
+        r
+    }
+    fn constants(parameter: u32, first: u32, count: u32) -> [u32; ROW_DWORDS] {
+        row(KIND_CONSTANTS, count, parameter, first)
+    }
+    fn unknown(kind: u32, first: u32) -> [u32; ROW_DWORDS] {
+        row(kind, ONE_SGPR, 0, first)
+    }
+    /// A static sampler, the `n`th of the shader's list.
+    fn sampler(n: u32) -> [u32; ROW_DWORDS] {
+        [KIND_STATIC_SAMPLER, 0, 0, 0, n << PARAMETER_SHIFT]
+    }
+    fn at(first: u8, kind: SourceKind) -> Source {
+        Source { first, kind }
     }
 
-    const USER_SGPRS: u16 = 12;
+    const USER_SGPRS: u16 = 14;
 
     #[test]
-    fn the_taken_row_names_root_parameter_zero_and_its_pair() {
+    fn each_row_kind_names_its_parameter_and_sgprs() {
+        let rows = [
+            table(0, 8, 0),
+            table(0, 8, SLOT_DWORDS),
+            sampler(0),
+            constants(1, 9, 2),
+            view(2, 11),
+            unknown(KINDS_UNKNOWN[0], 13),
+        ];
+        let map = stage(USER_SGPRS, &rows).unwrap();
+        assert_eq!(map.user_sgprs, USER_SGPRS);
         assert_eq!(
-            stage(USER_SGPRS, &[row(6)]),
-            Ok(SgprSource {
-                root_parameter: 0,
-                first: 6,
-                user_sgprs: USER_SGPRS
-            })
+            map.sources,
+            [
+                at(8, SourceKind::Table { parameter: 0 }),
+                at(
+                    9,
+                    SourceKind::Constants {
+                        parameter: 1,
+                        count: 2
+                    }
+                ),
+                at(11, SourceKind::View { parameter: 2 }),
+                at(13, SourceKind::Unknown { kind: 5 }),
+            ]
         );
-        // The pair may end at the last user SGPR.
-        assert!(stage(USER_SGPRS, &[row(10)]).is_ok());
+        // A view may start at an odd SGPR and end at the last user SGPR.
+        assert!(stage(USER_SGPRS, &[view(3, 12)]).is_ok());
+        // No row, or static samplers alone: no SGPR.
+        assert_eq!(stage(9, &[]).unwrap().sources, []);
+        assert_eq!(stage(9, &[sampler(0), sampler(1)]).unwrap().sources, []);
     }
 
     #[test]
     fn every_other_row_form_is_refused_by_name() {
-        let with = |at: usize, value: u32| {
-            let mut r = row(6);
+        let with = |mut r: [u32; ROW_DWORDS], at: usize, value: u32| {
             r[at] = value;
             r
         };
+        let reserved = |dword: u8, value| LaunchRefusal::Reserved { dword, value };
         let cases = [
-            (vec![], LaunchRefusal::NoRows),
-            (vec![row(6), row(6)], LaunchRefusal::Rows(2)),
-            (vec![with(KIND_AT, 3)], LaunchRefusal::Kind(3)),
+            (with(view(0, 8), KIND_AT, 2), LaunchRefusal::Kind(2)),
+            (with(view(0, 8), KIND_AT, 7), LaunchRefusal::Kind(7)),
+            (with(view(0, 8), SLOT_AT, 8), reserved(1, 8)),
+            (with(view(0, 8), COUNT_AT, 1), LaunchRefusal::Count(1)),
+            (with(view(0, 8), PLACE_AT, 0x1_0008), reserved(4, 0x1_0008)),
+            (constants(0, 8, 0), LaunchRefusal::Count(0)),
             (
-                vec![with(1, 7)],
-                LaunchRefusal::Reserved { dword: 1, value: 7 },
+                constants(0, 8, ROOT_CONSTANTS_MAX + 1),
+                LaunchRefusal::Count(65),
             ),
+            (table(0, 8, 4), reserved(1, 4)),
+            (with(table(0, 8, 0), COUNT_AT, 2), LaunchRefusal::Count(2)),
+            (with(sampler(0), SLOT_AT, 8), reserved(1, 8)),
+            (with(sampler(0), COUNT_AT, 1), LaunchRefusal::Count(1)),
+            (with(sampler(0), PLACE_AT, 0x108), reserved(4, 0x108)),
+            (with(unknown(6, 8), REGISTER_AT, 1), reserved(3, 1)),
+            (with(unknown(6, 8), PLACE_AT, 0x108), reserved(4, 0x108)),
+            (with(unknown(5, 8), COUNT_AT, 2), LaunchRefusal::Count(2)),
             (
-                vec![with(3, 9)],
-                LaunchRefusal::Reserved { dword: 3, value: 9 },
-            ),
-            (vec![with(COUNT_AT, 1)], LaunchRefusal::Count(1)),
-            (vec![row(5)], LaunchRefusal::Unaligned(5)),
-            (
-                vec![row(12)],
+                view(0, 7),
                 LaunchRefusal::Range {
-                    first: 12,
+                    first: 7,
                     user_sgprs: USER_SGPRS,
                 },
             ),
             (
-                vec![row(u32::MAX)],
+                view(0, 13),
                 LaunchRefusal::Range {
-                    first: u32::MAX,
+                    first: 13,
+                    user_sgprs: USER_SGPRS,
+                },
+            ),
+            (
+                constants(0, 10, 5),
+                LaunchRefusal::Range {
+                    first: 10,
                     user_sgprs: USER_SGPRS,
                 },
             ),
         ];
-        for (rows, why) in cases {
-            assert_eq!(stage(USER_SGPRS, &rows), Err(why), "{rows:?}");
+        for (r, why) in cases {
+            assert_eq!(stage(USER_SGPRS, &[r]), Err(why), "{r:?}");
             assert!(!why.to_string().is_empty());
         }
         // A user-SGPR count past the file does not stretch it.
         let past = SGPR_FILE + 4;
         assert_eq!(
-            stage(past, &[row(u32::from(SGPR_FILE))]),
+            stage(past, &[view(0, 105)]),
             Err(LaunchRefusal::Range {
-                first: u32::from(SGPR_FILE),
+                first: 105,
                 user_sgprs: past
             })
         );
+        // Two rows that fill one SGPR differently.
+        let overlaps = [
+            ([view(0, 8), table(1, 9, 0)], 9),
+            ([constants(0, 8, 2), view(1, 9)], 9),
+            ([table(0, 8, 0), table(1, 8, 0)], 8),
+        ];
+        for (rows, sgpr) in overlaps {
+            assert_eq!(
+                stage(USER_SGPRS, &rows),
+                Err(LaunchRefusal::Overlap(sgpr)),
+                "{rows:?}"
+            );
+        }
     }
 
     #[test]
-    fn a_draw_takes_the_pair_both_stages_name_and_the_mask_after_the_pixels() {
-        let vertex = stage(USER_SGPRS, &[row(8)]);
-        let pixel = stage(10, &[row(8)]);
+    fn a_draw_merges_both_stages_and_takes_the_mask_after_the_pixels() {
+        let vertex = stage(12, &[table(0, 8, 0), constants(1, 9, 2), unknown(6, 11)]);
+        let pixel = stage(12, &[table(0, 8, 0), sampler(0), unknown(6, 11)]);
+        let launch = combined(&vertex, &pixel).unwrap();
         assert_eq!(
-            combined(&vertex, &pixel),
-            Ok(Launch {
-                source: pixel.unwrap(),
-                prim_mask_sgpr: 10
-            })
+            launch,
+            Launch {
+                sources: vec![
+                    at(8, SourceKind::Table { parameter: 0 }),
+                    at(
+                        9,
+                        SourceKind::Constants {
+                            parameter: 1,
+                            count: 2
+                        }
+                    ),
+                    at(11, SourceKind::Unknown { kind: 6 }),
+                ],
+                prim_mask_sgpr: 12
+            }
+        );
+        assert_eq!(
+            launch.to_string(),
+            "s8 from root table 0, s[9:10] from root constants 1, s11 from row kind 6, primitive mask s12"
+        );
+        // The one form the title's first shaders show says what it said.
+        let pair = stage(10, &[view(0, 8)]);
+        assert_eq!(
+            combined(&pair, &pair).unwrap().to_string(),
+            "s[8:9] from root view 0, primitive mask s10"
+        );
+        let none = stage(9, &[]);
+        assert_eq!(
+            combined(&none, &none).unwrap().to_string(),
+            "no SGPRs, primitive mask s9"
         );
         // A refused stage refuses the draw with its own reason.
-        let refused = Err(LaunchRefusal::NoRows);
-        assert_eq!(combined(&refused, &pixel), Err(LaunchRefusal::NoRows));
-        assert_eq!(combined(&vertex, &refused), Err(LaunchRefusal::NoRows));
-        assert_eq!(
-            combined(&vertex, &stage(10, &[row(6)])),
-            Err(LaunchRefusal::StagesDiffer)
-        );
+        let refused = Err(LaunchRefusal::NotRead);
+        assert_eq!(combined(&refused, &pixel), Err(LaunchRefusal::NotRead));
+        assert_eq!(combined(&vertex, &refused), Err(LaunchRefusal::NotRead));
+        // The stages fill one SGPR differently.
+        let other = stage(12, &[view(0, 8), unknown(6, 11)]);
+        assert_eq!(combined(&vertex, &other), Err(LaunchRefusal::StagesDiffer));
     }
 
     #[test]
-    fn a_mask_past_the_file_or_in_the_pair_is_refused() {
-        let source = |first: u8, user_sgprs: u16| {
-            Ok(SgprSource {
-                root_parameter: 0,
-                first,
-                user_sgprs,
-            })
-        };
+    fn a_mask_past_the_file_or_in_a_run_is_refused() {
+        // The vertex stage's run covers the pixel's mask SGPR.
+        let vertex = stage(12, &[table(0, 8, 0), constants(1, 9, 2)]);
+        let pixel = stage(9, &[table(0, 8, 0)]);
+        assert_eq!(combined(&vertex, &pixel), Err(LaunchRefusal::PrimMask(9)));
+        let file = stage(SGPR_FILE, &[]);
         assert_eq!(
-            combined(&source(8, 9), &source(8, 9)),
-            Err(LaunchRefusal::PrimMask(9))
-        );
-        assert_eq!(
-            combined(&source(8, SGPR_FILE), &source(8, SGPR_FILE)),
+            combined(&file, &file),
             Err(LaunchRefusal::PrimMask(SGPR_FILE))
-        );
-        assert_eq!(
-            combined(&source(8, 8), &source(8, 8)),
-            Err(LaunchRefusal::PrimMask(8))
         );
     }
 }

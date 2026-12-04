@@ -1,15 +1,17 @@
 //! What the first real resolver decides without a GPU
 //! (docs/shader-draw-form.md §9.6; §9.9 step 11, first-draw PR K): whether
 //! a draw's bound targets are the ones its pipeline was made for, whether
-//! its targets' earlier contents count, and how many stop reasons a
-//! draw's `stops` buffers say were reached.
+//! its targets' earlier contents count, which values its launch SGPRs
+//! take (§9.9 step 8), and how many stop reasons a draw's `stops` buffers
+//! say were reached.
 
 use super::replay::{Draw, Unresolved};
 use super::target::Target;
 use crate::DrawPipeline;
-use anaconda_pipeline::launch::{Launch, LaunchRefusal};
+use anaconda_pipeline::launch::{Launch, LaunchRefusal, SourceKind};
 use anaconda_pipeline::overwrites_all;
 use anaconda_texture::{Description, DESCRIPTION_BYTES};
+use std::sync::Arc;
 
 /// DXGI_FORMAT_UNKNOWN: no depth target.
 const NO_DEPTH: u32 = 0;
@@ -28,8 +30,9 @@ pub struct DrawFacts {
     /// covers without reading the old one
     /// ([`anaconda_pipeline::overwrites_all`]).
     pub overwrites_all: bool,
-    /// How the launch SGPRs are filled, or why not.
-    pub launch: Result<Launch, LaunchRefusal>,
+    /// How the launch SGPRs are filled, or why not; shared, as every draw
+    /// of the description reads it.
+    pub launch: Result<Arc<Launch>, LaunchRefusal>,
     /// Dwords of the vertex, pixel and geometry `stops` buffers.
     pub stop_slots: [usize; 3],
 }
@@ -42,10 +45,37 @@ impl DrawFacts {
             depth: pipeline.depth,
             samples: pipeline.samples,
             overwrites_all: overwrites_all(pipeline.state, pipeline.targets.len(), pipeline.depth),
-            launch: pipeline.launch,
+            launch: pipeline.launch.map(|l| Arc::new(l.clone())),
             stop_slots: pipeline.stop_slots,
         }
     }
+}
+
+/// The values `draw`'s launch SGPRs take by `launch`, as `(sgpr, value)`,
+/// and the address of its first root view, whose title region the draw
+/// reads as memory; or [`Unresolved::LaunchSgprs`] when a root view the
+/// map names is not bound, the map names no root view, or it names an
+/// SGPR not filled yet.
+// shortcut: only root views are filled; root constants, descriptor tables
+// and the row kinds not known refuse the draw until their own steps (the
+// design note launch-map.md, parts B to D).
+pub fn launch_sgprs(launch: &Launch, draw: &Draw) -> Result<(Vec<(u8, u32)>, u64), Unresolved> {
+    let mut sgprs = Vec::new();
+    let mut memory = None;
+    for source in &launch.sources {
+        let SourceKind::View { parameter } = source.kind else {
+            return Err(Unresolved::LaunchSgprs);
+        };
+        let view = draw
+            .views
+            .get(&u32::from(parameter))
+            .ok_or(Unresolved::LaunchSgprs)?;
+        sgprs.push((source.first, view.address as u32));
+        sgprs.push((source.first + 1, (view.address >> u32::BITS) as u32));
+        memory.get_or_insert(view.address);
+    }
+    let memory = memory.ok_or(Unresolved::LaunchSgprs)?;
+    Ok((sgprs, memory))
 }
 
 /// [`Unresolved::TargetFormat`] when `draw`'s targets are not the ones a
@@ -107,9 +137,11 @@ mod tests {
     use super::super::target::fixture::{texture_desc, COLOR_FORMAT, DEPTH_FORMAT};
     use super::super::target::{TargetKind, TargetView, DSV_TEXTURE2D, RTV_TEXTURE2D};
     use super::super::view::in_resource;
+    use super::super::RootView;
     use super::super::Topology;
     use super::*;
-    use anaconda_pipeline::launch::SgprSource;
+    use anaconda_pipeline::launch::Source;
+    use anaconda_pipeline::root_signature::Descriptor;
     use anaconda_pipeline::OPAQUE;
 
     /// A target of `kind` and `format` over a resource of `samples`.
@@ -160,7 +192,7 @@ mod tests {
             depth,
             samples: 1,
             overwrites_all: true,
-            launch: Err(LaunchRefusal::NoRows),
+            launch: Err(LaunchRefusal::NotRead),
             stop_slots: [2, 2, 0],
         }
     }
@@ -253,14 +285,10 @@ mod tests {
 
     #[test]
     fn a_pipelines_facts_are_what_it_was_made_with() {
-        let launch = Ok(Launch {
-            source: SgprSource {
-                root_parameter: 0,
-                first: 8,
-                user_sgprs: 10,
-            },
+        let launch = Launch {
+            sources: vec![view_at(8, 0)],
             prim_mask_sgpr: 10,
-        });
+        };
         let pipeline = DrawPipeline {
             vertex: "v",
             geometry: None,
@@ -270,7 +298,7 @@ mod tests {
             topology: 3,
             samples: 1,
             state: &OPAQUE,
-            launch,
+            launch: Ok(&launch),
             stop_slots: [3, 4, 0],
         };
         assert_eq!(
@@ -280,7 +308,7 @@ mod tests {
                 depth: NO_DEPTH,
                 samples: 1,
                 overwrites_all: true,
-                launch,
+                launch: Ok(Arc::new(launch.clone())),
                 stop_slots: [3, 4, 0],
             }
         );
@@ -291,5 +319,72 @@ mod tests {
             ..pipeline
         };
         assert!(!DrawFacts::of(&partial).overwrites_all);
+    }
+
+    /// A root view source of `parameter` from `s[first]`.
+    fn view_at(first: u8, parameter: u8) -> Source {
+        Source {
+            first,
+            kind: SourceKind::View { parameter },
+        }
+    }
+
+    #[test]
+    fn a_root_view_fills_its_pair_and_names_the_memory() {
+        let launch = Launch {
+            sources: vec![view_at(8, 0), view_at(11, 2)],
+            prim_mask_sgpr: 13,
+        };
+        let mut d = draw(Vec::new(), None);
+        let srv = Some(Descriptor::Srv);
+        for (parameter, address) in [(0, 0x12_3456_7890), (2, 0x9_0000_0040)] {
+            d.views.insert(parameter, RootView { address, kind: srv });
+        }
+        assert_eq!(
+            launch_sgprs(&launch, &d),
+            Ok((
+                vec![(8, 0x3456_7890), (9, 0x12), (11, 0x40), (12, 0x9)],
+                0x12_3456_7890
+            ))
+        );
+        // A view the map names is not bound.
+        d.views.remove(&2);
+        assert_eq!(launch_sgprs(&launch, &d), Err(Unresolved::LaunchSgprs));
+    }
+
+    #[test]
+    fn a_map_with_no_view_or_another_source_is_not_filled_yet() {
+        let mut d = draw(Vec::new(), None);
+        let srv = Some(Descriptor::Srv);
+        d.views.insert(
+            0,
+            RootView {
+                address: 0x1000,
+                kind: srv,
+            },
+        );
+        let none = Launch {
+            sources: Vec::new(),
+            prim_mask_sgpr: 9,
+        };
+        assert_eq!(launch_sgprs(&none, &d), Err(Unresolved::LaunchSgprs));
+        for kind in [
+            SourceKind::Constants {
+                parameter: 1,
+                count: 2,
+            },
+            SourceKind::Table { parameter: 1 },
+            SourceKind::Unknown { kind: 5 },
+        ] {
+            let launch = Launch {
+                sources: vec![view_at(8, 0), Source { first: 10, kind }],
+                prim_mask_sgpr: 12,
+            };
+            assert_eq!(
+                launch_sgprs(&launch, &d),
+                Err(Unresolved::LaunchSgprs),
+                "{kind:?}"
+            );
+        }
     }
 }

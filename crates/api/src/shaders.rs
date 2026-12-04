@@ -296,8 +296,10 @@ struct State {
     carried: Result<Carried, String>,
 }
 
-/// A graphics pipeline's vertex and pixel entries.
-type Entries = (DrawEntry, DrawEntry);
+/// A graphics pipeline's vertex and pixel entries, and how a draw of them
+/// fills their launch SGPRs (`anaconda_pipeline::launch::combined`), or
+/// why it cannot: worked out once for every description that shares them.
+type Entries = (DrawEntry, DrawEntry, Result<Launch, LaunchRefusal>);
 /// A graphics pipeline's vertex code, pixel code and target formats.
 type Code = (Vec<u8>, Vec<u8>, Vec<u32>);
 
@@ -362,7 +364,7 @@ fn of_draw(vertex: Blob, pixel: Blob, state: &State) -> (String, Option<usize>) 
             "{line}; description {described}; targets {:?}, depth {}; {}",
             state.targets,
             state.depth,
-            launch_said(&launch(&entries))
+            launch_said(&entries.2)
         );
         let carried = state
             .carried
@@ -397,21 +399,17 @@ fn geometry(entries: &Entries, state: &State) -> Option<String> {
     (state.topology == TOPOLOGY_RECTANGLE).then(|| rectangle(&entries.0.handed_on))
 }
 
-/// How a draw of `entries` fills their launch SGPRs, or why it cannot.
-fn launch(entries: &Entries) -> Result<Launch, LaunchRefusal> {
-    combined(&entries.0.user_sgprs, &entries.1.user_sgprs)
+/// The entries of `vertex` and `pixel`, with how a draw of them fills
+/// their launch SGPRs.
+fn entries(vertex: DrawEntry, pixel: DrawEntry) -> Entries {
+    let launch = combined(&vertex.user_sgprs, &pixel.user_sgprs);
+    (vertex, pixel, launch)
 }
 
 /// `launch` as the draw line says it.
 fn launch_said(launch: &Result<Launch, LaunchRefusal>) -> String {
     match launch {
-        Ok(l) => format!(
-            "launch s[{}:{}] from root view {}, primitive mask s{}",
-            l.source.first,
-            l.source.first + 1,
-            l.source.root_parameter,
-            l.prim_mask_sgpr
-        ),
+        Ok(l) => format!("launch {l}"),
         Err(why) => format!("launch not taken: {why}"),
     }
 }
@@ -443,7 +441,7 @@ fn draw_pipeline<'a>(
     state: &'a State,
     carried: &'a Carried,
 ) -> DrawPipeline<'a> {
-    let (vertex, pixel) = entries;
+    let (vertex, pixel, launch) = entries;
     let geometry_slots = if geometry.is_some() {
         RectStop::ALL.len()
     } else {
@@ -458,7 +456,7 @@ fn draw_pipeline<'a>(
         topology: host_topology(state.topology),
         samples: state.samples,
         state: carried,
-        launch: launch(entries),
+        launch: launch.as_ref().map_err(|&why| why),
         stop_slots: [vertex.stop_slots(), pixel.stop_slots(), geometry_slots],
     }
 }
@@ -512,7 +510,7 @@ fn entries_of(vertex: Blob, pixel: Blob, state: &State) -> Result<(Arc<Entries>,
     let key = (vertex, pixel, targets.clone());
     let entries = draws.entries.entry(key).or_insert_with_key(|(v, p, _)| {
         match draw_entries(v, p, &formats) {
-            (Ok(vertex), Ok(pixel)) => Ok(Arc::new((vertex, pixel))),
+            (Ok(vertex), Ok(pixel)) => Ok(Arc::new(entries(vertex, pixel))),
             (vertex, pixel) => Err(draw_line(vertex.as_ref(), pixel.as_ref())),
         }
     });
@@ -684,7 +682,7 @@ pub(crate) mod tests {
         draws
             .entries
             .entry((code.clone(), code, vec![FLOAT4]))
-            .or_insert_with(|| Ok(Arc::new((entry.clone(), entry))));
+            .or_insert_with(|| Ok(Arc::new(entries(entry.clone(), entry))));
         graphics_stream(&DESCRIBED_CODE, FLOAT4, depth)
     }
 
@@ -823,13 +821,12 @@ pub(crate) mod tests {
 
     #[test]
     fn the_draw_line_says_how_the_launch_sgprs_are_filled_or_why_not() {
-        use anaconda_pipeline::launch::SgprSource;
+        use anaconda_pipeline::launch::{Source, SourceKind};
         let taken = Ok(Launch {
-            source: SgprSource {
-                root_parameter: 0,
+            sources: vec![Source {
                 first: 8,
-                user_sgprs: 10,
-            },
+                kind: SourceKind::View { parameter: 0 },
+            }],
             prim_mask_sgpr: 10,
         });
         assert_eq!(
@@ -838,7 +835,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             launch_said(&Err(LaunchRefusal::StagesDiffer)),
-            "launch not taken: the vertex and pixel pairs differ"
+            "launch not taken: the vertex and pixel stages fill an SGPR differently"
         );
     }
 

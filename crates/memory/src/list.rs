@@ -87,7 +87,7 @@ pub const ROOT_PARAMETERS_MAX: u32 = 64;
 
 /// The most 32-bit root constants one call sets: a root signature holds at
 /// most 64 dwords.
-pub const ROOT_CONSTANTS_MAX: u32 = 64;
+pub use anaconda_pipeline::launch::ROOT_CONSTANTS_MAX;
 
 /// The bytes of one 32-bit root constant.
 pub const ROOT_CONSTANT_BYTES: usize = WORD_BYTES;
