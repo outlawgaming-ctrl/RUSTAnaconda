@@ -31,7 +31,9 @@ use super::draw::DrawPipelines;
 use super::replay::{self, Arguments, Pipeline, Resolve};
 use super::title_memory::Held;
 use crate::upload_ring::UploadRing;
-use anaconda_memory::list::barrier::{STATE_DEPTH_WRITE, STATE_RENDER_TARGET};
+use anaconda_memory::list::barrier::{
+    STATE_DEPTH_WRITE, STATE_RENDER_TARGET, STATE_UNORDERED_ACCESS,
+};
 use anaconda_memory::list::replay::{Barrier, Draw, Unresolved};
 use anaconda_memory::list::resolve::{
     placeholder, resource_description, stops_reached, target_refusal,
@@ -93,9 +95,17 @@ struct Inner {
     // shortcut: a host texture is kept for the run after the title
     // releases its resource; free it when resource release is served.
     textures: HashMap<TextureKey, Option<ID3D12Resource>>,
-    /// The state the title's barriers left a resource in before its host
-    /// texture is made.
-    noted: HashMap<u64, u32>,
+    /// The state each title resource is in: the one the title's barriers
+    /// left it in, noted before its host texture is made, or the one that
+    /// texture was made in.
+    states: HashMap<u64, u32>,
+    /// The texture of the first render target of the last draw whose
+    /// arguments were filled: the frame's shown target, for now
+    /// (first-draw PR L).
+    // shortcut: the last draw's target stands in for the frame the title
+    // presents (`Hatch::PresentFallback`); take it from the present-like
+    // call (queue slot 32) once that is read.
+    shown: Option<TextureKey>,
     /// Each view of a texture, or `None` when it could not be made.
     views: HashMap<(TextureKey, TargetView), Option<View>>,
     launch: Ring,
@@ -237,7 +247,8 @@ impl DrawResolver {
             held,
             inner: Mutex::new(Inner {
                 textures: HashMap::new(),
-                noted: HashMap::new(),
+                states: HashMap::new(),
+                shown: None,
                 views: HashMap::new(),
                 launch,
                 stops,
@@ -256,6 +267,21 @@ impl DrawResolver {
         made.find_map(|(_, texture)| texture.clone())
     }
 
+    /// The texture of the frame's shown target and the legacy state it is
+    /// in, if a draw has named one: see [`Inner::shown`].
+    pub fn shown(&self) -> Option<(ID3D12Resource, D3D12_RESOURCE_STATES)> {
+        let inner = self.inner.lock().unwrap();
+        let key = inner.shown?;
+        // Its state is the resource's only while it is the resource's one
+        // texture (see `resource`).
+        if inner.made_for(key.0) != 1 {
+            return None;
+        }
+        let texture = inner.textures.get(&key)?.clone()?;
+        let state = *inner.states.get(&key.0)?;
+        Some((texture, D3D12_RESOURCE_STATES(state as i32)))
+    }
+
     /// The descriptor of `target`'s view, made with its texture at first
     /// use.
     fn view(&self, target: &Target) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
@@ -267,8 +293,20 @@ impl DrawResolver {
         let texture = match inner.textures.get(&key) {
             Some(texture) => texture.clone(),
             None => {
-                let noted = inner.noted.remove(&target.view.resource);
-                let made = texture(&self.device, target, noted);
+                let resource = target.view.resource;
+                let used = match target.view.kind {
+                    TargetKind::RenderTarget => STATE_RENDER_TARGET,
+                    TargetKind::Depth => STATE_DEPTH_WRITE,
+                };
+                // The barriers noted before the resource's first texture
+                // say its state; a later texture of it starts in the state
+                // its draws use.
+                let state = match inner.states.get(&resource) {
+                    Some(&noted) if inner.made_for(resource) == 0 => noted,
+                    _ => used,
+                };
+                inner.states.insert(resource, state);
+                let made = texture(&self.device, target, state);
                 let texture = inner.logged_ok(made);
                 inner.textures.insert(key, texture.clone());
                 texture
@@ -284,6 +322,15 @@ impl DrawResolver {
 }
 
 impl Inner {
+    /// How many host textures were made, or tried, for the title resource
+    /// object `resource`.
+    fn made_for(&self, resource: u64) -> usize {
+        self.textures
+            .keys()
+            .filter(|(r, ..)| *r == resource)
+            .count()
+    }
+
     /// `made`'s value, or `None` with its error logged the first time.
     fn logged_ok<T>(&mut self, made: Result<T, String>) -> Option<T> {
         made.map_err(|e| self.log_once(e)).ok()
@@ -308,19 +355,13 @@ fn texture_key(target: &Target) -> TextureKey {
 
 /// The host texture of `target`'s resource: its copied description with
 /// the layout left to the host, one sample quality, and the use its view
-/// kind needs, made in the `noted` state the title's barriers left it in,
-/// or else the state that view's draws and clears use. Logged.
-fn texture(
-    device: &ID3D12Device,
-    target: &Target,
-    noted: Option<u32>,
-) -> Result<ID3D12Resource, String> {
+/// kind needs, made in the legacy `state`. Logged.
+fn texture(device: &ID3D12Device, target: &Target, state: u32) -> Result<ID3D12Resource, String> {
     let d = resource_description(target);
-    let (flags, state) = match target.view.kind {
-        TargetKind::RenderTarget => (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, STATE_RENDER_TARGET),
-        TargetKind::Depth => (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, STATE_DEPTH_WRITE),
+    let flags = match target.view.kind {
+        TargetKind::RenderTarget => D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        TargetKind::Depth => D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
     };
-    let state = noted.unwrap_or(state);
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION(d.dimension as i32),
         Alignment: 0,
@@ -436,20 +477,28 @@ impl Resolve for DrawResolver {
     }
 
     fn resource(&self, barrier: &Barrier) -> Option<replay::Held> {
+        // shortcut: host textures allow no unordered access, so a barrier
+        // into it is refused (the resource then stays out of step); carry
+        // the title's flag into the texture once a run shows one.
+        if barrier.kind.after() == STATE_UNORDERED_ACCESS {
+            return None;
+        }
         let mut inner = self.inner.lock().unwrap();
         let mut made = inner
             .textures
             .iter()
             .filter(|((r, ..), _)| *r == barrier.resource);
-        match made.next() {
-            // shortcut: a resource with textures of two descriptions or kinds
-            // transitions the first; tell them apart once a run shows one.
-            Some((_, texture)) => texture.clone().map(replay::Held::Made),
-            None => {
-                inner.noted.insert(barrier.resource, barrier.kind.after());
-                Some(replay::Held::NotYet)
-            }
-        }
+        // shortcut: a resource with textures of two descriptions or kinds
+        // has one state for both, so its barriers are refused; key the
+        // states by texture, and retire a reused address's old texture,
+        // once a run shows one.
+        let held = match (made.next(), made.next()) {
+            (None, _) => replay::Held::NotYet,
+            (Some((_, texture)), None) => texture.clone().map(replay::Held::Made)?,
+            (Some(_), Some(_)) => return None,
+        };
+        inner.states.insert(barrier.resource, barrier.kind.after());
+        Some(held)
     }
 
     fn arguments(&self, draw: &Draw) -> Result<Arguments, Unresolved> {
@@ -500,6 +549,7 @@ impl Resolve for DrawResolver {
             .write(&vec![0; slots])
             .ok_or(Unresolved::Arguments)?;
         inner.pending.push((stops_at, slots));
+        inner.shown = draw.targets.first().map(texture_key);
         let stops = inner.stops.address + stops_at;
         let dword = |n: usize| n as u64 * DWORD_BYTES;
         Ok(Arguments {

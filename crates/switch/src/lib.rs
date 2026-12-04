@@ -191,7 +191,7 @@ pub const REGISTRY: &[Switch] = &[
     },
     Switch {
         name: "ANACONDA_DRAW_RESOLVE",
-        kind: Kind::Hatch { delete_in_step: 11 },
+        kind: Kind::Hatch { delete_in_step: 4 },
         default: Default::Text(""),
         doc: "Comma-separated pipeline description numbers (e.g. 3): with ANACONDA_DRAW_REPLAY=1, replay resolves those descriptions' host pipelines and makes host textures and views for the targets and barriers the lists name, so clears and barriers are made (docs/shader-draw-form.md §9.9 step 11, first-draw PR K). Draws stay refused until their shader inputs are resolved; every other description's draws are refused as before. Empty: nothing is resolved. Deleted when every description resolves.",
     },

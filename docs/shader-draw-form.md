@@ -944,7 +944,11 @@ method is proven.
   carried (`Hatch::PlaceholderTexture`), and is made in the state the
   title's barriers left the resource in: a barrier on a resource with no
   texture yet is only noted (`Held::NotYet`), or else in the render target
-  or depth write state. Each texture made is logged with its title address
+  or depth write state. Two shortcuts, each refusing rather than guessing: a
+  barrier into the unordered access state is refused (`Unresolved::Resource`,
+  host textures allow no unordered access), and so is a barrier on a title
+  resource with host textures of two descriptions or kinds, whose states
+  are not told apart. Each texture made is logged with its title address
   and size. The shader inputs (`Resolve::arguments`): the launch SGPRs from
   the description's user-SGPR table by an assumed map
   (`anaconda_pipeline::launch`, `Hatch::ShaderApproximate`,
@@ -1014,10 +1018,18 @@ method is proven.
   `a_draw_reads_memory_from_a_buffer_placed_over_host_memory`, which
   places the buffer over host memory as `TitleMemory` opens title memory.
   If it fails, the fallback is a copied image, measured.
-- Present-like call: `frame()` reads back the stop counts and the shown
-  target. The first proof is a captured frame, kept out of git. Showing it
-  in a window comes after, through the existing presenter, counted
-  `Hatch::PresentFallback` until the presenter takes a GPU texture.
+- Present-like call: `frame()` reads back the shown target: for now the
+  first render target of the last draw whose arguments the resolver
+  filled, a stand-in until the present-like call is read. Only a 2D 8-bit
+  RGBA target of one sample is read (`Frame::from_rows` packs its rows);
+  any other is not, and its capture counts `Hatch::CopySkipped`. The stop
+  counts are read after each execute (`Resolve::ran`), not here. At the
+  present-like call that ends a frame `ANACONDA_CAPTURE_FRAMES` lists, the
+  run saves it as a PNG under `ANACONDA_CAPTURE_DIR`, a folder outside the
+  repository (DATA-RULES), counted `Hatch::PresentFallback`. The first
+  proof is such a captured frame. Showing it in a window comes after,
+  through the existing presenter, counted `Hatch::PresentFallback` until
+  the presenter takes a GPU texture.
 
 ### 9.7 Switches and hatches
 
@@ -1038,7 +1050,7 @@ method is proven.
   `DrawDropped`, `PipelineMissing`, `ShaderStopped`, `ShaderApproximate`,
   `PresentFallback`. Draws that waited for a compile are a plain number in
   the run summary, because nothing is skipped.
-- New `ANACONDA_DRAW_RESOLVE`: `Kind::Hatch { delete_in_step: 11 }`,
+- New `ANACONDA_DRAW_RESOLVE`: `Kind::Hatch { delete_in_step: 4 }` (design §5 step 4: no dropped draws),
   comma-separated description numbers, empty by default, and refused
   without `ANACONDA_DRAW_REPLAY=1`. It turns on `DrawResolver` (§9.6) for those
   descriptions; the draws of every other description are refused and
@@ -1364,10 +1376,15 @@ Runs happen on the owner's machine, and their logs stay out of git.
     test checks the order with a wait, an execute on one thread and a signal
     on another. Proof: unit tested. A run in the game, with
     `anaconda-measure` before and after.
-12. **Present-like handler.** `frame()` reads back the stops and the shown
-    target. Stops map to `Hatch::ShaderStopped`. Proof: a run in the game,
-    and a captured frame seen by a person. The capture stays out of git. The
-    window path comes after, counted `Hatch::PresentFallback`.
+12. **Present-like handler.** `frame()` reads back the shown target. Stops
+    map to `Hatch::ShaderStopped`. Proof: a run in the game, and a captured
+    frame seen by a person. The capture stays out of git. The window path
+    comes after, counted `Hatch::PresentFallback`. **Capture built**
+    (first-draw PR L, §9.6): the last drawn 8-bit RGBA target is read back
+    and saved at the present-like call of each frame
+    `ANACONDA_CAPTURE_FRAMES` lists. Compiled for Linux and Windows, unit
+    tested; its WARP test runs on Windows CI only. Not run in the game, not
+    seen by a person.
 13. **Disk cache.** Compiled shaders are cached under `ANACONDA_WORK`. The
     key and path logic is pure and tested. A corrupt file is a miss.
     Compiling happens outside the pipelines lock. Proof: a second run in the

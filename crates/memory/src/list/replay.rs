@@ -405,11 +405,40 @@ pub fn refuse_all(lists: &[&Recording]) -> Executed {
     replay(lists, &mut Refuses, &mut Stale::default())
 }
 
-/// What the present-like call reads back (§9.6). Its fields come with
-/// §9.9 step 12.
-#[non_exhaustive]
-#[derive(Debug)]
-pub struct Frame {}
+/// What the present-like call reads back (§9.6, §9.9 step 12): the shown
+/// target's pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    /// Red, green, blue and alpha bytes, row after row from the top, with
+    /// no padding: `width * height * 4` bytes.
+    pub rgba: Vec<u8>,
+}
+
+/// Bytes of an 8-bit RGBA pixel.
+const RGBA_BYTES: usize = 4;
+
+impl Frame {
+    /// A `width` x `height` frame from read-back `bytes` whose rows start
+    /// `pitch` bytes apart, or `None` when the rows do not fit in `bytes`
+    /// or a row's pixels in `pitch`.
+    pub fn from_rows(width: u32, height: u32, pitch: usize, bytes: &[u8]) -> Option<Frame> {
+        let row = (width as usize).checked_mul(RGBA_BYTES)?;
+        if row > pitch {
+            return None;
+        }
+        let mut rgba = Vec::with_capacity(row.checked_mul(height as usize)?);
+        for y in 0..height as usize {
+            rgba.extend_from_slice(bytes.get(y.checked_mul(pitch)?..)?.get(..row)?);
+        }
+        Some(Frame {
+            width,
+            height,
+            rgba,
+        })
+    }
+}
 
 /// Replays `lists` in order on `host` and counts what became of each draw,
 /// clear and barrier. Each list starts with nothing bound: a D3D12 list
@@ -771,6 +800,20 @@ mod tests {
     use super::*;
     use anaconda_pipeline::root_signature::Descriptor;
     use anaconda_pipeline::TOPOLOGY_LINE;
+
+    #[test]
+    fn a_frame_packs_read_back_rows_and_refuses_short_ones() {
+        // Two rows of one pixel, 8 bytes apart, the padding 0xee.
+        let bytes = [1, 2, 3, 4, 0xee, 0xee, 0xee, 0xee, 5, 6, 7, 8];
+        let frame = Frame::from_rows(1, 2, 8, &bytes).unwrap();
+        assert_eq!(frame.rgba, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!((frame.width, frame.height), (1, 2));
+        // The last row runs past the bytes.
+        assert_eq!(Frame::from_rows(1, 2, 8, &bytes[..11]), None);
+        // A row wider than its pitch.
+        assert_eq!(Frame::from_rows(3, 1, 8, &bytes), None);
+        assert_eq!(Frame::from_rows(0, 0, 0, &[]).unwrap().rgba, []);
+    }
 
     /// [`super::replay`] from every resource in step, as one execute of a
     /// fresh replayer.

@@ -289,13 +289,13 @@ mod tests {
         let s = switches(&[(DRAW_REPLAY_SWITCH, "1"), (DRAW_RESOLVE_SWITCH, "3")]);
         let banner = s.banner();
         assert!(
-            banner.contains("ANACONDA_DRAW_RESOLVE=\"3\"  ESCAPE HATCH, deleted in step 11"),
+            banner.contains("ANACONDA_DRAW_RESOLVE=\"3\"  ESCAPE HATCH, deleted in step 4"),
             "{banner}"
         );
         let switch = REGISTRY.iter().find(|s| s.name == DRAW_RESOLVE_SWITCH);
         assert!(matches!(
             switch.map(|s| (s.kind, s.default)),
-            Some((Kind::Hatch { delete_in_step: 11 }, SwitchDefault::Text("")))
+            Some((Kind::Hatch { delete_in_step: 4 }, SwitchDefault::Text("")))
         ));
         let alone = switches(&[(DRAW_RESOLVE_SWITCH, "3")]);
         let refused = Options::from_switches(&alone).unwrap_err();

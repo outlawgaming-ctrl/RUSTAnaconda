@@ -108,9 +108,11 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
         list::replay::refuse_all(lists)
     }
 
-    /// What the present-like call reads back, or `None` when this GPU
-    /// shows no frame.
-    fn frame(&self) -> Option<list::replay::Frame> {
+    /// What the present-like call reads back: the shown target's pixels,
+    /// or why they could not be read (not an 8-bit RGBA target, or a host
+    /// failure). `None` when this GPU shows no frame, or has drawn none
+    /// yet.
+    fn frame(&self) -> Option<Result<list::replay::Frame, String>> {
         None
     }
 }
