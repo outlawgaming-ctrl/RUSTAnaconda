@@ -21,14 +21,14 @@ use crate::{base_name, float, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES}
 use anaconda_rdna::{decode_wave, ErrorKind, Instruction, Modifiers, Wave};
 
 /// One instruction: its text and its words.
-type Line = (&'static str, &'static [u32]);
+pub(crate) type Line = (&'static str, &'static [u32]);
 /// A lane's expected value or source lane.
 type ByLane<T> = fn(usize) -> T;
 
 /// More steps than any test program takes.
-const STEP_LIMIT: u64 = 1_000;
+pub(crate) const STEP_LIMIT: u64 = 1_000;
 /// Every lane active.
-const ALL_LANES: u64 = u64::MAX;
+pub(crate) const ALL_LANES: u64 = u64::MAX;
 /// A value no test writes: a lane that still holds it was left alone.
 const UNTOUCHED: u32 = 0xdead_beef;
 /// An SGPR pair that holds `UNTOUCHED` in both dwords.
@@ -36,12 +36,12 @@ const UNTOUCHED_PAIR: u64 = (UNTOUCHED as u64) << u32::BITS | UNTOUCHED as u64;
 /// What the tests put in v0: lane `l` holds `SOURCE + l`.
 const SOURCE: u32 = 100;
 
-const ENDPGM: Line = ("s_endpgm", &[0xbf810000]);
+pub(crate) const ENDPGM: Line = ("s_endpgm", &[0xbf810000]);
 const NOP: Line = ("s_nop 0", &[0xbf800000]);
 
 /// Concatenates `lines`, checking each decodes to exactly its words and
 /// prints as its text.
-fn program(lines: &[Line]) -> Vec<u32> {
+pub(crate) fn program(lines: &[Line]) -> Vec<u32> {
     let mut words = Vec::new();
     for (text, encoded) in lines {
         let (inst, len) =
@@ -63,7 +63,7 @@ fn run(wave: &mut Wave64, lines: &[Line]) -> Result<u64, Error> {
 }
 
 /// The decoded instruction of `line`.
-fn decoded(line: Line) -> Instruction {
+pub(crate) fn decoded(line: Line) -> Instruction {
     program(&[line]);
     decode_wave(line.1, 0, Wave::Wave64).unwrap().0
 }
@@ -108,17 +108,17 @@ fn source_wave() -> Wave64 {
     wave
 }
 
-fn pair(wave: &Wave64, first: usize) -> u64 {
+pub(crate) fn pair(wave: &Wave64, first: usize) -> u64 {
     u64::from(wave.sgprs[first]) | u64::from(wave.sgprs[first + 1]) << 32
 }
 
-fn set_pair(wave: &mut Wave64, first: usize, value: u64) {
+pub(crate) fn set_pair(wave: &mut Wave64, first: usize, value: u64) {
     wave.sgprs[first] = value as u32;
     wave.sgprs[first + 1] = (value >> 32) as u32;
 }
 
 /// The refusal a run stopped on.
-fn refusal(result: Result<u64, Error>) -> Refusal {
+pub(crate) fn refusal(result: Result<u64, Error>) -> Refusal {
     match result {
         Err(Error::Refused { refusal, .. }) => refusal,
         other => panic!("expected a refusal, got {other:?}"),

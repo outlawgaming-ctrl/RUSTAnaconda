@@ -223,9 +223,19 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   is needed for correct operation; the interpreter runs each instruction
   before the next, and a write it runs changes no state it keeps, so it
   does not depend on which holds.
-- Use, by opcode entry, for the survey of `crates/shader` (`emit.rs`):
-  `S_CALL_B64` goes to the instruction after it plus its signed immediate
-  in dwords, as a branch does, so a survey walks into that place.
+- Use, by opcode entry, for the jumps and calls `crates/wave` runs
+  (`jump.rs`, and `step` in `lib.rs`) and for the survey of
+  `crates/shader` (`emit.rs`): `S_CALL_B64` goes to the instruction after
+  it plus its signed immediate in dwords, as a branch does (so a survey
+  walks into that place), and writes the return address to its SDST;
+  `S_SWAPPC_B64` jumps to the address in SSRC0 and writes the return
+  address to SDST; `S_SETPC_B64` jumps to the address in SSRC0. The
+  return address is the instruction after the call by the entries' words
+  and the PC plus 4 by their pseudo-code. These agree for a one-dword
+  call but not when a literal dword follows the instruction word, so a
+  call with a literal source is refused (`jump::CALL_LITERAL`); the
+  machine-readable specification above lists `S_SWAPPC_B64`'s SSRC0 as a
+  register operand.
 - The sentence under LLVM llvm-mc above ("no AMD manual text or table was
   read or copied") is about `crates/rdna`'s tables and still holds for
   them.

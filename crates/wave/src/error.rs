@@ -61,6 +61,17 @@ pub enum Error {
         /// The dword it branches to.
         target: i64,
     },
+    /// Code runs a program cannot be made of, and why (see
+    /// [`Code::new`](crate::jump::Code::new)).
+    Code(&'static str),
+    /// A stop in a callee's code run: its number (from 1) and the stop,
+    /// whose offset is in that run.
+    InRun {
+        /// The code run.
+        run: usize,
+        /// The stop.
+        error: Box<Error>,
+    },
 }
 
 impl fmt::Display for Error {
@@ -84,6 +95,8 @@ impl fmt::Display for Error {
                     "dword {offset}: branch to dword {target}, outside the program"
                 )
             }
+            Error::Code(why) => write!(f, "code runs not accepted: {why}"),
+            Error::InRun { run, error } => write!(f, "code run {run}: {error}"),
         }
     }
 }

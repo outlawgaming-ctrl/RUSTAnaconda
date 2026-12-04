@@ -203,8 +203,6 @@ fn draw_state(lowered: &Lowered, stops: u8) -> String {
 const DRAW_STATE: &str = "
 // The wave of this invocation.
 static uint state[WAVE_DWORDS];
-// The draw's launch block: the scalar head of a wave's state.
-StructuredBuffer<uint> launch : register(t1);
 // A count for each reason a lane stops (see DrawStop::slot).
 RWStructuredBuffer<uint> stops : register(STOPS_REGISTER);
 
@@ -239,8 +237,8 @@ slot = STOP_FIRST_REASON + status - 1u;
 InterlockedAdd(stops[slot], 1u);
 }
 
-// The state as the draw launches the wave: the launch block's scalar head,
-// zero elsewhere, EXEC the one lane.
+// The state as the draw launches the wave: the launch block's scalar head
+// (`launch`, declared with `memory`), zero elsewhere, EXEC the one lane.
 void begin()
 {
 for (uint i = 0u; i < WAVE_DWORDS; i++)
@@ -359,7 +357,9 @@ impl Lowered {
     /// The vertex entry of a program lowered for one lane: HLSL for
     /// [`VERTEX_PROFILE`], entry point [`ENTRY`](crate::ENTRY). Its
     /// bindings are `memory` (t0), as the compute entry's, and the draw's
-    /// launch block, `StructuredBuffer<uint> launch : register(t1)`, and
+    /// launch block ([`Layout::launch`](crate::Layout::launch)),
+    /// `StructuredBuffer<uint> launch : register(t1)`, whose head it is
+    /// launched with and whose tail says where `memory` is, and
     /// the counts of its lanes' stops, `RWStructuredBuffer<uint> stops`
     /// at UAV register [`VERTEX_STOPS`], of [`draw_stop_slots`](Lowered::draw_stop_slots)
     /// zeroed dwords (a vertex stage writing it needs a device of feature

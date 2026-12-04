@@ -113,10 +113,10 @@ What a draw entry is given:
 
 | input | from | into |
 |---|---|---|
-| launch scalars: the SGPRs the console sets before a wave starts, and the primitive mask | `launch` (t1), the scalar head of a state as `Layout::store` makes it from a `Wave64`; a draw binds its own block by the root descriptor's address | SGPRs, VCC, M0, SCC, `PRIM_MASK` |
+| launch scalars: the SGPRs the console sets before a wave starts, and the primitive mask | `launch` (t1), the block `Layout::launch` makes: the scalar head of a state as `Layout::store` makes it from a `Wave64`, then the tail (§9.6); a draw binds its own block by the root descriptor's address | SGPRs, VCC, M0, SCC, `PRIM_MASK` |
 | vertex index | `SV_VertexID` (a draw with a base vertex is refused, §4) | the VGPR `Launch::vertex_index` names |
 | a flat attribute channel | `nointerpolation uint4` input of the parameter it is linked to | its `Slot::Attribute` |
-| memory | `memory` (t0), as the wave form | `mem_dword` |
+| memory | `memory` (t0), one region's dwords raw, as the wave form; the region's base and size from the launch block's tail | `mem_dword` |
 
 The launch block is an image of the scalar head of a wave state, so the
 host fills it with the code that fills a test's waves. EXEC starts as the
@@ -146,6 +146,24 @@ active without `vm`, a vertex program that ends without `pos0` or exports
 `pos1`..`pos3` (point size, layer, clip distances), a pixel program that
 ends with no colour export, two colour slots for one target (dual-source
 blending), more parameters than the host stage has outputs.
+
+**Code runs and calls (interpreter built; shader resources PR 10a).**
+`anaconda-wave` runs a program made of code runs (`jump::Code`): the main
+run, and callees each at the address of its first dword. `s_setpc_b64` and
+`s_swappc_b64` go to a 64-bit address found among the known entries, the
+callees' entries and the dwords after the calls the wave has made to
+SGPRs; any other address is refused (`CODE_NOT_GIVEN`). A call
+(`s_swappc_b64`, `s_call_b64`) writes a link token (`jump::link`, naming
+the code run and the dword after the call) as its return address, because
+the address the console runs code at is not established. A call that
+would write it anywhere but SGPRs or `null` is refused, and a call to
+`null` hands over no token. A call with a literal source is refused
+(`CALL_LITERAL`): the ISA guide's words and pseudo-code disagree on where
+its return address is. The interpreter has no provenance, so a
+token read as a number is not refused there: that is the lowering's static
+`LINK_READ`, with the call lowering of PR 10b. Until then the lowering
+links no callee: every call stops with `NO_CALLEE` and every
+`s_setpc_b64` with `CODE_NOT_GIVEN`.
 
 ## 4. Linking stages, and what is not established
 
@@ -789,17 +807,31 @@ method is proven.
   read from a named frame's lines. If the unmet waits all fall outside the
   named frames, that needs another run.
 - Launch block: one function in `anaconda-shader` builds it with
-  `Layout::store`, the only filler. Which root argument feeds which SGPR is
-  data on `Launch`, taken from a run and the stage record. A draw filled
-  from an assumed map counts `Hatch::ShaderApproximate`.
-- Memory at t0: the entries expect one buffer with a three-dword header.
-  Title memory in place has no header and is one buffer for each allocation.
-  The header moves to the tail of the launch block and t0 becomes raw
-  dwords. A draw binds the one region its buffer address lies in. A read
-  outside it is the existing out-of-range stop, counted
-  `Hatch::ShaderStopped`. Before this is built, a GPU test must show that a
-  root SRV can read a buffer placed in a heap opened over title memory. If
-  it cannot, the fallback is a copied image, measured.
+  `Layout::store`, the only filler: `Layout::launch` (built, §9.9 step
+  7). The block is the scalar head of a state, then a tail: the
+  memory region's header at `LAUNCH_REGION` (its base address as a pair,
+  then its dwords' count), then the given bits of the program's
+  scalar-load sites, one bit a site and 32 to a dword, then each site's
+  dwords in site order (shader resources plan D1). No program has sites
+  yet, so today the tail is the header alone. Which root argument feeds
+  which SGPR is data on `Launch`, taken from a run and the stage record
+  (step 8, not built). A draw filled from an assumed map counts
+  `Hatch::ShaderApproximate`.
+- Memory at t0 (built, not yet proven on a GPU, §9.9 step 7): title memory
+  in place has no header and is one buffer for each allocation, so t0
+  holds one region's dwords raw (`memory_image` in the tests) and its
+  header is in the launch block's tail, where `mem_dword` reads it; the
+  compute entry binds a block too and reads only its tail. A draw binds
+  the one region its buffer address lies in. A read outside it is the
+  existing out-of-range stop, counted `Hatch::ShaderStopped`. Which region
+  a draw binds is not chosen yet: the resolver gives the address
+  (`Arguments::memory`), and `Unproven` gives none. A GPU test must still
+  show that a root SRV can read a buffer placed in a heap opened over
+  title memory; the gate stays open until Windows CI runs it. The test
+  written for it, compiled and not yet run, is the WARP draw test's
+  `a_draw_reads_memory_from_a_buffer_placed_over_host_memory`, which
+  places the buffer over host memory as `TitleMemory` opens title memory.
+  If it fails, the fallback is a copied image, measured.
 - Present-like call: `frame()` reads back the stop counts and the shown
   target. The first proof is a captured frame, kept out of git. Showing it
   in a window comes after, through the existing presenter, counted
@@ -862,8 +894,10 @@ method is proven.
 
 ### 9.9 Order of changes
 
-This is a plan. Changes 1, 3, 4, 6, 9 and 10 are built, change 5 for
-fifteen list slots and one device slot, and the hand-over of change 11. Each later change may be altered by what the runs before it show.
+This is a plan. Changes 1, 3, 4, 6, 9 and 10 are built. Change 7 is
+built, not yet proven on WARP or hardware. Change 5 is built for fifteen
+list slots and one device slot, and the hand-over of change 11 is built.
+Each later change may be altered by what the runs before it show.
 Runs happen on the owner's machine, and their logs stay out of git.
 
 1. **Trace (this change).** The unserved logger is widened as §9.4 says. The
@@ -954,13 +988,26 @@ Runs happen on the owner's machine, and their logs stay out of git.
    draw; the launch map and the regions need slot 36 served and a region
    lookup first. Changes 10 to 12 do not start until the target binding is
    known.
-7. **Shader: memory header.** The header moves from t0 to the tail of the
-   launch block. A GPU test shows that a root SRV reads a buffer placed over
-   title memory. Proof: WARP tested, and the hardware test run locally. If
-   the GPU refuses, the fallback is a copied image, measured, and decided in
-   that change.
+7. **Shader: memory header (built, GPU proof not yet run; shader resources
+   PR 5).** The header moves from t0 to the tail of the launch block, one
+   region as before: `Layout::launch` builds the block, `Region` is the
+   header, and `memory_image` is the region's dwords raw. `mem_dword` reads
+   the header from the tail, in the compute entry and both draw entries.
+   The tail's layout leaves the given bits and dwords of D1's sites after
+   the header, empty for now. A GPU test, written and not yet run, is to
+   show that a root SRV reads a buffer placed over title memory: the WARP
+   draw test draws its points with `memory` a buffer placed in a heap
+   opened over a host allocation through `TitleMemory::open`. Proof:
+   compiled and unit tested; clippy ran on Linux and for the Windows target
+   by cross-check. The corpus's compute entries ran against the interpreter
+   on a software Vulkan rasteriser on Linux, outside the repository, and
+   all matched; with the memory read moved one dword on purpose they did
+   not. The WARP tests, the placed-buffer test among them, are compiled
+   only and first run on Windows CI. The hardware test is not run, and the
+   write-watched part of the plan's Q15 is not tested. If the GPU refuses,
+   the fallback is a copied image, measured, and decided then.
 8. **Shader: launch sources.** `Launch` gains the SGPR sources as data. The
-   launch block is built on `Layout::store`. An assumed map counts
+   SGPR sources feed `Layout::launch`. An assumed map counts
    `Hatch::ShaderApproximate`. Proof: unit tested. The packing check on the
    title's shaders is a `require_game!` test.
 9. **Pipeline state.** The title's blend, rasteriser and depth-stencil state
@@ -1010,7 +1057,9 @@ Runs happen on the owner's machine, and their logs stay out of git.
       by the decode; behind that, no host
       pipeline is looked up by description number, no view creation is
       served, so no handle names a host view, and the memory, launch and
-      stop buffers are not built (steps 7, 8 and 12). Every clear is
+      stop buffers are not built (steps 8 and 12; step 7 gave the memory
+      binding and the launch block their form, not a run's buffers).
+      Every clear is
       refused for its target.
     - The unrecorded-call mark of §9.6 is not built.
     - Vertex buffer views are not decoded: nothing on the host reads them

@@ -38,10 +38,11 @@ use windows::Win32::Graphics::Direct3D12::{
 
 /// Bytes in a dword.
 const DWORD: usize = 4;
-/// The root parameters of the shader's bindings: `waves` (u0) and
-/// `memory` (t0).
+/// The root parameters of the shader's bindings: `waves` (u0), `memory`
+/// (t0) and `launch` (t1).
 const WAVES: u32 = 0;
 const MEMORY: u32 = 1;
+const LAUNCH: u32 = 2;
 
 /// Held by each test while it uses WARP. Bind it before the context, so
 /// that it is released last.
@@ -70,7 +71,11 @@ fn every_program_leaves_each_wave_as_the_interpreter_does() {
         let entries = [
             ("wave", PROFILE, whole.hlsl.clone()),
             ("lane", PROFILE, lane.hlsl.clone()),
-            ("vertex", VERTEX_PROFILE, lane.vertex(&LAUNCH).unwrap()),
+            (
+                "vertex",
+                VERTEX_PROFILE,
+                lane.vertex(&VERTEX_INDEX).unwrap(),
+            ),
             ("pixel", PIXEL_PROFILE, pixel(&lane)),
         ];
         for (form, profile, hlsl) in entries {
@@ -84,8 +89,8 @@ fn every_program_leaves_each_wave_as_the_interpreter_does() {
     }
     report(&times);
     assert!(refused.is_empty(), "{}", refused.join("\n"));
-    corpus::check_all(|lowered, before, image, waves| {
-        run(&gpu, &root, lowered, before, image, waves)
+    corpus::check_all(|lowered, before, image, launch, waves| {
+        run(&gpu, &root, lowered, before, image, launch, waves)
     });
 }
 
@@ -93,7 +98,7 @@ fn every_program_leaves_each_wave_as_the_interpreter_does() {
 type Timed = (&'static str, Duration, Vec<u32>);
 
 /// Where the corpus's vertex programs are given the vertex index.
-const LAUNCH: Launch = Launch {
+const VERTEX_INDEX: Launch = Launch {
     vertex_index: Some(0),
 };
 
@@ -140,22 +145,24 @@ fn report(times: &[Timed]) {
     }
 }
 
-/// The root signature of a lowered shader: `waves`, a UAV, and `memory`,
-/// an SRV, both in the root.
+/// The root signature of a lowered shader: `waves`, a UAV, and `memory`
+/// and `launch`, SRVs, all in the root.
 fn root_signature(gpu: &GpuContext) -> ID3D12RootSignature {
-    let parameter = |kind| D3D12_ROOT_PARAMETER {
+    let parameter = |kind, register| D3D12_ROOT_PARAMETER {
         ParameterType: kind,
         Anonymous: D3D12_ROOT_PARAMETER_0 {
             Descriptor: D3D12_ROOT_DESCRIPTOR {
-                ShaderRegister: 0,
+                ShaderRegister: register,
                 RegisterSpace: 0,
             },
         },
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
     };
+    // In the order of WAVES, MEMORY and LAUNCH.
     let parameters = [
-        parameter(D3D12_ROOT_PARAMETER_TYPE_UAV),
-        parameter(D3D12_ROOT_PARAMETER_TYPE_SRV),
+        parameter(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+        parameter(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+        parameter(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
     ];
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: parameters.len() as u32,
@@ -197,14 +204,15 @@ fn pipeline(
 }
 
 /// Runs `lowered` on the `waves` waves of `before`, one thread a wave, with
-/// the memory `image`, and gives their states back: uploaded, run in place,
-/// and read back.
+/// the memory `image` and the `launch` block, and gives their states back:
+/// uploaded, run in place, and read back.
 fn run(
     gpu: &GpuContext,
     root: &ID3D12RootSignature,
     lowered: &Lowered,
     before: &[u32],
     image: &[u32],
+    launch: &[u32],
     waves: usize,
 ) -> Vec<u32> {
     let device = gpu.device();
@@ -221,6 +229,7 @@ fn run(
     let upload = uploaded(device, before);
     // The shader reads the memory where it was uploaded.
     let memory = uploaded(device, image);
+    let launch = uploaded(device, launch);
     let mut desc = buffer_desc(bytes as u64);
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     let states: ID3D12Resource = committed(
@@ -250,6 +259,7 @@ fn run(
         list.SetPipelineState(&pipeline);
         list.SetComputeRootUnorderedAccessView(WAVES, states.GetGPUVirtualAddress());
         list.SetComputeRootShaderResourceView(MEMORY, memory.GetGPUVirtualAddress());
+        list.SetComputeRootShaderResourceView(LAUNCH, launch.GetGPUVirtualAddress());
         list.Dispatch(waves as u32, 1, 1);
         list.ResourceBarrier(&[transition(
             &states,

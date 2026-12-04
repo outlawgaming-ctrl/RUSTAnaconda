@@ -3,7 +3,9 @@
 //! shapes of the corpus, lowered for one lane, drawn as points and as a
 //! triangle into a float target that is read back and compared with what
 //! `export::meaning` makes of the interpreter's exports for each vertex and
-//! pixel.
+//! pixel. The points are drawn once more with `memory` a buffer placed in
+//! a heap opened over host memory, as title memory is opened
+//! (docs/shader-draw-form.md §9.6, "Memory at t0").
 
 use super::{compile, turn, uploaded};
 use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT, VERTEX_SHAPE};
@@ -13,6 +15,7 @@ use anaconda_d3d12::gpu::draw::{
     VERTEX_STOPS_ROOT,
 };
 use anaconda_d3d12::gpu::event::Event;
+use anaconda_d3d12::gpu::title_memory::TitleMemory;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
 use anaconda_measure::{Hatch, HatchTally};
@@ -20,8 +23,8 @@ use anaconda_memory::DrawPipeline;
 use anaconda_pipeline::{Carried, OPAQUE};
 use anaconda_rdna::{EXP_PARAM_FIRST, EXP_POS_FIRST};
 use anaconda_shader::{
-    lower_lane, ColourTarget, DrawStop, Launch, Linkage, Lowered, Stop, PIXEL_PROFILE,
-    VERTEX_PROFILE,
+    lower_lane, memory_image, ColourTarget, DrawStop, Launch, Linkage, Lowered, Region, Stop,
+    PIXEL_PROFILE, VERTEX_PROFILE,
 };
 use anaconda_wave::export::{meaning, ColourFormat, Output};
 use anaconda_wave::memory::Memory;
@@ -36,6 +39,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_UINT,
     DXGI_FORMAT_UNKNOWN,
+};
+use windows::Win32::System::Memory::{
+    VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
 };
 
 /// The target's width and height in pixels.
@@ -62,6 +68,9 @@ const OUTSIDE: u32 = 0x3f0;
 
 /// The pixels three points are drawn at.
 const POINTS: [(u32, u32); 3] = [(1, 2), (5, 3), (6, 6)];
+/// The host allocation the in-place memory is opened over: one 64 KiB
+/// allocation granule.
+const HOST_BYTES: usize = 1 << 16;
 /// A triangle's corners in clip space, the first the provoking vertex.
 const TRIANGLE: [(f32, f32); 3] = [(-0.75, -0.75), (0.75, -0.5), (-0.25, 0.75)];
 
@@ -239,12 +248,9 @@ fn draw_pipelines_are_made_once_for_each_description() {
     );
 }
 
-#[test]
-fn points_and_a_triangle_draw_what_the_interpreter_exports() {
-    let _turn = turn();
-    let gpu =
-        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
-            .and_then(|adapter| GpuContext::new(&adapter)));
+/// The memory the vertex shape reads its vertices from: the points'
+/// indices, then the triangle's corners'.
+fn scene() -> (Memory, Vec<u32>, Vec<u32>) {
     let mut memory = Memory {
         base: MEMORY_BASE,
         dwords: vec![0; 64],
@@ -259,19 +265,36 @@ fn points_and_a_triangle_draw_what_the_interpreter_exports() {
     for (index, at) in corners.iter().zip(TRIANGLE) {
         placed(&mut memory, *index, at);
     }
+    (memory, points, corners)
+}
+
+/// The target the vertices `points` draw as points: each covers the one
+/// pixel its position lands on.
+fn points_drawn(memory: &Memory, points: &[u32]) -> Vec<[u32; CHANNELS]> {
+    let mut expected = vec![[CLEAR.to_bits(); CHANNELS]; (SIZE * SIZE) as usize];
+    for (index, at) in points.iter().zip(POINTS) {
+        let (position, parameter) = vertex(memory, *index);
+        assert_eq!(landing(position), at, "vertex {index}");
+        expected[(at.1 * SIZE + at.0) as usize] = pixel(memory, parameter);
+    }
+    expected
+}
+
+#[test]
+fn points_and_a_triangle_draw_what_the_interpreter_exports() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let (memory, points, corners) = scene();
 
     let vs = lower_lane(VERTEX_SHAPE, STEP_LIMIT);
     let ps = lower_lane(PIXEL_SHAPE, STEP_LIMIT);
-    let draw = Draw::new(&gpu, &vs, &ps, &memory);
+    let bound = uploaded(gpu.device(), &memory_image(&memory));
+    let draw = Draw::new(&gpu, &vs, &ps, &memory, bound);
     let clear = [CLEAR.to_bits(); CHANNELS];
 
-    // Each point covers the one pixel its position lands on.
-    let mut expected = vec![clear; (SIZE * SIZE) as usize];
-    for (index, at) in points.iter().zip(POINTS) {
-        let (position, parameter) = vertex(&memory, *index);
-        assert_eq!(landing(position), at, "vertex {index}");
-        expected[(at.1 * SIZE + at.0) as usize] = pixel(&memory, parameter);
-    }
+    let expected = points_drawn(&memory, &points);
     let drawn = draw.run(&gpu, D3D_PRIMITIVE_TOPOLOGY_POINTLIST, &points, &OPAQUE);
     assert_eq!(drawn.pixels, expected, "points");
     let tally = HatchTally::new();
@@ -348,6 +371,44 @@ fn points_and_a_triangle_draw_what_the_interpreter_exports() {
     );
 }
 
+/// The question the shader resources plan's Q15 asks first: the draw root
+/// signature's `memory` (t0), a root SRV, reads a buffer placed in a heap
+/// opened over host memory, as `TitleMemory` opens title memory. The
+/// points draw as they do from an upload heap.
+#[test]
+fn a_draw_reads_memory_from_a_buffer_placed_over_host_memory() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let (memory, points, _) = scene();
+    // SAFETY: a fresh allocation, released at the end of the test.
+    let host = unsafe { VirtualAlloc(None, HOST_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!host.is_null());
+    // SAFETY: the allocation is HOST_BYTES long and holds the memory's
+    // dwords, a few hundred bytes.
+    unsafe {
+        let dwords = std::slice::from_raw_parts_mut(host.cast::<u32>(), HOST_BYTES / 4);
+        dwords[..memory.dwords.len()].copy_from_slice(&memory.dwords);
+    }
+    {
+        // SAFETY: a whole committed allocation, freed only after this scope.
+        let title = unsafe { TitleMemory::open(gpu.device(), host) }.unwrap();
+        let vs = lower_lane(VERTEX_SHAPE, STEP_LIMIT);
+        let ps = lower_lane(PIXEL_SHAPE, STEP_LIMIT);
+        let draw = Draw::new(&gpu, &vs, &ps, &memory, title.buffer().clone());
+        let drawn = draw.run(&gpu, D3D_PRIMITIVE_TOPOLOGY_POINTLIST, &points, &OPAQUE);
+        assert_eq!(drawn.pixels, points_drawn(&memory, &points), "points");
+        let tally = HatchTally::new();
+        assert_eq!(vs.draw_outcome(&drawn.vertex_stops, &tally), []);
+        assert_eq!(ps.draw_outcome(&drawn.pixel_stops, &tally), []);
+        // The draw has run: the heap may close before the allocation goes.
+        drop((draw, title));
+    }
+    // SAFETY: the allocation made above, no longer used.
+    unsafe { VirtualFree(host, 0, MEM_RELEASE) }.unwrap();
+}
+
 /// What a draw left: the target and each stage's stops buffer.
 struct Drawn {
     /// Each pixel's four channels' dwords, row by row.
@@ -356,8 +417,8 @@ struct Drawn {
     pixel_stops: Vec<u32>,
 }
 
-/// What the draws share: the pipelines' shaders, root signature, memory,
-/// launch block and target.
+/// What the draws share: the pipelines' shaders, root signature, the
+/// buffer bound as `memory`, launch block and target.
 struct Draw {
     /// Each stage's stops buffer's dwords.
     vertex_slots: usize,
@@ -372,7 +433,14 @@ struct Draw {
 }
 
 impl Draw {
-    fn new(gpu: &GpuContext, vs: &Lowered, ps: &Lowered, memory: &Memory) -> Draw {
+    /// Draws over `memory`, whose dwords `bound` holds from its start.
+    fn new(
+        gpu: &GpuContext,
+        vs: &Lowered,
+        ps: &Lowered,
+        memory: &Memory,
+        bound: ID3D12Resource,
+    ) -> Draw {
         let device = gpu.device();
         let vertex = vs
             .vertex(&Launch {
@@ -389,8 +457,9 @@ impl Draw {
             format: ColourFormat::Abgr16Float,
         }];
         let pixel = ps.pixel(&linkage, &targets).unwrap();
-        // Both entries read only the scalar head of the block.
-        let launch = vs.layout.store(&launched(memory));
+        // Both entries read the block's scalar head, the same in either
+        // program's layout, and the region's header in its tail.
+        let launch = vs.layout.launch(&launched(memory), Region::of(memory));
         let rtv_heap: ID3D12DescriptorHeap = unsafe {
             device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
@@ -427,7 +496,7 @@ impl Draw {
             root: root_signature(device).unwrap(),
             vs: compile(&vertex, VERTEX_PROFILE).unwrap(),
             ps: compile(&pixel, PIXEL_PROFILE).unwrap(),
-            memory: uploaded(device, &anaconda_shader::memory_image(memory)),
+            memory: bound,
             launch: uploaded(device, &launch),
             target,
             rtv_heap,

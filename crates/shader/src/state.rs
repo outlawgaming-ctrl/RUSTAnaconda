@@ -137,21 +137,52 @@ impl Status {
     pub(crate) const NO_CASE: u32 = u32::MAX - 3;
 }
 
+/// The launch block's tail (docs/shader-draw-form.md §9.6), after its
+/// scalar head of [`SLOTS`] dwords: first the header of the one memory
+/// region a shader reads as `memory` (t0), [`REGION_DWORDS`] long: its
+/// base address as a pair, then its dwords' count.
+pub(crate) const LAUNCH_REGION: usize = SLOTS;
+/// Dwords of the region header.
+const REGION_DWORDS: usize = 3;
+/// Where the rest of the tail starts: the given bits of the program's
+/// scalar-load sites, one bit a site and 32 to a dword, then each site's
+/// dwords in site order (shader resources plan D1). No program has sites
+/// yet, so today the block ends here.
+pub(crate) const LAUNCH_SITES: usize = LAUNCH_REGION + REGION_DWORDS;
+
+/// The memory region a draw or dispatch reads as `memory` (t0): what the
+/// launch block's tail says of it. The binding itself holds the region's
+/// dwords raw ([`memory_image`]), as title memory in place does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Region {
+    /// The console address of the region's first dword.
+    pub base: u64,
+    /// The dwords a shader may read there.
+    pub dwords: u32,
+}
+
+impl Region {
+    /// The region of `memory`, as the interpreter reads it.
+    ///
+    /// Panics when the memory has 2^32 dwords or more.
+    pub fn of(memory: &Memory) -> Region {
+        let dwords = u32::try_from(memory.dwords.len()).expect("fewer than 2^32 dwords");
+        Region {
+            base: memory.base,
+            dwords,
+        }
+    }
+}
+
 /// What a lowered shader binds as `memory` for waves given `memory`: the
-/// base address as a pair, the dwords' count, then the dwords. Never
-/// empty, so there is always a buffer to bind.
-///
-/// Panics when the memory has 2^32 dwords or more.
+/// dwords, raw, with no header (the header is in the launch block's tail,
+/// [`Layout::launch`]). One zero dword for an empty memory, so there is
+/// always a buffer to bind; the header's count of 0 lets no read reach it.
 pub fn memory_image(memory: &Memory) -> Vec<u32> {
-    let count = u32::try_from(memory.dwords.len()).expect("fewer than 2^32 dwords");
-    let base = [
-        memory.base as u32,
-        (memory.base >> DWORD_BITS) as u32,
-        count,
-    ];
-    base.into_iter()
-        .chain(memory.dwords.iter().copied())
-        .collect()
+    if memory.dwords.is_empty() {
+        return vec![0];
+    }
+    memory.dwords.clone()
 }
 
 /// Why a wave's state holds no finished run.
@@ -337,6 +368,24 @@ impl Layout {
             }
         }
         state
+    }
+
+    /// The launch block (`launch`, t1) of a draw or dispatch that launches
+    /// `wave` and binds `region` as `memory`: the scalar head of the state
+    /// [`store`](Layout::store) makes of `wave`, then the tail, the
+    /// region's header ([`LAUNCH_REGION`]). This is the only filler of
+    /// the block. The compute entry reads only the tail: its waves'
+    /// registers come from `waves`.
+    pub fn launch(&self, wave: &Wave64, region: Region) -> Vec<u32> {
+        let mut block = self.store(wave);
+        block.truncate(LAUNCH_REGION);
+        block.extend([
+            region.base as u32,
+            (region.base >> DWORD_BITS) as u32,
+            region.dwords,
+        ]);
+        debug_assert_eq!(block.len(), LAUNCH_SITES, "no sites yet");
+        block
     }
 
     /// Sets `wave`'s scalar registers, the VGPRs the program names in the
@@ -560,6 +609,41 @@ mod tests {
         assert_eq!(loaded.vgpr(7, 0), 70);
         assert_eq!(loaded.vgpr(7, 1), 0x99, "a lane not held is left alone");
         assert_eq!(loaded.exports[&12], exported);
+    }
+
+    #[test]
+    fn a_launch_block_is_the_scalar_head_then_the_region_header_and_memory_is_raw() {
+        let mut layout = Layout::holding(1);
+        layout.vgpr(4);
+        let mut wave = Wave64::new();
+        for (value, sgpr) in (10u32..).zip(wave.sgprs.iter_mut()) {
+            *sgpr = value;
+        }
+        wave.m0 = 0x0bad_cafe;
+        wave.memory = Memory {
+            base: 0x0000_0012_3456_7800,
+            dwords: vec![7, 8, 9],
+        };
+        let region = Region::of(&wave.memory);
+        assert_eq!(
+            region,
+            Region {
+                base: 0x12_3456_7800,
+                dwords: 3
+            }
+        );
+        let block = layout.launch(&wave, region);
+        assert_eq!(block.len(), LAUNCH_SITES);
+        assert_eq!(block[..SLOTS], layout.store(&wave)[..SLOTS], "the head");
+        assert_eq!(block[LAUNCH_REGION..], [0x3456_7800, 0x12, 3], "the header");
+        // The binding holds the dwords alone, at index 0.
+        assert_eq!(memory_image(&wave.memory), [7, 8, 9]);
+        let empty = Memory {
+            base: 0x40,
+            dwords: Vec::new(),
+        };
+        assert_eq!(memory_image(&empty), [0], "a buffer to bind");
+        assert_eq!(Region::of(&empty).dwords, 0, "that no read reaches");
     }
 
     #[test]

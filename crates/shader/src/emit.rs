@@ -29,6 +29,7 @@ use anaconda_wave::access::{vgpr, LaneSource, Register, Source, DWORD_BITS};
 use anaconda_wave::export::{Plan, REPEATED};
 use anaconda_wave::float::{self, Basis};
 use anaconda_wave::input::{Interpolated, NOT_THE_PRIM_MASK};
+use anaconda_wave::jump::{CALLS, CALL_PLACE, CALL_REGISTER, CODE_NOT_GIVEN, JUMP_REGISTER};
 use anaconda_wave::lanes::{
     dpp16_source, one_destination, swizzle_pattern, swizzle_source, DPP8_INACTIVE_SOURCE,
     PERMLANE_BOUND_CTRL, PERMLANE_FI, PERMUTE_ACROSS_HALVES, ROW_LANES,
@@ -79,21 +80,32 @@ struct Fetch {
 
 /// The calls, to a register's address and to a place in the program. No
 /// callee is linked for either: the code after one is reached only on the
-/// assumption that the callee returns there.
-const UNLINKED_CALLS: [&str; 2] = [CALL_REGISTER, CALL_PLACE];
-/// The call to a register's address.
-pub(crate) const CALL_REGISTER: &str = "s_swappc_b64";
-/// The call to a place in the program: the dword after it plus its signed
-/// immediate in dwords, as for a branch (CREDITS.md). A survey walks into
-/// that place too, behind the call's refusal: the callee's registers are
-/// the caller's, not unknown.
-pub(crate) const CALL_PLACE: &str = "s_call_b64";
+/// assumption that the callee returns there. A survey walks into the place
+/// an `s_call_b64` names too, behind the call's refusal: the callee's
+/// registers are the caller's, not unknown.
+const UNLINKED_CALLS: [&str; 2] = CALLS;
+/// What a call stops with: the interpreter follows calls between code runs
+/// (`anaconda_wave::jump`), but the lowering links no callee until the
+/// shader resources plan's PR 10b is scoped.
+pub(crate) const NO_CALLEE: Refusal = Refusal::Unestablished("a call with no callee code linked");
+
+/// What the lowering refuses jump or call `name` with, beyond what the
+/// interpreter refuses whatever a wave holds. With no callee linked and
+/// every call refused, a lowered wave knows no code entry, so a jump to a
+/// register's address stops as the interpreter's does with none.
+fn unlinked(name: &str) -> Option<Refusal> {
+    match name {
+        CALL_REGISTER | CALL_PLACE => Some(NO_CALLEE),
+        JUMP_REGISTER => Some(CODE_NOT_GIVEN),
+        _ => None,
+    }
+}
 /// The instructions no wave goes on from to the dword after them: a jump
 /// to a register's address, a return from a handler, the ends of a program
 /// other than `s_endpgm`, and the marker past a program's code. What
 /// follows one may be data, so a survey ends its path there.
 const NO_FALL_THROUGH: [&str; 5] = [
-    "s_setpc_b64",
+    JUMP_REGISTER,
     "s_rfe_b64",
     "s_endpgm_saved",
     "s_endpgm_ordered_ps_done",
@@ -306,7 +318,8 @@ impl<'a> Emitter<'a> {
             return self.stop(refused(refusal));
         }
         let unlaunched = partial && runs_lanes(inst);
-        if let Some(refusal) = Wave64::refusal(inst) {
+        if let Some(refusal) = Wave64::refusal(inst).or_else(|| unlinked(base_name(inst.info.name)))
+        {
             self.stops_always(at, inst, next, successors);
             let stop = self.stop(refused(refusal));
             if !unlaunched {

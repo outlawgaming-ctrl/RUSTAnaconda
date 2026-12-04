@@ -6,7 +6,7 @@
 //! interpreter runs, every modifier, and every word it refuses.
 
 use anaconda_measure::{Hatch, HatchTally};
-use anaconda_shader::{lower, lower_lane, memory_image, Lowered, Stop};
+use anaconda_shader::{lower, lower_lane, memory_image, Lowered, Region, Stop};
 use anaconda_wave::memory::Memory;
 use anaconda_wave::{Wave64, HALF_LANES, LANES, SGPRS, VGPRS};
 
@@ -704,12 +704,12 @@ pub fn lone_worlds() -> Vec<Wave64> {
 }
 
 /// A shader runner: runs a shader on the waves whose states are given end
-/// to end, one thread a wave, with the memory image given, and gives the
-/// states back.
+/// to end, one thread a wave, with the memory image and the launch block
+/// given, and gives the states back.
 // Only the WARP test has something to run a shader on.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub trait Run: FnMut(&Lowered, &[u32], &[u32], usize) -> Vec<u32> {}
-impl<F: FnMut(&Lowered, &[u32], &[u32], usize) -> Vec<u32>> Run for F {}
+pub trait Run: FnMut(&Lowered, &[u32], &[u32], &[u32], usize) -> Vec<u32> {}
+impl<F: FnMut(&Lowered, &[u32], &[u32], &[u32], usize) -> Vec<u32>> Run for F {}
 
 /// Runs every program on every world, on the interpreter and as a lowered
 /// shader, and compares all a wave holds and how its run ended: the whole
@@ -717,24 +717,35 @@ impl<F: FnMut(&Lowered, &[u32], &[u32], usize) -> Vec<u32>> Run for F {}
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn check_all(mut run: impl Run) {
     let (whole, alone) = (worlds(), lone_worlds());
-    let image = memory_image(&memory());
+    let memory = memory();
+    let image = memory_image(&memory);
+    let region = Region::of(&memory);
     for program in programs() {
         let wave_form = lower(&program, STEP_LIMIT);
-        check(&wave_form, &program, &whole, &image, &mut run);
+        check(&wave_form, &program, &whole, &image, region, &mut run);
         let lane_form = lower_lane(&program, STEP_LIMIT);
-        check(&lane_form, &program, &alone, &image, &mut run);
+        check(&lane_form, &program, &alone, &image, region, &mut run);
     }
 }
 
 /// Runs `program`, lowered as `lowered`, on `worlds` both ways and
 /// compares them.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn check(lowered: &Lowered, program: &[u32], worlds: &[Wave64], image: &[u32], run: &mut impl Run) {
+fn check(
+    lowered: &Lowered,
+    program: &[u32],
+    worlds: &[Wave64],
+    image: &[u32],
+    region: Region,
+    run: &mut impl Run,
+) {
     let before: Vec<u32> = worlds
         .iter()
         .flat_map(|world| lowered.layout.store(world))
         .collect();
-    let after = run(lowered, &before, image, worlds.len());
+    // The compute entry reads only the block's tail, the region's header.
+    let launch = lowered.layout.launch(&Wave64::new(), region);
+    let after = run(lowered, &before, image, &launch, worlds.len());
     assert_eq!(after.len(), before.len(), "{program:#x?}: states back");
 
     let tally = HatchTally::new();

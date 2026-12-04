@@ -52,7 +52,7 @@ pub use draw::{
     VERTEX_PROFILE, VERTEX_STOPS,
 };
 pub use provenance::{Most, Provenance};
-pub use state::{memory_image, Layout, Slot, Stop};
+pub use state::{memory_image, Layout, Region, Slot, Stop};
 pub use survey::{survey, Count, Survey, Tally};
 
 use anaconda_measure::{Hatch, HatchTally};
@@ -65,7 +65,7 @@ use anaconda_wave::memory::{BASE_HIGH, NO_BOUND, RAW_DWORDS, STRIDE_ONE, STRIDE_
 use anaconda_wave::scalar::{FIELD_OFFSET, FIELD_WIDTH_BITS, FIELD_WIDTH_SHIFT, NOT_FOUND};
 use anaconda_wave::{Error, HALF_LANES, LANES, QUAD_LANES};
 use emit::{Emitter, NO_LANE};
-use state::{Status, AT, EXEC, SCC, STATUS, STEPS, VCC};
+use state::{Status, AT, EXEC, LAUNCH_REGION, SCC, STATUS, STEPS, VCC};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -107,9 +107,12 @@ pub struct Cost {
 pub struct Lowered {
     /// The shader: HLSL for [`PROFILE`], entry point [`ENTRY`]. Its
     /// bindings are `RWStructuredBuffer<uint> waves : register(u0)`, the
-    /// waves' states end to end, and `StructuredBuffer<uint> memory :
-    /// register(t0)`, the memory every wave is given
-    /// ([`memory_image`]); thread `x` of a dispatch runs wave `x`.
+    /// waves' states end to end, `StructuredBuffer<uint> memory :
+    /// register(t0)`, the dwords of the memory every wave is given
+    /// ([`memory_image`]), and `StructuredBuffer<uint> launch :
+    /// register(t1)`, a launch block ([`Layout::launch`]) of which it reads
+    /// only the tail, where that memory's region is; thread `x` of a
+    /// dispatch runs wave `x`.
     pub hlsl: String,
     /// Where the shader keeps a wave's registers.
     pub layout: Layout,
@@ -176,6 +179,7 @@ fn lowered(program: &[u32], step_limit: u32, launched: usize) -> Lowered {
         ("STATUS", STATUS),
         ("AT", AT),
         ("STEPS", STEPS),
+        ("LAUNCH_REGION", LAUNCH_REGION),
         ("WAVE_DWORDS", layout.wave_dwords()),
         ("STEP_LIMIT", step_limit as usize),
         ("ENDED", Status::ENDED as usize),
@@ -320,6 +324,8 @@ pub(crate) fn stop_name(stop: &Stop) -> &str {
         Stop::Program(Error::BranchOutside { .. }) => BRANCH_OUTSIDE,
         // The shader gives these for a run, never for a program.
         Stop::Program(Error::StepLimit { .. }) | Stop::NotRun | Stop::BadStatus(_) => NO_REASON,
+        // A lowering is of one code run, with no callee.
+        Stop::Program(Error::Code(_) | Error::InRun { .. }) => NO_REASON,
     }
 }
 
@@ -692,6 +698,26 @@ mod tests {
             assert_eq!(counts, [(PAST_END, 1)], "{program:#x?}");
         }
         assert!(lower(&[ENDPGM], STEP_LIMIT).stops_by_name().is_empty());
+    }
+
+    #[test]
+    fn memory_is_read_raw_at_the_region_the_launch_blocks_tail_names() {
+        let lowered = lower(&[ENDPGM], STEP_LIMIT);
+        let hlsl = &lowered.hlsl;
+        let at = state::LAUNCH_REGION;
+        assert!(hlsl.contains(&format!("static const uint LAUNCH_REGION = {at}u;")));
+        assert!(hlsl.contains("StructuredBuffer<uint> launch : register(t1);"));
+        assert!(hlsl.contains("uint2(launch[LAUNCH_REGION], launch[LAUNCH_REGION + 1u])"));
+        assert!(hlsl.contains("index < launch[LAUNCH_REGION + 2u]"));
+        assert!(
+            hlsl.contains("memory[given ? index : 0u]"),
+            "no header in t0"
+        );
+        // The draw entries declare the block once, with the prelude.
+        let vertex = lower_lane(&[ENDPGM], STEP_LIMIT)
+            .vertex(&Launch::default())
+            .unwrap();
+        assert_eq!(vertex.matches("launch : register(t1)").count(), 1);
     }
 
     #[test]

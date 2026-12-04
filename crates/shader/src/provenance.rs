@@ -40,12 +40,13 @@
 //!   `Unknown`, and what is found there is counted as an assumed return,
 //!   as the survey counts it.
 
-use crate::emit::{Behind, Reached, CALL_PLACE, CALL_REGISTER};
+use crate::emit::{Behind, Reached};
 use crate::survey::{count, loads, tallied, Tally};
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{Encoding, Instruction, Operand, Special, Value};
 use anaconda_wave::access::Source;
 use anaconda_wave::float::Basis;
+use anaconda_wave::jump::{CALLS, CALL_PLACE, CALL_REGISTER, JUMP_REGISTER};
 use anaconda_wave::scalar::{
     hardware_register, immediate, mode_write, register_write, Pure, CLEAR_BIT, CLEAR_BIT_64,
     CONDITIONAL_MOVE, CONDITIONAL_MOVE_64, EXTRACT_FIELD, MODE_REGISTER, MOVE_CONSTANT,
@@ -96,9 +97,7 @@ const CONDITIONAL_COPIES: [&str; 2] = [CONDITIONAL_MOVE, CONDITIONAL_MOVE_64];
 /// input to a relatively indexed destination).
 const INDEXED_WRITES: [&str; 3] = ["s_movreld_b32", "s_movreld_b64", "s_movrelsd_2_b32"];
 /// The jumps to a register's address: a call and a jump.
-const JUMPS: [&str; 2] = [CALL_REGISTER, RETURN];
-/// The jump a return is.
-const RETURN: &str = "s_setpc_b64";
+const JUMPS: [&str; 2] = [CALL_REGISTER, JUMP_REGISTER];
 
 /// What an SGPR dword holds, as far as the pass can tell.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -438,7 +437,7 @@ impl State {
         let Some(dst) = source(Field::Sdst) else {
             return self.computed(at, inst, name);
         };
-        if name == CALL_REGISTER || name == CALL_PLACE {
+        if CALLS.contains(&name) {
             let calls = BTreeSet::from([at]);
             let link = (0..).map(|dword| Origin::Link {
                 calls: calls.clone(),
@@ -713,7 +712,7 @@ pub(crate) fn trace(cases: &BTreeMap<usize, Reached>) -> Provenance {
             if op.field == Field::Sbase && sites.contains_key(at) {
                 bases.push((*at, inst.info.name, class, assumed));
             }
-            let returns = name == RETURN && is_return(&tuple);
+            let returns = name == JUMP_REGISTER && is_return(&tuple);
             if class == "link" && kind != Use::Copy && !returns {
                 count(&mut found.links, format!("read by {name}"), assumed);
             }
