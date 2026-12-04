@@ -178,10 +178,10 @@ pub enum Hatch {
     /// user, who has no account, profile or saves online. Counted once per
     /// user added. Stays while the host serves no account.
     UserStandIn,
-    /// The title opened its save provider and got one with nothing behind
-    /// it: no save it writes is kept past the run, and a look for its
-    /// containers finds none. Counted once per provider opened and per
-    /// look. Removed when saves are kept on disk.
+    /// The title opened its save provider and got one that only reads:
+    /// saves come from `ANACONDA_SAVE_DIR` when set, and nothing the title
+    /// writes is kept past the run. Counted once per provider opened.
+    /// Removed when saves are written to disk.
     SaveNotKept,
 }
 
