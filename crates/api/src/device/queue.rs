@@ -9,7 +9,8 @@
 //! as before. The title does not read the result.
 //!
 //! Each draw and dispatch the replayer does not make counts
-//! `Hatch::DrawDropped` here, at execute time. Which hatch counts a
+//! `Hatch::DrawDropped` here, at execute time, and each barrier record
+//! (list slot 146) it does not apply counts `Hatch::BarrierNotApplied`. Which hatch counts a
 //! refused clear is the owner's decision (§9.9 step 11), so none does.
 //!
 //! Each value write (list slot 71) the lists hold is made on the CPU after
@@ -28,7 +29,7 @@ use super::list::{self, List, POINTER_BYTES, VALUE_BYTES};
 use super::{
     is_kind, trace, unserved, Object, EXECUTE_COMMAND_LISTS, LIST_KIND, QUEUE_KIND, S_OK, TOKENS,
 };
-use crate::shaders::{title_bytes, title_write};
+use crate::shaders::title_write;
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::replay::Executed;
 use anaconda_memory::list::Recording;
@@ -88,6 +89,7 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
     let lists = submitted(this, words, last_token)?;
     let executed = hand_over(gpu, &lists, &run.hatches);
     list::count_dropped(&run.hatches, not_made(&executed));
+    list::count_unapplied(&run.hatches, executed.barriers_refused.total());
     Some(())
 }
 
@@ -114,11 +116,9 @@ fn submitted(this: *const Object, words: Words, last_token: u64) -> Option<Vec<&
     for entry in entries.chunks_exact(POINTER_BYTES) {
         let id = u64::from_le_bytes(entry.try_into().ok()?);
         let p = id as *const c_void;
-        // The entry came from title memory: refuse it unless readable.
-        title_bytes(id, POINTER_BYTES as u64)?;
         // A list twice in one call is not what the call site builds, and
         // locking it twice would never return.
-        if !is_kind(p, LIST_KIND) || lists.iter().any(|l| std::ptr::eq(*l, p.cast())) {
+        if !list::host_object(id, LIST_KIND) || lists.iter().any(|l| std::ptr::eq(*l, p.cast())) {
             return None;
         }
         // SAFETY: a list this module made, alive for the process.
@@ -162,6 +162,7 @@ fn not_made(executed: &Executed) -> u64 {
 mod tests {
     use super::super::{E_NOTIMPL, HEAP_KIND, VTABLES};
     use super::*;
+    use anaconda_memory::list::barrier::TEXTURE_BARRIER_BYTES;
     use anaconda_memory::list::replay::{refuse_all, Unresolved};
     use anaconda_memory::list::Command;
     use std::sync::Mutex;
@@ -385,6 +386,22 @@ mod tests {
         assert_eq!(executed(&on, queue, good, LAST_TOKEN), Some(()));
         assert_eq!(hatches.get(Hatch::DrawDropped), 2);
         assert_eq!(taken.reset(), 0, "the execute counted them");
+
+        // Each barrier record the GPU does not apply is counted once, at
+        // the execute and not again at the reset.
+        let barred = list(&[]);
+        let records = barred
+            .recording()
+            .copy(&[0; 2 * TEXTURE_BARRIER_BYTES])
+            .unwrap();
+        barred.recording().push(Command::Barrier(records));
+        let entries = [address(barred)];
+        let good = words(&entries, LAST_TOKEN, flags);
+        assert_eq!(executed(&on, queue, good, LAST_TOKEN), Some(()));
+        assert_eq!(hatches.get(Hatch::BarrierNotApplied), 2);
+        let after = HatchTally::new();
+        list::cleared(&after, barred);
+        assert_eq!(after.get(Hatch::BarrierNotApplied), 0);
     }
 
     #[test]

@@ -10,29 +10,47 @@
 //! pipeline, the host views behind the title's handles, the host buffer
 //! behind an index buffer's address, the shader inputs) comes from a
 //! [`Resolve`]. A run uses [`Unproven`], which resolves nothing, so a run
-//! makes no draw and no clear and submits nothing.
+//! makes no draw, no clear and no barrier and submits nothing.
+//!
+//! A recorded barrier (list slot 146) is applied in command order as a
+//! legacy barrier on the host resource the resolver names: a transition
+//! between the states its layouts map to, or an unordered access barrier.
 
+use super::blit::transition;
 use super::commands::Commands;
 use super::context::GpuContext;
 use super::draw::{
     GEOMETRY_STOPS_ROOT, LAUNCH_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT,
 };
 use super::event::Event;
+use anaconda_memory::list::barrier::{
+    self as barrier, HostBarrier, ACCESS_AT, FLAGS_AT, GROUP_BYTES, GROUP_COUNT_AT,
+    GROUP_RECORDS_AT, LAYOUT_AT, RESOURCE_AT, SUBRESOURCES_AT, SYNC_AT, TEXTURE_BARRIER_BYTES,
+    TEXTURE_GROUP,
+};
 use anaconda_memory::list::replay::{
-    refuse_all, replay, Clear, Draw, Executed, Host, Made, Unresolved, VIEWPORT_BOUNDS_MAX,
-    VIEWPORT_BOUNDS_MIN,
+    refuse_all, replay, Barrier, Clear, Draw, Executed, Host, Made, Unresolved,
+    VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::target::Target;
 use anaconda_memory::list::{
     IndexBuffer, IndexFormat, Recording, Topology, RENDER_TARGETS_MAX, VIEWPORTS_MAX,
 };
+use std::mem::{offset_of, size_of, ManuallyDrop};
 use std::sync::Arc;
 use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D12::{
-    ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12RootSignature,
-    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_INDEX_BUFFER_VIEW, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT,
+    ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
+    D3D12_BARRIER_GROUP, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+    D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_TYPE_TEXTURE, D3D12_CPU_DESCRIPTOR_HANDLE,
+    D3D12_INDEX_BUFFER_VIEW, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
+    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_STATES,
+    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    D3D12_RESOURCE_UAV_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT, D3D12_TEXTURE_BARRIER,
     D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE,
     D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MIN,
 };
@@ -49,6 +67,32 @@ const _: () = {
     assert!(VIEWPORT_BOUNDS_MAX as u32 == D3D12_VIEWPORT_BOUNDS_MAX);
     assert!(IndexFormat::R16_VALUE == DXGI_FORMAT_R16_UINT.0 as u32);
     assert!(IndexFormat::R32_VALUE == DXGI_FORMAT_R32_UINT.0 as u32);
+    // List slot 146's group and texture barrier record, in the PC layout.
+    assert!(size_of::<D3D12_BARRIER_GROUP>() == GROUP_BYTES);
+    assert!(offset_of!(D3D12_BARRIER_GROUP, Type) == barrier::GROUP_KIND_AT);
+    assert!(offset_of!(D3D12_BARRIER_GROUP, NumBarriers) == GROUP_COUNT_AT);
+    assert!(offset_of!(D3D12_BARRIER_GROUP, Anonymous) == GROUP_RECORDS_AT);
+    assert!(D3D12_BARRIER_TYPE_TEXTURE.0 as u32 == TEXTURE_GROUP);
+    assert!(size_of::<D3D12_TEXTURE_BARRIER>() == TEXTURE_BARRIER_BYTES);
+    assert!(offset_of!(D3D12_TEXTURE_BARRIER, SyncBefore) == SYNC_AT);
+    assert!(offset_of!(D3D12_TEXTURE_BARRIER, AccessBefore) == ACCESS_AT);
+    assert!(offset_of!(D3D12_TEXTURE_BARRIER, LayoutBefore) == LAYOUT_AT);
+    assert!(offset_of!(D3D12_TEXTURE_BARRIER, pResource) == RESOURCE_AT);
+    assert!(offset_of!(D3D12_TEXTURE_BARRIER, Subresources) == SUBRESOURCES_AT);
+    assert!(offset_of!(D3D12_TEXTURE_BARRIER, Flags) == FLAGS_AT);
+    // The layouts the decode maps, and the legacy states it maps them to.
+    assert!(barrier::LAYOUT_RENDER_TARGET == D3D12_BARRIER_LAYOUT_RENDER_TARGET.0 as u32);
+    assert!(barrier::LAYOUT_UNORDERED_ACCESS == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32);
+    assert!(
+        barrier::LAYOUT_DEPTH_STENCIL_WRITE == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE.0 as u32
+    );
+    assert!(barrier::LAYOUT_SHADER_RESOURCE == D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32);
+    assert!(barrier::STATE_RENDER_TARGET == D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32);
+    assert!(barrier::STATE_UNORDERED_ACCESS == D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32);
+    assert!(barrier::STATE_DEPTH_WRITE == D3D12_RESOURCE_STATE_DEPTH_WRITE.0 as u32);
+    assert!(
+        barrier::STATE_ALL_SHADER_RESOURCE == D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE.0 as u32
+    );
 };
 
 /// The host lists a replayer keeps.
@@ -68,18 +112,22 @@ const REPLAY_SLOTS: usize = 1;
 ///   replayer binds by [`MEMORY_ROOT`] to [`GEOMETRY_STOPS_ROOT`], and each
 ///   of [`Arguments`]' addresses is a buffer of the kind that parameter
 ///   takes;
-/// - each view's resource is in the render target (or depth write) state
-///   when the list runs, and each index buffer's in a state the input
-///   assembler reads;
-/// - the views, their resources and the buffers behind the addresses stay
-///   (index buffers included) alive until `execute` returns, and after an execute that failed on
+/// - each resource [`Resolve::resource`] names is, when the list reaches
+///   each recorded barrier on it, in the state that barrier's before-layout
+///   maps to; each view's resource is, at each draw and clear, in the state
+///   the title's barriers before it left it (the render target or depth
+///   write state), and each index buffer's in a state the input assembler
+///   reads;
+/// - the views, their resources, the resources barriers name and the
+///   buffers behind the addresses stay (index buffers included) alive until
+///   `execute` returns, and after an execute that failed on
 ///   the host (the GPU may still run its list) until the heaps that own
 ///   the replayer drop.
 ///
 /// A list call that was not recorded marks the recording, and the decode
 /// refuses every draw, clear and dispatch after the mark
 /// ([`Unresolved::Marked`], §9.9 step 11): the stencil reference, the root
-/// arguments and the barriers are not served, and a served call whose
+/// arguments are not served, and a served call whose
 /// check fails leaves the state before it bound, so a made draw would use
 /// stale state and a made clear would hit a target in an unknown state.
 /// That gate is built; an implementor other than [`Unproven`] still waits
@@ -118,6 +166,13 @@ pub trait Resolve: Send + Sync {
     /// The shader inputs of `draw`.
     fn arguments(&self, draw: &Draw) -> Option<Arguments> {
         let _ = draw;
+        None
+    }
+
+    /// The host resource behind the title's resource object `id`, which a
+    /// recorded barrier names.
+    fn resource(&self, id: u64) -> Option<ID3D12Resource> {
+        let _ = id;
         None
     }
 }
@@ -189,9 +244,10 @@ impl Replayer {
     }
 
     /// Replays `lists` in order into one host list and returns once the
-    /// GPU has run it. Nothing is submitted when nothing was made. After a
-    /// host failure, logged once, every draw and clear that reaches the
-    /// host is refused for [`Unresolved::Host`].
+    /// GPU has run it. Nothing is submitted when nothing was made: no draw,
+    /// clear or barrier. After a host failure, logged once, every draw,
+    /// clear and barrier that reaches the host is refused for
+    /// [`Unresolved::Host`].
     pub fn execute(&mut self, lists: &[&Recording]) -> Executed {
         if self.failed.is_some() {
             return refuse_all(lists);
@@ -293,6 +349,26 @@ impl Recorder<'_> {
             }
         }
         self.list.clone().ok_or(Unresolved::Host)
+    }
+}
+
+/// The legacy state numbered `state`.
+fn state(state: u32) -> D3D12_RESOURCE_STATES {
+    D3D12_RESOURCE_STATES(state as i32)
+}
+
+/// An unordered access barrier on all of `resource`.
+fn unordered(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer, as `transition` takes it: not
+                // released when the barrier drops.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
     }
 }
 
@@ -418,6 +494,25 @@ impl Host for Recorder<'_> {
         // SAFETY: the list is open; the view is the resolver's, live and in
         // the render target state (see `Resolve`).
         unsafe { list.ClearRenderTargetView(view, &clear.color, None) };
+        Ok(())
+    }
+
+    fn barrier(&mut self, barrier: &Barrier) -> Result<(), Unresolved> {
+        let resource = self
+            .resolve
+            .resource(barrier.resource)
+            .ok_or(Unresolved::Resource)?;
+        let host = match barrier.kind {
+            HostBarrier::Transition { before, after } => {
+                transition(&resource, state(before), state(after))
+            }
+            HostBarrier::Unordered => unordered(&resource),
+        };
+        let list = self.list()?;
+        // SAFETY: the list is open; the resource is the resolver's, live
+        // until `execute` returns and in the before state (see `Resolve`).
+        // The barrier borrows it, and `resource` outlives the call.
+        unsafe { list.ResourceBarrier(&[host]) };
         Ok(())
     }
 }

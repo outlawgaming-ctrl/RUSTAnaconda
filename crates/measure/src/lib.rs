@@ -192,6 +192,12 @@ pub enum Hatch {
     /// could not write; and one no execute took.
     /// Removed in step 3, when the translator serves the device.
     GraphicsNotServed,
+    /// A list barrier record (list slot 146) the host did not apply: its
+    /// layouts have no host state, the host names no resource for it, the
+    /// host failed, or its list was reset before any execute took it.
+    /// Counted once per record. Removed in step 3, when the resolver names
+    /// every title resource and every logged layout maps.
+    BarrierNotApplied,
     /// The title asked for a signed-in user and got the host's one local
     /// user, who has no account, profile or saves online. Counted once per
     /// user added. Stays while the host serves no account.
@@ -212,7 +218,7 @@ impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 30] = [
+    pub const ALL: [Hatch; 31] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -240,6 +246,7 @@ impl Hatch {
         Hatch::GameRuntimeNotServed,
         Hatch::NetworkNotServed,
         Hatch::GraphicsNotServed,
+        Hatch::BarrierNotApplied,
         Hatch::UserStandIn,
         Hatch::SaveNotKept,
         Hatch::VideoNotDecoded,

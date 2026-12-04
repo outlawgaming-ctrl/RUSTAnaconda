@@ -1,0 +1,295 @@
+//! List slot 146's barriers, as pure logic (docs/shader-draw-form.md §9.2,
+//! §9.9 step 11, first-draw PR F).
+//!
+//! The slot reads as the enhanced `Barrier(u32 group count, *const
+//! D3D12_BARRIER_GROUP)`. The shape of a group and of a texture barrier
+//! record is named here, once: the api side checks a call with
+//! [`BarrierGroup::of`] and [`TextureBarrier::of_record`], and replay
+//! decodes the copied records with the same function, so the check is not
+//! written twice. `anaconda-d3d12` asserts every offset and value below
+//! against the Windows SDK's at build time.
+//!
+//! The record shape at the call site is pending run 88's read; the logged
+//! records (run 86) match it.
+
+use super::{u32_at, u64_at};
+
+/// The bytes of one `D3D12_BARRIER_GROUP`: a u32 type, a u32 barrier count,
+/// then the pointer to its records.
+pub const GROUP_BYTES: usize = 16;
+
+/// Where a group holds its type.
+pub const GROUP_KIND_AT: usize = 0;
+
+/// Where a group holds its barrier count.
+pub const GROUP_COUNT_AT: usize = 4;
+
+/// Where a group holds the pointer to its records.
+pub const GROUP_RECORDS_AT: usize = 8;
+
+/// The bytes of one `D3D12_TEXTURE_BARRIER`: 0x3c of fields, padded to the
+/// pointer's alignment. Run 86's records lie 64 bytes apart.
+pub const TEXTURE_BARRIER_BYTES: usize = 64;
+
+/// `D3D12_BARRIER_TYPE_TEXTURE`, the only group type served. Type 0
+/// (global) and type 2 (buffer) are refused until a run shows them served:
+/// run 86 logged no global group and one buffer group.
+pub const TEXTURE_GROUP: u32 = 1;
+
+/// The group count served: every call run 86 logged passes exactly one.
+pub const GROUPS_SERVED: u32 = 1;
+
+/// The most texture barriers one served group holds. It bounds the copy;
+/// each record is checked on its own, so the cap adds no new form. Run 86
+/// logged one or two.
+pub const TEXTURE_BARRIERS_MAX: u32 = 16;
+
+/// Where a record holds its sync before and after, one u32 each.
+pub const SYNC_AT: usize = 0;
+
+/// Where a record holds its access before and after, one u32 each.
+pub const ACCESS_AT: usize = 8;
+
+/// Where a record holds its layout before and after, one u32 each.
+pub const LAYOUT_AT: usize = 0x10;
+
+/// Where a record holds its resource pointer.
+pub const RESOURCE_AT: usize = 0x18;
+
+/// Where a record holds its subresource range: six u32.
+pub const SUBRESOURCES_AT: usize = 0x20;
+
+/// Where a record holds its flags.
+pub const FLAGS_AT: usize = 0x38;
+
+/// The bytes of one u32 field.
+const FIELD_BYTES: usize = 4;
+
+/// The subresource range that names every subresource: index
+/// `0xffffffff`, then zeros. Every logged record passes it.
+pub const ALL_SUBRESOURCES: [u32; 6] = [u32::MAX, 0, 0, 0, 0, 0];
+
+/// `D3D12_BARRIER_LAYOUT_RENDER_TARGET`.
+pub const LAYOUT_RENDER_TARGET: u32 = 2;
+/// `D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS`.
+pub const LAYOUT_UNORDERED_ACCESS: u32 = 3;
+/// `D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE`.
+pub const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
+/// `D3D12_BARRIER_LAYOUT_SHADER_RESOURCE`.
+pub const LAYOUT_SHADER_RESOURCE: u32 = 6;
+
+/// `D3D12_RESOURCE_STATE_RENDER_TARGET`.
+pub const STATE_RENDER_TARGET: u32 = 0x4;
+/// `D3D12_RESOURCE_STATE_UNORDERED_ACCESS`.
+pub const STATE_UNORDERED_ACCESS: u32 = 0x8;
+/// `D3D12_RESOURCE_STATE_DEPTH_WRITE`.
+pub const STATE_DEPTH_WRITE: u32 = 0x10;
+/// `D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE`.
+pub const STATE_ALL_SHADER_RESOURCE: u32 = 0xc0;
+
+/// One barrier group as the title passes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BarrierGroup {
+    /// The group's type (`D3D12_BARRIER_TYPE`).
+    pub kind: u32,
+    /// How many records it holds.
+    pub count: u32,
+    /// The title's pointer to its records.
+    pub records: u64,
+}
+
+impl BarrierGroup {
+    /// The group the [`GROUP_BYTES`] of `bytes` hold.
+    pub fn of(bytes: &[u8]) -> Option<BarrierGroup> {
+        (bytes.len() == GROUP_BYTES).then(|| BarrierGroup {
+            kind: u32_at(bytes, GROUP_KIND_AT),
+            count: u32_at(bytes, GROUP_COUNT_AT),
+            records: u64_at(bytes, GROUP_RECORDS_AT),
+        })
+    }
+}
+
+/// One texture barrier record, with the fields replay uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextureBarrier {
+    /// The title's `pResource`: a host resource object's address.
+    pub resource: u64,
+    /// The sync before and after.
+    pub sync: [u32; 2],
+    /// The access before and after.
+    pub access: [u32; 2],
+    /// The layout before and after.
+    pub layout: [u32; 2],
+}
+
+impl TextureBarrier {
+    /// The record the [`TEXTURE_BARRIER_BYTES`] of `bytes` hold, when its
+    /// flags are 0, its range is [`ALL_SUBRESOURCES`] and its resource is
+    /// not null: the one form run 86 logged.
+    pub fn of_record(bytes: &[u8]) -> Option<TextureBarrier> {
+        if bytes.len() != TEXTURE_BARRIER_BYTES || u32_at(bytes, FLAGS_AT) != 0 {
+            return None;
+        }
+        let range: [u32; 6] =
+            std::array::from_fn(|i| u32_at(bytes, SUBRESOURCES_AT + i * FIELD_BYTES));
+        let resource = u64_at(bytes, RESOURCE_AT);
+        if range != ALL_SUBRESOURCES || resource == 0 {
+            return None;
+        }
+        let pair = |at: usize| [u32_at(bytes, at), u32_at(bytes, at + FIELD_BYTES)];
+        Some(TextureBarrier {
+            resource,
+            sync: pair(SYNC_AT),
+            access: pair(ACCESS_AT),
+            layout: pair(LAYOUT_AT),
+        })
+    }
+}
+
+/// What a texture barrier becomes on the host, which uses legacy barriers.
+/// Its sync and access are not translated: a legacy barrier waits for all
+/// prior work on the resource, more than any sync the title asks for, so
+/// nothing is approximated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostBarrier {
+    /// A transition from one `D3D12_RESOURCE_STATES` value to another.
+    Transition { before: u32, after: u32 },
+    /// An unordered access barrier: unordered access before and after.
+    Unordered,
+}
+
+/// The legacy state a named layout maps to.
+fn state(layout: u32) -> Option<u32> {
+    match layout {
+        LAYOUT_RENDER_TARGET => Some(STATE_RENDER_TARGET),
+        LAYOUT_UNORDERED_ACCESS => Some(STATE_UNORDERED_ACCESS),
+        LAYOUT_DEPTH_STENCIL_WRITE => Some(STATE_DEPTH_WRITE),
+        LAYOUT_SHADER_RESOURCE => Some(STATE_ALL_SHADER_RESOURCE),
+        _ => None,
+    }
+}
+
+/// The host barrier for `barrier`, or `None` when its layouts have no host
+/// state: common, undefined, a layout the PC does not number (run 86 logs
+/// 0x1f) and any other not named above. An unchanged layout is a barrier
+/// only for unordered access.
+pub fn host_barrier(barrier: &TextureBarrier) -> Option<HostBarrier> {
+    match barrier.layout {
+        [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS] => Some(HostBarrier::Unordered),
+        [before, after] if before == after => None,
+        [before, after] => Some(HostBarrier::Transition {
+            before: state(before)?,
+            after: state(after)?,
+        }),
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    /// A record's bytes in the PC layout, flags 0, every subresource.
+    pub fn record(resource: u64, layout: [u32; 2]) -> Vec<u8> {
+        let mut r = vec![0; TEXTURE_BARRIER_BYTES];
+        let mut put = |at: usize, value: u32| {
+            r[at..at + FIELD_BYTES].copy_from_slice(&value.to_le_bytes());
+        };
+        put(SYNC_AT, 0x1000);
+        put(SYNC_AT + FIELD_BYTES, 0x40);
+        put(ACCESS_AT, 0x80);
+        put(ACCESS_AT + FIELD_BYTES, 0x8);
+        put(LAYOUT_AT, layout[0]);
+        put(LAYOUT_AT + FIELD_BYTES, layout[1]);
+        for (i, word) in ALL_SUBRESOURCES.into_iter().enumerate() {
+            put(SUBRESOURCES_AT + i * FIELD_BYTES, word);
+        }
+        r[RESOURCE_AT..RESOURCE_AT + 8].copy_from_slice(&resource.to_le_bytes());
+        r
+    }
+
+    #[test]
+    fn a_record_round_trips() {
+        let bytes = record(0x5000, [6, 2]);
+        assert_eq!(
+            TextureBarrier::of_record(&bytes),
+            Some(TextureBarrier {
+                resource: 0x5000,
+                sync: [0x1000, 0x40],
+                access: [0x80, 0x8],
+                layout: [6, 2],
+            })
+        );
+    }
+
+    #[test]
+    fn a_record_outside_the_logged_form_is_refused() {
+        let good = record(0x5000, [6, 2]);
+        let with = |at: usize, value: u32| {
+            let mut r = good.clone();
+            r[at..at + FIELD_BYTES].copy_from_slice(&value.to_le_bytes());
+            r
+        };
+        assert_eq!(TextureBarrier::of_record(&with(FLAGS_AT, 1)), None, "flags");
+        assert_eq!(
+            TextureBarrier::of_record(&with(SUBRESOURCES_AT, 0)),
+            None,
+            "range index"
+        );
+        for i in 1..ALL_SUBRESOURCES.len() {
+            let at = SUBRESOURCES_AT + i * FIELD_BYTES;
+            assert_eq!(TextureBarrier::of_record(&with(at, 1)), None, "range {i}");
+        }
+        assert_eq!(TextureBarrier::of_record(&record(0, [6, 2])), None, "null");
+        assert_eq!(TextureBarrier::of_record(&good[..63]), None, "short");
+        let long = [good.clone(), vec![0]].concat();
+        assert_eq!(TextureBarrier::of_record(&long), None, "long");
+        // The padding after the flags is not checked.
+        let mut padded = good.clone();
+        padded[TEXTURE_BARRIER_BYTES - 1] = 0xff;
+        assert!(TextureBarrier::of_record(&padded).is_some());
+    }
+
+    #[test]
+    fn a_group_round_trips() {
+        let mut bytes = 1u32.to_le_bytes().to_vec();
+        bytes.extend(2u32.to_le_bytes());
+        bytes.extend(0x6000u64.to_le_bytes());
+        assert_eq!(
+            BarrierGroup::of(&bytes),
+            Some(BarrierGroup {
+                kind: 1,
+                count: 2,
+                records: 0x6000,
+            })
+        );
+        assert_eq!(BarrierGroup::of(&bytes[..15]), None);
+    }
+
+    fn mapped(layout: [u32; 2]) -> Option<HostBarrier> {
+        host_barrier(&TextureBarrier::of_record(&record(0x5000, layout)).unwrap())
+    }
+
+    #[test]
+    fn each_named_layout_maps_to_its_state_and_the_rest_are_refused() {
+        let transition = |before, after| Some(HostBarrier::Transition { before, after });
+        assert_eq!(mapped([3, 2]), transition(0x8, 0x4));
+        assert_eq!(mapped([6, 2]), transition(0xc0, 0x4));
+        assert_eq!(mapped([6, 4]), transition(0xc0, 0x10));
+        assert_eq!(mapped([2, 6]), transition(0x4, 0xc0));
+        assert_eq!(mapped([4, 3]), transition(0x10, 0x8));
+        assert_eq!(mapped([3, 3]), Some(HostBarrier::Unordered));
+        for layout in [
+            [2, 2],
+            [6, 6],
+            [0, 2],
+            [2, 0],
+            [u32::MAX, 2],
+            [2, 0x1f],
+            [0x1f, 2],
+            [7, 2],
+            [2, 7],
+        ] {
+            assert_eq!(mapped(layout), None, "{layout:?}");
+        }
+    }
+}
