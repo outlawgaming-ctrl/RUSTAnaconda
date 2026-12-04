@@ -38,6 +38,7 @@ use anaconda_memory::list::target::Target;
 use anaconda_memory::list::{
     IndexBuffer, IndexFormat, Recording, Topology, RENDER_TARGETS_MAX, VIEWPORTS_MAX,
 };
+use std::collections::HashSet;
 use std::mem::{offset_of, size_of, ManuallyDrop};
 use std::sync::Arc;
 use windows::core::Interface;
@@ -304,6 +305,8 @@ pub struct Replayer {
     /// drop, which waits for the queue to go idle first.
     failed: Option<(String, Vec<Pipeline>)>,
     gpu: Arc<GpuContext>,
+    /// The lines [`Replayer::log_new`] printed, each printed once.
+    logged: HashSet<String>,
 }
 
 impl Replayer {
@@ -317,6 +320,7 @@ impl Replayer {
             stale: Stale::default(),
             failed: None,
             gpu,
+            logged: HashSet::new(),
         })
     }
 
@@ -343,6 +347,7 @@ impl Replayer {
         let Recorder {
             list, kept, failed, ..
         } = recorder;
+        self.log_new(&executed);
         let result = match (failed, list) {
             // The begin failed, so no list is open and nothing was made.
             (Some(e), _) => Err(e),
@@ -364,6 +369,30 @@ impl Replayer {
                 eprintln!("[graphics] replay: {e}; nothing more is replayed in this run");
                 self.failed = Some((e, kept));
                 executed.host_failed()
+            }
+        }
+    }
+
+    /// Logs, once each in the run, every reason `executed` refused a draw,
+    /// clear or barrier record for, and every resource a refused barrier
+    /// left out of step, with the layout its host texture was left in.
+    fn log_new(&mut self, executed: &Executed) {
+        let refused = [
+            ("draw", &executed.draws_refused),
+            ("clear", &executed.clears_refused),
+            ("barrier record", &executed.barriers_refused),
+        ];
+        let reasons = refused.into_iter().flat_map(|(what, tally)| {
+            tally
+                .reasons()
+                .map(move |(why, _)| format!("a {what} refused: {why:?}"))
+        });
+        let left = self.stale.left().map(|(r, layout)| {
+            format!("resource {r:#x} out of step, its host texture left in layout {layout:#x}")
+        });
+        for line in reasons.chain(left).collect::<Vec<_>>() {
+            if self.logged.insert(line.clone()) {
+                eprintln!("[graphics] replay: {line}");
             }
         }
     }

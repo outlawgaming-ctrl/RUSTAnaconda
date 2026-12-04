@@ -47,10 +47,12 @@
 //! refused record leaves its resource out of step, which [`Stale`] keeps
 //! across lists and executes: every later record on that resource is
 //! refused ([`Unresolved::Barrier`]) until one moves the title's resource
-//! back to the layout the host's was left in, and while any resource is
-//! out of step every draw and clear that decodes whole is refused
-//! ([`Unresolved::Barrier`]). A barrier call that was not recorded
-//! ([`Command::LostBarrier`]) puts every resource out of step for good.
+//! back to the layout the host's was left in, and every draw and clear
+//! that decodes whole with a target on an out-of-step resource is refused
+//! ([`Unresolved::Barrier`]). A draw reads its other resources from title
+//! memory, not from host textures, so their state does not reach it. A
+//! barrier call that was not recorded ([`Command::LostBarrier`]) puts
+//! every resource out of step for good.
 //!
 //! Vertex buffer views are not decoded: no host consumer exists until the
 //! shader's memory and launch inputs are built (§9.9 steps 7 and 8).
@@ -174,6 +176,37 @@ pub enum Unresolved {
 impl Unresolved {
     /// How many reasons there are: [`Unresolved::Host`] is the last.
     pub const COUNT: usize = Unresolved::Host as usize + 1;
+
+    /// Every reason, in order.
+    pub const ALL: [Unresolved; Unresolved::COUNT] = [
+        Unresolved::Marked,
+        Unresolved::State,
+        Unresolved::Unset,
+        Unresolved::Payload,
+        Unresolved::Rectangles,
+        Unresolved::Topology,
+        Unresolved::RectangleTopologyType,
+        Unresolved::RectangleVertices,
+        Unresolved::TrianglesUnderRectangles,
+        Unresolved::TopologyType,
+        Unresolved::Pipeline,
+        Unresolved::PipelineNotMade,
+        Unresolved::Targets,
+        Unresolved::Arguments,
+        Unresolved::RootView,
+        Unresolved::TargetView,
+        Unresolved::RootConstants,
+        Unresolved::IndexBuffer,
+        Unresolved::IndexRange,
+        Unresolved::Compute,
+        Unresolved::Layout,
+        Unresolved::Resource,
+        Unresolved::Barrier,
+        Unresolved::TargetFormat,
+        Unresolved::LaunchSgprs,
+        Unresolved::Memory,
+        Unresolved::Host,
+    ];
 }
 
 /// How many draws or clears were refused, by reason.
@@ -199,6 +232,14 @@ impl Tally {
     /// How many were refused in all.
     pub fn total(&self) -> u64 {
         self.0.iter().sum()
+    }
+
+    /// Each reason with a count, and its count.
+    pub fn reasons(&self) -> impl Iterator<Item = (Unresolved, u64)> + '_ {
+        Unresolved::ALL
+            .into_iter()
+            .map(|why| (why, self.of(why)))
+            .filter(|&(_, n)| n != 0)
     }
 }
 
@@ -348,6 +389,17 @@ impl Stale {
     pub fn in_step(&self) -> bool {
         !self.lost && self.left.is_empty()
     }
+
+    /// Whether the title's `resource` is out of step.
+    fn holds(&self, resource: u64) -> bool {
+        self.lost || self.left.contains_key(&resource)
+    }
+
+    /// Each out-of-step resource, by the title's object, with the layout
+    /// its host resource was left in.
+    pub fn left(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
+        self.left.iter().map(|(&r, &l)| (r, l))
+    }
 }
 
 /// A recorded barrier record, decoded for a [`Host`] to apply.
@@ -468,7 +520,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                 } => {
                     let numbers = [vertices, instances, start_vertex, start_instance];
                     let made = decode_draw(recording, &bound, numbers)
-                        .and_then(|d| in_step(stale, d))
+                        .and_then(|d| draw_in_step(stale, d))
                         .and_then(|d| host.draw(&d));
                     executed.count_draw(made);
                 }
@@ -481,7 +533,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                 } => {
                     let numbers = [indices, instances, start_index, start_instance];
                     let made = decode_indexed(recording, &bound, numbers, base_vertex)
-                        .and_then(|d| in_step(stale, d))
+                        .and_then(|d| draw_in_step(stale, d))
                         .and_then(|d| host.draw(&d));
                     executed.count_draw(made);
                 }
@@ -491,7 +543,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                     rects,
                     view,
                 } => match decode_clear(recording, handle, [color, rects, view])
-                    .and_then(|c| in_step(stale, c))
+                    .and_then(|c| in_step(stale, [c.target.view.resource], c))
                     .and_then(|c| host.clear(&c))
                 {
                     Ok(()) => executed.clears_made += 1,
@@ -510,16 +562,27 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
     executed
 }
 
-/// `decoded`, unless a resource is out of step.
-// shortcut: refuses every draw and clear while any resource is out of
-// step, as replay cannot tell which resource a target view lies on; narrow
-// it to the draws whose views lie on a stale resource once the resolver
-// maps a view to its resource.
-fn in_step<T>(stale: &Stale, decoded: T) -> Result<T, Unresolved> {
-    if !stale.in_step() {
+/// `decoded`, unless one of its `targets` resources is out of step.
+fn in_step<T>(
+    stale: &Stale,
+    targets: impl IntoIterator<Item = u64>,
+    decoded: T,
+) -> Result<T, Unresolved> {
+    if targets.into_iter().any(|r| stale.holds(r)) {
         return Err(Unresolved::Barrier);
     }
     Ok(decoded)
+}
+
+/// `draw`, unless a render or depth target of it is out of step.
+fn draw_in_step(stale: &Stale, draw: Draw) -> Result<Draw, Unresolved> {
+    let targets: Vec<u64> = draw
+        .targets
+        .iter()
+        .chain(&draw.depth)
+        .map(|t| t.view.resource)
+        .collect();
+    in_step(stale, targets, draw)
 }
 
 /// Hands each barrier record in `span` to `host`, in order, counts what
@@ -1000,37 +1063,8 @@ mod tests {
         assert!(host.draws.is_empty(), "a refused draw reached the host");
         assert_eq!(executed.draws_made, 0);
         assert_eq!(executed.draws_refused.total(), 1, "{executed:?}");
-        let all = [
-            Unresolved::Marked,
-            Unresolved::State,
-            Unresolved::Unset,
-            Unresolved::Payload,
-            Unresolved::Rectangles,
-            Unresolved::Topology,
-            Unresolved::RectangleTopologyType,
-            Unresolved::RectangleVertices,
-            Unresolved::TrianglesUnderRectangles,
-            Unresolved::TopologyType,
-            Unresolved::Pipeline,
-            Unresolved::PipelineNotMade,
-            Unresolved::Targets,
-            Unresolved::Arguments,
-            Unresolved::RootView,
-            Unresolved::TargetView,
-            Unresolved::RootConstants,
-            Unresolved::IndexBuffer,
-            Unresolved::IndexRange,
-            Unresolved::Compute,
-            Unresolved::Layout,
-            Unresolved::Resource,
-            Unresolved::Barrier,
-            Unresolved::TargetFormat,
-            Unresolved::LaunchSgprs,
-            Unresolved::Memory,
-            Unresolved::Host,
-        ];
-        assert_eq!(all.len(), Unresolved::COUNT);
-        *all.iter()
+        *Unresolved::ALL
+            .iter()
             .find(|&&why| executed.draws_refused.of(why) == 1)
             .unwrap()
     }
@@ -1038,8 +1072,9 @@ mod tests {
     /// A list slot no handler serves.
     const UNSERVED: usize = 36;
 
-    /// A resource the barrier tests name.
-    const RESOURCE: u64 = 0x5000;
+    /// The resource the barrier tests name: the render target's, so a
+    /// refused record holds back the draws and clears on it.
+    const RESOURCE: u64 = COLOR_RESOURCE;
 
     /// A barrier command of one record per layout pair, on [`RESOURCE`].
     fn barrier(r: &mut Recording, layouts: &[[u32; 2]]) -> Command {
@@ -1164,6 +1199,41 @@ mod tests {
         assert_eq!(executed.barriers_refused.of(Unresolved::Resource), 1);
         assert_eq!(executed.draws_refused.of(Unresolved::Barrier), 1);
         assert!(host.draws.is_empty());
+    }
+
+    #[test]
+    fn every_reason_is_listed_once_in_order() {
+        for (i, why) in Unresolved::ALL.into_iter().enumerate() {
+            assert_eq!(why as usize, i, "{why:?}");
+        }
+        let mut tally = Tally::default();
+        tally.add(Unresolved::Barrier);
+        tally.add(Unresolved::Barrier);
+        tally.add(Unresolved::Marked);
+        let reasons: Vec<_> = tally.reasons().collect();
+        assert_eq!(reasons, [(Unresolved::Marked, 1), (Unresolved::Barrier, 2)]);
+    }
+
+    #[test]
+    fn a_resource_out_of_step_holds_back_only_the_work_that_targets_it() {
+        // An unmapped layout on a resource no target lies on: the draw and
+        // clear on the render target are made; one with that resource as
+        // its depth target is refused.
+        let mut r = bound();
+        let other = r.copy(&record(DEPTH_RESOURCE, [6, 0x1f])).unwrap();
+        r.push(Command::Barrier(other));
+        r.push(DRAW);
+        let whole = clear(&mut r, &[]);
+        r.push(whole);
+        let depth = depth_only(&mut r);
+        r.push(Command::RenderTargets(depth));
+        r.push(DRAW);
+        let mut stale = Stale::default();
+        let executed = super::replay(&[&r], &mut Fake::default(), &mut stale);
+        assert_eq!(executed.barriers_refused.of(Unresolved::Layout), 1);
+        assert_eq!((executed.draws_made, executed.clears_made), (1, 1));
+        assert_eq!(executed.draws_refused.of(Unresolved::Barrier), 1);
+        assert_eq!(stale.left().collect::<Vec<_>>(), [(DEPTH_RESOURCE, 6)]);
     }
 
     #[test]
