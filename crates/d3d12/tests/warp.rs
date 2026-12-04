@@ -946,8 +946,11 @@ fn recorded_barriers_are_applied_in_order_around_a_clear() {
     drop(heaps);
 }
 
-/// What this proves: a run's resolver names no resource, so each barrier
-/// is refused for it, the clear after them for the barrier, and nothing is
+/// What this proves: a run's resolver names no resource, so the first
+/// barrier is refused for it and leaves the resource out of step; the
+/// second, which brings the title's layout back to where the host's was
+/// left, is refused for that and puts it back in step; the clear after
+/// them then reaches the resolver, which names no target; and nothing is
 /// submitted.
 #[test]
 fn a_run_resolver_applies_no_barrier() {
@@ -960,7 +963,10 @@ fn a_run_resolver_applies_no_barrier() {
         .unwrap();
     let executed = heaps.execute(&[&list]);
     assert_eq!(executed.barriers_made, 0);
-    assert_eq!(executed.barriers_refused.of(Unresolved::Resource), 2);
-    assert_eq!(executed.clears_refused.of(Unresolved::Barrier), 1);
+    assert_eq!(executed.barriers_refused.of(Unresolved::Resource), 1);
+    assert_eq!(executed.barriers_refused.of(Unresolved::Barrier), 1);
+    assert_eq!(executed.barriers_refused.total(), 2, "{executed:?}");
+    assert_eq!(executed.clears_refused.of(Unresolved::Targets), 1);
+    assert_eq!(executed.clears_refused.total(), 1, "{executed:?}");
     assert_eq!(timeline.sent(), sent, "nothing made, nothing submitted");
 }
