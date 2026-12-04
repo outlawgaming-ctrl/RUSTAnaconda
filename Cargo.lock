@@ -67,6 +67,7 @@ dependencies = [
  "anaconda-harness",
  "anaconda-measure",
  "anaconda-memory",
+ "anaconda-pipeline",
  "anaconda-pm4",
  "anaconda-shader",
  "anaconda-switch",
@@ -118,6 +119,9 @@ dependencies = [
 [[package]]
 name = "anaconda-memory"
 version = "0.0.0"
+dependencies = [
+ "anaconda-pipeline",
+]
 
 [[package]]
 name = "anaconda-native"
@@ -187,6 +191,7 @@ dependencies = [
  "anaconda-harness",
  "anaconda-measure",
  "anaconda-memory",
+ "anaconda-pipeline",
  "anaconda-rdna",
  "anaconda-wave",
  "miniz_oxide 0.8.9",

@@ -298,8 +298,9 @@ one turn, so a vector instruction costs one lane's work. What remains:
    `Hatch::PipelineMissing` (so are entries not made, under that switch).
    The pixel entry takes in every parameter its vertex hands on
    (`Linkage::handed_on`), so its inputs match the vertex's outputs
-   register for register. The title's blend, rasteriser and
-   depth-stencil state are not carried over yet. The packet reader decodes
+   register for register. The title's blend, sample mask, rasteriser and
+   depth-stencil state are carried into the host pipeline, or the line
+   names why not (§9.9 step 9). The packet reader decodes
    draws and their index and instance state, but no run has found packets
    in the title's lists. Run 42 saw the title write list fields itself. Run
    59's report saw no field set in the first eight close or reset calls it
@@ -318,7 +319,8 @@ Status: design. The evidence step (§9.4) is built and was run in the game
 tested. The list handlers (§9.9 step 5) are built for slots 21, 22, 23,
 25, 32, 33, 34, 50 and 52, compiled and unit tested, behind
 `ANACONDA_DRAW_REPLAY`, and not run in the game. Pipeline identity (§9.9 step 3) is built, compiled and
-unit tested. The slot list is from run 59, and run 62 settled part of it
+unit tested. Pipeline state (§9.9 step 9) is built, compiled and unit
+tested. The slot list is from run 59, and run 62 settled part of it
 on the trace side (§9.3). §9.9 is the planned order of changes.
 
 ### 9.1 What is known
@@ -602,12 +604,14 @@ and no list field set, so no command copies fields.
 - Payloads the title passes by pointer (viewports, rectangles, constants)
   are copied at call time through `title_bytes`, with a named byte cap.
   Buffers named by address stay addresses; the GPU reads them at execute.
-- The pipeline object becomes typed too. It keeps one number: the index of
-  its description (entries, target formats, depth format, topology, samples)
-  in `anaconda-api`'s shader module. Descriptions are shared, and `DRAWS`
-  stays the only entry cache. Lowering stays at creation, because the title
-  may free its shader code later. `container::draw_entries` also hands back
-  each entry's stop table (built, §9.9 step 3).
+- The pipeline object becomes typed too. It keeps a description number and
+  whether its state is carried: the index of its description (entries,
+  target formats, depth format, topology, samples, and the state the host
+  carries or why it carries none) in `anaconda-api`'s shader module.
+  Descriptions are shared, and `DRAWS` stays the only entry cache.
+  Lowering stays at creation, because the title may free its shader code
+  later. `container::draw_entries` also hands back each entry's stop table
+  (built, §9.9 step 3).
 - Recording is on only when the run's GPU says it replays lists. Otherwise
   every handler falls to `unserved`: the old path, with the old counts.
 - While nothing replays, each recorded draw or dispatch counts
@@ -681,8 +685,9 @@ method is proven.
   in Rust code. When replay becomes the default, that change deletes it with
   the unserved path, or replaces it with a compare choice whose first word
   is the new path.
-- `ANACONDA_DRAW_PIPELINES`: kind unchanged. Its text is corrected when
-  draws use the pipelines.
+- `ANACONDA_DRAW_PIPELINES`: kind unchanged. Its text says the pipelines
+  carry the title's state and that nothing draws with them until replay
+  (step 9).
 - No new hatch. Existing ones count every skip: `GraphicsNotServed`,
   `DrawDropped`, `PipelineMissing`, `ShaderStopped`, `ShaderApproximate`,
   `PresentFallback`. Draws that waited for a compile are a plain number in
@@ -713,7 +718,7 @@ method is proven.
 
 ### 9.9 Order of changes
 
-This is a plan. Changes 1, 3, 4 and 6 are built, and change 5 for eleven
+This is a plan. Changes 1, 3, 4, 6 and 9 are built, and change 5 for eleven
 slots. Each later change may be altered by what the runs before it show.
 Runs happen on the owner's machine, and their logs stay out of git.
 
@@ -769,8 +774,9 @@ Runs happen on the owner's machine, and their logs stay out of git.
    dropped and counts `Hatch::DrawDropped`. Not served: slot 13, the
    indexed draw, which run 69 never saw called; slot 36, whose run 68
    call-site read did not prove it; slots 20, 24, 47 and 146, which run 68
-   also did not prove; and every slot §9.3 leaves open. The pipeline command carries no state yet
-   (step 9), so every draw would be refused. A pipeline with no description
+   also did not prove; and every slot §9.3 leaves open. The pipeline
+   command carries whether the host carries the pipeline's state (step 9).
+   A pipeline with no description
    number (a compute pipeline, or a graphics pipeline whose draw entries
    were not made) stays unserved, and the recording keeps the pipeline
    bound before it; an unbind must be recorded before a draw is replayed
@@ -809,7 +815,36 @@ Runs happen on the owner's machine, and their logs stay out of git.
    before any replayed draw. A draw whose state is not carried is refused
    and counted `Hatch::DrawDropped`. No new hatch. The
    `ANACONDA_DRAW_PIPELINES` text is corrected. Proof: unit tested, and a
-   WARP pipeline test.
+   WARP pipeline test. **Built.** `anaconda_pipeline::carried` gives a
+   graphics pipeline's blend, sample mask, rasteriser and depth-stencil
+   records as `Carried`, in D3D12's numbers. Fields with no effect (a
+   target that does not blend, depth or stencil off) take D3D12's
+   defaults, and without independent blending the other targets take
+   target 0's state, so pipelines that draw the same compare equal. Every
+   one of the 8 blend targets is checked, even past the render target
+   count. It refuses by name, never by default: a missing blend, sample
+   mask, rasteriser, depth-stencil or topology record; a value D3D12 has no
+   meaning for; a logic op, a dual-source factor or a colour factor for
+   alpha, forced sample count, conservative rasterisation or depth bounds
+   test; a depth format that is not one, or a depth or stencil test with no
+   depth format; hull, domain or geometry code, stream output, view
+   instancing, pipeline flags, a sample count of 0 or sample quality, a
+   topology type other than point, line or triangle, a strip cut value and
+   a console record. The input layout is not read, as before. The
+   description keeps the result, so pipelines that differ only in state
+   get different numbers, and the pipeline object keeps whether the state
+   is carried for the pipeline command. A description whose state is not
+   carried gets a draw line that says why, makes no host pipeline, and
+   under `ANACONDA_DRAW_PIPELINES` counts `Hatch::PipelineMissing` once
+   for the pipeline; each draw recorded with it still counts
+   `Hatch::DrawDropped`. `anaconda_d3d12::gpu::draw::pipeline` takes the
+   state; the presenter's blit and the WARP draw test use
+   `anaconda_pipeline::OPAQUE`. The WARP draw test also draws its
+   triangle with a write mask of none and with each cull mode, so a field
+   that does not reach the host pipeline fails it. That the console
+   numbers these enums as D3D12 does is assumed, as for the layouts.
+   Compiled and unit tested; the WARP test is compiled, and runs on
+   Windows CI. Not run in the game.
 10. **Replayer.** `GpuMemory::execute` and `frame` are added as plain data
     and refuse by default. `execute` returns the draws made, the draws
     refused and the draws that waited for a compile. The run summary prints

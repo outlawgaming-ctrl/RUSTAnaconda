@@ -6,12 +6,14 @@
 //! the run's GPU makes draw pipelines (`ANACONDA_DRAW_PIPELINES`), whether
 //! it made one from them. Each graphics pipeline whose draw entries are
 //! made is given the number of its description (docs/shader-draw-form.md
-//! §9.5), shared by every pipeline described the same.
+//! §9.5), shared by every pipeline described the same, and whether the host
+//! carries its blend, rasteriser and depth-stencil state (§9.9 step 9).
 
 use anaconda_measure::Hatch;
+use anaconda_memory::list as recorded;
 use anaconda_memory::DrawPipeline;
 use anaconda_native::with_run;
-use anaconda_pipeline::{parse, Blob, Stage, Subobject};
+use anaconda_pipeline::{carried, parse, Blob, Carried, Stage, Subobject};
 use anaconda_shader::container::{draw_entries, draw_line, report, DrawEntry};
 use anaconda_shader::ColourFormat;
 use std::collections::BTreeMap;
@@ -81,9 +83,10 @@ fn of_code(stage: Stage, address: u64, len: u64) -> String {
 }
 
 /// A line per shader of the pipeline stream of `size` bytes at `address`,
-/// or the one line that says why the stream gives no pipeline; and the
-/// number of its description, when its draw entries are made.
-pub(crate) fn of_stream(address: u64, size: u64) -> (Vec<String>, Option<usize>) {
+/// or the one line that says why the stream gives no pipeline; and, when
+/// its draw entries are made, the number of its description and whether
+/// the host carries its state.
+pub(crate) fn of_stream(address: u64, size: u64) -> (Vec<String>, Option<recorded::Pipeline>) {
     let Some(stream) = title_bytes(address, size) else {
         return (vec!["no readable pipeline stream".to_string()], None);
     };
@@ -98,6 +101,7 @@ pub(crate) fn of_stream(address: u64, size: u64) -> (Vec<String>, Option<usize>)
         depth: 0,
         topology: TRIANGLE,
         samples: 1,
+        carried: carried(&pipeline),
     };
     for subobject in &pipeline.subobjects {
         match subobject {
@@ -124,13 +128,16 @@ pub(crate) fn of_stream(address: u64, size: u64) -> (Vec<String>, Option<usize>)
             _ => {}
         }
     }
-    let mut number = None;
+    let mut bound = None;
     if let Some((vertex, pixel)) = vertex.zip(pixel) {
         let (line, described) = of_draw(vertex, pixel, &state);
         lines.push(line);
-        number = described;
+        bound = described.map(|description| recorded::Pipeline {
+            description,
+            state_carried: state.carried.is_ok(),
+        });
     }
-    (lines, number)
+    (lines, bound)
 }
 
 /// D3D12's triangle topology type, a graphics pipeline's when its stream
@@ -147,6 +154,9 @@ struct State {
     depth: u32,
     topology: u32,
     samples: u32,
+    /// The blend, rasteriser and depth-stencil state, or why the host
+    /// does not carry it.
+    carried: Result<Carried, String>,
 }
 
 /// A graphics pipeline's vertex and pixel entries.
@@ -207,6 +217,11 @@ fn of_draw(vertex: Blob, pixel: Blob, state: &State) -> (String, Option<usize>) 
     let mut number = None;
     let made = entries_of(vertex, pixel, state).and_then(|(entries, described)| {
         number = Some(described);
+        let line = draw_line::<()>(&Ok(()), &Ok(()));
+        let carried = state
+            .carried
+            .as_ref()
+            .map_err(|e| format!("{line}; state not carried: {e}"))?;
         let (vertex, pixel) = &*entries;
         let wanted = DrawPipeline {
             vertex: &vertex.hlsl,
@@ -215,8 +230,8 @@ fn of_draw(vertex: Blob, pixel: Blob, state: &State) -> (String, Option<usize>) 
             depth: state.depth,
             topology: state.topology,
             samples: state.samples,
+            state: carried,
         };
-        let line = draw_line::<()>(&Ok(()), &Ok(()));
         match with_run(|r| r.gpu()?.draw_pipeline(&wanted)).flatten() {
             Some(Ok(n)) => Ok(format!("{line}; host pipeline {n}")),
             Some(Err(e)) => Err(format!("{line}; host pipeline not made: {e}")),
@@ -303,18 +318,37 @@ pub(crate) mod tests {
     /// numbers it.
     const VERTEX_SHADER: u32 = 1;
 
+    /// A record of type `tag` holding `words`, padded to the record
+    /// alignment.
+    fn record(tag: u32, words: &[u32]) -> Vec<u8> {
+        let mut record: Vec<u8> = [tag]
+            .iter()
+            .chain(words)
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        record.resize(record.len().next_multiple_of(8), 0);
+        record
+    }
+
+    /// A shader record of type `tag` naming `code`: a pad word, so the
+    /// pointer is aligned, then the pointer and length as two words each.
+    fn shader_record(tag: u32, code: &[u8]) -> Vec<u8> {
+        let [at, len] = [code.as_ptr() as u64, code.len() as u64];
+        let halves = |v: u64| [v as u32, (v >> 32) as u32];
+        let [at_low, at_high] = halves(at);
+        let [len_low, len_high] = halves(len);
+        record(tag, &[0, at_low, at_high, len_low, len_high])
+    }
+
     #[test]
     fn each_shader_of_a_stream_gets_a_line_that_names_its_stage() {
         // Not a shader container: the line says why it is not read.
         let code = *b"not a container!";
         let at = code.as_ptr() as u64;
-        let mut stream = VERTEX_SHADER.to_le_bytes().to_vec();
-        stream.extend([0; 4]);
-        stream.extend(at.to_le_bytes());
-        stream.extend((code.len() as u64).to_le_bytes());
+        let stream = shader_record(VERTEX_SHADER, &code);
         let stream_at = stream.as_ptr() as u64;
-        let (lines, number) = of_stream(stream_at, stream.len() as u64);
-        assert_eq!(number, None);
+        let (lines, bound) = of_stream(stream_at, stream.len() as u64);
+        assert_eq!(bound, None);
         let [line] = lines.as_slice() else {
             panic!("{lines:?}");
         };
@@ -337,9 +371,8 @@ pub(crate) mod tests {
     const FLOAT4: u32 = 2;
     /// DXGI's R32G32B32A32_TYPELESS, which has no export format.
     const TYPELESS4: u32 = 1;
-    /// The stream holds 8 target format slots of 4 bytes; these are the 7
-    /// after the first.
-    const UNUSED_TARGET_BYTES: usize = 7 * 4;
+    /// The stream's target format slots.
+    const MAX_TARGETS: usize = 8;
 
     /// A graphics stream whose vertex and pixel code are both `code`,
     /// drawing to one target of DXGI format `target` with the depth format
@@ -348,19 +381,14 @@ pub(crate) mod tests {
         const PIXEL_SHADER: u32 = 2;
         const RENDER_TARGET_FORMATS: u32 = 15;
         const DEPTH_STENCIL_FORMAT: u32 = 16;
-        let mut stream = Vec::new();
-        for tag in [VERTEX_SHADER, PIXEL_SHADER] {
-            stream.extend(tag.to_le_bytes());
-            stream.extend([0; 4]);
-            stream.extend((code.as_ptr() as u64).to_le_bytes());
-            stream.extend((code.len() as u64).to_le_bytes());
-        }
-        stream.extend(RENDER_TARGET_FORMATS.to_le_bytes());
-        stream.extend(target.to_le_bytes());
-        stream.extend([0; UNUSED_TARGET_BYTES]);
-        stream.extend(1u32.to_le_bytes());
-        stream.extend(DEPTH_STENCIL_FORMAT.to_le_bytes());
-        stream.extend(depth.to_le_bytes());
+        let mut stream = shader_record(VERTEX_SHADER, code);
+        stream.extend(shader_record(PIXEL_SHADER, code));
+        let mut formats = [0; MAX_TARGETS + 1];
+        formats[0] = target;
+        // The count of targets in use follows the slots.
+        formats[MAX_TARGETS] = 1;
+        stream.extend(record(RENDER_TARGET_FORMATS, &formats));
+        stream.extend(record(DEPTH_STENCIL_FORMAT, &[depth]));
         stream
     }
 
@@ -388,7 +416,7 @@ pub(crate) mod tests {
     fn a_pipeline_with_vertex_and_pixel_code_gets_a_draw_line() {
         let code = *b"not a container!";
         let stream = graphics_stream(&code, FLOAT4, 0);
-        let (lines, number) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        let (lines, bound) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
         let [_, _, draw] = lines.as_slice() else {
             panic!("{lines:?}");
         };
@@ -398,7 +426,7 @@ pub(crate) mod tests {
         );
         assert!(draw.contains(", pixel not read: "), "{draw}");
         // Entries not made give no description.
-        assert_eq!(number, None);
+        assert_eq!(bound, None);
 
         // A target format with no export format makes no entry.
         let stream = graphics_stream(&code, TYPELESS4, 0);
@@ -410,11 +438,114 @@ pub(crate) mod tests {
         assert_eq!(export_format(87), Some(ColourFormat::Abgr16Float));
     }
 
+    /// The blend, sample mask, rasteriser, depth-stencil and topology
+    /// records of a pipeline that draws opaque triangles with no depth
+    /// test, culling by the D3D12 cull mode `cull`. The values are D3D12's.
+    fn state_records(cull: u32) -> Vec<u8> {
+        const BLEND: u32 = 8;
+        const SAMPLE_MASK: u32 = 9;
+        const RASTERIZER: u32 = 10;
+        const DEPTH_STENCIL: u32 = 11;
+        const PRIMITIVE_TOPOLOGY: u32 = 14;
+        const OFF: u32 = 0;
+        const ON: u32 = 1;
+        const BLEND_ZERO: u32 = 1;
+        const BLEND_ONE: u32 = 2;
+        const BLEND_OP_ADD: u32 = 1;
+        const LOGIC_OP_NOOP: u32 = 4;
+        const WRITE_ALL: u32 = 0xf;
+        const FILL_SOLID: u32 = 3;
+        const NO_BIAS: u32 = 0;
+        const DEPTH_WRITE_ZERO: u32 = 0;
+        const COMPARISON_LESS: u32 = 2;
+        const COMPARISON_ALWAYS: u32 = 8;
+        const STENCIL_KEEP: u32 = 1;
+        // The read and write masks, a byte each, all bits.
+        const STENCIL_MASKS: u32 = 0xffff;
+        const SAMPLE_MASK_ALL: u32 = u32::MAX;
+        // Blending, then the logic op, off.
+        let target = [
+            OFF,
+            OFF,
+            BLEND_ONE,
+            BLEND_ZERO,
+            BLEND_OP_ADD,
+            BLEND_ONE,
+            BLEND_ZERO,
+            BLEND_OP_ADD,
+            LOGIC_OP_NOOP,
+            WRITE_ALL,
+        ];
+        // Neither alpha to coverage nor independent blending.
+        let mut blend = vec![OFF, OFF];
+        blend.extend(target.iter().cycle().take(target.len() * MAX_TARGETS));
+        // Clockwise front faces, depth clip on; no multisampling, line
+        // antialiasing, forced samples or conservative rasterisation.
+        let rasterizer = [
+            FILL_SOLID, cull, OFF, NO_BIAS, NO_BIAS, NO_BIAS, ON, OFF, OFF, OFF, OFF,
+        ];
+        let face = [STENCIL_KEEP, STENCIL_KEEP, STENCIL_KEEP, COMPARISON_ALWAYS];
+        let mut depth_stencil = vec![OFF, DEPTH_WRITE_ZERO, COMPARISON_LESS, OFF, STENCIL_MASKS];
+        depth_stencil.extend(face.iter().chain(&face));
+        let mut records = record(BLEND, &blend);
+        records.extend(record(SAMPLE_MASK, &[SAMPLE_MASK_ALL]));
+        records.extend(record(RASTERIZER, &rasterizer));
+        records.extend(record(DEPTH_STENCIL, &depth_stencil));
+        records.extend(record(PRIMITIVE_TOPOLOGY, &[TRIANGLE]));
+        records
+    }
+
+    /// The description number and whether the state is carried, of the
+    /// stream `stream`.
+    fn bound(stream: Vec<u8>) -> Option<recorded::Pipeline> {
+        of_stream(stream.as_ptr() as u64, stream.len() as u64).1
+    }
+
+    #[test]
+    fn a_pipeline_whose_state_is_carried_is_told_apart_by_that_state() {
+        // D3D12's cull modes none and back.
+        const NONE: u32 = 1;
+        const BACK: u32 = 3;
+        let with_state = |cull| {
+            let mut stream = described_stream(0);
+            stream.extend(state_records(cull));
+            bound(stream).expect("entries made")
+        };
+        let flat = with_state(NONE);
+        assert!(flat.state_carried);
+        assert_eq!(with_state(NONE), flat);
+        let culled = with_state(BACK);
+        assert!(culled.state_carried);
+        assert_ne!(culled.description, flat.description);
+        // The same entries without state records: described, not carried,
+        // and the line says why.
+        let stream = described_stream(0);
+        let (lines, bare) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        let line = lines.last().unwrap();
+        assert!(
+            line.ends_with("; state not carried: no blend record"),
+            "{line}"
+        );
+        let bare = bare.expect("entries made");
+        assert!(!bare.state_carried);
+        assert_ne!(bare.description, flat.description);
+        // A cull mode the host has no meaning for is not carried.
+        let unknown = with_state(0);
+        assert!(!unknown.state_carried);
+
+        let draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = |n: recorded::Pipeline| &draws.descriptions[n.description].state.carried;
+        let cull = |n| state(n).as_ref().unwrap().rasterizer.cull_mode;
+        assert_eq!((cull(flat), cull(culled)), (NONE, BACK));
+        assert_eq!(state(bare), &Err("no blend record".to_string()));
+        assert_eq!(state(unknown), &Err("cull mode 0".to_string()));
+    }
+
     #[test]
     fn pipelines_described_the_same_share_a_number_and_their_entries() {
         // DXGI's D32_FLOAT.
         const DEPTH: u32 = 40;
-        let number = |stream: Vec<u8>| of_stream(stream.as_ptr() as u64, stream.len() as u64).1;
+        let number = |stream| bound(stream).map(|b| b.description);
         let first = number(described_stream(0)).expect("entries made");
         assert_eq!(number(described_stream(0)), Some(first));
         let deep = number(described_stream(DEPTH)).expect("entries made");

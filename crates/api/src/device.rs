@@ -848,12 +848,13 @@ extern "win64" fn get_timestamp_frequency(_this: *const Object, out: *mut u64) -
 }
 
 /// A pipeline: the object, then the number of its description in the
-/// shader module (docs/shader-draw-form.md §9.5), none for a pipeline with
-/// no draw entries.
+/// shader module (docs/shader-draw-form.md §9.5) and whether the host
+/// carries its state, as a bind records them; none for a pipeline with no
+/// draw entries.
 #[repr(C)]
 struct Pipeline {
     object: Object,
-    description: Option<usize>,
+    description: Option<anaconda_memory::list::Pipeline>,
 }
 
 /// The console's pipeline-state creation from a description `(desc, 0, 0,

@@ -256,15 +256,8 @@ fn pipeline_state(on: bool, this: *const List, words: Words) -> u32 {
         // made) stays unserved, so the recording keeps the pipeline bound
         // before it; record an unbind before §9.9 step 10 replays draws.
         // SAFETY: a pipeline this module made, alive for the process.
-        let description = unsafe { &*pipeline.cast::<Pipeline>() }.description?;
-        // shortcut: the host carries none of the title's blend, rasteriser
-        // and depth-stencil state yet, so every draw would be refused; set
-        // this from the description when §9.9 step 9 carries that state.
-        let state_carried = false;
-        Some(Command::Pipeline(recorded::Pipeline {
-            description,
-            state_carried,
-        }))
+        let bound = unsafe { &*pipeline.cast::<Pipeline>() }.description?;
+        Some(Command::Pipeline(bound))
     })
 }
 
@@ -520,19 +513,21 @@ mod tests {
     #[test]
     fn a_pipeline_is_recorded_by_its_description_and_nothing_else_is() {
         let l = list();
-        let pipeline = Pipeline {
+        // The command is the pipeline's description number and whether
+        // the host carries its state, both as the pipeline keeps them.
+        let pipelines = [true, false].map(|state_carried| Pipeline {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
-            description: Some(7),
-        };
-        let p: *const c_void = (&pipeline as *const Pipeline).cast();
-        assert_eq!(pipeline_state(true, l, w(&[p as usize])), S_OK);
-        assert_eq!(
-            commands(l),
-            [Command::Pipeline(recorded::Pipeline {
+            description: Some(recorded::Pipeline {
                 description: 7,
-                state_carried: false,
-            })]
-        );
+                state_carried,
+            }),
+        });
+        for pipeline in &pipelines {
+            let p: *const c_void = (pipeline as *const Pipeline).cast();
+            assert_eq!(pipeline_state(true, l, w(&[p as usize])), S_OK);
+        }
+        let bound = pipelines.map(|p| Command::Pipeline(p.description.unwrap()));
+        assert_eq!(commands(l), bound);
         let compute = Pipeline {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
             description: None,
@@ -543,7 +538,7 @@ mod tests {
         let n: *const c_void = (&not_one as *const Object).cast();
         assert_eq!(pipeline_state(true, l, w(&[n as usize])), E_NOTIMPL);
         assert_eq!(pipeline_state(true, l, w(&[0])), E_NOTIMPL);
-        assert_eq!(commands(l).len(), 1);
+        assert_eq!(commands(l).len(), 2);
     }
 
     #[test]
