@@ -621,8 +621,9 @@ pub fn assemble(lanes: &LaneOutput, t: &Tables) -> Rebuilt {
     assemble_with(lanes, t, |_| {})
 }
 
-/// [`assemble`], telling `root` of each reference to a dictionary entry
-/// (none for a block whose control is unknown).
+/// [`assemble`], telling `root` of each reference to a dictionary entry. A
+/// block whose control is unknown is reported too: its references are in
+/// lanes 0 and 1, which need no table, and fitting the controls needs them.
 pub fn assemble_with(
     lanes: &LaneOutput,
     t: &Tables,
@@ -633,12 +634,11 @@ pub fn assemble_with(
     let mut hist: Vec<(State, Unknown)> = vec![(State::default(), Unknown::default()); 256];
     let zero = (State::default(), Unknown::default());
     let (mut unfitted, mut dict_refs, mut bad_controls) = (0usize, 0usize, 0usize);
-    let (l0, l1, l15) = (lanes.lane(0), lanes.lane(1), lanes.lane(15));
+    let l15 = lanes.lane(15);
     for i in 0..n {
-        let (er, xr) = format::references(
-            format::interleave(l0[2 * i], l0[2 * i + 1]),
-            format::interleave(l1[2 * i], l1[2 * i + 1]),
-        );
+        let (er, xr) = format::block_references(Mode::Bc7, lanes, i);
+        let (es, xs) = (format::source(i, er), format::source(i, xr));
+        dict_refs += crate::bcn::roots(i, es, xs, &mut root);
         let code = control_code(l15[2 * i], l15[2 * i + 1]);
         let Some(c) = t.control[code] else {
             // Unknown header: nothing can be written, and every later block that
@@ -654,8 +654,6 @@ pub fn assemble_with(
             );
             continue;
         };
-        let (es, xs) = (format::source(i, er), format::source(i, xr));
-        dict_refs += crate::bcn::roots(i, es, xs, &mut root);
         let pick = |s: Source| -> (&State, Option<&Known>, &Unknown) {
             match s {
                 Source::Zero => (&zero.0, None, &zero.1),

@@ -211,6 +211,21 @@ pub fn references(d: u8, x: u8) -> (usize, usize) {
     (((x as i32 + delta) & 0xFF) as usize, x as usize)
 }
 
+/// Block `i`'s two references `(endpoint, index)` from lanes 0 and 1 of a
+/// chunk of `mode`: one symbol per lane for 8-byte blocks, E and O
+/// interleaved for 16-byte blocks.
+#[inline]
+pub fn block_references(mode: Mode, lanes: &crate::rans::LaneOutput, i: usize) -> (usize, usize) {
+    let byte = |lane: usize| {
+        let l = lanes.lane(lane);
+        match mode.symbols_per_block() {
+            1 => l[i] as u8,
+            _ => interleave(l[2 * i], l[2 * i + 1]),
+        }
+    };
+    references(byte(0), byte(1))
+}
+
 /// Lane-0 and lane-1 values that encode the references `(endpoint, index)`.
 #[inline]
 pub fn reference_codes(endpoint: usize, index: usize) -> (u8, u8) {

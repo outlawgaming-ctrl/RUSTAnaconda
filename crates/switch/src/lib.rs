@@ -208,6 +208,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "Comma-separated list method slots (e.g. 24,70): an unserved call at one of them does not mark its list, so the draws recorded after it are replayed as if it did nothing, each such call counted Hatch::ListCallUnmarked (docs/shader-draw-form.md §9.7, first-draw PR M). Slot 146 (barriers) is never let pass. Empty: every unserved list call marks its list. Deleted when those methods are served.",
     },
     Switch {
+        name: "ANACONDA_BCPACK_STORES",
+        kind: Kind::Setup,
+        default: Default::Text(""),
+        doc: "tools/bcpack-fit: the player's texture stores it reads, read only: a folder (searched recursively) or one store file. Its reports stay on the player's machine, never in git.",
+    },
+    Switch {
         name: "ANACONDA_REQUIRE_GPU",
         kind: Kind::Setup,
         default: Default::Flag(false),

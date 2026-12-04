@@ -1,5 +1,5 @@
-//! The census: every `ANACONDA_*` name in the workspace's Rust code is a
-//! registered switch. Fails when code reads a switch nobody registered, or
+//! The census: every `ANACONDA_*` name in the workspace's Rust code (the
+//! crates and the tools) is a registered switch. Fails when code reads a switch nobody registered, or
 //! keeps naming one that was deleted.
 
 use anaconda_switch::{PREFIX, REGISTRY};
@@ -43,6 +43,12 @@ fn every_switch_named_in_code_is_registered() {
     let crates = this_crate.join("..");
     let mut files = Vec::new();
     rust_files(&crates, &mut files);
+    let crate_files = files.len();
+    rust_files(&crates.join("..").join("tools"), &mut files);
+    assert!(
+        files.len() > crate_files,
+        "found no Rust sources under tools/ (the workspace's tool crates)"
+    );
     // The registry's own crate names made-up switches in its tests.
     let this_crate = this_crate.canonicalize().unwrap();
     files.retain(|f| !f.canonicalize().unwrap().starts_with(&this_crate));

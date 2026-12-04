@@ -148,7 +148,9 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   synthetic tests in `tests/{modes,roundtrip}.rs`, at commit
   `c23cf5cef7e4aa94f505734a76ebb25c42dc5621`. Each file keeps its header.
   The command line tool, texture store reader and pixel decoder are not
-  ported.
+  ported. `tools/bcpack-fit` reads the texture stores with the layout that
+  reader uses (described, not ported), corrected on the player's stores: the
+  chunk table starts at 0x10.
 - Microsoft silicon-rans (https://github.com/microsoft/silicon-rans, MIT,
   commit `2f6827d`): bcpack-rs generated its rANS model tables
   (`crates/bcpack/src/tables.rs`) from that project's `mdu_minirans.v`, and

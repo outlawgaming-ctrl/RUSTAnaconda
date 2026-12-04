@@ -65,6 +65,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "anaconda-bcpack-fit"
+version = "0.0.0"
+dependencies = [
+ "anaconda-bcpack",
+ "anaconda-switch",
+ "miniz_oxide 0.8.9",
+ "serde_json",
+]
+
+[[package]]
 name = "anaconda-compare"
 version = "0.0.0"
 dependencies = [

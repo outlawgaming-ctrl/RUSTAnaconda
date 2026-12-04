@@ -411,9 +411,9 @@ pub fn record(
             unk.ix |= 3 << (base + 2 * k);
         }
     };
+    let (e, x) = format::block_references(layout.mode, lanes, i);
     match layout.mode {
         Mode::Bc4 => {
-            let (e, x) = format::references(lanes.lane(0)[i] as u8, lanes.lane(1)[i] as u8);
             st.ep[0] = format::residual(lanes.lane(2)[i], 8);
             st.ep[1] = format::residual(lanes.lane(3)[i], 8);
             for k in 0..8 {
@@ -423,9 +423,6 @@ pub fn record(
         }
         _ => {
             let eo = |lane: usize| (lanes.lane(lane)[2 * i], lanes.lane(lane)[2 * i + 1]);
-            let (d0, d1) = eo(0);
-            let (x0, x1) = eo(1);
-            let (e, x) = format::references(format::interleave(d0, d1), format::interleave(x0, x1));
             if layout.mode == Mode::Bc5 {
                 for c in 0..2 {
                     let (a, b) = eo(2 + c);
