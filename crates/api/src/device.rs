@@ -141,6 +141,19 @@ const GET_RESOURCE_TILING: usize = 10;
 /// title+0x5151c90): the title adds the answer to the texture's base and
 /// reads the texel there, so the answer is an offset, never an HRESULT.
 const TEXEL_OFFSET: usize = 6;
+/// A texture computer's layout query, `(this, buffer)` (static 97: two call
+/// sites, title+0x5121a84 and title+0x979c9f, each with a 0x1b40-byte stack
+/// buffer and the result unused). The kind has no `QueryInterface`, so
+/// this is the slot `kind_vtable` gives `RELEASE`; slot 1 is the release.
+const RESOURCE_LAYOUT: usize = 2;
+/// The layout buffer: a 0x18-byte header, then 4 plane records of 0x6c8
+/// bytes, each a 0x38-byte header and 15 mip entries of 0x70 (static 97).
+const LAYOUT_PLANES: usize = 0x18;
+const LAYOUT_PLANE_BYTES: usize = 0x6c8;
+const LAYOUT_MIPS: usize = 0x38;
+const LAYOUT_MIP_BYTES: usize = 0x70;
+const LAYOUT_MIP_COUNT: usize = 15;
+const LAYOUT_BYTES: usize = LAYOUT_PLANES + 4 * LAYOUT_PLANE_BYTES;
 /// The console's mode with 64 KiB tiles (run 47: layout 0x10a on every
 /// texture the title asks about tiles).
 const TILES_64K_MODE: u8 = 10;
@@ -1164,8 +1177,8 @@ struct TextureComputer {
 
 /// The console's texture computer: `XGCreateTextureComputer(desc, out)`
 /// (run 37's call site).
-// shortcut: the computer answers no size question and only the first texel's
-// offset (`texel_offset`), and copies
+// shortcut: the computer answers texel offsets and plane 0's layout
+// (`texel_offset`, `resource_layout`) and copies
 // every mode but the 64 KiB tiled one into the rows layout, the layout this
 // program sizes every resource in (`footprint`); a tiled texture gets no data,
 // counted. Modes 2 and 5 take the console's swizzle when `anaconda-texture`
@@ -1310,6 +1323,62 @@ extern "win64" fn texel_offset(
         );
         0
     })
+}
+
+/// A texture computer's layout query: fills `buffer` with plane 0's packed
+/// rows, the layout `copy_into_subresource` writes and `texel_offset`
+/// reads. The title reads only these (static 97), all from the start of
+/// the resource:
+/// - plane record +0x10: the bytes between array slices;
+/// - mip entry +0x0: the mip's bytes; +0x8: its offset in slice 0;
+///   +0x10: the bytes between its depth layers; +0x1c (32-bit): the bytes
+///   between its rows.
+///
+/// Everything else is zero. Without this the title took a mip's base and
+/// row stride from its stack and wrote floats through them (runs 90g, 94
+/// and 95: faults at title+0x3259358 and title+0x55bb139). Other planes
+/// and the 64 KiB tiled mode are left zero, counted.
+extern "win64" fn resource_layout(this: *const TextureComputer, buffer: *mut u8) -> u32 {
+    if buffer.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: an object `xg_create_texture_computer` made.
+    let desc = Description::from_bytes(unsafe { &(*this).desc });
+    // SAFETY: the title's buffer, 0x1b40 bytes at both call sites.
+    let out = unsafe { std::slice::from_raw_parts_mut(buffer, LAYOUT_BYTES) };
+    out.fill(0);
+    let rows = match (Layout::from_field(desc.layout), texel(desc.format)) {
+        (Ok(Layout::Unspecified), Some(t)) => Some(Rows::new(&desc, t)),
+        (Ok(Layout::Mode(mode)), Some(t)) if mode != TILES_64K_MODE => Some(Rows::new(&desc, t)),
+        _ => None,
+    };
+    let Some(rows) = rows else {
+        with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+        eprintln!("[graphics] texture computer layout not answered: {desc:?}; zeros given");
+        return S_OK;
+    };
+    let mips = desc.mip_count().min(LAYOUT_MIP_COUNT as u32);
+    let put =
+        |out: &mut [u8], at: usize, bytes: &[u8]| out[at..at + bytes.len()].copy_from_slice(bytes);
+    let mut slice = 0u64;
+    for mip in 0..mips {
+        let Some(sub) = rows.subresource(mip) else {
+            break;
+        };
+        slice = sub.offset.saturating_add(sub.size());
+        let at = LAYOUT_PLANES + LAYOUT_MIPS + mip as usize * LAYOUT_MIP_BYTES;
+        let row = u32::try_from(sub.row_bytes).unwrap_or(u32::MAX);
+        put(out, at, &sub.size().to_le_bytes());
+        put(out, at + 0x8, &sub.offset.to_le_bytes());
+        put(
+            out,
+            at + 0x10,
+            &sub.row_bytes.saturating_mul(sub.rows).to_le_bytes(),
+        );
+        put(out, at + 0x1c, &row.to_le_bytes());
+    }
+    put(out, LAYOUT_PLANES + 0x10, &slice.to_le_bytes());
+    S_OK
 }
 
 /// A texture computer's tiled-resource query: the computer's texture's
@@ -1699,6 +1768,7 @@ const fn texture_computer_vtable() -> Vtable {
     v.0[COPY_INTO_SUBRESOURCE] = copy_into_subresource as *const ();
     v.0[GET_RESOURCE_TILING] = get_resource_tiling as *const ();
     v.0[TEXEL_OFFSET] = texel_offset as *const ();
+    v.0[RESOURCE_LAYOUT] = resource_layout as *const ();
     v
 }
 
@@ -2562,6 +2632,42 @@ mod tests {
             offset(computer, junk, junk | 1, junk | 1, junk | 1, junk | 2),
             2 * slice + 128 * 64 * 4 + (64 + 1) * 4
         );
+    }
+
+    #[test]
+    fn the_texture_computer_answers_its_layout_in_the_packed_rows() {
+        // 128 x 64 R8G8B8A8 (28), 2 mips, 3 array slices, as above.
+        let mut desc = [0u8; DESCRIPTION_BYTES];
+        (desc[0], desc[16], desc[24], desc[28], desc[30], desc[32]) = (3, 128, 64, 3, 2, 28);
+        let mut computer = std::ptr::null();
+        assert_eq!(xg_create_texture_computer(&desc, &mut computer), S_OK);
+        // SAFETY: slot 2's signature.
+        let layout: extern "win64" fn(*const c_void, *mut u8) -> u32 =
+            unsafe { std::mem::transmute(slot(computer, RESOURCE_LAYOUT)) };
+        let mut buffer = vec![0xccu8; 0x1b40];
+        assert_eq!(layout(computer, buffer.as_mut_ptr()), S_OK);
+        let q = |at: usize| u64::from_le_bytes(buffer[at..at + 8].try_into().unwrap());
+        let d = |at: usize| u32::from_le_bytes(buffer[at..at + 4].try_into().unwrap());
+        let (mip0, mip1) = (128 * 64 * 4, 64 * 32 * 4);
+        assert_eq!(q(0x18 + 0x10), mip0 + mip1, "bytes between array slices");
+        let (e0, e1) = (0x50, 0x50 + 0x70);
+        assert_eq!(
+            (q(e0), q(e0 + 8), q(e0 + 0x10), d(e0 + 0x1c)),
+            (mip0, 0, mip0, 512)
+        );
+        assert_eq!(
+            (q(e1), q(e1 + 8), q(e1 + 0x10), d(e1 + 0x1c)),
+            (mip1, mip0, mip1, 256)
+        );
+        assert!(
+            buffer[e1 + 0x70..0x1b38].iter().all(|&b| b == 0),
+            "the rest is zero"
+        );
+        assert!(
+            buffer[0x1b38..].iter().all(|&b| b == 0xcc),
+            "nothing past the layout"
+        );
+        assert_eq!(layout(computer, std::ptr::null_mut()), E_POINTER);
     }
 
     #[test]
