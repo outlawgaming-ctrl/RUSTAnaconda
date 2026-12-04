@@ -202,6 +202,11 @@ pub enum Hatch {
     /// Counted once per record. Removed in step 3, when the resolver names
     /// every title resource and every logged layout maps.
     BarrierNotApplied,
+    /// An unserved list call that `ANACONDA_LIST_UNMARKED` lets pass
+    /// without marking its list, so the draws after it replay as if the
+    /// call did nothing (first-draw PR M). Counted once per call. Removed
+    /// with the switch, when those list methods are served.
+    ListCallUnmarked,
     /// The title asked for a signed-in user and got the host's one local
     /// user, who has no account, profile or saves online. Counted once per
     /// user added. Stays while the host serves no account.
@@ -227,7 +232,7 @@ impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 32] = [
+    pub const ALL: [Hatch; 33] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -256,6 +261,7 @@ impl Hatch {
         Hatch::NetworkNotServed,
         Hatch::GraphicsNotServed,
         Hatch::BarrierNotApplied,
+        Hatch::ListCallUnmarked,
         Hatch::UserStandIn,
         Hatch::SaveNotKept,
         Hatch::VideoNotDecoded,
@@ -272,9 +278,18 @@ impl Hatch {
 /// title threads: one atomic counter per hatch. The run owns it and passes
 /// it to whoever counts (an `Arc`, not a static); [`Recorder::absorb`] moves
 /// its counts into the current frame.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct HatchTally {
     counts: [AtomicU64; Hatch::ALL.len()],
+}
+
+// Written out: `Default` is derived for arrays of 32 or fewer only.
+impl Default for HatchTally {
+    fn default() -> Self {
+        HatchTally {
+            counts: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
 }
 
 impl HatchTally {

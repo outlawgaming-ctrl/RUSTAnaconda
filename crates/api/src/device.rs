@@ -341,7 +341,11 @@ fn not_served(
 ) -> u32 {
     with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
     if kind == LIST_KIND && is_kind(this as *const c_void, LIST_KIND) {
-        list::mark(this as *const list::List, n);
+        if list::unmarked(n) {
+            with_run(|r| r.hatches.add(Hatch::ListCallUnmarked));
+        } else {
+            list::mark(this as *const list::List, n);
+        }
     }
     // Counted first: the index buffer's cap counts its non-null views.
     let evidence = trace::evidence_logged(kind, n, seen.before, &args);
