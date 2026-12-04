@@ -368,6 +368,7 @@ fn of_draw(vertex: Blob, pixel: Blob, state: &State) -> (String, Option<usize>) 
             .carried
             .as_ref()
             .map_err(|e| format!("{line}; state not carried: {e}"))?;
+        let line = format!("{line}; {}", carried_said(carried));
         let wanted = draw_pipeline(&entries, geometry.as_deref(), state, carried);
         match with_run(|r| r.gpu()?.draw_pipeline(&wanted)).flatten() {
             Some(Ok(n)) => Ok(format!("{line}; host pipeline {n}")),
@@ -413,6 +414,24 @@ fn launch_said(launch: &Result<Launch, LaunchRefusal>) -> String {
         ),
         Err(why) => format!("launch not taken: {why}"),
     }
+}
+
+/// What of `carried` decides which pixels a draw writes, as the draw line
+/// says it, in D3D12's numbers: the depth and stencil tests, the cull
+/// mode, and the first target's blend and write mask.
+fn carried_said(carried: &Carried) -> String {
+    let d = &carried.depth_stencil;
+    let t = &carried.blend.targets[0];
+    format!(
+        "depth test {} function {} write {}, stencil {}, cull {}, blend {} write mask {:#x}",
+        d.depth,
+        d.depth_function,
+        d.depth_write_mask,
+        d.stencil,
+        carried.rasterizer.cull_mode,
+        t.blend,
+        t.write_mask
+    )
 }
 
 /// The host pipeline of `entries` and the `geometry` entry drawing with

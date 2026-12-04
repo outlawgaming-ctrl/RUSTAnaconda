@@ -94,6 +94,7 @@ mod tests {
             draw_pipelines: false,
             draw_replay: false,
             draw_resolve: Default::default(),
+            placeholder_fill: false,
         }
     }
 

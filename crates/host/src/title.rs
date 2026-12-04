@@ -122,11 +122,17 @@ fn title_gpu(
     };
     Ok(Arc::new(
         match (options.draw_replay, options.draw_resolve.is_empty()) {
-            (true, false) => heaps.with_draw_resolve(
-                gpu,
-                Arc::new(anaconda_api::Described),
-                options.draw_resolve,
-            )?,
+            (true, false) => {
+                let heaps = heaps.with_draw_resolve(
+                    gpu,
+                    Arc::new(anaconda_api::Described),
+                    options.draw_resolve,
+                )?;
+                if let Some(resolver) = heaps.resolver().filter(|_| options.placeholder_fill) {
+                    resolver.fill_placeholders();
+                }
+                heaps
+            }
             (true, true) => heaps.with_draw_replay(gpu, Box::new(Unproven))?,
             (false, _) => heaps,
         },

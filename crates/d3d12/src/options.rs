@@ -20,6 +20,8 @@ pub const DRAW_PIPELINES_SWITCH: &str = "ANACONDA_DRAW_PIPELINES";
 pub const DRAW_REPLAY_SWITCH: &str = "ANACONDA_DRAW_REPLAY";
 /// Switch naming the descriptions replay resolves.
 pub const DRAW_RESOLVE_SWITCH: &str = "ANACONDA_DRAW_RESOLVE";
+/// Switch filling placeholder targets with magenta before their first draw.
+pub const PLACEHOLDER_FILL_SWITCH: &str = "ANACONDA_PLACEHOLDER_FILL";
 
 /// How frames reach the window, from [`PRESENTER_SWITCH`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +106,9 @@ pub struct Options {
     /// The description numbers replay resolves, from
     /// [`DRAW_RESOLVE_SWITCH`]; empty, replay resolves nothing.
     pub draw_resolve: BTreeSet<usize>,
+    /// Whether placeholder targets are filled before their first draw,
+    /// from [`PLACEHOLDER_FILL_SWITCH`].
+    pub placeholder_fill: bool,
 }
 
 impl Options {
@@ -126,6 +131,7 @@ impl Options {
             draw_pipelines: switches.flag(DRAW_PIPELINES_SWITCH),
             draw_replay: switches.flag(DRAW_REPLAY_SWITCH),
             draw_resolve: resolved(switches)?,
+            placeholder_fill: switches.flag(PLACEHOLDER_FILL_SWITCH),
         })
     }
 }
@@ -202,6 +208,7 @@ mod tests {
                 draw_pipelines: false,
                 draw_replay: false,
                 draw_resolve: BTreeSet::new(),
+                placeholder_fill: false,
             })
         );
     }
@@ -216,6 +223,7 @@ mod tests {
             (DRAW_PIPELINES_SWITCH, "1"),
             (DRAW_REPLAY_SWITCH, "1"),
             (DRAW_RESOLVE_SWITCH, "3, 50450"),
+            (PLACEHOLDER_FILL_SWITCH, "1"),
         ]);
         assert_eq!(
             Options::from_switches(&s),
@@ -227,6 +235,7 @@ mod tests {
                 draw_pipelines: true,
                 draw_replay: true,
                 draw_resolve: BTreeSet::from([3, 50450]),
+                placeholder_fill: true,
             })
         );
     }

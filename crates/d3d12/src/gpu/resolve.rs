@@ -117,6 +117,12 @@ struct Inner {
     executes: u64,
     /// Every line logged, so each is logged once.
     logged: HashSet<String>,
+    /// Whether a placeholder target is filled with
+    /// [`replay::PLACEHOLDER_FILL`] before its first draw
+    /// (`ANACONDA_PLACEHOLDER_FILL`).
+    fill: bool,
+    /// The textures filled so far.
+    filled: HashSet<TextureKey>,
 }
 
 /// A persistent mapped buffer handed out in pieces.
@@ -255,8 +261,19 @@ impl DrawResolver {
                 pending: Vec::new(),
                 executes: 0,
                 logged: HashSet::new(),
+                fill: false,
+                filled: HashSet::new(),
             }),
         })
+    }
+
+    /// Fills each placeholder render target with [`replay::PLACEHOLDER_FILL`]
+    /// before the first draw made on it (`ANACONDA_PLACEHOLDER_FILL`), so
+    /// a capture shows which pixels the draws wrote. Only a placeholder
+    /// draw's target is filled, so what it changes is already counted
+    /// `Hatch::PlaceholderTexture`.
+    pub fn fill_placeholders(&self) {
+        self.inner.lock().unwrap().fill = true;
     }
 
     /// The host texture made for the title's target resource `resource`,
@@ -550,6 +567,9 @@ impl Resolve for DrawResolver {
             .ok_or(Unresolved::Arguments)?;
         inner.pending.push((stops_at, slots));
         inner.shown = draw.targets.first().map(texture_key);
+        let placeholder = placeholder(&facts, draw);
+        let shown = inner.shown;
+        let fill = inner.fill && placeholder && shown.is_some_and(|key| inner.filled.insert(key));
         let stops = inner.stops.address + stops_at;
         let dword = |n: usize| n as u64 * DWORD_BYTES;
         Ok(Arguments {
@@ -566,7 +586,8 @@ impl Resolve for DrawResolver {
                 stops + dword(vertex + pixel)
             },
             approximate: true,
-            placeholder: placeholder(&facts, draw),
+            placeholder,
+            fill,
         })
     }
 

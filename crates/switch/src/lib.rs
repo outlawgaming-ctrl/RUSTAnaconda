@@ -196,6 +196,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "Comma-separated pipeline description numbers (e.g. 3): with ANACONDA_DRAW_REPLAY=1, replay resolves those descriptions' host pipelines and makes host textures and views for the targets and barriers the lists name, so clears and barriers are made (docs/shader-draw-form.md §9.9 step 11, first-draw PR K). Draws stay refused until their shader inputs are resolved; every other description's draws are refused as before. Empty: nothing is resolved. Deleted when every description resolves.",
     },
     Switch {
+        name: "ANACONDA_PLACEHOLDER_FILL",
+        kind: Kind::Hatch { delete_in_step: 4 },
+        default: Default::Flag(false),
+        doc: "1: with ANACONDA_DRAW_RESOLVE, a placeholder render target (its earlier contents not carried) is filled with opaque magenta before the first draw made on it, so a capture shows which pixels the draws wrote. Counted with those draws as Hatch::PlaceholderTexture. Deleted when target contents are carried.",
+    },
+    Switch {
         name: "ANACONDA_LIST_UNMARKED",
         kind: Kind::Hatch { delete_in_step: 3 },
         default: Default::Text(""),
