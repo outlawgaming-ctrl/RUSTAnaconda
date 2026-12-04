@@ -540,6 +540,7 @@ run 63, run 68, run 69, run 78 or run 83:
 | list 33 | `SetComputeRootSignature(root signature object)` (PC slot 29); call site read in run 68 |
 | list 34 | `SetGraphicsRootSignature(root signature object)` (PC slot 30); call site read in run 68 |
 | list 35 | `SetComputeRootDescriptorTable(u32 index, u64 GPU descriptor handle)` (PC slot 31); call site read in run 78: one call, reached by two paths, the index a zero-extended byte, the handle a full 64-bit value, no other argument; the same function binds root views and constants through other slots, which tells the table from them; the index must be below 64 and, as a host-side guard, the table's first descriptor readable |
+| list 40 | `SetGraphicsRoot32BitConstants(u32 index, u32 count, *const u32, u32 offset)` (PC slot 36); call site read in run 83: one call site, the pre-draw flush, which passes the index and count as zero-extended bytes, a fixed context buffer, and the offset as a 32-bit 0 on the stack, skips the call for a count of 0 and does not read a result; 7 logged calls from five frames and two lists agree; served for offset 0 only, with a graphics root signature bound whose layout was read at its creation and whose parameter at the index is root constants holding at least the count (1 to 64); the constants are copied at the call; replay refuses a draw with root constants bound (`Unresolved::RootConstants`), as the replay's root signature has no constants parameter, counted `Hatch::DrawDropped` |
 | list 44 | a graphics root view, `(u32 index, u64 GPU virtual address)`; call site read in run 78: two arguments, the third register and the stack are leftovers; which kind of view it is (PC slot 40 would be a shader resource view) is the root signature's to say and is not proven, and the view's size is not passed, so the command is kind-neutral and a draw with one bound is refused; the index must be below 64 and the address not null |
 | list 48 | `IASetVertexBuffers(u32 start, u32 count, *const D3D12_VERTEX_BUFFER_VIEW)` (PC slot 44); call site read in run 69, which always starts at slot 0 and passes at least one packed view, so only that form is served |
 | list 50 | `OMSetRenderTargets(u32 count, *const CPU handle, BOOL single range, *const CPU handle or null)` (PC slot 46) |
@@ -938,7 +939,7 @@ Runs happen on the owner's machine, and their logs stay out of git.
    `GpuMemory::replays_lists` is added and answers false. No api edits.
    Proof: compiled and unit tested. Not run in the game.
 5. **List handlers (built for slots 12, 13, 14, 20, 21, 22, 23, 25, 32,
-   33, 34, 35, 44, 48, 50 and 52).** A child
+   33, 34, 35, 40, 44, 48, 50 and 52).** A child
    module of the device module (`device/list.rs`) holds the typed list and
    the proven state methods; the device module's close and reset handlers
    keep the recording and clear it. `ANACONDA_DRAW_REPLAY` is registered
@@ -964,7 +965,11 @@ Runs happen on the owner's machine, and their logs stay out of git.
    are recorded. Run 83 proved slot 13, the indexed draw: it records a
    `DrawIndexed` with every value, and replay refuses it for its index
    buffer (`Unresolved::IndexBuffer`) once the rest of it decodes, while
-   slot 47 is not served. Not served: slots 36 and 146, whose
+   slot 47 is not served. Run 83 proved slot 40, graphics root
+   constants: a root signature object keeps the layout read from its
+   blob, and the handler records a `GraphicsRootConstants` only for a
+   root constants parameter of the bound graphics root signature that
+   holds the count, at offset 0. Not served: slots 36 and 146, whose
    run 78 call-site reads did not prove them; slots 24 and 47, which run
    68 did not prove; and every slot §9.3 leaves open. The pipeline
    command carries whether the host carries the pipeline's state (step 9).
@@ -1061,7 +1066,8 @@ Runs happen on the owner's machine, and their logs stay out of git.
       prints no waited count yet.
     - In a run the resolver is `Unproven`. Every draw is refused: one with
       no topology set, under the rectangle list or with a root view bound
-      by the decode, and every indexed draw for its index buffer; behind that, no host
+      by the decode, one with root constants bound, and every indexed draw
+      for its index buffer; behind that, no host
       pipeline is looked up by description number, no view creation is
       served, so no handle names a host view, and the memory, launch and
       stop buffers are not built (steps 8 and 12; step 7 gave the memory

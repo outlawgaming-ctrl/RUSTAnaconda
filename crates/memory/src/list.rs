@@ -12,8 +12,8 @@
 //! each one on the trace side. `anaconda-api` serves slots 21, 22, 23, 25
 //! and 50, whose call sites run 63 read, 32, 33, 34 and 52, whose call
 //! sites run 68 read, 12 and 48, whose call sites run 69 read, 14, 20,
-//! 35 and 44, whose call sites run 78 read, and 13, whose call site run 83
-//! read; the others are not served until their call site is read (§9.2).
+//! 35 and 44, whose call sites run 78 read, and 13 and 40, whose call
+//! sites run 83 read; the others are not served until their call site is read (§9.2).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -72,6 +72,13 @@ pub const DISPATCH_GROUPS_MAX: u32 = 65535;
 /// The most parameters a root signature holds: D3D12 caps it at 64 dwords
 /// and each parameter costs at least one.
 pub const ROOT_PARAMETERS_MAX: u32 = 64;
+
+/// The most 32-bit root constants one call sets: a root signature holds at
+/// most 64 dwords.
+pub const ROOT_CONSTANTS_MAX: u32 = 64;
+
+/// The bytes of one 32-bit root constant.
+pub const ROOT_CONSTANT_BYTES: usize = WORD_BYTES;
 
 /// A byte range in a [`Recording`]'s arena.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -231,6 +238,10 @@ pub enum Command {
     /// unordered access view is the root signature's to say, and its byte
     /// size is not passed, so replay refuses a draw that has one bound.
     GraphicsRootView { index: u32, address: u64 },
+    /// Slot 40 (PC slot 36), `SetGraphicsRoot32BitConstants(u32 index, u32
+    /// count, *const u32, u32 offset)`, at offset 0, the only one served:
+    /// the constants, [`ROOT_CONSTANT_BYTES`] each, copied at the call.
+    GraphicsRootConstants { index: u32, values: Span },
     /// Slot 48 (PC slot 44), `IASetVertexBuffers(u32 start, u32 count,
     /// *const D3D12_VERTEX_BUFFER_VIEW)`: `count` views of
     /// [`VERTEX_BUFFER_VIEW_BYTES`], or `None` to unbind `count` slots.
@@ -339,6 +350,14 @@ impl Recording {
         &self.commands
     }
 
+    /// The graphics root signature's id the last slot 34 call bound.
+    pub fn graphics_root_signature(&self) -> Option<u64> {
+        self.commands.iter().rev().find_map(|c| match c {
+            Command::GraphicsRootSignature(id) => Some(*id),
+            _ => None,
+        })
+    }
+
     /// How many draws and dispatches are recorded: the work that is
     /// dropped when the recording is never executed.
     pub fn work(&self) -> u64 {
@@ -382,6 +401,9 @@ pub struct Bound {
     /// Graphics root views slot 44 bound, by root parameter index: each
     /// view's GPU virtual address. An index holds a table or a view.
     pub graphics_views: BTreeMap<u32, u64>,
+    /// Graphics root constants slot 40 set, by root parameter index: the
+    /// constants' span. An index holds a table, a view or constants.
+    pub graphics_constants: BTreeMap<u32, Span>,
     /// Compute root descriptor tables slot 35 bound, by root parameter
     /// index.
     pub compute_tables: BTreeMap<u32, u64>,
@@ -433,21 +455,29 @@ impl Bound {
                 if self.graphics_root_signature != Some(id) {
                     self.graphics_tables.clear();
                     self.graphics_views.clear();
+                    self.graphics_constants.clear();
                 }
                 self.graphics_root_signature = Some(id);
             }
             Command::ComputeRootTable { index, handle } => {
                 self.compute_tables.insert(index, handle);
             }
-            // A root parameter is a table or a view, so the last bind at
-            // an index replaces the other kind there.
+            // A root parameter is a table, a view or constants, so the last
+            // bind at an index replaces the other kinds there.
             Command::GraphicsRootTable { index, handle } => {
                 self.graphics_views.remove(&index);
+                self.graphics_constants.remove(&index);
                 self.graphics_tables.insert(index, handle);
             }
             Command::GraphicsRootView { index, address } => {
                 self.graphics_tables.remove(&index);
+                self.graphics_constants.remove(&index);
                 self.graphics_views.insert(index, address);
+            }
+            Command::GraphicsRootConstants { index, values } => {
+                self.graphics_tables.remove(&index);
+                self.graphics_views.remove(&index);
+                self.graphics_constants.insert(index, values);
             }
             Command::VertexBuffers {
                 start,
@@ -717,6 +747,59 @@ mod tests {
         assert_eq!(bound.graphics_views.len(), 2, "the same signature keeps");
         bound.apply(Command::GraphicsRootSignature(2));
         assert!(bound.graphics_views.is_empty(), "a new signature drops");
+    }
+
+    #[test]
+    fn root_constants_hold_their_index_until_the_root_signature_changes() {
+        let mut r = Recording::new();
+        assert_eq!(r.graphics_root_signature(), None);
+        r.push(Command::GraphicsRootSignature(1));
+        r.push(Command::ComputeRootSignature(7));
+        r.push(Command::GraphicsRootSignature(2));
+        r.push(Command::ComputeRootSignature(8));
+        assert_eq!(
+            r.graphics_root_signature(),
+            Some(2),
+            "the last graphics one"
+        );
+        let values = r.copy(&[0; 2 * ROOT_CONSTANT_BYTES]).unwrap();
+        let constants = Command::GraphicsRootConstants { index: 1, values };
+        let mut bound = Bound::default();
+        bound.apply(Command::GraphicsRootSignature(1));
+        bound.apply(Command::GraphicsRootView {
+            index: 1,
+            address: 0x1000,
+        });
+        bound.apply(Command::GraphicsRootTable {
+            index: 0,
+            handle: 0x40,
+        });
+        bound.apply(constants);
+        assert!(bound.graphics_views.is_empty(), "constants replace a view");
+        assert_eq!(bound.graphics_constants, BTreeMap::from([(1, values)]));
+        assert_eq!(bound.graphics_tables.len(), 1, "not at another index");
+        for replace in [
+            Command::GraphicsRootTable {
+                index: 1,
+                handle: 0x40,
+            },
+            Command::GraphicsRootView {
+                index: 1,
+                address: 0x2000,
+            },
+        ] {
+            let mut after = bound.clone();
+            after.apply(replace);
+            assert!(after.graphics_constants.is_empty(), "{replace:?}");
+        }
+        bound.apply(Command::GraphicsRootSignature(1));
+        assert_eq!(
+            bound.graphics_constants.len(),
+            1,
+            "the same signature keeps"
+        );
+        bound.apply(Command::GraphicsRootSignature(2));
+        assert!(bound.graphics_constants.is_empty(), "a new signature drops");
     }
 
     #[test]

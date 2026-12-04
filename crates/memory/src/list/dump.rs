@@ -1,8 +1,8 @@
 //! The bounded draw dump (docs/shader-draw-form.md §9.9 step 6): for the
 //! first [`DUMPS_MAX`] distinct pipeline descriptions drawn, the draw's
 //! numbers, why it would be refused, and the state bound before it, as
-//! log lines. The topology, the root views and the compute root tables
-//! come last, so the earlier lines keep their places.
+//! log lines. The topology, the root views, the compute root tables and
+//! the root constants come last, so the earlier lines keep their places.
 //!
 //! Root view and vertex buffer addresses are logged with the committed
 //! region that holds them, as the run's GPU memory names it
@@ -182,6 +182,7 @@ pub fn draw_dump(
         ),
         root_views(&bound.graphics_views, &region),
         format!("compute root tables: {}", by_index(&bound.compute_tables)),
+        root_constants(recording, &bound),
     ];
     Some(
         lines
@@ -265,6 +266,9 @@ fn replay_refusal(
         Some(Topology::TriangleList) if !bound.graphics_views.is_empty() => {
             "refused: root view bound".to_string()
         }
+        Some(Topology::TriangleList) if !bound.graphics_constants.is_empty() => {
+            "refused: root constants bound".to_string()
+        }
         Some(Topology::TriangleList) if indexed => "refused: no index buffer is bound".to_string(),
         Some(Topology::TriangleList) => "not refused".to_string(),
     }
@@ -300,6 +304,23 @@ fn root_views(views: &BTreeMap<u32, u64>, region: &impl Fn(u64) -> Option<(u64, 
         .iter()
         .map(|(index, &address)| format!("{index}={}", located(address, region)));
     format!("root views: {}", capped(shown, views.len()))
+}
+
+/// The root constants line: each index's constants as u32s.
+fn root_constants(recording: &Recording, bound: &Bound) -> String {
+    if bound.graphics_constants.is_empty() {
+        return "root constants: none".to_string();
+    }
+    let shown = bound.graphics_constants.iter().map(|(index, &span)| {
+        let values = recording
+            .bytes(span)
+            .map_or_else(|| "unreadable".to_string(), u32s);
+        format!("{index}=[{values}]")
+    });
+    format!(
+        "root constants: {}",
+        capped(shown, bound.graphics_constants.len())
+    )
 }
 
 /// The vertex buffers line: each bound slot's address, located, size and
@@ -372,6 +393,11 @@ fn capped(shown: impl Iterator<Item = String>, count: usize) -> String {
 /// `bytes` as little-endian f32s.
 fn f32s(bytes: &[u8]) -> String {
     words(bytes, |w| f32::from_le_bytes(w).to_string())
+}
+
+/// `bytes` as little-endian u32s.
+fn u32s(bytes: &[u8]) -> String {
+    words(bytes, |w| u32::from_le_bytes(w).to_string())
 }
 
 /// `bytes` as little-endian i32s.
@@ -490,6 +516,8 @@ mod tests {
         for (index, address) in [(1, 0x3000), (0, 0x1100)] {
             r.push(Command::GraphicsRootView { index, address });
         }
+        let values = r.copy(&le(&[0u32, 7], u32::to_le_bytes)).unwrap();
+        r.push(Command::GraphicsRootConstants { index: 2, values });
         r.push(Command::ComputeRootSignature(0x60));
         for (index, handle) in [(1, 0x90), (0, 0x70)] {
             r.push(Command::ComputeRootTable { index, handle });
@@ -529,6 +557,7 @@ mod tests {
                 "topology: rectangle list",
                 "root views: 0=0x1100 (region 0x1000 length 0x200) 1=0x3000 (not tracked)",
                 "compute root tables: 0=0x70 1=0x90",
+                "root constants: 2=[0 7]",
             ]
         );
     }
@@ -557,6 +586,7 @@ mod tests {
         assert_eq!(tail(10), "topology: not set");
         assert_eq!(tail(11), "root views: none");
         assert_eq!(tail(12), "compute root tables: none");
+        assert_eq!(tail(13), "root constants: none");
     }
 
     #[test]
@@ -667,6 +697,24 @@ mod tests {
         assert_eq!(
             replay_refusal(None, None, &bound, line, false),
             "refused: pipeline topology type 2"
+        );
+        // Root constants are named after a root view.
+        let values = Span { start: 0, len: 8 };
+        bound.apply(Command::GraphicsRootConstants { index: 1, values });
+        assert_eq!(
+            replay_refusal(None, None, &bound, triangle, false),
+            "refused: root view bound"
+        );
+        bound.apply(Command::GraphicsRootSignature(9));
+        bound.apply(Command::GraphicsRootConstants { index: 1, values });
+        assert_eq!(
+            replay_refusal(None, None, &bound, triangle, false),
+            "refused: root constants bound"
+        );
+        assert_eq!(
+            replay_refusal(None, None, &bound, triangle, true),
+            "refused: root constants bound",
+            "and before an index buffer"
         );
         bound.apply(Command::NoTopology);
         assert_eq!(

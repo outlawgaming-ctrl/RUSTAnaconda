@@ -22,7 +22,9 @@
 //! triangle list under a pipeline of another topology type
 //! ([`Unresolved::TopologyType`]), and a draw with a graphics root view
 //! bound ([`Unresolved::RootView`]), whose kind and size the recording
-//! does not hold. An indexed draw (slot 13) is refused for
+//! does not hold, or with graphics root constants bound
+//! ([`Unresolved::RootConstants`]), which the replay's root signature has
+//! no parameter for. An indexed draw (slot 13) is refused for
 //! [`Unresolved::IndexBuffer`] once everything else decodes: slot 47,
 //! which binds the index buffer, is not served, so no recording names one.
 //!
@@ -80,6 +82,10 @@ pub enum Unresolved {
     /// A graphics root view is bound (slot 44): its kind and byte size are
     /// not recorded, so nothing can be bound for it.
     RootView,
+    /// Graphics root constants are bound (slot 40): the replay's root
+    /// signature has no constants parameter and the translated shaders do
+    /// not read them, so a draw would run without them.
+    RootConstants,
     /// An indexed draw with no index buffer bound: slot 47, which binds
     /// one, is not served, so every indexed draw is refused for this once
     /// the rest of it decodes.
@@ -351,6 +357,9 @@ fn decode_draw(
     if !bound.graphics_views.is_empty() {
         return Err(Unresolved::RootView);
     }
+    if !bound.graphics_constants.is_empty() {
+        return Err(Unresolved::RootConstants);
+    }
     Ok(Draw {
         description: pipeline.description,
         vertices,
@@ -589,6 +598,7 @@ mod tests {
             Unresolved::Targets,
             Unresolved::Arguments,
             Unresolved::RootView,
+            Unresolved::RootConstants,
             Unresolved::IndexBuffer,
             Unresolved::Compute,
             Unresolved::Host,
@@ -932,6 +942,42 @@ mod tests {
         unset.commands.remove(1);
         unset.push(indexed(0, 0));
         assert_eq!(refusal(&unset), Unresolved::Unset);
+    }
+
+    #[test]
+    fn a_draw_with_root_constants_bound_is_refused_by_name() {
+        let constants = |r: &mut Recording| Command::GraphicsRootConstants {
+            index: 1,
+            values: r.copy(&[0; 8]).unwrap(),
+        };
+        assert_eq!(
+            refusal(&drawn(|r| vec![constants(r)])),
+            Unresolved::RootConstants
+        );
+        // A root view is named over it.
+        let view = Command::GraphicsRootView {
+            index: 0,
+            address: 0x1000,
+        };
+        assert_eq!(
+            refusal(&drawn(|r| vec![constants(r), view])),
+            Unresolved::RootView
+        );
+        // And it is named over an indexed draw's index buffer.
+        let mut r = bound();
+        let command = constants(&mut r);
+        r.push(command);
+        r.push(indexed(0, 0));
+        assert_eq!(refusal(&r), Unresolved::RootConstants);
+        // A table bound over it, or a new root signature, unbinds it.
+        let table = Command::GraphicsRootTable {
+            index: 1,
+            handle: 0x40,
+        };
+        for unbind in [table, Command::GraphicsRootSignature(5)] {
+            let r = drawn(|r| vec![constants(r), unbind]);
+            assert_eq!(replay(&[&r], &mut Fake::default()).draws_made, 1);
+        }
     }
 
     #[test]

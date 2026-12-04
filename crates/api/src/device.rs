@@ -42,6 +42,7 @@ use crate::shaders;
 use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
 use anaconda_native::{with_run, HostTable};
+use anaconda_pipeline::root_signature::RootLayout;
 use anaconda_texture::format::texel;
 use anaconda_texture::{Description, Layout, Rows, Tiles, DESCRIPTION_BYTES};
 use std::ffi::c_void;
@@ -250,6 +251,9 @@ const SET_DESCRIPTOR_HEAPS: usize = 32;
 const SET_COMPUTE_ROOT_SIGNATURE: usize = 33;
 /// `SetGraphicsRootSignature(root signature object)`, PC slot 30 (run 68).
 const SET_GRAPHICS_ROOT_SIGNATURE: usize = 34;
+/// `SetGraphicsRoot32BitConstants(u32 index, u32 count, *const u32, u32
+/// offset)`, PC slot 36 (run 83).
+const SET_GRAPHICS_ROOT_32BIT_CONSTANTS: usize = 40;
 /// `SetComputeRootDescriptorTable(u32 index, u64 GPU descriptor handle)`,
 /// PC slot 31 (run 78).
 const SET_COMPUTE_ROOT_DESCRIPTOR_TABLE: usize = 35;
@@ -1031,6 +1035,14 @@ fn other_op() -> trace::Seen {
 /// Calls so far of method 80 with an op the host does not serve.
 static OTHER_OPS: AtomicU32 = AtomicU32::new(0);
 
+/// A root signature: the object, then its layout when the blob was read,
+/// which slot 40's handler checks root constants against.
+#[repr(C)]
+struct RootSignature {
+    object: Object,
+    layout: Option<RootLayout>,
+}
+
 /// `CreateRootSignature(nodeMask, bytes, size, riid, out)`.
 extern "win64" fn create_root_signature(
     _this: *const Object,
@@ -1040,25 +1052,28 @@ extern "win64" fn create_root_signature(
     iid: *const [u8; 16],
     out: *mut *const c_void,
 ) -> u32 {
-    made(
+    let layout = root_layout(bytes as u64, size as u64);
+    let read = layout
+        .as_ref()
+        .map_or_else(Clone::clone, ToString::to_string);
+    made_as(
         ROOT_SIGNATURE_KIND,
         iid,
-        format!(
-            "node mask {node_mask:#x}, {size} bytes, {}",
-            root_layout(bytes as u64, size as u64)
-        ),
+        format!("node mask {node_mask:#x}, {size} bytes, {read}"),
         out,
+        |object| RootSignature {
+            object,
+            layout: layout.ok(),
+        },
     )
 }
 
 /// The layout of the serialised root signature at `address`, or why it is
 /// not read.
-fn root_layout(address: u64, size: u64) -> String {
-    match shaders::title_bytes(address, size) {
-        Some(blob) => anaconda_pipeline::root_signature::parse(&blob)
-            .map_or_else(|e| format!("layout not read: {e}"), |l| l.to_string()),
-        None => "layout not read: the bytes are not readable".into(),
-    }
+fn root_layout(address: u64, size: u64) -> Result<RootLayout, String> {
+    let blob =
+        shaders::title_bytes(address, size).ok_or("layout not read: the bytes are not readable")?;
+    anaconda_pipeline::root_signature::parse(&blob).map_err(|e| format!("layout not read: {e}"))
 }
 
 /// `CreateQueryHeap(desc, riid, out)`: the description is the type, count
@@ -1609,6 +1624,7 @@ const fn list_vtable() -> Vtable {
     v.0[SET_DESCRIPTOR_HEAPS] = list::set_descriptor_heaps as *const ();
     v.0[SET_COMPUTE_ROOT_SIGNATURE] = list::set_compute_root_signature as *const ();
     v.0[SET_GRAPHICS_ROOT_SIGNATURE] = list::set_graphics_root_signature as *const ();
+    v.0[SET_GRAPHICS_ROOT_32BIT_CONSTANTS] = list::set_graphics_root_constants as *const ();
     v.0[CLEAR_RENDER_TARGET_VIEW] = list::clear_render_target_view as *const ();
     v.0[DISPATCH] = list::dispatch as *const ();
     v.0[IA_SET_PRIMITIVE_TOPOLOGY] = list::set_primitive_topology as *const ();
@@ -2368,16 +2384,16 @@ mod tests {
             S_OK
         );
         assert_eq!(
-            root_layout(part.as_ptr() as u64, part.len() as u64),
-            "root signature 1.0 flags 0x0, 0 parameters: 0 static samplers:"
+            root_layout(part.as_ptr() as u64, part.len() as u64).map(|l| l.to_string()),
+            Ok("root signature 1.0 flags 0x0, 0 parameters: 0 static samplers:".into())
         );
         assert_eq!(
             root_layout(part.as_ptr() as u64, 4),
-            "layout not read: root signature header at byte 0 runs past the end"
+            Err("layout not read: root signature header at byte 0 runs past the end".into())
         );
         assert_eq!(
             root_layout(0, 64),
-            "layout not read: the bytes are not readable"
+            Err("layout not read: the bytes are not readable".into())
         );
         let query: extern "win64" fn(
             *const Object,

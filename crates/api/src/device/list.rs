@@ -3,7 +3,7 @@
 //!
 //! A method is served only when a run settled its signature and run 63,
 //! run 68, run 69, run 78 or run 83 read its call site (§9.2): slots 12,
-//! 13, 14, 20, 21, 22, 23, 25, 32, 33, 34, 35, 44, 48, 50 and 52. Each handler checks every argument and records one [`Command`];
+//! 13, 14, 20, 21, 22, 23, 25, 32, 33, 34, 35, 40, 44, 48, 50 and 52. Each handler checks every argument and records one [`Command`];
 //! payloads passed by pointer are copied through [`title_bytes`] at call
 //! time. A failed check,
 //! or recording off (`ANACONDA_DRAW_REPLAY`, through
@@ -24,11 +24,12 @@
 //! bound before them (§9.9 step 6, [`recorded::dump`]).
 
 use super::{
-    increment, is_kind, trace, unserved, Heap, Object, Pipeline, CLEAR_RENDER_TARGET_VIEW,
-    DISPATCH, DRAW_INDEXED_INSTANCED, DRAW_INSTANCED, HEAP_KIND, IA_SET_PRIMITIVE_TOPOLOGY,
-    IA_SET_VERTEX_BUFFERS, LIST_KIND, OM_SET_BLEND_FACTOR, OM_SET_RENDER_TARGETS, PIPELINE_KIND,
-    ROOT_SIGNATURE_KIND, RS_SET_SCISSOR_RECTS, RS_SET_VIEWPORTS, SET_COMPUTE_ROOT_DESCRIPTOR_TABLE,
-    SET_COMPUTE_ROOT_SIGNATURE, SET_DESCRIPTOR_HEAPS, SET_GRAPHICS_ROOT_SIGNATURE,
+    increment, is_kind, trace, unserved, Heap, Object, Pipeline, RootSignature,
+    CLEAR_RENDER_TARGET_VIEW, DISPATCH, DRAW_INDEXED_INSTANCED, DRAW_INSTANCED, HEAP_KIND,
+    IA_SET_PRIMITIVE_TOPOLOGY, IA_SET_VERTEX_BUFFERS, LIST_KIND, OM_SET_BLEND_FACTOR,
+    OM_SET_RENDER_TARGETS, PIPELINE_KIND, ROOT_SIGNATURE_KIND, RS_SET_SCISSOR_RECTS,
+    RS_SET_VIEWPORTS, SET_COMPUTE_ROOT_DESCRIPTOR_TABLE, SET_COMPUTE_ROOT_SIGNATURE,
+    SET_DESCRIPTOR_HEAPS, SET_GRAPHICS_ROOT_32BIT_CONSTANTS, SET_GRAPHICS_ROOT_SIGNATURE,
     SET_GRAPHICS_ROOT_VIEW, SET_PIPELINE_STATE, S_OK,
 };
 use crate::shaders::title_bytes;
@@ -37,10 +38,11 @@ use anaconda_memory::list::dump::Dumps;
 use anaconda_memory::list::{
     self as recorded, Command, Recording, RenderTargets, Topology, BLEND_FACTOR_BYTES,
     CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, DESCRIPTOR_HEAPS_MAX, DISPATCH_GROUPS_MAX, RECT_BYTES,
-    RENDER_TARGETS_MAX, ROOT_PARAMETERS_MAX, VERTEX_BUFFER_VIEW_BYTES, VERTEX_INPUT_SLOTS,
-    VIEWPORTS_MAX, VIEWPORT_BYTES,
+    RENDER_TARGETS_MAX, ROOT_CONSTANTS_MAX, ROOT_CONSTANT_BYTES, ROOT_PARAMETERS_MAX,
+    VERTEX_BUFFER_VIEW_BYTES, VERTEX_INPUT_SLOTS, VIEWPORTS_MAX, VIEWPORT_BYTES,
 };
 use anaconda_native::with_run;
+use anaconda_pipeline::root_signature::ParameterKind;
 use std::ffi::c_void;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -402,6 +404,38 @@ fn graphics_root_view(on: bool, this: *const List, words: Words) -> u32 {
     record(on, this, SET_GRAPHICS_ROOT_VIEW, words, |_| {
         let index = root_index(words[0])?;
         (address != 0).then_some(Command::GraphicsRootView { index, address })
+    })
+}
+
+handler!(
+    /// Slot 40 (PC slot 36), `SetGraphicsRoot32BitConstants(u32 index, u32
+    /// count, *const u32, u32 offset)` (run 83). Its one call site writes
+    /// the offset as a 32-bit 0, so only offset 0 is served.
+    set_graphics_root_constants,
+    graphics_root_constants
+);
+
+fn graphics_root_constants(on: bool, this: *const List, words: Words) -> u32 {
+    let (count, at, offset) = (words[1] as u32, words[2] as u64, words[3] as u32);
+    record(on, this, SET_GRAPHICS_ROOT_32BIT_CONSTANTS, words, |r| {
+        let index = root_index(words[0])?;
+        if offset != 0 {
+            return None;
+        }
+        // The index means a parameter of the bound graphics root signature
+        // only, and must name constants that hold `count` dwords there.
+        let signature = r.graphics_root_signature()? as *const RootSignature;
+        // SAFETY: slot 34 records only root signatures this module made,
+        // typed and alive for the process.
+        let layout = unsafe { &*signature }.layout.as_ref()?;
+        match layout.parameters.get(index as usize)?.kind {
+            ParameterKind::Constants { count: held, .. } if count <= held => {}
+            _ => return None,
+        }
+        // The title reuses the buffer for every call: copy it now.
+        let bytes = counted(count, ROOT_CONSTANTS_MAX, ROOT_CONSTANT_BYTES, at)?;
+        let values = r.copy(&bytes).ok()?;
+        Some(Command::GraphicsRootConstants { index, values })
     })
 }
 
@@ -921,6 +955,135 @@ mod tests {
         );
     }
 
+    /// A root signature as the creator makes it, its parameters
+    /// `parameters`, alive for the process.
+    fn typed_root_signature(parameters: Vec<ParameterKind>) -> usize {
+        use anaconda_pipeline::root_signature::{Parameter, RootLayout, Version};
+        let layout = RootLayout {
+            version: Version::V1_0,
+            flags: 0,
+            parameters: parameters
+                .into_iter()
+                .map(|kind| Parameter {
+                    kind,
+                    visibility: 0,
+                })
+                .collect(),
+            static_samplers: Vec::new(),
+        };
+        address(Box::leak(Box::new(RootSignature {
+            object: Object::new(&VTABLES[ROOT_SIGNATURE_KIND]),
+            layout: Some(layout),
+        })))
+    }
+
+    fn constants(count: u32) -> ParameterKind {
+        use anaconda_pipeline::root_signature::Register;
+        ParameterKind::Constants {
+            register: Register { index: 0, space: 0 },
+            count,
+        }
+    }
+
+    /// A list with a root signature bound whose parameter 0 is a table and
+    /// parameter 1 four root constants, as the logged signature's shape.
+    fn with_constants() -> *const List {
+        let l = list();
+        let table = ParameterKind::Table(Vec::new());
+        let signature = typed_root_signature(vec![table, constants(4)]);
+        assert_eq!(graphics_root_signature(true, l, w(&[signature])), S_OK);
+        l
+    }
+
+    #[test]
+    fn root_constants_are_recorded_with_their_values() {
+        let l = with_constants();
+        let values = [0u32, 7, 9, 11];
+        let at = address(&values);
+        assert_eq!(graphics_root_constants(true, l, w(&[1, 2, at, 0])), S_OK);
+        // The whole parameter; the stack words after the offset and the
+        // offset's high dword are leftovers.
+        let junk_high = 0xdead_beef_0000_0000;
+        let words = w(&[1, 4, at, junk_high, 5, 6, 7, 8]);
+        assert_eq!(graphics_root_constants(true, l, words), S_OK);
+        let [_, Command::GraphicsRootConstants {
+            index: 1,
+            values: two,
+        }, Command::GraphicsRootConstants {
+            index: 1,
+            values: four,
+        }] = commands(l)[..]
+        else {
+            panic!("{:?}", commands(l));
+        };
+        let le = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        assert_eq!(bytes(l, two), le(&values[..2]));
+        assert_eq!(bytes(l, four), le(&values));
+    }
+
+    #[test]
+    fn bad_root_constants_are_not_served_and_mark_the_list() {
+        let values = [0u32; ROOT_CONSTANTS_MAX as usize + 1];
+        let at = address(&values);
+        let before = calls(SET_GRAPHICS_ROOT_32BIT_CONSTANTS);
+        let refused = [
+            // A table, an index past the signature, past the cap, too wide.
+            w(&[0, 2, at, 0]),
+            w(&[2, 2, at, 0]),
+            w(&[ROOT_PARAMETERS_MAX as usize, 2, at, 0]),
+            w(&[1 << 32 | 1, 2, at, 0]),
+            // No constants, more than the parameter holds, a null pointer,
+            // an offset.
+            w(&[1, 0, at, 0]),
+            w(&[1, 5, at, 0]),
+            w(&[1, 2, 0, 0]),
+            w(&[1, 2, at, 1]),
+        ];
+        for words in refused {
+            let l = with_constants();
+            assert_eq!(
+                graphics_root_constants(true, l, words),
+                E_NOTIMPL,
+                "{words:?}"
+            );
+            assert_eq!(commands(l).len(), 1, "{words:?}");
+            assert_eq!(marked(l).1, Some(SET_GRAPHICS_ROOT_32BIT_CONSTANTS));
+        }
+        // No graphics root signature bound, only a compute one.
+        let l = list();
+        let signature = typed_root_signature(vec![constants(4), constants(4)]);
+        assert_eq!(compute_root_signature(true, l, w(&[signature])), S_OK);
+        assert_eq!(
+            graphics_root_constants(true, l, w(&[1, 2, at, 0])),
+            E_NOTIMPL
+        );
+        // A signature whose blob was not read names no parameter.
+        let unread = Box::leak(Box::new(RootSignature {
+            object: Object::new(&VTABLES[ROOT_SIGNATURE_KIND]),
+            layout: None,
+        }));
+        let l = list();
+        assert_eq!(
+            graphics_root_signature(true, l, w(&[address(unread)])),
+            S_OK
+        );
+        assert_eq!(
+            graphics_root_constants(true, l, w(&[1, 2, at, 0])),
+            E_NOTIMPL
+        );
+        // A parameter as wide as the cap is taken, one past it is not.
+        let l = list();
+        let wide = typed_root_signature(vec![constants(ROOT_CONSTANTS_MAX + 1)]);
+        assert_eq!(graphics_root_signature(true, l, w(&[wide])), S_OK);
+        let max = ROOT_CONSTANTS_MAX as usize;
+        assert_eq!(graphics_root_constants(true, l, w(&[0, max, at, 0])), S_OK);
+        assert_eq!(
+            graphics_root_constants(true, l, w(&[0, max + 1, at, 0])),
+            E_NOTIMPL
+        );
+        assert!(calls(SET_GRAPHICS_ROOT_32BIT_CONSTANTS) >= before + 11);
+    }
+
     #[test]
     fn a_whole_target_clear_is_recorded_with_its_colour() {
         let l = list();
@@ -1278,6 +1441,7 @@ mod tests {
             SET_DESCRIPTOR_HEAPS,
             SET_COMPUTE_ROOT_SIGNATURE,
             SET_GRAPHICS_ROOT_SIGNATURE,
+            SET_GRAPHICS_ROOT_32BIT_CONSTANTS,
             IA_SET_VERTEX_BUFFERS,
             CLEAR_RENDER_TARGET_VIEW,
             DISPATCH,
@@ -1316,6 +1480,10 @@ mod tests {
         assert_eq!(
             slot(SET_GRAPHICS_ROOT_SIGNATURE),
             set_graphics_root_signature as *const ()
+        );
+        assert_eq!(
+            slot(SET_GRAPHICS_ROOT_32BIT_CONSTANTS),
+            set_graphics_root_constants as *const ()
         );
         assert_eq!(
             slot(CLEAR_RENDER_TARGET_VIEW),
