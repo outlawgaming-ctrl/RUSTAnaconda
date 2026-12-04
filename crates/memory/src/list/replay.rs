@@ -24,17 +24,17 @@
 //! bound ([`Unresolved::RootView`]), whose kind and size the recording
 //! does not hold, or with graphics root constants bound
 //! ([`Unresolved::RootConstants`]), which the replay's root signature has
-//! no parameter for. An indexed draw (slot 13) is refused for
-//! [`Unresolved::IndexBuffer`] once everything else decodes: slot 47,
-//! which binds the index buffer, is not served, so no recording names one.
+//! no parameter for. An indexed draw (slot 13) decodes as a draw does,
+//! then needs an index buffer bound (slot 47, [`Unresolved::IndexBuffer`])
+//! that holds its indices ([`Unresolved::IndexRange`]).
 //!
 //! Vertex buffer views are not decoded: no host consumer exists until the
 //! shader's memory and launch inputs are built (§9.9 steps 7 and 8).
 
 use super::{
-    draw_refusal, indexed_draw_refusal, u32_at, u64_at, Bound, Command, Recording, Span, Topology,
-    BLEND_FACTOR_BYTES, CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES, RENDER_TARGETS_MAX,
-    VIEWPORTS_MAX, VIEWPORT_BYTES, WORD_BYTES,
+    draw_refusal, indexed_draw_refusal, u32_at, u64_at, Bound, Command, IndexBuffer, Recording,
+    Span, Topology, BLEND_FACTOR_BYTES, CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES,
+    RENDER_TARGETS_MAX, VIEWPORTS_MAX, VIEWPORT_BYTES, WORD_BYTES,
 };
 use anaconda_pipeline::TOPOLOGY_TRIANGLE;
 
@@ -86,10 +86,13 @@ pub enum Unresolved {
     /// signature has no constants parameter and the translated shaders do
     /// not read them, so a draw would run without them.
     RootConstants,
-    /// An indexed draw with no index buffer bound: slot 47, which binds
-    /// one, is not served, so every indexed draw is refused for this once
-    /// the rest of it decodes.
+    /// An indexed draw with no index buffer bound (slot 47 was not
+    /// called in this list, or its last call passed a null view), or one
+    /// the host names no buffer for.
     IndexBuffer,
+    /// An indexed draw whose start index and indices reach past the bound
+    /// index buffer's size.
+    IndexRange,
     /// A dispatch: nothing replays compute work yet.
     Compute,
     /// This GPU replays nothing, or a host graphics call failed (logged).
@@ -145,6 +148,17 @@ pub struct Executed {
 }
 
 impl Executed {
+    /// Counts one draw the host `made`, or why not.
+    fn count_draw(&mut self, made: Result<Made, Unresolved>) {
+        match made {
+            Ok(made) => {
+                self.draws_made += 1;
+                self.draws_waited += u64::from(made.waited);
+            }
+            Err(why) => self.draws_refused.add(why),
+        }
+    }
+
     /// These counts after the host failed to submit its work or to see it
     /// finish: what it recorded is not shown to have been made (the GPU
     /// may have run some of it), so every made draw and clear is counted
@@ -166,7 +180,8 @@ impl Executed {
 pub struct Draw {
     /// The bound pipeline's description number.
     pub description: usize,
-    /// The vertices to draw, from vertex 0.
+    /// The vertices to draw, from vertex 0, or for an indexed draw the
+    /// indices, from its start index.
     pub vertices: u32,
     /// The instances: 0 or 1 ([`draw_refusal`] refuses more).
     pub instances: u32,
@@ -183,6 +198,19 @@ pub struct Draw {
     pub targets: Vec<u64>,
     /// The depth target's CPU descriptor handle, `None` for none.
     pub depth: Option<u64>,
+    /// For an indexed draw, its index buffer and start index; `None` for a
+    /// draw of vertices. The decode checked that the buffer holds the
+    /// indices.
+    pub indexed: Option<Indexed>,
+}
+
+/// The index buffer of an indexed [`Draw`] and where its indices start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Indexed {
+    /// The index buffer bound before the draw.
+    pub buffer: IndexBuffer,
+    /// The first index read, in indices.
+    pub start_index: u32,
 }
 
 /// A recorded clear of a whole render target.
@@ -261,26 +289,21 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host) -> Executed {
                     start_instance,
                 } => {
                     let numbers = [vertices, instances, start_vertex, start_instance];
-                    match decode_draw(recording, &bound, numbers).and_then(|d| host.draw(&d)) {
-                        Ok(made) => {
-                            executed.draws_made += 1;
-                            executed.draws_waited += u64::from(made.waited);
-                        }
-                        Err(why) => executed.draws_refused.add(why),
-                    }
+                    let made = decode_draw(recording, &bound, numbers).and_then(|d| host.draw(&d));
+                    executed.count_draw(made);
                 }
                 Command::DrawIndexed {
                     indices,
                     instances,
+                    start_index,
                     base_vertex,
                     start_instance,
-                    ..
-                } => executed.draws_refused.add(indexed_unresolved(
-                    recording,
-                    &bound,
-                    [indices, instances, start_instance],
-                    base_vertex,
-                )),
+                } => {
+                    let numbers = [indices, instances, start_index, start_instance];
+                    let made = decode_indexed(recording, &bound, numbers, base_vertex)
+                        .and_then(|d| host.draw(&d));
+                    executed.count_draw(made);
+                }
                 Command::ClearRenderTarget {
                     handle,
                     color,
@@ -373,27 +396,36 @@ fn decode_draw(
             .map(|h| u64_at(h, 0))
             .collect(),
         depth: targets.depth,
+        indexed: None,
     })
 }
 
-/// Why the indexed draw of `numbers` (indices, instances, start instance)
-/// from `base_vertex` cannot be made with `bound`: the first reason the
-/// draw's state gives, as for a draw, or else that no index buffer is
-/// bound. Its index buffer is the last thing missing, so the dump and the
+/// The indexed draw of `numbers` (indices, instances, start index, start
+/// instance) from `base_vertex` with the state `bound` holds in
+/// `recording`, or the first reason it cannot be decoded: the draw's
+/// reasons, as for a draw, then its index buffer's, so the dump and the
 /// counts name every other gap first.
-fn indexed_unresolved(
+fn decode_indexed(
     recording: &Recording,
     bound: &Bound,
-    [indices, instances, start_instance]: [u32; 3],
+    [indices, instances, start_index, start_instance]: [u32; 4],
     base_vertex: i32,
-) -> Unresolved {
+) -> Result<Draw, Unresolved> {
     if indexed_draw_refusal(bound, instances, base_vertex, start_instance).is_some() {
-        return Unresolved::State;
+        return Err(Unresolved::State);
     }
-    match decode_draw(recording, bound, [indices, instances, 0, start_instance]) {
-        Err(why) => why,
-        Ok(_) => Unresolved::IndexBuffer,
+    let draw = decode_draw(recording, bound, [indices, instances, 0, start_instance])?;
+    let buffer = bound.index_buffer.ok_or(Unresolved::IndexBuffer)?;
+    if !buffer.holds(start_index, indices) {
+        return Err(Unresolved::IndexRange);
     }
+    Ok(Draw {
+        indexed: Some(Indexed {
+            buffer,
+            start_index,
+        }),
+        ..draw
+    })
 }
 
 /// The clear of the whole target at `handle`, or why it cannot be decoded.
@@ -600,6 +632,7 @@ mod tests {
             Unresolved::RootView,
             Unresolved::RootConstants,
             Unresolved::IndexBuffer,
+            Unresolved::IndexRange,
             Unresolved::Compute,
             Unresolved::Host,
         ];
@@ -705,6 +738,7 @@ mod tests {
                 blend_factor: FACTOR,
                 targets: vec![TARGET],
                 depth: None,
+                indexed: None,
             }]
         );
         let bits = |v: &[f32; 6]| v.map(f32::to_bits);
@@ -896,10 +930,79 @@ mod tests {
         r
     }
 
+    /// An R16 index buffer of `size` bytes.
+    fn index_buffer(size: u32) -> IndexBuffer {
+        IndexBuffer {
+            address: 0x8000,
+            size,
+            format: super::super::IndexFormat::R16,
+        }
+    }
+
+    #[test]
+    fn an_indexed_draw_with_its_buffer_bound_reaches_the_host() {
+        // The fixture draws 6 indices from index 8: 28 bytes of R16.
+        let buffer = index_buffer(28);
+        let r = drawn_indexed(vec![Command::IndexBuffer(Some(buffer))], indexed(0, 0));
+        let mut host = Fake::default();
+        assert_eq!(replay(&[&r], &mut host).draws_made, 1);
+        let draw = &host.draws[0];
+        assert_eq!(
+            draw.indexed,
+            Some(Indexed {
+                buffer,
+                start_index: 8
+            })
+        );
+        assert_eq!((draw.vertices, draw.instances), (6, 1), "the indices");
+        // One byte short, and the last bind wins.
+        let short = drawn_indexed(
+            vec![Command::IndexBuffer(Some(index_buffer(27)))],
+            indexed(0, 0),
+        );
+        assert_eq!(refusal(&short), Unresolved::IndexRange);
+        let rebound = drawn_indexed(
+            vec![
+                Command::IndexBuffer(Some(index_buffer(27))),
+                Command::IndexBuffer(Some(buffer)),
+            ],
+            indexed(0, 0),
+        );
+        assert_eq!(replay(&[&rebound], &mut Fake::default()).draws_made, 1);
+        // A null view unbinds it, and a list inherits none.
+        let unbound = drawn_indexed(
+            vec![
+                Command::IndexBuffer(Some(buffer)),
+                Command::IndexBuffer(None),
+            ],
+            indexed(0, 0),
+        );
+        assert_eq!(refusal(&unbound), Unresolved::IndexBuffer);
+        let first = drawn_indexed(vec![Command::IndexBuffer(Some(buffer))], indexed(0, 0));
+        let second = drawn_indexed(Vec::new(), indexed(0, 0));
+        let executed = replay(&[&first, &second], &mut Fake::default());
+        assert_eq!(executed.draws_made, 1);
+        assert_eq!(executed.draws_refused.of(Unresolved::IndexBuffer), 1);
+        // A draw of vertices needs none.
+        let plain = drawn(|_| vec![Command::IndexBuffer(None)]);
+        let mut host = Fake::default();
+        assert_eq!(replay(&[&plain], &mut host).draws_made, 1);
+        assert_eq!(host.draws[0].indexed, None);
+    }
+
     #[test]
     fn an_indexed_draw_is_refused_for_its_index_buffer_last() {
         let whole = drawn_indexed(Vec::new(), indexed(0, 0));
         assert_eq!(refusal(&whole), Unresolved::IndexBuffer);
+        // The range is checked after the rest decodes.
+        let short = Command::IndexBuffer(Some(index_buffer(2)));
+        assert_eq!(
+            refusal(&drawn_indexed(
+                vec![short, Command::NoTopology],
+                indexed(0, 0)
+            )),
+            Unresolved::Topology
+        );
         // Every other reason is named over it, in the draw's order.
         assert_eq!(
             refusal(&drawn_indexed(Vec::new(), indexed(-1, 0))),

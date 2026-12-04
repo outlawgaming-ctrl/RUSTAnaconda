@@ -3,7 +3,7 @@
 //!
 //! A method is served only when a run settled its signature and run 63,
 //! run 68, run 69, run 78 or run 83 read its call site (§9.2): slots 12,
-//! 13, 14, 20, 21, 22, 23, 25, 32, 33, 34, 35, 40, 44, 48, 50 and 52. Each handler checks every argument and records one [`Command`];
+//! 13, 14, 20, 21, 22, 23, 25, 32, 33, 34, 35, 40, 44, 47, 48, 50 and 52. Each handler checks every argument and records one [`Command`];
 //! payloads passed by pointer are copied through [`title_bytes`] at call
 //! time. A failed check,
 //! or recording off (`ANACONDA_DRAW_REPLAY`, through
@@ -26,21 +26,22 @@
 use super::{
     increment, is_kind, trace, unserved, Heap, Object, Pipeline, RootSignature,
     CLEAR_RENDER_TARGET_VIEW, DISPATCH, DRAW_INDEXED_INSTANCED, DRAW_INSTANCED, HEAP_KIND,
-    IA_SET_PRIMITIVE_TOPOLOGY, IA_SET_VERTEX_BUFFERS, LIST_KIND, OM_SET_BLEND_FACTOR,
-    OM_SET_RENDER_TARGETS, PIPELINE_KIND, ROOT_SIGNATURE_KIND, RS_SET_SCISSOR_RECTS,
-    RS_SET_VIEWPORTS, SET_COMPUTE_ROOT_DESCRIPTOR_TABLE, SET_COMPUTE_ROOT_SIGNATURE,
-    SET_DESCRIPTOR_HEAPS, SET_GRAPHICS_ROOT_32BIT_CONSTANTS, SET_GRAPHICS_ROOT_SIGNATURE,
-    SET_GRAPHICS_ROOT_VIEW, SET_PIPELINE_STATE, S_OK,
+    IA_SET_INDEX_BUFFER, IA_SET_PRIMITIVE_TOPOLOGY, IA_SET_VERTEX_BUFFERS, LIST_KIND,
+    OM_SET_BLEND_FACTOR, OM_SET_RENDER_TARGETS, PIPELINE_KIND, ROOT_SIGNATURE_KIND,
+    RS_SET_SCISSOR_RECTS, RS_SET_VIEWPORTS, SET_COMPUTE_ROOT_DESCRIPTOR_TABLE,
+    SET_COMPUTE_ROOT_SIGNATURE, SET_DESCRIPTOR_HEAPS, SET_GRAPHICS_ROOT_32BIT_CONSTANTS,
+    SET_GRAPHICS_ROOT_SIGNATURE, SET_GRAPHICS_ROOT_VIEW, SET_PIPELINE_STATE, S_OK,
 };
 use super::{Resource, RESOURCE_KIND};
 use crate::shaders::title_bytes;
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::dump::Dumps;
 use anaconda_memory::list::{
-    self as recorded, Command, Recording, RenderTargets, Topology, BLEND_FACTOR_BYTES,
-    CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, DESCRIPTOR_HEAPS_MAX, DISPATCH_GROUPS_MAX, RECT_BYTES,
-    RENDER_TARGETS_MAX, ROOT_CONSTANTS_MAX, ROOT_CONSTANT_BYTES, ROOT_PARAMETERS_MAX,
-    VERTEX_BUFFER_VIEW_BYTES, VERTEX_INPUT_SLOTS, VIEWPORTS_MAX, VIEWPORT_BYTES,
+    self as recorded, Command, IndexBuffer, Recording, RenderTargets, Topology, BLEND_FACTOR_BYTES,
+    CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, DESCRIPTOR_HEAPS_MAX, DISPATCH_GROUPS_MAX,
+    INDEX_BUFFER_VIEW_BYTES, RECT_BYTES, RENDER_TARGETS_MAX, ROOT_CONSTANTS_MAX,
+    ROOT_CONSTANT_BYTES, ROOT_PARAMETERS_MAX, VERTEX_BUFFER_VIEW_BYTES, VERTEX_INPUT_SLOTS,
+    VIEWPORTS_MAX, VIEWPORT_BYTES,
 };
 use anaconda_native::with_run;
 use anaconda_pipeline::root_signature::ParameterKind;
@@ -586,6 +587,35 @@ fn pipeline_state(on: bool, this: *const List, words: Words) -> u32 {
         }
         described.map(Command::Pipeline)
     })
+}
+
+handler!(
+    /// Slot 47 (PC slot 43), `IASetIndexBuffer(*const
+    /// D3D12_INDEX_BUFFER_VIEW)` (run 83). Its one call site passes rdx
+    /// only: null, or a view it builds of an address, a size and one of two
+    /// formats.
+    set_index_buffer,
+    index_buffer
+);
+
+fn index_buffer(on: bool, this: *const List, words: Words) -> u32 {
+    let at = words[0] as u64;
+    record(on, this, IA_SET_INDEX_BUFFER, words, |_| {
+        index_view(at, gpu_region)
+    })
+}
+
+/// What a slot 47 call passing `at` records: an unbind for a null view;
+/// otherwise the view, read once now, when its format is one of the call
+/// site's two, its size is not 0 and `region` tracks its address.
+fn index_view(at: u64, region: impl Fn(u64) -> Option<(u64, u64)>) -> Option<Command> {
+    if at == 0 {
+        return Some(Command::IndexBuffer(None));
+    }
+    let view = title_bytes(at, INDEX_BUFFER_VIEW_BYTES as u64)?;
+    let buffer = IndexBuffer::of_view(&view)?;
+    region(buffer.address)?;
+    Some(Command::IndexBuffer(Some(buffer)))
 }
 
 handler!(
@@ -1555,6 +1585,62 @@ mod tests {
         assert_eq!(vertex_buffers(true, l, w(&[0, slots, at])), S_OK);
     }
 
+    /// One region, 0x1000 to 0x1200, is tracked.
+    fn region(address: u64) -> Option<(u64, u64)> {
+        (0x1000..0x1200)
+            .contains(&address)
+            .then_some((0x1000, 0x200))
+    }
+
+    #[test]
+    fn an_index_buffer_view_is_read_once_and_checked() {
+        let view = view_bytes(&[(0x1100, 0x60, 0x39)]);
+        let at = view.as_ptr() as u64;
+        let buffer = IndexBuffer {
+            address: 0x1100,
+            size: 0x60,
+            format: recorded::IndexFormat::R16,
+        };
+        assert_eq!(
+            index_view(at, region),
+            Some(Command::IndexBuffer(Some(buffer)))
+        );
+        assert_eq!(index_view(0, region), Some(Command::IndexBuffer(None)));
+        let r32 = view_bytes(&[(0x1100, 0x60, 0x2a)]);
+        assert!(index_view(r32.as_ptr() as u64, region).is_some());
+        for (address, size, format) in [
+            (0x1100, 0x60, 0x3e),
+            (0x1100, 0x60, 0),
+            (0x1100, 0, 0x39),
+            (0x1200, 0x60, 0x39),
+            (0, 0x60, 0x39),
+        ] {
+            let bad = view_bytes(&[(address, size, format)]);
+            assert_eq!(
+                index_view(bad.as_ptr() as u64, region),
+                None,
+                "{address:#x} {size:#x} {format:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_null_index_buffer_view_is_recorded_as_an_unbind_and_others_mark() {
+        let l = list();
+        assert_eq!(index_buffer(true, l, w(&[0])), S_OK);
+        assert_eq!(commands(l), [Command::IndexBuffer(None)]);
+        // No run is current, so no region is tracked: a view is not served.
+        let view = view_bytes(&[(0x1100, 0x60, 0x39)]);
+        let before = calls(IA_SET_INDEX_BUFFER);
+        assert_eq!(
+            index_buffer(true, l, w(&[view.as_ptr() as usize])),
+            E_NOTIMPL
+        );
+        assert!(calls(IA_SET_INDEX_BUFFER) > before);
+        assert_eq!(commands(l).len(), 1);
+        assert_eq!(marked(l).1, Some(IA_SET_INDEX_BUFFER));
+    }
+
     #[test]
     fn with_recording_off_every_served_slot_is_unserved_and_counted() {
         // No run is current in a test, so the vtable's handlers find
@@ -1577,6 +1663,7 @@ mod tests {
             SET_GRAPHICS_ROOT_SIGNATURE,
             SET_GRAPHICS_ROOT_32BIT_CONSTANTS,
             IA_SET_VERTEX_BUFFERS,
+            IA_SET_INDEX_BUFFER,
             CLEAR_RENDER_TARGET_VIEW,
             DISPATCH,
             IA_SET_PRIMITIVE_TOPOLOGY,
@@ -1598,6 +1685,7 @@ mod tests {
             draw_indexed_instanced as *const ()
         );
         assert_eq!(slot(IA_SET_VERTEX_BUFFERS), set_vertex_buffers as *const ());
+        assert_eq!(slot(IA_SET_INDEX_BUFFER), set_index_buffer as *const ());
         assert_eq!(slot(RS_SET_VIEWPORTS), set_viewports as *const ());
         assert_eq!(slot(RS_SET_SCISSOR_RECTS), set_scissor_rects as *const ());
         assert_eq!(slot(OM_SET_BLEND_FACTOR), set_blend_factor as *const ());

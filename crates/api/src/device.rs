@@ -229,6 +229,8 @@ const DRAW_INSTANCED: usize = trace::DRAW_LIKE;
 const DRAW_INDEXED_INSTANCED: usize = 13;
 /// `Dispatch(u32 x, u32 y, u32 z)` (run 78).
 const DISPATCH: usize = 14;
+/// `IASetIndexBuffer(*const D3D12_INDEX_BUFFER_VIEW)` (run 83).
+const IA_SET_INDEX_BUFFER: usize = trace::INDEX_BUFFER_LIKE;
 /// `IASetPrimitiveTopology(u32 topology)` (run 78).
 const IA_SET_PRIMITIVE_TOPOLOGY: usize = 20;
 /// `RSSetViewports(u32 count, *const D3D12_VIEWPORT)`.
@@ -1627,6 +1629,7 @@ const fn list_vtable() -> Vtable {
     v.0[OM_SET_BLEND_FACTOR] = list::set_blend_factor as *const ();
     v.0[SET_PIPELINE_STATE] = list::set_pipeline_state as *const ();
     v.0[IA_SET_VERTEX_BUFFERS] = list::set_vertex_buffers as *const ();
+    v.0[IA_SET_INDEX_BUFFER] = list::set_index_buffer as *const ();
     v.0[OM_SET_RENDER_TARGETS] = list::set_render_targets as *const ();
     v.0[SET_DESCRIPTOR_HEAPS] = list::set_descriptor_heaps as *const ();
     v.0[SET_COMPUTE_ROOT_SIGNATURE] = list::set_compute_root_signature as *const ();

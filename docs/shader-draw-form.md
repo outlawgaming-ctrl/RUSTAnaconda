@@ -529,7 +529,7 @@ run 63, run 68, run 69, run 78 or run 83:
 | Slot | Signature |
 |---|---|
 | list 12 | `DrawInstanced(u32 vertices, u32 instances, u32 start vertex, u32 start instance)`; call site read in run 69; a recorded draw that is not made counts `Hatch::DrawDropped` when its list is executed, or at the list's reset when no execute took it |
-| list 13 | `DrawIndexedInstanced(u32 indices, u32 instances, u32 start index, i32 base vertex, u32 start instance)`, the same slot as on the PC; call site read in run 83: one call site, the title's indexed-draw wrapper, which writes 32 bits of each argument, the last two as stack dwords whose high halves are old stack, and does not read a result; 14 logged calls from five frames and two lists agree; every value is taken and recorded as work; replay refuses a draw whose base vertex, instances or start instance the draw rules refuse (no logged call passes a base vertex other than 0), and refuses every other indexed draw because no index buffer is bound (slot 47 is not served), each counted `Hatch::DrawDropped` |
+| list 13 | `DrawIndexedInstanced(u32 indices, u32 instances, u32 start index, i32 base vertex, u32 start instance)`, the same slot as on the PC; call site read in run 83: one call site, the title's indexed-draw wrapper, which writes 32 bits of each argument, the last two as stack dwords whose high halves are old stack, and does not read a result; 14 logged calls from five frames and two lists agree; every value is taken and recorded as work; replay refuses a draw whose base vertex, instances or start instance the draw rules refuse (no logged call passes a base vertex other than 0), a draw with no index buffer bound (`Unresolved::IndexBuffer`), and a draw whose start index plus indices, times the index size, passes the bound buffer's size (`Unresolved::IndexRange`), each counted `Hatch::DrawDropped`; a draw that passes is issued as `IASetIndexBuffer` and `DrawIndexedInstanced` once the resolver names a host buffer for the index buffer's address |
 | list 14 | `Dispatch(u32 x, u32 y, u32 z)`; call site read in run 78: one vtable call site, a wrapper every caller goes through, which passes three 32-bit registers and no stack word, and whose callers cannot read a result; each count must be 1 to 65535; recorded as work and refused at replay, counted `Hatch::DrawDropped` as a draw is |
 | list 20 | `IASetPrimitiveTopology(u32 topology)`; call site read in run 78: one register, a zero-extended byte; served for the two values with logged calls only, a triangle list and the console's rectangle list (the console GPU's own primitive number, passed through); a call with any other value stays unserved and records that no topology is set, so no replayed draw uses the one set before it |
 | list 21 | `RSSetViewports(u32 count, *const D3D12_VIEWPORT)` |
@@ -542,6 +542,7 @@ run 63, run 68, run 69, run 78 or run 83:
 | list 35 | `SetComputeRootDescriptorTable(u32 index, u64 GPU descriptor handle)` (PC slot 31); call site read in run 78: one call, reached by two paths, the index a zero-extended byte, the handle a full 64-bit value, no other argument; the same function binds root views and constants through other slots, which tells the table from them; the index must be below 64 and, as a host-side guard, the table's first descriptor readable |
 | list 40 | `SetGraphicsRoot32BitConstants(u32 index, u32 count, *const u32, u32 offset)` (PC slot 36); call site read in run 83: one call site, the pre-draw flush, which passes the index and count as zero-extended bytes, a fixed context buffer, and the offset as a 32-bit 0 on the stack, skips the call for a count of 0 and does not read a result; 7 logged calls from five frames and two lists agree; served for offset 0 only, with a graphics root signature bound whose layout was read at its creation and whose parameter at the index is root constants holding at least the count (1 to 64); the constants are copied at the call; replay refuses a draw with root constants bound (`Unresolved::RootConstants`), as the replay's root signature has no constants parameter, counted `Hatch::DrawDropped` |
 | list 44 | a graphics root view, `(u32 index, u64 GPU virtual address)`; call site read in run 78: two arguments, the third register and the stack are leftovers; which kind of view it is (PC slot 40 would be a shader resource view) is the root signature's to say and is not proven, and the view's size is not passed, so the command is kind-neutral and a draw with one bound is refused; the index must be below 64 and the address not null |
+| list 47 | `IASetIndexBuffer(*const D3D12_INDEX_BUFFER_VIEW or null)` (PC slot 43); call site read in run 78: one call site, which passes rdx only, null when no index buffer is set, else a view it builds of `{u64 address, u32 size, u32 format}`, the format R32_UINT (0x2a) for 4-byte indices and R16_UINT (0x39) otherwise, and does not read a result; runs 83, 84 and 86 logged 18 calls from three frames, all from that site: the null ones and 8 with a view, each an R16_UINT view of one buffer per run whose size is not 0; a null view is recorded as an unbind; a view is read once at the call and served for the two formats only, a size above 0 and an address in a region the run's GPU memory tracks; any other view stays unserved and marks the list |
 | list 48 | `IASetVertexBuffers(u32 start, u32 count, *const D3D12_VERTEX_BUFFER_VIEW)` (PC slot 44); call site read in run 69, which always starts at slot 0 and passes at least one packed view, so only that form is served |
 | list 50 | `OMSetRenderTargets(u32 count, *const CPU handle, BOOL single range, *const CPU handle or null)` (PC slot 46) |
 | list 52 | `ClearRenderTargetView(CPU handle by value, *const [f32; 4], u32 rects, *const RECT)` (PC slot 48); call site read in run 68, which passes no rectangle, so only a whole-target clear is served |
@@ -583,7 +584,7 @@ still not served until its call site is read (§9.2 item 1). From slot 32 to
 | list 35 | PC 31 `SetComputeRootDescriptorTable` | `(u32, u64)` fits a root table, CBV, SRV or UAV alike; **proven by run 78 call site**: `(u32 index, u64 GPU descriptor handle)`; the title builds the table behind the handle, and binds root views and constants through other slots in the same function | Served. The root signature's parameter types. What the descriptors behind the handle hold. |
 | list 36 | PC 32 `SetGraphicsRootDescriptorTable` | **settled by run 62**: `(u32 index, u64 GPU descriptor handle)`; run 78 read both call sites: the same three arguments at each, the index set before the second site's call; not proven: every logged call comes from the first site (§9.2 item 2), and the size and layout of the table behind the handle are not known | A logged call from the second call site. The table's descriptor count and layout. The root signature's parameter types. |
 | list 44 | PC 40 `SetGraphicsRootShaderResourceView` | `(u32, u64)` fits a root table, CBV, SRV or UAV alike; **proven by run 78 call site**: `(u32 index, u64 GPU virtual address)`, the third register a leftover; the kind of view is not proven | Served as a kind-neutral root view. The root signature's parameter types, which give the kind. The view's byte size, which is not an argument. |
-| list 47 | PC 43 `IASetIndexBuffer` | open: it only ever passed a null view, which fits other one-argument methods too; run 68 read the call site, not proven: the non-null path's view is built outside the window read | The code that builds the view. A call with a view. |
+| list 47 | PC 43 `IASetIndexBuffer` | run 62 saw a null view only; run 68 read the call site, not proven; **proven by run 78 call site and run 83 calls**: `(*const D3D12_INDEX_BUFFER_VIEW or null)`, the view built at the site, with 8 logged calls passing one | Served for the call site's two formats. A logged R32_UINT view. Whether the address names a host buffer the replay can bind. |
 | list 48 | PC 44 `IASetVertexBuffers` | **settled by run 62**: `(u32 start, u32 count, *const D3D12_VERTEX_BUFFER_VIEW)`; **proven by run 69 call site**: one call site, start always 0, the count is the number of non-null views, packed with no gap, never 0 at the call | Served, start-0 form only. |
 | list 50 | PC 46 `OMSetRenderTargets` | **settled by run 62**: `(u32 count, *const CPU handle, BOOL single range, *const CPU handle or null)` | Served; call site read in run 63. What the descriptors behind the handles are. |
 | list 52 | PC 48 `ClearRenderTargetView` | **settled by run 62**: `(CPU handle by value, *const [f32; 4], u32 rects, *const RECT)`; **proven by run 68 call site** (no rectangles passed) | Served, whole-target form only. A call with rectangles. |
@@ -600,7 +601,7 @@ Run 62 found heaps, root signatures and render targets at console slots
 32, 33, 34 and 50, four slots after the PC's. It saw no call at the PC
 slots of the indexed draw (13), the descriptor heaps (28), the root
 signature (30), the index buffer (43) or the render targets (46), nor at
-queue slots 10 and 12. Slot 47 stays open: it has only ever passed a null view. Slot 24 is likely
+queue slots 10 and 12. Run 78 read slot 47's call site and run 83 logged it passing views, which proved it. Slot 24 is likely
 but not settled. Run 69's call site proved slot 12, and run 78's proved
 slots 14, 20, 35 and 44, queue slot 35 and device slot 70; it read slots
 36 and 146 too and did not prove them. The kind of view slot 44 binds
@@ -875,9 +876,11 @@ method is proven.
 - Whether slot 12 carries the scene's draws, and how many a frame makes.
   Run 69 proved its signature; it never saw the indexed draw (slot 13)
   called. Run 83 logged and proved slot 13; its draws' start indices look
-  like ranges of one index buffer (not proven), which no served call binds.
-- Where index buffers are bound, and which kind of root view slot 44
-  binds.
+  like ranges of one index buffer (not proven), which slot 47 binds.
+- Which host buffer an index buffer's address names: the replay's resolver
+  names none yet, so every indexed draw is refused for its index buffer.
+  No logged call passes an R32_UINT view.
+- Which kind of root view slot 44 binds.
 - How the console GPU makes the fourth corner of a rectangle list. Two
   dumped draws fit the fourth corner as first plus third minus second
   vertex; no picture has shown it.
@@ -939,7 +942,7 @@ Runs happen on the owner's machine, and their logs stay out of git.
    `GpuMemory::replays_lists` is added and answers false. No api edits.
    Proof: compiled and unit tested. Not run in the game.
 5. **List handlers (built for slots 12, 13, 14, 20, 21, 22, 23, 25, 32,
-   33, 34, 35, 40, 44, 48, 50 and 52).** A child
+   33, 34, 35, 40, 44, 47, 48, 50 and 52).** A child
    module of the device module (`device/list.rs`) holds the typed list and
    the proven state methods; the device module's close and reset handlers
    keep the recording and clear it. `ANACONDA_DRAW_REPLAY` is registered
@@ -963,15 +966,22 @@ Runs happen on the owner's machine, and their logs stay out of git.
    32-byte record are pure (`anaconda_memory::list::view`), the handler
    is the device module's `view` child, and it is served only while lists
    are recorded. Run 83 proved slot 13, the indexed draw: it records a
-   `DrawIndexed` with every value, and replay refuses it for its index
-   buffer (`Unresolved::IndexBuffer`) once the rest of it decodes, while
-   slot 47 is not served. Run 83 proved slot 40, graphics root
+   `DrawIndexed` with every value. Run 78's call site and run 83's calls
+   proved slot 47, the index buffer: a null view records an unbind
+   (`IndexBuffer(None)`), and a view is read once at the call and recorded
+   for R16_UINT or R32_UINT, a size above 0 and an address in a tracked
+   region; replay refuses an indexed draw with none bound
+   (`Unresolved::IndexBuffer`) or whose indices pass its size
+   (`Unresolved::IndexRange`), after every other reason, and the d3d12
+   replayer issues the rest as `IASetIndexBuffer` and
+   `DrawIndexedInstanced` with the host buffer its resolver names. The
+   draw dump prints the bound index buffer last. Run 83 proved slot 40, graphics root
    constants: a root signature object keeps the layout read from its
    blob, and the handler records a `GraphicsRootConstants` only for a
    root constants parameter of the bound graphics root signature that
    holds the count, at offset 0. Not served: slots 36 and 146, whose
-   run 78 call-site reads did not prove them; slots 24 and 47, which run
-   68 did not prove; and every slot §9.3 leaves open. The pipeline
+   run 78 call-site reads did not prove them; slot 24, which run 68 did
+   not prove; and every slot §9.3 leaves open. The pipeline
    command carries whether the host carries the pipeline's state (step 9).
    A pipeline with no description
    number (a compute pipeline, or a graphics pipeline whose draw entries
@@ -1066,8 +1076,10 @@ Runs happen on the owner's machine, and their logs stay out of git.
       prints no waited count yet.
     - In a run the resolver is `Unproven`. Every draw is refused: one with
       no topology set, under the rectangle list or with a root view bound
-      by the decode, one with root constants bound, and every indexed draw
-      for its index buffer; behind that, no host
+      by the decode, one with root constants bound, an indexed draw with no
+      index buffer bound or one too short for its indices, and every other
+      indexed draw because the resolver names no host index buffer; behind
+      that, no host
       pipeline is looked up by description number, no view creation is
       served, so no handle names a host view, and the memory, launch and
       stop buffers are not built (steps 8 and 12; step 7 gave the memory
