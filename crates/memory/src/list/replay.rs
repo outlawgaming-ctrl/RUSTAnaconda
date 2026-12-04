@@ -39,9 +39,24 @@
 //! A value write (slot 71) is the queue's to make at the execute, not
 //! replay's: replay skips it.
 //!
+//! A barrier (slot 146) is handed to the host in command order, record by
+//! record, between the draws and clears around it, and after a mark too: it
+//! reads no bound state, and skipping it would leave the host resource's
+//! state out of step with the title's for later lists. A record whose
+//! layouts have no host state is refused ([`Unresolved::Layout`]). A
+//! refused record leaves its resource out of step, which [`Stale`] keeps
+//! across lists and executes: every later record on that resource is
+//! refused ([`Unresolved::Barrier`]) until one moves the title's resource
+//! back to the layout the host's was left in, and while any resource is
+//! out of step every draw and clear that decodes whole is refused
+//! ([`Unresolved::Barrier`]). A barrier call that was not recorded
+//! ([`Command::LostBarrier`]) puts every resource out of step for good.
+//!
 //! Vertex buffer views are not decoded: no host consumer exists until the
 //! shader's memory and launch inputs are built (§9.9 steps 7 and 8).
 
+use super::barrier::TEXTURE_BARRIER_BYTES;
+use super::barrier::{host_barrier, HostBarrier, TextureBarrier, TEXTURE_BARRIERS_MAX};
 use super::target::{bound_targets, Target, TargetKind};
 use super::{
     draw_refusal, indexed_draw_refusal, u32_at, Bound, Command, IndexBuffer, Recording, RootView,
@@ -57,7 +72,8 @@ pub const VIEWPORT_BOUNDS_MIN: i32 = -32768;
 /// The highest viewport edge D3D12 takes (`D3D12_VIEWPORT_BOUNDS_MAX`).
 pub const VIEWPORT_BOUNDS_MAX: i32 = 32767;
 
-/// Why a recorded draw, clear or dispatch was not made. One reason each:
+/// Why a recorded draw, clear, dispatch or barrier was not made. One
+/// reason each:
 /// the first the decode finds, in this order, then the first the host
 /// gives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +143,16 @@ pub enum Unresolved {
     IndexRange,
     /// A dispatch: nothing replays compute work yet.
     Compute,
+    /// A barrier record whose layouts have no host state
+    /// ([`host_barrier`]).
+    Layout,
+    /// A barrier record whose resource the host names no resource for.
+    Resource,
+    /// A draw or clear while a resource is out of step ([`Stale`]): its
+    /// target may be in an unknown state. Or a barrier record on an
+    /// out-of-step resource, which the host would apply from the wrong
+    /// state.
+    Barrier,
     /// This GPU replays nothing, or a host graphics call failed (logged).
     Host,
 }
@@ -177,6 +203,10 @@ pub struct Executed {
     pub clears_refused: Tally,
     /// Dispatches not made, by reason. None is made yet.
     pub dispatches_refused: Tally,
+    /// Barrier records (slot 146) the host applied.
+    pub barriers_made: u64,
+    /// Barrier records not applied, by reason.
+    pub barriers_refused: Tally,
 }
 
 impl Executed {
@@ -193,16 +223,19 @@ impl Executed {
 
     /// These counts after the host failed to submit its work or to see it
     /// finish: what it recorded is not shown to have been made (the GPU
-    /// may have run some of it), so every made draw and clear is counted
-    /// refused for [`Unresolved::Host`], and none waited.
+    /// may have run some of it), so every made draw, clear and barrier is
+    /// counted refused for [`Unresolved::Host`], and none waited.
     pub fn host_failed(mut self) -> Executed {
         self.draws_refused
             .add_count(Unresolved::Host, self.draws_made);
         self.clears_refused
             .add_count(Unresolved::Host, self.clears_made);
+        self.barriers_refused
+            .add_count(Unresolved::Host, self.barriers_made);
         self.draws_made = 0;
         self.draws_waited = 0;
         self.clears_made = 0;
+        self.barriers_made = 0;
         self
     }
 }
@@ -264,6 +297,38 @@ pub struct Clear {
     pub color: [f32; 4],
 }
 
+/// Which host resources replay no longer knows to be in the state the
+/// title's barriers assume, because a barrier on them was not applied.
+/// One is kept per replayer, across its executes: a resource's state
+/// outlasts the list that set it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Stale {
+    /// Each out-of-step resource, by the title's object, with the layout the
+    /// host resource was left in: the before-layout of its first refused
+    /// record.
+    left: BTreeMap<u64, u32>,
+    /// A barrier on resources replay cannot name was not applied, so no
+    /// resource is known to be in step for the rest of the run.
+    lost: bool,
+}
+
+impl Stale {
+    /// Whether every host resource is in the state the title's barriers
+    /// assume.
+    pub fn in_step(&self) -> bool {
+        !self.lost && self.left.is_empty()
+    }
+}
+
+/// A recorded barrier record, decoded for a [`Host`] to apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Barrier {
+    /// The title's resource object, as the record names it.
+    pub resource: u64,
+    /// What the host makes of it.
+    pub kind: HostBarrier,
+}
+
 /// A draw the host made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Made {
@@ -271,12 +336,14 @@ pub struct Made {
     pub waited: bool,
 }
 
-/// What makes decoded draws and clears on a GPU, or says why not.
+/// What makes decoded draws, clears and barriers on a GPU, or says why not.
 pub trait Host {
     /// Makes `draw`.
     fn draw(&mut self, draw: &Draw) -> Result<Made, Unresolved>;
     /// Makes `clear`.
     fn clear(&mut self, clear: &Clear) -> Result<(), Unresolved>;
+    /// Applies `barrier`.
+    fn barrier(&mut self, barrier: &Barrier) -> Result<(), Unresolved>;
 }
 
 /// The host of a GPU that replays nothing: every call is refused for
@@ -291,12 +358,16 @@ impl Host for Refuses {
     fn clear(&mut self, _clear: &Clear) -> Result<(), Unresolved> {
         Err(Unresolved::Host)
     }
+
+    fn barrier(&mut self, _barrier: &Barrier) -> Result<(), Unresolved> {
+        Err(Unresolved::Host)
+    }
 }
 
-/// What a GPU that replays nothing makes of `lists`: every draw and clear
-/// that decodes whole is refused for [`Unresolved::Host`].
+/// What a GPU that replays nothing makes of `lists`: every draw, clear and
+/// barrier that decodes whole is refused for [`Unresolved::Host`].
 pub fn refuse_all(lists: &[&Recording]) -> Executed {
-    replay(lists, &mut Refuses)
+    replay(lists, &mut Refuses, &mut Stale::default())
 }
 
 /// What the present-like call reads back (§9.6). Its fields come with
@@ -305,10 +376,11 @@ pub fn refuse_all(lists: &[&Recording]) -> Executed {
 #[derive(Debug)]
 pub struct Frame {}
 
-/// Replays `lists` in order on `host` and counts what became of each draw
-/// and clear. Each list starts with nothing bound: a D3D12 list inherits
-/// no state from another.
-pub fn replay(lists: &[&Recording], host: &mut dyn Host) -> Executed {
+/// Replays `lists` in order on `host` and counts what became of each draw,
+/// clear and barrier. Each list starts with nothing bound: a D3D12 list
+/// inherits no state from another. `stale` carries which resources are out
+/// of step from the executes before, and is updated for the next.
+pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> Executed {
     let mut executed = Executed::default();
     for recording in lists {
         let mut bound = Bound::default();
@@ -331,7 +403,9 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host) -> Executed {
                     start_instance,
                 } => {
                     let numbers = [vertices, instances, start_vertex, start_instance];
-                    let made = decode_draw(recording, &bound, numbers).and_then(|d| host.draw(&d));
+                    let made = decode_draw(recording, &bound, numbers)
+                        .and_then(|d| in_step(stale, d))
+                        .and_then(|d| host.draw(&d));
                     executed.count_draw(made);
                 }
                 Command::DrawIndexed {
@@ -343,6 +417,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host) -> Executed {
                 } => {
                     let numbers = [indices, instances, start_index, start_instance];
                     let made = decode_indexed(recording, &bound, numbers, base_vertex)
+                        .and_then(|d| in_step(stale, d))
                         .and_then(|d| host.draw(&d));
                     executed.count_draw(made);
                 }
@@ -352,18 +427,102 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host) -> Executed {
                     rects,
                     view,
                 } => match decode_clear(recording, handle, [color, rects, view])
+                    .and_then(|c| in_step(stale, c))
                     .and_then(|c| host.clear(&c))
                 {
                     Ok(()) => executed.clears_made += 1,
                     Err(why) => executed.clears_refused.add(why),
                 },
                 Command::Dispatch { .. } => executed.dispatches_refused.add(Unresolved::Compute),
+                Command::Barrier(span) => {
+                    apply_barriers(recording, span, host, stale, &mut executed)
+                }
+                Command::LostBarrier => stale.lost = true,
                 _ => {}
             }
             bound.apply(command);
         }
     }
     executed
+}
+
+/// `decoded`, unless a resource is out of step.
+// shortcut: refuses every draw and clear while any resource is out of
+// step, as replay cannot tell which resource a target view lies on; narrow
+// it to the draws whose views lie on a stale resource once the resolver
+// maps a view to its resource.
+fn in_step<T>(stale: &Stale, decoded: T) -> Result<T, Unresolved> {
+    if !stale.in_step() {
+        return Err(Unresolved::Barrier);
+    }
+    Ok(decoded)
+}
+
+/// Hands each barrier record in `span` to `host`, in order, counts what
+/// became of it in `executed`, and notes in `stale` each resource a refused
+/// record leaves out of step.
+fn apply_barriers(
+    recording: &Recording,
+    span: Span,
+    host: &mut dyn Host,
+    stale: &mut Stale,
+    executed: &mut Executed,
+) {
+    let Ok(records) = elements(recording, span, TEXTURE_BARRIER_BYTES, TEXTURE_BARRIERS_MAX) else {
+        // The handler copies whole records only, so this is a span it did
+        // not make; it holds at least one record the host never sees, on
+        // resources it cannot name.
+        let records = (span.len / TEXTURE_BARRIER_BYTES).max(1) as u64;
+        executed
+            .barriers_refused
+            .add_count(Unresolved::Payload, records);
+        stale.lost = true;
+        return;
+    };
+    for record in records {
+        match apply_barrier(record, host, stale) {
+            Ok(()) => executed.barriers_made += 1,
+            Err(why) => executed.barriers_refused.add(why),
+        }
+    }
+}
+
+/// Applies one record on `host` when its resource is in step, and keeps
+/// `stale` up to date.
+fn apply_barrier(record: &[u8], host: &mut dyn Host, stale: &mut Stale) -> Result<(), Unresolved> {
+    let Some(barrier) = TextureBarrier::of_record(record) else {
+        stale.lost = true;
+        return Err(Unresolved::Payload);
+    };
+    let [before, after] = barrier.layout;
+    if stale.lost {
+        return Err(Unresolved::Barrier);
+    }
+    if let Some(&left) = stale.left.get(&barrier.resource) {
+        // The host resource stays where it was left: back in step once the
+        // title's comes back to it.
+        if left == after {
+            stale.left.remove(&barrier.resource);
+        }
+        return Err(Unresolved::Barrier);
+    }
+    let applied = host_barrier(&barrier)
+        .ok_or(Unresolved::Layout)
+        .and_then(|kind| {
+            host.barrier(&Barrier {
+                resource: barrier.resource,
+                kind,
+            })
+        });
+    match applied {
+        // After a host failure nothing more reaches the GPU: nothing is out
+        // of step on it.
+        Err(why) if why != Unresolved::Host && before != after => {
+            stale.left.insert(barrier.resource, before);
+        }
+        _ => {}
+    }
+    applied
 }
 
 /// The draw of `numbers` (vertices, instances, start vertex, start
@@ -567,6 +726,7 @@ fn scissor_valid(&[left, top, right, bottom]: &[i32; 4]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::barrier::tests::record;
     use super::super::fixtures::{indexed, le};
     use super::super::target::fixture::{
         depth_desc, entry, render_target_desc, texture_desc, COLOR_FORMAT, DEPTH_FORMAT,
@@ -576,6 +736,12 @@ mod tests {
     use super::*;
     use anaconda_pipeline::root_signature::Descriptor;
     use anaconda_pipeline::TOPOLOGY_LINE;
+
+    /// [`super::replay`] from every resource in step, as one execute of a
+    /// fresh replayer.
+    fn replay(lists: &[&Recording], host: &mut dyn Host) -> Executed {
+        super::replay(lists, host, &mut Stale::default())
+    }
 
     const DESCRIPTION: usize = 3;
     const TARGET: u64 = 0x100;
@@ -716,12 +882,17 @@ mod tests {
     struct Fake {
         draws: Vec<Draw>,
         clears: Vec<Clear>,
+        barriers: Vec<Barrier>,
+        /// Every call, in order: "draw", "clear" or "barrier".
+        calls: Vec<&'static str>,
         draw_answers: Vec<Result<Made, Unresolved>>,
         clear_answers: Vec<Result<(), Unresolved>>,
+        barrier_answers: Vec<Result<(), Unresolved>>,
     }
 
     impl Host for Fake {
         fn draw(&mut self, draw: &Draw) -> Result<Made, Unresolved> {
+            self.calls.push("draw");
             self.draws.push(draw.clone());
             let next = self.draws.len() - 1;
             let made = Ok(Made { waited: false });
@@ -729,9 +900,17 @@ mod tests {
         }
 
         fn clear(&mut self, clear: &Clear) -> Result<(), Unresolved> {
+            self.calls.push("clear");
             self.clears.push(*clear);
             let next = self.clears.len() - 1;
             self.clear_answers.get(next).copied().unwrap_or(Ok(()))
+        }
+
+        fn barrier(&mut self, barrier: &Barrier) -> Result<(), Unresolved> {
+            self.calls.push("barrier");
+            self.barriers.push(*barrier);
+            let next = self.barriers.len() - 1;
+            self.barrier_answers.get(next).copied().unwrap_or(Ok(()))
         }
     }
 
@@ -764,6 +943,9 @@ mod tests {
             Unresolved::IndexBuffer,
             Unresolved::IndexRange,
             Unresolved::Compute,
+            Unresolved::Layout,
+            Unresolved::Resource,
+            Unresolved::Barrier,
             Unresolved::Host,
         ];
         assert_eq!(all.len(), Unresolved::COUNT);
@@ -773,7 +955,219 @@ mod tests {
     }
 
     /// A list slot no handler serves.
-    const UNSERVED: usize = 146;
+    const UNSERVED: usize = 36;
+
+    /// A resource the barrier tests name.
+    const RESOURCE: u64 = 0x5000;
+
+    /// A barrier command of one record per layout pair, on [`RESOURCE`].
+    fn barrier(r: &mut Recording, layouts: &[[u32; 2]]) -> Command {
+        let bytes: Vec<u8> = layouts
+            .iter()
+            .flat_map(|&layout| record(RESOURCE, layout))
+            .collect();
+        Command::Barrier(r.copy(&bytes).unwrap())
+    }
+
+    fn transition(before: u32, after: u32) -> Barrier {
+        Barrier {
+            resource: RESOURCE,
+            kind: HostBarrier::Transition { before, after },
+        }
+    }
+
+    #[test]
+    fn barriers_reach_the_host_in_command_order() {
+        let mut r = bound();
+        let before = barrier(&mut r, &[[6, 2]]);
+        r.push(before);
+        r.push(DRAW);
+        let after = barrier(&mut r, &[[2, 6], [3, 3]]);
+        r.push(after);
+        let mut host = Fake::default();
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(host.calls, ["barrier", "draw", "barrier", "barrier"]);
+        assert_eq!(
+            host.barriers,
+            [
+                transition(0xc0, 0x4),
+                transition(0x4, 0xc0),
+                Barrier {
+                    resource: RESOURCE,
+                    kind: HostBarrier::Unordered
+                },
+            ],
+            "two records, in record order"
+        );
+        assert_eq!((executed.barriers_made, executed.draws_made), (3, 1));
+        assert_eq!(executed.barriers_refused, Tally::default());
+    }
+
+    #[test]
+    fn a_refused_barrier_refuses_the_work_after_it_until_back_in_step() {
+        let mut r = bound();
+        let whole = clear(&mut r, &[]);
+        r.push(whole);
+        r.push(DRAW);
+        // An unmapped layout: the second record; the first is applied and
+        // the host resource is left in render target.
+        let unmapped = barrier(&mut r, &[[6, 2], [2, 0x1f]]);
+        r.push(unmapped);
+        r.push(DRAW);
+        r.push(indexed(0, 0));
+        r.push(whole);
+        // A draw that does not decode keeps its own reason.
+        r.push(Command::NoPipeline);
+        r.push(DRAW);
+        // The refusal outlasts the list.
+        let other = drawn(|_| Vec::new());
+        let mut host = Fake::default();
+        let mut stale = Stale::default();
+        let executed = super::replay(&[&r, &other], &mut host, &mut stale);
+        assert_eq!(executed.barriers_made, 1);
+        assert_eq!(executed.barriers_refused.of(Unresolved::Layout), 1);
+        assert_eq!(executed.barriers_refused.total(), 1);
+        assert_eq!(executed.draws_made, 1, "the one before");
+        assert_eq!(executed.clears_made, 1);
+        // The indexed draw has no index buffer: refused for it, decoded
+        // before the barrier is checked.
+        assert_eq!(executed.draws_refused.of(Unresolved::Barrier), 2);
+        assert_eq!(executed.draws_refused.of(Unresolved::IndexBuffer), 1);
+        assert_eq!(executed.draws_refused.of(Unresolved::State), 1);
+        assert_eq!(executed.clears_refused.of(Unresolved::Barrier), 1);
+        assert_eq!(host.calls, ["clear", "draw", "barrier"]);
+        assert!(!stale.in_step());
+
+        // The next execute: a record on the stale resource that does not
+        // bring it back is refused without reaching the host, and so is
+        // the work after it.
+        let mut r = bound();
+        let onward = barrier(&mut r, &[[0x1f, 6]]);
+        r.push(onward);
+        r.push(DRAW);
+        let mut host = Fake::default();
+        let executed = super::replay(&[&r], &mut host, &mut stale);
+        assert!(host.calls.is_empty(), "{:?}", host.calls);
+        assert_eq!(executed.barriers_refused.of(Unresolved::Barrier), 1);
+        assert_eq!(executed.draws_refused.of(Unresolved::Barrier), 1);
+        assert!(!stale.in_step());
+
+        // One that moves the title's resource back to where the host's was
+        // left is not applied (counted), and the work after it is made.
+        let mut r = bound();
+        r.push(DRAW);
+        let back = barrier(&mut r, &[[6, 2]]);
+        r.push(back);
+        r.push(DRAW);
+        let again = barrier(&mut r, &[[2, 6]]);
+        r.push(again);
+        let mut host = Fake::default();
+        let executed = super::replay(&[&r], &mut host, &mut stale);
+        assert!(stale.in_step());
+        assert_eq!(executed.barriers_refused.of(Unresolved::Barrier), 1);
+        assert_eq!(executed.draws_refused.of(Unresolved::Barrier), 1);
+        assert_eq!(executed.draws_made, 1);
+        assert_eq!(host.barriers, [transition(0x4, 0xc0)]);
+        assert_eq!(host.calls, ["draw", "barrier"]);
+
+        // A barrier the host refuses leaves its resource out of step too.
+        let mut r = bound();
+        let applied = barrier(&mut r, &[[6, 2]]);
+        r.push(applied);
+        r.push(DRAW);
+        let mut host = Fake {
+            barrier_answers: vec![Err(Unresolved::Resource)],
+            ..Fake::default()
+        };
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(executed.barriers_refused.of(Unresolved::Resource), 1);
+        assert_eq!(executed.draws_refused.of(Unresolved::Barrier), 1);
+        assert!(host.draws.is_empty());
+    }
+
+    #[test]
+    fn a_refused_barrier_that_changes_no_layout_or_fails_the_host_leaves_nothing_stale() {
+        let mut r = bound();
+        let unchanged = barrier(&mut r, &[[2, 2]]);
+        r.push(unchanged);
+        r.push(DRAW);
+        let mut stale = Stale::default();
+        let executed = super::replay(&[&r], &mut Fake::default(), &mut stale);
+        assert_eq!(executed.barriers_refused.of(Unresolved::Layout), 1);
+        assert_eq!(executed.draws_made, 1);
+        assert!(stale.in_step());
+        // After a host failure the host refuses the draws itself.
+        let executed = super::replay(&[&r], &mut Refuses, &mut stale);
+        assert!(stale.in_step());
+        assert_eq!(executed.draws_refused.of(Unresolved::Host), 1);
+    }
+
+    #[test]
+    fn a_barrier_not_recorded_puts_every_resource_out_of_step_for_good() {
+        let mut r = bound();
+        r.push(DRAW);
+        r.mark(UNSERVED);
+        r.push(Command::LostBarrier);
+        let mut stale = Stale::default();
+        let executed = super::replay(&[&r], &mut Fake::default(), &mut stale);
+        assert_eq!(executed.draws_made, 1, "the draw before it");
+        assert!(!stale.in_step());
+        let mut r = bound();
+        let any = barrier(&mut r, &[[6, 2]]);
+        r.push(any);
+        r.push(DRAW);
+        let mut host = Fake::default();
+        let executed = super::replay(&[&r], &mut host, &mut stale);
+        assert!(host.calls.is_empty());
+        assert_eq!(executed.barriers_refused.of(Unresolved::Barrier), 1);
+        assert_eq!(executed.draws_refused.of(Unresolved::Barrier), 1);
+        // So does a span that is not whole records.
+        let mut stale = Stale::default();
+        let mut r = Recording::new();
+        let ragged = r.copy(&[0; TEXTURE_BARRIER_BYTES + 1]).unwrap();
+        r.push(Command::Barrier(ragged));
+        super::replay(&[&r], &mut Fake::default(), &mut stale);
+        assert!(!stale.in_step());
+    }
+
+    #[test]
+    fn a_barrier_after_a_mark_is_still_applied() {
+        let mut r = bound();
+        r.mark(UNSERVED);
+        let after = barrier(&mut r, &[[2, 6]]);
+        r.push(after);
+        r.push(DRAW);
+        let mut host = Fake::default();
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(host.barriers, [transition(0x4, 0xc0)]);
+        assert_eq!(executed.barriers_made, 1);
+        assert_eq!(executed.draws_refused.of(Unresolved::Marked), 1);
+    }
+
+    #[test]
+    fn a_bad_barrier_span_or_record_is_refused_as_its_payload() {
+        let mut r = Recording::new();
+        let ragged = r.copy(&[0; TEXTURE_BARRIER_BYTES + 1]).unwrap();
+        r.push(Command::Barrier(ragged));
+        let too_many = vec![[6, 2]; TEXTURE_BARRIERS_MAX as usize + 1];
+        let over = barrier(&mut r, &too_many);
+        r.push(over);
+        let mut flagged = record(RESOURCE, [6, 2]);
+        flagged[super::super::barrier::FLAGS_AT] = 1;
+        let flagged = r.copy(&flagged).unwrap();
+        r.push(Command::Barrier(flagged));
+        let mut host = Fake::default();
+        let executed = replay(&[&r], &mut host);
+        assert!(host.barriers.is_empty());
+        let records = 1 + TEXTURE_BARRIERS_MAX as u64 + 1 + 1;
+        assert_eq!(executed.barriers_refused.of(Unresolved::Payload), records);
+        // The cap itself is taken.
+        let mut r = Recording::new();
+        let most = barrier(&mut r, &vec![[6, 2]; TEXTURE_BARRIERS_MAX as usize]);
+        r.push(most);
+        let executed = replay(&[&r], &mut Fake::default());
+        assert_eq!(executed.barriers_made, TEXTURE_BARRIERS_MAX as u64);
+    }
 
     #[test]
     fn a_call_not_recorded_refuses_the_work_after_it_first() {
@@ -1697,9 +2091,12 @@ mod tests {
         let whole = clear(&mut first, &[]);
         first.push(whole);
         let second = drawn(|_| Vec::new());
+        let applied = barrier(&mut first, &[[6, 2], [2, 6]]);
+        first.push(applied);
         let executed = refuse_all(&[&first, &second]);
         assert_eq!(executed.draws_refused.of(Unresolved::Host), 2);
         assert_eq!(executed.clears_refused.of(Unresolved::Host), 1);
+        assert_eq!(executed.barriers_refused.of(Unresolved::Host), 2);
         assert_eq!(
             (
                 executed.draws_made,
@@ -1742,6 +2139,7 @@ mod tests {
             draws_made: 3,
             draws_waited: 2,
             clears_made: 1,
+            barriers_made: 4,
             ..Executed::default()
         };
         executed.draws_refused.add(Unresolved::State);
@@ -1756,5 +2154,7 @@ mod tests {
         assert_eq!(failed.clears_refused.of(Unresolved::Host), 1);
         assert_eq!(failed.clears_refused.of(Unresolved::Rectangles), 1);
         assert_eq!(failed.draws_refused.total(), 4);
+        assert_eq!(failed.barriers_made, 0);
+        assert_eq!(failed.barriers_refused.of(Unresolved::Host), 4);
     }
 }

@@ -264,6 +264,10 @@ const CLEAR_RENDER_TARGET_VIEW: usize = 52;
 /// (run 88). PC candidate by meaning, not by slot: `WriteBufferImmediate`
 /// (PC slot 66).
 const WRITE_VALUE: usize = 71;
+/// The enhanced barrier, `(u32 group count, *const D3D12_BARRIER_GROUP)`,
+/// read from its call site's registers (run 68, run 78) and its logged
+/// records (run 86); run 88 read the record shape at both call sites.
+const BARRIER: usize = 146;
 /// The console's frame pacing, read from run 26's call sites:
 /// `(output, interval in microseconds, period in intervals, flags)` (the
 /// title passes 33 333 us, a 30 Hz interval, with period 3 or 2), then
@@ -343,7 +347,7 @@ fn not_served(
         let words = trace::words(&args);
         let line = trace::call_line(frame, KINDS[kind], n, this, &trace::thread(), &words);
         eprintln!("[graphics] {line} not served, callers {}", callers());
-        if kind == LIST_KIND && n == trace::BARRIER_LIKE {
+        if kind == LIST_KIND && n == BARRIER {
             for line in trace::barrier_lines(args[0] as u32, args[1] as u64, trace::read) {
                 eprintln!("[graphics] frame {frame}: list {this:#x} method {n} {line}");
             }
@@ -1697,6 +1701,7 @@ const fn list_vtable() -> Vtable {
     v.0[SET_COMPUTE_ROOT_DESCRIPTOR_TABLE] = list::set_compute_root_descriptor_table as *const ();
     v.0[SET_GRAPHICS_ROOT_VIEW] = list::set_graphics_root_view as *const ();
     v.0[WRITE_VALUE] = list::write_value as *const ();
+    v.0[BARRIER] = list::barrier as *const ();
     v
 }
 

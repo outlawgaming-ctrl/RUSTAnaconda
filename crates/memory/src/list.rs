@@ -13,13 +13,17 @@
 //! and 50, whose call sites run 63 read, 32, 33, 34 and 52, whose call
 //! sites run 68 read, 12 and 48, whose call sites run 69 read, 14, 20,
 //! 35 and 44, whose call sites run 78 read, 13, 40 and 47, whose call
-//! sites run 83 read, and 71, whose call site run 88 read; the others are not
-//! served until their call site is read (§9.2).
+//! sites run 83 read, and 71, whose call site run 88 read; 146, whose
+//! record shape at the call site run 88 read (it is served only behind
+//! the recording switch, and its buffer group and layout 0x1f stay refused
+//! and counted until a later PR); the others are not served until their
+//! call site is read (§9.2).
 
 use anaconda_pipeline::root_signature::Descriptor;
 use std::collections::BTreeMap;
 use std::fmt;
 
+pub mod barrier;
 pub mod dump;
 pub mod replay;
 pub mod target;
@@ -368,6 +372,15 @@ pub enum Command {
     /// is executed (run 88). It binds nothing and is not draw work: the
     /// queue makes it from [`Recording::writes`], replay skips it.
     WriteValue { address: u64, value: u32 },
+    /// Slot 146, `Barrier(u32 group count, *const D3D12_BARRIER_GROUP)`:
+    /// the one texture group's records,
+    /// [`barrier::TEXTURE_BARRIER_BYTES`] each, copied at the call. It
+    /// binds nothing and is not draw work: replay applies it in order.
+    Barrier(Span),
+    /// Slot 146 was called and not recorded (it also marks the list): a
+    /// barrier on resources replay cannot name, so from here on no host
+    /// resource is known to be in the state the title's barriers assume.
+    LostBarrier,
 }
 
 /// Why a payload was not copied.
@@ -485,6 +498,16 @@ impl Recording {
             Command::WriteValue { address, value } => Some((address, value)),
             _ => None,
         })
+    }
+
+    /// How many barrier records (slot 146) are recorded, whether or not
+    /// they come after the mark: replay applies a barrier either way.
+    pub fn barriers(&self) -> u64 {
+        let records = |c: &Command| match *c {
+            Command::Barrier(span) => (span.len / barrier::TEXTURE_BARRIER_BYTES) as u64,
+            _ => 0,
+        };
+        self.commands.iter().map(records).sum()
     }
 
     /// The bytes `span` names, or `None` when it reaches past the arena.
@@ -635,6 +658,8 @@ impl Bound {
             Command::RenderTargets(targets) => self.render_targets = targets,
             Command::ClearRenderTarget { .. }
             | Command::WriteValue { .. }
+            | Command::Barrier(_)
+            | Command::LostBarrier
             | Command::Draw { .. }
             | Command::DrawIndexed { .. }
             | Command::Dispatch { .. } => {}
@@ -854,6 +879,23 @@ mod tests {
         });
         assert_eq!(Bound::fold(r.commands()), before);
         assert_eq!(r.work(), 0);
+    }
+
+    #[test]
+    fn a_barrier_binds_nothing_is_not_work_and_counts_its_records() {
+        let (mut r, bound) = drawable();
+        let one = r.copy(&[0; barrier::TEXTURE_BARRIER_BYTES]).unwrap();
+        let two = r.copy(&[0; 2 * barrier::TEXTURE_BARRIER_BYTES]).unwrap();
+        let mut after = bound.clone();
+        after.apply(Command::Barrier(one));
+        assert_eq!(after, bound);
+        r.mark(70);
+        r.push(Command::Barrier(one));
+        r.push(Command::Barrier(two));
+        assert_eq!(r.work(), 0);
+        assert_eq!(r.barriers(), 3, "marked or not");
+        r.clear();
+        assert_eq!(r.barriers(), 0);
     }
 
     #[test]

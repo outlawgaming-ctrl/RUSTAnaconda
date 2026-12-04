@@ -6,6 +6,7 @@
 use super::{
     CLOSES_WITH_FIELDS, DEVICE_KIND, KINDS, LIST_KIND, QUEUE_KIND, SLOTS, UNMET_WAITS, VTABLES,
 };
+use anaconda_memory::list::barrier::{GROUP_BYTES, GROUP_RECORDS_AT, TEXTURE_BARRIER_BYTES};
 use anaconda_memory::list::dump::located;
 use anaconda_memory::list::{u32_at, u64_at};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -48,20 +49,9 @@ const VIEW_CREATIONS: [usize; 5] = [18, 19, 20, 21, 24];
 /// and the first [`LOGGED`] calls cannot say which handles they fill.
 const VIEW_CREATIONS_LOGGED: u32 = 256;
 
-/// The list method read as the enhanced barrier, `(u32 group count,
-/// *const group)` (first-draw plan, list 146).
-pub(super) const BARRIER_LIKE: usize = 146;
-
-/// Bytes of one barrier group: type, barrier count, then the pointer to
-/// its records.
-const BARRIER_GROUP_BYTES: usize = 16;
-
-/// Where a barrier group holds the pointer to its records.
-const BARRIER_RECORDS_AT: usize = 8;
-
 /// Bytes printed from behind a group's records pointer: two texture
 /// barriers, as the logged groups count one or two.
-const BARRIER_RECORD_BYTES: usize = 128;
+const BARRIER_RECORD_BYTES: usize = 2 * TEXTURE_BARRIER_BYTES;
 
 /// Groups of one barrier call whose records are printed; the rest are
 /// counted.
@@ -317,19 +307,16 @@ pub(super) fn barrier_lines(
     if shown == 0 {
         return vec!["no barrier groups".to_string()];
     }
-    let Some(bytes) = read(groups, shown as usize * BARRIER_GROUP_BYTES) else {
+    let Some(bytes) = read(groups, shown as usize * GROUP_BYTES) else {
         return vec![format!("barrier groups {}", pointee(groups, None))];
     };
     let mut lines: Vec<String> = bytes
-        .chunks_exact(BARRIER_GROUP_BYTES)
+        .chunks_exact(GROUP_BYTES)
         .enumerate()
         .map(|(i, group)| {
             let word = |at: usize| u32::from_le_bytes(group[at..at + 4].try_into().unwrap());
-            let records = u64::from_le_bytes(
-                group[BARRIER_RECORDS_AT..BARRIER_GROUP_BYTES]
-                    .try_into()
-                    .unwrap(),
-            );
+            let records =
+                u64::from_le_bytes(group[GROUP_RECORDS_AT..GROUP_BYTES].try_into().unwrap());
             let behind = read(records, BARRIER_RECORD_BYTES);
             format!(
                 "barrier group {i}: type {}, {} barriers, records {}",
@@ -687,7 +674,7 @@ mod tests {
         assert_eq!(lines, ["barrier groups 0x100: unreadable"]);
         assert_eq!(
             asked.into_inner(),
-            [(0x100, BARRIER_GROUPS_LOGGED as usize * BARRIER_GROUP_BYTES)]
+            [(0x100, BARRIER_GROUPS_LOGGED as usize * GROUP_BYTES)]
         );
         // Readable groups: the shown ones, then the rest counted.
         let groups = |address, len: usize| (address == 0x100).then(|| vec![0; len]);

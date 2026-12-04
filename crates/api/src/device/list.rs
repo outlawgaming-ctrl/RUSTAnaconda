@@ -4,7 +4,9 @@
 //! A method is served only when a run settled its signature and run 63,
 //! run 68, run 69, run 78, run 83 or run 88 read its call site (§9.2): slots
 //! 12, 13, 14, 20, 21, 22, 23, 25, 32, 33, 34, 35, 40, 44, 47, 48, 50, 52
-//! and 71. Each handler checks every argument and records one [`Command`];
+//! and 71, and slot 146, whose record shape at the call site run 88 read (run 86
+//! logged its records; its buffer group and layout 0x1f stay refused and
+//! counted until a later PR). Each handler checks every argument and records one [`Command`];
 //! payloads passed by pointer are copied through [`title_bytes`] at call
 //! time. A failed check,
 //! or recording off (`ANACONDA_DRAW_REPLAY`, through
@@ -22,10 +24,14 @@
 //! reset, so each recorded draw or dispatch that is not made is counted
 //! once. Slot 71's value writes are the queue's to make at the execute;
 //! writes in a recording reset before any execute took it are counted
-//! `Hatch::GraphicsNotServed` at the reset.
+//! `Hatch::GraphicsNotServed` at the reset. Slot 146's barrier records are
+//! replayed in order; each one the host does not apply counts
+//! `Hatch::BarrierNotApplied` at the execute, and each in a recording reset
+//! before any execute took it, at the reset.
 //! The first draws of each pipeline description are dumped with the state
 //! bound before them (§9.9 step 6, [`recorded::dump`]).
 
+use super::BARRIER;
 use super::{
     increment, is_kind, trace, unserved, Heap, Object, Pipeline, RootSignature,
     CLEAR_RENDER_TARGET_VIEW, DISPATCH, DRAW_INDEXED_INSTANCED, DRAW_INSTANCED, HEAP_KIND,
@@ -37,6 +43,10 @@ use super::{
 };
 use crate::shaders::{title_bytes, title_writable};
 use anaconda_measure::{Hatch, HatchTally};
+use anaconda_memory::list::barrier::{
+    BarrierGroup, TextureBarrier, GROUPS_SERVED, GROUP_BYTES, TEXTURE_BARRIERS_MAX,
+    TEXTURE_BARRIER_BYTES, TEXTURE_GROUP,
+};
 use anaconda_memory::list::dump::Dumps;
 use anaconda_memory::list::target::{TargetView, ENTRY_BYTES};
 use anaconda_memory::list::u64_at;
@@ -73,6 +83,9 @@ pub(super) struct Recorded {
     /// The value writes (slot 71) the recording held when an execute last
     /// took it, since the last reset: the execute made them.
     executed_writes: u64,
+    /// The barrier records (slot 146) the recording held when an execute
+    /// last took it, since the last reset: the execute counted them.
+    executed_barriers: u64,
     /// The value of the last slot 20 call when lists are recorded, while
     /// it is one slot 20 does not serve: the draws after it are logged
     /// (§9.2 evidence).
@@ -84,6 +97,7 @@ impl Recorded {
     pub(super) fn mark_executed(&mut self) {
         self.executed = self.recording.work();
         self.executed_writes = self.recording.writes().count() as u64;
+        self.executed_barriers = self.recording.barriers();
     }
 }
 
@@ -128,22 +142,39 @@ impl List {
     /// Empties the recording for the list's reset and returns the draws
     /// and dispatches it held that no execute took.
     pub(super) fn reset(&self) -> u64 {
-        self.reset_dropped().0
+        self.reset_dropped().work
     }
 
-    /// Empties the recording for the list's reset and returns the draws
-    /// and dispatches, then the value writes, it held that no execute took.
-    fn reset_dropped(&self) -> (u64, u64) {
+    /// Empties the recording for the list's reset and returns what it held
+    /// that no execute took.
+    fn reset_dropped(&self) -> Dropped {
         let mut recorded = self.recording();
-        let work = recorded.work().saturating_sub(recorded.executed);
         let writes = recorded.writes().count() as u64;
-        let writes = writes.saturating_sub(recorded.executed_writes);
+        let dropped = Dropped {
+            work: recorded.work().saturating_sub(recorded.executed),
+            writes: writes.saturating_sub(recorded.executed_writes),
+            barriers: recorded
+                .barriers()
+                .saturating_sub(recorded.executed_barriers),
+        };
         recorded.clear();
         recorded.executed = 0;
         recorded.executed_writes = 0;
+        recorded.executed_barriers = 0;
         recorded.unserved_topology = None;
-        (work, writes)
+        dropped
     }
+}
+
+/// What a list's reset dropped: recorded, and taken by no execute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Dropped {
+    /// Draws and dispatches.
+    work: u64,
+    /// Value writes (slot 71).
+    writes: u64,
+    /// Barrier records (slot 146).
+    barriers: u64,
 }
 
 /// Empties the recording of the list `this`, for its reset. Work no
@@ -158,25 +189,37 @@ pub(super) fn clear(this: *const List) {
     }
 }
 
-/// Resets the list `this` and counts in `hatches` the work and the value
-/// writes no execute took.
-fn cleared(hatches: &HatchTally, this: *const List) {
+/// Resets the list `this` and counts in `hatches` the work, the value
+/// writes and the barrier records no execute took.
+pub(super) fn cleared(hatches: &HatchTally, this: *const List) {
     // SAFETY: a list this module made, alive for the process.
-    let (work, writes) = unsafe { &*this }.reset_dropped();
-    count_dropped(hatches, work);
-    count(hatches, Hatch::GraphicsNotServed, writes);
+    let dropped = unsafe { &*this }.reset_dropped();
+    count_dropped(hatches, dropped.work);
+    count(hatches, Hatch::GraphicsNotServed, dropped.writes);
+    count_unapplied(hatches, dropped.barriers);
 }
 
 /// Marks the recording of the list `this`: method `slot` was called and
-/// not recorded, so replay refuses the work after it (§9.9 step 11).
+/// not recorded, so replay refuses the work after it (§9.9 step 11). A
+/// barrier call (slot 146) is also recorded as lost, since its effect on
+/// resource states outlasts the list.
 pub(super) fn mark(this: *const List, slot: usize) {
     // SAFETY: a list this module made, alive for the process.
-    unsafe { &*this }.recording().mark(slot);
+    let mut recording = unsafe { &*this }.recording();
+    recording.mark(slot);
+    if slot == BARRIER {
+        recording.push(Command::LostBarrier);
+    }
 }
 
 /// Counts `work` draws or dispatches that were recorded and not made.
 pub(super) fn count_dropped(hatches: &HatchTally, work: u64) {
     count(hatches, Hatch::DrawDropped, work);
+}
+
+/// Counts `records` barrier records that were recorded and not applied.
+pub(super) fn count_unapplied(hatches: &HatchTally, records: u64) {
+    count(hatches, Hatch::BarrierNotApplied, records);
 }
 
 /// Counts `hatch` `n` times in `hatches`.
@@ -222,6 +265,13 @@ fn record(
         }
     }
     unserved(LIST_KIND, slot, this as usize, words)
+}
+
+/// Whether `id`, a pointer the title passed in memory, names an object of
+/// `kind` this module made. It is read through the system first: looking
+/// at its vtable would fault on a pointer that is not readable.
+pub(super) fn host_object(id: u64, kind: usize) -> bool {
+    title_bytes(id, POINTER_BYTES as u64).is_some() && is_kind(id as *const c_void, kind)
 }
 
 /// The `count` elements of `size` bytes the title passes at `at`, when
@@ -802,14 +852,11 @@ fn descriptor_heaps(on: bool, this: *const List, words: Words) -> u32 {
         let mut seen = [false; SHADER_HEAP_TYPES.len()];
         for (entry, heap) in bytes.chunks_exact(POINTER_BYTES).zip(&mut heaps) {
             let id = u64::from_le_bytes(entry.try_into().ok()?);
-            let p = id as *const c_void;
-            // The entry came from title memory: refuse it unless readable.
-            title_bytes(id, POINTER_BYTES as u64)?;
-            if !is_kind(p, HEAP_KIND) {
+            if !host_object(id, HEAP_KIND) {
                 return None;
             }
             // SAFETY: a heap this module made, alive for the process.
-            let [heap_type, _, flags, _] = unsafe { &*p.cast::<Heap>() }.desc;
+            let [heap_type, _, flags, _] = unsafe { &*(id as *const Heap) }.desc;
             if !SHADER_HEAP_TYPES.contains(&heap_type)
                 || flags & SHADER_VISIBLE == 0
                 || seen[heap_type as usize]
@@ -913,6 +960,45 @@ fn value_written(on: bool, this: *const List, words: Words) -> u32 {
 
 /// The bytes slot 71 writes: one u32.
 pub(super) const VALUE_BYTES: u64 = 4;
+
+handler!(
+    /// Slot 146, `Barrier(u32 group count, *const D3D12_BARRIER_GROUP)`
+    /// (§9.2): the one form run 86 logged, one texture group of 1 to
+    /// [`TEXTURE_BARRIERS_MAX`] records, each with flags 0, every
+    /// subresource and a resource this module made. Run 88 read the record
+    /// shape at both call sites: one group per call, texture records 0x40
+    /// apart with flags 0 and every subresource, the result never tested.
+    /// Every other form, global and buffer groups among them, stays
+    /// unserved and marks the list; the buffer group stays refused and
+    /// counted until a later PR.
+    barrier,
+    barriers
+);
+
+fn barriers(on: bool, this: *const List, words: Words) -> u32 {
+    let (groups, at) = (words[0] as u32, words[1] as u64);
+    record(on, this, BARRIER, words, |r| {
+        if groups != GROUPS_SERVED {
+            return None;
+        }
+        let group = BarrierGroup::of(&title_bytes(at, GROUP_BYTES as u64)?)?;
+        if group.kind != TEXTURE_GROUP {
+            return None;
+        }
+        // The title reuses its records buffer for every call: copy it now.
+        let bytes = counted(
+            group.count,
+            TEXTURE_BARRIERS_MAX,
+            TEXTURE_BARRIER_BYTES,
+            group.records,
+        )?;
+        for record in bytes.chunks_exact(TEXTURE_BARRIER_BYTES) {
+            let barrier = TextureBarrier::of_record(record)?;
+            host_object(barrier.resource, RESOURCE_KIND).then_some(())?;
+        }
+        Some(Command::Barrier(r.copy(&bytes).ok()?))
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -2021,6 +2107,7 @@ mod tests {
             SET_COMPUTE_ROOT_DESCRIPTOR_TABLE,
             SET_GRAPHICS_ROOT_VIEW,
             WRITE_VALUE,
+            BARRIER,
         ] {
             let before = calls(n);
             // SAFETY: every served slot takes `this` and eight words; the
@@ -2030,7 +2117,8 @@ mod tests {
             assert_eq!(f(this, a, b, c, s0, s1, s2, s3, s4), E_NOTIMPL, "slot {n}");
             assert!(calls(n) > before, "slot {n} is counted");
         }
-        assert!(commands(l).is_empty());
+        // Only the lost barrier, which records no title work.
+        assert_eq!(commands(l), [Command::LostBarrier]);
         assert_eq!(slot(DRAW_INSTANCED), draw_instanced as *const ());
         assert_eq!(
             slot(DRAW_INDEXED_INSTANCED),
@@ -2077,6 +2165,7 @@ mod tests {
             set_graphics_root_view as *const ()
         );
         assert_eq!(slot(WRITE_VALUE), write_value as *const ());
+        assert_eq!(slot(BARRIER), barrier as *const ());
     }
 
     /// The draws `l`'s recording refuses for its mark, and its marking slot.
@@ -2109,16 +2198,18 @@ mod tests {
         assert_eq!(marked(off).1, Some(OM_SET_BLEND_FACTOR));
     }
 
+    /// A list slot no handler serves: the graphics root descriptor table.
+    const UNSERVED: usize = 36;
+
     #[test]
     fn an_unserved_list_method_marks_the_recording() {
         let l = list();
         let this: *const Object = l.cast();
         // SAFETY: an unserved slot takes `this` and eight words.
-        let unserved: Method =
-            unsafe { std::mem::transmute(VTABLES[LIST_KIND].0[trace::BARRIER_LIKE]) };
+        let unserved: Method = unsafe { std::mem::transmute(VTABLES[LIST_KIND].0[UNSERVED]) };
         assert_eq!(unserved(this, 0, 0, 0, 0, 0, 0, 0, 0), E_NOTIMPL);
         assert_eq!(draw(true, l, w(&[3, 1, 0, 0])), S_OK);
-        assert_eq!(marked(l), (1, Some(trace::BARRIER_LIKE)));
+        assert_eq!(marked(l), (1, Some(UNSERVED)));
         // The reset lifts the mark.
         // SAFETY: a list made by `list`.
         unsafe { &*l }.reset();
@@ -2145,5 +2236,164 @@ mod tests {
         assert_eq!(call(LIST_RESET_X), S_OK);
         assert!(commands(l).is_empty());
         assert_eq!(calls(LIST_RESET_X), resets + 1);
+    }
+    /// A resource as the creator makes it, alive for the process.
+    fn barrier_resource() -> u64 {
+        resource(vec![0; super::super::RESOURCE_DESC_BYTES]) as u64
+    }
+
+    /// One texture barrier record in the PC layout on `resource`, flags 0,
+    /// every subresource, from layout 6 to 2.
+    fn barrier_record(resource: u64) -> Vec<u8> {
+        let barrier = TextureBarrier {
+            resource,
+            sync: [0x1000, 0x40],
+            access: [0x80, 0x8],
+            layout: [6, 2],
+        };
+        barrier.to_record().to_vec()
+    }
+
+    /// A barrier group's bytes: `kind`, `count`, then `records`.
+    fn group(kind: u32, count: u32, records: usize) -> Vec<u8> {
+        let mut g = u32_bytes(&[kind, count]);
+        g.extend((records as u64).to_le_bytes());
+        g
+    }
+
+    #[test]
+    fn a_texture_barrier_group_is_recorded_with_its_records() {
+        let l = list();
+        let records = [
+            barrier_record(barrier_resource()),
+            barrier_record(barrier_resource()),
+        ]
+        .concat();
+        let one = group(TEXTURE_GROUP, 1, records.as_ptr() as usize);
+        let two = group(TEXTURE_GROUP, 2, records.as_ptr() as usize);
+        // The stack words are leftovers.
+        assert_eq!(
+            barriers(true, l, w(&[1, one.as_ptr() as usize, 7, 9])),
+            S_OK
+        );
+        assert_eq!(barriers(true, l, w(&[1, two.as_ptr() as usize])), S_OK);
+        let [Command::Barrier(first), Command::Barrier(both)] = commands(l)[..] else {
+            panic!("{:?}", commands(l));
+        };
+        assert_eq!(bytes(l, first), records[..TEXTURE_BARRIER_BYTES]);
+        assert_eq!(bytes(l, both), records);
+        assert_eq!(marked(l), (0, None));
+        // The cap itself is taken.
+        let most: Vec<u8> = (0..TEXTURE_BARRIERS_MAX)
+            .flat_map(|_| barrier_record(barrier_resource()))
+            .collect();
+        let capped = group(TEXTURE_GROUP, TEXTURE_BARRIERS_MAX, most.as_ptr() as usize);
+        assert_eq!(barriers(true, l, w(&[1, capped.as_ptr() as usize])), S_OK);
+    }
+
+    #[test]
+    fn every_other_barrier_form_is_unserved_and_marks_the_list() {
+        let good = barrier_record(barrier_resource());
+        let at = |bytes: &Vec<u8>| bytes.as_ptr() as usize;
+        let past: Vec<u8> = (0..=TEXTURE_BARRIERS_MAX)
+            .flat_map(|_| barrier_record(barrier_resource()))
+            .collect();
+        let mut flagged = good.clone();
+        flagged[anaconda_memory::list::barrier::FLAGS_AT] = 1;
+        let mut ranged = good.clone();
+        ranged[anaconda_memory::list::barrier::SUBRESOURCES_AT] = 0;
+        let heap = Object::new(&VTABLES[HEAP_KIND]);
+        let plain = [0u64; 8];
+        // Each record lives to the end of the test: a group points at it.
+        let null = barrier_record(0);
+        let on_heap = barrier_record(address(&heap) as u64);
+        let on_plain = barrier_record(address(&plain) as u64);
+        let one = |records: &Vec<u8>| group(TEXTURE_GROUP, 1, at(records));
+        let refused: Vec<(usize, Vec<u8>, &str)> = vec![
+            (0, one(&good), "no groups"),
+            (2, one(&good), "two groups"),
+            (1, group(0, 1, at(&good)), "a global group"),
+            (1, group(2, 1, at(&good)), "a buffer group"),
+            (1, group(TEXTURE_GROUP, 0, at(&good)), "no records"),
+            (
+                1,
+                group(TEXTURE_GROUP, TEXTURE_BARRIERS_MAX + 1, at(&past)),
+                "past the cap",
+            ),
+            (1, group(TEXTURE_GROUP, 1, 0), "records unreadable"),
+            (1, one(&flagged), "flags"),
+            (1, one(&ranged), "a part of the subresources"),
+            (1, one(&null), "a null resource"),
+            (1, one(&on_heap), "a heap"),
+            (1, one(&on_plain), "no object"),
+        ];
+        let before = calls(BARRIER);
+        for (count, groups, why) in &refused {
+            let l = list();
+            let words = w(&[*count, groups.as_ptr() as usize]);
+            assert_eq!(barriers(true, l, words), E_NOTIMPL, "{why}");
+            // Lost: no resource is known to be in step after it.
+            assert_eq!(commands(l), [Command::LostBarrier], "{why}");
+            assert_eq!(marked(l).1, Some(BARRIER), "{why}");
+        }
+        let l = list();
+        assert_eq!(
+            barriers(true, l, w(&[1, 0])),
+            E_NOTIMPL,
+            "groups unreadable"
+        );
+        assert!(calls(BARRIER) > before + refused.len() as u32);
+        // Off, the accepted form is unserved too.
+        let off = list();
+        let groups = one(&good);
+        assert_eq!(
+            barriers(false, off, w(&[1, groups.as_ptr() as usize])),
+            E_NOTIMPL
+        );
+        assert_eq!(marked(off).1, Some(BARRIER));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_barrier_on_an_unreadable_resource_is_unserved() {
+        // Without the read through the system, looking at the resource's
+        // kind would fault.
+        let l = list();
+        let records = barrier_record(super::super::tests::reserved_page() as u64);
+        let groups = group(TEXTURE_GROUP, 1, records.as_ptr() as usize);
+        assert_eq!(
+            barriers(true, l, w(&[1, groups.as_ptr() as usize])),
+            E_NOTIMPL
+        );
+        assert_eq!(commands(l), [Command::LostBarrier]);
+    }
+
+    #[test]
+    fn a_reset_counts_the_barriers_no_execute_took_and_only_once() {
+        let l = list();
+        // SAFETY: a list made by `list`.
+        let typed = unsafe { &*l };
+        let records = [
+            barrier_record(barrier_resource()),
+            barrier_record(barrier_resource()),
+        ]
+        .concat();
+        let two = group(TEXTURE_GROUP, 2, records.as_ptr() as usize);
+        let words = w(&[1, two.as_ptr() as usize]);
+        let hatches = HatchTally::new();
+        assert_eq!(barriers(true, l, words), S_OK);
+        typed.recording().mark_executed();
+        assert_eq!(barriers(true, l, words), S_OK);
+        assert_eq!(barriers(true, l, words), S_OK);
+        cleared(&hatches, l);
+        assert_eq!(
+            hatches.get(Hatch::BarrierNotApplied),
+            4,
+            "after the execute"
+        );
+        assert_eq!(hatches.get(Hatch::DrawDropped), 0, "a barrier is not work");
+        assert_eq!(hatches.get(Hatch::GraphicsNotServed), 0);
+        cleared(&hatches, l);
+        assert_eq!(hatches.get(Hatch::BarrierNotApplied), 4, "nothing twice");
     }
 }

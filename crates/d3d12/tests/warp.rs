@@ -328,6 +328,9 @@ const INDICES: [u32; 3] = [1 << 16, 2 | (6 << 16), 7 | (8 << 16)];
 /// The title address the indexed draw's buffer is recorded at; only the
 /// resolver gives it meaning.
 const TITLE_INDICES: u64 = 0x3000;
+/// The title resource object the barrier tests name; only the resolver
+/// gives it meaning.
+const TITLE_RESOURCE: u64 = 0x4000;
 
 /// What the replay tests draw with and into: a target in the render target
 /// state, the four buffers behind the draw root signature's parameters,
@@ -487,6 +490,7 @@ void main(triangle Corner corners[{CORNERS}], inout TriangleStream<Corner> outpu
                 geometry_stops: address(&self.stops[2]),
             },
             index: Some(address(&self.indices)),
+            resource: Some(self.target.clone()),
         }
     }
 }
@@ -559,6 +563,8 @@ struct Fixed {
     view: D3D12_CPU_DESCRIPTOR_HANDLE,
     arguments: Arguments,
     index: Option<u64>,
+    /// The host resource behind [`TITLE_RESOURCE`]: the scene's target.
+    resource: Option<ID3D12Resource>,
 }
 
 impl Resolve for Fixed {
@@ -582,6 +588,10 @@ impl Resolve for Fixed {
 
     fn arguments(&self, _draw: &Draw) -> Option<Arguments> {
         Some(self.arguments)
+    }
+
+    fn resource(&self, id: u64) -> Option<ID3D12Resource> {
+        self.resource.clone().filter(|_| id == TITLE_RESOURCE)
     }
 }
 
@@ -855,4 +865,108 @@ fn an_indexed_draw_uses_the_resolved_index_buffer_or_is_refused_without_one() {
     );
     assert_eq!(pixels, vec![CLEARED; (SIDE * SIDE) as usize]);
     drop(unnamed);
+}
+
+/// One texture barrier record on [`TITLE_RESOURCE`] from layout `before`
+/// to `after`, flags 0, every subresource, in the PC layout.
+fn barrier_record(before: u32, after: u32) -> Vec<u8> {
+    let barrier = anaconda_memory::list::barrier::TextureBarrier {
+        resource: TITLE_RESOURCE,
+        sync: [0, 0],
+        access: [0, 0],
+        layout: [before, after],
+    };
+    barrier.to_record().to_vec()
+}
+
+/// One list that moves the target from render target to shader resource
+/// and back, binds it and clears it.
+fn barrier_recording() -> Recording {
+    use anaconda_memory::list::barrier::{LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE};
+    let mut r = Recording::new();
+    let to_read = r
+        .copy(&barrier_record(
+            LAYOUT_RENDER_TARGET,
+            LAYOUT_SHADER_RESOURCE,
+        ))
+        .unwrap();
+    let back = r
+        .copy(&barrier_record(
+            LAYOUT_SHADER_RESOURCE,
+            LAYOUT_RENDER_TARGET,
+        ))
+        .unwrap();
+    let le: Vec<u8> = CLEAR.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let color = r.copy(&le).unwrap();
+    let rects = r.copy(&[]).unwrap();
+    let view = view_entry(&mut r);
+    let bind = target(&mut r, TARGET_HANDLE);
+    for command in [
+        Command::Barrier(to_read),
+        Command::Barrier(back),
+        bind,
+        Command::ClearRenderTarget {
+            handle: TARGET_HANDLE,
+            color,
+            rects,
+            view,
+        },
+    ] {
+        r.push(command);
+    }
+    r
+}
+
+/// What this proves: the replayer applies recorded barriers on the host
+/// resource its resolver names, in order, so a clear after them lands on a
+/// target the list left in the render target state. On WARP, with the
+/// debug layer off, so it does not prove each barrier's before state valid
+/// to D3D12.
+#[test]
+fn recorded_barriers_are_applied_in_order_around_a_clear() {
+    let (_turn, gpu) = require_gpu!(warp());
+    let scene = Scene::new(&gpu);
+    let list = barrier_recording();
+    let timeline = gpu.queue().timeline();
+    let sent = timeline.sent();
+    let heaps = TitleHeaps::new(gpu.device().clone())
+        .with_draw_replay(gpu.clone(), Box::new(scene.resolver()))
+        .unwrap();
+    let executed = heaps.execute(&[&list]);
+    assert_eq!((executed.barriers_made, executed.clears_made), (2, 1));
+    assert_eq!(executed.barriers_refused.total(), 0, "{executed:?}");
+    assert_eq!(timeline.sent(), sent + 1, "one host list for the execute");
+    let pixels = read_back(
+        &gpu,
+        &scene.target,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        timeline.sent(),
+    );
+    assert_eq!(pixels, vec![CLEARED; (SIDE * SIDE) as usize]);
+    drop(heaps);
+}
+
+/// What this proves: a run's resolver names no resource, so the first
+/// barrier is refused for it and leaves the resource out of step; the
+/// second, which brings the title's layout back to where the host's was
+/// left, is refused for that and puts it back in step; the clear after
+/// them then reaches the resolver, which names no target; and nothing is
+/// submitted.
+#[test]
+fn a_run_resolver_applies_no_barrier() {
+    let (_turn, gpu) = require_gpu!(warp());
+    let list = barrier_recording();
+    let timeline = gpu.queue().timeline();
+    let sent = timeline.sent();
+    let heaps = TitleHeaps::new(gpu.device().clone())
+        .with_draw_replay(gpu.clone(), Box::new(Unproven))
+        .unwrap();
+    let executed = heaps.execute(&[&list]);
+    assert_eq!(executed.barriers_made, 0);
+    assert_eq!(executed.barriers_refused.of(Unresolved::Resource), 1);
+    assert_eq!(executed.barriers_refused.of(Unresolved::Barrier), 1);
+    assert_eq!(executed.barriers_refused.total(), 2, "{executed:?}");
+    assert_eq!(executed.clears_refused.of(Unresolved::Targets), 1);
+    assert_eq!(executed.clears_refused.total(), 1, "{executed:?}");
+    assert_eq!(timeline.sent(), sent, "nothing made, nothing submitted");
 }
