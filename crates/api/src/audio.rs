@@ -4,8 +4,10 @@
 //! steps skipped, then null writes), so the set-up is served with host
 //! memory: heap creation succeeds, shape-context and heap allocation hand
 //! out zeroed blocks, the processor is an object whose methods all succeed,
-//! and the connection hands back zeroed records and a handle. All are
-//! counted, since no audio is processed.
+//! and the connection hands back zeroed records and a handle. The DSP
+//! streams (static 99) get a status block each, and every command is done
+//! at once with silence as its output. All are counted, since no audio is
+//! processed.
 
 use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
@@ -163,13 +165,23 @@ const RECORDS: usize = 256;
 /// imports take it and are not served.
 const CONNECTION: u64 = 0xa0d1_0001;
 
-/// `XApuConnect(info, records, handle)`: zeroed records and a
-/// non-zero handle.
-extern "win64" fn connect(_info: *const u8, records: *mut u64, handle: *mut u64) -> u32 {
+/// Where the connect info keeps the bytes it wants for its records (static
+/// 99: 0x104000, 128 buffers of 0x280 input then 128 of 0x1e00 output).
+const INFO_BYTES_AT: usize = 0xc;
+
+/// `XApuConnect(info, records, handle)`: zeroed records, as many bytes as
+/// the info asks for and at least [`RECORDS`] of them, and a non-zero
+/// handle.
+extern "win64" fn connect(info: *const u8, records: *mut u64, handle: *mut u64) -> u32 {
     if records.is_null() || handle.is_null() {
         return E_INVALIDARG;
     }
-    let Some(block) = zeroed(RECORDS * RECORD_BYTES, 64) else {
+    let asked = match info.is_null() {
+        // SAFETY: the title's info, six dwords (static 99).
+        false => unsafe { info.add(INFO_BYTES_AT).cast::<u32>().read_unaligned() as usize },
+        true => 0,
+    };
+    let Some(block) = zeroed(asked.max(RECORDS * RECORD_BYTES), 64) else {
         return E_OUTOFMEMORY;
     };
     // SAFETY: the title's out-pointers, checked above.
@@ -178,6 +190,97 @@ extern "win64" fn connect(_info: *const u8, records: *mut u64, handle: *mut u64)
         handle.write_unaligned(CONNECTION);
     }
     eprintln!("[audio] served without audio: connection, {RECORDS} records at {block:#x}");
+    with_run(|r| r.hatches.add(Hatch::ModuleNotServed));
+    S_OK
+}
+
+/// The connection handle the DSP connect export hands back; activation
+/// takes it and does not look at it.
+const DSP_CONNECTION: u64 = 0xd5d0_0001;
+/// Bytes of a stream's status block. The title reads dword +4 (the last
+/// completed command) and dword +0xc (0 when fine), static 99.
+const STATUS_BYTES: usize = 0x40;
+const STATUS_DONE_AT: usize = 4;
+const STATUS_ERROR_AT: usize = 0xc;
+/// Where a command keeps its output page, and the page's bytes (static 99:
+/// the title copies 0x1000 bytes out of it once the command is done).
+const COMMAND_OUTPUT_AT: usize = 0x10;
+const OUTPUT_BYTES: usize = 0x1000;
+
+/// `XDspConnectWithMaximumStreamLimit(buffer, bytes, streams, a, b,
+/// connection)`: a non-zero connection handle (static 99: the title keeps
+/// it and passes it to every activation).
+extern "win64" fn dsp_connect(
+    _buffer: *mut u8,
+    bytes: u32,
+    streams: u32,
+    _a: u32,
+    _b: u32,
+    connection: *mut u64,
+) -> u32 {
+    if connection.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: the title's out-pointer, checked above.
+    unsafe { connection.write_unaligned(DSP_CONNECTION) };
+    eprintln!("[audio] served without audio: DSP connection, {bytes:#x} bytes, {streams} streams");
+    with_run(|r| r.hatches.add(Hatch::ModuleNotServed));
+    S_OK
+}
+
+/// `XDspActivate(connection, descriptor, status, stream)`: a zeroed status
+/// block at `*status` and a stream handle at `*stream`. The handle is the
+/// block's address, so a submit finds the block it completes. Without
+/// these the title read a null status block on its first completed submit
+/// (runs 96 to 99, title+0x4e5ad4d).
+extern "win64" fn dsp_activate(
+    _connection: u64,
+    _descriptor: *const u8,
+    status: *mut u64,
+    stream: *mut u64,
+) -> u32 {
+    if status.is_null() || stream.is_null() {
+        return E_INVALIDARG;
+    }
+    // shortcut: one leaked block per activation; free on XDspDeactivate once
+    // a run shows streams churning (run 98: 18 activations).
+    let Some(block) = zeroed(STATUS_BYTES, 64) else {
+        return E_OUTOFMEMORY;
+    };
+    // SAFETY: the title's out-pointers, checked above.
+    unsafe {
+        status.write_unaligned(block);
+        stream.write_unaligned(block);
+    }
+    with_run(|r| r.hatches.add(Hatch::ModuleNotServed));
+    S_OK
+}
+
+/// `XDspSubmitCommand(stream, command, id)`: the command is done at once.
+/// Its id (one past the stream's last) goes to `*id` and to the status
+/// block, the error word stays 0, and its output page is silence.
+extern "win64" fn dsp_submit(stream: u64, command: *const u8, id: *mut u32) -> u32 {
+    if stream == 0 || command.is_null() || id.is_null() {
+        return E_INVALIDARG;
+    }
+    let status = stream as *mut u8;
+    // SAFETY: `stream` is a status block `dsp_activate` handed out; the
+    // command holds its output page pointer, a page of the title's DSP
+    // buffer, at +0x10 (static 99).
+    unsafe {
+        let done = status.add(STATUS_DONE_AT).cast::<u32>();
+        let next = done.read_unaligned().wrapping_add(1);
+        let output = command
+            .add(COMMAND_OUTPUT_AT)
+            .cast::<*mut u8>()
+            .read_unaligned();
+        if !output.is_null() {
+            output.write_bytes(0, OUTPUT_BYTES);
+        }
+        status.add(STATUS_ERROR_AT).cast::<u32>().write_unaligned(0);
+        done.write_unaligned(next);
+        id.write_unaligned(next);
+    }
     with_run(|r| r.hatches.add(Hatch::ModuleNotServed));
     S_OK
 }
@@ -202,6 +305,9 @@ fn served(name: &str) -> Option<*const ()> {
         "AcpHalAllocateShapeContexts" => Some(allocate_shape_contexts as *const ()),
         "AcpHalCreate" => Some(create as *const ()),
         "XApuConnect" => Some(connect as *const ()),
+        "XDspConnectWithMaximumStreamLimit" => Some(dsp_connect as *const ()),
+        "XDspActivate" => Some(dsp_activate as *const ()),
+        "XDspSubmitCommand" => Some(dsp_submit as *const ()),
         _ => None,
     }
 }
@@ -228,6 +334,9 @@ mod tests {
         assert!(served("acphal.dll!ApuAlloc").is_some());
         assert!(served("AcpHal.dll!AcpHalCreate").is_some());
         assert!(served("xapu.dll!XApuConnect").is_some());
+        assert!(served("chad.dll!XDspActivate").is_some());
+        assert!(served("chad.dll!XDspSubmitCommand").is_some());
+        assert!(served("chad.dll!XDspConnectWithMaximumStreamLimit").is_some());
         assert!(served("xapu.dll!XApuGetResultCount").is_none());
         assert!(served("acphal.dll!ApuFree").is_none());
         assert_eq!(create_heap(4 << 20, 0x226e00), S_OK);
@@ -288,6 +397,53 @@ mod tests {
     }
 
     #[test]
+    fn a_dsp_stream_completes_each_command_at_once_with_silence() {
+        let mut connection = 0u64;
+        let mut buffer = vec![0u8; 0x1000];
+        assert_eq!(
+            dsp_connect(buffer.as_mut_ptr(), 0x60000, 0x18, 0x80, 1, &mut connection),
+            S_OK
+        );
+        assert_ne!(connection, 0);
+        let (mut status, mut stream) = (0u64, 0u64);
+        assert_eq!(
+            dsp_activate(connection, std::ptr::null(), &mut status, &mut stream),
+            S_OK
+        );
+        assert!(status != 0 && stream != 0);
+        let mut output = vec![0x5au8; OUTPUT_BYTES + 1];
+        let mut command = [0u64; 4];
+        command[COMMAND_OUTPUT_AT / 8] = output.as_mut_ptr() as u64;
+        // SAFETY: the status block just handed out, STATUS_BYTES long.
+        let word = |at: usize| unsafe { ((status as usize + at) as *const u32).read() };
+        for want in 1..=3 {
+            let mut id = 0u32;
+            assert_eq!(dsp_submit(stream, command.as_ptr().cast(), &mut id), S_OK);
+            // The title waits for status +4 to equal the id, with +0xc 0.
+            assert_eq!(
+                (id, word(STATUS_DONE_AT), word(STATUS_ERROR_AT)),
+                (want, want, 0)
+            );
+        }
+        assert!(output[..OUTPUT_BYTES].iter().all(|&b| b == 0));
+        assert_eq!(output[OUTPUT_BYTES], 0x5a, "only the page is written");
+        let mut id = 0u32;
+        assert_eq!(
+            dsp_submit(0, command.as_ptr().cast(), &mut id),
+            E_INVALIDARG
+        );
+        let null = std::ptr::null_mut();
+        assert_eq!(
+            dsp_activate(connection, std::ptr::null(), null, &mut stream),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            dsp_connect(buffer.as_mut_ptr(), 0, 0, 0, 0, null),
+            E_INVALIDARG
+        );
+    }
+
+    #[test]
     fn connection_gives_zeroed_records_and_a_handle() {
         let (mut records, mut handle) = (0u64, 0u64);
         assert_eq!(connect(std::ptr::null(), &mut records, &mut handle), S_OK);
@@ -295,6 +451,15 @@ mod tests {
         // SAFETY: the records just handed out.
         let bytes =
             unsafe { std::slice::from_raw_parts(records as *const u8, RECORDS * RECORD_BYTES) };
+        assert!(bytes.iter().all(|&b| b == 0));
+        // The info's fourth dword asks for more (static 99: 0x104000).
+        let info = [1u32, 0x100, 2, 0x104000, 0, 1];
+        assert_eq!(
+            connect(info.as_ptr().cast(), &mut records, &mut handle),
+            S_OK
+        );
+        // SAFETY: the records just handed out, as many bytes as asked.
+        let bytes = unsafe { std::slice::from_raw_parts(records as *const u8, 0x104000) };
         assert!(bytes.iter().all(|&b| b == 0));
         assert_eq!(
             connect(std::ptr::null(), std::ptr::null_mut(), &mut handle),
