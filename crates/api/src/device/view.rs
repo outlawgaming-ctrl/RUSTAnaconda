@@ -80,7 +80,7 @@ pub(super) extern "win64" fn create_buffer_view(
     s4: usize,
 ) -> u32 {
     let words = [a, b, c, s0, s1, s2, s3, s4];
-    let made = with_run(|run| made_in(run, this, words)).flatten();
+    let made = with_run(|run| counted_in(run, || made(this, words))).flatten();
     serve(
         CREATE_BUFFER_VIEW,
         made.map(|_| "buffer view".into()),
@@ -127,7 +127,7 @@ pub(super) extern "win64" fn create_depth_stencil_view(
 
 /// Answers a slot 20 or 21 call of `kind`.
 fn serve_target(kind: TargetKind, this: *const Object, words: Words) -> u32 {
-    let made = with_run(|run| target_made_in(run, kind, this, words)).flatten();
+    let made = with_run(|run| counted_in(run, || target_made(kind, this, words))).flatten();
     serve(
         target_slot(kind),
         made.map(|v| target_line(&v, words[2])),
@@ -144,16 +144,14 @@ fn target_slot(kind: TargetKind) -> usize {
     }
 }
 
-/// A made target view as logged: `handle -> resource, format, dimension`.
+/// A made target view as logged: `kind handle -> resource, format,
+/// dimension`.
 fn target_line(view: &TargetView, handle: usize) -> String {
     let kind = match view.kind {
         TargetKind::RenderTarget => "render target view",
         TargetKind::Depth => "depth view",
     };
-    format!(
-        "{kind} {handle:#x} -> {:#x}, format {:#x}, dimension {}",
-        view.resource, view.format, view.dimension
-    )
+    format!("{kind} {}", view.line(handle as u64))
 }
 
 /// Answers a call of device `slot`: served when it made what `made`
@@ -181,12 +179,12 @@ fn names_callers(served_before: u32, ordered: bool) -> bool {
     served_before < trace::LOGGED || ordered
 }
 
-/// The view the call makes in `run`, when its GPU has the lists recorded
-/// and every argument passes. The view is made but nothing reads its
-/// record yet, so it is counted.
-fn made_in(run: &RunContext, this: *const Object, words: Words) -> Option<BufferView> {
+/// The view `make` makes in `run`, when its GPU has the lists recorded
+/// and every argument passes. The view is made but nothing makes a host
+/// view from its record yet, so it is counted.
+fn counted_in<T>(run: &RunContext, make: impl FnOnce() -> Option<T>) -> Option<T> {
     run.gpu().filter(|gpu| gpu.replays_lists())?;
-    let made = made(this, words)?;
+    let made = make()?;
     run.hatches.add(Hatch::GraphicsNotServed);
     Some(made)
 }
@@ -212,21 +210,6 @@ fn made(this: *const Object, words: Words) -> Option<BufferView> {
     title_write(descriptor, &made.descriptor()).then_some(made)
 }
 
-/// The view of `kind` the call makes in `run`, when its GPU has the lists
-/// recorded and every argument passes. Nothing makes a host view from it
-/// yet, so it is counted.
-fn target_made_in(
-    run: &RunContext,
-    kind: TargetKind,
-    this: *const Object,
-    words: Words,
-) -> Option<TargetView> {
-    run.gpu().filter(|gpu| gpu.replays_lists())?;
-    let made = target_made(kind, this, words)?;
-    run.hatches.add(Hatch::GraphicsNotServed);
-    Some(made)
-}
-
 /// The view of `kind` the call makes, its record written into the title's
 /// descriptor, or `None` when an argument fails a check. Nothing is
 /// written unless every check passed.
@@ -245,9 +228,13 @@ fn target_made(kind: TargetKind, this: *const Object, words: Words) -> Option<Ta
 }
 
 /// The resource the host made at `address`, or `None` when the address is
-/// not readable or names no such resource.
+/// not aligned or readable or names no such resource.
 pub(super) fn host_resource(address: u64) -> Option<&'static Resource> {
-    // The word came from the title: refuse it unless readable.
+    // The word came from the title: refuse it unless aligned, as a
+    // misaligned read panics in a debug build, and readable.
+    if address % std::mem::align_of::<Resource>() as u64 != 0 {
+        return None;
+    }
     title_bytes(address, POINTER_BYTES as u64)?;
     let p = address as *const std::ffi::c_void;
     // SAFETY: its vtable is the resource's, so it is a resource made here,
@@ -256,20 +243,20 @@ pub(super) fn host_resource(address: u64) -> Option<&'static Resource> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::tests::Method;
     use super::super::tests::{run, Replays};
     use super::super::{DEVICE, E_NOTIMPL, QUEUE_KIND, VTABLES};
     use super::*;
     use anaconda_memory::list::target::fixture::{
-        depth_desc, render_target_desc, texture_desc, COLOR_FORMAT, DEPTH_FORMAT,
+        depth_desc, render_target_desc, texture_desc, with_dimension, COLOR_FORMAT, DEPTH_FORMAT,
     };
     use anaconda_memory::list::target::{DSV_TEXTURE2D, DSV_TEXTURE2DARRAY, RTV_TEXTURE2D};
     use anaconda_memory::list::view::fixture::{resource_desc, view_desc, FORMAT_CODE};
 
     /// The call as the vtable entry makes it, in `run`.
     fn call(run: &RunContext, this: *const Object, words: Words) -> u32 {
-        let made = made_in(run, this, words).map(|_| "buffer view".into());
+        let made = counted_in(run, || made(this, words)).map(|_| "buffer view".into());
         serve(CREATE_BUFFER_VIEW, made, this, words)
     }
 
@@ -408,12 +395,14 @@ mod tests {
 
     /// A slot 20 or 21 call as the vtable entry makes it, in `run`.
     fn call_target(run: &RunContext, kind: TargetKind, this: *const Object, words: Words) -> u32 {
-        let made = target_made_in(run, kind, this, words).map(|v| target_line(&v, words[2]));
+        let made =
+            counted_in(run, || target_made(kind, this, words)).map(|v| target_line(&v, words[2]));
         serve(target_slot(kind), made, this, words)
     }
 
-    /// A resource as the creator makes it, described by `desc`.
-    fn resource(desc: Vec<u8>) -> usize {
+    /// A resource as the creator makes it, described by `desc`, by its
+    /// address; alive for the process.
+    pub(in super::super) fn resource(desc: Vec<u8>) -> usize {
         let made: &'static Resource = Box::leak(Box::new(Resource {
             object: Object::new(&super::super::VTABLES[RESOURCE_KIND]),
             address: 0,
@@ -471,17 +460,19 @@ mod tests {
         // Not a resource object: a plain word, and the device.
         let word = [0u64; 8];
         let other_format = render_target_desc(COLOR_FORMAT + 1, 0);
-        let multisampled = with_dimension(&view, 6);
+        let multisampled = with_dimension(view.clone(), 6);
         let depth_form = depth_desc(COLOR_FORMAT, DSV_TEXTURE2D, 0, 0, 0);
         let queue = Object::new(&VTABLES[QUEUE_KIND]);
         let kind = TargetKind::RenderTarget;
         let before = target_calls(kind);
-        let refused: [(&RunContext, *const Object, [usize; 3]); 11] = [
+        let refused: [(&RunContext, *const Object, [usize; 3]); 12] = [
             (&off, device(), [r, v, d]),
             (&no_gpu, device(), [r, v, d]),
             (&on, &queue, [r, v, d]),
             (&on, device(), [0, v, d]),
             (&on, device(), [address(&word), v, d]),
+            // Readable, but not aligned for a resource.
+            (&on, device(), [r + 1, v, d]),
             (&on, device(), [device() as usize, v, d]),
             (&on, device(), [r, 0, d]),
             (&on, device(), [r, v, 0]),
@@ -496,7 +487,7 @@ mod tests {
                 "case {n}"
             );
         }
-        assert!(target_calls(kind) >= before + 11, "each is counted");
+        assert!(target_calls(kind) >= before + 12, "each is counted");
         // A render target description is no depth view's.
         let depth = TargetKind::Depth;
         assert_eq!(call_target(&on, depth, device(), w([r, v, d])), E_NOTIMPL);
@@ -508,13 +499,6 @@ mod tests {
         assert_eq!(call_target(&on, kind, device(), w([r, v, d])), S_OK);
         assert_ne!(descriptor, [0; DESCRIPTOR_BYTES]);
         assert_eq!(hatches.get(Hatch::GraphicsNotServed), 1);
-    }
-
-    /// `view` with its dimension dword set to `dimension`.
-    fn with_dimension(view: &[u8], dimension: u32) -> Vec<u8> {
-        let mut bytes = view.to_vec();
-        bytes[4..8].copy_from_slice(&dimension.to_le_bytes());
-        bytes
     }
 
     fn target_calls(kind: TargetKind) -> u32 {

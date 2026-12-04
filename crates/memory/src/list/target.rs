@@ -19,8 +19,9 @@
 //! view of a 2D texture, and a depth view of a 2D texture or of a 2D
 //! texture array, with no flags. Every other form is refused.
 
-use super::view::{in_resource, DESCRIPTOR_BYTES, RESOURCE_DESC_BYTES};
+use super::view::{DESCRIPTOR_BYTES, FORMAT_UNKNOWN, RESOURCE_DESC_BYTES};
 use super::{u32_at, u64_at, Recording, RenderTargets, CPU_HANDLE_BYTES};
+use anaconda_texture::{Description, DESCRIPTION_BYTES};
 
 /// The bytes of the view description the title passes: a
 /// `D3D12_RENDER_TARGET_VIEW_DESC` or a `D3D12_DEPTH_STENCIL_VIEW_DESC`,
@@ -49,10 +50,6 @@ pub const DSV_TEXTURE2DARRAY: u32 = 4;
 
 /// `D3D12_RESOURCE_DIMENSION_TEXTURE2D`.
 const RESOURCE_TEXTURE2D: u32 = 3;
-/// `DXGI_FORMAT_UNKNOWN`: no view format.
-const FORMAT_UNKNOWN: u32 = 0;
-/// The bits of a u16 field in a packed dword.
-const U16_BITS: u32 = 16;
 
 /// Field offsets in a render target view description.
 mod in_rtv {
@@ -150,24 +147,36 @@ impl TargetView {
 
     /// Whether the view lies inside the resource `desc` describes: a 2D
     /// texture of one sample in the view's format, the mip and slices in
-    /// its range, and a 2D texture view only of a texture of one slice.
+    /// its range (a mip count of 0 is the full chain), and a 2D texture
+    /// view only of a texture of one slice. The resource's flags (allow
+    /// render target, allow depth) are not checked.
     // shortcut: a typed view of a typeless resource is refused, as the
     // repository has no table of DXGI format families; add one when a run
     // logs such a pair.
-    fn fits(&self, desc: &[u8]) -> bool {
-        let dword = |at| u32_at(desc, at);
-        let packed = dword(in_resource::ARRAY_AND_MIPS);
-        let (array, mips) = (packed & 0xffff, packed >> U16_BITS);
-        let texture = dword(in_resource::DIMENSION) == RESOURCE_TEXTURE2D
-            && dword(in_resource::FORMAT) == self.format
-            && dword(in_resource::SAMPLE_COUNT) == 1;
+    pub fn fits(&self, desc: &[u8]) -> bool {
+        let Some(bytes) = desc.get(..DESCRIPTION_BYTES) else {
+            return false;
+        };
+        let d = Description::from_bytes(bytes.try_into().expect("sliced to length"));
+        let array = u32::from(d.depth_or_array);
         let slices_end = self.first_slice.checked_add(self.slices);
-        texture
+        d.dimension == RESOURCE_TEXTURE2D
+            && d.format == self.format
+            && d.samples == 1
             && self.format != FORMAT_UNKNOWN
-            && self.mip < mips
+            && self.mip < d.mip_count()
             && self.slices != 0
             && slices_end.is_some_and(|end| end <= array)
             && (self.is_array() || array == 1)
+    }
+
+    /// The view as logged after `handle`: `handle -> resource, format,
+    /// dimension`.
+    pub fn line(&self, handle: u64) -> String {
+        format!(
+            "{handle:#x} -> {:#x}, format {:#x}, dimension {}",
+            self.resource, self.format, self.dimension
+        )
     }
 
     /// Whether the view is of a texture array.
@@ -277,11 +286,13 @@ pub struct Target {
 impl Target {
     /// The target of `kind` that `entry` ([`ENTRY_BYTES`] copied at the
     /// call) records for `handle`, or `None` when it holds no view of that
-    /// kind.
+    /// kind, or one that does not fit the resource copied beside it: the
+    /// descriptor's bytes are the title's to overwrite.
     pub fn bound(handle: u64, entry: Option<&[u8]>, kind: TargetKind) -> Option<Target> {
         let entry = entry.filter(|e| e.len() == ENTRY_BYTES)?;
         let (descriptor, resource) = entry.split_at(DESCRIPTOR_BYTES);
-        let view = TargetView::from_descriptor(descriptor).filter(|v| v.kind == kind)?;
+        let view = TargetView::from_descriptor(descriptor)
+            .filter(|v| v.kind == kind && v.fits(resource))?;
         Some(Target {
             handle,
             view,
@@ -293,52 +304,88 @@ impl Target {
 /// The render targets and the depth target `targets` bind in `recording`,
 /// each with its view, or `None` when one of them has no view (or its
 /// copied bytes are not in the arena). Handles past the first of a single
-/// range are not named here; the decode refuses such a range first.
+/// range are not copied; the decode refuses such a range first.
 pub fn bound_targets(
     recording: &Recording,
     targets: &RenderTargets,
 ) -> Option<(Vec<Target>, Option<Target>)> {
-    let read = |span: Option<super::Span>| match span {
-        Some(span) => recording.bytes(span),
-        None => Some(&[][..]),
-    };
-    let (handles, views) = (read(targets.handles)?, read(targets.views)?);
-    let render = handles
-        .chunks_exact(CPU_HANDLE_BYTES)
-        .enumerate()
-        .map(|(i, h)| {
-            let entry = views.get(i * ENTRY_BYTES..(i + 1) * ENTRY_BYTES);
-            Target::bound(u64_at(h, 0), entry, TargetKind::RenderTarget)
-        })
+    let render = render_targets(recording, targets)?
+        .into_iter()
+        .map(|(_, target)| target)
         .collect::<Option<Vec<_>>>()?;
     let depth = match targets.depth {
         None => None,
-        Some(handle) => {
-            let entry = targets.depth_view.and_then(|s| recording.bytes(s));
-            Some(Target::bound(handle, entry, TargetKind::Depth)?)
-        }
+        Some(_) => Some(depth_target(recording, targets)?),
     };
     Some((render, depth))
+}
+
+/// Each render target handle `targets` lists, with its target when its
+/// copied entry holds a view, or `None` when the handles are not in the
+/// arena. No handles listed is none bound.
+pub fn render_targets(
+    recording: &Recording,
+    targets: &RenderTargets,
+) -> Option<Vec<(u64, Option<Target>)>> {
+    let handles = match targets.handles {
+        Some(span) => recording.bytes(span)?,
+        None => &[],
+    };
+    let views = targets.views.and_then(|s| recording.bytes(s));
+    let listed = handles.chunks_exact(CPU_HANDLE_BYTES).enumerate();
+    Some(
+        listed
+            .map(|(i, h)| {
+                let handle = u64_at(h, 0);
+                let entry = views.and_then(|v| v.get(i * ENTRY_BYTES..(i + 1) * ENTRY_BYTES));
+                (
+                    handle,
+                    Target::bound(handle, entry, TargetKind::RenderTarget),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// The depth target `targets` binds, or `None` when none is bound or its
+/// copied entry holds no depth view.
+pub fn depth_target(recording: &Recording, targets: &RenderTargets) -> Option<Target> {
+    let entry = targets.depth_view.and_then(|s| recording.bytes(s));
+    Target::bound(targets.depth?, entry, TargetKind::Depth)
 }
 
 /// Descriptions as the two call sites build them, and copied entries, for
 /// this crate's tests and the api's: one place holds the layouts.
 #[doc(hidden)]
 pub mod fixture {
+    use super::super::view::fixture;
+    use super::super::view::in_resource;
     use super::{
-        in_dsv, in_resource, in_rtv, TargetView, ENTRY_BYTES, RESOURCE_DESC_BYTES,
-        RESOURCE_TEXTURE2D, RTV_TEXTURE2D, VIEW_DESC_BYTES,
+        in_dsv, in_rtv, TargetView, ENTRY_BYTES, RESOURCE_DESC_BYTES, RESOURCE_TEXTURE2D,
+        RTV_TEXTURE2D, VIEW_DESC_BYTES,
     };
 
-    /// A made-up colour format: `DXGI_FORMAT_R8G8B8A8_UNORM`.
-    pub const COLOR_FORMAT: u32 = 28;
-    /// A made-up depth format: `DXGI_FORMAT_D16_UNORM`.
-    pub const DEPTH_FORMAT: u32 = 55;
-    /// The made-up texture's side in texels.
-    const SIDE: u32 = 64;
+    /// A colour format for tests: `DXGI_FORMAT_R10G10B10A2_UNORM`.
+    pub const COLOR_FORMAT: u32 = 24;
+    /// A depth format for tests: `DXGI_FORMAT_D32_FLOAT`.
+    pub const DEPTH_FORMAT: u32 = 40;
+    /// The test texture's side in texels.
+    pub const SIDE: u32 = 64;
 
     fn put(bytes: &mut [u8], at: usize, value: u32) {
-        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        fixture::put(bytes, at, &value.to_le_bytes());
+    }
+
+    /// `bytes` with the dword at `at` set to `value`.
+    pub fn with(mut bytes: Vec<u8>, at: usize, value: u32) -> Vec<u8> {
+        put(&mut bytes, at, value);
+        bytes
+    }
+
+    /// A view description with its dimension set to `dimension`.
+    pub fn with_dimension(view: Vec<u8>, dimension: u32) -> Vec<u8> {
+        // Both descriptions keep the dimension at the same offset.
+        with(view, in_rtv::DIMENSION, dimension)
     }
 
     /// A 2D texture's description: `format`, `array` slices, `mips` mip
@@ -346,15 +393,12 @@ pub mod fixture {
     pub fn texture_desc(format: u32, array: u16, mips: u16) -> Vec<u8> {
         let mut b = vec![0xcc; RESOURCE_DESC_BYTES];
         b[in_resource::ALIGNMENT..in_resource::WIDTH].fill(0);
-        b[in_resource::WIDTH..in_resource::WIDTH + 8]
-            .copy_from_slice(&u64::from(SIDE).to_le_bytes());
+        fixture::put(&mut b, in_resource::WIDTH, &u64::from(SIDE).to_le_bytes());
+        fixture::put(&mut b, in_resource::ARRAY, &array.to_le_bytes());
+        fixture::put(&mut b, in_resource::MIPS, &mips.to_le_bytes());
         for (at, value) in [
             (in_resource::DIMENSION, RESOURCE_TEXTURE2D),
             (in_resource::HEIGHT_DEPTH_MIPS, SIDE),
-            (
-                in_resource::ARRAY_AND_MIPS,
-                u32::from(array) | u32::from(mips) << 16,
-            ),
             (in_resource::FORMAT, format),
             (in_resource::SAMPLE_COUNT, 1),
             (in_resource::SAMPLE_QUALITY, 0),
@@ -416,11 +460,7 @@ mod tests {
         TargetView::checked(TargetKind::Depth, RESOURCE, view, &desc)
     }
 
-    /// `bytes` with the dword at `at` set to `value`.
-    fn with(mut bytes: Vec<u8>, at: usize, value: u32) -> Vec<u8> {
-        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
-        bytes
-    }
+    use super::super::view::in_resource;
 
     #[test]
     fn the_taken_forms_are_made_and_round_trip_through_a_descriptor() {
@@ -499,9 +539,8 @@ mod tests {
             (in_resource::DIMENSION, 1),
             (in_resource::DIMENSION, 4),
             (in_resource::SAMPLE_COUNT, 4),
-            // No mips, or a texture array under a 2D texture view.
-            (in_resource::ARRAY_AND_MIPS, 1),
-            (in_resource::ARRAY_AND_MIPS, 0x0001_0002),
+            // A texture array under a 2D texture view.
+            (in_resource::ARRAY, 0x0001_0002),
             // An unknown format on both sides.
             (in_resource::FORMAT, 0),
         ] {
@@ -510,6 +549,41 @@ mod tests {
         }
         let short = texture_desc(COLOR_FORMAT, 1, 1)[..0x30].to_vec();
         assert_eq!(check(short), None);
+    }
+
+    #[test]
+    fn a_mip_count_of_zero_is_the_full_chain() {
+        let desc = texture_desc(COLOR_FORMAT, 1, 0);
+        let chain = SIDE.ilog2() + 1;
+        let check = |mip| {
+            let view = render_target_desc(COLOR_FORMAT, mip);
+            TargetView::checked(TargetKind::RenderTarget, RESOURCE, &view, &desc)
+        };
+        assert!(check(chain - 1).is_some());
+        assert_eq!(check(chain), None);
+    }
+
+    #[test]
+    fn a_record_the_title_forged_is_checked_against_its_resource() {
+        let desc = texture_desc(COLOR_FORMAT, 1, 2);
+        let made = render_target(1).unwrap();
+        assert!(
+            Target::bound(0x40, Some(&entry(&made, &desc)), TargetKind::RenderTarget).is_some()
+        );
+        for forged in [
+            TargetView { mip: 2, ..made },
+            TargetView {
+                format: COLOR_FORMAT + 1,
+                ..made
+            },
+        ] {
+            let entry = entry(&forged, &desc);
+            assert_eq!(
+                Target::bound(0x40, Some(&entry), TargetKind::RenderTarget),
+                None,
+                "{forged:?}"
+            );
+        }
     }
 
     #[test]

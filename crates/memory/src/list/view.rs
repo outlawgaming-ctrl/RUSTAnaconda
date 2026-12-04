@@ -39,7 +39,7 @@ const DIMENSION_BUFFER: u32 = 1;
 /// as the one qword they share.
 const ONE_ROW_SLICE_AND_MIP: u64 = 0x0001_0001_0000_0001;
 /// `DXGI_FORMAT_UNKNOWN`, a buffer's own format and a structured view's.
-const FORMAT_UNKNOWN: u32 = 0;
+pub(super) const FORMAT_UNKNOWN: u32 = 0;
 /// `DXGI_FORMAT_R32_TYPELESS`, the format D3D12 requires of a raw view.
 const FORMAT_R32_TYPELESS: u32 = 39;
 /// `D3D12_TEXTURE_LAYOUT_ROW_MAJOR`, a buffer's layout.
@@ -56,8 +56,9 @@ pub(super) mod in_resource {
     pub const ALIGNMENT: usize = 0x08;
     pub const WIDTH: usize = 0x10;
     pub const HEIGHT_DEPTH_MIPS: usize = 0x18;
-    /// The u16 depth or array size and the u16 mip count, as one dword.
-    pub const ARRAY_AND_MIPS: usize = 0x1c;
+    /// The u16 depth or array size, then the u16 mip count.
+    pub const ARRAY: usize = 0x1c;
+    pub const MIPS: usize = 0x1e;
     pub const FORMAT: usize = 0x20;
     pub const SAMPLE_COUNT: usize = 0x24;
     pub const SAMPLE_QUALITY: usize = 0x28;

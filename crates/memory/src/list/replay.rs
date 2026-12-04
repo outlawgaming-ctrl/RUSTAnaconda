@@ -31,9 +31,10 @@
 //! ([`Unresolved::RootView`]), with a target whose descriptor held no view
 //! the host made when the list was recorded ([`Unresolved::TargetView`]),
 //! or with graphics root constants bound ([`Unresolved::RootConstants`]),
-//! which the replay's root signature has no parameter for. An indexed draw (slot 13) decodes as a draw does,
-//! then needs an index buffer bound (slot 47, [`Unresolved::IndexBuffer`])
-//! that holds its indices ([`Unresolved::IndexRange`]).
+//! which the replay's root signature has no parameter for. An indexed draw
+//! (slot 13) decodes as a draw does, then needs an index buffer bound
+//! (slot 47, [`Unresolved::IndexBuffer`]) that holds its indices
+//! ([`Unresolved::IndexRange`]).
 //!
 //! A value write (slot 71) is the queue's to make at the execute, not
 //! replay's: replay skips it.
@@ -406,7 +407,7 @@ fn decode_draw(
     };
     if targets.single_range && targets.count > 1 {
         // The heap's increment is the api side's, so the handles after
-        // the first cannot be stepped to here.
+        // the first are not copied and cannot be stepped to here.
         return Err(Unresolved::Targets);
     }
     if handles.len() != targets.count as usize * CPU_HANDLE_BYTES {

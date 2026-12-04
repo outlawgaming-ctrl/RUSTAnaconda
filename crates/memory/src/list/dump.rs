@@ -12,10 +12,10 @@
 //! later frames.
 
 use super::replay::{topology_refusal, Unresolved};
-use super::target::{bound_targets, Target, TargetKind, ENTRY_BYTES};
+use super::target::{bound_targets, depth_target, render_targets, Target};
 use super::{
     draw_refusal, indexed_draw_refusal, u32_at, u64_at, Bound, Command, IndexBuffer, Recording,
-    Refusal, RenderTargets, RootView, Span, BLEND_FACTOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES,
+    Refusal, RenderTargets, RootView, Span, BLEND_FACTOR_BYTES, RECT_BYTES,
     VERTEX_BUFFER_VIEW_BYTES, VIEWPORT_BYTES, WORD_BYTES,
 };
 use std::collections::BTreeMap;
@@ -231,30 +231,18 @@ fn numbers(bound: &Bound, draw: Command) -> (String, Option<Refusal>) {
 /// descriptor held when the list method was recorded, and the depth
 /// target's.
 fn targets_line(recording: &Recording, targets: &RenderTargets) -> String {
-    let handles = match targets.handles {
-        None => "none".to_string(),
-        Some(span) => match recording.bytes(span) {
-            None => "unreadable".to_string(),
-            Some(bytes) => {
-                let views = targets.views.and_then(|s| recording.bytes(s));
-                let shown = bytes
-                    .chunks_exact(CPU_HANDLE_BYTES)
-                    .enumerate()
-                    .map(|(i, h)| {
-                        let entry =
-                            views.and_then(|v| v.get(i * ENTRY_BYTES..(i + 1) * ENTRY_BYTES));
-                        target(u64_at(h, 0), entry, TargetKind::RenderTarget)
-                    });
-                capped(shown, bytes.len() / CPU_HANDLE_BYTES)
-            }
-        },
+    let handles = match (targets.handles, render_targets(recording, targets)) {
+        (None, _) => "none".to_string(),
+        (Some(_), None) => "unreadable".to_string(),
+        (Some(_), Some(listed)) => {
+            let count = listed.len();
+            let shown = listed.iter().map(|(handle, t)| target(*handle, t.as_ref()));
+            capped(shown, count)
+        }
     };
     let depth = targets.depth.map_or_else(
         || "none".to_string(),
-        |handle| {
-            let entry = targets.depth_view.and_then(|s| recording.bytes(s));
-            target(handle, entry, TargetKind::Depth)
-        },
+        |handle| target(handle, depth_target(recording, targets).as_ref()),
     );
     format!(
         "render targets: {}, handles {handles}{}, depth {depth}",
@@ -268,13 +256,10 @@ fn targets_line(recording: &Recording, targets: &RenderTargets) -> String {
 }
 
 /// A bound target as logged: `[handle -> resource, format, dimension]`
-/// from the view its copied `entry` holds, or `[handle -> no view]`.
-fn target(handle: u64, entry: Option<&[u8]>, kind: TargetKind) -> String {
-    match Target::bound(handle, entry, kind) {
-        Some(Target { view, .. }) => format!(
-            "[{handle:#x} -> {:#x}, format {:#x}, dimension {}]",
-            view.resource, view.format, view.dimension
-        ),
+/// from the view its copied entry held, or `[handle -> no view]`.
+fn target(handle: u64, bound: Option<&Target>) -> String {
+    match bound {
+        Some(t) => format!("[{}]", t.view.line(handle)),
         None => format!("[{handle:#x} -> no view]"),
     }
 }
@@ -515,7 +500,7 @@ mod tests {
     use super::super::target::fixture::{
         depth_desc, entry, render_target_desc, texture_desc, COLOR_FORMAT, DEPTH_FORMAT,
     };
-    use super::super::target::{TargetView, DSV_TEXTURE2D};
+    use super::super::target::{TargetKind, TargetView, DSV_TEXTURE2D, ENTRY_BYTES};
     use super::super::{Pipeline, RenderTargets, Topology};
     use super::*;
     use anaconda_pipeline::root_signature::Descriptor;
@@ -669,7 +654,7 @@ mod tests {
                 "scissors: [0 -1 64 32]",
                 "blend factor: [0.5 0.5 0.5 0.5]",
                 "vertex buffers: slot 0: 0x1000 (region 0x1000 length 0x200) size 96 stride 12",
-                "render targets: 2, handles [0x40 -> 0x7000, format 0x1c, dimension 4] \
+                "render targets: 2, handles [0x40 -> 0x7000, format 0x18, dimension 4] \
                  [0x48 -> no view], depth [0x50 -> no view]",
                 "topology: rectangle list",
                 "root views: 0=SRV 0x1100 (region 0x1000 length 0x200) 1=unknown 0x3000 (not tracked)",

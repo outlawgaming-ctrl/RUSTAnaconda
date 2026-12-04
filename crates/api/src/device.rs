@@ -182,10 +182,12 @@ const EXECUTE_COMMAND_LISTS: usize = 35;
 /// `view` module).
 const CREATE_BUFFER_VIEW: usize = 70;
 /// The console device's `CreateRenderTargetView(resource, *const
-/// D3D12_RENDER_TARGET_VIEW_DESC, CPU handle)` and
-/// `CreateDepthStencilView(resource, *const D3D12_DEPTH_STENCIL_VIEW_DESC,
-/// CPU handle)`, at the PC's slots (run 86; the `view` module).
+/// D3D12_RENDER_TARGET_VIEW_DESC, CPU handle)`, at the PC's slot (run 86;
+/// the `view` module).
 const CREATE_RENDER_TARGET_VIEW: usize = 20;
+/// The console device's `CreateDepthStencilView(resource, *const
+/// D3D12_DEPTH_STENCIL_VIEW_DESC, CPU handle)`, at the PC's slot (run 86;
+/// the `view` module).
 const CREATE_DEPTH_STENCIL_VIEW: usize = 21;
 /// A console device method that gives an object (run 40's call site:
 /// `(0, 0, 0, 2, out)`); the title breaks when it fails.
