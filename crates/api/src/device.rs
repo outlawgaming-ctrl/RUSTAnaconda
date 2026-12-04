@@ -334,13 +334,20 @@ fn not_served(
     if kind == LIST_KIND && is_kind(this as *const c_void, LIST_KIND) {
         list::mark(this as *const list::List, n);
     }
-    if seen.logged() || trace::view_creation_logged(kind, n, seen.before) {
+    // Counted first: the index buffer's cap counts its non-null views.
+    let evidence = trace::evidence_logged(kind, n, seen.before, &args);
+    if seen.logged() || trace::view_creation_logged(kind, n, seen.before) || evidence {
         let frame = seen.frame;
         let words = trace::words(&args);
         let line = trace::call_line(frame, KINDS[kind], n, this, &trace::thread(), &words);
         eprintln!("[graphics] {line} not served, callers {}", callers());
         if kind == LIST_KIND && n == trace::BARRIER_LIKE {
             for line in trace::barrier_lines(args[0] as u32, args[1] as u64, trace::read) {
+                eprintln!("[graphics] frame {frame}: list {this:#x} method {n} {line}");
+            }
+        }
+        if kind == LIST_KIND {
+            for line in list::evidence(n, &args) {
                 eprintln!("[graphics] frame {frame}: list {this:#x} method {n} {line}");
             }
         }

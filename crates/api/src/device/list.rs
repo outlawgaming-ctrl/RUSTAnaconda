@@ -32,6 +32,7 @@ use super::{
     SET_DESCRIPTOR_HEAPS, SET_GRAPHICS_ROOT_32BIT_CONSTANTS, SET_GRAPHICS_ROOT_SIGNATURE,
     SET_GRAPHICS_ROOT_VIEW, SET_PIPELINE_STATE, S_OK,
 };
+use super::{Resource, RESOURCE_KIND};
 use crate::shaders::title_bytes;
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::dump::Dumps;
@@ -63,6 +64,10 @@ pub(super) struct Recorded {
     /// execute last took it, since the last reset: what was not made of
     /// them is counted, so the reset counts only the work after them.
     executed: u64,
+    /// The value of the last slot 20 call when lists are recorded, while
+    /// it is one slot 20 does not serve: the draws after it are logged
+    /// (§9.2 evidence).
+    unserved_topology: Option<u32>,
 }
 
 impl Recorded {
@@ -117,6 +122,7 @@ impl List {
         let never_executed = recorded.work().saturating_sub(recorded.executed);
         recorded.clear();
         recorded.executed = 0;
+        recorded.unserved_topology = None;
         never_executed
     }
 }
@@ -280,20 +286,85 @@ fn draw_indexed(on: bool, this: *const List, words: Words) -> u32 {
 /// the first of its pipeline description, and logs the root views behind
 /// the dumps in a frame logged in order.
 fn record_draw(on: bool, this: *const List, slot: usize, words: Words, command: Command) -> u32 {
+    // SAFETY: a list this module made, alive for the process.
+    let after_topology = on
+        .then(|| unsafe { &*this }.recording().unserved_topology)
+        .flatten()
+        .filter(|_| trace::take(&trace::TOPOLOGY_DRAWS, trace::TOPOLOGIES_LOGGED));
     let mut dump = None;
+    let mut vertex0 = None;
     let status = record(on, this, slot, words, |r| {
-        let region = |address| with_run(|run| run.gpu()?.region(address)).flatten();
-        dump = recorded::dump::draw_dump(&DUMPS, r, command, region);
+        if after_topology.is_some() {
+            vertex0 = vertex_buffer_0(r);
+        }
+        dump = recorded::dump::draw_dump(&DUMPS, r, command, gpu_region);
         Some(command)
     });
+    let frame = trace::frame();
+    if let Some(value) = after_topology {
+        let line = trace::after_topology_line(value, &command, vertex0, trace::read);
+        eprintln!("[graphics] frame {frame}: list {:#x} {line}", this as usize);
+    }
     if let Some(lines) = dump {
-        let frame = trace::frame();
         for line in lines {
             eprintln!("[graphics] frame {frame}: list {:#x} {line}", this as usize);
         }
     }
     root_view_bytes(trace::frame());
     status
+}
+
+/// The committed region that holds `address`, as the run's GPU memory
+/// names it.
+fn gpu_region(address: u64) -> Option<(u64, u64)> {
+    with_run(|run| run.gpu()?.region(address)).flatten()
+}
+
+/// The `(address, stride)` of the vertex buffer `recording` binds at input
+/// slot 0.
+fn vertex_buffer_0(recording: &Recording) -> Option<(u64, u32)> {
+    let span = *recorded::Bound::fold(recording.commands())
+        .vertex_buffers
+        .get(&0)?;
+    let view = recording.bytes(span)?;
+    let address = u64::from_le_bytes(view.get(..8)?.try_into().ok()?);
+    let stride = u32::from_le_bytes(view.get(12..16)?.try_into().ok()?);
+    Some((address, stride))
+}
+
+/// The lines logged after a logged unserved call of list method `slot`
+/// with `words` (§9.2 evidence): the index buffer view, the copy's
+/// objects and source bytes, or slot 62's first word.
+pub(super) fn evidence(slot: usize, words: &Words) -> Vec<String> {
+    match slot {
+        trace::INDEX_BUFFER_LIKE if words[0] != 0 => {
+            vec![trace::index_view_line(
+                words[0] as u64,
+                trace::read,
+                gpu_region,
+            )]
+        }
+        trace::COPY_LIKE => trace::copy_lines(words, host, trace::read).to_vec(),
+        trace::LIST_62 => vec![trace::rdx_line(words[0], trace::read, &trace::tables())],
+        _ => Vec::new(),
+    }
+}
+
+/// What the host knows of the object `word` names, told by its vtable read
+/// through the system, so a word that is no object costs only the read.
+fn host(word: usize) -> Option<trace::Host> {
+    let kind = trace::host_kind(word, &trace::read, &trace::tables())?;
+    if kind != RESOURCE_KIND {
+        return Some(trace::Host::Object(kind));
+    }
+    // SAFETY: its vtable is the resource's, so it is a resource made here,
+    // alive for the process.
+    let resource = unsafe { &*(word as *const Resource) };
+    let (size, _, _) = crate::footprint::footprint(&resource.desc);
+    Some(trace::Host::Resource {
+        address: resource.address,
+        size,
+    })
 }
 
 /// Bytes logged behind each dumped root view address.
@@ -349,6 +420,15 @@ handler!(
 fn primitive_topology(on: bool, this: *const List, words: Words) -> u32 {
     // The call site writes 32 bits, so the high bits are not the title's.
     let value = words[0] as u32;
+    let unserved = Topology::of(value).is_none();
+    if unserved && trace::take(&trace::TOPOLOGY_VALUES, trace::TOPOLOGIES_LOGGED) {
+        let (frame, line) = (trace::frame(), trace::topology_line(value));
+        eprintln!("[graphics] frame {frame}: list {:#x} {line}", this as usize);
+    }
+    if on {
+        // SAFETY: a list this module made, alive for the process.
+        unsafe { &*this }.recording().unserved_topology = unserved.then_some(value);
+    }
     record(on, this, IA_SET_PRIMITIVE_TOPOLOGY, words, |r| {
         let topology = Topology::of(value);
         if topology.is_none() {
@@ -1302,6 +1382,38 @@ mod tests {
         assert_eq!(commands(l).last(), Some(&Command::NoTopology));
         assert_eq!(primitive_topology(false, l, w(&[5])), E_NOTIMPL);
         assert_eq!(commands(l).len(), 2 + 11, "nothing while not recording");
+    }
+
+    #[test]
+    fn an_unserved_topology_is_kept_for_the_draws_after_it_until_reset() {
+        let l = list();
+        // SAFETY: a list made for the test, alive for the process.
+        let unserved = || unsafe { &*l }.recording().unserved_topology;
+        primitive_topology(true, l, w(&[5]));
+        assert_eq!(unserved(), Some(5));
+        let triangles = Topology::TRIANGLE_LIST_VALUE as usize;
+        primitive_topology(true, l, w(&[triangles]));
+        assert_eq!(unserved(), None, "a served value ends it");
+        primitive_topology(true, l, w(&[6]));
+        // SAFETY: as above.
+        unsafe { &*l }.reset();
+        assert_eq!(unserved(), None, "the reset ends it");
+    }
+
+    #[test]
+    fn vertex_buffer_0_is_read_from_the_bound_view() {
+        let mut r = Recording::new();
+        assert_eq!(vertex_buffer_0(&r), None);
+        let mut view = 0x1000u64.to_le_bytes().to_vec();
+        view.extend(96u32.to_le_bytes());
+        view.extend(12u32.to_le_bytes());
+        let span = r.copy(&view).unwrap();
+        r.push(Command::VertexBuffers {
+            start: 0,
+            count: 1,
+            views: Some(span),
+        });
+        assert_eq!(vertex_buffer_0(&r), Some((0x1000, 12)));
     }
 
     #[test]

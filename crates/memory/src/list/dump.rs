@@ -288,7 +288,7 @@ fn by_index(bound: &BTreeMap<u32, u64>) -> String {
 
 /// `address` with the committed region that holds it, as `region` names
 /// it, or as not tracked.
-fn located(address: u64, region: &impl Fn(u64) -> Option<(u64, u64)>) -> String {
+pub fn located(address: u64, region: &impl Fn(u64) -> Option<(u64, u64)>) -> String {
     match region(address) {
         Some((base, len)) => format!("{address:#x} (region {base:#x} length {len:#x})"),
         None => format!("{address:#x} (not tracked)"),
