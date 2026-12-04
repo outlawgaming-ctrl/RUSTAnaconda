@@ -115,7 +115,8 @@ const RECORD_HEAD: u64 = 2 * QWORD;
 /// record seen held its slot there.
 const RECORD_STAGE_AT: u64 = 0x40;
 /// Where a stage record keeps its user SGPR count, in the high half: the
-/// highest user SGPR each shader seen read was one below it.
+/// vertex shader seen reads s[8:9] as its highest user SGPRs, and the pixel
+/// shaders read the SGPR right after the count as the primitive mask.
 const USER_SGPRS_AT: u64 = 0x14;
 /// Where a stage record keeps its VGPR count, in the low half: one above
 /// the highest VGPR each shader seen used.
@@ -183,6 +184,10 @@ pub struct ConsoleShader {
     pub evidence: Evidence,
 }
 
+/// A block or part kept as evidence: its bytes, none, or why it is not
+/// read. Never a reason the shader is not read.
+pub type Kept = Result<Option<Vec<u8>>, ContainerError>;
+
 /// What a container says of its shader besides the code, kept raw until a
 /// game run shows its shape (shader-resources.md PR 3). Bytes, not code:
 /// [`evidence_line`] logs none of the code a pixel record holds.
@@ -194,15 +199,18 @@ pub struct Evidence {
     pub user_sgpr_table: Result<Vec<[u32; TABLE_ROW_DWORDS]>, ContainerError>,
     /// The second table's rows, or why they are not read.
     pub second_table: Result<Vec<[u32; TABLE_ROW_DWORDS]>, ContainerError>,
-    /// The block of row type 0x12, when the block table has one.
-    pub same_in_all: Option<Vec<u8>>,
+    /// The block of row type 0x12, when the block table has one, or why it
+    /// is not read.
+    pub same_in_all: Kept,
     /// The pipeline state validation part's data (`PSV0`), when there is
-    /// one.
-    pub psv0: Option<Vec<u8>>,
-    /// The input signature part's data (`ISG1`), when there is one.
-    pub isg1: Option<Vec<u8>>,
-    /// The output signature part's data (`OSG1`), when there is one.
-    pub osg1: Option<Vec<u8>>,
+    /// one, or why it is not read.
+    pub psv0: Kept,
+    /// The input signature part's data (`ISG1`), when there is one, or why
+    /// it is not read.
+    pub isg1: Kept,
+    /// The output signature part's data (`OSG1`), when there is one, or why
+    /// it is not read.
+    pub osg1: Kept,
 }
 
 impl Evidence {
@@ -249,7 +257,8 @@ impl ConsoleShader {
         }
         let record = &self.evidence.record;
         let len = u32_at(record, EXPORT_PATCH_DWORDS_AT, "export patch length")?;
-        if u64::from(len) * DWORD as u64 > EXPORT_SNIPPET_BYTES {
+        // With no dwords, every snippet would match the shipped code.
+        if len == 0 || u64::from(len) * DWORD as u64 > EXPORT_SNIPPET_BYTES {
             return Err(ContainerError::Unexpected {
                 what: "export patch length",
                 found: len.into(),
@@ -374,15 +383,15 @@ pub fn read(container: &[u8]) -> Result<ConsoleShader, ContainerError> {
         payload,
     } = stage_code(&shader)?;
     let (identity, program) = program(code)?;
-    let kept = |part: Option<&[u8]>| part.map(<[u8]>::to_vec);
+    let kept = |part: Result<Option<&[u8]>, _>| part.map(|part| part.map(<[u8]>::to_vec));
     let evidence = Evidence {
         record: record.to_vec(),
         user_sgpr_table: table(payload, record, &USER_SGPR_TABLE),
         second_table: table(payload, record, &SECOND_TABLE),
-        same_in_all: kept(block(dxil, rows, XDAT_SAME_IN_ALL, "block 0x12")?),
-        psv0: kept(part(container, PSV0_TAG, "PSV0 part")?),
-        isg1: kept(part(container, ISG1_TAG, "ISG1 part")?),
-        osg1: kept(part(container, OSG1_TAG, "OSG1 part")?),
+        same_in_all: kept(block(dxil, rows, XDAT_SAME_IN_ALL, "block 0x12")),
+        psv0: kept(part(container, PSV0_TAG, "PSV0 part")),
+        isg1: kept(part(container, ISG1_TAG, "ISG1 part")),
+        osg1: kept(part(container, OSG1_TAG, "OSG1 part")),
     };
     Ok(ConsoleShader {
         hardware_stage,
@@ -453,8 +462,10 @@ pub fn report(container: &[u8], surveyed: bool) -> (String, Vec<String>) {
 /// One line on what `shader`'s container says of it besides the code
 /// ([`Evidence`]), as hex dwords: the stage record's nonzero dwords after
 /// the code's offset and size, the decoded fields, the tables' rows, each
-/// render target's export patch and the block and parts kept. None of the
-/// code a pixel record holds, and no name, is in it.
+/// render target's export patch and the block and parts kept, whole. None
+/// of the code a pixel record holds, and not the name after the code, is in
+/// it; the `PSV0` part's string table, with its semantic and entry names,
+/// is.
 pub fn evidence_line(shader: &ConsoleShader) -> String {
     let evidence = &shader.evidence;
     let shown = |field: Result<u16, ContainerError>| match field {
@@ -513,13 +524,14 @@ pub fn evidence_line(shader: &ConsoleShader) -> String {
         ("OSG1", &evidence.osg1),
     ] {
         let _ = match bytes {
-            Some(bytes) => write!(
+            Ok(Some(bytes)) => write!(
                 line,
                 "; {name} {:#x} bytes {}",
                 bytes.len(),
                 hex_dwords(bytes)
             ),
-            None => write!(line, "; no {name}"),
+            Ok(None) => write!(line, "; no {name}"),
+            Err(error) => write!(line, "; {name} not read ({error})"),
         };
     }
     line
