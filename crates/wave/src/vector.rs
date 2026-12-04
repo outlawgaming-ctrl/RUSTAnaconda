@@ -7,8 +7,9 @@
 //! writes zeros.
 
 use crate::access::{vgpr, Register, DWORD_BITS};
+use crate::float::{self, Third};
 use crate::{lane_set, Half, Refusal, Wave64, HALF_LANES, HALVES};
-use anaconda_rdna::table::Field;
+use anaconda_rdna::table::{Field, Mods};
 use anaconda_rdna::{Dpp16, DppCtrl, InputMods, Instruction, Modifiers, Operand, Special, Value};
 
 /// What the interpreter gives a lane-mask write when DPP disables the write
@@ -21,11 +22,13 @@ pub const MASK_BIT_OF_DISABLED_LANE: Refusal =
 /// lane: which half-float NaN the hardware packs is not established.
 pub const PACKED_NAN: Refusal = Refusal::Unestablished("the half float a NaN packs to");
 
-/// The source that holds a carry-in or select mask: the third.
+/// The source that holds a carry-in or select mask, or a float opcode's
+/// third value: the third.
 pub const MASK_SOURCE: usize = 2;
 
 /// What a vector instruction computes in one lane from source 0, source 1
-/// and, for opcodes that read one, the lane's bit of a mask.
+/// and, for opcodes that read one, the lane's bit of a mask or a third
+/// value.
 #[derive(Clone, Copy)]
 pub enum Lanewise {
     /// D = f(S0, S1); S1 is 0 for one-source opcodes.
@@ -44,6 +47,13 @@ pub enum Lanewise {
     CarryIn(fn(u32, u32, bool) -> (u32, bool)),
     /// D = the mask bit ? S1 : S0.
     Select,
+    /// D = a single-float result of up to three values, or the refusal
+    /// for the values outside what is established ([`float`]). DPP is
+    /// refused on these too.
+    Float(float::Op),
+    /// A lane-mask bit: whether S0 has one of these relations to S1 as
+    /// single floats ([`float::compare`]), or the refusal.
+    FloatCompare(u8),
 }
 
 impl Lanewise {
@@ -51,11 +61,12 @@ impl Lanewise {
     fn apply(
         self,
         lane: usize,
-        a: u32,
-        b: u32,
+        [a, b, c]: [u32; 3],
         mask_bit: bool,
     ) -> Result<(Option<u32>, Option<bool>), Refusal> {
         Ok(match self {
+            Lanewise::Float(op) => (Some((op.run)([a, b, c])?), None),
+            Lanewise::FloatCompare(relations) => (None, Some(float::compare(relations, a, b)?)),
             Lanewise::Value(f) => (Some(f(a, b)), None),
             Lanewise::Checked(f, refusal) => (Some(f(a, b).ok_or(refusal)?), None),
             Lanewise::Numbered(f) => (Some(f(lane as u32, a, b)), None),
@@ -70,6 +81,30 @@ impl Lanewise {
             }
             Lanewise::Select => (Some(if mask_bit { b } else { a }), None),
         })
+    }
+
+    /// Where a float opcode's third value comes from; `None` for the
+    /// other kinds, whose third source is a lane mask.
+    pub fn float_third(self) -> Option<Third> {
+        match self {
+            Lanewise::Float(op) => Some(op.third),
+            Lanewise::FloatCompare(_) => Some(Third::None),
+            _ => None,
+        }
+    }
+
+    /// The operand a lane's third value is read from: a float opcode's
+    /// third source, or its destination as it was.
+    pub fn third_value<'a>(
+        self,
+        destination: Option<&'a Operand>,
+        sources: &'a [Operand],
+    ) -> Option<&'a Operand> {
+        match self.float_third()? {
+            Third::None => None,
+            Third::Source => sources.get(MASK_SOURCE),
+            Third::Destination => destination,
+        }
     }
 }
 
@@ -214,10 +249,16 @@ pub fn lanewise(name: &str) -> Option<(Lanewise, bool)> {
     if let Some((_, op)) = LANEWISE.iter().find(|(n, _)| *n == name) {
         return Some((*op, false));
     }
+    if let Some((_, op)) = float::OPS.iter().find(|(n, _)| *n == name) {
+        return Some((Lanewise::Float(*op), false));
+    }
     let (condition, writes_exec) = match name.strip_prefix("v_cmpx_") {
         Some(condition) => (condition, true),
         None => (name.strip_prefix("v_cmp_")?, false),
     };
+    if let Some(relations) = float::COMPARES.iter().position(|n| *n == condition) {
+        return Some((Lanewise::FloatCompare(relations as u8), writes_exec));
+    }
     let (_, compare) = COMPARES.iter().find(|(n, _)| *n == condition)?;
     Some((Lanewise::Compare(*compare), writes_exec))
 }
@@ -259,9 +300,15 @@ impl Wave64 {
         op: Lanewise,
         writes_exec: bool,
     ) -> Result<(), Refusal> {
-        plain(inst, 0)?;
+        modifiers(inst, 0, float_result(op))?;
         let dpp = matches!(inst.modifiers, Modifiers::Dpp16(_) | Modifiers::Dpp8(_));
-        if dpp && matches!(op, Lanewise::Checked(..)) {
+        // No float compare's table entry has DPP today: named so that one
+        // given it is refused too.
+        let refuses_values = matches!(
+            op,
+            Lanewise::Checked(..) | Lanewise::Float(_) | Lanewise::FloatCompare(_)
+        );
+        if dpp && refuses_values {
             return Err(Refusal::Modifier("DPP on an opcode that refuses a value"));
         }
         if writes_exec {
@@ -270,27 +317,28 @@ impl Wave64 {
         let (destinations, sources) = split(inst);
         let vector_dst = destinations
             .iter()
-            .find(|o| matches!(o.value, Value::Vgpr { .. }))
-            .map(vgpr)
-            .transpose()?;
+            .find(|o| matches!(o.value, Value::Vgpr { .. }));
+        let third = op.third_value(vector_dst, sources);
+        let vector_dst = vector_dst.map(vgpr).transpose()?;
         let mask_dst = destinations
             .iter()
             .find(|o| !matches!(o.value, Value::Vgpr { .. }));
+        // A float opcode's third source is a lane's value, not a mask.
         let mask_in = match sources.get(MASK_SOURCE) {
-            Some(op) => self.read(inst, op)?,
-            None => 0,
+            Some(mask) if op.float_third().is_none() => self.read(inst, mask)?,
+            _ => 0,
         };
         let writes_mask = mask_dst.is_some() || writes_exec;
         // What the sources and the mask destination name is checked before
         // any lane runs, so a refusal for it does not depend on EXEC.
-        self.check_sources(inst, sources)?;
+        self.check_sources(inst, sources, third)?;
         if let Some(dst) = mask_dst {
             Register::written(inst, dst)?;
         }
         let mut results = [HalfResult::default(); HALVES];
         for half in Half::BOTH {
             results[half.index()] =
-                self.lanewise_half(inst, op, sources, mask_in, half, writes_mask)?;
+                self.lanewise_half(inst, op, (sources, third), mask_in, half, writes_mask)?;
         }
         let mask = Half::join(results.map(|r| r.mask));
         if let Some(dst) = mask_dst {
@@ -315,11 +363,12 @@ impl Wave64 {
         &self,
         inst: &Instruction,
         op: Lanewise,
-        sources: &[Operand],
+        (sources, third): (&[Operand], Option<&Operand>),
         mask_in: u64,
         half: Half,
         writes_mask: bool,
     ) -> Result<HalfResult, Refusal> {
+        let clamp = clamps(inst);
         let exec = half.bits(self.exec);
         let mask_in = half.bits(mask_in);
         let src0 = sources.first().ok_or(Refusal::Operand)?;
@@ -331,11 +380,17 @@ impl Wave64 {
                 }
                 continue;
             };
-            let b = match sources.get(1) {
-                Some(op) => self.lane_value(inst, op, half, lane)?,
-                None => 0,
+            let rest = [sources.get(1), third].map(|source| match source {
+                Some(op) => self.lane_value(inst, op, half, lane),
+                None => Ok(0),
+            });
+            let values = [a, rest[0]?, rest[1]?];
+            let (value, bit) = op.apply(half.wave_lane(lane), values, lane_set(mask_in, lane))?;
+            // Only a float result is clamped (`modifiers`).
+            let value = match value {
+                Some(value) if clamp => Some(float::clamped(value)?),
+                value => value,
             };
-            let (value, bit) = op.apply(half.wave_lane(lane), a, b, lane_set(mask_in, lane))?;
             if let Some(value) = value {
                 out.values[lane] = value;
                 out.written |= 1 << lane;
@@ -348,7 +403,12 @@ impl Wave64 {
     }
 
     /// Refuses what the sources name, as running a lane would.
-    fn check_sources(&self, inst: &Instruction, sources: &[Operand]) -> Result<(), Refusal> {
+    fn check_sources(
+        &self,
+        inst: &Instruction,
+        sources: &[Operand],
+        third: Option<&Operand>,
+    ) -> Result<(), Refusal> {
         let src0 = sources.first().ok_or(Refusal::Operand)?;
         match &inst.modifiers {
             Modifiers::Dpp16(dpp) => {
@@ -362,8 +422,8 @@ impl Wave64 {
                 self.lane_value(inst, src0, Half::Low, 0)?;
             }
         }
-        if let Some(src1) = sources.get(1) {
-            self.lane_value(inst, src1, Half::Low, 0)?;
+        for source in sources.get(1).into_iter().chain(third) {
+            self.lane_value(inst, source, Half::Low, 0)?;
         }
         Ok(())
     }
@@ -421,10 +481,57 @@ pub fn split(inst: &Instruction) -> (&[Operand], &[Operand]) {
     inst.operands.split_at(first_source)
 }
 
+/// Whether `inst` clamps its result to 0..1: a VOP3 clamp bit. Only read
+/// once [`Wave64::refusal`] has passed, which leaves the bit to float
+/// results.
+pub fn clamps(inst: &Instruction) -> bool {
+    matches!(inst.modifiers, Modifiers::Vop3 { clamp: true, .. })
+}
+
+/// Whether `op` is a float opcode, and then whether its result is a float.
+fn float_result(op: Lanewise) -> Option<bool> {
+    match op {
+        Lanewise::Float(op) => Some(op.clamps),
+        Lanewise::FloatCompare(_) => Some(false),
+        _ => None,
+    }
+}
+
+/// The VOP3 abs and neg bits the sources of `inst` report: one bit a
+/// source, where the opcode's table entry has the modifier.
+fn source_bits(inst: &Instruction) -> (u8, u8) {
+    let (_, sources) = split(inst);
+    let bits = |set: fn(&InputMods) -> bool| {
+        let sources = sources.iter().enumerate();
+        sources.fold(0, |bits, (i, op)| bits | u8::from(set(&op.input)) << i)
+    };
+    (bits(|input| input.abs), bits(|input| input.neg))
+}
+
 /// Refuses the modifiers the interpreter does not apply: SDWA, source
 /// modifiers (DPP16's too, which integer opcodes do not report), and any
 /// VOP3 clamp, omod, abs or neg bit, or op_sel bit outside `op_sel_used`.
 pub(crate) fn plain(inst: &Instruction, op_sel_used: u8) -> Result<(), Refusal> {
+    modifiers(inst, op_sel_used, None)
+}
+
+/// As [`plain`], but for a float opcode (`float_result`: whether its
+/// result is a float): there the abs and neg of a source are applied where
+/// the opcode's table entry has them, and so is a clamp of a float result.
+/// A bit set where the entry has none is still refused, and so are omod,
+/// which the hardware ignores under one float mode, and sext.
+fn modifiers(
+    inst: &Instruction,
+    op_sel_used: u8,
+    float_result: Option<bool>,
+) -> Result<(), Refusal> {
+    let (abs_applied, neg_applied) = match float_result {
+        Some(_) => source_bits(inst),
+        None => (0, 0),
+    };
+    // Every float result's table entry has the clamp today: checked so
+    // that one without it has the bit refused, as abs and neg are.
+    let clamp_applied = float_result == Some(true) && inst.info.mods.contains(Mods::CLAMP);
     match inst.modifiers {
         Modifiers::Sdwa(_) => return Err(Refusal::Modifier("sdwa")),
         Modifiers::Dpp16(Dpp16 {
@@ -443,22 +550,23 @@ pub(crate) fn plain(inst: &Instruction, op_sel_used: u8) -> Result<(), Refusal> 
     } = inst.modifiers
     {
         let unused = [
-            (clamp, "clamp"),
+            (clamp && !clamp_applied, "clamp"),
             (omod != 0, "omod"),
             (op_sel & !op_sel_used != 0, "op_sel"),
-            (abs != 0, "abs"),
-            (neg != 0, "neg"),
+            (abs != abs_applied, "abs"),
+            (neg != neg_applied, "neg"),
             (high, "high"),
         ];
         if let Some((_, name)) = unused.iter().find(|(set, _)| *set) {
             return Err(Refusal::Modifier(name));
         }
     }
-    if inst
-        .operands
-        .iter()
-        .any(|o| o.input != InputMods::default())
-    {
+    let refused = |input: &InputMods| match float_result {
+        // No float opcode's table entry has sext outside SDWA today.
+        Some(_) => input.sext,
+        None => *input != InputMods::default(),
+    };
+    if inst.operands.iter().any(|o| refused(&o.input)) {
         return Err(Refusal::Modifier("source abs, neg or sext"));
     }
     Ok(())

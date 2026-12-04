@@ -142,7 +142,8 @@ impl Lowered {
     /// read back, with their number. Each such reason is counted once in
     /// `tally` as `Hatch::ShaderStopped`: how often the host shades a
     /// vertex is its own choice, so the count says only that a reason was
-    /// reached.
+    /// reached. A shader with [`approximations`](Lowered::approximations)
+    /// is counted once as `Hatch::ShaderApproximate`.
     ///
     /// Panics when `counts` is not [`draw_stop_slots`](Lowered::draw_stop_slots)
     /// long.
@@ -152,6 +153,7 @@ impl Lowered {
             self.draw_stop_slots(),
             "a stops buffer of this program"
         );
+        self.count_approximate(tally);
         let reasons = self.stops().iter().cloned().map(DrawStop::Program);
         let stops = [DrawStop::StepLimit, DrawStop::NoMeaning]
             .into_iter()

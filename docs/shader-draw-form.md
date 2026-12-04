@@ -212,6 +212,30 @@ reads it back.
 
 `Lowered::stops` still lists every stop a program can reach before it runs.
 
+A float instruction has a stop for each refusal its values can bring
+(`anaconda_wave::float`): a NaN, a denormal or a result at or below the
+smallest normal, zeros of both signs in a minimum, maximum or median or a
+clamp of -0, a fraction that rounds to 1.0, a float past the range of the
+integer it is converted to. Each is a slot of the buffer, none to four an
+instruction (a compare has at most the denormal's, an integer made a
+float none), and in a wave the first lane to refuse names the stop. They
+go when the program resource register, which holds the console's float
+mode, reaches the launch block (`Launch`); until then a program's float
+work is done only for the values whose result does not depend on that
+mode.
+
+A shader that holds a float result that is not established says so
+(`Lowered::approximations`), and each read of a wave's or a draw's outcome
+counts it once as `Hatch::ShaderApproximate`, whether or not a lane ran
+the instruction. There are two kinds: a result that rounds (sums,
+products, the fused multiply-add, the fraction, an integer made a float),
+on the assumption that the console rounds to nearest even, and the
+reciprocal and roots, which run as a stand-in for the console's results,
+known only to about one unit in the last place: the reciprocal and the
+square root correctly rounded, and `v_rsq_f32` as the reciprocal of that
+root, never more than one unit from the correctly rounded value. No
+switch turns either off.
+
 ## 6. Tests
 
 - **Lane by lane on the interpreter** (everywhere): every corpus program
@@ -233,6 +257,15 @@ reads it back.
   a pixel entry made from the hand-written shapes; the target read back
   matches `export::meaning` of the interpreter's exports, and a stopped
   lane is counted.
+- **Float arithmetic**: the shader works floats out in integers and the
+  interpreter with the host's floats, so each checks the other. The
+  corpus has worlds of float triples for it (`corpus::FLOAT_TRIPLES`:
+  ties, carries, cancellation, exponents 0 to 66 apart, products that
+  dominate, are dominated and cancel; `corpus::FLOAT_EDGES`: each refusal
+  at its edge and its neighbour, every one a lane run alone; normals from
+  a fixed seed). The interpreter's own results are checked against bits
+  worked out by hand (`float/tests.rs`); the shader is checked only
+  against the interpreter, on the worlds' values.
 
 ## 7. Cost
 
@@ -250,7 +283,18 @@ one turn, so a vector instruction costs one lane's work. What remains:
   since the step limit and an export with no meaning can stop any
   program; leaving it out of programs that provably cannot stop is for
   when measurement asks;
-- compile time of the host compiler, measured per program on CI.
+- compile time of the host compiler, measured per program on CI;
+- **float arithmetic in integers**: a sum, product or fused sum is a few
+  hundred integer operations a lane where the host has one float
+  instruction, and a reciprocal or root loops 26 times. The host compiler
+  inlines the helper into every instruction that calls it, so the text it
+  compiles grows with the program's float instructions. Not measured yet:
+  the compile time of a title-sized program (tens of fused sums, 64 lanes
+  in the wave form) under the host compiler is to be measured on CI
+  before such programs are lowered in a run. If it is too long, the float
+  helpers are called from one place a step (the instruction leaves its
+  operands and an operation number, and one switch after the lane loop's
+  fetch runs it), so each is compiled once a program.
 
 `Cost` reports per program.
 

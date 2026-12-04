@@ -11,6 +11,7 @@ mod corpus;
 mod warp;
 
 use anaconda_shader::{lower, lower_lane, Lowered, Stop};
+use anaconda_wave::float;
 use anaconda_wave::launch::{packing_difference, CROSSES_UNLAUNCHED, LANE_NOT_LAUNCHED};
 use anaconda_wave::scalar::{EXEC_OPS, PURE};
 use anaconda_wave::vector::{Lanewise, COMPARES, LANEWISE};
@@ -19,7 +20,7 @@ use anaconda_wave::{Error, Refusal, LANES};
 /// Instructions in the interpreter's tests when this was written; the
 /// corpus reads them from that file's source, and a change of its layout
 /// must not quietly drop any.
-const INTERPRETER_INSTRUCTIONS: usize = 243;
+const INTERPRETER_INSTRUCTIONS: usize = 431;
 /// How the function of a shader's first instruction starts.
 const INSTRUCTIONS: &str = "uint2 at_";
 
@@ -63,6 +64,88 @@ fn the_corpus_is_the_interpreters_tests_and_every_program_lowers() {
             named.contains(&format!("cmp_{name}(")),
             "{name}: no program"
         );
+    }
+    for (name, _) in float::OPS {
+        assert!(named.contains(&format!(" {name}(")), "{name}: no program");
+    }
+    // A float compare is one function, called with its condition's number.
+    for (relations, name) in float::COMPARES.iter().enumerate() {
+        assert!(
+            named.contains(&format!("float_compare({relations}u,")),
+            "{name}: no program"
+        );
+    }
+}
+
+/// One instruction followed by `s_endpgm`.
+fn alone_program(words: &[u32]) -> Vec<u32> {
+    let program = [words, &[0xbf81_0000]].concat();
+    assert!(corpus::programs().contains(&program), "{program:#x?}");
+    program
+}
+
+/// `v_add_f32_e32 v1, v0, v2`, `v_mul_f32_e32 v1, v0, v2`, `v_fma_f32 v1,
+/// v0, v2, v3`, `v_fmac_f32_e32 v1, v0, v2` and `v_min3_f32 v1, v0, v2,
+/// v3`.
+const ADD: &[u32] = &[0x0602_0500];
+const MULTIPLY: &[u32] = &[0x1002_0500];
+const FUSED: &[u32] = &[0xd54b_0001, 0x040e_0500];
+const FUSED_ONTO: &[u32] = &[0x5602_0500];
+const LEAST: &[u32] = &[0xd551_0001, 0x040e_0500];
+/// `v_sqrt_f32_e32 v1, v0` and `v_rcp_f32_e32 v1, v0`.
+const ROOT: &[u32] = &[0x7e02_6700];
+const RECIPROCAL: &[u32] = &[0x7e02_5500];
+
+#[test]
+fn a_shader_that_rounds_or_stands_in_says_so() {
+    for (words, approximate) in [
+        (ADD, vec!["v_add_f32_e32"]),
+        (FUSED, vec!["v_fma_f32"]),
+        (ROOT, vec!["v_sqrt_f32_e32"]),
+        // A minimum is exact whatever the float mode.
+        (LEAST, vec![]),
+    ] {
+        let program = alone_program(words);
+        for form in [lower, lower_lane] {
+            assert_eq!(
+                form(&program, corpus::STEP_LIMIT).approximations(),
+                approximate
+            );
+        }
+    }
+}
+
+#[test]
+fn the_float_worlds_run_the_arithmetic_whole_and_every_edge_alone() {
+    let limit = u64::from(corpus::STEP_LIMIT);
+    let worlds = corpus::worlds();
+    // Sums, products and fused sums of every triple, and of the two
+    // worlds of normals with moderate exponents after it; those also run
+    // the root and the reciprocal.
+    let arithmetic = [ADD, MULTIPLY, FUSED, FUSED_ONTO, LEAST];
+    for (world, more) in [
+        (0, &[][..]),
+        (1, &[ROOT, RECIPROCAL]),
+        (2, &[ROOT, RECIPROCAL]),
+    ] {
+        let wave = &worlds[corpus::TRIPLES_WORLD + world];
+        assert_eq!(wave.exec, u64::MAX);
+        for words in arithmetic.iter().chain(more) {
+            let ran = wave.clone().run(&alone_program(words), limit);
+            assert_eq!(ran, Ok(2), "world {world}, {words:#x?}");
+        }
+    }
+    // Each edge is the triple of some lane run alone, and each stops some
+    // float opcode there.
+    let lanes: Vec<[u32; 3]> = corpus::lone_worlds()
+        .iter()
+        .map(|lane| [0, 2, 3].map(|reg| lane.vgpr(reg, 0)))
+        .collect();
+    for edge in corpus::FLOAT_EDGES {
+        assert!(lanes.contains(&edge), "{edge:#x?}: not a lane run alone");
+    }
+    for world in &worlds[corpus::FIRST_EDGE_WORLD..] {
+        assert!(world.clone().run(&alone_program(ADD), limit).is_err());
     }
 }
 

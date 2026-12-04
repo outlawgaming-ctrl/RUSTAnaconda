@@ -605,3 +605,567 @@ bool cmp_gt_u32(uint a, uint b) { return a > b; }
 bool cmp_ne_u32(uint a, uint b) { return a != b; }
 bool cmp_ge_u32(uint a, uint b) { return a >= b; }
 bool cmp_t_u32(uint a, uint b) { return true; }
+
+// --- Single floats, one lane, in integers ----------------------------------
+//
+// What anaconda-wave's float module gives, worked out here on the bits:
+// no host float type, compare or conversion is used, so no compiler
+// folding, host denormal mode or host rounding can change a result. The
+// algorithms are the IEEE 754 definitions of each operation, rounded to
+// nearest with ties to even.
+//
+// Every function sets `why` to 0, or to the float refusal (FLOAT_NAN ...)
+// its values bring; its result then means nothing.
+
+static const uint FLOAT_SIGN = 0x80000000u;
+static const uint FLOAT_INFINITY = 0x7f800000u;
+// The smallest normal's magnitude, and the leading one of a significand.
+static const uint FLOAT_MIN_NORMAL = 0x00800000u;
+static const uint FLOAT_ONE = 0x3f800000u;
+static const uint FLOAT_HALF = 0x3f000000u;
+static const uint FLOAT_FRACTION = 0x007fffffu;
+static const uint FLOAT_FRACTION_BITS = 23u;
+static const uint FLOAT_EXPONENT_MAX = 0xffu;
+// The exponent field of 1.0.
+static const uint FLOAT_BIAS = 127u;
+// The exponent field of the first floats that are all whole numbers.
+static const uint FLOAT_WHOLE = FLOAT_BIAS + FLOAT_FRACTION_BITS;
+
+uint float_magnitude(uint bits) { return bits & ~FLOAT_SIGN; }
+bool float_is_zero(uint bits) { return float_magnitude(bits) == 0u; }
+bool float_is_infinite(uint bits) { return float_magnitude(bits) == FLOAT_INFINITY; }
+
+bool is_denormal(uint bits)
+{
+    return !float_is_zero(bits) && float_magnitude(bits) < FLOAT_MIN_NORMAL;
+}
+
+uint float_exponent(uint bits) { return (bits >> FLOAT_FRACTION_BITS) & FLOAT_EXPONENT_MAX; }
+
+// The 24 bits of a normal float's significand, leading one included.
+uint float_significand(uint bits) { return (bits & FLOAT_FRACTION) | FLOAT_MIN_NORMAL; }
+
+// A source with its modifiers: the absolute value first, then the negation.
+uint float_modified(uint bits, bool absolute, bool negated)
+{
+    if (absolute) { bits &= ~FLOAT_SIGN; }
+    return negated ? bits ^ FLOAT_SIGN : bits;
+}
+
+// The refusal for inputs outside the domain: a NaN first, then a denormal.
+// A value an opcode does not read is given as 0.
+uint float_admit(uint a, uint b, uint c)
+{
+    if (is_nan(a) || is_nan(b) || is_nan(c)) { return FLOAT_NAN; }
+    if (is_denormal(a) || is_denormal(b) || is_denormal(c)) { return FLOAT_DENORMAL; }
+    return 0u;
+}
+
+// A sum that is one of its inputs: refused at the smallest normal, as
+// every sum is (a minimum, maximum or median gives an input as it was).
+uint float_kept(uint bits, out uint why)
+{
+    why = float_magnitude(bits) == FLOAT_MIN_NORMAL ? FLOAT_DENORMAL : 0u;
+    return bits;
+}
+
+// A float result clamped to 0..1; no NaN reaches it.
+uint float_clamp(uint bits, out uint why)
+{
+    why = 0u;
+    if (bits == FLOAT_SIGN) { why = FLOAT_SIGNED_ZERO; return 0u; }
+    if ((bits & FLOAT_SIGN) != 0u) { return 0u; }
+    return min(bits, FLOAT_ONE);
+}
+
+// `value` shifted right by any amount, with bit 0 also set when a set bit
+// was shifted out: the bit that says the true value is a little more.
+uint shift_right_sticky(uint value, uint amount)
+{
+    if (amount == 0u) { return value; }
+    if (amount >= 32u) { return value != 0u ? 1u : 0u; }
+    return (value >> amount) | ((value << (32u - amount)) != 0u ? 1u : 0u);
+}
+
+uint2 shift_right_sticky_64(uint2 value, uint amount)
+{
+    if (amount == 0u) { return value; }
+    if (amount >= 64u) { return uint2(nonzero(value) ? 1u : 0u, 0u); }
+    uint2 shifted = shift_right_64(value, amount);
+    uint2 back = shift_left_64(shifted, amount);
+    bool lost = back.x != value.x || back.y != value.y;
+    return uint2(shifted.x | (lost ? 1u : 0u), shifted.y);
+}
+
+uint2 add_64(uint2 a, uint2 b)
+{
+    uint low = a.x + b.x;
+    return uint2(low, a.y + b.y + (low < a.x ? 1u : 0u));
+}
+
+uint2 subtract_64(uint2 a, uint2 b)
+{
+    return uint2(a.x - b.x, a.y - b.y - (a.x < b.x ? 1u : 0u));
+}
+
+bool less_64(uint2 a, uint2 b)
+{
+    return a.y < b.y || (a.y == b.y && a.x < b.x);
+}
+
+// A limb of a product: half a dword.
+static const uint LIMB_BITS = 16u;
+static const uint LIMB = (1u << LIMB_BITS) - 1u;
+
+// The 48-bit product of two 24-bit significands, from 16-bit limbs.
+uint2 multiply_24(uint a, uint b)
+{
+    uint a_low = a & LIMB;
+    uint a_high = a >> LIMB_BITS;
+    uint b_low = b & LIMB;
+    uint b_high = b >> LIMB_BITS;
+    uint low = a_low * b_low;
+    uint middle = a_low * b_high + a_high * b_low;
+    uint sum = low + (middle << LIMB_BITS);
+    return uint2(sum, a_high * b_high + (middle >> LIMB_BITS) + (sum < low ? 1u : 0u));
+}
+
+// Bits of a 32-bit significand below the 24 a float keeps, and their
+// value when the significand is half way between two floats.
+static const uint FLOAT_ROUND_BITS = 8u;
+static const uint FLOAT_ROUND_TIE = 1u << (FLOAT_ROUND_BITS - 1u);
+
+// The float nearest `significand` * 2^`exponent`, ties to even, with
+// `sign`. The significand is not zero; its bit 0 may be a sticky bit when
+// at least 26 bits are above it. A result at or below the smallest normal
+// is refused: that covers every value too small for a normal float,
+// whichever way the hardware would round it.
+uint float_round_pack(uint sign, int exponent, uint significand, out uint why)
+{
+    why = 0u;
+    uint zeros = leading_zeros(significand);
+    significand <<= zeros;
+    // The leading one is bit 31: 24 bits are kept and the rest decide the
+    // rounding.
+    int field = exponent - int(zeros) + 31 + int(FLOAT_BIAS);
+    uint kept = significand >> FLOAT_ROUND_BITS;
+    uint rest = significand & (2u * FLOAT_ROUND_TIE - 1u);
+    bool odd = (kept & 1u) != 0u;
+    if (rest > FLOAT_ROUND_TIE || (rest == FLOAT_ROUND_TIE && odd)) { kept += 1u; }
+    if (kept == 2u * FLOAT_MIN_NORMAL)
+    {
+        kept = FLOAT_MIN_NORMAL;
+        field += 1;
+    }
+    if (field >= int(FLOAT_EXPONENT_MAX)) { return sign | FLOAT_INFINITY; }
+    if (field < 1 || (field == 1 && kept == FLOAT_MIN_NORMAL))
+    {
+        why = FLOAT_DENORMAL;
+        return 0u;
+    }
+    return sign | (uint(field) << FLOAT_FRACTION_BITS) | (kept & FLOAT_FRACTION);
+}
+
+// Bits a significand is moved up by before a sum, to keep what an
+// alignment shifts out.
+static const uint FLOAT_GUARD_BITS = 7u;
+
+uint float_add(uint a, uint b, out uint why)
+{
+    why = float_admit(a, b, 0u);
+    if (why != 0u) { return 0u; }
+    if (float_is_infinite(a) || float_is_infinite(b))
+    {
+        if (float_is_infinite(a) && float_is_infinite(b) && a != b)
+        {
+            why = FLOAT_NAN;
+            return 0u;
+        }
+        return float_is_infinite(a) ? a : b;
+    }
+    // A sum of zeros is -0 only when both are.
+    if (float_is_zero(a) && float_is_zero(b)) { return a & b; }
+    if (float_is_zero(a)) { return float_kept(b, why); }
+    if (float_is_zero(b)) { return float_kept(a, why); }
+    // The larger magnitude first: the result has its sign.
+    if (float_magnitude(a) < float_magnitude(b))
+    {
+        uint swapped = a;
+        a = b;
+        b = swapped;
+    }
+    uint larger = float_significand(a) << FLOAT_GUARD_BITS;
+    uint smaller = shift_right_sticky(float_significand(b) << FLOAT_GUARD_BITS,
+                                      float_exponent(a) - float_exponent(b));
+    uint sum = ((a ^ b) & FLOAT_SIGN) == 0u ? larger + smaller : larger - smaller;
+    // An exact zero difference is +0.
+    if (sum == 0u) { return 0u; }
+    int exponent = int(float_exponent(a)) - int(FLOAT_WHOLE + FLOAT_GUARD_BITS);
+    return float_round_pack(a & FLOAT_SIGN, exponent, sum, why);
+}
+
+// Bits of a 48-bit product below its top 32.
+static const uint PRODUCT_LOW_BITS = 16u;
+
+uint float_mul(uint a, uint b, out uint why)
+{
+    why = float_admit(a, b, 0u);
+    if (why != 0u) { return 0u; }
+    uint sign = (a ^ b) & FLOAT_SIGN;
+    bool zero = float_is_zero(a) || float_is_zero(b);
+    if (float_is_infinite(a) || float_is_infinite(b))
+    {
+        if (zero) { why = FLOAT_NAN; }
+        return sign | FLOAT_INFINITY;
+    }
+    if (zero) { return sign; }
+    uint2 product = multiply_24(float_significand(a), float_significand(b));
+    // The top 32 of its 48 bits, the 16 below as the sticky bit.
+    uint significand = shift_right_sticky_64(product, PRODUCT_LOW_BITS).x;
+    int exponent = int(float_exponent(a)) + int(float_exponent(b))
+        - int(2u * FLOAT_WHOLE - PRODUCT_LOW_BITS);
+    return float_round_pack(sign, exponent, significand, why);
+}
+
+// Bits the product and the addend of a fused multiply-add are moved up by,
+// to bit 62 of a 64-bit sum: the lower of the two is shifted down to the
+// other, and only a value far below the other loses bits to the sticky
+// bit.
+static const uint FMA_PRODUCT_SHIFT = 15u;
+static const uint FMA_ADDEND_SHIFT = 39u;
+
+// a * b + c, rounded once.
+uint float_fma(uint a, uint b, uint c, out uint why)
+{
+    why = float_admit(a, b, c);
+    if (why != 0u) { return 0u; }
+    uint product_sign = (a ^ b) & FLOAT_SIGN;
+    uint addend_sign = c & FLOAT_SIGN;
+    bool zero = float_is_zero(a) || float_is_zero(b);
+    if (float_is_infinite(a) || float_is_infinite(b))
+    {
+        if (zero || (float_is_infinite(c) && addend_sign != product_sign)) { why = FLOAT_NAN; }
+        return product_sign | FLOAT_INFINITY;
+    }
+    if (float_is_infinite(c)) { return c; }
+    // A sum of zeros is -0 only when both are.
+    if (zero && float_is_zero(c)) { return product_sign & addend_sign; }
+    if (zero) { return float_kept(c, why); }
+    uint2 sum = shift_left_64(multiply_24(float_significand(a), float_significand(b)),
+                              FMA_PRODUCT_SHIFT);
+    int exponent = int(float_exponent(a)) + int(float_exponent(b))
+        - int(2u * FLOAT_WHOLE + FMA_PRODUCT_SHIFT);
+    uint sign = product_sign;
+    if (!float_is_zero(c))
+    {
+        uint2 product = sum;
+        // The significand moved up by FMA_ADDEND_SHIFT, 32 of it by place.
+        uint2 addend = uint2(0u, float_significand(c) << (FMA_ADDEND_SHIFT - 32u));
+        int addend_exponent = int(float_exponent(c)) - int(FLOAT_WHOLE + FMA_ADDEND_SHIFT);
+        if (exponent > addend_exponent)
+        {
+            addend = shift_right_sticky_64(addend, uint(exponent - addend_exponent));
+        }
+        else
+        {
+            product = shift_right_sticky_64(product, uint(addend_exponent - exponent));
+            exponent = addend_exponent;
+        }
+        if (product_sign == addend_sign)
+        {
+            sum = add_64(product, addend);
+        }
+        else if (less_64(product, addend))
+        {
+            sum = subtract_64(addend, product);
+            sign = addend_sign;
+        }
+        else
+        {
+            sum = subtract_64(product, addend);
+        }
+        // An exact zero difference is +0.
+        if (!nonzero(sum)) { return 0u; }
+    }
+    if (sum.y == 0u) { return float_round_pack(sign, exponent, sum.x, why); }
+    // The top 32 bits, the rest as the sticky bit.
+    uint zeros = leading_zeros(sum.y);
+    sum = shift_left_64(sum, zeros);
+    return float_round_pack(sign, exponent + 32 - int(zeros),
+                            sum.y | (sum.x != 0u ? 1u : 0u), why);
+}
+
+// Whether a and b are zeros of different sign.
+bool float_mixed_zeros(uint a, uint b)
+{
+    return float_is_zero(a) && float_is_zero(b) && a != b;
+}
+
+// The refusal for a minimum, maximum or median of two values, or of
+// `three`: a NaN, a denormal, then zeros of both signs.
+uint float_ordered(uint a, uint b, uint c, bool three)
+{
+    uint why = float_admit(a, b, three ? c : 0u);
+    bool mixed = float_mixed_zeros(a, b)
+        || (three && (float_mixed_zeros(a, c) || float_mixed_zeros(b, c)));
+    return why != 0u ? why : mixed ? FLOAT_SIGNED_ZERO : 0u;
+}
+
+// A number that orders floats that are not NaNs as their values; both
+// zeros give 0.
+int float_key(uint bits)
+{
+    return (bits & FLOAT_SIGN) != 0u ? -int(float_magnitude(bits)) : int(bits);
+}
+
+// Equal values have equal bits once float_ordered has passed.
+uint float_lesser(uint a, uint b) { return float_key(b) < float_key(a) ? b : a; }
+uint float_greater(uint a, uint b) { return float_key(a) < float_key(b) ? b : a; }
+
+// How a float is rounded to a whole number.
+static const uint ROUND_TOWARD_ZERO = 0u;
+static const uint ROUND_DOWN = 1u;
+static const uint ROUND_UP = 2u;
+static const uint ROUND_NEAREST_EVEN = 3u;
+
+// `a` rounded to a whole number; a zero result has the sign of `a`.
+uint float_whole(uint a, uint mode, out uint why)
+{
+    why = float_admit(a, 0u, 0u);
+    uint exponent = float_exponent(a);
+    // Whole already, or infinite.
+    if (why != 0u || exponent >= FLOAT_WHOLE) { return a; }
+    uint sign = a & FLOAT_SIGN;
+    bool away = (mode == ROUND_DOWN && sign != 0u) || (mode == ROUND_UP && sign == 0u);
+    if (exponent < FLOAT_BIAS)
+    {
+        // Below 1: zero, or one when rounded away from zero.
+        bool one = away || (mode == ROUND_NEAREST_EVEN && float_magnitude(a) > FLOAT_HALF);
+        return sign | (one && !float_is_zero(a) ? FLOAT_ONE : 0u);
+    }
+    // The significand's bit that counts ones; the bits below are the
+    // fraction.
+    uint unit = 1u << (FLOAT_WHOLE - exponent);
+    uint fraction = a & (unit - 1u);
+    uint midway = unit >> 1u;
+    bool odd = (float_significand(a) & unit) != 0u;
+    bool nearer = fraction > midway || (fraction == midway && odd);
+    bool up = fraction != 0u && (away || (mode == ROUND_NEAREST_EVEN && nearer));
+    // A carry out of the significand is the next exponent.
+    return a - fraction + (up ? unit : 0u);
+}
+
+// a - floor(a), rounded.
+uint float_fraction(uint a, out uint why)
+{
+    uint whole = float_whole(a, ROUND_DOWN, why);
+    if (why != 0u) { return 0u; }
+    uint fraction = float_add(a, whole ^ FLOAT_SIGN, why);
+    if (why == 0u && fraction == FLOAT_ONE) { why = FLOAT_FRACT_ONE; }
+    return fraction;
+}
+
+// An integer's magnitude as the nearest float.
+uint float_of_integer(uint sign, uint magnitude, out uint why)
+{
+    why = 0u;
+    if (magnitude == 0u) { return 0u; }
+    return float_round_pack(sign, 0, magnitude, why);
+}
+
+// The exponent field of 2^31.
+static const uint FLOAT_I32_END = FLOAT_BIAS + 31u;
+// -2^31, the one float of that exponent a signed integer holds.
+static const uint FLOAT_I32_FIRST = 0xcf000000u;
+
+// `a` toward zero as a 32-bit integer. A value past the integer's range
+// is refused; a denormal gives 0.
+uint float_to_integer(uint a, bool is_signed, out uint why)
+{
+    why = 0u;
+    if (is_nan(a))
+    {
+        why = FLOAT_NAN;
+        return 0u;
+    }
+    uint exponent = float_exponent(a);
+    bool negative = (a & FLOAT_SIGN) != 0u;
+    if (exponent < FLOAT_BIAS) { return 0u; }
+    if (is_signed && a == FLOAT_I32_FIRST) { return FLOAT_SIGN; }
+    if (exponent >= (is_signed ? FLOAT_I32_END : FLOAT_I32_END + 1u) || (negative && !is_signed))
+    {
+        why = FLOAT_OUT_OF_RANGE;
+        return 0u;
+    }
+    uint magnitude = float_significand(a);
+    if (exponent >= FLOAT_WHOLE)
+    {
+        magnitude <<= exponent - FLOAT_WHOLE;
+    }
+    else
+    {
+        magnitude >>= FLOAT_WHOLE - exponent;
+    }
+    return negative ? 0u - magnitude : magnitude;
+}
+
+// Quotient and root bits worked out: the 24 kept, a guard bit, and one
+// more for a significand whose result has no leading one in the first.
+static const uint FLOAT_DIGITS = 26u;
+
+// 1 / a, correctly rounded: the stand-in for the hardware's reciprocal.
+uint float_rcp(uint a, out uint why)
+{
+    why = float_admit(a, 0u, 0u);
+    if (why != 0u) { return 0u; }
+    uint sign = a & FLOAT_SIGN;
+    if (float_is_zero(a)) { return sign | FLOAT_INFINITY; }
+    if (float_is_infinite(a)) { return sign; }
+    // 2^48 over the significand, a bit a turn.
+    uint divisor = float_significand(a);
+    uint remainder = FLOAT_MIN_NORMAL;
+    uint quotient = 0u;
+    [loop] for (uint digit = 0u; digit < FLOAT_DIGITS; digit++)
+    {
+        quotient <<= 1u;
+        if (remainder >= divisor)
+        {
+            remainder -= divisor;
+            quotient |= 1u;
+        }
+        remainder <<= 1u;
+    }
+    // 1 / (m * 2^(e - 150)) is (2^48 / m) * 2^(102 - e), 48 being the
+    // 23 bits the remainder starts with and the 25 the turns after the
+    // first add; one bit more is the sticky bit.
+    int exponent = int(FLOAT_WHOLE) - int(FLOAT_FRACTION_BITS + FLOAT_DIGITS)
+        - int(float_exponent(a));
+    return float_round_pack(sign, exponent, (quotient << 1u) | (remainder != 0u ? 1u : 0u), why);
+}
+
+// The square root, correctly rounded: the stand-in for the hardware's.
+uint float_sqrt(uint a, out uint why)
+{
+    why = float_admit(a, 0u, 0u);
+    if (why != 0u || float_is_zero(a) || a == FLOAT_INFINITY) { return a; }
+    if ((a & FLOAT_SIGN) != 0u)
+    {
+        why = FLOAT_NAN;
+        return 0u;
+    }
+    // The value as radicand * 2^exponent with an even exponent.
+    uint radicand = float_significand(a);
+    int exponent = int(float_exponent(a)) - int(FLOAT_WHOLE);
+    if ((exponent & 1) != 0)
+    {
+        radicand <<= 1u;
+        exponent -= 1;
+    }
+    // The root of radicand * 2^26, a bit a turn from two bits of the
+    // radicand: its 26 bits first, then zeros.
+    uint root = 0u;
+    uint remainder = 0u;
+    [loop] for (uint digit = 0u; digit < FLOAT_DIGITS; digit++)
+    {
+        remainder <<= 2u;
+        if (digit < FLOAT_DIGITS / 2u)
+        {
+            remainder |= (radicand >> (FLOAT_DIGITS - 2u - 2u * digit)) & 3u;
+        }
+        uint trial = (root << 2u) | 1u;
+        root <<= 1u;
+        if (remainder >= trial)
+        {
+            remainder -= trial;
+            root |= 1u;
+        }
+    }
+    // One bit more is the sticky bit.
+    return float_round_pack(0u, exponent / 2 - int(FLOAT_DIGITS / 2u) - 1,
+                            (root << 1u) | (remainder != 0u ? 1u : 0u), why);
+}
+
+// Whether `a` has one of `relations` (FLOAT_LESS ...) to `b`. A NaN is
+// unordered; a denormal is refused, but by the conditions that hold for
+// no relation or for every one, which read nothing.
+bool float_compare(uint relations, uint a, uint b, out uint why)
+{
+    why = 0u;
+    if (relations == 0u || relations == FLOAT_ANY_RELATION) { return relations != 0u; }
+    if (is_denormal(a) || is_denormal(b))
+    {
+        why = FLOAT_DENORMAL;
+        return false;
+    }
+    uint relation = is_nan(a) || is_nan(b) ? FLOAT_UNORDERED
+        : float_key(a) < float_key(b) ? FLOAT_LESS
+        : float_key(a) == float_key(b) ? FLOAT_EQUAL
+        : FLOAT_GREATER;
+    return (relations & relation) != 0u;
+}
+
+// --- The single-float opcodes, one lane: D from up to three values ----------
+
+uint v_add_f32(uint a, uint b, uint c, out uint why) { return float_add(a, b, why); }
+uint v_sub_f32(uint a, uint b, uint c, out uint why) { return float_add(a, b ^ FLOAT_SIGN, why); }
+uint v_subrev_f32(uint a, uint b, uint c, out uint why) { return float_add(b, a ^ FLOAT_SIGN, why); }
+uint v_mul_f32(uint a, uint b, uint c, out uint why) { return float_mul(a, b, why); }
+uint v_fma_f32(uint a, uint b, uint c, out uint why) { return float_fma(a, b, c, why); }
+uint v_fmac_f32(uint a, uint b, uint c, out uint why) { return float_fma(a, b, c, why); }
+
+uint v_min_f32(uint a, uint b, uint c, out uint why)
+{
+    why = float_ordered(a, b, c, false);
+    return float_lesser(a, b);
+}
+
+uint v_max_f32(uint a, uint b, uint c, out uint why)
+{
+    why = float_ordered(a, b, c, false);
+    return float_greater(a, b);
+}
+
+uint v_min3_f32(uint a, uint b, uint c, out uint why)
+{
+    why = float_ordered(a, b, c, true);
+    return float_lesser(float_lesser(a, b), c);
+}
+
+uint v_max3_f32(uint a, uint b, uint c, out uint why)
+{
+    why = float_ordered(a, b, c, true);
+    return float_greater(float_greater(a, b), c);
+}
+
+uint v_med3_f32(uint a, uint b, uint c, out uint why)
+{
+    why = float_ordered(a, b, c, true);
+    return float_greater(float_lesser(a, b), float_lesser(float_greater(a, b), c));
+}
+
+uint v_trunc_f32(uint a, uint b, uint c, out uint why) { return float_whole(a, ROUND_TOWARD_ZERO, why); }
+uint v_floor_f32(uint a, uint b, uint c, out uint why) { return float_whole(a, ROUND_DOWN, why); }
+uint v_ceil_f32(uint a, uint b, uint c, out uint why) { return float_whole(a, ROUND_UP, why); }
+uint v_rndne_f32(uint a, uint b, uint c, out uint why) { return float_whole(a, ROUND_NEAREST_EVEN, why); }
+uint v_fract_f32(uint a, uint b, uint c, out uint why) { return float_fraction(a, why); }
+
+uint v_cvt_f32_i32(uint a, uint b, uint c, out uint why)
+{
+    uint sign = a & FLOAT_SIGN;
+    return float_of_integer(sign, sign != 0u ? 0u - a : a, why);
+}
+
+uint v_cvt_f32_u32(uint a, uint b, uint c, out uint why) { return float_of_integer(0u, a, why); }
+uint v_cvt_i32_f32(uint a, uint b, uint c, out uint why) { return float_to_integer(a, true, why); }
+uint v_cvt_u32_f32(uint a, uint b, uint c, out uint why) { return float_to_integer(a, false, why); }
+uint v_rcp_f32(uint a, uint b, uint c, out uint why) { return float_rcp(a, why); }
+uint v_rcp_iflag_f32(uint a, uint b, uint c, out uint why) { return float_rcp(a, why); }
+uint v_sqrt_f32(uint a, uint b, uint c, out uint why) { return float_sqrt(a, why); }
+
+// The reciprocal of the rounded root: two roundings, as the interpreter's.
+uint v_rsq_f32(uint a, uint b, uint c, out uint why)
+{
+    uint root = float_sqrt(a, why);
+    if (why != 0u) { return 0u; }
+    return float_rcp(root, why);
+}

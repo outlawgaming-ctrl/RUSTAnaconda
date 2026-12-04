@@ -9,7 +9,9 @@
 //!
 //! What the interpreter refuses whatever a wave holds is asked of it
 //! ([`Wave64::refusal`]) rather than decided again here; the refusals
-//! that depend on a wave's values are tested by the shader.
+//! that depend on a wave's values are tested by the shader. A float
+//! opcode's are the list the interpreter gives ([`float::Op::stops`]),
+//! which the prelude's function of the opcode's name reports by number.
 //!
 //! A lowering for a wave launched with only some lanes (the draw form,
 //! docs/shader-draw-form.md) is the same lowering with shorter lane loops,
@@ -25,6 +27,7 @@ use anaconda_rdna::table::Field;
 use anaconda_rdna::{decode_wave, Encoding, Instruction, Modifiers, Operand, Value, Wave};
 use anaconda_wave::access::{vgpr, LaneSource, Register, Source, DWORD_BITS};
 use anaconda_wave::export::{Plan, REPEATED};
+use anaconda_wave::float::{self, Basis};
 use anaconda_wave::input::{Interpolated, NOT_THE_PRIM_MASK};
 use anaconda_wave::lanes::{
     dpp16_source, one_destination, swizzle_pattern, swizzle_source, DPP8_INACTIVE_SOURCE,
@@ -36,7 +39,7 @@ use anaconda_wave::scalar::{
     destination, immediate, is_64, Condition, Control, Saved, EXEC_OPS, PURE,
 };
 use anaconda_wave::vector::{
-    dpp16_ctrl, lanewise, split, Lanewise, MASK_BIT_OF_DISABLED_LANE, MASK_SOURCE,
+    clamps, dpp16_ctrl, lanewise, split, Lanewise, MASK_BIT_OF_DISABLED_LANE, MASK_SOURCE,
 };
 use anaconda_wave::LANES;
 use anaconda_wave::{base_name, branch_target, Error, Refusal, Wave64, HALF_LANES};
@@ -80,6 +83,9 @@ pub(crate) struct Emitter<'a> {
     /// The lane patterns of DPP and swizzle instructions, as constant
     /// arrays declared before the entry point.
     pub(crate) tables: String,
+    /// The instructions lowered whose results are not established
+    /// (`Basis`), by mnemonic.
+    pub(crate) approximate: Vec<&'static str>,
 }
 
 impl<'a> Emitter<'a> {
@@ -91,6 +97,7 @@ impl<'a> Emitter<'a> {
             reasons: Vec::new(),
             cost: Cost::default(),
             tables: String::new(),
+            approximate: Vec::new(),
         }
     }
 
@@ -350,23 +357,28 @@ impl<'a> Emitter<'a> {
         self.cost.lane_loops += 1;
         let (destinations, sources) = split(inst);
         let is_vgpr = |o: &&Operand| matches!(o.value, Value::Vgpr { .. });
-        let vector_dst = match destinations.iter().find(is_vgpr) {
+        let vector_dst = destinations.iter().find(is_vgpr);
+        let third = op.third_value(vector_dst, sources);
+        let vector_dst = match vector_dst {
             Some(dst) => Some(self.vgpr(dst)?),
             None => None,
         };
         let mask_dst = destinations.iter().find(|o| !is_vgpr(o));
 
+        // A float opcode's third source is a lane's value, not a mask.
         let mask_in = match sources.get(MASK_SOURCE) {
-            Some(mask) => read(inst, mask)?,
-            None => ZERO.to_string(),
+            Some(mask) if op.float_third().is_none() => read(inst, mask)?,
+            _ => ZERO.to_string(),
         };
         let mut compute = format!(
             "uint2 exec = pair(EXEC);\nuint2 mask_in = {mask_in};\nuint2 mask = {ZERO};\nuint2 written = {ZERO};\n"
         );
-        let b = match sources.get(1) {
-            Some(src1) => self.lane_source(inst, src1, "every_b", &mut compute)?,
-            None => "0u".to_string(),
-        };
+        let mut rest =
+            [(sources.get(1), "every_b"), (third, "every_c")].map(|(source, every)| match source {
+                Some(source) => self.lane_source(inst, source, every, &mut compute),
+                None => Some("0u".to_string()),
+            });
+        let (b, c) = (rest[0].take()?, rest[1].take()?);
         let writes_mask = mask_dst.is_some() || writes_exec;
         let fetch = self.source0(at, inst, sources.first()?, &mut compute)?;
 
@@ -397,6 +409,25 @@ impl<'a> Emitter<'a> {
                 result(&format!("{name}(a, b, lane_bit(mask_in, lane), carry)"))
             ),
             Lanewise::Select => result("lane_bit(mask_in, lane) ? b : a"),
+            Lanewise::Float(float) => {
+                if float.basis != Basis::Exact {
+                    self.approximate.push(inst.info.name);
+                }
+                let clamp = if clamps(inst) {
+                    "if (why == 0u)\n{\nvalue = float_clamp(value, why);\n}\n"
+                } else {
+                    ""
+                };
+                format!(
+                    "uint c = {c};\nuint why;\nuint value = {name}(a, b, c, why);\n{clamp}{}if (why == 0u)\n{{\n{}}}\n",
+                    float_refusal(&float.stops(clamps(inst))),
+                    result("value")
+                )
+            }
+            Lanewise::FloatCompare(relations) => format!(
+                "uint why;\nif (float_compare({relations}u, a, b, why))\n{{\nmask |= lane_mask(lane);\n}}\n{}",
+                float_refusal(float::compare_refusals(relations))
+            ),
         };
         let run = format!("uint b = {b};\n{apply}");
         let lane = match (fetch.guarded, writes_mask) {
@@ -424,23 +455,24 @@ impl<'a> Emitter<'a> {
         // The interpreter refuses DPP on a checked opcode, so its refusal
         // is the only one here.
         let unestablished = match op {
-            Lanewise::Checked(_, refusal) => Some(refusal),
-            _ => None,
+            Lanewise::Checked(_, refusal) => vec![refusal],
+            Lanewise::Float(float) => float.stops(clamps(inst)),
+            Lanewise::FloatCompare(relations) => float::compare_refusals(relations).to_vec(),
+            _ => Vec::new(),
         };
         Some(Body {
             compute,
             commit,
-            refusals: fetch
-                .refusal
-                .or(disabled)
-                .or(unestablished)
-                .into_iter()
-                .collect(),
+            refusals: match fetch.refusal.or(disabled) {
+                Some(refusal) => vec![refusal],
+                None => unestablished,
+            },
         })
     }
 
-    /// What `op` gives a lane, as an expression in the lane loop. A scalar
-    /// is read once, before the loop, into `every`.
+    /// What `op` gives a lane, as an expression in the lane loop, with
+    /// the operand's abs and neg (a float opcode's). A scalar is read
+    /// once, before the loop, into `every`.
     fn lane_source(
         &mut self,
         inst: &Instruction,
@@ -448,12 +480,17 @@ impl<'a> Emitter<'a> {
         every: &str,
         before: &mut String,
     ) -> Option<String> {
-        Some(match LaneSource::of(inst, op).ok()? {
+        let bits = match LaneSource::of(inst, op).ok()? {
             LaneSource::Vgpr(reg) => format!("ld({}u + lane)", self.layout.vgpr(reg)),
             LaneSource::Scalar(source) => {
                 *before += &format!("uint {every} = {}.x;\n", value(source, false));
                 every.to_string()
             }
+        };
+        Some(if op.input.abs || op.input.neg {
+            format!("float_modified({bits}, {}, {})", op.input.abs, op.input.neg)
+        } else {
+            bits
         })
     }
 
@@ -707,6 +744,29 @@ written |= lane_mask(lane);
         );
         Some(gathered(dst, &lanes, Some(PERMUTE_ACROSS_HALVES)))
     }
+}
+
+/// The lines of a lane, after a float opcode has set `why`, that refuse
+/// for it: each of `stops`, the opcode's refusals in the order the
+/// interpreter checks them, is the instruction's refusal of that place,
+/// and the first lane to refuse keeps its reason. The last of them takes
+/// every code left, so a code the prelude gives and the opcode's table
+/// lacks stops the lane instead of leaving it unwritten and running.
+fn float_refusal(stops: &[Refusal]) -> String {
+    let mut lines = String::new();
+    for (place, stop) in (1..).zip(stops) {
+        let code = float::REFUSALS
+            .iter()
+            .position(|(_, refusal)| refusal == stop);
+        let code = code.expect("a float opcode refuses with float refusals") + 1;
+        let given = if place == stops.len() {
+            "why != 0u".to_string()
+        } else {
+            format!("why == {code}u")
+        };
+        lines += &format!("if ({given} && refused == 0u)\n{{\nrefused = {place}u;\n}}\n");
+    }
+    lines
 }
 
 /// The body of an instruction that gives each active lane a new value of

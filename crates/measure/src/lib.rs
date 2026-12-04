@@ -70,6 +70,19 @@ pub enum Hatch {
     /// A pipeline the title asked for that could not be made.
     PipelineMissing,
     /// A shader run in an approximate form (for example wave64 not exact).
+    ///
+    /// A lowered shader counts it for float results that are not
+    /// established (`anaconda_shader::Lowered::approximations`): once
+    /// each time the outcome of a wave or of a draw is read, when the
+    /// program holds such an instruction, whether or not that wave ran
+    /// it. There are two kinds. A result that rounds assumes the console
+    /// rounds to nearest even; that count goes when the program resource
+    /// register, which holds the float mode, reaches the launch. A
+    /// reciprocal or root runs as a stand-in for the console's, which is
+    /// within about one unit in the last place (correctly rounded, but
+    /// for `v_rsq_f32`, the reciprocal of the rounded root); that
+    /// count goes when a captured run establishes the console's results.
+    /// No switch turns either off.
     ShaderApproximate,
     /// A wave of a lowered shader stopped before `s_endpgm`, or never ran:
     /// it reached an instruction the translator refuses or does not lower

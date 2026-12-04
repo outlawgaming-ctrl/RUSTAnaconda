@@ -188,11 +188,11 @@ pub const FLOWS: &[&[u32]] = &[
     &[0xd777_0000, 0x0004_0100, ENDPGM],
     PIXEL_SHAPE,
     // s_mov_b64 exec, -1, then a lane instruction: v_mov_b32 v1, 7, and
-    // one the interpreter refuses whatever a wave holds (v_add_f32 v0, v1,
-    // v2). A wave launched with one lane stops at either for the lanes
+    // one the interpreter refuses whatever a wave holds (v_exp_f32 v0,
+    // v1). A wave launched with one lane stops at either for the lanes
     // that were not launched.
     &[0xbefe_04c1, 0x7e02_0287, ENDPGM],
-    &[0xbefe_04c1, 0x0600_0501, ENDPGM],
+    &[0xbefe_04c1, 0x7e00_4b01, ENDPGM],
     // A target exported twice, and a position after the done one: exp
     // param0 v4, v5, v6, v7 twice; exp pos0 v1, v2, v3, v0 done then exp
     // pos1 v0, v0, v0, v0 done.
@@ -363,6 +363,185 @@ const FLOATS: [u32; 17] = [
     0x337f_ffff,
 ];
 
+/// Source 0, source 1 and third value of float opcodes, inside what the
+/// interpreter runs for sums, products and fused sums: the cases that
+/// tell a soft float's rounding, alignment and cancellation apart.
+pub const FLOAT_TRIPLES: [[u32; 3]; 36] = [
+    // 1.5, 2.5 and 0.5.
+    [0x3fc0_0000, 0x4020_0000, 0x3f00_0000],
+    // (1 + 2^-23)^2 - (1 + 2^-22): 2^-46 only when rounded once.
+    [0x3f80_0001, 0x3f80_0001, 0xbf80_0002],
+    // Ties: 1 + 2^-24 goes down to the even, from an odd significand up.
+    [0x3f80_0000, 0x3380_0000, 0x3f80_0000],
+    [0x3f80_0001, 0x3380_0000, 0x3f80_0001],
+    // Just above and just below a tie.
+    [0x3f80_0000, 0x3380_0001, 0xbf80_0000],
+    [0x3f80_0000, 0x337f_ffff, 0x4000_0000],
+    // A rounding that carries into the exponent.
+    [0x3fff_ffff, 0x3380_0000, 0x3fff_ffff],
+    // Overflow, the tie at the largest float, and just below it.
+    [0x7f7f_ffff, 0x7f7f_ffff, 0x7f7f_ffff],
+    [0x7f7f_ffff, 0x7300_0000, 0x3f80_0000],
+    [0x7f7f_ffff, 0x72ff_ffff, 0xbf80_0000],
+    // Cancellation, to 2^-23, to an exact zero, and across an exponent.
+    [0x3f80_0001, 0xbf80_0000, 0x3400_0000],
+    [0x4049_0fdb, 0xc049_0fdb, 0x4049_0fdb],
+    [0x4000_0000, 0xbfff_ffff, 0x4080_0000],
+    // Exponents 1, 23, 24, 25, 31, 32, 33 and 66 apart.
+    [0x3fc0_0000, 0x3f40_0001, 0xbf90_0000],
+    [0x3f80_0000, 0x3400_0001, 0x3400_0001],
+    [0x3f80_0001, 0xb380_0000, 0xb380_0000],
+    [0x3f80_0000, 0xb300_0000, 0x3300_0000],
+    [0x3f80_0000, 0xb000_0000, 0x3000_0000],
+    [0x3f80_0000, 0xaf80_0000, 0x2f80_0000],
+    [0x3f80_0000, 0xaf00_0000, 0x2f00_0000],
+    [0x3f80_0000, 0x9e80_0000, 0x1e80_0000],
+    // A product over a small addend, and a small product under an addend.
+    [0x4040_0000, 0x40a0_0000, 0x3380_0000],
+    [0x3380_0000, 0x3380_0000, 0x3f80_0000],
+    // A product its addend cancels: 1.5 * 2 - 3, 1 * 1 - 1, 2^126 - 2^126.
+    [0x3fc0_0000, 0x4000_0000, 0xc040_0000],
+    [0x3f80_0000, 0x3f80_0000, 0xbf80_0000],
+    [0x5f00_0000, 0x5f00_0000, 0xfe80_0000],
+    // A sum just below a tie that a double would round onto it.
+    [0x3980_0100, 0x397f_fe00, 0x3f80_0001],
+    // A product past the largest float with a finite sum.
+    [0x7f00_0000, 0x4000_0000, 0xff00_0000],
+    // A product that is a tie.
+    [0x3f80_0003, 0x3fc0_0000, 0x3f80_0000],
+    // One unit above the smallest normal.
+    [0x0080_0001, 0x3f80_0000, 0x0080_0001],
+    // 2^24 + 1 and 2^24 + 3, ties of whole numbers.
+    [0x4b80_0000, 0x3f80_0000, 0x3f00_0000],
+    [0x4b80_0001, 0x3f80_0000, 0xbf80_0000],
+    // -10 * 10 + 100, and 3 * (1/3) - 1.
+    [0xc120_0000, 0x4120_0000, 0x42c8_0000],
+    [0x3eaa_aaab, 0x4040_0000, 0xbf80_0000],
+    // A product whose last bits decide a tie of the sum.
+    [0x3f80_0001, 0x3f80_0001, 0x4b80_0000],
+    // (1 - 2^-24)^2 - (1 - 2^-23) = 2^-48.
+    [0x3f7f_ffff, 0x3f7f_ffff, 0xbf7f_fffe],
+];
+
+/// Triples at the edges of what the interpreter runs, and their
+/// neighbours: each is refused by some opcode, so a whole wave of them
+/// stops, and each is a lane run alone ([`float_edge`]).
+pub const FLOAT_EDGES: [[u32; 3]; 63] = [
+    // Zeros of each sign.
+    [0x0000_0000, 0x0000_0000, 0x0000_0000],
+    [0x8000_0000, 0x8000_0000, 0x8000_0000],
+    [0x0000_0000, 0x8000_0000, 0x0000_0000],
+    [0x8000_0000, 0x0000_0000, 0x3f80_0000],
+    [0x3f80_0000, 0x0000_0000, 0x8000_0000],
+    [0x0000_0000, 0x40a0_0000, 0x8000_0000],
+    [0x8000_0000, 0x40a0_0000, 0x8000_0000],
+    // Infinities: kept, cancelled, times zero.
+    [0x7f80_0000, 0x3f80_0000, 0x3f80_0000],
+    [0xff80_0000, 0x7f80_0000, 0x3f80_0000],
+    [0x7f80_0000, 0x7f80_0000, 0xff80_0000],
+    [0x7f80_0000, 0x0000_0000, 0x3f80_0000],
+    [0x3f80_0000, 0x3f80_0000, 0x7f80_0000],
+    // A NaN and a denormal in each place, and both.
+    [0x7fc0_0000, 0x3f80_0000, 0x3f80_0000],
+    [0x3f80_0000, 0xff80_0001, 0x3f80_0000],
+    [0x3f80_0000, 0x3f80_0000, 0x7fc0_0000],
+    [0x0000_0001, 0x3f80_0000, 0x3f80_0000],
+    [0x3f80_0000, 0x807f_ffff, 0x3f80_0000],
+    [0x3f80_0000, 0x3f80_0000, 0x0040_0000],
+    [0x0000_0001, 0x7fc0_0000, 0x3f80_0000],
+    // Results around the smallest normal: products, sums, and a product an
+    // addend lifts.
+    [0x0080_0000, 0x3f00_0000, 0x0000_0000],
+    [0x0080_0000, 0x3f80_0000, 0x8080_0000],
+    [0x0100_0000, 0x8080_0000, 0x0000_0000],
+    [0x0080_0001, 0x8080_0000, 0x0000_0000],
+    [0x0180_0000, 0x8080_0000, 0x0000_0000],
+    [0x0d80_0000, 0x0d80_0000, 0x0000_0000],
+    [0x0d80_0000, 0x0d80_0000, 0x3f80_0000],
+    // Fractions that round to 1, and the last that does not.
+    [0xb180_0000, 0x4000_0000, 0x3f00_0000],
+    [0xb300_0000, 0x4000_0000, 0x3f00_0000],
+    [0xb380_0000, 0x4000_0000, 0x3f00_0000],
+    // Halves: 0.5, -0.5, 1.5, 2.5, 8388607.5, -8388607.5, 8388606.5, and
+    // each side of 0.5.
+    [0x3f00_0000, 0x4000_0000, 0x3f00_0000],
+    [0xbf00_0000, 0x4000_0000, 0x3f00_0000],
+    [0x3fc0_0000, 0xc000_0000, 0x3f00_0000],
+    [0x4020_0000, 0xc000_0000, 0x3f00_0000],
+    [0x4aff_ffff, 0x4000_0000, 0xbf00_0000],
+    [0xcaff_ffff, 0x4000_0000, 0xbf00_0000],
+    [0x4aff_fffd, 0x4000_0000, 0xbf00_0000],
+    [0x3f00_0001, 0x4000_0000, 0xbf00_0000],
+    [0x3eff_ffff, 0x4000_0000, 0xbf00_0000],
+    // Integers that are ties as floats, and the ends of their range.
+    [0x0100_0001, 0x4000_0000, 0x3f00_0000],
+    [0x0100_0003, 0x4000_0000, 0x3f00_0000],
+    [0x7fff_ffff, 0x4000_0000, 0x3f00_0000],
+    [0xffff_ffff, 0x4000_0000, 0x3f00_0000],
+    [0x8000_0000, 0x4000_0000, 0x3f00_0000],
+    // Floats at the ends of the integers: 2^31, -2^31, 2^32 and their
+    // neighbours, -1 and its.
+    [0x4f00_0000, 0x4000_0000, 0x3f00_0000],
+    [0xcf00_0000, 0x4000_0000, 0x3f00_0000],
+    [0xcf00_0001, 0x4000_0000, 0x3f00_0000],
+    [0x4eff_ffff, 0x4000_0000, 0x3f00_0000],
+    [0x4f7f_ffff, 0x4000_0000, 0x3f00_0000],
+    [0x4f80_0000, 0x4000_0000, 0x3f00_0000],
+    [0xbf80_0000, 0x4000_0000, 0x3f00_0000],
+    [0xbf7f_ffff, 0x4000_0000, 0x3f00_0000],
+    [0x3f7f_ffff, 0x4000_0000, 0x3f00_0000],
+    // Reciprocals at the smallest normal, and plain ones and roots.
+    [0x7f7f_ffff, 0x3f80_0000, 0x3f80_0000],
+    [0x7e80_0000, 0x3f80_0000, 0x3f80_0000],
+    [0x7e7f_ffff, 0x3f80_0000, 0x3f80_0000],
+    [0x4040_0000, 0x3f80_0000, 0x3f80_0000],
+    [0x4000_0000, 0x3f80_0000, 0x3f80_0000],
+    [0x0080_0000, 0x3f80_0000, 0x3f80_0000],
+    // The smallest normal kept: plus zero, and a zero product plus it.
+    [0x0080_0000, 0x0000_0000, 0x0080_0000],
+    // Results a clamp meets: below 0, inside, 1 and just above.
+    [0xbfc0_0000, 0xc020_0000, 0xbf00_0000],
+    [0x3e80_0000, 0x3e80_0000, 0x3e80_0000],
+    [0x3f00_0000, 0x3f00_0000, 0x0000_0000],
+    [0x3f00_0000, 0x3f00_0001, 0x0000_0000],
+];
+
+/// Worlds of [`FLOAT_EDGES`]: each holds as many edges as lanes run
+/// alone.
+const EDGE_WORLDS: usize = FLOAT_EDGES.len() / ALONE.len();
+
+/// Which value of a triple a register holds, as the interpreter's float
+/// lines read them: v0 the first, v2 the second, v3 and v1 (which
+/// `v_fmac_f32` reads) the third, and so on by fours.
+fn triple_value(triple: [u32; 3], reg: usize) -> u32 {
+    triple[[0, 2, 1, 2][reg % 4]]
+}
+
+fn float_triple(reg: usize, lane: usize) -> u32 {
+    triple_value(FLOAT_TRIPLES[lane % FLOAT_TRIPLES.len()], reg)
+}
+
+/// Edge world `world`: its lanes run alone hold the edges from
+/// `world * ALONE.len()`, one each, and the other lanes any.
+fn float_edge(world: usize, reg: usize, lane: usize) -> u32 {
+    let index = match ALONE.iter().position(|alone| *alone == lane) {
+        Some(place) => world * ALONE.len() + place,
+        None => world + lane,
+    };
+    triple_value(FLOAT_EDGES[index % FLOAT_EDGES.len()], reg)
+}
+
+/// A normal float with no pattern, from a fixed seed: its exponent within
+/// `spread` of 1.0's, and positive in the registers of a triple's first
+/// value, so that roots and reciprocals run.
+fn float_noise(spread: u32, reg: usize, lane: usize) -> u32 {
+    const ONE_EXPONENT: u32 = 127;
+    let bits = scrambled((reg * LANES + lane) as u32 ^ spread << 16);
+    let exponent = ONE_EXPONENT - spread / 2 + (bits >> 23) % (spread + 1);
+    let sign = if reg % 4 == 0 { 0 } else { bits & 0x8000_0000 };
+    sign | exponent << 23 | bits & 0x007f_ffff
+}
+
 /// A value with no pattern, from `seed`.
 fn scrambled(seed: u32) -> u32 {
     let mixed = (seed ^ 0x9e37_79b9).wrapping_mul(0x85eb_ca6b);
@@ -393,7 +572,8 @@ type Fill = fn(usize, usize) -> u32;
 /// The waves each program starts from: EXEC, VCC, SCC and a fill. They
 /// cover no lane, one half, every lane and scattered lanes, with small
 /// counted values, the edges, in-half lane addresses, noise, many senders
-/// to one lane, and floats.
+/// to one lane, floats at the edges of the half floats, and the triples
+/// float arithmetic is checked on.
 const WORLDS: &[(u64, u64, bool, Fill)] = &[
     (u64::MAX, 0xaaaa_aaaa_5555_5555, false, |reg, lane| {
         (100 * reg + lane) as u32
@@ -423,7 +603,31 @@ const WORLDS: &[(u64, u64, bool, Fill)] = &[
     (u64::MAX, 0, false, |reg, lane| {
         FLOATS[(reg * 5 + lane * 7) % FLOATS.len()]
     }),
+    // Float triples: the cases every sum and product runs, then normals
+    // from a seed with exponents close together, apart, and anywhere.
+    (u64::MAX, 0, true, float_triple),
+    (u64::MAX, 0x5555_5555_aaaa_aaaa, false, |reg, lane| {
+        float_noise(2, reg, lane)
+    }),
+    (u64::MAX, 0, false, |reg, lane| float_noise(40, reg, lane)),
+    (0xffff_0000_ffff_ffff, 0, true, |reg, lane| {
+        float_noise(253, reg, lane)
+    }),
+    // The float edges, seven a world.
+    (u64::MAX, 0, false, |reg, lane| float_edge(0, reg, lane)),
+    (u64::MAX, 0, false, |reg, lane| float_edge(1, reg, lane)),
+    (u64::MAX, 0, false, |reg, lane| float_edge(2, reg, lane)),
+    (u64::MAX, 0, false, |reg, lane| float_edge(3, reg, lane)),
+    (u64::MAX, 0, false, |reg, lane| float_edge(4, reg, lane)),
+    (u64::MAX, 0, false, |reg, lane| float_edge(5, reg, lane)),
+    (u64::MAX, 0, false, |reg, lane| float_edge(6, reg, lane)),
+    (u64::MAX, 0, false, |reg, lane| float_edge(7, reg, lane)),
+    (u64::MAX, 0, false, |reg, lane| float_edge(8, reg, lane)),
 ];
+
+/// The first world of float triples, and of float edges.
+pub const TRIPLES_WORLD: usize = 10;
+pub const FIRST_EDGE_WORLD: usize = WORLDS.len() - EDGE_WORLDS;
 
 /// The memory every world is given: 256 dwords from an address whose low
 /// dword carries 0x100 bytes in, as the descriptor programs of [`FLOWS`]
@@ -555,5 +759,15 @@ fn check(lowered: &Lowered, program: &[u32], worlds: &[Wave64], image: &[u32], r
         tally.get(Hatch::ShaderStopped),
         stopped,
         "{program:#x?}: every stopped wave is counted"
+    );
+    let approximate = if lowered.approximations().is_empty() {
+        0
+    } else {
+        worlds.len() as u64
+    };
+    assert_eq!(
+        tally.get(Hatch::ShaderApproximate),
+        approximate,
+        "{program:#x?}: every wave of a shader that rounds or stands in is counted"
     );
 }

@@ -5,7 +5,7 @@
 //! [`Register`], [`LaneSource`]), so the translator resolves operands, and
 //! refuses them, by the same rules.
 
-use crate::{Half, Refusal, Wave64};
+use crate::{float, Half, Refusal, Wave64};
 use anaconda_rdna::table::LiteralClass;
 use anaconda_rdna::{Instruction, Operand, Special, Value};
 
@@ -194,7 +194,8 @@ impl Wave64 {
     }
 
     /// The 32-bit value `op` gives lane `lane` of `half`: its VGPR there,
-    /// or the scalar value every lane reads.
+    /// or the scalar value every lane reads, with the operand's abs and
+    /// neg. Only a float opcode gets this far with either set.
     pub(crate) fn lane_value(
         &self,
         inst: &Instruction,
@@ -202,10 +203,11 @@ impl Wave64 {
         half: Half,
         lane: usize,
     ) -> Result<u32, Refusal> {
-        Ok(match LaneSource::of(inst, op)? {
+        let bits = match LaneSource::of(inst, op)? {
             LaneSource::Vgpr(reg) => self.vgpr_in(half, reg, lane),
             LaneSource::Scalar(source) => self.value(source, false) as u32,
-        })
+        };
+        Ok(float::modified(bits, op.input))
     }
 }
 
