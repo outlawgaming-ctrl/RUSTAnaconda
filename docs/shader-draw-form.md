@@ -1079,6 +1079,13 @@ method is proven.
   list. Deleted when those slots are served. Slots 24, 70, 75, 126 and 142
   are served for their logged values (first-draw PR N, §9.2), so only 72,
   74 and 131 still need it.
+- `ANACONDA_DRAW_RESOLVE` also takes inclusive ranges (`1-60000`), and the
+  replayer logs once a run, for each description and reason, why the host
+  refused a draw that decoded whole (first-draw PR T). Run 100 showed
+  description 3 is the title's clear-by-draw: its pixel shader exports
+  the vertex colour, (0, 0, 0, 1), which is what every capture held, so
+  that draw replays correctly. A range shows which other descriptions get
+  how far.
 - New `ANACONDA_PLACEHOLDER_FILL`: `Kind::Hatch { delete_in_step: 4 }`, a
   flag, off by default (first-draw PR Q). Run 97 made 147 of description
   3's draws and captured an all-black target, which may be what they wrote
