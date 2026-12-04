@@ -11,8 +11,9 @@
 //! later frames.
 
 use super::{
-    draw_refusal, u32_at, u64_at, Bound, Command, Recording, Span, Topology, BLEND_FACTOR_BYTES,
-    CPU_HANDLE_BYTES, RECT_BYTES, VERTEX_BUFFER_VIEW_BYTES, VIEWPORT_BYTES, WORD_BYTES,
+    draw_refusal, u32_at, u64_at, Bound, Command, Recording, Refusal, Span, Topology,
+    BLEND_FACTOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES, VERTEX_BUFFER_VIEW_BYTES, VIEWPORT_BYTES,
+    WORD_BYTES,
 };
 use anaconda_pipeline::TOPOLOGY_TRIANGLE;
 use std::collections::BTreeMap;
@@ -122,10 +123,13 @@ pub fn draw_dump(
     let number = lock().admit(pipeline.description)?;
     let bound = Bound::fold(recording.commands());
     lock().keep_views(bound.graphics_views.values().copied());
-    let refusal = match draw_refusal(&bound, instances, start_vertex, start_instance) {
-        Some(why) => format!("refused: {why}"),
-        None => replay_refusal(&bound, pipeline.topology_type),
-    };
+    let marked = recording.marked_before(recording.commands().len());
+    let refusal = replay_refusal(
+        marked,
+        draw_refusal(&bound, instances, start_vertex, start_instance),
+        &bound,
+        pipeline.topology_type,
+    );
     let targets = &bound.render_targets;
     let handles = match targets.handles {
         None => "none".to_string(),
@@ -205,10 +209,23 @@ fn tables(bound: &Bound) -> String {
     format!("root tables: {}", by_index(&bound.graphics_tables))
 }
 
-/// What replay makes of a draw `draw_refusal` passed, from the state the
-/// replay decode refuses whatever the payloads hold (`replay::Unresolved`),
-/// in the decode's order. `topology_type` is the bound pipeline's.
-fn replay_refusal(bound: &Bound, topology_type: u32) -> String {
+/// What replay makes of a draw, from the state the replay decode refuses
+/// whatever the payloads hold (`replay::Unresolved`), in the decode's
+/// order: first the slot of a list call before it that was not recorded
+/// (`marked`), then `draw_refusal`'s reason (`refused`), then the rest.
+/// `topology_type` is the bound pipeline's.
+fn replay_refusal(
+    marked: Option<usize>,
+    refused: Option<Refusal>,
+    bound: &Bound,
+    topology_type: u32,
+) -> String {
+    if let Some(slot) = marked {
+        return format!("refused: list method {slot} was not recorded before it");
+    }
+    if let Some(why) = refused {
+        return format!("refused: {why}");
+    }
     match bound.topology {
         None => "refused: no topology set".to_string(),
         Some(Topology::RectangleList) => "refused: rectangle list".to_string(),
@@ -571,29 +588,44 @@ mod tests {
         let triangle = TOPOLOGY_TRIANGLE;
         let line = anaconda_pipeline::TOPOLOGY_LINE;
         let mut bound = Bound::default();
-        assert_eq!(replay_refusal(&bound, triangle), "refused: no topology set");
-        bound.apply(Command::Topology(Topology::RectangleList));
-        assert_eq!(replay_refusal(&bound, triangle), "refused: rectangle list");
-        // A rectangle list is named over the pipeline's type.
-        assert_eq!(replay_refusal(&bound, line), "refused: rectangle list");
-        bound.apply(Command::Topology(Topology::TriangleList));
-        assert_eq!(replay_refusal(&bound, triangle), "not refused");
         assert_eq!(
-            replay_refusal(&bound, line),
+            replay_refusal(None, None, &bound, triangle),
+            "refused: no topology set"
+        );
+        bound.apply(Command::Topology(Topology::RectangleList));
+        assert_eq!(
+            replay_refusal(None, None, &bound, triangle),
+            "refused: rectangle list"
+        );
+        // A rectangle list is named over the pipeline's type.
+        assert_eq!(
+            replay_refusal(None, None, &bound, line),
+            "refused: rectangle list"
+        );
+        bound.apply(Command::Topology(Topology::TriangleList));
+        assert_eq!(replay_refusal(None, None, &bound, triangle), "not refused");
+        assert_eq!(
+            replay_refusal(None, None, &bound, line),
             "refused: pipeline topology type 2"
         );
         bound.apply(Command::GraphicsRootView {
             index: 0,
             address: 0x1000,
         });
-        assert_eq!(replay_refusal(&bound, triangle), "refused: root view bound");
+        assert_eq!(
+            replay_refusal(None, None, &bound, triangle),
+            "refused: root view bound"
+        );
         // The pipeline's type is named over a root view, as the decode does.
         assert_eq!(
-            replay_refusal(&bound, line),
+            replay_refusal(None, None, &bound, line),
             "refused: pipeline topology type 2"
         );
         bound.apply(Command::NoTopology);
-        assert_eq!(replay_refusal(&bound, triangle), "refused: no topology set");
+        assert_eq!(
+            replay_refusal(None, None, &bound, triangle),
+            "refused: no topology set"
+        );
         // The draw's line carries it.
         let mut r = Recording::new();
         r.push(Command::Pipeline(Pipeline {
@@ -611,5 +643,34 @@ mod tests {
         r.push(Command::Topology(Topology::RectangleList));
         let lines = draw_dump(&Mutex::new(Dumps::new()), &r, 3, 1, 0, 0, |_| None).unwrap();
         assert!(lines[0].ends_with("; refused: rectangle list"), "{lines:?}");
+    }
+
+    #[test]
+    fn a_draw_after_a_call_not_recorded_names_its_slot_first() {
+        let triangle = TOPOLOGY_TRIANGLE;
+        let bound = Bound::default();
+        let no_pipeline = Some(Refusal::NoPipeline);
+        assert_eq!(
+            replay_refusal(Some(146), no_pipeline, &bound, triangle),
+            "refused: list method 146 was not recorded before it",
+            "the mark is named over every other reason"
+        );
+        assert_eq!(
+            replay_refusal(None, no_pipeline, &bound, triangle),
+            format!("refused: {}", Refusal::NoPipeline),
+            "draw_refusal's reason is named over the decode's"
+        );
+        // The draw's line carries it, for a mark before the draw only.
+        let mut r = Recording::new();
+        r.push(pipeline(5));
+        let tail = |r: &Recording| dump(&Mutex::new(Dumps::new()), r).unwrap()[0].clone();
+        assert!(!tail(&r).contains("not recorded"), "{}", tail(&r));
+        r.mark(44);
+        r.mark(146);
+        assert!(
+            tail(&r).ends_with("; refused: list method 44 was not recorded before it"),
+            "{}",
+            tail(&r)
+        );
     }
 }

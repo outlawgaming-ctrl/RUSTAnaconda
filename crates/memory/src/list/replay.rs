@@ -10,11 +10,12 @@
 //!
 //! The decode proves only what was recorded. A list call that was not
 //! recorded (an unserved slot, or a served slot whose check failed, which
-//! leaves the state before it bound) is invisible here, so a draw or clear
-//! that decodes whole may still hold stale state or hit a target in an
-//! unknown resource state. Until such a call marks the recording and the
-//! draws and clears after the mark are refused (§9.9 step 11), no host
-//! that makes anything may run in a title.
+//! leaves the state before it bound) marks the recording
+//! ([`Recording::mark`]), and every draw, clear and dispatch after the
+//! mark is refused first, as [`Unresolved::Marked`] (§9.9 step 11): it
+//! may hold stale state or hit a target in an unknown resource state. The
+//! mark lasts to the list's reset, since the dropped call may have set
+//! state any later draw depends on.
 //!
 //! A dispatch is refused: nothing replays compute work yet. So is a draw
 //! under the console's rectangle list, which D3D12 does not have, a
@@ -44,6 +45,9 @@ pub const VIEWPORT_BOUNDS_MAX: i32 = 32767;
 /// gives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unresolved {
+    /// A list call before it was not recorded (the draw dump names its
+    /// slot): an unserved slot, or a served slot whose check failed.
+    Marked,
     /// [`draw_refusal`] gave a reason (the draw dump names which).
     State,
     /// No viewports, scissor rectangles or blend factor were set in this
@@ -226,8 +230,16 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host) -> Executed {
     let mut executed = Executed::default();
     for recording in lists {
         let mut bound = Bound::default();
-        for &command in recording.commands() {
+        for (index, &command) in recording.commands().iter().enumerate() {
+            let marked = recording.marked_before(index).is_some();
             match command {
+                Command::Draw { .. } if marked => executed.draws_refused.add(Unresolved::Marked),
+                Command::ClearRenderTarget { .. } if marked => {
+                    executed.clears_refused.add(Unresolved::Marked)
+                }
+                Command::Dispatch { .. } if marked => {
+                    executed.dispatches_refused.add(Unresolved::Marked)
+                }
                 Command::Draw {
                     vertices,
                     instances,
@@ -525,6 +537,7 @@ mod tests {
         assert_eq!(executed.draws_made, 0);
         assert_eq!(executed.draws_refused.total(), 1, "{executed:?}");
         let all = [
+            Unresolved::Marked,
             Unresolved::State,
             Unresolved::Unset,
             Unresolved::Payload,
@@ -543,6 +556,78 @@ mod tests {
         *all.iter()
             .find(|&&why| executed.draws_refused.of(why) == 1)
             .unwrap()
+    }
+
+    /// A list slot no handler serves.
+    const UNSERVED: usize = 146;
+
+    #[test]
+    fn a_call_not_recorded_refuses_the_work_after_it_first() {
+        // Marked before anything else the decode checks: a start vertex
+        // (State) and a root view are refused for the mark.
+        let mut r = Recording::new();
+        r.mark(UNSERVED);
+        r.push(Command::GraphicsRootView {
+            index: 0,
+            address: 0x1000,
+        });
+        r.push(Command::Draw {
+            vertices: 3,
+            instances: 1,
+            start_vertex: 1,
+            start_instance: 0,
+        });
+        assert_eq!(refusal(&r), Unresolved::Marked, "Marked beats State");
+        // A whole draw with the mark anywhere before it.
+        let mut r = bound();
+        r.mark(UNSERVED);
+        r.push(pipeline(DESCRIPTION));
+        r.push(DRAW);
+        assert_eq!(refusal(&r), Unresolved::Marked);
+        // The mark lasts to the list's end: a later rebind does not lift it.
+        let mut later = drawn(|r| {
+            r.mark(UNSERVED);
+            Vec::new()
+        });
+        let after = bound();
+        for &command in after.commands().iter().take(1) {
+            later.push(command);
+        }
+        later.push(DRAW);
+        let whole = clear(&mut later, &[]);
+        later.push(whole);
+        later.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        let mut host = Fake::default();
+        let executed = replay(&[&later], &mut host);
+        assert_eq!(executed.draws_refused.of(Unresolved::Marked), 2);
+        assert_eq!(executed.clears_refused.of(Unresolved::Marked), 1);
+        assert_eq!(executed.dispatches_refused.of(Unresolved::Marked), 1);
+        assert_eq!(executed.draws_refused.total(), 2);
+        assert_eq!(executed.dispatches_refused.total(), 1);
+        assert!(host.draws.is_empty() && host.clears.is_empty());
+    }
+
+    #[test]
+    fn a_call_not_recorded_after_the_work_leaves_it_alone() {
+        let mut r = drawn(|_| Vec::new());
+        let whole = clear(&mut r, &[]);
+        r.push(whole);
+        r.mark(UNSERVED);
+        r.mark(UNSERVED + 1);
+        r.push(DRAW);
+        let mut host = Fake::default();
+        let executed = replay(&[&r], &mut host);
+        assert_eq!((executed.draws_made, executed.clears_made), (1, 1));
+        assert_eq!(executed.draws_refused.of(Unresolved::Marked), 1);
+        assert_eq!(host.draws.len(), 1);
+        // The first mark is kept, and only for the commands after it.
+        assert_eq!(r.marked_before(r.commands().len()), Some(UNSERVED));
+        assert_eq!(r.marked_before(r.commands().len() - 2), None);
+        // Another list is not marked, and the reset lifts the mark.
+        let other = drawn(|_| Vec::new());
+        assert_eq!(replay(&[&r, &other], &mut Fake::default()).draws_made, 2);
+        r.clear();
+        assert_eq!(r.marked_before(usize::MAX), None);
     }
 
     #[test]

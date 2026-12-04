@@ -324,6 +324,9 @@ fn not_served(
     seen: trace::Seen,
 ) -> u32 {
     with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+    if kind == LIST_KIND && is_kind(this as *const c_void, LIST_KIND) {
+        list::mark(this as *const list::List, n);
+    }
     if seen.logged() || trace::view_creation_logged(kind, n, seen.before) {
         let frame = seen.frame;
         let words = trace::words(&args);
@@ -1678,7 +1681,7 @@ pub(crate) fn serve<'a>(table: &mut HostTable, dlls: impl IntoIterator<Item = &'
 mod tests {
     use super::*;
 
-    type Method = extern "win64" fn(
+    pub(super) type Method = extern "win64" fn(
         *const Object,
         usize,
         usize,

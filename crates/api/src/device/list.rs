@@ -9,7 +9,9 @@
 //! or recording off (`ANACONDA_DRAW_REPLAY`, through
 //! [`GpuMemory::replays_lists`](anaconda_memory::GpuMemory::replays_lists)),
 //! goes to `unserved` as before: counted, `E_NOTIMPL`. Every call marks the
-//! trace either way, so its counts stay whole.
+//! trace either way, so its counts stay whole. An unserved call, a served
+//! slot's failed check included, also marks the list's recording, and
+//! replay refuses every draw, clear and dispatch after it (§9.9 step 11).
 //!
 //! Slot 12's draws and slot 14's dispatches are recorded as work. The
 //! queue's execute (the `queue` module) hands the recording to the
@@ -135,6 +137,13 @@ fn cleared(hatches: &HatchTally, this: *const List) {
     count_dropped(hatches, unsafe { &*this }.reset());
 }
 
+/// Marks the recording of the list `this`: method `slot` was called and
+/// not recorded, so replay refuses the work after it (§9.9 step 11).
+pub(super) fn mark(this: *const List, slot: usize) {
+    // SAFETY: a list this module made, alive for the process.
+    unsafe { &*this }.recording().mark(slot);
+}
+
 /// Counts `work` draws or dispatches that were recorded and not made.
 pub(super) fn count_dropped(hatches: &HatchTally, work: u64) {
     for _ in 0..work {
@@ -154,9 +163,10 @@ type Words = [usize; trace::ARGS];
 /// Serves list method `slot` when `on`: records what `command` makes of
 /// the recording and marks the trace. Off, or when `command` makes
 /// nothing, the call is unserved with all its `words`, so the log shows
-/// only what the title passed. A `command` that makes nothing leaves the
-/// state bound before it, except slot 20's and slot 25's, which push an
-/// unset themselves.
+/// only what the title passed, and `unserved` marks the recording, so
+/// replay refuses the work after it. A `command` that makes nothing leaves
+/// the state bound before it, except slot 20's and slot 25's, which push
+/// an unset themselves.
 fn record(
     on: bool,
     this: *const List,
@@ -601,6 +611,7 @@ fn clear_render_target(on: bool, this: *const List, words: Words) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::Method;
     use super::super::{CLOSE, E_NOTIMPL, LIST_RESET_X, VTABLES};
     use super::*;
 
@@ -1186,7 +1197,7 @@ mod tests {
         // recording off, as a run without `ANACONDA_DRAW_REPLAY` does.
         assert!(!records());
         let l = list();
-        let this: *const c_void = l.cast();
+        let this: *const Object = l.cast();
         let factor = [1.0f32; 4];
         let slot = |n: usize| VTABLES[LIST_KIND].0[n];
         for n in [
@@ -1209,17 +1220,6 @@ mod tests {
             let before = calls(n);
             // SAFETY: every served slot takes `this` and eight words; the
             // factor's address stands for any pointer.
-            type Method = extern "win64" fn(
-                *const c_void,
-                usize,
-                usize,
-                usize,
-                usize,
-                usize,
-                usize,
-                usize,
-                usize,
-            ) -> u32;
             let f: Method = unsafe { std::mem::transmute(slot(n)) };
             let [a, b, c, s0, s1, s2, s3, s4] = w(&[1, address(&factor)]);
             assert_eq!(f(this, a, b, c, s0, s1, s2, s3, s4), E_NOTIMPL, "slot {n}");
@@ -1262,6 +1262,52 @@ mod tests {
             slot(SET_GRAPHICS_ROOT_VIEW),
             set_graphics_root_view as *const ()
         );
+    }
+
+    /// The draws `l`'s recording refuses for its mark, and its marking slot.
+    fn marked(l: *const List) -> (u64, Option<usize>) {
+        // SAFETY: a list made by `list`.
+        let r = unsafe { &*l }.recording();
+        let executed = recorded::replay::refuse_all(&[&r]);
+        let why = recorded::replay::Unresolved::Marked;
+        (
+            executed.draws_refused.of(why),
+            r.marked_before(r.commands().len()),
+        )
+    }
+
+    #[test]
+    fn a_failed_served_check_marks_the_recording_for_the_work_after_it() {
+        let l = list();
+        let draw_words = w(&[3, 1, 0, 0]);
+        assert_eq!(graphics_root_view(true, l, w(&[0, 0x7000_1000])), S_OK);
+        assert_eq!(draw(true, l, draw_words), S_OK);
+        assert_eq!(marked(l), (0, None), "nothing is marked yet");
+        // A null address is refused: the earlier view stays bound, so the
+        // draw after it is refused for the mark.
+        assert_eq!(graphics_root_view(true, l, w(&[0, 0])), E_NOTIMPL);
+        assert_eq!(draw(true, l, draw_words), S_OK);
+        assert_eq!(marked(l), (1, Some(SET_GRAPHICS_ROOT_VIEW)));
+        // With recording off the call is unserved and marks the same way.
+        let off = list();
+        assert_eq!(blend_factor(false, off, w(&[0])), E_NOTIMPL);
+        assert_eq!(marked(off).1, Some(OM_SET_BLEND_FACTOR));
+    }
+
+    #[test]
+    fn an_unserved_list_method_marks_the_recording() {
+        let l = list();
+        let this: *const Object = l.cast();
+        // SAFETY: an unserved slot takes `this` and eight words.
+        let unserved: Method =
+            unsafe { std::mem::transmute(VTABLES[LIST_KIND].0[trace::BARRIER_LIKE]) };
+        assert_eq!(unserved(this, 0, 0, 0, 0, 0, 0, 0, 0), E_NOTIMPL);
+        assert_eq!(draw(true, l, w(&[3, 1, 0, 0])), S_OK);
+        assert_eq!(marked(l), (1, Some(trace::BARRIER_LIKE)));
+        // The reset lifts the mark.
+        // SAFETY: a list made by `list`.
+        unsafe { &*l }.reset();
+        assert_eq!(marked(l), (0, None));
     }
 
     #[test]

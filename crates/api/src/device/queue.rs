@@ -12,10 +12,10 @@
 //! `Hatch::DrawDropped` here, at execute time. Which hatch counts a
 //! refused clear is the owner's decision (§9.9 step 11), so none does.
 //!
-//! Not built yet, and needed before any resolver but the run's `Unproven`
-//! one makes a draw (§9.9 step 11): the mark for list calls that were not
-//! recorded, host pipelines by description number, and queue waits that
-//! hold work.
+//! The mark for list calls that were not recorded is built
+//! (`Unresolved::Marked`). Not built yet, and needed before any resolver
+//! but the run's `Unproven` one makes a draw (§9.9 step 11): host
+//! pipelines by description number, and queue waits that hold work.
 
 use super::list::{self, List, POINTER_BYTES};
 use super::{

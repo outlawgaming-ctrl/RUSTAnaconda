@@ -776,7 +776,7 @@ method is proven.
   none: no draw and no clear is made in a run. D3D12 checks nothing a
   resolver promises (formats, the root signature's layout, resource
   states, lifetimes), so no resolver but `Unproven` runs in a title until
-  the gate of §9.9 step 11 is built.
+  the rest of §9.9 step 11 is built; its gate (the mark below) is.
 - One execute makes one host list. Every made draw sets all the state it
   uses (root signature, pipeline, the four root arguments, targets,
   viewports, scissors, blend factor, topology), so nothing is left from an
@@ -790,12 +790,15 @@ method is proven.
   spin, no timeout. A queue signal made after it then completes at once and
   is true, because the work is done. This is a marked shortcut until frame
   time is measured.
-- Before a run's first replayed draw, a list call that was not recorded
-  must mark the recording, and a draw or clear after the mark must be
-  refused: the unserved calls include the stencil reference, root arguments
-  and barriers, and a served call whose check fails leaves the state before
-  it bound. A draw would use stale state, and a clear would hit a target
-  whose resource state is unknown. This is not built (§9.9 step 11).
+- A list call that was not recorded marks the recording, and every draw,
+  clear and dispatch after the mark is refused, first among the decode's
+  reasons, as `Unresolved::Marked`: the unserved calls include the stencil
+  reference, root arguments and barriers, and a served call whose check
+  fails leaves the state before it bound. A draw would use stale state, and
+  a clear would hit a target whose resource state is unknown. The mark
+  lasts to the list's reset, since the dropped call may set state any later
+  draw depends on; the first marking slot is kept, and the draw dump names
+  it. This is built (§9.9 step 11).
 - Queue waits become real in the same change that first runs work. A queue
   wait on a fence whose completed value is below the waited value is kept on
   the queue. That queue's execute blocks on a condition variable until the
@@ -1061,7 +1064,6 @@ Runs happen on the owner's machine, and their logs stay out of git.
       binding and the launch block their form, not a run's buffers).
       Every clear is
       refused for its target.
-    - The unrecorded-call mark of §9.6 is not built.
     - Vertex buffer views are not decoded: nothing on the host reads them
       yet.
     - `frame` answers none.
@@ -1089,15 +1091,20 @@ Runs happen on the owner's machine, and their logs stay out of git.
     refused clear counts nothing until the owner decides its hatch. The
     core is tested with a fake `GpuMemory`. Compiled and unit tested, each
     guard removed in turn to see its test fail. Not run in the game. In a
-    run the resolver is still `Unproven`, so nothing is made. The rest of
-    this step is not built: the gate, the pipelines by description
-    number, the waited count in the summary and the real queue wait.
-    The plan for them: the handler has a pure core, tested with a fake
-    `GpuMemory`. Its gate, before any resolver but `Unproven` runs in a
-    title: a list call that was not recorded marks the recording, a failed
-    check in a served slot included, and a draw or clear after the mark is
-    refused. Until then a refused slot 44 call leaves the root view before
-    it, or none, bound; only slots 20 and 25 record their own unset.
+    run the resolver is still `Unproven`, so nothing is made.
+    The gate is built: every list call that goes unserved, a failed
+    check in a served slot included, marks the list's recording
+    (`Recording::mark`, set in the api's one unserved path), and the
+    decode refuses every draw, clear and dispatch after the mark, first
+    among its reasons, as `Unresolved::Marked`. The mark lasts to the
+    list's reset, because a dropped call may set state any later draw
+    depends on; the first marking slot is kept, and the draw dump names
+    it. A refused slot 44 call thus no longer leaves an earlier root view
+    usable. Compiled and unit tested, each guard removed in turn to see its
+    test fail. Not run in the game. The rest of this step is not built:
+    the pipelines by description number, the waited count in the summary
+    and the real queue wait. The plan for them: the handler has a pure
+    core, tested with a fake `GpuMemory`.
     Also before such a resolver: the decode compares the topology slot 20
     set with the pipeline description's topology type and refuses a draw
     whose two differ. No run has shown the type of a triangle-list draw's

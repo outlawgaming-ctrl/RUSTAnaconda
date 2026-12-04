@@ -267,6 +267,19 @@ impl std::error::Error for ArenaFull {}
 pub struct Recording {
     commands: Vec<Command>,
     arena: Vec<u8>,
+    mark: Option<Mark>,
+}
+
+/// The first list call that was not recorded (§9.9 step 11): an unserved
+/// slot, or a served slot whose check failed. It lasts to the list's
+/// reset, because the call may have set state any later draw or clear
+/// depends on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mark {
+    /// The list method's slot.
+    pub slot: usize,
+    /// How many commands were recorded before it.
+    pub at: usize,
 }
 
 impl Recording {
@@ -278,6 +291,19 @@ impl Recording {
     /// Appends `command`.
     pub fn push(&mut self, command: Command) {
         self.commands.push(command);
+    }
+
+    /// Marks the recording: list method `slot` was called and not
+    /// recorded. Only the first mark is kept; every command after it is
+    /// after a mark either way.
+    pub fn mark(&mut self, slot: usize) {
+        let at = self.commands.len();
+        self.mark.get_or_insert(Mark { slot, at });
+    }
+
+    /// The slot of the mark that comes before command `index`, if any.
+    pub fn marked_before(&self, index: usize) -> Option<usize> {
+        self.mark.filter(|m| m.at <= index).map(|m| m.slot)
     }
 
     /// Copies `bytes` into the arena, or refuses the whole copy when it
@@ -319,6 +345,7 @@ impl Recording {
     pub fn clear(&mut self) {
         self.commands.clear();
         self.arena.clear();
+        self.mark = None;
     }
 }
 

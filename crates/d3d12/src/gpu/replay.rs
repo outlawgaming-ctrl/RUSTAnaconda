@@ -63,12 +63,14 @@ const REPLAY_SLOTS: usize = 1;
 ///   the host (the GPU may still run its list) until the heaps that own
 ///   the replayer drop.
 ///
-/// No implementor but [`Unproven`] may run in a title until a list call
-/// that was not recorded marks the recording and a draw or clear after the
-/// mark is refused (§9.9 step 11): the stencil reference, the root
+/// A list call that was not recorded marks the recording, and the decode
+/// refuses every draw, clear and dispatch after the mark
+/// ([`Unresolved::Marked`], §9.9 step 11): the stencil reference, the root
 /// arguments and the barriers are not served, and a served call whose
 /// check fails leaves the state before it bound, so a made draw would use
 /// stale state and a made clear would hit a target in an unknown state.
+/// That gate is built; an implementor other than [`Unproven`] still waits
+/// on the rest of step 11.
 pub trait Resolve: Send + Sync {
     /// The host pipeline of the description numbered `description`.
     fn pipeline(&self, description: usize) -> Option<Pipeline> {
