@@ -2444,6 +2444,7 @@ mod tests {
             sync: [0x1000, 0x40],
             access: [0x80, 0x8],
             layout: [6, 2],
+            range: anaconda_memory::list::barrier::ALL_SUBRESOURCES,
         };
         barrier.to_record().to_vec()
     }
@@ -2483,6 +2484,17 @@ mod tests {
             .collect();
         let capped = group(TEXTURE_GROUP, TEXTURE_BARRIERS_MAX, most.as_ptr() as usize);
         assert_eq!(barriers(true, l, w(&[1, capped.as_ptr() as usize])), S_OK);
+        // A record on one subresource (run 96) is recorded as read; replay
+        // does not apply it.
+        let mut part = barrier_record(barrier_resource());
+        part[anaconda_memory::list::barrier::SUBRESOURCES_AT] = 0;
+        let one = group(TEXTURE_GROUP, 1, part.as_ptr() as usize);
+        assert_eq!(barriers(true, l, w(&[1, one.as_ptr() as usize])), S_OK);
+        let Some(&Command::Barrier(span)) = commands(l).last() else {
+            panic!("{:?}", commands(l));
+        };
+        assert_eq!(bytes(l, span), part);
+        assert_eq!(marked(l), (0, None));
     }
 
     #[test]
@@ -2494,8 +2506,6 @@ mod tests {
             .collect();
         let mut flagged = good.clone();
         flagged[anaconda_memory::list::barrier::FLAGS_AT] = 1;
-        let mut ranged = good.clone();
-        ranged[anaconda_memory::list::barrier::SUBRESOURCES_AT] = 0;
         let heap = Object::new(&VTABLES[HEAP_KIND]);
         let plain = [0u64; 8];
         // Each record lives to the end of the test: a group points at it.
@@ -2516,7 +2526,6 @@ mod tests {
             ),
             (1, group(TEXTURE_GROUP, 1, 0), "records unreadable"),
             (1, one(&flagged), "flags"),
-            (1, one(&ranged), "a part of the subresources"),
             (1, one(&null), "a null resource"),
             (1, one(&on_heap), "a heap"),
             (1, one(&on_plain), "no object"),
