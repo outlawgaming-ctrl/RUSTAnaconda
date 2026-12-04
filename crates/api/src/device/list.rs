@@ -706,6 +706,10 @@ mod tests {
         values.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
 
+    fn u32_bytes(values: &[u32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
     fn address<T>(value: &T) -> usize {
         value as *const T as usize
     }
@@ -986,7 +990,7 @@ mod tests {
     }
 
     /// A list with a root signature bound whose parameter 0 is a table and
-    /// parameter 1 four root constants, as the logged signature's shape.
+    /// parameter 1 four root constants.
     fn with_constants() -> *const List {
         let l = list();
         let table = ParameterKind::Table(Vec::new());
@@ -1000,7 +1004,7 @@ mod tests {
         let l = with_constants();
         let values = [0u32, 7, 9, 11];
         let at = address(&values);
-        assert_eq!(graphics_root_constants(true, l, w(&[1, 2, at, 0])), S_OK);
+        assert_eq!(graphics_root_constants(true, l, w(&[1, 3, at, 0])), S_OK);
         // The whole parameter; the stack words after the offset and the
         // offset's high dword are leftovers.
         let junk_high = 0xdead_beef_0000_0000;
@@ -1008,7 +1012,7 @@ mod tests {
         assert_eq!(graphics_root_constants(true, l, words), S_OK);
         let [_, Command::GraphicsRootConstants {
             index: 1,
-            values: two,
+            values: three,
         }, Command::GraphicsRootConstants {
             index: 1,
             values: four,
@@ -1016,9 +1020,8 @@ mod tests {
         else {
             panic!("{:?}", commands(l));
         };
-        let le = |v: &[u32]| -> Vec<u8> { v.iter().flat_map(|w| w.to_le_bytes()).collect() };
-        assert_eq!(bytes(l, two), le(&values[..2]));
-        assert_eq!(bytes(l, four), le(&values));
+        assert_eq!(bytes(l, three), u32_bytes(&values[..3]));
+        assert_eq!(bytes(l, four), u32_bytes(&values));
     }
 
     #[test]
@@ -1028,16 +1031,16 @@ mod tests {
         let before = calls(SET_GRAPHICS_ROOT_32BIT_CONSTANTS);
         let refused = [
             // A table, an index past the signature, past the cap, too wide.
-            w(&[0, 2, at, 0]),
-            w(&[2, 2, at, 0]),
-            w(&[ROOT_PARAMETERS_MAX as usize, 2, at, 0]),
-            w(&[1 << 32 | 1, 2, at, 0]),
+            w(&[0, 3, at, 0]),
+            w(&[2, 3, at, 0]),
+            w(&[ROOT_PARAMETERS_MAX as usize, 3, at, 0]),
+            w(&[1 << 32 | 1, 3, at, 0]),
             // No constants, more than the parameter holds, a null pointer,
             // an offset.
             w(&[1, 0, at, 0]),
             w(&[1, 5, at, 0]),
-            w(&[1, 2, 0, 0]),
-            w(&[1, 2, at, 1]),
+            w(&[1, 3, 0, 0]),
+            w(&[1, 3, at, 1]),
         ];
         for words in refused {
             let l = with_constants();
@@ -1054,7 +1057,7 @@ mod tests {
         let signature = typed_root_signature(vec![constants(4), constants(4)]);
         assert_eq!(compute_root_signature(true, l, w(&[signature])), S_OK);
         assert_eq!(
-            graphics_root_constants(true, l, w(&[1, 2, at, 0])),
+            graphics_root_constants(true, l, w(&[1, 3, at, 0])),
             E_NOTIMPL
         );
         // A signature whose blob was not read names no parameter.
@@ -1068,7 +1071,7 @@ mod tests {
             S_OK
         );
         assert_eq!(
-            graphics_root_constants(true, l, w(&[1, 2, at, 0])),
+            graphics_root_constants(true, l, w(&[1, 3, at, 0])),
             E_NOTIMPL
         );
         // A parameter as wide as the cap is taken, one past it is not.
