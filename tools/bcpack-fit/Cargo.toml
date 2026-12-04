@@ -1,6 +1,6 @@
 [package]
 name = "anaconda-bcpack-fit"
-description = "Local-only tool of the clean BCPack tables plan: reads the player's texture stores (read only) and counts what a clean-room fit of the BCPack tables can observe. Never loads the shipped tables. Results stay on the player's machine. Headless."
+description = "Local-only tool of the clean BCPack tables plan: reads the player's texture stores (read only) and counts what a clean-room fit of the BCPack tables can observe. Never loads the GPL-derived reference tables; reads only the clean BC1 quad codebook and the measured pair ranks. Results stay on the player's machine. Headless."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

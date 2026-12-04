@@ -185,6 +185,25 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   name the fields `crates/wave` (`anaconda-wave`, design §5 step 5) checks
   in `memory.rs`. No Mesa code or file is copied into this repository.
 
+## Khronos ARB_texture_compression_bptc specification (reference only)
+
+- Document: the OpenGL extension specification
+  `extensions/ARB/ARB_texture_compression_bptc.txt`, revision 9 (last
+  modified 30 October 2019), as
+  https://raw.githubusercontent.com/KhronosGroup/OpenGL-Registry/main/
+  serves it, fetched 2026-12-04 (SHA-256
+  `ab85a0e9b885a0fa1d23e18606b4bad1ab1eacc2bc18011806ea43d9c51bf666`).
+- Licence: the document's own lines: "Copyright (c) 2010-2013 The Khronos
+  Group Inc. Copyright terms at
+  http://www.khronos.org/registry/speccopyright.html". No text of it is
+  copied; only format constants are.
+- Use: its partition tables `Table.P2` and `Table.P3` are `P2` and `P3` in
+  `tools/bcpack-fit/src/flat.rs`; its 2-, 3- and 4-bit interpolation
+  weights are `WEIGHTS_2`, `WEIGHTS_3` and `WEIGHTS_4` there, and that file
+  builds BC7 colours by its rules (p-bits below the stored bits, the top
+  bits repeated into the low ones). Its anchor tables equal the crate's
+  `ANCHOR_2`, `ANCHOR_3A` and `ANCHOR_3B`, which a test checks.
+
 ## AMD machine-readable GPU ISA specification (reference only)
 
 - Project: https://gpuopen.com/machine-readable-isa/, the archive
