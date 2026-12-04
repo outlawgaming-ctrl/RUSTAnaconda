@@ -643,8 +643,9 @@ impl Bound {
                     .insert(index, RootView { address, kind });
             }
             // shortcut: a shorter later call replaces the whole span, where
-            // D3D12 keeps the parameter's dwords past its count; merge them
-            // before replay binds constants from here.
+            // D3D12 keeps the parameter's dwords past its count; a launch
+            // that names more than the last call set is refused
+            // (`Unresolved::RootConstants`) until the calls are merged.
             Command::GraphicsRootConstants { index, values } => {
                 self.graphics_tables.remove(&index);
                 self.graphics_views.remove(&index);

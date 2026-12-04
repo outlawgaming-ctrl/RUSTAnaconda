@@ -322,7 +322,6 @@ fn replay_refusal(
             "refused: root view not a CBV or SRV".to_string()
         }
         None if !viewed => "refused: a target has no view".to_string(),
-        None if !bound.graphics_constants.is_empty() => "refused: root constants bound".to_string(),
         None => match (indexed, bound.index_buffer) {
             (None, _) => "not refused".to_string(),
             (Some(_), None) => "refused: no index buffer is bound".to_string(),
@@ -849,8 +848,7 @@ mod tests {
             replay_refusal(None, None, &bound, true, triangle, 6, None),
             "refused: root view not a CBV or SRV"
         );
-        // A target with no view is named after a root view and before
-        // root constants.
+        // A target with no view is named after a root view.
         assert_eq!(
             replay_refusal(None, None, &bound, false, triangle, 6, None),
             "refused: root view not a CBV or SRV"
@@ -861,14 +859,14 @@ mod tests {
             replay_refusal(None, None, &bound, false, triangle, 6, None),
             "refused: a target has no view"
         );
+        // Root constants alone refuse nothing: the host takes them.
         assert_eq!(
             replay_refusal(None, None, &bound, true, triangle, 6, None),
-            "refused: root constants bound"
+            "not refused"
         );
         assert_eq!(
             replay_refusal(None, None, &bound, true, triangle, 6, Some((6, 8))),
-            "refused: root constants bound",
-            "and before an index buffer"
+            "refused: no index buffer is bound"
         );
         bound.apply(Command::NoTopology);
         assert_eq!(
