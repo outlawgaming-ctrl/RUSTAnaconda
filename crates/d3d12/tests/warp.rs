@@ -549,6 +549,7 @@ fn recordings() -> [Recording; 2] {
         Command::Pipeline(recorded::Pipeline {
             description,
             state_carried: true,
+            topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
         })
     };
     let draw = |start_vertex| Command::Draw {

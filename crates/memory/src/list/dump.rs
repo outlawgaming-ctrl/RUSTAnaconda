@@ -283,6 +283,7 @@ mod tests {
         Command::Pipeline(Pipeline {
             description,
             state_carried: false,
+            topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
         })
     }
 
@@ -477,6 +478,7 @@ mod tests {
         r.push(Command::Pipeline(Pipeline {
             description: 5,
             state_carried: true,
+            topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
         }));
         r.push(Command::GraphicsRootSignature(0x20));
         r.push(Command::RenderTargets(RenderTargets {

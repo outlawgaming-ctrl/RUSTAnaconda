@@ -20,7 +20,7 @@
 use std::fmt;
 
 mod carried;
-pub use carried::{carried, Carried, OPAQUE};
+pub use carried::{carried, Carried, OPAQUE, TOPOLOGY_TRIANGLE};
 
 /// The alignment of every record and of a payload that holds a pointer.
 const POINTER_ALIGN: usize = 8;

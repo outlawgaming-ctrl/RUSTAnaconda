@@ -16,7 +16,7 @@ use anaconda_measure::Hatch;
 use anaconda_memory::list as recorded;
 use anaconda_memory::DrawPipeline;
 use anaconda_native::with_run;
-use anaconda_pipeline::{carried, parse, Blob, Carried, Stage, Subobject};
+use anaconda_pipeline::{carried, parse, Blob, Carried, Stage, Subobject, TOPOLOGY_TRIANGLE};
 use anaconda_shader::container::{draw_entries, draw_line, report, DrawEntry};
 use anaconda_shader::ColourFormat;
 use std::collections::btree_map::Entry;
@@ -172,7 +172,8 @@ pub(crate) fn of_stream(address: u64, size: u64) -> (Vec<String>, Option<recorde
     let mut state = State {
         targets: Vec::new(),
         depth: 0,
-        topology: TRIANGLE,
+        // D3D12's default when the stream names no topology type.
+        topology: TOPOLOGY_TRIANGLE,
         samples: 1,
         carried: carried(&pipeline),
     };
@@ -211,14 +212,11 @@ pub(crate) fn of_stream(address: u64, size: u64) -> (Vec<String>, Option<recorde
         bound = described.map(|description| recorded::Pipeline {
             description,
             state_carried: state.carried.is_ok(),
+            topology_type: state.topology,
         });
     }
     (lines, bound)
 }
-
-/// D3D12's triangle topology type, a graphics pipeline's when its stream
-/// names none.
-const TRIANGLE: u32 = 3;
 
 /// What of a graphics pipeline's stream its host pipeline is made with,
 /// besides the shaders; as D3D12 numbers it.
@@ -540,6 +538,9 @@ pub(crate) mod tests {
         assert_eq!(export_format(87), Some(ColourFormat::Abgr16Float));
     }
 
+    /// The stream's primitive topology type record, as D3D12 numbers it.
+    const PRIMITIVE_TOPOLOGY: u32 = 14;
+
     /// The blend, sample mask, rasteriser, depth-stencil and topology
     /// records of a pipeline that draws opaque triangles with no depth
     /// test, culling by the D3D12 cull mode `cull`. The values are D3D12's.
@@ -548,7 +549,6 @@ pub(crate) mod tests {
         const SAMPLE_MASK: u32 = 9;
         const RASTERIZER: u32 = 10;
         const DEPTH_STENCIL: u32 = 11;
-        const PRIMITIVE_TOPOLOGY: u32 = 14;
         const OFF: u32 = 0;
         const ON: u32 = 1;
         const BLEND_ZERO: u32 = 1;
@@ -593,7 +593,7 @@ pub(crate) mod tests {
         records.extend(record(SAMPLE_MASK, &[SAMPLE_MASK_ALL]));
         records.extend(record(RASTERIZER, &rasterizer));
         records.extend(record(DEPTH_STENCIL, &depth_stencil));
-        records.extend(record(PRIMITIVE_TOPOLOGY, &[TRIANGLE]));
+        records.extend(record(PRIMITIVE_TOPOLOGY, &[TOPOLOGY_TRIANGLE]));
         records
     }
 
@@ -605,9 +605,10 @@ pub(crate) mod tests {
 
     #[test]
     fn a_pipeline_whose_state_is_carried_is_told_apart_by_that_state() {
-        // D3D12's cull modes none and back.
+        // D3D12's cull modes none and back, and its line topology type.
         const NONE: u32 = 1;
         const BACK: u32 = 3;
+        const LINE_TYPE: u32 = 2;
         let with_state = |cull| {
             let mut stream = described_stream(0);
             stream.extend(state_records(cull));
@@ -632,6 +633,15 @@ pub(crate) mod tests {
         assert!(line.ends_with(&tail), "{line}");
         assert!(!bare.state_carried);
         assert_ne!(bare.description, flat.description);
+        // The description's topology type is carried to the bind, the
+        // triangle default when the stream names none.
+        assert_eq!(flat.topology_type, TOPOLOGY_TRIANGLE);
+        assert_eq!(bare.topology_type, TOPOLOGY_TRIANGLE);
+        let mut lines = described_stream(0);
+        lines.extend(record(PRIMITIVE_TOPOLOGY, &[LINE_TYPE]));
+        let lines = bound(lines).expect("entries made");
+        assert_eq!(lines.topology_type, LINE_TYPE);
+        assert_ne!(lines.description, bare.description);
         // A cull mode the host has no meaning for is not carried.
         let unknown = with_state(0);
         assert!(!unknown.state_carried);

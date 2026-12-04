@@ -17,9 +17,11 @@
 //! that makes anything may run in a title.
 //!
 //! A dispatch is refused: nothing replays compute work yet. So is a draw
-//! under the console's rectangle list, which D3D12 does not have, and a
-//! draw with a graphics root view bound ([`Unresolved::RootView`]), whose
-//! kind and size the recording does not hold.
+//! under the console's rectangle list, which D3D12 does not have, a
+//! triangle list under a pipeline of another topology type
+//! ([`Unresolved::TopologyType`]), and a draw with a graphics root view
+//! bound ([`Unresolved::RootView`]), whose kind and size the recording
+//! does not hold.
 //!
 //! Vertex buffer views are not decoded: no host consumer exists until the
 //! shader's memory and launch inputs are built (§9.9 steps 7 and 8).
@@ -29,6 +31,7 @@ use super::{
     CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES, RENDER_TARGETS_MAX, VIEWPORTS_MAX,
     VIEWPORT_BYTES, WORD_BYTES,
 };
+use anaconda_pipeline::TOPOLOGY_TRIANGLE;
 
 /// The lowest viewport origin D3D12 takes (`D3D12_VIEWPORT_BOUNDS_MIN`).
 pub const VIEWPORT_BOUNDS_MIN: i32 = -32768;
@@ -57,6 +60,9 @@ pub enum Unresolved {
     /// The console's rectangle list: the host does not expand its three
     /// corners into triangles yet.
     RectangleList,
+    /// The bound pipeline's topology type is not the triangle a triangle
+    /// list draws under; D3D12 does not check this.
+    TopologyType,
     /// No host pipeline for the description number.
     Pipeline,
     /// A handle names no host view, or a single range of more than one
@@ -307,6 +313,9 @@ fn decode_draw(
         Some(Topology::RectangleList) => return Err(Unresolved::RectangleList),
         Some(topology @ Topology::TriangleList) => topology,
     };
+    if pipeline.topology_type != TOPOLOGY_TRIANGLE {
+        return Err(Unresolved::TopologyType);
+    }
     if !bound.graphics_views.is_empty() {
         return Err(Unresolved::RootView);
     }
@@ -434,10 +443,19 @@ mod tests {
         }
     }
 
+    /// D3D12's line topology type, which a triangle list does not draw
+    /// under.
+    const LINE_TYPE: u32 = 2;
+
     fn pipeline(description: usize) -> Command {
+        typed_pipeline(description, TOPOLOGY_TRIANGLE)
+    }
+
+    fn typed_pipeline(description: usize, topology_type: u32) -> Command {
         Command::Pipeline(Pipeline {
             description,
             state_carried: true,
+            topology_type,
         })
     }
 
@@ -516,6 +534,7 @@ mod tests {
             Unresolved::Rectangles,
             Unresolved::Topology,
             Unresolved::RectangleList,
+            Unresolved::TopologyType,
             Unresolved::Pipeline,
             Unresolved::Targets,
             Unresolved::Arguments,
@@ -673,6 +692,44 @@ mod tests {
         assert_eq!(refusal(&far), Unresolved::Payload);
         let unset = drawn(|_| vec![Command::NoTopology]);
         assert_eq!(refusal(&unset), Unresolved::Topology);
+    }
+
+    #[test]
+    fn a_triangle_list_under_a_pipeline_of_another_type_is_refused() {
+        let line = drawn(|_| vec![typed_pipeline(DESCRIPTION, LINE_TYPE)]);
+        assert_eq!(refusal(&line), Unresolved::TopologyType);
+        // The last pipeline bound is the draw's.
+        let back = drawn(|_| {
+            vec![
+                typed_pipeline(DESCRIPTION, LINE_TYPE),
+                pipeline(DESCRIPTION),
+            ]
+        });
+        assert_eq!(replay(&[&back], &mut Fake::default()).draws_made, 1);
+    }
+
+    #[test]
+    fn the_topology_refusals_come_in_their_order() {
+        let view = Command::GraphicsRootView {
+            index: 0,
+            address: 0x1000,
+        };
+        let line = typed_pipeline(DESCRIPTION, LINE_TYPE);
+        // No topology set, a line pipeline and a root view: Topology.
+        let mut unset = bound();
+        unset.commands.remove(0);
+        unset.push(line);
+        unset.push(view);
+        unset.push(DRAW);
+        assert_eq!(refusal(&unset), Unresolved::Topology);
+        // A rectangle list is named over the pipeline's type.
+        let rectangles = drawn(|_| vec![line, view, Command::Topology(Topology::RectangleList)]);
+        assert_eq!(refusal(&rectangles), Unresolved::RectangleList);
+        // The pipeline's type is named over a root view.
+        assert_eq!(
+            refusal(&drawn(|_| vec![line, view])),
+            Unresolved::TopologyType
+        );
     }
 
     #[test]

@@ -661,6 +661,7 @@ mod tests {
             description: Some(recorded::Pipeline {
                 description: 7,
                 state_carried,
+                topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
             }),
         });
         for pipeline in &pipelines {
@@ -689,6 +690,7 @@ mod tests {
         let described = recorded::Pipeline {
             description: 7,
             state_carried: true,
+            topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
         };
         let [graphics, compute] = [Some(described), None].map(|description| Pipeline {
             object: Object::new(&VTABLES[PIPELINE_KIND]),

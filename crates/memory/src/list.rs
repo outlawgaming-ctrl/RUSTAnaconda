@@ -106,6 +106,9 @@ pub struct Pipeline {
     /// Whether the host pipeline carries all of the title's pipeline state
     /// (§9.6). The api side knows this from the description at bind time.
     pub state_carried: bool,
+    /// The description's primitive topology type, as D3D12 numbers it
+    /// (triangle when its stream names none).
+    pub topology_type: u32,
 }
 
 /// Bound render targets and depth target, as `OMSetRenderTargets` takes
@@ -532,6 +535,7 @@ mod tests {
     const PIPELINE: Pipeline = Pipeline {
         description: 3,
         state_carried: true,
+        topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
     };
     const TARGET: u64 = 0x100;
     const DEPTH: u64 = 0x200;

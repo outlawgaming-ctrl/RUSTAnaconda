@@ -68,7 +68,9 @@ const STENCIL_MASK_ALL: u8 = 0xff;
 // D3D12_PRIMITIVE_TOPOLOGY_TYPE: POINT, LINE and TRIANGLE. PATCH needs hull
 // code, which is refused.
 const TOPOLOGY_POINT: u32 = 1;
-const TOPOLOGY_TRIANGLE: u32 = 3;
+/// `D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE`, the type a triangle list draws
+/// under.
+pub const TOPOLOGY_TRIANGLE: u32 = 3;
 
 /// D3D12_DEFAULT_SAMPLE_MASK: every sample written.
 const SAMPLE_MASK_ALL: u32 = u32::MAX;
