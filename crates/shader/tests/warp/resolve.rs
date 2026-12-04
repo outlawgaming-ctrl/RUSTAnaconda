@@ -25,7 +25,7 @@ use anaconda_memory::list::replay::{Executed, Unresolved};
 use anaconda_memory::list::target::fixture::{bound_render_target, render_target_entry, SIDE};
 use anaconda_memory::list::{self as recorded, Command, Recording, Topology};
 use anaconda_memory::{DrawPipeline, GpuMemory};
-use anaconda_pipeline::launch::{Launch as SgprLaunch, LaunchRefusal, SgprSource};
+use anaconda_pipeline::launch::{Launch as SgprLaunch, LaunchRefusal, Source, SourceKind};
 use anaconda_pipeline::root_signature::Descriptor;
 use anaconda_pipeline::{OPAQUE, TOPOLOGY_TRIANGLE};
 use anaconda_shader::{lower_lane, ColourTarget, Launch, Linkage};
@@ -88,11 +88,10 @@ fn scene() -> Memory {
 /// view 0, the mask after the user SGPRs.
 fn sgpr_launch() -> SgprLaunch {
     SgprLaunch {
-        source: SgprSource {
-            root_parameter: 0,
+        sources: vec![Source {
             first: PAIR_FIRST,
-            user_sgprs: USER_SGPRS,
-        },
+            kind: SourceKind::View { parameter: 0 },
+        }],
         prim_mask_sgpr: USER_SGPRS as u8,
     }
 }
@@ -126,7 +125,7 @@ fn described() -> Listed<'static> {
         topology: TOPOLOGY_TRIANGLE,
         samples: 1,
         state: &OPAQUE,
-        launch: Ok(sgpr_launch()),
+        launch: Ok(Box::leak(Box::new(sgpr_launch()))),
         stop_slots: [vs.draw_stop_slots(), ps.draw_stop_slots(), 0],
     };
     Listed {
@@ -137,7 +136,7 @@ fn described() -> Listed<'static> {
                 ..draws
             },
             DrawPipeline {
-                launch: Err(LaunchRefusal::Kind(3)),
+                launch: Err(LaunchRefusal::Kind(2)),
                 ..draws
             },
         ],

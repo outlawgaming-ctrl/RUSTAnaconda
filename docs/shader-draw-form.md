@@ -268,10 +268,16 @@ compiled, not run here; they run on Windows CI. Not run in the game.
 - **Launch map.** In the title's first shaders the vertex index arrives in
   v0, s8/s9 hold the address the vertex shader builds its buffer
   descriptor from, and s10 the primitive mask. That is read off the code,
-  not seen in a run. The stage record of the shader container has a
-  register map that is not read yet. The map is a parameter of the entry
-  (`Launch`), never a constant in the emitter. A launch SGPR found to be
-  per wave is a stop.
+  not seen in a run. The stage record's user-SGPR table is read
+  (`anaconda_pipeline::launch`, §9.9 step 8): rows of five dwords whose
+  kind is the root parameter's type (0 root constants, 1 a root view, 3 a
+  descriptor table slot, 4 a static sampler with no SGPR, 5 and 6 one SGPR
+  each, not known) and whose dword 4 holds the root parameter in bits 8
+  to 15 and the first SGPR in bits 0 to 7. That layout holds in every
+  title shader (static 104); its meaning is inferred from the draw dumps.
+  The primitive mask's SGPR, the one after the pixel stage's user SGPRs,
+  is assumed. The map is a parameter of the entry (`Launch`), never a
+  constant in the emitter. A launch SGPR found to be per wave is a stop.
 - **Vertex index.** `SV_VertexID` leaves out the draw's base vertex.
   Whether the console's index register includes it is not established: a
   draw with a base other than 0, or with instances, is refused until it
@@ -655,7 +661,7 @@ run 63, run 68, run 69, run 78, run 83, run 88 or run 92:
 | list 33 | `SetComputeRootSignature(root signature object)` (PC slot 29); call site read in run 68 |
 | list 34 | `SetGraphicsRootSignature(root signature object)` (PC slot 30); call site read in run 68 |
 | list 35 | `SetComputeRootDescriptorTable(u32 index, u64 GPU descriptor handle)` (PC slot 31); call site read in run 78: one call, reached by two paths, the index a zero-extended byte, the handle a full 64-bit value, no other argument; the same function binds root views and constants through other slots, which tells the table from them; the index must be below 64 and, as a host-side guard, the table's first descriptor readable |
-| list 40 | `SetGraphicsRoot32BitConstants(u32 index, u32 count, *const u32, u32 offset)` (PC slot 36); call site read in run 83: one call site, the pre-draw flush, which passes the index and count as zero-extended bytes, a fixed context buffer, and the offset as a 32-bit 0 on the stack, skips the call for a count of 0 and does not read a result; 7 logged calls from five frames and two lists agree; served for offset 0 only, with a graphics root signature bound whose layout was read at its creation and whose parameter at the index is root constants holding at least the count (1 to 64); the constants are copied at the call; replay refuses a draw with root constants bound (`Unresolved::RootConstants`), as the replay's root signature has no constants parameter, counted `Hatch::DrawDropped` |
+| list 40 | `SetGraphicsRoot32BitConstants(u32 index, u32 count, *const u32, u32 offset)` (PC slot 36); call site read in run 83: one call site, the pre-draw flush, which passes the index and count as zero-extended bytes, a fixed context buffer, and the offset as a 32-bit 0 on the stack, skips the call for a count of 0 and does not read a result; 7 logged calls from five frames and two lists agree; served for offset 0 only, with a graphics root signature bound whose layout was read at its creation and whose parameter at the index is root constants holding at least the count (1 to 64); the constants are copied at the call; the last call's values at each index pass to the host in `Draw.constants` (§9.9 step 8), and a draw whose launch map names root constants it lacks, or more than were set, is refused (`Unresolved::RootConstants`, counted `Hatch::DrawDropped`) |
 | list 44 | a graphics root view, `(u32 index, u64 GPU virtual address)`; call site read in run 78: two arguments, the third register and the stack are leftovers; the view's kind is the root signature's to say, so slot 44 records it from the bound graphics root signature's parameter at that index (§9.9 step 11, first-draw PR G), and records no kind when no graphics root signature is bound, its layout was not read, the index is past its parameters or the parameter there is not a root view; the view's size is not passed; the decode refuses a draw with a UAV or unknown-kind view bound (`Unresolved::RootView`) and passes CBV and SRV views to the host in `Draw.views`; the index must be below 64 and the address not null |
 | list 47 | `IASetIndexBuffer(*const D3D12_INDEX_BUFFER_VIEW or null)` (PC slot 43); call site read in run 78: one call site, which passes rdx only, null when no index buffer is set, else a view it builds of `{u64 address, u32 size, u32 format}`, the format R32_UINT (0x2a) for 4-byte indices and R16_UINT (0x39) otherwise, and does not read a result; runs 83, 84 and 86 logged 18 calls from three frames, all from that site: the null ones and 8 with a view, each an R16_UINT view of one buffer per run whose size is not 0; a null view is recorded as an unbind; a view is read once at the call and served for R16_UINT only, the one format with logged calls, a size above 0 and a buffer whose bytes lie inside one region the run's GPU memory tracks; an R32_UINT view and any other view stay unserved and mark the list |
 | list 48 | `IASetVertexBuffers(u32 start, u32 count, *const D3D12_VERTEX_BUFFER_VIEW)` (PC slot 44); call site read in run 69, which always starts at slot 0 and passes at least one packed view, so only that form is served |
@@ -960,11 +966,14 @@ method is proven.
   resource with host textures of two descriptions or kinds, whose states
   are not told apart. Each texture made is logged with its title address
   and size. The shader inputs (`Resolve::arguments`): the launch SGPRs from
-  the description's user-SGPR table by an assumed map
-  (`anaconda_pipeline::launch`, `Hatch::ShaderApproximate`,
-  `Unresolved::LaunchSgprs` when the table is not of the one form taken),
-  the memory buffer from the title region the root view lies in
-  (`Unresolved::Memory` when none), and the launch block and stop buffers
+  root arguments the description's user-SGPR tables name
+  (`anaconda_pipeline::launch`, `list::resolve::launch_sgprs`): root views
+  and root constants so far, with the primitive mask's SGPR assumed
+  (`Hatch::ShaderApproximate`); `Unresolved::RootConstants` when it names
+  constants the draw lacks or more than were set; `Unresolved::LaunchSgprs`
+  when a table is refused, a view it names is not bound, or it names a
+  table, an unknown kind or no view. The memory buffer is the title region
+  the first root view lies in (`Unresolved::Memory` when none), and the launch block and stop buffers
   from two mapped rings; the stops are read after the list's fence
   (`Resolve::ran`, `Hatch::ShaderStopped`). D3D12 checks nothing a resolver promises
   (formats, the root signature's layout, resource states, lifetimes); the
@@ -1010,9 +1019,9 @@ method is proven.
   scalar-load sites, one bit a site and 32 to a dword, then each site's
   dwords in site order (shader resources plan D1). No program has sites
   yet, so today the tail is the header alone. Which root argument feeds
-  which SGPR is data on `Launch`, taken from a run and the stage record
-  (step 8, not built). A draw filled from an assumed map counts
-  `Hatch::ShaderApproximate`.
+  which SGPR is data on `Launch`, read from the stage record's user-SGPR
+  table (step 8). A draw whose launch is filled in part by assumption
+  (today the primitive mask's SGPR) counts `Hatch::ShaderApproximate`.
 - Memory at t0 (built, not yet proven on a GPU, §9.9 step 7): title memory
   in place has no header and is one buffer for each allocation, so t0
   holds one region's dwords raw (`memory_image` in the tests) and its
@@ -1133,7 +1142,11 @@ method is proven.
 - Whether any code calls list slot 14, 20, 35 or 44 from a call site that
   was not read.
 - How the list's slots shift above slot 52.
-- How the launch block is filled beyond the three registers §4 names.
+- What user-SGPR rows of kinds 5 and 6 hold, and whether a descriptor
+  table's SGPR holds the low half of its address (§4, launch map).
+- Why some draws' rows do not match the root signature bound at the draw
+  (static 104: descriptions whose table slots or static samplers differ
+  from the bound signature's ranges).
 - Whether one memory region for each draw is enough.
 - Whether serving methods changes what the title calls next. Slots may
   appear only once methods succeed.
@@ -1278,7 +1291,13 @@ Runs happen on the owner's machine, and their logs stay out of git.
 8. **Shader: launch sources.** `Launch` gains the SGPR sources as data. The
    SGPR sources feed `Layout::launch`. An assumed map counts
    `Hatch::ShaderApproximate`. Proof: unit tested. The packing check on the
-   title's shaders is a `require_game!` test.
+   title's shaders is a `require_game!` test. Built in part: the
+   user-SGPR table is parsed into sources of every kind (§4); root
+   views fill their pairs and root constants their runs; descriptor
+   tables and kinds 5 and 6 still refuse the draw, each its own later
+   change. Unit tested;
+   the `require_game!` test counts the maps taken and refused. Not run in
+   the game.
 9. **Pipeline state.** The title's blend, rasteriser and depth-stencil state
    are carried from the parsed stream into the host pipeline. This comes
    before any replayed draw. A draw whose state is not carried is refused
@@ -1328,7 +1347,7 @@ Runs happen on the owner's machine, and their logs stay out of git.
       of the other kind, or with a UAV or
       unknown-kind root view bound (`Unresolved::RootView`) by the decode,
       while CBV and SRV views pass to the host in `Draw.views` (step 11,
-      first-draw PR G), one with root constants bound, an indexed draw
+      first-draw PR G), an indexed draw
       with no index buffer bound or one too short for its indices, and
       every other indexed draw because the resolver names no host index
       buffer; behind that, no host
@@ -1396,8 +1415,8 @@ Runs happen on the owner's machine, and their logs stay out of git.
     one and two): `DrawResolver` behind `ANACONDA_DRAW_RESOLVE` makes the
     listed descriptions' pipelines, host textures and views for targets,
     applies barriers, noting those on a resource with no texture yet, and
-    fills the launch SGPRs by an assumed map, the memory from the root
-    view's region, and reads the stops back (§9.6). Compiled
+    fills the launch SGPRs from the root views the user-SGPR tables name
+    (step 8), the memory from the first root view's region, and reads the stops back (§9.6). Compiled
     for Linux and Windows, unit tested; its WARP test is compiled only and
     runs on Windows CI. Not run in the game. The rest of this step is not
     built:

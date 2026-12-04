@@ -29,9 +29,9 @@
 //! draw with a graphics root view
 //! bound that is not a CBV or SRV of the bound root signature
 //! ([`Unresolved::RootView`]), with a target whose descriptor held no view
-//! the host made when the list was recorded ([`Unresolved::TargetView`]),
-//! or with graphics root constants bound ([`Unresolved::RootConstants`]),
-//! which the replay's root signature has no parameter for. An indexed draw
+//! the host made when the list was recorded ([`Unresolved::TargetView`]).
+//! Graphics root constants bound pass to the host in [`Draw::constants`]
+//! (§9.9 step 8), checked last as a payload. An indexed draw
 //! (slot 13) decodes as a draw does, then needs an index buffer bound
 //! (slot 47, [`Unresolved::IndexBuffer`]) that holds its indices
 //! ([`Unresolved::IndexRange`]).
@@ -63,7 +63,8 @@ use super::target::{bound_targets, Target, TargetKind};
 use super::{
     draw_refusal, indexed_draw_refusal, u32_at, Bound, Command, IndexBuffer, Recording, RootView,
     Span, Topology, BLEND_FACTOR_BYTES, CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES,
-    RENDER_TARGETS_MAX, VIEWPORTS_MAX, VIEWPORT_BYTES, WORD_BYTES,
+    RENDER_TARGETS_MAX, ROOT_CONSTANTS_MAX, ROOT_CONSTANT_BYTES, VIEWPORTS_MAX, VIEWPORT_BYTES,
+    WORD_BYTES,
 };
 use anaconda_pipeline::{TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE};
 use std::collections::BTreeMap;
@@ -132,9 +133,9 @@ pub enum Unresolved {
     /// list method was recorded: a view of a form not served, or a slot
     /// the title wrote itself.
     TargetView,
-    /// Graphics root constants are bound (slot 40): the replay's root
-    /// signature has no constants parameter and the translated shaders do
-    /// not read them, so a draw would run without them.
+    /// The launch map names root constants the draw has none of at that
+    /// root parameter, or more than the last slot 40 call there set
+    /// (`list::resolve::launch_sgprs`, §9.9 step 8).
     RootConstants,
     /// An indexed draw with no index buffer bound (slot 47 was not
     /// called in this list, or its last call passed a null view), or one
@@ -164,9 +165,10 @@ pub enum Unresolved {
     /// on the other included). D3D12 does not check this.
     TargetFormat,
     /// The entries' launch SGPRs are not filled: the description's
-    /// user-SGPR tables are not of the one form taken
-    /// (`anaconda_pipeline::launch`, logged once a description), or the
-    /// root view that form names is not bound.
+    /// user-SGPR tables are refused (`anaconda_pipeline::launch`, logged
+    /// once a description), name a root view that is not bound, name no
+    /// root view, or name an SGPR not filled yet
+    /// (`list::resolve::launch_sgprs`).
     LaunchSgprs,
     /// The root view's address is in no tracked region of title memory,
     /// or its region could not be opened (logged), or holds 2^32 dwords or
@@ -266,8 +268,8 @@ pub struct Executed {
     pub barriers_made: u64,
     /// Barrier records not applied, by reason.
     pub barriers_refused: Tally,
-    /// Made draws whose launch SGPRs come from an assumed map
-    /// (`Hatch::ShaderApproximate`, first-draw PR K item 2).
+    /// Made draws whose launch SGPRs are filled in part by assumption: the
+    /// primitive mask's SGPR (`Hatch::ShaderApproximate`, §9.9 step 8).
     pub draws_approximate: u64,
     /// Made draws whose targets' earlier contents the host does not carry
     /// and the draw may not overwrite (`Hatch::PlaceholderTexture`,
@@ -325,6 +327,9 @@ pub struct Draw {
     /// The graphics root views bound, by root parameter index, each a CBV
     /// or SRV ([`RootView::readable`]).
     pub views: BTreeMap<u32, RootView>,
+    /// The graphics root constants bound, by root parameter index: the
+    /// last slot 40 call's values at each.
+    pub constants: BTreeMap<u32, Vec<u32>>,
     /// The vertices to draw, from vertex 0, or for an indexed draw the
     /// indices, from its start index.
     pub vertices: u32,
@@ -717,13 +722,19 @@ fn decode_draw(
     }
     // The handles were checked above; a target with no view stops here.
     let (render, depth) = bound_targets(recording, targets).ok_or(Unresolved::TargetView)?;
-    if !bound.graphics_constants.is_empty() {
-        return Err(Unresolved::RootConstants);
-    }
+    let constants = bound
+        .graphics_constants
+        .iter()
+        .map(|(&index, &span)| {
+            let values = elements(recording, span, ROOT_CONSTANT_BYTES, ROOT_CONSTANTS_MAX)?;
+            Ok((index, values.map(|c| u32_at(c, 0)).collect()))
+        })
+        .collect::<Result<_, Unresolved>>()?;
     Ok(Draw {
         description: pipeline.description,
         root_signature,
         views: bound.graphics_views.clone(),
+        constants,
         vertices,
         instances,
         // The rectangle pipeline's geometry entry takes the rectangle's
@@ -1447,6 +1458,7 @@ mod tests {
                 description: DESCRIPTION,
                 root_signature: 4,
                 views: BTreeMap::new(),
+                constants: BTreeMap::new(),
                 vertices: 3,
                 instances: 1,
                 topology: Topology::TriangleList,
@@ -1736,7 +1748,7 @@ mod tests {
             );
         }
         // Readable views keep the decode's order: a rectangle list is still
-        // named, and root constants beside them still refuse.
+        // named, and root constants beside them pass to the host.
         let rectangles = drawn(|_| vec![view(0, srv), Command::Topology(Topology::RectangleList)]);
         assert_eq!(refusal(&rectangles), Unresolved::RectangleTopologyType);
         let constants = drawn(|r| {
@@ -1746,7 +1758,9 @@ mod tests {
                 Command::GraphicsRootConstants { index: 1, values },
             ]
         });
-        assert_eq!(refusal(&constants), Unresolved::RootConstants);
+        let mut host = Fake::default();
+        assert_eq!(replay(&[&constants], &mut host).draws_made, 1);
+        assert_eq!(host.draws[0].constants, BTreeMap::from([(1, vec![0, 0])]));
         // A new root signature drops the view, so its draw carries none.
         let mut host = Fake::default();
         let r = drawn(|_| vec![view(0, uav), Command::GraphicsRootSignature(5)]);
@@ -1873,15 +1887,27 @@ mod tests {
     }
 
     #[test]
-    fn a_draw_with_root_constants_bound_is_refused_by_name() {
-        let constants = |r: &mut Recording| Command::GraphicsRootConstants {
-            index: 1,
-            values: r.copy(&[0; 8]).unwrap(),
+    fn a_draw_carries_its_root_constants_to_the_host() {
+        let set = |r: &mut Recording, values: &[u32]| {
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            Command::GraphicsRootConstants {
+                index: 1,
+                values: r.copy(&bytes).unwrap(),
+            }
         };
-        assert_eq!(
-            refusal(&drawn(|r| vec![constants(r)])),
-            Unresolved::RootConstants
-        );
+        let constants = |r: &mut Recording| set(r, &[5, 0]);
+        let mut host = Fake::default();
+        let r = drawn(|r| vec![constants(r)]);
+        assert_eq!(replay(&[&r], &mut host).draws_made, 1);
+        assert_eq!(host.draws[0].constants, BTreeMap::from([(1, vec![5, 0])]));
+        // A span that is not whole constants is a payload refusal.
+        let ragged = drawn(|r| {
+            vec![Command::GraphicsRootConstants {
+                index: 1,
+                values: r.copy(&[1, 2, 3]).unwrap(),
+            }]
+        });
+        assert_eq!(refusal(&ragged), Unresolved::Payload);
         // A root view is named over it.
         let view = Command::GraphicsRootView {
             index: 0,
@@ -1892,12 +1918,12 @@ mod tests {
             refusal(&drawn(|r| vec![constants(r), view])),
             Unresolved::RootView
         );
-        // And it is named over an indexed draw's index buffer.
+        // An indexed draw's index buffer is still named.
         let mut r = bound();
         let command = constants(&mut r);
         r.push(command);
         r.push(indexed(0, 0));
-        assert_eq!(refusal(&r), Unresolved::RootConstants);
+        assert_eq!(refusal(&r), Unresolved::IndexBuffer);
         // A table bound over it, or a new root signature, unbinds it.
         let table = Command::GraphicsRootTable {
             index: 1,
@@ -1905,7 +1931,9 @@ mod tests {
         };
         for unbind in [table, Command::GraphicsRootSignature(5)] {
             let r = drawn(|r| vec![constants(r), unbind]);
-            assert_eq!(replay(&[&r], &mut Fake::default()).draws_made, 1);
+            let mut host = Fake::default();
+            assert_eq!(replay(&[&r], &mut host).draws_made, 1);
+            assert!(host.draws[0].constants.is_empty());
         }
     }
 
@@ -2136,7 +2164,8 @@ mod tests {
             vec![Command::RenderTargets(depth)]
         });
         assert_eq!(refusal(&bare_depth), Unresolved::TargetView);
-        // A root view is named over it, and it over root constants.
+        // A root view is named over it, and it over a root constants
+        // payload.
         let view = Command::GraphicsRootView {
             index: 0,
             address: 0x1000,

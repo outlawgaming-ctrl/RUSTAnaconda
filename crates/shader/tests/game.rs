@@ -19,6 +19,8 @@ const MAX_PARTS: u32 = 64;
 fn every_shader_container_in_the_executables_reads_and_decodes() {
     let dir = require_game!();
     let mut containers = 0;
+    // The launch maps read (§9.9 step 8): taken, or refused by reason.
+    let mut maps = std::collections::BTreeMap::<String, usize>::new();
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         if !path
@@ -70,8 +72,13 @@ fn every_shader_container_in_the_executables_reads_and_decodes() {
             let patches = shader.export_patches();
             assert!(patches.is_ok(), "container at {at:#x}: {patches:?}");
             eprintln!("container at {at:#x}: {}", evidence_line(&shader));
+            let map = match evidence.launch_sgprs() {
+                Ok(_) => "taken".to_string(),
+                Err(why) => why.to_string(),
+            };
+            *maps.entry(map).or_default() += 1;
             containers += 1;
         }
     }
-    eprintln!("{containers} shader containers read");
+    eprintln!("{containers} shader containers read; launch maps: {maps:?}");
 }

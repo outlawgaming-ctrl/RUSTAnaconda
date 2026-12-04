@@ -87,7 +87,7 @@ pub const ROOT_PARAMETERS_MAX: u32 = 64;
 
 /// The most 32-bit root constants one call sets: a root signature holds at
 /// most 64 dwords.
-pub const ROOT_CONSTANTS_MAX: u32 = 64;
+pub use anaconda_pipeline::launch::ROOT_CONSTANTS_MAX;
 
 /// The bytes of one 32-bit root constant.
 pub const ROOT_CONSTANT_BYTES: usize = WORD_BYTES;
@@ -643,8 +643,9 @@ impl Bound {
                     .insert(index, RootView { address, kind });
             }
             // shortcut: a shorter later call replaces the whole span, where
-            // D3D12 keeps the parameter's dwords past its count; merge them
-            // before replay binds constants from here.
+            // D3D12 keeps the parameter's dwords past its count; a launch
+            // that names more than the last call set is refused
+            // (`Unresolved::RootConstants`) until the calls are merged.
             Command::GraphicsRootConstants { index, values } => {
                 self.graphics_tables.remove(&index);
                 self.graphics_views.remove(&index);

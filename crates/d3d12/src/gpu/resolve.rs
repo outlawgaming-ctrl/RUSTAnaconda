@@ -15,12 +15,14 @@
 //!   in the render target or depth write state; later barriers transition
 //!   it. Its earlier contents are not carried
 //!   (`Hatch::PlaceholderTexture`).
-//! - The launch SGPRs are filled from the description's user-SGPR tables
-//!   by an assumed map (`Hatch::ShaderApproximate`): the address of the
-//!   root view the map names, and the primitive mask.
-//! - The memory is the title region the root view's address lies in,
-//!   opened as `TitleHeaps::use_at` opens it; an address in none refuses
-//!   the draw ([`Unresolved::Memory`]).
+//! - The launch SGPRs are filled from the root arguments the
+//!   description's user-SGPR tables name (§9.9 step 8,
+//!   [`anaconda_memory::list::resolve::launch_sgprs`]): root views
+//!   and root constants so far. The primitive mask's SGPR is assumed
+//!   (`Hatch::ShaderApproximate`).
+//! - The memory is the title region the first root view's address lies
+//!   in, opened as `TitleHeaps::use_at` opens it; an address in none
+//!   refuses the draw ([`Unresolved::Memory`]).
 //! - Each draw's launch block and `stops` buffers are pieces of two rings
 //!   mapped for the CPU: the launch ring in an upload heap, the stop ring
 //!   in a custom write-back heap the GPU writes as a UAV, zeroed on the CPU
@@ -36,7 +38,7 @@ use anaconda_memory::list::barrier::{
 };
 use anaconda_memory::list::replay::{Barrier, Draw, Unresolved};
 use anaconda_memory::list::resolve::{
-    placeholder, resource_description, stops_reached, target_refusal,
+    launch_sgprs, placeholder, resource_description, stops_reached, target_refusal,
 };
 use anaconda_memory::list::target::{
     Target, TargetKind, TargetView, DSV_TEXTURE2D, DSV_TEXTURE2DARRAY, RTV_TEXTURE2D,
@@ -531,7 +533,7 @@ impl Resolve for DrawResolver {
         if let Some(why) = target_refusal(&facts, draw) {
             return Err(why);
         }
-        let launch = match facts.launch {
+        let launch = match &facts.launch {
             Ok(launch) => launch,
             Err(why) => {
                 let line = format!("description {}: launch not taken: {why}", draw.description);
@@ -539,15 +541,16 @@ impl Resolve for DrawResolver {
                 return Err(Unresolved::LaunchSgprs);
             }
         };
-        let view = draw
-            .views
-            .get(&launch.source.root_parameter)
-            .ok_or(Unresolved::LaunchSgprs)?;
-        let opened = self
-            .held
-            .lock()
-            .unwrap()
-            .opened_at(&self.device, view.address);
+        let (sgprs, address) = launch_sgprs(launch, draw).inspect_err(|_| {
+            let line = format!(
+                "description {}: launch {launch} not filled from root views {:?} and constants {:?}",
+                draw.description,
+                draw.views.keys().collect::<Vec<_>>(),
+                draw.constants.keys().collect::<Vec<_>>()
+            );
+            self.inner.lock().unwrap().log_once(line);
+        })?;
+        let opened = self.held.lock().unwrap().opened_at(&self.device, address);
         let (buffer, base, len) = match opened {
             Ok(Some(opened)) => opened,
             Ok(None) => return Err(Unresolved::Memory),
@@ -557,7 +560,7 @@ impl Resolve for DrawResolver {
             }
         };
         let dwords = u32::try_from(len / DWORD_BYTES).map_err(|_| Unresolved::Memory)?;
-        let block = draw_launch(&launch, view.address, Region { base, dwords });
+        let block = draw_launch(&sgprs, launch.prim_mask_sgpr, Region { base, dwords });
         let [vertex, pixel, geometry] = facts.stop_slots;
         let slots = vertex + pixel + geometry;
         let mut inner = self.inner.lock().unwrap();
