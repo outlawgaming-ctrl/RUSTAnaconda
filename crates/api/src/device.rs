@@ -239,6 +239,18 @@ const RS_SET_SCISSOR_RECTS: usize = 22;
 const OM_SET_BLEND_FACTOR: usize = 23;
 /// `SetPipelineState(pipeline object)`.
 const SET_PIPELINE_STATE: usize = 25;
+/// A u32 state outside the pipeline, read as the stencil reference
+/// (`OMSetStencilRef`, run 92's call-site read).
+const OM_SET_STENCIL_REF: usize = 24;
+/// Depth bounds, two floats in xmm1 and xmm2 (run 92).
+const SET_DEPTH_BOUNDS: usize = 70;
+/// A console-only bit of the bound pipeline, in edx (run 92).
+const SET_PIPELINE_BIT: usize = 75;
+/// Three console-only state bytes: edx, and an 8-byte struct of two u32 at
+/// r8 (run 92).
+const SET_STATE_BYTES: usize = 126;
+/// A console-only 64-bit mask in rdx, all ones by default (run 92).
+const SET_SAMPLE_MASK: usize = 142;
 /// `IASetVertexBuffers(u32 start, u32 count, *const
 /// D3D12_VERTEX_BUFFER_VIEW)`, PC slot 44 (run 69).
 const IA_SET_VERTEX_BUFFERS: usize = 48;
@@ -1695,6 +1707,11 @@ const fn list_vtable() -> Vtable {
     v.0[RS_SET_SCISSOR_RECTS] = list::set_scissor_rects as *const ();
     v.0[OM_SET_BLEND_FACTOR] = list::set_blend_factor as *const ();
     v.0[SET_PIPELINE_STATE] = list::set_pipeline_state as *const ();
+    v.0[OM_SET_STENCIL_REF] = list::set_stencil_ref as *const ();
+    v.0[SET_DEPTH_BOUNDS] = list::set_depth_bounds as *const ();
+    v.0[SET_PIPELINE_BIT] = list::set_pipeline_bit as *const ();
+    v.0[SET_STATE_BYTES] = list::set_state_bytes as *const ();
+    v.0[SET_SAMPLE_MASK] = list::set_sample_mask as *const ();
     v.0[IA_SET_VERTEX_BUFFERS] = list::set_vertex_buffers as *const ();
     v.0[IA_SET_INDEX_BUFFER] = list::set_index_buffer as *const ();
     v.0[OM_SET_RENDER_TARGETS] = list::set_render_targets as *const ();

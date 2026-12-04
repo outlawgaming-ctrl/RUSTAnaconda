@@ -41,6 +41,9 @@ use super::{
     SET_COMPUTE_ROOT_SIGNATURE, SET_DESCRIPTOR_HEAPS, SET_GRAPHICS_ROOT_32BIT_CONSTANTS,
     SET_GRAPHICS_ROOT_SIGNATURE, SET_GRAPHICS_ROOT_VIEW, SET_PIPELINE_STATE, S_OK, WRITE_VALUE,
 };
+use super::{
+    OM_SET_STENCIL_REF, SET_DEPTH_BOUNDS, SET_PIPELINE_BIT, SET_SAMPLE_MASK, SET_STATE_BYTES,
+};
 use crate::shaders::{title_bytes, title_writable};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::barrier::{
@@ -696,6 +699,93 @@ fn blend_factor(on: bool, this: *const List, words: Words) -> u32 {
         let bytes = title_bytes(at, BLEND_FACTOR_BYTES as u64)?;
         Some(Command::BlendFactor(r.copy(&bytes).ok()?))
     })
+}
+
+/// Serves a call at `slot` that records nothing, when lists are recorded
+/// and `fits`: what it sets has no effect on any draw the host makes. Any
+/// other call is unserved and marks the list.
+fn without_command(on: bool, this: *const List, slot: usize, words: Words, fits: bool) -> u32 {
+    if on && fits {
+        trace::mark(LIST_KIND, slot, this as usize, &words);
+        return S_OK;
+    }
+    unserved(LIST_KIND, slot, this as usize, words)
+}
+
+// The next five are the title's pre-draw flush (run 92's call-site read):
+// each is sent once after a list is taken, and again when its value
+// changes; none's result is read.
+
+handler!(
+    /// Slot 24, a u32 in edx read as `OMSetStencilRef`.
+    set_stencil_ref,
+    stencil_ref
+);
+
+fn stencil_ref(on: bool, this: *const List, words: Words) -> u32 {
+    // shortcut: only 0 is served, the reference a host list starts with
+    // (no recorded command sets it); record and apply other values once
+    // a description that tests stencil is drawn.
+    let fits = words[0] as u32 == 0;
+    without_command(on, this, OM_SET_STENCIL_REF, words, fits)
+}
+
+handler!(
+    /// Slot 70, depth bounds `(f32 min, f32 max)` in xmm1 and xmm2, which
+    /// no word carries.
+    set_depth_bounds,
+    depth_bounds
+);
+
+fn depth_bounds(on: bool, this: *const List, words: Words) -> u32 {
+    // Any bounds: a pipeline that enables the depth bounds test is not
+    // carried (`anaconda_pipeline::carried`), so no draw made reads them.
+    without_command(on, this, SET_DEPTH_BOUNDS, words, true)
+}
+
+handler!(
+    /// Slot 75, a console-only bit of the bound pipeline in edx.
+    set_pipeline_bit,
+    pipeline_bit
+);
+
+fn pipeline_bit(on: bool, this: *const List, words: Words) -> u32 {
+    // shortcut: only 0, every logged value, is served, read as the bit
+    // off; serve 1 once what it controls is read.
+    let fits = words[0] as u32 == 0;
+    without_command(on, this, SET_PIPELINE_BIT, words, fits)
+}
+
+/// Bytes of slot 126's struct at r8: two u32.
+const STATE_BYTES_STRUCT: u64 = 8;
+
+handler!(
+    /// Slot 126, three console-only state bytes: one in edx, two in the
+    /// struct at r8.
+    set_state_bytes,
+    state_bytes
+);
+
+fn state_bytes(on: bool, this: *const List, words: Words) -> u32 {
+    // shortcut: only all zero is served, every logged value and the one
+    // the title's reset stores; serve others once what they control is
+    // read.
+    let rest = title_bytes(words[1] as u64, STATE_BYTES_STRUCT);
+    let fits = words[0] as u32 == 0 && rest.is_some_and(|b| b.iter().all(|&b| b == 0));
+    without_command(on, this, SET_STATE_BYTES, words, fits)
+}
+
+handler!(
+    /// Slot 142, a console-only 64-bit mask in rdx, all ones by default.
+    set_sample_mask,
+    sample_mask
+);
+
+fn sample_mask(on: bool, this: *const List, words: Words) -> u32 {
+    // shortcut: only all ones is served, which masks no sample, as a host
+    // pipeline's own sample mask does; serve others once read.
+    let fits = words[0] as u64 == u64::MAX;
+    without_command(on, this, SET_SAMPLE_MASK, words, fits)
 }
 
 handler!(
@@ -2162,6 +2252,11 @@ mod tests {
             SET_GRAPHICS_ROOT_VIEW,
             WRITE_VALUE,
             BARRIER,
+            OM_SET_STENCIL_REF,
+            SET_DEPTH_BOUNDS,
+            SET_PIPELINE_BIT,
+            SET_STATE_BYTES,
+            SET_SAMPLE_MASK,
         ] {
             let before = calls(n);
             // SAFETY: every served slot takes `this` and eight words; the
@@ -2220,6 +2315,11 @@ mod tests {
         );
         assert_eq!(slot(WRITE_VALUE), write_value as *const ());
         assert_eq!(slot(BARRIER), barrier as *const ());
+        assert_eq!(slot(OM_SET_STENCIL_REF), set_stencil_ref as *const ());
+        assert_eq!(slot(SET_DEPTH_BOUNDS), set_depth_bounds as *const ());
+        assert_eq!(slot(SET_PIPELINE_BIT), set_pipeline_bit as *const ());
+        assert_eq!(slot(SET_STATE_BYTES), set_state_bytes as *const ());
+        assert_eq!(slot(SET_SAMPLE_MASK), set_sample_mask as *const ());
     }
 
     /// The draws `l`'s recording refuses for its mark, and its marking slot.
@@ -2250,6 +2350,46 @@ mod tests {
         let off = list();
         assert_eq!(blend_factor(false, off, w(&[0])), E_NOTIMPL);
         assert_eq!(marked(off).1, Some(OM_SET_BLEND_FACTOR));
+    }
+
+    #[test]
+    fn the_pre_draw_flush_is_served_for_its_logged_values_and_marks_otherwise() {
+        let zeros = [0u32; 2];
+        let draw_words = w(&[3, 1, 0, 0]);
+        let served = |f: fn(bool, *const List, Words) -> u32, words: &[usize]| {
+            let l = list();
+            assert_eq!(f(true, l, w(words)), S_OK, "{words:x?}");
+            assert_eq!(draw(true, l, draw_words), S_OK);
+            assert_eq!(marked(l), (0, None), "{words:x?}");
+            // SAFETY: a list made by `list`.
+            assert!(
+                unsafe { &*l }.recording().commands().len() == 1,
+                "records nothing itself"
+            );
+        };
+        let refused = |f: fn(bool, *const List, Words) -> u32, words: &[usize], slot: usize| {
+            let l = list();
+            assert_eq!(f(true, l, w(words)), E_NOTIMPL, "{words:x?}");
+            assert_eq!(draw(true, l, draw_words), S_OK);
+            assert_eq!(marked(l), (1, Some(slot)), "{words:x?}");
+        };
+        served(stencil_ref, &[0]);
+        refused(stencil_ref, &[0xff], OM_SET_STENCIL_REF);
+        // Only the low dword is the title's.
+        served(stencil_ref, &[0xdead_0000_0000]);
+        served(depth_bounds, &[0x4b_0000, 7]);
+        served(pipeline_bit, &[0]);
+        refused(pipeline_bit, &[1], SET_PIPELINE_BIT);
+        served(state_bytes, &[0, address(&zeros)]);
+        refused(state_bytes, &[1, address(&zeros)], SET_STATE_BYTES);
+        refused(state_bytes, &[0, address(&[0u32, 8])], SET_STATE_BYTES);
+        refused(state_bytes, &[0, 0], SET_STATE_BYTES);
+        served(sample_mask, &[usize::MAX]);
+        refused(sample_mask, &[0xffff], SET_SAMPLE_MASK);
+        // Recording off: unserved, as every served slot.
+        let off = list();
+        assert_eq!(depth_bounds(false, off, w(&[])), E_NOTIMPL);
+        assert_eq!(marked(off).1, Some(SET_DEPTH_BOUNDS));
     }
 
     /// A list slot no handler serves: the graphics root descriptor table.
