@@ -1,0 +1,336 @@
+//! Draws on WARP through the first real resolver
+//! (docs/shader-draw-form.md §9.6; §9.9 step 11, first-draw PR K): hand-
+//! built lists replayed by `TitleHeaps` with `with_draw_resolve`, which
+//! makes the host pipeline by description, the host target from the
+//! recorded view, the launch block from the description's launch map,
+//! the memory from the title region the root view lies in, and the
+//! `stops` buffers, read back after the list ran.
+//!
+//! The vertex shape takes its buffer's base from `s[8:9]`
+//! ([`VERTEX_FROM_SGPRS`]), as a console vertex shader takes a root view's
+//! address, and its region is a host allocation opened as title memory is.
+//! Not exercised here: a depth target, hardware, and a write-watched
+//! region.
+
+use super::draw::{
+    pixel, placed, triangle_drawn, vertex, Listed, Readback, CHANNELS, CLEAR, HOST_BYTES,
+    MEMORY_BASE, TRIANGLE,
+};
+use super::turn;
+use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT, VERTEX_FROM_SGPRS};
+use anaconda_d3d12::gpu::title_memory::TitleHeaps;
+use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
+use anaconda_harness::require_gpu;
+use anaconda_memory::list::replay::{Executed, Unresolved};
+use anaconda_memory::list::target::fixture::{bound_render_target, render_target_entry, SIDE};
+use anaconda_memory::list::{self as recorded, Command, Recording, Topology};
+use anaconda_memory::{DrawPipeline, GpuMemory};
+use anaconda_pipeline::launch::{Launch as SgprLaunch, LaunchRefusal, SgprSource};
+use anaconda_pipeline::root_signature::Descriptor;
+use anaconda_pipeline::{OPAQUE, TOPOLOGY_TRIANGLE};
+use anaconda_shader::{lower_lane, ColourTarget, Launch, Linkage};
+use anaconda_wave::export::ColourFormat;
+use anaconda_wave::memory::Memory;
+use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+};
+use windows::Win32::System::Memory::{
+    VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+};
+
+/// The descriptions [`described`] lists, by number.
+const DRAWS: usize = 0;
+/// One drawing to another format than the bound view's.
+const OTHER_FORMAT: usize = 1;
+/// One whose launch map is refused.
+const NO_LAUNCH: usize = 2;
+/// The target's format, and the other format.
+const FLOAT4: u32 = DXGI_FORMAT_R32G32B32A32_FLOAT.0 as u32;
+const UNORM4: u32 = DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32;
+/// The title's handle and resource object for the one target.
+const HANDLE: u64 = 0x100;
+const RESOURCE: u64 = 0x7000;
+/// The vertex shape's dwords: four for each vertex it reads.
+const SCENE_DWORDS: usize = 64;
+/// Where the root view lies in the allocation: the scene's dwords end at
+/// the region's end, so a vertex past them reads outside it.
+const SCENE_AT: usize = HOST_BYTES - SCENE_DWORDS * 4;
+/// The vertex shape reads vertex `n`'s dwords at byte `n * VERTEX_BYTES`.
+const VERTEX_BYTES: u32 = 16;
+/// The first vertex whose dwords are past the region.
+const PAST: u32 = (SCENE_DWORDS / 4) as u32;
+/// An address no commit holds.
+const UNTRACKED: u64 = 0x10;
+/// The SGPRs the vertex shape reads its base from, and the user SGPRs.
+const PAIR_FIRST: u8 = 8;
+const USER_SGPRS: u16 = 10;
+
+/// The memory the vertex shape reads: the triangle's corners as vertices
+/// 0, 1 and 2, the rest zero; at the base the interpreter's vertex shape
+/// names, as it reads the same dwords as [`VERTEX_FROM_SGPRS`] given that
+/// base in `s[8:9]` (the corpus test of that shape).
+fn scene() -> Memory {
+    let mut memory = Memory {
+        base: MEMORY_BASE,
+        dwords: vec![0; SCENE_DWORDS],
+    };
+    for (n, corner) in (0..).zip(TRIANGLE) {
+        placed(&mut memory, n * VERTEX_BYTES, corner);
+    }
+    memory
+}
+
+/// The launch map the descriptions take: the pair from `s[8:9]` of root
+/// view 0, the mask after the user SGPRs.
+fn sgpr_launch() -> SgprLaunch {
+    SgprLaunch {
+        source: SgprSource {
+            root_parameter: 0,
+            first: PAIR_FIRST,
+            user_sgprs: USER_SGPRS,
+        },
+        prim_mask_sgpr: USER_SGPRS as u8,
+    }
+}
+
+/// The descriptions: [`DRAWS`], [`OTHER_FORMAT`] and [`NO_LAUNCH`], each
+/// the shapes' entries. Their text lives for the test binary.
+fn described() -> Listed<'static> {
+    let vs = lower_lane(VERTEX_FROM_SGPRS, STEP_LIMIT);
+    let ps = lower_lane(PIXEL_SHAPE, STEP_LIMIT);
+    let vertex = vs
+        .vertex(&Launch {
+            vertex_index: Some(0),
+        })
+        .unwrap();
+    let linkage = Linkage {
+        parameters: vec![0],
+        handed_on: Some(vs.handed_on()),
+    };
+    let targets = [ColourTarget {
+        slot: 0,
+        target: 0,
+        format: ColourFormat::Abgr16Float,
+    }];
+    let pixel = ps.pixel(&linkage, &targets).unwrap();
+    let draws = DrawPipeline {
+        vertex: vertex.leak(),
+        geometry: None,
+        pixel: pixel.leak(),
+        targets: &[FLOAT4],
+        depth: 0,
+        topology: TOPOLOGY_TRIANGLE,
+        samples: 1,
+        state: &OPAQUE,
+        launch: Ok(sgpr_launch()),
+        stop_slots: [vs.draw_stop_slots(), ps.draw_stop_slots(), 0],
+    };
+    Listed {
+        pipelines: vec![
+            draws,
+            DrawPipeline {
+                targets: &[UNORM4],
+                ..draws
+            },
+            DrawPipeline {
+                launch: Err(LaunchRefusal::Kind(3)),
+                ..draws
+            },
+        ],
+        asked: AtomicUsize::new(0),
+    }
+}
+
+/// Little-endian bytes of `values`.
+fn le(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// A list that sets every piece of state a draw of `description` needs,
+/// with root view 0 (or `view` index) at `address`, then draws `vertices`;
+/// cleared first when `clear`.
+fn list(description: usize, view: u32, address: u64, vertices: u32, clear: bool) -> Recording {
+    let mut r = Recording::new();
+    let side = SIDE as f32;
+    let mut commands = Vec::new();
+    if clear {
+        commands.push(Command::ClearRenderTarget {
+            handle: HANDLE,
+            color: r.copy(&le(&[CLEAR; CHANNELS])).unwrap(),
+            rects: r.copy(&[]).unwrap(),
+            view: render_target_entry(&mut r, FLOAT4, RESOURCE),
+        });
+    }
+    let scissor: Vec<u8> = [0, 0, SIDE as i32, SIDE as i32]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    commands.extend([
+        Command::Viewports(r.copy(&le(&[0.0, 0.0, side, side, 0.0, 1.0])).unwrap()),
+        Command::Scissors(r.copy(&scissor).unwrap()),
+        Command::BlendFactor(r.copy(&le(&[1.0; 4])).unwrap()),
+        Command::Topology(Topology::TriangleList),
+        Command::Pipeline(recorded::Pipeline {
+            description,
+            state_carried: true,
+            topology_type: TOPOLOGY_TRIANGLE,
+        }),
+        Command::GraphicsRootSignature(1),
+        Command::GraphicsRootView {
+            index: view,
+            address,
+            kind: Some(Descriptor::Srv),
+        },
+        bound_render_target(&mut r, HANDLE, FLOAT4, RESOURCE),
+        Command::Draw {
+            vertices,
+            instances: 1,
+            start_vertex: 0,
+            start_instance: 0,
+        },
+    ]);
+    for command in commands {
+        r.push(command);
+    }
+    r
+}
+
+/// A host allocation holding the scene at [`SCENE_AT`], opened as title
+/// memory under heaps replaying through the resolver, and the root view
+/// address of the scene. The allocation is freed by [`Title::drop`],
+/// after the heaps.
+struct Title {
+    heaps: Option<TitleHeaps>,
+    host: *mut std::ffi::c_void,
+    address: u64,
+}
+
+impl Title {
+    fn new(gpu: &Arc<GpuContext>) -> Title {
+        // SAFETY: a fresh allocation, released in `drop`.
+        let host =
+            unsafe { VirtualAlloc(None, HOST_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!host.is_null());
+        let memory = scene();
+        // SAFETY: the allocation is HOST_BYTES long and the scene ends at
+        // its end.
+        unsafe {
+            let dwords = std::slice::from_raw_parts_mut(host.cast::<u32>(), HOST_BYTES / 4);
+            dwords[SCENE_AT / 4..].copy_from_slice(&memory.dwords);
+        }
+        let heaps = TitleHeaps::new(gpu.device().clone())
+            .with_draw_resolve(
+                gpu.clone(),
+                Arc::new(described()),
+                [DRAWS, OTHER_FORMAT, NO_LAUNCH].into(),
+            )
+            .unwrap();
+        heaps.commit(host as u64, HOST_BYTES as u64).unwrap();
+        Title {
+            heaps: Some(heaps),
+            host,
+            address: host as u64 + SCENE_AT as u64,
+        }
+    }
+
+    fn heaps(&self) -> &TitleHeaps {
+        self.heaps.as_ref().unwrap()
+    }
+
+    /// What replaying `list` made of it.
+    fn execute(&self, list: &Recording) -> Executed {
+        self.heaps().execute(&[list])
+    }
+}
+
+impl Drop for Title {
+    fn drop(&mut self) {
+        // The replayer waited for its lists: the heaps may close before
+        // the allocation goes.
+        drop(self.heaps.take());
+        // SAFETY: the allocation made in `new`, no longer used.
+        unsafe { VirtualFree(self.host, 0, MEM_RELEASE) }.unwrap();
+    }
+}
+
+/// What this proves: a draw replayed through the resolver reads the
+/// title region its root view lies in, at an address inside the region,
+/// and draws the interpreter's triangle into the host target the
+/// resolver made, after the recorded clear through the same view.
+#[test]
+fn a_draw_through_the_resolver_reads_its_root_view_region_into_a_host_target() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let title = Title::new(&gpu);
+    let sent = gpu.queue().timeline().sent();
+    let executed = title.execute(&list(DRAWS, 0, title.address, 3, true));
+    assert_eq!(
+        executed,
+        Executed {
+            draws_made: 1,
+            draws_waited: 1,
+            clears_made: 1,
+            draws_approximate: 1,
+            draws_placeholder: 1,
+            ..Executed::default()
+        }
+    );
+    assert_eq!(gpu.queue().timeline().sent(), sent + 1, "one host list");
+
+    let target = title.heaps().host_target(RESOURCE).expect("a host target");
+    let pixels = Readback::of(&gpu, &target);
+    let memory = scene();
+    let corner: Vec<[f32; 4]> = (0..3)
+        .map(|n| vertex(&memory, n * VERTEX_BYTES).0)
+        .collect();
+    let colour = pixel(&memory, vertex(&memory, 0).1);
+    let clear = [CLEAR.to_bits(); CHANNELS];
+    let inside = triangle_drawn(&pixels, SIDE, &corner, colour, clear);
+    assert!(inside > 0, "the triangle covers pixel centres");
+}
+
+/// What this proves: each refusal the resolver adds is counted under its
+/// own reason, a vertex that reads past its region stops and is counted,
+/// and the rings are free again for the next execute.
+#[test]
+fn the_resolver_refuses_by_name_and_counts_stops() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let title = Title::new(&gpu);
+    let refused = |list: Recording, why: Unresolved| {
+        let executed = title.execute(&list);
+        assert_eq!(executed.draws_made, 0, "{why:?}: {executed:?}");
+        assert_eq!(executed.draws_refused.of(why), 1, "{executed:?}");
+        assert_eq!(executed.draws_refused.total(), 1, "{executed:?}");
+    };
+    refused(list(DRAWS, 0, UNTRACKED, 3, false), Unresolved::Memory);
+    refused(
+        list(OTHER_FORMAT, 0, title.address, 3, false),
+        Unresolved::TargetFormat,
+    );
+    refused(
+        list(NO_LAUNCH, 0, title.address, 3, false),
+        Unresolved::LaunchSgprs,
+    );
+    refused(
+        list(DRAWS, 1, title.address, 3, false),
+        Unresolved::LaunchSgprs,
+    );
+
+    // The last triangle's vertices past the region stop: the draw is
+    // made, and their one reason is counted. Twice, so the rings were
+    // freed after the first.
+    for _ in 0..2 {
+        let executed = title.execute(&list(DRAWS, 0, title.address, PAST + 2, false));
+        assert_eq!(executed.draws_made, 1, "{executed:?}");
+        assert_eq!(executed.stops_reached, 1, "{executed:?}");
+    }
+}

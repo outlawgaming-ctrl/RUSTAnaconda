@@ -32,6 +32,7 @@
 
 use crate::{ColourTarget, DrawError, Launch, Linkage, Lowered, Stop, PARAMETERS_OUT};
 use anaconda_pipeline::dxbc::{self, PartError, DXBC_TAG};
+use anaconda_pipeline::launch::{self as sgprs, LaunchRefusal, SgprSource};
 use anaconda_rdna::layout::{vop3, vop3_sources, LITERAL};
 use anaconda_wave::export::ColourFormat;
 use std::fmt::{self, Write};
@@ -148,6 +149,8 @@ const SECOND_TABLE: Table = Table {
 };
 /// Dwords in a row of either table.
 pub const TABLE_ROW_DWORDS: usize = 5;
+// The launch map reads the user-SGPR table's rows by this length.
+const _: () = assert!(TABLE_ROW_DWORDS == sgprs::ROW_DWORDS);
 
 /// The hardware stage slot of every pixel shader seen.
 const PIXEL_STAGE: usize = 5;
@@ -228,6 +231,15 @@ impl Evidence {
     pub fn user_sgprs(&self) -> Result<u16, ContainerError> {
         let dword = u32_at(&self.record, USER_SGPRS_AT, "user SGPR count")?;
         Ok(((dword >> HIGH_HALF_SHIFT) & LOW_BYTE) as u16)
+    }
+
+    /// Where the shader takes its address pair from
+    /// ([`anaconda_pipeline::launch::stage`]), or why it is not taken.
+    pub fn launch_sgprs(&self) -> Result<SgprSource, LaunchRefusal> {
+        match (self.user_sgprs(), &self.user_sgpr_table) {
+            (Ok(user_sgprs), Ok(rows)) => sgprs::stage(user_sgprs, rows),
+            _ => Err(LaunchRefusal::NotRead),
+        }
     }
 
     /// The VGPRs the shader uses.
@@ -665,6 +677,18 @@ pub struct DrawEntry {
     /// geometry entry after a vertex entry takes ([`rectangle`](crate::rectangle));
     /// none for a pixel entry.
     pub handed_on: Vec<u8>,
+    /// Where the stage takes its launch address pair from, by its
+    /// container's user-SGPR table ([`Evidence::launch_sgprs`]), or why
+    /// it is not taken.
+    pub user_sgprs: Result<SgprSource, LaunchRefusal>,
+}
+
+impl DrawEntry {
+    /// Dwords of the entry's `stops` buffer, as
+    /// [`Lowered::draw_stop_slots`] gives them.
+    pub fn stop_slots(&self) -> usize {
+        crate::draw::stop_slots(self.stops.len())
+    }
 }
 
 /// The draw entries (docs/shader-draw-form.md §8 step 6) of a graphics
@@ -680,26 +704,26 @@ pub fn draw_entries(
     pixel: &[u8],
     targets: &[ColourFormat],
 ) -> (Result<DrawEntry, String>, Result<DrawEntry, String>) {
-    let lane = |program: Result<Vec<u32>, String>| {
-        program.map(|program| crate::lower_lane(&program, REPORT_STEP_LIMIT))
-    };
+    let lowered = |program: &[u32]| crate::lower_lane(program, REPORT_STEP_LIMIT);
     let read = |container| read(container).map_err(|error| format!("not read: {error}"));
-    let vertex = lane(read(vertex).map(|shader| shader.program));
+    let vertex =
+        read(vertex).map(|shader| (shader.evidence.launch_sgprs(), lowered(&shader.program)));
     // The pixel takes in what the vertex hands on (`Linkage::handed_on`).
-    let handed_on = vertex.as_ref().ok().map(Lowered::handed_on);
-    let vertex = vertex.and_then(|lowered| {
+    let handed_on = vertex.as_ref().ok().map(|(_, lowered)| lowered.handed_on());
+    let vertex = vertex.and_then(|(user_sgprs, lowered)| {
         let launch = Launch {
             vertex_index: Some(VERTEX_INDEX),
         };
-        entry(lowered.vertex(&launch), &lowered)
+        entry(lowered.vertex(&launch), &lowered, user_sgprs)
     });
     // The container is read; its export patch is what a refusal here names.
     let pixel = read(pixel).and_then(|shader| {
-        shader
+        let program = shader
             .patched_program(targets)
-            .map_err(|error| format!("not patched: {error}"))
+            .map_err(|error| format!("not patched: {error}"))?;
+        Ok((shader.evidence.launch_sgprs(), lowered(&program)))
     });
-    let pixel = lane(pixel).and_then(|lowered| {
+    let pixel = pixel.and_then(|(user_sgprs, lowered)| {
         let linkage = Linkage {
             parameters: (0..PARAMETERS_OUT as u8).collect(),
             handed_on,
@@ -712,7 +736,7 @@ pub fn draw_entries(
                 format,
             })
             .collect();
-        entry(lowered.pixel(&linkage, &targets), &lowered)
+        entry(lowered.pixel(&linkage, &targets), &lowered, user_sgprs)
     });
     (vertex, pixel)
 }
@@ -730,13 +754,19 @@ fn stops_said(stops: &[Stop]) -> String {
     line
 }
 
-/// The entry of `lowered` whose HLSL is `hlsl`, or why it is not made.
-fn entry(hlsl: Result<String, DrawError>, lowered: &Lowered) -> Result<DrawEntry, String> {
+/// The entry of `lowered` whose HLSL is `hlsl`, launched from
+/// `user_sgprs`, or why it is not made.
+fn entry(
+    hlsl: Result<String, DrawError>,
+    lowered: &Lowered,
+    user_sgprs: Result<SgprSource, LaunchRefusal>,
+) -> Result<DrawEntry, String> {
     let hlsl = hlsl.map_err(|e| format!("not made: {e}"))?;
     Ok(DrawEntry {
         hlsl,
         stops: lowered.stops().to_vec(),
         handed_on: lowered.handed_on(),
+        user_sgprs,
     })
 }
 

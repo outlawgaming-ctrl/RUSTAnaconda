@@ -4,6 +4,7 @@
 //! to whoever builds the presenter or the title's GPU memory.
 
 use anaconda_switch::Switches;
+use std::collections::BTreeSet;
 
 /// Switch choosing the presenter.
 pub const PRESENTER_SWITCH: &str = "ANACONDA_PRESENTER";
@@ -17,6 +18,8 @@ pub const TITLE_MEMORY_SWITCH: &str = "ANACONDA_TITLE_MEMORY_OPEN";
 pub const DRAW_PIPELINES_SWITCH: &str = "ANACONDA_DRAW_PIPELINES";
 /// Switch recording the title's command lists for replay.
 pub const DRAW_REPLAY_SWITCH: &str = "ANACONDA_DRAW_REPLAY";
+/// Switch naming the descriptions replay resolves.
+pub const DRAW_RESOLVE_SWITCH: &str = "ANACONDA_DRAW_RESOLVE";
 
 /// How frames reach the window, from [`PRESENTER_SWITCH`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,7 +88,7 @@ impl Opening {
 }
 
 /// Everything the switches say about the GPU.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
     pub presenter: PresenterChoice,
     pub sync: SyncMode,
@@ -98,6 +101,9 @@ pub struct Options {
     /// Whether the title's command lists are recorded for replay, from
     /// [`DRAW_REPLAY_SWITCH`].
     pub draw_replay: bool,
+    /// The description numbers replay resolves, from
+    /// [`DRAW_RESOLVE_SWITCH`]; empty, replay resolves nothing.
+    pub draw_resolve: BTreeSet<usize>,
 }
 
 impl Options {
@@ -119,8 +125,29 @@ impl Options {
             title_memory,
             draw_pipelines: switches.flag(DRAW_PIPELINES_SWITCH),
             draw_replay: switches.flag(DRAW_REPLAY_SWITCH),
+            draw_resolve: resolved(switches)?,
         })
     }
+}
+
+/// The description numbers [`DRAW_RESOLVE_SWITCH`] lists, which only a run
+/// that records its lists can resolve.
+fn resolved(switches: &Switches) -> Result<BTreeSet<usize>, String> {
+    let Some(text) = switches.text(DRAW_RESOLVE_SWITCH) else {
+        return Ok(BTreeSet::new());
+    };
+    if !switches.flag(DRAW_REPLAY_SWITCH) {
+        return Err(format!(
+            "{DRAW_RESOLVE_SWITCH} needs {DRAW_REPLAY_SWITCH}=1: only recorded lists are resolved"
+        ));
+    }
+    text.split(',')
+        .map(|n| {
+            n.trim().parse().map_err(|_| {
+                format!("{DRAW_RESOLVE_SWITCH}={text}: {n:?} is no description number")
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -174,6 +201,7 @@ mod tests {
                 title_memory: Opening::FirstUse,
                 draw_pipelines: false,
                 draw_replay: false,
+                draw_resolve: BTreeSet::new(),
             })
         );
     }
@@ -187,6 +215,7 @@ mod tests {
             (TITLE_MEMORY_SWITCH, "commit"),
             (DRAW_PIPELINES_SWITCH, "1"),
             (DRAW_REPLAY_SWITCH, "1"),
+            (DRAW_RESOLVE_SWITCH, "3, 50450"),
         ]);
         assert_eq!(
             Options::from_switches(&s),
@@ -197,7 +226,34 @@ mod tests {
                 title_memory: Opening::AtCommit,
                 draw_pipelines: true,
                 draw_replay: true,
+                draw_resolve: BTreeSet::from([3, 50450]),
             })
+        );
+    }
+
+    #[test]
+    fn resolved_descriptions_need_recorded_lists_and_whole_numbers() {
+        let resolve = |pairs: &[(&str, &str)]| Options::from_switches(&switches(pairs));
+        let recorded = (DRAW_REPLAY_SWITCH, "1");
+        assert_eq!(
+            resolve(&[recorded, (DRAW_RESOLVE_SWITCH, "3")]).map(|o| o.draw_resolve),
+            Ok(BTreeSet::from([3]))
+        );
+        let unrecorded = resolve(&[(DRAW_RESOLVE_SWITCH, "3")]).unwrap_err();
+        assert!(
+            unrecorded.contains("needs ANACONDA_DRAW_REPLAY=1"),
+            "{unrecorded}"
+        );
+        for bad in ["three", "3,", "-3", "3;4"] {
+            let refused = resolve(&[recorded, (DRAW_RESOLVE_SWITCH, bad)]).unwrap_err();
+            assert!(
+                refused.contains("is no description number"),
+                "{bad}: {refused}"
+            );
+        }
+        assert_eq!(
+            resolve(&[recorded]).map(|o| o.draw_resolve),
+            Ok(BTreeSet::new())
         );
     }
 
@@ -225,6 +281,27 @@ mod tests {
         assert!(
             banner.contains("ANACONDA_DRAW_REPLAY=1  ESCAPE HATCH, deleted in step 3"),
             "{banner}"
+        );
+    }
+
+    #[test]
+    fn draw_resolve_is_a_hatch_with_a_deletion_step_and_needs_replay() {
+        let s = switches(&[(DRAW_REPLAY_SWITCH, "1"), (DRAW_RESOLVE_SWITCH, "3")]);
+        let banner = s.banner();
+        assert!(
+            banner.contains("ANACONDA_DRAW_RESOLVE=\"3\"  ESCAPE HATCH, deleted in step 11"),
+            "{banner}"
+        );
+        let switch = REGISTRY.iter().find(|s| s.name == DRAW_RESOLVE_SWITCH);
+        assert!(matches!(
+            switch.map(|s| (s.kind, s.default)),
+            Some((Kind::Hatch { delete_in_step: 11 }, SwitchDefault::Text("")))
+        ));
+        let alone = switches(&[(DRAW_RESOLVE_SWITCH, "3")]);
+        let refused = Options::from_switches(&alone).unwrap_err();
+        assert!(
+            refused.contains("needs ANACONDA_DRAW_REPLAY=1"),
+            "{refused}"
         );
     }
 

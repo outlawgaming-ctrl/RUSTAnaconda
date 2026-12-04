@@ -22,6 +22,8 @@ const BLEND_ZERO: u32 = 1;
 const BLEND_ONE: u32 = 2;
 const BLEND_SRC_COLOR: u32 = 3;
 const BLEND_INV_SRC_COLOR: u32 = 4;
+const BLEND_DEST_ALPHA: u32 = 7;
+const BLEND_INV_DEST_ALPHA: u32 = 8;
 const BLEND_DEST_COLOR: u32 = 9;
 const BLEND_INV_DEST_COLOR: u32 = 10;
 const BLEND_SRC_ALPHA_SAT: u32 = 11;
@@ -299,6 +301,69 @@ fn carried_target(target: &TargetBlend) -> Result<TargetBlend, String> {
         logic_op: LOGIC_OP_NOOP,
         ..*target
     })
+}
+
+/// The source factors that read the target: DEST_ALPHA, INV_DEST_ALPHA,
+/// DEST_COLOR, INV_DEST_COLOR and SRC_ALPHA_SAT (min of source alpha and
+/// one minus destination alpha).
+const DESTINATION_FACTORS: [u32; 5] = [
+    BLEND_DEST_ALPHA,
+    BLEND_INV_DEST_ALPHA,
+    BLEND_DEST_COLOR,
+    BLEND_INV_DEST_COLOR,
+    BLEND_SRC_ALPHA_SAT,
+];
+/// D3D12_BLEND_OP_MIN; MIN and MAX ignore the factors and read the target.
+const BLEND_OP_MIN: u32 = 4;
+/// The depth formats with no stencil plane: D32_FLOAT and D16_UNORM. A
+/// draw keeps the stencil plane of any other, whatever its state.
+const DEPTH_ONLY_FORMATS: [u32; 2] = [40, 55];
+
+/// Whether a draw with the carried `state`, `targets` render targets and
+/// a depth target of the DXGI `depth_format` (0 for none) writes every
+/// value of each target it covers without reading the old one: no
+/// blending that reads the target, a full write mask, no alpha to
+/// coverage or sample mask that keeps samples, and, with a depth target,
+/// a depth-only format written ALWAYS with stencil off. Coverage itself is
+/// the caller's to prove (first-draw PR K item 5).
+pub fn overwrites_all(state: &Carried, targets: usize, depth_format: u32) -> bool {
+    let colour = !state.blend.alpha_to_coverage
+        && state.sample_mask == SAMPLE_MASK_ALL
+        && state
+            .blend
+            .targets
+            .iter()
+            .take(targets)
+            .all(overwrites_target);
+    colour && overwrites_depth(&state.depth_stencil, depth_format)
+}
+
+/// Whether a target drawn with `target` keeps nothing of its old values.
+fn overwrites_target(target: &TargetBlend) -> bool {
+    let reads = |source: u32, destination: u32, operation: u32| {
+        destination != BLEND_ZERO
+            || DESTINATION_FACTORS.contains(&source)
+            || operation >= BLEND_OP_MIN
+    };
+    let blend_reads = target.blend
+        && (reads(target.source, target.destination, target.operation)
+            || reads(
+                target.source_alpha,
+                target.destination_alpha,
+                target.operation_alpha,
+            ));
+    target.write_mask == WRITE_ALL && !target.logic_op_enable && !blend_reads
+}
+
+/// Whether a depth target of `format` drawn with `d` keeps nothing of its
+/// old values; true with no depth target.
+fn overwrites_depth(d: &DepthStencil, format: u32) -> bool {
+    format == NO_DEPTH_FORMAT
+        || DEPTH_ONLY_FORMATS.contains(&format)
+            && d.depth
+            && d.depth_function == COMPARISON_ALWAYS
+            && d.depth_write_mask == DEPTH_WRITE_ALL
+            && !d.stencil
 }
 
 fn carried_rasterizer(r: &Rasterizer) -> Result<Rasterizer, String> {
@@ -830,6 +895,131 @@ mod tests {
         );
     }
 
+    /// A depth target written ALWAYS, all of it, with stencil off.
+    fn depth_written() -> Carried {
+        let mut state = OPAQUE;
+        let d = &mut state.depth_stencil;
+        d.depth = true;
+        d.depth_function = COMPARISON_ALWAYS;
+        d.depth_write_mask = DEPTH_WRITE_ALL;
+        state
+    }
+
+    /// D3D12_BLEND_OP_SUBTRACT, which reads only the factors.
+    const BLEND_OP_SUBTRACT: u32 = 2;
+    /// DXGI_FORMAT_D32_FLOAT, a depth format with no stencil plane.
+    const DEPTH_ONLY: u32 = DEPTH_ONLY_FORMATS[0];
+
+    #[test]
+    fn opaque_overwrites_all_and_each_read_of_the_old_values_does_not() {
+        assert!(overwrites_all(&OPAQUE, 1, NO_DEPTH_FORMAT));
+        assert!(overwrites_all(&depth_written(), 1, DEPTH_ONLY));
+        // A blend that reads only the source keeps nothing.
+        let mut source_only = OPAQUE;
+        source_only.blend.targets[0] = TargetBlend {
+            blend: true,
+            source: BLEND_SRC_ALPHA,
+            destination: BLEND_ZERO,
+            operation: BLEND_OP_SUBTRACT,
+            ..NO_BLEND
+        };
+        assert!(overwrites_all(&source_only, 1, NO_DEPTH_FORMAT));
+
+        let target = |change: fn(&mut TargetBlend)| {
+            let mut state = OPAQUE;
+            state.blend.targets[0] = TargetBlend {
+                blend: true,
+                ..NO_BLEND
+            };
+            change(&mut state.blend.targets[0]);
+            state
+        };
+        let reads: [(&str, Carried); 11] = [
+            ("over", target(|t| *t = OVER)),
+            (
+                "a destination factor",
+                target(|t| t.destination = BLEND_ONE),
+            ),
+            (
+                "a destination alpha factor",
+                target(|t| t.destination_alpha = BLEND_ONE),
+            ),
+            (
+                "a DEST source factor",
+                target(|t| t.source = BLEND_DEST_COLOR),
+            ),
+            (
+                "an INV_DEST alpha source factor",
+                target(|t| t.source_alpha = BLEND_INV_DEST_ALPHA),
+            ),
+            ("SRC_ALPHA_SAT", target(|t| t.source = BLEND_SRC_ALPHA_SAT)),
+            ("MIN", target(|t| t.operation = BLEND_OP_MIN)),
+            ("MAX", target(|t| t.operation_alpha = BLEND_OP_MAX)),
+            ("a partial write mask", {
+                let mut s = OPAQUE;
+                s.blend.targets[0].write_mask = WRITE_ALL >> 1;
+                s
+            }),
+            ("a logic op", {
+                let mut s = OPAQUE;
+                s.blend.targets[0].logic_op_enable = true;
+                s
+            }),
+            ("alpha to coverage", {
+                let mut s = OPAQUE;
+                s.blend.alpha_to_coverage = true;
+                s
+            }),
+        ];
+        for (what, state) in reads {
+            assert!(!overwrites_all(&state, 1, NO_DEPTH_FORMAT), "{what}");
+        }
+        let mut masked = OPAQUE;
+        masked.sample_mask = 0;
+        assert!(
+            !overwrites_all(&masked, 1, NO_DEPTH_FORMAT),
+            "a sample mask"
+        );
+    }
+
+    #[test]
+    fn a_depth_target_is_overwritten_only_written_always_with_no_stencil() {
+        let depth = |change: fn(&mut DepthStencil)| {
+            let mut state = depth_written();
+            change(&mut state.depth_stencil);
+            state
+        };
+        let kept: [(&str, Carried); 4] = [
+            (
+                "a test other than ALWAYS",
+                depth(|d| d.depth_function = COMPARISON_LESS),
+            ),
+            (
+                "depth write ZERO",
+                depth(|d| d.depth_write_mask = DEPTH_WRITE_ZERO),
+            ),
+            ("depth off", depth(|d| d.depth = false)),
+            ("stencil on", depth(|d| d.stencil = true)),
+        ];
+        for (what, state) in kept {
+            assert!(!overwrites_all(&state, 1, DEPTH_ONLY), "{what}");
+        }
+        // A stencil plane keeps its old values with stencil off.
+        assert!(!overwrites_all(&depth_written(), 1, DEPTH_FORMATS[0]));
+        assert!(
+            !overwrites_all(&OPAQUE, 1, DEPTH_ONLY),
+            "depth off keeps it"
+        );
+    }
+
+    #[test]
+    fn an_unbound_targets_state_is_ignored() {
+        let mut state = OPAQUE;
+        state.blend.targets[1] = OVER;
+        assert!(overwrites_all(&state, 1, NO_DEPTH_FORMAT));
+        assert!(!overwrites_all(&state, 2, NO_DEPTH_FORMAT));
+    }
+
     /// The D3D12 values named here against the host's header, checked while
     /// compiling for Windows.
     #[cfg(windows)]
@@ -843,12 +1033,15 @@ mod tests {
             (BLEND_INV_SRC_COLOR, D3D12_BLEND_INV_SRC_COLOR.0),
             (BLEND_SRC_ALPHA, D3D12_BLEND_SRC_ALPHA.0),
             (BLEND_INV_SRC_ALPHA, D3D12_BLEND_INV_SRC_ALPHA.0),
+            (BLEND_DEST_ALPHA, D3D12_BLEND_DEST_ALPHA.0),
+            (BLEND_INV_DEST_ALPHA, D3D12_BLEND_INV_DEST_ALPHA.0),
             (BLEND_DEST_COLOR, D3D12_BLEND_DEST_COLOR.0),
             (BLEND_INV_DEST_COLOR, D3D12_BLEND_INV_DEST_COLOR.0),
             (BLEND_SRC_ALPHA_SAT, D3D12_BLEND_SRC_ALPHA_SAT.0),
             (BLEND_BLEND_FACTOR, D3D12_BLEND_BLEND_FACTOR.0),
             (BLEND_INV_BLEND_FACTOR, D3D12_BLEND_INV_BLEND_FACTOR.0),
             (BLEND_OP_ADD, D3D12_BLEND_OP_ADD.0),
+            (BLEND_OP_MIN, D3D12_BLEND_OP_MIN.0),
             (BLEND_OP_MAX, D3D12_BLEND_OP_MAX.0),
             (LOGIC_OP_NOOP, D3D12_LOGIC_OP_NOOP.0),
             (WRITE_ALL as u32, D3D12_COLOR_WRITE_ENABLE_ALL.0),
@@ -887,6 +1080,8 @@ mod tests {
             (DEPTH_FORMATS[1], DXGI_FORMAT_D32_FLOAT.0),
             (DEPTH_FORMATS[2], DXGI_FORMAT_D24_UNORM_S8_UINT.0),
             (DEPTH_FORMATS[3], DXGI_FORMAT_D16_UNORM.0),
+            (DEPTH_ONLY_FORMATS[0], DXGI_FORMAT_D32_FLOAT.0),
+            (DEPTH_ONLY_FORMATS[1], DXGI_FORMAT_D16_UNORM.0),
         ];
         let mut i = 0;
         while i < pairs.len() {

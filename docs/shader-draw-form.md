@@ -932,10 +932,29 @@ method is proven.
   (`Resolve::resource`). The resolver promises that resource is in the
   state the barrier's before-layout maps to; D3D12 does not check it.
   Every answer defaults to none, and a run uses `Unproven`, which answers
-  none: no draw and no clear is made in a run. D3D12 checks nothing a
-  resolver promises (formats, the root signature's layout, resource
-  states, lifetimes), so no resolver but `Unproven` runs in a title until
-  the rest of §9.9 step 11 is built; its gate (the mark below) is.
+  none, unless `ANACONDA_DRAW_RESOLVE` lists description numbers. Then the
+  run uses `DrawResolver` (first-draw PR K, `anaconda_d3d12::gpu::resolve`):
+  it names the listed descriptions' pipelines through the run's
+  `DrawPipelines`, shared with the heaps that make them at creation,
+  refusing a draw whose bound views differ from the pipeline's formats
+  (`Unresolved::TargetFormat`), and makes a host texture for each traced
+  title resource a target view names, from the resource description the
+  view carries, with a descriptor for each view. The texture is the host's
+  own (a render target is GPU-owned, §2.3), its earlier contents not
+  carried (`Hatch::PlaceholderTexture`), and is made in the state the
+  title's barriers left the resource in: a barrier on a resource with no
+  texture yet is only noted (`Held::NotYet`), or else in the render target
+  or depth write state. Each texture made is logged with its title address
+  and size. The shader inputs (`Resolve::arguments`): the launch SGPRs from
+  the description's user-SGPR table by an assumed map
+  (`anaconda_pipeline::launch`, `Hatch::ShaderApproximate`,
+  `Unresolved::LaunchSgprs` when the table is not of the one form taken),
+  the memory buffer from the title region the root view lies in
+  (`Unresolved::Memory` when none), and the launch block and stop buffers
+  from two mapped rings; the stops are read after the list's fence
+  (`Resolve::ran`, `Hatch::ShaderStopped`). D3D12 checks nothing a resolver promises
+  (formats, the root signature's layout, resource states, lifetimes); the
+  gate (the mark below) is built.
 - One execute makes one host list. Every made draw sets all the state it
   uses (root signature, pipeline, the four root arguments, targets,
   viewports, scissors, blend factor, topology), so nothing is left from an
@@ -1019,6 +1038,12 @@ method is proven.
   `DrawDropped`, `PipelineMissing`, `ShaderStopped`, `ShaderApproximate`,
   `PresentFallback`. Draws that waited for a compile are a plain number in
   the run summary, because nothing is skipped.
+- New `ANACONDA_DRAW_RESOLVE`: `Kind::Hatch { delete_in_step: 11 }`,
+  comma-separated description numbers, empty by default, and refused
+  without `ANACONDA_DRAW_REPLAY=1`. It turns on `DrawResolver` (§9.6) for those
+  descriptions; the draws of every other description are refused and
+  counted `Hatch::DrawDropped` as before. Deleted when every description
+  resolves.
 - New `ANACONDA_SHADER_SURVEY`: `Kind::Debug`, a flag, off by default. On,
   the survey (§10) is made and logged the first time each distinct shader
   is seen: a second pass over the shader, so it slows the start. It has no
@@ -1313,7 +1338,15 @@ Runs happen on the owner's machine, and their logs stay out of git.
     refuses the draw or clear as `Unresolved::TargetView`. Compiled and
     unit tested, each guard removed in turn to see its test fail; the WARP
     test and the Windows-only handler test are compiled only. Not run in
-    the game. The rest of this step is not built:
+    the game. The first run resolver is built (first-draw PR K, part
+    one and two): `DrawResolver` behind `ANACONDA_DRAW_RESOLVE` makes the
+    listed descriptions' pipelines, host textures and views for targets,
+    applies barriers, noting those on a resource with no texture yet, and
+    fills the launch SGPRs by an assumed map, the memory from the root
+    view's region, and reads the stops back (§9.6). Compiled
+    for Linux and Windows, unit tested; its WARP test is compiled only and
+    runs on Windows CI. Not run in the game. The rest of this step is not
+    built:
     the resolver that asks, the waited count in the summary and the real
     queue wait. The plan for them: the handler has a pure core, tested
     with a fake `GpuMemory`.

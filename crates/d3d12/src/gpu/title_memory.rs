@@ -8,16 +8,20 @@
 //! mapped by address as they are made and opened on the GPU's first use of
 //! each (§2.5), as opening one makes all of it resident. With
 //! `ANACONDA_DRAW_REPLAY` it also owns the replayer of the title's recorded
-//! lists (docs/shader-draw-form.md §9.6).
+//! lists (docs/shader-draw-form.md §9.6), and with `ANACONDA_DRAW_RESOLVE`
+//! the first real resolver, which shares the regions and the draw
+//! pipelines with the heaps.
 
 use super::blit::buffer_desc;
 use super::context::GpuContext;
 use super::draw::DrawPipelines;
 use super::replay::{Replayer, Resolve};
+use super::resolve::DrawResolver;
 use crate::options::Opening;
 use anaconda_memory::list::replay::{refuse_all, Executed};
 use anaconda_memory::list::Recording;
-use anaconda_memory::{AddressMap, DrawPipeline, GpuMemory, Placement, ResourceId};
+use anaconda_memory::{AddressMap, Descriptions, DrawPipeline, GpuMemory, Placement, ResourceId};
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -99,8 +103,18 @@ impl TitleMemory {
 pub struct TitleHeaps {
     device: ID3D12Device,
     opening: Opening,
-    held: Mutex<Held>,
-    draws: Option<Mutex<DrawPipelines>>,
+    /// Shared with the resolver, which opens the region a draw reads.
+    held: Arc<Mutex<Held>>,
+    /// The draw pipelines, shared with the resolver, which makes them by
+    /// description.
+    draws: Option<Arc<Mutex<DrawPipelines>>>,
+    /// Whether the title's graphics pipelines make draw pipelines at
+    /// creation (`ANACONDA_DRAW_PIPELINES`), not only the resolver.
+    at_creation: bool,
+    /// The resolver the replayer asks, when it is the first real one
+    /// (`ANACONDA_DRAW_RESOLVE`); the replayer owns another handle and
+    /// drops it after the GPU is done with its resources.
+    resolver: Option<Arc<DrawResolver>>,
     /// The replayer of the title's command lists, which are recorded when
     /// there is one (`ANACONDA_DRAW_REPLAY`). The last field: it keeps the
     /// GPU's queue alive, and so drops after everything made on the device.
@@ -112,15 +126,35 @@ pub struct TitleHeaps {
 
 /// The committed regions, a region's resource id its index.
 #[derive(Default)]
-struct Held {
+pub(crate) struct Held {
     map: AddressMap,
     regions: Vec<Region>,
 }
+
+/// A region opened for the GPU: the buffer over it, its title address and
+/// its bytes.
+pub(crate) type Opened = (ID3D12Resource, u64, u64);
 
 impl Held {
     /// How many regions are open, and so resident.
     fn opened(&self) -> usize {
         self.regions.iter().filter(|r| r.opened.is_some()).count()
+    }
+
+    /// The region that holds `address`, opened on `device` (made
+    /// resident) if this is its first use, or `None` when no commit holds
+    /// the address.
+    pub(crate) fn opened_at(
+        &mut self,
+        device: &ID3D12Device,
+        address: u64,
+    ) -> Result<Option<Opened>, String> {
+        let Some(at) = self.map.find(address) else {
+            return Ok(None);
+        };
+        let region = &mut self.regions[at.resource.0 as usize];
+        let buffer = region.buffer(device)?.clone();
+        Ok(Some((buffer, region.base, region.len)))
     }
 }
 
@@ -167,8 +201,10 @@ impl TitleHeaps {
         TitleHeaps {
             device,
             opening,
-            held: Mutex::default(),
+            held: Arc::default(),
             draws: None,
+            at_creation: false,
+            resolver: None,
             replay: None,
         }
     }
@@ -176,8 +212,52 @@ impl TitleHeaps {
     /// These heaps, making draw pipelines when the title makes graphics
     /// pipelines (`ANACONDA_DRAW_PIPELINES`).
     pub fn with_draw_pipelines(mut self) -> TitleHeaps {
-        self.draws = Some(Mutex::new(DrawPipelines::new(self.device.clone())));
+        self.draws = Some(Arc::new(Mutex::new(DrawPipelines::new(
+            self.device.clone(),
+        ))));
+        self.at_creation = true;
         self
+    }
+
+    /// These heaps, with the title's command lists recorded and replayed
+    /// on `gpu`'s queue through the first real resolver
+    /// ([`DrawResolver`], `ANACONDA_DRAW_RESOLVE`), which makes host
+    /// pipelines from `descriptions` at the first draw of each `listed`
+    /// description. Draw pipelines
+    /// are made at creation only if [`with_draw_pipelines`] asked.
+    ///
+    /// [`with_draw_pipelines`]: TitleHeaps::with_draw_pipelines
+    pub fn with_draw_resolve(
+        mut self,
+        gpu: Arc<GpuContext>,
+        descriptions: Arc<dyn Descriptions>,
+        listed: BTreeSet<usize>,
+    ) -> Result<TitleHeaps, String> {
+        let device = self.device.clone();
+        let draws = self
+            .draws
+            .get_or_insert_with(|| Arc::new(Mutex::new(DrawPipelines::new(device.clone()))))
+            .clone();
+        let resolver = Arc::new(DrawResolver::new(
+            device,
+            descriptions,
+            listed,
+            draws,
+            self.held.clone(),
+        )?);
+        self.resolver = Some(resolver.clone());
+        self.with_draw_replay(gpu, Box::new(resolver))
+    }
+
+    /// The first real resolver, when the heaps replay through it.
+    pub fn resolver(&self) -> Option<&DrawResolver> {
+        self.resolver.as_deref()
+    }
+
+    /// The host texture the resolver made for the title's target resource
+    /// `resource`, if any: for tests and the frame read-back.
+    pub fn host_target(&self, resource: u64) -> Option<ID3D12Resource> {
+        self.resolver.as_ref()?.host_target(resource)
     }
 
     /// These heaps, with the title's command lists recorded and replayed
@@ -205,12 +285,8 @@ impl TitleHeaps {
     /// the offset in it, the region opened (made resident) if this is its
     /// first use, or `None` when no commit holds the address.
     pub fn use_at(&self, address: u64) -> Result<Option<(ID3D12Resource, u64)>, String> {
-        let mut held = self.held.lock().unwrap();
-        let Some(at) = held.map.find(address) else {
-            return Ok(None);
-        };
-        let region = &mut held.regions[at.resource.0 as usize];
-        Ok(Some((region.buffer(&self.device)?.clone(), at.offset)))
+        let opened = self.held.lock().unwrap().opened_at(&self.device, address)?;
+        Ok(opened.map(|(buffer, base, _)| (buffer, address - base)))
     }
 
     /// How many regions are open, and so resident.
@@ -266,12 +342,12 @@ impl GpuMemory for TitleHeaps {
     }
 
     fn draw_pipeline(&self, pipeline: &DrawPipeline<'_>) -> Option<Result<usize, String>> {
-        let draws = self.draws.as_ref()?;
+        let draws = self.draws.as_ref().filter(|_| self.at_creation)?;
         Some(draws.lock().unwrap().make(pipeline))
     }
 
     fn makes_draw_pipelines(&self) -> bool {
-        self.draws.is_some()
+        self.at_creation
     }
 
     fn replays_lists(&self) -> bool {

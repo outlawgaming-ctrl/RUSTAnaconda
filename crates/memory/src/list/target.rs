@@ -85,7 +85,7 @@ mod record {
 }
 
 /// Which view a [`TargetView`] is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TargetKind {
     /// A render target view (device method 20).
     RenderTarget,
@@ -106,7 +106,7 @@ impl TargetKind {
 /// A render target or depth view over a resource the host made, in one of
 /// the taken forms. A plane slice and depth flags are 0 in every taken
 /// form, so neither is kept.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TargetView {
     /// Render target or depth.
     pub kind: TargetKind,
@@ -360,6 +360,7 @@ pub fn depth_target(recording: &Recording, targets: &RenderTargets) -> Option<Ta
 pub mod fixture {
     use super::super::view::fixture;
     use super::super::view::in_resource;
+    use super::super::{Command, Recording, RenderTargets, Span};
     use super::{
         in_dsv, in_rtv, TargetView, ENTRY_BYTES, RESOURCE_DESC_BYTES, RESOURCE_TEXTURE2D,
         RTV_TEXTURE2D, VIEW_DESC_BYTES,
@@ -439,6 +440,35 @@ pub mod fixture {
         b.extend_from_slice(resource);
         debug_assert_eq!(b.len(), ENTRY_BYTES);
         b
+    }
+
+    /// What slot 50 or 52 copies into `r` for a handle holding a render
+    /// target view in `format` of the resource object `resource`, a
+    /// [`SIDE`]-square 2D texture of one mip.
+    pub fn render_target_entry(r: &mut Recording, format: u32, resource: u64) -> Span {
+        let desc = texture_desc(format, 1, 1);
+        let view = render_target_desc(format, 0);
+        let kind = super::TargetKind::RenderTarget;
+        let made = TargetView::checked(kind, resource, &view, &desc).expect("a taken form");
+        r.copy(&entry(&made, &desc)).expect("the arena holds it")
+    }
+
+    /// The recorded command binding the one render target at `handle`,
+    /// holding a view as [`render_target_entry`] makes it.
+    pub fn bound_render_target(
+        r: &mut Recording,
+        handle: u64,
+        format: u32,
+        resource: u64,
+    ) -> Command {
+        Command::RenderTargets(RenderTargets {
+            count: 1,
+            handles: Some(r.copy(&handle.to_le_bytes()).expect("the arena holds it")),
+            single_range: false,
+            depth: None,
+            views: Some(render_target_entry(r, format, resource)),
+            depth_view: None,
+        })
     }
 }
 

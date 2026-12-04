@@ -190,6 +190,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "1: record the title's command lists from the list methods the host serves (docs/shader-draw-form.md §9.5), and keep the GPU context (its queue, submit thread and fence watch) alive for the run under a replayer that resolves nothing, so every recorded draw and clear is refused and none is replayed yet (§9.9 step 10). 0: those methods stay unserved, the old path. Deleted, or made a compare choice, when replay becomes the default.",
     },
     Switch {
+        name: "ANACONDA_DRAW_RESOLVE",
+        kind: Kind::Hatch { delete_in_step: 11 },
+        default: Default::Text(""),
+        doc: "Comma-separated pipeline description numbers (e.g. 3): with ANACONDA_DRAW_REPLAY=1, replay resolves those descriptions' host pipelines and makes host textures and views for the targets and barriers the lists name, so clears and barriers are made (docs/shader-draw-form.md §9.9 step 11, first-draw PR K). Draws stay refused until their shader inputs are resolved; every other description's draws are refused as before. Empty: nothing is resolved. Deleted when every description resolves.",
+    },
+    Switch {
         name: "ANACONDA_REQUIRE_GPU",
         kind: Kind::Setup,
         default: Default::Flag(false),

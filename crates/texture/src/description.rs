@@ -10,7 +10,7 @@ const TEXTURE_3D: u32 = 4;
 
 /// What the title asked for, read from a description's bytes. Counts the
 /// title left at 0 that mean 1 are 1 here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Description {
     /// `D3D12_RESOURCE_DIMENSION`.
     pub dimension: u32,

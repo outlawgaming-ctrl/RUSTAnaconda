@@ -64,6 +64,34 @@ pub const VERTEX_SHAPE: &[u32] = &[
     ENDPGM,
 ];
 
+/// [`VERTEX_SHAPE`] with its descriptor's base taken from the launch
+/// SGPRs, as a console vertex shader takes a root view's address
+/// (docs/shader-draw-form.md §4, "Launch map"): `s_mov_b32 s0, s8` and
+/// `s_or_b32 s1, s9, 0x10000` (stride 1) in place of its two literal
+/// moves. Each vertex reads its own four dwords, `v_lshlrev_b32 v1, 4,
+/// v0` in place of the mask, so a draw of vertices 0, 1 and 2 with no
+/// index buffer is a triangle. Synthetic encodings.
+pub const VERTEX_FROM_SGPRS: &[u32] = &[
+    0xbe80_0308,
+    0x8801_ff09,
+    0x0001_0000,
+    0xbe82_03c1,
+    0xbe83_03ff,
+    0x1101_4fac,
+    0x3402_0084,
+    0xe038_1000,
+    0x8000_0401,
+    0xe03c_1000,
+    0x8000_0101,
+    0x7e00_02f2,
+    0xbf8c_3f70,
+    0xf800_08cf,
+    0x0003_0201,
+    0xf800_020f,
+    0x0706_0504,
+    ENDPGM,
+];
+
 /// A pixel shader's shape, after it has copied its primitive mask to M0
 /// (the worlds give M0 already): two attribute channels packed into half
 /// floats and exported as a colour. exp mrt0 v0, v0, off, off done compr

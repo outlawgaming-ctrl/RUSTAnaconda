@@ -12,6 +12,10 @@
 //! `Hatch::DrawDropped` here, at execute time, and each barrier record
 //! (list slot 146) it does not apply counts `Hatch::BarrierNotApplied`. Which hatch counts a
 //! refused clear is the owner's decision (§9.9 step 11), so none does.
+//! Each made draw counts `Hatch::ShaderApproximate` when its launch SGPRs
+//! come from an assumed map and `Hatch::PlaceholderTexture` when its
+//! targets' earlier contents are not carried, and each stop reason a made
+//! draw reached counts `Hatch::ShaderStopped` (first-draw PR K item 7).
 //!
 //! Each value write (list slot 71) the lists hold is made on the CPU after
 //! the GPU took them, in list order and call order, so a `Signal` the
@@ -21,9 +25,9 @@
 //! reaches it. A destination not writable as it stands is not written.
 //!
 //! The mark for list calls that were not recorded is built
-//! (`Unresolved::Marked`). Not built yet, and needed before any resolver
-//! but the run's `Unproven` one makes a draw (§9.9 step 11): host
-//! pipelines by description number, and queue waits that hold work.
+//! (`Unresolved::Marked`), and so are host pipelines by description
+//! number and the first real resolver, behind `ANACONDA_DRAW_RESOLVE`
+//! (first-draw PR K). Not built yet: queue waits that hold work.
 
 use super::list::{self, List, POINTER_BYTES, VALUE_BYTES};
 use super::{
@@ -88,9 +92,30 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
     let gpu = run.gpu().filter(|gpu| gpu.replays_lists())?;
     let lists = submitted(this, words, last_token)?;
     let executed = hand_over(gpu, &lists, &run.hatches);
-    list::count_dropped(&run.hatches, not_made(&executed));
-    list::count_unapplied(&run.hatches, executed.barriers_refused.total());
+    count_hatches(&run.hatches, &executed);
     Some(())
+}
+
+/// Counts in `hatches` what `executed` skipped or approximated: each draw
+/// and dispatch not made (`DrawDropped`), each barrier record not applied
+/// (`BarrierNotApplied`), each made draw whose launch
+/// SGPRs come from an assumed map (`ShaderApproximate`) or whose targets'
+/// earlier contents are not carried (`PlaceholderTexture`), and each stop
+/// reason a made draw reached (`ShaderStopped`).
+fn count_hatches(hatches: &HatchTally, executed: &Executed) {
+    list::count_dropped(hatches, not_made(executed));
+    list::count_unapplied(hatches, executed.barriers_refused.total());
+    list::count(
+        hatches,
+        Hatch::ShaderApproximate,
+        executed.draws_approximate,
+    );
+    list::count(
+        hatches,
+        Hatch::PlaceholderTexture,
+        executed.draws_placeholder,
+    );
+    list::count(hatches, Hatch::ShaderStopped, executed.stops_reached);
 }
 
 /// The lists a call on the queue `this` submits, in the title's order,
@@ -420,6 +445,24 @@ mod tests {
         // A refused clear has no hatch yet.
         executed.clears_refused.add(Unresolved::Targets);
         assert_eq!(not_made(&executed), 3);
+    }
+
+    #[test]
+    fn made_draws_count_their_approximations_placeholders_and_stops() {
+        let mut executed = Executed {
+            draws_made: 4,
+            draws_approximate: 4,
+            draws_placeholder: 3,
+            stops_reached: 2,
+            ..Executed::default()
+        };
+        executed.draws_refused.add(Unresolved::Memory);
+        let hatches = HatchTally::default();
+        count_hatches(&hatches, &executed);
+        assert_eq!(hatches.get(Hatch::ShaderApproximate), 4);
+        assert_eq!(hatches.get(Hatch::PlaceholderTexture), 3);
+        assert_eq!(hatches.get(Hatch::ShaderStopped), 2);
+        assert_eq!(hatches.get(Hatch::DrawDropped), 1, "the refused draw only");
     }
 
     #[test]

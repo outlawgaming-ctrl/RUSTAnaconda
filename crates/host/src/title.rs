@@ -100,8 +100,8 @@ pub fn run(
 /// each region opened, draw pipelines made and lists recorded, as `options`
 /// says. With lists recorded, the context (its queue, submit thread and
 /// fence watch) lives for the run, owned by the heaps' replayer, which
-/// resolves nothing yet: every recorded draw and clear is refused
-/// (docs/shader-draw-form.md §9.9 step 10).
+/// resolves the descriptions `ANACONDA_DRAW_RESOLVE` lists and nothing
+/// else (docs/shader-draw-form.md §9.9 step 11, first-draw PR K).
 #[cfg(windows)]
 fn title_gpu(
     options: anaconda_d3d12::Options,
@@ -113,17 +113,24 @@ fn title_gpu(
         AdapterKind::Hardware,
         false,
     )?)?);
-    let heaps = TitleHeaps::with_opening(gpu.device().clone(), options.title_memory);
+    let device = gpu.device().clone();
+    let heaps = TitleHeaps::with_opening(device, options.title_memory);
     let heaps = if options.draw_pipelines {
         heaps.with_draw_pipelines()
     } else {
         heaps
     };
-    Ok(Arc::new(if options.draw_replay {
-        heaps.with_draw_replay(gpu, Box::new(Unproven))?
-    } else {
-        heaps
-    }))
+    Ok(Arc::new(
+        match (options.draw_replay, options.draw_resolve.is_empty()) {
+            (true, false) => heaps.with_draw_resolve(
+                gpu,
+                Arc::new(anaconda_api::Described),
+                options.draw_resolve,
+            )?,
+            (true, true) => heaps.with_draw_replay(gpu, Box::new(Unproven))?,
+            (false, _) => heaps,
+        },
+    ))
 }
 
 fn outcome_text(outcome: &Outcome) -> String {

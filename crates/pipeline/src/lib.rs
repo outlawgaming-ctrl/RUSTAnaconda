@@ -21,9 +21,11 @@ use std::fmt;
 
 mod carried;
 pub mod dxbc;
+pub mod launch;
 pub mod root_signature;
 pub use carried::{
-    carried, host_topology, Carried, OPAQUE, TOPOLOGY_LINE, TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE,
+    carried, host_topology, overwrites_all, Carried, OPAQUE, TOPOLOGY_LINE, TOPOLOGY_RECTANGLE,
+    TOPOLOGY_TRIANGLE,
 };
 
 /// The alignment of every record and of a payload that holds a pointer.

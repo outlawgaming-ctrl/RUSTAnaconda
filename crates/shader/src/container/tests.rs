@@ -4,6 +4,7 @@
 use super::*;
 use crate::lower;
 use anaconda_pipeline::dxbc::{CONTAINER_SIZE_AT, PART_COUNT_AT, PART_HEADER};
+use anaconda_pipeline::launch::{LaunchRefusal, SgprSource};
 use anaconda_rdna::decode;
 
 /// `s_nop 0`.
@@ -633,6 +634,36 @@ fn each_draw_entry_keeps_its_programs_stop_table() {
     assert!(vertex.stops.iter().all(refused), "{:?}", vertex.stops);
     assert!(pixel.stops.is_empty());
     assert!(!vertex.hlsl.is_empty() && !pixel.hlsl.is_empty());
+}
+
+#[test]
+fn each_draw_entry_carries_its_launch_pair_or_why_not_and_its_stop_slots() {
+    let code = code(&[FLOAT_EXP, ENDPGM]);
+    let (record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
+    let vertex = container_of(&fssm_with(&[VERTEX_SLOT], &record, &code, &tail));
+    let (vertex, pixel) = draw_entries(&vertex, &patched_pixel(1), &[ColourFormat::Abgr32]);
+    let (vertex, pixel) = (vertex.unwrap(), pixel.unwrap());
+    assert_eq!(
+        vertex.user_sgprs,
+        Ok(SgprSource {
+            root_parameter: 0,
+            first: 8,
+            user_sgprs: 10
+        })
+    );
+    // The test pixel record names no row.
+    assert_eq!(pixel.user_sgprs, Err(LaunchRefusal::NoRows));
+    // A table that runs past the payload is not read.
+    let (mut record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
+    put(&mut record, USER_SGPR_TABLE.count_at, 3);
+    let unread = container_of(&fssm_with(&[VERTEX_SLOT], &record, &code, &tail));
+    let (unread, _) = draw_entries(&unread, &patched_pixel(1), &[ColourFormat::Abgr32]);
+    assert_eq!(unread.unwrap().user_sgprs, Err(LaunchRefusal::NotRead));
+    // The stops buffer's dwords are the lowered program's.
+    let lowered = crate::lower_lane(&[FLOAT_EXP, ENDPGM], REPORT_STEP_LIMIT);
+    assert!(!vertex.stops.is_empty());
+    assert_eq!(vertex.stop_slots(), lowered.draw_stop_slots());
+    assert_eq!(pixel.stop_slots(), 2, "the step limit and no meaning");
 }
 
 fn report_of(vertex: &[u8], pixel: &[u8], targets: &[ColourFormat]) -> String {

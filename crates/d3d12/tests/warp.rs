@@ -17,17 +17,17 @@
 use anaconda_d3d12::gpu::blit::{buffer_desc, committed, texture_desc, transition, FRAME_FORMAT};
 use anaconda_d3d12::gpu::draw::{self, Targets};
 use anaconda_d3d12::gpu::event::Event;
-use anaconda_d3d12::gpu::replay::{Arguments, Pipeline, Resolve, Unproven};
+use anaconda_d3d12::gpu::replay::{Arguments, Held, Pipeline, Resolve, Unproven};
 use anaconda_d3d12::gpu::title_memory::TitleHeaps;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext, Offscreen};
 use anaconda_harness::require_gpu;
-use anaconda_memory::list::replay::{Draw, Executed, Unresolved};
+use anaconda_memory::list::replay::{Barrier, Draw, Executed, Unresolved};
 use anaconda_memory::list::target::fixture as target_fixture;
 use anaconda_memory::list::target::{Target, TargetKind, TargetView};
 use anaconda_memory::list::{
     self as recorded, Command, IndexBuffer, IndexFormat, Recording, RenderTargets, Topology,
 };
-use anaconda_memory::GpuMemory;
+use anaconda_memory::{Descriptions, GpuMemory};
 use anaconda_pipeline::OPAQUE;
 use anaconda_shader::{
     ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS, PIXEL_PROFILE, PIXEL_STOPS, VERTEX_PROFILE,
@@ -43,7 +43,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
     D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RANGE, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATES,
+    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
     D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_PRESENT,
     D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
@@ -488,6 +489,8 @@ void main(triangle Corner corners[{CORNERS}], inout TriangleStream<Corner> outpu
                 vertex_stops: address(&self.stops[0]),
                 pixel_stops: address(&self.stops[1]),
                 geometry_stops: address(&self.stops[2]),
+                approximate: false,
+                placeholder: false,
             },
             index: Some(address(&self.indices)),
             resource: Some(self.target.clone()),
@@ -586,12 +589,15 @@ impl Resolve for Fixed {
         self.index
     }
 
-    fn arguments(&self, _draw: &Draw) -> Option<Arguments> {
-        Some(self.arguments)
+    fn arguments(&self, _draw: &Draw) -> Result<Arguments, Unresolved> {
+        Ok(self.arguments)
     }
 
-    fn resource(&self, id: u64) -> Option<ID3D12Resource> {
-        self.resource.clone().filter(|_| id == TITLE_RESOURCE)
+    fn resource(&self, barrier: &Barrier) -> Option<Held> {
+        self.resource
+            .clone()
+            .filter(|_| barrier.resource == TITLE_RESOURCE)
+            .map(Held::Made)
     }
 }
 
@@ -605,26 +611,18 @@ fn pipeline(description: usize) -> Command {
     })
 }
 
+/// A made-up resource object, which the resolver here never reads.
+const RESOURCE: u64 = 0x7000;
+
 /// What slot 50 or 52 copies for a handle holding a render target view
-/// of a made-up resource object, which the resolver never reads.
+/// of [`RESOURCE`].
 fn view_entry(r: &mut Recording) -> recorded::Span {
-    let desc = target_fixture::texture_desc(target_fixture::COLOR_FORMAT, 1, 1);
-    let view = target_fixture::render_target_desc(target_fixture::COLOR_FORMAT, 0);
-    let kind = TargetKind::RenderTarget;
-    let made = TargetView::checked(kind, 0x7000, &view, &desc).unwrap();
-    r.copy(&target_fixture::entry(&made, &desc)).unwrap()
+    target_fixture::render_target_entry(r, target_fixture::COLOR_FORMAT, RESOURCE)
 }
 
 /// The recorded command binding the one render target at `handle`.
 fn target(r: &mut Recording, handle: u64) -> Command {
-    Command::RenderTargets(RenderTargets {
-        count: 1,
-        handles: Some(r.copy(&handle.to_le_bytes()).unwrap()),
-        single_range: false,
-        depth: None,
-        views: Some(view_entry(r)),
-        depth_view: None,
-    })
+    target_fixture::bound_render_target(r, handle, target_fixture::COLOR_FORMAT, RESOURCE)
 }
 
 /// The commands that clear the target and set every piece of state a draw
@@ -969,4 +967,159 @@ fn a_run_resolver_applies_no_barrier() {
     assert_eq!(executed.clears_refused.of(Unresolved::Targets), 1);
     assert_eq!(executed.clears_refused.total(), 1, "{executed:?}");
     assert_eq!(timeline.sent(), sent, "nothing made, nothing submitted");
+}
+
+/// The api's descriptions when none can be made into a pipeline.
+struct NoDescriptions;
+
+impl Descriptions for NoDescriptions {
+    fn make(
+        &self,
+        description: usize,
+        _make: &mut dyn FnMut(&anaconda_memory::DrawPipeline<'_>) -> Result<usize, String>,
+    ) -> Result<usize, String> {
+        Err(format!("no description {description}"))
+    }
+}
+
+/// `DXGI_FORMAT_R8G8B8A8_UNORM`, which [`read_back`] reads.
+const RGBA8: u32 = 28;
+
+/// A view of `kind` over [`TITLE_RESOURCE`], a 2D texture of one mip in
+/// `format`, and the bytes slot 50 or 52 copies for a target holding it.
+fn title_view(kind: TargetKind, format: u32) -> (TargetView, Vec<u8>) {
+    let desc = target_fixture::texture_desc(format, 1, 1);
+    let view = match kind {
+        TargetKind::RenderTarget => target_fixture::render_target_desc(format, 0),
+        TargetKind::Depth => target_fixture::depth_desc(
+            format,
+            anaconda_memory::list::target::DSV_TEXTURE2D,
+            0,
+            0,
+            0,
+        ),
+    };
+    let made = TargetView::checked(kind, TITLE_RESOURCE, &view, &desc).unwrap();
+    let entry = target_fixture::entry(&made, &desc);
+    (made, entry)
+}
+
+/// One list as the title's frame orders it around a draw: a barrier into
+/// the render target layout before the host has a texture for the
+/// resource, a clear of it, a barrier back to shader resource, then a draw
+/// of a listed description and one of a description not listed.
+fn resolved_recording() -> Recording {
+    use anaconda_memory::list::barrier::{LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE};
+    let mut r = Recording::new();
+    let le = |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let into = r
+        .copy(&barrier_record(
+            LAYOUT_SHADER_RESOURCE,
+            LAYOUT_RENDER_TARGET,
+        ))
+        .unwrap();
+    let out = r
+        .copy(&barrier_record(
+            LAYOUT_RENDER_TARGET,
+            LAYOUT_SHADER_RESOURCE,
+        ))
+        .unwrap();
+    let (_, entry) = title_view(TargetKind::RenderTarget, RGBA8);
+    let view = r.copy(&entry).unwrap();
+    let color = r.copy(&le(&CLEAR)).unwrap();
+    let rects = r.copy(&[]).unwrap();
+    let side = target_fixture::SIDE as f32;
+    let viewport = r.copy(&le(&[0.0, 0.0, side, side, 0.0, 1.0])).unwrap();
+    let scissor: Vec<u8> = [0, 0, side as i32, side as i32]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let scissor = r.copy(&scissor).unwrap();
+    let factor = r.copy(&le(&[1.0; 4])).unwrap();
+    let bind = Command::RenderTargets(RenderTargets {
+        count: 1,
+        handles: Some(r.copy(&TARGET_HANDLE.to_le_bytes()).unwrap()),
+        single_range: false,
+        depth: None,
+        views: Some(r.copy(&entry).unwrap()),
+        depth_view: None,
+    });
+    let draw = Command::Draw {
+        vertices: CORNERS,
+        instances: 1,
+        start_vertex: 0,
+        start_instance: 0,
+    };
+    for command in [
+        Command::Barrier(into),
+        Command::ClearRenderTarget {
+            handle: TARGET_HANDLE,
+            color,
+            rects,
+            view,
+        },
+        Command::Barrier(out),
+        Command::Viewports(viewport),
+        Command::Scissors(scissor),
+        Command::BlendFactor(factor),
+        Command::Topology(Topology::TriangleList),
+        Command::GraphicsRootSignature(1),
+        bind,
+        pipeline(KNOWN),
+        draw,
+        pipeline(UNKNOWN),
+        draw,
+    ] {
+        r.push(command);
+    }
+    r
+}
+
+/// What this proves: the run's resolver notes a barrier on a resource it
+/// has no texture for, makes the texture at the first view that names it
+/// in the state that barrier left, clears it through the view it makes,
+/// applies the next barrier on it, and names a pipeline only for a listed
+/// description; a depth view is refused as a render target. On WARP, with the debug layer off, so it does not prove the
+/// states valid to D3D12.
+#[test]
+fn the_run_resolver_makes_textures_and_views_for_clears_and_barriers() {
+    let (_turn, gpu) = require_gpu!(warp());
+    let device = gpu.device().clone();
+    let heaps = TitleHeaps::new(device)
+        .with_draw_resolve(gpu.clone(), Arc::new(NoDescriptions), [KNOWN].into())
+        .unwrap();
+    assert!(heaps.host_target(TITLE_RESOURCE).is_none());
+    let executed = heaps.execute(&[&resolved_recording()]);
+    assert_eq!(executed.barriers_made, 2, "{executed:?}");
+    assert_eq!(executed.barriers_refused.total(), 0, "{executed:?}");
+    assert_eq!(executed.clears_made, 1, "{executed:?}");
+    refused(
+        &executed,
+        &[(Unresolved::PipelineNotMade, 1), (Unresolved::Pipeline, 1)],
+    );
+    let texture = heaps
+        .host_target(TITLE_RESOURCE)
+        .expect("made at the clear");
+    let pixels = read_back(
+        &gpu,
+        &texture,
+        D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+        gpu.queue().timeline().sent(),
+    );
+    let side = target_fixture::SIDE as usize;
+    assert_eq!(pixels, vec![CLEARED; side * side]);
+
+    // A depth view is never a render target, whatever resource it is over.
+    let (depth, entry) = title_view(TargetKind::Depth, target_fixture::DEPTH_FORMAT);
+    let resource = entry[entry.len() - target_fixture::texture_desc(0, 1, 1).len()..]
+        .try_into()
+        .unwrap();
+    let as_depth = Target {
+        handle: TARGET_HANDLE,
+        view: depth,
+        resource,
+    };
+    let resolver = heaps.resolver().expect("replays through the resolver");
+    assert!(resolver.render_target(&as_depth).is_none());
+    drop(heaps);
 }

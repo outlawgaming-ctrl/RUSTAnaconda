@@ -188,6 +188,16 @@ pub enum HostBarrier {
     Unordered,
 }
 
+impl HostBarrier {
+    /// The `D3D12_RESOURCE_STATES` value the barrier leaves its resource in.
+    pub fn after(self) -> u32 {
+        match self {
+            HostBarrier::Transition { after, .. } => after,
+            HostBarrier::Unordered => STATE_UNORDERED_ACCESS,
+        }
+    }
+}
+
 /// The legacy state a named layout maps to.
 fn state(layout: u32) -> Option<u32> {
     match layout {
@@ -315,5 +325,12 @@ pub(super) mod tests {
         ] {
             assert_eq!(mapped(layout), None, "{layout:?}");
         }
+    }
+
+    #[test]
+    fn a_host_barrier_leaves_its_after_state() {
+        assert_eq!(mapped([6, 2]).map(HostBarrier::after), Some(0x4));
+        assert_eq!(mapped([2, 6]).map(HostBarrier::after), Some(0xc0));
+        assert_eq!(mapped([3, 3]).map(HostBarrier::after), Some(0x8));
     }
 }

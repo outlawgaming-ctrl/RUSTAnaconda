@@ -23,6 +23,7 @@ use anaconda_harness::require_gpu;
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::replay::Unresolved;
 use anaconda_memory::{Descriptions, DrawPipeline};
+use anaconda_pipeline::launch::LaunchRefusal;
 use anaconda_pipeline::{Carried, OPAQUE};
 use anaconda_rdna::{EXP_PARAM_FIRST, EXP_POS_FIRST};
 use anaconda_shader::{
@@ -51,44 +52,50 @@ use windows::Win32::System::Memory::{
 /// The target's width and height in pixels.
 const SIZE: u32 = 8;
 /// Dwords of a target pixel: four 32-bit float channels.
-const CHANNELS: usize = 4;
+pub(super) const CHANNELS: usize = 4;
 /// What the target is cleared to: a value no pixel here draws.
-const CLEAR: f32 = -2.0;
+pub(super) const CLEAR: f32 = -2.0;
 /// The primitive mask the pixels are launched with, in M0 too.
 const PRIM_MASK: u32 = 0x0000_5a5a;
 /// The address the vertex shape's descriptor names (see `READ_MEMORY`).
-const MEMORY_BASE: u64 = 0x1_ffff_ff00;
+pub(super) const MEMORY_BASE: u64 = 0x1_ffff_ff00;
 /// Each vertex's depth.
-const DEPTH: f32 = 0.5;
+pub(super) const DEPTH: f32 = 0.5;
 /// What the vertex shape loads into its parameter's last channel.
-const PARAMETER_W: u32 = 0x1234_5678;
+pub(super) const PARAMETER_W: u32 = 0x1234_5678;
 /// The vertex shape reads at the vertex index's bits 4 to 9, as a byte
 /// offset: a vertex's four dwords are at index / 4.
 const INDEX_STEP: u32 = 16;
 
 /// A vertex index whose dwords are past the memory the vertex is given: its
 /// load is refused, so the vertex stops.
-const OUTSIDE: u32 = 0x3f0;
+pub(super) const OUTSIDE: u32 = 0x3f0;
 
 /// The pixels three points are drawn at.
 const POINTS: [(u32, u32); 3] = [(1, 2), (5, 3), (6, 6)];
 /// The host allocation the in-place memory is opened over: one 64 KiB
 /// allocation granule.
-const HOST_BYTES: usize = 1 << 16;
+pub(super) const HOST_BYTES: usize = 1 << 16;
 /// A triangle's corners in clip space, the first the provoking vertex.
-const TRIANGLE: [(f32, f32); 3] = [(-0.75, -0.75), (0.75, -0.5), (-0.25, 0.75)];
+pub(super) const TRIANGLE: [(f32, f32); 3] = [(-0.75, -0.75), (0.75, -0.5), (-0.25, 0.75)];
 
 /// The vertex whose position and parameter come from memory dwords
 /// `index / 4` on: x and y, the depth, then [`PARAMETER_W`].
-fn placed(memory: &mut Memory, index: u32, (x, y): (f32, f32)) {
+pub(super) fn placed(memory: &mut Memory, index: u32, (x, y): (f32, f32)) {
     let first = (index / 4) as usize;
     let dwords = [x.to_bits(), y.to_bits(), DEPTH.to_bits(), PARAMETER_W];
     memory.dwords[first..first + 4].copy_from_slice(&dwords);
 }
 
 /// Clip space x and y of the centre of pixel `(px, py)`.
-fn centre((px, py): (u32, u32)) -> (f32, f32) {
-    let size = SIZE as f32;
+fn centre(at: (u32, u32)) -> (f32, f32) {
+    centre_in(at, SIZE)
+}
+
+/// Clip space x and y of the centre of pixel `(px, py)` of a square target
+/// `size` pixels across.
+fn centre_in((px, py): (u32, u32), size: u32) -> (f32, f32) {
+    let size = size as f32;
     let x = (2 * px + 1) as f32 / size - 1.0;
     let y = 1.0 - (2 * py + 1) as f32 / size;
     (x, y)
@@ -108,7 +115,7 @@ fn launched(memory: &Memory) -> Wave64 {
 
 /// The interpreter's vertex `index`: its position and its parameter's
 /// dwords, by `export::meaning`.
-fn vertex(memory: &Memory, index: u32) -> ([f32; 4], [u32; 4]) {
+pub(super) fn vertex(memory: &Memory, index: u32) -> ([f32; 4], [u32; 4]) {
     let mut wave = launched(memory);
     wave.set_vgpr(0, 0, index);
     wave.run(VERTEX_SHAPE, u64::from(STEP_LIMIT)).unwrap();
@@ -127,7 +134,7 @@ fn vertex(memory: &Memory, index: u32) -> ([f32; 4], [u32; 4]) {
 
 /// The interpreter's pixel given the parameter `parameter` as attribute 0:
 /// its colour's dwords, red to alpha, zero where the export gives none.
-fn pixel(memory: &Memory, parameter: [u32; 4]) -> [u32; CHANNELS] {
+pub(super) fn pixel(memory: &Memory, parameter: [u32; 4]) -> [u32; CHANNELS] {
     let mut wave = launched(memory);
     for chan in 0..4 {
         wave.set_attribute(0, chan, 0, parameter[usize::from(chan)]);
@@ -140,7 +147,7 @@ fn pixel(memory: &Memory, parameter: [u32; 4]) -> [u32; CHANNELS] {
 }
 
 /// Why the interpreter stops vertex `index`.
-fn vertex_stop(memory: &Memory, index: u32) -> Stop {
+pub(super) fn vertex_stop(memory: &Memory, index: u32) -> Stop {
     let mut wave = launched(memory);
     wave.set_vgpr(0, 0, index);
     Stop::Program(wave.run(VERTEX_SHAPE, u64::from(STEP_LIMIT)).unwrap_err())
@@ -212,6 +219,8 @@ fn draw_pipelines_are_made_once_for_each_description() {
         topology: topology.0 as u32,
         samples: 1,
         state: &OPAQUE,
+        launch: Err(LaunchRefusal::NotRead),
+        stop_slots: [0; 3],
     };
     let triangles = described(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
     assert_eq!(draws.make(&triangles), Ok(0));
@@ -292,9 +301,9 @@ fn draw_pipelines_are_made_once_for_each_description() {
 
 /// The api's descriptions as a test lists them, a description's number its
 /// place, counting each time one is asked for.
-struct Listed<'a> {
-    pipelines: Vec<DrawPipeline<'a>>,
-    asked: AtomicUsize,
+pub(super) struct Listed<'a> {
+    pub(super) pipelines: Vec<DrawPipeline<'a>>,
+    pub(super) asked: AtomicUsize,
 }
 
 impl Descriptions for Listed<'_> {
@@ -384,26 +393,7 @@ fn points_and_a_triangle_draw_what_the_interpreter_exports() {
     let drawn = draw.run(&gpu, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, &corners, &OPAQUE);
     assert_eq!(vs.draw_outcome(&drawn.vertex_stops, &tally), []);
     assert_eq!(ps.draw_outcome(&drawn.pixel_stops, &tally), []);
-    let mut inside = 0;
-    for (at, got) in drawn.pixels.iter().enumerate() {
-        let at = (at as u32 % SIZE, at as u32 / SIZE);
-        let (x, y) = centre(at);
-        let side =
-            |a: [f32; 4], b: [f32; 4]| (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
-        let sides = [
-            side(corner[0], corner[1]),
-            side(corner[1], corner[2]),
-            side(corner[2], corner[0]),
-        ];
-        if sides.iter().all(|s| *s > f32::EPSILON) || sides.iter().all(|s| *s < -f32::EPSILON) {
-            inside += 1;
-            assert_eq!(*got, colour, "pixel {at:?} is inside");
-        } else if sides.iter().any(|s| s.abs() <= f32::EPSILON) {
-            assert!(*got == colour || *got == clear, "pixel {at:?} on an edge");
-        } else {
-            assert_eq!(*got, clear, "pixel {at:?} is outside");
-        }
-    }
+    let inside = triangle_drawn(&drawn.pixels, SIZE, &corner, colour, clear);
     assert!(inside > 0, "the triangle covers pixel centres");
 
     // The title's state reaches the host pipeline (docs/shader-draw-form.md
@@ -430,6 +420,41 @@ fn points_and_a_triangle_draw_what_the_interpreter_exports() {
             || (back == untouched && front == drawn.pixels),
         "one cull mode removes the triangle, the other keeps it"
     );
+}
+
+/// How many pixels of the square target `pixels`, `size` across, a
+/// triangle with clip space corners `corner` covers in `colour` over
+/// `clear`: those whose centre is inside are drawn, those outside are not,
+/// and those on an edge are left to the host's rules.
+pub(super) fn triangle_drawn(
+    pixels: &[[u32; CHANNELS]],
+    size: u32,
+    corner: &[[f32; 4]],
+    colour: [u32; CHANNELS],
+    clear: [u32; CHANNELS],
+) -> usize {
+    assert_eq!(pixels.len(), (size * size) as usize);
+    let mut inside = 0;
+    for (at, got) in pixels.iter().enumerate() {
+        let at = (at as u32 % size, at as u32 / size);
+        let (x, y) = centre_in(at, size);
+        let side =
+            |a: [f32; 4], b: [f32; 4]| (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
+        let sides = [
+            side(corner[0], corner[1]),
+            side(corner[1], corner[2]),
+            side(corner[2], corner[0]),
+        ];
+        if sides.iter().all(|s| *s > f32::EPSILON) || sides.iter().all(|s| *s < -f32::EPSILON) {
+            inside += 1;
+            assert_eq!(*got, colour, "pixel {at:?} is inside");
+        } else if sides.iter().any(|s| s.abs() <= f32::EPSILON) {
+            assert!(*got == colour || *got == clear, "pixel {at:?} on an edge");
+        } else {
+            assert_eq!(*got, clear, "pixel {at:?} is outside");
+        }
+    }
+    inside
 }
 
 /// The question the shader resources plan's Q15 asks first: the draw root
@@ -745,30 +770,6 @@ impl Draw {
         };
         let pipeline = self.pipeline(device, kind, gs, state);
         let index_buffer = uploaded(device, indices);
-        let desc = unsafe { self.target.GetDesc() };
-        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-        let mut total = 0u64;
-        // SAFETY: out pointers are to locals.
-        unsafe {
-            device.GetCopyableFootprints(
-                &desc,
-                0,
-                1,
-                0,
-                Some(&mut footprint),
-                None,
-                None,
-                Some(&mut total),
-            )
-        };
-        let readback = committed(
-            device,
-            D3D12_HEAP_TYPE_READBACK,
-            &buffer_desc(total),
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            None,
-        )
-        .unwrap();
         let allocator: ID3D12CommandAllocator =
             unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
         let list: ID3D12GraphicsCommandList = unsafe {
@@ -776,21 +777,6 @@ impl Draw {
         }
         .unwrap();
         let rtv = unsafe { self.rtv_heap.GetCPUDescriptorHandleForHeapStart() };
-        let from = D3D12_TEXTURE_COPY_LOCATION {
-            // Borrowed pointers: not released when the locations drop.
-            pResource: unsafe { std::mem::transmute_copy(&self.target) },
-            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: 0,
-            },
-        };
-        let to = D3D12_TEXTURE_COPY_LOCATION {
-            pResource: unsafe { std::mem::transmute_copy(&readback) },
-            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                PlacedFootprint: footprint,
-            },
-        };
         let size = std::mem::size_of_val(indices) as u32;
         let slots = [self.vertex_slots, self.pixel_slots, RectStop::ALL.len()];
         let counters = slots.map(|slots| Counter::new(device, slots));
@@ -836,17 +822,10 @@ impl Draw {
                 Format: DXGI_FORMAT_R32_UINT,
             }));
             list.DrawIndexedInstanced(indices.len() as u32, 1, 0, 0, 0);
-            list.ResourceBarrier(&[transition(
-                &self.target,
-                D3D12_RESOURCE_STATE_RENDER_TARGET,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-            list.ResourceBarrier(&[transition(
-                &self.target,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_RENDER_TARGET,
-            )]);
+        }
+        let pixels = Readback::record(device, &list, &self.target);
+        // SAFETY: as above.
+        unsafe {
             for counter in &counters {
                 counter.copy_out(&list);
             }
@@ -862,27 +841,9 @@ impl Draw {
             .wait(ran, &mut Event::new().unwrap())
             .unwrap();
 
-        let mut mapped = std::ptr::null_mut();
-        let all = D3D12_RANGE {
-            Begin: 0,
-            End: total as usize,
-        };
-        // SAFETY: the buffer is `total` bytes, mapped until Unmap.
-        unsafe { readback.Map(0, Some(&all), Some(&mut mapped)) }.unwrap();
-        let bytes = unsafe { std::slice::from_raw_parts(mapped as *const u8, total as usize) };
-        let pitch = footprint.Footprint.RowPitch as usize;
-        let pixel_bytes = CHANNELS * 4;
-        let mut out = Vec::with_capacity((SIZE * SIZE) as usize);
-        for y in 0..SIZE as usize {
-            let row = &bytes[y * pitch..][..SIZE as usize * pixel_bytes];
-            out.extend(row.chunks_exact(pixel_bytes).map(|p| {
-                std::array::from_fn(|c| u32::from_le_bytes(p[4 * c..4 * c + 4].try_into().unwrap()))
-            }));
-        }
-        unsafe { readback.Unmap(0, None) };
         let [vertex_stops, pixel_stops, geometry_stops] = counters.map(|counter| counter.read());
         Drawn {
-            pixels: out,
+            pixels: pixels.pixels(),
             vertex_stops,
             pixel_stops,
             geometry_stops,
@@ -905,6 +866,132 @@ impl Draw {
             samples: 1,
         };
         pipeline(device, &self.root, &self.vs, gs, &self.ps, &targets, state).unwrap()
+    }
+}
+
+/// A target's pixels copied into a readback buffer by a recorded list.
+pub(super) struct Readback {
+    buffer: ID3D12Resource,
+    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    total: u64,
+}
+
+impl Readback {
+    /// Records into `list` copying `target`, a 2D texture of four 32-bit
+    /// channels in the render target state, which it is left in.
+    pub(super) fn record(
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        target: &ID3D12Resource,
+    ) -> Readback {
+        // SAFETY: a live texture.
+        let desc = unsafe { target.GetDesc() };
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total = 0u64;
+        // SAFETY: out pointers are to locals.
+        unsafe {
+            device.GetCopyableFootprints(
+                &desc,
+                0,
+                1,
+                0,
+                Some(&mut footprint),
+                None,
+                None,
+                Some(&mut total),
+            )
+        };
+        let buffer = committed(
+            device,
+            D3D12_HEAP_TYPE_READBACK,
+            &buffer_desc(total),
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+        )
+        .unwrap();
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            // Borrowed pointers: not released when the locations drop.
+            pResource: unsafe { std::mem::transmute_copy(target) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
+        };
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(&buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: footprint,
+            },
+        };
+        // SAFETY: the target and the buffer live until the GPU has run the
+        // list.
+        unsafe {
+            list.ResourceBarrier(&[transition(
+                target,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            list.ResourceBarrier(&[transition(
+                target,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )]);
+        }
+        Readback {
+            buffer,
+            footprint,
+            total,
+        }
+    }
+
+    /// Each pixel's four channels' dwords, row by row, once the list has
+    /// run.
+    pub(super) fn pixels(&self) -> Vec<[u32; CHANNELS]> {
+        let mut mapped = std::ptr::null_mut();
+        let all = D3D12_RANGE {
+            Begin: 0,
+            End: self.total as usize,
+        };
+        // SAFETY: the buffer is `total` bytes, mapped until Unmap.
+        unsafe { self.buffer.Map(0, Some(&all), Some(&mut mapped)) }.unwrap();
+        let bytes = unsafe { std::slice::from_raw_parts(mapped as *const u8, self.total as usize) };
+        let size = self.footprint.Footprint;
+        let pitch = size.RowPitch as usize;
+        let pixel_bytes = CHANNELS * 4;
+        let mut out = Vec::with_capacity((size.Width * size.Height) as usize);
+        for y in 0..size.Height as usize {
+            let row = &bytes[y * pitch..][..size.Width as usize * pixel_bytes];
+            out.extend(row.chunks_exact(pixel_bytes).map(|p| {
+                std::array::from_fn(|c| u32::from_le_bytes(p[4 * c..4 * c + 4].try_into().unwrap()))
+            }));
+        }
+        unsafe { self.buffer.Unmap(0, None) };
+        out
+    }
+
+    /// The pixels of `target`, copied by a list of its own on `gpu`'s queue.
+    pub(super) fn of(gpu: &GpuContext, target: &ID3D12Resource) -> Vec<[u32; CHANNELS]> {
+        let device = gpu.device();
+        let allocator: ID3D12CommandAllocator =
+            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        let list: ID3D12GraphicsCommandList = unsafe {
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+        }
+        .unwrap();
+        let readback = Readback::record(device, &list, target);
+        unsafe { list.Close() }.unwrap();
+        let ran = gpu
+            .queue()
+            .submit(vec![list.cast().unwrap()])
+            .unwrap()
+            .value;
+        gpu.queue()
+            .timeline()
+            .wait(ran, &mut Event::new().unwrap())
+            .unwrap();
+        readback.pixels()
     }
 }
 

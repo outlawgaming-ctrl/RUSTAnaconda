@@ -223,7 +223,7 @@ pub(super) fn count_unapplied(hatches: &HatchTally, records: u64) {
 }
 
 /// Counts `hatch` `n` times in `hatches`.
-fn count(hatches: &HatchTally, hatch: Hatch, n: u64) {
+pub(super) fn count(hatches: &HatchTally, hatch: Hatch, n: u64) {
     for _ in 0..n {
         hatches.add(hatch);
     }

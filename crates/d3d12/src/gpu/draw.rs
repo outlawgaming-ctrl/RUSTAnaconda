@@ -5,6 +5,7 @@
 use super::blit::{blob_bytes, blob_text};
 use super::replay::Pipeline;
 use anaconda_memory::list::replay::Unresolved;
+use anaconda_memory::list::resolve::DrawFacts;
 use anaconda_memory::{Descriptions, DrawPipeline};
 use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::{
@@ -287,6 +288,9 @@ pub struct DrawPipelines {
     /// pipeline here or why it was not made, so a refused one is asked
     /// for and logged once.
     described: HashMap<usize, Result<usize, String>>,
+    /// What each description asked for says of its draws, kept when it
+    /// was first asked for.
+    facts: HashMap<usize, DrawFacts>,
 }
 
 impl DrawPipelines {
@@ -308,6 +312,7 @@ impl DrawPipelines {
             made: HashMap::new(),
             pipelines: Vec::new(),
             described: HashMap::new(),
+            facts: HashMap::new(),
         }
     }
 
@@ -326,7 +331,14 @@ impl DrawPipelines {
         let made = match self.described.get(&description) {
             Some(made) => made.clone(),
             None => {
-                let made = descriptions.make(description, &mut |p| self.make(p));
+                let mut facts = None;
+                let made = descriptions.make(description, &mut |p| {
+                    facts = Some(DrawFacts::of(p));
+                    self.make(p)
+                });
+                if let Some(facts) = facts {
+                    self.facts.insert(description, facts);
+                }
                 if let Err(e) = &made {
                     eprintln!("[graphics] description {description}: no host pipeline: {e}");
                 }
@@ -352,6 +364,12 @@ impl DrawPipelines {
             // `make` gives a new pipeline the next number.
             waited: n >= made_before,
         })
+    }
+
+    /// What description `description`'s pipeline says of its draws, once
+    /// [`described`](DrawPipelines::described) was asked for it.
+    pub fn facts(&self, description: usize) -> Option<&DrawFacts> {
+        self.facts.get(&description)
     }
 
     /// `pipeline`'s number, made now if it is new.

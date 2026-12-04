@@ -1,0 +1,536 @@
+//! The first real resolver (docs/shader-draw-form.md §9.6; §9.9 step 11,
+//! first-draw PR K), behind `ANACONDA_DRAW_RESOLVE`: the D3D12 side of
+//! what [`anaconda_memory::list::resolve`] decides headless.
+//!
+//! - Only the descriptions `ANACONDA_DRAW_RESOLVE` lists are resolved;
+//!   every other draw is refused ([`Unresolved::Pipeline`]).
+//! - The pipeline is the description's host pipeline, made at its first
+//!   draw ([`DrawPipelines::described`]). A draw whose bound views are
+//!   not the formats, count or samples the pipeline was made for is
+//!   refused ([`Unresolved::TargetFormat`]).
+//! - Each traced target resource gets one host texture, made at first use
+//!   from its copied description, and one descriptor for each view of it.
+//!   It is made in the state the title's barriers left its resource in (a
+//!   barrier before then is only noted, [`replay::Held::NotYet`]), or else
+//!   in the render target or depth write state; later barriers transition
+//!   it. Its earlier contents are not carried
+//!   (`Hatch::PlaceholderTexture`).
+//! - The launch SGPRs are filled from the description's user-SGPR tables
+//!   by an assumed map (`Hatch::ShaderApproximate`): the address of the
+//!   root view the map names, and the primitive mask.
+//! - The memory is the title region the root view's address lies in,
+//!   opened as `TitleHeaps::use_at` opens it; an address in none refuses
+//!   the draw ([`Unresolved::Memory`]).
+//! - Each draw's launch block and `stops` buffers are pieces of two rings
+//!   mapped for the CPU: the launch ring in an upload heap, the stop ring
+//!   in a custom write-back heap the GPU writes as a UAV, zeroed on the CPU
+//!   before the list and read after its fence (`Hatch::ShaderStopped`).
+
+use super::blit::{buffer_desc, committed, committed_on};
+use super::draw::DrawPipelines;
+use super::replay::{self, Arguments, Pipeline, Resolve};
+use super::title_memory::Held;
+use crate::upload_ring::UploadRing;
+use anaconda_memory::list::barrier::{STATE_DEPTH_WRITE, STATE_RENDER_TARGET};
+use anaconda_memory::list::replay::{Barrier, Draw, Unresolved};
+use anaconda_memory::list::resolve::{
+    placeholder, resource_description, stops_reached, target_refusal,
+};
+use anaconda_memory::list::target::{
+    Target, TargetKind, TargetView, DSV_TEXTURE2D, DSV_TEXTURE2DARRAY, RTV_TEXTURE2D,
+};
+use anaconda_memory::Descriptions;
+use anaconda_shader::{draw_launch, Region};
+use anaconda_texture::Description;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+
+// The recorded view dimensions are D3D12's numbers.
+const _: () = {
+    assert!(RTV_TEXTURE2D == D3D12_RTV_DIMENSION_TEXTURE2D.0 as u32);
+    assert!(DSV_TEXTURE2D == D3D12_DSV_DIMENSION_TEXTURE2D.0 as u32);
+    assert!(DSV_TEXTURE2DARRAY == D3D12_DSV_DIMENSION_TEXTURE2DARRAY.0 as u32);
+};
+
+/// Bytes of the launch ring: the launch blocks of one execute's draws.
+// Proposed, not measured: a block is under one ring piece, so this holds
+// 2048 draws an execute. Measure it in the first game run (rule 19).
+const LAUNCH_RING_BYTES: u64 = 1 << 20;
+/// Bytes of the stop ring: the `stops` buffers of one execute's draws.
+// As LAUNCH_RING_BYTES.
+const STOP_RING_BYTES: u64 = 1 << 20;
+/// Bytes of a dword.
+const DWORD_BYTES: u64 = 4;
+
+/// What one traced target resource's host texture is made from: the
+/// resource object, its copied description's fields, and the kind of
+/// view, which says what the texture allows. A new description at a
+/// reused address is a new texture.
+type TextureKey = (u64, Description, TargetKind);
+
+/// A view of one target's texture: its descriptor's one-slot heap, kept
+/// alive, and the descriptor.
+type View = (ID3D12DescriptorHeap, D3D12_CPU_DESCRIPTOR_HANDLE);
+
+/// The first real resolver: it shares the heaps' regions and draw
+/// pipelines, and owns the targets and the two rings.
+pub struct DrawResolver {
+    device: ID3D12Device,
+    descriptions: Arc<dyn Descriptions>,
+    /// The description numbers whose draws get a pipeline.
+    listed: BTreeSet<usize>,
+    draws: Arc<Mutex<DrawPipelines>>,
+    held: Arc<Mutex<Held>>,
+    inner: Mutex<Inner>,
+}
+
+/// What the resolver makes and keeps.
+struct Inner {
+    /// Each traced target resource's host texture, or `None` when making
+    /// it failed (logged once).
+    // shortcut: a host texture is kept for the run after the title
+    // releases its resource; free it when resource release is served.
+    textures: HashMap<TextureKey, Option<ID3D12Resource>>,
+    /// The state the title's barriers left a resource in before its host
+    /// texture is made.
+    noted: HashMap<u64, u32>,
+    /// Each view of a texture, or `None` when it could not be made.
+    views: HashMap<(TextureKey, TargetView), Option<View>>,
+    launch: Ring,
+    stops: Ring,
+    /// The stop ring pieces of the draws since the last
+    /// [`Resolve::ran`]: offset and dwords.
+    pending: Vec<(u64, usize)>,
+    /// The executes run, the fence the rings close and retire with.
+    executes: u64,
+    /// Every line logged, so each is logged once.
+    logged: HashSet<String>,
+}
+
+/// A persistent mapped buffer handed out in pieces.
+struct Ring {
+    buffer: ID3D12Resource,
+    mapped: *mut u8,
+    ring: UploadRing,
+    /// The buffer's GPU virtual address.
+    address: u64,
+}
+
+// SAFETY: `mapped` is the CPU mapping of `buffer`, which the ring owns and
+// keeps mapped while it lives; it is only touched under the resolver's
+// lock.
+unsafe impl Send for Ring {}
+
+impl Ring {
+    /// A ring of `bytes` on a heap of `props`, in `state`, mapped for its
+    /// life.
+    fn new(
+        device: &ID3D12Device,
+        props: &D3D12_HEAP_PROPERTIES,
+        mut desc: D3D12_RESOURCE_DESC,
+        state: D3D12_RESOURCE_STATES,
+        what: &str,
+    ) -> Result<Ring, String> {
+        let ring = UploadRing::new(desc.Width)?;
+        desc.Width = ring.capacity();
+        let buffer = committed_on(device, props, &desc, state, None)
+            .map_err(|e| format!("the {what} ring: {e}"))?;
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: a buffer on a CPU-visible heap maps for its life; the out
+        // pointer is to a local.
+        unsafe { buffer.Map(0, None, Some(&mut mapped)) }
+            .map_err(|e| format!("cannot map the {what} ring: {e}"))?;
+        // SAFETY: a live buffer.
+        let address = unsafe { buffer.GetGPUVirtualAddress() };
+        Ok(Ring {
+            buffer,
+            mapped: mapped.cast(),
+            ring,
+            address,
+        })
+    }
+
+    /// The offset of a new piece holding `dwords`, written there, or
+    /// `None` when the ring is full.
+    fn write(&mut self, dwords: &[u32]) -> Option<u64> {
+        let bytes = dwords.len() as u64 * DWORD_BYTES;
+        let at = self.ring.alloc(bytes).ok()?;
+        // SAFETY: the ring handed out `bytes` from `at`, inside the mapped
+        // buffer, and no list in flight reads them (`execute` waits).
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                dwords.as_ptr(),
+                self.mapped.add(at as usize).cast::<u32>(),
+                dwords.len(),
+            );
+        }
+        Some(at)
+    }
+
+    /// The `dwords` dwords at `at`, as the GPU left them.
+    fn read(&self, at: u64, dwords: usize) -> Vec<u32> {
+        // SAFETY: a piece the ring handed out, inside the mapped buffer,
+        // and the list that wrote it has run.
+        unsafe { std::slice::from_raw_parts(self.mapped.add(at as usize).cast(), dwords).to_vec() }
+    }
+
+    /// Frees every piece: the GPU has run the list that read them.
+    fn free(&mut self, execute: u64) {
+        self.ring.close(execute);
+        self.ring.retire(execute);
+    }
+}
+
+impl Drop for Ring {
+    fn drop(&mut self) {
+        // SAFETY: mapped in `new`.
+        unsafe { self.buffer.Unmap(0, None) };
+    }
+}
+
+impl DrawResolver {
+    /// A resolver on `device` making the pipelines of the `listed`
+    /// descriptions from `descriptions` into `draws`, reading the regions
+    /// `held` maps.
+    pub(crate) fn new(
+        device: ID3D12Device,
+        descriptions: Arc<dyn Descriptions>,
+        listed: BTreeSet<usize>,
+        draws: Arc<Mutex<DrawPipelines>>,
+        held: Arc<Mutex<Held>>,
+    ) -> Result<DrawResolver, String> {
+        let upload = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_UPLOAD,
+            ..Default::default()
+        };
+        let launch = Ring::new(
+            &device,
+            &upload,
+            buffer_desc(LAUNCH_RING_BYTES),
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            "launch",
+        )?;
+        // The CPU zeroes and reads it, the GPU writes it as a UAV: no copy
+        // and no barrier.
+        let write_back = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        let mut stops = buffer_desc(STOP_RING_BYTES);
+        stops.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let stops = Ring::new(
+            &device,
+            &write_back,
+            stops,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            "stop",
+        )?;
+        Ok(DrawResolver {
+            device,
+            descriptions,
+            listed,
+            draws,
+            held,
+            inner: Mutex::new(Inner {
+                textures: HashMap::new(),
+                noted: HashMap::new(),
+                views: HashMap::new(),
+                launch,
+                stops,
+                pending: Vec::new(),
+                executes: 0,
+                logged: HashSet::new(),
+            }),
+        })
+    }
+
+    /// The host texture made for the title's target resource `resource`,
+    /// of any description or view kind, if one was made.
+    pub fn host_target(&self, resource: u64) -> Option<ID3D12Resource> {
+        let inner = self.inner.lock().unwrap();
+        let mut made = inner.textures.iter().filter(|((r, ..), _)| *r == resource);
+        made.find_map(|(_, texture)| texture.clone())
+    }
+
+    /// The descriptor of `target`'s view, made with its texture at first
+    /// use.
+    fn view(&self, target: &Target) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        let mut inner = self.inner.lock().unwrap();
+        let key = texture_key(target);
+        if let Some(view) = inner.views.get(&(key, target.view)) {
+            return view.as_ref().map(|(_, handle)| *handle);
+        }
+        let texture = match inner.textures.get(&key) {
+            Some(texture) => texture.clone(),
+            None => {
+                let noted = inner.noted.remove(&target.view.resource);
+                let made = texture(&self.device, target, noted);
+                let texture = inner.logged_ok(made);
+                inner.textures.insert(key, texture.clone());
+                texture
+            }
+        };
+        let view = texture.and_then(|texture| {
+            let made = view(&self.device, &texture, &target.view);
+            inner.logged_ok(made)
+        });
+        inner.views.insert((key, target.view), view.clone());
+        view.map(|(_, handle)| handle)
+    }
+}
+
+impl Inner {
+    /// `made`'s value, or `None` with its error logged the first time.
+    fn logged_ok<T>(&mut self, made: Result<T, String>) -> Option<T> {
+        made.map_err(|e| self.log_once(e)).ok()
+    }
+
+    /// Logs `line` unless it was logged before.
+    fn log_once(&mut self, line: String) {
+        if self.logged.insert(line.clone()) {
+            eprintln!("[graphics] resolve: {line}");
+        }
+    }
+}
+
+/// The key of `target`'s host texture.
+fn texture_key(target: &Target) -> TextureKey {
+    (
+        target.view.resource,
+        resource_description(target),
+        target.view.kind,
+    )
+}
+
+/// The host texture of `target`'s resource: its copied description with
+/// the layout left to the host, one sample quality, and the use its view
+/// kind needs, made in the `noted` state the title's barriers left it in,
+/// or else the state that view's draws and clears use. Logged.
+fn texture(
+    device: &ID3D12Device,
+    target: &Target,
+    noted: Option<u32>,
+) -> Result<ID3D12Resource, String> {
+    let d = resource_description(target);
+    let (flags, state) = match target.view.kind {
+        TargetKind::RenderTarget => (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, STATE_RENDER_TARGET),
+        TargetKind::Depth => (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, STATE_DEPTH_WRITE),
+    };
+    let state = noted.unwrap_or(state);
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION(d.dimension as i32),
+        Alignment: 0,
+        Width: d.width,
+        Height: d.height,
+        DepthOrArraySize: d.depth_or_array,
+        MipLevels: d.mips,
+        Format: DXGI_FORMAT(d.format as i32),
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: d.samples,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: flags,
+    };
+    let line = format!(
+        "target resource {:#x}: {}x{}, {} slices, {} mips, format {:#x}, for {:?} views, state {state:#x}",
+        target.view.resource, d.width, d.height, d.depth_or_array, d.mips, d.format, target.view.kind
+    );
+    let state = D3D12_RESOURCE_STATES(state as i32);
+    let made = committed(device, D3D12_HEAP_TYPE_DEFAULT, &desc, state, None)
+        .map_err(|e| format!("{line}: no host texture: {e}"))?;
+    eprintln!("[graphics] resolve: texture made for {line}");
+    Ok(made)
+}
+
+/// A descriptor of `view` over `texture`, in a heap of its own.
+fn view(
+    device: &ID3D12Device,
+    texture: &ID3D12Resource,
+    view: &TargetView,
+) -> Result<View, String> {
+    let kind = match view.kind {
+        TargetKind::RenderTarget => D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+        TargetKind::Depth => D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+    };
+    let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        Type: kind,
+        NumDescriptors: 1,
+        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+        NodeMask: 0,
+    };
+    // SAFETY: `desc` outlives the call.
+    let heap: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&desc) }
+        .map_err(|e| format!("target resource {:#x}: no view heap: {e}", view.resource))?;
+    // SAFETY: a live heap.
+    let handle = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+    let format = DXGI_FORMAT(view.format as i32);
+    // SAFETY: the texture, the descriptions and the handle outlive the
+    // calls; the decode took only the forms whose view lies inside the
+    // resource (`TargetView::fits`).
+    unsafe {
+        match view.kind {
+            TargetKind::RenderTarget => {
+                let desc = D3D12_RENDER_TARGET_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_RTV_DIMENSION(view.dimension as i32),
+                    Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_RTV {
+                            MipSlice: view.mip,
+                            PlaneSlice: 0,
+                        },
+                    },
+                };
+                device.CreateRenderTargetView(texture, Some(&desc), handle);
+            }
+            TargetKind::Depth => {
+                let anonymous = if view.dimension == DSV_TEXTURE2DARRAY {
+                    D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                        Texture2DArray: D3D12_TEX2D_ARRAY_DSV {
+                            MipSlice: view.mip,
+                            FirstArraySlice: view.first_slice,
+                            ArraySize: view.slices,
+                        },
+                    }
+                } else {
+                    D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_DSV { MipSlice: view.mip },
+                    }
+                };
+                let desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_DSV_DIMENSION(view.dimension as i32),
+                    Flags: D3D12_DSV_FLAG_NONE,
+                    Anonymous: anonymous,
+                };
+                device.CreateDepthStencilView(texture, Some(&desc), handle);
+            }
+        }
+    }
+    Ok((heap, handle))
+}
+
+impl Resolve for DrawResolver {
+    fn pipeline(&self, description: usize) -> Result<Pipeline, Unresolved> {
+        if !self.listed.contains(&description) {
+            return Err(Unresolved::Pipeline);
+        }
+        let mut draws = self.draws.lock().unwrap();
+        draws.described(description, &*self.descriptions)
+    }
+
+    fn render_target(&self, target: &Target) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        (target.view.kind == TargetKind::RenderTarget)
+            .then(|| self.view(target))
+            .flatten()
+    }
+
+    fn depth_target(&self, target: &Target) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        (target.view.kind == TargetKind::Depth)
+            .then(|| self.view(target))
+            .flatten()
+    }
+
+    fn resource(&self, barrier: &Barrier) -> Option<replay::Held> {
+        let mut inner = self.inner.lock().unwrap();
+        let mut made = inner
+            .textures
+            .iter()
+            .filter(|((r, ..), _)| *r == barrier.resource);
+        match made.next() {
+            // shortcut: a resource with textures of two descriptions or kinds
+            // transitions the first; tell them apart once a run shows one.
+            Some((_, texture)) => texture.clone().map(replay::Held::Made),
+            None => {
+                inner.noted.insert(barrier.resource, barrier.kind.after());
+                Some(replay::Held::NotYet)
+            }
+        }
+    }
+
+    fn arguments(&self, draw: &Draw) -> Result<Arguments, Unresolved> {
+        // The pipeline was asked for first, which kept its facts.
+        let facts = self
+            .draws
+            .lock()
+            .unwrap()
+            .facts(draw.description)
+            .cloned()
+            .ok_or(Unresolved::Pipeline)?;
+        if let Some(why) = target_refusal(&facts, draw) {
+            return Err(why);
+        }
+        let launch = match facts.launch {
+            Ok(launch) => launch,
+            Err(why) => {
+                let line = format!("description {}: launch not taken: {why}", draw.description);
+                self.inner.lock().unwrap().log_once(line);
+                return Err(Unresolved::LaunchSgprs);
+            }
+        };
+        let view = draw
+            .views
+            .get(&launch.source.root_parameter)
+            .ok_or(Unresolved::LaunchSgprs)?;
+        let opened = self
+            .held
+            .lock()
+            .unwrap()
+            .opened_at(&self.device, view.address);
+        let (buffer, base, len) = match opened {
+            Ok(Some(opened)) => opened,
+            Ok(None) => return Err(Unresolved::Memory),
+            Err(e) => {
+                self.inner.lock().unwrap().log_once(e);
+                return Err(Unresolved::Memory);
+            }
+        };
+        let dwords = u32::try_from(len / DWORD_BYTES).map_err(|_| Unresolved::Memory)?;
+        let block = draw_launch(&launch, view.address, Region { base, dwords });
+        let [vertex, pixel, geometry] = facts.stop_slots;
+        let slots = vertex + pixel + geometry;
+        let mut inner = self.inner.lock().unwrap();
+        let launch_at = inner.launch.write(&block).ok_or(Unresolved::Arguments)?;
+        let stops_at = inner
+            .stops
+            .write(&vec![0; slots])
+            .ok_or(Unresolved::Arguments)?;
+        inner.pending.push((stops_at, slots));
+        let stops = inner.stops.address + stops_at;
+        let dword = |n: usize| n as u64 * DWORD_BYTES;
+        Ok(Arguments {
+            // SAFETY: a live buffer, kept open by the heaps for the run.
+            memory: unsafe { buffer.GetGPUVirtualAddress() },
+            launch: inner.launch.address + launch_at,
+            vertex_stops: stops,
+            pixel_stops: stops + dword(vertex),
+            // Inside the piece even when there is no geometry entry, which
+            // is the only case nothing reads it.
+            geometry_stops: if geometry == 0 {
+                stops
+            } else {
+                stops + dword(vertex + pixel)
+            },
+            approximate: true,
+            placeholder: placeholder(&facts, draw),
+        })
+    }
+
+    fn ran(&self) -> u64 {
+        let mut inner = self.inner.lock().unwrap();
+        let pending = std::mem::take(&mut inner.pending);
+        let reached = pending
+            .iter()
+            .map(|&(at, slots)| stops_reached(&inner.stops.read(at, slots)))
+            .sum();
+        inner.executes += 1;
+        let execute = inner.executes;
+        inner.launch.free(execute);
+        inner.stops.free(execute);
+        reached
+    }
+}

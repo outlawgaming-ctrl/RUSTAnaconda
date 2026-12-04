@@ -93,6 +93,7 @@ mod tests {
             title_memory: Opening::FirstUse,
             draw_pipelines: false,
             draw_replay: false,
+            draw_resolve: Default::default(),
         }
     }
 
