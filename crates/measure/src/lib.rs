@@ -206,13 +206,18 @@ pub enum Hatch {
     /// no frame is ever drawn. Counted once per movie opened. Removed when
     /// movies are decoded.
     VideoNotDecoded,
+    /// A storage read of BCPack texture blocks (§5 step 8) whose rebuilt
+    /// blocks rest on a dictionary slot the ported decoder's tables do not
+    /// fix, so those blocks may differ from the console's. Counted once per
+    /// such block. Removed when the decoder's tables are complete.
+    TextureBlocksUnfitted,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 30] = [
+    pub const ALL: [Hatch; 31] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -243,6 +248,7 @@ impl Hatch {
         Hatch::UserStandIn,
         Hatch::SaveNotKept,
         Hatch::VideoNotDecoded,
+        Hatch::TextureBlocksUnfitted,
     ];
 
     /// The hatch's position in [`Self::ALL`].
