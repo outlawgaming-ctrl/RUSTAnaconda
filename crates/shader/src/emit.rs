@@ -36,13 +36,17 @@ use anaconda_wave::lanes::{
 use anaconda_wave::launch::{refusal_unlaunched, runs_lanes, LANE_NOT_LAUNCHED};
 use anaconda_wave::memory::{LaneLoad, ScalarLoad, DESCRIPTOR, NOT_GIVEN};
 use anaconda_wave::scalar::{
-    destination, immediate, is_64, Condition, Control, Saved, EXEC_OPS, PURE,
+    destination, immediate, is_64, Condition, Control, Saved, EXEC_OPS, FIELD_WIDTH,
+    MULTIPLY_CONSTANT, PURE,
 };
 use anaconda_wave::vector::{
     clamps, dpp16_ctrl, lanewise, split, Lanewise, MASK_BIT_OF_DISABLED_LANE, MASK_SOURCE,
 };
 use anaconda_wave::LANES;
 use anaconda_wave::{base_name, branch_target, Error, Refusal, Wave64, HALF_LANES};
+use std::collections::btree_map::Entry;
+use std::collections::BTreeMap;
+use std::ops::Range;
 
 /// A 64-bit zero, the value of a source an opcode does not have.
 const ZERO: &str = "uint2(0u, 0u)";
@@ -72,10 +76,112 @@ struct Fetch {
     refusal: Option<Refusal>,
 }
 
+/// The calls, to a register's address and to a place in the program. No
+/// callee is linked for either: the code after one is reached only on the
+/// assumption that the callee returns there.
+// shortcut: a survey does not walk into the place `s_call_b64` names, so
+// code reached only through it is unseen; walk it when a title's stops
+// name that call (none has).
+const UNLINKED_CALLS: [&str; 2] = ["s_swappc_b64", "s_call_b64"];
+/// The instructions no wave goes on from to the dword after them: a jump
+/// to a register's address, a return from a handler, the ends of a program
+/// other than `s_endpgm`, and the marker past a program's code. What
+/// follows one may be data, so a survey ends its path there.
+const NO_FALL_THROUGH: [&str; 5] = [
+    "s_setpc_b64",
+    "s_rfe_b64",
+    "s_endpgm_saved",
+    "s_endpgm_ordered_ps_done",
+    "s_code_end",
+];
+
+/// What a path to a case has gone past that no wave runs past. The least
+/// of a case's paths is the case's: lowering goes past nothing, so every
+/// case it reaches is [`Behind::Nothing`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Behind {
+    /// Nothing: a wave can get here.
+    Nothing,
+    /// An instruction that stops every wave (a survey went on past it).
+    Refusal,
+    /// A call with no callee linked: reached on an assumed return, with
+    /// every register unknown.
+    Call,
+}
+
+/// One instruction of a program as its case of the lowered shader.
+pub(crate) struct Case {
+    /// The case's statements.
+    pub(crate) text: String,
+    /// The instruction, when its dwords decode.
+    pub(crate) inst: Option<Instruction>,
+    /// Its stops' places in [`Emitter::reasons`].
+    pub(crate) stops: Range<usize>,
+    /// Whether it stops every wave that reaches it, whatever the wave
+    /// holds: refused or not lowered. Its first stop is then that reason.
+    pub(crate) always: bool,
+}
+
+impl Case {
+    /// What a path through this case is behind that a path to it is not.
+    fn adds(&self) -> Behind {
+        let named = |inst: &Instruction| UNLINKED_CALLS.contains(&base_name(inst.info.name));
+        match &self.inst {
+            Some(inst) if self.always && named(inst) => Behind::Call,
+            _ if self.always => Behind::Refusal,
+            _ => Behind::Nothing,
+        }
+    }
+}
+
+/// A case the worklist reached.
+pub(crate) struct Reached {
+    pub(crate) case: Case,
+    /// The least any path to it is behind.
+    pub(crate) behind: Behind,
+    /// The dwords the program may go to next.
+    successors: Vec<usize>,
+}
+
+/// Every case of `emitter`'s program that its first dword leads to, by
+/// dword: the one worklist of lowering and of the survey.
+pub(crate) fn reach(emitter: &mut Emitter) -> BTreeMap<usize, Reached> {
+    let mut cases = BTreeMap::new();
+    let mut reached = vec![(0, Behind::Nothing)];
+    while let Some((at, behind)) = reached.pop() {
+        let found = match cases.entry(at) {
+            Entry::Vacant(new) => {
+                let mut successors = Vec::new();
+                let case = emitter.case(at, &mut successors);
+                new.insert(Reached {
+                    case,
+                    behind,
+                    successors,
+                })
+            }
+            // Reached before by a path behind no more: nothing changes.
+            Entry::Occupied(found) if found.get().behind <= behind => continue,
+            Entry::Occupied(found) => {
+                let found = found.into_mut();
+                found.behind = behind;
+                found
+            }
+        };
+        let beyond = behind.max(found.case.adds());
+        reached.extend(found.successors.iter().map(|&to| (to, beyond)));
+    }
+    cases
+}
+
 /// Lowers a program's instructions one by one, collecting what the whole
 /// shader needs: its VGPRs, lane patterns and stop reasons.
 pub(crate) struct Emitter<'a> {
     program: &'a [u32],
+    /// Whether this is a survey (`crate::survey`): the dword after an
+    /// instruction that stops every wave is then a successor too.
+    survey: bool,
+    /// Whether the case being made stops every wave that reaches it.
+    always: bool,
     pub(crate) layout: Layout,
     /// Why the shader stops, by status number less one.
     pub(crate) reasons: Vec<Stop>,
@@ -93,6 +199,8 @@ impl<'a> Emitter<'a> {
     pub(crate) fn new(program: &'a [u32], launched: usize) -> Self {
         Emitter {
             program,
+            survey: false,
+            always: false,
             layout: Layout::holding(launched),
             reasons: Vec::new(),
             cost: Cost::default(),
@@ -101,16 +209,46 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// The statements that run the instruction at dword `at` and set the
-    /// place the wave goes next (`go`) or the reason it stops (`stop`). The dwords the program may go to next
-    /// are added to `successors`.
-    pub(crate) fn case(&mut self, at: usize, successors: &mut Vec<usize>) -> String {
-        let (inst, dwords) = match decode_wave(self.program, at, Wave::Wave64) {
-            Ok(decoded) => decoded,
-            Err(e) => return self.stop(Stop::Program(Error::Decode(e))),
+    /// An emitter that surveys `program` in a whole wave: as
+    /// [`Emitter::new`], and its worklist goes on past an instruction that
+    /// stops every wave. Its shader is not one to run.
+    pub(crate) fn surveying(program: &'a [u32]) -> Self {
+        Emitter {
+            survey: true,
+            ..Emitter::new(program, LANES)
+        }
+    }
+
+    /// The case of the instruction at dword `at`: the statements that run
+    /// it and set the place the wave goes next (`go`) or the reason it
+    /// stops (`stop`). The dwords the program may go to next are added to
+    /// `successors`.
+    fn case(&mut self, at: usize, successors: &mut Vec<usize>) -> Case {
+        let first_stop = self.reasons.len();
+        self.always = false;
+        let (text, inst) = match decode_wave(self.program, at, Wave::Wave64) {
+            Ok((inst, dwords)) => {
+                let code = self.instruction(at, &inst, at + dwords, successors);
+                (format!("// {inst}\n{code}"), Some(inst))
+            }
+            // Its size is unknown, so a survey's path ends here too.
+            Err(e) => (self.stop(Stop::Program(Error::Decode(e))), None),
         };
-        let code = self.instruction(at, &inst, at + dwords, successors);
-        format!("// {inst}\n{code}")
+        Case {
+            text,
+            inst,
+            stops: first_stop..self.reasons.len(),
+            always: self.always,
+        }
+    }
+
+    /// Marks the case being made as one that stops every wave. A survey
+    /// goes on to `next`, the dword after `inst`, where a wave would.
+    fn stops_always(&mut self, inst: &Instruction, next: usize, successors: &mut Vec<usize>) {
+        self.always = true;
+        if self.survey && !NO_FALL_THROUGH.contains(&base_name(inst.info.name)) {
+            successors.push(next);
+        }
     }
 
     fn instruction(
@@ -132,10 +270,12 @@ impl<'a> Emitter<'a> {
         // launched (`Wave64::launch_refusal`).
         let partial = self.layout.lanes() < LANES;
         if let Some(refusal) = refusal_unlaunched(inst).filter(|_| partial) {
+            self.stops_always(inst, next, successors);
             return self.stop(refused(refusal));
         }
         let unlaunched = partial && runs_lanes(inst);
         if let Some(refusal) = Wave64::refusal(inst) {
+            self.stops_always(inst, next, successors);
             let stop = self.stop(refused(refusal));
             if !unlaunched {
                 return stop;
@@ -159,7 +299,7 @@ impl<'a> Emitter<'a> {
             _ => None,
         };
         let Some(mut body) = body else {
-            return self.not_lowered(at, inst);
+            return self.not_lowered(at, inst, next, successors);
         };
         if unlaunched {
             // Tested last and overriding: it comes before the body's own.
@@ -190,7 +330,14 @@ impl<'a> Emitter<'a> {
 
     /// An instruction the interpreter runs and this module has no form
     /// for: the wave stops there, by name.
-    fn not_lowered(&mut self, at: usize, inst: &Instruction) -> String {
+    fn not_lowered(
+        &mut self,
+        at: usize,
+        inst: &Instruction,
+        next: usize,
+        successors: &mut Vec<usize>,
+    ) -> String {
+        self.stops_always(inst, next, successors);
         self.stop(Stop::NotLowered {
             offset: at,
             instruction: inst.to_string(),
@@ -213,7 +360,7 @@ impl<'a> Emitter<'a> {
                 return format!("go = {next}u;\n");
             }
             Ok(Control::Branch { when, dwords }) => (when, dwords),
-            Err(_) => return self.not_lowered(at, inst),
+            Err(_) => return self.not_lowered(at, inst, next, successors),
         };
         let taken = match branch_target(at, next, dwords, self.program.len()) {
             Ok(target) => {
@@ -365,9 +512,9 @@ impl<'a> Emitter<'a> {
         };
         let mask_dst = destinations.iter().find(|o| !is_vgpr(o));
 
-        // A float opcode's third source is a lane's value, not a mask.
+        // A third value is a lane's, not a mask.
         let mask_in = match sources.get(MASK_SOURCE) {
-            Some(mask) if op.float_third().is_none() => read(inst, mask)?,
+            Some(mask) if op.third().is_none() => read(inst, mask)?,
             _ => ZERO.to_string(),
         };
         let mut compute = format!(
@@ -387,6 +534,7 @@ impl<'a> Emitter<'a> {
         let carried = "if (carry)\n{\nmask |= lane_mask(lane);\n}\n";
         let apply = match op {
             Lanewise::Value(_) => result(&format!("{name}(a, b)")),
+            Lanewise::Three(_) => result(&format!("{name}(a, b, {c})")),
             Lanewise::Numbered(_) => result(&format!("{name}(lane, a, b)")),
             Lanewise::Checked(..) => format!(
                 "if ({name}_refuses(a, b))\n{{\nrefused = 1u;\n}}\nelse\n{{\n{}}}\n",
@@ -823,6 +971,8 @@ fn scalar(inst: &Instruction, name: &str) -> Option<Body> {
     }
     match name {
         "s_movk_i32" => return move_constant(inst),
+        MULTIPLY_CONSTANT => return multiply_constant(inst),
+        "s_bfe_u32" => return extract_field(inst),
         "s_cmov_b32" | "s_cmov_b64" => return conditional_move(inst),
         "s_bitset0_b32" | "s_bitset0_b64" => return set_bit(inst, "old & ~bit"),
         "s_bitset1_b32" | "s_bitset1_b64" => return set_bit(inst, "old | bit"),
@@ -871,6 +1021,37 @@ fn move_constant(inst: &Instruction) -> Option<Body> {
         ),
         commit: write(inst, destination(inst).ok()?, "value")?,
         refusals: Vec::new(),
+    })
+}
+
+/// `s_mulk_i32`: the destination times the sign-extended 16-bit immediate,
+/// the product's low dword.
+fn multiply_constant(inst: &Instruction) -> Option<Body> {
+    let dst = destination(inst).ok()?;
+    let factor = i32::from(immediate(inst).ok()?) as u32;
+    Some(Body {
+        compute: format!(
+            "uint2 result = uint2({}.x * {factor:#x}u, 0u);\n",
+            read(inst, dst)?
+        ),
+        commit: write(inst, dst, "result")?,
+        refusals: Vec::new(),
+    })
+}
+
+/// `s_bfe_u32`: a field of source 0, named by source 1, and SCC set when it
+/// is not zero; a field 32 or more bits wide is refused.
+fn extract_field(inst: &Instruction) -> Option<Body> {
+    let (data, field) = (source(inst, Field::Ssrc0)?, source(inst, Field::Ssrc1)?);
+    Some(Body {
+        compute: format!(
+            "bool scc;\nuint2 field = {field};\nuint2 result = s_bfe_u32({data}, field, scc);\nif (field_width(field.x) >= {DWORD_BITS}u)\n{{\nrefused = 1u;\n}}\n"
+        ),
+        commit: format!(
+            "{}st(SCC, scc ? 1u : 0u);\n",
+            write(inst, destination(inst).ok()?, "result")?
+        ),
+        refusals: vec![FIELD_WIDTH],
     })
 }
 

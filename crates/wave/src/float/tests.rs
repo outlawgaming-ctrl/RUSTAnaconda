@@ -652,7 +652,23 @@ fn the_opcodes_that_round_or_stand_in_are_the_ones_named() {
         ["v_rcp_f32", "v_rcp_iflag_f32", "v_rsq_f32", "v_sqrt_f32"]
     );
     // Only a float result is clamped: not the conversions to integers.
+    // A byte made a float takes no modifier, so its clamp is refused too.
     let unclamped = OPS.iter().filter(|(_, op)| !op.clamps);
     let unclamped: Vec<&str> = unclamped.map(|(name, _)| *name).collect();
-    assert_eq!(unclamped, ["v_cvt_i32_f32", "v_cvt_u32_f32"]);
+    assert_eq!(
+        unclamped,
+        [
+            "v_cvt_f32_ubyte0",
+            "v_cvt_f32_ubyte1",
+            "v_cvt_f32_ubyte2",
+            "v_cvt_f32_ubyte3",
+            "v_cvt_i32_f32",
+            "v_cvt_u32_f32",
+        ]
+    );
+    // The bytes are exact, so a shader of them is not approximate.
+    let exact = OPS.iter().filter(|(name, _)| name.contains("ubyte"));
+    assert!(
+        exact.clone().count() == 4 && exact.into_iter().all(|(_, op)| op.basis == Basis::Exact)
+    );
 }

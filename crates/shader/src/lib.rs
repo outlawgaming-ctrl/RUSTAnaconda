@@ -43,6 +43,7 @@ pub mod container;
 mod draw;
 mod emit;
 mod state;
+mod survey;
 
 pub use anaconda_wave::export::ColourFormat;
 pub use draw::{
@@ -50,6 +51,7 @@ pub use draw::{
     VERTEX_PROFILE, VERTEX_STOPS,
 };
 pub use state::{memory_image, Layout, Slot, Stop};
+pub use survey::{survey, Count, Survey, Tally};
 
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_rdna::ErrorKind;
@@ -58,11 +60,10 @@ use anaconda_wave::lanes::{
     BANK_LANES, DPP8_LANES, PERMLANE_SELECT_BITS, PERMUTE_LANE_BYTES, ROW_LANES,
 };
 use anaconda_wave::memory::{BASE_HIGH, NO_BOUND, RAW_DWORDS, STRIDE_ONE, STRIDE_SHIFT};
-use anaconda_wave::scalar::NOT_FOUND;
+use anaconda_wave::scalar::{FIELD_OFFSET, FIELD_WIDTH_BITS, FIELD_WIDTH_SHIFT, NOT_FOUND};
 use anaconda_wave::{Error, HALF_LANES, LANES, QUAD_LANES};
 use emit::{Emitter, NO_LANE};
 use state::{Status, AT, EXEC, SCC, STATUS, STEPS, VCC};
-use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -148,13 +149,7 @@ pub fn lower_lane(program: &[u32], step_limit: u32) -> Lowered {
 // the count (docs/shader-draw-form.md, the quad launch).
 fn lowered(program: &[u32], step_limit: u32, launched: usize) -> Lowered {
     let mut emitter = Emitter::new(program, launched);
-    let mut cases = BTreeMap::new();
-    let mut reached = vec![0];
-    while let Some(at) = reached.pop() {
-        if let Entry::Vacant(case) = cases.entry(at) {
-            case.insert(emitter.case(at, &mut reached));
-        }
-    }
+    let cases = emit::reach(&mut emitter);
 
     let layout = emitter.layout;
     let launched_mask = u64::MAX >> (LANES - launched);
@@ -190,6 +185,9 @@ fn lowered(program: &[u32], step_limit: u32, launched: usize) -> Lowered {
         ("NO_BOUND", NO_BOUND as usize),
         ("RAW_DWORDS", RAW_DWORDS as usize),
         ("BASE_HIGH", BASE_HIGH as usize),
+        ("FIELD_OFFSET", FIELD_OFFSET as usize),
+        ("FIELD_WIDTH_SHIFT", FIELD_WIDTH_SHIFT as usize),
+        ("FIELD_WIDTH_BITS", FIELD_WIDTH_BITS as usize),
         ("FLOAT_LESS", usize::from(float::LESS)),
         ("FLOAT_EQUAL", usize::from(float::EQUAL)),
         ("FLOAT_GREATER", usize::from(float::GREATER)),
@@ -204,10 +202,11 @@ fn lowered(program: &[u32], step_limit: u32, launched: usize) -> Lowered {
     }
     let mut program = String::from(PRELUDE);
     program += &emitter.tables;
-    for (at, case) in &cases {
+    for (at, reached) in &cases {
         let _ = write!(
             program,
-            "\nuint2 at_{at}()\n{{\nuint go = {at}u;\nuint stop = RUNNING;\n{case}return uint2(go, stop);\n}}\n"
+            "\nuint2 at_{at}()\n{{\nuint go = {at}u;\nuint stop = RUNNING;\n{}return uint2(go, stop);\n}}\n",
+            reached.case.text
         );
     }
     program += RUN_START;
@@ -304,6 +303,24 @@ st(STEPS, steps);
 }
 ";
 
+/// What stops the wave at `stop`: the mnemonic of an instruction that is
+/// refused or not lowered, or the kind of fault in the program.
+pub(crate) fn stop_name(stop: &Stop) -> &str {
+    match stop {
+        Stop::Program(Error::Refused { instruction, .. })
+        | Stop::NotLowered { instruction, .. } => {
+            instruction.split_whitespace().next().unwrap_or_default()
+        }
+        Stop::Program(Error::Decode(e)) => match e.kind {
+            ErrorKind::OutOfRange | ErrorKind::Truncated { .. } => PAST_END,
+            _ => UNDECODED,
+        },
+        Stop::Program(Error::BranchOutside { .. }) => BRANCH_OUTSIDE,
+        // The shader gives these for a run, never for a program.
+        Stop::Program(Error::StepLimit { .. }) | Stop::NotRun | Stop::BadStatus(_) => NO_REASON,
+    }
+}
+
 /// `text` with each line indented by the braces around it.
 fn indented(text: &str) -> String {
     let mut out = String::with_capacity(text.len() * 2);
@@ -361,22 +378,7 @@ impl Lowered {
     pub fn stops_by_name(&self) -> BTreeMap<&str, usize> {
         let mut counts = BTreeMap::new();
         for stop in &self.reasons {
-            let name = match stop {
-                Stop::Program(Error::Refused { instruction, .. })
-                | Stop::NotLowered { instruction, .. } => {
-                    instruction.split_whitespace().next().unwrap_or_default()
-                }
-                Stop::Program(Error::Decode(e)) => match e.kind {
-                    ErrorKind::OutOfRange | ErrorKind::Truncated { .. } => PAST_END,
-                    _ => UNDECODED,
-                },
-                Stop::Program(Error::BranchOutside { .. }) => BRANCH_OUTSIDE,
-                // The shader gives these for a run, never for a program.
-                Stop::Program(Error::StepLimit { .. }) | Stop::NotRun | Stop::BadStatus(_) => {
-                    NO_REASON
-                }
-            };
-            *counts.entry(name).or_default() += 1;
+            *counts.entry(stop_name(stop)).or_default() += 1;
         }
         counts
     }

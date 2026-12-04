@@ -22,8 +22,8 @@ pub const MASK_BIT_OF_DISABLED_LANE: Refusal =
 /// lane: which half-float NaN the hardware packs is not established.
 pub const PACKED_NAN: Refusal = Refusal::Unestablished("the half float a NaN packs to");
 
-/// The source that holds a carry-in or select mask, or a float opcode's
-/// third value: the third.
+/// The source that holds a carry-in or select mask, or an opcode's third
+/// value: the third.
 pub const MASK_SOURCE: usize = 2;
 
 /// What a vector instruction computes in one lane from source 0, source 1
@@ -33,6 +33,8 @@ pub const MASK_SOURCE: usize = 2;
 pub enum Lanewise {
     /// D = f(S0, S1); S1 is 0 for one-source opcodes.
     Value(fn(u32, u32) -> u32),
+    /// D = f(S0, S1, S2): the third source is a lane's value, not a mask.
+    Three(fn(u32, u32, u32) -> u32),
     /// D = f(wave lane number, S0, S1).
     Numbered(fn(u32, u32, u32) -> u32),
     /// D = f(S0, S1) where the hardware's result is established, and the
@@ -68,6 +70,7 @@ impl Lanewise {
             Lanewise::Float(op) => (Some((op.run)([a, b, c])?), None),
             Lanewise::FloatCompare(relations) => (None, Some(float::compare(relations, a, b)?)),
             Lanewise::Value(f) => (Some(f(a, b)), None),
+            Lanewise::Three(f) => (Some(f(a, b, c)), None),
             Lanewise::Checked(f, refusal) => (Some(f(a, b).ok_or(refusal)?), None),
             Lanewise::Numbered(f) => (Some(f(lane as u32, a, b)), None),
             Lanewise::Compare(f) => (None, Some(f(a, b))),
@@ -83,24 +86,26 @@ impl Lanewise {
         })
     }
 
-    /// Where a float opcode's third value comes from; `None` for the
-    /// other kinds, whose third source is a lane mask.
-    pub fn float_third(self) -> Option<Third> {
+    /// Where the third value of a float opcode, or of an opcode of three
+    /// sources, comes from; `None` for the other kinds, whose third source
+    /// is a lane mask.
+    pub fn third(self) -> Option<Third> {
         match self {
             Lanewise::Float(op) => Some(op.third),
             Lanewise::FloatCompare(_) => Some(Third::None),
+            Lanewise::Three(_) => Some(Third::Source),
             _ => None,
         }
     }
 
-    /// The operand a lane's third value is read from: a float opcode's
-    /// third source, or its destination as it was.
+    /// The operand a lane's third value is read from: the opcode's third
+    /// source, or a float opcode's destination as it was.
     pub fn third_value<'a>(
         self,
         destination: Option<&'a Operand>,
         sources: &'a [Operand],
     ) -> Option<&'a Operand> {
-        match self.float_third()? {
+        match self.third()? {
             Third::None => None,
             Third::Source => sources.get(MASK_SOURCE),
             Third::Destination => destination,
@@ -111,6 +116,12 @@ impl Lanewise {
 /// Wave lanes below `lane`, as a wave lane mask (`v_mbcnt`).
 fn lanes_below(lane: u32) -> u64 {
     (1u64 << lane) - 1
+}
+
+/// The high dword of the 64-bit product of two unsigned dwords
+/// (`v_mul_hi_u32`).
+fn product_high(a: u32, b: u32) -> u32 {
+    ((u64::from(a) * u64::from(b)) >> DWORD_BITS) as u32
 }
 
 fn add_with_carry(a: u32, b: u32, carry: bool) -> (u32, bool) {
@@ -175,17 +186,24 @@ pub const LANEWISE: &[(&str, Lanewise)] = &[
     ("v_sub_nc_u32", Lanewise::Value(u32::wrapping_sub)),
     ("v_subrev_nc_u32", Lanewise::Value(|a, b| b.wrapping_sub(a))),
     ("v_mul_lo_u32", Lanewise::Value(u32::wrapping_mul)),
+    ("v_mul_hi_u32", Lanewise::Value(product_high)),
     ("v_and_b32", Lanewise::Value(|a, b| a & b)),
     ("v_or_b32", Lanewise::Value(|a, b| a | b)),
     ("v_xor_b32", Lanewise::Value(|a, b| a ^ b)),
     ("v_xnor_b32", Lanewise::Value(|a, b| !(a ^ b))),
     // `wrapping_shl` and `wrapping_shr` read the low 5 bits of the shift
-    // amount, as the hardware does.
+    // amount, as the hardware does: the vendor's reference guide gives
+    // each of these shifts, and `v_lshl_add_u32`'s, a count of bits 4:0
+    // (CREDITS.md).
     ("v_lshlrev_b32", Lanewise::Value(|a, b| b.wrapping_shl(a))),
     ("v_lshrrev_b32", Lanewise::Value(|a, b| b.wrapping_shr(a))),
     (
         "v_ashrrev_i32",
         Lanewise::Value(|a, b| (b as i32).wrapping_shr(a) as u32),
+    ),
+    (
+        "v_lshl_add_u32",
+        Lanewise::Three(|a, b, c| a.wrapping_shl(b).wrapping_add(c)),
     ),
     (
         "v_mbcnt_lo_u32_b32",
@@ -323,9 +341,9 @@ impl Wave64 {
         let mask_dst = destinations
             .iter()
             .find(|o| !matches!(o.value, Value::Vgpr { .. }));
-        // A float opcode's third source is a lane's value, not a mask.
+        // A third value is a lane's, not a mask.
         let mask_in = match sources.get(MASK_SOURCE) {
-            Some(mask) if op.float_third().is_none() => self.read(inst, mask)?,
+            Some(mask) if op.third().is_none() => self.read(inst, mask)?,
             _ => 0,
         };
         let writes_mask = mask_dst.is_some() || writes_exec;

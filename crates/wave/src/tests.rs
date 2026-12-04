@@ -15,7 +15,7 @@ use crate::launch::{
     MASK_AS_NUMBER,
 };
 use crate::memory::{Memory, DESCRIPTOR, NOT_GIVEN, NO_BOUND, RAW_DWORDS};
-use crate::scalar::PURE;
+use crate::scalar::{extracted, FIELD_WIDTH, PURE};
 use crate::vector::{plain, COMPARES, LANEWISE, PACKED_NAN};
 use crate::{base_name, float, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES};
 use anaconda_rdna::{decode_wave, ErrorKind, Instruction, Modifiers, Wave};
@@ -371,6 +371,24 @@ const LANEWISE_CASES: &[LanewiseCase] = &[
         Some([
             0xffffffd8, 0x00000000, 0x80001ef0, 0x00000000, 0xffffffd8, 0x00000000, 0x80001ef0,
             0x00000000,
+        ]),
+        None,
+    ),
+    // 20 * (2^32 - 2), 2^31 squared, and 33 * (2^31 + 240).
+    (
+        ("v_mul_hi_u32 v1, v0, v2", &[0xd56a0001, 0x00020500]),
+        Some([
+            0x00000013, 0x40000000, 0x00000010, 0x00000000, 0x00000013, 0x40000000, 0x00000010,
+            0x00000000,
+        ]),
+        None,
+    ),
+    // v2 shifted by v0's low 5 bits (20, 0, 1 of 33, 31), plus v0.
+    (
+        ("v_lshl_add_u32 v1, v2, v0, v0", &[0xd7460001, 0x04020102]),
+        Some([
+            0xffe00014, 0x00000000, 0x00000201, 0xffffffff, 0xffe00014, 0x00000000, 0x00000201,
+            0xffffffff,
         ]),
         None,
     ),
@@ -1945,6 +1963,20 @@ const SCALAR_CASES: &[ScalarCase] = &[
         ("s_flbit_i32_b32 s4, 0", &[0xbe841580]),
         [(0xdeadbeef_ffffffff, false), (0xdeadbeef_ffffffff, true)],
     ),
+    // 0xdeadbeef times -0x8000; SCC is left alone.
+    (
+        ("s_mulk_i32 s4, 0x8000", &[0xb8048000]),
+        [(0xdeadbeef_20888000, false), (0xdeadbeef_20888000, true)],
+    ),
+    // Four bits of s0 from bit 8, and s1's field: no bits from bit 20.
+    (
+        ("s_bfe_u32 s4, s0, 0x40008", &[0x9384ff00, 0x00040008]),
+        [(0xdeadbeef_0000000f, true), (0xdeadbeef_0000000f, true)],
+    ),
+    (
+        ("s_bfe_u32 s4, s0, s1", &[0x93840100]),
+        [(0xdeadbeef_00000000, false), (0xdeadbeef_00000000, false)],
+    ),
     (
         ("s_cmov_b32 s4, s1", &[0xbe840501]),
         [(0xdeadbeef_deadbeef, false), (0xdeadbeef_00000034, true)],
@@ -1978,6 +2010,140 @@ fn every_scalar_opcode_gives_the_isa_result_and_scc() {
             );
         }
     }
+}
+
+/// A float of a whole number 0..=255, made from its bits apart from the
+/// interpreter: the exponent of its highest set bit, and the bits below it
+/// as the fraction's highest.
+fn float_of_byte(byte: u32) -> u32 {
+    const FRACTION_BITS: u32 = 23;
+    const BIAS: u32 = 127;
+    if byte == 0 {
+        return 0;
+    }
+    let highest = byte.ilog2();
+    (BIAS + highest) << FRACTION_BITS
+        | (byte << (FRACTION_BITS - highest)) & ((1 << FRACTION_BITS) - 1)
+}
+
+#[test]
+fn every_byte_of_every_place_converts_to_its_float_whatever_is_around_it() {
+    let lines: [Line; 4] = [
+        ("v_cvt_f32_ubyte0_e32 v1, v0", &[0x7e022300]),
+        ("v_cvt_f32_ubyte1_e32 v1, v0", &[0x7e022500]),
+        ("v_cvt_f32_ubyte2_e32 v1, v0", &[0x7e022700]),
+        ("v_cvt_f32_ubyte3_e32 v1, v0", &[0x7e022900]),
+    ];
+    assert_eq!(
+        [1, 2, 255].map(float_of_byte),
+        [F1, 0x4000_0000, 0x437f_0000]
+    );
+    for (place, line) in lines.into_iter().enumerate() {
+        let shift = place as u32 * u8::BITS;
+        for first in (0..=u8::MAX as usize).step_by(LANES) {
+            let byte = |l: usize| (first + l) as u32;
+            // The other three bytes hold bits that change with the lane.
+            let around = |l: usize| 0xa5c3_96e1u32.rotate_left(l as u32) & !(0xff << shift);
+            let mut wave = source_wave();
+            fill(&mut wave, 0, |l| around(l) | byte(l) << shift);
+            run(&mut wave, &[line, ENDPGM]).unwrap();
+            expect(&wave, 1, |l| float_of_byte(byte(l)));
+        }
+    }
+}
+
+const LSHL_ADD: Line = ("v_lshl_add_u32 v1, v0, v2, v0", &[0xd7460001, 0x04020500]);
+const LSHLREV: Line = ("v_lshlrev_b32_e32 v1, v2, v0", &[0x34020102]);
+
+#[test]
+fn a_shift_count_is_its_low_five_bits_from_0_to_63_and_past() {
+    const SHIFTED: u32 = 3;
+    // Lane `l` shifts by `l`; the odd lanes have every higher bit set too.
+    let count = |l: usize| l as u32 | if l % 2 == 1 { !0x3f } else { 0 };
+    let moved = |l: usize| ((u64::from(SHIFTED) << (l % 32)) & u64::from(u32::MAX)) as u32;
+    for (line, plus) in [(LSHL_ADD, SHIFTED), (LSHLREV, 0)] {
+        let mut wave = source_wave();
+        fill(&mut wave, 0, |_| SHIFTED);
+        fill(&mut wave, 2, count);
+        run(&mut wave, &[line, ENDPGM]).unwrap();
+        expect(&wave, 1, |l| moved(l).wrapping_add(plus));
+    }
+}
+
+const BFE_S0_S1: Line = ("s_bfe_u32 s4, s0, s1", &[0x93840100]);
+const MULK_3: Line = ("s_mulk_i32 s4, 0x3", &[0xb8040003]);
+const MULK_MINUS_3: Line = ("s_mulk_i32 s4, 0xfffd", &[0xb804fffd]);
+const MULK_EXEC_LO: Line = ("s_mulk_i32 exec_lo, 0x3", &[0xb87e0003]);
+const MULK_VCC_LO: Line = ("s_mulk_i32 vcc_lo, 0x3", &[0xb86a0003]);
+
+#[test]
+fn a_bit_field_is_extracted_for_every_offset_and_every_width_below_32() {
+    const DATA: u32 = 0x9e37_79b9;
+    // Bits of the second source outside the offset and the width.
+    const AROUND: u32 = 0xff80_ffe0;
+    const WIDTHS: u32 = 128;
+    for around in [0, AROUND] {
+        for offset in 0..u32::BITS {
+            for width in 0..WIDTHS {
+                let field = around | width << 16 | offset;
+                let mut wave = Wave64::new();
+                (wave.sgprs[0], wave.sgprs[1], wave.sgprs[4]) = (DATA, field, UNTOUCHED);
+                wave.scc = width % 2 == 0;
+                let before = snapshot(&wave);
+                let ran = run(&mut wave, &[BFE_S0_S1, ENDPGM]);
+                let at = format!("offset {offset}, width {width}");
+                if width >= u32::BITS {
+                    assert_eq!(refusal(ran), FIELD_WIDTH, "{at}");
+                    assert!(snapshot(&wave) == before, "{at}: wrote");
+                    assert_eq!(extracted(DATA, field), None, "{at}");
+                    continue;
+                }
+                ran.unwrap_or_else(|e| panic!("{at}: {e}"));
+                // The bits from `offset`, and of them the lowest `width`.
+                let from = u64::from(DATA) >> offset;
+                let want = (from % (1u64 << width)) as u32;
+                assert_eq!((wave.sgprs[4], wave.scc), (want, want != 0), "{at}");
+            }
+        }
+    }
+    // A field that would reach past bit 31 ends there: 4 bits are left
+    // from bit 28 whatever width is asked for.
+    assert_eq!(extracted(DATA, 31 << 16 | 28), Some(DATA >> 28));
+    // A destination that is not written is refused before the width is
+    // looked at, so the translator's stop for it is the interpreter's.
+    let unwritten: Line = ("s_bfe_u32 ttmp0, s0, s1", &[0x93ec0100]);
+    let mut wave = Wave64::new();
+    wave.sgprs[1] = u32::BITS << 16;
+    assert_eq!(
+        refusal(run(&mut wave, &[unwritten, ENDPGM])),
+        Refusal::Operand
+    );
+    assert_eq!(Wave64::refusal(&decoded(unwritten)), Some(Refusal::Operand));
+}
+
+#[test]
+fn a_multiply_by_a_constant_wraps_and_extends_the_constants_sign() {
+    for (line, start, want) in [
+        (MULK_3, 7, 21),
+        (MULK_3, 0x8000_0001, 0x8000_0003),
+        (MULK_MINUS_3, 7, -21i32 as u32),
+        (MULK_MINUS_3, 0x8000_0000, 0x8000_0000),
+    ] {
+        for scc in [false, true] {
+            let mut wave = Wave64::new();
+            (wave.sgprs[4], wave.sgprs[5], wave.scc) = (start, UNTOUCHED, scc);
+            run(&mut wave, &[line, ENDPGM]).unwrap();
+            let at = format!("{} of {start:#x}", line.0);
+            assert_eq!((wave.sgprs[4], wave.sgprs[5]), (want, UNTOUCHED), "{at}");
+            assert_eq!(wave.scc, scc, "{at}: SCC");
+        }
+    }
+    // Its destination is its source: EXEC's low dword, whose high dword
+    // is left alone.
+    let mut wave = Wave64::new();
+    wave.exec = 0x0000_0005_8000_0002;
+    run(&mut wave, &[MULK_EXEC_LO, ENDPGM]).unwrap();
+    assert_eq!(wave.exec, 0x0000_0005_8000_0006);
 }
 
 /// Every opcode of the interpreter's tables has a row in a case table, so
@@ -2216,6 +2382,8 @@ const MINUS: u32 = 0x8000_0000;
 const INFINITE: u32 = 0x7f80_0000;
 /// The largest denormal.
 const DENORMAL_FLOAT: u32 = 0x007f_ffff;
+/// A dword whose four bytes differ.
+const BYTES: u32 = 0x4433_22ff;
 /// What VCC's low dword holds in the float cases: 2.5, for the lines that
 /// read it as a value.
 const VCC_FLOAT: u32 = F2_5;
@@ -2279,6 +2447,36 @@ const FLOAT_CASES: &[FloatCase] = &[
     (
         ("v_cvt_f32_u32_e32 v1, v0", &[0x7e020d00]),
         &[([0xffff_ffff, 0, 0], Ok(0x4f80_0000))],
+    ),
+    // The bytes of 0x443322ff are 255, 34, 51 and 68; the bits above and
+    // below a byte are not read.
+    (
+        ("v_cvt_f32_ubyte0_e32 v1, v0", &[0x7e022300]),
+        &[
+            ([BYTES, 0, 0], Ok(0x437f_0000)),
+            ([0xffff_ff00, 0, 0], Ok(0)),
+        ],
+    ),
+    (
+        ("v_cvt_f32_ubyte1_e32 v1, v0", &[0x7e022500]),
+        &[
+            ([BYTES, 0, 0], Ok(0x4208_0000)),
+            ([0xffff_00ff, 0, 0], Ok(0)),
+        ],
+    ),
+    (
+        ("v_cvt_f32_ubyte2_e32 v1, v0", &[0x7e022700]),
+        &[
+            ([BYTES, 0, 0], Ok(0x424c_0000)),
+            ([0xff00_ffff, 0, 0], Ok(0)),
+        ],
+    ),
+    (
+        ("v_cvt_f32_ubyte3_e32 v1, v0", &[0x7e022900]),
+        &[
+            ([BYTES, 0, 0], Ok(0x4288_0000)),
+            ([0x00ff_ffff, 0, 0], Ok(0)),
+        ],
     ),
     (
         ("v_cvt_u32_f32_e32 v1, v0", &[0x7e020f00]),
@@ -2372,6 +2570,22 @@ const FLOAT_CASES: &[FloatCase] = &[
     (
         ("v_cvt_f32_u32_e64 v1, v0", &[0xd5860001, 0x00000100]),
         &[([0xffff_ffff, 0, 0], Ok(0x4f80_0000))],
+    ),
+    (
+        ("v_cvt_f32_ubyte0_e64 v1, v0", &[0xd5910001, 0x00000100]),
+        &[([BYTES, 0, 0], Ok(0x437f_0000))],
+    ),
+    (
+        ("v_cvt_f32_ubyte1_e64 v1, v0", &[0xd5920001, 0x00000100]),
+        &[([BYTES, 0, 0], Ok(0x4208_0000))],
+    ),
+    (
+        ("v_cvt_f32_ubyte2_e64 v1, v0", &[0xd5930001, 0x00000100]),
+        &[([BYTES, 0, 0], Ok(0x424c_0000))],
+    ),
+    (
+        ("v_cvt_f32_ubyte3_e64 v1, v0", &[0xd5940001, 0x00000100]),
+        &[([BYTES, 0, 0], Ok(0x4288_0000))],
     ),
     (
         ("v_cvt_u32_f32_e64 v1, v0", &[0xd5870001, 0x00000100]),
@@ -2759,8 +2973,38 @@ const FMA_VCC_LO: Line = ("v_fma_f32 v1, v0, v2, vcc_lo", &[0xd54b0001, 0x01aa05
 #[test]
 fn float_modifiers_not_applied_are_refused_whatever_the_wave_holds() {
     let dpp = Refusal::Modifier("DPP on an opcode that refuses a value");
-    let cases: [(Line, Refusal); 10] = [
+    let cases: [(Line, Refusal); 14] = [
         (FLOAT_ADD_DPP, dpp),
+        // A byte made a float takes no modifier: its clamp, omod, DPP and
+        // SDWA forms.
+        (
+            (
+                "v_cvt_f32_ubyte0_e64 v1, v0 clamp",
+                &[0xd5918001, 0x00000100],
+            ),
+            Refusal::Modifier("clamp"),
+        ),
+        (
+            (
+                "v_cvt_f32_ubyte0_e64 v1, v0 mul:2",
+                &[0xd5910001, 0x08000100],
+            ),
+            Refusal::Modifier("omod"),
+        ),
+        (
+            (
+                "v_cvt_f32_ubyte0_dpp v1, v0 quad_perm:[0,1,2,3] row_mask:0xf bank_mask:0xf",
+                &[0x7e0222fa, 0xff00e400],
+            ),
+            dpp,
+        ),
+        (
+            (
+                "v_cvt_f32_ubyte0_sdwa v1, v0 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD",
+                &[0x7e0222f9, 0x00060600],
+            ),
+            Refusal::Modifier("sdwa"),
+        ),
         // A third source that names no value is refused before a lane
         // runs.
         (
@@ -2856,8 +3100,18 @@ fn the_first_lane_to_refuse_names_the_stop() {
 fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
     let misaligned = Refusal::Unestablished("a misaligned SGPR tuple");
     let dpp16_source_mods = Refusal::Modifier("DPP16 source neg or abs");
-    let cases: [(Line, Refusal); 25] = [
+    let cases: [(Line, Refusal); 27] = [
         (("v_exp_f32_e32 v0, v1", &[0x7e004b01]), Refusal::Opcode),
+        // The clamp bit of an opcode of three sources, which the decoder
+        // takes and cannot print, and a field width that is a constant.
+        (
+            ("v_lshl_add_u32 v1, v0, v2, v0", &[0xd7468001, 0x04020500]),
+            Refusal::Modifier("clamp"),
+        ),
+        (
+            ("s_bfe_u32 s4, s0, 0x200000", &[0x9384ff00, 0x00200000]),
+            FIELD_WIDTH,
+        ),
         (
             ("s_load_dword s0, s[0:1], null", &[0xf4000000, 0xfa000000]),
             Refusal::Opcode,
@@ -3320,6 +3574,10 @@ const MOV_EXEC_2: Line = ("s_mov_b64 exec, 2", &[0xbefe0482]);
 const WQM_EXEC_EXEC: Line = ("s_wqm_b64 exec, exec", &[0xbefe0a7e]);
 const MOV_S4_EXEC: Line = ("s_mov_b64 s[4:5], exec", &[0xbe84047e]);
 const BCNT1_S4: Line = ("s_bcnt1_i32_b64 s0, s[4:5]", &[0xbe801004]);
+const LSHL_ADD_VCC_LO: Line = (
+    "v_lshl_add_u32 v1, v0, v2, vcc_lo",
+    &[0xd7460001, 0x01aa0500],
+);
 const MOV_V1_VCC_LO: Line = ("v_mov_b32_e32 v1, vcc_lo", &[0x7e02026a]);
 
 /// The instructions that reach another lane or read a lane's number.
@@ -3433,7 +3691,16 @@ fn nothing_reaches_across_lanes_in_a_wave_not_launched_whole() {
 
 #[test]
 fn a_lane_mask_is_not_read_as_a_number_in_a_wave_not_launched_whole() {
-    for line in [BCNT1_EXEC, FF1_EXEC, MOV_S1_EXECZ, MOV_V1_VCC_LO] {
+    for line in [
+        BCNT1_EXEC,
+        FF1_EXEC,
+        MOV_S1_EXECZ,
+        MOV_V1_VCC_LO,
+        // A destination multiplied is read, and so is a third value.
+        MULK_EXEC_LO,
+        MULK_VCC_LO,
+        LSHL_ADD_VCC_LO,
+    ] {
         assert!(reads_mask_as_number(&decoded(line)), "{}", line.0);
         for exec in [1, 0] {
             let mut wave = source_wave().alone(5);

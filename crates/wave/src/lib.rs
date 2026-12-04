@@ -25,12 +25,14 @@
 //!
 //! It runs the instructions around the wave operations: the scalar ALU and
 //! compares on 32- and 64-bit values, program control, and the 32-bit
-//! integer vector ALU, the pack of two single floats into half floats, a
+//! integer vector ALU (the high dword of a product and a shift and add of
+//! three sources among it), the pack of two single floats into half floats, a
 //! pixel shader's read of a flat attribute ([`input`]) and exports
 //! ([`export`]). Of single-float arithmetic ([`float`]) it runs sums,
 //! products, the fused multiply-add, minimum, maximum and median, the
 //! roundings to a whole number, the fraction, the conversions to and from
-//! 32-bit integers, the 16 compares, the reciprocal and the roots, with
+//! 32-bit integers and from a byte, the 16 compares, the reciprocal and
+//! the roots, with
 //! the abs, neg and clamp modifiers of VOP3, for the values whose result
 //! does not depend on the console's float mode: a NaN, a denormal and a
 //! few more cases are refused by value.
@@ -281,11 +283,14 @@ impl Wave64 {
     /// [`vector::MASK_BIT_OF_DISABLED_LANE`], [`vector::PACKED_NAN`],
     /// those of float arithmetic ([`float::REFUSALS`]),
     /// [`input::NOT_THE_PRIM_MASK`], [`export::REPEATED`],
-    /// [`memory::DESCRIPTOR`] and [`memory::NOT_GIVEN`]), and those of a
-    /// wave not launched whole ([`launch`]), which come before any other.
+    /// [`memory::DESCRIPTOR`], [`memory::NOT_GIVEN`] and
+    /// [`scalar::FIELD_WIDTH`]), and those of a wave not launched whole
+    /// ([`launch`]), which come before any other.
     ///
     /// The first four, float arithmetic's and the prim mask's need an
-    /// active lane and [`export::REPEATED`] an earlier export, so running
+    /// active lane, [`export::REPEATED`] an earlier export and
+    /// [`scalar::FIELD_WIDTH`] a width no register of a new wave holds (a
+    /// constant one is refused whatever the wave holds), so running
     /// `inst` on a new wave finds exactly the others; a scalar or lane
     /// load is asked for its own.
     pub fn refusal(inst: &Instruction) -> Option<Refusal> {

@@ -192,17 +192,24 @@ pub fn read(container: &[u8]) -> Result<ConsoleShader, ContainerError> {
 
 /// One line on how the translator takes `container`: where its program
 /// is and what in it stops a wave, by mnemonic and count, or why it gives
-/// no program. For the run log, as each pipeline is made.
-pub fn report(container: &[u8]) -> String {
+/// no program. For the run log, as each pipeline is made. With it, when
+/// `surveyed` and the program is read, a second line for the log's one
+/// mention of each distinct shader: what the program holds behind those
+/// stops ([`crate::survey`]), in counts. That is a second pass over the
+/// program, so it is made only when asked for.
+pub fn report(container: &[u8], surveyed: bool) -> (String, Option<String>) {
     let shader = match read(container) {
         Ok(shader) => shader,
-        Err(error) => return format!("not read: {error}"),
+        Err(error) => return (format!("not read: {error}"), None),
     };
     let lowered = crate::lower(&shader.program, REPORT_STEP_LIMIT);
-    let mut line = format!(
-        "hardware stage {}, {} dwords, {} instructions lowered, ",
+    let place = format!(
+        "hardware stage {}, {} dwords, ",
         shader.hardware_stage,
         shader.program.len(),
+    );
+    let mut line = format!(
+        "{place}{} instructions lowered, ",
         lowered.cost.instructions
     );
     let stops = lowered.stops_by_name();
@@ -214,7 +221,8 @@ pub fn report(container: &[u8]) -> String {
             let _ = write!(line, " {name} x{count}");
         }
     }
-    line
+    let survey = surveyed.then(|| format!("survey: {place}{}", crate::survey(&shader.program)));
+    (line, survey)
 }
 
 /// The launch map the title's first shaders show (docs/shader-draw-form.md
