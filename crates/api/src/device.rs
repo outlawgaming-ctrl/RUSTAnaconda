@@ -324,11 +324,16 @@ fn not_served(
     seen: trace::Seen,
 ) -> u32 {
     with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
-    if seen.logged() {
+    if seen.logged() || trace::view_creation_logged(kind, n, seen.before) {
         let frame = seen.frame;
         let words = trace::words(&args);
         let line = trace::call_line(frame, KINDS[kind], n, this, &trace::thread(), &words);
         eprintln!("[graphics] {line} not served, callers {}", callers());
+        if kind == LIST_KIND && n == trace::BARRIER_LIKE {
+            for line in trace::barrier_lines(args[0] as u32, args[1] as u64, trace::read) {
+                eprintln!("[graphics] frame {frame}: list {this:#x} method {n} {line}");
+            }
+        }
         if kind == LIST_KIND && is_kind(this as *const c_void, LIST_KIND) && seen.with_fields(n) {
             // SAFETY: a list this module made, alive for the process.
             let fields = set_fields(&fields_of(unsafe { &*(this as *const Object) }));

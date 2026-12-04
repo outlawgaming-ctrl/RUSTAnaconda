@@ -67,6 +67,14 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
     /// resource, mapped in the run's address map, or says why not.
     fn commit(&self, address: u64, len: u64) -> Result<(), String>;
 
+    /// The base and length of the committed region that holds `address`,
+    /// for the log; `None` when no commit holds it or this GPU tracks
+    /// none. Opens nothing.
+    fn region(&self, address: u64) -> Option<(u64, u64)> {
+        let _ = address;
+        None
+    }
+
     /// Makes a host graphics pipeline of `pipeline`'s draw entries
     /// (docs/shader-draw-form.md §8 step 6) and gives its number, the same
     /// number for the same description, or says why not; `None` when this

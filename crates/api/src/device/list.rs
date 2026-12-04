@@ -231,8 +231,16 @@ fn draw(on: bool, this: *const List, words: Words) -> u32 {
     let [vertices, instances, start_vertex, start_instance] = [0, 1, 2, 3].map(|i| words[i] as u32);
     let mut dump = None;
     let status = record(on, this, DRAW_INSTANCED, words, |r| {
-        dump =
-            recorded::dump::draw_dump(&DUMPS, r, vertices, instances, start_vertex, start_instance);
+        let region = |address| with_run(|run| run.gpu()?.region(address)).flatten();
+        dump = recorded::dump::draw_dump(
+            &DUMPS,
+            r,
+            vertices,
+            instances,
+            start_vertex,
+            start_instance,
+            region,
+        );
         Some(Command::Draw {
             vertices,
             instances,
@@ -246,7 +254,31 @@ fn draw(on: bool, this: *const List, words: Words) -> u32 {
             eprintln!("[graphics] frame {frame}: list {:#x} {line}", this as usize);
         }
     }
+    root_view_bytes(trace::frame());
     status
+}
+
+/// Bytes logged behind each dumped root view address.
+const ROOT_VIEW_BYTES: usize = 64;
+
+/// In a frame logged in order, the bytes behind each dumped root view
+/// address not yet logged in it, so the runs can tell what a view reads
+/// and whether it changes between frames.
+fn root_view_bytes(frame: u64) {
+    if !trace::ORDER_FRAMES.contains(&frame) {
+        return;
+    }
+    let views = DUMPS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .unshown_views(frame);
+    for address in views {
+        let bytes = trace::read(address, ROOT_VIEW_BYTES);
+        eprintln!(
+            "[graphics] frame {frame}: root view {}",
+            trace::pointee(address, bytes.as_deref())
+        );
+    }
 }
 
 handler!(
