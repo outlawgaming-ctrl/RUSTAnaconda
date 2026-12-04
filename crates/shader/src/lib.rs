@@ -14,6 +14,15 @@
 //! interpreter refuses. Its tests run the same programs on both and compare
 //! every register.
 //!
+//! Single-float arithmetic is lowered to integer operations on the bits:
+//! the shader uses no host float, so no compiler folding, host denormal
+//! mode or host rounding decides a result, and the interpreter, which
+//! uses the host's floats, is an independent check of it. Where the
+//! interpreter's own result is not established (a result that rounds, a
+//! reciprocal or root: `anaconda_wave::float::Basis`), the shader gives
+//! the same result and says so ([`Lowered::approximations`]); reading its
+//! outcome counts `Hatch::ShaderApproximate`.
+//!
 //! Each wave's registers are a run of dwords in one buffer ([`Layout`]). A
 //! wave that stopped did not do its work; reading its outcome counts
 //! `Hatch::ShaderStopped`.
@@ -44,6 +53,7 @@ pub use state::{memory_image, Layout, Slot, Stop};
 
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_rdna::ErrorKind;
+use anaconda_wave::float;
 use anaconda_wave::lanes::{
     BANK_LANES, DPP8_LANES, PERMLANE_SELECT_BITS, PERMUTE_LANE_BYTES, ROW_LANES,
 };
@@ -109,6 +119,8 @@ pub struct Lowered {
     program: String,
     /// Why the shader stops, by status number less one.
     reasons: Vec<Stop>,
+    /// The instructions lowered whose results are not established.
+    approximate: Vec<&'static str>,
     step_limit: u32,
 }
 
@@ -178,8 +190,17 @@ fn lowered(program: &[u32], step_limit: u32, launched: usize) -> Lowered {
         ("NO_BOUND", NO_BOUND as usize),
         ("RAW_DWORDS", RAW_DWORDS as usize),
         ("BASE_HIGH", BASE_HIGH as usize),
+        ("FLOAT_LESS", usize::from(float::LESS)),
+        ("FLOAT_EQUAL", usize::from(float::EQUAL)),
+        ("FLOAT_GREATER", usize::from(float::GREATER)),
+        ("FLOAT_UNORDERED", usize::from(float::UNORDERED)),
+        ("FLOAT_ANY_RELATION", usize::from(float::ANY_RELATION)),
     ] {
         let _ = writeln!(text, "static const uint {name} = {value}u;");
+    }
+    // A float refusal's number in the shader is its place in the list.
+    for (number, (name, _)) in (1..).zip(float::REFUSALS) {
+        let _ = writeln!(text, "static const uint {name} = {number}u;");
     }
     let mut program = String::from(PRELUDE);
     program += &emitter.tables;
@@ -202,6 +223,7 @@ fn lowered(program: &[u32], step_limit: u32, launched: usize) -> Lowered {
         layout,
         cost: emitter.cost,
         reasons: emitter.reasons,
+        approximate: emitter.approximate,
         step_limit,
     }
 }
@@ -313,6 +335,24 @@ impl Lowered {
         &self.reasons
     }
 
+    /// The mnemonic of each instruction lowered whose result is not
+    /// established: one that rounds, on the assumption that the console
+    /// rounds to nearest even, or a reciprocal or root, which runs as a
+    /// stand-in for the console's (`anaconda_wave::float::Basis`). Empty
+    /// for a program that is exact.
+    pub fn approximations(&self) -> &[&'static str] {
+        &self.approximate
+    }
+
+    /// Counts a shader with [`approximations`](Lowered::approximations)
+    /// in `tally` as `Hatch::ShaderApproximate`: once each time an outcome
+    /// is read, whether or not the wave or draw ran one of them.
+    pub(crate) fn count_approximate(&self, tally: &HatchTally) {
+        if !self.approximate.is_empty() {
+            tally.add(Hatch::ShaderApproximate);
+        }
+    }
+
     /// [`stops`](Lowered::stops) counted by what stops the wave: the
     /// mnemonic of an instruction that is refused or not lowered, or the
     /// kind of fault in the program. This is the list of what the
@@ -344,11 +384,14 @@ impl Lowered {
     /// How the wave whose `state` the shader left ran: the number of
     /// instructions, as `Wave64::run` gives it, or why the wave stopped.
     /// A stopped wave keeps the state the last completed instruction left,
-    /// and is counted in `tally` as `Hatch::ShaderStopped`.
+    /// and is counted in `tally` as `Hatch::ShaderStopped`. A wave of a
+    /// shader with [`approximations`](Lowered::approximations) is counted
+    /// as `Hatch::ShaderApproximate`.
     ///
     /// Panics when `state` is not one wave's state in this layout.
     pub fn outcome(&self, state: &[u32], tally: &HatchTally) -> Result<u64, Stop> {
         self.layout.check(state);
+        self.count_approximate(tally);
         let stop = match state[STATUS] {
             Status::ENDED => return Ok(u64::from(state[STEPS])),
             Status::STEP_LIMIT => Stop::Program(Error::StepLimit {
@@ -427,6 +470,116 @@ mod tests {
     }
 
     #[test]
+    fn each_outcome_read_of_a_shader_with_results_not_established_is_counted() {
+        /// `v_add_f32_e32 v1, v0, v2`, which rounds.
+        const FLOAT_ADD: u32 = 0x0602_0500;
+        /// `v_min_f32_e32 v1, v0, v2`, which is exact.
+        const FLOAT_MIN: u32 = 0x1e02_0500;
+        /// `s_cbranch_scc1 1`, over the add.
+        const SKIP_ONE: u32 = 0xbf85_0001;
+        let program = [SKIP_ONE, FLOAT_ADD, FLOAT_MIN, ENDPGM];
+        let rounds = lower(&program, STEP_LIMIT);
+        assert_eq!(rounds.approximations(), ["v_add_f32_e32"]);
+        let exact = lower(&[FLOAT_MIN, ENDPGM], STEP_LIMIT);
+        assert!(exact.approximations().is_empty());
+        // The float refusals a wave's values can bring are stops of both.
+        assert_eq!(rounds.stops().len(), 5, "{:?}", rounds.stops());
+        assert_eq!(exact.stops().len(), 3, "{:?}", exact.stops());
+
+        let tally = HatchTally::new();
+        let ended = left(&exact, Status::ENDED, 1, 2);
+        assert_eq!(exact.outcome(&ended, &tally), Ok(2));
+        assert_eq!(tally.get(Hatch::ShaderApproximate), 0);
+        // The count is of the shader, not of what a wave ran: a wave that
+        // branched over the add is counted too, and so is one that stopped.
+        let ended = left(&rounds, Status::ENDED, 3, 3);
+        assert_eq!(rounds.outcome(&ended, &tally), Ok(3));
+        assert_eq!(tally.get(Hatch::ShaderApproximate), 1);
+        assert_eq!(tally.get(Hatch::ShaderStopped), 0);
+        let stopped = left(&rounds, 1, 1, 1);
+        assert!(rounds.outcome(&stopped, &tally).is_err());
+        assert_eq!(tally.get(Hatch::ShaderApproximate), 2);
+        assert_eq!(tally.get(Hatch::ShaderStopped), 1);
+
+        // A draw's outcome is one read.
+        let lane = lower_lane(&program, STEP_LIMIT);
+        assert_eq!(lane.approximations(), ["v_add_f32_e32"]);
+        let none = vec![0; lane.draw_stop_slots()];
+        assert_eq!(lane.draw_outcome(&none, &tally), []);
+        assert_eq!(tally.get(Hatch::ShaderApproximate), 3);
+        assert_eq!(tally.get(Hatch::ShaderStopped), 1);
+    }
+
+    #[test]
+    fn a_float_instruction_is_lowered_to_its_function_modifiers_and_refusals() {
+        /// `v_fma_f32 v1, v0, v2, -|v3| ` and `v_add_f32_e64 v1, v0, v2
+        /// clamp`.
+        const FMA_NEG_ABS: [u32; 2] = [0xd54b_0401, 0x840e_0500];
+        const ADD_CLAMP: [u32; 2] = [0xd503_8001, 0x0002_0500];
+        /// `v_cmp_lt_f32_e32 vcc, v0, v2`.
+        const CMP_LT: u32 = 0x7c02_0500;
+        let program = [
+            FMA_NEG_ABS[0],
+            FMA_NEG_ABS[1],
+            ADD_CLAMP[0],
+            ADD_CLAMP[1],
+            CMP_LT,
+            ENDPGM,
+        ];
+        let lowered = lower(&program, STEP_LIMIT);
+        let hlsl = &lowered.hlsl;
+        // The third source with its modifiers; the clamp after the sum.
+        assert!(hlsl.contains("uint c = float_modified(ld("), "{hlsl}");
+        assert!(hlsl.contains(", true, true);"));
+        assert!(hlsl.contains("uint value = v_fma_f32(a, b, c, why);"));
+        assert!(hlsl.contains("value = float_clamp(value, why);"));
+        assert_eq!(hlsl.matches("float_clamp(value, why)").count(), 1);
+        assert!(hlsl.contains("if (float_compare(1u, a, b, why))"));
+        // Each instruction's last stop takes every code left: FLOAT_NAN
+        // by its number in the two sums, the clamp's and the compare's
+        // by none.
+        assert_eq!(hlsl.matches("if (why == 1u && refused == 0u)").count(), 2);
+        assert_eq!(hlsl.matches("if (why != 0u && refused == 0u)").count(), 3);
+        assert!(!hlsl.contains("if (why == 3u"));
+        // No host float anywhere in the shader's code.
+        let code: String = hlsl
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or_default())
+            .collect();
+        for float in ["float ", "float(", "asfloat", "asuint", "double", "half "] {
+            assert!(!code.contains(float), "{float}");
+        }
+        // The stops are the interpreter's refusals in its order: the
+        // fused sum's two, the clamped sum's three, the compare's one.
+        use anaconda_wave::float::{DENORMAL, NAN, SIGNED_ZERO};
+        let refusals: Vec<_> = lowered
+            .stops()
+            .iter()
+            .map(|stop| match stop {
+                Stop::Program(Error::Refused {
+                    offset, refusal, ..
+                }) => (*offset, *refusal),
+                other => panic!("{other}"),
+            })
+            .collect();
+        assert_eq!(
+            refusals,
+            [
+                (0, NAN),
+                (0, DENORMAL),
+                (2, NAN),
+                (2, DENORMAL),
+                (2, SIGNED_ZERO),
+                (4, DENORMAL),
+            ]
+        );
+        // The shader's numbers for them are their places in the list.
+        for (number, (name, _)) in (1..).zip(float::REFUSALS) {
+            assert!(hlsl.contains(&format!("static const uint {name} = {number}u;")));
+        }
+    }
+
+    #[test]
     fn only_what_the_program_reaches_is_lowered_and_only_its_vgprs_have_state() {
         // s_branch 1 over v_mov_b32 v9, 7 to v_mov_b32 v1, 7.
         let lowered = lower(&[0xbf82_0001, 0x7e12_0287, 0x7e02_0287, ENDPGM], STEP_LIMIT);
@@ -486,9 +639,9 @@ mod tests {
 
         // An instruction refused whatever the wave holds still stops first
         // for a lane that was not launched, as the interpreter does.
-        /// `v_add_f32_e32 v0, v1, v2`.
-        const FLOAT_ADD: u32 = 0x0600_0501;
-        let lane = lower_lane(&[FLOAT_ADD, ENDPGM], STEP_LIMIT);
+        /// `v_exp_f32_e32 v0, v1`.
+        const FLOAT_EXP: u32 = 0x7e00_4b01;
+        let lane = lower_lane(&[FLOAT_EXP, ENDPGM], STEP_LIMIT);
         let reasons = lane.stops().iter().map(|stop| match stop {
             Stop::Program(Error::Refused { refusal, .. }) => *refusal,
             other => panic!("{other}"),
@@ -505,18 +658,18 @@ mod tests {
 
     #[test]
     fn stops_are_counted_by_the_instruction_or_fault_that_makes_them() {
-        /// `v_add_f32_e32 v0, v1, v2`, which the interpreter refuses.
-        const FLOAT_ADD: u32 = 0x0600_0501;
+        /// `v_exp_f32_e32 v0, v1`, which the interpreter refuses.
+        const FLOAT_EXP: u32 = 0x7e00_4b01;
         /// No encoding has these high bits.
         const NO_ENCODING: u32 = 0xec44_60cd;
-        // Branches lead to each fault: two float adds, a word that does
+        // Branches lead to each fault: two float exponentials, a word that does
         // not decode and a branch outside.
         let program = [
             0xbf85_0002, // s_cbranch_scc1 2
-            FLOAT_ADD,
+            FLOAT_EXP,
             ENDPGM,
             0xbf85_0001, // s_cbranch_scc1 1
-            FLOAT_ADD,
+            FLOAT_EXP,
             0xbf85_0001, // s_cbranch_scc1 1
             NO_ENCODING,
             BRANCH_5,
@@ -525,7 +678,7 @@ mod tests {
         let counts: Vec<_> = lowered.stops_by_name().into_iter().collect();
         assert_eq!(
             counts,
-            [(BRANCH_OUTSIDE, 1), (UNDECODED, 1), ("v_add_f32_e32", 2)]
+            [(BRANCH_OUTSIDE, 1), (UNDECODED, 1), ("v_exp_f32_e32", 2)]
         );
         // No `s_endpgm`, and a literal the end cuts (`s_mov_b32 s0, lit`).
         const MOV_LITERAL: u32 = 0xbe80_03ff;

@@ -9,8 +9,9 @@ use std::fmt;
 pub enum Refusal {
     /// An opcode the interpreter does not run.
     Opcode,
-    /// A modifier it does not apply (SDWA, a VOP3 clamp, omod, op_sel, abs
-    /// or neg bit, a source modifier, GDS), named.
+    /// A modifier it does not apply (SDWA, a VOP3 omod or op_sel bit, a
+    /// clamp, abs or neg bit where the opcode is not a float one or has
+    /// no such modifier, a source modifier, GDS), named.
     Modifier(&'static str),
     /// An operand it does not model: trap temporaries, apertures, LDS
     /// direct, the POPS wave id, VGPR tuples.

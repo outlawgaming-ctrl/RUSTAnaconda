@@ -16,23 +16,36 @@
 //! checked against, so it is exact or it refuses: an opcode, modifier or
 //! operand it does not run, and any case whose hardware result is not
 //! established, stops the run with a [`Refusal`] naming the instruction.
+//! Two classes of single-float result are the exception, and are named
+//! so that a shader holding one is counted as approximate
+//! ([`float::Basis`]): results that round, which assume the console
+//! rounds to nearest even, and the reciprocal and roots, which run as a
+//! stand-in for the console's (correctly rounded, but for `v_rsq_f32`,
+//! the reciprocal of the rounded root).
 //!
 //! It runs the instructions around the wave operations: the scalar ALU and
 //! compares on 32- and 64-bit values, program control, and the 32-bit
 //! integer vector ALU, the pack of two single floats into half floats, a
 //! pixel shader's read of a flat attribute ([`input`]) and exports
-//! ([`export`]).
-//! Floating-point arithmetic, 16- and 64-bit vector
-//! operations, memory other than a scalar buffer load and the vertex fetch
-//! `buffer_load_dwordx3`/`x4` ([`memory`]) and SDWA
-//! are refused for now.
+//! ([`export`]). Of single-float arithmetic ([`float`]) it runs sums,
+//! products, the fused multiply-add, minimum, maximum and median, the
+//! roundings to a whole number, the fraction, the conversions to and from
+//! 32-bit integers, the 16 compares, the reciprocal and the roots, with
+//! the abs, neg and clamp modifiers of VOP3, for the values whose result
+//! does not depend on the console's float mode: a NaN, a denormal and a
+//! few more cases are refused by value.
+//! The other float opcodes (the legacy ones, the transcendentals,
+//! `v_cmp_class_f32`, half and double floats), the omod modifier, 16- and
+//! 64-bit vector operations, memory other than a scalar buffer load and
+//! the vertex fetch `buffer_load_dwordx3`/`x4` ([`memory`]) and SDWA are
+//! refused for now.
 //!
 //! Each instruction reads all its sources before it writes anything, as one
 //! wave64 instruction does, so a half never sees the other half's results
 //! of the same instruction.
 //!
 //! The rules it runs by are public ([`access`], [`scalar`], [`vector`],
-//! [`lanes`], [`input`], [`export`], [`memory`], [`launch`]): what an operand names, the opcode tables and the lane a
+//! [`float`], [`lanes`], [`input`], [`export`], [`memory`], [`launch`]): what an operand names, the opcode tables and the lane a
 //! cross-lane operation reads. `anaconda-shader` lowers by them, so the
 //! shaders and their reference cannot come to differ on a rule.
 
@@ -41,6 +54,7 @@
 pub mod access;
 mod error;
 pub mod export;
+pub mod float;
 pub mod input;
 pub mod lanes;
 pub mod launch;
@@ -265,13 +279,15 @@ impl Wave64 {
     /// it, which leaves only the refusals that depend on the wave's values
     /// ([`lanes::DPP8_INACTIVE_SOURCE`], [`lanes::PERMUTE_ACROSS_HALVES`],
     /// [`vector::MASK_BIT_OF_DISABLED_LANE`], [`vector::PACKED_NAN`],
+    /// those of float arithmetic ([`float::REFUSALS`]),
     /// [`input::NOT_THE_PRIM_MASK`], [`export::REPEATED`],
     /// [`memory::DESCRIPTOR`] and [`memory::NOT_GIVEN`]), and those of a
     /// wave not launched whole ([`launch`]), which come before any other.
     ///
-    /// The first five need an active lane and [`export::REPEATED`] an
-    /// earlier export, so running `inst` on a new wave finds exactly the
-    /// others; a scalar or lane load is asked for its own.
+    /// The first four, float arithmetic's and the prim mask's need an
+    /// active lane and [`export::REPEATED`] an earlier export, so running
+    /// `inst` on a new wave finds exactly the others; a scalar or lane
+    /// load is asked for its own.
     pub fn refusal(inst: &Instruction) -> Option<Refusal> {
         match inst.encoding {
             // A scalar load reads its descriptor whatever EXEC holds.

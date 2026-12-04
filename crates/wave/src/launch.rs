@@ -95,7 +95,8 @@ pub fn crosses(inst: &Instruction) -> bool {
 /// Whether `inst` reads EXEC or VCC, or whether one is zero, as a number:
 /// as a scalar source of anything but a mask-to-mask operation, or as the
 /// value a vector instruction gives every lane. A carry-in or select mask
-/// is read by lane, and is not one.
+/// is read by lane, and is not one; a float opcode's third source is a
+/// value like the first two.
 pub fn reads_mask_as_number(inst: &Instruction) -> bool {
     use Register::{ExecHi, ExecLo, VccHi, VccLo};
     let is_mask = |source| matches!(source, Source::Register(ExecLo | ExecHi | VccLo | VccHi));
@@ -113,7 +114,12 @@ pub fn reads_mask_as_number(inst: &Instruction) -> bool {
                 .any(|(source, _)| is_test(source) || !mask_to_mask && is_mask(source))
         }
         Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 => {
-            let given = sources.iter().take(MASK_SOURCE);
+            // A float opcode's third source is a value too.
+            let values = match lanewise(base_name(inst.info.name)) {
+                Some((Lanewise::Float(_), _)) => sources.len(),
+                _ => MASK_SOURCE,
+            };
+            let given = sources.iter().take(values);
             given.into_iter().any(|op| {
                 matches!(LaneSource::of(inst, op), Ok(LaneSource::Scalar(s)) if is_mask(s) || is_test(s))
             })

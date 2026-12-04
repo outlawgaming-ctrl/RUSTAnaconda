@@ -17,7 +17,7 @@ use crate::launch::{
 use crate::memory::{Memory, DESCRIPTOR, NOT_GIVEN, NO_BOUND, RAW_DWORDS};
 use crate::scalar::PURE;
 use crate::vector::{plain, COMPARES, LANEWISE, PACKED_NAN};
-use crate::{base_name, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES};
+use crate::{base_name, float, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES};
 use anaconda_rdna::{decode_wave, ErrorKind, Instruction, Modifiers, Wave};
 
 /// One instruction: its text and its words.
@@ -2000,6 +2000,25 @@ fn every_table_opcode_has_a_case() {
         let name = format!("v_cmp_{condition}");
         assert!(lanewise.contains(&name), "{name}");
     }
+    // The float opcodes have cases of their own, in both encodings where
+    // the opcode has two.
+    let float_cases = FLOAT_CASES
+        .iter()
+        .map(|case| case.0 .0.split_whitespace().next().unwrap());
+    let float_cases: Vec<&str> = float_cases.collect();
+    for (name, _) in float::OPS {
+        let both = ["_e32", "_e64"].map(|encoding| format!("{name}{encoding}"));
+        let cased =
+            float_cases.contains(name) || both.iter().all(|n| float_cases.contains(&n.as_str()));
+        assert!(cased, "{name}");
+    }
+    let compares = names(&mut FLOAT_COMPARES.into_iter());
+    for condition in float::COMPARES {
+        for prefix in ["v_cmp", "v_cmpx"] {
+            let name = format!("{prefix}_{condition}");
+            assert_eq!(compares.iter().filter(|n| **n == name).count(), 2, "{name}");
+        }
+    }
     for (name, _) in PURE {
         assert!(scalar.iter().any(|n| n == name), "{name}");
     }
@@ -2185,6 +2204,652 @@ fn constants_read_at_their_operand_width() {
     ));
 }
 
+// --- Single floats -----------------------------------------------------------
+
+/// 1.5, 2.5 and 0.5, and a few more floats the cases use.
+const F1_5: u32 = 0x3fc0_0000;
+const F2_5: u32 = 0x4020_0000;
+const F0_5: u32 = 0x3f00_0000;
+const F1: u32 = 0x3f80_0000;
+const F4: u32 = 0x4080_0000;
+const MINUS: u32 = 0x8000_0000;
+const INFINITE: u32 = 0x7f80_0000;
+/// The largest denormal.
+const DENORMAL_FLOAT: u32 = 0x007f_ffff;
+/// What VCC's low dword holds in the float cases: 2.5, for the lines that
+/// read it as a value.
+const VCC_FLOAT: u32 = F2_5;
+
+/// A float instruction with values of one lane and what it gives: v0, v2
+/// and v3 hold the three values, and so does v1 for the last, which
+/// `v_fmac_f32` reads; the result is v1's, or a refusal.
+type FloatCase = (Line, &'static [([u32; 3], Result<u32, Refusal>)]);
+
+/// The results IEEE arithmetic gives, worked out by hand.
+const FLOAT_CASES: &[FloatCase] = &[
+    (
+        ("v_add_f32_e32 v1, v0, v2", &[0x06020500]),
+        &[
+            ([F1_5, F2_5, 0], Ok(F4)),
+            ([INFINITE, INFINITE | MINUS, 0], Err(float::NAN)),
+            ([NAN, F1, 0], Err(float::NAN)),
+            ([F1, DENORMAL_FLOAT, 0], Err(float::DENORMAL)),
+        ],
+    ),
+    (
+        ("v_sub_f32_e32 v1, v0, v2", &[0x08020500]),
+        &[([F1_5, F2_5, 0], Ok(F1 | MINUS))],
+    ),
+    (
+        ("v_subrev_f32_e32 v1, v0, v2", &[0x0a020500]),
+        &[([F1_5, F2_5, 0], Ok(F1))],
+    ),
+    (
+        ("v_mul_f32_e32 v1, v0, v2", &[0x10020500]),
+        &[
+            ([F1_5, F2_5, 0], Ok(0x4070_0000)),
+            // 2^-126 * 0.5 is too small for a normal float.
+            ([0x0080_0000, F0_5, 0], Err(float::DENORMAL)),
+        ],
+    ),
+    (
+        ("v_min_f32_e32 v1, v0, v2", &[0x1e020500]),
+        &[
+            ([F1_5, F2_5, 0], Ok(F1_5)),
+            ([0, MINUS, 0], Err(float::SIGNED_ZERO)),
+        ],
+    ),
+    (
+        ("v_max_f32_e32 v1, v0, v2", &[0x20020500]),
+        &[([F1_5, F2_5, 0], Ok(F2_5))],
+    ),
+    // 1.5 * 2.5 + 0.5 = 4.25, the 0.5 from the destination.
+    (
+        ("v_fmac_f32_e32 v1, v0, v2", &[0x56020500]),
+        &[
+            ([F1_5, F2_5, F0_5], Ok(0x4088_0000)),
+            ([F1_5, F2_5, NAN], Err(float::NAN)),
+        ],
+    ),
+    (
+        ("v_cvt_f32_i32_e32 v1, v0", &[0x7e020b00]),
+        &[([0xffff_ffff, 0, 0], Ok(F1 | MINUS))],
+    ),
+    // 2^32 - 1 rounds to 2^32.
+    (
+        ("v_cvt_f32_u32_e32 v1, v0", &[0x7e020d00]),
+        &[([0xffff_ffff, 0, 0], Ok(0x4f80_0000))],
+    ),
+    (
+        ("v_cvt_u32_f32_e32 v1, v0", &[0x7e020f00]),
+        &[
+            ([F2_5, 0, 0], Ok(2)),
+            ([F1 | MINUS, 0, 0], Err(float::OUT_OF_RANGE)),
+        ],
+    ),
+    (
+        ("v_cvt_i32_f32_e32 v1, v0", &[0x7e021100]),
+        &[
+            ([F2_5 | MINUS, 0, 0], Ok(0xffff_fffe)),
+            ([NAN, 0, 0], Err(float::NAN)),
+        ],
+    ),
+    (
+        ("v_fract_f32_e32 v1, v0", &[0x7e024100]),
+        &[
+            ([F2_5, 0, 0], Ok(F0_5)),
+            // 1 - 2^-30 rounds to 1.
+            ([0xb180_0000, 0, 0], Err(float::FRACT_ONE)),
+        ],
+    ),
+    (
+        ("v_trunc_f32_e32 v1, v0", &[0x7e024300]),
+        &[([F2_5 | MINUS, 0, 0], Ok(0xc000_0000))],
+    ),
+    (
+        ("v_ceil_f32_e32 v1, v0", &[0x7e024500]),
+        &[([F2_5, 0, 0], Ok(0x4040_0000))],
+    ),
+    (
+        ("v_rndne_f32_e32 v1, v0", &[0x7e024700]),
+        &[([F2_5, 0, 0], Ok(0x4000_0000))],
+    ),
+    (
+        ("v_floor_f32_e32 v1, v0", &[0x7e024900]),
+        &[([F2_5 | MINUS, 0, 0], Ok(0xc040_0000))],
+    ),
+    (
+        ("v_rcp_f32_e32 v1, v0", &[0x7e025500]),
+        &[([0x4000_0000, 0, 0], Ok(F0_5))],
+    ),
+    (
+        ("v_rcp_iflag_f32_e32 v1, v0", &[0x7e025700]),
+        &[([F4, 0, 0], Ok(0x3e80_0000))],
+    ),
+    (
+        ("v_rsq_f32_e32 v1, v0", &[0x7e025d00]),
+        &[([F4, 0, 0], Ok(F0_5))],
+    ),
+    (
+        ("v_sqrt_f32_e32 v1, v0", &[0x7e026700]),
+        &[
+            ([F4, 0, 0], Ok(0x4000_0000)),
+            ([F1 | MINUS, 0, 0], Err(float::NAN)),
+        ],
+    ),
+    (
+        ("v_add_f32_e64 v1, v0, v2", &[0xd5030001, 0x00020500]),
+        &[([F1_5, F2_5, 0], Ok(F4))],
+    ),
+    (
+        ("v_sub_f32_e64 v1, v0, v2", &[0xd5040001, 0x00020500]),
+        &[([F1_5, F2_5, 0], Ok(F1 | MINUS))],
+    ),
+    (
+        ("v_subrev_f32_e64 v1, v0, v2", &[0xd5050001, 0x00020500]),
+        &[([F1_5, F2_5, 0], Ok(F1))],
+    ),
+    (
+        ("v_mul_f32_e64 v1, v0, v2", &[0xd5080001, 0x00020500]),
+        &[([F1_5, F2_5, 0], Ok(0x4070_0000))],
+    ),
+    (
+        ("v_min_f32_e64 v1, v0, v2", &[0xd50f0001, 0x00020500]),
+        &[([F1_5, F2_5, 0], Ok(F1_5))],
+    ),
+    (
+        ("v_max_f32_e64 v1, v0, v2", &[0xd5100001, 0x00020500]),
+        &[([F1_5, F2_5, 0], Ok(F2_5))],
+    ),
+    (
+        ("v_fmac_f32_e64 v1, v0, v2", &[0xd52b0001, 0x00020500]),
+        &[([F1_5, F2_5, F0_5], Ok(0x4088_0000))],
+    ),
+    (
+        ("v_cvt_f32_i32_e64 v1, v0", &[0xd5850001, 0x00000100]),
+        &[([0xffff_ffff, 0, 0], Ok(F1 | MINUS))],
+    ),
+    (
+        ("v_cvt_f32_u32_e64 v1, v0", &[0xd5860001, 0x00000100]),
+        &[([0xffff_ffff, 0, 0], Ok(0x4f80_0000))],
+    ),
+    (
+        ("v_cvt_u32_f32_e64 v1, v0", &[0xd5870001, 0x00000100]),
+        &[([F2_5, 0, 0], Ok(2))],
+    ),
+    (
+        ("v_cvt_i32_f32_e64 v1, v0", &[0xd5880001, 0x00000100]),
+        &[([F2_5 | MINUS, 0, 0], Ok(0xffff_fffe))],
+    ),
+    (
+        ("v_fract_f32_e64 v1, v0", &[0xd5a00001, 0x00000100]),
+        &[([F2_5, 0, 0], Ok(F0_5))],
+    ),
+    (
+        ("v_trunc_f32_e64 v1, v0", &[0xd5a10001, 0x00000100]),
+        &[([F2_5 | MINUS, 0, 0], Ok(0xc000_0000))],
+    ),
+    (
+        ("v_ceil_f32_e64 v1, v0", &[0xd5a20001, 0x00000100]),
+        &[([F2_5, 0, 0], Ok(0x4040_0000))],
+    ),
+    (
+        ("v_rndne_f32_e64 v1, v0", &[0xd5a30001, 0x00000100]),
+        &[([F2_5, 0, 0], Ok(0x4000_0000))],
+    ),
+    (
+        ("v_floor_f32_e64 v1, v0", &[0xd5a40001, 0x00000100]),
+        &[([F2_5 | MINUS, 0, 0], Ok(0xc040_0000))],
+    ),
+    (
+        ("v_rcp_f32_e64 v1, v0", &[0xd5aa0001, 0x00000100]),
+        &[([0x4000_0000, 0, 0], Ok(F0_5))],
+    ),
+    (
+        ("v_rcp_iflag_f32_e64 v1, v0", &[0xd5ab0001, 0x00000100]),
+        &[([F4, 0, 0], Ok(0x3e80_0000))],
+    ),
+    (
+        ("v_rsq_f32_e64 v1, v0", &[0xd5ae0001, 0x00000100]),
+        &[([F4, 0, 0], Ok(F0_5))],
+    ),
+    (
+        ("v_sqrt_f32_e64 v1, v0", &[0xd5b30001, 0x00000100]),
+        &[([F4, 0, 0], Ok(0x4000_0000))],
+    ),
+    (
+        ("v_fma_f32 v1, v0, v2, v3", &[0xd54b0001, 0x040e0500]),
+        &[
+            ([F1_5, F2_5, F0_5], Ok(0x4088_0000)),
+            // Rounded once: a product rounded first gives 0 for
+            // (1 + 2^-23)^2 - (1 + 2^-22), which is 2^-46.
+            ([0x3f80_0001, 0x3f80_0001, 0xbf80_0002], Ok(0x2880_0000)),
+            ([F1, F1, DENORMAL_FLOAT], Err(float::DENORMAL)),
+        ],
+    ),
+    (
+        ("v_min3_f32 v1, v0, v2, v3", &[0xd5510001, 0x040e0500]),
+        &[([F1_5, F2_5, F0_5], Ok(F0_5))],
+    ),
+    (
+        ("v_max3_f32 v1, v0, v2, v3", &[0xd5540001, 0x040e0500]),
+        &[([F1_5, F2_5, F0_5], Ok(F2_5))],
+    ),
+    (
+        ("v_med3_f32 v1, v0, v2, v3", &[0xd5570001, 0x040e0500]),
+        &[
+            ([F1_5, F2_5, F0_5], Ok(F1_5)),
+            ([F1_5, 0, MINUS], Err(float::SIGNED_ZERO)),
+        ],
+    ),
+    // Source modifiers: the absolute value, then the negation.
+    (
+        ("v_add_f32_e64 v1, |v0|, v2", &[0xd5030101, 0x00020500]),
+        &[([F1_5 | MINUS, F2_5, 0], Ok(F4))],
+    ),
+    (
+        ("v_add_f32_e64 v1, v0, -v2", &[0xd5030001, 0x40020500]),
+        &[([F1_5, F2_5, 0], Ok(F1 | MINUS))],
+    ),
+    (
+        ("v_add_f32_e64 v1, -|v0|, -|v2|", &[0xd5030301, 0x60020500]),
+        &[([F1_5, F2_5 | MINUS, 0], Ok(F4 | MINUS))],
+    ),
+    // 1.5 * 2.5 - 0.5 = 3.25.
+    (
+        ("v_fma_f32 v1, v0, v2, -|v3|", &[0xd54b0401, 0x840e0500]),
+        &[([F1_5, F2_5, F0_5], Ok(0x4050_0000))],
+    ),
+    (
+        ("v_floor_f32_e64 v1, -|v0|", &[0xd5a40101, 0x20000100]),
+        &[([F2_5, 0, 0], Ok(0xc040_0000))],
+    ),
+    (
+        ("v_cvt_i32_f32_e64 v1, -v0", &[0xd5880001, 0x20000100]),
+        &[([F2_5, 0, 0], Ok(0xffff_fffe))],
+    ),
+    // A clamp to 0..1 comes last; a result of -0 has no established
+    // clamp.
+    (
+        ("v_add_f32_e64 v1, v0, v2 clamp", &[0xd5038001, 0x00020500]),
+        &[
+            ([F1_5, F2_5, 0], Ok(F1)),
+            ([F1_5 | MINUS, F2_5 | MINUS, 0], Ok(0)),
+            ([0x3e80_0000, 0x3e80_0000, 0], Ok(F0_5)),
+            ([F0_5, F0_5, 0], Ok(F1)),
+            ([MINUS, MINUS, 0], Err(float::SIGNED_ZERO)),
+            ([INFINITE, INFINITE | MINUS, 0], Err(float::NAN)),
+        ],
+    ),
+    (
+        ("v_mul_f32_e64 v1, v0, v2 clamp", &[0xd5088001, 0x00020500]),
+        &[
+            ([F1_5, F2_5, 0], Ok(F1)),
+            ([0, F2_5 | MINUS, 0], Err(float::SIGNED_ZERO)),
+        ],
+    ),
+    (
+        ("v_max_f32_e64 v1, v0, v2 clamp", &[0xd5108001, 0x00020500]),
+        &[
+            ([F1_5, F2_5, 0], Ok(F1)),
+            ([F1_5 | MINUS, F2_5 | MINUS, 0], Ok(0)),
+            ([0, MINUS, 0], Err(float::SIGNED_ZERO)),
+        ],
+    ),
+    (
+        ("v_fma_f32 v1, v0, v2, v3 clamp", &[0xd54b8001, 0x040e0500]),
+        &[([F1_5, F2_5, F0_5], Ok(F1))],
+    ),
+    (
+        ("v_fmac_f32_e64 v1, v0, v2 clamp", &[0xd52b8001, 0x00020500]),
+        &[([F1_5, F2_5 | MINUS, F0_5], Ok(0))],
+    ),
+    (
+        ("v_cvt_f32_i32_e64 v1, v0 clamp", &[0xd5858001, 0x00000100]),
+        &[
+            ([5, 0, 0], Ok(F1)),
+            ([1, 0, 0], Ok(F1)),
+            ([0, 0, 0], Ok(0)),
+            ([0xffff_ffff, 0, 0], Ok(0)),
+        ],
+    ),
+    // Constants and scalars as sources: 1.0 + 2.5; 1.5 times VCC's low
+    // dword, and plus it; the median of a value, 0 and 1.0.
+    (
+        ("v_add_f32_e64 v1, 1.0, v2", &[0xd5030001, 0x000204f2]),
+        &[([0, F2_5, 0], Ok(0x4060_0000))],
+    ),
+    (
+        ("v_fma_f32 v1, v0, vcc_lo, v3", &[0xd54b0001, 0x040cd500]),
+        &[([F1_5, 0, F0_5], Ok(0x4088_0000))],
+    ),
+    (
+        ("v_fma_f32 v1, v0, v2, vcc_lo", &[0xd54b0001, 0x01aa0500]),
+        &[([F1_5, F2_5, 0], Ok(0x40c8_0000))],
+    ),
+    (
+        ("v_med3_f32 v1, v0, 0, 1.0", &[0xd5570001, 0x03c90100]),
+        &[
+            ([F1_5, 0, 0], Ok(F1)),
+            ([F1_5 | MINUS, 0, 0], Ok(0)),
+            ([F0_5, 0, 0], Ok(F0_5)),
+        ],
+    ),
+];
+
+/// The lanes the float cases run in, one of each half.
+const FLOAT_LANES: [usize; 2] = [3, 40];
+
+/// A wave with lane `lane` alone active and `values` in it: v0, v2 and
+/// v3, and the third in v1 too.
+fn float_wave(lane: usize, [a, b, c]: [u32; 3]) -> Wave64 {
+    let mut wave = Wave64::new();
+    wave.exec = 1 << lane;
+    wave.vcc = u64::from(VCC_FLOAT);
+    set_pair(&mut wave, 4, UNTOUCHED_PAIR);
+    for reg in 0..4 {
+        fill(&mut wave, reg, |_| UNTOUCHED);
+    }
+    for (reg, value) in [(0, a), (2, b), (3, c), (1, c)] {
+        wave.set_vgpr(reg, lane, value);
+    }
+    wave
+}
+
+#[test]
+fn every_float_opcode_gives_the_ieee_result_or_its_refusal() {
+    for (line, cases) in FLOAT_CASES {
+        for (values, want) in *cases {
+            for lane in FLOAT_LANES {
+                let mut wave = float_wave(lane, *values);
+                let before = snapshot(&wave);
+                let ran = run(&mut wave, &[*line, ENDPGM]);
+                let at = format!("{} {values:#010x?} lane {lane}", line.0);
+                match want {
+                    Ok(result) => {
+                        ran.unwrap_or_else(|e| panic!("{at}: {e}"));
+                        expect(&wave, 1, |l| if l == lane { *result } else { UNTOUCHED });
+                    }
+                    Err(why) => {
+                        assert_eq!(refusal(ran), *why, "{at}");
+                        assert!(snapshot(&wave) == before, "{at}: wrote");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Every single-float compare, in the order of the conditions' numbers:
+/// `v_cmp` to VCC, `v_cmpx`, `v_cmp` to s[4:5] and `v_cmpx` as VOP3.
+const FLOAT_COMPARES: [Line; 64] = [
+    ("v_cmp_f_f32_e32 vcc, v0, v2", &[0x7c000500]),
+    ("v_cmp_lt_f32_e32 vcc, v0, v2", &[0x7c020500]),
+    ("v_cmp_eq_f32_e32 vcc, v0, v2", &[0x7c040500]),
+    ("v_cmp_le_f32_e32 vcc, v0, v2", &[0x7c060500]),
+    ("v_cmp_gt_f32_e32 vcc, v0, v2", &[0x7c080500]),
+    ("v_cmp_lg_f32_e32 vcc, v0, v2", &[0x7c0a0500]),
+    ("v_cmp_ge_f32_e32 vcc, v0, v2", &[0x7c0c0500]),
+    ("v_cmp_o_f32_e32 vcc, v0, v2", &[0x7c0e0500]),
+    ("v_cmp_u_f32_e32 vcc, v0, v2", &[0x7c100500]),
+    ("v_cmp_nge_f32_e32 vcc, v0, v2", &[0x7c120500]),
+    ("v_cmp_nlg_f32_e32 vcc, v0, v2", &[0x7c140500]),
+    ("v_cmp_ngt_f32_e32 vcc, v0, v2", &[0x7c160500]),
+    ("v_cmp_nle_f32_e32 vcc, v0, v2", &[0x7c180500]),
+    ("v_cmp_neq_f32_e32 vcc, v0, v2", &[0x7c1a0500]),
+    ("v_cmp_nlt_f32_e32 vcc, v0, v2", &[0x7c1c0500]),
+    ("v_cmp_tru_f32_e32 vcc, v0, v2", &[0x7c1e0500]),
+    ("v_cmpx_f_f32_e32 v0, v2", &[0x7c200500]),
+    ("v_cmpx_lt_f32_e32 v0, v2", &[0x7c220500]),
+    ("v_cmpx_eq_f32_e32 v0, v2", &[0x7c240500]),
+    ("v_cmpx_le_f32_e32 v0, v2", &[0x7c260500]),
+    ("v_cmpx_gt_f32_e32 v0, v2", &[0x7c280500]),
+    ("v_cmpx_lg_f32_e32 v0, v2", &[0x7c2a0500]),
+    ("v_cmpx_ge_f32_e32 v0, v2", &[0x7c2c0500]),
+    ("v_cmpx_o_f32_e32 v0, v2", &[0x7c2e0500]),
+    ("v_cmpx_u_f32_e32 v0, v2", &[0x7c300500]),
+    ("v_cmpx_nge_f32_e32 v0, v2", &[0x7c320500]),
+    ("v_cmpx_nlg_f32_e32 v0, v2", &[0x7c340500]),
+    ("v_cmpx_ngt_f32_e32 v0, v2", &[0x7c360500]),
+    ("v_cmpx_nle_f32_e32 v0, v2", &[0x7c380500]),
+    ("v_cmpx_neq_f32_e32 v0, v2", &[0x7c3a0500]),
+    ("v_cmpx_nlt_f32_e32 v0, v2", &[0x7c3c0500]),
+    ("v_cmpx_tru_f32_e32 v0, v2", &[0x7c3e0500]),
+    ("v_cmp_f_f32_e64 s[4:5], v0, v2", &[0xd4000004, 0x00020500]),
+    ("v_cmp_lt_f32_e64 s[4:5], v0, v2", &[0xd4010004, 0x00020500]),
+    ("v_cmp_eq_f32_e64 s[4:5], v0, v2", &[0xd4020004, 0x00020500]),
+    ("v_cmp_le_f32_e64 s[4:5], v0, v2", &[0xd4030004, 0x00020500]),
+    ("v_cmp_gt_f32_e64 s[4:5], v0, v2", &[0xd4040004, 0x00020500]),
+    ("v_cmp_lg_f32_e64 s[4:5], v0, v2", &[0xd4050004, 0x00020500]),
+    ("v_cmp_ge_f32_e64 s[4:5], v0, v2", &[0xd4060004, 0x00020500]),
+    ("v_cmp_o_f32_e64 s[4:5], v0, v2", &[0xd4070004, 0x00020500]),
+    ("v_cmp_u_f32_e64 s[4:5], v0, v2", &[0xd4080004, 0x00020500]),
+    (
+        "v_cmp_nge_f32_e64 s[4:5], v0, v2",
+        &[0xd4090004, 0x00020500],
+    ),
+    (
+        "v_cmp_nlg_f32_e64 s[4:5], v0, v2",
+        &[0xd40a0004, 0x00020500],
+    ),
+    (
+        "v_cmp_ngt_f32_e64 s[4:5], v0, v2",
+        &[0xd40b0004, 0x00020500],
+    ),
+    (
+        "v_cmp_nle_f32_e64 s[4:5], v0, v2",
+        &[0xd40c0004, 0x00020500],
+    ),
+    (
+        "v_cmp_neq_f32_e64 s[4:5], v0, v2",
+        &[0xd40d0004, 0x00020500],
+    ),
+    (
+        "v_cmp_nlt_f32_e64 s[4:5], v0, v2",
+        &[0xd40e0004, 0x00020500],
+    ),
+    (
+        "v_cmp_tru_f32_e64 s[4:5], v0, v2",
+        &[0xd40f0004, 0x00020500],
+    ),
+    ("v_cmpx_f_f32_e64 v0, v2", &[0xd410007e, 0x00020500]),
+    ("v_cmpx_lt_f32_e64 v0, v2", &[0xd411007e, 0x00020500]),
+    ("v_cmpx_eq_f32_e64 v0, v2", &[0xd412007e, 0x00020500]),
+    ("v_cmpx_le_f32_e64 v0, v2", &[0xd413007e, 0x00020500]),
+    ("v_cmpx_gt_f32_e64 v0, v2", &[0xd414007e, 0x00020500]),
+    ("v_cmpx_lg_f32_e64 v0, v2", &[0xd415007e, 0x00020500]),
+    ("v_cmpx_ge_f32_e64 v0, v2", &[0xd416007e, 0x00020500]),
+    ("v_cmpx_o_f32_e64 v0, v2", &[0xd417007e, 0x00020500]),
+    ("v_cmpx_u_f32_e64 v0, v2", &[0xd418007e, 0x00020500]),
+    ("v_cmpx_nge_f32_e64 v0, v2", &[0xd419007e, 0x00020500]),
+    ("v_cmpx_nlg_f32_e64 v0, v2", &[0xd41a007e, 0x00020500]),
+    ("v_cmpx_ngt_f32_e64 v0, v2", &[0xd41b007e, 0x00020500]),
+    ("v_cmpx_nle_f32_e64 v0, v2", &[0xd41c007e, 0x00020500]),
+    ("v_cmpx_neq_f32_e64 v0, v2", &[0xd41d007e, 0x00020500]),
+    ("v_cmpx_nlt_f32_e64 v0, v2", &[0xd41e007e, 0x00020500]),
+    ("v_cmpx_tru_f32_e64 v0, v2", &[0xd41f007e, 0x00020500]),
+];
+
+/// The relations of the ISA's condition numbers: bit 0 less, bit 1 equal,
+/// bit 2 greater, bit 3 unordered.
+const LESS: usize = 1;
+const EQUAL: usize = 2;
+const GREATER: usize = 4;
+const UNORDERED: usize = 8;
+
+/// Values of v0 and v2 with the relation they have, worked out by hand.
+const RELATED: [(u32, u32, usize); 8] = [
+    (F1_5, F2_5, LESS),
+    (F2_5 | MINUS, F1_5 | MINUS, LESS),
+    (F2_5, F2_5, EQUAL),
+    (0, MINUS, EQUAL),
+    (F2_5, F1_5, GREATER),
+    (INFINITE, F1, GREATER),
+    (NAN, F1, UNORDERED),
+    (F1, NAN | MINUS, UNORDERED),
+];
+
+#[test]
+fn every_float_compare_holds_for_the_relations_of_its_number() {
+    let conditions = float::COMPARES.len();
+    for (index, line) in FLOAT_COMPARES.into_iter().enumerate() {
+        let number = index % conditions;
+        let name = base_name(line.0.split_whitespace().next().unwrap());
+        let condition = float::COMPARES[number];
+        assert!(name.ends_with(&format!("_{condition}")), "{name}");
+        for (a, b, relation) in RELATED {
+            for lane in FLOAT_LANES {
+                let mut wave = float_wave(lane, [a, b, 0]);
+                // An inactive lane with the opposite answer is not read.
+                let other = (lane + 1) % LANES;
+                wave.set_vgpr(0, other, if relation == UNORDERED { F1 } else { NAN });
+                wave.set_vgpr(2, other, F1);
+                run(&mut wave, &[line, ENDPGM]).unwrap_or_else(|e| panic!("{}: {e}", line.0));
+                let holds = u64::from(number & relation != 0) << lane;
+                let (mut vcc, mut exec, mut s4) = (u64::from(VCC_FLOAT), 1 << lane, UNTOUCHED_PAIR);
+                match index / conditions {
+                    0 => vcc = holds,
+                    2 => s4 = holds,
+                    _ => exec = holds,
+                }
+                let at = format!("{} {a:#x} {b:#x} lane {lane}", line.0);
+                assert_eq!(wave.vcc, vcc, "{at}: VCC");
+                assert_eq!(wave.exec, exec, "{at}: EXEC");
+                assert_eq!(pair(&wave, 4), s4, "{at}: s[4:5]");
+            }
+        }
+        // A denormal is refused by every condition that reads its
+        // sources: all but the first and the last.
+        for values in [[DENORMAL_FLOAT, F1, 0], [F1, 1 | MINUS, 0]] {
+            let mut wave = float_wave(FLOAT_LANES[1], values);
+            let before = snapshot(&wave);
+            let ran = run(&mut wave, &[line, ENDPGM]);
+            if number == 0 || number == conditions - 1 {
+                ran.unwrap_or_else(|e| panic!("{}: {e}", line.0));
+            } else {
+                assert_eq!(refusal(ran), float::DENORMAL, "{}", line.0);
+                assert!(snapshot(&wave) == before, "{}: wrote", line.0);
+            }
+        }
+    }
+}
+
+const CMP_LT_ABS_NEG: Line = (
+    "v_cmp_lt_f32_e64 s[4:5], |v0|, -v2",
+    &[0xd4010104, 0x40020500],
+);
+
+#[test]
+fn a_float_compare_reads_its_sources_with_their_modifiers() {
+    // |-1.5| < -(-2.5), and 1.5 is not below -2.5.
+    for (a, b, holds) in [(F1_5 | MINUS, F2_5 | MINUS, 1), (F1_5, F2_5, 0)] {
+        let mut wave = float_wave(3, [a, b, 0]);
+        run(&mut wave, &[CMP_LT_ABS_NEG, ENDPGM]).unwrap();
+        assert_eq!(pair(&wave, 4), holds << 3, "{a:#x} {b:#x}");
+    }
+}
+
+/// `v_add_f32` with DPP (`quad_perm:[0,1,2,3]`): llvm-mc assembles it.
+const FLOAT_ADD_DPP: Line = (
+    "v_add_f32_dpp v1, v0, v2 quad_perm:[0,1,2,3] row_mask:0xf bank_mask:0xf",
+    &[0x060204fa, 0xff00e400],
+);
+const FMA_VCC_LO: Line = ("v_fma_f32 v1, v0, v2, vcc_lo", &[0xd54b0001, 0x01aa0500]);
+
+#[test]
+fn float_modifiers_not_applied_are_refused_whatever_the_wave_holds() {
+    let dpp = Refusal::Modifier("DPP on an opcode that refuses a value");
+    let cases: [(Line, Refusal); 10] = [
+        (FLOAT_ADD_DPP, dpp),
+        // A third source that names no value is refused before a lane
+        // runs.
+        (
+            ("v_fma_f32 v1, v0, v2, ttmp0", &[0xd54b0001, 0x01b20500]),
+            Refusal::Operand,
+        ),
+        // The hardware ignores omod under one float mode.
+        (
+            ("v_add_f32_e64 v1, v0, v2 mul:2", &[0xd5030001, 0x08020500]),
+            Refusal::Modifier("omod"),
+        ),
+        // A clamp of an integer result, and of a compare, where it asks
+        // for a signalling one.
+        (
+            ("v_cvt_i32_f32_e64 v1, v0 clamp", &[0xd5888001, 0x00000100]),
+            Refusal::Modifier("clamp"),
+        ),
+        (
+            (
+                "v_cmp_lt_f32_e64 s[4:5], v0, v2 clamp",
+                &[0xd4018004, 0x00020500],
+            ),
+            Refusal::Modifier("clamp"),
+        ),
+        // Bits the opcode has no modifier for, which the decoder takes
+        // and cannot print: neg and abs of an integer source, and abs of
+        // a third source the opcode has not.
+        (
+            ("v_cvt_f32_i32_e64 v1, v0", &[0xd5850001, 0x20000100]),
+            Refusal::Modifier("neg"),
+        ),
+        (
+            ("v_cvt_f32_i32_e64 v1, v0", &[0xd5850101, 0x00000100]),
+            Refusal::Modifier("abs"),
+        ),
+        (
+            ("v_add_f32_e64 v1, v0, v2", &[0xd5030401, 0x00020500]),
+            Refusal::Modifier("abs"),
+        ),
+        // Opcodes with no established result stay refused.
+        (
+            ("v_mul_legacy_f32_e32 v1, v0, v2", &[0x0e020500]),
+            Refusal::Opcode,
+        ),
+        (
+            ("v_exp_f32_e64 v1, v0", &[0xd5a50001, 0x00000100]),
+            Refusal::Opcode,
+        ),
+    ];
+    for (line, why) in cases {
+        assert_eq!(Wave64::refusal(&decoded(line)), Some(why), "{}", line.0);
+        let mut wave = float_wave(3, [F1_5, F2_5, F0_5]);
+        let before = snapshot(&wave);
+        assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), why, "{}", line.0);
+        assert!(snapshot(&wave) == before, "{}: wrote", line.0);
+    }
+    // A float opcode's third source is a value: a lane mask there is read
+    // as a number, which a wave not launched whole refuses.
+    assert!(reads_mask_as_number(&decoded(FMA_VCC_LO)));
+    let mut wave = float_wave(0, [F1_5, F2_5, 0]).alone(0);
+    assert_eq!(
+        refusal(run(&mut wave, &[FMA_VCC_LO, ENDPGM])),
+        MASK_AS_NUMBER
+    );
+}
+
+#[test]
+fn the_first_lane_to_refuse_names_the_stop() {
+    // Lane 5 has a denormal and lane 40 a NaN: the lower lane's refusal,
+    // though a NaN comes first within a lane.
+    let add: Line = ("v_add_f32_e32 v1, v0, v2", &[0x06020500]);
+    let mut wave = Wave64::new();
+    wave.exec = ALL_LANES;
+    fill(&mut wave, 0, |_| F1_5);
+    fill(&mut wave, 2, |_| F2_5);
+    wave.set_vgpr(0, 5, DENORMAL_FLOAT);
+    wave.set_vgpr(2, 40, NAN);
+    let before = snapshot(&wave);
+    assert_eq!(refusal(run(&mut wave, &[add, ENDPGM])), float::DENORMAL);
+    assert!(snapshot(&wave) == before, "wrote");
+    // With lane 5 inactive, lane 40's.
+    wave.exec = !(1 << 5);
+    assert_eq!(refusal(run(&mut wave, &[add, ENDPGM])), float::NAN);
+    // With neither, every lane left is written.
+    wave.exec = !(1 << 5 | 1 << 40);
+    run(&mut wave, &[add, ENDPGM]).unwrap();
+    expect(&wave, 1, |l| if l == 5 || l == 40 { 0 } else { F4 });
+}
+
 // --- Refusals --------------------------------------------------------------
 
 #[test]
@@ -2192,7 +2857,7 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
     let misaligned = Refusal::Unestablished("a misaligned SGPR tuple");
     let dpp16_source_mods = Refusal::Modifier("DPP16 source neg or abs");
     let cases: [(Line, Refusal); 25] = [
-        (("v_add_f32_e32 v0, v1, v2", &[0x06000501]), Refusal::Opcode),
+        (("v_exp_f32_e32 v0, v1", &[0x7e004b01]), Refusal::Opcode),
         (
             ("s_load_dword s0, s[0:1], null", &[0xf4000000, 0xfa000000]),
             Refusal::Opcode,
@@ -2434,14 +3099,10 @@ fn branches_and_falling_off_the_end_leave_the_program_with_an_error() {
 #[test]
 fn errors_name_the_instruction() {
     let mut wave = Wave64::new();
-    let error = run(
-        &mut wave,
-        &[NOP, ("v_add_f32_e32 v0, v1, v2", &[0x06000501])],
-    )
-    .unwrap_err();
+    let error = run(&mut wave, &[NOP, ("v_exp_f32_e32 v0, v1", &[0x7e004b01])]).unwrap_err();
     assert_eq!(
         error.to_string(),
-        "dword 1: v_add_f32_e32 v0, v1, v2: opcode not run by the reference interpreter"
+        "dword 1: v_exp_f32_e32 v0, v1: opcode not run by the reference interpreter"
     );
     let error = run(&mut wave, &[BRANCH_SELF]).unwrap_err();
     assert_eq!(
