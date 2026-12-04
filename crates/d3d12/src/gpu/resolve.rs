@@ -121,7 +121,7 @@ struct Inner {
     /// [`replay::PLACEHOLDER_FILL`] before its first draw
     /// (`ANACONDA_PLACEHOLDER_FILL`).
     fill: bool,
-    /// The textures filled so far.
+    /// The textures filled in this execute.
     filled: HashSet<TextureKey>,
 }
 
@@ -268,7 +268,8 @@ impl DrawResolver {
     }
 
     /// Fills each placeholder render target with [`replay::PLACEHOLDER_FILL`]
-    /// before the first draw made on it (`ANACONDA_PLACEHOLDER_FILL`), so
+    /// before the first draw made on it in each execute
+    /// (`ANACONDA_PLACEHOLDER_FILL`), so
     /// a capture shows which pixels the draws wrote. Only a placeholder
     /// draw's target is filled, so what it changes is already counted
     /// `Hatch::PlaceholderTexture`.
@@ -599,6 +600,9 @@ impl Resolve for DrawResolver {
             .map(|&(at, slots)| stops_reached(&inner.stops.read(at, slots)))
             .sum();
         inner.executes += 1;
+        // A placeholder target is filled again in the next execute, so a
+        // capture of any frame shows what that frame's draws wrote.
+        inner.filled.clear();
         let execute = inner.executes;
         inner.launch.free(execute);
         inner.stops.free(execute);

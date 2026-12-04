@@ -1083,7 +1083,9 @@ method is proven.
   flag, off by default (first-draw PR Q). Run 97 made 147 of description
   3's draws and captured an all-black target, which may be what they wrote
   or the texture's first contents. On, the resolver fills a placeholder
-  render target with opaque magenta before the first draw made on it, so
+  render target with opaque magenta before the first draw made on it in
+  each execute (first-draw PR S: run 99 filled it once a run, so no
+  captured frame after the first could show the fill), so
   a capture shows which pixels the draws wrote. Only a placeholder draw's
   target is filled, so what it changes is counted with those draws as
   `Hatch::PlaceholderTexture`. The pipeline's draw line also names the
