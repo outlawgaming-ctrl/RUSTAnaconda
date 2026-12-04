@@ -557,7 +557,7 @@ run 63, run 68, run 69, run 78 or run 83:
 | list 34 | `SetGraphicsRootSignature(root signature object)` (PC slot 30); call site read in run 68 |
 | list 35 | `SetComputeRootDescriptorTable(u32 index, u64 GPU descriptor handle)` (PC slot 31); call site read in run 78: one call, reached by two paths, the index a zero-extended byte, the handle a full 64-bit value, no other argument; the same function binds root views and constants through other slots, which tells the table from them; the index must be below 64 and, as a host-side guard, the table's first descriptor readable |
 | list 40 | `SetGraphicsRoot32BitConstants(u32 index, u32 count, *const u32, u32 offset)` (PC slot 36); call site read in run 83: one call site, the pre-draw flush, which passes the index and count as zero-extended bytes, a fixed context buffer, and the offset as a 32-bit 0 on the stack, skips the call for a count of 0 and does not read a result; 7 logged calls from five frames and two lists agree; served for offset 0 only, with a graphics root signature bound whose layout was read at its creation and whose parameter at the index is root constants holding at least the count (1 to 64); the constants are copied at the call; replay refuses a draw with root constants bound (`Unresolved::RootConstants`), as the replay's root signature has no constants parameter, counted `Hatch::DrawDropped` |
-| list 44 | a graphics root view, `(u32 index, u64 GPU virtual address)`; call site read in run 78: two arguments, the third register and the stack are leftovers; which kind of view it is (PC slot 40 would be a shader resource view) is the root signature's to say and is not proven, and the view's size is not passed, so the command is kind-neutral and a draw with one bound is refused; the index must be below 64 and the address not null |
+| list 44 | a graphics root view, `(u32 index, u64 GPU virtual address)`; call site read in run 78: two arguments, the third register and the stack are leftovers; the view's kind is the root signature's to say, so slot 44 records it from the bound graphics root signature's parameter at that index (§9.9 step 11, first-draw PR G), and records no kind when no graphics root signature is bound, its layout was not read, the index is past its parameters or the parameter there is not a root view; the view's size is not passed; the decode refuses a draw with a UAV or unknown-kind view bound (`Unresolved::RootView`) and passes CBV and SRV views to the host in `Draw.views`; the index must be below 64 and the address not null |
 | list 47 | `IASetIndexBuffer(*const D3D12_INDEX_BUFFER_VIEW or null)` (PC slot 43); call site read in run 78: one call site, which passes rdx only, null when no index buffer is set, else a view it builds of `{u64 address, u32 size, u32 format}`, the format R32_UINT (0x2a) for 4-byte indices and R16_UINT (0x39) otherwise, and does not read a result; runs 83, 84 and 86 logged 18 calls from three frames, all from that site: the null ones and 8 with a view, each an R16_UINT view of one buffer per run whose size is not 0; a null view is recorded as an unbind; a view is read once at the call and served for R16_UINT only, the one format with logged calls, a size above 0 and a buffer whose bytes lie inside one region the run's GPU memory tracks; an R32_UINT view and any other view stay unserved and mark the list |
 | list 48 | `IASetVertexBuffers(u32 start, u32 count, *const D3D12_VERTEX_BUFFER_VIEW)` (PC slot 44); call site read in run 69, which always starts at slot 0 and passes at least one packed view, so only that form is served |
 | list 50 | `OMSetRenderTargets(u32 count, *const CPU handle, BOOL single range, *const CPU handle or null)` (PC slot 46) |
@@ -599,7 +599,7 @@ still not served until its call site is read (§9.2 item 1). From slot 32 to
 | list 34 | PC 30 `SetGraphicsRootSignature` | **settled by run 62**: `(root signature object)`; **proven by run 68 call site** | Served. |
 | list 35 | PC 31 `SetComputeRootDescriptorTable` | `(u32, u64)` fits a root table, CBV, SRV or UAV alike; **proven by run 78 call site**: `(u32 index, u64 GPU descriptor handle)`; the title builds the table behind the handle, and binds root views and constants through other slots in the same function | Served. The root signature's parameter types. What the descriptors behind the handle hold. |
 | list 36 | PC 32 `SetGraphicsRootDescriptorTable` | **settled by run 62**: `(u32 index, u64 GPU descriptor handle)`; run 78 read both call sites: the same three arguments at each, the index set before the second site's call; not proven: every logged call comes from the first site (§9.2 item 2), and the size and layout of the table behind the handle are not known | A logged call from the second call site. The table's descriptor count and layout. The root signature's parameter types. |
-| list 44 | PC 40 `SetGraphicsRootShaderResourceView` | `(u32, u64)` fits a root table, CBV, SRV or UAV alike; **proven by run 78 call site**: `(u32 index, u64 GPU virtual address)`, the third register a leftover; the kind of view is not proven | Served as a kind-neutral root view. The root signature's parameter types, which give the kind. The view's byte size, which is not an argument. |
+| list 44 | PC 40 `SetGraphicsRootShaderResourceView` | `(u32, u64)` fits a root table, CBV, SRV or UAV alike; **proven by run 78 call site**: `(u32 index, u64 GPU virtual address)`, the third register a leftover; the kind of view is not proven | Served; the kind is recorded from the bound graphics root signature's parameter at the index, and none when no signature is bound, its layout was not read, the index is past its parameters or the parameter is not a root view (§9.9 step 11, first-draw PR G). The view's byte size, which is not an argument. |
 | list 47 | PC 43 `IASetIndexBuffer` | run 62 saw a null view only; run 68 read the call site, not proven; **proven by run 78 call site and run 83 calls**: `(*const D3D12_INDEX_BUFFER_VIEW or null)`, the view built at the site, with 8 logged calls passing one | Served for R16_UINT, the one format with logged calls; R32_UINT stays unserved and marks the list. A logged R32_UINT view. Whether the address names a host buffer the replay can bind. |
 | list 48 | PC 44 `IASetVertexBuffers` | **settled by run 62**: `(u32 start, u32 count, *const D3D12_VERTEX_BUFFER_VIEW)`; **proven by run 69 call site**: one call site, start always 0, the count is the number of non-null views, packed with no gap, never 0 at the call | Served, start-0 form only. |
 | list 50 | PC 46 `OMSetRenderTargets` | **settled by run 62**: `(u32 count, *const CPU handle, BOOL single range, *const CPU handle or null)` | Served; call site read in run 63. What the descriptors behind the handles are. |
@@ -786,8 +786,11 @@ method is proven.
   (the bytes are the title's). It refuses a draw with no topology set in
   its list, and by its own reason a draw under the console's rectangle
   list: D3D12 has none, and drawn as triangles it would cover half of each
-  rectangle. It refuses a draw with a graphics root view bound, whose kind
-  and size are not recorded, and every dispatch. A single range of more
+  rectangle. It refuses a draw with a graphics root view bound that is a
+  UAV or of unknown kind (`Unresolved::RootView`); CBV and SRV views pass
+  to the host in `Draw.views`, with the bound graphics root signature's id
+  in `Draw.root_signature` (§9.9 step 11, first-draw PR G). It refuses
+  every dispatch. A single range of more
   than one target is
   refused: only the api side knows the heap's increment.
 - What a recording cannot name yet comes from a resolver (`Resolve`): the
@@ -978,8 +981,10 @@ Runs happen on the owner's machine, and their logs stay out of git.
    command. Run 78's call sites added four slots: 14 records a `Dispatch`
    whose three counts are each 1 to 65535; 20 records a `Topology` for a
    triangle list or the console's rectangle list and leaves every other
-   value unserved; 35 records a `ComputeRootTable` and 44 a kind-neutral
-   `GraphicsRootView`, each with an index below 64. The same run proved
+   value unserved; 35 records a `ComputeRootTable` and 44 a
+   `GraphicsRootView` whose kind comes from the bound graphics root
+   signature's layout (step 11, first-draw PR G), each with an index below
+   64. The same run proved
    device method 70 for two buffer view forms: the checks and the host's
    32-byte record are pure (`anaconda_memory::list::view`), the handler
    is the device module's `view` child, and it is served only while lists
@@ -1094,11 +1099,13 @@ Runs happen on the owner's machine, and their logs stay out of git.
     - The queue's execute calls `execute` (step 11). The run summary
       prints no waited count yet.
     - In a run the resolver is `Unproven`. Every draw is refused: one with
-      no topology set, under the rectangle list or with a root view bound
-      by the decode, one with root constants bound, an indexed draw with no
-      index buffer bound or one too short for its indices, and every other
-      indexed draw because the resolver names no host index buffer; behind
-      that, no host
+      no topology set, under the rectangle list or with a UAV or
+      unknown-kind root view bound (`Unresolved::RootView`) by the decode,
+      while CBV and SRV views pass to the host in `Draw.views` (step 11,
+      first-draw PR G), one with root constants bound, an indexed draw
+      with no index buffer bound or one too short for its indices, and
+      every other indexed draw because the resolver names no host index
+      buffer; behind that, no host
       pipeline is looked up by description number, no view creation is
       served, so no handle names a host view, and the memory, launch and
       stop buffers are not built (steps 8 and 12; step 7 gave the memory
