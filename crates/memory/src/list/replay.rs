@@ -150,6 +150,9 @@ pub enum Unresolved {
     Layout,
     /// A barrier record whose resource the host names no resource for.
     Resource,
+    /// A barrier record that names part of its resource's subresources:
+    /// the host keeps one state for each resource, so it is not applied.
+    Range,
     /// A draw or clear while a resource is out of step ([`Stale`]): its
     /// target may be in an unknown state. Or a barrier record on an
     /// out-of-step resource, which the host would apply from the wrong
@@ -201,6 +204,7 @@ impl Unresolved {
         Unresolved::Compute,
         Unresolved::Layout,
         Unresolved::Resource,
+        Unresolved::Range,
         Unresolved::Barrier,
         Unresolved::TargetFormat,
         Unresolved::LaunchSgprs,
@@ -633,8 +637,13 @@ fn apply_barrier(record: &[u8], host: &mut dyn Host, stale: &mut Stale) -> Resul
         }
         return Err(Unresolved::Barrier);
     }
-    let applied = host_barrier(&barrier)
-        .ok_or(Unresolved::Layout)
+    let whole = if barrier.whole() {
+        Ok(barrier)
+    } else {
+        Err(Unresolved::Range)
+    };
+    let applied = whole
+        .and_then(|barrier| host_barrier(&barrier).ok_or(Unresolved::Layout))
         .and_then(|kind| {
             host.barrier(&Barrier {
                 resource: barrier.resource,
@@ -1212,6 +1221,23 @@ mod tests {
         tally.add(Unresolved::Marked);
         let reasons: Vec<_> = tally.reasons().collect();
         assert_eq!(reasons, [(Unresolved::Marked, 1), (Unresolved::Barrier, 2)]);
+    }
+
+    #[test]
+    fn a_record_on_part_of_a_resource_is_not_applied_and_leaves_it_out_of_step() {
+        let mut r = bound();
+        let mut part = TextureBarrier::of_record(&record(RESOURCE, [6, 2])).unwrap();
+        part.range = [0, 0, 0, 0, 0, 0];
+        let span = r.copy(&part.to_record()).unwrap();
+        r.push(Command::Barrier(span));
+        r.push(DRAW);
+        let mut host = Fake::default();
+        let mut stale = Stale::default();
+        let executed = super::replay(&[&r], &mut host, &mut stale);
+        assert_eq!(executed.barriers_refused.of(Unresolved::Range), 1);
+        assert_eq!(executed.draws_refused.of(Unresolved::Barrier), 1);
+        assert!(host.barriers.is_empty());
+        assert_eq!(stale.left().collect::<Vec<_>>(), [(RESOURCE, 6)]);
     }
 
     #[test]
