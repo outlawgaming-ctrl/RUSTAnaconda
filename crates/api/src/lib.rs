@@ -67,6 +67,7 @@ mod storage;
 mod threads;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod user;
+mod video;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod xasync;
 mod xmem;
@@ -430,6 +431,7 @@ pub fn table<'a>(dlls: impl IntoIterator<Item = &'a ImportDll>) -> HostTable {
     network::serve(&mut table, dlls.iter().copied());
     com::serve(&mut table, dlls.iter().copied());
     audio::serve(&mut table, dlls.iter().copied());
+    video::serve(&mut table, dlls.iter().copied());
     xmem::serve(&mut table, dlls.iter().copied());
     root_signature::serve(&mut table, dlls.iter().copied());
     bvh::serve(&mut table, dlls.iter().copied());

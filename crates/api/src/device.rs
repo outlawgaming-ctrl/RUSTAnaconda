@@ -128,11 +128,28 @@ const CREATE_COMMITTED_RESOURCE_PC: usize = 27;
 /// call site): `(destination, plane, subresource, source, row pitch, slice
 /// pitch)`.
 const COPY_INTO_SUBRESOURCE: usize = 8;
+/// A texture computer's texel offset (`this`, then its register arguments,
+/// all 0 in run 83: the first subresource, texel 0, 0): 0 bytes, exact for
+/// that texel in every layout.
+// shortcut: any other texel also answers 0, counted and logged; compute it
+// from `footprint` (rows layout) when a run shows one.
+extern "win64" fn texel_offset(_this: *const TextureComputer, a: u64, b: u64, c: u64) -> u64 {
+    if (a, b, c) != (0, 0, 0) {
+        with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+        eprintln!("[graphics] texture computer texel offset not answered: {a:#x}, {b:#x}, {c:#x}; 0 given");
+    }
+    0
+}
+
 /// A texture computer's tiled-resource query (run 47's call site): D3D12's
 /// `GetResourceTiling` without its resource, `(tile count, packed mips,
 /// tile shape, subresource count (in and out), first subresource,
 /// subresource tilings)`.
 const GET_RESOURCE_TILING: usize = 10;
+/// A texture computer's byte offset of a texel (run 83's call site,
+/// title+0x5151c90): the title adds the answer to the texture's base and
+/// reads the texel there, so the answer is an offset, never an HRESULT.
+const TEXEL_OFFSET: usize = 6;
 /// The console's mode with 64 KiB tiles (run 47: layout 0x10a on every
 /// texture the title asks about tiles).
 const TILES_64K_MODE: u8 = 10;
@@ -1071,7 +1088,8 @@ struct TextureComputer {
 
 /// The console's texture computer: `XGCreateTextureComputer(desc, out)`
 /// (run 37's call site).
-// shortcut: the computer answers no size or offset question yet, and copies
+// shortcut: the computer answers no size question and only the first texel's
+// offset (`texel_offset`), and copies
 // every mode but the 64 KiB tiled one into the rows layout, the layout this
 // program sizes every resource in (`footprint`); a tiled texture gets no data,
 // counted. Modes 2 and 5 take the console's swizzle when `anaconda-texture`
@@ -1547,6 +1565,7 @@ const fn texture_computer_vtable() -> Vtable {
     let mut v = kind_vtable::<TEXTURE_COMPUTER_KIND>();
     v.0[COPY_INTO_SUBRESOURCE] = copy_into_subresource as *const ();
     v.0[GET_RESOURCE_TILING] = get_resource_tiling as *const ();
+    v.0[TEXEL_OFFSET] = texel_offset as *const ();
     v
 }
 
@@ -2345,6 +2364,18 @@ mod tests {
             .chunks(4)
             .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
             .collect()
+    }
+
+    #[test]
+    fn the_texture_computer_s_first_texel_is_at_offset_0() {
+        let desc = [0u8; DESCRIPTION_BYTES];
+        let mut computer = std::ptr::null();
+        assert_eq!(xg_create_texture_computer(&desc, &mut computer), S_OK);
+        // SAFETY: slot 6's signature.
+        let offset: extern "win64" fn(*const c_void, u64, u64, u64) -> u64 =
+            unsafe { std::mem::transmute(slot(computer, TEXEL_OFFSET)) };
+        assert_eq!(offset(computer, 0, 0, 0), 0);
+        assert_eq!(offset(computer, 1, 2, 3), 0);
     }
 
     #[test]
