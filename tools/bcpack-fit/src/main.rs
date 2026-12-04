@@ -6,17 +6,22 @@
 //!
 //! ```text
 //! bcpack-fit census --out <file>
+//! bcpack-fit window --out <file>
 //! ```
 //!
 //! `census` decodes the entropy layer of every BCPack chunk and counts what
 //! a clean-room fit of the format's tables can observe ([`census`]).
+//! `window` reads the BC1 chunks twice and refits the BC1 preset window
+//! from the encoder's endpoint order ([`window`]).
 //!
 //! Clean room: the tool never loads the GPL-derived reference tables the
 //! plan replaces, or the crate loaders that read them, and
 //! never rebuilds a block with a dictionary or window value. The only
 //! tables it reads are clean ones: BC1's quad codebook and the measured
-//! pair ranks ([`conventions`]). A test below fails if its source names
-//! anything else.
+//! pair ranks ([`conventions`]), and the measured seed window, whose
+//! differences `window` uses for slots no block votes on and which it
+//! compares its fit with. A test below fails if its source names anything
+//! else.
 
 mod anchors;
 mod census;
@@ -25,7 +30,9 @@ mod flat;
 mod spare;
 mod store;
 mod twins;
+mod window;
 
+use anaconda_bcpack::bc1::Window;
 use anaconda_bcpack::format::Mode;
 use anaconda_bcpack::rans::LaneOutput;
 use anaconda_switch::Switches;
@@ -49,15 +56,22 @@ const STORES: &str = "ANACONDA_BCPACK_STORES";
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Census { out: PathBuf },
+    Window { out: PathBuf },
 }
 
-const USAGE: &str = "usage: bcpack-fit census --out <file>   (stores from ANACONDA_BCPACK_STORES)";
+const USAGE: &str =
+    "usage: bcpack-fit census|window --out <file>   (stores from ANACONDA_BCPACK_STORES)";
 
 fn parse_args(args: &[String]) -> Result<Command, String> {
     match args {
-        [cmd, flag, out] if cmd == "census" && flag == "--out" => Ok(Command::Census {
-            out: PathBuf::from(out),
-        }),
+        [cmd, flag, out] if flag == "--out" => {
+            let out = PathBuf::from(out);
+            match cmd.as_str() {
+                "census" => Ok(Command::Census { out }),
+                "window" => Ok(Command::Window { out }),
+                _ => Err(USAGE.to_string()),
+            }
+        }
         _ => Err(USAGE.to_string()),
     }
 }
@@ -74,15 +88,18 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
-    let Command::Census { out } = parse_args(args)?;
+    let command = parse_args(args)?;
     let switches = Switches::from_env().map_err(|e| e.to_string())?;
     let stores = switches
         .text(STORES)
         .ok_or_else(|| format!("set {STORES} to the folder of texture stores"))?;
-    let report = census_of(Path::new(stores))?;
+    let (report, out) = match command {
+        Command::Census { out } => (census_of(Path::new(stores))?, out),
+        Command::Window { out } => (window_of(Path::new(stores))?, out),
+    };
     let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     std::fs::write(&out, text).map_err(|e| format!("writing {}: {e}", out.display()))?;
-    eprintln!("bcpack-fit: census written to {}", out.display());
+    eprintln!("bcpack-fit: report written to {}", out.display());
     Ok(())
 }
 
@@ -123,10 +140,8 @@ fn decode(store: &Store, k: usize, mode: Mode) -> Result<Option<LaneOutput>, Str
     Ok(mode.decode_symbols(&bytes, (c.vlen / bb) as usize).ok())
 }
 
-/// Reads every store under `root`: the BCPack chunks for the census and
-/// the anchors of the twin search, then the plain chunks for twins, then
-/// confirms the candidates.
-fn census_of(root: &Path) -> Result<Value, String> {
+/// The stores under `root` that open, and how the rest were refused.
+fn open_stores(root: &Path) -> Result<(Vec<Store>, Reading), String> {
     let mut reading = Reading::default();
     let mut stores = Vec::new();
     for path in store::store_files(root)? {
@@ -136,6 +151,52 @@ fn census_of(root: &Path) -> Result<Value, String> {
         }
     }
     reading.stores = stores.len() as u64;
+    Ok((stores, reading))
+}
+
+/// Calls `f` with the lanes of every BC1 chunk and its store's split half
+/// (store number modulo 2); returns the chunks that did not decode.
+fn each_bc1(stores: &[Store], mut f: impl FnMut(&LaneOutput, usize)) -> Result<u64, String> {
+    let mut failed = 0;
+    for (s, store) in stores.iter().enumerate() {
+        for (k, chunk) in store.chunks.iter().enumerate() {
+            if chunk.codec != Codec::Packed(Mode::Bc1) {
+                continue;
+            }
+            match decode(store, k, Mode::Bc1)? {
+                Some(lanes) => f(&lanes, s % 2),
+                None => failed += 1,
+            }
+        }
+    }
+    Ok(failed)
+}
+
+/// Refits the BC1 window: one pass for the differences, one for the levels.
+fn window_of(root: &Path) -> Result<Value, String> {
+    let (stores, reading) = open_stores(root)?;
+    let seed = Window::from_json(window::SEED)?;
+    let clock = Instant::now();
+    let mut p1 = window::Pass1::new();
+    let failed = each_bc1(&stores, |l, h| p1.add(l, h))?;
+    let first = clock.elapsed().as_secs_f64();
+    let mut p2 = window::Pass2::new(&p1, &seed);
+    each_bc1(&stores, |l, h| p2.add(l, h))?;
+    let mut report = window::report(&p1, &p2, &seed);
+    report["reading"] = json!({
+        "stores": reading.stores,
+        "refused": reading.refused,
+        "failed_chunks": failed,
+        "seconds": [first, clock.elapsed().as_secs_f64() - first],
+    });
+    Ok(report)
+}
+
+/// Reads every store under `root`: the BCPack chunks for the census and
+/// the anchors of the twin search, then the plain chunks for twins, then
+/// confirms the candidates.
+fn census_of(root: &Path) -> Result<Value, String> {
+    let (stores, mut reading) = open_stores(root)?;
     let (mut census, mut twins) = (Census::default(), Twins::default());
     let clock = Instant::now();
     for (s, store) in stores.iter().enumerate() {
@@ -150,7 +211,7 @@ fn census_of(root: &Path) -> Result<Value, String> {
             reading.uneven += (chunk.vlen % mode.block_bytes() as u64 != 0) as u64;
             match decode(store, k, mode)? {
                 Some(lanes) => {
-                    census.add(mode, &lanes);
+                    census.add(mode, &lanes, s % 2);
                     twins.add_packed(s, k, mode, &lanes);
                 }
                 None => census.add_failure(mode),
@@ -386,6 +447,12 @@ mod tests {
                 out: PathBuf::from("c.json")
             })
         );
+        assert_eq!(
+            parse_args(&args(&["window", "--out", "w.json"])),
+            Ok(Command::Window {
+                out: PathBuf::from("w.json")
+            })
+        );
         for bad in [
             &[][..],
             &["census"],
@@ -432,6 +499,40 @@ mod tests {
         assert_eq!(bc4["plain_twins"]["twins"], 1);
         assert_eq!(bc4["plain_twins"]["endpoint_truths"], 2);
         assert_eq!(r["modes"]["bc5"]["failed_chunks"], 1);
+    }
+
+    #[test]
+    fn window_of_a_store() {
+        use crate::census::tests::{hand_lanes, set_refs, stream};
+        use crate::store::tests::{build, scratch};
+        // Block 0 starts from window slot 200; the other blocks are
+        // table-free, zero endpoints, every pixel code 2. The second chunk
+        // does not decode.
+        let blocks = 512;
+        let mut lanes = hand_lanes(Mode::Bc1, blocks);
+        set_refs(&mut lanes, Mode::Bc1, 0, 56, 0);
+        let dir = scratch("window");
+        let store = build(&[
+            (
+                Mode::Bc1.codec(),
+                stream(Mode::Bc1, &lanes),
+                0,
+                blocks as u64 * 8,
+            ),
+            (Mode::Bc1.codec(), vec![0xFF; 64], 0, 4096),
+        ]);
+        std::fs::write(dir.join("s.bin"), store).unwrap();
+        let r = window_of(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(r["reading"]["stores"], 1);
+        assert_eq!(r["reading"]["failed_chunks"], 1);
+        assert_eq!(r["order"][4], json!([0, blocks - 1, 0]));
+        let rows = r["slots"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["slot"], 200);
+        assert_eq!(rows[0]["blocks"], json!([1, 0]));
+        // No block of only code 0: the seed's differences stand in.
+        assert_eq!(rows[0]["delta_source"], "seed");
     }
 
     /// The clean room's guard: no source file of this tool may name the

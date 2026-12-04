@@ -233,8 +233,9 @@ impl Census {
         self.mode(mode).failed_chunks += 1;
     }
 
-    /// Counts one chunk's decoded lanes. `mode` must be one of [`MODES`].
-    pub fn add(&mut self, mode: Mode, lanes: &LaneOutput) {
+    /// Counts one chunk's decoded lanes. `mode` must be one of [`MODES`];
+    /// `half` (0 or 1) is the split half of the chunk's store.
+    pub fn add(&mut self, mode: Mode, lanes: &LaneOutput, half: usize) {
         let c = self.mode(mode);
         let blocks = lanes.target / mode.symbols_per_block();
         c.chunks += 1;
@@ -273,7 +274,7 @@ impl Census {
             s.add(lanes);
         }
         if let Some(f) = &mut c.flat {
-            f.add(lanes);
+            f.add(lanes, half);
         }
     }
 }
@@ -717,7 +718,7 @@ pub mod tests {
         set_refs(&mut l, Mode::Bc5, 1, 2, 5);
         // Block 2: indices from block 0, inside the chunk.
         set_refs(&mut l, Mode::Bc5, 2, 0, 2);
-        census.add(Mode::Bc5, &l);
+        census.add(Mode::Bc5, &l, 0);
         let c = &census.modes[&Mode::Bc5];
         assert_eq!((c.chunks, c.blocks), (1, 3));
         assert_eq!((c.index_refs, c.index_refs_before), (2, 1));
@@ -731,7 +732,7 @@ pub mod tests {
         // BC1 block 2: d = 255 reaches past block 0, to window slot 3.
         let mut l = hand_lanes(Mode::Bc1, 3);
         set(&mut l, 0, 2, 1);
-        census.add(Mode::Bc1, &l);
+        census.add(Mode::Bc1, &l, 0);
         let c = &census.modes[&Mode::Bc1];
         assert_eq!(c.endpoint_roots.len(), WINDOW_SLOTS);
         assert_eq!(c.endpoint_roots[3], 1);
@@ -742,7 +743,7 @@ pub mod tests {
         set_refs(&mut l, Mode::Bc7, 1, 2, 0);
         set(&mut l, 15, 2, 9);
         set(&mut l, 15, 3, 4);
-        census.add(Mode::Bc7, &l);
+        census.add(Mode::Bc7, &l, 0);
         let c = &census.modes[&Mode::Bc7];
         assert_eq!(c.endpoint_roots[0], 1);
         assert_eq!(c.controls[0], 1);
@@ -768,7 +769,7 @@ pub mod tests {
         ];
         assert_eq!(tree_roots(Mode::Bc5, &l), expected);
         let mut census = Census::default();
-        census.add(Mode::Bc5, &l);
+        census.add(Mode::Bc5, &l, 0);
         let c = &census.modes[&Mode::Bc5];
         assert_eq!((c.endpoint_trees[0], c.index_trees[3]), (3, 2));
         assert_eq!(c.endpoint_trees.iter().sum::<u64>(), 3);
@@ -797,7 +798,7 @@ pub mod tests {
         set_refs(&mut l, mode, 2, 1, 0);
         let l = encoded(mode, &l);
         let mut census = Census::default();
-        census.add(mode, &l);
+        census.add(mode, &l, 0);
         let c = &census.modes[&mode];
         assert_eq!(c.table_free, 3);
         let refs = &c.references;
@@ -842,7 +843,7 @@ pub mod tests {
         set_refs(&mut l, mode, 2, 1, 0);
         let l = encoded(mode, &l);
         let mut census = Census::default();
-        census.add(mode, &l);
+        census.add(mode, &l, 0);
         let c = &census.modes[&mode];
         assert_eq!(c.table_free, 1);
         assert_eq!(c.references.rules[0].all.tested, 1);
@@ -863,7 +864,7 @@ pub mod tests {
             states.push(ep);
         }
         let mut census = Census::default();
-        census.add(mode, &encoded(mode, &l));
+        census.add(mode, &encoded(mode, &l), 0);
         census.modes[&mode].references.clone()
     }
 

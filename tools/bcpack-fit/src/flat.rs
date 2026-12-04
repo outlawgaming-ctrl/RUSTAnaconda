@@ -192,8 +192,9 @@ pub struct OpenFlat {
     /// Sum over the blocks of the squared RGBA steps between neighbours.
     pub roughness: Vec<u64>,
     /// Blocks on which the partition alone is the smoothest of those whose
-    /// anchors the block keeps.
-    pub wins: Vec<u64>,
+    /// anchors the block keeps, from even and from odd stores (the split
+    /// halves).
+    pub wins: Vec<[u64; 2]>,
 }
 
 /// O6 over the BC7 chunks read so far.
@@ -333,7 +334,7 @@ impl Flat {
                     breaks: vec![0; n],
                     uncopied: vec![0; n],
                     roughness: vec![0; n],
-                    wins: vec![0; n],
+                    wins: vec![[0; 2]; n],
                 }
             })
             .collect();
@@ -343,8 +344,9 @@ impl Flat {
         }
     }
 
-    /// Tests one BC7 chunk's wholly known blocks.
-    pub fn add(&mut self, lanes: &LaneOutput) {
+    /// Tests one BC7 chunk's wholly known blocks; `half` (0 or 1) is the
+    /// split half of the chunk's store.
+    pub fn add(&mut self, lanes: &LaneOutput, half: usize) {
         let (tables, open_at) = tables();
         let (ruled, open) = (&mut self.ruled, &mut self.open);
         bc7::rebuild_with(
@@ -392,7 +394,7 @@ impl Flat {
                     };
                 }
                 if let Some((_, q, true)) = best {
-                    o.wins[q] += 1;
+                    o.wins[q][half] += 1;
                 }
             },
         );
@@ -466,7 +468,7 @@ mod tests {
         set(&mut l, 2, 1, format::zigzag(-1));
         set_index(&mut l, 0, 5, 1);
         let mut t = Flat::new();
-        t.add(&l);
+        t.add(&l, 0);
         let o = t.open.iter().find(|x| x.code == code).unwrap();
         assert_eq!(o.tested, 1);
         for (q, subsets) in P3.iter().enumerate() {
@@ -478,7 +480,7 @@ mod tests {
         }
         // Every partition that puts pixel 5 in a flat subset is black: no
         // one partition is the smoothest.
-        assert_eq!(o.wins, vec![0; 64]);
+        assert_eq!(o.wins, vec![[0; 2]; 64]);
         assert_eq!(t.ruled, [Ruled::default(); 8]);
     }
 
@@ -507,10 +509,21 @@ mod tests {
         }
         set_index(&mut l, 1, 12, 2);
         let mut t = Flat::new();
-        t.add(&l);
+        t.add(&l, 0);
         let o = t.open.iter().find(|x| x.code == code).unwrap();
         assert_eq!((o.tested, o.roughness[61]), (2, 0));
-        assert_eq!(o.wins[61], 1, "block 1 breaks partition 61's anchors");
+        assert_eq!(o.wins[61], [1, 0], "block 1 breaks partition 61's anchors");
+        // The same chunk from an odd store counts in the other half.
+        t.add(&l, 1);
+        let o = t.open.iter().find(|x| x.code == code).unwrap();
+        assert_eq!(o.wins[61], [1, 1]);
+        for h in 0..2 {
+            assert_eq!(
+                o.wins.iter().map(|w| w[h]).sum::<u64>(),
+                2,
+                "one win per block"
+            );
+        }
     }
 
     #[test]
@@ -535,7 +548,7 @@ mod tests {
         set_index(&mut l, 1, in_subset(1), 1);
         set_refs(&mut l, Mode::Bc7, 2, 1, 1);
         let mut t = Flat::new();
-        t.add(&l);
+        t.add(&l, 0);
         let expected = Ruled {
             tested: 3,
             breaks: 2,
