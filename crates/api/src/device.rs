@@ -909,6 +909,8 @@ extern "win64" fn get_timestamp_frequency(_this: *const Object, out: *mut u64) -
 struct Pipeline {
     object: Object,
     description: Option<anaconda_memory::list::Pipeline>,
+    /// Made by the description form, which makes only compute pipelines.
+    compute: bool,
 }
 
 /// The console's pipeline-state creation from a description `(desc, 0, 0,
@@ -931,6 +933,7 @@ extern "win64" fn create_pipeline_state(
     made_as(PIPELINE_KIND, iid, detail, out, |object| Pipeline {
         object,
         description: None,
+        compute: true,
     })
 }
 
@@ -957,6 +960,7 @@ extern "win64" fn create_pipeline_state_stream(
     made_as(PIPELINE_KIND, iid, detail, out, |object| Pipeline {
         object,
         description,
+        compute: false,
     })
 }
 

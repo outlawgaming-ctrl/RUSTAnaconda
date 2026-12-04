@@ -615,18 +615,27 @@ handler!(
 fn pipeline_state(on: bool, this: *const List, words: Words) -> u32 {
     let pipeline = words[0] as *const c_void;
     record(on, this, SET_PIPELINE_STATE, words, |r| {
-        let described = is_kind(pipeline, PIPELINE_KIND)
-            // SAFETY: a pipeline this module made, alive for the process.
-            .then(|| unsafe { &*pipeline.cast::<Pipeline>() }.description)
-            .flatten();
-        if described.is_none() {
-            // Not a pipeline, or one with no description number (a compute
-            // pipeline, or a graphics pipeline whose draw entries were not
-            // made): the call stays unserved, and the unbind is recorded so
-            // no replayed draw uses the pipeline bound before it.
-            r.push(Command::NoPipeline);
+        // SAFETY: a pipeline this module made, alive for the process.
+        let made =
+            is_kind(pipeline, PIPELINE_KIND).then(|| unsafe { &*pipeline.cast::<Pipeline>() });
+        match made {
+            // A compute pipeline (run 88: set before a served dispatch)
+            // replaces the graphics one, so a later draw finds none bound;
+            // dispatches are refused and counted by replay.
+            Some(p) if p.compute => Some(Command::NoPipeline),
+            Some(Pipeline {
+                description: Some(d),
+                ..
+            }) => Some(Command::Pipeline(*d)),
+            _ => {
+                // Not a pipeline, or a graphics pipeline whose draw entries
+                // were not made: the call stays unserved, and the unbind is
+                // recorded so no replayed draw uses the pipeline bound before
+                // it.
+                r.push(Command::NoPipeline);
+                None
+            }
         }
-        described.map(Command::Pipeline)
     })
 }
 
@@ -959,6 +968,7 @@ mod tests {
                 state_carried,
                 topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
             }),
+            compute: false,
         });
         for pipeline in &pipelines {
             let p: *const c_void = (pipeline as *const Pipeline).cast();
@@ -966,18 +976,40 @@ mod tests {
         }
         let bound = pipelines.map(|p| Command::Pipeline(p.description.unwrap()));
         assert_eq!(commands(l), bound);
-        let compute = Pipeline {
+        let undescribed = Pipeline {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
             description: None,
+            compute: false,
         };
-        let c: *const c_void = (&compute as *const Pipeline).cast();
-        assert_eq!(pipeline_state(true, l, w(&[c as usize])), E_NOTIMPL);
+        let u: *const c_void = (&undescribed as *const Pipeline).cast();
+        assert_eq!(pipeline_state(true, l, w(&[u as usize])), E_NOTIMPL);
         let not_one = Object::new(&VTABLES[LIST_KIND]);
         let n: *const c_void = (&not_one as *const Object).cast();
         assert_eq!(pipeline_state(true, l, w(&[n as usize])), E_NOTIMPL);
         assert_eq!(pipeline_state(true, l, w(&[0])), E_NOTIMPL);
         assert_eq!(commands(l)[..2], bound);
         assert_eq!(commands(l)[2..], [Command::NoPipeline; 3]);
+    }
+
+    #[test]
+    fn a_compute_pipeline_is_served_as_a_graphics_unbind() {
+        let l = list();
+        let compute = Pipeline {
+            object: Object::new(&VTABLES[PIPELINE_KIND]),
+            description: None,
+            compute: true,
+        };
+        let c = &compute as *const Pipeline as usize;
+        assert_eq!(pipeline_state(true, l, w(&[c])), S_OK);
+        assert_eq!(commands(l), [Command::NoPipeline]);
+        assert_eq!(
+            marked(l),
+            (0, None),
+            "a compute pipeline does not mark the list"
+        );
+        // With recording off it stays unserved.
+        let off = list();
+        assert_eq!(pipeline_state(false, off, w(&[c])), E_NOTIMPL);
     }
 
     #[test]
@@ -988,14 +1020,18 @@ mod tests {
             state_carried: true,
             topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
         };
-        let [graphics, compute] = [Some(described), None].map(|description| Pipeline {
+        let [graphics, undescribed] = [Some(described), None].map(|description| Pipeline {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
             description,
+            compute: false,
         });
         let address = |p: &Pipeline| p as *const Pipeline as usize;
         let before = calls(SET_PIPELINE_STATE);
         assert_eq!(pipeline_state(true, l, w(&[address(&graphics)])), S_OK);
-        assert_eq!(pipeline_state(true, l, w(&[address(&compute)])), E_NOTIMPL);
+        assert_eq!(
+            pipeline_state(true, l, w(&[address(&undescribed)])),
+            E_NOTIMPL
+        );
         assert!(calls(SET_PIPELINE_STATE) > before, "counted unserved");
         assert_eq!(
             commands(l),
@@ -1004,7 +1040,7 @@ mod tests {
         // With recording off, nothing is pushed, the unbind included.
         let off = list();
         assert_eq!(
-            pipeline_state(false, off, w(&[address(&compute)])),
+            pipeline_state(false, off, w(&[address(&undescribed)])),
             E_NOTIMPL
         );
         assert_eq!(

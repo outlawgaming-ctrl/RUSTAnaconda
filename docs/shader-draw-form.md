@@ -692,7 +692,7 @@ still not served until its call site is read (§9.2 item 1). From slot 32 to
 | list 22 | `RSSetScissorRects` | **settled by run 62**: `(u32 count, *const RECT)` | Served; call site read in run 63. |
 | list 23 | `OMSetBlendFactor` | **settled by run 62**: `(*const [f32; 4])` | Served; call site read in run 63. |
 | list 24 | `OMSetStencilRef` | weak (the logged value fits any method); run 62 still saw only one value; run 68 read the call site: one u32 from title state, not proven, its layout is not known | A nonzero call, or the console packet it stands in for. |
-| list 25 | `SetPipelineState` | **settled by run 62**: `(pipeline object)` | Served; call site read in run 63. Whether run 42's inline pipeline bytes repeat this bind. Run 88 read the call site that binds a compute pipeline (2 logged calls of that form among the method's 15): it still marks the list, because the list cannot tell a compute pipeline from a stream pipeline with no description number until the pipeline object records which creation form made it, a change to the device's pipeline creation that waits on the owner's approval. |
+| list 25 | `SetPipelineState` | **settled by run 62**: `(pipeline object)` | Served; call site read in run 63. Whether run 42's inline pipeline bytes repeat this bind. Run 88 read the call site that binds a compute pipeline (2 logged calls of that form among the method's 15): the pipeline object now records that the description form (compute only) made it, so that bind is served as a graphics unbind (`NoPipeline`) and no longer marks the list; a later draw is refused for no pipeline, and the dispatch after it stays refused as compute. A stream pipeline with no description number stays unserved. |
 | list 32 | PC 28 `SetDescriptorHeaps` | **settled by run 62**: `(u32 count, *const *heap)`; **proven by run 68 call site** | Served. |
 | list 33 | PC 29 `SetComputeRootSignature` | **settled by run 62**: `(root signature object)`; **proven by run 68 call site** | Served. No dispatch is served, so nothing reads it yet. |
 | list 34 | PC 30 `SetGraphicsRootSignature` | **settled by run 62**: `(root signature object)`; **proven by run 68 call site** | Served. |
@@ -807,8 +807,9 @@ and no list field set, so no command copies fields.
   the only state fold, and replay uses it. The pipeline command carries whether the
   host carries its state, set by the api side from the description at bind.
   `NoPipeline` records slot 25 called with a pipeline that has no
-  description number, or with no pipeline object: the call stays unserved,
-  and the fold unbinds, so no draw after it uses the pipeline bound before.
+  description number, or with no pipeline object: the call stays unserved
+  (a compute pipeline is the one exception, served as this unbind), and the
+  fold unbinds, so no draw after it uses the pipeline bound before.
   `draw_refusal` names why a draw cannot be made: no pipeline, no graphics
   root signature, no targets, a start vertex other than 0, more than one
   instance or a start instance other than 0 (§4), or pipeline state the
