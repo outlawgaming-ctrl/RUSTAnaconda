@@ -20,6 +20,7 @@
 use std::fmt;
 
 mod carried;
+pub mod dxbc;
 pub mod root_signature;
 pub use carried::{carried, Carried, OPAQUE, TOPOLOGY_LINE, TOPOLOGY_TRIANGLE};
 

@@ -22,19 +22,11 @@
 //! `0x400` and `0x800`, which the host refuses: so a layout read here never
 //! shows those two bits, whether the title asked for them or not.
 
+use crate::dxbc::{self, PartError, DXBC_TAG};
 use std::fmt;
 
-/// A DXBC container's tag.
-const DXBC_TAG: [u8; 4] = *b"DXBC";
 /// The root signature part's tag.
 const RTS0_TAG: [u8; 4] = *b"RTS0";
-/// Where a DXBC container keeps its size; the tag, a 16-byte digest and the
-/// version come before it.
-const CONTAINER_SIZE_AT: usize = 24;
-/// Where it keeps its part count; the parts' offsets follow.
-const PART_COUNT_AT: usize = 28;
-/// The bytes of a part's tag and size, before its data.
-const PART_HEADER: usize = 8;
 
 /// The bytes of one little-endian field.
 const DWORD: usize = 4;
@@ -335,22 +327,10 @@ pub fn parse(blob: &[u8]) -> Result<RootLayout, RootSignatureError> {
 
 /// The data of a DXBC container's first `RTS0` part.
 fn part(container: &[u8]) -> Result<&[u8], RootSignatureError> {
-    let [size] = words(container, CONTAINER_SIZE_AT, "container size")?;
-    let container = bytes(container, 0, as_index(size), "container")?;
-    let [count] = words(container, PART_COUNT_AT, "part count")?;
-    for index in 0..as_index(count) {
-        let at = element(PART_COUNT_AT + DWORD, index, DWORD, "part offset")?;
-        let [offset] = words(container, at, "part offset")?;
-        let offset = as_index(offset);
-        let [_, size] = words(container, offset, "part header")?;
-        if bytes(container, offset, DWORD, "part tag")? == RTS0_TAG {
-            let data = offset
-                .checked_add(PART_HEADER)
-                .ok_or(truncated("RTS0 part", offset))?;
-            return bytes(container, data, as_index(size), "RTS0 part");
-        }
-    }
-    Err(RootSignatureError::NoRootSignaturePart)
+    dxbc::part(container, RTS0_TAG, "RTS0 part").map_err(|e| match e {
+        PartError::Truncated { what, at, .. } => truncated(what, at),
+        PartError::Missing => RootSignatureError::NoRootSignaturePart,
+    })
 }
 
 /// Reads the `RTS0` part's data; every offset in it counts from its first

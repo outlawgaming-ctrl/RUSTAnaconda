@@ -1,4 +1,5 @@
 use super::*;
+use crate::dxbc::{CONTAINER_SIZE_AT, PART_COUNT_AT, PART_HEADER};
 
 /// The bytes of the part's header: version, parameter count and offset,
 /// sampler count and offset, flags.

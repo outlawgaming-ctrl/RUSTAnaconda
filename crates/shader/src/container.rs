@@ -26,19 +26,11 @@
 //! need are stepped over by the sizes their tables give.
 
 use crate::{ColourTarget, DrawError, Launch, Linkage, Lowered, Stop, PARAMETERS_OUT};
+use anaconda_pipeline::dxbc::{self, PartError, DXBC_TAG};
 use anaconda_rdna::layout::{vop3, vop3_sources, LITERAL};
 use anaconda_wave::export::ColourFormat;
 use std::fmt::{self, Write};
 
-/// A DXBC container's tag.
-const DXBC_TAG: u32 = u32::from_le_bytes(*b"DXBC");
-/// Where a DXBC container keeps its size in bytes; the tag, a 16-byte
-/// digest and the version come before it.
-const DXBC_SIZE_AT: u64 = 24;
-/// Where it keeps the number of its parts; their offsets follow.
-const DXBC_PARTS_AT: u64 = 28;
-/// The bytes of a part's tag and size, before its data.
-const PART_HEADER: u64 = 8;
 /// Where a part, a block table row and both console headers keep their
 /// second dword: a part's size, a row's offset, the header's version.
 const SECOND_DWORD: u64 = 4;
@@ -346,20 +338,19 @@ fn expect(what: &'static str, found: u64, expected: u64) -> Result<(), Container
 /// The data of the DXBC container's `DXIL` part.
 fn dxil_part(container: &[u8]) -> Result<&[u8], ContainerError> {
     let tag = u32_at(container, 0, "container tag")?;
-    expect("container tag", tag.into(), DXBC_TAG.into())?;
-    let size = u32_at(container, DXBC_SIZE_AT, "container size")?;
-    let container = slice(container, 0, size.into(), "container")?;
-    let parts = u32_at(container, DXBC_PARTS_AT, "part count")?;
-    for part in 0..u64::from(parts) {
-        let at = DXBC_PARTS_AT + (1 + part) * DWORD as u64;
-        let offset = u64::from(u32_at(container, at, "part offset")?);
-        let tag = u32_at(container, offset, "part tag")?;
-        let size = u32_at(container, offset + SECOND_DWORD, "part size")?;
-        if tag == DXIL_TAG {
-            return slice(container, offset + PART_HEADER, size.into(), "DXIL part");
-        }
-    }
-    Err(ContainerError::Missing("DXIL part"))
+    expect(
+        "container tag",
+        tag.into(),
+        u32::from_le_bytes(DXBC_TAG).into(),
+    )?;
+    dxbc::part(container, DXIL_TAG.to_le_bytes(), "DXIL part").map_err(|e| match e {
+        PartError::Truncated { what, at, len } => ContainerError::Truncated {
+            what,
+            offset: at as u64,
+            len: len as u64,
+        },
+        PartError::Missing => ContainerError::Missing("DXIL part"),
+    })
 }
 
 /// The packed shader block of a `DXIL` part's block table.
