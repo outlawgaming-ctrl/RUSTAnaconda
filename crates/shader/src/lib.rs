@@ -324,6 +324,8 @@ pub(crate) fn stop_name(stop: &Stop) -> &str {
         Stop::Program(Error::BranchOutside { .. }) => BRANCH_OUTSIDE,
         // The shader gives these for a run, never for a program.
         Stop::Program(Error::StepLimit { .. }) | Stop::NotRun | Stop::BadStatus(_) => NO_REASON,
+        // A lowering is of one code run, with no callee.
+        Stop::Program(Error::Code(_) | Error::InRun { .. }) => NO_REASON,
     }
 }
 

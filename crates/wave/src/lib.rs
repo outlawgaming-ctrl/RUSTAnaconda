@@ -24,7 +24,8 @@
 //! the reciprocal of the rounded root).
 //!
 //! It runs the instructions around the wave operations: the scalar ALU and
-//! compares on 32- and 64-bit values, program control, a write of the
+//! compares on 32- and 64-bit values, program control, jumps and calls
+//! between code runs ([`jump`]), a write of the
 //! float mode that keeps single floats rounding to nearest even
 //! ([`scalar::set_mode`]), and the 32-bit
 //! integer vector ALU (the high dword of a product and a shift and add of
@@ -49,7 +50,8 @@
 //! of the same instruction.
 //!
 //! The rules it runs by are public ([`access`], [`scalar`], [`vector`],
-//! [`float`], [`lanes`], [`input`], [`export`], [`memory`], [`launch`]): what an operand names, the opcode tables and the lane a
+//! [`float`], [`lanes`], [`input`], [`export`], [`memory`], [`launch`],
+//! [`jump`]): what an operand names, the opcode tables and the lane a
 //! cross-lane operation reads. `anaconda-shader` lowers by them, so the
 //! shaders and their reference cannot come to differ on a rule.
 
@@ -60,6 +62,7 @@ mod error;
 pub mod export;
 pub mod float;
 pub mod input;
+pub mod jump;
 pub mod lanes;
 pub mod launch;
 pub mod memory;
@@ -193,6 +196,8 @@ enum Flow {
     Next,
     /// The instruction this many dwords after the next one.
     Branch(i16),
+    /// The known code entry at this address (see [`jump`]).
+    Jump(u64),
     /// `s_endpgm`.
     End,
 }
@@ -245,37 +250,84 @@ impl Wave64 {
         self.halves[half.index()].vgprs[usize::from(reg)][lane] = value;
     }
 
-    /// Runs `program` from its first dword until `s_endpgm`, and returns the
-    /// number of instructions run.
+    /// Runs `program`, one code run with no callees, from its first dword
+    /// until `s_endpgm`, and returns the number of instructions run (see
+    /// [`run_code`](Wave64::run_code)).
+    pub fn run(&mut self, program: &[u32], step_limit: u64) -> Result<u64, Error> {
+        self.run_code(&jump::Code::main(program), step_limit)
+    }
+
+    /// Runs `code` from the first dword of its main run until `s_endpgm`,
+    /// and returns the number of instructions run. A stop in a callee's
+    /// run comes as [`Error::InRun`].
     ///
     /// A program still running after `step_limit` instructions stops with
     /// [`Error::StepLimit`], so a runaway loop cannot hang the caller. On
     /// any error the wave keeps the state the last completed instruction
     /// left.
-    pub fn run(&mut self, program: &[u32], step_limit: u64) -> Result<u64, Error> {
-        let mut at = 0;
+    pub fn run_code(&mut self, code: &jump::Code, step_limit: u64) -> Result<u64, Error> {
+        let mut known = code.entries();
+        let mut place = jump::Place { run: 0, at: 0 };
         let mut steps = 0;
         loop {
-            if steps == step_limit {
-                return Err(Error::StepLimit {
-                    offset: at,
-                    limit: step_limit,
-                });
-            }
-            let (inst, len) = decode_wave(program, at, Wave::Wave64).map_err(Error::Decode)?;
-            steps += 1;
-            let flow = self.execute(&inst).map_err(|refusal| Error::Refused {
-                offset: at,
-                instruction: inst.to_string(),
-                refusal,
-            })?;
-            let next = at + len;
-            at = match flow {
-                Flow::End => return Ok(steps),
-                Flow::Next => next,
-                Flow::Branch(dwords) => branch_target(at, next, dwords, program.len())?,
+            let in_run = |error| match place.run {
+                0 => error,
+                run => Error::InRun {
+                    run,
+                    error: Box::new(error),
+                },
             };
+            if steps == step_limit {
+                return Err(in_run(Error::StepLimit {
+                    offset: place.at,
+                    limit: step_limit,
+                }));
+            }
+            steps += 1;
+            match self.step(code, &mut known, place).map_err(in_run)? {
+                Some(next) => place = next,
+                None => return Ok(steps),
+            }
         }
+    }
+
+    /// Runs the instruction at `place` of `code`, and gives the place of
+    /// the next one, or `None` after `s_endpgm`. `known` holds the entries
+    /// a jump can go to, and gains the link of each call.
+    fn step(
+        &mut self,
+        code: &jump::Code,
+        known: &mut BTreeMap<u64, jump::Place>,
+        place: jump::Place,
+    ) -> Result<Option<jump::Place>, Error> {
+        let (program, at) = (code.run(place.run), place.at);
+        let (inst, len) = decode_wave(program, at, Wave::Wave64).map_err(Error::Decode)?;
+        let refused = |refusal| Error::Refused {
+            offset: at,
+            instruction: inst.to_string(),
+            refusal,
+        };
+        let flow = self.execute(&inst).map_err(refused)?;
+        let next = at + len;
+        let within = |at| jump::Place { run: place.run, at };
+        let to = match flow {
+            Flow::End => return Ok(None),
+            Flow::Next => within(next),
+            Flow::Branch(dwords) => within(branch_target(at, next, dwords, program.len())?),
+            Flow::Jump(target) => *known
+                .get(&target)
+                .ok_or_else(|| refused(jump::CODE_NOT_GIVEN))?,
+        };
+        // A call writes its link only once its target is found: a refused
+        // instruction writes nothing.
+        if let Some(dst) =
+            jump::link_destination(&inst, base_name(inst.info.name)).map_err(refused)?
+        {
+            let link = jump::link(place.run, next);
+            self.write(&inst, dst, link).map_err(refused)?;
+            known.insert(link, within(next));
+        }
+        Ok(Some(to))
     }
 
     /// The refusal `inst` gets whatever the wave holds: for its opcode, a
@@ -285,16 +337,20 @@ impl Wave64 {
     /// [`vector::MASK_BIT_OF_DISABLED_LANE`], [`vector::PACKED_HALF`],
     /// those of float arithmetic ([`float::REFUSALS`]),
     /// [`input::NOT_THE_PRIM_MASK`], [`export::REPEATED`],
-    /// [`memory::DESCRIPTOR`], [`memory::NOT_GIVEN`] and
-    /// [`scalar::FIELD_WIDTH`]), and those of a wave not launched whole
-    /// ([`launch`]), which come before any other.
+    /// [`memory::DESCRIPTOR`], [`memory::NOT_GIVEN`],
+    /// [`jump::CODE_NOT_GIVEN`] and [`scalar::FIELD_WIDTH`]), and those
+    /// of a wave not launched whole ([`launch`]), which come before any
+    /// other. A call's [`jump::LINK_DESTINATION`] and
+    /// [`jump::CALL_LITERAL`] are among those it gives.
     ///
     /// The first four, float arithmetic's and the prim mask's need an
     /// active lane, [`export::REPEATED`] an earlier export and
     /// [`scalar::FIELD_WIDTH`] a width no register of a new wave holds (a
     /// constant one is refused whatever the wave holds), so running
     /// `inst` on a new wave finds exactly the others; a scalar or lane
-    /// load is asked for its own.
+    /// load is asked for its own. [`jump::CODE_NOT_GIVEN`] depends on the
+    /// program's entries, and a wave meets it only where a jump's target
+    /// is looked up.
     pub fn refusal(inst: &Instruction) -> Option<Refusal> {
         match inst.encoding {
             // A scalar load reads its descriptor whatever EXEC holds.
@@ -313,6 +369,7 @@ impl Wave64 {
         let name = base_name(inst.info.name);
         match inst.encoding {
             Encoding::Sopp => self.program_control(inst, name),
+            Encoding::Sop1 | Encoding::Sopk if jump::is_jump(name) => self.jump(inst, name),
             Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => {
                 self.scalar(inst, name).map(|()| Flow::Next)
             }

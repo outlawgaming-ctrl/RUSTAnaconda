@@ -147,6 +147,24 @@ active without `vm`, a vertex program that ends without `pos0` or exports
 ends with no colour export, two colour slots for one target (dual-source
 blending), more parameters than the host stage has outputs.
 
+**Code runs and calls (interpreter built; shader resources PR 10a).**
+`anaconda-wave` runs a program made of code runs (`jump::Code`): the main
+run, and callees each at the address of its first dword. `s_setpc_b64` and
+`s_swappc_b64` go to a 64-bit address found among the known entries, the
+callees' entries and the dwords after the calls the wave has made to
+SGPRs; any other address is refused (`CODE_NOT_GIVEN`). A call
+(`s_swappc_b64`, `s_call_b64`) writes a link token (`jump::link`, naming
+the code run and the dword after the call) as its return address, because
+the address the console runs code at is not established. A call that
+would write it anywhere but SGPRs or `null` is refused, and a call to
+`null` hands over no token. A call with a literal source is refused
+(`CALL_LITERAL`): the ISA guide's words and pseudo-code disagree on where
+its return address is. The interpreter has no provenance, so a
+token read as a number is not refused there: that is the lowering's static
+`LINK_READ`, with the call lowering of PR 10b. Until then the lowering
+links no callee: every call stops with `NO_CALLEE` and every
+`s_setpc_b64` with `CODE_NOT_GIVEN`.
+
 ## 4. Linking stages, and what is not established
 
 - **Launch map.** In the title's first shaders the vertex index arrives in

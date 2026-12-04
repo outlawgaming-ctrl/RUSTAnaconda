@@ -3,7 +3,10 @@
 //! to, so a word that is not the instruction meant fails it.
 
 use super::*;
+use crate::emit::NO_CALLEE;
 use crate::lower;
+use anaconda_wave::jump::CODE_NOT_GIVEN;
+use anaconda_wave::Refusal;
 
 /// `s_nop 0`.
 const NOP: u32 = 0xbf80_0000;
@@ -117,7 +120,7 @@ fn a_word_that_does_not_decode_ends_the_path() {
     assert_eq!(found.stops, tally([one("s_setpc_b64", 0)]));
     assert_eq!(
         found.first_stops,
-        ["dword 0: s_setpc_b64 s[2:3]: opcode not run by the reference interpreter"]
+        [format!("dword 0: s_setpc_b64 s[2:3]: {CODE_NOT_GIVEN}")]
     );
 }
 
@@ -154,8 +157,9 @@ fn what_is_reached_only_behind_an_unlinked_call_is_an_assumed_return() {
     assert_eq!(
         found.first_stops,
         [
-            "dword 1: s_swappc_b64 s[4:5], s[2:3]: opcode not run by the reference interpreter",
-            "dword 3: v_exp_f32_e32 v0, v1: opcode not run by the reference interpreter",
+            format!("dword 1: s_swappc_b64 s[4:5], s[2:3]: {NO_CALLEE}"),
+            "dword 3: v_exp_f32_e32 v0, v1: opcode not run by the reference interpreter"
+                .to_string(),
         ]
     );
 }
@@ -318,21 +322,20 @@ fn a_fault_only_a_path_past_a_stop_reaches_is_counted_apart() {
 
 #[test]
 fn a_path_ends_at_each_instruction_no_wave_falls_through() {
-    for (word, stop) in [
-        (JUMP, "dword 0: s_setpc_b64 s[2:3]"),
-        (0xbe80_2202, "dword 0: s_rfe_b64 s[2:3]"),
-        (0xbf9b_0000, "dword 0: s_endpgm_saved"),
-        (0xbf9e_0000, "dword 0: s_endpgm_ordered_ps_done"),
-        (0xbf9f_0000, "dword 0: s_code_end"),
+    for (word, stop, refusal) in [
+        (JUMP, "dword 0: s_setpc_b64 s[2:3]", CODE_NOT_GIVEN),
+        (0xbe80_2202, "dword 0: s_rfe_b64 s[2:3]", Refusal::Opcode),
+        (0xbf9b_0000, "dword 0: s_endpgm_saved", Refusal::Opcode),
+        (
+            0xbf9e_0000,
+            "dword 0: s_endpgm_ordered_ps_done",
+            Refusal::Opcode,
+        ),
+        (0xbf9f_0000, "dword 0: s_code_end", Refusal::Opcode),
     ] {
         let found = survey(&[word, FLOAT_EXP, ENDPGM]);
         assert_eq!(found.reached, 1, "{stop}");
-        assert_eq!(
-            found.first_stops,
-            [format!(
-                "{stop}: opcode not run by the reference interpreter"
-            )]
-        );
+        assert_eq!(found.first_stops, [format!("{stop}: {refusal}")]);
     }
 }
 
@@ -342,7 +345,7 @@ fn a_call_to_a_place_in_the_program_is_a_call_too() {
     assert_eq!(found.reached, 3);
     assert_eq!(
         found.first_stops,
-        ["dword 0: s_call_b64 s[4:5], 1: opcode not run by the reference interpreter"]
+        [format!("dword 0: s_call_b64 s[4:5], 1: {NO_CALLEE}")]
     );
     assert_eq!(
         found.stops,
