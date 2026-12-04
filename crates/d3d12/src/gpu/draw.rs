@@ -261,7 +261,7 @@ fn stencil_ops(ops: &StencilOps) -> D3D12_DEPTH_STENCILOP_DESC {
 /// What a draw pipeline is made from: the vertex and pixel entries' HLSL,
 /// the target formats, the depth format, topology and samples, and the
 /// title's state.
-type Described = (String, String, Vec<u32>, [u32; 3], Carried);
+type PipelineKey = (String, String, Vec<u32>, [u32; 3], Carried);
 
 /// The draw pipelines a run has made, each made once: the entries compiled
 /// once each, over one root signature.
@@ -272,7 +272,7 @@ pub struct DrawPipelines {
     /// Each entry compiled, or FXC's refusal, so a refused entry many
     /// pipelines share is compiled once.
     compiled: HashMap<(String, &'static str), Result<ID3DBlob, String>>,
-    made: HashMap<Described, usize>,
+    made: HashMap<PipelineKey, usize>,
     pipelines: Vec<ID3D12PipelineState>,
     /// Each api description number asked for, and the number of its
     /// pipeline here or why it was not made, so a refused one is asked
@@ -326,12 +326,19 @@ impl DrawPipelines {
             }
         };
         let n = made.map_err(|_| Unresolved::PipelineNotMade)?;
+        // `descriptions` is outside code: a number `make` never gave is
+        // refused, not indexed.
+        let state = self
+            .pipelines
+            .get(n)
+            .ok_or(Unresolved::PipelineNotMade)?
+            .clone();
         let root = self
             .root
             .as_ref()
             .map_err(|_| Unresolved::PipelineNotMade)?;
         Ok(Pipeline {
-            state: self.pipelines[n].clone(),
+            state,
             root: root.clone(),
             // `make` gives a new pipeline the next number.
             waited: n >= made_before,
