@@ -710,7 +710,13 @@ pub(crate) fn trace(cases: &BTreeMap<usize, Reached>) -> Provenance {
             }
             let class = class(&tuple);
             if op.field == Field::Sbase && sites.contains_key(at) {
-                bases.push((*at, inst.info.name, class, assumed));
+                // A launch base names its first SGPR, so a survey can tell
+                // which launch source (§9.9 step 8) a site reads through.
+                let base = match tuple.first() {
+                    Some(Origin::Launch(sgpr)) if class == "launch" => format!("launch s{sgpr}"),
+                    _ => class.to_string(),
+                };
+                bases.push((*at, inst.info.name, base, assumed));
             }
             let returns = name == JUMP_REGISTER && is_return(&tuple);
             if class == "link" && kind != Use::Copy && !returns {

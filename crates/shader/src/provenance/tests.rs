@@ -198,7 +198,7 @@ fn base(parts: &[&[u32]]) -> String {
 #[test]
 fn a_straight_chain_names_its_load_its_base_and_its_reader() {
     let found = traced(&[LOAD_8, SAMPLE, ENDPGM]);
-    assert_eq!(found.sites, once(["s_load_dwordx8 launch -> image"]));
+    assert_eq!(found.sites, once(["s_load_dwordx8 launch s20 -> image"]));
     assert_eq!(found.resources, once(["image loaded", "sampler launch"]));
     assert_eq!(
         found.most,
@@ -219,7 +219,7 @@ fn a_pointer_chain_is_a_site_whose_base_is_a_site() {
         found.sites,
         once([
             "s_load_dwordx16 loaded -> image+sampler",
-            "s_load_dwordx2 launch -> address",
+            "s_load_dwordx2 launch s2 -> address",
         ])
     );
     // The image is dwords 0 to 7 of the second site, the sampler 8 to 11.
@@ -230,8 +230,8 @@ fn a_pointer_chain_is_a_site_whose_base_is_a_site() {
         found.sites,
         once([
             "s_buffer_load_dword loaded -> unused",
-            "s_load_dwordx4 launch -> buffer",
-            "s_load_dwordx8 launch -> unused",
+            "s_load_dwordx4 launch s2 -> buffer",
+            "s_load_dwordx8 launch s2 -> unused",
         ])
     );
     assert_eq!(found.resources, once(["buffer loaded"]));
@@ -272,17 +272,20 @@ fn an_overwritten_or_misaligned_dword_breaks_a_run() {
 #[test]
 fn a_tuple_read_two_ways_names_both() {
     let found = traced(&[LOAD_8, VECTOR_COPY, SAMPLE, ENDPGM]);
-    assert_eq!(found.sites, once(["s_load_dwordx8 launch -> data+image"]));
+    assert_eq!(
+        found.sites,
+        once(["s_load_dwordx8 launch s20 -> data+image"])
+    );
     // A copy is no reader: the value moves on.
     let found = traced(&[LOAD_8, S9_TO_S3, ENDPGM]);
-    assert_eq!(found.sites, once(["s_load_dwordx8 launch -> unused"]));
+    assert_eq!(found.sites, once(["s_load_dwordx8 launch s20 -> unused"]));
     // Read by a scalar operation (Q11), and so a computed base after:
     // its low dword computed, its high one still the first site's.
     let found = traced(&[POINTER, ADD, POINTER, ENDPGM]);
     assert_eq!(
         found.sites,
         once([
-            "s_load_dwordx2 launch -> address+scalar",
+            "s_load_dwordx2 launch s2 -> address+scalar",
             "s_load_dwordx2 uniform -> unused",
         ])
     );
@@ -363,7 +366,7 @@ fn a_constant_compare_reads_its_register_and_a_constant_add_reads_a_link() {
     assert_eq!(
         found.sites,
         once([
-            "s_load_dwordx2 launch -> address+scalar",
+            "s_load_dwordx2 launch s2 -> address+scalar",
             "s_load_dwordx2 loaded -> unused",
         ])
     );
@@ -457,7 +460,7 @@ fn a_call_targets_class_is_named_and_nothing_is_known_behind_it() {
         found.sites,
         [
             (
-                "s_load_dwordx2 launch -> jump".to_string(),
+                "s_load_dwordx2 launch s2 -> jump".to_string(),
                 Count { all: 1, assumed: 0 }
             ),
             (
@@ -528,7 +531,8 @@ fn the_parts_are_in_the_survey_line() {
     ]
     .concat();
     let line = survey(&program).to_string();
-    let parts = " | sites: s_load_dwordx8 launch -> data+image x1 | resources: image loaded x1; \
+    let parts =
+        " | sites: s_load_dwordx8 launch s20 -> data+image x1 | resources: image loaded x1; \
                  sampler launch x1 | calls: s_call_b64 place x1; s_setpc_b64 link x1 | link: \
                  read by s_add_u32 x1 | mode: 0xf0 x1 | most: regions 0, images 1, samplers 1";
     assert!(line.ends_with(parts), "{line}");
