@@ -184,8 +184,10 @@ pub enum Hatch {
     NetworkNotServed,
     /// A call on the title's graphics device, which the host gives so
     /// start-up gets past device creation but does not serve yet, or the
-    /// device's creation itself. Counted once per call. Removed in step 3,
-    /// when the translator serves the device.
+    /// device's creation itself. Counted once per call. Also a served call
+    /// whose effect nothing reads yet: a buffer view made at an address
+    /// (docs/shader-draw-form.md §9.2), until a root table is decoded.
+    /// Removed in step 3, when the translator serves the device.
     GraphicsNotServed,
     /// The title asked for a signed-in user and got the host's one local
     /// user, who has no account, profile or saves online. Counted once per

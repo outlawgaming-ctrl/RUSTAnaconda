@@ -67,6 +67,42 @@ pub(crate) fn title_bytes(address: u64, len: u64) -> Option<Vec<u8>> {
     (!at.is_null()).then(|| unsafe { std::slice::from_raw_parts(at, len) }.to_vec())
 }
 
+/// Writes `bytes` into title memory at `address`, and says whether all of
+/// them were written. The write is made through the system, so a
+/// destination that is not writable costs the call its effect, not the
+/// run.
+#[cfg(windows)]
+pub(crate) fn title_write(address: u64, bytes: &[u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut written = 0;
+    // SAFETY: a copy out of `bytes`, of its length; an unwritable
+    // destination is the call's failure.
+    let copied = unsafe {
+        WriteProcessMemory(
+            GetCurrentProcess(),
+            address as *const _,
+            bytes.as_ptr().cast(),
+            bytes.len(),
+            &mut written,
+        )
+    };
+    copied != 0 && written == bytes.len()
+}
+
+/// As on Windows, for the tests elsewhere: they name only their own
+/// arrays, so the bytes are written in place.
+#[cfg(not(windows))]
+pub(crate) fn title_write(address: u64, bytes: &[u8]) -> bool {
+    let at = address as *mut u8;
+    if at.is_null() {
+        return false;
+    }
+    // SAFETY: the tests' own arrays.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at, bytes.len()) };
+    true
+}
+
 /// What [`report`] said of each container already seen, so a shader many
 /// pipelines share is lowered once.
 static REPORTS: Mutex<BTreeMap<Vec<u8>, String>> = Mutex::new(BTreeMap::new());

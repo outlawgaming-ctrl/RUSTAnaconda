@@ -16,11 +16,16 @@
 //! draws and clears after the mark are refused (§9.9 step 11), no host
 //! that makes anything may run in a title.
 //!
+//! A dispatch is refused: nothing replays compute work yet. So is a draw
+//! under the console's rectangle list, which D3D12 does not have, and a
+//! draw with a graphics root view bound, whose kind and size the recording
+//! does not hold.
+//!
 //! Vertex buffer views are not decoded: no host consumer exists until the
 //! shader's memory and launch inputs are built (§9.9 steps 7 and 8).
 
 use super::{
-    draw_refusal, u32_at, u64_at, Bound, Command, Recording, Span, BLEND_FACTOR_BYTES,
+    draw_refusal, u32_at, u64_at, Bound, Command, Recording, Span, Topology, BLEND_FACTOR_BYTES,
     CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES, RENDER_TARGETS_MAX, VIEWPORTS_MAX,
     VIEWPORT_BYTES, WORD_BYTES,
 };
@@ -31,8 +36,9 @@ pub const VIEWPORT_BOUNDS_MIN: i32 = -32768;
 /// The highest viewport edge D3D12 takes (`D3D12_VIEWPORT_BOUNDS_MAX`).
 pub const VIEWPORT_BOUNDS_MAX: i32 = 32767;
 
-/// Why a recorded draw or clear was not made. One reason each: the first
-/// that applies, in this order.
+/// Why a recorded draw, clear or dispatch was not made. One reason each:
+/// the first the decode finds, in this order, then the first the host
+/// gives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unresolved {
     /// [`draw_refusal`] gave a reason (the draw dump names which).
@@ -45,16 +51,24 @@ pub enum Unresolved {
     Payload,
     /// A clear with rectangles: no call site passed that form.
     Rectangles,
-    /// The primitive topology is not recorded (slot 20 is not settled).
+    /// No primitive topology is set: slot 20 was not called in this list,
+    /// or its last call passed a value that is not served.
     Topology,
+    /// The console's rectangle list: the host does not expand its three
+    /// corners into triangles yet.
+    RectangleList,
     /// No host pipeline for the description number.
     Pipeline,
     /// A handle names no host view, or a single range of more than one
     /// target, whose later handles only the api side can step to.
     Targets,
     /// The shader inputs are not built: the memory (step 7), the launch
-    /// block (step 8) and the stop counters (step 12).
+    /// block (step 8) and the stop counters (step 12). Also a draw with a
+    /// graphics root view bound (slot 44): its kind and byte size are not
+    /// recorded, so nothing can be bound for it.
     Arguments,
+    /// A dispatch: nothing replays compute work yet.
+    Compute,
     /// This GPU replays nothing, or a host graphics call failed (logged).
     Host,
 }
@@ -90,7 +104,7 @@ impl Tally {
     }
 }
 
-/// What one execute did with its lists' draws and clears.
+/// What one execute did with its lists' draws, clears and dispatches.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Executed {
     /// Draws the host made.
@@ -103,6 +117,8 @@ pub struct Executed {
     pub clears_made: u64,
     /// Clears not made, by reason.
     pub clears_refused: Tally,
+    /// Dispatches not made, by reason. None is made yet.
+    pub dispatches_refused: Tally,
 }
 
 impl Executed {
@@ -131,6 +147,9 @@ pub struct Draw {
     pub vertices: u32,
     /// The instances: 0 or 1 ([`draw_refusal`] refuses more).
     pub instances: u32,
+    /// The primitive topology set before the draw. The decode refuses a
+    /// [`Topology::RectangleList`], so a host is never handed one.
+    pub topology: Topology,
     /// Each viewport: left, top, width, height, least and most depth.
     pub viewports: Vec<[f32; 6]>,
     /// Each scissor rectangle: left, top, right, bottom.
@@ -227,6 +246,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host) -> Executed {
                     Ok(()) => executed.clears_made += 1,
                     Err(why) => executed.clears_refused.add(why),
                 },
+                Command::Dispatch { .. } => executed.dispatches_refused.add(Unresolved::Compute),
                 _ => {}
             }
             bound.apply(command);
@@ -280,10 +300,20 @@ fn decode_draw(
     if handles.len() != targets.count as usize * CPU_HANDLE_BYTES {
         return Err(Unresolved::Payload);
     }
+    let topology = match bound.topology {
+        None => return Err(Unresolved::Topology),
+        // Drawn as a triangle list it would cover half the rectangle.
+        Some(Topology::RectangleList) => return Err(Unresolved::RectangleList),
+        Some(topology @ Topology::TriangleList) => topology,
+    };
+    if !bound.graphics_views.is_empty() {
+        return Err(Unresolved::Arguments);
+    }
     Ok(Draw {
         description: pipeline.description,
         vertices,
         instances,
+        topology,
         viewports,
         scissors,
         blend_factor,
@@ -413,6 +443,7 @@ mod tests {
     /// A list that binds everything a draw needs, with no draw yet.
     fn bound() -> Recording {
         let mut r = Recording::new();
+        r.push(Command::Topology(Topology::TriangleList));
         let command = viewports(&mut r, &[VIEWPORT]);
         r.push(command);
         let command = scissors(&mut r, &[SCISSOR]);
@@ -483,9 +514,11 @@ mod tests {
             Unresolved::Payload,
             Unresolved::Rectangles,
             Unresolved::Topology,
+            Unresolved::RectangleList,
             Unresolved::Pipeline,
             Unresolved::Targets,
             Unresolved::Arguments,
+            Unresolved::Compute,
             Unresolved::Host,
         ];
         assert_eq!(all.len(), Unresolved::COUNT);
@@ -512,6 +545,7 @@ mod tests {
                 description: DESCRIPTION,
                 vertices: 3,
                 instances: 1,
+                topology: Topology::TriangleList,
                 viewports: vec![VIEWPORT, odd],
                 scissors: vec![SCISSOR, rect],
                 blend_factor: FACTOR,
@@ -560,7 +594,8 @@ mod tests {
         }));
         r.push(DRAW);
         assert_eq!(refusal(&r), Unresolved::Unset, "Unset beats Payload");
-        for unset in 0..3 {
+        // The topology is command 0; the three payloads follow it.
+        for unset in 1..4 {
             let mut r = Recording::new();
             for (i, &command) in bound().commands().iter().enumerate() {
                 if i != unset {
@@ -583,6 +618,102 @@ mod tests {
             vec![Command::Viewports(ragged), Command::RenderTargets(two)]
         });
         assert_eq!(refusal(&r), Unresolved::Payload, "Payload beats Targets");
+    }
+
+    #[test]
+    fn a_draw_with_no_topology_or_a_rectangle_list_is_refused_by_name() {
+        // No topology set in the list, with everything else bound.
+        let mut whole = bound();
+        whole.commands.remove(0);
+        whole.push(DRAW);
+        assert_eq!(refusal(&whole), Unresolved::Topology);
+
+        let rectangles = drawn(|_| vec![Command::Topology(Topology::RectangleList)]);
+        assert_eq!(refusal(&rectangles), Unresolved::RectangleList);
+
+        // The last topology set is the draw's, and a list inherits none.
+        let back = drawn(|_| {
+            vec![
+                Command::Topology(Topology::RectangleList),
+                Command::Topology(Topology::TriangleList),
+            ]
+        });
+        let mut host = Fake::default();
+        assert_eq!(replay(&[&back], &mut host).draws_made, 1);
+        assert_eq!(host.draws[0].topology, Topology::TriangleList);
+
+        // A bad payload and a single range of two are found first.
+        let ragged = drawn(|_| {
+            vec![
+                Command::Topology(Topology::RectangleList),
+                Command::BlendFactor(Span { start: 0, len: 4 }),
+            ]
+        });
+        assert_eq!(refusal(&ragged), Unresolved::Payload);
+        let range = drawn(|r| {
+            let mut two = targets(r, &[TARGET]);
+            (two.count, two.single_range) = (2, true);
+            vec![
+                Command::Topology(Topology::RectangleList),
+                Command::RenderTargets(two),
+            ]
+        });
+        assert_eq!(refusal(&range), Unresolved::Targets);
+        // So is a handle span outside the arena, with no topology set.
+        let far = drawn(|r| {
+            let mut one = targets(r, &[TARGET]);
+            one.handles = Some(Span {
+                start: 1 << 20,
+                len: 8,
+            });
+            vec![Command::NoTopology, Command::RenderTargets(one)]
+        });
+        assert_eq!(refusal(&far), Unresolved::Payload);
+        let unset = drawn(|_| vec![Command::NoTopology]);
+        assert_eq!(refusal(&unset), Unresolved::Topology);
+    }
+
+    #[test]
+    fn a_draw_with_a_root_view_bound_is_refused_for_its_arguments() {
+        let view = Command::GraphicsRootView {
+            index: 0,
+            address: 0x1000,
+        };
+        assert_eq!(refusal(&drawn(|_| vec![view])), Unresolved::Arguments);
+        // A table bound over it, or a new root signature, unbinds it.
+        let table = Command::GraphicsRootTable {
+            index: 0,
+            handle: 0x40,
+        };
+        for unbind in [table, Command::GraphicsRootSignature(5)] {
+            let r = drawn(|_| vec![view, unbind]);
+            assert_eq!(replay(&[&r], &mut Fake::default()).draws_made, 1);
+        }
+    }
+
+    #[test]
+    fn a_dispatch_is_refused_and_counted_apart_from_draws() {
+        let mut r = drawn(|_| {
+            vec![
+                Command::ComputeRootSignature(6),
+                Command::ComputeRootTable {
+                    index: 0,
+                    handle: 0x40,
+                },
+                Command::Dispatch { x: 4, y: 4, z: 1 },
+            ]
+        });
+        r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        let mut host = Fake::default();
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(executed.dispatches_refused.of(Unresolved::Compute), 2);
+        assert_eq!(executed.dispatches_refused.total(), 2);
+        assert_eq!(executed.draws_made, 1, "the draw between them is made");
+        assert_eq!(executed.draws_refused, Tally::default());
+        assert_eq!(executed.clears_refused, Tally::default());
+        let refused = refuse_all(&[&r]);
+        assert_eq!(refused.dispatches_refused.of(Unresolved::Compute), 2);
+        assert_eq!(refused.host_failed().dispatches_refused.total(), 2);
     }
 
     #[test]

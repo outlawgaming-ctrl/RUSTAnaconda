@@ -1,9 +1,9 @@
 //! The typed command list and the list methods it serves
 //! (docs/shader-draw-form.md §9.5, §9.9 step 5).
 //!
-//! A method is served only when run 62 settled its signature and run 63,
-//! run 68 or run 69 read its call site (§9.2): slots 12, 21, 22, 23, 25,
-//! 32, 33, 34, 48, 50 and 52. Each handler checks every argument and records one [`Command`];
+//! A method is served only when a run settled its signature and run 63,
+//! run 68, run 69 or run 78 read its call site (§9.2): slots 12, 14, 20,
+//! 21, 22, 23, 25, 32, 33, 34, 35, 44, 48, 50 and 52. Each handler checks every argument and records one [`Command`];
 //! payloads passed by pointer are copied through [`title_bytes`] at call
 //! time. A failed check,
 //! or recording off (`ANACONDA_DRAW_REPLAY`, through
@@ -11,45 +11,82 @@
 //! goes to `unserved` as before: counted, `E_NOTIMPL`. Every call marks the
 //! trace either way, so its counts stay whole.
 //!
-//! Slot 12's draws are recorded, but nothing hands a recording to the
-//! replayer yet (§9.9 step 11), so each recorded draw counts
-//! `Hatch::DrawDropped`.
+//! Slot 12's draws and slot 14's dispatches are recorded as work. The
+//! queue's execute (the `queue` module) hands the recording to the
+//! replayer and counts what it refuses as `Hatch::DrawDropped`; work in a
+//! recording that is reset before any execute took it is counted at the
+//! reset, so each recorded draw or dispatch that is not made is counted
+//! once.
 //! The first draws of each pipeline description are dumped with the state
 //! bound before them (§9.9 step 6, [`recorded::dump`]).
 
 use super::{
-    is_kind, trace, unserved, Heap, Object, Pipeline, CLEAR_RENDER_TARGET_VIEW, DRAW_INSTANCED,
-    HEAP_KIND, IA_SET_VERTEX_BUFFERS, LIST_KIND, OM_SET_BLEND_FACTOR, OM_SET_RENDER_TARGETS,
-    PIPELINE_KIND, ROOT_SIGNATURE_KIND, RS_SET_SCISSOR_RECTS, RS_SET_VIEWPORTS,
+    increment, is_kind, trace, unserved, Heap, Object, Pipeline, CLEAR_RENDER_TARGET_VIEW,
+    DISPATCH, DRAW_INSTANCED, HEAP_KIND, IA_SET_PRIMITIVE_TOPOLOGY, IA_SET_VERTEX_BUFFERS,
+    LIST_KIND, OM_SET_BLEND_FACTOR, OM_SET_RENDER_TARGETS, PIPELINE_KIND, ROOT_SIGNATURE_KIND,
+    RS_SET_SCISSOR_RECTS, RS_SET_VIEWPORTS, SET_COMPUTE_ROOT_DESCRIPTOR_TABLE,
     SET_COMPUTE_ROOT_SIGNATURE, SET_DESCRIPTOR_HEAPS, SET_GRAPHICS_ROOT_SIGNATURE,
-    SET_PIPELINE_STATE, S_OK,
+    SET_GRAPHICS_ROOT_VIEW, SET_PIPELINE_STATE, S_OK,
 };
 use crate::shaders::title_bytes;
-use anaconda_measure::Hatch;
+use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::dump::Dumps;
 use anaconda_memory::list::{
-    self as recorded, Command, Recording, RenderTargets, BLEND_FACTOR_BYTES, CLEAR_COLOR_BYTES,
-    CPU_HANDLE_BYTES, DESCRIPTOR_HEAPS_MAX, RECT_BYTES, RENDER_TARGETS_MAX,
-    VERTEX_BUFFER_VIEW_BYTES, VERTEX_INPUT_SLOTS, VIEWPORTS_MAX, VIEWPORT_BYTES,
+    self as recorded, Command, Recording, RenderTargets, Topology, BLEND_FACTOR_BYTES,
+    CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, DESCRIPTOR_HEAPS_MAX, DISPATCH_GROUPS_MAX, RECT_BYTES,
+    RENDER_TARGETS_MAX, ROOT_PARAMETERS_MAX, VERTEX_BUFFER_VIEW_BYTES, VERTEX_INPUT_SLOTS,
+    VIEWPORTS_MAX, VIEWPORT_BYTES,
 };
-use anaconda_native::{with_run, RunContext};
+use anaconda_native::with_run;
 use std::ffi::c_void;
-use std::sync::{Mutex, PoisonError};
+use std::ops::{Deref, DerefMut};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The bytes of one object pointer in an array the title passes.
-const POINTER_BYTES: usize = 8;
+pub(super) const POINTER_BYTES: usize = 8;
 /// The descriptor heap types a list binds
 /// (`D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV` and `_SAMPLER`).
 const SHADER_HEAP_TYPES: [u32; 2] = [0, 1];
 /// `D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE`.
 const SHADER_VISIBLE: u32 = 1;
 
+/// A list's recording, and how much of its work an execute counted.
+#[derive(Default)]
+pub(super) struct Recorded {
+    recording: Recording,
+    /// The draws and dispatches the recording held when the queue's
+    /// execute last took it, since the last reset: what was not made of
+    /// them is counted, so the reset counts only the work after them.
+    executed: u64,
+}
+
+impl Recorded {
+    /// Notes that an execute took the recording as it is now.
+    pub(super) fn mark_executed(&mut self) {
+        self.executed = self.recording.work();
+    }
+}
+
+impl Deref for Recorded {
+    type Target = Recording;
+
+    fn deref(&self) -> &Recording {
+        &self.recording
+    }
+}
+
+impl DerefMut for Recorded {
+    fn deref_mut(&mut self) -> &mut Recording {
+        &mut self.recording
+    }
+}
+
 /// A command list: the object, then its recording. Close keeps the
 /// recording; the reset clears it.
 #[repr(C)]
 pub(super) struct List {
     object: Object,
-    recording: Mutex<Recording>,
+    recording: Mutex<Recorded>,
 }
 
 impl List {
@@ -61,21 +98,52 @@ impl List {
         }
     }
 
-    fn recording(&self) -> std::sync::MutexGuard<'_, Recording> {
+    /// The list's recording, locked.
+    pub(super) fn recording(&self) -> MutexGuard<'_, Recorded> {
         self.recording
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Empties the recording for the list's reset and returns the draws
+    /// and dispatches it held that no execute took.
+    pub(super) fn reset(&self) -> u64 {
+        let mut recorded = self.recording();
+        let never_executed = recorded.work().saturating_sub(recorded.executed);
+        recorded.clear();
+        recorded.executed = 0;
+        never_executed
+    }
 }
 
-/// Empties the recording of the list `this`, for its reset.
+/// Empties the recording of the list `this`, for its reset. Work no
+/// execute took is dropped here, and counted when a run is current.
+// shortcut: work recorded in a list that is neither executed nor reset
+// before the run ends is not counted; count it at the run's end if a run
+// shows such lists.
 pub(super) fn clear(this: *const List) {
+    if with_run(|run| cleared(&run.hatches, this)).is_none() {
+        // SAFETY: a list this module made, alive for the process.
+        unsafe { &*this }.reset();
+    }
+}
+
+/// Resets the list `this` and counts in `hatches` the work no execute
+/// took.
+fn cleared(hatches: &HatchTally, this: *const List) {
     // SAFETY: a list this module made, alive for the process.
-    unsafe { &*this }.recording().clear();
+    count_dropped(hatches, unsafe { &*this }.reset());
+}
+
+/// Counts `work` draws or dispatches that were recorded and not made.
+pub(super) fn count_dropped(hatches: &HatchTally, work: u64) {
+    for _ in 0..work {
+        hatches.add(Hatch::DrawDropped);
+    }
 }
 
 /// Whether the run's GPU wants the lists recorded.
-fn records() -> bool {
+pub(super) fn records() -> bool {
     with_run(|r| r.gpu().is_some_and(|gpu| gpu.replays_lists())).unwrap_or(false)
 }
 
@@ -87,7 +155,8 @@ type Words = [usize; trace::ARGS];
 /// the recording and marks the trace. Off, or when `command` makes
 /// nothing, the call is unserved with all its `words`, so the log shows
 /// only what the title passed. A `command` that makes nothing leaves the
-/// state bound before it, except slot 25's, which pushes an unbind itself.
+/// state bound before it, except slot 20's and slot 25's, which push an
+/// unset themselves.
 fn record(
     on: bool,
     this: *const List,
@@ -112,7 +181,7 @@ fn record(
 
 /// The `count` elements of `size` bytes the title passes at `at`, when
 /// `count` is 1 to `max` and every byte is readable.
-fn counted(count: u32, max: u32, size: usize, at: u64) -> Option<Vec<u8>> {
+pub(super) fn counted(count: u32, max: u32, size: usize, at: u64) -> Option<Vec<u8>> {
     if !(1..=max).contains(&count) {
         return None;
     }
@@ -177,18 +246,95 @@ fn draw(on: bool, this: *const List, words: Words) -> u32 {
             eprintln!("[graphics] frame {frame}: list {:#x} {line}", this as usize);
         }
     }
-    with_run(|r| dropped(r, status));
     status
 }
 
-/// Counts a draw that `status` says was recorded as dropped.
-fn dropped(run: &RunContext, status: u32) {
-    if status == S_OK {
-        // shortcut: nothing hands a recording to the replayer, so every
-        // recorded draw is dropped; count the draws `execute` refuses
-        // instead when §9.9 step 11 adds the queue's execute.
-        run.hatches.add(Hatch::DrawDropped);
-    }
+handler!(
+    /// Slot 14, `Dispatch(u32 x, u32 y, u32 z)`: the thread group counts
+    /// (run 78). The call site writes 32 bits of each and no stack word.
+    dispatch,
+    dispatched
+);
+
+fn dispatched(on: bool, this: *const List, words: Words) -> u32 {
+    let [x, y, z] = [0, 1, 2].map(|i| words[i] as u32);
+    record(on, this, DISPATCH, words, |_| {
+        // D3D12 takes 0 as a dispatch of nothing, but no logged call
+        // passes it, so it is not served.
+        let taken = [x, y, z]
+            .iter()
+            .all(|groups| (1..=DISPATCH_GROUPS_MAX).contains(groups));
+        taken.then_some(Command::Dispatch { x, y, z })
+    })
+}
+
+handler!(
+    /// Slot 20, `IASetPrimitiveTopology(u32 topology)` (run 78). Only a
+    /// triangle list and the console's rectangle list have logged calls,
+    /// so only those two values are served.
+    set_primitive_topology,
+    primitive_topology
+);
+
+fn primitive_topology(on: bool, this: *const List, words: Words) -> u32 {
+    // The call site writes 32 bits, so the high bits are not the title's.
+    let value = words[0] as u32;
+    record(on, this, IA_SET_PRIMITIVE_TOPOLOGY, words, |r| {
+        let topology = Topology::of(value);
+        if topology.is_none() {
+            // The call stays unserved, and the unset is recorded so no
+            // replayed draw uses the topology set before it.
+            r.push(Command::NoTopology);
+        }
+        topology.map(Command::Topology)
+    })
+}
+
+/// A root parameter index as the call sites pass it: the whole word, a
+/// zero-extended byte, below [`ROOT_PARAMETERS_MAX`].
+fn root_index(word: usize) -> Option<u32> {
+    u32::try_from(word)
+        .ok()
+        .filter(|&index| index < ROOT_PARAMETERS_MAX)
+}
+
+handler!(
+    /// Slot 35 (PC slot 31), `SetComputeRootDescriptorTable(u32 index, u64
+    /// GPU descriptor handle)` (run 78). No dispatch is replayed, so
+    /// nothing reads it yet.
+    set_compute_root_descriptor_table,
+    compute_root_table
+);
+
+fn compute_root_table(on: bool, this: *const List, words: Words) -> u32 {
+    let handle = words[1] as u64;
+    record(on, this, SET_COMPUTE_ROOT_DESCRIPTOR_TABLE, words, |_| {
+        let index = root_index(words[0])?;
+        // A host-side guard, not part of the signature: the host's heaps
+        // give GPU handles that are CPU addresses, so a table's first
+        // descriptor must be readable. It goes if the two ever differ.
+        let descriptor = u64::from(increment(SHADER_HEAP_TYPES[0]));
+        title_bytes(handle, descriptor)?;
+        Some(Command::ComputeRootTable { index, handle })
+    })
+}
+
+handler!(
+    /// Slot 44, a graphics root view: `(u32 index, u64 GPU virtual
+    /// address)` (run 78). Which kind of view the root signature makes it
+    /// is not known, and its size is not passed, so replay refuses a draw
+    /// with one bound. A null address was never logged and is not served
+    /// as an unbind.
+    set_graphics_root_view,
+    graphics_root_view
+);
+
+fn graphics_root_view(on: bool, this: *const List, words: Words) -> u32 {
+    let address = words[1] as u64;
+    record(on, this, SET_GRAPHICS_ROOT_VIEW, words, |_| {
+        let index = root_index(words[0])?;
+        (address != 0).then_some(Command::GraphicsRootView { index, address })
+    })
 }
 
 handler!(
@@ -371,8 +517,7 @@ fn root_signature(words: Words) -> Option<u64> {
 
 handler!(
     /// Slot 33 (PC slot 29), `SetComputeRootSignature(root signature
-    /// object)`. No dispatch is served, so nothing reads it yet; the
-    /// dispatch is counted unserved.
+    /// object)`. No dispatch is replayed, so nothing reads it yet.
     set_compute_root_signature,
     compute_root_signature
 );
@@ -762,18 +907,191 @@ mod tests {
     }
 
     #[test]
-    fn each_recorded_draw_counts_one_drop_and_a_refused_one_none() {
-        use anaconda_measure::HatchTally;
-        use std::sync::Arc;
-        let hatches = Arc::new(HatchTally::new());
-        let run = RunContext::new(0, Arc::clone(&hatches), None);
+    fn a_reset_counts_the_work_no_execute_took_and_only_once() {
         let l = list();
+        // SAFETY: a list made by `list`.
+        let typed = unsafe { &*l };
+        let factor = [1.0f32; 4];
+        assert_eq!(blend_factor(true, l, w(&[address(&factor)])), S_OK);
         for _ in 0..2 {
-            dropped(&run, draw(true, l, w(&[6, 2, 4, 5])));
+            assert_eq!(draw(true, l, w(&[6, 2, 4, 5])), S_OK);
         }
+        assert_eq!(dispatched(true, l, w(&[3, 2, 1])), S_OK);
+        // Unserved work was never recorded, so it is not counted here.
+        assert_eq!(draw(false, l, w(&[6, 2, 4, 5])), E_NOTIMPL);
+        assert_eq!(dispatched(true, l, w(&[0, 2, 1])), E_NOTIMPL);
+        assert_eq!(typed.reset(), 3, "two draws and a dispatch");
+        assert!(commands(l).is_empty());
+        assert_eq!(typed.reset(), 0, "an empty recording drops nothing");
+
+        // An execute counted this recording's work, so the reset does not;
+        // work recorded after the execute is the reset's to count, and the
+        // recording after that reset is on its own again.
+        assert_eq!(draw(true, l, w(&[6, 2, 4, 5])), S_OK);
+        typed.recording().mark_executed();
+        assert_eq!(typed.reset(), 0);
+        assert_eq!(draw(true, l, w(&[6, 2, 4, 5])), S_OK);
+        typed.recording().mark_executed();
+        assert_eq!(draw(true, l, w(&[6, 2, 4, 5])), S_OK);
+        assert_eq!(dispatched(true, l, w(&[3, 2, 1])), S_OK);
+        assert_eq!(typed.reset(), 2, "the work after the execute");
+        assert_eq!(draw(true, l, w(&[6, 2, 4, 5])), S_OK);
+        assert_eq!(typed.reset(), 1);
+
+        let hatches = HatchTally::new();
+        count_dropped(&hatches, 3);
+        count_dropped(&hatches, 0);
+        assert_eq!(hatches.get(Hatch::DrawDropped), 3);
+    }
+
+    #[test]
+    fn the_lists_reset_counts_its_dropped_work_as_a_hatch() {
+        let l = list();
+        assert_eq!(draw(true, l, w(&[6, 2, 4, 5])), S_OK);
+        assert_eq!(dispatched(true, l, w(&[3, 2, 1])), S_OK);
+        let hatches = HatchTally::new();
+        cleared(&hatches, l);
         assert_eq!(hatches.get(Hatch::DrawDropped), 2);
-        dropped(&run, draw(false, l, w(&[6, 2, 4, 5])));
-        assert_eq!(hatches.get(Hatch::DrawDropped), 2);
+        assert!(commands(l).is_empty());
+        cleared(&hatches, l);
+        assert_eq!(hatches.get(Hatch::DrawDropped), 2, "nothing twice");
+        // With no run current the reset still empties the recording.
+        assert_eq!(draw(true, l, w(&[6, 2, 4, 5])), S_OK);
+        clear(l);
+        assert!(commands(l).is_empty());
+    }
+
+    #[test]
+    fn a_dispatch_is_recorded_with_its_three_counts() {
+        let l = list();
+        let max = DISPATCH_GROUPS_MAX as usize;
+        assert_eq!(dispatched(true, l, w(&[5, 3, 2])), S_OK);
+        assert_eq!(dispatched(true, l, w(&[max, 1, max])), S_OK);
+        // The stack words and the high dwords are not the title's.
+        let junk_high = 0xdead_beef_0000_0007;
+        assert_eq!(
+            dispatched(true, l, w(&[junk_high, 1, 1, 9, 9, 9, 9, 9])),
+            S_OK
+        );
+        let m = DISPATCH_GROUPS_MAX;
+        assert_eq!(
+            commands(l),
+            [
+                Command::Dispatch { x: 5, y: 3, z: 2 },
+                Command::Dispatch { x: m, y: 1, z: m },
+                Command::Dispatch { x: 7, y: 1, z: 1 },
+            ]
+        );
+        let before = calls(DISPATCH);
+        for words in [
+            w(&[0, 1, 1]),
+            w(&[1, 0, 1]),
+            w(&[1, 1, 0]),
+            w(&[max + 1, 1, 1]),
+            w(&[1, max + 1, 1]),
+            w(&[1, 1, max + 1]),
+        ] {
+            assert_eq!(dispatched(true, l, words), E_NOTIMPL, "{words:?}");
+        }
+        assert!(calls(DISPATCH) >= before + 6, "each is counted");
+        assert_eq!(commands(l).len(), 3);
+    }
+
+    #[test]
+    fn only_the_two_proven_topologies_are_recorded() {
+        let l = list();
+        let triangles = Topology::TRIANGLE_LIST_VALUE as usize;
+        let rectangles = Topology::RECTANGLE_LIST_VALUE as usize;
+        assert_eq!(primitive_topology(true, l, w(&[triangles])), S_OK);
+        // The other registers are leftovers.
+        assert_eq!(primitive_topology(true, l, w(&[rectangles, 7, 9])), S_OK);
+        assert_eq!(
+            commands(l),
+            [
+                Command::Topology(Topology::TriangleList),
+                Command::Topology(Topology::RectangleList),
+            ]
+        );
+        let before = calls(IA_SET_PRIMITIVE_TOPOLOGY);
+        // Undefined, points, lines, a strip, and values past the proven two.
+        for value in [0, 1, 2, 3, 5, 6, 0x10, 0x12, 0x13, 0x21, 0x100 + triangles] {
+            assert_eq!(primitive_topology(true, l, w(&[value])), E_NOTIMPL);
+        }
+        assert!(calls(IA_SET_PRIMITIVE_TOPOLOGY) >= before + 11);
+        // Each refused value unsets the topology, so no draw after it is
+        // replayed with the one set before.
+        assert_eq!(commands(l).len(), 2 + 11);
+        assert_eq!(commands(l).last(), Some(&Command::NoTopology));
+        assert_eq!(primitive_topology(false, l, w(&[5])), E_NOTIMPL);
+        assert_eq!(commands(l).len(), 2 + 11, "nothing while not recording");
+    }
+
+    #[test]
+    fn a_compute_root_table_is_recorded_by_index_and_handle() {
+        let l = list();
+        let table = [0u8; 64];
+        let at = address(&table);
+        let last = ROOT_PARAMETERS_MAX as usize - 1;
+        assert_eq!(compute_root_table(true, l, w(&[0, at])), S_OK);
+        // r9 and the stack words are leftovers.
+        assert_eq!(compute_root_table(true, l, w(&[last, at, 5, 6, 7])), S_OK);
+        assert_eq!(
+            commands(l),
+            [
+                Command::ComputeRootTable {
+                    index: 0,
+                    handle: at as u64
+                },
+                Command::ComputeRootTable {
+                    index: last as u32,
+                    handle: at as u64
+                },
+            ]
+        );
+        let before = calls(SET_COMPUTE_ROOT_DESCRIPTOR_TABLE);
+        for words in [
+            w(&[last + 1, at]),
+            w(&[1 << 32, at]),
+            w(&[usize::MAX, at]),
+            w(&[0, 0]),
+        ] {
+            assert_eq!(compute_root_table(true, l, words), E_NOTIMPL, "{words:?}");
+        }
+        assert!(calls(SET_COMPUTE_ROOT_DESCRIPTOR_TABLE) >= before + 4);
+        assert_eq!(commands(l).len(), 2);
+    }
+
+    #[test]
+    fn a_graphics_root_view_is_recorded_by_index_and_address() {
+        let l = list();
+        let last = ROOT_PARAMETERS_MAX as usize - 1;
+        assert_eq!(graphics_root_view(true, l, w(&[0, 0x7000_1000])), S_OK);
+        // r9 and the stack words are leftovers; the address is a GPU
+        // address, never read here.
+        assert_eq!(graphics_root_view(true, l, w(&[last, 0x10, 1, 2, 3])), S_OK);
+        assert_eq!(
+            commands(l),
+            [
+                Command::GraphicsRootView {
+                    index: 0,
+                    address: 0x7000_1000
+                },
+                Command::GraphicsRootView {
+                    index: last as u32,
+                    address: 0x10
+                },
+            ]
+        );
+        let before = calls(SET_GRAPHICS_ROOT_VIEW);
+        for words in [
+            w(&[last + 1, 0x7000_1000]),
+            w(&[1 << 32, 0x7000_1000]),
+            w(&[0, 0]),
+        ] {
+            assert_eq!(graphics_root_view(true, l, words), E_NOTIMPL, "{words:?}");
+        }
+        assert!(calls(SET_GRAPHICS_ROOT_VIEW) >= before + 3);
+        assert_eq!(commands(l).len(), 2);
     }
 
     /// `views` as the title packs them: address, size, stride.
@@ -849,6 +1167,10 @@ mod tests {
             SET_GRAPHICS_ROOT_SIGNATURE,
             IA_SET_VERTEX_BUFFERS,
             CLEAR_RENDER_TARGET_VIEW,
+            DISPATCH,
+            IA_SET_PRIMITIVE_TOPOLOGY,
+            SET_COMPUTE_ROOT_DESCRIPTOR_TABLE,
+            SET_GRAPHICS_ROOT_VIEW,
         ] {
             let before = calls(n);
             // SAFETY: every served slot takes `this` and eight words; the
@@ -892,6 +1214,19 @@ mod tests {
         assert_eq!(
             slot(CLEAR_RENDER_TARGET_VIEW),
             clear_render_target_view as *const ()
+        );
+        assert_eq!(slot(DISPATCH), dispatch as *const ());
+        assert_eq!(
+            slot(IA_SET_PRIMITIVE_TOPOLOGY),
+            set_primitive_topology as *const ()
+        );
+        assert_eq!(
+            slot(SET_COMPUTE_ROOT_DESCRIPTOR_TABLE),
+            set_compute_root_descriptor_table as *const ()
+        );
+        assert_eq!(
+            slot(SET_GRAPHICS_ROOT_VIEW),
+            set_graphics_root_view as *const ()
         );
     }
 

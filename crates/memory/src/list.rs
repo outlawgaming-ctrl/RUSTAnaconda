@@ -11,14 +11,16 @@
 //! trace side (§9.3). Slot numbers below are the console list's; run 62 settled
 //! each one on the trace side. `anaconda-api` serves slots 21, 22, 23, 25
 //! and 50, whose call sites run 63 read, 32, 33, 34 and 52, whose call
-//! sites run 68 read, and 12 and 48, whose call sites run 69 read; the
-//! others are not served until their call site is read (§9.2).
+//! sites run 68 read, 12 and 48, whose call sites run 69 read, and 14, 20,
+//! 35 and 44, whose call sites run 78 read; the others are not served
+//! until their call site is read (§9.2).
 
 use std::collections::BTreeMap;
 use std::fmt;
 
 pub mod dump;
 pub mod replay;
+pub mod view;
 
 /// The most payload bytes one recording keeps. A copy past it is refused,
 /// never cut short, so a replay never reads half a payload.
@@ -62,6 +64,14 @@ const WORD_BYTES: usize = 4;
 /// The input assembler's vertex buffer slots
 /// (`D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT`).
 pub const VERTEX_INPUT_SLOTS: u32 = 32;
+
+/// The most thread groups a dispatch takes in each dimension
+/// (`D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION`).
+pub const DISPATCH_GROUPS_MAX: u32 = 65535;
+
+/// The most parameters a root signature holds: D3D12 caps it at 64 dwords
+/// and each parameter costs at least one.
+pub const ROOT_PARAMETERS_MAX: u32 = 64;
 
 /// A byte range in a [`Recording`]'s arena.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -113,6 +123,45 @@ pub struct RenderTargets {
     pub depth: Option<u64>,
 }
 
+/// A primitive topology slot 20 sets. Only the two values run 78 proved
+/// are named; the handler leaves every other value unserved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Topology {
+    /// `D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST`.
+    TriangleList,
+    /// The console's rectangle list, which D3D12 does not have: three
+    /// vertices are three corners of a rectangle. Recorded, and refused at
+    /// replay until the host expands it.
+    RectangleList,
+}
+
+impl Topology {
+    /// The list method's number for a triangle list, as on the PC.
+    pub const TRIANGLE_LIST_VALUE: u32 = 4;
+    /// The list method's number for the console's rectangle list: the
+    /// console GPU's own primitive number, passed through (run 78).
+    pub const RECTANGLE_LIST_VALUE: u32 = 0x11;
+
+    /// The topology the list method's `value` names, when it is one of the
+    /// proven two.
+    pub fn of(value: u32) -> Option<Topology> {
+        match value {
+            Self::TRIANGLE_LIST_VALUE => Some(Topology::TriangleList),
+            Self::RECTANGLE_LIST_VALUE => Some(Topology::RectangleList),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Topology {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Topology::TriangleList => "triangle list",
+            Topology::RectangleList => "rectangle list",
+        })
+    }
+}
+
 /// One recorded list method. Handles and object identities are plain
 /// numbers the api side gives; payloads passed by pointer are [`Span`]s.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +175,15 @@ pub enum Command {
         start_vertex: u32,
         start_instance: u32,
     },
+    /// Slot 14, `Dispatch(u32 x, u32 y, u32 z)`: the thread group counts,
+    /// each 1 to [`DISPATCH_GROUPS_MAX`]. A dispatch is work, not bound
+    /// state; replay refuses it until compute work is replayed.
+    Dispatch { x: u32, y: u32, z: u32 },
+    /// Slot 20, `IASetPrimitiveTopology(u32 topology)`.
+    Topology(Topology),
+    /// Slot 20 with a value that is not served: the topology set before it
+    /// no longer holds, so no draw after it uses that one.
+    NoTopology,
     /// Slot 21, `RSSetViewports(u32 count, *const D3D12_VIEWPORT)`: the
     /// viewports, 24 bytes each.
     Viewports(Span),
@@ -148,9 +206,17 @@ pub enum Command {
     ComputeRootSignature(u64),
     /// Slot 34 (PC slot 30), `SetGraphicsRootSignature`, by id.
     GraphicsRootSignature(u64),
+    /// Slot 35 (PC slot 31), `SetComputeRootDescriptorTable(u32 index,
+    /// u64 GPU descriptor handle)`.
+    ComputeRootTable { index: u32, handle: u64 },
     /// Slot 36 (PC slot 32), `SetGraphicsRootDescriptorTable(u32 index,
     /// u64 GPU descriptor handle)`.
     GraphicsRootTable { index: u32, handle: u64 },
+    /// Slot 44, a graphics root view: `(u32 index, u64 GPU virtual
+    /// address)`. Whether it is a constant buffer, shader resource or
+    /// unordered access view is the root signature's to say, and its byte
+    /// size is not passed, so replay refuses a draw that has one bound.
+    GraphicsRootView { index: u32, address: u64 },
     /// Slot 48 (PC slot 44), `IASetVertexBuffers(u32 start, u32 count,
     /// *const D3D12_VERTEX_BUFFER_VIEW)`: `count` views of
     /// [`VERTEX_BUFFER_VIEW_BYTES`], or `None` to unbind `count` slots.
@@ -233,6 +299,13 @@ impl Recording {
         &self.commands
     }
 
+    /// How many draws and dispatches are recorded: the work that is
+    /// dropped when the recording is never executed.
+    pub fn work(&self) -> u64 {
+        let work = |c: &&Command| matches!(c, Command::Draw { .. } | Command::Dispatch { .. });
+        self.commands.iter().filter(work).count() as u64
+    }
+
     /// The bytes `span` names, or `None` when it reaches past the arena.
     pub fn bytes(&self, span: Span) -> Option<&[u8]> {
         self.arena
@@ -260,6 +333,14 @@ pub struct Bound {
     pub descriptor_heaps: [Option<u64>; DESCRIPTOR_HEAPS_MAX],
     /// Graphics root descriptor tables, by root parameter index.
     pub graphics_tables: BTreeMap<u32, u64>,
+    /// Graphics root views slot 44 bound, by root parameter index: each
+    /// view's GPU virtual address. An index holds a table or a view.
+    pub graphics_views: BTreeMap<u32, u64>,
+    /// Compute root descriptor tables slot 35 bound, by root parameter
+    /// index.
+    pub compute_tables: BTreeMap<u32, u64>,
+    /// The primitive topology slot 20 set.
+    pub topology: Option<Topology>,
     /// Vertex buffer views, one [`VERTEX_BUFFER_VIEW_BYTES`] span each, by
     /// input slot.
     pub vertex_buffers: BTreeMap<u32, Span>,
@@ -292,17 +373,35 @@ impl Bound {
             Command::Pipeline(pipeline) => self.pipeline = Some(pipeline),
             Command::NoPipeline => self.pipeline = None,
             Command::DescriptorHeaps(heaps) => self.descriptor_heaps = heaps,
-            Command::ComputeRootSignature(id) => self.compute_root_signature = Some(id),
+            Command::Topology(topology) => self.topology = Some(topology),
+            Command::NoTopology => self.topology = None,
+            // D3D12: a different root signature leaves the old root
+            // arguments undefined; the same one keeps them.
+            Command::ComputeRootSignature(id) => {
+                if self.compute_root_signature != Some(id) {
+                    self.compute_tables.clear();
+                }
+                self.compute_root_signature = Some(id);
+            }
             Command::GraphicsRootSignature(id) => {
-                // D3D12: a different root signature leaves the old root
-                // arguments undefined; the same one keeps them.
                 if self.graphics_root_signature != Some(id) {
                     self.graphics_tables.clear();
+                    self.graphics_views.clear();
                 }
                 self.graphics_root_signature = Some(id);
             }
+            Command::ComputeRootTable { index, handle } => {
+                self.compute_tables.insert(index, handle);
+            }
+            // A root parameter is a table or a view, so the last bind at
+            // an index replaces the other kind there.
             Command::GraphicsRootTable { index, handle } => {
+                self.graphics_views.remove(&index);
                 self.graphics_tables.insert(index, handle);
+            }
+            Command::GraphicsRootView { index, address } => {
+                self.graphics_tables.remove(&index);
+                self.graphics_views.insert(index, address);
             }
             Command::VertexBuffers {
                 start,
@@ -310,7 +409,8 @@ impl Bound {
                 views,
             } => self.bind_vertex_buffers(start, count, views),
             Command::RenderTargets(targets) => self.render_targets = targets,
-            Command::ClearRenderTarget { .. } | Command::Draw { .. } => {}
+            Command::ClearRenderTarget { .. } | Command::Draw { .. } | Command::Dispatch { .. } => {
+            }
         }
     }
 
@@ -506,6 +606,91 @@ mod tests {
             "a new signature drops them"
         );
         assert_eq!(bound.graphics_root_signature, Some(2));
+    }
+
+    #[test]
+    fn compute_tables_are_kept_until_the_compute_root_signature_changes() {
+        let mut bound = Bound::default();
+        bound.apply(Command::ComputeRootSignature(1));
+        for (index, handle) in [(0, 10), (1, 11), (0, 12)] {
+            bound.apply(Command::ComputeRootTable { index, handle });
+        }
+        assert_eq!(bound.compute_tables, BTreeMap::from([(0, 12), (1, 11)]));
+        assert!(bound.graphics_tables.is_empty(), "not the graphics tables");
+        bound.apply(Command::ComputeRootSignature(1));
+        assert_eq!(bound.compute_tables.len(), 2, "the same signature keeps");
+        bound.apply(Command::GraphicsRootSignature(2));
+        assert_eq!(bound.compute_tables.len(), 2, "the graphics one too");
+        bound.apply(Command::ComputeRootSignature(2));
+        assert!(bound.compute_tables.is_empty(), "a new signature drops");
+    }
+
+    #[test]
+    fn a_root_index_holds_the_last_table_or_view_bound_there() {
+        let mut bound = Bound::default();
+        bound.apply(Command::GraphicsRootSignature(1));
+        let view = |index, address| Command::GraphicsRootView { index, address };
+        let table = |index, handle| Command::GraphicsRootTable { index, handle };
+        bound.apply(view(0, 0x1000));
+        bound.apply(view(1, 0x2000));
+        bound.apply(view(0, 0x3000));
+        assert_eq!(
+            bound.graphics_views,
+            BTreeMap::from([(0, 0x3000), (1, 0x2000)])
+        );
+        bound.apply(table(1, 0x40));
+        assert_eq!(bound.graphics_views, BTreeMap::from([(0, 0x3000)]));
+        assert_eq!(bound.graphics_tables, BTreeMap::from([(1, 0x40)]));
+        bound.apply(view(1, 0x5000));
+        assert!(bound.graphics_tables.is_empty());
+        bound.apply(Command::GraphicsRootSignature(1));
+        assert_eq!(bound.graphics_views.len(), 2, "the same signature keeps");
+        bound.apply(Command::GraphicsRootSignature(2));
+        assert!(bound.graphics_views.is_empty(), "a new signature drops");
+    }
+
+    #[test]
+    fn only_the_two_proven_topologies_are_named_and_the_last_wins() {
+        assert_eq!(
+            Topology::of(Topology::TRIANGLE_LIST_VALUE),
+            Some(Topology::TriangleList)
+        );
+        assert_eq!(
+            Topology::of(Topology::RECTANGLE_LIST_VALUE),
+            Some(Topology::RectangleList)
+        );
+        for value in [0, 1, 2, 3, 5, 6, 0x10, 0x12, 0x13, 0x21, 0x104, u32::MAX] {
+            assert_eq!(Topology::of(value), None, "{value:#x}");
+        }
+        let mut bound = Bound::default();
+        assert_eq!(bound.topology, None);
+        bound.apply(Command::Topology(Topology::TriangleList));
+        bound.apply(Command::Topology(Topology::RectangleList));
+        assert_eq!(bound.topology, Some(Topology::RectangleList));
+        // A value that was not served unsets it.
+        bound.apply(Command::NoTopology);
+        assert_eq!(bound.topology, None);
+    }
+
+    #[test]
+    fn a_dispatch_binds_nothing_and_is_work() {
+        let (mut r, bound) = drawable();
+        let dispatch = Command::Dispatch { x: 3, y: 2, z: 1 };
+        let mut after = bound.clone();
+        after.apply(dispatch);
+        assert_eq!(after, bound);
+        assert_eq!(r.work(), 0, "binds and a clear are not work");
+        r.push(dispatch);
+        r.push(Command::Draw {
+            vertices: 3,
+            instances: 1,
+            start_vertex: 0,
+            start_instance: 0,
+        });
+        r.push(dispatch);
+        assert_eq!(r.work(), 3);
+        r.clear();
+        assert_eq!(r.work(), 0);
     }
 
     #[test]
