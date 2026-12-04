@@ -256,17 +256,10 @@ impl ConsoleShader {
             return Ok(Vec::new());
         }
         let record = &self.evidence.record;
-        let len = u32_at(record, EXPORT_PATCH_DWORDS_AT, "export patch length")?;
-        // With no dwords, every snippet would match the shipped code.
-        if len == 0 || u64::from(len) * DWORD as u64 > EXPORT_SNIPPET_BYTES {
-            return Err(ContainerError::Unexpected {
-                what: "export patch length",
-                found: len.into(),
-            });
-        }
+        let len = export_patch_dwords(record)?;
         let mut patches = Vec::new();
         for target in 0..EXPORT_TARGETS {
-            let slot = EXPORT_TABLE_AT + target * EXPORT_SLOT_BYTES;
+            let slot = export_slot(target);
             let at = u32_at(record, slot, "export patch offset")?;
             if at == NO_PATCH {
                 continue;
@@ -286,8 +279,7 @@ impl ConsoleShader {
             }
             let mut found = None;
             for format in 0..EXPORT_FORMATS {
-                let snippet = slot + SECOND_DWORD + format * EXPORT_SNIPPET_BYTES;
-                if slice(record, snippet, shipped.len() as u64, "export snippet")? == shipped {
+                if export_snippet(record, slot, format, len)? == shipped {
                     found.get_or_insert(format as u8);
                 }
             }
@@ -299,6 +291,95 @@ impl ConsoleShader {
         }
         Ok(patches)
     }
+
+    /// The program the console runs when render target `n` is bound with
+    /// export format `formats[n]`: each bound target's export patched in
+    /// with its format's snippet, as the runtime does. The shipped code
+    /// holds one format's export whatever the target is, so a draw lowers
+    /// this, never [`ConsoleShader::program`]. Shaders of other stages are
+    /// not patched.
+    pub fn patched_program(&self, formats: &[ColourFormat]) -> Result<Vec<u32>, ContainerError> {
+        let mut program = self.program.clone();
+        if self.hardware_stage != PIXEL_STAGE {
+            return Ok(program);
+        }
+        let record = &self.evidence.record;
+        let len = export_patch_dwords(record)?;
+        if formats.len() > EXPORT_TARGETS as usize {
+            return Err(ContainerError::Unexpected {
+                what: "bound render target count",
+                found: formats.len() as u64,
+            });
+        }
+        for (target, format) in (0u8..).zip(formats) {
+            let slot = export_slot(target.into());
+            let at = u32_at(record, slot, "export patch offset")?;
+            // shortcut: a bound target the shader does not write is refused,
+            // though leaving the code as it is may be right; relax it when a
+            // run shows a pipeline that binds one.
+            if at == NO_PATCH {
+                return Err(ContainerError::NoExportPatch { target });
+            }
+            // The table counts the identity, which is never patched.
+            let start =
+                (at as usize)
+                    .checked_sub(IDENTITY_DWORDS)
+                    .ok_or(ContainerError::Unexpected {
+                        what: "export patch offset",
+                        found: at.into(),
+                    })?;
+            let window =
+                program
+                    .get_mut(start..start + len as usize)
+                    .ok_or(ContainerError::Truncated {
+                        what: "export patch",
+                        offset: at.into(),
+                        len: len.into(),
+                    })?;
+            let field = format.field();
+            let snippet = export_snippet(record, slot, field.into(), len)?;
+            if snippet.iter().all(|&byte| byte == 0) {
+                return Err(ContainerError::NoExportSnippet {
+                    target,
+                    format: field,
+                });
+            }
+            for (dword, bytes) in window.iter_mut().zip(snippet.chunks_exact(DWORD)) {
+                *dword = padded_dword(bytes);
+            }
+        }
+        Ok(program)
+    }
+}
+
+/// How many dwords a pixel `record` says each target's patch is.
+fn export_patch_dwords(record: &[u8]) -> Result<u32, ContainerError> {
+    let len = u32_at(record, EXPORT_PATCH_DWORDS_AT, "export patch length")?;
+    // With no dwords, every snippet would match the shipped code.
+    if len == 0 || u64::from(len) * DWORD as u64 > EXPORT_SNIPPET_BYTES {
+        return Err(ContainerError::Unexpected {
+            what: "export patch length",
+            found: len.into(),
+        });
+    }
+    Ok(len)
+}
+
+/// Where a pixel record's export table keeps render target `target`'s slot.
+fn export_slot(target: u64) -> u64 {
+    EXPORT_TABLE_AT + target * EXPORT_SLOT_BYTES
+}
+
+/// The first `len` dwords of the snippet for export format `format` in the
+/// export table `slot` of `record`.
+fn export_snippet(
+    record: &[u8],
+    slot: u64,
+    format: u64,
+    len: u32,
+) -> Result<&[u8], ContainerError> {
+    let at = slot + SECOND_DWORD + format * EXPORT_SNIPPET_BYTES;
+    slice(record, at, u64::from(len) * DWORD as u64, "export snippet")
 }
 
 /// Where a stage record keeps a table's offset in the payload and its row
@@ -340,6 +421,20 @@ pub enum ContainerError {
     },
     /// The hardware stage slots in use, when that is not exactly one.
     Stages(Vec<usize>),
+    /// Render target `target` is bound, and the pixel shader's export table
+    /// has no patch for it.
+    NoExportPatch {
+        /// The render target.
+        target: u8,
+    },
+    /// Render target `target` is bound with `SPI_SHADER_EX_FORMAT`
+    /// `format`, and the export table has no snippet for that format.
+    NoExportSnippet {
+        /// The render target.
+        target: u8,
+        /// The export format's field value.
+        format: u32,
+    },
 }
 
 impl fmt::Display for ContainerError {
@@ -360,6 +455,14 @@ impl fmt::Display for ContainerError {
             ContainerError::Stages(slots) => write!(
                 f,
                 "hardware stage slots {slots:?} are in use; exactly one is expected"
+            ),
+            ContainerError::NoExportPatch { target } => write!(
+                f,
+                "target {target} is bound but the shader has no export patch for it"
+            ),
+            ContainerError::NoExportSnippet { target, format } => write!(
+                f,
+                "target {target} has no export snippet for format {format}"
             ),
         }
     }
@@ -568,7 +671,8 @@ pub struct DrawEntry {
 /// The draw entries (docs/shader-draw-form.md §8 step 6) of a graphics
 /// pipeline's vertex and pixel `containers`, whose colour slot `n` draws to
 /// render target `n` of export format `targets[n]`: each entry, or why it
-/// is not made.
+/// is not made. The pixel entry is lowered from the code patched for those
+/// formats ([`ConsoleShader::patched_program`]).
 // shortcut: the launch map, a one-to-one attribute linkage and slot `n` to
 // target `n` are assumed, not read from the console's pipeline state; read
 // them when a real shader needs them (§8 step 7).
@@ -577,12 +681,12 @@ pub fn draw_entries(
     pixel: &[u8],
     targets: &[ColourFormat],
 ) -> (Result<DrawEntry, String>, Result<DrawEntry, String>) {
-    let lane = |container: &[u8]| {
-        read(container)
-            .map(|shader| crate::lower_lane(&shader.program, REPORT_STEP_LIMIT))
+    let lane = |program: Result<Vec<u32>, ContainerError>| {
+        program
+            .map(|program| crate::lower_lane(&program, REPORT_STEP_LIMIT))
             .map_err(|error| format!("not read: {error}"))
     };
-    let vertex = lane(vertex);
+    let vertex = lane(read(vertex).map(|shader| shader.program));
     // The pixel takes in what the vertex hands on (`Linkage::handed_on`).
     let handed_on = vertex.as_ref().ok().map(Lowered::handed_on);
     let vertex = vertex.and_then(|lowered| {
@@ -591,6 +695,7 @@ pub fn draw_entries(
         };
         entry(lowered.vertex(&launch), &lowered)
     });
+    let pixel = read(pixel).and_then(|shader| shader.patched_program(targets));
     let pixel = lane(pixel).and_then(|lowered| {
         let linkage = Linkage {
             parameters: (0..PARAMETERS_OUT as u8).collect(),
