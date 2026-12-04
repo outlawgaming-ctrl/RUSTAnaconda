@@ -268,10 +268,16 @@ compiled, not run here; they run on Windows CI. Not run in the game.
 - **Launch map.** In the title's first shaders the vertex index arrives in
   v0, s8/s9 hold the address the vertex shader builds its buffer
   descriptor from, and s10 the primitive mask. That is read off the code,
-  not seen in a run. The stage record of the shader container has a
-  register map that is not read yet. The map is a parameter of the entry
-  (`Launch`), never a constant in the emitter. A launch SGPR found to be
-  per wave is a stop.
+  not seen in a run. The stage record's user-SGPR table is read
+  (`anaconda_pipeline::launch`, §9.9 step 8): rows of five dwords whose
+  kind is the root parameter's type (0 root constants, 1 a root view, 3 a
+  descriptor table slot, 4 a static sampler with no SGPR, 5 and 6 one SGPR
+  each, not known) and whose dword 4 holds the root parameter in bits 8
+  to 15 and the first SGPR in bits 0 to 7. That layout holds in every
+  title shader (static 104); its meaning is inferred from the draw dumps.
+  The primitive mask's SGPR, the one after the pixel stage's user SGPRs,
+  is assumed. The map is a parameter of the entry (`Launch`), never a
+  constant in the emitter. A launch SGPR found to be per wave is a stop.
 - **Vertex index.** `SV_VertexID` leaves out the draw's base vertex.
   Whether the console's index register includes it is not established: a
   draw with a base other than 0, or with instances, is refused until it
@@ -960,11 +966,13 @@ method is proven.
   resource with host textures of two descriptions or kinds, whose states
   are not told apart. Each texture made is logged with its title address
   and size. The shader inputs (`Resolve::arguments`): the launch SGPRs from
-  the description's user-SGPR table by an assumed map
-  (`anaconda_pipeline::launch`, `Hatch::ShaderApproximate`,
-  `Unresolved::LaunchSgprs` when the table is not of the one form taken),
-  the memory buffer from the title region the root view lies in
-  (`Unresolved::Memory` when none), and the launch block and stop buffers
+  root arguments the description's user-SGPR tables name
+  (`anaconda_pipeline::launch`, `list::resolve::launch_sgprs`): root views
+  only so far, with the primitive mask's SGPR assumed
+  (`Hatch::ShaderApproximate`); `Unresolved::LaunchSgprs` when a table is
+  refused, a view it names is not bound, or it names root constants, a
+  table, an unknown kind or no view. The memory buffer is the title region
+  the first root view lies in (`Unresolved::Memory` when none), and the launch block and stop buffers
   from two mapped rings; the stops are read after the list's fence
   (`Resolve::ran`, `Hatch::ShaderStopped`). D3D12 checks nothing a resolver promises
   (formats, the root signature's layout, resource states, lifetimes); the
@@ -1010,9 +1018,9 @@ method is proven.
   scalar-load sites, one bit a site and 32 to a dword, then each site's
   dwords in site order (shader resources plan D1). No program has sites
   yet, so today the tail is the header alone. Which root argument feeds
-  which SGPR is data on `Launch`, taken from a run and the stage record
-  (step 8, not built). A draw filled from an assumed map counts
-  `Hatch::ShaderApproximate`.
+  which SGPR is data on `Launch`, read from the stage record's user-SGPR
+  table (step 8). A draw whose launch is filled in part by assumption
+  (today the primitive mask's SGPR) counts `Hatch::ShaderApproximate`.
 - Memory at t0 (built, not yet proven on a GPU, §9.9 step 7): title memory
   in place has no header and is one buffer for each allocation, so t0
   holds one region's dwords raw (`memory_image` in the tests) and its
@@ -1133,7 +1141,11 @@ method is proven.
 - Whether any code calls list slot 14, 20, 35 or 44 from a call site that
   was not read.
 - How the list's slots shift above slot 52.
-- How the launch block is filled beyond the three registers §4 names.
+- What user-SGPR rows of kinds 5 and 6 hold, and whether a descriptor
+  table's SGPR holds the low half of its address (§4, launch map).
+- Why some draws' rows do not match the root signature bound at the draw
+  (static 104: descriptions whose table slots or static samplers differ
+  from the bound signature's ranges).
 - Whether one memory region for each draw is enough.
 - Whether serving methods changes what the title calls next. Slots may
   appear only once methods succeed.
@@ -1278,7 +1290,12 @@ Runs happen on the owner's machine, and their logs stay out of git.
 8. **Shader: launch sources.** `Launch` gains the SGPR sources as data. The
    SGPR sources feed `Layout::launch`. An assumed map counts
    `Hatch::ShaderApproximate`. Proof: unit tested. The packing check on the
-   title's shaders is a `require_game!` test.
+   title's shaders is a `require_game!` test. Built in part: the
+   user-SGPR table is parsed into sources of every kind (§4) and root
+   views fill their pairs; root constants, descriptor tables and kinds 5
+   and 6 still refuse the draw, each its own later change. Unit tested;
+   the `require_game!` test counts the maps taken and refused. Not run in
+   the game.
 9. **Pipeline state.** The title's blend, rasteriser and depth-stencil state
    are carried from the parsed stream into the host pipeline. This comes
    before any replayed draw. A draw whose state is not carried is refused
@@ -1396,8 +1413,8 @@ Runs happen on the owner's machine, and their logs stay out of git.
     one and two): `DrawResolver` behind `ANACONDA_DRAW_RESOLVE` makes the
     listed descriptions' pipelines, host textures and views for targets,
     applies barriers, noting those on a resource with no texture yet, and
-    fills the launch SGPRs by an assumed map, the memory from the root
-    view's region, and reads the stops back (§9.6). Compiled
+    fills the launch SGPRs from the root views the user-SGPR tables name
+    (step 8), the memory from the first root view's region, and reads the stops back (§9.6). Compiled
     for Linux and Windows, unit tested; its WARP test is compiled only and
     runs on Windows CI. Not run in the game. The rest of this step is not
     built:

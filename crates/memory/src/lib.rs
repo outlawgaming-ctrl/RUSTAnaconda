@@ -142,7 +142,7 @@ pub struct DrawPipeline<'a> {
     /// How a draw fills the entries' launch SGPRs, or why it cannot
     /// (`anaconda_pipeline::launch::combined`). Per description, not per
     /// host pipeline: it is not part of what makes one.
-    pub launch: Result<Launch, LaunchRefusal>,
+    pub launch: Result<&'a Launch, LaunchRefusal>,
     /// The dwords of the vertex, pixel and geometry entries' `stops`
     /// buffers; 0 for the geometry of a pipeline with no geometry entry.
     pub stop_slots: [usize; 3],

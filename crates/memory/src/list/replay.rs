@@ -164,9 +164,10 @@ pub enum Unresolved {
     /// on the other included). D3D12 does not check this.
     TargetFormat,
     /// The entries' launch SGPRs are not filled: the description's
-    /// user-SGPR tables are not of the one form taken
-    /// (`anaconda_pipeline::launch`, logged once a description), or the
-    /// root view that form names is not bound.
+    /// user-SGPR tables are refused (`anaconda_pipeline::launch`, logged
+    /// once a description), name a root view that is not bound, name no
+    /// root view, or name an SGPR not filled yet
+    /// (`list::resolve::launch_sgprs`).
     LaunchSgprs,
     /// The root view's address is in no tracked region of title memory,
     /// or its region could not be opened (logged), or holds 2^32 dwords or
@@ -266,8 +267,8 @@ pub struct Executed {
     pub barriers_made: u64,
     /// Barrier records not applied, by reason.
     pub barriers_refused: Tally,
-    /// Made draws whose launch SGPRs come from an assumed map
-    /// (`Hatch::ShaderApproximate`, first-draw PR K item 2).
+    /// Made draws whose launch SGPRs are filled in part by assumption: the
+    /// primitive mask's SGPR (`Hatch::ShaderApproximate`, §9.9 step 8).
     pub draws_approximate: u64,
     /// Made draws whose targets' earlier contents the host does not carry
     /// and the draw may not overwrite (`Hatch::PlaceholderTexture`,

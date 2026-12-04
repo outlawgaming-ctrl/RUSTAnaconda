@@ -4,7 +4,7 @@
 use super::*;
 use crate::lower;
 use anaconda_pipeline::dxbc::{CONTAINER_SIZE_AT, PART_COUNT_AT, PART_HEADER};
-use anaconda_pipeline::launch::{LaunchRefusal, SgprSource};
+use anaconda_pipeline::launch::{LaunchRefusal, Source, SourceKind, StageMap};
 use anaconda_rdna::decode;
 
 /// `s_nop 0`.
@@ -645,14 +645,17 @@ fn each_draw_entry_carries_its_launch_pair_or_why_not_and_its_stop_slots() {
     let (vertex, pixel) = (vertex.unwrap(), pixel.unwrap());
     assert_eq!(
         vertex.user_sgprs,
-        Ok(SgprSource {
-            root_parameter: 0,
-            first: 8,
-            user_sgprs: 10
+        Ok(StageMap {
+            user_sgprs: 10,
+            sources: vec![Source {
+                first: 8,
+                kind: SourceKind::View { parameter: 0 }
+            }]
         })
     );
-    // The test pixel record names no row.
-    assert_eq!(pixel.user_sgprs, Err(LaunchRefusal::NoRows));
+    // The test pixel record names no row: no SGPR.
+    let sources = pixel.user_sgprs.clone().map(|map| map.sources);
+    assert_eq!(sources, Ok(Vec::new()));
     // A table that runs past the payload is not read.
     let (mut record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
     put(&mut record, USER_SGPR_TABLE.count_at, 3);

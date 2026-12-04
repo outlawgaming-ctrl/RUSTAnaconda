@@ -32,7 +32,7 @@
 
 use crate::{ColourTarget, DrawError, Launch, Linkage, Lowered, Stop, PARAMETERS_OUT};
 use anaconda_pipeline::dxbc::{self, PartError, DXBC_TAG};
-use anaconda_pipeline::launch::{self as sgprs, LaunchRefusal, SgprSource};
+use anaconda_pipeline::launch::{self as sgprs, LaunchRefusal, StageMap};
 use anaconda_rdna::layout::{vop3, vop3_sources, LITERAL};
 use anaconda_wave::export::ColourFormat;
 use std::fmt::{self, Write};
@@ -132,7 +132,8 @@ const LOW_HALF: u32 = 0xffff;
 const HIGH_HALF_SHIFT: u32 = 16;
 
 /// The tables a stage record points at, after the code: the user SGPR
-/// table, then a second table only vertex shaders had.
+/// table, then a second table whose rows each point at a user SGPR row
+/// the shader reads (static 104; most shaders of every stage have one).
 const USER_SGPR_TABLE: Table = Table {
     offset_at: 0x28,
     count_at: 0x38,
@@ -233,9 +234,9 @@ impl Evidence {
         Ok(((dword >> HIGH_HALF_SHIFT) & LOW_BYTE) as u16)
     }
 
-    /// Where the shader takes its address pair from
-    /// ([`anaconda_pipeline::launch::stage`]), or why it is not taken.
-    pub fn launch_sgprs(&self) -> Result<SgprSource, LaunchRefusal> {
+    /// Which root arguments fill the shader's launch SGPRs
+    /// ([`anaconda_pipeline::launch::stage`]), or why they are not taken.
+    pub fn launch_sgprs(&self) -> Result<StageMap, LaunchRefusal> {
         match (self.user_sgprs(), &self.user_sgpr_table) {
             (Ok(user_sgprs), Ok(rows)) => sgprs::stage(user_sgprs, rows),
             _ => Err(LaunchRefusal::NotRead),
@@ -677,10 +678,10 @@ pub struct DrawEntry {
     /// geometry entry after a vertex entry takes ([`rectangle`](crate::rectangle));
     /// none for a pixel entry.
     pub handed_on: Vec<u8>,
-    /// Where the stage takes its launch address pair from, by its
+    /// Which root arguments fill the stage's launch SGPRs, by its
     /// container's user-SGPR table ([`Evidence::launch_sgprs`]), or why
-    /// it is not taken.
-    pub user_sgprs: Result<SgprSource, LaunchRefusal>,
+    /// they are not taken.
+    pub user_sgprs: Result<StageMap, LaunchRefusal>,
 }
 
 impl DrawEntry {
@@ -759,7 +760,7 @@ fn stops_said(stops: &[Stop]) -> String {
 fn entry(
     hlsl: Result<String, DrawError>,
     lowered: &Lowered,
-    user_sgprs: Result<SgprSource, LaunchRefusal>,
+    user_sgprs: Result<StageMap, LaunchRefusal>,
 ) -> Result<DrawEntry, String> {
     let hlsl = hlsl.map_err(|e| format!("not made: {e}"))?;
     Ok(DrawEntry {
