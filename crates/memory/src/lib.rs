@@ -8,6 +8,7 @@
 //! addresses, so the map is many-to-one: several title ranges may name the
 //! same bytes of one resource.
 
+use anaconda_pipeline::launch::{Launch, LaunchRefusal};
 use anaconda_pipeline::Carried;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -136,6 +137,13 @@ pub struct DrawPipeline<'a> {
     pub samples: u32,
     /// The title's blend, rasteriser and depth-stencil state.
     pub state: &'a Carried,
+    /// How a draw fills the entries' launch SGPRs, or why it cannot
+    /// (`anaconda_pipeline::launch::combined`). Per description, not per
+    /// host pipeline: it is not part of what makes one.
+    pub launch: Result<Launch, LaunchRefusal>,
+    /// The dwords of the vertex, pixel and geometry entries' `stops`
+    /// buffers; 0 for the geometry of a pipeline with no geometry entry.
+    pub stop_slots: [usize; 3],
 }
 
 /// The title's graphics pipeline descriptions by number

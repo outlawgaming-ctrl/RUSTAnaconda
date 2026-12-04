@@ -18,7 +18,6 @@ use anaconda_d3d12::gpu::blit::{buffer_desc, committed, texture_desc, transition
 use anaconda_d3d12::gpu::draw::{self, Targets};
 use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::gpu::replay::{Arguments, Held, Pipeline, Resolve, Unproven};
-use anaconda_d3d12::gpu::resolve::Resolver;
 use anaconda_d3d12::gpu::title_memory::TitleHeaps;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext, Offscreen};
 use anaconda_harness::require_gpu;
@@ -490,6 +489,8 @@ void main(triangle Corner corners[{CORNERS}], inout TriangleStream<Corner> outpu
                 vertex_stops: address(&self.stops[0]),
                 pixel_stops: address(&self.stops[1]),
                 geometry_stops: address(&self.stops[2]),
+                approximate: false,
+                placeholder: false,
             },
             index: Some(address(&self.indices)),
             resource: Some(self.target.clone()),
@@ -588,8 +589,8 @@ impl Resolve for Fixed {
         self.index
     }
 
-    fn arguments(&self, _draw: &Draw) -> Option<Arguments> {
-        Some(self.arguments)
+    fn arguments(&self, _draw: &Draw) -> Result<Arguments, Unresolved> {
+        Ok(self.arguments)
     }
 
     fn resource(&self, barrier: &Barrier) -> Option<Held> {
@@ -610,26 +611,18 @@ fn pipeline(description: usize) -> Command {
     })
 }
 
+/// A made-up resource object, which the resolver here never reads.
+const RESOURCE: u64 = 0x7000;
+
 /// What slot 50 or 52 copies for a handle holding a render target view
-/// of a made-up resource object, which the resolver never reads.
+/// of [`RESOURCE`].
 fn view_entry(r: &mut Recording) -> recorded::Span {
-    let desc = target_fixture::texture_desc(target_fixture::COLOR_FORMAT, 1, 1);
-    let view = target_fixture::render_target_desc(target_fixture::COLOR_FORMAT, 0);
-    let kind = TargetKind::RenderTarget;
-    let made = TargetView::checked(kind, 0x7000, &view, &desc).unwrap();
-    r.copy(&target_fixture::entry(&made, &desc)).unwrap()
+    target_fixture::render_target_entry(r, target_fixture::COLOR_FORMAT, RESOURCE)
 }
 
 /// The recorded command binding the one render target at `handle`.
 fn target(r: &mut Recording, handle: u64) -> Command {
-    Command::RenderTargets(RenderTargets {
-        count: 1,
-        handles: Some(r.copy(&handle.to_le_bytes()).unwrap()),
-        single_range: false,
-        depth: None,
-        views: Some(view_entry(r)),
-        depth_view: None,
-    })
+    target_fixture::bound_render_target(r, handle, target_fixture::COLOR_FORMAT, RESOURCE)
 }
 
 /// The commands that clear the target and set every piece of state a draw
@@ -976,28 +969,6 @@ fn a_run_resolver_applies_no_barrier() {
     assert_eq!(timeline.sent(), sent, "nothing made, nothing submitted");
 }
 
-/// The run's resolver (first-draw PR K) shared, so a test can look at what
-/// it made after handing it to the heaps.
-struct Shared(Arc<Resolver>);
-
-impl Resolve for Shared {
-    fn pipeline(&self, description: usize) -> Result<Pipeline, Unresolved> {
-        self.0.pipeline(description)
-    }
-
-    fn render_target(&self, target: &Target) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
-        self.0.render_target(target)
-    }
-
-    fn depth_target(&self, target: &Target) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
-        self.0.depth_target(target)
-    }
-
-    fn resource(&self, barrier: &Barrier) -> Option<Held> {
-        self.0.resource(barrier)
-    }
-}
-
 /// The api's descriptions when none can be made into a pipeline.
 struct NoDescriptions;
 
@@ -1108,26 +1079,16 @@ fn resolved_recording() -> Recording {
 /// has no texture for, makes the texture at the first view that names it
 /// in the state that barrier left, clears it through the view it makes,
 /// applies the next barrier on it, and names a pipeline only for a listed
-/// description; a view of the other kind over the same resource is
-/// refused. On WARP, with the debug layer off, so it does not prove the
+/// description; a depth view is refused as a render target. On WARP, with the debug layer off, so it does not prove the
 /// states valid to D3D12.
 #[test]
 fn the_run_resolver_makes_textures_and_views_for_clears_and_barriers() {
     let (_turn, gpu) = require_gpu!(warp());
     let device = gpu.device().clone();
-    let resolver = Arc::new(
-        Resolver::new(
-            device.clone(),
-            Arc::new(Mutex::new(draw::DrawPipelines::new(device.clone()))),
-            Box::new(NoDescriptions),
-            std::collections::BTreeSet::from([KNOWN]),
-        )
-        .unwrap(),
-    );
     let heaps = TitleHeaps::new(device)
-        .with_draw_replay(gpu.clone(), Box::new(Shared(resolver.clone())))
+        .with_draw_resolve(gpu.clone(), Arc::new(NoDescriptions), [KNOWN].into())
         .unwrap();
-    assert!(resolver.texture(TITLE_RESOURCE).is_none());
+    assert!(heaps.host_target(TITLE_RESOURCE).is_none());
     let executed = heaps.execute(&[&resolved_recording()]);
     assert_eq!(executed.barriers_made, 2, "{executed:?}");
     assert_eq!(executed.barriers_refused.total(), 0, "{executed:?}");
@@ -1136,7 +1097,9 @@ fn the_run_resolver_makes_textures_and_views_for_clears_and_barriers() {
         &executed,
         &[(Unresolved::PipelineNotMade, 1), (Unresolved::Pipeline, 1)],
     );
-    let texture = resolver.texture(TITLE_RESOURCE).expect("made at the clear");
+    let texture = heaps
+        .host_target(TITLE_RESOURCE)
+        .expect("made at the clear");
     let pixels = read_back(
         &gpu,
         &texture,
@@ -1146,8 +1109,7 @@ fn the_run_resolver_makes_textures_and_views_for_clears_and_barriers() {
     let side = target_fixture::SIDE as usize;
     assert_eq!(pixels, vec![CLEARED; side * side]);
 
-    // The texture allows render targets only: a depth view over it is
-    // refused, and so is a render target view from another description.
+    // A depth view is never a render target, whatever resource it is over.
     let (depth, entry) = title_view(TargetKind::Depth, target_fixture::DEPTH_FORMAT);
     let resource = entry[entry.len() - target_fixture::texture_desc(0, 1, 1).len()..]
         .try_into()
@@ -1157,7 +1119,7 @@ fn the_run_resolver_makes_textures_and_views_for_clears_and_barriers() {
         view: depth,
         resource,
     };
-    assert!(resolver.depth_target(&as_depth).is_none());
+    let resolver = heaps.resolver().expect("replays through the resolver");
     assert!(resolver.render_target(&as_depth).is_none());
     drop(heaps);
 }

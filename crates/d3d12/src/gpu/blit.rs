@@ -141,11 +141,23 @@ pub fn committed(
         Type: heap,
         ..Default::default()
     };
+    committed_on(device, &props, desc, state, clear)
+}
+
+/// A committed resource on a heap of the properties `props`, such as a
+/// custom heap's.
+pub fn committed_on(
+    device: &ID3D12Device,
+    props: &D3D12_HEAP_PROPERTIES,
+    desc: &D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    clear: Option<&D3D12_CLEAR_VALUE>,
+) -> Result<ID3D12Resource, String> {
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: every pointer is to a local that outlives the call.
     unsafe {
         device.CreateCommittedResource(
-            &props,
+            props,
             D3D12_HEAP_FLAG_NONE,
             desc,
             state,

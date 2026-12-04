@@ -106,38 +106,31 @@ pub fn run(
 fn title_gpu(
     options: anaconda_d3d12::Options,
 ) -> Result<Arc<dyn anaconda_memory::GpuMemory>, String> {
-    use anaconda_d3d12::gpu::draw::DrawPipelines;
-    use anaconda_d3d12::gpu::replay::{Resolve, Unproven};
-    use anaconda_d3d12::gpu::resolve::Resolver;
+    use anaconda_d3d12::gpu::replay::Unproven;
     use anaconda_d3d12::gpu::title_memory::TitleHeaps;
     use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
-    use std::sync::Mutex;
     let gpu = Arc::new(GpuContext::new(&Adapter::enumerate(
         AdapterKind::Hardware,
         false,
     )?)?);
     let device = gpu.device().clone();
-    let pipelines = Arc::new(Mutex::new(DrawPipelines::new(device.clone())));
-    let heaps = TitleHeaps::with_opening(device.clone(), options.title_memory);
+    let heaps = TitleHeaps::with_opening(device, options.title_memory);
     let heaps = if options.draw_pipelines {
-        heaps.with_draw_pipelines(pipelines.clone())
+        heaps.with_draw_pipelines()
     } else {
         heaps
     };
-    if !options.draw_replay {
-        return Ok(Arc::new(heaps));
-    }
-    let resolve: Box<dyn Resolve> = if options.draw_resolve.is_empty() {
-        Box::new(Unproven)
-    } else {
-        Box::new(Resolver::new(
-            device,
-            pipelines,
-            Box::new(anaconda_api::Described),
-            options.draw_resolve,
-        )?)
-    };
-    Ok(Arc::new(heaps.with_draw_replay(gpu, resolve)?))
+    Ok(Arc::new(
+        match (options.draw_replay, options.draw_resolve.is_empty()) {
+            (true, false) => heaps.with_draw_resolve(
+                gpu,
+                Arc::new(anaconda_api::Described),
+                options.draw_resolve,
+            )?,
+            (true, true) => heaps.with_draw_replay(gpu, Box::new(Unproven))?,
+            (false, _) => heaps,
+        },
+    ))
 }
 
 fn outcome_text(outcome: &Outcome) -> String {

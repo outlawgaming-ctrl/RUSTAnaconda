@@ -2,12 +2,14 @@
 //! compiler and run as a compute pipeline over one buffer of waves, and
 //! the buffer is read back and compared with the interpreter's waves.
 //!
-//! The draws through the vertex and pixel entries are in [`draw`]. The
+//! The draws through the vertex and pixel entries are in [`draw`], and
+//! those through the first real resolver in [`resolve`]. The
 //! tests of this binary take turns at WARP ([`turn`]; see
 //! `crates/d3d12/tests/warp.rs`: two queues of one device must not compile
 //! shaders at once).
 
 mod draw;
+mod resolve;
 
 use crate::corpus;
 use anaconda_d3d12::gpu::blit::{buffer_desc, committed, transition};

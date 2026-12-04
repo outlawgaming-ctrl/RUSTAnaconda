@@ -174,6 +174,38 @@ impl Region {
     }
 }
 
+/// The primitive mask a replayed draw's waves are launched with. Its
+/// format is never decoded (docs/shader-draw-form.md §4, "Primitive
+/// mask"): any value works while the launch SGPR, M0 and `PRIM_MASK` hold
+/// the same one. Not 0, so a block that misses it reads as wrong.
+pub const DRAW_PRIM_MASK: u32 = 0x0000_a5a5;
+
+/// The launch block of a replayed draw (first-draw PR K item 2) whose
+/// entries take root view `launch.source.root_parameter`'s `address` in
+/// `s[first:first+1]` and the primitive mask in `s[launch.prim_mask_sgpr]`,
+/// and read `region` as `memory`. The scalar head does not depend on the
+/// program's layout, as [`Layout::launch`] keeps only the head.
+///
+/// Panics when the launch names an SGPR past the file, which
+/// [`anaconda_pipeline::launch::combined`] refuses.
+pub fn draw_launch(
+    launch: &anaconda_pipeline::launch::Launch,
+    address: u64,
+    region: Region,
+) -> Vec<u32> {
+    let mut wave = Wave64::new();
+    let first = usize::from(launch.source.first);
+    wave.sgprs[first] = address as u32;
+    wave.sgprs[first + 1] = (address >> DWORD_BITS) as u32;
+    wave.sgprs[usize::from(launch.prim_mask_sgpr)] = DRAW_PRIM_MASK;
+    wave.m0 = DRAW_PRIM_MASK;
+    wave.prim_mask = DRAW_PRIM_MASK;
+    Layout::default().launch(&wave, region)
+}
+
+// The launch map's SGPR file is the wave's.
+const _: () = assert!(anaconda_pipeline::launch::SGPR_FILE as usize == SGPRS);
+
 /// What a lowered shader binds as `memory` for waves given `memory`: the
 /// dwords, raw, with no header (the header is in the launch block's tail,
 /// [`Layout::launch`]). One zero dword for an empty memory, so there is
@@ -644,6 +676,37 @@ mod tests {
         };
         assert_eq!(memory_image(&empty), [0], "a buffer to bind");
         assert_eq!(Region::of(&empty).dwords, 0, "that no read reaches");
+    }
+
+    #[test]
+    fn a_draws_launch_block_holds_the_address_pair_and_the_mask() {
+        use anaconda_pipeline::launch::{Launch, SgprSource};
+        let launch = Launch {
+            source: SgprSource {
+                root_parameter: 0,
+                first: 8,
+                user_sgprs: 10,
+            },
+            prim_mask_sgpr: 10,
+        };
+        let address = 0x0000_0012_3456_7890;
+        let region = Region {
+            base: 0x12_3456_0000,
+            dwords: 0x40,
+        };
+        let block = draw_launch(&launch, address, region);
+        assert_eq!(block.len(), LAUNCH_SITES);
+        assert_eq!(block[8..11], [0x3456_7890, 0x12, DRAW_PRIM_MASK]);
+        assert_eq!(block[M0], DRAW_PRIM_MASK);
+        assert_eq!(block[PRIM_MASK], DRAW_PRIM_MASK);
+        assert_eq!(block[STATUS], Status::NOT_RUN);
+        let mut others = block[..8].iter().chain(&block[11..SGPRS]);
+        assert!(others.all(|&sgpr| sgpr == 0), "only the pair and the mask");
+        assert_eq!(
+            block[LAUNCH_REGION..],
+            [0x3456_0000, 0x12, 0x40],
+            "the tail"
+        );
     }
 
     #[test]

@@ -26,6 +26,7 @@ use std::fmt;
 pub mod barrier;
 pub mod dump;
 pub mod replay;
+pub mod resolve;
 pub mod target;
 pub mod view;
 

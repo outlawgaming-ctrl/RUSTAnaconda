@@ -153,6 +153,20 @@ pub enum Unresolved {
     /// out-of-step resource, which the host would apply from the wrong
     /// state.
     Barrier,
+    /// The pipeline's render target formats, their count or its sample
+    /// count differ from the bound views' or their resources', or its
+    /// depth format from the bound depth view's (none on one side and one
+    /// on the other included). D3D12 does not check this.
+    TargetFormat,
+    /// The entries' launch SGPRs are not filled: the description's
+    /// user-SGPR tables are not of the one form taken
+    /// (`anaconda_pipeline::launch`, logged once a description), or the
+    /// root view that form names is not bound.
+    LaunchSgprs,
+    /// The root view's address is in no tracked region of title memory,
+    /// or its region could not be opened (logged), or holds 2^32 dwords or
+    /// more.
+    Memory,
     /// This GPU replays nothing, or a host graphics call failed (logged).
     Host,
 }
@@ -207,6 +221,16 @@ pub struct Executed {
     pub barriers_made: u64,
     /// Barrier records not applied, by reason.
     pub barriers_refused: Tally,
+    /// Made draws whose launch SGPRs come from an assumed map
+    /// (`Hatch::ShaderApproximate`, first-draw PR K item 2).
+    pub draws_approximate: u64,
+    /// Made draws whose targets' earlier contents the host does not carry
+    /// and the draw may not overwrite (`Hatch::PlaceholderTexture`,
+    /// first-draw PR K item 5).
+    pub draws_placeholder: u64,
+    /// Stop reasons the made draws reached, one for each reason of each
+    /// draw (`Hatch::ShaderStopped`).
+    pub stops_reached: u64,
 }
 
 impl Executed {
@@ -216,6 +240,8 @@ impl Executed {
             Ok(made) => {
                 self.draws_made += 1;
                 self.draws_waited += u64::from(made.waited);
+                self.draws_approximate += u64::from(made.approximate);
+                self.draws_placeholder += u64::from(made.placeholder);
             }
             Err(why) => self.draws_refused.add(why),
         }
@@ -223,8 +249,9 @@ impl Executed {
 
     /// These counts after the host failed to submit its work or to see it
     /// finish: what it recorded is not shown to have been made (the GPU
-    /// may have run some of it), so every made draw, clear and barrier is
-    /// counted refused for [`Unresolved::Host`], and none waited.
+    /// may have run some of it), so every made draw and clear is counted
+    /// refused for [`Unresolved::Host`], and none waited, approximated,
+    /// drew a placeholder or reached a stop.
     pub fn host_failed(mut self) -> Executed {
         self.draws_refused
             .add_count(Unresolved::Host, self.draws_made);
@@ -236,6 +263,9 @@ impl Executed {
         self.draws_waited = 0;
         self.clears_made = 0;
         self.barriers_made = 0;
+        self.draws_approximate = 0;
+        self.draws_placeholder = 0;
+        self.stops_reached = 0;
         self
     }
 }
@@ -330,10 +360,15 @@ pub struct Barrier {
 }
 
 /// A draw the host made.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Made {
     /// Whether it waited for its pipeline's compile.
     pub waited: bool,
+    /// Whether its launch SGPRs come from an assumed map.
+    pub approximate: bool,
+    /// Whether its targets' earlier contents count and the host does not
+    /// carry them.
+    pub placeholder: bool,
 }
 
 /// What makes decoded draws, clears and barriers on a GPU, or says why not.
@@ -895,7 +930,7 @@ mod tests {
             self.calls.push("draw");
             self.draws.push(draw.clone());
             let next = self.draws.len() - 1;
-            let made = Ok(Made { waited: false });
+            let made = Ok(Made::default());
             self.draw_answers.get(next).copied().unwrap_or(made)
         }
 
@@ -946,6 +981,9 @@ mod tests {
             Unresolved::Layout,
             Unresolved::Resource,
             Unresolved::Barrier,
+            Unresolved::TargetFormat,
+            Unresolved::LaunchSgprs,
+            Unresolved::Memory,
             Unresolved::Host,
         ];
         assert_eq!(all.len(), Unresolved::COUNT);
@@ -2066,9 +2104,17 @@ mod tests {
         r.push(whole);
         let mut host = Fake {
             draw_answers: vec![
-                Ok(Made { waited: true }),
+                Ok(Made {
+                    waited: true,
+                    approximate: true,
+                    placeholder: false,
+                }),
                 Err(Unresolved::Topology),
-                Ok(Made { waited: false }),
+                Ok(Made {
+                    waited: false,
+                    approximate: true,
+                    placeholder: true,
+                }),
                 Err(Unresolved::Arguments),
             ],
             clear_answers: vec![Err(Unresolved::Targets), Ok(())],
@@ -2076,6 +2122,10 @@ mod tests {
         };
         let executed = replay(&[&r], &mut host);
         assert_eq!((executed.draws_made, executed.draws_waited), (2, 1));
+        assert_eq!(
+            (executed.draws_approximate, executed.draws_placeholder),
+            (2, 1)
+        );
         assert_eq!(executed.draws_refused.of(Unresolved::Topology), 1);
         assert_eq!(executed.draws_refused.of(Unresolved::Arguments), 1);
         assert_eq!(executed.draws_refused.total(), 2);
@@ -2140,6 +2190,9 @@ mod tests {
             draws_waited: 2,
             clears_made: 1,
             barriers_made: 4,
+            draws_approximate: 3,
+            draws_placeholder: 2,
+            stops_reached: 4,
             ..Executed::default()
         };
         executed.draws_refused.add(Unresolved::State);
@@ -2148,6 +2201,15 @@ mod tests {
         assert_eq!(
             (failed.draws_made, failed.draws_waited, failed.clears_made),
             (0, 0, 0)
+        );
+        assert_eq!(
+            (
+                failed.draws_approximate,
+                failed.draws_placeholder,
+                failed.stops_reached
+            ),
+            (0, 0, 0),
+            "nothing counted for work not shown to have run"
         );
         assert_eq!(failed.draws_refused.of(Unresolved::Host), 3);
         assert_eq!(failed.draws_refused.of(Unresolved::State), 1);

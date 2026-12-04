@@ -10,7 +10,9 @@
 //! pipeline, the host views behind the title's handles, the host buffer
 //! behind an index buffer's address, the shader inputs) comes from a
 //! [`Resolve`]. A run uses [`Unproven`], which resolves nothing, so a run
-//! makes no draw, no clear and no barrier and submits nothing.
+//! makes no draw, no clear and no barrier and submits nothing, unless
+//! `ANACONDA_DRAW_RESOLVE` lists descriptions for the first real resolver
+//! ([`DrawResolver`](super::resolve::DrawResolver), first-draw PR K).
 //!
 //! A recorded barrier (list slot 146) is applied in command order as a
 //! legacy barrier on the host resource the resolver names: a transition
@@ -139,7 +141,7 @@ const REPLAY_SLOTS: usize = 1;
 /// arguments are not served, and a served call whose
 /// check fails leaves the state before it bound, so a made draw would use
 /// stale state and a made clear would hit a target in an unknown state.
-/// That gate is built; [`Resolver`](super::resolve::Resolver) is the first
+/// That gate is built; [`DrawResolver`](super::resolve::DrawResolver) is the first
 /// implementor a run uses, behind `ANACONDA_DRAW_RESOLVE`, and it still waits
 /// on the rest of step 11.
 pub trait Resolve: Send + Sync {
@@ -173,10 +175,19 @@ pub trait Resolve: Send + Sync {
         None
     }
 
-    /// The shader inputs of `draw`.
-    fn arguments(&self, draw: &Draw) -> Option<Arguments> {
+    /// The shader inputs of `draw`, or why there are none:
+    /// [`Unresolved::Arguments`] when they are not built.
+    fn arguments(&self, draw: &Draw) -> Result<Arguments, Unresolved> {
         let _ = draw;
-        None
+        Err(Unresolved::Arguments)
+    }
+
+    /// Called once the host list of an execute has run, or when nothing
+    /// was submitted: the stop reasons the draws made since the last call
+    /// reached, one for each reason of each draw. The space taken for
+    /// those draws' arguments is free again after it.
+    fn ran(&self) -> u64 {
+        0
     }
 
     /// What the host holds for the title resource object `barrier`
@@ -185,6 +196,37 @@ pub trait Resolve: Send + Sync {
     fn resource(&self, barrier: &Barrier) -> Option<Held> {
         let _ = barrier;
         None
+    }
+}
+
+/// A resolver shared, so its owner can keep a handle to it.
+impl<R: Resolve + ?Sized> Resolve for Arc<R> {
+    fn pipeline(&self, description: usize) -> Result<Pipeline, Unresolved> {
+        (**self).pipeline(description)
+    }
+
+    fn render_target(&self, target: &Target) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        (**self).render_target(target)
+    }
+
+    fn depth_target(&self, target: &Target) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        (**self).depth_target(target)
+    }
+
+    fn index_buffer(&self, buffer: &IndexBuffer) -> Option<u64> {
+        (**self).index_buffer(buffer)
+    }
+
+    fn arguments(&self, draw: &Draw) -> Result<Arguments, Unresolved> {
+        (**self).arguments(draw)
+    }
+
+    fn ran(&self) -> u64 {
+        (**self).ran()
+    }
+
+    fn resource(&self, barrier: &Barrier) -> Option<Held> {
+        (**self).resource(barrier)
     }
 }
 
@@ -228,6 +270,12 @@ pub struct Arguments {
     /// `anaconda_shader::RectStop` (read back with `RectStop::outcome`),
     /// written at [`GEOMETRY_STOPS_ROOT`]; unread by any other pipeline.
     pub geometry_stops: u64,
+    /// Whether the launch SGPRs come from an assumed map
+    /// (`Hatch::ShaderApproximate`).
+    pub approximate: bool,
+    /// Whether the draw's targets' earlier contents count and are not
+    /// carried (`Hatch::PlaceholderTexture`).
+    pub placeholder: bool,
 }
 
 /// Resolves nothing: what a run uses until each answer is proven.
@@ -293,11 +341,20 @@ impl Replayer {
         let result = match (failed, list) {
             // The begin failed, so no list is open and nothing was made.
             (Some(e), _) => Err(e),
-            (None, None) => return executed,
+            // A draw refused after its arguments took space: free it.
+            (None, None) => {
+                return Executed {
+                    stops_reached: self.resolve.ran(),
+                    ..executed
+                }
+            }
             (None, Some(_)) => self.submit(),
         };
         match result {
-            Ok(()) => executed,
+            Ok(()) => Executed {
+                stops_reached: self.resolve.ran(),
+                ..executed
+            },
             Err(e) => {
                 eprintln!("[graphics] replay: {e}; nothing more is replayed in this run");
                 self.failed = Some((e, kept));
@@ -432,7 +489,7 @@ impl Host for Recorder<'_> {
             ),
             None => None,
         };
-        let arguments = self.resolve.arguments(draw).ok_or(Unresolved::Arguments)?;
+        let arguments = self.resolve.arguments(draw)?;
         let indices = match draw.indexed {
             Some(indexed) => {
                 let location = self
@@ -507,7 +564,11 @@ impl Host for Recorder<'_> {
         }
         let waited = pipeline.waited;
         self.kept.push(pipeline);
-        Ok(Made { waited })
+        Ok(Made {
+            waited,
+            approximate: arguments.approximate,
+            placeholder: arguments.placeholder,
+        })
     }
 
     fn clear(&mut self, clear: &Clear) -> Result<(), Unresolved> {

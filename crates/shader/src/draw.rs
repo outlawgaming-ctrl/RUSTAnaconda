@@ -129,6 +129,12 @@ const NO_MEANING_SLOT: usize = 1;
 /// ([`Lowered::stops`]), the others following in order.
 const FIRST_REASON_SLOT: usize = 2;
 
+/// Dwords of a draw entry's `stops` buffer for a program of `reasons` stop
+/// reasons: one per [`DrawStop`] it can give.
+pub(crate) fn stop_slots(reasons: usize) -> usize {
+    FIRST_REASON_SLOT + reasons
+}
+
 /// Why lanes of a draw drew nothing, as the `stops` buffer counts them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DrawStop {
@@ -144,7 +150,7 @@ impl Lowered {
     /// Dwords of a draw entry's `stops` buffer: one per [`DrawStop`] the
     /// program can give.
     pub fn draw_stop_slots(&self) -> usize {
-        FIRST_REASON_SLOT + self.stops().len()
+        stop_slots(self.stops().len())
     }
 
     /// Each reason with lanes stopped in `counts`, a draw's `stops` buffer

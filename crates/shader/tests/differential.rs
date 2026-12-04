@@ -350,3 +350,50 @@ fn the_worlds_differ_where_the_instructions_look() {
         "only the low half"
     );
 }
+
+#[test]
+fn the_vertex_shape_from_sgprs_takes_its_base_from_s8_and_s9() {
+    use anaconda_rdna::decode;
+    let program = corpus::VERTEX_FROM_SGPRS;
+    let mut at = 0;
+    let mut said = Vec::new();
+    for _ in 0..6 {
+        let (instruction, dwords) = decode(program, at).unwrap();
+        said.push(instruction.to_string());
+        at += dwords;
+    }
+    assert_eq!(
+        said,
+        [
+            "s_mov_b32 s0, s8",
+            "s_or_b32 s1, s9, 0x10000",
+            "s_mov_b32 s2, -1",
+            "s_mov_b32 s3, 0x11014fac",
+            "v_lshlrev_b32_e32 v1, 4, v0",
+            "buffer_load_dwordx4 v[4:7], v1, s[0:3], 0 offen",
+        ]
+    );
+    // The rest is the vertex shape's, after its literal moves and mask.
+    assert_eq!(program[at..], corpus::VERTEX_SHAPE[11..]);
+
+    // Given the shape's base in s[8:9], vertex 3 exports what the shape's
+    // vertex 0x30 does.
+    const BASE: u64 = 0x1_ffff_ff00;
+    let run = |program: &[u32], index: u32| {
+        let mut wave = Wave64::new();
+        wave.launched = 1;
+        wave.exec = 1;
+        wave.sgprs[8] = BASE as u32;
+        wave.sgprs[9] = (BASE >> 32) as u32;
+        wave.memory = anaconda_wave::memory::Memory {
+            base: BASE,
+            dwords: (0..64).collect(),
+        };
+        wave.set_vgpr(0, 0, index);
+        wave.run(program, u64::from(corpus::STEP_LIMIT)).unwrap();
+        wave.exports
+    };
+    let exported = run(program, 3);
+    assert!(!exported.is_empty());
+    assert_eq!(exported, run(corpus::VERTEX_SHAPE, 0x30));
+}

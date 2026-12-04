@@ -17,12 +17,13 @@ use anaconda_measure::Hatch;
 use anaconda_memory::list as recorded;
 use anaconda_memory::{Descriptions, DrawPipeline};
 use anaconda_native::with_run;
+use anaconda_pipeline::launch::{combined, Launch, LaunchRefusal};
 use anaconda_pipeline::{
     carried, host_topology, parse, Blob, Carried, Stage, Subobject, TOPOLOGY_RECTANGLE,
     TOPOLOGY_TRIANGLE,
 };
 use anaconda_shader::container::{draw_entries, draw_line, report, DrawEntry};
-use anaconda_shader::{rectangle, ColourFormat};
+use anaconda_shader::{rectangle, ColourFormat, RectStop};
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -357,7 +358,12 @@ fn of_draw(vertex: Blob, pixel: Blob, state: &State) -> (String, Option<usize>) 
             Some(_) => format!("{line}, geometry made for a rectangle list"),
             None => line,
         };
-        let line = format!("{line}; description {described}");
+        let line = format!(
+            "{line}; description {described}; targets {:?}, depth {}; {}",
+            state.targets,
+            state.depth,
+            launch_said(&launch(&entries))
+        );
         let carried = state
             .carried
             .as_ref()
@@ -390,6 +396,25 @@ fn geometry(entries: &Entries, state: &State) -> Option<String> {
     (state.topology == TOPOLOGY_RECTANGLE).then(|| rectangle(&entries.0.handed_on))
 }
 
+/// How a draw of `entries` fills their launch SGPRs, or why it cannot.
+fn launch(entries: &Entries) -> Result<Launch, LaunchRefusal> {
+    combined(&entries.0.user_sgprs, &entries.1.user_sgprs)
+}
+
+/// `launch` as the draw line says it.
+fn launch_said(launch: &Result<Launch, LaunchRefusal>) -> String {
+    match launch {
+        Ok(l) => format!(
+            "launch s[{}:{}] from root view {}, primitive mask s{}",
+            l.source.first,
+            l.source.first + 1,
+            l.source.root_parameter,
+            l.prim_mask_sgpr
+        ),
+        Err(why) => format!("launch not taken: {why}"),
+    }
+}
+
 /// The host pipeline of `entries` and the `geometry` entry drawing with
 /// `state`, whose blend, rasteriser and depth-stencil state the host
 /// carries as `carried`.
@@ -400,6 +425,11 @@ fn draw_pipeline<'a>(
     carried: &'a Carried,
 ) -> DrawPipeline<'a> {
     let (vertex, pixel) = entries;
+    let geometry_slots = if geometry.is_some() {
+        RectStop::ALL.len()
+    } else {
+        0
+    };
     DrawPipeline {
         vertex: &vertex.hlsl,
         geometry,
@@ -409,6 +439,8 @@ fn draw_pipeline<'a>(
         topology: host_topology(state.topology),
         samples: state.samples,
         state: carried,
+        launch: launch(entries),
+        stop_slots: [vertex.stop_slots(), pixel.stop_slots(), geometry_slots],
     }
 }
 
@@ -627,6 +659,7 @@ pub(crate) mod tests {
             hlsl: "entry".to_string(),
             stops: Vec::new(),
             handed_on: vec![HANDED_ON],
+            user_sgprs: Err(LaunchRefusal::NotRead),
         };
         let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
         draws
@@ -744,12 +777,15 @@ pub(crate) mod tests {
         );
         let mut seen = Vec::new();
         let mut make = |p: &DrawPipeline<'_>| {
-            seen.push((p.geometry.map(str::to_string), p.topology));
+            seen.push((p.geometry.map(str::to_string), p.topology, p.stop_slots));
             Ok(0)
         };
         assert_eq!(Described.make(rectangles.description, &mut make), Ok(0));
         let geometry = rectangle(&[HANDED_ON]);
-        assert_eq!(seen, [(Some(geometry), TOPOLOGY_TRIANGLE)]);
+        // Entries with no stop reasons have the two slots each, and the
+        // geometry entry one for each of its reasons.
+        let slots = [2, 2, RectStop::ALL.len()];
+        assert_eq!(seen, [(Some(geometry), TOPOLOGY_TRIANGLE, slots)]);
 
         // A triangle list of the same entries has none.
         let mut stream = described_stream(0);
@@ -758,11 +794,33 @@ pub(crate) mod tests {
         assert_ne!(triangles.description, rectangles.description);
         seen.clear();
         let mut make = |p: &DrawPipeline<'_>| {
-            seen.push((p.geometry.map(str::to_string), p.topology));
+            seen.push((p.geometry.map(str::to_string), p.topology, p.stop_slots));
+            assert_eq!(p.launch, Err(LaunchRefusal::NotRead));
             Ok(0)
         };
         assert_eq!(Described.make(triangles.description, &mut make), Ok(0));
-        assert_eq!(seen, [(None, TOPOLOGY_TRIANGLE)]);
+        assert_eq!(seen, [(None, TOPOLOGY_TRIANGLE, [2, 2, 0])]);
+    }
+
+    #[test]
+    fn the_draw_line_says_how_the_launch_sgprs_are_filled_or_why_not() {
+        use anaconda_pipeline::launch::SgprSource;
+        let taken = Ok(Launch {
+            source: SgprSource {
+                root_parameter: 0,
+                first: 8,
+                user_sgprs: 10,
+            },
+            prim_mask_sgpr: 10,
+        });
+        assert_eq!(
+            launch_said(&taken),
+            "launch s[8:9] from root view 0, primitive mask s10"
+        );
+        assert_eq!(
+            launch_said(&Err(LaunchRefusal::StagesDiffer)),
+            "launch not taken: the vertex and pixel pairs differ"
+        );
     }
 
     /// The description number and whether the state is carried, of the
@@ -793,11 +851,12 @@ pub(crate) mod tests {
         let (lines, bare) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
         let line = lines.last().unwrap();
         let bare = bare.expect("entries made");
-        let tail = format!(
-            "; description {}; state not carried: no blend record",
+        let said = format!(
+            "; description {}; targets [{FLOAT4}], depth 0; launch not taken: \
+             the user-SGPR table was not read; state not carried: no blend record",
             bare.description
         );
-        assert!(line.ends_with(&tail), "{line}");
+        assert!(line.ends_with(&said), "{line}");
         assert!(!bare.state_carried);
         assert_ne!(bare.description, flat.description);
         // The description's topology type is carried to the bind, the

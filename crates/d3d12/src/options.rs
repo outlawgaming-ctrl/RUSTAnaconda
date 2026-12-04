@@ -285,6 +285,27 @@ mod tests {
     }
 
     #[test]
+    fn draw_resolve_is_a_hatch_with_a_deletion_step_and_needs_replay() {
+        let s = switches(&[(DRAW_REPLAY_SWITCH, "1"), (DRAW_RESOLVE_SWITCH, "3")]);
+        let banner = s.banner();
+        assert!(
+            banner.contains("ANACONDA_DRAW_RESOLVE=\"3\"  ESCAPE HATCH, deleted in step 11"),
+            "{banner}"
+        );
+        let switch = REGISTRY.iter().find(|s| s.name == DRAW_RESOLVE_SWITCH);
+        assert!(matches!(
+            switch.map(|s| (s.kind, s.default)),
+            Some((Kind::Hatch { delete_in_step: 11 }, SwitchDefault::Text("")))
+        ));
+        let alone = switches(&[(DRAW_RESOLVE_SWITCH, "3")]);
+        let refused = Options::from_switches(&alone).unwrap_err();
+        assert!(
+            refused.contains("needs ANACONDA_DRAW_REPLAY=1"),
+            "{refused}"
+        );
+    }
+
+    #[test]
     fn opening_title_memory_at_commit_is_an_old_path_with_a_deletion_step() {
         assert_eq!(Opening::default(), Opening::FirstUse);
         let s = switches(&[(TITLE_MEMORY_SWITCH, "commit")]);
