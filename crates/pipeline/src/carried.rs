@@ -68,6 +68,9 @@ const STENCIL_MASK_ALL: u8 = 0xff;
 // D3D12_PRIMITIVE_TOPOLOGY_TYPE: POINT, LINE and TRIANGLE. PATCH needs hull
 // code, which is refused.
 const TOPOLOGY_POINT: u32 = 1;
+/// `D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE`, a type a triangle list does not
+/// draw under.
+pub const TOPOLOGY_LINE: u32 = 2;
 /// `D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE`, the type a triangle list draws
 /// under.
 pub const TOPOLOGY_TRIANGLE: u32 = 3;
@@ -802,6 +805,7 @@ mod tests {
                 D3D12_DEFAULT_STENCIL_WRITE_MASK as i32,
             ),
             (TOPOLOGY_POINT, D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT.0),
+            (TOPOLOGY_LINE, D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE.0),
             (TOPOLOGY_TRIANGLE, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE.0),
             (SAMPLE_MASK_ALL, D3D12_DEFAULT_SAMPLE_MASK as i32),
             (DEPTH_FORMATS[0], DXGI_FORMAT_D32_FLOAT_S8X24_UINT.0),

@@ -405,6 +405,7 @@ mod tests {
     use super::super::fixtures::le;
     use super::super::{Pipeline, RenderTargets};
     use super::*;
+    use anaconda_pipeline::TOPOLOGY_LINE;
 
     const DESCRIPTION: usize = 3;
     const TARGET: u64 = 0x100;
@@ -442,10 +443,6 @@ mod tests {
             depth: None,
         }
     }
-
-    /// D3D12's line topology type, which a triangle list does not draw
-    /// under.
-    const LINE_TYPE: u32 = 2;
 
     fn pipeline(description: usize) -> Command {
         typed_pipeline(description, TOPOLOGY_TRIANGLE)
@@ -696,12 +693,12 @@ mod tests {
 
     #[test]
     fn a_triangle_list_under_a_pipeline_of_another_type_is_refused() {
-        let line = drawn(|_| vec![typed_pipeline(DESCRIPTION, LINE_TYPE)]);
+        let line = drawn(|_| vec![typed_pipeline(DESCRIPTION, TOPOLOGY_LINE)]);
         assert_eq!(refusal(&line), Unresolved::TopologyType);
         // The last pipeline bound is the draw's.
         let back = drawn(|_| {
             vec![
-                typed_pipeline(DESCRIPTION, LINE_TYPE),
+                typed_pipeline(DESCRIPTION, TOPOLOGY_LINE),
                 pipeline(DESCRIPTION),
             ]
         });
@@ -714,7 +711,7 @@ mod tests {
             index: 0,
             address: 0x1000,
         };
-        let line = typed_pipeline(DESCRIPTION, LINE_TYPE);
+        let line = typed_pipeline(DESCRIPTION, TOPOLOGY_LINE);
         // No topology set, a line pipeline and a root view: Topology.
         let mut unset = bound();
         unset.commands.remove(0);

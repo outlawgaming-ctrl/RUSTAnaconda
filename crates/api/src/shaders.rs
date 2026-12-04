@@ -395,6 +395,7 @@ pub(crate) fn of_compute(description: &[u8]) -> String {
 pub(crate) mod tests {
     use super::*;
     use crate::device::PIPELINE_DESC_BYTES;
+    use anaconda_pipeline::TOPOLOGY_LINE;
 
     /// A stream record's tag for the vertex stage, as `anaconda-pipeline`
     /// numbers it.
@@ -605,10 +606,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_pipeline_whose_state_is_carried_is_told_apart_by_that_state() {
-        // D3D12's cull modes none and back, and its line topology type.
+        // D3D12's cull modes none and back.
         const NONE: u32 = 1;
         const BACK: u32 = 3;
-        const LINE_TYPE: u32 = 2;
         let with_state = |cull| {
             let mut stream = described_stream(0);
             stream.extend(state_records(cull));
@@ -638,9 +638,9 @@ pub(crate) mod tests {
         assert_eq!(flat.topology_type, TOPOLOGY_TRIANGLE);
         assert_eq!(bare.topology_type, TOPOLOGY_TRIANGLE);
         let mut lines = described_stream(0);
-        lines.extend(record(PRIMITIVE_TOPOLOGY, &[LINE_TYPE]));
+        lines.extend(record(PRIMITIVE_TOPOLOGY, &[TOPOLOGY_LINE]));
         let lines = bound(lines).expect("entries made");
-        assert_eq!(lines.topology_type, LINE_TYPE);
+        assert_eq!(lines.topology_type, TOPOLOGY_LINE);
         assert_ne!(lines.description, bare.description);
         // A cull mode the host has no meaning for is not carried.
         let unknown = with_state(0);
