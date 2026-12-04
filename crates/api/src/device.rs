@@ -223,6 +223,9 @@ const CLOSE: usize = 9;
 /// `DrawInstanced(u32 vertices, u32 instances, u32 start vertex, u32 start
 /// instance)` (run 69).
 const DRAW_INSTANCED: usize = trace::DRAW_LIKE;
+/// `DrawIndexedInstanced(u32 indices, u32 instances, u32 start index, i32
+/// base vertex, u32 start instance)` (run 83).
+const DRAW_INDEXED_INSTANCED: usize = 13;
 /// `Dispatch(u32 x, u32 y, u32 z)` (run 78).
 const DISPATCH: usize = 14;
 /// `IASetPrimitiveTopology(u32 topology)` (run 78).
@@ -1596,6 +1599,7 @@ const fn list_vtable() -> Vtable {
     v.0[CLOSE] = close as *const ();
     v.0[LIST_RESET_X] = reset as *const ();
     v.0[DRAW_INSTANCED] = list::draw_instanced as *const ();
+    v.0[DRAW_INDEXED_INSTANCED] = list::draw_indexed_instanced as *const ();
     v.0[RS_SET_VIEWPORTS] = list::set_viewports as *const ();
     v.0[RS_SET_SCISSOR_RECTS] = list::set_scissor_rects as *const ();
     v.0[OM_SET_BLEND_FACTOR] = list::set_blend_factor as *const ();

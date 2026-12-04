@@ -11,9 +11,9 @@
 //! trace side (§9.3). Slot numbers below are the console list's; run 62 settled
 //! each one on the trace side. `anaconda-api` serves slots 21, 22, 23, 25
 //! and 50, whose call sites run 63 read, 32, 33, 34 and 52, whose call
-//! sites run 68 read, 12 and 48, whose call sites run 69 read, and 14, 20,
-//! 35 and 44, whose call sites run 78 read; the others are not served
-//! until their call site is read (§9.2).
+//! sites run 68 read, 12 and 48, whose call sites run 69 read, 14, 20,
+//! 35 and 44, whose call sites run 78 read, and 13, whose call site run 83
+//! read; the others are not served until their call site is read (§9.2).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -178,6 +178,17 @@ pub enum Command {
         start_vertex: u32,
         start_instance: u32,
     },
+    /// Slot 13, `DrawIndexedInstanced(u32 indices, u32 instances, u32 start
+    /// index, i32 base vertex, u32 start instance)`, the last two in stack
+    /// words. Work, as [`Command::Draw`] is; replay refuses it while no
+    /// index buffer can be bound (slot 47 is not served).
+    DrawIndexed {
+        indices: u32,
+        instances: u32,
+        start_index: u32,
+        base_vertex: i32,
+        start_instance: u32,
+    },
     /// Slot 14, `Dispatch(u32 x, u32 y, u32 z)`: the thread group counts,
     /// each 1 to [`DISPATCH_GROUPS_MAX`]. A dispatch is work, not bound
     /// state; replay refuses it until compute work is replayed.
@@ -331,7 +342,12 @@ impl Recording {
     /// How many draws and dispatches are recorded: the work that is
     /// dropped when the recording is never executed.
     pub fn work(&self) -> u64 {
-        let work = |c: &&Command| matches!(c, Command::Draw { .. } | Command::Dispatch { .. });
+        let work = |c: &&Command| {
+            matches!(
+                c,
+                Command::Draw { .. } | Command::DrawIndexed { .. } | Command::Dispatch { .. }
+            )
+        };
         self.commands.iter().filter(work).count() as u64
     }
 
@@ -439,8 +455,10 @@ impl Bound {
                 views,
             } => self.bind_vertex_buffers(start, count, views),
             Command::RenderTargets(targets) => self.render_targets = targets,
-            Command::ClearRenderTarget { .. } | Command::Draw { .. } | Command::Dispatch { .. } => {
-            }
+            Command::ClearRenderTarget { .. }
+            | Command::Draw { .. }
+            | Command::DrawIndexed { .. }
+            | Command::Dispatch { .. } => {}
         }
     }
 
@@ -478,6 +496,10 @@ pub enum Refusal {
     /// A start vertex other than 0 (§4: whether the console's index
     /// includes it is not established).
     StartVertex(u32),
+    /// An indexed draw's base vertex other than 0: every logged call passes
+    /// 0, and as with the start vertex, whether the console's index
+    /// includes it is not established.
+    BaseVertex(i32),
     /// More than one instance (§4).
     Instances(u32),
     /// A start instance other than 0, refused with instances (§4).
@@ -494,6 +516,7 @@ impl fmt::Display for Refusal {
             }
             Refusal::NoTargets => write!(f, "no render or depth target is bound"),
             Refusal::StartVertex(v) => write!(f, "start vertex {v}, not 0"),
+            Refusal::BaseVertex(v) => write!(f, "base vertex {v}, not 0"),
             Refusal::Instances(n) => write!(f, "{n} instances, more than one"),
             Refusal::StartInstance(i) => write!(f, "start instance {i}, not 0"),
         }
@@ -527,6 +550,22 @@ pub fn draw_refusal(
         Some(Refusal::StartInstance(start_instance))
     } else {
         None
+    }
+}
+
+/// Why an indexed draw from `base_vertex` cannot be made with `bound`, or
+/// `None` when the bound state can make it; the index buffer is replay's
+/// to check. The rules are [`draw_refusal`]'s, the base vertex in place of
+/// the start vertex, checked after the instances.
+pub fn indexed_draw_refusal(
+    bound: &Bound,
+    instances: u32,
+    base_vertex: i32,
+    start_instance: u32,
+) -> Option<Refusal> {
+    match draw_refusal(bound, instances, 0, start_instance) {
+        None if base_vertex != 0 => Some(Refusal::BaseVertex(base_vertex)),
+        why => why,
     }
 }
 
@@ -719,7 +758,8 @@ mod tests {
             start_instance: 0,
         });
         r.push(dispatch);
-        assert_eq!(r.work(), 3);
+        r.push(INDEXED);
+        assert_eq!(r.work(), 4);
         r.clear();
         assert_eq!(r.work(), 0);
     }
@@ -828,7 +868,45 @@ mod tests {
             start_vertex: 4,
             start_instance: 5,
         });
+        after.apply(INDEXED);
         assert_eq!(after, bound);
+    }
+
+    /// An indexed draw as the title's one call site makes it.
+    const INDEXED: Command = Command::DrawIndexed {
+        indices: 6,
+        instances: 1,
+        start_index: 8,
+        base_vertex: 0,
+        start_instance: 0,
+    };
+
+    #[test]
+    fn an_indexed_draw_is_refused_by_the_draw_rules_and_its_base_vertex() {
+        let (_, bound) = drawable();
+        assert_eq!(indexed_draw_refusal(&bound, 1, 0, 0), None);
+        assert_eq!(
+            indexed_draw_refusal(&bound, 1, -3, 0),
+            Some(Refusal::BaseVertex(-3))
+        );
+        assert_eq!(
+            indexed_draw_refusal(&bound, 2, -3, 0),
+            Some(Refusal::Instances(2)),
+            "the instances are named first"
+        );
+        assert_eq!(
+            indexed_draw_refusal(&bound, 1, 0, 1),
+            Some(Refusal::StartInstance(1))
+        );
+        let without_pipeline = Bound {
+            pipeline: None,
+            ..bound
+        };
+        assert_eq!(
+            indexed_draw_refusal(&without_pipeline, 1, 5, 0),
+            Some(Refusal::NoPipeline)
+        );
+        assert_eq!(Refusal::BaseVertex(-3).to_string(), "base vertex -3, not 0");
     }
 
     #[test]

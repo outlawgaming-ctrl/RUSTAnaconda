@@ -2,8 +2,8 @@
 //! (docs/shader-draw-form.md §9.5, §9.9 step 5).
 //!
 //! A method is served only when a run settled its signature and run 63,
-//! run 68, run 69 or run 78 read its call site (§9.2): slots 12, 14, 20,
-//! 21, 22, 23, 25, 32, 33, 34, 35, 44, 48, 50 and 52. Each handler checks every argument and records one [`Command`];
+//! run 68, run 69, run 78 or run 83 read its call site (§9.2): slots 12,
+//! 13, 14, 20, 21, 22, 23, 25, 32, 33, 34, 35, 44, 48, 50 and 52. Each handler checks every argument and records one [`Command`];
 //! payloads passed by pointer are copied through [`title_bytes`] at call
 //! time. A failed check,
 //! or recording off (`ANACONDA_DRAW_REPLAY`, through
@@ -13,7 +13,8 @@
 //! slot's failed check included, also marks the list's recording, and
 //! replay refuses every draw, clear and dispatch after it (§9.9 step 11).
 //!
-//! Slot 12's draws and slot 14's dispatches are recorded as work. The
+//! Slot 12's and slot 13's draws and slot 14's dispatches are recorded as
+//! work. The
 //! queue's execute (the `queue` module) hands the recording to the
 //! replayer and counts what it refuses as `Hatch::DrawDropped`; work in a
 //! recording that is reset before any execute took it is counted at the
@@ -24,9 +25,9 @@
 
 use super::{
     increment, is_kind, trace, unserved, Heap, Object, Pipeline, CLEAR_RENDER_TARGET_VIEW,
-    DISPATCH, DRAW_INSTANCED, HEAP_KIND, IA_SET_PRIMITIVE_TOPOLOGY, IA_SET_VERTEX_BUFFERS,
-    LIST_KIND, OM_SET_BLEND_FACTOR, OM_SET_RENDER_TARGETS, PIPELINE_KIND, ROOT_SIGNATURE_KIND,
-    RS_SET_SCISSOR_RECTS, RS_SET_VIEWPORTS, SET_COMPUTE_ROOT_DESCRIPTOR_TABLE,
+    DISPATCH, DRAW_INDEXED_INSTANCED, DRAW_INSTANCED, HEAP_KIND, IA_SET_PRIMITIVE_TOPOLOGY,
+    IA_SET_VERTEX_BUFFERS, LIST_KIND, OM_SET_BLEND_FACTOR, OM_SET_RENDER_TARGETS, PIPELINE_KIND,
+    ROOT_SIGNATURE_KIND, RS_SET_SCISSOR_RECTS, RS_SET_VIEWPORTS, SET_COMPUTE_ROOT_DESCRIPTOR_TABLE,
     SET_COMPUTE_ROOT_SIGNATURE, SET_DESCRIPTOR_HEAPS, SET_GRAPHICS_ROOT_SIGNATURE,
     SET_GRAPHICS_ROOT_VIEW, SET_PIPELINE_STATE, S_OK,
 };
@@ -239,24 +240,49 @@ fn draw(on: bool, this: *const List, words: Words) -> u32 {
     // call site writes 32 bits of each, and of the stack word only its low
     // dword, so the high bits are not the title's.
     let [vertices, instances, start_vertex, start_instance] = [0, 1, 2, 3].map(|i| words[i] as u32);
+    let command = Command::Draw {
+        vertices,
+        instances,
+        start_vertex,
+        start_instance,
+    };
+    record_draw(on, this, DRAW_INSTANCED, words, command)
+}
+
+handler!(
+    /// Slot 13, `DrawIndexedInstanced(u32 indices, u32 instances, u32 start
+    /// index, i32 base vertex, u32 start instance)`, the last two in stack
+    /// words (run 83).
+    draw_indexed_instanced,
+    draw_indexed
+);
+
+fn draw_indexed(on: bool, this: *const List, words: Words) -> u32 {
+    // As for slot 12, every value is valid at the call and replay refuses
+    // what it cannot make. The call site writes 32 bits of each, the two
+    // stack words included, so their high dwords are old stack; the base
+    // vertex is the low dword as a signed INT.
+    let [indices, instances, start_index, base_vertex, start_instance] =
+        [0, 1, 2, 3, 4].map(|i| words[i] as u32);
+    let command = Command::DrawIndexed {
+        indices,
+        instances,
+        start_index,
+        base_vertex: base_vertex as i32,
+        start_instance,
+    };
+    record_draw(on, this, DRAW_INDEXED_INSTANCED, words, command)
+}
+
+/// Records the draw `command` for list method `slot`, dumps it when it is
+/// the first of its pipeline description, and logs the root views behind
+/// the dumps in a frame logged in order.
+fn record_draw(on: bool, this: *const List, slot: usize, words: Words, command: Command) -> u32 {
     let mut dump = None;
-    let status = record(on, this, DRAW_INSTANCED, words, |r| {
+    let status = record(on, this, slot, words, |r| {
         let region = |address| with_run(|run| run.gpu()?.region(address)).flatten();
-        dump = recorded::dump::draw_dump(
-            &DUMPS,
-            r,
-            vertices,
-            instances,
-            start_vertex,
-            start_instance,
-            region,
-        );
-        Some(Command::Draw {
-            vertices,
-            instances,
-            start_vertex,
-            start_instance,
-        })
+        dump = recorded::dump::draw_dump(&DUMPS, r, command, region);
+        Some(command)
     });
     if let Some(lines) = dump {
         let frame = trace::frame();
@@ -952,6 +978,47 @@ mod tests {
     }
 
     #[test]
+    fn an_indexed_draw_is_recorded_with_its_five_numbers() {
+        let l = list();
+        assert_eq!(draw_indexed(true, l, w(&[6, 1, 8, 0, 0])), S_OK);
+        // The stack words' high dwords are old stack; the base vertex is
+        // the low dword read as signed; the words after the fifth are
+        // leftovers.
+        let junk_high = 0xdead_beef_0000_0000;
+        let minus_two = junk_high | 0xffff_fffe;
+        let words = w(&[3, 2, 4, minus_two, junk_high | 5, 9, 9, 9]);
+        assert_eq!(draw_indexed(true, l, words), S_OK);
+        assert_eq!(
+            commands(l),
+            [
+                Command::DrawIndexed {
+                    indices: 6,
+                    instances: 1,
+                    start_index: 8,
+                    base_vertex: 0,
+                    start_instance: 0,
+                },
+                Command::DrawIndexed {
+                    indices: 3,
+                    instances: 2,
+                    start_index: 4,
+                    base_vertex: -2,
+                    start_instance: 5,
+                },
+            ]
+        );
+        // Recorded, it is work a reset counts.
+        // SAFETY: a list made by `list`.
+        assert_eq!(unsafe { &*l }.reset(), 2);
+        // With recording off, it is unserved, counted and marks the list.
+        let before = calls(DRAW_INDEXED_INSTANCED);
+        assert_eq!(draw_indexed(false, l, w(&[6, 1, 8, 0, 0])), E_NOTIMPL);
+        assert!(calls(DRAW_INDEXED_INSTANCED) > before);
+        assert!(commands(l).is_empty());
+        assert_eq!(marked(l).1, Some(DRAW_INDEXED_INSTANCED));
+    }
+
+    #[test]
     fn a_reset_counts_the_work_no_execute_took_and_only_once() {
         let l = list();
         // SAFETY: a list made by `list`.
@@ -1202,6 +1269,7 @@ mod tests {
         let slot = |n: usize| VTABLES[LIST_KIND].0[n];
         for n in [
             DRAW_INSTANCED,
+            DRAW_INDEXED_INSTANCED,
             RS_SET_VIEWPORTS,
             RS_SET_SCISSOR_RECTS,
             OM_SET_BLEND_FACTOR,
@@ -1227,6 +1295,10 @@ mod tests {
         }
         assert!(commands(l).is_empty());
         assert_eq!(slot(DRAW_INSTANCED), draw_instanced as *const ());
+        assert_eq!(
+            slot(DRAW_INDEXED_INSTANCED),
+            draw_indexed_instanced as *const ()
+        );
         assert_eq!(slot(IA_SET_VERTEX_BUFFERS), set_vertex_buffers as *const ());
         assert_eq!(slot(RS_SET_VIEWPORTS), set_viewports as *const ());
         assert_eq!(slot(RS_SET_SCISSOR_RECTS), set_scissor_rects as *const ());
