@@ -14,9 +14,11 @@
 //! * the blocks that start from each table entry (a BC1 window slot or a
 //!   dictionary entry), per half: the observations a fit of that entry has;
 //! * BC7: the blocks per control code;
-//! * the "cheapest reference" test (oracle O3) on table-free endpoint halves:
-//!   whether some other reference the encoder could have used, known from
-//!   the chunk alone, would have cost fewer bits than the one it chose.
+//! * the reference rules (oracle O3 and its variants) on table-free
+//!   endpoint halves: for each rule in [`RULES`], whether some other
+//!   reference the encoder could have used, known from the chunk alone,
+//!   ranks better than the one it chose, over all references and within
+//!   each search window of [`WINDOWS`]; and the distances it chose.
 
 use anaconda_bcpack::bc1::{self, QuadTable, Window, ENDPOINT_WIDTHS};
 use anaconda_bcpack::format::{self, Half, Mode, Source, DICTIONARY};
@@ -43,22 +45,84 @@ const MAX_SYMBOLS: usize = 512;
 /// The modes the census reads (BC6H has no BCPack block rebuild).
 pub const MODES: [Mode; 5] = [Mode::Bc1, Mode::Bc3, Mode::Bc4, Mode::Bc5, Mode::Bc7];
 
-/// The "cheapest reference" test (oracle O3) on table-free endpoint halves.
+/// Ways an encoder might rank a block's endpoint references; lower ranks
+/// better under each. `bits` is O3 proper: the bits under the fragment
+/// models the chunk was coded with.
+pub const RULES: [&str; 7] = [
+    "bits",
+    "symbol_sum",
+    "residual_zigzag_sum",
+    "residual_abs_sum",
+    "nonzero_residuals",
+    "max_abs_residual",
+    // The distance of a reference that leaves every residual zero: the
+    // encoder takes the nearest exact copy when there is one.
+    "nearest_exact_copy",
+];
+const RULE_COUNT: usize = RULES.len();
+const NONZERO: usize = 4;
+/// Search windows: a block whose chosen reference is at most `W` against
+/// the references at most `W`.
+pub const WINDOWS: [usize; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+
+/// One rule tested on table-free endpoint halves.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cheapest {
-    /// Blocks whose chosen reference and every other known reference were priced.
+    /// Blocks whose chosen reference and every other known reference were ranked.
     pub tested: u64,
-    /// Blocks where another known reference costs fewer bits than the chosen one.
+    /// Blocks where another known reference ranks better than the chosen one.
     pub violations: u64,
-    /// Blocks where no known reference is cheaper but another costs the same.
+    /// Blocks where none ranks better but another ranks the same.
     pub ties: u64,
 }
 
-impl std::ops::AddAssign for Cheapest {
-    fn add_assign(&mut self, o: Cheapest) {
-        self.tested += o.tested;
-        self.violations += o.violations;
-        self.ties += o.ties;
+impl Cheapest {
+    /// Counts one block; true when another reference ranks better.
+    fn add(&mut self, chosen: f64, best: f64, tie: bool) -> bool {
+        let better = best < chosen - SAME_COST;
+        self.tested += 1;
+        self.violations += better as u64;
+        self.ties += (tie && !better) as u64;
+        better
+    }
+}
+
+/// One rule over all references and per window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleTest {
+    pub all: Cheapest,
+    /// Ties where no equally ranked reference is nearer than the chosen one.
+    pub nearest_ties: u64,
+    /// Per window of [`WINDOWS`].
+    pub windows: [Cheapest; WINDOWS.len()],
+    /// On violations: blocks per distance of the nearest best reference.
+    pub better_at: Vec<u64>,
+}
+
+/// The reference rules on one mode's table-free blocks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct References {
+    /// Blocks per chosen endpoint reference.
+    pub chosen: Vec<u64>,
+    /// Blocks whose chosen reference leaves every endpoint residual zero.
+    pub exact: u64,
+    /// One per rule of [`RULES`].
+    pub rules: Vec<RuleTest>,
+}
+
+impl References {
+    fn new() -> References {
+        let rule = RuleTest {
+            all: Cheapest::default(),
+            nearest_ties: 0,
+            windows: [Cheapest::default(); WINDOWS.len()],
+            better_at: vec![0; MAX_REFERENCE + 1],
+        };
+        References {
+            chosen: vec![0; MAX_REFERENCE + 1],
+            exact: 0,
+            rules: vec![rule; RULE_COUNT],
+        }
     }
 }
 
@@ -84,8 +148,9 @@ pub struct ModeCensus {
     /// Blocks whose endpoints follow from the chunk alone: no table entry on
     /// their reference chain.
     pub table_free: u64,
-    /// O3 on those blocks (not BC7, whose field widths need its controls).
-    pub cheapest: Cheapest,
+    /// The reference rules on those blocks (not BC7, whose field widths
+    /// need its controls).
+    pub references: References,
 }
 
 impl ModeCensus {
@@ -105,7 +170,7 @@ impl ModeCensus {
             index_roots: vec![0; if mode == Mode::Bc1 { 0 } else { DICTIONARY }],
             controls: vec![0; if mode == Mode::Bc7 { CONTROL_CODES } else { 0 }],
             table_free: 0,
-            cheapest: Cheapest::default(),
+            references: References::new(),
         }
     }
 }
@@ -149,9 +214,7 @@ impl Census {
                 c.controls[bc7::control_code(l15[2 * i], l15[2 * i + 1])] += 1;
             }
         }
-        let (free, cheapest) = cheapest_references(mode, lanes);
-        c.table_free += free;
-        c.cheapest += cheapest;
+        c.table_free += reference_rules(mode, lanes, &mut c.references);
     }
 }
 
@@ -274,39 +337,72 @@ struct BlockPrices<'a> {
 }
 
 impl BlockPrices<'_> {
-    /// Bits of block `i`'s reference symbols and endpoint residuals if its
-    /// endpoints came from `pred` through endpoint reference `e`.
-    fn cost(&self, mode: Mode, e: usize, x: usize, pred: &[u8], state: &[u8]) -> f64 {
+    /// How each of [`RULES`] ranks coding block `i`'s endpoints from `pred`
+    /// through endpoint reference `e`.
+    fn costs(
+        &self,
+        mode: Mode,
+        e: usize,
+        x: usize,
+        pred: &[u8],
+        state: &[u8],
+    ) -> [f64; RULE_COUNT] {
         let (d, _) = format::reference_codes(e, x);
-        let mut bits = if mode.symbols_per_block() == 1 {
-            self.reference[0][d as usize]
+        let (mut bits, mut symbols) = if mode.symbols_per_block() == 1 {
+            (self.reference[0][d as usize], d as u32)
         } else {
             let (even, odd) = format::deinterleave(d);
-            self.reference[0][even as usize] + self.reference[1][odd as usize]
+            let bits = self.reference[0][even as usize] + self.reference[1][odd as usize];
+            (bits, (even + odd) as u32)
         };
+        let (mut zigzags, mut abs, mut nonzero, mut max) = (0u32, 0u32, 0u32, 0u32);
         for (k, f) in endpoint_fields(mode).iter().enumerate() {
-            bits += self.fields[k][format::residual_code(pred[k], state[k], f.bits) as usize];
+            let code = format::residual_code(pred[k], state[k], f.bits);
+            bits += self.fields[k][code as usize];
+            symbols += code as u32;
+            zigzags += code as u32;
+            let r = format::unzigzag(code).unsigned_abs();
+            abs += r;
+            nonzero += (r != 0) as u32;
+            max = max.max(r);
         }
-        bits
+        let copy = if nonzero == 0 {
+            e as f64
+        } else {
+            f64::INFINITY
+        };
+        [
+            bits,
+            symbols as f64,
+            zigzags as f64,
+            abs as f64,
+            nonzero as f64,
+            max as f64,
+            copy,
+        ]
     }
 }
 
-/// Counts the blocks whose endpoints follow from the chunk alone and runs
-/// O3 on them: their chosen endpoint reference against every other
-/// reference that is zero or a block with known endpoints.
-fn cheapest_references(mode: Mode, lanes: &LaneOutput) -> (u64, Cheapest) {
+/// Counts the blocks whose endpoints follow from the chunk alone and tests
+/// the reference rules on them: their chosen endpoint reference against
+/// every other reference that is zero or a block with known endpoints.
+fn reference_rules(mode: Mode, lanes: &LaneOutput, out: &mut References) -> u64 {
     thread_local! {
         static PRICES: Prices = Prices::new();
     }
-    PRICES.with(|prices| cheapest_with(mode, lanes, prices))
+    PRICES.with(|prices| reference_rules_with(mode, lanes, prices, out))
 }
 
-fn cheapest_with(mode: Mode, lanes: &LaneOutput, prices: &Prices) -> (u64, Cheapest) {
+fn reference_rules_with(
+    mode: Mode,
+    lanes: &LaneOutput,
+    prices: &Prices,
+    out: &mut References,
+) -> u64 {
     let states = endpoint_states(mode, lanes);
     let free = states.iter().flatten().count() as u64;
-    let mut out = Cheapest::default();
     if endpoint_fields(mode).is_empty() {
-        return (free, out);
+        return free;
     }
     for (i, state) in states.iter().enumerate() {
         let Some(state) = state else {
@@ -317,24 +413,47 @@ fn cheapest_with(mode: Mode, lanes: &LaneOutput, prices: &Prices) -> (u64, Cheap
         };
         let (e, x) = format::block_references(mode, lanes, i);
         let pred = known(i, e, &states).expect("a known state has a known reference");
-        let chosen = block.cost(mode, e, x, &pred, state);
-        let (mut cheaper, mut tie) = (false, false);
-        for alt in (0..=i.min(MAX_REFERENCE)).filter(|&a| a != e) {
-            let Some(alt_pred) = known(i, alt, &states) else {
-                continue;
-            };
-            let cost = block.cost(mode, alt, x, &alt_pred, state);
-            if cost < chosen - SAME_COST {
-                cheaper = true;
-                break;
+        let chosen = block.costs(mode, e, x, &pred, state);
+        out.chosen[e] += 1;
+        out.exact += (chosen[NONZERO] == 0.0) as u64;
+        let mut best = [f64::INFINITY; RULE_COUNT];
+        let mut best_at = [0usize; RULE_COUNT];
+        let (mut tie, mut nearer_tie) = ([false; RULE_COUNT], [false; RULE_COUNT]);
+        let last = i.min(MAX_REFERENCE);
+        let mut w = 0;
+        for a in 0..=last {
+            if let Some(alt) = known(i, a, &states).filter(|_| a != e) {
+                let costs = block.costs(mode, a, x, &alt, state);
+                for r in 0..RULE_COUNT {
+                    if costs[r] < best[r] - SAME_COST {
+                        (best[r], best_at[r]) = (costs[r], a);
+                    }
+                    if (costs[r] - chosen[r]).abs() <= SAME_COST {
+                        tie[r] = true;
+                        nearer_tie[r] |= a < e;
+                    }
+                }
             }
-            tie |= (cost - chosen).abs() <= SAME_COST;
+            // Close the windows that end here; past the last reference,
+            // every wider window holds the same references.
+            while w < WINDOWS.len() && (WINDOWS[w] == a || (a == last && WINDOWS[w] > a)) {
+                if e <= WINDOWS[w] {
+                    for (r, rule) in out.rules.iter_mut().enumerate() {
+                        rule.windows[w].add(chosen[r], best[r], tie[r]);
+                    }
+                }
+                w += 1;
+            }
         }
-        out.tested += 1;
-        out.violations += cheaper as u64;
-        out.ties += (tie && !cheaper) as u64;
+        for (r, rule) in out.rules.iter_mut().enumerate() {
+            if rule.all.add(chosen[r], best[r], tie[r]) {
+                rule.better_at[best_at[r]] += 1;
+            } else if tie[r] && !nearer_tie[r] {
+                rule.nearest_ties += 1;
+            }
+        }
     }
-    (free, out)
+    free
 }
 
 /// A block's endpoint fields, in [`endpoint_fields`] order.
@@ -538,7 +657,7 @@ pub mod tests {
         assert_eq!(c.endpoint_roots[0], 1);
         assert_eq!(c.controls[0], 1);
         assert_eq!(c.controls[bc7::control_code(9, 4)], 1);
-        assert_eq!(c.cheapest, Cheapest::default(), "BC7 is not priced");
+        assert_eq!(c.references, References::new(), "BC7 is not ranked");
         census.add_failure(Mode::Bc7);
         assert_eq!(census.modes[&Mode::Bc7].failed_chunks, 1);
     }
@@ -562,14 +681,36 @@ pub mod tests {
         census.add(mode, &l);
         let c = &census.modes[&mode];
         assert_eq!(c.table_free, 3);
+        let refs = &c.references;
+        assert_eq!(refs.chosen[..2], [2, 1]);
+        assert_eq!(refs.exact, 1);
+        // Under the test stream's model the zero reference is the cheaper
+        // one for block 2, so `bits` finds its violation there.
+        let bits = &refs.rules[0];
         assert_eq!(
-            c.cheapest,
+            bits.all,
             Cheapest {
                 tested: 3,
                 violations: 1,
                 ties: 0
             }
         );
+        assert_eq!(bits.better_at[0], 1);
+        for (r, rule) in refs.rules.iter().enumerate().skip(1) {
+            // Block 2's residuals tie with block 0's (2 back): rules that
+            // see only residuals cannot tell them apart.
+            let tie = (2..=5).contains(&r) as u64;
+            let all = Cheapest {
+                tested: 3,
+                violations: 1,
+                ties: tie,
+            };
+            assert_eq!(rule.all, all, "{}", RULES[r]);
+            assert_eq!(rule.nearest_ties, tie, "{}", RULES[r]);
+            assert_eq!(rule.better_at[1], 1, "{}: block 1 had block 0", RULES[r]);
+            assert_eq!(rule.windows[0], Cheapest { ties: 0, ..all }, "{}", RULES[r]);
+            assert!(rule.windows[1..].iter().all(|w| *w == all), "{}", RULES[r]);
+        }
     }
 
     #[test]
@@ -584,7 +725,7 @@ pub mod tests {
         census.add(mode, &l);
         let c = &census.modes[&mode];
         assert_eq!(c.table_free, 1);
-        assert_eq!(c.cheapest.tested, 1);
+        assert_eq!(c.references.rules[0].all.tested, 1);
         assert_eq!(c.endpoint_roots[0], 1);
     }
 

@@ -22,7 +22,7 @@ mod twins;
 use anaconda_bcpack::format::Mode;
 use anaconda_bcpack::rans::LaneOutput;
 use anaconda_switch::Switches;
-use census::{Census, ModeCensus, MODES};
+use census::{Census, Cheapest, ModeCensus, References, MODES, RULES, WINDOWS};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -192,6 +192,32 @@ fn report(census: &Census, twins: &Twins, reading: &Reading) -> Value {
     })
 }
 
+/// The reference rules: chosen distances, then per rule its counts over all
+/// references and per search window.
+fn reference_report(r: &References) -> Value {
+    let tally =
+        |c: &Cheapest| json!({"tested": c.tested, "violations": c.violations, "ties": c.ties});
+    let rules: serde_json::Map<String, Value> = RULES
+        .iter()
+        .zip(&r.rules)
+        .map(|(name, t)| {
+            let windows: serde_json::Map<String, Value> = WINDOWS
+                .iter()
+                .zip(&t.windows)
+                .map(|(w, c)| (w.to_string(), tally(c)))
+                .collect();
+            let rule = json!({
+                "all": tally(&t.all),
+                "nearest_ties": t.nearest_ties,
+                "windows": windows,
+                "better_at": t.better_at,
+            });
+            (name.to_string(), rule)
+        })
+        .collect();
+    json!({"chosen": r.chosen, "exact": r.exact, "rules": rules})
+}
+
 fn mode_report(c: &ModeCensus, t: Option<&ModeTwins>) -> Value {
     let seen = |v: &[u64]| v.iter().filter(|&&n| n != 0).count();
     let truths = t.map(|t| {
@@ -215,11 +241,7 @@ fn mode_report(c: &ModeCensus, t: Option<&ModeTwins>) -> Value {
         "index_refs": c.index_refs,
         "index_refs_before_chunk": c.index_refs_before,
         "table_free_blocks": c.table_free,
-        "cheapest_reference": {
-            "tested": c.cheapest.tested,
-            "violations": c.cheapest.violations,
-            "ties": c.cheapest.ties,
-        },
+        "reference_rules": reference_report(&c.references),
         "plain_twins": truths,
         "endpoint_roots": c.endpoint_roots.iter().sum::<u64>(),
         "endpoint_entries_seen": seen(&c.endpoint_roots),
@@ -284,7 +306,10 @@ mod tests {
         assert_eq!(bc4["chunks"], 1);
         assert_eq!(bc4["blocks"], blocks);
         assert_eq!(bc4["table_free_blocks"], blocks - 2);
-        assert_eq!(bc4["cheapest_reference"]["tested"], blocks - 2);
+        assert_eq!(
+            bc4["reference_rules"]["rules"]["bits"]["all"]["tested"],
+            blocks - 2
+        );
         assert_eq!(bc4["endpoint_roots"], 2);
         assert_eq!(bc4["endpoint_entries_seen"], 1);
         assert_eq!(bc4["plain_twins"]["twins"], 1);
