@@ -604,7 +604,7 @@ pub fn indexed_draw_refusal(
 }
 
 /// The little-endian u64 at `at` in `bytes`, which callers size to hold it.
-fn u64_at(bytes: &[u8], at: usize) -> u64 {
+pub fn u64_at(bytes: &[u8], at: usize) -> u64 {
     bytes
         .get(at..at + std::mem::size_of::<u64>())
         .and_then(|b| b.try_into().ok())
@@ -612,7 +612,7 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
 }
 
 /// The little-endian u32 at `at` in `bytes`, which callers size to hold it.
-fn u32_at(bytes: &[u8], at: usize) -> u32 {
+pub fn u32_at(bytes: &[u8], at: usize) -> u32 {
     bytes
         .get(at..at + WORD_BYTES)
         .and_then(|b| b.try_into().ok())

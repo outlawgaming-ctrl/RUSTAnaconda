@@ -326,10 +326,13 @@ fn vertex_buffer_0(recording: &Recording) -> Option<(u64, u32)> {
     let span = *recorded::Bound::fold(recording.commands())
         .vertex_buffers
         .get(&0)?;
-    let view = recording.bytes(span)?;
-    let address = u64::from_le_bytes(view.get(..8)?.try_into().ok()?);
-    let stride = u32::from_le_bytes(view.get(12..16)?.try_into().ok()?);
-    Some((address, stride))
+    let view = recording
+        .bytes(span)
+        .filter(|view| view.len() == VERTEX_BUFFER_VIEW_BYTES)?;
+    Some((
+        recorded::u64_at(view, trace::VIEW_ADDRESS_AT),
+        recorded::u32_at(view, trace::VIEW_LAST_AT),
+    ))
 }
 
 /// The lines logged after a logged unserved call of list method `slot`
@@ -1398,6 +1401,22 @@ mod tests {
         // SAFETY: as above.
         unsafe { &*l }.reset();
         assert_eq!(unserved(), None, "the reset ends it");
+    }
+
+    #[test]
+    fn unserved_topologies_and_the_draws_after_them_are_logged_up_to_the_cap() {
+        let l = list();
+        // Other tests may take turns too, but none past the cap: after one
+        // call more than the cap, each counter stands at it.
+        for _ in 0..=trace::TOPOLOGIES_LOGGED {
+            primitive_topology(true, l, w(&[5]));
+            draw(true, l, w(&[3, 1, 0, 0]));
+        }
+        let taken = |counter: &std::sync::atomic::AtomicU32| {
+            counter.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        assert_eq!(taken(&trace::TOPOLOGY_VALUES), trace::TOPOLOGIES_LOGGED);
+        assert_eq!(taken(&trace::TOPOLOGY_DRAWS), trace::TOPOLOGIES_LOGGED);
     }
 
     #[test]

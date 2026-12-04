@@ -7,6 +7,7 @@ use super::{
     CLOSES_WITH_FIELDS, DEVICE_KIND, KINDS, LIST_KIND, QUEUE_KIND, SLOTS, UNMET_WAITS, VTABLES,
 };
 use anaconda_memory::list::dump::located;
+use anaconda_memory::list::{u32_at, u64_at};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Argument words logged after `this`: three registers and five stack
@@ -75,6 +76,15 @@ const INDEX_VIEWS_LOGGED: u32 = 4;
 
 /// Bytes of an index buffer view: `{u64 address, u32 size, u32 format}`.
 const INDEX_VIEW_BYTES: usize = 16;
+
+/// Where a buffer view's address starts. An index and a vertex buffer
+/// view are both `{u64 address, u32 size, u32 format or stride}`.
+pub(super) const VIEW_ADDRESS_AT: usize = 0;
+/// Where a buffer view's size starts.
+const VIEW_SIZE_AT: usize = 8;
+/// Where a buffer view's last field, the index format or the vertex
+/// stride, starts.
+pub(super) const VIEW_LAST_AT: usize = 12;
 
 /// The list method read as `CopyBufferRegion(dst, dst offset, src, src
 /// offset, bytes)` by its shape.
@@ -286,6 +296,15 @@ pub(super) fn pointee(address: u64, bytes: Option<&[u8]>) -> String {
     }
 }
 
+/// `address` and `len` bytes behind it, read by `read`. No read is made
+/// for no bytes, so `unreadable` always means a read that failed.
+fn pointee_of(address: u64, len: usize, read: impl Fn(u64, usize) -> Option<Vec<u8>>) -> String {
+    if len == 0 {
+        return format!("{address:#x}: no bytes asked");
+    }
+    pointee(address, read(address, len).as_deref())
+}
+
 /// The lines of a barrier-like call of `count` groups at `groups`: each
 /// group's type, barrier count and the bytes behind its records pointer,
 /// read by `read`, up to [`BARRIER_GROUPS_LOGGED`] groups.
@@ -350,16 +369,12 @@ pub(super) fn index_view_line(
     region: impl Fn(u64) -> Option<(u64, u64)>,
 ) -> String {
     match read(view, INDEX_VIEW_BYTES) {
-        Some(b) if b.len() == INDEX_VIEW_BYTES => {
-            let u32_at = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
-            let address = u64::from_le_bytes(b[..8].try_into().unwrap());
-            format!(
-                "index buffer view {view:#x}: address {} size {:#x} format {:#x}",
-                located(address, &region),
-                u32_at(8),
-                u32_at(12)
-            )
-        }
+        Some(b) if b.len() == INDEX_VIEW_BYTES => format!(
+            "index buffer view {view:#x}: address {} size {:#x} format {:#x}",
+            located(u64_at(&b, VIEW_ADDRESS_AT), &region),
+            u32_at(&b, VIEW_SIZE_AT),
+            u32_at(&b, VIEW_LAST_AT)
+        ),
         _ => format!("index buffer view {}", pointee(view, None)),
     }
 }
@@ -382,8 +397,10 @@ pub(super) fn after_topology_line(
         None => "none bound".to_string(),
         Some((address, stride)) => {
             let len = (TOPOLOGY_VERTICES * u64::from(stride)).min(TOPOLOGY_VERTEX_BYTES_MAX);
-            let bytes = read(address, len as usize);
-            format!("stride {stride}, {}", pointee(address, bytes.as_deref()))
+            format!(
+                "stride {stride}, {}",
+                pointee_of(address, len as usize, read)
+            )
         }
     };
     format!("{draw:?} after unserved topology {value:#x}: vertex buffer 0 {vertices}")
@@ -429,7 +446,7 @@ pub(super) fn copy_lines(
         Some(Host::Resource { address, .. }) => {
             let at = address.wrapping_add(src_offset as u64);
             let len = (bytes as u64).min(COPY_SOURCE_BYTES) as usize;
-            format!("copy source {}", pointee(at, read(at, len).as_deref()))
+            format!("copy source {}", pointee_of(at, len, read))
         }
         _ => "copy source not read: not a host resource".to_string(),
     };
@@ -766,6 +783,13 @@ mod tests {
             assert!(!evidence_logged(DEVICE_KIND, slot, 0, &[0; ARGS]));
         }
         assert!(!evidence_logged(LIST_KIND, DRAW_LIKE, 0, &[1; ARGS]));
+        // Other tests may take turns too, but none past the cap: after
+        // one call more than the cap, the counter stands at it.
+        let logged: Vec<bool> = (0..=INDEX_VIEWS_LOGGED)
+            .map(|_| evidence_logged(LIST_KIND, INDEX_BUFFER_LIKE, LOGGED, &[1; ARGS]))
+            .collect();
+        assert_eq!(logged.last(), Some(&false), "a view past the cap");
+        assert_eq!(INDEX_VIEWS.load(Ordering::Relaxed), INDEX_VIEWS_LOGGED);
     }
 
     #[test]
@@ -799,6 +823,12 @@ mod tests {
         assert_eq!(
             after_topology_line(6, &"Draw", None, evidence_memory),
             "\"Draw\" after unserved topology 0x6: vertex buffer 0 none bound"
+        );
+        assert_eq!(
+            after_topology_line(5, &"Draw", Some((0x1000, 0)), read),
+            "\"Draw\" after unserved topology 0x5: vertex buffer 0 stride 0, 0x1000: no bytes \
+             asked",
+            "a stride of 0 is not read"
         );
         // A wide stride is cut at the cap.
         after_topology_line(5, &"Draw", Some((0x1000, u32::MAX)), read);
@@ -848,6 +878,10 @@ mod tests {
                 "11".repeat(COPY_SOURCE_BYTES as usize)
             )
         );
+        let [_, source] = copy_lines(&[0, 0, 0x600, 0, 0, 0, 0, 0], host, |_, _| {
+            panic!("a copy of no bytes is not read")
+        });
+        assert_eq!(source, "copy source 0x1000: no bytes asked");
     }
 
     #[test]
