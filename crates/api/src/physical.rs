@@ -225,6 +225,43 @@ extern "win64" fn map_scatter(addresses: *const u64, count: u64, pages: *const u
     i32::from(all)
 }
 
+/// The pieces of `len` bytes from `offset` in a run of pages: (page index
+/// in the run, offset in that page, the piece's range in the data).
+fn pieces(offset: u64, len: u64) -> impl Iterator<Item = (u64, u64, std::ops::Range<u64>)> {
+    let mut done = 0;
+    std::iter::from_fn(move || {
+        (done < len).then(|| {
+            let at = offset + done;
+            let n = (PAGE - at % PAGE).min(len - done);
+            let piece = (at / PAGE, at % PAGE, done..done + n);
+            done += n;
+            piece
+        })
+    })
+}
+
+/// Writes `data` from `offset` into the run of pages whose numbers are at
+/// `entries` (the title's table, read now, since the title may renumber a
+/// page between requests: run 85). `false`, with the pieces before it
+/// written, at a page no allocation holds.
+pub(crate) fn write_pages(entries: *const u64, offset: u64, data: &[u8]) -> bool {
+    let p = PHYSICAL.lock().unwrap_or_else(|e| e.into_inner());
+    pieces(offset, data.len() as u64).all(|(i, at, range)| {
+        // SAFETY: the title's page-number table, one entry per page the
+        // request covers.
+        let number = unsafe { entries.add(i as usize).read_unaligned() };
+        let page = number / FRAMES_PER_PAGE;
+        let section = p
+            .sections
+            .iter()
+            .find(|s| number % FRAMES_PER_PAGE == 0 && s.first <= page && page < s.first + s.count);
+        section.is_some_and(|s| {
+            let bytes = &data[range.start as usize..range.end as usize];
+            os::write(s.handle, (page - s.first) * PAGE, at, bytes)
+        })
+    })
+}
+
 /// Unmaps the one-page view a scatter mapped at `at`, its placeholder kept
 /// for the next map; a slot already unmapped is done.
 // shortcut: the freed page's placeholder is not joined to its neighbours,
@@ -322,6 +359,38 @@ mod os {
         !view.Value.is_null()
     }
 
+    /// Copies `bytes` to `at` in the section's page at `offset`, through
+    /// a view of that page mapped for the copy.
+    pub(super) fn write(handle: usize, offset: u64, at: u64, bytes: &[u8]) -> bool {
+        // SAFETY: a section made here; `offset` is a page inside it.
+        let view = unsafe {
+            MapViewOfFile3(
+                handle as _,
+                GetCurrentProcess(),
+                std::ptr::null(),
+                offset,
+                super::PAGE as usize,
+                0,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if view.Value.is_null() {
+            return false;
+        }
+        // SAFETY: `at + bytes.len()` is inside the one-page view.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                view.Value.cast::<u8>().add(at as usize),
+                bytes.len(),
+            );
+            UnmapViewOfFile2(GetCurrentProcess(), view, 0);
+        }
+        true
+    }
+
     /// Unmaps the view at `at`, leaving its placeholder.
     pub(super) fn unmap(at: u64) -> bool {
         // SAFETY: a view mapped here at `at`.
@@ -352,11 +421,30 @@ mod os {
     pub(super) fn unmap(_: u64) -> bool {
         false
     }
+    pub(super) fn write(_: usize, _: u64, _: u64, _: &[u8]) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_write_is_cut_at_page_ends() {
+        let got: Vec<_> = pieces(0xf000, 0x12000).collect();
+        assert_eq!(
+            got,
+            [
+                (0, 0xf000, 0..0x1000),
+                (1, 0, 0x1000..0x11000),
+                (2, 0, 0x11000..0x12000)
+            ]
+        );
+        assert_eq!(pieces(0, 0).count(), 0);
+        let missing = [0u64, 7];
+        assert!(!write_pages(missing.as_ptr(), 0, &[1, 2, 3]));
+    }
 
     #[test]
     fn page_numbers_are_grouped_into_consecutive_runs() {

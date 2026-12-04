@@ -9,8 +9,9 @@
 //!
 //! | offset | field |
 //! |---|---|
-//! | 0x00 | options: bit 0 zlib, bit 22 memory source |
-//! | 0x08 | destination address |
+//! | 0x00 | options: bit 0 zlib, bit 21 paged, bit 22 memory source |
+//! | 0x08 | destination address; paged, its first page's entry in the title's page-number table |
+//! | 0x10 | paged: the offset in the first page (u16) |
 //! | 0x18 | destination size (u32) |
 //! | 0x20 | source: a storage file, or a memory address |
 //! | 0x28 | file offset |
@@ -19,6 +20,11 @@
 //! A failed request is remembered by the queue; `EnqueueStatus(status,
 //! index)` hands the first failure since the last status to that entry,
 //! which `GetHResult` answers.
+//!
+//! A paged request (run 85) fills a run of the title's 64 KiB physical
+//! pages: page i's number is the table entry i after the one at +0x08.
+//! Bits 1 to 3 are the block's codec when it is not zlib; those codecs are
+//! not known, so such requests are refused, counted.
 // shortcut: requests are served on the title's thread as they are
 // enqueued, not on a worker at Submit; move them to a worker when a run
 // shows the title waiting on them.
@@ -44,8 +50,10 @@ const REQUEST_BYTES: usize = 0x48;
 /// Options: the source is zlib-compressed; the source is title memory.
 const ZLIB: u64 = 1;
 const MEMORY_SOURCE: u64 = 0x40_0000;
-/// The option bits run 39 showed.
-const KNOWN_OPTIONS: u64 = ZLIB | MEMORY_SOURCE;
+/// Option: the destination is a run of the title's physical pages.
+const PAGED: u64 = 0x20_0000;
+/// The option bits runs 39 and 85 showed and this queue serves.
+const KNOWN_OPTIONS: u64 = ZLIB | MEMORY_SOURCE | PAGED;
 
 /// `E_INVALIDARG` and `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`.
 const E_INVALIDARG: u32 = 0x8007_0057;
@@ -73,6 +81,7 @@ struct Status {
 struct Request {
     options: u64,
     destination: u64,
+    page_offset: u16,
     destination_size: u32,
     source: u64,
     offset: u64,
@@ -86,6 +95,7 @@ impl Request {
         Request {
             options: u64_at(0),
             destination: u64_at(8),
+            page_offset: u16::from_le_bytes([b[0x10], b[0x11]]),
             destination_size: u32_at(0x18),
             source: u64_at(0x20),
             offset: u64_at(0x28),
@@ -139,7 +149,8 @@ fn serve(
         flags,
     );
     match status {
-        TINFLStatus::Done => {
+        // A request may take only the start of a block (run 85).
+        TINFLStatus::Done | TINFLStatus::HasMoreOutput => {
             destination[..written].copy_from_slice(&inflated[..written]);
             Ok(())
         }
@@ -188,20 +199,26 @@ extern "win64" fn enqueue_request(this: *const Queue, request: *const [u8; REQUE
         None => Err(E_POINTER),
         Some(bytes) => {
             let request = Request::parse(bytes);
-            // SAFETY: the title's destination, `destination_size` bytes.
-            let destination = unsafe {
-                std::slice::from_raw_parts_mut(
-                    request.destination as *mut u8,
-                    request.destination_size as usize,
-                )
-            };
-            if request.destination == 0 {
+            let size = request.destination_size as usize;
+            let served = if request.destination == 0 {
                 Err(E_INVALIDARG)
-            } else {
-                serve(&request, destination, read_file).inspect_err(|e| {
-                    eprintln!("[api] storage request failed with {e:#x}: {request:x?}")
+            } else if request.options & PAGED != 0 {
+                let mut data = vec![0; size];
+                serve(&request, &mut data, read_file).and_then(|()| {
+                    let entries = request.destination as *const u64;
+                    crate::physical::write_pages(entries, request.page_offset.into(), &data)
+                        .then_some(())
+                        .ok_or(E_INVALIDARG)
                 })
-            }
+            } else {
+                // SAFETY: the title's destination, `destination_size` bytes.
+                let destination =
+                    unsafe { std::slice::from_raw_parts_mut(request.destination as *mut u8, size) };
+                serve(&request, destination, read_file)
+            };
+            served.inspect_err(|e| {
+                eprintln!("[api] storage request failed with {e:#x}: {request:x?}")
+            })
         }
     };
     if let Err(e) = result {
@@ -359,6 +376,7 @@ mod tests {
     #[test]
     fn a_request_parses_at_run_39_s_offsets() {
         let r = Request {
+            page_offset: 0,
             options: 1,
             destination: 0xc49e_d800,
             destination_size: 0x1_0000,
@@ -376,6 +394,7 @@ mod tests {
         let mut out = vec![0u8; data.len()];
         // A zlib file range: the reader is asked for the source's bytes.
         let request = Request {
+            page_offset: 0,
             options: ZLIB,
             destination: 1,
             destination_size: data.len() as u32,
@@ -393,6 +412,7 @@ mod tests {
         // A plain memory source.
         let mut plain = vec![0u8; 16];
         let from_memory = Request {
+            page_offset: 0,
             options: MEMORY_SOURCE,
             source: data.as_ptr() as u64,
             source_size: 16,
@@ -402,16 +422,37 @@ mod tests {
         assert_eq!(plain, data[..16]);
         // Bad data, a read failure and unknown options fail.
         let bad = Request {
+            page_offset: 0,
             options: ZLIB | MEMORY_SOURCE,
             ..from_memory
         };
         assert_eq!(serve(&bad, &mut out, |_, _, _| Ok(())), Err(E_INVALID_DATA));
         assert_eq!(serve(&request, &mut out, |_, _, _| Err(5)), Err(5));
         let odd = Request {
+            page_offset: 0,
             options: 2,
             ..request
         };
         assert_eq!(serve(&odd, &mut out, |_, _, _| Ok(())), Err(E_INVALIDARG));
+        // Paged zlib is served; a paged block of an unknown codec is not.
+        let feed = |_: u64, _: u64, b: &mut [u8]| {
+            b.copy_from_slice(&packed);
+            Ok(())
+        };
+        let paged = Request {
+            options: PAGED | ZLIB,
+            ..request
+        };
+        assert_eq!(serve(&paged, &mut out, feed), Ok(()));
+        let codec = Request {
+            options: PAGED | 0xa,
+            ..request
+        };
+        assert_eq!(serve(&codec, &mut out, feed), Err(E_INVALIDARG));
+        // A request for only the start of a block gets that start (run 85).
+        let mut start = vec![0u8; 1000];
+        assert_eq!(serve(&paged, &mut start, feed), Ok(()));
+        assert_eq!(start, data[..1000]);
     }
 
     #[test]
@@ -444,6 +485,7 @@ mod tests {
         let source = [9u8; 8];
         let mut destination = [0u8; 8];
         let good = Request {
+            page_offset: 0,
             options: MEMORY_SOURCE,
             destination: destination.as_mut_ptr() as u64,
             destination_size: 8,
