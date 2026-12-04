@@ -611,6 +611,7 @@ fn clear_render_target(on: bool, this: *const List, words: Words) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::Method;
     use super::super::{CLOSE, E_NOTIMPL, LIST_RESET_X, VTABLES};
     use super::*;
 
@@ -1196,7 +1197,7 @@ mod tests {
         // recording off, as a run without `ANACONDA_DRAW_REPLAY` does.
         assert!(!records());
         let l = list();
-        let this: *const c_void = l.cast();
+        let this: *const Object = l.cast();
         let factor = [1.0f32; 4];
         let slot = |n: usize| VTABLES[LIST_KIND].0[n];
         for n in [
@@ -1219,17 +1220,6 @@ mod tests {
             let before = calls(n);
             // SAFETY: every served slot takes `this` and eight words; the
             // factor's address stands for any pointer.
-            type Method = extern "win64" fn(
-                *const c_void,
-                usize,
-                usize,
-                usize,
-                usize,
-                usize,
-                usize,
-                usize,
-                usize,
-            ) -> u32;
             let f: Method = unsafe { std::mem::transmute(slot(n)) };
             let [a, b, c, s0, s1, s2, s3, s4] = w(&[1, address(&factor)]);
             assert_eq!(f(this, a, b, c, s0, s1, s2, s3, s4), E_NOTIMPL, "slot {n}");
@@ -1307,19 +1297,8 @@ mod tests {
     #[test]
     fn an_unserved_list_method_marks_the_recording() {
         let l = list();
-        let this: *const c_void = l.cast();
+        let this: *const Object = l.cast();
         // SAFETY: an unserved slot takes `this` and eight words.
-        type Method = extern "win64" fn(
-            *const c_void,
-            usize,
-            usize,
-            usize,
-            usize,
-            usize,
-            usize,
-            usize,
-            usize,
-        ) -> u32;
         let unserved: Method =
             unsafe { std::mem::transmute(VTABLES[LIST_KIND].0[trace::BARRIER_LIKE]) };
         assert_eq!(unserved(this, 0, 0, 0, 0, 0, 0, 0, 0), E_NOTIMPL);

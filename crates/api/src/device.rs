@@ -1681,7 +1681,7 @@ pub(crate) fn serve<'a>(table: &mut HostTable, dlls: impl IntoIterator<Item = &'
 mod tests {
     use super::*;
 
-    type Method = extern "win64" fn(
+    pub(super) type Method = extern "win64" fn(
         *const Object,
         usize,
         usize,
