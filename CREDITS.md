@@ -145,3 +145,51 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   `GFX10_FORMAT_32_UINT` and `OOB_SELECT_STRUCTURED`) were read from it to
   name the fields `crates/wave` (`anaconda-wave`, design §5 step 5) checks
   in `memory.rs`. No Mesa code or file is copied into this repository.
+
+## AMD machine-readable GPU ISA specification (reference only)
+
+- Project: https://gpuopen.com/machine-readable-isa/, the archive
+  `AMD_GPU_MR_ISA_XML_2026_08_06.zip` from
+  https://gpuopen.com/download/machine-readable-isa/latest/, downloaded
+  2026-12-04 (SHA-256
+  `82404f1126761b7877595b622afa7e1f311f2f41e89a3abe9aaf8ad045c082e2`); its
+  file `amdgpu_isa_rdna2.xml`.
+- Licence: MIT. The file's own lines: `<Copyright>Copyright (c) 2026
+  Advanced Micro Devices, Inc., or its affiliates.</Copyright>`,
+  `<License>MIT</License>`, `<ReleaseDate>2026-02-20</ReleaseDate>`.
+- Use: the instruction descriptions of `V_CVT_F32_UBYTE0`..`3`,
+  `V_MUL_HI_U32`, `V_LSHL_ADD_U32`, `S_MULK_I32` and `S_BFE_U32` were read
+  as the rule of each opcode `crates/wave` (`anaconda-wave`) runs and
+  `crates/shader` lowers (`vector.rs`, `float.rs`, `scalar.rs`). They give
+  `v_mul_hi_u32` and `s_mulk_i32` whole. They do not say that a shift
+  count is masked, which bits a byte is, or where `s_bfe_u32`'s second
+  source holds the offset and the width: those are from the guide below.
+  No text or table of the file is copied into this repository.
+
+## AMD "RDNA 2" Instruction Set Architecture reference guide (reference only)
+
+- Document: AMD publication 70648, dated 30 November 2020, as
+  https://docs.amd.com serves it
+  (`rdna2-shader-instruction-set-architecture.pdf`), fetched 2026-12-04
+  (SHA-256
+  `22aec03f2706dba2e148ffde1f3a25d5cdd42c71a96f95240aeb48d995d44795`).
+- Licence: not an open one. The Specification Agreement inside the document
+  lets it be reviewed as a reference and forbids duplicating any part of
+  it. It is used as a reference for behaviour only: no text, table or
+  pseudo-code of it is copied, and the rules are written in this
+  project's own words and code.
+- Use, by opcode entry: the shift count of `V_LSHLREV_B32`,
+  `V_LSHRREV_B32`, `V_ASHRREV_I32` and `V_LSHL_ADD_U32` is bits 4:0 of its
+  source; `V_CVT_F32_UBYTE0`..`3` read bits 7:0, 15:8, 23:16 and 31:24;
+  `S_BFE_U32` takes the field's first bit from bits 4:0 of its second
+  source and its width from bits 22:16, and sets SCC when the result is not
+  zero; `S_MULK_I32` leaves SCC alone. The guide's overview of the four
+  bit field extracts together gives the first bit as bits 5:0; the
+  `S_BFE_U32` entry itself gives 4:0, as the 32-bit signed one does, and
+  the two 64-bit entries give 5:0. The opcode's own entry is followed, so
+  bit 5 is ignored. The guide does not say what
+  `S_BFE_U32` gives for a width of 32 or more, so the interpreter refuses
+  that (`scalar::FIELD_WIDTH`).
+- The sentence under LLVM llvm-mc above ("no AMD manual text or table was
+  read or copied") is about `crates/rdna`'s tables and still holds for
+  them.

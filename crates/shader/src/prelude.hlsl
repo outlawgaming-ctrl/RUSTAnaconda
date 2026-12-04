@@ -426,6 +426,23 @@ uint2 s_ashr_i64(uint2 a, uint2 b, inout bool scc)
     return flagged(arithmetic_shift_right_64(a, b.x), scc);
 }
 
+// The width of the field `s_bfe_u32`'s second source names: its bits 22:16.
+uint field_width(uint field)
+{
+    return (field >> FIELD_WIDTH_SHIFT) & FIELD_WIDTH_BITS;
+}
+
+// The field of `a` that `b` names, from the bit `b`'s FIELD_OFFSET bits
+// give, and SCC set when it is not zero. The caller refuses a width of 32
+// or more, which has no established mask.
+uint2 s_bfe_u32(uint2 a, uint2 b, out bool scc)
+{
+    uint mask = (1u << (field_width(b.x) & 31u)) - 1u;
+    uint2 result = uint2((a.x >> (b.x & FIELD_OFFSET)) & mask, 0u);
+    scc = nonzero(result);
+    return result;
+}
+
 uint2 s_cselect_b32(uint2 a, uint2 b, inout bool scc) { return scc ? a : b; }
 uint2 s_cselect_b64(uint2 a, uint2 b, inout bool scc) { return scc ? a : b; }
 
@@ -504,6 +521,8 @@ uint v_xnor_b32(uint a, uint b) { return ~(a ^ b); }
 uint v_lshlrev_b32(uint a, uint b) { return b << (a & 31u); }
 uint v_lshrrev_b32(uint a, uint b) { return b >> (a & 31u); }
 uint v_ashrrev_i32(uint a, uint b) { return arithmetic_shift_right(b, a); }
+// The count of the shift is its low 5 bits, as the other shifts'.
+uint v_lshl_add_u32(uint a, uint b, uint c) { return (a << (b & 31u)) + c; }
 
 // The lanes of `mask`'s low or high dword that are below wave lane `lane`,
 // counted, plus source 1.
@@ -717,18 +736,24 @@ bool less_64(uint2 a, uint2 b)
 static const uint LIMB_BITS = 16u;
 static const uint LIMB = (1u << LIMB_BITS) - 1u;
 
-// The 48-bit product of two 24-bit significands, from 16-bit limbs.
-uint2 multiply_24(uint a, uint b)
+// The 64-bit product of two dwords, from 16-bit limbs.
+uint2 multiply_32(uint a, uint b)
 {
     uint a_low = a & LIMB;
     uint a_high = a >> LIMB_BITS;
     uint b_low = b & LIMB;
     uint b_high = b >> LIMB_BITS;
     uint low = a_low * b_low;
-    uint middle = a_low * b_high + a_high * b_low;
+    uint first = a_low * b_high;
+    uint middle = first + a_high * b_low;
+    // The two middle products may carry out of a dword: 2^48 of the product.
+    uint carried = middle < first ? (1u << LIMB_BITS) : 0u;
     uint sum = low + (middle << LIMB_BITS);
-    return uint2(sum, a_high * b_high + (middle >> LIMB_BITS) + (sum < low ? 1u : 0u));
+    return uint2(sum, a_high * b_high + (middle >> LIMB_BITS) + carried + (sum < low ? 1u : 0u));
 }
+
+// The high dword of the product of two unsigned dwords.
+uint v_mul_hi_u32(uint a, uint b) { return multiply_32(a, b).y; }
 
 // Bits of a 32-bit significand below the 24 a float keeps, and their
 // value when the significand is half way between two floats.
@@ -819,7 +844,7 @@ uint float_mul(uint a, uint b, out uint why)
         return sign | FLOAT_INFINITY;
     }
     if (zero) { return sign; }
-    uint2 product = multiply_24(float_significand(a), float_significand(b));
+    uint2 product = multiply_32(float_significand(a), float_significand(b));
     // The top 32 of its 48 bits, the 16 below as the sticky bit.
     uint significand = shift_right_sticky_64(product, PRODUCT_LOW_BITS).x;
     int exponent = int(float_exponent(a)) + int(float_exponent(b))
@@ -851,7 +876,7 @@ uint float_fma(uint a, uint b, uint c, out uint why)
     // A sum of zeros is -0 only when both are.
     if (zero && float_is_zero(c)) { return product_sign & addend_sign; }
     if (zero) { return float_kept(c, why); }
-    uint2 sum = shift_left_64(multiply_24(float_significand(a), float_significand(b)),
+    uint2 sum = shift_left_64(multiply_32(float_significand(a), float_significand(b)),
                               FMA_PRODUCT_SHIFT);
     int exponent = int(float_exponent(a)) + int(float_exponent(b))
         - int(2u * FLOAT_WHOLE + FMA_PRODUCT_SHIFT);
@@ -1156,6 +1181,21 @@ uint v_cvt_f32_i32(uint a, uint b, uint c, out uint why)
 }
 
 uint v_cvt_f32_u32(uint a, uint b, uint c, out uint why) { return float_of_integer(0u, a, why); }
+
+static const uint BYTE_BITS = 8u;
+static const uint BYTE = (1u << BYTE_BITS) - 1u;
+
+// Byte `index` of `a`, from the low byte, as a float: a whole number up to
+// 255, which no rounding changes.
+uint float_of_byte(uint a, uint index, out uint why)
+{
+    return float_of_integer(0u, (a >> (index * BYTE_BITS)) & BYTE, why);
+}
+
+uint v_cvt_f32_ubyte0(uint a, uint b, uint c, out uint why) { return float_of_byte(a, 0u, why); }
+uint v_cvt_f32_ubyte1(uint a, uint b, uint c, out uint why) { return float_of_byte(a, 1u, why); }
+uint v_cvt_f32_ubyte2(uint a, uint b, uint c, out uint why) { return float_of_byte(a, 2u, why); }
+uint v_cvt_f32_ubyte3(uint a, uint b, uint c, out uint why) { return float_of_byte(a, 3u, why); }
 uint v_cvt_i32_f32(uint a, uint b, uint c, out uint why) { return float_to_integer(a, true, why); }
 uint v_cvt_u32_f32(uint a, uint b, uint c, out uint why) { return float_to_integer(a, false, why); }
 uint v_rcp_f32(uint a, uint b, uint c, out uint why) { return float_rcp(a, why); }

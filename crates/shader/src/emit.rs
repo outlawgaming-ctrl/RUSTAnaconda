@@ -36,7 +36,8 @@ use anaconda_wave::lanes::{
 use anaconda_wave::launch::{refusal_unlaunched, runs_lanes, LANE_NOT_LAUNCHED};
 use anaconda_wave::memory::{LaneLoad, ScalarLoad, DESCRIPTOR, NOT_GIVEN};
 use anaconda_wave::scalar::{
-    destination, immediate, is_64, Condition, Control, Saved, EXEC_OPS, PURE,
+    destination, immediate, is_64, Condition, Control, Saved, EXEC_OPS, FIELD_WIDTH,
+    MULTIPLY_CONSTANT, PURE,
 };
 use anaconda_wave::vector::{
     clamps, dpp16_ctrl, lanewise, split, Lanewise, MASK_BIT_OF_DISABLED_LANE, MASK_SOURCE,
@@ -511,9 +512,9 @@ impl<'a> Emitter<'a> {
         };
         let mask_dst = destinations.iter().find(|o| !is_vgpr(o));
 
-        // A float opcode's third source is a lane's value, not a mask.
+        // A third value is a lane's, not a mask.
         let mask_in = match sources.get(MASK_SOURCE) {
-            Some(mask) if op.float_third().is_none() => read(inst, mask)?,
+            Some(mask) if op.third().is_none() => read(inst, mask)?,
             _ => ZERO.to_string(),
         };
         let mut compute = format!(
@@ -533,6 +534,7 @@ impl<'a> Emitter<'a> {
         let carried = "if (carry)\n{\nmask |= lane_mask(lane);\n}\n";
         let apply = match op {
             Lanewise::Value(_) => result(&format!("{name}(a, b)")),
+            Lanewise::Three(_) => result(&format!("{name}(a, b, {c})")),
             Lanewise::Numbered(_) => result(&format!("{name}(lane, a, b)")),
             Lanewise::Checked(..) => format!(
                 "if ({name}_refuses(a, b))\n{{\nrefused = 1u;\n}}\nelse\n{{\n{}}}\n",
@@ -969,6 +971,8 @@ fn scalar(inst: &Instruction, name: &str) -> Option<Body> {
     }
     match name {
         "s_movk_i32" => return move_constant(inst),
+        MULTIPLY_CONSTANT => return multiply_constant(inst),
+        "s_bfe_u32" => return extract_field(inst),
         "s_cmov_b32" | "s_cmov_b64" => return conditional_move(inst),
         "s_bitset0_b32" | "s_bitset0_b64" => return set_bit(inst, "old & ~bit"),
         "s_bitset1_b32" | "s_bitset1_b64" => return set_bit(inst, "old | bit"),
@@ -1017,6 +1021,37 @@ fn move_constant(inst: &Instruction) -> Option<Body> {
         ),
         commit: write(inst, destination(inst).ok()?, "value")?,
         refusals: Vec::new(),
+    })
+}
+
+/// `s_mulk_i32`: the destination times the sign-extended 16-bit immediate,
+/// the product's low dword.
+fn multiply_constant(inst: &Instruction) -> Option<Body> {
+    let dst = destination(inst).ok()?;
+    let factor = i32::from(immediate(inst).ok()?) as u32;
+    Some(Body {
+        compute: format!(
+            "uint2 result = uint2({}.x * {factor:#x}u, 0u);\n",
+            read(inst, dst)?
+        ),
+        commit: write(inst, dst, "result")?,
+        refusals: Vec::new(),
+    })
+}
+
+/// `s_bfe_u32`: a field of source 0, named by source 1, and SCC set when it
+/// is not zero; a field 32 or more bits wide is refused.
+fn extract_field(inst: &Instruction) -> Option<Body> {
+    let (data, field) = (source(inst, Field::Ssrc0)?, source(inst, Field::Ssrc1)?);
+    Some(Body {
+        compute: format!(
+            "bool scc;\nuint2 field = {field};\nuint2 result = s_bfe_u32({data}, field, scc);\nif (field_width(field.x) >= {DWORD_BITS}u)\n{{\nrefused = 1u;\n}}\n"
+        ),
+        commit: format!(
+            "{}st(SCC, scc ? 1u : 0u);\n",
+            write(inst, destination(inst).ok()?, "result")?
+        ),
+        refusals: vec![FIELD_WIDTH],
     })
 }
 

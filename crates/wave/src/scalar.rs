@@ -12,6 +12,39 @@ pub const NOT_FOUND: u64 = LOW_DWORD;
 /// One quad's bits in a lane mask.
 const QUAD_BITS: u64 = (1 << QUAD_LANES) - 1;
 
+/// What the interpreter gives `s_bfe_u32` of a field 32 or more bits
+/// wide: the vendor's reference guide makes the field's mask from a one
+/// shifted left by the width, and does not say what a shift of 32 or more
+/// leaves (CREDITS.md).
+pub const FIELD_WIDTH: Refusal =
+    Refusal::Unestablished("a bit field of 32 or more bits extracted from a dword");
+
+/// The opcode that multiplies its destination by its immediate, and so
+/// reads the destination.
+pub const MULTIPLY_CONSTANT: &str = "s_mulk_i32";
+
+/// The bits of `s_bfe_u32`'s second source that hold the field's first
+/// bit: 4:0, as the opcode's own entry in the vendor's guide has it. Bit 5
+/// is no part of it (CREDITS.md).
+pub const FIELD_OFFSET: u32 = DWORD_BITS - 1;
+/// Where that source holds the field's width, and the width's bits there.
+pub const FIELD_WIDTH_SHIFT: u32 = 16;
+/// See [`FIELD_WIDTH_SHIFT`].
+pub const FIELD_WIDTH_BITS: u32 = 0x7f;
+
+/// The width of the field `s_bfe_u32`'s second source `field` names.
+pub fn field_width(field: u32) -> u32 {
+    field >> FIELD_WIDTH_SHIFT & FIELD_WIDTH_BITS
+}
+
+/// The field of `data` that `field` names, from bit `field[4:0]` and
+/// `field[22:16]` bits wide; `None` for a width of 32 or more
+/// ([`FIELD_WIDTH`]). A field that reaches past bit 31 ends there.
+pub fn extracted(data: u32, field: u32) -> Option<u32> {
+    let mask = 1u32.checked_shl(field_width(field))? - 1;
+    Some(data >> (field & FIELD_OFFSET) & mask)
+}
+
 /// A scalar operation: its result and new SCC (`None`: unchanged) from
 /// source 0, source 1 and SCC. Sources are zero-extended to 64 bits; a
 /// 32-bit result keeps to the low dword.
@@ -230,6 +263,8 @@ impl Wave64 {
         }
         match name {
             "s_movk_i32" => return self.move_constant(inst),
+            MULTIPLY_CONSTANT => return self.multiply_constant(inst),
+            "s_bfe_u32" => return self.extract_field(inst),
             "s_cmov_b32" | "s_cmov_b64" => return self.conditional_move(inst),
             "s_bitset0_b32" | "s_bitset0_b64" => return self.set_bit(inst, false),
             "s_bitset1_b32" | "s_bitset1_b64" => return self.set_bit(inst, true),
@@ -275,6 +310,29 @@ impl Wave64 {
     fn move_constant(&mut self, inst: &Instruction) -> Result<(), Refusal> {
         let imm = immediate(inst)?;
         self.write(inst, destination(inst)?, u64::from(i32::from(imm) as u32))
+    }
+
+    /// `s_mulk_i32`: the destination times the sign-extended 16-bit
+    /// immediate, the product's low dword. SCC is left alone.
+    fn multiply_constant(&mut self, inst: &Instruction) -> Result<(), Refusal> {
+        let dst = destination(inst)?;
+        let factor = i32::from(immediate(inst)?) as u32;
+        let product = (self.read(inst, dst)? as u32).wrapping_mul(factor);
+        self.write(inst, dst, u64::from(product))
+    }
+
+    /// `s_bfe_u32`: a field of source 0, named by source 1 ([`extracted`]),
+    /// and SCC set when it is not zero. A destination the interpreter does
+    /// not write is refused whatever the width.
+    fn extract_field(&mut self, inst: &Instruction) -> Result<(), Refusal> {
+        let data = self.source(inst, Field::Ssrc0)? as u32;
+        let field = self.source(inst, Field::Ssrc1)? as u32;
+        let dst = destination(inst)?;
+        Register::written(inst, dst)?;
+        let result = extracted(data, field).ok_or(FIELD_WIDTH)?;
+        self.write(inst, dst, u64::from(result))?;
+        self.scc = result != 0;
+        Ok(())
     }
 
     /// `s_cmov`: a move when SCC is set. A destination the interpreter

@@ -13,14 +13,14 @@ mod warp;
 use anaconda_shader::{lower, lower_lane, Lowered, Stop};
 use anaconda_wave::float;
 use anaconda_wave::launch::{packing_difference, CROSSES_UNLAUNCHED, LANE_NOT_LAUNCHED};
-use anaconda_wave::scalar::{EXEC_OPS, PURE};
+use anaconda_wave::scalar::{field_width, EXEC_OPS, FIELD_WIDTH, PURE};
 use anaconda_wave::vector::{Lanewise, COMPARES, LANEWISE};
-use anaconda_wave::{Error, Refusal, LANES};
+use anaconda_wave::{Error, Refusal, Wave64, LANES};
 
 /// Instructions in the interpreter's tests when this was written; the
 /// corpus reads them from that file's source, and a change of its layout
 /// must not quietly drop any.
-const INTERPRETER_INSTRUCTIONS: usize = 431;
+const INTERPRETER_INSTRUCTIONS: usize = 459;
 /// How the function of a shader's first instruction starts.
 const INSTRUCTIONS: &str = "uint2 at_";
 
@@ -112,6 +112,63 @@ fn a_shader_that_rounds_or_stands_in_says_so() {
                 approximate
             );
         }
+    }
+}
+
+/// `v_cvt_f32_ubyte0_e32 v1, v0`.
+const BYTE: &[u32] = &[0x7e02_2300];
+/// `v_mul_hi_u32 v1, v0, v2`.
+const PRODUCT_HIGH: &[u32] = &[0xd56a_0001, 0x0002_0500];
+/// `v_lshl_add_u32 v1, v2, v0, v0`.
+const SHIFT_ADD: &[u32] = &[0xd746_0001, 0x0402_0102];
+/// `s_mulk_i32 s4, 0x8000`.
+const TIMES_CONSTANT: &[u32] = &[0xb804_8000];
+/// `s_bfe_u32 s4, s0, s1`.
+const EXTRACT: &[u32] = &[0x9384_0100];
+
+#[test]
+fn the_small_exact_operations_are_exact_and_only_a_wide_field_stops() {
+    let limit = u64::from(corpus::STEP_LIMIT);
+    let worlds = corpus::worlds();
+    for (words, call) in [
+        (BYTE, " v_cvt_f32_ubyte0(a, b, c, why)"),
+        (PRODUCT_HIGH, " v_mul_hi_u32(a, b)"),
+        (SHIFT_ADD, " v_lshl_add_u32(a, b, ld("),
+        (TIMES_CONSTANT, ".x * 0xffff8000u"),
+    ] {
+        let program = alone_program(words);
+        for form in [lower, lower_lane] {
+            let lowered = form(&program, corpus::STEP_LIMIT);
+            assert!(lowered.hlsl.contains(call), "{words:#x?}: {call}");
+            assert_eq!(lowered.approximations(), [""; 0], "{words:#x?}");
+        }
+        // A wave launched whole has nothing to stop for.
+        assert_eq!(
+            lower(&program, corpus::STEP_LIMIT).stops(),
+            [],
+            "{words:#x?}"
+        );
+        for world in &worlds {
+            assert_eq!(world.clone().run(&program, limit), Ok(2), "{words:#x?}");
+        }
+    }
+    // A field's width is a wave's value: the one stop of the extract, which
+    // some worlds reach and others do not.
+    let program = alone_program(EXTRACT);
+    let wide = |world: &Wave64| field_width(world.sgprs[1]) >= u32::BITS;
+    assert!(worlds.iter().any(wide) && !worlds.iter().all(wide));
+    for form in [lower, lower_lane] {
+        let lowered = form(&program, corpus::STEP_LIMIT);
+        assert!(lowered.hlsl.contains(" s_bfe_u32(single(0u), field, scc)"));
+        let refusals = lowered.stops().iter().map(|stop| match stop {
+            Stop::Program(Error::Refused { refusal, .. }) => Some(*refusal),
+            _ => None,
+        });
+        assert_eq!(refusals.collect::<Vec<_>>(), [Some(FIELD_WIDTH)]);
+    }
+    for world in &worlds {
+        let ran = world.clone().run(&program, limit);
+        assert_eq!(ran.is_err(), wide(world), "{ran:?}");
     }
 }
 

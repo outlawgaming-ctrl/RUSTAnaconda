@@ -13,7 +13,7 @@
 //! which is what [`packing_difference`] is run for.
 
 use crate::access::{LaneSource, Register, Source};
-use crate::scalar::EXEC_OPS;
+use crate::scalar::{destination, EXEC_OPS, MULTIPLY_CONSTANT};
 use crate::vector::{lanewise, split, Lanewise, MASK_SOURCE};
 use crate::{base_name, Error, Refusal, Wave64, LANES, VGPRS};
 use anaconda_rdna::{Encoding, Instruction, Modifiers};
@@ -95,8 +95,8 @@ pub fn crosses(inst: &Instruction) -> bool {
 /// Whether `inst` reads EXEC or VCC, or whether one is zero, as a number:
 /// as a scalar source of anything but a mask-to-mask operation, or as the
 /// value a vector instruction gives every lane. A carry-in or select mask
-/// is read by lane, and is not one; a float opcode's third source is a
-/// value like the first two.
+/// is read by lane, and is not one; a third value ([`Lanewise::third`])
+/// is a value like the first two. `s_mulk_i32` reads its destination.
 pub fn reads_mask_as_number(inst: &Instruction) -> bool {
     use Register::{ExecHi, ExecLo, VccHi, VccLo};
     let is_mask = |source| matches!(source, Source::Register(ExecLo | ExecHi | VccLo | VccHi));
@@ -109,14 +109,16 @@ pub fn reads_mask_as_number(inst: &Instruction) -> bool {
             let sized = name.strip_suffix("_b32").or(name.strip_suffix("_b64"));
             let mask_to_mask = sized.is_some_and(|op| MASK_TO_MASK.contains(&op))
                 || EXEC_OPS.iter().any(|(op, _, _)| *op == name);
-            let read = sources.iter().filter_map(|op| Source::of(inst, op).ok());
+            let multiplied = destination(inst).ok().filter(|_| name == MULTIPLY_CONSTANT);
+            let read = sources.iter().chain(multiplied);
+            let read = read.filter_map(|op| Source::of(inst, op).ok());
             read.into_iter()
                 .any(|(source, _)| is_test(source) || !mask_to_mask && is_mask(source))
         }
         Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 => {
-            // A float opcode's third source is a value too.
+            // A third value is a value too.
             let values = match lanewise(base_name(inst.info.name)) {
-                Some((Lanewise::Float(_), _)) => sources.len(),
+                Some((op, _)) if op.third().is_some() => sources.len(),
                 _ => MASK_SOURCE,
             };
             let given = sources.iter().take(values);

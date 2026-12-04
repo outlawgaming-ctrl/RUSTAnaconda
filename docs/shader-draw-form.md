@@ -224,6 +224,17 @@ mode, reaches the launch block (`Launch`); until then a program's float
 work is done only for the values whose result does not depend on that
 mode.
 
+The small integer operations add one stop of that kind: `s_bfe_u32` of
+a field 32 or more bits wide (`anaconda_wave::scalar::FIELD_WIDTH`), a
+width the vendor's reference guide gives no mask for. The others have
+none. A shift count is its low 5 bits, in `v_lshl_add_u32` as in the
+shifts that were there, which the same guide states, so no count stops a
+wave. A byte made a float (`v_cvt_f32_ubyte0`..`3`) is exact whatever the
+float mode and is not counted as approximate; its clamp, omod, DPP and
+SDWA forms stop every wave by name, as modifiers not applied.
+`v_mul_hi_u32` and `s_mulk_i32` are exact. The sources are in
+[CREDITS.md](../CREDITS.md).
+
 A shader that holds a float result that is not established says so
 (`Lowered::approximations`), and each read of a wave's or a draw's outcome
 counts it once as `Hatch::ShaderApproximate`, whether or not a lane ran

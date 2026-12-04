@@ -121,7 +121,8 @@ pub struct Op {
     pub run: fn([u32; 3]) -> Result<u32, Refusal>,
     /// Where the third value comes from.
     pub third: Third,
-    /// Whether the result is a float, which a VOP3 clamp applies to.
+    /// Whether a VOP3 clamp applies to the result: a float result's, but
+    /// for a byte made a float, which takes no modifier.
     pub clamps: bool,
     /// The refusals `run` can give, in the order it checks them.
     pub refusals: &'static [Refusal],
@@ -262,6 +263,14 @@ fn to_integer(a: u32, first: f32, end: f32) -> Result<f32, Refusal> {
     }
 }
 
+/// Byte `index` of `a`, from the low byte, as a float: a whole number up
+/// to 255, so exact whatever the float mode (`v_cvt_f32_ubyte0`..`3`; the
+/// vendor's reference guide gives byte `n` as bits `8n + 7` to `8n`,
+/// CREDITS.md).
+fn byte(a: u32, index: u32) -> Result<u32, Refusal> {
+    Ok(f32::from((a >> (index * u8::BITS)) as u8).to_bits())
+}
+
 fn reciprocal(a: u32) -> Result<u32, Refusal> {
     admit(&[a])?;
     // A zero quotient is exact: only an infinity gives one.
@@ -302,6 +311,15 @@ const fn stand_in(run: fn([u32; 3]) -> Result<u32, Refusal>) -> Op {
     Op {
         basis: Basis::StandIn,
         ..exact(run, ARITHMETIC)
+    }
+}
+
+/// A byte made a float: nothing is refused by value, and a clamp of the
+/// result is not applied (the modifier is refused).
+const fn of_byte(run: fn([u32; 3]) -> Result<u32, Refusal>) -> Op {
+    Op {
+        clamps: false,
+        ..exact(run, &[])
     }
 }
 
@@ -409,6 +427,10 @@ pub const OPS: &[(&str, Op)] = &[
             ..rounded(|[a, _, _]| Ok((a as f32).to_bits()))
         },
     ),
+    ("v_cvt_f32_ubyte0", of_byte(|[a, _, _]| byte(a, 0))),
+    ("v_cvt_f32_ubyte1", of_byte(|[a, _, _]| byte(a, 1))),
+    ("v_cvt_f32_ubyte2", of_byte(|[a, _, _]| byte(a, 2))),
+    ("v_cvt_f32_ubyte3", of_byte(|[a, _, _]| byte(a, 3))),
     (
         "v_cvt_i32_f32",
         Op {
