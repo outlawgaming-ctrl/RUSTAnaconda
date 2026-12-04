@@ -43,6 +43,7 @@ name = "anaconda-api"
 version = "0.0.0"
 dependencies = [
  "anaconda-bcpack",
+ "anaconda-compare",
  "anaconda-loader",
  "anaconda-measure",
  "anaconda-memory",

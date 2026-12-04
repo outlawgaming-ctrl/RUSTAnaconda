@@ -52,6 +52,8 @@ const UNORM4: u32 = DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32;
 /// The title's handle and resource object for the one target.
 const HANDLE: u64 = 0x100;
 const RESOURCE: u64 = 0x7000;
+/// The title resource object of an 8-bit RGBA target.
+const RGBA8_RESOURCE: u64 = 0x7100;
 /// The vertex shape's dwords: four for each vertex it reads.
 const SCENE_DWORDS: usize = 64;
 /// Where the root view lies in the allocation: the scene's dwords end at
@@ -152,6 +154,28 @@ fn le(values: &[f32]) -> Vec<u8> {
 /// with root view 0 (or `view` index) at `address`, then draws `vertices`;
 /// cleared first when `clear`.
 fn list(description: usize, view: u32, address: u64, vertices: u32, clear: bool) -> Recording {
+    list_into(
+        FLOAT4,
+        RESOURCE,
+        description,
+        view,
+        address,
+        vertices,
+        clear,
+    )
+}
+
+/// As [`list`], into a target of `format` over the title resource
+/// `resource`.
+fn list_into(
+    format: u32,
+    resource: u64,
+    description: usize,
+    view: u32,
+    address: u64,
+    vertices: u32,
+    clear: bool,
+) -> Recording {
     let mut r = Recording::new();
     let side = SIDE as f32;
     let mut commands = Vec::new();
@@ -160,7 +184,7 @@ fn list(description: usize, view: u32, address: u64, vertices: u32, clear: bool)
             handle: HANDLE,
             color: r.copy(&le(&[CLEAR; CHANNELS])).unwrap(),
             rects: r.copy(&[]).unwrap(),
-            view: render_target_entry(&mut r, FLOAT4, RESOURCE),
+            view: render_target_entry(&mut r, format, resource),
         });
     }
     let scissor: Vec<u8> = [0, 0, SIDE as i32, SIDE as i32]
@@ -183,7 +207,7 @@ fn list(description: usize, view: u32, address: u64, vertices: u32, clear: bool)
             address,
             kind: Some(Descriptor::Srv),
         },
-        bound_render_target(&mut r, HANDLE, FLOAT4, RESOURCE),
+        bound_render_target(&mut r, HANDLE, format, resource),
         Command::Draw {
             vertices,
             instances: 1,
@@ -292,6 +316,51 @@ fn a_draw_through_the_resolver_reads_its_root_view_region_into_a_host_target() {
     let clear = [CLEAR.to_bits(); CHANNELS];
     let inside = triangle_drawn(&pixels, SIDE, &corner, colour, clear);
     assert!(inside > 0, "the triangle covers pixel centres");
+
+    // The frame's shown target is that target, which is not 8-bit RGBA,
+    // so it is not read back.
+    let shown = title.heaps().frame().expect("a draw named a target");
+    assert!(shown.is_err_and(|e| e.contains("8-bit RGBA")));
+}
+
+/// What this proves: the frame read back is the target of the last draw
+/// made, an 8-bit RGBA one, as the GPU left it: the clear with the
+/// triangle over part of it, in rows of the target's width.
+#[test]
+fn the_frame_reads_back_the_last_drawn_rgba8_target() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let title = Title::new(&gpu);
+    assert!(title.heaps().frame().is_none(), "nothing drawn yet");
+    let list = list_into(
+        UNORM4,
+        RGBA8_RESOURCE,
+        OTHER_FORMAT,
+        0,
+        title.address,
+        3,
+        true,
+    );
+    let executed = title.execute(&list);
+    assert_eq!(executed.draws_made, 1, "{executed:?}");
+    let frame = title
+        .heaps()
+        .frame()
+        .expect("a draw named a target")
+        .unwrap();
+    assert_eq!((frame.width, frame.height), (SIDE, SIDE));
+    assert_eq!(frame.rgba.len(), (SIDE * SIDE * 4) as usize);
+    let pixels: Vec<&[u8]> = frame.rgba.chunks_exact(4).collect();
+    let cleared = pixels[0];
+    let drawn = pixels.iter().filter(|p| **p != cleared).count();
+    assert!(
+        drawn > 0 && drawn < pixels.len(),
+        "the triangle covers part of the clear: {drawn} of {}",
+        pixels.len()
+    );
 }
 
 /// What this proves: each refusal the resolver adds is counted under its

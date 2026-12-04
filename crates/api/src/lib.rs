@@ -37,6 +37,7 @@
 use anaconda_loader::imports::ImportDll;
 use anaconda_native::HostTable;
 
+pub use device::capture_frames;
 pub use shaders::Described;
 
 mod audio;

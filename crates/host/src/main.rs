@@ -1,5 +1,6 @@
 //! `anaconda-host`: the host program.
 
+use anaconda_compare::capture::{CaptureSpec, DIR_SWITCH, FRAMES_SWITCH};
 use anaconda_host::log::Log;
 use anaconda_host::synthetic::{self, Options};
 use anaconda_host::title;
@@ -159,6 +160,10 @@ fn title_run(switches: Switches, log: &Arc<Log>, args: &[String]) -> Result<Exit
             Box::new(move |ended| report(&limit_log, &ended));
         (std::time::Duration::from_secs(seconds), on_limit)
     });
+    let capture = CaptureSpec::parse(switches.text(FRAMES_SWITCH), switches.text(DIR_SWITCH))?;
+    if let Some(spec) = capture {
+        anaconda_api::capture_frames(spec);
+    }
     let ended = title::run(
         Path::new(path),
         policy,

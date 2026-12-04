@@ -190,6 +190,9 @@ pub(super) fn seen(kind: usize, n: usize) -> Seen {
     let before = CALLS[kind][n].fetch_add(1, Ordering::Relaxed);
     if kind == QUEUE_KIND && n == PRESENT_LIKE {
         let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+        // The call ends the frame before it: frame n's calls come after
+        // the nth present-like call.
+        super::capture::presented(frame - 1);
         if ORDER_FRAMES.contains(&frame) {
             ORDERED.store(0, Ordering::Relaxed);
             print_counts(frame);

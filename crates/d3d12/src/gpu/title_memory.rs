@@ -18,7 +18,7 @@ use super::draw::DrawPipelines;
 use super::replay::{Replayer, Resolve};
 use super::resolve::DrawResolver;
 use crate::options::Opening;
-use anaconda_memory::list::replay::{refuse_all, Executed};
+use anaconda_memory::list::replay::{refuse_all, Executed, Frame};
 use anaconda_memory::list::Recording;
 use anaconda_memory::{AddressMap, Descriptions, DrawPipeline, GpuMemory, Placement, ResourceId};
 use std::collections::BTreeSet;
@@ -352,6 +352,12 @@ impl GpuMemory for TitleHeaps {
 
     fn replays_lists(&self) -> bool {
         self.replay.is_some()
+    }
+
+    fn frame(&self) -> Option<Result<Frame, String>> {
+        let (texture, state) = self.resolver.as_ref()?.shown()?;
+        let replay = self.replay.as_ref()?;
+        Some(replay.lock().unwrap().read_back(&texture, state))
     }
 
     fn execute(&self, lists: &[&Recording]) -> Executed {

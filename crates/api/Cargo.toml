@@ -9,6 +9,7 @@ license.workspace = true
 
 [dependencies]
 anaconda-bcpack = { path = "../bcpack" }
+anaconda-compare = { path = "../compare" }
 anaconda-loader = { path = "../loader" }
 anaconda-measure = { path = "../measure" }
 anaconda-memory = { path = "../memory" }
