@@ -874,8 +874,8 @@ method is proven.
   two of them.
 - Whether slot 12 carries the scene's draws, and how many a frame makes.
   Run 69 proved its signature; it never saw the indexed draw (slot 13)
-  called. Run 83 logged and proved slot 13; its draws read ranges of one
-  index buffer that no served call binds.
+  called. Run 83 logged and proved slot 13; its draws' start indices look
+  like ranges of one index buffer (not proven), which no served call binds.
 - Where index buffers are bound, and which kind of root view slot 44
   binds.
 - How the console GPU makes the fourth corner of a rectangle list. Two
