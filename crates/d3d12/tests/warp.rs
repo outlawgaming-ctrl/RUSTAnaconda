@@ -870,19 +870,13 @@ fn an_indexed_draw_uses_the_resolved_index_buffer_or_is_refused_without_one() {
 /// One texture barrier record on [`TITLE_RESOURCE`] from layout `before`
 /// to `after`, flags 0, every subresource, in the PC layout.
 fn barrier_record(before: u32, after: u32) -> Vec<u8> {
-    use anaconda_memory::list::barrier::{
-        ALL_SUBRESOURCES, LAYOUT_AT, RESOURCE_AT, SUBRESOURCES_AT, TEXTURE_BARRIER_BYTES,
+    let barrier = anaconda_memory::list::barrier::TextureBarrier {
+        resource: TITLE_RESOURCE,
+        sync: [0, 0],
+        access: [0, 0],
+        layout: [before, after],
     };
-    let mut r = vec![0u8; TEXTURE_BARRIER_BYTES];
-    let words: Vec<u8> = [before, after]
-        .iter()
-        .chain(&ALL_SUBRESOURCES)
-        .flat_map(|w| w.to_le_bytes())
-        .collect();
-    r[LAYOUT_AT..LAYOUT_AT + 8].copy_from_slice(&words[..8]);
-    r[SUBRESOURCES_AT..SUBRESOURCES_AT + 24].copy_from_slice(&words[8..]);
-    r[RESOURCE_AT..RESOURCE_AT + 8].copy_from_slice(&TITLE_RESOURCE.to_le_bytes());
-    r
+    barrier.to_record().to_vec()
 }
 
 /// One list that moves the target from render target to shader resource

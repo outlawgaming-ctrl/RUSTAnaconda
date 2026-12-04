@@ -376,6 +376,10 @@ pub enum Command {
     /// [`barrier::TEXTURE_BARRIER_BYTES`] each, copied at the call. It
     /// binds nothing and is not draw work: replay applies it in order.
     Barrier(Span),
+    /// Slot 146 was called and not recorded (it also marks the list): a
+    /// barrier on resources replay cannot name, so from here on no host
+    /// resource is known to be in the state the title's barriers assume.
+    LostBarrier,
 }
 
 /// Why a payload was not copied.
@@ -654,6 +658,7 @@ impl Bound {
             Command::ClearRenderTarget { .. }
             | Command::WriteValue { .. }
             | Command::Barrier(_)
+            | Command::LostBarrier
             | Command::Draw { .. }
             | Command::DrawIndexed { .. }
             | Command::Dispatch { .. } => {}

@@ -29,7 +29,7 @@ use anaconda_memory::list::barrier::{
     TEXTURE_GROUP,
 };
 use anaconda_memory::list::replay::{
-    refuse_all, replay, Barrier, Clear, Draw, Executed, Host, Made, Unresolved,
+    refuse_all, replay, Barrier, Clear, Draw, Executed, Host, Made, Stale, Unresolved,
     VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::target::Target;
@@ -77,6 +77,10 @@ const _: () = {
     assert!(offset_of!(D3D12_TEXTURE_BARRIER, SyncBefore) == SYNC_AT);
     assert!(offset_of!(D3D12_TEXTURE_BARRIER, AccessBefore) == ACCESS_AT);
     assert!(offset_of!(D3D12_TEXTURE_BARRIER, LayoutBefore) == LAYOUT_AT);
+    // Each after-field is read one u32 past its before-field.
+    assert!(offset_of!(D3D12_TEXTURE_BARRIER, SyncAfter) == SYNC_AT + 4);
+    assert!(offset_of!(D3D12_TEXTURE_BARRIER, AccessAfter) == ACCESS_AT + 4);
+    assert!(offset_of!(D3D12_TEXTURE_BARRIER, LayoutAfter) == LAYOUT_AT + 4);
     assert!(offset_of!(D3D12_TEXTURE_BARRIER, pResource) == RESOURCE_AT);
     assert!(offset_of!(D3D12_TEXTURE_BARRIER, Subresources) == SUBRESOURCES_AT);
     assert!(offset_of!(D3D12_TEXTURE_BARRIER, Flags) == FLAGS_AT);
@@ -112,12 +116,15 @@ const REPLAY_SLOTS: usize = 1;
 ///   replayer binds by [`MEMORY_ROOT`] to [`GEOMETRY_STOPS_ROOT`], and each
 ///   of [`Arguments`]' addresses is a buffer of the kind that parameter
 ///   takes;
-/// - each resource [`Resolve::resource`] names is, when the list reaches
-///   each recorded barrier on it, in the state that barrier's before-layout
-///   maps to; each view's resource is, at each draw and clear, in the state
-///   the title's barriers before it left it (the render target or depth
-///   write state), and each index buffer's in a state the input assembler
-///   reads;
+/// - each resource [`Resolve::resource`] names is, at the first recorded
+///   barrier on it that the replayer applies, in the state that barrier's
+///   before-layout maps to; each view's resource is, at a draw or clear made
+///   before any barrier on it was applied, in the render target or depth
+///   write state; and each index buffer's is in a state the input assembler
+///   reads. From there the replayer keeps the states itself: it applies each
+///   later barrier only while the resource is in step and refuses every draw
+///   and clear while any resource is out of step ([`Stale`]), which no
+///   resolver can see;
 /// - the views, their resources, the resources barriers name and the
 ///   buffers behind the addresses stay (index buffers included) alive until
 ///   `execute` returns, and after an execute that failed on
@@ -221,6 +228,8 @@ pub struct Replayer {
     commands: Commands,
     event: Event,
     resolve: Box<dyn Resolve>,
+    /// The resources a refused barrier left out of step, across executes.
+    stale: Stale,
     /// Why the host can replay no more, once a D3D12 call failed: a list
     /// may be left open or the device removed, so nothing is tried again.
     /// With it, the pipelines of the list that failed: the queue may have
@@ -238,6 +247,7 @@ impl Replayer {
             commands: Commands::new(gpu.device(), REPLAY_SLOTS)?,
             event: Event::new()?,
             resolve,
+            stale: Stale::default(),
             failed: None,
             gpu,
         })
@@ -260,7 +270,7 @@ impl Replayer {
             kept: Vec::new(),
             failed: None,
         };
-        let executed = replay(lists, &mut recorder);
+        let executed = replay(lists, &mut recorder, &mut self.stale);
         // `kept` lives past the wait: to the end of this call, or in
         // `failed` when the wait is not shown to have happened.
         let Recorder {
@@ -324,7 +334,8 @@ struct Recorder<'a> {
     commands: &'a mut Commands,
     gpu: &'a GpuContext,
     resolve: &'a dyn Resolve,
-    /// The host list, begun at the first draw or clear that resolves.
+    /// The host list, begun at the first draw, clear or barrier that
+    /// resolves; a list of barriers alone is submitted too.
     list: Option<ID3D12GraphicsCommandList>,
     /// The pipelines the list names: a list holds no reference to them, so
     /// they are kept until the GPU has run it.

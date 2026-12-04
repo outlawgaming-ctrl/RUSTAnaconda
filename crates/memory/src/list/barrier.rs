@@ -144,6 +144,24 @@ impl TextureBarrier {
             layout: pair(LAYOUT_AT),
         })
     }
+
+    /// This record's bytes in the PC layout, with flags 0 and
+    /// [`ALL_SUBRESOURCES`]: what [`TextureBarrier::of_record`] reads back.
+    pub fn to_record(&self) -> [u8; TEXTURE_BARRIER_BYTES] {
+        let mut r = [0; TEXTURE_BARRIER_BYTES];
+        let mut put = |at: usize, words: &[u32]| {
+            for (i, word) in words.iter().enumerate() {
+                let at = at + i * FIELD_BYTES;
+                r[at..at + FIELD_BYTES].copy_from_slice(&word.to_le_bytes());
+            }
+        };
+        put(SYNC_AT, &self.sync);
+        put(ACCESS_AT, &self.access);
+        put(LAYOUT_AT, &self.layout);
+        put(SUBRESOURCES_AT, &ALL_SUBRESOURCES);
+        r[RESOURCE_AT..RESOURCE_AT + 8].copy_from_slice(&self.resource.to_le_bytes());
+        r
+    }
 }
 
 /// What a texture barrier becomes on the host, which uses legacy barriers.
@@ -188,23 +206,17 @@ pub fn host_barrier(barrier: &TextureBarrier) -> Option<HostBarrier> {
 pub(super) mod tests {
     use super::*;
 
-    /// A record's bytes in the PC layout, flags 0, every subresource.
+    /// A record's bytes on `resource` from `layout[0]` to `layout[1]`,
+    /// with synthetic sync and access.
     pub fn record(resource: u64, layout: [u32; 2]) -> Vec<u8> {
-        let mut r = vec![0; TEXTURE_BARRIER_BYTES];
-        let mut put = |at: usize, value: u32| {
-            r[at..at + FIELD_BYTES].copy_from_slice(&value.to_le_bytes());
-        };
-        put(SYNC_AT, 0x1000);
-        put(SYNC_AT + FIELD_BYTES, 0x40);
-        put(ACCESS_AT, 0x80);
-        put(ACCESS_AT + FIELD_BYTES, 0x8);
-        put(LAYOUT_AT, layout[0]);
-        put(LAYOUT_AT + FIELD_BYTES, layout[1]);
-        for (i, word) in ALL_SUBRESOURCES.into_iter().enumerate() {
-            put(SUBRESOURCES_AT + i * FIELD_BYTES, word);
+        TextureBarrier {
+            resource,
+            sync: [0x1000, 0x40],
+            access: [0x80, 0x8],
+            layout,
         }
-        r[RESOURCE_AT..RESOURCE_AT + 8].copy_from_slice(&resource.to_le_bytes());
-        r
+        .to_record()
+        .to_vec()
     }
 
     #[test]

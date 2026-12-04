@@ -199,10 +199,16 @@ pub(super) fn cleared(hatches: &HatchTally, this: *const List) {
 }
 
 /// Marks the recording of the list `this`: method `slot` was called and
-/// not recorded, so replay refuses the work after it (§9.9 step 11).
+/// not recorded, so replay refuses the work after it (§9.9 step 11). A
+/// barrier call (slot 146) is also recorded as lost, since its effect on
+/// resource states outlasts the list.
 pub(super) fn mark(this: *const List, slot: usize) {
     // SAFETY: a list this module made, alive for the process.
-    unsafe { &*this }.recording().mark(slot);
+    let mut recording = unsafe { &*this }.recording();
+    recording.mark(slot);
+    if slot == BARRIER {
+        recording.push(Command::LostBarrier);
+    }
 }
 
 /// Counts `work` draws or dispatches that were recorded and not made.
@@ -2107,7 +2113,8 @@ mod tests {
             assert_eq!(f(this, a, b, c, s0, s1, s2, s3, s4), E_NOTIMPL, "slot {n}");
             assert!(calls(n) > before, "slot {n} is counted");
         }
-        assert!(commands(l).is_empty());
+        // Only the lost barrier, which records no title work.
+        assert_eq!(commands(l), [Command::LostBarrier]);
         assert_eq!(slot(DRAW_INSTANCED), draw_instanced as *const ());
         assert_eq!(
             slot(DRAW_INDEXED_INSTANCED),
@@ -2234,20 +2241,13 @@ mod tests {
     /// One texture barrier record in the PC layout on `resource`, flags 0,
     /// every subresource, from layout 6 to 2.
     fn barrier_record(resource: u64) -> Vec<u8> {
-        use anaconda_memory::list::barrier::{
-            ACCESS_AT, ALL_SUBRESOURCES, LAYOUT_AT, RESOURCE_AT, SUBRESOURCES_AT, SYNC_AT,
+        let barrier = TextureBarrier {
+            resource,
+            sync: [0x1000, 0x40],
+            access: [0x80, 0x8],
+            layout: [6, 2],
         };
-        let mut r = vec![0u8; TEXTURE_BARRIER_BYTES];
-        let mut put = |at: usize, words: &[u32]| {
-            let bytes = u32_bytes(words);
-            r[at..at + bytes.len()].copy_from_slice(&bytes);
-        };
-        put(SYNC_AT, &[0x1000, 0x40]);
-        put(ACCESS_AT, &[0x80, 0x8]);
-        put(LAYOUT_AT, &[6, 2]);
-        put(SUBRESOURCES_AT, &ALL_SUBRESOURCES);
-        r[RESOURCE_AT..RESOURCE_AT + 8].copy_from_slice(&resource.to_le_bytes());
-        r
+        barrier.to_record().to_vec()
     }
 
     /// A barrier group's bytes: `kind`, `count`, then `records`.
@@ -2328,7 +2328,8 @@ mod tests {
             let l = list();
             let words = w(&[*count, groups.as_ptr() as usize]);
             assert_eq!(barriers(true, l, words), E_NOTIMPL, "{why}");
-            assert!(commands(l).is_empty(), "{why}");
+            // Lost: no resource is known to be in step after it.
+            assert_eq!(commands(l), [Command::LostBarrier], "{why}");
             assert_eq!(marked(l).1, Some(BARRIER), "{why}");
         }
         let l = list();
@@ -2360,7 +2361,7 @@ mod tests {
             barriers(true, l, w(&[1, groups.as_ptr() as usize])),
             E_NOTIMPL
         );
-        assert!(commands(l).is_empty());
+        assert_eq!(commands(l), [Command::LostBarrier]);
     }
 
     #[test]
