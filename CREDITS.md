@@ -151,6 +151,14 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   ported. `tools/bcpack-fit` reads the texture stores with the layout that
   reader uses (described, not ported), corrected on the player's stores: the
   chunk table starts at 0x10.
+- Clean seeds in `crates/bcpack/data/measured/` (clean BCPack tables plan,
+  step 3): the BC3, BC4 and BC5 pair ranks and the 205 BC7 control codes of
+  modes 1, 3, 4, 5, 6 and 7 come from bcpack-rs commit `8b86a5e`, and the
+  BC1 window seed (254 slots) from commit `10bb2c3`. bcpack-rs solved both
+  from retail data before any reference tables entered it. Its git history
+  shows both commits are ancestors of, and earlier than, the GPL fill
+  (`c55c5fa`) and the window corrections (`b1c3099`). The control codes also
+  equal the rank rule that `crates/bcpack/tests/measured.rs` derives.
 - Microsoft silicon-rans (https://github.com/microsoft/silicon-rans, MIT,
   commit `2f6827d`): bcpack-rs generated its rANS model tables
   (`crates/bcpack/src/tables.rs`) from that project's `mdu_minirans.v`, and
