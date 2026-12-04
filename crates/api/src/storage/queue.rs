@@ -24,9 +24,12 @@
 //! A paged request (run 85) fills a run of the title's 64 KiB physical
 //! pages: page i's number is the table entry i after the one at +0x08.
 //! Bits 1 to 3 are the block's codec when it is not zlib; those codecs are
-//! not known, so such requests are refused, counted.
-// shortcut: requests are served on the title's thread as they are
-// enqueued, not on a worker at Submit; move them to a worker when a run
+//! not known, so such requests are refused, counted. The title fills some
+//! page entries only after the enqueue, before it enqueues the status
+//! (run 87: 61 requests found entry 0), so paged requests wait in the
+//! queue until `EnqueueStatus` or `Submit`.
+// shortcut: requests are served on the title's thread (paged ones at the
+// status or Submit), not on a worker; move them to a worker when a run
 // shows the title waiting on them.
 
 use super::{unserved, Object, Vtable, E_NOINTERFACE, E_NOTIMPL, E_POINTER, IID_IUNKNOWN, S_OK};
@@ -34,6 +37,7 @@ use anaconda_measure::Hatch;
 use anaconda_native::with_run;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// The queue's `EnqueueRequest(request)`, `EnqueueStatus(status, index)`,
 /// `Submit()` and `Close()`; a status array's `IsComplete(index)` and
@@ -62,11 +66,13 @@ const E_INVALID_DATA: u32 = 0x8007_000d;
 static QUEUE_NAMED: AtomicU64 = AtomicU64::new(0);
 static STATUS_NAMED: AtomicU64 = AtomicU64::new(0);
 
-/// A queue: the object, then the first failure since the last status.
+/// A queue: the object, the first failure since the last status, and the
+/// paged requests not yet served.
 #[repr(C)]
 struct Queue {
     object: Object,
     failure: AtomicU32,
+    paged: Mutex<Vec<Request>>,
 }
 
 /// A status array: the object, then each entry's result.
@@ -194,58 +200,85 @@ extern "win64" fn query_interface(
 }
 
 extern "win64" fn enqueue_request(this: *const Queue, request: *const [u8; REQUEST_BYTES]) {
+    // SAFETY: a queue made here.
+    let queue = unsafe { &*this };
     // SAFETY: the title's request, when not null.
-    let result = match unsafe { request.as_ref() } {
-        None => Err(E_POINTER),
-        Some(bytes) => {
-            let request = Request::parse(bytes);
-            let size = request.destination_size as usize;
-            let served = if request.destination == 0 {
-                Err(E_INVALIDARG)
-            } else if request.options & PAGED != 0 {
-                let mut data = vec![0; size];
-                serve(&request, &mut data, read_file).and_then(|()| {
-                    let entries = request.destination as *const u64;
-                    crate::physical::write_pages(entries, request.page_offset.into(), &data)
-                        .then_some(())
-                        .ok_or(E_INVALIDARG)
-                })
-            } else {
-                // SAFETY: the title's destination, `destination_size` bytes.
-                let destination =
-                    unsafe { std::slice::from_raw_parts_mut(request.destination as *mut u8, size) };
-                serve(&request, destination, read_file)
-            };
-            served.inspect_err(|e| {
-                eprintln!("[api] storage request failed with {e:#x}: {request:x?}")
-            })
-        }
+    let Some(bytes) = (unsafe { request.as_ref() }) else {
+        return queue.fail(E_POINTER);
     };
-    if let Err(e) = result {
-        with_run(|r| r.hatches.add(Hatch::StorageNotServed));
-        // SAFETY: a queue made here.
-        let _ = unsafe { &(*this).failure }.compare_exchange(
-            S_OK,
-            e,
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        );
+    let request = Request::parse(bytes);
+    if request.options & PAGED != 0 && request.destination != 0 {
+        queue
+            .paged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(request);
+    } else {
+        queue.run(&request);
     }
 }
 
-/// `EnqueueStatus(status, index)`: requests are done when enqueued, so
-/// the entry takes the first failure since the last status now.
+impl Queue {
+    /// Serves `request` now, remembering a failure.
+    fn run(&self, request: &Request) {
+        let size = request.destination_size as usize;
+        let served = if request.destination == 0 {
+            Err(E_INVALIDARG)
+        } else if request.options & PAGED != 0 {
+            let mut data = vec![0; size];
+            serve(request, &mut data, read_file).and_then(|()| {
+                let entries = request.destination as *const u64;
+                crate::physical::write_pages(entries, request.page_offset.into(), &data)
+                    .then_some(())
+                    .ok_or(E_INVALIDARG)
+            })
+        } else {
+            // SAFETY: the title's destination, `destination_size` bytes.
+            let destination =
+                unsafe { std::slice::from_raw_parts_mut(request.destination as *mut u8, size) };
+            serve(request, destination, read_file)
+        };
+        if let Err(e) = served {
+            eprintln!("[api] storage request failed with {e:#x}: {request:x?}");
+            self.fail(e);
+        }
+    }
+
+    /// Remembers `e` when it is the first failure since the last status.
+    fn fail(&self, e: u32) {
+        with_run(|r| r.hatches.add(Hatch::StorageNotServed));
+        let _ = self
+            .failure
+            .compare_exchange(S_OK, e, Ordering::AcqRel, Ordering::Relaxed);
+    }
+
+    /// Serves the waiting paged requests, in order.
+    fn run_paged(&self) {
+        let waiting = std::mem::take(&mut *self.paged.lock().unwrap_or_else(|e| e.into_inner()));
+        for request in &waiting {
+            self.run(request);
+        }
+    }
+}
+
+/// `EnqueueStatus(status, index)`: the waiting paged requests are served,
+/// then the entry takes the first failure since the last status.
 extern "win64" fn enqueue_status(this: *const Queue, status: *const Status, index: u32) {
     // SAFETY: a queue made here.
-    let failure = unsafe { &(*this).failure }.swap(S_OK, Ordering::AcqRel);
+    let queue = unsafe { &*this };
+    queue.run_paged();
+    let failure = queue.failure.swap(S_OK, Ordering::AcqRel);
     // SAFETY: a status array made here, when not null.
     if let Some(entry) = unsafe { status.as_ref() }.and_then(|s| s.results.get(index as usize)) {
         entry.store(failure, Ordering::Release);
     }
 }
 
-/// `Submit()`: every request is already served.
-extern "win64" fn submit(_this: *const Queue) {}
+/// `Submit()`: serves the paged requests still waiting.
+extern "win64" fn submit(this: *const Queue) {
+    // SAFETY: a queue made here.
+    unsafe { &*this }.run_paged();
+}
 
 extern "win64" fn close(_this: *const Object) -> u32 {
     S_OK
@@ -334,6 +367,7 @@ pub(super) extern "win64" fn create_queue(
     let queue = Queue {
         object: Object { vtable: &QUEUE },
         failure: AtomicU32::new(S_OK),
+        paged: Mutex::new(Vec::new()),
     };
     give(queue, "queue", format!("description {desc:02x?}"), out)
 }
@@ -508,6 +542,23 @@ mod tests {
         // And it is not carried to a later one.
         mark(queue, status, 0);
         assert_eq!(result(status, 0), S_OK);
+
+        // A paged request waits for the status (run 87), and its failure
+        // reaches that entry.
+        let entries = [0u64; 1];
+        let paged = Request {
+            options: PAGED | 0xa,
+            destination: entries.as_ptr() as u64,
+            ..good
+        };
+        enqueue(queue, &request_bytes(&paged));
+        // SAFETY: a queue made here.
+        let waiting = unsafe { &*queue.cast::<Queue>() };
+        assert_eq!(waiting.failure.load(Ordering::Acquire), S_OK);
+        assert_eq!(waiting.paged.lock().unwrap().len(), 1);
+        mark(queue, status, 1);
+        assert_eq!(result(status, 1), E_INVALIDARG);
+        assert!(waiting.paged.lock().unwrap().is_empty());
 
         let close: extern "win64" fn(*const c_void) -> u32 =
             unsafe { std::mem::transmute(slot(queue, CLOSE)) };
