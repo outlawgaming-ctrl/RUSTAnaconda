@@ -21,9 +21,14 @@
 //! vertex and nine pixel shaders), on the player's machine; none comes from
 //! another project. Each layer's tag, the two console versions and the
 //! shapes [`read`] relies on are checked, and one those shaders did not show
-//! is an error that names it ([`ContainerError`]), never a guess. Fields
-//! [`read`] has no use for are not read, and blocks and parts it does not
-//! need are stepped over by the sizes their tables give.
+//! is an error that names it ([`ContainerError`]), never a guess. Blocks
+//! and parts it does not need are stepped over by the sizes their tables
+//! give.
+//!
+//! What else the container says of the shader is kept as [`Evidence`]:
+//! raw bytes, for the run log, until a game run shows their shape
+//! (shader-resources.md PR 3, Q7). Only the fields every shader seen agreed
+//! on with its own register use are read as values; the rest stay raw.
 
 use crate::{ColourTarget, DrawError, Launch, Linkage, Lowered, Stop, PARAMETERS_OUT};
 use anaconda_pipeline::dxbc::{self, PartError, DXBC_TAG};
@@ -52,6 +57,14 @@ const XDAT_ROW: u64 = 12;
 const THIRD_DWORD: u64 = 8;
 /// The row type of the packed console shader.
 const XDAT_PACKED_SHADER: u32 = 0x0d;
+/// The row type of a 16-byte block that held the same bytes in every
+/// shader seen; what it means is not known.
+const XDAT_SAME_IN_ALL: u32 = 0x12;
+/// The tags of the standard parts kept as evidence: the pipeline state
+/// validation part and the input and output signatures.
+const PSV0_TAG: u32 = u32::from_le_bytes(*b"PSV0");
+const ISG1_TAG: u32 = u32::from_le_bytes(*b"ISG1");
+const OSG1_TAG: u32 = u32::from_le_bytes(*b"OSG1");
 
 /// The packed shader block's tag.
 const XBCH_TAG: u32 = u32::from_le_bytes(*b"XBCH");
@@ -95,6 +108,62 @@ pub const IDENTITY_DWORDS: usize = 2 * IDENTITY_GROUP;
 /// `v_nop`'s opcode in VOP3.
 const VOP3_NOP: u32 = 0x180;
 
+/// The bytes of a stage record's first two fields, the code's offset and
+/// size; the record's own fields follow, up to the code.
+const RECORD_HEAD: u64 = 2 * QWORD;
+/// Where a stage record keeps its hardware stage, in the low byte. Every
+/// record seen held its slot there.
+const RECORD_STAGE_AT: u64 = 0x40;
+/// Where a stage record keeps its user SGPR count, in the high half: the
+/// vertex shader seen reads s[8:9] as its highest user SGPRs, and the pixel
+/// shaders read the SGPR right after the count as the primitive mask.
+const USER_SGPRS_AT: u64 = 0x14;
+/// Where a stage record keeps its VGPR count, in the low half: one above
+/// the highest VGPR each shader seen used.
+const VGPRS_AT: u64 = 0x50;
+/// The low byte and low half of a dword, and the shift to its high half.
+const LOW_BYTE: u32 = 0xff;
+const LOW_HALF: u32 = 0xffff;
+const HIGH_HALF_SHIFT: u32 = 16;
+
+/// The tables a stage record points at, after the code: the user SGPR
+/// table, then a second table only vertex shaders had.
+const USER_SGPR_TABLE: Table = Table {
+    offset_at: 0x28,
+    count_at: 0x38,
+    name: "user SGPR table",
+    offset_name: "user SGPR table offset",
+    count_name: "user SGPR table count",
+};
+const SECOND_TABLE: Table = Table {
+    offset_at: 0x30,
+    count_at: 0x3c,
+    name: "second table",
+    offset_name: "second table offset",
+    count_name: "second table count",
+};
+/// Dwords in a row of either table.
+pub const TABLE_ROW_DWORDS: usize = 5;
+
+/// The hardware stage slot of every pixel shader seen.
+const PIXEL_STAGE: usize = 5;
+/// Where a pixel shader's record keeps how many dwords the runtime patches
+/// for each bound render target.
+const EXPORT_PATCH_DWORDS_AT: u64 = 0x19c;
+/// Where a pixel shader's record keeps its export table: a slot for each
+/// render target, each the patch's offset then a snippet for each export
+/// format. Everything from here on is code, so the log stops before it.
+const EXPORT_TABLE_AT: u64 = 0x1a0;
+/// The table's slots, and the bytes of each.
+const EXPORT_TARGETS: u64 = 8;
+const EXPORT_SLOT_BYTES: u64 = 0x194;
+/// The snippets of a slot, one for each `SPI_SHADER_EX_FORMAT` (Mesa
+/// gfx10.json), and the bytes of each.
+const EXPORT_FORMATS: u64 = 10;
+const EXPORT_SNIPPET_BYTES: u64 = 0x28;
+/// A slot's patch offset when its render target is not written.
+const NO_PATCH: u32 = u32::MAX;
+
 /// The step limit [`report`] lowers with: it reads only what stops a
 /// wave, so no wave runs to it.
 const REPORT_STEP_LIMIT: u32 = u32::MAX;
@@ -111,6 +180,135 @@ pub struct ConsoleShader {
     /// The program from its first instruction, with whatever padding the
     /// compiler put after its end.
     pub program: Vec<u32>,
+    /// What else the container says of the shader.
+    pub evidence: Evidence,
+}
+
+/// A block or part kept as evidence: its bytes, none, or why it is not
+/// read. Never a reason the shader is not read.
+pub type Kept = Result<Option<Vec<u8>>, ContainerError>;
+
+/// What a container says of its shader besides the code, kept raw until a
+/// game run shows its shape (shader-resources.md PR 3). Bytes, not code:
+/// [`evidence_line`] logs none of the code a pixel record holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Evidence {
+    /// The stage record, from its code offset up to the code.
+    pub record: Vec<u8>,
+    /// The user SGPR table's rows, or why they are not read.
+    pub user_sgpr_table: Result<Vec<[u32; TABLE_ROW_DWORDS]>, ContainerError>,
+    /// The second table's rows, or why they are not read.
+    pub second_table: Result<Vec<[u32; TABLE_ROW_DWORDS]>, ContainerError>,
+    /// The block of row type 0x12, when the block table has one, or why it
+    /// is not read.
+    pub same_in_all: Kept,
+    /// The pipeline state validation part's data (`PSV0`), when there is
+    /// one, or why it is not read.
+    pub psv0: Kept,
+    /// The input signature part's data (`ISG1`), when there is one, or why
+    /// it is not read.
+    pub isg1: Kept,
+    /// The output signature part's data (`OSG1`), when there is one, or why
+    /// it is not read.
+    pub osg1: Kept,
+}
+
+impl Evidence {
+    /// The hardware stage the record names.
+    pub fn record_stage(&self) -> Result<u8, ContainerError> {
+        let dword = u32_at(&self.record, RECORD_STAGE_AT, "record's hardware stage")?;
+        Ok((dword & LOW_BYTE) as u8)
+    }
+
+    /// The user SGPRs the shader is launched with.
+    pub fn user_sgprs(&self) -> Result<u16, ContainerError> {
+        let dword = u32_at(&self.record, USER_SGPRS_AT, "user SGPR count")?;
+        Ok((dword >> HIGH_HALF_SHIFT) as u16)
+    }
+
+    /// The VGPRs the shader uses.
+    pub fn vgprs(&self) -> Result<u16, ContainerError> {
+        let dword = u32_at(&self.record, VGPRS_AT, "VGPR count")?;
+        Ok((dword & LOW_HALF) as u16)
+    }
+}
+
+/// Where a pixel shader's code is patched for render target `target`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportPatch {
+    /// The render target.
+    pub target: u8,
+    /// The patch's first dword, counted from the code's start, identity
+    /// included.
+    pub at: u32,
+    /// The export format whose snippet the shipped code holds there, if
+    /// any.
+    pub shipped: Option<u8>,
+}
+
+impl ConsoleShader {
+    /// Where the runtime patches a pixel shader's code for each render
+    /// target it writes, and which format's export the code ships with: the
+    /// bound target's format chooses the code. Shaders of other stages have
+    /// none.
+    pub fn export_patches(&self) -> Result<Vec<ExportPatch>, ContainerError> {
+        if self.hardware_stage != PIXEL_STAGE {
+            return Ok(Vec::new());
+        }
+        let record = &self.evidence.record;
+        let len = u32_at(record, EXPORT_PATCH_DWORDS_AT, "export patch length")?;
+        // With no dwords, every snippet would match the shipped code.
+        if len == 0 || u64::from(len) * DWORD as u64 > EXPORT_SNIPPET_BYTES {
+            return Err(ContainerError::Unexpected {
+                what: "export patch length",
+                found: len.into(),
+            });
+        }
+        let mut patches = Vec::new();
+        for target in 0..EXPORT_TARGETS {
+            let slot = EXPORT_TABLE_AT + target * EXPORT_SLOT_BYTES;
+            let at = u32_at(record, slot, "export patch offset")?;
+            if at == NO_PATCH {
+                continue;
+            }
+            let code = self.identity.iter().chain(&self.program);
+            let shipped: Vec<u8> = code
+                .skip(at as usize)
+                .take(len as usize)
+                .flat_map(|dword| dword.to_le_bytes())
+                .collect();
+            if shipped.len() != len as usize * DWORD {
+                return Err(ContainerError::Truncated {
+                    what: "export patch",
+                    offset: at.into(),
+                    len: len.into(),
+                });
+            }
+            let mut found = None;
+            for format in 0..EXPORT_FORMATS {
+                let snippet = slot + SECOND_DWORD + format * EXPORT_SNIPPET_BYTES;
+                if slice(record, snippet, shipped.len() as u64, "export snippet")? == shipped {
+                    found.get_or_insert(format as u8);
+                }
+            }
+            patches.push(ExportPatch {
+                target: target as u8,
+                at,
+                shipped: found,
+            });
+        }
+        Ok(patches)
+    }
+}
+
+/// Where a stage record keeps a table's offset in the payload and its row
+/// count, and the names its errors give.
+struct Table {
+    offset_at: u64,
+    count_at: u64,
+    name: &'static str,
+    offset_name: &'static str,
+    count_name: &'static str,
 }
 
 /// Why a container gives no shader.
@@ -172,27 +370,70 @@ impl std::error::Error for ContainerError {}
 /// Reads the console shader out of `container`, the bytes a pipeline's
 /// stage names.
 pub fn read(container: &[u8]) -> Result<ConsoleShader, ContainerError> {
-    let shader = unpack(packed_shader(dxil_part(container)?)?)?;
-    let (hardware_stage, code) = stage_code(&shader)?;
+    let dxil =
+        part(container, DXIL_TAG, "DXIL part")?.ok_or(ContainerError::Missing("DXIL part"))?;
+    let rows = block_rows(dxil)?;
+    let packed = block(dxil, rows, XDAT_PACKED_SHADER, "packed shader block")?
+        .ok_or(ContainerError::Missing("packed shader block"))?;
+    let shader = unpack(packed)?;
+    let StageBytes {
+        slot: hardware_stage,
+        record,
+        code,
+        payload,
+    } = stage_code(&shader)?;
     let (identity, program) = program(code)?;
+    let kept = |part: Result<Option<&[u8]>, _>| part.map(|part| part.map(<[u8]>::to_vec));
+    let evidence = Evidence {
+        record: record.to_vec(),
+        user_sgpr_table: table(payload, record, &USER_SGPR_TABLE),
+        second_table: table(payload, record, &SECOND_TABLE),
+        same_in_all: kept(block(dxil, rows, XDAT_SAME_IN_ALL, "block 0x12")),
+        psv0: kept(part(container, PSV0_TAG, "PSV0 part")),
+        isg1: kept(part(container, ISG1_TAG, "ISG1 part")),
+        osg1: kept(part(container, OSG1_TAG, "OSG1 part")),
+    };
     Ok(ConsoleShader {
         hardware_stage,
         identity,
         program,
+        evidence,
     })
+}
+
+/// The rows of the table `which` of the stage `record` points at in
+/// `payload`.
+fn table(
+    payload: &[u8],
+    record: &[u8],
+    which: &Table,
+) -> Result<Vec<[u32; TABLE_ROW_DWORDS]>, ContainerError> {
+    let count = u32_at(record, which.count_at, which.count_name)?;
+    // A table with no rows has no offset: the records seen hold a slot's
+    // unset value there.
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let offset = u64_at(record, which.offset_at, which.offset_name)?;
+    let row_bytes = (TABLE_ROW_DWORDS * DWORD) as u64;
+    let rows = slice(payload, offset, u64::from(count) * row_bytes, which.name)?;
+    Ok(rows
+        .chunks_exact(row_bytes as usize)
+        .map(|row| std::array::from_fn(|n| padded_dword(&row[n * DWORD..][..DWORD])))
+        .collect())
 }
 
 /// One line on how the translator takes `container`: where its program
 /// is and what in it stops a wave, by mnemonic and count, or why it gives
-/// no program. For the run log, as each pipeline is made. With it, when
-/// `surveyed` and the program is read, a second line for the log's one
-/// mention of each distinct shader: what the program holds behind those
-/// stops ([`crate::survey`]), in counts. That is a second pass over the
-/// program, so it is made only when asked for.
-pub fn report(container: &[u8], surveyed: bool) -> (String, Option<String>) {
+/// no program. For the run log, as each pipeline is made. With it, when the
+/// program is read, the lines for the log's one mention of each distinct
+/// shader: when `surveyed`, what the program holds behind those stops
+/// ([`crate::survey`]), in counts, a second pass over the program made only
+/// when asked for; then the container's [`evidence_line`].
+pub fn report(container: &[u8], surveyed: bool) -> (String, Vec<String>) {
     let shader = match read(container) {
         Ok(shader) => shader,
-        Err(error) => return (format!("not read: {error}"), None),
+        Err(error) => return (format!("not read: {error}"), Vec::new()),
     };
     let lowered = crate::lower(&shader.program, REPORT_STEP_LIMIT);
     let place = format!(
@@ -214,7 +455,99 @@ pub fn report(container: &[u8], surveyed: bool) -> (String, Option<String>) {
         }
     }
     let survey = surveyed.then(|| format!("survey: {place}{}", crate::survey(&shader.program)));
-    (line, survey)
+    let first_seen = survey.into_iter().chain([evidence_line(&shader)]);
+    (line, first_seen.collect())
+}
+
+/// One line on what `shader`'s container says of it besides the code
+/// ([`Evidence`]), as hex dwords: the stage record's nonzero dwords after
+/// the code's offset and size, the decoded fields, the tables' rows, each
+/// render target's export patch and the block and parts kept, whole. None
+/// of the code a pixel record holds, and not the name after the code, is in
+/// it; the `PSV0` part's string table, with its semantic and entry names,
+/// is.
+pub fn evidence_line(shader: &ConsoleShader) -> String {
+    let evidence = &shader.evidence;
+    let shown = |field: Result<u16, ContainerError>| match field {
+        Ok(value) => value.to_string(),
+        Err(error) => format!("not read ({error})"),
+    };
+    let record = &evidence.record;
+    let mut line = format!(
+        "evidence: record {:#x} bytes, hardware stage {}, user SGPRs {}, VGPRs {}, nonzero dwords:",
+        record.len(),
+        shown(evidence.record_stage().map(u16::from)),
+        shown(evidence.user_sgprs()),
+        shown(evidence.vgprs()),
+    );
+    let end = if shader.hardware_stage == PIXEL_STAGE {
+        record.len().min(EXPORT_TABLE_AT as usize)
+    } else {
+        record.len()
+    };
+    let fields = record.get(RECORD_HEAD as usize..end).unwrap_or_default();
+    for (n, dword) in fields.chunks(DWORD).enumerate() {
+        let value = padded_dword(dword);
+        if value != 0 {
+            let at = RECORD_HEAD as usize + n * DWORD;
+            let _ = write!(line, " +{at:#x}={value:08x}");
+        }
+    }
+    for (name, rows) in [
+        ("user SGPR table", &evidence.user_sgpr_table),
+        ("second table", &evidence.second_table),
+    ] {
+        let _ = match rows {
+            Ok(rows) => write!(line, "; {name} {rows:08x?}"),
+            Err(error) => write!(line, "; {name} not read ({error})"),
+        };
+    }
+    match shader.export_patches() {
+        Ok(patches) => {
+            for patch in patches {
+                let shipped = patch.shipped.map_or("none".to_string(), |f| f.to_string());
+                let _ = write!(
+                    line,
+                    "; target {} patched at dword {}, ships format {shipped}",
+                    patch.target, patch.at
+                );
+            }
+        }
+        Err(error) => {
+            let _ = write!(line, "; export patches not read ({error})");
+        }
+    }
+    for (name, bytes) in [
+        ("block 0x12", &evidence.same_in_all),
+        ("PSV0", &evidence.psv0),
+        ("ISG1", &evidence.isg1),
+        ("OSG1", &evidence.osg1),
+    ] {
+        let _ = match bytes {
+            Ok(Some(bytes)) => write!(
+                line,
+                "; {name} {:#x} bytes {}",
+                bytes.len(),
+                hex_dwords(bytes)
+            ),
+            Ok(None) => write!(line, "; no {name}"),
+            Err(error) => write!(line, "; {name} not read ({error})"),
+        };
+    }
+    line
+}
+
+/// `bytes` as little-endian dwords in hex, the last padded with zeros.
+fn hex_dwords(bytes: &[u8]) -> String {
+    let dwords: Vec<u32> = bytes.chunks(DWORD).map(padded_dword).collect();
+    format!("{dwords:08x?}")
+}
+
+/// Up to four bytes as a little-endian dword, padded with zeros.
+fn padded_dword(bytes: &[u8]) -> u32 {
+    let mut dword = [0; DWORD];
+    dword[..bytes.len()].copy_from_slice(bytes);
+    u32::from_le_bytes(dword)
 }
 
 /// The launch map the title's first shaders show (docs/shader-draw-form.md
@@ -335,26 +668,32 @@ fn expect(what: &'static str, found: u64, expected: u64) -> Result<(), Container
     }
 }
 
-/// The data of the DXBC container's `DXIL` part.
-fn dxil_part(container: &[u8]) -> Result<&[u8], ContainerError> {
-    let tag = u32_at(container, 0, "container tag")?;
+/// The data of the DXBC container's first part tagged `tag`, called
+/// `what`, if it has one.
+fn part<'a>(
+    container: &'a [u8],
+    tag: u32,
+    what: &'static str,
+) -> Result<Option<&'a [u8]>, ContainerError> {
+    let found = u32_at(container, 0, "container tag")?;
     expect(
         "container tag",
-        tag.into(),
+        found.into(),
         u32::from_le_bytes(DXBC_TAG).into(),
     )?;
-    dxbc::part(container, DXIL_TAG.to_le_bytes(), "DXIL part").map_err(|e| match e {
-        PartError::Truncated { what, at, len } => ContainerError::Truncated {
+    match dxbc::part(container, tag.to_le_bytes(), what) {
+        Ok(data) => Ok(Some(data)),
+        Err(PartError::Missing) => Ok(None),
+        Err(PartError::Truncated { what, at, len }) => Err(ContainerError::Truncated {
             what,
             offset: at as u64,
             len: len as u64,
-        },
-        PartError::Missing => ContainerError::Missing("DXIL part"),
-    })
+        }),
+    }
 }
 
-/// The packed shader block of a `DXIL` part's block table.
-fn packed_shader(dxil: &[u8]) -> Result<&[u8], ContainerError> {
+/// The rows of a `DXIL` part's block table, its header checked.
+fn block_rows(dxil: &[u8]) -> Result<u64, ContainerError> {
     let tag = u32_at(dxil, PROGRAM_TAG_AT, "program tag")?;
     expect("program tag", tag.into(), DXIL_TAG.into())?;
     // A PC shader has its bitcode here and is refused by this tag.
@@ -367,24 +706,34 @@ fn packed_shader(dxil: &[u8]) -> Result<&[u8], ContainerError> {
     let rows = u64::from(u32_at(table, SECOND_DWORD, "block count")?);
     let row_bytes = u32_at(table, THIRD_DWORD, "block table size")?;
     expect("block table size", row_bytes.into(), rows * XDAT_ROW)?;
+    Ok(rows)
+}
 
-    let mut packed = None;
+/// The block of type `kind`, called `what`, of a `DXIL` part whose block
+/// table has `rows`, if it has one; a second of that type is an error.
+fn block<'a>(
+    dxil: &'a [u8],
+    rows: u64,
+    kind: u32,
+    what: &'static str,
+) -> Result<Option<&'a [u8]>, ContainerError> {
+    let mut found = None;
     for row in 0..rows {
         let at = PROGRAM_HEADER + XDAT_HEADER + row * XDAT_ROW;
-        if u32_at(dxil, at, "block type")? != XDAT_PACKED_SHADER {
+        if u32_at(dxil, at, "block type")? != kind {
             continue;
         }
         let offset = u32_at(dxil, at + SECOND_DWORD, "block offset")?;
         let size = u32_at(dxil, at + THIRD_DWORD, "block size")?;
-        let block = slice(dxil, offset.into(), size.into(), "packed shader block")?;
-        if packed.replace(block).is_some() {
+        let block = slice(dxil, offset.into(), size.into(), what)?;
+        if found.replace(block).is_some() {
             return Err(ContainerError::Unexpected {
-                what: "a second packed shader block's row",
+                what: "a second row of a block's type",
                 found: row,
             });
         }
     }
-    packed.ok_or(ContainerError::Missing("packed shader block"))
+    Ok(found)
 }
 
 /// The shader a packed shader block inflates to.
@@ -411,8 +760,19 @@ fn unpack(block: &[u8]) -> Result<Vec<u8>, ContainerError> {
         .ok_or(ContainerError::Inflate { declared: unpacked })
 }
 
-/// The hardware stage slot an unpacked shader uses, and that stage's code.
-fn stage_code(shader: &[u8]) -> Result<(usize, &[u8]), ContainerError> {
+/// What an unpacked shader's payload holds for the stage it runs as.
+struct StageBytes<'a> {
+    /// The hardware stage slot in use.
+    slot: usize,
+    /// The stage record, up to its code.
+    record: &'a [u8],
+    code: &'a [u8],
+    /// The payload the record's offsets count in.
+    payload: &'a [u8],
+}
+
+/// The bytes of the hardware stage an unpacked shader uses.
+fn stage_code(shader: &[u8]) -> Result<StageBytes<'_>, ContainerError> {
     let tag = u32_at(shader, 0, "shader tag")?;
     expect("shader tag", tag.into(), FSSM_TAG.into())?;
     let version = u32_at(shader, SECOND_DWORD, "shader version")?;
@@ -444,7 +804,22 @@ fn stage_code(shader: &[u8]) -> Result<(usize, &[u8]), ContainerError> {
         record.saturating_add(QWORD), // saturated, it is past any payload
         "code size",
     )?;
-    Ok((slot, slice(payload, offset, len, "code")?))
+    let code = slice(payload, offset, len, "code")?;
+    // The record runs up to its code, which follows it in every shader seen.
+    let record_len = offset
+        .checked_sub(record)
+        .filter(|&len| len >= RECORD_HEAD)
+        .ok_or(ContainerError::Unexpected {
+            what: "code offset, not after the stage record's head",
+            found: offset,
+        })?;
+    let record = slice(payload, record, record_len, "stage record")?;
+    Ok(StageBytes {
+        slot,
+        record,
+        code,
+        payload,
+    })
 }
 
 /// A stage's code as its identity and its program.

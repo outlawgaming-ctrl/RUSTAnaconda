@@ -12,16 +12,11 @@ const NOP: u32 = 0xbf80_0000;
 const ENDPGM: u32 = 0xbf81_0000;
 /// `v_exp_f32_e32 v0, v1`, which the interpreter refuses.
 const FLOAT_EXP: u32 = 0x7e00_4b01;
-/// The slot the title's pixel shaders use.
-const PIXEL_SLOT: usize = 5;
 /// Where the test shaders keep their stage record, clear of the slots.
 const RECORD_AT: u64 = 0xb0;
 /// Bytes of the stage record before the code in the test shaders: the
 /// title's records are longer than the two fields read.
 const RECORD_BYTES: usize = 0x40;
-/// A row type and a part tag `read` has no use for.
-const OTHER_BLOCK: u32 = 0x12;
-const OTHER_PART: &[u8; 4] = b"PSV0";
 const STEP_LIMIT: u32 = 16;
 
 /// An identity instruction carrying `bits`: a VOP3 `v_nop` with VGPR
@@ -45,7 +40,14 @@ fn bytes(dwords: &[u32]) -> Vec<u8> {
 /// An unpacked shader whose `slots` each name the one stage record, which
 /// names `code`.
 fn fssm(slots: &[usize], code: &[u8]) -> Vec<u8> {
-    let mut payload = vec![0; RECORD_AT as usize + RECORD_BYTES];
+    fssm_with(slots, &[0; RECORD_BYTES], code, &[])
+}
+
+/// [`fssm`] with the stage record `record`, whose head is filled in, and
+/// `tail` after the code.
+fn fssm_with(slots: &[usize], record: &[u8], code: &[u8], tail: &[u8]) -> Vec<u8> {
+    let mut payload = vec![0; RECORD_AT as usize];
+    payload.extend_from_slice(record);
     for slot in 0..STAGE_SLOTS {
         let value = if slots.contains(&slot) {
             RECORD_AT
@@ -60,6 +62,7 @@ fn fssm(slots: &[usize], code: &[u8]) -> Vec<u8> {
     payload[record..record + 8].copy_from_slice(&code_at.to_le_bytes());
     payload[record + 8..record + 16].copy_from_slice(&(code.len() as u64).to_le_bytes());
     payload.extend_from_slice(code);
+    payload.extend_from_slice(tail);
 
     let mut shader = bytes(&[FSSM_TAG, FSSM_VERSION]);
     shader.extend_from_slice(&(payload.len() as u64).to_le_bytes());
@@ -119,12 +122,14 @@ fn dxbc(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
 fn container_of(shader: &[u8]) -> Vec<u8> {
     let block = xbch(shader, shader.len() as u64);
     let part = dxil(&[
-        (OTHER_BLOCK, &[7; 16]),
+        (XDAT_SAME_IN_ALL, &[7; 16]),
         (XDAT_PACKED_SHADER, &block),
         (7, &[9; 28]),
     ]);
     dxbc(&[
-        (OTHER_PART, &[1; 20]),
+        (&PSV0_TAG.to_le_bytes(), &[1; 20]),
+        (b"ISG1", &[3; 8]),
+        (b"OSG1", &[4; 6]),
         (b"DXIL", &part),
         (b"PRIV", &[2; 12]),
     ])
@@ -138,7 +143,7 @@ fn code(program: &[u32]) -> Vec<u8> {
 }
 
 fn container(program: &[u32]) -> Vec<u8> {
-    container_of(&fssm(&[PIXEL_SLOT], &code(program)))
+    container_of(&fssm(&[PIXEL_STAGE], &code(program)))
 }
 
 /// `container` with the dword at `at` of its first `needle` replaced.
@@ -159,12 +164,25 @@ fn unexpected(what: &'static str, found: u64) -> Result<ConsoleShader, Container
 fn a_container_gives_its_stage_identity_and_program_and_the_program_lowers() {
     let program = [NOP, ENDPGM, 0xbf9f_0000];
     let shader = read(&container(&program)).expect("a whole container");
+    let code_at = (RECORD_AT as usize + RECORD_BYTES) as u32;
     assert_eq!(
         shader,
         ConsoleShader {
-            hardware_stage: PIXEL_SLOT,
+            hardware_stage: PIXEL_STAGE,
             identity: identity(),
             program: program.to_vec(),
+            evidence: Evidence {
+                record: bytes(&[code_at, 0, code(&program).len() as u32, 0])
+                    .into_iter()
+                    .chain([0; RECORD_BYTES - RECORD_HEAD as usize])
+                    .collect(),
+                user_sgpr_table: Ok(vec![]),
+                second_table: Ok(vec![]),
+                same_in_all: Ok(Some(vec![7; 16])),
+                psv0: Ok(Some(vec![1; 20])),
+                isg1: Ok(Some(vec![3; 8])),
+                osg1: Ok(Some(vec![4; 6])),
+            },
         }
     );
     assert!(lower(&shader.program, STEP_LIMIT).stops().is_empty());
@@ -239,7 +257,7 @@ fn each_layers_tag_and_version_is_checked() {
         unexpected("packed shader version", 4)
     );
 
-    let shader = fssm(&[PIXEL_SLOT], &code(&[ENDPGM]));
+    let shader = fssm(&[PIXEL_STAGE], &code(&[ENDPGM]));
     assert_eq!(
         read(&container_of(&with_dword(shader.clone(), b"FSSM", 0, 8))),
         unexpected("shader tag", 8)
@@ -262,14 +280,14 @@ fn each_layers_tag_and_version_is_checked() {
 
 #[test]
 fn a_container_without_the_part_or_the_block_says_which_is_missing() {
-    let shader = fssm(&[PIXEL_SLOT], &code(&[ENDPGM]));
+    let shader = fssm(&[PIXEL_STAGE], &code(&[ENDPGM]));
     let block = xbch(&shader, shader.len() as u64);
     let part = dxil(&[(XDAT_PACKED_SHADER, &block)]);
     assert_eq!(
-        read(&dxbc(&[(OTHER_PART, &part)])),
+        read(&dxbc(&[(&PSV0_TAG.to_le_bytes(), &part)])),
         Err(ContainerError::Missing("DXIL part"))
     );
-    let part = dxil(&[(OTHER_BLOCK, &block)]);
+    let part = dxil(&[(XDAT_SAME_IN_ALL, &block)]);
     assert_eq!(
         read(&dxbc(&[(b"DXIL", &part)])),
         Err(ContainerError::Missing("packed shader block"))
@@ -277,13 +295,13 @@ fn a_container_without_the_part_or_the_block_says_which_is_missing() {
     let part = dxil(&[(XDAT_PACKED_SHADER, &block), (XDAT_PACKED_SHADER, &block)]);
     assert_eq!(
         read(&dxbc(&[(b"DXIL", &part)])),
-        unexpected("a second packed shader block's row", 1)
+        unexpected("a second row of a block's type", 1)
     );
 }
 
 #[test]
 fn a_packed_shader_must_inflate_to_exactly_its_declared_size() {
-    let shader = fssm(&[PIXEL_SLOT], &code(&[ENDPGM]));
+    let shader = fssm(&[PIXEL_STAGE], &code(&[ENDPGM]));
     let len = shader.len() as u64;
     for (declared, expected) in [(len - 1, false), (len, true), (len + 1, false)] {
         let part = dxil(&[(XDAT_PACKED_SHADER, &xbch(&shader, declared))]);
@@ -326,7 +344,7 @@ fn exactly_one_hardware_stage_slot_is_in_use() {
 
 #[test]
 fn code_is_whole_dwords_that_start_with_the_identity() {
-    let read_code = |code: &[u8]| read(&container_of(&fssm(&[PIXEL_SLOT], code)));
+    let read_code = |code: &[u8]| read(&container_of(&fssm(&[PIXEL_STAGE], code)));
     let good = code(&[ENDPGM]);
     assert_eq!(
         read_code(&good[..good.len() - 1]),
@@ -381,7 +399,7 @@ fn code_is_whole_dwords_that_start_with_the_identity() {
 
 #[test]
 fn offsets_and_sizes_past_the_end_are_errors_that_name_the_field() {
-    let shader = fssm(&[PIXEL_SLOT], &code(&[ENDPGM]));
+    let shader = fssm(&[PIXEL_STAGE], &code(&[ENDPGM]));
     let record = FSSM_HEADER as usize + RECORD_AT as usize;
     let at = |shader: &[u8], offset: usize, value: u64| {
         let mut shader = shader.to_vec();
@@ -400,7 +418,7 @@ fn offsets_and_sizes_past_the_end_are_errors_that_name_the_field() {
         at(&shader, record + 8, u64::MAX),
         truncated("code", code_at, u64::MAX)
     );
-    let slot = FSSM_HEADER as usize + STAGE_SLOTS_AT as usize + PIXEL_SLOT * 8;
+    let slot = FSSM_HEADER as usize + STAGE_SLOTS_AT as usize + PIXEL_STAGE * 8;
     assert_eq!(
         at(&shader, slot, u64::MAX - 3),
         truncated("code offset", u64::MAX - 3, 8)
@@ -425,6 +443,33 @@ fn the_layout_is_the_one_the_titles_shaders_have() {
     assert_eq!((FSSM_SIZE_AT, FSSM_HEADER, PROGRAM_HEADER), (8, 16, 24));
     assert_eq!((XDAT_HEADER, XDAT_ROW, PROGRAM_TAG_AT), (12, 12, 8));
     assert_eq!((SECOND_DWORD, THIRD_DWORD, LITERAL), (4, 8, 255));
+    assert_eq!(XDAT_SAME_IN_ALL, 0x12);
+    assert_eq!(
+        (RECORD_HEAD, USER_SGPRS_AT, RECORD_STAGE_AT, VGPRS_AT),
+        (0x10, 0x14, 0x40, 0x50)
+    );
+    let tables = [&USER_SGPR_TABLE, &SECOND_TABLE].map(|t| (t.offset_at, t.count_at));
+    assert_eq!(tables, [(0x28, 0x38), (0x30, 0x3c)]);
+    assert_eq!(TABLE_ROW_DWORDS, 5);
+    assert_eq!(
+        (PIXEL_STAGE, EXPORT_PATCH_DWORDS_AT, EXPORT_TABLE_AT),
+        (5, 0x19c, 0x1a0)
+    );
+    assert_eq!(
+        (
+            EXPORT_TARGETS,
+            EXPORT_SLOT_BYTES,
+            EXPORT_FORMATS,
+            EXPORT_SNIPPET_BYTES
+        ),
+        (8, 0x194, 10, 0x28)
+    );
+    // A slot is its offset and its snippets; the table ends at 0xe40.
+    assert_eq!(
+        EXPORT_SLOT_BYTES,
+        SECOND_DWORD + EXPORT_FORMATS * EXPORT_SNIPPET_BYTES
+    );
+    assert_eq!(EXPORT_TABLE_AT + EXPORT_TARGETS * EXPORT_SLOT_BYTES, 0xe40);
 }
 
 #[test]
@@ -458,7 +503,7 @@ fn each_tables_sizes_bound_what_is_read() {
         let bytes = with_dword(good(), b"XDAT", row + field as usize, len);
         truncated("packed shader block", read(&bytes));
     }
-    let block = xbch(&fssm(&[PIXEL_SLOT], &code(&[ENDPGM])), 0);
+    let block = xbch(&fssm(&[PIXEL_STAGE], &code(&[ENDPGM])), 0);
     let packed = block.len() as u32 - XBCH_HEADER as u32;
     let packed_at = XBCH_PACKED_AT as usize;
     truncated(
@@ -490,11 +535,15 @@ fn each_tables_sizes_bound_what_is_read() {
 
 #[test]
 fn a_report_names_the_stage_the_size_and_what_stops_the_program() {
+    let evidence = |program: &[u32]| evidence_line(&read(&container(program)).unwrap());
     assert_eq!(
         report(&container(&[NOP, ENDPGM]), true),
         (
             "hardware stage 5, 2 dwords, 2 instructions lowered, runs whole".to_string(),
-            Some("survey: hardware stage 5, 2 dwords, 2 instructions reached".to_string())
+            vec![
+                "survey: hardware stage 5, 2 dwords, 2 instructions reached".to_string(),
+                evidence(&[NOP, ENDPGM])
+            ]
         )
     );
     // The survey line names the stop whole and goes on past it.
@@ -503,12 +552,13 @@ fn a_report_names_the_stage_the_size_and_what_stops_the_program() {
         (
             "hardware stage 5, 2 dwords, 0 instructions lowered, stops at: v_exp_f32_e32 x1"
                 .to_string(),
-            Some(
+            vec![
                 "survey: hardware stage 5, 2 dwords, 2 instructions reached | first stops: \
                  dword 0: v_exp_f32_e32 v0, v1: opcode not run by the reference interpreter | \
                  stops: v_exp_f32_e32 x1"
-                    .to_string()
-            )
+                    .to_string(),
+                evidence(&[FLOAT_EXP, ENDPGM])
+            ]
         )
     );
     // A container that is not read has no program to survey.
@@ -516,7 +566,7 @@ fn a_report_names_the_stage_the_size_and_what_stops_the_program() {
         report(b"DXB", true),
         (
             "not read: container tag: needs 0x4 bytes at offset 0x0, past the end".to_string(),
-            None
+            vec![]
         )
     );
     // Not asked for: the same first line, and no survey is made.
@@ -525,7 +575,7 @@ fn a_report_names_the_stage_the_size_and_what_stops_the_program() {
         (
             "hardware stage 5, 2 dwords, 0 instructions lowered, stops at: v_exp_f32_e32 x1"
                 .to_string(),
-            None
+            vec![evidence(&[FLOAT_EXP, ENDPGM])]
         )
     );
 }
@@ -569,4 +619,423 @@ fn each_draw_entry_keeps_its_programs_stop_table() {
 fn report_of(vertex: &[u8], pixel: &[u8], targets: &[ColourFormat]) -> String {
     let (vertex, pixel) = draw_entries(vertex, pixel, targets);
     draw_line(&vertex, &pixel)
+}
+
+/// The slot the title's vertex shaders use.
+const VERTEX_SLOT: usize = 4;
+/// A record long enough for its decoded fields and its tables' counts.
+const FILLED_RECORD_BYTES: usize = 0x60;
+/// A pixel record through its export table.
+const PIXEL_RECORD_BYTES: usize = (EXPORT_TABLE_AT + EXPORT_TARGETS * EXPORT_SLOT_BYTES) as usize;
+/// The test pixel records' patch length, in dwords: any up to a snippet's.
+const PATCH_DWORDS: usize = 4;
+/// Where the test record's table rows go: after the code.
+const ROW: [u32; TABLE_ROW_DWORDS] = [1, 0, 2, 0, 8];
+const SECOND_ROW: [u32; TABLE_ROW_DWORDS] = [0x100, 0, 0, 1, 0x804];
+
+/// `record` with the dword `value` at `at`.
+fn put(record: &mut [u8], at: u64, value: u32) {
+    let at = at as usize;
+    record[at..at + DWORD].copy_from_slice(&value.to_le_bytes());
+}
+
+/// `record` with the qword `value` at `at`.
+fn put_qword(record: &mut [u8], at: u64, value: u64) {
+    let at = at as usize;
+    record[at..at + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+/// The payload offset of whatever follows a record of `record_bytes` and
+/// the code `code`.
+fn after_code(record_bytes: usize, code: &[u8]) -> u64 {
+    (RECORD_AT as usize + record_bytes + code.len()) as u64
+}
+
+/// A record of `len` bytes whose decoded fields and tables are filled in,
+/// for `code`: one row of each table after the code.
+fn filled_record(len: usize, code: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mut record = vec![0; len];
+    put(&mut record, USER_SGPRS_AT, 10 << HIGH_HALF_SHIFT);
+    put(&mut record, RECORD_STAGE_AT, 0x0002_0105);
+    put(&mut record, VGPRS_AT, 0x00d0_0003);
+    let tail_at = after_code(len, code);
+    put_qword(&mut record, USER_SGPR_TABLE.offset_at, tail_at);
+    put(&mut record, USER_SGPR_TABLE.count_at, 1);
+    let row_bytes = (TABLE_ROW_DWORDS * DWORD) as u64;
+    put_qword(&mut record, SECOND_TABLE.offset_at, tail_at + row_bytes);
+    put(&mut record, SECOND_TABLE.count_at, 1);
+    let tail = bytes(&[ROW, SECOND_ROW].concat());
+    (record, tail)
+}
+
+fn evidence_of(record: &[u8], code: &[u8], tail: &[u8]) -> Result<ConsoleShader, ContainerError> {
+    read(&container_of(&fssm_with(
+        &[PIXEL_STAGE],
+        record,
+        code,
+        tail,
+    )))
+}
+
+#[test]
+fn the_record_gives_its_verified_fields_and_its_tables_rows() {
+    let code = code(&[ENDPGM]);
+    let (record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
+    let shader = evidence_of(&record, &code, &tail).unwrap();
+    let evidence = &shader.evidence;
+    assert_eq!(evidence.record.len(), FILLED_RECORD_BYTES);
+    assert_eq!(
+        &evidence.record[RECORD_HEAD as usize..],
+        &record[RECORD_HEAD as usize..]
+    );
+    assert_eq!(evidence.record_stage(), Ok(5));
+    assert_eq!(evidence.user_sgprs(), Ok(10));
+    assert_eq!(evidence.vgprs(), Ok(3));
+    assert_eq!(evidence.user_sgpr_table, Ok(vec![ROW]));
+    assert_eq!(evidence.second_table, Ok(vec![SECOND_ROW]));
+    // A pixel record this short has no export table.
+    let line = evidence_line(&shader);
+    assert!(
+        line.starts_with(
+            "evidence: record 0x60 bytes, hardware stage 5, user SGPRs 10, VGPRs 3, \
+             nonzero dwords: +0x14=000a0000 +0x28="
+        ),
+        "{line}"
+    );
+    assert!(line.contains(" +0x40=00020105 +0x50=00d00003"), "{line}");
+    assert!(
+        line.contains(
+            "; user SGPR table [[00000001, 00000000, 00000002, 00000000, 00000008]]; second table \
+             [[00000100, 00000000, 00000000, 00000001, 00000804]]; export patches not read \
+             (export patch length: needs 0x4 bytes at offset 0x19c, past the end); block 0x12 \
+             0x10 bytes [07070707, 07070707, 07070707, 07070707]; PSV0 0x14 bytes [01010101, \
+             01010101, 01010101, 01010101, 01010101]; ISG1 0x8 bytes [03030303, 03030303]; \
+             OSG1 0x6 bytes [04040404, 00000404]"
+        ),
+        "{line}"
+    );
+    // The head is not repeated as a field.
+    assert!(!line.contains(" +0x0="), "{line}");
+}
+
+#[test]
+fn a_record_too_short_for_a_field_names_the_field() {
+    let code = code(&[ENDPGM]);
+    // The head alone: the code is read, each field is not.
+    let shader = evidence_of(&[0; RECORD_HEAD as usize], &code, &[]).unwrap();
+    let evidence = &shader.evidence;
+    let truncated = |what, offset| {
+        Some(ContainerError::Truncated {
+            what,
+            offset,
+            len: 4,
+        })
+    };
+    assert_eq!(
+        evidence.record_stage().err(),
+        truncated("record's hardware stage", RECORD_STAGE_AT)
+    );
+    assert_eq!(
+        evidence.user_sgprs().err(),
+        truncated("user SGPR count", USER_SGPRS_AT)
+    );
+    assert_eq!(evidence.vgprs().err(), truncated("VGPR count", VGPRS_AT));
+    assert_eq!(
+        evidence.user_sgpr_table.clone().err(),
+        truncated("user SGPR table count", USER_SGPR_TABLE.count_at)
+    );
+    assert_eq!(
+        evidence.second_table.clone().err(),
+        truncated("second table count", SECOND_TABLE.count_at)
+    );
+    assert_eq!(shader.program, [ENDPGM]);
+    let line = evidence_line(&shader);
+    assert!(
+        line.starts_with(
+            "evidence: record 0x10 bytes, hardware stage not read (record's hardware stage: \
+             needs 0x4 bytes at offset 0x40, past the end), user SGPRs not read"
+        ),
+        "{line}"
+    );
+
+    // One byte short of each field, then just long enough.
+    type Field = fn(&Evidence) -> Option<ContainerError>;
+    let fields: [(u64, &str, Field); 5] = [
+        (RECORD_STAGE_AT, "record's hardware stage", |e| {
+            e.record_stage().err()
+        }),
+        (USER_SGPRS_AT, "user SGPR count", |e| e.user_sgprs().err()),
+        (VGPRS_AT, "VGPR count", |e| e.vgprs().err()),
+        (USER_SGPR_TABLE.count_at, "user SGPR table count", |e| {
+            e.user_sgpr_table.clone().err()
+        }),
+        (SECOND_TABLE.count_at, "second table count", |e| {
+            e.second_table.clone().err()
+        }),
+    ];
+    for (at, what, field) in fields {
+        let len = at as usize + DWORD;
+        let short = evidence_of(&vec![0; len - 1], &code, &[]).unwrap();
+        assert_eq!(field(&short.evidence), truncated(what, at), "{what}");
+        let whole = evidence_of(&vec![0; len], &code, &[]).unwrap();
+        assert_eq!(field(&whole.evidence), None, "{what}");
+    }
+}
+
+#[test]
+fn code_inside_or_before_the_records_head_is_refused() {
+    let code = code(&[ENDPGM]);
+    let record = RECORD_AT;
+    for offset in [record + RECORD_HEAD - 1, record, record - 1, 0] {
+        let mut shader = fssm(&[PIXEL_STAGE], &code);
+        // The code moved: its bytes are still read where the offset points.
+        let at = FSSM_HEADER as usize + record as usize;
+        shader[at..at + 8].copy_from_slice(&offset.to_le_bytes());
+        assert_eq!(
+            read(&container_of(&shader)),
+            unexpected("code offset, not after the stage record's head", offset),
+            "code at {offset:#x}"
+        );
+    }
+    // Right after the head, the record is its head alone.
+    let shader = evidence_of(&[0; RECORD_HEAD as usize], &code, &[]).unwrap();
+    assert_eq!(shader.evidence.record.len(), RECORD_HEAD as usize);
+}
+
+#[test]
+fn a_table_past_the_payload_names_the_table_and_one_with_no_rows_is_not_read() {
+    let code = code(&[ENDPGM]);
+    let (mut record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
+    // One row more than the tail holds.
+    put(&mut record, SECOND_TABLE.count_at, 2);
+    let shader = evidence_of(&record, &code, &tail).unwrap();
+    let row_bytes = (TABLE_ROW_DWORDS * DWORD) as u64;
+    let tail_at = after_code(FILLED_RECORD_BYTES, &code);
+    assert_eq!(
+        shader.evidence.second_table,
+        Err(ContainerError::Truncated {
+            what: "second table",
+            offset: tail_at + row_bytes,
+            len: 2 * row_bytes
+        })
+    );
+    assert_eq!(shader.evidence.user_sgpr_table, Ok(vec![ROW]));
+    // No rows: the offset, a slot's unset value as in the title's, is not
+    // read.
+    put_qword(&mut record, SECOND_TABLE.offset_at, NO_STAGE);
+    put(&mut record, SECOND_TABLE.count_at, 0);
+    let shader = evidence_of(&record, &code, &tail).unwrap();
+    assert_eq!(shader.evidence.second_table, Ok(vec![]));
+    put(&mut record, SECOND_TABLE.count_at, 1);
+    let shader = evidence_of(&record, &code, &tail).unwrap();
+    assert_eq!(
+        shader.evidence.second_table,
+        Err(ContainerError::Truncated {
+            what: "second table",
+            offset: NO_STAGE,
+            len: row_bytes
+        })
+    );
+}
+
+/// The dwords of the export snippet for `format` in the test pixel
+/// records, each distinct.
+fn snippet(format: u32) -> [u32; PATCH_DWORDS] {
+    std::array::from_fn(|n| 0xbf80_0000 | format << 8 | n as u32)
+}
+
+/// A pixel record whose export table writes target 0
+/// at dword `at` of `code` with format 4's snippet, and no other target.
+fn pixel_record(at: u32) -> Vec<u8> {
+    let mut record = vec![0; PIXEL_RECORD_BYTES];
+    put(&mut record, EXPORT_PATCH_DWORDS_AT, PATCH_DWORDS as u32);
+    for target in 0..EXPORT_TARGETS {
+        let slot = EXPORT_TABLE_AT + target * EXPORT_SLOT_BYTES;
+        put(&mut record, slot, if target == 0 { at } else { NO_PATCH });
+        for format in 0..EXPORT_FORMATS {
+            let snippet_at = slot + SECOND_DWORD + format * EXPORT_SNIPPET_BYTES;
+            for (n, dword) in snippet(format as u32).into_iter().enumerate() {
+                put(&mut record, snippet_at + (n * DWORD) as u64, dword);
+            }
+        }
+    }
+    record
+}
+
+#[test]
+fn a_pixel_record_says_where_each_target_is_patched_and_what_the_code_ships() {
+    // The patch in the program's second dword, the identity counted.
+    let at = IDENTITY_DWORDS as u32 + 1;
+    // Padded, so a patch as long as a snippet still fits.
+    let program = [&[NOP][..], &snippet(4), &[ENDPGM; 10]].concat();
+    let code = code(&program);
+    let shader = evidence_of(&pixel_record(at), &code, &[]).unwrap();
+    assert_eq!(
+        shader.export_patches(),
+        Ok(vec![ExportPatch {
+            target: 0,
+            at,
+            shipped: Some(4)
+        }])
+    );
+    let line = evidence_line(&shader);
+    assert!(
+        line.contains("; target 0 patched at dword 7, ships format 4; block 0x12"),
+        "{line}"
+    );
+    // The log stops before the table: its snippets are code.
+    let length = format!(" +0x19c={PATCH_DWORDS:08x};");
+    assert!(line.contains(&length), "{line}");
+    let hex = format!("{:08x}", snippet(4)[0]);
+    assert!(!line.contains(&hex), "{line}");
+
+    // Code no snippet matches ships none.
+    let other = [&[NOP][..], &snippet(10), &[ENDPGM]].concat();
+    let shader = evidence_of(&pixel_record(at), &self::code(&other), &[]).unwrap();
+    assert_eq!(shader.export_patches().unwrap()[0].shipped, None);
+
+    // A patch that runs past the code, by one dword.
+    let past = (code.len() / DWORD - PATCH_DWORDS + 1) as u32;
+    let shader = evidence_of(&pixel_record(past), &code, &[]).unwrap();
+    assert_eq!(
+        shader.export_patches(),
+        Err(ContainerError::Truncated {
+            what: "export patch",
+            offset: past.into(),
+            len: PATCH_DWORDS as u64
+        })
+    );
+    let shader = evidence_of(&pixel_record(past - 1), &code, &[]).unwrap();
+    assert!(shader.export_patches().is_ok());
+
+    // A patch of no dwords, and one longer than a snippet.
+    let mut record = pixel_record(at);
+    put(&mut record, EXPORT_PATCH_DWORDS_AT, 0);
+    let shader = evidence_of(&record, &code, &[]).unwrap();
+    assert_eq!(shader.export_patches(), unexpected_patch(0));
+    let most = (EXPORT_SNIPPET_BYTES / DWORD as u64) as u32;
+    put(&mut record, EXPORT_PATCH_DWORDS_AT, most + 1);
+    let shader = evidence_of(&record, &code, &[]).unwrap();
+    assert_eq!(shader.export_patches(), unexpected_patch(most + 1));
+    put(&mut record, EXPORT_PATCH_DWORDS_AT, most);
+    let shader = evidence_of(&record, &code, &[]).unwrap();
+    assert!(shader.export_patches().is_ok());
+
+    // A record cut inside the table names what it cut.
+    let cut = |len: usize| {
+        let shader = evidence_of(&pixel_record(at)[..len], &code, &[]).unwrap();
+        match shader.export_patches() {
+            Err(ContainerError::Truncated { what, .. }) => what,
+            other => panic!("cut to {len:#x}: {other:?}"),
+        }
+    };
+    let snippets_end =
+        (EXPORT_TABLE_AT + SECOND_DWORD + EXPORT_FORMATS * EXPORT_SNIPPET_BYTES) as usize;
+    assert_eq!(cut(EXPORT_TABLE_AT as usize + 3), "export patch offset");
+    assert_eq!(
+        cut(snippets_end - EXPORT_SNIPPET_BYTES as usize + PATCH_DWORDS * DWORD - 1),
+        "export snippet"
+    );
+    // The last target's offset.
+    assert_eq!(
+        cut(PIXEL_RECORD_BYTES - EXPORT_SLOT_BYTES as usize + 3),
+        "export patch offset"
+    );
+    assert_eq!(
+        cut(EXPORT_PATCH_DWORDS_AT as usize + 3),
+        "export patch length"
+    );
+
+    // Another stage's record has no export table, and is logged whole.
+    let shader = read(&container_of(&fssm_with(
+        &[VERTEX_SLOT],
+        &pixel_record(at),
+        &code,
+        &[],
+    )))
+    .unwrap();
+    assert_eq!(shader.export_patches(), Ok(vec![]));
+    assert!(evidence_line(&shader).contains(&hex));
+}
+
+fn unexpected_patch(len: u32) -> Result<Vec<ExportPatch>, ContainerError> {
+    Err(ContainerError::Unexpected {
+        what: "export patch length",
+        found: len.into(),
+    })
+}
+
+#[test]
+fn a_container_without_the_kept_parts_or_block_says_so_and_still_reads() {
+    let shader = fssm(&[PIXEL_STAGE], &code(&[ENDPGM]));
+    let block = xbch(&shader, shader.len() as u64);
+    let part = dxil(&[(XDAT_PACKED_SHADER, &block)]);
+    let shader = read(&dxbc(&[(b"DXIL", &part)])).unwrap();
+    let evidence = &shader.evidence;
+    assert_eq!(
+        (
+            &evidence.same_in_all,
+            &evidence.psv0,
+            &evidence.isg1,
+            &evidence.osg1
+        ),
+        (&Ok(None), &Ok(None), &Ok(None), &Ok(None))
+    );
+    let line = evidence_line(&shader);
+    assert!(
+        line.ends_with("; no block 0x12; no PSV0; no ISG1; no OSG1"),
+        "{line}"
+    );
+    // A second block of the kept type is kept as an error; the program is
+    // still read.
+    let part = dxil(&[
+        (XDAT_PACKED_SHADER, &block),
+        (XDAT_SAME_IN_ALL, &[0; 16]),
+        (XDAT_SAME_IN_ALL, &[0; 16]),
+    ]);
+    let shader = read(&dxbc(&[(b"DXIL", &part)])).unwrap();
+    assert_eq!(shader.program, [ENDPGM]);
+    let second = ContainerError::Unexpected {
+        what: "a second row of a block's type",
+        found: 2,
+    };
+    assert_eq!(shader.evidence.same_in_all, Err(second));
+    let line = evidence_line(&shader);
+    assert!(
+        line.contains("; block 0x12 not read (a second row of a block's type is 0x2,"),
+        "{line}"
+    );
+    // A kept part's size past the container names the part.
+    let good = container(&[ENDPGM]);
+    let len = good.len() as u32;
+    let cut = read(&with_dword(good, b"ISG1", 4, len)).unwrap();
+    assert!(
+        matches!(
+            cut.evidence.isg1,
+            Err(ContainerError::Truncated {
+                what: "ISG1 part",
+                ..
+            })
+        ),
+        "{:?}",
+        cut.evidence.isg1
+    );
+    assert_eq!(cut.evidence.osg1, Ok(Some(vec![4; 6])));
+    // A part after the DXIL part whose offset runs past the container: the
+    // lookup of a part that is not there reaches it, the DXIL lookup not.
+    let mut two = dxbc(&[(b"DXIL", &part), (b"PRIV", &[2; 12])]);
+    let second_part = PART_COUNT_AT + 2 * DWORD;
+    two[second_part..second_part + DWORD].copy_from_slice(&u32::MAX.to_le_bytes());
+    let shader = read(&two).unwrap();
+    assert!(
+        matches!(
+            shader.evidence.psv0,
+            Err(ContainerError::Truncated {
+                what: "part header",
+                ..
+            })
+        ),
+        "{:?}",
+        shader.evidence.psv0
+    );
 }

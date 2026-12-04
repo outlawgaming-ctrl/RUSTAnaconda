@@ -5,7 +5,7 @@
 use anaconda_harness::require_game;
 use anaconda_pipeline::dxbc::{DXBC_TAG, PART_COUNT_AT};
 use anaconda_rdna::{Program, Wave};
-use anaconda_shader::container::read;
+use anaconda_shader::container::{evidence_line, read};
 use anaconda_shader::{lower, lower_lane, survey, Stop};
 use anaconda_wave::launch::{CROSSES_UNLAUNCHED, MASK_AS_NUMBER};
 use anaconda_wave::Error;
@@ -62,6 +62,14 @@ fn every_shader_container_in_the_executables_reads_and_decodes() {
             let found = survey(&shader.program);
             assert!(found.first_stops.len() <= stops, "container at {at:#x}");
             eprintln!("container at {at:#x}: survey: {found}");
+            // Every record seen names its own slot, and a pixel record's
+            // export table reads.
+            let evidence = &shader.evidence;
+            let stage = evidence.record_stage().map(usize::from);
+            assert_eq!(stage, Ok(shader.hardware_stage), "container at {at:#x}");
+            let patches = shader.export_patches();
+            assert!(patches.is_ok(), "container at {at:#x}: {patches:?}");
+            eprintln!("container at {at:#x}: {}", evidence_line(&shader));
             containers += 1;
         }
     }

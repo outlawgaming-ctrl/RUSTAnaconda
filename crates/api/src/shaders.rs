@@ -8,9 +8,10 @@
 //! made is given the number of its description (docs/shader-draw-form.md
 //! §9.5), shared by every pipeline described the same, and whether the host
 //! carries its blend, rasteriser and depth-stencil state (§9.9 step 9).
-//! With `ANACONDA_SHADER_SURVEY`, the first time a shader's code is seen
-//! it also gets a survey line: what it holds behind its first stops, in
-//! counts (§10).
+//! The first time a shader's code is seen it also gets a line of what its
+//! container says besides the code, as hex dwords (shader-resources.md
+//! PR 3, Q7); with `ANACONDA_SHADER_SURVEY`, a survey line before it too:
+//! what it holds behind its first stops, in counts (§10).
 
 use anaconda_measure::Hatch;
 use anaconda_memory::list as recorded;
@@ -112,19 +113,19 @@ pub(crate) fn title_write(address: u64, bytes: &[u8]) -> bool {
 static REPORTS: Mutex<BTreeMap<Vec<u8>, String>> = Mutex::new(BTreeMap::new());
 
 /// The line `reports` holds for `code`, made by `report` when it holds
-/// none; and `report`'s second line, the survey, only then. So a run's log
-/// has one survey line for each distinct shader, however many pipelines
-/// share it.
+/// none; and `report`'s other lines, the survey and the evidence, only
+/// then. So a run's log has them once for each distinct shader, however
+/// many pipelines share it.
 fn first_seen(
     reports: &mut BTreeMap<Vec<u8>, String>,
     code: Vec<u8>,
-    report: impl FnOnce(&[u8]) -> (String, Option<String>),
-) -> (String, Option<String>) {
+    report: impl FnOnce(&[u8]) -> (String, Vec<String>),
+) -> (String, Vec<String>) {
     match reports.entry(code) {
-        Entry::Occupied(seen) => (seen.get().clone(), None),
+        Entry::Occupied(seen) => (seen.get().clone(), Vec::new()),
         Entry::Vacant(new) => {
-            let (line, survey) = report(new.key());
-            (new.insert(line).clone(), survey)
+            let (line, first) = report(new.key());
+            (new.insert(line).clone(), first)
         }
     }
 }
@@ -140,18 +141,21 @@ fn surveyed() -> bool {
     })
 }
 
-/// The line for `stage`'s code in title memory; and, in a run that surveys
-/// its shaders, the first time that code is seen, the line of its survey
-/// (docs/shader-draw-form.md §10).
-fn of_code(stage: Stage, address: u64, len: u64) -> (String, Option<String>) {
+/// The line for `stage`'s code in title memory; and, the first time that
+/// code is seen, the lines that go before it: in a run that surveys its
+/// shaders, its survey (docs/shader-draw-form.md §10), then its evidence.
+fn of_code(stage: Stage, address: u64, len: u64) -> (String, Vec<String>) {
     let code = title_bytes(address, len);
-    let (outcome, survey) = code.map_or(("no readable code".to_string(), None), |code| {
+    let (outcome, first) = code.map_or(("no readable code".to_string(), Vec::new()), |code| {
         let mut reports = REPORTS.lock().unwrap_or_else(PoisonError::into_inner);
         first_seen(&mut reports, code, |code| report(code, surveyed()))
     });
+    let first = first.into_iter();
     (
         format!("{stage:?} shader of {len:#x} bytes at {address:#x}: {outcome}"),
-        survey.map(|survey| format!("{stage:?} shader of {len:#x} bytes: {survey}")),
+        first
+            .map(|line| format!("{stage:?} shader of {len:#x} bytes: {line}"))
+            .collect(),
     )
 }
 
@@ -183,9 +187,10 @@ pub(crate) fn of_stream(address: u64, size: u64) -> (Vec<String>, Option<recorde
                 stage,
                 code: Some(code),
             } => {
-                let (line, survey) = of_code(*stage, code.address, code.len);
-                // The survey first: it is the shader's first line in the log.
-                lines.extend(survey);
+                let (line, first) = of_code(*stage, code.address, code.len);
+                // The first-seen lines first: they open the shader's mention
+                // in the log.
+                lines.extend(first);
                 lines.push(line);
                 match stage {
                     // The console's own record stands where the vertex
@@ -381,12 +386,12 @@ pub(crate) fn of_compute(description: &[u8]) -> String {
     };
     let code = field(COMPUTE_CODE_AT).zip(field(COMPUTE_CODE_AT + 8));
     let (address, len) = code.unwrap_or_default();
-    let (line, survey) = of_code(Stage::Compute, address, len);
-    // shortcut: the caller logs the one line it is given, so the survey
-    // goes out here under the caller's tag; return both lines and print
+    let (line, first) = of_code(Stage::Compute, address, len);
+    // shortcut: the caller logs the one line it is given, so the first-seen
+    // lines go out here under the caller's tag; return them all and print
     // them at the caller when the device module is next changed.
-    if let Some(survey) = survey {
-        eprintln!("[shader] {survey}");
+    for first in first {
+        eprintln!("[shader] {first}");
     }
     line
 }
@@ -456,15 +461,15 @@ pub(crate) mod tests {
         let mut made = 0;
         let mut report = |code: &[u8]| {
             made += 1;
-            (format!("line {code:?}"), Some("survey".to_string()))
+            (format!("line {code:?}"), vec!["survey".to_string()])
         };
         let first = first_seen(&mut reports, vec![1], &mut report);
-        assert_eq!(first, ("line [1]".to_string(), Some("survey".to_string())));
+        assert_eq!(first, ("line [1]".to_string(), vec!["survey".to_string()]));
         // Seen again: the same line, no second survey, nothing lowered.
         let again = first_seen(&mut reports, vec![1], &mut report);
-        assert_eq!(again, ("line [1]".to_string(), None));
+        assert_eq!(again, ("line [1]".to_string(), vec![]));
         let other = first_seen(&mut reports, vec![2], &mut report);
-        assert_eq!(other.1, Some("survey".to_string()));
+        assert_eq!(other.1, ["survey"]);
         assert_eq!(made, 2);
     }
 
