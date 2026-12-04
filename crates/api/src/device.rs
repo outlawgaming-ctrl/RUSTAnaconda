@@ -1250,6 +1250,10 @@ extern "win64" fn copy_into_subresource(
 /// texel (x, y) in the packed rows, the layout `copy_into_subresource`
 /// writes, so the title reads back what it wrote. A 3D texture's `slice` is
 /// its layer. Other planes and the 64 KiB tiled mode answer 0, counted.
+/// Each argument is read as 32 bits: the title passes 32-bit values, and
+/// a register's upper half is then whatever was left there (run 93: slice
+/// 0x1_0000_0000 for slice 0, the answer 0, then a read through a bad
+/// pointer in the caller).
 extern "win64" fn texel_offset(
     this: *const TextureComputer,
     plane: u64,
@@ -1258,6 +1262,7 @@ extern "win64" fn texel_offset(
     y: u64,
     slice: u64,
 ) -> u64 {
+    let [plane, mip, x, y, slice] = [plane, mip, x, y, slice].map(|v| u64::from(v as u32));
     // SAFETY: an object `xg_create_texture_computer` made.
     let desc = Description::from_bytes(unsafe { &(*this).desc });
     let rows = match (Layout::from_field(desc.layout), texel(desc.format)) {
@@ -2534,6 +2539,12 @@ mod tests {
             2 * slice + 128 * 64 * 4 + (64 + 1) * 4
         );
         assert_eq!(offset(computer, 0, 2, 0, 0, 0), 0, "no mip 2");
+        // Upper halves left in the registers are not part of the values.
+        let junk = 1 << 32;
+        assert_eq!(
+            offset(computer, junk, junk | 1, junk | 1, junk | 1, junk | 2),
+            2 * slice + 128 * 64 * 4 + (64 + 1) * 4
+        );
     }
 
     #[test]
