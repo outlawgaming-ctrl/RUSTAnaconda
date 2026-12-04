@@ -466,7 +466,7 @@ signature. The console queue is already known to differ: its `Signal`,
 and the list's reset is at slot 139. So the console interfaces insert
 methods, and a shift may start at any slot.
 
-A list, queue or allocator method is served only when all four hold:
+A list, queue, allocator or device method is served only when all four hold:
 
 1. The call site's code shows which registers and stack words the title
    sets, and whether it tests the result.
@@ -477,12 +477,14 @@ A list, queue or allocator method is served only when all four hold:
    (counted, `E_NOTIMPL`), as today.
 4. The method's effect is real, or its drop is counted by a `Hatch`.
 
-Served so far (§9.9 step 5), each settled by run 62 with its call site
-read in run 63, run 68 or run 69:
+Served so far (§9.9 steps 5 and 11), each with its call site read in
+run 63, run 68, run 69 or run 78:
 
 | Slot | Signature |
 |---|---|
-| list 12 | `DrawInstanced(u32 vertices, u32 instances, u32 start vertex, u32 start instance)`; call site read in run 69; nothing replays yet, so each recorded draw counts `Hatch::DrawDropped` |
+| list 12 | `DrawInstanced(u32 vertices, u32 instances, u32 start vertex, u32 start instance)`; call site read in run 69; a recorded draw that is not made counts `Hatch::DrawDropped` when its list is executed, or at the list's reset when no execute took it |
+| list 14 | `Dispatch(u32 x, u32 y, u32 z)`; call site read in run 78: one vtable call site, a wrapper every caller goes through, which passes three 32-bit registers and no stack word, and whose callers cannot read a result; each count must be 1 to 65535; recorded as work and refused at replay, counted `Hatch::DrawDropped` as a draw is |
+| list 20 | `IASetPrimitiveTopology(u32 topology)`; call site read in run 78: one register, a zero-extended byte; served for the two values with logged calls only, a triangle list and the console's rectangle list (the console GPU's own primitive number, passed through); a call with any other value stays unserved and records that no topology is set, so no replayed draw uses the one set before it |
 | list 21 | `RSSetViewports(u32 count, *const D3D12_VIEWPORT)` |
 | list 22 | `RSSetScissorRects(u32 count, *const RECT)` |
 | list 23 | `OMSetBlendFactor(*const [f32; 4])` |
@@ -490,9 +492,13 @@ read in run 63, run 68 or run 69:
 | list 32 | `SetDescriptorHeaps(u32 count, *const *heap)` (PC slot 28); call site read in run 68 |
 | list 33 | `SetComputeRootSignature(root signature object)` (PC slot 29); call site read in run 68 |
 | list 34 | `SetGraphicsRootSignature(root signature object)` (PC slot 30); call site read in run 68 |
+| list 35 | `SetComputeRootDescriptorTable(u32 index, u64 GPU descriptor handle)` (PC slot 31); call site read in run 78: one call, reached by two paths, the index a zero-extended byte, the handle a full 64-bit value, no other argument; the same function binds root views and constants through other slots, which tells the table from them; the index must be below 64 and, as a host-side guard, the table's first descriptor readable |
+| list 44 | a graphics root view, `(u32 index, u64 GPU virtual address)`; call site read in run 78: two arguments, the third register and the stack are leftovers; which kind of view it is (PC slot 40 would be a shader resource view) is the root signature's to say and is not proven, and the view's size is not passed, so the command is kind-neutral and a draw with one bound is refused; the index must be below 64 and the address not null |
 | list 48 | `IASetVertexBuffers(u32 start, u32 count, *const D3D12_VERTEX_BUFFER_VIEW)` (PC slot 44); call site read in run 69, which always starts at slot 0 and passes at least one packed view, so only that form is served |
 | list 50 | `OMSetRenderTargets(u32 count, *const CPU handle, BOOL single range, *const CPU handle or null)` (PC slot 46) |
 | list 52 | `ClearRenderTargetView(CPU handle by value, *const [f32; 4], u32 rects, *const RECT)` (PC slot 48); call site read in run 68, which passes no rectangle, so only a whole-target clear is served |
+| queue 35 | the console's execute, `(u32 count, *const *list, u64 frame token, u32 flags)`, the flags a dword on the stack; both call sites read (run 63 and run 78) and both logged; served for the form of the site that submits a frame's lists only: its flags, 1 to 256 lists made here, none twice, and a frame token device method 80 handed out; the other site's form (other flags, a list no served method records) stays unserved |
+| device 70 | a buffer view at an address, `(*const D3D12_RESOURCE_DESC, *const view description, *mut descriptor)`, no stack argument; two call sites read in run 78, a third at load is not; served for the two forms those sites build only: a structured view and a raw view of dwords over a plain buffer, the elements filling the buffer, the buffer's bytes readable (at most 64 KiB) and the descriptor writable; the host writes its own 32-byte record into the descriptor, and each view made counts `Hatch::GraphicsNotServed` until a root table is decoded; the first four served calls, and each served call of a frame logged in order, name their callers, so a run shows a call from the unread site that passed the checks |
 
 Call-site notes, run logs and argument values stay out of git (DATA-RULES).
 Code and docs cite run numbers, slot numbers and proven signatures only. A
@@ -516,8 +522,8 @@ still not served until its call site is read (§9.2 item 1). From slot 32 to
 | Slot | PC method (same slot; N−4 from 32 to 52) | Evidence (run 59 first call; run 62) | What settles it |
 |---|---|---|---|
 | list 12 | `DrawInstanced` | fits, three of four words seen; run 62 logged all four words of every call: one value set only, three a frame, full-screen passes, one call site; no scene draw seen; **proven by run 69 call site**: `(u32 vertices, u32 instances, u32 start vertex, u32 start instance)`, the start instance a dword on the stack | Served. Whether it carries the scene's draws. |
-| list 14 | `Dispatch` | fits for two words; third unconfirmed; run 62: one value set and one call site, once a frame | Call site. Four calls. |
-| list 20 | `IASetPrimitiveTopology` | fits, rdx only; run 62: one of its two values is outside the PC enum, so the range test fails until a console mapping is known; run 68 read the call site: it sets rdx only, not proven while that value has no mapping | A console mapping for the value outside the enum. |
+| list 14 | `Dispatch` | fits for two words; third unconfirmed; run 62: one value set and one call site, once a frame; **proven by run 78 call site**: `(u32 x, u32 y, u32 z)`, the three registers passed straight through one wrapper; one of the wrapper's many callers is logged | Served. A call with other counts. Whether anything calls the slot without the wrapper. |
+| list 20 | `IASetPrimitiveTopology` | fits, rdx only; run 62: one of its two values is outside the PC enum; run 68 read the call site: it sets rdx only; **proven by run 78 call site**: the title's own table for the inline form maps the value outside the PC enum to the console GPU's rectangle list, and the vertices of the draws under it are three corners of a rectangle | Served for the two logged values. How the console GPU places the fourth corner is inferred, not seen in a picture, so a draw under the rectangle list is refused at replay. |
 | list 21 | `RSSetViewports` | **settled by run 62**: `(u32 count, *const D3D12_VIEWPORT)` | Served; call site read in run 63. |
 | list 22 | `RSSetScissorRects` | **settled by run 62**: `(u32 count, *const RECT)` | Served; call site read in run 63. |
 | list 23 | `OMSetBlendFactor` | **settled by run 62**: `(*const [f32; 4])` | Served; call site read in run 63. |
@@ -526,18 +532,19 @@ still not served until its call site is read (§9.2 item 1). From slot 32 to
 | list 32 | PC 28 `SetDescriptorHeaps` | **settled by run 62**: `(u32 count, *const *heap)`; **proven by run 68 call site** | Served. |
 | list 33 | PC 29 `SetComputeRootSignature` | **settled by run 62**: `(root signature object)`; **proven by run 68 call site** | Served. No dispatch is served, so nothing reads it yet. |
 | list 34 | PC 30 `SetGraphicsRootSignature` | **settled by run 62**: `(root signature object)`; **proven by run 68 call site** | Served. |
-| list 35 | PC 31 `SetComputeRootDescriptorTable` | open: `(u32, u64)` fits a root table, CBV, SRV or UAV alike | The root signature's parameter types, or the call site. |
-| list 36 | PC 32 `SetGraphicsRootDescriptorTable` | **settled by run 62**: `(u32 index, u64 GPU descriptor handle)`; run 68 read one call site, not proven: a second call site is not logged and sets no visible index, and the handle's place in the bound heaps is not known | The second call site. Whether the handle lies in a bound heap. The root signature's parameter types. |
-| list 44 | PC 40 `SetGraphicsRootShaderResourceView` | open: `(u32, u64)` fits a root table, CBV, SRV or UAV alike; a third register is unexplained | The root signature's parameter types, or the call site. |
+| list 35 | PC 31 `SetComputeRootDescriptorTable` | `(u32, u64)` fits a root table, CBV, SRV or UAV alike; **proven by run 78 call site**: `(u32 index, u64 GPU descriptor handle)`; the title builds the table behind the handle, and binds root views and constants through other slots in the same function | Served. The root signature's parameter types. What the descriptors behind the handle hold. |
+| list 36 | PC 32 `SetGraphicsRootDescriptorTable` | **settled by run 62**: `(u32 index, u64 GPU descriptor handle)`; run 78 read both call sites: the same three arguments at each, the index set before the second site's call; not proven: every logged call comes from the first site (§9.2 item 2), and the size and layout of the table behind the handle are not known | A logged call from the second call site. The table's descriptor count and layout. The root signature's parameter types. |
+| list 44 | PC 40 `SetGraphicsRootShaderResourceView` | `(u32, u64)` fits a root table, CBV, SRV or UAV alike; **proven by run 78 call site**: `(u32 index, u64 GPU virtual address)`, the third register a leftover; the kind of view is not proven | Served as a kind-neutral root view. The root signature's parameter types, which give the kind. The view's byte size, which is not an argument. |
 | list 47 | PC 43 `IASetIndexBuffer` | open: it only ever passed a null view, which fits other one-argument methods too; run 68 read the call site, not proven: the non-null path's view is built outside the window read | The code that builds the view. A call with a view. |
 | list 48 | PC 44 `IASetVertexBuffers` | **settled by run 62**: `(u32 start, u32 count, *const D3D12_VERTEX_BUFFER_VIEW)`; **proven by run 69 call site**: one call site, start always 0, the count is the number of non-null views, packed with no gap, never 0 at the call | Served, start-0 form only. |
 | list 50 | PC 46 `OMSetRenderTargets` | **settled by run 62**: `(u32 count, *const CPU handle, BOOL single range, *const CPU handle or null)` | Served; call site read in run 63. What the descriptors behind the handles are. |
 | list 52 | PC 48 `ClearRenderTargetView` | **settled by run 62**: `(CPU handle by value, *const [f32; 4], u32 rects, *const RECT)`; **proven by run 68 call site** (no rectangles passed) | Served, whole-target form only. A call with rectangles. |
 | list 70, 71, 72, 74, 75 | meta command names (70, 71), `BuildRaytracingAccelerationStructure` (72), `CopyRaytracingAccelerationStructure` (74), `SetPipelineState1` (75) | do not fit as logged; candidates like the rest. The title uses ray tracing: `bvh.rs` serves the prebuild sizes of its structure builder. | Call site and four calls. For 72 and 74: the bytes behind the pointers read as build inputs or as structure addresses. For 75: the object kind of the pointer. Call order in a frame. |
-| list 126, 131, 132, 142, 146 | none (the PC list ends at slot 85 in `windows` 0.61.3) | console only; run 62: 146 has the PC `Barrier` group shape and comes before every draw and the dispatch, likely, not settled; run 68 read its call site, not proven: the barrier records behind the groups are not logged; 131 and 132 are called at load only; 126 is called once a frame with a struct argument | Call site, bytes behind pointers, call order. |
+| list 126, 131, 132, 142, 146 | none (the PC list ends at slot 85 in `windows` 0.61.3) | console only; run 62: 146 has the PC `Barrier` group shape and comes before every draw and the dispatch, likely, not settled; run 68 and run 78 read its call site: `(u32 group count, *const group)`, no other argument; not proven: the barrier records behind the groups are not logged, their value ranges are not known, and a second call site is not logged; 131 and 132 are called at load only; 126 is called once a frame with a struct argument | Call site, bytes behind pointers, call order. For 146: the bytes of the records behind each group, from four calls of two frames. |
 | queue 31 | none | console only; a few calls, all before the counted frames, on another queue and thread (run 60) | Call site. |
 | queue 32 | none | console only; once a frame in run 58 | Bytes behind both pointers. |
-| queue 35 | none (PC `ExecuteCommandLists` is slot 10) | rdx, r8 fit (count, lists); more than once a frame, several lists in all (run 60); unproven | The array's entries equal list `this` values in the trace (read from the printed bytes). The third and later words. |
+| queue 35 | none (PC `ExecuteCommandLists` is slot 10) | rdx, r8 fit (count, lists); more than once a frame, several lists in all (run 60); **proven by run 78 call site**: `(u32 count, *const *list, u64 frame token, u32 flags)`; the array's entries are list objects of the same trace; both call sites are logged | Served for the form that submits a frame's lists. What the flags mean. What the other site's load-time list holds. |
+| device 70 | none | console only; twice a frame; **proven by run 78 call sites** for the buffer form: `(*const resource description, *const view description, *mut descriptor)` | Served for the two forms read. The structured form rests on three logged calls from one call site, fewer than the four the rule asks when taken alone; the method has seven from two sites. The console's format code of the raw form is checked only as not zero: the one value the site passes is a run's value and is not in the repository. The third call site, at load. The console's own descriptor layout, and whether title code reads a descriptor other than to copy it. |
 | allocator 8 | `Reset` | unknown | Call site sets no argument. |
 | allocator 9 | none | console only | Call site. |
 
@@ -545,12 +552,11 @@ Run 62 found heaps, root signatures and render targets at console slots
 32, 33, 34 and 50, four slots after the PC's. It saw no call at the PC
 slots of the indexed draw (13), the descriptor heaps (28), the root
 signature (30), the index buffer (43) or the render targets (46), nor at
-queue slots 10 and 12. Slots 35, 44 and 47 stay open: the shape of 35 and
-44 cannot tell a root table from a root view, and 47 has only ever passed
-a null view. Slots 14 and 24 are likely but not settled; run 69's call
-site proved slot 12. Slot 20 is
-likely except for one value outside the PC topology enum, which needs a
-mapping. No draw is
+queue slots 10 and 12. Slot 47 stays open: it has only ever passed a null view. Slot 24 is likely
+but not settled. Run 69's call site proved slot 12, and run 78's proved
+slots 14, 20, 35 and 44, queue slot 35 and device slot 70; it read slots
+36 and 146 too and did not prove them. The kind of view slot 44 binds
+stays open. No draw is
 replayed before the target binding's call site is read.
 
 ### 9.4 Evidence step
@@ -631,9 +637,10 @@ and no list field set, so no command copies fields.
   payloads. A variant is added once a run settles its method's signature on
   the trace side (§9.3); serving it still waits for the call site (§9.2
   item 1). `Bound` folds commands into the draw state (pipeline,
-  viewport, scissor, root arguments, targets). It holds no topology yet:
-  the topology slot is not settled, so it has no command. It is the only
-  state fold, and replay uses it. The pipeline command carries whether the
+  viewport, scissor, root arguments, targets, topology) and the compute
+  root tables. A root parameter index holds the last table or view bound
+  there, and a different root signature drops its root arguments. It is
+  the only state fold, and replay uses it. The pipeline command carries whether the
   host carries its state, set by the api side from the description at bind.
   `NoPipeline` records slot 25 called with a pipeline that has no
   description number, or with no pipeline object: the call stays unserved,
@@ -664,9 +671,14 @@ and no list field set, so no command copies fields.
   (built, §9.9 step 3).
 - Recording is on only when the run's GPU says it replays lists. Otherwise
   every handler falls to `unserved`: the old path, with the old counts.
-- While nothing replays, each recorded draw or dispatch counts
-  `Hatch::DrawDropped`. Methods with no real effect yet (clears, queries,
-  copies) stay unserved.
+- Each recorded draw or dispatch that is not made counts
+  `Hatch::DrawDropped` once: when the queue's execute hands its list to
+  the replayer and the replayer refuses it, or at the list's reset when no
+  execute took it. Work recorded after the list's last execute is counted
+  at the reset too. A list executed twice before a reset would count its
+  refused work twice; no logged run does that. Work in a list that is
+  neither executed nor reset before the run ends is not counted. Methods with no real effect
+  yet (queries, copies) stay unserved.
 
 ### 9.6 Replay
 
@@ -704,10 +716,15 @@ method is proven.
   `draw_refusal` refuses, one with no viewports, scissors or blend factor
   set in its list, and one whose payload is unreadable, ragged, empty, over
   D3D12's count caps, or holds a viewport or rectangle D3D12 does not take
-  (the bytes are the title's). A single range of more than one target is
+  (the bytes are the title's). It refuses a draw with no topology set in
+  its list, and by its own reason a draw under the console's rectangle
+  list: D3D12 has none, and drawn as triangles it would cover half of each
+  rectangle. It refuses a draw with a graphics root view bound, whose kind
+  and size are not recorded, and every dispatch. A single range of more
+  than one target is
   refused: only the api side knows the heap's increment.
 - What a recording cannot name yet comes from a resolver (`Resolve`): the
-  topology, the host pipeline for a description number, the host view
+  host pipeline for a description number, the host view
   behind a title handle, and the four buffers of the draw root signature.
   Every answer defaults to none, and a run uses `Unproven`, which answers
   none: no draw and no clear is made in a run. D3D12 checks nothing a
@@ -788,8 +805,18 @@ method is proven.
 - Whether slot 12 carries the scene's draws, and how many a frame makes.
   Run 69 proved its signature; it never saw the indexed draw (slot 13)
   called.
-- Where index buffers are bound, and whether slots 35 and 44 bind root
-  tables or root views.
+- Where index buffers are bound, and which kind of root view slot 44
+  binds.
+- How the console GPU makes the fourth corner of a rectangle list. Two
+  dumped draws fit the fourth corner as first plus third minus second
+  vertex; no picture has shown it.
+- What the 32-byte descriptors the title builds hold, whether title code
+  reads one other than to copy it, and where the third call site of
+  device method 70 gets its arguments.
+- What the flags of the queue's execute mean, and whether a batch is ever
+  sent with no frame token.
+- Whether any code calls list slot 14, 20, 35 or 44 from a call site that
+  was not read.
 - How the list's slots shift above slot 52.
 - How the launch block is filled beyond the three registers §4 names.
 - Whether one memory region for each draw is enough.
@@ -802,8 +829,8 @@ method is proven.
 
 ### 9.9 Order of changes
 
-This is a plan. Changes 1, 3, 4, 6, 9 and 10 are built, and change 5 for
-eleven slots. Each later change may be altered by what the runs before it show.
+This is a plan. Changes 1, 3, 4, 6, 9 and 10 are built, change 5 for
+fifteen list slots and one device slot, and the hand-over of change 11. Each later change may be altered by what the runs before it show.
 Runs happen on the owner's machine, and their logs stay out of git.
 
 1. **Trace (this change).** The unserved logger is widened as §9.4 says. The
@@ -838,8 +865,8 @@ Runs happen on the owner's machine, and their logs stay out of git.
    command copies fields.
    `GpuMemory::replays_lists` is added and answers false. No api edits.
    Proof: compiled and unit tested. Not run in the game.
-5. **List handlers (built for slots 12, 21, 22, 23, 25, 32, 33, 34, 48,
-   50 and 52).** A child
+5. **List handlers (built for slots 12, 14, 20, 21, 22, 23, 25, 32, 33,
+   34, 35, 44, 48, 50 and 52).** A child
    module of the device module (`device/list.rs`) holds the typed list and
    the proven state methods; the device module's close and reset handlers
    keep the recording and clear it. `ANACONDA_DRAW_REPLAY` is registered
@@ -854,11 +881,18 @@ Runs happen on the owner's machine, and their logs stay out of git.
    whole-target clear only, the one form run 68's call site passes; slot
    48 is served from start slot 0 with 1 to 32 views only, the one form
    run 69's call site passes. Slot 12 records each draw as a `Draw`
-   command; nothing hands a recording to the replayer until step 11, so
-   each recorded draw is dropped and counts `Hatch::DrawDropped`. Not served: slot 13, the
-   indexed draw, which run 69 never saw called; slot 36, whose run 68
-   call-site read did not prove it; slots 20, 24, 47 and 146, which run 68
-   also did not prove; and every slot §9.3 leaves open. The pipeline
+   command. Run 78's call sites added four slots: 14 records a `Dispatch`
+   whose three counts are each 1 to 65535; 20 records a `Topology` for a
+   triangle list or the console's rectangle list and leaves every other
+   value unserved; 35 records a `ComputeRootTable` and 44 a kind-neutral
+   `GraphicsRootView`, each with an index below 64. The same run proved
+   device method 70 for two buffer view forms: the checks and the host's
+   32-byte record are pure (`anaconda_memory::list::view`), the handler
+   is the device module's `view` child, and it is served only while lists
+   are recorded. Not served: slot 13, the
+   indexed draw, which run 69 never saw called; slots 36 and 146, whose
+   run 78 call-site reads did not prove them; slots 24 and 47, which run
+   68 did not prove; and every slot §9.3 leaves open. The pipeline
    command carries whether the host carries the pipeline's state (step 9).
    A pipeline with no description
    number (a compute pipeline, or a graphics pipeline whose draw entries
@@ -879,6 +913,8 @@ Runs happen on the owner's machine, and their logs stay out of git.
    render targets' count, handles and depth. Each list is cut at 16
    elements and the rest counted. Root tables read "not recorded", because
    slot 36 is not served, so the bytes behind table values are not logged.
+   Three lines follow the targets: the topology, the graphics root views
+   and the compute root tables.
    Addresses are logged as numbers: no helper on the recording side names
    the region an address lies in. Proof: compiled and unit tested. Not run
    in the game. A run in the game answers the target binding for each
@@ -934,11 +970,11 @@ Runs happen on the owner's machine, and their logs stay out of git.
     clears made, those refused by reason, and the draws that waited for a
     compile. The d3d12 replayer is owned by `TitleHeaps` and keeps the
     `GpuContext` alive (§9.6). Limits:
-    - Nothing calls `execute` until step 11, so the api's count of each
-      recorded draw as `Hatch::DrawDropped` stays the only counter, and
-      the run summary prints no waited count yet.
-    - In a run the resolver is `Unproven`. Every draw is refused, first for
-      its topology (the topology slot is not settled); behind that, no host
+    - The queue's execute calls `execute` (step 11). The run summary
+      prints no waited count yet.
+    - In a run the resolver is `Unproven`. Every draw is refused: one with
+      no topology set, under the rectangle list or with a root view bound
+      by the decode; behind that, no host
       pipeline is looked up by description number, no view creation is
       served, so no handle names a host view, and the memory, launch and
       stop buffers are not built (steps 7, 8 and 12). Every clear is
@@ -948,7 +984,8 @@ Runs happen on the owner's machine, and their logs stay out of git.
       yet.
     - `frame` answers none.
     - The WARP test replays two hand-built lists through a test resolver:
-      one clear and one point draw are made, and it checks the pixels, the
+      one clear and one triangle list draw are made, a triangle over each
+      of three pixels, and it checks the pixels, the
       marker each stage writes to its own stops buffer, each refusal's
       reason, and that the fence wait happened inside `execute`. It runs
       with the debug layer off, so it does not prove the calls valid to
@@ -958,11 +995,31 @@ Runs happen on the owner's machine, and their logs stay out of git.
     turn to see its test fail. Clippy ran on Linux, and for the Windows
     target by cross-check. The WARP test is compiled only; it runs on
     Windows CI. Not run in the game.
-11. **Queue execute.** The handler has a pure core, tested with a fake
+11. **Queue execute (the hand-over is built).** Run 78 proved queue slot
+    35. The device module's `queue` child serves the form that submits a
+    frame's lists: it checks the queue, the flags, the frame token and
+    every list pointer by its vtable, refuses a list named twice, locks
+    the lists in the title's order and hands their recordings to
+    `GpuMemory::execute`. Each draw and dispatch the answer counts as
+    refused counts `Hatch::DrawDropped` there, and the api no longer
+    counts a draw when it is recorded; a recording reset before any
+    execute took it counts its draws and dispatches at the reset. A
+    refused clear counts nothing until the owner decides its hatch. The
+    core is tested with a fake `GpuMemory`. Compiled and unit tested, each
+    guard removed in turn to see its test fail. Not run in the game. In a
+    run the resolver is still `Unproven`, so nothing is made. The rest of
+    this step is not built: the gate, the pipelines by description
+    number, the waited count in the summary and the real queue wait.
+    The plan for them: the handler has a pure core, tested with a fake
     `GpuMemory`. Its gate, before any resolver but `Unproven` runs in a
     title: a list call that was not recorded marks the recording, a failed
     check in a served slot included, and a draw or clear after the mark is
-    refused.
+    refused. Until then a refused slot 44 call leaves the root view before
+    it, or none, bound; only slots 20 and 25 record their own unset.
+    Also before such a resolver: the decode compares the topology slot 20
+    set with the pipeline description's topology type and refuses a draw
+    whose two differ. No run has shown the type of a triangle-list draw's
+    pipeline, so the pairs are not known yet.
     It maps description numbers to host pipelines, made at first use. It
     turns `execute`'s numbers into hatches: each refused draw counts
     `Hatch::DrawDropped` in place of the api's count at record time; which

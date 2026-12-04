@@ -12,7 +12,9 @@
 //! `GetCustomHeapProperties`, and slot 73 the console's command list
 //! creation, which takes a 16-byte description. A command list serves
 //! `Close` (slot 9), its reset (slot 139) and, while lists are recorded,
-//! the state methods of the `list` module. Run 26's showed slots 78 and 79
+//! the state methods of the `list` module; the queue then serves its
+//! execute (slot 35, the `queue` module) and the device its buffer view at
+//! an address (slot 70, the `view` module). Run 26's showed slots 78 and 79
 //! set the frame interval and schedule frame events; both are taken. Run
 //! 27's showed slot 15 is
 //! `GetDescriptorHandleIncrementSize`, as on the PC. Run 30's showed slot
@@ -48,7 +50,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 mod list;
+mod queue;
 mod trace;
+mod view;
 
 const S_OK: u32 = 0;
 const E_NOTIMPL: u32 = 0x8000_4001;
@@ -165,6 +169,13 @@ const COMPLETED_VALUE_ADDRESS: usize = 12;
 const QUEUE_SIGNAL: usize = 16;
 const QUEUE_WAIT: usize = 17;
 const GET_TIMESTAMP_FREQUENCY: usize = 18;
+/// The console queue's execute, `(u32 count, *const *list, u64 frame
+/// token, u32 flags)` (run 78; the `queue` module).
+const EXECUTE_COMMAND_LISTS: usize = 35;
+/// The console device's buffer view at an address, `(*const resource
+/// description, *const view description, *mut descriptor)` (run 78; the
+/// `view` module).
+const CREATE_BUFFER_VIEW: usize = 70;
 /// A console device method that gives an object (run 40's call site:
 /// `(0, 0, 0, 2, out)`); the title breaks when it fails.
 const DEVICE_80: usize = 80;
@@ -195,6 +206,10 @@ const CLOSE: usize = 9;
 /// `DrawInstanced(u32 vertices, u32 instances, u32 start vertex, u32 start
 /// instance)` (run 69).
 const DRAW_INSTANCED: usize = trace::DRAW_LIKE;
+/// `Dispatch(u32 x, u32 y, u32 z)` (run 78).
+const DISPATCH: usize = 14;
+/// `IASetPrimitiveTopology(u32 topology)` (run 78).
+const IA_SET_PRIMITIVE_TOPOLOGY: usize = 20;
 /// `RSSetViewports(u32 count, *const D3D12_VIEWPORT)`.
 const RS_SET_VIEWPORTS: usize = 21;
 /// `RSSetScissorRects(u32 count, *const RECT)`.
@@ -215,6 +230,11 @@ const SET_DESCRIPTOR_HEAPS: usize = 32;
 const SET_COMPUTE_ROOT_SIGNATURE: usize = 33;
 /// `SetGraphicsRootSignature(root signature object)`, PC slot 30 (run 68).
 const SET_GRAPHICS_ROOT_SIGNATURE: usize = 34;
+/// `SetComputeRootDescriptorTable(u32 index, u64 GPU descriptor handle)`,
+/// PC slot 31 (run 78).
+const SET_COMPUTE_ROOT_DESCRIPTOR_TABLE: usize = 35;
+/// A graphics root view, `(u32 index, u64 GPU virtual address)` (run 78).
+const SET_GRAPHICS_ROOT_VIEW: usize = 44;
 /// `ClearRenderTargetView(CPU handle, *const [f32; 4], u32 rects, *const
 /// RECT)`, PC slot 48 (run 68).
 const CLEAR_RENDER_TARGET_VIEW: usize = 52;
@@ -1483,6 +1503,7 @@ const fn device_vtable() -> Vtable {
     v.0[GET_DESCRIPTOR_HANDLE_INCREMENT_SIZE] = get_descriptor_handle_increment_size as *const ();
     v.0[SCHEDULE_FRAME_EVENT] = schedule_frame_event as *const ();
     v.0[DEVICE_80] = device_80 as *const ();
+    v.0[CREATE_BUFFER_VIEW] = view::create_buffer_view as *const ();
     v.0[CREATE_PIPELINE_STATE] = create_pipeline_state as *const ();
     v.0[CREATE_PIPELINE_STATE_STREAM] = create_pipeline_state_stream as *const ();
     v
@@ -1493,6 +1514,7 @@ const fn queue_vtable() -> Vtable {
     v.0[QUEUE_SIGNAL] = queue_signal as *const ();
     v.0[QUEUE_WAIT] = queue_wait as *const ();
     v.0[GET_TIMESTAMP_FREQUENCY] = get_timestamp_frequency as *const ();
+    v.0[EXECUTE_COMMAND_LISTS] = queue::execute_command_lists as *const ();
     v
 }
 
@@ -1543,6 +1565,10 @@ const fn list_vtable() -> Vtable {
     v.0[SET_COMPUTE_ROOT_SIGNATURE] = list::set_compute_root_signature as *const ();
     v.0[SET_GRAPHICS_ROOT_SIGNATURE] = list::set_graphics_root_signature as *const ();
     v.0[CLEAR_RENDER_TARGET_VIEW] = list::clear_render_target_view as *const ();
+    v.0[DISPATCH] = list::dispatch as *const ();
+    v.0[IA_SET_PRIMITIVE_TOPOLOGY] = list::set_primitive_topology as *const ();
+    v.0[SET_COMPUTE_ROOT_DESCRIPTOR_TABLE] = list::set_compute_root_descriptor_table as *const ();
+    v.0[SET_GRAPHICS_ROOT_VIEW] = list::set_graphics_root_view as *const ();
     v
 }
 
@@ -1735,6 +1761,46 @@ mod tests {
             unsafe { (*b.cast::<Object>()).vtable },
             &VTABLES[QUEUE_KIND]
         ));
+    }
+
+    /// A GPU that only says whether it replays lists.
+    #[derive(Debug)]
+    pub(super) struct Replays(pub(super) bool);
+
+    impl anaconda_memory::GpuMemory for Replays {
+        fn commit(&self, _address: u64, _len: u64) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn replays_lists(&self) -> bool {
+            self.0
+        }
+    }
+
+    /// A run with `gpu`, and its hatches.
+    pub(super) fn run(
+        gpu: Option<Replays>,
+    ) -> (
+        anaconda_native::RunContext,
+        std::sync::Arc<anaconda_measure::HatchTally>,
+    ) {
+        use std::sync::Arc;
+        let hatches = Arc::new(anaconda_measure::HatchTally::new());
+        let gpu = gpu.map(|gpu| Arc::new(gpu) as Arc<dyn anaconda_memory::GpuMemory>);
+        let run = anaconda_native::RunContext::new(0, Arc::clone(&hatches), gpu);
+        (run, hatches)
+    }
+
+    /// The address of a page that is reserved and not committed, so no
+    /// byte of it can be read or written.
+    #[cfg(windows)]
+    pub(super) fn reserved_page() -> usize {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_RESERVE, PAGE_NOACCESS};
+        const PAGE: usize = 0x1000;
+        // SAFETY: a reserve of fresh address space, left reserved.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!page.is_null());
+        page as usize
     }
 
     /// Calls so far of method `n` of `kind`.

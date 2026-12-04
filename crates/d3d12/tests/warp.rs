@@ -22,23 +22,20 @@ use anaconda_d3d12::gpu::title_memory::TitleHeaps;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext, Offscreen};
 use anaconda_harness::require_gpu;
 use anaconda_memory::list::replay::{Draw, Executed, Unresolved};
-use anaconda_memory::list::{self as recorded, Command, Recording, RenderTargets};
+use anaconda_memory::list::{self as recorded, Command, Recording, RenderTargets, Topology};
 use anaconda_memory::GpuMemory;
 use anaconda_pipeline::OPAQUE;
 use anaconda_shader::{ENTRY, PIXEL_PROFILE, PIXEL_STOPS, VERTEX_PROFILE, VERTEX_STOPS};
 use anaconda_window::blit::{blit, Image};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use windows::core::Interface;
-use windows::Win32::Graphics::Direct3D::{
-    D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_POINTLIST,
-};
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandAllocator, ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12PipelineState,
     ID3D12Resource, ID3D12RootSignature, D3D12_COMMAND_LIST_TYPE_DIRECT,
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
     D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
     D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT, D3D12_RANGE, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RANGE, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATE_COMMON,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
     D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_PRESENT,
@@ -305,6 +302,9 @@ const CLEARED: u32 = 0x33_6699;
 const COLOUR: u32 = 0x40_80c0;
 /// The pixels the vertex entry reads from `launch` (t1): x then y each.
 const POINTS: [[u32; 2]; 3] = [[1, 1], [6, 2], [3, 5]];
+/// The vertices of the triangle drawn over each point: the replayer draws
+/// the recorded topology, a triangle list.
+const CORNERS: u32 = 3;
 /// What each entry writes to the first dword of its own `stops` buffer.
 const VERTEX_MARKER: u32 = 0x5645_5254;
 const PIXEL_MARKER: u32 = 0x5049_5845;
@@ -317,7 +317,7 @@ const UNKNOWN_HANDLE: u64 = 0x200;
 
 /// What the replay tests draw with and into: a target in the render target
 /// state, the four buffers behind the draw root signature's parameters,
-/// and a point pipeline whose entries read or write each of them.
+/// and a triangle pipeline whose entries read or write each of them.
 struct Scene {
     target: ID3D12Resource,
     rtv_heap: ID3D12DescriptorHeap,
@@ -374,7 +374,12 @@ RWStructuredBuffer<uint> stops : register(u{VERTEX_STOPS});
 float4 main(uint vertex : SV_VertexID) : SV_Position
 {{
     stops[0] = {VERTEX_MARKER}u;
-    float2 pixel = float2(points[2u * vertex], points[2u * vertex + 1u]) + 0.5;
+    // One triangle for each point, from its pixel's corner: it covers that
+    // pixel's centre and no other.
+    uint which = vertex / {CORNERS}u;
+    uint corner = vertex % {CORNERS}u;
+    float2 reach = float2(corner == 1u ? 1.5 : 0.0, corner == 2u ? 1.5 : 0.0);
+    float2 pixel = float2(points[2u * which], points[2u * which + 1u]) + reach;
     return float4(pixel.x / {half}.0 - 1.0, 1.0 - pixel.y / {half}.0, 0.5, 1.0);
 }}
 "
@@ -399,7 +404,7 @@ float4 main() : SV_Target
             &Targets {
                 formats: vec![FRAME_FORMAT],
                 depth: DXGI_FORMAT_UNKNOWN,
-                topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,
+                topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 samples: 1,
             },
             &OPAQUE,
@@ -506,7 +511,7 @@ fn first_dword(gpu: &GpuContext, buffer: &ID3D12Resource) -> u32 {
 }
 
 /// The answers for one [`Scene`]: its pipeline for [`KNOWN`], its target
-/// for [`TARGET_HANDLE`], a point list, and its four buffers. The one root
+/// for [`TARGET_HANDLE`], and its four buffers. The one root
 /// signature object is the pipeline's and the draw's, and the scene keeps
 /// every resource alive and the target in the render target state.
 struct Fixed {
@@ -517,10 +522,6 @@ struct Fixed {
 }
 
 impl Resolve for Fixed {
-    fn topology(&self, _draw: &Draw) -> Option<D3D_PRIMITIVE_TOPOLOGY> {
-        Some(D3D_PRIMITIVE_TOPOLOGY_POINTLIST)
-    }
-
     fn pipeline(&self, description: usize) -> Option<Pipeline> {
         (description == KNOWN).then(|| Pipeline {
             state: self.state.clone(),
@@ -551,7 +552,7 @@ fn recordings() -> [Recording; 2] {
         })
     };
     let draw = |start_vertex| Command::Draw {
-        vertices: POINTS.len() as u32,
+        vertices: POINTS.len() as u32 * CORNERS,
         instances: 1,
         start_vertex,
         start_instance: 0,
@@ -586,6 +587,7 @@ fn recordings() -> [Recording; 2] {
         Command::Viewports(viewport),
         Command::Scissors(scissor),
         Command::BlendFactor(factor),
+        Command::Topology(Topology::TriangleList),
         pipeline(KNOWN),
         Command::GraphicsRootSignature(1),
         known,
@@ -686,7 +688,7 @@ fn a_run_resolver_makes_nothing_and_submits_nothing() {
     assert_eq!((executed.draws_made, executed.clears_made), (0, 0));
     refused(
         &executed,
-        &[(Unresolved::Topology, 3), (Unresolved::State, 2)],
+        &[(Unresolved::Pipeline, 3), (Unresolved::State, 2)],
     );
     assert_eq!(executed.clears_refused.of(Unresolved::Targets), 1);
     assert_eq!(executed.clears_refused.total(), 1);

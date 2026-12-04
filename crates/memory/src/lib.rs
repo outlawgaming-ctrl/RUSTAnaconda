@@ -92,8 +92,9 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
     }
 
     /// Replays the title's recorded `lists`, in order, and says what
-    /// became of each draw and clear (docs/shader-draw-form.md §9.6). A GPU
-    /// that replays nothing refuses them all.
+    /// became of each draw, clear and dispatch
+    /// (docs/shader-draw-form.md §9.6). A GPU that replays nothing refuses
+    /// them all.
     fn execute(&self, lists: &[&list::Recording]) -> list::replay::Executed {
         list::replay::refuse_all(lists)
     }

@@ -1,0 +1,378 @@
+//! The queue's execute (docs/shader-draw-form.md §9.6, §9.9 step 11): the
+//! title hands the queue its closed lists, and the host hands their
+//! recordings to the GPU's replayer.
+//!
+//! Run 78 read the call site that submits a frame's lists, and its form is
+//! the only one served: 1 to [`LISTS_MAX`] lists made here, none twice, a
+//! frame token the device handed out, and that site's flags. Any other
+//! call, and every call while lists are not recorded, goes to `unserved`
+//! as before. The title does not read the result.
+//!
+//! Each draw and dispatch the replayer does not make counts
+//! `Hatch::DrawDropped` here, at execute time. Which hatch counts a
+//! refused clear is the owner's decision (§9.9 step 11), so none does.
+//!
+//! Not built yet, and needed before any resolver but the run's `Unproven`
+//! one makes a draw (§9.9 step 11): the mark for list calls that were not
+//! recorded, host pipelines by description number, and queue waits that
+//! hold work.
+
+use super::list::{self, List, POINTER_BYTES};
+use super::{
+    is_kind, trace, unserved, Object, EXECUTE_COMMAND_LISTS, LIST_KIND, QUEUE_KIND, S_OK, TOKENS,
+};
+use crate::shaders::title_bytes;
+use anaconda_memory::list::replay::Executed;
+use anaconda_memory::list::Recording;
+use anaconda_memory::GpuMemory;
+use anaconda_native::{with_run, RunContext};
+use std::ffi::c_void;
+use std::sync::atomic::Ordering;
+
+/// The most lists one call submits: the call site sends its batch when it
+/// holds this many.
+const LISTS_MAX: u32 = 256;
+
+/// The flags of the call site that submits a frame's lists. The queue's
+/// other call site passes 0 with a list no served method records; it stays
+/// unserved. What the flags mean is not known.
+const FRAME_LISTS_FLAGS: u32 = 3;
+
+/// The words a queue method is passed after `this`, as `method` logs them.
+type Words = [usize; trace::ARGS];
+
+/// Slot 35, the console queue's execute: `(u32 count, *const *list, u64
+/// frame token, u32 flags)`, the flags a dword on the stack (run 78).
+#[allow(clippy::too_many_arguments)]
+pub(super) extern "win64" fn execute_command_lists(
+    this: *const Object,
+    a: usize,
+    b: usize,
+    c: usize,
+    s0: usize,
+    s1: usize,
+    s2: usize,
+    s3: usize,
+    s4: usize,
+) -> u32 {
+    let words = [a, b, c, s0, s1, s2, s3, s4];
+    let last_token = TOKENS.load(Ordering::Relaxed);
+    let executed = with_run(|run| executed(run, this, words, last_token));
+    match executed.flatten() {
+        Some(()) => {
+            trace::mark(
+                QUEUE_KIND,
+                EXECUTE_COMMAND_LISTS,
+                this as usize,
+                &words[..4],
+            );
+            S_OK
+        }
+        None => unserved(QUEUE_KIND, EXECUTE_COMMAND_LISTS, this as usize, words),
+    }
+}
+
+/// Hands the lists the call submits to the GPU of `run`, when that GPU
+/// replays lists and every argument passes (`submitted`), and counts each
+/// draw and dispatch it did not make. `None` when nothing was handed over.
+fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64) -> Option<()> {
+    let gpu = run.gpu().filter(|gpu| gpu.replays_lists())?;
+    let lists = submitted(this, words, last_token)?;
+    let executed = hand_over(gpu, &lists);
+    list::count_dropped(&run.hatches, not_made(&executed));
+    Some(())
+}
+
+/// The lists a call on the queue `this` submits, in the title's order,
+/// when every argument is what the frame's call site passes: `last_token`
+/// is the newest frame token the device handed out.
+fn submitted(this: *const Object, words: Words, last_token: u64) -> Option<Vec<&'static List>> {
+    // The call site writes 32 bits of the count and of the flags, the
+    // flags to a stack slot whose high half is stale.
+    let (count, at, token, flags) = (
+        words[0] as u32,
+        words[1] as u64,
+        words[2] as u64,
+        words[3] as u32,
+    );
+    // A token is 1 or more and never ahead of the device's count. A batch
+    // sent when no frame is open carries none; that was never logged.
+    let token_handed_out = (1..=last_token).contains(&token);
+    if !is_kind(this.cast(), QUEUE_KIND) || flags != FRAME_LISTS_FLAGS || !token_handed_out {
+        return None;
+    }
+    let entries = list::counted(count, LISTS_MAX, POINTER_BYTES, at)?;
+    let mut lists: Vec<&'static List> = Vec::with_capacity(count as usize);
+    for entry in entries.chunks_exact(POINTER_BYTES) {
+        let id = u64::from_le_bytes(entry.try_into().ok()?);
+        let p = id as *const c_void;
+        // The entry came from title memory: refuse it unless readable.
+        title_bytes(id, POINTER_BYTES as u64)?;
+        // A list twice in one call is not what the call site builds, and
+        // locking it twice would never return.
+        if !is_kind(p, LIST_KIND) || lists.iter().any(|l| std::ptr::eq(*l, p.cast())) {
+            return None;
+        }
+        // SAFETY: a list this module made, alive for the process.
+        lists.push(unsafe { &*p.cast::<List>() });
+    }
+    Some(lists)
+}
+
+/// Hands the recordings of `lists` to `gpu`, in order, with every list
+/// locked until the GPU has answered, and notes on each list that an
+/// execute took it.
+fn hand_over(gpu: &dyn GpuMemory, lists: &[&List]) -> Executed {
+    let mut locked: Vec<_> = lists.iter().map(|list| list.recording()).collect();
+    let recordings: Vec<&Recording> = locked.iter().map(|recorded| &***recorded).collect();
+    let executed = gpu.execute(&recordings);
+    for recorded in &mut locked {
+        recorded.mark_executed();
+    }
+    executed
+}
+
+/// How many draws and dispatches `executed` says were not made.
+fn not_made(executed: &Executed) -> u64 {
+    executed.draws_refused.total() + executed.dispatches_refused.total()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{E_NOTIMPL, HEAP_KIND, VTABLES};
+    use super::*;
+    use anaconda_measure::{Hatch, HatchTally};
+    use anaconda_memory::list::replay::{refuse_all, Unresolved};
+    use anaconda_memory::list::Command;
+    use std::sync::Mutex;
+
+    const LAST_TOKEN: u64 = 5;
+    const DRAW: Command = Command::Draw {
+        vertices: 3,
+        instances: 1,
+        start_vertex: 0,
+        start_instance: 0,
+    };
+
+    fn object(kind: usize) -> usize {
+        Box::leak(Box::new(Object::new(&VTABLES[kind]))) as *const Object as usize
+    }
+
+    /// A list as the creator makes it, holding `commands`.
+    fn list(commands: &[Command]) -> &'static List {
+        let list = Box::leak(Box::new(List::new(Object::new(&VTABLES[LIST_KIND]))));
+        for &command in commands {
+            list.recording().push(command);
+        }
+        list
+    }
+
+    fn address(list: &List) -> usize {
+        list as *const List as usize
+    }
+
+    /// The words of a frame's call for the `lists` at `at`.
+    fn words(lists: &[usize], token: u64, flags: usize) -> Words {
+        let at = lists.as_ptr() as usize;
+        [lists.len(), at, token as usize, flags, 0, 0, 0, 0]
+    }
+
+    /// A GPU that says it replays, refuses everything as the default does,
+    /// and keeps the command count of each recording it was handed.
+    #[derive(Debug, Default)]
+    struct Fake {
+        handed: Mutex<Vec<usize>>,
+    }
+
+    impl GpuMemory for Fake {
+        fn commit(&self, _address: u64, _len: u64) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn replays_lists(&self) -> bool {
+            true
+        }
+
+        fn execute(&self, lists: &[&Recording]) -> Executed {
+            let counts = lists.iter().map(|r| r.commands().len());
+            self.handed.lock().unwrap().extend(counts);
+            refuse_all(lists)
+        }
+    }
+
+    #[test]
+    fn the_frames_form_gives_its_lists_in_order() {
+        let queue = object(QUEUE_KIND) as *const Object;
+        let (a, b) = (list(&[]), list(&[]));
+        let entries = [address(b), address(a)];
+        // The stack slot's high half is stale, and the token may be older
+        // than the last.
+        let stale_high = 0xdead_beef_0000_0000 | FRAME_LISTS_FLAGS as usize;
+        for (token, flags) in [(LAST_TOKEN, FRAME_LISTS_FLAGS as usize), (1, stale_high)] {
+            let got = submitted(queue, words(&entries, token, flags), LAST_TOKEN).unwrap();
+            assert!(std::ptr::eq(got[0], b) && std::ptr::eq(got[1], a));
+            assert_eq!(got.len(), 2);
+        }
+        let most = vec![0usize; LISTS_MAX as usize]
+            .iter()
+            .map(|_| address(list(&[])))
+            .collect::<Vec<_>>();
+        let got = submitted(queue, words(&most, 2, 3), LAST_TOKEN).unwrap();
+        assert_eq!(got.len(), LISTS_MAX as usize);
+    }
+
+    #[test]
+    fn any_other_call_gives_no_lists() {
+        let queue = object(QUEUE_KIND) as *const Object;
+        let (a, b) = (list(&[]), list(&[]));
+        let good = [address(a), address(b)];
+        let flags = FRAME_LISTS_FLAGS as usize;
+        assert!(submitted(queue, words(&good, LAST_TOKEN, flags), LAST_TOKEN).is_some());
+        let refused = |words: Words, why: &str| {
+            assert!(submitted(queue, words, LAST_TOKEN).is_none(), "{why}");
+        };
+        // The other call site's flags, and flags never seen.
+        refused(words(&good, LAST_TOKEN, 0), "flags 0");
+        refused(words(&good, LAST_TOKEN, 1), "flags 1");
+        refused(words(&good, LAST_TOKEN, 7), "flags 7");
+        // No frame open, and a token the device has not handed out.
+        refused(words(&good, 0, flags), "token 0");
+        refused(words(&good, LAST_TOKEN + 1, flags), "a token ahead");
+        // The count and the array.
+        let mut none = words(&good, LAST_TOKEN, flags);
+        none[0] = 0;
+        refused(none, "no lists");
+        let past: Vec<usize> = (0..=LISTS_MAX).map(|_| address(list(&[]))).collect();
+        let mut over = words(&past, LAST_TOKEN, flags);
+        over[0] = LISTS_MAX as usize + 1;
+        refused(over, "more lists than a batch holds");
+        let mut null = words(&good, LAST_TOKEN, flags);
+        null[1] = 0;
+        refused(null, "no array");
+        // Each entry: a list made here, once.
+        let heap = object(HEAP_KIND);
+        for (entries, why) in [
+            ([address(a), 0], "a null entry"),
+            ([address(a), heap], "an entry that is no list"),
+            ([address(a), address(a)], "a list twice"),
+        ] {
+            refused(words(&entries, LAST_TOKEN, flags), why);
+        }
+        // The object itself.
+        let not_queue = object(HEAP_KIND) as *const Object;
+        let words = words(&good, LAST_TOKEN, flags);
+        assert!(submitted(not_queue, words, LAST_TOKEN).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_entry_that_cannot_be_read_gives_no_lists() {
+        // Without the read through the system, looking at the entry's
+        // kind would fault.
+        let queue = object(QUEUE_KIND) as *const Object;
+        let entries = [super::super::tests::reserved_page()];
+        let words = words(&entries, LAST_TOKEN, FRAME_LISTS_FLAGS as usize);
+        assert!(submitted(queue, words, LAST_TOKEN).is_none());
+    }
+
+    #[test]
+    fn the_recordings_are_handed_over_in_order_and_what_is_not_made_counted() {
+        let dispatch = Command::Dispatch { x: 2, y: 2, z: 1 };
+        let first = list(&[DRAW, dispatch, DRAW]);
+        let second = list(&[Command::NoPipeline]);
+        let third = list(&[DRAW]);
+        let gpu = Fake::default();
+        let executed = hand_over(&gpu, &[first, second, third]);
+        assert_eq!(*gpu.handed.lock().unwrap(), [3, 1, 1]);
+        // Nothing is bound, so each draw is refused for its state.
+        assert_eq!(executed.draws_refused.of(Unresolved::State), 3);
+        assert_eq!(executed.dispatches_refused.of(Unresolved::Compute), 1);
+        assert_eq!(not_made(&executed), 4);
+        let hatches = HatchTally::new();
+        list::count_dropped(&hatches, not_made(&executed));
+        assert_eq!(hatches.get(Hatch::DrawDropped), 4);
+
+        // The execute counted them, so the lists' resets count none; the
+        // locks were released, or these calls would never return. A list
+        // no execute took still counts its work at its reset, and a taken
+        // list the work recorded after the execute.
+        let untaken = list(&[DRAW, dispatch]);
+        third.recording().push(DRAW);
+        assert_eq!(hand_over(&gpu, &[]).draws_refused.total(), 0);
+        for (list, never_executed) in [(first, 0), (second, 0), (third, 1), (untaken, 2)] {
+            assert_eq!(list.reset(), never_executed);
+            assert!(list.recording().commands().is_empty());
+        }
+    }
+
+    #[test]
+    fn an_execute_in_a_run_counts_what_its_gpu_does_not_make() {
+        use super::super::tests::{run, Replays};
+        let queue = object(QUEUE_KIND) as *const Object;
+        let flags = FRAME_LISTS_FLAGS as usize;
+        let dispatch = Command::Dispatch { x: 2, y: 2, z: 1 };
+        let taken = list(&[DRAW, dispatch]);
+        let entries = [address(taken)];
+        let good = words(&entries, LAST_TOKEN, flags);
+
+        // A GPU that replays no lists, and no GPU: nothing is handed over.
+        for gpu in [Some(Replays(false)), None] {
+            let (off, hatches) = run(gpu);
+            assert_eq!(executed(&off, queue, good, LAST_TOKEN), None);
+            assert_eq!(hatches.get(Hatch::DrawDropped), 0);
+        }
+        // A failed check hands nothing over either.
+        let (on, hatches) = run(Some(Replays(true)));
+        let other_flags = words(&entries, LAST_TOKEN, 0);
+        assert_eq!(executed(&on, queue, other_flags, LAST_TOKEN), None);
+        assert_eq!(executed(&on, queue, good, LAST_TOKEN - 1), None);
+        assert_eq!(hatches.get(Hatch::DrawDropped), 0);
+        assert_eq!(taken.reset(), 2, "no execute took the list");
+
+        // The frame's call: the GPU refuses the draw and the dispatch.
+        let taken = list(&[DRAW, dispatch]);
+        let entries = [address(taken)];
+        let good = words(&entries, LAST_TOKEN, flags);
+        assert_eq!(executed(&on, queue, good, LAST_TOKEN), Some(()));
+        assert_eq!(hatches.get(Hatch::DrawDropped), 2);
+        assert_eq!(taken.reset(), 0, "the execute counted them");
+    }
+
+    #[test]
+    fn made_work_is_not_counted_dropped() {
+        let mut executed = Executed {
+            draws_made: 5,
+            clears_made: 2,
+            ..Executed::default()
+        };
+        assert_eq!(not_made(&executed), 0);
+        executed.draws_refused.add(Unresolved::Topology);
+        executed.draws_refused.add(Unresolved::RectangleList);
+        executed.dispatches_refused.add(Unresolved::Compute);
+        // A refused clear has no hatch yet.
+        executed.clears_refused.add(Unresolved::Targets);
+        assert_eq!(not_made(&executed), 3);
+    }
+
+    #[test]
+    fn with_no_replaying_gpu_the_call_is_unserved_and_counted() {
+        // No run is current in a test, as in a run without
+        // `ANACONDA_DRAW_REPLAY`.
+        let queue = object(QUEUE_KIND) as *const Object;
+        let taken = list(&[DRAW]);
+        let entries = [address(taken)];
+        let [a, b, c, s0, ..] = words(&entries, 1, FRAME_LISTS_FLAGS as usize);
+        let calls = || super::super::tests::calls(QUEUE_KIND, EXECUTE_COMMAND_LISTS);
+        let before = calls();
+        assert_eq!(
+            execute_command_lists(queue, a, b, c, s0, 0, 0, 0, 0),
+            E_NOTIMPL
+        );
+        assert!(calls() > before);
+        assert_eq!(taken.recording().work(), 1, "the recording is untouched");
+        assert_eq!(
+            VTABLES[QUEUE_KIND].0[EXECUTE_COMMAND_LISTS],
+            execute_command_lists as *const ()
+        );
+    }
+}

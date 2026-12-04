@@ -3,8 +3,10 @@
 //! draws and clears that resolve into one host command list, submits it
 //! and blocks until the GPU has run it.
 //!
-//! What a recording cannot name yet (the topology, the host pipeline, the
-//! host views behind the title's handles, the shader inputs) comes from a
+//! The topology is the one the list recorded: a triangle list, the only
+//! one the decode lets through. What a recording cannot name yet (the host
+//! pipeline, the host views behind the title's handles, the shader inputs)
+//! comes from a
 //! [`Resolve`]. A run uses [`Unproven`], which resolves nothing, so a run
 //! makes no draw and no clear and submits nothing.
 
@@ -16,11 +18,11 @@ use anaconda_memory::list::replay::{
     refuse_all, replay, Clear, Draw, Executed, Host, Made, Unresolved, VIEWPORT_BOUNDS_MAX,
     VIEWPORT_BOUNDS_MIN,
 };
-use anaconda_memory::list::{Recording, RENDER_TARGETS_MAX, VIEWPORTS_MAX};
+use anaconda_memory::list::{Recording, Topology, RENDER_TARGETS_MAX, VIEWPORTS_MAX};
 use std::sync::Arc;
 use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12RootSignature,
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT, D3D12_VIEWPORT,
@@ -47,7 +49,8 @@ const REPLAY_SLOTS: usize = 1;
 /// `None`: unproven, so the draw or clear is refused.
 ///
 /// D3D12 checks none of what an implementor promises:
-/// - the pipeline, the topology and the formats of the views agree;
+/// - the pipeline's topology type is the triangle the recorded topology
+///   needs, and its formats are the views';
 /// - [`Pipeline::root`] has the layout of
 ///   [`draw::root_signature`](super::draw::root_signature), since the
 ///   replayer binds by [`MEMORY_ROOT`] to [`PIXEL_STOPS_ROOT`], and each
@@ -67,14 +70,6 @@ const REPLAY_SLOTS: usize = 1;
 /// check fails leaves the state before it bound, so a made draw would use
 /// stale state and a made clear would hit a target in an unknown state.
 pub trait Resolve: Send + Sync {
-    /// The primitive topology `draw` is drawn with.
-    // The recording holds none until the list's topology method is
-    // settled; this method goes when it becomes a command.
-    fn topology(&self, draw: &Draw) -> Option<D3D_PRIMITIVE_TOPOLOGY> {
-        let _ = draw;
-        None
-    }
-
     /// The host pipeline of the description numbered `description`.
     fn pipeline(&self, description: usize) -> Option<Pipeline> {
         let _ = description;
@@ -270,7 +265,12 @@ impl Host for Recorder<'_> {
     fn draw(&mut self, draw: &Draw) -> Result<Made, Unresolved> {
         // Everything resolves before the list is touched, so a refused
         // draw leaves no state behind.
-        let topology = self.resolve.topology(draw).ok_or(Unresolved::Topology)?;
+        let topology = match draw.topology {
+            Topology::TriangleList => D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            // The decode refuses it before any host; as triangles it would
+            // cover half of each rectangle.
+            Topology::RectangleList => return Err(Unresolved::RectangleList),
+        };
         let pipeline = self
             .resolve
             .pipeline(draw.description)

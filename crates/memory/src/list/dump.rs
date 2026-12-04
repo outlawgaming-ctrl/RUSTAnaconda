@@ -1,16 +1,18 @@
 //! The bounded draw dump (docs/shader-draw-form.md §9.9 step 6): for the
 //! first [`DUMPS_MAX`] distinct pipeline descriptions drawn, the draw's
 //! numbers, why it would be refused, and the state bound before it, as
-//! log lines.
+//! log lines. The topology, the root views and the compute root tables
+//! come last, so the earlier lines keep their places.
 //!
 //! Addresses are logged as numbers: nothing on the recording side names
 //! the memory region an address lies in (the title-image offset helper
 //! does not cover GPU or descriptor memory).
 
 use super::{
-    draw_refusal, u32_at, u64_at, Bound, Command, Recording, Span, BLEND_FACTOR_BYTES,
+    draw_refusal, u32_at, u64_at, Bound, Command, Recording, Span, Topology, BLEND_FACTOR_BYTES,
     CPU_HANDLE_BYTES, RECT_BYTES, VERTEX_BUFFER_VIEW_BYTES, VIEWPORT_BYTES, WORD_BYTES,
 };
+use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
 /// The most draws dumped in a run, one for each distinct description.
@@ -85,7 +87,7 @@ pub fn draw_dump(
     let bound = Bound::fold(recording.commands());
     let refusal = match draw_refusal(&bound, instances, start_vertex, start_instance) {
         Some(why) => format!("refused: {why}"),
-        None => "not refused".to_string(),
+        None => replay_refusal(&bound).to_string(),
     };
     let targets = &bound.render_targets;
     let handles = match targets.handles {
@@ -136,6 +138,14 @@ pub fn draw_dump(
             },
             id(targets.depth)
         ),
+        format!(
+            "topology: {}",
+            bound
+                .topology
+                .map_or_else(|| "not set".to_string(), |t| t.to_string())
+        ),
+        format!("root views: {}", by_index(&bound.graphics_views)),
+        format!("compute root tables: {}", by_index(&bound.compute_tables)),
     ];
     Some(
         lines
@@ -155,14 +165,32 @@ fn tables(bound: &Bound) -> String {
     if bound.graphics_tables.is_empty() {
         return "root tables: not recorded".to_string();
     }
+    format!("root tables: {}", by_index(&bound.graphics_tables))
+}
+
+/// What replay makes of a draw `draw_refusal` passed, from the state the
+/// replay decode refuses whatever the payloads hold (`replay::Unresolved`).
+fn replay_refusal(bound: &Bound) -> &'static str {
+    match bound.topology {
+        None => "refused: no topology set",
+        Some(Topology::RectangleList) => "refused: rectangle list",
+        Some(Topology::TriangleList) if !bound.graphics_views.is_empty() => {
+            "refused: root view bound"
+        }
+        Some(Topology::TriangleList) => "not refused",
+    }
+}
+
+/// Root arguments by root parameter index, each `index=value`; `none`
+/// when nothing is bound.
+fn by_index(bound: &BTreeMap<u32, u64>) -> String {
+    if bound.is_empty() {
+        return "none".to_string();
+    }
     let shown = bound
-        .graphics_tables
         .iter()
-        .map(|(index, handle)| format!("{index}={handle:#x}"));
-    format!(
-        "root tables: {}",
-        capped(shown, bound.graphics_tables.len())
-    )
+        .map(|(index, value)| format!("{index}={value:#x}"));
+    capped(shown, bound.len())
 }
 
 /// The vertex buffers line: each bound slot's address, size and stride.
@@ -336,6 +364,15 @@ mod tests {
             single_range: false,
             depth: Some(0x50),
         }));
+        r.push(Command::Topology(Topology::RectangleList));
+        r.push(Command::GraphicsRootView {
+            index: 1,
+            address: 0x3000,
+        });
+        r.push(Command::ComputeRootSignature(0x60));
+        for (index, handle) in [(1, 0x90), (0, 0x70)] {
+            r.push(Command::ComputeRootTable { index, handle });
+        }
         let lines = draw_dump(&Mutex::new(Dumps::new()), &r, 6, 2, 0, 0).unwrap();
         let prefix = format!("draw dump 1 of {DUMPS_MAX}: ");
         let lines: Vec<&str> = lines
@@ -348,7 +385,7 @@ mod tests {
                 "draw: 6 vertices, 2 instances, start vertex 0, start instance 0; refused: \
                  the pipeline holds state the host does not carry",
                 "pipeline: description 5, state carried false",
-                "root signatures: graphics 0x20, compute none",
+                "root signatures: graphics 0x20, compute 0x60",
                 "descriptor heaps: 0x10 none",
                 "root tables: not recorded",
                 "viewports: [0 0 64 32 0 1]",
@@ -356,6 +393,9 @@ mod tests {
                 "blend factor: [0.5 0.5 0.5 0.5]",
                 "vertex buffers: slot 0: 0x1000 size 96 stride 12",
                 "render targets: 2, handles 0x40 0x48, depth 0x50",
+                "topology: rectangle list",
+                "root views: 1=0x3000",
+                "compute root tables: 0=0x70 1=0x90",
             ]
         );
     }
@@ -381,6 +421,9 @@ mod tests {
         assert_eq!(tail(5), "viewports: none");
         assert_eq!(tail(8), "vertex buffers: slot 0: unreadable");
         assert_eq!(tail(9), "render targets: 0, handles none, depth none");
+        assert_eq!(tail(10), "topology: not set");
+        assert_eq!(tail(11), "root views: none");
+        assert_eq!(tail(12), "compute root tables: none");
     }
 
     #[test]
@@ -412,5 +455,38 @@ mod tests {
         let far = Span { start: 8, len: 16 };
         assert_eq!(payload(&r, Some(far), RECT_BYTES, i32s), "unreadable");
         assert_eq!(payload(&r, None, RECT_BYTES, i32s), "none");
+    }
+
+    #[test]
+    fn a_draw_the_replay_decode_refuses_is_not_called_not_refused() {
+        let mut bound = Bound::default();
+        assert_eq!(replay_refusal(&bound), "refused: no topology set");
+        bound.apply(Command::Topology(Topology::RectangleList));
+        assert_eq!(replay_refusal(&bound), "refused: rectangle list");
+        bound.apply(Command::Topology(Topology::TriangleList));
+        assert_eq!(replay_refusal(&bound), "not refused");
+        bound.apply(Command::GraphicsRootView {
+            index: 0,
+            address: 0x1000,
+        });
+        assert_eq!(replay_refusal(&bound), "refused: root view bound");
+        bound.apply(Command::NoTopology);
+        assert_eq!(replay_refusal(&bound), "refused: no topology set");
+        // The draw's line carries it.
+        let mut r = Recording::new();
+        r.push(Command::Pipeline(Pipeline {
+            description: 5,
+            state_carried: true,
+        }));
+        r.push(Command::GraphicsRootSignature(0x20));
+        r.push(Command::RenderTargets(RenderTargets {
+            count: 0,
+            handles: None,
+            single_range: false,
+            depth: Some(0x50),
+        }));
+        r.push(Command::Topology(Topology::RectangleList));
+        let lines = draw_dump(&Mutex::new(Dumps::new()), &r, 3, 1, 0, 0).unwrap();
+        assert!(lines[0].ends_with("; refused: rectangle list"), "{lines:?}");
     }
 }
