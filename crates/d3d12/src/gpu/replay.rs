@@ -1,0 +1,358 @@
+//! The host replayer of the title's recorded lists
+//! (docs/shader-draw-form.md §9.6, §9.9 step 10): each execute records the
+//! draws and clears that resolve into one host command list, submits it
+//! and blocks until the GPU has run it.
+//!
+//! What a recording cannot name yet (the topology, the host pipeline, the
+//! host views behind the title's handles, the shader inputs) comes from a
+//! [`Resolve`]. A run uses [`Unproven`], which resolves nothing, so a run
+//! makes no draw and no clear and submits nothing.
+
+use super::commands::Commands;
+use super::context::GpuContext;
+use super::draw::{LAUNCH_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT};
+use super::event::Event;
+use anaconda_memory::list::replay::{
+    refuse_all, replay, Clear, Draw, Executed, Host, Made, Unresolved, VIEWPORT_BOUNDS_MAX,
+    VIEWPORT_BOUNDS_MIN,
+};
+use anaconda_memory::list::{Recording, RENDER_TARGETS_MAX, VIEWPORTS_MAX};
+use std::sync::Arc;
+use windows::core::Interface;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+use windows::Win32::Graphics::Direct3D12::{
+    ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12RootSignature,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT, D3D12_VIEWPORT,
+    D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE, D3D12_VIEWPORT_BOUNDS_MAX,
+    D3D12_VIEWPORT_BOUNDS_MIN,
+};
+
+// The headless decode checks the title's payloads against D3D12's limits
+// by these names; they must be D3D12's numbers.
+const _: () = {
+    assert!(RENDER_TARGETS_MAX == D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT);
+    assert!(VIEWPORTS_MAX == D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
+    assert!(VIEWPORT_BOUNDS_MIN == D3D12_VIEWPORT_BOUNDS_MIN);
+    assert!(VIEWPORT_BOUNDS_MAX as u32 == D3D12_VIEWPORT_BOUNDS_MAX);
+};
+
+/// The host lists a replayer keeps.
+// shortcut: one, as `execute` blocks until its list has run, so none is in
+// flight at the next begin; more come with the wait below when frame time
+// is measured (§9.6).
+const REPLAY_SLOTS: usize = 1;
+
+/// What the host must name for a recorded draw or clear. Every default is
+/// `None`: unproven, so the draw or clear is refused.
+///
+/// D3D12 checks none of what an implementor promises:
+/// - the pipeline, the topology and the formats of the views agree;
+/// - [`Pipeline::root`] has the layout of
+///   [`draw::root_signature`](super::draw::root_signature), since the
+///   replayer binds by [`MEMORY_ROOT`] to [`PIXEL_STOPS_ROOT`], and each
+///   of [`Arguments`]' addresses is a buffer of the kind that parameter
+///   takes;
+/// - each view's resource is in the render target (or depth write) state
+///   when the list runs;
+/// - the views, their resources and the buffers behind the addresses stay
+///   alive until `execute` returns, and after an execute that failed on
+///   the host (the GPU may still run its list) until the heaps that own
+///   the replayer drop.
+///
+/// No implementor but [`Unproven`] may run in a title until a list call
+/// that was not recorded marks the recording and a draw or clear after the
+/// mark is refused (§9.9 step 11): the stencil reference, the root
+/// arguments and the barriers are not served, and a served call whose
+/// check fails leaves the state before it bound, so a made draw would use
+/// stale state and a made clear would hit a target in an unknown state.
+pub trait Resolve: Send + Sync {
+    /// The primitive topology `draw` is drawn with.
+    // The recording holds none until the list's topology method is
+    // settled; this method goes when it becomes a command.
+    fn topology(&self, draw: &Draw) -> Option<D3D_PRIMITIVE_TOPOLOGY> {
+        let _ = draw;
+        None
+    }
+
+    /// The host pipeline of the description numbered `description`.
+    fn pipeline(&self, description: usize) -> Option<Pipeline> {
+        let _ = description;
+        None
+    }
+
+    /// The host render target view behind the title's CPU `handle`.
+    fn render_target(&self, handle: u64) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        let _ = handle;
+        None
+    }
+
+    /// The host depth view behind the title's CPU `handle`.
+    fn depth_target(&self, handle: u64) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        let _ = handle;
+        None
+    }
+
+    /// The shader inputs of `draw`.
+    fn arguments(&self, draw: &Draw) -> Option<Arguments> {
+        let _ = draw;
+        None
+    }
+}
+
+/// A host pipeline and the root signature it was made over.
+pub struct Pipeline {
+    /// The pipeline state a draw sets.
+    pub state: ID3D12PipelineState,
+    /// The root signature `state` was made over, set with it.
+    pub root: ID3D12RootSignature,
+    /// Whether the draw waited for it to compile (§9.6).
+    pub waited: bool,
+}
+
+/// The GPU addresses of the buffers behind the four parameters of
+/// [`draw::root_signature`](super::draw::root_signature).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arguments {
+    /// The title's memory, read at [`MEMORY_ROOT`].
+    pub memory: u64,
+    /// The launch block, read at [`LAUNCH_ROOT`].
+    pub launch: u64,
+    /// The vertex entry's stop counters, written at [`VERTEX_STOPS_ROOT`].
+    pub vertex_stops: u64,
+    /// The pixel entry's stop counters, written at [`PIXEL_STOPS_ROOT`].
+    pub pixel_stops: u64,
+}
+
+/// Resolves nothing: what a run uses until each answer is proven.
+pub struct Unproven;
+
+impl Resolve for Unproven {}
+
+/// Replays recorded lists on a GPU's queue. The fields drop in order, the
+/// GPU last, after everything made on it; after a host failure the drop
+/// first waits for the queue to go idle.
+pub struct Replayer {
+    commands: Commands,
+    event: Event,
+    resolve: Box<dyn Resolve>,
+    /// Why the host can replay no more, once a D3D12 call failed: a list
+    /// may be left open or the device removed, so nothing is tried again.
+    /// With it, the pipelines of the list that failed: the queue may have
+    /// taken that list before the failure, so they are kept until the
+    /// drop, which waits for the queue to go idle first.
+    failed: Option<(String, Vec<Pipeline>)>,
+    gpu: Arc<GpuContext>,
+}
+
+impl Replayer {
+    /// A replayer on `gpu`'s queue that asks `resolve` what a recording
+    /// does not name.
+    pub fn new(gpu: Arc<GpuContext>, resolve: Box<dyn Resolve>) -> Result<Replayer, String> {
+        Ok(Replayer {
+            commands: Commands::new(gpu.device(), REPLAY_SLOTS)?,
+            event: Event::new()?,
+            resolve,
+            failed: None,
+            gpu,
+        })
+    }
+
+    /// Replays `lists` in order into one host list and returns once the
+    /// GPU has run it. Nothing is submitted when nothing was made. After a
+    /// host failure, logged once, every draw and clear that reaches the
+    /// host is refused for [`Unresolved::Host`].
+    pub fn execute(&mut self, lists: &[&Recording]) -> Executed {
+        if self.failed.is_some() {
+            return refuse_all(lists);
+        }
+        let mut recorder = Recorder {
+            commands: &mut self.commands,
+            gpu: &self.gpu,
+            resolve: &*self.resolve,
+            list: None,
+            kept: Vec::new(),
+            failed: None,
+        };
+        let executed = replay(lists, &mut recorder);
+        // `kept` lives past the wait: to the end of this call, or in
+        // `failed` when the wait is not shown to have happened.
+        let Recorder {
+            list, kept, failed, ..
+        } = recorder;
+        let result = match (failed, list) {
+            // The begin failed, so no list is open and nothing was made.
+            (Some(e), _) => Err(e),
+            (None, None) => return executed,
+            (None, Some(_)) => self.submit(),
+        };
+        match result {
+            Ok(()) => executed,
+            Err(e) => {
+                eprintln!("[graphics] replay: {e}; nothing more is replayed in this run");
+                self.failed = Some((e, kept));
+                executed.host_failed()
+            }
+        }
+    }
+
+    /// Closes the list begun, submits it and blocks until the GPU has run
+    /// it.
+    fn submit(&mut self) -> Result<(), String> {
+        let list = self
+            .commands
+            .close()?
+            .cast()
+            .map_err(|e| format!("a graphics command list is no command list: {e}"))?;
+        let queue = self.gpu.queue();
+        let value = queue.submit(vec![list])?.value;
+        self.commands.submitted(value);
+        // shortcut: blocks the title's execute until the GPU is done, so a
+        // signal made after it is true; let frames overlap (more
+        // REPLAY_SLOTS, the wait at the fence the title asks for) once
+        // frame time is measured (§9.6).
+        queue.timeline().wait(value, &mut self.event)
+    }
+}
+
+impl Drop for Replayer {
+    fn drop(&mut self) {
+        // After a failure the GPU may still run the last list, which
+        // holds no reference to its pipelines, allocator or the
+        // resolver's resources: wait for it before the fields release
+        // them. Without a failure `execute` already waited.
+        let Some((_, kept)) = self.failed.take() else {
+            return;
+        };
+        if let Err(e) = self.gpu.queue().wait_idle() {
+            // Not shown idle (a dead submit thread, a removed device):
+            // the pipelines are leaked rather than released in flight.
+            eprintln!("[graphics] replay: on release: {e}");
+            std::mem::forget(kept);
+        }
+    }
+}
+
+/// One execute's host list as it is recorded.
+struct Recorder<'a> {
+    commands: &'a mut Commands,
+    gpu: &'a GpuContext,
+    resolve: &'a dyn Resolve,
+    /// The host list, begun at the first draw or clear that resolves.
+    list: Option<ID3D12GraphicsCommandList>,
+    /// The pipelines the list names: a list holds no reference to them, so
+    /// they are kept until the GPU has run it.
+    kept: Vec<Pipeline>,
+    /// Why the list could not be begun; it is not tried again.
+    failed: Option<String>,
+}
+
+impl Recorder<'_> {
+    /// The host list, begun now if this is its first use.
+    fn list(&mut self) -> Result<ID3D12GraphicsCommandList, Unresolved> {
+        if self.failed.is_some() {
+            return Err(Unresolved::Host);
+        }
+        if self.list.is_none() {
+            match self.commands.begin(self.gpu.queue().timeline()) {
+                Ok(list) => self.list = Some(list.clone()),
+                Err(e) => {
+                    self.failed = Some(e);
+                    return Err(Unresolved::Host);
+                }
+            }
+        }
+        self.list.clone().ok_or(Unresolved::Host)
+    }
+}
+
+impl Host for Recorder<'_> {
+    fn draw(&mut self, draw: &Draw) -> Result<Made, Unresolved> {
+        // Everything resolves before the list is touched, so a refused
+        // draw leaves no state behind.
+        let topology = self.resolve.topology(draw).ok_or(Unresolved::Topology)?;
+        let pipeline = self
+            .resolve
+            .pipeline(draw.description)
+            .ok_or(Unresolved::Pipeline)?;
+        let targets = draw
+            .targets
+            .iter()
+            .map(|&handle| self.resolve.render_target(handle))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Unresolved::Targets)?;
+        let depth = match draw.depth {
+            Some(handle) => Some(
+                self.resolve
+                    .depth_target(handle)
+                    .ok_or(Unresolved::Targets)?,
+            ),
+            None => None,
+        };
+        let arguments = self.resolve.arguments(draw).ok_or(Unresolved::Arguments)?;
+        let viewports: Vec<D3D12_VIEWPORT> = draw
+            .viewports
+            .iter()
+            .map(|&[left, top, width, height, near, far]| D3D12_VIEWPORT {
+                TopLeftX: left,
+                TopLeftY: top,
+                Width: width,
+                Height: height,
+                MinDepth: near,
+                MaxDepth: far,
+            })
+            .collect();
+        let scissors: Vec<RECT> = draw
+            .scissors
+            .iter()
+            .map(|&[left, top, right, bottom]| RECT {
+                left,
+                top,
+                right,
+                bottom,
+            })
+            .collect();
+        let list = self.list()?;
+        // SAFETY: the list is open. The pipeline and root signature are
+        // kept until the GPU has run the list; the views and addresses are
+        // the resolver's, live until `execute` returns (see `Resolve`).
+        // The decode capped every count and checked every viewport and
+        // rectangle. The draw sets all the state it uses, so none is left
+        // from an earlier draw; the stencil reference stays at the list's
+        // reset value, as no recorded command sets it.
+        unsafe {
+            list.SetGraphicsRootSignature(&pipeline.root);
+            list.SetPipelineState(&pipeline.state);
+            list.SetGraphicsRootShaderResourceView(MEMORY_ROOT, arguments.memory);
+            list.SetGraphicsRootShaderResourceView(LAUNCH_ROOT, arguments.launch);
+            list.SetGraphicsRootUnorderedAccessView(VERTEX_STOPS_ROOT, arguments.vertex_stops);
+            list.SetGraphicsRootUnorderedAccessView(PIXEL_STOPS_ROOT, arguments.pixel_stops);
+            list.OMSetRenderTargets(
+                targets.len() as u32,
+                (!targets.is_empty()).then_some(targets.as_ptr()),
+                false,
+                depth.as_ref().map(std::ptr::from_ref),
+            );
+            list.RSSetViewports(&viewports);
+            list.RSSetScissorRects(&scissors);
+            list.OMSetBlendFactor(Some(&draw.blend_factor));
+            list.IASetPrimitiveTopology(topology);
+            list.DrawInstanced(draw.vertices, draw.instances, 0, 0);
+        }
+        let waited = pipeline.waited;
+        self.kept.push(pipeline);
+        Ok(Made { waited })
+    }
+
+    fn clear(&mut self, clear: &Clear) -> Result<(), Unresolved> {
+        let view = self
+            .resolve
+            .render_target(clear.handle)
+            .ok_or(Unresolved::Targets)?;
+        let list = self.list()?;
+        // SAFETY: the list is open; the view is the resolver's, live and in
+        // the render target state (see `Resolve`).
+        unsafe { list.ClearRenderTargetView(view, &clear.color, None) };
+        Ok(())
+    }
+}

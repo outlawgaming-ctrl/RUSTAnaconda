@@ -11,8 +11,9 @@
 //! goes to `unserved` as before: counted, `E_NOTIMPL`. Every call marks the
 //! trace either way, so its counts stay whole.
 //!
-//! Slot 12's draws are recorded, but nothing replays a recording yet
-//! (§9.9 step 10), so each recorded draw counts `Hatch::DrawDropped`.
+//! Slot 12's draws are recorded, but nothing hands a recording to the
+//! replayer yet (§9.9 step 11), so each recorded draw counts
+//! `Hatch::DrawDropped`.
 //! The first draws of each pipeline description are dumped with the state
 //! bound before them (§9.9 step 6, [`recorded::dump`]).
 
@@ -27,22 +28,14 @@ use crate::shaders::title_bytes;
 use anaconda_measure::Hatch;
 use anaconda_memory::list::dump::Dumps;
 use anaconda_memory::list::{
-    self as recorded, Command, Recording, RenderTargets, BLEND_FACTOR_BYTES, CPU_HANDLE_BYTES,
-    DESCRIPTOR_HEAPS_MAX, RECT_BYTES, VERTEX_BUFFER_VIEW_BYTES, VERTEX_INPUT_SLOTS, VIEWPORT_BYTES,
+    self as recorded, Command, Recording, RenderTargets, BLEND_FACTOR_BYTES, CLEAR_COLOR_BYTES,
+    CPU_HANDLE_BYTES, DESCRIPTOR_HEAPS_MAX, RECT_BYTES, RENDER_TARGETS_MAX,
+    VERTEX_BUFFER_VIEW_BYTES, VERTEX_INPUT_SLOTS, VIEWPORTS_MAX, VIEWPORT_BYTES,
 };
 use anaconda_native::{with_run, RunContext};
 use std::ffi::c_void;
 use std::sync::{Mutex, PoisonError};
 
-/// The most viewports or scissor rectangles one call sets
-/// (`D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE`). With
-/// [`VIEWPORT_BYTES`] it caps one copy at 384 bytes.
-const VIEWPORTS_MAX: u32 = 16;
-/// The most render targets one call binds
-/// (`D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT`).
-const RENDER_TARGETS_MAX: u32 = 8;
-/// The bytes of a clear colour: four f32.
-const CLEAR_COLOR_BYTES: usize = 16;
 /// The bytes of one object pointer in an array the title passes.
 const POINTER_BYTES: usize = 8;
 /// The descriptor heap types a list binds
@@ -93,7 +86,8 @@ type Words = [usize; trace::ARGS];
 /// Serves list method `slot` when `on`: records what `command` makes of
 /// the recording and marks the trace. Off, or when `command` makes
 /// nothing, the call is unserved with all its `words`, so the log shows
-/// only what the title passed.
+/// only what the title passed. A `command` that makes nothing leaves the
+/// state bound before it, except slot 25's, which pushes an unbind itself.
 fn record(
     on: bool,
     this: *const List,
@@ -190,9 +184,9 @@ fn draw(on: bool, this: *const List, words: Words) -> u32 {
 /// Counts a draw that `status` says was recorded as dropped.
 fn dropped(run: &RunContext, status: u32) {
     if status == S_OK {
-        // shortcut: nothing replays a recording, so every recorded draw is
-        // dropped; count drops at replay instead when §9.9 step 10 adds the
-        // replayer.
+        // shortcut: nothing hands a recording to the replayer, so every
+        // recorded draw is dropped; count the draws `execute` refuses
+        // instead when §9.9 step 11 adds the queue's execute.
         run.hatches.add(Hatch::DrawDropped);
     }
 }
@@ -247,17 +241,19 @@ handler!(
 
 fn pipeline_state(on: bool, this: *const List, words: Words) -> u32 {
     let pipeline = words[0] as *const c_void;
-    record(on, this, SET_PIPELINE_STATE, words, |_| {
-        if !is_kind(pipeline, PIPELINE_KIND) {
-            return None;
+    record(on, this, SET_PIPELINE_STATE, words, |r| {
+        let described = is_kind(pipeline, PIPELINE_KIND)
+            // SAFETY: a pipeline this module made, alive for the process.
+            .then(|| unsafe { &*pipeline.cast::<Pipeline>() }.description)
+            .flatten();
+        if described.is_none() {
+            // Not a pipeline, or one with no description number (a compute
+            // pipeline, or a graphics pipeline whose draw entries were not
+            // made): the call stays unserved, and the unbind is recorded so
+            // no replayed draw uses the pipeline bound before it.
+            r.push(Command::NoPipeline);
         }
-        // shortcut: a pipeline with no description number (a compute
-        // pipeline, or a graphics pipeline whose draw entries were not
-        // made) stays unserved, so the recording keeps the pipeline bound
-        // before it; record an unbind before §9.9 step 10 replays draws.
-        // SAFETY: a pipeline this module made, alive for the process.
-        let bound = unsafe { &*pipeline.cast::<Pipeline>() }.description?;
-        Some(Command::Pipeline(bound))
+        described.map(Command::Pipeline)
     })
 }
 
@@ -538,7 +534,41 @@ mod tests {
         let n: *const c_void = (&not_one as *const Object).cast();
         assert_eq!(pipeline_state(true, l, w(&[n as usize])), E_NOTIMPL);
         assert_eq!(pipeline_state(true, l, w(&[0])), E_NOTIMPL);
-        assert_eq!(commands(l).len(), 2);
+        assert_eq!(commands(l)[..2], bound);
+        assert_eq!(commands(l)[2..], [Command::NoPipeline; 3]);
+    }
+
+    #[test]
+    fn an_undescribed_pipeline_is_unserved_and_recorded_as_an_unbind() {
+        let l = list();
+        let described = recorded::Pipeline {
+            description: 7,
+            state_carried: true,
+        };
+        let [graphics, compute] = [Some(described), None].map(|description| Pipeline {
+            object: Object::new(&VTABLES[PIPELINE_KIND]),
+            description,
+        });
+        let address = |p: &Pipeline| p as *const Pipeline as usize;
+        let before = calls(SET_PIPELINE_STATE);
+        assert_eq!(pipeline_state(true, l, w(&[address(&graphics)])), S_OK);
+        assert_eq!(pipeline_state(true, l, w(&[address(&compute)])), E_NOTIMPL);
+        assert!(calls(SET_PIPELINE_STATE) > before, "counted unserved");
+        assert_eq!(
+            commands(l),
+            [Command::Pipeline(described), Command::NoPipeline]
+        );
+        // With recording off, nothing is pushed, the unbind included.
+        let off = list();
+        assert_eq!(
+            pipeline_state(false, off, w(&[address(&compute)])),
+            E_NOTIMPL
+        );
+        assert_eq!(
+            pipeline_state(false, off, w(&[address(&graphics)])),
+            E_NOTIMPL
+        );
+        assert!(commands(off).is_empty());
     }
 
     #[test]

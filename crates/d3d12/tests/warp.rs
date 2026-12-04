@@ -2,7 +2,9 @@
 //! no GPU run it headless: a device, an offscreen target (no swapchain, no
 //! window), a known frame uploaded through the ring and drawn letterboxed,
 //! then read back here, in the test only (the presenter never reads back),
-//! and compared pixel by pixel.
+//! and compared pixel by pixel. The replayer's tests are here too: one
+//! hand-built recording replayed into a small target
+//! (docs/shader-draw-form.md §9.9 step 10).
 //!
 //! The tests take turns at WARP ([`WARP_TURN`]): libtest runs them on
 //! parallel threads, D3D12 gives every context on an adapter the same
@@ -12,20 +14,38 @@
 
 #![cfg(windows)]
 
-use anaconda_d3d12::gpu::blit::{buffer_desc, committed, transition, FRAME_FORMAT};
+use anaconda_d3d12::gpu::blit::{buffer_desc, committed, texture_desc, transition, FRAME_FORMAT};
+use anaconda_d3d12::gpu::draw::{self, Targets};
 use anaconda_d3d12::gpu::event::Event;
+use anaconda_d3d12::gpu::replay::{Arguments, Pipeline, Resolve, Unproven};
+use anaconda_d3d12::gpu::title_memory::TitleHeaps;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext, Offscreen};
 use anaconda_harness::require_gpu;
+use anaconda_memory::list::replay::{Draw, Executed, Unresolved};
+use anaconda_memory::list::{self as recorded, Command, Recording, RenderTargets};
+use anaconda_memory::GpuMemory;
+use anaconda_pipeline::OPAQUE;
+use anaconda_shader::{ENTRY, PIXEL_PROFILE, PIXEL_STOPS, VERTEX_PROFILE, VERTEX_STOPS};
 use anaconda_window::blit::{blit, Image};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_POINTLIST,
+};
 use windows::Win32::Graphics::Direct3D12::{
-    ID3D12CommandAllocator, ID3D12GraphicsCommandList, D3D12_COMMAND_LIST_TYPE_DIRECT,
-    D3D12_HEAP_TYPE_READBACK, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE,
-    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT,
-    D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    ID3D12CommandAllocator, ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12PipelineState,
+    ID3D12Resource, ID3D12RootSignature, D3D12_COMMAND_LIST_TYPE_DIRECT,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
+    D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT, D3D12_RANGE, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_PRESENT,
+    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
 
 /// Bytes per RGBA8 pixel.
 const PIXEL: usize = 4;
@@ -58,13 +78,41 @@ fn image(width: u32, height: u32, rgba: Vec<u8>) -> Image {
     }
 }
 
-/// The target's pixels as 0RGB, once the GPU reaches `drawn`: copied into
-/// a readback buffer and mapped. Test only.
-fn read_back(off: &Offscreen, drawn: u64) -> Vec<u32> {
-    let gpu = off.gpu();
+/// Records one list with `record`, submits it and blocks until the GPU has
+/// run it: one submission. Test only.
+fn run(gpu: &GpuContext, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
     let device = gpu.device();
-    let (width, height) = off.size();
-    let desc = unsafe { off.texture().GetDesc() };
+    // Alive until the wait below is over.
+    let allocator: ID3D12CommandAllocator =
+        unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+    let list: ID3D12GraphicsCommandList =
+        unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
+            .unwrap();
+    record(&list);
+    unsafe { list.Close() }.unwrap();
+    let ran = gpu
+        .queue()
+        .submit(vec![list.cast().unwrap()])
+        .unwrap()
+        .value;
+    gpu.queue()
+        .timeline()
+        .wait(ran, &mut Event::new().unwrap())
+        .unwrap();
+}
+
+/// The pixels of `texture` as 0RGB, once the GPU reaches `drawn`: copied
+/// into a readback buffer and mapped. The texture is in the `rest` state
+/// between uses, and is left in it. Test only.
+fn read_back(
+    gpu: &GpuContext,
+    texture: &ID3D12Resource,
+    rest: D3D12_RESOURCE_STATES,
+    drawn: u64,
+) -> Vec<u32> {
+    let device = gpu.device();
+    let desc = unsafe { texture.GetDesc() };
+    let (width, height) = (desc.Width as u32, desc.Height);
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let mut total = 0u64;
     unsafe {
@@ -87,13 +135,8 @@ fn read_back(off: &Offscreen, drawn: u64) -> Vec<u32> {
         None,
     )
     .unwrap();
-    let allocator: ID3D12CommandAllocator =
-        unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
-    let list: ID3D12GraphicsCommandList =
-        unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
-            .unwrap();
     let from = D3D12_TEXTURE_COPY_LOCATION {
-        pResource: unsafe { std::mem::transmute_copy(off.texture()) },
+        pResource: unsafe { std::mem::transmute_copy(texture) },
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
             SubresourceIndex: 0,
@@ -106,29 +149,15 @@ fn read_back(off: &Offscreen, drawn: u64) -> Vec<u32> {
             PlacedFootprint: footprint,
         },
     };
-    unsafe {
-        list.ResourceBarrier(&[transition(
-            off.texture(),
-            D3D12_RESOURCE_STATE_PRESENT,
-            D3D12_RESOURCE_STATE_COPY_SOURCE,
-        )]);
+    gpu.queue()
+        .timeline()
+        .wait(drawn, &mut Event::new().unwrap())
+        .unwrap();
+    run(gpu, |list| unsafe {
+        list.ResourceBarrier(&[transition(texture, rest, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
         list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-        list.ResourceBarrier(&[transition(
-            off.texture(),
-            D3D12_RESOURCE_STATE_COPY_SOURCE,
-            D3D12_RESOURCE_STATE_PRESENT,
-        )]);
-        list.Close().unwrap();
-    }
-    let mut done = Event::new().unwrap();
-    let timeline = gpu.queue().timeline();
-    timeline.wait(drawn, &mut done).unwrap();
-    let read = gpu
-        .queue()
-        .submit(vec![list.cast().unwrap()])
-        .unwrap()
-        .value;
-    timeline.wait(read, &mut done).unwrap();
+        list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, rest)]);
+    });
     let mut mapped = std::ptr::null_mut();
     let all = D3D12_RANGE {
         Begin: 0,
@@ -147,6 +176,16 @@ fn read_back(off: &Offscreen, drawn: u64) -> Vec<u32> {
     }
     unsafe { buffer.Unmap(0, None) };
     out
+}
+
+/// The target's pixels as 0RGB, once the GPU reaches `drawn`.
+fn shown(off: &Offscreen, drawn: u64) -> Vec<u32> {
+    read_back(
+        off.gpu(),
+        off.texture(),
+        D3D12_RESOURCE_STATE_PRESENT,
+        drawn,
+    )
 }
 
 /// Largest channel difference between two 0RGB pixels.
@@ -173,7 +212,7 @@ fn a_frame_at_its_own_size_is_copied_exactly_between_black_bars() {
         .collect();
     let (drawn, placed) = off.present(&image(4, 2, rgba)).unwrap();
     assert!(placed.is_some());
-    let got = read_back(&off, drawn);
+    let got = shown(&off, drawn);
     let mut want = vec![0; 4];
     want.extend(px.iter().map(|p| p & 0xFF_FFFF));
     want.extend([0; 4]);
@@ -187,7 +226,7 @@ fn a_scaled_frame_matches_the_cpu_blit() {
     let frame = image(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]);
     let mut off = Offscreen::new(gpu, 4, 4).unwrap();
     let (drawn, _) = off.present(&frame).unwrap();
-    let got = read_back(&off, drawn);
+    let got = shown(&off, drawn);
     let mut want = vec![0; 16];
     blit(&frame, &mut want, 4, 4);
     for (i, (&g, &w)) in got.iter().zip(&want).enumerate() {
@@ -226,7 +265,7 @@ fn the_upload_ring_is_reused_and_grown_across_frames_and_sizes() {
         let rgba = [shade, 255 - shade, 7, 255].repeat((w * h) as usize);
         let (drawn, placed) = off.present(&image(w, h, rgba)).unwrap();
         assert_eq!(placed.map(|p| (p.width, p.height)), Some((8, 8)));
-        let got = read_back(&off, drawn);
+        let got = shown(&off, drawn);
         let want = u32::from(shade) << 16 | u32::from(255 - shade) << 8 | 7;
         assert!(got.iter().all(|&p| p == want), "frame {n}: {got:06x?}");
     }
@@ -239,7 +278,7 @@ fn a_frame_without_pixels_leaves_only_the_bars() {
     // Claims 4x4 but holds one pixel: never drawn.
     let (drawn, placed) = off.present(&image(4, 4, vec![255; 4])).unwrap();
     assert_eq!(placed, None);
-    assert!(read_back(&off, drawn).iter().all(|&p| p == 0));
+    assert!(shown(&off, drawn).iter().all(|&p| p == 0));
 }
 
 #[test]
@@ -255,4 +294,412 @@ fn a_fence_value_never_sent_is_refused_not_waited_for() {
     timeline.wait(value, &mut event).unwrap();
     assert!(timeline.completed() >= value);
     assert!(gpu.health().check("the test").is_none());
+}
+
+/// The side of the replay tests' square target, in pixels.
+const SIDE: u32 = 8;
+/// The clear colour, and the 0RGB pixel it leaves.
+const CLEAR: [f32; 4] = [0.2, 0.4, 0.6, 1.0];
+const CLEARED: u32 = 0x33_6699;
+/// The colour the pixel entry reads from `memory` (t0), as 0RGB.
+const COLOUR: u32 = 0x40_80c0;
+/// The pixels the vertex entry reads from `launch` (t1): x then y each.
+const POINTS: [[u32; 2]; 3] = [[1, 1], [6, 2], [3, 5]];
+/// What each entry writes to the first dword of its own `stops` buffer.
+const VERTEX_MARKER: u32 = 0x5645_5254;
+const PIXEL_MARKER: u32 = 0x5049_5845;
+/// The description number and the title handle the test's resolver knows,
+/// and ones it does not. Title handles are plain numbers to the host.
+const KNOWN: usize = 7;
+const UNKNOWN: usize = 8;
+const TARGET_HANDLE: u64 = 0x100;
+const UNKNOWN_HANDLE: u64 = 0x200;
+
+/// What the replay tests draw with and into: a target in the render target
+/// state, the four buffers behind the draw root signature's parameters,
+/// and a point pipeline whose entries read or write each of them.
+struct Scene {
+    target: ID3D12Resource,
+    rtv_heap: ID3D12DescriptorHeap,
+    /// `memory` (t0): the colour.
+    colours: ID3D12Resource,
+    /// `launch` (t1): the points.
+    points: ID3D12Resource,
+    /// The vertex and the pixel entry's `stops`.
+    stops: [ID3D12Resource; 2],
+    root: ID3D12RootSignature,
+    state: ID3D12PipelineState,
+}
+
+impl Scene {
+    fn new(gpu: &GpuContext) -> Scene {
+        let device = gpu.device();
+        let target = committed(
+            device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            &texture_desc(
+                SIDE,
+                SIDE,
+                FRAME_FORMAT,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ),
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            None,
+        )
+        .unwrap();
+        let rtv_heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }
+        .unwrap();
+        // SAFETY: the heap and target are live.
+        unsafe {
+            device.CreateRenderTargetView(
+                &target,
+                None,
+                rtv_heap.GetCPUDescriptorHandleForHeapStart(),
+            )
+        };
+        // Root descriptors take structured buffers, not typed ones, and
+        // each stage's `stops` sits at the register the root signature
+        // gives that stage.
+        let half = SIDE / 2;
+        let vertex = format!(
+            "StructuredBuffer<uint> points : register(t1);
+RWStructuredBuffer<uint> stops : register(u{VERTEX_STOPS});
+float4 main(uint vertex : SV_VertexID) : SV_Position
+{{
+    stops[0] = {VERTEX_MARKER}u;
+    float2 pixel = float2(points[2u * vertex], points[2u * vertex + 1u]) + 0.5;
+    return float4(pixel.x / {half}.0 - 1.0, 1.0 - pixel.y / {half}.0, 0.5, 1.0);
+}}
+"
+        );
+        let pixel = format!(
+            "StructuredBuffer<uint> colours : register(t0);
+RWStructuredBuffer<uint> stops : register(u{PIXEL_STOPS});
+float4 main() : SV_Target
+{{
+    stops[0] = {PIXEL_MARKER}u;
+    uint c = colours[0];
+    return float4((c >> 16) & 255u, (c >> 8) & 255u, c & 255u, 255u) / 255.0;
+}}
+"
+        );
+        let root = draw::root_signature(device).unwrap();
+        let state = draw::pipeline(
+            device,
+            &root,
+            &draw::compile(&vertex, ENTRY, VERTEX_PROFILE).unwrap(),
+            &draw::compile(&pixel, ENTRY, PIXEL_PROFILE).unwrap(),
+            &Targets {
+                formats: vec![FRAME_FORMAT],
+                depth: DXGI_FORMAT_UNKNOWN,
+                topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,
+                samples: 1,
+            },
+            &OPAQUE,
+        )
+        .unwrap();
+        let mut stops = buffer_desc(DWORD as u64);
+        stops.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        // Made in the common state, which every buffer decays to after a
+        // list: the draw's root UAV and the test's copy each promote it.
+        let stops = [(); 2].map(|()| {
+            committed(
+                device,
+                D3D12_HEAP_TYPE_DEFAULT,
+                &stops,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+            )
+            .unwrap()
+        });
+        Scene {
+            target,
+            rtv_heap,
+            colours: uploaded(gpu, &[COLOUR]),
+            points: uploaded(gpu, POINTS.as_flattened()),
+            stops,
+            root,
+            state,
+        }
+    }
+
+    /// A resolver that knows this scene and nothing else.
+    fn resolver(&self) -> Fixed {
+        let address = |buffer: &ID3D12Resource| unsafe { buffer.GetGPUVirtualAddress() };
+        Fixed {
+            state: self.state.clone(),
+            root: self.root.clone(),
+            // SAFETY: the heap is live.
+            view: unsafe { self.rtv_heap.GetCPUDescriptorHandleForHeapStart() },
+            arguments: Arguments {
+                memory: address(&self.colours),
+                launch: address(&self.points),
+                vertex_stops: address(&self.stops[0]),
+                pixel_stops: address(&self.stops[1]),
+            },
+        }
+    }
+}
+
+/// The bytes of one dword.
+const DWORD: usize = 4;
+
+/// A buffer in an upload heap holding `dwords`.
+fn uploaded(gpu: &GpuContext, dwords: &[u32]) -> ID3D12Resource {
+    let bytes = std::mem::size_of_val(dwords);
+    let buffer = committed(
+        gpu.device(),
+        D3D12_HEAP_TYPE_UPLOAD,
+        &buffer_desc(bytes as u64),
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+        None,
+    )
+    .unwrap();
+    let mut mapped = std::ptr::null_mut();
+    // SAFETY: the buffer is `bytes` long, mapped until Unmap, and `dwords`
+    // is that long. The empty range says nothing is read.
+    unsafe {
+        buffer
+            .Map(0, Some(&D3D12_RANGE::default()), Some(&mut mapped))
+            .unwrap();
+        std::ptr::copy_nonoverlapping(dwords.as_ptr().cast::<u8>(), mapped.cast::<u8>(), bytes);
+        buffer.Unmap(0, None);
+    }
+    buffer
+}
+
+/// The first dword of `buffer`, once the GPU has run everything sent.
+/// `buffer` is in the common state between lists, as every buffer is: the
+/// copy promotes it to a copy source and it decays again after the list.
+fn first_dword(gpu: &GpuContext, buffer: &ID3D12Resource) -> u32 {
+    let readback = committed(
+        gpu.device(),
+        D3D12_HEAP_TYPE_READBACK,
+        &buffer_desc(DWORD as u64),
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        None,
+    )
+    .unwrap();
+    // SAFETY: both buffers live until the GPU has run the list.
+    run(gpu, |list| unsafe {
+        list.CopyBufferRegion(&readback, 0, buffer, 0, DWORD as u64);
+    });
+    let mut mapped = std::ptr::null_mut();
+    let all = D3D12_RANGE {
+        Begin: 0,
+        End: DWORD,
+    };
+    // SAFETY: the buffer is one dword, mapped until Unmap.
+    unsafe {
+        readback.Map(0, Some(&all), Some(&mut mapped)).unwrap();
+        let dword = mapped.cast::<u32>().read_unaligned();
+        readback.Unmap(0, None);
+        dword
+    }
+}
+
+/// The answers for one [`Scene`]: its pipeline for [`KNOWN`], its target
+/// for [`TARGET_HANDLE`], a point list, and its four buffers. The one root
+/// signature object is the pipeline's and the draw's, and the scene keeps
+/// every resource alive and the target in the render target state.
+struct Fixed {
+    state: ID3D12PipelineState,
+    root: ID3D12RootSignature,
+    view: D3D12_CPU_DESCRIPTOR_HANDLE,
+    arguments: Arguments,
+}
+
+impl Resolve for Fixed {
+    fn topology(&self, _draw: &Draw) -> Option<D3D_PRIMITIVE_TOPOLOGY> {
+        Some(D3D_PRIMITIVE_TOPOLOGY_POINTLIST)
+    }
+
+    fn pipeline(&self, description: usize) -> Option<Pipeline> {
+        (description == KNOWN).then(|| Pipeline {
+            state: self.state.clone(),
+            root: self.root.clone(),
+            waited: true,
+        })
+    }
+
+    fn render_target(&self, handle: u64) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        (handle == TARGET_HANDLE).then_some(self.view)
+    }
+
+    fn arguments(&self, _draw: &Draw) -> Option<Arguments> {
+        Some(self.arguments)
+    }
+}
+
+/// Two hand-built lists. The first clears the target, draws the points,
+/// then makes three draws that must be refused: from start vertex 1, with
+/// an unknown description, and to an unknown target. The second is a lone
+/// draw, which inherits nothing from the first.
+fn recordings() -> [Recording; 2] {
+    let le = |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let pipeline = |description| {
+        Command::Pipeline(recorded::Pipeline {
+            description,
+            state_carried: true,
+        })
+    };
+    let draw = |start_vertex| Command::Draw {
+        vertices: POINTS.len() as u32,
+        instances: 1,
+        start_vertex,
+        start_instance: 0,
+    };
+    let mut r = Recording::new();
+    let target = |r: &mut Recording, handle: u64| {
+        Command::RenderTargets(RenderTargets {
+            count: 1,
+            handles: Some(r.copy(&handle.to_le_bytes()).unwrap()),
+            single_range: false,
+            depth: None,
+        })
+    };
+    let side = SIDE as f32;
+    let color = r.copy(&le(&CLEAR)).unwrap();
+    let rects = r.copy(&[]).unwrap();
+    let viewport = r.copy(&le(&[0.0, 0.0, side, side, 0.0, 1.0])).unwrap();
+    let scissor: Vec<u8> = [0, 0, SIDE as i32, SIDE as i32]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let scissor = r.copy(&scissor).unwrap();
+    let factor = r.copy(&le(&[1.0; 4])).unwrap();
+    let known = target(&mut r, TARGET_HANDLE);
+    let unknown = target(&mut r, UNKNOWN_HANDLE);
+    for command in [
+        Command::ClearRenderTarget {
+            handle: TARGET_HANDLE,
+            color,
+            rects,
+        },
+        Command::Viewports(viewport),
+        Command::Scissors(scissor),
+        Command::BlendFactor(factor),
+        pipeline(KNOWN),
+        Command::GraphicsRootSignature(1),
+        known,
+        draw(0),
+        draw(1),
+        pipeline(UNKNOWN),
+        draw(0),
+        pipeline(KNOWN),
+        unknown,
+        draw(0),
+    ] {
+        r.push(command);
+    }
+    let mut lone = Recording::new();
+    lone.push(draw(0));
+    [r, lone]
+}
+
+/// How many of `executed`'s draws were refused for each of `reasons`, and
+/// that no other draw was refused.
+fn refused(executed: &Executed, reasons: &[(Unresolved, u64)]) {
+    for &(why, count) in reasons {
+        assert_eq!(executed.draws_refused.of(why), count, "{why:?}");
+    }
+    let all: u64 = reasons.iter().map(|&(_, count)| count).sum();
+    assert_eq!(executed.draws_refused.total(), all, "{executed:?}");
+}
+
+/// What this proves: the pixels and the markers, on WARP. [`warp`] turns
+/// the debug layer off, so it does not prove the replayer's calls valid to
+/// D3D12. The depth target, more than one target and resource state changes
+/// are not exercised.
+#[test]
+fn a_recorded_list_is_replayed_into_its_target_and_the_rest_refused() {
+    let (_turn, gpu) = require_gpu!(warp());
+    let scene = Scene::new(&gpu);
+    let heaps = TitleHeaps::new(gpu.device().clone())
+        .with_draw_replay(gpu.clone(), Box::new(scene.resolver()))
+        .unwrap();
+    assert!(heaps.replays_lists());
+    let [first, lone] = recordings();
+    let timeline = gpu.queue().timeline();
+    let sent = timeline.sent();
+    let executed = heaps.execute(&[&first, &lone]);
+    assert_eq!(timeline.sent(), sent + 1, "one host list for the execute");
+    assert!(
+        timeline.completed() >= timeline.sent(),
+        "execute returned before the GPU had run its list"
+    );
+    assert_eq!((executed.draws_made, executed.draws_waited), (1, 1));
+    assert_eq!(executed.clears_made, 1);
+    assert_eq!(executed.clears_refused.total(), 0);
+    refused(
+        &executed,
+        &[
+            (Unresolved::State, 2),
+            (Unresolved::Pipeline, 1),
+            (Unresolved::Targets, 1),
+        ],
+    );
+
+    let pixels = read_back(
+        &gpu,
+        &scene.target,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        timeline.sent(),
+    );
+    let mut want = vec![CLEARED; (SIDE * SIDE) as usize];
+    for [x, y] in POINTS {
+        want[(y * SIDE + x) as usize] = COLOUR;
+    }
+    assert_eq!(pixels, want, "{pixels:06x?}");
+    // Each stage wrote its own buffer: swapped parameters would swap these.
+    assert_eq!(first_dword(&gpu, &scene.stops[0]), VERTEX_MARKER);
+    assert_eq!(first_dword(&gpu, &scene.stops[1]), PIXEL_MARKER);
+
+    // A second execute reuses the one slot, its last list long run.
+    let again = heaps.execute(&[&first]);
+    assert_eq!((again.draws_made, again.clears_made), (1, 1));
+    assert_eq!(
+        timeline.sent(),
+        sent + 5,
+        "the first list, three reads, then one more list"
+    );
+    drop(heaps);
+}
+
+#[test]
+fn a_run_resolver_makes_nothing_and_submits_nothing() {
+    let (_turn, gpu) = require_gpu!(warp());
+    let [first, lone] = recordings();
+    let timeline = gpu.queue().timeline();
+    let sent = timeline.sent();
+    let heaps = TitleHeaps::new(gpu.device().clone())
+        .with_draw_replay(gpu.clone(), Box::new(Unproven))
+        .unwrap();
+    let executed = heaps.execute(&[&first, &lone]);
+    assert_eq!((executed.draws_made, executed.clears_made), (0, 0));
+    refused(
+        &executed,
+        &[(Unresolved::Topology, 3), (Unresolved::State, 2)],
+    );
+    assert_eq!(executed.clears_refused.of(Unresolved::Targets), 1);
+    assert_eq!(executed.clears_refused.total(), 1);
+    assert_eq!(timeline.sent(), sent, "nothing made, nothing submitted");
+    assert_eq!(heaps.opened(), 0);
+
+    // Heaps with no replayer record nothing and refuse as a GPU that
+    // replays nothing does.
+    let plain = TitleHeaps::new(gpu.device().clone());
+    assert!(!plain.replays_lists());
+    let executed = plain.execute(&[&first, &lone]);
+    refused(&executed, &[(Unresolved::Host, 3), (Unresolved::State, 2)]);
+    assert_eq!(executed.clears_refused.of(Unresolved::Host), 1);
+    assert_eq!(timeline.sent(), sent);
+    assert!(plain.frame().is_none() && heaps.frame().is_none());
 }

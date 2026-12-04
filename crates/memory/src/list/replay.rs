@@ -1,0 +1,910 @@
+//! Replay of recorded lists, as pure logic (docs/shader-draw-form.md §9.6,
+//! §9.9 step 10).
+//!
+//! [`replay`] walks each list's commands with the one state fold
+//! ([`Bound`]) and hands every draw and clear that decodes whole to a
+//! [`Host`]. Whatever the recording does not prove is refused with one
+//! [`Unresolved`] reason and counted in [`Executed`]; nothing is guessed,
+//! cut short or made with a default. The payload bytes are the title's, so
+//! every value that goes to the host unchanged is checked here first.
+//!
+//! The decode proves only what was recorded. A list call that was not
+//! recorded (an unserved slot, or a served slot whose check failed, which
+//! leaves the state before it bound) is invisible here, so a draw or clear
+//! that decodes whole may still hold stale state or hit a target in an
+//! unknown resource state. Until such a call marks the recording and the
+//! draws and clears after the mark are refused (§9.9 step 11), no host
+//! that makes anything may run in a title.
+//!
+//! Vertex buffer views are not decoded: no host consumer exists until the
+//! shader's memory and launch inputs are built (§9.9 steps 7 and 8).
+
+use super::{
+    draw_refusal, u32_at, u64_at, Bound, Command, Recording, Span, BLEND_FACTOR_BYTES,
+    CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES, RENDER_TARGETS_MAX, VIEWPORTS_MAX,
+    VIEWPORT_BYTES, WORD_BYTES,
+};
+
+/// The lowest viewport origin D3D12 takes (`D3D12_VIEWPORT_BOUNDS_MIN`).
+pub const VIEWPORT_BOUNDS_MIN: i32 = -32768;
+
+/// The highest viewport edge D3D12 takes (`D3D12_VIEWPORT_BOUNDS_MAX`).
+pub const VIEWPORT_BOUNDS_MAX: i32 = 32767;
+
+/// Why a recorded draw or clear was not made. One reason each: the first
+/// that applies, in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unresolved {
+    /// [`draw_refusal`] gave a reason (the draw dump names which).
+    State,
+    /// No viewports, scissor rectangles or blend factor were set in this
+    /// list.
+    Unset,
+    /// A payload span outside the arena, ragged, empty or over a named
+    /// cap, or a viewport or rectangle D3D12 does not take.
+    Payload,
+    /// A clear with rectangles: no call site passed that form.
+    Rectangles,
+    /// The primitive topology is not recorded (slot 20 is not settled).
+    Topology,
+    /// No host pipeline for the description number.
+    Pipeline,
+    /// A handle names no host view, or a single range of more than one
+    /// target, whose later handles only the api side can step to.
+    Targets,
+    /// The shader inputs are not built: the memory (step 7), the launch
+    /// block (step 8) and the stop counters (step 12).
+    Arguments,
+    /// This GPU replays nothing, or a host graphics call failed (logged).
+    Host,
+}
+
+impl Unresolved {
+    /// How many reasons there are: [`Unresolved::Host`] is the last.
+    pub const COUNT: usize = Unresolved::Host as usize + 1;
+}
+
+/// How many draws or clears were refused, by reason.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally([u64; Unresolved::COUNT]);
+
+impl Tally {
+    /// Counts one refused for `why`.
+    pub fn add(&mut self, why: Unresolved) {
+        self.0[why as usize] += 1;
+    }
+
+    /// Counts `count` refused for `why`.
+    fn add_count(&mut self, why: Unresolved, count: u64) {
+        self.0[why as usize] += count;
+    }
+
+    /// How many were refused for `why`.
+    pub fn of(&self, why: Unresolved) -> u64 {
+        self.0[why as usize]
+    }
+
+    /// How many were refused in all.
+    pub fn total(&self) -> u64 {
+        self.0.iter().sum()
+    }
+}
+
+/// What one execute did with its lists' draws and clears.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Executed {
+    /// Draws the host made.
+    pub draws_made: u64,
+    /// Made draws that waited for their pipeline's compile (§9.6).
+    pub draws_waited: u64,
+    /// Draws not made, by reason.
+    pub draws_refused: Tally,
+    /// Clears the host made.
+    pub clears_made: u64,
+    /// Clears not made, by reason.
+    pub clears_refused: Tally,
+}
+
+impl Executed {
+    /// These counts after the host failed to submit its work or to see it
+    /// finish: what it recorded is not shown to have been made (the GPU
+    /// may have run some of it), so every made draw and clear is counted
+    /// refused for [`Unresolved::Host`], and none waited.
+    pub fn host_failed(mut self) -> Executed {
+        self.draws_refused
+            .add_count(Unresolved::Host, self.draws_made);
+        self.clears_refused
+            .add_count(Unresolved::Host, self.clears_made);
+        self.draws_made = 0;
+        self.draws_waited = 0;
+        self.clears_made = 0;
+        self
+    }
+}
+
+/// A recorded draw with all its state decoded, for a [`Host`] to make.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Draw {
+    /// The bound pipeline's description number.
+    pub description: usize,
+    /// The vertices to draw, from vertex 0.
+    pub vertices: u32,
+    /// The instances: 0 or 1 ([`draw_refusal`] refuses more).
+    pub instances: u32,
+    /// Each viewport: left, top, width, height, least and most depth.
+    pub viewports: Vec<[f32; 6]>,
+    /// Each scissor rectangle: left, top, right, bottom.
+    pub scissors: Vec<[i32; 4]>,
+    /// The blend factor.
+    pub blend_factor: [f32; 4],
+    /// Each render target's CPU descriptor handle, as the title gave it.
+    pub targets: Vec<u64>,
+    /// The depth target's CPU descriptor handle, `None` for none.
+    pub depth: Option<u64>,
+}
+
+/// A recorded clear of a whole render target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Clear {
+    /// The target's CPU descriptor handle, as the title gave it.
+    pub handle: u64,
+    /// The colour: red, green, blue, alpha.
+    pub color: [f32; 4],
+}
+
+/// A draw the host made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Made {
+    /// Whether it waited for its pipeline's compile.
+    pub waited: bool,
+}
+
+/// What makes decoded draws and clears on a GPU, or says why not.
+pub trait Host {
+    /// Makes `draw`.
+    fn draw(&mut self, draw: &Draw) -> Result<Made, Unresolved>;
+    /// Makes `clear`.
+    fn clear(&mut self, clear: &Clear) -> Result<(), Unresolved>;
+}
+
+/// The host of a GPU that replays nothing: every call is refused for
+/// [`Unresolved::Host`].
+pub struct Refuses;
+
+impl Host for Refuses {
+    fn draw(&mut self, _draw: &Draw) -> Result<Made, Unresolved> {
+        Err(Unresolved::Host)
+    }
+
+    fn clear(&mut self, _clear: &Clear) -> Result<(), Unresolved> {
+        Err(Unresolved::Host)
+    }
+}
+
+/// What a GPU that replays nothing makes of `lists`: every draw and clear
+/// that decodes whole is refused for [`Unresolved::Host`].
+pub fn refuse_all(lists: &[&Recording]) -> Executed {
+    replay(lists, &mut Refuses)
+}
+
+/// What the present-like call reads back (§9.6). Its fields come with
+/// §9.9 step 12.
+#[non_exhaustive]
+#[derive(Debug)]
+pub struct Frame {}
+
+/// Replays `lists` in order on `host` and counts what became of each draw
+/// and clear. Each list starts with nothing bound: a D3D12 list inherits
+/// no state from another.
+pub fn replay(lists: &[&Recording], host: &mut dyn Host) -> Executed {
+    let mut executed = Executed::default();
+    for recording in lists {
+        let mut bound = Bound::default();
+        for &command in recording.commands() {
+            match command {
+                Command::Draw {
+                    vertices,
+                    instances,
+                    start_vertex,
+                    start_instance,
+                } => {
+                    let numbers = [vertices, instances, start_vertex, start_instance];
+                    match decode_draw(recording, &bound, numbers).and_then(|d| host.draw(&d)) {
+                        Ok(made) => {
+                            executed.draws_made += 1;
+                            executed.draws_waited += u64::from(made.waited);
+                        }
+                        Err(why) => executed.draws_refused.add(why),
+                    }
+                }
+                Command::ClearRenderTarget {
+                    handle,
+                    color,
+                    rects,
+                } => match decode_clear(recording, handle, color, rects)
+                    .and_then(|c| host.clear(&c))
+                {
+                    Ok(()) => executed.clears_made += 1,
+                    Err(why) => executed.clears_refused.add(why),
+                },
+                _ => {}
+            }
+            bound.apply(command);
+        }
+    }
+    executed
+}
+
+/// The draw of `numbers` (vertices, instances, start vertex, start
+/// instance) with the state `bound` holds in `recording`, or the first
+/// reason it cannot be decoded.
+fn decode_draw(
+    recording: &Recording,
+    bound: &Bound,
+    [vertices, instances, start_vertex, start_instance]: [u32; 4],
+) -> Result<Draw, Unresolved> {
+    if draw_refusal(bound, instances, start_vertex, start_instance).is_some() {
+        return Err(Unresolved::State);
+    }
+    // `draw_refusal` refused a draw with no pipeline.
+    let pipeline = bound.pipeline.ok_or(Unresolved::State)?;
+    let (Some(viewports), Some(scissors), Some(blend_factor)) =
+        (bound.viewports, bound.scissors, bound.blend_factor)
+    else {
+        return Err(Unresolved::Unset);
+    };
+    let viewports: Vec<[f32; 6]> = elements(recording, viewports, VIEWPORT_BYTES, VIEWPORTS_MAX)?
+        .map(|v| words(v).map(f32::from_bits))
+        .collect();
+    let scissors: Vec<[i32; 4]> = elements(recording, scissors, RECT_BYTES, VIEWPORTS_MAX)?
+        .map(|r| words(r).map(|w| w as i32))
+        .collect();
+    if !viewports.iter().all(viewport_valid) || !scissors.iter().all(scissor_valid) {
+        return Err(Unresolved::Payload);
+    }
+    let blend_factor = color(recording, blend_factor, BLEND_FACTOR_BYTES)?;
+    let targets = &bound.render_targets;
+    if targets.count > RENDER_TARGETS_MAX {
+        return Err(Unresolved::Payload);
+    }
+    let handles = match targets.handles {
+        Some(span) => recording.bytes(span).ok_or(Unresolved::Payload)?,
+        // No handles: right for a count of 0 only, by the length below.
+        None => &[],
+    };
+    if targets.single_range && targets.count > 1 {
+        // The heap's increment is the api side's, so the handles after
+        // the first cannot be stepped to here.
+        return Err(Unresolved::Targets);
+    }
+    if handles.len() != targets.count as usize * CPU_HANDLE_BYTES {
+        return Err(Unresolved::Payload);
+    }
+    Ok(Draw {
+        description: pipeline.description,
+        vertices,
+        instances,
+        viewports,
+        scissors,
+        blend_factor,
+        targets: handles
+            .chunks_exact(CPU_HANDLE_BYTES)
+            .map(|h| u64_at(h, 0))
+            .collect(),
+        depth: targets.depth,
+    })
+}
+
+/// The clear of the whole target at `handle`, or why it cannot be decoded.
+fn decode_clear(
+    recording: &Recording,
+    handle: u64,
+    colour: Span,
+    rects: Span,
+) -> Result<Clear, Unresolved> {
+    if rects.len != 0 {
+        return Err(Unresolved::Rectangles);
+    }
+    Ok(Clear {
+        handle,
+        color: color(recording, colour, CLEAR_COLOR_BYTES)?,
+    })
+}
+
+/// The elements of `size` bytes in `span`: at least one, at most `max`,
+/// and no bytes left over.
+fn elements(
+    recording: &Recording,
+    span: Span,
+    size: usize,
+    max: u32,
+) -> Result<std::slice::ChunksExact<'_, u8>, Unresolved> {
+    let bytes = recording.bytes(span).ok_or(Unresolved::Payload)?;
+    if bytes.is_empty() || bytes.len() % size != 0 || bytes.len() / size > max as usize {
+        return Err(Unresolved::Payload);
+    }
+    Ok(bytes.chunks_exact(size))
+}
+
+/// The four f32 in `span`, which must hold exactly `size` bytes.
+fn color(recording: &Recording, span: Span, size: usize) -> Result<[f32; 4], Unresolved> {
+    match recording.bytes(span) {
+        Some(bytes) if bytes.len() == size => Ok(words(bytes).map(f32::from_bits)),
+        _ => Err(Unresolved::Payload),
+    }
+}
+
+/// The first `N` little-endian dwords of `bytes`, which callers size to
+/// hold them.
+fn words<const N: usize>(bytes: &[u8]) -> [u32; N] {
+    std::array::from_fn(|i| u32_at(bytes, i * WORD_BYTES))
+}
+
+/// Whether D3D12 takes this viewport: no negative size, depths in 0 to 1
+/// and in order, and every edge inside the viewport bounds. Each
+/// comparison is false for a NaN and the bounds are finite, so a value
+/// that is not finite fails. Whether D3D12 takes a least depth above the
+/// most was not checked, so that is refused too.
+fn viewport_valid(&[left, top, width, height, near, far]: &[f32; 6]) -> bool {
+    let (min, max) = (VIEWPORT_BOUNDS_MIN as f32, VIEWPORT_BOUNDS_MAX as f32);
+    let depth = 0.0..=1.0;
+    (width >= 0.0 && height >= 0.0)
+        && (depth.contains(&near) && depth.contains(&far))
+        && near <= far
+        && (left >= min && top >= min)
+        && (left + width <= max && top + height <= max)
+}
+
+/// Whether the rectangle (left, top, right, bottom) is not inside out.
+fn scissor_valid(&[left, top, right, bottom]: &[i32; 4]) -> bool {
+    right >= left && bottom >= top
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::fixtures::le;
+    use super::super::{Pipeline, RenderTargets};
+    use super::*;
+
+    const DESCRIPTION: usize = 3;
+    const TARGET: u64 = 0x100;
+    const DEPTH: u64 = 0x200;
+    const VIEWPORT: [f32; 6] = [0.5, 1.5, 64.0, 32.0, 0.0, 1.0];
+    const SCISSOR: [i32; 4] = [-2, 0, 64, 32];
+    const FACTOR: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
+    const COLOUR: [f32; 4] = [0.0, 0.125, 0.5, 1.0];
+    const DRAW: Command = Command::Draw {
+        vertices: 3,
+        instances: 1,
+        start_vertex: 0,
+        start_instance: 0,
+    };
+
+    fn viewports(r: &mut Recording, values: &[[f32; 6]]) -> Command {
+        Command::Viewports(
+            r.copy(&le(values.as_flattened(), f32::to_le_bytes))
+                .unwrap(),
+        )
+    }
+
+    fn scissors(r: &mut Recording, values: &[[i32; 4]]) -> Command {
+        Command::Scissors(
+            r.copy(&le(values.as_flattened(), i32::to_le_bytes))
+                .unwrap(),
+        )
+    }
+
+    fn targets(r: &mut Recording, handles: &[u64]) -> RenderTargets {
+        RenderTargets {
+            count: handles.len() as u32,
+            handles: Some(r.copy(&le(handles, u64::to_le_bytes)).unwrap()),
+            single_range: false,
+            depth: None,
+        }
+    }
+
+    fn pipeline(description: usize) -> Command {
+        Command::Pipeline(Pipeline {
+            description,
+            state_carried: true,
+        })
+    }
+
+    /// A list that binds everything a draw needs, with no draw yet.
+    fn bound() -> Recording {
+        let mut r = Recording::new();
+        let command = viewports(&mut r, &[VIEWPORT]);
+        r.push(command);
+        let command = scissors(&mut r, &[SCISSOR]);
+        r.push(command);
+        let factor = r.copy(&le(&FACTOR, f32::to_le_bytes)).unwrap();
+        r.push(Command::BlendFactor(factor));
+        r.push(pipeline(DESCRIPTION));
+        r.push(Command::GraphicsRootSignature(4));
+        let one = targets(&mut r, &[TARGET]);
+        r.push(Command::RenderTargets(one));
+        r
+    }
+
+    /// [`bound`], then `more`, then one draw.
+    fn drawn(more: impl FnOnce(&mut Recording) -> Vec<Command>) -> Recording {
+        let mut r = bound();
+        for command in more(&mut r) {
+            r.push(command);
+        }
+        r.push(DRAW);
+        r
+    }
+
+    fn clear(r: &mut Recording, rects: &[u8]) -> Command {
+        Command::ClearRenderTarget {
+            handle: TARGET,
+            color: r.copy(&le(&COLOUR, f32::to_le_bytes)).unwrap(),
+            rects: r.copy(rects).unwrap(),
+        }
+    }
+
+    /// A host that logs what it is asked and answers from a script, then
+    /// makes everything.
+    #[derive(Default)]
+    struct Fake {
+        draws: Vec<Draw>,
+        clears: Vec<Clear>,
+        draw_answers: Vec<Result<Made, Unresolved>>,
+        clear_answers: Vec<Result<(), Unresolved>>,
+    }
+
+    impl Host for Fake {
+        fn draw(&mut self, draw: &Draw) -> Result<Made, Unresolved> {
+            self.draws.push(draw.clone());
+            let next = self.draws.len() - 1;
+            let made = Ok(Made { waited: false });
+            self.draw_answers.get(next).copied().unwrap_or(made)
+        }
+
+        fn clear(&mut self, clear: &Clear) -> Result<(), Unresolved> {
+            self.clears.push(*clear);
+            let next = self.clears.len() - 1;
+            self.clear_answers.get(next).copied().unwrap_or(Ok(()))
+        }
+    }
+
+    /// The one reason the single draw of `r` was refused for, and that the
+    /// host was never asked.
+    fn refusal(r: &Recording) -> Unresolved {
+        let mut host = Fake::default();
+        let executed = replay(&[r], &mut host);
+        assert!(host.draws.is_empty(), "a refused draw reached the host");
+        assert_eq!(executed.draws_made, 0);
+        assert_eq!(executed.draws_refused.total(), 1, "{executed:?}");
+        let all = [
+            Unresolved::State,
+            Unresolved::Unset,
+            Unresolved::Payload,
+            Unresolved::Rectangles,
+            Unresolved::Topology,
+            Unresolved::Pipeline,
+            Unresolved::Targets,
+            Unresolved::Arguments,
+            Unresolved::Host,
+        ];
+        assert_eq!(all.len(), Unresolved::COUNT);
+        *all.iter()
+            .find(|&&why| executed.draws_refused.of(why) == 1)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_whole_draw_reaches_the_host_with_exact_values() {
+        let odd = [f32::MIN_POSITIVE, -0.0, 3.0e-5, 1.0e3, 0.25, 0.75];
+        let rect = [i32::MIN, -1, i32::MAX, 7];
+        let r = drawn(|r| {
+            vec![
+                viewports(r, &[VIEWPORT, odd]),
+                scissors(r, &[SCISSOR, rect]),
+            ]
+        });
+        let mut host = Fake::default();
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(
+            host.draws,
+            [Draw {
+                description: DESCRIPTION,
+                vertices: 3,
+                instances: 1,
+                viewports: vec![VIEWPORT, odd],
+                scissors: vec![SCISSOR, rect],
+                blend_factor: FACTOR,
+                targets: vec![TARGET],
+                depth: None,
+            }]
+        );
+        let bits = |v: &[f32; 6]| v.map(f32::to_bits);
+        assert_eq!(bits(&host.draws[0].viewports[1]), bits(&odd), "bit exact");
+        assert_eq!(
+            executed,
+            Executed {
+                draws_made: 1,
+                ..Executed::default()
+            }
+        );
+    }
+
+    #[test]
+    fn each_pure_reason_is_named_and_the_first_wins() {
+        // State: a start vertex, whatever else is wrong after it.
+        let mut r = Recording::new();
+        r.push(pipeline(DESCRIPTION));
+        r.push(Command::GraphicsRootSignature(4));
+        r.push(Command::RenderTargets(RenderTargets {
+            depth: Some(DEPTH),
+            ..RenderTargets::default()
+        }));
+        r.push(Command::Draw {
+            vertices: 3,
+            instances: 1,
+            start_vertex: 1,
+            start_instance: 0,
+        });
+        assert_eq!(refusal(&r), Unresolved::State, "State beats Unset");
+
+        // Unset: nothing set, and a target span that names no bytes.
+        let mut r = Recording::new();
+        r.push(pipeline(DESCRIPTION));
+        r.push(Command::GraphicsRootSignature(4));
+        r.push(Command::RenderTargets(RenderTargets {
+            count: 1,
+            handles: Some(Span { start: 64, len: 8 }),
+            single_range: false,
+            depth: None,
+        }));
+        r.push(DRAW);
+        assert_eq!(refusal(&r), Unresolved::Unset, "Unset beats Payload");
+        for unset in 0..3 {
+            let mut r = Recording::new();
+            for (i, &command) in bound().commands().iter().enumerate() {
+                if i != unset {
+                    r.push(command);
+                }
+            }
+            // The spans name the other recording's bytes: never read.
+            r.push(DRAW);
+            assert_eq!(refusal(&r), Unresolved::Unset, "command {unset} left out");
+        }
+
+        // Payload: a ragged viewport span, and a single range of two.
+        let r = drawn(|r| {
+            let ragged = Span {
+                start: 0,
+                len: VIEWPORT_BYTES - 1,
+            };
+            let mut two = targets(r, &[TARGET]);
+            (two.count, two.single_range) = (2, true);
+            vec![Command::Viewports(ragged), Command::RenderTargets(two)]
+        });
+        assert_eq!(refusal(&r), Unresolved::Payload, "Payload beats Targets");
+    }
+
+    #[test]
+    fn a_bad_payload_is_refused_whole() {
+        let far = Span {
+            start: 1 << 16,
+            len: VIEWPORT_BYTES,
+        };
+        let cases: [fn(&mut Recording) -> Command; 12] = [
+            |_| Command::Viewports(Span { start: 1, len: 0 }),
+            |r| Command::Scissors(r.copy(&[0; RECT_BYTES + 1]).unwrap()),
+            |r| Command::BlendFactor(r.copy(&[0; BLEND_FACTOR_BYTES - 4]).unwrap()),
+            |r| Command::BlendFactor(r.copy(&[0; BLEND_FACTOR_BYTES + 4]).unwrap()),
+            |r| viewports(r, &[VIEWPORT; VIEWPORTS_MAX as usize + 1]),
+            |r| scissors(r, &[SCISSOR; VIEWPORTS_MAX as usize + 1]),
+            |r| Command::RenderTargets(targets(r, &[TARGET; RENDER_TARGETS_MAX as usize + 1])),
+            // Nine in one range: the cap comes before the range.
+            |r| {
+                let mut nine = targets(r, &[TARGET]);
+                (nine.count, nine.single_range) = (RENDER_TARGETS_MAX + 1, true);
+                Command::RenderTargets(nine)
+            },
+            // A count with no handles, and counts that are not the handles'.
+            |_| {
+                Command::RenderTargets(RenderTargets {
+                    count: 1,
+                    ..RenderTargets::default()
+                })
+            },
+            |r| {
+                let mut short = targets(r, &[TARGET]);
+                short.count = 2;
+                Command::RenderTargets(short)
+            },
+            |r| {
+                let mut long = targets(r, &[TARGET, TARGET]);
+                (long.count, long.depth) = (0, Some(DEPTH));
+                Command::RenderTargets(long)
+            },
+            |r| {
+                let mut odd = targets(r, &[TARGET]);
+                odd.handles = Some(r.copy(&[0; CPU_HANDLE_BYTES + 1]).unwrap());
+                Command::RenderTargets(odd)
+            },
+        ];
+        for (n, case) in cases.into_iter().enumerate() {
+            let r = drawn(|r| vec![case(r)]);
+            assert_eq!(refusal(&r), Unresolved::Payload, "case {n}");
+        }
+        for command in [
+            Command::Viewports(far),
+            Command::Scissors(far),
+            Command::BlendFactor(far),
+        ] {
+            let r = drawn(|_| vec![command]);
+            assert_eq!(refusal(&r), Unresolved::Payload, "{command:?}");
+        }
+        let r = drawn(|_| {
+            vec![Command::RenderTargets(RenderTargets {
+                count: 1,
+                handles: Some(far),
+                single_range: false,
+                depth: None,
+            })]
+        });
+        assert_eq!(
+            refusal(&r),
+            Unresolved::Payload,
+            "handles outside the arena"
+        );
+    }
+
+    #[test]
+    fn the_caps_themselves_are_taken() {
+        let r = drawn(|r| {
+            vec![
+                viewports(r, &[VIEWPORT; VIEWPORTS_MAX as usize]),
+                scissors(r, &[SCISSOR; VIEWPORTS_MAX as usize]),
+                Command::RenderTargets(targets(r, &[TARGET; RENDER_TARGETS_MAX as usize])),
+            ]
+        });
+        let mut host = Fake::default();
+        assert_eq!(replay(&[&r], &mut host).draws_made, 1);
+        let draw = &host.draws[0];
+        assert_eq!(draw.viewports.len(), VIEWPORTS_MAX as usize);
+        assert_eq!(draw.scissors.len(), VIEWPORTS_MAX as usize);
+        assert_eq!(draw.targets.len(), RENDER_TARGETS_MAX as usize);
+    }
+
+    #[test]
+    fn a_viewport_d3d12_does_not_take_is_refused() {
+        let (min, max) = (VIEWPORT_BOUNDS_MIN as f32, VIEWPORT_BOUNDS_MAX as f32);
+        let with = |at: usize, value: f32| {
+            let mut v = VIEWPORT;
+            v[at] = value;
+            v
+        };
+        let mut refused = vec![
+            // A negative width or height.
+            with(2, -1.0),
+            with(3, -1.0),
+            // A depth outside 0 to 1.
+            with(4, -0.5),
+            with(5, 1.5),
+            // A least depth above the most.
+            [0.0, 0.0, 8.0, 8.0, 0.75, 0.25],
+            // An origin below the bounds, with the far edge inside them.
+            [min - 1.0, 0.0, 8.0, 8.0, 0.0, 1.0],
+            [0.0, min - 1.0, 8.0, 8.0, 0.0, 1.0],
+            // A far edge past the bounds.
+            [max - 4.0, 0.0, 8.0, 8.0, 0.0, 1.0],
+            [0.0, max - 4.0, 8.0, 8.0, 0.0, 1.0],
+        ];
+        for at in 0..6 {
+            for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                refused.push(with(at, value));
+            }
+        }
+        for viewport in refused {
+            // A good viewport before it does not excuse it.
+            let r = drawn(|r| vec![viewports(r, &[VIEWPORT, viewport])]);
+            assert_eq!(refusal(&r), Unresolved::Payload, "{viewport:?}");
+        }
+        let taken = [
+            [min, min, 0.0, 0.0, 0.0, 0.0],
+            [max - 8.0, max - 8.0, 8.0, 8.0, 1.0, 1.0],
+            with(4, 1.0),
+        ];
+        for viewport in taken {
+            let r = drawn(|r| vec![viewports(r, &[viewport])]);
+            assert_eq!(replay(&[&r], &mut Fake::default()).draws_made, 1);
+        }
+    }
+
+    #[test]
+    fn an_inside_out_scissor_is_refused() {
+        for rect in [[4, 0, 3, 8], [0, 4, 8, 3]] {
+            let r = drawn(|r| vec![scissors(r, &[SCISSOR, rect])]);
+            assert_eq!(refusal(&r), Unresolved::Payload, "{rect:?}");
+        }
+        // An empty rectangle draws nothing, and is one D3D12 takes.
+        let r = drawn(|r| vec![scissors(r, &[[4, 4, 4, 4]])]);
+        assert_eq!(replay(&[&r], &mut Fake::default()).draws_made, 1);
+    }
+
+    #[test]
+    fn a_single_range_is_one_handle_or_refused() {
+        let range = |count: u32| {
+            drawn(|r| {
+                let mut range = targets(r, &[TARGET]);
+                (range.count, range.single_range) = (count, true);
+                vec![Command::RenderTargets(range)]
+            })
+        };
+        assert_eq!(refusal(&range(2)), Unresolved::Targets);
+        let mut host = Fake::default();
+        assert_eq!(replay(&[&range(1)], &mut host).draws_made, 1);
+        assert_eq!(host.draws[0].targets, [TARGET]);
+    }
+
+    #[test]
+    fn a_depth_only_draw_has_no_targets() {
+        let r = drawn(|_| {
+            vec![Command::RenderTargets(RenderTargets {
+                depth: Some(DEPTH),
+                ..RenderTargets::default()
+            })]
+        });
+        let mut host = Fake::default();
+        assert_eq!(replay(&[&r], &mut host).draws_made, 1);
+        assert!(host.draws[0].targets.is_empty());
+        assert_eq!(host.draws[0].depth, Some(DEPTH));
+    }
+
+    #[test]
+    fn state_does_not_cross_lists() {
+        let first = drawn(|_| Vec::new());
+        let mut second = Recording::new();
+        second.push(DRAW);
+        let mut host = Fake::default();
+        let executed = replay(&[&first, &second], &mut host);
+        assert_eq!(executed.draws_made, 1);
+        assert_eq!(executed.draws_refused.of(Unresolved::State), 1);
+        assert_eq!(host.draws.len(), 1);
+    }
+
+    #[test]
+    fn an_undescribed_pipeline_refuses_the_draws_after_it() {
+        let r = drawn(|_| vec![Command::NoPipeline]);
+        assert_eq!(refusal(&r), Unresolved::State);
+    }
+
+    #[test]
+    fn a_whole_target_clear_reaches_the_host_before_any_bind() {
+        let mut r = Recording::new();
+        let whole = clear(&mut r, &[]);
+        r.push(whole);
+        let rects = clear(&mut r, &[0; RECT_BYTES]);
+        r.push(rects);
+        r.push(Command::ClearRenderTarget {
+            handle: TARGET,
+            color: Span { start: 0, len: 12 },
+            rects: Span::default(),
+        });
+        r.push(Command::ClearRenderTarget {
+            handle: TARGET,
+            color: Span {
+                start: 1 << 16,
+                len: CLEAR_COLOR_BYTES,
+            },
+            rects: Span::default(),
+        });
+        let mut host = Fake::default();
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(
+            host.clears,
+            [Clear {
+                handle: TARGET,
+                color: COLOUR
+            }]
+        );
+        assert_eq!(executed.clears_made, 1);
+        assert_eq!(executed.clears_refused.of(Unresolved::Rectangles), 1);
+        assert_eq!(executed.clears_refused.of(Unresolved::Payload), 2);
+        assert_eq!(executed.clears_refused.total(), 3);
+        assert_eq!(executed.draws_refused, Tally::default());
+    }
+
+    #[test]
+    fn a_host_answer_is_counted_under_its_reason() {
+        let mut r = drawn(|_| Vec::new());
+        r.push(DRAW);
+        r.push(DRAW);
+        r.push(DRAW);
+        let whole = clear(&mut r, &[]);
+        r.push(whole);
+        r.push(whole);
+        let mut host = Fake {
+            draw_answers: vec![
+                Ok(Made { waited: true }),
+                Err(Unresolved::Topology),
+                Ok(Made { waited: false }),
+                Err(Unresolved::Arguments),
+            ],
+            clear_answers: vec![Err(Unresolved::Targets), Ok(())],
+            ..Fake::default()
+        };
+        let executed = replay(&[&r], &mut host);
+        assert_eq!((executed.draws_made, executed.draws_waited), (2, 1));
+        assert_eq!(executed.draws_refused.of(Unresolved::Topology), 1);
+        assert_eq!(executed.draws_refused.of(Unresolved::Arguments), 1);
+        assert_eq!(executed.draws_refused.total(), 2);
+        assert_eq!(executed.clears_made, 1);
+        assert_eq!(executed.clears_refused.of(Unresolved::Targets), 1);
+        assert_eq!(executed.clears_refused.total(), 1);
+        assert_eq!((host.draws.len(), host.clears.len()), (4, 2));
+    }
+
+    #[test]
+    fn a_gpu_that_replays_nothing_refuses_all_of_several_lists() {
+        let mut first = drawn(|_| Vec::new());
+        let whole = clear(&mut first, &[]);
+        first.push(whole);
+        let second = drawn(|_| Vec::new());
+        let executed = refuse_all(&[&first, &second]);
+        assert_eq!(executed.draws_refused.of(Unresolved::Host), 2);
+        assert_eq!(executed.clears_refused.of(Unresolved::Host), 1);
+        assert_eq!(
+            (
+                executed.draws_made,
+                executed.draws_waited,
+                executed.clears_made
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(refuse_all(&[]), Executed::default());
+    }
+
+    #[test]
+    fn a_gpu_memory_refuses_every_list_and_shows_no_frame_by_default() {
+        #[derive(Debug)]
+        struct Plain;
+        impl crate::GpuMemory for Plain {
+            fn commit(&self, _address: u64, _len: u64) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let mut r = drawn(|_| Vec::new());
+        r.push(DRAW);
+        let whole = clear(&mut r, &[]);
+        r.push(whole);
+        let executed = crate::GpuMemory::execute(&Plain, &[&r]);
+        assert_eq!(executed.draws_refused.of(Unresolved::Host), 2);
+        assert_eq!(executed.clears_refused.of(Unresolved::Host), 1);
+        assert_eq!(
+            (executed.draws_made, executed.clears_made),
+            (0, 0),
+            "{executed:?}"
+        );
+        assert!(crate::GpuMemory::frame(&Plain).is_none());
+        assert!(!crate::GpuMemory::replays_lists(&Plain));
+    }
+
+    #[test]
+    fn a_failed_host_made_nothing_it_can_show() {
+        let mut executed = Executed {
+            draws_made: 3,
+            draws_waited: 2,
+            clears_made: 1,
+            ..Executed::default()
+        };
+        executed.draws_refused.add(Unresolved::State);
+        executed.clears_refused.add(Unresolved::Rectangles);
+        let failed = executed.host_failed();
+        assert_eq!(
+            (failed.draws_made, failed.draws_waited, failed.clears_made),
+            (0, 0, 0)
+        );
+        assert_eq!(failed.draws_refused.of(Unresolved::Host), 3);
+        assert_eq!(failed.draws_refused.of(Unresolved::State), 1);
+        assert_eq!(failed.clears_refused.of(Unresolved::Host), 1);
+        assert_eq!(failed.clears_refused.of(Unresolved::Rectangles), 1);
+        assert_eq!(failed.draws_refused.total(), 4);
+    }
+}
