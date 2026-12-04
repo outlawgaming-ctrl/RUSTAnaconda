@@ -198,13 +198,18 @@ pub enum Hatch {
     /// writes is kept past the run. Counted once per provider opened.
     /// Removed when saves are written to disk.
     SaveNotKept,
+    /// The title opened a movie with the video middleware and got a handle
+    /// that decodes nothing: the movie reports its size and frame rate, and
+    /// no frame is ever drawn. Counted once per movie opened. Removed when
+    /// movies are decoded.
+    VideoNotDecoded,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 29] = [
+    pub const ALL: [Hatch; 30] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -234,6 +239,7 @@ impl Hatch {
         Hatch::GraphicsNotServed,
         Hatch::UserStandIn,
         Hatch::SaveNotKept,
+        Hatch::VideoNotDecoded,
     ];
 
     /// The hatch's position in [`Self::ALL`].
