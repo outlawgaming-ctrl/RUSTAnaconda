@@ -158,7 +158,10 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   from retail data before any reference tables entered it. Its git history
   shows both commits are ancestors of, and earlier than, the GPL fill
   (`c55c5fa`) and the window corrections (`b1c3099`). The control codes also
-  equal the rank rule that `crates/bcpack/tests/measured.rs` derives.
+  equal the rank rule that `crates/bcpack/tests/measured.rs` derives. The 80
+  control codes of modes 0 and 2 are this project's own measurement (step 4,
+  `tools/bcpack-fit` censuses 3 and 4 on the player's stores), judged with the
+  public BC7 partition and anchor tables.
 - Microsoft silicon-rans (https://github.com/microsoft/silicon-rans, MIT,
   commit `2f6827d`): bcpack-rs generated its rANS model tables
   (`crates/bcpack/src/tables.rs`) from that project's `mdu_minirans.v`, and
