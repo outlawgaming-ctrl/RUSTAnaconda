@@ -587,12 +587,19 @@ fn a_pipelines_draw_entries_are_made_or_say_why_not() {
     let one = [ColourFormat::Abgr32];
     assert_eq!(
         report_of(&shader, &pixel, &one),
-        "draw entries: vertex made, pixel made"
+        "draw entries: vertex made (runs whole), pixel made (runs whole)"
+    );
+    // Each made entry names what stops its program, counted by its stop
+    // table, which has a row for each place the lane form stops.
+    let stopping = container(&[FLOAT_EXP, ENDPGM]);
+    assert_eq!(
+        report_of(&stopping, &pixel, &one),
+        "draw entries: vertex made (stops at: v_exp_f32_e32 x2), pixel made (runs whole)"
     );
     // A pixel entry draws to at most seven targets.
     let line = report_of(&shader, &patched_pixel(8), &[ColourFormat::R32; 8]);
     assert!(
-        line.starts_with("draw entries: vertex made, pixel not made: "),
+        line.starts_with("draw entries: vertex made (runs whole), pixel not made: "),
         "{line}"
     );
     let line = report_of(b"DXBC", &pixel, &one);
@@ -600,16 +607,16 @@ fn a_pipelines_draw_entries_are_made_or_say_why_not() {
         line.starts_with("draw entries: vertex not read: "),
         "{line}"
     );
-    assert!(line.ends_with(", pixel made"), "{line}");
-    // A pixel shader whose export is not patched is not read.
+    assert!(line.ends_with(", pixel made (runs whole)"), "{line}");
+    // A pixel shader whose export is not patched is read but not patched.
     assert_eq!(
         report_of(&shader, &shader, &one),
-        "draw entries: vertex made, pixel not read: export patch length: needs 0x4 bytes \
+        "draw entries: vertex made (runs whole), pixel not patched: export patch length: needs 0x4 bytes \
          at offset 0x19c, past the end"
     );
     assert_eq!(
         report_of(&shader, &pixel, &[ColourFormat::R32; 2]),
-        "draw entries: vertex made, pixel not read: target 1 is bound but the shader has no \
+        "draw entries: vertex made (runs whole), pixel not patched: target 1 is bound but the shader has no \
          export patch for it"
     );
 }
@@ -630,7 +637,7 @@ fn each_draw_entry_keeps_its_programs_stop_table() {
 
 fn report_of(vertex: &[u8], pixel: &[u8], targets: &[ColourFormat]) -> String {
     let (vertex, pixel) = draw_entries(vertex, pixel, targets);
-    draw_line(&vertex, &pixel)
+    draw_line(vertex.as_ref(), pixel.as_ref())
 }
 
 /// The slot the title's vertex shaders use.
@@ -1109,6 +1116,17 @@ fn a_pixel_record_says_where_each_target_is_patched_and_what_the_code_ships() {
     );
     let shader = evidence_of(&pixel_record(past - 1), &code, &[]).unwrap();
     assert!(shader.export_patches().is_ok());
+
+    // A patch over the identity is refused, as the draw refuses it.
+    let over = IDENTITY_DWORDS as u32 - 1;
+    let shader = evidence_of(&pixel_record(over), &code, &[]).unwrap();
+    assert_eq!(
+        shader.export_patches(),
+        Err(ContainerError::Unexpected {
+            what: "export patch offset",
+            found: over.into()
+        })
+    );
 
     // A patch of no dwords, and one longer than a snippet.
     let mut record = pixel_record(at);

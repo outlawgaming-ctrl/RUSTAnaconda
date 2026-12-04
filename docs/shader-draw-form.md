@@ -130,7 +130,7 @@ shader and its reference agree on what an export means:
 |---|---|
 | `pos0` | `SV_Position`, the four dwords as floats |
 | `paramN` | `nointerpolation uint4 PARAMn`, raw dwords |
-| `mrtN` | the colour target its slot is mapped to, read by the target's export format: which channels a dword pair holds, and with `compr` whether the 16-bit halves are floats or integers |
+| `mrtN` | the colour target its slot is mapped to, read by the target's export format: which channels a dword pair holds, and with `compr` whether the 16-bit halves are floats or integers. The export is the one patched in for the bound target's format (§8 step 6), not the shipped one |
 | lane not active at a colour export with `vm` | `discard` |
 
 `export::meaning` takes the export format of the target the slot is
@@ -379,7 +379,22 @@ one turn, so a vector instruction costs one lane's work. What remains:
    pixel entries are made (`container::draw_entries`, reported by
    `container::draw_line`), with the launch map,
    a one-to-one attribute linkage, slot `n` to target `n` and export
-   formats taken from the target formats all assumed. Under
+   formats taken from the target formats all assumed. The shipped pixel
+   code holds one format's export whatever the target, and the console
+   runtime patches the export in for each bound target's format (the
+   pixel record's export table). `container::draw_entries` lowers that
+   patched code (`ConsoleShader::patched_program`), never the shipped
+   code. A bound target with no patch or no snippet for its format, a
+   patch over the identity or past the program, or more than eight
+   targets is refused, and the line says the pixel is `not patched` and
+   why; a container that does not parse is `not read`. The shortcut: a
+   bound target the shader does not write is refused, not left
+   unpatched. The `[shader]` line, the survey and the evidence line still
+   read the shipped code (the evidence line names where each target is
+   patched and the format the code ships, both through one patch window
+   check). So the draw line names each made entry's stops, the pixel's
+   from the patched code. Compiled and unit tested on synthetic
+   containers; not run in the game. Under
    `ANACONDA_DRAW_PIPELINES=1` the run's GPU also compiles the entries and
    makes a host pipeline from them (`anaconda_d3d12::gpu::draw`, reached
    through `GpuMemory::draw_pipeline`), once for each description, on a
@@ -399,8 +414,9 @@ one turn, so a vector instruction costs one lane's work. What remains:
    names each unserved method's arguments and rate, prints list fields at
    draw-shaped calls and checks every close (§9).
 7. When a real shader needs them: the quad launch, the stage record's
-   register map, the console's attribute map, export formats and
-   provoking-vertex state.
+   register map, the console's attribute map, export formats read from
+   the console's pipeline state (now assumed from the target formats;
+   the export patch is applied, step 6) and provoking-vertex state.
 
 ## 9. List methods and list fields: where draws may come from (step 6)
 
@@ -716,8 +732,10 @@ and no list field set, so no command copies fields.
   carries or why it carries none) in `anaconda-api`'s shader module.
   Descriptions are shared, and `DRAWS` stays the only entry cache.
   Lowering stays at creation, because the title may free its shader code
-  later. `container::draw_entries` also hands back each entry's stop table
-  (built, §9.9 step 3).
+  later. `container::draw_entries` lowers the pixel code patched for the
+  bound targets' export formats (`ConsoleShader::patched_program`, §8
+  step 6), and also hands back each entry's stop table (built, §9.9
+  step 3).
 - Recording is on only when the run's GPU says it replays lists. Otherwise
   every handler falls to `unserved`: the old path, with the old counts.
 - Each recorded draw or dispatch that is not made counts

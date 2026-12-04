@@ -294,7 +294,7 @@ fn of_draw(vertex: Blob, pixel: Blob, state: &State) -> (String, Option<usize>) 
     let mut number = None;
     let made = entries_of(vertex, pixel, state).and_then(|(entries, described)| {
         number = Some(described);
-        let line = draw_line::<()>(&Ok(()), &Ok(()));
+        let line = draw_line(Ok(&entries.0), Ok(&entries.1));
         let line = format!("{line}; description {described}");
         let carried = state
             .carried
@@ -383,7 +383,7 @@ fn entries_of(vertex: Blob, pixel: Blob, state: &State) -> Result<(Arc<Entries>,
     let entries = draws.entries.entry(key).or_insert_with_key(|(v, p, _)| {
         match draw_entries(v, p, &formats) {
             (Ok(vertex), Ok(pixel)) => Ok(Arc::new((vertex, pixel))),
-            (vertex, pixel) => Err(draw_line(&vertex, &pixel)),
+            (vertex, pixel) => Err(draw_line(vertex.as_ref(), pixel.as_ref())),
         }
     });
     let entries = entries.clone()?;
