@@ -24,7 +24,9 @@
 //! the reciprocal of the rounded root).
 //!
 //! It runs the instructions around the wave operations: the scalar ALU and
-//! compares on 32- and 64-bit values, program control, and the 32-bit
+//! compares on 32- and 64-bit values, program control, a write of the
+//! float mode that keeps single floats rounding to nearest even
+//! ([`scalar::set_mode`]), and the 32-bit
 //! integer vector ALU (the high dword of a product and a shift and add of
 //! three sources among it), the pack of two single floats into half floats, a
 //! pixel shader's read of a flat attribute ([`input`]) and exports
@@ -280,7 +282,7 @@ impl Wave64 {
     /// modifier, or what an operand names. `None` when the interpreter runs
     /// it, which leaves only the refusals that depend on the wave's values
     /// ([`lanes::DPP8_INACTIVE_SOURCE`], [`lanes::PERMUTE_ACROSS_HALVES`],
-    /// [`vector::MASK_BIT_OF_DISABLED_LANE`], [`vector::PACKED_NAN`],
+    /// [`vector::MASK_BIT_OF_DISABLED_LANE`], [`vector::PACKED_HALF`],
     /// those of float arithmetic ([`float::REFUSALS`]),
     /// [`input::NOT_THE_PRIM_MASK`], [`export::REPEATED`],
     /// [`memory::DESCRIPTOR`], [`memory::NOT_GIVEN`] and

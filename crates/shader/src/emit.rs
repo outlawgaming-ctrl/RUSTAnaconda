@@ -38,7 +38,7 @@ use anaconda_wave::memory::{LaneLoad, ScalarLoad, DESCRIPTOR, NOT_GIVEN};
 use anaconda_wave::scalar::{
     destination, immediate, is_64, Condition, Control, Saved, CLEAR_BIT, CLEAR_BIT_64,
     CONDITIONAL_MOVE, CONDITIONAL_MOVE_64, EXEC_OPS, EXTRACT_FIELD, FIELD_WIDTH, MOVE_CONSTANT,
-    MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64,
+    MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64, SET_REGISTER,
 };
 use anaconda_wave::vector::{
     clamps, dpp16_ctrl, lanewise, split, Lanewise, MASK_BIT_OF_DISABLED_LANE, MASK_SOURCE,
@@ -1008,6 +1008,9 @@ fn scalar(inst: &Instruction, name: &str) -> Option<Body> {
         CONDITIONAL_MOVE | CONDITIONAL_MOVE_64 => return conditional_move(inst),
         CLEAR_BIT | CLEAR_BIT_64 => return set_bit(inst, "old & ~bit"),
         SET_BIT | SET_BIT_64 => return set_bit(inst, "old | bit"),
+        // What the interpreter runs of it changes nothing it keeps
+        // (`scalar::set_mode`); the rest it refuses whatever a wave holds.
+        SET_REGISTER => return Some(Body::default()),
         _ => {}
     }
     PURE.iter().find(|(n, _)| *n == name)?;

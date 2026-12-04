@@ -41,14 +41,15 @@
 //!   as the survey counts it.
 
 use crate::emit::{Behind, Reached, CALL_PLACE, CALL_REGISTER};
-use crate::survey::{count, hardware_register, loads, register_write, tallied, Tally};
+use crate::survey::{count, loads, tallied, Tally};
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{Encoding, Instruction, Operand, Special, Value};
 use anaconda_wave::access::Source;
 use anaconda_wave::float::Basis;
 use anaconda_wave::scalar::{
-    immediate, Pure, CLEAR_BIT, CLEAR_BIT_64, CONDITIONAL_MOVE, CONDITIONAL_MOVE_64, EXTRACT_FIELD,
-    MOVE_CONSTANT, MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64,
+    hardware_register, immediate, mode_write, register_write, Pure, CLEAR_BIT, CLEAR_BIT_64,
+    CONDITIONAL_MOVE, CONDITIONAL_MOVE_64, EXTRACT_FIELD, MODE_REGISTER, MOVE_CONSTANT,
+    MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64,
 };
 use anaconda_wave::vector::{lanewise, split, Lanewise};
 use anaconda_wave::{base_name, SGPRS};
@@ -56,12 +57,6 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::{fmt, iter};
 
-/// The hardware register `s_setreg` names by 1: MODE (ISA XML, the
-/// `HW_REG_MODE` value of the SIMM16 ID field).
-const MODE_REGISTER: u16 = 1;
-/// The bits of MODE the pass follows: 7:0, rounding and denormals (plan
-/// D5). Bits above them are not established.
-const MODE_BITS: u16 = 8;
 /// The SOPP instructions that set mode fields from an immediate. Where in
 /// MODE they put it is not established, so they leave the mode unknown.
 const MODE_IMMEDIATES: [&str; 2] = ["s_round_mode", "s_denorm_mode"];
@@ -553,16 +548,12 @@ impl State {
         if bits.id != MODE_REGISTER {
             return self.mode;
         }
-        if bits.offset + bits.size > MODE_BITS {
+        let Ok((covered, written)) = mode_write(bits, literal) else {
             return Mode::Unknown;
-        }
-        // The literal's low `size` bits go to the field (ISA XML).
-        let field = ((1u32 << bits.size) - 1) << bits.offset;
-        let written = literal << bits.offset & field;
-        let whole = (1u32 << MODE_BITS) - 1;
+        };
         match self.mode {
-            _ if field == whole => Mode::Set(written as u8),
-            Mode::Set(old) => Mode::Set((u32::from(old) & !field | written) as u8),
+            _ if covered == u8::MAX => Mode::Set(written),
+            Mode::Set(old) => Mode::Set(old & !covered | written),
             _ => Mode::Unknown,
         }
     }

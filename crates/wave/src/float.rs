@@ -7,8 +7,11 @@
 //! the IEEE and clamp bits) is part of the program resource register the
 //! title writes with a draw's state (LLVM's `SIDefines.h` names its
 //! fields `FLOAT_MODE`, `IEEE_MODE` and `DX10_CLAMP`), which no launch
-//! carries yet, and `s_setreg` is refused, so the mode is the same for a
-//! whole run but not known. Outside the domain a lane refuses by value:
+//! carries yet, and `s_setreg_imm32_b32` runs only when it keeps single
+//! floats rounding to nearest even ([`crate::scalar::set_mode`]), so no
+//! write changes what the float work assumes of the mode: nearest-even
+//! rounding, and denormals refused by value whichever way it sets them.
+//! Outside the domain a lane refuses by value:
 //! [`NAN`], [`DENORMAL`], [`SIGNED_ZERO`], [`FRACT_ONE`] and
 //! [`OUT_OF_RANGE`]. They are lifted when the register reaches the launch.
 //!

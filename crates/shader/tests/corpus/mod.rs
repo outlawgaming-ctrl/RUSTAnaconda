@@ -187,6 +187,15 @@ pub const FLOWS: &[&[u32]] = &[
     &[0x7e00_02ea, 0x0539_7700, ENDPGM],
     &[0xd777_0000, 0x0004_0100, ENDPGM],
     PIXEL_SHAPE,
+    // s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 8) of 0xf0, which keeps
+    // single floats nearest even, then v_add_f32_e32 v1, v0, v2, which
+    // rounds; then of 0xf3, toward zero, which stops before the sum.
+    &[0xba80_3801, 0x0000_00f0, 0x0602_0500, ENDPGM],
+    &[0xba80_3801, 0x0000_00f3, 0x0602_0500, ENDPGM],
+    // The same write of 0x00, which flushes denormals, then
+    // v_cvt_pkrtz_f16_f32_e32 v1, v0, v2, which stops on a value not
+    // zero below the smallest normal half float, as without the write.
+    &[0xba80_3801, 0x0000_0000, 0x5e02_0500, ENDPGM],
     // s_mov_b64 exec, -1, then a lane instruction: v_mov_b32 v1, 7, and
     // one the interpreter refuses whatever a wave holds (v_exp_f32 v0,
     // v1). A wave launched with one lane stops at either for the lanes
@@ -342,7 +351,7 @@ const EDGES: [u32; 12] = [
 /// Single floats at the edges of the half floats, and no NaN: exact
 /// values, values between two half floats, the largest half float and
 /// values past it, the infinities, both zeros, and values around the
-/// smallest half floats with and without a leading one.
+/// smallest normal half float, which below it stop a pack.
 const FLOATS: [u32; 17] = [
     0x3f80_0000,
     0xc000_0000,
@@ -604,15 +613,18 @@ const WORLDS: &[(u64, u64, bool, Fill)] = &[
         FLOATS[(reg * 5 + lane * 7) % FLOATS.len()]
     }),
     // Float triples: the cases every sum and product runs, then normals
-    // from a seed with exponents close together, apart, and anywhere.
+    // from a seed with exponents apart, close together, anywhere, and
+    // inside the normal half floats. The second and the last are pixel
+    // worlds whose attributes pack whole.
     (u64::MAX, 0, true, float_triple),
     (u64::MAX, 0x5555_5555_aaaa_aaaa, false, |reg, lane| {
-        float_noise(2, reg, lane)
+        float_noise(40, reg, lane)
     }),
-    (u64::MAX, 0, false, |reg, lane| float_noise(40, reg, lane)),
+    (u64::MAX, 0, false, |reg, lane| float_noise(2, reg, lane)),
     (0xffff_0000_ffff_ffff, 0, true, |reg, lane| {
         float_noise(253, reg, lane)
     }),
+    (u64::MAX, 0, false, |reg, lane| float_noise(20, reg, lane)),
     // The float edges, seven a world.
     (u64::MAX, 0, false, |reg, lane| float_edge(0, reg, lane)),
     (u64::MAX, 0, false, |reg, lane| float_edge(1, reg, lane)),

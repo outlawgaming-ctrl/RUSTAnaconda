@@ -15,8 +15,8 @@ use crate::launch::{
     MASK_AS_NUMBER,
 };
 use crate::memory::{Memory, DESCRIPTOR, NOT_GIVEN, NO_BOUND, RAW_DWORDS};
-use crate::scalar::{extracted, FIELD_WIDTH, PURE};
-use crate::vector::{plain, COMPARES, LANEWISE, PACKED_NAN};
+use crate::scalar::{extracted, FIELD_WIDTH, MODE_ROUND, PURE, REGISTER_BITS};
+use crate::vector::{plain, COMPARES, LANEWISE, PACKED_HALF};
 use crate::{base_name, float, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES};
 use anaconda_rdna::{decode_wave, ErrorKind, Instruction, Modifiers, Wave};
 
@@ -667,8 +667,8 @@ const PACK_HALVES_DPP: Line = (
 /// out by hand: exact values, values between two half floats (0.1, and
 /// one unit below 1 + 2/1024, which rounding to nearest takes up), the
 /// largest half float and finite values past it, the infinities, both
-/// zeros, and the half floats without a leading one down to those too
-/// small for any.
+/// zeros, and the smallest normal half float of both signs, which values
+/// a little over it give too.
 const HALVES_OF: [(u32, u32); 16] = [
     (0x3f80_0000, 0x3c00), // 1.0
     (0xc000_0000, 0xc000), // -2.0
@@ -682,10 +682,10 @@ const HALVES_OF: [(u32, u32); 16] = [
     (0xff80_0000, 0xfc00),
     (0x0000_0000, 0x0000),
     (0x8000_0000, 0x8000),
-    (0x3880_0000, 0x0400), // 2^-14, the smallest with a leading one
-    (0x387f_ffff, 0x03ff),
-    (0x3380_0000, 0x0001), // 2^-24, the smallest half float
-    (0xb37f_ffff, 0x8000), // just under it, negative
+    (0x3880_0000, 0x0400), // 2^-14, the smallest normal half float
+    (0xb880_0000, 0x8400),
+    (0x3880_0001, 0x0400),
+    (0x3f7f_ffff, 0x3bff), // the single float under 1.0
 ];
 /// A quiet NaN.
 const NAN: u32 = 0x7fc0_0000;
@@ -709,7 +709,7 @@ fn two_singles_pack_into_half_floats_rounded_toward_zero() {
 }
 
 #[test]
-fn a_nan_in_an_active_lane_is_not_packed() {
+fn a_nan_or_a_value_below_the_smallest_normal_half_is_not_packed() {
     // In either source and either half; an inactive lane's is not read.
     for (reg, lane) in [(0, 3), (2, 3), (0, 40), (2, 63)] {
         let mut wave = Wave64::new();
@@ -720,7 +720,7 @@ fn a_nan_in_an_active_lane_is_not_packed() {
         let stopped = run(&mut wave, &[PACK_HALVES, ENDPGM]);
         let refused = matches!(
             stopped,
-            Err(Error::Refused { offset: 0, refusal, .. }) if refusal == PACKED_NAN
+            Err(Error::Refused { offset: 0, refusal, .. }) if refusal == PACKED_HALF
         );
         assert!(refused, "v{reg} lane {lane}: {stopped:?}");
         assert!(snapshot(&wave) == before, "v{reg} lane {lane} wrote");
@@ -729,12 +729,29 @@ fn a_nan_in_an_active_lane_is_not_packed() {
         run(&mut wave, &[PACK_HALVES, ENDPGM]).unwrap();
         expect(&wave, 1, |l| if l == lane { UNTOUCHED } else { 0 });
     }
-    // A signalling NaN and a negative one are NaNs too.
-    for nan in [0x7f80_0001, 0xffff_ffff] {
-        let mut wave = Wave64::new();
-        wave.exec = 1;
-        wave.set_vgpr(0, 0, nan);
-        assert!(run(&mut wave, &[PACK_HALVES, ENDPGM]).is_err(), "{nan:#x}");
+    // A signalling NaN and a negative one are NaNs too. A value not zero
+    // below 2^-14 rests on the denormal mode: a single denormal, a half
+    // denormal's value, and one that packs to a zero.
+    for refused in [
+        0x7f80_0001,
+        0xffff_ffff,
+        0x0000_0001,
+        0x807f_ffff,
+        0x387f_ffff,
+        0xb380_0000,
+        0x0080_0000,
+    ] {
+        for reg in [0, 2] {
+            let mut wave = Wave64::new();
+            wave.exec = 1;
+            wave.set_vgpr(reg, 0, refused);
+            let stopped = run(&mut wave, &[PACK_HALVES, ENDPGM]);
+            let named = matches!(
+                stopped,
+                Err(Error::Refused { refusal, .. }) if refusal == PACKED_HALF
+            );
+            assert!(named, "v{reg} {refused:#x}: {stopped:?}");
+        }
     }
 }
 
@@ -3100,8 +3117,20 @@ fn the_first_lane_to_refuse_names_the_stop() {
 fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
     let misaligned = Refusal::Unestablished("a misaligned SGPR tuple");
     let dpp16_source_mods = Refusal::Modifier("DPP16 source neg or abs");
-    let cases: [(Line, Refusal); 27] = [
+    let cases: [(Line, Refusal); 36] = [
         (("v_exp_f32_e32 v0, v1", &[0x7e004b01]), Refusal::Opcode),
+        // Hardware register writes: a single-float round mode other than
+        // nearest even, MODE bits past 7, another register, and the
+        // forms that read or write a register's value.
+        (SETREG_ROUND_UP, MODE_ROUND),
+        (SETREG_ROUND_BIT_1, MODE_ROUND),
+        (SETREG_TOWARD_ZERO, MODE_ROUND),
+        (SETREG_MODE_10, REGISTER_BITS),
+        (SETREG_MODE_BIT_8, REGISTER_BITS),
+        (SETREG_MODE_WHOLE, REGISTER_BITS),
+        (SETREG_TRAPSTS, REGISTER_BITS),
+        (SETREG_FROM_SGPR, Refusal::Opcode),
+        (GETREG_MODE, Refusal::Opcode),
         // The clamp bit of an opcode of three sources, which the decoder
         // takes and cannot print, and a field width that is a constant.
         (
@@ -3244,6 +3273,137 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
             line.0
         );
     }
+}
+
+/// `s_setreg_imm32_b32` writes of MODE (id 1) that run: round and
+/// denormal modes nearest even and kept, of both precisions; literal bits
+/// past the size, which are not written; the half and double round mode
+/// toward zero; the single-float denormal mode flushing both ways; bit 1
+/// of the single-float round mode cleared.
+const SETREG_MODE_F0: Line = (
+    "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 8), 0xf0",
+    &[0xba803801, 0x000000f0],
+);
+const SETREG_MODE_HIGH_LITERAL: Line = (
+    "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 8), 0x3f0",
+    &[0xba803801, 0x000003f0],
+);
+const SETREG_HALF_ROUND: Line = (
+    "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), 3",
+    &[0xba800881, 0x00000003],
+);
+const SETREG_SINGLE_FLUSH: Line = (
+    "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 4, 2), 0",
+    &[0xba800901, 0x00000000],
+);
+const SETREG_ROUND_BIT_1_CLEAR: Line = (
+    "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 1, 1), 0",
+    &[0xba800041, 0x00000000],
+);
+/// Writes refused: the single-float round mode toward +infinity, toward
+/// -infinity by its bit 1 alone, and toward zero; MODE bits 9:0, bit 8,
+/// all 32; TRAPSTS (id 3); a register's value written and read.
+const SETREG_ROUND_UP: Line = (
+    "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 8), 0xf1",
+    &[0xba803801, 0x000000f1],
+);
+const SETREG_ROUND_BIT_1: Line = (
+    "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 1, 1), 1",
+    &[0xba800041, 0x00000001],
+);
+const SETREG_TOWARD_ZERO: Line = (
+    "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 2), 3",
+    &[0xba800801, 0x00000003],
+);
+const SETREG_MODE_10: Line = (
+    "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 10), 0",
+    &[0xba804801, 0x00000000],
+);
+const SETREG_MODE_BIT_8: Line = (
+    "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 8, 1), 0",
+    &[0xba800201, 0x00000000],
+);
+const SETREG_MODE_WHOLE: Line = (
+    "s_setreg_imm32_b32 hwreg(HW_REG_MODE), 0",
+    &[0xba80f801, 0x00000000],
+);
+const SETREG_TRAPSTS: Line = (
+    "s_setreg_imm32_b32 hwreg(HW_REG_TRAPSTS, 0, 8), 0",
+    &[0xba803803, 0x00000000],
+);
+const SETREG_FROM_SGPR: Line = ("s_setreg_b32 hwreg(HW_REG_MODE, 0, 8), s0", &[0xb9803801]);
+const GETREG_MODE: Line = ("s_getreg_b32 s0, hwreg(HW_REG_MODE, 0, 8)", &[0xb9003801]);
+
+#[test]
+fn a_mode_write_that_keeps_single_floats_nearest_even_runs_and_changes_nothing() {
+    for line in [
+        SETREG_MODE_F0,
+        SETREG_MODE_HIGH_LITERAL,
+        SETREG_HALF_ROUND,
+        SETREG_SINGLE_FLUSH,
+        SETREG_ROUND_BIT_1_CLEAR,
+    ] {
+        let mut wave = source_wave();
+        wave.scc = true;
+        let before = snapshot(&wave);
+        run(&mut wave, &[line, ENDPGM]).unwrap_or_else(|e| panic!("{}: {e}", line.0));
+        assert!(snapshot(&wave) == before, "{} wrote something", line.0);
+        assert_eq!(Wave64::refusal(&decoded(line)), None, "{}", line.0);
+    }
+}
+
+/// What a write of `literal` to `size` bits of hardware register `id` from
+/// bit `offset` does, bit by bit: it runs when it writes only MODE bits
+/// 7:0 and no set bit to the single-float round mode, bits 1:0.
+fn mode_write_expected(id: u32, offset: u32, size: u32, literal: u32) -> Option<Refusal> {
+    const MODE: u32 = 1;
+    const MODE_FIELDS: u32 = 8;
+    const ROUND_FIELD: u32 = 2;
+    if id != MODE || offset + size > MODE_FIELDS {
+        return Some(REGISTER_BITS);
+    }
+    let rounds =
+        (offset..offset + size).any(|bit| bit < ROUND_FIELD && literal >> (bit - offset) & 1 == 1);
+    rounds.then_some(MODE_ROUND)
+}
+
+#[test]
+fn every_register_offset_and_size_of_a_register_write_runs_or_is_refused_by_its_bits() {
+    const ID_FIELD: u32 = 64;
+    const OFFSET_SHIFT: u32 = 6;
+    const SIZE_SHIFT: u32 = 11;
+    const SETREG_IMM32: u32 = 0xba80_0000;
+    // Literal bits past every size; every low byte is tried for MODE.
+    const AROUND: u32 = 0x5a5a_5a00;
+    let mut wave = source_wave();
+    let before = snapshot(&wave);
+    for id in 0..ID_FIELD {
+        for offset in 0..u32::BITS {
+            for size in 1..=u32::BITS {
+                let low_bytes = if id == 1 { 0..=0xff } else { 0..=1 };
+                for literal in low_bytes.flat_map(|byte| [byte, AROUND | byte]) {
+                    let word =
+                        SETREG_IMM32 | (size - 1) << SIZE_SHIFT | offset << OFFSET_SHIFT | id;
+                    let program = [word, literal, ENDPGM.1[0]];
+                    let at = format!("id {id}, offset {offset}, size {size}, literal {literal:#x}");
+                    let (inst, _) = decode_wave(&program, 0, Wave::Wave64).unwrap();
+                    let want = mode_write_expected(id, offset, size, literal);
+                    assert_eq!(Wave64::refusal(&inst), want, "{at}");
+                    match wave.run(&program, STEP_LIMIT) {
+                        Ok(_) => assert_eq!(want, None, "{at}"),
+                        Err(Error::Refused { refusal, .. }) => {
+                            assert_eq!(Some(refusal), want, "{at}")
+                        }
+                        Err(e) => panic!("{at}: {e}"),
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        snapshot(&wave) == before,
+        "a register write wrote something"
+    );
 }
 
 /// The translator asks [`Wave64::refusal`] what to refuse before any wave

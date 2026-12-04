@@ -19,8 +19,17 @@ pub const MASK_BIT_OF_DISABLED_LANE: Refusal =
     Refusal::Unestablished("the lane-mask bit of an active lane whose write DPP disables");
 
 /// What the interpreter gives `v_cvt_pkrtz_f16_f32` of a NaN in an active
-/// lane: which half-float NaN the hardware packs is not established.
-pub const PACKED_NAN: Refusal = Refusal::Unestablished("the half float a NaN packs to");
+/// lane, or of a value not zero below the smallest normal half float
+/// (2^-14): which half-float NaN the hardware packs is not established,
+/// and whether a single denormal read or a half denormal made is kept is
+/// the float mode's denormal field (MODE bits 7:4), which no launch
+/// carries yet and an accepted mode write may set to flush
+/// ([`crate::scalar::set_mode`]). Below 2^-14 the rule has no exception,
+/// as [`float::DENORMAL`]'s has none, so a value that packs to a zero
+/// either way is refused too.
+pub const PACKED_HALF: Refusal = Refusal::Unestablished(
+    "a NaN, or a value not zero below the smallest normal half float, packed to a half float",
+);
 
 /// The source that holds a carry-in or select mask, or an opcode's third
 /// value: the third.
@@ -147,11 +156,19 @@ const HALF_EXPONENT_MAX: u32 = 0x1f;
 const EXPONENT_REBIAS: u32 = 112;
 /// A half float's sign bit.
 const HALF_SIGN: u32 = 1 << (u16::BITS - 1);
+/// A single float's bits but its sign.
+const SINGLE_MAGNITUDE: u32 = u32::MAX >> 1;
+/// The single float 2^-14, the smallest normal half float.
+const SMALLEST_NORMAL_HALF: u32 = (EXPONENT_REBIAS + 1) << SINGLE_FRACTION_BITS;
 
 /// The half float nearest single float `bits` on the side of zero, or
-/// `None` for a NaN. A finite value past the largest half float gives
-/// that largest one, as rounding toward zero does.
+/// `None` for a NaN and a value not zero below the smallest normal half
+/// float ([`PACKED_HALF`]). A finite value past the largest half float
+/// gives that largest one, as rounding toward zero does.
 fn half_toward_zero(bits: u32) -> Option<u32> {
+    if (1..SMALLEST_NORMAL_HALF).contains(&(bits & SINGLE_MAGNITUDE)) {
+        return None;
+    }
     let sign = bits >> u16::BITS & HALF_SIGN;
     let exponent = bits >> SINGLE_FRACTION_BITS & SINGLE_EXPONENT_MAX;
     let fraction = bits & ((1 << SINGLE_FRACTION_BITS) - 1);
@@ -164,11 +181,8 @@ fn half_toward_zero(bits: u32) -> Option<u32> {
         e if e > EXPONENT_REBIAS => {
             (e - EXPONENT_REBIAS) << HALF_FRACTION_BITS | fraction >> dropped
         }
-        // Below the smallest normal half float: the fraction with its
-        // leading one, in units of the smallest half float.
-        e => (fraction | 1 << SINGLE_FRACTION_BITS)
-            .checked_shr(dropped + 1 + EXPONENT_REBIAS - e)
-            .unwrap_or(0),
+        // Only a zero is left.
+        _ => 0,
     };
     Some(sign | magnitude)
 }
@@ -234,7 +248,7 @@ pub const LANEWISE: &[(&str, Lanewise)] = &[
     ("v_cndmask_b32", Lanewise::Select),
     (
         "v_cvt_pkrtz_f16_f32",
-        Lanewise::Checked(pack_halves, PACKED_NAN),
+        Lanewise::Checked(pack_halves, PACKED_HALF),
     ),
 ];
 

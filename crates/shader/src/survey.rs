@@ -25,7 +25,8 @@ use anaconda_rdna::table::Field;
 use anaconda_rdna::{Hwreg, Image, Instruction, Modifiers, Special, Value};
 use anaconda_wave::export::Kind;
 use anaconda_wave::memory::DWORD_BYTES;
-use anaconda_wave::{base_name, Error};
+use anaconda_wave::scalar::register_write;
+use anaconda_wave::Error;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -36,8 +37,6 @@ const MOST_FIRST_STOPS: usize = 8;
 /// The most kinds the line lists of each tally; the rest are counted.
 const MOST_KINDS: usize = 48;
 
-/// The write of a literal to a hardware register's bits.
-const SET_REGISTER: &str = "s_setreg_imm32_b32";
 /// What comes before the name of a fault that only a path past a stop
 /// reaches: the survey may have made it, by walking where no wave goes.
 const BEHIND_A_STOP: &str = "behind a stop ";
@@ -182,26 +181,6 @@ fn flags(kind: &mut String, named: &[(bool, &str)]) {
 fn set_register(inst: &Instruction) -> Option<String> {
     let (Hwreg { id, offset, size }, literal) = register_write(inst)?;
     Some(format!("({id}, {offset}, {size}, {literal:#x})"))
-}
-
-/// The bits an `s_setreg_imm32_b32` writes, and its literal.
-pub(crate) fn register_write(inst: &Instruction) -> Option<(Hwreg, u32)> {
-    if base_name(inst.info.name) != SET_REGISTER {
-        return None;
-    }
-    match inst.operand(Field::Literal).map(|operand| &operand.value) {
-        Some(Value::Literal(literal)) => Some((hardware_register(inst)?, *literal)),
-        _ => None,
-    }
-}
-
-/// The hardware register bits an `s_setreg` or `s_getreg` immediate
-/// names; none for an immediate wider than the field.
-pub(crate) fn hardware_register(inst: &Instruction) -> Option<Hwreg> {
-    match inst.operand(Field::Imm).map(|operand| &operand.value) {
-        Some(Value::Imm(bits)) => Some(Hwreg::of(u16::try_from(*bits).ok()?)),
-        _ => None,
-    }
 }
 
 /// An image instruction's mnemonic, dimension number and flags.

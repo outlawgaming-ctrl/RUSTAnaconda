@@ -235,6 +235,23 @@ SDWA forms stop every wave by name, as modifiers not applied.
 `v_mul_hi_u32` and `s_mulk_i32` are exact. The sources are in
 [CREDITS.md](../CREDITS.md).
 
+A write of the float mode (`s_setreg_imm32_b32`, the shader resources
+plan's D5) runs, and changes nothing the shader keeps, when it writes
+only MODE bits 7:0 and leaves single floats rounding to nearest even: the
+one field the float work assumes a value of. The others it does not
+read: denormals in and out of float arithmetic stop by value, no half-
+or double-float arithmetic runs, and the half floats
+`v_cvt_pkrtz_f16_f32` packs ignore the round mode, while a value not zero
+below the smallest normal half float (2^-14), which the denormal mode
+decides, stops by value (`vector::PACKED_HALF`), as a NaN does.
+Every other write stops every wave that reaches it, with the instruction
+(its register, bits and literal) in the stop's text
+(`anaconda_wave::scalar`): `MODE_ROUND` for a single-float round mode
+other than nearest even, and `REGISTER_BITS` for another register,
+MODE bits above 7 or a range reaching past them. `s_setreg_b32` and
+`s_getreg_b32` are not run. The written mode is not kept, so a shader
+that rounds stays counted as approximate below.
+
 A shader that holds a float result that is not established says so
 (`Lowered::approximations`), and each read of a wave's or a draw's outcome
 counts it once as `Hatch::ShaderApproximate`, whether or not a lane ran
