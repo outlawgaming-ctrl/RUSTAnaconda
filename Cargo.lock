@@ -42,6 +42,7 @@ dependencies = [
 name = "anaconda-api"
 version = "0.0.0"
 dependencies = [
+ "anaconda-bcpack",
  "anaconda-loader",
  "anaconda-measure",
  "anaconda-memory",
@@ -52,6 +53,14 @@ dependencies = [
  "anaconda-texture",
  "miniz_oxide 0.8.9",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "anaconda-bcpack"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

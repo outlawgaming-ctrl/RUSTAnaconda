@@ -212,6 +212,11 @@ pub enum Hatch {
     /// no frame is ever drawn. Counted once per movie opened. Removed when
     /// movies are decoded.
     VideoNotDecoded,
+    /// A storage read of BCPack texture blocks (§5 step 8) whose rebuilt
+    /// blocks rest on a dictionary slot the ported decoder's tables do not
+    /// fix, so those blocks may differ from the console's. Counted once per
+    /// such block. Removed when the decoder's tables are complete.
+    TextureBlocksUnfitted,
 }
 
 impl Hatch {
@@ -250,6 +255,7 @@ impl Hatch {
         Hatch::UserStandIn,
         Hatch::SaveNotKept,
         Hatch::VideoNotDecoded,
+        Hatch::TextureBlocksUnfitted,
     ];
 
     /// The hatch's position in [`Self::ALL`].

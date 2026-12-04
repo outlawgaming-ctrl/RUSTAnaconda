@@ -135,6 +135,35 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   console shader packed in a shader container. No miniz_oxide code is
   copied into this repository.
 
+## bcpack-rs
+
+- Project: https://github.com/Ahmet-Dedeler/bcpack-rs (a BCPack decoder),
+  by Ahmet Dedeler.
+- Licence: MIT OR Apache-2.0, used here under MIT. The texts are in
+  [`third_party/licenses/`](third_party/licenses/) (`bcpack-rs-LICENSE-MIT`,
+  `bcpack-rs-LICENSE-APACHE`), with the project's own notices in
+  `bcpack-rs-THIRD_PARTY_NOTICES.md`.
+- Use: `crates/bcpack` (`anaconda-bcpack`, design §5 step 8) is a port of its
+  `src/{rans,tables,format,bc1,bcn,bc7,encode}.rs`, `data/*.json` and the
+  synthetic tests in `tests/{modes,roundtrip}.rs`, at commit
+  `c23cf5cef7e4aa94f505734a76ebb25c42dc5621`. Each file keeps its header.
+  The command line tool, texture store reader and pixel decoder are not
+  ported.
+- Microsoft silicon-rans (https://github.com/microsoft/silicon-rans, MIT,
+  commit `2f6827d`): bcpack-rs generated its rANS model tables
+  (`crates/bcpack/src/tables.rs`) from that project's `mdu_minirans.v`, and
+  its lane decoder (`src/rans.rs`) ports that file's `decoder` module. The
+  licence text is in `bcpack-rs-THIRD_PARTY_NOTICES.md`.
+- **GPL-derived tables, kept by the owner's decision (2026-12-04).** The
+  dictionary tables in `crates/bcpack/data/reference/` (`bc3.json`,
+  `bc4.json`, `bc5.json`, `bc7.json`, and 75 slots of `bc1_window.json`)
+  were filled by bcpack-rs from the tables of a GPL-licensed reference
+  decoder (its commit `c55c5fa`; `bc4.json` says so). DATA-RULES.md rule 6
+  keeps GPL code out; the owner chose to keep these values as constants of
+  the format. They are isolated in that folder and are to be replaced by
+  tables rebuilt from the public format description alone, checked against
+  this decoder's output; that change deletes the folder and this paragraph.
+
 ## Mesa register database (reference only)
 
 - Project: https://gitlab.freedesktop.org/mesa/mesa,

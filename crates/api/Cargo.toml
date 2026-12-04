@@ -8,6 +8,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+anaconda-bcpack = { path = "../bcpack" }
 anaconda-loader = { path = "../loader" }
 anaconda-measure = { path = "../measure" }
 anaconda-memory = { path = "../memory" }

@@ -9,7 +9,7 @@
 //!
 //! | offset | field |
 //! |---|---|
-//! | 0x00 | options: bit 0 zlib, bit 21 paged, bit 22 memory source |
+//! | 0x00 | options: bit 0 zlib, bits 1 to 4 BCPack mode, bit 21 paged, bit 22 memory source |
 //! | 0x08 | destination address; paged, its first page's entry in the title's page-number table |
 //! | 0x10 | paged: the offset in the first page (u16) |
 //! | 0x18 | destination size (u32) |
@@ -23,8 +23,11 @@
 //!
 //! A paged request (run 85) fills a run of the title's 64 KiB physical
 //! pages: page i's number is the table entry i after the one at +0x08.
-//! Bits 1 to 3 are the block's codec when it is not zlib; those codecs are
-//! not known, so such requests are refused, counted. The title fills some
+//! Bits 1 to 4 are the BCPack mode (the PC's `DSTORAGE_REQUEST_OPTIONS`
+//! `BcpackMode`: 1 BC1, 3 BC3, 4 BC4, 5 BC5, 7 BC7): the source is one
+//! BCPack chunk, decoded to the destination's BCn blocks by
+//! `anaconda_bcpack` (run 88's 126 failing reads were modes 1, 5 and 7).
+//! BCPack after zlib, BC2 and BC6H are refused. The title fills some
 //! page entries only after the enqueue, before it enqueues the status
 //! (run 87: 61 requests found entry 0), so paged requests wait in the
 //! queue until `EnqueueStatus` or `Submit`.
@@ -33,6 +36,7 @@
 // shows the title waiting on them.
 
 use super::{unserved, Object, Vtable, E_NOINTERFACE, E_NOTIMPL, E_POINTER, IID_IUNKNOWN, S_OK};
+use anaconda_bcpack::format::Mode;
 use anaconda_measure::Hatch;
 use anaconda_native::with_run;
 use std::ffi::c_void;
@@ -56,8 +60,10 @@ const ZLIB: u64 = 1;
 const MEMORY_SOURCE: u64 = 0x40_0000;
 /// Option: the destination is a run of the title's physical pages.
 const PAGED: u64 = 0x20_0000;
+/// Options: the BCPack mode field (bits 1 to 4).
+const BCPACK: u64 = 0x1e;
 /// The option bits runs 39 and 85 showed and this queue serves.
-const KNOWN_OPTIONS: u64 = ZLIB | MEMORY_SOURCE | PAGED;
+const KNOWN_OPTIONS: u64 = ZLIB | BCPACK | MEMORY_SOURCE | PAGED;
 
 /// `E_INVALIDARG` and `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`.
 const E_INVALIDARG: u32 = 0x8007_0057;
@@ -120,6 +126,13 @@ fn serve(
     if request.options & !KNOWN_OPTIONS != 0 || request.source == 0 {
         return Err(E_INVALIDARG);
     }
+    let bcpack = match (request.options & BCPACK) >> 1 {
+        0 => None,
+        // shortcut: zlib then BCPack needs the PC's intermediate size, which
+        // the console request's layout does not show; no run has asked for it.
+        _ if request.options & ZLIB != 0 => return Err(E_INVALIDARG),
+        field => Some(bcpack_mode(field).ok_or(E_INVALIDARG)?),
+    };
     let mut owned;
     let source: &[u8] = if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: title memory the request names, `source_size` bytes.
@@ -131,6 +144,9 @@ fn serve(
         read_file(request.source, request.offset, &mut owned)?;
         &owned
     };
+    if let Some(mode) = bcpack {
+        return unpack(mode, source, destination);
+    }
     if request.options & ZLIB == 0 {
         let n = source.len().min(destination.len());
         destination[..n].copy_from_slice(&source[..n]);
@@ -162,6 +178,43 @@ fn serve(
         }
         _ => Err(E_INVALID_DATA),
     }
+}
+
+/// The decoded BCPack mode of the options field; BC2 and BC6H are not.
+fn bcpack_mode(field: u64) -> Option<Mode> {
+    Some(match field {
+        1 => Mode::Bc1,
+        3 => Mode::Bc3,
+        4 => Mode::Bc4,
+        5 => Mode::Bc5,
+        7 => Mode::Bc7,
+        _ => return None,
+    })
+}
+
+/// Decodes one BCPack chunk into as many BCn blocks as fill `destination`.
+fn unpack(mode: Mode, source: &[u8], destination: &mut [u8]) -> Result<(), u32> {
+    use anaconda_bcpack::bc1;
+    use std::sync::OnceLock;
+    static BC1_TABLES: OnceLock<(bc1::Window, bc1::QuadTable)> = OnceLock::new();
+    let (window, quads) = BC1_TABLES.get_or_init(|| {
+        (
+            bc1::Window::default_table(),
+            bc1::QuadTable::default_table(),
+        )
+    });
+    let blocks = destination.len() / mode.block_bytes();
+    let chunk = anaconda_bcpack::decode_chunk(mode, source, blocks, window, quads)
+        .map_err(|_| E_INVALID_DATA)?;
+    if chunk.unfitted_blocks != 0 {
+        with_run(|r| {
+            for _ in 0..chunk.unfitted_blocks {
+                r.hatches.add(Hatch::TextureBlocksUnfitted);
+            }
+        });
+    }
+    destination[..chunk.blocks.len()].copy_from_slice(&chunk.blocks);
+    Ok(())
 }
 
 /// A storage file's bytes at `offset`, when `file` is one of ours.
@@ -464,11 +517,11 @@ mod tests {
         assert_eq!(serve(&request, &mut out, |_, _, _| Err(5)), Err(5));
         let odd = Request {
             page_offset: 0,
-            options: 2,
+            options: 0x20,
             ..request
         };
         assert_eq!(serve(&odd, &mut out, |_, _, _| Ok(())), Err(E_INVALIDARG));
-        // Paged zlib is served; a paged block of an unknown codec is not.
+        // Paged zlib is served; a paged block of a mode not decoded is not.
         let feed = |_: u64, _: u64, b: &mut [u8]| {
             b.copy_from_slice(&packed);
             Ok(())
@@ -478,15 +531,61 @@ mod tests {
             ..request
         };
         assert_eq!(serve(&paged, &mut out, feed), Ok(()));
-        let codec = Request {
-            options: PAGED | 0xa,
-            ..request
-        };
-        assert_eq!(serve(&codec, &mut out, feed), Err(E_INVALIDARG));
+        for options in [PAGED | 0xc, PAGED | 0x4, PAGED | ZLIB | 0xa] {
+            let codec = Request { options, ..request };
+            assert_eq!(serve(&codec, &mut out, feed), Err(E_INVALIDARG));
+        }
         // A request for only the start of a block gets that start (run 85).
         let mut start = vec![0u8; 1000];
         assert_eq!(serve(&paged, &mut start, feed), Ok(()));
         assert_eq!(start, data[..1000]);
+    }
+
+    #[test]
+    fn bcpack_chunks_decode_to_the_destination_blocks() {
+        let (window, quads) = (
+            anaconda_bcpack::bc1::Window::default_table(),
+            anaconda_bcpack::bc1::QuadTable::default_table(),
+        );
+        // Run 88's three modes, in a 64 KiB page: options 0x200002 (BC1),
+        // 0x20000a (BC5) and 0x20000e (BC7).
+        for (field, mode) in [(1u64, Mode::Bc1), (5, Mode::Bc5), (7, Mode::Bc7)] {
+            let blocks = 0x1_0000 / mode.block_bytes();
+            let chunk = if mode == Mode::Bc1 {
+                anaconda_bcpack::encode::synthetic_bc1(3, blocks, 64).0
+            } else {
+                anaconda_bcpack::encode::synthetic(mode, 3, blocks, 64).0
+            };
+            let want = anaconda_bcpack::decode_chunk(mode, &chunk, blocks, &window, &quads)
+                .unwrap()
+                .blocks;
+            let request = Request {
+                page_offset: 0,
+                options: PAGED | field << 1,
+                destination: 1,
+                destination_size: 0x1_0000,
+                source: 7,
+                offset: 0,
+                source_size: chunk.len() as u32,
+            };
+            let mut out = vec![0u8; 0x1_0000];
+            let feed = |_: u64, _: u64, b: &mut [u8]| {
+                b.copy_from_slice(&chunk);
+                Ok(())
+            };
+            assert_eq!(serve(&request, &mut out, feed), Ok(()), "{mode:?}");
+            assert_eq!(out, want, "{mode:?}");
+            // A chunk that does not decode fails as bad data.
+            let junk = |_: u64, _: u64, b: &mut [u8]| {
+                b.fill(0xff);
+                Ok(())
+            };
+            assert_eq!(
+                serve(&request, &mut out, junk),
+                Err(E_INVALID_DATA),
+                "{mode:?}"
+            );
+        }
     }
 
     #[test]
@@ -534,7 +633,13 @@ mod tests {
         assert_eq!((done(status, 0), result(status, 0)), (1, S_OK));
 
         // Unknown options fail; the next status entry sees it.
-        enqueue(queue, &request_bytes(&Request { options: 2, ..good }));
+        enqueue(
+            queue,
+            &request_bytes(&Request {
+                options: 0x20,
+                ..good
+            }),
+        );
         enqueue(queue, std::ptr::null());
         mark(queue, status, 1);
         assert_eq!(result(status, 1), E_INVALIDARG);
@@ -547,7 +652,7 @@ mod tests {
         // reaches that entry.
         let entries = [0u64; 1];
         let paged = Request {
-            options: PAGED | 0xa,
+            options: PAGED | 0xc,
             destination: entries.as_ptr() as u64,
             ..good
         };
