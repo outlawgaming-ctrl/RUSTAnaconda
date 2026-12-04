@@ -177,7 +177,7 @@ impl fmt::Display for Topology {
 }
 
 /// An index format slot 47 binds: the two its one call site passes
-/// (run 78, run 83).
+/// (run 78). Only R16 has logged calls (run 83), so only R16 is served.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IndexFormat {
     /// `DXGI_FORMAT_R16_UINT`.
@@ -192,13 +192,11 @@ impl IndexFormat {
     /// `DXGI_FORMAT_R32_UINT`'s number.
     pub const R32_VALUE: u32 = 0x2a;
 
-    /// The format the view's `value` names, when it is one of the two.
+    /// The format the view's `value` names, when it is the served one:
+    /// R16. R32 stays unserved, so it marks the list, until a run logs an
+    /// R32 view (§9.2 item 2).
     pub fn of(value: u32) -> Option<IndexFormat> {
-        match value {
-            Self::R16_VALUE => Some(IndexFormat::R16),
-            Self::R32_VALUE => Some(IndexFormat::R32),
-            _ => None,
-        }
+        (value == Self::R16_VALUE).then_some(IndexFormat::R16)
     }
 
     /// The format's DXGI number.
@@ -232,7 +230,7 @@ pub struct IndexBuffer {
 
 impl IndexBuffer {
     /// The view the [`INDEX_BUFFER_VIEW_BYTES`] of `view` hold, when its
-    /// format is one of the two and its size is not 0; the address is the
+    /// format is served and its size is not 0; the address is the
     /// caller's to check.
     pub fn of_view(view: &[u8]) -> Option<IndexBuffer> {
         if view.len() != INDEX_BUFFER_VIEW_BYTES {
@@ -1031,7 +1029,7 @@ mod tests {
     }
 
     #[test]
-    fn an_index_buffer_view_is_taken_for_the_two_formats_and_a_size_only() {
+    fn an_index_buffer_view_is_taken_for_r16_and_a_size_only() {
         let r16 = IndexBuffer::of_view(&index_view(0x1000, 0x60, 0x39));
         assert_eq!(
             r16,
@@ -1041,11 +1039,10 @@ mod tests {
                 format: IndexFormat::R16
             })
         );
-        let r32 = IndexBuffer::of_view(&index_view(0x1000, 4, 0x2a)).unwrap();
-        assert_eq!(r32.format, IndexFormat::R32);
         assert_eq!(IndexFormat::R32.value(), 0x2a);
         assert_eq!(IndexFormat::R16.value(), 0x39);
-        for format in [0, 0x29, 0x2b, 0x38, 0x3a, 0x3e, u32::MAX] {
+        // R32 has no logged call yet, so it is not served.
+        for format in [0, 0x29, 0x2a, 0x2b, 0x38, 0x3a, 0x3e, u32::MAX] {
             assert_eq!(
                 IndexBuffer::of_view(&index_view(0x1000, 0x60, format)),
                 None,

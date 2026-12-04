@@ -606,16 +606,20 @@ fn index_buffer(on: bool, this: *const List, words: Words) -> u32 {
 }
 
 /// What a slot 47 call passing `at` records: an unbind for a null view;
-/// otherwise the view, read once now, when its format is one of the call
-/// site's two, its size is not 0 and `region` tracks its address.
+/// otherwise the view, read once now, when its format is served (R16), its
+/// size is not 0 and its bytes lie inside one region `region` tracks.
 fn index_view(at: u64, region: impl Fn(u64) -> Option<(u64, u64)>) -> Option<Command> {
     if at == 0 {
         return Some(Command::IndexBuffer(None));
     }
     let view = title_bytes(at, INDEX_BUFFER_VIEW_BYTES as u64)?;
     let buffer = IndexBuffer::of_view(&view)?;
-    region(buffer.address)?;
-    Some(Command::IndexBuffer(Some(buffer)))
+    let (start, len) = region(buffer.address)?;
+    let end = buffer
+        .address
+        .checked_sub(start)?
+        .checked_add(u64::from(buffer.size))?;
+    (end <= len).then_some(Command::IndexBuffer(Some(buffer)))
 }
 
 handler!(
@@ -1606,9 +1610,12 @@ mod tests {
             Some(Command::IndexBuffer(Some(buffer)))
         );
         assert_eq!(index_view(0, region), Some(Command::IndexBuffer(None)));
-        let r32 = view_bytes(&[(0x1100, 0x60, 0x2a)]);
-        assert!(index_view(r32.as_ptr() as u64, region).is_some());
+        let last = view_bytes(&[(0x1100, 0x100, 0x39)]);
+        assert!(index_view(last.as_ptr() as u64, region).is_some());
         for (address, size, format) in [
+            (0x1100, 0x60, 0x2a),
+            (0x1100, 0x200, 0x39),
+            (0x11ff, u32::MAX, 0x39),
             (0x1100, 0x60, 0x3e),
             (0x1100, 0x60, 0),
             (0x1100, 0, 0x39),
