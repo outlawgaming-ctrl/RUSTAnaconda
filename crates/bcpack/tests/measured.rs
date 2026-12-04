@@ -18,11 +18,44 @@ fn bc7_controls_follow_the_rank_rule() {
     let t = bc7::Tables::from_json(BC7).unwrap();
     let rule = bc7::ranked_codes();
     let mut expected = vec![None; 512];
-    for &(code, _, c) in &rule {
-        expected[code] = c;
+    for &(code, mode, c) in &rule {
+        // The rule's controls as they are; modes 0 and 2 measured.
+        expected[code] = c.or(t.control[code].filter(|m| m.mode == mode));
     }
     assert_eq!(t.control, expected);
-    assert_eq!(t.control.iter().flatten().count(), 205);
+    assert_eq!(t.control.iter().flatten().count(), 285);
+    // Measured codes: each partition of modes 0 and 2 once, descending
+    // inside each run of the rule, like the ruled modes.
+    let mut last = [None::<u8>; 8];
+    let mut used = [0u64; 8];
+    let mut prev_mode = None;
+    for &(code, mode, c) in &rule {
+        if prev_mode != Some(mode) {
+            last[mode as usize] = None;
+            prev_mode = Some(mode);
+        }
+        if c.is_some() {
+            continue;
+        }
+        let m = t.control[code].unwrap();
+        assert_eq!((m.rotation, m.index_selection), (0, 0));
+        assert!(
+            last[mode as usize].map_or(true, |p| m.partition < p),
+            "code {code}"
+        );
+        last[mode as usize] = Some(m.partition);
+        used[mode as usize] |= 1 << m.partition;
+    }
+    assert_eq!((used[0], used[2]), ((1 << 16) - 1, u64::MAX));
+    // The evidence rows name the same controls.
+    let v: serde_json::Value = serde_json::from_str(BC7).unwrap();
+    let evidence = v["evidence"].as_array().unwrap();
+    assert_eq!(evidence.len(), 80);
+    for e in evidence {
+        let f = |k: usize| e[k].as_u64().unwrap();
+        let c = t.control[bc7::control_code(f(0) as u16, f(1) as u16)].unwrap();
+        assert_eq!((c.mode as u64, c.partition as u64), (f(2), f(3)), "{e}");
+    }
     // 285 distinct codes; every control of the format's modes once, the
     // open ones (modes 0 and 2) in number.
     let codes: std::collections::BTreeSet<usize> = rule.iter().map(|r| r.0).collect();
