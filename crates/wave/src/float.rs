@@ -81,7 +81,7 @@ pub const REFUSALS: [(&str, Refusal); 5] = [
 /// The sign bit.
 const SIGN: u32 = 1 << 31;
 /// The bits of an infinity's magnitude.
-const INFINITY: u32 = 0x7f80_0000;
+pub const INFINITY: u32 = 0x7f80_0000;
 /// The smallest normal's magnitude.
 const MIN_NORMAL: u32 = 0x0080_0000;
 /// 1.0.
@@ -149,7 +149,8 @@ fn float(bits: u32) -> f32 {
     f32::from_bits(bits)
 }
 
-fn is_nan(bits: u32) -> bool {
+/// Whether a float's bits are a NaN, of either sign.
+pub fn is_nan(bits: u32) -> bool {
     bits & !SIGN > INFINITY
 }
 

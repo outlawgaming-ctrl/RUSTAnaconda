@@ -7,11 +7,16 @@
 //! ([`rectangle`](crate::rectangle)), which makes the same choices with the
 //! same integer comparisons. Corners are the vertex entry's positions as
 //! raw dwords, x, y, z and w.
+//!
+//! The pivot rule is inferred from corner orders that draw whole
+//! rectangles, not stated by any source; docs/shader-draw-form.md §3
+//! (rectangle lists) cites them (Mesa, MIT, behaviour only).
+
+use anaconda_wave::float::is_nan;
+pub(crate) use anaconda_wave::float::INFINITY;
 
 /// The bits of a float but its sign.
 pub(crate) const MAGNITUDE: u32 = 0x7fff_ffff;
-/// The bits of an infinity: a magnitude above it is a NaN.
-pub(crate) const INFINITY: u32 = 0x7f80_0000;
 
 /// A corner's position: x, y, z and w as raw dwords.
 pub type Corner = [u32; 4];
@@ -56,10 +61,6 @@ impl Rect {
         let next = corners[(self.pivot + 1) % 3];
         [self.fourth, previous, next]
     }
-}
-
-fn is_nan(bits: u32) -> bool {
-    bits & MAGNITUDE > INFINITY
 }
 
 /// Float equality of two dwords that are not NaN: +0 equals -0.
