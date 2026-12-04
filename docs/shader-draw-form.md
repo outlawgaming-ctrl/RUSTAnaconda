@@ -245,6 +245,8 @@ The second step carries it to the host (design/rect-list.md §5):
   `Arguments::geometry_stops` names its buffer, and `RectStop::outcome`
   reads it back and counts each reason reached once as
   `Hatch::ShaderStopped`, as `draw_outcome` does for the other stages.
+  Only the tests read it back so far: a run's resolver (`Unproven`) gives
+  no `Arguments`, so no run binds or reads any stage's stops yet.
 - The replay decode hands a draw under the rectangle list on as a
   triangle list, its vertex count the console's, under a rectangle
   pipeline only. It refuses by name a rectangle list under any other

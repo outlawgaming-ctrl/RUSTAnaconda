@@ -305,11 +305,13 @@ impl Host for Recorder<'_> {
     fn draw(&mut self, draw: &Draw) -> Result<Made, Unresolved> {
         // Everything resolves before the list is touched, so a refused
         // draw leaves no state behind.
-        // A rectangle list is drawn as three vertices a primitive, as on the
-        // console, for the rectangle pipeline's geometry entry; the decode
-        // hands one on as a triangle list already.
+        // The decode hands a rectangle draw on as a triangle list, once it has
+        // checked the pipeline is a rectangle one. A rectangle list here
+        // skipped that check, and this recorder cannot see the pipeline's
+        // type, so it is refused rather than drawn as half of each rectangle.
         let topology = match draw.topology {
-            Topology::TriangleList | Topology::RectangleList => D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            Topology::TriangleList => D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            Topology::RectangleList => return Err(Unresolved::RectangleTopologyType),
         };
         let pipeline = self.resolve.pipeline(draw.description)?;
         let targets = draw

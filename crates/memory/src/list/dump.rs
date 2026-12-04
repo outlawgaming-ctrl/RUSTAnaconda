@@ -281,7 +281,10 @@ fn replay_refusal(
         Some(Unresolved::TrianglesUnderRectangles) => {
             "refused: triangle list under a rectangle-list pipeline".to_string()
         }
-        Some(_) => format!("refused: pipeline topology type {topology_type}"),
+        Some(Unresolved::TopologyType) => {
+            format!("refused: pipeline topology type {topology_type}")
+        }
+        Some(other) => format!("refused: {other:?}"),
         None if !bound.graphics_views.values().all(RootView::readable) => {
             "refused: root view not a CBV or SRV".to_string()
         }

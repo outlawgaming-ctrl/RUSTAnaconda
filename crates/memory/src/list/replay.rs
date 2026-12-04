@@ -981,6 +981,23 @@ mod tests {
             });
             assert_eq!(replay(&[&r], &mut Fake::default()).draws_made, 1);
         }
+        // Indexed: the index count is the count checked.
+        let buffer = Command::IndexBuffer(Some(index_buffer(28)));
+        let four = Command::DrawIndexed {
+            indices: 4,
+            instances: 1,
+            start_index: 8,
+            base_vertex: 0,
+            start_instance: 0,
+        };
+        let r = drawn_indexed(vec![rectangle_pipeline, rectangles, buffer], four);
+        assert_eq!(refusal(&r), Unresolved::RectangleVertices);
+        let r = drawn_indexed(vec![rectangle_pipeline, rectangles, buffer], indexed(0, 0));
+        let mut host = Fake::default();
+        assert_eq!(replay(&[&r], &mut host).draws_made, 1);
+        assert_eq!(host.draws[0].topology, Topology::TriangleList);
+        assert_eq!(host.draws[0].vertices, 6);
+        assert!(host.draws[0].indexed.is_some());
     }
 
     #[test]
