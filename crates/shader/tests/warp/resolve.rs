@@ -375,11 +375,11 @@ fn the_frame_reads_back_the_last_drawn_rgba8_target() {
 }
 
 /// What this proves: with placeholder fill on, a placeholder target is
-/// filled with magenta before its first draw only, so the pixels the
-/// triangle did not cover read back magenta; a later list's clear is not
-/// overwritten by a second fill.
+/// filled with magenta before its first draw in each execute, so the
+/// pixels the triangle did not cover read back magenta, the same in the
+/// next execute, after that list's own clear.
 #[test]
-fn a_placeholder_target_is_filled_once_before_its_first_draw() {
+fn a_placeholder_target_is_filled_before_its_first_draw_in_each_execute() {
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
@@ -417,7 +417,7 @@ fn a_placeholder_target_is_filled_once_before_its_first_draw() {
         filled > 0 && filled < (SIDE * SIDE) as usize,
         "magenta around the triangle: {filled}"
     );
-    assert_eq!(drawn(true), 0, "the clear is not filled over");
+    assert_eq!(drawn(true), filled, "filled again, over the clear");
 }
 
 /// What this proves: each refusal the resolver adds is counted under its

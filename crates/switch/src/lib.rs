@@ -199,7 +199,7 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_PLACEHOLDER_FILL",
         kind: Kind::Hatch { delete_in_step: 4 },
         default: Default::Flag(false),
-        doc: "1: with ANACONDA_DRAW_RESOLVE, a placeholder render target (its earlier contents not carried) is filled with opaque magenta before the first draw made on it, so a capture shows which pixels the draws wrote. Counted with those draws as Hatch::PlaceholderTexture. Deleted when target contents are carried.",
+        doc: "1: with ANACONDA_DRAW_RESOLVE, a placeholder render target (its earlier contents not carried) is filled with opaque magenta before the first draw made on it in each execute, so a capture shows which pixels the draws wrote. Counted with those draws as Hatch::PlaceholderTexture. Deleted when target contents are carried.",
     },
     Switch {
         name: "ANACONDA_LIST_UNMARKED",
