@@ -1056,6 +1056,17 @@ method is proven.
   descriptions; the draws of every other description are refused and
   counted `Hatch::DrawDropped` as before. Deleted when every description
   resolves.
+- New `ANACONDA_LIST_UNMARKED`: `Kind::Hatch { delete_in_step: 3 }`,
+  comma-separated list slots, empty by default (first-draw PR M). Run 92
+  refused description 3's draw because eight unserved list calls came
+  before it on its list (slots 72, 74, 131, 126, 75, 24, 142 and 70), and
+  every unserved list call marks its list (`Unresolved::Marked`). An
+  unserved call at a listed slot does not mark the list: the draws after it
+  replay as if it did nothing, which may be wrong until its call site is
+  read (§9.2). Each such call counts `Hatch::ListCallUnmarked`. Slot 146 is
+  refused, because an unserved barrier always puts resources out of step.
+  A value that does not parse is logged, and every call then marks its
+  list. Deleted when those slots are served.
 - New `ANACONDA_SHADER_SURVEY`: `Kind::Debug`, a flag, off by default. On,
   the survey (§10) is made and logged the first time each distinct shader
   is seen: a second pass over the shader, so it slows the start. It has no

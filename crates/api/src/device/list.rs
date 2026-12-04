@@ -60,9 +60,10 @@ use anaconda_memory::list::{
 };
 use anaconda_native::with_run;
 use anaconda_pipeline::root_signature::ParameterKind;
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ops::{Deref, DerefMut};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// The bytes of one object pointer in an array the title passes.
 pub(super) const POINTER_BYTES: usize = 8;
@@ -210,6 +211,47 @@ pub(super) fn mark(this: *const List, slot: usize) {
     if slot == BARRIER {
         recording.push(Command::LostBarrier);
     }
+}
+
+/// Switch naming the list slots whose unserved calls leave their list
+/// unmarked.
+const UNMARKED_SWITCH: &str = "ANACONDA_LIST_UNMARKED";
+
+/// Whether an unserved call at list `slot` leaves its list unmarked
+/// ([`UNMARKED_SWITCH`], read once). A switch value that does not parse is
+/// logged and lets none pass, so every such call still marks its list.
+pub(super) fn unmarked(slot: usize) -> bool {
+    static SLOTS: OnceLock<BTreeSet<usize>> = OnceLock::new();
+    SLOTS
+        .get_or_init(|| {
+            let switches = anaconda_switch::Switches::from_env().ok();
+            let text = switches.as_ref().and_then(|s| s.text(UNMARKED_SWITCH));
+            unmarked_slots(text.unwrap_or("")).unwrap_or_else(|e| {
+                eprintln!("[graphics] {e}; every unserved list call marks its list");
+                BTreeSet::new()
+            })
+        })
+        .contains(&slot)
+}
+
+/// The slots `text` lists, comma-separated. Slot [`BARRIER`] is refused:
+/// an unserved barrier always puts its resources out of step.
+fn unmarked_slots(text: &str) -> Result<BTreeSet<usize>, String> {
+    let slots = text
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<usize>()
+                .map_err(|_| format!("{UNMARKED_SWITCH}: {s:?} is no list slot"))
+        })
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    if slots.contains(&BARRIER) {
+        return Err(format!(
+            "{UNMARKED_SWITCH}: slot {BARRIER} (barriers) always marks"
+        ));
+    }
+    Ok(slots)
 }
 
 /// Counts `work` draws or dispatches that were recorded and not made.
@@ -1049,6 +1091,18 @@ mod tests {
 
     fn address<T>(value: &T) -> usize {
         value as *const T as usize
+    }
+
+    #[test]
+    fn unmarked_slots_are_whole_numbers_and_never_the_barrier() {
+        assert_eq!(unmarked_slots(""), Ok(BTreeSet::new()));
+        assert_eq!(
+            unmarked_slots(" 24, 70 ,72"),
+            Ok(BTreeSet::from([24, 70, 72]))
+        );
+        assert!(unmarked_slots("24,x").is_err());
+        assert!(unmarked_slots("-1").is_err());
+        assert!(unmarked_slots("70,146").unwrap_err().contains("146"));
     }
 
     #[test]

@@ -196,6 +196,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "Comma-separated pipeline description numbers (e.g. 3): with ANACONDA_DRAW_REPLAY=1, replay resolves those descriptions' host pipelines and makes host textures and views for the targets and barriers the lists name, so clears and barriers are made (docs/shader-draw-form.md §9.9 step 11, first-draw PR K). Draws stay refused until their shader inputs are resolved; every other description's draws are refused as before. Empty: nothing is resolved. Deleted when every description resolves.",
     },
     Switch {
+        name: "ANACONDA_LIST_UNMARKED",
+        kind: Kind::Hatch { delete_in_step: 3 },
+        default: Default::Text(""),
+        doc: "Comma-separated list method slots (e.g. 24,70): an unserved call at one of them does not mark its list, so the draws recorded after it are replayed as if it did nothing, each such call counted Hatch::ListCallUnmarked (docs/shader-draw-form.md §9.7, first-draw PR M). Slot 146 (barriers) is never let pass. Empty: every unserved list call marks its list. Deleted when those methods are served.",
+    },
+    Switch {
         name: "ANACONDA_REQUIRE_GPU",
         kind: Kind::Setup,
         default: Default::Flag(false),
