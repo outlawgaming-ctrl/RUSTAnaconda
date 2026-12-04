@@ -5,14 +5,16 @@
 //! `export::meaning` makes of the interpreter's exports for each vertex and
 //! pixel. The points are drawn once more with `memory` a buffer placed in
 //! a heap opened over host memory, as title memory is opened
-//! (docs/shader-draw-form.md §9.6, "Memory at t0").
+//! (docs/shader-draw-form.md §9.6, "Memory at t0"). Rectangle lists are
+//! drawn through the geometry entry too (design/rect-list.md §7), counting
+//! how often each pixel is covered by blending.
 
 use super::{compile, turn, uploaded};
 use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT, VERTEX_SHAPE};
 use anaconda_d3d12::gpu::blit::{buffer_desc, committed, texture_desc, transition};
 use anaconda_d3d12::gpu::draw::{
-    pipeline, root_signature, DrawPipelines, Targets, LAUNCH_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT,
-    VERTEX_STOPS_ROOT,
+    pipeline, root_signature, DrawPipelines, Targets, GEOMETRY_STOPS_ROOT, LAUNCH_ROOT,
+    MEMORY_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT,
 };
 use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::gpu::title_memory::TitleMemory;
@@ -24,8 +26,8 @@ use anaconda_memory::{Descriptions, DrawPipeline};
 use anaconda_pipeline::{Carried, OPAQUE};
 use anaconda_rdna::{EXP_PARAM_FIRST, EXP_POS_FIRST};
 use anaconda_shader::{
-    lower_lane, memory_image, ColourTarget, DrawStop, Launch, Linkage, Lowered, Region, Stop,
-    PIXEL_PROFILE, VERTEX_PROFILE,
+    lower_lane, memory_image, rectangle, ColourTarget, DrawStop, Launch, Linkage, Lowered,
+    RectStop, Region, Stop, GEOMETRY_PROFILE, PIXEL_PROFILE, VERTEX_PROFILE,
 };
 use anaconda_wave::export::{meaning, ColourFormat, Output};
 use anaconda_wave::memory::Memory;
@@ -203,6 +205,7 @@ fn draw_pipelines_are_made_once_for_each_description() {
     let float = [DXGI_FORMAT_R32G32B32A32_FLOAT.0 as u32];
     let described = |topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE| DrawPipeline {
         vertex: &vertex,
+        geometry: None,
         pixel: &pixel,
         targets: &float,
         depth: 0,
@@ -238,6 +241,14 @@ fn draw_pipelines_are_made_once_for_each_description() {
     };
     assert_eq!(draws.make(&culled), Ok(3));
     assert_eq!(draws.make(&triangles), Ok(0));
+    // A rectangle list's geometry entry makes another pipeline, made once.
+    let geometry = rectangle(&[0]);
+    let rectangles = DrawPipeline {
+        geometry: Some(&geometry),
+        ..triangles
+    };
+    assert_eq!(draws.make(&rectangles), Ok(4));
+    assert_eq!(draws.make(&rectangles), Ok(4));
     // An entry FXC refuses is named.
     let broken = DrawPipeline {
         pixel: "not hlsl",
@@ -267,7 +278,7 @@ fn draw_pipelines_are_made_once_for_each_description() {
     assert!(!again.waited);
     assert_eq!(again.state, first.state);
     assert_eq!(listed.asked.load(Ordering::Relaxed), 1);
-    assert_eq!(draws.make(&lines), Ok(4));
+    assert_eq!(draws.make(&lines), Ok(5));
     let Ok(preloaded) = draws.described(0, &listed) else {
         panic!("description 0 not found");
     };
@@ -459,12 +470,152 @@ fn a_draw_reads_memory_from_a_buffer_placed_over_host_memory() {
     unsafe { VirtualFree(host, 0, MEM_RELEASE) }.unwrap();
 }
 
+/// Rectangles in clip space, as three corners each, with edges on pixel
+/// boundaries: the whole target and a part of it, each in the corner order
+/// of the title's logged draws (the right angle at vertex 1) and of Mesa's
+/// blits (at vertex 0).
+const RECTANGLES: [[(f32, f32); 3]; 4] = [
+    [(-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)],
+    [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0)],
+    [(-0.5, 0.5), (-0.5, -0.25), (0.75, -0.25)],
+    [(-0.5, 0.5), (-0.5, -0.25), (0.75, 0.5)],
+];
+/// A right angle turned off the axes.
+const ROTATED: [(f32, f32); 3] = [(0.0, -0.5), (0.5, 0.0), (0.0, 0.5)];
+/// The depth of the corner made not flat.
+const OTHER_DEPTH: f32 = 0.25;
+
+/// The memory the vertex shape reads rectangles' corners from, and the
+/// indices of each of [`RECTANGLES`]; of [`ROTATED`]; and of the first of
+/// them with vertex 1 at [`OTHER_DEPTH`].
+fn rectangle_scene() -> (Memory, Vec<[u32; 3]>, [u32; 3], [u32; 3]) {
+    let mut memory = Memory {
+        base: MEMORY_BASE,
+        dwords: vec![0; 128],
+    };
+    let mut slot = 0;
+    let mut place = |memory: &mut Memory, corners: [(f32, f32); 3]| {
+        corners.map(|at| {
+            slot += 1;
+            let index = slot * INDEX_STEP;
+            placed(memory, index, at);
+            index
+        })
+    };
+    let rectangles = RECTANGLES.map(|r| place(&mut memory, r)).to_vec();
+    let rotated = place(&mut memory, ROTATED);
+    let unflat = place(&mut memory, RECTANGLES[0]);
+    memory.dwords[(unflat[1] / 4) as usize + 2] = OTHER_DEPTH.to_bits();
+    (memory, rectangles, rotated, unflat)
+}
+
+/// The title's state with each target adding what is drawn to what is
+/// there, so a pixel's value counts how often it was covered.
+fn additive() -> Carried {
+    let one = D3D12_BLEND_ONE.0 as u32;
+    let mut state = OPAQUE;
+    for target in &mut state.blend.targets {
+        target.blend = true;
+        (target.source, target.destination) = (one, one);
+        (target.source_alpha, target.destination_alpha) = (one, one);
+    }
+    state
+}
+
+#[test]
+fn a_rectangle_list_covers_each_pixel_of_the_rectangle_once_with_vertex_0s_parameter() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let (memory, rectangles, _, _) = rectangle_scene();
+    let vs = lower_lane(VERTEX_SHAPE, STEP_LIMIT);
+    let ps = lower_lane(PIXEL_SHAPE, STEP_LIMIT);
+    let bound = uploaded(gpu.device(), &memory_image(&memory));
+    let draw = Draw::new(&gpu, &vs, &ps, &memory, bound);
+    let tally = HatchTally::new();
+    for (corners, at) in rectangles.iter().zip(RECTANGLES) {
+        // The console's flat read is vertex 0's everywhere, so every
+        // covered pixel takes it once, in both host triangles.
+        let colours = corners.map(|i| pixel(&memory, vertex(&memory, i).1));
+        assert!(
+            colours[1] != colours[0] && colours[2] != colours[0],
+            "{at:?}: each corner's parameter tells it apart"
+        );
+        let once = colours[0].map(|c| (CLEAR + f32::from_bits(c)).to_bits());
+        let xs = at.map(|(x, _)| x);
+        let ys = at.map(|(_, y)| y);
+        let between = |v: f32, ends: [f32; 3]| {
+            let least = ends.iter().copied().fold(f32::INFINITY, f32::min);
+            let most = ends.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            least < v && v < most
+        };
+        let expected: Vec<_> = (0..SIZE * SIZE)
+            .map(|n| {
+                let (x, y) = centre((n % SIZE, n / SIZE));
+                if between(x, xs) && between(y, ys) {
+                    once
+                } else {
+                    [CLEAR.to_bits(); CHANNELS]
+                }
+            })
+            .collect();
+        let drawn = draw.rectangles(&gpu, corners, &additive());
+        assert!(drawn.pixels == expected, "{at:?}");
+        assert_eq!(vs.draw_outcome(&drawn.vertex_stops, &tally), []);
+        assert_eq!(ps.draw_outcome(&drawn.pixel_stops, &tally), []);
+        assert_eq!(RectStop::outcome(&drawn.geometry_stops, &tally), []);
+    }
+    assert_eq!(tally.get(Hatch::ShaderStopped), 0);
+}
+
+#[test]
+fn a_rectangle_the_host_cannot_draw_exactly_draws_nothing_and_is_counted() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let (memory, rectangles, rotated, unflat) = rectangle_scene();
+    let vs = lower_lane(VERTEX_SHAPE, STEP_LIMIT);
+    let ps = lower_lane(PIXEL_SHAPE, STEP_LIMIT);
+    let bound = uploaded(gpu.device(), &memory_image(&memory));
+    let draw = Draw::new(&gpu, &vs, &ps, &memory, bound);
+    let untouched = vec![[CLEAR.to_bits(); CHANNELS]; (SIZE * SIZE) as usize];
+    for (corners, stop) in [(rotated, RectStop::NotAligned), (unflat, RectStop::NotFlat)] {
+        let tally = HatchTally::new();
+        let drawn = draw.rectangles(&gpu, &corners, &additive());
+        assert!(drawn.pixels == untouched, "{stop:?}");
+        assert_eq!(
+            RectStop::outcome(&drawn.geometry_stops, &tally),
+            [(stop, 1)]
+        );
+        assert_eq!(vs.draw_outcome(&drawn.vertex_stops, &tally), []);
+        assert_eq!(tally.get(Hatch::ShaderStopped), 1);
+    }
+    // A corner the vertex entry stopped drops the rectangle: counted as the
+    // vertex's stop, not again as a rectangle's.
+    let tally = HatchTally::new();
+    let [first, _, third] = rectangles[0];
+    let drawn = draw.rectangles(&gpu, &[first, OUTSIDE, third], &additive());
+    assert!(drawn.pixels == untouched, "a stopped corner");
+    assert_eq!(RectStop::outcome(&drawn.geometry_stops, &tally), []);
+    let reached = vs.draw_outcome(&drawn.vertex_stops, &tally);
+    let stop = DrawStop::Program(vertex_stop(&memory, OUTSIDE));
+    assert!(
+        matches!(&reached[..], [(s, n)] if *s == stop && *n >= 1),
+        "{reached:?}, the interpreter's {stop:?}"
+    );
+    assert_eq!(tally.get(Hatch::ShaderStopped), 1);
+}
+
 /// What a draw left: the target and each stage's stops buffer.
 struct Drawn {
     /// Each pixel's four channels' dwords, row by row.
     pixels: Vec<[u32; CHANNELS]>,
     vertex_stops: Vec<u32>,
     pixel_stops: Vec<u32>,
+    /// The geometry entry's, zero when the draw had none.
+    geometry_stops: Vec<u32>,
 }
 
 /// What the draws share: the pipelines' shaders, root signature, the
@@ -475,6 +626,8 @@ struct Draw {
     pixel_slots: usize,
     root: ID3D12RootSignature,
     vs: ID3DBlob,
+    /// The rectangle-list geometry entry after `vs`.
+    gs: ID3DBlob,
     ps: ID3DBlob,
     memory: ID3D12Resource,
     launch: ID3D12Resource,
@@ -545,6 +698,7 @@ impl Draw {
             pixel_slots: ps.draw_stop_slots(),
             root: root_signature(device).unwrap(),
             vs: compile(&vertex, VERTEX_PROFILE).unwrap(),
+            gs: compile(&rectangle(&vs.handed_on()), GEOMETRY_PROFILE).unwrap(),
             ps: compile(&pixel, PIXEL_PROFILE).unwrap(),
             memory: bound,
             launch: uploaded(device, &launch),
@@ -562,13 +716,34 @@ impl Draw {
         indices: &[u32],
         state: &Carried,
     ) -> Drawn {
+        self.drawn(gpu, topology, None, indices, state)
+    }
+
+    /// What `indices` drawn as the console's rectangle list with the
+    /// title's `state` leave: a triangle list through the geometry entry,
+    /// as the replay draws one.
+    fn rectangles(&self, gpu: &GpuContext, indices: &[u32], state: &Carried) -> Drawn {
+        let topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        self.drawn(gpu, topology, Some(&self.gs), indices, state)
+    }
+
+    /// What `indices` drawn as `topology`, through the geometry entry `gs`
+    /// if any, with the title's `state` leave.
+    fn drawn(
+        &self,
+        gpu: &GpuContext,
+        topology: D3D_PRIMITIVE_TOPOLOGY,
+        gs: Option<&ID3DBlob>,
+        indices: &[u32],
+        state: &Carried,
+    ) -> Drawn {
         let device = gpu.device();
         let kind = if topology == D3D_PRIMITIVE_TOPOLOGY_POINTLIST {
             D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
         } else {
             D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
         };
-        let pipeline = self.pipeline(device, kind, state);
+        let pipeline = self.pipeline(device, kind, gs, state);
         let index_buffer = uploaded(device, indices);
         let desc = unsafe { self.target.GetDesc() };
         let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
@@ -617,8 +792,8 @@ impl Draw {
             },
         };
         let size = std::mem::size_of_val(indices) as u32;
-        let counters =
-            [self.vertex_slots, self.pixel_slots].map(|slots| Counter::new(device, slots));
+        let slots = [self.vertex_slots, self.pixel_slots, RectStop::ALL.len()];
+        let counters = slots.map(|slots| Counter::new(device, slots));
         // SAFETY: every resource recorded lives until the GPU has run the
         // list.
         unsafe {
@@ -631,7 +806,7 @@ impl Draw {
             list.SetPipelineState(&pipeline);
             list.SetGraphicsRootShaderResourceView(MEMORY_ROOT, self.memory.GetGPUVirtualAddress());
             list.SetGraphicsRootShaderResourceView(LAUNCH_ROOT, self.launch.GetGPUVirtualAddress());
-            for (parameter, counter) in [VERTEX_STOPS_ROOT, PIXEL_STOPS_ROOT]
+            for (parameter, counter) in [VERTEX_STOPS_ROOT, PIXEL_STOPS_ROOT, GEOMETRY_STOPS_ROOT]
                 .into_iter()
                 .zip(&counters)
             {
@@ -705,19 +880,22 @@ impl Draw {
             }));
         }
         unsafe { readback.Unmap(0, None) };
-        let [vertex_stops, pixel_stops] = counters.map(|counter| counter.read());
+        let [vertex_stops, pixel_stops, geometry_stops] = counters.map(|counter| counter.read());
         Drawn {
             pixels: out,
             vertex_stops,
             pixel_stops,
+            geometry_stops,
         }
     }
 
-    /// The pipeline drawing `kind` primitives into the target with `state`.
+    /// The pipeline drawing `kind` primitives, through `gs` if any, into
+    /// the target with `state`.
     fn pipeline(
         &self,
         device: &ID3D12Device,
         kind: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
+        gs: Option<&ID3DBlob>,
         state: &Carried,
     ) -> ID3D12PipelineState {
         let targets = Targets {
@@ -726,7 +904,7 @@ impl Draw {
             topology: kind,
             samples: 1,
         };
-        pipeline(device, &self.root, &self.vs, &self.ps, &targets, state).unwrap()
+        pipeline(device, &self.root, &self.vs, gs, &self.ps, &targets, state).unwrap()
     }
 }
 

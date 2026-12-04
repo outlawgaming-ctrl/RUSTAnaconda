@@ -347,7 +347,9 @@ mod tests {
         };
         assert_eq!(not_made(&executed), 0);
         executed.draws_refused.add(Unresolved::Topology);
-        executed.draws_refused.add(Unresolved::RectangleList);
+        executed
+            .draws_refused
+            .add(Unresolved::RectangleTopologyType);
         executed.dispatches_refused.add(Unresolved::Compute);
         // A refused clear has no hatch yet.
         executed.clears_refused.add(Unresolved::Targets);

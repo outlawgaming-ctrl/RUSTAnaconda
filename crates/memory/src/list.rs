@@ -119,7 +119,8 @@ pub struct Pipeline {
     /// (§9.6). The api side knows this from the description at bind time.
     pub state_carried: bool,
     /// The description's primitive topology type, as D3D12 numbers it
-    /// (triangle when its stream names none).
+    /// (triangle when its stream names none), or the console's rectangle
+    /// list (`anaconda_pipeline::TOPOLOGY_RECTANGLE`).
     pub topology_type: u32,
 }
 
@@ -145,8 +146,9 @@ pub enum Topology {
     /// `D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST`.
     TriangleList,
     /// The console's rectangle list, which D3D12 does not have: three
-    /// vertices are three corners of a rectangle. Recorded, and refused at
-    /// replay until the host expands it.
+    /// vertices are three corners of a rectangle. Recorded, and replayed
+    /// as a triangle list under a rectangle pipeline, whose geometry entry
+    /// makes each fourth corner (design/rect-list.md §5).
     RectangleList,
 }
 

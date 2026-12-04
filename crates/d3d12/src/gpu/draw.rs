@@ -7,7 +7,10 @@ use super::replay::Pipeline;
 use anaconda_memory::list::replay::Unresolved;
 use anaconda_memory::{Descriptions, DrawPipeline};
 use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
-use anaconda_shader::{ENTRY, PIXEL_PROFILE, PIXEL_STOPS, VERTEX_PROFILE, VERTEX_STOPS};
+use anaconda_shader::{
+    ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS, PIXEL_PROFILE, PIXEL_STOPS, VERTEX_PROFILE,
+    VERTEX_STOPS,
+};
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
 use windows::core::PCSTR;
@@ -24,6 +27,8 @@ pub const MEMORY_ROOT: u32 = 0;
 pub const LAUNCH_ROOT: u32 = 1;
 pub const VERTEX_STOPS_ROOT: u32 = 2;
 pub const PIXEL_STOPS_ROOT: u32 = 3;
+/// The rectangle-list geometry entry's `stops` (design/rect-list.md §5).
+pub const GEOMETRY_STOPS_ROOT: u32 = 4;
 
 /// The lowest feature level the entries run at: a vertex entry writes its
 /// `stops` buffer, and UAVs outside the pixel and compute stages need
@@ -91,8 +96,8 @@ pub fn highest_level(device: &ID3D12Device) -> Result<D3D_FEATURE_LEVEL, String>
 /// The root signature of the draw entries: `memory` (t0), one region's
 /// dwords raw, so it can be a buffer placed over title memory, and
 /// `launch` (t1), whose tail holds that region's header; SRVs in the root
-/// for both stages; and each stage's `stops`, a UAV in the root seen by
-/// that stage alone.
+/// for every stage; and each stage's `stops`, a UAV in the root seen by
+/// that stage alone, the geometry entry's bound only for a rectangle list.
 pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
     let parameter = |kind, register, visibility| D3D12_ROOT_PARAMETER {
         ParameterType: kind,
@@ -105,13 +110,14 @@ pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, Stri
         ShaderVisibility: visibility,
     };
     let (srv, uav) = (D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
-    // In the order of MEMORY_ROOT, LAUNCH_ROOT, VERTEX_STOPS_ROOT and
-    // PIXEL_STOPS_ROOT.
+    // In the order of MEMORY_ROOT, LAUNCH_ROOT, VERTEX_STOPS_ROOT,
+    // PIXEL_STOPS_ROOT and GEOMETRY_STOPS_ROOT.
     let parameters = [
         parameter(srv, 0, D3D12_SHADER_VISIBILITY_ALL),
         parameter(srv, 1, D3D12_SHADER_VISIBILITY_ALL),
         parameter(uav, VERTEX_STOPS.into(), D3D12_SHADER_VISIBILITY_VERTEX),
         parameter(uav, PIXEL_STOPS.into(), D3D12_SHADER_VISIBILITY_PIXEL),
+        parameter(uav, GEOMETRY_STOPS.into(), D3D12_SHADER_VISIBILITY_GEOMETRY),
     ];
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: parameters.len() as u32,
@@ -163,13 +169,15 @@ pub struct Targets {
     pub samples: u32,
 }
 
-/// The pipeline of the compiled `vs` and `ps` entries over `root`,
-/// drawing to `targets` with the title's blend, rasteriser and
-/// depth-stencil `state` (docs/shader-draw-form.md §9.9 step 9).
+/// The pipeline of the compiled `vs`, `gs` (a rectangle list's geometry
+/// entry, if any) and `ps` entries over `root`, drawing to `targets` with
+/// the title's blend, rasteriser and depth-stencil `state`
+/// (docs/shader-draw-form.md §9.9 step 9).
 pub fn pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
     vs: &ID3DBlob,
+    gs: Option<&ID3DBlob>,
     ps: &ID3DBlob,
     targets: &Targets,
     state: &Carried,
@@ -187,6 +195,7 @@ pub fn pipeline(
         // A borrowed pointer: not released when desc drops.
         pRootSignature: unsafe { std::mem::transmute_copy(root) },
         VS: bytecode(vs),
+        GS: gs.map(bytecode).unwrap_or_default(),
         PS: bytecode(ps),
         BlendState: D3D12_BLEND_DESC {
             AlphaToCoverageEnable: blend.alpha_to_coverage.into(),
@@ -258,10 +267,10 @@ fn stencil_ops(ops: &StencilOps) -> D3D12_DEPTH_STENCILOP_DESC {
     }
 }
 
-/// What a draw pipeline is made from: the vertex and pixel entries' HLSL,
-/// the target formats, the depth format, topology and samples, and the
-/// title's state.
-type PipelineKey = (String, String, Vec<u32>, [u32; 3], Carried);
+/// What a draw pipeline is made from: the vertex, geometry and pixel
+/// entries' HLSL, the target formats, the depth format, topology and
+/// samples, and the title's state.
+type PipelineKey = (String, Option<String>, String, Vec<u32>, [u32; 3], Carried);
 
 /// The draw pipelines a run has made, each made once: the entries compiled
 /// once each, over one root signature.
@@ -351,6 +360,7 @@ impl DrawPipelines {
         let p = pipeline;
         let key = (
             p.vertex.to_string(),
+            p.geometry.map(str::to_string),
             p.pixel.to_string(),
             p.targets.to_vec(),
             [p.depth, p.topology, p.samples],
@@ -366,8 +376,20 @@ impl DrawPipelines {
             samples: p.samples,
         };
         let vs = self.compiled(pipeline.vertex, VERTEX_PROFILE)?;
+        let gs = match pipeline.geometry {
+            Some(hlsl) => Some(self.compiled(hlsl, GEOMETRY_PROFILE)?),
+            None => None,
+        };
         let ps = self.compiled(pipeline.pixel, PIXEL_PROFILE)?;
-        let made = self::pipeline(&self.device, &root, &vs, &ps, &targets, p.state)?;
+        let made = self::pipeline(
+            &self.device,
+            &root,
+            &vs,
+            gs.as_ref(),
+            &ps,
+            &targets,
+            p.state,
+        )?;
         let n = self.pipelines.len();
         self.pipelines.push(made);
         self.made.insert(key, n);

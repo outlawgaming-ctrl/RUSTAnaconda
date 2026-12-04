@@ -74,6 +74,21 @@ pub const TOPOLOGY_LINE: u32 = 2;
 /// `D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE`, the type a triangle list draws
 /// under.
 pub const TOPOLOGY_TRIANGLE: u32 = 3;
+/// The console's rectangle list as a pipeline's topology type, which
+/// D3D12 does not have (design/rect-list.md §5): carried, and drawn under
+/// a host pipeline of type [`TOPOLOGY_TRIANGLE`] with a geometry entry that
+/// makes each rectangle's fourth corner ([`host_topology`]).
+pub const TOPOLOGY_RECTANGLE: u32 = 19;
+
+/// The D3D12 topology type the host draws a pipeline of `topology_type`
+/// with: a rectangle list as triangles, every other type as it is.
+pub fn host_topology(topology_type: u32) -> u32 {
+    if topology_type == TOPOLOGY_RECTANGLE {
+        TOPOLOGY_TRIANGLE
+    } else {
+        topology_type
+    }
+}
 
 /// D3D12_DEFAULT_SAMPLE_MASK: every sample written.
 const SAMPLE_MASK_ALL: u32 = u32::MAX;
@@ -184,7 +199,7 @@ pub fn carried(pipeline: &Pipeline<'_>) -> Result<Carried, String> {
             }
             Subobject::SampleDesc { count: 0, .. } => return Err("sample count 0".into()),
             Subobject::PrimitiveTopology(t) => {
-                if !(TOPOLOGY_POINT..=TOPOLOGY_TRIANGLE).contains(t) {
+                if !(TOPOLOGY_POINT..=TOPOLOGY_TRIANGLE).contains(t) && *t != TOPOLOGY_RECTANGLE {
                     return Err(format!("topology type {t}"));
                 }
                 topology = Some(*t);
@@ -205,7 +220,15 @@ pub fn carried(pipeline: &Pipeline<'_>) -> Result<Carried, String> {
     };
     // D3D12 takes no topology record as an undefined topology, which no
     // graphics pipeline draws with.
-    topology.ok_or("no topology record")?;
+    let topology = topology.ok_or("no topology record")?;
+    // How the console culls a rectangle and which way it faces is not
+    // established (design/rect-list.md §2 item 5), so only a rectangle
+    // drawn whatever its facing is carried. Conservative rasterisation is
+    // refused for every topology by `carried_rasterizer`.
+    let cull_mode = carried.rasterizer.cull_mode;
+    if topology == TOPOLOGY_RECTANGLE && cull_mode != CULL_NONE {
+        return Err(format!("rectangle with cull mode {cull_mode}"));
+    }
     with_depth_format(&carried.depth_stencil, depth_format)?;
     Ok(carried)
 }
@@ -350,6 +373,9 @@ mod tests {
     const BLEND_INV_SRC_ALPHA: u32 = 6;
     const STENCIL_REPLACE: u32 = 3;
     const COMPARISON_LESS_EQUAL: u32 = 4;
+    const CULL_FRONT: u32 = 2;
+    /// D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON.
+    const CONSERVATIVE_ON: u32 = 1;
 
     const CODE: Option<Blob> = Some(Blob {
         address: 0x1000,
@@ -541,6 +567,8 @@ mod tests {
             TOPOLOGY_POINT
         )]))
         .is_ok());
+        assert_eq!(host_topology(TOPOLOGY_POINT), TOPOLOGY_POINT);
+        assert_eq!(host_topology(TOPOLOGY_RECTANGLE), TOPOLOGY_TRIANGLE);
         assert_eq!(refusal(Subobject::StripCutValue(1)), "strip cut value 1");
         assert!(carried(&pipeline(vec![Subobject::StripCutValue(0)])).is_ok());
         let console = Subobject::Console {
@@ -757,6 +785,51 @@ mod tests {
         );
     }
 
+    /// A rectangle-list pipeline (topology type 19) with the rasteriser
+    /// state `r`, its topology record replacing the triangle's.
+    fn rectangles(r: Rasterizer) -> Pipeline<'static> {
+        let mut rectangles = pipeline(Vec::new());
+        for subobject in &mut rectangles.subobjects {
+            match subobject {
+                Subobject::PrimitiveTopology(t) => *t = TOPOLOGY_RECTANGLE,
+                Subobject::Rasterizer(old) => *old = r,
+                _ => {}
+            }
+        }
+        rectangles
+    }
+
+    #[test]
+    fn a_rectangle_list_is_carried_only_with_no_culling() {
+        let unculled = Rasterizer {
+            cull_mode: CULL_NONE,
+            ..rasterizer()
+        };
+        let state = carried(&rectangles(unculled)).unwrap();
+        assert_eq!(state.rasterizer, unculled);
+        // The test pipeline culls back faces.
+        assert_eq!(
+            carried(&rectangles(rasterizer())),
+            Err(format!("rectangle with cull mode {CULL_BACK}"))
+        );
+        let front = Rasterizer {
+            cull_mode: CULL_FRONT,
+            ..rasterizer()
+        };
+        assert_eq!(
+            carried(&rectangles(front)),
+            Err(format!("rectangle with cull mode {CULL_FRONT}"))
+        );
+        let conservative = Rasterizer {
+            conservative: CONSERVATIVE_ON,
+            ..unculled
+        };
+        assert_eq!(
+            carried(&rectangles(conservative)),
+            Err(format!("conservative rasterization {CONSERVATIVE_ON}"))
+        );
+    }
+
     /// The D3D12 values named here against the host's header, checked while
     /// compiling for Windows.
     #[cfg(windows)]
@@ -782,11 +855,13 @@ mod tests {
             (FILL_WIREFRAME, D3D12_FILL_MODE_WIREFRAME.0),
             (FILL_SOLID, D3D12_FILL_MODE_SOLID.0),
             (CULL_NONE, D3D12_CULL_MODE_NONE.0),
+            (CULL_FRONT, D3D12_CULL_MODE_FRONT.0),
             (CULL_BACK, D3D12_CULL_MODE_BACK.0),
             (
                 CONSERVATIVE_OFF,
                 D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF.0,
             ),
+            (CONSERVATIVE_ON, D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON.0),
             (DEPTH_WRITE_ZERO, D3D12_DEPTH_WRITE_MASK_ZERO.0),
             (DEPTH_WRITE_ALL, D3D12_DEPTH_WRITE_MASK_ALL.0),
             (COMPARISON_NEVER, D3D12_COMPARISON_FUNC_NEVER.0),

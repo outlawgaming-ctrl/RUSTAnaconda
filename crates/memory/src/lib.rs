@@ -120,13 +120,17 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
 pub struct DrawPipeline<'a> {
     /// The vertex entry's HLSL (`anaconda_shader::Lowered::vertex`).
     pub vertex: &'a str,
+    /// The geometry entry's HLSL (`anaconda_shader::rectangle`) for a
+    /// rectangle-list pipeline, `None` for every other.
+    pub geometry: Option<&'a str>,
     /// The pixel entry's HLSL (`anaconda_shader::Lowered::pixel`).
     pub pixel: &'a str,
     /// The DXGI format of each render target, in order.
     pub targets: &'a [u32],
     /// The depth target's DXGI format, 0 for none.
     pub depth: u32,
-    /// The D3D12 primitive topology type.
+    /// The D3D12 primitive topology type the host draws with
+    /// (`anaconda_pipeline::host_topology`).
     pub topology: u32,
     /// Samples a pixel.
     pub samples: u32,

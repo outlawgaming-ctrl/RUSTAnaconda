@@ -333,8 +333,9 @@ struct Scene {
     colours: ID3D12Resource,
     /// `launch` (t1): the points.
     points: ID3D12Resource,
-    /// The vertex and the pixel entry's `stops`.
-    stops: [ID3D12Resource; 2],
+    /// The vertex, the pixel and the geometry entry's `stops`; the scene
+    /// draws no rectangle list, so the last is bound and never written.
+    stops: [ID3D12Resource; 3],
     /// The index buffer, holding [`INDICES`].
     indices: ID3D12Resource,
     root: ID3D12RootSignature,
@@ -410,6 +411,7 @@ float4 main() : SV_Target
             device,
             &root,
             &draw::compile(&vertex, ENTRY, VERTEX_PROFILE).unwrap(),
+            None,
             &draw::compile(&pixel, ENTRY, PIXEL_PROFILE).unwrap(),
             &Targets {
                 formats: vec![FRAME_FORMAT],
@@ -424,7 +426,7 @@ float4 main() : SV_Target
         stops.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         // Made in the common state, which every buffer decays to after a
         // list: the draw's root UAV and the test's copy each promote it.
-        let stops = [(); 2].map(|()| {
+        let stops = [(); 3].map(|()| {
             committed(
                 device,
                 D3D12_HEAP_TYPE_DEFAULT,
@@ -459,6 +461,7 @@ float4 main() : SV_Target
                 launch: address(&self.points),
                 vertex_stops: address(&self.stops[0]),
                 pixel_stops: address(&self.stops[1]),
+                geometry_stops: address(&self.stops[2]),
             },
             index: Some(address(&self.indices)),
         }

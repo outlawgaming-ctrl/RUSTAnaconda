@@ -17,9 +17,12 @@ use anaconda_measure::Hatch;
 use anaconda_memory::list as recorded;
 use anaconda_memory::{Descriptions, DrawPipeline};
 use anaconda_native::with_run;
-use anaconda_pipeline::{carried, parse, Blob, Carried, Stage, Subobject, TOPOLOGY_TRIANGLE};
+use anaconda_pipeline::{
+    carried, host_topology, parse, Blob, Carried, Stage, Subobject, TOPOLOGY_RECTANGLE,
+    TOPOLOGY_TRIANGLE,
+};
 use anaconda_shader::container::{draw_entries, draw_line, report, DrawEntry};
-use anaconda_shader::ColourFormat;
+use anaconda_shader::{rectangle, ColourFormat};
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -231,6 +234,9 @@ struct State {
     targets: Vec<u32>,
     /// The depth target's DXGI format, 0 for none.
     depth: u32,
+    /// The stream's topology type, as D3D12 numbers it, or the console's
+    /// rectangle list ([`TOPOLOGY_RECTANGLE`]), which is drawn with a
+    /// geometry entry ([`geometry`]).
     topology: u32,
     samples: u32,
     /// The blend, rasteriser and depth-stencil state, or why the host
@@ -295,12 +301,17 @@ fn of_draw(vertex: Blob, pixel: Blob, state: &State) -> (String, Option<usize>) 
     let made = entries_of(vertex, pixel, state).and_then(|(entries, described)| {
         number = Some(described);
         let line = draw_line(Ok(&entries.0), Ok(&entries.1));
+        let geometry = geometry(&entries, state);
+        let line = match geometry {
+            Some(_) => format!("{line}, geometry made for a rectangle list"),
+            None => line,
+        };
         let line = format!("{line}; description {described}");
         let carried = state
             .carried
             .as_ref()
             .map_err(|e| format!("{line}; state not carried: {e}"))?;
-        let wanted = draw_pipeline(&entries, state, carried);
+        let wanted = draw_pipeline(&entries, geometry.as_deref(), state, carried);
         match with_run(|r| r.gpu()?.draw_pipeline(&wanted)).flatten() {
             Some(Ok(n)) => Ok(format!("{line}; host pipeline {n}")),
             Some(Err(e)) => Err(format!("{line}; host pipeline not made: {e}")),
@@ -320,20 +331,31 @@ fn of_draw(vertex: Blob, pixel: Blob, state: &State) -> (String, Option<usize>) 
     (line, number)
 }
 
-/// The host pipeline of `entries` drawing with `state`, whose blend,
-/// rasteriser and depth-stencil state the host carries as `carried`.
+/// The geometry entry ([`rectangle`]) of `entries` drawing with `state`:
+/// one for a rectangle list (design/rect-list.md §5), none for any other
+/// topology. It depends on what the vertex entry hands on only, so it is
+/// made when asked for rather than kept with the entries.
+fn geometry(entries: &Entries, state: &State) -> Option<String> {
+    (state.topology == TOPOLOGY_RECTANGLE).then(|| rectangle(&entries.0.handed_on))
+}
+
+/// The host pipeline of `entries` and the `geometry` entry drawing with
+/// `state`, whose blend, rasteriser and depth-stencil state the host
+/// carries as `carried`.
 fn draw_pipeline<'a>(
     entries: &'a Entries,
+    geometry: Option<&'a str>,
     state: &'a State,
     carried: &'a Carried,
 ) -> DrawPipeline<'a> {
     let (vertex, pixel) = entries;
     DrawPipeline {
         vertex: &vertex.hlsl,
+        geometry,
         pixel: &pixel.hlsl,
         targets: &state.targets,
         depth: state.depth,
-        topology: state.topology,
+        topology: host_topology(state.topology),
         samples: state.samples,
         state: carried,
     }
@@ -363,7 +385,13 @@ impl Descriptions for Described {
             .carried
             .as_ref()
             .map_err(|e| format!("state not carried: {e}"))?;
-        make(&draw_pipeline(&entries, &state, carried))
+        let geometry = geometry(&entries, &state);
+        make(&draw_pipeline(
+            &entries,
+            geometry.as_deref(),
+            &state,
+            carried,
+        ))
     }
 }
 
@@ -537,6 +565,8 @@ pub(crate) mod tests {
     /// Code no other test names, whose entries [`described_stream`] makes
     /// without lowering.
     static DESCRIBED_CODE: [u8; 8] = *b"entries!";
+    /// The one parameter [`described_stream`]'s entries hand on.
+    const HANDED_ON: u8 = 3;
 
     /// A graphics stream with the depth format `depth` whose draw entries
     /// are already made, so it is described without real shaders.
@@ -545,6 +575,7 @@ pub(crate) mod tests {
         let entry = DrawEntry {
             hlsl: "entry".to_string(),
             stops: Vec::new(),
+            handed_on: vec![HANDED_ON],
         };
         let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
         draws
@@ -637,6 +668,50 @@ pub(crate) mod tests {
         records.extend(record(DEPTH_STENCIL, &depth_stencil));
         records.extend(record(PRIMITIVE_TOPOLOGY, &[TOPOLOGY_TRIANGLE]));
         records
+    }
+
+    #[test]
+    fn a_rectangle_list_is_drawn_with_a_geometry_entry_as_triangles() {
+        // D3D12's cull mode none.
+        const NONE: u32 = 1;
+        // The state records with the rectangle list's topology record in
+        // place of the triangle's, their last.
+        let triangle = record(PRIMITIVE_TOPOLOGY, &[TOPOLOGY_TRIANGLE]);
+        let mut state = state_records(NONE);
+        state.truncate(state.len() - triangle.len());
+        state.extend(record(PRIMITIVE_TOPOLOGY, &[TOPOLOGY_RECTANGLE]));
+        let mut stream = described_stream(0);
+        stream.extend(state);
+        let (lines, rectangles) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        let rectangles = rectangles.unwrap_or_else(|| panic!("{lines:?}"));
+        assert!(rectangles.state_carried);
+        assert_eq!(rectangles.topology_type, TOPOLOGY_RECTANGLE);
+        let line = lines.last().unwrap();
+        assert!(
+            line.contains(", geometry made for a rectangle list; "),
+            "{line}"
+        );
+        let mut seen = Vec::new();
+        let mut make = |p: &DrawPipeline<'_>| {
+            seen.push((p.geometry.map(str::to_string), p.topology));
+            Ok(0)
+        };
+        assert_eq!(Described.make(rectangles.description, &mut make), Ok(0));
+        let geometry = rectangle(&[HANDED_ON]);
+        assert_eq!(seen, [(Some(geometry), TOPOLOGY_TRIANGLE)]);
+
+        // A triangle list of the same entries has none.
+        let mut stream = described_stream(0);
+        stream.extend(state_records(NONE));
+        let triangles = bound(stream).expect("entries made");
+        assert_ne!(triangles.description, rectangles.description);
+        seen.clear();
+        let mut make = |p: &DrawPipeline<'_>| {
+            seen.push((p.geometry.map(str::to_string), p.topology));
+            Ok(0)
+        };
+        assert_eq!(Described.make(triangles.description, &mut make), Ok(0));
+        assert_eq!(seen, [(None, TOPOLOGY_TRIANGLE)]);
     }
 
     /// The description number and whether the state is carried, of the
