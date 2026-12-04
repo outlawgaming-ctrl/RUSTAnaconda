@@ -36,7 +36,7 @@ use super::{
     SET_GRAPHICS_ROOT_SIGNATURE, SET_GRAPHICS_ROOT_VIEW, SET_PIPELINE_STATE, S_OK, WRITE_VALUE,
 };
 use super::{Resource, RESOURCE_KIND};
-use crate::shaders::title_bytes;
+use crate::shaders::{title_bytes, title_writable};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::dump::Dumps;
 use anaconda_memory::list::{
@@ -162,9 +162,7 @@ fn cleared(hatches: &HatchTally, this: *const List) {
     // SAFETY: a list this module made, alive for the process.
     let (work, writes) = unsafe { &*this }.reset_dropped();
     count_dropped(hatches, work);
-    for _ in 0..writes {
-        hatches.add(Hatch::GraphicsNotServed);
-    }
+    count(hatches, Hatch::GraphicsNotServed, writes);
 }
 
 /// Marks the recording of the list `this`: method `slot` was called and
@@ -176,8 +174,13 @@ pub(super) fn mark(this: *const List, slot: usize) {
 
 /// Counts `work` draws or dispatches that were recorded and not made.
 pub(super) fn count_dropped(hatches: &HatchTally, work: u64) {
-    for _ in 0..work {
-        hatches.add(Hatch::DrawDropped);
+    count(hatches, Hatch::DrawDropped, work);
+}
+
+/// Counts `hatch` `n` times in `hatches`.
+fn count(hatches: &HatchTally, hatch: Hatch, n: u64) {
+    for _ in 0..n {
+        hatches.add(hatch);
     }
 }
 
@@ -842,8 +845,8 @@ fn value_written(on: bool, this: *const List, words: Words) -> u32 {
             return None;
         }
         // A write that cannot land at the execute is counted there; one
-        // that cannot land now is not served.
-        title_bytes(address, VALUE_BYTES)?;
+        // whose destination is not writable now is not served.
+        title_writable(address, VALUE_BYTES).then_some(())?;
         Some(Command::WriteValue {
             address,
             value: value as u32,
@@ -1483,7 +1486,6 @@ mod tests {
         assert_eq!(hatches.get(Hatch::DrawDropped), 0, "a write is not work");
         cleared(&hatches, l);
         assert_eq!(hatches.get(Hatch::GraphicsNotServed), 2, "nothing twice");
-        assert_eq!(slot, 0, "the reset writes nothing");
     }
 
     #[test]

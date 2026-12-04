@@ -14,8 +14,10 @@
 //!
 //! Each value write (list slot 71) the lists hold is made on the CPU after
 //! the GPU took them, in list order and call order, so a `Signal` the
-//! title queues after the execute sees it; a write that cannot be made
-//! counts `Hatch::GraphicsNotServed`.
+//! title queues after the execute sees it. Each write counts
+//! `Hatch::GraphicsNotServed`, made or not: its effect is not yet shown
+//! by a run, and a made write lands at submission, not when the host GPU
+//! reaches it. A destination not writable as it stands is not written.
 //!
 //! The mark for list calls that were not recorded is built
 //! (`Unresolved::Marked`). Not built yet, and needed before any resolver
@@ -127,8 +129,8 @@ fn submitted(this: *const Object, words: Words, last_token: u64) -> Option<Vec<&
 
 /// Hands the recordings of `lists` to `gpu`, in order, with every list
 /// locked until the GPU has answered, makes their value writes, and notes
-/// on each list that an execute took it. A write not made is counted in
-/// `hatches`.
+/// on each list that an execute took it. Each write, made or not, is
+/// counted in `hatches`.
 fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Executed {
     let mut locked: Vec<_> = lists.iter().map(|list| list.recording()).collect();
     let recordings: Vec<&Recording> = locked.iter().map(|recorded| &***recorded).collect();
@@ -139,9 +141,11 @@ fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Exec
     for (address, value) in recordings.iter().flat_map(|r| r.writes()) {
         let bytes = value.to_le_bytes();
         debug_assert_eq!(bytes.len() as u64, VALUE_BYTES);
-        if !title_write(address, &bytes) {
-            hatches.add(Hatch::GraphicsNotServed);
-        }
+        // Each write is counted, made or not: what the call does is a
+        // reading of its call site that no run has shown, and a made write
+        // lands early (the shortcut above).
+        title_write(address, &bytes);
+        hatches.add(Hatch::GraphicsNotServed);
     }
     for recorded in &mut locked {
         recorded.mark_executed();
@@ -336,7 +340,7 @@ mod tests {
         let hatches = HatchTally::new();
         hand_over(&Fake::default(), &[first, second], &hatches);
         assert_eq!(slots, [2, 7], "the later list's write wins");
-        assert_eq!(hatches.get(Hatch::GraphicsNotServed), 0);
+        assert_eq!(hatches.get(Hatch::GraphicsNotServed), 3, "each made write");
     }
 
     #[test]
