@@ -115,9 +115,12 @@ const RECORD_HEAD: u64 = 2 * QWORD;
 /// Where a stage record keeps its hardware stage, in the low byte. Every
 /// record seen held its slot there.
 const RECORD_STAGE_AT: u64 = 0x40;
-/// Where a stage record keeps its user SGPR count, in the high half: the
-/// vertex shader seen reads s[8:9] as its highest user SGPRs, and the pixel
-/// shaders read the SGPR right after the count as the primitive mask.
+/// Where a stage record keeps its user SGPR count, in the low byte of the
+/// high half: the vertex shader seen reads s[8:9] as its highest user SGPRs,
+/// and the pixel shaders read the SGPR right after the count as the
+/// primitive mask. A third of the vertex records seen also set the top byte
+/// (0x04, with the low byte 4 and the next dword 4); what it means is not
+/// known, so it is left out of the count and kept in the raw record.
 const USER_SGPRS_AT: u64 = 0x14;
 /// Where a stage record keeps its VGPR count, in the low half: one above
 /// the highest VGPR each shader seen used.
@@ -224,7 +227,7 @@ impl Evidence {
     /// The user SGPRs the shader is launched with.
     pub fn user_sgprs(&self) -> Result<u16, ContainerError> {
         let dword = u32_at(&self.record, USER_SGPRS_AT, "user SGPR count")?;
-        Ok((dword >> HIGH_HALF_SHIFT) as u16)
+        Ok(((dword >> HIGH_HALF_SHIFT) & LOW_BYTE) as u16)
     }
 
     /// The VGPRs the shader uses.
