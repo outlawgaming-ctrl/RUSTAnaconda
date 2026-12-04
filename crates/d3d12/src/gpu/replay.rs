@@ -22,6 +22,7 @@ use anaconda_memory::list::replay::{
     refuse_all, replay, Clear, Draw, Executed, Host, Made, Unresolved, VIEWPORT_BOUNDS_MAX,
     VIEWPORT_BOUNDS_MIN,
 };
+use anaconda_memory::list::target::Target;
 use anaconda_memory::list::{
     IndexBuffer, IndexFormat, Recording, Topology, RENDER_TARGETS_MAX, VIEWPORTS_MAX,
 };
@@ -93,15 +94,17 @@ pub trait Resolve: Send + Sync {
         Err(Unresolved::Pipeline)
     }
 
-    /// The host render target view behind the title's CPU `handle`.
-    fn render_target(&self, handle: u64) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
-        let _ = handle;
+    /// The host render target view for `target`: the view its title
+    /// descriptor held when the list was recorded, over a resource of the
+    /// description it carries.
+    fn render_target(&self, target: &Target) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        let _ = target;
         None
     }
 
-    /// The host depth view behind the title's CPU `handle`.
-    fn depth_target(&self, handle: u64) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
-        let _ = handle;
+    /// The host depth view for `target`, as for [`Resolve::render_target`].
+    fn depth_target(&self, target: &Target) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        let _ = target;
         None
     }
 
@@ -317,13 +320,13 @@ impl Host for Recorder<'_> {
         let targets = draw
             .targets
             .iter()
-            .map(|&handle| self.resolve.render_target(handle))
+            .map(|target| self.resolve.render_target(target))
             .collect::<Option<Vec<_>>>()
             .ok_or(Unresolved::Targets)?;
-        let depth = match draw.depth {
-            Some(handle) => Some(
+        let depth = match &draw.depth {
+            Some(target) => Some(
                 self.resolve
-                    .depth_target(handle)
+                    .depth_target(target)
                     .ok_or(Unresolved::Targets)?,
             ),
             None => None,
@@ -409,7 +412,7 @@ impl Host for Recorder<'_> {
     fn clear(&mut self, clear: &Clear) -> Result<(), Unresolved> {
         let view = self
             .resolve
-            .render_target(clear.handle)
+            .render_target(&clear.target)
             .ok_or(Unresolved::Targets)?;
         let list = self.list()?;
         // SAFETY: the list is open; the view is the resolver's, live and in

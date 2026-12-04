@@ -122,6 +122,7 @@ name = "anaconda-memory"
 version = "0.0.0"
 dependencies = [
  "anaconda-pipeline",
+ "anaconda-texture",
 ]
 
 [[package]]

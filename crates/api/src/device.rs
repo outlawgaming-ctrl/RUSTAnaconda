@@ -181,6 +181,14 @@ const EXECUTE_COMMAND_LISTS: usize = 35;
 /// description, *const view description, *mut descriptor)` (run 78; the
 /// `view` module).
 const CREATE_BUFFER_VIEW: usize = 70;
+/// The console device's `CreateRenderTargetView(resource, *const
+/// D3D12_RENDER_TARGET_VIEW_DESC, CPU handle)`, at the PC's slot (run 86;
+/// the `view` module).
+const CREATE_RENDER_TARGET_VIEW: usize = 20;
+/// The console device's `CreateDepthStencilView(resource, *const
+/// D3D12_DEPTH_STENCIL_VIEW_DESC, CPU handle)`, at the PC's slot (run 86;
+/// the `view` module).
+const CREATE_DEPTH_STENCIL_VIEW: usize = 21;
 /// A console device method that gives an object (run 40's call site:
 /// `(0, 0, 0, 2, out)`); the title breaks when it fails.
 const DEVICE_80: usize = 80;
@@ -1617,6 +1625,8 @@ const fn device_vtable() -> Vtable {
     v.0[SCHEDULE_FRAME_EVENT] = schedule_frame_event as *const ();
     v.0[DEVICE_80] = device_80 as *const ();
     v.0[CREATE_BUFFER_VIEW] = view::create_buffer_view as *const ();
+    v.0[CREATE_RENDER_TARGET_VIEW] = view::create_render_target_view as *const ();
+    v.0[CREATE_DEPTH_STENCIL_VIEW] = view::create_depth_stencil_view as *const ();
     v.0[CREATE_PIPELINE_STATE] = create_pipeline_state as *const ();
     v.0[CREATE_PIPELINE_STATE_STREAM] = create_pipeline_state_stream as *const ();
     v

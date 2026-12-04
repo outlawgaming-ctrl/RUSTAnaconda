@@ -22,6 +22,8 @@ use anaconda_d3d12::gpu::title_memory::TitleHeaps;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext, Offscreen};
 use anaconda_harness::require_gpu;
 use anaconda_memory::list::replay::{Draw, Executed, Unresolved};
+use anaconda_memory::list::target::fixture as target_fixture;
+use anaconda_memory::list::target::{Target, TargetKind, TargetView};
 use anaconda_memory::list::{
     self as recorded, Command, IndexBuffer, IndexFormat, Recording, RenderTargets, Topology,
 };
@@ -570,8 +572,8 @@ impl Resolve for Fixed {
             .ok_or(Unresolved::Pipeline)
     }
 
-    fn render_target(&self, handle: u64) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
-        (handle == TARGET_HANDLE).then_some(self.view)
+    fn render_target(&self, target: &Target) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        (target.handle == TARGET_HANDLE).then_some(self.view)
     }
 
     fn index_buffer(&self, _buffer: &IndexBuffer) -> Option<u64> {
@@ -593,6 +595,16 @@ fn pipeline(description: usize) -> Command {
     })
 }
 
+/// What slot 50 or 52 copies for a handle holding a render target view
+/// of a made-up resource object, which the resolver never reads.
+fn view_entry(r: &mut Recording) -> recorded::Span {
+    let desc = target_fixture::texture_desc(target_fixture::COLOR_FORMAT, 1, 1);
+    let view = target_fixture::render_target_desc(target_fixture::COLOR_FORMAT, 0);
+    let kind = TargetKind::RenderTarget;
+    let made = TargetView::checked(kind, 0x7000, &view, &desc).unwrap();
+    r.copy(&target_fixture::entry(&made, &desc)).unwrap()
+}
+
 /// The recorded command binding the one render target at `handle`.
 fn target(r: &mut Recording, handle: u64) -> Command {
     Command::RenderTargets(RenderTargets {
@@ -600,6 +612,8 @@ fn target(r: &mut Recording, handle: u64) -> Command {
         handles: Some(r.copy(&handle.to_le_bytes()).unwrap()),
         single_range: false,
         depth: None,
+        views: Some(view_entry(r)),
+        depth_view: None,
     })
 }
 
@@ -617,11 +631,13 @@ fn prologue(r: &mut Recording) -> Vec<Command> {
         .collect();
     let scissor = r.copy(&scissor).unwrap();
     let factor = r.copy(&le(&[1.0; 4])).unwrap();
+    let view = view_entry(r);
     vec![
         Command::ClearRenderTarget {
             handle: TARGET_HANDLE,
             color,
             rects,
+            view,
         },
         Command::Viewports(viewport),
         Command::Scissors(scissor),

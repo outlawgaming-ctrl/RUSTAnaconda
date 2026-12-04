@@ -28,11 +28,13 @@
 //! pipeline of another topology type ([`Unresolved::TopologyType`]), and a
 //! draw with a graphics root view
 //! bound that is not a CBV or SRV of the bound root signature
-//! ([`Unresolved::RootView`]), or with graphics root constants bound
-//! ([`Unresolved::RootConstants`]), which the replay's root signature has
-//! no parameter for. An indexed draw (slot 13) decodes as a draw does,
-//! then needs an index buffer bound (slot 47, [`Unresolved::IndexBuffer`])
-//! that holds its indices ([`Unresolved::IndexRange`]).
+//! ([`Unresolved::RootView`]), with a target whose descriptor held no view
+//! the host made when the list was recorded ([`Unresolved::TargetView`]),
+//! or with graphics root constants bound ([`Unresolved::RootConstants`]),
+//! which the replay's root signature has no parameter for. An indexed draw
+//! (slot 13) decodes as a draw does, then needs an index buffer bound
+//! (slot 47, [`Unresolved::IndexBuffer`]) that holds its indices
+//! ([`Unresolved::IndexRange`]).
 //!
 //! A value write (slot 71) is the queue's to make at the execute, not
 //! replay's: replay skips it.
@@ -40,9 +42,10 @@
 //! Vertex buffer views are not decoded: no host consumer exists until the
 //! shader's memory and launch inputs are built (§9.9 steps 7 and 8).
 
+use super::target::{bound_targets, Target, TargetKind};
 use super::{
-    draw_refusal, indexed_draw_refusal, u32_at, u64_at, Bound, Command, IndexBuffer, Recording,
-    RootView, Span, Topology, BLEND_FACTOR_BYTES, CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES,
+    draw_refusal, indexed_draw_refusal, u32_at, Bound, Command, IndexBuffer, Recording, RootView,
+    Span, Topology, BLEND_FACTOR_BYTES, CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES,
     RENDER_TARGETS_MAX, VIEWPORTS_MAX, VIEWPORT_BYTES, WORD_BYTES,
 };
 use anaconda_pipeline::{TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE};
@@ -106,6 +109,11 @@ pub enum Unresolved {
     /// of the bound root signature: a UAV, which nothing writes back yet,
     /// or a view whose kind the signature did not give.
     RootView,
+    /// A render target, depth target or cleared target whose descriptor
+    /// held no view the host made (device methods 20 and 21) when the
+    /// list method was recorded: a view of a form not served, or a slot
+    /// the title wrote itself.
+    TargetView,
     /// Graphics root constants are bound (slot 40): the replay's root
     /// signature has no constants parameter and the translated shaders do
     /// not read them, so a draw would run without them.
@@ -225,10 +233,12 @@ pub struct Draw {
     pub scissors: Vec<[i32; 4]>,
     /// The blend factor.
     pub blend_factor: [f32; 4],
-    /// Each render target's CPU descriptor handle, as the title gave it.
-    pub targets: Vec<u64>,
-    /// The depth target's CPU descriptor handle, `None` for none.
-    pub depth: Option<u64>,
+    /// Each render target: its handle, as the title gave it, its view and
+    /// its resource's description, as they were when the list was
+    /// recorded.
+    pub targets: Vec<Target>,
+    /// The depth target, `None` for none.
+    pub depth: Option<Target>,
     /// For an indexed draw, its index buffer and start index; `None` for a
     /// draw of vertices. The decode checked that the buffer holds the
     /// indices.
@@ -247,8 +257,9 @@ pub struct Indexed {
 /// A recorded clear of a whole render target.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Clear {
-    /// The target's CPU descriptor handle, as the title gave it.
-    pub handle: u64,
+    /// The target: its handle, as the title gave it, its view and its
+    /// resource's description, as they were when the clear was recorded.
+    pub target: Target,
     /// The colour: red, green, blue, alpha.
     pub color: [f32; 4],
 }
@@ -339,7 +350,8 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host) -> Executed {
                     handle,
                     color,
                     rects,
-                } => match decode_clear(recording, handle, color, rects)
+                    view,
+                } => match decode_clear(recording, handle, [color, rects, view])
                     .and_then(|c| host.clear(&c))
                 {
                     Ok(()) => executed.clears_made += 1,
@@ -395,7 +407,7 @@ fn decode_draw(
     };
     if targets.single_range && targets.count > 1 {
         // The heap's increment is the api side's, so the handles after
-        // the first cannot be stepped to here.
+        // the first are not copied and cannot be stepped to here.
         return Err(Unresolved::Targets);
     }
     if handles.len() != targets.count as usize * CPU_HANDLE_BYTES {
@@ -408,6 +420,8 @@ fn decode_draw(
     if !bound.graphics_views.values().all(RootView::readable) {
         return Err(Unresolved::RootView);
     }
+    // The handles were checked above; a target with no view stops here.
+    let (render, depth) = bound_targets(recording, targets).ok_or(Unresolved::TargetView)?;
     if !bound.graphics_constants.is_empty() {
         return Err(Unresolved::RootConstants);
     }
@@ -423,11 +437,8 @@ fn decode_draw(
         viewports,
         scissors,
         blend_factor,
-        targets: handles
-            .chunks_exact(CPU_HANDLE_BYTES)
-            .map(|h| u64_at(h, 0))
-            .collect(),
-        depth: targets.depth,
+        targets: render,
+        depth,
         indexed: None,
     })
 }
@@ -488,20 +499,21 @@ fn decode_indexed(
     })
 }
 
-/// The clear of the whole target at `handle`, or why it cannot be decoded.
+/// The clear of the whole target at `handle`, from its colour, rectangle
+/// and view spans, or why it cannot be decoded.
 fn decode_clear(
     recording: &Recording,
     handle: u64,
-    colour: Span,
-    rects: Span,
+    [colour, rects, view]: [Span; 3],
 ) -> Result<Clear, Unresolved> {
     if rects.len != 0 {
         return Err(Unresolved::Rectangles);
     }
-    Ok(Clear {
-        handle,
-        color: color(recording, colour, CLEAR_COLOR_BYTES)?,
-    })
+    let color = color(recording, colour, CLEAR_COLOR_BYTES)?;
+    let entry = recording.bytes(view);
+    let target =
+        Target::bound(handle, entry, TargetKind::RenderTarget).ok_or(Unresolved::TargetView)?;
+    Ok(Clear { target, color })
 }
 
 /// The elements of `size` bytes in `span`: at least one, at most `max`,
@@ -556,6 +568,10 @@ fn scissor_valid(&[left, top, right, bottom]: &[i32; 4]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::fixtures::{indexed, le};
+    use super::super::target::fixture::{
+        depth_desc, entry, render_target_desc, texture_desc, COLOR_FORMAT, DEPTH_FORMAT,
+    };
+    use super::super::target::{TargetView, DSV_TEXTURE2D, ENTRY_BYTES};
     use super::super::{Pipeline, RenderTargets};
     use super::*;
     use anaconda_pipeline::root_signature::Descriptor;
@@ -564,6 +580,9 @@ mod tests {
     const DESCRIPTION: usize = 3;
     const TARGET: u64 = 0x100;
     const DEPTH: u64 = 0x200;
+    /// The made-up resource objects the targets' views name.
+    const COLOR_RESOURCE: u64 = 0x7000;
+    const DEPTH_RESOURCE: u64 = 0x7100;
     const VIEWPORT: [f32; 6] = [0.5, 1.5, 64.0, 32.0, 0.0, 1.0];
     const SCISSOR: [i32; 4] = [-2, 0, 64, 32];
     const FACTOR: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
@@ -589,12 +608,57 @@ mod tests {
         )
     }
 
+    /// The render target view every handle of these tests holds.
+    fn color_view() -> TargetView {
+        let (view, desc) = (render_target_desc(COLOR_FORMAT, 0), color_desc());
+        TargetView::checked(TargetKind::RenderTarget, COLOR_RESOURCE, &view, &desc).unwrap()
+    }
+
+    fn color_desc() -> Vec<u8> {
+        texture_desc(COLOR_FORMAT, 1, 1)
+    }
+
+    /// The depth view the depth handle of these tests holds.
+    fn depth_view() -> TargetView {
+        let view = depth_desc(DEPTH_FORMAT, DSV_TEXTURE2D, 0, 0, 0);
+        let desc = texture_desc(DEPTH_FORMAT, 1, 1);
+        TargetView::checked(TargetKind::Depth, DEPTH_RESOURCE, &view, &desc).unwrap()
+    }
+
+    /// The target a draw or clear carries for `handle` holding `view`.
+    fn held(handle: u64, view: TargetView) -> Target {
+        let desc = texture_desc(view.format, 1, 1);
+        Target {
+            handle,
+            view,
+            resource: desc.try_into().unwrap(),
+        }
+    }
+
+    /// The entries slot 50 copies for `count` render targets.
+    fn color_entries(r: &mut Recording, count: usize) -> Span {
+        let one = entry(&color_view(), &color_desc());
+        r.copy(&one.repeat(count)).unwrap()
+    }
+
     fn targets(r: &mut Recording, handles: &[u64]) -> RenderTargets {
         RenderTargets {
             count: handles.len() as u32,
             handles: Some(r.copy(&le(handles, u64::to_le_bytes)).unwrap()),
             single_range: false,
             depth: None,
+            views: Some(color_entries(r, handles.len())),
+            depth_view: None,
+        }
+    }
+
+    /// The depth target at [`DEPTH`] with its view, and no render target.
+    fn depth_only(r: &mut Recording) -> RenderTargets {
+        let one = entry(&depth_view(), &texture_desc(DEPTH_FORMAT, 1, 1));
+        RenderTargets {
+            depth: Some(DEPTH),
+            depth_view: Some(r.copy(&one).unwrap()),
+            ..RenderTargets::default()
         }
     }
 
@@ -642,6 +706,7 @@ mod tests {
             handle: TARGET,
             color: r.copy(&le(&COLOUR, f32::to_le_bytes)).unwrap(),
             rects: r.copy(rects).unwrap(),
+            view: color_entries(r, 1),
         }
     }
 
@@ -694,6 +759,7 @@ mod tests {
             Unresolved::Targets,
             Unresolved::Arguments,
             Unresolved::RootView,
+            Unresolved::TargetView,
             Unresolved::RootConstants,
             Unresolved::IndexBuffer,
             Unresolved::IndexRange,
@@ -816,7 +882,7 @@ mod tests {
                 viewports: vec![VIEWPORT, odd],
                 scissors: vec![SCISSOR, rect],
                 blend_factor: FACTOR,
-                targets: vec![TARGET],
+                targets: vec![held(TARGET, color_view())],
                 depth: None,
                 indexed: None,
             }]
@@ -859,6 +925,8 @@ mod tests {
             handles: Some(Span { start: 64, len: 8 }),
             single_range: false,
             depth: None,
+            views: None,
+            depth_view: None,
         }));
         r.push(DRAW);
         assert_eq!(refusal(&r), Unresolved::Unset, "Unset beats Payload");
@@ -1356,6 +1424,8 @@ mod tests {
                 handles: Some(far),
                 single_range: false,
                 depth: None,
+                views: None,
+                depth_view: None,
             })]
         });
         assert_eq!(
@@ -1450,21 +1520,88 @@ mod tests {
         assert_eq!(refusal(&range(2)), Unresolved::Targets);
         let mut host = Fake::default();
         assert_eq!(replay(&[&range(1)], &mut host).draws_made, 1);
-        assert_eq!(host.draws[0].targets, [TARGET]);
+        assert_eq!(host.draws[0].targets, [held(TARGET, color_view())]);
     }
 
     #[test]
     fn a_depth_only_draw_has_no_targets() {
-        let r = drawn(|_| {
-            vec![Command::RenderTargets(RenderTargets {
-                depth: Some(DEPTH),
-                ..RenderTargets::default()
-            })]
-        });
+        let r = drawn(|r| vec![Command::RenderTargets(depth_only(r))]);
         let mut host = Fake::default();
         assert_eq!(replay(&[&r], &mut host).draws_made, 1);
         assert!(host.draws[0].targets.is_empty());
-        assert_eq!(host.draws[0].depth, Some(DEPTH));
+        assert_eq!(host.draws[0].depth, Some(held(DEPTH, depth_view())));
+    }
+
+    #[test]
+    fn a_target_with_no_view_refuses_the_draw_after_a_root_view() {
+        // A render target whose descriptor held nothing the host wrote.
+        let unviewed = |r: &mut Recording| {
+            let mut one = targets(r, &[TARGET]);
+            one.views = Some(r.copy(&[0; ENTRY_BYTES]).unwrap());
+            Command::RenderTargets(one)
+        };
+        assert_eq!(
+            refusal(&drawn(|r| vec![unviewed(r)])),
+            Unresolved::TargetView
+        );
+        // No entries at all, a depth view in a render target's place, and
+        // a depth handle with no view.
+        let missing = drawn(|r| {
+            let mut one = targets(r, &[TARGET]);
+            one.views = None;
+            vec![Command::RenderTargets(one)]
+        });
+        assert_eq!(refusal(&missing), Unresolved::TargetView);
+        let swapped = drawn(|r| {
+            let mut one = targets(r, &[TARGET]);
+            let depth = entry(&depth_view(), &texture_desc(DEPTH_FORMAT, 1, 1));
+            one.views = Some(r.copy(&depth).unwrap());
+            vec![Command::RenderTargets(one)]
+        });
+        assert_eq!(refusal(&swapped), Unresolved::TargetView);
+        let bare_depth = drawn(|r| {
+            let mut depth = depth_only(r);
+            depth.depth_view = None;
+            vec![Command::RenderTargets(depth)]
+        });
+        assert_eq!(refusal(&bare_depth), Unresolved::TargetView);
+        // A root view is named over it, and it over root constants.
+        let view = Command::GraphicsRootView {
+            index: 0,
+            address: 0x1000,
+            kind: None,
+        };
+        assert_eq!(
+            refusal(&drawn(|r| vec![unviewed(r), view])),
+            Unresolved::RootView
+        );
+        let constants = drawn(|r| {
+            let values = r.copy(&[0; 8]).unwrap();
+            vec![
+                unviewed(r),
+                Command::GraphicsRootConstants { index: 1, values },
+            ]
+        });
+        assert_eq!(refusal(&constants), Unresolved::TargetView);
+    }
+
+    #[test]
+    fn a_clear_of_a_target_with_no_view_is_refused() {
+        let mut r = Recording::new();
+        let unviewed = r.copy(&[0; ENTRY_BYTES]).unwrap();
+        let Command::ClearRenderTarget { color, rects, .. } = clear(&mut r, &[]) else {
+            unreachable!()
+        };
+        r.push(Command::ClearRenderTarget {
+            handle: TARGET,
+            color,
+            rects,
+            view: unviewed,
+        });
+        let mut host = Fake::default();
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(executed.clears_refused.of(Unresolved::TargetView), 1);
+        assert!(host.clears.is_empty());
     }
 
     #[test]
@@ -1492,10 +1629,12 @@ mod tests {
         r.push(whole);
         let rects = clear(&mut r, &[0; RECT_BYTES]);
         r.push(rects);
+        let view = color_entries(&mut r, 1);
         r.push(Command::ClearRenderTarget {
             handle: TARGET,
             color: Span { start: 0, len: 12 },
             rects: Span::default(),
+            view,
         });
         r.push(Command::ClearRenderTarget {
             handle: TARGET,
@@ -1504,13 +1643,14 @@ mod tests {
                 len: CLEAR_COLOR_BYTES,
             },
             rects: Span::default(),
+            view,
         });
         let mut host = Fake::default();
         let executed = replay(&[&r], &mut host);
         assert_eq!(
             host.clears,
             [Clear {
-                handle: TARGET,
+                target: held(TARGET, color_view()),
                 color: COLOUR
             }]
         );
