@@ -165,6 +165,67 @@ token read as a number is not refused there: that is the lowering's static
 links no callee: every call stops with `NO_CALLEE` and every
 `s_setpc_b64` with `CODE_NOT_GIVEN`.
 
+### Rectangle lists (headless part built)
+
+The design is design/rect-list.md in the project files: the console draws
+a rectangle-list primitive (topology 0x11) from three corners and makes the
+fourth itself, the corner opposite the right angle. The host keeps the
+vertex entry as it is, three runs per rectangle, and puts a geometry entry
+after it that draws each rectangle as two triangles.
+
+The pivot rule is inferred, not stated by any source. It is the one rule
+that fits three corner orders that each draw a whole rectangle: Mesa's
+r600 `r600_draw_rectangle` (`src/gallium/drivers/r600/r600_pipe_common.c`)
+and radv's `nir_gen_rect_vertices` (`src/compiler/nir/nir_builder.c`) both
+send the right angle as vertex 0, and the title's two logged rectangle
+draws send it as vertex 1. That the fourth corner is made after the vertex
+stage, by the rasteriser, is from radeonsi and radv setting a rectangle
+list as the output primitive type (`src/gallium/drivers/radeonsi/si_pipe.h`,
+`src/amd/vulkan/radv_shader_graphics.h`). These are behaviour references
+only; no code was taken from them. No picture has shown the rule on the
+console, so corners that are not an axis-aligned right angle are refused.
+
+Built, in `anaconda-shader`, with no host path using it yet:
+
+- `rect::fourth(corners)` is the reference. Corners are the vertex entry's
+  positions as raw dwords. A corner with a NaN component (the vertex
+  entry's stop marker) or three corners that cover no area (two equal, or
+  all on one x or one y) give `Ok(None)`: dropped and counted nowhere.
+  Unequal z or w, or a w not above zero, is `RectStop::NotFlat`. Three
+  corners where none is an axis-aligned right angle are
+  `RectStop::NotAligned`. Otherwise it returns the pivot and the fourth
+  corner, chosen by selection, each component a bit copy: x of the
+  neighbour whose x differs from the pivot's, y of the one whose y
+  differs, z and w the pivot's. Equality is float equality done on the
+  bits, so +0 equals -0. `Rect::second` gives the second triangle, the
+  fourth corner then the pivot's previous and next corners in console
+  order, which shares the diagonal with the first and winds the same way.
+- `rectangle(handed_on)` is the geometry entry, for `GEOMETRY_PROFILE`
+  (`gs_5_0`), entry `main`. It takes `Vertex` as the vertex entry hands it
+  on (the same field text) and hands on the same `Vertex`. It does not
+  pass `SV_PrimitiveID` through, because no pixel entry reads it yet: a
+  vertex entry may hand on `PARAMETERS_OUT` (31) parameters, and position
+  and 31 parameters fill all 32 geometry output registers, so a primitive
+  id would be a 33rd. A pixel entry that reads it will need the geometry
+  entry to refuse a vertex that hands on 31. It makes `rect::fourth`'s choices with the same
+  integer comparisons, emits the three corners as given and then
+  `Rect::second`, each its own strip (`maxvertexcount(6)`), every vertex
+  with vertex 0's parameters (the console's flat read is P0). It counts
+  each `RectStop` in its own `stops` buffer at UAV register
+  `GEOMETRY_STOPS` (u1), one dword per reason in `RectStop::slot` order;
+  the vertex entry's buffer is not shared, because its length is the
+  program's `draw_stop_slots`.
+
+Checked: compiled and unit tested, each guard of `fourth` removed in turn
+to see a test fail. The generated text was compiled locally with
+glslang as a geometry shader (with no, two and 31 parameters handed on;
+glslang does not check Direct3D's register limits), and its body run on lavapipe (as compute,
+with only the entry line and `Append` replaced) on about 120,000 corner
+sets against `fourth`, bit for bit, with each guard of the shader removed
+in turn to see the comparison fail. Not compiled with FXC, not run as a
+geometry stage, not run in the game. The pipeline, replay and Direct3D 12
+plumbing and the WARP tests are the design's second step.
+
 ## 4. Linking stages, and what is not established
 
 - **Launch map.** In the title's first shaders the vertex index arrives in
@@ -904,7 +965,9 @@ method is proven.
 - Which kind of root view slot 44 binds.
 - How the console GPU makes the fourth corner of a rectangle list. Two
   dumped draws fit the fourth corner as first plus third minus second
-  vertex; no picture has shown it.
+  vertex, but that fits the title's corner order only. The host takes the
+  corner opposite the right angle (§3, rectangle lists), which is inferred
+  and fits Mesa's order too; no picture has shown it.
 - What the 32-byte descriptors the title builds hold, whether title code
   reads one other than to copy it, and where the third call site of
   device method 70 gets its arguments.

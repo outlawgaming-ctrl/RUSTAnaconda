@@ -12,6 +12,7 @@
 //! position and a pixel is discarded, and the entry counts it in its
 //! `stops` buffer by reason (§5; [`Lowered::draw_outcome`]).
 
+use crate::rect::{RectStop, INFINITY, MAGNITUDE};
 use crate::state::{ExportFlags, ExportSlot, Slot, SLOTS};
 use crate::{indented, Lowered, Stop};
 use anaconda_measure::{Hatch, HatchTally};
@@ -39,6 +40,14 @@ pub const VERTEX_STOPS: u8 = 0;
 /// The UAV register of the pixel entry's `stops` buffer: past every
 /// target, since a pixel shader's UAVs and targets share registers.
 pub const PIXEL_STOPS: u8 = TARGETS;
+
+/// The profile of the rectangle-list geometry entry ([`rectangle`]).
+pub const GEOMETRY_PROFILE: &str = "gs_5_0";
+/// The UAV register of the geometry entry's `stops` buffer: not the
+/// vertex entry's, whose length is its program's
+/// [`draw_stop_slots`](Lowered::draw_stop_slots), and not the pixel
+/// entry's.
+pub const GEOMETRY_STOPS: u8 = 1;
 
 /// Where a vertex wave is given what the draw launches it with, other than
 /// the launch block (docs/shader-draw-form.md §4, launch map).
@@ -346,6 +355,189 @@ fn exports(lowered: &Lowered, kind: Kind) -> Vec<(u8, usize)> {
     slots.collect()
 }
 
+/// The fields of the structure a vertex hands on and a pixel takes in: the
+/// position, then each parameter by number, so that the host matches them
+/// register for register.
+fn stage_fields<'a>(parameters: impl IntoIterator<Item = &'a u8>) -> String {
+    let mut text = String::from("float4 position : SV_Position;\n");
+    for n in parameters {
+        let _ = writeln!(text, "nointerpolation uint4 param{n} : PARAM{n};");
+    }
+    text
+}
+
+/// The geometry entry that draws a console rectangle list as triangles
+/// (docs/shader-draw-form.md §3, rectangle lists): HLSL for
+/// [`GEOMETRY_PROFILE`], entry point [`ENTRY`](crate::ENTRY), placed
+/// after a vertex entry that hands on `handed_on`
+/// ([`Lowered::handed_on`]). It takes each primitive's three corners and
+/// makes the choices [`fourth`](crate::fourth) makes, with the same
+/// integer comparisons. A rectangle is drawn as the three corners as
+/// given, then the fourth corner with the pivot's previous and next
+/// corners, each a strip of its own; every vertex carries vertex 0's
+/// parameters. It hands on the `Vertex` it takes and no `SV_PrimitiveID`,
+/// which no pixel entry reads yet: position and [`PARAMETERS_OUT`]
+/// parameters fill all 32 geometry output registers. Each
+/// [`RectStop`](crate::RectStop) reached is counted in
+/// `RWStructuredBuffer<uint> stops` at UAV register [`GEOMETRY_STOPS`],
+/// one zeroed dword per reason in [`RectStop::slot`](crate::RectStop::slot)
+/// order.
+pub fn rectangle(handed_on: &[u8]) -> String {
+    let mut text = String::new();
+    let constants = [
+        ("MAGNITUDE", MAGNITUDE),
+        ("INFINITY", INFINITY),
+        ("STOP_NOT_FLAT", RectStop::NotFlat.slot() as u32),
+        ("STOP_NOT_ALIGNED", RectStop::NotAligned.slot() as u32),
+    ];
+    for (name, value) in constants {
+        let _ = writeln!(text, "static const uint {name} = {value}u;");
+    }
+    let fields = stage_fields(handed_on);
+    let _ = write!(
+        text,
+        "RWStructuredBuffer<uint> stops : register(u{GEOMETRY_STOPS});
+
+struct Vertex
+{{
+{fields}}};
+"
+    );
+    text += RECTANGLE_HELPERS;
+    text += "
+[maxvertexcount(6)]
+void main(triangle Vertex v[3], inout TriangleStream<Vertex> strip)
+{
+uint4 corners[3];
+for (uint i = 0u; i < 3u; i++)
+{
+corners[i] = asuint(v[i].position);
+}
+Rect rect = fourth(corners);
+if (rect.stop != STOP_NONE)
+{
+InterlockedAdd(stops[rect.stop], 1u);
+}
+if (!rect.drawn)
+{
+return;
+}
+Vertex out_corner;
+";
+    for n in handed_on {
+        let _ = writeln!(text, "out_corner.param{n} = v[0].param{n};");
+    }
+    text += "for (uint c = 0u; c < 3u; c++)
+{
+out_corner.position = asfloat(corners[c]);
+strip.Append(out_corner);
+}
+strip.RestartStrip();
+uint4 second[3] = { rect.fourth, corners[(rect.pivot + 2u) % 3u], corners[(rect.pivot + 1u) % 3u] };
+for (uint s = 0u; s < 3u; s++)
+{
+out_corner.position = asfloat(second[s]);
+strip.Append(out_corner);
+}
+strip.RestartStrip();
+}
+";
+    indented(&text)
+}
+
+/// The geometry entry's reading of three corners, as `rect::fourth`.
+const RECTANGLE_HELPERS: &str = "
+// No stop: the rectangle is drawn, or dropped uncounted.
+static const uint STOP_NONE = 0xffffffffu;
+static const uint X = 0u;
+static const uint Y = 1u;
+static const uint Z = 2u;
+static const uint W = 3u;
+
+struct Rect
+{
+bool drawn;
+uint stop;
+uint pivot;
+uint4 fourth;
+};
+
+bool is_nan(uint bits)
+{
+return (bits & MAGNITUDE) > INFINITY;
+}
+
+// Float equality of two dwords that are not NaN: +0 equals -0.
+bool same(uint a, uint b)
+{
+return a == b || ((a | b) & MAGNITUDE) == 0u;
+}
+
+bool above_zero(uint bits)
+{
+return asint(bits) > 0;
+}
+
+bool level(uint4 corners[3], uint i)
+{
+return same(corners[0][i], corners[1][i]) && same(corners[0][i], corners[2][i]);
+}
+
+bool coincide(uint4 a, uint4 b)
+{
+return same(a[X], b[X]) && same(a[Y], b[Y]);
+}
+
+Rect fourth(uint4 corners[3])
+{
+Rect rect;
+rect.drawn = false;
+rect.stop = STOP_NONE;
+rect.pivot = 0u;
+rect.fourth = uint4(0u, 0u, 0u, 0u);
+for (uint c = 0u; c < 3u; c++)
+{
+for (uint k = 0u; k < 4u; k++)
+{
+if (is_nan(corners[c][k]))
+{
+return rect;
+}
+}
+}
+bool positive = above_zero(corners[0][W]) && above_zero(corners[1][W]) && above_zero(corners[2][W]);
+if (!level(corners, Z) || !level(corners, W) || !positive)
+{
+rect.stop = STOP_NOT_FLAT;
+return rect;
+}
+bool equal = coincide(corners[0], corners[1]) || coincide(corners[0], corners[2]) || coincide(corners[1], corners[2]);
+if (equal || level(corners, X) || level(corners, Y))
+{
+return rect;
+}
+for (uint pivot = 0u; pivot < 3u; pivot++)
+{
+uint4 p = corners[pivot];
+uint4 next = corners[(pivot + 1u) % 3u];
+uint4 previous = corners[(pivot + 2u) % 3u];
+bool x_next = same(p[X], next[X]);
+bool x_previous = same(p[X], previous[X]);
+bool y_next = same(p[Y], next[Y]);
+bool y_previous = same(p[Y], previous[Y]);
+if ((x_next && y_previous) || (x_previous && y_next))
+{
+rect.drawn = true;
+rect.pivot = pivot;
+rect.fourth = uint4(x_next ? previous[X] : next[X], y_next ? previous[Y] : next[Y], p[Z], p[W]);
+return rect;
+}
+}
+rect.stop = STOP_NOT_ALIGNED;
+return rect;
+}
+";
+
 /// Clears `ok` where any export to `slots` was made.
 fn refuse_written(text: &mut String, slots: &[(u8, usize)]) {
     for (_, first) in slots {
@@ -379,12 +571,11 @@ impl Lowered {
             .partition(|(target, _)| *target == EXP_POS_FIRST);
 
         let mut text = draw_state(self, VERTEX_STOPS);
-        text += "\nstruct Vertex\n{\nfloat4 position : SV_Position;\n";
-        for (target, _) in &parameters {
-            let n = target - EXP_PARAM_FIRST;
-            let _ = writeln!(text, "nointerpolation uint4 param{n} : PARAM{n};");
-        }
-        text += "};\n\nVertex main(uint vertex : SV_VertexID)\n{\nbegin();\n";
+        text += &format!(
+            "\nstruct Vertex\n{{\n{}}};\n",
+            stage_fields(&self.handed_on())
+        );
+        text += "\nVertex main(uint vertex : SV_VertexID)\n{\nbegin();\n";
         if let Some(reg) = launch.vertex_index {
             if let Some(first) = self.layout.first(Slot::Vgpr(reg)) {
                 let _ = writeln!(text, "st({first}u, vertex);");
@@ -482,11 +673,8 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
         if let Some(handed) = &linkage.handed_on {
             inputs.extend(handed.iter().filter(|p| **p < PARAMETERS));
         }
-        text += "\nstruct Linked\n{\nfloat4 position : SV_Position;\n";
-        for p in &inputs {
-            let _ = writeln!(text, "nointerpolation uint4 param{p} : PARAM{p};");
-        }
-        text += "};\n\nstruct Pixel\n{\n";
+        text += &format!("\nstruct Linked\n{{\n{}}};\n", stage_fields(&inputs));
+        text += "\nstruct Pixel\n{\n";
         for t in targets {
             let _ = writeln!(text, "float4 target{0} : SV_Target{0};", t.target);
         }
@@ -721,5 +909,59 @@ mod tests {
             let refused = Err(DrawError::Targets(targets[1]));
             assert_eq!(lowered.pixel(&linkage, &targets), refused);
         }
+    }
+
+    #[test]
+    fn a_rectangle_entry_takes_and_hands_on_what_its_vertex_hands_on() {
+        let lowered = naming(&[
+            Slot::Export(EXP_PARAM_FIRST + 2),
+            Slot::Export(EXP_PARAM_FIRST + 9),
+            Slot::Export(EXP_POS_FIRST),
+        ]);
+        let handed_on = lowered.handed_on();
+        let text = rectangle(&handed_on);
+        let vertex = lowered.vertex(&Launch::default()).unwrap();
+        let fields = |text: &str, name: &str| -> Vec<String> {
+            let start = text.find(&format!("struct {name}\n")).unwrap();
+            let end = start + text[start..].find("};").unwrap();
+            text[start..end]
+                .lines()
+                .skip(2)
+                .map(str::trim)
+                .map(String::from)
+                .collect()
+        };
+        // In and out, register for register as the vertex entry hands on.
+        assert_eq!(fields(&text, "Vertex"), fields(&vertex, "Vertex"));
+        assert!(text.contains("TriangleStream<Vertex> strip"));
+        assert_eq!(text.matches("struct ").count(), 2, "Vertex and Rect only");
+        // With every parameter a vertex hands on, the output is position
+        // and 31 parameters: the 32 geometry output registers, none spare.
+        let all: Vec<u8> = (0..PARAMETERS_OUT as u8).collect();
+        assert_eq!(fields(&rectangle(&all), "Vertex").len(), 32);
+        assert!(!text.contains("SV_PrimitiveID"));
+        assert!(text.contains("[maxvertexcount(6)]"));
+        assert_eq!(text.matches("strip.Append(out_corner);").count(), 2);
+        assert_eq!(text.matches("strip.RestartStrip();").count(), 2);
+        // Every vertex carries vertex 0's parameters.
+        for n in handed_on {
+            assert!(text.contains(&format!("out_corner.param{n} = v[0].param{n};")));
+        }
+        assert!(text.contains(&format!("stops : register(u{GEOMETRY_STOPS});")));
+        assert!(![VERTEX_STOPS, PIXEL_STOPS].contains(&GEOMETRY_STOPS));
+        // The shader's slots and float bits are the reference's.
+        for (name, value) in [
+            ("STOP_NOT_FLAT", RectStop::NotFlat.slot() as u32),
+            ("STOP_NOT_ALIGNED", RectStop::NotAligned.slot() as u32),
+            ("MAGNITUDE", MAGNITUDE),
+            ("INFINITY", INFINITY),
+        ] {
+            assert!(text.contains(&format!("static const uint {name} = {value}u;")));
+        }
+        // The second strip is the fourth corner, then the pivot's previous
+        // and next corners, as `Rect::second`.
+        let second = "uint4 second[3] = { rect.fourth, corners[(rect.pivot + 2u) % 3u], corners[(rect.pivot + 1u) % 3u] };";
+        assert!(text.contains(second));
+        assert!(rectangle(&[]).contains("struct Vertex\n{\n    float4 position : SV_Position;\n};"));
     }
 }
