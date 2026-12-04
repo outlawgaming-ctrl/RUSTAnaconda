@@ -80,10 +80,13 @@ const REPLAY_SLOTS: usize = 1;
 /// That gate is built; an implementor other than [`Unproven`] still waits
 /// on the rest of step 11.
 pub trait Resolve: Send + Sync {
-    /// The host pipeline of the description numbered `description`.
-    fn pipeline(&self, description: usize) -> Option<Pipeline> {
+    /// The host pipeline of the description numbered `description`, or
+    /// why there is none: [`Unresolved::Pipeline`] when it is not proven,
+    /// [`Unresolved::PipelineNotMade`] when making it failed
+    /// ([`DrawPipelines::described`](super::draw::DrawPipelines::described)).
+    fn pipeline(&self, description: usize) -> Result<Pipeline, Unresolved> {
         let _ = description;
-        None
+        Err(Unresolved::Pipeline)
     }
 
     /// The host render target view behind the title's CPU `handle`.
@@ -300,10 +303,7 @@ impl Host for Recorder<'_> {
             // cover half of each rectangle.
             Topology::RectangleList => return Err(Unresolved::RectangleList),
         };
-        let pipeline = self
-            .resolve
-            .pipeline(draw.description)
-            .ok_or(Unresolved::Pipeline)?;
+        let pipeline = self.resolve.pipeline(draw.description)?;
         let targets = draw
             .targets
             .iter()

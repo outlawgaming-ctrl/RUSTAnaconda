@@ -73,6 +73,10 @@ pub enum Unresolved {
     TopologyType,
     /// No host pipeline for the description number.
     Pipeline,
+    /// The host pipeline of the description number could not be made
+    /// (logged once): an entry the host compiler refuses, a pipeline
+    /// D3D12 refuses, or a number with no description.
+    PipelineNotMade,
     /// A handle names no host view, or a single range of more than one
     /// target, whose later handles only the api side can step to.
     Targets,
@@ -627,6 +631,7 @@ mod tests {
             Unresolved::RectangleList,
             Unresolved::TopologyType,
             Unresolved::Pipeline,
+            Unresolved::PipelineNotMade,
             Unresolved::Targets,
             Unresolved::Arguments,
             Unresolved::RootView,

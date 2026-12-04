@@ -3,7 +3,9 @@
 //! signature, and the pipeline over them.
 
 use super::blit::{blob_bytes, blob_text};
-use anaconda_memory::DrawPipeline;
+use super::replay::Pipeline;
+use anaconda_memory::list::replay::Unresolved;
+use anaconda_memory::{Descriptions, DrawPipeline};
 use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::{ENTRY, PIXEL_PROFILE, PIXEL_STOPS, VERTEX_PROFILE, VERTEX_STOPS};
 use std::collections::HashMap;
@@ -272,6 +274,10 @@ pub struct DrawPipelines {
     compiled: HashMap<(String, &'static str), Result<ID3DBlob, String>>,
     made: HashMap<Described, usize>,
     pipelines: Vec<ID3D12PipelineState>,
+    /// Each api description number asked for, and the number of its
+    /// pipeline here or why it was not made, so a refused one is asked
+    /// for and logged once.
+    described: HashMap<usize, Result<usize, String>>,
 }
 
 impl DrawPipelines {
@@ -292,7 +298,44 @@ impl DrawPipelines {
             compiled: HashMap::new(),
             made: HashMap::new(),
             pipelines: Vec::new(),
+            described: HashMap::new(),
         }
+    }
+
+    /// The host pipeline of the api's description numbered `description`
+    /// (docs/shader-draw-form.md §9.6), made at its first use from what
+    /// `descriptions` holds of it, and whether this call made it: the draw
+    /// then waited for its compile. A pipeline made before, at creation
+    /// under `ANACONDA_DRAW_PIPELINES`, is only found. A failure is logged
+    /// the first time and refused as [`Unresolved::PipelineNotMade`].
+    pub fn described(
+        &mut self,
+        description: usize,
+        descriptions: &dyn Descriptions,
+    ) -> Result<Pipeline, Unresolved> {
+        let made_before = self.pipelines.len();
+        let made = match self.described.get(&description) {
+            Some(made) => made.clone(),
+            None => {
+                let made = descriptions.make(description, &mut |p| self.make(p));
+                if let Err(e) = &made {
+                    eprintln!("[graphics] description {description}: no host pipeline: {e}");
+                }
+                self.described.insert(description, made.clone());
+                made
+            }
+        };
+        let n = made.map_err(|_| Unresolved::PipelineNotMade)?;
+        let root = self
+            .root
+            .as_ref()
+            .map_err(|_| Unresolved::PipelineNotMade)?;
+        Ok(Pipeline {
+            state: self.pipelines[n].clone(),
+            root: root.clone(),
+            // `make` gives a new pipeline the next number.
+            waited: n >= made_before,
+        })
     }
 
     /// `pipeline`'s number, made now if it is new.

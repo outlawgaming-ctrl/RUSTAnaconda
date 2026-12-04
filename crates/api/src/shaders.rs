@@ -15,7 +15,7 @@
 
 use anaconda_measure::Hatch;
 use anaconda_memory::list as recorded;
-use anaconda_memory::DrawPipeline;
+use anaconda_memory::{Descriptions, DrawPipeline};
 use anaconda_native::with_run;
 use anaconda_pipeline::{carried, parse, Blob, Carried, Stage, Subobject, TOPOLOGY_TRIANGLE};
 use anaconda_shader::container::{draw_entries, draw_line, report, DrawEntry};
@@ -246,8 +246,6 @@ type Code = (Vec<u8>, Vec<u8>, Vec<u32>);
 /// What a graphics pipeline is drawn with (docs/shader-draw-form.md §9.5):
 /// its entries, with their stop tables, and the rest of its state.
 #[derive(Debug)]
-// Read by the draw command that carries the number (§9.9 step 5).
-#[cfg_attr(not(test), expect(dead_code))]
 struct Description {
     /// Shared with every description of the same code and target formats.
     entries: Arc<Entries>,
@@ -302,16 +300,7 @@ fn of_draw(vertex: Blob, pixel: Blob, state: &State) -> (String, Option<usize>) 
             .carried
             .as_ref()
             .map_err(|e| format!("{line}; state not carried: {e}"))?;
-        let (vertex, pixel) = &*entries;
-        let wanted = DrawPipeline {
-            vertex: &vertex.hlsl,
-            pixel: &pixel.hlsl,
-            targets: &state.targets,
-            depth: state.depth,
-            topology: state.topology,
-            samples: state.samples,
-            state: carried,
-        };
+        let wanted = draw_pipeline(&entries, state, carried);
         match with_run(|r| r.gpu()?.draw_pipeline(&wanted)).flatten() {
             Some(Ok(n)) => Ok(format!("{line}; host pipeline {n}")),
             Some(Err(e)) => Err(format!("{line}; host pipeline not made: {e}")),
@@ -329,6 +318,53 @@ fn of_draw(vertex: Blob, pixel: Blob, state: &State) -> (String, Option<usize>) 
         line
     });
     (line, number)
+}
+
+/// The host pipeline of `entries` drawing with `state`, whose blend,
+/// rasteriser and depth-stencil state the host carries as `carried`.
+fn draw_pipeline<'a>(
+    entries: &'a Entries,
+    state: &'a State,
+    carried: &'a Carried,
+) -> DrawPipeline<'a> {
+    let (vertex, pixel) = entries;
+    DrawPipeline {
+        vertex: &vertex.hlsl,
+        pixel: &pixel.hlsl,
+        targets: &state.targets,
+        depth: state.depth,
+        topology: state.topology,
+        samples: state.samples,
+        state: carried,
+    }
+}
+
+/// The run's descriptions, by number, for the GPU side that makes a
+/// description's host pipeline at its first use (first-draw PR I, §9.9
+/// step 11). No run resolver asks yet: `Unproven` answers no pipeline.
+pub struct Described;
+
+impl Descriptions for Described {
+    fn make(
+        &self,
+        description: usize,
+        make: &mut dyn FnMut(&DrawPipeline<'_>) -> Result<usize, String>,
+    ) -> Result<usize, String> {
+        // Copied out, so the host compiles with the lock free.
+        let (entries, state) = {
+            let draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
+            let described = draws
+                .descriptions
+                .get(description)
+                .ok_or_else(|| format!("no description {description}"))?;
+            (Arc::clone(&described.entries), described.state.clone())
+        };
+        let carried = state
+            .carried
+            .as_ref()
+            .map_err(|e| format!("state not carried: {e}"))?;
+        make(&draw_pipeline(&entries, &state, carried))
+    }
 }
 
 /// The vertex and pixel entries of a pipeline's code drawing with `state`
@@ -675,6 +711,44 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&first.entries, &deep.entries));
         assert_eq!((first.state.depth, deep.state.depth), (0, DEPTH));
         assert_eq!(first.state.targets, [FLOAT4]);
+    }
+
+    #[test]
+    fn a_description_is_handed_over_by_its_number_only_when_carried() {
+        // D3D12's cull mode none.
+        const NONE: u32 = 1;
+        // What the fake maker answers.
+        const MADE: usize = 7;
+        let mut stream = described_stream(0);
+        stream.extend(state_records(NONE));
+        let carried = bound(stream).expect("entries made");
+        let mut seen = Vec::new();
+        let mut make = |p: &DrawPipeline<'_>| {
+            seen.push((p.vertex.to_string(), p.targets.to_vec(), p.depth));
+            assert_eq!(p.state.rasterizer.cull_mode, NONE);
+            Ok(MADE)
+        };
+        assert_eq!(Described.make(carried.description, &mut make), Ok(MADE));
+        assert_eq!(seen, [("entry".to_string(), vec![FLOAT4], 0)]);
+        // The maker's refusal is the answer.
+        let refused = Described.make(carried.description, &mut |_| Err("no".to_string()));
+        assert_eq!(refused, Err("no".to_string()));
+
+        // A description whose state is not carried is never handed over.
+        let bare = bound(described_stream(0)).expect("entries made");
+        let mut handed = false;
+        let mut never = |_: &DrawPipeline<'_>| {
+            handed = true;
+            Ok(MADE)
+        };
+        let not_carried = Described.make(bare.description, &mut never);
+        assert_eq!(
+            not_carried,
+            Err("state not carried: no blend record".to_string())
+        );
+        let unknown = Described.make(usize::MAX, &mut never);
+        assert_eq!(unknown, Err(format!("no description {}", usize::MAX)));
+        assert!(!handed);
     }
 
     #[test]

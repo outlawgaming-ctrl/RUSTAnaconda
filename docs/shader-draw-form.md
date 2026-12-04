@@ -1124,10 +1124,19 @@ Runs happen on the owner's machine, and their logs stay out of git.
     depends on; the first marking slot is kept, and the draw dump names
     it. A refused slot 44 call thus no longer leaves an earlier root view
     usable. Compiled and unit tested, each guard removed in turn to see its
-    test fail. Not run in the game. The rest of this step is not built:
-    the pipelines by description number, the waited count in the summary
-    and the real queue wait. The plan for them: the handler has a pure
-    core, tested with a fake `GpuMemory`.
+    test fail. Not run in the game. The pipelines by description number
+    are built (first-draw PR I): `DrawPipelines::described` makes a
+    description's host pipeline at its first use through the api's
+    `Described` (`anaconda_memory::Descriptions`), with the cache that
+    makes pipelines at creation, keeps it, and answers it as
+    `Resolve::pipeline` does, `waited` when that use made it. A failure
+    is logged once and refused as `Unresolved::PipelineNotMade`. No run
+    resolver asks yet: the run's is still `Unproven`. Compiled and unit
+    tested on the api side; the WARP test is compiled only, and runs on
+    Windows CI. Not run in the game. The rest of this step is not built:
+    the resolver that asks, the waited count in the summary and the real
+    queue wait. The plan for them: the handler has a pure core, tested
+    with a fake `GpuMemory`.
     Also before such a resolver: the decode compares the topology slot 20
     set with the pipeline description's topology type and refuses a draw
     whose two differ. No run has shown the type of a triangle-list draw's

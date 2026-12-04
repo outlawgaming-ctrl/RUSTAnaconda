@@ -134,6 +134,21 @@ pub struct DrawPipeline<'a> {
     pub state: &'a Carried,
 }
 
+/// The title's graphics pipeline descriptions by number
+/// (docs/shader-draw-form.md §9.5), kept by the api side, for a GPU side
+/// that makes host pipelines from them at first use (§9.6) but cannot name
+/// the api's types.
+pub trait Descriptions: Send + Sync {
+    /// Hands description `description`'s draw pipeline to `make` and gives
+    /// back what it made, or says why the description has none: no
+    /// description has that number, or the host does not carry its state.
+    fn make(
+        &self,
+        description: usize,
+        make: &mut dyn FnMut(&DrawPipeline<'_>) -> Result<usize, String>,
+    ) -> Result<usize, String>;
+}
+
 /// One mapped range: where it ends and what its first byte is.
 #[derive(Clone, Copy, Debug)]
 struct Mapped {
