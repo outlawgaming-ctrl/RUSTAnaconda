@@ -365,6 +365,33 @@ pub struct Rebuilt {
     pub dictionary_refs: usize,
 }
 
+/// Tells `root` of block `i`'s references that reach the dictionary, and
+/// counts them.
+pub(crate) fn roots(
+    i: usize,
+    endpoints: Source,
+    indices: Source,
+    root: &mut impl FnMut(format::Root),
+) -> usize {
+    [
+        (endpoints, format::Half::Endpoints),
+        (indices, format::Half::Indices),
+    ]
+    .into_iter()
+    .filter_map(|(s, half)| match s {
+        Source::Dictionary(entry) => {
+            root(format::Root {
+                block: i,
+                half,
+                entry,
+            });
+            Some(())
+        }
+        _ => None,
+    })
+    .count()
+}
+
 /// Lane symbols of one block -> the two references and the residual state.
 /// `unk` gets the index elements whose rank symbol is unknown.
 #[inline]
@@ -551,6 +578,15 @@ impl History {
 
 /// Turn the decoded lanes of a BC3, BC4 or BC5 chunk into blocks.
 pub fn assemble(lanes: &LaneOutput, t: &Tables) -> Rebuilt {
+    assemble_with(lanes, t, |_| {})
+}
+
+/// [`assemble`], telling `root` of each reference to a dictionary entry.
+pub fn assemble_with(
+    lanes: &LaneOutput,
+    t: &Tables,
+    mut root: impl FnMut(format::Root),
+) -> Rebuilt {
     let layout = t.layout;
     let per = layout.mode.symbols_per_block();
     let bb = layout.mode.block_bytes();
@@ -568,8 +604,7 @@ pub fn assemble(lanes: &LaneOutput, t: &Tables) -> Rebuilt {
         let mut unk = Unknown::default();
         let (er, xr, mut st) = record(layout, lanes, i, t, &mut unk);
         let (es, xs) = (format::source(i, er), format::source(i, xr));
-        dict_refs += matches!(es, Source::Dictionary(_)) as usize
-            + matches!(xs, Source::Dictionary(_)) as usize;
+        dict_refs += roots(i, es, xs, &mut root);
         let (e, eu) = hist.get(t, es, &zero);
         for (k, &mask) in ep_mask.iter().take(ne).enumerate() {
             st.ep[k] = st.ep[k].wrapping_add(e.ep[k]) & mask;
