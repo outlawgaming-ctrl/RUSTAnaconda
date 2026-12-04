@@ -147,13 +147,21 @@ fn resolved(switches: &Switches) -> Result<BTreeSet<usize>, String> {
             "{DRAW_RESOLVE_SWITCH} needs {DRAW_REPLAY_SWITCH}=1: only recorded lists are resolved"
         ));
     }
-    text.split(',')
-        .map(|n| {
-            n.trim().parse().map_err(|_| {
-                format!("{DRAW_RESOLVE_SWITCH}={text}: {n:?} is no description number")
+    let mut listed = BTreeSet::new();
+    for item in text.split(',') {
+        let number = |n: &str| {
+            n.trim().parse::<usize>().map_err(|_| {
+                format!("{DRAW_RESOLVE_SWITCH}={text}: {item:?} is no description number or range")
             })
-        })
-        .collect()
+        };
+        match item.split_once('-') {
+            Some((first, last)) => listed.extend(number(first)?..=number(last)?),
+            None => {
+                listed.insert(number(item)?);
+            }
+        }
+    }
+    Ok(listed)
 }
 
 #[cfg(test)]
@@ -248,6 +256,11 @@ mod tests {
             resolve(&[recorded, (DRAW_RESOLVE_SWITCH, "3")]).map(|o| o.draw_resolve),
             Ok(BTreeSet::from([3]))
         );
+        assert_eq!(
+            resolve(&[recorded, (DRAW_RESOLVE_SWITCH, "3, 10-12")]).map(|o| o.draw_resolve),
+            Ok(BTreeSet::from([3, 10, 11, 12]))
+        );
+        assert!(resolve(&[recorded, (DRAW_RESOLVE_SWITCH, "5-x")]).is_err());
         let unrecorded = resolve(&[(DRAW_RESOLVE_SWITCH, "3")]).unwrap_err();
         assert!(
             unrecorded.contains("needs ANACONDA_DRAW_REPLAY=1"),
