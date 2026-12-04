@@ -81,6 +81,16 @@ fn signed(v: u32) -> u32 {
     v ^ 0x80
 }
 
+/// `a` against `b`: 0 when greater, 1 when equal, 2 when less (the order
+/// columns).
+pub(crate) fn order<T: Ord>(a: T, b: T) -> usize {
+    match a.cmp(&b) {
+        std::cmp::Ordering::Greater => 0,
+        std::cmp::Ordering::Equal => 1,
+        std::cmp::Ordering::Less => 2,
+    }
+}
+
 impl Channel {
     fn new(name: &'static str, masks: usize, signed: bool) -> Channel {
         Channel {
@@ -103,11 +113,6 @@ impl Channel {
     /// field maximum, and whether its pixels ignore its endpoints, read
     /// unsigned and (alpha channels) signed.
     fn add(&mut self, e: [u32; 2], codes: Option<u32>, max: u32, free: [bool; 2]) {
-        let order = |a: u32, b: u32| match a.cmp(&b) {
-            std::cmp::Ordering::Greater => 0,
-            std::cmp::Ordering::Equal => 1,
-            std::cmp::Ordering::Less => 2,
-        };
         let mask = codes.unwrap_or(0) as usize;
         self.order[mask][order(e[0], e[1])] += 1;
         if !self.order_signed.is_empty() {
@@ -152,7 +157,7 @@ fn alpha(b: &[u8]) -> ([u32; 2], u32) {
 }
 
 /// The index codes a BC1 colour block uses, and its stored endpoints.
-fn colour(b: &[u8]) -> ([u32; 2], u32) {
+pub(crate) fn colour(b: &[u8]) -> ([u32; 2], u32) {
     let c0 = u16::from_le_bytes([b[0], b[1]]) as u32;
     let c1 = u16::from_le_bytes([b[2], b[3]]) as u32;
     let w = u32::from_le_bytes(b[4..8].try_into().unwrap());
@@ -236,7 +241,7 @@ impl Conventions {
 
 /// The chunk's blocks with clean index tables and no endpoint table: right
 /// wherever no table entry is on the block's reference chain.
-fn rebuilt(mode: Mode, lanes: &LaneOutput) -> Vec<u8> {
+pub(crate) fn rebuilt(mode: Mode, lanes: &LaneOutput) -> Vec<u8> {
     if mode == Mode::Bc1 {
         let window = Window {
             slots: [[0; 6]; 256],
