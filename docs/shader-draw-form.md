@@ -1064,7 +1064,6 @@ Runs happen on the owner's machine, and their logs stay out of git.
       binding and the launch block their form, not a run's buffers).
       Every clear is
       refused for its target.
-    - The unrecorded-call mark of §9.6 is not built.
     - Vertex buffer views are not decoded: nothing on the host reads them
       yet.
     - `frame` answers none.
