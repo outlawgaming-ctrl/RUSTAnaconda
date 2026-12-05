@@ -7,15 +7,16 @@
 //! `XGameSave.h` order from `XGameSaveInitializeProvider` at slot 3, except
 //! that the container calls run 13 `GetContainerInfo`, 14
 //! `EnumerateContainerInfo`, 15 `EnumerateContainerInfoByName`, 16
-//! `CreateContainer`, 17 `CloseContainer`.
+//! `CreateContainer`, 17 `CloseContainer`, then 18 `EnumerateBlobInfo`,
+//! 19 `EnumerateBlobInfoByName`, 20 `ReadBlobData`.
 //!
 //! Saves are read, never written, from `ANACONDA_SAVE_DIR`, laid out as
 //! `<user id>/<configuration id>/<container>~<FNV-1a 64 of its name>/v<N>/`
 //! with a `manifest` of length-prefixed strings (the container's name, its
 //! display name, then its blob names) and one file per blob, named by its
 //! place in that list. Each container's highest `v<N>` is read. Lookups,
-//! containers and blob reads are served; enumerating, writing, deleting and
-//! the quota stay refused and counted.
+//! listing containers and blobs, and blob reads are served; writing,
+//! deleting and the quota stay refused and counted.
 
 use crate::runtime::{table, Interface, E_INVALIDARG, SLOTS, S_OK};
 use crate::sound::guid;
@@ -221,25 +222,119 @@ extern "win64" fn get_container_info(
     };
     // SAFETY: the title's string.
     let text = unsafe { CStr::from_ptr(name) }.to_string_lossy();
-    let Some(version) = folder().and_then(|f| version(&f, &text)) else {
-        return S_OK;
-    };
-    let blobs = blobs(&version);
+    if let Some(version) = folder().and_then(|f| version(&f, &text)) {
+        callback(&info(&version, name), context);
+    }
+    S_OK
+}
+
+/// The info of the container `name` whose newest version is `version`.
+fn info(version: &Path, name: *const c_char) -> Info {
+    let blobs = blobs(version);
     let sizes = blobs.iter().filter_map(|(_, p)| std::fs::metadata(p).ok());
-    let modified = std::fs::metadata(&version)
+    let modified = std::fs::metadata(version)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs() as i64);
-    let info = Info {
+    Info {
         name,
         display_name: name,
         blob_count: blobs.len() as u32,
         total_size: sizes.map(|m| m.len()).sum(),
         last_modified: modified,
         needs_sync: 0,
+    }
+}
+
+/// The names of the containers in `folder` that have a version, sorted.
+fn containers(folder: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
     };
-    callback(&info, context);
+    let mut names: Vec<String> = entries
+        .filter_map(|e| {
+            let file = e.ok()?.file_name();
+            let (name, hash) = file.to_str()?.rsplit_once('~')?;
+            (hash == format!("{:016x}", fnv1a64(name))).then(|| name.to_owned())
+        })
+        .filter(|name| version(folder, name).is_some())
+        .collect();
+    names.sort();
+    names
+}
+
+/// `XGameSaveEnumerateContainerInfo(provider, context, callback)` (slot
+/// 14): the callback once per container on disk, until it returns false
+/// (static 111: without it the title's save load ends failed).
+extern "win64" fn enumerate_container_info(
+    _: *const Interface,
+    _provider: usize,
+    context: usize,
+    callback: Option<InfoCallback>,
+) -> i32 {
+    let Some(callback) = callback else {
+        return E_INVALIDARG;
+    };
+    let Some(folder) = folder() else {
+        return S_OK;
+    };
+    for name in containers(&folder) {
+        let (Some(version), Ok(text)) = (version(&folder, &name), CString::new(name)) else {
+            continue;
+        };
+        if callback(&info(&version, text.as_ptr()), context) == 0 {
+            break;
+        }
+    }
+    S_OK
+}
+
+/// `XGameSaveBlobInfo`.
+#[repr(C)]
+struct BlobInfo {
+    name: *const c_char,
+    size: u32,
+}
+
+type BlobCallback = extern "win64" fn(*const BlobInfo, usize) -> u8;
+
+/// `XGameSaveEnumerateBlobInfoByName(container, prefix, context,
+/// callback)` (slot 19): the callback once per blob whose name begins with
+/// `prefix` (every blob for a null one), until it returns false.
+extern "win64" fn enumerate_blob_info_by_name(
+    _: *const Interface,
+    container: *const Container,
+    prefix: *const c_char,
+    context: usize,
+    callback: Option<BlobCallback>,
+) -> i32 {
+    let (Some(callback), false) = (callback, container.is_null()) else {
+        return E_INVALIDARG;
+    };
+    let prefix = if prefix.is_null() {
+        String::new()
+    } else {
+        // SAFETY: the title's string.
+        unsafe { CStr::from_ptr(prefix) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    // SAFETY: an open container.
+    let version = unsafe { &*container }.version.as_deref();
+    for (name, path) in version.map(blobs).unwrap_or_default() {
+        let (true, Ok(text)) = (name.starts_with(&prefix), CString::new(name)) else {
+            continue;
+        };
+        let size = std::fs::metadata(path).map_or(0, |m| m.len() as u32);
+        let info = BlobInfo {
+            name: text.as_ptr(),
+            size,
+        };
+        if callback(&info, context) == 0 {
+            break;
+        }
+    }
     S_OK
 }
 
@@ -318,14 +413,27 @@ extern "win64" fn read_blob_data_async(
         return E_INVALIDARG;
     }
     // SAFETY: an open container and the title's array of `count` names.
-    let (container, names) = unsafe {
-        (
-            &*container,
-            std::slice::from_raw_parts(names, count as usize),
-        )
-    };
+    let found = unsafe { read_named(&*container, names, count) };
+    xasync::complete_with(block, layout(&found))
+}
+
+/// The blobs of `container` named in the title's array of `count` names,
+/// with their bytes; a name not on disk is left out.
+///
+/// # Safety
+/// `names` holds `count` pointers, each null or a string.
+unsafe fn read_named(
+    container: &Container,
+    names: *const *const c_char,
+    count: u32,
+) -> Vec<(CString, Vec<u8>)> {
+    if count == 0 {
+        return Vec::new();
+    }
+    // SAFETY: the caller's promise.
+    let names = unsafe { std::slice::from_raw_parts(names, count as usize) };
     let on_disk = container.version.as_deref().map(blobs).unwrap_or_default();
-    let found: Vec<(CString, Vec<u8>)> = names
+    names
         .iter()
         .filter(|n| !n.is_null())
         // SAFETY: the title's strings.
@@ -335,8 +443,40 @@ extern "win64" fn read_blob_data_async(
             let (_, path) = on_disk.iter().find(|(b, _)| b == text)?;
             Some((n.clone(), std::fs::read(path).ok()?))
         })
-        .collect();
-    xasync::complete_with(block, layout(&found))
+        .collect()
+}
+
+/// `XGameSaveReadBlobData(container, names, count, size, buffer)` (slot
+/// 20): slot 21's read, at once, into the title's buffer; `count` holds
+/// the number of names in and of blobs read out.
+extern "win64" fn read_blob_data(
+    _: *const Interface,
+    container: *const Container,
+    names: *const *const c_char,
+    count: *mut u32,
+    size: usize,
+    buffer: *mut u8,
+) -> i32 {
+    if container.is_null() || count.is_null() || buffer.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: the title's in-out count.
+    let wanted = unsafe { count.read_unaligned() };
+    if names.is_null() && wanted != 0 {
+        return E_INVALIDARG;
+    }
+    // SAFETY: an open container and the title's array of `wanted` names.
+    let mut result = layout(&unsafe { read_named(&*container, names, wanted) });
+    if size < result.len() {
+        return E_NOT_SUFFICIENT_BUFFER;
+    }
+    let n = relocate(&mut result, buffer as u64);
+    // SAFETY: the title's buffer of `size` bytes, and its out-count.
+    unsafe {
+        std::ptr::copy_nonoverlapping(result.as_ptr(), buffer, result.len());
+        count.write_unaligned(n);
+    }
+    S_OK
 }
 
 /// `XGameSaveReadBlobDataResult(block, size, buffer, count)` (slot 22):
@@ -378,8 +518,11 @@ pub(crate) fn interface() -> &'static Interface {
                 (5, initialize_provider_result as *const ()),
                 (6, close_provider as *const ()),
                 (13, get_container_info as *const ()),
+                (14, enumerate_container_info as *const ()),
                 (16, create_container as *const ()),
                 (17, close_container as *const ()),
+                (19, enumerate_blob_info_by_name as *const ()),
+                (20, read_blob_data as *const ()),
                 (21, read_blob_data_async as *const ()),
                 (22, read_blob_data_result as *const ()),
             ])
@@ -473,9 +616,9 @@ mod tests {
         assert_eq!(fnv1a64("SettingsProfileSettings"), 0x0b4e_25fc_a062_68d0);
     }
 
-    /// A save folder in the temp dir with one container, `Box`, at v2 and v10.
-    fn folder_with_a_container() -> PathBuf {
-        let root = std::env::temp_dir().join(format!("anaconda-save-{}", std::process::id()));
+    /// A save folder in the temp dir, named by `tag`, with one container, `Box`, at v2 and v10.
+    fn folder_with_a_container(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("anaconda-save-{tag}-{}", std::process::id()));
         let dir = root.join(format!("Box~{:016x}", fnv1a64("Box")));
         for v in ["v2", "v10"] {
             std::fs::create_dir_all(dir.join(v)).unwrap();
@@ -493,7 +636,7 @@ mod tests {
 
     #[test]
     fn a_read_gives_only_the_named_blobs_of_the_newest_version() {
-        let root = folder_with_a_container();
+        let root = folder_with_a_container("read");
         let v = version(&root, "Box").unwrap();
         assert!(v.ends_with("v10"));
         assert_eq!(version(&root, "Other"), None);
@@ -536,6 +679,80 @@ mod tests {
         assert_eq!(&buffer[at(0)..at(0) + 7], b"Header\0");
         assert_eq!(&buffer[8..12], &3u32.to_le_bytes());
         assert_eq!(&buffer[at(0x10)..at(0x10) + 3], b"hdr");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    static SEEN: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
+
+    extern "win64" fn note_blob(info: *const BlobInfo, _: usize) -> u8 {
+        // SAFETY: the stand-in's info, alive for the call.
+        let info = unsafe { &*info };
+        let name = unsafe { CStr::from_ptr(info.name) }
+            .to_string_lossy()
+            .into_owned();
+        SEEN.lock().unwrap().push((name, info.size));
+        1
+    }
+
+    #[test]
+    fn containers_blobs_and_a_direct_read_are_listed_from_disk() {
+        let root = folder_with_a_container("list");
+        std::fs::create_dir_all(root.join("Stray~0000000000000000/v1")).unwrap();
+        std::fs::create_dir_all(root.join(format!("Empty~{:016x}", fnv1a64("Empty")))).unwrap();
+        assert_eq!(containers(&root), ["Box"]);
+
+        let container = Container {
+            version: version(&root, "Box"),
+        };
+        let by_name: extern "win64" fn(
+            *const Interface,
+            *const Container,
+            *const c_char,
+            usize,
+            Option<BlobCallback>,
+        ) -> i32 = method(interface(), 19);
+        assert_eq!(
+            by_name(interface(), &container, c"Hea".as_ptr(), 0, Some(note_blob)),
+            S_OK
+        );
+        assert_eq!(*SEEN.lock().unwrap(), [("Header".to_owned(), 3)]);
+
+        let read: extern "win64" fn(
+            *const Interface,
+            *const Container,
+            *const *const c_char,
+            *mut u32,
+            usize,
+            *mut u8,
+        ) -> i32 = method(interface(), 20);
+        let wanted = [c"Data".as_ptr()];
+        let mut count = 1;
+        let mut small = [0u8; 4];
+        assert_eq!(
+            read(
+                interface(),
+                &container,
+                wanted.as_ptr(),
+                &mut count,
+                4,
+                small.as_mut_ptr()
+            ),
+            E_NOT_SUFFICIENT_BUFFER
+        );
+        let mut buffer = vec![0u8; 0x18 + 5 + 5];
+        assert_eq!(
+            read(
+                interface(),
+                &container,
+                wanted.as_ptr(),
+                &mut count,
+                buffer.len(),
+                buffer.as_mut_ptr()
+            ),
+            S_OK
+        );
+        assert_eq!(count, 1);
+        assert_eq!(&buffer[8..12], &5u32.to_le_bytes());
         std::fs::remove_dir_all(root).unwrap();
     }
 
