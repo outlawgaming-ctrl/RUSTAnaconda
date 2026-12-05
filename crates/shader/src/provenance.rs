@@ -243,6 +243,17 @@ fn class(tuple: &[Origin]) -> &'static str {
     }
 }
 
+/// Each dword of a mixed tuple, joined by `+`: a launch SGPR as `s8`, a
+/// constant in hex, and anything else by its own class.
+fn parts(tuple: &[Origin]) -> String {
+    let part = |origin: &Origin| match origin {
+        Origin::Launch(sgpr) => format!("s{sgpr}"),
+        Origin::Const(value) => format!("{value:#x}"),
+        other => class(std::slice::from_ref(other)).to_string(),
+    };
+    tuple.iter().map(part).collect::<Vec<_>>().join("+")
+}
+
 /// MODE bits 7:0 as the pass follows them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -710,10 +721,12 @@ pub(crate) fn trace(cases: &BTreeMap<usize, Reached>) -> Provenance {
             }
             let class = class(&tuple);
             if op.field == Field::Sbase && sites.contains_key(at) {
-                // A launch base names its first SGPR, so a survey can tell
-                // which launch source (§9.9 step 8) a site reads through.
+                // A launch base names its first SGPR, and a mixed one each
+                // dword's launch SGPR or constant, so a survey can tell which
+                // launch source (§9.9 step 8) a site reads through.
                 let base = match tuple.first() {
                     Some(Origin::Launch(sgpr)) if class == "launch" => format!("launch s{sgpr}"),
+                    _ if class == "mixed" => format!("mixed {}", parts(&tuple)),
                     _ => class.to_string(),
                 };
                 bases.push((*at, inst.info.name, base, assumed));
