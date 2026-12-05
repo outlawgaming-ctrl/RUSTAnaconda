@@ -543,10 +543,11 @@ impl Resolve for DrawResolver {
         };
         let (sgprs, address) = launch_sgprs(launch, draw).inspect_err(|_| {
             let line = format!(
-                "description {}: launch {launch} not filled from root views {:?} and constants {:?}",
+                "description {}: launch {launch} not filled from root views {:?}, constants {:?} and tables {:?}",
                 draw.description,
                 draw.views.keys().collect::<Vec<_>>(),
-                draw.constants.keys().collect::<Vec<_>>()
+                draw.constants.keys().collect::<Vec<_>>(),
+                draw.tables.keys().collect::<Vec<_>>()
             );
             self.inner.lock().unwrap().log_once(line);
         })?;

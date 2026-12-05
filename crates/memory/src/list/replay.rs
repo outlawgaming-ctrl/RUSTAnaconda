@@ -31,7 +31,8 @@
 //! ([`Unresolved::RootView`]), with a target whose descriptor held no view
 //! the host made when the list was recorded ([`Unresolved::TargetView`]).
 //! Graphics root constants bound pass to the host in [`Draw::constants`]
-//! (§9.9 step 8), checked last as a payload. An indexed draw
+//! (§9.9 step 8), checked last as a payload, and the root descriptor tables
+//! bound in [`Draw::tables`]. An indexed draw
 //! (slot 13) decodes as a draw does, then needs an index buffer bound
 //! (slot 47, [`Unresolved::IndexBuffer`]) that holds its indices
 //! ([`Unresolved::IndexRange`]).
@@ -137,6 +138,9 @@ pub enum Unresolved {
     /// root parameter, or more than the last slot 40 call there set
     /// (`list::resolve::launch_sgprs`, §9.9 step 8).
     RootConstants,
+    /// The launch map names a descriptor table the draw has none bound at
+    /// (slot 36), at that root parameter (`list::resolve::launch_sgprs`).
+    RootTable,
     /// An indexed draw with no index buffer bound (slot 47 was not
     /// called in this list, or its last call passed a null view), or one
     /// the host names no buffer for.
@@ -201,6 +205,7 @@ impl Unresolved {
         Unresolved::RootView,
         Unresolved::TargetView,
         Unresolved::RootConstants,
+        Unresolved::RootTable,
         Unresolved::IndexBuffer,
         Unresolved::IndexRange,
         Unresolved::Compute,
@@ -330,6 +335,9 @@ pub struct Draw {
     /// The graphics root constants bound, by root parameter index: the
     /// last slot 40 call's values at each.
     pub constants: BTreeMap<u32, Vec<u32>>,
+    /// The graphics root descriptor tables bound, by root parameter index:
+    /// each GPU descriptor handle as the title passed it (slot 36).
+    pub tables: BTreeMap<u32, u64>,
     /// The vertices to draw, from vertex 0, or for an indexed draw the
     /// indices, from its start index.
     pub vertices: u32,
@@ -735,6 +743,7 @@ fn decode_draw(
         root_signature,
         views: bound.graphics_views.clone(),
         constants,
+        tables: bound.graphics_tables.clone(),
         vertices,
         instances,
         // The rectangle pipeline's geometry entry takes the rectangle's
@@ -1459,6 +1468,7 @@ mod tests {
                 root_signature: 4,
                 views: BTreeMap::new(),
                 constants: BTreeMap::new(),
+                tables: BTreeMap::new(),
                 vertices: 3,
                 instances: 1,
                 topology: Topology::TriangleList,

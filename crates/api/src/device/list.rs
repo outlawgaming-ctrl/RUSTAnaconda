@@ -2,8 +2,8 @@
 //! (docs/shader-draw-form.md §9.5, §9.9 step 5).
 //!
 //! A method is served only when a run settled its signature and run 63,
-//! run 68, run 69, run 78, run 83 or run 88 read its call site (§9.2): slots
-//! 12, 13, 14, 20, 21, 22, 23, 25, 32, 33, 34, 35, 40, 44, 47, 48, 50, 52
+//! run 68, run 69, run 78, run 83, run 88 or run 108 read its call site (§9.2):
+//! slots 12, 13, 14, 20, 21, 22, 23, 25, 32, 33, 34, 35, 36, 40, 44, 47, 48, 50, 52
 //! and 71, and slot 146, whose record shape at the call site run 88 read (run 86
 //! logged its records; its buffer group and layout 0x1f stay refused and
 //! counted until a later PR). Each handler checks every argument and records one [`Command`];
@@ -39,7 +39,8 @@ use super::{
     OM_SET_BLEND_FACTOR, OM_SET_RENDER_TARGETS, PIPELINE_KIND, RESOURCE_KIND, ROOT_SIGNATURE_KIND,
     RS_SET_SCISSOR_RECTS, RS_SET_VIEWPORTS, SET_COMPUTE_ROOT_DESCRIPTOR_TABLE,
     SET_COMPUTE_ROOT_SIGNATURE, SET_DESCRIPTOR_HEAPS, SET_GRAPHICS_ROOT_32BIT_CONSTANTS,
-    SET_GRAPHICS_ROOT_SIGNATURE, SET_GRAPHICS_ROOT_VIEW, SET_PIPELINE_STATE, S_OK, WRITE_VALUE,
+    SET_GRAPHICS_ROOT_DESCRIPTOR_TABLE, SET_GRAPHICS_ROOT_SIGNATURE, SET_GRAPHICS_ROOT_VIEW,
+    SET_PIPELINE_STATE, S_OK, WRITE_VALUE,
 };
 use super::{
     OM_SET_STENCIL_REF, SET_DEPTH_BOUNDS, SET_PIPELINE_BIT, SET_SAMPLE_MASK, SET_STATE_BYTES,
@@ -588,6 +589,25 @@ fn compute_root_table(on: bool, this: *const List, words: Words) -> u32 {
         let descriptor = u64::from(increment(SHADER_HEAP_TYPES[0]));
         title_bytes(handle, descriptor)?;
         Some(Command::ComputeRootTable { index, handle })
+    })
+}
+
+handler!(
+    /// Slot 36 (PC slot 32), `SetGraphicsRootDescriptorTable(u32 index, u64
+    /// GPU descriptor handle)` (run 108: both call sites pass a zero-extended
+    /// index and a handle in the first shader-visible heap).
+    set_graphics_root_descriptor_table,
+    graphics_root_table
+);
+
+fn graphics_root_table(on: bool, this: *const List, words: Words) -> u32 {
+    let handle = words[1] as u64;
+    record(on, this, SET_GRAPHICS_ROOT_DESCRIPTOR_TABLE, words, |_| {
+        let index = root_index(words[0])?;
+        // The same host-side guard as slot 35's.
+        let descriptor = u64::from(increment(SHADER_HEAP_TYPES[0]));
+        title_bytes(handle, descriptor)?;
+        Some(Command::GraphicsRootTable { index, handle })
     })
 }
 
@@ -2021,6 +2041,46 @@ mod tests {
     }
 
     #[test]
+    fn a_graphics_root_table_is_recorded_by_index_and_handle() {
+        let l = list();
+        let table = [0u8; 64];
+        let at = address(&table);
+        let last = ROOT_PARAMETERS_MAX as usize - 1;
+        assert_eq!(graphics_root_table(true, l, w(&[0, at])), S_OK);
+        // r9 and the stack words are leftovers.
+        assert_eq!(graphics_root_table(true, l, w(&[last, at, 5, 6, 7])), S_OK);
+        assert_eq!(
+            commands(l),
+            [
+                Command::GraphicsRootTable {
+                    index: 0,
+                    handle: at as u64
+                },
+                Command::GraphicsRootTable {
+                    index: last as u32,
+                    handle: at as u64
+                },
+            ]
+        );
+        let before = calls(SET_GRAPHICS_ROOT_DESCRIPTOR_TABLE);
+        for words in [
+            w(&[last + 1, at]),
+            w(&[1 << 32, at]),
+            w(&[usize::MAX, at]),
+            w(&[0, 0]),
+        ] {
+            assert_eq!(graphics_root_table(true, l, words), E_NOTIMPL, "{words:?}");
+            assert_eq!(marked(l).1, Some(SET_GRAPHICS_ROOT_DESCRIPTOR_TABLE));
+        }
+        assert!(calls(SET_GRAPHICS_ROOT_DESCRIPTOR_TABLE) >= before + 4);
+        assert_eq!(commands(l).len(), 2);
+        // Recording off: unserved.
+        let off = list();
+        assert_eq!(graphics_root_table(false, off, w(&[0, at])), E_NOTIMPL);
+        assert!(commands(off).is_empty());
+    }
+
+    #[test]
     fn a_graphics_root_view_is_recorded_by_index_and_address() {
         let l = list();
         let last = ROOT_PARAMETERS_MAX as usize - 1;
@@ -2392,8 +2452,8 @@ mod tests {
         assert_eq!(marked(off).1, Some(SET_DEPTH_BOUNDS));
     }
 
-    /// A list slot no handler serves: the graphics root descriptor table.
-    const UNSERVED: usize = 36;
+    /// A list slot no handler serves.
+    const UNSERVED: usize = 72;
 
     #[test]
     fn an_unserved_list_method_marks_the_recording() {
