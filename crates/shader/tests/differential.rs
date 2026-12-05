@@ -310,6 +310,17 @@ fn every_world_reads_its_memory_through_the_descriptor_it_builds() {
 }
 
 #[test]
+fn every_world_reads_its_memory_through_the_pointer_it_builds() {
+    for (index, mut wave) in corpus::worlds().into_iter().enumerate() {
+        let dwords = wave.memory.dwords.clone();
+        wave.run(corpus::READ_POINTER, u64::from(corpus::STEP_LIMIT))
+            .unwrap_or_else(|e| panic!("world {index}: {e}"));
+        assert_eq!(wave.sgprs[4..20], dwords[0x3e..0x4e], "world {index}");
+        assert_eq!(wave.sgprs[2..4], dwords[0xfe..], "world {index}");
+    }
+}
+
+#[test]
 fn every_lane_of_a_world_runs_the_vertex_shape_and_exports_what_it_loaded() {
     let mut loaded = 0;
     for (index, mut wave) in corpus::worlds().into_iter().enumerate() {

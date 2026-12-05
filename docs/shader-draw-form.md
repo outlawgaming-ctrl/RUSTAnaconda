@@ -1542,7 +1542,16 @@ The line, with each part after the first left out when it holds nothing:
   `s_buffer_load_dword*`) as its mnemonic and what it carries of `glc`,
   `dlc`, `soffset` (an offset register), `negative` and `unaligned` (its
   immediate offset), `misaligned` (a register tuple on a register it
-  cannot start on), or `plain` for none.
+  cannot start on), or `plain` for none. The interpreter runs and the
+  lowering lowers `s_buffer_load_dword` and the plain `s_load_dword` to
+  `s_load_dwordx16` (shader resources plan PR 6, D4): a pointer load
+  reads its `count` dwords at the SGPR pair's address plus its offset,
+  all before it writes the `count` SGPRs, from the one region the wave
+  is given. It stops a wave only by value: `LOAD_POINTER` for a pair with
+  its upper 16 bits or low 2 bits set, `NOT_GIVEN` for a dword outside
+  the region. It does not look at EXEC, so the stop is the whole wave's.
+  Every other form (the flags above, `s_buffer_load_dwordx2` and wider,
+  a destination that is not `count` SGPRs) stops every wave by name.
 - Each tally lists at most 48 kinds, then `and <n> more`.
 
 ### 10.1 Provenance: where scalar loads, resources and calls come from

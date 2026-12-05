@@ -36,6 +36,20 @@ pub const READ_MEMORY: &[u32] = &[
     ENDPGM,
 ];
 
+/// Puts the worlds' memory's address in s[2:3] as a pointer, reads 16
+/// dwords from 0xf8 (across the low dword's carry) into s[4:19], then the
+/// last two over the pointer itself (see [`FLOWS`]).
+pub const READ_POINTER: &[u32] = &[
+    0xbe82_03ff,
+    0xffff_ff00,
+    0xbe83_0381,
+    0xf410_0101,
+    0xfa00_00f8,
+    0xf404_0081,
+    0xfa00_03f8,
+    ENDPGM,
+];
+
 /// A vertex shader's shape: builds the descriptor of [`READ_MEMORY`],
 /// takes each lane's byte offset from v0 (`v_and_b32 v1, 0x3f0, v0`, so
 /// every lane reads inside the memory), loads four dwords into v[4:7] and
@@ -278,6 +292,27 @@ pub const FLOWS: &[&[u32]] = &[
         0x1101_4fad,
         0xf420_0100,
         0xfa00_0100,
+        ENDPGM,
+    ],
+    // The pointer loads of the worlds' memory, then s_load_dwordx16 one
+    // dword past its end, and s_load_dwordx2 through a pointer with bit 48
+    // set (s_mov_b32 s3, 0x10001).
+    READ_POINTER,
+    &[
+        0xbe82_03ff,
+        0xffff_ff00,
+        0xbe83_0381,
+        0xf410_0101,
+        0xfa00_03c4,
+        ENDPGM,
+    ],
+    &[
+        0xbe82_03ff,
+        0xffff_ff00,
+        0xbe83_03ff,
+        0x0001_0001,
+        0xf404_0101,
+        0xfa00_0010,
         ENDPGM,
     ],
     // A lane load in a vertex shader's shape, then with each lane's offset

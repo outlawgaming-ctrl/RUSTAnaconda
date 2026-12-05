@@ -337,7 +337,7 @@ impl Wave64 {
     /// [`vector::MASK_BIT_OF_DISABLED_LANE`], [`vector::PACKED_HALF`],
     /// those of float arithmetic ([`float::REFUSALS`]),
     /// [`input::NOT_THE_PRIM_MASK`], [`export::REPEATED`],
-    /// [`memory::DESCRIPTOR`], [`memory::NOT_GIVEN`],
+    /// [`memory::DESCRIPTOR`], [`memory::LOAD_POINTER`], [`memory::NOT_GIVEN`],
     /// [`jump::CODE_NOT_GIVEN`] and [`scalar::FIELD_WIDTH`]), and those
     /// of a wave not launched whole ([`launch`]), which come before any
     /// other. A call's [`jump::LINK_DESTINATION`] and
@@ -353,7 +353,7 @@ impl Wave64 {
     /// is looked up.
     pub fn refusal(inst: &Instruction) -> Option<Refusal> {
         match inst.encoding {
-            // A scalar load reads its descriptor whatever EXEC holds.
+            // A scalar load reads its descriptor or pointer whatever EXEC holds.
             Encoding::Smem => memory::ScalarLoad::of(inst, base_name(inst.info.name)).err(),
             // So does a lane load with a lane active.
             Encoding::Mubuf => memory::LaneLoad::of(inst, base_name(inst.info.name)).err(),

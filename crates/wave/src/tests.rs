@@ -14,7 +14,7 @@ use crate::launch::{
     crosses, packing_difference, reads_mask_as_number, CROSSES_UNLAUNCHED, LANE_NOT_LAUNCHED,
     MASK_AS_NUMBER,
 };
-use crate::memory::{Memory, DESCRIPTOR, NOT_GIVEN, NO_BOUND, RAW_DWORDS};
+use crate::memory::{Memory, DESCRIPTOR, LOAD_POINTER, NOT_GIVEN, NO_BOUND, RAW_DWORDS};
 use crate::scalar::{extracted, FIELD_WIDTH, MODE_ROUND, PURE, REGISTER_BITS};
 use crate::vector::{plain, COMPARES, LANEWISE, PACKED_HALF};
 use crate::{base_name, float, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES};
@@ -1201,6 +1201,174 @@ fn memory_gives_aligned_dwords_inside_it_only() {
         None
     );
     assert_eq!(Memory::default().dword(0), None);
+}
+
+// --- Scalar pointer loads ----------------------------------------------------
+
+const POINTER_X1: Line = ("s_load_dword s4, s[2:3], 0x3fc", &[0xf4000101, 0xfa0003fc]);
+const POINTER_X2: Line = (
+    "s_load_dwordx2 s[4:5], s[2:3], 0x10",
+    &[0xf4040101, 0xfa000010],
+);
+const POINTER_X4: Line = (
+    "s_load_dwordx4 s[4:7], s[2:3], 0x10",
+    &[0xf4080101, 0xfa000010],
+);
+const POINTER_X8: Line = (
+    "s_load_dwordx8 s[8:15], s[2:3], 0x20",
+    &[0xf40c0201, 0xfa000020],
+);
+/// Across the carry of the base's low dword, 0x100 bytes in.
+const POINTER_X16: Line = (
+    "s_load_dwordx16 s[4:19], s[2:3], 0xf8",
+    &[0xf4100101, 0xfa0000f8],
+);
+/// Its last dword is one past the memory's end.
+const POINTER_X16_PAST: Line = (
+    "s_load_dwordx16 s[4:19], s[2:3], 0x3c4",
+    &[0xf4100101, 0xfa0003c4],
+);
+/// Onto the pointer: s[0:3] takes s2 and s3, then the pair alone.
+const POINTER_ONTO_ITS_BASE: Line = (
+    "s_load_dwordx4 s[0:3], s[2:3], null",
+    &[0xf4080001, 0xfa000000],
+);
+const POINTER_ONTO_ITS_PAIR: Line = (
+    "s_load_dwordx2 s[2:3], s[2:3], 0x3f8",
+    &[0xf4040081, 0xfa0003f8],
+);
+
+/// A wave given the tests' memory, with its base as the pointer in s[2:3]
+/// and every other SGPR [`UNTOUCHED`].
+fn pointer_wave() -> Wave64 {
+    let mut wave = memory_wave();
+    wave.sgprs.fill(UNTOUCHED);
+    wave.sgprs[2] = MEMORY_BASE as u32;
+    wave.sgprs[3] = (MEMORY_BASE >> u32::BITS) as u32;
+    wave
+}
+
+#[test]
+fn a_pointer_load_reads_the_dwords_its_base_and_offset_name_into_count_sgprs() {
+    // The line, its first destination SGPR, dwords and first memory dword.
+    let cases = [
+        (POINTER_X1, 4, 1, 0xff),
+        (POINTER_X2, 4, 2, 0x4),
+        (POINTER_X4, 4, 4, 0x4),
+        (POINTER_X8, 8, 8, 0x8),
+        (POINTER_X16, 4, 16, 0x3e),
+        (POINTER_ONTO_ITS_BASE, 0, 4, 0),
+        (POINTER_ONTO_ITS_PAIR, 2, 2, 0xfe),
+    ];
+    for (line, first, count, dword) in cases {
+        // Whatever EXEC holds: a scalar load does not look at it.
+        for exec in [0, ALL_LANES] {
+            let mut wave = pointer_wave();
+            wave.exec = exec;
+            let mut want = wave.clone();
+            for i in 0..count {
+                want.sgprs[first + i] = 0x5000 + dword + i as u32;
+            }
+            run(&mut wave, &[line, ENDPGM]).unwrap();
+            assert!(snapshot(&wave) == snapshot(&want), "{}", line.0);
+        }
+        assert_eq!(Wave64::refusal(&decoded(line)), None, "{}", line.0);
+    }
+}
+
+#[test]
+fn a_pointer_load_refused_by_its_values_writes_nothing() {
+    // A base outside the memory, past its end in the last dword only, and
+    // pointers that are not canonical: each upper bit's end and the low
+    // bits.
+    let mut below = pointer_wave();
+    below.sgprs[2] -= 0x200;
+    let cases = [
+        (below, POINTER_X4, NOT_GIVEN),
+        (pointer_wave(), POINTER_X16_PAST, NOT_GIVEN),
+    ];
+    let pointers = [(3, 1 << 16), (3, 1 << 31), (2, 1), (2, 2)];
+    let pointers = pointers.map(|(sgpr, bit)| {
+        let mut wave = pointer_wave();
+        wave.sgprs[sgpr] ^= bit;
+        (wave, POINTER_X2, LOAD_POINTER)
+    });
+    for (mut wave, line, want) in cases.into_iter().chain(pointers) {
+        let before = snapshot(&wave);
+        assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), want, "{}", line.0);
+        assert!(snapshot(&wave) == before, "{} wrote", line.0);
+        assert_eq!(Wave64::refusal(&decoded(line)), None, "{}", line.0);
+    }
+}
+
+#[test]
+fn pointer_load_forms_not_modelled_are_refused_whatever_the_wave_holds() {
+    let cases: [(Line, Refusal); 8] = [
+        (
+            (
+                "s_load_dword s4, s[2:3], 0x10 glc",
+                &[0xf4010101, 0xfa000010],
+            ),
+            Refusal::Modifier("glc"),
+        ),
+        (
+            (
+                "s_load_dword s4, s[2:3], 0x10 dlc",
+                &[0xf4004101, 0xfa000010],
+            ),
+            Refusal::Modifier("dlc"),
+        ),
+        (
+            ("s_load_dword s4, s[2:3], s5", &[0xf4000101, 0x0a000000]),
+            Refusal::Operand,
+        ),
+        // A negative offset: llvm-mc assembles none, but disassembles this.
+        (
+            ("s_load_dword s4, s[2:3], -0x4", &[0xf4000101, 0xfa1ffffc]),
+            Refusal::Operand,
+        ),
+        (
+            ("s_load_dword s4, s[2:3], 0x2", &[0xf4000101, 0xfa000002]),
+            Refusal::Operand,
+        ),
+        // Destinations that are not SGPRs.
+        (
+            (
+                "s_load_dword vcc_lo, s[2:3], null",
+                &[0xf4001a81, 0xfa000000],
+            ),
+            Refusal::Operand,
+        ),
+        (
+            ("s_load_dword null, s[2:3], null", &[0xf4001f41, 0xfa000000]),
+            Refusal::Operand,
+        ),
+        // The encoding names s5, which no tuple of four starts on; llvm-mc
+        // prints the aligned tuple.
+        (
+            (
+                "s_load_dwordx4 s[4:7], s[2:3], 0x10",
+                &[0xf4080141, 0xfa000010],
+            ),
+            Refusal::Unestablished("a misaligned SGPR tuple"),
+        ),
+    ];
+    for (line, want) in cases {
+        let mut wave = pointer_wave();
+        let before = snapshot(&wave);
+        assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), want, "{}", line.0);
+        assert!(snapshot(&wave) == before, "{} wrote", line.0);
+        assert_eq!(Wave64::refusal(&decoded(line)), Some(want), "{}", line.0);
+    }
+    // A destination of another number of SGPRs than the opcode reads,
+    // which the decoder does not give: set by hand.
+    let mut inst = decoded(POINTER_X16);
+    inst.operands[0] = decoded(POINTER_X2).operands[0].clone();
+    let mut wave = pointer_wave();
+    let before = snapshot(&wave);
+    assert_eq!(wave.execute(&inst).err(), Some(Refusal::Operand));
+    assert!(snapshot(&wave) == before, "a narrow destination wrote");
+    assert_eq!(Wave64::refusal(&inst), Some(Refusal::Operand));
 }
 
 // --- Between the halves ----------------------------------------------------
@@ -3141,9 +3309,11 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
             ("s_bfe_u32 s4, s0, 0x200000", &[0x9384ff00, 0x00200000]),
             FIELD_WIDTH,
         ),
+        // A pointer load runs (see the scalar pointer loads below); one
+        // whose offset is not a whole dword does not.
         (
-            ("s_load_dword s0, s[0:1], null", &[0xf4000000, 0xfa000000]),
-            Refusal::Opcode,
+            ("s_load_dword s0, s[0:1], 0x2", &[0xf4000000, 0xfa000002]),
+            Refusal::Operand,
         ),
         (("s_brev_b32 s0, s1", &[0xbe800b01]), Refusal::Opcode),
         (("s_barrier", &[0xbf8a0000]), Refusal::Opcode),
