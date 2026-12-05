@@ -193,6 +193,12 @@ impl Wave64 {
         Ok(())
     }
 
+    /// Writes `values` to the SGPRs from `first` on: the destination of a
+    /// pointer load, which may be wider than [`Register::written`] allows.
+    pub(crate) fn store_sgprs(&mut self, first: usize, values: &[u32]) {
+        self.sgprs[first..first + values.len()].copy_from_slice(values);
+    }
+
     /// The 32-bit value `op` gives lane `lane` of `half`: its VGPR there,
     /// or the scalar value every lane reads, with the operand's abs and
     /// neg. Only a float opcode gets this far with either set.

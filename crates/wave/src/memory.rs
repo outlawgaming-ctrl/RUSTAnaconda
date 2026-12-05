@@ -13,10 +13,17 @@
 //! stride of 1, no bound (every record) and 32-bit unsigned dwords with
 //! the channels in order. How the hardware reads through any other is not
 //! established here, so it is refused.
+//!
+//! A scalar load reads through either such a descriptor
+//! (`s_buffer_load_dword`) or a pointer in an SGPR pair (`s_load_dword`
+//! to `s_load_dwordx16`). Only a canonical pointer is read: its upper 16
+//! bits clear, as the descriptor's base has them, and dword-aligned.
+//! Every dword is read before any is written, so a refused load writes
+//! nothing.
 
 use crate::access::{first_sgpr, Register};
 use crate::{Refusal, Wave64, LANES};
-use anaconda_rdna::{Instruction, Modifiers, Special, Value};
+use anaconda_rdna::{Instruction, Modifiers, Operand, Special, Value};
 
 /// Bytes in a dword.
 pub const DWORD_BYTES: u64 = 4;
@@ -61,6 +68,24 @@ pub const DESCRIPTOR: Refusal =
 pub const NOT_GIVEN: Refusal =
     Refusal::Unestablished("a load from memory the wave was not given, or not dword-aligned");
 
+/// What it gives a pointer load whose base pair is not a canonical
+/// address: upper 16 bits set or not dword-aligned. How the hardware reads
+/// through one is not established here.
+pub const LOAD_POINTER: Refusal = Refusal::Operand;
+
+/// SGPRs a buffer descriptor takes.
+const DESCRIPTOR_SGPRS: u8 = 4;
+/// SGPRs a pointer takes.
+const POINTER_SGPRS: u8 = 2;
+/// The pointer loads and the dwords each reads.
+const POINTER_LOADS: [(&str, u8); 5] = [
+    ("s_load_dword", 1),
+    ("s_load_dwordx2", 2),
+    ("s_load_dwordx4", 4),
+    ("s_load_dwordx8", 8),
+    ("s_load_dwordx16", 16),
+];
+
 /// The memory a wave is given: one run of dwords from `base`.
 // shortcut: one run, grow to a list when a program reads two far-apart
 // ranges.
@@ -94,13 +119,34 @@ pub fn descriptor_base(words: [u32; 4]) -> Result<u64, Refusal> {
     Ok(u64::from(low) | u64::from(high & BASE_HIGH) << u32::BITS)
 }
 
-/// An `s_buffer_load_dword`: what it reads and writes.
+/// The address of pointer pair `low`, `high`, or [`LOAD_POINTER`] when it
+/// is not canonical.
+pub fn pointer_base(low: u32, high: u32) -> Result<u64, Refusal> {
+    if high > BASE_HIGH || u64::from(low) % DWORD_BYTES != 0 {
+        return Err(LOAD_POINTER);
+    }
+    Ok(u64::from(low) | u64::from(high) << u32::BITS)
+}
+
+/// Where a scalar load's base address is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScalarBase {
+    /// `s_buffer_load_dword`: the buffer descriptor from this SGPR.
+    Descriptor(usize),
+    /// `s_load_dword*`: the pointer pair from this SGPR.
+    Pointer(usize),
+}
+
+/// An `s_buffer_load_dword` or `s_load_dword*`: what it reads and writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScalarLoad {
-    /// The register written.
+    /// The register written; for a pointer load, the first of `count`
+    /// SGPRs.
     pub dst: Register,
-    /// The descriptor's first SGPR.
-    pub descriptor: usize,
+    /// Dwords read: 1, 2, 4, 8 or 16.
+    pub count: u8,
+    /// Where the base address is.
+    pub base: ScalarBase,
     /// The byte offset from the base.
     pub offset: u32,
 }
@@ -108,11 +154,15 @@ pub struct ScalarLoad {
 impl ScalarLoad {
     /// The load of SMEM instruction `inst`, named `name`, or why it is not
     /// run: other scalar memory opcodes, `glc` and `dlc`, an SGPR offset
-    /// and a negative one.
+    /// and a negative one; for a pointer load also an offset that is not a
+    /// multiple of 4, and a destination that is not `count` SGPRs.
     pub fn of(inst: &Instruction, name: &str) -> Result<ScalarLoad, Refusal> {
-        if name != "s_buffer_load_dword" {
-            return Err(Refusal::Opcode);
-        }
+        let pointer = POINTER_LOADS.iter().find(|(n, _)| *n == name);
+        let (count, base_sgprs) = match pointer {
+            Some((_, count)) => (*count, POINTER_SGPRS),
+            None if name == "s_buffer_load_dword" => (1, DESCRIPTOR_SGPRS),
+            None => return Err(Refusal::Opcode),
+        };
         let Modifiers::Smem { glc, dlc, offset } = inst.modifiers else {
             return Err(Refusal::Opcode);
         };
@@ -134,22 +184,47 @@ impl ScalarLoad {
         }
         let Value::Sgpr {
             first,
-            count: 4,
+            count: sgprs,
             misaligned,
         } = base.value
         else {
             return Err(Refusal::Operand);
         };
-        let descriptor = first_sgpr(first, misaligned)?;
-        let (dst, wide) = Register::written(inst, dst)?;
-        if wide {
+        if sgprs != base_sgprs {
             return Err(Refusal::Operand);
         }
+        let first = first_sgpr(first, misaligned)?;
+        let (dst, base) = if pointer.is_some() {
+            if u64::from(offset) % DWORD_BYTES != 0 {
+                return Err(Refusal::Operand);
+            }
+            (sgprs_written(dst, count)?, ScalarBase::Pointer(first))
+        } else {
+            let (dst, wide) = Register::written(inst, dst)?;
+            if wide {
+                return Err(Refusal::Operand);
+            }
+            (dst, ScalarBase::Descriptor(first))
+        };
         Ok(ScalarLoad {
             dst,
-            descriptor,
+            count,
+            base,
             offset,
         })
+    }
+}
+
+/// The first of the `count` SGPRs `op` names, or why not: another register
+/// or another number of them.
+fn sgprs_written(op: &Operand, count: u8) -> Result<Register, Refusal> {
+    match op.value {
+        Value::Sgpr {
+            first,
+            count: named,
+            misaligned,
+        } if named == count => Ok(Register::Sgpr(first_sgpr(first, misaligned)?)),
+        _ => Err(Refusal::Operand),
     }
 }
 
@@ -250,15 +325,29 @@ impl Wave64 {
         Ok(())
     }
 
-    /// An SMEM instruction.
+    /// An SMEM instruction: every dword is read before any is written, so
+    /// a refused load writes nothing. EXEC is not looked at.
     pub(crate) fn scalar_memory(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
         let load = ScalarLoad::of(inst, name)?;
-        let words = std::array::from_fn(|i| self.sgprs[load.descriptor + i]);
-        let address = descriptor_base(words)? + u64::from(load.offset);
-        let value = self.memory.dword(address).ok_or(NOT_GIVEN)?;
-        let [dst, ..] = inst.operands.as_slice() else {
-            return Err(Refusal::Operand);
+        let base = match load.base {
+            ScalarBase::Descriptor(first) => {
+                descriptor_base(std::array::from_fn(|i| self.sgprs[first + i]))?
+            }
+            ScalarBase::Pointer(first) => pointer_base(self.sgprs[first], self.sgprs[first + 1])?,
         };
-        self.write(inst, dst, u64::from(value))
+        let at = base + u64::from(load.offset);
+        let read = (0..u64::from(load.count))
+            .map(|i| self.memory.dword(at + i * DWORD_BYTES).ok_or(NOT_GIVEN))
+            .collect::<Result<Vec<u32>, Refusal>>()?;
+        match (load.base, load.dst) {
+            (ScalarBase::Pointer(_), Register::Sgpr(first)) => self.store_sgprs(first, &read),
+            _ => {
+                let [dst, ..] = inst.operands.as_slice() else {
+                    return Err(Refusal::Operand);
+                };
+                self.write(inst, dst, u64::from(read[0]))?;
+            }
+        }
+        Ok(())
     }
 }

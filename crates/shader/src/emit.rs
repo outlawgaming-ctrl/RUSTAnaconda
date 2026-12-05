@@ -35,7 +35,9 @@ use anaconda_wave::lanes::{
     PERMLANE_BOUND_CTRL, PERMLANE_FI, PERMUTE_ACROSS_HALVES, ROW_LANES,
 };
 use anaconda_wave::launch::{refusal_unlaunched, runs_lanes, LANE_NOT_LAUNCHED};
-use anaconda_wave::memory::{LaneLoad, ScalarLoad, DESCRIPTOR, NOT_GIVEN};
+use anaconda_wave::memory::{
+    LaneLoad, ScalarBase, ScalarLoad, DESCRIPTOR, DWORD_BYTES, LOAD_POINTER, NOT_GIVEN,
+};
 use anaconda_wave::scalar::{
     destination, immediate, is_64, Condition, Control, Saved, CLEAR_BIT, CLEAR_BIT_64,
     CONDITIONAL_MOVE, CONDITIONAL_MOVE_64, EXEC_OPS, EXTRACT_FIELD, FIELD_WIDTH, MOVE_CONSTANT,
@@ -994,18 +996,41 @@ refused = 1u;
     )
 }
 
-/// An SMEM instruction: the dword its descriptor and offset name, from the
-/// wave's memory.
+/// An SMEM instruction: the dwords its base and offset name, from the
+/// wave's memory, all read before any is written. EXEC is not looked at.
 fn scalar_load(inst: &Instruction, name: &str) -> Option<Body> {
     let load = ScalarLoad::of(inst, name).ok()?;
-    let compute = format!(
-        "uint3 base = descriptor_base({}u);\nuint2 loaded = mem_dword(add_pair(base.xy, {}u));\nif (base.z == 0u)\n{{\nrefused = 1u;\n}}\nelse if (loaded.y == 0u)\n{{\nrefused = 2u;\n}}\n",
-        load.descriptor, load.offset
+    let (mut compute, refusal) = match load.base {
+        ScalarBase::Descriptor(first) => (
+            format!("uint3 base = descriptor_base({first}u);\n"),
+            DESCRIPTOR,
+        ),
+        ScalarBase::Pointer(first) => (
+            format!("uint3 base = pointer_base({first}u);\n"),
+            LOAD_POINTER,
+        ),
+    };
+    let step = u32::try_from(DWORD_BYTES).ok()?;
+    let mut missing = Vec::new();
+    for i in 0..u32::from(load.count) {
+        let offset = load.offset + i * step;
+        compute += &format!("uint2 loaded_{i} = mem_dword(add_pair(base.xy, {offset}u));\n");
+        missing.push(format!("loaded_{i}.y == 0u"));
+    }
+    compute += &format!(
+        "if (base.z == 0u)\n{{\nrefused = 1u;\n}}\nelse if ({})\n{{\nrefused = 2u;\n}}\n",
+        missing.join(" || ")
     );
+    let commit = match (load.base, load.dst) {
+        (ScalarBase::Pointer(_), Register::Sgpr(first)) => (0..usize::from(load.count))
+            .map(|i| format!("st({}u, loaded_{i}.x);\n", first + i))
+            .collect(),
+        _ => write(inst, inst.operands.first()?, "uint2(loaded_0.x, 0u)")?,
+    };
     Some(Body {
         compute,
-        commit: write(inst, inst.operands.first()?, "uint2(loaded.x, 0u)")?,
-        refusals: vec![DESCRIPTOR, NOT_GIVEN],
+        commit,
+        refusals: vec![refusal, NOT_GIVEN],
     })
 }
 

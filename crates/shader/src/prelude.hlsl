@@ -76,6 +76,15 @@ uint3 descriptor_base(uint first)
     return uint3(ld(first), ld(first + 1u) & BASE_HIGH, raw ? 1u : 0u);
 }
 
+// The address of the pointer at SGPR `first`, as a pair, with x of the
+// result's third dword 1 when its upper 16 and low 2 bits are clear.
+uint3 pointer_base(uint first)
+{
+    uint2 base = pair(first);
+    bool canonical = base.y <= BASE_HIGH && (base.x & 3u) == 0u;
+    return uint3(base, canonical ? 1u : 0u);
+}
+
 // The pair `a` plus `b`.
 uint2 add_pair(uint2 a, uint b)
 {
