@@ -41,7 +41,7 @@ use anaconda_memory::list::barrier::{
 };
 use anaconda_memory::list::replay::{Barrier, Draw, Unresolved};
 use anaconda_memory::list::resolve::{
-    launch_sgprs, placeholder, resource_description, stops_reached, target_refusal,
+    launch_sgprs, made_line, placeholder, resource_description, stops_reached, target_refusal,
 };
 use anaconda_memory::list::target::{
     Target, TargetKind, TargetView, DSV_TEXTURE2D, DSV_TEXTURE2DARRAY, RTV_TEXTURE2D,
@@ -452,6 +452,9 @@ impl Pending {
             }
             from += slots;
         }
+        if lines.is_empty() {
+            lines.push(format!("description {}: no stop reached", self.description));
+        }
         lines
     }
 }
@@ -690,6 +693,9 @@ impl Resolve for DrawResolver {
             .stops
             .write(&vec![0; slots])
             .ok_or(Unresolved::Arguments)?;
+        if inner.logged.insert(format!("made {}", draw.description)) {
+            eprintln!("[graphics] resolve: {}", made_line(draw));
+        }
         inner.pending.push(Pending {
             at: stops_at,
             description: draw.description,
@@ -767,6 +773,6 @@ mod tests {
                 "description 7: geometry stopped at slot 0",
             ]
         );
-        assert!(pending.reached(&[0; 6]).is_empty());
+        assert_eq!(pending.reached(&[0; 6]), ["description 7: no stop reached"]);
     }
 }

@@ -106,6 +106,34 @@ pub fn launch_sgprs(launch: &Launch, draw: &Draw) -> Result<Filled, Unresolved> 
     Ok((sgprs, memory))
 }
 
+/// One line that says what `draw` is drawn on and over, for the log of a
+/// description's first made draw (design pixel-inputs-and-calls.md, PR A):
+/// each target's resource, format and size, the depth target, the
+/// topology, vertex and instance counts, whether indexed, and the first
+/// viewport and scissor.
+pub fn made_line(draw: &Draw) -> String {
+    let target = |t: &Target| {
+        let d = resource_description(t);
+        format!(
+            "{:#x} format {} {}x{}",
+            t.view.resource, t.view.format, d.width, d.height
+        )
+    };
+    let targets: Vec<String> = draw.targets.iter().map(target).collect();
+    format!(
+        "description {}: first made draw: targets [{}], depth {}, {:?}, vertices {}, instances {}, indexed {}, viewport {:?}, scissor {:?}",
+        draw.description,
+        targets.join(", "),
+        draw.depth.as_ref().map_or("none".to_string(), target),
+        draw.topology,
+        draw.vertices,
+        draw.instances,
+        if draw.indexed.is_some() { "yes" } else { "no" },
+        draw.viewports.first(),
+        draw.scissors.first(),
+    )
+}
+
 /// [`Unresolved::TargetFormat`] when `draw`'s targets are not the ones a
 /// pipeline of `facts` draws to: another count, a view format or depth
 /// format that differs (a depth target on one side only included), or a
@@ -214,6 +242,22 @@ mod tests {
             depth,
             indexed: None,
         }
+    }
+
+    #[test]
+    fn a_made_draw_is_said_with_its_targets_and_extent() {
+        let mut d = draw(
+            vec![target(TargetKind::RenderTarget, COLOR_FORMAT, 1)],
+            None,
+        );
+        d.instances = 0;
+        d.viewports.push([0.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
+        assert_eq!(
+            made_line(&d),
+            format!(
+                "description 3: first made draw: targets [0x5000 format {COLOR_FORMAT} 64x64], depth none, TriangleList, vertices 3, instances 0, indexed no, viewport Some([0.0, 0.0, 1.0, 1.0, 0.0, 1.0]), scissor None"
+            )
+        );
     }
 
     fn facts(targets: Vec<u32>, depth: u32) -> DrawFacts {
