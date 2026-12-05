@@ -221,9 +221,9 @@ fn register_writes_images_exports_and_loads_are_counted_by_their_forms() {
         [
             ("exp", 1),
             ("image_sample", 1),
-            // The plain `s_load_dwordx8` is lowered: it stops a wave by
-            // its values only.
             ("s_load_dwordx4", 2),
+            // No `s_load_dwordx8`: the plain form is lowered, and stops a
+            // wave by its values only.
             ("s_setreg_imm32_b32", 2),
             ("s_swappc_b64", 1),
         ]

@@ -1000,26 +1000,25 @@ refused = 1u;
 /// wave's memory, all read before any is written. EXEC is not looked at.
 fn scalar_load(inst: &Instruction, name: &str) -> Option<Body> {
     let load = ScalarLoad::of(inst, name).ok()?;
-    let (mut compute, unusable, refusal) = match load.base {
+    let (mut compute, refusal) = match load.base {
         ScalarBase::Descriptor(first) => (
             format!("uint3 base = descriptor_base({first}u);\n"),
-            "base.z == 0u".to_string(),
             DESCRIPTOR,
         ),
         ScalarBase::Pointer(first) => (
-            format!("uint2 base = pair({first}u);\n"),
-            format!("base.y > BASE_HIGH || base.x % {DWORD_BYTES}u != 0u"),
+            format!("uint3 base = pointer_base({first}u);\n"),
             LOAD_POINTER,
         ),
     };
+    let step = u32::try_from(DWORD_BYTES).ok()?;
     let mut missing = Vec::new();
     for i in 0..u32::from(load.count) {
-        let offset = load.offset + i * DWORD_BYTES as u32;
+        let offset = load.offset + i * step;
         compute += &format!("uint2 loaded_{i} = mem_dword(add_pair(base.xy, {offset}u));\n");
         missing.push(format!("loaded_{i}.y == 0u"));
     }
     compute += &format!(
-        "if ({unusable})\n{{\nrefused = 1u;\n}}\nelse if ({})\n{{\nrefused = 2u;\n}}\n",
+        "if (base.z == 0u)\n{{\nrefused = 1u;\n}}\nelse if ({})\n{{\nrefused = 2u;\n}}\n",
         missing.join(" || ")
     );
     let commit = match (load.base, load.dst) {

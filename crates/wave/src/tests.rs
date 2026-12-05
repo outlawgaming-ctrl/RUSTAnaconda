@@ -1238,6 +1238,16 @@ const POINTER_ONTO_ITS_PAIR: Line = (
     &[0xf4040081, 0xfa0003f8],
 );
 
+/// Into the last SGPRs a tuple can name: s105 is the last.
+const POINTER_X16_TOP: Line = (
+    "s_load_dwordx16 s[88:103], s[2:3], 0x10",
+    &[0xf4101601, 0xfa000010],
+);
+const POINTER_X2_TOP: Line = (
+    "s_load_dwordx2 s[104:105], s[2:3], 0x10",
+    &[0xf4041a01, 0xfa000010],
+);
+
 /// A wave given the tests' memory, with its base as the pointer in s[2:3]
 /// and every other SGPR [`UNTOUCHED`].
 fn pointer_wave() -> Wave64 {
@@ -1259,6 +1269,8 @@ fn a_pointer_load_reads_the_dwords_its_base_and_offset_name_into_count_sgprs() {
         (POINTER_X16, 4, 16, 0x3e),
         (POINTER_ONTO_ITS_BASE, 0, 4, 0),
         (POINTER_ONTO_ITS_PAIR, 2, 2, 0xfe),
+        (POINTER_X16_TOP, 88, 16, 0x4),
+        (POINTER_X2_TOP, 104, 2, 0x4),
     ];
     for (line, first, count, dword) in cases {
         // Whatever EXEC holds: a scalar load does not look at it.
@@ -1274,6 +1286,9 @@ fn a_pointer_load_reads_the_dwords_its_base_and_offset_name_into_count_sgprs() {
         }
         assert_eq!(Wave64::refusal(&decoded(line)), None, "{}", line.0);
     }
+    // A tuple past s105 does not decode, so no load writes past the file.
+    let past = decode_wave(&[0xf4101801, 0xfa000010], 0, Wave::Wave64);
+    assert!(past.is_err(), "s_load_dwordx16 s[96:111] decoded");
 }
 
 #[test]
@@ -1303,7 +1318,7 @@ fn a_pointer_load_refused_by_its_values_writes_nothing() {
 
 #[test]
 fn pointer_load_forms_not_modelled_are_refused_whatever_the_wave_holds() {
-    let cases: [(Line, Refusal); 8] = [
+    let cases: [(Line, Refusal); 9] = [
         (
             (
                 "s_load_dword s4, s[2:3], 0x10 glc",
@@ -1329,6 +1344,11 @@ fn pointer_load_forms_not_modelled_are_refused_whatever_the_wave_holds() {
         ),
         (
             ("s_load_dword s4, s[2:3], 0x2", &[0xf4000101, 0xfa000002]),
+            Refusal::Operand,
+        ),
+        // A base pair that is not SGPRs.
+        (
+            ("s_load_dword s4, vcc, 0x10", &[0xf4000135, 0xfa000010]),
             Refusal::Operand,
         ),
         // Destinations that are not SGPRs.
