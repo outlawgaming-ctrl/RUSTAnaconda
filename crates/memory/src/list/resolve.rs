@@ -55,11 +55,16 @@ impl DrawFacts {
 /// and the address of its first root view, whose title region the draw
 /// reads as memory. Refused as [`Unresolved::RootConstants`] when the
 /// map names root constants the draw has none of, or fewer than it
-/// names, at that parameter; as [`Unresolved::LaunchSgprs`] when a root
-/// view it names is not bound, it names no root view, or it names an
-/// SGPR not filled yet.
-// shortcut: descriptor tables and the row kinds not known refuse the draw
-// until their own steps (the design note launch-map.md, parts C and D).
+/// names, at that parameter; as [`Unresolved::RootTable`] when it names a
+/// descriptor table the draw has none bound at; as
+/// [`Unresolved::LaunchSgprs`] when a root view it names is not bound, it
+/// names no root view, or it names an SGPR not filled yet. A table's SGPR
+/// is left unwritten: shaders read it as the low half of a 64-bit base
+/// whose high half is 0 (run 108), which no handle above 4 GiB fits, so
+/// scalar-load sites will take the handle from [`Draw::tables`] by
+/// parameter, never from the SGPR.
+// shortcut: the row kinds not known refuse the draw until their own step
+// (the design note launch-map.md, part C).
 pub fn launch_sgprs(launch: &Launch, draw: &Draw) -> Result<(Vec<(u8, u32)>, u64), Unresolved> {
     let mut sgprs = Vec::new();
     let mut memory = None;
@@ -82,9 +87,12 @@ pub fn launch_sgprs(launch: &Launch, draw: &Draw) -> Result<(Vec<(u8, u32)>, u64
                     .ok_or(Unresolved::RootConstants)?;
                 sgprs.extend((source.first..).zip(values.iter().copied()));
             }
-            SourceKind::Table { .. } | SourceKind::Unknown { .. } => {
-                return Err(Unresolved::LaunchSgprs)
+            SourceKind::Table { parameter } => {
+                if !draw.tables.contains_key(&u32::from(parameter)) {
+                    return Err(Unresolved::RootTable);
+                }
             }
+            SourceKind::Unknown { .. } => return Err(Unresolved::LaunchSgprs),
         }
     }
     let memory = memory.ok_or(Unresolved::LaunchSgprs)?;
@@ -188,6 +196,7 @@ mod tests {
             root_signature: 1,
             views: Default::default(),
             constants: Default::default(),
+            tables: Default::default(),
             vertices: 3,
             instances: 1,
             topology: Topology::TriangleList,
@@ -382,20 +391,46 @@ mod tests {
             prim_mask_sgpr: 9,
         };
         assert_eq!(launch_sgprs(&none, &d), Err(Unresolved::LaunchSgprs));
-        for kind in [
-            SourceKind::Table { parameter: 1 },
-            SourceKind::Unknown { kind: 5 },
-        ] {
-            let launch = Launch {
-                sources: vec![view_at(8, 0), Source { first: 10, kind }],
-                prim_mask_sgpr: 12,
-            };
-            assert_eq!(
-                launch_sgprs(&launch, &d),
-                Err(Unresolved::LaunchSgprs),
-                "{kind:?}"
-            );
-        }
+        let unknown = Launch {
+            sources: vec![
+                view_at(8, 0),
+                Source {
+                    first: 10,
+                    kind: SourceKind::Unknown { kind: 5 },
+                },
+            ],
+            prim_mask_sgpr: 11,
+        };
+        assert_eq!(launch_sgprs(&unknown, &d), Err(Unresolved::LaunchSgprs));
+    }
+
+    #[test]
+    fn a_table_source_needs_its_table_bound_and_writes_no_sgpr() {
+        let table = Source {
+            first: 10,
+            kind: SourceKind::Table { parameter: 1 },
+        };
+        let launch = Launch {
+            sources: vec![view_at(8, 0), table],
+            prim_mask_sgpr: 11,
+        };
+        let mut d = draw(Vec::new(), None);
+        d.views.insert(
+            0,
+            RootView {
+                address: 0x1000,
+                kind: Some(Descriptor::Srv),
+            },
+        );
+        assert_eq!(launch_sgprs(&launch, &d), Err(Unresolved::RootTable));
+        // A table at another parameter is not this one.
+        d.tables.insert(2, 0x1_2e7f_0000);
+        assert_eq!(launch_sgprs(&launch, &d), Err(Unresolved::RootTable));
+        d.tables.insert(1, 0x1_2e7f_0020);
+        assert_eq!(
+            launch_sgprs(&launch, &d),
+            Ok((vec![(8, 0x1000), (9, 0)], 0x1000))
+        );
     }
 
     #[test]

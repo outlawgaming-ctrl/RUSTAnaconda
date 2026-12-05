@@ -282,6 +282,9 @@ const SET_GRAPHICS_ROOT_32BIT_CONSTANTS: usize = 40;
 /// `SetComputeRootDescriptorTable(u32 index, u64 GPU descriptor handle)`,
 /// PC slot 31 (run 78).
 const SET_COMPUTE_ROOT_DESCRIPTOR_TABLE: usize = 35;
+/// `SetGraphicsRootDescriptorTable(u32 index, u64 GPU descriptor handle)`,
+/// PC slot 32 (run 108).
+const SET_GRAPHICS_ROOT_DESCRIPTOR_TABLE: usize = 36;
 /// A graphics root view, `(u32 index, u64 GPU virtual address)` (run 78).
 const SET_GRAPHICS_ROOT_VIEW: usize = 44;
 /// `ClearRenderTargetView(CPU handle, *const [f32; 4], u32 rects, *const
@@ -1798,6 +1801,7 @@ const fn list_vtable() -> Vtable {
     v.0[DISPATCH] = list::dispatch as *const ();
     v.0[IA_SET_PRIMITIVE_TOPOLOGY] = list::set_primitive_topology as *const ();
     v.0[SET_COMPUTE_ROOT_DESCRIPTOR_TABLE] = list::set_compute_root_descriptor_table as *const ();
+    v.0[SET_GRAPHICS_ROOT_DESCRIPTOR_TABLE] = list::set_graphics_root_descriptor_table as *const ();
     v.0[SET_GRAPHICS_ROOT_VIEW] = list::set_graphics_root_view as *const ();
     v.0[WRITE_VALUE] = list::write_value as *const ();
     v.0[BARRIER] = list::barrier as *const ();
