@@ -674,6 +674,9 @@ pub struct DrawEntry {
     /// The program's stop table ([`Lowered::stops`]): what each of the
     /// entry's `stops` buffer slots after the first two counts, in order.
     pub stops: Vec<Stop>,
+    /// What each slot of the entry's `stops` buffer counts
+    /// ([`draw_stop_names`](crate::draw_stop_names)).
+    pub stop_names: Vec<String>,
     /// The parameters the entry hands on ([`Lowered::handed_on`]): what a
     /// geometry entry after a vertex entry takes ([`rectangle`](crate::rectangle));
     /// none for a pixel entry.
@@ -766,6 +769,7 @@ fn entry(
     Ok(DrawEntry {
         hlsl,
         stops: lowered.stops().to_vec(),
+        stop_names: crate::draw_stop_names(lowered.stops()),
         handed_on: lowered.handed_on(),
         user_sgprs,
     })
