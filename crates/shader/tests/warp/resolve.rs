@@ -46,6 +46,8 @@ const DRAWS: usize = 0;
 const OTHER_FORMAT: usize = 1;
 /// One whose launch map is refused.
 const NO_LAUNCH: usize = 2;
+/// One whose launch map names no root view.
+const NO_VIEW: usize = 3;
 /// The target's format, and the other format.
 const FLOAT4: u32 = DXGI_FORMAT_R32G32B32A32_FLOAT.0 as u32;
 const UNORM4: u32 = DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32;
@@ -96,7 +98,8 @@ fn sgpr_launch() -> SgprLaunch {
     }
 }
 
-/// The descriptions: [`DRAWS`], [`OTHER_FORMAT`] and [`NO_LAUNCH`], each
+/// The descriptions: [`DRAWS`], [`OTHER_FORMAT`], [`NO_LAUNCH`] and
+/// [`NO_VIEW`], each
 /// the shapes' entries. Their text lives for the test binary.
 fn described() -> Listed<'static> {
     let vs = lower_lane(VERTEX_FROM_SGPRS, STEP_LIMIT);
@@ -137,6 +140,13 @@ fn described() -> Listed<'static> {
             },
             DrawPipeline {
                 launch: Err(LaunchRefusal::Kind(2)),
+                ..draws
+            },
+            DrawPipeline {
+                launch: Ok(Box::leak(Box::new(SgprLaunch {
+                    sources: Vec::new(),
+                    prim_mask_sgpr: USER_SGPRS as u8,
+                }))),
                 ..draws
             },
         ],
@@ -258,7 +268,7 @@ impl Title {
             .with_draw_resolve(
                 gpu.clone(),
                 Arc::new(described()),
-                [DRAWS, OTHER_FORMAT, NO_LAUNCH].into(),
+                [DRAWS, OTHER_FORMAT, NO_LAUNCH, NO_VIEW].into(),
             )
             .unwrap();
         heaps.commit(host as u64, HOST_BYTES as u64).unwrap();
@@ -449,6 +459,11 @@ fn the_resolver_refuses_by_name_and_counts_stops() {
         list(DRAWS, 1, title.address, 3, false),
         Unresolved::LaunchSgprs,
     );
+    // With no root view the draw is made over no memory: the vertex
+    // shape's reads stop their lanes.
+    let executed = title.execute(&list(NO_VIEW, 0, title.address, 3, false));
+    assert_eq!(executed.draws_made, 1, "{executed:?}");
+    assert!(executed.stops_reached >= 1, "{executed:?}");
 
     // The last triangle's vertices past the region stop: the draw is
     // made, and their one reason is counted. Twice, so the rings were

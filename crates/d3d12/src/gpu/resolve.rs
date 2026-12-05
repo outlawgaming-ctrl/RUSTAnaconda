@@ -18,11 +18,14 @@
 //! - The launch SGPRs are filled from the root arguments the
 //!   description's user-SGPR tables name (§9.9 step 8,
 //!   [`anaconda_memory::list::resolve::launch_sgprs`]): root views
-//!   and root constants so far. The primitive mask's SGPR is assumed
-//!   (`Hatch::ShaderApproximate`).
+//!   root constants and a bound table's presence. The primitive mask's
+//!   SGPR and the row kinds not known (5 and 6, as 0) are assumed
+//!   (`Hatch::ShaderApproximate`), logged once per description.
 //! - The memory is the title region the first root view's address lies
 //!   in, opened as `TitleHeaps::use_at` opens it; an address in none
-//!   refuses the draw ([`Unresolved::Memory`]).
+//!   refuses the draw ([`Unresolved::Memory`]). With no root view the
+//!   launch block is bound as memory under a region of 0 dwords, so every
+//!   read stops its lane.
 //! - Each draw's launch block and `stops` buffers are pieces of two rings
 //!   mapped for the CPU: the launch ring in an upload heap, the stop ring
 //!   in a custom write-back heap the GPU writes as a UAV, zeroed on the CPU
@@ -44,6 +47,7 @@ use anaconda_memory::list::target::{
     Target, TargetKind, TargetView, DSV_TEXTURE2D, DSV_TEXTURE2DARRAY, RTV_TEXTURE2D,
 };
 use anaconda_memory::Descriptions;
+use anaconda_pipeline::launch::SourceKind;
 use anaconda_shader::{draw_launch, Region};
 use anaconda_texture::Description;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -551,17 +555,44 @@ impl Resolve for DrawResolver {
             );
             self.inner.lock().unwrap().log_once(line);
         })?;
-        let opened = self.held.lock().unwrap().opened_at(&self.device, address);
-        let (buffer, base, len) = match opened {
-            Ok(Some(opened)) => opened,
-            Ok(None) => return Err(Unresolved::Memory),
-            Err(e) => {
-                self.inner.lock().unwrap().log_once(e);
-                return Err(Unresolved::Memory);
+        let assumed = launch
+            .sources
+            .iter()
+            .any(|s| matches!(s.kind, SourceKind::Unknown { .. }));
+        if assumed || address.is_none() {
+            let line = format!(
+                "description {}: launch {launch} drawn with unknown kinds as 0{}",
+                draw.description,
+                if address.is_none() {
+                    " and no root view, so memory reads nothing"
+                } else {
+                    ""
+                }
+            );
+            self.inner.lock().unwrap().log_once(line);
+        }
+        // With no root view the block itself is bound as memory (a root
+        // SRV cannot be null) under a region of 0 dwords, so no read
+        // reaches it.
+        let (memory, region) = match address {
+            None => (None, Region { base: 0, dwords: 0 }),
+            Some(address) => {
+                let opened = self.held.lock().unwrap().opened_at(&self.device, address);
+                let (buffer, base, len) = match opened {
+                    Ok(Some(opened)) => opened,
+                    Ok(None) => return Err(Unresolved::Memory),
+                    Err(e) => {
+                        self.inner.lock().unwrap().log_once(e);
+                        return Err(Unresolved::Memory);
+                    }
+                };
+                let dwords = u32::try_from(len / DWORD_BYTES).map_err(|_| Unresolved::Memory)?;
+                // SAFETY: a live buffer, kept open by the heaps for the run.
+                let memory = unsafe { buffer.GetGPUVirtualAddress() };
+                (Some(memory), Region { base, dwords })
             }
         };
-        let dwords = u32::try_from(len / DWORD_BYTES).map_err(|_| Unresolved::Memory)?;
-        let block = draw_launch(&sgprs, launch.prim_mask_sgpr, Region { base, dwords });
+        let block = draw_launch(&sgprs, launch.prim_mask_sgpr, region);
         let [vertex, pixel, geometry] = facts.stop_slots;
         let slots = vertex + pixel + geometry;
         let mut inner = self.inner.lock().unwrap();
@@ -577,10 +608,10 @@ impl Resolve for DrawResolver {
         let fill = inner.fill && placeholder && shown.is_some_and(|key| inner.filled.insert(key));
         let stops = inner.stops.address + stops_at;
         let dword = |n: usize| n as u64 * DWORD_BYTES;
+        let launch = inner.launch.address + launch_at;
         Ok(Arguments {
-            // SAFETY: a live buffer, kept open by the heaps for the run.
-            memory: unsafe { buffer.GetGPUVirtualAddress() },
-            launch: inner.launch.address + launch_at,
+            memory: memory.unwrap_or(launch),
+            launch,
             vertex_stops: stops,
             pixel_stops: stops + dword(vertex),
             // Inside the piece even when there is no geometry entry, which
