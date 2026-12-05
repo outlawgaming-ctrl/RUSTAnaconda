@@ -130,6 +130,7 @@ fn described() -> Listed<'static> {
         state: &OPAQUE,
         launch: Ok(Box::leak(Box::new(sgpr_launch()))),
         stop_slots: [vs.draw_stop_slots(), ps.draw_stop_slots(), 0],
+        stop_names: [&[], &[]],
     };
     Listed {
         pipelines: vec![

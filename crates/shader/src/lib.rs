@@ -49,8 +49,9 @@ mod survey;
 
 pub use anaconda_wave::export::ColourFormat;
 pub use draw::{
-    rectangle, ColourTarget, DrawError, DrawStop, Launch, Linkage, GEOMETRY_PROFILE,
-    GEOMETRY_STOPS, PARAMETERS_OUT, PIXEL_PROFILE, PIXEL_STOPS, VERTEX_PROFILE, VERTEX_STOPS,
+    draw_stop_names, rectangle, ColourTarget, DrawError, DrawStop, Launch, Linkage,
+    GEOMETRY_PROFILE, GEOMETRY_STOPS, PARAMETERS_OUT, PIXEL_PROFILE, PIXEL_STOPS, VERTEX_PROFILE,
+    VERTEX_STOPS,
 };
 pub use provenance::{Most, Provenance};
 pub use rect::{fourth, Corner, Rect, RectStop};

@@ -116,9 +116,9 @@ struct Inner {
     views: HashMap<(TextureKey, TargetView), Option<View>>,
     launch: Ring,
     stops: Ring,
-    /// The stop ring pieces of the draws since the last
-    /// [`Resolve::ran`]: offset and dwords.
-    pending: Vec<(u64, usize)>,
+    /// The draws since the last [`Resolve::ran`], each by its stop ring
+    /// piece and what its slots count.
+    pending: Vec<Pending>,
     /// The executes run, the fence the rings close and retire with.
     executes: u64,
     /// Every line logged, so each is logged once.
@@ -411,6 +411,51 @@ impl Inner {
     }
 }
 
+/// A made draw whose `stops` buffer is read after its execute.
+struct Pending {
+    /// Its piece of the stop ring.
+    at: u64,
+    /// Its pipeline description.
+    description: usize,
+    /// Dwords of its vertex, pixel and geometry `stops` buffers, in that
+    /// order in the piece.
+    stop_slots: [usize; 3],
+    /// What the vertex and pixel slots count.
+    stop_names: Arc<[Vec<String>; 2]>,
+}
+
+impl Pending {
+    /// One line for each stop reason `counts`, the piece read back, says
+    /// lanes reached, by stage, so a run ranks what waves hit first.
+    fn reached(&self, counts: &[u32]) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut from = 0;
+        for (stage, (name, slots)) in ["vertex", "pixel", "geometry"]
+            .into_iter()
+            .zip(self.stop_slots)
+            .enumerate()
+        {
+            for (slot, _) in counts[from..from + slots]
+                .iter()
+                .enumerate()
+                .filter(|(_, &count)| count != 0)
+            {
+                let reason = self
+                    .stop_names
+                    .get(stage)
+                    .and_then(|names| names.get(slot))
+                    .map_or_else(|| format!("slot {slot}"), String::clone);
+                lines.push(format!(
+                    "description {}: {name} stopped at {reason}",
+                    self.description
+                ));
+            }
+            from += slots;
+        }
+        lines
+    }
+}
+
 /// The key of `target`'s host texture.
 fn texture_key(target: &Target) -> TextureKey {
     (
@@ -645,7 +690,12 @@ impl Resolve for DrawResolver {
             .stops
             .write(&vec![0; slots])
             .ok_or(Unresolved::Arguments)?;
-        inner.pending.push((stops_at, slots));
+        inner.pending.push(Pending {
+            at: stops_at,
+            description: draw.description,
+            stop_slots: facts.stop_slots,
+            stop_names: facts.stop_names.clone(),
+        });
         inner.shown = draw.targets.first().map(texture_key);
         let placeholder = placeholder(&facts, draw);
         let shown = inner.shown;
@@ -674,10 +724,14 @@ impl Resolve for DrawResolver {
     fn ran(&self) -> u64 {
         let mut inner = self.inner.lock().unwrap();
         let pending = std::mem::take(&mut inner.pending);
-        let reached = pending
-            .iter()
-            .map(|&(at, slots)| stops_reached(&inner.stops.read(at, slots)))
-            .sum();
+        let mut reached = 0;
+        for draw in &pending {
+            let counts = inner.stops.read(draw.at, draw.stop_slots.iter().sum());
+            reached += stops_reached(&counts);
+            for line in draw.reached(&counts) {
+                inner.log_once(line);
+            }
+        }
         inner.executes += 1;
         // A placeholder target is filled again in the next execute, so a
         // capture of any frame shows what that frame's draws wrote.
@@ -686,5 +740,33 @@ impl Resolve for DrawResolver {
         inner.launch.free(execute);
         inner.stops.free(execute);
         reached
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_reached_slot_is_named_by_its_stage_and_reason() {
+        let pending = Pending {
+            at: 0,
+            description: 7,
+            stop_slots: [3, 2, 1],
+            stop_names: Arc::new([
+                vec!["a".to_string(), "b".to_string(), "c".to_string()],
+                vec!["d".to_string()],
+            ]),
+        };
+        assert_eq!(
+            pending.reached(&[0, 5, 1, 0, 2, 9]),
+            [
+                "description 7: vertex stopped at b",
+                "description 7: vertex stopped at c",
+                "description 7: pixel stopped at slot 1",
+                "description 7: geometry stopped at slot 0",
+            ]
+        );
+        assert!(pending.reached(&[0; 6]).is_empty());
     }
 }

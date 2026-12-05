@@ -135,6 +135,19 @@ pub(crate) fn stop_slots(reasons: usize) -> usize {
     FIRST_REASON_SLOT + reasons
 }
 
+/// What each slot of a draw entry's `stops` buffer counts, in slot order,
+/// for a program whose stop table is `stops`: the step limit, an export
+/// with no meaning, then each stop reason as it prints.
+pub fn draw_stop_names(stops: &[Stop]) -> Vec<String> {
+    let mut names = vec![
+        "the step limit".to_string(),
+        "an export with no meaning in the stage".to_string(),
+    ];
+    names.extend(stops.iter().map(Stop::to_string));
+    debug_assert_eq!(names.len(), stop_slots(stops.len()));
+    names
+}
+
 /// Why lanes of a draw drew nothing, as the `stops` buffer counts them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DrawStop {
@@ -769,6 +782,16 @@ mod tests {
     /// `s_branch 5`: in a program of one dword, a branch outside it.
     const BRANCH_5: u32 = 0xbf82_0005;
     const STEP_LIMIT: u32 = 4;
+
+    #[test]
+    fn the_stop_names_follow_the_stops_buffer_slots() {
+        let stopped = lower_lane(&[BRANCH_5], STEP_LIMIT);
+        let names = draw_stop_names(stopped.stops());
+        assert_eq!(names.len(), stopped.draw_stop_slots());
+        assert_eq!(names[0], "the step limit");
+        assert_eq!(names[2], stopped.stops()[0].to_string());
+        assert_eq!(draw_stop_names(&[]).len(), stop_slots(0));
+    }
 
     /// A one-lane lowering of `s_endpgm` whose state also holds `slots`, as
     /// a program naming them would.

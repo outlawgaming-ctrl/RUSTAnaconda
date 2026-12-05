@@ -458,6 +458,7 @@ fn draw_pipeline<'a>(
         state: carried,
         launch: launch.as_ref().map_err(|&why| why),
         stop_slots: [vertex.stop_slots(), pixel.stop_slots(), geometry_slots],
+        stop_names: [&vertex.stop_names, &pixel.stop_names],
     }
 }
 
@@ -675,6 +676,7 @@ pub(crate) mod tests {
         let entry = DrawEntry {
             hlsl: "entry".to_string(),
             stops: Vec::new(),
+            stop_names: Vec::new(),
             handed_on: vec![HANDED_ON],
             user_sgprs: Err(LaunchRefusal::NotRead),
         };

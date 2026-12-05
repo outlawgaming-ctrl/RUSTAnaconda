@@ -35,6 +35,9 @@ pub struct DrawFacts {
     pub launch: Result<Arc<Launch>, LaunchRefusal>,
     /// Dwords of the vertex, pixel and geometry `stops` buffers.
     pub stop_slots: [usize; 3],
+    /// What each slot of the vertex and pixel `stops` buffers counts;
+    /// shared, as every draw of the description reads it.
+    pub stop_names: Arc<[Vec<String>; 2]>,
 }
 
 impl DrawFacts {
@@ -47,6 +50,7 @@ impl DrawFacts {
             overwrites_all: overwrites_all(pipeline.state, pipeline.targets.len(), pipeline.depth),
             launch: pipeline.launch.map(|l| Arc::new(l.clone())),
             stop_slots: pipeline.stop_slots,
+            stop_names: Arc::new(pipeline.stop_names.map(<[String]>::to_vec)),
         }
     }
 }
@@ -220,6 +224,7 @@ mod tests {
             overwrites_all: true,
             launch: Err(LaunchRefusal::NotRead),
             stop_slots: [2, 2, 0],
+            stop_names: Default::default(),
         }
     }
 
@@ -311,6 +316,7 @@ mod tests {
 
     #[test]
     fn a_pipelines_facts_are_what_it_was_made_with() {
+        let names = vec!["the step limit".to_string()];
         let launch = Launch {
             sources: vec![view_at(8, 0)],
             prim_mask_sgpr: 10,
@@ -326,6 +332,7 @@ mod tests {
             state: &OPAQUE,
             launch: Ok(&launch),
             stop_slots: [3, 4, 0],
+            stop_names: [&names, &[]],
         };
         assert_eq!(
             DrawFacts::of(&pipeline),
@@ -336,6 +343,7 @@ mod tests {
                 overwrites_all: true,
                 launch: Ok(Arc::new(launch.clone())),
                 stop_slots: [3, 4, 0],
+                stop_names: Arc::new([names.clone(), Vec::new()]),
             }
         );
         let mut state = OPAQUE;

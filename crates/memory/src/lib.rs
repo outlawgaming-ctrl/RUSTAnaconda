@@ -146,6 +146,10 @@ pub struct DrawPipeline<'a> {
     /// The dwords of the vertex, pixel and geometry entries' `stops`
     /// buffers; 0 for the geometry of a pipeline with no geometry entry.
     pub stop_slots: [usize; 3],
+    /// What each slot of the vertex and pixel entries' `stops` buffers
+    /// counts (`anaconda_shader::draw_stop_names`), for the log; a slot
+    /// past them is named by its number.
+    pub stop_names: [&'a [String]; 2],
 }
 
 /// The title's graphics pipeline descriptions by number
