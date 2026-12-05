@@ -976,9 +976,13 @@ method is proven.
   SGPR is left unwritten: shaders read it as the low half of a base whose
   high half is 0, run 108, and every handle lies above 4 GiB, so the
   scalar-load sites will take the handle from `Draw.tables`);
-  `Unresolved::LaunchSgprs` when a table is refused, a view it names is not
-  bound, or it names an unknown kind or no view. The memory buffer is the title region
-  the first root view lies in (`Unresolved::Memory` when none), and the launch block and stop buffers
+  `Unresolved::LaunchSgprs` when a table is refused or a view it names is
+  not bound. The row kinds not known (5 and 6) are 0, assumed and logged
+  once per description: what they hold is static 104's first open item,
+  and refusing them refused 88 % of shaders. The memory buffer is the title
+  region the first root view lies in (`Unresolved::Memory` when it lies in
+  none); with no root view the launch block itself is bound as memory
+  under a region of 0 dwords, so every read stops its lane, and the launch block and stop buffers
   from two mapped rings; the stops are read after the list's fence
   (`Resolve::ran`, `Hatch::ShaderStopped`). D3D12 checks nothing a resolver promises
   (formats, the root signature's layout, resource states, lifetimes); the
@@ -1147,8 +1151,10 @@ method is proven.
 - Whether any code calls list slot 14, 20, 35 or 44 from a call site that
   was not read.
 - How the list's slots shift above slot 52.
-- What user-SGPR rows of kinds 5 and 6 hold, and whether a descriptor
-  table's SGPR holds the low half of its address (§4, launch map).
+- What user-SGPR rows of kinds 5 and 6 hold (assumed 0 until known), and
+  what a descriptor table's SGPR holds: shaders read it as the low half
+  of a base whose high half is 0, and every handle seen lies above 4 GiB
+  (run 108; §4, launch map).
 - Why some draws' rows do not match the root signature bound at the draw
   (static 104: descriptions whose table slots or static samplers differ
   from the bound signature's ranges).
@@ -1298,9 +1304,10 @@ Runs happen on the owner's machine, and their logs stay out of git.
    `Hatch::ShaderApproximate`. Proof: unit tested. The packing check on the
    title's shaders is a `require_game!` test. Built in part: the
    user-SGPR table is parsed into sources of every kind (§4); root
-   views fill their pairs and root constants their runs; descriptor
-   tables and kinds 5 and 6 still refuse the draw, each its own later
-   change. Unit tested;
+   views fill their pairs and root constants their runs; a descriptor
+   table must be bound (slot 36) and leaves its SGPR unwritten; kinds 5
+   and 6 are 0 (assumed, logged once per description); a map with no root
+   view reads no memory. Unit tested, the no-view draw by WARP;
    the `require_game!` test counts the maps taken and refused. Not run in
    the game.
 9. **Pipeline state.** The title's blend, rasteriser and depth-stencil state

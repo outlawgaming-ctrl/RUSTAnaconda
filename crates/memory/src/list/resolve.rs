@@ -51,21 +51,25 @@ impl DrawFacts {
     }
 }
 
+/// A launch fill: each `(sgpr, value)` and the first root view's address.
+pub type Filled = (Vec<(u8, u32)>, Option<u64>);
+
 /// The values `draw`'s launch SGPRs take by `launch`, as `(sgpr, value)`,
 /// and the address of its first root view, whose title region the draw
-/// reads as memory. Refused as [`Unresolved::RootConstants`] when the
+/// reads as memory, or `None` when it names no root view. Refused as [`Unresolved::RootConstants`] when the
 /// map names root constants the draw has none of, or fewer than it
 /// names, at that parameter; as [`Unresolved::RootTable`] when it names a
 /// descriptor table the draw has none bound at; as
-/// [`Unresolved::LaunchSgprs`] when a root view it names is not bound, it
-/// names no root view, or it names an SGPR not filled yet. A table's SGPR
+/// [`Unresolved::LaunchSgprs`] when a root view it names is not bound. A
+/// row kind not known (5 and 6) leaves its SGPR 0, assumed: what it holds
+/// is open (static 104), and refusing it refuses 88 % of shaders. A table's SGPR
 /// is left unwritten: shaders read it as the low half of a 64-bit base
 /// whose high half is 0 (run 108), which no handle above 4 GiB fits, so
 /// scalar-load sites will take the handle from [`Draw::tables`] by
 /// parameter, never from the SGPR.
-// shortcut: the row kinds not known refuse the draw until their own step
-// (the design note launch-map.md, part C).
-pub fn launch_sgprs(launch: &Launch, draw: &Draw) -> Result<(Vec<(u8, u32)>, u64), Unresolved> {
+// shortcut: kinds 5 and 6 are 0 until a run or a read shows what the
+// console's driver puts there (the design note launch-map.md, part C).
+pub fn launch_sgprs(launch: &Launch, draw: &Draw) -> Result<Filled, Unresolved> {
     let mut sgprs = Vec::new();
     let mut memory = None;
     for source in &launch.sources {
@@ -92,10 +96,9 @@ pub fn launch_sgprs(launch: &Launch, draw: &Draw) -> Result<(Vec<(u8, u32)>, u64
                     return Err(Unresolved::RootTable);
                 }
             }
-            SourceKind::Unknown { .. } => return Err(Unresolved::LaunchSgprs),
+            SourceKind::Unknown { .. } => {}
         }
     }
-    let memory = memory.ok_or(Unresolved::LaunchSgprs)?;
     Ok((sgprs, memory))
 }
 
@@ -367,7 +370,7 @@ mod tests {
             launch_sgprs(&launch, &d),
             Ok((
                 vec![(8, 0x3456_7890), (9, 0x12), (11, 0x40), (12, 0x9)],
-                0x12_3456_7890
+                Some(0x12_3456_7890)
             ))
         );
         // A view the map names is not bound.
@@ -376,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn a_map_with_no_view_or_another_source_is_not_filled_yet() {
+    fn a_map_with_no_view_reads_no_memory_and_unknown_kinds_are_0() {
         let mut d = draw(Vec::new(), None);
         let srv = Some(Descriptor::Srv);
         d.views.insert(
@@ -390,7 +393,7 @@ mod tests {
             sources: Vec::new(),
             prim_mask_sgpr: 9,
         };
-        assert_eq!(launch_sgprs(&none, &d), Err(Unresolved::LaunchSgprs));
+        assert_eq!(launch_sgprs(&none, &d), Ok((Vec::new(), None)));
         let unknown = Launch {
             sources: vec![
                 view_at(8, 0),
@@ -401,7 +404,11 @@ mod tests {
             ],
             prim_mask_sgpr: 11,
         };
-        assert_eq!(launch_sgprs(&unknown, &d), Err(Unresolved::LaunchSgprs));
+        // Kind 5's SGPR is not written, so the block holds 0 there.
+        assert_eq!(
+            launch_sgprs(&unknown, &d),
+            Ok((vec![(8, 0x1000), (9, 0)], Some(0x1000)))
+        );
     }
 
     #[test]
@@ -429,7 +436,7 @@ mod tests {
         d.tables.insert(1, 0x1_2e7f_0020);
         assert_eq!(
             launch_sgprs(&launch, &d),
-            Ok((vec![(8, 0x1000), (9, 0)], 0x1000))
+            Ok((vec![(8, 0x1000), (9, 0)], Some(0x1000)))
         );
     }
 
@@ -464,7 +471,7 @@ mod tests {
         d.constants.insert(1, vec![5, 6, 7]);
         assert_eq!(
             launch_sgprs(&launch, &d),
-            Ok((vec![(8, 0x1000), (9, 0), (10, 5), (11, 6)], 0x1000))
+            Ok((vec![(8, 0x1000), (9, 0), (10, 5), (11, 6)], Some(0x1000)))
         );
     }
 }
