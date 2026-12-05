@@ -141,6 +141,13 @@ impl Held {
         self.regions.iter().filter(|r| r.opened.is_some()).count()
     }
 
+    /// The base and bytes of the committed region that holds `address`.
+    pub(crate) fn region_of(&self, address: u64) -> Option<(u64, u64)> {
+        let at = self.map.find(address)?;
+        let region = &self.regions[at.resource.0 as usize];
+        Some((region.base, region.len))
+    }
+
     /// The region that holds `address`, opened on `device` (made
     /// resident) if this is its first use, or `None` when no commit holds
     /// the address.

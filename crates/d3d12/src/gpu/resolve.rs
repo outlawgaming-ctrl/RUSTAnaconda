@@ -343,7 +343,50 @@ impl DrawResolver {
         inner.views.insert((key, target.view), view.clone());
         view.map(|(_, handle)| handle)
     }
+
+    /// Logs, once per description, each table `draw` binds: the committed
+    /// region that holds its handle, and the first [`TABLE_LOGGED_DWORDS`]
+    /// there (design scalar-loads.md R3 c: who writes the heap, in which
+    /// format, and whether it can be read in place). Read without the
+    /// title's ordering, so a value may be torn or stale: evidence only,
+    /// never a draw's input.
+    fn log_tables(&self, draw: &Draw) {
+        if draw.tables.is_empty()
+            || !self
+                .inner
+                .lock()
+                .unwrap()
+                .logged
+                .insert(format!("tables {}", draw.description))
+        {
+            return;
+        }
+        let bytes = TABLE_LOGGED_DWORDS as u64 * DWORD_BYTES;
+        for (&parameter, &handle) in &draw.tables {
+            let region = self.held.lock().unwrap().region_of(handle);
+            let held = region.filter(|&(base, len)| handle + bytes <= base + len);
+            let line = match held {
+                None => format!("no committed region holds all {bytes} bytes"),
+                Some((base, len)) => {
+                    // SAFETY: inside a committed title allocation, which the
+                    // title keeps while it binds tables in it.
+                    let dwords: [u32; TABLE_LOGGED_DWORDS] = std::array::from_fn(|n| unsafe {
+                        (handle as *const u32).add(n).read_volatile()
+                    });
+                    format!("in the region {base:#x}+{len:#x}, dwords {dwords:08x?}")
+                }
+            };
+            eprintln!(
+                "[graphics] resolve: description {}: root table {parameter} at {handle:#x}: {line} (read unordered, evidence only)",
+                draw.description
+            );
+        }
+    }
 }
+
+/// The dwords [`DrawResolver::log_tables`] logs at each table: one
+/// descriptor of the first shader-visible heap (32 bytes).
+const TABLE_LOGGED_DWORDS: usize = 8;
 
 impl Inner {
     /// How many host textures were made, or tried, for the title resource
@@ -571,6 +614,7 @@ impl Resolve for DrawResolver {
             );
             self.inner.lock().unwrap().log_once(line);
         }
+        self.log_tables(draw);
         // With no root view the block itself is bound as memory (a root
         // SRV cannot be null) under a region of 0 dwords, so no read
         // reaches it.
