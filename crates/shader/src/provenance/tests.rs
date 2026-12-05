@@ -308,6 +308,11 @@ fn a_base_through_a_vgpr_is_unknown_and_one_computed_is_uniform() {
         assert_eq!(base(&[unfollowed, POINTER, ENDPGM]), "unknown");
     }
     assert_eq!(base(&[CONSTANT_S2, POINTER, ENDPGM]), "mixed");
+    // A mixed base names each dword: here a constant, then launch s3.
+    assert_eq!(
+        traced(&[CONSTANT_S2, POINTER, ENDPGM]).sites,
+        once(["s_load_dwordx2 mixed 0x10+s3 -> unused"])
+    );
     // An indexed write may reach any SGPR, not only the one it names.
     assert_eq!(
         traced(&[INDEXED, LOAD_8, ENDPGM]).sites,

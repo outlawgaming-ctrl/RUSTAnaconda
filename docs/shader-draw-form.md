@@ -1582,8 +1582,9 @@ dwords in order, `const`, `uniform`, `link`, `unknown`, or `mixed` for
 other static values (as a site's dwords with one overwritten):
 
 - **sites:** each scalar load as `<mnemonic> <class of its base> ->
-  <uses>`, a `launch` base followed by its first SGPR (`launch s8`, so a
-  site is tied to the launch source that feeds it, §9.9 step 8), the uses of its dwords joined by `+`: `image` and `sampler` (an
+  <uses>`, a `launch` base followed by its first SGPR (`launch s8`) and a
+  `mixed` one by each dword's launch SGPR or constant (`mixed s8+0x1`), so
+  a site is tied to the launch source that feeds it (§9.9 step 8), the uses of its dwords joined by `+`: `image` and `sampler` (an
   image instruction's resource and sampler), `buffer` (a buffer
   instruction's resource or a scalar buffer load's), `address` (a scalar
   load's base: a pointer chain), `jump` (a call's or jump's target),
