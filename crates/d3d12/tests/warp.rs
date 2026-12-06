@@ -1130,3 +1130,51 @@ fn the_run_resolver_makes_textures_and_views_for_clears_and_barriers() {
     assert!(resolver.render_target(&as_depth).is_none());
     drop(heaps);
 }
+
+/// What this proves: the run's resolver names an index buffer in title
+/// memory by the GPU address of the buffer over its region, at the same
+/// offset, and names none for one outside a region or past its end.
+#[test]
+fn the_run_resolver_reads_index_buffers_in_place() {
+    use windows::Win32::System::Memory::{
+        VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+    };
+    const BYTES: usize = 0x1_0000;
+    let (_turn, gpu) = require_gpu!(warp());
+    let heaps = TitleHeaps::new(gpu.device().clone())
+        .with_draw_resolve(gpu.clone(), Arc::new(NoDescriptions), [KNOWN].into())
+        .unwrap();
+    // SAFETY: a fresh allocation, released below.
+    let region = unsafe { VirtualAlloc(None, BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!region.is_null());
+    let base = region as u64;
+    heaps.commit(base, BYTES as u64).unwrap();
+    let buffer = |address, size| IndexBuffer {
+        address,
+        size,
+        format: IndexFormat::R16,
+    };
+    let resolver = heaps.resolver().expect("replays through the resolver");
+    let (over, offset) = heaps.use_at(base + 0x100).unwrap().unwrap();
+    assert_eq!(offset, 0x100);
+    // SAFETY: a live buffer.
+    let start = unsafe { over.GetGPUVirtualAddress() };
+    assert_eq!(
+        resolver.index_buffer(&buffer(base + 0x100, 12)),
+        Some(start + 0x100)
+    );
+    assert_eq!(
+        resolver.index_buffer(&buffer(base + BYTES as u64 - 2, 2)),
+        Some(start + BYTES as u64 - 2)
+    );
+    assert_eq!(
+        resolver.index_buffer(&buffer(base + BYTES as u64 - 2, 4)),
+        None,
+        "past the end"
+    );
+    assert_eq!(resolver.index_buffer(&buffer(0x1000, 4)), None, "no region");
+    drop(over);
+    drop(heaps);
+    // SAFETY: allocated above; nothing uses it now.
+    unsafe { VirtualFree(region, 0, MEM_RELEASE) }.unwrap();
+}
