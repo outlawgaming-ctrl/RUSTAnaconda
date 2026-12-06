@@ -198,10 +198,11 @@ fn window_of(root: &Path) -> Result<Value, String> {
     let seeded = (0..WINDOW_SLOTS)
         .map(|s| seed.fitted[s].then(|| seed.slots[s].map(usize::from)))
         .collect();
-    let fitted = (0..WINDOW_SLOTS)
+    let fitted: Vec<_> = (0..WINDOW_SLOTS)
         .map(|s| (p1.blocks[s] != [0, 0]).then(|| window::fit(&p2, s).value()))
         .collect();
-    report["solid"] = solid.report(&[seeded, fitted]);
+    report["solid"] = solid.report(&[seeded, fitted.clone()]);
+    report["candidates"] = solid.candidates(&fitted, |s, c| p2.profile(s, c, &[0, 1]));
     report["reading"] = json!({
         "stores": reading.stores,
         "refused": reading.refused,
@@ -559,6 +560,7 @@ mod tests {
         // blocks' one cell, zero.
         assert_eq!(r["solid"]["free"][2][0], json!([blocks - 1, 1, 1]));
         assert_eq!(r["solid"]["slots"][0]["value"], json!([0, 0, 0, 0, 0, 0]));
+        assert_eq!(r["candidates"][0]["slot"], 200);
     }
 
     /// The clean room's guard: no source file of this tool may name the

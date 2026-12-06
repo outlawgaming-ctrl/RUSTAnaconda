@@ -196,6 +196,73 @@ impl Solid {
         }
         json!({"free": free, "slots": rows})
     }
+
+    /// Short lists to judge: per slot with a fit, per channel, the level
+    /// pairs on the fit's differences that the order rule rates within
+    /// `NEAR_ORDER` nats of its best (at most `NEAR_LEVELS`, best first),
+    /// then the four pairs one off the fit in a single field. Each comes as
+    /// [field 0, field 1, the order rule's deficit (null off the fit's
+    /// differences), this tally's deficit (null without solid blocks)], in
+    /// whole nats below each profile's best. `order(s, c)` is the order
+    /// rule's profile of channel `c` along the fit's differences.
+    pub fn candidates(
+        &self,
+        fits: &[Option<[usize; 6]>],
+        order: impl Fn(usize, usize) -> Vec<f64>,
+    ) -> Value {
+        const NEAR_ORDER: f64 = 300.0;
+        const NEAR_LEVELS: usize = 12;
+        let lp = self.chances();
+        let deficit = |top: f64, x: f64| json!((top - x).round() as i64);
+        let mut rows = Vec::new();
+        for (s, fit) in fits.iter().enumerate() {
+            let Some(v) = fit else {
+                continue;
+            };
+            let channels: Vec<Value> = (0..3)
+                .map(|c| {
+                    let w = WIDTHS[c];
+                    let (f0, f1) = (v[c], v[c + 3]);
+                    let d = (f1 + w - f0) % w;
+                    let ol = order(s, c);
+                    let otop = ol.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let mut line: Vec<usize> =
+                        (0..w).filter(|&a| otop - ol[a] <= NEAR_ORDER).collect();
+                    line.sort_by(|&a, &b| ol[b].total_cmp(&ol[a]).then(a.cmp(&b)));
+                    line.truncate(NEAR_LEVELS);
+                    let mut pairs: Vec<(usize, usize, Value)> = line
+                        .into_iter()
+                        .map(|a| (a, (a + d) % w, deficit(otop, ol[a])))
+                        .collect();
+                    for (a0, a1) in [
+                        ((f0 + w - 1) % w, f1),
+                        ((f0 + 1) % w, f1),
+                        (f0, (f1 + w - 1) % w),
+                        (f0, (f1 + 1) % w),
+                    ] {
+                        pairs.push((a0, a1, Value::Null));
+                    }
+                    let solid = self.profile(&lp, s, c, &[0, 1]);
+                    let stop = solid
+                        .as_ref()
+                        .map(|ll| ll.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+                    let list: Vec<Value> = pairs
+                        .into_iter()
+                        .map(|(a0, a1, od)| {
+                            let sd = match (&solid, stop) {
+                                (Some(ll), Some(top)) => deficit(top, ll[a0 * w + a1]),
+                                _ => Value::Null,
+                            };
+                            json!([a0, a1, od, sd])
+                        })
+                        .collect();
+                    Value::Array(list)
+                })
+                .collect();
+            rows.push(json!({"slot": s, "c": channels}));
+        }
+        Value::Array(rows)
+    }
 }
 
 #[cfg(test)]
@@ -252,5 +319,25 @@ mod tests {
         assert!(rows[0]["margin"][1].as_f64().unwrap() > 0.0);
         assert_eq!(rows[0]["halves"], json!([v, null]));
         assert_eq!(rows[0]["below"], json!([[0.0, 0.0, 0.0]]));
+        // Judged around v: the order rule falls 100 nats a level away from
+        // v, so levels within 3 of it are near, best first, then the four
+        // pairs one off v in a single field.
+        let mut fits = vec![None; WINDOW_SLOTS];
+        fits[200] = Some(v);
+        let order = |_, c: usize| {
+            (0..WIDTHS[c])
+                .map(|a| -100.0 * (a as f64 - v[c] as f64).abs())
+                .collect()
+        };
+        let c = sd.candidates(&fits, order);
+        assert_eq!(c.as_array().unwrap().len(), 1);
+        let red = c[0]["c"][0].as_array().unwrap();
+        assert_eq!(red.len(), 7 + 4);
+        // Red's difference is 17: level 19 pairs with 4.
+        assert_eq!(red[0], json!([20, 5, 0, 0]));
+        let head = |x: &Value| x.as_array().unwrap()[..3].to_vec();
+        assert_eq!(head(&red[1]), [json!(19), json!(4), json!(100)]);
+        assert_eq!(head(&red[7]), [json!(19), json!(5), Value::Null]);
+        assert!(red[1..].iter().all(|x| x[3].as_i64().unwrap() > 0));
     }
 }
