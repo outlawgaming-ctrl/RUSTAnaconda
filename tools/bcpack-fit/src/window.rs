@@ -54,7 +54,7 @@ pub const WIDTHS: [usize; 3] = [
 ];
 /// The clean seed window (bcpack-rs `10bb2c3`): its differences stand in
 /// for slots no block votes on, and the report compares the fit with it.
-pub const SEED: &str = include_str!("../../../crates/bcpack/data/measured/bc1_window.json");
+pub const SEED: &str = include_str!("../../../crates/bcpack/data/measured/bc1_window_seed.json");
 
 /// Log-likelihoods this close count as a tie.
 const TIE: f64 = 1e-9;
