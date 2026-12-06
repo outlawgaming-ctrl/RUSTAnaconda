@@ -17,7 +17,11 @@ Per slot, in order:
   pattern    the seed moved by the most common seed error (FAMILY, ranked
              by how often the kept fits show it) that the copy rule leaves
              open;
-  seed kept  nothing in FAMILY is open but the seed is.
+  seed kept  no FAMILY move the bitmaps cover is open, but the seed is.
+
+The copies report maps only values within L1 4 of a row's centre (its
+"zeros" bitmap), so a value outside both of a slot's maps counts as ruled
+out and is never picked.
 """
 
 import itertools
@@ -31,7 +35,8 @@ WIDTHS = [32, 64, 32, 32, 64, 32]
 BOX = list(itertools.product(range(-2, 3), repeat=6))
 NEAR = [o for o in BOX if sum(map(abs, o)) <= 4]
 assert len(NEAR) == 1145
-# Seed errors seen on the open slots: per channel c0 +0/+1, c1 0/-1/-2.
+# The shape of most seed errors seen on the open slots: per channel c0
+# +0/+1, c1 0/-1/-2.
 FAMILY = [
     f
     for f in itertools.product((0, 1), (0, 1), (0, 1), (0, -1, -2), (0, -1, -2), (0, -1, -2))
@@ -51,8 +56,11 @@ ABOUT = (
     "the nearest exact endpoint copy) rules it out nowhere; fit = the order "
     "fit, where it had more than 8 code-0 votes and the copy rule leaves it "
     "open; pattern = the seed moved by the most common seed error the copy "
-    "rule leaves open; seed kept = nothing else open. open = box values "
-    "(of 15625, +-2 per field) the copy rule leaves open; votes = code-0 "
+    "rule leaves open; seed kept = no such move within L1 4 of the seed is "
+    "open but the seed is, though its differences fail the order check. "
+    "open = values in the box (of 15625, +-2 per field) around the seed "
+    "where trusted, else around the fit, that the copy rule leaves open; "
+    "votes = code-0 "
     "blocks the fit's differences make equal; fit_agrees = the pattern pick "
     "equals the fit. null = never read (slot 0)."
 )
@@ -135,32 +143,38 @@ def self_test():
     assert survivors(row(9, (1,) * 6, None, (1,) * 6, {(1,) * 6, (2, 1, 1, 1, 1, 1)})) == {
         (1,) * 6, (2, 1, 1, 1, 1, 1)}
     p1, p2 = (0, 0, 0, 0, -1, 0), (0, 1, 0, 0, -1, 0)
+    far = (1, 1, 0, -2, -1, 0)  # in FAMILY, L1 5: outside the bitmaps
     sd = (5, 9, 5, 4, 8, 4)
     on = lambda f: add(sd, f)
+    off_fit = add(sd, (0, 0, 1, 0, 0, 0))
     slots = [
         row(1, sd, sd, on(p1), {sd}, trusted=True),
-        # Strong fits that the copy rule keeps: two show p1, one p2.
-        row(2, on(p1), sd, on(p1), {on(p1), on(p2)}),
-        row(3, on(p1), sd, on(p1), {on(p1)}),
-        row(4, on(p2), sd, on(p2), {on(p2)}),
+        # Strong fits the copy rule keeps: two show p2, one p1, so p2 ranks
+        # first though p1 is the smaller move.
+        row(2, on(p2), sd, on(p2), {on(p1), on(p2)}),
+        row(3, on(p2), sd, on(p2), {on(p2)}),
+        row(4, on(p1), sd, on(p1), {on(p1)}),
         # Strong fit ruled out: the most common open seed error wins.
-        row(5, on(p1), sd, add(sd, (0, 0, 1, 0, 0, 0)), {on(p2), on(p1)}),
-        row(6, on(p1), sd, add(sd, (0, 0, 1, 0, 0, 0)), {on(p2)}),
-        # Weak fit, kept by the copy rule, still loses to the pattern.
-        row(7, on(p2), sd, on(p2), {on(p2), on(p1)}),
-        # Nothing in the family open: the seed is kept.
-        row(8, (9, 9, 9, 9, 9, 9), sd, (9, 9, 9, 9, 9, 9), {sd}),
-        # No seed: a strong fit stands alone.
+        row(5, off_fit, sd, off_fit, {on(p2), on(p1)}),
+        row(6, off_fit, sd, off_fit, {on(p1)}),
+        # Exactly WEAK votes: the fit, kept by the copy rule, loses to the
+        # pattern; one vote more and it stands.
+        row(7, on(p1), sd, on(p1), {on(p1), on(p2)}),
+        row(11, on(p2), sd, on(p2), {on(p1), on(p2)}),
+        # No FAMILY move inside the maps is open: the seed is kept.
+        row(8, (9,) * 6, sd, (9,) * 6, {sd, on(far)}),
+        # No seed: even a weak fit stands.
         row(10, (3,) * 6, None, (3,) * 6, {(3,) * 6}),
     ]
+    votes = {7: WEAK, 8: 2, 10: 2, 11: WEAK + 1}
     window = {"slots": [{"slot": r["slot"], "value": r["fit"],
-                         "votes": [None, [2 if r["slot"] in (7, 8) else 50, 0]]} for r in slots]}
+                         "votes": [None, [votes.get(r["slot"], 50), 0]]} for r in slots]}
     t = table(window, {"slots": slots, "by_seed": [row(8, sd, sd, (9,) * 6, {sd})]})["slots"]
     got = {s: (t[s]["source"], tuple(t[s]["value"])) for s in range(256) if t[s]}
     assert got == {
-        1: ("seed", sd), 2: ("fit", on(p1)), 3: ("fit", on(p1)), 4: ("fit", on(p2)),
-        5: ("pattern", on(p1)), 6: ("pattern", on(p2)), 7: ("pattern", on(p1)),
-        8: ("seed kept", sd), 10: ("fit", (3,) * 6),
+        1: ("seed", sd), 2: ("fit", on(p2)), 3: ("fit", on(p2)), 4: ("fit", on(p1)),
+        5: ("pattern", on(p2)), 6: ("pattern", on(p1)), 7: ("pattern", on(p2)),
+        8: ("seed kept", sd), 10: ("fit", (3,) * 6), 11: ("fit", on(p2)),
     }, got
     assert t[0] is None and "votes" not in t[1] and t[2]["fit_agrees"] and not t[7]["fit_agrees"]
 

@@ -210,12 +210,12 @@ fn unpack(mode: Mode, source: &[u8], destination: &mut [u8]) -> Result<(), u32> 
         };
         (window, bc1::QuadTable::default_table(), guess)
     });
-    if *guess && mode == Mode::Bc1 {
-        with_run(|r| r.hatches.add(Hatch::Bc1WindowGuess));
-    }
     let blocks = destination.len() / mode.block_bytes();
     let chunk = anaconda_bcpack::decode_chunk(mode, source, blocks, window, quads)
         .map_err(|_| E_INVALID_DATA)?;
+    if *guess && mode == Mode::Bc1 {
+        with_run(|r| r.hatches.add(Hatch::Bc1WindowGuess));
+    }
     if chunk.unfitted_blocks != 0 {
         with_run(|r| {
             for _ in 0..chunk.unfitted_blocks {
