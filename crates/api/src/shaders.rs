@@ -14,15 +14,20 @@
 //! what it holds behind its first stops, in counts (§10).
 //! Each distinct input layout is copied at creation, logged once with a
 //! number, and named by number on the draw line (docs/shader-draw-form.md
-//! §9.9, vertex fetch 1); nothing is keyed on it yet. A fetching vertex
+//! §9.9, vertex fetch 1); nothing is keyed on it. A fetching vertex
 //! shader's line adds its inputs joined to that layout, or the refusal
-//! (`anaconda_shader::input::plan`, vertex fetch 2b). The plan made with
-//! the first layout an entries is drawn with goes to the GPU side with its
-//! descriptions, for the vertex-0 line (vertex fetch 4).
+//! (`anaconda_shader::input::plan`, vertex fetch 2b). The entries of a
+//! code pair are made with the first layout seen with it, and lowered with
+//! that plan's fetch, which goes to the GPU side with their descriptions
+//! (vertex fetch 4, 7a). A pipeline whose own plan is another keeps its
+//! description number and says both layouts
+//! (`recorded::Pipeline::plan_changed`), so its draws are dropped
+//! (design vertex-fetch.md F3).
 
 use anaconda_measure::Hatch;
 use anaconda_memory::list as recorded;
 use anaconda_memory::list::resolve::{FetchFacts, FetchInput};
+use anaconda_memory::list::PlanChanged;
 use anaconda_memory::{Descriptions, DrawPipeline};
 use anaconda_native::with_run;
 use anaconda_pipeline::launch::{combined, Launch, LaunchRefusal};
@@ -405,10 +410,11 @@ pub(crate) fn of_stream(address: u64, size: u64) -> (Vec<String>, Option<recorde
     if let Some((vertex, pixel)) = vertex.zip(pixel) {
         let (line, described) = of_draw(vertex, pixel, layout.as_ref(), &state);
         lines.push(line);
-        bound = described.map(|description| recorded::Pipeline {
+        bound = described.map(|(description, plan_changed)| recorded::Pipeline {
             description,
             state_carried: state.carried.is_ok(),
             topology_type: state.topology,
+            plan_changed,
         });
     }
     (lines, bound)
@@ -462,10 +468,11 @@ struct Draws {
     /// The input layout each entries were first drawn with, by the
     /// address of the entries.
     layouts: BTreeMap<usize, Option<usize>>,
-    /// The fetch plan each entries were first drawn with, by the address
-    /// of the entries; `None` for entries that fetch nothing or whose plan
-    /// is refused.
-    plans: BTreeMap<usize, Option<FetchFacts>>,
+    /// The fetch plan each entries were made with, from the first input
+    /// layout they were drawn with, by the address of the entries; `None`
+    /// for entries with no fetch. A pipeline of other plan is dropped at
+    /// its draws (design vertex-fetch.md F3).
+    plans: BTreeMap<usize, Option<Result<Fetch, InputRefusal>>>,
     /// The entries seen with a second input layout, by address: what
     /// keying descriptions on the layout would split (docs/shader-draw-form.md
     /// §9.9). Entries are keyed by vertex code, pixel code and target
@@ -518,30 +525,39 @@ impl Draws {
 /// The draw entries' line (docs/shader-draw-form.md §8 step 6) for a
 /// pipeline's vertex and pixel code drawing with `state`, and, when the
 /// run's GPU makes draw pipelines, whether it made one from them; and the
-/// number of the pipeline's description, when its entries are made.
+/// number of the pipeline's description, when its entries are made, with
+/// its input layouts when its fetch plan is not its entries'.
 fn of_draw(
     vertex: Blob,
     pixel: Blob,
     layout: Option<&(usize, InputLayout)>,
     state: &State,
-) -> (String, Option<usize>) {
+) -> (String, Option<(usize, Option<PlanChanged>)>) {
     let mut number = None;
-    let made = entries_of(vertex, pixel, state).and_then(|(entries, described)| {
-        number = Some(described);
-        // Planned once, for the line and for the GPU side.
+    let made = entries_of(vertex, pixel, layout, state).and_then(|(entries, described)| {
+        // Planned once, for the line and to compare with the entries'.
         let planned = planned(&entries.0.inputs, layout);
         let inputs =
             inputs_said(planned.as_ref(), layout).map_or(String::new(), |said| format!("; {said}"));
-        let (layout, fetch) = {
+        let numbered = layout.map(|(n, _)| *n);
+        let (layout, plan_changed) = {
             let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
             let key = Arc::as_ptr(&entries) as usize;
-            let fetch = draws
-                .plans
-                .entry(key)
-                .or_insert_with(|| fetch_facts(planned.as_ref()))
-                .clone();
-            (draws.layout_said(&entries, layout.map(|(n, _)| *n)), fetch)
+            let own = planned.map(|planned| planned.map(|(_, fetch)| fetch));
+            // Plans, not layouts: an element the shader does not read
+            // changes nothing.
+            // The entries' plan is recorded where they are made
+            // (`entries_of`); only entries a test seeds take this one's.
+            let same = *draws.plans.entry(key).or_insert_with(|| own.clone()) == own;
+            let said = draws.layout_said(&entries, numbered);
+            let plan_changed = (!same).then(|| PlanChanged {
+                entries: draws.layouts.get(&key).copied().flatten(),
+                pipeline: numbered,
+            });
+            (said, plan_changed)
         };
+        number = Some((described, plan_changed));
+        let fetch = fetch_facts(entries.0.fetch.as_ref());
         let line = draw_line(Ok(&entries.0), Ok(&entries.1));
         let geometry = geometry(&entries, state);
         let line = match geometry {
@@ -632,10 +648,10 @@ fn elements(layout: Option<&(usize, InputLayout)>) -> Option<&[InputElement]> {
     }
 }
 
-/// What the `planned` fetch reads, for the GPU side; none for a shader
-/// with no fetch or a plan refused.
-fn fetch_facts(planned: Option<&Planned<'_>>) -> Option<FetchFacts> {
-    let Some(Ok((_, fetch))) = planned else {
+/// What the vertex entry's `fetch` reads, for the GPU side; none for an
+/// entry that does not fetch: no fetch, or its plan or scan refused.
+fn fetch_facts(fetch: Option<&Result<Fetch, InputRefusal>>) -> Option<FetchFacts> {
+    let Some(Ok(fetch)) = fetch else {
         return None;
     };
     let inputs = fetch.inputs.iter().map(|input| {
@@ -762,20 +778,15 @@ impl Descriptions for Described {
         make: &mut dyn FnMut(&DrawPipeline<'_>) -> Result<usize, String>,
     ) -> Result<usize, String> {
         // Copied out, so the host compiles with the lock free.
-        let (entries, state, fetch) = {
+        let (entries, state) = {
             let draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
             let described = draws
                 .descriptions
                 .get(description)
                 .ok_or_else(|| format!("no description {description}"))?;
-            let key = Arc::as_ptr(&described.entries) as usize;
-            let fetch = draws.plans.get(&key).cloned().flatten();
-            (
-                Arc::clone(&described.entries),
-                described.state.clone(),
-                fetch,
-            )
+            (Arc::clone(&described.entries), described.state.clone())
         };
+        let fetch = fetch_facts(entries.0.fetch.as_ref());
         let carried = state
             .carried
             .as_ref()
@@ -793,8 +804,16 @@ impl Descriptions for Described {
 
 /// The vertex and pixel entries of a pipeline's code drawing with `state`
 /// and the number of its description, or the line on why they are not
-/// made.
-fn entries_of(vertex: Blob, pixel: Blob, state: &State) -> Result<(Arc<Entries>, usize), String> {
+/// made. Entries are made with the numbered input `layout` of the first
+/// pipeline of their code, and its plan and number are kept with them under
+/// the same lock, so a pipeline made at once on another thread cannot claim
+/// them.
+fn entries_of(
+    vertex: Blob,
+    pixel: Blob,
+    layout: Option<&(usize, InputLayout)>,
+    state: &State,
+) -> Result<(Arc<Entries>, usize), String> {
     let targets = &state.targets;
     let code = title_bytes(vertex.address, vertex.len).zip(title_bytes(pixel.address, pixel.len));
     let (vertex, pixel) = code.ok_or("draw entries: no readable code")?;
@@ -804,14 +823,22 @@ fn entries_of(vertex: Blob, pixel: Blob, state: &State) -> Result<(Arc<Entries>,
     })?;
     let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
     let key = (vertex, pixel, targets.clone());
+    let fresh = !draws.entries.contains_key(&key);
+    // Not keyed on the layout (design vertex-fetch.md F3): the entries are
+    // made with the first one seen, and no description renumbers.
     let entries = draws.entries.entry(key).or_insert_with_key(|(v, p, _)| {
-        // The layout reaches the entries in vertex fetch 7a.
-        match draw_entries(v, p, &formats, None) {
+        match draw_entries(v, p, &formats, layout.map(|(_, layout)| layout)) {
             (Ok(vertex), Ok(pixel)) => Ok(Arc::new(entries(vertex, pixel))),
             (vertex, pixel) => Err(draw_line(vertex.as_ref(), pixel.as_ref())),
         }
     });
     let entries = entries.clone()?;
+    if fresh {
+        let at = Arc::as_ptr(&entries) as usize;
+        let plan = planned(&entries.0.inputs, layout).map(|planned| planned.map(|(_, f)| f));
+        draws.plans.insert(at, plan);
+        draws.layouts.insert(at, layout.map(|(n, _)| *n));
+    }
     let number = draws.number(&entries, state);
     Ok((entries, number))
 }
@@ -975,13 +1002,22 @@ pub(crate) mod tests {
     /// [`described_stream`] with its own `code`, so a test whose streams
     /// change what is said of the entries shares them with no other.
     fn described_with(code: &'static [u8], depth: u32) -> Vec<u8> {
+        described_reading(code, Ok(None), depth)
+    }
+
+    /// [`described_with`] whose vertex entry reads `inputs`.
+    fn described_reading(
+        code: &'static [u8],
+        inputs: Result<Option<VertexInputs>, InputRefusal>,
+        depth: u32,
+    ) -> Vec<u8> {
         let entry = DrawEntry {
             hlsl: "entry".to_string(),
             stops: Vec::new(),
             stop_names: Vec::new(),
             handed_on: vec![HANDED_ON],
             user_sgprs: Err(LaunchRefusal::NotRead),
-            inputs: Ok(None),
+            inputs,
             fetch: None,
         };
         let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1463,6 +1499,59 @@ pub(crate) mod tests {
         );
     }
 
+    static PLANNED_CODE: [u8; 8] = *b"planned!";
+
+    #[test]
+    fn a_pipeline_of_another_plan_keeps_its_number_and_says_its_layouts() {
+        use anaconda_shader::input::{InputEntry, FIRST_INPUT_VGPR, R32G32B32_FLOAT};
+        const XYZ: u8 = 0x7;
+        const LATER: u32 = 16;
+        let record = InputRecord {
+            entries: vec![InputEntry {
+                register: 0,
+                used: XYZ,
+                first_vgpr: FIRST_INPUT_VGPR,
+            }],
+            vertex_id: false,
+            instance_id: false,
+        };
+        let signature = vec![SignatureElement {
+            name: "PLANNED".to_string(),
+            index: 0,
+            system_value: 0,
+            register: 0,
+            mask: XYZ,
+            used: XYZ,
+        }];
+        let name = name_buffer(b"PLANNED");
+        let unused = name_buffer(b"UNUSED");
+        let first = element_desc(&name, 0, R32G32B32_FLOAT, 0);
+        let mut more = first.clone();
+        more.extend(element_desc(&unused, 0, R32G32B32_FLOAT, LATER));
+        let moved = element_desc(&name, 0, R32G32B32_FLOAT, LATER);
+        let pipeline = |descs: &[u8]| {
+            let inputs = Ok(Some((record.clone(), signature.clone())));
+            let mut stream = described_reading(&PLANNED_CODE, inputs, 0);
+            let count = (descs.len() / INPUT_ELEMENT_BYTES) as u32;
+            stream.extend(layout_record(descs.as_ptr() as u64, count));
+            bound(stream).expect("described")
+        };
+        let planned = pipeline(&first);
+        assert_eq!(planned.plan_changed, None);
+        // An element the shader does not read changes no plan.
+        let unread = pipeline(&more);
+        assert_eq!(unread.plan_changed, None);
+        // Another offset is another plan: the same number, both layouts.
+        let other = pipeline(&moved);
+        assert_eq!(other.description, planned.description);
+        assert_eq!(unread.description, planned.description);
+        let changed = other.plan_changed.expect("another plan");
+        assert!(changed.entries.is_some() && changed.pipeline.is_some());
+        assert_ne!(changed.entries, changed.pipeline);
+        // The first plan's pipelines are still not changed.
+        assert_eq!(pipeline(&first).plan_changed, None);
+    }
+
     #[test]
     fn the_draw_line_joins_a_fetching_shaders_inputs_to_its_layout() {
         use anaconda_shader::input::{
@@ -1517,7 +1606,8 @@ pub(crate) mod tests {
             inputs_said(planned(inputs, layout).as_ref(), layout)
         }
         fn facts(inputs: &Inputs, layout: Option<&(usize, InputLayout)>) -> Option<FetchFacts> {
-            fetch_facts(planned(inputs, layout).as_ref())
+            let fetch = planned(inputs, layout).map(|p| p.map(|(_, fetch)| fetch));
+            fetch_facts(fetch.as_ref())
         }
         assert_eq!(
             said(&inputs, Some(&(3, Ok(elements.clone())))).unwrap(),

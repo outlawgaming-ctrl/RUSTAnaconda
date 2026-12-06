@@ -26,11 +26,14 @@
 //!   refuses the draw ([`Unresolved::Memory`]). With no root view the
 //!   launch block is bound as memory under a region of 0 dwords, so every
 //!   read stops its lane.
-//! - At a fetching description's first made draw, vertex 0 of the buffer
-//!   its plan reads is logged decoded by the plan, read from title memory
-//!   without the title's ordering (design vertex-fetch.md F4,
-//!   [`anaconda_memory::list::resolve::vertex_line`]). Nothing else reads
-//!   the buffer yet, and no draw is dropped for it.
+//! - A draw whose pipeline's fetch plan is not its description's entries'
+//!   is dropped ([`Unresolved::LayoutChanged`], design vertex-fetch.md
+//!   F3), logged once a description with both input layouts. Until vertex
+//!   fetch 7b writes the buffer header, every draw of a fetching
+//!   description is dropped too ([`Unresolved::VertexBuffer`]); at its
+//!   first, vertex 0 of the buffer its plan reads is logged decoded by the
+//!   plan, read from title memory without the title's ordering (F4,
+//!   [`anaconda_memory::list::resolve::vertex_line`]).
 //! - Each draw's launch block and `stops` buffers are pieces of two rings
 //!   mapped for the CPU: the launch ring in an upload heap, the stop ring
 //!   in a custom write-back heap the GPU writes as a UAV, zeroed on the CPU
@@ -46,12 +49,13 @@ use anaconda_memory::list::barrier::{
 };
 use anaconda_memory::list::replay::{Barrier, Draw, Unresolved};
 use anaconda_memory::list::resolve::{
-    fetch_view, launch_sgprs, made_line, placeholder, resource_description, stops_reached,
-    target_refusal, vertex_line, DrawFacts,
+    fetch_refusal, fetch_view, launch_sgprs, made_line, placeholder, resource_description,
+    stops_reached, target_refusal, vertex_line, DrawFacts,
 };
 use anaconda_memory::list::target::{
     Target, TargetKind, TargetView, DSV_TEXTURE2D, DSV_TEXTURE2DARRAY, RTV_TEXTURE2D,
 };
+use anaconda_memory::list::PlanChanged;
 use anaconda_memory::Descriptions;
 use anaconda_pipeline::launch::SourceKind;
 use anaconda_shader::{draw_launch, Region};
@@ -391,6 +395,37 @@ impl DrawResolver {
 }
 
 impl DrawResolver {
+    /// Logs, once a description, why its draw made with a pipeline of
+    /// `facts` is dropped for its fetch ([`fetch_refusal`]): both input
+    /// layouts when its pipeline's plan is not its entries', else the
+    /// vertex-0 line.
+    fn log_fetch_refused(&self, facts: &DrawFacts, draw: &Draw) {
+        let description = draw.description;
+        // Keyed on the description alone, so a second pipeline layout of
+        // it logs nothing more.
+        let first = match draw.plan_changed {
+            Some(_) => format!("layout changed {description}"),
+            None => format!("fetch refused {description}"),
+        };
+        if !self.inner.lock().unwrap().logged.insert(first) {
+            return;
+        }
+        let line = match draw.plan_changed {
+            Some(PlanChanged { entries, pipeline }) => format!(
+                "description {description}: layout changed: entries planned with input layout {}, the pipeline's {}",
+                layout_number(entries),
+                layout_number(pipeline)
+            ),
+            None => {
+                let Some(line) = self.vertex_said(facts, draw) else {
+                    return;
+                };
+                format!("{line} (read unordered, evidence only)")
+            }
+        };
+        self.inner.lock().unwrap().log_once(line);
+    }
+
     /// The vertex-0 line of `draw`, made with a pipeline of `facts`, when
     /// its description fetches: vertex 0 of the buffer its plan reads,
     /// decoded by the plan, or why it was not read. Read without the
@@ -431,6 +466,11 @@ impl DrawResolver {
             vertex.as_deref(),
         ))
     }
+}
+
+/// An input layout's number as the layout-changed line says it.
+fn layout_number(layout: Option<usize>) -> String {
+    layout.map_or("none".to_string(), |n| n.to_string())
 }
 
 /// The dwords [`DrawResolver::log_tables`] logs at each table: one
@@ -677,6 +717,10 @@ impl Resolve for DrawResolver {
         if let Some(why) = target_refusal(&facts, draw) {
             return Err(why);
         }
+        if let Some(why) = fetch_refusal(&facts, draw) {
+            self.log_fetch_refused(&facts, draw);
+            return Err(why);
+        }
         let launch = match &facts.launch {
             Ok(launch) => launch,
             Err(why) => {
@@ -734,8 +778,6 @@ impl Resolve for DrawResolver {
             }
         };
         let made = format!("made {}", draw.description);
-        let first = !self.inner.lock().unwrap().logged.contains(&made);
-        let vertex_0 = first.then(|| self.vertex_said(&facts, draw)).flatten();
         let block = draw_launch(&sgprs, launch.prim_mask_sgpr, region);
         let [vertex, pixel, geometry] = facts.stop_slots;
         let slots = vertex + pixel + geometry;
@@ -747,9 +789,6 @@ impl Resolve for DrawResolver {
             .ok_or(Unresolved::Arguments)?;
         if inner.logged.insert(made) {
             eprintln!("[graphics] resolve: {}", made_line(draw));
-            if let Some(line) = vertex_0 {
-                eprintln!("[graphics] resolve: {line} (read unordered, evidence only)");
-            }
         }
         inner.pending.push(Pending {
             at: stops_at,

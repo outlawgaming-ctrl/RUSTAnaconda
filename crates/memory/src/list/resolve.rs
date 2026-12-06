@@ -9,8 +9,10 @@
 //! F7): the bound vertex buffer its plan reads ([`fetch_buffer`]), the
 //! title address whose region the draw reads as memory
 //! ([`memory_address`]), and vertex 0 decoded by the plan, for the log
-//! ([`vertex_line`]). No resolver writes the buffer into the launch block,
-//! checks its region or drops a draw for it yet (vertex fetch 7a, 7b).
+//! ([`vertex_line`]). Until vertex fetch 7b writes the buffer into the
+//! launch block and checks its region, every draw of a fetching
+//! description is dropped, and a draw whose pipeline's fetch plan is not
+//! its entries' is dropped by name ([`fetch_refusal`], vertex fetch 7a).
 
 use super::replay::{Draw, Unresolved};
 use super::target::Target;
@@ -109,6 +111,20 @@ pub fn fetch_buffer(facts: &DrawFacts, draw: &Draw) -> Result<Option<VertexBuffe
     fetch_view(fetch, draw)
         .map(Some)
         .map_err(|_| Unresolved::VertexBuffer)
+}
+
+/// Why `draw`, made with a pipeline of `facts`, is dropped for its fetch
+/// (design vertex-fetch.md F3, F7): [`Unresolved::LayoutChanged`] when its
+/// pipeline's plan is not its entries' ([`Draw::plan_changed`]), else
+/// [`Unresolved::VertexBuffer`] when its entries fetch at all. `None` for
+/// a draw that may be made.
+pub fn fetch_refusal(facts: &DrawFacts, draw: &Draw) -> Option<Unresolved> {
+    if draw.plan_changed.is_some() {
+        return Some(Unresolved::LayoutChanged);
+    }
+    // No resolver writes the buffer header a fetching entry reads before
+    // vertex fetch 7b, so every draw of one is dropped until then.
+    facts.fetch.is_some().then_some(Unresolved::VertexBuffer)
 }
 
 /// The view `draw` binds at the slot `fetch` reads, or why the fetch
@@ -318,8 +334,8 @@ mod tests {
     use super::super::target::fixture::{texture_desc, COLOR_FORMAT, DEPTH_FORMAT};
     use super::super::target::{TargetKind, TargetView, DSV_TEXTURE2D, RTV_TEXTURE2D};
     use super::super::view::in_resource;
-    use super::super::RootView;
     use super::super::Topology;
+    use super::super::{PlanChanged, RootView};
     use super::*;
     use anaconda_pipeline::launch::Source;
     use anaconda_pipeline::root_signature::Descriptor;
@@ -354,6 +370,7 @@ mod tests {
     fn draw(targets: Vec<Target>, depth: Option<Target>) -> Draw {
         Draw {
             description: 3,
+            plan_changed: None,
             root_signature: 1,
             views: Default::default(),
             constants: Default::default(),
@@ -743,6 +760,29 @@ mod tests {
             );
             assert_eq!(fetch_view(&plan, &d), Err(Some(refusal)), "{what}");
         }
+    }
+
+    #[test]
+    fn a_second_plan_of_one_code_pair_drops_as_layout_changed() {
+        let first = draw(Vec::new(), None);
+        let second = Draw {
+            plan_changed: Some(PlanChanged {
+                entries: Some(0),
+                pipeline: Some(1),
+            }),
+            ..first.clone()
+        };
+        let mut f = facts(Vec::new(), NO_DEPTH);
+        // Entries that fetch nothing: the first plan's draws are made.
+        assert_eq!(fetch_refusal(&f, &first), None);
+        assert_eq!(fetch_refusal(&f, &second), Some(Unresolved::LayoutChanged));
+        // Entries that fetch: dropped until the buffer header is written,
+        // and the second plan's still named for its plan.
+        f.fetch = Some(three_inputs());
+        let mut bound = first.clone();
+        bound.vertex_buffers.insert(0, BUFFER);
+        assert_eq!(fetch_refusal(&f, &bound), Some(Unresolved::VertexBuffer));
+        assert_eq!(fetch_refusal(&f, &second), Some(Unresolved::LayoutChanged));
     }
 
     #[test]

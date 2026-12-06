@@ -297,8 +297,8 @@ compiled, not run here; they run on Windows CI. Not run in the game.
   for formats 6, 16, 28 and 30 (6c, from run 116) on one slot at offsets that are multiples of
   4, and refuses by name otherwise. Compiled and unit tested, not run in
   the game.
-- **Vertex fetch (vertex fetch 6b, lowering built; no run passes a layout
-  yet).** Given the pipeline's input layout, `container::draw_entries`
+- **Vertex fetch (vertex fetch 6b, lowering built; the api passes the
+  layout from vertex fetch 7a).** Given the pipeline's input layout, `container::draw_entries`
   makes the plan, runs the scan behind the call over what the lowering
   reaches (`input::behind_call`), and lowers the vertex program with the
   fetch in place of the call at dword 0 (`lower_lane_fetching`), as
@@ -319,8 +319,17 @@ compiled, not run here; they run on Windows CI. Not run in the game.
   record whose dword 0 is not a call the fetch is lowered in place of
   (`NoCall`), keeps the entry lowered as before, stopped at dword 0 with
   `NO_CALLEE`, and the draw line adds `fetch refused:` and the name.
-  Refused inputs are said once, as the inputs' refusal. The api passes no
-  layout yet (vertex fetch 7a), so no entry fetches in a run. Compiled
+  Refused inputs are said once, as the inputs' refusal. The api passes
+  the layout of the first pipeline seen with a code pair (vertex fetch
+  7a): the entries are not keyed on it, so no description renumbers. The
+  entries keep that plan and each recorded pipeline is told whether its
+  own plan is another (`list::Pipeline::plan_changed`; plans, not
+  layouts, are compared, so an element the shader does not read changes
+  nothing). The resolver drops a draw of a pipeline of another plan as
+  `Unresolved::LayoutChanged`, logged once a description with both
+  layout numbers, and, until vertex fetch 7b writes the buffer header,
+  every draw of a fetching entry as `Unresolved::VertexBuffer`, logging
+  vertex 0 at the first (`list::resolve::fetch_refusal`). Compiled
   and unit tested on Linux; the lowered fetch against the interpreter on
   every format, in range, past the buffer and past the memory is a WARP
   test, compiled and first run on Windows CI.
