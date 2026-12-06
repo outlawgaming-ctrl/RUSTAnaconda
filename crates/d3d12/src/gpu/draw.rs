@@ -14,6 +14,7 @@ use anaconda_shader::{
 };
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
+use std::time::Instant;
 use windows::core::PCSTR;
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{
@@ -393,12 +394,14 @@ impl DrawPipelines {
             topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE(p.topology as i32),
             samples: p.samples,
         };
+        let started = Instant::now();
         let vs = self.compiled(pipeline.vertex, VERTEX_PROFILE)?;
         let gs = match pipeline.geometry {
             Some(hlsl) => Some(self.compiled(hlsl, GEOMETRY_PROFILE)?),
             None => None,
         };
         let ps = self.compiled(pipeline.pixel, PIXEL_PROFILE)?;
+        let compiled = started.elapsed();
         let made = self::pipeline(
             &self.device,
             &root,
@@ -409,6 +412,14 @@ impl DrawPipelines {
             p.state,
         )?;
         let n = self.pipelines.len();
+        // A draw waits for both: a run tells a compile stall from GPU time.
+        eprintln!(
+            "[graphics] host pipeline {n}: compiled in {} ms ({} + {} chars), made in {} ms",
+            compiled.as_millis(),
+            pipeline.vertex.len(),
+            pipeline.pixel.len(),
+            (started.elapsed() - compiled).as_millis()
+        );
         self.pipelines.push(made);
         self.made.insert(key, n);
         Ok(n)
