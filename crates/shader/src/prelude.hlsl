@@ -640,35 +640,25 @@ uint v_mbcnt_hi_u32_b32(uint lane, uint a, uint b)
 }
 
 // The half float nearest single float `bits` on the side of zero: a
-// finite value past the largest half float gives the largest. Not for a
-// NaN, nor a value not zero below the smallest normal half float.
+// finite value past the largest half float gives the largest, a value
+// below 2^-14 a half denormal, a NaN a quiet half NaN with its sign and
+// the top of its payload (anaconda_wave::vector::half_toward_zero, where
+// the two inferred cases are said).
 uint half_toward_zero(uint bits)
 {
     uint sign = (bits >> 16u) & 0x8000u;
     uint exponent = (bits >> 23u) & 0xffu;
     uint fraction = bits & 0x7fffffu;
     uint normal = ((exponent - 112u) << 10u) | (fraction >> 13u);
-    // Below 2^-14 only a zero is left.
-    uint magnitude = exponent == 0xffu ? 0x7c00u
+    // In units of 2^-24; a shift of 32 or more leaves nothing.
+    uint shift = 126u - exponent;
+    uint denormal = shift < 32u ? (0x800000u | fraction) >> shift : 0u;
+    uint magnitude = exponent == 0xffu ? (fraction != 0u ? 0x7e00u | (fraction >> 13u) : 0x7c00u)
         : exponent >= 143u ? 0x7bffu
         : exponent > 112u ? normal
+        : exponent != 0u ? denormal
         : 0u;
     return sign | magnitude;
-}
-
-// Whether single float `bits` is not zero and below 2^-14, the smallest
-// normal half float: what it packs to is the float mode's denormal field.
-bool below_normal_half(uint bits)
-{
-    uint magnitude = bits & 0x7fffffffu;
-    return magnitude != 0u && magnitude < 0x38800000u;
-}
-
-// Which half float a NaN packs to is not established, nor what the
-// denormal mode makes of a value below the smallest normal half.
-bool v_cvt_pkrtz_f16_f32_refuses(uint a, uint b)
-{
-    return is_nan(a) || is_nan(b) || below_normal_half(a) || below_normal_half(b);
 }
 
 uint v_cvt_pkrtz_f16_f32(uint a, uint b)

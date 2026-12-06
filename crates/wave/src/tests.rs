@@ -20,7 +20,7 @@ use crate::memory::{
     SELECT_MASK, SELECT_ONE, STRADDLES, STRIDE_SHIFT, SWIZZLED, SWIZZLE_ENABLE, TYPE_BITS,
 };
 use crate::scalar::{extracted, FIELD_WIDTH, MODE_ROUND, PURE, REGISTER_BITS};
-use crate::vector::{plain, COMPARES, LANEWISE, PACKED_HALF};
+use crate::vector::{plain, COMPARES, LANEWISE};
 use crate::{base_name, float, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES};
 use anaconda_rdna::{decode_wave, ErrorKind, Instruction, Modifiers, Wave};
 
@@ -713,56 +713,38 @@ fn two_singles_pack_into_half_floats_rounded_toward_zero() {
 }
 
 #[test]
-fn a_nan_or_a_value_below_the_smallest_normal_half_is_not_packed() {
-    // In either source and either half; an inactive lane's is not read.
-    for (reg, lane) in [(0, 3), (2, 3), (0, 40), (2, 63)] {
-        let mut wave = Wave64::new();
-        wave.exec = ALL_LANES;
-        fill(&mut wave, 1, |_| UNTOUCHED);
-        wave.set_vgpr(reg, lane, NAN | lane as u32);
-        let before = snapshot(&wave);
-        let stopped = run(&mut wave, &[PACK_HALVES, ENDPGM]);
-        let refused = matches!(
-            stopped,
-            Err(Error::Refused { offset: 0, refusal, .. }) if refusal == PACKED_HALF
-        );
-        assert!(refused, "v{reg} lane {lane}: {stopped:?}");
-        assert!(snapshot(&wave) == before, "v{reg} lane {lane} wrote");
-
-        wave.exec = !(1 << lane);
-        run(&mut wave, &[PACK_HALVES, ENDPGM]).unwrap();
-        expect(&wave, 1, |l| if l == lane { UNTOUCHED } else { 0 });
-    }
-    // A signalling NaN and a negative one are NaNs too. A value not zero
-    // below 2^-14 rests on the denormal mode: a single denormal, a half
-    // denormal's value, and one that packs to a zero.
-    for refused in [
-        0x7f80_0001,
-        0xffff_ffff,
-        0x0000_0001,
-        0x807f_ffff,
-        0x387f_ffff,
-        0xb380_0000,
-        0x0080_0000,
-    ] {
+fn a_nan_and_a_value_below_the_smallest_normal_half_are_packed() {
+    // NaNs keep their sign and the top of their payload, quiet; a value
+    // below 2^-14 gives a half denormal toward zero; a single denormal,
+    // and anything under 2^-24, a zero of its sign.
+    let cases = [
+        (NAN, 0x7e00),
+        (0x7f80_0001, 0x7e00),
+        (0xffff_ffff, 0xffff),
+        (0x7fc0_2000, 0x7e01),
+        (0x3800_0000, 0x0200), // 2^-15
+        (0x387f_ffff, 0x03ff), // under 2^-14: the largest half denormal
+        (0xb380_0000, 0x8001), // -2^-24, the smallest half denormal
+        (0x337f_ffff, 0x0000), // under 2^-24
+        (0x0080_0000, 0x0000), // the smallest normal single
+        (0x0000_0001, 0x0000), // a single denormal
+        (0x807f_ffff, 0x8000),
+    ];
+    for (single, half) in cases {
         for reg in [0, 2] {
             let mut wave = Wave64::new();
             wave.exec = 1;
-            wave.set_vgpr(reg, 0, refused);
-            let stopped = run(&mut wave, &[PACK_HALVES, ENDPGM]);
-            let named = matches!(
-                stopped,
-                Err(Error::Refused { refusal, .. }) if refusal == PACKED_HALF
-            );
-            assert!(named, "v{reg} {refused:#x}: {stopped:?}");
+            wave.set_vgpr(reg, 0, single);
+            run(&mut wave, &[PACK_HALVES, ENDPGM]).unwrap();
+            let shift = if reg == 0 { 0 } else { u16::BITS };
+            assert_eq!(wave.vgpr(1, 0), half << shift, "v{reg} {single:#x}");
         }
     }
 }
 
 #[test]
-fn dpp_is_refused_on_the_pack_whatever_the_wave_holds() {
-    let refusal = Refusal::Modifier("DPP on an opcode that refuses a value");
-    assert_eq!(Wave64::refusal(&decoded(PACK_HALVES_DPP)), Some(refusal));
+fn dpp_is_taken_on_the_pack_now_it_refuses_no_value() {
+    assert_eq!(Wave64::refusal(&decoded(PACK_HALVES_DPP)), None);
 }
 
 // --- A pixel shader's attributes ---------------------------------------------
