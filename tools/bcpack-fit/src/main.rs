@@ -19,9 +19,10 @@
 //! ([`solid`]); then it reads them again, a round at a time, to judge
 //! whole slot values by every block's order ([`joint`]).
 //! `copies` fits the window's differences and levels the same way, then
-//! reads the BC1 chunks twice more, on every core, for the values the
-//! encoder's copy rule rules out ([`copies`]): per channel pair, then
-//! around where they peak.
+//! reads the BC1 chunks three times more, on every core, for the values
+//! the encoder's copy rule rules out around each slot's seed or fit
+//! ([`copies`]): once to find trusted seeds other seeds rule out, then
+//! without them around the fits, then around the untrusted slots' seeds.
 //!
 //! Clean room: the tool never loads the GPL-derived reference tables the
 //! plan replaces, or the crate loaders that read them, and
@@ -301,25 +302,31 @@ fn copies_of(root: &Path) -> Result<Value, String> {
         .collect();
     let ruled = window::seed_ruled_out(&p1, &seed);
     drop((p1, p2));
-    let tally = |frame: &copies::Frame, pairs: bool| -> Result<copies::Tally, String> {
-        let shares = each_bc1_par(
-            &stores,
-            || copies::Tally::new(pairs),
-            |t, l| t.add(frame, l),
-        )?;
-        let mut tally = copies::Tally::new(pairs);
+    let tally = |frame: &copies::Frame| -> Result<copies::Tally, String> {
+        let shares = each_bc1_par(&stores, copies::Tally::new, |t, l| t.add(frame, l))?;
+        let mut tally = copies::Tally::new();
         shares.into_iter().for_each(|t| tally.merge(t));
         Ok(tally)
     };
-    // Third read: the excluded channel pairs; fourth: boxes around the
-    // most excluded ones.
-    let frame = copies::Frame::new(ruled.clone(), seeded.clone(), fitted.clone(), &fitted);
-    let counted = tally(&frame, true)?;
-    let centres = counted.centres(&fitted);
-    let frame = copies::Frame::new(ruled, seeded, fitted, &centres);
-    let boxed = tally(&frame, false)?;
+    // Third read: which trusted seeds other seeds rule out.
+    let frame = copies::Frame::new(ruled.clone(), seeded.clone(), fitted.clone(), &fitted, &[]);
+    let distrusted = tally(&frame)?.distrusted();
+    let gone: Vec<usize> = distrusted.iter().map(|d| d.0).collect();
+    // Fourth: around the fits without them; fifth: around the seeds.
+    let frame = copies::Frame::new(
+        ruled.clone(),
+        seeded.clone(),
+        fitted.clone(),
+        &fitted,
+        &gone,
+    );
+    let mut copies = tally(&frame)?.report(&frame, |_| true);
+    let frame = copies::Frame::new(ruled, seeded.clone(), fitted, &seeded, &gone);
+    let by_seed = tally(&frame)?.report(&frame, |s| !frame.trusted(s));
+    copies["distrusted"] = json!(distrusted);
+    copies["by_seed"] = by_seed["slots"].clone();
     Ok(json!({
-        "copies": boxed.report(&frame, &counted),
+        "copies": copies,
         "reading": {
             "stores": reading.stores,
             "refused": reading.refused,
@@ -719,6 +726,8 @@ mod tests {
         assert_eq!(row["centre"], row["seed"]);
         // At least: block 0 is not zero, block 1 is not block 0.
         assert!(row["events"][0].as_u64().unwrap() >= 2);
+        assert_eq!(r["copies"]["distrusted"], json!([]));
+        assert_eq!(r["copies"]["by_seed"], json!([]));
     }
 
     /// The clean room's guard: no source file of this tool may name the
