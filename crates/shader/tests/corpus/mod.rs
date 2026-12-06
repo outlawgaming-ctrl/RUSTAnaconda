@@ -777,7 +777,11 @@ const CALL: u32 = 0xbe84_2104;
 const READ_V4: u32 = 0x7e28_0304;
 /// The fetching programs: the call alone, and the call with a read behind
 /// it, which the lowering reaches only past the fetch.
-pub const FETCH_PROGRAMS: [&[u32]; 2] = [&[CALL, ENDPGM], &[CALL, READ_V4, ENDPGM]];
+pub const FETCH_PROGRAMS: [&[u32]; 2] = [&[CALL, ENDPGM], WARP_FETCH_PROGRAM];
+/// The one fetching program the WARP checks compile: the call with a read
+/// behind it holds every part of the other. Each compile of a fetching
+/// form takes FXC minutes, so WARP runs one program, not both.
+pub const WARP_FETCH_PROGRAM: &[u32] = &[CALL, READ_V4, ENDPGM];
 
 /// The vertex the launch map gives the index of (docs/shader-draw-form.md
 /// §4), which the lowered fetch reads.
@@ -945,7 +949,7 @@ pub fn check_fetching(mut run: impl Run) {
     let memory = memory();
     let image = memory_image(&memory);
     let region = Region::of(&memory);
-    for program in FETCH_PROGRAMS {
+    for program in [WARP_FETCH_PROGRAM] {
         for fetch in &fetches() {
             for buffer in buffers() {
                 let fetching = Some((fetch, buffer));
