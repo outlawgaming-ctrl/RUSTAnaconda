@@ -238,6 +238,10 @@ impl<R: Resolve + ?Sized> Resolve for Arc<R> {
         (**self).arguments(draw)
     }
 
+    fn image_heap(&self) -> Option<ID3D12DescriptorHeap> {
+        (**self).image_heap()
+    }
+
     fn ran(&self) -> u64 {
         (**self).ran()
     }
