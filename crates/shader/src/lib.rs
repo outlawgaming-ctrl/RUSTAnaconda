@@ -266,6 +266,8 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     }
     let mut program = String::from(PRELUDE);
     program += &emitter.tables;
+    let (float_state, float_unit) = float_unit(&emitter.float_ops);
+    program += &float_state;
     for (at, reached) in cases {
         let _ = write!(
             program,
@@ -273,9 +275,14 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
             reached.case.text
         );
     }
+    program += &float_unit;
     program += RUN_START;
     for at in cases.keys() {
         let _ = writeln!(program, "case {at}u:\nnext = at_{at}();\nbreak;");
+    }
+    program += "}\n";
+    if !emitter.float_ops.is_empty() {
+        program += FLOAT_STEP;
     }
     program += RUN_END;
 
@@ -359,9 +366,63 @@ uint2 next = uint2(pc, NO_CASE);
 {
 ";
 
-/// The run after the last case: how it ended, for [`Lowered::outcome`].
-const RUN_END: &str = "}
-pc = next.x;
+/// After a case that gathered a float opcode's operands: the float unit
+/// gives the values and the case runs again, on the same step.
+const FLOAT_STEP: &str = "if (float_wanted != 0u)
+{
+float_unit();
+steps--;
+}
+";
+
+/// The float unit of a program whose float opcodes are `ops`: each is
+/// called once, here, for every case that runs it. A case's first run
+/// gathers each active lane's operands and names its opcode; the unit
+/// gives each of those lanes its value and refusal; the case's second run
+/// reads them (`float_given`) and commits. Its state, which the cases
+/// use, then the unit; both empty for no opcodes.
+fn float_unit(ops: &[&str]) -> (String, String) {
+    if ops.is_empty() {
+        return (String::new(), String::new());
+    }
+    let state = "
+static uint float_wanted = 0u;
+static bool float_given = false;
+static uint2 float_lanes = uint2(0u, 0u);
+static uint float_in[3 * HELD];
+static uint float_out[HELD];
+static uint float_why[HELD];
+"
+    .to_string();
+    let mut text = String::from(
+        "
+void float_unit()
+{
+uint op = float_wanted;
+float_wanted = 0u;
+[loop] for (uint lane = 0u; lane < HELD; lane++)
+{
+if (lane_bit(float_lanes, lane))
+{
+uint a = float_in[lane];
+uint b = float_in[HELD + lane];
+uint c = float_in[2u * HELD + lane];
+uint why = 0u;
+uint value = 0u;
+[forcecase] switch (op)
+{
+",
+    );
+    for (number, op) in (1..).zip(ops) {
+        let _ = writeln!(text, "case {number}u:\nvalue = {op}(a, b, c, why);\nbreak;");
+    }
+    text += "default:\nbreak;\n}\nfloat_out[lane] = value;\nfloat_why[lane] = why;\n}\n}\nfloat_lanes = uint2(0u, 0u);\nfloat_given = true;\n}\n";
+    (state, text)
+}
+
+/// The run after the last case and the float step: how it ended, for
+/// [`Lowered::outcome`].
+const RUN_END: &str = "pc = next.x;
 stop = next.y;
 }
 }
@@ -609,7 +670,10 @@ mod tests {
         // The third source with its modifiers; the clamp after the sum.
         assert!(hlsl.contains("uint c = float_modified(ld("), "{hlsl}");
         assert!(hlsl.contains(", true, true);"));
-        assert!(hlsl.contains("uint value = v_fma_f32(a, b, c, why);"));
+        // Each float opcode is called once, in the float unit.
+        assert_eq!(hlsl.matches("value = v_fma_f32(a, b, c, why);").count(), 1);
+        assert_eq!(hlsl.matches("value = v_add_f32(a, b, c, why);").count(), 1);
+        assert_eq!(hlsl.matches("float_unit();").count(), 1);
         assert!(hlsl.contains("value = float_clamp(value, why);"));
         assert_eq!(hlsl.matches("float_clamp(value, why)").count(), 1);
         assert!(hlsl.contains("if (float_compare(1u, a, b, why))"));

@@ -237,6 +237,12 @@ pub(crate) struct Emitter<'a> {
     fetching: Option<&'a fetch::Fetch>,
     /// Whether the fetch was lowered in place of the call.
     pub(crate) fetches: bool,
+    /// The float opcodes the float unit runs, numbered from 1 by place
+    /// ([`float_unit`]).
+    pub(crate) float_ops: Vec<&'static str>,
+    /// The float opcode, by number, the case being made asks the float
+    /// unit for.
+    float_pass: Option<usize>,
 }
 
 impl<'a> Emitter<'a> {
@@ -254,6 +260,8 @@ impl<'a> Emitter<'a> {
             approximate: Vec::new(),
             fetching: None,
             fetches: false,
+            float_ops: Vec::new(),
+            float_pass: None,
         }
     }
 
@@ -360,6 +368,7 @@ impl<'a> Emitter<'a> {
         }
         self.cost.instructions += 1;
         let name = base_name(inst.info.name);
+        self.float_pass = None;
         let body = match inst.encoding {
             Encoding::Sopp => return self.control(at, inst, name, next, successors),
             Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => scalar(inst, name),
@@ -399,15 +408,19 @@ impl<'a> Emitter<'a> {
     ) -> String {
         successors.push(next);
         let advance = format!("go = {next}u;\n");
-        if body.refusals.is_empty() {
-            return format!("{}{}{advance}", body.compute, body.commit);
-        }
-        let mut text = format!("uint refused = 0u;\n{}", body.compute);
+        let mut tail = String::new();
         for (number, refusal) in (1..).zip(body.refusals) {
             let stop = self.stop(refused(at, inst, refusal));
-            text += &format!("if (refused == {number}u)\n{{\n{stop}}}\nelse ");
+            tail += &format!("if (refused == {number}u)\n{{\n{stop}}}\nelse ");
         }
-        text + &format!("\n{{\n{}{advance}}}\n", body.commit)
+        tail += &format!("\n{{\n{}{advance}}}\n", body.commit);
+        let text = format!("uint refused = 0u;\n{}", body.compute);
+        if let Some(number) = self.float_pass.take() {
+            // The first run only gathers the lanes' operands: the case runs
+            // again, on the same step, with the float unit's values.
+            return format!("{text}if (float_given)\n{{\nfloat_given = false;\n{tail}}}\nelse\n{{\nfloat_wanted = {number}u;\n}}\n");
+        }
+        text + &tail
     }
 
     /// The statement that stops the wave for `reason`.
@@ -705,8 +718,19 @@ impl<'a> Emitter<'a> {
                 } else {
                     ""
                 };
+                // One call of each float opcode in the program, in the
+                // float unit: FXC inlines every call, and run 128's 17
+                // inlined fused multiply-adds took 10 s to compile.
+                let number = match self.float_ops.iter().position(|op| *op == name) {
+                    Some(place) => place + 1,
+                    None => {
+                        self.float_ops.push(base_name(inst.info.name));
+                        self.float_ops.len()
+                    }
+                };
+                self.float_pass = Some(number);
                 format!(
-                    "uint c = {c};\nuint why;\nuint value = {name}(a, b, c, why);\n{clamp}{}if (why == 0u)\n{{\n{}}}\n",
+                    "uint c = {c};\nuint why = 0u;\nuint value = 0u;\nif (float_given)\n{{\nvalue = float_out[lane];\nwhy = float_why[lane];\n}}\nelse\n{{\nfloat_in[lane] = a;\nfloat_in[HELD + lane] = b;\nfloat_in[2u * HELD + lane] = c;\nfloat_lanes |= lane_mask(lane);\n}}\n{clamp}{}if (why == 0u)\n{{\n{}}}\n",
                     float_refusal(&float.stops(clamps(inst))),
                     result("value")
                 )
