@@ -281,8 +281,9 @@ fn window_of(root: &Path) -> Result<Value, String> {
 }
 
 /// Fits the window's differences and levels (two passes, as `window`),
-/// then counts the values the copy rule rules out around each slot's
-/// trusted seed or fit (a third pass, on every core).
+/// then counts the values the copy rule rules out: per channel pair, then
+/// around each slot's trusted seed or most excluded pairs (two more
+/// passes, on every core).
 fn copies_of(root: &Path) -> Result<Value, String> {
     let (stores, reading) = open_stores(root)?;
     let seed = Window::from_json(window::SEED)?;
@@ -292,18 +293,32 @@ fn copies_of(root: &Path) -> Result<Value, String> {
     let mut p2 = window::Pass2::new(&p1, &seed);
     each_bc1(&stores, |l, h| p2.add(l, h))?;
     let first = clock.elapsed().as_secs_f64();
-    let seeded = (0..WINDOW_SLOTS)
+    let seeded: Vec<_> = (0..WINDOW_SLOTS)
         .map(|s| seed.fitted[s].then(|| seed.slots[s].map(usize::from)))
         .collect();
-    let fitted = (0..WINDOW_SLOTS)
+    let fitted: Vec<_> = (0..WINDOW_SLOTS)
         .map(|s| (p1.blocks[s] != [0, 0]).then(|| window::fit(&p2, s).value()))
         .collect();
-    let frame = copies::Frame::new(window::seed_ruled_out(&p1, &seed), seeded, fitted);
-    let shares = each_bc1_par(&stores, copies::Tally::new, |t, l| t.add(&frame, l))?;
-    let mut tally = copies::Tally::new();
-    shares.into_iter().for_each(|t| tally.merge(t));
+    let ruled = window::seed_ruled_out(&p1, &seed);
+    let tally = |frame: &copies::Frame, pairs: bool| -> Result<copies::Tally, String> {
+        let shares = each_bc1_par(
+            &stores,
+            || copies::Tally::new(pairs),
+            |t, l| t.add(frame, l),
+        )?;
+        let mut tally = copies::Tally::new(pairs);
+        shares.into_iter().for_each(|t| tally.merge(t));
+        Ok(tally)
+    };
+    // Third read: the excluded channel pairs; fourth: boxes around the
+    // most excluded ones.
+    let frame = copies::Frame::new(ruled.clone(), seeded.clone(), fitted.clone(), &fitted);
+    let counted = tally(&frame, true)?;
+    let centres = counted.centres(&fitted);
+    let frame = copies::Frame::new(ruled, seeded, fitted, &centres);
+    let boxed = tally(&frame, false)?;
     Ok(json!({
-        "copies": tally.report(&frame),
+        "copies": boxed.report(&frame, &counted),
         "reading": {
             "stores": reading.stores,
             "refused": reading.refused,
