@@ -148,6 +148,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "Where frames are shown: a window, borderless full screen, or none (headless; the frame event runs on the clock).",
     },
     Switch {
+        name: "ANACONDA_WINDOW_FOCUS",
+        kind: Kind::Setup,
+        default: Default::Flag(false),
+        doc: "1: the title's window takes the focus when shown, for a person working in it. Off (the default), it never activates: runs stay in the background.",
+    },
+    Switch {
         name: "ANACONDA_PRESENTER",
         kind: Kind::Compare { delete_in_step: 3 },
         default: Default::Choice(&["d3d12", "cpu"]),
