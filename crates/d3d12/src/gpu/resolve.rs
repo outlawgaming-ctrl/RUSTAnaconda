@@ -489,9 +489,10 @@ fn layout_number(layout: Option<usize>) -> String {
     layout.map_or("none".to_string(), |n| n.to_string())
 }
 
-/// The dwords [`DrawResolver::log_tables`] logs at each table: one
-/// descriptor of the first shader-visible heap (32 bytes).
-const TABLE_LOGGED_DWORDS: usize = 8;
+/// The dwords [`DrawResolver::log_tables`] logs at each table: four
+/// descriptors of the first shader-visible heap (32 bytes each), as far
+/// as the first shaders load from a table (0x40, run 122).
+const TABLE_LOGGED_DWORDS: usize = 32;
 
 impl Inner {
     /// How many host textures were made, or tried, for the title resource
