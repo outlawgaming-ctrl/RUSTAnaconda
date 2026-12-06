@@ -410,14 +410,16 @@ fn log_refused(description: usize, why: Unresolved) {
     }
 }
 
-/// Draws refused between two [`log_totals`] lines.
-const TOTALS_EVERY: u64 = 16384;
+/// Refusals between two [`log_totals`] lines. Run 164 dropped 11,008
+/// draws and refused 6,827 barrier records, under one line each at 16384.
+const TOTALS_EVERY: u64 = 2048;
 
-/// Adds `new` to the run's `refused` draws and, each time the total
-/// passes a multiple of [`TOTALS_EVERY`], logs every reason's count, most
-/// first, with the [`Unresolved::State`] ones split by kind: which gap
-/// drops the most draws (run 140: 75,778 dropped, each reason logged once).
-fn log_totals(refused: &mut Tally, new: &Tally) {
+/// Adds `new` to the run's `refused` `what` (draws or barrier records)
+/// and, each time the total passes a multiple of [`TOTALS_EVERY`], logs
+/// every reason's count, most first, with the [`Unresolved::State`] ones
+/// split by kind: which gap drops the most draws (run 140: 75,778 dropped,
+/// each reason logged once).
+fn log_totals(what: &str, refused: &mut Tally, new: &Tally) {
     let before = refused.total();
     refused.merge(new);
     if refused.total() / TOTALS_EVERY == before / TOTALS_EVERY {
@@ -433,11 +435,11 @@ fn log_totals(refused: &mut Tally, new: &Tally) {
         .iter()
         .zip(&STATE_REFUSED)
         .map(|(name, n)| (name, n.load(Ordering::Relaxed)))
-        .filter(|&(_, n)| n != 0)
+        .filter(|&(_, n)| n != 0 && what == "draws")
         .map(|(name, n)| format!("{name} {n}"))
         .collect();
     eprintln!(
-        "[graphics] replay: draws refused so far {}: {}; State by kind: {}",
+        "[graphics] replay: {what} refused so far {}: {}; State by kind: {}",
         refused.total(),
         reasons.join(", "),
         state.join(", ")
@@ -474,6 +476,8 @@ pub struct Replayer {
     logged: HashSet<String>,
     /// Draws refused so far in the run, by reason, for [`log_totals`].
     refused: Tally,
+    /// Barrier records refused so far in the run, by reason.
+    barriers_refused: Tally,
 }
 
 impl Replayer {
@@ -489,6 +493,7 @@ impl Replayer {
             gpu,
             logged: HashSet::new(),
             refused: Tally::default(),
+            barriers_refused: Tally::default(),
         })
     }
 
@@ -521,7 +526,12 @@ impl Replayer {
             ..
         } = recorder;
         self.log_new(&executed);
-        log_totals(&mut self.refused, &executed.draws_refused);
+        log_totals("draws", &mut self.refused, &executed.draws_refused);
+        log_totals(
+            "barrier records",
+            &mut self.barriers_refused,
+            &executed.barriers_refused,
+        );
         let result = match (failed, list) {
             // The begin failed, so no list is open and nothing was made.
             (Some(e), _) => Err(e),
