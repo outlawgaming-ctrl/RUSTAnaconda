@@ -420,6 +420,52 @@ pub const FLOWS: &[&[u32]] = &[
         0x8000_0401,
         ENDPGM,
     ],
+    // Indexed lane loads through a structured descriptor of the worlds'
+    // memory: s1 = 0x100001 (stride 16), s2 = 48 records and s3 =
+    // 0x1014fac (OOB_SELECT 0). Each lane's index is v_and_b32 v1, 0x3f,
+    // v0 (records 48 to 63 out of range) and its offset v_and_b32 v2,
+    // 0x1c, v0 (bytes past the stride out of range); then
+    // buffer_load_dwordx4 v[4:7], v1, s[0:3], 0 idxen and
+    // buffer_load_dwordx2 v[8:9], v[1:2], s[0:3], 0 idxen offen offset:4.
+    &[
+        0xbe80_03ff,
+        0xffff_ff00,
+        0xbe81_03ff,
+        0x0010_0001,
+        0xbe82_03b0,
+        0xbe83_03ff,
+        0x0101_4fac,
+        0x3602_00ff,
+        0x0000_003f,
+        0x3604_00ff,
+        0x0000_001c,
+        0xe038_2000,
+        0x8000_0401,
+        0xe034_3004,
+        0x8000_0801,
+        ENDPGM,
+    ],
+    // The same through OOB_SELECT 1 (s3 = 0x11014fac) and 64 records, so
+    // only the index is checked and the last records' dwords lie past the
+    // memory.
+    &[
+        0xbe80_03ff,
+        0xffff_ff00,
+        0xbe81_03ff,
+        0x0010_0001,
+        0xbe82_03c0,
+        0xbe83_03ff,
+        0x1101_4fac,
+        0x3602_00ff,
+        0x0000_003f,
+        0x3604_00ff,
+        0x0000_001c,
+        0xe038_2000,
+        0x8000_0401,
+        0xe034_3004,
+        0x8000_0801,
+        ENDPGM,
+    ],
     // 64-bit results onto their own sources: s_and_b64 s[4:5], s[4:5],
     // s[6:7]; s_lshl_b64 s[6:7], s[6:7], s2; s_not_b64 s[8:9], s[8:9].
     &[0x8784_0604, 0x8f86_0206, 0xbe88_0808, ENDPGM],

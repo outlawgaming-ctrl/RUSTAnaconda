@@ -43,7 +43,7 @@
 //! The other float opcodes (the legacy ones, the transcendentals,
 //! `v_cmp_class_f32`, half and double floats), the omod modifier, 16- and
 //! 64-bit vector operations, memory other than a scalar buffer load and
-//! the vertex fetch `buffer_load_dwordx3`/`x4` ([`memory`]) and a
+//! the lane loads `buffer_load_dword` to `x4` ([`memory`]) and a
 //! point- or bilinear-filtered `image_sample` of a 2D image the wave is given
 //! ([`image`]), and SDWA are refused for now.
 //!

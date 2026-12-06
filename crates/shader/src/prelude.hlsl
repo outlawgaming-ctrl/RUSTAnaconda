@@ -137,6 +137,67 @@ uint2 buffer_dword(uint4 buffer, uint2 at)
     return inside ? loaded : uint2(0u, 0u);
 }
 
+// Why an indexed lane load does not read through the descriptor at SGPR
+// `first`, numbered as its refusal (the REFUSED_ constants, from
+// emit.rs's INDEXED_REFUSALS); 0 when it reads
+// (anaconda_wave::memory::indexed).
+uint indexed_refusal(uint first)
+{
+    uint high = ld(first + 1u);
+    uint format = ld(first + 3u);
+    uint mode = (format & OOB_SELECT_BITS) >> OOB_SELECT_SHIFT;
+    bool strided = ((high >> STRIDE_SHIFT) & STRIDE_BITS) != 0u;
+    bool checked = mode == OOB_SELECT_WITH_OFFSET || mode == OOB_SELECT_STRUCTURED
+        || (mode == OOB_SELECT_RAW && !strided);
+    return (format & TYPE_BITS) != 0u ? REFUSED_NOT_BUFFER
+        : (high & SWIZZLE_ENABLE) != 0u ? REFUSED_SWIZZLED
+        : (format & ADD_TID_ENABLE) != 0u ? REFUSED_ADD_TID
+        : checked ? 0u : REFUSED_OOB_MODE;
+}
+
+// Bits in half a dword.
+static const uint HALF_DWORD_BITS = 16u;
+
+// `a` times a stride below 2^14 (STRIDE_BITS), as a pair: two products of
+// half of `a` each, as a uint has no 64-bit product.
+uint2 times_stride(uint a, uint stride)
+{
+    uint high = (a >> HALF_DWORD_BITS) * stride;
+    uint low = (a & ((1u << HALF_DWORD_BITS) - 1u)) * stride;
+    return add_pair(uint2(high << HALF_DWORD_BITS, high >> HALF_DWORD_BITS), low);
+}
+
+// What indexed_dword's y gives for an out-of-range dword it does not read
+// as 0: its channel select is 1, or (OOB_SELECT 3) it straddles
+// num_records bytes.
+static const uint LOADED_SELECTS_ONE = 2u;
+static const uint LOADED_STRADDLES = 3u;
+
+// Dword `i` of an indexed lane load, at byte `offset` (a pair) of record
+// `index` of the buffer at SGPR `first`: y 1 when it is read, 0 when the
+// memory does not give it, LOADED_STRADDLES or LOADED_SELECTS_ONE when it
+// is out of range and refused; an out-of-range dword otherwise reads 0
+// (anaconda_wave::memory::Indexed).
+uint2 indexed_dword(uint first, uint index, uint2 offset, uint i)
+{
+    uint high = ld(first + 1u);
+    uint stride = (high >> STRIDE_SHIFT) & STRIDE_BITS;
+    uint records = ld(first + 2u);
+    uint format = ld(first + 3u);
+    uint mode = (format & OOB_SELECT_BITS) >> OOB_SELECT_SHIFT;
+    bool past_stride = offset.y != 0u || offset.x >= stride;
+    bool past_bytes = offset.y != 0u || offset.x > records || records - offset.x < DWORD_BYTES;
+    bool out_of_range = mode == OOB_SELECT_RAW ? past_bytes
+        : index >= records || (mode == OOB_SELECT_WITH_OFFSET && past_stride);
+    uint2 at = add_pair(times_stride(index, stride), offset.x);
+    at.y += offset.y;
+    uint2 loaded = buffer_dword(uint4(ld(first), high & BASE_HIGH, 1u, 0u), at);
+    bool straddles = mode == OOB_SELECT_RAW && offset.y == 0u && offset.x < records;
+    bool one = ((format >> (i * SELECT_BITS)) & SELECT_MASK) == SELECT_ONE;
+    uint refused_y = straddles ? LOADED_STRADDLES : one ? LOADED_SELECTS_ONE : 1u;
+    return out_of_range ? uint2(0u, refused_y) : loaded;
+}
+
 // Whether a lane is active that the wave was neither launched with nor
 // has as a helper (docs/shader-draw-form.md §11.2): one past the lanes
 // the state holds and outside their quads (see emit.rs,
