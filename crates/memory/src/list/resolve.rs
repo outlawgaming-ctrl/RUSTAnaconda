@@ -23,6 +23,7 @@ use anaconda_pipeline::{overwrites_all, Blend};
 use anaconda_texture::{Description, DESCRIPTION_BYTES};
 use anaconda_wave::fetch::{Buffer, BufferRefusal, FLOAT_BYTES};
 use anaconda_wave::image::ImageSite;
+use anaconda_wave::memory::widened;
 use std::sync::Arc;
 
 /// DXGI_FORMAT_UNKNOWN: no depth target.
@@ -309,17 +310,6 @@ pub fn launch_sgprs(launch: &Launch, draw: &Draw) -> Result<Filled, Unresolved> 
     Ok((sgprs, memory))
 }
 
-/// The 4 GiB window the `len` bytes at `base` lie in, where a wave reads
-/// a 32-bit address: every scalar-load base in the title's shaders is one
-/// launch SGPR with a high half of 0 (run 108's survey), while the
-/// descriptors the title writes hold full bases (run 123). `None` when
-/// the region crosses a window, or is empty.
-pub fn low_window(base: u64, len: u64) -> Option<u64> {
-    let window = |address: u64| address >> u32::BITS << u32::BITS;
-    let last = base.checked_add(len.checked_sub(1)?)?;
-    (window(base) == window(last)).then_some(window(base))
-}
-
 /// The bytes of a T#.
 pub const T_BYTES: u64 = 32;
 
@@ -345,10 +335,7 @@ pub fn image_address(sgprs: &[(u8, u32)], site: ImageSite, base: u64, len: u64) 
     };
     let full = (u64::from(high) << u32::BITS | u64::from(launched(site.sgpr)))
         .checked_add(u64::from(site.offset))?;
-    let address = match full >> u32::BITS {
-        0 => full | low_window(base, len)?,
-        _ => full,
-    };
+    let address = widened(full, base);
     // The wave's scalar load refuses an address off a dword; the host reads
     // the T# as dwords.
     let inside = address % 4 == 0
@@ -901,17 +888,6 @@ mod tests {
             launch_sgprs(&launch, &d),
             Ok((vec![(8, 0x1000), (9, 0), (10, 0x2e7f_0020)], Some(0x1000)))
         );
-    }
-
-    #[test]
-    fn a_low_window_is_the_one_4_gib_window_a_region_lies_in() {
-        assert_eq!(low_window(0x1_2f2f_0000, 0x1b0_0000), Some(0x1_0000_0000));
-        assert_eq!(low_window(0x2000, 0x10), Some(0));
-        // The last byte, not the end, must share the window.
-        assert_eq!(low_window(0xffff_fff0, 0x10), Some(0));
-        assert_eq!(low_window(0xffff_fff0, 0x11), None);
-        assert_eq!(low_window(0x1000, 0), None);
-        assert_eq!(low_window(u64::MAX, 2), None);
     }
 
     #[test]
