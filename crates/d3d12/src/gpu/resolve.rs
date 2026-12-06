@@ -532,8 +532,9 @@ struct Pending {
 
 impl Pending {
     /// One line for each stop reason `counts`, the piece read back, says
-    /// lanes reached, by stage, so a run ranks what waves hit first.
-    fn reached(&self, counts: &[u32]) -> Vec<String> {
+    /// lanes reached, by stage, so a run ranks what waves hit first, with
+    /// that reason's lane count.
+    fn reached(&self, counts: &[u32]) -> Vec<(String, u32)> {
         let mut lines = Vec::new();
         let mut from = 0;
         for (stage, (name, slots)) in ["vertex", "pixel", "geometry"]
@@ -541,7 +542,7 @@ impl Pending {
             .zip(self.stop_slots)
             .enumerate()
         {
-            for (slot, _) in counts[from..from + slots]
+            for (slot, &count) in counts[from..from + slots]
                 .iter()
                 .enumerate()
                 .filter(|(_, &count)| count != 0)
@@ -551,15 +552,21 @@ impl Pending {
                     .get(stage)
                     .and_then(|names| names.get(slot))
                     .map_or_else(|| format!("slot {slot}"), String::clone);
-                lines.push(format!(
-                    "description {}: {name} stopped at {reason}",
-                    self.description
+                lines.push((
+                    format!(
+                        "description {}: {name} stopped at {reason}",
+                        self.description
+                    ),
+                    count,
                 ));
             }
             from += slots;
         }
         if lines.is_empty() {
-            lines.push(format!("description {}: no stop reached", self.description));
+            lines.push((
+                format!("description {}: no stop reached", self.description),
+                0,
+            ));
         }
         lines
     }
@@ -890,8 +897,12 @@ impl Resolve for DrawResolver {
         for draw in &pending {
             let counts = inner.stops.read(draw.at, draw.stop_slots.iter().sum());
             reached += stops_reached(&counts);
-            for line in draw.reached(&counts) {
-                inner.log_once(line);
+            for (line, lanes) in draw.reached(&counts) {
+                // Logged once a reason; the first draw's count says how
+                // many lanes ran (millions: the pixel entry ran screen-wide).
+                if inner.logged.insert(line.clone()) {
+                    eprintln!("[graphics] resolve: {line} ({lanes} lanes, first draw)");
+                }
             }
         }
         inner.executes += 1;
@@ -923,12 +934,15 @@ mod tests {
         assert_eq!(
             pending.reached(&[0, 5, 1, 0, 2, 9]),
             [
-                "description 7: vertex stopped at b",
-                "description 7: vertex stopped at c",
-                "description 7: pixel stopped at slot 1",
-                "description 7: geometry stopped at slot 0",
+                ("description 7: vertex stopped at b".to_string(), 5),
+                ("description 7: vertex stopped at c".to_string(), 1),
+                ("description 7: pixel stopped at slot 1".to_string(), 2),
+                ("description 7: geometry stopped at slot 0".to_string(), 9),
             ]
         );
-        assert_eq!(pending.reached(&[0; 6]), ["description 7: no stop reached"]);
+        assert_eq!(
+            pending.reached(&[0; 6]),
+            [("description 7: no stop reached".to_string(), 0)]
+        );
     }
 }

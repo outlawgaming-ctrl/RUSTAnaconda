@@ -1263,17 +1263,17 @@ fn scalar_load(inst: &Instruction, name: &str) -> Option<Body> {
     };
     let step = u32::try_from(DWORD_BYTES).ok()?;
     let (offset, count) = (load.offset, load.count);
-    let at = format!("buffer_dword(base, uint2({offset}u + {step}u * i, 0u))");
     // One loop, not a line a dword: FXC's time grows with each inlined
-    // read (run 122's dwordx16 loads stalled the first compile).
+    // read (run 122's dwordx16 loads stalled the first compile). It fills
+    // a local array, so no SGPR is written at a run-time index: that turns
+    // the whole state into an indexed array (run 125's compile took ~20 s).
     compute += &format!(
-        "bool missing = false;\n[loop] for (uint i = 0u; i < {count}u; i++)\n{{\nif ({at}.y == 0u)\n{{\nmissing = true;\n}}\n}}\nif (base.z == 0u)\n{{\nrefused = 1u;\n}}\nelse if (missing)\n{{\nrefused = 2u;\n}}\n"
+        "uint loaded[{count}];\nbool missing = false;\n[loop] for (uint i = 0u; i < {count}u; i++)\n{{\nuint2 d = buffer_dword(base, uint2({offset}u + {step}u * i, 0u));\nloaded[i] = d.x;\nif (d.y == 0u)\n{{\nmissing = true;\n}}\n}}\nif (base.z == 0u)\n{{\nrefused = 1u;\n}}\nelse if (missing)\n{{\nrefused = 2u;\n}}\n"
     );
-    // Commit reads again through `base`, taken before any SGPR is written.
     let commit = match load.run() {
-        Some(first) => format!(
-            "[loop] for (uint i = 0u; i < {count}u; i++)\n{{\nst({first}u + i, {at}.x);\n}}\n"
-        ),
+        Some(first) => (0..usize::from(count))
+            .map(|i| format!("st({}u, loaded[{i}]);\n", first + i))
+            .collect(),
         None => write(
             inst,
             inst.operands.first()?,
