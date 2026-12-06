@@ -1,0 +1,6 @@
+# CI runs the Windows tests through cargo-nextest (.github/workflows/ci.yml).
+# The WARP corpus tests write each entry's compile times for a passing run
+# to show (docs/shader-draw-form.md §7): show them.
+[[profile.default.overrides]]
+filter = 'binary(differential) and test(/^warp::every_/)'
+success-output = "final"

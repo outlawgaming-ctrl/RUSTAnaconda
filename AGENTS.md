@@ -56,5 +56,8 @@ cargo test --no-fail-fast
 python3 -I tools/pr-check/test_pr_check.py
 ```
 
-CI runs the same steps. The crate layout is the table under **Layout** in
+CI runs the same steps. On Windows it runs the same tests through
+`cargo nextest run` and `cargo test --doc`, so that WARP tests in separate
+processes run side by side; a Windows run over 30 minutes is cancelled as a
+bug. The crate layout is the table under **Layout** in
 [README.md](README.md).
