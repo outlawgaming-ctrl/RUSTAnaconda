@@ -7,6 +7,7 @@
 //! ```text
 //! bcpack-fit census --out <file>
 //! bcpack-fit window --out <file>
+//! bcpack-fit copies --out <file>
 //! ```
 //!
 //! `census` decodes the entropy layer of every BCPack chunk and counts what
@@ -15,7 +16,11 @@
 //! from the encoder's endpoint order ([`window`]), and on the first read
 //! counts each slot's fields against table-free neighbours ([`smooth`])
 //! and its solid blocks against the encoder's single-colour habit
-//! ([`solid`]).
+//! ([`solid`]); then it reads them again, a round at a time, to judge
+//! whole slot values by every block's order ([`joint`]).
+//! `copies` fits the window's differences and levels the same way, then
+//! reads the BC1 chunks once more, on every core, for the values the
+//! encoder's copy rule rules out ([`copies`]).
 //!
 //! Clean room: the tool never loads the GPL-derived reference tables the
 //! plan replaces, or the crate loaders that read them, and
@@ -29,7 +34,9 @@
 mod anchors;
 mod census;
 mod conventions;
+mod copies;
 mod flat;
+mod joint;
 mod smooth;
 mod solid;
 mod spare;
@@ -50,6 +57,7 @@ use spare::{Range, Spare};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use store::{Codec, Store};
 use twins::{ModeTwins, Twins};
@@ -62,10 +70,11 @@ const STORES: &str = "ANACONDA_BCPACK_STORES";
 enum Command {
     Census { out: PathBuf },
     Window { out: PathBuf },
+    Copies { out: PathBuf },
 }
 
 const USAGE: &str =
-    "usage: bcpack-fit census|window --out <file>   (stores from ANACONDA_BCPACK_STORES)";
+    "usage: bcpack-fit census|window|copies --out <file>   (stores from ANACONDA_BCPACK_STORES)";
 
 fn parse_args(args: &[String]) -> Result<Command, String> {
     match args {
@@ -74,6 +83,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
             match cmd.as_str() {
                 "census" => Ok(Command::Census { out }),
                 "window" => Ok(Command::Window { out }),
+                "copies" => Ok(Command::Copies { out }),
                 _ => Err(USAGE.to_string()),
             }
         }
@@ -101,6 +111,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let (report, out) = match command {
         Command::Census { out } => (census_of(Path::new(stores))?, out),
         Command::Window { out } => (window_of(Path::new(stores))?, out),
+        Command::Copies { out } => (copies_of(Path::new(stores))?, out),
     };
     let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
     std::fs::write(&out, text).map_err(|e| format!("writing {}: {e}", out.display()))?;
@@ -177,7 +188,50 @@ fn each_bc1(stores: &[Store], mut f: impl FnMut(&LaneOutput, usize)) -> Result<u
     Ok(failed)
 }
 
-/// Refits the BC1 window: one pass for the differences, one for the levels.
+/// Like [`each_bc1`], with the stores shared out over up to [`THREADS`]
+/// threads (one store is read by one thread): each thread counts into its
+/// own `T`, and the counts come back in no set order.
+fn each_bc1_par<T: Send>(
+    stores: &[Store],
+    new: impl Fn() -> T + Sync,
+    f: impl Fn(&mut T, &LaneOutput) + Sync,
+) -> Result<Vec<T>, String> {
+    let next = AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(THREADS));
+    let share = || -> Result<T, String> {
+        let mut t = new();
+        while let Some(store) = stores.get(next.fetch_add(1, Ordering::Relaxed)) {
+            for (k, chunk) in store.chunks.iter().enumerate() {
+                if chunk.codec != Codec::Packed(Mode::Bc1) {
+                    continue;
+                }
+                if let Some(lanes) = decode(store, k, Mode::Bc1)? {
+                    f(&mut t, &lanes);
+                }
+            }
+        }
+        Ok(t)
+    };
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads).map(|_| scope.spawn(share)).collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .map_err(|_| "a reading thread panicked".to_string())?
+            })
+            .collect()
+    })
+}
+
+/// Threads of [`each_bc1_par`] at most.
+const THREADS: usize = 8;
+
+/// Rounds of the whole-value judge at most (each a pass over the stores).
+const JOINT_ROUNDS: usize = 6;
+
+/// Refits the BC1 window: one pass for the differences, one for the levels,
+/// then rounds that judge whole values.
 fn window_of(root: &Path) -> Result<Value, String> {
     let (stores, reading) = open_stores(root)?;
     let seed = Window::from_json(window::SEED)?;
@@ -195,14 +249,28 @@ fn window_of(root: &Path) -> Result<Value, String> {
     let mut report = window::report(&p1, &p2, &seed);
     report["smooth"] = smooth.report();
     // Solid blocks rate the seed and the fit.
-    let seeded = (0..WINDOW_SLOTS)
+    let seeded: Vec<_> = (0..WINDOW_SLOTS)
         .map(|s| seed.fitted[s].then(|| seed.slots[s].map(usize::from)))
         .collect();
     let fitted: Vec<_> = (0..WINDOW_SLOTS)
         .map(|s| (p1.blocks[s] != [0, 0]).then(|| window::fit(&p2, s).value()))
         .collect();
-    report["solid"] = solid.report(&[seeded, fitted.clone()]);
+    report["solid"] = solid.report(&[seeded.clone(), fitted.clone()]);
     report["candidates"] = solid.candidates(&fitted, |s, c| p2.profile(s, c, &[0, 1]));
+    // Whole values: rounds from the fit until no channel moves.
+    let mut base = fitted.clone();
+    let mut rounds = 0;
+    let judged = loop {
+        let mut j = joint::Joint::new(&p1, &base, &[&seeded, &fitted]);
+        each_bc1(&stores, |l, h| j.add(l, h))?;
+        rounds += 1;
+        let next = j.moved();
+        if next == base || rounds == JOINT_ROUNDS {
+            break j;
+        }
+        base = next;
+    };
+    report["joint"] = judged.report(rounds);
     report["reading"] = json!({
         "stores": reading.stores,
         "refused": reading.refused,
@@ -210,6 +278,39 @@ fn window_of(root: &Path) -> Result<Value, String> {
         "seconds": [first, clock.elapsed().as_secs_f64() - first],
     });
     Ok(report)
+}
+
+/// Fits the window's differences and levels (two passes, as `window`),
+/// then counts the values the copy rule rules out around each slot's
+/// trusted seed or fit (a third pass, on every core).
+fn copies_of(root: &Path) -> Result<Value, String> {
+    let (stores, reading) = open_stores(root)?;
+    let seed = Window::from_json(window::SEED)?;
+    let clock = Instant::now();
+    let mut p1 = window::Pass1::new();
+    let failed = each_bc1(&stores, |l, h| p1.add(l, h))?;
+    let mut p2 = window::Pass2::new(&p1, &seed);
+    each_bc1(&stores, |l, h| p2.add(l, h))?;
+    let first = clock.elapsed().as_secs_f64();
+    let seeded = (0..WINDOW_SLOTS)
+        .map(|s| seed.fitted[s].then(|| seed.slots[s].map(usize::from)))
+        .collect();
+    let fitted = (0..WINDOW_SLOTS)
+        .map(|s| (p1.blocks[s] != [0, 0]).then(|| window::fit(&p2, s).value()))
+        .collect();
+    let frame = copies::Frame::new(window::seed_ruled_out(&p1, &seed), seeded, fitted);
+    let shares = each_bc1_par(&stores, copies::Tally::new, |t, l| t.add(&frame, l))?;
+    let mut tally = copies::Tally::new();
+    shares.into_iter().for_each(|t| tally.merge(t));
+    Ok(json!({
+        "copies": tally.report(&frame),
+        "reading": {
+            "stores": reading.stores,
+            "refused": reading.refused,
+            "failed_chunks": failed,
+            "seconds": [first, clock.elapsed().as_secs_f64() - first],
+        },
+    }))
 }
 
 /// Reads every store under `root`: the BCPack chunks for the census and
@@ -473,6 +574,12 @@ mod tests {
                 out: PathBuf::from("w.json")
             })
         );
+        assert_eq!(
+            parse_args(&args(&["copies", "--out", "k.json"])),
+            Ok(Command::Copies {
+                out: PathBuf::from("k.json")
+            })
+        );
         for bad in [
             &[][..],
             &["census"],
@@ -561,6 +668,41 @@ mod tests {
         assert_eq!(r["solid"]["free"][2][0], json!([blocks - 1, 1, 1]));
         assert_eq!(r["solid"]["slots"][0]["value"], json!([0, 0, 0, 0, 0, 0]));
         assert_eq!(r["candidates"][0]["slot"], 200);
+        // One block of slot 200: the judge's first round already holds.
+        assert_eq!(r["joint"]["rounds"], 1);
+        assert_eq!(r["joint"]["slots"][0]["slot"], 200);
+    }
+
+    #[test]
+    fn copies_of_a_store() {
+        use crate::census::tests::{hand_lanes, set, set_refs, stream};
+        use crate::store::tests::{build, scratch};
+        // Block 0 starts from window slot 200 with R0 + 1, block 1 is
+        // table-free with G0 = 2: neither copies. The rest copy zero.
+        let blocks = 512;
+        let mut lanes = hand_lanes(Mode::Bc1, blocks);
+        set_refs(&mut lanes, Mode::Bc1, 0, 56, 0);
+        set(&mut lanes, 2, 0, 2);
+        set(&mut lanes, 3, 1, 4);
+        let dir = scratch("copies");
+        let store = build(&[(
+            Mode::Bc1.codec(),
+            stream(Mode::Bc1, &lanes),
+            0,
+            blocks as u64 * 8,
+        )]);
+        std::fs::write(dir.join("s.bin"), store).unwrap();
+        let r = copies_of(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(r["reading"]["stores"], 1);
+        assert_eq!(r["copies"]["blocks"], json!([blocks, 1, blocks - 2]));
+        let rows = r["copies"]["slots"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["slot"] == 200).unwrap();
+        // No block rules the seed's differences out: slot 200 is trusted.
+        assert_eq!(row["trusted"], true);
+        assert_eq!(row["centre"], row["seed"]);
+        // At least: block 0 is not zero, block 1 is not block 0.
+        assert!(row["events"][0].as_u64().unwrap() >= 2);
     }
 
     /// The clean room's guard: no source file of this tool may name the
