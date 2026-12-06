@@ -10,7 +10,9 @@ mod corpus;
 #[cfg(windows)]
 mod warp;
 
-use anaconda_shader::{lower, lower_fetching, lower_lane, lower_lane_fetching, Lowered, Stop};
+use anaconda_shader::{
+    lower, lower_fetching, lower_lane, lower_lane_fetching, Lowered, Stop, FLOAT_ALIASES,
+};
 use anaconda_wave::fetch::FETCH_RANGE;
 use anaconda_wave::float;
 use anaconda_wave::launch::{packing_difference, CROSSES_UNLAUNCHED, LANE_NOT_LAUNCHED};
@@ -67,8 +69,13 @@ fn the_corpus_is_the_interpreters_tests_and_every_program_lowers() {
             "{name}: no program"
         );
     }
+    // An alias is run as the function it names (`FLOAT_ALIASES`).
     for (name, _) in float::OPS {
-        assert!(named.contains(&format!(" {name}(")), "{name}: no program");
+        let called = FLOAT_ALIASES
+            .iter()
+            .find(|(alias, _)| alias == name)
+            .map_or(*name, |(_, called)| *called);
+        assert!(named.contains(&format!(" {called}(")), "{name}: no program");
     }
     // A float compare is one function, called with its condition's number.
     for (relations, name) in float::COMPARES.iter().enumerate() {
