@@ -12,7 +12,7 @@
 
 use anaconda_d3d12::gpu::blit::{buffer_desc, committed};
 use anaconda_d3d12::gpu::event::Event;
-use anaconda_d3d12::gpu::title_memory::{TitleHeaps, TitleMemory};
+use anaconda_d3d12::gpu::title_memory::{readable, TitleHeaps, TitleMemory};
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext, Opening};
 use anaconda_harness::require_gpu;
 use anaconda_measure::memory::host_rss;
@@ -28,9 +28,9 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile3, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
-    MEMORY_MAPPED_VIEW_ADDRESS, MEM_COMMIT, MEM_DECOMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
-    MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, PAGE_READWRITE,
-    SEC_COMMIT,
+    VirtualProtect, MEMORY_MAPPED_VIEW_ADDRESS, MEM_COMMIT, MEM_DECOMMIT, MEM_PRESERVE_PLACEHOLDER,
+    MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_GUARD,
+    PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READWRITE, SEC_COMMIT,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 
@@ -346,6 +346,44 @@ fn a_commit_inside_a_reserve_maps_its_whole_allocation() {
 }
 
 #[test]
+fn only_committed_readable_pages_are_readable() {
+    // SAFETY: a fresh reserve, released below.
+    let reserve = unsafe { VirtualAlloc(None, 4 * PAGE, MEM_RESERVE, PAGE_READWRITE) };
+    assert!(!reserve.is_null());
+    let base = reserve as u64;
+    let page = PAGE as u64;
+    // SAFETY: the middle two pages of the reserve above.
+    let inside = unsafe {
+        VirtualAlloc(
+            Some(reserve.wrapping_byte_add(PAGE)),
+            2 * PAGE,
+            MEM_COMMIT,
+            PAGE_READWRITE,
+        )
+    };
+    assert!(!inside.is_null());
+    assert!(readable(base + page, 2 * page));
+    assert!(readable(base + page + 5, 0));
+    // Into a reserved page on either side.
+    assert!(!readable(base, 2 * page));
+    assert!(!readable(base + 2 * page, 2 * page));
+    // A committed page the CPU may not read: a guard page, then one with
+    // no access. A query does not trip the guard.
+    let last = inside.wrapping_byte_add(PAGE);
+    for protection in [PAGE_READWRITE | PAGE_GUARD, PAGE_NOACCESS] {
+        let mut old = PAGE_PROTECTION_FLAGS::default();
+        // SAFETY: the last committed page above, which nothing reads.
+        unsafe { VirtualProtect(last, PAGE, protection, &mut old) }.unwrap();
+        assert!(!readable(base + page, 2 * page), "{protection:?}");
+        assert!(readable(base + page, page), "{protection:?}");
+    }
+    // A range past the top of the address space.
+    assert!(!readable(u64::MAX - 1, 4));
+    // SAFETY: the reserve made above, no longer used.
+    unsafe { VirtualFree(reserve, 0, MEM_RELEASE) }.unwrap();
+}
+
+#[test]
 fn a_freed_region_is_let_go_and_one_freed_in_part_opens_again() {
     let (_turn, gpu) = require_gpu!(warp());
     let heaps = TitleHeaps::new(gpu.device().clone());
@@ -357,11 +395,11 @@ fn a_freed_region_is_let_go_and_one_freed_in_part_opens_again() {
 
     // A page decommitted: the region stays mapped, closed, and refused
     // while it has a gap, as the device opens no heap over one.
-    heaps.release(base + PAGE as u64, PAGE as u64);
-    assert_eq!(heaps.opened(), 0);
     let gap = title.wrapping_byte_add(PAGE);
     // SAFETY: a page of the region above, no longer used.
-    unsafe { VirtualFree(gap, PAGE, MEM_DECOMMIT) }.unwrap();
+    let decommit = &mut || unsafe { VirtualFree(gap, PAGE, MEM_DECOMMIT) }.is_ok();
+    assert!(heaps.release(base + PAGE as u64, PAGE as u64, decommit));
+    assert_eq!(heaps.opened(), 0);
     let refused = heaps.use_at(base).unwrap_err();
     assert!(refused.contains("wholly committed"), "{refused}");
     // Committed again: its next use opens it over the pages it has now.
@@ -380,10 +418,13 @@ fn a_freed_region_is_let_go_and_one_freed_in_part_opens_again() {
     assert_eq!(gpu_read_at(&gpu, &buffer, 0, PAGE), &first[..]);
     drop(buffer);
 
+    // A free the host refuses leaves the region held, closed.
+    assert!(!heaps.release(base, 0, &mut || false));
+    assert_eq!((heaps.find(base).is_some(), heaps.opened()), (true, 0));
     // All of it freed: gone from the map, so a commit at the same address
-    // is mapped afresh, not refused as an overlap. The host pages stay, so
-    // no other allocation can take the address meanwhile.
-    heaps.release(base, 0);
+    // is mapped afresh, not refused as an overlap. The host's answer is
+    // faked, so no other allocation can take the address meanwhile.
+    assert!(heaps.release(base, 0, &mut || true));
     assert_eq!((heaps.find(base), heaps.opened()), (None, 0));
     heaps.commit(base, BYTES as u64).unwrap();
     assert!(heaps.use_at(base + 9).unwrap().is_some());
@@ -477,9 +518,12 @@ fn the_gpu_reads_a_physical_page_at_each_address_it_is_mapped_at() {
 
     // A scatter unmaps the slot at `b` and maps the page there again: the
     // GPU lets go first, so the new view is mapped afresh.
-    heaps.release(b as u64, PAGE as u64);
+    let unmap = &mut || {
+        unview(b);
+        true
+    };
+    assert!(heaps.release(b as u64, PAGE as u64, unmap));
     assert_eq!(heaps.find(b as u64), None);
-    unview(b);
     let b = view(section, b);
     heaps.commit(b as u64, PAGE as u64).unwrap();
     let (buffer, _) = heaps.use_at(b as u64).unwrap().unwrap();

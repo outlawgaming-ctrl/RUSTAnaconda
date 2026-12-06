@@ -106,14 +106,19 @@ extern "win64" fn x_mem_free(address: *mut c_void, _attributes: u64) {
     }
 }
 
-/// The kernel's `VirtualFree(address, size, free_type)`: the host's, once
-/// the run's GPU memory has let go of the pages it frees (§2.1), so no heap
-/// stays open over freed pages.
+/// The kernel's `VirtualFree(address, size, free_type)`: the host's,
+/// through the run's GPU memory (§2.1), so no heap stays open over freed
+/// pages.
 extern "win64" fn virtual_free(address: *mut c_void, size: usize, free_type: u32) -> i32 {
-    if free_type & MEM_PRESERVE_PLACEHOLDER == 0 {
-        with_run(|r| release(r, address as u64, size as u64));
-    }
-    os::virtual_free(address, size, free_type)
+    let host = || os::virtual_free(address, size, free_type) != 0;
+    // With MEM_PRESERVE_PLACEHOLDER a free only splits a placeholder: no
+    // pages go.
+    let freed = if free_type & MEM_PRESERVE_PLACEHOLDER != 0 {
+        host()
+    } else {
+        free(address as u64, size as u64, host)
+    };
+    i32::from(freed)
 }
 
 /// Whether the import `name` (`dll!function`) is the kernel's
@@ -137,11 +142,22 @@ pub(crate) fn track(run: &RunContext, address: u64, len: u64) {
     }
 }
 
-/// Tells the run's GPU memory, if it has one, that the title is about to
-/// free `len` bytes at `address` (0: the whole allocation there).
-pub(crate) fn release(run: &RunContext, address: u64, len: u64) {
-    if let Some(gpu) = run.gpu() {
-        gpu.release(address, len);
+/// Frees title memory with `host`, the host's free of the `len` bytes at
+/// `address` (0: the whole allocation there), through this thread's run's
+/// GPU memory if it has one, and says whether they were freed.
+pub(crate) fn free(address: u64, len: u64, host: impl FnOnce() -> bool) -> bool {
+    let mut host = Some(host);
+    let mut once = || host.take().is_some_and(|f| f());
+    with_run(|r| release(r, address, len, &mut once)).unwrap_or_else(once)
+}
+
+/// Frees title memory with `host` through `run`'s GPU memory, which lets
+/// go of the pages around it (`GpuMemory::release`), or straight when the
+/// run has none.
+fn release(run: &RunContext, address: u64, len: u64, host: &mut dyn FnMut() -> bool) -> bool {
+    match run.gpu() {
+        Some(gpu) => gpu.release(address, len, host),
+        None => host(),
     }
 }
 
@@ -306,8 +322,9 @@ mod tests {
             Ok(())
         }
 
-        fn release(&self, address: u64, len: u64) {
+        fn release(&self, address: u64, len: u64, free: &mut dyn FnMut() -> bool) -> bool {
             self.2.lock().unwrap().push((address, len));
+            free()
         }
     }
 
@@ -316,12 +333,28 @@ mod tests {
         let hatches = Arc::new(HatchTally::new());
         let gpu = Arc::new(Below(0x1000, Default::default(), Default::default()));
         let run = RunContext::new(0, Arc::clone(&hatches), Some(gpu.clone()));
-        release(&run, 0x800, 0);
-        release(&run, 0x2000, 0x1000);
+        let mut frees = 0;
+        assert!(release(&run, 0x800, 0, &mut || {
+            frees += 1;
+            true
+        }));
+        // The host's refusal is the answer.
+        assert!(!release(&run, 0x2000, 0x1000, &mut || false));
         assert_eq!(*gpu.2.lock().unwrap(), [(0x800, 0), (0x2000, 0x1000)]);
-        // A run with no GPU has nothing to tell, and nothing to count.
-        release(&RunContext::new(0, Arc::clone(&hatches), None), 0x800, 0);
+        // A run with no GPU frees straight, with nothing to count.
+        let bare = RunContext::new(0, Arc::clone(&hatches), None);
+        assert!(release(&bare, 0x800, 0, &mut || {
+            frees += 1;
+            true
+        }));
+        assert_eq!(frees, 2);
         assert_eq!(hatches.get(Hatch::GpuMemoryNotTracked), 0);
+        // Outside a run, the host frees once.
+        assert!(free(0x800, 0, || {
+            frees += 1;
+            true
+        }));
+        assert_eq!(frees, 3);
     }
 
     #[test]
@@ -403,6 +436,6 @@ mod tests {
         );
         assert_ne!(virtual_free(reserved, 0, MEM_RELEASE), 0);
         // A free the host refuses is refused to the title too.
-        assert_eq!(virtual_free(reserved, 0, MEM_RELEASE), 0);
+        assert_eq!(virtual_free(std::ptr::null_mut(), 0, MEM_RELEASE), 0);
     }
 }
