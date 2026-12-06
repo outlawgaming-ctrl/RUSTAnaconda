@@ -37,7 +37,7 @@ use anaconda_pipeline::{
     TOPOLOGY_TRIANGLE,
 };
 use anaconda_shader::container::{
-    draw_entries, draw_line, report, DrawEntry, InputLayout, VertexInputs,
+    draw_line, pixel_entry, report, vertex_entry, DrawEntry, InputLayout, VertexInputs,
 };
 use anaconda_shader::input::{
     format_shape, highest_component, plan, Fetch, InputRecord, InputRefusal,
@@ -428,6 +428,7 @@ pub(crate) fn of_stream(address: u64, size: u64) -> (Vec<String>, Option<recorde
     if let Some((vertex, pixel)) = vertex.zip(pixel) {
         let (line, described) = of_draw(vertex, pixel, layout.as_ref(), &state);
         lines.push(line);
+        lines.extend(lowerings_said());
         bound = described.map(|(description, plan_changed)| recorded::Pipeline {
             description,
             state_carried: state.carried.is_ok(),
@@ -459,7 +460,13 @@ struct State {
 /// A graphics pipeline's vertex and pixel entries, and how a draw of them
 /// fills their launch SGPRs (`anaconda_pipeline::launch::combined`), or
 /// why it cannot: worked out once for every description that shares them.
-type Entries = (DrawEntry, DrawEntry, Result<Launch, LaunchRefusal>);
+/// Each entry is shared with every pair of the same half ([`VERTICES`],
+/// [`PIXELS`]).
+type Entries = (
+    Arc<DrawEntry>,
+    Arc<DrawEntry>,
+    Result<Launch, LaunchRefusal>,
+);
 /// A graphics pipeline's vertex code, pixel code and target formats.
 type Code = (Vec<u8>, Vec<u8>, Vec<u32>);
 
@@ -496,6 +503,53 @@ struct Draws {
     /// §9.9). Entries are keyed by vertex code, pixel code and target
     /// formats, so the same code with other formats is other entries.
     two_layouts: BTreeSet<usize>,
+    /// The halves lowered for the pairs lowered, logged now and then.
+    lowerings: Lowerings,
+}
+
+/// How many pairs' entries were lowered, and how many of their vertex and
+/// pixel halves were lowered rather than shared ([`lowered_entries`]).
+struct Lowerings {
+    pairs: usize,
+    vertices: usize,
+    pixels: usize,
+    /// `pairs` when they were last logged.
+    logged: usize,
+}
+
+/// Pairs lowered between two lines on how many halves were shared: a
+/// dozen lines over a first frame of ~50,000 pairs (run 135).
+const LOWERINGS_LOGGED_EVERY: usize = 4096;
+
+impl Lowerings {
+    /// None lowered yet.
+    const NONE: Lowerings = Lowerings {
+        pairs: 0,
+        vertices: 0,
+        pixels: 0,
+        logged: 0,
+    };
+
+    /// The line on the halves lowered and shared, once every
+    /// [`LOWERINGS_LOGGED_EVERY`] pairs.
+    fn said(&mut self) -> Option<String> {
+        let due = self.pairs / LOWERINGS_LOGGED_EVERY > self.logged / LOWERINGS_LOGGED_EVERY;
+        due.then(|| {
+            self.logged = self.pairs;
+            let Lowerings {
+                pairs,
+                vertices,
+                pixels,
+                ..
+            } = *self;
+            format!(
+                "draw entry halves after {pairs} pairs: vertex lowered {vertices}, \
+                 shared {}; pixel lowered {pixels}, shared {}",
+                pairs - vertices,
+                pairs - pixels
+            )
+        })
+    }
 }
 
 static DRAWS: Mutex<Draws> = Mutex::new(Draws {
@@ -505,7 +559,32 @@ static DRAWS: Mutex<Draws> = Mutex::new(Draws {
     layouts: BTreeMap::new(),
     plans: BTreeMap::new(),
     two_layouts: BTreeSet::new(),
+    lowerings: Lowerings::NONE,
 });
+
+/// A draw entry, shared by every pair that has its half, or why it is not
+/// made.
+type Half = Result<Arc<DrawEntry>, String>;
+
+/// A vertex half as [`vertex_entry`] makes it, and what it hands on to the
+/// pixel.
+type VertexHalf = (Half, Option<Vec<u8>>);
+
+/// What a vertex half is lowered from: its code and the number of its
+/// input layout, one number per distinct layout ([`of_layout`]), so the
+/// number stands for its elements.
+type VertexCode = (Vec<u8>, Option<usize>);
+
+/// The vertex halves made ([`vertex_entry`]), by what they are lowered
+/// from.
+static VERTICES: Mutex<BTreeMap<VertexCode, VertexHalf>> = Mutex::new(BTreeMap::new());
+
+/// What a pixel half is lowered from: its code, export formats, and what
+/// the vertex hands on.
+type PixelCode = (Vec<u8>, Vec<ColourFormat>, Option<Vec<u8>>);
+
+/// The pixel halves made ([`pixel_entry`]), by what they are lowered from.
+static PIXELS: Mutex<BTreeMap<PixelCode, Half>> = Mutex::new(BTreeMap::new());
 
 impl Draws {
     /// The number of the description of `entries` drawing with `state`,
@@ -743,7 +822,7 @@ fn geometry(entries: &Entries, state: &State) -> Result<Option<String>, DrawErro
 
 /// The entries of `vertex` and `pixel`, with how a draw of them fills
 /// their launch SGPRs.
-fn entries(vertex: DrawEntry, pixel: DrawEntry) -> Entries {
+fn entries(vertex: Arc<DrawEntry>, pixel: Arc<DrawEntry>) -> Entries {
     let launch = combined(&vertex.user_sgprs, &pixel.user_sgprs);
     (vertex, pixel, launch)
 }
@@ -868,13 +947,19 @@ fn entries_of(
     let seen = lock().entries.get(&key).cloned();
     // Lowered with the lock free, so other threads' pipelines are not held
     // behind it (run 119: up to 16,466 new pairs in the long tick).
+    let mut lowerings = None;
     let made = seen.is_none().then(|| {
-        match draw_entries(&key.0, &key.1, &formats, layout.map(|(_, layout)| layout)) {
-            (Ok(vertex), Ok(pixel)) => Ok(Arc::new(entries(vertex, pixel))),
-            (vertex, pixel) => Err(draw_line(vertex.as_ref(), pixel.as_ref())),
-        }
+        let (made, lowered) = lowered_entries(&key.0, &key.1, &formats, layout);
+        lowerings = Some(lowered);
+        made
     });
     let mut draws = lock();
+    if let Some((vertex, pixel)) = lowerings {
+        let counted = &mut draws.lowerings;
+        counted.pairs += 1;
+        counted.vertices += usize::from(vertex);
+        counted.pixels += usize::from(pixel);
+    }
     let fresh = !draws.entries.contains_key(&key);
     // Not keyed on the layout (design vertex-fetch.md F3): the entries are
     // made with the first one inserted, and no description renumbers. A
@@ -892,6 +977,48 @@ fn entries_of(
     }
     let number = draws.number(&entries, state);
     Ok((entries, number))
+}
+
+/// The entries of `vertex` and `pixel` code drawing to export `formats`
+/// with the numbered input `layout`, as [`draw_entries`] makes them, or the
+/// line on why not; and whether its vertex and pixel halves were lowered
+/// here rather than shared. Each half is lowered once for every pair that
+/// shares it (run 135: ~50,000 pairs in the first frame), with the lock
+/// free; of two threads lowering the same half at once, the first to
+/// insert wins.
+///
+/// [`draw_entries`]: anaconda_shader::container::draw_entries
+fn lowered_entries(
+    vertex: &[u8],
+    pixel: &[u8],
+    formats: &[ColourFormat],
+    layout: Option<&(usize, InputLayout)>,
+) -> (Result<Arc<Entries>, String>, (bool, bool)) {
+    let mut lowered = (false, false);
+    let key = (vertex.to_vec(), layout.map(|(n, _)| *n));
+    let ((vertex, handed_on), _) = first_seen_unlocked(&VERTICES, key, |(code, _)| {
+        lowered.0 = true;
+        let (entry, handed_on) = vertex_entry(code, layout.map(|(_, layout)| layout));
+        ((entry.map(Arc::new), handed_on), Vec::new())
+    });
+    let key = (pixel.to_vec(), formats.to_vec(), handed_on);
+    let (pixel, _) = first_seen_unlocked(&PIXELS, key, |(code, formats, handed_on)| {
+        lowered.1 = true;
+        let entry = pixel_entry(code, formats, handed_on.clone());
+        (entry.map(Arc::new), Vec::new())
+    });
+    let made = match (vertex, pixel) {
+        (Ok(vertex), Ok(pixel)) => Ok(Arc::new(entries(vertex, pixel))),
+        (vertex, pixel) => Err(draw_line(vertex.as_deref(), pixel.as_deref())),
+    };
+    (made, lowered)
+}
+
+/// The line on the draw entry halves lowered and shared so far, once every
+/// [`LOWERINGS_LOGGED_EVERY`] pairs lowered.
+fn lowerings_said() -> Option<String> {
+    let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
+    draws.lowerings.said()
 }
 
 /// The export format a pixel shader writes a render target of the DXGI
@@ -1092,7 +1219,7 @@ pub(crate) mod tests {
         draws
             .entries
             .entry((code.to_vec(), code.to_vec(), vec![FLOAT4]))
-            .or_insert_with(|| Ok(Arc::new(entries(entry.clone(), entry))));
+            .or_insert_with(|| Ok(Arc::new(entries(Arc::new(entry.clone()), Arc::new(entry)))));
         graphics_stream(code, FLOAT4, depth)
     }
 
@@ -1201,8 +1328,8 @@ pub(crate) mod tests {
             diff10: vec![(HANDED_ON, 1)],
             diff20: Vec::new(),
         };
-        let interpolating = entries(entry(None), entry(Some(setup.clone())));
-        let flat = entries(entry(None), entry(None));
+        let interpolating = entries(Arc::new(entry(None)), Arc::new(entry(Some(setup.clone()))));
+        let flat = entries(Arc::new(entry(None)), Arc::new(entry(None)));
         let state = |topology| State {
             targets: Vec::new(),
             depth: 0,
@@ -1250,7 +1377,7 @@ pub(crate) mod tests {
         };
         let mut sampling = entry(None);
         sampling.image = Some(site);
-        let sampling = entries(entry(None), sampling);
+        let sampling = entries(Arc::new(entry(None)), Arc::new(sampling));
         let pipeline = draw_pipeline(&sampling, None, &triangles, &carried, None);
         assert_eq!(pipeline.image, Some(site));
     }
@@ -1617,7 +1744,9 @@ pub(crate) mod tests {
             layouts: BTreeMap::new(),
             plans: BTreeMap::new(),
             two_layouts: BTreeSet::new(),
+            lowerings: Lowerings::NONE,
         };
+        let entry = Arc::new(entry);
         let (a, b) = (
             Arc::new(entries(entry.clone(), entry.clone())),
             Arc::new(entries(entry.clone(), entry)),
@@ -1641,6 +1770,54 @@ pub(crate) mod tests {
             again.ends_with("entries seen with two layouts 2"),
             "{again}"
         );
+    }
+
+    #[test]
+    fn a_half_is_lowered_once_for_every_pair_that_shares_it() {
+        // Code no other test names, so no other test lowers its halves.
+        let (vertex, pixel, other) = (b"halves v", b"halves p", b"halves o");
+        let one = [ColourFormat::Abgr32];
+        let (made, lowered) = lowered_entries(vertex, pixel, &one, None);
+        let line = made.expect_err("not containers");
+        assert!(
+            line.starts_with("draw entries: vertex not read: "),
+            "{line}"
+        );
+        assert_eq!(lowered, (true, true));
+        // Another pixel shares the vertex half; the same pair shares both.
+        assert_eq!(lowered_entries(vertex, other, &one, None).1, (false, true));
+        let (again, lowered) = lowered_entries(vertex, pixel, &one, None);
+        assert_eq!(lowered, (false, false));
+        assert_eq!(again.expect_err("not containers"), line);
+        // Other formats or another layout are other halves.
+        let two = [ColourFormat::R32; 2];
+        assert_eq!(lowered_entries(vertex, pixel, &two, None).1, (false, true));
+        let layout = (usize::MAX, Ok(Vec::new()));
+        let lowered = lowered_entries(vertex, pixel, &one, Some(&layout)).1;
+        assert_eq!(lowered, (true, false));
+    }
+
+    #[test]
+    fn the_halves_shared_are_said_once_every_so_many_pairs() {
+        let mut lowerings = Lowerings::NONE;
+        lowerings.pairs = LOWERINGS_LOGGED_EVERY - 1;
+        assert_eq!(lowerings.said(), None);
+        lowerings.pairs += 1;
+        lowerings.vertices = 3;
+        lowerings.pixels = 5;
+        let said = lowerings.said().expect("due");
+        assert_eq!(
+            said,
+            format!(
+                "draw entry halves after {LOWERINGS_LOGGED_EVERY} pairs: vertex lowered 3, \
+                 shared {}; pixel lowered 5, shared {}",
+                LOWERINGS_LOGGED_EVERY - 3,
+                LOWERINGS_LOGGED_EVERY - 5
+            )
+        );
+        assert_eq!(lowerings.said(), None, "said once");
+        lowerings.pairs = 2 * LOWERINGS_LOGGED_EVERY + 1;
+        assert!(lowerings.said().is_some());
     }
 
     static PLANNED_CODE: [u8; 8] = *b"planned!";

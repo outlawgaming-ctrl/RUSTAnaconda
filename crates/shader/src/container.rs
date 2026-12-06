@@ -788,21 +788,28 @@ pub fn draw_entries(
     targets: &[ColourFormat],
     layout: Option<&InputLayout>,
 ) -> (Result<DrawEntry, String>, Result<DrawEntry, String>) {
-    // The pixel's wave has helper lanes in its lane's quad (§11.2); the
-    // vertex's has none.
-    // Its I and J in v0 and v1, as its launch below gives them.
-    let pixel_quads = crate::LaneLaunch {
-        pixel_quads: true,
-        barycentrics: Some(0),
-    };
-    let lowered = |program: &[u32]| crate::lower_lane_with(program, REPORT_STEP_LIMIT, pixel_quads);
-    let read = |container| read(container).map_err(|error| format!("not read: {error}"));
-    let vertex = read(vertex).map(|shader| {
-        let evidence = &shader.evidence;
-        let inputs = evidence.vertex_inputs();
-        let (lowered, fetch) = vertex_lowering(&shader.program, &inputs, layout);
-        ((evidence.launch_sgprs(), inputs, fetch), lowered)
-    });
+    let (vertex, handed_on) = vertex_entry(vertex, layout);
+    (vertex, pixel_entry(pixel, targets, handed_on))
+}
+
+/// The vertex half of [`draw_entries`]: the entry of the vertex
+/// `container` lowered with the pipeline's input `layout`, or why it is
+/// not made; and what its lowering hands on to the pixel
+/// ([`Lowered::handed_on`]), none when the container is not read. The
+/// two depend on nothing else, so the api lowers each vertex shader once
+/// for every pixel shader it is paired with.
+pub fn vertex_entry(
+    container: &[u8],
+    layout: Option<&InputLayout>,
+) -> (Result<DrawEntry, String>, Option<Vec<u8>>) {
+    let vertex = read(container)
+        .map_err(|error| format!("not read: {error}"))
+        .map(|shader| {
+            let evidence = &shader.evidence;
+            let inputs = evidence.vertex_inputs();
+            let (lowered, fetch) = vertex_lowering(&shader.program, &inputs, layout);
+            ((evidence.launch_sgprs(), inputs, fetch), lowered)
+        });
     // The pixel takes in what the vertex hands on (`Linkage::handed_on`).
     let handed_on = vertex.as_ref().ok().map(|(_, lowered)| lowered.handed_on());
     let vertex = vertex.and_then(|((user_sgprs, inputs, fetch), lowered)| {
@@ -812,14 +819,35 @@ pub fn draw_entries(
         let made = entry(lowered.vertex(&launch), &lowered, user_sgprs, inputs);
         made.map(|made| DrawEntry { fetch, ..made })
     });
+    (vertex, handed_on)
+}
+
+/// The pixel half of [`draw_entries`]: the entry of the pixel `container`
+/// patched for `targets`, taking in what the vertex hands on
+/// ([`vertex_entry`]), or why it is not made.
+pub fn pixel_entry(
+    container: &[u8],
+    targets: &[ColourFormat],
+    handed_on: Option<Vec<u8>>,
+) -> Result<DrawEntry, String> {
+    // The pixel's wave has helper lanes in its lane's quad (§11.2); the
+    // vertex's has none.
+    // Its I and J in v0 and v1, as its launch below gives them.
+    let pixel_quads = crate::LaneLaunch {
+        pixel_quads: true,
+        barycentrics: Some(0),
+    };
     // The container is read; its export patch is what a refusal here names.
-    let pixel = read(pixel).and_then(|shader| {
-        let program = shader
-            .patched_program(targets)
-            .map_err(|error| format!("not patched: {error}"))?;
-        Ok((shader.evidence.launch_sgprs(), lowered(&program)))
-    });
-    let pixel = pixel.and_then(|(user_sgprs, lowered)| {
+    let pixel = read(container)
+        .map_err(|error| format!("not read: {error}"))
+        .and_then(|shader| {
+            let program = shader
+                .patched_program(targets)
+                .map_err(|error| format!("not patched: {error}"))?;
+            let lowered = crate::lower_lane_with(&program, REPORT_STEP_LIMIT, pixel_quads);
+            Ok((shader.evidence.launch_sgprs(), lowered))
+        });
+    pixel.and_then(|(user_sgprs, lowered)| {
         let linkage = Linkage {
             parameters: (0..PARAMETERS_OUT as u8).collect(),
             handed_on,
@@ -847,8 +875,7 @@ pub fn draw_entries(
             Ok(None),
         );
         made.map(|made| DrawEntry { setup, ..made })
-    });
-    (vertex, pixel)
+    })
 }
 
 /// A vertex `program` lowered for a draw, with its fetch plan (design
