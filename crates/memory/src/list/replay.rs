@@ -190,6 +190,11 @@ pub enum Unresolved {
     /// fetch plan than its description's entries were made with
     /// ([`Draw::plan_changed`], design vertex-fetch.md F3).
     LayoutChanged,
+    /// A root view chose the draw's memory region and the bytes of the
+    /// vertex buffer its entry fetches from are not all inside it: one
+    /// region a draw is all that is bound (`list::resolve::region_refusal`,
+    /// design vertex-fetch.md F7).
+    FetchRegion,
     /// This GPU replays nothing, or a host graphics call failed (logged).
     Host,
 }
@@ -230,6 +235,7 @@ impl Unresolved {
         Unresolved::Memory,
         Unresolved::VertexBuffer,
         Unresolved::LayoutChanged,
+        Unresolved::FetchRegion,
         Unresolved::Host,
     ];
 }
@@ -290,6 +296,10 @@ pub struct Executed {
     /// Made draws whose launch SGPRs are filled in part by assumption: the
     /// primitive mask's SGPR (`Hatch::ShaderApproximate`, §9.9 step 8).
     pub draws_approximate: u64,
+    /// Made draws whose vertex entry fetches its inputs, as the host
+    /// writes the fetch (`Hatch::VertexFetchAssumed`, design
+    /// vertex-fetch.md F8).
+    pub draws_fetch_assumed: u64,
     /// Made draws whose targets' earlier contents the host does not carry
     /// and the draw may not overwrite (`Hatch::PlaceholderTexture`,
     /// first-draw PR K item 5).
@@ -307,6 +317,7 @@ impl Executed {
                 self.draws_made += 1;
                 self.draws_waited += u64::from(made.waited);
                 self.draws_approximate += u64::from(made.approximate);
+                self.draws_fetch_assumed += u64::from(made.fetch_assumed);
                 self.draws_placeholder += u64::from(made.placeholder);
             }
             Err(why) => self.draws_refused.add(why),
@@ -330,6 +341,7 @@ impl Executed {
         self.clears_made = 0;
         self.barriers_made = 0;
         self.draws_approximate = 0;
+        self.draws_fetch_assumed = 0;
         self.draws_placeholder = 0;
         self.stops_reached = 0;
         self
@@ -455,6 +467,8 @@ pub struct Made {
     pub waited: bool,
     /// Whether its launch SGPRs come from an assumed map.
     pub approximate: bool,
+    /// Whether its vertex entry fetches its inputs.
+    pub fetch_assumed: bool,
     /// Whether its targets' earlier contents count and the host does not
     /// carry them.
     pub placeholder: bool,
@@ -2373,12 +2387,14 @@ mod tests {
                 Ok(Made {
                     waited: true,
                     approximate: true,
+                    fetch_assumed: true,
                     placeholder: false,
                 }),
                 Err(Unresolved::Topology),
                 Ok(Made {
                     waited: false,
                     approximate: true,
+                    fetch_assumed: false,
                     placeholder: true,
                 }),
                 Err(Unresolved::Arguments),
@@ -2392,6 +2408,7 @@ mod tests {
             (executed.draws_approximate, executed.draws_placeholder),
             (2, 1)
         );
+        assert_eq!(executed.draws_fetch_assumed, 1);
         assert_eq!(executed.draws_refused.of(Unresolved::Topology), 1);
         assert_eq!(executed.draws_refused.of(Unresolved::Arguments), 1);
         assert_eq!(executed.draws_refused.total(), 2);
@@ -2457,6 +2474,7 @@ mod tests {
             clears_made: 1,
             barriers_made: 4,
             draws_approximate: 3,
+            draws_fetch_assumed: 1,
             draws_placeholder: 2,
             stops_reached: 4,
             ..Executed::default()
@@ -2471,10 +2489,11 @@ mod tests {
         assert_eq!(
             (
                 failed.draws_approximate,
+                failed.draws_fetch_assumed,
                 failed.draws_placeholder,
                 failed.stops_reached
             ),
-            (0, 0, 0),
+            (0, 0, 0, 0),
             "nothing counted for work not shown to have run"
         );
         assert_eq!(failed.draws_refused.of(Unresolved::Host), 3);

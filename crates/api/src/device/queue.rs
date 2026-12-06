@@ -13,8 +13,9 @@
 //! (list slot 146) it does not apply counts `Hatch::BarrierNotApplied`. Which hatch counts a
 //! refused clear is the owner's decision (§9.9 step 11), so none does.
 //! Each made draw counts `Hatch::ShaderApproximate` when its launch SGPRs
-//! come from an assumed map and `Hatch::PlaceholderTexture` when its
-//! targets' earlier contents are not carried, and each stop reason a made
+//! come from an assumed map, `Hatch::VertexFetchAssumed` when its vertex
+//! entry fetches, and `Hatch::PlaceholderTexture` when its targets'
+//! earlier contents are not carried, and each stop reason a made
 //! draw reached counts `Hatch::ShaderStopped` (first-draw PR K item 7).
 //!
 //! Each value write (list slot 71) the lists hold is made on the CPU after
@@ -99,7 +100,8 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// Counts in `hatches` what `executed` skipped or approximated: each draw
 /// and dispatch not made (`DrawDropped`), each barrier record not applied
 /// (`BarrierNotApplied`), each made draw whose launch
-/// SGPRs come from an assumed map (`ShaderApproximate`) or whose targets'
+/// SGPRs come from an assumed map (`ShaderApproximate`), whose vertex
+/// entry fetches (`VertexFetchAssumed`), or whose targets'
 /// earlier contents are not carried (`PlaceholderTexture`), and each stop
 /// reason a made draw reached (`ShaderStopped`).
 fn count_hatches(hatches: &HatchTally, executed: &Executed) {
@@ -109,6 +111,11 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         hatches,
         Hatch::ShaderApproximate,
         executed.draws_approximate,
+    );
+    list::count(
+        hatches,
+        Hatch::VertexFetchAssumed,
+        executed.draws_fetch_assumed,
     );
     list::count(
         hatches,
@@ -452,6 +459,7 @@ mod tests {
         let mut executed = Executed {
             draws_made: 4,
             draws_approximate: 4,
+            draws_fetch_assumed: 2,
             draws_placeholder: 3,
             stops_reached: 2,
             ..Executed::default()
@@ -460,6 +468,7 @@ mod tests {
         let hatches = HatchTally::default();
         count_hatches(&hatches, &executed);
         assert_eq!(hatches.get(Hatch::ShaderApproximate), 4);
+        assert_eq!(hatches.get(Hatch::VertexFetchAssumed), 2);
         assert_eq!(hatches.get(Hatch::PlaceholderTexture), 3);
         assert_eq!(hatches.get(Hatch::ShaderStopped), 2);
         assert_eq!(hatches.get(Hatch::DrawDropped), 1, "the refused draw only");
