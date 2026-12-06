@@ -1253,7 +1253,7 @@ fn scalar_load(inst: &Instruction, name: &str) -> Option<Body> {
     let load = ScalarLoad::of(inst, name).ok()?;
     let (mut compute, refusal) = match load.base {
         ScalarBase::Descriptor(first) => (
-            format!("uint4 base = descriptor_base({first}u);\n"),
+            format!("uint4 base = scalar_descriptor({first}u);\n"),
             DESCRIPTOR,
         ),
         ScalarBase::Pointer(first) => (

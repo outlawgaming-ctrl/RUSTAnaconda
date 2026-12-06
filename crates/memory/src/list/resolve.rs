@@ -256,8 +256,8 @@ pub type Filled = (Vec<(u8, u32)>, Option<u64>);
 /// row kind not known (5 and 6) leaves its SGPR 0, assumed: what it holds
 /// is open (static 104), and refusing it refuses 88 % of shaders. A table's SGPR
 /// holds the low half of its handle: shaders read it as the low half of a
-/// 64-bit base whose high half is 0 (run 108), so the wave sees memory
-/// through the low halves of addresses ([`low_window`]).
+/// 64-bit base whose high half is 0 (run 108), which a wave reads in its
+/// memory's 4 GiB window (`anaconda_wave::memory::Memory::dword`).
 // shortcut: kinds 5 and 6 are 0 until a run or a read shows what the
 // console's driver puts there (the design note launch-map.md, part C).
 pub fn launch_sgprs(launch: &Launch, draw: &Draw) -> Result<Filled, Unresolved> {
@@ -296,37 +296,15 @@ pub fn launch_sgprs(launch: &Launch, draw: &Draw) -> Result<Filled, Unresolved> 
     Ok((sgprs, memory))
 }
 
-/// What to take off the title addresses of the `len` bytes at `base` so a
-/// wave reads them at their low halves: every scalar-load base in the
-/// title's shaders is one launch SGPR with a high half of 0 (run 108's
-/// survey), so a 32-bit address means the one 4 GiB window the region
-/// lies in. `None` when the region crosses a window, or is empty.
+/// The 4 GiB window the `len` bytes at `base` lie in, where a wave reads
+/// a 32-bit address: every scalar-load base in the title's shaders is one
+/// launch SGPR with a high half of 0 (run 108's survey), while the
+/// descriptors the title writes hold full bases (run 123). `None` when
+/// the region crosses a window, or is empty.
 pub fn low_window(base: u64, len: u64) -> Option<u64> {
     let window = |address: u64| address >> u32::BITS << u32::BITS;
     let last = base.checked_add(len.checked_sub(1)?)?;
     (window(base) == window(last)).then_some(window(base))
-}
-
-/// `sgprs` from [`launch_sgprs`] with each root view's address at or
-/// above `window` taken down by it, so the wave reads it inside the
-/// window its memory is placed at ([`low_window`]); a view below it is
-/// outside the memory either way and kept as it is.
-pub fn lowered_views(launch: &Launch, sgprs: &mut [(u8, u32)], window: u64) {
-    let views = launch
-        .sources
-        .iter()
-        .filter(|s| matches!(s.kind, SourceKind::View { .. }));
-    for source in views {
-        let at = |sgpr: u8| sgprs.iter().position(|&(s, _)| s == sgpr);
-        let (Some(low), Some(high)) = (at(source.first), at(source.first + 1)) else {
-            continue;
-        };
-        let address = u64::from(sgprs[low].1) | u64::from(sgprs[high].1) << u32::BITS;
-        if let Some(lowered) = address.checked_sub(window) {
-            sgprs[low].1 = lowered as u32;
-            sgprs[high].1 = (lowered >> u32::BITS) as u32;
-        }
-    }
 }
 
 /// One line that says what `draw` is drawn on and over, for the log of a
@@ -719,36 +697,6 @@ mod tests {
         assert_eq!(
             launch_sgprs(&launch, &d),
             Ok((vec![(8, 0x1000), (9, 0), (10, 0x2e7f_0020)], Some(0x1000)))
-        );
-    }
-
-    #[test]
-    fn root_views_are_lowered_into_the_window_and_nothing_else_is() {
-        let table = Source {
-            first: 10,
-            kind: SourceKind::Table { parameter: 1 },
-        };
-        let launch = Launch {
-            sources: vec![view_at(8, 0), table, view_at(12, 2)],
-            prim_mask_sgpr: 14,
-        };
-        let mut sgprs = vec![
-            (8, 0x2f00_0010),
-            (9, 1),
-            (10, 0x2e7f_0020),
-            (12, 0x40),
-            (13, 0),
-        ];
-        lowered_views(&launch, &mut sgprs, 0x1_0000_0000);
-        assert_eq!(
-            sgprs,
-            vec![
-                (8, 0x2f00_0010),
-                (9, 0),
-                (10, 0x2e7f_0020),
-                (12, 0x40),
-                (13, 0)
-            ]
         );
     }
 

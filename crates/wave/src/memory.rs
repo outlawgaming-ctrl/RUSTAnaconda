@@ -38,6 +38,12 @@ pub const BASE_HIGH: u32 = 0xffff;
 pub const STRIDE_SHIFT: u32 = 16;
 /// Word 1 above the base: a stride of 1, no swizzle.
 pub const STRIDE_ONE: u32 = 1;
+/// Word 1's stride bits, above [`STRIDE_SHIFT`].
+pub const STRIDE_BITS: u32 = 0x3fff;
+/// Word 1's swizzle enable bit.
+pub const SWIZZLE_ENABLE: u32 = 1 << 31;
+/// Word 3's type bits: 0 for a buffer.
+pub const TYPE_BITS: u32 = 3 << 30;
 /// Word 2 of a buffer with no bound.
 pub const NO_BOUND: u32 = u32::MAX;
 
@@ -119,8 +125,16 @@ pub struct Memory {
 }
 
 impl Memory {
-    /// The dword at `address`, when it is dword-aligned and given.
+    /// The dword at `address`, when it is dword-aligned and given. A
+    /// 32-bit address (high half 0) is read in the 4 GiB window the memory
+    /// starts in: the title's shaders pair a launch SGPR with a high half
+    /// of 0 (run 108), while the descriptors the title writes hold full
+    /// bases (run 123), and both name the same bytes.
     pub fn dword(&self, address: u64) -> Option<u32> {
+        let address = match address >> u32::BITS {
+            0 => address | self.base >> u32::BITS << u32::BITS,
+            _ => address,
+        };
         let offset = address.checked_sub(self.base)?;
         if offset % DWORD_BYTES != 0 {
             return None;
@@ -158,8 +172,32 @@ impl Buffer {
     }
 }
 
-/// The buffer the descriptor `words` names, or [`DESCRIPTOR`] when it is
-/// not one of the two shapes read.
+/// The buffer a scalar load reads through the descriptor `words`, or
+/// [`DESCRIPTOR`] when it is not a buffer, swizzles, or bounds more than a
+/// dword of bytes. A scalar load reads raw dwords whatever the format and
+/// channel selects say, bounded by `num_records` bytes with a stride of 0
+/// and `num_records` times the stride with one (the RDNA 2 ISA guide's
+/// scalar memory reads; run 123's title-written descriptor, stride 16 and
+/// 30 records, is read at 0x160 to 0x1a0).
+pub fn scalar_descriptor(words: [u32; 4]) -> Result<Buffer, Refusal> {
+    let [low, high, records, format] = words;
+    let stride = high >> STRIDE_SHIFT & STRIDE_BITS;
+    if high & SWIZZLE_ENABLE != 0 || format & TYPE_BITS != 0 {
+        return Err(DESCRIPTOR);
+    }
+    let bound = match stride {
+        0 => records,
+        stride => records.checked_mul(stride).ok_or(DESCRIPTOR)?,
+    };
+    let base = u64::from(low) | u64::from(high & BASE_HIGH) << u32::BITS;
+    Ok(Buffer {
+        base,
+        bound: Some(bound),
+    })
+}
+
+/// The buffer the descriptor `words` names for a lane load, or
+/// [`DESCRIPTOR`] when it is not one of the two shapes read.
 pub fn descriptor(words: [u32; 4]) -> Result<Buffer, Refusal> {
     let [low, high, records, format] = words;
     let bound = match (high >> STRIDE_SHIFT, format) {
@@ -397,7 +435,7 @@ impl Wave64 {
         let load = ScalarLoad::of(inst, name)?;
         let buffer = match load.base {
             ScalarBase::Descriptor(first) => {
-                descriptor(std::array::from_fn(|i| self.sgprs[first + i]))?
+                scalar_descriptor(std::array::from_fn(|i| self.sgprs[first + i]))?
             }
             ScalarBase::Pointer(first) => Buffer {
                 base: pointer_base(self.sgprs[first], self.sgprs[first + 1])?,
