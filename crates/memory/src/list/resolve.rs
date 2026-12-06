@@ -518,6 +518,41 @@ pub fn texels_line(
     )
 }
 
+/// Of a `width` x `height` image whose rows lie `row_pitch` bytes apart,
+/// the texels whose `texel_bytes` differ from the first texel's: how many,
+/// and the box (left, top, right, bottom, inclusive) holding them. Run 172
+/// probed five fixed points of draws that may not cover any of them.
+pub fn differing_texels(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    row_pitch: usize,
+    texel_bytes: usize,
+) -> (u64, Option<[u32; 4]>) {
+    let Some(first) = bytes.get(..texel_bytes) else {
+        return (0, None);
+    };
+    let mut count = 0;
+    let mut bounds: Option<[u32; 4]> = None;
+    for y in 0..height {
+        let row = y as usize * row_pitch;
+        let Some(row) = bytes.get(row..row + width as usize * texel_bytes) else {
+            break;
+        };
+        for (x, texel) in (0..width).zip(row.chunks_exact(texel_bytes)) {
+            if texel == first {
+                continue;
+            }
+            count += 1;
+            bounds = Some(match bounds {
+                None => [x, y, x, y],
+                Some([l, t, r, b]) => [l.min(x), t.min(y), r.max(x), b.max(y)],
+            });
+        }
+    }
+    (count, bounds)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::target::fixture::{texture_desc, COLOR_FORMAT, DEPTH_FORMAT};
@@ -576,6 +611,25 @@ mod tests {
             depth,
             indexed: None,
         }
+    }
+
+    #[test]
+    fn differing_texels_are_counted_with_their_box() {
+        // 4x3 texels of 2 bytes, rows 10 bytes apart (2 bytes of padding).
+        let mut image = vec![7u8; 30];
+        image[8..10].copy_from_slice(&[0, 0]); // padding is not read
+        image[10 + 2..10 + 4].copy_from_slice(&[1, 7]); // (1, 1)
+        image[20 + 6..20 + 8].copy_from_slice(&[7, 9]); // (3, 2)
+        assert_eq!(
+            differing_texels(&image, 4, 3, 10, 2),
+            (2, Some([1, 1, 3, 2]))
+        );
+        assert_eq!(differing_texels(&[7; 30], 4, 3, 10, 2), (0, None));
+        // A short buffer reads what it holds.
+        assert_eq!(
+            differing_texels(&image[..20], 4, 3, 10, 2),
+            (1, Some([1, 1, 1, 1]))
+        );
     }
 
     #[test]
