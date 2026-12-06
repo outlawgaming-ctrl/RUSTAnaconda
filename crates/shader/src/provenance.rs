@@ -739,7 +739,7 @@ pub(crate) fn image_sources(
     let t = tuple(texture, T_DWORDS).ok_or(DESCRIPTOR_NOT_TRACED)?;
     // The address is checked below, whatever the pass calls it: a base of
     // a launch SGPR with the next or with a high half of 0 (uniform to the
-    // pass, not static), and no offset register (`ScalarLoad::of`).
+    // pass, not static), and no offset register.
     let Some(&Origin::Loaded {
         site,
         dword: first,
@@ -760,6 +760,9 @@ pub(crate) fn image_sources(
     let loaded = site_at.filter(|_| one_run).and_then(|site_at| {
         let inst = cases.get(&site_at)?.case.inst.as_ref()?;
         let load = ScalarLoad::of(inst, base_name(inst.info.name)).ok()?;
+        if load.soffset.is_some() {
+            return None;
+        }
         let base = states
             .get(&site_at)?
             .read(inst, inst.operand(Field::Sbase)?);

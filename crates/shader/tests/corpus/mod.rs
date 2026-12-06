@@ -309,6 +309,33 @@ pub const FLOWS: &[&[u32]] = &[
         0xfa00_0000,
         ENDPGM,
     ],
+    // The same pointer with an offset register: s5 = 19, then
+    // s_load_dword s4, s[2:3], s5 offset:0x8 (bytes 0x10 + 0x8: the
+    // register's two low bits dropped).
+    &[
+        0xbe82_03ff,
+        0xffff_ff00,
+        0xbe83_0380,
+        0xbe85_0393,
+        0xf400_0101,
+        0x0a00_0008,
+        ENDPGM,
+    ],
+    // The worlds' buffer descriptor in s[0:3], s5 = 19, then
+    // s_buffer_load_dword s4, s[0:3], s5.
+    &[
+        0xbe80_03ff,
+        0xffff_ff00,
+        0xbe81_03ff,
+        0x0001_0001,
+        0xbe82_03c1,
+        0xbe83_03ff,
+        0x1101_4fac,
+        0xbe85_0393,
+        0xf420_0100,
+        0x0a00_0000,
+        ENDPGM,
+    ],
     // A buffer descriptor for the worlds' memory in s[0:3] (s0 =
     // 0xffffff00, s1 = 0x10001, s2 = -1, s3 = 0x11014fac), then
     // s_buffer_load_dword s4 at 0x100 (past the low dword's carry), s5 at
