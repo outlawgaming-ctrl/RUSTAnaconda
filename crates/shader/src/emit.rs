@@ -1697,8 +1697,13 @@ fn scalar_load(inst: &Instruction, name: &str) -> Option<Body> {
     // read (run 122's dwordx16 loads stalled the first compile). It fills
     // a local array, so no SGPR is written at a run-time index: that turns
     // the whole state into an indexed array (run 125's compile took ~20 s).
+    // The SGPR offset's two low bits are dropped (`ScalarLoad::offset_in`).
+    let register = load.soffset.map_or("0u".to_string(), |s| {
+        format!("(single({s}u).x & ~{}u)", step - 1)
+    });
+    compute += &format!("uint2 start = add_pair(uint2({offset}u, 0u), {register});\n");
     compute += &format!(
-        "uint loaded[{count}];\nbool missing = false;\n[loop] for (uint i = 0u; i < {count}u; i++)\n{{\nuint2 d = buffer_dword(base, uint2({offset}u + {step}u * i, 0u));\nloaded[i] = d.x;\nif (d.y == 0u)\n{{\nmissing = true;\n}}\n}}\nif (base.z == 0u)\n{{\nrefused = 1u;\n}}\nelse if (missing)\n{{\nrefused = 2u;\n}}\n"
+        "uint loaded[{count}];\nbool missing = false;\n[loop] for (uint i = 0u; i < {count}u; i++)\n{{\nuint2 d = buffer_dword(base, add_pair(start, {step}u * i));\nloaded[i] = d.x;\nif (d.y == 0u)\n{{\nmissing = true;\n}}\n}}\nif (base.z == 0u)\n{{\nrefused = 1u;\n}}\nelse if (missing)\n{{\nrefused = 2u;\n}}\n"
     );
     let commit = match load.run() {
         Some(first) => (0..usize::from(count))
@@ -1707,7 +1712,7 @@ fn scalar_load(inst: &Instruction, name: &str) -> Option<Body> {
         None => write(
             inst,
             inst.operands.first()?,
-            &format!("uint2(buffer_dword(base, uint2({offset}u, 0u)).x, 0u)"),
+            "uint2(buffer_dword(base, start).x, 0u)",
         )?,
     };
     Some(Body {

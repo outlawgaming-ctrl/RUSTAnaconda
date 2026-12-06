@@ -387,12 +387,15 @@ pub struct ScalarLoad {
     pub base: ScalarBase,
     /// The byte offset from the base.
     pub offset: u32,
+    /// The SGPR whose value is added to `offset`, its two low bits
+    /// dropped as the hardware drops them; `None` for `null`.
+    pub soffset: Option<usize>,
 }
 
 impl ScalarLoad {
     /// The load of SMEM instruction `inst`, named `name`, or why it is not
-    /// run: other scalar memory opcodes, `glc` and `dlc`, an SGPR offset
-    /// and a negative one; for a pointer load also an offset that is not a
+    /// run: other scalar memory opcodes, `glc` and `dlc`, an offset
+    /// register other than one SGPR, and a negative offset; for a pointer load also an offset that is not a
     /// multiple of 4, and a destination that is not `count` SGPRs.
     pub fn of(inst: &Instruction, name: &str) -> Result<ScalarLoad, Refusal> {
         let pointer = POINTER_LOADS.iter().find(|(n, _)| *n == name);
@@ -418,9 +421,15 @@ impl ScalarLoad {
             reg: Special::Null,
             count: 1,
         };
-        if soffset.value != null {
-            return Err(Refusal::Operand);
-        }
+        let soffset = match &soffset.value {
+            value if *value == null => None,
+            Value::Sgpr {
+                first,
+                count: 1,
+                misaligned: false,
+            } => Some(usize::from(*first)),
+            _ => return Err(Refusal::Operand),
+        };
         let Value::Sgpr {
             first,
             count: sgprs,
@@ -452,7 +461,16 @@ impl ScalarLoad {
             count,
             base,
             offset,
+            soffset,
         })
+    }
+
+    /// The byte offset from the base when the wave's SGPRs are `sgprs`.
+    pub fn offset_in(&self, sgprs: &[u32]) -> u64 {
+        let register = self
+            .soffset
+            .map_or(0, |s| sgprs[s] & !(DWORD_BYTES as u32 - 1));
+        u64::from(self.offset) + u64::from(register)
     }
 
     /// The first of the SGPRs the load writes as a run: a pointer load's
@@ -630,9 +648,10 @@ impl Wave64 {
                 bound: None,
             },
         };
+        let offset = load.offset_in(&self.sgprs);
         let read = (0..u64::from(load.count))
             .map(|i| {
-                let address = buffer.dword_at(u64::from(load.offset) + i * DWORD_BYTES)?;
+                let address = buffer.dword_at(offset + i * DWORD_BYTES)?;
                 self.memory.dword(address).ok_or(NOT_GIVEN)
             })
             .collect::<Result<Vec<u32>, Refusal>>()?;

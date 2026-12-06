@@ -1325,8 +1325,8 @@ fn scalar_memory_forms_not_modelled_are_refused_whatever_the_wave_holds() {
     let cases: [(Line, Refusal); 4] = [
         (
             (
-                "s_buffer_load_dword s4, s[0:3], s5",
-                &[0xf4200100, 0x0a000000],
+                "s_buffer_load_dword s4, s[0:3], vcc_lo",
+                &[0xf4200100, 0xd4000000],
             ),
             Refusal::Operand,
         ),
@@ -1465,6 +1465,44 @@ fn a_pointer_load_reads_the_dwords_its_base_and_offset_name_into_count_sgprs() {
 }
 
 #[test]
+fn a_pointer_load_adds_its_offset_sgpr_without_its_two_low_bits() {
+    // s5 = 0x13 reads from byte 0x10, dword 4; with 0x8 more, dword 6.
+    let cases: [(Line, u32); 2] = [
+        (
+            ("s_load_dword s4, s[2:3], s5", &[0xf4000101, 0x0a000000]),
+            4,
+        ),
+        (
+            (
+                "s_load_dword s4, s[2:3], s5 offset:0x8",
+                &[0xf4000101, 0x0a000008],
+            ),
+            6,
+        ),
+    ];
+    for (line, dword) in cases {
+        let mut wave = pointer_wave();
+        wave.sgprs[5] = 0x13;
+        let mut want = wave.clone();
+        want.sgprs[4] = 0x5000 + dword;
+        run(&mut wave, &[line, ENDPGM]).unwrap();
+        assert!(snapshot(&wave) == snapshot(&want), "{}", line.0);
+        assert_eq!(Wave64::refusal(&decoded(line)), None, "{}", line.0);
+    }
+    // A buffer load adds it the same way.
+    let line: Line = (
+        "s_buffer_load_dword s4, s[0:3], s5",
+        &[0xf4200100, 0x0a000000],
+    );
+    let mut wave = memory_wave();
+    wave.sgprs[5] = 0x13;
+    let mut want = wave.clone();
+    want.sgprs[4] = 0x5004;
+    run(&mut wave, &[line, ENDPGM]).unwrap();
+    assert!(snapshot(&wave) == snapshot(&want), "{}", line.0);
+}
+
+#[test]
 fn a_pointer_load_refused_by_its_values_writes_nothing() {
     // A base outside the memory, past its end in the last dword only, and
     // pointers that are not canonical: each upper bit's end and the low
@@ -1507,7 +1545,8 @@ fn pointer_load_forms_not_modelled_are_refused_whatever_the_wave_holds() {
             Refusal::Modifier("dlc"),
         ),
         (
-            ("s_load_dword s4, s[2:3], s5", &[0xf4000101, 0x0a000000]),
+            // An offset register that is not one SGPR.
+            ("s_load_dword s4, s[2:3], vcc_lo", &[0xf4000101, 0xd4000000]),
             Refusal::Operand,
         ),
         // A negative offset: llvm-mc assembles none, but disassembles this.
