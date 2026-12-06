@@ -19,8 +19,9 @@
 //! ([`solid`]); then it reads them again, a round at a time, to judge
 //! whole slot values by every block's order ([`joint`]).
 //! `copies` fits the window's differences and levels the same way, then
-//! reads the BC1 chunks once more, on every core, for the values the
-//! encoder's copy rule rules out ([`copies`]).
+//! reads the BC1 chunks twice more, on every core, for the values the
+//! encoder's copy rule rules out ([`copies`]): per channel pair, then
+//! around where they peak.
 //!
 //! Clean room: the tool never loads the GPL-derived reference tables the
 //! plan replaces, or the crate loaders that read them, and
@@ -214,12 +215,11 @@ fn each_bc1_par<T: Send>(
     };
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..threads).map(|_| scope.spawn(share)).collect();
-        handles
+        // Join every thread before looking at any result.
+        let joined: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
+        joined
             .into_iter()
-            .map(|h| {
-                h.join()
-                    .map_err(|_| "a reading thread panicked".to_string())?
-            })
+            .map(|r| r.map_err(|_| "a reading thread panicked".to_string())?)
             .collect()
     })
 }
@@ -300,6 +300,7 @@ fn copies_of(root: &Path) -> Result<Value, String> {
         .map(|s| (p1.blocks[s] != [0, 0]).then(|| window::fit(&p2, s).value()))
         .collect();
     let ruled = window::seed_ruled_out(&p1, &seed);
+    drop((p1, p2));
     let tally = |frame: &copies::Frame, pairs: bool| -> Result<copies::Tally, String> {
         let shares = each_bc1_par(
             &stores,
