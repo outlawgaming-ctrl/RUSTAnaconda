@@ -244,6 +244,10 @@ const DRAW_INSTANCED: usize = trace::DRAW_LIKE;
 const DRAW_INDEXED_INSTANCED: usize = 13;
 /// `Dispatch(u32 x, u32 y, u32 z)` (run 78).
 const DISPATCH: usize = 14;
+/// `CopyBufferRegion(dst, u64 dst offset, src, u64 src offset, u64
+/// bytes)`, as on the PC; every call run 143 logged copies between two
+/// buffers over title memory.
+const COPY_BUFFER_REGION: usize = 15;
 /// `IASetIndexBuffer(*const D3D12_INDEX_BUFFER_VIEW)` (run 83).
 const IA_SET_INDEX_BUFFER: usize = trace::INDEX_BUFFER_LIKE;
 /// `IASetPrimitiveTopology(u32 topology)` (run 78).
@@ -1813,6 +1817,7 @@ const fn list_vtable() -> Vtable {
     v.0[SET_GRAPHICS_ROOT_DESCRIPTOR_TABLE] = list::set_graphics_root_descriptor_table as *const ();
     v.0[SET_GRAPHICS_ROOT_VIEW] = list::set_graphics_root_view as *const ();
     v.0[WRITE_VALUE] = list::write_value as *const ();
+    v.0[COPY_BUFFER_REGION] = list::copy_buffer_region as *const ();
     v.0[BARRIER] = list::barrier as *const ();
     v
 }

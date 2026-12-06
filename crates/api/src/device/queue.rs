@@ -26,6 +26,11 @@
 //! by a run, and a made write lands at submission, not when the host GPU
 //! reaches it. A destination not writable as it stands is not written.
 //!
+//! Each buffer copy (list slot 15) the lists hold is made on the CPU
+//! before the replay, in list order and call order, counted
+//! `Hatch::BufferCopyOnCpu`, made or not: it lands before any of the
+//! lists' draws runs, not in order with them.
+//!
 //! The mark for list calls that were not recorded is built
 //! (`Unresolved::Marked`), and so are host pipelines by description
 //! number and the first real resolver, behind `ANACONDA_DRAW_RESOLVE`
@@ -35,7 +40,7 @@ use super::list::{self, List, POINTER_BYTES, VALUE_BYTES};
 use super::{
     is_kind, trace, unserved, Object, EXECUTE_COMMAND_LISTS, LIST_KIND, QUEUE_KIND, S_OK, TOKENS,
 };
-use crate::shaders::title_write;
+use crate::shaders::{title_bytes, title_write};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::replay::Executed;
 use anaconda_memory::list::Recording;
@@ -172,6 +177,15 @@ fn submitted(this: *const Object, words: Words, last_token: u64) -> Option<Vec<&
 fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Executed {
     let mut locked: Vec<_> = lists.iter().map(|list| list.recording()).collect();
     let recordings: Vec<&Recording> = locked.iter().map(|recorded| &***recorded).collect();
+    // shortcut: each copy lands before any of the lists' draws runs, not
+    // in order with them; replay it on the host GPU in order (step 3).
+    for copy in recordings.iter().flat_map(|r| r.copies()) {
+        // Counted made or not: a made copy lands early (the shortcut above).
+        if let Some(bytes) = title_bytes(copy.src, copy.bytes) {
+            title_write(copy.dst, &bytes);
+        }
+        hatches.add(Hatch::BufferCopyOnCpu);
+    }
     let executed = gpu.execute(&recordings);
     // shortcut: the value is written when the list is submitted, not when
     // the host GPU reaches it; write it on the host queue's timeline once
@@ -380,6 +394,23 @@ mod tests {
         hand_over(&Fake::default(), &[first, second], &hatches);
         assert_eq!(slots, [2, 7], "the later list's write wins");
         assert_eq!(hatches.get(Hatch::GraphicsNotServed), 3, "each made write");
+    }
+
+    #[test]
+    fn an_execute_copies_each_buffer_range_in_list_order() {
+        let src = [1u8, 2, 3, 4];
+        let mut dst = [0u8; 4];
+        let at = |b: &[u8]| b.as_ptr() as u64;
+        let copy = |dst, src, bytes| {
+            Command::CopyBuffer(anaconda_memory::list::copy::BufferCopy { dst, src, bytes })
+        };
+        let to = dst.as_mut_ptr() as u64;
+        let first = list(&[copy(to, at(&src), 4), DRAW]);
+        let second = list(&[copy(to + 2, at(&src), 2)]);
+        let hatches = HatchTally::new();
+        hand_over(&Fake::default(), &[first, second], &hatches);
+        assert_eq!(dst, [1, 2, 1, 2], "the later list's copy wins");
+        assert_eq!(hatches.get(Hatch::BufferCopyOnCpu), 2, "each copy");
     }
 
     #[test]

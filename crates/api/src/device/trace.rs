@@ -93,6 +93,12 @@ const TOPOLOGY_VERTICES: u64 = 4;
 /// Bytes printed from vertex buffer slot 0 at most, whatever its stride.
 const TOPOLOGY_VERTEX_BYTES_MAX: u64 = 256;
 
+/// Unserved barrier calls (list slot 146) logged from any frame, with
+/// their groups and records.
+const UNSERVED_BARRIERS_LOGGED: u32 = 16;
+/// Unserved barrier calls so far.
+static UNSERVED_BARRIERS: AtomicU32 = AtomicU32::new(0);
+
 /// Index buffer calls with a non-null view so far.
 pub(super) static INDEX_VIEWS: AtomicU32 = AtomicU32::new(0);
 /// Slot 20 calls with an unserved value so far.
@@ -115,6 +121,10 @@ pub(super) fn evidence_logged(kind: usize, n: usize, before: u32, args: &[usize]
     }
     if n == INDEX_BUFFER_LIKE {
         return args[0] != 0 && take(&INDEX_VIEWS, INDEX_VIEWS_LOGGED);
+    }
+    if n == super::BARRIER {
+        // Each one puts every resource out of step for the run (run 151).
+        return take(&UNSERVED_BARRIERS, UNSERVED_BARRIERS_LOGGED);
     }
     LIST_EVIDENCE
         .iter()

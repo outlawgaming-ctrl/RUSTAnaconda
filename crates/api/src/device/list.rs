@@ -31,7 +31,9 @@
 //! The first draws of each pipeline description are dumped with the state
 //! bound before them (§9.9 step 6, [`recorded::dump`]).
 
+use super::view::host_resource;
 use super::BARRIER;
+use super::COPY_BUFFER_REGION;
 use super::{
     increment, is_kind, trace, unserved, Heap, Object, Pipeline, RootSignature,
     CLEAR_RENDER_TARGET_VIEW, DISPATCH, DRAW_INDEXED_INSTANCED, DRAW_INSTANCED, HEAP_KIND,
@@ -52,6 +54,7 @@ use anaconda_memory::list::barrier::{
     BUFFER_GROUP, GROUPS_SERVED, GROUP_BYTES, TEXTURE_BARRIERS_MAX, TEXTURE_BARRIER_BYTES,
     TEXTURE_GROUP,
 };
+use anaconda_memory::list::copy::{Buffer, BufferCopy};
 use anaconda_memory::list::dump::Dumps;
 use anaconda_memory::list::target::{TargetView, ENTRY_BYTES};
 use anaconda_memory::list::u64_at;
@@ -92,6 +95,9 @@ pub(super) struct Recorded {
     /// The barrier records (slot 146) the recording held when an execute
     /// last took it, since the last reset: the execute counted them.
     executed_barriers: u64,
+    /// The buffer copies (slot 15) the recording held when an execute last
+    /// took it, since the last reset: the execute made them.
+    executed_copies: u64,
     /// The value of the last slot 20 call when lists are recorded, while
     /// it is one slot 20 does not serve: the draws after it are logged
     /// (§9.2 evidence).
@@ -104,6 +110,7 @@ impl Recorded {
         self.executed = self.recording.work();
         self.executed_writes = self.recording.writes().count() as u64;
         self.executed_barriers = self.recording.barriers();
+        self.executed_copies = self.recording.copies().count() as u64;
     }
 }
 
@@ -156,17 +163,20 @@ impl List {
     fn reset_dropped(&self) -> Dropped {
         let mut recorded = self.recording();
         let writes = recorded.writes().count() as u64;
+        let copies = recorded.copies().count() as u64;
         let dropped = Dropped {
             work: recorded.work().saturating_sub(recorded.executed),
             writes: writes.saturating_sub(recorded.executed_writes),
             barriers: recorded
                 .barriers()
                 .saturating_sub(recorded.executed_barriers),
+            copies: copies.saturating_sub(recorded.executed_copies),
         };
         recorded.clear();
         recorded.executed = 0;
         recorded.executed_writes = 0;
         recorded.executed_barriers = 0;
+        recorded.executed_copies = 0;
         recorded.unserved_topology = None;
         dropped
     }
@@ -181,6 +191,8 @@ struct Dropped {
     writes: u64,
     /// Barrier records (slot 146).
     barriers: u64,
+    /// Buffer copies (slot 15).
+    copies: u64,
 }
 
 /// Empties the recording of the list `this`, for its reset. Work no
@@ -203,6 +215,7 @@ pub(super) fn cleared(hatches: &HatchTally, this: *const List) {
     count_dropped(hatches, dropped.work);
     count(hatches, Hatch::GraphicsNotServed, dropped.writes);
     count_unapplied(hatches, dropped.barriers);
+    count(hatches, Hatch::BufferCopyOnCpu, dropped.copies);
 }
 
 /// Marks the recording of the list `this`: method `slot` was called and
@@ -1112,6 +1125,32 @@ fn value_written(on: bool, this: *const List, words: Words) -> u32 {
     })
 }
 
+handler!(
+    /// Slot 15, `CopyBufferRegion(dst, u64 dst offset, src, u64 src offset,
+    /// u64 bytes)` (run 143): a copy between two buffers this module made
+    /// over title memory, each range inside its buffer, the two apart. The
+    /// queue makes it on the CPU at the execute (the `queue` module).
+    copy_buffer_region,
+    buffer_copied
+);
+
+fn buffer_copied(on: bool, this: *const List, words: Words) -> u32 {
+    let [dst, dst_offset, src, src_offset, bytes] = [0, 1, 2, 3, 4].map(|i| words[i] as u64);
+    record(on, this, COPY_BUFFER_REGION, words, |_| {
+        let (dst, src) = (host_resource(dst)?, host_resource(src)?);
+        (dst.title && src.title).then_some(())?;
+        let buffer = |r: &'static super::Resource| Buffer {
+            address: r.address,
+            desc: &r.desc,
+        };
+        let copy = BufferCopy::checked(buffer(dst), dst_offset, buffer(src), src_offset, bytes)?;
+        // A copy that cannot land at the execute is counted there; one
+        // whose destination is not writable now is not served.
+        title_writable(copy.dst, copy.bytes).then_some(())?;
+        Some(Command::CopyBuffer(copy))
+    })
+}
+
 /// The bytes slot 71 writes: one u32.
 pub(super) const VALUE_BYTES: u64 = 4;
 
@@ -1122,9 +1161,8 @@ handler!(
     /// subresource and a resource this module made. Run 88 read the record
     /// shape at both call sites: one group per call, texture records 0x40
     /// apart with flags 0 and every subresource, the result never tested.
-    /// Every other form, global and buffer groups among them, stays
-    /// unserved and marks the list; the buffer group stays refused and
-    /// counted until a later PR.
+    /// A buffer group is served as nothing (`buffer_barriers`); every other
+    /// form, global groups among them, stays unserved and marks the list.
     barrier,
     barriers
 );
@@ -2352,6 +2390,7 @@ mod tests {
             SET_COMPUTE_ROOT_DESCRIPTOR_TABLE,
             SET_GRAPHICS_ROOT_VIEW,
             WRITE_VALUE,
+            COPY_BUFFER_REGION,
             BARRIER,
             OM_SET_STENCIL_REF,
             SET_DEPTH_BOUNDS,
@@ -2555,6 +2594,54 @@ mod tests {
         let mut g = u32_bytes(&[kind, count]);
         g.extend((records as u64).to_le_bytes());
         g
+    }
+
+    /// A buffer description of `width` bytes, as the device keeps it.
+    fn buffer_desc(width: u64) -> Vec<u8> {
+        let mut d = vec![0; super::super::RESOURCE_DESC_BYTES];
+        d[..4].copy_from_slice(&1u32.to_le_bytes());
+        d[0x10..0x18].copy_from_slice(&width.to_le_bytes());
+        d
+    }
+
+    #[test]
+    fn a_buffer_copy_over_title_memory_is_recorded() {
+        let (dst_bytes, src_bytes) = (vec![0u8; 0x100], vec![7u8; 0x200]);
+        let over = |b: &Vec<u8>, title| {
+            resource_over(buffer_desc(b.len() as u64), b.as_ptr() as u64, title)
+        };
+        let (dst, src) = (over(&dst_bytes, true), over(&src_bytes, true));
+        let l = list();
+        // Run 143's form: dst, dst offset, src, src offset, bytes.
+        assert_eq!(copy(l, &[dst, 0x10, src, 0x80, 0x40]), S_OK);
+        assert_eq!(
+            commands(l),
+            [Command::CopyBuffer(BufferCopy {
+                dst: dst_bytes.as_ptr() as u64 + 0x10,
+                src: src_bytes.as_ptr() as u64 + 0x80,
+                bytes: 0x40,
+            })]
+        );
+        assert_eq!(marked(l), (0, None));
+        let texture = resource(texture_desc(COLOR_FORMAT, 1, 1));
+        let host = over(&dst_bytes, false);
+        let refused: [(&[usize], &str); 5] = [
+            (&[dst, 0, src, 0, 0], "no bytes"),
+            (&[dst, 0xf0, src, 0, 0x20], "past dst"),
+            (&[texture, 0, src, 0, 0x10], "a texture"),
+            (&[host, 0, src, 0, 0x10], "host memory"),
+            (&[dst, 0, 0x1234, 0, 0x10], "no object"),
+        ];
+        for (words, why) in refused {
+            let l = list();
+            assert_eq!(copy(l, words), E_NOTIMPL, "{why}");
+            assert_eq!(marked(l).1, Some(COPY_BUFFER_REGION), "{why}");
+        }
+    }
+
+    /// Calls slot 15 on `l` with `words`, recording on.
+    fn copy(l: *const List, words: &[usize]) -> u32 {
+        buffer_copied(true, l, w(words))
     }
 
     /// One buffer barrier record in the PC layout on `resource`.
