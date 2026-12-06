@@ -1253,7 +1253,7 @@ fn scalar_load(inst: &Instruction, name: &str) -> Option<Body> {
     let load = ScalarLoad::of(inst, name).ok()?;
     let (mut compute, refusal) = match load.base {
         ScalarBase::Descriptor(first) => (
-            format!("uint4 base = descriptor_base({first}u);\n"),
+            format!("uint4 base = scalar_descriptor({first}u);\n"),
             DESCRIPTOR,
         ),
         ScalarBase::Pointer(first) => (
@@ -1262,21 +1262,23 @@ fn scalar_load(inst: &Instruction, name: &str) -> Option<Body> {
         ),
     };
     let step = u32::try_from(DWORD_BYTES).ok()?;
-    let mut missing = Vec::new();
-    for i in 0..u32::from(load.count) {
-        let offset = load.offset + i * step;
-        compute += &format!("uint2 loaded_{i} = buffer_dword(base, uint2({offset}u, 0u));\n");
-        missing.push(format!("loaded_{i}.y == 0u"));
-    }
+    let (offset, count) = (load.offset, load.count);
+    let at = format!("buffer_dword(base, uint2({offset}u + {step}u * i, 0u))");
+    // One loop, not a line a dword: FXC's time grows with each inlined
+    // read (run 122's dwordx16 loads stalled the first compile).
     compute += &format!(
-        "if (base.z == 0u)\n{{\nrefused = 1u;\n}}\nelse if ({})\n{{\nrefused = 2u;\n}}\n",
-        missing.join(" || ")
+        "bool missing = false;\n[loop] for (uint i = 0u; i < {count}u; i++)\n{{\nif ({at}.y == 0u)\n{{\nmissing = true;\n}}\n}}\nif (base.z == 0u)\n{{\nrefused = 1u;\n}}\nelse if (missing)\n{{\nrefused = 2u;\n}}\n"
     );
+    // Commit reads again through `base`, taken before any SGPR is written.
     let commit = match load.run() {
-        Some(first) => (0..usize::from(load.count))
-            .map(|i| format!("st({}u, loaded_{i}.x);\n", first + i))
-            .collect(),
-        None => write(inst, inst.operands.first()?, "uint2(loaded_0.x, 0u)")?,
+        Some(first) => format!(
+            "[loop] for (uint i = 0u; i < {count}u; i++)\n{{\nst({first}u + i, {at}.x);\n}}\n"
+        ),
+        None => write(
+            inst,
+            inst.operands.first()?,
+            &format!("uint2(buffer_dword(base, uint2({offset}u, 0u)).x, 0u)"),
+        )?,
     };
     Some(Body {
         compute,

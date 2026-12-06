@@ -198,6 +198,17 @@ fn multiply(a: u32, b: u32) -> Result<u32, Refusal> {
     settle(float(a) * float(b), is_zero(a) || is_zero(b))
 }
 
+/// `a * b` by the legacy rule: a zero times anything, a NaN, an infinity
+/// or a denormal included, is +0 (the RDNA 2 ISA guide's
+/// `V_MUL_LEGACY_F32`, "DX9 rules"; LLVM folds it to +0). Otherwise a
+/// product as [`multiply`] gives it.
+fn legacy_multiply(a: u32, b: u32) -> Result<u32, Refusal> {
+    if is_zero(a) || is_zero(b) {
+        return Ok(0);
+    }
+    multiply(a, b)
+}
+
 /// `a * b + c`, rounded once.
 fn fused([a, b, c]: [u32; 3]) -> Result<u32, Refusal> {
     admit(&[a, b, c])?;
@@ -334,6 +345,10 @@ pub const OPS: &[(&str, Op)] = &[
     ("v_sub_f32", rounded(|[a, b, _]| add(a, b ^ SIGN))),
     ("v_subrev_f32", rounded(|[a, b, _]| add(b, a ^ SIGN))),
     ("v_mul_f32", rounded(|[a, b, _]| multiply(a, b))),
+    (
+        "v_mul_legacy_f32",
+        rounded(|[a, b, _]| legacy_multiply(a, b)),
+    ),
     (
         "v_fma_f32",
         Op {

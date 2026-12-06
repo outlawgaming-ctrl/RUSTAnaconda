@@ -80,6 +80,21 @@ uint4 descriptor_base(uint first)
     return uint4(ld(first), ld(first + 1u) & BASE_HIGH, shape, records);
 }
 
+// The buffer a scalar load reads through the descriptor at SGPR `first`
+// (anaconda_wave::memory::scalar_descriptor): its base as a pair, z 2 and
+// w the bound in bytes, or z 0 when it is not a buffer, swizzles, or
+// bounds past a dword of bytes.
+uint4 scalar_descriptor(uint first)
+{
+    uint high = ld(first + 1u);
+    uint stride = (high >> STRIDE_SHIFT) & STRIDE_BITS;
+    uint records = ld(first + 2u);
+    bool read = (high & SWIZZLE_ENABLE) == 0u && (ld(first + 3u) & TYPE_BITS) == 0u
+        && (stride == 0u || records <= 0xffffffffu / stride);
+    uint bound = stride == 0u ? records : records * stride;
+    return uint4(ld(first), high & BASE_HIGH, read ? 2u : 0u, bound);
+}
+
 // The address of the pointer at SGPR `first`, as a pair, with x of the
 // result's third dword 1 when its upper 16 and low 2 bits are clear.
 uint3 pointer_base(uint first)
@@ -101,6 +116,9 @@ uint2 add_pair(uint2 a, uint b)
 uint2 mem_dword(uint2 address)
 {
     uint2 base = uint2(launch[LAUNCH_REGION], launch[LAUNCH_REGION + 1u]);
+    // A 32-bit address is read in the window the region starts in
+    // (anaconda_wave::memory::Memory::dword).
+    address.y = address.y == 0u ? base.y : address.y;
     uint low = address.x - base.x;
     uint high = address.y - base.y - (address.x < base.x ? 1u : 0u);
     uint index = low / 4u;
@@ -1174,6 +1192,13 @@ uint v_add_f32(uint a, uint b, uint c, out uint why) { return float_add(a, b, wh
 uint v_sub_f32(uint a, uint b, uint c, out uint why) { return float_add(a, b ^ FLOAT_SIGN, why); }
 uint v_subrev_f32(uint a, uint b, uint c, out uint why) { return float_add(b, a ^ FLOAT_SIGN, why); }
 uint v_mul_f32(uint a, uint b, uint c, out uint why) { return float_mul(a, b, why); }
+// A zero times anything is +0 (anaconda_wave::float, legacy_multiply).
+uint v_mul_legacy_f32(uint a, uint b, uint c, out uint why)
+{
+    why = 0u;
+    if (float_is_zero(a) || float_is_zero(b)) { return 0u; }
+    return float_mul(a, b, why);
+}
 uint v_fma_f32(uint a, uint b, uint c, out uint why) { return float_fma(a, b, c, why); }
 uint v_fmac_f32(uint a, uint b, uint c, out uint why) { return float_fma(a, b, c, why); }
 

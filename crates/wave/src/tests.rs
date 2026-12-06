@@ -1141,26 +1141,49 @@ fn a_bounded_descriptor_reads_within_its_bytes_and_refuses_past_them() {
         );
         assert!(snapshot(&wave) == before, "{bytes} wrote");
     }
-    // A bounded shape with a stride is not read.
+    // With a stride the bound is the records times it: 2 of 16 bytes hold
+    // bytes 8 to 24, 1 does not.
+    for (records, read) in [(2, true), (1, false)] {
+        let mut wave = bounded(records);
+        wave.sgprs[1] |= 16 << 16;
+        let result = run(&mut wave, &[LOAD_X4_AT_8, ENDPGM]);
+        assert_eq!(result.is_ok(), read, "{records} records");
+    }
+    // A swizzled one is not read.
     let mut wave = bounded(24);
-    wave.sgprs[1] |= 1 << 16;
+    wave.sgprs[1] |= 1 << 31;
     assert_eq!(refusal(run(&mut wave, &[LOAD_X4_AT_8, ENDPGM])), DESCRIPTOR);
 }
 
 #[test]
+fn a_32_bit_address_is_read_in_the_window_the_memory_starts_in() {
+    let memory = Memory {
+        base: 0x1_2f2f_0000,
+        dwords: vec![7, 8],
+    };
+    assert_eq!(memory.dword(0x2f2f_0004), Some(8));
+    assert_eq!(memory.dword(0x1_2f2f_0004), Some(8));
+    assert_eq!(memory.dword(0x2_2f2f_0004), None);
+    let low = Memory {
+        base: 0x1000,
+        dwords: vec![7],
+    };
+    assert_eq!(low.dword(0x1000), Some(7));
+}
+
+#[test]
 fn a_load_through_another_descriptor_or_outside_the_memory_is_refused() {
-    // Each descriptor field changed by one bit alone.
-    for (word, bit) in [
-        (1, 16),
-        (1, 17),
-        (1, 30),
-        (1, 31),
-        (2, 0),
-        (3, 0),
-        (3, 24),
-        (3, 28),
-        (3, 30),
-    ] {
+    // A scalar load reads raw dwords whatever word 3's format and channel
+    // selects say.
+    for bit in [0, 12, 24, 28] {
+        let mut wave = memory_wave();
+        wave.sgprs[3] ^= 1 << bit;
+        run(&mut wave, &[LOAD_0X100, ENDPGM]).unwrap();
+        assert_eq!(wave.sgprs[4], 0x5040, "word 3 bit {bit}");
+    }
+    // Not a buffer, swizzled, or a bound past a dword of bytes (a stride
+    // of 3 times every record).
+    for (word, bit) in [(1, 17), (1, 31), (3, 30), (3, 31)] {
         let mut wave = memory_wave();
         wave.sgprs[word] ^= 1 << bit;
         let before = snapshot(&wave);
@@ -2670,6 +2693,20 @@ const FLOAT_CASES: &[FloatCase] = &[
             ([0x0080_0000, F0_5, 0], Err(float::DENORMAL)),
         ],
     ),
+    // A zero times a NaN or an infinity is +0; otherwise a product.
+    (
+        ("v_mul_legacy_f32_e32 v1, v0, v2", &[0x0e020500]),
+        &[([0, INFINITE, 0], Ok(0))],
+    ),
+    (
+        ("v_mul_legacy_f32_e64 v1, v0, v2", &[0xd5070001, 0x00020500]),
+        &[
+            ([F1_5, F2_5, 0], Ok(0x4070_0000)),
+            ([MINUS, NAN, 0], Ok(0)),
+            ([INFINITE, 0, 0], Ok(0)),
+            ([NAN, F1, 0], Err(float::NAN)),
+        ],
+    ),
     (
         ("v_min_f32_e32 v1, v0, v2", &[0x1e020500]),
         &[
@@ -3223,7 +3260,7 @@ const FMA_VCC_LO: Line = ("v_fma_f32 v1, v0, v2, vcc_lo", &[0xd54b0001, 0x01aa05
 #[test]
 fn float_modifiers_not_applied_are_refused_whatever_the_wave_holds() {
     let dpp = Refusal::Modifier("DPP on an opcode that refuses a value");
-    let cases: [(Line, Refusal); 14] = [
+    let cases: [(Line, Refusal); 13] = [
         (FLOAT_ADD_DPP, dpp),
         // A byte made a float takes no modifier: its clamp, omod, DPP and
         // SDWA forms.
@@ -3295,10 +3332,6 @@ fn float_modifiers_not_applied_are_refused_whatever_the_wave_holds() {
             Refusal::Modifier("abs"),
         ),
         // Opcodes with no established result stay refused.
-        (
-            ("v_mul_legacy_f32_e32 v1, v0, v2", &[0x0e020500]),
-            Refusal::Opcode,
-        ),
         (
             ("v_exp_f32_e64 v1, v0", &[0xd5a50001, 0x00000100]),
             Refusal::Opcode,

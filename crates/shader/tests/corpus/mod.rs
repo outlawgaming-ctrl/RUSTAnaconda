@@ -281,6 +281,32 @@ pub const FLOWS: &[&[u32]] = &[
         0xfa00_0008,
         ENDPGM,
     ],
+    // A descriptor as the title writes one (run 123): s0 = 0xffffff00,
+    // s1 = 0x100001 (stride 16), s2 = 30 records, s3 = 0x2403c (another
+    // format and channel selects, which a scalar load does not look at),
+    // then s_buffer_load_dwordx4 s[8:11], s[0:3], 0x8.
+    &[
+        0xbe80_03ff,
+        0xffff_ff00,
+        0xbe81_03ff,
+        0x0010_0001,
+        0xbe82_039e,
+        0xbe83_03ff,
+        0x0002_403c,
+        0xf428_0200,
+        0xfa00_0008,
+        ENDPGM,
+    ],
+    // A 32-bit pointer, read in the memory's window: s2 = 0xffffff00,
+    // s3 = 0, then s_load_dword s4, s[2:3], 0x0.
+    &[
+        0xbe82_03ff,
+        0xffff_ff00,
+        0xbe83_0380,
+        0xf400_0101,
+        0xfa00_0000,
+        ENDPGM,
+    ],
     // A buffer descriptor for the worlds' memory in s[0:3] (s0 =
     // 0xffffff00, s1 = 0x10001, s2 = -1, s3 = 0x11014fac), then
     // s_buffer_load_dword s4 at 0x100 (past the low dword's carry), s5 at

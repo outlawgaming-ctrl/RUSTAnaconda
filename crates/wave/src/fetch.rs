@@ -229,13 +229,6 @@ impl Buffer {
         self.address
     }
 
-    /// The same buffer `by` bytes lower, as a wave that sees memory
-    /// through a window reads it; `None` when `by` is above its address.
-    pub fn lowered(self, by: u64) -> Option<Buffer> {
-        let address = self.address.checked_sub(by)?;
-        Some(Buffer { address, ..self })
-    }
-
     /// The bytes from one vertex to the next.
     pub fn stride(&self) -> u32 {
         self.stride
