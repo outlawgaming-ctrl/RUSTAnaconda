@@ -138,6 +138,23 @@ pub struct Pipeline {
     /// (triangle when its stream names none), or the console's rectangle
     /// list (`anaconda_pipeline::TOPOLOGY_RECTANGLE`).
     pub topology_type: u32,
+    /// Set when its input layout gives its vertex shader another fetch
+    /// plan than its description's entries were made with (design
+    /// vertex-fetch.md F3): its draws are dropped as
+    /// [`replay::Unresolved::LayoutChanged`].
+    pub plan_changed: Option<PlanChanged>,
+}
+
+/// The input layouts of a pipeline whose fetch plan is not its entries'
+/// (design vertex-fetch.md F3), by the numbers the api side's log gives
+/// them; `None` for a pipeline with no input layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlanChanged {
+    /// The layout the entries were planned with: the first seen with
+    /// their code.
+    pub entries: Option<usize>,
+    /// The pipeline's own layout.
+    pub pipeline: Option<usize>,
 }
 
 /// Bound render targets and depth target, as `OMSetRenderTargets` takes
@@ -856,6 +873,7 @@ mod tests {
         description: 3,
         state_carried: true,
         topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
+        plan_changed: None,
     };
     const TARGET: u64 = 0x100;
     const DEPTH: u64 = 0x200;

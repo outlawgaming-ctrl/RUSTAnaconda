@@ -65,10 +65,10 @@ use super::barrier::TEXTURE_BARRIER_BYTES;
 use super::barrier::{host_barrier, HostBarrier, TextureBarrier, TEXTURE_BARRIERS_MAX};
 use super::target::{bound_targets, Target, TargetKind};
 use super::{
-    draw_refusal, indexed_draw_refusal, u32_at, Bound, Command, IndexBuffer, Recording, RootView,
-    Span, Topology, VertexBuffer, BLEND_FACTOR_BYTES, CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES,
-    RECT_BYTES, RENDER_TARGETS_MAX, ROOT_CONSTANTS_MAX, ROOT_CONSTANT_BYTES, VIEWPORTS_MAX,
-    VIEWPORT_BYTES, WORD_BYTES,
+    draw_refusal, indexed_draw_refusal, u32_at, Bound, Command, IndexBuffer, PlanChanged,
+    Recording, RootView, Span, Topology, VertexBuffer, BLEND_FACTOR_BYTES, CLEAR_COLOR_BYTES,
+    CPU_HANDLE_BYTES, RECT_BYTES, RENDER_TARGETS_MAX, ROOT_CONSTANTS_MAX, ROOT_CONSTANT_BYTES,
+    VIEWPORTS_MAX, VIEWPORT_BYTES, WORD_BYTES,
 };
 use anaconda_pipeline::{TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE};
 use std::collections::BTreeMap;
@@ -186,6 +186,10 @@ pub enum Unresolved {
     /// (`anaconda_wave::fetch::Buffer::checked`; `list::resolve::fetch_buffer`,
     /// design vertex-fetch.md F7).
     VertexBuffer,
+    /// The bound pipeline's input layout gives its vertex shader another
+    /// fetch plan than its description's entries were made with
+    /// ([`Draw::plan_changed`], design vertex-fetch.md F3).
+    LayoutChanged,
     /// This GPU replays nothing, or a host graphics call failed (logged).
     Host,
 }
@@ -225,6 +229,7 @@ impl Unresolved {
         Unresolved::LaunchSgprs,
         Unresolved::Memory,
         Unresolved::VertexBuffer,
+        Unresolved::LayoutChanged,
         Unresolved::Host,
     ];
 }
@@ -336,6 +341,9 @@ impl Executed {
 pub struct Draw {
     /// The bound pipeline's description number.
     pub description: usize,
+    /// Set when the bound pipeline's fetch plan is not its description's
+    /// entries' ([`super::Pipeline::plan_changed`]).
+    pub plan_changed: Option<PlanChanged>,
     /// The bound graphics root signature's id.
     pub root_signature: u64,
     /// The graphics root views bound, by root parameter index, each a CBV
@@ -760,6 +768,7 @@ fn decode_draw(
         .collect::<Result<_, Unresolved>>()?;
     Ok(Draw {
         description: pipeline.description,
+        plan_changed: pipeline.plan_changed,
         root_signature,
         views: bound.graphics_views.clone(),
         constants,
@@ -1028,6 +1037,7 @@ mod tests {
             description,
             state_carried: true,
             topology_type,
+            plan_changed: None,
         })
     }
 
@@ -1486,6 +1496,7 @@ mod tests {
             host.draws,
             [Draw {
                 description: DESCRIPTION,
+                plan_changed: None,
                 root_signature: 4,
                 views: BTreeMap::new(),
                 constants: BTreeMap::new(),

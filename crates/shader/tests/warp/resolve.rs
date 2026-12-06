@@ -222,6 +222,7 @@ fn list_into(
             description,
             state_carried: true,
             topology_type: TOPOLOGY_TRIANGLE,
+            plan_changed: None,
         }),
         Command::GraphicsRootSignature(1),
         Command::GraphicsRootView {

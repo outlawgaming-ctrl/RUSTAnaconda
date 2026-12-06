@@ -609,6 +609,7 @@ fn pipeline(description: usize) -> Command {
         description,
         state_carried: true,
         topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
+        plan_changed: None,
     })
 }
 

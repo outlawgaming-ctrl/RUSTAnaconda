@@ -36,7 +36,8 @@
 //! signature ([`Evidence::vertex_inputs`]) for the draw line's join (vertex
 //! fetch 2b). Given the pipeline's input layout, [`draw_entries`] lowers a
 //! vertex shader with its fetch plan in place of the call at dword 0
-//! (vertex fetch 6b); no caller passes a layout yet.
+//! (vertex fetch 6b); the api passes the first layout of a code pair
+//! (vertex fetch 7a).
 
 use crate::input::{self, Fetch, InputRecord, InputRefusal, SignatureElement};
 use crate::{ColourTarget, DrawError, Launch, Linkage, Lowered, Stop, PARAMETERS_OUT};
@@ -766,7 +767,7 @@ pub type InputLayout = Result<Vec<InputElement>, String>;
 /// formats ([`ConsoleShader::patched_program`]). Given the pipeline's
 /// input `layout`, a vertex shader with an input record is lowered with
 /// its fetch (`vertex_lowering`); with none, as before (vertex fetch
-/// 6b: no caller passes one yet).
+/// 6b; the api passes one from vertex fetch 7a).
 // shortcut: the launch map, a one-to-one attribute linkage and slot `n` to
 // target `n` are assumed, not read from the console's pipeline state; read
 // them when a real shader needs them (§8 step 7).
