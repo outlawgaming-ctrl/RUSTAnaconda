@@ -84,6 +84,14 @@ pub enum Hatch {
     /// count goes when a captured run establishes the console's results.
     /// No switch turns either off.
     ShaderApproximate,
+    /// A made draw whose vertex entry fetches its inputs from a vertex
+    /// buffer as the host writes the fetch (design vertex-fetch.md F8):
+    /// the join of the layout to the shader's inputs by semantic, the
+    /// registers the console's fetch writes and keeps, and UNORM as the
+    /// byte over 255 are assumed, not read from the console. Counted once
+    /// per such draw. Removed when a picture and a hardware reference
+    /// confirm those assumptions (vertex-fetch.md F1, F4, F5).
+    VertexFetchAssumed,
     /// A wave of a lowered shader stopped before `s_endpgm`, or never ran:
     /// it reached an instruction the translator refuses or does not lower
     /// yet, a word that does not decode, a branch outside the program, or
@@ -232,11 +240,12 @@ impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 33] = [
+    pub const ALL: [Hatch; 34] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
         Hatch::ShaderApproximate,
+        Hatch::VertexFetchAssumed,
         Hatch::ShaderStopped,
         Hatch::CopySkipped,
         Hatch::ReadbackDropped,

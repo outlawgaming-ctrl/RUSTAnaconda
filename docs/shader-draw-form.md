@@ -327,12 +327,18 @@ compiled, not run here; they run on Windows CI. Not run in the game.
   layouts, are compared, so an element the shader does not read changes
   nothing). The resolver drops a draw of a pipeline of another plan as
   `Unresolved::LayoutChanged`, logged once a description with both
-  layout numbers, and, until vertex fetch 7b writes the buffer header,
-  every draw of a fetching entry as `Unresolved::VertexBuffer`, logging
-  vertex 0 at the first (`list::resolve::fetch_refusal`). Compiled
-  and unit tested on Linux; the lowered fetch against the interpreter on
-  every format, in range, past the buffer and past the memory is a WARP
-  test, compiled and first run on Windows CI.
+  layout numbers (`list::resolve::fetch_buffer`). Since vertex fetch 7b
+  the resolver writes the buffer a fetching entry's plan reads into the
+  launch block's buffer header (§9.6), and drops the draw as
+  `Unresolved::VertexBuffer` when its slot is not bound or the view
+  cannot be read, or as `Unresolved::FetchRegion` when a root view chose
+  the region and the buffer is not all in it. A made fetching draw counts
+  `Hatch::VertexFetchAssumed`, and its description's first logs vertex 0
+  and what is assumed (the plan, the buffer, "host-written fetch").
+  Compiled and unit tested on Linux; the lowered fetch against the
+  interpreter on every format, in range, past the buffer and past the
+  memory is a WARP test, compiled and first run on Windows CI, as is a
+  resolver draw that fetches its triangle with no root view.
 - **v0, v3 and the input VGPRs at launch.** v0 is the vertex index for
   every vertex wave, fetching or not: the vertex entry writes it when the
   layout holds v0, and a fetching program's layout always does, since
@@ -1043,7 +1049,11 @@ method is proven.
   once per description: what they hold is static 104's first open item,
   and refusing them refused 88 % of shaders. The memory buffer is the title
   region the first root view lies in (`Unresolved::Memory` when it lies in
-  none); with no root view the launch block itself is bound as memory
+  none), or, with no root view, the region of the vertex buffer the draw
+  fetches from (vertex fetch 7b, `list::resolve::memory_address`); a
+  buffer not all inside the region a root view chose drops the draw as
+  `Unresolved::FetchRegion` (`list::resolve::region_refusal`: one region
+  a draw). With neither, the launch block itself is bound as memory
   under a region of 0 dwords, so every read stops its lane, and the launch block and stop buffers
   from two mapped rings; the stops are read after the list's fence
   (`Resolve::ran`, `Hatch::ShaderStopped`). D3D12 checks nothing a resolver promises
@@ -1088,11 +1098,12 @@ method is proven.
   memory region's header at `LAUNCH_REGION` (its base address as a pair,
   then its dwords' count), then the vertex buffer's header at
   `LAUNCH_BUFFER` (`BUFFER_DWORDS` = 4: its address as a pair, its stride
-  in bytes, its vertices' count; all zero for a draw with no fetch, which
-  today is every draw: the lowered fetch reads it (`LAUNCH_BUFFER`,
-  `LAUNCH_BUFFER_STRIDE`, `LAUNCH_BUFFER_VERTICES`, emitted from the
-  Rust constants; vertex fetch 6b), and `Layout::launch` fills it when
-  given a buffer, which no draw is until vertex fetch 7b), then at
+  in bytes, its vertices' count; all zero for a draw with no fetch: the
+  lowered fetch reads it (`LAUNCH_BUFFER`, `LAUNCH_BUFFER_STRIDE`,
+  `LAUNCH_BUFFER_VERTICES`, emitted from the Rust constants; vertex
+  fetch 6b), and `Layout::launch` fills it when given a buffer, which the
+  resolver gives `draw_launch` for each draw whose entry fetches, from
+  the view at its plan's slot (vertex fetch 7b), then at
   `LAUNCH_SITES` the given bits of the
   program's scalar-load sites, one bit a site and 32 to a dword, then each
   site's dwords in site order (shader resources plan D1). No program has
@@ -1100,7 +1111,8 @@ method is proven.
   argument feeds which SGPR is data on `Launch`, read from the stage
   record's user-SGPR table (step 8). A draw whose launch is filled in
   part by assumption (today the primitive mask's SGPR) counts
-  `Hatch::ShaderApproximate`.
+  `Hatch::ShaderApproximate`. A draw whose vertex entry fetches counts
+  `Hatch::VertexFetchAssumed` (design vertex-fetch.md F8).
 - Memory at t0 (built, not yet proven on a GPU, §9.9 step 7): title memory
   in place has no header and is one buffer for each allocation, so t0
   holds one region's dwords raw (`memory_image` in the tests) and its
@@ -1371,7 +1383,8 @@ Runs happen on the owner's machine, and their logs stay out of git.
    the fallback is a copied image, measured, and decided then. Since
    vertex fetch 6a and 6b the tail also holds the vertex buffer's header,
    which the lowered fetch reads (§4, vertex fetch; §9.6); the WARP corpus
-   fills it from the interpreter's buffer, and no replayed draw does yet.
+   fills it from the interpreter's buffer, and since vertex fetch 7b the
+   resolver fills it for each replayed draw whose entry fetches.
 8. **Shader: launch sources.** `Launch` gains the SGPR sources as data. The
    SGPR sources feed `Layout::launch`. An assumed map counts
    `Hatch::ShaderApproximate`. Proof: unit tested. The packing check on the
@@ -1458,8 +1471,9 @@ Runs happen on the owner's machine, and their logs stay out of git.
     - Vertex buffer views are not decoded: nothing on the host reads them
       yet. (Since vertex fetch 4, design vertex-fetch.md F7: a draw carries
       its views as `Draw::vertex_buffers`, and the resolver logs vertex 0
-      of a fetching description's buffer at its first made draw; nothing
-      else reads them yet.)
+      of a fetching description's buffer at its first made draw. Since
+      vertex fetch 7b the resolver writes the view its plan reads into the
+      launch block, and the vertex entry reads it at the host's execute.)
     - `frame` answers none.
     - The WARP test replays two hand-built lists through a test resolver:
       one clear and one triangle list draw are made, a triangle over each

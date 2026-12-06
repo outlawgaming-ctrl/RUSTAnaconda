@@ -9,11 +9,14 @@
 //! The vertex shape takes its buffer's base from `s[8:9]`
 //! ([`VERTEX_FROM_SGPRS`]), as a console vertex shader takes a root view's
 //! address, and its region is a host allocation opened as title memory is.
+//! A fetching vertex entry (design vertex-fetch.md F7) reads its position
+//! from a bound vertex buffer through the launch block's buffer header,
+//! with no root view, so the region is the buffer's.
 //! Not exercised here: a depth target, hardware, and a write-watched
 //! region.
 
 use super::draw::{
-    pixel, placed, triangle_drawn, vertex, Listed, Readback, CHANNELS, CLEAR, HOST_BYTES,
+    pixel, placed, triangle_drawn, vertex, Listed, Readback, CHANNELS, CLEAR, DEPTH, HOST_BYTES,
     MEMORY_BASE, TRIANGLE,
 };
 use super::turn;
@@ -22,14 +25,16 @@ use anaconda_d3d12::gpu::title_memory::TitleHeaps;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
 use anaconda_memory::list::replay::{Executed, Unresolved};
+use anaconda_memory::list::resolve::{FetchFacts, FetchInput};
 use anaconda_memory::list::target::fixture::{bound_render_target, render_target_entry, SIDE};
-use anaconda_memory::list::{self as recorded, Command, Recording, Topology};
+use anaconda_memory::list::{self as recorded, Command, Recording, Topology, VertexBuffer};
 use anaconda_memory::{DrawPipeline, GpuMemory};
 use anaconda_pipeline::launch::{Launch as SgprLaunch, LaunchRefusal, Source, SourceKind};
 use anaconda_pipeline::root_signature::Descriptor;
 use anaconda_pipeline::{OPAQUE, TOPOLOGY_TRIANGLE};
-use anaconda_shader::{lower_lane, ColourTarget, Launch, Linkage};
+use anaconda_shader::{lower_lane, lower_lane_fetching, ColourTarget, Launch, Linkage, Lowered};
 use anaconda_wave::export::ColourFormat;
+use anaconda_wave::fetch::{Fetch, Format, Input, FLOAT_BYTES};
 use anaconda_wave::memory::Memory;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
@@ -48,6 +53,10 @@ const OTHER_FORMAT: usize = 1;
 const NO_LAUNCH: usize = 2;
 /// One whose launch map names no root view.
 const NO_VIEW: usize = 3;
+/// One whose vertex entry fetches its position, with no root view.
+const FETCHES: usize = 4;
+/// One whose vertex entry fetches, with root view 0 choosing the region.
+const FETCHES_IN_VIEW: usize = 5;
 /// The target's format, and the other format.
 const FLOAT4: u32 = DXGI_FORMAT_R32G32B32A32_FLOAT.0 as u32;
 const UNORM4: u32 = DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32;
@@ -70,6 +79,66 @@ const UNTRACKED: u64 = 0x10;
 /// The SGPRs the vertex shape reads its base from, and the user SGPRs.
 const PAIR_FIRST: u8 = 8;
 const USER_SGPRS: u16 = 10;
+
+/// A fetching vertex program, synthetic encodings: `s_swappc_b64 s[4:5],
+/// s[4:5]` (the call the fetch takes the place of), `v_mov_b32_e32 v7,
+/// 1.0`, `exp pos0 v4, v5, v6, v7 done`, `exp param0 v4, v5, v6, v7`,
+/// `s_endpgm`: the fetched position is exported as itself and as the
+/// parameter.
+const FETCH_POSITION: &[u32] = &[
+    0xbe84_2104,
+    0x7e0e_02f2,
+    0xf800_08cf,
+    0x0706_0504,
+    0xf800_020f,
+    0x0706_0504,
+    0xbf81_0000,
+];
+/// The fetched vertex: x, y and depth as three floats.
+const FETCHED_FLOATS: u32 = 3;
+const FETCHED_STRIDE: u32 = FETCHED_FLOATS * FLOAT_BYTES;
+/// Where the fetched vertices lie in the allocation: its start, apart
+/// from the scene at its end.
+const FETCHED_AT: usize = 0;
+
+/// The plan [`FETCH_POSITION`] is lowered with: three floats at 0 to
+/// v4-v6.
+fn position_fetch() -> Fetch {
+    Fetch {
+        inputs: vec![Input {
+            first_vgpr: 4,
+            used: 0b111,
+            format: Format::Float32 {
+                components: FETCHED_FLOATS as u8,
+            },
+            offset: 0,
+        }],
+        vertex_id: true,
+        instance_id: false,
+    }
+}
+
+/// What the resolver reads of that plan: slot 0, one vertex's bytes.
+fn position_facts() -> FetchFacts {
+    FetchFacts {
+        slot: 0,
+        reads: FETCHED_STRIDE,
+        inputs: vec![FetchInput {
+            semantic: "POSITION0".to_string(),
+            offset: 0,
+            components: FETCHED_FLOATS,
+            component_bytes: FLOAT_BYTES,
+        }],
+    }
+}
+
+/// The fetched triangle's vertex `n`: its position, and its parameter,
+/// the same values as dwords.
+fn fetched_vertex(n: usize) -> ([f32; 4], [u32; 4]) {
+    let (x, y) = TRIANGLE[n];
+    let position = [x, y, DEPTH, 1.0];
+    (position, position.map(f32::to_bits))
+}
 
 /// The memory the vertex shape reads: the triangle's corners as vertices
 /// 0, 1 and 2, the rest zero; at the base the interpreter's vertex shape
@@ -98,11 +167,10 @@ fn sgpr_launch() -> SgprLaunch {
     }
 }
 
-/// The descriptions: [`DRAWS`], [`OTHER_FORMAT`], [`NO_LAUNCH`] and
-/// [`NO_VIEW`], each
-/// the shapes' entries. Their text lives for the test binary.
-fn described() -> Listed<'static> {
-    let vs = lower_lane(VERTEX_FROM_SGPRS, STEP_LIMIT);
+/// A pipeline of `vs` and the pixel shape drawing to the float target,
+/// with the launch map [`sgpr_launch`]. Its text lives for the test
+/// binary.
+fn pipeline_of(vs: &Lowered) -> DrawPipeline<'static> {
     let ps = lower_lane(PIXEL_SHAPE, STEP_LIMIT);
     let vertex = vs
         .vertex(&Launch {
@@ -119,7 +187,7 @@ fn described() -> Listed<'static> {
         format: ColourFormat::Abgr16Float,
     }];
     let pixel = ps.pixel(&linkage, &targets).unwrap();
-    let draws = DrawPipeline {
+    DrawPipeline {
         vertex: vertex.leak(),
         geometry: None,
         pixel: pixel.leak(),
@@ -132,6 +200,22 @@ fn described() -> Listed<'static> {
         stop_slots: [vs.draw_stop_slots(), ps.draw_stop_slots(), 0],
         stop_names: [&[], &[]],
         fetch: None,
+    }
+}
+
+/// The descriptions: [`DRAWS`], [`OTHER_FORMAT`], [`NO_LAUNCH`] and
+/// [`NO_VIEW`], each the shapes' entries, then [`FETCHES`] and
+/// [`FETCHES_IN_VIEW`], the fetching program's.
+fn described() -> Listed<'static> {
+    let draws = pipeline_of(&lower_lane(VERTEX_FROM_SGPRS, STEP_LIMIT));
+    let no_view = Ok(&*Box::leak(Box::new(SgprLaunch {
+        sources: Vec::new(),
+        prim_mask_sgpr: USER_SGPRS as u8,
+    })));
+    let fetching = lower_lane_fetching(FETCH_POSITION, STEP_LIMIT, &position_fetch());
+    let fetches_in_view = DrawPipeline {
+        fetch: Some(Box::leak(Box::new(position_facts()))),
+        ..pipeline_of(&fetching)
     };
     Listed {
         pipelines: vec![
@@ -145,12 +229,14 @@ fn described() -> Listed<'static> {
                 ..draws
             },
             DrawPipeline {
-                launch: Ok(Box::leak(Box::new(SgprLaunch {
-                    sources: Vec::new(),
-                    prim_mask_sgpr: USER_SGPRS as u8,
-                }))),
+                launch: no_view,
                 ..draws
             },
+            DrawPipeline {
+                launch: no_view,
+                ..fetches_in_view
+            },
+            fetches_in_view,
         ],
         asked: AtomicUsize::new(0),
     }
@@ -169,8 +255,8 @@ fn list(description: usize, view: u32, address: u64, vertices: u32, clear: bool)
         FLOAT4,
         RESOURCE,
         description,
-        view,
-        address,
+        (view, address),
+        None,
         vertices,
         clear,
     )
@@ -188,13 +274,14 @@ fn clear_colour(format: u32) -> [f32; CHANNELS] {
 }
 
 /// As [`list`], into a target of `format` over the title resource
-/// `resource`.
+/// `resource`, with root view `view.0` at `view.1`, and `vertex_buffer`
+/// bound at slot 0 when given.
 fn list_into(
     format: u32,
     resource: u64,
     description: usize,
-    view: u32,
-    address: u64,
+    (view, address): (u32, u64),
+    vertex_buffer: Option<VertexBuffer>,
     vertices: u32,
     clear: bool,
 ) -> Recording {
@@ -231,13 +318,26 @@ fn list_into(
             kind: Some(Descriptor::Srv),
         },
         bound_render_target(&mut r, HANDLE, format, resource),
-        Command::Draw {
-            vertices,
-            instances: 1,
-            start_vertex: 0,
-            start_instance: 0,
-        },
     ]);
+    if let Some(buffer) = vertex_buffer {
+        let view = [
+            &buffer.address.to_le_bytes()[..],
+            &buffer.size.to_le_bytes(),
+            &buffer.stride.to_le_bytes(),
+        ]
+        .concat();
+        commands.push(Command::VertexBuffers {
+            start: 0,
+            count: 1,
+            views: Some(r.copy(&view).unwrap()),
+        });
+    }
+    commands.extend([Command::Draw {
+        vertices,
+        instances: 1,
+        start_vertex: 0,
+        start_instance: 0,
+    }]);
     for command in commands {
         r.push(command);
     }
@@ -266,12 +366,24 @@ impl Title {
         unsafe {
             let dwords = std::slice::from_raw_parts_mut(host.cast::<u32>(), HOST_BYTES / 4);
             dwords[SCENE_AT / 4..].copy_from_slice(&memory.dwords);
+            let fetched = (0..TRIANGLE.len()).flat_map(|n| fetched_vertex(n).1[..3].to_vec());
+            for (dword, value) in dwords[FETCHED_AT / 4..].iter_mut().zip(fetched) {
+                *dword = value;
+            }
         }
         let heaps = TitleHeaps::new(gpu.device().clone())
             .with_draw_resolve(
                 gpu.clone(),
                 Arc::new(described()),
-                [DRAWS, OTHER_FORMAT, NO_LAUNCH, NO_VIEW].into(),
+                [
+                    DRAWS,
+                    OTHER_FORMAT,
+                    NO_LAUNCH,
+                    NO_VIEW,
+                    FETCHES,
+                    FETCHES_IN_VIEW,
+                ]
+                .into(),
             )
             .unwrap();
         heaps.commit(host as u64, HOST_BYTES as u64).unwrap();
@@ -279,6 +391,15 @@ impl Title {
             heaps: Some(heaps),
             host,
             address: host as u64 + SCENE_AT as u64,
+        }
+    }
+
+    /// The view of the fetched triangle's vertices.
+    fn fetched(&self) -> VertexBuffer {
+        VertexBuffer {
+            address: self.host as u64 + FETCHED_AT as u64,
+            size: TRIANGLE.len() as u32 * FETCHED_STRIDE,
+            stride: FETCHED_STRIDE,
         }
     }
 
@@ -362,8 +483,8 @@ fn the_frame_reads_back_the_last_drawn_rgba8_target() {
         UNORM4,
         RGBA8_RESOURCE,
         OTHER_FORMAT,
-        0,
-        title.address,
+        (0, title.address),
+        None,
         3,
         true,
     );
@@ -405,8 +526,8 @@ fn a_placeholder_target_is_filled_before_its_first_draw_in_each_execute() {
             UNORM4,
             RGBA8_RESOURCE,
             OTHER_FORMAT,
-            0,
-            title.address,
+            (0, title.address),
+            None,
             3,
             clear,
         );
@@ -476,4 +597,66 @@ fn the_resolver_refuses_by_name_and_counts_stops() {
         assert_eq!(executed.draws_made, 1, "{executed:?}");
         assert_eq!(executed.stops_reached, 1, "{executed:?}");
     }
+}
+
+/// What this proves: a draw with no root view whose vertex entry fetches
+/// reads its positions from the bound vertex buffer through the launch
+/// block's buffer header, in the region opened at the buffer, and draws
+/// the triangle it exports, counted as assumed; a draw with no buffer
+/// bound is `VertexBuffer`, and a buffer outside the region the root
+/// view chose is `FetchRegion`.
+#[test]
+fn a_draw_fetches_its_vertices_from_its_buffer_and_refuses_another_region() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let title = Title::new(&gpu);
+    let fetching = |description, view, buffer| {
+        let root = (0, view);
+        title.execute(&list_into(
+            FLOAT4,
+            RESOURCE,
+            description,
+            root,
+            buffer,
+            3,
+            true,
+        ))
+    };
+    let executed = fetching(FETCHES, title.address, Some(title.fetched()));
+    assert_eq!(
+        (
+            executed.draws_made,
+            executed.draws_fetch_assumed,
+            executed.stops_reached
+        ),
+        (1, 1, 0),
+        "{executed:?}"
+    );
+    let target = title.heaps().host_target(RESOURCE).expect("a host target");
+    let pixels = Readback::of(&gpu, &target);
+    let corner: Vec<[f32; 4]> = (0..3).map(|n| fetched_vertex(n).0).collect();
+    let colour = pixel(&scene(), fetched_vertex(0).1);
+    let clear = [CLEAR.to_bits(); CHANNELS];
+    let inside = triangle_drawn(&pixels, SIDE, &corner, colour, clear);
+    assert!(inside > 0, "the fetched triangle covers pixel centres");
+
+    let refused = |executed: Executed, why: Unresolved| {
+        assert_eq!(executed.draws_made, 0, "{why:?}: {executed:?}");
+        assert_eq!(executed.draws_refused.of(why), 1, "{executed:?}");
+    };
+    refused(
+        fetching(FETCHES, title.address, None),
+        Unresolved::VertexBuffer,
+    );
+    let elsewhere = VertexBuffer {
+        address: UNTRACKED,
+        ..title.fetched()
+    };
+    refused(
+        fetching(FETCHES_IN_VIEW, title.address, Some(elsewhere)),
+        Unresolved::FetchRegion,
+    );
 }
