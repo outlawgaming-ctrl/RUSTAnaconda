@@ -118,8 +118,8 @@ fn the_fetch_is_lowered_in_place_of_the_call_and_the_layout_holds_what_follows()
     assert!(text.contains("uint vertices = launch[LAUNCH_BUFFER_VERTICES];"));
     assert_eq!(
         text.matches("[loop]").count(),
-        2,
-        "a check, then the writes"
+        3,
+        "a check with its dword loop, then the writes"
     );
 }
 
@@ -130,31 +130,36 @@ fn the_fetch_reads_each_used_component_by_its_format() {
     let v = |reg| lowered.layout.first(Slot::Vgpr(reg)).unwrap();
     assert!(text.contains(&format!("uint n = ld({}u + lane);", v(VERTEX_INDEX))));
     assert!(text.contains("if (n >= vertices)\n{\nrefused = 1u;"));
-    // Floats: one dword a used component, written as it is.
-    for (c, offset) in [(0, 0), (1, 4), (2, 8)] {
-        let read = format!("uint2 read_0_{c} = fetch_dword(vertex_base, at_vertex + {offset}u);");
-        assert!(text.contains(&read), "{read}");
-        assert!(text.contains(&format!("st({}u + lane, read_0_{c}.x);", v(4 + c))));
+    // One dword a used float component, one for a normalised input:
+    // position x, y, z, the colour, then the coordinate's u, v.
+    assert!(lowered
+        .hlsl
+        .contains("static const uint FETCH_OFFSETS[6] = { 0u, 4u, 8u, 12u, 16u, 20u };"));
+    assert!(text.contains("[loop] for (uint d = 0u; d < 6u; d++)"));
+    assert!(text.contains(
+        "uint2 read = fetch_dword(vertex_base, at_vertex + FETCH_OFFSETS[d]);\nif (read.y == 0u)\n{\nrefused = 2u;"
+    ));
+    // Floats are written as they are.
+    for (c, d) in [(0u8, 0), (1, 1), (2, 2)] {
+        let float = format!(
+            "st({}u + lane, fetch_staged[{d}u * HELD + lane]);",
+            v(4 + c)
+        );
+        assert!(text.contains(&float), "{float}");
     }
-    assert!(text.contains("read_2_1 = fetch_dword(vertex_base, at_vertex + 20u);"));
-    assert!(
-        !text.contains("read_2_2"),
-        "a coordinate has two components"
-    );
+    assert!(text.contains(&format!(
+        "st({}u + lane, fetch_staged[5u * HELD + lane]);",
+        v(13)
+    )));
     // Normalised bytes: one dword, each byte through the table.
-    assert!(text.contains("uint2 read_1 = fetch_dword(vertex_base, at_vertex + 12u);"));
     for c in 0..4u8 {
         let byte = format!(
-            "st({}u + lane, UNORM8[(read_1.x >> {}u) & 255u]);",
+            "st({}u + lane, UNORM8[(fetch_staged[3u * HELD + lane] >> {}u) & 255u]);",
             v(8 + c),
             u32::from(c) * 8
         );
         assert!(text.contains(&byte), "{byte}");
     }
-    // Any dword not given refuses the lane.
-    assert!(text.contains("read_0_0.y == 0u || "));
-    assert!(text.contains("read_1.y == 0u || "));
-    assert!(text.contains("read_2_1.y == 0u)\n{\nrefused = 2u;"));
     // The table is the interpreter's, bit for bit.
     let table = anaconda_wave::fetch::unorm8_table();
     let bits: Vec<String> = table.iter().map(|b| format!("{b:#x}u")).collect();
@@ -185,16 +190,21 @@ fn unused_components_and_floats_alone_read_and_declare_nothing_more() {
     fetch.inputs[0].used = 0b101;
     fetch.inputs.remove(1);
     let lowered = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &fetch);
-    let text = fetch_text(&lowered);
-    assert!(text.contains("read_0_0") && text.contains("read_0_2"));
-    assert!(!text.contains("read_0_1"), "y is not used");
+    assert!(fetch_text(&lowered).contains("d < 4u"));
+    // x and z: y is not used.
+    assert!(lowered
+        .hlsl
+        .contains("static const uint FETCH_OFFSETS[4] = { 0u, 8u, 16u, 20u };"));
     assert!(lowered.layout.first(Slot::Vgpr(5)).is_none());
     assert!(!lowered.hlsl.contains("UNORM8"), "no normalised input");
     // Normalised bytes none of which is used: no dword is read.
     let mut fetch = three_fetch();
     fetch.inputs[1].used = 0;
     let lowered = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &fetch);
-    assert!(!fetch_text(&lowered).contains("read_1"));
+    assert!(lowered
+        .hlsl
+        .contains("static const uint FETCH_OFFSETS[5] = { 0u, 4u, 8u, 16u, 20u };"));
+    assert!(!lowered.hlsl.contains("UNORM8"), "no byte used");
 }
 
 #[test]

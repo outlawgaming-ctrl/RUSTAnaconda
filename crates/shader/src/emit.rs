@@ -1067,35 +1067,31 @@ fn fetch_function(
     partial: bool,
 ) -> (String, String, String) {
     let index = layout.vgpr(VERTEX_INDEX);
-    let (mut reads, mut given, mut writes) = (String::new(), Vec::new(), String::new());
-    for (i, input) in fetch.inputs.iter().enumerate() {
-        let mut read = |name: String, offset: u32| {
-            reads += &format!("uint2 {name} = fetch_dword(vertex_base, at_vertex + {offset}u);\n");
-            given.push(format!("{name}.y == 0u"));
-        };
+    // Every dword a vertex is read for, by its offset; dword `d` of lane
+    // `lane` is staged at d * HELD + lane.
+    let (mut offsets, mut writes) = (Vec::new(), String::new());
+    for input in &fetch.inputs {
         let used = input.used_components();
         match input.format {
             Format::Float32 { .. } => {
                 for c in used {
-                    let name = format!("read_{i}_{c}");
-                    read(
-                        name.clone(),
-                        input.offset + u32::from(c) * fetch::FLOAT_BYTES,
-                    );
+                    let d = offsets.len();
+                    offsets.push(input.offset + u32::from(c) * fetch::FLOAT_BYTES);
                     let to = layout.vgpr(input.first_vgpr + c);
-                    writes += &format!("st({to}u + lane, {name}.x);\n");
+                    writes += &format!("st({to}u + lane, fetch_staged[{d}u * HELD + lane]);\n");
                 }
             }
             // One dword for every component, read once there is a use.
             Format::Unorm8x4 if input.used != 0 => {
-                let name = format!("read_{i}");
-                read(name.clone(), input.offset);
+                let d = offsets.len();
+                offsets.push(input.offset);
                 for c in used {
                     let shift = u32::from(c) * u8::BITS;
                     let to = layout.vgpr(input.first_vgpr + c);
                     let byte = u8::MAX;
-                    writes +=
-                        &format!("st({to}u + lane, UNORM8[({name}.x >> {shift}u) & {byte}u]);\n");
+                    writes += &format!(
+                        "st({to}u + lane, UNORM8[(fetch_staged[{d}u * HELD + lane] >> {shift}u) & {byte}u]);\n"
+                    );
                 }
             }
             Format::Unorm8x4 => {}
@@ -1104,7 +1100,7 @@ fn fetch_function(
     let unorm = fetch
         .inputs
         .iter()
-        .any(|input| input.format == Format::Unorm8x4);
+        .any(|input| input.format == Format::Unorm8x4 && input.used != 0);
     let table = if unorm {
         let bits: Vec<String> = unorm8_table().iter().map(|b| format!("{b:#x}u")).collect();
         format!(
@@ -1114,10 +1110,25 @@ fn fetch_function(
     } else {
         String::new()
     };
-    let missing = if given.is_empty() {
+    let dwords = offsets.len();
+    let staged = if dwords == 0 {
         String::new()
     } else {
-        format!("if ({})\n{{\nrefused = 2u;\n}}\n", given.join(" || "))
+        let listed: Vec<String> = offsets.iter().map(|o| format!("{o}u")).collect();
+        format!(
+            "static const uint FETCH_OFFSETS[{dwords}] = {{ {} }};\nstatic uint fetch_staged[{dwords}u * HELD];\n",
+            listed.join(", ")
+        )
+    };
+    // One read site in a loop over the dwords: FXC refused the vertex
+    // entry (X3511, unrolling the program's loop) once a case held enough
+    // reads written out one by one.
+    let read = if dwords == 0 {
+        String::new()
+    } else {
+        format!(
+            "[loop] for (uint d = 0u; d < {dwords}u; d++)\n{{\nuint2 read = fetch_dword(vertex_base, at_vertex + FETCH_OFFSETS[d]);\nif (read.y == 0u)\n{{\nrefused = 2u;\n}}\nfetch_staged[d * HELD + lane] = read.x;\n}}\n"
+        )
     };
     let not_launched = if partial {
         let number = FETCH_REFUSALS.len() + 1;
@@ -1129,7 +1140,7 @@ fn fetch_function(
         "static const uint LAUNCH_BUFFER = {LAUNCH_BUFFER}u;
 static const uint LAUNCH_BUFFER_STRIDE = {LAUNCH_BUFFER_STRIDE}u;
 static const uint LAUNCH_BUFFER_VERTICES = {LAUNCH_BUFFER_VERTICES}u;
-{table}
+{table}{staged}
 // The dword `bytes` past `base`, as mem_dword gives it: not given where
 // the sum wraps past the top of the address space, as the interpreter's
 // checked sums are not.
@@ -1141,12 +1152,10 @@ return address.y < base.y ? uint2(0u, 0u) : mem_dword(address);
 "
     );
     // Inline in the case, each lane loop in its own block, as every other
-    // lane instruction is: a function holding the loop made FXC try to
-    // unroll the program's loop (X3511).
-    let vertex = format!("uint n = ld({index}u + lane);\n");
-    let at_vertex = "uint at_vertex = n * stride;\n";
+    // lane instruction is. The check reads and stages every dword; the
+    // commit, run only when nothing refused, writes from the stage.
     let check = format!(
-        "if (refused == 0u)\n{{\n{vertex}if (n >= vertices)\n{{\nrefused = 1u;\n}}\nelse\n{{\n// Below vertices, size / stride: a vertex's bytes count in 32 bits.\n{at_vertex}{reads}{missing}}}\n}}\n"
+        "if (refused == 0u)\n{{\nuint n = ld({index}u + lane);\nif (n >= vertices)\n{{\nrefused = 1u;\n}}\nelse\n{{\n// Below vertices, size / stride: a vertex's bytes count in 32 bits.\nuint at_vertex = n * stride;\n{read}}}\n}}\n"
     );
     let compute = format!(
         "uint2 exec = pair(EXEC);
@@ -1157,7 +1166,11 @@ refused = {not_launched};
 {}",
         each_active_lane(&check)
     );
-    let commit = each_active_lane(&format!("{vertex}{at_vertex}{reads}{writes}"));
+    let commit = if writes.is_empty() {
+        String::new()
+    } else {
+        each_active_lane(&writes)
+    };
     (tables, compute, commit)
 }
 
