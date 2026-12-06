@@ -108,8 +108,44 @@ fn every_fetch_leaves_each_wave_as_the_interpreter_does() {
         for fetch in &corpus::fetches() {
             let lane = lower_lane_fetching(program, corpus::STEP_LIMIT, fetch);
             let vertex = lane.vertex(&VERTEX_INDEX).unwrap();
+            // DIAGNOSTIC (to be removed): which change lets FXC take it.
+            let table = |t: &str| t.replace("UNORM8[", "(").replace("& 255u]", "& 255u)");
+            let plain = |t: &str| {
+                t.replace(
+                    "return address.y < base.y ? uint2(0u, 0u) : mem_dword(address);",
+                    "return mem_dword(address);",
+                )
+            };
+            let unmarked = |t: &str| t.replace("[loop] for (uint lane", "for (uint lane");
+            let no_reads =
+                |t: &str| t.replace("fetch_dword(vertex_base, at_vertex + ", "uint2(1u, 0u * ");
+            let variants: Vec<(&str, String)> = vec![
+                ("original", vertex.clone()),
+                ("no table", table(&vertex)),
+                ("plain dword", plain(&vertex)),
+                ("table and plain", plain(&table(&vertex))),
+                ("lane loops unmarked", unmarked(&vertex)),
+                ("no reads", no_reads(&vertex)),
+            ];
+            let mut said = Vec::new();
+            for (name, text) in &variants {
+                let result = compile(text, VERTEX_PROFILE);
+                said.push(format!(
+                    "{name}: {}",
+                    if result.is_ok() {
+                        "ok".to_string()
+                    } else {
+                        "refused".to_string()
+                    }
+                ));
+            }
+            eprintln!(
+                "DIAGNOSTIC {program:#x?} inputs {}: {}",
+                fetch.inputs.len(),
+                said.join("; ")
+            );
             if let Err(error) = compile(&vertex, VERTEX_PROFILE) {
-                panic!("{program:#x?}, vertex: {error}");
+                panic!("{program:#x?}, vertex: {error}\n{}", said.join("; "));
             }
         }
     }
