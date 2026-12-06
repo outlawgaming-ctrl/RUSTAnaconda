@@ -299,6 +299,24 @@ fn evidence_reads_its_record_with_the_records_vgpr_count() {
     );
 }
 
+#[test]
+fn a_signature_part_not_read_is_refused_by_its_own_name() {
+    let mut bytes = record(&three());
+    put(&mut bytes, VGPRS_AT as usize, u32::from(VGPRS));
+    let unread = ContainerError::Missing("ISG1 part");
+    let shader = Evidence {
+        isg1: Err(unread.clone()),
+        ..evidence(bytes.clone())
+    };
+    assert_eq!(
+        shader.vertex_inputs(),
+        Err(InputRefusal::SignatureUnread(unread))
+    );
+    // No part at all is no elements, for the plan to refuse.
+    let (_, elements) = evidence(bytes).vertex_inputs().unwrap().unwrap();
+    assert!(elements.is_empty());
+}
+
 /// An input element with no system value, all its components used.
 fn element(name: &str, register: u32, mask: u8) -> SignatureElement {
     SignatureElement {
@@ -500,8 +518,284 @@ fn every_refusal_says_its_name() {
         InputRefusal::Signature { len: 0 },
         InputRefusal::SignatureName { element: 0 },
         InputRefusal::SignatureCount(0),
+        InputRefusal::SignatureUnread(ContainerError::Missing("")),
+        InputRefusal::Layout,
+        InputRefusal::Unfed {
+            register: 0,
+            semantic: None,
+        },
+        InputRefusal::Unfed {
+            register: 0,
+            semantic: Some(String::new()),
+        },
+        InputRefusal::Twice {
+            semantic: String::new(),
+        },
+        InputRefusal::Format(0),
+        InputRefusal::Component {
+            semantic: String::new(),
+            used: 0,
+            format: 0,
+        },
+        InputRefusal::Class {
+            semantic: String::new(),
+            class: 0,
+            step: 0,
+        },
+        InputRefusal::AppendAligned {
+            semantic: String::new(),
+        },
+        InputRefusal::Unaligned {
+            semantic: String::new(),
+            offset: 0,
+        },
+        InputRefusal::Slots {
+            semantic: String::new(),
+            slot: 0,
+            first: 0,
+        },
     ];
     for refusal in refusals {
         assert!(refusal.to_string().starts_with(refusal.name()), "{refusal}");
     }
+}
+
+/// The class of a per-instance element
+/// (`D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA`).
+const PER_INSTANCE: u32 = 1;
+/// The slot the title puts its per-instance descs on.
+const INSTANCE_SLOT: u32 = 31;
+/// A format the fetch does not read (`DXGI_FORMAT_R16G16B16A16_UNORM`).
+const UNREAD_FORMAT: u32 = 11;
+
+/// A per-vertex layout element on slot 0.
+fn layout_element(semantic: &str, format: u32, offset: u32) -> InputElement {
+    InputElement {
+        semantic: semantic.to_string(),
+        index: 0,
+        format,
+        slot: 0,
+        offset,
+        class: PER_VERTEX,
+        step: 0,
+    }
+}
+
+/// A layout feeding [`three`]: position, colour bytes and a coordinate at
+/// 0, 12 and 16.
+fn three_layout() -> Vec<InputElement> {
+    vec![
+        layout_element("POSITION", R32G32B32_FLOAT, 0),
+        layout_element("COLOR", R8G8B8A8_UNORM, 12),
+        layout_element("TEXCOORD", R32G32_FLOAT, 16),
+    ]
+}
+
+/// The plan of [`three`] with [`three_elements`] and `layout`.
+fn plan_of(layout: &[InputElement]) -> Result<Fetch, InputRefusal> {
+    let record = input_record(&record(&three()), VGPRS).unwrap().unwrap();
+    plan(&record, &three_elements(), Some(layout))
+}
+
+/// [`three_layout`] with its element `n` changed by `change`.
+fn changed(n: usize, change: impl FnOnce(&mut InputElement)) -> Vec<InputElement> {
+    let mut layout = three_layout();
+    change(&mut layout[n]);
+    layout
+}
+
+#[test]
+fn each_format_is_planned_and_the_reads_are_the_largest_end() {
+    let input = |semantic: &str, first_vgpr, used, format, offset| Input {
+        semantic: semantic.to_string(),
+        first_vgpr,
+        used,
+        format,
+        slot: 0,
+        offset,
+    };
+    assert_eq!(
+        plan_of(&three_layout()),
+        Ok(Fetch {
+            inputs: vec![
+                input("POSITION0", 4, XYZ, R32G32B32_FLOAT, 0),
+                input("COLOR0", 8, XYZW, R8G8B8A8_UNORM, 12),
+                input("TEXCOORD0", 12, XY, R32G32_FLOAT, 16),
+            ],
+            reads: 24,
+        })
+    );
+}
+
+#[test]
+fn names_are_joined_without_case_and_unused_elements_ignored() {
+    let mut layout = three_layout();
+    layout[0].semantic = "position".to_string();
+    layout[2].semantic = "TexCoord".to_string();
+    // No entry names it: its format, class, offset and slot are not looked at.
+    layout.push(InputElement {
+        semantic: "NORMAL".to_string(),
+        index: 0,
+        format: UNREAD_FORMAT,
+        slot: INSTANCE_SLOT,
+        offset: APPEND_ALIGNED,
+        class: PER_INSTANCE,
+        step: 1,
+    });
+    // Nor is another index of a used name.
+    layout.push(InputElement {
+        index: 1,
+        ..layout[1].clone()
+    });
+    assert_eq!(plan_of(&layout), plan_of(&three_layout()));
+    assert!(plan_of(&layout).is_ok());
+}
+
+#[test]
+fn a_layout_not_read_is_refused() {
+    let record = input_record(&record(&three()), VGPRS).unwrap().unwrap();
+    assert_eq!(
+        plan(&record, &three_elements(), None),
+        Err(InputRefusal::Layout)
+    );
+}
+
+#[test]
+fn an_entry_with_no_element_is_unfed() {
+    let mut layout = three_layout();
+    layout.remove(1);
+    assert_eq!(
+        plan_of(&layout),
+        Err(InputRefusal::Unfed {
+            register: 1,
+            semantic: Some("COLOR0".to_string()),
+        })
+    );
+    // Another index of the name does not feed it.
+    let other = changed(1, |e| e.index = 1);
+    assert_eq!(plan_of(&other), plan_of(&layout));
+    let record = input_record(&record(&three()), VGPRS).unwrap().unwrap();
+    assert_eq!(
+        plan(&record, &[], Some(&three_layout())),
+        Err(InputRefusal::Unfed {
+            register: 0,
+            semantic: None,
+        })
+    );
+}
+
+#[test]
+fn two_elements_of_one_semantic_are_refused() {
+    let mut layout = three_layout();
+    layout.push(layout_element("color", R8G8B8A8_UNORM, 20));
+    assert_eq!(
+        plan_of(&layout),
+        Err(InputRefusal::Twice {
+            semantic: "COLOR0".to_string()
+        })
+    );
+}
+
+#[test]
+fn a_format_the_fetch_does_not_read_is_refused() {
+    let layout = changed(2, |e| e.format = UNREAD_FORMAT);
+    assert_eq!(plan_of(&layout), Err(InputRefusal::Format(UNREAD_FORMAT)));
+}
+
+#[test]
+fn a_used_component_the_format_lacks_is_refused() {
+    let layout = changed(1, |e| e.format = R32G32B32_FLOAT);
+    assert_eq!(
+        plan_of(&layout),
+        Err(InputRefusal::Component {
+            semantic: "COLOR0".to_string(),
+            used: XYZW,
+            format: R32G32B32_FLOAT,
+        })
+    );
+}
+
+#[test]
+fn an_element_not_read_once_a_vertex_is_refused() {
+    let class = |class, step| {
+        Err(InputRefusal::Class {
+            semantic: "TEXCOORD0".to_string(),
+            class,
+            step,
+        })
+    };
+    let layout = changed(2, |e| e.class = PER_INSTANCE);
+    assert_eq!(plan_of(&layout), class(PER_INSTANCE, 0));
+    let layout = changed(2, |e| e.step = 1);
+    assert_eq!(plan_of(&layout), class(PER_VERTEX, 1));
+}
+
+#[test]
+fn an_entry_fed_only_by_a_per_instance_desc_is_class() {
+    // The title's slot-31 per-instance desc, in a format the fetch does not
+    // read: Class, not Unfed, Format or Slots.
+    let layout = changed(1, |e| {
+        e.slot = INSTANCE_SLOT;
+        e.class = PER_INSTANCE;
+        e.step = 1;
+        e.format = UNREAD_FORMAT;
+    });
+    assert_eq!(
+        plan_of(&layout),
+        Err(InputRefusal::Class {
+            semantic: "COLOR0".to_string(),
+            class: PER_INSTANCE,
+            step: 1,
+        })
+    );
+}
+
+#[test]
+fn an_append_aligned_offset_is_its_own_refusal_not_unaligned() {
+    let layout = changed(2, |e| e.offset = APPEND_ALIGNED);
+    assert_eq!(
+        plan_of(&layout),
+        Err(InputRefusal::AppendAligned {
+            semantic: "TEXCOORD0".to_string()
+        })
+    );
+}
+
+#[test]
+fn an_offset_the_fetch_cannot_read_is_unaligned() {
+    let unaligned = |offset| {
+        Err(InputRefusal::Unaligned {
+            semantic: "TEXCOORD0".to_string(),
+            offset,
+        })
+    };
+    let layout = changed(2, |e| e.offset = 18);
+    assert_eq!(plan_of(&layout), unaligned(18));
+    // Aligned, but its bytes end past the largest offset.
+    let last = APPEND_ALIGNED - (OFFSET_ALIGNMENT - 1);
+    let layout = changed(2, |e| e.offset = last);
+    assert_eq!(plan_of(&layout), unaligned(last));
+    // Before the slot is checked, as every other Unaligned is.
+    let layout = changed(2, |e| {
+        e.offset = last;
+        e.slot = 1;
+    });
+    assert_eq!(plan_of(&layout), unaligned(last));
+}
+
+#[test]
+fn an_element_on_a_second_slot_is_refused() {
+    let layout = changed(2, |e| e.slot = 1);
+    assert_eq!(
+        plan_of(&layout),
+        Err(InputRefusal::Slots {
+            semantic: "TEXCOORD0".to_string(),
+            slot: 1,
+            first: 0,
+        })
+    );
+    // One slot that is not 0 is one buffer.
+    let mut layout = three_layout();
+    layout.iter_mut().for_each(|e| e.slot = 1);
+    assert_eq!(plan_of(&layout).unwrap().inputs[0].slot, 1);
 }

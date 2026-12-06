@@ -32,9 +32,11 @@
 //! A vertex record's input entries (+0x78, their count at +0x118) and the
 //! mask of the VGPRs its fetch hands back (+0x220) are read by
 //! [`Evidence::input_record`] ([`crate::input`], vertex fetch 2a); the
-//! fields' meaning is inferred, and only tests read them yet.
+//! fields' meaning is inferred. A vertex [`DrawEntry`] keeps them with the
+//! signature ([`Evidence::vertex_inputs`]) for the draw line's join (vertex
+//! fetch 2b); nothing is lowered from them.
 
-use crate::input::{self, InputRecord, InputRefusal};
+use crate::input::{self, InputRecord, InputRefusal, SignatureElement};
 use crate::{ColourTarget, DrawError, Launch, Linkage, Lowered, Stop, PARAMETERS_OUT};
 use anaconda_pipeline::dxbc::{self, PartError, DXBC_TAG};
 use anaconda_pipeline::launch::{self as sgprs, LaunchRefusal, StageMap};
@@ -199,6 +201,9 @@ pub struct ConsoleShader {
     pub evidence: Evidence,
 }
 
+/// A fetching vertex shader's input record and its signature's elements.
+pub type VertexInputs = (InputRecord, Vec<SignatureElement>);
+
 /// A block or part kept as evidence: its bytes, none, or why it is not
 /// read. Never a reason the shader is not read.
 pub type Kept = Result<Option<Vec<u8>>, ContainerError>;
@@ -264,6 +269,22 @@ impl Evidence {
             len: self.record.len(),
         };
         input::input_record(&self.record, self.vgprs().map_err(|_| short)?)
+    }
+
+    /// A vertex shader's input record with its signature's elements, what
+    /// [`input::plan`] joins: none for a shader with no fetch. With no
+    /// signature part there are no elements, so the plan refuses every
+    /// entry as `Unfed`; a part not read is refused as `SignatureUnread`.
+    pub fn vertex_inputs(&self) -> Result<Option<VertexInputs>, InputRefusal> {
+        let Some(record) = self.input_record()? else {
+            return Ok(None);
+        };
+        let signature = match &self.isg1 {
+            Ok(Some(isg1)) => input::signature(isg1)?,
+            Ok(None) => Vec::new(),
+            Err(why) => return Err(InputRefusal::SignatureUnread(why.clone())),
+        };
+        Ok(Some((record, signature)))
     }
 }
 
@@ -702,6 +723,10 @@ pub struct DrawEntry {
     /// container's user-SGPR table ([`Evidence::launch_sgprs`]), or why
     /// they are not taken.
     pub user_sgprs: Result<StageMap, LaunchRefusal>,
+    /// A vertex entry's input record and signature
+    /// ([`Evidence::vertex_inputs`]), or why they are not taken; none for
+    /// a shader with no fetch and for a pixel entry.
+    pub inputs: Result<Option<VertexInputs>, InputRefusal>,
 }
 
 impl DrawEntry {
@@ -727,15 +752,18 @@ pub fn draw_entries(
 ) -> (Result<DrawEntry, String>, Result<DrawEntry, String>) {
     let lowered = |program: &[u32]| crate::lower_lane(program, REPORT_STEP_LIMIT);
     let read = |container| read(container).map_err(|error| format!("not read: {error}"));
-    let vertex =
-        read(vertex).map(|shader| (shader.evidence.launch_sgprs(), lowered(&shader.program)));
+    let vertex = read(vertex).map(|shader| {
+        let evidence = &shader.evidence;
+        let starts = (evidence.launch_sgprs(), evidence.vertex_inputs());
+        (starts, lowered(&shader.program))
+    });
     // The pixel takes in what the vertex hands on (`Linkage::handed_on`).
     let handed_on = vertex.as_ref().ok().map(|(_, lowered)| lowered.handed_on());
-    let vertex = vertex.and_then(|(user_sgprs, lowered)| {
+    let vertex = vertex.and_then(|((user_sgprs, inputs), lowered)| {
         let launch = Launch {
             vertex_index: Some(VERTEX_INDEX),
         };
-        entry(lowered.vertex(&launch), &lowered, user_sgprs)
+        entry(lowered.vertex(&launch), &lowered, user_sgprs, inputs)
     });
     // The container is read; its export patch is what a refusal here names.
     let pixel = read(pixel).and_then(|shader| {
@@ -757,7 +785,12 @@ pub fn draw_entries(
                 format,
             })
             .collect();
-        entry(lowered.pixel(&linkage, &targets), &lowered, user_sgprs)
+        entry(
+            lowered.pixel(&linkage, &targets),
+            &lowered,
+            user_sgprs,
+            Ok(None),
+        )
     });
     (vertex, pixel)
 }
@@ -776,11 +809,12 @@ fn stops_said(stops: &[Stop]) -> String {
 }
 
 /// The entry of `lowered` whose HLSL is `hlsl`, launched from
-/// `user_sgprs`, or why it is not made.
+/// `user_sgprs`, with the vertex `inputs`, or why it is not made.
 fn entry(
     hlsl: Result<String, DrawError>,
     lowered: &Lowered,
     user_sgprs: Result<StageMap, LaunchRefusal>,
+    inputs: Result<Option<VertexInputs>, InputRefusal>,
 ) -> Result<DrawEntry, String> {
     let hlsl = hlsl.map_err(|e| format!("not made: {e}"))?;
     Ok(DrawEntry {
@@ -789,6 +823,7 @@ fn entry(
         stop_names: crate::draw_stop_names(lowered.stops()),
         handed_on: lowered.handed_on(),
         user_sgprs,
+        inputs,
     })
 }
 

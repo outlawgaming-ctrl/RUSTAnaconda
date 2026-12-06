@@ -14,7 +14,9 @@
 //! what it holds behind its first stops, in counts (§10).
 //! Each distinct input layout is copied at creation, logged once with a
 //! number, and named by number on the draw line (docs/shader-draw-form.md
-//! §9.9, vertex fetch 1); nothing is keyed on it yet.
+//! §9.9, vertex fetch 1); nothing is keyed on it yet. A fetching vertex
+//! shader's line adds its inputs joined to that layout, or the refusal
+//! (`anaconda_shader::input::plan`, vertex fetch 2b).
 
 use anaconda_measure::Hatch;
 use anaconda_memory::list as recorded;
@@ -26,7 +28,8 @@ use anaconda_pipeline::{
     Subobject, APPEND_ALIGNED, INPUT_ELEMENT_BYTES, MOST_SEMANTIC_BYTES, TOPOLOGY_RECTANGLE,
     TOPOLOGY_TRIANGLE,
 };
-use anaconda_shader::container::{draw_entries, draw_line, report, DrawEntry};
+use anaconda_shader::container::{draw_entries, draw_line, report, DrawEntry, VertexInputs};
+use anaconda_shader::input::{highest_component, plan, Fetch, InputRecord, InputRefusal};
 use anaconda_shader::{rectangle, ColourFormat, RectStop};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -250,17 +253,18 @@ fn semantic_name(address: u64) -> Option<Vec<u8>> {
     Some(name)
 }
 
-/// The number of the input layout of `count` elements at `elements`; and,
-/// the first time that layout is seen, its line.
-fn of_layout(elements: u64, count: u32) -> (usize, Vec<String>) {
+/// The number of the input layout of `count` elements at `elements`, with
+/// the layout; and, the first time that layout is seen, its line.
+fn of_layout(elements: u64, count: u32) -> ((usize, Layout), Vec<String>) {
     let layout = input_layout(elements, count);
+    let kept = layout.clone();
     let mut layouts = LAYOUTS.lock().unwrap_or_else(PoisonError::into_inner);
     let Layouts {
         numbers,
         append_aligned,
     } = &mut *layouts;
     let next = numbers.len();
-    first_seen(numbers, layout, |layout| {
+    let (number, first) = first_seen(numbers, layout, |layout| {
         let line = match layout {
             Ok(elements) => {
                 let aligned = elements
@@ -279,7 +283,8 @@ fn of_layout(elements: u64, count: u32) -> (usize, Vec<String>) {
             Err(why) => format!("input layout {next} not read: {why}, first at {elements:#x}"),
         };
         (next, vec![line])
-    })
+    });
+    ((number, kept), first)
 }
 
 /// `element` as a layout's line says it; the name escaped, as title bytes
@@ -382,9 +387,9 @@ pub(crate) fn of_stream(address: u64, size: u64) -> (Vec<String>, Option<recorde
                 state.targets = named.to_vec();
             }
             Subobject::InputLayout { elements, count } => {
-                let (number, first) = of_layout(*elements, *count);
+                let (numbered, first) = of_layout(*elements, *count);
                 lines.extend(first);
-                layout = Some(number);
+                layout = Some(numbered);
             }
             Subobject::DepthStencilFormat(format) => state.depth = *format,
             Subobject::PrimitiveTopology(topology) => state.topology = *topology,
@@ -394,7 +399,7 @@ pub(crate) fn of_stream(address: u64, size: u64) -> (Vec<String>, Option<recorde
     }
     let mut bound = None;
     if let Some((vertex, pixel)) = vertex.zip(pixel) {
-        let (line, described) = of_draw(vertex, pixel, layout, &state);
+        let (line, described) = of_draw(vertex, pixel, layout.as_ref(), &state);
         lines.push(line);
         bound = described.map(|description| recorded::Pipeline {
             description,
@@ -508,16 +513,18 @@ impl Draws {
 fn of_draw(
     vertex: Blob,
     pixel: Blob,
-    layout: Option<usize>,
+    layout: Option<&(usize, Layout)>,
     state: &State,
 ) -> (String, Option<usize>) {
     let mut number = None;
     let made = entries_of(vertex, pixel, state).and_then(|(entries, described)| {
         number = Some(described);
+        let inputs = inputs_said(&entries.0.inputs, layout)
+            .map_or(String::new(), |said| format!("; {said}"));
         let layout = DRAWS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .layout_said(&entries, layout);
+            .layout_said(&entries, layout.map(|(n, _)| *n));
         let line = draw_line(Ok(&entries.0), Ok(&entries.1));
         let geometry = geometry(&entries, state);
         let line = match geometry {
@@ -525,7 +532,7 @@ fn of_draw(
             None => line,
         };
         let line = format!(
-            "{line}; description {described}; {layout}; targets {:?}, depth {}; {}",
+            "{line}; description {described}; {layout}{inputs}; targets {:?}, depth {}; {}",
             state.targets,
             state.depth,
             launch_said(&entries.2)
@@ -553,6 +560,56 @@ fn of_draw(
         line
     });
     (line, number)
+}
+
+/// The join of a vertex entry's `inputs` with the draw's numbered input
+/// `layout` ([`plan`], vertex fetch 2b), as the draw line says it: each
+/// input's semantic, register and VGPRs and the bytes of a vertex read, or
+/// the refusal. None for a shader with no fetch. Log only: nothing is
+/// keyed or lowered on it.
+fn inputs_said(
+    inputs: &Result<Option<VertexInputs>, InputRefusal>,
+    layout: Option<&(usize, Layout)>,
+) -> Option<String> {
+    let named = layout.map_or("no layout".to_string(), |(n, _)| format!("layout {n}"));
+    let joined = match inputs {
+        Ok(None) => return None,
+        Err(why) => Err(why.clone()),
+        Ok(Some((record, signature))) => {
+            // No layout is no elements; a layout not read refuses.
+            let elements = match layout {
+                None => Some(&[][..]),
+                Some((_, layout)) => layout.as_deref().ok(),
+            };
+            plan(record, signature, elements).map(|fetch| fetch_said(record, &fetch))
+        }
+    };
+    // Escaped: a semantic name is title bytes.
+    let joined =
+        joined.unwrap_or_else(|why| format!("refused: {}", why.to_string().escape_debug()));
+    Some(format!("vertex inputs: {named}; {joined}"))
+}
+
+/// `fetch`, planned from `record`, as the draw line says it.
+fn fetch_said(record: &InputRecord, fetch: &Fetch) -> String {
+    // The plan has one input for each entry, in order.
+    let mut said: Vec<_> = record
+        .entries
+        .iter()
+        .zip(&fetch.inputs)
+        .map(|(entry, input)| {
+            let register = entry.register;
+            // The index is digits, which escape as themselves.
+            let semantic = input.semantic.escape_debug();
+            let first = input.first_vgpr;
+            let last = first + highest_component(input.used);
+            format!("{semantic} -> register {register} -> v{first}-v{last}")
+        })
+        .collect();
+    if let Some(first) = fetch.inputs.first() {
+        said.push(format!("slot {} reads {} bytes", first.slot, fetch.reads));
+    }
+    said.join("; ")
 }
 
 /// The geometry entry ([`rectangle`]) of `entries` drawing with `state`:
@@ -730,6 +787,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::device::PIPELINE_DESC_BYTES;
     use anaconda_pipeline::TOPOLOGY_LINE;
+    use anaconda_shader::input::SignatureElement;
 
     /// A stream record's tag for the vertex stage, as `anaconda-pipeline`
     /// numbers it.
@@ -848,6 +906,7 @@ pub(crate) mod tests {
             stop_names: Vec::new(),
             handed_on: vec![HANDED_ON],
             user_sgprs: Err(LaunchRefusal::NotRead),
+            inputs: Ok(None),
         };
         let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
         draws
@@ -1193,12 +1252,10 @@ pub(crate) mod tests {
 
     #[test]
     fn each_input_layout_is_logged_once_and_named_on_the_draw_line() {
-        // DXGI's R32G32B32_FLOAT and R8G8B8A8_UNORM.
-        const POSITION: u32 = 6;
-        const COLOUR: u32 = 28;
+        use anaconda_shader::input::{R32G32B32_FLOAT, R8G8B8A8_UNORM};
         let name = name_buffer(b"LOGGEDONCE");
-        let mut descs = element_desc(&name, 0, POSITION, 0);
-        descs.extend(element_desc(&name, 1, COLOUR, APPEND_ALIGNED));
+        let mut descs = element_desc(&name, 0, R32G32B32_FLOAT, 0);
+        descs.extend(element_desc(&name, 1, R8G8B8A8_UNORM, APPEND_ALIGNED));
         let mut stream = described_with(&LAYOUT_CODE, 0);
         stream.extend(layout_record(descs.as_ptr() as u64, 2));
         let (lines, bound) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
@@ -1294,6 +1351,7 @@ pub(crate) mod tests {
             stop_names: Vec::new(),
             handed_on: Vec::new(),
             user_sgprs: Err(LaunchRefusal::NotRead),
+            inputs: Ok(None),
         };
         let mut draws = Draws {
             entries: BTreeMap::new(),
@@ -1325,5 +1383,84 @@ pub(crate) mod tests {
             again.ends_with("entries seen with two layouts 2"),
             "{again}"
         );
+    }
+
+    #[test]
+    fn the_draw_line_joins_a_fetching_shaders_inputs_to_its_layout() {
+        use anaconda_shader::input::{
+            InputEntry, FIRST_INPUT_VGPR, INPUT_VGPR_STEP, PER_VERTEX, R32G32B32_FLOAT,
+            R32G32_FLOAT, R8G8B8A8_UNORM,
+        };
+        const UNREAD_FORMAT: u32 = 11;
+        // The used masks of three, four and two components.
+        const XYZ: u8 = 0x7;
+        const XYZW: u8 = 0xf;
+        const XY: u8 = 0x3;
+        let entry = |register: u8, used| InputEntry {
+            register,
+            used,
+            first_vgpr: FIRST_INPUT_VGPR + INPUT_VGPR_STEP * register,
+        };
+        let record = InputRecord {
+            entries: vec![entry(0, XYZ), entry(1, XYZW), entry(2, XY)],
+            vertex_id: false,
+            instance_id: false,
+        };
+        let signed = |name: &str, register| SignatureElement {
+            name: name.to_string(),
+            index: 0,
+            system_value: 0,
+            register,
+            mask: XYZW,
+            used: XYZW,
+        };
+        let signature = vec![
+            signed("POSITION", 0),
+            signed("COLOR", 1),
+            signed("TEXCOORD", 2),
+        ];
+        let element = |semantic: &str, format, offset| InputElement {
+            semantic: semantic.to_string(),
+            index: 0,
+            format,
+            slot: 0,
+            offset,
+            class: PER_VERTEX,
+            step: 0,
+        };
+        let elements = vec![
+            element("POSITION", R32G32B32_FLOAT, 0),
+            element("COLOR", R8G8B8A8_UNORM, 12),
+            element("TEXCOORD", R32G32_FLOAT, 16),
+        ];
+        let inputs = Ok(Some((record, signature)));
+        assert_eq!(
+            inputs_said(&inputs, Some(&(3, Ok(elements.clone())))).unwrap(),
+            "vertex inputs: layout 3; POSITION0 -> register 0 -> v4-v6; \
+             COLOR0 -> register 1 -> v8-v11; TEXCOORD0 -> register 2 -> v12-v13; \
+             slot 0 reads 24 bytes"
+        );
+        let mut unread = elements;
+        unread[1].format = UNREAD_FORMAT;
+        assert_eq!(
+            inputs_said(&inputs, Some(&(3, Ok(unread)))).unwrap(),
+            "vertex inputs: layout 3; refused: Format 11"
+        );
+        assert_eq!(
+            inputs_said(&inputs, Some(&(4, Err("not read".to_string())))).unwrap(),
+            "vertex inputs: layout 4; refused: Layout: the input layout was not read"
+        );
+        assert_eq!(
+            inputs_said(&inputs, None).unwrap(),
+            "vertex inputs: no layout; refused: Unfed: POSITION0 (input register 0) \
+             has no layout element"
+        );
+        // A record refusal is said by name; a shader with no fetch says nothing.
+        let refused = Err(InputRefusal::Count(9));
+        assert_eq!(
+            inputs_said(&refused, None).unwrap(),
+            "vertex inputs: no layout; refused: Count: 9 entries, above 7"
+        );
+        assert_eq!(inputs_said(&Ok(None), None), None);
     }
 }
