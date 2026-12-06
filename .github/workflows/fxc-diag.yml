@@ -1,28 +1,27 @@
 name: fxc-diag
-# Temporary: times the parts of the WARP fetch check.
+# Temporary: times FXC on variants of the slow lowered shaders.
 on:
   push:
     branches: [claude/project-thread-pih2qf]
 jobs:
-  fetch:
+  fxc:
     runs-on: windows-latest
-    timeout-minutes: 20
-    env:
-      ANACONDA_REQUIRE_GPU: "1"
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p anaconda-shader --test differential --no-run
-      - run: cargo test -p anaconda-shader --test differential warp::every_fetch -- --nocapture
-        timeout-minutes: 4
-        continue-on-error: true
       - shell: pwsh
         run: |
           $fxc = (Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1).FullName
-          Get-ChildItem $env:RUNNER_TEMP -Filter *.hlsl | ForEach-Object {
-            $profile = if ($_.Name -like 'vtx*') { 'vs_5_0' } else { 'cs_5_0' }
+          Get-Content diag/cases.txt | ForEach-Object -ThrottleLimit 4 -Parallel {
+            $name, $file, $profile, $flags = $_ -split ' ', 4
+            $out = Join-Path $env:RUNNER_TEMP "$name.cso"
+            $log = Join-Path $env:RUNNER_TEMP "$name.txt"
             $sw = [Diagnostics.Stopwatch]::StartNew()
-            $p = Start-Process -FilePath $fxc -ArgumentList "/nologo /T $profile /E main /O3 /Fo `"$env:RUNNER_TEMP\$($_.BaseName).cso`" `"$($_.FullName)`"" -NoNewWindow -PassThru -RedirectStandardError "$env:RUNNER_TEMP\$($_.BaseName).err"
-            if (-not $p.WaitForExit(60000)) { $p.Kill(); Write-Host "$($_.Name) TIMEOUT over 60 s" } else { Write-Host ("{0} exit {1} {2:N1} s" -f $_.Name, $p.ExitCode, $sw.Elapsed.TotalSeconds) }
+            $p = Start-Process -FilePath $using:fxc -ArgumentList "/nologo /T $profile /E main $flags /Fo `"$out`" $file" -NoNewWindow -PassThru -RedirectStandardError $log -RedirectStandardOutput "$log.out"
+            if (-not $p.WaitForExit(90000)) { $p.Kill(); Write-Host "RESULT $name TIMEOUT over 90 s" }
+            else {
+              $err = (Get-Content $log | Where-Object { $_ -match 'error' } | Select-Object -First 1)
+              $size = if (Test-Path $out) { (Get-Item $out).Length } else { 0 }
+              Write-Host ("RESULT {0} exit {1} {2:N1} s dxbc {3} {4}" -f $name, $p.ExitCode, $sw.Elapsed.TotalSeconds, $size, $err)
+            }
           }
