@@ -96,19 +96,6 @@ uint2 add_pair(uint2 a, uint b)
     return uint2(low, a.y + (low < b ? 1u : 0u));
 }
 
-// The dword at byte `at` (a pair) of buffer `buffer` (descriptor_base's
-// shape), with y 1 when it lies wholly within the bound and the memory
-// gives it, else 0 and 0.
-uint2 buffer_dword(uint4 buffer, uint2 at)
-{
-    bool inside = buffer.z == 1u
-        || (at.y == 0u && at.x <= buffer.w && buffer.w - at.x >= 4u);
-    uint2 address = add_pair(buffer.xy, at.x);
-    address.y += at.y;
-    uint2 loaded = mem_dword(address);
-    return inside ? loaded : uint2(0u, 0u);
-}
-
 // The dword of the memory at `address`, with y 1 when it is given and
 // dword-aligned, else 0 and 0. A uint2 address has no 64-bit arithmetic.
 uint2 mem_dword(uint2 address)
@@ -122,6 +109,19 @@ uint2 mem_dword(uint2 address)
     // branch, so the read itself never leaves the region.
     uint value = memory[given ? index : 0u];
     return given ? uint2(value, 1u) : uint2(0u, 0u);
+}
+
+// The dword at byte `at` (a pair) of buffer `buffer` (descriptor_base's
+// shape), with y 1 when it lies wholly within the bound and the memory
+// gives it, else 0 and 0.
+uint2 buffer_dword(uint4 buffer, uint2 at)
+{
+    bool inside = buffer.z == 1u
+        || (at.y == 0u && at.x <= buffer.w && buffer.w - at.x >= 4u);
+    uint2 address = add_pair(buffer.xy, at.x);
+    address.y += at.y;
+    uint2 loaded = mem_dword(address);
+    return inside ? loaded : uint2(0u, 0u);
 }
 
 // Whether a lane is active that the wave was not launched with: one past
