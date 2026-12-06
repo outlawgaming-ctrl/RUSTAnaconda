@@ -13,8 +13,8 @@
 //! PR 3, Q7); with `ANACONDA_SHADER_SURVEY`, a survey line before it too:
 //! what it holds behind its first stops, in counts (§10).
 //! Each distinct input layout is copied at creation, logged once with a
-//! number, and named by number on the draw line (vertex-fetch.md
-//! F3, PR 1); nothing is keyed on it yet.
+//! number, and named by number on the draw line (docs/shader-draw-form.md
+//! §9.9, vertex fetch 1); nothing is keyed on it yet.
 
 use anaconda_measure::Hatch;
 use anaconda_memory::list as recorded;
@@ -199,7 +199,8 @@ type Layout = Result<Vec<InputElement>, String>;
 /// The input layouts seen, each with its number, so each is logged once.
 struct Layouts {
     numbers: BTreeMap<Layout, usize>,
-    /// Elements with an append-aligned offset, over every layout seen.
+    /// Elements with an append-aligned offset, over the distinct layouts
+    /// seen: a layout used by many pipelines counts once.
     append_aligned: usize,
 }
 
@@ -210,20 +211,20 @@ static LAYOUTS: Mutex<Layouts> = Mutex::new(Layouts {
 
 /// The input layout of `count` elements at `elements` in title memory.
 /// Copied here, inside the title's create call, as the title's array need
-/// not outlive it.
+/// not outlive it. A refusal names no address, so refusals at many
+/// addresses are one layout and logged once.
 fn input_layout(elements: u64, count: u32) -> Layout {
     let len = input_layout_bytes(count).map_err(|e| e.to_string())?;
     if len == 0 {
         return Ok(Vec::new());
     }
-    let descs = title_bytes(elements, len as u64)
-        .ok_or_else(|| format!("no readable element array at {elements:#x}"))?;
+    let descs = title_bytes(elements, len as u64).ok_or("no readable element array")?;
     descs
         .chunks_exact(INPUT_ELEMENT_BYTES)
         .map(|desc| {
             let desc = desc.try_into().expect("an exact chunk");
             let at = InputElement::name_address(desc);
-            let name = semantic_name(at).ok_or_else(|| format!("no readable name at {at:#x}"))?;
+            let name = semantic_name(at).ok_or("no readable name")?;
             InputElement::parse(desc, &name).map_err(|e| e.to_string())
         })
         .collect()
@@ -270,18 +271,19 @@ fn of_layout(elements: u64, count: u32) -> (usize, Vec<String>) {
                 let said: Vec<_> = elements.iter().map(element_said).collect();
                 format!(
                     "input layout {next} of {} elements: [{}]; append-aligned offsets {aligned}, \
-                     {append_aligned} in the run",
+                     {append_aligned} over distinct layouts",
                     elements.len(),
                     said.join(", ")
                 )
             }
-            Err(why) => format!("input layout {next} not read: {why}"),
+            Err(why) => format!("input layout {next} not read: {why}, first at {elements:#x}"),
         };
         (next, vec![line])
     })
 }
 
-/// `element` as a layout's line says it.
+/// `element` as a layout's line says it; the name escaped, as title bytes
+/// with a line break in them would otherwise split the log line.
 fn element_said(element: &InputElement) -> String {
     let offset = match element.offset {
         APPEND_ALIGNED => "append-aligned".to_string(),
@@ -289,7 +291,12 @@ fn element_said(element: &InputElement) -> String {
     };
     format!(
         "{}{} format {} slot {} offset {offset} class {} step {}",
-        element.semantic, element.index, element.format, element.slot, element.class, element.step
+        element.semantic.escape_debug(),
+        element.index,
+        element.format,
+        element.slot,
+        element.class,
+        element.step
     )
 }
 
@@ -447,8 +454,9 @@ struct Draws {
     /// address of the entries.
     layouts: BTreeMap<usize, Option<usize>>,
     /// The entries seen with a second input layout, by address: what
-    /// keying descriptions on the layout would split (vertex-fetch.md
-    /// F3).
+    /// keying descriptions on the layout would split (docs/shader-draw-form.md
+    /// §9.9). Entries are keyed by vertex code, pixel code and target
+    /// formats, so the same code with other formats is other entries.
     two_layouts: BTreeSet<usize>,
 }
 
@@ -486,7 +494,7 @@ impl Draws {
         }
         self.two_layouts.insert(key);
         format!(
-            "{said}, its code first seen with {}; code seen with two layouts {}",
+            "{said}, its entries first seen with {}; entries seen with two layouts {}",
             layout_named(first),
             self.two_layouts.len()
         )
@@ -1220,7 +1228,7 @@ pub(crate) mod tests {
         let unterminated = [b'A'; MOST_SEMANTIC_BYTES];
         let unterminated = element_desc(&unterminated, 0, 0, 0);
         let refused = [
-            (layout_record(0, 1), "no readable element array at 0x0"),
+            (layout_record(0, 1), "no readable element array"),
             (layout_record(0, 33), "33 input elements, over 32"),
             (
                 layout_record(unterminated.as_ptr() as u64, 1),
@@ -1232,9 +1240,31 @@ pub(crate) mod tests {
             stream.extend(record);
             let (lines, bound) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
             let logged = line_starting(&lines, "input layout ");
-            assert!(logged.ends_with(&format!(" not read: {why}")), "{logged}");
+            assert!(
+                logged.contains(&format!(" not read: {why}, first at ")),
+                "{logged}"
+            );
             assert!(bound.is_some(), "{lines:?}");
         }
+        // The same refusal at another address is the same layout: not
+        // logged again.
+        let elsewhere = [b'A'; MOST_SEMANTIC_BYTES];
+        let elsewhere = element_desc(&elsewhere, 0, 0, 0);
+        let mut stream = described_with(&LAYOUT_CODE, 0);
+        stream.extend(layout_record(elsewhere.as_ptr() as u64, 1));
+        let (lines, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        assert!(
+            !lines.iter().any(|l| l.starts_with("input layout ")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_semantic_name_is_logged_escaped() {
+        let name = name_buffer(b"A\nB");
+        let desc = element_desc(&name, 0, 0, 0);
+        let element = InputElement::parse(desc[..].try_into().unwrap(), &name).unwrap();
+        assert!(element_said(&element).starts_with("A\\nB0 format"));
     }
 
     #[test]
@@ -1280,14 +1310,20 @@ pub(crate) mod tests {
         assert_eq!(draws.layout_said(&a, Some(1)), "input layout 1");
         assert_eq!(
             draws.layout_said(&a, None),
-            "no input layout, its code first seen with input layout 1; \
-             code seen with two layouts 1"
+            "no input layout, its entries first seen with input layout 1; \
+             entries seen with two layouts 1"
         );
         assert_eq!(draws.layout_said(&b, None), "no input layout");
         let second = draws.layout_said(&b, Some(2));
-        assert!(second.ends_with("code seen with two layouts 2"), "{second}");
+        assert!(
+            second.ends_with("entries seen with two layouts 2"),
+            "{second}"
+        );
         // The same code again counts once.
         let again = draws.layout_said(&a, Some(3));
-        assert!(again.ends_with("code seen with two layouts 2"), "{again}");
+        assert!(
+            again.ends_with("entries seen with two layouts 2"),
+            "{again}"
+        );
     }
 }

@@ -1334,9 +1334,10 @@ Runs happen on the owner's machine, and their logs stay out of git.
    a strip cut value and a console record. The input layout is not
    carried or keyed: its element descs (`anaconda_pipeline::InputElement`)
    are copied inside the title's create call, each distinct layout is
-   logged once with a number and the draw line names it, and code seen
-   with two layouts and append-aligned offsets are counted on the log
-   (vertex fetch 1). A layout that cannot be read (more than 32 elements,
+   logged once with a number and the draw line names it, and entries
+   seen with two layouts and append-aligned offsets over distinct layouts
+   are counted on the log (vertex fetch 1). A name is logged escaped, and
+   a refusal is keyed without its address so it is logged once. A layout that cannot be read (more than 32 elements,
    an unreadable array or name, a name with no end within 64 bytes) is
    logged as not read and the pipeline is still described. Compiled and
    unit tested; not run in the game. The

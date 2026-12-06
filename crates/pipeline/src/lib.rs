@@ -198,7 +198,7 @@ pub const MOST_INPUT_ELEMENTS: u32 = 32;
 /// The most bytes of a semantic name read, its end included.
 pub const MOST_SEMANTIC_BYTES: usize = 64;
 /// `D3D12_APPEND_ALIGNED_ELEMENT`: the element follows the one before it.
-/// Not an offset, and not worked out here (vertex-fetch.md F3).
+/// Not an offset, and not worked out here (docs/shader-draw-form.md §9.9).
 pub const APPEND_ALIGNED: u32 = 0xFFFF_FFFF;
 
 /// Where each field of a `D3D12_INPUT_ELEMENT_DESC` is.
