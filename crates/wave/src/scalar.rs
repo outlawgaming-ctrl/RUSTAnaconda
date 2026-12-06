@@ -70,12 +70,18 @@ pub const MODE_REGISTER: u16 = 1;
 /// (the vendor's guide, CREDITS.md). What the bits above them do is not
 /// established from an open source.
 pub const MODE_FIELD_BITS: u16 = 8;
+/// The numbers `HW_REG_FLAT_SCR_LO` and `HW_REG_FLAT_SCR_HI` (ISA XML):
+/// the flat scratch base. Only flat, global and scratch instructions read
+/// it, and the interpreter runs none of them, so a write to them changes
+/// nothing it runs. Run 171: 2,913 of the title's programs open with
+/// `hwreg(HW_REG_FLAT_SCR_LO), 0` and `hwreg(HW_REG_FLAT_SCR_HI), 0x400`.
+pub const FLAT_SCRATCH_REGISTERS: [u16; 2] = [20, 21];
 /// MODE's single-float round mode, bits 1:0; 0 rounds to nearest even.
 const SINGLE_ROUND: u8 = 0b11;
 
 /// What the interpreter gives a write of hardware register bits other than
-/// MODE's round and denormal fields: another register, MODE's bits above
-/// 7, or a range reaching past them.
+/// MODE's round and denormal fields and the flat scratch base: another
+/// register, MODE's bits above 7, or a range reaching past them.
 pub const REGISTER_BITS: Refusal =
     Refusal::Unestablished("a write of hardware register bits other than MODE bits 7:0");
 
@@ -136,6 +142,9 @@ pub fn mode_write(bits: Hwreg, literal: u32) -> Result<(u8, u8), Refusal> {
 /// not kept. A write of any other bits is refused ([`REGISTER_BITS`]).
 pub fn set_mode(inst: &Instruction) -> Result<(), Refusal> {
     let (bits, literal) = register_write(inst).ok_or(Refusal::Operand)?;
+    if FLAT_SCRATCH_REGISTERS.contains(&bits.id) {
+        return Ok(());
+    }
     let (_, written) = mode_write(bits, literal)?;
     if written & SINGLE_ROUND != 0 {
         return Err(MODE_ROUND);
