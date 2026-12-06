@@ -61,6 +61,7 @@ pub use survey::{survey, survey_inputs, Count, Survey, Tally};
 
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_rdna::ErrorKind;
+use anaconda_wave::fetch::Fetch;
 use anaconda_wave::float;
 use anaconda_wave::lanes::{
     BANK_LANES, DPP8_LANES, PERMLANE_SELECT_BITS, PERMUTE_LANE_BYTES, ROW_LANES,
@@ -69,6 +70,7 @@ use anaconda_wave::memory::{BASE_HIGH, NO_BOUND, RAW_DWORDS, STRIDE_ONE, STRIDE_
 use anaconda_wave::scalar::{FIELD_OFFSET, FIELD_WIDTH_BITS, FIELD_WIDTH_SHIFT, NOT_FOUND};
 use anaconda_wave::{Error, HALF_LANES, LANES, QUAD_LANES};
 use emit::{Emitter, NO_LANE};
+use input::{InputRecord, InputRefusal};
 use state::{Status, AT, EXEC, LAUNCH_REGION, SCC, STATUS, STEPS, VCC};
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -131,6 +133,9 @@ pub struct Lowered {
     reasons: Vec<Stop>,
     /// The instructions lowered whose results are not established.
     approximate: Vec<&'static str>,
+    /// Whether a fetch runs in place of the call at dword 0
+    /// ([`lower_fetching`]): it reads the vertex index from v0.
+    fetches: bool,
     step_limit: u32,
 }
 
@@ -142,7 +147,7 @@ pub struct Lowered {
 /// instruction has no lowering, the shader stops the wave with that reason
 /// ([`Lowered::stops`]) if the wave gets there.
 pub fn lower(program: &[u32], step_limit: u32) -> Lowered {
-    lowered(program, step_limit, LANES)
+    lowered(Emitter::new(program, LANES), step_limit)
 }
 
 /// As [`lower`], for a wave launched with lane 0 alone
@@ -150,17 +155,59 @@ pub fn lower(program: &[u32], step_limit: u32) -> Lowered {
 /// vertex or pixel of a draw. The state holds only that lane
 /// ([`Layout::lanes`]).
 pub fn lower_lane(program: &[u32], step_limit: u32) -> Lowered {
-    lowered(program, step_limit, 1)
+    lowered(Emitter::new(program, 1), step_limit)
 }
 
-/// `program` lowered for waves launched with their first `launched` lanes.
-// Only 1 and 64 are public: a launch of a pixel's quad needs more than
-// the count (docs/shader-draw-form.md, the quad launch).
-fn lowered(program: &[u32], step_limit: u32, launched: usize) -> Lowered {
-    let mut emitter = Emitter::new(program, launched);
-    let cases = emit::reach(&mut emitter);
+/// As [`lower`], for a vertex program that runs `fetch` in place of its
+/// call at dword 0 (design vertex-fetch.md F5), as
+/// `anaconda_wave::jump::Code` does when given it: the inputs are read
+/// from the vertex buffer of the launch block's header
+/// ([`Layout::launch`]), for each lane the vertex v0 holds at launch. A
+/// program whose dword 0 is not `s_swappc_b64` is lowered as [`lower`]
+/// lowers it.
+pub fn lower_fetching(program: &[u32], step_limit: u32, fetch: &Fetch) -> Lowered {
+    lowered(Emitter::fetching(program, LANES, fetch), step_limit)
+}
 
+/// [`lower_fetching`] for a wave launched with lane 0 alone, as
+/// [`lower_lane`].
+pub fn lower_lane_fetching(program: &[u32], step_limit: u32, fetch: &Fetch) -> Lowered {
+    lowered(Emitter::fetching(program, 1, fetch), step_limit)
+}
+
+/// [`lower_lane_fetching`] of a vertex program whose fetch hands back
+/// `record`, once the scan behind its call passes over what the lowering
+/// reaches (`input::behind_call`, F5), or the scan's refusal: `NoCall`
+/// when dword 0 is not an `s_swappc_b64` the fetch is lowered in place of.
+pub(crate) fn lower_lane_behind_call(
+    program: &[u32],
+    step_limit: u32,
+    fetch: &Fetch,
+    record: &InputRecord,
+) -> Result<Lowered, InputRefusal> {
+    let mut emitter = Emitter::fetching(program, 1, fetch);
+    let cases = emit::reach(&mut emitter);
+    let scan = input::behind_call(&cases, record).ok_or(InputRefusal::NoCall)?;
+    scan.result()?;
+    // A call whose link the lowering refuses stops there for every wave.
+    if !emitter.fetches {
+        return Err(InputRefusal::NoCall);
+    }
+    Ok(assembled(emitter, &cases, step_limit))
+}
+
+/// The program of `emitter` lowered: every case its first dword leads to.
+// Only waves of 1 and 64 lanes are lowered: a launch of a pixel's quad
+// needs more than the count (docs/shader-draw-form.md, the quad launch).
+fn lowered(mut emitter: Emitter, step_limit: u32) -> Lowered {
+    let cases = emit::reach(&mut emitter);
+    assembled(emitter, &cases, step_limit)
+}
+
+/// The shader of `emitter`'s `cases`.
+fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limit: u32) -> Lowered {
     let layout = emitter.layout;
+    let launched = layout.lanes();
     let launched_mask = u64::MAX >> (LANES - launched);
     let mut text = String::new();
     for (name, value) in [
@@ -212,7 +259,7 @@ fn lowered(program: &[u32], step_limit: u32, launched: usize) -> Lowered {
     }
     let mut program = String::from(PRELUDE);
     program += &emitter.tables;
-    for (at, reached) in &cases {
+    for (at, reached) in cases {
         let _ = write!(
             program,
             "\nuint2 at_{at}()\n{{\nuint go = {at}u;\nuint stop = RUNNING;\n{}return uint2(go, stop);\n}}\n",
@@ -233,6 +280,7 @@ fn lowered(program: &[u32], step_limit: u32, launched: usize) -> Lowered {
         cost: emitter.cost,
         reasons: emitter.reasons,
         approximate: emitter.approximate,
+        fetches: emitter.fetches,
         step_limit,
     }
 }
@@ -669,7 +717,7 @@ mod tests {
         let reasons: Vec<_> = reasons.collect();
         assert_eq!(reasons, [anaconda_wave::Refusal::Opcode, LANE_NOT_LAUNCHED]);
         assert_eq!(tests(&lane.hlsl), 1);
-        let high = lowered(&[ENDPGM], STEP_LIMIT, 33);
+        let high = lowered(Emitter::new(&[ENDPGM], 33), STEP_LIMIT);
         assert!(high
             .hlsl
             .contains("static const uint LAUNCHED_LOW = 4294967295u;"));

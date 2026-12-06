@@ -6,9 +6,13 @@
 //! interpreter runs, every modifier, and every word it refuses.
 
 use anaconda_measure::{Hatch, HatchTally};
-use anaconda_shader::{lower, lower_lane, memory_image, Lowered, Region, Stop};
-use anaconda_wave::memory::Memory;
-use anaconda_wave::{Wave64, HALF_LANES, LANES, SGPRS, VGPRS};
+use anaconda_shader::{
+    lower, lower_fetching, lower_lane, lower_lane_fetching, memory_image, Lowered, Region, Stop,
+};
+use anaconda_wave::fetch::{Buffer, Fetch, Fetching, Format, Input, FLOAT_BYTES};
+use anaconda_wave::jump::Code;
+use anaconda_wave::memory::{Memory, DWORD_BYTES};
+use anaconda_wave::{Error, Refusal, Wave64, HALF_LANES, LANES, SGPRS, VGPRS};
 
 /// The interpreter's tests: each `&[0x...]` in them is one instruction.
 const INTERPRETER_TESTS: &str = include_str!("../../../wave/src/tests.rs");
@@ -766,6 +770,127 @@ pub fn lone_worlds() -> Vec<Wave64> {
     lanes.collect()
 }
 
+/// `s_swappc_b64 s[4:5], s[4:5]`: the call a fetching vertex program
+/// starts with.
+const CALL: u32 = 0xbe84_2104;
+/// `v_mov_b32_e32 v20, v4`: a read of the first input behind the call.
+const READ_V4: u32 = 0x7e28_0304;
+/// The fetching programs: the call alone, and the call with a read behind
+/// it, which the lowering reaches only past the fetch.
+pub const FETCH_PROGRAMS: [&[u32]; 2] = [&[CALL, ENDPGM], &[CALL, READ_V4, ENDPGM]];
+
+/// The vertex the launch map gives the index of (docs/shader-draw-form.md
+/// §4), which the lowered fetch reads.
+const VERTEX_INDEX: u8 = 0;
+/// The test vertex: three floats at 0 to v4-v6, four normalised bytes at
+/// 12 to v8-v11 and two floats at 16 to v12-v13, every format the fetch
+/// reads (design vertex-fetch.md F5).
+const STRIDE: u32 = 24;
+/// The vertices of each test buffer.
+const VERTICES: u32 = 8;
+/// Vertices of the second buffer inside the memory: those past are not
+/// given.
+const GIVEN_VERTICES: u64 = 2;
+
+/// The fetches: every format with every component used, and with some
+/// components unused.
+pub fn fetches() -> Vec<Fetch> {
+    let input = |first_vgpr, used, format, offset| Input {
+        first_vgpr,
+        used,
+        format,
+        offset,
+    };
+    let fetch = |position, coordinate| Fetch {
+        inputs: vec![
+            input(4, position, Format::Float32 { components: 3 }, 0),
+            input(8, 0b1111, Format::Unorm8x4, 3 * FLOAT_BYTES),
+            input(
+                12,
+                coordinate,
+                Format::Float32 { components: 2 },
+                4 * FLOAT_BYTES,
+            ),
+        ],
+        vertex_id: true,
+        instance_id: false,
+    };
+    vec![fetch(0b111, 0b11), fetch(0b101, 0b1)]
+}
+
+/// The buffers: one inside the memory whose vertex 2 starts at the 32-bit
+/// carry of the address (the memory's 0x100th byte), and one whose
+/// vertices from [`GIVEN_VERTICES`] on are past the memory.
+fn buffers() -> [Buffer; 2] {
+    const CARRY: u64 = 0x100;
+    let memory = memory();
+    let (base, stride) = (memory.base, u64::from(STRIDE));
+    let end = base + memory.dwords.len() as u64 * DWORD_BYTES;
+    let size = VERTICES * STRIDE;
+    let across = base + CARRY - 2 * stride;
+    let past = end - GIVEN_VERTICES * stride;
+    [across, past].map(|address| Buffer::checked(address, size, STRIDE, STRIDE).unwrap())
+}
+
+/// The worlds as fetching vertex waves: each lane's v0 its vertex index,
+/// all in range or, in the second set, some past the last vertex.
+fn fetch_worlds() -> Vec<Wave64> {
+    let mut waves = Vec::new();
+    for spread in [VERTICES, VERTICES + 1] {
+        for mut wave in worlds() {
+            for lane in 0..LANES {
+                wave.set_vgpr(VERTEX_INDEX, lane, lane as u32 % spread);
+            }
+            waves.push(wave);
+        }
+    }
+    waves
+}
+
+/// The interpreter's run of `program` on `wave`, with `fetching` when the
+/// wave is given a fetch: the buffer and each lane's v0 as its vertex
+/// index.
+fn interpreted(
+    wave: &mut Wave64,
+    program: &[u32],
+    fetching: Option<(&Fetch, Buffer)>,
+) -> Result<u64, Error> {
+    let Some((fetch, buffer)) = fetching else {
+        return wave.run(program, u64::from(STEP_LIMIT));
+    };
+    let vertex_indices = std::array::from_fn(|lane| wave.vgpr(VERTEX_INDEX, lane));
+    let fetching = Fetching {
+        fetch,
+        buffer,
+        vertex_indices,
+    };
+    let code = Code::new(program, Vec::new(), Some(fetching)).unwrap();
+    wave.run_code(&code, u64::from(STEP_LIMIT))
+}
+
+/// How the interpreter ends each fetching program with each fetch and
+/// buffer on each fetching world, whole: at the end, or the refusal it
+/// stops for. What the check compares the shader with.
+pub fn fetch_outcomes() -> Vec<Result<(), Refusal>> {
+    let mut outcomes = Vec::new();
+    for program in FETCH_PROGRAMS {
+        for fetch in &fetches() {
+            for buffer in buffers() {
+                for mut wave in fetch_worlds() {
+                    outcomes.push(
+                        match interpreted(&mut wave, program, Some((fetch, buffer))) {
+                            Ok(_) => Ok(()),
+                            Err(Error::Refused { refusal, .. }) => Err(refusal),
+                            Err(other) => panic!("{other}"),
+                        },
+                    );
+                }
+            }
+        }
+    }
+    outcomes
+}
+
 /// A shader runner: runs a shader on the waves whose states are given end
 /// to end, one thread a wave, with the memory image and the launch block
 /// given, and gives the states back.
@@ -785,14 +910,54 @@ pub fn check_all(mut run: impl Run) {
     let region = Region::of(&memory);
     for program in programs() {
         let wave_form = lower(&program, STEP_LIMIT);
-        check(&wave_form, &program, &whole, &image, region, &mut run);
+        check(&wave_form, &program, &whole, &image, region, None, &mut run);
         let lane_form = lower_lane(&program, STEP_LIMIT);
-        check(&lane_form, &program, &alone, &image, region, &mut run);
+        check(&lane_form, &program, &alone, &image, region, None, &mut run);
+    }
+}
+
+/// Runs every fetching program with every fetch and buffer on every
+/// fetching world, on the interpreter and as a lowered shader, and
+/// compares them as [`check_all`] does: the lowered fetch must be
+/// bit-equal to the interpreter's (vertex fetch 6b).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn check_fetching(mut run: impl Run) {
+    let whole = fetch_worlds();
+    // With each lane alone, one with lane 1 active too, which it was not
+    // launched with: the fetch refuses it as a lane instruction does.
+    let alone: Vec<Wave64> = whole
+        .iter()
+        .flat_map(|world| {
+            let mut wide = world.alone(0);
+            wide.exec |= 1 << 1;
+            ALONE
+                .map(|lane| world.alone(lane))
+                .into_iter()
+                .chain([wide])
+        })
+        .collect();
+    let memory = memory();
+    let image = memory_image(&memory);
+    let region = Region::of(&memory);
+    for program in FETCH_PROGRAMS {
+        for fetch in &fetches() {
+            for buffer in buffers() {
+                let fetching = Some((fetch, buffer));
+                let wave_form = lower_fetching(program, STEP_LIMIT, fetch);
+                check(
+                    &wave_form, program, &whole, &image, region, fetching, &mut run,
+                );
+                let lane_form = lower_lane_fetching(program, STEP_LIMIT, fetch);
+                check(
+                    &lane_form, program, &alone, &image, region, fetching, &mut run,
+                );
+            }
+        }
     }
 }
 
 /// Runs `program`, lowered as `lowered`, on `worlds` both ways and
-/// compares them.
+/// compares them; with `fetching`, its fetch from that buffer.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn check(
     lowered: &Lowered,
@@ -800,14 +965,19 @@ fn check(
     worlds: &[Wave64],
     image: &[u32],
     region: Region,
+    fetching: Option<(&Fetch, Buffer)>,
     run: &mut impl Run,
 ) {
     let before: Vec<u32> = worlds
         .iter()
         .flat_map(|world| lowered.layout.store(world))
         .collect();
-    // The compute entry reads only the block's tail, the region's header.
-    let launch = lowered.layout.launch(&Wave64::new(), region);
+    // The compute entry reads only the block's tail: the region's header
+    // and the buffer's.
+    let buffer = fetching.map(|(_, buffer)| buffer);
+    let launch = lowered
+        .layout
+        .launch(&Wave64::new(), region, buffer.as_ref());
     let after = run(lowered, &before, image, &launch, worlds.len());
     assert_eq!(after.len(), before.len(), "{program:#x?}: states back");
 
@@ -816,9 +986,7 @@ fn check(
     let states = after.chunks_exact(lowered.layout.wave_dwords());
     for (index, (world, state)) in worlds.iter().zip(states).enumerate() {
         let mut expected = world.clone();
-        let ran = expected
-            .run(program, u64::from(STEP_LIMIT))
-            .map_err(Stop::Program);
+        let ran = interpreted(&mut expected, program, fetching).map_err(Stop::Program);
         stopped += u64::from(ran.is_err());
         let mut shader = world.clone();
         lowered.layout.load(state, &mut shader);

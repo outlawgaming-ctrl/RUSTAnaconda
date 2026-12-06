@@ -12,7 +12,9 @@
 //! pair as a call would, but not as an entry a jump can reach, since the
 //! fetch has returned, and goes on at dword 1. A vertex index at or past
 //! the buffer's last vertex stops the wave ([`FETCH_RANGE`]), and a dword
-//! memory does not give is [`NOT_GIVEN`]. The shader crate's lowering does
+//! memory does not give is [`NOT_GIVEN`]. A wave not launched whole with
+//! a lane active it was not launched with stops first, with
+//! [`LANE_NOT_LAUNCHED`], as a lane instruction does. The shader crate's lowering does
 //! the same, bit for bit.
 //!
 //! A [`Buffer`] is made by [`Buffer::checked`] only, so the range check
@@ -29,6 +31,7 @@
 //! runs no float arithmetic, so both sides are bit-equal by construction.
 
 use crate::jump::{link_destination, CALL_REGISTER};
+use crate::launch::LANE_NOT_LAUNCHED;
 use crate::memory::{DWORD_BYTES, NOT_GIVEN};
 use crate::{Refusal, Wave64, LANES};
 use anaconda_rdna::Instruction;
@@ -245,6 +248,11 @@ impl Wave64 {
         link: u64,
     ) -> Result<(), Refusal> {
         let destination = link_destination(inst, CALL_REGISTER)?;
+        // Every active lane is fetched, so a wave not launched whole
+        // refuses one it was not launched with, as a lane instruction does.
+        if self.outside_launched() {
+            return Err(LANE_NOT_LAUNCHED);
+        }
         let Fetching {
             fetch,
             buffer,
@@ -258,13 +266,12 @@ impl Wave64 {
                 return Err(FETCH_RANGE);
             }
             // A view that wraps past the top of the address space is
-            // memory that is not given.
+            // memory that is not given, where a dword is read there.
             let vertex = buffer
                 .address
-                .checked_add(u64::from(n) * u64::from(buffer.stride))
-                .ok_or(NOT_GIVEN)?;
+                .checked_add(u64::from(n) * u64::from(buffer.stride));
             for input in &fetch.inputs {
-                let at = vertex.checked_add(u64::from(input.offset));
+                let at = vertex.and_then(|vertex| vertex.checked_add(u64::from(input.offset)));
                 let dword = |i: u8| {
                     at.and_then(|at| at.checked_add(u64::from(i) * DWORD_BYTES))
                         .and_then(|address| self.memory.dword(address))
@@ -582,6 +589,39 @@ mod tests {
         let main = program(&[CALL, ENDPGM]);
         assert_eq!(refusal(run(&mut wave, &main, wrapping)), NOT_GIVEN);
         assert!(untouched(&wave, 0..=u8::MAX, 0));
+        // With no dword read, as the lowering does: no input, nothing used.
+        for inputs in [
+            Vec::new(),
+            vec![Input {
+                used: 0,
+                ..fetch.inputs[0]
+            }],
+        ] {
+            let unread = Fetch {
+                inputs,
+                ..fetch.clone()
+            };
+            let mut wrapping = fetching(&unread);
+            wrapping.buffer = buffer;
+            wrapping.vertex_indices[0] = 1;
+            let mut lane_0 = self::wave();
+            lane_0.exec = 1;
+            assert_eq!(run(&mut lane_0, &main, wrapping), Ok(2));
+        }
+    }
+
+    #[test]
+    fn a_lane_active_that_was_not_launched_stops_the_fetch() {
+        let fetch = fetch(0b111);
+        let main = program(&[CALL, ENDPGM]);
+        let mut alone = wave().alone(0);
+        alone.exec |= 1 << 1;
+        let ran = run(&mut alone, &main, fetching(&fetch));
+        assert_eq!(refusal(ran), LANE_NOT_LAUNCHED);
+        assert!(untouched(&alone, 0..=u8::MAX, !1), "lane 0 is not written");
+        // Lane 0 alone is fetched.
+        let mut alone = wave().alone(0);
+        assert_eq!(run(&mut alone, &main, fetching(&fetch)), Ok(2));
     }
 
     #[test]

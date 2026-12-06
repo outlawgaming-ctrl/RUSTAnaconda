@@ -17,19 +17,31 @@
 //! docs/shader-draw-form.md) is the same lowering with shorter lane loops,
 //! and with that wave's two refusals as `anaconda-wave` gives them, before
 //! any other.
+//!
+//! A vertex program lowered with a fetch ([`Emitter::fetching`], design
+//! vertex-fetch.md F5, vertex fetch 6b) has its `s_swappc_b64` at dword 0
+//! lowered as the interpreter runs it with a `Fetch`: a generated
+//! `fetch()` reads each lane's inputs from the launch block's vertex
+//! buffer and writes them, then the call's link goes to its pair, and the
+//! wave goes on to dword 1. Every other call still stops with
+//! [`NO_CALLEE`].
 
+use crate::container::VERTEX_INDEX;
 use crate::state::{
-    done_bit, ExportFlags, ExportSlot, Layout, Slot, Stop, EXEC, EXPORTS_DONE, M0, PRIM_MASK, SCC,
-    VCC,
+    done_bit, ExportFlags, ExportSlot, Layout, Slot, Stop, EXEC, EXPORTS_DONE, LAUNCH_BUFFER,
+    LAUNCH_BUFFER_STRIDE, LAUNCH_BUFFER_VERTICES, M0, PRIM_MASK, SCC, VCC,
 };
 use crate::Cost;
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{decode_wave, Encoding, Instruction, Modifiers, Operand, Value, Wave};
 use anaconda_wave::access::{vgpr, LaneSource, Register, Source, DWORD_BITS};
 use anaconda_wave::export::{Plan, REPEATED};
+use anaconda_wave::fetch::{self, unorm8_table, Format, FETCH_RANGE, UNORM8_VALUES};
 use anaconda_wave::float::{self, Basis};
 use anaconda_wave::input::{Interpolated, NOT_THE_PRIM_MASK};
-use anaconda_wave::jump::{CALLS, CALL_PLACE, CALL_REGISTER, CODE_NOT_GIVEN, JUMP_REGISTER};
+use anaconda_wave::jump::{
+    link, link_destination, CALLS, CALL_PLACE, CALL_REGISTER, CODE_NOT_GIVEN, JUMP_REGISTER,
+};
 use anaconda_wave::lanes::{
     dpp16_source, one_destination, swizzle_pattern, swizzle_source, DPP8_INACTIVE_SOURCE,
     PERMLANE_BOUND_CTRL, PERMLANE_FI, PERMUTE_ACROSS_HALVES, ROW_LANES,
@@ -220,6 +232,11 @@ pub(crate) struct Emitter<'a> {
     /// The instructions lowered whose results are not established
     /// (`Basis`), by mnemonic.
     pub(crate) approximate: Vec<&'static str>,
+    /// The vertex fetch that runs in place of the call at dword 0, if the
+    /// program is lowered with one.
+    fetching: Option<&'a fetch::Fetch>,
+    /// Whether the fetch was lowered in place of the call.
+    pub(crate) fetches: bool,
 }
 
 impl<'a> Emitter<'a> {
@@ -235,6 +252,17 @@ impl<'a> Emitter<'a> {
             cost: Cost::default(),
             tables: String::new(),
             approximate: Vec::new(),
+            fetching: None,
+            fetches: false,
+        }
+    }
+
+    /// As [`Emitter::new`], for a vertex program whose call at dword 0 is
+    /// `fetch` ([`Emitter::fetched`]).
+    pub(crate) fn fetching(program: &'a [u32], launched: usize, fetch: &'a fetch::Fetch) -> Self {
+        Emitter {
+            fetching: Some(fetch),
+            ..Emitter::new(program, launched)
         }
     }
 
@@ -304,13 +332,13 @@ impl<'a> Emitter<'a> {
         next: usize,
         successors: &mut Vec<usize>,
     ) -> String {
-        let refused = |refusal| {
-            Stop::Program(Error::Refused {
-                offset: at,
-                instruction: inst.to_string(),
-                refusal,
-            })
-        };
+        let refused = |refusal| refused(at, inst, refusal);
+        // The interpreter runs a fetch in place of the call before it asks
+        // anything else of the instruction (`Wave64::step`).
+        let fetch = self.fetching.filter(|_| at == 0);
+        if let Some(fetch) = fetch.filter(|_| base_name(inst.info.name) == CALL_REGISTER) {
+            return self.fetched(inst, fetch, next, successors);
+        }
         // A wave not launched whole refuses first what no such wave runs,
         // then a lane instruction run with a lane active that was not
         // launched (`Wave64::launch_refusal`).
@@ -356,6 +384,19 @@ impl<'a> Emitter<'a> {
                 body.refusals.len()
             );
         }
+        self.finished(at, inst, body, next, successors)
+    }
+
+    /// The case of `inst`, at dword `at`, that runs `body` and goes on to
+    /// `next`, or stops for the first of the body's refusals that applies.
+    fn finished(
+        &mut self,
+        at: usize,
+        inst: &Instruction,
+        body: Body,
+        next: usize,
+        successors: &mut Vec<usize>,
+    ) -> String {
         successors.push(next);
         let advance = format!("go = {next}u;\n");
         if body.refusals.is_empty() {
@@ -363,7 +404,7 @@ impl<'a> Emitter<'a> {
         }
         let mut text = format!("uint refused = 0u;\n{}", body.compute);
         for (number, refusal) in (1..).zip(body.refusals) {
-            let stop = self.stop(refused(refusal));
+            let stop = self.stop(refused(at, inst, refusal));
             text += &format!("if (refused == {number}u)\n{{\n{stop}}}\nelse ");
         }
         text + &format!("\n{{\n{}{advance}}}\n", body.commit)
@@ -373,6 +414,57 @@ impl<'a> Emitter<'a> {
     fn stop(&mut self, reason: Stop) -> String {
         self.reasons.push(reason);
         format!("stop = {}u;\n", self.reasons.len())
+    }
+
+    /// The vertex fetch (design vertex-fetch.md F5) in place of the call
+    /// `inst` at dword 0, as `anaconda_wave::fetch` runs it: each active
+    /// lane's inputs are read from the launch block's vertex buffer
+    /// ([`fetch_function`]), then written, then the call's link
+    /// (`jump::link`) goes to its destination pair, as a linked call's
+    /// would, and the wave goes on to `next`. Not a stop that holds for
+    /// every wave, so the worklist goes on to `next` and the layout holds
+    /// the VGPRs behind the call. A refused link destination stops every
+    /// wave, as the interpreter's fetch refuses it first.
+    fn fetched(
+        &mut self,
+        inst: &Instruction,
+        fetch: &fetch::Fetch,
+        next: usize,
+        successors: &mut Vec<usize>,
+    ) -> String {
+        let at = 0;
+        let destination = match link_destination(inst, CALL_REGISTER) {
+            Ok(destination) => destination,
+            Err(refusal) => {
+                self.stops_always(at, inst, next, successors);
+                return self.stop(refused(at, inst, refusal));
+            }
+        };
+        let token = link(0, next);
+        let value = format!("uint2({:#x}u, {:#x}u)", token as u32, token >> DWORD_BITS);
+        let link_written = match destination.map(|dst| write(inst, dst, &value)) {
+            None => String::new(),
+            Some(Some(written)) => written,
+            Some(None) => return self.not_lowered(at, inst, next, successors),
+        };
+        self.cost.instructions += 1;
+        self.cost.lane_loops += 1;
+        self.fetches = true;
+        // As a lane instruction, in a wave not launched whole
+        // (`Wave64::fetch`); tested first in `fetch`.
+        let partial = self.layout.lanes() < LANES;
+        let mut refusals = FETCH_REFUSALS.to_vec();
+        if partial {
+            refusals.push(LANE_NOT_LAUNCHED);
+        }
+        let function = fetch_function(&mut self.layout, fetch, partial);
+        self.tables += &function;
+        let body = Body {
+            compute: "refused = fetch(false);\n".to_string(),
+            commit: format!("fetch(true);\n{link_written}"),
+            refusals,
+        };
+        self.finished(at, inst, body, next, successors)
     }
 
     /// An instruction the interpreter runs and this module has no form
@@ -939,6 +1031,137 @@ written |= lane_mask(lane);
         );
         Some(gathered(dst, &lanes, Some(PERMUTE_ACROSS_HALVES)))
     }
+}
+
+/// The stop of `inst`, at dword `at`, refused for `refusal`.
+fn refused(at: usize, inst: &Instruction, refusal: Refusal) -> Stop {
+    Stop::Program(Error::Refused {
+        offset: at,
+        instruction: inst.to_string(),
+        refusal,
+    })
+}
+
+/// What the lowered fetch refuses, in the interpreter's order for a lane:
+/// `fetch(false)` gives the number of the first, from 1, for the lowest
+/// lane that refuses. A wave not launched whole adds `LANE_NOT_LAUNCHED`
+/// after these, which `fetch` tests before any lane.
+const FETCH_REFUSALS: [Refusal; 2] = [FETCH_RANGE, NOT_GIVEN];
+
+/// The HLSL of `fetch`: `uint fetch(bool commit)`, over `mem_dword`
+/// (prelude.hlsl) and the `fetch_dword` and buffer header constants
+/// emitted with it, so a program lowered without a fetch is not changed,
+/// with each input's format, offset and VGPRs baked in and the buffer
+/// read from the launch block's header (`LAUNCH_BUFFER`). In a wave not
+/// launched whole (`partial`), a lane active that was not launched
+/// refuses first. Each active lane, lowest first, takes its vertex
+/// index from v0 as launched ([`VERTEX_INDEX`]: the fetch runs at dword
+/// 0, before anything writes it). Without `commit` it gives the number of
+/// the first of [`FETCH_REFUSALS`] that applies, or 0; with `commit`, run
+/// only after a 0, it writes each used component to its VGPR: a float
+/// as it is, a normalised byte through `UNORM8`, the bit patterns of
+/// [`unorm8_table`], so no float arithmetic runs in HLSL. The VGPRs it
+/// names are placed in `layout`.
+fn fetch_function(layout: &mut Layout, fetch: &fetch::Fetch, partial: bool) -> String {
+    let index = layout.vgpr(VERTEX_INDEX);
+    let (mut reads, mut given, mut writes) = (String::new(), Vec::new(), String::new());
+    for (i, input) in fetch.inputs.iter().enumerate() {
+        let mut read = |name: String, offset: u32| {
+            reads += &format!("uint2 {name} = fetch_dword(vertex_base, at_vertex + {offset}u);\n");
+            given.push(format!("{name}.y == 0u"));
+        };
+        let used = input.used_components();
+        match input.format {
+            Format::Float32 { .. } => {
+                for c in used {
+                    let name = format!("read_{i}_{c}");
+                    read(
+                        name.clone(),
+                        input.offset + u32::from(c) * fetch::FLOAT_BYTES,
+                    );
+                    let to = layout.vgpr(input.first_vgpr + c);
+                    writes += &format!("st({to}u + lane, {name}.x);\n");
+                }
+            }
+            // One dword for every component, read once there is a use.
+            Format::Unorm8x4 if input.used != 0 => {
+                let name = format!("read_{i}");
+                read(name.clone(), input.offset);
+                for c in used {
+                    let shift = u32::from(c) * u8::BITS;
+                    let to = layout.vgpr(input.first_vgpr + c);
+                    let byte = u8::MAX;
+                    writes +=
+                        &format!("st({to}u + lane, UNORM8[({name}.x >> {shift}u) & {byte}u]);\n");
+                }
+            }
+            Format::Unorm8x4 => {}
+        }
+    }
+    let unorm = fetch
+        .inputs
+        .iter()
+        .any(|input| input.format == Format::Unorm8x4);
+    let table = if unorm {
+        let bits: Vec<String> = unorm8_table().iter().map(|b| format!("{b:#x}u")).collect();
+        format!(
+            "static const uint UNORM8[{UNORM8_VALUES}] = {{ {} }};\n",
+            bits.join(", ")
+        )
+    } else {
+        String::new()
+    };
+    let missing = if given.is_empty() {
+        String::new()
+    } else {
+        format!("if ({})\n{{\nreturn 2u;\n}}\n", given.join(" || "))
+    };
+    let not_launched = if partial {
+        let number = FETCH_REFUSALS.len() + 1;
+        format!("if (outside_launched())\n{{\nreturn {number}u;\n}}\n")
+    } else {
+        String::new()
+    };
+    format!(
+        "static const uint LAUNCH_BUFFER = {LAUNCH_BUFFER}u;
+static const uint LAUNCH_BUFFER_STRIDE = {LAUNCH_BUFFER_STRIDE}u;
+static const uint LAUNCH_BUFFER_VERTICES = {LAUNCH_BUFFER_VERTICES}u;
+{table}
+// The dword `bytes` past `base`, as mem_dword gives it: not given where
+// the sum wraps past the top of the address space, as the interpreter's
+// checked sums are not.
+uint2 fetch_dword(uint2 base, uint bytes)
+{{
+uint2 address = add_pair(base, bytes);
+return address.y < base.y ? uint2(0u, 0u) : mem_dword(address);
+}}
+
+uint fetch(bool commit)
+{{
+{not_launched}uint2 exec = pair(EXEC);
+uint2 vertex_base = uint2(launch[LAUNCH_BUFFER], launch[LAUNCH_BUFFER + 1u]);
+uint stride = launch[LAUNCH_BUFFER_STRIDE];
+uint vertices = launch[LAUNCH_BUFFER_VERTICES];
+[loop] for (uint lane = 0u; lane < HELD; lane++)
+{{
+if (lane_bit(exec, lane))
+{{
+uint n = ld({index}u + lane);
+if (n >= vertices)
+{{
+return 1u;
+}}
+// Below vertices, size / stride: a vertex's bytes count in 32 bits.
+uint at_vertex = n * stride;
+{reads}{missing}if (commit)
+{{
+{writes}}}
+}}
+}}
+return 0u;
+}}
+"
+    )
 }
 
 /// The lines of a lane, after a float opcode has set `why`, that refuse

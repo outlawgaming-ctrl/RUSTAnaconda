@@ -29,14 +29,19 @@
 //! where its bytes are. The plan is refused by name where the fetch could
 //! not read it: a format outside F5's three, an offset that is not a
 //! multiple of [`OFFSET_ALIGNMENT`] (F5: the fetch reads aligned dwords
-//! only), a second slot (F7). Only the draw-entries line reads it yet;
-//! nothing is lowered or keyed on it.
+//! only), a second slot (F7). [`Fetch::executable`] is the plan as the
+//! interpreter and the lowering run it; the draw entries lower a plan
+//! when given a layout (vertex fetch 6b), and nothing is keyed on it.
 //!
 //! `behind_call` is the static scan behind the call (F5, vertex fetch
 //! 3): over what lowering reaches from the call's return point, it refuses
-//! a read of the link pair or a register jump (`LinkRead`), a move through
+//! a read of the link pair, a register jump or a way back to the call
+//! (`LinkRead`), a move through
 //! an index in M0 (`LinkUnchecked`), and a read before a write of what a
-//! real fetch may change (`FetchReads`). Only the survey line reads it yet.
+//! real fetch may change (`FetchReads`). The survey line reads it, and the
+//! draw entries run it over what the lowering with the fetch reaches
+//! before they take that lowering; a record whose dword 0 is not the call
+//! is `NoCall`.
 
 use crate::container::{u32_at, ContainerError};
 use crate::emit::Reached;
@@ -45,7 +50,7 @@ use anaconda_pipeline::{InputElement, APPEND_ALIGNED};
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{Encoding, Instruction, Modifiers, Special, Value};
 use anaconda_wave::base_name;
-use anaconda_wave::fetch::{FLOAT_BYTES, UNORM8_BYTES};
+use anaconda_wave::fetch::Format;
 use anaconda_wave::float::Third;
 use anaconda_wave::jump::{CALL_REGISTER, JUMP_REGISTER};
 use anaconda_wave::lanes::{PERMLANE_BOUND_CTRL, PERMLANE_FI};
@@ -318,8 +323,9 @@ pub enum InputRefusal {
         /// The first input's slot.
         first: u32,
     },
-    /// An instruction behind the call reads the link pair (s4 or s5) or is
-    /// an `s_setpc_b64` ([`behind_call`]): the first, by dword.
+    /// An instruction behind the call reads the link pair (s4 or s5), is
+    /// an `s_setpc_b64`, or is the call at dword 0 reached again
+    /// ([`behind_call`]): the first, by dword.
     LinkRead {
         /// Its dword.
         at: usize,
@@ -340,6 +346,10 @@ pub enum InputRefusal {
         /// The registers, by name.
         registers: Vec<String>,
     },
+    /// The shader has an input record but its dword 0 is not an
+    /// `s_swappc_b64` the fetch can stand in for: another instruction, or
+    /// a call whose link the lowering refuses (`jump::link_destination`).
+    NoCall,
 }
 
 impl InputRefusal {
@@ -371,6 +381,7 @@ impl InputRefusal {
             InputRefusal::LinkRead { .. } => "LinkRead",
             InputRefusal::LinkUnchecked { .. } => "LinkUnchecked",
             InputRefusal::FetchReads { .. } => "FetchReads",
+            InputRefusal::NoCall => "NoCall",
         }
     }
 }
@@ -483,6 +494,9 @@ impl fmt::Display for InputRefusal {
                 "{name}: {} may be read before written behind the call",
                 registers.join(" ")
             ),
+            InputRefusal::NoCall => {
+                write!(f, "{name}: dword 0 is not a call the fetch stands in for")
+            }
         }
     }
 }
@@ -675,14 +689,37 @@ pub struct Fetch {
     pub reads: u32,
 }
 
+/// How the fetch reads DXGI `format`, if it reads it.
+pub fn fetch_format(format: u32) -> Option<Format> {
+    match format {
+        R32G32B32_FLOAT => Some(Format::Float32 { components: 3 }),
+        R32G32_FLOAT => Some(Format::Float32 { components: 2 }),
+        R8G8B8A8_UNORM => Some(Format::Unorm8x4),
+        _ => None,
+    }
+}
+
 /// The components and bytes of `format`, if the fetch reads it.
 pub fn format_shape(format: u32) -> Option<(u32, u32)> {
-    const UNORM8_COMPONENTS: u32 = 4;
-    match format {
-        R32G32B32_FLOAT => Some((3, 3 * FLOAT_BYTES)),
-        R32G32_FLOAT => Some((2, 2 * FLOAT_BYTES)),
-        R8G8B8A8_UNORM => Some((UNORM8_COMPONENTS, UNORM8_COMPONENTS * UNORM8_BYTES)),
-        _ => None,
+    fetch_format(format).map(|format| (u32::from(format.components()), format.bytes()))
+}
+
+impl Fetch {
+    /// The plan as the interpreter and the lowering run it (F5): each
+    /// input's VGPRs, used components, format and offset, and the system
+    /// values of `record`, the record it was planned from.
+    pub fn executable(&self, record: &InputRecord) -> anaconda_wave::fetch::Fetch {
+        let inputs = self.inputs.iter().map(|input| anaconda_wave::fetch::Input {
+            first_vgpr: input.first_vgpr,
+            used: input.used,
+            format: fetch_format(input.format).expect("a planned format is read"),
+            offset: input.offset,
+        });
+        anaconda_wave::fetch::Fetch {
+            inputs: inputs.collect(),
+            vertex_id: record.vertex_id,
+            instance_id: record.instance_id,
+        }
     }
 }
 
@@ -1083,7 +1120,9 @@ pub(crate) fn behind_call(
         let link = read
             .iter()
             .any(|reg| matches!(reg, Reg::Sgpr(n) if LINK_SGPRS.contains(n)));
-        if link || name == JUMP_REGISTER {
+        // Dword 0 reached again would fetch again, and the lowering takes
+        // the vertex index from v0 as it is then, not as launched.
+        if link || name == JUMP_REGISTER || at == 0 {
             found.link_reads.insert(at, inst.info.name);
         }
         if INDEXED_MOVES.iter().any(|start| name.starts_with(start)) {

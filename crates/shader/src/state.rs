@@ -5,6 +5,7 @@
 use anaconda_rdna::Export;
 use anaconda_wave::access::DWORD_BITS;
 use anaconda_wave::export::{Exported, Kind, SOURCES};
+use anaconda_wave::fetch::Buffer;
 use anaconda_wave::memory::Memory;
 use anaconda_wave::{Error, Wave64, LANES, SGPRS};
 use std::fmt;
@@ -145,12 +146,17 @@ pub(crate) const LAUNCH_REGION: usize = SLOTS;
 /// Dwords of the region header.
 const REGION_DWORDS: usize = 3;
 /// Then the header of the vertex buffer a draw fetches from,
-/// [`BUFFER_DWORDS`] long: its address as a pair, its stride in bytes, then
-/// its vertices' count. All zero for a draw with no fetch, which today is
-/// every draw.
+/// [`BUFFER_DWORDS`] long: its address as a pair, its stride in bytes
+/// ([`LAUNCH_BUFFER_STRIDE`]), then its vertices' count
+/// ([`LAUNCH_BUFFER_VERTICES`]). All zero for a draw with no fetch; the
+/// lowered fetch reads it (`emit.rs`, vertex fetch 6b).
 pub(crate) const LAUNCH_BUFFER: usize = LAUNCH_REGION + REGION_DWORDS;
+/// The buffer header's stride.
+pub(crate) const LAUNCH_BUFFER_STRIDE: usize = LAUNCH_BUFFER + PAIR_DWORDS;
+/// The buffer header's vertices' count.
+pub(crate) const LAUNCH_BUFFER_VERTICES: usize = LAUNCH_BUFFER_STRIDE + 1;
 /// Dwords of the buffer header.
-const BUFFER_DWORDS: usize = 4;
+const BUFFER_DWORDS: usize = LAUNCH_BUFFER_VERTICES + 1 - LAUNCH_BUFFER;
 /// Where the rest of the tail starts: the given bits of the program's
 /// scalar-load sites, one bit a site and 32 to a dword, then each site's
 /// dwords in site order (shader resources plan D1). No program has sites
@@ -203,7 +209,7 @@ pub fn draw_launch(sgprs: &[(u8, u32)], prim_mask_sgpr: u8, region: Region) -> V
     wave.sgprs[usize::from(prim_mask_sgpr)] = DRAW_PRIM_MASK;
     wave.m0 = DRAW_PRIM_MASK;
     wave.prim_mask = DRAW_PRIM_MASK;
-    Layout::default().launch(&wave, region)
+    Layout::default().launch(&wave, region, None)
 }
 
 // The launch map's SGPR file is the wave's.
@@ -406,13 +412,14 @@ impl Layout {
     }
 
     /// The launch block (`launch`, t1) of a draw or dispatch that launches
-    /// `wave` and binds `region` as `memory`: the scalar head of the state
-    /// [`store`](Layout::store) makes of `wave`, then the tail: the
-    /// region's header ([`LAUNCH_REGION`]), then the buffer header
-    /// ([`LAUNCH_BUFFER`]), all zero: no draw fetches yet. This is the
-    /// only filler of the block. The compute entry reads only the tail:
-    /// its waves' registers come from `waves`.
-    pub fn launch(&self, wave: &Wave64, region: Region) -> Vec<u32> {
+    /// `wave`, binds `region` as `memory` and fetches its vertices from
+    /// `buffer`: the scalar head of the state [`store`](Layout::store)
+    /// makes of `wave`, then the tail: the region's header
+    /// ([`LAUNCH_REGION`]), then the buffer header ([`LAUNCH_BUFFER`]),
+    /// all zero with no buffer. This is the only filler of the block. The
+    /// compute entry reads only the tail: its waves' registers come from
+    /// `waves`.
+    pub fn launch(&self, wave: &Wave64, region: Region, buffer: Option<&Buffer>) -> Vec<u32> {
         let mut block = self.store(wave);
         block.truncate(LAUNCH_REGION);
         block.extend([
@@ -420,7 +427,14 @@ impl Layout {
             (region.base >> DWORD_BITS) as u32,
             region.dwords,
         ]);
-        block.extend([0; BUFFER_DWORDS]);
+        block.extend(buffer.map_or([0; BUFFER_DWORDS], |buffer| {
+            [
+                buffer.address() as u32,
+                (buffer.address() >> DWORD_BITS) as u32,
+                buffer.stride(),
+                buffer.vertices(),
+            ]
+        }));
         debug_assert_eq!(block.len(), LAUNCH_SITES, "no sites yet");
         block
     }
@@ -669,7 +683,7 @@ mod tests {
                 dwords: 3
             }
         );
-        let block = layout.launch(&wave, region);
+        let block = layout.launch(&wave, region, None);
         assert_eq!(block.len(), LAUNCH_SITES);
         assert_eq!(block[..SLOTS], layout.store(&wave)[..SLOTS], "the head");
         assert_eq!(
@@ -678,6 +692,13 @@ mod tests {
             "the region header"
         );
         assert_eq!(block[LAUNCH_BUFFER..], [0; BUFFER_DWORDS], "no buffer");
+        // A fetching draw's buffer: its address, stride and whole vertices.
+        let buffer = Buffer::checked(0x12_3456_7900, 100, 24, 24).unwrap();
+        let block = layout.launch(&wave, region, Some(&buffer));
+        assert_eq!(block.len(), LAUNCH_SITES);
+        assert_eq!(block[LAUNCH_BUFFER..], [0x3456_7900, 0x12, 24, 4]);
+        assert_eq!(block[LAUNCH_BUFFER_STRIDE], 24);
+        assert_eq!(block[LAUNCH_BUFFER_VERTICES], 4);
         // The binding holds the dwords alone, at index 0.
         assert_eq!(memory_image(&wave.memory), [7, 8, 9]);
         let empty = Memory {

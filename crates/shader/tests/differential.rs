@@ -10,9 +10,11 @@ mod corpus;
 #[cfg(windows)]
 mod warp;
 
-use anaconda_shader::{lower, lower_lane, Lowered, Stop};
+use anaconda_shader::{lower, lower_fetching, lower_lane, lower_lane_fetching, Lowered, Stop};
+use anaconda_wave::fetch::FETCH_RANGE;
 use anaconda_wave::float;
 use anaconda_wave::launch::{packing_difference, CROSSES_UNLAUNCHED, LANE_NOT_LAUNCHED};
+use anaconda_wave::memory::NOT_GIVEN;
 use anaconda_wave::scalar::{field_width, EXEC_OPS, FIELD_WIDTH, PURE};
 use anaconda_wave::vector::{Lanewise, COMPARES, LANEWISE};
 use anaconda_wave::{Error, Refusal, Wave64, LANES};
@@ -74,6 +76,38 @@ fn the_corpus_is_the_interpreters_tests_and_every_program_lowers() {
             named.contains(&format!("float_compare({relations}u,")),
             "{name}: no program"
         );
+    }
+}
+
+#[test]
+fn every_fetch_lowers_in_place_of_the_call_and_the_corpus_reaches_each_outcome() {
+    let at_call = |lowered: &Lowered| -> Vec<Refusal> {
+        let stops = lowered.stops().iter().filter_map(|stop| match stop {
+            Stop::Program(Error::Refused {
+                offset: 0, refusal, ..
+            }) => Some(*refusal),
+            _ => None,
+        });
+        stops.collect()
+    };
+    for program in corpus::FETCH_PROGRAMS {
+        for fetch in &corpus::fetches() {
+            let whole = lower_fetching(program, corpus::STEP_LIMIT, fetch);
+            let lane = lower_lane_fetching(program, corpus::STEP_LIMIT, fetch);
+            // A wave launched with lane 0 alone also refuses a lane active
+            // that was not launched.
+            let lane_stops = [FETCH_RANGE, NOT_GIVEN, LANE_NOT_LAUNCHED];
+            for (lowered, stops) in [(whole, &lane_stops[..2]), (lane, &lane_stops[..])] {
+                assert_eq!(at_call(&lowered), stops, "{program:#x?}");
+                assert!(lowered.hlsl.contains("uint2 at_1()"), "{program:#x?}");
+            }
+        }
+    }
+    // The WARP check compares waves that fetch, that go past the buffer
+    // and that read memory not given.
+    let outcomes = corpus::fetch_outcomes();
+    for outcome in [Ok(()), Err(FETCH_RANGE), Err(NOT_GIVEN)] {
+        assert!(outcomes.contains(&outcome), "{outcome:?}");
     }
 }
 
