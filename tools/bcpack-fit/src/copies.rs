@@ -23,9 +23,13 @@
 //! candidates.
 //!
 //! Each excluded value is mostly some nearby block's endpoints taken back
-//! to the slot, so exclusions crowd around the slot's true value: a pass
-//! can also count, per channel, every excluded pair (field 0, field 1),
-//! and the most excluded pair locates a slot whose fit is far off.
+//! to the slot, so exclusions crowd around the slot's true value and leave
+//! it empty: a hole. Each value no clean pair rules out is scored by the
+//! pairs against its 12 neighbours (one field one step away).
+//!
+//! A wrong trusted seed rules out other trusted seeds through itself, and
+//! is ruled out through each of them: a trusted seed ruled out through two
+//! or more slots loses its trust ([`Tally::distrusted`]).
 
 use crate::census::{endpoint_fields, tree_roots, WINDOW_SLOTS};
 use crate::window::WIDTHS;
@@ -52,18 +56,8 @@ const BOX: usize = SIDE.pow(6);
 /// What made the known side known: the zero reference, a table-free block,
 /// a block from a trusted slot, a trusted slot itself.
 const KINDS: usize = 4;
-/// Per channel, where its pairs (field 0, field 1) start among a slot's
-/// pairs, and its width: R, G, B one after another.
-const CHANNELS: [(usize, usize); 3] = [
-    (0, WIDTHS[0]),
-    (WIDTHS[0] * WIDTHS[0], WIDTHS[1]),
-    (WIDTHS[0] * WIDTHS[0] + WIDTHS[1] * WIDTHS[1], WIDTHS[2]),
-];
-const PAIRS: usize = CHANNELS[2].0 + WIDTHS[2] * WIDTHS[2];
-/// Offsets within distance 2 (sum of absolute offsets) in the box.
-const NEAR: usize = 85;
-/// Most excluded pairs reported per channel.
-const PEAKS: usize = 3;
+/// Holes reported per slot, best first.
+const HOLES: usize = 5;
 
 const fn mask() -> u64 {
     let (mut m, mut k) = (0, 0);
@@ -110,8 +104,10 @@ fn offset(b: usize) -> [i64; 6] {
 /// The slots as the pass sees them.
 pub struct Frame {
     /// Per slot: the seed's differences ruled out by this many blocks of
-    /// code 3 with another code; None without a seed. Trusted: Some(0).
+    /// code 3 with another code; None without a seed.
     ruled: Vec<Option<u64>>,
+    /// Per slot: ruled Some(0) and not distrusted.
+    trusted: Vec<bool>,
     seed: Vec<Option<[usize; 6]>>,
     fit: Vec<Option<[usize; 6]>>,
     /// Per slot, packed: the box centre (the seed where trusted), and the
@@ -123,19 +119,23 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// `centre`: the box centres of the untrusted slots.
+    /// `centre`: the box centres of the untrusted slots; `distrusted`:
+    /// slots whose seed is not trusted although no block rules it out.
     pub fn new(
         ruled: Vec<Option<u64>>,
         seed: Vec<Option<[usize; 6]>>,
         fit: Vec<Option<[usize; 6]>>,
         centre: &[Option<[usize; 6]>],
+        distrusted: &[usize],
     ) -> Frame {
-        let trusted = |s: usize| ruled[s] == Some(0);
+        let trusted: Vec<bool> = (0..WINDOW_SLOTS)
+            .map(|s| ruled[s] == Some(0) && !distrusted.contains(&s))
+            .collect();
         let centre: Vec<u64> = (0..WINDOW_SLOTS)
-            .map(|s| (if trusted(s) { seed[s] } else { centre[s] }).map_or(NONE, pack))
+            .map(|s| (if trusted[s] { seed[s] } else { centre[s] }).map_or(NONE, pack))
             .collect();
         let known = (0..WINDOW_SLOTS)
-            .map(|s| if trusted(s) { centre[s] } else { NONE })
+            .map(|s| if trusted[s] { centre[s] } else { NONE })
             .collect();
         let at = (0..WINDOW_SLOTS)
             .map(|s| {
@@ -147,6 +147,7 @@ impl Frame {
             .collect();
         Frame {
             ruled,
+            trusted,
             seed,
             fit,
             centre,
@@ -155,8 +156,8 @@ impl Frame {
         }
     }
 
-    fn trusted(&self, s: usize) -> bool {
-        self.ruled[s] == Some(0)
+    pub fn trusted(&self, s: usize) -> bool {
+        self.trusted[s]
     }
 }
 
@@ -165,30 +166,24 @@ pub struct Tally {
     /// Per slot: pairs that rule out a value, and those inside the box.
     events: Vec<[u64; 2]>,
     /// Per slot and box index: pairs that rule the value out whose known
-    /// side is table-free or the zero reference, and the rest (empty when
-    /// the pairs are counted instead).
+    /// side is table-free or the zero reference, and the rest.
     count: Vec<[u32; 2]>,
     /// Per slot, for the seed and the fit: pairs that rule it out, by kind.
     at: Vec<[[u64; KINDS]; 2]>,
     /// Per trusted slot and slot: pairs through that slot's seed that rule
     /// out the trusted slot's seed.
     spoilt: BTreeMap<(usize, usize), u64>,
-    /// Per slot and channel pair: pairs that rule out a value with it, in
-    /// the whole space (empty when not counted).
-    pairs: Vec<u32>,
     /// Blocks: all, from a slot, copies.
     blocks: [u64; 3],
 }
 
 impl Tally {
-    /// `pairs`: count the excluded channel pairs instead of the box.
-    pub fn new(pairs: bool) -> Tally {
+    pub fn new() -> Tally {
         Tally {
             events: vec![[0; 2]; WINDOW_SLOTS],
-            count: vec![[0; 2]; if pairs { 0 } else { WINDOW_SLOTS * BOX }],
+            count: vec![[0; 2]; WINDOW_SLOTS * BOX],
             at: vec![[[0; KINDS]; 2]; WINDOW_SLOTS],
             spoilt: BTreeMap::new(),
-            pairs: vec![0; if pairs { WINDOW_SLOTS * PAIRS } else { 0 }],
             blocks: [0; 3],
         }
     }
@@ -206,10 +201,11 @@ impl Tally {
         {
             *a += b;
         }
-        let count = self.count.iter_mut().flatten();
-        for (a, b) in count
-            .chain(&mut self.pairs)
-            .zip(other.count.iter().flatten().chain(&other.pairs))
+        for (a, b) in self
+            .count
+            .iter_mut()
+            .flatten()
+            .zip(other.count.iter().flatten())
         {
             *a += b;
         }
@@ -222,13 +218,6 @@ impl Tally {
     /// `via` (a slot, or [`FREE`]) say what made the known side known.
     fn hit(&mut self, frame: &Frame, s: usize, d: u64, kind: usize, via: usize) {
         self.events[s][0] += 1;
-        if !self.pairs.is_empty() {
-            let x = unpack(add(d, frame.centre[s]));
-            for (c, (start, w)) in CHANNELS.iter().enumerate() {
-                self.pairs[s * PAIRS + start + x[c] * w + x[c + 3]] += 1;
-            }
-            return;
-        }
         if let Some(b) = boxed(d) {
             self.events[s][1] += 1;
             self.count[s * BOX + b][usize::from(kind >= 2)] += 1;
@@ -243,35 +232,19 @@ impl Tally {
         }
     }
 
-    /// Per channel of slot `s`, the most excluded pairs (field 0, field 1)
-    /// and their counts, most first; empty where none is counted.
-    fn peaks(&self, s: usize) -> [Vec<[usize; 3]>; 3] {
-        CHANNELS.map(|(start, w)| {
-            if self.pairs.is_empty() {
-                return vec![];
-            }
-            let counts = &self.pairs[s * PAIRS + start..][..w * w];
-            let mut v: Vec<[usize; 3]> = (0..w * w)
-                .filter(|&k| counts[k] > 0)
-                .map(|k| [k / w, k % w, counts[k] as usize])
-                .collect();
-            v.sort_by_key(|p| (std::cmp::Reverse(p[2]), p[0], p[1]));
-            v.truncate(PEAKS);
-            v
-        })
-    }
-
-    /// Per slot: the value whose every channel pair is the most excluded
-    /// one, where the pairs were counted; else `fallback`.
-    pub fn centres(&self, fallback: &[Option<[usize; 6]>]) -> Vec<Option<[usize; 6]>> {
-        (0..WINDOW_SLOTS)
-            .map(|s| match self.peaks(s) {
-                [r, g, b] if !r.is_empty() && !g.is_empty() && !b.is_empty() => {
-                    Some([r[0][0], g[0][0], b[0][0], r[0][1], g[0][1], b[0][1]])
-                }
-                _ => fallback[s],
-            })
-            .collect()
+    /// Trusted slots whose seed pairs through two or more other slots'
+    /// seeds rule out, with [slot, pairs] per such slot.
+    // shortcut: two conflicts each, not a vertex cover of the conflict
+    // graph (a right seed between two wrong ones goes too, a wrong seed
+    // with one conflict stays); right for refit 13's one wrong seed with
+    // nine conflicts, revisit if the list shows a chain. Clean counts and
+    // so the holes do not depend on trust.
+    pub fn distrusted(&self) -> Vec<(usize, Vec<[u64; 2]>)> {
+        let mut by: BTreeMap<usize, Vec<[u64; 2]>> = BTreeMap::new();
+        for (&(s, via), &n) in &self.spoilt {
+            by.entry(s).or_default().push([via as u64, n]);
+        }
+        by.into_iter().filter(|(_, v)| v.len() >= 2).collect()
     }
 
     /// Counts one BC1 chunk.
@@ -341,35 +314,57 @@ impl Tally {
         self.count[s * BOX + b]
     }
 
-    /// One row per slot with a centre. `left`: box values no pair rules
-    /// out, and those no clean pair does; `near`: the offsets within
-    /// distance 2 of the centre that no clean pair rules out, as
-    /// [index in box order among the 85, other pairs against it];
-    /// `spoilt` (trusted slots): [slot, pairs] through other slots' seeds
-    /// that rule this seed out; `peaks`: per channel, the most excluded
-    /// pairs [field 0, field 1, pairs] that `counted` holds.
-    pub fn report(&self, frame: &Frame, counted: &Tally) -> Value {
-        let ball: Vec<usize> = (0..BOX)
-            .filter(|&b| offset(b).iter().map(|x| x.abs()).sum::<i64>() <= 2)
+    /// The values of slot `s`'s box no clean pair rules out, best hole
+    /// first: [offsets, other pairs against it, clean and other pairs
+    /// against its neighbours inside the box].
+    fn holes(&self, s: usize) -> Vec<([i64; 6], u32, [u64; 2])> {
+        let counts = &self.count[s * BOX..(s + 1) * BOX];
+        let mut holes: Vec<_> = (0..BOX)
+            .filter(|&b| counts[b][0] == 0)
+            .map(|b| {
+                let o = offset(b);
+                let mut around = [0u64; 2];
+                for (k, &x) in o.iter().enumerate() {
+                    let step = SIDE.pow(5 - k as u32);
+                    for (ok, nb) in [(x > -2, b.wrapping_sub(step)), (x < 2, b + step)] {
+                        if ok {
+                            around[0] += u64::from(counts[nb][0]);
+                            around[1] += u64::from(counts[nb][1]);
+                        }
+                    }
+                }
+                (o, counts[b][1], around)
+            })
             .collect();
-        assert_eq!(ball.len(), NEAR);
+        holes.sort_by_key(|h| (std::cmp::Reverse(h.2[0]), h.0));
+        holes.truncate(HOLES);
+        holes
+    }
+
+    /// One row per slot with a centre that `keep` keeps. `left`: box
+    /// values no pair rules out, and those no clean pair does; `holes`:
+    /// the best of the latter ([`Tally::holes`]); `spoilt` (trusted
+    /// slots): [slot, pairs] through other slots' seeds that rule this
+    /// seed out.
+    pub fn report(&self, frame: &Frame, keep: impl Fn(usize) -> bool) -> Value {
         let mut rows = Vec::new();
-        for s in (0..WINDOW_SLOTS).filter(|&s| frame.centre[s] != NONE) {
+        for s in (0..WINDOW_SLOTS).filter(|&s| frame.centre[s] != NONE && keep(s)) {
             let counts = &self.count[s * BOX..(s + 1) * BOX];
             let left = [
                 counts.iter().filter(|c| **c == [0, 0]).count(),
                 counts.iter().filter(|c| c[0] == 0).count(),
             ];
-            let near: Vec<[u32; 2]> = (0..NEAR)
-                .filter(|&k| counts[ball[k]][0] == 0)
-                .map(|k| [k as u32, counts[ball[k]][1]])
-                .collect();
             let spoilt: Vec<[u64; 2]> = self
                 .spoilt
                 .range((s, 0)..=(s, FREE))
                 .map(|(&(_, via), &n)| [via as u64, n])
                 .collect();
             let at = |v: usize| frame.at[s][v].map(|_| self.at[s][v]);
+            let holes: Vec<Value> = self
+                .holes(s)
+                .into_iter()
+                .map(|(o, rest, around)| json!([o, rest, around[0], around[1]]))
+                .collect();
             rows.push(json!({
                 "slot": s,
                 "trusted": frame.trusted(s),
@@ -380,14 +375,13 @@ impl Tally {
                 "events": self.events[s],
                 "at": [at(0), at(1)],
                 "left": left,
-                "near": near,
+                "holes": holes,
                 "spoilt": spoilt,
-                "peaks": counted.peaks(s),
             }));
         }
         json!({
-            "box": "index = digits base 5, R0 first, digit = offset + 2 (-2..=2)",
-            "near": "index among the 85 box offsets with sum of absolute offsets <= 2, in box order",
+            "box": "offsets -2..=2 per field around the centre",
+            "holes": "[offsets, other pairs against it, clean and other pairs against its 12 neighbours in the box], most clean first",
             "kinds": ["zero", "table-free block", "block from a trusted slot", "trusted slot"],
             "blocks": self.blocks,
             "slots": rows,
@@ -425,12 +419,12 @@ mod tests {
         let mut fit = vec![None; WINDOW_SLOTS];
         (ruled[100], seed[100]) = (Some(0), Some(sd));
         (ruled[200], fit[200]) = (Some(3), Some(c));
-        let frame = Frame::new(ruled, seed, fit.clone(), &fit);
+        let frame = Frame::new(ruled, seed, fit.clone(), &fit, &[]);
         let mut lanes = hand_lanes(Mode::Bc1, 2);
         set_refs(&mut lanes, Mode::Bc1, 0, 56, 0);
         set(&mut lanes, 2, 0, format::zigzag(1));
         set(&mut lanes, 3, 1, format::zigzag(2));
-        let mut t = Tally::new(false);
+        let mut t = Tally::new();
         t.add(&frame, &lanes);
         assert_eq!(t.blocks, [2, 1, 0]);
         // Block 0 is not zero (slot 200 = 31 would make it so), nor slot
@@ -445,40 +439,24 @@ mod tests {
         assert_eq!(t.against(100, [1, 2, 0, 0, 1, 0]), [1, 0]);
         assert_eq!(t.events[100], [1, 1]);
         assert_eq!(t.at[100][0], [0; KINDS]);
-        // The excluded values of slot 200: (31 0 0 0 0 0), (30 0 0 0 63 0),
-        // (31 2 0 0 0 0), (0 2 0 0 0 0).
-        let mut counted = Tally::new(true);
-        counted.add(&frame, &lanes);
-        assert_eq!(counted.events[200], [4, 0]);
-        let t = (t, counted);
-        assert_eq!(
-            t.1.peaks(200),
-            [
-                vec![[31, 0, 2], [0, 0, 1], [30, 0, 1]],
-                vec![[2, 0, 2], [0, 0, 1], [0, 63, 1]],
-                vec![[0, 0, 4]],
-            ]
-        );
-        let centres = t.1.centres(&fit);
-        assert_eq!(centres[200], Some([31, 2, 0, 0, 0, 0]));
-        assert_eq!(centres[7], None);
-        let r = t.0.report(&frame, &t.1);
+        let r = t.report(&frame, |_| true);
         assert_eq!(r["slots"].as_array().unwrap().len(), 2);
         assert_eq!(r["slots"][1]["left"], json!([BOX - 4, BOX - 3]));
-        // In distance 2 only (1 0 0 0 0 0) is ruled out by a clean pair;
-        // (0 0 0 0 -1 0), index 38, only through slot 100's seed.
-        let near = r["slots"][1]["near"].as_array().unwrap();
-        assert_eq!(near.len(), NEAR - 1);
-        assert!(near.contains(&json!([38, 1])));
-        assert_eq!(r["slots"][1]["peaks"][2], json!([[0, 0, 4]]));
+        // (1 1 0 0 0 0) sits between two clean exclusions; the centre has
+        // one clean and one other next to it.
+        let holes = &r["slots"][1]["holes"];
+        assert_eq!(holes.as_array().unwrap().len(), HOLES);
+        assert_eq!(holes[0], json!([[1, 1, 0, 0, 0, 0], 0, 2, 0]));
+        assert_eq!(holes[1], json!([[0, 0, 0, 0, 0, 0], 0, 1, 1]));
+        assert_eq!(r["slots"].as_array().unwrap().len(), 2);
+        assert_eq!(t.report(&frame, |s| s == 200)["slots"][0]["slot"], 200);
         // A copy passes over only the references before its own.
         let mut copy = hand_lanes(Mode::Bc1, 1);
         set_refs(&mut copy, Mode::Bc1, 0, 56, 0);
-        let mut t = Tally::new(false);
+        let mut t = Tally::new();
         t.add(&frame, &copy);
         assert_eq!(t.events[200], [1, 1]);
         assert_eq!(t.against(200, [2, 0, 0, 0, 0, 0]), [1, 0]);
-        assert!(t.peaks(200).iter().all(Vec::is_empty));
     }
 
     #[test]
@@ -490,11 +468,11 @@ mod tests {
         (ruled[100], seed[100]) = (Some(0), Some([3, 0, 0, 0, 0, 0]));
         (ruled[150], seed[150]) = (Some(0), Some([4, 0, 0, 0, 0, 0]));
         let none = vec![None; WINDOW_SLOTS];
-        let frame = Frame::new(ruled, seed, none.clone(), &none);
+        let frame = Frame::new(ruled, seed, none.clone(), &none, &[]);
         let mut lanes = hand_lanes(Mode::Bc1, 1);
         set_refs(&mut lanes, Mode::Bc1, 0, 156, 0);
         set(&mut lanes, 2, 0, format::zigzag(1));
-        let mut t = Tally::new(false);
+        let mut t = Tally::new();
         t.add(&frame, &lanes);
         assert_eq!(t.at[100][0], [0, 0, 0, 1]);
         assert_eq!(t.at[150][0], [0, 0, 1, 0]);
@@ -502,22 +480,32 @@ mod tests {
         // itself tells nothing about slot 100.
         assert_eq!(t.events[100], [2, 1]);
         assert_eq!(t.events[150], [1, 1]);
-        let r = t.report(&frame, &t);
+        let r = t.report(&frame, |_| true);
         assert_eq!(r["slots"][0]["spoilt"], json!([[150, 1]]));
         assert_eq!(r["slots"][1]["spoilt"], json!([[100, 1]]));
+        // Each through one slot only: both keep their trust.
+        assert!(t.distrusted().is_empty());
         // Shares add up.
-        let mut other = Tally::new(false);
+        let mut other = Tally::new();
         other.add(&frame, &lanes);
         t.merge(other);
         assert_eq!(t.events[100], [4, 2]);
         assert_eq!(t.at[150][0], [0, 0, 2, 0]);
         assert_eq!(t.against(100, [0; 6]), [0, 2]);
         assert_eq!(t.spoilt[&(100, 150)], 2);
-        let (mut pairs, mut more) = (Tally::new(true), Tally::new(true));
-        pairs.add(&frame, &lanes);
-        more.add(&frame, &lanes);
-        pairs.merge(more);
-        assert_eq!(pairs.peaks(150)[0], vec![[4, 0, 2]]);
+        // A seed ruled out through two slots loses its trust, and then
+        // tells nothing about the others.
+        t.spoilt.insert((100, 160), 3);
+        assert_eq!(t.distrusted(), vec![(100, vec![[150, 2], [160, 3]])]);
+        let (mut ruled, mut seed) = (vec![None; WINDOW_SLOTS], vec![None; WINDOW_SLOTS]);
+        (ruled[100], seed[100]) = (Some(0), Some([3, 0, 0, 0, 0, 0]));
+        (ruled[150], seed[150]) = (Some(0), Some([4, 0, 0, 0, 0, 0]));
+        let frame = Frame::new(ruled, seed.clone(), none, &seed, &[100]);
+        assert!(!frame.trusted(100) && frame.trusted(150));
+        let mut t = Tally::new();
+        t.add(&frame, &lanes);
+        assert_eq!(t.at[150][0], [0; KINDS]);
+        assert_eq!(t.at[100][0], [0, 0, 0, 1]);
     }
 
     #[test]
@@ -527,12 +515,12 @@ mod tests {
         let mut ruled = vec![None; WINDOW_SLOTS];
         let mut fit = vec![None; WINDOW_SLOTS];
         (ruled[200], fit[200]) = (Some(3), Some([30, 0, 0, 0, 0, 0]));
-        let frame = Frame::new(ruled, vec![None; WINDOW_SLOTS], fit.clone(), &fit);
+        let frame = Frame::new(ruled, vec![None; WINDOW_SLOTS], fit.clone(), &fit, &[]);
         let mut lanes = hand_lanes(Mode::Bc1, 2);
         set_refs(&mut lanes, Mode::Bc1, 0, 56, 0);
         set(&mut lanes, 2, 0, format::zigzag(1));
         set_refs(&mut lanes, Mode::Bc1, 1, 1, 0);
-        let mut t = Tally::new(false);
+        let mut t = Tally::new();
         t.add(&frame, &lanes);
         assert_eq!(t.blocks, [2, 2, 1]);
         assert_eq!(t.events[200], [2, 2]);
