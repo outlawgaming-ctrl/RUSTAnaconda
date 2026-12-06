@@ -547,13 +547,13 @@ impl<'a> Emitter<'a> {
         self.cost.lane_loops += 1;
         let offset = self.layout.vgpr(load.offset_vgpr);
         let mut lane = format!(
-            "uint2 at = add_pair(add_pair(base.xy, ld({offset}u + lane)), {}u);\n",
+            "uint2 at = add_pair(uint2(ld({offset}u + lane), 0u), {}u);\n",
             load.offset
         );
         let mut commit = String::new();
         for i in 0..load.dwords {
             lane += &format!(
-                "uint2 loaded_{i} = mem_dword(add_pair(at, {}u));\nif (loaded_{i}.y == 0u)\n{{\nrefused = 2u;\n}}\nlane_loaded[{}u + lane] = loaded_{i}.x;\n",
+                "uint2 loaded_{i} = buffer_dword(base, add_pair(at, {}u));\nif (loaded_{i}.y == 0u)\n{{\nrefused = 2u;\n}}\nlane_loaded[{}u + lane] = loaded_{i}.x;\n",
                 u32::from(i) * 4,
                 usize::from(i) * self.layout.lanes()
             );
@@ -564,7 +564,7 @@ impl<'a> Emitter<'a> {
             );
         }
         let compute = format!(
-            "uint2 exec = pair(EXEC);\nuint3 base = nonzero(exec) ? descriptor_base({}u) : uint3(0u, 0u, 1u);\nif (base.z == 0u)\n{{\nrefused = 1u;\n}}\nelse\n{}",
+            "uint2 exec = pair(EXEC);\nuint4 base = nonzero(exec) ? descriptor_base({}u) : uint4(0u, 0u, 1u, 0u);\nif (base.z == 0u)\n{{\nrefused = 1u;\n}}\nelse\n{}",
             load.descriptor,
             each_active_lane(&lane)
         );
@@ -1253,11 +1253,11 @@ fn scalar_load(inst: &Instruction, name: &str) -> Option<Body> {
     let load = ScalarLoad::of(inst, name).ok()?;
     let (mut compute, refusal) = match load.base {
         ScalarBase::Descriptor(first) => (
-            format!("uint3 base = descriptor_base({first}u);\n"),
+            format!("uint4 base = descriptor_base({first}u);\n"),
             DESCRIPTOR,
         ),
         ScalarBase::Pointer(first) => (
-            format!("uint3 base = pointer_base({first}u);\n"),
+            format!("uint3 pointer = pointer_base({first}u);\nuint4 base = uint4(pointer, 0u);\n"),
             LOAD_POINTER,
         ),
     };
@@ -1265,18 +1265,18 @@ fn scalar_load(inst: &Instruction, name: &str) -> Option<Body> {
     let mut missing = Vec::new();
     for i in 0..u32::from(load.count) {
         let offset = load.offset + i * step;
-        compute += &format!("uint2 loaded_{i} = mem_dword(add_pair(base.xy, {offset}u));\n");
+        compute += &format!("uint2 loaded_{i} = buffer_dword(base, uint2({offset}u, 0u));\n");
         missing.push(format!("loaded_{i}.y == 0u"));
     }
     compute += &format!(
         "if (base.z == 0u)\n{{\nrefused = 1u;\n}}\nelse if ({})\n{{\nrefused = 2u;\n}}\n",
         missing.join(" || ")
     );
-    let commit = match (load.base, load.dst) {
-        (ScalarBase::Pointer(_), Register::Sgpr(first)) => (0..usize::from(load.count))
+    let commit = match load.run() {
+        Some(first) => (0..usize::from(load.count))
             .map(|i| format!("st({}u, loaded_{i}.x);\n", first + i))
             .collect(),
-        _ => write(inst, inst.operands.first()?, "uint2(loaded_0.x, 0u)")?,
+        None => write(inst, inst.operands.first()?, "uint2(loaded_0.x, 0u)")?,
     };
     Some(Body {
         compute,

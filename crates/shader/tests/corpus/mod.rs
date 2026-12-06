@@ -255,6 +255,32 @@ pub const FLOWS: &[&[u32]] = &[
     &[0xf800_08cf, 0x0003_0201, 0xf800_08df, 0x0000_0000, ENDPGM],
     // v_cmpx narrows EXEC, then exp pos0: the lanes left export.
     &[0x7da8_00a0, 0xf800_08cf, 0x0003_0201, ENDPGM],
+    // A bounded descriptor as the host writes for a view (s0 =
+    // 0xffffff00, s1 = 1: no stride, s2 = 24 bytes, s3 = 0x31014fac),
+    // then s_buffer_load_dwordx4 s[8:11], s[0:3], 0x8: inside it; then
+    // the same with a bound of 23 bytes, one short.
+    &[
+        0xbe80_03ff,
+        0xffff_ff00,
+        0xbe81_0381,
+        0xbe82_0398,
+        0xbe83_03ff,
+        0x3101_4fac,
+        0xf428_0200,
+        0xfa00_0008,
+        ENDPGM,
+    ],
+    &[
+        0xbe80_03ff,
+        0xffff_ff00,
+        0xbe81_0381,
+        0xbe82_0397,
+        0xbe83_03ff,
+        0x3101_4fac,
+        0xf428_0200,
+        0xfa00_0008,
+        ENDPGM,
+    ],
     // A buffer descriptor for the worlds' memory in s[0:3] (s0 =
     // 0xffffff00, s1 = 0x10001, s2 = -1, s3 = 0x11014fac), then
     // s_buffer_load_dword s4 at 0x100 (past the low dword's carry), s5 at

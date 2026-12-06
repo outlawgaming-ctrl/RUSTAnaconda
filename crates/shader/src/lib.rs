@@ -66,7 +66,9 @@ use anaconda_wave::float;
 use anaconda_wave::lanes::{
     BANK_LANES, DPP8_LANES, PERMLANE_SELECT_BITS, PERMUTE_LANE_BYTES, ROW_LANES,
 };
-use anaconda_wave::memory::{BASE_HIGH, NO_BOUND, RAW_DWORDS, STRIDE_ONE, STRIDE_SHIFT};
+use anaconda_wave::memory::{
+    BASE_HIGH, NO_BOUND, RAW_BOUNDED, RAW_DWORDS, STRIDE_ONE, STRIDE_SHIFT,
+};
 use anaconda_wave::scalar::{FIELD_OFFSET, FIELD_WIDTH_BITS, FIELD_WIDTH_SHIFT, NOT_FOUND};
 use anaconda_wave::{Error, HALF_LANES, LANES, QUAD_LANES};
 use emit::{Emitter, NO_LANE};
@@ -241,6 +243,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         ("STRIDE_ONE", STRIDE_ONE as usize),
         ("NO_BOUND", NO_BOUND as usize),
         ("RAW_DWORDS", RAW_DWORDS as usize),
+        ("RAW_BOUNDED", RAW_BOUNDED as usize),
         ("BASE_HIGH", BASE_HIGH as usize),
         ("FIELD_OFFSET", FIELD_OFFSET as usize),
         ("FIELD_WIDTH_SHIFT", FIELD_WIDTH_SHIFT as usize),

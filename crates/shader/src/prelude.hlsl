@@ -67,13 +67,17 @@ uint2 lane_mask(uint lane)
     return lane < HALF_LANES ? uint2(bit, 0u) : uint2(0u, bit);
 }
 
-// The base address of the buffer descriptor at SGPR `first`, as a pair,
-// with x of the result's third dword 1 when it is the one shape read.
-uint3 descriptor_base(uint first)
+// The buffer the descriptor at SGPR `first` names: its base address as
+// a pair, z 0 when it is not a shape read, 1 for no bound and 2 for a
+// bound of w bytes (anaconda_wave::memory::descriptor).
+uint4 descriptor_base(uint first)
 {
-    bool raw = ld(first + 1u) >> STRIDE_SHIFT == STRIDE_ONE
-        && ld(first + 2u) == NO_BOUND && ld(first + 3u) == RAW_DWORDS;
-    return uint3(ld(first), ld(first + 1u) & BASE_HIGH, raw ? 1u : 0u);
+    uint stride = ld(first + 1u) >> STRIDE_SHIFT;
+    uint records = ld(first + 2u);
+    uint format = ld(first + 3u);
+    uint shape = stride == STRIDE_ONE && records == NO_BOUND && format == RAW_DWORDS ? 1u
+        : stride == 0u && format == RAW_BOUNDED ? 2u : 0u;
+    return uint4(ld(first), ld(first + 1u) & BASE_HIGH, shape, records);
 }
 
 // The address of the pointer at SGPR `first`, as a pair, with x of the
@@ -105,6 +109,19 @@ uint2 mem_dword(uint2 address)
     // branch, so the read itself never leaves the region.
     uint value = memory[given ? index : 0u];
     return given ? uint2(value, 1u) : uint2(0u, 0u);
+}
+
+// The dword at byte `at` (a pair) of buffer `buffer` (descriptor_base's
+// shape), with y 1 when it lies wholly within the bound and the memory
+// gives it, else 0 and 0.
+uint2 buffer_dword(uint4 buffer, uint2 at)
+{
+    bool inside = buffer.z == 1u
+        || (at.y == 0u && at.x <= buffer.w && buffer.w - at.x >= 4u);
+    uint2 address = add_pair(buffer.xy, at.x);
+    address.y += at.y;
+    uint2 loaded = mem_dword(address);
+    return inside ? loaded : uint2(0u, 0u);
 }
 
 // Whether a lane is active that the wave was not launched with: one past
