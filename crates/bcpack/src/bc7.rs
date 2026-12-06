@@ -251,8 +251,12 @@ pub struct Tables {
     pub dictionary: Vec<(State, Known)>,
 }
 
-/// Default tables, `data/bc7.json`.
+/// Default tables, `data/reference/bc7.json`: the decoder takes its
+/// dictionary from here.
 pub const DEFAULT_BC7_JSON: &str = include_str!("../data/reference/bc7.json");
+/// Measured tables, `data/measured/bc7.json`: the decoder takes its control
+/// codes from here (clean BCPack tables plan, step 4).
+pub const MEASURED_BC7_JSON: &str = include_str!("../data/measured/bc7.json");
 
 impl Tables {
     pub fn empty() -> Tables {
@@ -355,10 +359,17 @@ impl Tables {
         Ok(t)
     }
 
-    /// The tables shipped in `data/bc7.json`.
+    /// The tables shipped in `data/`: the measured control codes and the
+    /// reference dictionary.
     pub fn default_table() -> &'static Tables {
         static T: std::sync::OnceLock<Tables> = std::sync::OnceLock::new();
-        T.get_or_init(|| Tables::from_json(DEFAULT_BC7_JSON).expect("embedded BC7 tables"))
+        T.get_or_init(|| {
+            let mut t = Tables::from_json(DEFAULT_BC7_JSON).expect("embedded BC7 tables");
+            t.control = Tables::from_json(MEASURED_BC7_JSON)
+                .expect("measured BC7 tables")
+                .control;
+            t
+        })
     }
 }
 

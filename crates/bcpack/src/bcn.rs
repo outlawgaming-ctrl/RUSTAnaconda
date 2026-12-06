@@ -248,10 +248,16 @@ pub struct Tables {
     pub dictionary: Vec<(State, Unknown)>,
 }
 
-/// Default tables, `data/bc3.json`, `data/bc4.json` and `data/bc5.json`.
+/// Default tables, `data/reference/bc{3,4,5}.json`: the decoder takes its
+/// dictionaries and BC3's quadrant ranks from here.
 pub const DEFAULT_BC3_JSON: &str = include_str!("../data/reference/bc3.json");
 pub const DEFAULT_BC4_JSON: &str = include_str!("../data/reference/bc4.json");
 pub const DEFAULT_BC5_JSON: &str = include_str!("../data/reference/bc5.json");
+/// Measured tables, `data/measured/bc{3,4,5}.json`: the decoder takes its
+/// pair ranks from here (clean BCPack tables plan, step 4).
+pub const MEASURED_BC3_JSON: &str = include_str!("../data/measured/bc3.json");
+pub const MEASURED_BC4_JSON: &str = include_str!("../data/measured/bc4.json");
+pub const MEASURED_BC5_JSON: &str = include_str!("../data/measured/bc5.json");
 
 impl Tables {
     /// Tables with every value unknown (identity-free; decodes structure only).
@@ -341,17 +347,24 @@ impl Tables {
         Ok(t)
     }
 
-    /// The tables shipped in `data/` for `mode` (BC3, BC4 or BC5).
+    /// The tables shipped in `data/` for `mode` (BC3, BC4 or BC5): the
+    /// measured pair ranks, the reference dictionary and quadrant ranks.
     pub fn default_for(mode: Mode) -> Option<&'static Tables> {
         use std::sync::OnceLock;
         static T: [OnceLock<Tables>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
-        let (slot, layout, text) = match mode {
-            Mode::Bc3 => (0, &BC3, DEFAULT_BC3_JSON),
-            Mode::Bc4 => (1, &BC4, DEFAULT_BC4_JSON),
-            Mode::Bc5 => (2, &BC5, DEFAULT_BC5_JSON),
+        let (slot, layout, text, measured) = match mode {
+            Mode::Bc3 => (0, &BC3, DEFAULT_BC3_JSON, MEASURED_BC3_JSON),
+            Mode::Bc4 => (1, &BC4, DEFAULT_BC4_JSON, MEASURED_BC4_JSON),
+            Mode::Bc5 => (2, &BC5, DEFAULT_BC5_JSON, MEASURED_BC5_JSON),
             _ => return None,
         };
-        Some(T[slot].get_or_init(|| Tables::from_json(layout, text).expect("embedded tables")))
+        Some(T[slot].get_or_init(|| {
+            let mut t = Tables::from_json(layout, text).expect("embedded tables");
+            t.pairs = Tables::from_json(layout, measured)
+                .expect("measured tables")
+                .pairs;
+            t
+        }))
     }
 }
 

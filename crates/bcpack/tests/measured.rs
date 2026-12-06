@@ -7,7 +7,7 @@ use anaconda_bcpack::bc1::Window;
 use anaconda_bcpack::bc7::{self, Control};
 use anaconda_bcpack::bcn;
 
-const WINDOW: &str = include_str!("../data/measured/bc1_window.json");
+const WINDOW_SEED: &str = include_str!("../data/measured/bc1_window_seed.json");
 const BC3: &str = include_str!("../data/measured/bc3.json");
 const BC4: &str = include_str!("../data/measured/bc4.json");
 const BC5: &str = include_str!("../data/measured/bc5.json");
@@ -94,7 +94,7 @@ fn pair_ranks_are_permutations() {
 
 #[test]
 fn window_seed_has_254_slots() {
-    let w = Window::from_json(WINDOW).unwrap();
+    let w = Window::from_json(WINDOW_SEED).unwrap();
     let unfitted: Vec<usize> = (0..256).filter(|&s| !w.fitted[s]).collect();
     // Slot 0 is never read; slot 4 has no seed.
     assert_eq!(unfitted, [0, 4]);
