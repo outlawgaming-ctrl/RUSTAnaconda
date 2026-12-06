@@ -24,6 +24,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 pub mod barrier;
+pub mod copy;
 pub mod dump;
 pub mod replay;
 pub mod resolve;
@@ -434,6 +435,11 @@ pub enum Command {
     /// the host keeps no state for title buffers
     /// ([`barrier::BUFFER_GROUP`]). It binds nothing and is not draw work.
     BufferBarrier { records: u32 },
+    /// Slot 15, `CopyBufferRegion(dst, u64 dst offset, src, u64 src offset,
+    /// u64 bytes)` between two buffers over title memory (run 143). It
+    /// binds nothing and is not draw work: the queue makes it on the CPU
+    /// at the execute ([`Recording::copies`]), replay skips it.
+    CopyBuffer(copy::BufferCopy),
     /// Slot 146 was called and not recorded (it also marks the list): a
     /// barrier on resources replay cannot name, so from here on no host
     /// resource is known to be in the state the title's barriers assume.
@@ -553,6 +559,15 @@ impl Recording {
     pub fn writes(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
         self.commands.iter().filter_map(|c| match *c {
             Command::WriteValue { address, value } => Some((address, value)),
+            _ => None,
+        })
+    }
+
+    /// The buffer copies (slot 15), in call order, whether or not they come
+    /// after the mark: a copy reads no bound state.
+    pub fn copies(&self) -> impl Iterator<Item = copy::BufferCopy> + '_ {
+        self.commands.iter().filter_map(|c| match *c {
+            Command::CopyBuffer(copy) => Some(copy),
             _ => None,
         })
     }
@@ -718,6 +733,7 @@ impl Bound {
             | Command::WriteValue { .. }
             | Command::Barrier(_)
             | Command::BufferBarrier { .. }
+            | Command::CopyBuffer(_)
             | Command::LostBarrier
             | Command::Draw { .. }
             | Command::DrawIndexed { .. }
