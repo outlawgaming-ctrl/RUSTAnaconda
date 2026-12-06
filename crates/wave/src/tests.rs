@@ -11,8 +11,8 @@
 use crate::export::{Exported, REPEATED, SOURCES};
 use crate::input::NOT_THE_PRIM_MASK;
 use crate::launch::{
-    crosses, packing_difference, reads_mask_as_number, CROSSES_UNLAUNCHED, LANE_NOT_LAUNCHED,
-    MASK_AS_NUMBER,
+    crosses, packing_difference, reads_mask_as_number, refusal_with_helpers, CROSSES_UNLAUNCHED,
+    HELPER_FIRST, HELPER_MASK, HELPER_STORE, LANE_NOT_LAUNCHED, MASK_AS_NUMBER,
 };
 use crate::memory::{
     Memory, DESCRIPTOR, LOAD_POINTER, NOT_GIVEN, NO_BOUND, RAW_BOUNDED, RAW_DWORDS,
@@ -1464,6 +1464,7 @@ fn pointer_load_forms_not_modelled_are_refused_whatever_the_wave_holds() {
 const READLANE_40: Line = ("v_readlane_b32 s0, v0, 40", &[0xd7600000, 0x00015100]);
 const READLANE_S10: Line = ("v_readlane_b32 s1, v0, s10", &[0xd7600001, 0x00001500]);
 const READFIRSTLANE: Line = ("v_readfirstlane_b32 s2, v0", &[0x7e040500]);
+const READFIRSTLANE_EXEC: Line = ("v_readfirstlane_b32 exec_lo, v0", &[0x7efc0500]);
 const WRITELANE_63: Line = ("v_writelane_b32 v1, s3, 63", &[0xd7610001, 0x00017e03]);
 
 #[test]
@@ -4199,6 +4200,168 @@ fn a_program_that_counts_its_wave_hands_on_another_value_alone() {
     // With no lane active there is no lane to differ.
     wave.exec = 0;
     assert_eq!(packing_difference(&own, &wave, STEP_LIMIT), Ok(None));
+}
+
+// --- Helper lanes of a pixel's wave (docs/shader-draw-form.md §11.2) -------
+
+const STORE_X4: Line = (
+    "buffer_store_dwordx4 v[4:7], v1, s[0:3], 0 offen",
+    &[0xe0781000, 0x80000401],
+);
+const MOV_M0_S2: Line = ("s_mov_b32 m0, s2", &[0xbefc0302]);
+const AND_EXEC_S4: Line = ("s_and_b64 exec, exec, s[4:5]", &[0x87fe047e]);
+const AND_EXEC_S6: Line = ("s_and_b64 exec, exec, s[6:7]", &[0x87fe067e]);
+const MOV_EXEC_S4: Line = ("s_mov_b64 exec, s[4:5]", &[0xbefe0404]);
+/// Lane 0 of a pixel's wave launched with it alone, and its helpers.
+const QUAD: u64 = 0xf;
+
+/// A pixel's wave launched with lane 0 alone, active, as
+/// [`source_wave`]'s lane 0 holds it.
+fn pixel_lane() -> Wave64 {
+    let mut wave = Wave64::launched_pixel(1);
+    wave.exec = 1;
+    fill(&mut wave, 0, |l| if l == 0 { SOURCE } else { 0 });
+    wave
+}
+
+#[test]
+fn a_quad_is_filled_and_its_other_lanes_are_helpers() {
+    use crate::launch::{helper_lanes, quad_fill};
+    assert_eq!(quad_fill(0), 0);
+    assert_eq!(quad_fill(1), QUAD);
+    assert_eq!(quad_fill(1 << 63 | 0b10_0000), 0xf000_0000_0000_00f0);
+    assert_eq!(helper_lanes(1), 0b1110);
+    assert_eq!(helper_lanes(ALL_LANES), 0, "launched whole, no helper");
+    assert_eq!(helper_lanes(0b11), 0b1100);
+}
+
+#[test]
+fn a_pixel_widened_to_its_quad_runs_lane_instructions_on_its_lane_only() {
+    let mut wave = pixel_lane();
+    run(&mut wave, &[WQM_EXEC_EXEC, MOV_V1_7, ENDPGM]).unwrap();
+    assert_eq!(wave.exec, QUAD, "scalar code sees the helpers");
+    expect(&wave, 1, |l| if l == 0 { 7 } else { 0 });
+    // Helpers alone active: no lane runs, and nothing is refused.
+    let mut wave = pixel_lane();
+    wave.exec = 0b1110;
+    run(&mut wave, &[MOV_V1_7, ENDPGM]).unwrap();
+    expect(&wave, 1, |_| 0);
+    assert_eq!(wave.exec, 0b1110);
+    // `alone` keeps the wave a pixel's.
+    let mut whole = Wave64::launched_pixel(LANES);
+    whole.exec = 1 << 9;
+    let mut alone = whole.alone(9);
+    assert!(alone.pixel_quads);
+    run(&mut alone, &[WQM_EXEC_EXEC, MOV_V1_7, ENDPGM]).unwrap();
+}
+
+#[test]
+fn a_pixel_still_may_not_widen_past_its_quad_and_a_vertex_not_to_it() {
+    let mut wave = pixel_lane();
+    let widened = [MOV_EXEC_NEG_1, MOV_V1_7, ENDPGM];
+    assert_eq!(refusal(run(&mut wave, &widened)), LANE_NOT_LAUNCHED);
+    let mut wave = pixel_lane();
+    let other_quad = [MOV_EXEC_2, WQM_EXEC_EXEC, MOV_EXEC_NEG_1, MOV_V1_7, ENDPGM];
+    assert_eq!(refusal(run(&mut wave, &other_quad)), LANE_NOT_LAUNCHED);
+    // A wave not a pixel's has no helpers.
+    let mut wave = pixel_lane();
+    wave.pixel_quads = false;
+    let quad = [WQM_EXEC_EXEC, MOV_V1_7, ENDPGM];
+    assert_eq!(refusal(run(&mut wave, &quad)), LANE_NOT_LAUNCHED);
+}
+
+#[test]
+fn what_a_helper_would_hand_on_is_refused_by_name_and_writes_nothing() {
+    let cases = [
+        (CMP_LT_3_VCC, QUAD, HELPER_MASK),
+        (CMP_GT_40_S4, QUAD, HELPER_MASK),
+        (CMPX_GT_32, QUAD, HELPER_MASK),
+        (ADD_CO, QUAD, HELPER_MASK),
+        (ADD_CO_CI, QUAD, HELPER_MASK),
+        (STORE_X4, QUAD, HELPER_STORE),
+        // The lowest active lane a helper.
+        (READFIRSTLANE, 0b0010, HELPER_FIRST),
+        // A first-lane read into EXEC: the helpers put back would
+        // overwrite it, whichever lane is first.
+        (READFIRSTLANE_EXEC, QUAD, HELPER_MASK),
+    ];
+    for (line, exec, want) in cases {
+        let mut wave = pixel_lane();
+        wave.exec = exec;
+        let before = snapshot(&wave);
+        assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), want, "{}", line.0);
+        assert!(snapshot(&wave) == before, "{}: wrote", line.0);
+        assert_eq!(
+            refusal_with_helpers(&decoded(line)),
+            Some(want),
+            "{}",
+            line.0
+        );
+        // With no helper active it is what it was.
+        let mut wave = pixel_lane();
+        let ran = run(&mut wave, &[line, ENDPGM]);
+        assert!(!matches!(ran, Err(Error::Refused { refusal, .. }) if refusal == want));
+    }
+    // A first-lane read from the held lane reads it.
+    let mut wave = pixel_lane();
+    wave.exec = 0b0011;
+    run(&mut wave, &[READFIRSTLANE, ENDPGM]).unwrap();
+    assert_eq!(wave.sgprs[2], SOURCE);
+    for line in [MOV_V1_7, EXPORT_POS0, WQM_EXEC_EXEC, ATTR0_X, LOAD_X4] {
+        assert_eq!(refusal_with_helpers(&decoded(line)), None, "{}", line.0);
+    }
+    // A move between lanes is still refused for what it is.
+    let mut wave = pixel_lane();
+    let crossing = [WQM_EXEC_EXEC, DPP_QUAD_REVERSE, ENDPGM];
+    assert_eq!(refusal(run(&mut wave, &crossing)), CROSSES_UNLAUNCHED);
+}
+
+#[test]
+fn an_export_under_helpers_records_the_held_lane() {
+    let mut wave = pixel_lane();
+    run(&mut wave, &[WQM_EXEC_EXEC, EXPORT_POS0, ENDPGM]).unwrap();
+    let exported: Vec<u64> = wave.exports.values().map(|e| e.lanes).collect();
+    assert_eq!(exported, [1]);
+    assert_eq!(wave.exec, QUAD);
+}
+
+#[test]
+fn a_pixel_that_widens_to_its_quad_hands_on_the_same_alone() {
+    // The shape of a pixel program that widens to its quads, reads an
+    // attribute (as a flat read: interpolation is §11 step 1) and narrows
+    // back before it exports.
+    let shape = program(&[
+        MOV_S4_EXEC,
+        WQM_EXEC_EXEC,
+        MOV_M0_S2,
+        ATTR0_X,
+        AND_EXEC_S4,
+        EXPORT_MRT1,
+        ENDPGM,
+    ]);
+    let mut wave = pixel_wave(1 << 4 | 1 << 9 | 1 << 40);
+    wave.pixel_quads = true;
+    wave.sgprs[2] = PRIM_MASK;
+    assert_eq!(packing_difference(&shape, &wave, STEP_LIMIT), Ok(None));
+    // A scalar write in a branch that only a helper keeps alive: lane 1 of
+    // a lane's wave alone, which no lane of the whole wave is active in.
+    let branch = program(&[
+        MOV_S4_EXEC,
+        WQM_EXEC_EXEC,
+        AND_EXEC_S6,
+        CBRANCH_EXECZ_1,
+        MOV_S0_5,
+        MOV_EXEC_S4,
+        MOV_V1_S0,
+        EXPORT_PARAM0_V1,
+        ENDPGM,
+    ]);
+    set_pair(&mut wave, 6, 1 << 1);
+    wave.sgprs[0] = 0;
+    assert_eq!(packing_difference(&branch, &wave, STEP_LIMIT), Ok(Some(4)));
+    let mut alone = wave.alone(4);
+    alone.run(&branch, STEP_LIMIT).unwrap();
+    assert_eq!(alone.exports[&32].values[0][0], 5);
 }
 
 /// An export to `target` with `enable`, `compr` and `vm`, active in `lanes`,

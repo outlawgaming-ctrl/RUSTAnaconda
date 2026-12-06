@@ -118,6 +118,24 @@ fn every_fetch_lowers_in_place_of_the_call_and_the_corpus_reaches_each_outcome()
     }
 }
 
+#[test]
+fn the_helper_programs_reach_each_refusal_for_helpers_and_run_whole() {
+    use anaconda_wave::launch::{HELPER_FIRST, HELPER_MASK, HELPER_STORE};
+    // The WARP check compares pixel waves that run, and that stop for
+    // each reason a helper lane gives and for the launch's others.
+    let outcomes = corpus::helper_outcomes();
+    for outcome in [
+        Ok(()),
+        Err(HELPER_MASK),
+        Err(HELPER_FIRST),
+        Err(HELPER_STORE),
+        Err(LANE_NOT_LAUNCHED),
+        Err(CROSSES_UNLAUNCHED),
+    ] {
+        assert!(outcomes.contains(&outcome), "{outcome:?}");
+    }
+}
+
 /// One instruction followed by `s_endpgm`.
 fn alone_program(words: &[u32]) -> Vec<u32> {
     let program = [words, &[0xbf81_0000]].concat();

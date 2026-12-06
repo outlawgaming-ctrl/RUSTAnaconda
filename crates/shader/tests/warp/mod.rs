@@ -155,6 +155,20 @@ fn every_fetch_leaves_each_wave_as_the_interpreter_does() {
     });
 }
 
+#[test]
+fn a_pixels_helper_lanes_leave_each_wave_as_the_interpreter_does() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let root = root_signature(&gpu);
+    let mut compiled = Compiled::default();
+    corpus::check_helpers(|lowered, before, image, launch, waves| {
+        let code = compiled.code(&lowered.hlsl, PROFILE).unwrap();
+        run(&gpu, &root, &code, before, image, launch, waves)
+    });
+}
+
 /// Each source a test has compiled, by profile, with what the compiler
 /// gave: the corpus compiles each program's forms before it runs them, and
 /// the fetch check runs one lane form for each buffer, so a run takes the

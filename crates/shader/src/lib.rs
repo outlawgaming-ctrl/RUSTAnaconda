@@ -66,6 +66,7 @@ use anaconda_wave::float;
 use anaconda_wave::lanes::{
     BANK_LANES, DPP8_LANES, PERMLANE_SELECT_BITS, PERMUTE_LANE_BYTES, ROW_LANES,
 };
+use anaconda_wave::launch::helper_lanes;
 use anaconda_wave::memory::{
     BASE_HIGH, NO_BOUND, RAW_BOUNDED, RAW_DWORDS, STRIDE_BITS, STRIDE_ONE, STRIDE_SHIFT,
     SWIZZLE_ENABLE, TYPE_BITS,
@@ -162,7 +163,27 @@ pub fn lower(program: &[u32], step_limit: u32) -> Lowered {
 /// vertex or pixel of a draw. The state holds only that lane
 /// ([`Layout::lanes`]).
 pub fn lower_lane(program: &[u32], step_limit: u32) -> Lowered {
-    lowered(Emitter::new(program, 1), step_limit)
+    lower_lane_with(program, step_limit, LaneLaunch::default())
+}
+
+/// How a wave of one lane is launched, beyond its lane
+/// (docs/shader-draw-form.md §11.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LaneLaunch {
+    /// Whether the wave is a pixel's (`Wave64::launched_pixel`): the
+    /// other lanes of its lane's quad are helper lanes, which scalar code
+    /// sees in EXEC and lane instructions never run.
+    pub pixel_quads: bool,
+}
+
+/// [`lower_lane`] for a wave launched as `launch` says: a pixel's wave
+/// may widen EXEC to its lane's quad (`s_wqm`), and stops by name where
+/// a helper lane would hand on a value the wave does not have
+/// (`anaconda_wave::launch::HELPER_MASK` and the others).
+pub fn lower_lane_with(program: &[u32], step_limit: u32, launch: LaneLaunch) -> Lowered {
+    let mut emitter = Emitter::new(program, 1);
+    emitter.pixel_quads = launch.pixel_quads;
+    lowered(emitter, step_limit)
 }
 
 /// As [`lower`], for a vertex program that runs `fetch` in place of its
@@ -216,12 +237,19 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     let layout = emitter.layout;
     let launched = layout.lanes();
     let launched_mask = u64::MAX >> (LANES - launched);
+    let helpers = if emitter.pixel_quads {
+        helper_lanes(launched_mask)
+    } else {
+        0
+    };
     let mut text = String::new();
     for (name, value) in [
         ("LANES", LANES),
         ("HELD", launched),
         ("LAUNCHED_LOW", launched_mask as u32 as usize),
         ("LAUNCHED_HIGH", (launched_mask >> u32::BITS) as usize),
+        ("HELPERS_LOW", helpers as u32 as usize),
+        ("HELPERS_HIGH", (helpers >> u32::BITS) as usize),
         ("HALF_LANES", HALF_LANES),
         ("QUAD_LANES", QUAD_LANES),
         ("ROW_LANES", ROW_LANES),
@@ -854,6 +882,145 @@ mod tests {
             .vertex(&Launch::default())
             .unwrap();
         assert_eq!(vertex.matches("launch : register(t1)").count(), 1);
+    }
+
+    /// Programs whose one-lane lowering [`lower_lane`] must keep: every
+    /// lane-body prologue a lane form reaches, a readfirstlane, an
+    /// instruction refused whatever the wave holds, and EXEC widened.
+    const KEPT_LANE_PROGRAMS: [&[u32]; 10] = [
+        // v_mov_b32 v1, 7.
+        &[0x7e02_0287, ENDPGM],
+        // v_readfirstlane_b32 s2, v0.
+        &[0x7e04_0500, ENDPGM],
+        // exp pos0 v1, v2, v3, v0 done.
+        &[0xf800_08cf, 0x0003_0201, ENDPGM],
+        // v_cmp_lt_u32_e32 vcc, 3, v0; v_cmpx_gt_u32_e32 32, v0.
+        &[0x7d82_0083, 0x7da8_00a0, ENDPGM],
+        // v_add_co_u32 v4, vcc, v0, v2.
+        &[0xd70f_6a04, 0x0002_0500, ENDPGM],
+        // s_wqm_b64 exec, exec; v_mov_b32 v1, 7.
+        &[0xbefe_0a7e, 0x7e02_0287, ENDPGM],
+        // s_mov_b64 exec, -1; v_readfirstlane_b32 s2, v0.
+        &[0xbefe_04c1, 0x7e04_0500, ENDPGM],
+        // buffer_store_dwordx4 v[4:7], v1, s[0:3], 0 offen (refused).
+        &[0xe078_1000, 0x8000_0401, ENDPGM],
+        // v_interp_mov_f32_e32 v2, p0, attr0.x.
+        &[0xc80a_0002, ENDPGM],
+        // buffer_load_dwordx4 v[4:7], v1, s[0:3], 0 offen.
+        &[0xe038_1000, 0x8000_0401, ENDPGM],
+    ];
+
+    /// FNV-1a of `text`: a digest that does not change with the toolchain.
+    fn digest(text: &str) -> u64 {
+        const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const PRIME: u64 = 0x0000_0100_0000_01b3;
+        text.bytes().fold(OFFSET, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(PRIME)
+        })
+    }
+
+    /// The text of a lowering that is the program's own: the shader less
+    /// its prelude and the helper lanes' constants, which every lowering
+    /// has (§11.2) and the prelude reads.
+    fn own_text(lowered: &Lowered) -> String {
+        let program = lowered
+            .program
+            .strip_prefix(PRELUDE)
+            .expect("the prelude first");
+        let head = lowered
+            .head
+            .lines()
+            .filter(|line| !line.contains(" HELPERS_"));
+        head.map(|line| format!("{line}\n")).collect::<String>() + program
+    }
+
+    #[test]
+    fn a_lowering_for_one_lane_is_what_it_was() {
+        let all: String = KEPT_LANE_PROGRAMS
+            .iter()
+            .map(|program| own_text(&lower_lane(program, STEP_LIMIT)))
+            .collect();
+        assert_eq!(digest(&all), 12_608_074_383_634_132_652, "{all}");
+    }
+
+    #[test]
+    fn a_pixels_lowering_runs_lane_bodies_on_its_lane_and_refuses_for_helpers() {
+        use anaconda_wave::launch::{HELPER_FIRST, HELPER_MASK, HELPER_STORE, LANE_NOT_LAUNCHED};
+        let pixel = LaneLaunch { pixel_quads: true };
+        for program in KEPT_LANE_PROGRAMS {
+            let lowered = lower_lane_with(program, STEP_LIMIT, pixel);
+            let own = own_text(&lowered);
+            assert!(!own.contains("uint2 exec = pair(EXEC);"), "{own}");
+            assert!(!own.contains("first_lane(pair(EXEC)), HELD"), "{own}");
+            assert!(lowered
+                .head
+                .contains("static const uint HELPERS_LOW = 14u;"));
+            assert!(lowered
+                .head
+                .contains("static const uint HELPERS_HIGH = 0u;"));
+        }
+        // Every lane body of these reads the launched lanes.
+        let bodies = lower_lane_with(KEPT_LANE_PROGRAMS[2], STEP_LIMIT, pixel);
+        assert_eq!(bodies.hlsl.matches("uint2 exec = lane_exec();").count(), 1);
+        for whole in [
+            lower(&[ENDPGM], STEP_LIMIT),
+            lower_lane(&[ENDPGM], STEP_LIMIT),
+        ] {
+            assert!(whole.hlsl.contains("static const uint HELPERS_LOW = 0u;"));
+            assert!(whole.hlsl.contains("static const uint HELPERS_HIGH = 0u;"));
+        }
+
+        // The refusals for helpers, after a lane not launched, each where
+        // the interpreter gives it; none in a wave with no helpers.
+        let reasons = |lowered: &Lowered| -> Vec<(usize, anaconda_wave::Refusal)> {
+            let reasons = lowered.stops().iter().filter_map(|stop| match stop {
+                Stop::Program(Error::Refused {
+                    offset, refusal, ..
+                }) => Some((*offset, *refusal)),
+                _ => None,
+            });
+            reasons.collect()
+        };
+        // s_wqm_b64 exec, exec; v_cmp_lt_u32_e32 vcc, 3, v0;
+        // v_readfirstlane_b32 s2, v0; buffer_store_dwordx4 v[4:7], v1,
+        // s[0:3], 0 offen.
+        let program = [
+            0xbefe_0a7e,
+            0x7d82_0083,
+            0x7e04_0500,
+            0xe078_1000,
+            0x8000_0401,
+            ENDPGM,
+        ];
+        let quads = lower_lane_with(&program, STEP_LIMIT, pixel);
+        let opcode = anaconda_wave::Refusal::Opcode;
+        assert_eq!(
+            reasons(&quads),
+            [
+                (1, HELPER_MASK),
+                (1, LANE_NOT_LAUNCHED),
+                (2, HELPER_FIRST),
+                (2, LANE_NOT_LAUNCHED),
+                (3, opcode),
+                (3, LANE_NOT_LAUNCHED),
+                (3, HELPER_STORE),
+            ]
+        );
+        assert_eq!(quads.hlsl.matches("if (helpers_active())").count(), 2);
+        assert_eq!(quads.hlsl.matches("else if (helpers_active())").count(), 1);
+        let first = "if (nonzero(pair(EXEC)) && first_lane(pair(EXEC)) >= HELD)";
+        assert_eq!(quads.hlsl.matches(first).count(), 1);
+        let lane = lower_lane(&program, STEP_LIMIT);
+        assert_eq!(
+            reasons(&lane),
+            [
+                (1, LANE_NOT_LAUNCHED),
+                (2, LANE_NOT_LAUNCHED),
+                (3, opcode),
+                (3, LANE_NOT_LAUNCHED),
+            ]
+        );
+        assert!(!lane.hlsl.contains("helpers_active())\n"));
     }
 
     #[test]

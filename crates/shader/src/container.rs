@@ -777,7 +777,10 @@ pub fn draw_entries(
     targets: &[ColourFormat],
     layout: Option<&InputLayout>,
 ) -> (Result<DrawEntry, String>, Result<DrawEntry, String>) {
-    let lowered = |program: &[u32]| crate::lower_lane(program, REPORT_STEP_LIMIT);
+    // The pixel's wave has helper lanes in its lane's quad (§11.2); the
+    // vertex's has none.
+    let pixel_quads = crate::LaneLaunch { pixel_quads: true };
+    let lowered = |program: &[u32]| crate::lower_lane_with(program, REPORT_STEP_LIMIT, pixel_quads);
     let read = |container| read(container).map_err(|error| format!("not read: {error}"));
     let vertex = read(vertex).map(|shader| {
         let evidence = &shader.evidence;
