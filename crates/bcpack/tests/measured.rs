@@ -93,6 +93,27 @@ fn pair_ranks_are_permutations() {
 }
 
 #[test]
+fn measured_window_keeps_the_trusted_seed() {
+    let w = Window::from_json(anaconda_bcpack::bc1::MEASURED_WINDOW_JSON).unwrap();
+    let seed = Window::from_json(WINDOW_SEED).unwrap();
+    let rows: serde_json::Value =
+        serde_json::from_str(anaconda_bcpack::bc1::MEASURED_WINDOW_JSON).unwrap();
+    let unfitted: Vec<usize> = (0..256).filter(|&s| !w.fitted[s]).collect();
+    assert_eq!(unfitted, [0]);
+    let mut sources = std::collections::BTreeMap::new();
+    for s in 1..256 {
+        let source = rows["slots"][s]["source"].as_str().unwrap();
+        *sources.entry(source).or_insert(0) += 1;
+        if source.starts_with("seed") {
+            assert_eq!(w.slots[s], seed.slots[s], "slot {s}");
+        }
+    }
+    // The seed stays where it passes both checks; 76 slots are a guess.
+    assert_eq!(sources["seed"], 179);
+    assert_eq!(sources.values().sum::<i32>(), 255);
+}
+
+#[test]
 fn window_seed_has_254_slots() {
     let w = Window::from_json(WINDOW_SEED).unwrap();
     let unfitted: Vec<usize> = (0..256).filter(|&s| !w.fitted[s]).collect();
