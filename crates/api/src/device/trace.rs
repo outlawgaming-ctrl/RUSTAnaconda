@@ -8,7 +8,7 @@ use super::{
 };
 use anaconda_memory::list::barrier::{GROUP_BYTES, GROUP_RECORDS_AT, TEXTURE_BARRIER_BYTES};
 use anaconda_memory::list::dump::located;
-use anaconda_memory::list::{u32_at, u64_at};
+use anaconda_memory::list::{u32_at, u64_at, VIEW_ADDRESS_AT, VIEW_LAST_AT, VIEW_SIZE_AT};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Argument words logged after `this`: three registers and five stack
@@ -66,15 +66,6 @@ const INDEX_VIEWS_LOGGED: u32 = 4;
 
 /// Bytes of an index buffer view: `{u64 address, u32 size, u32 format}`.
 const INDEX_VIEW_BYTES: usize = 16;
-
-/// Where a buffer view's address starts. An index and a vertex buffer
-/// view are both `{u64 address, u32 size, u32 format or stride}`.
-pub(super) const VIEW_ADDRESS_AT: usize = 0;
-/// Where a buffer view's size starts.
-const VIEW_SIZE_AT: usize = 8;
-/// Where a buffer view's last field, the index format or the vertex
-/// stride, starts.
-pub(super) const VIEW_LAST_AT: usize = 12;
 
 /// The list method read as `CopyBufferRegion(dst, dst offset, src, src
 /// offset, bytes)` by its shape.

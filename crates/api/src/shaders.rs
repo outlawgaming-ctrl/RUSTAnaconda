@@ -16,10 +16,13 @@
 //! number, and named by number on the draw line (docs/shader-draw-form.md
 //! §9.9, vertex fetch 1); nothing is keyed on it yet. A fetching vertex
 //! shader's line adds its inputs joined to that layout, or the refusal
-//! (`anaconda_shader::input::plan`, vertex fetch 2b).
+//! (`anaconda_shader::input::plan`, vertex fetch 2b). The plan made with
+//! the first layout an entries is drawn with goes to the GPU side with its
+//! descriptions, for the vertex-0 line (vertex fetch 4).
 
 use anaconda_measure::Hatch;
 use anaconda_memory::list as recorded;
+use anaconda_memory::list::resolve::{FetchFacts, FetchInput};
 use anaconda_memory::{Descriptions, DrawPipeline};
 use anaconda_native::with_run;
 use anaconda_pipeline::launch::{combined, Launch, LaunchRefusal};
@@ -29,7 +32,9 @@ use anaconda_pipeline::{
     TOPOLOGY_TRIANGLE,
 };
 use anaconda_shader::container::{draw_entries, draw_line, report, DrawEntry, VertexInputs};
-use anaconda_shader::input::{highest_component, plan, Fetch, InputRecord, InputRefusal};
+use anaconda_shader::input::{
+    format_shape, highest_component, plan, Fetch, InputRecord, InputRefusal,
+};
 use anaconda_shader::{rectangle, ColourFormat, RectStop};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -458,6 +463,10 @@ struct Draws {
     /// The input layout each entries were first drawn with, by the
     /// address of the entries.
     layouts: BTreeMap<usize, Option<usize>>,
+    /// The fetch plan each entries were first drawn with, by the address
+    /// of the entries; `None` for entries that fetch nothing or whose plan
+    /// is refused.
+    plans: BTreeMap<usize, Option<FetchFacts>>,
     /// The entries seen with a second input layout, by address: what
     /// keying descriptions on the layout would split (docs/shader-draw-form.md
     /// §9.9). Entries are keyed by vertex code, pixel code and target
@@ -470,6 +479,7 @@ static DRAWS: Mutex<Draws> = Mutex::new(Draws {
     descriptions: Vec::new(),
     numbers: BTreeMap::new(),
     layouts: BTreeMap::new(),
+    plans: BTreeMap::new(),
     two_layouts: BTreeSet::new(),
 });
 
@@ -519,12 +529,20 @@ fn of_draw(
     let mut number = None;
     let made = entries_of(vertex, pixel, state).and_then(|(entries, described)| {
         number = Some(described);
-        let inputs = inputs_said(&entries.0.inputs, layout)
-            .map_or(String::new(), |said| format!("; {said}"));
-        let layout = DRAWS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .layout_said(&entries, layout.map(|(n, _)| *n));
+        // Planned once, for the line and for the GPU side.
+        let planned = planned(&entries.0.inputs, layout);
+        let inputs =
+            inputs_said(planned.as_ref(), layout).map_or(String::new(), |said| format!("; {said}"));
+        let (layout, fetch) = {
+            let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
+            let key = Arc::as_ptr(&entries) as usize;
+            let fetch = draws
+                .plans
+                .entry(key)
+                .or_insert_with(|| fetch_facts(planned.as_ref()))
+                .clone();
+            (draws.layout_said(&entries, layout.map(|(n, _)| *n)), fetch)
+        };
         let line = draw_line(Ok(&entries.0), Ok(&entries.1));
         let geometry = geometry(&entries, state);
         let line = match geometry {
@@ -542,7 +560,13 @@ fn of_draw(
             .as_ref()
             .map_err(|e| format!("{line}; state not carried: {e}"))?;
         let line = format!("{line}; {}", carried_said(carried));
-        let wanted = draw_pipeline(&entries, geometry.as_deref(), state, carried);
+        let wanted = draw_pipeline(
+            &entries,
+            geometry.as_deref(),
+            state,
+            carried,
+            fetch.as_ref(),
+        );
         match with_run(|r| r.gpu()?.draw_pipeline(&wanted)).flatten() {
             Some(Ok(n)) => Ok(format!("{line}; host pipeline {n}")),
             Some(Err(e)) => Err(format!("{line}; host pipeline not made: {e}")),
@@ -562,32 +586,71 @@ fn of_draw(
     (line, number)
 }
 
+/// A planned fetch: the record and its plan, or why there is none.
+type Planned<'a> = Result<(&'a InputRecord, Fetch), InputRefusal>;
+
 /// The join of a vertex entry's `inputs` with the draw's numbered input
-/// `layout` ([`plan`], vertex fetch 2b), as the draw line says it: each
-/// input's semantic, register and VGPRs and the bytes of a vertex read, or
-/// the refusal. None for a shader with no fetch. Log only: nothing is
-/// keyed or lowered on it.
-fn inputs_said(
-    inputs: &Result<Option<VertexInputs>, InputRefusal>,
+/// `layout` ([`plan`], vertex fetch 2b), or the refusal; none for a shader
+/// with no fetch.
+fn planned<'a>(
+    inputs: &'a Result<Option<VertexInputs>, InputRefusal>,
     layout: Option<&(usize, Layout)>,
-) -> Option<String> {
-    let named = layout.map_or("no layout".to_string(), |(n, _)| format!("layout {n}"));
-    let joined = match inputs {
-        Ok(None) => return None,
-        Err(why) => Err(why.clone()),
+) -> Option<Planned<'a>> {
+    match inputs {
+        Ok(None) => None,
+        Err(why) => Some(Err(why.clone())),
         Ok(Some((record, signature))) => {
-            // No layout is no elements; a layout not read refuses.
-            let elements = match layout {
-                None => Some(&[][..]),
-                Some((_, layout)) => layout.as_deref().ok(),
-            };
-            plan(record, signature, elements).map(|fetch| fetch_said(record, &fetch))
+            Some(plan(record, signature, elements(layout)).map(|fetch| (record, fetch)))
         }
+    }
+}
+
+/// The `planned` join with the draw's numbered input `layout`, as the
+/// draw line says it: each input's semantic, register and VGPRs and the
+/// bytes of a vertex read, or the refusal. None for a shader with no
+/// fetch. Log only: nothing is keyed or lowered on it.
+fn inputs_said(planned: Option<&Planned<'_>>, layout: Option<&(usize, Layout)>) -> Option<String> {
+    let named = layout.map_or("no layout".to_string(), |(n, _)| format!("layout {n}"));
+    let joined = match planned? {
+        Err(why) => Err(why.clone()),
+        Ok((record, fetch)) => Ok(fetch_said(record, fetch)),
     };
     // Escaped: a semantic name is title bytes.
     let joined =
         joined.unwrap_or_else(|why| format!("refused: {}", why.to_string().escape_debug()));
     Some(format!("vertex inputs: {named}; {joined}"))
+}
+
+/// The elements of the draw's numbered input `layout`, as [`plan`] takes
+/// them: no layout is no elements, and a layout not read is none.
+fn elements(layout: Option<&(usize, Layout)>) -> Option<&[InputElement]> {
+    match layout {
+        None => Some(&[]),
+        Some((_, layout)) => layout.as_deref().ok(),
+    }
+}
+
+/// What the `planned` fetch reads, for the GPU side; none for a shader
+/// with no fetch or a plan refused.
+fn fetch_facts(planned: Option<&Planned<'_>>) -> Option<FetchFacts> {
+    let Some(Ok((_, fetch))) = planned else {
+        return None;
+    };
+    let inputs = fetch.inputs.iter().map(|input| {
+        let (components, bytes) = format_shape(input.format).expect("a planned format reads");
+        FetchInput {
+            semantic: input.semantic.clone(),
+            offset: input.offset,
+            components,
+            component_bytes: bytes / components,
+        }
+    });
+    Some(FetchFacts {
+        // The plan reads one slot (F7).
+        slot: fetch.inputs.first().map_or(0, |input| input.slot),
+        reads: fetch.reads,
+        inputs: inputs.collect(),
+    })
 }
 
 /// `fetch`, planned from `record`, as the draw line says it.
@@ -655,12 +718,13 @@ fn carried_said(carried: &Carried) -> String {
 
 /// The host pipeline of `entries` and the `geometry` entry drawing with
 /// `state`, whose blend, rasteriser and depth-stencil state the host
-/// carries as `carried`.
+/// carries as `carried`, and whose vertex entry's plan reads `fetch`.
 fn draw_pipeline<'a>(
     entries: &'a Entries,
     geometry: Option<&'a str>,
     state: &'a State,
     carried: &'a Carried,
+    fetch: Option<&'a FetchFacts>,
 ) -> DrawPipeline<'a> {
     let (vertex, pixel, launch) = entries;
     let geometry_slots = if geometry.is_some() {
@@ -680,6 +744,7 @@ fn draw_pipeline<'a>(
         launch: launch.as_ref().map_err(|&why| why),
         stop_slots: [vertex.stop_slots(), pixel.stop_slots(), geometry_slots],
         stop_names: [&vertex.stop_names, &pixel.stop_names],
+        fetch,
     }
 }
 
@@ -695,13 +760,19 @@ impl Descriptions for Described {
         make: &mut dyn FnMut(&DrawPipeline<'_>) -> Result<usize, String>,
     ) -> Result<usize, String> {
         // Copied out, so the host compiles with the lock free.
-        let (entries, state) = {
+        let (entries, state, fetch) = {
             let draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
             let described = draws
                 .descriptions
                 .get(description)
                 .ok_or_else(|| format!("no description {description}"))?;
-            (Arc::clone(&described.entries), described.state.clone())
+            let key = Arc::as_ptr(&described.entries) as usize;
+            let fetch = draws.plans.get(&key).cloned().flatten();
+            (
+                Arc::clone(&described.entries),
+                described.state.clone(),
+                fetch,
+            )
         };
         let carried = state
             .carried
@@ -713,6 +784,7 @@ impl Descriptions for Described {
             geometry.as_deref(),
             &state,
             carried,
+            fetch.as_ref(),
         ))
     }
 }
@@ -1358,6 +1430,7 @@ pub(crate) mod tests {
             descriptions: Vec::new(),
             numbers: BTreeMap::new(),
             layouts: BTreeMap::new(),
+            plans: BTreeMap::new(),
             two_layouts: BTreeSet::new(),
         };
         let (a, b) = (
@@ -1434,33 +1507,61 @@ pub(crate) mod tests {
             element("TEXCOORD", R32G32_FLOAT, 16),
         ];
         let inputs = Ok(Some((record, signature)));
+        type Inputs = Result<Option<VertexInputs>, InputRefusal>;
+        fn said(inputs: &Inputs, layout: Option<&(usize, Layout)>) -> Option<String> {
+            inputs_said(planned(inputs, layout).as_ref(), layout)
+        }
+        fn facts(inputs: &Inputs, layout: Option<&(usize, Layout)>) -> Option<FetchFacts> {
+            fetch_facts(planned(inputs, layout).as_ref())
+        }
         assert_eq!(
-            inputs_said(&inputs, Some(&(3, Ok(elements.clone())))).unwrap(),
+            said(&inputs, Some(&(3, Ok(elements.clone())))).unwrap(),
             "vertex inputs: layout 3; POSITION0 -> register 0 -> v4-v6; \
              COLOR0 -> register 1 -> v8-v11; TEXCOORD0 -> register 2 -> v12-v13; \
              slot 0 reads 24 bytes"
         );
+        // The GPU side gets the plan as the vertex-0 line decodes it.
+        let input = |semantic: &str, offset, components, component_bytes| FetchInput {
+            semantic: semantic.to_string(),
+            offset,
+            components,
+            component_bytes,
+        };
+        assert_eq!(
+            facts(&inputs, Some(&(3, Ok(elements.clone())))),
+            Some(FetchFacts {
+                slot: 0,
+                reads: 24,
+                inputs: vec![
+                    input("POSITION0", 0, 3, 4),
+                    input("COLOR0", 12, 4, 1),
+                    input("TEXCOORD0", 16, 2, 4),
+                ],
+            })
+        );
+        assert_eq!(facts(&inputs, None), None, "a refused plan");
+        assert_eq!(facts(&Ok(None), None), None, "no fetch");
         let mut unread = elements;
         unread[1].format = UNREAD_FORMAT;
         assert_eq!(
-            inputs_said(&inputs, Some(&(3, Ok(unread)))).unwrap(),
+            said(&inputs, Some(&(3, Ok(unread)))).unwrap(),
             "vertex inputs: layout 3; refused: Format 11"
         );
         assert_eq!(
-            inputs_said(&inputs, Some(&(4, Err("not read".to_string())))).unwrap(),
+            said(&inputs, Some(&(4, Err("not read".to_string())))).unwrap(),
             "vertex inputs: layout 4; refused: Layout: the input layout was not read"
         );
         assert_eq!(
-            inputs_said(&inputs, None).unwrap(),
+            said(&inputs, None).unwrap(),
             "vertex inputs: no layout; refused: Unfed: POSITION0 (input register 0) \
              has no layout element"
         );
         // A record refusal is said by name; a shader with no fetch says nothing.
         let refused = Err(InputRefusal::Count(9));
         assert_eq!(
-            inputs_said(&refused, None).unwrap(),
+            said(&refused, None).unwrap(),
             "vertex inputs: no layout; refused: Count: 9 entries, above 7"
         );
-        assert_eq!(inputs_said(&Ok(None), None), None);
+        assert_eq!(said(&Ok(None), None), None);
     }
 }

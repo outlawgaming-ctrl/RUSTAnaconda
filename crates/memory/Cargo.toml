@@ -10,3 +10,4 @@ license.workspace = true
 [dependencies]
 anaconda-pipeline = { path = "../pipeline" }
 anaconda-texture = { path = "../texture" }
+anaconda-wave = { path = "../wave" }

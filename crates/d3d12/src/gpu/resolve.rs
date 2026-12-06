@@ -26,6 +26,11 @@
 //!   refuses the draw ([`Unresolved::Memory`]). With no root view the
 //!   launch block is bound as memory under a region of 0 dwords, so every
 //!   read stops its lane.
+//! - At a fetching description's first made draw, vertex 0 of the buffer
+//!   its plan reads is logged decoded by the plan, read from title memory
+//!   without the title's ordering (design vertex-fetch.md F4,
+//!   [`anaconda_memory::list::resolve::vertex_line`]). Nothing else reads
+//!   the buffer yet, and no draw is dropped for it.
 //! - Each draw's launch block and `stops` buffers are pieces of two rings
 //!   mapped for the CPU: the launch ring in an upload heap, the stop ring
 //!   in a custom write-back heap the GPU writes as a UAV, zeroed on the CPU
@@ -41,7 +46,8 @@ use anaconda_memory::list::barrier::{
 };
 use anaconda_memory::list::replay::{Barrier, Draw, Unresolved};
 use anaconda_memory::list::resolve::{
-    launch_sgprs, made_line, placeholder, resource_description, stops_reached, target_refusal,
+    fetch_view, launch_sgprs, made_line, placeholder, resource_description, stops_reached,
+    target_refusal, vertex_line, DrawFacts,
 };
 use anaconda_memory::list::target::{
     Target, TargetKind, TargetView, DSV_TEXTURE2D, DSV_TEXTURE2DARRAY, RTV_TEXTURE2D,
@@ -384,6 +390,49 @@ impl DrawResolver {
     }
 }
 
+impl DrawResolver {
+    /// The vertex-0 line of `draw`, made with a pipeline of `facts`, when
+    /// its description fetches: vertex 0 of the buffer its plan reads,
+    /// decoded by the plan, or why it was not read. Read without the
+    /// title's ordering: evidence only, never a draw's input.
+    fn vertex_said(&self, facts: &DrawFacts, draw: &Draw) -> Option<String> {
+        let fetch = facts.fetch.as_ref()?;
+        let buffer = match fetch_view(fetch, draw) {
+            Ok(buffer) => buffer,
+            Err(why) => {
+                // Which check refused: an unbound slot or the view's own.
+                let why = why.map_or("not bound".to_string(), |why| format!("{why:?}"));
+                return Some(format!(
+                    "description {}: vertex 0: not read: {why} at slot {}, bound slots {:?}",
+                    draw.description,
+                    fetch.slot,
+                    draw.vertex_buffers.keys().collect::<Vec<_>>()
+                ));
+            }
+        };
+        let reads = u64::from(fetch.reads);
+        let end = buffer.address.checked_add(reads);
+        let region = self.held.lock().unwrap().region_of(buffer.address);
+        // Read only bytes the view holds: vertex_line says a smaller view.
+        let in_view = fetch.reads <= buffer.size;
+        let held =
+            region.filter(|&(base, len)| in_view && end.is_some_and(|end| end <= base + len));
+        let vertex: Option<Vec<u8>> = held.map(|_| {
+            (0..reads as usize)
+                // SAFETY: inside a committed title allocation, which the
+                // title keeps while it binds vertex buffers in it.
+                .map(|n| unsafe { (buffer.address as *const u8).add(n).read_volatile() })
+                .collect()
+        });
+        Some(vertex_line(
+            draw.description,
+            fetch,
+            &buffer,
+            vertex.as_deref(),
+        ))
+    }
+}
+
 /// The dwords [`DrawResolver::log_tables`] logs at each table: one
 /// descriptor of the first shader-visible heap (32 bytes).
 const TABLE_LOGGED_DWORDS: usize = 8;
@@ -684,6 +733,9 @@ impl Resolve for DrawResolver {
                 (Some(memory), Region { base, dwords })
             }
         };
+        let made = format!("made {}", draw.description);
+        let first = !self.inner.lock().unwrap().logged.contains(&made);
+        let vertex_0 = first.then(|| self.vertex_said(&facts, draw)).flatten();
         let block = draw_launch(&sgprs, launch.prim_mask_sgpr, region);
         let [vertex, pixel, geometry] = facts.stop_slots;
         let slots = vertex + pixel + geometry;
@@ -693,8 +745,11 @@ impl Resolve for DrawResolver {
             .stops
             .write(&vec![0; slots])
             .ok_or(Unresolved::Arguments)?;
-        if inner.logged.insert(format!("made {}", draw.description)) {
+        if inner.logged.insert(made) {
             eprintln!("[graphics] resolve: {}", made_line(draw));
+            if let Some(line) = vertex_0 {
+                eprintln!("[graphics] resolve: {line} (read unordered, evidence only)");
+            }
         }
         inner.pending.push(Pending {
             at: stops_at,

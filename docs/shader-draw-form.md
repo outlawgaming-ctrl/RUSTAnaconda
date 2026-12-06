@@ -1399,7 +1399,10 @@ Runs happen on the owner's machine, and their logs stay out of git.
       Every clear is
       refused for its target.
     - Vertex buffer views are not decoded: nothing on the host reads them
-      yet.
+      yet. (Since vertex fetch 4, design vertex-fetch.md F7: a draw carries
+      its views as `Draw::vertex_buffers`, and the resolver logs vertex 0
+      of a fetching description's buffer at its first made draw; nothing
+      else reads them yet.)
     - `frame` answers none.
     - The WARP test replays two hand-built lists through a test resolver:
       one clear and one triangle list draw are made, a triangle over each

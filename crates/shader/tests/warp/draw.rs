@@ -222,6 +222,7 @@ fn draw_pipelines_are_made_once_for_each_description() {
         launch: Err(LaunchRefusal::NotRead),
         stop_slots: [0; 3],
         stop_names: [&[], &[]],
+        fetch: None,
     };
     let triangles = described(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
     assert_eq!(draws.make(&triangles), Ok(0));

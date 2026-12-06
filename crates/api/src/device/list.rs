@@ -448,13 +448,8 @@ fn vertex_buffer_0(recording: &Recording) -> Option<(u64, u32)> {
     let span = *recorded::Bound::fold(recording.commands())
         .vertex_buffers
         .get(&0)?;
-    let view = recording
-        .bytes(span)
-        .filter(|view| view.len() == VERTEX_BUFFER_VIEW_BYTES)?;
-    Some((
-        recorded::u64_at(view, trace::VIEW_ADDRESS_AT),
-        recorded::u32_at(view, trace::VIEW_LAST_AT),
-    ))
+    let view = recorded::VertexBuffer::of_view(recording.bytes(span)?)?;
+    Some((view.address, view.stride))
 }
 
 /// The lines logged after a logged unserved call of list method `slot`

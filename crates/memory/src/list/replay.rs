@@ -55,17 +55,20 @@
 //! barrier call that was not recorded ([`Command::LostBarrier`]) puts
 //! every resource out of step for good.
 //!
-//! Vertex buffer views are not decoded: no host consumer exists until the
-//! shader's memory and launch inputs are built (§9.9 steps 7 and 8).
+//! The vertex buffer views bound pass to the host in
+//! [`Draw::vertex_buffers`] (design vertex-fetch.md F7), for an indexed draw
+//! too, as the title gave them: the resolver checks them against the
+//! description's fetch (`list::resolve::fetch_buffer`). A view whose bytes
+//! are not in the arena refuses the draw ([`Unresolved::Payload`]).
 
 use super::barrier::TEXTURE_BARRIER_BYTES;
 use super::barrier::{host_barrier, HostBarrier, TextureBarrier, TEXTURE_BARRIERS_MAX};
 use super::target::{bound_targets, Target, TargetKind};
 use super::{
     draw_refusal, indexed_draw_refusal, u32_at, Bound, Command, IndexBuffer, Recording, RootView,
-    Span, Topology, BLEND_FACTOR_BYTES, CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES,
-    RENDER_TARGETS_MAX, ROOT_CONSTANTS_MAX, ROOT_CONSTANT_BYTES, VIEWPORTS_MAX, VIEWPORT_BYTES,
-    WORD_BYTES,
+    Span, Topology, VertexBuffer, BLEND_FACTOR_BYTES, CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES,
+    RECT_BYTES, RENDER_TARGETS_MAX, ROOT_CONSTANTS_MAX, ROOT_CONSTANT_BYTES, VIEWPORTS_MAX,
+    VIEWPORT_BYTES, WORD_BYTES,
 };
 use anaconda_pipeline::{TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE};
 use std::collections::BTreeMap;
@@ -178,6 +181,11 @@ pub enum Unresolved {
     /// or its region could not be opened (logged), or holds 2^32 dwords or
     /// more.
     Memory,
+    /// The description's vertex entry fetches from a slot the draw binds
+    /// no vertex buffer at, or from a buffer the fetch cannot read
+    /// (`anaconda_wave::fetch::Buffer::checked`; `list::resolve::fetch_buffer`,
+    /// design vertex-fetch.md F7).
+    VertexBuffer,
     /// This GPU replays nothing, or a host graphics call failed (logged).
     Host,
 }
@@ -216,6 +224,7 @@ impl Unresolved {
         Unresolved::TargetFormat,
         Unresolved::LaunchSgprs,
         Unresolved::Memory,
+        Unresolved::VertexBuffer,
         Unresolved::Host,
     ];
 }
@@ -338,6 +347,9 @@ pub struct Draw {
     /// The graphics root descriptor tables bound, by root parameter index:
     /// each GPU descriptor handle as the title passed it (slot 36).
     pub tables: BTreeMap<u32, u64>,
+    /// The vertex buffer views bound, by input slot, as the title gave
+    /// them (slot 48).
+    pub vertex_buffers: BTreeMap<u32, VertexBuffer>,
     /// The vertices to draw, from vertex 0, or for an indexed draw the
     /// indices, from its start index.
     pub vertices: u32,
@@ -738,12 +750,21 @@ fn decode_draw(
             Ok((index, values.map(|c| u32_at(c, 0)).collect()))
         })
         .collect::<Result<_, Unresolved>>()?;
+    let vertex_buffers = bound
+        .vertex_buffers
+        .iter()
+        .map(|(&slot, &span)| {
+            let view = recording.bytes(span).and_then(VertexBuffer::of_view);
+            Ok((slot, view.ok_or(Unresolved::Payload)?))
+        })
+        .collect::<Result<_, Unresolved>>()?;
     Ok(Draw {
         description: pipeline.description,
         root_signature,
         views: bound.graphics_views.clone(),
         constants,
         tables: bound.graphics_tables.clone(),
+        vertex_buffers,
         vertices,
         instances,
         // The rectangle pipeline's geometry entry takes the rectangle's
@@ -888,7 +909,7 @@ mod tests {
         depth_desc, entry, render_target_desc, texture_desc, COLOR_FORMAT, DEPTH_FORMAT,
     };
     use super::super::target::{TargetView, DSV_TEXTURE2D, ENTRY_BYTES};
-    use super::super::{Pipeline, RenderTargets};
+    use super::super::{Pipeline, RenderTargets, VERTEX_BUFFER_VIEW_BYTES};
     use super::*;
     use anaconda_pipeline::root_signature::Descriptor;
     use anaconda_pipeline::TOPOLOGY_LINE;
@@ -1469,6 +1490,7 @@ mod tests {
                 views: BTreeMap::new(),
                 constants: BTreeMap::new(),
                 tables: BTreeMap::new(),
+                vertex_buffers: BTreeMap::new(),
                 vertices: 3,
                 instances: 1,
                 topology: Topology::TriangleList,
@@ -1796,6 +1818,61 @@ mod tests {
             size,
             format: super::super::IndexFormat::R16,
         }
+    }
+
+    #[test]
+    fn a_draw_and_an_indexed_draw_carry_their_vertex_buffers() {
+        let view = |address: u64, size: u32, stride: u32| {
+            [
+                address.to_le_bytes().as_slice(),
+                &size.to_le_bytes(),
+                &stride.to_le_bytes(),
+            ]
+            .concat()
+        };
+        let first = VertexBuffer {
+            address: 0x1_2f2f_0000,
+            size: 4080,
+            stride: 24,
+        };
+        let second = VertexBuffer {
+            address: 0x9000,
+            size: 64,
+            stride: 16,
+        };
+        let bind = |r: &mut Recording| {
+            let bytes = [view(0x1_2f2f_0000, 4080, 24), view(0x9000, 64, 16)].concat();
+            Command::VertexBuffers {
+                start: 2,
+                count: 2,
+                views: Some(r.copy(&bytes).unwrap()),
+            }
+        };
+        let expected = BTreeMap::from([(2, first), (3, second)]);
+        let mut host = Fake::default();
+        assert_eq!(
+            replay(&[&drawn(|r| vec![bind(r)])], &mut host).draws_made,
+            1
+        );
+        assert_eq!(host.draws[0].vertex_buffers, expected);
+        let mut r = bound();
+        let bound_views = bind(&mut r);
+        r.push(bound_views);
+        r.push(Command::IndexBuffer(Some(index_buffer(28))));
+        r.push(indexed(0, 0));
+        let mut host = Fake::default();
+        assert_eq!(replay(&[&r], &mut host).draws_made, 1);
+        assert_eq!(host.draws[0].vertex_buffers, expected);
+        // A view whose bytes are not in the arena.
+        let far = Command::VertexBuffers {
+            start: 0,
+            count: 1,
+            views: Some(Span {
+                start: 1 << 16,
+                len: VERTEX_BUFFER_VIEW_BYTES,
+            }),
+        };
+        assert_eq!(refusal(&drawn(|_| vec![far])), Unresolved::Payload);
     }
 
     #[test]
