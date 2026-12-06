@@ -178,6 +178,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "1: make a host draw pipeline (FXC and a D3D12 pipeline) for each graphics pipeline the title makes, with the title's blend, sample mask, rasteriser and depth-stencil state, and log whether it was made. Nothing draws with them until replay is built (docs/shader-draw-form.md §9.9 step 10); slows the start.",
     },
     Switch {
+        name: "ANACONDA_HLSL_DUMP",
+        kind: Kind::Debug,
+        default: Default::Text(""),
+        doc: "A local folder: each host draw entry's HLSL is written there as it is first compiled, as <profile>-<FNV hash>.hlsl, so its FXC time can be measured apart from a run (docs/shader-draw-form.md §9.6). Derived from the title's shaders: keep the folder out of git and the shared folder. Empty: nothing is written.",
+    },
+    Switch {
         name: "ANACONDA_SHADER_SURVEY",
         kind: Kind::Debug,
         default: Default::Flag(false),

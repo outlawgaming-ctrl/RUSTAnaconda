@@ -429,9 +429,36 @@ impl DrawPipelines {
     fn compiled(&mut self, hlsl: &str, profile: &'static str) -> Result<ID3DBlob, String> {
         let key = (hlsl.to_string(), profile);
         let code = self.compiled.entry(key).or_insert_with(|| {
-            compile(hlsl, ENTRY, profile)
-                .map_err(|e| format!("the {profile} entry does not compile: {e}"))
+            dump(hlsl, profile);
+            let started = Instant::now();
+            let code = compile(hlsl, ENTRY, profile);
+            eprintln!(
+                "[graphics] {profile} compiled in {} ms ({} chars)",
+                started.elapsed().as_millis(),
+                hlsl.len()
+            );
+            code.map_err(|e| format!("the {profile} entry does not compile: {e}"))
         });
         code.clone()
+    }
+}
+
+/// Writes `hlsl` to the `ANACONDA_HLSL_DUMP` folder, if one is set, and
+/// logs where; a failure is logged and nothing else changes.
+fn dump(hlsl: &str, profile: &str) {
+    let Some(dir) = anaconda_switch::Switches::from_env()
+        .ok()
+        .and_then(|s| s.text("ANACONDA_HLSL_DUMP").map(str::to_string))
+    else {
+        return;
+    };
+    // FNV-1a: a stable name for the same text across runs.
+    let hash = hlsl.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    let path = std::path::Path::new(&dir).join(format!("{profile}-{hash:016x}.hlsl"));
+    match std::fs::write(&path, hlsl) {
+        Ok(()) => eprintln!("[graphics] HLSL written to {}", path.display()),
+        Err(e) => eprintln!("[graphics] cannot write {}: {e}", path.display()),
     }
 }
