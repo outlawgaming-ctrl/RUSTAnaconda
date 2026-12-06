@@ -306,7 +306,7 @@ fn a_wave_launched_whole_has_no_launch_check_in_its_fetch() {
     assert!(!fetch_text(&whole).contains("outside_launched"));
     assert_eq!(refusals(&whole), [(0, FETCH_RANGE), (0, NOT_GIVEN)]);
     let lane = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &three_fetch());
-    assert!(fetch_text(&lane).contains("if (outside_launched())\n{\nreturn 3u;"));
+    assert!(fetch_text(&lane).contains("uint refused = outside_launched() ? 3u : 0u;"));
 }
 
 #[test]

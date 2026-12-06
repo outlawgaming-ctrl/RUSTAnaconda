@@ -1118,9 +1118,9 @@ fn fetch_function(layout: &mut Layout, fetch: &fetch::Fetch, partial: bool) -> S
     };
     let not_launched = if partial {
         let number = FETCH_REFUSALS.len() + 1;
-        format!("if (outside_launched())\n{{\nreturn {number}u;\n}}\n")
+        format!("outside_launched() ? {number}u : 0u")
     } else {
-        String::new()
+        "0u".to_string()
     };
     format!(
         "static const uint LAUNCH_BUFFER = {LAUNCH_BUFFER}u;
@@ -1138,13 +1138,13 @@ return address.y < base.y ? uint2(0u, 0u) : mem_dword(address);
 
 uint fetch(bool commit)
 {{
-{not_launched}uint2 exec = pair(EXEC);
+uint2 exec = pair(EXEC);
 uint2 vertex_base = uint2(launch[LAUNCH_BUFFER], launch[LAUNCH_BUFFER + 1u]);
 uint stride = launch[LAUNCH_BUFFER_STRIDE];
 uint vertices = launch[LAUNCH_BUFFER_VERTICES];
-// No return inside the loop: FXC cannot leave a loop that way without
-// unrolling it. The first lane to refuse keeps its reason.
-uint refused = 0u;
+// No early return: inlined in the program's loop, FXC cannot leave
+// that way without unrolling it. The first refusal is kept.
+uint refused = {not_launched};
 [loop] for (uint lane = 0u; lane < HELD; lane++)
 {{
 if (refused == 0u && lane_bit(exec, lane))
