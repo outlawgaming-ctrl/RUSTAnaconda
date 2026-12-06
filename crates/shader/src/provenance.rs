@@ -1,6 +1,7 @@
 //! Where a program's scalar values come from (docs/shader-draw-form.md §10;
-//! the shader resources plan, D2 and D5). Report only: lowering does not
-//! read it.
+//! the shader resources plan, D2 and D5). A report, but for one use:
+//! lowering reads it for an image sample's T# and S# ([`image_sources`],
+//! docs/shader-draw-form.md §11.10).
 //!
 //! One dataflow pass over the cases a survey reaches gives each SGPR dword,
 //! at each case, one [`Origin`]: from the launch block, a constant, a dword
@@ -41,20 +42,23 @@
 //!   as the survey counts it.
 
 use crate::emit::{Behind, Reached};
+use crate::sample::{DESCRIPTOR_NOT_TRACED, SAMPLER_SOURCE, S_DWORDS, T_DWORDS};
 use crate::survey::{count, loads, tallied, Tally};
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{Encoding, Instruction, Operand, Special, Value};
 use anaconda_wave::access::Source;
 use anaconda_wave::float::Basis;
+use anaconda_wave::image::ImageSite;
 use anaconda_wave::input::{Interpolated, Read};
 use anaconda_wave::jump::{CALLS, CALL_PLACE, CALL_REGISTER, JUMP_REGISTER};
+use anaconda_wave::memory::{ScalarLoad, DWORD_BYTES};
 use anaconda_wave::scalar::{
     hardware_register, immediate, mode_write, register_write, Pure, CLEAR_BIT, CLEAR_BIT_64,
     CONDITIONAL_MOVE, CONDITIONAL_MOVE_64, EXTRACT_FIELD, MODE_REGISTER, MOVE_CONSTANT,
     MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64,
 };
 use anaconda_wave::vector::{lanewise, split, Lanewise};
-use anaconda_wave::{base_name, SGPRS};
+use anaconda_wave::{base_name, Refusal, SGPRS};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::{fmt, iter};
@@ -705,14 +709,89 @@ pub struct Provenance {
     pub most: Most,
 }
 
-/// Runs the pass over `cases`, a survey's.
-pub(crate) fn trace(cases: &BTreeMap<usize, Reached>) -> Provenance {
-    let sites: BTreeMap<usize, usize> = cases
+/// The scalar loads of `cases`, each dword numbered as a site.
+fn sites_of(cases: &BTreeMap<usize, Reached>) -> BTreeMap<usize, usize> {
+    cases
         .iter()
         .filter(|(_, reached)| reached.case.inst.as_ref().is_some_and(is_load))
         .enumerate()
         .map(|(site, (&at, _))| (at, site))
+        .collect()
+}
+
+/// Where the image sample at dword `at` of `cases` (a lowering's) loads
+/// its T#, from SGPR `texture` on, and the S# words it reads from SGPR
+/// `sampler` on, by the pass: the T# must be one scalar load's run of
+/// eight dwords whose address is static and whose base is a launch SGPR
+/// pair, or a launch SGPR and a constant 0 high half
+/// ([`DESCRIPTOR_NOT_TRACED`] otherwise); every S# dword must be a
+/// constant ([`SAMPLER_SOURCE`] otherwise).
+pub(crate) fn image_sources(
+    cases: &BTreeMap<usize, Reached>,
+    at: usize,
+    texture: usize,
+    sampler: usize,
+) -> Result<(ImageSite, [u32; 4]), Refusal> {
+    let sites = sites_of(cases);
+    let states = flow(cases, &sites);
+    let state = states.get(&at).ok_or(DESCRIPTOR_NOT_TRACED)?;
+    let tuple = |first: usize, count: usize| state.sgprs.get(first..first + count);
+    let t = tuple(texture, T_DWORDS).ok_or(DESCRIPTOR_NOT_TRACED)?;
+    // The address is checked below, whatever the pass calls it: a base of
+    // a launch SGPR with the next or with a high half of 0 (uniform to the
+    // pass, not static), and no offset register (`ScalarLoad::of`).
+    let Some(&Origin::Loaded {
+        site,
+        dword: first,
+        address,
+    }) = t.first()
+    else {
+        return Err(DESCRIPTOR_NOT_TRACED);
+    };
+    let one_run = (first..).zip(t).all(|(dword, origin)| {
+        *origin
+            == Origin::Loaded {
+                site,
+                dword,
+                address,
+            }
+    });
+    let site_at = sites.iter().find(|(_, s)| **s == site).map(|(at, _)| *at);
+    let loaded = site_at.filter(|_| one_run).and_then(|site_at| {
+        let inst = cases.get(&site_at)?.case.inst.as_ref()?;
+        let load = ScalarLoad::of(inst, base_name(inst.info.name)).ok()?;
+        let base = states
+            .get(&site_at)?
+            .read(inst, inst.operand(Field::Sbase)?);
+        let (sgpr, paired) = match base.as_slice() {
+            [Origin::Launch(low), Origin::Const(0)] => (*low, false),
+            [Origin::Launch(low), Origin::Launch(high)] if *high == low + 1 => (*low, true),
+            _ => return None,
+        };
+        let offset = u64::from(load.offset) + first as u64 * DWORD_BYTES;
+        let offset = u32::try_from(offset).ok()?;
+        Some(ImageSite {
+            sgpr: u8::try_from(sgpr).ok()?,
+            paired,
+            offset,
+        })
+    });
+    let site = loaded.ok_or(DESCRIPTOR_NOT_TRACED)?;
+    let s = tuple(sampler, S_DWORDS).ok_or(SAMPLER_SOURCE)?;
+    let words: Vec<u32> = s
+        .iter()
+        .map_while(|origin| match origin {
+            Origin::Const(word) => Some(*word),
+            _ => None,
+        })
         .collect();
+    let words = words.try_into().map_err(|_| SAMPLER_SOURCE)?;
+    Ok((site, words))
+}
+
+/// Runs the pass over `cases`, a survey's.
+pub(crate) fn trace(cases: &BTreeMap<usize, Reached>) -> Provenance {
+    let sites = sites_of(cases);
     let states = flow(cases, &sites);
     let mut found = Provenance::default();
     let mut used = vec![BTreeSet::new(); sites.len()];

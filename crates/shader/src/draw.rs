@@ -189,6 +189,11 @@ pub enum DrawError {
     /// The pixel interpolates and its pipeline has no setup geometry
     /// entry to give it the differences and barycentrics.
     NoSetupStage,
+    /// A vertex program samples an image: the image is bound for the
+    /// pixel stage only.
+    // shortcut: images in the pixel entry only, as the title's one sample
+    // is; bind t2 for every stage when a vertex program samples.
+    VertexImage,
 }
 
 impl fmt::Display for DrawError {
@@ -219,6 +224,7 @@ impl fmt::Display for DrawError {
                 f,
                 "the pixel interpolates, and no setup geometry entry gives it differences"
             ),
+            DrawError::VertexImage => f.write_str("a vertex program samples an image"),
         }
     }
 }
@@ -901,6 +907,9 @@ impl Lowered {
     /// default ([`DrawError::FetchIndex`]).
     pub fn vertex(&self, launch: &Launch) -> Result<String, DrawError> {
         self.one_lane()?;
+        if self.image().is_some() {
+            return Err(DrawError::VertexImage);
+        }
         if self.fetches && launch.vertex_index != Some(VERTEX_INDEX) {
             return Err(DrawError::FetchIndex(launch.vertex_index));
         }
@@ -1083,7 +1092,28 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
             // Not drawn: such a pixel is always discarded.
             text += "float4 target0 : SV_Target0;\n";
         }
-        text += "};\n\nPixel main(Linked linked)\n{\nbegin();\n";
+        text += "};\n\nPixel main(Linked linked)\n{\n";
+        let derivatives: Vec<(u8, usize)> = self
+            .layout
+            .placed()
+            .filter_map(|(slot, first)| match slot {
+                Slot::Derivative(k) => Some((k, first)),
+                _ => None,
+            })
+            .collect();
+        if !derivatives.is_empty() {
+            if barycentrics.is_none() {
+                return Err(DrawError::NoSetupStage);
+            }
+            // In uniform flow, before anything else: an image sample's
+            // footprint (docs/shader-draw-form.md §11.10).
+            text += "float2 bary_dx = ddx_fine(linked.bary);\nfloat2 bary_dy = ddy_fine(linked.bary);\n";
+        }
+        text += "begin();\n";
+        for (k, first) in derivatives {
+            let value = ["bary_dx.x", "bary_dx.y", "bary_dy.x", "bary_dy.y"][usize::from(k)];
+            let _ = writeln!(text, "st({first}u, asuint({value}));");
+        }
         if let Some(first) = barycentrics {
             for (reg, channel) in [(first, "x"), (first.saturating_add(1), "y")] {
                 if let Some(at) = self.layout.first(Slot::Vgpr(reg)) {
@@ -1424,6 +1454,50 @@ mod tests {
             .map(str::trim)
             .map(String::from)
             .collect()
+    }
+
+    #[test]
+    fn a_sampling_pixel_takes_its_barycentrics_derivatives_before_it_begins() {
+        let (_, linkage) = interpolating();
+        let mut slots = vec![Slot::Vgpr(0), Slot::Vgpr(1)];
+        slots.extend((0..4).map(Slot::Derivative));
+        slots.extend([Slot::Attribute(0, 0, Param::P0), Slot::Export(0)]);
+        let lowered = naming(&slots);
+        let pixel = lowered
+            .pixel(&linkage, &[target(0, 0)], &PERSP_CENTER)
+            .unwrap();
+        // First, in uniform flow.
+        let body: Vec<&str> = pixel
+            .split("main(Linked linked)\n{\n")
+            .nth(1)
+            .unwrap()
+            .lines()
+            .map(str::trim)
+            .take(3)
+            .collect();
+        assert_eq!(
+            body,
+            [
+                "float2 bary_dx = ddx_fine(linked.bary);",
+                "float2 bary_dy = ddy_fine(linked.bary);",
+                "begin();"
+            ]
+        );
+        for (k, value) in ["bary_dx.x", "bary_dx.y", "bary_dy.x", "bary_dy.y"]
+            .iter()
+            .enumerate()
+        {
+            let first = lowered.layout.first(Slot::Derivative(k as u8)).unwrap();
+            assert!(pixel.contains(&format!("st({first}u, asuint({value}));")));
+        }
+        let none = lowered.pixel(&linkage, &[target(0, 0)], &PixelLaunch::default());
+        assert_eq!(none, Err(DrawError::NoSetupStage));
+        // A pixel that only interpolates takes none.
+        let (interpolating, linkage) = interpolating();
+        let text = interpolating
+            .pixel(&linkage, &[target(0, 0)], &PERSP_CENTER)
+            .unwrap();
+        assert!(!text.contains("ddx_fine"));
     }
 
     /// A pixel lowering that reads attr0.x's P0 and P10, attr1.y's P20,

@@ -1084,7 +1084,10 @@ pub fn check_helpers(mut run: impl Run) {
     let memory = memory();
     let image = memory_image(&memory);
     let region = Region::of(&memory);
-    let pixel = LaneLaunch { pixel_quads: true };
+    let pixel = LaneLaunch {
+        pixel_quads: true,
+        ..LaneLaunch::default()
+    };
     for program in HELPER_PROGRAMS {
         let lane_form = lower_lane_with(program, STEP_LIMIT, pixel);
         check(&lane_form, program, &alone, &image, region, None, &mut run);
@@ -1177,7 +1180,7 @@ fn check(
     let buffer = fetching.map(|(_, buffer)| buffer);
     let launch = lowered
         .layout
-        .launch(&Wave64::new(), region, buffer.as_ref());
+        .launch(&Wave64::new(), region, buffer.as_ref(), None);
     let after = run(lowered, &before, image, &launch, worlds.len());
     assert_eq!(after.len(), before.len(), "{program:#x?}: states back");
 

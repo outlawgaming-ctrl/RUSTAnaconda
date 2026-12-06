@@ -494,6 +494,7 @@ void main(triangle Corner corners[{CORNERS}], inout TriangleStream<Corner> outpu
                 interpolation_assumed: false,
                 placeholder: false,
                 fill: false,
+                image: None,
             },
             index: Some(address(&self.indices)),
             resource: Some(self.target.clone()),
@@ -1115,14 +1116,15 @@ fn the_run_resolver_makes_textures_and_views_for_clears_and_barriers() {
     assert_eq!(pixels, vec![CLEARED; side * side]);
 
     // A depth view is never a render target, whatever resource it is over.
-    let (depth, entry) = title_view(TargetKind::Depth, target_fixture::DEPTH_FORMAT);
-    let resource = entry[entry.len() - target_fixture::texture_desc(0, 1, 1).len()..]
+    let (depth, _) = title_view(TargetKind::Depth, target_fixture::DEPTH_FORMAT);
+    let resource = target_fixture::texture_desc(target_fixture::DEPTH_FORMAT, 1, 1)
         .try_into()
         .unwrap();
     let as_depth = Target {
         handle: TARGET_HANDLE,
         view: depth,
         resource,
+        address: 0,
     };
     let resolver = heaps.resolver().expect("replays through the resolver");
     assert!(resolver.render_target(&as_depth).is_none());

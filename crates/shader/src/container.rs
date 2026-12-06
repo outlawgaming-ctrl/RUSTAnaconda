@@ -48,6 +48,7 @@ use anaconda_pipeline::launch::{self as sgprs, LaunchRefusal, StageMap};
 use anaconda_pipeline::InputElement;
 use anaconda_rdna::layout::{vop3, vop3_sources, LITERAL};
 use anaconda_wave::export::ColourFormat;
+use anaconda_wave::image::ImageSite;
 use std::fmt::{self, Write};
 use std::ops::Range;
 
@@ -752,6 +753,10 @@ pub struct DrawEntry {
     /// when `inputs` is refused (the refusal is there) and for a pixel
     /// entry.
     pub fetch: Option<Result<Fetch, InputRefusal>>,
+    /// Where a pixel entry loads the T# of the image it samples
+    /// ([`Lowered::image`]); none for a vertex entry, which is not made
+    /// when it samples one.
+    pub image: Option<ImageSite>,
 }
 
 impl DrawEntry {
@@ -785,7 +790,11 @@ pub fn draw_entries(
 ) -> (Result<DrawEntry, String>, Result<DrawEntry, String>) {
     // The pixel's wave has helper lanes in its lane's quad (§11.2); the
     // vertex's has none.
-    let pixel_quads = crate::LaneLaunch { pixel_quads: true };
+    // Its I and J in v0 and v1, as its launch below gives them.
+    let pixel_quads = crate::LaneLaunch {
+        pixel_quads: true,
+        barycentrics: Some(0),
+    };
     let lowered = |program: &[u32]| crate::lower_lane_with(program, REPORT_STEP_LIMIT, pixel_quads);
     let read = |container| read(container).map_err(|error| format!("not read: {error}"));
     let vertex = read(vertex).map(|shader| {
@@ -906,6 +915,7 @@ fn entry(
         inputs,
         setup: None,
         fetch: None,
+        image: lowered.image(),
     })
 }
 

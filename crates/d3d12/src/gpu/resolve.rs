@@ -45,32 +45,44 @@
 //!   without the title's ordering (F4,
 //!   [`anaconda_memory::list::resolve::vertex_line`]), and what is
 //!   assumed ([`anaconda_memory::list::resolve::fetch_assumed_line`]).
+//! - A draw whose pixel entry samples an image (`DrawFacts::image`,
+//!   docs/shader-draw-form.md §11.10) reads the T# where its wave loads
+//!   it ([`image_address`]), finds the target texture made for the
+//!   resource at the T#'s base address (`Target::address`), checks the T#
+//!   is the one the host wrote for it ([`sampled`]) and that the title's
+//!   barriers left it readable by a pixel shader, and binds one SRV of it
+//!   from a shader-visible heap; the T#'s words go into the launch block,
+//!   so the entry samples only while it still loads them. Any of that
+//!   failing drops the draw ([`Unresolved::Image`], logged once a
+//!   description with why). A texture no made draw has drawn to holds
+//!   none of the title's texels (`Hatch::PlaceholderTexture`).
 //! - Each draw's launch block and `stops` buffers are pieces of two rings
 //!   mapped for the CPU: the launch ring in an upload heap, the stop ring
 //!   in a custom write-back heap the GPU writes as a UAV, zeroed on the CPU
 //!   before the list and read after its fence (`Hatch::ShaderStopped`).
 
-use super::blit::{buffer_desc, committed, committed_on};
+use super::blit::{buffer_desc, committed, committed_on, shader_visible_heap};
 use super::draw::DrawPipelines;
 use super::replay::{self, Arguments, Pipeline, Resolve};
 use super::title_memory::{self, Held};
 use crate::upload_ring::UploadRing;
 use anaconda_memory::list::barrier::{
-    STATE_DEPTH_WRITE, STATE_RENDER_TARGET, STATE_UNORDERED_ACCESS,
+    STATE_DEPTH_WRITE, STATE_PIXEL_SHADER_RESOURCE, STATE_RENDER_TARGET, STATE_UNORDERED_ACCESS,
 };
 use anaconda_memory::list::replay::{Barrier, Draw, Unresolved};
 use anaconda_memory::list::resolve::{
-    fetch_assumed_line, fetch_buffer, fetch_view, launch_sgprs, low_window, made_line,
-    memory_address, placeholder, region_refusal, resource_description, stops_reached,
+    fetch_assumed_line, fetch_buffer, fetch_view, image_address, launch_sgprs, low_window,
+    made_line, memory_address, placeholder, region_refusal, resource_description, stops_reached,
     target_refusal, vertex_line, DrawFacts,
 };
+use anaconda_memory::list::shader_view::{image_base, sampled};
 use anaconda_memory::list::target::{
     Target, TargetKind, TargetView, DSV_TEXTURE2D, DSV_TEXTURE2DARRAY, RTV_TEXTURE2D,
 };
 use anaconda_memory::list::PlanChanged;
 use anaconda_memory::Descriptions;
 use anaconda_pipeline::launch::SourceKind;
-use anaconda_shader::{draw_launch, Region};
+use anaconda_shader::{draw_launch, ImageSite, Region};
 use anaconda_texture::Description;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -93,6 +105,14 @@ const LAUNCH_RING_BYTES: u64 = 1 << 20;
 const STOP_RING_BYTES: u64 = 1 << 20;
 /// Bytes of a dword.
 const DWORD_BYTES: u64 = 4;
+/// Dwords of a T#.
+const T_DWORDS: usize = 8;
+/// SRVs the image heap holds: one for each texture sampled and view
+/// format, kept for the run.
+// shortcut: a fixed heap, and a sample past it is dropped (logged); run
+// 132 saw one sampled render target. Recycle slots with the textures once
+// resource release is served.
+const IMAGE_VIEWS: u32 = 64;
 
 /// What one traced target resource's host texture is made from: the
 /// resource object, its copied description's fields, and the kind of
@@ -113,6 +133,10 @@ pub struct DrawResolver {
     listed: BTreeSet<usize>,
     draws: Arc<Mutex<DrawPipelines>>,
     held: Arc<Mutex<Held>>,
+    /// The sampled images' SRVs ([`IMAGE_VIEWS`]), by slot.
+    images: ID3D12DescriptorHeap,
+    /// The bytes between two of its slots.
+    image_step: u32,
     inner: Mutex<Inner>,
 }
 
@@ -151,6 +175,14 @@ struct Inner {
     fill: bool,
     /// The textures filled in this execute.
     filled: HashSet<TextureKey>,
+    /// Each texture made for a target over title memory, by that
+    /// resource's address: what a sampled T# names (`Target::address`).
+    by_address: HashMap<u64, TextureKey>,
+    /// The textures a made draw drew to.
+    written: HashSet<TextureKey>,
+    /// Each sampled texture's SRV slot in the image heap, by texture and
+    /// view format.
+    srvs: HashMap<(TextureKey, u32), u32>,
 }
 
 /// A persistent mapped buffer handed out in pieces.
@@ -273,12 +305,19 @@ impl DrawResolver {
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             "stop",
         )?;
+        let images = shader_visible_heap(&device, IMAGE_VIEWS)?;
+        // SAFETY: a live device.
+        let image_step = unsafe {
+            device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+        };
         Ok(DrawResolver {
             device,
             descriptions,
             listed,
             draws,
             held,
+            images,
+            image_step,
             inner: Mutex::new(Inner {
                 textures: HashMap::new(),
                 states: HashMap::new(),
@@ -291,6 +330,9 @@ impl DrawResolver {
                 logged: HashSet::new(),
                 fill: false,
                 filled: HashSet::new(),
+                by_address: HashMap::new(),
+                written: HashSet::new(),
+                srvs: HashMap::new(),
             }),
         })
     }
@@ -355,6 +397,9 @@ impl DrawResolver {
                 let made = texture(&self.device, target, state);
                 let texture = inner.logged_ok(made);
                 inner.textures.insert(key, texture.clone());
+                if target.address != 0 {
+                    inner.by_address.insert(target.address, key);
+                }
                 texture
             }
         };
@@ -364,6 +409,99 @@ impl DrawResolver {
         });
         inner.views.insert((key, target.view), view.clone());
         view.map(|(_, handle)| handle)
+    }
+
+    /// The `N` dwords at title address `at` and the committed region
+    /// `(base, len)` that holds them, or why they are not read: `at` off a
+    /// dword, no region holds them all, or not every page is readable. Read without the
+    /// title's ordering, so a value may be torn or stale.
+    fn title_dwords<const N: usize>(&self, at: u64) -> Result<((u64, u64), [u32; N]), String> {
+        let bytes = N as u64 * DWORD_BYTES;
+        if at % DWORD_BYTES != 0 {
+            // A `u32` read off its alignment is undefined behaviour.
+            return Err(format!("{at:#x} is not dword-aligned"));
+        }
+        let region = self.held.lock().unwrap().region_of(at);
+        let held = region.filter(|&(base, len)| at + bytes <= base + len);
+        match held {
+            None => Err(format!("no committed region holds all {bytes} bytes")),
+            Some(_) if !title_memory::readable(at, bytes) => {
+                Err(format!("not all {bytes} bytes are readable pages"))
+            }
+            Some(region) => {
+                // SAFETY: inside a title allocation the title keeps while it
+                // binds tables in it, every page checked readable.
+                let dwords =
+                    std::array::from_fn(|n| unsafe { (at as *const u32).add(n).read_volatile() });
+                Ok((region, dwords))
+            }
+        }
+    }
+
+    /// The T# a draw's pixel entry loads at `site`, read where its wave
+    /// reads it (launch `sgprs`, memory region of `len` bytes at `base`),
+    /// the SRV slot of the target it names, and whether a made draw has
+    /// drawn to that target; or why the draw cannot sample it.
+    fn image(
+        &self,
+        sgprs: &[(u8, u32)],
+        site: ImageSite,
+        base: u64,
+        len: u64,
+    ) -> Result<([u32; T_DWORDS], D3D12_GPU_DESCRIPTOR_HANDLE, bool), String> {
+        let at = image_address(sgprs, site, base, len)
+            .ok_or_else(|| format!("{site:?} is not in the memory region {base:#x}+{len:#x}"))?;
+        let (_, words) = self
+            .title_dwords::<T_DWORDS>(at)
+            .map_err(|why| format!("the T# at {at:#x}: {why}"))?;
+        let named = image_base(words);
+        let mut inner = self.inner.lock().unwrap();
+        let key = *inner.by_address.get(&named).ok_or_else(|| {
+            format!("the T# at {at:#x} names {named:#x}, which holds no target the host made")
+        })?;
+        let texture = inner
+            .textures
+            .get(&key)
+            .cloned()
+            .flatten()
+            .ok_or_else(|| format!("the target at {named:#x} has no host texture"))?;
+        let format = sampled(words, named, &key.1)
+            .map_err(|why| format!("the T# at {at:#x} for {named:#x}: {why}"))?;
+        // The state is the resource's only while it has one texture (see
+        // `resource`).
+        let state = inner
+            .states
+            .get(&key.0)
+            .copied()
+            .filter(|_| inner.made_for(key.0) == 1);
+        if !state.is_some_and(|state| state & STATE_PIXEL_SHADER_RESOURCE != 0) {
+            return Err(format!(
+                "the target at {named:#x} is in state {state:#x?}, which a pixel shader cannot read"
+            ));
+        }
+        let slot = match inner.srvs.get(&(key, format)) {
+            Some(&slot) => slot,
+            None => {
+                let slot = u32::try_from(inner.srvs.len()).unwrap_or(u32::MAX);
+                if slot >= IMAGE_VIEWS {
+                    return Err(format!("the image heap's {IMAGE_VIEWS} views are taken"));
+                }
+                // SAFETY: a live heap.
+                let start = unsafe { self.images.GetCPUDescriptorHandleForHeapStart() };
+                let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: start.ptr + (slot * self.image_step) as usize,
+                };
+                shader_view(&self.device, &texture, format, handle);
+                inner.srvs.insert((key, format), slot);
+                slot
+            }
+        };
+        // SAFETY: a live heap.
+        let start = unsafe { self.images.GetGPUDescriptorHandleForHeapStart() };
+        let table = D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: start.ptr + u64::from(slot * self.image_step),
+        };
+        Ok((words, table, inner.written.contains(&key)))
     }
 
     /// Logs, once per description, each table `draw` binds: the committed
@@ -383,21 +521,10 @@ impl DrawResolver {
         {
             return;
         }
-        let bytes = TABLE_LOGGED_DWORDS as u64 * DWORD_BYTES;
         for (&parameter, &handle) in &draw.tables {
-            let region = self.held.lock().unwrap().region_of(handle);
-            let held = region.filter(|&(base, len)| handle + bytes <= base + len);
-            let line = match held {
-                None => format!("no committed region holds all {bytes} bytes"),
-                Some(_) if !title_memory::readable(handle, bytes) => {
-                    format!("not all {bytes} bytes are readable pages")
-                }
-                Some((base, len)) => {
-                    // SAFETY: inside a title allocation the title keeps while
-                    // it binds tables in it, every page checked readable.
-                    let dwords: [u32; TABLE_LOGGED_DWORDS] = std::array::from_fn(|n| unsafe {
-                        (handle as *const u32).add(n).read_volatile()
-                    });
+            let line = match self.title_dwords::<TABLE_LOGGED_DWORDS>(handle) {
+                Err(why) => why,
+                Ok(((base, len), dwords)) => {
                     format!("in the region {base:#x}+{len:#x}, dwords {dwords:08x?}")
                 }
             };
@@ -683,6 +810,33 @@ fn view(
     Ok((heap, handle))
 }
 
+/// An SRV in `format` of `texture`'s one level, a 2D texture view with
+/// the identity mapping (the form `list::shader_view` serves), at
+/// `handle`.
+fn shader_view(
+    device: &ID3D12Device,
+    texture: &ID3D12Resource,
+    format: u32,
+    handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT(format as i32),
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+                PlaneSlice: 0,
+                ResourceMinLODClamp: 0.0,
+            },
+        },
+    };
+    // SAFETY: the texture, the description and the heap slot outlive the
+    // call; `sampled` took only a format the texture's family views.
+    unsafe { device.CreateShaderResourceView(texture, Some(&desc), handle) };
+}
+
 impl Resolve for DrawResolver {
     fn pipeline(&self, description: usize) -> Result<Pipeline, Unresolved> {
         if !self.listed.contains(&description) {
@@ -842,8 +996,30 @@ impl Resolve for DrawResolver {
             }
             _ => Vec::new(),
         };
+        let image = match facts.image {
+            None => None,
+            Some(site) => {
+                let len = u64::from(region.dwords) * DWORD_BYTES;
+                match self.image(&sgprs, site, region.base, len) {
+                    Ok(image) => Some(image),
+                    Err(why) => {
+                        // Keyed on the description, so another reason logs
+                        // nothing more.
+                        let key = format!("image {}", draw.description);
+                        if self.inner.lock().unwrap().logged.insert(key) {
+                            eprintln!(
+                                "[graphics] resolve: description {}: image: {why}",
+                                draw.description
+                            );
+                        }
+                        return Err(Unresolved::Image);
+                    }
+                }
+            }
+        };
         let buffer = fetched.as_ref().map(|(_, buffer)| buffer);
-        let block = draw_launch(&sgprs, launch.prim_mask_sgpr, region, buffer);
+        let words = image.map(|(words, ..)| words);
+        let block = draw_launch(&sgprs, launch.prim_mask_sgpr, region, buffer, words);
         let [vertex, pixel, geometry] = facts.stop_slots;
         let slots = vertex + pixel + geometry;
         let mut inner = self.inner.lock().unwrap();
@@ -865,7 +1041,11 @@ impl Resolve for DrawResolver {
             stop_names: facts.stop_names.clone(),
         });
         inner.shown = draw.targets.first().map(texture_key);
+        inner.written.extend(draw.targets.iter().map(texture_key));
         let placeholder = placeholder(&facts, draw);
+        // A sampled texture no made draw has drawn to holds none of the
+        // title's texels.
+        let unwritten = image.is_some_and(|(.., written)| !written);
         let shown = inner.shown;
         let fill = inner.fill && placeholder && shown.is_some_and(|key| inner.filled.insert(key));
         let stops = inner.stops.address + stops_at;
@@ -886,9 +1066,14 @@ impl Resolve for DrawResolver {
             approximate: true,
             fetch_assumed: fetched.is_some(),
             interpolation_assumed: facts.interpolates,
-            placeholder,
+            placeholder: placeholder || unwritten,
             fill,
+            image: image.map(|(_, table, _)| table.ptr),
         })
+    }
+
+    fn image_heap(&self) -> Option<ID3D12DescriptorHeap> {
+        Some(self.images.clone())
     }
 
     fn ran(&self) -> u64 {

@@ -82,7 +82,10 @@ pub enum Hatch {
     /// within about one unit in the last place (correctly rounded, but
     /// for `v_rsq_f32`, the reciprocal of the rounded root); that
     /// count goes when a captured run establishes the console's results.
-    /// No switch turns either off.
+    /// An `image_sample` counts it too: its bilinear weights, snapped to
+    /// 256ths, and its footprint gate (docs/shader-draw-form.md §11.10)
+    /// are the interpreter's, not established on the console; that goes
+    /// when a captured sample matches them. No switch turns any off.
     ShaderApproximate,
     /// A made draw whose vertex entry fetches its inputs from a vertex
     /// buffer as the host writes the fetch (design vertex-fetch.md F8):

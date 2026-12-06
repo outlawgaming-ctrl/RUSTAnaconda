@@ -10,6 +10,7 @@
 
 use anaconda_pipeline::launch::{Launch, LaunchRefusal};
 use anaconda_pipeline::Carried;
+use anaconda_wave::image::ImageSite;
 use list::resolve::FetchFacts;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -172,6 +173,10 @@ pub struct DrawPipeline<'a> {
     /// barycentrics by the geometry entry
     /// (`Hatch::InterpolationAssumed`, docs/shader-draw-form.md §11.6).
     pub interpolates: bool,
+    /// Where the pixel entry's one sampled image's T# is loaded from, when
+    /// it lowers a sample (docs/shader-draw-form.md §11.10): the draw's
+    /// resolver reads the T# there and binds the image it names.
+    pub image: Option<ImageSite>,
 }
 
 /// The title's graphics pipeline descriptions by number

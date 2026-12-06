@@ -22,6 +22,7 @@ use anaconda_pipeline::launch::{Launch, LaunchRefusal, SourceKind};
 use anaconda_pipeline::overwrites_all;
 use anaconda_texture::{Description, DESCRIPTION_BYTES};
 use anaconda_wave::fetch::{Buffer, BufferRefusal, FLOAT_BYTES};
+use anaconda_wave::image::ImageSite;
 use std::sync::Arc;
 
 /// DXGI_FORMAT_UNKNOWN: no depth target.
@@ -55,6 +56,9 @@ pub struct DrawFacts {
     /// Whether the pixel entry interpolates
     /// (`Hatch::InterpolationAssumed`).
     pub interpolates: bool,
+    /// Where the pixel entry loads its sampled image's T# from, if it
+    /// samples one.
+    pub image: Option<ImageSite>,
 }
 
 /// What a vertex entry's fetch plan reads of each vertex
@@ -98,6 +102,7 @@ impl DrawFacts {
             stop_names: Arc::new(pipeline.stop_names.map(<[String]>::to_vec)),
             fetch: pipeline.fetch.cloned(),
             interpolates: pipeline.interpolates,
+            image: pipeline.image,
         }
     }
 }
@@ -311,6 +316,43 @@ pub fn low_window(base: u64, len: u64) -> Option<u64> {
     (window(base) == window(last)).then_some(window(base))
 }
 
+/// The bytes of a T#.
+pub const T_BYTES: u64 = 32;
+
+/// The title address of the T# a draw's pixel entry loads at `site`, as
+/// its wave addresses it: the launch SGPRs `sgprs` (the last value of an
+/// SGPR wins, as the launch block takes them) give the base, its high
+/// half 0 unless `site.paired`, plus the offset; a result whose high half
+/// is 0 lies in the 4 GiB window of the region of `len` bytes at `base`
+/// (`anaconda_wave::memory::Memory::dword`). `None` when the T#'s bytes
+/// are not all in that region, where the wave's load would stop.
+pub fn image_address(sgprs: &[(u8, u32)], site: ImageSite, base: u64, len: u64) -> Option<u64> {
+    let launched = |n: u8| {
+        sgprs
+            .iter()
+            .rev()
+            .find(|(sgpr, _)| *sgpr == n)
+            .map_or(0, |(_, value)| *value)
+    };
+    let high = if site.paired {
+        launched(site.sgpr.checked_add(1)?)
+    } else {
+        0
+    };
+    let full = (u64::from(high) << u32::BITS | u64::from(launched(site.sgpr)))
+        .checked_add(u64::from(site.offset))?;
+    let address = match full >> u32::BITS {
+        0 => full | low_window(base, len)?,
+        _ => full,
+    };
+    // The wave's scalar load refuses an address off a dword; the host reads
+    // the T# as dwords.
+    let inside = address % 4 == 0
+        && address >= base
+        && address.checked_add(T_BYTES)? <= base.checked_add(len)?;
+    inside.then_some(address)
+}
+
 /// One line that says what `draw` is drawn on and over, for the log of a
 /// description's first made draw (design pixel-inputs-and-calls.md, PR A):
 /// each target's resource, format and size, the depth target, the
@@ -428,6 +470,7 @@ mod tests {
             handle: 0x100,
             view,
             resource: resource.try_into().unwrap(),
+            address: 0,
         }
     }
 
@@ -468,6 +511,58 @@ mod tests {
         );
     }
 
+    /// A T# site through launch SGPR 4, 0x20 bytes on.
+    const SITE: ImageSite = ImageSite {
+        sgpr: 4,
+        paired: false,
+        offset: 0x20,
+    };
+
+    #[test]
+    fn an_image_is_read_where_the_wave_loads_it() {
+        const BASE: u64 = 0x2_0000_1000;
+        const LEN: u64 = 0x1000;
+        let sgprs = [(4, 0x1000), (5, 7), (4, 0x1100)];
+        // The last value wins, in the region's window, the high SGPR
+        // ignored unless paired.
+        assert_eq!(image_address(&sgprs, SITE, BASE, LEN), Some(0x2_0000_1120));
+        let paired = ImageSite {
+            paired: true,
+            ..SITE
+        };
+        assert_eq!(image_address(&sgprs, paired, BASE, LEN), None);
+        let full = [(4, 0x1100), (5, 2)];
+        assert_eq!(image_address(&full, paired, BASE, LEN), Some(0x2_0000_1120));
+        // The T#'s last byte at the region's last, and one past it.
+        let last = ImageSite {
+            offset: 0xfe0 - 0x100,
+            ..SITE
+        };
+        assert_eq!(
+            image_address(&sgprs, last, BASE, LEN),
+            Some(BASE + LEN - T_BYTES)
+        );
+        let past = ImageSite {
+            offset: last.offset + 4,
+            ..SITE
+        };
+        assert_eq!(image_address(&sgprs, past, BASE, LEN), None);
+        // An address off a dword, which the wave's load refuses.
+        let unaligned = ImageSite {
+            offset: 0x22,
+            ..SITE
+        };
+        assert_eq!(image_address(&sgprs, unaligned, BASE, LEN), None);
+        // Below the region, an SGPR never launched (0), and an offset past
+        // 32 bits of the base.
+        assert_eq!(image_address(&[(4, 0xf00)], SITE, BASE, LEN), None);
+        assert_eq!(image_address(&[], SITE, BASE, LEN), None);
+        let wraps = [(4, u32::MAX)];
+        assert_eq!(image_address(&wraps, SITE, BASE, LEN), None);
+        // A region across two windows.
+        assert_eq!(image_address(&sgprs, SITE, 0xffff_f000, 0x2000), None);
+    }
+
     fn facts(targets: Vec<u32>, depth: u32) -> DrawFacts {
         DrawFacts {
             targets,
@@ -479,6 +574,7 @@ mod tests {
             stop_names: Default::default(),
             fetch: None,
             interpolates: false,
+            image: None,
         }
     }
 
@@ -590,6 +686,7 @@ mod tests {
             stop_names: [&names, &[]],
             fetch: Some(&fetch),
             interpolates: true,
+            image: Some(SITE),
         };
         assert_eq!(
             DrawFacts::of(&pipeline),
@@ -603,6 +700,7 @@ mod tests {
                 stop_names: Arc::new([names.clone(), Vec::new()]),
                 fetch: Some(fetch.clone()),
                 interpolates: true,
+                image: Some(SITE),
             }
         );
         let mut state = OPAQUE;

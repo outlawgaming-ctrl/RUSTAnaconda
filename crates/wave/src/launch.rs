@@ -294,7 +294,8 @@ impl Wave64 {
 
     /// Lane `lane` of this wave as a wave of its own, as launched: the
     /// lane is lane 0 and the only one launched, active if it was here,
-    /// with its bit of VCC. The other scalar registers and the memory are
+    /// with its bit of VCC, its barycentric derivatives and where its
+    /// VGPR values come from. The other scalar registers and the memory are
     /// the wave's (a lane mask held in SGPRs is not moved). Exports are
     /// not carried over.
     ///
@@ -316,6 +317,17 @@ impl Wave64 {
         }
         for (&(attr, chan, param), lanes) in &self.attributes {
             wave.set_attribute_param(attr, chan, param, 0, lanes[lane]);
+        }
+        // After the VGPRs, whose writes clear the marks.
+        if let Some(derivatives) = &self.barycentric_derivatives {
+            let mut lanes = [[0; crate::image::DERIVATIVES]; LANES];
+            lanes[0] = derivatives[lane];
+            wave.barycentric_derivatives = Some(Box::new(lanes));
+        }
+        for (&reg, tags) in &self.tags {
+            if let Some(tag) = tags[lane] {
+                wave.set_tag(reg, 0, tag);
+            }
         }
         wave
     }

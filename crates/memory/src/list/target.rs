@@ -29,9 +29,16 @@ use anaconda_texture::{Description, DESCRIPTION_BYTES};
 pub const VIEW_DESC_BYTES: usize = 0x18;
 
 /// The bytes slot 50 and slot 52 copy for one bound target: the 32
-/// descriptor bytes behind its handle, then its resource's description
-/// (zero when the descriptor names no view).
-pub const ENTRY_BYTES: usize = DESCRIPTOR_BYTES + RESOURCE_DESC_BYTES;
+/// descriptor bytes behind its handle, then its resource's description,
+/// then its resource's title address ([`ADDRESS_BYTES`]; zero when the
+/// descriptor names no view).
+pub const ENTRY_BYTES: usize = DESCRIPTOR_BYTES + RESOURCE_DESC_BYTES + ADDRESS_BYTES;
+
+/// The bytes of the title address that ends an entry: 0 for a resource
+/// not over title memory. A sampled view's T# names its resource by that
+/// address (`super::shader_view`), so a resolver finds the target a
+/// sample reads by it.
+pub const ADDRESS_BYTES: usize = 8;
 
 /// The first dword of a render target view's record: "ARTV" in ASCII,
 /// little-endian.
@@ -290,6 +297,9 @@ pub struct Target {
     pub view: TargetView,
     /// The resource's `D3D12_RESOURCE_DESC`.
     pub resource: [u8; RESOURCE_DESC_BYTES],
+    /// The title address of the resource's memory, 0 when it is not over
+    /// title memory.
+    pub address: u64,
 }
 
 impl Target {
@@ -299,13 +309,15 @@ impl Target {
     /// descriptor's bytes are the title's to overwrite.
     pub fn bound(handle: u64, entry: Option<&[u8]>, kind: TargetKind) -> Option<Target> {
         let entry = entry.filter(|e| e.len() == ENTRY_BYTES)?;
-        let (descriptor, resource) = entry.split_at(DESCRIPTOR_BYTES);
+        let (descriptor, rest) = entry.split_at(DESCRIPTOR_BYTES);
+        let (resource, address) = rest.split_at(RESOURCE_DESC_BYTES);
         let view = TargetView::from_descriptor(descriptor)
             .filter(|v| v.kind == kind && v.fits(resource))?;
         Some(Target {
             handle,
             view,
             resource: resource.try_into().ok()?,
+            address: u64_at(address, 0),
         })
     }
 }
@@ -443,10 +455,16 @@ pub mod fixture {
     }
 
     /// The bytes slot 50 or 52 copies for a target holding `view` over a
-    /// resource described by `resource`.
+    /// resource described by `resource`, not over title memory.
     pub fn entry(view: &TargetView, resource: &[u8]) -> Vec<u8> {
+        entry_at(view, resource, 0)
+    }
+
+    /// [`entry`] of a resource over title memory at `address`.
+    pub fn entry_at(view: &TargetView, resource: &[u8], address: u64) -> Vec<u8> {
         let mut b = view.descriptor().to_vec();
         b.extend_from_slice(resource);
+        b.extend_from_slice(&address.to_le_bytes());
         debug_assert_eq!(b.len(), ENTRY_BYTES);
         b
     }
@@ -715,6 +733,13 @@ mod tests {
         let bound = Target::bound(0x40, Some(&entry), TargetKind::RenderTarget).unwrap();
         assert_eq!((bound.handle, bound.view), (0x40, view));
         assert_eq!(bound.resource.to_vec(), desc);
+        assert_eq!(bound.address, 0);
+        let at = Target::bound(
+            0x40,
+            Some(&entry_at(&view, &desc, 0x1_2300)),
+            TargetKind::RenderTarget,
+        );
+        assert_eq!(at.map(|t| t.address), Some(0x1_2300));
         assert_eq!(Target::bound(0x40, Some(&entry), TargetKind::Depth), None);
         assert_eq!(
             Target::bound(0x40, Some(&entry[1..]), TargetKind::RenderTarget),
@@ -738,6 +763,7 @@ mod tests {
         let resource = texture_desc(COLOR_FORMAT, 1, 2);
         let mut entry = descriptor.to_vec();
         entry.extend_from_slice(&resource);
+        entry.extend_from_slice(&[0; ADDRESS_BYTES]);
         RenderTargets {
             count: 1,
             handles: Some(r.copy(&handle.to_le_bytes()).unwrap()),

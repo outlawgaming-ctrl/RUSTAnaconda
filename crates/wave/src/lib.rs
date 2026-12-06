@@ -44,7 +44,7 @@
 //! `v_cmp_class_f32`, half and double floats), the omod modifier, 16- and
 //! 64-bit vector operations, memory other than a scalar buffer load and
 //! the lane loads `buffer_load_dword` to `x4` ([`memory`]) and a
-//! point-filtered `image_sample` of a 2D image the wave is given
+//! point- or bilinear-filtered `image_sample` of a 2D image the wave is given
 //! ([`image`]), and SDWA are refused for now.
 //!
 //! Each instruction reads all its sources before it writes anything, as one
@@ -141,6 +141,13 @@ pub struct Wave64 {
     /// The image level an image sample reads, if the wave is given one
     /// (see [`image`]).
     pub image: Option<image::Image>,
+    /// Each lane's barycentrics' screen derivatives, if the wave was
+    /// given them (see [`Wave64::give_barycentric_derivatives`]).
+    barycentric_derivatives: Option<Box<[[u32; image::DERIVATIVES]; LANES]>>,
+    /// Where VGPR lanes' values come from, by VGPR: followed only once
+    /// the wave is given its barycentrics' derivatives (see
+    /// [`input::Tag`]).
+    tags: BTreeMap<u8, [Option<input::Tag>; LANES]>,
 }
 
 /// The VGPRs of one half: `vgprs[reg][lane]`, `lane` counted within the
@@ -239,6 +246,8 @@ impl Wave64 {
             launched: LANES,
             pixel_quads: false,
             image: None,
+            barycentric_derivatives: None,
+            tags: BTreeMap::new(),
         }
     }
 
@@ -272,6 +281,11 @@ impl Wave64 {
 
     fn set_vgpr_in(&mut self, half: Half, reg: u8, lane: usize, value: u32) {
         self.halves[half.index()].vgprs[usize::from(reg)][lane] = value;
+        // Any write ends where the lane's value came from; an interpolation
+        // marks its result again after it.
+        if let Some(tags) = self.tags.get_mut(&reg) {
+            tags[half.wave_lane(lane)] = None;
+        }
     }
 
     /// Runs `program`, one code run with no callees, from its first dword

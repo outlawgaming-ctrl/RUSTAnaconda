@@ -804,6 +804,7 @@ fn draw_pipeline<'a>(
         stop_names: [&vertex.stop_names, &pixel.stop_names],
         fetch,
         interpolates: pixel.setup.is_some(),
+        image: pixel.image,
     }
 }
 
@@ -1085,6 +1086,7 @@ pub(crate) mod tests {
             inputs,
             setup: None,
             fetch: None,
+            image: None,
         };
         let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
         draws
@@ -1192,6 +1194,7 @@ pub(crate) mod tests {
             inputs: Ok(None),
             setup,
             fetch: None,
+            image: None,
         };
         let setup = Setup {
             read: vec![HANDED_ON],
@@ -1238,6 +1241,18 @@ pub(crate) mod tests {
         assert_eq!(pipeline.stop_slots[2], GeometryStop::ALL.len());
         let pipeline = draw_pipeline(&flat, None, &triangles, &carried, None);
         assert!(!pipeline.interpolates);
+        assert_eq!(pipeline.image, None);
+        // It carries where the pixel entry loads its sampled image.
+        let site = anaconda_shader::ImageSite {
+            sgpr: 0,
+            paired: false,
+            offset: 0x20,
+        };
+        let mut sampling = entry(None);
+        sampling.image = Some(site);
+        let sampling = entries(entry(None), sampling);
+        let pipeline = draw_pipeline(&sampling, None, &triangles, &carried, None);
+        assert_eq!(pipeline.image, Some(site));
     }
 
     #[test]
@@ -1593,6 +1608,7 @@ pub(crate) mod tests {
             inputs: Ok(None),
             setup: None,
             fetch: None,
+            image: None,
         };
         let mut draws = Draws {
             entries: BTreeMap::new(),

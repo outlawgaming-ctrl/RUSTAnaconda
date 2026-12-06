@@ -792,20 +792,37 @@ fn the_footprint_ratio_is_at_its_edge() {
         launch::LOD_FROM_QUAD,
         "ratio 1 + 2^-8",
     );
-    assert_eq!(footprint_ratio([1.0, 0.0], [0.0, 1.0]), 1.0);
-    assert_eq!(
-        footprint_ratio([1.0, 0.0], [0.0, 1.0 + 1.0 / 2048.0]),
-        1.0 + 1.0 / 2048.0
-    );
+    // The gate's edges: ratio 1, 1 + 2^-11 and the limit pass; 1 + 2^-9
+    // does not.
+    let ratio = |r: f32| isotropic([1.0, 0.0], [0.0, r]);
+    assert!(ratio(1.0));
+    assert!(ratio(1.0 + 1.0 / 2048.0));
+    assert!(ratio(ISOTROPY_LIMIT));
+    assert!(!ratio(1.0 + 1.0 / 512.0));
     // Rotated, still a circle.
-    assert_eq!(footprint_ratio([3.0, 4.0], [-4.0, 3.0]), 1.0);
+    assert!(isotropic([3.0, 4.0], [-4.0, 3.0]));
     // Equal lengths, not at right angles: an ellipse.
-    assert!(footprint_ratio([1.0, 0.0], [0.6, 0.8]) > 1.2);
-    // Degenerate footprints never pass the gate.
-    let at_most_one = |r: f64| r <= 1.0 + ISOTROPY_TOLERANCE;
-    assert!(!at_most_one(footprint_ratio([0.0, 0.0], [0.0, 0.0])));
-    assert!(!at_most_one(footprint_ratio([1.0, 0.0], [2.0, 0.0])));
-    assert!(!at_most_one(footprint_ratio([f32::NAN, 0.0], [0.0, 1.0])));
+    assert!(!isotropic([1.0, 0.0], [0.6, 0.8]));
+    // Degenerate, NaN and infinite footprints never pass the gate.
+    assert!(!isotropic([0.0, 0.0], [0.0, 0.0]));
+    assert!(!isotropic([1.0, 0.0], [2.0, 0.0]));
+    assert!(!isotropic([f32::NAN, 0.0], [0.0, 1.0]));
+    assert!(!isotropic([1.0, 0.0], [0.0, f32::NAN]));
+    assert!(!isotropic([f32::INFINITY, 0.0], [0.0, f32::INFINITY]));
+    assert!(!isotropic([f32::INFINITY, 0.0], [0.0, 1.0]));
+}
+
+#[test]
+fn the_footprint_flushes_denormals_as_d3d_does() {
+    // Each product is 1e-40, a denormal: flushed, the determinant is 0.
+    assert!(!isotropic([1e-20, 0.0], [0.0, 1e-20]));
+    // A denormal input is flushed too.
+    let denormal = f32::from_bits(1);
+    assert!(!isotropic([denormal, 0.0], [0.0, denormal]));
+    assert_eq!(derivative(1e-20, 0.0, 1e-20, 0.0), 0.0);
+    assert_eq!(derivative(denormal, 1.0, 1.0, 0.5), 0.5);
+    assert_eq!(ftz(-denormal).to_bits(), (-0.0f32).to_bits());
+    assert_eq!(ftz(f32::MIN_POSITIVE), f32::MIN_POSITIVE);
 }
 
 /// The taps and weight along the 4-texel width for `u`.
@@ -839,6 +856,11 @@ fn bilinear_taps_at_centres_half_texels_and_edges() {
     ] {
         assert_eq!(taps(clamp, u), Ok(want), "clamp {clamp} u {u}");
     }
+    // The fixed point must stay under 2^31: 2^21 * 4 - 0.5 snaps to
+    // 2^31 - 128, and 2^21 + 1/4 to 2^31 itself (8388608.5 to even).
+    assert!(taps(w, 2_097_152.0).is_ok());
+    assert_eq!(taps(w, 2_097_152.0 + 0.25), Err(float::NAN));
+    assert_eq!(taps(w, -2_097_152.0), Err(float::NAN), "-2^31 - 128");
     // f32::MAX / 8 * 4 is finite but overflows when snapped to 256ths.
     for (clamp, u) in [
         (w, f32::INFINITY),
@@ -882,4 +904,128 @@ fn bilinear_blends_x_then_y() {
     for w in [0.0, 1.0 / 256.0, 0.3, 255.0 / 256.0] {
         assert_eq!(bilinear(constant, w, 1.0 - w), one_third, "w {w}");
     }
+}
+
+/// The title's pixel, for one channel pair: v2 and v3 interpolated from
+/// attr0.x and attr0.y on I in v0 and J in v1, then sampled.
+const P1_X: Line = ("v_interp_p1_f32_e32 v2, v0, attr0.x", &[0xc808_0000]);
+const P2_X: Line = ("v_interp_p2_f32_e32 v2, v1, attr0.x", &[0xc809_0001]);
+const P1_Y: Line = ("v_interp_p1_f32_e32 v3, v0, attr0.y", &[0xc80c_0100]);
+const P2_Y: Line = ("v_interp_p2_f32_e32 v3, v1, attr0.y", &[0xc80d_0101]);
+const SAMPLE_V2: Line = (
+    "image_sample v[4:7], v[2:3], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
+    &[0xf0800f08, 0x00820402],
+);
+
+/// The barycentric derivatives [`interpolating_wave`] gives every lane by
+/// default: dI/dx 1/8, dJ/dy 1/8, the others 0, so with the attributes it
+/// sets each pixel steps one texel along each axis of the 4 by 2 image.
+const ONE_TEXEL: [f32; DERIVATIVES] = [0.125, 0.0, 0.0, 0.125];
+
+/// A pixel's wave launched with lane 0 alone, I 1/16 and J 0, attr0.x
+/// `u = 2I + 1/16` (P10 2, P20 0) and attr0.y `v = 4J + 1/8`: lane 0 of
+/// [`one_to_one`]. Given `derivatives` when there are some.
+fn interpolating_wave(derivatives: Option<[f32; DERIVATIVES]>) -> Wave64 {
+    let mut wave = Wave64::launched_pixel(1);
+    wave.exec = 1;
+    wave.sgprs[T_SGPR..T_SGPR + 8].copy_from_slice(&plain_t());
+    wave.sgprs[S_SGPR..S_SGPR + 4].copy_from_slice(&TITLE_S);
+    wave.image = Some(image(plain_t(), WIDTH, HEIGHT));
+    wave.set_vgpr(0, 0, (1.0f32 / 16.0).to_bits());
+    wave.set_vgpr(1, 0, 0.0f32.to_bits());
+    for (chan, [p0, p10, p20]) in [(0, [0.0625f32, 2.0, 0.0]), (1, [0.125, 0.0, 4.0])] {
+        for (param, value) in [(Param::P0, p0), (Param::P10, p10), (Param::P20, p20)] {
+            wave.set_attribute_param(0, chan, param, 0, value.to_bits());
+        }
+    }
+    if let Some(d) = derivatives {
+        wave.give_barycentric_derivatives(0, [d.map(f32::to_bits); LANES]);
+    }
+    wave
+}
+
+/// The interpolations and the sample, with `extra` before the sample.
+fn interpolated_sample(chain: [Line; 4], extra: &[Line]) -> Vec<u32> {
+    let mut lines = chain.to_vec();
+    lines.extend_from_slice(extra);
+    lines.extend([SAMPLE_V2, ENDPGM]);
+    program(&lines)
+}
+
+#[test]
+fn a_one_lane_pixel_takes_its_footprint_from_its_interpolation() {
+    let chain = [P1_X, P2_X, P1_Y, P2_Y];
+    let mut wave = interpolating_wave(Some(ONE_TEXEL));
+    wave.run(&interpolated_sample(chain, &[]), STEP_LIMIT)
+        .unwrap();
+    for c in 0..4 {
+        assert_eq!(wave.vgpr(4 + c as u8, 0), one_to_one_want(0, c), "c {c}");
+    }
+    // The lane alone carries its derivatives and marks.
+    let mut alone = interpolating_wave(Some(ONE_TEXEL)).alone(0);
+    alone
+        .run(&interpolated_sample(chain, &[]), STEP_LIMIT)
+        .unwrap();
+    assert_eq!(alone.vgpr(4, 0), one_to_one_want(0, 0));
+}
+
+#[test]
+fn an_interpolated_footprint_needs_each_link_of_the_chain() {
+    let chain = [P1_X, P2_X, P1_Y, P2_Y];
+    let lod = launch::LOD_FROM_QUAD;
+    let refused_with = |wave: Wave64, program: Vec<u32>, case: &str| {
+        let mut wave = wave;
+        let got = refusal(wave.run(&program, STEP_LIMIT));
+        assert_eq!(got, lod, "{case}");
+    };
+    refused_with(
+        interpolating_wave(None),
+        interpolated_sample(chain, &[]),
+        "no derivatives given",
+    );
+    // A write after p2, even of the same value, ends the chain.
+    let rewrite: Line = ("v_mov_b32_e32 v2, v2", &[0x7e04_0302]);
+    refused_with(
+        interpolating_wave(Some(ONE_TEXEL)),
+        interpolated_sample(chain, &[rewrite]),
+        "v2 written after p2",
+    );
+    // p1 of J, not I.
+    let p1_of_j: Line = ("v_interp_p1_f32_e32 v2, v1, attr0.x", &[0xc808_0001]);
+    refused_with(
+        interpolating_wave(Some(ONE_TEXEL)),
+        interpolated_sample([p1_of_j, P2_X, P1_Y, P2_Y], &[]),
+        "p1 on J",
+    );
+    // p2 of I, not J.
+    let p2_of_i: Line = ("v_interp_p2_f32_e32 v2, v0, attr0.x", &[0xc809_0000]);
+    refused_with(
+        interpolating_wave(Some(ONE_TEXEL)),
+        interpolated_sample([P1_X, p2_of_i, P1_Y, P2_Y], &[]),
+        "p2 on I",
+    );
+    // p2 of attr0.x onto p1 of attr0.y.
+    let p1_y_in_v2: Line = ("v_interp_p1_f32_e32 v2, v0, attr0.y", &[0xc808_0100]);
+    refused_with(
+        interpolating_wave(Some(ONE_TEXEL)),
+        interpolated_sample([p1_y_in_v2, P2_X, P1_Y, P2_Y], &[]),
+        "p2 onto another channel's p1",
+    );
+    // I written after it was given.
+    let rewrite_i: Line = ("v_mov_b32_e32 v0, v0", &[0x7e00_0300]);
+    let mut lines = vec![rewrite_i];
+    lines.extend(chain);
+    lines.extend([SAMPLE_V2, ENDPGM]);
+    refused_with(
+        interpolating_wave(Some(ONE_TEXEL)),
+        program(&lines),
+        "I written",
+    );
+    // An anisotropic gradient: v steps two texels a pixel along y.
+    let stretched = [0.125, 0.0, 0.0, 0.25];
+    refused_with(
+        interpolating_wave(Some(stretched)),
+        interpolated_sample(chain, &[]),
+        "stretched along y",
+    );
 }

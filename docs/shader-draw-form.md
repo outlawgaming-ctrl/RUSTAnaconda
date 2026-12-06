@@ -44,7 +44,10 @@ these ways, and each is closed or checked:
    some lanes it is refused (`launch::CROSSES_UNLAUNCHED`).
    `v_readfirstlane` is not one: with only launched lanes active it reads
    a launched lane. An image sample that takes its level of detail from
-   its quad's other lanes joins this list when sampling is lowered.
+   its quad's other lanes is refused when they are not all held
+   (`launch::LOD_FROM_QUAD`), unless its coordinates are interpolated on
+   I and J and the wave was given their screen derivatives: then each
+   lane's footprint is formed from its own interpolation (§11.10).
 3. **A lane mask is read as a number** (`s_bcnt1_i32_b64 s0, exec`, a
    compare or an add of VCC, `src_execz` as a value). Refused where the
    instruction reads EXEC or VCC itself (`launch::MASK_AS_NUMBER`);
@@ -1245,6 +1248,12 @@ method is proven.
   (static 104: descriptions whose table slots or static samplers differ
   from the bound signature's ranges).
 - Whether one memory region for each draw is enough.
+- Whether the title's sampling pixels only read render targets the host
+  drew (a texture no made draw drew to holds none of the title's texels,
+  `Hatch::PlaceholderTexture`), whether one image a program and one view
+  format a texture are enough (§11.10), and whether the console's
+  bilinear weights and footprint gate are the interpreter's (the sample
+  counts `Hatch::ShaderApproximate`).
 - Whether serving methods changes what the title calls next. Slots may
   appear only once methods succeed.
 - Whether the title waits on a queue for a fence it signals later.
@@ -1688,7 +1697,9 @@ The line, with each part after the first left out when it holds nothing:
 
 The parts from `sites:` on come from one dataflow pass
 (`provenance.rs`, the shader resources plan's D2 and D5) over the cases
-the survey reaches. It is a report: lowering does not read it.
+the survey reaches. It is a report, and one reader: lowering an image
+sample reads it to find where the sample's T# is loaded from and that its
+S# is constant (§11.10).
 
 - **Values.** Each SGPR dword at each case holds one of: `launch` (the
   launch block's SGPR, unchanged), a constant, `loaded` (a dword of a
@@ -2045,6 +2056,59 @@ Each step is one PR on a branch, names this section, and updates the part of thi
    - §8 step 7: names §11.7 and the `InterpolationAssumed` removal.
 
 Order of value: the motivating program gets past `s_wqm` after steps 2 and 5, runs p1/p2 after steps 1 and 4, and draws after steps 6 and 7.
+
+### 11.10 Image samples
+
+Lowering an `image_sample` (built) follows `anaconda_wave::image`: one 2D
+level, bilinear (the title's S#, anisotropic with MAX_ANISO 2, filters
+bilinear when the footprint is isotropic), wrap or clamp per axis.
+
+- **Two passes.** The first lowering notes that the program samples. A
+  second runs with what `sample::facts` finds over the first's cases,
+  through the provenance pass (§10.1): the T# must be one scalar load's
+  run of eight dwords through launch SGPR `n` with `n + 1` or a high half
+  of 0, at a constant offset and with no offset register (the site,
+  `ImageSite`), and the S# four constants. Else the sample stops by name
+  (`DESCRIPTOR_NOT_TRACED`, `SAMPLER_SOURCE`); a point-filtered S#
+  (`FILTER_NOT_LOWERED`) and every sample after a program's first
+  (`SECOND_SITE`, so each sample helper has one call site) stop too.
+  A program that samples nothing lowers to the same text as before.
+- **The image.** One `Texture2D<float4>` at t2 (`IMAGE_REGISTER`), read
+  with `Load` only, never `Sample`: four texels and the interpreter's
+  weights, in its order of single-float operations (`precise`, denormals
+  flushed as D3D does; the interpreter flushes them too, `image::ftz`).
+  A wrapped coordinate is snapped to 256ths in integers; one whose fixed
+  point reaches 2^31 stops the lane (`float::NAN`, `image::SNAP_LIMIT`).
+- **The launch header.** The launch block holds the image's T# words and
+  level size after the buffer header (`LAUNCH_IMAGE`). A lane whose
+  loaded T# is not those words stops (`image::NOT_GIVEN`): the host bound
+  the texture for those words only.
+- **The footprint.** For a lane whose coordinates are p2 of one attribute
+  channel on J over p1 on I (`input::Tag`), the gradient along x is
+  `(P10 * dI/dx + P20 * dJ/dx) * texels`, and along y the same with dy,
+  and it must pass `image::isotropic` (ratio at most 1 + 2^-10). The
+  pixel entry takes the derivatives with `ddx_fine` and `ddy_fine` of the
+  barycentrics before anything else, in uniform flow, and stores them
+  (`Slot::Derivative`). The interpreter takes the same path when the
+  quad's other lanes are not held. The lowering's rule is static and
+  stricter (`sample::coordinates`): the sample is in the entry block, I
+  is not written before the p1 nor J before the p2, EXEC is not written
+  between them and only narrowed between the p2 and the sample. A sample
+  that fails it, or with no barycentrics, stops every lane with
+  `launch::LOD_FROM_QUAD`.
+- **The host.** A render target entry carries its resource's title
+  address (`Target::address`). The resolver reads the eight dwords where
+  the wave loads them (`resolve::image_address`), finds the texture made
+  for the target at the T#'s base, checks the T# is the one device
+  method 18 wrote for it (`shader_view::sampled`) and that the title's
+  barriers left it readable by a pixel shader, and binds one SRV of it
+  from a shader-visible heap at root parameter 5 (`IMAGE_ROOT`). Any
+  failure drops the draw (`Unresolved::Image`, logged once a
+  description). A texture no made draw drew to counts
+  `Hatch::PlaceholderTexture`.
+- **Shortcuts.** One image a program; pixel entries only (a vertex
+  program that samples is refused, `DrawError::VertexImage`); bilinear
+  only; a fixed heap of 64 views kept for the run.
 
 ### 11.9 Open questions that need a run on the PC
 
