@@ -12,7 +12,8 @@
 //! `census` decodes the entropy layer of every BCPack chunk and counts what
 //! a clean-room fit of the format's tables can observe ([`census`]).
 //! `window` reads the BC1 chunks twice and refits the BC1 preset window
-//! from the encoder's endpoint order ([`window`]).
+//! from the encoder's endpoint order ([`window`]), and on the first read
+//! counts each slot's fields against table-free neighbours ([`smooth`]).
 //!
 //! Clean room: the tool never loads the GPL-derived reference tables the
 //! plan replaces, or the crate loaders that read them, and
@@ -27,6 +28,7 @@ mod anchors;
 mod census;
 mod conventions;
 mod flat;
+mod smooth;
 mod spare;
 mod store;
 mod twins;
@@ -177,12 +179,16 @@ fn window_of(root: &Path) -> Result<Value, String> {
     let (stores, reading) = open_stores(root)?;
     let seed = Window::from_json(window::SEED)?;
     let clock = Instant::now();
-    let mut p1 = window::Pass1::new();
-    let failed = each_bc1(&stores, |l, h| p1.add(l, h))?;
+    let (mut p1, mut smooth) = (window::Pass1::new(), smooth::Smooth::new());
+    let failed = each_bc1(&stores, |l, h| {
+        p1.add(l, h);
+        smooth.add(l, h);
+    })?;
     let first = clock.elapsed().as_secs_f64();
     let mut p2 = window::Pass2::new(&p1, &seed);
     each_bc1(&stores, |l, h| p2.add(l, h))?;
     let mut report = window::report(&p1, &p2, &seed);
+    report["smooth"] = smooth.report();
     report["reading"] = json!({
         "stores": reading.stores,
         "refused": reading.refused,
@@ -533,6 +539,9 @@ mod tests {
         assert_eq!(rows[0]["blocks"], json!([1, 0]));
         // No block of only code 0: the seed's differences stand in.
         assert_eq!(rows[0]["delta_source"], "seed");
+        // Block 1 (zero endpoints) votes for slot 200 at zero.
+        assert_eq!(r["smooth"][0]["slot"], 200);
+        assert_eq!(r["smooth"][0]["halves"], json!([[0, 0, 0, 0, 0, 0], null]));
     }
 
     /// The clean room's guard: no source file of this tool may name the
