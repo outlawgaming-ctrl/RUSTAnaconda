@@ -543,8 +543,8 @@ fn dispatched(on: bool, this: *const List, words: Words) -> u32 {
 
 handler!(
     /// Slot 20, `IASetPrimitiveTopology(u32 topology)` (run 78). Only a
-    /// triangle list and the console's rectangle list have logged calls,
-    /// so only those two values are served.
+    /// triangle list, a triangle strip (run 181) and the console's
+    /// rectangle list have logged calls, so only those values are served.
     set_primitive_topology,
     primitive_topology
 );
@@ -2134,32 +2134,36 @@ mod tests {
     }
 
     #[test]
-    fn only_the_two_proven_topologies_are_recorded() {
+    fn only_the_proven_topologies_are_recorded() {
         let l = list();
         let triangles = Topology::TRIANGLE_LIST_VALUE as usize;
         let rectangles = Topology::RECTANGLE_LIST_VALUE as usize;
+        let strip = Topology::TRIANGLE_STRIP_VALUE as usize;
         assert_eq!(primitive_topology(true, l, w(&[triangles])), S_OK);
         // The other registers are leftovers.
         assert_eq!(primitive_topology(true, l, w(&[rectangles, 7, 9])), S_OK);
+        assert_eq!(primitive_topology(true, l, w(&[strip])), S_OK);
         assert_eq!(
             commands(l),
             [
                 Command::Topology(Topology::TriangleList),
                 Command::Topology(Topology::RectangleList),
+                Command::Topology(Topology::TriangleStrip),
             ]
         );
         let before = calls(IA_SET_PRIMITIVE_TOPOLOGY);
-        // Undefined, points, lines, a strip, and values past the proven two.
-        for value in [0, 1, 2, 3, 5, 6, 0x10, 0x12, 0x13, 0x21, 0x100 + triangles] {
+        // Undefined, points, lines, a line strip, and values past the
+        // proven ones.
+        for value in [0, 1, 2, 3, 7, 6, 0x10, 0x12, 0x13, 0x21, 0x100 + triangles] {
             assert_eq!(primitive_topology(true, l, w(&[value])), E_NOTIMPL);
         }
         assert!(calls(IA_SET_PRIMITIVE_TOPOLOGY) >= before + 11);
         // Each refused value unsets the topology, so no draw after it is
         // replayed with the one set before.
-        assert_eq!(commands(l).len(), 2 + 11);
+        assert_eq!(commands(l).len(), 3 + 11);
         assert_eq!(commands(l).last(), Some(&Command::NoTopology));
-        assert_eq!(primitive_topology(false, l, w(&[5])), E_NOTIMPL);
-        assert_eq!(commands(l).len(), 2 + 11, "nothing while not recording");
+        assert_eq!(primitive_topology(false, l, w(&[3])), E_NOTIMPL);
+        assert_eq!(commands(l).len(), 3 + 11, "nothing while not recording");
     }
 
     #[test]
@@ -2167,8 +2171,8 @@ mod tests {
         let l = list();
         // SAFETY: a list made for the test, alive for the process.
         let unserved = || unsafe { &*l }.recording().unserved_topology;
-        primitive_topology(true, l, w(&[5]));
-        assert_eq!(unserved(), Some(5));
+        primitive_topology(true, l, w(&[3]));
+        assert_eq!(unserved(), Some(3));
         let triangles = Topology::TRIANGLE_LIST_VALUE as usize;
         primitive_topology(true, l, w(&[triangles]));
         assert_eq!(unserved(), None, "a served value ends it");
@@ -2184,7 +2188,7 @@ mod tests {
         // Other tests may take turns too, but none past the cap: after one
         // call more than the cap, each counter stands at it.
         for _ in 0..=trace::TOPOLOGIES_LOGGED {
-            primitive_topology(true, l, w(&[5]));
+            primitive_topology(true, l, w(&[3]));
             draw(true, l, w(&[3, 1, 0, 0]));
         }
         let taken = |counter: &std::sync::atomic::AtomicU32| {

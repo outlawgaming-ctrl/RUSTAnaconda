@@ -46,7 +46,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+};
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12Resource,
     ID3D12RootSignature, D3D12_BARRIER_GROUP, D3D12_BARRIER_LAYOUT_COPY_DEST,
@@ -1025,6 +1027,7 @@ impl Recorder<'_> {
         // type, so it is refused rather than drawn as half of each rectangle.
         let topology = match draw.topology {
             Topology::TriangleList => D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            Topology::TriangleStrip => D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
             Topology::RectangleList => return Err(Unresolved::RectangleTopologyType),
         };
         let pipeline = self.resolve.pipeline(draw.description)?;

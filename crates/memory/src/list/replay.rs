@@ -859,7 +859,10 @@ fn decode_draw(
         instances,
         // The rectangle pipeline's geometry entry takes the rectangle's
         // three corners as a triangle.
-        topology: Topology::TriangleList,
+        topology: match topology {
+            Topology::RectangleList => Topology::TriangleList,
+            other => other,
+        },
         viewports,
         scissors,
         blend_factor,
@@ -870,8 +873,8 @@ fn decode_draw(
 }
 
 /// Why a draw of `vertices` under `topology` cannot be drawn by a pipeline
-/// of `topology_type`, or `None`: a triangle list draws under a triangle
-/// pipeline, and the console's rectangle list, whole rectangles of three
+/// of `topology_type`, or `None`: a triangle list or strip draws under a
+/// triangle pipeline, and the console's rectangle list, whole rectangles of three
 /// vertices, under a rectangle pipeline.
 pub(super) fn topology_refusal(
     topology: Topology,
@@ -887,13 +890,13 @@ pub(super) fn topology_refusal(
         Topology::RectangleList if vertices % RECTANGLE_VERTICES != 0 => {
             Some(Unresolved::RectangleVertices)
         }
-        Topology::TriangleList if topology_type == TOPOLOGY_RECTANGLE => {
+        Topology::TriangleList | Topology::TriangleStrip if topology_type == TOPOLOGY_RECTANGLE => {
             Some(Unresolved::TrianglesUnderRectangles)
         }
-        Topology::TriangleList if topology_type != TOPOLOGY_TRIANGLE => {
+        Topology::TriangleList | Topology::TriangleStrip if topology_type != TOPOLOGY_TRIANGLE => {
             Some(Unresolved::TopologyType)
         }
-        Topology::RectangleList | Topology::TriangleList => None,
+        Topology::RectangleList | Topology::TriangleList | Topology::TriangleStrip => None,
     }
 }
 
@@ -1732,6 +1735,17 @@ mod tests {
         let mut host = Fake::default();
         assert_eq!(replay(&[&back], &mut host).draws_made, 1);
         assert_eq!(host.draws[0].topology, Topology::TriangleList);
+
+        // A triangle strip draws under a triangle pipeline as itself, and
+        // is refused under a rectangle one.
+        let strip = drawn(|_| vec![Command::Topology(Topology::TriangleStrip)]);
+        let mut host = Fake::default();
+        assert_eq!(replay(&[&strip], &mut host).draws_made, 1);
+        assert_eq!(host.draws[0].topology, Topology::TriangleStrip);
+        assert_eq!(
+            topology_refusal(Topology::TriangleStrip, TOPOLOGY_RECTANGLE, 4),
+            Some(Unresolved::TrianglesUnderRectangles)
+        );
 
         // A bad payload and a single range of two are found first.
         let ragged = drawn(|_| {
