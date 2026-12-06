@@ -793,7 +793,8 @@ const VERTICES: u32 = 8;
 const GIVEN_VERTICES: u64 = 2;
 
 /// The fetches: every format with every component used, and with some
-/// components unused; the bytes as normalised, then as unsigned.
+/// components unused; the bytes normalised in the first, unsigned in the
+/// second.
 pub fn fetches() -> Vec<Fetch> {
     let input = |first_vgpr, used, format, offset| Input {
         first_vgpr,
@@ -815,10 +816,11 @@ pub fn fetches() -> Vec<Fetch> {
         vertex_id: true,
         instance_id: false,
     };
+    // Two fetches only: each is compiled and run on WARP for every
+    // program, buffer and form, which is most of the Windows CI time.
     vec![
         fetch(0b111, Format::Unorm8x4, 0b11),
-        fetch(0b101, Format::Unorm8x4, 0b1),
-        fetch(0b111, Format::Uint8x4, 0b11),
+        fetch(0b101, Format::Uint8x4, 0b1),
     ]
 }
 
