@@ -721,10 +721,14 @@ impl<'a> Emitter<'a> {
                 // One call of each float opcode in the program, in the
                 // float unit: FXC inlines every call, and run 128's 17
                 // inlined fused multiply-adds took 10 s to compile.
-                let number = match self.float_ops.iter().position(|op| *op == name) {
+                let called = crate::FLOAT_ALIASES
+                    .iter()
+                    .find(|(alias, _)| *alias == name)
+                    .map_or(base_name(inst.info.name), |(_, called)| *called);
+                let number = match self.float_ops.iter().position(|op| *op == called) {
                     Some(place) => place + 1,
                     None => {
-                        self.float_ops.push(base_name(inst.info.name));
+                        self.float_ops.push(called);
                         self.float_ops.len()
                     }
                 };

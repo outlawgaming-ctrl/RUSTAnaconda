@@ -80,6 +80,10 @@ use std::fmt::Write;
 
 /// The lowered shader's entry point.
 pub const ENTRY: &str = "main";
+
+/// Float opcodes the float unit runs as another of the same function, so
+/// FXC inlines it once: (opcode, the one called).
+pub const FLOAT_ALIASES: &[(&str, &str)] = &[("v_fmac_f32", "v_fma_f32")];
 /// The profile the lowered shader compiles for: no host wave operations
 /// and no 64-bit integers, so every Direct3D 12 driver runs it.
 pub const PROFILE: &str = "cs_5_0";
