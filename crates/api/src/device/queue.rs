@@ -199,10 +199,26 @@ fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Exec
         title_write(address, &bytes);
         hatches.add(Hatch::GraphicsNotServed);
     }
+    // shortcut: as the value writes: written at the submit, in ticks of
+    // the frequency the queue reports, from the host's clock; take the
+    // host queue's timestamps when lists run in order on it (step 3).
+    for address in recordings.iter().flat_map(|r| r.timestamps()) {
+        title_write(address, &host_ticks().to_le_bytes());
+        hatches.add(Hatch::GraphicsNotServed);
+    }
     for recorded in &mut locked {
         recorded.mark_executed();
     }
     executed
+}
+
+/// The host's clock in ticks of `GetTimestampFrequency`'s rate since the
+/// first call: a timestamp that only goes up.
+fn host_ticks() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
+    const NANOS: u128 = 1_000_000_000;
+    (elapsed.as_nanos() * u128::from(super::TIMESTAMP_FREQUENCY) / NANOS) as u64
 }
 
 /// How many draws and dispatches `executed` says were not made.

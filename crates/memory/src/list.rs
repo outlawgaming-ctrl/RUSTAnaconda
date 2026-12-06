@@ -440,6 +440,18 @@ pub enum Command {
     /// binds nothing and is not draw work: the queue makes it on the CPU
     /// at the execute ([`Recording::copies`]), replay skips it.
     CopyBuffer(copy::BufferCopy),
+    /// Slot 72, `(u64 address, 0, 0, stack 1)`: a timestamp written to the
+    /// 8 bytes at `address` (run 177's call site: the title's timestamp
+    /// query path, which has no query heap). It binds nothing and is not
+    /// draw work: the queue writes it at the execute
+    /// ([`Recording::timestamps`]), replay skips it.
+    Timestamp { address: u64 },
+    /// Slot 74, `(u64 address, 7, u64 value, stack 1)`: a wait until the
+    /// 64-bit value at `address` is at least `value` (7, greater or equal;
+    /// run 177's call site), recorded only when the title's CPU has
+    /// already written a value that meets it, so the wait is met and does
+    /// nothing. It binds nothing and is not draw work.
+    MetWait { address: u64, value: u64 },
     /// Slot 146 was called and not recorded (it also marks the list): a
     /// barrier on resources replay cannot name, so from here on no host
     /// resource is known to be in the state the title's barriers assume.
@@ -559,6 +571,15 @@ impl Recording {
     pub fn writes(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
         self.commands.iter().filter_map(|c| match *c {
             Command::WriteValue { address, value } => Some((address, value)),
+            _ => None,
+        })
+    }
+
+    /// The timestamp addresses (slot 72), in call order, whether or not
+    /// they come after the mark: a timestamp reads no bound state.
+    pub fn timestamps(&self) -> impl Iterator<Item = u64> + '_ {
+        self.commands.iter().filter_map(|c| match *c {
+            Command::Timestamp { address } => Some(address),
             _ => None,
         })
     }
@@ -734,6 +755,8 @@ impl Bound {
             | Command::Barrier(_)
             | Command::BufferBarrier { .. }
             | Command::CopyBuffer(_)
+            | Command::Timestamp { .. }
+            | Command::MetWait { .. }
             | Command::LostBarrier
             | Command::Draw { .. }
             | Command::DrawIndexed { .. }

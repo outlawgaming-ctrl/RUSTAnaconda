@@ -303,6 +303,15 @@ const CLEAR_RENDER_TARGET_VIEW: usize = 52;
 /// (run 88). PC candidate by meaning, not by slot: `WriteBufferImmediate`
 /// (PC slot 66).
 const WRITE_VALUE: usize = 71;
+/// A timestamp written to memory, `(u64 address, 0, 0, stack 1)`: the
+/// title's timestamp query path, which makes no query heap (run 177's call
+/// site, title+0x2482ae0). The queue writes it at the execute.
+const WRITE_TIMESTAMP: usize = 72;
+/// A wait on a 64-bit value in memory, `(u64 address, u32 compare, u64
+/// value, stack 1)`, compare 7 (greater or equal) at its one call site
+/// (run 177, title+0x2484ad0): the title's CPU writes the value it waits
+/// for just before.
+const WAIT_MEMORY: usize = 74;
 /// The enhanced barrier, `(u32 group count, *const D3D12_BARRIER_GROUP)`,
 /// read from its call site's registers (run 68, run 78) and its logged
 /// records (run 86); run 88 read the record shape at both call sites.
@@ -946,6 +955,9 @@ const UNMET_LOGGED: usize = 8;
 /// value.
 static UNMET_WAITS: AtomicUsize = AtomicUsize::new(0);
 
+/// The rate of the timestamps the queue writes (slot 72), in ticks a second.
+pub(crate) const TIMESTAMP_FREQUENCY: u64 = 10_000_000;
+
 /// A queue's `GetTimestampFrequency(out)`, in ticks a second.
 // shortcut: no timestamp is written yet, so any nonzero rate does; give the
 // host queue's rate when the translator runs queues (step 3).
@@ -953,7 +965,7 @@ extern "win64" fn get_timestamp_frequency(_this: *const Object, out: *mut u64) -
     // SAFETY: the title's out-pointer, when not null.
     match unsafe { out.as_mut() } {
         Some(out) => {
-            *out = 10_000_000;
+            *out = TIMESTAMP_FREQUENCY;
             S_OK
         }
         None => E_POINTER,
@@ -1817,6 +1829,8 @@ const fn list_vtable() -> Vtable {
     v.0[SET_GRAPHICS_ROOT_DESCRIPTOR_TABLE] = list::set_graphics_root_descriptor_table as *const ();
     v.0[SET_GRAPHICS_ROOT_VIEW] = list::set_graphics_root_view as *const ();
     v.0[WRITE_VALUE] = list::write_value as *const ();
+    v.0[WRITE_TIMESTAMP] = list::write_timestamp as *const ();
+    v.0[WAIT_MEMORY] = list::wait_memory as *const ();
     v.0[COPY_BUFFER_REGION] = list::copy_buffer_region as *const ();
     v.0[BARRIER] = list::barrier as *const ();
     v
