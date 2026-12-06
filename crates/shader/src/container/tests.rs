@@ -687,6 +687,65 @@ fn each_draw_entry_carries_its_launch_pair_or_why_not_and_its_stop_slots() {
     assert_eq!(pixel.stop_slots(), 2, "the step limit and no meaning");
 }
 
+/// Vertex containers, pixel containers and target formats.
+type Pairs = (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<ColourFormat>>);
+
+/// Vertex containers, pixel containers and target formats whose pairs
+/// make and refuse entries in each way the tests above show.
+fn pairs_corpus() -> Pairs {
+    let stopping = code(&[FLOAT_EXP, ENDPGM]);
+    let (record, tail) = filled_record(FILLED_RECORD_BYTES, &stopping);
+    let launched = container_of(&fssm_with(&[VERTEX_SLOT], &record, &stopping, &tail));
+    // `s_wqm_b64 exec, exec; v_mov_b32_e32 v1, 7`, then the export.
+    let quad = [0xbefe_0a7e, 0x7e02_0287];
+    let program = [&quad[..], &shipped_pixel_program()].concat();
+    let record = pixel_record_for(1, IDENTITY_DWORDS as u32 + quad.len() as u32);
+    let helpers = container_of(&fssm_with(&[PIXEL_STAGE], &record, &code(&program), &[]));
+    let vertices = vec![
+        container(&[NOP, ENDPGM]),
+        container(&[FLOAT_EXP, ENDPGM]),
+        container(&[quad[0], quad[1], ENDPGM]),
+        launched,
+        b"DXBC".to_vec(),
+    ];
+    let pixels = vec![
+        patched_pixel(1),
+        patched_pixel(8),
+        container(&[NOP, ENDPGM]),
+        helpers,
+        b"DXBC".to_vec(),
+    ];
+    let targets = vec![
+        vec![ColourFormat::Abgr32],
+        vec![ColourFormat::Abgr16Float],
+        vec![ColourFormat::R32; 2],
+        vec![ColourFormat::R32; 8],
+    ];
+    (vertices, pixels, targets)
+}
+
+#[test]
+fn one_vertex_half_serves_every_pixel_it_is_paired_with() {
+    // The api lowers each half once and pairs them (run 135): that must
+    // make what lowering the pair whole makes, entry for entry.
+    let (vertices, pixels, targets) = pairs_corpus();
+    // The layout goes to the vertex half alone, whichever one is bound.
+    let layouts: [Option<InputLayout>; 3] =
+        [None, Some(Ok(Vec::new())), Some(Err("refused".to_string()))];
+    for layout in &layouts {
+        for vertex in &vertices {
+            let (vertex_half, handed_on) = vertex_entry(vertex, layout.as_ref());
+            for pixel in &pixels {
+                for targets in &targets {
+                    let whole = draw_entries(vertex, pixel, targets, layout.as_ref());
+                    let pixel_half = pixel_entry(pixel, targets, handed_on.clone());
+                    assert_eq!(whole, (vertex_half.clone(), pixel_half));
+                }
+            }
+        }
+    }
+}
+
 fn report_of(vertex: &[u8], pixel: &[u8], targets: &[ColourFormat]) -> String {
     let (vertex, pixel) = draw_entries(vertex, pixel, targets, None);
     draw_line(vertex.as_ref(), pixel.as_ref())

@@ -128,7 +128,7 @@ impl Wave64 {
 /// gfx10 register layout gives them, `SPI_SHADER_EX_FORMAT` in Mesa's
 /// `src/amd/registers/gfx10.json`). It says which dwords of an export hold
 /// which channels, and how.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ColourFormat {
     /// `SPI_SHADER_32_R`: red in dword 0.
     R32,
