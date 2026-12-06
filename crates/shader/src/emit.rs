@@ -1060,7 +1060,8 @@ const FETCH_REFUSALS: [Refusal; 2] = [FETCH_RANGE, NOT_GIVEN];
 /// it). `commit`, run only when nothing refused, reads again and writes
 /// each used component to its VGPR: a float as it is, a normalised byte
 /// through `UNORM8`, the bit patterns of [`unorm8_table`], so no float
-/// arithmetic runs in HLSL. The VGPRs it names are placed in `layout`.
+/// arithmetic runs in HLSL, and an unsigned byte masked out as it is. The
+/// VGPRs it names are placed in `layout`.
 fn fetch_function(
     layout: &mut Layout,
     fetch: &fetch::Fetch,
@@ -1081,20 +1082,24 @@ fn fetch_function(
                     writes += &format!("st({to}u + lane, fetch_staged[{d}u * HELD + lane]);\n");
                 }
             }
-            // One dword for every component, read once there is a use.
-            Format::Unorm8x4 if input.used != 0 => {
+            // One dword for every component, read once there is a use:
+            // a normalised byte through the table, an unsigned one as it is.
+            Format::Unorm8x4 | Format::Uint8x4 if input.used != 0 => {
                 let d = offsets.len();
                 offsets.push(input.offset);
                 for c in used {
                     let shift = u32::from(c) * u8::BITS;
                     let to = layout.vgpr(input.first_vgpr + c);
                     let byte = u8::MAX;
-                    writes += &format!(
-                        "st({to}u + lane, UNORM8[(fetch_staged[{d}u * HELD + lane] >> {shift}u) & {byte}u]);\n"
-                    );
+                    let value = format!("(fetch_staged[{d}u * HELD + lane] >> {shift}u) & {byte}u");
+                    let value = match input.format {
+                        Format::Unorm8x4 => format!("UNORM8[{value}]"),
+                        _ => value,
+                    };
+                    writes += &format!("st({to}u + lane, {value});\n");
                 }
             }
-            Format::Unorm8x4 => {}
+            Format::Unorm8x4 | Format::Uint8x4 => {}
         }
     }
     let unorm = fetch

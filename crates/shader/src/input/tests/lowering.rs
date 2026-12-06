@@ -124,6 +124,24 @@ fn the_fetch_is_lowered_in_place_of_the_call_and_the_layout_holds_what_follows()
 }
 
 #[test]
+fn unsigned_bytes_are_written_as_they_are_without_the_table() {
+    let mut fetch = three_fetch();
+    fetch.inputs[1].format = Format::Uint8x4;
+    let lowered = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &fetch);
+    let text = fetch_text(&lowered);
+    let v = |reg| lowered.layout.first(Slot::Vgpr(reg)).unwrap();
+    for c in 0..4u8 {
+        let byte = format!(
+            "st({}u + lane, (fetch_staged[3u * HELD + lane] >> {}u) & 255u);",
+            v(8 + c),
+            u32::from(c) * 8
+        );
+        assert!(text.contains(&byte), "{byte}");
+    }
+    assert!(!lowered.hlsl.contains("UNORM8"));
+}
+
+#[test]
 fn the_fetch_reads_each_used_component_by_its_format() {
     let lowered = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &three_fetch());
     let text = fetch_text(&lowered);

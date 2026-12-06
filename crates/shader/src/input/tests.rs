@@ -704,6 +704,14 @@ fn a_format_the_fetch_does_not_read_is_refused() {
 }
 
 #[test]
+fn unsigned_bytes_are_read_as_their_own_format() {
+    let layout = changed(1, |e| e.format = R8G8B8A8_UINT);
+    let planned = plan_of(&layout).unwrap();
+    assert_eq!(planned.inputs[1].format, R8G8B8A8_UINT);
+    assert_eq!(fetch_format(R8G8B8A8_UINT), Some(Format::Uint8x4));
+}
+
+#[test]
 fn a_used_component_the_format_lacks_is_refused() {
     let layout = changed(1, |e| e.format = R32G32B32_FLOAT);
     assert_eq!(
@@ -956,11 +964,11 @@ fn fetch_reads(registers: &[&str]) -> Result<(), InputRefusal> {
 fn a_read_of_the_link_pair_or_a_register_jump_is_link_read() {
     let link_read = |at, mnemonic| Err(InputRefusal::LinkRead { at, mnemonic });
     assert_eq!(scan(&[CALL, READ_S4, ENDPGM]), link_read(1, "s_mov_b32"));
-    // Stricter than the value: a read after a write refuses too.
-    assert_eq!(
-        scan(&[CALL, ZERO_S5, READ_S5, ENDPGM]),
-        link_read(2, "s_mov_b32")
-    );
+    // A read after every path wrote it reads the shader's own value.
+    assert_eq!(scan(&[CALL, ZERO_S5, READ_S5, ENDPGM]), Ok(()));
+    // Written on one path only: the other still reads the link.
+    let one_path = [CALL, COMPARE, SKIP_ONE, ZERO_S5, READ_S5, ENDPGM];
+    assert_eq!(scan(&one_path), link_read(4, "s_mov_b32"));
     assert_eq!(scan(&[CALL, JUMP_S8, ENDPGM]), link_read(1, "s_setpc_b64"));
     // A write alone reads nothing.
     assert_eq!(scan(&[CALL, ZERO_S5, ENDPGM]), Ok(()));
