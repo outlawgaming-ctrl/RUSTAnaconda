@@ -53,7 +53,8 @@ use anaconda_wave::launch::{
     refusal_unlaunched, refusal_with_helpers, runs_lanes, HELPER_FIRST, LANE_NOT_LAUNCHED,
 };
 use anaconda_wave::memory::{
-    LaneLoad, ScalarBase, ScalarLoad, DESCRIPTOR, DWORD_BYTES, LOAD_POINTER, NOT_GIVEN,
+    LaneLoad, ScalarBase, ScalarLoad, ADD_TID, DESCRIPTOR, DWORD_BYTES, LOAD_POINTER, NOT_GIVEN,
+    OOB_MODE, SELECTS_ONE, STRADDLES, SWIZZLED,
 };
 use anaconda_wave::scalar::{
     destination, immediate, is_64, Condition, Control, Saved, CLEAR_BIT, CLEAR_BIT_64,
@@ -81,6 +82,11 @@ const FIRST_LANE_HELPER: &str = "nonzero(pair(EXEC)) && first_lane(pair(EXEC)) >
 const ZERO: &str = "uint2(0u, 0u)";
 /// What a lane pattern holds where a lane has no source.
 pub(crate) const NO_LANE: u32 = u32::MAX;
+
+/// The refusals an indexed lane load's descriptor brings, numbered from 1
+/// in this order: `indexed_refusal` (prelude.hlsl) returns these numbers
+/// as the `REFUSED_` constants lib.rs defines from this list.
+pub(crate) const INDEXED_REFUSALS: [Refusal; 4] = [DESCRIPTOR, SWIZZLED, ADD_TID, OOB_MODE];
 
 /// One instruction's HLSL in two parts: what it computes from the state
 /// before it, then what it writes.
@@ -649,24 +655,55 @@ impl<'a> Emitter<'a> {
         })
     }
 
-    /// A MUBUF instruction: each active lane's dwords at its offset, read
-    /// before any is written. With no lane active the descriptor is not
-    /// read.
+    /// A MUBUF instruction: each active lane's dwords at its offset, or of
+    /// its record with an index, read before any is written. With no lane
+    /// active the descriptor is not refused. One call of the dword's
+    /// helper, in a loop, so the compiler inlines it once.
     fn lane_load(&mut self, inst: &Instruction, name: &str) -> Option<Body> {
         let load = LaneLoad::of(inst, name).ok()?;
         self.cost.lane_loops += 1;
-        let offset = self.layout.vgpr(load.offset_vgpr);
-        let mut lane = format!(
-            "uint2 at = add_pair(uint2(ld({offset}u + lane), 0u), {}u);\n",
-            load.offset
+        let first = load.descriptor;
+        let offset = match load.offset_vgpr {
+            Some(reg) => format!("ld({}u + lane)", self.layout.vgpr(reg)),
+            None => "0u".to_string(),
+        };
+        // The descriptor's checks are numbered as the refusals they give.
+        let (descriptor, why, read, refusals) = match load.index_vgpr {
+            None => (
+                format!("uint4 base = descriptor_base({first}u);\n"),
+                "(base.z == 0u ? 1u : 0u)".to_string(),
+                "buffer_dword(base, at)".to_string(),
+                vec![DESCRIPTOR, NOT_GIVEN],
+            ),
+            Some(index) => (
+                String::new(),
+                format!("indexed_refusal({first}u)"),
+                format!(
+                    "indexed_dword({first}u, ld({}u + lane), at, i)",
+                    self.layout.vgpr(index)
+                ),
+                [&INDEXED_REFUSALS[..], &[NOT_GIVEN, SELECTS_ONE, STRADDLES]].concat(),
+            ),
+        };
+        let number = |refusal| {
+            (1..)
+                .zip(&refusals)
+                .find(|(_, r)| **r == refusal)
+                .map(|(n, _)| n)
+        };
+        let not_given = number(NOT_GIVEN)?;
+        let refuse = match (number(SELECTS_ONE), number(STRADDLES)) {
+            (Some(selects_one), Some(straddles)) => format!(
+                "loaded.y == 0u ? {not_given}u : loaded.y == LOADED_SELECTS_ONE ? {selects_one}u : {straddles}u"
+            ),
+            _ => format!("{not_given}u"),
+        };
+        let lane = format!(
+            "uint2 offset = add_pair(uint2({offset}, 0u), {}u);\n[loop] for (uint i = 0u; i < {}u; i++)\n{{\nuint2 at = add_pair(offset, i * DWORD_BYTES);\nuint2 loaded = {read};\nif (loaded.y != 1u && refused == 0u)\n{{\nrefused = {refuse};\n}}\nlane_loaded[i * HELD + lane] = loaded.x;\n}}\n",
+            load.offset, load.dwords
         );
         let mut commit = String::new();
         for i in 0..load.dwords {
-            lane += &format!(
-                "uint2 loaded_{i} = buffer_dword(base, add_pair(at, {}u));\nif (loaded_{i}.y == 0u)\n{{\nrefused = 2u;\n}}\nlane_loaded[{}u + lane] = loaded_{i}.x;\n",
-                u32::from(i) * 4,
-                usize::from(i) * self.layout.lanes()
-            );
             commit += &format!(
                 "write_loaded({}u, {}u, exec);\n",
                 self.layout.vgpr(load.dst + i),
@@ -675,14 +712,13 @@ impl<'a> Emitter<'a> {
         }
         let exec = self.exec();
         let compute = format!(
-            "uint2 exec = {exec};\nuint4 base = nonzero(exec) ? descriptor_base({}u) : uint4(0u, 0u, 1u, 0u);\nif (base.z == 0u)\n{{\nrefused = 1u;\n}}\nelse\n{}",
-            load.descriptor,
+            "uint2 exec = {exec};\n{descriptor}uint why = nonzero(exec) ? {why} : 0u;\nif (why != 0u)\n{{\nrefused = why;\n}}\nelse\n{}",
             each_active_lane(&lane)
         );
         Some(Body {
             compute,
             commit,
-            refusals: vec![DESCRIPTOR, NOT_GIVEN],
+            refusals,
         })
     }
 

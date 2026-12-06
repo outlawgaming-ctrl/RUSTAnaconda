@@ -68,12 +68,14 @@ use anaconda_wave::lanes::{
 };
 use anaconda_wave::launch::helper_lanes;
 use anaconda_wave::memory::{
-    BASE_HIGH, NO_BOUND, RAW_BOUNDED, RAW_DWORDS, STRIDE_BITS, STRIDE_ONE, STRIDE_SHIFT,
-    SWIZZLE_ENABLE, TYPE_BITS,
+    ADD_TID, ADD_TID_ENABLE, BASE_HIGH, DESCRIPTOR, DWORD_BYTES, NO_BOUND, OOB_MODE,
+    OOB_SELECT_BITS, OOB_SELECT_RAW, OOB_SELECT_SHIFT, OOB_SELECT_STRUCTURED,
+    OOB_SELECT_WITH_OFFSET, RAW_BOUNDED, RAW_DWORDS, SELECT_BITS, SELECT_MASK, SELECT_ONE,
+    STRIDE_BITS, STRIDE_ONE, STRIDE_SHIFT, SWIZZLED, SWIZZLE_ENABLE, TYPE_BITS,
 };
 use anaconda_wave::scalar::{FIELD_OFFSET, FIELD_WIDTH_BITS, FIELD_WIDTH_SHIFT, NOT_FOUND};
 use anaconda_wave::{Error, HALF_LANES, LANES, QUAD_LANES};
-use emit::{Emitter, NO_LANE};
+use emit::{Emitter, INDEXED_REFUSALS, NO_LANE};
 use input::{InputRecord, InputRefusal};
 use state::{Status, AT, EXEC, LAUNCH_REGION, SCC, STATUS, STEPS, VCC};
 use std::collections::BTreeMap;
@@ -242,6 +244,15 @@ fn lowered(mut emitter: Emitter, step_limit: u32) -> Lowered {
 }
 
 /// The shader of `emitter`'s `cases`.
+/// The number an indexed lane load's descriptor refusal is given:
+/// its place in [`INDEXED_REFUSALS`], from 1.
+fn indexed_refusal(refusal: anaconda_wave::Refusal) -> usize {
+    1 + INDEXED_REFUSALS
+        .iter()
+        .position(|r| *r == refusal)
+        .expect("an indexed refusal")
+}
+
 fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limit: u32) -> Lowered {
     let layout = emitter.layout;
     let launched = layout.lanes();
@@ -290,6 +301,20 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         ("STRIDE_BITS", STRIDE_BITS as usize),
         ("SWIZZLE_ENABLE", SWIZZLE_ENABLE as usize),
         ("TYPE_BITS", TYPE_BITS as usize),
+        ("DWORD_BYTES", DWORD_BYTES as usize),
+        ("ADD_TID_ENABLE", ADD_TID_ENABLE as usize),
+        ("OOB_SELECT_SHIFT", OOB_SELECT_SHIFT as usize),
+        ("OOB_SELECT_BITS", OOB_SELECT_BITS as usize),
+        ("OOB_SELECT_WITH_OFFSET", OOB_SELECT_WITH_OFFSET as usize),
+        ("OOB_SELECT_STRUCTURED", OOB_SELECT_STRUCTURED as usize),
+        ("OOB_SELECT_RAW", OOB_SELECT_RAW as usize),
+        ("SELECT_BITS", SELECT_BITS as usize),
+        ("SELECT_MASK", SELECT_MASK as usize),
+        ("SELECT_ONE", SELECT_ONE as usize),
+        ("REFUSED_NOT_BUFFER", indexed_refusal(DESCRIPTOR)),
+        ("REFUSED_SWIZZLED", indexed_refusal(SWIZZLED)),
+        ("REFUSED_ADD_TID", indexed_refusal(ADD_TID)),
+        ("REFUSED_OOB_MODE", indexed_refusal(OOB_MODE)),
         ("FIELD_OFFSET", FIELD_OFFSET as usize),
         ("FIELD_WIDTH_SHIFT", FIELD_WIDTH_SHIFT as usize),
         ("FIELD_WIDTH_BITS", FIELD_WIDTH_BITS as usize),
@@ -1061,7 +1086,7 @@ mod tests {
             .iter()
             .map(|program| own_text(&lower_lane(program, STEP_LIMIT)))
             .collect();
-        assert_eq!(digest(&all), 12_608_074_383_634_132_652, "{all}");
+        assert_eq!(digest(&all), 4_477_091_853_483_964_051, "{all}");
     }
 
     #[test]

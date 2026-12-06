@@ -15,7 +15,9 @@ use crate::launch::{
     HELPER_FIRST, HELPER_MASK, HELPER_STORE, LANE_NOT_LAUNCHED, MASK_AS_NUMBER,
 };
 use crate::memory::{
-    Memory, DESCRIPTOR, LOAD_POINTER, NOT_GIVEN, NO_BOUND, RAW_BOUNDED, RAW_DWORDS,
+    Memory, ADD_TID, ADD_TID_ENABLE, DESCRIPTOR, DWORD_BYTES, LOAD_POINTER, NOT_GIVEN, NO_BOUND,
+    OOB_MODE, OOB_SELECT_BITS, OOB_SELECT_SHIFT, RAW_BOUNDED, RAW_DWORDS, SELECTS_ONE, SELECT_MASK,
+    SELECT_ONE, STRADDLES, STRIDE_SHIFT, SWIZZLED, SWIZZLE_ENABLE, TYPE_BITS,
 };
 use crate::scalar::{extracted, FIELD_WIDTH, MODE_ROUND, PURE, REGISTER_BITS};
 use crate::vector::{plain, COMPARES, LANEWISE, PACKED_HALF};
@@ -4033,10 +4035,10 @@ fn lane_memory_forms_not_modelled_are_refused_whatever_the_wave_holds() {
     let cases: [(Line, Refusal); 8] = [
         (
             (
-                "buffer_load_dwordx4 v[4:7], v1, s[0:3], 0 idxen",
-                &[0xe0382000, 0x80000401],
+                "buffer_load_dwordx4 v[4:7], v1, s[0:3], 0 idxen glc",
+                &[0xe0386000, 0x80000401],
             ),
-            Refusal::Modifier("idxen"),
+            Refusal::Modifier("glc"),
         ),
         (
             (
@@ -4075,8 +4077,8 @@ fn lane_memory_forms_not_modelled_are_refused_whatever_the_wave_holds() {
         ),
         (
             (
-                "buffer_load_dwordx2 v[4:5], v1, s[0:3], 0 offen",
-                &[0xe0341000, 0x80000401],
+                "buffer_load_format_x v4, v1, s[0:3], 0 offen",
+                &[0xe0001000, 0x80000401],
             ),
             Refusal::Opcode,
         ),
@@ -4099,6 +4101,216 @@ fn lane_memory_forms_not_modelled_are_refused_whatever_the_wave_holds() {
         );
         assert_eq!(Wave64::refusal(&decoded(line)), Some(want), "{}", line.0);
     }
+}
+
+// --- Indexed lane buffer loads ----------------------------------------------
+
+const LOAD_IDX_X4: Line = (
+    "buffer_load_dwordx4 v[4:7], v1, s[0:3], 0 idxen",
+    &[0xe0382000, 0x80000401],
+);
+/// Index in v1, offset in v2.
+const LOAD_IDX_OFF_X2_4: Line = (
+    "buffer_load_dwordx2 v[4:5], v[1:2], s[0:3], 0 idxen offen offset:4",
+    &[0xe0343004, 0x80000401],
+);
+const LOAD_IDX_DWORD: Line = (
+    "buffer_load_dword v4, v1, s[0:3], 0 idxen",
+    &[0xe0302000, 0x80000401],
+);
+/// A record's bytes in the indexed tests.
+const RECORD: u32 = 16;
+/// Records in the indexed tests' buffer.
+const RECORDS: u32 = 8;
+/// The index of [`SOME_LANES`]: the first, one between, the last in range
+/// and the first out of range.
+const INDICES: [(usize, u32); 4] = [(0, 0), (5, 4), (32, RECORDS - 1), (63, RECORDS)];
+
+/// [`lane_load_wave`] with the lanes of [`INDICES`] their index in v1 and
+/// `offset` in v2, and a descriptor of [`RECORDS`] records of `stride`
+/// bytes from the memory's base, range-checked by `oob_select`.
+fn indexed_wave(stride: u32, oob_select: u32, offset: impl Fn(usize) -> u32) -> Wave64 {
+    let mut wave = lane_load_wave(|_| 0);
+    for (lane, index) in INDICES {
+        wave.set_vgpr(1, lane, index);
+    }
+    for lane in 0..LANES {
+        wave.set_vgpr(2, lane, offset(lane));
+    }
+    wave.sgprs[1] = (MEMORY_BASE >> u32::BITS) as u32 | stride << STRIDE_SHIFT;
+    wave.sgprs[2] = RECORDS;
+    wave.sgprs[3] = RAW_DWORDS & !OOB_SELECT_BITS | oob_select << OOB_SELECT_SHIFT;
+    wave
+}
+
+/// v4.. of the lanes of [`INDICES`], `dwords` each.
+fn indexed_read(wave: &Wave64, dwords: u8) -> Vec<Vec<u32>> {
+    INDICES
+        .iter()
+        .map(|(lane, _)| (0..dwords).map(|i| wave.vgpr(4 + i, *lane)).collect())
+        .collect()
+}
+
+/// The dword at byte `at` of the memory.
+fn at_byte(at: u32) -> u32 {
+    0x5000 + at / DWORD_BYTES as u32
+}
+
+#[test]
+fn an_indexed_load_reads_its_records_dwords_and_0_past_the_last_record() {
+    // OOB_SELECT 1: the index alone is checked.
+    let mut wave = indexed_wave(RECORD, 1, |_| 0);
+    run(&mut wave, &[LOAD_IDX_X4, ENDPGM]).unwrap();
+    let record = |index: u32| (0..4).map(|i| at_byte(RECORD * index + 4 * i)).collect();
+    assert_eq!(
+        indexed_read(&wave, 4),
+        [record(0), record(4), record(RECORDS - 1), vec![0; 4]]
+    );
+    assert_eq!(wave.vgpr(4, 1), UNTOUCHED, "an inactive lane");
+    assert_eq!(Wave64::refusal(&decoded(LOAD_IDX_X4)), None);
+
+    // One dword, and the index register written over.
+    let mut wave = indexed_wave(RECORD, 1, |_| 0);
+    run(&mut wave, &[LOAD_IDX_DWORD, ENDPGM]).unwrap();
+    assert_eq!(
+        indexed_read(&wave, 1),
+        [[at_byte(0)], [at_byte(64)], [at_byte(112)], [0]]
+    );
+
+    // With offen the offset is in the second VGPR, after the instruction's
+    // own; OOB_SELECT 1 reads past the record into the next one.
+    let offset = |lane| if lane == 5 { 8 } else { 0 };
+    let mut wave = indexed_wave(RECORD, 1, offset);
+    run(&mut wave, &[LOAD_IDX_OFF_X2_4, ENDPGM]).unwrap();
+    assert_eq!(
+        indexed_read(&wave, 2),
+        [
+            vec![at_byte(4), at_byte(8)],
+            vec![at_byte(64 + 12), at_byte(64 + 16)],
+            vec![at_byte(112 + 4), at_byte(112 + 8)],
+            vec![0, 0],
+        ]
+    );
+}
+
+#[test]
+fn an_indexed_load_checks_each_dword_by_its_oob_select() {
+    // OOB_SELECT 0 also checks each dword's offset against the stride:
+    // lane 5's second dword, at byte 16 of a 16-byte record, reads 0.
+    let offset = |lane| if lane == 5 { 8 } else { 0 };
+    let mut wave = indexed_wave(RECORD, 0, offset);
+    run(&mut wave, &[LOAD_IDX_OFF_X2_4, ENDPGM]).unwrap();
+    assert_eq!(
+        indexed_read(&wave, 2),
+        [
+            vec![at_byte(4), at_byte(8)],
+            vec![at_byte(64 + 12), 0],
+            vec![at_byte(112 + 4), at_byte(112 + 8)],
+            vec![0, 0],
+        ]
+    );
+
+    // A stride of 0: every index names byte 0, and OOB_SELECT 1 still
+    // checks it; OOB_SELECT 0 finds every offset past the stride.
+    let mut wave = indexed_wave(0, 1, |_| 0);
+    run(&mut wave, &[LOAD_IDX_X4, ENDPGM]).unwrap();
+    let first: Vec<u32> = (0..4).map(|i| at_byte(4 * i)).collect();
+    assert_eq!(
+        indexed_read(&wave, 4),
+        [first.clone(), first.clone(), first, vec![0; 4]]
+    );
+    let mut wave = indexed_wave(0, 0, |_| 0);
+    run(&mut wave, &[LOAD_IDX_X4, ENDPGM]).unwrap();
+    assert_eq!(indexed_read(&wave, 4), vec![vec![0; 4]; 4]);
+
+    // OOB_SELECT 3 with a stride of 0 checks each dword's bytes against
+    // num_records, whatever the index: 8 records are 8 bytes here, so a
+    // lane at offset 0 reads bytes 4 to 8 and 8 to 12, the second out.
+    let offset = |lane| if lane == 32 { 4 } else { 0 };
+    let mut wave = indexed_wave(0, 3, offset);
+    run(&mut wave, &[LOAD_IDX_OFF_X2_4, ENDPGM]).unwrap();
+    assert_eq!(
+        indexed_read(&wave, 2),
+        [
+            vec![at_byte(4), 0],
+            vec![at_byte(4), 0],
+            vec![0, 0],
+            vec![at_byte(4), 0],
+        ]
+    );
+}
+
+#[test]
+fn an_indexed_load_through_a_descriptor_not_modelled_writes_nothing() {
+    let swizzled = |wave: &mut Wave64| wave.sgprs[1] |= SWIZZLE_ENABLE;
+    let add_tid = |wave: &mut Wave64| wave.sgprs[3] |= ADD_TID_ENABLE;
+    let not_a_buffer = |wave: &mut Wave64| wave.sgprs[3] |= TYPE_BITS;
+    let unchanged = |_: &mut Wave64| {};
+    // Lane 0's x channel selects 1; lane 63 is out of range.
+    let selects_one = |wave: &mut Wave64| wave.sgprs[3] = wave.sgprs[3] & !SELECT_MASK | SELECT_ONE;
+    let past_memory = |wave: &mut Wave64| {
+        wave.sgprs[2] = u32::MAX;
+        wave.set_vgpr(1, 63, MEMORY_DWORDS * DWORD_BYTES as u32 / RECORD);
+    };
+    type Case = (&'static str, u32, u32, fn(&mut Wave64), Refusal);
+    let cases: [Case; 9] = [
+        ("swizzled", RECORD, 1, swizzled, SWIZZLED),
+        ("thread id", RECORD, 1, add_tid, ADD_TID),
+        ("not a buffer", RECORD, 1, not_a_buffer, DESCRIPTOR),
+        ("OOB_SELECT 2", RECORD, 2, unchanged, OOB_MODE),
+        ("OOB_SELECT 3 with a stride", RECORD, 3, unchanged, OOB_MODE),
+        // 6 bytes: the second dword, bytes 4 to 8, straddles the bound.
+        (
+            "OOB_SELECT 3, straddling",
+            0,
+            3,
+            |wave| wave.sgprs[2] = 6,
+            STRADDLES,
+        ),
+        (
+            "out of range, selecting 1",
+            RECORD,
+            1,
+            selects_one,
+            SELECTS_ONE,
+        ),
+        ("past the memory", RECORD, 1, past_memory, NOT_GIVEN),
+        // Swizzle is named before the thread id.
+        (
+            "swizzled and thread id",
+            RECORD,
+            1,
+            |wave| {
+                wave.sgprs[1] |= SWIZZLE_ENABLE;
+                wave.sgprs[3] |= ADD_TID_ENABLE;
+            },
+            SWIZZLED,
+        ),
+    ];
+    for (what, stride, oob_select, change, want) in cases {
+        let mut wave = indexed_wave(stride, oob_select, |_| 0);
+        change(&mut wave);
+        let before = (snapshot(&wave), low_vgprs(&wave));
+        assert_eq!(
+            refusal(run(&mut wave, &[LOAD_IDX_X4, ENDPGM])),
+            want,
+            "{what}"
+        );
+        assert!(
+            (snapshot(&wave), low_vgprs(&wave)) == before,
+            "{what} wrote"
+        );
+        // With no lane active nothing is read, the descriptor included.
+        wave.exec = 0;
+        run(&mut wave, &[LOAD_IDX_X4, ENDPGM]).unwrap();
+    }
+
+    // A channel select of 1 is read only where a dword is out of range.
+    let mut wave = indexed_wave(RECORD, 1, |_| 0);
+    selects_one(&mut wave);
+    wave.exec &= !(1 << 63);
+    run(&mut wave, &[LOAD_IDX_X4, ENDPGM]).unwrap();
+    assert_eq!(wave.vgpr(4, 0), at_byte(0));
 }
 
 // --- A wave launched with only some lanes ----------------------------------
