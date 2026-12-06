@@ -121,28 +121,46 @@ impl Block {
     }
 }
 
-/// The chunk's blocks whose index codes are known (no index chain from
-/// before the chunk), rebuilt with the window at zero.
-pub fn blocks(lanes: &LaneOutput) -> Vec<Block> {
+/// Every block of the chunk, rebuilt with the window at zero, and whether
+/// its index codes are known (no index chain from before the chunk; where
+/// they are not, `codes` means nothing).
+pub fn all_blocks(lanes: &LaneOutput) -> Vec<(Block, bool)> {
     let out = rebuilt(Mode::Bc1, lanes);
     let roots = tree_roots(Mode::Bc1, lanes);
-    let mut known = Vec::with_capacity(roots.len());
-    let mut v = Vec::with_capacity(roots.len());
+    let mut v: Vec<(Block, bool)> = Vec::with_capacity(roots.len());
     for (i, root) in roots.iter().enumerate() {
         let (_, x) = format::block_references(Mode::Bc1, lanes, i);
-        let k = x == 0 || (x <= i && known[i - x]);
-        known.push(k);
-        if !k {
-            continue;
-        }
+        let known = x == 0 || (x <= i && v[i - x].1);
         let b = &out[8 * i..8 * i + 8];
-        v.push(Block {
+        let block = Block {
             slot: root[0],
             f: unpack_colour(b).map(usize::from),
             codes: colour(b).1 as usize,
-        });
+        };
+        v.push((block, known));
     }
     v
+}
+
+/// The chunk's blocks whose index codes are known, rebuilt with the window
+/// at zero.
+pub fn blocks(lanes: &LaneOutput) -> Vec<Block> {
+    all_blocks(lanes)
+        .into_iter()
+        .filter_map(|(b, known)| known.then_some(b))
+        .collect()
+}
+
+/// The seed's value of each slot whose differences no block rules out (no
+/// block of code 3 with another code has them), over both halves; None for
+/// the rest.
+pub fn trusted(p1: &Pass1, seed: &Window) -> Vec<Option<[usize; 6]>> {
+    (0..WINDOW_SLOTS)
+        .map(|s| {
+            let ruled_out = p1.counts(s, &[0, 1], pack(seed_delta(&seed.slots[s])))[1] != 0;
+            (seed.fitted[s] && !ruled_out).then(|| seed.slots[s].map(usize::from))
+        })
+        .collect()
 }
 
 /// Pass 1: the order of table-free blocks, and the slots' difference votes.
@@ -216,7 +234,7 @@ impl Pass1 {
 
     /// The blocks of only code 0 and of code 3 with another code that have
     /// the packed differences `k` in slot `s` over `halves`.
-    fn counts(&self, s: usize, halves: &[usize], k: usize) -> [u64; 2] {
+    pub(crate) fn counts(&self, s: usize, halves: &[usize], k: usize) -> [u64; 2] {
         let mut n = [0u64; 2];
         for &h in halves {
             if let Some(t) = self.votes[s][h].get(k) {

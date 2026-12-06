@@ -13,7 +13,9 @@
 //! a clean-room fit of the format's tables can observe ([`census`]).
 //! `window` reads the BC1 chunks twice and refits the BC1 preset window
 //! from the encoder's endpoint order ([`window`]), and on the first read
-//! counts each slot's fields against table-free neighbours ([`smooth`]).
+//! counts each slot's fields against table-free neighbours ([`smooth`]),
+//! and on the second its endpoints' exact colour matches with known
+//! neighbours ([`exact`]).
 //!
 //! Clean room: the tool never loads the GPL-derived reference tables the
 //! plan replaces, or the crate loaders that read them, and
@@ -27,6 +29,7 @@
 mod anchors;
 mod census;
 mod conventions;
+mod exact;
 mod flat;
 mod smooth;
 mod spare;
@@ -186,9 +189,14 @@ fn window_of(root: &Path) -> Result<Value, String> {
     })?;
     let first = clock.elapsed().as_secs_f64();
     let mut p2 = window::Pass2::new(&p1, &seed);
-    each_bc1(&stores, |l, h| p2.add(l, h))?;
+    let mut exact = exact::Exact::new(window::trusted(&p1, &seed));
+    each_bc1(&stores, |l, h| {
+        p2.add(l, h);
+        exact.add(l, h);
+    })?;
     let mut report = window::report(&p1, &p2, &seed);
     report["smooth"] = smooth.report();
+    report["exact"] = exact.report();
     report["reading"] = json!({
         "stores": reading.stores,
         "refused": reading.refused,
@@ -542,6 +550,8 @@ mod tests {
         // Block 1 (zero endpoints) votes for slot 200 at zero.
         assert_eq!(r["smooth"][0]["slot"], 200);
         assert_eq!(r["smooth"][0]["halves"], json!([[0, 0, 0, 0, 0, 0], null]));
+        // Every pixel uses code 2, which shows no endpoint: no exact match.
+        assert_eq!(r["exact"], json!([]));
     }
 
     /// The clean room's guard: no source file of this tool may name the

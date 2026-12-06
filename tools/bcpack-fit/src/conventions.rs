@@ -252,7 +252,7 @@ pub(crate) fn rebuilt(mode: Mode, lanes: &LaneOutput) -> Vec<u8> {
     bcn::assemble(lanes, pair_tables(mode)).blocks
 }
 
-fn quads() -> &'static QuadTable {
+pub(crate) fn quads() -> &'static QuadTable {
     static Q: std::sync::OnceLock<QuadTable> = std::sync::OnceLock::new();
     Q.get_or_init(|| QuadTable::from_json(QUADS).expect("clean quad codebook"))
 }
