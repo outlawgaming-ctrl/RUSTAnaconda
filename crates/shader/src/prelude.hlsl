@@ -282,26 +282,37 @@ uint2 quad_mask(uint2 mask)
 }
 
 // 64-bit shifts by the low 6 bits of `amount`, as the hardware reads them.
+// The float helpers and what they call have one return each: FXC inlines
+// every call, and early returns made run 127's 17 inlined fused
+// multiply-adds take 18 s to compile.
 uint2 shift_left_64(uint2 value, uint amount)
 {
     amount &= 63u;
-    if (amount == 0u) { return value; }
-    if (amount < 32u)
+    uint2 shifted = uint2(0u, value.x << (amount - 32u));
+    if (amount == 0u)
     {
-        return uint2(value.x << amount, (value.y << amount) | (value.x >> (32u - amount)));
+        shifted = value;
     }
-    return uint2(0u, value.x << (amount - 32u));
+    else if (amount < 32u)
+    {
+        shifted = uint2(value.x << amount, (value.y << amount) | (value.x >> (32u - amount)));
+    }
+    return shifted;
 }
 
 uint2 shift_right_64(uint2 value, uint amount)
 {
     amount &= 63u;
-    if (amount == 0u) { return value; }
-    if (amount < 32u)
+    uint2 shifted = uint2(value.y >> (amount - 32u), 0u);
+    if (amount == 0u)
     {
-        return uint2((value.x >> amount) | (value.y << (32u - amount)), value.y >> amount);
+        shifted = value;
     }
-    return uint2(value.y >> (amount - 32u), 0u);
+    else if (amount < 32u)
+    {
+        shifted = uint2((value.x >> amount) | (value.y << (32u - amount)), value.y >> amount);
+    }
+    return shifted;
 }
 
 uint arithmetic_shift_right(uint value, uint amount)
@@ -765,12 +776,17 @@ uint shift_right_sticky(uint value, uint amount)
 
 uint2 shift_right_sticky_64(uint2 value, uint amount)
 {
-    if (amount == 0u) { return value; }
-    if (amount >= 64u) { return uint2(nonzero(value) ? 1u : 0u, 0u); }
-    uint2 shifted = shift_right_64(value, amount);
-    uint2 back = shift_left_64(shifted, amount);
+    // 63 for 64 and more: all but the top bit go, and the top bit is lost
+    // into the sticky bit with them.
+    uint2 shifted = shift_right_64(value, min(amount, 63u));
+    uint2 back = shift_left_64(shifted, min(amount, 63u));
     bool lost = back.x != value.x || back.y != value.y;
-    return uint2(shifted.x | (lost ? 1u : 0u), shifted.y);
+    uint2 sticky = uint2(shifted.x | (lost ? 1u : 0u), shifted.y);
+    if (amount >= 64u)
+    {
+        sticky = uint2(nonzero(value) ? 1u : 0u, 0u);
+    }
+    return sticky;
 }
 
 uint2 add_64(uint2 a, uint2 b)
@@ -824,7 +840,6 @@ static const uint FLOAT_ROUND_TIE = 1u << (FLOAT_ROUND_BITS - 1u);
 // whichever way the hardware would round it.
 uint float_round_pack(uint sign, int exponent, uint significand, out uint why)
 {
-    why = 0u;
     uint zeros = leading_zeros(significand);
     significand <<= zeros;
     // The leading one is bit 31: 24 bits are kept and the rest decide the
@@ -839,13 +854,11 @@ uint float_round_pack(uint sign, int exponent, uint significand, out uint why)
         kept = FLOAT_MIN_NORMAL;
         field += 1;
     }
-    if (field >= int(FLOAT_EXPONENT_MAX)) { return sign | FLOAT_INFINITY; }
-    if (field < 1 || (field == 1 && kept == FLOAT_MIN_NORMAL))
-    {
-        why = FLOAT_DENORMAL;
-        return 0u;
-    }
-    return sign | (uint(field) << FLOAT_FRACTION_BITS) | (kept & FLOAT_FRACTION);
+    bool infinite = field >= int(FLOAT_EXPONENT_MAX);
+    bool denormal = !infinite && (field < 1 || (field == 1 && kept == FLOAT_MIN_NORMAL));
+    why = denormal ? FLOAT_DENORMAL : 0u;
+    uint packed = sign | (uint(field) << FLOAT_FRACTION_BITS) | (kept & FLOAT_FRACTION);
+    return infinite ? sign | FLOAT_INFINITY : denormal ? 0u : packed;
 }
 
 // Bits a significand is moved up by before a sum, to keep what an
@@ -855,35 +868,51 @@ static const uint FLOAT_GUARD_BITS = 7u;
 uint float_add(uint a, uint b, out uint why)
 {
     why = float_admit(a, b, 0u);
-    if (why != 0u) { return 0u; }
-    if (float_is_infinite(a) || float_is_infinite(b))
+    uint result = 0u;
+    if (why != 0u)
+    {
+    }
+    else if (float_is_infinite(a) || float_is_infinite(b))
     {
         if (float_is_infinite(a) && float_is_infinite(b) && a != b)
         {
             why = FLOAT_NAN;
-            return 0u;
         }
-        return float_is_infinite(a) ? a : b;
+        else
+        {
+            result = float_is_infinite(a) ? a : b;
+        }
     }
     // A sum of zeros is -0 only when both are.
-    if (float_is_zero(a) && float_is_zero(b)) { return a & b; }
-    if (float_is_zero(a)) { return float_kept(b, why); }
-    if (float_is_zero(b)) { return float_kept(a, why); }
-    // The larger magnitude first: the result has its sign.
-    if (float_magnitude(a) < float_magnitude(b))
+    else if (float_is_zero(a) && float_is_zero(b))
     {
-        uint swapped = a;
-        a = b;
-        b = swapped;
+        result = a & b;
     }
-    uint larger = float_significand(a) << FLOAT_GUARD_BITS;
-    uint smaller = shift_right_sticky(float_significand(b) << FLOAT_GUARD_BITS,
-                                      float_exponent(a) - float_exponent(b));
-    uint sum = ((a ^ b) & FLOAT_SIGN) == 0u ? larger + smaller : larger - smaller;
-    // An exact zero difference is +0.
-    if (sum == 0u) { return 0u; }
-    int exponent = int(float_exponent(a)) - int(FLOAT_WHOLE + FLOAT_GUARD_BITS);
-    return float_round_pack(a & FLOAT_SIGN, exponent, sum, why);
+    else if (float_is_zero(a) || float_is_zero(b))
+    {
+        result = float_kept(float_is_zero(a) ? b : a, why);
+    }
+    else
+    {
+        // The larger magnitude first: the result has its sign.
+        if (float_magnitude(a) < float_magnitude(b))
+        {
+            uint swapped = a;
+            a = b;
+            b = swapped;
+        }
+        uint larger = float_significand(a) << FLOAT_GUARD_BITS;
+        uint smaller = shift_right_sticky(float_significand(b) << FLOAT_GUARD_BITS,
+                                          float_exponent(a) - float_exponent(b));
+        uint sum = ((a ^ b) & FLOAT_SIGN) == 0u ? larger + smaller : larger - smaller;
+        int exponent = int(float_exponent(a)) - int(FLOAT_WHOLE + FLOAT_GUARD_BITS);
+        // An exact zero difference is +0.
+        if (sum != 0u)
+        {
+            result = float_round_pack(a & FLOAT_SIGN, exponent, sum, why);
+        }
+    }
+    return result;
 }
 
 // Bits of a 48-bit product below its top 32.
@@ -892,21 +921,31 @@ static const uint PRODUCT_LOW_BITS = 16u;
 uint float_mul(uint a, uint b, out uint why)
 {
     why = float_admit(a, b, 0u);
-    if (why != 0u) { return 0u; }
     uint sign = (a ^ b) & FLOAT_SIGN;
     bool zero = float_is_zero(a) || float_is_zero(b);
-    if (float_is_infinite(a) || float_is_infinite(b))
+    uint result = 0u;
+    if (why != 0u)
     {
-        if (zero) { why = FLOAT_NAN; }
-        return sign | FLOAT_INFINITY;
     }
-    if (zero) { return sign; }
-    uint2 product = multiply_32(float_significand(a), float_significand(b));
-    // The top 32 of its 48 bits, the 16 below as the sticky bit.
-    uint significand = shift_right_sticky_64(product, PRODUCT_LOW_BITS).x;
-    int exponent = int(float_exponent(a)) + int(float_exponent(b))
-        - int(2u * FLOAT_WHOLE - PRODUCT_LOW_BITS);
-    return float_round_pack(sign, exponent, significand, why);
+    else if (float_is_infinite(a) || float_is_infinite(b))
+    {
+        why = zero ? FLOAT_NAN : 0u;
+        result = sign | FLOAT_INFINITY;
+    }
+    else if (zero)
+    {
+        result = sign;
+    }
+    else
+    {
+        uint2 product = multiply_32(float_significand(a), float_significand(b));
+        // The top 32 of its 48 bits, the 16 below as the sticky bit.
+        uint significand = shift_right_sticky_64(product, PRODUCT_LOW_BITS).x;
+        int exponent = int(float_exponent(a)) + int(float_exponent(b))
+            - int(2u * FLOAT_WHOLE - PRODUCT_LOW_BITS);
+        result = float_round_pack(sign, exponent, significand, why);
+    }
+    return result;
 }
 
 // Bits the product and the addend of a fused multiply-add are moved up by,
@@ -920,61 +959,76 @@ static const uint FMA_ADDEND_SHIFT = 39u;
 uint float_fma(uint a, uint b, uint c, out uint why)
 {
     why = float_admit(a, b, c);
-    if (why != 0u) { return 0u; }
     uint product_sign = (a ^ b) & FLOAT_SIGN;
     uint addend_sign = c & FLOAT_SIGN;
     bool zero = float_is_zero(a) || float_is_zero(b);
-    if (float_is_infinite(a) || float_is_infinite(b))
+    uint result = 0u;
+    if (why != 0u)
     {
-        if (zero || (float_is_infinite(c) && addend_sign != product_sign)) { why = FLOAT_NAN; }
-        return product_sign | FLOAT_INFINITY;
     }
-    if (float_is_infinite(c)) { return c; }
-    // A sum of zeros is -0 only when both are.
-    if (zero && float_is_zero(c)) { return product_sign & addend_sign; }
-    if (zero) { return float_kept(c, why); }
-    uint2 sum = shift_left_64(multiply_32(float_significand(a), float_significand(b)),
-                              FMA_PRODUCT_SHIFT);
-    int exponent = int(float_exponent(a)) + int(float_exponent(b))
-        - int(2u * FLOAT_WHOLE + FMA_PRODUCT_SHIFT);
-    uint sign = product_sign;
-    if (!float_is_zero(c))
+    else if (float_is_infinite(a) || float_is_infinite(b))
     {
-        uint2 product = sum;
-        // The significand moved up by FMA_ADDEND_SHIFT, 32 of it by place.
-        uint2 addend = uint2(0u, float_significand(c) << (FMA_ADDEND_SHIFT - 32u));
-        int addend_exponent = int(float_exponent(c)) - int(FLOAT_WHOLE + FMA_ADDEND_SHIFT);
-        if (exponent > addend_exponent)
+        why = zero || (float_is_infinite(c) && addend_sign != product_sign) ? FLOAT_NAN : 0u;
+        result = product_sign | FLOAT_INFINITY;
+    }
+    else if (float_is_infinite(c))
+    {
+        result = c;
+    }
+    // A sum of zeros is -0 only when both are.
+    else if (zero && float_is_zero(c))
+    {
+        result = product_sign & addend_sign;
+    }
+    else if (zero)
+    {
+        result = float_kept(c, why);
+    }
+    else
+    {
+        uint2 sum = shift_left_64(multiply_32(float_significand(a), float_significand(b)),
+                                  FMA_PRODUCT_SHIFT);
+        int exponent = int(float_exponent(a)) + int(float_exponent(b))
+            - int(2u * FLOAT_WHOLE + FMA_PRODUCT_SHIFT);
+        uint sign = product_sign;
+        if (!float_is_zero(c))
         {
-            addend = shift_right_sticky_64(addend, uint(exponent - addend_exponent));
-        }
-        else
-        {
-            product = shift_right_sticky_64(product, uint(addend_exponent - exponent));
-            exponent = addend_exponent;
-        }
-        if (product_sign == addend_sign)
-        {
-            sum = add_64(product, addend);
-        }
-        else if (less_64(product, addend))
-        {
-            sum = subtract_64(addend, product);
-            sign = addend_sign;
-        }
-        else
-        {
-            sum = subtract_64(product, addend);
+            // The significand moved up by FMA_ADDEND_SHIFT, 32 of it by place.
+            uint2 addend = uint2(0u, float_significand(c) << (FMA_ADDEND_SHIFT - 32u));
+            int addend_exponent = int(float_exponent(c)) - int(FLOAT_WHOLE + FMA_ADDEND_SHIFT);
+            // The lower of the two is shifted down to the other, by one call.
+            bool product_higher = exponent > addend_exponent;
+            uint2 higher = product_higher ? sum : addend;
+            uint2 lower = shift_right_sticky_64(product_higher ? addend : sum,
+                                                uint(abs(exponent - addend_exponent)));
+            uint2 product = product_higher ? higher : lower;
+            addend = product_higher ? lower : higher;
+            exponent = max(exponent, addend_exponent);
+            if (product_sign == addend_sign)
+            {
+                sum = add_64(product, addend);
+            }
+            else if (less_64(product, addend))
+            {
+                sum = subtract_64(addend, product);
+                sign = addend_sign;
+            }
+            else
+            {
+                sum = subtract_64(product, addend);
+            }
         }
         // An exact zero difference is +0.
-        if (!nonzero(sum)) { return 0u; }
+        if (nonzero(sum))
+        {
+            // The top 32 bits, the rest as the sticky bit.
+            uint zeros = sum.y == 0u ? 32u : leading_zeros(sum.y);
+            uint2 top = shift_left_64(sum, zeros);
+            uint sticky = sum.y == 0u ? 0u : (top.x != 0u ? 1u : 0u);
+            result = float_round_pack(sign, exponent + 32 - int(zeros), top.y | sticky, why);
+        }
     }
-    if (sum.y == 0u) { return float_round_pack(sign, exponent, sum.x, why); }
-    // The top 32 bits, the rest as the sticky bit.
-    uint zeros = leading_zeros(sum.y);
-    sum = shift_left_64(sum, zeros);
-    return float_round_pack(sign, exponent + 32 - int(zeros),
-                            sum.y | (sum.x != 0u ? 1u : 0u), why);
+    return result;
 }
 
 // Whether a and b are zeros of different sign.
