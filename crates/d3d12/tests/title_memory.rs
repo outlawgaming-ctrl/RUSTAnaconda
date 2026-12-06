@@ -357,11 +357,11 @@ fn a_freed_region_is_let_go_and_one_freed_in_part_opens_again() {
 
     // A page decommitted: the region stays mapped, closed, and refused
     // while it has a gap, as the device opens no heap over one.
-    heaps.release(base + PAGE as u64, PAGE as u64);
-    assert_eq!(heaps.opened(), 0);
     let gap = title.wrapping_byte_add(PAGE);
     // SAFETY: a page of the region above, no longer used.
-    unsafe { VirtualFree(gap, PAGE, MEM_DECOMMIT) }.unwrap();
+    let decommit = &mut || unsafe { VirtualFree(gap, PAGE, MEM_DECOMMIT) }.is_ok();
+    assert!(heaps.release(base + PAGE as u64, PAGE as u64, decommit));
+    assert_eq!(heaps.opened(), 0);
     let refused = heaps.use_at(base).unwrap_err();
     assert!(refused.contains("wholly committed"), "{refused}");
     // Committed again: its next use opens it over the pages it has now.
@@ -380,10 +380,13 @@ fn a_freed_region_is_let_go_and_one_freed_in_part_opens_again() {
     assert_eq!(gpu_read_at(&gpu, &buffer, 0, PAGE), &first[..]);
     drop(buffer);
 
+    // A free the host refuses leaves the region held, closed.
+    assert!(!heaps.release(base, 0, &mut || false));
+    assert_eq!((heaps.find(base).is_some(), heaps.opened()), (true, 0));
     // All of it freed: gone from the map, so a commit at the same address
-    // is mapped afresh, not refused as an overlap. The host pages stay, so
-    // no other allocation can take the address meanwhile.
-    heaps.release(base, 0);
+    // is mapped afresh, not refused as an overlap. The host's answer is
+    // faked, so no other allocation can take the address meanwhile.
+    assert!(heaps.release(base, 0, &mut || true));
     assert_eq!((heaps.find(base), heaps.opened()), (None, 0));
     heaps.commit(base, BYTES as u64).unwrap();
     assert!(heaps.use_at(base + 9).unwrap().is_some());
@@ -477,9 +480,12 @@ fn the_gpu_reads_a_physical_page_at_each_address_it_is_mapped_at() {
 
     // A scatter unmaps the slot at `b` and maps the page there again: the
     // GPU lets go first, so the new view is mapped afresh.
-    heaps.release(b as u64, PAGE as u64);
+    let unmap = &mut || {
+        unview(b);
+        true
+    };
+    assert!(heaps.release(b as u64, PAGE as u64, unmap));
     assert_eq!(heaps.find(b as u64), None);
-    unview(b);
     let b = view(section, b);
     heaps.commit(b as u64, PAGE as u64).unwrap();
     let (buffer, _) = heaps.use_at(b as u64).unwrap().unwrap();

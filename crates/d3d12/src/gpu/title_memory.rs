@@ -21,7 +21,7 @@ use crate::options::Opening;
 use anaconda_memory::list::replay::{refuse_all, Executed, Frame};
 use anaconda_memory::list::Recording;
 use anaconda_memory::{
-    freed, AddressMap, Descriptions, DrawPipeline, Freed, GpuMemory, Placement, ResourceId,
+    AddressMap, Descriptions, DrawPipeline, Freed, GpuMemory, Placement, ResourceId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
@@ -47,8 +47,8 @@ impl TitleMemory {
     ///
     /// # Safety
     ///
-    /// `address` must be the base of a whole `VirtualAlloc` region,
-    /// committed, that stays allocated while the result lives.
+    /// `address` must be the base of a whole allocation, committed whole,
+    /// that stays allocated while the result lives.
     pub unsafe fn open(
         device: &ID3D12Device,
         address: *const c_void,
@@ -167,36 +167,6 @@ impl Held {
             .expect("a mapped range names a held region");
         let buffer = region.buffer(device)?.clone();
         Ok(Some((buffer, region.base, region.len)))
-    }
-
-    /// Lets go of what freeing `len` bytes at `address` touches
-    /// ([`freed`]): a region freed whole leaves the map, and one freed in
-    /// part is closed, to open again over its pages on its next use.
-    fn release(&mut self, address: u64, len: u64) {
-        let end = if len == 0 {
-            address.saturating_add(1)
-        } else {
-            address.saturating_add(len)
-        };
-        // Regions never overlap, so those that reach `address` are the
-        // last ones starting before `end`.
-        let touched: Vec<(u64, Freed)> = self
-            .regions
-            .range(..end)
-            .rev()
-            .take_while(|(_, r)| r.base + r.len > address)
-            .map(|(&base, r)| (base, freed(base..base + r.len, address, len)))
-            .collect();
-        for (base, how) in touched {
-            match how {
-                Freed::Whole => {
-                    self.map.unmap(base);
-                    self.regions.remove(&base);
-                }
-                Freed::Part => self.close(base),
-                Freed::Untouched => {}
-            }
-        }
     }
 
     /// Closes the heap over the region at `base`, if open: its next use
@@ -423,9 +393,38 @@ impl GpuMemory for TitleHeaps {
         Ok(())
     }
 
-    fn release(&self, address: u64, len: u64) {
+    fn release(&self, address: u64, len: u64, free: &mut dyn FnMut() -> bool) -> bool {
+        // Most frees are of memory the GPU never held: no wait for it.
+        if self
+            .held
+            .lock()
+            .unwrap()
+            .map
+            .touched(address, len)
+            .is_empty()
+        {
+            return free();
+        }
+        // Idle (no GPU work uses a heap) and `held` (no draw opens one
+        // again) until the host has freed the pages.
         let _idle = self.idle();
-        self.held.lock().unwrap().release(address, len);
+        let mut held = self.held.lock().unwrap();
+        let touched = held.map.touched(address, len);
+        for &(base, _) in &touched {
+            held.close(base);
+        }
+        if !free() {
+            // Refused: every region keeps its pages, and opens again on its
+            // next use.
+            return false;
+        }
+        for (base, how) in touched {
+            if how == Freed::Whole {
+                held.map.unmap(base);
+                held.regions.remove(&base);
+            }
+        }
+        true
     }
 
     fn region(&self, address: u64) -> Option<(u64, u64)> {

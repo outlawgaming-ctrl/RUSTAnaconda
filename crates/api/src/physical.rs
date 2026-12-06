@@ -279,11 +279,8 @@ fn unmap(at: u64) -> bool {
     let Some(i) = range.single.iter().position(|&s| s == at) else {
         return false;
     };
-    if super::xmem::gpu_visible(range.protection) {
-        // The view is its own allocation: the GPU lets go of all of it.
-        with_run(|r| super::xmem::release(r, at, PAGE));
-    }
-    if !os::unmap(at) {
+    // The view is its own allocation: the GPU lets go of all of it.
+    if !super::xmem::free(at, PAGE, || os::unmap(at)) {
         return false;
     }
     range.single.swap_remove(i);

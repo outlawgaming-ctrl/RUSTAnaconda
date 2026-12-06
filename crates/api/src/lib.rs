@@ -408,7 +408,6 @@ fn rule(dll: &str) -> Option<&'static Rule> {
 }
 
 /// The host DLL that serves imports from `dll` (any case), if any.
-#[cfg_attr(not(windows), allow(dead_code))] // used by the Windows modules
 fn host_dll(dll: &str) -> Option<&'static str> {
     rule(dll).map(|r| r.host)
 }

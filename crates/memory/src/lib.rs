@@ -69,14 +69,16 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
     /// resource, mapped in the run's address map, or says why not.
     fn commit(&self, address: u64, len: u64) -> Result<(), String>;
 
-    /// Lets go of the title memory about to be freed, decommitted or
-    /// unmapped: the `len` bytes at `address`, or with `len` 0 the whole
-    /// allocation that starts there, as the host's `VirtualFree` takes them
-    /// ([`freed`]). Called before the host frees them, so no GPU resource
-    /// stays over pages that are gone and a later commit there is mapped
-    /// afresh.
-    fn release(&self, address: u64, len: u64) {
+    /// Frees title memory with `free`, the host's free, decommit or unmap
+    /// of the `len` bytes at `address` (with `len` 0 the whole allocation
+    /// that starts there, as the host's `VirtualFree` takes them,
+    /// [`freed`]), and gives its answer. No GPU resource stays open over
+    /// the pages, or opens again over them, while they go; a region freed
+    /// whole leaves the map once `free` succeeds, so a later commit there
+    /// is mapped afresh.
+    fn release(&self, address: u64, len: u64, free: &mut dyn FnMut() -> bool) -> bool {
         let _ = (address, len);
+        free()
     }
 
     /// The base and length of the committed region that holds `address`,
@@ -262,6 +264,21 @@ impl AddressMap {
             .map(|(&s, m)| s..m.end)
     }
 
+    /// The ranges that freeing `len` bytes at `address` reaches
+    /// ([`freed`]), by first address, and how each is freed.
+    pub fn touched(&self, address: u64, len: u64) -> Vec<(u64, Freed)> {
+        let end = address.saturating_add(len.max(1));
+        // Ranges never overlap, so those that reach `address` are the last
+        // ones starting before `end`.
+        self.ranges
+            .range(..end)
+            .rev()
+            .take_while(|(_, m)| m.end > address)
+            .map(|(&start, m)| (start, freed(start..m.end, address, len)))
+            .filter(|&(_, how)| how != Freed::Untouched)
+            .collect()
+    }
+
     /// How many ranges are mapped.
     pub fn len(&self) -> usize {
         self.ranges.len()
@@ -289,8 +306,11 @@ pub enum Freed {
 /// as the host's `VirtualFree` takes a size of 0.
 pub fn freed(region: Range<u64>, address: u64, len: u64) -> Freed {
     if len == 0 {
+        // Inside it, the host refuses such a free; closing over it is safe.
         return if region.start == address {
             Freed::Whole
+        } else if region.contains(&address) {
+            Freed::Part
         } else {
             Freed::Untouched
         };
@@ -422,7 +442,8 @@ mod tests {
         let region = 0x10_0000..0x10_4000;
         // A size of 0 frees the whole allocation at its start, only there.
         assert_eq!(freed(region.clone(), 0x10_0000, 0), Freed::Whole);
-        assert_eq!(freed(region.clone(), 0x10_1000, 0), Freed::Untouched);
+        assert_eq!(freed(region.clone(), 0x10_1000, 0), Freed::Part);
+        assert_eq!(freed(region.clone(), 0x10_4000, 0), Freed::Untouched);
         // Exactly, and from around it.
         assert_eq!(freed(region.clone(), 0x10_0000, 4 * PAGE), Freed::Whole);
         assert_eq!(freed(region.clone(), 0xf_0000, 0x20_0000), Freed::Whole);
@@ -435,5 +456,25 @@ mod tests {
         assert_eq!(freed(region.clone(), 0x10_4000, PAGE), Freed::Untouched);
         // A size that runs past the address space still frees to its end.
         assert_eq!(freed(region, 0x10_2000, u64::MAX), Freed::Part);
+    }
+
+    #[test]
+    fn a_free_finds_each_mapped_range_it_reaches() {
+        let mut m = AddressMap::new();
+        m.map(0x10_0000, 4 * PAGE, A, 0).unwrap();
+        m.map(0x10_4000, 4 * PAGE, B, 0).unwrap();
+        m.map(0x20_0000, PAGE, A, 0).unwrap();
+        // Across the seam of two ranges: the tail of one, all of the next.
+        assert_eq!(
+            m.touched(0x10_3000, 5 * PAGE),
+            [(0x10_4000, Freed::Whole), (0x10_0000, Freed::Part)]
+        );
+        // A size of 0 at a range's start, inside one, and between them.
+        assert_eq!(m.touched(0x20_0000, 0), [(0x20_0000, Freed::Whole)]);
+        assert_eq!(m.touched(0x10_1000, 0), [(0x10_0000, Freed::Part)]);
+        assert!(m.touched(0x10_8000, 0).is_empty());
+        assert!(m.touched(0x10_8000, 0x10_0000 - 0x8000).is_empty());
+        // To the end of the address space.
+        assert_eq!(m.touched(0x20_0000, u64::MAX), [(0x20_0000, Freed::Whole)]);
     }
 }
