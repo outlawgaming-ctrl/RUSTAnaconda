@@ -72,8 +72,8 @@ use anaconda_memory::list::barrier::{
 use anaconda_memory::list::replay::{Barrier, Draw, Unresolved};
 use anaconda_memory::list::resolve::{
     fetch_assumed_line, fetch_buffer, fetch_view, image_address, launch_sgprs, low_window,
-    made_line, memory_address, placeholder, region_refusal, resource_description, stops_reached,
-    target_refusal, vertex_line, DrawFacts,
+    made_line, memory_address, placeholder, probe_line, region_refusal, resource_description,
+    stops_reached, target_refusal, vertex_line, DrawFacts, ProbedImage,
 };
 use anaconda_memory::list::shader_view::{image_base, sampled};
 use anaconda_memory::list::target::{
@@ -183,6 +183,13 @@ struct Inner {
     /// Each sampled texture's SRV slot in the image heap, by texture and
     /// view format.
     srvs: HashMap<(TextureKey, u32), u32>,
+    /// Made draws still to probe (`ANACONDA_DRAW_PROBE`), and how many
+    /// were.
+    probes_left: u64,
+    probed: u64,
+    /// While draws are still probed: the base address the last filled
+    /// draw's T# names and whether its texture was written, for its probe.
+    last_image: Option<(u64, bool)>,
 }
 
 /// A persistent mapped buffer handed out in pieces.
@@ -333,6 +340,9 @@ impl DrawResolver {
                 by_address: HashMap::new(),
                 written: HashSet::new(),
                 srvs: HashMap::new(),
+                probes_left: 0,
+                probed: 0,
+                last_image: None,
             }),
         })
     }
@@ -345,6 +355,12 @@ impl DrawResolver {
     /// `Hatch::PlaceholderTexture`.
     pub fn fill_placeholders(&self) {
         self.inner.lock().unwrap().fill = true;
+    }
+
+    /// Probes the first `count` made draws (`ANACONDA_DRAW_PROBE`):
+    /// [`Resolve::probe`].
+    pub fn probe_draws(&self, count: u64) {
+        self.inner.lock().unwrap().probes_left = count;
     }
 
     /// The host texture made for the title's target resource `resource`,
@@ -360,14 +376,7 @@ impl DrawResolver {
     pub fn shown(&self) -> Option<(ID3D12Resource, D3D12_RESOURCE_STATES)> {
         let inner = self.inner.lock().unwrap();
         let key = inner.shown?;
-        // Its state is the resource's only while it is the resource's one
-        // texture (see `resource`).
-        if inner.made_for(key.0) != 1 {
-            return None;
-        }
-        let texture = inner.textures.get(&key)?.clone()?;
-        let state = *inner.states.get(&key.0)?;
-        Some((texture, D3D12_RESOURCE_STATES(state as i32)))
+        inner.texture_in(key)
     }
 
     /// The descriptor of `target`'s view, made with its texture at first
@@ -467,13 +476,7 @@ impl DrawResolver {
             .ok_or_else(|| format!("the target at {named:#x} has no host texture"))?;
         let format = sampled(words, named, &key.1)
             .map_err(|why| format!("the T# at {at:#x} for {named:#x}: {why}"))?;
-        // The state is the resource's only while it has one texture (see
-        // `resource`).
-        let state = inner
-            .states
-            .get(&key.0)
-            .copied()
-            .filter(|_| inner.made_for(key.0) == 1);
+        let state = inner.state_of(key);
         if !state.is_some_and(|state| state & STATE_PIXEL_SHADER_RESOURCE != 0) {
             return Err(format!(
                 "the target at {named:#x} is in state {state:#x?}, which a pixel shader cannot read"
@@ -629,6 +632,20 @@ impl Inner {
             .keys()
             .filter(|(r, ..)| *r == resource)
             .count()
+    }
+
+    /// The legacy state `key`'s texture is in: its resource's, only while
+    /// it is that resource's one texture (see `resource`).
+    fn state_of(&self, key: TextureKey) -> Option<u32> {
+        let state = self.states.get(&key.0).copied();
+        state.filter(|_| self.made_for(key.0) == 1)
+    }
+
+    /// `key`'s texture and the legacy state it is in, when both are known.
+    fn texture_in(&self, key: TextureKey) -> Option<(ID3D12Resource, D3D12_RESOURCE_STATES)> {
+        let texture = self.textures.get(&key)?.clone()?;
+        let state = self.state_of(key)?;
+        Some((texture, D3D12_RESOURCE_STATES(state as i32)))
     }
 
     /// `made`'s value, or `None` with its error logged the first time.
@@ -1040,6 +1057,9 @@ impl Resolve for DrawResolver {
             stop_slots: facts.stop_slots,
             stop_names: facts.stop_names.clone(),
         });
+        if inner.probes_left != 0 {
+            inner.last_image = image.map(|(words, _, written)| (image_base(words), written));
+        }
         inner.shown = draw.targets.first().map(texture_key);
         inner.written.extend(draw.targets.iter().map(texture_key));
         let placeholder = placeholder(&facts, draw);
@@ -1074,6 +1094,64 @@ impl Resolve for DrawResolver {
 
     fn image_heap(&self) -> Option<ID3D12DescriptorHeap> {
         Some(self.images.clone())
+    }
+
+    fn probe(&self, draw: &Draw) -> Option<replay::Probe> {
+        let n = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.probes_left == 0 {
+                return None;
+            }
+            inner.probes_left -= 1;
+            inner.probed += 1;
+            inner.probed
+        };
+        // The pipeline was asked for before the draw was made. Taken with
+        // the inner lock released, as `arguments` takes them.
+        let Some(blend) = self
+            .draws
+            .lock()
+            .unwrap()
+            .facts(draw.description)
+            .map(|f| f.blend)
+        else {
+            eprintln!(
+                "[graphics] resolve: description {}: probe {n}: no draw facts",
+                draw.description
+            );
+            return None;
+        };
+        let mut inner = self.inner.lock().unwrap();
+        let mut textures = Vec::new();
+        for target in &draw.targets {
+            let what = format!("target {:#x}", target.view.resource);
+            match inner.texture_in(texture_key(target)) {
+                Some((texture, state)) => textures.push((what, texture, state)),
+                None => eprintln!(
+                    "[graphics] resolve: description {}: probe {n}: {what}: no texture in a known state",
+                    draw.description
+                ),
+            }
+        }
+        let image = inner.last_image.take().map(|(base, written)| {
+            // `image` found this key for the draw just made.
+            let key = inner.by_address.get(&base).copied();
+            let what = format!("sampled {base:#x}");
+            match key.and_then(|key| inner.texture_in(key)) {
+                Some((texture, state)) => textures.push((what, texture, state)),
+                None => eprintln!(
+                    "[graphics] resolve: description {}: probe {n}: {what}: no texture in a known state",
+                    draw.description
+                ),
+            }
+            ProbedImage {
+                base,
+                resource: key.map_or(0, |key| key.0),
+                written,
+            }
+        });
+        let line = probe_line(n, draw, &blend, image);
+        Some(replay::Probe { n, line, textures })
     }
 
     fn ran(&self) -> u64 {

@@ -22,6 +22,8 @@ pub const DRAW_REPLAY_SWITCH: &str = "ANACONDA_DRAW_REPLAY";
 pub const DRAW_RESOLVE_SWITCH: &str = "ANACONDA_DRAW_RESOLVE";
 /// Switch filling placeholder targets with magenta before their first draw.
 pub const PLACEHOLDER_FILL_SWITCH: &str = "ANACONDA_PLACEHOLDER_FILL";
+/// Switch naming how many made draws are probed.
+pub const DRAW_PROBE_SWITCH: &str = "ANACONDA_DRAW_PROBE";
 
 /// How frames reach the window, from [`PRESENTER_SWITCH`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +111,8 @@ pub struct Options {
     /// Whether placeholder targets are filled before their first draw,
     /// from [`PLACEHOLDER_FILL_SWITCH`].
     pub placeholder_fill: bool,
+    /// How many made draws are probed, from [`DRAW_PROBE_SWITCH`]; 0, none.
+    pub draw_probe: u64,
 }
 
 impl Options {
@@ -132,6 +136,7 @@ impl Options {
             draw_replay: switches.flag(DRAW_REPLAY_SWITCH),
             draw_resolve: resolved(switches)?,
             placeholder_fill: switches.flag(PLACEHOLDER_FILL_SWITCH),
+            draw_probe: switches.count(DRAW_PROBE_SWITCH),
         })
     }
 }
@@ -217,6 +222,7 @@ mod tests {
                 draw_replay: false,
                 draw_resolve: BTreeSet::new(),
                 placeholder_fill: false,
+                draw_probe: 0,
             })
         );
     }
@@ -232,6 +238,7 @@ mod tests {
             (DRAW_REPLAY_SWITCH, "1"),
             (DRAW_RESOLVE_SWITCH, "3, 50450"),
             (PLACEHOLDER_FILL_SWITCH, "1"),
+            (DRAW_PROBE_SWITCH, "8"),
         ]);
         assert_eq!(
             Options::from_switches(&s),
@@ -244,6 +251,7 @@ mod tests {
                 draw_replay: true,
                 draw_resolve: BTreeSet::from([3, 50450]),
                 placeholder_fill: true,
+                draw_probe: 8,
             })
         );
     }
@@ -293,6 +301,27 @@ mod tests {
         assert!(matches!(
             switch.map(|s| s.kind),
             Some(Kind::Compare { delete_in_step: 3 })
+        ));
+    }
+
+    #[test]
+    fn draw_probe_is_a_debug_count_off_when_empty_or_zero() {
+        let probe = |value: &str| {
+            Switches::from_vars(
+                REGISTRY,
+                [(DRAW_PROBE_SWITCH.to_string(), value.to_string())],
+            )
+            .map(|s| s.count(DRAW_PROBE_SWITCH))
+        };
+        assert_eq!(probe(""), Ok(0));
+        assert_eq!(probe("0"), Ok(0));
+        assert_eq!(probe("8"), Ok(8));
+        assert!(probe("eight").is_err());
+        assert!(probe("-1").is_err());
+        let switch = REGISTRY.iter().find(|s| s.name == DRAW_PROBE_SWITCH);
+        assert!(matches!(
+            switch.map(|s| (s.kind, s.default)),
+            Some((Kind::Debug, SwitchDefault::Count(0)))
         ));
     }
 

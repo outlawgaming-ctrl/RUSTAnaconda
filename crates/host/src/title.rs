@@ -131,6 +131,9 @@ fn title_gpu(
                 if let Some(resolver) = heaps.resolver().filter(|_| options.placeholder_fill) {
                     resolver.fill_placeholders();
                 }
+                if let Some(resolver) = heaps.resolver().filter(|_| options.draw_probe != 0) {
+                    resolver.probe_draws(options.draw_probe);
+                }
                 heaps
             }
             (true, true) => heaps.with_draw_replay(gpu, Box::new(Unproven))?,

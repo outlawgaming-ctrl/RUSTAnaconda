@@ -208,6 +208,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "1: with ANACONDA_DRAW_RESOLVE, a placeholder render target (its earlier contents not carried) is filled with opaque magenta before the first draw made on it in each execute, so a capture shows which pixels the draws wrote. Counted with those draws as Hatch::PlaceholderTexture. Deleted when target contents are carried.",
     },
     Switch {
+        name: "ANACONDA_DRAW_PROBE",
+        kind: Kind::Debug,
+        default: Default::Count(0),
+        doc: "With ANACONDA_DRAW_RESOLVE, the number of made draws to probe: for each of the first that many, log one line on its targets (format, size), the blend state its host pipeline sets and, for a draw that samples, the T# base, the host texture it bound and whether a made draw wrote it; then copy five texels (centre and quarters) of each target and of the sampled texture right after the draw and log their raw bytes. Evidence only: what is drawn does not change. 0: off.",
+    },
+    Switch {
         name: "ANACONDA_LIST_UNMARKED",
         kind: Kind::Hatch { delete_in_step: 3 },
         default: Default::Text(""),

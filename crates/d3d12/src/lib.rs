@@ -95,6 +95,7 @@ mod tests {
             draw_replay: false,
             draw_resolve: Default::default(),
             placeholder_fill: false,
+            draw_probe: 0,
         }
     }
 
