@@ -209,6 +209,30 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   RADV's `src/amd/vulkan/radv_image_view.c` at the same tag. They name the
   fields `crates/wave` decodes in `image.rs` (image sample plan PR 2).
   No Mesa code or file is copied into this repository.
+- Use: for the bilinear and anisotropy gate in `crates/wave/src/image.rs`,
+  read on `main` on 2026-12-06: the sampler fields `ANISO_THRESHOLD`,
+  `ANISO_BIAS` and `ANISO_OVERRIDE` (`gfx10-rsrc.json`), the values of
+  `SQ_TEX_XY_FILTER` and `SQ_TEX_MIP_FILTER` (`gfx9.json`), that
+  `src/amd/common/ac_descriptors.c` leaves `ANISO_OVERRIDE` clear by
+  default (anisotropy kept on single-level images), that
+  `src/amd/vulkan/radv_sampler.c` picks `ANISO_BILINEAR` for a linear
+  filter whenever anisotropy is above 1x, and the quad lanes coarse
+  derivatives subtract (lane 1 less lane 0 along x, lane 2 less lane 0
+  along y) from `ac_build_ddxy` in `src/amd/llvm/ac_llvm_build.c`. No Mesa
+  code or file is copied into this repository.
+
+## Direct3D 11.3 functional specification (reference only)
+
+- Document: `d3d/archive/D3D11_3_FunctionalSpec.htm` as
+  https://microsoft.github.io/DirectX-Specs/ serves it, fetched 2026-12-06
+  (SHA-256
+  `b3eeee598d3d0737f6aaff7121cd0fff9a2265e35b682ab7f6e62b4b45f476f9`).
+- Use: the rules `crates/wave/src/image.rs` follows for a bilinear sample
+  and its footprint: linear sample addressing (§7.18.8), the float to
+  fixed point conversion (§3.2.4.1), 8 bits of subtexel precision
+  (§7.18.16.1), mipmap selection (§7.18.10), the anisotropic ratio
+  (§7.18.11) and the sampling invariants (§7.18.16.3). Only behaviour was
+  read; no text or code is copied into this repository.
 
 ## Khronos ARB_texture_compression_bptc specification (reference only)
 
