@@ -285,7 +285,9 @@ impl Wave64 {
                     let value = match input.format {
                         Format::Float32 { .. } => dword(c)?,
                         Format::Unorm8x4 => unorm8((dword(0)? >> (u32::from(c) * u8::BITS)) as u8),
-                        Format::Uint8x4 => (dword(0)? >> (u32::from(c) * u8::BITS)) & 0xff,
+                        Format::Uint8x4 => {
+                            u32::from((dword(0)? >> (u32::from(c) * u8::BITS)) as u8)
+                        }
                     };
                     fetched.push((input.first_vgpr + c, lane, value));
                 }

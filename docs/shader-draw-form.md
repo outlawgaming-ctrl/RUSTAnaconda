@@ -161,8 +161,8 @@ would write it anywhere but SGPRs or `null` is refused, and a call to
 (`CALL_LITERAL`): the ISA guide's words and pseudo-code disagree on where
 its return address is. The interpreter has no provenance, so a
 token read as a number is not refused there. Behind the vertex fetch the
-scan behind the call refuses every read of the pair (`LinkRead`, §10,
-vertex fetch 3). Until the call lowering, the lowering
+scan behind the call refuses a read of the pair before every path has
+written it (`LinkRead`, §10, vertex fetch 3, narrowed in 6c). Until the call lowering, the lowering
 links no callee: every call stops with `NO_CALLEE` and every
 `s_setpc_b64` with `CODE_NOT_GIVEN`. The one exception is a vertex
 program lowered with a fetch plan (vertex fetch 6b, §4 vertex inputs):
@@ -294,7 +294,7 @@ compiled, not run here; they run on Windows CI. Not run in the game.
   fetch 2a: compiled and unit tested, and the game census counts its
   refusals). `input::plan` joins the record to the pipeline's input
   layout by semantic name, without case, and index (vertex fetch 2b),
-  for formats 6, 16 and 28 on one slot at offsets that are multiples of
+  for formats 6, 16, 28 and 30 (6c, from run 116) on one slot at offsets that are multiples of
   4, and refuses by name otherwise. Compiled and unit tested, not run in
   the game.
 - **Vertex fetch (vertex fetch 6b, lowering built; no run passes a layout
@@ -307,7 +307,7 @@ compiled, not run here; they run on Windows CI. Not run in the game.
   header (§9.6), each used component written to its VGPR (v4 on, as the
   record says; the others keep their launch value), a float as it is and
   a normalised byte through a table of the interpreter's 256 bit patterns,
-  so no float arithmetic runs in HLSL. Then the link token goes to s[4:5]
+  so no float arithmetic runs in HLSL, and an unsigned byte zero-extended. Then the link token goes to s[4:5]
   and the wave goes on at dword 1. A lane whose index is past the
   buffer's last vertex stops the wave with `FETCH_RANGE`, a dword not
   given with `NOT_GIVEN`, and, in a wave launched with lane 0 alone, a
@@ -1639,7 +1639,7 @@ The line, with each part after the first left out when it holds nothing:
   (`input::behind_call`) walks what lowering reaches from the call's
   return point: from each case that does not stop every wave to its
   successors. It counts `LinkRead xN` (an instruction that reads s4 or
-  s5, a read after a write too, or is an `s_setpc_b64`) and
+  s5 before some path has written it, or is an `s_setpc_b64`) and
   `LinkUnchecked xN` (an `s_movrel*` or `v_movrel*`, whose registers an
   index in M0 names), then `FetchReads` with the registers that some path
   may read before it writes them: VCC, SCC, M0, s0-s3, s6, s7, and the
