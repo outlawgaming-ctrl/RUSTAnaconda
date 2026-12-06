@@ -732,7 +732,14 @@ mod pad {
         if presses.is_empty() {
             return 0;
         }
-        held(presses, super::since_create())
+        let seconds = super::since_create();
+        let now = held(presses, seconds);
+        // Logged on each change, so a run's captures can be matched to its presses.
+        static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LAST.swap(now, std::sync::atomic::Ordering::Relaxed) != now {
+            eprintln!("[input] {seconds:.2} s after the input object: scripted buttons {now:#x}");
+        }
+        now
     }
 
     /// The controller, the keyboard and the script now.
@@ -855,7 +862,9 @@ extern "win64" fn game_input_create(out: *mut *const Input) -> u32 {
     if out.is_null() {
         return E_POINTER;
     }
-    CREATED.get_or_init(Instant::now);
+    if CREATED.set(Instant::now()).is_ok() {
+        eprintln!("[input] the title created its input object; scripted presses count from here");
+    }
     with_run(|r| r.hatches.add(Hatch::InputNotServed));
     // SAFETY: the title's out-pointer.
     unsafe { *out = &OBJECT };
