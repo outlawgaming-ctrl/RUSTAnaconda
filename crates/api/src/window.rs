@@ -3,7 +3,9 @@
 //! window: every show command that would activate it is changed to its
 //! no-activate form, and each window is made `WS_EX_NOACTIVATE`. A run in
 //! the background must never take the owner's focus (owner, 2026-12-06),
-//! and the title's window only needs to exist and pump messages.
+//! and the title's window only needs to exist and pump messages. With
+//! `ANACONDA_WINDOW_FOCUS=1` both pass through unchanged, for a person
+//! working in the window.
 
 use anaconda_native::HostTable;
 use std::sync::OnceLock;
@@ -104,11 +106,17 @@ extern "win64" fn create(
 }
 
 /// Serves the title's `ShowWindow` and `CreateWindowExA` imports, over the
-/// forwards to the host's.
+/// forwards to the host's, unless `ANACONDA_WINDOW_FOCUS` is set.
 pub(crate) fn serve<'a>(
     table: &mut HostTable,
     dlls: impl IntoIterator<Item = &'a anaconda_loader::imports::ImportDll>,
 ) {
+    let focus = anaconda_switch::Switches::from_env()
+        .map(|s| s.flag("ANACONDA_WINDOW_FOCUS"))
+        .unwrap_or(false);
+    if focus {
+        return;
+    }
     for slot in anaconda_loader::imports::slots(dlls) {
         if slot.name.ends_with("!ShowWindow") {
             // SAFETY: the export's signature, register arguments only; it
