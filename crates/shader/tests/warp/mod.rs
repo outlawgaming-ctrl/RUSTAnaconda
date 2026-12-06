@@ -21,6 +21,7 @@ use anaconda_shader::{
     PIXEL_PROFILE, PROFILE, VERTEX_PROFILE,
 };
 use anaconda_wave::export::ColourFormat;
+use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -55,19 +56,52 @@ fn turn() -> MutexGuard<'static, ()> {
     WARP_TURN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The corpus's programs are checked in this many parts, each a test of
+/// its own, so that a runner that gives each test a process (CI runs
+/// cargo-nextest on Windows) runs them on WARP side by side; in one process
+/// the parts take turns.
+const PARTS: usize = 4;
+
 #[test]
-fn every_program_leaves_each_wave_as_the_interpreter_does() {
+fn every_program_of_part_0_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(0);
+}
+
+#[test]
+fn every_program_of_part_1_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(1);
+}
+
+#[test]
+fn every_program_of_part_2_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(2);
+}
+
+#[test]
+fn every_program_of_part_3_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(3);
+}
+
+/// Every [`PARTS`]th program of the corpus from the `part`th compiles in
+/// each entry and leaves each wave as the interpreter does.
+fn every_program_of_part_leaves_each_wave_as_the_interpreter_does(part: usize) {
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
     let root = root_signature(&gpu);
+    let programs: Vec<Vec<u32>> = corpus::programs()
+        .into_iter()
+        .skip(part)
+        .step_by(PARTS)
+        .collect();
     // Every shader the host's compiler refuses, before any is run: one run
     // of the test names them all. Each program is compiled as the wave
     // form, and the draw form in all three of its entries.
+    let mut compiled = Compiled::default();
     let mut refused = Vec::new();
     let mut times: Vec<Timed> = Vec::new();
-    for program in &corpus::programs() {
+    for program in &programs {
         let whole = lower(program, corpus::STEP_LIMIT);
         let lane = lower_lane(program, corpus::STEP_LIMIT);
         let entries = [
@@ -82,17 +116,18 @@ fn every_program_leaves_each_wave_as_the_interpreter_does() {
         ];
         for (form, profile, hlsl) in entries {
             let started = Instant::now();
-            let compiled = compile(&hlsl, profile);
+            let code = compiled.code(&hlsl, profile);
             times.push((form, started.elapsed(), program.clone()));
-            if let Err(error) = compiled {
+            if let Err(error) = code {
                 refused.push(format!("{program:#x?}, {form}: {error}"));
             }
         }
     }
     report(&times);
     assert!(refused.is_empty(), "{}", refused.join("\n"));
-    corpus::check_all(|lowered, before, image, launch, waves| {
-        run(&gpu, &root, lowered, before, image, launch, waves)
+    corpus::check_all(&programs, |lowered, before, image, launch, waves| {
+        let code = compiled.code(&lowered.hlsl, PROFILE).unwrap();
+        run(&gpu, &root, &code, before, image, launch, waves)
     });
 }
 
@@ -113,9 +148,29 @@ fn every_fetch_leaves_each_wave_as_the_interpreter_does() {
             }
         }
     }
+    let mut compiled = Compiled::default();
     corpus::check_fetching(|lowered, before, image, launch, waves| {
-        run(&gpu, &root, lowered, before, image, launch, waves)
+        let code = compiled.code(&lowered.hlsl, PROFILE).unwrap();
+        run(&gpu, &root, &code, before, image, launch, waves)
     });
+}
+
+/// Each source a test has compiled, by profile, with what the compiler
+/// gave: the corpus compiles each program's forms before it runs them, and
+/// the fetch check runs one lane form for each buffer, so a run takes the
+/// code already made rather than compiling the same source again (FXC
+/// takes minutes over some lane forms).
+#[derive(Default)]
+struct Compiled(HashMap<(&'static str, String), Result<ID3DBlob, String>>);
+
+impl Compiled {
+    /// `hlsl` compiled for `profile`, compiled once.
+    fn code(&mut self, hlsl: &str, profile: &'static str) -> Result<ID3DBlob, String> {
+        self.0
+            .entry((profile, hlsl.to_owned()))
+            .or_insert_with(|| compile(hlsl, profile))
+            .clone()
+    }
 }
 
 /// A compile: the entry, how long it took and the program's dwords.
@@ -206,13 +261,8 @@ fn compile(hlsl: &str, profile: &str) -> Result<ID3DBlob, String> {
     anaconda_d3d12::gpu::draw::compile(hlsl, ENTRY, profile)
 }
 
-/// `lowered` as a compute pipeline.
-fn pipeline(
-    gpu: &GpuContext,
-    root: &ID3D12RootSignature,
-    lowered: &Lowered,
-) -> ID3D12PipelineState {
-    let code = compile(&lowered.hlsl, PROFILE).unwrap();
+/// Compiled compute `code` as a pipeline.
+fn pipeline(gpu: &GpuContext, root: &ID3D12RootSignature, code: &ID3DBlob) -> ID3D12PipelineState {
     let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         // A borrowed pointer: not released when desc drops.
         pRootSignature: unsafe { std::mem::transmute_copy(root) },
@@ -227,20 +277,21 @@ fn pipeline(
     unsafe { gpu.device().CreateComputePipelineState(&desc) }.unwrap()
 }
 
-/// Runs `lowered` on the `waves` waves of `before`, one thread a wave, with
-/// the memory `image` and the `launch` block, and gives their states back:
-/// uploaded, run in place, and read back.
+/// Runs a lowered shader's compiled `code` on the `waves` waves of
+/// `before`, one thread a wave, with the memory `image` and the `launch`
+/// block, and gives their states back: uploaded, run in place, and read
+/// back.
 fn run(
     gpu: &GpuContext,
     root: &ID3D12RootSignature,
-    lowered: &Lowered,
+    code: &ID3DBlob,
     before: &[u32],
     image: &[u32],
     launch: &[u32],
     waves: usize,
 ) -> Vec<u32> {
     let device = gpu.device();
-    let pipeline = pipeline(gpu, root, lowered);
+    let pipeline = pipeline(gpu, root, code);
     let bytes = std::mem::size_of_val(before);
     let all = D3D12_RANGE {
         Begin: 0,
