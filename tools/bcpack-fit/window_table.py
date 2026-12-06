@@ -1,82 +1,122 @@
 #!/usr/bin/env python3
-"""Turn a `bcpack-fit window` report into the measured BC1 window table.
+"""Turn `bcpack-fit` reports into the measured BC1 window table, a best guess.
 
-    python3 -I tools/bcpack-fit/window_table.py <window report> <out json>
+    python3 -I tools/bcpack-fit/window_table.py <window report> <copies report> <out json>
 
-The report stays on the player's machine (DATA-RULES.md); the table it
-yields, with one provenance row per slot, goes to
-crates/bcpack/data/measured/bc1_window.json (clean BCPack tables plan, step
-4). Per slot the value is the report's fit. Where the fit's level on a
-channel was a free pick among tied levels (no transparent block voted), and
-the seed ties with the fit on every channel (`seed_fits`), the seed's level
-is kept instead: the seed is an independent clean fit (mip-1 consistency),
-so it is the better tie-break than the lowest level. Slots no block starts
-from stay null. Reads no reference table.
+The reports (`bcpack-fit window`, `bcpack-fit copies`) stay on the player's
+machine (DATA-RULES.md); the table they yield, with one provenance row per
+slot, goes to crates/bcpack/data/measured/bc1_window.json (clean BCPack
+tables plan, step 4). It is not exact: no in-file evidence pins every slot,
+so the decoder reads it only with ANACONDA_BC1_WINDOW_GUESS. Reads no
+reference table.
+
+Per slot, in order:
+  seed       the seed passes the order check and the copy rule (trusted);
+  fit        the fit has more than WEAK code-0 votes, or there is no seed,
+             and the copy rule leaves its value open;
+  pattern    the seed moved by the most common seed error (FAMILY, ranked
+             by how often the kept fits show it) that the copy rule leaves
+             open;
+  seed kept  nothing in FAMILY is open but the seed is.
 """
 
+import itertools
 import json
 import sys
+from collections import Counter
+
+WIDTHS = [32, 64, 32, 32, 64, 32]
+# The copies report's box, in its order (R0 most significant), and the cells
+# its "zeros" bitmap covers: L1 distance <= 4 from the row's centre.
+BOX = list(itertools.product(range(-2, 3), repeat=6))
+NEAR = [o for o in BOX if sum(map(abs, o)) <= 4]
+assert len(NEAR) == 1145
+# Seed errors seen on the open slots: per channel c0 +0/+1, c1 0/-1/-2.
+FAMILY = [
+    f
+    for f in itertools.product((0, 1), (0, 1), (0, 1), (0, -1, -2), (0, -1, -2), (0, -1, -2))
+    if any(f)
+]
+# Fits with this many code-0 votes or fewer were right on 9 of 16 trusted slots.
+WEAK = 8
 
 ABOUT = (
     "BC1 preset endpoint window: slot s = [R0, G0, B0, R1, G1, B1] read by a "
-    "back reference before block 0 (slot (i - d) mod 256). Measured on the "
-    "player's stores by `bcpack-fit window` (census 5; clean BCPack tables "
-    "plan, step 4): per slot, the channel differences whose equal blocks are "
-    "most likely (blocks of only index code 0 mostly have c0 == c1, blocks "
-    "of code 3 with another code almost never; both rates measured on "
-    "table-free blocks), then each "
-    "channel's level by maximum likelihood of the encoder's endpoint order "
-    "(c0 > c1 per set of codes used, measured on table-free blocks), with "
-    "ties settled by all-transparent blocks (endpoints (0, 0)), else by the "
-    "clean seed (bcpack-rs commit 10bb2c3, MIT OR Apache-2.0, a mip-1 fit "
-    "made before any reference values entered that project) where it ties. "
-    "Row fields: blocks (starting from the slot, even/odd stores), "
-    "delta_source, votes (blocks of only code 0 and of code 3 with another "
-    "code that the chosen differences make equal, and their lead in nats), "
-    "margin (nats per channel), ties (levels tied per channel), halves_agree "
-    "(the split halves pick the same levels), violations (code-3 blocks with "
-    "c0 < c1 per channel), tie_break (channels settled by the seed), "
-    "seed_equal. null = no block starts from the slot (slot 0 is never read)."
+    "back reference before block 0 (slot (i - d) mod 256). A best guess, not "
+    "exact: the decoder reads it only with ANACONDA_BC1_WINDOW_GUESS. Made by "
+    "tools/bcpack-fit/window_table.py from `bcpack-fit window` and `bcpack-fit "
+    "copies` reports on the player's stores (clean BCPack tables plan, step "
+    "4). source: seed = the clean seed (bcpack-rs 10bb2c3), kept where the "
+    "encoder's endpoint order allows it and the copy rule (the encoder takes "
+    "the nearest exact endpoint copy) rules it out nowhere; fit = the order "
+    "fit, where it had more than 8 code-0 votes and the copy rule leaves it "
+    "open; pattern = the seed moved by the most common seed error the copy "
+    "rule leaves open; seed kept = nothing else open. open = box values "
+    "(of 15625, +-2 per field) the copy rule leaves open; votes = code-0 "
+    "blocks the fit's differences make equal; fit_agrees = the pattern pick "
+    "equals the fit. null = never read (slot 0)."
 )
 
 
-def table(report):
-    rows = {r["slot"]: r for r in report["slots"]}
-    slots = []
-    for s in range(256):
-        r = rows.get(s)
-        if s == 0 or r is None:
-            slots.append(None)
-            continue
-        value = list(r["value"])
-        tie_break = []
-        seed = r.get("seed")
-        if seed is not None and r.get("seed_fits"):
-            for c in range(3):
-                free = r["ties"][c] > 1 and r["zero"][c] is None
-                if free and seed[c] != value[c]:
-                    value[c], value[c + 3] = seed[c], seed[c + 3]
-                    tie_break.append(c)
-        votes = r["votes"]
-        slots.append(
-            {
-                "value": value,
-                "blocks": r["blocks"],
-                "delta_source": r["delta_source"],
-                "votes": None if votes is None else votes[1:],
-                "margin": r["margin"],
-                "ties": r["ties"],
-                "halves_agree": r["halves_agree"],
-                "violations": r["violations"],
-                "tie_break": tie_break,
-                "seed_equal": seed is not None and value == seed,
-            }
-        )
+def add(v, o):
+    return tuple((v[k] + o[k]) % WIDTHS[k] for k in range(6))
+
+
+def offset(v, c):
+    return tuple((v[k] - c[k] + WIDTHS[k] // 2) % WIDTHS[k] - WIDTHS[k] // 2 for k in range(6))
+
+
+def survivors(row):
+    """Values near the row's centre that no passed-over reference rules out."""
+    n = len(row["zeros"]) * 4
+    bits = int(row["zeros"], 16)
+    return {add(row["centre"], o) for j, o in enumerate(NEAR) if bits >> (n - 1 - j) & 1}
+
+
+def table(window, copies):
+    fits = {r["slot"]: r["value"] for r in window["slots"]}
+    votes = {r["slot"]: (r["votes"] or [None, [0, 0]])[1][0] for r in window["slots"]}
+    rows = {r["slot"]: r for r in copies["slots"]}
+    by_seed = {r["slot"]: r for r in copies["by_seed"]}
+    alive = {}
+    for s, r in rows.items():
+        assert r["fit"] == fits[s], f"slot {s}: the reports fit differently"
+        if not r["trusted"]:
+            alive[s] = survivors(r) | (survivors(by_seed[s]) if s in by_seed else set())
+
+    def strong(s):
+        return votes[s] > WEAK or rows[s]["seed"] is None
+
+    def kept_fit(s):
+        return strong(s) and tuple(rows[s]["fit"]) in alive[s]
+
+    prior = Counter(
+        offset(rows[s]["fit"], rows[s]["seed"]) for s in alive if kept_fit(s) and rows[s]["seed"]
+    )
+    rank = sorted(FAMILY, key=lambda f: (-prior[f], sum(map(abs, f)), f))
+    slots = [None] * 256
+    for s, r in sorted(rows.items()):
+        seed, fit = r["seed"], tuple(r["fit"])
+        extra = {}
+        if r["trusted"]:
+            value, source = seed, "seed"
+        else:
+            guess = seed and next((add(seed, f) for f in rank if add(seed, f) in alive[s]), None)
+            extra = {"votes": votes[s], "fit_agrees": guess == fit}
+            if kept_fit(s):
+                value, source = fit, "fit"
+            elif guess:
+                value, source = guess, "pattern"
+            elif seed and tuple(seed) in alive[s]:
+                value, source = seed, "seed kept"
+            else:
+                raise SystemExit(f"slot {s}: the copy rule leaves nothing open")
+        slots[s] = {"value": list(value), "source": source, "open": r["left"][0], **extra}
     return {"about": ABOUT, "slots": slots}
 
 
 def write(t, path):
-    # One slot per line, as the seed file had it.
+    # One slot per line, as the seed file has it.
     lines = ["{", '  "about": ' + json.dumps(t["about"]) + ",", '  "slots": [']
     body = [json.dumps(s, separators=(", ", ": ")) for s in t["slots"]]
     lines += ["    " + b + ("," if i < 255 else "") for i, b in enumerate(body)]
@@ -86,25 +126,51 @@ def write(t, path):
 
 
 def self_test():
-    row = {
-        "slot": 1, "blocks": [3, 4], "delta_source": "votes",
-        "votes": [[1, 1, 1], [5, 0], 10.4], "value": [2, 0, 7, 3, 1, 8],
-        "margin": [0.0, 4.0, 0.0], "ties": [3, 1, 2], "halves_agree": True,
-        "violations": [0, 0, 0], "zero": [None, None, [7, 2, 0, 2]],
-        "seed": [5, 0, 9, 6, 1, 10], "seed_fits": True,
-    }
-    t = table({"slots": [row]})
-    s = t["slots"][1]
-    # Red was a free pick: the seed's level wins; blue had transparent votes.
-    assert s["value"] == [5, 0, 7, 6, 1, 8] and s["tie_break"] == [0], s
-    assert t["slots"][0] is None and t["slots"][2] is None
-    row["seed_fits"] = False
-    assert table({"slots": [row]})["slots"][1]["value"] == row["value"]
+    def row(slot, centre, seed, fit, open_, trusted=False):
+        bits = "".join("1" if add(centre, o) in open_ else "0" for o in NEAR) + "0" * 7
+        zeros = "%0288x" % int(bits, 2)
+        return {"slot": slot, "centre": list(centre), "seed": seed and list(seed),
+                "fit": list(fit), "trusted": trusted, "left": [len(open_), 0], "zeros": zeros}
+
+    assert survivors(row(9, (1,) * 6, None, (1,) * 6, {(1,) * 6, (2, 1, 1, 1, 1, 1)})) == {
+        (1,) * 6, (2, 1, 1, 1, 1, 1)}
+    p1, p2 = (0, 0, 0, 0, -1, 0), (0, 1, 0, 0, -1, 0)
+    sd = (5, 9, 5, 4, 8, 4)
+    on = lambda f: add(sd, f)
+    slots = [
+        row(1, sd, sd, on(p1), {sd}, trusted=True),
+        # Strong fits that the copy rule keeps: two show p1, one p2.
+        row(2, on(p1), sd, on(p1), {on(p1), on(p2)}),
+        row(3, on(p1), sd, on(p1), {on(p1)}),
+        row(4, on(p2), sd, on(p2), {on(p2)}),
+        # Strong fit ruled out: the most common open seed error wins.
+        row(5, on(p1), sd, add(sd, (0, 0, 1, 0, 0, 0)), {on(p2), on(p1)}),
+        row(6, on(p1), sd, add(sd, (0, 0, 1, 0, 0, 0)), {on(p2)}),
+        # Weak fit, kept by the copy rule, still loses to the pattern.
+        row(7, on(p2), sd, on(p2), {on(p2), on(p1)}),
+        # Nothing in the family open: the seed is kept.
+        row(8, (9, 9, 9, 9, 9, 9), sd, (9, 9, 9, 9, 9, 9), {sd}),
+        # No seed: a strong fit stands alone.
+        row(10, (3,) * 6, None, (3,) * 6, {(3,) * 6}),
+    ]
+    window = {"slots": [{"slot": r["slot"], "value": r["fit"],
+                         "votes": [None, [2 if r["slot"] in (7, 8) else 50, 0]]} for r in slots]}
+    t = table(window, {"slots": slots, "by_seed": [row(8, sd, sd, (9,) * 6, {sd})]})["slots"]
+    got = {s: (t[s]["source"], tuple(t[s]["value"])) for s in range(256) if t[s]}
+    assert got == {
+        1: ("seed", sd), 2: ("fit", on(p1)), 3: ("fit", on(p1)), 4: ("fit", on(p2)),
+        5: ("pattern", on(p1)), 6: ("pattern", on(p2)), 7: ("pattern", on(p1)),
+        8: ("seed kept", sd), 10: ("fit", (3,) * 6),
+    }, got
+    assert t[0] is None and "votes" not in t[1] and t[2]["fit_agrees"] and not t[7]["fit_agrees"]
 
 
 if __name__ == "__main__":
     self_test()
-    if len(sys.argv) != 3:
+    if len(sys.argv) != 4:
         sys.exit(__doc__)
-    with open(sys.argv[1], encoding="utf-8") as f:
-        write(table(json.load(f)), sys.argv[2])
+    reports = []
+    for path in sys.argv[1:3]:
+        with open(path, encoding="utf-8") as f:
+            reports.append(json.load(f))
+    write(table(reports[0], reports[1]["copies"]), sys.argv[3])

@@ -165,7 +165,11 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   public BC7 partition and anchor tables. The decoder takes the BC7 control
   codes and the BC3, BC4 and BC5 pair ranks from these measured files: the
   run thread found all four equal to the reference tables, entry for entry
-  (2026-12-06), so the reference copies of them are no longer read.
+  (2026-12-06), so the reference copies of them are no longer read. The
+  measured BC1 window (`bc1_window.json`, step 4) keeps the seed in 179
+  slots and guesses the other 76 from this project's own `bcpack-fit`
+  reports (`tools/bcpack-fit/window_table.py`); it is not exact, so the
+  decoder reads it only with `ANACONDA_BC1_WINDOW_GUESS`.
 - Microsoft silicon-rans (https://github.com/microsoft/silicon-rans, MIT,
   commit `2f6827d`): bcpack-rs generated its rANS model tables
   (`crates/bcpack/src/tables.rs`) from that project's `mdu_minirans.v`, and

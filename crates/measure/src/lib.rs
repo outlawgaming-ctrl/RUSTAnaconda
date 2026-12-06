@@ -234,13 +234,18 @@ pub enum Hatch {
     /// fix, so those blocks may differ from the console's. Counted once per
     /// such block. Removed when the decoder's tables are complete.
     TextureBlocksUnfitted,
+    /// A BCPack BC1 chunk decoded with the measured best-guess preset
+    /// window that `ANACONDA_BC1_WINDOW_GUESS` selects (§5 step 8), whose
+    /// blocks may differ from the console's where they read a wrongly
+    /// guessed slot. Counted once per chunk. Removed with the switch.
+    Bc1WindowGuess,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 34] = [
+    pub const ALL: [Hatch; 35] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -275,6 +280,7 @@ impl Hatch {
         Hatch::SaveNotKept,
         Hatch::VideoNotDecoded,
         Hatch::TextureBlocksUnfitted,
+        Hatch::Bc1WindowGuess,
     ];
 
     /// The hatch's position in [`Self::ALL`].

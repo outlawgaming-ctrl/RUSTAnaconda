@@ -192,17 +192,27 @@ fn bcpack_mode(field: u64) -> Option<Mode> {
     })
 }
 
+/// Switch: BC1 chunks read the measured best-guess preset window.
+const WINDOW_GUESS_SWITCH: &str = "ANACONDA_BC1_WINDOW_GUESS";
+
 /// Decodes one BCPack chunk into as many BCn blocks as fill `destination`.
 fn unpack(mode: Mode, source: &[u8], destination: &mut [u8]) -> Result<(), u32> {
     use anaconda_bcpack::bc1;
     use std::sync::OnceLock;
-    static BC1_TABLES: OnceLock<(bc1::Window, bc1::QuadTable)> = OnceLock::new();
-    let (window, quads) = BC1_TABLES.get_or_init(|| {
-        (
-            bc1::Window::default_table(),
-            bc1::QuadTable::default_table(),
-        )
+    static BC1_TABLES: OnceLock<(bc1::Window, bc1::QuadTable, bool)> = OnceLock::new();
+    let (window, quads, guess) = BC1_TABLES.get_or_init(|| {
+        let guess = anaconda_switch::Switches::from_env()
+            .is_ok_and(|switches| switches.flag(WINDOW_GUESS_SWITCH));
+        let window = if guess {
+            bc1::Window::from_json(bc1::MEASURED_WINDOW_JSON).expect("measured window table")
+        } else {
+            bc1::Window::default_table()
+        };
+        (window, bc1::QuadTable::default_table(), guess)
     });
+    if *guess && mode == Mode::Bc1 {
+        with_run(|r| r.hatches.add(Hatch::Bc1WindowGuess));
+    }
     let blocks = destination.len() / mode.block_bytes();
     let chunk = anaconda_bcpack::decode_chunk(mode, source, blocks, window, quads)
         .map_err(|_| E_INVALID_DATA)?;
