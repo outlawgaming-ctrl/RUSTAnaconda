@@ -249,7 +249,8 @@ pub struct Tables {
 }
 
 /// Default tables, `data/reference/bc{3,4,5}.json`: the decoder takes its
-/// dictionaries and BC3's quadrant ranks from here.
+/// dictionaries and BC3's quadrant ranks from here; the files hold no pair
+/// ranks.
 pub const DEFAULT_BC3_JSON: &str = include_str!("../data/reference/bc3.json");
 pub const DEFAULT_BC4_JSON: &str = include_str!("../data/reference/bc4.json");
 pub const DEFAULT_BC5_JSON: &str = include_str!("../data/reference/bc5.json");
@@ -294,7 +295,10 @@ impl Tables {
         let name = layout.mode.name();
         let v: Value = serde_json::from_str(text).map_err(|e| format!("{name}: {e}"))?;
         let mut t = Tables::empty(layout);
-        t.pairs = PairTable::from_json(&v["pairs"], &format!("{name} pairs"))?;
+        // "pairs" may be absent (the reference files keep no pair ranks).
+        if let Some(p) = v.get("pairs") {
+            t.pairs = PairTable::from_json(p, &format!("{name} pairs"))?;
+        }
         if layout.colour_ix != 0 {
             t.quads = QuadTable::from_json(&v["quads"], &format!("{name} quads"))?;
         }
@@ -363,6 +367,7 @@ impl Tables {
             t.pairs = Tables::from_json(layout, measured)
                 .expect("measured tables")
                 .pairs;
+            assert!(t.pairs.known.iter().all(|&k| k), "measured pair ranks");
             t
         }))
     }
