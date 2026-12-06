@@ -132,6 +132,9 @@ pub struct Wave64 {
     /// How many lanes the wave was launched with, from lane 0: all 64, or
     /// fewer for the wave of a draw's one vertex or pixel (see [`launch`]).
     pub launched: usize,
+    /// Whether the wave is a pixel's, whose launched lanes' quads hold
+    /// helper lanes (see [`launch`]).
+    pub pixel_quads: bool,
 }
 
 /// The VGPRs of one half: `vgprs[reg][lane]`, `lane` counted within the
@@ -228,6 +231,18 @@ impl Wave64 {
             exports: BTreeMap::new(),
             memory: memory::Memory::default(),
             launched: LANES,
+            pixel_quads: false,
+        }
+    }
+
+    /// A new wave, as [`Wave64::new`], of a pixel launched with lanes
+    /// 0..`lanes`: the other lanes of their quads are helper lanes
+    /// ([`launch`]).
+    pub fn launched_pixel(lanes: usize) -> Wave64 {
+        Wave64 {
+            launched: lanes,
+            pixel_quads: true,
+            ..Wave64::new()
         }
     }
 
@@ -375,6 +390,24 @@ impl Wave64 {
         if let Some(refusal) = self.launch_refusal(inst) {
             return Err(refusal);
         }
+        // A lane instruction never runs a helper lane: EXEC is narrowed to
+        // the launched lanes for it, and the helpers are put back. Nothing
+        // it runs writes a lane mask while a helper is active
+        // (`launch::HELPER_MASK`), so the put-back loses no write.
+        let helpers = if launch::runs_lanes(inst) {
+            self.exec & !self.held_exec()
+        } else {
+            0
+        };
+        self.exec &= !helpers;
+        let flow = self.execute_held(inst);
+        self.exec |= helpers;
+        flow
+    }
+
+    /// Runs one instruction that the launch does not refuse, on the
+    /// lanes it runs on.
+    fn execute_held(&mut self, inst: &Instruction) -> Result<Flow, Refusal> {
         let name = base_name(inst.info.name);
         match inst.encoding {
             Encoding::Sopp => self.program_control(inst, name),

@@ -16,7 +16,10 @@
 //! A lowering for a wave launched with only some lanes (the draw form,
 //! docs/shader-draw-form.md) is the same lowering with shorter lane loops,
 //! and with that wave's two refusals as `anaconda-wave` gives them, before
-//! any other.
+//! any other. A pixel's wave of one lane ([`Emitter::pixel_quads`]) may
+//! widen EXEC to its lane's quad: its lane bodies read the launched lanes
+//! only (`lane_exec()`), and what a helper lane would hand on stops by
+//! name after those two (docs/shader-draw-form.md §11.2).
 //!
 //! A vertex program lowered with a fetch ([`Emitter::fetching`], design
 //! vertex-fetch.md F5, vertex fetch 6b) has its `s_swappc_b64` at dword 0
@@ -46,7 +49,9 @@ use anaconda_wave::lanes::{
     dpp16_source, one_destination, swizzle_pattern, swizzle_source, DPP8_INACTIVE_SOURCE,
     PERMLANE_BOUND_CTRL, PERMLANE_FI, PERMUTE_ACROSS_HALVES, ROW_LANES,
 };
-use anaconda_wave::launch::{refusal_unlaunched, runs_lanes, LANE_NOT_LAUNCHED};
+use anaconda_wave::launch::{
+    refusal_unlaunched, refusal_with_helpers, runs_lanes, HELPER_FIRST, LANE_NOT_LAUNCHED,
+};
 use anaconda_wave::memory::{
     LaneLoad, ScalarBase, ScalarLoad, DESCRIPTOR, DWORD_BYTES, LOAD_POINTER, NOT_GIVEN,
 };
@@ -64,6 +69,14 @@ use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+/// EXEC, all of it.
+const WHOLE_EXEC: &str = "pair(EXEC)";
+/// EXEC as a lane instruction of a pixel's wave sees it: its launched
+/// lanes (prelude.hlsl).
+const HELD_EXEC: &str = "lane_exec()";
+/// Whether the lowest active lane is not a launched one: after
+/// `outside_launched()`, a helper.
+const FIRST_LANE_HELPER: &str = "nonzero(pair(EXEC)) && first_lane(pair(EXEC)) >= HELD";
 /// A 64-bit zero, the value of a source an opcode does not have.
 const ZERO: &str = "uint2(0u, 0u)";
 /// What a lane pattern holds where a lane has no source.
@@ -243,6 +256,9 @@ pub(crate) struct Emitter<'a> {
     /// The float opcode, by number, the case being made asks the float
     /// unit for.
     float_pass: Option<usize>,
+    /// Whether the waves are a pixel's, with helper lanes in the launched
+    /// lanes' quads (`Wave64::pixel_quads`).
+    pub(crate) pixel_quads: bool,
 }
 
 impl<'a> Emitter<'a> {
@@ -262,6 +278,7 @@ impl<'a> Emitter<'a> {
             fetches: false,
             float_ops: Vec::new(),
             float_pass: None,
+            pixel_quads: false,
         }
     }
 
@@ -272,6 +289,30 @@ impl<'a> Emitter<'a> {
             fetching: Some(fetch),
             ..Emitter::new(program, launched)
         }
+    }
+
+    /// EXEC as a lane instruction reads it: in a pixel's waves, the
+    /// launched lanes only (`lane_exec()`, as `Wave64::execute` narrows
+    /// it); otherwise all of it, as it always was.
+    fn exec(&self) -> &'static str {
+        if self.pixel_quads {
+            HELD_EXEC
+        } else {
+            WHOLE_EXEC
+        }
+    }
+
+    /// The refusal `inst` gets while a helper lane is active
+    /// (`launch::refusal_with_helpers`), and the test of the state for
+    /// it; `None` in waves that have no helpers.
+    fn helper_test(&self, inst: &Instruction) -> Option<(Refusal, &'static str)> {
+        let refusal = refusal_with_helpers(inst).filter(|_| self.pixel_quads)?;
+        let test = if refusal == HELPER_FIRST {
+            FIRST_LANE_HELPER
+        } else {
+            "helpers_active()"
+        };
+        Some((refusal, test))
     }
 
     /// An emitter that surveys `program` in a whole wave: as
@@ -364,7 +405,17 @@ impl<'a> Emitter<'a> {
                 return stop;
             }
             let not_launched = self.stop(refused(LANE_NOT_LAUNCHED));
-            return format!("if (outside_launched())\n{{\n{not_launched}}}\nelse\n{{\n{stop}}}\n");
+            // Then what a helper lane would change (`Wave64::launch_refusal`).
+            let helper = match self.helper_test(inst) {
+                Some((refusal, test)) => {
+                    let helper = self.stop(refused(refusal));
+                    format!("else if ({test})\n{{\n{helper}}}\n")
+                }
+                None => String::new(),
+            };
+            return format!(
+                "if (outside_launched())\n{{\n{not_launched}}}\n{helper}else\n{{\n{stop}}}\n"
+            );
         }
         self.cost.instructions += 1;
         let name = base_name(inst.info.name);
@@ -386,7 +437,14 @@ impl<'a> Emitter<'a> {
             return self.not_lowered(at, inst, next, successors);
         };
         if unlaunched {
-            // Tested last and overriding: it comes before the body's own.
+            // Each tested after the body's own and overriding them, as the
+            // interpreter refuses for the launch first: a lane not
+            // launched, then what a helper lane would change.
+            if let Some((refusal, test)) = self.helper_test(inst) {
+                body.refusals.push(refusal);
+                body.compute +=
+                    &format!("if ({test})\n{{\nrefused = {}u;\n}}\n", body.refusals.len());
+            }
             body.refusals.push(LANE_NOT_LAUNCHED);
             body.compute += &format!(
                 "if (outside_launched())\n{{\nrefused = {}u;\n}}\n",
@@ -470,7 +528,8 @@ impl<'a> Emitter<'a> {
         if partial {
             refusals.push(LANE_NOT_LAUNCHED);
         }
-        let (tables, compute, commit) = fetch_function(&mut self.layout, fetch, partial);
+        let exec = self.exec();
+        let (tables, compute, commit) = fetch_function(&mut self.layout, fetch, partial, exec);
         self.tables += &tables;
         let body = Body {
             compute,
@@ -541,8 +600,9 @@ impl<'a> Emitter<'a> {
         self.cost.lane_loops += 1;
         let from = self.layout.slot(Slot::Attribute(read.attr, read.chan));
         let dst = self.layout.vgpr(read.dst);
+        let exec = self.exec();
         let mask_differs = format!(
-            "uint2 exec = pair(EXEC);\nif (nonzero(exec) && ld({M0}u) != ld({PRIM_MASK}u))\n{{\nrefused = 1u;\n}}\n"
+            "uint2 exec = {exec};\nif (nonzero(exec) && ld({M0}u) != ld({PRIM_MASK}u))\n{{\nrefused = 1u;\n}}\n"
         );
         let lane = format!("lane_result[lane] = ld({from}u + lane);\n");
         Some(Body {
@@ -576,8 +636,9 @@ impl<'a> Emitter<'a> {
                 usize::from(i) * self.layout.lanes()
             );
         }
+        let exec = self.exec();
         let compute = format!(
-            "uint2 exec = pair(EXEC);\nuint4 base = nonzero(exec) ? descriptor_base({}u) : uint4(0u, 0u, 1u, 0u);\nif (base.z == 0u)\n{{\nrefused = 1u;\n}}\nelse\n{}",
+            "uint2 exec = {exec};\nuint4 base = nonzero(exec) ? descriptor_base({}u) : uint4(0u, 0u, 1u, 0u);\nif (base.z == 0u)\n{{\nrefused = 1u;\n}}\nelse\n{}",
             load.descriptor,
             each_active_lane(&lane)
         );
@@ -596,8 +657,9 @@ impl<'a> Emitter<'a> {
         self.cost.lane_loops += 1;
         let slot = self.layout.slot(Slot::Export(plan.how.target));
         let done = done_bit(plan.kind);
+        let exec = self.exec();
         let compute = format!(
-            "uint2 exec = pair(EXEC);\nif (ld({slot}u) != 0u || (ld({EXPORTS_DONE}u) & {done}u) != 0u)\n{{\nrefused = 1u;\n}}\n"
+            "uint2 exec = {exec};\nif (ld({slot}u) != 0u || (ld({EXPORTS_DONE}u) & {done}u) != 0u)\n{{\nrefused = 1u;\n}}\n"
         );
         let mut commit = format!(
             "st({slot}u, {}u);\nstore_pair({}u, exec);\n",
@@ -669,8 +731,9 @@ impl<'a> Emitter<'a> {
             Some(mask) if op.third().is_none() => read(inst, mask)?,
             _ => ZERO.to_string(),
         };
+        let exec = self.exec();
         let mut compute = format!(
-            "uint2 exec = pair(EXEC);\nuint2 mask_in = {mask_in};\nuint2 mask = {ZERO};\nuint2 written = {ZERO};\n"
+            "uint2 exec = {exec};\nuint2 mask_in = {mask_in};\nuint2 mask = {ZERO};\nuint2 written = {ZERO};\n"
         );
         let mut rest =
             [(sources.get(1), "every_b"), (third, "every_c")].map(|(source, every)| match source {
@@ -925,9 +988,10 @@ have = {bound_ctrl};
         self.cost.cross_lane += 1;
         let (dst, [src]) = one_destination(inst).ok()?;
         let first = self.vgpr(src)?;
+        let exec = self.exec();
         Some(Body {
             compute: format!(
-                "uint2 value = uint2(ld({first}u + min(first_lane(pair(EXEC)), HELD - 1u)), 0u);\n"
+                "uint2 value = uint2(ld({first}u + min(first_lane({exec}), HELD - 1u)), 0u);\n"
             ),
             commit: write(inst, dst, "value")?,
             refusals: Vec::new(),
@@ -977,9 +1041,10 @@ uint select = shift_right_64(selects, position * PERMLANE_SELECT_BITS).x % ROW_L
 uint source = ((lane - position) ^ {other_row}) + select;
 {gather}"
         );
+        let exec = self.exec();
         Some(Body {
             compute: format!(
-                "uint2 exec = pair(EXEC);\nuint2 selects = uint2({low}.x, {high}.x);\nuint2 written = {ZERO};\n{}",
+                "uint2 exec = {exec};\nuint2 selects = uint2({low}.x, {high}.x);\nuint2 written = {ZERO};\n{}",
                 each_active_lane(&lane)
             ),
             commit: format!("write_lanes({dst}u, written);\n"),
@@ -1017,7 +1082,7 @@ lane_result[lane] = lane_bit(exec, source) ? ld({src}u + source) : 0u;
 written |= lane_mask(lane);
 "
         );
-        Some(gathered(dst, &each_active_lane(&lane), None))
+        Some(gathered(self.exec(), dst, &each_active_lane(&lane), None))
     }
 
     /// `ds_bpermute_b32`: each active lane reads the lane its address names
@@ -1035,6 +1100,7 @@ written |= lane_mask(lane);
             named_lane(address, offset)
         );
         Some(gathered(
+            self.exec(),
             dst,
             &each_active_lane(&lane),
             Some(PERMUTE_ACROSS_HALVES),
@@ -1057,7 +1123,12 @@ written |= lane_mask(lane);
             each_active_lane(&send),
             each_active_lane(receive)
         );
-        Some(gathered(dst, &lanes, Some(PERMUTE_ACROSS_HALVES)))
+        Some(gathered(
+            self.exec(),
+            dst,
+            &lanes,
+            Some(PERMUTE_ACROSS_HALVES),
+        ))
     }
 }
 
@@ -1094,6 +1165,7 @@ fn fetch_function(
     layout: &mut Layout,
     fetch: &fetch::Fetch,
     partial: bool,
+    exec: &str,
 ) -> (String, String, String) {
     let index = layout.vgpr(VERTEX_INDEX);
     // Every dword a vertex is read for, by its offset, for the check; and
@@ -1192,7 +1264,7 @@ return address.y < base.y ? uint2(0u, 0u) : mem_dword(address);
         "if (refused == 0u)\n{{\nuint n = ld({index}u + lane);\nif (n >= vertices)\n{{\nrefused = 1u;\n}}\nelse\n{{\n// Below vertices, size / stride: a vertex's bytes count in 32 bits.\nuint at_vertex = n * stride;\n{read}}}\n}}\n"
     );
     let compute = format!(
-        "uint2 exec = pair(EXEC);
+        "uint2 exec = {exec};
 uint2 vertex_base = uint2(launch[LAUNCH_BUFFER], launch[LAUNCH_BUFFER + 1u]);
 uint stride = launch[LAUNCH_BUFFER_STRIDE];
 uint vertices = launch[LAUNCH_BUFFER_VERTICES];
@@ -1244,10 +1316,11 @@ fn float_refusal(stops: &[Refusal]) -> String {
 }
 
 /// The body of an instruction that gives each active lane a new value of
-/// the VGPR at `dst`: `lanes` fills `lane_result` and `written`.
-fn gathered(dst: usize, lanes: &str, refusal: Option<Refusal>) -> Body {
+/// the VGPR at `dst`: `lanes` fills `lane_result` and `written`, for the
+/// lanes of `exec` ([`Emitter::exec`]).
+fn gathered(exec: &str, dst: usize, lanes: &str, refusal: Option<Refusal>) -> Body {
     Body {
-        compute: format!("uint2 exec = pair(EXEC);\nuint2 written = {ZERO};\n{lanes}"),
+        compute: format!("uint2 exec = {exec};\nuint2 written = {ZERO};\n{lanes}"),
         commit: format!("write_lanes({dst}u, written);\n"),
         refusals: refusal.into_iter().collect(),
     }

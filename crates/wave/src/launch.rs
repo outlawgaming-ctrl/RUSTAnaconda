@@ -11,12 +11,20 @@
 //! ([`MASK_AS_NUMBER`]). That last rule is not complete: a mask copied to
 //! an SGPR and counted there, or SCC after a mask operation, is not seen,
 //! which is what [`packing_difference`] is run for.
+//!
+//! A pixel's wave (`Wave64::pixel_quads`) has helper lanes: the other
+//! lanes of each quad that holds a launched lane
+//! (docs/shader-draw-form.md §11.2). Scalar code sees them in EXEC as the
+//! console's wave does, so `s_wqm` widens EXEC to the quad; a lane
+//! instruction runs on the launched lanes only. What a helper's unknown
+//! values could hand to a launched lane is refused by name
+//! ([`HELPER_MASK`], [`HELPER_FIRST`], [`HELPER_STORE`]).
 
 use crate::access::{LaneSource, Register, Source};
 use crate::scalar::{destination, EXEC_OPS, MULTIPLY_CONSTANT};
 use crate::vector::{lanewise, split, Lanewise, MASK_SOURCE};
-use crate::{base_name, Error, Refusal, Wave64, LANES, VGPRS};
-use anaconda_rdna::{Encoding, Instruction, Modifiers};
+use crate::{base_name, Error, Refusal, Wave64, LANES, QUAD_LANES, VGPRS};
+use anaconda_rdna::{Encoding, Instruction, Modifiers, Value};
 
 /// What the interpreter gives a lane instruction run while a lane is
 /// active that the wave was not launched with.
@@ -33,6 +41,34 @@ pub const CROSSES_UNLAUNCHED: Refusal = Refusal::Unestablished(
 /// as a number: the count would be of the lanes that share the wave.
 pub const MASK_AS_NUMBER: Refusal =
     Refusal::Unestablished("a lane mask read as a number in a wave not launched whole");
+
+/// What it gives a lane instruction that writes a lane mask (a compare,
+/// `v_cmpx`, a carry-out, a VOP3 scalar destination) while a helper lane
+/// is active: the helper's bit would be the console's result, which the
+/// wave does not have.
+pub const HELPER_MASK: Refusal = Refusal::Unestablished(
+    "a lane mask written by lanes while a lane the wave does not hold is active",
+);
+
+/// What it gives `v_readfirstlane_b32` whose lowest active lane is a
+/// helper: it would read a lane the wave does not hold.
+pub const HELPER_FIRST: Refusal = Refusal::Unestablished(
+    "a first-lane read whose lowest active lane is one the wave does not hold",
+);
+
+/// What it gives a lane memory write or atomic while a helper lane is
+/// active: the helper's side effect would be missing.
+pub const HELPER_STORE: Refusal =
+    Refusal::Unestablished("a memory write by lanes while a lane the wave does not hold is active");
+
+/// The lowest-lane bit of each quad of a lane mask.
+const QUAD_FIRSTS: u64 = u64::MAX / ((1 << QUAD_LANES) - 1);
+
+/// The instruction that reads the lowest active lane's value.
+const READ_FIRST_LANE: &str = "v_readfirstlane_b32";
+
+/// What, in a lane memory instruction's name, marks a write or an atomic.
+const MEMORY_WRITES: [&str; 2] = ["_store", "_atomic"];
 
 /// The scalar operations, less their `_b32` or `_b64`, that give each bit
 /// of a lane mask from the same lane's bits (`s_wqm` from its quad's, and
@@ -130,6 +166,87 @@ pub fn reads_mask_as_number(inst: &Instruction) -> bool {
     }
 }
 
+/// `mask` with every quad that holds a set bit filled: all four bits of
+/// each 4-lane group with any bit set.
+pub fn quad_fill(mask: u64) -> u64 {
+    let any = (mask | mask >> 1 | mask >> 2 | mask >> 3) & QUAD_FIRSTS;
+    any * ((1 << QUAD_LANES) - 1)
+}
+
+/// The helper lanes of a pixel's wave launched with the lanes of
+/// `launched`: the other lanes of each quad that holds a launched one.
+/// None for a wave launched whole.
+pub fn helper_lanes(launched: u64) -> u64 {
+    quad_fill(launched) & !launched
+}
+
+/// Whether `inst` writes a lane mask from its lanes: a vector instruction
+/// with a destination that is not a VGPR (a compare's, a carry-out's, a
+/// VOP3 scalar destination), or a `v_cmpx`, which writes EXEC. A lane
+/// read writes a value, not a mask.
+fn writes_lane_mask(inst: &Instruction) -> bool {
+    let name = base_name(inst.info.name);
+    let vector = matches!(
+        inst.encoding,
+        Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 | Encoding::Vop3p
+    );
+    let (destinations, _) = split(inst);
+    let scalar_destination = destinations
+        .iter()
+        .any(|o| !matches!(o.value, Value::Vgpr { .. }));
+    vector
+        && !CROSS_LANE.contains(&name)
+        && name != READ_FIRST_LANE
+        && (name.starts_with("v_cmpx_") || scalar_destination)
+}
+
+/// Whether lane instruction `inst` names EXEC as a scalar destination.
+fn writes_exec(inst: &Instruction) -> bool {
+    let (destinations, _) = split(inst);
+    runs_lanes(inst)
+        && destinations.iter().any(|o| {
+            Register::written(inst, o)
+                .is_ok_and(|(r, _)| matches!(r, Register::ExecLo | Register::ExecHi))
+        })
+}
+
+/// Whether `inst` writes memory from its lanes: a store or an atomic of a
+/// buffer, image, flat, global or scratch access, or a DS write. (Every DS
+/// instruction is refused first in such a wave, as [`crosses`].)
+fn writes_memory(inst: &Instruction) -> bool {
+    let name = base_name(inst.info.name);
+    match inst.encoding {
+        Encoding::Ds => name.starts_with("ds_write"),
+        Encoding::Mubuf
+        | Encoding::Mtbuf
+        | Encoding::Mimg
+        | Encoding::Flat
+        | Encoding::Global
+        | Encoding::Scratch => MEMORY_WRITES.iter().any(|write| name.contains(write)),
+        _ => false,
+    }
+}
+
+/// The refusal `inst` gets, for what it is, while a helper lane is
+/// active: [`HELPER_FIRST`] for `v_readfirstlane_b32` (given only when its
+/// lowest active lane is a helper), [`HELPER_MASK`] or [`HELPER_STORE`];
+/// `None` for an instruction a helper changes nothing of. A lane
+/// instruction that writes EXEC is [`HELPER_MASK`]: the helpers put back
+/// after it (`Wave64::execute`) would overwrite its write.
+pub fn refusal_with_helpers(inst: &Instruction) -> Option<Refusal> {
+    if writes_exec(inst) {
+        Some(HELPER_MASK)
+    } else if base_name(inst.info.name) == READ_FIRST_LANE {
+        Some(HELPER_FIRST)
+    } else if writes_lane_mask(inst) {
+        Some(HELPER_MASK)
+    } else if writes_memory(inst) {
+        Some(HELPER_STORE)
+    } else {
+        None
+    }
+}
+
 /// Why `inst` is not run in any wave launched with only some lanes,
 /// whatever the wave holds.
 pub fn refusal_unlaunched(inst: &Instruction) -> Option<Refusal> {
@@ -151,6 +268,21 @@ impl Wave64 {
         u64::MAX >> (LANES - self.launched)
     }
 
+    /// The wave's helper lanes ([`helper_lanes`]): none but in a pixel's
+    /// wave.
+    fn helpers(&self) -> u64 {
+        if self.pixel_quads {
+            helper_lanes(self.launched_mask())
+        } else {
+            0
+        }
+    }
+
+    /// EXEC as a lane instruction sees it: the launched lanes only.
+    pub(crate) fn held_exec(&self) -> u64 {
+        self.exec & self.launched_mask()
+    }
+
     /// Lane `lane` of this wave as a wave of its own, as launched: the
     /// lane is lane 0 and the only one launched, active if it was here,
     /// with its bit of VCC. The other scalar registers and the memory are
@@ -167,6 +299,7 @@ impl Wave64 {
         wave.memory = self.memory.clone();
         wave.exec = self.exec >> lane & 1;
         wave.launched = 1;
+        wave.pixel_quads = self.pixel_quads;
         for reg in 0..VGPRS as u16 {
             let reg = reg as u8;
             wave.set_vgpr(reg, 0, self.vgpr(reg, lane));
@@ -179,19 +312,33 @@ impl Wave64 {
 
     /// Why `inst` is not run in a wave launched with only some lanes:
     /// first for what it is ([`refusal_unlaunched`]), then, a lane
-    /// instruction, for a lane active that was not launched. Nothing is
-    /// refused in a wave launched whole.
+    /// instruction, for a lane active that was not launched, then for
+    /// what a helper lane active would change ([`refusal_with_helpers`]).
+    /// Nothing is refused in a wave launched whole.
     pub(crate) fn launch_refusal(&self, inst: &Instruction) -> Option<Refusal> {
         if self.launched == LANES {
             return None;
         }
         refusal_unlaunched(inst)
             .or((runs_lanes(inst) && self.outside_launched()).then_some(LANE_NOT_LAUNCHED))
+            .or_else(|| self.helper_refusal(inst))
     }
 
-    /// Whether a lane is active that the wave was not launched with.
+    /// The refusal of `inst` for the helper lanes active, if any is.
+    fn helper_refusal(&self, inst: &Instruction) -> Option<Refusal> {
+        let helpers = self.exec & self.helpers();
+        if helpers == 0 {
+            return None;
+        }
+        let lowest = self.exec & self.exec.wrapping_neg();
+        refusal_with_helpers(inst)
+            .filter(|refusal| *refusal != HELPER_FIRST || lowest & helpers != 0)
+    }
+
+    /// Whether a lane is active that the wave was neither launched with
+    /// nor has as a helper.
     pub(crate) fn outside_launched(&self) -> bool {
-        self.exec & !self.launched_mask() != 0
+        self.exec & !(self.launched_mask() | self.helpers()) != 0
     }
 }
 

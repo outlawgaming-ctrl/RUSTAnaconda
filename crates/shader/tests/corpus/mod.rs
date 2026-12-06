@@ -7,7 +7,8 @@
 
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_shader::{
-    lower, lower_fetching, lower_lane, lower_lane_fetching, memory_image, Lowered, Region, Stop,
+    lower, lower_fetching, lower_lane, lower_lane_fetching, lower_lane_with, memory_image,
+    LaneLaunch, Lowered, Region, Stop,
 };
 use anaconda_wave::fetch::{Buffer, Fetch, Fetching, Format, Input, FLOAT_BYTES};
 use anaconda_wave::jump::Code;
@@ -947,6 +948,94 @@ pub fn fetch_outcomes() -> Vec<Result<(), Refusal>> {
         }
     }
     outcomes
+}
+
+/// `s_wqm_b64 exec, exec`: a pixel's wave widened to its lanes' quads.
+const WQM: u32 = 0xbefe_0a7e;
+/// `v_mov_b32_e32 v1, 7`.
+const MOV_V1_7: u32 = 0x7e02_0287;
+
+/// The programs of a pixel's helper lanes (docs/shader-draw-form.md
+/// §11.8 steps 2 and 5), each run in a pixel's wave of one lane
+/// ([`pixel_worlds`]).
+pub const HELPER_PROGRAMS: [&[u32]; 10] = [
+    // s_wqm, then a lane instruction: it runs on the held lane only.
+    &[WQM, MOV_V1_7, ENDPGM],
+    // s_mov_b64 exec, -1, then one: LANE_NOT_LAUNCHED.
+    &[0xbefe_04c1, MOV_V1_7, ENDPGM],
+    // v_cmp_lt_u32_e32 vcc, 3, v0 under helpers: HELPER_MASK.
+    &[WQM, 0x7d82_0083, ENDPGM],
+    // v_add_co_u32 v4, vcc, v0, v2 under helpers: HELPER_MASK.
+    &[WQM, 0xd70f_6a04, 0x0002_0500, ENDPGM],
+    // s_mov_b64 exec, 2 (a helper alone), v_readfirstlane_b32 s2, v0:
+    // HELPER_FIRST.
+    &[0xbefe_0482, 0x7e04_0500, ENDPGM],
+    // v_readfirstlane_b32 exec_lo, v0 from the held lane under helpers:
+    // HELPER_MASK, as the helpers put back would overwrite its write.
+    &[WQM, 0x7efc_0500, ENDPGM],
+    // buffer_store_dwordx4 v[4:7], v1, s[0:3], 0 offen: HELPER_STORE.
+    &[WQM, 0xe078_1000, 0x8000_0401, ENDPGM],
+    // exp pos0 v1, v2, v3, v0 done: the held lane's export.
+    &[WQM, 0xf800_08cf, 0x0003_0201, ENDPGM],
+    // A DPP move: still CROSSES_UNLAUNCHED.
+    &[WQM, 0x7e02_02fa, 0xff00_1b00, ENDPGM],
+    // A pixel's shape: s_mov_b64 s[4:5], exec; s_wqm; s_mov_b32 m0, s2;
+    // v_interp_mov_f32_e32 v2, p0, attr0.x; s_and_b64 exec, exec,
+    // s[4:5]; exp mrt1 v1, off, v2, off.
+    &[
+        0xbe84_047e,
+        WQM,
+        0xbefc_0302,
+        0xc80a_0002,
+        0x87fe_047e,
+        0xf800_0015,
+        0x0002_0001,
+        ENDPGM,
+    ],
+];
+
+/// Each lane of [`ALONE`] of each world as a pixel's wave of its own
+/// (`Wave64::pixel_quads`), with helper lanes in its quad.
+pub fn pixel_worlds() -> Vec<Wave64> {
+    let worlds = worlds().into_iter().map(|mut world| {
+        world.pixel_quads = true;
+        world
+    });
+    worlds
+        .flat_map(|world| ALONE.map(|lane| world.alone(lane)))
+        .collect()
+}
+
+/// How each of [`HELPER_PROGRAMS`] ends on each of [`pixel_worlds`] on
+/// the interpreter: run whole, or the refusal it stops with.
+pub fn helper_outcomes() -> Vec<Result<(), Refusal>> {
+    let mut outcomes = Vec::new();
+    for program in HELPER_PROGRAMS {
+        for mut wave in pixel_worlds() {
+            outcomes.push(match wave.run(program, u64::from(STEP_LIMIT)) {
+                Ok(_) => Ok(()),
+                Err(Error::Refused { refusal, .. }) => Err(refusal),
+                Err(other) => panic!("{other}"),
+            });
+        }
+    }
+    outcomes
+}
+
+/// Runs each of [`HELPER_PROGRAMS`] on every pixel world, on the
+/// interpreter and lowered for a pixel's lane
+/// ([`lower_lane_with`]), and compares them as [`check_all`] does.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn check_helpers(mut run: impl Run) {
+    let alone = pixel_worlds();
+    let memory = memory();
+    let image = memory_image(&memory);
+    let region = Region::of(&memory);
+    let pixel = LaneLaunch { pixel_quads: true };
+    for program in HELPER_PROGRAMS {
+        let lane_form = lower_lane_with(program, STEP_LIMIT, pixel);
+        check(&lane_form, program, &alone, &image, region, None, &mut run);
+    }
 }
 
 /// A shader runner: runs a shader on the waves whose states are given end

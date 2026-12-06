@@ -623,6 +623,24 @@ fn a_pipelines_draw_entries_are_made_or_say_why_not() {
 }
 
 #[test]
+fn a_draw_lowers_its_pixel_with_helper_lanes_and_its_vertex_without() {
+    // `s_wqm_b64 exec, exec; v_mov_b32_e32 v1, 7`, then the export.
+    let quad = [0xbefe_0a7e, 0x7e02_0287];
+    let program = [&quad[..], &shipped_pixel_program()].concat();
+    let record = pixel_record_for(1, IDENTITY_DWORDS as u32 + quad.len() as u32);
+    let pixel = container_of(&fssm_with(&[PIXEL_STAGE], &record, &code(&program), &[]));
+    let vertex = container(&[quad[0], quad[1], ENDPGM]);
+    let (vertex, pixel) = draw_entries(&vertex, &pixel, &[ColourFormat::Abgr32], None);
+    let (vertex, pixel) = (vertex.unwrap(), pixel.unwrap());
+    // The pixel's wave has its lane's quad as helpers (§11.2), so the
+    // lane move after `s_wqm` runs there; the vertex's has none. (The stop
+    // tables cannot say which: both keep a LANE_NOT_LAUNCHED row, which a
+    // wider EXEC would still reach.)
+    assert!(pixel.hlsl.contains("static const uint HELPERS_LOW = 14u;"));
+    assert!(vertex.hlsl.contains("static const uint HELPERS_LOW = 0u;"));
+}
+
+#[test]
 fn each_draw_entry_keeps_its_programs_stop_table() {
     let stopping = container(&[FLOAT_EXP, ENDPGM]);
     let whole = patched_pixel(1);

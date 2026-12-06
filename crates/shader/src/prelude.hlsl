@@ -142,12 +142,27 @@ uint2 buffer_dword(uint4 buffer, uint2 at)
     return inside ? loaded : uint2(0u, 0u);
 }
 
-// Whether a lane is active that the wave was not launched with: one past
-// the lanes the state holds (see emit.rs, `Emitter::instruction`).
+// Whether a lane is active that the wave was neither launched with nor
+// has as a helper (docs/shader-draw-form.md §11.2): one past the lanes
+// the state holds and outside their quads (see emit.rs,
+// `Emitter::instruction`).
 bool outside_launched()
 {
     uint2 exec = pair(EXEC);
-    return (exec.x & ~LAUNCHED_LOW) != 0u || (exec.y & ~LAUNCHED_HIGH) != 0u;
+    return (exec.x & ~(LAUNCHED_LOW | HELPERS_LOW)) != 0u
+        || (exec.y & ~(LAUNCHED_HIGH | HELPERS_HIGH)) != 0u;
+}
+
+// EXEC as a lane instruction sees it: the launched lanes only.
+uint2 lane_exec()
+{
+    return pair(EXEC) & uint2(LAUNCHED_LOW, LAUNCHED_HIGH);
+}
+
+// Whether a helper lane is active.
+bool helpers_active()
+{
+    return nonzero(pair(EXEC) & uint2(HELPERS_LOW, HELPERS_HIGH));
 }
 
 // An export's source: each lane of `exec` the VGPR at `from`, and 0 in
