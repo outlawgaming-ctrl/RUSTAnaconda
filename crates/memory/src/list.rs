@@ -181,12 +181,16 @@ pub struct RenderTargets {
     pub depth_view: Option<Span>,
 }
 
-/// A primitive topology slot 20 sets. Only the two values run 78 proved
-/// are named; the handler leaves every other value unserved.
+/// A primitive topology slot 20 sets. Only the values runs 78 and 181
+/// proved are named; the handler leaves every other value unserved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Topology {
     /// `D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST`.
     TriangleList,
+    /// `D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP`: run 181's four-vertex
+    /// full-target passes. No carried pipeline cuts strips (a strip cut
+    /// value is refused), so an index never restarts one.
+    TriangleStrip,
     /// The console's rectangle list, which D3D12 does not have: three
     /// vertices are three corners of a rectangle. Recorded, and replayed
     /// as a triangle list under a rectangle pipeline, whose geometry entry
@@ -197,15 +201,19 @@ pub enum Topology {
 impl Topology {
     /// The list method's number for a triangle list, as on the PC.
     pub const TRIANGLE_LIST_VALUE: u32 = 4;
+    /// The list method's number for a triangle strip, as on the PC (run
+    /// 181).
+    pub const TRIANGLE_STRIP_VALUE: u32 = 5;
     /// The list method's number for the console's rectangle list: the
     /// console GPU's own primitive number, passed through (run 78).
     pub const RECTANGLE_LIST_VALUE: u32 = 0x11;
 
-    /// The topology the list method's `value` names, when it is one of the
-    /// proven two.
+    /// The topology the list method's `value` names, when it is a proven
+    /// one.
     pub fn of(value: u32) -> Option<Topology> {
         match value {
             Self::TRIANGLE_LIST_VALUE => Some(Topology::TriangleList),
+            Self::TRIANGLE_STRIP_VALUE => Some(Topology::TriangleStrip),
             Self::RECTANGLE_LIST_VALUE => Some(Topology::RectangleList),
             _ => None,
         }
@@ -216,6 +224,7 @@ impl fmt::Display for Topology {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Topology::TriangleList => "triangle list",
+            Topology::TriangleStrip => "triangle strip",
             Topology::RectangleList => "rectangle list",
         })
     }
@@ -1184,7 +1193,11 @@ mod tests {
     }
 
     #[test]
-    fn only_the_two_proven_topologies_are_named_and_the_last_wins() {
+    fn only_the_proven_topologies_are_named_and_the_last_wins() {
+        assert_eq!(
+            Topology::of(Topology::TRIANGLE_STRIP_VALUE),
+            Some(Topology::TriangleStrip)
+        );
         assert_eq!(
             Topology::of(Topology::TRIANGLE_LIST_VALUE),
             Some(Topology::TriangleList)
@@ -1193,7 +1206,7 @@ mod tests {
             Topology::of(Topology::RECTANGLE_LIST_VALUE),
             Some(Topology::RectangleList)
         );
-        for value in [0, 1, 2, 3, 5, 6, 0x10, 0x12, 0x13, 0x21, 0x104, u32::MAX] {
+        for value in [0, 1, 2, 3, 6, 0x10, 0x12, 0x13, 0x21, 0x104, u32::MAX] {
             assert_eq!(Topology::of(value), None, "{value:#x}");
         }
         let mut bound = Bound::default();
