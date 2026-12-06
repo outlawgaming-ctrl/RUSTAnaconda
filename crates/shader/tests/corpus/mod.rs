@@ -782,8 +782,8 @@ pub const FETCH_PROGRAMS: [&[u32]; 2] = [&[CALL, ENDPGM], &[CALL, READ_V4, ENDPG
 /// The vertex the launch map gives the index of (docs/shader-draw-form.md
 /// §4), which the lowered fetch reads.
 const VERTEX_INDEX: u8 = 0;
-/// The test vertex: three floats at 0 to v4-v6, four normalised bytes at
-/// 12 to v8-v11 and two floats at 16 to v12-v13, every format the fetch
+/// The test vertex: three floats at 0 to v4-v6, four normalised (or
+/// unsigned) bytes at 12 to v8-v11 and two floats at 16 to v12-v13, every format the fetch
 /// reads (design vertex-fetch.md F5).
 const STRIDE: u32 = 24;
 /// The vertices of each test buffer.
@@ -793,7 +793,7 @@ const VERTICES: u32 = 8;
 const GIVEN_VERTICES: u64 = 2;
 
 /// The fetches: every format with every component used, and with some
-/// components unused.
+/// components unused; the bytes as normalised, then as unsigned.
 pub fn fetches() -> Vec<Fetch> {
     let input = |first_vgpr, used, format, offset| Input {
         first_vgpr,
@@ -801,10 +801,10 @@ pub fn fetches() -> Vec<Fetch> {
         format,
         offset,
     };
-    let fetch = |position, coordinate| Fetch {
+    let fetch = |position, colour, coordinate| Fetch {
         inputs: vec![
             input(4, position, Format::Float32 { components: 3 }, 0),
-            input(8, 0b1111, Format::Unorm8x4, 3 * FLOAT_BYTES),
+            input(8, 0b1111, colour, 3 * FLOAT_BYTES),
             input(
                 12,
                 coordinate,
@@ -815,7 +815,11 @@ pub fn fetches() -> Vec<Fetch> {
         vertex_id: true,
         instance_id: false,
     };
-    vec![fetch(0b111, 0b11), fetch(0b101, 0b1)]
+    vec![
+        fetch(0b111, Format::Unorm8x4, 0b11),
+        fetch(0b101, Format::Unorm8x4, 0b1),
+        fetch(0b111, Format::Uint8x4, 0b11),
+    ]
 }
 
 /// The buffers: one inside the memory whose vertex 2 starts at the 32-bit

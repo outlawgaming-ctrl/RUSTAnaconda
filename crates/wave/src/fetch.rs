@@ -29,6 +29,8 @@
 //! conversion is not read on a host run, so it stays counted until a
 //! hardware reference exists. The lowering emits [`unorm8_table`] and
 //! runs no float arithmetic, so both sides are bit-equal by construction.
+//! An unsigned byte ([`Format::Uint8x4`]) is the byte zero-extended,
+//! exact on both sides.
 
 use crate::jump::{link_destination, CALL_REGISTER};
 use crate::launch::LANE_NOT_LAUNCHED;
@@ -80,6 +82,8 @@ pub enum Format {
     },
     /// Four normalised bytes in one dword, x in byte 0 ([`unorm8`]).
     Unorm8x4,
+    /// Four unsigned bytes in one dword, x in byte 0, each zero-extended.
+    Uint8x4,
 }
 
 impl Format {
@@ -87,7 +91,7 @@ impl Format {
     pub fn components(self) -> u8 {
         match self {
             Format::Float32 { components } => components,
-            Format::Unorm8x4 => UNORM8_COMPONENTS,
+            Format::Unorm8x4 | Format::Uint8x4 => UNORM8_COMPONENTS,
         }
     }
 
@@ -95,7 +99,7 @@ impl Format {
     pub fn bytes(self) -> u32 {
         match self {
             Format::Float32 { components } => u32::from(components) * FLOAT_BYTES,
-            Format::Unorm8x4 => u32::from(UNORM8_COMPONENTS) * UNORM8_BYTES,
+            Format::Unorm8x4 | Format::Uint8x4 => u32::from(UNORM8_COMPONENTS) * UNORM8_BYTES,
         }
     }
 }
@@ -281,6 +285,7 @@ impl Wave64 {
                     let value = match input.format {
                         Format::Float32 { .. } => dword(c)?,
                         Format::Unorm8x4 => unorm8((dword(0)? >> (u32::from(c) * u8::BITS)) as u8),
+                        Format::Uint8x4 => (dword(0)? >> (u32::from(c) * u8::BITS)) & 0xff,
                     };
                     fetched.push((input.first_vgpr + c, lane, value));
                 }
@@ -448,6 +453,21 @@ mod tests {
             0
         ));
         assert_eq!(pair(&wave, LINK_PAIR), link(0, 1));
+    }
+
+    #[test]
+    fn unsigned_bytes_are_zero_extended() {
+        let mut fetch = fetch(0b111);
+        fetch.inputs[1].format = Format::Uint8x4;
+        let mut wave = wave();
+        let main = program(&[CALL, ENDPGM]);
+        assert_eq!(run(&mut wave, &main, fetching(&fetch)), Ok(2));
+        for (lane, &n) in VERTEX_OF_LANE.iter().enumerate() {
+            for c in 0..u32::from(UNORM8_COMPONENTS) {
+                let want = u32::from(byte(n, c));
+                assert_eq!(wave.vgpr(COLOUR_VGPR + c as u8, lane), want);
+            }
+        }
     }
 
     #[test]

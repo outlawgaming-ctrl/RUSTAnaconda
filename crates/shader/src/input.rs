@@ -27,7 +27,7 @@
 //! 2b): each entry's signature element names a semantic, and the layout
 //! element with that name (without case, as D3D12 compares) and index says
 //! where its bytes are. The plan is refused by name where the fetch could
-//! not read it: a format outside F5's three, an offset that is not a
+//! not read it: a format outside F5's four (run 116 added `R8G8B8A8_UINT`), an offset that is not a
 //! multiple of [`OFFSET_ALIGNMENT`] (F5: the fetch reads aligned dwords
 //! only), a second slot (F7). [`Fetch::executable`] is the plan as the
 //! interpreter and the lowering run it; the draw entries lower a plan
@@ -35,7 +35,7 @@
 //!
 //! `behind_call` is the static scan behind the call (F5, vertex fetch
 //! 3): over what lowering reaches from the call's return point, it refuses
-//! a read of the link pair, a register jump or a way back to the call
+//! a read of the link pair before some path writes it, a register jump or a way back to the call
 //! (`LinkRead`), a move through
 //! an index in M0 (`LinkUnchecked`), and a read before a write of what a
 //! real fetch may change (`FetchReads`). The survey line reads it, and the
@@ -130,8 +130,10 @@ pub const INSTANCE_ID: u32 = 8;
 pub const R32G32B32_FLOAT: u32 = 6;
 /// two 32-bit floats,
 pub const R32G32_FLOAT: u32 = 16;
-/// and four normalised bytes.
+/// four normalised bytes,
 pub const R8G8B8A8_UNORM: u32 = 28;
+/// and four unsigned bytes.
+pub const R8G8B8A8_UINT: u32 = 30;
 /// The class of an element read once a vertex
 /// (`D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA`).
 pub const PER_VERTEX: u32 = 0;
@@ -670,7 +672,8 @@ pub struct Input {
     pub first_vgpr: u8,
     /// The components the shader uses, x in bit 0.
     pub used: u8,
-    /// One of [`R32G32B32_FLOAT`], [`R32G32_FLOAT`] and [`R8G8B8A8_UNORM`].
+    /// One of [`R32G32B32_FLOAT`], [`R32G32_FLOAT`], [`R8G8B8A8_UNORM`]
+    /// and [`R8G8B8A8_UINT`].
     pub format: u32,
     /// The vertex buffer slot.
     pub slot: u32,
@@ -695,6 +698,7 @@ pub fn fetch_format(format: u32) -> Option<Format> {
         R32G32B32_FLOAT => Some(Format::Float32 { components: 3 }),
         R32G32_FLOAT => Some(Format::Float32 { components: 2 }),
         R8G8B8A8_UNORM => Some(Format::Unorm8x4),
+        R8G8B8A8_UINT => Some(Format::Uint8x4),
         _ => None,
     }
 }
@@ -995,8 +999,8 @@ fn moved_some(inst: &Instruction, name: &str) -> bool {
 /// one of its refusals, and EXEC is counted only.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BehindCall {
-    /// Each instruction that reads s4 or s5 or is `s_setpc_b64`, by dword,
-    /// with its mnemonic.
+    /// Each instruction that reads s4 or s5 before some path writes it, or
+    /// is `s_setpc_b64`, by dword, with its mnemonic.
     pub link_reads: BTreeMap<usize, &'static str>,
     /// Each instruction that names registers through M0, by dword, with
     /// its mnemonic.
@@ -1117,9 +1121,11 @@ pub(crate) fn behind_call(
         };
         let name = base_name(inst.info.name);
         let read = reads_of(inst, name);
-        let link = read
-            .iter()
-            .any(|reg| matches!(reg, Reg::Sgpr(n) if LINK_SGPRS.contains(n)));
+        // A read of the pair after every path wrote it reads the shader's
+        // own value, not the link (run 116: the 0x6b0 vertex shader).
+        let link = read.iter().any(|reg| {
+            matches!(reg, Reg::Sgpr(n) if LINK_SGPRS.contains(n)) && !written.regs.contains(reg)
+        });
         // Dword 0 reached again would fetch again, and the lowering takes
         // the vertex index from v0 as it is then, not as launched.
         if link || name == JUMP_REGISTER || at == 0 {
