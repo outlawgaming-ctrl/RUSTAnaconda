@@ -1040,13 +1040,17 @@ method is proven.
   `Layout::store`, the only filler: `Layout::launch` (built, §9.9 step
   7). The block is the scalar head of a state, then a tail: the
   memory region's header at `LAUNCH_REGION` (its base address as a pair,
-  then its dwords' count), then the given bits of the program's
-  scalar-load sites, one bit a site and 32 to a dword, then each site's
-  dwords in site order (shader resources plan D1). No program has sites
-  yet, so today the tail is the header alone. Which root argument feeds
-  which SGPR is data on `Launch`, read from the stage record's user-SGPR
-  table (step 8). A draw whose launch is filled in part by assumption
-  (today the primitive mask's SGPR) counts `Hatch::ShaderApproximate`.
+  then its dwords' count), then the vertex buffer's header at
+  `LAUNCH_BUFFER` (`BUFFER_DWORDS` = 4: its address as a pair, its stride
+  in bytes, its vertices' count; all zero for a draw with no fetch, which
+  today is every draw), then at `LAUNCH_SITES` the given bits of the
+  program's scalar-load sites, one bit a site and 32 to a dword, then each
+  site's dwords in site order (shader resources plan D1). No program has
+  sites yet, so today the tail is the two headers alone. Which root
+  argument feeds which SGPR is data on `Launch`, read from the stage
+  record's user-SGPR table (step 8). A draw whose launch is filled in
+  part by assumption (today the primitive mask's SGPR) counts
+  `Hatch::ShaderApproximate`.
 - Memory at t0 (built, not yet proven on a GPU, §9.9 step 7): title memory
   in place has no header and is one buffer for each allocation, so t0
   holds one region's dwords raw (`memory_image` in the tests) and its

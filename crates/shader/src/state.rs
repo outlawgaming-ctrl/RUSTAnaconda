@@ -144,11 +144,18 @@ impl Status {
 pub(crate) const LAUNCH_REGION: usize = SLOTS;
 /// Dwords of the region header.
 const REGION_DWORDS: usize = 3;
+/// Then the header of the vertex buffer a draw fetches from,
+/// [`BUFFER_DWORDS`] long: its address as a pair, its stride in bytes, then
+/// its vertices' count. All zero for a draw with no fetch, which today is
+/// every draw.
+pub(crate) const LAUNCH_BUFFER: usize = LAUNCH_REGION + REGION_DWORDS;
+/// Dwords of the buffer header.
+const BUFFER_DWORDS: usize = 4;
 /// Where the rest of the tail starts: the given bits of the program's
 /// scalar-load sites, one bit a site and 32 to a dword, then each site's
 /// dwords in site order (shader resources plan D1). No program has sites
 /// yet, so today the block ends here.
-pub(crate) const LAUNCH_SITES: usize = LAUNCH_REGION + REGION_DWORDS;
+pub(crate) const LAUNCH_SITES: usize = LAUNCH_BUFFER + BUFFER_DWORDS;
 
 /// The memory region a draw or dispatch reads as `memory` (t0): what the
 /// launch block's tail says of it. The binding itself holds the region's
@@ -400,10 +407,11 @@ impl Layout {
 
     /// The launch block (`launch`, t1) of a draw or dispatch that launches
     /// `wave` and binds `region` as `memory`: the scalar head of the state
-    /// [`store`](Layout::store) makes of `wave`, then the tail, the
-    /// region's header ([`LAUNCH_REGION`]). This is the only filler of
-    /// the block. The compute entry reads only the tail: its waves'
-    /// registers come from `waves`.
+    /// [`store`](Layout::store) makes of `wave`, then the tail: the
+    /// region's header ([`LAUNCH_REGION`]), then the buffer header
+    /// ([`LAUNCH_BUFFER`]), all zero: no draw fetches yet. This is the
+    /// only filler of the block. The compute entry reads only the tail:
+    /// its waves' registers come from `waves`.
     pub fn launch(&self, wave: &Wave64, region: Region) -> Vec<u32> {
         let mut block = self.store(wave);
         block.truncate(LAUNCH_REGION);
@@ -412,6 +420,7 @@ impl Layout {
             (region.base >> DWORD_BITS) as u32,
             region.dwords,
         ]);
+        block.extend([0; BUFFER_DWORDS]);
         debug_assert_eq!(block.len(), LAUNCH_SITES, "no sites yet");
         block
     }
@@ -640,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn a_launch_block_is_the_scalar_head_then_the_region_header_and_memory_is_raw() {
+    fn a_launch_block_is_the_scalar_head_then_the_headers_and_memory_is_raw() {
         let mut layout = Layout::holding(1);
         layout.vgpr(4);
         let mut wave = Wave64::new();
@@ -663,7 +672,12 @@ mod tests {
         let block = layout.launch(&wave, region);
         assert_eq!(block.len(), LAUNCH_SITES);
         assert_eq!(block[..SLOTS], layout.store(&wave)[..SLOTS], "the head");
-        assert_eq!(block[LAUNCH_REGION..], [0x3456_7800, 0x12, 3], "the header");
+        assert_eq!(
+            block[LAUNCH_REGION..LAUNCH_BUFFER],
+            [0x3456_7800, 0x12, 3],
+            "the region header"
+        );
+        assert_eq!(block[LAUNCH_BUFFER..], [0; BUFFER_DWORDS], "no buffer");
         // The binding holds the dwords alone, at index 0.
         assert_eq!(memory_image(&wave.memory), [7, 8, 9]);
         let empty = Memory {
@@ -693,10 +707,11 @@ mod tests {
             "only those given and the mask"
         );
         assert_eq!(
-            block[LAUNCH_REGION..],
+            block[LAUNCH_REGION..LAUNCH_BUFFER],
             [0x3456_0000, 0x12, 0x40],
-            "the tail"
+            "the region header"
         );
+        assert_eq!(block[LAUNCH_BUFFER..], [0; BUFFER_DWORDS], "no buffer");
     }
 
     #[test]
