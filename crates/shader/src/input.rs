@@ -1,6 +1,7 @@
 //! A vertex shader's inputs as its container gives them (design
 //! vertex-fetch.md F1, F2): the stage record's input record and the input
-//! signature (`ISG1`). Headless; nothing outside tests reads them yet.
+//! signature (`ISG1`). Headless; outside tests only the draw-entries line
+//! reads them, through [`plan`].
 //!
 //! A vertex shader with an input that is not a system value starts with a
 //! call to a fetch the console runtime builds; the code of that fetch is in
@@ -21,8 +22,18 @@
 //! The signature is decoded by the standard layout (a count, the offset of
 //! the elements, then eight dwords for each). [`signature_differs`] checks
 //! the record against it; the census counts it and nothing refuses on it.
+//!
+//! [`plan`] joins a record to the pipeline's input layout (F4, vertex fetch
+//! 2b): each entry's signature element names a semantic, and the layout
+//! element with that name (without case, as D3D12 compares) and index says
+//! where its bytes are. The plan is refused by name where the fetch could
+//! not read it: a format outside F5's three, an offset that is not a
+//! multiple of [`OFFSET_ALIGNMENT`] (F5: the fetch reads aligned dwords
+//! only), a second slot (F7). Only the draw-entries line reads it yet;
+//! nothing is lowered or keyed on it.
 
-use crate::container::u32_at;
+use crate::container::{u32_at, ContainerError};
+use anaconda_pipeline::{InputElement, APPEND_ALIGNED};
 use std::fmt;
 
 /// Where a stage record keeps its input entries.
@@ -89,6 +100,20 @@ pub const NOT_A_SYSTEM_VALUE: u32 = 0;
 pub const VERTEX_ID: u32 = 6;
 /// The system value of `SV_InstanceID` (`D3D_NAME_INSTANCE_ID`).
 pub const INSTANCE_ID: u32 = 8;
+
+/// The DXGI formats the fetch reads (design vertex-fetch.md F5, as
+/// revised), and no other: three 32-bit floats,
+pub const R32G32B32_FLOAT: u32 = 6;
+/// two 32-bit floats,
+pub const R32G32_FLOAT: u32 = 16;
+/// and four normalised bytes.
+pub const R8G8B8A8_UNORM: u32 = 28;
+/// The class of an element read once a vertex
+/// (`D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA`).
+pub const PER_VERTEX: u32 = 0;
+/// What an offset must be a multiple of: the fetch reads aligned dwords
+/// only (F5, `mem_dword`).
+pub const OFFSET_ALIGNMENT: u32 = DWORD as u32;
 
 /// One input the fetch hands back: VGPR `first_vgpr` plus each set bit of
 /// `used` holds that component of input register `register`.
@@ -205,6 +230,67 @@ pub enum InputRefusal {
     },
     /// The signature has more elements than [`INPUT_SLOTS`].
     SignatureCount(u32),
+    /// The signature part was not read: the container error says why.
+    SignatureUnread(ContainerError),
+    /// The pipeline's input layout was not read (F3); its line says why.
+    Layout,
+    /// No layout element feeds an entry, or no signature element names
+    /// its register.
+    Unfed {
+        /// The entry's input register.
+        register: u8,
+        /// The semantic the signature gives it, name and index, if any.
+        semantic: Option<String>,
+    },
+    /// Two layout elements have an entry's semantic.
+    Twice {
+        /// The semantic, name and index.
+        semantic: String,
+    },
+    /// An element's format is not one the fetch reads.
+    Format(u32),
+    /// An entry uses a component its element's format does not have.
+    Component {
+        /// The semantic, name and index.
+        semantic: String,
+        /// The entry's used mask.
+        used: u8,
+        /// The element's format.
+        format: u32,
+    },
+    /// An element is not read once a vertex: per instance, or a step rate.
+    Class {
+        /// The semantic, name and index.
+        semantic: String,
+        /// The element's class.
+        class: u32,
+        /// Its step rate.
+        step: u32,
+    },
+    /// An element's offset is `D3D12_APPEND_ALIGNED_ELEMENT`: not an
+    /// offset, and not worked out (F3).
+    AppendAligned {
+        /// The semantic, name and index.
+        semantic: String,
+    },
+    /// An element's offset is not a multiple of [`OFFSET_ALIGNMENT`], or
+    /// its bytes end past the largest 32-bit offset.
+    Unaligned {
+        /// The semantic, name and index.
+        semantic: String,
+        /// The offset.
+        offset: u32,
+    },
+    /// An element is on another slot than the first input's: the fetch
+    /// reads one buffer (F7).
+    Slots {
+        /// The semantic, name and index.
+        semantic: String,
+        /// Its slot.
+        slot: u32,
+        /// The first input's slot.
+        first: u32,
+    },
 }
 
 impl InputRefusal {
@@ -223,6 +309,16 @@ impl InputRefusal {
             InputRefusal::Signature { .. } => "Signature",
             InputRefusal::SignatureName { .. } => "SignatureName",
             InputRefusal::SignatureCount(_) => "SignatureCount",
+            InputRefusal::SignatureUnread(_) => "SignatureUnread",
+            InputRefusal::Layout => "Layout",
+            InputRefusal::Unfed { .. } => "Unfed",
+            InputRefusal::Twice { .. } => "Twice",
+            InputRefusal::Format(_) => "Format",
+            InputRefusal::Component { .. } => "Component",
+            InputRefusal::Class { .. } => "Class",
+            InputRefusal::AppendAligned { .. } => "AppendAligned",
+            InputRefusal::Unaligned { .. } => "Unaligned",
+            InputRefusal::Slots { .. } => "Slots",
         }
     }
 }
@@ -276,6 +372,52 @@ impl fmt::Display for InputRefusal {
             InputRefusal::SignatureCount(count) => {
                 write!(f, "{name}: {count} elements, above {INPUT_SLOTS}")
             }
+            InputRefusal::SignatureUnread(why) => {
+                write!(f, "{name}: the ISG1 part was not read: {why}")
+            }
+            InputRefusal::Layout => write!(f, "{name}: the input layout was not read"),
+            InputRefusal::Unfed {
+                register,
+                semantic: Some(semantic),
+            } => write!(
+                f,
+                "{name}: {semantic} (input register {register}) has no layout element"
+            ),
+            InputRefusal::Unfed {
+                register,
+                semantic: None,
+            } => write!(
+                f,
+                "{name}: input register {register} has no signature element"
+            ),
+            InputRefusal::Twice { semantic } => {
+                write!(f, "{name}: {semantic} has two layout elements")
+            }
+            InputRefusal::Format(format) => write!(f, "{name} {format}"),
+            InputRefusal::Component {
+                semantic,
+                used,
+                format,
+            } => write!(
+                f,
+                "{name}: {semantic} uses components {used:#x}, beyond format {format}"
+            ),
+            InputRefusal::Class {
+                semantic,
+                class,
+                step,
+            } => write!(f, "{name}: {semantic} has class {class} step {step}"),
+            InputRefusal::AppendAligned { semantic } => {
+                write!(f, "{name}: {semantic} has an append-aligned offset")
+            }
+            InputRefusal::Unaligned { semantic, offset } => {
+                write!(f, "{name}: {semantic} is at offset {offset}")
+            }
+            InputRefusal::Slots {
+                semantic,
+                slot,
+                first,
+            } => write!(f, "{name}: {semantic} is on slot {slot}, not {first}"),
         }
     }
 }
@@ -334,6 +476,13 @@ pub fn input_record(record: &[u8], vgprs: u16) -> Result<Option<InputRecord>, In
     }))
 }
 
+/// The highest component of the used mask `used`, which is 1 to 0xf: 0
+/// to 3.
+pub fn highest_component(used: u8) -> u8 {
+    debug_assert!((1..=ALL_COMPONENTS).contains(&used), "used {used:#x}");
+    (u8::BITS - 1 - used.leading_zeros()) as u8
+}
+
 /// Entry `entry` of an input record, its own rules checked.
 fn input_entry(entry: usize, bytes: &[u8], vgprs: u16) -> Result<InputEntry, InputRefusal> {
     let tag = bytes[ENTRY_TAG];
@@ -345,8 +494,7 @@ fn input_entry(entry: usize, bytes: &[u8], vgprs: u16) -> Result<InputEntry, Inp
         return Err(InputRefusal::Used { entry, used });
     }
     let first = bytes[ENTRY_FIRST_VGPR];
-    // `used` is 1 to 0xf, so its highest bit is 0 to 3.
-    let highest = (u8::BITS - 1 - used.leading_zeros()) as u8;
+    let highest = highest_component(used);
     // `entry` is below MAX_INPUTS, so the place fits in a byte.
     let place = FIRST_INPUT_VGPR + INPUT_VGPR_STEP * entry as u8;
     if first != place || u16::from(first + highest) >= vgprs {
@@ -430,6 +578,125 @@ pub fn signature_differs(record: Option<&InputRecord>, elements: &[SignatureElem
         .map(|e| (u32::from(e.register), e.used));
     let has = |value| elements.iter().any(|e| e.system_value == value);
     !fed.eq(entries) || record.vertex_id != has(VERTEX_ID) || record.instance_id != has(INSTANCE_ID)
+}
+
+/// One input as the fetch reads it: the components `used` of the element
+/// at `offset` in slot `slot`'s vertex, of DXGI format `format`, land in
+/// VGPR `first_vgpr` on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Input {
+    /// The semantic its signature element names, name and index.
+    pub semantic: String,
+    /// The VGPR of component x.
+    pub first_vgpr: u8,
+    /// The components the shader uses, x in bit 0.
+    pub used: u8,
+    /// One of [`R32G32B32_FLOAT`], [`R32G32_FLOAT`] and [`R8G8B8A8_UNORM`].
+    pub format: u32,
+    /// The vertex buffer slot.
+    pub slot: u32,
+    /// The byte offset in a vertex.
+    pub offset: u32,
+}
+
+/// The plan of a vertex shader's fetch (F4): its inputs in record order,
+/// all on one slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fetch {
+    /// The inputs, one for each record entry, in its order.
+    pub inputs: Vec<Input>,
+    /// The bytes of a vertex the inputs read: the largest offset plus its
+    /// format's bytes, which the bound stride must hold (F7).
+    pub reads: u32,
+}
+
+/// The components and bytes of `format`, if the fetch reads it.
+fn format_shape(format: u32) -> Option<(u32, u32)> {
+    const FLOAT_BYTES: u32 = 4;
+    const UNORM8_COMPONENTS: u32 = 4;
+    match format {
+        R32G32B32_FLOAT => Some((3, 3 * FLOAT_BYTES)),
+        R32G32_FLOAT => Some((2, 2 * FLOAT_BYTES)),
+        R8G8B8A8_UNORM => Some((UNORM8_COMPONENTS, DWORD as u32)),
+        _ => None,
+    }
+}
+
+/// The fetch plan of `record`, whose signature is `signature`, from the
+/// pipeline's input layout `elements` (none when the layout was not read,
+/// F3): each entry joined by its signature element's semantic name,
+/// compared without case, and index (F4). Elements no entry names are not
+/// looked at. Checked in this order for each entry: `Unfed`, `Twice`,
+/// `Class` (so an entry fed only by a per-instance desc is `Class`, not
+/// `Unfed` or `Format`), `Format`, `Component`, `AppendAligned`,
+/// `Unaligned`, then `Slots` against the first entry's slot.
+pub fn plan(
+    record: &InputRecord,
+    signature: &[SignatureElement],
+    elements: Option<&[InputElement]>,
+) -> Result<Fetch, InputRefusal> {
+    let elements = elements.ok_or(InputRefusal::Layout)?;
+    let mut inputs: Vec<Input> = Vec::with_capacity(record.entries.len());
+    let mut reads = 0;
+    for entry in &record.entries {
+        let signed = signature
+            .iter()
+            .find(|e| e.register == u32::from(entry.register));
+        let unfed = |semantic| InputRefusal::Unfed {
+            register: entry.register,
+            semantic,
+        };
+        let signed = signed.ok_or_else(|| unfed(None))?;
+        let semantic = format!("{}{}", signed.name, signed.index);
+        let mut named = elements
+            .iter()
+            .filter(|e| e.index == signed.index && e.semantic.eq_ignore_ascii_case(&signed.name));
+        let element = named.next().ok_or_else(|| unfed(Some(semantic.clone())))?;
+        if named.next().is_some() {
+            return Err(InputRefusal::Twice { semantic });
+        }
+        if element.class != PER_VERTEX || element.step != 0 {
+            return Err(InputRefusal::Class {
+                semantic,
+                class: element.class,
+                step: element.step,
+            });
+        }
+        let (components, bytes) =
+            format_shape(element.format).ok_or(InputRefusal::Format(element.format))?;
+        if u32::from(entry.used) >> components != 0 {
+            return Err(InputRefusal::Component {
+                semantic,
+                used: entry.used,
+                format: element.format,
+            });
+        }
+        // An aligned offset just below APPEND_ALIGNED would overflow.
+        let end = match element.offset {
+            APPEND_ALIGNED => return Err(InputRefusal::AppendAligned { semantic }),
+            offset => match offset.checked_add(bytes) {
+                Some(end) if offset % OFFSET_ALIGNMENT == 0 => end,
+                _ => return Err(InputRefusal::Unaligned { semantic, offset }),
+            },
+        };
+        if let Some(first) = inputs.first().filter(|first| first.slot != element.slot) {
+            return Err(InputRefusal::Slots {
+                semantic,
+                slot: element.slot,
+                first: first.slot,
+            });
+        }
+        reads = reads.max(end);
+        inputs.push(Input {
+            semantic,
+            first_vgpr: entry.first_vgpr,
+            used: entry.used,
+            format: element.format,
+            slot: element.slot,
+            offset: element.offset,
+        });
+    }
+    Ok(Fetch { inputs, reads })
 }
 
 #[cfg(test)]

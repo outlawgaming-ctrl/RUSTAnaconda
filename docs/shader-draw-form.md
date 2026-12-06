@@ -286,9 +286,13 @@ compiled, not run here; they run on Windows CI. Not run in the game.
   and at +0x220 the mask of those VGPRs plus v0 for `SV_VertexID` and v3
   for `SV_InstanceID`. `anaconda_shader::input` reads that record and the
   input signature, refusing by name any record that breaks a rule the
-  title's records held; the meaning of each field is inferred. Only tests
-  read it (vertex fetch 2a): compiled and unit tested, and the game census
-  counts its refusals, not run in the game.
+  title's records held; the meaning of each field is inferred (vertex
+  fetch 2a: compiled and unit tested, and the game census counts its
+  refusals). `input::plan` joins the record to the pipeline's input
+  layout by semantic name, without case, and index (vertex fetch 2b),
+  for formats 6, 16 and 28 on one slot at offsets that are multiples of
+  4, and refuses by name otherwise; only the draw line reads the plan.
+  Compiled and unit tested, not run in the game.
 - **Vertex index.** `SV_VertexID` leaves out the draw's base vertex.
   Whether the console's index register includes it is not established: a
   draw with a base other than 0, or with instances, is refused until it
@@ -1350,8 +1354,13 @@ Runs happen on the owner's machine, and their logs stay out of git.
    are counted on the log (vertex fetch 1). A name is logged escaped, and
    a refusal is keyed without its address so it is logged once. A layout that cannot be read (more than 32 elements,
    an unreadable array or name, a name with no end within 64 bytes) is
-   logged as not read and the pipeline is still described. Compiled and
-   unit tested; not run in the game. The
+   logged as not read and the pipeline is still described. A fetching
+   vertex shader's draw line adds the join of its inputs to that layout
+   (`vertex inputs: layout N; POSITION0 -> register 0 -> v4-v6; ...;
+   slot 0 reads 24 bytes`), or `refused:` and the refusal's name and
+   detail (`anaconda_shader::input::plan`, vertex fetch 2b); a layout not
+   read refuses as `Layout`. Log only: the draw is not keyed, lowered or
+   counted on it. Compiled and unit tested; not run in the game. The
    description keeps the result, so pipelines that differ only in state
    get different numbers, and the pipeline object keeps whether the state
    is carried for the pipeline command. A description whose state is not
