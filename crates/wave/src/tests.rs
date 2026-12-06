@@ -9,7 +9,7 @@
 //! refuses, and each such line says so.
 
 use crate::export::{Exported, REPEATED, SOURCES};
-use crate::input::NOT_THE_PRIM_MASK;
+use crate::input::{setup, Param, NOT_THE_PRIM_MASK};
 use crate::launch::{
     crosses, packing_difference, reads_mask_as_number, refusal_with_helpers, CROSSES_UNLAUNCHED,
     HELPER_FIRST, HELPER_MASK, HELPER_STORE, LANE_NOT_LAUNCHED, MASK_AS_NUMBER,
@@ -840,32 +840,130 @@ fn an_attribute_is_not_read_while_m0_is_not_the_primitive_mask() {
 }
 
 #[test]
-fn interpolation_and_the_differences_are_refused_whatever_the_wave_holds() {
-    let cases: [(Line, Refusal); 6] = [
+fn a_mov_reads_each_of_the_three_parameters() {
+    let lines: [(Line, Param); 3] = [
         (
             ("v_interp_mov_f32_e32 v2, p10, attr0.x", &[0xc80a0000]),
-            Refusal::Operand,
+            Param::P10,
         ),
         (
             ("v_interp_mov_f32_e32 v2, p20, attr0.x", &[0xc80a0001]),
-            Refusal::Operand,
+            Param::P20,
         ),
+        (ATTR0_X, Param::P0),
+    ];
+    for (line, param) in lines {
+        let mut wave = pixel_wave(1 << 9);
+        for (value, p) in (7u32..).zip(Param::ALL) {
+            wave.set_attribute_param(0, 0, p, 9, value);
+        }
+        run(&mut wave, &[line, ENDPGM]).unwrap();
+        assert_eq!(wave.vgpr(2, 9), 7 + param as u32, "{}", line.0);
+        assert_eq!(wave.vgpr(2, 8), UNTOUCHED, "{}", line.0);
+    }
+}
+
+const P1: Line = ("v_interp_p1_f32_e32 v2, v0, attr0.x", &[0xc8080000]);
+const P2: Line = ("v_interp_p2_f32_e32 v2, v1, attr0.x", &[0xc8090001]);
+/// p2 into the register that holds J.
+const P2_OVER_J: Line = ("v_interp_p2_f32_e32 v1, v1, attr0.x", &[0xc8050001]);
+
+/// A pixel wave of lane 0 alone active, with I in v0, J in v1, attr0.x's
+/// P10, P20 and P0, and `d` in v2.
+fn interpolating_wave(i: u32, j: u32, [p10, p20, p0]: [u32; 3], d: u32) -> Wave64 {
+    let mut wave = pixel_wave(1);
+    wave.set_vgpr(0, 0, i);
+    wave.set_vgpr(1, 0, j);
+    wave.set_vgpr(2, 0, d);
+    for (param, value) in [(Param::P10, p10), (Param::P20, p20), (Param::P0, p0)] {
+        wave.set_attribute_param(0, 0, param, 0, value);
+    }
+    wave
+}
+
+#[test]
+fn p1_is_i_times_p10_plus_p0_and_p2_is_j_times_p20_plus_d() {
+    let mut wave = interpolating_wave(HALF, ONE, [TWO, 0x4040_0000, ONE], UNTOUCHED);
+    run(&mut wave, &[P1, ENDPGM]).unwrap();
+    assert_eq!(wave.vgpr(2, 0), TWO, "0.5 * 2 + 1");
+    run(&mut wave, &[P2, ENDPGM]).unwrap();
+    assert_eq!(wave.vgpr(2, 0), 0x40a0_0000, "1 * 3 + 2");
+}
+
+#[test]
+fn p1_rounds_once() {
+    // (1 + 2^-12)^2 = 1 + 2^-11 + 2^-24: rounded first, it is 1 + 2^-11 and
+    // the sum 0; fused, the sum is 2^-24.
+    let a = 0x3f80_0800;
+    let mut wave = interpolating_wave(a, 0, [a, 0, 0xbf80_1000], 0);
+    run(&mut wave, &[P1, ENDPGM]).unwrap();
+    assert_eq!(wave.vgpr(2, 0), 0x3380_0000);
+}
+
+#[test]
+fn p2_reads_its_destination_before_writing_it() {
+    // J = 2 is also D: 2 * 3 + 2.
+    let mut wave = interpolating_wave(0, TWO, [0, 0x4040_0000, 0], 0);
+    run(&mut wave, &[P2_OVER_J, ENDPGM]).unwrap();
+    assert_eq!(wave.vgpr(1, 0), 0x4100_0000);
+}
+
+#[test]
+fn an_interpolation_refuses_what_its_float_row_refuses() {
+    let nan = interpolating_wave(0x7fc0_0000, 0, [TWO, 0, ONE], 0);
+    // 0.5 * 2^-125 = 2^-126, the smallest normal, refused as a result.
+    let denormal = interpolating_wave(HALF, 0, [0x0100_0000, 0, 0], 0);
+    for (mut wave, want) in [(nan, float::NAN), (denormal, float::DENORMAL)] {
+        let before = snapshot(&wave);
+        assert_eq!(refusal(run(&mut wave, &[P1, ENDPGM])), want);
+        assert!(snapshot(&wave) == before, "wrote");
+    }
+}
+
+#[test]
+fn an_interpolation_needs_m0_to_be_the_prim_mask_and_an_active_lane() {
+    let mut wave = interpolating_wave(HALF, ONE, [TWO, TWO, ONE], UNTOUCHED);
+    wave.m0 ^= 1;
+    for line in [P1, P2] {
+        assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), NOT_THE_PRIM_MASK);
+    }
+    wave.exec = 0;
+    run(&mut wave, &[P1, P2, ENDPGM]).unwrap();
+    assert_eq!(wave.vgpr(2, 0), UNTOUCHED);
+}
+
+#[test]
+fn the_other_interpolation_forms_are_refused_whatever_the_wave_holds() {
+    let cases: [(Line, Refusal); 5] = [
         (
             ("v_interp_mov_f32_e32 v2, p0, attr32.x", &[0xc80a8002]),
             Refusal::Operand,
         ),
         (
-            ("v_interp_p1_f32_e32 v2, v0, attr0.x", &[0xc8080000]),
-            Refusal::Opcode,
-        ),
-        (
-            ("v_interp_p2_f32_e32 v2, v0, attr0.x", &[0xc8090000]),
+            (
+                "v_interp_mov_f32_e64 v2, p0, attr0.x",
+                &[0xd6020002, 0x00000400],
+            ),
             Refusal::Opcode,
         ),
         (
             (
-                "v_interp_mov_f32_e64 v2, p0, attr0.x",
-                &[0xd6020002, 0x00000400],
+                "v_interp_p1_f32_e64 v2, v0, attr0.x",
+                &[0xd6000002, 0x00020000],
+            ),
+            Refusal::Opcode,
+        ),
+        (
+            (
+                "v_interp_p2_f32_e64 v2, v1, attr0.x",
+                &[0xd6010002, 0x00020200],
+            ),
+            Refusal::Opcode,
+        ),
+        (
+            (
+                "v_interp_p2_f16 v2, v0, attr0.x, v0",
+                &[0xd75a0002, 0x04020000],
             ),
             Refusal::Opcode,
         ),
@@ -877,6 +975,16 @@ fn interpolation_and_the_differences_are_refused_whatever_the_wave_holds() {
         assert!(snapshot(&wave) == before, "{} wrote", line.0);
         assert_eq!(Wave64::refusal(&decoded(line)), Some(want), "{}", line.0);
     }
+}
+
+#[test]
+fn setup_gives_p0_and_the_differences_of_vertices_1_and_2() {
+    assert_eq!(setup([ONE, 0x4040_0000, HALF]), Ok([ONE, TWO, 0xbf00_0000]));
+    // A difference that cancels is +0, as a sum of floats is.
+    assert_eq!(setup([ONE, ONE, ONE]), Ok([ONE, 0, 0]));
+    assert_eq!(setup([ONE, 0x7fc0_0000, ONE]), Err(float::NAN));
+    // 2^-125 apart by one unit: the difference is below the smallest normal.
+    assert_eq!(setup([0x0100_0000, 0x0100_0001, ONE]), Err(float::DENORMAL));
 }
 
 // --- Exports -----------------------------------------------------------------
@@ -4031,6 +4139,8 @@ fn a_lane_alone_is_lane_0_of_a_wave_of_its_own_and_runs_as_it_did() {
     whole.vcc = 1 << 40 | 1;
     whole.sgprs[7] = 77;
     whole.set_attribute(2, 1, 40, 0x21);
+    whole.set_attribute_param(2, 1, Param::P10, 40, 0x10);
+    whole.set_attribute_param(2, 1, Param::P20, 40, 0x20);
     let mut alone = whole.alone(40);
     assert_eq!((alone.launched, alone.exec), (1, 1));
     assert_eq!(alone.vcc, 1, "its own bit of VCC, as lane 0's");
@@ -4038,6 +4148,8 @@ fn a_lane_alone_is_lane_0_of_a_wave_of_its_own_and_runs_as_it_did() {
     assert_eq!(alone.sgprs[7], 77);
     assert_eq!(alone.vgpr(0, 0), SOURCE + 40);
     assert_eq!(alone.attribute(2, 1, 0), 0x21);
+    assert_eq!(alone.attribute_param(2, 1, Param::P10, 0), 0x10);
+    assert_eq!(alone.attribute_param(2, 1, Param::P20, 0), 0x20);
     assert_eq!(alone.vgpr(0, 3), 0, "lane 3 was not launched");
     assert_eq!(whole.alone(4).exec, 0, "a lane that was not active");
 
@@ -4343,6 +4455,33 @@ fn a_pixel_that_widens_to_its_quad_hands_on_the_same_alone() {
     wave.pixel_quads = true;
     wave.sgprs[2] = PRIM_MASK;
     assert_eq!(packing_difference(&shape, &wave, STEP_LIMIT), Ok(None));
+    // The same shape interpolating as the motivating program does
+    // (§11.3): I in v0, J in v1, p1 then p2 into v2.
+    let interpolating = program(&[
+        MOV_S4_EXEC,
+        WQM_EXEC_EXEC,
+        MOV_M0_S2,
+        P1,
+        P2,
+        AND_EXEC_S4,
+        EXPORT_MRT1,
+        ENDPGM,
+    ]);
+    let mut lit = wave.clone();
+    fill(&mut lit, 0, |l| HALF + l as u32);
+    fill(&mut lit, 1, |_| ONE);
+    for lane in 0..LANES {
+        lit.set_attribute_param(0, 0, Param::P10, lane, TWO + lane as u32);
+        lit.set_attribute_param(0, 0, Param::P20, lane, HALF);
+        lit.set_attribute(0, 0, lane, ONE);
+    }
+    assert_eq!(
+        packing_difference(&interpolating, &lit, STEP_LIMIT),
+        Ok(None)
+    );
+    let mut alone = lit.alone(9);
+    alone.run(&interpolating, STEP_LIMIT).unwrap();
+    assert_ne!(alone.vgpr(2, 0), lit.vgpr(2, 9), "v2 was interpolated");
     // A scalar write in a branch that only a helper keeps alive: lane 1 of
     // a lane's wave alone, which no lane of the whole wave is active in.
     let branch = program(&[

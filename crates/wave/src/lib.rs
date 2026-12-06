@@ -123,8 +123,9 @@ pub struct Wave64 {
     pub prim_mask: u32,
     /// The VGPRs of lanes 0..32, then of lanes 32..64.
     halves: [HalfLanes; HALVES],
-    /// The attributes set, by attribute and channel: each lane's value.
-    attributes: BTreeMap<(u8, u8), [u32; LANES]>,
+    /// The attributes set, by attribute, channel and parameter: each
+    /// lane's value.
+    attributes: BTreeMap<(u8, u8, input::Param), [u32; LANES]>,
     /// What the program exported, by target (see [`export`]).
     pub exports: BTreeMap<u8, export::Exported>,
     /// The memory the wave reads (see [`memory`]).

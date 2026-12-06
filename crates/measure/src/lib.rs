@@ -92,6 +92,18 @@ pub enum Hatch {
     /// per such draw. Removed when a picture and a hardware reference
     /// confirm those assumptions (vertex-fetch.md F1, F4, F5).
     VertexFetchAssumed,
+    /// A made draw whose pixel entry interpolates (reads I/J or a P10 or
+    /// P20 difference, docs/shader-draw-form.md §11.6): I and J from the
+    /// host rasteriser, in v0 and v1 (PERSP_CENTER only, the input
+    /// enables not read), the host geometry entry's vertex order, P10 and
+    /// P20 as correctly rounded single-float differences of vertex 0, and
+    /// a rectangle's fourth corner on the plane of the other three are
+    /// assumed. Counted once per such draw. No switch turns it off.
+    /// Removed when the pixel stage record's input enables and the
+    /// console's attribute and provoking-vertex state are read (draw-form
+    /// §8 step 7), and a captured frame matches I/J and the interpolated
+    /// values.
+    InterpolationAssumed,
     /// A wave of a lowered shader stopped before `s_endpgm`, or never ran:
     /// it reached an instruction the translator refuses or does not lower
     /// yet, a word that does not decode, a branch outside the program, or
@@ -240,12 +252,13 @@ impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 34] = [
+    pub const ALL: [Hatch; 35] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
         Hatch::ShaderApproximate,
         Hatch::VertexFetchAssumed,
+        Hatch::InterpolationAssumed,
         Hatch::ShaderStopped,
         Hatch::CopySkipped,
         Hatch::ReadbackDropped,

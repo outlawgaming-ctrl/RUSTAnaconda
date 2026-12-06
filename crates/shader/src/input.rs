@@ -879,7 +879,7 @@ fn regs(value: &Value) -> Vec<Reg> {
 /// provenance pass takes them, and what it reads that no operand names
 /// (SCC for a branch on it and the scalar operations that add or select
 /// by it, VCC for a branch on it, M0 for interpolation, the destination
-/// of a float opcode that adds it, `v_fmac_f32`). EXEC read that
+/// of an opcode that adds it, `v_fmac_f32` and `v_interp_p2_f32`). EXEC read that
 /// way is left out: every vector instruction reads it (F5).
 fn reads_of(inst: &Instruction, name: &str) -> Vec<Reg> {
     let mut read: Vec<Reg> = provenance::reads(inst, name)
@@ -911,6 +911,14 @@ fn reads_of(inst: &Instruction, name: &str) -> Vec<Reg> {
     }
     if inst.encoding == Encoding::Vintrp {
         read.push(Reg::M0);
+        // `v_interp_p2_f32` adds to its destination's value.
+        if name == "v_interp_p2_f32" {
+            read.extend(
+                inst.operand(Field::Vdst)
+                    .into_iter()
+                    .flat_map(|op| regs(&op.value)),
+            );
+        }
     }
     read
 }

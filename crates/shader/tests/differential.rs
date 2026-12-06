@@ -154,6 +154,11 @@ const LEAST: &[u32] = &[0xd551_0001, 0x040e_0500];
 /// `v_sqrt_f32_e32 v1, v0` and `v_rcp_f32_e32 v1, v0`.
 const ROOT: &[u32] = &[0x7e02_6700];
 const RECIPROCAL: &[u32] = &[0x7e02_5500];
+/// `v_interp_p1_f32_e32 v2, v0, attr0.x`, `v_interp_p2_f32_e32 v2, v1,
+/// attr0.x` and `v_interp_mov_f32_e32 v2, p10, attr0.x`.
+const INTERPOLATE_P1: &[u32] = &[0xc808_0000];
+const INTERPOLATE_P2: &[u32] = &[0xc809_0001];
+const COPY_P10: &[u32] = &[0xc80a_0000];
 
 #[test]
 fn a_shader_that_rounds_or_stands_in_says_so() {
@@ -163,6 +168,10 @@ fn a_shader_that_rounds_or_stands_in_says_so() {
         (ROOT, vec!["v_sqrt_f32_e32"]),
         // A minimum is exact whatever the float mode.
         (LEAST, vec![]),
+        // An interpolation rounds once as a fused sum; a copy is exact.
+        (INTERPOLATE_P1, vec!["v_interp_p1_f32_e32"]),
+        (INTERPOLATE_P2, vec!["v_interp_p2_f32_e32"]),
+        (COPY_P10, vec![]),
     ] {
         let program = alone_program(words);
         for form in [lower, lower_lane] {

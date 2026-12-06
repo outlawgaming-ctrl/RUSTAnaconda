@@ -300,6 +300,9 @@ pub struct Executed {
     /// writes the fetch (`Hatch::VertexFetchAssumed`, design
     /// vertex-fetch.md F8).
     pub draws_fetch_assumed: u64,
+    /// Made draws whose pixel entry interpolates
+    /// (`Hatch::InterpolationAssumed`, docs/shader-draw-form.md §11.6).
+    pub draws_interpolation_assumed: u64,
     /// Made draws whose targets' earlier contents the host does not carry
     /// and the draw may not overwrite (`Hatch::PlaceholderTexture`,
     /// first-draw PR K item 5).
@@ -318,6 +321,7 @@ impl Executed {
                 self.draws_waited += u64::from(made.waited);
                 self.draws_approximate += u64::from(made.approximate);
                 self.draws_fetch_assumed += u64::from(made.fetch_assumed);
+                self.draws_interpolation_assumed += u64::from(made.interpolation_assumed);
                 self.draws_placeholder += u64::from(made.placeholder);
             }
             Err(why) => self.draws_refused.add(why),
@@ -342,6 +346,7 @@ impl Executed {
         self.barriers_made = 0;
         self.draws_approximate = 0;
         self.draws_fetch_assumed = 0;
+        self.draws_interpolation_assumed = 0;
         self.draws_placeholder = 0;
         self.stops_reached = 0;
         self
@@ -469,6 +474,8 @@ pub struct Made {
     pub approximate: bool,
     /// Whether its vertex entry fetches its inputs.
     pub fetch_assumed: bool,
+    /// Whether its pixel entry interpolates.
+    pub interpolation_assumed: bool,
     /// Whether its targets' earlier contents count and the host does not
     /// carry them.
     pub placeholder: bool,
@@ -2388,6 +2395,7 @@ mod tests {
                     waited: true,
                     approximate: true,
                     fetch_assumed: true,
+                    interpolation_assumed: true,
                     placeholder: false,
                 }),
                 Err(Unresolved::Topology),
@@ -2395,6 +2403,7 @@ mod tests {
                     waited: false,
                     approximate: true,
                     fetch_assumed: false,
+                    interpolation_assumed: false,
                     placeholder: true,
                 }),
                 Err(Unresolved::Arguments),
@@ -2409,6 +2418,7 @@ mod tests {
             (2, 1)
         );
         assert_eq!(executed.draws_fetch_assumed, 1);
+        assert_eq!(executed.draws_interpolation_assumed, 1);
         assert_eq!(executed.draws_refused.of(Unresolved::Topology), 1);
         assert_eq!(executed.draws_refused.of(Unresolved::Arguments), 1);
         assert_eq!(executed.draws_refused.total(), 2);
@@ -2475,6 +2485,7 @@ mod tests {
             barriers_made: 4,
             draws_approximate: 3,
             draws_fetch_assumed: 1,
+            draws_interpolation_assumed: 1,
             draws_placeholder: 2,
             stops_reached: 4,
             ..Executed::default()
@@ -2490,10 +2501,11 @@ mod tests {
             (
                 failed.draws_approximate,
                 failed.draws_fetch_assumed,
+                failed.draws_interpolation_assumed,
                 failed.draws_placeholder,
                 failed.stops_reached
             ),
-            (0, 0, 0, 0),
+            (0, 0, 0, 0, 0),
             "nothing counted for work not shown to have run"
         );
         assert_eq!(failed.draws_refused.of(Unresolved::Host), 3);

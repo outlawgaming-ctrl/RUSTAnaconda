@@ -273,9 +273,10 @@ pub struct Arguments {
     pub vertex_stops: u64,
     /// The pixel entry's stop counters, written at [`PIXEL_STOPS_ROOT`].
     pub pixel_stops: u64,
-    /// A rectangle pipeline's geometry entry's stop counters, one per
-    /// `anaconda_shader::RectStop` (read back with `RectStop::outcome`),
-    /// written at [`GEOMETRY_STOPS_ROOT`]; unread by any other pipeline.
+    /// A geometry entry's stop counters, one per
+    /// `anaconda_shader::GeometryStop` (read back with
+    /// `GeometryStop::outcome`), written at [`GEOMETRY_STOPS_ROOT`]; unread
+    /// by a pipeline with no geometry entry.
     pub geometry_stops: u64,
     /// Whether the launch SGPRs come from an assumed map
     /// (`Hatch::ShaderApproximate`).
@@ -283,6 +284,9 @@ pub struct Arguments {
     /// Whether the vertex entry fetches its inputs, as the host writes
     /// the fetch (`Hatch::VertexFetchAssumed`).
     pub fetch_assumed: bool,
+    /// Whether the pixel entry interpolates, its I/J and differences
+    /// assumed (`Hatch::InterpolationAssumed`).
+    pub interpolation_assumed: bool,
     /// Whether the draw's targets' earlier contents count and are not
     /// carried (`Hatch::PlaceholderTexture`).
     pub placeholder: bool,
@@ -796,6 +800,7 @@ impl Recorder<'_> {
             waited,
             approximate: arguments.approximate,
             fetch_assumed: arguments.fetch_assumed,
+            interpolation_assumed: arguments.interpolation_assumed,
             placeholder: arguments.placeholder,
         })
     }

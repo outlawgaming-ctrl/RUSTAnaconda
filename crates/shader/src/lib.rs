@@ -50,12 +50,12 @@ mod survey;
 
 pub use anaconda_wave::export::ColourFormat;
 pub use draw::{
-    draw_stop_names, rectangle, ColourTarget, DrawError, DrawStop, Launch, Linkage,
-    GEOMETRY_PROFILE, GEOMETRY_STOPS, PARAMETERS_OUT, PIXEL_PROFILE, PIXEL_STOPS, VERTEX_PROFILE,
-    VERTEX_STOPS,
+    draw_stop_names, fourth_barycentrics, rectangle, triangle, ColourTarget, DrawError, DrawStop,
+    Launch, Linkage, PixelLaunch, Setup, BARYCENTRICS, GEOMETRY_PROFILE, GEOMETRY_STOPS,
+    PARAMETERS_OUT, PIXEL_PROFILE, PIXEL_STOPS, STAGE_REGISTERS, VERTEX_PROFILE, VERTEX_STOPS,
 };
 pub use provenance::{Most, Provenance};
-pub use rect::{fourth, Corner, Rect, RectStop};
+pub use rect::{fourth, Corner, GeometryStop, Rect};
 pub use state::{draw_launch, memory_image, Layout, Region, Slot, Stop, DRAW_PRIM_MASK};
 pub use survey::{survey, survey_inputs, Count, Survey, Tally};
 
@@ -83,8 +83,13 @@ use std::fmt::Write;
 pub const ENTRY: &str = "main";
 
 /// Float opcodes the float unit runs as another of the same function, so
-/// FXC inlines it once: (opcode, the one called).
-pub const FLOAT_ALIASES: &[(&str, &str)] = &[("v_fmac_f32", "v_fma_f32")];
+/// FXC inlines it once: (opcode, the one called). The interpolations run
+/// as `anaconda_wave::input::INTERPOLATED_AS`.
+pub const FLOAT_ALIASES: &[(&str, &str)] = &[
+    ("v_fmac_f32", "v_fma_f32"),
+    ("v_interp_p1_f32", "v_fma_f32"),
+    ("v_interp_p2_f32", "v_fma_f32"),
+];
 /// The profile the lowered shader compiles for: no host wave operations
 /// and no 64-bit integers, so every Direct3D 12 driver runs it.
 pub const PROFILE: &str = "cs_5_0";
@@ -99,8 +104,12 @@ pub const BRANCH_OUTSIDE: &str = "(branch outside the program)";
 /// What it calls a stop that is not a reason of the program's.
 const NO_REASON: &str = "(not a reason)";
 
+/// The software single floats ([`float_constants`] go before them): the
+/// text a lowered shader and a setup geometry entry share
+/// (docs/shader-draw-form.md §11.5).
+pub(crate) const FLOAT: &str = include_str!("float.hlsl");
 /// The helpers every lowered shader starts with.
-const PRELUDE: &str = include_str!("prelude.hlsl");
+const PRELUDE: &str = concat!(include_str!("float.hlsl"), include_str!("prelude.hlsl"));
 /// Spaces a nested block is indented by.
 const INDENT: usize = 4;
 
@@ -284,18 +293,10 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         ("FIELD_OFFSET", FIELD_OFFSET as usize),
         ("FIELD_WIDTH_SHIFT", FIELD_WIDTH_SHIFT as usize),
         ("FIELD_WIDTH_BITS", FIELD_WIDTH_BITS as usize),
-        ("FLOAT_LESS", usize::from(float::LESS)),
-        ("FLOAT_EQUAL", usize::from(float::EQUAL)),
-        ("FLOAT_GREATER", usize::from(float::GREATER)),
-        ("FLOAT_UNORDERED", usize::from(float::UNORDERED)),
-        ("FLOAT_ANY_RELATION", usize::from(float::ANY_RELATION)),
     ] {
         let _ = writeln!(text, "static const uint {name} = {value}u;");
     }
-    // A float refusal's number in the shader is its place in the list.
-    for (number, (name, _)) in (1..).zip(float::REFUSALS) {
-        let _ = writeln!(text, "static const uint {name} = {number}u;");
-    }
+    text += &float_constants();
     let mut program = String::from(PRELUDE);
     program += &emitter.tables;
     let (float_state, float_unit) = float_unit(&emitter.float_ops);
@@ -329,6 +330,25 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         fetches: emitter.fetches,
         step_limit,
     }
+}
+
+/// The constants [`FLOAT`] reads: the float relations and the float
+/// refusals, each refusal numbered by its place in `float::REFUSALS`.
+pub(crate) fn float_constants() -> String {
+    let mut text = String::new();
+    for (name, value) in [
+        ("FLOAT_LESS", float::LESS),
+        ("FLOAT_EQUAL", float::EQUAL),
+        ("FLOAT_GREATER", float::GREATER),
+        ("FLOAT_UNORDERED", float::UNORDERED),
+        ("FLOAT_ANY_RELATION", float::ANY_RELATION),
+    ] {
+        let _ = writeln!(text, "static const uint {name} = {value}u;");
+    }
+    for (number, (name, _)) in (1..).zip(float::REFUSALS) {
+        let _ = writeln!(text, "static const uint {name} = {number}u;");
+    }
+    text
 }
 
 /// The compute entry's state: the waves' states end to end in `waves`,
@@ -584,6 +604,107 @@ impl Lowered {
 mod tests {
     use super::*;
     use anaconda_wave::Wave64;
+
+    /// `v_fma_f32 v1, v0, v2, v3`, `v_interp_p1_f32_e32 v2, v0, attr0.x`,
+    /// `v_interp_p2_f32_e32 v2, v1, attr0.x`, `s_endpgm`.
+    const FUSED_AND_INTERPOLATED: &[u32] =
+        &[0xd54b_0001, 0x040e_0500, 0xc808_0000, 0xc809_0001, ENDPGM];
+
+    #[test]
+    fn every_fused_sum_and_interpolation_is_one_case_of_the_float_unit() {
+        use anaconda_wave::input::{Param, INTERPOLATED_AS};
+        for (alias, called) in FLOAT_ALIASES
+            .iter()
+            .filter(|(a, _)| a.starts_with("v_interp_"))
+        {
+            assert_eq!(*called, INTERPOLATED_AS, "{alias}");
+        }
+        for lowered in [
+            lower(FUSED_AND_INTERPOLATED, STEP_LIMIT),
+            lower_lane(FUSED_AND_INTERPOLATED, STEP_LIMIT),
+        ] {
+            let own = lowered
+                .program
+                .strip_prefix(PRELUDE)
+                .expect("the prelude first");
+            assert_eq!(own.matches("v_fma_f32(a, b, c, why)").count(), 1, "{own}");
+            assert_eq!(own.matches("value = v_").count(), 1, "one case: {own}");
+            assert_eq!(
+                lowered.approximations(),
+                ["v_fma_f32", "v_interp_p1_f32_e32", "v_interp_p2_f32_e32"]
+            );
+            // Only the parameters read are placed: P10 and P0 by p1, P20
+            // by p2.
+            let attributes: Vec<Slot> = lowered
+                .layout
+                .slots()
+                .iter()
+                .copied()
+                .filter(|slot| matches!(slot, Slot::Attribute(..)))
+                .collect();
+            assert_eq!(
+                attributes,
+                [Param::P10, Param::P0, Param::P20].map(|p| Slot::Attribute(0, 0, p))
+            );
+        }
+    }
+
+    #[test]
+    fn the_software_floats_use_no_state_and_call_only_their_own_functions() {
+        assert!(PRELUDE.starts_with(FLOAT));
+        for state in ["ld(", "st(", "HELD", "register(", "LANES"] {
+            assert!(!FLOAT.contains(state), "{state}");
+        }
+        let code: String = FLOAT
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let words = |text: &str| -> Vec<(String, bool)> {
+            // Each identifier, and whether a `(` follows it.
+            let mut out = Vec::new();
+            let mut rest = text;
+            while let Some(start) = rest.find(|c: char| c.is_ascii_alphabetic() || c == '_') {
+                rest = &rest[start..];
+                let end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(rest.len());
+                let called = rest[end..].trim_start().starts_with('(');
+                out.push((rest[..end].to_string(), called));
+                rest = &rest[end..];
+            }
+            out
+        };
+        let all = words(&code);
+        let defined: Vec<&str> = all
+            .windows(2)
+            .filter(|w| ["uint", "uint2", "bool", "int"].contains(&w[0].0.as_str()) && w[1].1)
+            .map(|w| w[1].0.as_str())
+            .collect();
+        let intrinsics = [
+            "abs", "for", "if", "int", "max", "min", "return", "uint", "uint2",
+        ];
+        for (name, called) in &all {
+            if *called {
+                let known = defined.contains(&name.as_str()) || intrinsics.contains(&name.as_str());
+                assert!(known, "float.hlsl calls {name}, which it does not define");
+            }
+        }
+        // And the constants it reads but does not define are the float ones.
+        let constants = float_constants();
+        for (name, _) in all.iter().filter(|(n, c)| {
+            !c && n
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit())
+                && n.len() > 1
+        }) {
+            let own = FLOAT.contains(&format!("static const uint {name} ="));
+            assert!(
+                own || constants.contains(&format!("static const uint {name} =")),
+                "{name}"
+            );
+        }
+    }
 
     /// `s_nop 0`.
     const NOP: u32 = 0xbf80_0000;
