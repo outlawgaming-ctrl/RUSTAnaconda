@@ -25,7 +25,8 @@
 //!
 //! It runs the instructions around the wave operations: the scalar ALU and
 //! compares on 32- and 64-bit values, program control, jumps and calls
-//! between code runs ([`jump`]), a write of the
+//! between code runs ([`jump`]), the host-written vertex fetch in place of
+//! a vertex program's call at dword 0 ([`fetch`]), a write of the
 //! float mode that keeps single floats rounding to nearest even
 //! ([`scalar::set_mode`]), and the 32-bit
 //! integer vector ALU (the high dword of a product and a shift and add of
@@ -308,9 +309,16 @@ impl Wave64 {
             instruction: inst.to_string(),
             refusal,
         };
-        let flow = self.execute(&inst).map_err(refused)?;
         let next = at + len;
         let within = |at| jump::Place { run: place.run, at };
+        // Code::new gave a fetch only to a main run whose first instruction
+        // is the call; the fetch's link is no entry a jump can reach.
+        if let (Some(fetching), jump::Place { run: 0, at: 0 }) = (code.fetching(), place) {
+            let link = jump::link(place.run, next);
+            self.fetch(&inst, fetching, link).map_err(refused)?;
+            return Ok(Some(within(next)));
+        }
+        let flow = self.execute(&inst).map_err(refused)?;
         let to = match flow {
             Flow::End => return Ok(None),
             Flow::Next => within(next),

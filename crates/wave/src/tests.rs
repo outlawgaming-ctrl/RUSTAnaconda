@@ -30,7 +30,7 @@ pub(crate) const STEP_LIMIT: u64 = 1_000;
 /// Every lane active.
 pub(crate) const ALL_LANES: u64 = u64::MAX;
 /// A value no test writes: a lane that still holds it was left alone.
-const UNTOUCHED: u32 = 0xdead_beef;
+pub(crate) const UNTOUCHED: u32 = 0xdead_beef;
 /// An SGPR pair that holds `UNTOUCHED` in both dwords.
 const UNTOUCHED_PAIR: u64 = (UNTOUCHED as u64) << u32::BITS | UNTOUCHED as u64;
 /// What the tests put in v0: lane `l` holds `SOURCE + l`.

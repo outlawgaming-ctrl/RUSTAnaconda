@@ -18,12 +18,17 @@
 //! `anaconda_shader::input`). The interpreter has no provenance and does
 //! not look for such readers; it never sees a token it did not write as a
 //! known entry.
+//!
+//! The vertex fetch's call at dword 0 ([`crate::fetch`]) writes its token
+//! the same way but adds no entry: the fetch has returned, so a later jump
+//! to the token is refused with [`CODE_NOT_GIVEN`].
 
 use crate::access::Register;
+use crate::fetch::{Fetching, FETCH_ALIGNMENT};
 use crate::scalar::{destination, immediate};
-use crate::{Error, Flow, Refusal, Wave64};
+use crate::{base_name, Error, Flow, Refusal, Wave64};
 use anaconda_rdna::table::Field;
-use anaconda_rdna::{Instruction, Operand, Value};
+use anaconda_rdna::{decode_wave, Instruction, Operand, Value, Wave};
 use std::collections::BTreeMap;
 
 /// The jump to a register's address, which a return is.
@@ -94,11 +99,13 @@ pub struct Callee<'a> {
 }
 
 /// A program made of code runs: the main run, which a wave starts at, and
-/// the callees a jump can reach.
+/// the callees a jump can reach; for a fetching vertex program, what its
+/// fetch reads ([`crate::fetch`]).
 #[derive(Clone, Debug)]
 pub struct Code<'a> {
     main: &'a [u32],
     callees: Vec<Callee<'a>>,
+    fetching: Option<Fetching<'a>>,
 }
 
 impl<'a> Code<'a> {
@@ -107,14 +114,24 @@ impl<'a> Code<'a> {
         Code {
             main,
             callees: Vec::new(),
+            fetching: None,
         }
     }
 
-    /// A program of the main run and `callees`. Refused, with
+    /// A program of the main run and `callees`, which runs `fetching` in
+    /// place of the call at dword 0 when it is given. Refused, with
     /// [`Error::Code`], when two callees have one entry, an entry has the
     /// high bits of a link token, there are more runs than a token can
-    /// name, or a run is longer than its offsets.
-    pub fn new(main: &'a [u32], callees: Vec<Callee<'a>>) -> Result<Code<'a>, Error> {
+    /// name, a run is longer than its offsets, or a fetch is given to a
+    /// main run that does not start with [`CALL_REGISTER`], names a
+    /// component its format lacks or a VGPR past the last, or has an
+    /// input at an offset that is not a multiple of [`FETCH_ALIGNMENT`]
+    /// or that ends past the buffer's stride.
+    pub fn new(
+        main: &'a [u32],
+        callees: Vec<Callee<'a>>,
+        fetching: Option<Fetching<'a>>,
+    ) -> Result<Code<'a>, Error> {
         if callees.len() >= MOST_RUNS {
             return Err(Error::Code("more code runs than a link token names"));
         }
@@ -132,7 +149,43 @@ impl<'a> Code<'a> {
             }
             entries.push(callee.entry);
         }
-        Ok(Code { main, callees })
+        if let Some(fetching) = &fetching {
+            let first = decode_wave(main, 0, Wave::Wave64).ok();
+            if !first.is_some_and(|(inst, _)| base_name(inst.info.name) == CALL_REGISTER) {
+                return Err(Error::Code(
+                    "a fetch on a main run that does not start with a call",
+                ));
+            }
+            if !fetching.fetch.inputs.iter().all(|input| input.fits()) {
+                return Err(Error::Code(
+                    "a fetch input with a component its format lacks or past the last VGPR",
+                ));
+            }
+            let inputs = &fetching.fetch.inputs;
+            if inputs
+                .iter()
+                .any(|input| input.offset % FETCH_ALIGNMENT != 0)
+            {
+                return Err(Error::Code("a fetch input at an unaligned offset"));
+            }
+            if !inputs
+                .iter()
+                .all(|input| input.within(fetching.buffer.stride()))
+            {
+                return Err(Error::Code("a fetch input that ends past the stride"));
+            }
+        }
+        Ok(Code {
+            main,
+            callees,
+            fetching,
+        })
+    }
+
+    /// What the call at dword 0 of the main run fetches, if the program
+    /// was given a fetch.
+    pub(crate) fn fetching(&self) -> Option<&Fetching<'a>> {
+        self.fetching.as_ref()
     }
 
     /// The dwords of code run `run`.
@@ -153,7 +206,7 @@ impl<'a> Code<'a> {
     }
 }
 
-/// Whether `name` (see [`base_name`](crate::base_name)) is one of the jumps
+/// Whether `name` (see [`base_name`]) is one of the jumps
 /// and calls this module runs.
 pub fn is_jump(name: &str) -> bool {
     [JUMP_REGISTER, CALL_REGISTER, CALL_PLACE].contains(&name)
@@ -199,4 +252,4 @@ impl Wave64 {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

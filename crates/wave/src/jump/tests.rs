@@ -15,7 +15,7 @@ const ENTRY: u64 = 0x0001_0000_0100;
 /// Where the second callee's code is.
 const ENTRY_INNER: u64 = 0x0001_0000_0200;
 /// The SGPR pair the calls write their return address to.
-const LINK_PAIR: usize = 30;
+pub(crate) const LINK_PAIR: usize = 30;
 /// The SGPR pair that holds the first callee's entry.
 const TARGET_PAIR: usize = 2;
 /// The SGPR pair that holds the second callee's entry.
@@ -23,7 +23,7 @@ const INNER_PAIR: usize = 4;
 /// The SGPR pair a callee that calls keeps its return address in.
 const SAVED_PAIR: usize = 6;
 
-const CALL: Line = ("s_swappc_b64 s[30:31], s[2:3]", &[0xbe9e2102]);
+pub(crate) const CALL: Line = ("s_swappc_b64 s[30:31], s[2:3]", &[0xbe9e2102]);
 const CALL_INNER: Line = ("s_swappc_b64 s[30:31], s[4:5]", &[0xbe9e2104]);
 const CALL_INTO_EXEC: Line = ("s_swappc_b64 exec, s[2:3]", &[0xbefe2102]);
 const CALL_TO_NULL: Line = ("s_swappc_b64 null, s[2:3]", &[0xbefd2102]);
@@ -34,7 +34,7 @@ const CALL_LITERAL_SOURCE: Line = (
 );
 const CALL_PLACE_1: Line = ("s_call_b64 s[30:31], 1", &[0xbb1e0001]);
 const CALL_PLACE_5: Line = ("s_call_b64 s[30:31], 5", &[0xbb1e0005]);
-const RETURN: Line = ("s_setpc_b64 s[30:31]", &[0xbe80201e]);
+pub(crate) const RETURN: Line = ("s_setpc_b64 s[30:31]", &[0xbe80201e]);
 const RETURN_TO_TARGET_PAIR: Line = ("s_setpc_b64 s[2:3]", &[0xbe802002]);
 const SAVE_LINK: Line = ("s_mov_b64 s[6:7], s[30:31]", &[0xbe86041e]);
 const RESTORE_LINK: Line = ("s_mov_b64 s[30:31], s[6:7]", &[0xbe9e0406]);
@@ -70,6 +70,7 @@ fn run_with(wave: &mut Wave64, main: &[Line], callees: [&[Line]; 2]) -> Result<u
                 code: &inner,
             },
         ],
+        None,
     )
     .unwrap();
     wave.run_code(&code, STEP_LIMIT)
@@ -260,7 +261,7 @@ fn code_runs_are_refused_where_an_entry_is_ambiguous() {
         entry,
         code: &words,
     };
-    let refused = |callees| Code::new(&words, callees).unwrap_err();
+    let refused = |callees| Code::new(&words, callees, None).unwrap_err();
     assert_eq!(
         refused(vec![at(ENTRY), at(ENTRY)]),
         Error::Code("two callees at one entry")
@@ -269,7 +270,7 @@ fn code_runs_are_refused_where_an_entry_is_ambiguous() {
         refused(vec![at(link(0, 0))]),
         Error::Code("a callee entry with the high bits of a link")
     );
-    assert!(Code::new(&words, vec![at(ENTRY), at(ENTRY_INNER)]).is_ok());
+    assert!(Code::new(&words, vec![at(ENTRY), at(ENTRY_INNER)], None).is_ok());
     // With the main run, one callee too many for a token's run number.
     let many = (0..MOST_RUNS as u64).map(|n| at(ENTRY + 4 * n)).collect();
     assert_eq!(
