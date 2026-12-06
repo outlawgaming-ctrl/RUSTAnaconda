@@ -66,12 +66,13 @@ use super::barrier::{host_barrier, HostBarrier, TextureBarrier, TEXTURE_BARRIERS
 use super::target::{bound_targets, Target, TargetKind};
 use super::{
     draw_refusal, indexed_draw_refusal, u32_at, Bound, Command, IndexBuffer, PlanChanged,
-    Recording, RootView, Span, Topology, VertexBuffer, BLEND_FACTOR_BYTES, CLEAR_COLOR_BYTES,
-    CPU_HANDLE_BYTES, RECT_BYTES, RENDER_TARGETS_MAX, ROOT_CONSTANTS_MAX, ROOT_CONSTANT_BYTES,
-    VIEWPORTS_MAX, VIEWPORT_BYTES, WORD_BYTES,
+    Recording, Refusal, RootView, Span, Topology, VertexBuffer, BLEND_FACTOR_BYTES,
+    CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES, RENDER_TARGETS_MAX, ROOT_CONSTANTS_MAX,
+    ROOT_CONSTANT_BYTES, VIEWPORTS_MAX, VIEWPORT_BYTES, WORD_BYTES,
 };
 use anaconda_pipeline::{TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The lowest viewport origin D3D12 takes (`D3D12_VIEWPORT_BOUNDS_MIN`).
 pub const VIEWPORT_BOUNDS_MIN: i32 = -32768;
@@ -246,6 +247,17 @@ impl Unresolved {
     ];
 }
 
+/// Draws refused as [`Unresolved::State`] in this process, by
+/// [`Refusal::kind`]: evidence for which state gap drops the most draws.
+pub static STATE_REFUSED: [AtomicU64; Refusal::KINDS] =
+    [const { AtomicU64::new(0) }; Refusal::KINDS];
+
+/// [`Unresolved::State`], counting `why` in [`STATE_REFUSED`].
+fn state_refused(why: Refusal) -> Unresolved {
+    STATE_REFUSED[why.kind()].fetch_add(1, Ordering::Relaxed);
+    Unresolved::State
+}
+
 /// How many draws or clears were refused, by reason.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tally([u64; Unresolved::COUNT]);
@@ -266,6 +278,13 @@ impl Tally {
     /// Counts `count` refused for `why`.
     fn add_count(&mut self, why: Unresolved, count: u64) {
         self.0[why as usize] += count;
+    }
+
+    /// Adds every count of `other`.
+    pub fn merge(&mut self, other: &Tally) {
+        for (mine, theirs) in self.0.iter_mut().zip(other.0) {
+            *mine += theirs;
+        }
     }
 
     /// How many were refused for `why`.
@@ -736,8 +755,8 @@ fn decode_draw(
     bound: &Bound,
     [vertices, instances, start_vertex, start_instance]: [u32; 4],
 ) -> Result<Draw, Unresolved> {
-    if draw_refusal(bound, instances, start_vertex, start_instance).is_some() {
-        return Err(Unresolved::State);
+    if let Some(why) = draw_refusal(bound, instances, start_vertex, start_instance) {
+        return Err(state_refused(why));
     }
     // `draw_refusal` refused a draw with no pipeline.
     let pipeline = bound.pipeline.ok_or(Unresolved::State)?;
@@ -861,8 +880,8 @@ fn decode_indexed(
     [indices, instances, start_index, start_instance]: [u32; 4],
     base_vertex: i32,
 ) -> Result<Draw, Unresolved> {
-    if indexed_draw_refusal(bound, instances, base_vertex, start_instance).is_some() {
-        return Err(Unresolved::State);
+    if let Some(why) = indexed_draw_refusal(bound, instances, base_vertex, start_instance) {
+        return Err(state_refused(why));
     }
     let draw = decode_draw(recording, bound, [indices, instances, 0, start_instance])?;
     let buffer = bound.index_buffer.ok_or(Unresolved::IndexBuffer)?;
@@ -1307,6 +1326,19 @@ mod tests {
         tally.add(Unresolved::Marked);
         let reasons: Vec<_> = tally.reasons().collect();
         assert_eq!(reasons, [(Unresolved::Marked, 1), (Unresolved::Barrier, 2)]);
+        let mut sum = tally;
+        sum.merge(&tally);
+        assert_eq!(sum.of(Unresolved::Barrier), 4);
+        assert_eq!(sum.total(), 6);
+    }
+
+    #[test]
+    fn a_state_refusal_is_counted_by_its_kind() {
+        let kind = Refusal::Instances(2).kind();
+        assert_eq!(Refusal::NAMES[kind], "instances");
+        let before = STATE_REFUSED[kind].load(Ordering::Relaxed);
+        assert_eq!(state_refused(Refusal::Instances(2)), Unresolved::State);
+        assert!(STATE_REFUSED[kind].load(Ordering::Relaxed) > before);
     }
 
     #[test]

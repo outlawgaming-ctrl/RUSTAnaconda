@@ -31,13 +31,13 @@ use anaconda_memory::list::barrier::{
     TEXTURE_GROUP,
 };
 use anaconda_memory::list::replay::{
-    refuse_all, replay, Barrier, Clear, Draw, Executed, Frame, Host, Made, Stale, Unresolved,
-    VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
+    refuse_all, replay, Barrier, Clear, Draw, Executed, Frame, Host, Made, Stale, Tally,
+    Unresolved, STATE_REFUSED, VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::resolve::{probe_points, texels_line, PROBE_POINTS};
 use anaconda_memory::list::target::Target;
 use anaconda_memory::list::{
-    IndexBuffer, IndexFormat, Recording, Topology, RENDER_TARGETS_MAX, VIEWPORTS_MAX,
+    IndexBuffer, IndexFormat, Recording, Refusal, Topology, RENDER_TARGETS_MAX, VIEWPORTS_MAX,
 };
 use std::collections::{BTreeSet, HashSet};
 use std::mem::{offset_of, size_of, ManuallyDrop};
@@ -384,6 +384,40 @@ fn log_refused(description: usize, why: Unresolved) {
     }
 }
 
+/// Draws refused between two [`log_totals`] lines.
+const TOTALS_EVERY: u64 = 16384;
+
+/// Adds `new` to the run's `refused` draws and, each time the total
+/// passes a multiple of [`TOTALS_EVERY`], logs every reason's count, most
+/// first, with the [`Unresolved::State`] ones split by kind: which gap
+/// drops the most draws (run 140: 75,778 dropped, each reason logged once).
+fn log_totals(refused: &mut Tally, new: &Tally) {
+    let before = refused.total();
+    refused.merge(new);
+    if refused.total() / TOTALS_EVERY == before / TOTALS_EVERY {
+        return;
+    }
+    let mut reasons: Vec<_> = refused.reasons().collect();
+    reasons.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    let reasons: Vec<_> = reasons
+        .iter()
+        .map(|(why, n)| format!("{why:?} {n}"))
+        .collect();
+    let state: Vec<_> = Refusal::NAMES
+        .iter()
+        .zip(&STATE_REFUSED)
+        .map(|(name, n)| (name, n.load(Ordering::Relaxed)))
+        .filter(|&(_, n)| n != 0)
+        .map(|(name, n)| format!("{name} {n}"))
+        .collect();
+    eprintln!(
+        "[graphics] replay: draws refused so far {}: {}; State by kind: {}",
+        refused.total(),
+        reasons.join(", "),
+        state.join(", ")
+    );
+}
+
 /// The colour `ANACONDA_PLACEHOLDER_FILL` fills a placeholder target with:
 /// opaque magenta, which no untouched texture holds, so a capture shows
 /// which pixels the draws wrote.
@@ -412,6 +446,8 @@ pub struct Replayer {
     gpu: Arc<GpuContext>,
     /// The lines [`Replayer::log_new`] printed, each printed once.
     logged: HashSet<String>,
+    /// Draws refused so far in the run, by reason, for [`log_totals`].
+    refused: Tally,
 }
 
 impl Replayer {
@@ -426,6 +462,7 @@ impl Replayer {
             failed: None,
             gpu,
             logged: HashSet::new(),
+            refused: Tally::default(),
         })
     }
 
@@ -458,6 +495,7 @@ impl Replayer {
             ..
         } = recorder;
         self.log_new(&executed);
+        log_totals(&mut self.refused, &executed.draws_refused);
         let result = match (failed, list) {
             // The begin failed, so no list is open and nothing was made.
             (Some(e), _) => Err(e),

@@ -763,6 +763,37 @@ pub enum Refusal {
     StartInstance(u32),
 }
 
+impl Refusal {
+    /// How many kinds of refusal there are, payloads aside.
+    pub const KINDS: usize = 8;
+
+    /// This refusal's kind, payload aside, below [`Refusal::KINDS`].
+    pub fn kind(&self) -> usize {
+        match self {
+            Refusal::NoPipeline => 0,
+            Refusal::NoRootSignature => 1,
+            Refusal::StateNotCarried => 2,
+            Refusal::NoTargets => 3,
+            Refusal::StartVertex(_) => 4,
+            Refusal::BaseVertex(_) => 5,
+            Refusal::Instances(_) => 6,
+            Refusal::StartInstance(_) => 7,
+        }
+    }
+
+    /// Each kind's short name, in [`Refusal::kind`] order.
+    pub const NAMES: [&'static str; Refusal::KINDS] = [
+        "no pipeline",
+        "no root signature",
+        "state not carried",
+        "no targets",
+        "start vertex",
+        "base vertex",
+        "instances",
+        "start instance",
+    ];
+}
+
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
