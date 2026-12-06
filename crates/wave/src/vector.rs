@@ -18,19 +18,6 @@ use anaconda_rdna::{Dpp16, DppCtrl, InputMods, Instruction, Modifiers, Operand, 
 pub const MASK_BIT_OF_DISABLED_LANE: Refusal =
     Refusal::Unestablished("the lane-mask bit of an active lane whose write DPP disables");
 
-/// What the interpreter gives `v_cvt_pkrtz_f16_f32` of a NaN in an active
-/// lane, or of a value not zero below the smallest normal half float
-/// (2^-14): which half-float NaN the hardware packs is not established,
-/// and whether a single denormal read or a half denormal made is kept is
-/// the float mode's denormal field (MODE bits 7:4), which no launch
-/// carries yet and an accepted mode write may set to flush
-/// ([`crate::scalar::set_mode`]). Below 2^-14 the rule has no exception,
-/// as [`float::DENORMAL`]'s has none, so a value that packs to a zero
-/// either way is refused too.
-pub const PACKED_HALF: Refusal = Refusal::Unestablished(
-    "a NaN, or a value not zero below the smallest normal half float, packed to a half float",
-);
-
 /// The source that holds a carry-in or select mask, or an opcode's third
 /// value: the third.
 pub const MASK_SOURCE: usize = 2;
@@ -156,40 +143,51 @@ const HALF_EXPONENT_MAX: u32 = 0x1f;
 const EXPONENT_REBIAS: u32 = 112;
 /// A half float's sign bit.
 const HALF_SIGN: u32 = 1 << (u16::BITS - 1);
-/// A single float's bits but its sign.
-const SINGLE_MAGNITUDE: u32 = u32::MAX >> 1;
-/// The single float 2^-14, the smallest normal half float.
-const SMALLEST_NORMAL_HALF: u32 = (EXPONENT_REBIAS + 1) << SINGLE_FRACTION_BITS;
+/// A half NaN's quiet bit, the top of its fraction.
+const HALF_QUIET: u32 = 1 << (HALF_FRACTION_BITS - 1);
+/// A normal single float's hidden leading bit, above its fraction.
+const SINGLE_HIDDEN: u32 = 1 << SINGLE_FRACTION_BITS;
 
-/// The half float nearest single float `bits` on the side of zero, or
-/// `None` for a NaN and a value not zero below the smallest normal half
-/// float ([`PACKED_HALF`]). A finite value past the largest half float
-/// gives that largest one, as rounding toward zero does.
-fn half_toward_zero(bits: u32) -> Option<u32> {
-    if (1..SMALLEST_NORMAL_HALF).contains(&(bits & SINGLE_MAGNITUDE)) {
-        return None;
-    }
+/// The half float nearest single float `bits` on the side of zero. A
+/// finite value past the largest half float gives that largest one, as
+/// rounding toward zero does.
+///
+/// Two cases rest on an inference, not a read (run 176: 7,190 pixel waves
+/// of the first scene draws stopped here when they were refused). A value
+/// below 2^-14, the smallest normal half float, gives a half denormal:
+/// the float mode the console launches graphics waves with is not carried
+/// (MODE bits 7:4), and half denormals are taken as kept, the D3D12
+/// drivers' default; a flushing mode would give a zero instead, at most
+/// 2^-14 away. A single denormal is below the smallest half denormal, so
+/// it gives a zero either way. A NaN gives a quiet half NaN with its sign
+/// and the top of its payload, as a narrowing conversion keeps them. The
+/// draws that run this are counted as `Hatch::ShaderApproximate`.
+fn half_toward_zero(bits: u32) -> u32 {
     let sign = bits >> u16::BITS & HALF_SIGN;
     let exponent = bits >> SINGLE_FRACTION_BITS & SINGLE_EXPONENT_MAX;
     let fraction = bits & ((1 << SINGLE_FRACTION_BITS) - 1);
     let dropped = SINGLE_FRACTION_BITS - HALF_FRACTION_BITS;
     let infinity = HALF_EXPONENT_MAX << HALF_FRACTION_BITS;
     let magnitude = match exponent {
-        SINGLE_EXPONENT_MAX if fraction != 0 => return None,
+        SINGLE_EXPONENT_MAX if fraction != 0 => infinity | HALF_QUIET | fraction >> dropped,
         SINGLE_EXPONENT_MAX => infinity,
         e if e >= EXPONENT_REBIAS + HALF_EXPONENT_MAX => infinity - 1,
         e if e > EXPONENT_REBIAS => {
             (e - EXPONENT_REBIAS) << HALF_FRACTION_BITS | fraction >> dropped
         }
-        // Only a zero is left.
-        _ => 0,
+        // A half denormal, in units of 2^-24: the significand shifted down
+        // by 126 - e; a single denormal (e 0) is below one unit.
+        0 => 0,
+        e => (SINGLE_HIDDEN | fraction)
+            .checked_shr(EXPONENT_REBIAS + HALF_FRACTION_BITS + 4 - e)
+            .unwrap_or(0),
     };
-    Some(sign | magnitude)
+    sign | magnitude
 }
 
 /// `v_cvt_pkrtz_f16_f32`: the half floats of S0, in the low word, and S1.
-fn pack_halves(a: u32, b: u32) -> Option<u32> {
-    Some(half_toward_zero(a)? | half_toward_zero(b)? << u16::BITS)
+fn pack_halves(a: u32, b: u32) -> u32 {
+    half_toward_zero(a) | half_toward_zero(b) << u16::BITS
 }
 
 /// The vector opcodes computed lane by lane, by name without `_e32`/`_e64`.
@@ -246,10 +244,7 @@ pub const LANEWISE: &[(&str, Lanewise)] = &[
         Lanewise::CarryIn(|a, b, borrow| subtract_with_borrow(b, a, borrow)),
     ),
     ("v_cndmask_b32", Lanewise::Select),
-    (
-        "v_cvt_pkrtz_f16_f32",
-        Lanewise::Checked(pack_halves, PACKED_HALF),
-    ),
+    ("v_cvt_pkrtz_f16_f32", Lanewise::Value(pack_halves)),
 ];
 
 /// A lane's compare result from source 0 and source 1.

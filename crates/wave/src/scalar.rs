@@ -135,11 +135,10 @@ pub fn mode_write(bits: Hwreg, literal: u32) -> Result<(u8, u8), Refusal> {
 /// single-float denormal in or out of float arithmetic by value
 /// ([`float::DENORMAL`](crate::float::DENORMAL)), runs no double-float
 /// and no half-float arithmetic, and its one half-float result,
-/// `v_cvt_pkrtz_f16_f32`'s, ignores the round mode (ISA XML) and refuses
-/// by value what the denormal mode decides, a value not zero below the
-/// smallest normal half float
-/// ([`vector::PACKED_HALF`](crate::vector::PACKED_HALF)). So the mode is
-/// not kept. A write of any other bits is refused ([`REGISTER_BITS`]).
+/// `v_cvt_pkrtz_f16_f32`'s, ignores the round mode (ISA XML) and takes
+/// half denormals as kept whatever a write sets: a flushing mode differs
+/// by at most 2^-14, under the draw's `Hatch::ShaderApproximate`. So the
+/// mode is not kept. A write of any other bits is refused ([`REGISTER_BITS`]).
 pub fn set_mode(inst: &Instruction) -> Result<(), Refusal> {
     let (bits, literal) = register_write(inst).ok_or(Refusal::Operand)?;
     if FLAT_SCRATCH_REGISTERS.contains(&bits.id) {

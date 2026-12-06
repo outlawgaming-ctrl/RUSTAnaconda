@@ -379,7 +379,7 @@ impl Wave64 {
     /// modifier, or what an operand names. `None` when the interpreter runs
     /// it, which leaves only the refusals that depend on the wave's values
     /// ([`lanes::DPP8_INACTIVE_SOURCE`], [`lanes::PERMUTE_ACROSS_HALVES`],
-    /// [`vector::MASK_BIT_OF_DISABLED_LANE`], [`vector::PACKED_HALF`],
+    /// [`vector::MASK_BIT_OF_DISABLED_LANE`],
     /// those of float arithmetic ([`float::REFUSALS`]),
     /// [`input::NOT_THE_PRIM_MASK`], [`export::REPEATED`],
     /// [`memory::DESCRIPTOR`], [`memory::LOAD_POINTER`], [`memory::NOT_GIVEN`],
