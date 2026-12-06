@@ -121,7 +121,7 @@ fn the_fetch_reads_each_used_component_by_its_format() {
     let text = fetch_text(&lowered);
     let v = |reg| lowered.layout.first(Slot::Vgpr(reg)).unwrap();
     assert!(text.contains(&format!("uint n = ld({}u + lane);", v(VERTEX_INDEX))));
-    assert!(text.contains("if (n >= vertices)\n{\nreturn 1u;"));
+    assert!(text.contains("if (n >= vertices)\n{\nrefused = 1u;"));
     // Floats: one dword a used component, written as it is.
     for (c, offset) in [(0, 0), (1, 4), (2, 8)] {
         let read = format!("uint2 read_0_{c} = fetch_dword(vertex_base, at_vertex + {offset}u);");
@@ -146,7 +146,7 @@ fn the_fetch_reads_each_used_component_by_its_format() {
     // Any dword not given refuses the lane.
     assert!(text.contains("read_0_0.y == 0u || "));
     assert!(text.contains("read_1.y == 0u || "));
-    assert!(text.contains("read_2_1.y == 0u)\n{\nreturn 2u;"));
+    assert!(text.contains("read_2_1.y == 0u)\n{\nrefused = 2u;"));
     // The table is the interpreter's, bit for bit.
     let table = anaconda_wave::fetch::unorm8_table();
     let bits: Vec<String> = table.iter().map(|b| format!("{b:#x}u")).collect();

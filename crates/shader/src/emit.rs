@@ -1114,7 +1114,7 @@ fn fetch_function(layout: &mut Layout, fetch: &fetch::Fetch, partial: bool) -> S
     let missing = if given.is_empty() {
         String::new()
     } else {
-        format!("if ({})\n{{\nreturn 2u;\n}}\n", given.join(" || "))
+        format!("if ({})\n{{\nrefused = 2u;\n}}\nelse ", given.join(" || "))
     };
     let not_launched = if partial {
         let number = FETCH_REFUSALS.len() + 1;
@@ -1142,15 +1142,20 @@ uint fetch(bool commit)
 uint2 vertex_base = uint2(launch[LAUNCH_BUFFER], launch[LAUNCH_BUFFER + 1u]);
 uint stride = launch[LAUNCH_BUFFER_STRIDE];
 uint vertices = launch[LAUNCH_BUFFER_VERTICES];
+// No return inside the loop: FXC cannot leave a loop that way without
+// unrolling it. The first lane to refuse keeps its reason.
+uint refused = 0u;
 [loop] for (uint lane = 0u; lane < HELD; lane++)
 {{
-if (lane_bit(exec, lane))
+if (refused == 0u && lane_bit(exec, lane))
 {{
 uint n = ld({index}u + lane);
 if (n >= vertices)
 {{
-return 1u;
+refused = 1u;
 }}
+else
+{{
 // Below vertices, size / stride: a vertex's bytes count in 32 bits.
 uint at_vertex = n * stride;
 {reads}{missing}if (commit)
@@ -1158,7 +1163,8 @@ uint at_vertex = n * stride;
 {writes}}}
 }}
 }}
-return 0u;
+}}
+return refused;
 }}
 "
     )
