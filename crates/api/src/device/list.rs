@@ -2735,7 +2735,7 @@ mod tests {
             .flat_map(|_| barrier_record(barrier_resource()))
             .collect();
         let mut flagged = good.clone();
-        flagged[anaconda_memory::list::barrier::FLAGS_AT] = 1;
+        flagged[anaconda_memory::list::barrier::FLAGS_AT] = 2;
         let heap = Object::new(&VTABLES[HEAP_KIND]);
         let plain = [0u64; 8];
         // Each record lives to the end of the test: a group points at it.
