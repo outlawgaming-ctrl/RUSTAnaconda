@@ -2,12 +2,15 @@ name: pr-check
 # Checks each pull request against DATA-RULES.md: no game data paths, no file
 # over 1 MB, the "what was checked" body sections, and no denied words.
 #
-# pull_request_target runs this file and the checker as they are on the base
-# branch, so a pull request cannot change its own check. Only the checker
-# folder of the base commit is checked out; the pull request's code is never
-# fetched or run, and it is read only as data through the API.
+# The checker runs as it is on the base commit: only the checker folder of
+# the base commit is checked out, so a pull request's changes to the checker
+# take effect only once merged. The pull request's code is never fetched or
+# run, and it is read only as data through the API. The trigger is
+# pull_request, not pull_request_target: GitHub blocks pull_request_target
+# in public repositories by default since 2026-12-02, which failed every run
+# at startup. A pull request that edits this file shows it in its diff.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, synchronize, reopened]
 permissions:
   contents: read
