@@ -19,7 +19,7 @@ use super::target::Target;
 use super::VertexBuffer;
 use crate::DrawPipeline;
 use anaconda_pipeline::launch::{Launch, LaunchRefusal, SourceKind};
-use anaconda_pipeline::overwrites_all;
+use anaconda_pipeline::{overwrites_all, Blend};
 use anaconda_texture::{Description, DESCRIPTION_BYTES};
 use anaconda_wave::fetch::{Buffer, BufferRefusal, FLOAT_BYTES};
 use anaconda_wave::image::ImageSite;
@@ -59,6 +59,9 @@ pub struct DrawFacts {
     /// Where the pixel entry loads its sampled image's T# from, if it
     /// samples one.
     pub image: Option<ImageSite>,
+    /// The blend state the host pipeline was made with, for the draw
+    /// probe's line ([`probe_line`]).
+    pub blend: Blend,
 }
 
 /// What a vertex entry's fetch plan reads of each vertex
@@ -103,6 +106,7 @@ impl DrawFacts {
             fetch: pipeline.fetch.cloned(),
             interpolates: pipeline.interpolates,
             image: pipeline.image,
+            blend: pipeline.state.blend,
         }
     }
 }
@@ -435,6 +439,98 @@ pub fn stops_reached(counts: &[u32]) -> u64 {
     counts.iter().filter(|&&count| count != 0).count() as u64
 }
 
+/// The texels `ANACONDA_DRAW_PROBE` reads of a texture `width` by
+/// `height`: its centre, then the four points at a quarter and three
+/// quarters of each side, row by row.
+pub fn probe_points(width: u64, height: u32) -> [(u32, u32); PROBE_POINTS] {
+    // A texture is at most 16384 wide, so a point fits a u32.
+    let x = |quarters: u64| (width * quarters / 4) as u32;
+    let y = |quarters: u32| (u64::from(height) * u64::from(quarters) / 4) as u32;
+    [
+        (x(2), y(2)),
+        (x(1), y(1)),
+        (x(3), y(1)),
+        (x(1), y(3)),
+        (x(3), y(3)),
+    ]
+}
+
+/// The points [`probe_points`] gives.
+pub const PROBE_POINTS: usize = 5;
+
+/// The sampled image of a probed draw: the base address its T# names,
+/// the title resource whose host texture the resolver bound for it, and
+/// whether a made draw had drawn to that texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbedImage {
+    pub base: u64,
+    pub resource: u64,
+    pub written: bool,
+}
+
+/// The line `ANACONDA_DRAW_PROBE` logs for the `n`th probed draw: `draw`'s
+/// targets with format and size, the blend state of each target as the
+/// host pipeline sets it (`blend`, from its description's facts), the
+/// blend factor the draw sets, and its sampled image, if any.
+pub fn probe_line(n: u64, draw: &Draw, blend: &Blend, image: Option<ProbedImage>) -> String {
+    let targets: Vec<String> = draw
+        .targets
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let d = resource_description(t);
+            // Without independent blend D3D12 blends every target as the first.
+            let b = blend.targets[if blend.independent { i } else { 0 }];
+            format!(
+                "{:#x} format {} {}x{} blend {} src {} dest {} op {} src_alpha {} dest_alpha {} op_alpha {} write mask {:#x}",
+                t.view.resource,
+                t.view.format,
+                d.width,
+                d.height,
+                b.blend,
+                b.source,
+                b.destination,
+                b.operation,
+                b.source_alpha,
+                b.destination_alpha,
+                b.operation_alpha,
+                b.write_mask
+            )
+        })
+        .collect();
+    let image = image.map_or("none".to_string(), |i| {
+        format!(
+            "T# base {:#x}, host texture of resource {:#x}, written {}",
+            i.base, i.resource, i.written
+        )
+    });
+    format!(
+        "description {}: probe {n}: targets [{}], alpha to coverage {}, blend factor {:?}, image {image}",
+        draw.description,
+        targets.join("; "),
+        blend.alpha_to_coverage,
+        draw.blend_factor,
+    )
+}
+
+/// The line `ANACONDA_DRAW_PROBE` logs for one texture of the `n`th
+/// probed draw, `what` naming it: each point and its texel's raw bytes.
+pub fn texels_line(
+    n: u64,
+    description: usize,
+    what: &str,
+    texels: &[((u32, u32), &[u8])],
+) -> String {
+    let said: Vec<String> = texels
+        .iter()
+        .map(|((x, y), bytes)| format!("({x}, {y}) {bytes:02x?}"))
+        .collect();
+    format!(
+        "description {description}: probe {n}: {what} after the draw: {}",
+        said.join(", ")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::target::fixture::{texture_desc, COLOR_FORMAT, DEPTH_FORMAT};
@@ -575,6 +671,7 @@ mod tests {
             fetch: None,
             interpolates: false,
             image: None,
+            blend: OPAQUE.blend,
         }
     }
 
@@ -701,6 +798,7 @@ mod tests {
                 fetch: Some(fetch.clone()),
                 interpolates: true,
                 image: Some(SITE),
+                blend: OPAQUE.blend,
             }
         );
         let mut state = OPAQUE;
@@ -1038,5 +1136,67 @@ mod tests {
         // Bytes short of an input say so.
         assert!(vertex_line(47, &fetch, &BUFFER, Some(&vertex[..20]))
             .contains("TEXCOORD0 not in the bytes read"));
+    }
+
+    #[test]
+    fn probe_points_are_the_centre_then_the_quarters() {
+        assert_eq!(
+            probe_points(3840, 2160),
+            [
+                (1920, 1080),
+                (960, 540),
+                (2880, 540),
+                (960, 1620),
+                (2880, 1620)
+            ]
+        );
+        // A one-texel texture: every point is its one texel.
+        assert_eq!(probe_points(1, 1), [(0, 0); PROBE_POINTS]);
+        let widest = probe_points(16384, 16384);
+        assert!(widest.iter().all(|&(x, y)| x < 16384 && y < 16384));
+    }
+
+    #[test]
+    fn probe_line_says_each_target_blend_and_image() {
+        let mut blend = OPAQUE.blend;
+        blend.independent = false;
+        blend.targets[0].blend = true;
+        blend.targets[0].write_mask = 0xf;
+        let mut draw = draw(vec![target(COLOR, COLOR_FORMAT, 1); 2], None);
+        draw.description = 9;
+        draw.blend_factor = [0.5; 4];
+        let image = ProbedImage {
+            base: 0xabc000,
+            resource: 0x5000,
+            written: false,
+        };
+        let line = probe_line(2, &draw, &blend, Some(image));
+        assert!(
+            line.starts_with("description 9: probe 2: targets [0x5000 format"),
+            "{line}"
+        );
+        // Without independent blend both targets say the first's state.
+        assert_eq!(line.matches("blend true").count(), 2, "{line}");
+        assert_eq!(line.matches("write mask 0xf").count(), 2, "{line}");
+        assert!(line.contains("blend factor [0.5, 0.5, 0.5, 0.5]"), "{line}");
+        assert!(
+            line.ends_with(
+                "image T# base 0xabc000, host texture of resource 0x5000, written false"
+            ),
+            "{line}"
+        );
+        blend.independent = true;
+        let line = probe_line(2, &draw, &blend, None);
+        assert_eq!(line.matches("blend true").count(), 1, "{line}");
+        assert!(line.ends_with("image none"), "{line}");
+    }
+
+    #[test]
+    fn texels_line_says_each_point_and_its_bytes() {
+        let black = [0, 0, 0, 0xff];
+        assert_eq!(
+            texels_line(1, 4, "target 0x10", &[((2, 3), &black[..]), ((0, 1), &[0x7f][..])]),
+            "description 4: probe 1: target 0x10 after the draw: (2, 3) [00, 00, 00, ff], (0, 1) [7f]"
+        );
     }
 }

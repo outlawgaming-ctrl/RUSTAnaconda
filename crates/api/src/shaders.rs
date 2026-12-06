@@ -517,8 +517,9 @@ struct Lowerings {
     logged: usize,
 }
 
-/// Pairs lowered between two lines on how many halves were shared: a
-/// dozen lines over a first frame of ~50,000 pairs (run 135).
+/// Pairs lowered between two lines on how many halves were shared: about
+/// one line over a first frame of ~4,100 to 5,150 new pairs (run 137; its
+/// ~50,000 entries lines are one a pipeline stream, not one a pair).
 const LOWERINGS_LOGGED_EVERY: usize = 4096;
 
 impl Lowerings {
@@ -982,8 +983,8 @@ fn entries_of(
 /// The entries of `vertex` and `pixel` code drawing to export `formats`
 /// with the numbered input `layout`, as [`draw_entries`] makes them, or the
 /// line on why not; and whether its vertex and pixel halves were lowered
-/// here rather than shared. Each half is lowered once for every pair that
-/// shares it (run 135: ~50,000 pairs in the first frame), with the lock
+/// here rather than shared. Each half is lowered once and shared by every
+/// pair with the same code (run 137: 43% fewer lowerings), with the lock
 /// free; of two threads lowering the same half at once, the first to
 /// insert wins.
 ///
