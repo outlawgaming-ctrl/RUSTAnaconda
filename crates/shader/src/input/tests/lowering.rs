@@ -54,10 +54,13 @@ const FETCHED_STOPS: [(usize, Refusal); 4] = [
     (1, LANE_NOT_LAUNCHED),
 ];
 
-/// The text of `lowered`'s fetch function, unindented.
+/// The text of `lowered`'s fetch, the case of the call, unindented.
 fn fetch_text(lowered: &Lowered) -> String {
-    let start = lowered.hlsl.find("uint fetch(bool commit)").unwrap();
-    let end = start + lowered.hlsl[start..].find("\n}\n").unwrap();
+    let start = lowered.hlsl.find("// s_swappc_b64").unwrap();
+    let end = start
+        + lowered.hlsl[start..]
+            .find("return uint2(go, stop);")
+            .unwrap();
     let lines = lowered.hlsl[start..end].lines().map(str::trim);
     lines.collect::<Vec<_>>().join("\n")
 }
@@ -111,8 +114,13 @@ fn the_fetch_is_lowered_in_place_of_the_call_and_the_layout_holds_what_follows()
         token >> 32
     );
     assert!(lowered.hlsl.contains(&pair), "{pair}");
-    assert!(lowered.hlsl.contains("refused = fetch(false);"));
-    assert!(lowered.hlsl.contains("fetch(true);"));
+    let text = fetch_text(&lowered);
+    assert!(text.contains("uint vertices = launch[LAUNCH_BUFFER_VERTICES];"));
+    assert_eq!(
+        text.matches("[loop]").count(),
+        2,
+        "a check, then the writes"
+    );
 }
 
 #[test]
@@ -306,7 +314,7 @@ fn a_wave_launched_whole_has_no_launch_check_in_its_fetch() {
     assert!(!fetch_text(&whole).contains("outside_launched"));
     assert_eq!(refusals(&whole), [(0, FETCH_RANGE), (0, NOT_GIVEN)]);
     let lane = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &three_fetch());
-    assert!(fetch_text(&lane).contains("uint refused = outside_launched() ? 3u : 0u;"));
+    assert!(fetch_text(&lane).contains("refused = outside_launched() ? 3u : 0u;"));
 }
 
 #[test]

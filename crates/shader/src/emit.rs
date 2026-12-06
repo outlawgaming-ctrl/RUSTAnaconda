@@ -457,11 +457,11 @@ impl<'a> Emitter<'a> {
         if partial {
             refusals.push(LANE_NOT_LAUNCHED);
         }
-        let function = fetch_function(&mut self.layout, fetch, partial);
-        self.tables += &function;
+        let (tables, compute, commit) = fetch_function(&mut self.layout, fetch, partial);
+        self.tables += &tables;
         let body = Body {
-            compute: "refused = fetch(false);\n".to_string(),
-            commit: format!("fetch(true);\n{link_written}"),
+            compute,
+            commit: format!("{commit}{link_written}"),
             refusals,
         };
         self.finished(at, inst, body, next, successors)
@@ -1043,26 +1043,29 @@ fn refused(at: usize, inst: &Instruction, refusal: Refusal) -> Stop {
 }
 
 /// What the lowered fetch refuses, in the interpreter's order for a lane:
-/// `fetch(false)` gives the number of the first, from 1, for the lowest
-/// lane that refuses. A wave not launched whole adds `LANE_NOT_LAUNCHED`
-/// after these, which `fetch` tests before any lane.
+/// the fetch's check sets `refused` to the number of the first, from 1,
+/// for the lowest lane that refuses. A wave not launched whole adds
+/// `LANE_NOT_LAUNCHED` after these, which the check tests before any lane.
 const FETCH_REFUSALS: [Refusal; 2] = [FETCH_RANGE, NOT_GIVEN];
 
-/// The HLSL of `fetch`: `uint fetch(bool commit)`, over `mem_dword`
-/// (prelude.hlsl) and the `fetch_dword` and buffer header constants
-/// emitted with it, so a program lowered without a fetch is not changed,
-/// with each input's format, offset and VGPRs baked in and the buffer
-/// read from the launch block's header (`LAUNCH_BUFFER`). In a wave not
-/// launched whole (`partial`), a lane active that was not launched
-/// refuses first. Each active lane, lowest first, takes its vertex
-/// index from v0 as launched ([`VERTEX_INDEX`]: the fetch runs at dword
-/// 0, before anything writes it). Without `commit` it gives the number of
-/// the first of [`FETCH_REFUSALS`] that applies, or 0; with `commit`, run
-/// only after a 0, it writes each used component to its VGPR: a float
-/// as it is, a normalised byte through `UNORM8`, the bit patterns of
-/// [`unorm8_table`], so no float arithmetic runs in HLSL. The VGPRs it
-/// names are placed in `layout`.
-fn fetch_function(layout: &mut Layout, fetch: &fetch::Fetch, partial: bool) -> String {
+/// The HLSL of the fetch, as (tables, compute, commit): the buffer
+/// header's constants, the `UNORM8` table when a normalised byte is read
+/// and `fetch_dword` over `mem_dword` (prelude.hlsl), emitted only with
+/// a fetch, so a program lowered without one is not changed; then the
+/// case's two lane loops. `compute` refuses with the number of the first
+/// of [`FETCH_REFUSALS`] that applies (or, in a wave not launched whole,
+/// `partial`, a lane active that was not launched, first), each active
+/// lane, lowest first, taking its vertex index from v0 as launched
+/// ([`VERTEX_INDEX`]: the fetch runs at dword 0, before anything writes
+/// it). `commit`, run only when nothing refused, reads again and writes
+/// each used component to its VGPR: a float as it is, a normalised byte
+/// through `UNORM8`, the bit patterns of [`unorm8_table`], so no float
+/// arithmetic runs in HLSL. The VGPRs it names are placed in `layout`.
+fn fetch_function(
+    layout: &mut Layout,
+    fetch: &fetch::Fetch,
+    partial: bool,
+) -> (String, String, String) {
     let index = layout.vgpr(VERTEX_INDEX);
     let (mut reads, mut given, mut writes) = (String::new(), Vec::new(), String::new());
     for (i, input) in fetch.inputs.iter().enumerate() {
@@ -1114,7 +1117,7 @@ fn fetch_function(layout: &mut Layout, fetch: &fetch::Fetch, partial: bool) -> S
     let missing = if given.is_empty() {
         String::new()
     } else {
-        format!("if ({})\n{{\nrefused = 2u;\n}}\nelse ", given.join(" || "))
+        format!("if ({})\n{{\nrefused = 2u;\n}}\n", given.join(" || "))
     };
     let not_launched = if partial {
         let number = FETCH_REFUSALS.len() + 1;
@@ -1122,7 +1125,7 @@ fn fetch_function(layout: &mut Layout, fetch: &fetch::Fetch, partial: bool) -> S
     } else {
         "0u".to_string()
     };
-    format!(
+    let tables = format!(
         "static const uint LAUNCH_BUFFER = {LAUNCH_BUFFER}u;
 static const uint LAUNCH_BUFFER_STRIDE = {LAUNCH_BUFFER_STRIDE}u;
 static const uint LAUNCH_BUFFER_VERTICES = {LAUNCH_BUFFER_VERTICES}u;
@@ -1135,39 +1138,27 @@ uint2 fetch_dword(uint2 base, uint bytes)
 uint2 address = add_pair(base, bytes);
 return address.y < base.y ? uint2(0u, 0u) : mem_dword(address);
 }}
-
-uint fetch(bool commit)
-{{
-uint2 exec = pair(EXEC);
+"
+    );
+    // Inline in the case, each lane loop in its own block, as every other
+    // lane instruction is: a function holding the loop made FXC try to
+    // unroll the program's loop (X3511).
+    let vertex = format!("uint n = ld({index}u + lane);\n");
+    let at_vertex = "uint at_vertex = n * stride;\n";
+    let check = format!(
+        "if (refused == 0u)\n{{\n{vertex}if (n >= vertices)\n{{\nrefused = 1u;\n}}\nelse\n{{\n// Below vertices, size / stride: a vertex's bytes count in 32 bits.\n{at_vertex}{reads}{missing}}}\n}}\n"
+    );
+    let compute = format!(
+        "uint2 exec = pair(EXEC);
 uint2 vertex_base = uint2(launch[LAUNCH_BUFFER], launch[LAUNCH_BUFFER + 1u]);
 uint stride = launch[LAUNCH_BUFFER_STRIDE];
 uint vertices = launch[LAUNCH_BUFFER_VERTICES];
-// No early return: inlined in the program's loop, FXC cannot leave
-// that way without unrolling it. The first refusal is kept.
-uint refused = {not_launched};
-[loop] for (uint lane = 0u; lane < HELD; lane++)
-{{
-if (refused == 0u && lane_bit(exec, lane))
-{{
-uint n = ld({index}u + lane);
-if (n >= vertices)
-{{
-refused = 1u;
-}}
-else
-{{
-// Below vertices, size / stride: a vertex's bytes count in 32 bits.
-uint at_vertex = n * stride;
-{reads}{missing}if (commit)
-{{
-{writes}}}
-}}
-}}
-}}
-return refused;
-}}
-"
-    )
+refused = {not_launched};
+{}",
+        each_active_lane(&check)
+    );
+    let commit = each_active_lane(&format!("{vertex}{at_vertex}{reads}{writes}"));
+    (tables, compute, commit)
 }
 
 /// The lines of a lane, after a float opcode has set `why`, that refuse
