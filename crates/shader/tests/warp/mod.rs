@@ -133,26 +133,47 @@ fn every_program_of_part_leaves_each_wave_as_the_interpreter_does(part: usize) {
 
 #[test]
 fn every_fetch_leaves_each_wave_as_the_interpreter_does() {
+    let t0 = Instant::now();
+    eprintln!("DIAG start");
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
+    eprintln!("DIAG device {:.2?}", t0.elapsed());
     let root = root_signature(&gpu);
+    eprintln!("DIAG root {:.2?}", t0.elapsed());
+    let dir = std::env::var("RUNNER_TEMP").unwrap_or_else(|_| ".".into());
     // The draw form's vertex entry of each fetching program compiles too.
-    for program in corpus::FETCH_PROGRAMS {
-        for fetch in &corpus::fetches() {
+    for (p, program) in corpus::FETCH_PROGRAMS.iter().enumerate() {
+        for (f, fetch) in corpus::fetches().iter().enumerate() {
+            let t = Instant::now();
             let lane = lower_lane_fetching(program, corpus::STEP_LIMIT, fetch);
+            eprintln!("DIAG lower {p}{f} {:.2?}", t.elapsed());
+            let t = Instant::now();
             let vertex = lane.vertex(&VERTEX_INDEX).unwrap();
+            eprintln!("DIAG vertex text {p}{f} {:.2?} {} bytes", t.elapsed(), vertex.len());
+            std::fs::write(format!("{dir}/vtx{p}{f}.hlsl"), &vertex).unwrap();
+            std::fs::write(format!("{dir}/lane{p}{f}.hlsl"), &lane.hlsl).unwrap();
+            let t = Instant::now();
             if let Err(error) = compile(&vertex, VERTEX_PROFILE) {
                 panic!("{program:#x?}, vertex: {error}");
             }
+            eprintln!("DIAG vertex compile {p}{f} {:.2?}", t.elapsed());
         }
     }
     let mut compiled = Compiled::default();
+    let started = Instant::now();
+    eprintln!("DIAG fetch: compile loop done");
     corpus::check_fetching(|lowered, before, image, launch, waves| {
+        let t = Instant::now();
         let code = compiled.code(&lowered.hlsl, PROFILE).unwrap();
-        run(&gpu, &root, &code, before, image, launch, waves)
+        let compile = t.elapsed();
+        let t = Instant::now();
+        let after = run(&gpu, &root, &code, before, image, launch, waves);
+        eprintln!("DIAG fetch run: {} waves, hlsl {} bytes, dxbc {} bytes, compile {compile:.2?}, run {:.2?}, since start {:.2?}", waves, lowered.hlsl.len(), unsafe { code.GetBufferSize() }, t.elapsed(), started.elapsed());
+        after
     });
+    eprintln!("DIAG fetch: check done {:.2?}", started.elapsed());
 }
 
 /// Each source a test has compiled, by profile, with what the compiler
@@ -291,7 +312,9 @@ fn run(
     waves: usize,
 ) -> Vec<u32> {
     let device = gpu.device();
+    let t = Instant::now();
     let pipeline = pipeline(gpu, root, code);
+    eprintln!("DIAG pipeline {:.2?}", t.elapsed());
     let bytes = std::mem::size_of_val(before);
     let all = D3D12_RANGE {
         Begin: 0,
@@ -349,10 +372,12 @@ fn run(
         .submit(vec![list.cast().unwrap()])
         .unwrap()
         .value;
+    let t = Instant::now();
     gpu.queue()
         .timeline()
         .wait(ran, &mut Event::new().unwrap())
         .unwrap();
+    eprintln!("DIAG execute {:.2?}", t.elapsed());
 
     let mut mapped = std::ptr::null_mut();
     // SAFETY: the buffer is `bytes` long and mapped until Unmap.
