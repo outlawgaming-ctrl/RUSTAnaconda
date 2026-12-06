@@ -139,20 +139,47 @@ fn every_fetch_leaves_each_wave_as_the_interpreter_does() {
             .and_then(|adapter| GpuContext::new(&adapter)));
     let root = root_signature(&gpu);
     // The draw form's vertex entry of the fetching program compiles too.
+    // Each step has a budget, so a slow one fails at once and names
+    // itself instead of holding Windows CI for its half hour.
     for program in [corpus::WARP_FETCH_PROGRAM] {
-        for fetch in &corpus::fetches() {
+        for (n, fetch) in corpus::fetches().iter().enumerate() {
             let lane = lower_lane_fetching(program, corpus::STEP_LIMIT, fetch);
             let vertex = lane.vertex(&VERTEX_INDEX).unwrap();
+            let started = Instant::now();
             if let Err(error) = compile(&vertex, VERTEX_PROFILE) {
                 panic!("{program:#x?}, vertex: {error}");
             }
+            within_budget(started, &format!("fetch {n}: vertex compile"));
         }
     }
     let mut compiled = Compiled::default();
+    let mut step = 0;
     corpus::check_fetching(|lowered, before, image, launch, waves| {
+        let lanes = lowered.layout.lanes();
+        let started = Instant::now();
         let code = compiled.code(&lowered.hlsl, PROFILE).unwrap();
-        run(&gpu, &root, &code, before, image, launch, waves)
+        within_budget(started, &format!("check {step} ({lanes} lanes): compile"));
+        let started = Instant::now();
+        let after = run(&gpu, &root, &code, before, image, launch, waves);
+        within_budget(
+            started,
+            &format!("check {step} ({lanes} lanes): {waves} waves run"),
+        );
+        step += 1;
+        after
     });
+}
+
+/// The most one step of the fetch check may take on CI's WARP.
+const FETCH_STEP_BUDGET: Duration = Duration::from_secs(60);
+
+/// Fails, naming `what`, when it took more than [`FETCH_STEP_BUDGET`].
+fn within_budget(started: Instant, what: &str) {
+    let took = started.elapsed();
+    assert!(
+        took <= FETCH_STEP_BUDGET,
+        "{what} took {took:.1?}, over {FETCH_STEP_BUDGET:?}"
+    );
 }
 
 /// Each source a test has compiled, by profile, with what the compiler
