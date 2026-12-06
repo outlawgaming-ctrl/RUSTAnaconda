@@ -1041,9 +1041,10 @@ method is proven.
   (`Hatch::ShaderApproximate`); `Unresolved::RootConstants` when it names
   constants the draw lacks or more than were set; `Unresolved::RootTable`
   when it names a root table the draw has none bound at (a bound table's
-  SGPR is left unwritten: shaders read it as the low half of a base whose
-  high half is 0, run 108, and every handle lies above 4 GiB, so the
-  scalar-load sites will take the handle from `Draw.tables`);
+  SGPR holds the low half of its handle: shaders read it as the low half
+  of a base whose high half is 0, run 108, so the wave sees its memory
+  region at the low halves of addresses, `list::resolve::low_window`, and
+  a region across two 4 GiB windows is refused as `Unresolved::Memory`);
   `Unresolved::LaunchSgprs` when a table is refused or a view it names is
   not bound. The row kinds not known (5 and 6) are 0, assumed and logged
   once per description: what they hold is static 104's first open item,

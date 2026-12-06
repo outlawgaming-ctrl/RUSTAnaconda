@@ -17,14 +17,18 @@
 //!   (`Hatch::PlaceholderTexture`).
 //! - The launch SGPRs are filled from the root arguments the
 //!   description's user-SGPR tables name (§9.9 step 8,
-//!   [`anaconda_memory::list::resolve::launch_sgprs`]): root views
-//!   root constants and a bound table's presence. The primitive mask's
+//!   [`anaconda_memory::list::resolve::launch_sgprs`]): root views,
+//!   root constants and the low half of each bound table's handle. The primitive mask's
 //!   SGPR and the row kinds not known (5 and 6, as 0) are assumed
 //!   (`Hatch::ShaderApproximate`), logged once per description.
 //! - The memory is the title region the first root view's address lies
 //!   in, or with no root view the region of the vertex buffer the draw
 //!   fetches from, opened as `TitleHeaps::use_at` opens it; an address in
-//!   none refuses the draw ([`Unresolved::Memory`]). With neither the
+//!   none refuses the draw ([`Unresolved::Memory`]). The wave sees it at
+//!   the low halves of its addresses, as the title's shaders address it
+//!   ([`anaconda_memory::list::resolve::low_window`]): the region header,
+//!   the vertex buffer header and the root view SGPRs are written less
+//!   the region's 4 GiB window, and a region across two windows refuses the draw. With neither the
 //!   launch block is bound as memory under a region of 0 dwords, so every
 //!   read stops its lane.
 //! - A draw whose pipeline's fetch plan is not its description's entries'
@@ -56,9 +60,9 @@ use anaconda_memory::list::barrier::{
 };
 use anaconda_memory::list::replay::{Barrier, Draw, Unresolved};
 use anaconda_memory::list::resolve::{
-    fetch_assumed_line, fetch_buffer, fetch_view, launch_sgprs, made_line, memory_address,
-    placeholder, region_refusal, resource_description, stops_reached, target_refusal, vertex_line,
-    DrawFacts,
+    fetch_assumed_line, fetch_buffer, fetch_view, launch_sgprs, low_window, lowered_views,
+    made_line, memory_address, placeholder, region_refusal, resource_description, stops_reached,
+    target_refusal, vertex_line, DrawFacts,
 };
 use anaconda_memory::list::target::{
     Target, TargetKind, TargetView, DSV_TEXTURE2D, DSV_TEXTURE2DARRAY, RTV_TEXTURE2D,
@@ -740,7 +744,7 @@ impl Resolve for DrawResolver {
                 return Err(Unresolved::LaunchSgprs);
             }
         };
-        let (sgprs, view) = launch_sgprs(launch, draw).inspect_err(|_| {
+        let (mut sgprs, view) = launch_sgprs(launch, draw).inspect_err(|_| {
             let line = format!(
                 "description {}: launch {launch} not filled from root views {:?}, constants {:?} and tables {:?}",
                 draw.description,
@@ -771,8 +775,8 @@ impl Resolve for DrawResolver {
         // With no root view the block itself is bound as memory (a root
         // SRV cannot be null) under a region of 0 dwords, so no read
         // reaches it.
-        let (memory, region) = match address {
-            None => (None, Region { base: 0, dwords: 0 }),
+        let (memory, region, window) = match address {
+            None => (None, Region { base: 0, dwords: 0 }, 0),
             Some(address) => {
                 let opened = self.held.lock().unwrap().opened_at(&self.device, address);
                 let (buffer, base, len) = match opened {
@@ -801,11 +805,20 @@ impl Resolve for DrawResolver {
                         return Err(why);
                     }
                 }
+                let Some(window) = low_window(base, len) else {
+                    let line = format!(
+                        "description {}: memory: the region {base:#x}+{len:#x} is not inside one 4 GiB window",
+                        draw.description
+                    );
+                    self.inner.lock().unwrap().log_once(line);
+                    return Err(Unresolved::Memory);
+                };
                 let dwords = u32::try_from(len / DWORD_BYTES).map_err(|_| Unresolved::Memory)?;
                 // SAFETY: a live buffer: this clone holds it, and no free closes its
                 // heap while the execute holds the replay lock.
                 let memory = unsafe { buffer.GetGPUVirtualAddress() };
-                (Some(memory), Region { base, dwords })
+                let base = base - window;
+                (Some(memory), Region { base, dwords }, window)
             }
         };
         let made = format!("made {}", draw.description);
@@ -822,8 +835,13 @@ impl Resolve for DrawResolver {
             }
             _ => Vec::new(),
         };
-        let buffer = fetched.as_ref().map(|(_, buffer)| buffer);
-        let block = draw_launch(&sgprs, launch.prim_mask_sgpr, region, buffer);
+        lowered_views(launch, &mut sgprs, window);
+        // Inside the region, so inside its window.
+        let buffer = match &fetched {
+            Some((_, buffer)) => Some(buffer.lowered(window).ok_or(Unresolved::Memory)?),
+            None => None,
+        };
+        let block = draw_launch(&sgprs, launch.prim_mask_sgpr, region, buffer.as_ref());
         let [vertex, pixel, geometry] = facts.stop_slots;
         let slots = vertex + pixel + geometry;
         let mut inner = self.inner.lock().unwrap();
