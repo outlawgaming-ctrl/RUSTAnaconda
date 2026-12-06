@@ -60,6 +60,7 @@
 pub mod access;
 mod error;
 pub mod export;
+pub mod fetch;
 pub mod float;
 pub mod input;
 pub mod jump;

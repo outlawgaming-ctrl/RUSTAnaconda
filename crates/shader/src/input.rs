@@ -45,6 +45,7 @@ use anaconda_pipeline::{InputElement, APPEND_ALIGNED};
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{Encoding, Instruction, Modifiers, Special, Value};
 use anaconda_wave::base_name;
+use anaconda_wave::fetch::{FLOAT_BYTES, UNORM8_BYTES};
 use anaconda_wave::float::Third;
 use anaconda_wave::jump::{CALL_REGISTER, JUMP_REGISTER};
 use anaconda_wave::lanes::{PERMLANE_BOUND_CTRL, PERMLANE_FI};
@@ -675,13 +676,12 @@ pub struct Fetch {
 }
 
 /// The components and bytes of `format`, if the fetch reads it.
-fn format_shape(format: u32) -> Option<(u32, u32)> {
-    const FLOAT_BYTES: u32 = 4;
+pub fn format_shape(format: u32) -> Option<(u32, u32)> {
     const UNORM8_COMPONENTS: u32 = 4;
     match format {
         R32G32B32_FLOAT => Some((3, 3 * FLOAT_BYTES)),
         R32G32_FLOAT => Some((2, 2 * FLOAT_BYTES)),
-        R8G8B8A8_UNORM => Some((UNORM8_COMPONENTS, DWORD as u32)),
+        R8G8B8A8_UNORM => Some((UNORM8_COMPONENTS, UNORM8_COMPONENTS * UNORM8_BYTES)),
         _ => None,
     }
 }

@@ -14,9 +14,9 @@
 use super::replay::{topology_refusal, Unresolved};
 use super::target::{bound_targets, depth_target, render_targets, Target};
 use super::{
-    draw_refusal, indexed_draw_refusal, u32_at, u64_at, Bound, Command, IndexBuffer, Recording,
-    Refusal, RenderTargets, RootView, Span, BLEND_FACTOR_BYTES, RECT_BYTES,
-    VERTEX_BUFFER_VIEW_BYTES, VIEWPORT_BYTES, WORD_BYTES,
+    draw_refusal, indexed_draw_refusal, Bound, Command, IndexBuffer, Recording, Refusal,
+    RenderTargets, RootView, Span, VertexBuffer, BLEND_FACTOR_BYTES, RECT_BYTES, VIEWPORT_BYTES,
+    WORD_BYTES,
 };
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
@@ -414,14 +414,14 @@ fn vertex_buffers(
         return "vertex buffers: none".to_string();
     }
     let shown = bound.vertex_buffers.iter().map(|(slot, &view)| {
-        let view = match recording.bytes(view) {
-            Some(b) if b.len() == VERTEX_BUFFER_VIEW_BYTES => format!(
+        let view = match recording.bytes(view).and_then(VertexBuffer::of_view) {
+            Some(v) => format!(
                 "{} size {} stride {}",
-                located(u64_at(b, 0), region),
-                u32_at(b, 8),
-                u32_at(b, 12)
+                located(v.address, region),
+                v.size,
+                v.stride
             ),
-            _ => "unreadable".to_string(),
+            None => "unreadable".to_string(),
         };
         format!("slot {slot}: {view}")
     });

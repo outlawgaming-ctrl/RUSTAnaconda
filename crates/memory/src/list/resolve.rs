@@ -4,13 +4,22 @@
 //! its targets' earlier contents count, which values its launch SGPRs
 //! take (§9.9 step 8), and how many stop reasons a draw's `stops` buffers
 //! say were reached.
+//!
+//! For a description whose vertex entry fetches (design vertex-fetch.md
+//! F7): the bound vertex buffer its plan reads ([`fetch_buffer`]), the
+//! title address whose region the draw reads as memory
+//! ([`memory_address`]), and vertex 0 decoded by the plan, for the log
+//! ([`vertex_line`]). No resolver writes the buffer into the launch block,
+//! checks its region or drops a draw for it yet (vertex fetch 7a, 7b).
 
 use super::replay::{Draw, Unresolved};
 use super::target::Target;
+use super::VertexBuffer;
 use crate::DrawPipeline;
 use anaconda_pipeline::launch::{Launch, LaunchRefusal, SourceKind};
 use anaconda_pipeline::overwrites_all;
 use anaconda_texture::{Description, DESCRIPTION_BYTES};
+use anaconda_wave::fetch::{Buffer, BufferRefusal, FLOAT_BYTES};
 use std::sync::Arc;
 
 /// DXGI_FORMAT_UNKNOWN: no depth target.
@@ -38,6 +47,37 @@ pub struct DrawFacts {
     /// What each slot of the vertex and pixel `stops` buffers counts;
     /// shared, as every draw of the description reads it.
     pub stop_names: Arc<[Vec<String>; 2]>,
+    /// What the vertex entry's fetch plan reads, `None` when it fetches
+    /// nothing.
+    pub fetch: Option<FetchFacts>,
+}
+
+/// What a vertex entry's fetch plan reads of each vertex
+/// (`anaconda_shader::input::Fetch`, design vertex-fetch.md F4, F7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchFacts {
+    /// The one vertex buffer slot the inputs read.
+    pub slot: u32,
+    /// The bytes of a vertex the inputs read: the largest offset plus its
+    /// format's bytes.
+    pub reads: u32,
+    /// Each input, in the plan's order.
+    pub inputs: Vec<FetchInput>,
+}
+
+/// One input of a fetch plan, as the vertex-0 line decodes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchInput {
+    /// The semantic name and index, as the title's signature gives them.
+    pub semantic: String,
+    /// The byte offset in a vertex.
+    pub offset: u32,
+    /// The components of the element's format.
+    pub components: u32,
+    /// The bytes of one component: [`FLOAT_BYTES`] for a float,
+    /// [`UNORM8_BYTES`](anaconda_wave::fetch::UNORM8_BYTES) for a
+    /// normalised byte.
+    pub component_bytes: u32,
 }
 
 impl DrawFacts {
@@ -51,8 +91,93 @@ impl DrawFacts {
             launch: pipeline.launch.map(|l| Arc::new(l.clone())),
             stop_slots: pipeline.stop_slots,
             stop_names: Arc::new(pipeline.stop_names.map(<[String]>::to_vec)),
+            fetch: pipeline.fetch.cloned(),
         }
     }
+}
+
+/// The vertex buffer `draw` binds at the slot its description's fetch
+/// plan reads (design vertex-fetch.md F7), or `None` when the plan
+/// fetches nothing. Refused as [`Unresolved::VertexBuffer`] when that slot
+/// is not bound, or the view is one the fetch cannot read
+/// ([`Buffer::checked`]: a stride of 0, an address or stride not a
+/// multiple of 4, or the inputs reading past the stride).
+pub fn fetch_buffer(facts: &DrawFacts, draw: &Draw) -> Result<Option<VertexBuffer>, Unresolved> {
+    let Some(fetch) = &facts.fetch else {
+        return Ok(None);
+    };
+    fetch_view(fetch, draw)
+        .map(Some)
+        .map_err(|_| Unresolved::VertexBuffer)
+}
+
+/// The view `draw` binds at the slot `fetch` reads, or why the fetch
+/// cannot read it: `None` when the slot is not bound, else the
+/// [`Buffer::checked`] refusal, so the vertex-0 line names the check.
+pub fn fetch_view(fetch: &FetchFacts, draw: &Draw) -> Result<VertexBuffer, Option<BufferRefusal>> {
+    let view = draw.vertex_buffers.get(&fetch.slot).ok_or(None)?;
+    Buffer::checked(view.address, view.size, view.stride, fetch.reads).map_err(Some)?;
+    Ok(*view)
+}
+
+/// The title address whose region a draw reads as memory (design
+/// vertex-fetch.md F7): its first root view's, as [`launch_sgprs`] gives
+/// it in `view`, or with no root view the `fetched` vertex buffer's. No
+/// resolver calls it until vertex fetch 7b opens that region.
+pub fn memory_address(view: Option<u64>, fetched: Option<&VertexBuffer>) -> Option<u64> {
+    view.or(fetched.map(|buffer| buffer.address))
+}
+
+/// The log line of description `description`'s vertex 0 in `buffer`,
+/// decoded by the inputs of `fetch` from its first `fetch.reads` bytes,
+/// `vertex`, or saying they were not read (design vertex-fetch.md F4):
+/// not in the view when the view is smaller than those bytes, whatever
+/// `vertex` holds. Evidence for the join and the formats, never proof.
+pub fn vertex_line(
+    description: usize,
+    fetch: &FetchFacts,
+    buffer: &VertexBuffer,
+    vertex: Option<&[u8]>,
+) -> String {
+    let decoded = match vertex {
+        _ if fetch.reads > buffer.size => "not in the view".to_string(),
+        None => "not in a committed region".to_string(),
+        Some(vertex) => {
+            let inputs: Vec<String> = fetch
+                .inputs
+                .iter()
+                .map(|input| input_said(input, vertex))
+                .collect();
+            inputs.join("; ")
+        }
+    };
+    format!(
+        "description {description}: vertex 0: {decoded}; slot {} at {:#x} size {} stride {} reads {}",
+        fetch.slot, buffer.address, buffer.size, buffer.stride, fetch.reads
+    )
+}
+
+/// `input` as the vertex-0 line says it, from `vertex`: its float
+/// components, or its bytes; the semantic escaped, as it is title bytes.
+fn input_said(input: &FetchInput, vertex: &[u8]) -> String {
+    let at = input.offset as usize;
+    let width = input.component_bytes as usize;
+    let len = input.components as usize * width;
+    let Some(bytes) = vertex.get(at..at + len) else {
+        return format!("{} not in the bytes read", input.semantic.escape_debug());
+    };
+    let (kind, values): (&str, Vec<String>) = if input.component_bytes == FLOAT_BYTES {
+        let floats = bytes.chunks_exact(width);
+        let float = |c: &[u8]| f32::from_le_bytes(c.try_into().expect("a float's bytes"));
+        ("", floats.map(|c| format!("{:?}", float(c))).collect())
+    } else {
+        (" bytes", bytes.iter().map(u8::to_string).collect())
+    };
+    format!(
+        "{}{kind} ({})",
+        input.semantic.escape_debug(),
+        values.join(", ")
+    )
 }
 
 /// A launch fill: each `(sgpr, value)` and the first root view's address.
@@ -199,6 +324,7 @@ mod tests {
     use anaconda_pipeline::launch::Source;
     use anaconda_pipeline::root_signature::Descriptor;
     use anaconda_pipeline::OPAQUE;
+    use anaconda_wave::fetch::UNORM8_BYTES;
 
     /// A target of `kind` and `format` over a resource of `samples`.
     fn target(kind: TargetKind, format: u32, samples: u32) -> Target {
@@ -232,6 +358,7 @@ mod tests {
             views: Default::default(),
             constants: Default::default(),
             tables: Default::default(),
+            vertex_buffers: Default::default(),
             vertices: 3,
             instances: 1,
             topology: Topology::TriangleList,
@@ -269,6 +396,7 @@ mod tests {
             launch: Err(LaunchRefusal::NotRead),
             stop_slots: [2, 2, 0],
             stop_names: Default::default(),
+            fetch: None,
         }
     }
 
@@ -361,6 +489,7 @@ mod tests {
     #[test]
     fn a_pipelines_facts_are_what_it_was_made_with() {
         let names = vec!["the step limit".to_string()];
+        let fetch = three_inputs();
         let launch = Launch {
             sources: vec![view_at(8, 0)],
             prim_mask_sgpr: 10,
@@ -377,6 +506,7 @@ mod tests {
             launch: Ok(&launch),
             stop_slots: [3, 4, 0],
             stop_names: [&names, &[]],
+            fetch: Some(&fetch),
         };
         assert_eq!(
             DrawFacts::of(&pipeline),
@@ -388,6 +518,7 @@ mod tests {
                 launch: Ok(Arc::new(launch.clone())),
                 stop_slots: [3, 4, 0],
                 stop_names: Arc::new([names.clone(), Vec::new()]),
+                fetch: Some(fetch.clone()),
             }
         );
         let mut state = OPAQUE;
@@ -525,5 +656,131 @@ mod tests {
             launch_sgprs(&launch, &d),
             Ok((vec![(8, 0x1000), (9, 0), (10, 5), (11, 6)], Some(0x1000)))
         );
+    }
+
+    /// A plan of three inputs on slot 0: three floats at 0, four bytes at
+    /// 12 and two floats at 16, 24 bytes a vertex.
+    fn three_inputs() -> FetchFacts {
+        let input = |semantic: &str, offset, components, component_bytes| FetchInput {
+            semantic: semantic.to_string(),
+            offset,
+            components,
+            component_bytes,
+        };
+        FetchFacts {
+            slot: 0,
+            reads: 24,
+            inputs: vec![
+                input("POSITION0", 0, 3, FLOAT_BYTES),
+                input("COLOR0", 12, 4, UNORM8_BYTES),
+                input("TEXCOORD0", 16, 2, FLOAT_BYTES),
+            ],
+        }
+    }
+
+    /// A buffer of 4080 bytes, 24 a vertex, at a dword-aligned address.
+    const BUFFER: VertexBuffer = VertexBuffer {
+        address: 0x1_2f2f_0000,
+        size: 4080,
+        stride: 24,
+    };
+
+    #[test]
+    fn a_fetching_description_takes_the_buffer_at_its_plans_slot() {
+        let mut d = draw(Vec::new(), None);
+        let mut f = facts(Vec::new(), NO_DEPTH);
+        // No plan, no buffer, whatever is bound.
+        assert_eq!(fetch_buffer(&f, &d), Ok(None));
+        f.fetch = Some(three_inputs());
+        // The slot is not bound; another slot is not it.
+        assert_eq!(fetch_buffer(&f, &d), Err(Unresolved::VertexBuffer));
+        d.vertex_buffers.insert(1, BUFFER);
+        assert_eq!(fetch_buffer(&f, &d), Err(Unresolved::VertexBuffer));
+        let plan = three_inputs();
+        assert_eq!(fetch_view(&plan, &d), Err(None), "not bound");
+        d.vertex_buffers.insert(0, BUFFER);
+        assert_eq!(fetch_buffer(&f, &d), Ok(Some(BUFFER)));
+        // Each view the fetch cannot read.
+        for (what, refusal, view) in [
+            (
+                "a stride of 0",
+                BufferRefusal::NoStride,
+                VertexBuffer {
+                    stride: 0,
+                    ..BUFFER
+                },
+            ),
+            (
+                "an unaligned address",
+                BufferRefusal::Address,
+                VertexBuffer {
+                    address: BUFFER.address + 2,
+                    ..BUFFER
+                },
+            ),
+            (
+                "an unaligned stride",
+                BufferRefusal::Stride,
+                VertexBuffer {
+                    stride: 26,
+                    ..BUFFER
+                },
+            ),
+            (
+                "reads past the stride",
+                BufferRefusal::PastStride,
+                VertexBuffer {
+                    stride: 20,
+                    ..BUFFER
+                },
+            ),
+        ] {
+            d.vertex_buffers.insert(0, view);
+            assert_eq!(
+                fetch_buffer(&f, &d),
+                Err(Unresolved::VertexBuffer),
+                "{what}"
+            );
+            assert_eq!(fetch_view(&plan, &d), Err(Some(refusal)), "{what}");
+        }
+    }
+
+    #[test]
+    fn the_memory_is_the_root_views_and_else_the_fetched_buffers() {
+        assert_eq!(memory_address(Some(0x1000), Some(&BUFFER)), Some(0x1000));
+        assert_eq!(memory_address(None, Some(&BUFFER)), Some(BUFFER.address));
+        assert_eq!(memory_address(Some(0x1000), None), Some(0x1000));
+        assert_eq!(memory_address(None, None), None);
+    }
+
+    #[test]
+    fn vertex_0_is_said_by_the_plan() {
+        let vertex: Vec<u8> = [
+            1.0f32.to_le_bytes(),
+            (-0.5f32).to_le_bytes(),
+            0.25f32.to_le_bytes(),
+            [255, 128, 0, 7],
+            0.0f32.to_le_bytes(),
+            1.0f32.to_le_bytes(),
+        ]
+        .concat();
+        let fetch = three_inputs();
+        assert_eq!(
+            vertex_line(47, &fetch, &BUFFER, Some(&vertex)),
+            "description 47: vertex 0: POSITION0 (1.0, -0.5, 0.25); COLOR0 bytes (255, 128, 0, 7); TEXCOORD0 (0.0, 1.0); slot 0 at 0x12f2f0000 size 4080 stride 24 reads 24"
+        );
+        assert_eq!(
+            vertex_line(47, &fetch, &BUFFER, None),
+            "description 47: vertex 0: not in a committed region; slot 0 at 0x12f2f0000 size 4080 stride 24 reads 24"
+        );
+        // A view smaller than the bytes read: no title bytes past it.
+        let small = VertexBuffer { size: 20, ..BUFFER };
+        assert_eq!(
+            vertex_line(47, &fetch, &small, Some(&vertex)),
+            "description 47: vertex 0: not in the view; slot 0 at 0x12f2f0000 size 20 stride 24 reads 24"
+        );
+        // Bytes short of an input say so.
+        assert!(vertex_line(47, &fetch, &BUFFER, Some(&vertex[..20]))
+            .contains("TEXCOORD0 not in the bytes read"));
     }
 }

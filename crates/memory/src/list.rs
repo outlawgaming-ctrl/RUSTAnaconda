@@ -46,6 +46,15 @@ pub const VERTEX_BUFFER_VIEW_BYTES: usize = 16;
 /// and a u32 format.
 pub const INDEX_BUFFER_VIEW_BYTES: usize = 16;
 
+/// Where a buffer view's address starts. An index and a vertex buffer
+/// view are both `{u64 address, u32 size, u32 format or stride}`.
+pub const VIEW_ADDRESS_AT: usize = 0;
+/// Where a buffer view's size starts.
+pub const VIEW_SIZE_AT: usize = 8;
+/// Where a buffer view's last field, the index format or the vertex
+/// stride, starts.
+pub const VIEW_LAST_AT: usize = 12;
+
 /// The bytes of one `D3D12_VIEWPORT`: six f32.
 pub const VIEWPORT_BYTES: usize = 24;
 
@@ -253,11 +262,11 @@ impl IndexBuffer {
         if view.len() != INDEX_BUFFER_VIEW_BYTES {
             return None;
         }
-        let size = u32_at(view, 8);
+        let size = u32_at(view, VIEW_SIZE_AT);
         Some(IndexBuffer {
-            address: u64_at(view, 0),
+            address: u64_at(view, VIEW_ADDRESS_AT),
             size: (size != 0).then_some(size)?,
-            format: IndexFormat::of(u32_at(view, 12))?,
+            format: IndexFormat::of(u32_at(view, VIEW_LAST_AT))?,
         })
     }
 
@@ -265,6 +274,30 @@ impl IndexBuffer {
     pub fn holds(&self, start_index: u32, indices: u32) -> bool {
         let end = u64::from(start_index) + u64::from(indices);
         end * self.format.bytes() <= u64::from(self.size)
+    }
+}
+
+/// A vertex buffer view slot 48 binds, read from the title's
+/// [`VERTEX_BUFFER_VIEW_BYTES`] at the call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VertexBuffer {
+    /// The buffer's GPU virtual address, as the title gave it.
+    pub address: u64,
+    /// The view's bytes.
+    pub size: u32,
+    /// The bytes from one vertex to the next.
+    pub stride: u32,
+}
+
+impl VertexBuffer {
+    /// The view the [`VERTEX_BUFFER_VIEW_BYTES`] of `view` hold, as they
+    /// are: the address, size and stride are the caller's to check.
+    pub fn of_view(view: &[u8]) -> Option<VertexBuffer> {
+        (view.len() == VERTEX_BUFFER_VIEW_BYTES).then(|| VertexBuffer {
+            address: u64_at(view, VIEW_ADDRESS_AT),
+            size: u32_at(view, VIEW_SIZE_AT),
+            stride: u32_at(view, VIEW_LAST_AT),
+        })
     }
 }
 

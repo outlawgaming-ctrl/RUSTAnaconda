@@ -10,6 +10,7 @@
 
 use anaconda_pipeline::launch::{Launch, LaunchRefusal};
 use anaconda_pipeline::Carried;
+use list::resolve::FetchFacts;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
@@ -150,6 +151,10 @@ pub struct DrawPipeline<'a> {
     /// counts (`anaconda_shader::draw_stop_names`), for the log; a slot
     /// past them is named by its number.
     pub stop_names: [&'a [String]; 2],
+    /// What the vertex entry's fetch plan reads of a vertex
+    /// (`anaconda_shader::input::plan`, design vertex-fetch.md F4), `None`
+    /// for an entry that fetches nothing or whose plan is refused.
+    pub fetch: Option<&'a FetchFacts>,
 }
 
 /// The title's graphics pipeline descriptions by number
