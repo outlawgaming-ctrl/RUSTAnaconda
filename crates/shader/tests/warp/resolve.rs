@@ -32,7 +32,9 @@ use anaconda_memory::{DrawPipeline, GpuMemory};
 use anaconda_pipeline::launch::{Launch as SgprLaunch, LaunchRefusal, Source, SourceKind};
 use anaconda_pipeline::root_signature::Descriptor;
 use anaconda_pipeline::{OPAQUE, TOPOLOGY_TRIANGLE};
-use anaconda_shader::{lower_lane, lower_lane_fetching, ColourTarget, Launch, Linkage, Lowered};
+use anaconda_shader::{
+    lower_lane, lower_lane_fetching, ColourTarget, Launch, Linkage, Lowered, PixelLaunch,
+};
 use anaconda_wave::export::ColourFormat;
 use anaconda_wave::fetch::{Fetch, Format, Input, FLOAT_BYTES};
 use anaconda_wave::memory::Memory;
@@ -186,7 +188,9 @@ fn pipeline_of(vs: &Lowered) -> DrawPipeline<'static> {
         target: 0,
         format: ColourFormat::Abgr16Float,
     }];
-    let pixel = ps.pixel(&linkage, &targets).unwrap();
+    let pixel = ps
+        .pixel(&linkage, &targets, &PixelLaunch::default())
+        .unwrap();
     DrawPipeline {
         vertex: vertex.leak(),
         geometry: None,
@@ -200,6 +204,7 @@ fn pipeline_of(vs: &Lowered) -> DrawPipeline<'static> {
         stop_slots: [vs.draw_stop_slots(), ps.draw_stop_slots(), 0],
         stop_names: [&[], &[]],
         fetch: None,
+        interpolates: false,
     }
 }
 

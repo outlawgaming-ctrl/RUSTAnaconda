@@ -491,6 +491,7 @@ void main(triangle Corner corners[{CORNERS}], inout TriangleStream<Corner> outpu
                 geometry_stops: address(&self.stops[2]),
                 approximate: false,
                 fetch_assumed: false,
+                interpolation_assumed: false,
                 placeholder: false,
                 fill: false,
             },

@@ -195,9 +195,9 @@ Built, in `anaconda-shader` (the first step):
   positions as raw dwords. A corner with a NaN component (the vertex
   entry's stop marker) or three corners that cover no area (two equal, or
   all on one x or one y) give `Ok(None)`: dropped and counted nowhere.
-  Unequal z or w, or a w not above zero, is `RectStop::NotFlat`. Three
+  Unequal z or w, or a w not above zero, is `GeometryStop::NotFlat`. Three
   corners where none is an axis-aligned right angle are
-  `RectStop::NotAligned`. Otherwise it returns the pivot and the fourth
+  `GeometryStop::NotAligned`. Otherwise it returns the pivot and the fourth
   corner, chosen by selection, each component a bit copy: x of the
   neighbour whose x differs from the pivot's, y of the one whose y
   differs, z and w the pivot's. Equality is float equality done on the
@@ -215,8 +215,8 @@ Built, in `anaconda-shader` (the first step):
   integer comparisons, emits the three corners as given and then
   `Rect::second`, each its own strip (`maxvertexcount(6)`), every vertex
   with vertex 0's parameters (the console's flat read is P0). It counts
-  each `RectStop` in its own `stops` buffer at UAV register
-  `GEOMETRY_STOPS` (u1), one dword per reason in `RectStop::slot` order;
+  each `GeometryStop` in its own `stops` buffer at UAV register
+  `GEOMETRY_STOPS` (u1), one dword per reason in `GeometryStop::slot` order;
   the vertex entry's buffer is not shared, because its length is the
   program's `draw_stop_slots`.
 
@@ -246,7 +246,7 @@ The second step carries it to the host (design/rect-list.md §5):
   `GEOMETRY_PROFILE` and `draw::pipeline` sets it as the pipeline's GS.
 - The draw root signature has a fifth parameter, `GEOMETRY_STOPS_ROOT`, a
   root UAV at `GEOMETRY_STOPS` seen by the geometry stage only;
-  `Arguments::geometry_stops` names its buffer, and `RectStop::outcome`
+  `Arguments::geometry_stops` names its buffer, and `GeometryStop::outcome`
   reads it back and counts each reason reached once as
   `Hatch::ShaderStopped`, as `draw_outcome` does for the other stages.
   Only the tests read it back so far: a run's resolver (`Unproven`) gives
@@ -1767,7 +1767,7 @@ The gap between these inputs and the console's is not a gap between host and int
 
 | What is assumed | Counted as |
 |---|---|
-| Rounding of `v_interp_p1/p2`: one rounding (fused), two roundings or extra precision | `Hatch::ShaderApproximate`, through `Basis::StandIn` on the two new `float::OPS` rows |
+| Rounding of `v_interp_p1/p2`: one rounding (fused), two roundings or extra precision | `Hatch::ShaderApproximate`: p1 and p2 run the `v_fma_f32` row (`input::INTERPOLATED_AS`), whose basis is not `Basis::Exact` |
 | I/J from the host rasteriser, not the console's; I/J in v0/v1 (PERSP_CENTER only); vertex 0..2 order; P10/P20 as correctly rounded fp32 differences; the plane through a rectangle's fourth corner | the new `Hatch::InterpolationAssumed`, once per made draw |
 
 Helper lanes need **no hatch**. Every way a helper's unknown values could reach the held lane is refused by name (§11.2). Rule 4 of §1 stays with the packing check, as it does today.
@@ -1852,16 +1852,9 @@ P10 and P20 are the console's per-primitive LDS values. Here they are **given** 
 
 - `v_interp_mov_f32` with P10 or P20 is accepted: an exact copy. This replaces the test near tests.rs:843 that refuses it.
 - The VINTRP forms of `v_interp_p1_f32` and `v_interp_p2_f32` are accepted.
-- The VOP3 (`_e64`) interp forms, the `f16`, `p1ll` and `p1lv` forms, and `p2_f16` are refused with `Refusal::Opcode` until one is seen. The VOP3 encoding of `v_interp_p1_f32` must not reach the `Lanewise::Float` path through the new OPS row (rule below). A test pins this.
+- The VOP3 (`_e64`) interp forms, the `f16`, `p1ll` and `p1lv` forms, and `p2_f16` are refused with `Refusal::Opcode` until one is seen. A test pins that the VOP3 encoding of `v_interp_p1_f32` is refused.
 
-`float::OPS` gains two rows, both with `basis: Basis::StandIn` and `clamps: false`:
-
-```rust
-("v_interp_p1_f32", Op { run: fused, third: Third::Source,      /* [I, P10, P0] */ .. }),
-("v_interp_p2_f32", Op { run: fused, third: Third::Destination, /* [J, P20, D]  */ .. }),
-```
-
-The vector (`Vop1/2/3`) lookup of OPS skips names that start with `v_interp_`, so these rows are reached only from `interpolate`.
+As built, `float::OPS` gains no row. p1 and p2 run the existing `v_fma_f32` row (`input::INTERPOLATED_AS`, `input::interpolation_op`) with `[I, P10, P0]` and `[J, P20, D]`: the same fused arithmetic, rounded once. That row is reached from `interpolate` only through this name, so the VOP3 interp forms cannot reach the `Lanewise::Float` path, and no vector-lookup skip is needed. A program that holds p1 or p2 counts `Hatch::ShaderApproximate` because the row's basis is not `Basis::Exact` (§11.4 `float_gather`).
 
 #### `Wave64::interpolate`, in order
 
@@ -1877,7 +1870,7 @@ These changes go in `crates/shader/src/state.rs`, `emit.rs` and `lib.rs`.
 
 - `Slot::Attribute(attr, chan)` becomes `Slot::Attribute(attr, chan, Param)`. `Layout::store` fills it from `wave.attribute_param`. The layout places only the (attr, chan, param) slots the program reads.
 - `FLOAT_ALIASES` gains `("v_interp_p1_f32", "v_fma_f32")` and `("v_interp_p2_f32", "v_fma_f32")`. The float unit keeps **one** `float_fma` case for every fma, fmac, p1 and p2 in a program. That is no new inlined helper when the program already has an fma, and one otherwise.
-- The float-unit gather text in `vector()`'s `Lanewise::Float` arm (emit.rs near 724-745) moves into `fn float_gather(&mut self, inst, a, b, c, stops) -> String`. Both `vector()` and `interpolated()` call it (reuse rule). It pushes to `approximate` when the row is not `Basis::Exact`, so `ShaderApproximate` counts p1 and p2 with no new code.
+- The float-unit gather text in `vector()`'s `Lanewise::Float` arm (emit.rs near 724-745) moves into `fn float_gather(&mut self, inst, a, b, c, stops) -> String`. Both `vector()` and `interpolated()` call it (reuse rule). It pushes to `approximate` when the row is not `Basis::Exact`, so `ShaderApproximate` counts p1 and p2 with no new code: their row is `v_fma_f32`'s, whose basis is not `Exact`.
 - `interpolated()`:
   - Mov reads the `(attr, chan, param)` slot, as P0 is read today.
   - P1 has `a = ld(vI + lane)`, `b = ld(P10 slot + lane)`, `c = ld(P0 slot + lane)`.
@@ -1898,7 +1891,7 @@ The vertex entry is unchanged and hands on `nointerpolation uint4 paramN : PARAM
 | `diff20_N` likewise | `DIFF20_n` | `nointerpolation uint4` | `setup` P20 |
 | `bary` | `BARY` | default (perspective-correct) `float2` | (0,0), (1,0), (0,1) at corners 0, 1, 2 |
 
-The GS passes on only the parameters the pixel reads, not every one the vertex hands on. This frees registers: a vertex can hand on up to `PARAMETERS_OUT = 31`, which would leave no room for the differences. The budget at the GS output and at the pixel input is `2 + read + 2 × differenced <= 32`. Past that the draw is `DrawError::TooManyInputs(n)`. The GS output scalars are at most 6 × 32 × 4 = 768, within 1024.
+The GS passes on only the parameters the pixel reads, not every one the vertex hands on. This frees registers: a vertex can hand on up to `PARAMETERS_OUT = 31`, which would leave no room for the differences. The budget at the GS output and at the pixel input is `2 + read + |diff10| + |diff20| <= 32` (`Setup::inputs`): a parameter read only as P10 takes one register, not two. Past that the draw is `DrawError::TooManyInputs(n)`. The GS output scalars are at most 6 × 32 × 4 = 768, within 1024.
 
 #### Geometry entries (`crates/shader/src/draw.rs`)
 
@@ -1909,8 +1902,8 @@ The GS passes on only the parameters the pixel reads, not every one the vertex h
   ```
   These are exact small integers: (1,1) for pivot 0, (−1,1) for pivot 1, (1,−1) for pivot 2. The fourth corner lies on the plane of the given three. The rectangle entry already refuses unequal w (`NotFlat`), and with equal w, perspective-correct interpolation equals linear interpolation, so this plane is the one the host rasterises.
 - **`RectStop` becomes `GeometryStop`** `{ NotFlat, NotAligned, SetupNan, SetupDenormal }`. Its slots and `outcome()` stay as they are, so the reasons count as `Hatch::ShaderStopped` as `RectStop`'s do today.
-- **Float helpers in the GS.** `prelude.hlsl` binds `t0` and `t1` and declares `HELD`-sized statics, so it is not pasted into a GS. The software-float block (prelude.hlsl near lines 700-1240, which uses no state) moves to `float.hlsl`. `PRELUDE` becomes `concat!` of the two `include_str!`s, and the lowered text stays byte for byte the same (guard test). The GS includes `float.hlsl` alone. There is one copy and no parallel path.
-- **Strips and fans** with interpolation are `Unresolved` by name. D3D reorders odd strip triangles, and the console's order is not established. Points and lines with interpolation are refused the same way.
+- **Float helpers in the GS.** `prelude.hlsl` binds `t0` and `t1` and declares `HELD`-sized statics, so it is not pasted into a GS. The software-float block (prelude.hlsl near lines 700-1240, which uses no state) moves to `float.hlsl`. `PRELUDE` becomes `concat!` of the two `include_str!`s. As built, the text holds the same lines as before, with the float block (and `nonzero`, the shift helpers and `is_nan`, which it uses) moved ahead of the state helpers, plus `float.hlsl`'s header comment: the same definitions, reordered. The guard test is that `PRELUDE` starts with `FLOAT`. The GS includes `float.hlsl` alone. There is one copy and no parallel path.
+- **Strips and fans** with interpolation are `Unresolved` by name. As built, they never reach `geometry()`: the replay's `Topology` has only `TriangleList` and `RectangleList` (`replay.rs` `topology_refusal`), and `geometry()` carries a `shortcut:` to refuse strips by name when the replay draws them. D3D reorders odd strip triangles, and the console's order is not established. Points and lines with interpolation are refused the same way.
 
 #### Pixel entry
 
@@ -1923,7 +1916,7 @@ st(ATTR_N_C_P10, linked.diff10_N[c]);     // for each placed P10 / P20 slot
 st(ATTR_N_C_P20, linked.diff20_N[c]);
 ```
 
-A pixel that reads I/J or a difference with no setup GS in its pipeline is `DrawError::NoSetupStage`. The pixel stage is still lowered with `HELD = 1` and `Launch { pixel_quads: true }`.
+A pixel that reads I/J or a difference with no setup GS in its pipeline is `DrawError::NoSetupStage`. `Lowered::setup(linkage, launch)` gives a `Setup` when the pixel reads a P10 or P20, or reads the VGPR `launch` names for I or J; one that reads I/J alone gets a `Setup` with no differences, and its GS a one-entry stand-in `DIFFERENCE` table with `DIFFERENCES = 0`. The pixel stage is still lowered with `HELD = 1` and `Launch { pixel_quads: true }`.
 
 #### Wiring
 
@@ -1955,7 +1948,7 @@ A pixel that reads I/J or a difference with no setup GS in its pipeline is `Draw
 
 **Counted hatches:**
 
-1. `Hatch::ShaderApproximate` (existing, no switch): `v_interp_p1/p2` as one rounding, through `Basis::StandIn`. It goes, with the other stand-ins, when a captured run establishes the console's interpolator rounding. If the capture shows two roundings, `float.rs` gains an unfused row and the alias changes. The count stays until then.
+1. `Hatch::ShaderApproximate` (existing, no switch): `v_interp_p1/p2` as one rounding, through the `v_fma_f32` row (`input::INTERPOLATED_AS`), whose basis is not `Exact`. It goes, with the other stand-ins, when a captured run establishes the console's interpolator rounding. If the capture shows two roundings, `float.rs` gains an unfused row and the alias changes. The count stays until then.
 2. `Hatch::InterpolationAssumed` (new, in `crates/measure/src/lib.rs`, and listed in the census near line 247). It is counted once per made draw whose pixel lowering reads I/J or a P10/P20 slot. It covers:
    - host-rasteriser I/J;
    - I/J in v0/v1 (PERSP_CENTER only, with `SPI_PS_INPUT_ENA/ADDR` not read);
@@ -1983,8 +1976,8 @@ The cost is 4 lane runs per host pixel. Measure it with `anaconda-measure` befor
 
 Each step is one PR on a branch, names this section, and updates the part of this document it builds. In every step, each refusal or guard test is shown failing with its step removed, then the step is restored (Checking your work).
 
-1. **wave: interpolation in the interpreter.**
-   - Work: `Param`, the `(attr, chan, Param)` key, `Read::{Mov, P1, P2}`, `v_interp_mov` p10/p20, the two OPS rows, the vector lookup skipping `v_interp_*`, and `input::setup`.
+1. **wave: interpolation in the interpreter.** Built.
+   - Work: `Param`, the `(attr, chan, Param)` key, `Read::{Mov, P1, P2}`, `v_interp_mov` p10/p20, p1 and p2 through the `v_fma_f32` row (`input::INTERPOLATED_AS`, no new OPS rows), and `input::setup`.
    - Tests (`crates/wave/src/tests.rs`, `float/tests.rs`):
      - mov of each param;
      - p1 of I = 0.5, P10 = 2.0, P0 = 1.0 gives 2.0;
@@ -2013,8 +2006,8 @@ Each step is one PR on a branch, names this section, and updates the part of thi
      - `packing_difference` finds no difference on the title-shaped program `s_mov s0, exec; s_wqm; s_mov m0; v_interp_p1/p2; s_and exec, exec, s0; exp`, and finds one where a scalar write sits in a branch that only a helper keeps alive.
 
    Headless.
-3. **shader: `float.hlsl` split.** Behaviour-neutral. Test: the `PRELUDE` text is byte-identical to before. Re-run the whole shader test suite, including WARP on Windows CI.
-4. **shader: lowered interpolation.**
+3. **shader: `float.hlsl` split.** Built. Behaviour-neutral: the same definitions, reordered (§11.5), with a header comment; checked once with the sorted lines of before and after. Test: `PRELUDE` starts with `FLOAT`. Re-run the whole shader test suite, including WARP on Windows CI.
+4. **shader: lowered interpolation.** Built.
    - Work: `Slot::Attribute` gains its `Param`, `Layout::store` fills it, the shared `float_gather`, the `FLOAT_ALIASES` rows, and `interpolated()` for Mov, P1 and P2.
    - Headless text tests:
      - a program with `v_fma_f32`, p1 and p2 has exactly one `float_fma(` call and one float-unit case;
@@ -2028,7 +2021,7 @@ Each step is one PR on a branch, names this section, and updates the part of thi
      - under `pixel_quads`, every lane body reads `lane_exec()` and `HELPERS_LOW = 14u`;
      - `HELPERS_LOW = 0u` for `lower`.
    - WARP compute-form test of the step-2 programs, lane by lane against the interpreter.
-6. **shader draw: setup geometry and pixel inputs.**
+6. **shader draw: setup geometry and pixel inputs.** Built.
    - Work: `GeometryStop`, `triangle()`, `rectangle()` with setup and fourth-corner `bary`, `stage_fields` with read-only params, DIFF10, DIFF20 and BARY, `PixelLaunch`, and `DrawError::{TooManyInputs, NoSetupStage}`.
    - Headless:
      - the GS output, GS input and pixel `Linked` structs are equal field for field (as the existing rectangle test does);
@@ -2041,7 +2034,7 @@ Each step is one PR on a branch, names this section, and updates the part of thi
      - for each covered pixel, read back I and J from r and g, then run the interpreter on `launched_pixel(1)` with those I/J and `setup` of the vertex values;
      - b and a must equal `export::meaning` bit for bit;
      - refused primitives are counted per reason, and none of their pixels are drawn.
-7. **api, d3d12 and measure: wiring and the count.**
+7. **api, d3d12 and measure: wiring and the count.** Partly built: `geometry()` picks the triangle GS, d3d12 binds a GS for triangle lists, and `Hatch::InterpolationAssumed` is counted with its census entry. Strips and fans are not reached (§11.5). The game run is not done.
    - Work: `geometry()` picks the triangle GS; strips and fans are `Unresolved`; `Hatch::InterpolationAssumed` with its census entry and removal text; the draw line names it.
    - API unit test: a triangle-list pipeline with an interpolating pixel gets a GS and one count; a strip gets `Unresolved`.
    - Then the local game test (`require_game!`) under `ANACONDA_DRAW_PIPELINES=1`. Report the motivating pixel shader's draw line: whether it is made past dword 8, its stops, and its hatch counts. Report what was compiled, unit tested and run.
@@ -2062,6 +2055,6 @@ Order of value: the motivating program gets past `s_wqm` after steps 2 and 5, ru
 6. **Interpolator rounding.** Do p1/p2 round once (fused), twice, or keep extra precision? This needs a captured frame of a known-input draw, compared against the fused and the two-rounding results.
 7. **Vertex order.** For triangle lists and rectangles, is the console's vertex 0..2 for P0/P10/P20 the host's v[0..2]? Is its provoking vertex the first?
 8. **The rectangle's fourth corner.** Does the console interpolate it on the plane of the three given corners, as `bary_fourth = prev + next − pivot` assumes?
-9. **Parameter budget.** How many parameters does the motivating pixel read, and how many with p1/p2? Do they fit `2 + read + 2 × differenced <= 32`?
+9. **Parameter budget.** How many parameters does the motivating pixel read, and how many with p1/p2? Do they fit `2 + read + |diff10| + |diff20| <= 32`?
 10. **Integer channels.** Does any channel read by p1/p2 hold integer bits whose differences would refuse as NaN or denormal and drop primitives?
 11. **Cost.** What do the extra GS stage and the per-pixel stores cost at 3840×2160, and what does `float.hlsl` add to FXC compile time for the GS? Measure with `anaconda-measure` and the CI compile-time print.

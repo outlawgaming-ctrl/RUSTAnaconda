@@ -17,8 +17,8 @@ use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
 use anaconda_shader::{
-    lower, lower_lane, lower_lane_fetching, ColourTarget, Launch, Linkage, Lowered, Slot, ENTRY,
-    PIXEL_PROFILE, PROFILE, VERTEX_PROFILE,
+    lower, lower_lane, lower_lane_fetching, ColourTarget, Launch, Linkage, Lowered, PixelLaunch,
+    Slot, ENTRY, PIXEL_PROFILE, PROFILE, VERTEX_PROFILE,
 };
 use anaconda_wave::export::ColourFormat;
 use std::collections::HashMap;
@@ -215,7 +215,12 @@ fn pixel(lane: &Lowered) -> String {
             _ => None,
         })
         .collect();
-    lane.pixel(&linkage, &targets).unwrap()
+    // An interpolating program takes I and J in v0 and v1, as the api
+    // draws one.
+    let launch = PixelLaunch {
+        barycentrics: Some(0),
+    };
+    lane.pixel(&linkage, &targets, &launch).unwrap()
 }
 
 /// Writes each entry's compile times to the log, past the test harness's

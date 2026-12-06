@@ -41,7 +41,7 @@ use anaconda_wave::access::{vgpr, LaneSource, Register, Source, DWORD_BITS};
 use anaconda_wave::export::{Plan, REPEATED};
 use anaconda_wave::fetch::{self, unorm8_table, Format, FETCH_RANGE, UNORM8_VALUES};
 use anaconda_wave::float::{self, Basis};
-use anaconda_wave::input::{Interpolated, NOT_THE_PRIM_MASK};
+use anaconda_wave::input::{interpolation_op, Interpolated, Param, Read, NOT_THE_PRIM_MASK};
 use anaconda_wave::jump::{
     link, link_destination, CALLS, CALL_PLACE, CALL_REGISTER, CODE_NOT_GIVEN, JUMP_REGISTER,
 };
@@ -593,22 +593,59 @@ impl<'a> Emitter<'a> {
         format!("if ({condition})\n{{\n{taken}}}\nelse\n{{\ngo = {next}u;\n}}\n")
     }
 
-    /// A VINTRP instruction: every active lane takes its attribute value,
-    /// while M0 is the wave's primitive mask.
+    /// A VINTRP instruction, while M0 is the wave's primitive mask: every
+    /// active lane takes a copy of its attribute's parameter (`Read::Mov`),
+    /// or the float unit's `I * P10 + P0` (`Read::P1`) or `J * P20 + D`
+    /// (`Read::P2`), run as `input::INTERPOLATED_AS`. Each lane's inputs
+    /// are read before any lane is written.
     fn interpolated(&mut self, inst: &Instruction, name: &str) -> Option<Body> {
         let read = Interpolated::of(inst, name).ok()?;
         self.cost.lane_loops += 1;
-        let from = self.layout.slot(Slot::Attribute(read.attr, read.chan));
+        let mut slot = |param| {
+            self.layout
+                .slot(Slot::Attribute(read.attr, read.chan, param))
+        };
+        let inputs = match read.read {
+            Read::Mov(param) => Err(slot(param)),
+            Read::P1 { i } => Ok((i, slot(Param::P10), Ok(slot(Param::P0)))),
+            Read::P2 { j } => Ok((j, slot(Param::P20), Err(read.dst))),
+        };
         let dst = self.layout.vgpr(read.dst);
         let exec = self.exec();
-        let mask_differs = format!(
+        let mut compute = format!(
             "uint2 exec = {exec};\nif (nonzero(exec) && ld({M0}u) != ld({PRIM_MASK}u))\n{{\nrefused = 1u;\n}}\n"
         );
-        let lane = format!("lane_result[lane] = ld({from}u + lane);\n");
+        let mut refusals = vec![NOT_THE_PRIM_MASK];
+        let (lane, written) = match inputs {
+            Err(from) => (format!("lane_result[lane] = ld({from}u + lane);\n"), "exec"),
+            Ok((weight, difference, addend)) => {
+                let weight = self.layout.vgpr(weight);
+                let addend = match addend {
+                    Ok(p0) => p0,
+                    Err(reg) => self.layout.vgpr(reg),
+                };
+                let float = interpolation_op();
+                let gather = self.float_gather(
+                    inst,
+                    name,
+                    &float,
+                    false,
+                    &format!("ld({addend}u + lane)"),
+                    refusals.len(),
+                );
+                refusals.extend(float.stops(false));
+                compute += &format!("uint2 written = {ZERO};\n");
+                let lane = format!(
+                    "uint a = ld({weight}u + lane);\nuint b = ld({difference}u + lane);\n{gather}if (why == 0u)\n{{\nlane_result[lane] = value;\nwritten |= lane_mask(lane);\n}}\n"
+                );
+                (lane, "written")
+            }
+        };
+        compute += &each_active_lane(&lane);
         Some(Body {
-            compute: mask_differs + &each_active_lane(&lane),
-            commit: format!("write_lanes({dst}u, exec);\n"),
-            refusals: vec![NOT_THE_PRIM_MASK],
+            compute,
+            commit: format!("write_lanes({dst}u, {written});\n"),
+            refusals,
         })
     }
 
@@ -773,38 +810,12 @@ impl<'a> Emitter<'a> {
             ),
             Lanewise::Select => result("lane_bit(mask_in, lane) ? b : a"),
             Lanewise::Float(float) => {
-                if float.basis != Basis::Exact {
-                    self.approximate.push(inst.info.name);
-                }
-                let clamp = if clamps(inst) {
-                    "if (why == 0u)\n{\nvalue = float_clamp(value, why);\n}\n"
-                } else {
-                    ""
-                };
-                // One call of each float opcode in the program, in the
-                // float unit: FXC inlines every call, and run 128's 17
-                // inlined fused multiply-adds took 10 s to compile.
-                let called = crate::FLOAT_ALIASES
-                    .iter()
-                    .find(|(alias, _)| *alias == name)
-                    .map_or(base_name(inst.info.name), |(_, called)| *called);
-                let number = match self.float_ops.iter().position(|op| *op == called) {
-                    Some(place) => place + 1,
-                    None => {
-                        self.float_ops.push(called);
-                        self.float_ops.len()
-                    }
-                };
-                self.float_pass = Some(number);
-                format!(
-                    "uint c = {c};\nuint why = 0u;\nuint value = 0u;\nif (float_given)\n{{\nvalue = float_out[lane];\nwhy = float_why[lane];\n}}\nelse\n{{\nfloat_in[lane] = a;\nfloat_in[HELD + lane] = b;\nfloat_in[2u * HELD + lane] = c;\nfloat_lanes |= lane_mask(lane);\n}}\n{clamp}{}if (why == 0u)\n{{\n{}}}\n",
-                    float_refusal(&float.stops(clamps(inst))),
-                    result("value")
-                )
+                let gather = self.float_gather(inst, name, &float, clamps(inst), &c, 0);
+                format!("{gather}if (why == 0u)\n{{\n{}}}\n", result("value"))
             }
             Lanewise::FloatCompare(relations) => format!(
                 "uint why;\nif (float_compare({relations}u, a, b, why))\n{{\nmask |= lane_mask(lane);\n}}\n{}",
-                float_refusal(float::compare_refusals(relations))
+                float_refusal(float::compare_refusals(relations), 0)
             ),
         };
         let run = format!("uint b = {b};\n{apply}");
@@ -846,6 +857,50 @@ impl<'a> Emitter<'a> {
                 None => unestablished,
             },
         })
+    }
+
+    /// The lane text that asks the float unit for float opcode `name`
+    /// (run as the function `FLOAT_ALIASES` names for it) of `a` and `b`,
+    /// declared before it, and `c`, and on the case's second run gives
+    /// `value` and `why`, clamped where `clamp` says, with its refusals
+    /// numbered after the body's first `before`. One call of each float
+    /// function in the program, in the float unit: FXC inlines every
+    /// call, and run 128's 17 inlined fused multiply-adds took 10 s to
+    /// compile. A result that is not established is recorded
+    /// ([`Emitter::approximate`]).
+    fn float_gather(
+        &mut self,
+        inst: &Instruction,
+        name: &str,
+        float: &float::Op,
+        clamp: bool,
+        c: &str,
+        before: usize,
+    ) -> String {
+        if float.basis != Basis::Exact {
+            self.approximate.push(inst.info.name);
+        }
+        let clamped = if clamp {
+            "if (why == 0u)\n{\nvalue = float_clamp(value, why);\n}\n"
+        } else {
+            ""
+        };
+        let called = crate::FLOAT_ALIASES
+            .iter()
+            .find(|(alias, _)| *alias == name)
+            .map_or(base_name(inst.info.name), |(_, called)| *called);
+        let number = match self.float_ops.iter().position(|op| *op == called) {
+            Some(place) => place + 1,
+            None => {
+                self.float_ops.push(called);
+                self.float_ops.len()
+            }
+        };
+        self.float_pass = Some(number);
+        format!(
+            "uint c = {c};\nuint why = 0u;\nuint value = 0u;\nif (float_given)\n{{\nvalue = float_out[lane];\nwhy = float_why[lane];\n}}\nelse\n{{\nfloat_in[lane] = a;\nfloat_in[HELD + lane] = b;\nfloat_in[2u * HELD + lane] = c;\nfloat_lanes |= lane_mask(lane);\n}}\n{clamped}{}",
+            float_refusal(&float.stops(clamp), before)
+        )
     }
 
     /// What `op` gives a lane, as an expression in the lane loop, with
@@ -1294,18 +1349,18 @@ refused = {not_launched};
 
 /// The lines of a lane, after a float opcode has set `why`, that refuse
 /// for it: each of `stops`, the opcode's refusals in the order the
-/// interpreter checks them, is the instruction's refusal of that place,
-/// and the first lane to refuse keeps its reason. The last of them takes
+/// interpreter checks them, is the instruction's refusal of that place
+/// after the body's first `before`, and the first lane to refuse keeps its reason. The last of them takes
 /// every code left, so a code the prelude gives and the opcode's table
 /// lacks stops the lane instead of leaving it unwritten and running.
-fn float_refusal(stops: &[Refusal]) -> String {
+fn float_refusal(stops: &[Refusal], before: usize) -> String {
     let mut lines = String::new();
-    for (place, stop) in (1..).zip(stops) {
+    for (place, stop) in (before + 1..).zip(stops) {
         let code = float::REFUSALS
             .iter()
             .position(|(_, refusal)| refusal == stop);
         let code = code.expect("a float opcode refuses with float refusals") + 1;
-        let given = if place == stops.len() {
+        let given = if place == before + stops.len() {
             "why != 0u".to_string()
         } else {
             format!("why == {code}u")

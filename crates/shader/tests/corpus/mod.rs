@@ -11,6 +11,7 @@ use anaconda_shader::{
     LaneLaunch, Lowered, Region, Stop,
 };
 use anaconda_wave::fetch::{Buffer, Fetch, Fetching, Format, Input, FLOAT_BYTES};
+use anaconda_wave::input::Param;
 use anaconda_wave::jump::Code;
 use anaconda_wave::memory::{Memory, DWORD_BYTES};
 use anaconda_wave::{Error, Refusal, Wave64, HALF_LANES, LANES, SGPRS, VGPRS};
@@ -774,6 +775,8 @@ fn memory() -> Memory {
 /// The attribute channels the worlds give values: the ones the
 /// interpreter's tests read but attr0.y, which reads as never set.
 const ATTRIBUTES: [(u8, u8); 2] = [(0, 0), (1, 1)];
+/// The fill registers a parameter's channels take, past the VGPRs'.
+const ATTRIBUTE_REGS: usize = 8;
 
 /// The waves of [`WORLDS`].
 pub fn worlds() -> Vec<Wave64> {
@@ -788,10 +791,14 @@ pub fn worlds() -> Vec<Wave64> {
             // its primitive mask to M0; the rest have another mask there.
             wave.prim_mask = wave.m0 ^ (index % 2) as u32;
             wave.memory = memory();
+            // Each parameter of a channel its own value: P0, then the
+            // differences P10 and P20 the interpolations read.
             for (attr, chan) in ATTRIBUTES {
-                for lane in 0..LANES {
-                    let value = fill(VGPRS + usize::from(attr * 4 + chan), lane);
-                    wave.set_attribute(attr, chan, lane, value);
+                for (place, param) in [Param::P0, Param::P10, Param::P20].into_iter().enumerate() {
+                    let reg = VGPRS + usize::from(attr * 4 + chan) + place * ATTRIBUTE_REGS;
+                    for lane in 0..LANES {
+                        wave.set_attribute_param(attr, chan, param, lane, fill(reg, lane));
+                    }
                 }
             }
             for (reg, sgpr) in wave.sgprs.iter_mut().enumerate() {

@@ -304,8 +304,8 @@ impl Wave64 {
             let reg = reg as u8;
             wave.set_vgpr(reg, 0, self.vgpr(reg, lane));
         }
-        for (&(attr, chan), lanes) in &self.attributes {
-            wave.set_attribute(attr, chan, 0, lanes[lane]);
+        for (&(attr, chan, param), lanes) in &self.attributes {
+            wave.set_attribute_param(attr, chan, param, 0, lanes[lane]);
         }
         wave
     }
