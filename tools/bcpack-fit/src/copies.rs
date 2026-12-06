@@ -234,6 +234,11 @@ impl Tally {
 
     /// Trusted slots whose seed pairs through two or more other slots'
     /// seeds rule out, with [slot, pairs] per such slot.
+    // shortcut: two conflicts each, not a vertex cover of the conflict
+    // graph (a right seed between two wrong ones goes too, a wrong seed
+    // with one conflict stays); right for refit 13's one wrong seed with
+    // nine conflicts, revisit if the list shows a chain. Clean counts and
+    // so the holes do not depend on trust.
     pub fn distrusted(&self) -> Vec<(usize, Vec<[u64; 2]>)> {
         let mut by: BTreeMap<usize, Vec<[u64; 2]>> = BTreeMap::new();
         for (&(s, via), &n) in &self.spoilt {
