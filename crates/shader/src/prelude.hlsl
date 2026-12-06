@@ -1192,6 +1192,13 @@ uint v_add_f32(uint a, uint b, uint c, out uint why) { return float_add(a, b, wh
 uint v_sub_f32(uint a, uint b, uint c, out uint why) { return float_add(a, b ^ FLOAT_SIGN, why); }
 uint v_subrev_f32(uint a, uint b, uint c, out uint why) { return float_add(b, a ^ FLOAT_SIGN, why); }
 uint v_mul_f32(uint a, uint b, uint c, out uint why) { return float_mul(a, b, why); }
+// A zero times anything is +0 (anaconda_wave::float, legacy_multiply).
+uint v_mul_legacy_f32(uint a, uint b, uint c, out uint why)
+{
+    why = 0u;
+    if (float_is_zero(a) || float_is_zero(b)) { return 0u; }
+    return float_mul(a, b, why);
+}
 uint v_fma_f32(uint a, uint b, uint c, out uint why) { return float_fma(a, b, c, why); }
 uint v_fmac_f32(uint a, uint b, uint c, out uint why) { return float_fma(a, b, c, why); }
 

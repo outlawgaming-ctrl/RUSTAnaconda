@@ -2693,6 +2693,20 @@ const FLOAT_CASES: &[FloatCase] = &[
             ([0x0080_0000, F0_5, 0], Err(float::DENORMAL)),
         ],
     ),
+    // A zero times a NaN or an infinity is +0; otherwise a product.
+    (
+        ("v_mul_legacy_f32_e32 v1, v0, v2", &[0x0e020500]),
+        &[([0, INFINITE, 0], Ok(0))],
+    ),
+    (
+        ("v_mul_legacy_f32_e64 v1, v0, v2", &[0xd5070001, 0x00020500]),
+        &[
+            ([F1_5, F2_5, 0], Ok(0x4070_0000)),
+            ([MINUS, NAN, 0], Ok(0)),
+            ([INFINITE, 0, 0], Ok(0)),
+            ([NAN, F1, 0], Err(float::NAN)),
+        ],
+    ),
     (
         ("v_min_f32_e32 v1, v0, v2", &[0x1e020500]),
         &[
@@ -3246,7 +3260,7 @@ const FMA_VCC_LO: Line = ("v_fma_f32 v1, v0, v2, vcc_lo", &[0xd54b0001, 0x01aa05
 #[test]
 fn float_modifiers_not_applied_are_refused_whatever_the_wave_holds() {
     let dpp = Refusal::Modifier("DPP on an opcode that refuses a value");
-    let cases: [(Line, Refusal); 14] = [
+    let cases: [(Line, Refusal); 13] = [
         (FLOAT_ADD_DPP, dpp),
         // A byte made a float takes no modifier: its clamp, omod, DPP and
         // SDWA forms.
@@ -3318,10 +3332,6 @@ fn float_modifiers_not_applied_are_refused_whatever_the_wave_holds() {
             Refusal::Modifier("abs"),
         ),
         // Opcodes with no established result stay refused.
-        (
-            ("v_mul_legacy_f32_e32 v1, v0, v2", &[0x0e020500]),
-            Refusal::Opcode,
-        ),
         (
             ("v_exp_f32_e64 v1, v0", &[0xd5a50001, 0x00000100]),
             Refusal::Opcode,

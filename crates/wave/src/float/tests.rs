@@ -640,6 +640,7 @@ fn the_opcodes_that_round_or_stand_in_are_the_ones_named() {
             "v_sub_f32",
             "v_subrev_f32",
             "v_mul_f32",
+            "v_mul_legacy_f32",
             "v_fma_f32",
             "v_fmac_f32",
             "v_fract_f32",
