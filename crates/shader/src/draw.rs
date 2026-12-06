@@ -554,10 +554,9 @@ pub fn rectangle(handed_on: &[u8], setup: Option<&Setup>) -> String {
 void main(triangle Vertex v[3], inout TriangleStream<{out}> strip)
 {{
 uint4 corners[3];
-for (uint i = 0u; i < 3u; i++)
-{{
-corners[i] = asuint(v[i].position);
-}}
+corners[0] = asuint(v[0].position);
+corners[1] = asuint(v[1].position);
+corners[2] = asuint(v[2].position);
 Rect rect = fourth(corners);
 if (rect.stop != STOP_NONE)
 {{
@@ -631,23 +630,31 @@ pub fn triangle(handed_on: &[u8], setup: &Setup) -> String {
 [maxvertexcount(3)]
 void main(triangle Vertex v[3], inout TriangleStream<Linked> strip)
 {
-for (uint corner = 0u; corner < 3u; corner++)
-{
-uint4 position = asuint(v[corner].position);
-if (is_nan(position.x) || is_nan(position.y) || is_nan(position.z) || is_nan(position.w))
-{
-return;
-}
-}
 ";
+    // The input array `v` is indexed by literals only: FXC refuses an
+    // index it cannot fold (X4576, run 159), so each corner is written out.
+    for c in 0..3 {
+        let _ = write!(
+            text,
+            "uint4 position{c} = asuint(v[{c}].position);
+if (is_nan(position{c}.x) || is_nan(position{c}.y) || is_nan(position{c}.z) || is_nan(position{c}.w))
+{{
+return;
+}}
+"
+        );
+    }
     text += &setup_body(setup, "out_vertex");
-    text += "for (uint c = 0u; c < 3u; c++)
-{
-out_vertex.position = v[c].position;
-out_vertex.bary = BARY[c];
+    for c in 0..3 {
+        let _ = write!(
+            text,
+            "out_vertex.position = v[{c}].position;
+out_vertex.bary = BARY[{c}];
 strip.Append(out_vertex);
-}
-}
+"
+        );
+    }
+    text += "}
 ";
     indented(&text)
 }
@@ -720,23 +727,24 @@ static const uint2 DIFFERENCE[{}] = {{ {} }};
 /// one is not established, and fill `out` but for its position and
 /// barycentrics. There is one `float_add` call: FXC inlines every call.
 fn setup_body(setup: &Setup, out: &str) -> String {
-    let mut text =
-        String::from("uint values[3][VALUES];\n[unroll] for (uint k = 0u; k < 3u; k++)\n{\n");
-    if setup.differenced().is_empty() {
-        // Never read: no difference is made, but FXC wants it written.
-        text += "values[k][0u] = 0u;\n";
-    }
-    for (place, n) in setup.differenced().iter().enumerate() {
-        for chan in 0..CHANNELS {
-            let _ = writeln!(
-                text,
-                "values[k][{}u] = v[k].param{n}[{chan}u];",
-                place * CHANNELS + chan
-            );
+    let mut text = String::from("uint values[3][VALUES];\n");
+    // Each corner written out: `v` takes literal indices only (X4576).
+    for k in 0..3 {
+        if setup.differenced().is_empty() {
+            // Never read: no difference is made, but FXC wants it written.
+            let _ = writeln!(text, "values[{k}][0u] = 0u;");
+        }
+        for (place, n) in setup.differenced().iter().enumerate() {
+            for chan in 0..CHANNELS {
+                let _ = writeln!(
+                    text,
+                    "values[{k}][{}u] = v[{k}].param{n}[{chan}u];",
+                    place * CHANNELS + chan
+                );
+            }
         }
     }
-    text += "}
-uint diffs[2][VALUES];
+    text += "uint diffs[2][VALUES];
 for (uint i = 0u; i < VALUES; i++)
 {
 diffs[0][i] = 0u;
@@ -1613,6 +1621,15 @@ mod tests {
         );
     }
 
+    /// FXC refuses a geometry input array indexed by anything but a
+    /// literal (X4576, run 159).
+    fn indexes_v_by_literals_only(gs: &str) {
+        for (at, _) in gs.match_indices("v[") {
+            let index = gs[at + 2..].split(']').next().unwrap();
+            assert!(index.parse::<u32>().is_ok(), "v[{index}] in\n{gs}");
+        }
+    }
+
     #[test]
     fn a_pixel_that_reads_i_or_j_alone_takes_a_setup_entry() {
         let linkage = Linkage {
@@ -1630,9 +1647,12 @@ mod tests {
             }
         );
         let gs = triangle(&[4], &setup);
+        indexes_v_by_literals_only(&gs);
+        indexes_v_by_literals_only(&rectangle(&[4], Some(&setup)));
+        indexes_v_by_literals_only(&rectangle(&[4], None));
         assert!(gs.contains("static const uint DIFFERENCES = 0u;"));
         assert!(gs.contains("static const uint2 DIFFERENCE[1] = { uint2(0u, 1u) };"));
-        assert!(gs.contains("values[k][0u] = 0u;"));
+        assert!(gs.contains("values[2][0u] = 0u;"));
         let pixel = lowered
             .pixel(&linkage, &[target(0, 0)], &PERSP_CENTER)
             .unwrap();
