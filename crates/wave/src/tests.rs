@@ -3723,6 +3723,14 @@ const SETREG_TRAPSTS: Line = (
     "s_setreg_imm32_b32 hwreg(HW_REG_TRAPSTS, 0, 8), 0",
     &[0xba803803, 0x00000000],
 );
+const SETREG_FLAT_SCRATCH_LO: Line = (
+    "s_setreg_imm32_b32 hwreg(HW_REG_FLAT_SCR_LO), 0",
+    &[0xba80f814, 0x00000000],
+);
+const SETREG_FLAT_SCRATCH_HI: Line = (
+    "s_setreg_imm32_b32 hwreg(HW_REG_FLAT_SCR_HI), 0x400",
+    &[0xba80f815, 0x00000400],
+);
 const SETREG_FROM_SGPR: Line = ("s_setreg_b32 hwreg(HW_REG_MODE, 0, 8), s0", &[0xb9803801]);
 const GETREG_MODE: Line = ("s_getreg_b32 s0, hwreg(HW_REG_MODE, 0, 8)", &[0xb9003801]);
 
@@ -3734,6 +3742,8 @@ fn a_mode_write_that_keeps_single_floats_nearest_even_runs_and_changes_nothing()
         SETREG_HALF_ROUND,
         SETREG_SINGLE_FLUSH,
         SETREG_ROUND_BIT_1_CLEAR,
+        SETREG_FLAT_SCRATCH_LO,
+        SETREG_FLAT_SCRATCH_HI,
     ] {
         let mut wave = source_wave();
         wave.scc = true;
@@ -3745,12 +3755,17 @@ fn a_mode_write_that_keeps_single_floats_nearest_even_runs_and_changes_nothing()
 }
 
 /// What a write of `literal` to `size` bits of hardware register `id` from
-/// bit `offset` does, bit by bit: it runs when it writes only MODE bits
-/// 7:0 and no set bit to the single-float round mode, bits 1:0.
+/// bit `offset` does, bit by bit: it runs when it writes the flat scratch
+/// base, or only MODE bits 7:0 and no set bit to the single-float round
+/// mode, bits 1:0.
 fn mode_write_expected(id: u32, offset: u32, size: u32, literal: u32) -> Option<Refusal> {
     const MODE: u32 = 1;
     const MODE_FIELDS: u32 = 8;
     const ROUND_FIELD: u32 = 2;
+    const FLAT_SCRATCH: [u32; 2] = [20, 21];
+    if FLAT_SCRATCH.contains(&id) {
+        return None;
+    }
     if id != MODE || offset + size > MODE_FIELDS {
         return Some(REGISTER_BITS);
     }
