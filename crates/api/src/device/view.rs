@@ -28,14 +28,26 @@
 //! a list binds or clears the target. No resolver makes a host view from
 //! one yet, so each view made counts `Hatch::GraphicsNotServed` too, and
 //! is logged as slot 70's are.
+//!
+//! Run 132 logged slot 18's calls, all from one call site: a 2D texture
+//! view of a host-made render target sits in the descriptor the title
+//! later copies into the root table a pixel shader loads its T# from.
+//! Only that form is served (`anaconda_memory::list::shader_view`), over a
+//! resource the host made with an address, in a format the T# table
+//! knows, the 32 descriptor bytes readable and writable. The host writes a
+//! real T# there, not a record: the shader reads those words as they are.
+//! Nothing makes a host view from it yet, so it counts and logs as the
+//! others.
 
 use super::list::POINTER_BYTES;
 use super::{
     callers, is_kind, trace, unserved, Object, Resource, CREATE_BUFFER_VIEW,
-    CREATE_DEPTH_STENCIL_VIEW, CREATE_RENDER_TARGET_VIEW, DEVICE_KIND, RESOURCE_KIND, S_OK,
+    CREATE_DEPTH_STENCIL_VIEW, CREATE_RENDER_TARGET_VIEW, CREATE_SHADER_RESOURCE_VIEW, DEVICE_KIND,
+    RESOURCE_KIND, S_OK,
 };
 use crate::shaders::{title_bytes, title_write};
 use anaconda_measure::Hatch;
+use anaconda_memory::list::shader_view::{self, TextureView};
 use anaconda_memory::list::target::{self, TargetKind, TargetView};
 use anaconda_memory::list::view::{
     BufferView, DESCRIPTOR_BYTES, RESOURCE_DESC_BYTES, VIEW_DESC_BYTES,
@@ -48,10 +60,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 const VIEW_BYTES_MAX: u64 = 64 << 10;
 
 /// The served device slots, in the order [`SERVED`] counts them.
-const SERVED_SLOTS: [usize; 3] = [
+const SERVED_SLOTS: [usize; 4] = [
     CREATE_BUFFER_VIEW,
     CREATE_RENDER_TARGET_VIEW,
     CREATE_DEPTH_STENCIL_VIEW,
+    CREATE_SHADER_RESOURCE_VIEW,
 ];
 
 /// Served calls so far, by slot in [`SERVED_SLOTS`]. A slot's own count in
@@ -123,6 +136,35 @@ pub(super) extern "win64" fn create_depth_stencil_view(
 ) -> u32 {
     let words = [a, b, c, s0, s1, s2, s3, s4];
     serve_target(TargetKind::Depth, this, words)
+}
+
+/// Slot 18, `CreateShaderResourceView(resource, *const description, CPU
+/// handle)`: three registers, no stack argument (run 132).
+#[allow(clippy::too_many_arguments)]
+pub(super) extern "win64" fn create_shader_resource_view(
+    this: *const Object,
+    a: usize,
+    b: usize,
+    c: usize,
+    s0: usize,
+    s1: usize,
+    s2: usize,
+    s3: usize,
+    s4: usize,
+) -> u32 {
+    let words = [a, b, c, s0, s1, s2, s3, s4];
+    let made = with_run(|run| counted_in(run, || shader_view_made(this, words))).flatten();
+    serve(
+        CREATE_SHADER_RESOURCE_VIEW,
+        made.map(|v| shader_view_line(&v, words[2])),
+        this,
+        words,
+    )
+}
+
+/// A made shader resource view as logged.
+fn shader_view_line(view: &TextureView, handle: usize) -> String {
+    format!("shader resource view {}", view.line(handle as u64))
 }
 
 /// Answers a slot 20 or 21 call of `kind`.
@@ -227,6 +269,24 @@ fn target_made(kind: TargetKind, this: *const Object, words: Words) -> Option<Ta
     title_write(descriptor, &made.descriptor()).then_some(made)
 }
 
+/// The shader resource view the call makes, its T# written into the
+/// title's descriptor, or `None` when an argument fails a check. Nothing
+/// is written unless every check passed.
+fn shader_view_made(this: *const Object, words: Words) -> Option<TextureView> {
+    let [resource, view, descriptor] = [0, 1, 2].map(|i| words[i] as u64);
+    if !is_kind(this.cast(), DEVICE_KIND) {
+        return None;
+    }
+    // Only a resource over title memory has a title address for the T#.
+    let made_over = host_resource(resource).filter(|r| r.title)?;
+    let view = title_bytes(view, shader_view::VIEW_DESC_BYTES as u64)?;
+    let made = TextureView::checked(resource, made_over.address, &view, &made_over.desc)?;
+    // As a target view's: the title copies the descriptor, so its bytes
+    // must be there to read back, not only to write.
+    title_bytes(descriptor, DESCRIPTOR_BYTES as u64)?;
+    title_write(descriptor, &made.descriptor()).then_some(made)
+}
+
 /// The resource the host made at `address`, or `None` when the address is
 /// not aligned or readable or names no such resource.
 pub(super) fn host_resource(address: u64) -> Option<&'static Resource> {
@@ -248,9 +308,12 @@ pub(super) mod tests {
     use super::super::tests::{run, Replays};
     use super::super::{DEVICE, E_NOTIMPL, QUEUE_KIND, VTABLES};
     use super::*;
+    use anaconda_memory::list::shader_view::fixture::{texture_view_desc, DIMENSION, MIP_LEVELS};
+    use anaconda_memory::list::shader_view::R8G8B8A8_UNORM;
     use anaconda_memory::list::target::fixture::{
         depth_desc, render_target_desc, texture_desc, with_dimension, COLOR_FORMAT, DEPTH_FORMAT,
     };
+    use anaconda_memory::list::target::fixture::{with, SIDE};
     use anaconda_memory::list::target::{DSV_TEXTURE2D, DSV_TEXTURE2DARRAY, RTV_TEXTURE2D};
     use anaconda_memory::list::view::fixture::{resource_desc, view_desc, FORMAT_CODE};
 
@@ -403,10 +466,21 @@ pub(super) mod tests {
     /// A resource as the creator makes it, described by `desc`, by its
     /// address; alive for the process.
     pub(in super::super) fn resource(desc: Vec<u8>) -> usize {
+        resource_at(desc, 0)
+    }
+
+    /// As [`resource`], over title memory at `at`.
+    fn resource_at(desc: Vec<u8>, at: u64) -> usize {
+        resource_over(desc, at, true)
+    }
+
+    /// As [`resource`], at `at`, over title memory when `title`.
+    fn resource_over(desc: Vec<u8>, at: u64, title: bool) -> usize {
         let made: &'static Resource = Box::leak(Box::new(Resource {
             object: Object::new(&super::super::VTABLES[RESOURCE_KIND]),
-            address: 0,
+            address: at,
             desc: desc.try_into().unwrap(),
+            title,
         }));
         address(made)
     }
@@ -538,6 +612,130 @@ pub(super) mod tests {
             assert_eq!(VTABLES[DEVICE_KIND].0[slot], f as *const ());
         }
         assert_eq!(descriptor, [0; DESCRIPTOR_BYTES]);
+    }
+
+    /// A slot 18 call as the vtable entry makes it, in `run`.
+    fn call_shader_view(run: &RunContext, this: *const Object, words: Words) -> u32 {
+        let made = counted_in(run, || shader_view_made(this, words))
+            .map(|v| shader_view_line(&v, words[2]));
+        serve(CREATE_SHADER_RESOURCE_VIEW, made, this, words)
+    }
+
+    /// Where the test render target's memory is: 256-aligned, as a T#'s
+    /// base must be. Nothing reads it.
+    const TARGET_AT: u64 = 0xd_5f06_0000;
+
+    /// A descriptor slot as the title's free list leaves it: a link to the
+    /// next slot, then zeros.
+    fn free_slot() -> [u8; DESCRIPTOR_BYTES] {
+        let mut slot = [0; DESCRIPTOR_BYTES];
+        slot[0] = 0x63;
+        slot
+    }
+
+    #[test]
+    fn a_shader_view_writes_a_t_sharp_into_the_descriptor_and_is_counted() {
+        let (run, hatches) = run(Some(Replays(true)));
+        let color = resource_at(texture_desc(R8G8B8A8_UNORM, 1, 1), TARGET_AT);
+        let view = texture_view_desc(R8G8B8A8_UNORM);
+        let mut descriptor = free_slot();
+        let d = descriptor.as_mut_ptr() as usize;
+        let words = w([color, at(&view), d]);
+        assert_eq!(call_shader_view(&run, device(), words), S_OK);
+        // The T# the pure logic makes (its own tests decode it); its first
+        // word is the base address shifted right by 8.
+        let desc = texture_desc(R8G8B8A8_UNORM, 1, 1);
+        let want = TextureView::checked(color as u64, TARGET_AT, &view, &desc).unwrap();
+        assert_eq!(descriptor, want.descriptor());
+        assert_eq!(descriptor[..4], ((TARGET_AT >> 8) as u32).to_le_bytes());
+        assert_eq!((want.texture.width, want.texture.height), (SIDE, SIDE));
+        assert_eq!(hatches.get(Hatch::GraphicsNotServed), 1);
+    }
+
+    #[test]
+    fn a_shader_view_that_fails_a_check_leaves_the_descriptor_alone() {
+        let (on, hatches) = run(Some(Replays(true)));
+        let (off, off_hatches) = run(Some(Replays(false)));
+        let (no_gpu, no_gpu_hatches) = run(None);
+        let desc = texture_desc(R8G8B8A8_UNORM, 1, 1);
+        let color = resource_at(desc.clone(), TARGET_AT);
+        let view = texture_view_desc(R8G8B8A8_UNORM);
+        let mut descriptor = free_slot();
+        let (r, v, d) = (color, at(&view), descriptor.as_mut_ptr() as usize);
+        let word = [0u64; 8];
+        let no_address = resource_at(desc.clone(), 0);
+        let host_memory = resource_over(desc, TARGET_AT, false);
+        let two_mips = resource_at(texture_desc(R8G8B8A8_UNORM, 1, 2), TARGET_AT);
+        let unknown = resource_at(texture_desc(0x1a, 1, 1), TARGET_AT);
+        let other_dimension = with(view.clone(), DIMENSION, 1);
+        let all_levels = with(view.clone(), MIP_LEVELS, u32::MAX);
+        let unknown_view = texture_view_desc(0x1a);
+        // R8G8B8A8_TYPELESS: a resource format in the table, never a view
+        // format.
+        let typeless_view = texture_view_desc(R8G8B8A8_UNORM - 1);
+        let queue = Object::new(&VTABLES[QUEUE_KIND]);
+        let before = super::super::tests::calls(DEVICE_KIND, CREATE_SHADER_RESOURCE_VIEW);
+        let refused: [(&RunContext, *const Object, [usize; 3]); 17] = [
+            // Lists not recorded: today's path.
+            (&off, device(), [r, v, d]),
+            (&no_gpu, device(), [r, v, d]),
+            (&on, &queue, [r, v, d]),
+            (&on, device(), [0, v, d]),
+            (&on, device(), [address(&word), v, d]),
+            (&on, device(), [r + 1, v, d]),
+            (&on, device(), [no_address, v, d]),
+            (&on, device(), [host_memory, v, d]),
+            (&on, device(), [r, 0, d]),
+            (&on, device(), [r, v, 0]),
+            (&on, device(), [r, at(&other_dimension), d]),
+            (&on, device(), [r, at(&all_levels), d]),
+            (&on, device(), [two_mips, v, d]),
+            (&on, device(), [unknown, at(&unknown_view), d]),
+            // A view format the resource's does not match.
+            (&on, device(), [unknown, v, d]),
+            (&on, device(), [r, at(&unknown_view), d]),
+            (&on, device(), [r, at(&typeless_view), d]),
+        ];
+        for (n, (run, this, words)) in refused.into_iter().enumerate() {
+            assert_eq!(call_shader_view(run, this, w(words)), E_NOTIMPL, "case {n}");
+        }
+        let after = super::super::tests::calls(DEVICE_KIND, CREATE_SHADER_RESOURCE_VIEW);
+        assert!(after >= before + 17, "each is counted");
+        assert_eq!(descriptor, free_slot());
+        for tally in [&hatches, &off_hatches, &no_gpu_hatches] {
+            assert_eq!(tally.get(Hatch::GraphicsNotServed), 0, "no view made");
+        }
+        // The same call with nothing wrong is served.
+        assert_eq!(call_shader_view(&on, device(), w([r, v, d])), S_OK);
+        assert_ne!(descriptor, free_slot());
+        assert_eq!(hatches.get(Hatch::GraphicsNotServed), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_shader_view_into_an_unmapped_descriptor_is_not_served() {
+        let (run, hatches) = run(Some(Replays(true)));
+        let unmapped = super::super::tests::reserved_page();
+        let color = resource_at(texture_desc(R8G8B8A8_UNORM, 1, 1), TARGET_AT);
+        let view = texture_view_desc(R8G8B8A8_UNORM);
+        let words = w([color, at(&view), unmapped]);
+        assert_eq!(call_shader_view(&run, device(), words), E_NOTIMPL);
+        assert_eq!(hatches.get(Hatch::GraphicsNotServed), 0);
+    }
+
+    #[test]
+    fn the_shader_view_slot_serves_nothing_while_no_run_is_current() {
+        let color = resource_at(texture_desc(R8G8B8A8_UNORM, 1, 1), TARGET_AT);
+        let view = texture_view_desc(R8G8B8A8_UNORM);
+        let descriptor = free_slot();
+        let [a, b, c, ..] = w([color, at(&view), address(&descriptor)]);
+        let f = create_shader_resource_view as Method;
+        assert_eq!(f(device(), a, b, c, 0, 0, 0, 0, 0), E_NOTIMPL);
+        assert_eq!(
+            VTABLES[DEVICE_KIND].0[CREATE_SHADER_RESOURCE_VIEW],
+            f as *const ()
+        );
+        assert_eq!(descriptor, free_slot());
     }
 
     #[test]

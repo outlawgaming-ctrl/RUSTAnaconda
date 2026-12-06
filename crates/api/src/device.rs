@@ -197,6 +197,10 @@ const EXECUTE_COMMAND_LISTS: usize = 35;
 /// description, *const view description, *mut descriptor)` (run 78; the
 /// `view` module).
 const CREATE_BUFFER_VIEW: usize = 70;
+/// The console device's `CreateShaderResourceView(resource, *const
+/// D3D12_SHADER_RESOURCE_VIEW_DESC, CPU handle)`, at the PC's slot (run
+/// 132; the `view` module).
+const CREATE_SHADER_RESOURCE_VIEW: usize = 18;
 /// The console device's `CreateRenderTargetView(resource, *const
 /// D3D12_RENDER_TARGET_VIEW_DESC, CPU handle)`, at the PC's slot (run 86;
 /// the `view` module).
@@ -509,6 +513,8 @@ struct Resource {
     object: Object,
     address: u64,
     desc: [u8; RESOURCE_DESC_BYTES],
+    /// Made over title memory (`CreateResourceAtAddress`), not host memory.
+    title: bool,
 }
 
 /// The console's `CreateResourceAtAddress(address, desc, state, clear,
@@ -539,6 +545,7 @@ extern "win64" fn create_resource_at_address(
         object: Object::new(&VTABLES[RESOURCE_KIND]),
         address,
         desc: bytes(desc).unwrap_or([0; RESOURCE_DESC_BYTES]),
+        title: true,
     }));
     // SAFETY: the title's out-pointer, not null.
     unsafe { *out = (resource as *const Resource).cast() };
@@ -667,6 +674,7 @@ fn committed(
         object: Object::new(&VTABLES[RESOURCE_KIND]),
         address,
         desc: bytes(desc).unwrap_or([0; RESOURCE_DESC_BYTES]),
+        title: false,
     }));
     // SAFETY: the title's out-pointer, not null.
     unsafe { *out = (resource as *const Resource).cast() };
@@ -1725,6 +1733,7 @@ const fn device_vtable() -> Vtable {
     v.0[SCHEDULE_FRAME_EVENT] = schedule_frame_event as *const ();
     v.0[DEVICE_80] = device_80 as *const ();
     v.0[CREATE_BUFFER_VIEW] = view::create_buffer_view as *const ();
+    v.0[CREATE_SHADER_RESOURCE_VIEW] = view::create_shader_resource_view as *const ();
     v.0[CREATE_RENDER_TARGET_VIEW] = view::create_render_target_view as *const ();
     v.0[CREATE_DEPTH_STENCIL_VIEW] = view::create_depth_stencil_view as *const ();
     v.0[CREATE_PIPELINE_STATE] = create_pipeline_state as *const ();

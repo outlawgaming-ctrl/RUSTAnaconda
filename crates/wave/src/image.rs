@@ -440,3 +440,37 @@ impl Wave64 {
 
 #[cfg(test)]
 mod tests;
+
+/// `RESOURCE_LEVEL` (`SQ_IMG_RSRC_WORD2`), which Mesa sets to 1 for
+/// gfx10 and gfx10.3 (`has_desc_resource_level`). The read ignores it.
+const RESOURCE_LEVEL: Field = (2, Bits::bit(31));
+
+impl Texture {
+    /// The T# words of these fields, at Mesa's gfx10.3 field positions:
+    /// [`Texture::of`]'s fields, `RESOURCE_LEVEL` 1, the rest 0 (no
+    /// array, no metadata; tuning fields such as `PERF_MOD`, which RADV
+    /// sets to 4, left 0, as no hardware reads this T#). A value too wide for its field is cut, so the
+    /// words read back as other fields; a caller that must not write such
+    /// a T# compares `Texture::of(t.words())` with `t`.
+    pub fn words(&self) -> [u32; 8] {
+        let mut words = [0; 8];
+        let mut put = |(word, bits): Field, value: u32| words[word] = bits.put(words[word], value);
+        let base = self.base >> BASE_ADDRESS_SHIFT;
+        let width_less_one = self.width.wrapping_sub(1);
+        put(BASE_ADDRESS, base as u32);
+        put(BASE_ADDRESS_HI, (base >> u32::BITS) as u32);
+        put(FORMAT, self.format);
+        put(WIDTH_LO, width_less_one);
+        put(WIDTH_HI, width_less_one >> WIDTH_LO.1.width);
+        put(HEIGHT, self.height.wrapping_sub(1));
+        put(RESOURCE_LEVEL, 1);
+        for (field, sel) in DST_SEL.into_iter().zip(self.dst_sel) {
+            put(field, sel);
+        }
+        put(BASE_LEVEL, self.base_level);
+        put(LAST_LEVEL, self.last_level);
+        put(SW_MODE, self.sw_mode);
+        put(TYPE, self.kind);
+        words
+    }
+}

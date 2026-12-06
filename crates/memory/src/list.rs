@@ -27,6 +27,7 @@ pub mod barrier;
 pub mod dump;
 pub mod replay;
 pub mod resolve;
+pub mod shader_view;
 pub mod target;
 pub mod view;
 

@@ -548,3 +548,49 @@ fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
     assert_eq!(Wave64::refusal(&decoded(SAMPLE)), None);
     assert_eq!(Wave64::refusal(&decoded(SAMPLE_XZ)), None);
 }
+
+#[test]
+fn a_textures_words_read_back_as_the_texture() {
+    let t = Texture {
+        base: 0xa5_89ab_cdef << 8,
+        format: 77,
+        width: 0x1007,
+        height: 0x2abd,
+        dst_sel: [1, 4, 7, 6],
+        base_level: 3,
+        last_level: 9,
+        sw_mode: 0x15,
+        kind: 13,
+    };
+    let words = t.words();
+    assert_eq!(Texture::of(words), t);
+    assert_eq!(words[2] >> 31, 1, "RESOURCE_LEVEL, as gfx10.3 sets it");
+    assert_eq!(words[4..], [0; 4]);
+    // The decode test's words, but for RESOURCE_LEVEL, which the read
+    // ignores: one table of positions both ways.
+    let mut want = [
+        0x89ab_cdef,
+        0xa5 | 77 << 20 | 2 << 30,
+        0x401 | 0x2abc << 14,
+        1 | 4 << 3 | 7 << 6 | 6 << 9 | 3 << 12 | 9 << 16 | 0x15 << 20 | 13 << 28,
+        0,
+        0,
+        0,
+        0,
+    ];
+    want[2] |= 1 << 31;
+    assert_eq!(words, want);
+    let plain = Texture::of(plain_t());
+    assert_eq!(Texture::of(plain.words()), plain);
+    // A field too wide is cut, so the words read back as another texture.
+    let wide = Texture {
+        width: 1 << 14 | 1,
+        ..t
+    };
+    assert_ne!(Texture::of(wide.words()), wide);
+    let unaligned = Texture {
+        base: t.base | 1,
+        ..t
+    };
+    assert_ne!(Texture::of(unaligned.words()), unaligned);
+}
