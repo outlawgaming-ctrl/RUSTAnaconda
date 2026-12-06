@@ -15,7 +15,8 @@
 //! from the encoder's endpoint order ([`window`]), and on the first read
 //! counts each slot's fields against table-free neighbours ([`smooth`])
 //! and its solid blocks against the encoder's single-colour habit
-//! ([`solid`]).
+//! ([`solid`]); then it reads them again, a round at a time, to judge
+//! whole slot values by every block's order ([`joint`]).
 //!
 //! Clean room: the tool never loads the GPL-derived reference tables the
 //! plan replaces, or the crate loaders that read them, and
@@ -30,6 +31,7 @@ mod anchors;
 mod census;
 mod conventions;
 mod flat;
+mod joint;
 mod smooth;
 mod solid;
 mod spare;
@@ -177,7 +179,11 @@ fn each_bc1(stores: &[Store], mut f: impl FnMut(&LaneOutput, usize)) -> Result<u
     Ok(failed)
 }
 
-/// Refits the BC1 window: one pass for the differences, one for the levels.
+/// Rounds of the whole-value judge at most (each a pass over the stores).
+const JOINT_ROUNDS: usize = 6;
+
+/// Refits the BC1 window: one pass for the differences, one for the levels,
+/// then rounds that judge whole values.
 fn window_of(root: &Path) -> Result<Value, String> {
     let (stores, reading) = open_stores(root)?;
     let seed = Window::from_json(window::SEED)?;
@@ -195,14 +201,28 @@ fn window_of(root: &Path) -> Result<Value, String> {
     let mut report = window::report(&p1, &p2, &seed);
     report["smooth"] = smooth.report();
     // Solid blocks rate the seed and the fit.
-    let seeded = (0..WINDOW_SLOTS)
+    let seeded: Vec<_> = (0..WINDOW_SLOTS)
         .map(|s| seed.fitted[s].then(|| seed.slots[s].map(usize::from)))
         .collect();
     let fitted: Vec<_> = (0..WINDOW_SLOTS)
         .map(|s| (p1.blocks[s] != [0, 0]).then(|| window::fit(&p2, s).value()))
         .collect();
-    report["solid"] = solid.report(&[seeded, fitted.clone()]);
+    report["solid"] = solid.report(&[seeded.clone(), fitted.clone()]);
     report["candidates"] = solid.candidates(&fitted, |s, c| p2.profile(s, c, &[0, 1]));
+    // Whole values: rounds from the fit until no channel moves.
+    let mut base = fitted.clone();
+    let mut rounds = 0;
+    let judged = loop {
+        let mut j = joint::Joint::new(&p1, &base, &[&seeded, &fitted]);
+        each_bc1(&stores, |l, h| j.add(l, h))?;
+        rounds += 1;
+        let next = j.moved();
+        if next == base || rounds == JOINT_ROUNDS {
+            break j;
+        }
+        base = next;
+    };
+    report["joint"] = judged.report(rounds);
     report["reading"] = json!({
         "stores": reading.stores,
         "refused": reading.refused,
@@ -561,6 +581,9 @@ mod tests {
         assert_eq!(r["solid"]["free"][2][0], json!([blocks - 1, 1, 1]));
         assert_eq!(r["solid"]["slots"][0]["value"], json!([0, 0, 0, 0, 0, 0]));
         assert_eq!(r["candidates"][0]["slot"], 200);
+        // One block of slot 200: the judge's first round already holds.
+        assert_eq!(r["joint"]["rounds"], 1);
+        assert_eq!(r["joint"]["slots"][0]["slot"], 200);
     }
 
     /// The clean room's guard: no source file of this tool may name the
