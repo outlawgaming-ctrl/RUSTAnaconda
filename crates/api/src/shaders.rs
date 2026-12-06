@@ -823,9 +823,9 @@ impl Descriptions for Described {
 /// The vertex and pixel entries of a pipeline's code drawing with `state`
 /// and the number of its description, or the line on why they are not
 /// made. Entries are made with the numbered input `layout` of the first
-/// pipeline of their code, and its plan and number are kept with them under
-/// the same lock, so a pipeline made at once on another thread cannot claim
-/// them.
+/// pipeline of their code to be inserted, and its plan and number are kept
+/// with them under the same lock, so a pipeline made at once on another
+/// thread cannot claim them. They are lowered with the lock free.
 fn entries_of(
     vertex: Blob,
     pixel: Blob,
@@ -839,17 +839,26 @@ fn entries_of(
     let formats = formats.ok_or_else(|| {
         format!("draw entries: a target format of {targets:?} has no export format")
     })?;
-    let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
+    let lock = || DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
     let key = (vertex, pixel, targets.clone());
-    let fresh = !draws.entries.contains_key(&key);
-    // Not keyed on the layout (design vertex-fetch.md F3): the entries are
-    // made with the first one seen, and no description renumbers.
-    let entries = draws.entries.entry(key).or_insert_with_key(|(v, p, _)| {
-        match draw_entries(v, p, &formats, layout.map(|(_, layout)| layout)) {
+    let seen = lock().entries.get(&key).cloned();
+    // Lowered with the lock free, so other threads' pipelines are not held
+    // behind it (run 119: up to 16,466 new pairs in the long tick).
+    let made = seen.is_none().then(|| {
+        match draw_entries(&key.0, &key.1, &formats, layout.map(|(_, layout)| layout)) {
             (Ok(vertex), Ok(pixel)) => Ok(Arc::new(entries(vertex, pixel))),
             (vertex, pixel) => Err(draw_line(vertex.as_ref(), pixel.as_ref())),
         }
     });
+    let mut draws = lock();
+    let fresh = !draws.entries.contains_key(&key);
+    // Not keyed on the layout (design vertex-fetch.md F3): the entries are
+    // made with the first one inserted, and no description renumbers. A
+    // pair lowered by two threads at once keeps the first thread's.
+    let entries = draws
+        .entries
+        .entry(key)
+        .or_insert_with(|| made.or(seen).expect("made when not seen"));
     let entries = entries.clone()?;
     if fresh {
         let at = Arc::as_ptr(&entries) as usize;
