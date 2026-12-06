@@ -7,13 +7,20 @@
 //! each, so a host map keyed by the descriptor's address would lose the
 //! view at the first copy. The record travels with the bytes instead, and
 //! [`BufferView::from_descriptor`] reads it back wherever they end up.
-//! Nothing reads one yet: no root table is decoded.
+//!
+//! The record's first 16 bytes are the buffer descriptor a wave reads
+//! through (`anaconda_wave::memory::descriptor`): the view's bytes, raw
+//! dwords, bound to its size. Its base is the low half of the address:
+//! the title's shaders address title memory by low halves (run 108's
+//! survey; `list::resolve::low_window`), so the wave is given its memory
+//! there. The rest keeps what the descriptor does not.
 //!
 //! Run 78 read two call sites, which build two forms: a structured view
 //! (no format, a stride) and a raw view of dwords. Every other form is
 //! refused.
 
 use super::{u32_at, u64_at, WORD_BYTES};
+use anaconda_wave::memory::RAW_BOUNDED;
 
 /// The bytes of the resource description the title passes: a
 /// `D3D12_RESOURCE_DESC`.
@@ -28,9 +35,9 @@ pub const VIEW_DESC_BYTES: usize = 0x40;
 /// and so of the record.
 pub const DESCRIPTOR_BYTES: usize = 32;
 
-/// The first dword of a record: "AVBV" in ASCII, little-endian. It tells a
-/// descriptor the host filled from one the title left zero or wrote
-/// itself.
+/// The record's tag: "AVBV" in ASCII, little-endian, after the buffer
+/// descriptor. It tells a descriptor the host filled from one the title
+/// left zero or wrote itself.
 pub const RECORD_TAG: u32 = 0x5642_5641;
 
 /// `D3D12_RESOURCE_DIMENSION_BUFFER` and `D3D12_SRV_DIMENSION_BUFFER`.
@@ -85,14 +92,17 @@ mod in_view {
     pub const ZERO_DWORD: usize = 0x3c;
 }
 
-/// Field offsets in the record. The last 8 bytes are zero.
+/// Field offsets in the record: the buffer descriptor's four words, then
+/// what it does not hold.
 mod record {
-    pub const TAG: usize = 0;
-    pub const FORMAT_CODE: usize = 4;
-    pub const ADDRESS: usize = 8;
-    pub const ELEMENTS: usize = 16;
-    pub const STRIDE: usize = 20;
-    pub const RESERVED: usize = 24;
+    pub const BASE_LOW: usize = 0;
+    pub const BASE_HIGH_AND_STRIDE: usize = 4;
+    pub const RECORDS: usize = 8;
+    pub const FORMAT: usize = 12;
+    pub const TAG: usize = 16;
+    pub const FORMAT_CODE: usize = 20;
+    pub const ADDRESS_HIGH: usize = 24;
+    pub const STRIDE: usize = 28;
 }
 
 /// A buffer view over title memory, in one of the two proven forms.
@@ -146,7 +156,11 @@ impl BufferView {
         };
         // The elements fill the buffer exactly: the call sites divide the
         // width by the element size, so anything else is another form.
-        let whole = made.elements != 0 && made.address != 0 && made.bytes() == width;
+        // The descriptor bounds the view in a dword of bytes.
+        let whole = made.elements != 0
+            && made.address != 0
+            && made.bytes() == width
+            && u32::try_from(width).is_ok();
         (form_fits && fixed_fits && whole).then_some(made)
     }
 
@@ -163,10 +177,17 @@ impl BufferView {
     pub fn descriptor(&self) -> [u8; DESCRIPTOR_BYTES] {
         let mut bytes = [0; DESCRIPTOR_BYTES];
         let mut put = |at: usize, value: &[u8]| bytes[at..at + value.len()].copy_from_slice(value);
+        put(record::BASE_LOW, &(self.address as u32).to_le_bytes());
+        // A base high half of 0 and a stride of 0: bound in bytes.
+        put(record::BASE_HIGH_AND_STRIDE, &0u32.to_le_bytes());
+        put(record::RECORDS, &(self.bytes() as u32).to_le_bytes());
+        put(record::FORMAT, &RAW_BOUNDED.to_le_bytes());
         put(record::TAG, &RECORD_TAG.to_le_bytes());
         put(record::FORMAT_CODE, &self.format_code.to_le_bytes());
-        put(record::ADDRESS, &self.address.to_le_bytes());
-        put(record::ELEMENTS, &self.elements.to_le_bytes());
+        put(
+            record::ADDRESS_HIGH,
+            &((self.address >> u32::BITS) as u32).to_le_bytes(),
+        );
         put(record::STRIDE, &self.stride.to_le_bytes());
         bytes
     }
@@ -176,14 +197,28 @@ impl BufferView {
     pub fn from_descriptor(bytes: &[u8]) -> Option<BufferView> {
         let recorded = bytes.len() == DESCRIPTOR_BYTES
             && u32_at(bytes, record::TAG) == RECORD_TAG
-            && u64_at(bytes, record::RESERVED) == 0;
+            && u32_at(bytes, record::BASE_HIGH_AND_STRIDE) == 0
+            && u32_at(bytes, record::FORMAT) == RAW_BOUNDED;
+        if !recorded {
+            return None;
+        }
+        let address = u64::from(u32_at(bytes, record::BASE_LOW))
+            | u64::from(u32_at(bytes, record::ADDRESS_HIGH)) << u32::BITS;
+        let stride = u32_at(bytes, record::STRIDE);
+        let element = if stride == 0 {
+            WORD_BYTES as u32
+        } else {
+            stride
+        };
+        let bytes_viewed = u32_at(bytes, record::RECORDS);
         let view = BufferView {
             format_code: u32_at(bytes, record::FORMAT_CODE),
-            address: u64_at(bytes, record::ADDRESS),
-            elements: u32_at(bytes, record::ELEMENTS),
-            stride: u32_at(bytes, record::STRIDE),
+            address,
+            elements: bytes_viewed / element,
+            stride,
         };
-        (recorded && view.elements != 0 && view.address != 0).then_some(view)
+        let whole = bytes_viewed % element == 0;
+        (whole && view.elements != 0 && view.address != 0).then_some(view)
     }
 }
 
@@ -305,10 +340,20 @@ mod tests {
         assert_eq!(structured.bytes(), 72);
         let raw = BufferView::checked(&resource_desc(40), &view_desc(10, 0)).unwrap();
         assert_eq!((raw.stride, raw.format_code, raw.bytes()), (0, CODE, 40));
-        for made in [structured, raw] {
+        // An address above 4 GiB keeps its high half in the record.
+        let high = BufferView {
+            address: 0x1_2f34_de20,
+            ..raw
+        };
+        for made in [structured, raw, high] {
             let descriptor = made.descriptor();
             assert_eq!(BufferView::from_descriptor(&descriptor), Some(made));
-            assert_eq!(&descriptor[..4], b"AVBV");
+            assert_eq!(&descriptor[16..20], b"AVBV");
+            // The first 16 bytes are the descriptor a wave reads through.
+            let words = std::array::from_fn(|i| u32_at(&descriptor, i * 4));
+            let buffer = anaconda_wave::memory::descriptor(words).unwrap();
+            assert_eq!(buffer.base, made.address & 0xffff_ffff);
+            assert_eq!(buffer.bound, Some(made.bytes() as u32));
         }
     }
 
@@ -318,18 +363,23 @@ mod tests {
         let good = made.descriptor();
         assert_eq!(BufferView::from_descriptor(&[0; DESCRIPTOR_BYTES]), None);
         assert_eq!(BufferView::from_descriptor(&good[..24]), None);
-        // A wrong tag, no address, no elements, and a reserved tail set.
+        // No address, no bytes, bytes not whole elements, a base high half
+        // or stride, another format, and a wrong tag.
         let changed = |range: std::ops::Range<usize>, value: u8| {
             let mut bad = good;
             bad[range].fill(value);
             bad
         };
+        let mut no_address = changed(0..4, 0);
+        no_address[24..28].fill(0);
         for bad in [
-            changed(0..1, 0),
-            changed(8..16, 0),
-            changed(16..20, 0),
-            changed(24..25, 1),
-            changed(31..32, 1),
+            no_address,
+            changed(8..12, 0),
+            changed(8..9, 41),
+            changed(4..5, 1),
+            changed(6..7, 1),
+            changed(12..13, 0),
+            changed(16..17, 0),
         ] {
             assert_eq!(BufferView::from_descriptor(&bad), None, "{bad:02x?}");
         }

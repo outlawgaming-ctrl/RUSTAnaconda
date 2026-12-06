@@ -14,7 +14,9 @@ use crate::launch::{
     crosses, packing_difference, reads_mask_as_number, CROSSES_UNLAUNCHED, LANE_NOT_LAUNCHED,
     MASK_AS_NUMBER,
 };
-use crate::memory::{Memory, DESCRIPTOR, LOAD_POINTER, NOT_GIVEN, NO_BOUND, RAW_DWORDS};
+use crate::memory::{
+    Memory, DESCRIPTOR, LOAD_POINTER, NOT_GIVEN, NO_BOUND, RAW_BOUNDED, RAW_DWORDS,
+};
 use crate::scalar::{extracted, FIELD_WIDTH, MODE_ROUND, PURE, REGISTER_BITS};
 use crate::vector::{plain, COMPARES, LANEWISE, PACKED_HALF};
 use crate::{base_name, float, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES};
@@ -1095,6 +1097,56 @@ fn a_scalar_load_reads_the_dword_its_descriptor_and_offset_name() {
     assert!(snapshot(&wave) == before, "null wrote");
 }
 
+const LOAD_X2: Line = (
+    "s_buffer_load_dwordx2 s[4:5], s[0:3], null",
+    &[0xf4240100, 0xfa000000],
+);
+const LOAD_X4_AT_8: Line = (
+    "s_buffer_load_dwordx4 s[8:11], s[0:3], 0x8",
+    &[0xf4280200, 0xfa000008],
+);
+
+#[test]
+fn a_wide_scalar_load_reads_a_run_of_dwords_into_a_run_of_sgprs() {
+    let mut wave = memory_wave();
+    run(&mut wave, &[LOAD_X2, ENDPGM]).unwrap();
+    assert_eq!(wave.sgprs[4..6], [0x5000, 0x5001]);
+    run(&mut wave, &[LOAD_X4_AT_8, ENDPGM]).unwrap();
+    assert_eq!(wave.sgprs[8..12], [0x5002, 0x5003, 0x5004, 0x5005]);
+}
+
+#[test]
+fn a_bounded_descriptor_reads_within_its_bytes_and_refuses_past_them() {
+    assert_eq!(
+        RAW_BOUNDED, 0x3101_4fac,
+        "raw dwords, the byte offset checked"
+    );
+    let bounded = |bytes: u32| {
+        let mut wave = memory_wave();
+        let high = (MEMORY_BASE >> u32::BITS) as u32;
+        wave.sgprs[..4].copy_from_slice(&[MEMORY_BASE as u32, high, bytes, RAW_BOUNDED]);
+        wave
+    };
+    // Bytes 8 to 24: inside a bound of 24, past one of 23.
+    let mut wave = bounded(24);
+    run(&mut wave, &[LOAD_X4_AT_8, ENDPGM]).unwrap();
+    assert_eq!(wave.sgprs[8..12], [0x5002, 0x5003, 0x5004, 0x5005]);
+    for bytes in [23, 8, 0] {
+        let mut wave = bounded(bytes);
+        let before = snapshot(&wave);
+        assert_eq!(
+            refusal(run(&mut wave, &[LOAD_X4_AT_8, ENDPGM])),
+            NOT_GIVEN,
+            "{bytes}"
+        );
+        assert!(snapshot(&wave) == before, "{bytes} wrote");
+    }
+    // A bounded shape with a stride is not read.
+    let mut wave = bounded(24);
+    wave.sgprs[1] |= 1 << 16;
+    assert_eq!(refusal(run(&mut wave, &[LOAD_X4_AT_8, ENDPGM])), DESCRIPTOR);
+}
+
 #[test]
 fn a_load_through_another_descriptor_or_outside_the_memory_is_refused() {
     // Each descriptor field changed by one bit alone.
@@ -1142,7 +1194,7 @@ fn a_load_through_another_descriptor_or_outside_the_memory_is_refused() {
 
 #[test]
 fn scalar_memory_forms_not_modelled_are_refused_whatever_the_wave_holds() {
-    let cases: [(Line, Refusal); 5] = [
+    let cases: [(Line, Refusal); 4] = [
         (
             (
                 "s_buffer_load_dword s4, s[0:3], s5",
@@ -1163,13 +1215,6 @@ fn scalar_memory_forms_not_modelled_are_refused_whatever_the_wave_holds() {
                 &[0xf4204100, 0xfa000004],
             ),
             Refusal::Modifier("dlc"),
-        ),
-        (
-            (
-                "s_buffer_load_dwordx2 s[4:5], s[0:3], null",
-                &[0xf4240100, 0xfa000000],
-            ),
-            Refusal::Opcode,
         ),
         // A negative offset: llvm-mc assembles none, but disassembles this.
         (

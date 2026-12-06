@@ -9,13 +9,18 @@
 //! (18:12), the index stride (22:21), add-thread-id (23), the resource
 //! level (24), the bounds-check mode (29:28) and the type (31:30).
 //!
-//! Only the one descriptor shape the first real shaders build is read: a
-//! stride of 1, no bound (every record) and 32-bit unsigned dwords with
-//! the channels in order. How the hardware reads through any other is not
-//! established here, so it is refused.
+//! Two descriptor shapes are read, both 32-bit unsigned dwords with the
+//! channels in order: the one the first real shaders build (a stride of
+//! 1, no bound, every record) and the one the host writes for a title's
+//! buffer view (a stride of 0 and a bound of `num_records` bytes, checked
+//! on the byte offset alone, `OOB_SELECT_RAW`, as Mesa's RADV writes a
+//! storage buffer for gfx10). A read past the bound is refused, not read
+//! as 0: what the console returns there is not established. How the
+//! hardware reads through any other shape is not established here, so it
+//! is refused.
 //!
 //! A scalar load reads through either such a descriptor
-//! (`s_buffer_load_dword`) or a pointer in an SGPR pair (`s_load_dword`
+//! (`s_buffer_load_dword` to `s_buffer_load_dwordx16`) or a pointer in an SGPR pair (`s_load_dword`
 //! to `s_load_dwordx16`). Only a canonical pointer is read: its upper 16
 //! bits clear, as the descriptor's base has them, and dword-aligned.
 //! Every dword is read before any is written, so a refused load writes
@@ -49,6 +54,10 @@ const RESOURCE_LEVEL: u32 = 1 << 24;
 const OOB_SELECT_SHIFT: u32 = 28;
 /// `OOB_SELECT_STRUCTURED`: only the index is bounds-checked.
 const OOB_SELECT_STRUCTURED: u32 = 1;
+/// `OOB_SELECT_RAW`: the byte offset is checked against `num_records`.
+const OOB_SELECT_RAW: u32 = 3;
+/// Word 3's out-of-bounds select bits.
+const OOB_SELECT_BITS: u32 = 3 << OOB_SELECT_SHIFT;
 
 /// Word 3 of a buffer of raw dwords: each channel its own, 32-bit unsigned,
 /// bounds-checked by index only (`0x11014fac`).
@@ -59,6 +68,10 @@ pub const RAW_DWORDS: u32 = SELECT_X
     | FORMAT_32_UINT << FORMAT_SHIFT
     | RESOURCE_LEVEL
     | OOB_SELECT_STRUCTURED << OOB_SELECT_SHIFT;
+
+/// Word 3 of a host-written view: raw dwords as [`RAW_DWORDS`], the byte
+/// offset bounds-checked (`0x31014fac`).
+pub const RAW_BOUNDED: u32 = RAW_DWORDS & !OOB_SELECT_BITS | OOB_SELECT_RAW << OOB_SELECT_SHIFT;
 
 /// What the interpreter gives a load through another descriptor.
 pub const DESCRIPTOR: Refusal =
@@ -75,6 +88,14 @@ pub const LOAD_POINTER: Refusal = Refusal::Operand;
 
 /// SGPRs a buffer descriptor takes.
 const DESCRIPTOR_SGPRS: u8 = 4;
+/// The buffer loads and the dwords each reads.
+const BUFFER_LOADS: [(&str, u8); 5] = [
+    ("s_buffer_load_dword", 1),
+    ("s_buffer_load_dwordx2", 2),
+    ("s_buffer_load_dwordx4", 4),
+    ("s_buffer_load_dwordx8", 8),
+    ("s_buffer_load_dwordx16", 16),
+];
 /// SGPRs a pointer takes.
 const POINTER_SGPRS: u8 = 2;
 /// The pointer loads and the dwords each reads.
@@ -109,14 +130,45 @@ impl Memory {
     }
 }
 
-/// The base address of the buffer descriptor `words`, or [`DESCRIPTOR`]
-/// when it is not the one shape read.
-pub fn descriptor_base(words: [u32; 4]) -> Result<u64, Refusal> {
-    let [low, high, records, format] = words;
-    if high >> STRIDE_SHIFT != STRIDE_ONE || records != NO_BOUND || format != RAW_DWORDS {
-        return Err(DESCRIPTOR);
+/// A buffer descriptor read: its base address and its bound in bytes,
+/// `None` for no bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Buffer {
+    /// The address of byte 0.
+    pub base: u64,
+    /// The bytes a read must end within, or `None`.
+    pub bound: Option<u32>,
+}
+
+impl Buffer {
+    /// The address of the dword at byte `at` of the buffer, or
+    /// [`NOT_GIVEN`] when it does not lie wholly within the bound.
+    pub fn dword_at(&self, at: u64) -> Result<u64, Refusal> {
+        let inside = match self.bound {
+            None => true,
+            Some(bound) => at
+                .checked_add(DWORD_BYTES)
+                .is_some_and(|end| end <= u64::from(bound)),
+        };
+        if inside {
+            Ok(self.base + at)
+        } else {
+            Err(NOT_GIVEN)
+        }
     }
-    Ok(u64::from(low) | u64::from(high & BASE_HIGH) << u32::BITS)
+}
+
+/// The buffer the descriptor `words` names, or [`DESCRIPTOR`] when it is
+/// not one of the two shapes read.
+pub fn descriptor(words: [u32; 4]) -> Result<Buffer, Refusal> {
+    let [low, high, records, format] = words;
+    let bound = match (high >> STRIDE_SHIFT, format) {
+        (STRIDE_ONE, RAW_DWORDS) if records == NO_BOUND => None,
+        (0, RAW_BOUNDED) => Some(records),
+        _ => return Err(DESCRIPTOR),
+    };
+    let base = u64::from(low) | u64::from(high & BASE_HIGH) << u32::BITS;
+    Ok(Buffer { base, bound })
 }
 
 /// The address of pointer pair `low`, `high`, or [`LOAD_POINTER`] when it
@@ -158,10 +210,11 @@ impl ScalarLoad {
     /// multiple of 4, and a destination that is not `count` SGPRs.
     pub fn of(inst: &Instruction, name: &str) -> Result<ScalarLoad, Refusal> {
         let pointer = POINTER_LOADS.iter().find(|(n, _)| *n == name);
-        let (count, base_sgprs) = match pointer {
-            Some((_, count)) => (*count, POINTER_SGPRS),
-            None if name == "s_buffer_load_dword" => (1, DESCRIPTOR_SGPRS),
-            None => return Err(Refusal::Opcode),
+        let buffer = BUFFER_LOADS.iter().find(|(n, _)| *n == name);
+        let (count, base_sgprs) = match (pointer, buffer) {
+            (Some((_, count)), _) => (*count, POINTER_SGPRS),
+            (None, Some((_, count))) => (*count, DESCRIPTOR_SGPRS),
+            (None, None) => return Err(Refusal::Opcode),
         };
         let Modifiers::Smem { glc, dlc, offset } = inst.modifiers else {
             return Err(Refusal::Opcode);
@@ -199,6 +252,8 @@ impl ScalarLoad {
                 return Err(Refusal::Operand);
             }
             (sgprs_written(dst, count)?, ScalarBase::Pointer(first))
+        } else if count > 1 {
+            (sgprs_written(dst, count)?, ScalarBase::Descriptor(first))
         } else {
             let (dst, wide) = Register::written(inst, dst)?;
             if wide {
@@ -212,6 +267,17 @@ impl ScalarLoad {
             base,
             offset,
         })
+    }
+
+    /// The first of the SGPRs the load writes as a run: a pointer load's
+    /// and a wide buffer load's. `None` when it writes its one dword
+    /// through its operand, as `s_buffer_load_dword` does.
+    pub fn run(&self) -> Option<usize> {
+        match (self.base, self.dst) {
+            (ScalarBase::Descriptor(_), _) if self.count == 1 => None,
+            (_, Register::Sgpr(first)) => Some(first),
+            _ => None,
+        }
     }
 }
 
@@ -308,13 +374,13 @@ impl Wave64 {
             return Ok(());
         }
         let words = std::array::from_fn(|i| self.sgprs[load.descriptor + i]);
-        let base = descriptor_base(words)?;
+        let buffer = descriptor(words)?;
         let exec = self.exec;
         let mut read = Vec::new();
         for lane in (0..LANES).filter(|lane| exec >> lane & 1 == 1) {
-            let at = base + u64::from(self.vgpr(load.offset_vgpr, lane)) + u64::from(load.offset);
+            let at = u64::from(self.vgpr(load.offset_vgpr, lane)) + u64::from(load.offset);
             for i in 0..load.dwords {
-                let address = at + u64::from(i) * DWORD_BYTES;
+                let address = buffer.dword_at(at + u64::from(i) * DWORD_BYTES)?;
                 let value = self.memory.dword(address).ok_or(NOT_GIVEN)?;
                 read.push((load.dst + i, lane, value));
             }
@@ -329,19 +395,24 @@ impl Wave64 {
     /// a refused load writes nothing. EXEC is not looked at.
     pub(crate) fn scalar_memory(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
         let load = ScalarLoad::of(inst, name)?;
-        let base = match load.base {
+        let buffer = match load.base {
             ScalarBase::Descriptor(first) => {
-                descriptor_base(std::array::from_fn(|i| self.sgprs[first + i]))?
+                descriptor(std::array::from_fn(|i| self.sgprs[first + i]))?
             }
-            ScalarBase::Pointer(first) => pointer_base(self.sgprs[first], self.sgprs[first + 1])?,
+            ScalarBase::Pointer(first) => Buffer {
+                base: pointer_base(self.sgprs[first], self.sgprs[first + 1])?,
+                bound: None,
+            },
         };
-        let at = base + u64::from(load.offset);
         let read = (0..u64::from(load.count))
-            .map(|i| self.memory.dword(at + i * DWORD_BYTES).ok_or(NOT_GIVEN))
+            .map(|i| {
+                let address = buffer.dword_at(u64::from(load.offset) + i * DWORD_BYTES)?;
+                self.memory.dword(address).ok_or(NOT_GIVEN)
+            })
             .collect::<Result<Vec<u32>, Refusal>>()?;
-        match (load.base, load.dst) {
-            (ScalarBase::Pointer(_), Register::Sgpr(first)) => self.store_sgprs(first, &read),
-            _ => {
+        match load.run() {
+            Some(first) => self.store_sgprs(first, &read),
+            None => {
                 let [dst, ..] = inst.operands.as_slice() else {
                     return Err(Refusal::Operand);
                 };
