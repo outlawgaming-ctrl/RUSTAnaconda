@@ -208,6 +208,25 @@ fn first_seen<K: Ord, V: Clone>(
     }
 }
 
+/// As [`first_seen`], with `report` run outside the lock: the title's job
+/// workers create pipelines in parallel, and lowering a new shader under
+/// the lock held every other create call (run 117b: most of the long
+/// tick's builder wait). Two threads that meet the same new code both
+/// lower it; the first to insert keeps its lines, so the log still has
+/// them once.
+fn first_seen_unlocked<K: Ord, V: Clone>(
+    reports: &Mutex<BTreeMap<K, V>>,
+    code: K,
+    report: impl FnOnce(&K) -> (V, Vec<String>),
+) -> (V, Vec<String>) {
+    let lock = || reports.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(seen) = lock().get(&code) {
+        return (seen.clone(), Vec::new());
+    }
+    let made = report(&code);
+    first_seen(&mut lock(), code, |_| made)
+}
+
 /// The input layouts seen, each with its number, so each is logged once.
 struct Layouts {
     numbers: BTreeMap<InputLayout, usize>,
@@ -338,8 +357,7 @@ fn surveyed() -> bool {
 fn of_code(stage: Stage, address: u64, len: u64) -> (String, Vec<String>) {
     let code = title_bytes(address, len);
     let (outcome, first) = code.map_or(("no readable code".to_string(), Vec::new()), |code| {
-        let mut reports = REPORTS.lock().unwrap_or_else(PoisonError::into_inner);
-        first_seen(&mut reports, code, |code| report(code, surveyed()))
+        first_seen_unlocked(&REPORTS, code, |code| report(code, surveyed()))
     });
     let first = first.into_iter();
     (
@@ -960,6 +978,21 @@ pub(crate) mod tests {
         let other = first_seen(&mut reports, vec![2], &mut report);
         assert_eq!(other.1, ["survey"]);
         assert_eq!(made, 2);
+    }
+
+    #[test]
+    fn a_shader_lowered_by_two_threads_at_once_is_logged_once() {
+        let reports = Mutex::new(BTreeMap::new());
+        // Another thread inserts the same code while this one lowers it.
+        let (line, first) = first_seen_unlocked(&reports, vec![1], |_| {
+            let other =
+                first_seen_unlocked(&reports, vec![1], |_| ("theirs".into(), vec!["e".into()]));
+            assert_eq!(other, ("theirs".to_string(), vec!["e".to_string()]));
+            ("mine".to_string(), vec!["e".to_string()])
+        });
+        assert_eq!((line.as_str(), first.len()), ("theirs", 0));
+        let again = first_seen_unlocked(&reports, vec![1], |_| unreachable!());
+        assert_eq!(again, ("theirs".to_string(), vec![]));
     }
 
     /// DXGI's R32G32B32A32_FLOAT.
