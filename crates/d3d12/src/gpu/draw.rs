@@ -29,7 +29,8 @@ pub const MEMORY_ROOT: u32 = 0;
 pub const LAUNCH_ROOT: u32 = 1;
 pub const VERTEX_STOPS_ROOT: u32 = 2;
 pub const PIXEL_STOPS_ROOT: u32 = 3;
-/// The rectangle-list geometry entry's `stops` (design/rect-list.md §5).
+/// The geometry entry's `stops` (design/rect-list.md §5,
+/// docs/shader-draw-form.md §11.5).
 pub const GEOMETRY_STOPS_ROOT: u32 = 4;
 
 /// The lowest feature level the entries run at: a vertex entry writes its
@@ -99,7 +100,9 @@ pub fn highest_level(device: &ID3D12Device) -> Result<D3D_FEATURE_LEVEL, String>
 /// dwords raw, so it can be a buffer placed over title memory, and
 /// `launch` (t1), whose tail holds that region's header; SRVs in the root
 /// for every stage; and each stage's `stops`, a UAV in the root seen by
-/// that stage alone, the geometry entry's bound only for a rectangle list.
+/// that stage alone, the geometry entry's bound only for a pipeline with a
+/// geometry entry: a rectangle list, or a triangle list whose pixel
+/// interpolates.
 pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
     let parameter = |kind, register, visibility| D3D12_ROOT_PARAMETER {
         ParameterType: kind,
@@ -172,7 +175,7 @@ pub struct Targets {
 }
 
 /// The pipeline of the compiled `vs`, `gs` (a rectangle list's geometry
-/// entry, if any) and `ps` entries over `root`, drawing to `targets` with
+/// entry, or an interpolating triangle list's setup entry, if any) and `ps` entries over `root`, drawing to `targets` with
 /// the title's blend, rasteriser and depth-stencil `state`
 /// (docs/shader-draw-form.md §9.9 step 9).
 pub fn pipeline(

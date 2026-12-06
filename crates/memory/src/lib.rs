@@ -137,7 +137,8 @@ pub struct DrawPipeline<'a> {
     /// The vertex entry's HLSL (`anaconda_shader::Lowered::vertex`).
     pub vertex: &'a str,
     /// The geometry entry's HLSL (`anaconda_shader::rectangle`) for a
-    /// rectangle-list pipeline, `None` for every other.
+    /// rectangle-list pipeline, or (`anaconda_shader::triangle`) for a
+    /// triangle-list one whose pixel interpolates; `None` for every other.
     pub geometry: Option<&'a str>,
     /// The pixel entry's HLSL (`anaconda_shader::Lowered::pixel`).
     pub pixel: &'a str,
@@ -167,6 +168,10 @@ pub struct DrawPipeline<'a> {
     /// (`anaconda_shader::input::plan`, design vertex-fetch.md F4), `None`
     /// for an entry that fetches nothing or whose plan is refused.
     pub fetch: Option<&'a FetchFacts>,
+    /// Whether the pixel entry interpolates, given its differences and
+    /// barycentrics by the geometry entry
+    /// (`Hatch::InterpolationAssumed`, docs/shader-draw-form.md §11.6).
+    pub interpolates: bool,
 }
 
 /// The title's graphics pipeline descriptions by number

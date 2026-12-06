@@ -22,20 +22,32 @@ pub(crate) const MAGNITUDE: u32 = 0x7fff_ffff;
 /// A corner's position: x, y, z and w as raw dwords.
 pub type Corner = [u32; 4];
 
-/// Where a rectangle-list primitive's corners do not make a rectangle the
-/// host can draw exactly; a geometry entry counts each in its `stops`
-/// buffer, in the slot [`RectStop::slot`] gives.
+/// Why a geometry entry drops a primitive: a rectangle-list primitive
+/// whose corners do not make a rectangle the host can draw exactly, or a
+/// primitive whose attribute differences are not established
+/// (docs/shader-draw-form.md §11.5). A geometry entry counts each in its
+/// `stops` buffer, in the slot [`GeometryStop::slot`] gives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RectStop {
+pub enum GeometryStop {
     /// The corners' z or w differ, or w is not above zero.
     NotFlat,
     /// No corner is an axis-aligned right angle.
     NotAligned,
+    /// A difference read or made a NaN (`anaconda_wave::float::NAN`).
+    SetupNan,
+    /// A difference read a denormal or made a value at or below the
+    /// smallest normal (`anaconda_wave::float::DENORMAL`).
+    SetupDenormal,
 }
 
-impl RectStop {
+impl GeometryStop {
     /// Every reason, in slot order.
-    pub const ALL: [RectStop; 2] = [RectStop::NotFlat, RectStop::NotAligned];
+    pub const ALL: [GeometryStop; 4] = [
+        GeometryStop::NotFlat,
+        GeometryStop::NotAligned,
+        GeometryStop::SetupNan,
+        GeometryStop::SetupDenormal,
+    ];
 
     /// The dword of the geometry entry's `stops` buffer that counts it.
     pub fn slot(self) -> usize {
@@ -49,9 +61,9 @@ impl RectStop {
     /// ([`Lowered::draw_outcome`](crate::Lowered::draw_outcome)).
     ///
     /// Panics when `counts` is not one dword per reason long.
-    pub fn outcome(counts: &[u32], tally: &HatchTally) -> Vec<(RectStop, u32)> {
+    pub fn outcome(counts: &[u32], tally: &HatchTally) -> Vec<(GeometryStop, u32)> {
         assert_eq!(counts.len(), Self::ALL.len(), "a geometry stops buffer");
-        let reached: Vec<(RectStop, u32)> = Self::ALL
+        let reached: Vec<(GeometryStop, u32)> = Self::ALL
             .into_iter()
             .map(|stop| (stop, counts[stop.slot()]))
             .filter(|(_, count)| *count != 0)
@@ -98,7 +110,7 @@ fn above_zero(bits: u32) -> bool {
 /// selection so that it is exact. `Ok(None)` is a primitive the console
 /// covers no pixel of, or one the vertex entry already stopped (a NaN
 /// corner): it is dropped and counted nowhere.
-pub fn fourth(corners: [Corner; 3]) -> Result<Option<Rect>, RectStop> {
+pub fn fourth(corners: [Corner; 3]) -> Result<Option<Rect>, GeometryStop> {
     const X: usize = 0;
     const Y: usize = 1;
     const Z: usize = 2;
@@ -109,7 +121,7 @@ pub fn fourth(corners: [Corner; 3]) -> Result<Option<Rect>, RectStop> {
     let [a, b, c] = corners;
     let level = |i: usize| same(a[i], b[i]) && same(a[i], c[i]);
     if !level(Z) || !level(W) || !corners.iter().all(|corner| above_zero(corner[W])) {
-        return Err(RectStop::NotFlat);
+        return Err(GeometryStop::NotFlat);
     }
     let pairs = [(0, 1), (0, 2), (1, 2)];
     let equal = pairs
@@ -133,7 +145,7 @@ pub fn fourth(corners: [Corner; 3]) -> Result<Option<Rect>, RectStop> {
             return Ok(Some(Rect { pivot, fourth }));
         }
     }
-    Err(RectStop::NotAligned)
+    Err(GeometryStop::NotAligned)
 }
 
 #[cfg(test)]
@@ -172,14 +184,21 @@ mod tests {
     #[test]
     fn each_reason_a_geometry_entry_reached_is_counted_once() {
         let tally = HatchTally::new();
-        assert_eq!(RectStop::outcome(&[0, 0], &tally), []);
+        assert_eq!(GeometryStop::outcome(&[0, 0, 0, 0], &tally), []);
         assert_eq!(tally.get(Hatch::ShaderStopped), 0);
-        let reached = RectStop::outcome(&[0, 4], &tally);
-        assert_eq!(reached, [(RectStop::NotAligned, 4)]);
+        let reached = GeometryStop::outcome(&[0, 4, 0, 0], &tally);
+        assert_eq!(reached, [(GeometryStop::NotAligned, 4)]);
         assert_eq!(tally.get(Hatch::ShaderStopped), 1);
-        let reached = RectStop::outcome(&[2, 1], &tally);
-        assert_eq!(reached, [(RectStop::NotFlat, 2), (RectStop::NotAligned, 1)]);
-        assert_eq!(tally.get(Hatch::ShaderStopped), 3);
+        let reached = GeometryStop::outcome(&[2, 1, 0, 3], &tally);
+        assert_eq!(
+            reached,
+            [
+                (GeometryStop::NotFlat, 2),
+                (GeometryStop::NotAligned, 1),
+                (GeometryStop::SetupDenormal, 3)
+            ]
+        );
+        assert_eq!(tally.get(Hatch::ShaderStopped), 4);
     }
 
     #[test]
@@ -229,21 +248,21 @@ mod tests {
         for (corner, component, bits) in [(1, 3, TWO), (2, 3, TWO), (2, 2, ONE), (1, 2, ONE)] {
             let mut corners = square;
             corners[corner][component] = bits;
-            assert_eq!(fourth(corners), Err(RectStop::NotFlat), "{corners:x?}");
+            assert_eq!(fourth(corners), Err(GeometryStop::NotFlat), "{corners:x?}");
         }
         for w in [PLUS_ZERO, MINUS_ZERO, MINUS_ONE] {
             let corners = square.map(|mut c| {
                 c[3] = w;
                 c
             });
-            assert_eq!(fourth(corners), Err(RectStop::NotFlat), "{w:x}");
+            assert_eq!(fourth(corners), Err(GeometryStop::NotFlat), "{w:x}");
         }
         // A triangle turned, and one with no right angle on the axes.
         let turned = [at(0.0, -1.0), at(-1.0, 0.0), at(1.0, 0.0)];
-        assert_eq!(fourth(turned), Err(RectStop::NotAligned));
+        assert_eq!(fourth(turned), Err(GeometryStop::NotAligned));
         let slanted = [at(0.0, 0.0), at(0.0, 1.0), at(2.0, 3.0)];
-        assert_eq!(fourth(slanted), Err(RectStop::NotAligned));
-        assert_eq!(RectStop::ALL.map(RectStop::slot), [0, 1]);
+        assert_eq!(fourth(slanted), Err(GeometryStop::NotAligned));
+        assert_eq!(GeometryStop::ALL.map(GeometryStop::slot), [0, 1, 2, 3]);
     }
 
     #[test]

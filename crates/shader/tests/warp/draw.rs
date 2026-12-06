@@ -27,10 +27,13 @@ use anaconda_pipeline::launch::LaunchRefusal;
 use anaconda_pipeline::{Carried, OPAQUE};
 use anaconda_rdna::{EXP_PARAM_FIRST, EXP_POS_FIRST};
 use anaconda_shader::{
-    lower_lane, memory_image, rectangle, ColourTarget, DrawStop, Launch, Linkage, Lowered,
-    RectStop, Region, Stop, GEOMETRY_PROFILE, PIXEL_PROFILE, VERTEX_PROFILE,
+    lower_lane, lower_lane_with, memory_image, rectangle, triangle, ColourTarget, DrawStop,
+    GeometryStop, LaneLaunch, Launch, Linkage, Lowered, PixelLaunch, Region, Stop,
+    GEOMETRY_PROFILE, PIXEL_PROFILE, VERTEX_PROFILE,
 };
 use anaconda_wave::export::{meaning, ColourFormat, Output};
+use anaconda_wave::float;
+use anaconda_wave::input::{setup, Param};
 use anaconda_wave::memory::Memory;
 use anaconda_wave::Wave64;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -206,7 +209,7 @@ fn draw_pipelines_are_made_once_for_each_description() {
         handed_on: Some(vec![0]),
     };
     let pixel = lower_lane(PIXEL_SHAPE, STEP_LIMIT)
-        .pixel(&linkage, &targets)
+        .pixel(&linkage, &targets, &PixelLaunch::default())
         .unwrap();
     let mut draws = DrawPipelines::new(gpu.device().clone());
     let float = [DXGI_FORMAT_R32G32B32A32_FLOAT.0 as u32];
@@ -223,6 +226,7 @@ fn draw_pipelines_are_made_once_for_each_description() {
         stop_slots: [0; 3],
         stop_names: [&[], &[]],
         fetch: None,
+        interpolates: false,
     };
     let triangles = described(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
     assert_eq!(draws.make(&triangles), Ok(0));
@@ -253,7 +257,7 @@ fn draw_pipelines_are_made_once_for_each_description() {
     assert_eq!(draws.make(&culled), Ok(3));
     assert_eq!(draws.make(&triangles), Ok(0));
     // A rectangle list's geometry entry makes another pipeline, made once.
-    let geometry = rectangle(&[0]);
+    let geometry = rectangle(&[0], None);
     let rectangles = DrawPipeline {
         geometry: Some(&geometry),
         ..triangles
@@ -591,7 +595,7 @@ fn a_rectangle_list_covers_each_pixel_of_the_rectangle_once_with_vertex_0s_param
         assert!(drawn.pixels == expected, "{at:?}");
         assert_eq!(vs.draw_outcome(&drawn.vertex_stops, &tally), []);
         assert_eq!(ps.draw_outcome(&drawn.pixel_stops, &tally), []);
-        assert_eq!(RectStop::outcome(&drawn.geometry_stops, &tally), []);
+        assert_eq!(GeometryStop::outcome(&drawn.geometry_stops, &tally), []);
     }
     assert_eq!(tally.get(Hatch::ShaderStopped), 0);
 }
@@ -608,12 +612,15 @@ fn a_rectangle_the_host_cannot_draw_exactly_draws_nothing_and_is_counted() {
     let bound = uploaded(gpu.device(), &memory_image(&memory));
     let draw = Draw::new(&gpu, &vs, &ps, &memory, bound);
     let untouched = vec![[CLEAR.to_bits(); CHANNELS]; (SIZE * SIZE) as usize];
-    for (corners, stop) in [(rotated, RectStop::NotAligned), (unflat, RectStop::NotFlat)] {
+    for (corners, stop) in [
+        (rotated, GeometryStop::NotAligned),
+        (unflat, GeometryStop::NotFlat),
+    ] {
         let tally = HatchTally::new();
         let drawn = draw.rectangles(&gpu, &corners, &additive());
         assert!(drawn.pixels == untouched, "{stop:?}");
         assert_eq!(
-            RectStop::outcome(&drawn.geometry_stops, &tally),
+            GeometryStop::outcome(&drawn.geometry_stops, &tally),
             [(stop, 1)]
         );
         assert_eq!(vs.draw_outcome(&drawn.vertex_stops, &tally), []);
@@ -625,7 +632,7 @@ fn a_rectangle_the_host_cannot_draw_exactly_draws_nothing_and_is_counted() {
     let [first, _, third] = rectangles[0];
     let drawn = draw.rectangles(&gpu, &[first, OUTSIDE, third], &additive());
     assert!(drawn.pixels == untouched, "a stopped corner");
-    assert_eq!(RectStop::outcome(&drawn.geometry_stops, &tally), []);
+    assert_eq!(GeometryStop::outcome(&drawn.geometry_stops, &tally), []);
     let reached = vs.draw_outcome(&drawn.vertex_stops, &tally);
     let stop = DrawStop::Program(vertex_stop(&memory, OUTSIDE));
     assert!(
@@ -633,6 +640,139 @@ fn a_rectangle_the_host_cannot_draw_exactly_draws_nothing_and_is_counted() {
         "{reached:?}, the interpreter's {stop:?}"
     );
     assert_eq!(tally.get(Hatch::ShaderStopped), 1);
+}
+
+/// The pixel of docs/shader-draw-form.md §11.8 step 6: it widens EXEC to
+/// its quad, interpolates attr0.x and attr0.y, narrows back and exports
+/// I, J and the two values. M0 holds the primitive mask from the launch.
+const INTERPOLATING: &[u32] = &[
+    0xbe84_047e, // s_mov_b64 s[4:5], exec
+    0xbefe_0a7e, // s_wqm_b64 exec, exec
+    0xc808_0000, // v_interp_p1_f32_e32 v2, v0, attr0.x
+    0xc809_0001, // v_interp_p2_f32_e32 v2, v1, attr0.x
+    0xc80c_0100, // v_interp_p1_f32_e32 v3, v0, attr0.y
+    0xc80d_0101, // v_interp_p2_f32_e32 v3, v1, attr0.y
+    0x87fe_047e, // s_and_b64 exec, exec, s[4:5]
+    0xf800_180f, // exp mrt0 v0, v1, v2, v3 done vm
+    0x0302_0100,
+    0xbf81_0000, // s_endpgm
+];
+
+/// 2^-125 and the float after it: their difference is below the smallest
+/// normal.
+const TINY: u32 = 0x0100_0000;
+const TINY_NEXT: u32 = TINY + 1;
+
+/// The interpreter's pixel of [`INTERPOLATING`] given barycentrics `i` and
+/// `j` and attribute 0 set up from the vertices' `parameters`: its
+/// colour's dwords.
+fn interpolated(memory: &Memory, [i, j]: [u32; 2], parameters: [[u32; 4]; 3]) -> [u32; CHANNELS] {
+    let mut wave = launched(memory);
+    wave.pixel_quads = true;
+    wave.set_vgpr(0, 0, i);
+    wave.set_vgpr(1, 0, j);
+    for chan in 0..4u8 {
+        let c = usize::from(chan);
+        let values = parameters.map(|parameter| parameter[c]);
+        let params = setup(values).unwrap_or_else(|why| panic!("{values:x?}: {why:?}"));
+        for (param, value) in [Param::P0, Param::P10, Param::P20].into_iter().zip(params) {
+            wave.set_attribute_param(0, chan, param, 0, value);
+        }
+    }
+    wave.run(INTERPOLATING, u64::from(STEP_LIMIT)).unwrap();
+    match meaning(&wave.exports[&0], 0, ColourFormat::Abgr32) {
+        Ok(Output::Colour(colour)) => colour.map(|c| c.unwrap_or(0)),
+        other => panic!("pixel at {i:#x}, {j:#x}: {other:?}"),
+    }
+}
+
+#[test]
+fn an_interpolating_pixel_draws_what_the_interpreter_gives_its_barycentrics() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let mut memory = Memory {
+        base: MEMORY_BASE,
+        dwords: vec![0; 128],
+    };
+    let mut slot = 0;
+    let mut place = |memory: &mut Memory, corners: [(f32, f32); 3]| {
+        corners.map(|at| {
+            slot += 1;
+            let index = slot * INDEX_STEP;
+            placed(memory, index, at);
+            index
+        })
+    };
+    let drawn_whole = place(&mut memory, TRIANGLE);
+    let rectangle_corners = place(&mut memory, RECTANGLES[2]);
+    // x differs by a denormal between vertices 0 and 1; by infinity less
+    // infinity, a NaN.
+    let [tiny, tiny_next] = [TINY, TINY_NEXT].map(f32::from_bits);
+    let denormal = place(&mut memory, [(tiny, -1.0), (tiny_next, 1.0), (1.0, 0.0)]);
+    let nan = place(
+        &mut memory,
+        [(f32::INFINITY, -1.0), (f32::INFINITY, 1.0), (0.0, 0.0)],
+    );
+    let vs = lower_lane(VERTEX_SHAPE, STEP_LIMIT);
+    let quads = LaneLaunch { pixel_quads: true };
+    let ps = lower_lane_with(INTERPOLATING, STEP_LIMIT, quads);
+    let bound = uploaded(gpu.device(), &memory_image(&memory));
+    let launch = PixelLaunch {
+        barycentrics: Some(0),
+    };
+    let draw = Draw::with(
+        &gpu,
+        &vs,
+        &ps,
+        &memory,
+        bound,
+        (launch, ColourFormat::Abgr32),
+    );
+    let clear = [CLEAR.to_bits(); CHANNELS];
+    for (corners, rectangle) in [(drawn_whole, false), (rectangle_corners, true)] {
+        let parameters = corners.map(|i| vertex(&memory, i).1);
+        let drawn = if rectangle {
+            draw.rectangles(&gpu, &corners, &OPAQUE)
+        } else {
+            draw.triangles(&gpu, &corners, &OPAQUE)
+        };
+        let covered: Vec<&[u32; CHANNELS]> = drawn.pixels.iter().filter(|p| **p != clear).collect();
+        assert!(covered.len() > 4, "{corners:?}: {} pixels", covered.len());
+        for colour in covered {
+            let barycentrics = [colour[0], colour[1]];
+            assert_eq!(
+                *colour,
+                interpolated(&memory, barycentrics, parameters),
+                "{corners:?}"
+            );
+        }
+        let tally = HatchTally::new();
+        assert_eq!(vs.draw_outcome(&drawn.vertex_stops, &tally), []);
+        assert_eq!(ps.draw_outcome(&drawn.pixel_stops, &tally), []);
+        assert_eq!(GeometryStop::outcome(&drawn.geometry_stops, &tally), []);
+        assert_eq!(tally.get(Hatch::ShaderApproximate), 1, "p1 and p2");
+    }
+    // A difference the interpreter refuses drops the primitive, counted by
+    // its reason, and none of its pixels is drawn.
+    for (corners, stop, refusal) in [
+        (denormal, GeometryStop::SetupDenormal, float::DENORMAL),
+        (nan, GeometryStop::SetupNan, float::NAN),
+    ] {
+        let parameters = corners.map(|i| vertex(&memory, i).1);
+        let xs = parameters.map(|parameter| parameter[0]);
+        assert_eq!(setup(xs), Err(refusal));
+        let drawn = draw.triangles(&gpu, &corners, &OPAQUE);
+        assert!(drawn.pixels.iter().all(|p| *p == clear), "{stop:?}");
+        let tally = HatchTally::new();
+        assert_eq!(
+            GeometryStop::outcome(&drawn.geometry_stops, &tally),
+            [(stop, 1)]
+        );
+        assert_eq!(ps.draw_outcome(&drawn.pixel_stops, &tally), []);
+        assert_eq!(tally.get(Hatch::ShaderStopped), 1);
+    }
 }
 
 /// What a draw left: the target and each stage's stops buffer.
@@ -655,6 +795,9 @@ struct Draw {
     vs: ID3DBlob,
     /// The rectangle-list geometry entry after `vs`.
     gs: ID3DBlob,
+    /// The triangle list's setup geometry entry, for a pixel that
+    /// interpolates.
+    triangle_gs: Option<ID3DBlob>,
     ps: ID3DBlob,
     memory: ID3D12Resource,
     launch: ID3D12Resource,
@@ -671,6 +814,21 @@ impl Draw {
         memory: &Memory,
         bound: ID3D12Resource,
     ) -> Draw {
+        let flat = (PixelLaunch::default(), ColourFormat::Abgr16Float);
+        Draw::with(gpu, vs, ps, memory, bound, flat)
+    }
+
+    /// [`Draw::new`] of a pixel launched as `launch`, exporting in
+    /// `format`: one that interpolates is drawn through its setup
+    /// geometry entries (docs/shader-draw-form.md §11.5).
+    fn with(
+        gpu: &GpuContext,
+        vs: &Lowered,
+        ps: &Lowered,
+        memory: &Memory,
+        bound: ID3D12Resource,
+        (launch, format): (PixelLaunch, ColourFormat),
+    ) -> Draw {
         let device = gpu.device();
         let vertex = vs
             .vertex(&Launch {
@@ -684,9 +842,12 @@ impl Draw {
         let targets = [ColourTarget {
             slot: 0,
             target: 0,
-            format: ColourFormat::Abgr16Float,
+            format,
         }];
-        let pixel = ps.pixel(&linkage, &targets).unwrap();
+        let pixel = ps.pixel(&linkage, &targets, &launch).unwrap();
+        let setup = ps.setup(&linkage, &launch).unwrap();
+        let handed_on = vs.handed_on();
+        let triangles = setup.as_ref().map(|setup| triangle(&handed_on, setup));
         // Both entries read the block's scalar head, the same in either
         // program's layout, and the region's header in its tail.
         let launch = vs
@@ -727,7 +888,8 @@ impl Draw {
             pixel_slots: ps.draw_stop_slots(),
             root: root_signature(device).unwrap(),
             vs: compile(&vertex, VERTEX_PROFILE).unwrap(),
-            gs: compile(&rectangle(&vs.handed_on()), GEOMETRY_PROFILE).unwrap(),
+            gs: compile(&rectangle(&handed_on, setup.as_ref()), GEOMETRY_PROFILE).unwrap(),
+            triangle_gs: triangles.map(|hlsl| compile(&hlsl, GEOMETRY_PROFILE).unwrap()),
             ps: compile(&pixel, PIXEL_PROFILE).unwrap(),
             memory: bound,
             launch: uploaded(device, &launch),
@@ -756,6 +918,14 @@ impl Draw {
         self.drawn(gpu, topology, Some(&self.gs), indices, state)
     }
 
+    /// What `indices` drawn as a triangle list with the title's `state`
+    /// leave, through the setup geometry entry when the pixel
+    /// interpolates, as the api's pipeline draws one.
+    fn triangles(&self, gpu: &GpuContext, indices: &[u32], state: &Carried) -> Drawn {
+        let topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        self.drawn(gpu, topology, self.triangle_gs.as_ref(), indices, state)
+    }
+
     /// What `indices` drawn as `topology`, through the geometry entry `gs`
     /// if any, with the title's `state` leave.
     fn drawn(
@@ -782,7 +952,7 @@ impl Draw {
         .unwrap();
         let rtv = unsafe { self.rtv_heap.GetCPUDescriptorHandleForHeapStart() };
         let size = std::mem::size_of_val(indices) as u32;
-        let slots = [self.vertex_slots, self.pixel_slots, RectStop::ALL.len()];
+        let slots = [self.vertex_slots, self.pixel_slots, GeometryStop::ALL.len()];
         let counters = slots.map(|slots| Counter::new(device, slots));
         // SAFETY: every resource recorded lives until the GPU has run the
         // list.

@@ -43,8 +43,9 @@
 //! The other float opcodes (the legacy ones, the transcendentals,
 //! `v_cmp_class_f32`, half and double floats), the omod modifier, 16- and
 //! 64-bit vector operations, memory other than a scalar buffer load and
-//! the vertex fetch `buffer_load_dwordx3`/`x4` ([`memory`]) and SDWA are
-//! refused for now.
+//! the vertex fetch `buffer_load_dwordx3`/`x4` ([`memory`]) and a
+//! point-filtered `image_sample` of a 2D image the wave is given
+//! ([`image`]), and SDWA are refused for now.
 //!
 //! Each instruction reads all its sources before it writes anything, as one
 //! wave64 instruction does, so a half never sees the other half's results
@@ -63,6 +64,7 @@ mod error;
 pub mod export;
 pub mod fetch;
 pub mod float;
+pub mod image;
 pub mod input;
 pub mod jump;
 pub mod lanes;
@@ -123,8 +125,9 @@ pub struct Wave64 {
     pub prim_mask: u32,
     /// The VGPRs of lanes 0..32, then of lanes 32..64.
     halves: [HalfLanes; HALVES],
-    /// The attributes set, by attribute and channel: each lane's value.
-    attributes: BTreeMap<(u8, u8), [u32; LANES]>,
+    /// The attributes set, by attribute, channel and parameter: each
+    /// lane's value.
+    attributes: BTreeMap<(u8, u8, input::Param), [u32; LANES]>,
     /// What the program exported, by target (see [`export`]).
     pub exports: BTreeMap<u8, export::Exported>,
     /// The memory the wave reads (see [`memory`]).
@@ -135,6 +138,9 @@ pub struct Wave64 {
     /// Whether the wave is a pixel's, whose launched lanes' quads hold
     /// helper lanes (see [`launch`]).
     pub pixel_quads: bool,
+    /// The image level an image sample reads, if the wave is given one
+    /// (see [`image`]).
+    pub image: Option<image::Image>,
 }
 
 /// The VGPRs of one half: `vgprs[reg][lane]`, `lane` counted within the
@@ -232,6 +238,7 @@ impl Wave64 {
             memory: memory::Memory::default(),
             launched: LANES,
             pixel_quads: false,
+            image: None,
         }
     }
 
@@ -362,7 +369,10 @@ impl Wave64 {
     /// those of float arithmetic ([`float::REFUSALS`]),
     /// [`input::NOT_THE_PRIM_MASK`], [`export::REPEATED`],
     /// [`memory::DESCRIPTOR`], [`memory::LOAD_POINTER`], [`memory::NOT_GIVEN`],
-    /// [`jump::CODE_NOT_GIVEN`] and [`scalar::FIELD_WIDTH`]), and those
+    /// [`jump::CODE_NOT_GIVEN`], [`scalar::FIELD_WIDTH`], and an image
+    /// sample's [`image::SAMPLER_FORM`], [`image::NOT_GIVEN`],
+    /// [`image::TEXTURE_FORM`], [`launch::LOD_FROM_QUAD`] and
+    /// [`float::NAN`] of a coordinate), and those
     /// of a wave not launched whole ([`launch`]), which come before any
     /// other. A call's [`jump::LINK_DESTINATION`] and
     /// [`jump::CALL_LITERAL`] are among those it gives.
@@ -372,7 +382,7 @@ impl Wave64 {
     /// [`scalar::FIELD_WIDTH`] a width no register of a new wave holds (a
     /// constant one is refused whatever the wave holds), so running
     /// `inst` on a new wave finds exactly the others; a scalar or lane
-    /// load is asked for its own. [`jump::CODE_NOT_GIVEN`] depends on the
+    /// load and an image sample are asked for their own. [`jump::CODE_NOT_GIVEN`] depends on the
     /// program's entries, and a wave meets it only where a jump's target
     /// is looked up.
     pub fn refusal(inst: &Instruction) -> Option<Refusal> {
@@ -381,6 +391,8 @@ impl Wave64 {
             Encoding::Smem => memory::ScalarLoad::of(inst, base_name(inst.info.name)).err(),
             // So does a lane load with a lane active.
             Encoding::Mubuf => memory::LaneLoad::of(inst, base_name(inst.info.name)).err(),
+            // So does an image sample.
+            Encoding::Mimg => image::ImageSample::of(inst, base_name(inst.info.name)).err(),
             _ => Wave64::new().execute(inst).err(),
         }
     }
@@ -423,6 +435,7 @@ impl Wave64 {
             Encoding::Exp => self.export(inst).map(|()| Flow::Next),
             Encoding::Smem => self.scalar_memory(inst, name).map(|()| Flow::Next),
             Encoding::Mubuf => self.lane_memory(inst, name).map(|()| Flow::Next),
+            Encoding::Mimg => self.image_sample(inst, name).map(|()| Flow::Next),
             _ => Err(Refusal::Opcode),
         }
     }

@@ -6,6 +6,7 @@ use anaconda_rdna::Export;
 use anaconda_wave::access::DWORD_BITS;
 use anaconda_wave::export::{Exported, Kind, SOURCES};
 use anaconda_wave::fetch::Buffer;
+use anaconda_wave::input::Param;
 use anaconda_wave::memory::Memory;
 use anaconda_wave::{Error, Wave64, LANES, SGPRS};
 use std::fmt;
@@ -101,9 +102,10 @@ impl ExportFlags {
 pub enum Slot {
     /// A VGPR: a dword for each lane held.
     Vgpr(u8),
-    /// A channel of an attribute a pixel shader reads, by its number and
-    /// its channel: a dword for each lane held.
-    Attribute(u8, u8),
+    /// A channel of an attribute a pixel shader reads, by its number, its
+    /// channel and which of its per-primitive values (P0, P10 or P20): a
+    /// dword for each lane held.
+    Attribute(u8, u8, Param),
     /// An export target, by number (see [`ExportSlot`]).
     Export(u8),
 }
@@ -393,7 +395,7 @@ impl Layout {
         for (slot, lane, at) in self.by_lane() {
             state[at] = match slot {
                 Slot::Vgpr(reg) => wave.vgpr(reg, lane),
-                Slot::Attribute(attr, chan) => wave.attribute(attr, chan, lane),
+                Slot::Attribute(attr, chan, param) => wave.attribute_param(attr, chan, param, lane),
                 Slot::Export(_) => unreachable!("an export has no lanes of its own"),
             };
         }
@@ -515,17 +517,21 @@ mod tests {
     fn a_wave_survives_store_and_load_with_only_named_vgprs_in_its_state() {
         let mut layout = Layout::default();
         assert_eq!(layout.vgpr(7), SLOTS);
-        assert_eq!(layout.slot(Slot::Attribute(3, 1)), SLOTS + LANES);
+        assert_eq!(layout.slot(Slot::Attribute(3, 1, Param::P0)), SLOTS + LANES);
         assert_eq!(layout.vgpr(2), SLOTS + 2 * LANES);
         assert_eq!(layout.vgpr(7), SLOTS, "v7 keeps its place");
         assert_eq!(
-            layout.slot(Slot::Attribute(3, 1)),
+            layout.slot(Slot::Attribute(3, 1, Param::P0)),
             SLOTS + LANES,
             "and so does attr3.y"
         );
         assert_eq!(
             layout.slots(),
-            [Slot::Vgpr(7), Slot::Attribute(3, 1), Slot::Vgpr(2)]
+            [
+                Slot::Vgpr(7),
+                Slot::Attribute(3, 1, Param::P0),
+                Slot::Vgpr(2)
+            ]
         );
         assert_eq!(layout.wave_dwords(), SLOTS + 3 * LANES);
 
@@ -627,7 +633,7 @@ mod tests {
         let pos0 = layout.slot(Slot::Export(12));
         assert_eq!(pos0, SLOTS + 1);
         assert_eq!(
-            layout.slot(Slot::Attribute(3, 1)),
+            layout.slot(Slot::Attribute(3, 1, Param::P0)),
             pos0 + ExportSlot::dwords(1)
         );
         assert_eq!(ExportSlot::dwords(1), ExportSlot::VALUES_AT + SOURCES);

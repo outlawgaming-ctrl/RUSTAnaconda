@@ -885,6 +885,7 @@ impl Resolve for DrawResolver {
             },
             approximate: true,
             fetch_assumed: fetched.is_some(),
+            interpolation_assumed: facts.interpolates,
             placeholder,
             fill,
         })

@@ -46,6 +46,7 @@ use anaconda_rdna::table::Field;
 use anaconda_rdna::{Encoding, Instruction, Operand, Special, Value};
 use anaconda_wave::access::Source;
 use anaconda_wave::float::Basis;
+use anaconda_wave::input::{Interpolated, Read};
 use anaconda_wave::jump::{CALLS, CALL_PLACE, CALL_REGISTER, JUMP_REGISTER};
 use anaconda_wave::scalar::{
     hardware_register, immediate, mode_write, register_write, Pure, CLEAR_BIT, CLEAR_BIT_64,
@@ -810,13 +811,18 @@ fn is_return(tuple: &[Origin]) -> bool {
 }
 
 /// Whether `inst` is a float operation whose result rests on the mode:
-/// one that rounds, or a stand-in's (`float::Basis`).
+/// one that rounds, or a stand-in's (`float::Basis`), an interpolation
+/// among them (`input::INTERPOLATED_AS`).
 fn rounds(inst: &Instruction, name: &str) -> bool {
     let vector = matches!(
         inst.encoding,
         Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3
     );
-    vector && matches!(lanewise(name), Some((Lanewise::Float(op), _)) if op.basis != Basis::Exact)
+    let interpolates = inst.encoding == Encoding::Vintrp
+        && matches!(Interpolated::of(inst, name), Ok(read) if !matches!(read.read, Read::Mov(_)));
+    interpolates
+        || vector
+            && matches!(lanewise(name), Some((Lanewise::Float(op), _)) if op.basis != Basis::Exact)
 }
 
 /// The state on entry to each case of `cases` that a path from the first

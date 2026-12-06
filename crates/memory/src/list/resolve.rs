@@ -52,6 +52,9 @@ pub struct DrawFacts {
     /// What the vertex entry's fetch plan reads, `None` when it fetches
     /// nothing.
     pub fetch: Option<FetchFacts>,
+    /// Whether the pixel entry interpolates
+    /// (`Hatch::InterpolationAssumed`).
+    pub interpolates: bool,
 }
 
 /// What a vertex entry's fetch plan reads of each vertex
@@ -94,6 +97,7 @@ impl DrawFacts {
             stop_slots: pipeline.stop_slots,
             stop_names: Arc::new(pipeline.stop_names.map(<[String]>::to_vec)),
             fetch: pipeline.fetch.cloned(),
+            interpolates: pipeline.interpolates,
         }
     }
 }
@@ -383,7 +387,7 @@ pub fn placeholder(facts: &DrawFacts, draw: &Draw) -> bool {
 
 /// The stop reasons a draw's `stops` buffers, read back as `counts`,
 /// say were reached: one for each slot with lanes counted. The same rule
-/// as `anaconda_shader::Lowered::draw_outcome` and `RectStop::outcome`,
+/// as `anaconda_shader::Lowered::draw_outcome` and `GeometryStop::outcome`,
 /// which count one `Hatch::ShaderStopped` for each reason reached.
 pub fn stops_reached(counts: &[u32]) -> u64 {
     counts.iter().filter(|&&count| count != 0).count() as u64
@@ -474,6 +478,7 @@ mod tests {
             stop_slots: [2, 2, 0],
             stop_names: Default::default(),
             fetch: None,
+            interpolates: false,
         }
     }
 
@@ -584,6 +589,7 @@ mod tests {
             stop_slots: [3, 4, 0],
             stop_names: [&names, &[]],
             fetch: Some(&fetch),
+            interpolates: true,
         };
         assert_eq!(
             DrawFacts::of(&pipeline),
@@ -596,6 +602,7 @@ mod tests {
                 stop_slots: [3, 4, 0],
                 stop_names: Arc::new([names.clone(), Vec::new()]),
                 fetch: Some(fetch.clone()),
+                interpolates: true,
             }
         );
         let mut state = OPAQUE;

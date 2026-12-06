@@ -42,7 +42,7 @@ use anaconda_shader::container::{
 use anaconda_shader::input::{
     format_shape, highest_component, plan, Fetch, InputRecord, InputRefusal,
 };
-use anaconda_shader::{rectangle, ColourFormat, RectStop};
+use anaconda_shader::{rectangle, triangle, ColourFormat, DrawError, GeometryStop};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -577,10 +577,19 @@ fn of_draw(
         number = Some((described, plan_changed));
         let fetch = fetch_facts(entries.0.fetch.as_ref());
         let line = draw_line(Ok(&entries.0), Ok(&entries.1));
-        let geometry = geometry(&entries, state);
-        let line = match geometry {
-            Some(_) => format!("{line}, geometry made for a rectangle list"),
-            None => line,
+        let geometry =
+            geometry(&entries, state).map_err(|e| format!("{line}, geometry not made: {e}"))?;
+        let line = match (&geometry, state.topology) {
+            (Some(_), TOPOLOGY_RECTANGLE) => format!("{line}, geometry made for a rectangle list"),
+            (Some(_), _) => format!("{line}, setup geometry made for a triangle list"),
+            (None, _) => line,
+        };
+        // The pixel's I/J and differences rest on assumptions, counted per
+        // made draw (`Hatch::InterpolationAssumed`).
+        let line = if entries.1.setup.is_some() {
+            format!("{line}, interpolation assumed")
+        } else {
+            line
         };
         let line = format!(
             "{line}; description {described}; {layout}{inputs}; targets {:?}, depth {}; {}",
@@ -711,12 +720,25 @@ fn fetch_said(record: &InputRecord, fetch: &Fetch) -> String {
     said.join("; ")
 }
 
-/// The geometry entry ([`rectangle`]) of `entries` drawing with `state`:
-/// one for a rectangle list (design/rect-list.md §5), none for any other
-/// topology. It depends on what the vertex entry hands on only, so it is
-/// made when asked for rather than kept with the entries.
-fn geometry(entries: &Entries, state: &State) -> Option<String> {
-    (state.topology == TOPOLOGY_RECTANGLE).then(|| rectangle(&entries.0.handed_on))
+/// The geometry entry of `entries` drawing with `state`: [`rectangle`] for
+/// a rectangle list (design/rect-list.md §5), [`triangle`] for a triangle
+/// topology whose pixel interpolates (docs/shader-draw-form.md §11.5),
+/// none for any other. A pixel that interpolates under another topology
+/// has no setup entry ([`DrawError::NoSetupStage`]). It depends on what
+/// the vertex entry hands on and the pixel takes only, so it is made when
+/// asked for rather than kept with the entries.
+// shortcut: the pipeline names a topology type, not list or strip; a
+// strip drawn under the triangle setup entry would take D3D's vertex
+// order for its odd triangles. The replay draws triangle lists only;
+// refuse strips by name when it draws them (§11.8 step 7).
+fn geometry(entries: &Entries, state: &State) -> Result<Option<String>, DrawError> {
+    let (vertex, pixel, _) = entries;
+    match (state.topology, &pixel.setup) {
+        (TOPOLOGY_RECTANGLE, setup) => Ok(Some(rectangle(&vertex.handed_on, setup.as_ref()))),
+        (TOPOLOGY_TRIANGLE, Some(setup)) => Ok(Some(triangle(&vertex.handed_on, setup))),
+        (_, Some(_)) => Err(DrawError::NoSetupStage),
+        (_, None) => Ok(None),
+    }
 }
 
 /// The entries of `vertex` and `pixel`, with how a draw of them fills
@@ -764,7 +786,7 @@ fn draw_pipeline<'a>(
 ) -> DrawPipeline<'a> {
     let (vertex, pixel, launch) = entries;
     let geometry_slots = if geometry.is_some() {
-        RectStop::ALL.len()
+        GeometryStop::ALL.len()
     } else {
         0
     };
@@ -781,6 +803,7 @@ fn draw_pipeline<'a>(
         stop_slots: [vertex.stop_slots(), pixel.stop_slots(), geometry_slots],
         stop_names: [&vertex.stop_names, &pixel.stop_names],
         fetch,
+        interpolates: pixel.setup.is_some(),
     }
 }
 
@@ -809,7 +832,7 @@ impl Descriptions for Described {
             .carried
             .as_ref()
             .map_err(|e| format!("state not carried: {e}"))?;
-        let geometry = geometry(&entries, &state);
+        let geometry = geometry(&entries, &state).map_err(|e| format!("geometry not made: {e}"))?;
         make(&draw_pipeline(
             &entries,
             geometry.as_deref(),
@@ -1060,6 +1083,7 @@ pub(crate) mod tests {
             handed_on: vec![HANDED_ON],
             user_sgprs: Err(LaunchRefusal::NotRead),
             inputs,
+            setup: None,
             fetch: None,
         };
         let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1156,6 +1180,67 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_interpolating_pixel_gets_a_setup_geometry_entry_on_triangles_only() {
+        use anaconda_pipeline::TOPOLOGY_LINE;
+        use anaconda_shader::Setup;
+        let entry = |setup: Option<Setup>| DrawEntry {
+            hlsl: String::new(),
+            stops: Vec::new(),
+            stop_names: Vec::new(),
+            handed_on: vec![HANDED_ON],
+            user_sgprs: Err(LaunchRefusal::NotRead),
+            inputs: Ok(None),
+            setup,
+            fetch: None,
+        };
+        let setup = Setup {
+            read: vec![HANDED_ON],
+            diff10: vec![(HANDED_ON, 1)],
+            diff20: Vec::new(),
+        };
+        let interpolating = entries(entry(None), entry(Some(setup.clone())));
+        let flat = entries(entry(None), entry(None));
+        let state = |topology| State {
+            targets: Vec::new(),
+            depth: 0,
+            topology,
+            samples: 1,
+            carried: Err("not carried".to_string()),
+        };
+        let triangles = state(TOPOLOGY_TRIANGLE);
+        assert_eq!(
+            geometry(&interpolating, &triangles),
+            Ok(Some(triangle(&[HANDED_ON], &setup)))
+        );
+        assert_eq!(geometry(&flat, &triangles), Ok(None));
+        assert_eq!(
+            geometry(&interpolating, &state(TOPOLOGY_RECTANGLE)),
+            Ok(Some(rectangle(&[HANDED_ON], Some(&setup))))
+        );
+        let lines = state(TOPOLOGY_LINE);
+        assert_eq!(
+            geometry(&interpolating, &lines),
+            Err(DrawError::NoSetupStage)
+        );
+        assert_eq!(geometry(&flat, &lines), Ok(None));
+        // The host pipeline carries the count's reason and the entry's
+        // stop slots.
+        let carried = anaconda_pipeline::OPAQUE;
+        let geometry = geometry(&interpolating, &triangles).unwrap();
+        let pipeline = draw_pipeline(
+            &interpolating,
+            geometry.as_deref(),
+            &triangles,
+            &carried,
+            None,
+        );
+        assert!(pipeline.interpolates);
+        assert_eq!(pipeline.stop_slots[2], GeometryStop::ALL.len());
+        let pipeline = draw_pipeline(&flat, None, &triangles, &carried, None);
+        assert!(!pipeline.interpolates);
+    }
+
+    #[test]
     fn a_rectangle_list_is_drawn_with_a_geometry_entry_as_triangles() {
         // D3D12's cull mode none.
         const NONE: u32 = 1;
@@ -1182,10 +1267,10 @@ pub(crate) mod tests {
             Ok(0)
         };
         assert_eq!(Described.make(rectangles.description, &mut make), Ok(0));
-        let geometry = rectangle(&[HANDED_ON]);
+        let geometry = rectangle(&[HANDED_ON], None);
         // Entries with no stop reasons have the two slots each, and the
         // geometry entry one for each of its reasons.
-        let slots = [2, 2, RectStop::ALL.len()];
+        let slots = [2, 2, GeometryStop::ALL.len()];
         assert_eq!(seen, [(Some(geometry), TOPOLOGY_TRIANGLE, slots)]);
 
         // A triangle list of the same entries has none.
@@ -1506,6 +1591,7 @@ pub(crate) mod tests {
             handed_on: Vec::new(),
             user_sgprs: Err(LaunchRefusal::NotRead),
             inputs: Ok(None),
+            setup: None,
             fetch: None,
         };
         let mut draws = Draws {

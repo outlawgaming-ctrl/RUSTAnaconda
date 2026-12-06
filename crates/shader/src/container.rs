@@ -40,7 +40,9 @@
 //! (vertex fetch 7a).
 
 use crate::input::{self, Fetch, InputRecord, InputRefusal, SignatureElement};
-use crate::{ColourTarget, DrawError, Launch, Linkage, Lowered, Stop, PARAMETERS_OUT};
+use crate::{
+    ColourTarget, DrawError, Launch, Linkage, Lowered, PixelLaunch, Setup, Stop, PARAMETERS_OUT,
+};
 use anaconda_pipeline::dxbc::{self, PartError, DXBC_TAG};
 use anaconda_pipeline::launch::{self as sgprs, LaunchRefusal, StageMap};
 use anaconda_pipeline::InputElement;
@@ -739,6 +741,10 @@ pub struct DrawEntry {
     /// ([`Evidence::vertex_inputs`]), or why they are not taken; none for
     /// a shader with no fetch and for a pixel entry.
     pub inputs: Result<Option<VertexInputs>, InputRefusal>,
+    /// What a pixel entry takes from a setup geometry entry
+    /// ([`Lowered::setup`]): `None` when it reads no I, J, P10 or P20, so
+    /// needs none, and for a vertex entry.
+    pub setup: Option<Setup>,
     /// A vertex entry's fetch plan, which its lowering runs in place of
     /// the call at dword 0 (design vertex-fetch.md F6), or why the entry
     /// is lowered without it, stopping there with `NO_CALLEE`; none when
@@ -817,12 +823,21 @@ pub fn draw_entries(
                 format,
             })
             .collect();
-        entry(
-            lowered.pixel(&linkage, &targets),
+        // The pipeline's setup geometry entry gives I and J to v0 and v1
+        // (PERSP_CENTER, assumed: `Hatch::InterpolationAssumed`).
+        let launch = PixelLaunch {
+            barycentrics: Some(0),
+        };
+        let setup = lowered
+            .setup(&linkage, &launch)
+            .map_err(|e| format!("not made: {e}"))?;
+        let made = entry(
+            lowered.pixel(&linkage, &targets, &launch),
             &lowered,
             user_sgprs,
             Ok(None),
-        )
+        );
+        made.map(|made| DrawEntry { setup, ..made })
     });
     (vertex, pixel)
 }
@@ -889,6 +904,7 @@ fn entry(
         handed_on: lowered.handed_on(),
         user_sgprs,
         inputs,
+        setup: None,
         fetch: None,
     })
 }

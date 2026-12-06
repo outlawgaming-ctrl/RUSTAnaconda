@@ -195,6 +195,20 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   `GFX10_FORMAT_32_UINT` and `OOB_SELECT_STRUCTURED`) were read from it to
   name the fields `crates/wave` (`anaconda-wave`, design §5 step 5) checks
   in `memory.rs`. No Mesa code or file is copied into this repository.
+- Use: the bit positions of the gfx10.3 image descriptor and sampler
+  (`SQ_IMG_RSRC_WORD0..3` and `SQ_IMG_SAMP_WORD0..3`, the `gfx103`
+  variants) and the value `GFX10_FORMAT_8_8_8_8_UNORM` were read from the
+  same file, at
+  https://gitlab.freedesktop.org/mesa/mesa/-/raw/mesa-24.0.0/src/amd/registers/gfx10-rsrc.json
+  (unchanged on `main` for those registers when read); the values of
+  those registers' enumerated fields (`SQ_TEX_CLAMP`, `SQ_TEX_XY_FILTER`,
+  `SQ_TEX_DEPTH_COMPARE`, `SQ_IMG_FILTER_TYPE`, `SQ_SEL_XYZW01`,
+  `SQ_RSRC_IMG_TYPE`), which that file does not carry, from
+  `src/amd/registers/gfx9.json` at the same tag; and that the width and
+  height hold the size less one and the base address its bits 47:8, from
+  RADV's `src/amd/vulkan/radv_image_view.c` at the same tag. They name the
+  fields `crates/wave` decodes in `image.rs` (image sample plan PR 2).
+  No Mesa code or file is copied into this repository.
 
 ## Khronos ARB_texture_compression_bptc specification (reference only)
 
