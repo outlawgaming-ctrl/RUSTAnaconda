@@ -39,7 +39,7 @@ use anaconda_memory::list::target::Target;
 use anaconda_memory::list::{
     IndexBuffer, IndexFormat, Recording, Topology, RENDER_TARGETS_MAX, VIEWPORTS_MAX,
 };
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::mem::{offset_of, size_of, ManuallyDrop};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -412,6 +412,10 @@ pub struct Replayer {
     gpu: Arc<GpuContext>,
     /// The lines [`Replayer::log_new`] printed, each printed once.
     logged: HashSet<String>,
+    /// Refusals so far in the run, by what and why, and the total at
+    /// which [`Replayer::log_new`] next prints them all.
+    refused: BTreeMap<String, u64>,
+    refused_next: u64,
 }
 
 impl Replayer {
@@ -426,6 +430,8 @@ impl Replayer {
             failed: None,
             gpu,
             logged: HashSet::new(),
+            refused: BTreeMap::new(),
+            refused_next: 1,
         })
     }
 
@@ -497,6 +503,24 @@ impl Replayer {
             ("clear", &executed.clears_refused),
             ("barrier record", &executed.barriers_refused),
         ];
+        for (what, tally) in refused {
+            for (why, n) in tally.reasons() {
+                *self.refused.entry(format!("{what} {why:?}")).or_default() += n;
+            }
+        }
+        // The counts, at each power of two of their total: the once-a-run
+        // lines below name each reason but not how often it refused.
+        let total: u64 = self.refused.values().sum();
+        if total >= self.refused_next {
+            self.refused_next = total.next_power_of_two() * 2;
+            let mut counts: Vec<_> = self.refused.iter().collect();
+            counts.sort_by(|a, b| b.1.cmp(a.1));
+            let counts: Vec<_> = counts.iter().map(|(k, n)| format!("{k} {n}")).collect();
+            eprintln!(
+                "[graphics] replay: refused so far ({total}): {}",
+                counts.join(", ")
+            );
+        }
         let reasons = refused.into_iter().flat_map(|(what, tally)| {
             tally
                 .reasons()
