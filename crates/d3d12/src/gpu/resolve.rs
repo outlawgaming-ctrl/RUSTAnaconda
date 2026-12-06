@@ -79,7 +79,7 @@ use anaconda_memory::list::shader_view::{image_base, sampled};
 use anaconda_memory::list::target::{
     Target, TargetKind, TargetView, DSV_TEXTURE2D, DSV_TEXTURE2DARRAY, RTV_TEXTURE2D,
 };
-use anaconda_memory::list::PlanChanged;
+use anaconda_memory::list::{IndexBuffer, PlanChanged};
 use anaconda_memory::Descriptions;
 use anaconda_pipeline::launch::SourceKind;
 use anaconda_shader::{draw_launch, ImageSite, Region};
@@ -898,6 +898,30 @@ impl Resolve for DrawResolver {
         };
         inner.states.insert(barrier.resource, barrier.kind.after());
         Some(held)
+    }
+
+    fn index_buffer(&self, buffer: &IndexBuffer) -> Option<u64> {
+        // Read in place, as the draw's memory is: the title's indices where
+        // it keeps them (run 159: every indexed draw was refused for want
+        // of this).
+        let opened = self
+            .held
+            .lock()
+            .unwrap()
+            .opened_at(&self.device, buffer.address);
+        let (region, base, len) = match opened {
+            Ok(opened) => opened?,
+            Err(e) => {
+                self.inner.lock().unwrap().log_once(e);
+                return None;
+            }
+        };
+        let end = buffer.address.checked_add(u64::from(buffer.size))?;
+        (end <= base + len).then_some(())?;
+        // SAFETY: a live buffer: this clone holds it, and no free closes its
+        // heap while the execute holds the replay lock.
+        let at = unsafe { region.GetGPUVirtualAddress() };
+        Some(at + (buffer.address - base))
     }
 
     fn state(&self, resource: u64) -> Option<u32> {
