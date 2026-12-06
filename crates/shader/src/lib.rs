@@ -59,7 +59,9 @@ pub use draw::{
 pub use provenance::{Most, Provenance};
 pub use rect::{fourth, Corner, GeometryStop, Rect};
 pub use sample::IMAGE_REGISTER;
-pub use state::{draw_launch, memory_image, Layout, Region, Slot, Stop, DRAW_PRIM_MASK};
+pub use state::{
+    draw_launch, memory_image, Layout, Region, Slot, Stop, DRAW_PRIM_MASK, MEMORY1_REGISTER,
+};
 pub use survey::{survey, survey_inputs, Count, Survey, Tally};
 
 use anaconda_measure::{Hatch, HatchTally};
@@ -80,7 +82,7 @@ use anaconda_wave::scalar::{FIELD_OFFSET, FIELD_WIDTH_BITS, FIELD_WIDTH_SHIFT, N
 use anaconda_wave::{Error, HALF_LANES, LANES, QUAD_LANES};
 use emit::{Emitter, INDEXED_REFUSALS, NO_LANE};
 use input::{InputRecord, InputRefusal};
-use state::{Status, AT, EXEC, LAUNCH_REGION, SCC, STATUS, STEPS, VCC};
+use state::{Status, AT, EXEC, LAUNCH_REGION, LAUNCH_REGION1, SCC, STATUS, STEPS, VCC};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -137,10 +139,13 @@ pub struct Lowered {
     /// bindings are `RWStructuredBuffer<uint> waves : register(u0)`, the
     /// waves' states end to end, `StructuredBuffer<uint> memory :
     /// register(t0)`, the dwords of the memory every wave is given
-    /// ([`memory_image`]), and `StructuredBuffer<uint> launch :
+    /// ([`memory_image`]), `StructuredBuffer<uint> launch :
     /// register(t1)`, a launch block ([`Layout::launch`]) of which it reads
-    /// only the tail, where that memory's region is; thread `x` of a
-    /// dispatch runs wave `x`.
+    /// only the tail, where that memory's region is, and
+    /// `StructuredBuffer<uint> memory1 : register(t3)`
+    /// ([`MEMORY1_REGISTER`]), a second region's dwords, which the tail
+    /// gives 0 dwords when there is none; thread `x` of a dispatch runs
+    /// wave `x`.
     pub hlsl: String,
     /// Where the shader keeps a wave's registers.
     pub layout: Layout,
@@ -308,6 +313,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         ("AT", AT),
         ("STEPS", STEPS),
         ("LAUNCH_REGION", LAUNCH_REGION),
+        ("LAUNCH_REGION1", LAUNCH_REGION1),
         ("WAVE_DWORDS", layout.wave_dwords()),
         ("STEP_LIMIT", step_limit as usize),
         ("ENDED", Status::ENDED as usize),
@@ -1052,12 +1058,19 @@ mod tests {
         let hlsl = &lowered.hlsl;
         let at = state::LAUNCH_REGION;
         assert!(hlsl.contains(&format!("static const uint LAUNCH_REGION = {at}u;")));
+        let at1 = state::LAUNCH_REGION1;
+        assert!(hlsl.contains(&format!("static const uint LAUNCH_REGION1 = {at1}u;")));
         assert!(hlsl.contains("StructuredBuffer<uint> launch : register(t1);"));
-        assert!(hlsl.contains("uint2(launch[LAUNCH_REGION], launch[LAUNCH_REGION + 1u])"));
-        assert!(hlsl.contains("index < launch[LAUNCH_REGION + 2u]"));
+        assert!(hlsl.contains(&format!(
+            "StructuredBuffer<uint> memory1 : register(t{MEMORY1_REGISTER});"
+        )));
+        assert!(hlsl.contains("uint2(launch[header], launch[header + 1u])"));
+        assert!(hlsl.contains("index < launch[header + 2u]"));
+        assert!(hlsl.contains("region_index(LAUNCH_REGION, address)"));
+        assert!(hlsl.contains("region_index(LAUNCH_REGION1, address)"));
         assert!(
-            hlsl.contains("memory[given ? index : 0u]"),
-            "no header in t0"
+            hlsl.contains("first.y != 0u ? memory[first.x] : memory1[second.x]"),
+            "no header in t0 or t3, and the first region first"
         );
         // The draw entries declare the block once, with the prelude.
         let vertex = lower_lane(&[ENDPGM], STEP_LIMIT)
@@ -1122,7 +1135,9 @@ mod tests {
             .iter()
             .map(|program| own_text(&lower_lane(program, STEP_LIMIT)))
             .collect();
-        assert_eq!(digest(&all), 4_477_091_853_483_964_051, "{all}");
+        // Changed only by the head's LAUNCH_REGION1 line (the second
+        // memory region's header); the programs' own text is as it was.
+        assert_eq!(digest(&all), 6_825_662_450_666_177_717, "{all}");
     }
 
     #[test]

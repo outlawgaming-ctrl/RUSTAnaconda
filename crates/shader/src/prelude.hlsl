@@ -12,13 +12,18 @@
 // Where the wave's state is (`ld`, `st`) comes before this text: a buffer
 // of waves for the compute entry, the invocation's own array for a draw's.
 //
-// The dwords of the one memory region every wave is given, raw (see
+// The dwords of the first memory region every wave is given, raw (see
 // state.rs, memory_image): a buffer placed over title memory can be bound.
 StructuredBuffer<uint> memory : register(t0);
 // The launch block (see state.rs, Layout::launch): the scalar head a draw
-// launches its wave with, then the tail, which starts with the region's
-// header at LAUNCH_REGION: its base address as a pair, its dwords' count.
+// launches its wave with, then the tail, which starts with the first
+// region's header at LAUNCH_REGION: its base address as a pair, its dwords'
+// count. The second region's header, shaped the same, is at LAUNCH_REGION1.
 StructuredBuffer<uint> launch : register(t1);
+// The dwords of the second region, raw, as `memory`: the title region of a
+// draw's first descriptor table, whose handle a launch SGPR holds. Its
+// header's count is 0 when a wave is given no second region.
+StructuredBuffer<uint> memory1 : register(t3);
 
 // The destination's new value by lane, held until every lane has read.
 static uint lane_result[HELD];
@@ -106,20 +111,33 @@ uint2 add_pair(uint2 a, uint b)
     return uint2(low, a.y + (low < b ? 1u : 0u));
 }
 
-// The dword of the memory at `address`, with y 1 when it is given and
+// The dword index of `address` in the region whose header is at `header`
+// in the launch block, with y 1 when the region gives it and it is
 // dword-aligned, else 0 and 0. A uint2 address has no 64-bit arithmetic.
-uint2 mem_dword(uint2 address)
+uint2 region_index(uint header, uint2 address)
 {
-    uint2 base = uint2(launch[LAUNCH_REGION], launch[LAUNCH_REGION + 1u]);
+    uint2 base = uint2(launch[header], launch[header + 1u]);
     // A 32-bit address is the first at or after the base with its low
     // half (anaconda_wave::memory::widened): its offset wraps.
     uint low = address.x - base.x;
     uint high = address.y == 0u ? 0u : address.y - base.y - (address.x < base.x ? 1u : 0u);
     uint index = low / 4u;
-    bool given = high == 0u && (low & 3u) == 0u && index < launch[LAUNCH_REGION + 2u];
+    bool given = high == 0u && (low & 3u) == 0u && index < launch[header + 2u];
+    return given ? uint2(index, 1u) : uint2(0u, 0u);
+}
+
+// The dword of the memory at `address`, with y 1 when it is given and
+// dword-aligned, else 0 and 0: from the first region when it gives it,
+// else from the second.
+uint2 mem_dword(uint2 address)
+{
+    uint2 first = region_index(LAUNCH_REGION, address);
+    uint2 second = region_index(LAUNCH_REGION1, address);
     // A root view has no bounds, and the compiler may run both sides of a
-    // branch, so the read itself never leaves the region.
-    uint value = memory[given ? index : 0u];
+    // branch, so each read stays inside its region (index 0 when not
+    // given).
+    uint value = first.y != 0u ? memory[first.x] : memory1[second.x];
+    bool given = (first.y | second.y) != 0u;
     return given ? uint2(value, 1u) : uint2(0u, 0u);
 }
 

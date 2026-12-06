@@ -183,7 +183,9 @@ pub enum Unresolved {
     LaunchSgprs,
     /// The root view's address is in no tracked region of title memory,
     /// or its region could not be opened (logged), or holds 2^32 dwords or
-    /// more.
+    /// more; or the low half of the draw's table handle, which is all its
+    /// SGPR holds, names a dword of that region other than the table's
+    /// (`list::resolve::table_shadowed`, logged once a description).
     Memory,
     /// The description's vertex entry fetches from a slot the draw binds
     /// no vertex buffer at, or from a buffer the fetch cannot read

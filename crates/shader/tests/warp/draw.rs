@@ -16,7 +16,7 @@ use anaconda_d3d12::gpu::blit::{
 };
 use anaconda_d3d12::gpu::draw::{
     pipeline, root_signature, DrawPipelines, Targets, GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT,
-    MEMORY_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT,
+    MEMORY1_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT,
 };
 use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::gpu::title_memory::TitleMemory;
@@ -1112,9 +1112,12 @@ impl Draw {
         let triangles = setup.as_ref().map(|setup| triangle(&handed_on, setup));
         // Both entries read the block's scalar head, the same in either
         // program's layout, and the region's header in its tail.
-        let launch = vs
-            .layout
-            .launch(&launched(memory), Region::of(memory), None, None);
+        let launch = vs.layout.launch(
+            &launched(memory),
+            [Region::of(memory), Region::NONE],
+            None,
+            None,
+        );
         let rtv_heap: ID3D12DescriptorHeap = unsafe {
             device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
@@ -1175,7 +1178,7 @@ impl Draw {
         let device = gpu.device();
         let launch = vs
             .layout
-            .launch(wave, Region::of(memory), None, Some(words));
+            .launch(wave, [Region::of(memory), Region::NONE], None, Some(words));
         self.launch = uploaded(device, &launch);
         let heap = shader_visible_heap(device, 1).unwrap();
         // SAFETY: the texture and heap are live; a 2D texture's whole
@@ -1259,6 +1262,11 @@ impl Draw {
             list.SetPipelineState(&pipeline);
             list.SetGraphicsRootShaderResourceView(MEMORY_ROOT, self.memory.GetGPUVirtualAddress());
             list.SetGraphicsRootShaderResourceView(LAUNCH_ROOT, self.launch.GetGPUVirtualAddress());
+            // No second region (its header's count is 0): `memory` stands in.
+            list.SetGraphicsRootShaderResourceView(
+                MEMORY1_ROOT,
+                self.memory.GetGPUVirtualAddress(),
+            );
             for (parameter, counter) in [VERTEX_STOPS_ROOT, PIXEL_STOPS_ROOT, GEOMETRY_STOPS_ROOT]
                 .into_iter()
                 .zip(&counters)

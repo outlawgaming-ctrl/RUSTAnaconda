@@ -1178,9 +1178,12 @@ fn check(
     // The compute entry reads only the block's tail: the region's header
     // and the buffer's.
     let buffer = fetching.map(|(_, buffer)| buffer);
-    let launch = lowered
-        .layout
-        .launch(&Wave64::new(), region, buffer.as_ref(), None);
+    let launch = lowered.layout.launch(
+        &Wave64::new(),
+        [region, Region::NONE],
+        buffer.as_ref(),
+        None,
+    );
     let after = run(lowered, &before, image, &launch, worlds.len());
     assert_eq!(after.len(), before.len(), "{program:#x?}: states back");
 

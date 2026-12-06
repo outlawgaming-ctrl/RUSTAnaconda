@@ -16,11 +16,13 @@ use anaconda_d3d12::gpu::blit::{buffer_desc, committed, transition};
 use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
+use anaconda_measure::HatchTally;
 use anaconda_shader::{
     lower, lower_lane, lower_lane_fetching, ColourTarget, Launch, Linkage, Lowered, PixelLaunch,
-    Slot, ENTRY, PIXEL_PROFILE, PROFILE, VERTEX_PROFILE,
+    Region, Slot, ENTRY, MEMORY1_REGISTER, PIXEL_PROFILE, PROFILE, VERTEX_PROFILE,
 };
 use anaconda_wave::export::ColourFormat;
+use anaconda_wave::Wave64;
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -42,12 +44,16 @@ use windows::Win32::Graphics::Direct3D12::{
 /// Bytes in a dword.
 const DWORD: usize = 4;
 /// The root parameters of the shader's bindings: `waves` (u0), `memory`
-/// (t0) and `launch` (t1); and a table of the sampled image (t2), which a
+/// (t0) and `launch` (t1); a table of the sampled image (t2), which a
 /// program that samples declares and reads only while the launch block's
-/// image header says it is bound, which no wave-form test does.
+/// image header says it is bound, which no wave-form test does; and
+/// `memory1` (t3).
 const WAVES: u32 = 0;
 const MEMORY: u32 = 1;
 const LAUNCH: u32 = 2;
+/// `memory1`, after the image's table; bound to `memory` again when a test
+/// gives no second region (its header's count is 0).
+const MEMORY1: u32 = 4;
 
 /// Held by each test while it uses WARP. Bind it before the context, so
 /// that it is released last.
@@ -129,7 +135,7 @@ fn every_program_of_part_leaves_each_wave_as_the_interpreter_does(part: usize) {
     assert!(refused.is_empty(), "{}", refused.join("\n"));
     corpus::check_all(&programs, |lowered, before, image, launch, waves| {
         let code = compiled.code(&lowered.hlsl, PROFILE).unwrap();
-        run(&gpu, &root, &code, before, image, launch, waves)
+        run(&gpu, &root, &code, before, image, None, launch, waves)
     });
 }
 
@@ -153,7 +159,7 @@ fn every_fetch_leaves_each_wave_as_the_interpreter_does() {
     let mut compiled = Compiled::default();
     corpus::check_fetching(|lowered, before, image, launch, waves| {
         let code = compiled.code(&lowered.hlsl, PROFILE).unwrap();
-        run(&gpu, &root, &code, before, image, launch, waves)
+        run(&gpu, &root, &code, before, image, None, launch, waves)
     });
 }
 
@@ -167,8 +173,80 @@ fn a_pixels_helper_lanes_leave_each_wave_as_the_interpreter_does() {
     let mut compiled = Compiled::default();
     corpus::check_helpers(|lowered, before, image, launch, waves| {
         let code = compiled.code(&lowered.hlsl, PROFILE).unwrap();
-        run(&gpu, &root, &code, before, image, launch, waves)
+        run(&gpu, &root, &code, before, image, None, launch, waves)
     });
+}
+
+#[test]
+fn a_load_reads_the_first_region_where_it_gives_the_address_else_the_second() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let root = root_signature(&gpu);
+    // s_mov_b32 s3, 0, then s_load_dword s4, s[2:3], 0x0: a 32-bit
+    // address, widened against each region's base.
+    let program = [0xbe83_0380, 0xf400_0101, 0xfa00_0000, 0xbf81_0000];
+    let lowered = lower(&program, corpus::STEP_LIMIT);
+    // The regions' low halves overlap at 0x8..0x10, so an address there
+    // is given by both.
+    let first = [10, 11, 12, 13];
+    let second = [20, 21, 22, 23];
+    let regions = [
+        Region {
+            base: 0x1_0000_0000,
+            dwords: first.len() as u32,
+        },
+        Region {
+            base: 0x2_0000_0008,
+            dwords: second.len() as u32,
+        },
+    ];
+    // By the address in s2: what s4 loads, or `None` for a stopped wave.
+    let cases = [
+        (0x0, Some(10)),  // the first region only
+        (0x14, Some(23)), // the second region only
+        (0x8, Some(12)),  // both: the first wins
+        (0x40, None),     // neither: the lane stops
+    ];
+    let worlds: Vec<Wave64> = cases
+        .iter()
+        .map(|&(address, _)| {
+            let mut wave = Wave64::new();
+            wave.sgprs[2] = address;
+            wave
+        })
+        .collect();
+    let before: Vec<u32> = worlds
+        .iter()
+        .flat_map(|wave| lowered.layout.store(wave))
+        .collect();
+    let launch = lowered.layout.launch(&Wave64::new(), regions, None, None);
+    let code = compile(&lowered.hlsl, PROFILE).unwrap();
+    let after = run(
+        &gpu,
+        &root,
+        &code,
+        &before,
+        &first,
+        Some(&second),
+        &launch,
+        worlds.len(),
+    );
+    let tally = HatchTally::new();
+    let states = after.chunks_exact(lowered.layout.wave_dwords());
+    for ((address, loaded), (world, state)) in cases.iter().zip(worlds.iter().zip(states)) {
+        let outcome = lowered.outcome(state, &tally);
+        let mut wave = world.clone();
+        lowered.layout.load(state, &mut wave);
+        match loaded {
+            Some(value) => {
+                assert!(outcome.is_ok(), "{address:#x}: {outcome:?}");
+                assert_eq!(wave.sgprs[4], *value, "{address:#x}");
+            }
+            None => assert!(outcome.is_err(), "{address:#x}: the lane stops"),
+        }
+    }
 }
 
 /// Each source a test has compiled, by profile, with what the compiler
@@ -261,12 +339,14 @@ fn root_signature(gpu: &GpuContext) -> ID3D12RootSignature {
     let range = anaconda_d3d12::gpu::draw::image_range();
     let mut image = anaconda_d3d12::gpu::draw::image_table(&range);
     image.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    // In the order of WAVES, MEMORY and LAUNCH, then the image.
+    // In the order of WAVES, MEMORY and LAUNCH, then the image, then
+    // MEMORY1.
     let parameters = [
         parameter(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
         parameter(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
         parameter(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
         image,
+        parameter(D3D12_ROOT_PARAMETER_TYPE_SRV, MEMORY1_REGISTER.into()),
     ];
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: parameters.len() as u32,
@@ -303,15 +383,18 @@ fn pipeline(gpu: &GpuContext, root: &ID3D12RootSignature, code: &ID3DBlob) -> ID
 }
 
 /// Runs a lowered shader's compiled `code` on the `waves` waves of
-/// `before`, one thread a wave, with the memory `image` and the `launch`
+/// `before`, one thread a wave, with the memory `image`, the second
+/// region's `image1` (with none, `image` is bound again) and the `launch`
 /// block, and gives their states back: uploaded, run in place, and read
 /// back.
+#[allow(clippy::too_many_arguments)]
 fn run(
     gpu: &GpuContext,
     root: &ID3D12RootSignature,
     code: &ID3DBlob,
     before: &[u32],
     image: &[u32],
+    image1: Option<&[u32]>,
     launch: &[u32],
     waves: usize,
 ) -> Vec<u32> {
@@ -329,6 +412,7 @@ fn run(
     let upload = uploaded(device, before);
     // The shader reads the memory where it was uploaded.
     let memory = uploaded(device, image);
+    let memory1 = image1.map_or_else(|| memory.clone(), |image1| uploaded(device, image1));
     let launch = uploaded(device, launch);
     let mut desc = buffer_desc(bytes as u64);
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -360,6 +444,7 @@ fn run(
         list.SetComputeRootUnorderedAccessView(WAVES, states.GetGPUVirtualAddress());
         list.SetComputeRootShaderResourceView(MEMORY, memory.GetGPUVirtualAddress());
         list.SetComputeRootShaderResourceView(LAUNCH, launch.GetGPUVirtualAddress());
+        list.SetComputeRootShaderResourceView(MEMORY1, memory1.GetGPUVirtualAddress());
         list.Dispatch(waves as u32, 1, 1);
         list.ResourceBarrier(&[transition(
             &states,

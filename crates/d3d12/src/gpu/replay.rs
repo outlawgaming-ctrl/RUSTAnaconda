@@ -22,7 +22,8 @@ use super::blit::{buffer_desc, committed, transition};
 use super::commands::Commands;
 use super::context::GpuContext;
 use super::draw::{
-    GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT,
+    GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT, MEMORY1_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT,
+    VERTEX_STOPS_ROOT,
 };
 use super::event::Event;
 use anaconda_memory::list::barrier::{
@@ -142,7 +143,8 @@ const REPLAY_SLOTS: usize = 1;
 ///   needs, and its formats are the views';
 /// - [`Pipeline::root`] has the layout of
 ///   [`draw::root_signature`](super::draw::root_signature), since the
-///   replayer binds by [`MEMORY_ROOT`] to [`GEOMETRY_STOPS_ROOT`], and each
+///   replayer binds by [`MEMORY_ROOT`] to [`GEOMETRY_STOPS_ROOT`] and
+///   [`MEMORY1_ROOT`], and each
 ///   of [`Arguments`]' addresses is a buffer of the kind that parameter
 ///   takes;
 /// - each resource [`Resolve::resource`] names ([`Held::Made`]) is, at the
@@ -347,14 +349,19 @@ pub struct Pipeline {
     pub waited: bool,
 }
 
-/// The GPU addresses of the buffers behind the five parameters of
+/// The GPU addresses of the buffers behind the parameters of
 /// [`draw::root_signature`](super::draw::root_signature).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Arguments {
-    /// The one region of title memory the draw reads, its dwords raw,
+    /// The first region of title memory the draw reads, its dwords raw,
     /// read at [`MEMORY_ROOT`]: an address in the buffer placed over that
     /// region's allocation (`TitleHeaps::use_at`).
     pub memory: u64,
+    /// The second region, as `memory`, read at [`MEMORY1_ROOT`]: a
+    /// descriptor table's. With none it is `memory` again (a root SRV
+    /// cannot be null), and the launch block gives it 0 dwords, so no read
+    /// reaches it.
+    pub memory1: u64,
     /// The launch block (`anaconda_shader::Layout::launch`), read at
     /// [`LAUNCH_ROOT`]: its tail says which console addresses `memory`
     /// holds and how many dwords.
@@ -1089,6 +1096,7 @@ impl Recorder<'_> {
             list.SetPipelineState(&pipeline.state);
             list.SetGraphicsRootShaderResourceView(MEMORY_ROOT, arguments.memory);
             list.SetGraphicsRootShaderResourceView(LAUNCH_ROOT, arguments.launch);
+            list.SetGraphicsRootShaderResourceView(MEMORY1_ROOT, arguments.memory1);
             list.SetGraphicsRootUnorderedAccessView(VERTEX_STOPS_ROOT, arguments.vertex_stops);
             list.SetGraphicsRootUnorderedAccessView(PIXEL_STOPS_ROOT, arguments.pixel_stops);
             list.SetGraphicsRootUnorderedAccessView(GEOMETRY_STOPS_ROOT, arguments.geometry_stops);

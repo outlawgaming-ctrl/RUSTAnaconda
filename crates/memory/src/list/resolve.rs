@@ -155,14 +155,41 @@ pub fn memory_address(view: Option<u64>, fetched: Option<&VertexBuffer>) -> Opti
     view.or(fetched.map(|buffer| buffer.address))
 }
 
+/// The title address whose region a draw's waves are given as their
+/// second memory region (`memory1`): the handle of the first descriptor
+/// table its launch map names, in launch order, when that table is
+/// bound, else `None`. A table's SGPR holds only the low half of the
+/// handle, and the descriptors read through it point back at the first
+/// region, so a wave reading both needs the table's region too.
+pub fn table_address(launch: &Launch, draw: &Draw) -> Option<u64> {
+    launch.sources.iter().find_map(|source| match source.kind {
+        SourceKind::Table { parameter } => draw.tables.get(&u32::from(parameter)).copied(),
+        _ => None,
+    })
+}
+
+/// Whether a wave reading the table at `handle` by its low half, which is
+/// all its SGPR holds ([`launch_sgprs`]), is served a dword of the first
+/// region, `len` bytes from `base`, other than the table's: the low half
+/// widened against `base` (`anaconda_wave::memory::widened`) lies in the
+/// region and the handle does not. A wave is given the first region
+/// before the second, so such a read would take the wrong dword silently.
+// shortcut: only the handle's own address is checked, not the table's
+// later descriptors; check the table's whole span when its size is known.
+pub fn table_shadowed(handle: u64, base: u64, len: u64) -> bool {
+    let inside = |address: u64| address.wrapping_sub(base) < len;
+    !inside(handle) && inside(widened(u64::from(handle as u32), base))
+}
+
 /// [`Unresolved::FetchRegion`] when a root view at `view` chose the
-/// draw's memory region, opened as `len` bytes from `base`, and the bytes
-/// of `buffer`, `[address, address + size)`, are not all inside it
-/// (design vertex-fetch.md F7: one region a draw). With no root view the
-/// region was opened at the buffer itself, so nothing is refused here; a
-/// read past that region stops its lane.
-// shortcut: one region a draw; the shader resources plan's region slots
-// (its PR 9) remove this refusal.
+/// draw's first memory region, opened as `len` bytes from `base`, and the
+/// bytes of `buffer`, `[address, address + size)`, are not all inside it
+/// (design vertex-fetch.md F7). With no root view the region was opened
+/// at the buffer itself, so nothing is refused here; a read past that
+/// region stops its lane.
+// shortcut: the buffer must lie in the first region, though a draw now has
+// two (the second a table's, [`table_address`]); the shader resources
+// plan's region slots (its PR 9) remove this refusal.
 pub fn region_refusal(
     view: Option<u64>,
     buffer: &VertexBuffer,
@@ -941,6 +968,53 @@ mod tests {
         assert_eq!(
             launch_sgprs(&launch, &d),
             Ok((vec![(8, 0x1000), (9, 0), (10, 0x2e7f_0020)], Some(0x1000)))
+        );
+    }
+
+    #[test]
+    fn the_second_region_is_at_the_first_bound_table_in_launch_order() {
+        let table = |first, parameter| Source {
+            first,
+            kind: SourceKind::Table { parameter },
+        };
+        let launch = Launch {
+            sources: vec![view_at(8, 0), table(10, 3), table(11, 1)],
+            prim_mask_sgpr: 12,
+        };
+        let mut d = draw(Vec::new(), None);
+        assert_eq!(table_address(&launch, &d), None, "no table bound");
+        d.tables.insert(1, 0x1_2f54_e1a0);
+        // The first table named is not bound, so the next one is taken.
+        assert_eq!(table_address(&launch, &d), Some(0x1_2f54_e1a0));
+        d.tables.insert(3, 0x1_2e7f_0000);
+        assert_eq!(
+            table_address(&launch, &d),
+            Some(0x1_2e7f_0000),
+            "launch order"
+        );
+        let no_table = Launch {
+            sources: vec![view_at(8, 0)],
+            prim_mask_sgpr: 10,
+        };
+        assert_eq!(table_address(&no_table, &d), None, "the map names none");
+    }
+
+    #[test]
+    fn a_table_whose_low_half_lands_in_the_first_region_is_shadowed() {
+        let (base, len) = (0x1_0000_0000, 0x2000_0000);
+        // Another allocation whose low half widens into the first region.
+        assert!(table_shadowed(0x2_1000_0100, base, len));
+        assert!(
+            !table_shadowed(0x1_1000_0100, base, len),
+            "inside the first region: the read is the table's own"
+        );
+        assert!(
+            !table_shadowed(0x2_3000_0000, base, len),
+            "the low half widens past the region's end"
+        );
+        assert!(
+            !table_shadowed(0x2_1000_0100, base, 0),
+            "an empty first region gives nothing"
         );
     }
 
