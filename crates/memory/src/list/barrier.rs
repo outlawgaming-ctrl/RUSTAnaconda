@@ -79,9 +79,10 @@ pub fn buffer_resource(bytes: &[u8]) -> Option<u64> {
         .filter(|&r| r != 0)
 }
 
-/// The group count served: every call run 86 and run 88 logged passes
-/// exactly one.
-pub const GROUPS_SERVED: u32 = 1;
+/// The most groups one served call passes. Run 86 and run 88 logged one
+/// a call; run 157 logged calls of two (a buffer group, then a texture
+/// group), unserved then, which put every resource out of step.
+pub const GROUPS_MAX: u32 = 4;
 
 /// The most texture barriers one served group holds. It bounds the copy;
 /// each record is checked on its own, so the cap adds no new form. Run 86
