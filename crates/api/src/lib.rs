@@ -81,11 +81,8 @@ mod xmem;
 /// PC's processors, so its worker counts and affinity masks fit them. The
 /// thread functions work on the handles the served `CreateThread` gives,
 /// and the file functions, which only read, on the handles the served
-/// `CreateFileW` and storage file open give (step 8). `VirtualFree` works
-/// on the reserves the served `XMemVirtualAlloc` makes, placeholders
-/// included.
-// shortcut: a free of GPU-visible memory is not told to the run's GPU
-// memory; untrack it when step 2 frees resources.
+/// `CreateFileW` and storage file open give (step 8). `VirtualFree` is not
+/// forwarded: `xmem` serves it, telling the run's GPU memory first.
 const KERNEL: &[&str] = &[
     "AcquireSRWLockExclusive",
     "AcquireSRWLockShared",
@@ -167,7 +164,6 @@ const KERNEL: &[&str] = &[
     "TryAcquireSRWLockExclusive",
     "TryAcquireSRWLockShared",
     "TryEnterCriticalSection",
-    "VirtualFree",
     "WaitForMultipleObjects",
     "WaitForMultipleObjectsEx",
     "WaitForSingleObject",

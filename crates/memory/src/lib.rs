@@ -69,6 +69,16 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
     /// resource, mapped in the run's address map, or says why not.
     fn commit(&self, address: u64, len: u64) -> Result<(), String>;
 
+    /// Lets go of the title memory about to be freed, decommitted or
+    /// unmapped: the `len` bytes at `address`, or with `len` 0 the whole
+    /// allocation that starts there, as the host's `VirtualFree` takes them
+    /// ([`freed`]). Called before the host frees them, so no GPU resource
+    /// stays over pages that are gone and a later commit there is mapped
+    /// afresh.
+    fn release(&self, address: u64, len: u64) {
+        let _ = (address, len);
+    }
+
     /// The base and length of the committed region that holds `address`,
     /// for the log; `None` when no commit holds it or this GPU tracks
     /// none. Opens nothing.
@@ -263,6 +273,38 @@ impl AddressMap {
     }
 }
 
+/// What freeing title memory does to one committed region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Freed {
+    /// None of its bytes go.
+    Untouched,
+    /// Some go: the region stays, but nothing may stay open over it.
+    Part,
+    /// All of it goes.
+    Whole,
+}
+
+/// What freeing the `len` bytes at `address` does to the committed
+/// `region`. `len` 0 frees the whole allocation that starts at `address`,
+/// as the host's `VirtualFree` takes a size of 0.
+pub fn freed(region: Range<u64>, address: u64, len: u64) -> Freed {
+    if len == 0 {
+        return if region.start == address {
+            Freed::Whole
+        } else {
+            Freed::Untouched
+        };
+    }
+    let end = address.saturating_add(len);
+    if end <= region.start || region.end <= address {
+        Freed::Untouched
+    } else if address <= region.start && region.end <= end {
+        Freed::Whole
+    } else {
+        Freed::Part
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,5 +415,25 @@ mod tests {
         assert_eq!(map.find(0x10_0000), None);
         map.map(0x10_0000, PAGE, B, 0).unwrap();
         assert_eq!(map.find(0x10_0000).unwrap().resource, B);
+    }
+
+    #[test]
+    fn freeing_memory_touches_the_regions_it_covers() {
+        let region = 0x10_0000..0x10_4000;
+        // A size of 0 frees the whole allocation at its start, only there.
+        assert_eq!(freed(region.clone(), 0x10_0000, 0), Freed::Whole);
+        assert_eq!(freed(region.clone(), 0x10_1000, 0), Freed::Untouched);
+        // Exactly, and from around it.
+        assert_eq!(freed(region.clone(), 0x10_0000, 4 * PAGE), Freed::Whole);
+        assert_eq!(freed(region.clone(), 0xf_0000, 0x20_0000), Freed::Whole);
+        // Its head, its tail and a page inside.
+        assert_eq!(freed(region.clone(), 0xf_f000, 2 * PAGE), Freed::Part);
+        assert_eq!(freed(region.clone(), 0x10_3000, 2 * PAGE), Freed::Part);
+        assert_eq!(freed(region.clone(), 0x10_1000, PAGE), Freed::Part);
+        // Touching it on either side frees none of it.
+        assert_eq!(freed(region.clone(), 0xf_f000, PAGE), Freed::Untouched);
+        assert_eq!(freed(region.clone(), 0x10_4000, PAGE), Freed::Untouched);
+        // A size that runs past the address space still frees to its end.
+        assert_eq!(freed(region, 0x10_2000, u64::MAX), Freed::Part);
     }
 }
