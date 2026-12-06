@@ -319,16 +319,19 @@ run();
 ///
 /// Each instruction is a function of its own (`at_` and its dword), which
 /// gives where the wave goes next and whether it stops, and a case only
-/// takes that pair. The switch is marked `[branch]`: left to choose, FXC
-/// tries to flatten it and fails ("internal error: l-value expected") on
-/// programs with several conditional branches, and on an assignment from
-/// inside a block of a case to a variable the loop carries.
+/// takes that pair. The switch is marked `[forcecase]`, a switch in the
+/// compiled code. Left to choose, FXC tries to flatten it and fails
+/// ("internal error: l-value expected") on programs with several
+/// conditional branches, and on an assignment from inside a block of a case
+/// to a variable the loop carries. Marked `[branch]`, a chain of ifs, it
+/// took FXC 114 s to over 200 s on programs with two lane loops in a row
+/// (`v_cmpx` then `exp`; the vertex fetch then `v_mov_b32`), in every form,
+/// and with optimisation off still 32 s; `[forcecase]` compiles them in
+/// under a second (fxc.exe on CI, 2026-12-06).
 ///
 /// The loop is marked `[fastopt]`, which keeps FXC from unrolling it. With
-/// no mark, FXC unrolled the step limit's turns of one short program lowered
-/// for one lane (`v_cmpx` then `exp`) and took 136 s over it on CI. With
-/// `[loop]`, it refuses that program ("can't unroll loops marked with
-/// loop attribute").
+/// `[loop]`, FXC refuses the `v_cmpx` then `exp` program ("can't unroll
+/// loops marked with loop attribute").
 const RUN_START: &str = "
 void run()
 {
@@ -345,7 +348,7 @@ else
 {
 steps++;
 uint2 next = uint2(pc, NO_CASE);
-[branch] switch (pc)
+[forcecase] switch (pc)
 {
 ";
 
