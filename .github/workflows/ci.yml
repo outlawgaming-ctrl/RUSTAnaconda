@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+# A new push to a pull request cancels the run of the commit it replaces;
+# each push to main has a group of its own and always runs to the end.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -12,6 +17,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      # Dependencies' builds only: the workspace's crates are built fresh.
+      - uses: Swatinem/rust-cache@v2
       # Unit tests of the pull request data check (Python standard library).
       - run: python3 -I tools/pr-check/test_pr_check.py
       - run: cargo fmt --check
@@ -20,6 +27,9 @@ jobs:
   windows:
     # The console's platform is Windows-shaped; the host will be too.
     runs-on: windows-latest
+    # A normal run takes minutes; one past this is a bug to fix
+    # (a shader the compiler takes an hour over), not to wait for.
+    timeout-minutes: 30
     env:
       # WARP is on every Windows: a D3D12 test that cannot make its device
       # fails here instead of passing by skipping.
@@ -27,4 +37,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --no-fail-fast
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      # The same tests as cargo test, each in a process of its own: the
+      # WARP tests of one process take turns at its one device, those of
+      # several run side by side (.config/nextest.toml).
+      - run: cargo nextest run --no-fail-fast
+      # nextest runs no doc tests.
+      - run: cargo test --doc --no-fail-fast

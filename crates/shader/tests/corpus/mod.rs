@@ -905,20 +905,20 @@ pub fn fetch_outcomes() -> Vec<Result<(), Refusal>> {
 pub trait Run: FnMut(&Lowered, &[u32], &[u32], &[u32], usize) -> Vec<u32> {}
 impl<F: FnMut(&Lowered, &[u32], &[u32], &[u32], usize) -> Vec<u32>> Run for F {}
 
-/// Runs every program on every world, on the interpreter and as a lowered
-/// shader, and compares all a wave holds and how its run ended: the whole
-/// waves in the wave form, then lanes alone in the form of one lane.
+/// Runs each of `programs` on every world, on the interpreter and as a
+/// lowered shader, and compares all a wave holds and how its run ended: the
+/// whole waves in the wave form, then lanes alone in the form of one lane.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn check_all(mut run: impl Run) {
+pub fn check_all(programs: &[Vec<u32>], mut run: impl Run) {
     let (whole, alone) = (worlds(), lone_worlds());
     let memory = memory();
     let image = memory_image(&memory);
     let region = Region::of(&memory);
-    for program in programs() {
-        let wave_form = lower(&program, STEP_LIMIT);
-        check(&wave_form, &program, &whole, &image, region, None, &mut run);
-        let lane_form = lower_lane(&program, STEP_LIMIT);
-        check(&lane_form, &program, &alone, &image, region, None, &mut run);
+    for program in programs {
+        let wave_form = lower(program, STEP_LIMIT);
+        check(&wave_form, program, &whole, &image, region, None, &mut run);
+        let lane_form = lower_lane(program, STEP_LIMIT);
+        check(&lane_form, program, &alone, &image, region, None, &mut run);
     }
 }
 
