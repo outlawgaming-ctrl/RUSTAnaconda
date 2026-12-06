@@ -32,7 +32,9 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12Device3, ID3D12Heap, ID3D12Resource,
     D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, D3D12_RESOURCE_STATE_COMMON,
 };
-use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
+use windows::Win32::System::Memory::{
+    VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS,
+};
 
 /// A heap over title memory and the buffer that spans it.
 pub struct TitleMemory {
@@ -196,12 +198,11 @@ impl Region {
             // shortcut: a reserve committed in parts reaches the GPU only
             // once all of it is committed; open the committed run alone
             // (OpenExistingHeapFromAddress1) when a title needs that.
-            let (len, committed) = allocation(self.base)?;
-            if committed < len {
+            if !readable(self.base, self.len) {
                 return Err(format!(
-                    "only {committed:#x} of the {len:#x} bytes at {:#x} are committed; \
+                    "the {:#x} bytes at {:#x} are not all committed and readable; \
                      a heap opens over a wholly committed allocation only",
-                    self.base
+                    self.len, self.base
                 ));
             }
             // SAFETY: the base of a whole allocation, checked at commit,
@@ -358,7 +359,7 @@ impl GpuMemory for TitleHeaps {
             .cast::<ID3D12Device3>()
             .map_err(|e| format!("the device cannot open heaps over existing memory: {e}"))?;
         let base = allocation_base(address)?;
-        let (len, _) = allocation(base)?;
+        let len = allocation_len(base)?;
         let mut held = self.held.lock().unwrap();
         if let Some(region) = held.regions.get(&base) {
             // An allocation keeps its size; another size means a free was
@@ -481,11 +482,9 @@ fn allocation_base(address: u64) -> Result<u64, String> {
 }
 
 /// The bytes of the whole allocation that starts at `address`, as the heap
-/// opened over it spans (every run of pages that shares its base), and how
-/// many of them are committed.
-fn allocation(address: u64) -> Result<(u64, u64), String> {
+/// opened over it spans: every run of pages that shares its base.
+fn allocation_len(address: u64) -> Result<u64, String> {
     let mut len = 0u64;
-    let mut committed = 0u64;
     loop {
         let at = address.wrapping_add(len) as *const c_void;
         let mut info = MEMORY_BASIC_INFORMATION::default();
@@ -496,9 +495,6 @@ fn allocation(address: u64) -> Result<(u64, u64), String> {
             break;
         }
         len += info.RegionSize as u64;
-        if info.State == MEM_COMMIT {
-            committed += info.RegionSize as u64;
-        }
     }
     if len == 0 {
         // A heap opens over a whole allocation, never part of one.
@@ -506,5 +502,36 @@ fn allocation(address: u64) -> Result<(u64, u64), String> {
             "no allocation starts at {address:#x}; only whole allocations open in place"
         ));
     }
-    Ok((len, committed))
+    Ok(len)
+}
+
+/// Whether every page of the `len` bytes at `address` is committed and
+/// readable by the CPU (not `PAGE_NOACCESS` or `PAGE_GUARD`): a held region
+/// is a whole allocation, which may hold pages only reserved.
+pub fn readable(address: u64, len: u64) -> bool {
+    let Some(end) = address.checked_add(len) else {
+        return false;
+    };
+    let mut at = address;
+    while at < end {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: a query only; `info` outlives the call.
+        let got = unsafe {
+            VirtualQuery(
+                Some(at as *const c_void),
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        let unreadable = PAGE_NOACCESS.0 | PAGE_GUARD.0;
+        if got == 0 || info.State != MEM_COMMIT || info.Protect.0 & unreadable != 0 {
+            return false;
+        }
+        match (info.BaseAddress as u64).checked_add(info.RegionSize as u64) {
+            Some(next) => at = next,
+            // The run reaches the top of the address space, past `end`.
+            None => return true,
+        }
+    }
+    true
 }

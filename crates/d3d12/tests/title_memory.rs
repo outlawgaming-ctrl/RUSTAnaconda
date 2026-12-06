@@ -12,7 +12,7 @@
 
 use anaconda_d3d12::gpu::blit::{buffer_desc, committed};
 use anaconda_d3d12::gpu::event::Event;
-use anaconda_d3d12::gpu::title_memory::{TitleHeaps, TitleMemory};
+use anaconda_d3d12::gpu::title_memory::{readable, TitleHeaps, TitleMemory};
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext, Opening};
 use anaconda_harness::require_gpu;
 use anaconda_measure::memory::host_rss;
@@ -28,9 +28,9 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile3, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
-    MEMORY_MAPPED_VIEW_ADDRESS, MEM_COMMIT, MEM_DECOMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
-    MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, PAGE_READWRITE,
-    SEC_COMMIT,
+    VirtualProtect, MEMORY_MAPPED_VIEW_ADDRESS, MEM_COMMIT, MEM_DECOMMIT, MEM_PRESERVE_PLACEHOLDER,
+    MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
+    PAGE_PROTECTION_FLAGS, PAGE_READWRITE, SEC_COMMIT,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 
@@ -341,6 +341,48 @@ fn a_commit_inside_a_reserve_maps_its_whole_allocation() {
     let read = gpu_read_at(&gpu, &buffer, offset, PAGE);
     assert_eq!(read, &bytes[..], "the GPU did not read the committed page");
     drop((buffer, heaps));
+    // SAFETY: the reserve made above, no longer used.
+    unsafe { VirtualFree(reserve, 0, MEM_RELEASE) }.unwrap();
+}
+
+#[test]
+fn only_committed_readable_pages_are_readable() {
+    // SAFETY: a fresh reserve, released below.
+    let reserve = unsafe { VirtualAlloc(None, 4 * PAGE, MEM_RESERVE, PAGE_READWRITE) };
+    assert!(!reserve.is_null());
+    let base = reserve as u64;
+    let page = PAGE as u64;
+    // SAFETY: the middle two pages of the reserve above.
+    let inside = unsafe {
+        VirtualAlloc(
+            Some(reserve.wrapping_byte_add(PAGE)),
+            2 * PAGE,
+            MEM_COMMIT,
+            PAGE_READWRITE,
+        )
+    };
+    assert!(!inside.is_null());
+    assert!(readable(base + page, 2 * page));
+    assert!(readable(base + page + 5, 0));
+    // Into a reserved page on either side.
+    assert!(!readable(base, 2 * page));
+    assert!(!readable(base + 2 * page, 2 * page));
+    // A committed page the CPU may not read.
+    let mut old = PAGE_PROTECTION_FLAGS::default();
+    // SAFETY: the last committed page above.
+    unsafe {
+        VirtualProtect(
+            inside.wrapping_byte_add(PAGE),
+            PAGE,
+            PAGE_NOACCESS,
+            &mut old,
+        )
+    }
+    .unwrap();
+    assert!(!readable(base + page, 2 * page));
+    assert!(readable(base + page, page));
+    // A range past the top of the address space.
+    assert!(!readable(u64::MAX - 1, 4));
     // SAFETY: the reserve made above, no longer used.
     unsafe { VirtualFree(reserve, 0, MEM_RELEASE) }.unwrap();
 }
