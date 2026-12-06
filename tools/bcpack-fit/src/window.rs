@@ -151,6 +151,18 @@ pub fn blocks(lanes: &LaneOutput) -> Vec<Block> {
         .collect()
 }
 
+/// Per slot with a seed: the blocks of code 3 with another code that are
+/// equal at the seed's differences, which such a block almost never is
+/// (none: no block rules the seed out); None without a seed.
+pub fn seed_ruled_out(p1: &Pass1, seed: &Window) -> Vec<Option<u64>> {
+    (0..WINDOW_SLOTS)
+        .map(|s| {
+            let k = pack(seed_delta(&seed.slots[s]));
+            seed.fitted[s].then(|| p1.counts(s, &[0, 1], k)[1])
+        })
+        .collect()
+}
+
 /// Pass 1: the order of table-free blocks, and the slots' difference votes.
 pub struct Pass1 {
     /// Per set of codes: table-free blocks with c0 > c1, c0 == c1, c0 < c1.
