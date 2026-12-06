@@ -277,7 +277,9 @@ impl ApplicationHandler for App {
                 f64::from(c.width),
                 f64::from(c.height),
             ))
-            .with_fullscreen(fullscreen);
+            .with_fullscreen(fullscreen)
+            // Opened behind the owner's work: a run never takes focus.
+            .with_active(false);
         match ev.create_window(attrs) {
             Ok(w) => {
                 self.window = Some(Arc::new(w));

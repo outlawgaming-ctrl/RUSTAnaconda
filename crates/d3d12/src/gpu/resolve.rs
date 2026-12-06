@@ -186,6 +186,10 @@ struct Inner {
     /// were.
     probes_left: u64,
     probed: u64,
+    /// The descriptions probed so far: each is probed once, so the probes
+    /// reach past the first frame's draws (run 167 spent all eight on
+    /// descriptions 3 and 47486 before any scene draw).
+    probed_descriptions: HashSet<usize>,
     /// While draws are still probed: the base address the last filled
     /// draw's T# names and whether its texture was written, for its probe.
     last_image: Option<(u64, bool)>,
@@ -341,6 +345,7 @@ impl DrawResolver {
                 srvs: HashMap::new(),
                 probes_left: 0,
                 probed: 0,
+                probed_descriptions: HashSet::new(),
                 last_image: None,
             }),
         })
@@ -356,7 +361,7 @@ impl DrawResolver {
         self.inner.lock().unwrap().fill = true;
     }
 
-    /// Probes the first `count` made draws (`ANACONDA_DRAW_PROBE`):
+    /// Probes the first made draw of each of the first `count` descriptions (`ANACONDA_DRAW_PROBE`):
     /// [`Resolve::probe`].
     pub fn probe_draws(&self, count: u64) {
         self.inner.lock().unwrap().probes_left = count;
@@ -1131,6 +1136,10 @@ impl Resolve for DrawResolver {
         let n = {
             let mut inner = self.inner.lock().unwrap();
             if inner.probes_left == 0 {
+                return None;
+            }
+            if !inner.probed_descriptions.insert(draw.description) {
+                inner.last_image = None;
                 return None;
             }
             inner.probes_left -= 1;
