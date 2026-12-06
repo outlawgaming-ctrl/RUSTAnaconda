@@ -26,9 +26,9 @@
 //!   fetches from, opened as `TitleHeaps::use_at` opens it; an address in
 //!   none refuses the draw ([`Unresolved::Memory`]). The wave sees it at
 //!   the low halves of its addresses, as the title's shaders address it
-//!   ([`anaconda_memory::list::resolve::low_window`]): the region header
-//!   and the vertex buffer header are written less the region's 4 GiB
-//!   window, and a region across two windows refuses the draw. With neither the
+//!   ([`anaconda_memory::list::resolve::low_window`]): the region header,
+//!   the vertex buffer header and the root view SGPRs are written less
+//!   the region's 4 GiB window, and a region across two windows refuses the draw. With neither the
 //!   launch block is bound as memory under a region of 0 dwords, so every
 //!   read stops its lane.
 //! - A draw whose pipeline's fetch plan is not its description's entries'
@@ -60,8 +60,8 @@ use anaconda_memory::list::barrier::{
 };
 use anaconda_memory::list::replay::{Barrier, Draw, Unresolved};
 use anaconda_memory::list::resolve::{
-    fetch_assumed_line, fetch_buffer, fetch_view, launch_sgprs, low_window, made_line,
-    memory_address, placeholder, region_refusal, resource_description, stops_reached,
+    fetch_assumed_line, fetch_buffer, fetch_view, launch_sgprs, low_window, lowered_views,
+    made_line, memory_address, placeholder, region_refusal, resource_description, stops_reached,
     target_refusal, vertex_line, DrawFacts,
 };
 use anaconda_memory::list::target::{
@@ -744,7 +744,7 @@ impl Resolve for DrawResolver {
                 return Err(Unresolved::LaunchSgprs);
             }
         };
-        let (sgprs, view) = launch_sgprs(launch, draw).inspect_err(|_| {
+        let (mut sgprs, view) = launch_sgprs(launch, draw).inspect_err(|_| {
             let line = format!(
                 "description {}: launch {launch} not filled from root views {:?}, constants {:?} and tables {:?}",
                 draw.description,
@@ -835,6 +835,7 @@ impl Resolve for DrawResolver {
             }
             _ => Vec::new(),
         };
+        lowered_views(launch, &mut sgprs, window);
         // Inside the region, so inside its window.
         let buffer = match &fetched {
             Some((_, buffer)) => Some(buffer.lowered(window).ok_or(Unresolved::Memory)?),

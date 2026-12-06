@@ -307,6 +307,28 @@ pub fn low_window(base: u64, len: u64) -> Option<u64> {
     (window(base) == window(last)).then_some(window(base))
 }
 
+/// `sgprs` from [`launch_sgprs`] with each root view's address at or
+/// above `window` taken down by it, so the wave reads it inside the
+/// window its memory is placed at ([`low_window`]); a view below it is
+/// outside the memory either way and kept as it is.
+pub fn lowered_views(launch: &Launch, sgprs: &mut [(u8, u32)], window: u64) {
+    let views = launch
+        .sources
+        .iter()
+        .filter(|s| matches!(s.kind, SourceKind::View { .. }));
+    for source in views {
+        let at = |sgpr: u8| sgprs.iter().position(|&(s, _)| s == sgpr);
+        let (Some(low), Some(high)) = (at(source.first), at(source.first + 1)) else {
+            continue;
+        };
+        let address = u64::from(sgprs[low].1) | u64::from(sgprs[high].1) << u32::BITS;
+        if let Some(lowered) = address.checked_sub(window) {
+            sgprs[low].1 = lowered as u32;
+            sgprs[high].1 = (lowered >> u32::BITS) as u32;
+        }
+    }
+}
+
 /// One line that says what `draw` is drawn on and over, for the log of a
 /// description's first made draw (design pixel-inputs-and-calls.md, PR A):
 /// each target's resource, format and size, the depth target, the
@@ -697,6 +719,36 @@ mod tests {
         assert_eq!(
             launch_sgprs(&launch, &d),
             Ok((vec![(8, 0x1000), (9, 0), (10, 0x2e7f_0020)], Some(0x1000)))
+        );
+    }
+
+    #[test]
+    fn root_views_are_lowered_into_the_window_and_nothing_else_is() {
+        let table = Source {
+            first: 10,
+            kind: SourceKind::Table { parameter: 1 },
+        };
+        let launch = Launch {
+            sources: vec![view_at(8, 0), table, view_at(12, 2)],
+            prim_mask_sgpr: 14,
+        };
+        let mut sgprs = vec![
+            (8, 0x2f00_0010),
+            (9, 1),
+            (10, 0x2e7f_0020),
+            (12, 0x40),
+            (13, 0),
+        ];
+        lowered_views(&launch, &mut sgprs, 0x1_0000_0000);
+        assert_eq!(
+            sgprs,
+            vec![
+                (8, 0x2f00_0010),
+                (9, 0),
+                (10, 0x2e7f_0020),
+                (12, 0x40),
+                (13, 0)
+            ]
         );
     }
 
