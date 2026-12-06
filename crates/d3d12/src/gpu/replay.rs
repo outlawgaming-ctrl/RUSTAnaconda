@@ -34,7 +34,7 @@ use anaconda_memory::list::replay::{
     refuse_all, replay, Barrier, Clear, Draw, Executed, Frame, Host, Made, Stale, Tally,
     Unresolved, STATE_REFUSED, VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
 };
-use anaconda_memory::list::resolve::{probe_points, texels_line, PROBE_POINTS};
+use anaconda_memory::list::resolve::{differing_texels, probe_points, texels_line, PROBE_POINTS};
 use anaconda_memory::list::target::Target;
 use anaconda_memory::list::{
     IndexBuffer, IndexFormat, Recording, Refusal, Topology, RENDER_TARGETS_MAX, VIEWPORTS_MAX,
@@ -56,7 +56,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_BOX, D3D12_BUFFER_BARRIER, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE,
     D3D12_HEAP_TYPE_READBACK, D3D12_INDEX_BUFFER_VIEW, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     D3D12_RANGE, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
-    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATES,
     D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST,
     D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_READ,
@@ -65,9 +65,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_UAV_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT, D3D12_TEXTURE_BARRIER,
     D3D12_TEXTURE_BARRIER_FLAG_DISCARD, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-    D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, D3D12_VIEWPORT,
-    D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE, D3D12_VIEWPORT_BOUNDS_MAX,
-    D3D12_VIEWPORT_BOUNDS_MIN,
+    D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE,
+    D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MIN,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8B8A8_TYPELESS,
@@ -310,20 +309,23 @@ struct Probed {
     n: u64,
     description: usize,
     what: String,
-    /// The texels, one at each [`PROBE_STEP`].
+    /// The texture's first subresource, whole.
     buffer: ID3D12Resource,
-    points: [(u32, u32); PROBE_POINTS],
-    /// Bytes of one texel.
-    texel_bytes: usize,
+    image: ProbedImage,
 }
 
-/// A probed texture's read-back buffer, its points and the bytes of a
-/// texel.
-type ProbeCopy = (ID3D12Resource, [(u32, u32); PROBE_POINTS], usize);
-
-/// Bytes between two probe texels in their read-back buffer: a placed
-/// footprint's alignment.
-const PROBE_STEP: u64 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
+/// The shape of a probed texture's read-back image.
+#[derive(Clone, Copy)]
+struct ProbedImage {
+    points: [(u32, u32); PROBE_POINTS],
+    width: u32,
+    height: u32,
+    row_pitch: usize,
+    /// Bytes of one texel.
+    texel_bytes: usize,
+    /// Bytes of the whole image.
+    total: usize,
+}
 
 /// What the host holds for the resource a recorded barrier names.
 pub enum Held {
@@ -772,7 +774,14 @@ unsafe fn record_copies(
 /// Logs a probed texture's texels, read from its buffer once the list
 /// that copied them has run. A buffer that does not map is logged.
 fn log_texels(probed: &Probed) {
-    let total = PROBE_STEP as usize * PROBE_POINTS;
+    let ProbedImage {
+        points,
+        width,
+        height,
+        row_pitch,
+        texel_bytes,
+        total,
+    } = probed.image;
     let all = D3D12_RANGE {
         Begin: 0,
         End: total,
@@ -789,17 +798,19 @@ fn log_texels(probed: &Probed) {
     }
     // SAFETY: the mapping holds `total` bytes until the unmap below.
     let bytes = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), total) };
-    let texels: Vec<((u32, u32), &[u8])> = probed
-        .points
+    let texels: Vec<((u32, u32), &[u8])> = points
         .iter()
-        .enumerate()
-        .map(|(i, &point)| {
-            let at = i * PROBE_STEP as usize;
-            let texel = bytes.get(at..at + probed.texel_bytes).unwrap_or(&[]);
-            (point, texel)
+        .map(|&(x, y)| {
+            let at = y as usize * row_pitch + x as usize * texel_bytes;
+            (x, y, bytes.get(at..at + texel_bytes).unwrap_or(&[]))
         })
+        .map(|(x, y, texel)| ((x, y), texel))
         .collect();
-    let line = texels_line(probed.n, probed.description, &probed.what, &texels);
+    let (differing, bounds) = differing_texels(bytes, width, height, row_pitch, texel_bytes);
+    let line = format!(
+        "{}; {differing} texels differ from (0, 0), in {bounds:?}",
+        texels_line(probed.n, probed.description, &probed.what, &texels)
+    );
     // SAFETY: mapped above.
     unsafe { probed.buffer.Unmap(0, None) };
     eprintln!("[graphics] replay: {line}");
@@ -859,13 +870,12 @@ impl Recorder<'_> {
         eprintln!("[graphics] replay: {}", probe.line);
         for (what, texture, state) in probe.textures {
             match self.probe_texture(list, &texture, state) {
-                Ok((buffer, points, texel_bytes)) => self.probes.push(Probed {
+                Ok((buffer, image)) => self.probes.push(Probed {
                     n: probe.n,
                     description: draw.description,
                     what,
                     buffer,
-                    points,
-                    texel_bytes,
+                    image,
                 }),
                 Err(e) => eprintln!(
                     "[graphics] replay: description {}: probe {}: {what} not read: {e}",
@@ -875,14 +885,14 @@ impl Recorder<'_> {
         }
     }
 
-    /// Records into `list` the copies of `texture`'s probe texels, in
+    /// Records into `list` the copy of `texture`'s first subresource, in
     /// `state` and left in it, into a new read-back buffer.
     fn probe_texture(
         &self,
         list: &ID3D12GraphicsCommandList,
         texture: &ID3D12Resource,
         state: D3D12_RESOURCE_STATES,
-    ) -> Result<ProbeCopy, String> {
+    ) -> Result<(ID3D12Resource, ProbedImage), String> {
         // SAFETY: a live texture.
         let desc = unsafe { texture.GetDesc() };
         if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 {
@@ -892,64 +902,56 @@ impl Recorder<'_> {
             ));
         }
         let points = probe_points(desc.Width, desc.Height);
-        // The footprint of one texel says its bytes and row pitch.
-        let one = D3D12_RESOURCE_DESC {
-            Alignment: 0,
-            Width: 1,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            ..desc
-        };
         let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-        let mut texel_bytes = 0u64;
+        let mut row_bytes = 0u64;
+        let mut total = 0u64;
         let device = self.gpu.device();
         // SAFETY: the description and out pointers outlive the call.
         unsafe {
             device.GetCopyableFootprints(
-                &one,
+                &desc,
                 0,
                 1,
                 0,
                 Some(&mut footprint),
                 None,
-                Some(&mut texel_bytes),
-                None,
+                Some(&mut row_bytes),
+                Some(&mut total),
             )
         };
         // A failed footprint leaves the total at u64::MAX.
-        if footprint.Footprint.Width == 0 || !(1..=PROBE_STEP).contains(&texel_bytes) {
+        let width = footprint.Footprint.Width;
+        let texel_bytes = if width == 0 {
+            0
+        } else {
+            row_bytes / u64::from(width)
+        };
+        if total == u64::MAX || texel_bytes == 0 || texel_bytes * u64::from(width) != row_bytes {
             return Err(format!(
-                "format {} has no one-texel footprint of at most {PROBE_STEP} bytes ({texel_bytes})",
+                "format {} has no whole-texel footprint ({row_bytes} bytes a row of {width})",
                 desc.Format.0
             ));
         }
         let buffer = committed(
             device,
             D3D12_HEAP_TYPE_READBACK,
-            &buffer_desc(PROBE_STEP * PROBE_POINTS as u64),
+            &buffer_desc(total),
             D3D12_RESOURCE_STATE_COPY_DEST,
             None,
         )?;
-        let regions = points.iter().enumerate().map(|(i, &(x, y))| {
-            let mut at = footprint;
-            at.Offset = i as u64 * PROBE_STEP;
-            let texel = D3D12_BOX {
-                left: x,
-                top: y,
-                front: 0,
-                right: x + 1,
-                bottom: y + 1,
-                back: 1,
-            };
-            (at, Some(texel))
-        });
-        let regions: Vec<_> = regions.collect();
         // SAFETY: the list is open; the texture is the resolver's, live
         // until `execute` returns and in `state` after the draw (see
         // `Resolve::probe`); the buffer is kept in `probes` past the wait.
-        unsafe { record_copies(list, texture, state, &buffer, &regions) };
-        Ok((buffer, points, texel_bytes as usize))
+        unsafe { record_copies(list, texture, state, &buffer, &[(footprint, None)]) };
+        let image = ProbedImage {
+            points,
+            width,
+            height: footprint.Footprint.Height,
+            row_pitch: footprint.Footprint.RowPitch as usize,
+            texel_bytes: texel_bytes as usize,
+            total: total as usize,
+        };
+        Ok((buffer, image))
     }
 }
 
