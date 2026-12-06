@@ -148,6 +148,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "Where frames are shown: a window, borderless full screen, or none (headless; the frame event runs on the clock).",
     },
     Switch {
+        name: "ANACONDA_INPUT_SCRIPT",
+        kind: Kind::Debug,
+        default: Default::Text(""),
+        doc: "Comma-separated BUTTON@FROM-TO presses, in seconds after the title creates its input object (e.g. A@20-20.5,DOWN@25-26; buttons A B MENU VIEW UP DOWN LEFT RIGHT): the gamepad reads those buttons as held, added to the PC controller and keyboard. Needs no focus, so a run in the background can press. A test driver standing in for a person. Empty: no scripted presses.",
+    },
+    Switch {
         name: "ANACONDA_WINDOW_FOCUS",
         kind: Kind::Setup,
         default: Default::Flag(false),
