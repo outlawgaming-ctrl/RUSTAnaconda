@@ -603,7 +603,15 @@ pub fn report(container: &[u8], surveyed: bool) -> (String, Vec<String>) {
         lowered.cost.instructions,
         stops_said(lowered.stops())
     );
-    let survey = surveyed.then(|| format!("survey: {place}{}", crate::survey(&shader.program)));
+    let survey = surveyed.then(|| {
+        // A record not taken is said on the evidence and draw lines. Only a
+        // vertex shader has a fetch to scan behind.
+        let vertex = shader.hardware_stage == VERTEX_STAGE;
+        let record = shader.evidence.input_record().ok().flatten();
+        let record = record.filter(|_| vertex);
+        let found = crate::survey_inputs(&shader.program, record.as_ref());
+        format!("survey: {place}{found}")
+    });
     let first_seen = survey.into_iter().chain([evidence_line(&shader)]);
     (line, first_seen.collect())
 }

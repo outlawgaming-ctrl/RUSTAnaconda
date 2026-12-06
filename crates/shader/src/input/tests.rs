@@ -799,3 +799,345 @@ fn an_element_on_a_second_slot_is_refused() {
     layout.iter_mut().for_each(|e| e.slot = 1);
     assert_eq!(plan_of(&layout).unwrap().inputs[0].slot, 1);
 }
+
+/// `s_swappc_b64 s[4:5], s[4:5]`: the call at dword 0 the scan is behind.
+const CALL: u32 = 0xbe84_2104;
+/// `s_mov_b32 s8, s4`: a read of the link pair's low dword.
+const READ_S4: u32 = 0xbe88_0304;
+/// `s_mov_b32 s5, 0`.
+const ZERO_S5: u32 = 0xbe85_0380;
+/// `s_mov_b32 s8, s5`.
+const READ_S5: u32 = 0xbe88_0305;
+/// `s_setpc_b64 s[8:9]`.
+const JUMP_S8: u32 = 0xbe80_2008;
+/// `s_movrels_b32 s8, s9`: a read of the SGPR s9 plus M0 names.
+const INDEXED_READ: u32 = 0xbe88_2e09;
+/// `s_cselect_b32 s8, s9, s10`: it reads SCC.
+const SELECT: u32 = 0x8508_0a09;
+/// `s_cmp_eq_u32 s8, s9`: it writes SCC.
+const COMPARE: u32 = 0xbf06_0908;
+/// `s_cbranch_scc1 1`.
+const SKIP_ONE: u32 = 0xbf85_0001;
+/// `s_cbranch_scc1 2`.
+const SKIP_TWO: u32 = 0xbf85_0002;
+/// `s_branch 1`.
+const JUMP_ONE: u32 = 0xbf82_0001;
+/// `v_mov_b32_e32 v1, 0`.
+const ZERO_V1: u32 = 0x7e02_0280;
+/// `v_mov_b32_e32 v20, v<n>` for VGPR `n`.
+const fn copy_to_v20(n: u32) -> u32 {
+    0x7e28_0300 | n
+}
+/// `v_exp_f32_e32 v0, v1`, which the interpreter refuses.
+const FLOAT_EXP: u32 = 0x7e00_4b01;
+/// `s_mov_b64 s[8:9], exec`.
+const READ_EXEC: u32 = 0xbe88_047e;
+/// `s_nop 0`.
+const NOP: u32 = 0xbf80_0000;
+/// `v_fmac_f32_e32 v7, v4, v5`: it adds v7 to the product.
+const FMAC_V7: u32 = 0x560e_0b04;
+/// `v_mov_b32_dpp v20, v4 row_shr:1 row_mask:0xf bank_mask:0xf`: lane 0
+/// of each row keeps v20.
+const DPP_SHIFT: [u32; 2] = [0x7e28_02fa, 0xff01_1104];
+/// The same with `bound_ctrl:1`: lane 0 of each row reads 0.
+const DPP_SHIFT_BOUND: [u32; 2] = [0x7e28_02fa, 0xff09_1104];
+/// `v_permlane16_b32 v20, v4, s8, s9`.
+const PERMUTE: [u32; 2] = [0xd777_0014, 0x0024_1104];
+/// The same with `op_sel:[1,0]` (`fi`).
+const PERMUTE_FI: [u32; 2] = [0xd777_0814, 0x0024_1104];
+/// `v_writelane_b32 v1, s8, 0`.
+const WRITE_LANE_V1: [u32; 2] = [0xd761_0001, 0x0001_0008];
+/// `s_cbranch_vccz 1`.
+const VCCZ_SKIP: u32 = 0xbf86_0001;
+/// `v_interp_p1_f32_e32 v20, v4, attr0.x`: it reads M0.
+const INTERP: u32 = 0xc850_0004;
+/// `s_mov_b32 s8, s0`.
+const READ_S0: u32 = 0xbe88_0300;
+/// `s_mov_b32 s8, s6`.
+const READ_S6: u32 = 0xbe88_0306;
+/// `s_mov_b32 s8, s1`.
+const READ_S1: u32 = 0xbe88_0301;
+/// `s_mov_b32 s1, 0`.
+const ZERO_S1: u32 = 0xbe81_0380;
+/// `s_cmov_b32 s1, s9`.
+const COPY_IF_S1: u32 = 0xbe81_0509;
+/// `s_mov_b64 s[0:1], 0` as the decoder shows it, with SDST 1: a
+/// misaligned tuple.
+const ZERO_S0_PAIR_MISALIGNED: u32 = 0xbe81_0480;
+/// `s_mov_b32 exec_lo, 0`.
+const ZERO_EXEC_LO: u32 = 0xbefe_0380;
+/// `buffer_load_dword v1, v4, s[8:11], 0 offen`: v1 is written.
+const LOAD_V1: [u32; 2] = [0xe030_1000, 0x8002_0104];
+/// `s_cbranch_scc1 65532`, from dword 4 back to dword 1.
+const BACK_TO_1: u32 = 0xbf85_fffc;
+/// `v_exp_f32_e32 v0, s4`, which the interpreter refuses.
+const FLOAT_EXP_S4: u32 = 0x7e00_4a04;
+/// `s_endpgm`.
+const ENDPGM: u32 = 0xbf81_0000;
+
+#[test]
+fn each_scanned_word_is_the_instruction_meant() {
+    use anaconda_rdna::{decode_wave, Wave};
+    for (word, text) in [
+        (CALL, "s_swappc_b64 s[4:5], s[4:5]"),
+        (READ_S4, "s_mov_b32 s8, s4"),
+        (ZERO_S5, "s_mov_b32 s5, 0"),
+        (READ_S5, "s_mov_b32 s8, s5"),
+        (JUMP_S8, "s_setpc_b64 s[8:9]"),
+        (INDEXED_READ, "s_movrels_b32 s8, s9"),
+        (SELECT, "s_cselect_b32 s8, s9, s10"),
+        (COMPARE, "s_cmp_eq_u32 s8, s9"),
+        (SKIP_ONE, "s_cbranch_scc1 1"),
+        (SKIP_TWO, "s_cbranch_scc1 2"),
+        (JUMP_ONE, "s_branch 1"),
+        (ZERO_V1, "v_mov_b32_e32 v1, 0"),
+        (copy_to_v20(7), "v_mov_b32_e32 v20, v7"),
+        (FLOAT_EXP, "v_exp_f32_e32 v0, v1"),
+        (READ_EXEC, "s_mov_b64 s[8:9], exec"),
+        (FMAC_V7, "v_fmac_f32_e32 v7, v4, v5"),
+        (VCCZ_SKIP, "s_cbranch_vccz 1"),
+        (INTERP, "v_interp_p1_f32_e32 v20, v4, attr0.x"),
+        (READ_S0, "s_mov_b32 s8, s0"),
+        (READ_S6, "s_mov_b32 s8, s6"),
+        (READ_S1, "s_mov_b32 s8, s1"),
+        (ZERO_S1, "s_mov_b32 s1, 0"),
+        (COPY_IF_S1, "s_cmov_b32 s1, s9"),
+        (ZERO_S0_PAIR_MISALIGNED, "s_mov_b64 s[0:1], 0"),
+        (ZERO_EXEC_LO, "s_mov_b32 exec_lo, 0"),
+        (BACK_TO_1, "s_cbranch_scc1 65532"),
+        (FLOAT_EXP_S4, "v_exp_f32_e32 v0, s4"),
+    ] {
+        let (inst, dwords) = decode_wave(&[word], 0, Wave::Wave64).unwrap();
+        assert_eq!((inst.to_string().as_str(), dwords), (text, 1));
+    }
+    for (words, text) in [
+        (
+            DPP_SHIFT,
+            "v_mov_b32_dpp v20, v4 row_shr:1 row_mask:0xf bank_mask:0xf",
+        ),
+        (
+            DPP_SHIFT_BOUND,
+            "v_mov_b32_dpp v20, v4 row_shr:1 row_mask:0xf bank_mask:0xf bound_ctrl:1",
+        ),
+        (PERMUTE, "v_permlane16_b32 v20, v4, s8, s9"),
+        (PERMUTE_FI, "v_permlane16_b32 v20, v4, s8, s9 op_sel:[1,0]"),
+        (WRITE_LANE_V1, "v_writelane_b32 v1, s8, 0"),
+        (LOAD_V1, "buffer_load_dword v1, v4, s[8:11], 0 offen"),
+    ] {
+        let (inst, dwords) = decode_wave(&words, 0, Wave::Wave64).unwrap();
+        assert_eq!((inst.to_string().as_str(), dwords), (text, 2));
+    }
+}
+
+/// The record of [`three`]: v4-v6, v8-v11 and v12-v13; v7 is a gap.
+fn three_record() -> InputRecord {
+    input_record(&record(&three()), VGPRS).unwrap().unwrap()
+}
+
+/// The scan behind the call of `program`, whose fetch hands back `record`.
+fn scanned(program: &[u32], record: &InputRecord) -> Option<BehindCall> {
+    let cases = crate::emit::reach(&mut crate::emit::Emitter::surveying(program));
+    behind_call(&cases, record)
+}
+
+/// The scan's result for `program`, with [`three_record`].
+fn scan(program: &[u32]) -> Result<(), InputRefusal> {
+    scanned(program, &three_record()).unwrap().result()
+}
+
+fn fetch_reads(registers: &[&str]) -> Result<(), InputRefusal> {
+    Err(InputRefusal::FetchReads {
+        registers: registers.iter().map(|r| r.to_string()).collect(),
+    })
+}
+
+#[test]
+fn a_read_of_the_link_pair_or_a_register_jump_is_link_read() {
+    let link_read = |at, mnemonic| Err(InputRefusal::LinkRead { at, mnemonic });
+    assert_eq!(scan(&[CALL, READ_S4, ENDPGM]), link_read(1, "s_mov_b32"));
+    // Stricter than the value: a read after a write refuses too.
+    assert_eq!(
+        scan(&[CALL, ZERO_S5, READ_S5, ENDPGM]),
+        link_read(2, "s_mov_b32")
+    );
+    assert_eq!(scan(&[CALL, JUMP_S8, ENDPGM]), link_read(1, "s_setpc_b64"));
+    // A write alone reads nothing.
+    assert_eq!(scan(&[CALL, ZERO_S5, ENDPGM]), Ok(()));
+}
+
+#[test]
+fn a_move_through_an_index_in_m0_is_link_unchecked() {
+    assert_eq!(
+        scan(&[CALL, INDEXED_READ, ENDPGM]),
+        Err(InputRefusal::LinkUnchecked {
+            at: 1,
+            mnemonic: "s_movrels_b32",
+        })
+    );
+}
+
+#[test]
+fn scc_read_before_a_compare_writes_it_is_fetch_reads() {
+    assert_eq!(scan(&[CALL, SELECT, ENDPGM]), fetch_reads(&["scc"]));
+    assert_eq!(scan(&[CALL, COMPARE, SELECT, ENDPGM]), Ok(()));
+}
+
+#[test]
+fn a_vgpr_the_fetch_does_not_hand_back_is_fetch_reads() {
+    assert_eq!(scan(&[CALL, copy_to_v20(7), ENDPGM]), fetch_reads(&["v7"]));
+    assert_eq!(scan(&[CALL, copy_to_v20(1), ENDPGM]), fetch_reads(&["v1"]));
+    // An input's VGPR, and v0, the vertex index of every vertex wave.
+    let handed_back = [CALL, copy_to_v20(4), copy_to_v20(0), ENDPGM];
+    assert_eq!(scan(&handed_back), Ok(()));
+    // v3 only with SV_InstanceID.
+    let program = [CALL, copy_to_v20(3), ENDPGM];
+    assert_eq!(scan(&program), fetch_reads(&["v3"]));
+    let instanced = InputRecord {
+        instance_id: true,
+        ..three_record()
+    };
+    assert_eq!(scanned(&program, &instanced).unwrap().result(), Ok(()));
+}
+
+#[test]
+fn a_write_on_one_branch_only_leaves_the_read_after_the_join_fetch_reads() {
+    let one_branch = [CALL, COMPARE, SKIP_ONE, ZERO_V1, copy_to_v20(1), ENDPGM];
+    assert_eq!(scan(&one_branch), fetch_reads(&["v1"]));
+    // The path with the write reaches the join first; the other still
+    // takes v1 out of what is written there.
+    let written_first = [
+        CALL,
+        COMPARE,
+        SKIP_TWO,
+        ZERO_V1,
+        JUMP_ONE,
+        NOP,
+        copy_to_v20(1),
+        ENDPGM,
+    ];
+    assert_eq!(scan(&written_first), fetch_reads(&["v1"]));
+    let both = [
+        CALL,
+        COMPARE,
+        ZERO_V1,
+        SKIP_ONE,
+        NOP,
+        copy_to_v20(1),
+        ENDPGM,
+    ];
+    assert_eq!(scan(&both), Ok(()));
+}
+
+#[test]
+fn what_stops_every_wave_reads_nothing_and_ends_the_path() {
+    // The refused v_exp reads v1; the read of v7 after it is not reached.
+    let program = [CALL, FLOAT_EXP, copy_to_v20(7), ENDPGM];
+    assert_eq!(scan(&program), Ok(()));
+}
+
+#[test]
+fn an_exec_read_before_a_write_is_counted_only() {
+    let found = scanned(&[CALL, READ_EXEC, ENDPGM], &three_record()).unwrap();
+    assert_eq!((found.result(), found.exec_reads), (Ok(()), 1));
+    assert_eq!(found.to_string(), "passes; exec read x1");
+}
+
+#[test]
+fn a_program_with_no_call_at_dword_0_has_no_scan() {
+    assert_eq!(scanned(&[NOP, ENDPGM], &three_record()), None);
+}
+
+/// The scan's result for the program of `parts`, with [`three_record`].
+fn scan_parts(parts: &[&[u32]]) -> Result<(), InputRefusal> {
+    scan(&parts.concat())
+}
+
+#[test]
+fn v_fmac_reads_its_destination() {
+    assert_eq!(scan(&[CALL, FMAC_V7, ENDPGM]), fetch_reads(&["v7"]));
+}
+
+#[test]
+fn a_lane_move_that_can_skip_lanes_is_not_a_whole_write() {
+    let read_v20 = [copy_to_v20(20), ENDPGM];
+    let shifted = scan_parts(&[&[CALL], &DPP_SHIFT, &read_v20]);
+    assert_eq!(shifted, fetch_reads(&["v20"]));
+    assert_eq!(scan_parts(&[&[CALL], &DPP_SHIFT_BOUND, &read_v20]), Ok(()));
+    let permuted = scan_parts(&[&[CALL], &PERMUTE, &read_v20]);
+    assert_eq!(permuted, fetch_reads(&["v20"]));
+    assert_eq!(scan_parts(&[&[CALL], &PERMUTE_FI, &read_v20]), Ok(()));
+}
+
+#[test]
+fn a_write_of_some_lanes_is_not_a_whole_write() {
+    let read_v1 = [copy_to_v20(1), ENDPGM];
+    let one_lane = scan_parts(&[&[CALL], &WRITE_LANE_V1, &read_v1]);
+    assert_eq!(one_lane, fetch_reads(&["v1"]));
+    let exec_changed = [CALL, ZERO_EXEC_LO, ZERO_V1, copy_to_v20(1), ENDPGM];
+    assert_eq!(scan(&exec_changed), fetch_reads(&["v1"]));
+}
+
+#[test]
+fn vcc_and_the_fetchs_sgprs_are_fetch_reads() {
+    let vcc = scan(&[CALL, VCCZ_SKIP, NOP, ENDPGM]);
+    assert_eq!(vcc, fetch_reads(&["vcc_lo", "vcc_hi"]));
+    assert_eq!(scan(&[CALL, READ_S0, ENDPGM]), fetch_reads(&["s0"]));
+    assert_eq!(scan(&[CALL, READ_S6, ENDPGM]), fetch_reads(&["s6"]));
+    assert_eq!(scan(&[CALL, ZERO_S1, READ_S1, ENDPGM]), Ok(()));
+}
+
+#[test]
+fn a_conditional_copy_writes_nothing_for_certain() {
+    let copied = scan(&[CALL, COMPARE, COPY_IF_S1, READ_S1, ENDPGM]);
+    assert_eq!(copied, fetch_reads(&["s1"]));
+}
+
+/// The instruction `words` start with, with its name without `_e32`/`_e64`.
+fn decoded(words: &[u32]) -> (Instruction, &'static str) {
+    let (inst, _) = anaconda_rdna::decode_wave(words, 0, anaconda_rdna::Wave::Wave64).unwrap();
+    let name = base_name(inst.info.name);
+    (inst, name)
+}
+
+// Lowering refuses these, so no scan reaches a case after them: their
+// rules are checked on the instruction alone.
+
+#[test]
+fn a_buffer_load_writes_its_data_and_does_not_read_it() {
+    let (inst, name) = decoded(&LOAD_V1);
+    assert!(!reads_of(&inst, name).contains(&Reg::Vgpr(1)));
+    let after = Written::default().after(&inst, name);
+    assert!(after.regs.contains(&Reg::Vgpr(1)));
+}
+
+#[test]
+fn a_misaligned_tuple_writes_nothing_for_certain() {
+    let (inst, name) = decoded(&[ZERO_S0_PAIR_MISALIGNED]);
+    let after = Written::default().after(&inst, name);
+    assert!(!after.regs.iter().any(|reg| matches!(reg, Reg::Sgpr(_))));
+}
+
+#[test]
+fn interpolation_reads_m0() {
+    let (inst, name) = decoded(&[INTERP]);
+    assert!(reads_of(&inst, name).contains(&Reg::M0));
+}
+
+#[test]
+fn a_loop_bodys_later_write_does_not_count_at_its_head() {
+    let program = [CALL, copy_to_v20(1), ZERO_V1, COMPARE, BACK_TO_1, ENDPGM];
+    assert_eq!(scan(&program), fetch_reads(&["v1"]));
+    let written_before = [CALL, ZERO_V1, copy_to_v20(1), COMPARE, BACK_TO_1, ENDPGM];
+    assert_eq!(scan(&written_before), Ok(()));
+}
+
+#[test]
+fn what_stops_every_wave_is_still_looked_at_for_link_read() {
+    assert_eq!(
+        scan(&[CALL, FLOAT_EXP_S4, ENDPGM]),
+        Err(InputRefusal::LinkRead {
+            at: 1,
+            mnemonic: "v_exp_f32_e32",
+        })
+    );
+}

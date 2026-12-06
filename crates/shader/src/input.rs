@@ -31,9 +31,27 @@
 //! multiple of [`OFFSET_ALIGNMENT`] (F5: the fetch reads aligned dwords
 //! only), a second slot (F7). Only the draw-entries line reads it yet;
 //! nothing is lowered or keyed on it.
+//!
+//! `behind_call` is the static scan behind the call (F5, vertex fetch
+//! 3): over what lowering reaches from the call's return point, it refuses
+//! a read of the link pair or a register jump (`LinkRead`), a move through
+//! an index in M0 (`LinkUnchecked`), and a read before a write of what a
+//! real fetch may change (`FetchReads`). Only the survey line reads it yet.
 
 use crate::container::{u32_at, ContainerError};
+use crate::emit::Reached;
+use crate::provenance::{self, CONDITIONAL_COPIES, SELECTS};
 use anaconda_pipeline::{InputElement, APPEND_ALIGNED};
+use anaconda_rdna::table::Field;
+use anaconda_rdna::{Encoding, Instruction, Modifiers, Special, Value};
+use anaconda_wave::base_name;
+use anaconda_wave::float::Third;
+use anaconda_wave::jump::{CALL_REGISTER, JUMP_REGISTER};
+use anaconda_wave::lanes::{PERMLANE_BOUND_CTRL, PERMLANE_FI};
+use anaconda_wave::scalar::{Condition, Control, EXEC_OPS};
+use anaconda_wave::vector::lanewise;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Where a stage record keeps its input entries.
@@ -136,6 +154,14 @@ pub struct InputRecord {
     pub vertex_id: bool,
     /// Whether v3 holds `SV_InstanceID`.
     pub instance_id: bool,
+}
+
+impl InputRecord {
+    /// The VGPRs the entries' used components fill.
+    pub fn entry_vgprs(&self) -> u32 {
+        let entries = self.entries.iter();
+        entries.fold(0, |mask, e| mask | u32::from(e.used) << e.first_vgpr)
+    }
 }
 
 /// An input element of the signature (`ISG1`).
@@ -291,6 +317,28 @@ pub enum InputRefusal {
         /// The first input's slot.
         first: u32,
     },
+    /// An instruction behind the call reads the link pair (s4 or s5) or is
+    /// an `s_setpc_b64` ([`behind_call`]): the first, by dword.
+    LinkRead {
+        /// Its dword.
+        at: usize,
+        /// Its mnemonic.
+        mnemonic: &'static str,
+    },
+    /// An instruction behind the call names registers through an index
+    /// in M0, so the scan cannot list what it reads: the first, by dword.
+    LinkUnchecked {
+        /// Its dword.
+        at: usize,
+        /// Its mnemonic.
+        mnemonic: &'static str,
+    },
+    /// Registers behind the call may be read while they still hold what
+    /// they held before the fetch, which a real fetch may have changed.
+    FetchReads {
+        /// The registers, by name.
+        registers: Vec<String>,
+    },
 }
 
 impl InputRefusal {
@@ -319,6 +367,9 @@ impl InputRefusal {
             InputRefusal::AppendAligned { .. } => "AppendAligned",
             InputRefusal::Unaligned { .. } => "Unaligned",
             InputRefusal::Slots { .. } => "Slots",
+            InputRefusal::LinkRead { .. } => "LinkRead",
+            InputRefusal::LinkUnchecked { .. } => "LinkUnchecked",
+            InputRefusal::FetchReads { .. } => "FetchReads",
         }
     }
 }
@@ -418,6 +469,19 @@ impl fmt::Display for InputRefusal {
                 slot,
                 first,
             } => write!(f, "{name}: {semantic} is on slot {slot}, not {first}"),
+            InputRefusal::LinkRead { at, mnemonic } => write!(
+                f,
+                "{name}: dword {at} ({mnemonic}) reads the link pair or jumps to a register"
+            ),
+            InputRefusal::LinkUnchecked { at, mnemonic } => write!(
+                f,
+                "{name}: dword {at} ({mnemonic}) names registers through M0"
+            ),
+            InputRefusal::FetchReads { registers } => write!(
+                f,
+                "{name}: {} may be read before written behind the call",
+                registers.join(" ")
+            ),
         }
     }
 }
@@ -448,7 +512,6 @@ pub fn input_record(record: &[u8], vgprs: u16) -> Result<Option<InputRecord>, In
         return Ok(None);
     }
     let mut entries = Vec::with_capacity(count);
-    let mut entry_vgprs = 0;
     for (entry, bytes) in slots[..count].iter().enumerate() {
         let input = input_entry(entry, bytes, vgprs)?;
         if entries
@@ -460,20 +523,21 @@ pub fn input_record(record: &[u8], vgprs: u16) -> Result<Option<InputRecord>, In
                 register: input.register,
             });
         }
-        entry_vgprs |= u32::from(input.used) << input.first_vgpr;
         entries.push(input);
     }
+    let record = InputRecord {
+        entries,
+        vertex_id: mask & 1 << VERTEX_ID_VGPR != 0,
+        instance_id: mask & 1 << INSTANCE_ID_VGPR != 0,
+    };
+    let entry_vgprs = record.entry_vgprs();
     if count == 0 || mask & !SYSTEM_VALUE_VGPRS != entry_vgprs {
         return Err(InputRefusal::VgprMask {
             found: mask,
             entries: entry_vgprs,
         });
     }
-    Ok(Some(InputRecord {
-        entries,
-        vertex_id: mask & 1 << VERTEX_ID_VGPR != 0,
-        instance_id: mask & 1 << INSTANCE_ID_VGPR != 0,
-    }))
+    Ok(Some(record))
 }
 
 /// The highest component of the used mask `used`, which is 1 to 0xf: 0
@@ -697,6 +761,367 @@ pub fn plan(
         });
     }
     Ok(Fetch { inputs, reads })
+}
+
+/// The link pair: the call at dword 0 writes its return address there,
+/// and the fetch leaves it so (F5).
+const LINK_SGPRS: [u8; 2] = [4, 5];
+/// The SGPRs below this the fetch may change, the link pair aside: what it
+/// does to s0-s3, s6 and s7 is not known, so a read of one before a write
+/// is `FetchReads`. It keeps s8 and up (assumed, F5).
+const FETCH_SGPRS: u8 = 8;
+/// How the names of the moves through an index in M0 start: what they
+/// read or write is not an operand the scan can list.
+const INDEXED_MOVES: [&str; 2] = ["s_movrel", "v_movrel"];
+/// The one-lane write: it leaves every other lane of its VGPR as it was.
+const WRITE_LANE: &str = "v_writelane_b32";
+/// The row permutes, which leave a lane whose source is inactive as it
+/// was unless op_sel sets `fi` or `bound_ctrl`.
+const ROW_PERMUTES: [&str; 2] = ["v_permlane16_b32", "v_permlanex16_b32"];
+/// A DPP16 row or bank mask that writes every row or bank.
+const FULL_MASK: u8 = 0xf;
+
+/// One register dword the scan follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Reg {
+    Scc,
+    M0,
+    VccLo,
+    VccHi,
+    ExecLo,
+    ExecHi,
+    Sgpr(u8),
+    Vgpr(u8),
+}
+
+impl fmt::Display for Reg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Reg::Scc => f.write_str("scc"),
+            Reg::M0 => f.write_str("m0"),
+            Reg::VccLo => f.write_str("vcc_lo"),
+            Reg::VccHi => f.write_str("vcc_hi"),
+            Reg::ExecLo => f.write_str("exec_lo"),
+            Reg::ExecHi => f.write_str("exec_hi"),
+            Reg::Sgpr(n) => write!(f, "s{n}"),
+            Reg::Vgpr(n) => write!(f, "v{n}"),
+        }
+    }
+}
+
+/// The register dwords operand value `value` names. Constants, TTMPs and
+/// the read-only sources but `src_scc`, `src_vccz`, `src_execz` and
+/// `src_lds_direct` (which reads M0) name none.
+fn regs(value: &Value) -> Vec<Reg> {
+    match *value {
+        Value::Sgpr { first, count, .. } => (0..count).map(|n| Reg::Sgpr(first + n)).collect(),
+        Value::Vgpr { first, count } => (0..count).map(|n| Reg::Vgpr(first + n)).collect(),
+        Value::VgprList(ref list) => list.iter().map(|&n| Reg::Vgpr(n)).collect(),
+        Value::Special { reg, count } => match reg {
+            Special::VccLo if count > 1 => vec![Reg::VccLo, Reg::VccHi],
+            Special::VccLo => vec![Reg::VccLo],
+            Special::VccHi => vec![Reg::VccHi],
+            Special::ExecLo if count > 1 => vec![Reg::ExecLo, Reg::ExecHi],
+            Special::ExecLo => vec![Reg::ExecLo],
+            Special::ExecHi => vec![Reg::ExecHi],
+            Special::Vccz => vec![Reg::VccLo, Reg::VccHi],
+            Special::Execz => vec![Reg::ExecLo, Reg::ExecHi],
+            Special::M0 | Special::LdsDirect => vec![Reg::M0],
+            Special::Scc => vec![Reg::Scc],
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// What `inst`, named `name`, reads: its source operands, as the survey's
+/// provenance pass takes them, and what it reads that no operand names
+/// (SCC for a branch on it and the scalar operations that add or select
+/// by it, VCC for a branch on it, M0 for interpolation, the destination
+/// of a float opcode that adds it, `v_fmac_f32`). EXEC read that
+/// way is left out: every vector instruction reads it (F5).
+fn reads_of(inst: &Instruction, name: &str) -> Vec<Reg> {
+    let mut read: Vec<Reg> = provenance::reads(inst, name)
+        .filter(|(op, _)| !(inst.encoding == Encoding::Mubuf && op.field == Field::Vdata))
+        .flat_map(|(op, _)| regs(&op.value))
+        .collect();
+    let by_scc = [&provenance::READS_SCC[..], &SELECTS, &CONDITIONAL_COPIES];
+    if by_scc.iter().any(|names| names.contains(&name)) {
+        read.push(Reg::Scc);
+    }
+    match Control::of(inst, name) {
+        Ok(Control::Branch {
+            when: Condition::Scc(_),
+            ..
+        }) if inst.encoding == Encoding::Sopp => read.push(Reg::Scc),
+        Ok(Control::Branch {
+            when: Condition::VccZero(_),
+            ..
+        }) if inst.encoding == Encoding::Sopp => read.extend([Reg::VccLo, Reg::VccHi]),
+        _ => {}
+    }
+    let third = lanewise(name).and_then(|(op, _)| op.third());
+    if third == Some(Third::Destination) {
+        read.extend(
+            inst.operand(Field::Vdst)
+                .into_iter()
+                .flat_map(|op| regs(&op.value)),
+        );
+    }
+    if inst.encoding == Encoding::Vintrp {
+        read.push(Reg::M0);
+    }
+    read
+}
+
+/// What a path behind the call has written for certain on entry to a
+/// case.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Written {
+    /// The register dwords every path has written.
+    regs: BTreeSet<Reg>,
+    /// Whether some path has changed EXEC: a VGPR write then leaves the
+    /// lanes it masks off holding what they held.
+    exec_changed: bool,
+}
+
+impl Written {
+    /// Joins `other` into this; whether anything changed.
+    fn join(&mut self, other: &Written) -> bool {
+        let before = self.clone();
+        self.regs.retain(|reg| other.regs.contains(reg));
+        self.exec_changed |= other.exec_changed;
+        *self != before
+    }
+
+    /// After `inst`, named `name`, which runs. Only whole writes count: a
+    /// conditional copy, a misaligned tuple and a VGPR write of some lanes
+    /// write nothing for certain.
+    fn after(&self, inst: &Instruction, name: &str) -> Written {
+        let mut next = self.clone();
+        let lanes_some = self.exec_changed || name == WRITE_LANE || moved_some(inst, name);
+        let mut written = provenance::destinations(inst);
+        if inst.encoding == Encoding::Mubuf {
+            written.extend(inst.operand(Field::Vdata));
+        }
+        if CONDITIONAL_COPIES.contains(&name) {
+            written.clear();
+        }
+        let misaligned = |value: &Value| {
+            matches!(
+                value,
+                Value::Sgpr {
+                    misaligned: true,
+                    ..
+                }
+            )
+        };
+        for op in written.into_iter().filter(|op| !misaligned(&op.value)) {
+            for reg in regs(&op.value) {
+                match reg {
+                    Reg::ExecLo | Reg::ExecHi => next.exec_changed = true,
+                    Reg::Vgpr(_) if lanes_some => continue,
+                    _ => {}
+                }
+                next.regs.insert(reg);
+            }
+        }
+        let exec_op = EXEC_OPS.iter().any(|(n, _, _)| *n == name);
+        if exec_op || lanewise(name).is_some_and(|(_, writes_exec)| writes_exec) {
+            next.exec_changed = true;
+        }
+        if exec_op || provenance::writes_scc(name) {
+            next.regs.insert(Reg::Scc);
+        }
+        next
+    }
+}
+
+/// Whether `inst`, named `name`, moves data across lanes in a way that can
+/// leave some lanes of its VGPR destination as they were: DPP16 unless
+/// every row and bank is written and an invalid source reads 0
+/// (`bound_ctrl`), and the row permutes unless op_sel sets `fi` or
+/// `bound_ctrl` (the lowering's `source0` and `permute_rows`).
+fn moved_some(inst: &Instruction, name: &str) -> bool {
+    match inst.modifiers {
+        Modifiers::Dpp16(dpp) => {
+            dpp.row_mask != FULL_MASK || dpp.bank_mask != FULL_MASK || !dpp.bound_ctrl
+        }
+        Modifiers::Vop3 { op_sel, .. } if ROW_PERMUTES.contains(&name) => {
+            op_sel & (PERMLANE_FI | PERMLANE_BOUND_CTRL) == 0
+        }
+        _ => false,
+    }
+}
+
+/// What the scan behind a vertex shader's call found (F5): each part is
+/// one of its refusals, and EXEC is counted only.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BehindCall {
+    /// Each instruction that reads s4 or s5 or is `s_setpc_b64`, by dword,
+    /// with its mnemonic.
+    pub link_reads: BTreeMap<usize, &'static str>,
+    /// Each instruction that names registers through M0, by dword, with
+    /// its mnemonic.
+    pub unchecked: BTreeMap<usize, &'static str>,
+    /// The registers some path may read before it writes them: VCC, SCC,
+    /// M0, s0-s3, s6, s7, and the VGPRs the fetch does not hand back but
+    /// v0 (the vertex index, written for every vertex wave).
+    pub fetch_reads: Vec<String>,
+    /// The instructions that name EXEC as an operand they read before a
+    /// write of it.
+    pub exec_reads: usize,
+}
+
+impl BehindCall {
+    /// The scan's refusal, the first of `LinkRead`, `LinkUnchecked` and
+    /// `FetchReads` that it found, or none.
+    pub fn result(&self) -> Result<(), InputRefusal> {
+        if let Some((&at, &mnemonic)) = self.link_reads.iter().next() {
+            return Err(InputRefusal::LinkRead { at, mnemonic });
+        }
+        if let Some((&at, &mnemonic)) = self.unchecked.iter().next() {
+            return Err(InputRefusal::LinkUnchecked { at, mnemonic });
+        }
+        if !self.fetch_reads.is_empty() {
+            return Err(InputRefusal::FetchReads {
+                registers: self.fetch_reads.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The scan as a survey part: each refusal's count, the registers read
+/// before written, or `passes`; then the EXEC reads.
+impl fmt::Display for BehindCall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut parts = Vec::new();
+        for (name, count) in [
+            ("LinkRead", self.link_reads.len()),
+            ("LinkUnchecked", self.unchecked.len()),
+        ] {
+            if count != 0 {
+                parts.push(format!("{name} x{count}"));
+            }
+        }
+        if !self.fetch_reads.is_empty() {
+            parts.push(format!("FetchReads {}", self.fetch_reads.join(" ")));
+        }
+        if parts.is_empty() {
+            parts.push("passes".to_string());
+        }
+        if self.exec_reads != 0 {
+            parts.push(format!("exec read x{}", self.exec_reads));
+        }
+        f.write_str(&parts.join("; "))
+    }
+}
+
+/// The VGPRs that hold something known after the fetch: the record's
+/// entries, v0 (the vertex index) and, with `SV_InstanceID`, v3.
+fn kept_vgprs(record: &InputRecord) -> u32 {
+    let instance = if record.instance_id {
+        1 << INSTANCE_ID_VGPR
+    } else {
+        0
+    };
+    record.entry_vgprs() | 1 << VERTEX_ID_VGPR | instance
+}
+
+/// Whether a read of `reg` before a write is `FetchReads`, given the VGPRs
+/// `kept`.
+fn fetch_may_change(reg: Reg, kept: u32) -> bool {
+    match reg {
+        Reg::Scc | Reg::M0 | Reg::VccLo | Reg::VccHi => true,
+        Reg::ExecLo | Reg::ExecHi => false,
+        Reg::Sgpr(n) => n < FETCH_SGPRS && !LINK_SGPRS.contains(&n),
+        Reg::Vgpr(n) => kept.checked_shr(u32::from(n)).unwrap_or(0) & 1 == 0,
+    }
+}
+
+/// The scan behind the call (F5) of a vertex shader whose fetch hands back
+/// `record`, over `cases` (the worklist's, `emit::reach`): none
+/// when dword 0 is not `s_swappc_b64`. It walks what lowering reaches from
+/// the call's return point: from each case that does not stop every wave
+/// to its successors. `LinkRead` and `LinkUnchecked` look at every case it
+/// reaches; `FetchReads` and the EXEC count only at those that run, in one
+/// forward pass that carries what every path has written.
+pub(crate) fn behind_call(
+    cases: &BTreeMap<usize, Reached>,
+    record: &InputRecord,
+) -> Option<BehindCall> {
+    let call = cases.get(&0)?;
+    let named = call
+        .case
+        .inst
+        .as_ref()
+        .map(|inst| base_name(inst.info.name));
+    if named != Some(CALL_REGISTER) {
+        return None;
+    }
+    let kept = kept_vgprs(record);
+    let mut found = BehindCall::default();
+    let mut fetch_reads = BTreeSet::new();
+    let mut exec_reads = BTreeSet::new();
+    let mut entry: BTreeMap<usize, Written> = call
+        .successors
+        .iter()
+        .map(|&to| (to, Written::default()))
+        .collect();
+    let mut work: Vec<usize> = entry.keys().copied().collect();
+    while let Some(at) = work.pop() {
+        let (Some(reached), Some(written)) = (cases.get(&at), entry.get(&at)) else {
+            continue;
+        };
+        // A word that does not decode ends the path: nothing runs there.
+        let Some(inst) = &reached.case.inst else {
+            continue;
+        };
+        let name = base_name(inst.info.name);
+        let read = reads_of(inst, name);
+        let link = read
+            .iter()
+            .any(|reg| matches!(reg, Reg::Sgpr(n) if LINK_SGPRS.contains(n)));
+        if link || name == JUMP_REGISTER {
+            found.link_reads.insert(at, inst.info.name);
+        }
+        if INDEXED_MOVES.iter().any(|start| name.starts_with(start)) {
+            found.unchecked.insert(at, inst.info.name);
+        }
+        // It stops every wave: it reads nothing, and lowering goes no
+        // further.
+        if reached.case.always {
+            continue;
+        }
+        for &reg in read.iter().filter(|reg| !written.regs.contains(reg)) {
+            match reg {
+                Reg::ExecLo | Reg::ExecHi => {
+                    exec_reads.insert(at);
+                }
+                _ if fetch_may_change(reg, kept) => {
+                    fetch_reads.insert(reg);
+                }
+                _ => {}
+            }
+        }
+        let after = written.after(inst, name);
+        for &to in &reached.successors {
+            let changed = match entry.entry(to) {
+                Entry::Vacant(new) => {
+                    new.insert(after.clone());
+                    true
+                }
+                Entry::Occupied(mut old) => old.get_mut().join(&after),
+            };
+            if changed {
+                work.push(to);
+            }
+        }
+    }
+    found.fetch_reads = fetch_reads.iter().map(Reg::to_string).collect();
+    found.exec_reads = exec_reads.len();
+    Some(found)
 }
 
 #[cfg(test)]

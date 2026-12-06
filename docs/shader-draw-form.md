@@ -160,8 +160,9 @@ would write it anywhere but SGPRs or `null` is refused, and a call to
 `null` hands over no token. A call with a literal source is refused
 (`CALL_LITERAL`): the ISA guide's words and pseudo-code disagree on where
 its return address is. The interpreter has no provenance, so a
-token read as a number is not refused there: that is the lowering's static
-`LINK_READ`, with the call lowering of PR 10b. Until then the lowering
+token read as a number is not refused there. Behind the vertex fetch the
+scan behind the call refuses every read of the pair (`LinkRead`, §10,
+vertex fetch 3). Until the call lowering, the lowering
 links no callee: every call stops with `NO_CALLEE` and every
 `s_setpc_b64` with `CODE_NOT_GIVEN`.
 
@@ -1533,7 +1534,7 @@ on the title's shaders rests on what they hold.
 The line, with each part after the first left out when it holds nothing:
 
 ```
-[shader] <Stage> shader of <bytes> bytes: survey: hardware stage <n>, <n> dwords, <n> instructions reached | first stops: <stop>; <stop> | stops: <name> xN; ... | setreg: <tuple> xN; ... | image: <form> xN; ... | exp: <form> xN; ... | load: <form> xN; ... | sites: <load> <class> -> <uses> xN; ... | resources: <kind> <class> xN; ... | calls: <call> <class> xN; ... | link: read by <mnemonic> xN; ... | mode: <mode> xN; ... | most: regions <n>, images <n>, samplers <n>
+[shader] <Stage> shader of <bytes> bytes: survey: hardware stage <n>, <n> dwords, <n> instructions reached | first stops: <stop>; <stop> | stops: <name> xN; ... | setreg: <tuple> xN; ... | image: <form> xN; ... | exp: <form> xN; ... | load: <form> xN; ... | sites: <load> <class> -> <uses> xN; ... | resources: <kind> <class> xN; ... | calls: <call> <class> xN; ... | link: read by <mnemonic> xN; ... | mode: <mode> xN; ... | most: regions <n>, images <n>, samplers <n> | behind call: <result>
 ```
 
 - A count is `xN`, followed by `~A` when `A` of the `N` are assumed
@@ -1581,6 +1582,29 @@ The line, with each part after the first left out when it holds nothing:
   Every other form (the flags above, `s_buffer_load_dwordx2` and wider,
   a destination that is not `count` SGPRs) stops every wave by name.
 - Each tally lists at most 48 kinds, then `and <n> more`.
+- **behind call:** only for a vertex shader whose container holds an
+  input record and whose dword 0 is `s_swappc_b64` (vertex fetch 3,
+  design vertex-fetch.md F5). The scan behind the call
+  (`input::behind_call`) walks what lowering reaches from the call's
+  return point: from each case that does not stop every wave to its
+  successors. It counts `LinkRead xN` (an instruction that reads s4 or
+  s5, a read after a write too, or is an `s_setpc_b64`) and
+  `LinkUnchecked xN` (an `s_movrel*` or `v_movrel*`, whose registers an
+  index in M0 names), then `FetchReads` with the registers that some path
+  may read before it writes them: VCC, SCC, M0, s0-s3, s6, s7, and the
+  VGPRs the record does not hand back, v0 (the vertex index) and v3 with
+  `SV_InstanceID` aside. With none of them it is `passes`. Then
+  `exec read xN`: instructions that name EXEC as an operand before a
+  write of it, counted only, since every vector instruction reads EXEC.
+  Reads are the provenance pass's source operands plus SCC (branches on
+  it, `s_addc_u32`, `s_subb_u32`, the selects, `s_cmov*`), VCC (branches
+  on it), M0 (interpolation) and the destination of `v_fmac_f32`. A write counts only when whole: not a
+  conditional copy, a misaligned tuple, `v_writelane_b32`, a DPP16 write
+  without full row and bank masks and `bound_ctrl`, a
+  `v_permlane16_b32` or `v_permlanex16_b32` without op_sel `fi` or
+  `bound_ctrl`, or a VGPR write once EXEC may have changed. An instruction that stops every wave
+  is looked at for `LinkRead` and `LinkUnchecked` only. Nothing is lowered
+  on it yet. The survey's own model (provenance) is unchanged.
 
 ### 10.1 Provenance: where scalar loads, resources and calls come from
 
@@ -1645,7 +1669,7 @@ other static values (as a site's dwords with one overwritten):
 - **calls:** each `s_swappc_b64` and `s_setpc_b64` with the class of its
   target (`link` for a return), and each `s_call_b64` as `place`.
 - **link:** each read of a return address by anything but a copy or a
-  return, as `read by <mnemonic>` (the plan's `LINK_READ`).
+  return, as `read by <mnemonic>`.
 - **mode:** the mode, as above or its byte in hex, at each float operation
   whose result rests on it (one that rounds or runs a stand-in,
   `float::Basis`).

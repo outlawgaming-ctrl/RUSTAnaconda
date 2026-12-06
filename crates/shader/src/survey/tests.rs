@@ -433,3 +433,27 @@ fn a_register_immediate_wider_than_its_field_is_no_register_write() {
     }
     assert_eq!(set_register(&wide), None);
 }
+
+#[test]
+fn a_calling_vertex_shader_is_scanned_behind_its_call_and_others_are_not() {
+    use crate::input::{InputEntry, InputRecord};
+    /// `v_mov_b32_e32 v20, v7`: v7 is no input of the record below.
+    const READ_V7: u32 = 0x7e28_0307;
+    let record = InputRecord {
+        entries: vec![InputEntry {
+            register: 0,
+            used: 0x7,
+            first_vgpr: 4,
+        }],
+        vertex_id: false,
+        instance_id: false,
+    };
+    let line = survey_inputs(&[CALL, READ_V7, ENDPGM], Some(&record)).to_string();
+    assert!(line.ends_with(" | behind call: FetchReads v7"), "{line}");
+    // No call at dword 0, or no record: no scan.
+    assert_eq!(
+        survey_inputs(&[READ_V7, ENDPGM], Some(&record)).behind_call,
+        None
+    );
+    assert_eq!(survey(&[CALL, READ_V7, ENDPGM]).behind_call, None);
+}

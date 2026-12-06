@@ -19,6 +19,7 @@
 //! can reach.
 
 use crate::emit::{reach, Behind, Emitter};
+use crate::input::{behind_call, BehindCall, InputRecord};
 use crate::provenance::{trace, Provenance};
 use crate::{stop_name, Stop};
 use anaconda_rdna::table::Field;
@@ -79,14 +80,24 @@ pub struct Survey {
     pub loads: Tally,
     /// Where its scalar loads, resources and call targets come from.
     pub provenance: Provenance,
+    /// For a vertex shader with an input record that calls at dword 0,
+    /// what the scan behind the call finds ([`crate::input::BehindCall`]).
+    pub behind_call: Option<BehindCall>,
 }
 
 /// Surveys `program`, run from its first dword as a whole wave.
 pub fn survey(program: &[u32]) -> Survey {
+    survey_inputs(program, None)
+}
+
+/// [`survey`] of a vertex shader whose fetch hands back `record`, if it
+/// has one: with the scan behind its call.
+pub fn survey_inputs(program: &[u32], record: Option<&InputRecord>) -> Survey {
     let mut emitter = Emitter::surveying(program);
     let cases = reach(&mut emitter);
     let mut found = Survey {
         provenance: trace(&cases),
+        behind_call: record.and_then(|record| behind_call(&cases, record)),
         ..Survey::default()
     };
     for reached in cases.values() {
@@ -276,7 +287,8 @@ fn listed(
 
 /// The survey as one line: the instructions reached, then each part that
 /// holds something, after ` | `. A count is `xN`, with `~A` when `A` of
-/// the `N` are behind a call with no callee linked.
+/// the `N` are behind a call with no callee linked. The scan behind a
+/// call comes last, as `behind call:`.
 impl fmt::Display for Survey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} instructions reached", self.reached)?;
@@ -291,7 +303,11 @@ impl fmt::Display for Survey {
         ] {
             tallied(f, name, tally)?;
         }
-        write!(f, "{}", self.provenance)
+        write!(f, "{}", self.provenance)?;
+        match &self.behind_call {
+            Some(scan) => write!(f, " | behind call: {scan}"),
+            None => Ok(()),
+        }
     }
 }
 
