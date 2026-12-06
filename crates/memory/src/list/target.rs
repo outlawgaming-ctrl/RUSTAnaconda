@@ -49,7 +49,7 @@ pub const DSV_TEXTURE2D: u32 = 3;
 pub const DSV_TEXTURE2DARRAY: u32 = 4;
 
 /// `D3D12_RESOURCE_DIMENSION_TEXTURE2D`.
-const RESOURCE_TEXTURE2D: u32 = 3;
+pub(super) const RESOURCE_TEXTURE2D: u32 = 3;
 
 /// The typeless DXGI formats a depth view may view in a depth format of
 /// their family, as `(resource, view)`: R32G8X24_TYPELESS as
