@@ -27,7 +27,8 @@
 //! can also count, per channel, every excluded pair (field 0, field 1),
 //! and the most excluded pair locates a slot whose fit is far off.
 
-use crate::census::{endpoint_fields, WINDOW_SLOTS};
+use crate::census::{endpoint_fields, tree_roots, WINDOW_SLOTS};
+use crate::window::WIDTHS;
 use anaconda_bcpack::format::{self, Mode, Source};
 use anaconda_bcpack::rans::LaneOutput;
 use serde_json::{json, Value};
@@ -37,7 +38,7 @@ use std::collections::BTreeMap;
 const MAX_REFERENCE: usize = 255;
 /// Packed values: field `k` (R0 G0 B0 R1 G1 B1) in byte `k`, masked to
 /// its width.
-const MASK: u64 = 0x1F3F_1F1F_3F1F;
+const MASK: u64 = mask();
 const HIGH: u64 = 0x8080_8080_8080;
 const ONES: u64 = 0x0101_0101_0101;
 /// No value.
@@ -51,12 +52,27 @@ const BOX: usize = SIDE.pow(6);
 /// What made the known side known: the zero reference, a table-free block,
 /// a block from a trusted slot, a trusted slot itself.
 const KINDS: usize = 4;
-/// Per channel, the pairs (field 0, field 1): R, G, B one after another.
-const PAIRS: usize = 32 * 32 + 64 * 64 + 32 * 32;
+/// Per channel, where its pairs (field 0, field 1) start among a slot's
+/// pairs, and its width: R, G, B one after another.
+const CHANNELS: [(usize, usize); 3] = [
+    (0, WIDTHS[0]),
+    (WIDTHS[0] * WIDTHS[0], WIDTHS[1]),
+    (WIDTHS[0] * WIDTHS[0] + WIDTHS[1] * WIDTHS[1], WIDTHS[2]),
+];
+const PAIRS: usize = CHANNELS[2].0 + WIDTHS[2] * WIDTHS[2];
 /// Offsets within distance 2 (sum of absolute offsets) in the box.
 const NEAR: usize = 85;
 /// Most excluded pairs reported per channel.
 const PEAKS: usize = 3;
+
+const fn mask() -> u64 {
+    let (mut m, mut k) = (0, 0);
+    while k < 6 {
+        m |= (WIDTHS[k % 3] as u64 - 1) << (8 * k);
+        k += 1;
+    }
+    m
+}
 
 fn pack(v: [usize; 6]) -> u64 {
     v.iter()
@@ -79,8 +95,8 @@ fn sub(a: u64, b: u64) -> u64 {
 /// The box index of the packed offset `d`, if every field is within 2.
 fn boxed(d: u64) -> Option<usize> {
     let y = add(d, 2 * ONES);
-    // A field of 5 or more carries into its high bit.
-    if (y + 0x7B * ONES) & HIGH != 0 {
+    // A field of SIDE or more carries into its high bit.
+    if (y + (0x80 - SIDE as u64) * ONES) & HIGH != 0 {
         return None;
     }
     Some((0..6).fold(0, |b, k| b * SIDE + (y >> (8 * k) & 0xFF) as usize))
@@ -149,7 +165,8 @@ pub struct Tally {
     /// Per slot: pairs that rule out a value, and those inside the box.
     events: Vec<[u64; 2]>,
     /// Per slot and box index: pairs that rule the value out whose known
-    /// side is table-free or the zero reference, and the rest.
+    /// side is table-free or the zero reference, and the rest (empty when
+    /// the pairs are counted instead).
     count: Vec<[u32; 2]>,
     /// Per slot, for the seed and the fit: pairs that rule it out, by kind.
     at: Vec<[[u64; KINDS]; 2]>,
@@ -164,11 +181,11 @@ pub struct Tally {
 }
 
 impl Tally {
-    /// `pairs`: also count the excluded channel pairs.
+    /// `pairs`: count the excluded channel pairs instead of the box.
     pub fn new(pairs: bool) -> Tally {
         Tally {
             events: vec![[0; 2]; WINDOW_SLOTS],
-            count: vec![[0; 2]; WINDOW_SLOTS * BOX],
+            count: vec![[0; 2]; if pairs { 0 } else { WINDOW_SLOTS * BOX }],
             at: vec![[[0; KINDS]; 2]; WINDOW_SLOTS],
             spoilt: BTreeMap::new(),
             pairs: vec![0; if pairs { WINDOW_SLOTS * PAIRS } else { 0 }],
@@ -207,10 +224,10 @@ impl Tally {
         self.events[s][0] += 1;
         if !self.pairs.is_empty() {
             let x = unpack(add(d, frame.centre[s]));
-            let at = s * PAIRS;
-            self.pairs[at + x[0] * 32 + x[3]] += 1;
-            self.pairs[at + 1024 + x[1] * 64 + x[4]] += 1;
-            self.pairs[at + 5120 + x[2] * 32 + x[5]] += 1;
+            for (c, (start, w)) in CHANNELS.iter().enumerate() {
+                self.pairs[s * PAIRS + start + x[c] * w + x[c + 3]] += 1;
+            }
+            return;
         }
         if let Some(b) = boxed(d) {
             self.events[s][1] += 1;
@@ -229,8 +246,7 @@ impl Tally {
     /// Per channel of slot `s`, the most excluded pairs (field 0, field 1)
     /// and their counts, most first; empty where none is counted.
     fn peaks(&self, s: usize) -> [Vec<[usize; 3]>; 3] {
-        let starts = [(0, 32), (1024, 64), (5120, 32)];
-        starts.map(|(start, w)| {
+        CHANNELS.map(|(start, w)| {
             if self.pairs.is_empty() {
                 return vec![];
             }
@@ -263,15 +279,16 @@ impl Tally {
         let n = lanes.target / Mode::Bc1.symbols_per_block();
         let fields = endpoint_fields(Mode::Bc1);
         // Per block: its root, its fields with the window at zero, its
-        // value if known and its value minus its root's centre.
+        // value if known, and its value were its root at its centre.
+        let roots = tree_roots(Mode::Bc1, lanes);
         let (mut root, mut f) = (Vec::with_capacity(n), Vec::with_capacity(n));
         let (mut kv, mut g) = (Vec::with_capacity(n), Vec::with_capacity(n));
-        for i in 0..n {
+        for (i, r) in roots.iter().enumerate() {
             let (e, _) = format::block_references(Mode::Bc1, lanes, i);
-            let (ri, pred) = match format::source(i, e) {
-                Source::Zero => (FREE, 0),
-                Source::Block(j) => (root[j], f[j]),
-                Source::Dictionary(_) => ((i + WINDOW_SLOTS - e) % WINDOW_SLOTS, 0),
+            let ri = r[0].unwrap_or(FREE);
+            let pred = match format::source(i, e) {
+                Source::Block(j) => f[j],
+                _ => 0,
             };
             let residual = fields.iter().enumerate().fold(0, |p, (k, fl)| {
                 p | u64::from(format::residual(lanes.lane(fl.lane)[i], fl.bits)) << (8 * k)
@@ -413,7 +430,7 @@ mod tests {
         set_refs(&mut lanes, Mode::Bc1, 0, 56, 0);
         set(&mut lanes, 2, 0, format::zigzag(1));
         set(&mut lanes, 3, 1, format::zigzag(2));
-        let mut t = Tally::new(true);
+        let mut t = Tally::new(false);
         t.add(&frame, &lanes);
         assert_eq!(t.blocks, [2, 1, 0]);
         // Block 0 is not zero (slot 200 = 31 would make it so), nor slot
@@ -430,18 +447,22 @@ mod tests {
         assert_eq!(t.at[100][0], [0; KINDS]);
         // The excluded values of slot 200: (31 0 0 0 0 0), (30 0 0 0 63 0),
         // (31 2 0 0 0 0), (0 2 0 0 0 0).
+        let mut counted = Tally::new(true);
+        counted.add(&frame, &lanes);
+        assert_eq!(counted.events[200], [4, 0]);
+        let t = (t, counted);
         assert_eq!(
-            t.peaks(200),
+            t.1.peaks(200),
             [
                 vec![[31, 0, 2], [0, 0, 1], [30, 0, 1]],
                 vec![[2, 0, 2], [0, 0, 1], [0, 63, 1]],
                 vec![[0, 0, 4]],
             ]
         );
-        let centres = t.centres(&fit);
+        let centres = t.1.centres(&fit);
         assert_eq!(centres[200], Some([31, 2, 0, 0, 0, 0]));
         assert_eq!(centres[7], None);
-        let r = t.report(&frame, &t);
+        let r = t.0.report(&frame, &t.1);
         assert_eq!(r["slots"].as_array().unwrap().len(), 2);
         assert_eq!(r["slots"][1]["left"], json!([BOX - 4, BOX - 3]));
         // In distance 2 only (1 0 0 0 0 0) is ruled out by a clean pair;
@@ -477,8 +498,44 @@ mod tests {
         t.add(&frame, &lanes);
         assert_eq!(t.at[100][0], [0, 0, 0, 1]);
         assert_eq!(t.at[150][0], [0, 0, 1, 0]);
+        // Zero and slot 150 for slot 100; block 0 for slot 150. Slot 100
+        // itself tells nothing about slot 100.
+        assert_eq!(t.events[100], [2, 1]);
+        assert_eq!(t.events[150], [1, 1]);
         let r = t.report(&frame, &t);
         assert_eq!(r["slots"][0]["spoilt"], json!([[150, 1]]));
         assert_eq!(r["slots"][1]["spoilt"], json!([[100, 1]]));
+        // Shares add up.
+        let mut other = Tally::new(false);
+        other.add(&frame, &lanes);
+        t.merge(other);
+        assert_eq!(t.events[100], [4, 2]);
+        assert_eq!(t.at[150][0], [0, 0, 2, 0]);
+        assert_eq!(t.against(100, [0; 6]), [0, 2]);
+        assert_eq!(t.spoilt[&(100, 150)], 2);
+        let (mut pairs, mut more) = (Tally::new(true), Tally::new(true));
+        pairs.add(&frame, &lanes);
+        more.add(&frame, &lanes);
+        pairs.merge(more);
+        assert_eq!(pairs.peaks(150)[0], vec![[4, 0, 2]]);
+    }
+
+    #[test]
+    fn a_chain_carries_its_sum_and_a_copy_passes_over_less() {
+        // Block 0 starts from untrusted slot 200 with R0 + 1; block 1
+        // copies block 0, so it passes over only the zero reference.
+        let mut ruled = vec![None; WINDOW_SLOTS];
+        let mut fit = vec![None; WINDOW_SLOTS];
+        (ruled[200], fit[200]) = (Some(3), Some([30, 0, 0, 0, 0, 0]));
+        let frame = Frame::new(ruled, vec![None; WINDOW_SLOTS], fit.clone(), &fit);
+        let mut lanes = hand_lanes(Mode::Bc1, 2);
+        set_refs(&mut lanes, Mode::Bc1, 0, 56, 0);
+        set(&mut lanes, 2, 0, format::zigzag(1));
+        set_refs(&mut lanes, Mode::Bc1, 1, 1, 0);
+        let mut t = Tally::new(false);
+        t.add(&frame, &lanes);
+        assert_eq!(t.blocks, [2, 2, 1]);
+        assert_eq!(t.events[200], [2, 2]);
+        assert_eq!(t.against(200, [1, 0, 0, 0, 0, 0]), [2, 0]);
     }
 }
