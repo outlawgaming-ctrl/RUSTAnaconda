@@ -475,7 +475,7 @@ pub(super) mod tests {
     }
 
     /// As [`resource`], at `at`, over title memory when `title`.
-    fn resource_over(desc: Vec<u8>, at: u64, title: bool) -> usize {
+    pub(in super::super) fn resource_over(desc: Vec<u8>, at: u64, title: bool) -> usize {
         let made: &'static Resource = Box::leak(Box::new(Resource {
             object: Object::new(&super::super::VTABLES[RESOURCE_KIND]),
             address: at,

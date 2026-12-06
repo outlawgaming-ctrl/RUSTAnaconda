@@ -9,8 +9,8 @@ use anaconda_memory::list::resolve::DrawFacts;
 use anaconda_memory::{Descriptions, DrawPipeline};
 use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::{
-    ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS, PIXEL_PROFILE, PIXEL_STOPS, VERTEX_PROFILE,
-    VERTEX_STOPS,
+    ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS, IMAGE_REGISTER, PIXEL_PROFILE, PIXEL_STOPS,
+    VERTEX_PROFILE, VERTEX_STOPS,
 };
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
@@ -32,6 +32,10 @@ pub const PIXEL_STOPS_ROOT: u32 = 3;
 /// The geometry entry's `stops` (design/rect-list.md §5,
 /// docs/shader-draw-form.md §11.5).
 pub const GEOMETRY_STOPS_ROOT: u32 = 4;
+/// The pixel entry's sampled image, a table of one SRV at
+/// [`IMAGE_REGISTER`] in a shader-visible heap; bound only for a draw
+/// whose pixel entry samples.
+pub const IMAGE_ROOT: u32 = 5;
 
 /// The lowest feature level the entries run at: a vertex entry writes its
 /// `stops` buffer, and UAVs outside the pixel and compute stages need
@@ -102,7 +106,8 @@ pub fn highest_level(device: &ID3D12Device) -> Result<D3D_FEATURE_LEVEL, String>
 /// for every stage; and each stage's `stops`, a UAV in the root seen by
 /// that stage alone, the geometry entry's bound only for a pipeline with a
 /// geometry entry: a rectangle list, or a triangle list whose pixel
-/// interpolates.
+/// interpolates; and the pixel entry's sampled image, a table of one SRV
+/// ([`IMAGE_ROOT`]).
 pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
     let parameter = |kind, register, visibility| D3D12_ROOT_PARAMETER {
         ParameterType: kind,
@@ -115,14 +120,16 @@ pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, Stri
         ShaderVisibility: visibility,
     };
     let (srv, uav) = (D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
+    let image = image_range();
     // In the order of MEMORY_ROOT, LAUNCH_ROOT, VERTEX_STOPS_ROOT,
-    // PIXEL_STOPS_ROOT and GEOMETRY_STOPS_ROOT.
+    // PIXEL_STOPS_ROOT, GEOMETRY_STOPS_ROOT and IMAGE_ROOT.
     let parameters = [
         parameter(srv, 0, D3D12_SHADER_VISIBILITY_ALL),
         parameter(srv, 1, D3D12_SHADER_VISIBILITY_ALL),
         parameter(uav, VERTEX_STOPS.into(), D3D12_SHADER_VISIBILITY_VERTEX),
         parameter(uav, PIXEL_STOPS.into(), D3D12_SHADER_VISIBILITY_PIXEL),
         parameter(uav, GEOMETRY_STOPS.into(), D3D12_SHADER_VISIBILITY_GEOMETRY),
+        image_table(&image),
     ];
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: parameters.len() as u32,
@@ -132,6 +139,32 @@ pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, Stri
         Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
     };
     created_root_signature(device, &desc, "draw root signature")
+}
+
+/// The one SRV at [`IMAGE_REGISTER`] a sampling pixel entry reads.
+pub fn image_range() -> D3D12_DESCRIPTOR_RANGE {
+    D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: 1,
+        BaseShaderRegister: IMAGE_REGISTER.into(),
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    }
+}
+
+/// A pixel-visible table parameter of the one range `range`, which must
+/// outlive the parameter's use.
+pub fn image_table(range: &D3D12_DESCRIPTOR_RANGE) -> D3D12_ROOT_PARAMETER {
+    D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                NumDescriptorRanges: 1,
+                pDescriptorRanges: range,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+    }
 }
 
 /// The root signature `desc` describes, serialized and created on

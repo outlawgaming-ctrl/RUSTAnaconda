@@ -220,10 +220,10 @@ fn register_writes_images_exports_and_loads_are_counted_by_their_forms() {
         stops,
         [
             ("exp", 1),
-            ("image_sample", 1),
+            // No `image_sample` or `s_load_dwordx8`: the plain forms are
+            // lowered, and stop a wave by its values or the lowering's
+            // own refusals only (docs/shader-draw-form.md §11.10).
             ("s_load_dwordx4", 2),
-            // No `s_load_dwordx8`: the plain form is lowered, and stops a
-            // wave by its values only.
             ("s_setreg_imm32_b32", 2),
             ("s_swappc_b64", 1),
         ]

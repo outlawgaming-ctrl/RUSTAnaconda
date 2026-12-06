@@ -76,6 +76,36 @@ pub enum Read {
     },
 }
 
+/// Where a VGPR lane's value comes from, followed only in a wave given
+/// its barycentrics' derivatives ([`Wave64::give_barycentric_derivatives`]),
+/// so an image sample can take its coordinates' gradients from them
+/// ([`crate::image`]). Any write to the lane other than the chain's
+/// clears it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tag {
+    /// I, as the wave was given it.
+    I,
+    /// J, as the wave was given it.
+    J,
+    /// `v_interp_p1_f32` of this attribute channel with I as given:
+    /// `I * P10 + P0`.
+    P1 {
+        /// The attribute.
+        attr: u8,
+        /// Its channel.
+        chan: u8,
+    },
+    /// `v_interp_p2_f32` of this channel with J as given, onto that
+    /// channel's [`Tag::P1`]: `J * P20 + I * P10 + P0`, a value linear in
+    /// I and J.
+    P2 {
+        /// The attribute.
+        attr: u8,
+        /// Its channel.
+        chan: u8,
+    },
+}
+
 /// A VINTRP instruction: what it reads and writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Interpolated {
@@ -153,6 +183,40 @@ pub fn setup([v0, v1, v2]: [u32; 3]) -> Result<[u32; 3], Refusal> {
 }
 
 impl Wave64 {
+    /// Gives the wave its barycentrics' screen derivatives, `lanes[lane]`
+    /// each lane's bits in [`crate::image::DERIVATIVES`] order, as a
+    /// pixel's launch gives them, and marks VGPR `first` as I and the next
+    /// as J in every lane ([`Tag`]). Call it after setting those VGPRs:
+    /// a later write to one clears its mark.
+    ///
+    /// Panics when `first` is the last VGPR.
+    pub fn give_barycentric_derivatives(
+        &mut self,
+        first: u8,
+        lanes: [[u32; crate::image::DERIVATIVES]; LANES],
+    ) {
+        self.barycentric_derivatives = Some(Box::new(lanes));
+        let j = first.checked_add(1).expect("J after I");
+        self.tags.insert(first, [Some(Tag::I); LANES]);
+        self.tags.insert(j, [Some(Tag::J); LANES]);
+    }
+
+    /// Each lane's barycentric derivatives, if the wave was given them
+    /// ([`Wave64::give_barycentric_derivatives`]).
+    pub fn barycentric_derivatives(&self) -> Option<&[[u32; crate::image::DERIVATIVES]; LANES]> {
+        self.barycentric_derivatives.as_deref()
+    }
+
+    /// Where lane `lane` of VGPR `reg` comes from, if followed.
+    pub(crate) fn tag(&self, reg: u8, lane: usize) -> Option<Tag> {
+        self.tags.get(&reg).and_then(|lanes| lanes[lane])
+    }
+
+    /// Marks lane `lane` of VGPR `reg` as coming from `tag`.
+    pub(crate) fn set_tag(&mut self, reg: u8, lane: usize, tag: Tag) {
+        self.tags.entry(reg).or_insert([None; LANES])[lane] = Some(tag);
+    }
+
     /// Channel `chan` of attribute `attr` as lane `lane` (0..64) reads it
     /// at P0; 0 until it is set, as a register is. Panics on a lane past
     /// 63.
@@ -202,7 +266,20 @@ impl Wave64 {
         let (attr, chan) = (read.attr, read.chan);
         let fused = interpolation_op().run;
         let mut results = Vec::with_capacity(LANES);
+        let mut tags = Vec::new();
         for lane in lanes {
+            // What the lane's result is, decided before any lane is written.
+            let chained = |reg: u8, want: Tag| self.tag(reg, lane) == Some(want);
+            let tag = match read.read {
+                Read::P1 { i } if chained(i, Tag::I) => Some(Tag::P1 { attr, chan }),
+                Read::P2 { j }
+                    if chained(j, Tag::J) && chained(read.dst, Tag::P1 { attr, chan }) =>
+                {
+                    Some(Tag::P2 { attr, chan })
+                }
+                _ => None,
+            };
+            tags.extend(tag.map(|tag| (lane, tag)));
             let at = |param| self.attribute_param(attr, chan, param, lane);
             let value = match read.read {
                 Read::Mov(param) => at(param),
@@ -217,6 +294,10 @@ impl Wave64 {
         }
         for (lane, value) in results {
             self.set_vgpr(read.dst, lane, value);
+        }
+        // After the writes, which cleared the lanes' tags.
+        for (lane, tag) in tags {
+            self.set_tag(read.dst, lane, tag);
         }
         Ok(())
     }

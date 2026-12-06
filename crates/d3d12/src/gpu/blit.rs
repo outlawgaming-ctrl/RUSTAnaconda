@@ -323,6 +323,22 @@ struct FrameTexture {
 /// to read an older one.
 const RING_FRAMES: u64 = 3;
 
+/// A shader-visible heap of `count` CBV, SRV and UAV descriptors.
+pub fn shader_visible_heap(
+    device: &ID3D12Device,
+    count: u32,
+) -> Result<ID3D12DescriptorHeap, String> {
+    let heap = D3D12_DESCRIPTOR_HEAP_DESC {
+        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        NumDescriptors: count,
+        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        NodeMask: 0,
+    };
+    // SAFETY: device is live; heap outlives the call.
+    unsafe { device.CreateDescriptorHeap(&heap) }
+        .map_err(|e| format!("cannot create a shader-visible heap of {count}: {e}"))
+}
+
 /// Draws CPU frames into targets.
 pub struct Blitter {
     device: ID3D12Device,
@@ -342,15 +358,7 @@ impl Blitter {
     pub fn new(device: &ID3D12Device) -> Result<Blitter, String> {
         let root = root_signature(device)?;
         let pipeline = pipeline(device, &root)?;
-        let heap = D3D12_DESCRIPTOR_HEAP_DESC {
-            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: 1,
-            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-            NodeMask: 0,
-        };
-        // SAFETY: device is live; heap outlives the call.
-        let srv_heap = unsafe { device.CreateDescriptorHeap(&heap) }
-            .map_err(|e| format!("cannot create the SRV heap: {e}"))?;
+        let srv_heap = shader_visible_heap(device, 1)?;
         Ok(Blitter {
             device: device.clone(),
             root,

@@ -27,9 +27,17 @@
 //! result with itself. An S# with an anisotropy ratio other than 1x may
 //! still take several taps on that one level (Mesa's `ac_descriptors.c`
 //! leaves `ANISO_OVERRIDE` clear, which keeps anisotropy on single-level
-//! images), so such a sample runs only where each quad's footprint is
-//! isotropic (the D3D11.3 spec's anisotropic ratio), measured from the
-//! coordinates its lanes hold, helper lanes included. Anything else
+//! images), so such a sample runs only where each lane's footprint is
+//! isotropic (the D3D11.3 spec's anisotropic ratio, [`isotropic`]). The
+//! footprint comes from the quad's lanes where the wave holds them all
+//! (coarse differences, helper lanes included); else, where the wave was
+//! given its barycentrics' screen derivatives
+//! ([`Wave64::give_barycentric_derivatives`]) and each coordinate is the
+//! result of a `v_interp_p1_f32` then `v_interp_p2_f32` of one attribute
+//! channel on those barycentrics ([`crate::input::Tag`]), from the analytic
+//! gradient `P10 * dI + P20 * dJ` ([`derivative`]): a coordinate linear in
+//! I and J has exactly that gradient, which the console's quad differences
+//! measure up to the rounding of the values differenced. Anything else
 //! would take the level of detail from the quad's other lanes
 //! ([`launch::LOD_FROM_QUAD`]).
 //!
@@ -43,6 +51,7 @@
 //! the lowering.
 
 use crate::access::first_sgpr;
+use crate::input::{Param, Tag};
 use crate::{float, launch, Refusal, Wave64, LANES, QUAD_LANES};
 use anaconda_rdna::layout::Bits;
 use anaconda_rdna::{Instruction, Modifiers, Value};
@@ -438,7 +447,8 @@ const SUBTEXEL_STEPS: f32 = 256.0;
 /// The two texel indices along one axis of `size` texels a bilinear
 /// sample at coordinate `coord` (single-float bits) reads, by addressing
 /// `clamp`, and the weight of the second; [`float::NAN`] for a NaN
-/// coordinate, or a wrapped one too large to snap (infinite included).
+/// coordinate, or a wrapped one too large to snap: a fixed point of
+/// magnitude [`SNAP_LIMIT`] or more (infinite included).
 ///
 /// The D3D11.3 functional spec's linear sample addressing (§7.18.8), in
 /// this order of single-float operations, none fused: `s = u * size`,
@@ -454,14 +464,16 @@ const SUBTEXEL_STEPS: f32 = 256.0;
 /// infinite coordinate stays finite.
 pub fn bilinear_taps(coord: u32, size: u32, clamp: u32) -> Result<([u32; 2], f32), Refusal> {
     let size_f = size as f32;
-    let mut scaled = f32::from_bits(coord) * size_f - 0.5;
+    let mut scaled = ftz(f32::from_bits(coord)) * size_f - 0.5;
     if clamp != TEX_WRAP {
         // A NaN stays NaN through the clamp.
         scaled = scaled.clamp(-1.0, size_f);
     }
     let fixed = (scaled * SUBTEXEL_STEPS).round_ties_even();
     // Checked after the multiply: a huge wrapped coordinate overflows it.
-    if !fixed.is_finite() {
+    // The limit keeps the fixed point a 32-bit integer, so the lowering
+    // can snap it in integers.
+    if fixed.is_nan() || fixed.abs() >= SNAP_LIMIT {
         return Err(float::NAN);
     }
     let first = (fixed / SUBTEXEL_STEPS).floor();
@@ -492,27 +504,87 @@ pub fn bilinear(texels: [[[u32; CHANNELS]; 2]; 2], wx: f32, wy: f32) -> [u32; CH
 }
 
 /// How far a footprint ratio may be above 1 and still count as
-/// isotropic: 2^-10. It covers the single-float rounding of the
-/// coordinates the derivatives are differences of (about 2^-13 of a
-/// derivative for a 2048-texel image), and is well inside the 8 bits of
-/// fraction the spec asks of a level of detail (§7.18.16.1). How the
-/// console rounds its own ratio is not established, so no more is let
-/// through. Under the spec's tap count (`ceil` of the ratio) a ratio in
-/// (1, 1 + 2^-10] may still take 2 taps on hardware: a near-identical
-/// result, within what the lowering already counts as approximate.
-const ISOTROPY_TOLERANCE: f64 = 1.0 / 1024.0;
+/// isotropic: 2^-10, as the factor [`ISOTROPY_LIMIT`]. It covers the
+/// single-float rounding of the coordinates the derivatives are
+/// differences of (about 2^-13 of a derivative for a 2048-texel image),
+/// and is well inside the 8 bits of fraction the spec asks of a level of
+/// detail (§7.18.16.1). How the console rounds its own ratio is not
+/// established, so no more is let through. Under the spec's tap count
+/// (`ceil` of the ratio) a ratio in (1, 1 + 2^-10] may still take 2 taps
+/// on hardware: a near-identical result, within what the lowering already
+/// counts as approximate.
+pub const ISOTROPY_LIMIT: f32 = 1.0 + 1.0 / 1024.0;
 
-/// The anisotropy of a footprint with texel-space derivatives `dx` (of u
-/// and v along the screen's x) and `dy`: the D3D11.3 functional spec's
-/// `ratioOfAnisotropy = squaredLengthMajor / determinant` (§7.18.11),
-/// before its clamp to the S#'s maximum. It is at least 1, and 1 only for
-/// derivatives of equal length at right angles, a circle under any
-/// reading of the footprint; infinite or NaN for a degenerate one.
-fn footprint_ratio(dx: [f32; 2], dy: [f32; 2]) -> f64 {
-    let [dx, dy] = [dx, dy].map(|d| d.map(f64::from));
-    let squared_length = |d: [f64; 2]| d[0] * d[0] + d[1] * d[1];
-    let determinant = (dx[0] * dy[1] - dx[1] * dy[0]).abs();
-    squared_length(dx).max(squared_length(dy)) / determinant
+/// The magnitude a bilinear sample's fixed-point coordinate must stay
+/// below ([`bilinear_taps`]): 2^31, so it is a 32-bit signed integer.
+pub const SNAP_LIMIT: f32 = 2_147_483_648.0;
+
+/// Screen derivatives a wave is given per lane for its barycentrics
+/// ([`Wave64::give_barycentric_derivatives`]), in this order: dI/dx,
+/// dJ/dx, dI/dy, dJ/dy.
+pub const DERIVATIVES: usize = 4;
+
+/// `value` with a denormal flushed to a zero of its sign: what D3D's
+/// single-float arithmetic does to every input and result (D3D11.3
+/// functional spec §3.1.3.1), so a footprint computed here is the one the
+/// lowering's host floats compute.
+pub fn ftz(value: f32) -> f32 {
+    if value.is_subnormal() {
+        0.0f32.copysign(value)
+    } else {
+        value
+    }
+}
+
+/// The screen derivative of a coordinate `I * P10 + J * P20 + P0` (a
+/// `v_interp_p1_f32` then `v_interp_p2_f32` of one attribute channel)
+/// from the barycentrics' derivatives `di` and `dj` along the same
+/// screen axis: `P10 * di + P20 * dj`, in single floats, unfused, each
+/// input and result flushed ([`ftz`]). The lowering computes it in this
+/// order too.
+pub fn derivative(p10: f32, p20: f32, di: f32, dj: f32) -> f32 {
+    let mul = |a: f32, b: f32| ftz(ftz(a) * ftz(b));
+    ftz(mul(p10, di) + mul(p20, dj))
+}
+
+/// Whether the footprint with texel-space derivatives `dx` (of u and v
+/// along the screen's x) and `dy` is isotropic: by the D3D11.3 functional
+/// spec's `ratioOfAnisotropy = squaredLengthMajor / determinant`
+/// (§7.18.11), before its clamp to the S#'s maximum, `major <= det *`
+/// [`ISOTROPY_LIMIT`], with `major` the larger of the two squared lengths
+/// and `det = |dx.u * dy.v - dx.v * dy.u|`. In single floats, unfused, in
+/// that order, every input and result flushed ([`ftz`]), so the lowering's
+/// host floats give the same answer. The ratio is at least 1, and 1 only
+/// for derivatives of equal length at right angles, a circle under any
+/// reading of the footprint. A NaN derivative, a zero or NaN determinant
+/// and an infinite major length are not isotropic.
+pub fn isotropic(dx: [f32; 2], dy: [f32; 2]) -> bool {
+    let [dx, dy] = [dx, dy].map(|d| d.map(ftz));
+    if dx.iter().chain(&dy).any(|d| d.is_nan()) {
+        return false;
+    }
+    let mul = |a: f32, b: f32| ftz(a * b);
+    let squared_length = |d: [f32; 2]| ftz(mul(d[0], d[0]) + mul(d[1], d[1]));
+    let major = squared_length(dx).max(squared_length(dy));
+    let determinant = ftz(mul(dx[0], dy[1]) - mul(dx[1], dy[0])).abs();
+    determinant > 0.0 && major.is_finite() && major <= mul(determinant, ISOTROPY_LIMIT)
+}
+
+/// Where an image sample's T# is loaded from, when it is one scalar
+/// load's run of dwords through a launch SGPR pair: the launch SGPR that
+/// holds the address's low half, where the high half comes from, and the
+/// byte offset of the T# from the address.
+/// The lowering finds it (`anaconda-shader`), and the draw's resolver
+/// reads the T# there to bind the image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ImageSite {
+    /// The launch SGPR of the address's low half.
+    pub sgpr: u8,
+    /// Whether the high half is the next launch SGPR; else the program
+    /// sets it to 0.
+    pub paired: bool,
+    /// The T#'s byte offset from that address.
+    pub offset: u32,
 }
 
 /// An `image_sample` the interpreter runs: where it reads and writes.
@@ -628,13 +700,15 @@ impl Wave64 {
 }
 
 impl Wave64 {
-    /// [`launch::LOD_FROM_QUAD`] unless the footprint of every quad with
-    /// an active lane is isotropic ([`footprint_ratio`]) for coordinates
-    /// u in VGPR `vaddr` and v in the next, on an image of `size` texels.
+    /// [`launch::LOD_FROM_QUAD`] unless the footprint is isotropic
+    /// ([`isotropic`]) at every active lane, for coordinates u in VGPR
+    /// `vaddr` and v in the next, on an image of `size` texels: measured
+    /// from the lane's quad where the wave holds its lanes, else from the
+    /// analytic gradient ([`Wave64::analytic_footprint`]).
     ///
-    /// Each quad's derivatives are coarse, as Mesa's `ac_build_ddxy`
-    /// forms them for the same hardware: along x lane 1 less lane 0, along
-    /// y lane 2 less lane 0 (lanes 0, 1, 2 and 3 of a quad are its top
+    /// A quad's derivatives are coarse, as Mesa's `ac_build_ddxy` forms
+    /// them for the same hardware: along x lane 1 less lane 0, along y
+    /// lane 2 less lane 0 (lanes 0, 1, 2 and 3 of a quad are its top
     /// left, top right, bottom left and bottom right pixels), in single
     /// floats, then scaled by the image's width and height. Those lanes
     /// are read whether active or not, as the console reads its helper
@@ -655,24 +729,61 @@ impl Wave64 {
         let quads = (0..LANES).step_by(QUAD_LANES);
         for quad in quads.filter(|quad| self.exec >> quad & quad_mask != 0) {
             let [left, right, below] = [quad, quad + 1, quad + 2];
-            if [left, right, below]
+            let quad_held = [left, right, below]
                 .iter()
-                .any(|lane| held >> lane & 1 == 0)
-            {
-                return Err(launch::LOD_FROM_QUAD);
-            }
-            let coord = |reg: u8, lane: usize| f32::from_bits(self.vgpr(reg, lane));
-            let derivative = |lane: usize| {
-                [(vaddr, size.0), (vaddr + 1, size.1)]
-                    .map(|(reg, texels)| (coord(reg, lane) - coord(reg, left)) * texels as f32)
+                .all(|lane| held >> lane & 1 == 1);
+            let footprints = if quad_held {
+                let coord = |reg: u8, lane: usize| f32::from_bits(self.vgpr(reg, lane));
+                let derivative = |lane: usize| {
+                    [(vaddr, size.0), (vaddr + 1, size.1)]
+                        .map(|(reg, texels)| (coord(reg, lane) - coord(reg, left)) * texels as f32)
+                };
+                vec![Some((derivative(right), derivative(below)))]
+            } else {
+                let active = (quad..quad + QUAD_LANES).filter(|lane| self.exec >> lane & 1 == 1);
+                active
+                    .map(|lane| self.analytic_footprint(lane, vaddr, size))
+                    .collect()
             };
-            let isotropic =
-                footprint_ratio(derivative(right), derivative(below)) <= 1.0 + ISOTROPY_TOLERANCE;
-            if !isotropic {
+            let all_isotropic = footprints
+                .into_iter()
+                .all(|footprint| footprint.is_some_and(|(dx, dy)| isotropic(dx, dy)));
+            if !all_isotropic {
                 return Err(launch::LOD_FROM_QUAD);
             }
         }
         Ok(())
+    }
+
+    /// The texel-space derivatives along x and along y of lane `lane`'s
+    /// coordinates in VGPR `vaddr` and the next, on an image of `size`
+    /// texels, from their analytic gradients ([`derivative`], then
+    /// scaled by the size, flushed): `None` unless the wave was given its
+    /// barycentrics' derivatives and both registers hold, in that lane, a
+    /// p2 result of the p1 chain [`Tag::P2`] names.
+    fn analytic_footprint(
+        &self,
+        lane: usize,
+        vaddr: u8,
+        size: (u32, u32),
+    ) -> Option<([f32; 2], [f32; 2])> {
+        let given = self.barycentric_derivatives.as_ref()?[lane].map(f32::from_bits);
+        let [di_dx, dj_dx, di_dy, dj_dy] = given;
+        let gradient = |reg: u8, texels: u32| {
+            let Some(Tag::P2 { attr, chan }) = self.tag(reg, lane) else {
+                return None;
+            };
+            let param = |p| f32::from_bits(self.attribute_param(attr, chan, p, lane));
+            let (p10, p20) = (param(Param::P10), param(Param::P20));
+            let scaled = |d: f32| ftz(d * texels as f32);
+            Some((
+                scaled(derivative(p10, p20, di_dx, dj_dx)),
+                scaled(derivative(p10, p20, di_dy, dj_dy)),
+            ))
+        };
+        let (u_x, u_y) = gradient(vaddr, size.0)?;
+        let (v_x, v_y) = gradient(vaddr + 1, size.1)?;
+        Some(([u_x, v_x], [u_y, v_y]))
     }
 }
 

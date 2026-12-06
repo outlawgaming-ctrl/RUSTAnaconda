@@ -22,7 +22,7 @@ use super::blit::{buffer_desc, committed, transition};
 use super::commands::Commands;
 use super::context::GpuContext;
 use super::draw::{
-    GEOMETRY_STOPS_ROOT, LAUNCH_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT,
+    GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT,
 };
 use super::event::Event;
 use anaconda_memory::list::barrier::{
@@ -46,15 +46,16 @@ use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D12::{
-    ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+    ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12Resource,
+    ID3D12RootSignature, D3D12_BARRIER_GROUP, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
     D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
     D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_TYPE_TEXTURE, D3D12_CPU_DESCRIPTOR_HANDLE,
-    D3D12_HEAP_TYPE_READBACK, D3D12_INDEX_BUFFER_VIEW, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    D3D12_RANGE, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
-    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_STATES,
-    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST,
-    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_TYPE_READBACK, D3D12_INDEX_BUFFER_VIEW,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+    D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
     D3D12_RESOURCE_UAV_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT, D3D12_TEXTURE_BARRIER,
     D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
@@ -105,6 +106,9 @@ const _: () = {
     assert!(barrier::STATE_DEPTH_WRITE == D3D12_RESOURCE_STATE_DEPTH_WRITE.0 as u32);
     assert!(
         barrier::STATE_ALL_SHADER_RESOURCE == D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE.0 as u32
+    );
+    assert!(
+        barrier::STATE_PIXEL_SHADER_RESOURCE == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32
     );
 };
 
@@ -187,6 +191,12 @@ pub trait Resolve: Send + Sync {
     fn arguments(&self, draw: &Draw) -> Result<Arguments, Unresolved> {
         let _ = draw;
         Err(Unresolved::Arguments)
+    }
+
+    /// The shader-visible heap that [`Arguments::image`] handles lie in,
+    /// set on the list before a draw that samples.
+    fn image_heap(&self) -> Option<ID3D12DescriptorHeap> {
+        None
     }
 
     /// Called once the host list of an execute has run, or when nothing
@@ -294,6 +304,10 @@ pub struct Arguments {
     /// [`PLACEHOLDER_FILL`] before the draw: only for a placeholder draw,
     /// behind `ANACONDA_PLACEHOLDER_FILL`.
     pub fill: bool,
+    /// The pixel entry's sampled image, a table of one SRV in
+    /// [`Resolve::image_heap`] by its GPU handle, bound at [`IMAGE_ROOT`];
+    /// `None` for a pixel entry that samples nothing.
+    pub image: Option<u64>,
 }
 
 /// Lines [`log_some`] prints in a run, at most.
@@ -728,6 +742,12 @@ impl Recorder<'_> {
         // name the frame's shown target, so only a draw about to be made
         // asks for them.
         let arguments = self.resolve.arguments(draw)?;
+        // A resolver that gives an image gives its heap; a draw that samples
+        // with no heap to bind is refused, never made with t2 unbound.
+        let image = match arguments.image {
+            None => None,
+            Some(ptr) => Some((ptr, self.resolve.image_heap().ok_or(Unresolved::Host)?)),
+        };
         let viewports: Vec<D3D12_VIEWPORT> = draw
             .viewports
             .iter()
@@ -766,6 +786,13 @@ impl Recorder<'_> {
             list.SetGraphicsRootUnorderedAccessView(VERTEX_STOPS_ROOT, arguments.vertex_stops);
             list.SetGraphicsRootUnorderedAccessView(PIXEL_STOPS_ROOT, arguments.pixel_stops);
             list.SetGraphicsRootUnorderedAccessView(GEOMETRY_STOPS_ROOT, arguments.geometry_stops);
+            if let Some((ptr, heap)) = image {
+                list.SetDescriptorHeaps(&[Some(heap)]);
+                list.SetGraphicsRootDescriptorTable(
+                    IMAGE_ROOT,
+                    D3D12_GPU_DESCRIPTOR_HANDLE { ptr },
+                );
+            }
             list.OMSetRenderTargets(
                 targets.len() as u32,
                 (!targets.is_empty()).then_some(targets.as_ptr()),

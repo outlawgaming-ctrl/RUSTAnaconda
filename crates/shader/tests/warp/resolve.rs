@@ -205,6 +205,7 @@ fn pipeline_of(vs: &Lowered) -> DrawPipeline<'static> {
         stop_names: [&[], &[]],
         fetch: None,
         interpolates: false,
+        image: None,
     }
 }
 

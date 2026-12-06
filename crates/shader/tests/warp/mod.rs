@@ -42,7 +42,9 @@ use windows::Win32::Graphics::Direct3D12::{
 /// Bytes in a dword.
 const DWORD: usize = 4;
 /// The root parameters of the shader's bindings: `waves` (u0), `memory`
-/// (t0) and `launch` (t1).
+/// (t0) and `launch` (t1); and a table of the sampled image (t2), which a
+/// program that samples declares and reads only while the launch block's
+/// image header says it is bound, which no wave-form test does.
 const WAVES: u32 = 0;
 const MEMORY: u32 = 1;
 const LAUNCH: u32 = 2;
@@ -244,7 +246,7 @@ fn report(times: &[Timed]) {
 }
 
 /// The root signature of a lowered shader: `waves`, a UAV, and `memory`
-/// and `launch`, SRVs, all in the root.
+/// and `launch`, SRVs, all in the root, then the image's table.
 fn root_signature(gpu: &GpuContext) -> ID3D12RootSignature {
     let parameter = |kind, register| D3D12_ROOT_PARAMETER {
         ParameterType: kind,
@@ -256,11 +258,15 @@ fn root_signature(gpu: &GpuContext) -> ID3D12RootSignature {
         },
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
     };
-    // In the order of WAVES, MEMORY and LAUNCH.
+    let range = anaconda_d3d12::gpu::draw::image_range();
+    let mut image = anaconda_d3d12::gpu::draw::image_table(&range);
+    image.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    // In the order of WAVES, MEMORY and LAUNCH, then the image.
     let parameters = [
         parameter(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
         parameter(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
         parameter(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+        image,
     ];
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: parameters.len() as u32,

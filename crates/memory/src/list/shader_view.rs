@@ -113,27 +113,7 @@ impl TextureView {
         let (_, _, img_format) = *FORMATS
             .iter()
             .find(|&&(v, r, _)| v == format && r == d.format)?;
-        let fits = d.dimension == RESOURCE_TEXTURE2D
-            && d.samples == 1
-            && d.depth_or_array == 1
-            && d.mip_count() == ONE_LEVEL;
-        if !fits {
-            return None;
-        }
-        let texture = Texture {
-            base: address,
-            format: img_format,
-            width: u32::try_from(d.width).ok()?,
-            height: d.height,
-            dst_sel: [0, 1, 2, 3].map(|c| SEL_X + c),
-            base_level: 0,
-            last_level: 0,
-            sw_mode: SW_LINEAR,
-            kind: IMG_2D,
-        };
-        // A base not 256-aligned or past 48 bits, or a size past the T#'s
-        // 14-bit fields, would be cut: the words would name another image.
-        (Texture::of(texture.words()) == texture).then_some(TextureView {
+        image(address, img_format, &d).map(|texture| TextureView {
             resource,
             format,
             texture,
@@ -157,6 +137,77 @@ impl TextureView {
             "{handle:#x} -> {:#x}, format {:#x}, image at {:#x}, {}x{}",
             self.resource, self.format, t.base, t.width, t.height
         )
+    }
+}
+
+/// The T# the host writes for a view in `img_format` of the resource
+/// described by `d` at `address`, or `None` when the resource is not one
+/// the taken form views or the T# cannot hold it.
+fn image(address: u64, img_format: u32, d: &Description) -> Option<Texture> {
+    let fits = d.dimension == RESOURCE_TEXTURE2D
+        && d.samples == 1
+        && d.depth_or_array == 1
+        && d.mip_count() == ONE_LEVEL;
+    if !fits {
+        return None;
+    }
+    let texture = Texture {
+        base: address,
+        format: img_format,
+        width: u32::try_from(d.width).ok()?,
+        height: d.height,
+        dst_sel: [0, 1, 2, 3].map(|c| SEL_X + c),
+        base_level: 0,
+        last_level: 0,
+        sw_mode: SW_LINEAR,
+        kind: IMG_2D,
+    };
+    // A base not 256-aligned or past 48 bits, or a size past the T#'s
+    // 14-bit fields, would be cut: the words would name another image.
+    (Texture::of(texture.words()) == texture).then_some(texture)
+}
+
+/// Why a T# a draw's sample loads is not a view of the target found at
+/// its base address ([`sampled`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SampleMismatch {
+    /// No served view format reads the resource's format as the T#'s.
+    Format,
+    /// The words are not the T# the host writes for a view of it: another
+    /// size, swizzle, level range, tiling or type.
+    Texture,
+}
+
+impl std::fmt::Display for SampleMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            SampleMismatch::Format => "no served view format matches the T# and the resource",
+            SampleMismatch::Texture => "the T# is not the one the host writes for the resource",
+        })
+    }
+}
+
+/// The base address the T# `words` names: the title address of the
+/// resource a host-written one views, by which a resolver finds the target
+/// ([`super::target::Target::address`]) to check it against ([`sampled`]).
+pub fn image_base(words: [u32; 8]) -> u64 {
+    Texture::of(words).base
+}
+
+/// The DXGI view format a host shader resource view of the resource
+/// described by `d`, over title memory at `address`, takes for the T#
+/// `words` a sample loads, or why the words are not a T# the host wrote
+/// for it. Checked at each draw: the title may have copied a stale or
+/// foreign descriptor into its table.
+pub fn sampled(words: [u32; 8], address: u64, d: &Description) -> Result<u32, SampleMismatch> {
+    let t = Texture::of(words);
+    let (format, _, _) = *FORMATS
+        .iter()
+        .find(|&&(_, r, img)| r == d.format && img == t.format)
+        .ok_or(SampleMismatch::Format)?;
+    match image(address, t.format, d) {
+        Some(want) if want.words() == words => Ok(format),
+        _ => Err(SampleMismatch::Texture),
     }
 }
 
@@ -298,5 +349,39 @@ mod tests {
         let side = with(side, in_resource::HEIGHT_DEPTH_MIPS, 1 << 14);
         let made = TextureView::checked(RESOURCE, (1 << 48) - 0x100, &view, &side);
         assert_eq!(made.map(|v| v.texture.width), Some(1 << 14));
+    }
+
+    #[test]
+    fn a_sampled_t_sharp_must_be_the_one_the_host_wrote() {
+        let (view, desc) = plain();
+        let words = checked(&view, &desc).unwrap().texture.words();
+        let d = Description::from_bytes(desc[..DESCRIPTION_BYTES].try_into().unwrap());
+        assert_eq!(sampled(words, ADDRESS, &d), Ok(R8G8B8A8_UNORM));
+        assert_eq!(image_base(words), ADDRESS);
+        let typeless = texture_desc(R8G8B8A8_TYPELESS, 1, 1);
+        let t = Description::from_bytes(typeless[..DESCRIPTION_BYTES].try_into().unwrap());
+        assert_eq!(sampled(words, ADDRESS, &t), Ok(R8G8B8A8_UNORM));
+        // A resource of another format.
+        let other = texture_desc(0x1a, 1, 1);
+        let o = Description::from_bytes(other[..DESCRIPTION_BYTES].try_into().unwrap());
+        assert_eq!(sampled(words, ADDRESS, &o), Err(SampleMismatch::Format));
+        // Another address, any changed bit, or a resource of two levels.
+        assert_eq!(
+            sampled(words, ADDRESS + 0x100, &d),
+            Err(SampleMismatch::Texture)
+        );
+        for word in 0..8 {
+            for bit in [0, 13, 31] {
+                let mut changed = words;
+                changed[word] ^= 1 << bit;
+                assert!(
+                    sampled(changed, ADDRESS, &d).is_err(),
+                    "word {word} bit {bit}"
+                );
+            }
+        }
+        let levels = texture_desc(R8G8B8A8_UNORM, 1, 2);
+        let l = Description::from_bytes(levels[..DESCRIPTION_BYTES].try_into().unwrap());
+        assert_eq!(sampled(words, ADDRESS, &l), Err(SampleMismatch::Texture));
     }
 }

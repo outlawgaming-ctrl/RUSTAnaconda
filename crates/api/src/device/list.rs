@@ -965,7 +965,8 @@ fn bound_targets(
 }
 
 /// What slot 50 or slot 52 copies for the descriptor at `handle`: its 32
-/// bytes and the description of the resource its view names, or all zero
+/// bytes, the description of the resource its view names and that
+/// resource's title address (0 when it is not over title memory), or all zero
 /// when its bytes are not readable or it holds no view the host made over
 /// a resource the host made. The call stays served either way: the replay
 /// decode refuses, and counts, a draw or clear of a target with no view.
@@ -977,8 +978,13 @@ fn descriptor_entry(handle: u64) -> Vec<u8> {
     let viewed = TargetView::from_descriptor(&descriptor)
         .and_then(|view| super::view::host_resource(view.resource));
     if let Some(resource) = viewed {
-        entry[..DESCRIPTOR_BYTES].copy_from_slice(&descriptor);
-        entry[DESCRIPTOR_BYTES..].copy_from_slice(&resource.desc);
+        let (view, rest) = entry.split_at_mut(DESCRIPTOR_BYTES);
+        let (desc, address) = rest.split_at_mut(resource.desc.len());
+        view.copy_from_slice(&descriptor);
+        desc.copy_from_slice(&resource.desc);
+        // Only a resource over title memory has an address a T# names.
+        let title = if resource.title { resource.address } else { 0 };
+        address.copy_from_slice(&title.to_le_bytes());
     }
     entry
 }
@@ -1150,13 +1156,13 @@ fn barriers(on: bool, this: *const List, words: Words) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::super::tests::Method;
-    use super::super::view::tests::resource;
+    use super::super::view::tests::{resource, resource_over};
     use super::super::{CLOSE, E_NOTIMPL, LIST_RESET_X, VTABLES};
     use super::*;
     use anaconda_memory::list::target::fixture::{
         depth_desc, entry, render_target_desc, texture_desc, COLOR_FORMAT, DEPTH_FORMAT,
     };
-    use anaconda_memory::list::target::{TargetKind, DSV_TEXTURE2D};
+    use anaconda_memory::list::target::{Target, TargetKind, DSV_TEXTURE2D};
     use anaconda_pipeline::root_signature::{Descriptor, Register};
 
     /// A list as the creator makes it, alive for the process.
@@ -1366,6 +1372,22 @@ mod tests {
         let made = resource(desc.clone()) as u64;
         let view = TargetView::checked(kind, made, &view, &desc).unwrap();
         (view.descriptor(), entry(&view, &desc))
+    }
+
+    #[test]
+    fn an_entry_ends_with_its_resources_title_address() {
+        const AT: u64 = 0x7f00_0000;
+        let desc = texture_desc(COLOR_FORMAT, 1, 1);
+        let view = render_target_desc(COLOR_FORMAT, 0);
+        for (title, want) in [(true, AT), (false, 0)] {
+            let made = resource_over(desc.clone(), AT, title) as u64;
+            let kind = TargetKind::RenderTarget;
+            let view = TargetView::checked(kind, made, &view, &desc).unwrap();
+            let descriptor = view.descriptor();
+            let entry = descriptor_entry(address(&descriptor) as u64);
+            let bound = Target::bound(0, Some(&entry), kind).unwrap();
+            assert_eq!(bound.address, want);
+        }
     }
 
     #[test]

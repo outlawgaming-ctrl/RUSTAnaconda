@@ -195,6 +195,11 @@ pub enum Unresolved {
     /// region a draw is all that is bound (`list::resolve::region_refusal`,
     /// design vertex-fetch.md F7).
     FetchRegion,
+    /// The pixel entry samples an image, and the T# its table holds is
+    /// not read, names no target the host made, or is not the T# the host
+    /// wrote for it (`list::resolve::image_address`,
+    /// `list::shader_view::sampled`; logged once a description with why).
+    Image,
     /// This GPU replays nothing, or a host graphics call failed (logged).
     Host,
 }
@@ -236,13 +241,21 @@ impl Unresolved {
         Unresolved::VertexBuffer,
         Unresolved::LayoutChanged,
         Unresolved::FetchRegion,
+        Unresolved::Image,
         Unresolved::Host,
     ];
 }
 
 /// How many draws or clears were refused, by reason.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tally([u64; Unresolved::COUNT]);
+
+// Written out: arrays past 32 derive no Default.
+impl Default for Tally {
+    fn default() -> Tally {
+        Tally([0; Unresolved::COUNT])
+    }
+}
 
 impl Tally {
     /// Counts one refused for `why`.
@@ -1019,6 +1032,7 @@ mod tests {
             handle,
             view,
             resource: desc.try_into().unwrap(),
+            address: 0,
         }
     }
 

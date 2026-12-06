@@ -45,10 +45,12 @@ mod emit;
 pub mod input;
 mod provenance;
 mod rect;
+mod sample;
 mod state;
 mod survey;
 
 pub use anaconda_wave::export::ColourFormat;
+pub use anaconda_wave::image::ImageSite;
 pub use draw::{
     draw_stop_names, fourth_barycentrics, rectangle, triangle, ColourTarget, DrawError, DrawStop,
     Launch, Linkage, PixelLaunch, Setup, BARYCENTRICS, GEOMETRY_PROFILE, GEOMETRY_STOPS,
@@ -56,6 +58,7 @@ pub use draw::{
 };
 pub use provenance::{Most, Provenance};
 pub use rect::{fourth, Corner, GeometryStop, Rect};
+pub use sample::IMAGE_REGISTER;
 pub use state::{draw_launch, memory_image, Layout, Region, Slot, Stop, DRAW_PRIM_MASK};
 pub use survey::{survey, survey_inputs, Count, Survey, Tally};
 
@@ -153,6 +156,8 @@ pub struct Lowered {
     /// Whether a fetch runs in place of the call at dword 0
     /// ([`lower_fetching`]): it reads the vertex index from v0.
     fetches: bool,
+    /// Where the T# of the image the program samples is loaded from.
+    image: Option<ImageSite>,
     step_limit: u32,
 }
 
@@ -183,6 +188,11 @@ pub struct LaneLaunch {
     /// other lanes of its lane's quad are helper lanes, which scalar code
     /// sees in EXEC and lane instructions never run.
     pub pixel_quads: bool,
+    /// The VGPR the wave is launched with I in, J in the next, if any (the
+    /// pixel entry's [`PixelLaunch::barycentrics`]): an image sample whose
+    /// coordinates are interpolated on them takes its footprint from
+    /// their screen derivatives (docs/shader-draw-form.md §11.10).
+    pub barycentrics: Option<u8>,
 }
 
 /// [`lower_lane`] for a wave launched as `launch` says: a pixel's wave
@@ -192,6 +202,7 @@ pub struct LaneLaunch {
 pub fn lower_lane_with(program: &[u32], step_limit: u32, launch: LaneLaunch) -> Lowered {
     let mut emitter = Emitter::new(program, 1);
     emitter.pixel_quads = launch.pixel_quads;
+    emitter.barycentrics = launch.barycentrics;
     lowered(emitter, step_limit)
 }
 
@@ -236,9 +247,20 @@ pub(crate) fn lower_lane_behind_call(
 /// The program of `emitter` lowered: every case its first dword leads to.
 // Only waves of 1 and 64 lanes are lowered: a launch of a pixel's quad
 // needs more than the count (docs/shader-draw-form.md, the quad launch).
+///
+/// A program with an image sample is lowered twice: the first lowering's
+/// cases say where the sample's T#, S# and coordinates come from
+/// (`sample::facts`), which the second lowers it by. A program with none
+/// is lowered once, as it always was.
 fn lowered(mut emitter: Emitter, step_limit: u32) -> Lowered {
     let cases = emit::reach(&mut emitter);
-    assembled(emitter, &cases, step_limit)
+    if !emitter.samples {
+        return assembled(emitter, &cases, step_limit);
+    }
+    let mut again = emitter.again();
+    again.images = Some(sample::facts(&cases, emitter.barycentrics));
+    let cases = emit::reach(&mut again);
+    assembled(again, &cases, step_limit)
 }
 
 /// The shader of `emitter`'s `cases`.
@@ -298,6 +320,9 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     }
     text += &float_constants();
     let mut program = String::from(PRELUDE);
+    if emitter.image_site.is_some() {
+        program += &sample::image_text();
+    }
     program += &emitter.tables;
     let (float_state, float_unit) = float_unit(&emitter.float_ops);
     program += &float_state;
@@ -328,6 +353,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         reasons: emitter.reasons,
         approximate: emitter.approximate,
         fetches: emitter.fetches,
+        image: emitter.image_site,
         step_limit,
     }
 }
@@ -543,6 +569,16 @@ impl Lowered {
     /// translator does not lower yet. Empty for a program that runs whole.
     pub fn stops(&self) -> &[Stop] {
         &self.reasons
+    }
+
+    /// Where the program loads the T# of the one image it samples, if it
+    /// samples one: the launch SGPR of the address and the T#'s offset
+    /// from it. The launch block's image header ([`Layout::launch`]) must
+    /// then hold the words of the T# read there, for the image bound at
+    /// `image0` (t2), or every lane that samples stops
+    /// (`anaconda_wave::image::NOT_GIVEN`).
+    pub fn image(&self) -> Option<ImageSite> {
+        self.image
     }
 
     /// The mnemonic of each instruction lowered whose result is not
@@ -1067,7 +1103,10 @@ mod tests {
     #[test]
     fn a_pixels_lowering_runs_lane_bodies_on_its_lane_and_refuses_for_helpers() {
         use anaconda_wave::launch::{HELPER_FIRST, HELPER_MASK, HELPER_STORE, LANE_NOT_LAUNCHED};
-        let pixel = LaneLaunch { pixel_quads: true };
+        let pixel = LaneLaunch {
+            pixel_quads: true,
+            ..LaneLaunch::default()
+        };
         for program in KEPT_LANE_PROGRAMS {
             let lowered = lower_lane_with(program, STEP_LIMIT, pixel);
             let own = own_text(&lowered);

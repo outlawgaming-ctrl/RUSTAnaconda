@@ -94,7 +94,15 @@ pub fn survey(program: &[u32]) -> Survey {
 /// has one: with the scan behind its call.
 pub fn survey_inputs(program: &[u32], record: Option<&InputRecord>) -> Survey {
     let mut emitter = Emitter::surveying(program);
-    let cases = reach(&mut emitter);
+    let mut cases = reach(&mut emitter);
+    // An image sample is lowered by what a first pass found, as
+    // `crate::lowered` lowers it.
+    if emitter.samples {
+        let mut again = emitter.again();
+        again.images = Some(crate::sample::facts(&cases, None));
+        cases = reach(&mut again);
+        emitter = again;
+    }
     let mut found = Survey {
         provenance: trace(&cases),
         behind_call: record.and_then(|record| behind_call(&cases, record)),
