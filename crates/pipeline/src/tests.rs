@@ -1000,3 +1000,124 @@ fn an_error_names_the_type_and_where_it_is() {
         "subobject type 26 at byte 24: its size is not established"
     );
 }
+
+mirror!(
+    InputElementDesc = D3D12_INPUT_ELEMENT_DESC {
+        SemanticName: u64,
+        SemanticIndex: u32,
+        Format: u32,
+        InputSlot: u32,
+        AlignedByteOffset: u32,
+        InputSlotClass: u32,
+        InstanceDataStepRate: u32,
+    }
+);
+
+/// An element desc laid out by the mirror, with `offset` as given.
+fn element_desc(offset: u32) -> [u8; INPUT_ELEMENT_BYTES] {
+    let desc = Generated {
+        bytes: vec![PADDING; INPUT_ELEMENT_BYTES],
+        payload: 0,
+    };
+    set!(
+        desc,
+        InputElementDesc {
+            SemanticName: 0x7000_0000_2000u64,
+            SemanticIndex: 1u32,
+            Format: 28u32,
+            InputSlot: 2u32,
+            AlignedByteOffset: offset,
+            InputSlotClass: 1u32,
+            InstanceDataStepRate: 3u32,
+        }
+    )
+    .bytes
+    .try_into()
+    .unwrap()
+}
+
+#[test]
+fn an_input_element_desc_is_its_public_structure() {
+    assert_eq!(size_of::<InputElementDesc>(), INPUT_ELEMENT_BYTES);
+    let fields = [
+        (offset_of!(InputElementDesc, SemanticName), ELEMENT_NAME_AT),
+        (
+            offset_of!(InputElementDesc, SemanticIndex),
+            ELEMENT_INDEX_AT,
+        ),
+        (offset_of!(InputElementDesc, Format), ELEMENT_FORMAT_AT),
+        (offset_of!(InputElementDesc, InputSlot), ELEMENT_SLOT_AT),
+        (
+            offset_of!(InputElementDesc, AlignedByteOffset),
+            ELEMENT_OFFSET_AT,
+        ),
+        (
+            offset_of!(InputElementDesc, InputSlotClass),
+            ELEMENT_CLASS_AT,
+        ),
+        (
+            offset_of!(InputElementDesc, InstanceDataStepRate),
+            ELEMENT_STEP_AT,
+        ),
+    ];
+    for (mirror, ours) in fields {
+        assert_eq!(mirror, ours);
+    }
+}
+
+#[test]
+fn an_input_element_is_read_from_its_desc_and_name() {
+    let desc = element_desc(12);
+    assert_eq!(InputElement::name_address(&desc), 0x7000_0000_2000);
+    let element = InputElement::parse(&desc, b"TEXCOORD\0junk").unwrap();
+    assert_eq!(
+        element,
+        InputElement {
+            semantic: "TEXCOORD".to_string(),
+            index: 1,
+            format: 28,
+            slot: 2,
+            offset: 12,
+            class: 1,
+            step: 3,
+        }
+    );
+}
+
+#[test]
+fn an_append_aligned_offset_is_kept_as_given() {
+    let element = InputElement::parse(&element_desc(APPEND_ALIGNED), b"POSITION\0").unwrap();
+    assert_eq!(element.offset, 0xFFFF_FFFF);
+}
+
+#[test]
+fn more_input_elements_than_d3d12_allows_are_refused() {
+    assert_eq!(input_layout_bytes(32), Ok(32 * 32));
+    assert_eq!(input_layout_bytes(0), Ok(0));
+    assert_eq!(input_layout_bytes(33), Err(InputLayoutError::Count(33)));
+}
+
+#[test]
+fn a_semantic_name_with_no_end_within_the_cap_is_refused() {
+    let desc = element_desc(0);
+    let long = [b'A'; MOST_SEMANTIC_BYTES + 1];
+    assert_eq!(
+        InputElement::parse(&desc, &long),
+        Err(InputLayoutError::Unterminated)
+    );
+    // The end just past the cap is not looked at.
+    let mut late = long;
+    late[MOST_SEMANTIC_BYTES] = 0;
+    assert_eq!(
+        InputElement::parse(&desc, &late),
+        Err(InputLayoutError::Unterminated)
+    );
+    assert_eq!(
+        InputElement::parse(&desc, b""),
+        Err(InputLayoutError::Unterminated)
+    );
+    let mut last = long;
+    last[MOST_SEMANTIC_BYTES - 1] = 0;
+    let element = InputElement::parse(&desc, &last).unwrap();
+    assert_eq!(element.semantic.len(), MOST_SEMANTIC_BYTES - 1);
+}

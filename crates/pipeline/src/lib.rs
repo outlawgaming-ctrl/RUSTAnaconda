@@ -190,6 +190,114 @@ pub struct StreamOutput {
     pub rasterized_stream: u32,
 }
 
+/// The bytes of one `D3D12_INPUT_ELEMENT_DESC` in the array an
+/// [`Subobject::InputLayout`] names.
+pub const INPUT_ELEMENT_BYTES: usize = 32;
+/// The most elements one input layout has: D3D12's limit.
+pub const MOST_INPUT_ELEMENTS: u32 = 32;
+/// The most bytes of a semantic name read, its end included.
+pub const MOST_SEMANTIC_BYTES: usize = 64;
+/// `D3D12_APPEND_ALIGNED_ELEMENT`: the element follows the one before it.
+/// Not an offset, and not worked out here (vertex-fetch.md F3).
+pub const APPEND_ALIGNED: u32 = 0xFFFF_FFFF;
+
+/// Where each field of a `D3D12_INPUT_ELEMENT_DESC` is.
+const ELEMENT_NAME_AT: usize = 0;
+const ELEMENT_INDEX_AT: usize = 8;
+const ELEMENT_FORMAT_AT: usize = 12;
+const ELEMENT_SLOT_AT: usize = 16;
+const ELEMENT_OFFSET_AT: usize = 20;
+const ELEMENT_CLASS_AT: usize = 24;
+const ELEMENT_STEP_AT: usize = 28;
+
+/// One input element of a pipeline's input layout, as D3D12 numbers it.
+/// `offset` is kept as the title gave it, [`APPEND_ALIGNED`] included.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct InputElement {
+    pub semantic: String,
+    pub index: u32,
+    /// A DXGI format value.
+    pub format: u32,
+    pub slot: u32,
+    pub offset: u32,
+    /// Per vertex (0) or per instance (1).
+    pub class: u32,
+    /// Instances per element step; 0 for per-vertex data.
+    pub step: u32,
+}
+
+/// Why an input layout is not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum InputLayoutError {
+    /// More elements than [`MOST_INPUT_ELEMENTS`].
+    Count(u32),
+    /// A semantic name with no end within [`MOST_SEMANTIC_BYTES`].
+    Unterminated,
+}
+
+impl fmt::Display for InputLayoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InputLayoutError::Count(count) => {
+                write!(f, "{count} input elements, over {MOST_INPUT_ELEMENTS}")
+            }
+            InputLayoutError::Unterminated => write!(
+                f,
+                "a semantic name with no end within {MOST_SEMANTIC_BYTES} bytes"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for InputLayoutError {}
+
+/// The bytes of the element array of an input layout of `count` elements,
+/// or why it is not read.
+pub fn input_layout_bytes(count: u32) -> Result<usize, InputLayoutError> {
+    if count > MOST_INPUT_ELEMENTS {
+        return Err(InputLayoutError::Count(count));
+    }
+    Ok(count as usize * INPUT_ELEMENT_BYTES)
+}
+
+impl InputElement {
+    /// The title address of the semantic name of the element `desc`.
+    pub fn name_address(desc: &[u8; INPUT_ELEMENT_BYTES]) -> u64 {
+        u64::from_le_bytes(field(desc, ELEMENT_NAME_AT))
+    }
+
+    /// The element `desc`, whose semantic name is at the start of `name`:
+    /// the bytes read at [`InputElement::name_address`], at most
+    /// [`MOST_SEMANTIC_BYTES`] of them counted.
+    pub fn parse(
+        desc: &[u8; INPUT_ELEMENT_BYTES],
+        name: &[u8],
+    ) -> Result<InputElement, InputLayoutError> {
+        let capped = &name[..name.len().min(MOST_SEMANTIC_BYTES)];
+        let end = capped
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or(InputLayoutError::Unterminated)?;
+        let dword = |at| u32::from_le_bytes(field(desc, at));
+        Ok(InputElement {
+            semantic: String::from_utf8_lossy(&capped[..end]).into_owned(),
+            index: dword(ELEMENT_INDEX_AT),
+            format: dword(ELEMENT_FORMAT_AT),
+            slot: dword(ELEMENT_SLOT_AT),
+            offset: dword(ELEMENT_OFFSET_AT),
+            class: dword(ELEMENT_CLASS_AT),
+            step: dword(ELEMENT_STEP_AT),
+        })
+    }
+}
+
+/// The `N` bytes of `desc` at `at`; every caller's field is inside it.
+fn field<const N: usize>(desc: &[u8; INPUT_ELEMENT_BYTES], at: usize) -> [u8; N] {
+    desc[at..at + N]
+        .try_into()
+        .expect("a field inside the desc")
+}
+
 /// One decoded subobject.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Subobject<'a> {

@@ -12,6 +12,9 @@
 //! container says besides the code, as hex dwords (shader-resources.md
 //! PR 3, Q7); with `ANACONDA_SHADER_SURVEY`, a survey line before it too:
 //! what it holds behind its first stops, in counts (§10).
+//! Each distinct input layout is copied at creation, logged once with a
+//! number, and named by number on the draw line (vertex-fetch.md
+//! F3, PR 1); nothing is keyed on it yet.
 
 use anaconda_measure::Hatch;
 use anaconda_memory::list as recorded;
@@ -19,13 +22,14 @@ use anaconda_memory::{Descriptions, DrawPipeline};
 use anaconda_native::with_run;
 use anaconda_pipeline::launch::{combined, Launch, LaunchRefusal};
 use anaconda_pipeline::{
-    carried, host_topology, parse, Blob, Carried, Stage, Subobject, TOPOLOGY_RECTANGLE,
+    carried, host_topology, input_layout_bytes, parse, Blob, Carried, InputElement, Stage,
+    Subobject, APPEND_ALIGNED, INPUT_ELEMENT_BYTES, MOST_SEMANTIC_BYTES, TOPOLOGY_RECTANGLE,
     TOPOLOGY_TRIANGLE,
 };
 use anaconda_shader::container::{draw_entries, draw_line, report, DrawEntry};
 use anaconda_shader::{rectangle, ColourFormat, RectStop};
 use std::collections::btree_map::Entry;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Where the console's compute pipeline description keeps its shader's
@@ -35,6 +39,10 @@ const COMPUTE_CODE_AT: usize = 8;
 /// The most title memory copied for one stream or shader; a longer one is
 /// a length misread, and is not read.
 const MOST_COPIED: usize = 64 << 20;
+
+/// The bytes of a page of title memory: the unit in which it is readable
+/// or not.
+const PAGE_BYTES: u64 = 0x1000;
 
 /// `len` as a length to copy: not zero and not past [`MOST_COPIED`].
 fn copied_len(len: u64) -> Option<usize> {
@@ -171,11 +179,11 @@ static REPORTS: Mutex<BTreeMap<Vec<u8>, String>> = Mutex::new(BTreeMap::new());
 /// none; and `report`'s other lines, the survey and the evidence, only
 /// then. So a run's log has them once for each distinct shader, however
 /// many pipelines share it.
-fn first_seen(
-    reports: &mut BTreeMap<Vec<u8>, String>,
-    code: Vec<u8>,
-    report: impl FnOnce(&[u8]) -> (String, Vec<String>),
-) -> (String, Vec<String>) {
+fn first_seen<K: Ord, V: Clone>(
+    reports: &mut BTreeMap<K, V>,
+    code: K,
+    report: impl FnOnce(&K) -> (V, Vec<String>),
+) -> (V, Vec<String>) {
     match reports.entry(code) {
         Entry::Occupied(seen) => (seen.get().clone(), Vec::new()),
         Entry::Vacant(new) => {
@@ -183,6 +191,113 @@ fn first_seen(
             (new.insert(line).clone(), first)
         }
     }
+}
+
+/// A pipeline's input elements, or why they are not read.
+type Layout = Result<Vec<InputElement>, String>;
+
+/// The input layouts seen, each with its number, so each is logged once.
+struct Layouts {
+    numbers: BTreeMap<Layout, usize>,
+    /// Elements with an append-aligned offset, over every layout seen.
+    append_aligned: usize,
+}
+
+static LAYOUTS: Mutex<Layouts> = Mutex::new(Layouts {
+    numbers: BTreeMap::new(),
+    append_aligned: 0,
+});
+
+/// The input layout of `count` elements at `elements` in title memory.
+/// Copied here, inside the title's create call, as the title's array need
+/// not outlive it.
+fn input_layout(elements: u64, count: u32) -> Layout {
+    let len = input_layout_bytes(count).map_err(|e| e.to_string())?;
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let descs = title_bytes(elements, len as u64)
+        .ok_or_else(|| format!("no readable element array at {elements:#x}"))?;
+    descs
+        .chunks_exact(INPUT_ELEMENT_BYTES)
+        .map(|desc| {
+            let desc = desc.try_into().expect("an exact chunk");
+            let at = InputElement::name_address(desc);
+            let name = semantic_name(at).ok_or_else(|| format!("no readable name at {at:#x}"))?;
+            InputElement::parse(desc, &name).map_err(|e| e.to_string())
+        })
+        .collect()
+}
+
+/// The bytes of a semantic name at `address`: to the end of its page, and
+/// into the next only when no end was found there, to at most
+/// [`MOST_SEMANTIC_BYTES`]. A fixed-length read could reach into an
+/// unreadable page and fail whole.
+fn semantic_name(address: u64) -> Option<Vec<u8>> {
+    let most = MOST_SEMANTIC_BYTES as u64;
+    let in_page = (PAGE_BYTES - address % PAGE_BYTES).min(most);
+    let mut name = title_bytes(address, in_page)?;
+    if !name.contains(&0) && in_page < most {
+        // An unreadable next page leaves the name without an end, which
+        // the parse refuses.
+        let next = address.checked_add(in_page);
+        name.extend(
+            next.and_then(|at| title_bytes(at, most - in_page))
+                .unwrap_or_default(),
+        );
+    }
+    Some(name)
+}
+
+/// The number of the input layout of `count` elements at `elements`; and,
+/// the first time that layout is seen, its line.
+fn of_layout(elements: u64, count: u32) -> (usize, Vec<String>) {
+    let layout = input_layout(elements, count);
+    let mut layouts = LAYOUTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let Layouts {
+        numbers,
+        append_aligned,
+    } = &mut *layouts;
+    let next = numbers.len();
+    first_seen(numbers, layout, |layout| {
+        let line = match layout {
+            Ok(elements) => {
+                let aligned = elements
+                    .iter()
+                    .filter(|e| e.offset == APPEND_ALIGNED)
+                    .count();
+                *append_aligned += aligned;
+                let said: Vec<_> = elements.iter().map(element_said).collect();
+                format!(
+                    "input layout {next} of {} elements: [{}]; append-aligned offsets {aligned}, \
+                     {append_aligned} in the run",
+                    elements.len(),
+                    said.join(", ")
+                )
+            }
+            Err(why) => format!("input layout {next} not read: {why}"),
+        };
+        (next, vec![line])
+    })
+}
+
+/// `element` as a layout's line says it.
+fn element_said(element: &InputElement) -> String {
+    let offset = match element.offset {
+        APPEND_ALIGNED => "append-aligned".to_string(),
+        offset => offset.to_string(),
+    };
+    format!(
+        "{}{} format {} slot {} offset {offset} class {} step {}",
+        element.semantic, element.index, element.format, element.slot, element.class, element.step
+    )
+}
+
+/// A layout's number as the draw line says it.
+fn layout_named(layout: Option<usize>) -> String {
+    layout.map_or("no input layout".to_string(), |n| {
+        format!("input layout {n}")
+    })
 }
 
 /// Whether this run surveys its shaders (`ANACONDA_SHADER_SURVEY`), read
@@ -227,7 +342,7 @@ pub(crate) fn of_stream(address: u64, size: u64) -> (Vec<String>, Option<recorde
         Err(error) => return (vec![format!("pipeline stream not parsed: {error}")], None),
     };
     let mut lines = Vec::new();
-    let (mut vertex, mut pixel) = (None, None);
+    let (mut vertex, mut pixel, mut layout) = (None, None, None);
     let mut state = State {
         targets: Vec::new(),
         depth: 0,
@@ -259,6 +374,11 @@ pub(crate) fn of_stream(address: u64, size: u64) -> (Vec<String>, Option<recorde
                 let named = formats.get(..*count as usize).unwrap_or(formats);
                 state.targets = named.to_vec();
             }
+            Subobject::InputLayout { elements, count } => {
+                let (number, first) = of_layout(*elements, *count);
+                lines.extend(first);
+                layout = Some(number);
+            }
             Subobject::DepthStencilFormat(format) => state.depth = *format,
             Subobject::PrimitiveTopology(topology) => state.topology = *topology,
             Subobject::SampleDesc { count, .. } => state.samples = *count,
@@ -267,7 +387,7 @@ pub(crate) fn of_stream(address: u64, size: u64) -> (Vec<String>, Option<recorde
     }
     let mut bound = None;
     if let Some((vertex, pixel)) = vertex.zip(pixel) {
-        let (line, described) = of_draw(vertex, pixel, &state);
+        let (line, described) = of_draw(vertex, pixel, layout, &state);
         lines.push(line);
         bound = described.map(|description| recorded::Pipeline {
             description,
@@ -323,12 +443,21 @@ struct Draws {
     /// Each description's number, by the address of its entries and its
     /// state; the `Arc` in `descriptions` keeps the address taken.
     numbers: BTreeMap<(usize, State), usize>,
+    /// The input layout each entries were first drawn with, by the
+    /// address of the entries.
+    layouts: BTreeMap<usize, Option<usize>>,
+    /// The entries seen with a second input layout, by address: what
+    /// keying descriptions on the layout would split (vertex-fetch.md
+    /// F3).
+    two_layouts: BTreeSet<usize>,
 }
 
 static DRAWS: Mutex<Draws> = Mutex::new(Draws {
     entries: BTreeMap::new(),
     descriptions: Vec::new(),
     numbers: BTreeMap::new(),
+    layouts: BTreeMap::new(),
+    two_layouts: BTreeSet::new(),
 });
 
 impl Draws {
@@ -344,16 +473,43 @@ impl Draws {
             self.descriptions.len() - 1
         })
     }
+
+    /// The input layout of a draw of `entries` with `layout`, as its line
+    /// says it; with the layout the entries were first seen with when that
+    /// was another, and how many entries have been seen with two.
+    fn layout_said(&mut self, entries: &Arc<Entries>, layout: Option<usize>) -> String {
+        let key = Arc::as_ptr(entries) as usize;
+        let first = *self.layouts.entry(key).or_insert(layout);
+        let said = layout_named(layout);
+        if first == layout {
+            return said;
+        }
+        self.two_layouts.insert(key);
+        format!(
+            "{said}, its code first seen with {}; code seen with two layouts {}",
+            layout_named(first),
+            self.two_layouts.len()
+        )
+    }
 }
 
 /// The draw entries' line (docs/shader-draw-form.md §8 step 6) for a
 /// pipeline's vertex and pixel code drawing with `state`, and, when the
 /// run's GPU makes draw pipelines, whether it made one from them; and the
 /// number of the pipeline's description, when its entries are made.
-fn of_draw(vertex: Blob, pixel: Blob, state: &State) -> (String, Option<usize>) {
+fn of_draw(
+    vertex: Blob,
+    pixel: Blob,
+    layout: Option<usize>,
+    state: &State,
+) -> (String, Option<usize>) {
     let mut number = None;
     let made = entries_of(vertex, pixel, state).and_then(|(entries, described)| {
         number = Some(described);
+        let layout = DRAWS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .layout_said(&entries, layout);
         let line = draw_line(Ok(&entries.0), Ok(&entries.1));
         let geometry = geometry(&entries, state);
         let line = match geometry {
@@ -361,7 +517,7 @@ fn of_draw(vertex: Blob, pixel: Blob, state: &State) -> (String, Option<usize>) 
             None => line,
         };
         let line = format!(
-            "{line}; description {described}; targets {:?}, depth {}; {}",
+            "{line}; description {described}; {layout}; targets {:?}, depth {}; {}",
             state.targets,
             state.depth,
             launch_said(&entries.2)
@@ -624,7 +780,7 @@ pub(crate) mod tests {
     fn a_shader_is_surveyed_the_first_time_its_code_is_seen() {
         let mut reports = BTreeMap::new();
         let mut made = 0;
-        let mut report = |code: &[u8]| {
+        let mut report = |code: &Vec<u8>| {
             made += 1;
             (format!("line {code:?}"), vec!["survey".to_string()])
         };
@@ -672,7 +828,12 @@ pub(crate) mod tests {
     /// A graphics stream with the depth format `depth` whose draw entries
     /// are already made, so it is described without real shaders.
     pub(crate) fn described_stream(depth: u32) -> Vec<u8> {
-        let code = DESCRIBED_CODE.to_vec();
+        described_with(&DESCRIBED_CODE, depth)
+    }
+
+    /// [`described_stream`] with its own `code`, so a test whose streams
+    /// change what is said of the entries shares them with no other.
+    fn described_with(code: &'static [u8], depth: u32) -> Vec<u8> {
         let entry = DrawEntry {
             hlsl: "entry".to_string(),
             stops: Vec::new(),
@@ -683,9 +844,9 @@ pub(crate) mod tests {
         let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
         draws
             .entries
-            .entry((code.clone(), code, vec![FLOAT4]))
+            .entry((code.to_vec(), code.to_vec(), vec![FLOAT4]))
             .or_insert_with(|| Ok(Arc::new(entries(entry.clone(), entry))));
-        graphics_stream(&DESCRIBED_CODE, FLOAT4, depth)
+        graphics_stream(code, FLOAT4, depth)
     }
 
     #[test]
@@ -870,7 +1031,7 @@ pub(crate) mod tests {
         let line = lines.last().unwrap();
         let bare = bare.expect("entries made");
         let said = format!(
-            "; description {}; targets [{FLOAT4}], depth 0; launch not taken: \
+            "; description {}; no input layout; targets [{FLOAT4}], depth 0; launch not taken: \
              the user-SGPR table was not read; state not carried: no blend record",
             bare.description
         );
@@ -981,5 +1142,152 @@ pub(crate) mod tests {
         // The first page is never mapped.
         assert_eq!(title_bytes(8, 16), None);
         assert_eq!(of_stream(8, 16).0, ["no readable pipeline stream"]);
+    }
+
+    /// Code only the input layout tests name: their layouts are seen with
+    /// its entries, and with no other test's.
+    static LAYOUT_CODE: [u8; 8] = *b"layouts!";
+
+    /// An input layout record naming `count` elements at `elements`: a pad
+    /// word, so the pointer is aligned, then the pointer and the count.
+    fn layout_record(elements: u64, count: u32) -> Vec<u8> {
+        const INPUT_LAYOUT: u32 = 12;
+        record(
+            INPUT_LAYOUT,
+            &[0, elements as u32, (elements >> 32) as u32, count],
+        )
+    }
+
+    /// A semantic name in a buffer of the most bytes read, so a read of it
+    /// stays in the buffer.
+    fn name_buffer(name: &[u8]) -> [u8; MOST_SEMANTIC_BYTES] {
+        let mut buffer = [0; MOST_SEMANTIC_BYTES];
+        buffer[..name.len()].copy_from_slice(name);
+        buffer
+    }
+
+    /// An element desc: name pointer, index, format, slot, offset, class
+    /// and step rate, as D3D12 lays them out.
+    fn element_desc(name: &[u8], index: u32, format: u32, offset: u32) -> Vec<u8> {
+        let name = name.as_ptr() as u64;
+        let dwords = [index, format, 0, offset, 0, 0];
+        let mut desc = name.to_le_bytes().to_vec();
+        desc.extend(dwords.iter().flat_map(|d| d.to_le_bytes()));
+        assert_eq!(desc.len(), INPUT_ELEMENT_BYTES);
+        desc
+    }
+
+    /// The first line of `lines` that starts with `start`.
+    fn line_starting<'a>(lines: &'a [String], start: &str) -> &'a str {
+        let found = lines.iter().find(|l| l.starts_with(start));
+        found.unwrap_or_else(|| panic!("no {start:?} in {lines:?}"))
+    }
+
+    #[test]
+    fn each_input_layout_is_logged_once_and_named_on_the_draw_line() {
+        // DXGI's R32G32B32_FLOAT and R8G8B8A8_UNORM.
+        const POSITION: u32 = 6;
+        const COLOUR: u32 = 28;
+        let name = name_buffer(b"LOGGEDONCE");
+        let mut descs = element_desc(&name, 0, POSITION, 0);
+        descs.extend(element_desc(&name, 1, COLOUR, APPEND_ALIGNED));
+        let mut stream = described_with(&LAYOUT_CODE, 0);
+        stream.extend(layout_record(descs.as_ptr() as u64, 2));
+        let (lines, bound) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        let logged = line_starting(&lines, "input layout ");
+        let number: usize = logged["input layout ".len()..]
+            .split(' ')
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{logged}"));
+        let said = format!(
+            "input layout {number} of 2 elements: [LOGGEDONCE0 format 6 slot 0 offset 0 class 0 \
+             step 0, LOGGEDONCE1 format 28 slot 0 offset append-aligned class 0 step 0]; \
+             append-aligned offsets 1, "
+        );
+        assert!(logged.starts_with(&said), "{logged}");
+        let named = format!("; input layout {number}");
+        assert!(lines.last().unwrap().contains(&named), "{lines:?}");
+        assert!(bound.is_some());
+        // Seen again: named, not logged.
+        let (lines, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        assert!(!lines.iter().any(|l| l.starts_with("input layout ")));
+        assert!(lines.last().unwrap().contains(&named), "{lines:?}");
+    }
+
+    #[test]
+    fn a_layout_not_read_is_logged_and_the_pipeline_still_described() {
+        let unterminated = [b'A'; MOST_SEMANTIC_BYTES];
+        let unterminated = element_desc(&unterminated, 0, 0, 0);
+        let refused = [
+            (layout_record(0, 1), "no readable element array at 0x0"),
+            (layout_record(0, 33), "33 input elements, over 32"),
+            (
+                layout_record(unterminated.as_ptr() as u64, 1),
+                "a semantic name with no end within 64 bytes",
+            ),
+        ];
+        for (record, why) in refused {
+            let mut stream = described_with(&LAYOUT_CODE, 0);
+            stream.extend(record);
+            let (lines, bound) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+            let logged = line_starting(&lines, "input layout ");
+            assert!(logged.ends_with(&format!(" not read: {why}")), "{logged}");
+            assert!(bound.is_some(), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_semantic_name_is_read_into_the_next_page_only_without_an_end() {
+        let pages = vec![0u8; 3 * PAGE_BYTES as usize];
+        let base = pages.as_ptr() as u64;
+        // Three bytes before a page end.
+        let at = (base / PAGE_BYTES + 2) * PAGE_BYTES - 3;
+        let mut pages = pages;
+        let put = |pages: &mut Vec<u8>, name: &[u8]| {
+            let from = (at - base) as usize;
+            pages[from..from + name.len()].copy_from_slice(name);
+        };
+        put(&mut pages, b"AB\0");
+        assert_eq!(semantic_name(at), Some(b"AB\0".to_vec()));
+        put(&mut pages, b"ABCDE\0");
+        let name = semantic_name(at).unwrap();
+        assert_eq!(name.len(), MOST_SEMANTIC_BYTES);
+        assert!(name.starts_with(b"ABCDE\0"));
+    }
+
+    #[test]
+    fn code_seen_with_a_second_layout_is_counted() {
+        let entry = DrawEntry {
+            hlsl: String::new(),
+            stops: Vec::new(),
+            stop_names: Vec::new(),
+            handed_on: Vec::new(),
+            user_sgprs: Err(LaunchRefusal::NotRead),
+        };
+        let mut draws = Draws {
+            entries: BTreeMap::new(),
+            descriptions: Vec::new(),
+            numbers: BTreeMap::new(),
+            layouts: BTreeMap::new(),
+            two_layouts: BTreeSet::new(),
+        };
+        let (a, b) = (
+            Arc::new(entries(entry.clone(), entry.clone())),
+            Arc::new(entries(entry.clone(), entry)),
+        );
+        assert_eq!(draws.layout_said(&a, Some(1)), "input layout 1");
+        assert_eq!(draws.layout_said(&a, Some(1)), "input layout 1");
+        assert_eq!(
+            draws.layout_said(&a, None),
+            "no input layout, its code first seen with input layout 1; \
+             code seen with two layouts 1"
+        );
+        assert_eq!(draws.layout_said(&b, None), "no input layout");
+        let second = draws.layout_said(&b, Some(2));
+        assert!(second.ends_with("code seen with two layouts 2"), "{second}");
+        // The same code again counts once.
+        let again = draws.layout_said(&a, Some(3));
+        assert!(again.ends_with("code seen with two layouts 2"), "{again}");
     }
 }
