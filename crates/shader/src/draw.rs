@@ -751,7 +751,7 @@ diffs[0][i] = 0u;
 diffs[1][i] = 0u;
 }
 uint why = 0u;
-[loop] for (uint d = 0u; d < DIFFERENCES; d++)
+[unroll] for (uint d = 0u; d < DIFFERENCES; d++)
 {
 uint2 difference = DIFFERENCE[d];
 uint made = 0u;
