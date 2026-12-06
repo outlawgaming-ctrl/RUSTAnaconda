@@ -280,6 +280,9 @@ pub struct Arguments {
     /// Whether the launch SGPRs come from an assumed map
     /// (`Hatch::ShaderApproximate`).
     pub approximate: bool,
+    /// Whether the vertex entry fetches its inputs, as the host writes
+    /// the fetch (`Hatch::VertexFetchAssumed`).
+    pub fetch_assumed: bool,
     /// Whether the draw's targets' earlier contents count and are not
     /// carried (`Hatch::PlaceholderTexture`).
     pub placeholder: bool,
@@ -792,6 +795,7 @@ impl Recorder<'_> {
         Ok(Made {
             waited,
             approximate: arguments.approximate,
+            fetch_assumed: arguments.fetch_assumed,
             placeholder: arguments.placeholder,
         })
     }

@@ -32,7 +32,7 @@ use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12Device3, ID3D12Heap, ID3D12Resource,
     D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, D3D12_RESOURCE_STATE_COMMON,
 };
-use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION};
+use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
 
 /// A heap over title memory and the buffer that spans it.
 pub struct TitleMemory {
@@ -221,8 +221,22 @@ impl Region {
     /// The buffer over the region, opening it on `device` the first time.
     fn buffer(&mut self, device: &ID3D12Device) -> Result<&ID3D12Resource, String> {
         if self.opened.is_none() {
-            // SAFETY: the base of a whole allocation, checked at commit; a
-            // free lets go of the region before the host frees its pages.
+            // The device refuses a heap over an allocation with pages not
+            // committed (E_INVALIDARG), so refuse it here, by name.
+            // shortcut: a reserve committed in parts reaches the GPU only
+            // once all of it is committed; open the committed run alone
+            // (OpenExistingHeapFromAddress1) when a title needs that.
+            let (len, committed) = allocation(self.base)?;
+            if committed < len {
+                return Err(format!(
+                    "only {committed:#x} of the {len:#x} bytes at {:#x} are committed; \
+                     a heap opens over a wholly committed allocation only",
+                    self.base
+                ));
+            }
+            // SAFETY: the base of a whole allocation, checked at commit,
+            // committed whole, checked above; a free lets go of the region
+            // before the host frees its pages.
             let memory = unsafe { TitleMemory::open(device, self.base as *const c_void) }?;
             // The address map was made from the query at commit; a heap
             // shorter than that would leave mapped addresses past its end.
@@ -365,7 +379,8 @@ impl fmt::Debug for TitleHeaps {
 
 impl GpuMemory for TitleHeaps {
     /// Maps the whole allocation that holds `address`, as a heap opens over
-    /// a whole allocation only: a commit inside one held already is in it.
+    /// a whole allocation only, once all of it is committed: a commit inside
+    /// one held already is in it.
     fn commit(&self, address: u64, _len: u64) -> Result<(), String> {
         // Refused here, as when every commit opened at once, rather than
         // only at the GPU's first use: the device cannot open any.
@@ -373,7 +388,7 @@ impl GpuMemory for TitleHeaps {
             .cast::<ID3D12Device3>()
             .map_err(|e| format!("the device cannot open heaps over existing memory: {e}"))?;
         let base = allocation_base(address)?;
-        let len = allocation_len(base)?;
+        let (len, _) = allocation(base)?;
         let mut held = self.held.lock().unwrap();
         if let Some(region) = held.regions.get(&base) {
             // An allocation keeps its size; another size means a free was
@@ -467,9 +482,11 @@ fn allocation_base(address: u64) -> Result<u64, String> {
 }
 
 /// The bytes of the whole allocation that starts at `address`, as the heap
-/// opened over it spans: every run of pages that shares its base.
-fn allocation_len(address: u64) -> Result<u64, String> {
+/// opened over it spans (every run of pages that shares its base), and how
+/// many of them are committed.
+fn allocation(address: u64) -> Result<(u64, u64), String> {
     let mut len = 0u64;
+    let mut committed = 0u64;
     loop {
         let at = address.wrapping_add(len) as *const c_void;
         let mut info = MEMORY_BASIC_INFORMATION::default();
@@ -480,6 +497,9 @@ fn allocation_len(address: u64) -> Result<u64, String> {
             break;
         }
         len += info.RegionSize as u64;
+        if info.State == MEM_COMMIT {
+            committed += info.RegionSize as u64;
+        }
     }
     if len == 0 {
         // A heap opens over a whole allocation, never part of one.
@@ -487,5 +507,5 @@ fn allocation_len(address: u64) -> Result<u64, String> {
             "no allocation starts at {address:#x}; only whole allocations open in place"
         ));
     }
-    Ok(len)
+    Ok((len, committed))
 }

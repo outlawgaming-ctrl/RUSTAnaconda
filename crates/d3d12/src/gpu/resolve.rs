@@ -22,18 +22,25 @@
 //!   SGPR and the row kinds not known (5 and 6, as 0) are assumed
 //!   (`Hatch::ShaderApproximate`), logged once per description.
 //! - The memory is the title region the first root view's address lies
-//!   in, opened as `TitleHeaps::use_at` opens it; an address in none
-//!   refuses the draw ([`Unresolved::Memory`]). With no root view the
+//!   in, or with no root view the region of the vertex buffer the draw
+//!   fetches from, opened as `TitleHeaps::use_at` opens it; an address in
+//!   none refuses the draw ([`Unresolved::Memory`]). With neither the
 //!   launch block is bound as memory under a region of 0 dwords, so every
 //!   read stops its lane.
 //! - A draw whose pipeline's fetch plan is not its description's entries'
 //!   is dropped ([`Unresolved::LayoutChanged`], design vertex-fetch.md
-//!   F3), logged once a description with both input layouts. Until vertex
-//!   fetch 7b writes the buffer header, every draw of a fetching
-//!   description is dropped too ([`Unresolved::VertexBuffer`]); at its
-//!   first, vertex 0 of the buffer its plan reads is logged decoded by the
-//!   plan, read from title memory without the title's ordering (F4,
-//!   [`anaconda_memory::list::resolve::vertex_line`]).
+//!   F3), logged once a description with both input layouts. A draw whose
+//!   vertex entry fetches has the buffer its plan reads written into the
+//!   launch block's buffer header (F7); it is dropped when that buffer is
+//!   not bound or cannot be read ([`Unresolved::VertexBuffer`], logged
+//!   once a description with why), or when a root view chose the region
+//!   and the buffer is not all inside it ([`Unresolved::FetchRegion`],
+//!   logged once a description with both addresses). A made one counts
+//!   `Hatch::VertexFetchAssumed` (F8); at a description's first, vertex 0
+//!   of the buffer is logged decoded by the plan, read from title memory
+//!   without the title's ordering (F4,
+//!   [`anaconda_memory::list::resolve::vertex_line`]), and what is
+//!   assumed ([`anaconda_memory::list::resolve::fetch_assumed_line`]).
 //! - Each draw's launch block and `stops` buffers are pieces of two rings
 //!   mapped for the CPU: the launch ring in an upload heap, the stop ring
 //!   in a custom write-back heap the GPU writes as a UAV, zeroed on the CPU
@@ -49,8 +56,9 @@ use anaconda_memory::list::barrier::{
 };
 use anaconda_memory::list::replay::{Barrier, Draw, Unresolved};
 use anaconda_memory::list::resolve::{
-    fetch_refusal, fetch_view, launch_sgprs, made_line, placeholder, resource_description,
-    stops_reached, target_refusal, vertex_line, DrawFacts,
+    fetch_assumed_line, fetch_buffer, fetch_view, launch_sgprs, made_line, memory_address,
+    placeholder, region_refusal, resource_description, stops_reached, target_refusal, vertex_line,
+    DrawFacts,
 };
 use anaconda_memory::list::target::{
     Target, TargetKind, TargetView, DSV_TEXTURE2D, DSV_TEXTURE2DARRAY, RTV_TEXTURE2D,
@@ -396,9 +404,9 @@ impl DrawResolver {
 
 impl DrawResolver {
     /// Logs, once a description, why its draw made with a pipeline of
-    /// `facts` is dropped for its fetch ([`fetch_refusal`]): both input
+    /// `facts` is dropped for its fetch ([`fetch_buffer`]): both input
     /// layouts when its pipeline's plan is not its entries', else the
-    /// vertex-0 line.
+    /// vertex-0 line, which says why the buffer was not read.
     fn log_fetch_refused(&self, facts: &DrawFacts, draw: &Draw) {
         let description = draw.description;
         // Keyed on the description alone, so a second pipeline layout of
@@ -433,7 +441,7 @@ impl DrawResolver {
     fn vertex_said(&self, facts: &DrawFacts, draw: &Draw) -> Option<String> {
         let fetch = facts.fetch.as_ref()?;
         let buffer = match fetch_view(fetch, draw) {
-            Ok(buffer) => buffer,
+            Ok((buffer, _)) => buffer,
             Err(why) => {
                 // Which check refused: an unbound slot or the view's own.
                 let why = why.map_or("not bound".to_string(), |why| format!("{why:?}"));
@@ -717,10 +725,9 @@ impl Resolve for DrawResolver {
         if let Some(why) = target_refusal(&facts, draw) {
             return Err(why);
         }
-        if let Some(why) = fetch_refusal(&facts, draw) {
+        let fetched = fetch_buffer(&facts, draw).inspect_err(|_| {
             self.log_fetch_refused(&facts, draw);
-            return Err(why);
-        }
+        })?;
         let launch = match &facts.launch {
             Ok(launch) => launch,
             Err(why) => {
@@ -729,7 +736,7 @@ impl Resolve for DrawResolver {
                 return Err(Unresolved::LaunchSgprs);
             }
         };
-        let (sgprs, address) = launch_sgprs(launch, draw).inspect_err(|_| {
+        let (sgprs, view) = launch_sgprs(launch, draw).inspect_err(|_| {
             let line = format!(
                 "description {}: launch {launch} not filled from root views {:?}, constants {:?} and tables {:?}",
                 draw.description,
@@ -739,6 +746,7 @@ impl Resolve for DrawResolver {
             );
             self.inner.lock().unwrap().log_once(line);
         })?;
+        let address = memory_address(view, fetched.as_ref().map(|(buffer, _)| buffer));
         let assumed = launch
             .sources
             .iter()
@@ -748,7 +756,7 @@ impl Resolve for DrawResolver {
                 "description {}: launch {launch} drawn with unknown kinds as 0{}",
                 draw.description,
                 if address.is_none() {
-                    " and no root view, so memory reads nothing"
+                    " and no root view or buffer, so memory reads nothing"
                 } else {
                     ""
                 }
@@ -771,6 +779,24 @@ impl Resolve for DrawResolver {
                         return Err(Unresolved::Memory);
                     }
                 };
+                if let Some((buffer, _)) = &fetched {
+                    if let Some(why) = region_refusal(view, buffer, base, len) {
+                        let line = format!(
+                            "description {}: fetch region: the buffer at {:#x} size {} is not all inside the region {base:#x}+{len:#x} the root view at {:#x} chose",
+                            draw.description,
+                            buffer.address,
+                            buffer.size,
+                            view.unwrap_or_default()
+                        );
+                        // Keyed on the description, so another address logs
+                        // nothing more.
+                        let key = format!("fetch region {}", draw.description);
+                        if self.inner.lock().unwrap().logged.insert(key) {
+                            eprintln!("[graphics] resolve: {line}");
+                        }
+                        return Err(why);
+                    }
+                }
                 let dwords = u32::try_from(len / DWORD_BYTES).map_err(|_| Unresolved::Memory)?;
                 // SAFETY: a live buffer, kept open by the heaps for the run.
                 let memory = unsafe { buffer.GetGPUVirtualAddress() };
@@ -778,7 +804,21 @@ impl Resolve for DrawResolver {
             }
         };
         let made = format!("made {}", draw.description);
-        let block = draw_launch(&sgprs, launch.prim_mask_sgpr, region);
+        let first = !self.inner.lock().unwrap().logged.contains(&made);
+        let fetch_lines = match (&facts.fetch, &fetched) {
+            (Some(fetch), Some((buffer, _))) if first => {
+                let vertex_0 = self.vertex_said(&facts, draw);
+                let assumed = fetch_assumed_line(draw.description, fetch, buffer);
+                vertex_0
+                    .map(|line| format!("{line} (read unordered, evidence only)"))
+                    .into_iter()
+                    .chain([assumed])
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let buffer = fetched.as_ref().map(|(_, buffer)| buffer);
+        let block = draw_launch(&sgprs, launch.prim_mask_sgpr, region, buffer);
         let [vertex, pixel, geometry] = facts.stop_slots;
         let slots = vertex + pixel + geometry;
         let mut inner = self.inner.lock().unwrap();
@@ -789,6 +829,9 @@ impl Resolve for DrawResolver {
             .ok_or(Unresolved::Arguments)?;
         if inner.logged.insert(made) {
             eprintln!("[graphics] resolve: {}", made_line(draw));
+            for line in fetch_lines {
+                eprintln!("[graphics] resolve: {line}");
+            }
         }
         inner.pending.push(Pending {
             at: stops_at,
@@ -816,6 +859,7 @@ impl Resolve for DrawResolver {
                 stops + dword(vertex + pixel)
             },
             approximate: true,
+            fetch_assumed: fetched.is_some(),
             placeholder,
             fill,
         })

@@ -195,13 +195,19 @@ pub const DRAW_PRIM_MASK: u32 = 0x0000_a5a5;
 
 /// The launch block of a replayed draw (§9.9 step 8) whose entries take
 /// each `(sgpr, value)` of `sgprs` and the primitive mask in
-/// `s[prim_mask_sgpr]`, and read `region` as `memory`. Every other SGPR is
-/// 0. The scalar head does not depend on the program's layout, as
+/// `s[prim_mask_sgpr]`, read `region` as `memory` and fetch their
+/// vertices from `buffer` (all zero with none). Every other SGPR is 0. The
+/// scalar head does not depend on the program's layout, as
 /// [`Layout::launch`] keeps only the head.
 ///
 /// Panics when an SGPR is past the file, which
 /// [`anaconda_pipeline::launch::combined`] refuses.
-pub fn draw_launch(sgprs: &[(u8, u32)], prim_mask_sgpr: u8, region: Region) -> Vec<u32> {
+pub fn draw_launch(
+    sgprs: &[(u8, u32)],
+    prim_mask_sgpr: u8,
+    region: Region,
+    buffer: Option<&Buffer>,
+) -> Vec<u32> {
     let mut wave = Wave64::new();
     for &(sgpr, value) in sgprs {
         wave.sgprs[usize::from(sgpr)] = value;
@@ -209,7 +215,7 @@ pub fn draw_launch(sgprs: &[(u8, u32)], prim_mask_sgpr: u8, region: Region) -> V
     wave.sgprs[usize::from(prim_mask_sgpr)] = DRAW_PRIM_MASK;
     wave.m0 = DRAW_PRIM_MASK;
     wave.prim_mask = DRAW_PRIM_MASK;
-    Layout::default().launch(&wave, region, None)
+    Layout::default().launch(&wave, region, buffer)
 }
 
 // The launch map's SGPR file is the wave's.
@@ -716,7 +722,7 @@ mod tests {
             base: 0x12_3456_0000,
             dwords: 0x40,
         };
-        let block = draw_launch(&sgprs, 10, region);
+        let block = draw_launch(&sgprs, 10, region, None);
         assert_eq!(block.len(), LAUNCH_SITES);
         assert_eq!(block[8..11], [0x3456_7890, 0x12, DRAW_PRIM_MASK]);
         assert_eq!(block[M0], DRAW_PRIM_MASK);
@@ -733,6 +739,9 @@ mod tests {
             "the region header"
         );
         assert_eq!(block[LAUNCH_BUFFER..], [0; BUFFER_DWORDS], "no buffer");
+        let buffer = Buffer::checked(0x12_3456_7900, 100, 24, 24).unwrap();
+        let block = draw_launch(&sgprs, 10, region, Some(&buffer));
+        assert_eq!(block[LAUNCH_BUFFER..], [0x3456_7900, 0x12, 24, 4]);
     }
 
     #[test]

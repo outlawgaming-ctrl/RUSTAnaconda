@@ -54,18 +54,12 @@ fn warp() -> Result<(MutexGuard<'static, ()>, GpuContext), String> {
     ))
 }
 
-/// A fresh read-write title region of `bytes`, committed and untouched, at
-/// `at` or where the host puts it.
-fn title_region_at(at: Option<*const c_void>, bytes: usize) -> *mut c_void {
-    // SAFETY: a fresh allocation; each test releases it.
-    let region = unsafe { VirtualAlloc(at, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
-    assert!(!region.is_null());
-    region
-}
-
 /// A fresh read-write title region of `bytes`, committed and untouched.
 fn title_region(bytes: usize) -> *mut c_void {
-    title_region_at(None, bytes)
+    // SAFETY: a fresh allocation; each test releases it.
+    let region = unsafe { VirtualAlloc(None, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!region.is_null());
+    region
 }
 
 /// The title's bytes at `at`, `len` of them.
@@ -333,6 +327,15 @@ fn a_commit_inside_a_reserve_maps_its_whole_allocation() {
             offset: 4 * PAGE as u64
         })
     );
+    // The device opens no heap over an allocation with pages not
+    // committed, so the GPU's use waits for the rest of it.
+    let refused = heaps.use_at(page as u64).unwrap_err();
+    assert!(refused.contains("wholly committed"), "{refused}");
+    assert_eq!(heaps.opened(), 0);
+    // SAFETY: the rest of the reserve above; the page keeps its bytes.
+    let all = unsafe { VirtualAlloc(Some(reserve), BYTES, MEM_COMMIT, PAGE_READWRITE) };
+    assert_eq!(all, reserve);
+    heaps.commit(base, BYTES as u64).unwrap();
     let (buffer, offset) = heaps.use_at(page as u64).unwrap().unwrap();
     assert_eq!(offset, 4 * PAGE as u64);
     let read = gpu_read_at(&gpu, &buffer, offset, PAGE);
@@ -352,13 +355,21 @@ fn a_freed_region_is_let_go_and_one_freed_in_part_opens_again() {
     heaps.use_at(base).unwrap().unwrap();
     assert_eq!(heaps.opened(), 1);
 
-    // A page decommitted: the region stays mapped, closed until its next
-    // use opens it over the pages it still has.
+    // A page decommitted: the region stays mapped, closed, and refused
+    // while it has a gap, as the device opens no heap over one.
     heaps.release(base + PAGE as u64, PAGE as u64);
     assert_eq!(heaps.opened(), 0);
+    let gap = title.wrapping_byte_add(PAGE);
     // SAFETY: a page of the region above, no longer used.
-    unsafe { VirtualFree(title.wrapping_byte_add(PAGE), PAGE, MEM_DECOMMIT) }.unwrap();
-    // SAFETY: the region's first page, still committed.
+    unsafe { VirtualFree(gap, PAGE, MEM_DECOMMIT) }.unwrap();
+    let refused = heaps.use_at(base).unwrap_err();
+    assert!(refused.contains("wholly committed"), "{refused}");
+    // Committed again: its next use opens it over the pages it has now.
+    // SAFETY: the page decommitted above.
+    let page = unsafe { VirtualAlloc(Some(gap), PAGE, MEM_COMMIT, PAGE_READWRITE) };
+    assert_eq!(page, gap);
+    heaps.commit(page as u64, PAGE as u64).unwrap();
+    // SAFETY: the region's first page, committed throughout.
     let first = unsafe { title_bytes(title, PAGE) };
     first
         .iter_mut()
@@ -369,19 +380,16 @@ fn a_freed_region_is_let_go_and_one_freed_in_part_opens_again() {
     assert_eq!(gpu_read_at(&gpu, &buffer, 0, PAGE), &first[..]);
     drop(buffer);
 
-    // All of it freed: gone from the map, so a new allocation at the same
-    // address is mapped afresh, not refused as an overlap.
+    // All of it freed: gone from the map, so a commit at the same address
+    // is mapped afresh, not refused as an overlap. The host pages stay, so
+    // no other allocation can take the address meanwhile.
     heaps.release(base, 0);
     assert_eq!((heaps.find(base), heaps.opened()), (None, 0));
-    // SAFETY: the region above, no longer used.
-    unsafe { VirtualFree(title, 0, MEM_RELEASE) }.unwrap();
-    let again = title_region_at(Some(title), BYTES);
-    assert_eq!(again, title);
     heaps.commit(base, BYTES as u64).unwrap();
     assert!(heaps.use_at(base + 9).unwrap().is_some());
     drop(heaps);
-    // SAFETY: the region allocated again above, no longer used.
-    unsafe { VirtualFree(again, 0, MEM_RELEASE) }.unwrap();
+    // SAFETY: the region above, no longer used.
+    unsafe { VirtualFree(title, 0, MEM_RELEASE) }.unwrap();
 }
 
 /// A one-page placeholder, as the run's physical-page ranges are split

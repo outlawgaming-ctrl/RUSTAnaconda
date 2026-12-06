@@ -6,13 +6,13 @@
 //! say were reached.
 //!
 //! For a description whose vertex entry fetches (design vertex-fetch.md
-//! F7): the bound vertex buffer its plan reads ([`fetch_buffer`]), the
-//! title address whose region the draw reads as memory
-//! ([`memory_address`]), and vertex 0 decoded by the plan, for the log
-//! ([`vertex_line`]). Until vertex fetch 7b writes the buffer into the
-//! launch block and checks its region, every draw of a fetching
-//! description is dropped, and a draw whose pipeline's fetch plan is not
-//! its entries' is dropped by name ([`fetch_refusal`], vertex fetch 7a).
+//! F7): the bound vertex buffer its plan reads, written into the launch
+//! block's buffer header ([`fetch_buffer`], which also drops a draw whose
+//! pipeline's fetch plan is not its entries', F3), the title address
+//! whose region the draw reads as memory ([`memory_address`]), whether
+//! the buffer lies in that region ([`region_refusal`]), and, for the log,
+//! vertex 0 decoded by the plan ([`vertex_line`]) and what a made draw
+//! assumes ([`fetch_assumed_line`], F8).
 
 use super::replay::{Draw, Unresolved};
 use super::target::Target;
@@ -98,13 +98,23 @@ impl DrawFacts {
     }
 }
 
-/// The vertex buffer `draw` binds at the slot its description's fetch
-/// plan reads (design vertex-fetch.md F7), or `None` when the plan
-/// fetches nothing. Refused as [`Unresolved::VertexBuffer`] when that slot
-/// is not bound, or the view is one the fetch cannot read
-/// ([`Buffer::checked`]: a stride of 0, an address or stride not a
-/// multiple of 4, or the inputs reading past the stride).
-pub fn fetch_buffer(facts: &DrawFacts, draw: &Draw) -> Result<Option<VertexBuffer>, Unresolved> {
+/// A vertex buffer view a draw fetches from, and the buffer its launch
+/// block's header gives the fetch.
+pub type Fetched = (VertexBuffer, Buffer);
+
+/// The vertex buffer `draw`, made with a pipeline of `facts`, binds at the
+/// slot its description's fetch plan reads (design vertex-fetch.md F7),
+/// or `None` when the plan fetches nothing. Refused as
+/// [`Unresolved::LayoutChanged`] when its pipeline's plan is not its
+/// entries' ([`Draw::plan_changed`], F3), whether or not they fetch; as
+/// [`Unresolved::VertexBuffer`] when that slot is not bound, or the view
+/// is one the fetch cannot read ([`Buffer::checked`]: a stride of 0, an
+/// address or stride not a multiple of 4, or the inputs reading past the
+/// stride).
+pub fn fetch_buffer(facts: &DrawFacts, draw: &Draw) -> Result<Option<Fetched>, Unresolved> {
+    if draw.plan_changed.is_some() {
+        return Err(Unresolved::LayoutChanged);
+    }
     let Some(fetch) = &facts.fetch else {
         return Ok(None);
     };
@@ -113,35 +123,72 @@ pub fn fetch_buffer(facts: &DrawFacts, draw: &Draw) -> Result<Option<VertexBuffe
         .map_err(|_| Unresolved::VertexBuffer)
 }
 
-/// Why `draw`, made with a pipeline of `facts`, is dropped for its fetch
-/// (design vertex-fetch.md F3, F7): [`Unresolved::LayoutChanged`] when its
-/// pipeline's plan is not its entries' ([`Draw::plan_changed`]), else
-/// [`Unresolved::VertexBuffer`] when its entries fetch at all. `None` for
-/// a draw that may be made.
-pub fn fetch_refusal(facts: &DrawFacts, draw: &Draw) -> Option<Unresolved> {
-    if draw.plan_changed.is_some() {
-        return Some(Unresolved::LayoutChanged);
-    }
-    // No resolver writes the buffer header a fetching entry reads before
-    // vertex fetch 7b, so every draw of one is dropped until then.
-    facts.fetch.is_some().then_some(Unresolved::VertexBuffer)
-}
-
-/// The view `draw` binds at the slot `fetch` reads, or why the fetch
-/// cannot read it: `None` when the slot is not bound, else the
+/// The view `draw` binds at the slot `fetch` reads and its buffer, or why
+/// the fetch cannot read it: `None` when the slot is not bound, else the
 /// [`Buffer::checked`] refusal, so the vertex-0 line names the check.
-pub fn fetch_view(fetch: &FetchFacts, draw: &Draw) -> Result<VertexBuffer, Option<BufferRefusal>> {
+pub fn fetch_view(fetch: &FetchFacts, draw: &Draw) -> Result<Fetched, Option<BufferRefusal>> {
     let view = draw.vertex_buffers.get(&fetch.slot).ok_or(None)?;
-    Buffer::checked(view.address, view.size, view.stride, fetch.reads).map_err(Some)?;
-    Ok(*view)
+    let buffer =
+        Buffer::checked(view.address, view.size, view.stride, fetch.reads).map_err(Some)?;
+    Ok((*view, buffer))
 }
 
 /// The title address whose region a draw reads as memory (design
 /// vertex-fetch.md F7): its first root view's, as [`launch_sgprs`] gives
-/// it in `view`, or with no root view the `fetched` vertex buffer's. No
-/// resolver calls it until vertex fetch 7b opens that region.
+/// it in `view`, or with no root view the `fetched` vertex buffer's, so
+/// the region opened there holds the buffer's allocation.
 pub fn memory_address(view: Option<u64>, fetched: Option<&VertexBuffer>) -> Option<u64> {
     view.or(fetched.map(|buffer| buffer.address))
+}
+
+/// [`Unresolved::FetchRegion`] when a root view at `view` chose the
+/// draw's memory region, opened as `len` bytes from `base`, and the bytes
+/// of `buffer`, `[address, address + size)`, are not all inside it
+/// (design vertex-fetch.md F7: one region a draw). With no root view the
+/// region was opened at the buffer itself, so nothing is refused here; a
+/// read past that region stops its lane.
+// shortcut: one region a draw; the shader resources plan's region slots
+// (its PR 9) remove this refusal.
+pub fn region_refusal(
+    view: Option<u64>,
+    buffer: &VertexBuffer,
+    base: u64,
+    len: u64,
+) -> Option<Unresolved> {
+    view?;
+    let end = buffer.address.checked_add(u64::from(buffer.size));
+    let region_end = base.checked_add(len);
+    let inside = buffer.address >= base
+        && matches!((end, region_end), (Some(end), Some(region_end)) if end <= region_end);
+    (!inside).then_some(Unresolved::FetchRegion)
+}
+
+/// The line logged once per description at its first made draw whose
+/// vertex entry fetches (design vertex-fetch.md F8,
+/// `Hatch::VertexFetchAssumed`): the plan `fetch` reads of each vertex,
+/// the `buffer` it reads, and that the fetch is the host's, assumed.
+pub fn fetch_assumed_line(description: usize, fetch: &FetchFacts, buffer: &VertexBuffer) -> String {
+    let inputs: Vec<String> = fetch
+        .inputs
+        .iter()
+        .map(|input| {
+            format!(
+                "{} at {} ({} x {} bytes)",
+                input.semantic.escape_debug(),
+                input.offset,
+                input.components,
+                input.component_bytes
+            )
+        })
+        .collect();
+    format!(
+        "description {description}: fetch [{}] from slot {} at {:#x} size {} stride {} drawn assumed: host-written fetch",
+        inputs.join("; "),
+        fetch.slot,
+        buffer.address,
+        buffer.size,
+        buffer.stride
+    )
 }
 
 /// The log line of description `description`'s vertex 0 in `buffer`,
@@ -716,7 +763,9 @@ mod tests {
         let plan = three_inputs();
         assert_eq!(fetch_view(&plan, &d), Err(None), "not bound");
         d.vertex_buffers.insert(0, BUFFER);
-        assert_eq!(fetch_buffer(&f, &d), Ok(Some(BUFFER)));
+        let buffer = Buffer::checked(BUFFER.address, BUFFER.size, BUFFER.stride, 24).unwrap();
+        assert_eq!(fetch_buffer(&f, &d), Ok(Some((BUFFER, buffer))));
+        assert_eq!(buffer.vertices(), 170, "4080 bytes of 24");
         // Each view the fetch cannot read.
         for (what, refusal, view) in [
             (
@@ -774,15 +823,23 @@ mod tests {
         };
         let mut f = facts(Vec::new(), NO_DEPTH);
         // Entries that fetch nothing: the first plan's draws are made.
-        assert_eq!(fetch_refusal(&f, &first), None);
-        assert_eq!(fetch_refusal(&f, &second), Some(Unresolved::LayoutChanged));
-        // Entries that fetch: dropped until the buffer header is written,
-        // and the second plan's still named for its plan.
+        assert_eq!(fetch_buffer(&f, &first), Ok(None));
+        assert_eq!(fetch_buffer(&f, &second), Err(Unresolved::LayoutChanged));
+        // Entries that fetch: the first plan's draw takes its buffer, and
+        // the second plan's is still named for its plan, bound or not.
         f.fetch = Some(three_inputs());
         let mut bound = first.clone();
         bound.vertex_buffers.insert(0, BUFFER);
-        assert_eq!(fetch_refusal(&f, &bound), Some(Unresolved::VertexBuffer));
-        assert_eq!(fetch_refusal(&f, &second), Some(Unresolved::LayoutChanged));
+        assert!(matches!(fetch_buffer(&f, &bound), Ok(Some((BUFFER, _)))));
+        assert_eq!(fetch_buffer(&f, &second), Err(Unresolved::LayoutChanged));
+        let second_bound = Draw {
+            plan_changed: second.plan_changed,
+            ..bound
+        };
+        assert_eq!(
+            fetch_buffer(&f, &second_bound),
+            Err(Unresolved::LayoutChanged)
+        );
     }
 
     #[test]
@@ -791,6 +848,36 @@ mod tests {
         assert_eq!(memory_address(None, Some(&BUFFER)), Some(BUFFER.address));
         assert_eq!(memory_address(Some(0x1000), None), Some(0x1000));
         assert_eq!(memory_address(None, None), None);
+    }
+
+    #[test]
+    fn a_buffer_outside_the_region_a_root_view_chose_is_fetch_region() {
+        let (base, len) = (BUFFER.address, u64::from(BUFFER.size));
+        let view = Some(base + 0x40);
+        let refused = Some(Unresolved::FetchRegion);
+        // All inside, to the region's last byte.
+        assert_eq!(region_refusal(view, &BUFFER, base, len), None);
+        // One byte past the end, and one byte before the base.
+        assert_eq!(region_refusal(view, &BUFFER, base, len - 1), refused);
+        assert_eq!(region_refusal(view, &BUFFER, base + 1, len), refused);
+        // Wholly elsewhere.
+        assert_eq!(region_refusal(view, &BUFFER, 0x1000, 0x1000), refused);
+        // A view whose end does not fit in 64 bits is not inside.
+        let wraps = VertexBuffer {
+            address: u64::MAX - 3,
+            ..BUFFER
+        };
+        assert_eq!(region_refusal(view, &wraps, base, u64::MAX - base), refused);
+        // With no root view the region was opened at the buffer.
+        assert_eq!(region_refusal(None, &BUFFER, 0x1000, 0x1000), None);
+    }
+
+    #[test]
+    fn a_made_fetching_draw_says_its_plan_and_buffer_as_assumed() {
+        assert_eq!(
+            fetch_assumed_line(47, &three_inputs(), &BUFFER),
+            "description 47: fetch [POSITION0 at 0 (3 x 4 bytes); COLOR0 at 12 (4 x 1 bytes); TEXCOORD0 at 16 (2 x 4 bytes)] from slot 0 at 0x12f2f0000 size 4080 stride 24 drawn assumed: host-written fetch"
+        );
     }
 
     #[test]

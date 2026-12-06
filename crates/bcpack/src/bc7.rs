@@ -252,7 +252,7 @@ pub struct Tables {
 }
 
 /// Default tables, `data/reference/bc7.json`: the decoder takes its
-/// dictionary from here.
+/// dictionary from here; the file holds no control codes.
 pub const DEFAULT_BC7_JSON: &str = include_str!("../data/reference/bc7.json");
 /// Measured tables, `data/measured/bc7.json`: the decoder takes its control
 /// codes from here (clean BCPack tables plan, step 4).
@@ -286,7 +286,11 @@ impl Tables {
     pub fn from_json(text: &str) -> Result<Tables, String> {
         let v: Value = serde_json::from_str(text).map_err(|e| format!("bc7: {e}"))?;
         let mut t = Tables::empty();
-        let ctl = v["control"].as_array().ok_or("bc7: missing \"control\"")?;
+        // "control" may be absent (the reference file keeps only the dictionary).
+        let ctl = match v.get("control") {
+            None => &[][..],
+            Some(c) => c.as_array().ok_or("bc7: \"control\" is not an array")?,
+        };
         for e in ctl {
             let f: Vec<u64> = e
                 .as_array()
@@ -368,6 +372,11 @@ impl Tables {
             t.control = Tables::from_json(MEASURED_BC7_JSON)
                 .expect("measured BC7 tables")
                 .control;
+            assert_eq!(
+                t.control.iter().flatten().count(),
+                285,
+                "measured BC7 controls"
+            );
             t
         })
     }
