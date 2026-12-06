@@ -43,26 +43,7 @@ jobs:
           tool: cargo-nextest
       # The same tests as cargo test, each in a process of its own: the
       # WARP tests of one process take turns at its one device, those of
-      # several run side by side (.config/nextest.toml). All but the WARP
-      # fetch check, which the windows-fetch job runs.
-      - run: cargo nextest run --no-fail-fast -E 'not test(=warp::every_fetch_leaves_each_wave_as_the_interpreter_does)'
+      # several run side by side (.config/nextest.toml).
+      - run: cargo nextest run --no-fail-fast
       # nextest runs no doc tests.
       - run: cargo test --doc --no-fail-fast
-  windows-fetch:
-    # The WARP fetch check alone. It takes WARP over 10 minutes while the
-    # rest of the tests take 4, so it runs on each push to main, not on
-    # pull requests: they do not wait for it, and a fetch change is checked
-    # once merged. Back on pull requests once it is fast.
-    if: github.event_name == 'push'
-    runs-on: windows-latest
-    timeout-minutes: 90
-    env:
-      ANACONDA_REQUIRE_GPU: "1"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-      - run: cargo nextest run --no-fail-fast -E 'test(=warp::every_fetch_leaves_each_wave_as_the_interpreter_does)'
