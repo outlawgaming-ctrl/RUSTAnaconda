@@ -61,6 +61,13 @@ pub const HELPER_FIRST: Refusal = Refusal::Unestablished(
 pub const HELPER_STORE: Refusal =
     Refusal::Unestablished("a memory write by lanes while a lane the wave does not hold is active");
 
+/// What it gives an image sample whose T# or S# leave its result to the
+/// level of detail (more than one level, a magnification filter not the
+/// minification one, anisotropy): the level would come from the quad's
+/// other lanes (docs/shader-draw-form.md §1 rule 2).
+pub const LOD_FROM_QUAD: Refusal =
+    Refusal::Unestablished("an image sample's level of detail from the quad's other lanes");
+
 /// The lowest-lane bit of each quad of a lane mask.
 const QUAD_FIRSTS: u64 = u64::MAX / ((1 << QUAD_LANES) - 1);
 
@@ -300,6 +307,7 @@ impl Wave64 {
         wave.exec = self.exec >> lane & 1;
         wave.launched = 1;
         wave.pixel_quads = self.pixel_quads;
+        wave.image = self.image.clone();
         for reg in 0..VGPRS as u16 {
             let reg = reg as u8;
             wave.set_vgpr(reg, 0, self.vgpr(reg, lane));
