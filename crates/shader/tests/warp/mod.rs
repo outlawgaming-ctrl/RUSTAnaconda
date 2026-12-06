@@ -138,8 +138,8 @@ fn every_fetch_leaves_each_wave_as_the_interpreter_does() {
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
     let root = root_signature(&gpu);
-    // The draw form's vertex entry of the fetching program compiles too.
-    for program in [corpus::WARP_FETCH_PROGRAM] {
+    // The draw form's vertex entry of each fetching program compiles too.
+    for program in corpus::FETCH_PROGRAMS {
         for fetch in &corpus::fetches() {
             let lane = lower_lane_fetching(program, corpus::STEP_LIMIT, fetch);
             let vertex = lane.vertex(&VERTEX_INDEX).unwrap();

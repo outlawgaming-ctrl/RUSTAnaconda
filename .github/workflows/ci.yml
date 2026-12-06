@@ -4,10 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
-# A new push to a pull request cancels the run of the commit it replaces;
-# each push to main has a group of its own and always runs to the end.
+# A new push to a pull request, or to main, cancels the run it replaces:
+# the newest commit holds all before it.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
   build:
