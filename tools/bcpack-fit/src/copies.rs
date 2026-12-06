@@ -22,10 +22,8 @@
 //! never excluded; elsewhere the box values left are the slot's
 //! candidates.
 //!
-//! Each excluded value is mostly some nearby block's endpoints taken back
-//! to the slot, so exclusions crowd around the slot's true value and leave
-//! it empty: a hole. Each value no clean pair rules out is scored by the
-//! pairs against its 12 neighbours (one field one step away).
+//! The report maps the box values near the centre that no pair rules out,
+//! the slot's surviving candidates, as a bitmap.
 //!
 //! A wrong trusted seed rules out other trusted seeds through itself, and
 //! is ruled out through each of them: a trusted seed ruled out through two
@@ -56,8 +54,9 @@ const BOX: usize = SIDE.pow(6);
 /// What made the known side known: the zero reference, a table-free block,
 /// a block from a trusted slot, a trusted slot itself.
 const KINDS: usize = 4;
-/// Holes reported per slot, best first.
-const HOLES: usize = 5;
+/// The report maps box values at most this far (summed field offsets)
+/// from the centre.
+const NEAR: i64 = 4;
 
 const fn mask() -> u64 {
     let (mut m, mut k) = (0, 0);
@@ -99,6 +98,13 @@ fn boxed(d: u64) -> Option<usize> {
 /// The offsets of box index `b`.
 fn offset(b: usize) -> [i64; 6] {
     std::array::from_fn(|k| (b / SIDE.pow(5 - k as u32) % SIDE) as i64 - 2)
+}
+
+/// The box indices within [`NEAR`] of the centre, in order.
+fn near() -> Vec<usize> {
+    (0..BOX)
+        .filter(|&b| offset(b).iter().map(|x| x.abs()).sum::<i64>() <= NEAR)
+        .collect()
 }
 
 /// The slots as the pass sees them.
@@ -237,8 +243,8 @@ impl Tally {
     // shortcut: two conflicts each, not a vertex cover of the conflict
     // graph (a right seed between two wrong ones goes too, a wrong seed
     // with one conflict stays); right for refit 13's one wrong seed with
-    // nine conflicts, revisit if the list shows a chain. Clean counts and
-    // so the holes do not depend on trust.
+    // nine conflicts, revisit if the list shows a chain. Clean counts do
+    // not depend on trust.
     pub fn distrusted(&self) -> Vec<(usize, Vec<[u64; 2]>)> {
         let mut by: BTreeMap<usize, Vec<[u64; 2]>> = BTreeMap::new();
         for (&(s, via), &n) in &self.spoilt {
@@ -314,36 +320,23 @@ impl Tally {
         self.count[s * BOX + b]
     }
 
-    /// The values of slot `s`'s box no clean pair rules out, best hole
-    /// first: [offsets, other pairs against it, clean and other pairs
-    /// against its neighbours inside the box].
-    fn holes(&self, s: usize) -> Vec<([i64; 6], u32, [u64; 2])> {
+    /// Slot `s`'s values within [`NEAR`] of its centre that no pair rules
+    /// out: a bit per value of [`near`], in hex, most significant first.
+    fn zeros(&self, s: usize) -> String {
         let counts = &self.count[s * BOX..(s + 1) * BOX];
-        let mut holes: Vec<_> = (0..BOX)
-            .filter(|&b| counts[b][0] == 0)
-            .map(|b| {
-                let o = offset(b);
-                let mut around = [0u64; 2];
-                for (k, &x) in o.iter().enumerate() {
-                    let step = SIDE.pow(5 - k as u32);
-                    for (ok, nb) in [(x > -2, b.wrapping_sub(step)), (x < 2, b + step)] {
-                        if ok {
-                            around[0] += u64::from(counts[nb][0]);
-                            around[1] += u64::from(counts[nb][1]);
-                        }
-                    }
-                }
-                (o, counts[b][1], around)
-            })
-            .collect();
-        holes.sort_by_key(|h| (std::cmp::Reverse(h.2[0]), h.0));
-        holes.truncate(HOLES);
-        holes
+        let cells = near();
+        let mut bytes = vec![0u8; cells.len().div_ceil(8)];
+        for (j, &b) in cells.iter().enumerate() {
+            if counts[b] == [0, 0] {
+                bytes[j / 8] |= 0x80 >> (j % 8);
+            }
+        }
+        bytes.iter().map(|x| format!("{x:02x}")).collect()
     }
 
     /// One row per slot with a centre that `keep` keeps. `left`: box
-    /// values no pair rules out, and those no clean pair does; `holes`:
-    /// the best of the latter ([`Tally::holes`]); `spoilt` (trusted
+    /// values no pair rules out, and those no clean pair does; `zeros`:
+    /// the former near the centre ([`Tally::zeros`]); `spoilt` (trusted
     /// slots): [slot, pairs] through other slots' seeds that rule this
     /// seed out.
     pub fn report(&self, frame: &Frame, keep: impl Fn(usize) -> bool) -> Value {
@@ -360,11 +353,6 @@ impl Tally {
                 .map(|(&(_, via), &n)| [via as u64, n])
                 .collect();
             let at = |v: usize| frame.at[s][v].map(|_| self.at[s][v]);
-            let holes: Vec<Value> = self
-                .holes(s)
-                .into_iter()
-                .map(|(o, rest, around)| json!([o, rest, around[0], around[1]]))
-                .collect();
             rows.push(json!({
                 "slot": s,
                 "trusted": frame.trusted(s),
@@ -375,13 +363,13 @@ impl Tally {
                 "events": self.events[s],
                 "at": [at(0), at(1)],
                 "left": left,
-                "holes": holes,
+                "zeros": self.zeros(s),
                 "spoilt": spoilt,
             }));
         }
         json!({
             "box": "offsets -2..=2 per field around the centre",
-            "holes": "[offsets, other pairs against it, clean and other pairs against its 12 neighbours in the box], most clean first",
+            "zeros": "hex bitmap, most significant bit first, over the box values whose offsets sum to at most 4 in absolute value, in box order: set where no pair rules the value out",
             "kinds": ["zero", "table-free block", "block from a trusted slot", "trusted slot"],
             "blocks": self.blocks,
             "slots": rows,
@@ -442,12 +430,32 @@ mod tests {
         let r = t.report(&frame, |_| true);
         assert_eq!(r["slots"].as_array().unwrap().len(), 2);
         assert_eq!(r["slots"][1]["left"], json!([BOX - 4, BOX - 3]));
-        // (1 1 0 0 0 0) sits between two clean exclusions; the centre has
-        // one clean and one other next to it.
-        let holes = &r["slots"][1]["holes"];
-        assert_eq!(holes.as_array().unwrap().len(), HOLES);
-        assert_eq!(holes[0], json!([[1, 1, 0, 0, 0, 0], 0, 2, 0]));
-        assert_eq!(holes[1], json!([[0, 0, 0, 0, 0, 0], 0, 1, 1]));
+        // All four ruled-out values are within reach of the map; the
+        // centre survives.
+        let cells = near();
+        assert_eq!(cells.len(), 1145);
+        let hex = r["slots"][1]["zeros"].as_str().unwrap();
+        assert_eq!(hex.len(), 2 * 1145usize.div_ceil(8));
+        let bit = |o: [i64; 6]| {
+            let b = o.iter().fold(0, |b, &x| b * SIDE + (x + 2) as usize);
+            let j = cells.iter().position(|&c| c == b).unwrap();
+            u8::from_str_radix(&hex[j / 4..j / 4 + 1], 16).unwrap() >> (3 - j % 4) & 1
+        };
+        let gone = [
+            [1, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, -1, 0],
+            [1, 2, 0, 0, 0, 0],
+            [2, 2, 0, 0, 0, 0],
+        ];
+        for o in gone {
+            assert_eq!(bit(o), 0);
+        }
+        assert_eq!(bit([0; 6]), 1);
+        assert_eq!(bit([-2, -2, 0, 0, 0, 0]), 1);
+        let set: u32 = (0..hex.len())
+            .map(|i| u8::from_str_radix(&hex[i..i + 1], 16).unwrap().count_ones())
+            .sum();
+        assert_eq!(set as usize, 1145 - gone.len());
         assert_eq!(r["slots"].as_array().unwrap().len(), 2);
         assert_eq!(t.report(&frame, |s| s == 200)["slots"][0]["slot"], 200);
         // A copy passes over only the references before its own.
