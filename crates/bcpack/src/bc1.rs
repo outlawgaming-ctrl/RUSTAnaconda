@@ -34,8 +34,12 @@ pub const BC1_ALPHABET_BITS: [u8; 12] = [7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7];
 /// Bit widths of the endpoint fields R0 G0 B0 R1 G1 B1 (lanes 2-7).
 pub const ENDPOINT_WIDTHS: [u32; 6] = [5, 6, 5, 5, 6, 5];
 
-/// Default preset window, `data/bc1_window.json`.
+/// Default preset window, `data/reference/bc1_window.json`.
 pub const DEFAULT_WINDOW_JSON: &str = include_str!("../data/reference/bc1_window.json");
+/// Measured preset window, `data/measured/bc1_window.json`: a best guess,
+/// not exact (clean BCPack tables plan, step 4). The storage queue reads it
+/// only with `ANACONDA_BC1_WINDOW_GUESS`.
+pub const MEASURED_WINDOW_JSON: &str = include_str!("../data/measured/bc1_window.json");
 /// Default index codebook, `data/bc1_quad_table.json`.
 pub const DEFAULT_QUAD_JSON: &str = include_str!("../data/bc1_quad_table.json");
 

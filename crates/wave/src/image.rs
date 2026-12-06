@@ -1,5 +1,6 @@
-//! Image samples: `image_sample` of one level of a 2D image, point
-//! filtered (the image sample plan's PR 2).
+//! Image samples: `image_sample` of one level of a 2D image, point or
+//! bilinear filtered (the image sample plan's PR 2 and its second
+//! amendment).
 //!
 //! An image sample names an eight-dword image descriptor (T#) and a
 //! four-dword sampler (S#) in SGPRs. Their fields, by the register layout
@@ -16,19 +17,33 @@
 //! format is modelled; a format only has to be one the table knows
 //! ([`KNOWN_FORMATS`]).
 //!
-//! A sample is run only when the T# and S# fix its result without a level
-//! of detail: one level, the same filter for magnification and
-//! minification, and no anisotropy. Anything else would take the level of
-//! detail from the quad's other lanes ([`launch::LOD_FROM_QUAD`]). Only
-//! the point filter is run, with wrap or clamp-to-last-texel addressing:
-//! texel `x = clamp(floor(u * width), 0, width - 1)`, or with wrap
+//! A sample is run only when the T# and S# leave its level of detail
+//! nothing to choose: one level (`BASE_LEVEL == LAST_LEVEL`), and a
+//! magnification and a minification filter of one kind, point or
+//! bilinear (`SQ_TEX_XY_FILTER_BILINEAR` and `_ANISO_BILINEAR` are both
+//! bilinear here). The mip filter is then not looked at: the levels it
+//! chooses are clamped to the ones available (D3D11.3 functional spec
+//! §7.18.10), so with one level any mip blend mixes the base level's
+//! result with itself. An S# with an anisotropy ratio other than 1x may
+//! still take several taps on that one level (Mesa's `ac_descriptors.c`
+//! leaves `ANISO_OVERRIDE` clear, which keeps anisotropy on single-level
+//! images), so such a sample runs only where each quad's footprint is
+//! isotropic (the D3D11.3 spec's anisotropic ratio), measured from the
+//! coordinates its lanes hold, helper lanes included. Anything else
+//! would take the level of detail from the quad's other lanes
+//! ([`launch::LOD_FROM_QUAD`]).
+//!
+//! Wrap or clamp-to-last-texel addressing. Point: texel
+//! `x = clamp(floor(u * width), 0, width - 1)`, or with wrap
 //! `floor(u * width)` modulo the width, in single floats; `y` likewise.
-//! That is the one filter definition the lowering writes too. How the
-//! console snaps a coordinate to its sub-texel grid is not established,
-//! so a shader holding a sample is counted as approximate by the lowering.
+//! Bilinear: [`bilinear_taps`] along each axis, then [`bilinear`]. Those
+//! are the one filter definition the lowering writes too. How the console
+//! snaps a coordinate to its sub-texel grid and rounds its weights is not
+//! established, so a shader holding a sample is counted as approximate by
+//! the lowering.
 
 use crate::access::first_sgpr;
-use crate::{float, launch, Refusal, Wave64, LANES};
+use crate::{float, launch, Refusal, Wave64, LANES, QUAD_LANES};
 use anaconda_rdna::layout::Bits;
 use anaconda_rdna::{Instruction, Modifiers, Value};
 
@@ -45,12 +60,13 @@ pub const FORM: Refusal = Refusal::Unestablished(
 pub const TEXTURE_FORM: Refusal = Refusal::Unestablished(
     "an image descriptor other than a 2D image of a known format with named channel selects",
 );
-/// What it gives a sample through an S# other than point filtering with
-/// wrap or clamp-to-last-texel addressing: unnormalized coordinates, a
-/// depth compare, a min or max reduction, truncated coordinates, degamma,
-/// another clamp or another filter.
+/// What it gives a sample through an S# other than point or bilinear
+/// filtering with wrap or clamp-to-last-texel addressing: unnormalized
+/// coordinates, a depth compare, a min or max reduction, truncated
+/// coordinates, degamma, an anisotropy threshold or bias, another clamp
+/// or another filter.
 pub const SAMPLER_FORM: Refusal = Refusal::Unestablished(
-    "a sampler other than point filtering with wrap or clamp-to-last-texel addressing",
+    "a sampler other than point or bilinear filtering with wrap or clamp-to-last-texel addressing",
 );
 /// What it gives a sample with a lane active when the wave holds no
 /// image for the T# words named, or one whose size is not that of the
@@ -112,8 +128,10 @@ const CLAMP: [Field; 2] = [(0, Bits::at(0, 3)), (0, Bits::at(3, 3))];
 const MAX_ANISO_RATIO: Field = (0, Bits::at(9, 3));
 const DEPTH_COMPARE_FUNC: Field = (0, Bits::at(12, 3));
 const FORCE_UNNORMALIZED: Field = (0, Bits::bit(15));
+const ANISO_THRESHOLD: Field = (0, Bits::at(16, 3));
 const MC_COORD_TRUNC: Field = (0, Bits::bit(19));
 const FORCE_DEGAMMA: Field = (0, Bits::bit(20));
+const ANISO_BIAS: Field = (0, Bits::at(21, 6));
 const TRUNC_COORD: Field = (0, Bits::bit(27));
 const FILTER_MODE: Field = (0, Bits::at(29, 2));
 const XY_MAG_FILTER: Field = (2, Bits::at(20, 2));
@@ -146,6 +164,11 @@ pub const TEX_WRAP: u32 = 0;
 pub const TEX_CLAMP_LAST_TEXEL: u32 = 2;
 /// `SQ_TEX_XY_FILTER_POINT`.
 pub const XY_FILTER_POINT: u32 = 0;
+/// `SQ_TEX_XY_FILTER_BILINEAR`.
+pub const XY_FILTER_BILINEAR: u32 = 1;
+/// `SQ_TEX_XY_FILTER_ANISO_BILINEAR`: bilinear taps, as many as the
+/// footprint's anisotropy asks for, up to `MAX_ANISO_RATIO`.
+pub const XY_FILTER_ANISO_BILINEAR: u32 = 3;
 /// `SQ_TEX_DEPTH_COMPARE_NEVER`.
 const DEPTH_COMPARE_NEVER: u32 = 0;
 /// `SQ_IMG_FILTER_MODE_BLEND`: no min or max reduction.
@@ -253,8 +276,12 @@ pub struct Sampler {
     pub min_filter: u32,
     /// `MIP_FILTER`.
     pub mip_filter: u32,
-    /// `MAX_ANISO_RATIO`: 0 for none.
+    /// `MAX_ANISO_RATIO`: 0 for none (1x), else 2 to the value.
     pub max_aniso_ratio: u32,
+    /// `ANISO_THRESHOLD`.
+    pub aniso_threshold: u32,
+    /// `ANISO_BIAS`.
+    pub aniso_bias: u32,
     /// `DEPTH_COMPARE_FUNC`.
     pub depth_compare: u32,
     /// `FORCE_UNNORMALIZED`.
@@ -281,6 +308,8 @@ impl Sampler {
             min_filter: get(&words, XY_MIN_FILTER),
             mip_filter: get(&words, MIP_FILTER),
             max_aniso_ratio: get(&words, MAX_ANISO_RATIO),
+            aniso_threshold: get(&words, ANISO_THRESHOLD),
+            aniso_bias: get(&words, ANISO_BIAS),
             depth_compare: get(&words, DEPTH_COMPARE_FUNC),
             force_unnormalized: set(FORCE_UNNORMALIZED),
             mc_coord_trunc: set(MC_COORD_TRUNC),
@@ -291,16 +320,15 @@ impl Sampler {
         }
     }
 
-    /// Why a sample through this S# is not run: [`launch::LOD_FROM_QUAD`]
-    /// when the filter depends on the level of detail, else
-    /// [`SAMPLER_FORM`].
-    pub fn check(&self) -> Result<(), Refusal> {
-        if self.mag_filter != self.min_filter || self.max_aniso_ratio != 0 {
-            return Err(launch::LOD_FROM_QUAD);
-        }
+    /// The filter a sample through this S# runs, given one level, or why
+    /// it is not run: [`SAMPLER_FORM`], or [`launch::LOD_FROM_QUAD`] for
+    /// a magnification filter of another kind than the minification one.
+    /// An anisotropy ratio other than 1x is checked by the sample, from
+    /// the quads ([`Sampler::anisotropic`]).
+    pub fn check(&self) -> Result<Filter, Refusal> {
         let clamp_run = |clamp: &u32| matches!(*clamp, TEX_WRAP | TEX_CLAMP_LAST_TEXEL);
-        // shortcut: point only; bilinear comes when the evidence run (plan
-        // PR 0) shows a sampled S# uses it.
+        // The threshold and bias change how many taps an anisotropic
+        // footprint takes, by rules not established: refused, not guessed.
         let not_run = [
             self.force_unnormalized,
             self.depth_compare != DEPTH_COMPARE_NEVER,
@@ -308,13 +336,80 @@ impl Sampler {
             self.trunc_coord,
             self.mc_coord_trunc,
             self.force_degamma,
+            self.aniso_threshold != 0,
+            self.aniso_bias != 0,
             !self.clamp.iter().all(clamp_run),
-            self.mag_filter != XY_FILTER_POINT,
         ];
         if not_run.contains(&true) {
             return Err(SAMPLER_FORM);
         }
-        Ok(())
+        let mag = Filter::of(self.mag_filter).ok_or(SAMPLER_FORM)?;
+        let min = Filter::of(self.min_filter).ok_or(SAMPLER_FORM)?;
+        if mag != min {
+            return Err(launch::LOD_FROM_QUAD);
+        }
+        Ok(mag)
+    }
+
+    /// Whether the S# lets an anisotropic footprint take more than one
+    /// tap: any ratio other than 1x. Whether the hardware looks at the
+    /// ratio for the plain point and bilinear filters too is not
+    /// established, so they are held to it as well.
+    pub fn anisotropic(&self) -> bool {
+        self.max_aniso_ratio != 0
+    }
+}
+
+/// The filter of a sample that takes one level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filter {
+    /// The texel the coordinate falls in ([`point`]).
+    Point,
+    /// The four texels round it, weighted ([`bilinear`]).
+    Bilinear,
+}
+
+impl Filter {
+    /// The filter of `XY_MAG_FILTER` or `XY_MIN_FILTER` value `xy` on one
+    /// level with an isotropic footprint; `None` for the anisotropic
+    /// point filter, which is not run.
+    fn of(xy: u32) -> Option<Filter> {
+        match xy {
+            XY_FILTER_POINT => Some(Filter::Point),
+            XY_FILTER_BILINEAR | XY_FILTER_ANISO_BILINEAR => Some(Filter::Bilinear),
+            _ => None,
+        }
+    }
+
+    /// The channels of `image` this filter gives at coordinates `u` and
+    /// `v` (single-float bits), by addressing `clamp`.
+    fn sample(
+        self,
+        image: &Image,
+        u: u32,
+        v: u32,
+        clamp: [u32; 2],
+    ) -> Result<[u32; CHANNELS], Refusal> {
+        let texel = |x: u32, y: u32| image.texels[(y * image.width + x) as usize];
+        match self {
+            Filter::Point => {
+                let x = point(u, image.width, clamp[0])?;
+                let y = point(v, image.height, clamp[1])?;
+                Ok(texel(x, y))
+            }
+            Filter::Bilinear => {
+                let (x, wx) = bilinear_taps(u, image.width, clamp[0])?;
+                let (y, wy) = bilinear_taps(v, image.height, clamp[1])?;
+                Ok(bilinear(
+                    [
+                        [texel(x[0], y[0]), texel(x[1], y[0])],
+                        [texel(x[0], y[1]), texel(x[1], y[1])],
+                    ],
+                    wx,
+                    wy,
+                ))
+            }
+        }
     }
 }
 
@@ -333,6 +428,91 @@ pub fn point(coord: u32, size: u32, clamp: u32) -> Result<u32, Refusal> {
         return Err(float::NAN);
     }
     Ok(index as u32)
+}
+
+/// Sub-texel steps per texel a bilinear weight is snapped to: the 8 bits
+/// of fraction the D3D11.3 functional spec asks of texel addressing
+/// (§7.18.16.1, `D3D11_SUBTEXEL_FRACTIONAL_BIT_COUNT`).
+const SUBTEXEL_STEPS: f32 = 256.0;
+
+/// The two texel indices along one axis of `size` texels a bilinear
+/// sample at coordinate `coord` (single-float bits) reads, by addressing
+/// `clamp`, and the weight of the second; [`float::NAN`] for a NaN
+/// coordinate, or a wrapped one too large to snap (infinite included).
+///
+/// The D3D11.3 functional spec's linear sample addressing (§7.18.8), in
+/// this order of single-float operations, none fused: `s = u * size`,
+/// then `s - 0.5`; that converted to fixed point with 8 bits of fraction
+/// rounding to nearest even (§3.2.4.1's reference conversion),
+/// `q = round_ties_even(s * 256)`; the first texel `floor(q / 256)` and
+/// the weight `(q - first * 256) / 256`, each step exact. The weight is
+/// snapped to 1/256 because the spec's fixed point is what hardware
+/// filters with; whether the console keeps more fraction bits is not
+/// established. Each index is then wrapped modulo `size` or clamped to
+/// `0..size`. With clamping, `s` is first clamped to `-1..=size`: beyond
+/// that both texels are the same edge texel whatever the weight, and an
+/// infinite coordinate stays finite.
+pub fn bilinear_taps(coord: u32, size: u32, clamp: u32) -> Result<([u32; 2], f32), Refusal> {
+    let size_f = size as f32;
+    let mut scaled = f32::from_bits(coord) * size_f - 0.5;
+    if clamp != TEX_WRAP {
+        // A NaN stays NaN through the clamp.
+        scaled = scaled.clamp(-1.0, size_f);
+    }
+    let fixed = (scaled * SUBTEXEL_STEPS).round_ties_even();
+    // Checked after the multiply: a huge wrapped coordinate overflows it.
+    if !fixed.is_finite() {
+        return Err(float::NAN);
+    }
+    let first = (fixed / SUBTEXEL_STEPS).floor();
+    let weight = (fixed - first * SUBTEXEL_STEPS) / SUBTEXEL_STEPS;
+    let taps = match clamp {
+        TEX_WRAP => {
+            let x = first.rem_euclid(size_f) as u32;
+            [x, (x + 1) % size]
+        }
+        _ => [first, first + 1.0].map(|t| t.clamp(0.0, size_f - 1.0) as u32),
+    };
+    Ok((taps, weight))
+}
+
+/// The bilinear blend of `texels` (rows top then bottom, each left then
+/// right, channels as single-float bits) by weights `wx` of the right
+/// and `wy` of the bottom: per channel, `lerp(a, b, w) = a + (b - a) * w`
+/// in single floats, unfused, along x in each row (`top`, `bottom`),
+/// then `lerp(top, bottom, wy)`. That form gives a constant image's
+/// finite value exactly (an infinite one gives NaN: `inf - inf`), as the spec's invariants ask (§7.18.16.3); the spec's
+/// own sum of four weighted texels need not.
+pub fn bilinear(texels: [[[u32; CHANNELS]; 2]; 2], wx: f32, wy: f32) -> [u32; CHANNELS] {
+    let lerp = |a: f32, b: f32, w: f32| a + (b - a) * w;
+    let along_x = |row: [[u32; CHANNELS]; 2], c: usize| {
+        lerp(f32::from_bits(row[0][c]), f32::from_bits(row[1][c]), wx)
+    };
+    std::array::from_fn(|c| lerp(along_x(texels[0], c), along_x(texels[1], c), wy).to_bits())
+}
+
+/// How far a footprint ratio may be above 1 and still count as
+/// isotropic: 2^-10. It covers the single-float rounding of the
+/// coordinates the derivatives are differences of (about 2^-13 of a
+/// derivative for a 2048-texel image), and is well inside the 8 bits of
+/// fraction the spec asks of a level of detail (§7.18.16.1). How the
+/// console rounds its own ratio is not established, so no more is let
+/// through. Under the spec's tap count (`ceil` of the ratio) a ratio in
+/// (1, 1 + 2^-10] may still take 2 taps on hardware: a near-identical
+/// result, within what the lowering already counts as approximate.
+const ISOTROPY_TOLERANCE: f64 = 1.0 / 1024.0;
+
+/// The anisotropy of a footprint with texel-space derivatives `dx` (of u
+/// and v along the screen's x) and `dy`: the D3D11.3 functional spec's
+/// `ratioOfAnisotropy = squaredLengthMajor / determinant` (§7.18.11),
+/// before its clamp to the S#'s maximum. It is at least 1, and 1 only for
+/// derivatives of equal length at right angles, a circle under any
+/// reading of the footprint; infinite or NaN for a degenerate one.
+fn footprint_ratio(dx: [f32; 2], dy: [f32; 2]) -> f64 {
+    let [dx, dy] = [dx, dy].map(|d| d.map(f64::from));
+    let squared_length = |d: [f64; 2]| d[0] * d[0] + d[1] * d[1];
+    let determinant = (dx[0] * dy[1] - dx[1] * dy[0]).abs();
+    squared_length(dx).max(squared_length(dy)) / determinant
 }
 
 /// An `image_sample` the interpreter runs: where it reads and writes.
@@ -406,7 +586,7 @@ impl Wave64 {
             return Ok(());
         }
         let sampler = Sampler::of(std::array::from_fn(|i| self.sgprs[sample.sampler + i]));
-        sampler.check()?;
+        let filter = sampler.check()?;
         let t: [u32; 8] = std::array::from_fn(|i| self.sgprs[sample.texture + i]);
         let image = self
             .image
@@ -421,18 +601,76 @@ impl Wave64 {
         {
             return Err(NOT_GIVEN);
         }
+        if sampler.anisotropic() {
+            self.check_isotropic(sample.vaddr, (width, height))?;
+        }
         let mut written = Vec::new();
         for lane in (0..LANES).filter(|lane| self.exec >> lane & 1 == 1) {
-            let x = point(self.vgpr(sample.vaddr, lane), width, sampler.clamp[0])?;
-            let y = point(self.vgpr(sample.vaddr + 1, lane), height, sampler.clamp[1])?;
-            let texel = &image.texels[(y * width + x) as usize];
+            let (u, v) = (
+                self.vgpr(sample.vaddr, lane),
+                self.vgpr(sample.vaddr + 1, lane),
+            );
+            let texel = filter.sample(image, u, v, sampler.clamp)?;
             let channels = (0..CHANNELS).filter(|c| sample.dmask >> c & 1 == 1);
             for (i, channel) in channels.enumerate() {
-                written.push((sample.vdata + i as u8, lane, texture.select(texel, channel)));
+                written.push((
+                    sample.vdata + i as u8,
+                    lane,
+                    texture.select(&texel, channel),
+                ));
             }
         }
         for (reg, lane, value) in written {
             self.set_vgpr(reg, lane, value);
+        }
+        Ok(())
+    }
+}
+
+impl Wave64 {
+    /// [`launch::LOD_FROM_QUAD`] unless the footprint of every quad with
+    /// an active lane is isotropic ([`footprint_ratio`]) for coordinates
+    /// u in VGPR `vaddr` and v in the next, on an image of `size` texels.
+    ///
+    /// Each quad's derivatives are coarse, as Mesa's `ac_build_ddxy`
+    /// forms them for the same hardware: along x lane 1 less lane 0, along
+    /// y lane 2 less lane 0 (lanes 0, 1, 2 and 3 of a quad are its top
+    /// left, top right, bottom left and bottom right pixels), in single
+    /// floats, then scaled by the image's width and height. Those lanes
+    /// are read whether active or not, as the console reads its helper
+    /// lanes. The wave must hold them: a pixel's wave holds the lanes it
+    /// was launched with, not its helpers, and a wave that is not a
+    /// pixel's has no quads. A held lane outside EXEC holds what the
+    /// console's would, since the wave runs its lanes' instructions as the
+    /// console does; shortcut: a VGPR never written reads 0 here while the
+    /// console's start value is unknown, upgrade by tracking written
+    /// lanes if a shader is seen to derive from one.
+    fn check_isotropic(&self, vaddr: u8, size: (u32, u32)) -> Result<(), Refusal> {
+        let held = if self.pixel_quads {
+            self.launched_mask()
+        } else {
+            0
+        };
+        let quad_mask = (1 << QUAD_LANES) - 1;
+        let quads = (0..LANES).step_by(QUAD_LANES);
+        for quad in quads.filter(|quad| self.exec >> quad & quad_mask != 0) {
+            let [left, right, below] = [quad, quad + 1, quad + 2];
+            if [left, right, below]
+                .iter()
+                .any(|lane| held >> lane & 1 == 0)
+            {
+                return Err(launch::LOD_FROM_QUAD);
+            }
+            let coord = |reg: u8, lane: usize| f32::from_bits(self.vgpr(reg, lane));
+            let derivative = |lane: usize| {
+                [(vaddr, size.0), (vaddr + 1, size.1)]
+                    .map(|(reg, texels)| (coord(reg, lane) - coord(reg, left)) * texels as f32)
+            };
+            let isotropic =
+                footprint_ratio(derivative(right), derivative(below)) <= 1.0 + ISOTROPY_TOLERANCE;
+            if !isotropic {
+                return Err(launch::LOD_FROM_QUAD);
+            }
         }
         Ok(())
     }

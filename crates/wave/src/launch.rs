@@ -63,8 +63,10 @@ pub const HELPER_STORE: Refusal =
 
 /// What it gives an image sample whose T# or S# leave its result to the
 /// level of detail (more than one level, a magnification filter not the
-/// minification one, anisotropy): the level would come from the quad's
-/// other lanes (docs/shader-draw-form.md §1 rule 2).
+/// minification one), or whose S# allows anisotropy where a quad's
+/// footprint is not isotropic or its lanes are not all held: the level
+/// or the taps would come from the quad's other lanes
+/// (docs/shader-draw-form.md §1 rule 2).
 pub const LOD_FROM_QUAD: Refusal =
     Refusal::Unestablished("an image sample's level of detail from the quad's other lanes");
 
@@ -266,7 +268,7 @@ pub fn refusal_unlaunched(inst: &Instruction) -> Option<Refusal> {
 
 impl Wave64 {
     /// The lanes the wave was launched with, as a lane mask.
-    fn launched_mask(&self) -> u64 {
+    pub(crate) fn launched_mask(&self) -> u64 {
         assert!(
             (1..=LANES).contains(&self.launched),
             "a wave is launched with 1 to {LANES} lanes, not {}",

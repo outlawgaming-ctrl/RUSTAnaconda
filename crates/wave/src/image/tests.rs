@@ -171,7 +171,16 @@ fn texture_fields_decode_at_mesas_bit_positions() {
 #[test]
 fn sampler_fields_decode_at_mesas_bit_positions() {
     let words = [
-        3 | 5 << 3 | 4 << 9 | 6 << 12 | 1 << 15 | 1 << 19 | 1 << 20 | 1 << 27 | 2 << 29,
+        3 | 5 << 3
+            | 4 << 9
+            | 6 << 12
+            | 1 << 15
+            | 5 << 16
+            | 1 << 19
+            | 1 << 20
+            | 0x2a << 21
+            | 1 << 27
+            | 2 << 29,
         0,
         1 << 20 | 2 << 22 | 3 << 26,
         2 << 30,
@@ -184,6 +193,8 @@ fn sampler_fields_decode_at_mesas_bit_positions() {
             min_filter: 2,
             mip_filter: 3,
             max_aniso_ratio: 4,
+            aniso_threshold: 5,
+            aniso_bias: 0x2a,
             depth_compare: 6,
             force_unnormalized: true,
             mc_coord_trunc: true,
@@ -195,7 +206,7 @@ fn sampler_fields_decode_at_mesas_bit_positions() {
     );
     // The bits between the fields read as none of them.
     let between = [
-        !(0x3f | 7 << 9 | 7 << 12 | 1 << 15 | 3 << 19 | 1 << 27 | 3 << 29),
+        !(0x3f | 7 << 9 | 7 << 12 | 1 << 15 | 7 << 16 | 3 << 19 | 0x3f << 21 | 1 << 27 | 3 << 29),
         u32::MAX,
         !(0xf << 20 | 3 << 26),
         !(3 << 30),
@@ -266,10 +277,19 @@ fn each_sampler_refusal_is_at_its_edge() {
         s
     };
     let cases = [
+        // Not a pixel's wave: no quads to measure the footprint on.
         ("aniso 1", with(0, 1 << 9), launch::LOD_FROM_QUAD),
         ("mag bilinear", with(2, 1 << 20), launch::LOD_FROM_QUAD),
         ("min bilinear", with(2, 1 << 22), launch::LOD_FROM_QUAD),
-        ("both bilinear", with(2, 1 << 20 | 1 << 22), SAMPLER_FORM),
+        (
+            "mag aniso bilinear",
+            with(2, 3 << 20),
+            launch::LOD_FROM_QUAD,
+        ),
+        ("mag aniso point", with(2, 2 << 20 | 2 << 22), SAMPLER_FORM),
+        ("min aniso point", with(2, 2 << 22), SAMPLER_FORM),
+        ("aniso threshold", with(0, 1 << 16), SAMPLER_FORM),
+        ("aniso bias", with(0, 1 << 21), SAMPLER_FORM),
         ("unnormalized", with(0, 1 << 15), SAMPLER_FORM),
         ("depth compare less", with(0, 1 << 12), SAMPLER_FORM),
         ("min reduction", with(0, 1 << 29), SAMPLER_FORM),
@@ -290,6 +310,9 @@ fn each_sampler_refusal_is_at_its_edge() {
         [TEX_WRAP | TEX_CLAMP_LAST_TEXEL << 3, 0, 0, 0],
         with(2, 1 << 26),
         with(3, 3 << 30),
+        with(2, 1 << 20 | 1 << 22),
+        with(2, 1 << 20 | 3 << 22),
+        with(2, 3 << 20 | 3 << 22 | 3 << 26),
     ] {
         let mut ok = wave(plain_t(), s, |_| (0.5, 0.5));
         run(&mut ok, SAMPLE).unwrap_or_else(|e| panic!("{s:x?}: {e}"));
@@ -593,4 +616,270 @@ fn a_textures_words_read_back_as_the_texture() {
         ..t
     };
     assert_ne!(Texture::of(unaligned.words()), unaligned);
+}
+
+/// The title's S#: wrap on x and y, anisotropic bilinear magnification
+/// and minification, linear mip filter, anisotropy up to 4x
+/// (`MAX_ANISO_RATIO` 2), no compare.
+const TITLE_S: [u32; 4] = [0x400, 0xc0_0000, 0x18f0_0000, 0];
+
+#[test]
+fn the_titles_sampler_decodes_as_aniso_bilinear_with_wrap() {
+    let s = Sampler::of(TITLE_S);
+    assert_eq!(s.clamp, [TEX_WRAP, TEX_WRAP]);
+    assert_eq!((s.mag_filter, s.min_filter), (3, 3));
+    assert_eq!((s.mip_filter, s.max_aniso_ratio), (2, 2));
+    assert_eq!(s.check(), Ok(Filter::Bilinear));
+    assert!(s.anisotropic());
+}
+
+/// A pixel's wave launched with lanes 0..`launched`, `exec` active, and
+/// the rest as [`wave`]: lane `l` at `coords(l)`, every lane given one.
+fn pixel_wave(
+    launched: usize,
+    exec: u64,
+    s: [u32; 4],
+    coords: impl Fn(usize) -> (f32, f32),
+) -> Wave64 {
+    let mut wave = wave(plain_t(), s, coords);
+    wave.launched = launched;
+    wave.pixel_quads = true;
+    wave.exec = exec;
+    wave
+}
+
+/// Lane `l` of quad `q` is pixel (2q + l % 2, l / 2), at a quarter texel
+/// right of and a quarter texel above its texel's centre: one texel per
+/// pixel along each axis of the 4 by 2 image, an isotropic footprint.
+fn one_to_one(lane: usize) -> (f32, f32) {
+    let (quad, at) = (lane / 4, lane % 4);
+    let x = (2 * quad + at % 2) as f32;
+    let y = (at / 2) as f32;
+    ((x + 0.75) / WIDTH as f32, (y + 0.25) / HEIGHT as f32)
+}
+
+/// What a bilinear sample at [`one_to_one`] gives lane `lane`, channel
+/// `c`, worked by hand: the texel `100c + 10y + x` is a sum of an x part
+/// and a y part, so each blends apart. Along x the weight of the right
+/// texel is 1/4, and x 3 wraps to 0; along y the sample is a quarter
+/// texel above the centre, weight 3/4 of its own row and 1/4 of the one
+/// above, y 0's being row 1 by wrapping.
+fn one_to_one_want(lane: usize, c: u32) -> u32 {
+    let (x, y) = ((2 * (lane / 4) + lane % 2) % 4, lane % 4 / 2);
+    let along_x = if x == 3 { 2.25 } else { x as f32 + 0.25 };
+    let along_y = if y == 0 { 2.5 } else { 7.5 };
+    (100.0 * c as f32 + along_y + along_x).to_bits()
+}
+
+#[test]
+fn the_titles_sampler_on_a_one_to_one_footprint_runs_bilinear() {
+    let launched = LANES;
+    for exec in [SOME_LANES, u64::MAX] {
+        let mut wave = pixel_wave(launched, exec, TITLE_S, one_to_one);
+        run(&mut wave, SAMPLE).unwrap();
+        for lane in 0..LANES {
+            for c in 0..4 {
+                let want = if exec >> lane & 1 == 1 {
+                    one_to_one_want(lane, c)
+                } else {
+                    UNTOUCHED
+                };
+                assert_eq!(wave.vgpr(4 + c as u8, lane), want, "lane {lane} c {c}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_footprint_is_read_from_lanes_outside_exec() {
+    // Only lane 0 active: lanes 1 and 2 hold its quad's coordinates, as
+    // the console's helpers do, and are read though inactive.
+    let mut ok = pixel_wave(LANES, 1, TITLE_S, one_to_one);
+    run(&mut ok, SAMPLE).unwrap();
+    assert_eq!(ok.vgpr(4, 0), one_to_one_want(0, 0));
+    assert_eq!(ok.vgpr(4, 1), UNTOUCHED);
+
+    // Lane 1 (along x) two texels away, then lane 2 (along y): the
+    // footprint stretches, and the sample is refused.
+    for (lane, axis) in [(1, 0), (2, 1)] {
+        let stretched = move |l: usize| {
+            let (u, v) = one_to_one(l);
+            match (l == lane, axis) {
+                (true, 0) => (u + 0.25, v),
+                (true, _) => (u, v + 0.5),
+                _ => (u, v),
+            }
+        };
+        refused(
+            pixel_wave(LANES, 1, TITLE_S, stretched),
+            SAMPLE,
+            launch::LOD_FROM_QUAD,
+            &format!("lane {lane} stretched"),
+        );
+    }
+    // Lane 3 is not read: coarse derivatives take lanes 0, 1 and 2.
+    let far_corner = |l: usize| if l == 3 { (9.0, 9.0) } else { one_to_one(l) };
+    let mut ok = pixel_wave(LANES, 1, TITLE_S, far_corner);
+    run(&mut ok, SAMPLE).unwrap();
+}
+
+#[test]
+fn a_footprint_needs_the_quads_lanes_held() {
+    // Launched with lane 0 only: lanes 1 and 2 are helpers the wave does
+    // not hold.
+    refused(
+        pixel_wave(1, 1, TITLE_S, one_to_one),
+        SAMPLE,
+        launch::LOD_FROM_QUAD,
+        "lane 0 launched",
+    );
+    // Lane 2 not held.
+    refused(
+        pixel_wave(2, 1, TITLE_S, one_to_one),
+        SAMPLE,
+        launch::LOD_FROM_QUAD,
+        "lanes 0 and 1 launched",
+    );
+    // Lanes 0 to 2 held: lane 3, the helper, is not needed.
+    let mut ok = pixel_wave(3, 1, TITLE_S, one_to_one);
+    run(&mut ok, SAMPLE).unwrap();
+    assert_eq!(ok.vgpr(4, 0), one_to_one_want(0, 0));
+    // Only quads with an active lane are measured: quad 1 is not held
+    // and lane 4 is not active.
+    let mut ok = pixel_wave(5, 1, TITLE_S, one_to_one);
+    run(&mut ok, SAMPLE).unwrap();
+    refused(
+        pixel_wave(5, 1 | 1 << 4, TITLE_S, one_to_one),
+        SAMPLE,
+        launch::LOD_FROM_QUAD,
+        "lane 4 active, lanes 5 and 6 helpers",
+    );
+    // A wave not a pixel's has no quads.
+    let mut whole = pixel_wave(LANES, 1, TITLE_S, one_to_one);
+    whole.pixel_quads = false;
+    refused(whole, SAMPLE, launch::LOD_FROM_QUAD, "not a pixel's wave");
+    // With anisotropy off no quad is read.
+    let mut s = TITLE_S;
+    s[0] &= !(7 << 9);
+    let mut ok = pixel_wave(1, 1, s, one_to_one);
+    run(&mut ok, SAMPLE).unwrap();
+    assert_eq!(ok.vgpr(4, 0), one_to_one_want(0, 0));
+}
+
+#[test]
+fn the_titles_sampler_on_two_levels_is_refused() {
+    let t = t_words(WIDTH, HEIGHT, [4, 5, 6, 7], (0, 1), 9);
+    let mut wave = pixel_wave(LANES, 1, TITLE_S, one_to_one);
+    wave.sgprs[T_SGPR..T_SGPR + 8].copy_from_slice(&t);
+    wave.image.as_mut().unwrap().t = t;
+    refused(wave, SAMPLE, launch::LOD_FROM_QUAD, "levels 0 and 1");
+}
+
+#[test]
+fn the_footprint_ratio_is_at_its_edge() {
+    // Along y, lane 2 is (1 + e) texels from lane 0: the ratio is 1 + e.
+    let ratio_of = |e: f32| {
+        move |l: usize| {
+            let (u, v) = one_to_one(l);
+            (u, if l == 2 { v + e / HEIGHT as f32 } else { v })
+        }
+    };
+    let mut ok = pixel_wave(LANES, 1, TITLE_S, ratio_of(1.0 / 2048.0));
+    run(&mut ok, SAMPLE).unwrap();
+    refused(
+        pixel_wave(LANES, 1, TITLE_S, ratio_of(1.0 / 256.0)),
+        SAMPLE,
+        launch::LOD_FROM_QUAD,
+        "ratio 1 + 2^-8",
+    );
+    assert_eq!(footprint_ratio([1.0, 0.0], [0.0, 1.0]), 1.0);
+    assert_eq!(
+        footprint_ratio([1.0, 0.0], [0.0, 1.0 + 1.0 / 2048.0]),
+        1.0 + 1.0 / 2048.0
+    );
+    // Rotated, still a circle.
+    assert_eq!(footprint_ratio([3.0, 4.0], [-4.0, 3.0]), 1.0);
+    // Equal lengths, not at right angles: an ellipse.
+    assert!(footprint_ratio([1.0, 0.0], [0.6, 0.8]) > 1.2);
+    // Degenerate footprints never pass the gate.
+    let at_most_one = |r: f64| r <= 1.0 + ISOTROPY_TOLERANCE;
+    assert!(!at_most_one(footprint_ratio([0.0, 0.0], [0.0, 0.0])));
+    assert!(!at_most_one(footprint_ratio([1.0, 0.0], [2.0, 0.0])));
+    assert!(!at_most_one(footprint_ratio([f32::NAN, 0.0], [0.0, 1.0])));
+}
+
+/// The taps and weight along the 4-texel width for `u`.
+fn taps(clamp: u32, u: f32) -> Result<([u32; 2], f32), Refusal> {
+    bilinear_taps(u.to_bits(), WIDTH, clamp)
+}
+
+#[test]
+fn bilinear_taps_at_centres_half_texels_and_edges() {
+    for clamp in [TEX_WRAP, TEX_CLAMP_LAST_TEXEL] {
+        for x in 0..WIDTH - 1 {
+            let centre = (x as f32 + 0.5) / WIDTH as f32;
+            assert_eq!(taps(clamp, centre), Ok(([x, x + 1], 0.0)), "centre {x}");
+            let edge = (x + 1) as f32 / WIDTH as f32;
+            assert_eq!(taps(clamp, edge), Ok(([x, x + 1], 0.5)), "edge {x}");
+        }
+    }
+    let (w, c) = (TEX_WRAP, TEX_CLAMP_LAST_TEXEL);
+    for (clamp, u, want) in [
+        (w, 0.0, ([3, 0], 0.5)),
+        (c, 0.0, ([0, 0], 0.5)),
+        (w, 7.0 / 8.0, ([3, 0], 0.0)),
+        (c, 7.0 / 8.0, ([3, 3], 0.0)),
+        (w, 1.0, ([3, 0], 0.5)),
+        (c, 1.0, ([3, 3], 0.5)),
+        (w, -0.25, ([2, 3], 0.5)),
+        (c, -0.25, ([0, 0], 0.0)),
+        (w, 2.0 + 3.0 / 8.0, ([1, 2], 0.0)),
+        (c, f32::INFINITY, ([3, 3], 0.0)),
+        (c, f32::NEG_INFINITY, ([0, 0], 0.0)),
+    ] {
+        assert_eq!(taps(clamp, u), Ok(want), "clamp {clamp} u {u}");
+    }
+    // f32::MAX / 8 * 4 is finite but overflows when snapped to 256ths.
+    for (clamp, u) in [
+        (w, f32::INFINITY),
+        (w, f32::MAX),
+        (w, f32::MAX / 8.0),
+        (w, -f32::MAX / 8.0),
+        (w, f32::NAN),
+        (c, f32::NAN),
+    ] {
+        assert_eq!(taps(clamp, u), Err(float::NAN), "clamp {clamp} u {u}");
+    }
+}
+
+#[test]
+fn bilinear_weights_snap_to_a_256th_of_a_texel() {
+    // u * 4 - 0.5 = 1 + f: f is snapped to the nearest 256th, ties to even.
+    let at = |f: f32| taps(TEX_WRAP, (1.5 + f) / WIDTH as f32).unwrap();
+    assert_eq!(at(0.25), ([1, 2], 0.25));
+    assert_eq!(at(1.0 / 512.0), ([1, 2], 0.0), "half a step, to even 0");
+    assert_eq!(
+        at(3.0 / 512.0),
+        ([1, 2], 2.0 / 256.0),
+        "half a step, to even 2"
+    );
+    assert_eq!(at(1.0 / 1024.0), ([1, 2], 0.0));
+    assert_eq!(at(3.0 / 1024.0), ([1, 2], 1.0 / 256.0));
+    // Just below the next texel rounds up into it.
+    assert_eq!(at(1.0 - 1.0 / 1024.0), ([2, 3], 0.0));
+}
+
+#[test]
+fn bilinear_blends_x_then_y() {
+    let texel = |v: f32| [v.to_bits(), 1.0f32.to_bits(), 0, (-v).to_bits()];
+    let texels = [[texel(0.0), texel(1.0)], [texel(2.0), texel(4.0)]];
+    let got = bilinear(texels, 0.25, 0.5);
+    // Top 0.25, bottom 2.5; then half way.
+    assert_eq!(got, texel(1.375));
+    // A constant image gives its value exactly, whatever the weights.
+    let one_third = texel(1.0 / 3.0);
+    let constant = [[one_third, one_third], [one_third, one_third]];
+    for w in [0.0, 1.0 / 256.0, 0.3, 255.0 / 256.0] {
+        assert_eq!(bilinear(constant, w, 1.0 - w), one_third, "w {w}");
+    }
 }

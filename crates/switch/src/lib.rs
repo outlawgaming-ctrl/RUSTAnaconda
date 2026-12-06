@@ -220,6 +220,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "tools/bcpack-fit: the player's texture stores it reads, read only: a folder (searched recursively) or one store file. Its reports stay on the player's machine, never in git.",
     },
     Switch {
+        name: "ANACONDA_BC1_WINDOW_GUESS",
+        kind: Kind::Hatch { delete_in_step: 8 },
+        default: Default::Flag(false),
+        doc: "1: BCPack BC1 textures decode with the measured preset window (crates/bcpack/data/measured/bc1_window.json, clean BCPack tables plan step 4) instead of the reference one. It is a best guess: 76 of its 255 slots are picked from in-file evidence and some are wrong, so blocks that read them may differ from the console's. Each BC1 chunk so decoded counts Hatch::Bc1WindowGuess. 0: the reference window. Deleted when the measured window is exact or dropped.",
+    },
+    Switch {
         name: "ANACONDA_REQUIRE_GPU",
         kind: Kind::Setup,
         default: Default::Flag(false),
