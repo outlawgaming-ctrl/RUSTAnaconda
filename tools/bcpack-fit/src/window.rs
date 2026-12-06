@@ -151,18 +151,6 @@ pub fn blocks(lanes: &LaneOutput) -> Vec<Block> {
         .collect()
 }
 
-/// The seed's value of each slot whose differences no block rules out (no
-/// block of code 3 with another code has them), over both halves; None for
-/// the rest.
-pub fn trusted(p1: &Pass1, seed: &Window) -> Vec<Option<[usize; 6]>> {
-    (0..WINDOW_SLOTS)
-        .map(|s| {
-            let ruled_out = p1.counts(s, &[0, 1], pack(seed_delta(&seed.slots[s])))[1] != 0;
-            (seed.fitted[s] && !ruled_out).then(|| seed.slots[s].map(usize::from))
-        })
-        .collect()
-}
-
 /// Pass 1: the order of table-free blocks, and the slots' difference votes.
 pub struct Pass1 {
     /// Per set of codes: table-free blocks with c0 > c1, c0 == c1, c0 < c1.

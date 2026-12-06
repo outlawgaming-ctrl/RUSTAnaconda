@@ -13,9 +13,9 @@
 //! a clean-room fit of the format's tables can observe ([`census`]).
 //! `window` reads the BC1 chunks twice and refits the BC1 preset window
 //! from the encoder's endpoint order ([`window`]), and on the first read
-//! counts each slot's fields against table-free neighbours ([`smooth`]),
-//! and on the second its endpoints' exact colour matches with known
-//! neighbours ([`exact`]).
+//! counts each slot's fields against table-free neighbours ([`smooth`])
+//! and its solid blocks against the encoder's single-colour habit
+//! ([`solid`]).
 //!
 //! Clean room: the tool never loads the GPL-derived reference tables the
 //! plan replaces, or the crate loaders that read them, and
@@ -29,9 +29,9 @@
 mod anchors;
 mod census;
 mod conventions;
-mod exact;
 mod flat;
 mod smooth;
+mod solid;
 mod spare;
 mod store;
 mod twins;
@@ -42,7 +42,7 @@ use anaconda_bcpack::format::Mode;
 use anaconda_bcpack::rans::LaneOutput;
 use anaconda_switch::Switches;
 use anchors::Anchors;
-use census::{Census, Cheapest, ModeCensus, References, MODES, RULES, WINDOWS};
+use census::{Census, Cheapest, ModeCensus, References, MODES, RULES, WINDOWS, WINDOW_SLOTS};
 use conventions::{Channel, Conventions};
 use flat::Flat;
 use serde_json::{json, Value};
@@ -183,20 +183,25 @@ fn window_of(root: &Path) -> Result<Value, String> {
     let seed = Window::from_json(window::SEED)?;
     let clock = Instant::now();
     let (mut p1, mut smooth) = (window::Pass1::new(), smooth::Smooth::new());
+    let mut solid = solid::Solid::new();
     let failed = each_bc1(&stores, |l, h| {
         p1.add(l, h);
         smooth.add(l, h);
+        solid.add(l, h);
     })?;
     let first = clock.elapsed().as_secs_f64();
     let mut p2 = window::Pass2::new(&p1, &seed);
-    let mut exact = exact::Exact::new(window::trusted(&p1, &seed));
-    each_bc1(&stores, |l, h| {
-        p2.add(l, h);
-        exact.add(l, h);
-    })?;
+    each_bc1(&stores, |l, h| p2.add(l, h))?;
     let mut report = window::report(&p1, &p2, &seed);
     report["smooth"] = smooth.report();
-    report["exact"] = exact.report();
+    // Solid blocks rate the seed and the fit.
+    let seeded = (0..WINDOW_SLOTS)
+        .map(|s| seed.fitted[s].then(|| seed.slots[s].map(usize::from)))
+        .collect();
+    let fitted = (0..WINDOW_SLOTS)
+        .map(|s| (p1.blocks[s] != [0, 0]).then(|| window::fit(&p2, s).value()))
+        .collect();
+    report["solid"] = solid.report(&[seeded, fitted]);
     report["reading"] = json!({
         "stores": reading.stores,
         "refused": reading.refused,
@@ -550,8 +555,10 @@ mod tests {
         // Block 1 (zero endpoints) votes for slot 200 at zero.
         assert_eq!(r["smooth"][0]["slot"], 200);
         assert_eq!(r["smooth"][0]["halves"], json!([[0, 0, 0, 0, 0, 0], null]));
-        // Every pixel uses code 2, which shows no endpoint: no exact match.
-        assert_eq!(r["exact"], json!([]));
+        // Every block is solid (code 2): slot 200 sits on the table-free
+        // blocks' one cell, zero.
+        assert_eq!(r["solid"]["free"][2][0], json!([blocks - 1, 1, 1]));
+        assert_eq!(r["solid"]["slots"][0]["value"], json!([0, 0, 0, 0, 0, 0]));
     }
 
     /// The clean room's guard: no source file of this tool may name the
