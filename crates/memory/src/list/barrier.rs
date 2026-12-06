@@ -18,8 +18,9 @@
 //! no global group: the title writes none. Layout 0x1f appears only on the
 //! frame target, with sync NONE and access NO_ACCESS on its side, and reads
 //! as a present-like layout (an inference). Six of the resources are marked
-//! as host-made and three are unproven. The buffer group and layout 0x1f
-//! stay refused and counted until a later PR. The flush clears the count
+//! as host-made and three are unproven. Layout 0x1f stays refused and
+//! counted until a later PR; a buffer group is served as nothing
+//! ([`BUFFER_GROUP`]). The flush clears the count
 //! but not the array, so only the counted groups are read.
 //!
 //! Run 96 logged texture records on part of a resource's subresources,
@@ -50,6 +51,33 @@ pub const TEXTURE_BARRIER_BYTES: usize = 64;
 /// run 86 logged no global group and one buffer group, and run 88 found
 /// that the title writes no global group.
 pub const TEXTURE_GROUP: u32 = 1;
+
+/// `D3D12_BARRIER_TYPE_BUFFER`. Run 143 logged one at frame 300 (eight
+/// records): its call went unserved and put every resource out of step
+/// for the rest of the run. A buffer has no layout, and the host keeps no
+/// state for title buffers (a draw reads them from title memory), so a
+/// buffer group is checked and applied as nothing
+/// (`Hatch::BufferBarrierSkipped`).
+pub const BUFFER_GROUP: u32 = 2;
+
+/// The bytes of one `D3D12_BUFFER_BARRIER`: sync, access, the resource
+/// pointer, offset and size. Run 86's records lie 0x28 apart.
+pub const BUFFER_BARRIER_BYTES: usize = 0x28;
+
+/// Where a buffer record holds its resource pointer.
+pub const BUFFER_RESOURCE_AT: usize = 0x10;
+
+/// The most buffer barriers one served group holds. It bounds the copy;
+/// run 86 and run 143 logged eight.
+pub const BUFFER_BARRIERS_MAX: u32 = 16;
+
+/// The resource a buffer barrier record names, when the
+/// [`BUFFER_BARRIER_BYTES`] of `bytes` hold one that is not null.
+pub fn buffer_resource(bytes: &[u8]) -> Option<u64> {
+    (bytes.len() == BUFFER_BARRIER_BYTES)
+        .then(|| u64_at(bytes, BUFFER_RESOURCE_AT))
+        .filter(|&r| r != 0)
+}
 
 /// The group count served: every call run 86 and run 88 logged passes
 /// exactly one.

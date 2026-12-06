@@ -476,6 +476,12 @@ impl Stale {
         !self.lost && self.left.is_empty()
     }
 
+    /// Whether a barrier call that was not recorded put every resource out
+    /// of step for the rest of the run.
+    pub fn lost(&self) -> bool {
+        self.lost
+    }
+
     /// Whether the title's `resource` is out of step.
     fn holds(&self, resource: u64) -> bool {
         self.lost || self.left.contains_key(&resource)

@@ -225,6 +225,11 @@ pub enum Hatch {
     /// Counted once per record. Removed in step 3, when the resolver names
     /// every title resource and every logged layout maps.
     BarrierNotApplied,
+    /// A list buffer barrier record (list slot 146, a buffer group) checked
+    /// and applied as nothing: the host keeps no state for title buffers,
+    /// as a draw reads them from title memory. Counted once per record.
+    /// Removed when the host keeps title buffers as host resources.
+    BufferBarrierSkipped,
     /// An unserved list call that `ANACONDA_LIST_UNMARKED` lets pass
     /// without marking its list, so the draws after it replay as if the
     /// call did nothing (first-draw PR M). Counted once per call. Removed
@@ -260,7 +265,7 @@ impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 36] = [
+    pub const ALL: [Hatch; 37] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -291,6 +296,7 @@ impl Hatch {
         Hatch::NetworkNotServed,
         Hatch::GraphicsNotServed,
         Hatch::BarrierNotApplied,
+        Hatch::BufferBarrierSkipped,
         Hatch::ListCallUnmarked,
         Hatch::UserStandIn,
         Hatch::SaveNotKept,
