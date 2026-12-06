@@ -85,8 +85,8 @@ pub const GROUPS_SERVED: u32 = 1;
 
 /// The most texture barriers one served group holds. It bounds the copy;
 /// each record is checked on its own, so the cap adds no new form. Run 86
-/// logged one or two.
-pub const TEXTURE_BARRIERS_MAX: u32 = 16;
+/// logged one or two; run 153 logged up to 31 at frames 780-781.
+pub const TEXTURE_BARRIERS_MAX: u32 = 32;
 
 /// Where a record holds its sync before and after, one u32 each.
 pub const SYNC_AT: usize = 0;
@@ -113,6 +113,14 @@ const FIELD_BYTES: usize = 4;
 /// `0xffffffff`, then zeros. Every logged record passes it.
 pub const ALL_SUBRESOURCES: [u32; 6] = [u32::MAX, 0, 0, 0, 0, 0];
 
+/// `D3D12_TEXTURE_BARRIER_FLAG_DISCARD`: the resource's contents need
+/// not be kept. Run 153 logged it on records from
+/// [`LAYOUT_UNDEFINED`], a placed texture's first use.
+pub const FLAG_DISCARD: u32 = 1;
+
+/// `D3D12_BARRIER_LAYOUT_UNDEFINED`: the contents are not kept, so the
+/// host may leave whatever state it holds the resource in.
+pub const LAYOUT_UNDEFINED: u32 = u32::MAX;
 /// `D3D12_BARRIER_LAYOUT_RENDER_TARGET`.
 pub const LAYOUT_RENDER_TARGET: u32 = 2;
 /// `D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS`.
@@ -121,6 +129,12 @@ pub const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 pub const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 /// `D3D12_BARRIER_LAYOUT_SHADER_RESOURCE`.
 pub const LAYOUT_SHADER_RESOURCE: u32 = 6;
+/// `D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ`.
+pub const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
+/// `D3D12_BARRIER_LAYOUT_COPY_SOURCE`.
+pub const LAYOUT_COPY_SOURCE: u32 = 7;
+/// `D3D12_BARRIER_LAYOUT_COPY_DEST`.
+pub const LAYOUT_COPY_DEST: u32 = 8;
 
 /// `D3D12_RESOURCE_STATE_RENDER_TARGET`.
 pub const STATE_RENDER_TARGET: u32 = 0x4;
@@ -133,6 +147,12 @@ pub const STATE_DEPTH_WRITE: u32 = 0x10;
 pub const STATE_PIXEL_SHADER_RESOURCE: u32 = 0x80;
 /// `D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE`.
 pub const STATE_ALL_SHADER_RESOURCE: u32 = 0xc0;
+/// `D3D12_RESOURCE_STATE_DEPTH_READ`.
+pub const STATE_DEPTH_READ: u32 = 0x20;
+/// `D3D12_RESOURCE_STATE_COPY_DEST`.
+pub const STATE_COPY_DEST: u32 = 0x400;
+/// `D3D12_RESOURCE_STATE_COPY_SOURCE`.
+pub const STATE_COPY_SOURCE: u32 = 0x800;
 
 /// One barrier group as the title passes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,7 +207,7 @@ impl TextureBarrier {
     /// is kept as read; replay applies only a whole one
     /// ([`TextureBarrier::whole`]).
     pub fn of_record(bytes: &[u8]) -> Option<TextureBarrier> {
-        if bytes.len() != TEXTURE_BARRIER_BYTES || u32_at(bytes, FLAGS_AT) != 0 {
+        if bytes.len() != TEXTURE_BARRIER_BYTES || u32_at(bytes, FLAGS_AT) & !FLAG_DISCARD != 0 {
             return None;
         }
         let range: [u32; 6] =
@@ -235,13 +255,16 @@ pub enum HostBarrier {
     Transition { before: u32, after: u32 },
     /// An unordered access barrier: unordered access before and after.
     Unordered,
+    /// From [`LAYOUT_UNDEFINED`]: from whatever state the host holds the
+    /// resource in to `after`.
+    Discard { after: u32 },
 }
 
 impl HostBarrier {
     /// The `D3D12_RESOURCE_STATES` value the barrier leaves its resource in.
     pub fn after(self) -> u32 {
         match self {
-            HostBarrier::Transition { after, .. } => after,
+            HostBarrier::Transition { after, .. } | HostBarrier::Discard { after } => after,
             HostBarrier::Unordered => STATE_UNORDERED_ACCESS,
         }
     }
@@ -254,6 +277,9 @@ fn state(layout: u32) -> Option<u32> {
         LAYOUT_UNORDERED_ACCESS => Some(STATE_UNORDERED_ACCESS),
         LAYOUT_DEPTH_STENCIL_WRITE => Some(STATE_DEPTH_WRITE),
         LAYOUT_SHADER_RESOURCE => Some(STATE_ALL_SHADER_RESOURCE),
+        LAYOUT_DEPTH_STENCIL_READ => Some(STATE_DEPTH_READ),
+        LAYOUT_COPY_SOURCE => Some(STATE_COPY_SOURCE),
+        LAYOUT_COPY_DEST => Some(STATE_COPY_DEST),
         _ => None,
     }
 }
@@ -266,6 +292,9 @@ pub fn host_barrier(barrier: &TextureBarrier) -> Option<HostBarrier> {
     match barrier.layout {
         [LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS] => Some(HostBarrier::Unordered),
         [before, after] if before == after => None,
+        [LAYOUT_UNDEFINED, after] => Some(HostBarrier::Discard {
+            after: state(after)?,
+        }),
         [before, after] => Some(HostBarrier::Transition {
             before: state(before)?,
             after: state(after)?,
@@ -289,6 +318,42 @@ pub(super) mod tests {
         }
         .to_record()
         .to_vec()
+    }
+
+    #[test]
+    fn a_discard_from_undefined_is_taken() {
+        // Run 153's first unserved record: undefined to render target, with
+        // the discard flag.
+        let mut bytes = record(0x5000, [LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET]);
+        bytes[FLAGS_AT] = FLAG_DISCARD as u8;
+        let barrier = TextureBarrier::of_record(&bytes).unwrap();
+        assert_eq!(
+            host_barrier(&barrier),
+            Some(HostBarrier::Discard {
+                after: STATE_RENDER_TARGET
+            })
+        );
+        // Any other flag is refused.
+        bytes[FLAGS_AT] = 2;
+        assert_eq!(TextureBarrier::of_record(&bytes), None);
+        // Copy and depth-read layouts map; an undefined after does not.
+        let to = |layout| TextureBarrier::of_record(&record(1, layout)).unwrap();
+        assert_eq!(
+            host_barrier(&to([LAYOUT_COPY_SOURCE, LAYOUT_COPY_DEST])),
+            Some(HostBarrier::Transition {
+                before: STATE_COPY_SOURCE,
+                after: STATE_COPY_DEST
+            })
+        );
+        assert_eq!(
+            host_barrier(&to([LAYOUT_DEPTH_STENCIL_READ, LAYOUT_SHADER_RESOURCE]))
+                .map(|b| b.after()),
+            Some(STATE_ALL_SHADER_RESOURCE)
+        );
+        assert_eq!(
+            host_barrier(&to([LAYOUT_RENDER_TARGET, LAYOUT_UNDEFINED])),
+            None
+        );
     }
 
     #[test]
@@ -325,7 +390,7 @@ pub(super) mod tests {
             r[at..at + FIELD_BYTES].copy_from_slice(&value.to_le_bytes());
             r
         };
-        assert_eq!(TextureBarrier::of_record(&with(FLAGS_AT, 1)), None, "flags");
+        assert_eq!(TextureBarrier::of_record(&with(FLAGS_AT, 2)), None, "flags");
         assert_eq!(TextureBarrier::of_record(&record(0, [6, 2])), None, "null");
         assert_eq!(TextureBarrier::of_record(&good[..63]), None, "short");
         let long = [good.clone(), vec![0]].concat();
@@ -370,11 +435,11 @@ pub(super) mod tests {
             [6, 6],
             [0, 2],
             [2, 0],
-            [u32::MAX, 2],
+            [2, u32::MAX],
             [2, 0x1f],
             [0x1f, 2],
-            [7, 2],
-            [2, 7],
+            [9, 2],
+            [2, 9],
         ] {
             assert_eq!(mapped(layout), None, "{layout:?}");
         }

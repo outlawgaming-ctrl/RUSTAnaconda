@@ -48,8 +48,10 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12Resource,
-    ID3D12RootSignature, D3D12_BARRIER_GROUP, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
-    D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+    ID3D12RootSignature, D3D12_BARRIER_GROUP, D3D12_BARRIER_LAYOUT_COPY_DEST,
+    D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ,
+    D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+    D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNDEFINED,
     D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_TEXTURE,
     D3D12_BOX, D3D12_BUFFER_BARRIER, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE,
     D3D12_HEAP_TYPE_READBACK, D3D12_INDEX_BUFFER_VIEW, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -57,14 +59,15 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATES,
     D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST,
-    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE,
-    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
-    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_UAV_BARRIER,
-    D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT, D3D12_TEXTURE_BARRIER, D3D12_TEXTURE_COPY_LOCATION,
-    D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-    D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
-    D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE,
-    D3D12_VIEWPORT_BOUNDS_MAX, D3D12_VIEWPORT_BOUNDS_MIN,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_READ,
+    D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    D3D12_RESOURCE_UAV_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT, D3D12_TEXTURE_BARRIER,
+    D3D12_TEXTURE_BARRIER_FLAG_DISCARD, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, D3D12_VIEWPORT,
+    D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE, D3D12_VIEWPORT_BOUNDS_MAX,
+    D3D12_VIEWPORT_BOUNDS_MIN,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8B8A8_TYPELESS,
@@ -116,6 +119,14 @@ const _: () = {
     assert!(
         barrier::STATE_PIXEL_SHADER_RESOURCE == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32
     );
+    assert!(barrier::LAYOUT_UNDEFINED == D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32);
+    assert!(barrier::FLAG_DISCARD == D3D12_TEXTURE_BARRIER_FLAG_DISCARD.0 as u32);
+    assert!(barrier::LAYOUT_DEPTH_STENCIL_READ == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ.0 as u32);
+    assert!(barrier::LAYOUT_COPY_SOURCE == D3D12_BARRIER_LAYOUT_COPY_SOURCE.0 as u32);
+    assert!(barrier::LAYOUT_COPY_DEST == D3D12_BARRIER_LAYOUT_COPY_DEST.0 as u32);
+    assert!(barrier::STATE_DEPTH_READ == D3D12_RESOURCE_STATE_DEPTH_READ.0 as u32);
+    assert!(barrier::STATE_COPY_SOURCE == D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+    assert!(barrier::STATE_COPY_DEST == D3D12_RESOURCE_STATE_COPY_DEST.0 as u32);
 };
 
 /// The host lists a replayer keeps.
@@ -221,6 +232,14 @@ pub trait Resolve: Send + Sync {
         None
     }
 
+    /// The legacy state the host texture of the title resource object
+    /// `resource` is in, when the resolver knows it: what a barrier from
+    /// undefined moves it from.
+    fn state(&self, resource: u64) -> Option<u32> {
+        let _ = resource;
+        None
+    }
+
     /// What `ANACONDA_DRAW_PROBE` says of `draw`, just made: its line and
     /// the textures whose texels are read right after it; `None` when the
     /// draw is not probed. Evidence only: nothing it returns is drawn with.
@@ -262,6 +281,10 @@ impl<R: Resolve + ?Sized> Resolve for Arc<R> {
 
     fn resource(&self, barrier: &Barrier) -> Option<Held> {
         (**self).resource(barrier)
+    }
+
+    fn state(&self, resource: u64) -> Option<u32> {
+        (**self).state(resource)
     }
 
     fn probe(&self, draw: &Draw) -> Option<Probe> {
@@ -1123,6 +1146,8 @@ impl Recorder<'_> {
 
     /// [`Host::barrier`].
     fn barrier_on_host(&mut self, barrier: &Barrier) -> Result<(), Unresolved> {
+        // Asked before `resource`, which notes the state the barrier leaves.
+        let held_in = self.resolve.state(barrier.resource);
         let resource = match self.resolve.resource(barrier).ok_or(Unresolved::Resource)? {
             Held::Made(resource) => resource,
             Held::NotYet => return Ok(()),
@@ -1132,6 +1157,10 @@ impl Recorder<'_> {
                 transition(&resource, state(before), state(after))
             }
             HostBarrier::Unordered => unordered(&resource),
+            HostBarrier::Discard { after } => match held_in.ok_or(Unresolved::Resource)? {
+                before if before == after => return Ok(()),
+                before => transition(&resource, state(before), state(after)),
+            },
         };
         let list = self.list()?;
         // SAFETY: the list is open; the resource is the resolver's, live

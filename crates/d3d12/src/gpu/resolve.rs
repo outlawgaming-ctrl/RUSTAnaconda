@@ -900,6 +900,12 @@ impl Resolve for DrawResolver {
         Some(held)
     }
 
+    fn state(&self, resource: u64) -> Option<u32> {
+        let inner = self.inner.lock().unwrap();
+        let state = inner.states.get(&resource).copied();
+        state.filter(|_| inner.made_for(resource) == 1)
+    }
+
     fn arguments(&self, draw: &Draw) -> Result<Arguments, Unresolved> {
         // The pipeline was asked for first, which kept its facts.
         let facts = self

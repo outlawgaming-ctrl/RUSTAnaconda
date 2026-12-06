@@ -48,7 +48,8 @@
 //! refused record leaves its resource out of step, which [`Stale`] keeps
 //! across lists and executes: every later record on that resource is
 //! refused ([`Unresolved::Barrier`]) until one moves the title's resource
-//! back to the layout the host's was left in, and every draw and clear
+//! back to the layout the host's was left in, or one from undefined (which
+//! keeps no contents) moves the host's from wherever it was, and every draw and clear
 //! that decodes whole with a target on an out-of-step resource is refused
 //! ([`Unresolved::Barrier`]). A draw reads its other resources from title
 //! memory, not from host textures, so their state does not reach it. A
@@ -62,7 +63,9 @@
 //! are not in the arena refuses the draw ([`Unresolved::Payload`]).
 
 use super::barrier::TEXTURE_BARRIER_BYTES;
-use super::barrier::{host_barrier, HostBarrier, TextureBarrier, TEXTURE_BARRIERS_MAX};
+use super::barrier::{
+    host_barrier, HostBarrier, TextureBarrier, LAYOUT_UNDEFINED, TEXTURE_BARRIERS_MAX,
+};
 use super::target::{bound_targets, Target, TargetKind};
 use super::{
     draw_refusal, indexed_draw_refusal, u32_at, Bound, Command, IndexBuffer, PlanChanged,
@@ -721,7 +724,10 @@ fn apply_barrier(record: &[u8], host: &mut dyn Host, stale: &mut Stale) -> Resul
     if stale.lost {
         return Err(Unresolved::Barrier);
     }
-    if let Some(&left) = stale.left.get(&barrier.resource) {
+    // A record from undefined keeps no contents, so it can move the host
+    // resource from wherever it was left (`HostBarrier::Discard`).
+    let discard = before == LAYOUT_UNDEFINED;
+    if let Some(&left) = stale.left.get(&barrier.resource).filter(|_| !discard) {
         // The host resource stays where it was left: back in step once the
         // title's comes back to it.
         if left == after {
@@ -743,6 +749,9 @@ fn apply_barrier(record: &[u8], host: &mut dyn Host, stale: &mut Stale) -> Resul
             })
         });
     match applied {
+        Ok(()) if discard => {
+            stale.left.remove(&barrier.resource);
+        }
         // After a host failure nothing more reaches the GPU: nothing is out
         // of step on it.
         Err(why) if why != Unresolved::Host && before != after => {
@@ -1213,6 +1222,36 @@ mod tests {
     }
 
     #[test]
+    fn a_barrier_from_undefined_brings_a_stale_resource_back() {
+        const UNDEFINED: u32 = u32::MAX;
+        let mut stale = Stale::default();
+        // 0x1f has no host state: the resource is left out of step.
+        let mut r = bound();
+        let unknown = barrier(&mut r, &[[2, 0x1f]]);
+        r.push(unknown);
+        let mut host = Fake::default();
+        super::replay(&[&r], &mut host, &mut stale);
+        assert!(!stale.in_step());
+        // Run 153's form, undefined to render target: applied from wherever
+        // the host holds it, and the draw after it is made.
+        let mut r = bound();
+        let discard = barrier(&mut r, &[[UNDEFINED, 2]]);
+        r.push(discard);
+        r.push(DRAW);
+        let mut host = Fake::default();
+        let executed = super::replay(&[&r], &mut host, &mut stale);
+        assert!(stale.in_step());
+        assert_eq!(executed.draws_made, 1);
+        assert_eq!(
+            host.barriers,
+            [Barrier {
+                resource: RESOURCE,
+                kind: HostBarrier::Discard { after: 0x4 },
+            }]
+        );
+    }
+
+    #[test]
     fn barriers_reach_the_host_in_command_order() {
         let mut r = bound();
         let before = barrier(&mut r, &[[6, 2]]);
@@ -1454,7 +1493,7 @@ mod tests {
         let over = barrier(&mut r, &too_many);
         r.push(over);
         let mut flagged = record(RESOURCE, [6, 2]);
-        flagged[super::super::barrier::FLAGS_AT] = 1;
+        flagged[super::super::barrier::FLAGS_AT] = 2;
         let flagged = r.copy(&flagged).unwrap();
         r.push(Command::Barrier(flagged));
         let mut host = Fake::default();
