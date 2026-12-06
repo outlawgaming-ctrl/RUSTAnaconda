@@ -1,7 +1,8 @@
 //! The title's memory as a GPU resource in place, on WARP: the GPU reads
 //! bytes the CPU wrote into title memory, and the CPU sees bytes the GPU
-//! wrote there, with no copy between; and a run's commits are opened only
-//! on the GPU's first use of each.
+//! wrote there, with no copy between; a run's commits are opened only on
+//! the GPU's first use of each; and what the title frees, decommits or
+//! unmaps is let go of, so a later commit there is mapped afresh.
 //!
 //! The tests take turns at WARP ([`WARP_TURN`]), as `warp.rs` explains
 //! (WARP crashes when two queues of one device compile at once), and so
@@ -16,19 +17,27 @@ use anaconda_d3d12::{Adapter, AdapterKind, GpuContext, Opening};
 use anaconda_harness::require_gpu;
 use anaconda_measure::memory::host_rss;
 use anaconda_memory::{GpuMemory, Placement, ResourceId};
+use std::ffi::c_void;
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use windows::core::Interface;
+use windows::core::{Interface, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandAllocator, ID3D12GraphicsCommandList, ID3D12Resource,
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_RANGE,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ,
 };
 use windows::Win32::System::Memory::{
-    VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+    CreateFileMappingW, MapViewOfFile3, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
+    MEMORY_MAPPED_VIEW_ADDRESS, MEM_COMMIT, MEM_DECOMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
+    MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, PAGE_READWRITE,
+    SEC_COMMIT,
 };
+use windows::Win32::System::Threading::GetCurrentProcess;
 
 /// The title region's size: one 64 KiB allocation granule, times 16.
 const BYTES: usize = 1 << 20;
+/// The console's physical page, and the host's allocation granule: 64 KiB.
+const PAGE: usize = 1 << 16;
 
 /// Held by each test while it uses WARP. A static, since libtest gives its
 /// tests nothing else to share.
@@ -45,33 +54,52 @@ fn warp() -> Result<(MutexGuard<'static, ()>, GpuContext), String> {
     ))
 }
 
-/// A fresh read-write title region of `bytes`, committed and untouched.
-fn title_region(bytes: usize) -> *mut std::ffi::c_void {
+/// A fresh read-write title region of `bytes`, committed and untouched, at
+/// `at` or where the host puts it.
+fn title_region_at(at: Option<*const c_void>, bytes: usize) -> *mut c_void {
     // SAFETY: a fresh allocation; each test releases it.
-    let region = unsafe { VirtualAlloc(None, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    let region = unsafe { VirtualAlloc(at, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
     assert!(!region.is_null());
     region
 }
 
+/// A fresh read-write title region of `bytes`, committed and untouched.
+fn title_region(bytes: usize) -> *mut c_void {
+    title_region_at(None, bytes)
+}
+
+/// The title's bytes at `at`, `len` of them.
+///
+/// # Safety
+///
+/// `at` must hold `len` committed bytes for as long as the slice is used.
+unsafe fn title_bytes<'a>(at: *mut c_void, len: usize) -> &'a mut [u8] {
+    // SAFETY: the caller's contract.
+    unsafe { std::slice::from_raw_parts_mut(at.cast::<u8>(), len) }
+}
+
 /// Reads the first [`BYTES`] of `from` back to the CPU through the GPU.
 fn gpu_read(gpu: &GpuContext, from: &ID3D12Resource) -> Vec<u8> {
+    gpu_read_at(gpu, from, 0, BYTES)
+}
+
+/// Reads `len` bytes of `from` from byte `offset` back to the CPU through
+/// the GPU.
+fn gpu_read_at(gpu: &GpuContext, from: &ID3D12Resource, offset: u64, len: usize) -> Vec<u8> {
     let readback = committed(
         gpu.device(),
         D3D12_HEAP_TYPE_READBACK,
-        &buffer_desc(BYTES as u64),
+        &buffer_desc(len as u64),
         D3D12_RESOURCE_STATE_COPY_DEST,
         None,
     )
     .unwrap();
-    gpu_copy(gpu, &readback, from);
+    gpu_copy_at(gpu, &readback, from, offset, len);
     let mut mapped = std::ptr::null_mut();
-    let all = D3D12_RANGE {
-        Begin: 0,
-        End: BYTES,
-    };
+    let all = D3D12_RANGE { Begin: 0, End: len };
     unsafe {
         readback.Map(0, Some(&all), Some(&mut mapped)).unwrap();
-        let read = std::slice::from_raw_parts(mapped.cast::<u8>(), BYTES).to_vec();
+        let read = std::slice::from_raw_parts(mapped.cast::<u8>(), len).to_vec();
         readback.Unmap(0, None);
         read
     }
@@ -79,6 +107,18 @@ fn gpu_read(gpu: &GpuContext, from: &ID3D12Resource) -> Vec<u8> {
 
 /// Copies all of `from` into `to` on the GPU and blocks until it is done.
 fn gpu_copy(gpu: &GpuContext, to: &ID3D12Resource, from: &ID3D12Resource) {
+    gpu_copy_at(gpu, to, from, 0, BYTES);
+}
+
+/// Copies `len` bytes of `from` from byte `offset` to the start of `to` on
+/// the GPU and blocks until it is done.
+fn gpu_copy_at(
+    gpu: &GpuContext,
+    to: &ID3D12Resource,
+    from: &ID3D12Resource,
+    offset: u64,
+    len: usize,
+) {
     let device = gpu.device();
     let allocator: ID3D12CommandAllocator =
         unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
@@ -86,7 +126,7 @@ fn gpu_copy(gpu: &GpuContext, to: &ID3D12Resource, from: &ID3D12Resource) {
         unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
             .unwrap();
     unsafe {
-        list.CopyBufferRegion(to, 0, from, 0, BYTES as u64);
+        list.CopyBufferRegion(to, 0, from, offset, len as u64);
         list.Close().unwrap();
     }
     let value = gpu
@@ -175,7 +215,7 @@ fn a_title_commit_is_mapped_at_once_and_opened_on_first_use() {
     assert_eq!(
         heaps.find(base + 5),
         Some(Placement {
-            resource: ResourceId(0),
+            resource: ResourceId(base),
             offset: 5
         })
     );
@@ -195,8 +235,14 @@ fn a_title_commit_is_mapped_at_once_and_opened_on_first_use() {
     assert_eq!(again, buffer);
     assert_eq!(heaps.opened(), 1);
 
-    // Part of an allocation is refused, not opened over the whole.
-    assert!(heaps.commit(base + 0x1_0000, 0x1_0000).is_err());
+    // A later commit inside it is the same region, opened again over the
+    // pages it has then on its next use.
+    heaps.commit(base + 0x1_0000, 0x1_0000).unwrap();
+    assert_eq!(
+        heaps.find(base + 0x1_0000).unwrap().resource,
+        ResourceId(base)
+    );
+    assert_eq!(heaps.opened(), 0);
     drop((buffer, again, heaps));
     // SAFETY: the region allocated above, no longer used.
     unsafe { VirtualFree(title, 0, MEM_RELEASE) }.unwrap();
@@ -258,4 +304,184 @@ fn committing_an_untouched_pool_leaves_it_out_of_the_working_set() {
     } else {
         eprintln!("this adapter does not pin opened memory; growth not compared");
     }
+}
+
+#[test]
+fn a_commit_inside_a_reserve_maps_its_whole_allocation() {
+    let (_turn, gpu) = require_gpu!(warp());
+    let heaps = TitleHeaps::new(gpu.device().clone());
+    // SAFETY: a fresh reserve, released below.
+    let reserve = unsafe { VirtualAlloc(None, BYTES, MEM_RESERVE, PAGE_READWRITE) };
+    assert!(!reserve.is_null());
+    let base = reserve as u64;
+    let inside = reserve.wrapping_byte_add(4 * PAGE);
+    // SAFETY: a page of the reserve above.
+    let page = unsafe { VirtualAlloc(Some(inside), PAGE, MEM_COMMIT, PAGE_READWRITE) };
+    assert_eq!(page, inside);
+    // SAFETY: the page committed above.
+    let bytes = unsafe { title_bytes(page, PAGE) };
+    bytes
+        .iter_mut()
+        .enumerate()
+        .for_each(|(i, b)| *b = pattern(0x21, i));
+
+    heaps.commit(page as u64, PAGE as u64).unwrap();
+    assert_eq!(
+        heaps.find(page as u64),
+        Some(Placement {
+            resource: ResourceId(base),
+            offset: 4 * PAGE as u64
+        })
+    );
+    let (buffer, offset) = heaps.use_at(page as u64).unwrap().unwrap();
+    assert_eq!(offset, 4 * PAGE as u64);
+    let read = gpu_read_at(&gpu, &buffer, offset, PAGE);
+    assert_eq!(read, &bytes[..], "the GPU did not read the committed page");
+    drop((buffer, heaps));
+    // SAFETY: the reserve made above, no longer used.
+    unsafe { VirtualFree(reserve, 0, MEM_RELEASE) }.unwrap();
+}
+
+#[test]
+fn a_freed_region_is_let_go_and_one_freed_in_part_opens_again() {
+    let (_turn, gpu) = require_gpu!(warp());
+    let heaps = TitleHeaps::new(gpu.device().clone());
+    let title = title_region(BYTES);
+    let base = title as u64;
+    heaps.commit(base, BYTES as u64).unwrap();
+    heaps.use_at(base).unwrap().unwrap();
+    assert_eq!(heaps.opened(), 1);
+
+    // A page decommitted: the region stays mapped, closed until its next
+    // use opens it over the pages it still has.
+    heaps.release(base + PAGE as u64, PAGE as u64);
+    assert_eq!(heaps.opened(), 0);
+    // SAFETY: a page of the region above, no longer used.
+    unsafe { VirtualFree(title.wrapping_byte_add(PAGE), PAGE, MEM_DECOMMIT) }.unwrap();
+    // SAFETY: the region's first page, still committed.
+    let first = unsafe { title_bytes(title, PAGE) };
+    first
+        .iter_mut()
+        .enumerate()
+        .for_each(|(i, b)| *b = pattern(0x6e, i));
+    let (buffer, offset) = heaps.use_at(base).unwrap().unwrap();
+    assert_eq!((offset, heaps.opened()), (0, 1));
+    assert_eq!(gpu_read_at(&gpu, &buffer, 0, PAGE), &first[..]);
+    drop(buffer);
+
+    // All of it freed: gone from the map, so a new allocation at the same
+    // address is mapped afresh, not refused as an overlap.
+    heaps.release(base, 0);
+    assert_eq!((heaps.find(base), heaps.opened()), (None, 0));
+    // SAFETY: the region above, no longer used.
+    unsafe { VirtualFree(title, 0, MEM_RELEASE) }.unwrap();
+    let again = title_region_at(Some(title), BYTES);
+    assert_eq!(again, title);
+    heaps.commit(base, BYTES as u64).unwrap();
+    assert!(heaps.use_at(base + 9).unwrap().is_some());
+    drop(heaps);
+    // SAFETY: the region allocated again above, no longer used.
+    unsafe { VirtualFree(again, 0, MEM_RELEASE) }.unwrap();
+}
+
+/// A one-page placeholder, as the run's physical-page ranges are split
+/// into.
+fn placeholder() -> *mut c_void {
+    // SAFETY: a fresh placeholder; each test releases it.
+    let at = unsafe {
+        VirtualAlloc2(
+            None,
+            None,
+            PAGE,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            PAGE_NOACCESS.0,
+            None,
+        )
+    };
+    assert!(!at.is_null());
+    at
+}
+
+/// Maps the page of `section` over the placeholder at `at`, as the run maps
+/// a physical page.
+fn view(section: HANDLE, at: *mut c_void) -> *mut c_void {
+    // SAFETY: a one-page placeholder and a one-page section.
+    let view = unsafe {
+        MapViewOfFile3(
+            section,
+            None,
+            Some(at),
+            0,
+            PAGE,
+            MEM_REPLACE_PLACEHOLDER,
+            PAGE_READWRITE.0,
+            None,
+        )
+    };
+    assert_eq!(view.Value, at);
+    view.Value
+}
+
+/// Unmaps the view at `at`, keeping its placeholder, as a scatter does.
+fn unview(at: *mut c_void) {
+    // SAFETY: a view `view` mapped, no longer used.
+    unsafe {
+        UnmapViewOfFile2(
+            GetCurrentProcess(),
+            MEMORY_MAPPED_VIEW_ADDRESS { Value: at },
+            MEM_PRESERVE_PLACEHOLDER,
+        )
+    }
+    .unwrap();
+}
+
+#[test]
+fn the_gpu_reads_a_physical_page_at_each_address_it_is_mapped_at() {
+    let (_turn, gpu) = require_gpu!(warp());
+    let heaps = TitleHeaps::new(gpu.device().clone());
+    // One page of the page file, as the run backs the console's physical
+    // pages, mapped at two addresses.
+    // SAFETY: a new unnamed section, closed below.
+    let section = unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            None,
+            PAGE_READWRITE | SEC_COMMIT,
+            0,
+            PAGE as u32,
+            PCWSTR::null(),
+        )
+    }
+    .unwrap();
+    let (a, b) = (view(section, placeholder()), view(section, placeholder()));
+    // SAFETY: the page mapped at `a`.
+    let page = unsafe { title_bytes(a, PAGE) };
+    page.iter_mut()
+        .enumerate()
+        .for_each(|(i, x)| *x = pattern(0x4c, i));
+    for at in [a, b] {
+        heaps.commit(at as u64, PAGE as u64).unwrap();
+        let (buffer, offset) = heaps.use_at(at as u64).unwrap().unwrap();
+        assert_eq!(offset, 0);
+        let read = gpu_read_at(&gpu, &buffer, 0, PAGE);
+        assert_eq!(read, &page[..], "the GPU did not read the page at {at:p}");
+    }
+
+    // A scatter unmaps the slot at `b` and maps the page there again: the
+    // GPU lets go first, so the new view is mapped afresh.
+    heaps.release(b as u64, PAGE as u64);
+    assert_eq!(heaps.find(b as u64), None);
+    unview(b);
+    let b = view(section, b);
+    heaps.commit(b as u64, PAGE as u64).unwrap();
+    let (buffer, _) = heaps.use_at(b as u64).unwrap().unwrap();
+    assert_eq!(gpu_read_at(&gpu, &buffer, 0, PAGE), &page[..]);
+    drop((buffer, heaps));
+    for at in [a, b] {
+        unview(at);
+        // SAFETY: the placeholder left by the view, no longer used.
+        unsafe { VirtualFree(at, 0, MEM_RELEASE) }.unwrap();
+    }
+    // SAFETY: the section made above, its views unmapped.
+    unsafe { CloseHandle(section) }.unwrap();
 }
