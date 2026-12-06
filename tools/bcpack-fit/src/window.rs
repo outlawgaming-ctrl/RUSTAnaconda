@@ -12,7 +12,15 @@
 //!
 //! * a block that uses only code 0 mostly has c0 == c1. In such a block,
 //!   field 0 minus field 1 of each channel is the slot's field 1 minus
-//!   field 0, so these blocks vote for the slot's differences (pass 1);
+//!   field 0, so these blocks vote for the slot's differences (pass 1).
+//!   Near-flat blocks are often written c0 = c1 + 1 instead, so some votes
+//!   land one off; but a block that uses code 3 with another code almost
+//!   never has c0 == c1, and the near-flat ones (gradients) that land on
+//!   the same differences rule them out. So pass 1 takes the differences
+//!   whose equal blocks are most likely: each block of only code 0 adds
+//!   ln P(c0 == c1) - ln P(c0 != c1), each block of code 3 with another
+//!   code the same for its kind, both chances measured on table-free
+//!   blocks;
 //! * c0 > c1 holds with a measured chance for each set of codes used (a
 //!   block that uses code 3 almost always has c0 > c1), and the first
 //!   unequal channel decides the comparison. With the differences fixed,
@@ -37,7 +45,6 @@ use anaconda_bcpack::format::{self, Mode};
 use anaconda_bcpack::rans::LaneOutput;
 use serde_json::{json, Value};
 use std::cmp::Reverse;
-use std::collections::HashMap;
 
 /// Values of the R, G and B fields.
 pub const WIDTHS: [usize; 3] = [
@@ -56,6 +63,31 @@ const TIE: f64 = 1e-9;
 const ONLY_CODE_0: usize = 1;
 const CODE_3: usize = 1 << 3;
 const ONLY_CODE_3: usize = CODE_3;
+
+/// Channel differences of a slot, packed into one number.
+const CELLS: usize = WIDTHS[0] * WIDTHS[1] * WIDTHS[2];
+
+fn pack(d: [usize; 3]) -> usize {
+    (d[0] * WIDTHS[1] + d[1]) * WIDTHS[2] + d[2]
+}
+
+fn unpack(k: usize) -> [usize; 3] {
+    [
+        k / (WIDTHS[1] * WIDTHS[2]),
+        k / WIDTHS[2] % WIDTHS[1],
+        k % WIDTHS[2],
+    ]
+}
+
+/// The difference tally a set of codes counts in: 0 only code 0, 1 code 3
+/// with another code; None for the rest.
+fn kind(codes: usize) -> Option<usize> {
+    match codes {
+        ONLY_CODE_0 => Some(0),
+        m if m & CODE_3 != 0 && m != ONLY_CODE_3 => Some(1),
+        _ => None,
+    }
+}
 
 /// The order columns of c0 > c1 and c0 < c1 (c0 == c1 is 1).
 const GT: usize = 0;
@@ -119,19 +151,23 @@ pub struct Pass1 {
     pub order: [[u64; 3]; 16],
     /// Per slot and half: the blocks starting from it.
     pub blocks: Vec<[u64; 2]>,
-    /// Per slot and half: channel differences voted by blocks of only code 0.
-    pub votes: Vec<[HashMap<[usize; 3], u64>; 2]>,
+    /// Per slot and half, by packed channel differences: the blocks of
+    /// only code 0 and of code 3 with another code that have them (empty
+    /// until a block counts).
+    pub votes: Vec<[Vec<[u32; 2]>; 2]>,
 }
 
-/// A slot's most voted differences, its votes and the runner-up's votes.
-pub type Vote = ([usize; 3], u64, u64);
+/// A slot's most likely differences, the blocks of only code 0 and of code
+/// 3 with another code that have them, and their lead in log-likelihood
+/// (nats) over the next differences.
+pub type Vote = ([usize; 3], [u64; 2], f64);
 
 impl Pass1 {
     pub fn new() -> Pass1 {
         Pass1 {
             order: [[0; 3]; 16],
             blocks: vec![[0; 2]; WINDOW_SLOTS],
-            votes: (0..WINDOW_SLOTS).map(|_| Default::default()).collect(),
+            votes: vec![[vec![], vec![]]; WINDOW_SLOTS],
         }
     }
 
@@ -142,26 +178,66 @@ impl Pass1 {
                 None => self.order[b.codes][b.order()] += 1,
                 Some(s) => {
                     self.blocks[s][half] += 1;
-                    if b.codes == ONLY_CODE_0 {
-                        *self.votes[s][half].entry(b.diff()).or_default() += 1;
+                    if let Some(k) = kind(b.codes) {
+                        let t = &mut self.votes[s][half];
+                        if t.is_empty() {
+                            t.resize(CELLS, [0; 2]);
+                        }
+                        t[pack(b.diff())][k] += 1;
                     }
                 }
             }
         }
     }
 
-    /// Slot `s`'s most voted differences over `halves`; None without votes.
+    /// Slot `s`'s most likely differences over `halves`: of those some
+    /// block of only code 0 votes for, the ones whose equal blocks score
+    /// best. None where no differences score above zero (the score of
+    /// differences no block has).
     pub fn vote(&self, s: usize, halves: &[usize]) -> Option<Vote> {
-        let mut all: HashMap<[usize; 3], u64> = HashMap::new();
+        let v = self.ranked(s, halves);
+        let &(d, n, score) = v.first()?;
+        let next = v.get(1).map_or(0.0, |x| x.2.max(0.0));
+        (score > 0.0).then_some((d, n, score - next))
+    }
+
+    /// Every difference some block of only code 0 votes for in slot `s`
+    /// over `halves`, best first: its blocks and its score.
+    pub fn ranked(&self, s: usize, halves: &[usize]) -> Vec<Vote> {
+        let w = self.equal_weights();
+        let mut v: Vec<Vote> = (0..CELLS)
+            .map(|k| (unpack(k), self.counts(s, halves, k)))
+            .filter(|(_, n)| n[0] > 0)
+            .map(|(d, n)| (d, n, n[0] as f64 * w[0] + n[1] as f64 * w[1]))
+            .collect();
+        v.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
+        v
+    }
+
+    /// The blocks of only code 0 and of code 3 with another code that have
+    /// the packed differences `k` in slot `s` over `halves`.
+    fn counts(&self, s: usize, halves: &[usize], k: usize) -> [u64; 2] {
+        let mut n = [0u64; 2];
         for &h in halves {
-            for (d, n) in &self.votes[s][h] {
-                *all.entry(*d).or_default() += n;
+            if let Some(t) = self.votes[s][h].get(k) {
+                n[0] += u64::from(t[0]);
+                n[1] += u64::from(t[1]);
             }
         }
-        let mut v: Vec<([usize; 3], u64)> = all.into_iter().collect();
-        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-        let second = v.get(1).map_or(0, |x| x.1);
-        v.first().map(|&(d, n)| (d, n, second))
+        n
+    }
+
+    /// ln P(c0 == c1) - ln P(c0 != c1) of a table-free block of only code
+    /// 0, and of one of code 3 with another code (half-count smoothing).
+    pub fn equal_weights(&self) -> [f64; 2] {
+        let mut n = [[0u64; 2]; 2];
+        for (m, o) in self.order.iter().enumerate() {
+            if let Some(k) = kind(m) {
+                n[k][0] += o[1];
+                n[k][1] += o[GT] + o[LT];
+            }
+        }
+        n.map(|[e, u]| ((e as f64 + 0.5) / (u as f64 + 0.5)).ln())
     }
 
     /// Per set of codes: ln P(c0 > c1) and ln P(c0 < c1) of a block with an
@@ -422,7 +498,10 @@ pub fn report(p1: &Pass1, p2: &Pass2, seed: &Window) -> Value {
                 .iter()
                 .all(|h| h[c].map_or(true, |a| a == f.level[c]))
         });
-        let vote = |halves: &[usize]| p1.vote(s, halves).map(|(d, n, m)| json!([d, n, m]));
+        let vote = |halves: &[usize]| {
+            p1.vote(s, halves)
+                .map(|(d, n, lead)| json!([d, n, round(lead)]))
+        };
         // Per channel: the most voted level, its votes, the runner-up's
         // votes and all votes.
         let zero: Vec<Value> = (0..3)
@@ -448,6 +527,13 @@ pub fn report(p1: &Pass1, p2: &Pass2, seed: &Window) -> Value {
             .sum();
         let decided = [0, 1, 2].map(|c| p2.decided(s, c, &[0, 1]));
         let violations = [0, 1, 2].map(|c| p2.violations(s, c, f.level[c]));
+        // The three best differences: blocks and score.
+        let candidates: Vec<Value> = p1
+            .ranked(s, &[0, 1])
+            .iter()
+            .take(3)
+            .map(|&(d, n, score)| json!([d, n, round(score)]))
+            .collect();
         let mut row = json!({
             "slot": s,
             "blocks": p1.blocks[s],
@@ -455,6 +541,7 @@ pub fn report(p1: &Pass1, p2: &Pass2, seed: &Window) -> Value {
             "delta_source": p2.delta[s].1,
             "votes": vote(&[0, 1]),
             "votes_halves": [vote(&[0]), vote(&[1])],
+            "candidates": candidates,
             "value": value,
             "margin": f.margin.map(round),
             "ties": f.ties,
@@ -485,6 +572,9 @@ pub fn report(p1: &Pass1, p2: &Pass2, seed: &Window) -> Value {
             }
             row["seed"] = json!(v);
             row["seed_equal"] = json!(value == v);
+            // The seed differences' blocks of only code 0 and of code 3
+            // with another code.
+            row["seed_counts"] = json!(p1.counts(s, &[0, 1], pack(delta)));
             // The seed has the fit's differences and ties with it on every
             // level.
             row["seed_fits"] = json!(fits && delta == f.delta);
@@ -632,7 +722,9 @@ mod tests {
         // field 0: 5 - 20, 50 - 40 and 3 - 10, modulo the widths.
         let delta = [17, 10, 25];
         assert_eq!(seed_delta(&truth.map(|x| x as u8)), delta);
-        assert_eq!(p1.vote(slot, &[0, 1]), Some((delta, 3, 0)));
+        let (d, n, lead) = p1.vote(slot, &[0, 1]).unwrap();
+        assert_eq!((d, n), (delta, [3, 0]));
+        assert!(lead > 0.0, "{lead}");
         let seed = Window::from_json(SEED).unwrap();
         let mut p2 = Pass2::new(&p1, &seed);
         p2.add(&l, 1);
@@ -657,6 +749,9 @@ mod tests {
         assert_eq!(row["seed_fits"], true);
         assert_eq!(row["seed_deficit"], json!([0.0, 0.0, 0.0]));
         assert_eq!(row["seed_violations"], json!([0, 0, 0]));
+        assert_eq!(row["seed_counts"], json!([3, 0]));
+        assert_eq!(row["candidates"].as_array().unwrap().len(), 1);
+        assert_eq!(row["candidates"][0][1], json!([3, 0]));
         // A seed with other green differences is rated on red only.
         let other = [20, 41, 10, 5, 50, 3];
         let r = report(&p1, &p2, &window(slot, other));
@@ -665,6 +760,8 @@ mod tests {
         assert_eq!(row["seed_fits"], false);
         assert_eq!(row["seed_deficit"], json!([0.0, null, null]));
         assert_eq!(row["seed_violations"], json!([0, null, null]));
+        // Its differences make one block of code 3 equal: evidence against.
+        assert_eq!(row["seed_counts"], json!([0, 1]));
     }
 
     #[test]
@@ -706,6 +803,33 @@ mod tests {
             row["zero"],
             json!([[3, 1, 0, 1], [4, 1, 0, 1], [5, 1, 0, 1]])
         );
+    }
+
+    #[test]
+    fn code_3_blocks_rule_out_one_off_differences() {
+        // Near-flat blocks with c0 = c1 + 1 in blue land one off the slot's
+        // differences: their three blocks of only code 0 outvote the two
+        // equal ones, but their two gradient blocks that use code 3 rule
+        // them out.
+        let mut p1 = Pass1::new();
+        p1.order[ONLY_CODE_0] = [10, 89, 1];
+        p1.order[15] = [1000, 0, 0];
+        let (d, off) = ([17, 10, 25], [17, 10, 26]);
+        for (h, at, n) in [(0, d, [2, 0]), (1, off, [3, 2])] {
+            p1.votes[9][h] = vec![[0; 2]; CELLS];
+            p1.votes[9][h][pack(at)] = n;
+        }
+        assert_eq!(unpack(pack(off)), off);
+        let (best, n, lead) = p1.vote(9, &[0, 1]).unwrap();
+        assert_eq!((best, n), (d, [2, 0]));
+        assert!(lead > 0.0, "{lead}");
+        // Without them the one-off differences win; with only code 3
+        // blocks, no differences score.
+        p1.votes[9][1][pack(off)] = [3, 0];
+        assert_eq!(p1.vote(9, &[0, 1]).unwrap().0, off);
+        assert_eq!(p1.vote(9, &[0]).unwrap().0, d);
+        p1.votes[9][0][pack(d)] = [0, 5];
+        assert_eq!(p1.vote(9, &[0]), None);
     }
 
     #[test]
