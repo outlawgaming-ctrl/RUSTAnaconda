@@ -19,6 +19,27 @@
 //! hardware reads through any other shape is not established here, so it
 //! is refused.
 //!
+//! A lane load with `idxen` reads record `index` of a structured buffer:
+//! byte `index * stride + offset` from the base, where the offset is the
+//! instruction's plus, with `offen`, the lane's second address VGPR (the
+//! RDNA 1.0 ISA guide's MUBUF addressing, §8.1.3 "Address VGPRs" and
+//! §8.1.5.2 with the swizzle off; the RDNA 2 guide could not be fetched,
+//! so check these against it: gpuopen.com/download/
+//! RDNA_Shader_ISA_25September2020.pdf). Its descriptor is read whatever
+//! its format, as a dword load takes its format from the opcode (the
+//! guide's "VGPR Usage"). A dword out of range by its `OOB_SELECT` reads 0,
+//! each dword checked on its own (the guide's §8.1.5.1 "Range Checking";
+//! the gfx10 rules are Mesa's, `src/amd/common/ac_descriptors.c`): 0
+//! checks the index against `num_records` and the offset against the
+//! stride, 1 the index alone, and 3 the offset against `num_records`
+//! bytes. Mode 3 is read only with a stride of 0, where the index adds
+//! nothing. For mode 3 the two sources disagree on a dword that straddles
+//! `num_records` (the guide: out when `offset + 4 > num_records`; Mesa:
+//! out when `offset >= num_records`), so that dword is refused by name.
+//! Mode 2, a swizzled buffer, an added thread id and an out-of-range
+//! dword whose channel select is 1 (which reads 1, not 0) are refused by
+//! name.
+//!
 //! A scalar load reads through either such a descriptor
 //! (`s_buffer_load_dword` to `s_buffer_load_dwordx16`) or a pointer in an SGPR pair (`s_load_dword`
 //! to `s_load_dwordx16`). Only a canonical pointer is read: its upper 16
@@ -52,18 +73,29 @@ const SELECT_X: u32 = 4;
 const SELECT_Y: u32 = 5;
 const SELECT_Z: u32 = 6;
 const SELECT_W: u32 = 7;
-const SELECT_BITS: u32 = 3;
+/// Bits of each channel select (`DST_SEL_*`), from bit 0.
+pub const SELECT_BITS: u32 = 3;
 const FORMAT_SHIFT: u32 = 12;
 /// `GFX10_FORMAT_32_UINT`.
 const FORMAT_32_UINT: u32 = 20;
 const RESOURCE_LEVEL: u32 = 1 << 24;
-const OOB_SELECT_SHIFT: u32 = 28;
+/// Where word 3's out-of-bounds select starts.
+pub const OOB_SELECT_SHIFT: u32 = 28;
 /// `OOB_SELECT_STRUCTURED`: only the index is bounds-checked.
-const OOB_SELECT_STRUCTURED: u32 = 1;
+pub const OOB_SELECT_STRUCTURED: u32 = 1;
 /// `OOB_SELECT_RAW`: the byte offset is checked against `num_records`.
-const OOB_SELECT_RAW: u32 = 3;
+pub const OOB_SELECT_RAW: u32 = 3;
 /// Word 3's out-of-bounds select bits.
-const OOB_SELECT_BITS: u32 = 3 << OOB_SELECT_SHIFT;
+pub const OOB_SELECT_BITS: u32 = 3 << OOB_SELECT_SHIFT;
+/// `OOB_SELECT_STRUCTURED_WITH_OFFSET`: the index and the offset against
+/// the stride are checked.
+pub const OOB_SELECT_WITH_OFFSET: u32 = 0;
+/// Word 3's add-thread-id bit (`ADD_TID_ENABLE`).
+pub const ADD_TID_ENABLE: u32 = 1 << 23;
+/// A channel select (`DST_SEL_*`) of constant 1.
+pub const SELECT_ONE: u32 = 1;
+/// A channel select's mask.
+pub const SELECT_MASK: u32 = (1 << SELECT_BITS) - 1;
 
 /// Word 3 of a buffer of raw dwords: each channel its own, 32-bit unsigned,
 /// bounds-checked by index only (`0x11014fac`).
@@ -86,6 +118,25 @@ pub const DESCRIPTOR: Refusal =
 /// address that is not dword-aligned.
 pub const NOT_GIVEN: Refusal =
     Refusal::Unestablished("a load from memory the wave was not given, or not dword-aligned");
+
+/// What it gives an indexed load through a swizzled buffer.
+pub const SWIZZLED: Refusal = Refusal::Unestablished("an indexed load from a swizzled buffer");
+/// What it gives an indexed load through a descriptor that adds the
+/// thread id to the index.
+pub const ADD_TID: Refusal = Refusal::Unestablished("an indexed load that adds the thread id");
+/// What it gives an indexed load through `OOB_SELECT` 2, or 3 with a
+/// stride.
+pub const OOB_MODE: Refusal =
+    Refusal::Unestablished("an indexed load range-checked by OOB_SELECT 2, or 3 with a stride");
+/// What it gives an indexed load of an out-of-range dword whose channel
+/// select is 1.
+pub const SELECTS_ONE: Refusal =
+    Refusal::Unestablished("an out-of-range dword whose channel select is 1");
+/// What it gives an indexed load, range-checked by `OOB_SELECT` 3, of a
+/// dword that straddles `num_records` bytes: the ISA guide reads it as
+/// out of range, Mesa's gfx10 rule as in range.
+pub const STRADDLES: Refusal =
+    Refusal::Unestablished("an OOB_SELECT 3 dword that straddles num_records");
 
 /// What it gives a pointer load whose base pair is not a canonical
 /// address: upper 16 bits set or not dword-aligned. How the hardware reads
@@ -207,6 +258,93 @@ pub fn descriptor(words: [u32; 4]) -> Result<Buffer, Refusal> {
     };
     let base = u64::from(low) | u64::from(high & BASE_HIGH) << u32::BITS;
     Ok(Buffer { base, bound })
+}
+
+/// How an indexed load's dwords are range-checked: `OOB_SELECT` 0, 1, and
+/// 3 with a stride of 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RangeCheck {
+    /// The index against `num_records` and the offset against the stride.
+    IndexAndOffset,
+    /// The index against `num_records`.
+    Index,
+    /// The offset's dword against `num_records` bytes.
+    Bytes,
+}
+
+/// The structured buffer an indexed lane load reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Indexed {
+    /// The address of record 0.
+    pub base: u64,
+    /// Bytes from one record to the next.
+    pub stride: u32,
+    /// `num_records`.
+    pub records: u32,
+    /// How a dword is range-checked.
+    pub check: RangeCheck,
+    /// Word 3, whose channel selects an out-of-range dword reads by.
+    pub selects: u32,
+}
+
+impl Indexed {
+    /// Whether the dword at byte `offset` of record `index` is out of
+    /// range.
+    pub fn out_of_range(&self, index: u32, offset: u64) -> bool {
+        match self.check {
+            RangeCheck::IndexAndOffset => index >= self.records || offset >= u64::from(self.stride),
+            RangeCheck::Index => index >= self.records,
+            RangeCheck::Bytes => offset + DWORD_BYTES > u64::from(self.records),
+        }
+    }
+
+    /// The address of byte `offset` of record `index`.
+    pub fn address(&self, index: u32, offset: u64) -> u64 {
+        self.base + u64::from(index) * u64::from(self.stride) + offset
+    }
+
+    /// What an out-of-range dword `i`, at byte `offset`, reads: 0,
+    /// [`STRADDLES`] when it starts below `num_records` bytes (mode 3), or
+    /// else [`SELECTS_ONE`] when its channel select is 1.
+    pub fn out_of_range_dword(&self, offset: u64, i: u8) -> Result<u32, Refusal> {
+        if self.check == RangeCheck::Bytes && offset < u64::from(self.records) {
+            return Err(STRADDLES);
+        }
+        match self.selects >> (u32::from(i) * SELECT_BITS) & SELECT_MASK {
+            SELECT_ONE => Err(SELECTS_ONE),
+            _ => Ok(0),
+        }
+    }
+}
+
+/// The structured buffer the descriptor `words` names for an indexed lane
+/// load, or why not: [`DESCRIPTOR`] when it is not a buffer, then
+/// [`SWIZZLED`], [`ADD_TID`] and [`OOB_MODE`].
+pub fn indexed(words: [u32; 4]) -> Result<Indexed, Refusal> {
+    let [low, high, records, format] = words;
+    let stride = high >> STRIDE_SHIFT & STRIDE_BITS;
+    if format & TYPE_BITS != 0 {
+        return Err(DESCRIPTOR);
+    }
+    if high & SWIZZLE_ENABLE != 0 {
+        return Err(SWIZZLED);
+    }
+    if format & ADD_TID_ENABLE != 0 {
+        return Err(ADD_TID);
+    }
+    let check = match ((format & OOB_SELECT_BITS) >> OOB_SELECT_SHIFT, stride) {
+        (OOB_SELECT_WITH_OFFSET, _) => RangeCheck::IndexAndOffset,
+        (OOB_SELECT_STRUCTURED, _) => RangeCheck::Index,
+        (OOB_SELECT_RAW, 0) => RangeCheck::Bytes,
+        _ => return Err(OOB_MODE),
+    };
+    Ok(Indexed {
+        base: u64::from(low) | u64::from(high & BASE_HIGH) << u32::BITS,
+        stride,
+        records,
+        check,
+        selects: format,
+    })
 }
 
 /// The address of pointer pair `low`, `high`, or [`LOAD_POINTER`] when it
@@ -332,16 +470,26 @@ fn sgprs_written(op: &Operand, count: u8) -> Result<Register, Refusal> {
     }
 }
 
-/// A `buffer_load_dwordx3` or `x4` with `offen`: what each active lane
-/// reads and where it goes.
+/// The lane loads and the dwords each reads.
+const LANE_LOADS: [(&str, u8); 4] = [
+    ("buffer_load_dword", 1),
+    ("buffer_load_dwordx2", 2),
+    ("buffer_load_dwordx3", 3),
+    ("buffer_load_dwordx4", 4),
+];
+
+/// A `buffer_load_dword` to `x4` with `offen`, `idxen` or both: what each
+/// active lane reads and where it goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaneLoad {
     /// The first VGPR written.
     pub dst: u8,
     /// Dwords each lane reads, into `dst..dst + dwords`.
     pub dwords: u8,
-    /// The VGPR holding each lane's byte offset.
-    pub offset_vgpr: u8,
+    /// The VGPR holding each lane's record index (`idxen`).
+    pub index_vgpr: Option<u8>,
+    /// The VGPR holding each lane's byte offset (`offen`).
+    pub offset_vgpr: Option<u8>,
     /// The descriptor's first SGPR.
     pub descriptor: usize,
     /// The instruction's own byte offset, added to each lane's.
@@ -350,21 +498,18 @@ pub struct LaneLoad {
 
 impl LaneLoad {
     /// The load of MUBUF instruction `inst`, named `name`, or why it is not
-    /// run: other opcodes (stores, one and two dwords, formats), no `offen`
-    /// or an index (`idxen`), the cache and LDS modifiers, and an SGPR
+    /// run: other opcodes (stores, bytes, shorts, formats), neither `offen`
+    /// nor an index (`idxen`), the cache and LDS modifiers, and an SGPR
     /// offset (`soffset` other than 0).
     pub fn of(inst: &Instruction, name: &str) -> Result<LaneLoad, Refusal> {
-        let dwords = match name {
-            "buffer_load_dwordx3" => 3,
-            "buffer_load_dwordx4" => 4,
-            _ => return Err(Refusal::Opcode),
+        let Some((_, dwords)) = LANE_LOADS.iter().find(|(n, _)| *n == name) else {
+            return Err(Refusal::Opcode);
         };
         let Modifiers::Buffer(m) = inst.modifiers else {
             return Err(Refusal::Opcode);
         };
         for (set, name) in [
-            (m.idxen, "idxen"),
-            (!m.offen, "offen"),
+            (!m.offen && !m.idxen, "offen"),
             (m.glc, "glc"),
             (m.slc, "slc"),
             (m.dlc, "dlc"),
@@ -381,7 +526,7 @@ impl LaneLoad {
         let Value::Vgpr { first: dst, count } = data.value else {
             return Err(Refusal::Operand);
         };
-        if count != dwords || soffset.value != Value::InlineInt(0) {
+        if count != *dwords || soffset.value != Value::InlineInt(0) {
             return Err(Refusal::Operand);
         }
         let Value::Sgpr {
@@ -392,10 +537,23 @@ impl LaneLoad {
         else {
             return Err(Refusal::Operand);
         };
+        // The index is in the first address VGPR and the offset in the
+        // last (the RDNA ISA guide's "Address VGPRs").
+        let Value::Vgpr {
+            first: vaddr,
+            count: vaddrs,
+        } = address.value
+        else {
+            return Err(Refusal::Operand);
+        };
+        if vaddrs != u8::from(m.offen) + u8::from(m.idxen) {
+            return Err(Refusal::Operand);
+        }
         Ok(LaneLoad {
             dst,
-            dwords,
-            offset_vgpr: crate::access::vgpr(address)?,
+            dwords: *dwords,
+            index_vgpr: m.idxen.then_some(vaddr),
+            offset_vgpr: m.offen.then_some(vaddr + u8::from(m.idxen)),
             descriptor: first_sgpr(first, misaligned)?,
             offset: u32::from(m.offset),
         })
@@ -412,15 +570,35 @@ impl Wave64 {
             return Ok(());
         }
         let words = std::array::from_fn(|i| self.sgprs[load.descriptor + i]);
-        let buffer = descriptor(words)?;
         let exec = self.exec;
         let mut read = Vec::new();
-        for lane in (0..LANES).filter(|lane| exec >> lane & 1 == 1) {
-            let at = u64::from(self.vgpr(load.offset_vgpr, lane)) + u64::from(load.offset);
-            for i in 0..load.dwords {
-                let address = buffer.dword_at(at + u64::from(i) * DWORD_BYTES)?;
-                let value = self.memory.dword(address).ok_or(NOT_GIVEN)?;
-                read.push((load.dst + i, lane, value));
+        let at = |wave: &Wave64, lane| {
+            let offset = load.offset_vgpr.map_or(0, |reg| wave.vgpr(reg, lane));
+            u64::from(offset) + u64::from(load.offset)
+        };
+        if let Some(index_vgpr) = load.index_vgpr {
+            let buffer = indexed(words)?;
+            for lane in (0..LANES).filter(|lane| exec >> lane & 1 == 1) {
+                let index = self.vgpr(index_vgpr, lane);
+                for i in 0..load.dwords {
+                    let offset = at(self, lane) + u64::from(i) * DWORD_BYTES;
+                    let value = if buffer.out_of_range(index, offset) {
+                        buffer.out_of_range_dword(offset, i)?
+                    } else {
+                        let address = buffer.address(index, offset);
+                        self.memory.dword(address).ok_or(NOT_GIVEN)?
+                    };
+                    read.push((load.dst + i, lane, value));
+                }
+            }
+        } else {
+            let buffer = descriptor(words)?;
+            for lane in (0..LANES).filter(|lane| exec >> lane & 1 == 1) {
+                for i in 0..load.dwords {
+                    let address = buffer.dword_at(at(self, lane) + u64::from(i) * DWORD_BYTES)?;
+                    let value = self.memory.dword(address).ok_or(NOT_GIVEN)?;
+                    read.push((load.dst + i, lane, value));
+                }
             }
         }
         for (reg, lane, value) in read {
