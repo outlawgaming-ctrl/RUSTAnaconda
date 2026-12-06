@@ -34,12 +34,15 @@
 //! [`Evidence::input_record`] ([`crate::input`], vertex fetch 2a); the
 //! fields' meaning is inferred. A vertex [`DrawEntry`] keeps them with the
 //! signature ([`Evidence::vertex_inputs`]) for the draw line's join (vertex
-//! fetch 2b); nothing is lowered from them.
+//! fetch 2b). Given the pipeline's input layout, [`draw_entries`] lowers a
+//! vertex shader with its fetch plan in place of the call at dword 0
+//! (vertex fetch 6b); no caller passes a layout yet.
 
-use crate::input::{self, InputRecord, InputRefusal, SignatureElement};
+use crate::input::{self, Fetch, InputRecord, InputRefusal, SignatureElement};
 use crate::{ColourTarget, DrawError, Launch, Linkage, Lowered, Stop, PARAMETERS_OUT};
 use anaconda_pipeline::dxbc::{self, PartError, DXBC_TAG};
 use anaconda_pipeline::launch::{self as sgprs, LaunchRefusal, StageMap};
+use anaconda_pipeline::InputElement;
 use anaconda_rdna::layout::{vop3, vop3_sources, LITERAL};
 use anaconda_wave::export::ColourFormat;
 use std::fmt::{self, Write};
@@ -709,7 +712,7 @@ fn padded_dword(bytes: &[u8]) -> u32 {
 
 /// The launch map the title's first shaders show (docs/shader-draw-form.md
 /// §4): the vertex index in v0.
-const VERTEX_INDEX: u8 = 0;
+pub(crate) const VERTEX_INDEX: u8 = 0;
 
 /// A draw entry (docs/shader-draw-form.md §8 step 6) as [`draw_entries`]
 /// makes it.
@@ -735,6 +738,13 @@ pub struct DrawEntry {
     /// ([`Evidence::vertex_inputs`]), or why they are not taken; none for
     /// a shader with no fetch and for a pixel entry.
     pub inputs: Result<Option<VertexInputs>, InputRefusal>,
+    /// A vertex entry's fetch plan, which its lowering runs in place of
+    /// the call at dword 0 (design vertex-fetch.md F6), or why the entry
+    /// is lowered without it, stopping there with `NO_CALLEE`; none when
+    /// [`draw_entries`] was given no layout, for a shader with no fetch,
+    /// when `inputs` is refused (the refusal is there) and for a pixel
+    /// entry.
+    pub fetch: Option<Result<Fetch, InputRefusal>>,
 }
 
 impl DrawEntry {
@@ -745,11 +755,18 @@ impl DrawEntry {
     }
 }
 
+/// A pipeline's input layout as it is copied at creation (design
+/// vertex-fetch.md F3): its elements, or why they were not read.
+pub type InputLayout = Result<Vec<InputElement>, String>;
+
 /// The draw entries (docs/shader-draw-form.md §8 step 6) of a graphics
 /// pipeline's vertex and pixel `containers`, whose colour slot `n` draws to
 /// render target `n` of export format `targets[n]`: each entry, or why it
 /// is not made. The pixel entry is lowered from the code patched for those
-/// formats ([`ConsoleShader::patched_program`]).
+/// formats ([`ConsoleShader::patched_program`]). Given the pipeline's
+/// input `layout`, a vertex shader with an input record is lowered with
+/// its fetch (`vertex_lowering`); with none, as before (vertex fetch
+/// 6b: no caller passes one yet).
 // shortcut: the launch map, a one-to-one attribute linkage and slot `n` to
 // target `n` are assumed, not read from the console's pipeline state; read
 // them when a real shader needs them (§8 step 7).
@@ -757,21 +774,24 @@ pub fn draw_entries(
     vertex: &[u8],
     pixel: &[u8],
     targets: &[ColourFormat],
+    layout: Option<&InputLayout>,
 ) -> (Result<DrawEntry, String>, Result<DrawEntry, String>) {
     let lowered = |program: &[u32]| crate::lower_lane(program, REPORT_STEP_LIMIT);
     let read = |container| read(container).map_err(|error| format!("not read: {error}"));
     let vertex = read(vertex).map(|shader| {
         let evidence = &shader.evidence;
-        let starts = (evidence.launch_sgprs(), evidence.vertex_inputs());
-        (starts, lowered(&shader.program))
+        let inputs = evidence.vertex_inputs();
+        let (lowered, fetch) = vertex_lowering(&shader.program, &inputs, layout);
+        ((evidence.launch_sgprs(), inputs, fetch), lowered)
     });
     // The pixel takes in what the vertex hands on (`Linkage::handed_on`).
     let handed_on = vertex.as_ref().ok().map(|(_, lowered)| lowered.handed_on());
-    let vertex = vertex.and_then(|((user_sgprs, inputs), lowered)| {
+    let vertex = vertex.and_then(|((user_sgprs, inputs, fetch), lowered)| {
         let launch = Launch {
             vertex_index: Some(VERTEX_INDEX),
         };
-        entry(lowered.vertex(&launch), &lowered, user_sgprs, inputs)
+        let made = entry(lowered.vertex(&launch), &lowered, user_sgprs, inputs);
+        made.map(|made| DrawEntry { fetch, ..made })
     });
     // The container is read; its export patch is what a refusal here names.
     let pixel = read(pixel).and_then(|shader| {
@@ -803,6 +823,39 @@ pub fn draw_entries(
     (vertex, pixel)
 }
 
+/// A vertex `program` lowered for a draw, with its fetch plan (design
+/// vertex-fetch.md F5, F6) when `layout` is given and `inputs` holds a
+/// record: [`input::plan`] joins them, the scan behind the call passes
+/// over what the lowering reaches, and the lowering runs the fetch in
+/// place of the call ([`crate::lower_lane_fetching`]). A refused plan or
+/// scan is lowered as with no layout, stopping at dword 0 with
+/// `NO_CALLEE`, beside the refusal. No layout, no record or `inputs`
+/// refused (its refusal is said once, in `inputs`): no fetch is tried.
+pub(crate) fn vertex_lowering(
+    program: &[u32],
+    inputs: &Result<Option<VertexInputs>, InputRefusal>,
+    layout: Option<&InputLayout>,
+) -> (Lowered, Option<Result<Fetch, InputRefusal>>) {
+    let unfetched = || crate::lower_lane(program, REPORT_STEP_LIMIT);
+    let Some(layout) = layout else {
+        return (unfetched(), None);
+    };
+    let Ok(Some((record, signature))) = inputs else {
+        return (unfetched(), None);
+    };
+    let elements = layout.as_deref().ok();
+    let fetched = input::plan(record, signature, elements).and_then(|plan| {
+        let executable = plan.executable(record);
+        let lowered =
+            crate::lower_lane_behind_call(program, REPORT_STEP_LIMIT, &executable, record)?;
+        Ok((lowered, plan))
+    });
+    match fetched {
+        Ok((lowered, plan)) => (lowered, Some(Ok(plan))),
+        Err(why) => (unfetched(), Some(Err(why))),
+    }
+}
+
 /// `stops` by mnemonic and count, or that the program runs whole.
 fn stops_said(stops: &[Stop]) -> String {
     let counts = crate::stops_by_name(stops);
@@ -832,6 +885,7 @@ fn entry(
         handed_on: lowered.handed_on(),
         user_sgprs,
         inputs,
+        fetch: None,
     })
 }
 
@@ -844,7 +898,11 @@ pub fn draw_line(
     pixel: Result<&DrawEntry, &String>,
 ) -> String {
     let said = |entry: Result<&DrawEntry, &String>| match entry {
-        Ok(entry) => format!("made ({})", stops_said(&entry.stops)),
+        Ok(entry) => format!(
+            "made ({}{})",
+            stops_said(&entry.stops),
+            fetch_said(&entry.fetch)
+        ),
         Err(why) => why.clone(),
     };
     format!(
@@ -852,6 +910,16 @@ pub fn draw_line(
         said(vertex),
         said(pixel)
     )
+}
+
+/// A vertex entry's `fetch` as [`draw_line`] says it: nothing when no
+/// fetch was tried.
+fn fetch_said(fetch: &Option<Result<Fetch, InputRefusal>>) -> String {
+    match fetch {
+        None => String::new(),
+        Some(Ok(_)) => "; fetches".to_string(),
+        Some(Err(why)) => format!("; fetch refused: {}", why.name()),
+    }
 }
 
 /// `len` bytes at `offset` of `bytes`. Every read goes through here, so a

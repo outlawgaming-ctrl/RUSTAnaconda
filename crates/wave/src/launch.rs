@@ -185,8 +185,13 @@ impl Wave64 {
         if self.launched == LANES {
             return None;
         }
-        let outside = self.exec & !self.launched_mask() != 0;
-        refusal_unlaunched(inst).or((runs_lanes(inst) && outside).then_some(LANE_NOT_LAUNCHED))
+        refusal_unlaunched(inst)
+            .or((runs_lanes(inst) && self.outside_launched()).then_some(LANE_NOT_LAUNCHED))
+    }
+
+    /// Whether a lane is active that the wave was not launched with.
+    pub(crate) fn outside_launched(&self) -> bool {
+        self.exec & !self.launched_mask() != 0
     }
 }
 

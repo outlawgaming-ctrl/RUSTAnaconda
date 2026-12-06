@@ -554,6 +554,7 @@ fn every_refusal_says_its_name() {
             slot: 0,
             first: 0,
         },
+        InputRefusal::NoCall,
     ];
     for refusal in refusals {
         assert!(refusal.to_string().starts_with(refusal.name()), "{refusal}");
@@ -1141,3 +1142,5 @@ fn what_stops_every_wave_is_still_looked_at_for_link_read() {
         })
     );
 }
+
+mod lowering;

@@ -17,8 +17,8 @@ use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
 use anaconda_shader::{
-    lower, lower_lane, ColourTarget, Launch, Linkage, Lowered, Slot, ENTRY, PIXEL_PROFILE, PROFILE,
-    VERTEX_PROFILE,
+    lower, lower_lane, lower_lane_fetching, ColourTarget, Launch, Linkage, Lowered, Slot, ENTRY,
+    PIXEL_PROFILE, PROFILE, VERTEX_PROFILE,
 };
 use anaconda_wave::export::ColourFormat;
 use std::io::Write;
@@ -92,6 +92,28 @@ fn every_program_leaves_each_wave_as_the_interpreter_does() {
     report(&times);
     assert!(refused.is_empty(), "{}", refused.join("\n"));
     corpus::check_all(|lowered, before, image, launch, waves| {
+        run(&gpu, &root, lowered, before, image, launch, waves)
+    });
+}
+
+#[test]
+fn every_fetch_leaves_each_wave_as_the_interpreter_does() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let root = root_signature(&gpu);
+    // The draw form's vertex entry of each fetching program compiles too.
+    for program in corpus::FETCH_PROGRAMS {
+        for fetch in &corpus::fetches() {
+            let lane = lower_lane_fetching(program, corpus::STEP_LIMIT, fetch);
+            let vertex = lane.vertex(&VERTEX_INDEX).unwrap();
+            if let Err(error) = compile(&vertex, VERTEX_PROFILE) {
+                panic!("{program:#x?}, vertex: {error}");
+            }
+        }
+    }
+    corpus::check_fetching(|lowered, before, image, launch, waves| {
         run(&gpu, &root, lowered, before, image, launch, waves)
     });
 }

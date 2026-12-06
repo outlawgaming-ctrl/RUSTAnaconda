@@ -12,6 +12,7 @@
 //! position and a pixel is discarded, and the entry counts it in its
 //! `stops` buffer by reason (§5; [`Lowered::draw_outcome`]).
 
+use crate::container::VERTEX_INDEX;
 use crate::rect::{RectStop, INFINITY, MAGNITUDE};
 use crate::state::{ExportFlags, ExportSlot, Slot, SLOTS};
 use crate::{indented, Lowered, Stop};
@@ -96,6 +97,9 @@ pub enum DrawError {
     /// A colour slot or target that does not exist, or one named twice
     /// (two slots for one target is dual-source blending, not established).
     Targets(ColourTarget),
+    /// The program fetches its vertex from the vertex index in v0, and the
+    /// launch puts the index elsewhere or nowhere.
+    FetchIndex(Option<u8>),
 }
 
 impl fmt::Display for DrawError {
@@ -112,6 +116,13 @@ impl fmt::Display for DrawError {
             }
             DrawError::AttributeNotLinked(attr) => write!(f, "attribute {attr} is not linked"),
             DrawError::Targets(t) => write!(f, "colour slot {} to target {}", t.slot, t.target),
+            DrawError::FetchIndex(given) => {
+                let given = given.map_or("nowhere".to_string(), |reg| format!("v{reg}"));
+                write!(
+                    f,
+                    "the fetch reads the vertex index from v{VERTEX_INDEX}, the launch gives it to {given}"
+                )
+            }
         }
     }
 }
@@ -578,8 +589,16 @@ impl Lowered {
     /// hands on `pos0` as `SV_Position` and each parameter `n` the program
     /// exports as `nointerpolation uint4` `PARAMn`, its channels not
     /// enabled zero.
+    ///
+    /// A program lowered with a fetch ([`lower_lane_fetching`](crate::lower_lane_fetching))
+    /// reads its vertex index from v0 as launched, so `launch` must give it
+    /// there: otherwise every vertex would fetch from what v0 holds by
+    /// default ([`DrawError::FetchIndex`]).
     pub fn vertex(&self, launch: &Launch) -> Result<String, DrawError> {
         self.one_lane()?;
+        if self.fetches && launch.vertex_index != Some(VERTEX_INDEX) {
+            return Err(DrawError::FetchIndex(launch.vertex_index));
+        }
         let parameters = exports(self, Kind::Parameter);
         if parameters.len() > PARAMETERS_OUT {
             return Err(DrawError::TooManyParameters(parameters.len()));

@@ -626,7 +626,7 @@ fn a_pipelines_draw_entries_are_made_or_say_why_not() {
 fn each_draw_entry_keeps_its_programs_stop_table() {
     let stopping = container(&[FLOAT_EXP, ENDPGM]);
     let whole = patched_pixel(1);
-    let (vertex, pixel) = draw_entries(&stopping, &whole, &[ColourFormat::Abgr32]);
+    let (vertex, pixel) = draw_entries(&stopping, &whole, &[ColourFormat::Abgr32], None);
     let (vertex, pixel) = (vertex.unwrap(), pixel.unwrap());
     let refused =
         |stop: &Stop| matches!(stop, Stop::Program(e) if e.to_string().contains("v_exp_f32_e32"));
@@ -641,7 +641,7 @@ fn each_draw_entry_carries_its_launch_pair_or_why_not_and_its_stop_slots() {
     let code = code(&[FLOAT_EXP, ENDPGM]);
     let (record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
     let vertex = container_of(&fssm_with(&[VERTEX_SLOT], &record, &code, &tail));
-    let (vertex, pixel) = draw_entries(&vertex, &patched_pixel(1), &[ColourFormat::Abgr32]);
+    let (vertex, pixel) = draw_entries(&vertex, &patched_pixel(1), &[ColourFormat::Abgr32], None);
     let (vertex, pixel) = (vertex.unwrap(), pixel.unwrap());
     assert_eq!(
         vertex.user_sgprs,
@@ -660,7 +660,7 @@ fn each_draw_entry_carries_its_launch_pair_or_why_not_and_its_stop_slots() {
     let (mut record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
     put(&mut record, USER_SGPR_TABLE.count_at, 3);
     let unread = container_of(&fssm_with(&[VERTEX_SLOT], &record, &code, &tail));
-    let (unread, _) = draw_entries(&unread, &patched_pixel(1), &[ColourFormat::Abgr32]);
+    let (unread, _) = draw_entries(&unread, &patched_pixel(1), &[ColourFormat::Abgr32], None);
     assert_eq!(unread.unwrap().user_sgprs, Err(LaunchRefusal::NotRead));
     // The stops buffer's dwords are the lowered program's.
     let lowered = crate::lower_lane(&[FLOAT_EXP, ENDPGM], REPORT_STEP_LIMIT);
@@ -670,7 +670,7 @@ fn each_draw_entry_carries_its_launch_pair_or_why_not_and_its_stop_slots() {
 }
 
 fn report_of(vertex: &[u8], pixel: &[u8], targets: &[ColourFormat]) -> String {
-    let (vertex, pixel) = draw_entries(vertex, pixel, targets);
+    let (vertex, pixel) = draw_entries(vertex, pixel, targets, None);
     draw_line(vertex.as_ref(), pixel.as_ref())
 }
 
@@ -1111,7 +1111,12 @@ fn a_pixel_entry_lowers_the_export_its_targets_format_patches_in() {
         };
         format!("u, {}u);", crate::state::ExportFlags::of(&how))
     };
-    let hlsl = |format| draw_entries(&vertex, &pixel, &[format]).1.unwrap().hlsl;
+    let hlsl = |format| {
+        draw_entries(&vertex, &pixel, &[format], None)
+            .1
+            .unwrap()
+            .hlsl
+    };
     let wide = hlsl(ColourFormat::Abgr32);
     assert!(wide.contains(&flags(false)), "{wide}");
     assert!(!wide.contains(&flags(true)), "{wide}");
@@ -1307,4 +1312,16 @@ fn a_container_without_the_kept_parts_or_block_says_so_and_still_reads() {
         "{:?}",
         shader.evidence.psv0
     );
+}
+
+#[test]
+fn the_draw_line_says_whether_the_vertex_entry_fetches() {
+    assert_eq!(fetch_said(&None), "", "no fetch tried: the line as before");
+    let refused = Some(Err(InputRefusal::NoCall));
+    assert_eq!(fetch_said(&refused), "; fetch refused: NoCall");
+    let plan = Fetch {
+        inputs: Vec::new(),
+        reads: 0,
+    };
+    assert_eq!(fetch_said(&Some(Ok(plan))), "; fetches");
 }

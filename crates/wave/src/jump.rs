@@ -21,7 +21,8 @@
 //!
 //! The vertex fetch's call at dword 0 ([`crate::fetch`]) writes its token
 //! the same way but adds no entry: the fetch has returned, so a later jump
-//! to the token is refused with [`CODE_NOT_GIVEN`].
+//! to the token is refused with [`CODE_NOT_GIVEN`]. The shader crate's
+//! lowered fetch writes the same token and knows no entry either.
 
 use crate::access::Register;
 use crate::fetch::{Fetching, FETCH_ALIGNMENT};
