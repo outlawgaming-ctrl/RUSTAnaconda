@@ -49,7 +49,7 @@
 use super::blit::{buffer_desc, committed, committed_on};
 use super::draw::DrawPipelines;
 use super::replay::{self, Arguments, Pipeline, Resolve};
-use super::title_memory::Held;
+use super::title_memory::{self, Held};
 use crate::upload_ring::UploadRing;
 use anaconda_memory::list::barrier::{
     STATE_DEPTH_WRITE, STATE_RENDER_TARGET, STATE_UNORDERED_ACCESS,
@@ -385,9 +385,12 @@ impl DrawResolver {
             let held = region.filter(|&(base, len)| handle + bytes <= base + len);
             let line = match held {
                 None => format!("no committed region holds all {bytes} bytes"),
+                Some(_) if !title_memory::readable(handle, bytes) => {
+                    format!("not all {bytes} bytes are readable pages")
+                }
                 Some((base, len)) => {
-                    // SAFETY: inside a committed title allocation, which the
-                    // title keeps while it binds tables in it.
+                    // SAFETY: inside a title allocation the title keeps while
+                    // it binds tables in it, every page checked readable.
                     let dwords: [u32; TABLE_LOGGED_DWORDS] = std::array::from_fn(|n| unsafe {
                         (handle as *const u32).add(n).read_volatile()
                     });
@@ -460,10 +463,11 @@ impl DrawResolver {
         let in_view = fetch.reads <= buffer.size;
         let held =
             region.filter(|&(base, len)| in_view && end.is_some_and(|end| end <= base + len));
-        let vertex: Option<Vec<u8>> = held.map(|_| {
+        let readable = held.is_some() && title_memory::readable(buffer.address, reads);
+        let vertex: Option<Vec<u8>> = readable.then(|| {
             (0..reads as usize)
-                // SAFETY: inside a committed title allocation, which the
-                // title keeps while it binds vertex buffers in it.
+                // SAFETY: inside a title allocation the title keeps while it
+                // binds vertex buffers in it, every page checked readable.
                 .map(|n| unsafe { (buffer.address as *const u8).add(n).read_volatile() })
                 .collect()
         });
@@ -798,7 +802,8 @@ impl Resolve for DrawResolver {
                     }
                 }
                 let dwords = u32::try_from(len / DWORD_BYTES).map_err(|_| Unresolved::Memory)?;
-                // SAFETY: a live buffer, kept open by the heaps for the run.
+                // SAFETY: a live buffer: this clone holds it, and no free closes its
+                // heap while the execute holds the replay lock.
                 let memory = unsafe { buffer.GetGPUVirtualAddress() };
                 (Some(memory), Region { base, dwords })
             }
