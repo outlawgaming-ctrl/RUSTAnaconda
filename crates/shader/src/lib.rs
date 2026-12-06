@@ -57,7 +57,7 @@ pub use draw::{
 pub use provenance::{Most, Provenance};
 pub use rect::{fourth, Corner, Rect, RectStop};
 pub use state::{draw_launch, memory_image, Layout, Region, Slot, Stop, DRAW_PRIM_MASK};
-pub use survey::{survey, Count, Survey, Tally};
+pub use survey::{survey, survey_inputs, Count, Survey, Tally};
 
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_rdna::ErrorKind;

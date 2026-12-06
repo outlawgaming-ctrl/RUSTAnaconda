@@ -13,9 +13,11 @@
 //! established, so the wave writes a token instead ([`link`]) that names
 //! the dword after the call, and a return to the token goes there. Only a
 //! copy or a jump may read a token: any other reader would see the token
-//! as a number, which is the lowering's static refusal `LINK_READ`. The
-//! interpreter has no provenance and does not look for such readers; it
-//! never sees a token it did not write as a known entry.
+//! as a number. Behind the vertex fetch the shader crate's static scan
+//! refuses every read of the pair, copies and jumps too (`LinkRead`,
+//! `anaconda_shader::input`). The interpreter has no provenance and does
+//! not look for such readers; it never sees a token it did not write as a
+//! known entry.
 
 use crate::access::Register;
 use crate::scalar::{destination, immediate};

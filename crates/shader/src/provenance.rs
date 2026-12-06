@@ -68,9 +68,9 @@ const REGISTER_FROM_SGPR: &str = "s_setreg_b32";
 /// names it (ISA XML: an implicit SCC input). The selects below and the
 /// conditional copies read it as well; `s_cmovk_i32` and the branches
 /// also do, and the pass follows no SGPR they write.
-const READS_SCC: [&str; 2] = ["s_addc_u32", "s_subb_u32"];
+pub(crate) const READS_SCC: [&str; 2] = ["s_addc_u32", "s_subb_u32"];
 /// The selects: source 0 when SCC is set, source 1 when not.
-const SELECTS: [&str; 2] = ["s_cselect_b32", "s_cselect_b64"];
+pub(crate) const SELECTS: [&str; 2] = ["s_cselect_b32", "s_cselect_b64"];
 /// The scalar operations, beside [`PURE`], that the interpreter runs as a
 /// function of their sources and destination, and that leave SCC alone but
 /// for `s_bfe_u32` (`scalar.rs`).
@@ -92,7 +92,7 @@ const COMPARE_CONSTANT: &str = "s_cmpk_";
 const COPIES: [&str; 2] = ["s_mov_b32", "s_mov_b64"];
 /// The conditional copies: what they write is what they read or what the
 /// destination held, by SCC.
-const CONDITIONAL_COPIES: [&str; 2] = [CONDITIONAL_MOVE, CONDITIONAL_MOVE_64];
+pub(crate) const CONDITIONAL_COPIES: [&str; 2] = [CONDITIONAL_MOVE, CONDITIONAL_MOVE_64];
 /// The writes to an SGPR an index in M0 names (ISA XML: an implicit M0
 /// input to a relatively indexed destination).
 const INDEXED_WRITES: [&str; 3] = ["s_movreld_b32", "s_movreld_b64", "s_movrelsd_2_b32"];
@@ -511,7 +511,7 @@ impl State {
         if let Some(dst) = dst {
             self.write(dst, (0..).map(made));
         }
-        if pure.map_or(name == EXTRACT_FIELD, sets_scc) {
+        if writes_scc(name) {
             // SCC is a result of its own, after the destination's dwords.
             self.scc = made(SCC_DWORD);
         }
@@ -579,10 +579,18 @@ fn sets_scc(op: Pure) -> bool {
     op(0, 0, false).1.is_some()
 }
 
+/// Whether the scalar operation named `name` that the interpreter runs as
+/// a function of its sources writes SCC: one of [`PURE`] that sets it, or
+/// `s_bfe_u32`.
+pub(crate) fn writes_scc(name: &str) -> bool {
+    let pure = PURE.iter().find(|(n, _)| *n == name);
+    pure.map_or(name == EXTRACT_FIELD, |(_, op)| sets_scc(*op))
+}
+
 /// The operands `inst` writes: a scalar load's data, none for a SOPK
 /// compare, or the destinations before an instruction's sources. A source
 /// taken for one is only made `Unknown`.
-fn destinations(inst: &Instruction) -> Vec<&Operand> {
+pub(crate) fn destinations(inst: &Instruction) -> Vec<&Operand> {
     match inst.encoding {
         Encoding::Smem => inst.operand(Field::Sdata).into_iter().collect(),
         Encoding::Sopk if base_name(inst.info.name).starts_with(COMPARE_CONSTANT) => Vec::new(),
@@ -592,7 +600,7 @@ fn destinations(inst: &Instruction) -> Vec<&Operand> {
 
 /// What reads a register tuple.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Use {
+pub(crate) enum Use {
     /// An image instruction's resource.
     Image,
     /// An image instruction's sampler.
@@ -651,7 +659,10 @@ impl Use {
 }
 
 /// The operands `inst` reads, with what reads them.
-fn reads<'a>(inst: &'a Instruction, name: &'a str) -> impl Iterator<Item = (&'a Operand, Use)> {
+pub(crate) fn reads<'a>(
+    inst: &'a Instruction,
+    name: &'a str,
+) -> impl Iterator<Item = (&'a Operand, Use)> {
     let written = destinations(inst);
     let reads_destination = READS_DESTINATION.contains(&name) || name == ADD_CONSTANT;
     inst.operands
