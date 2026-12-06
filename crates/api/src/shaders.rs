@@ -31,7 +31,9 @@ use anaconda_pipeline::{
     Subobject, APPEND_ALIGNED, INPUT_ELEMENT_BYTES, MOST_SEMANTIC_BYTES, TOPOLOGY_RECTANGLE,
     TOPOLOGY_TRIANGLE,
 };
-use anaconda_shader::container::{draw_entries, draw_line, report, DrawEntry, VertexInputs};
+use anaconda_shader::container::{
+    draw_entries, draw_line, report, DrawEntry, InputLayout, VertexInputs,
+};
 use anaconda_shader::input::{
     format_shape, highest_component, plan, Fetch, InputRecord, InputRefusal,
 };
@@ -201,12 +203,9 @@ fn first_seen<K: Ord, V: Clone>(
     }
 }
 
-/// A pipeline's input elements, or why they are not read.
-type Layout = Result<Vec<InputElement>, String>;
-
 /// The input layouts seen, each with its number, so each is logged once.
 struct Layouts {
-    numbers: BTreeMap<Layout, usize>,
+    numbers: BTreeMap<InputLayout, usize>,
     /// Elements with an append-aligned offset, over the distinct layouts
     /// seen: a layout used by many pipelines counts once.
     append_aligned: usize,
@@ -221,7 +220,7 @@ static LAYOUTS: Mutex<Layouts> = Mutex::new(Layouts {
 /// Copied here, inside the title's create call, as the title's array need
 /// not outlive it. A refusal names no address, so refusals at many
 /// addresses are one layout and logged once.
-fn input_layout(elements: u64, count: u32) -> Layout {
+fn input_layout(elements: u64, count: u32) -> InputLayout {
     let len = input_layout_bytes(count).map_err(|e| e.to_string())?;
     if len == 0 {
         return Ok(Vec::new());
@@ -260,7 +259,7 @@ fn semantic_name(address: u64) -> Option<Vec<u8>> {
 
 /// The number of the input layout of `count` elements at `elements`, with
 /// the layout; and, the first time that layout is seen, its line.
-fn of_layout(elements: u64, count: u32) -> ((usize, Layout), Vec<String>) {
+fn of_layout(elements: u64, count: u32) -> ((usize, InputLayout), Vec<String>) {
     let layout = input_layout(elements, count);
     let kept = layout.clone();
     let mut layouts = LAYOUTS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -523,7 +522,7 @@ impl Draws {
 fn of_draw(
     vertex: Blob,
     pixel: Blob,
-    layout: Option<&(usize, Layout)>,
+    layout: Option<&(usize, InputLayout)>,
     state: &State,
 ) -> (String, Option<usize>) {
     let mut number = None;
@@ -594,7 +593,7 @@ type Planned<'a> = Result<(&'a InputRecord, Fetch), InputRefusal>;
 /// with no fetch.
 fn planned<'a>(
     inputs: &'a Result<Option<VertexInputs>, InputRefusal>,
-    layout: Option<&(usize, Layout)>,
+    layout: Option<&(usize, InputLayout)>,
 ) -> Option<Planned<'a>> {
     match inputs {
         Ok(None) => None,
@@ -609,7 +608,10 @@ fn planned<'a>(
 /// draw line says it: each input's semantic, register and VGPRs and the
 /// bytes of a vertex read, or the refusal. None for a shader with no
 /// fetch. Log only: nothing is keyed or lowered on it.
-fn inputs_said(planned: Option<&Planned<'_>>, layout: Option<&(usize, Layout)>) -> Option<String> {
+fn inputs_said(
+    planned: Option<&Planned<'_>>,
+    layout: Option<&(usize, InputLayout)>,
+) -> Option<String> {
     let named = layout.map_or("no layout".to_string(), |(n, _)| format!("layout {n}"));
     let joined = match planned? {
         Err(why) => Err(why.clone()),
@@ -623,7 +625,7 @@ fn inputs_said(planned: Option<&Planned<'_>>, layout: Option<&(usize, Layout)>) 
 
 /// The elements of the draw's numbered input `layout`, as [`plan`] takes
 /// them: no layout is no elements, and a layout not read is none.
-fn elements(layout: Option<&(usize, Layout)>) -> Option<&[InputElement]> {
+fn elements(layout: Option<&(usize, InputLayout)>) -> Option<&[InputElement]> {
     match layout {
         None => Some(&[]),
         Some((_, layout)) => layout.as_deref().ok(),
@@ -803,7 +805,8 @@ fn entries_of(vertex: Blob, pixel: Blob, state: &State) -> Result<(Arc<Entries>,
     let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
     let key = (vertex, pixel, targets.clone());
     let entries = draws.entries.entry(key).or_insert_with_key(|(v, p, _)| {
-        match draw_entries(v, p, &formats) {
+        // The layout reaches the entries in vertex fetch 7a.
+        match draw_entries(v, p, &formats, None) {
             (Ok(vertex), Ok(pixel)) => Ok(Arc::new(entries(vertex, pixel))),
             (vertex, pixel) => Err(draw_line(vertex.as_ref(), pixel.as_ref())),
         }
@@ -979,6 +982,7 @@ pub(crate) mod tests {
             handed_on: vec![HANDED_ON],
             user_sgprs: Err(LaunchRefusal::NotRead),
             inputs: Ok(None),
+            fetch: None,
         };
         let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
         draws
@@ -1424,6 +1428,7 @@ pub(crate) mod tests {
             handed_on: Vec::new(),
             user_sgprs: Err(LaunchRefusal::NotRead),
             inputs: Ok(None),
+            fetch: None,
         };
         let mut draws = Draws {
             entries: BTreeMap::new(),
@@ -1508,10 +1513,10 @@ pub(crate) mod tests {
         ];
         let inputs = Ok(Some((record, signature)));
         type Inputs = Result<Option<VertexInputs>, InputRefusal>;
-        fn said(inputs: &Inputs, layout: Option<&(usize, Layout)>) -> Option<String> {
+        fn said(inputs: &Inputs, layout: Option<&(usize, InputLayout)>) -> Option<String> {
             inputs_said(planned(inputs, layout).as_ref(), layout)
         }
-        fn facts(inputs: &Inputs, layout: Option<&(usize, Layout)>) -> Option<FetchFacts> {
+        fn facts(inputs: &Inputs, layout: Option<&(usize, InputLayout)>) -> Option<FetchFacts> {
             fetch_facts(planned(inputs, layout).as_ref())
         }
         assert_eq!(

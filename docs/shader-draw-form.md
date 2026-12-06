@@ -164,7 +164,10 @@ token read as a number is not refused there. Behind the vertex fetch the
 scan behind the call refuses every read of the pair (`LinkRead`, §10,
 vertex fetch 3). Until the call lowering, the lowering
 links no callee: every call stops with `NO_CALLEE` and every
-`s_setpc_b64` with `CODE_NOT_GIVEN`.
+`s_setpc_b64` with `CODE_NOT_GIVEN`. The one exception is a vertex
+program lowered with a fetch plan (vertex fetch 6b, §4 vertex inputs):
+its `s_swappc_b64` at dword 0 runs the fetch instead and goes on to
+dword 1.
 
 ### Rectangle lists (built)
 
@@ -292,8 +295,42 @@ compiled, not run here; they run on Windows CI. Not run in the game.
   refusals). `input::plan` joins the record to the pipeline's input
   layout by semantic name, without case, and index (vertex fetch 2b),
   for formats 6, 16 and 28 on one slot at offsets that are multiples of
-  4, and refuses by name otherwise; only the draw line reads the plan.
-  Compiled and unit tested, not run in the game.
+  4, and refuses by name otherwise. Compiled and unit tested, not run in
+  the game.
+- **Vertex fetch (vertex fetch 6b, lowering built; no run passes a layout
+  yet).** Given the pipeline's input layout, `container::draw_entries`
+  makes the plan, runs the scan behind the call over what the lowering
+  reaches (`input::behind_call`), and lowers the vertex program with the
+  fetch in place of the call at dword 0 (`lower_lane_fetching`), as
+  `anaconda_wave::fetch` runs it: for each active lane, the vertex whose
+  index v0 holds at launch is read from the buffer in the launch block's
+  header (§9.6), each used component written to its VGPR (v4 on, as the
+  record says; the others keep their launch value), a float as it is and
+  a normalised byte through a table of the interpreter's 256 bit patterns,
+  so no float arithmetic runs in HLSL. Then the link token goes to s[4:5]
+  and the wave goes on at dword 1. A lane whose index is past the
+  buffer's last vertex stops the wave with `FETCH_RANGE`, a dword not
+  given with `NOT_GIVEN`, and, in a wave launched with lane 0 alone, a
+  lane active that was not launched with `LANE_NOT_LAUNCHED` first, all
+  as named stops of the call. The buffer header's constants and
+  `fetch_dword` are emitted with the fetch only, so a program lowered
+  without one is unchanged. A refused plan or scan (a way back to dword
+  0 is `LinkRead`: a second fetch would read v0 as it is then), or a
+  record whose dword 0 is not a call the fetch is lowered in place of
+  (`NoCall`), keeps the entry lowered as before, stopped at dword 0 with
+  `NO_CALLEE`, and the draw line adds `fetch refused:` and the name.
+  Refused inputs are said once, as the inputs' refusal. The api passes no
+  layout yet (vertex fetch 7a), so no entry fetches in a run. Compiled
+  and unit tested on Linux; the lowered fetch against the interpreter on
+  every format, in range, past the buffer and past the memory is a WARP
+  test, compiled and first run on Windows CI.
+- **v0, v3 and the input VGPRs at launch.** v0 is the vertex index for
+  every vertex wave, fetching or not: the vertex entry writes it when the
+  layout holds v0, and a fetching program's layout always does, since
+  the fetch reads it. A fetching program drawn with the index anywhere
+  but v0 is not made (`DrawError::FetchIndex`). v3 (`SV_InstanceID`) is
+  given nothing yet; a draw has at most one instance, so it would be 0.
+  The input VGPRs hold nothing at launch: the fetch writes them.
 - **Vertex index.** `SV_VertexID` leaves out the draw's base vertex.
   Whether the console's index register includes it is not established: a
   draw with a base other than 0, or with instances, is refused until it
@@ -1043,7 +1080,11 @@ method is proven.
   then its dwords' count), then the vertex buffer's header at
   `LAUNCH_BUFFER` (`BUFFER_DWORDS` = 4: its address as a pair, its stride
   in bytes, its vertices' count; all zero for a draw with no fetch, which
-  today is every draw), then at `LAUNCH_SITES` the given bits of the
+  today is every draw: the lowered fetch reads it (`LAUNCH_BUFFER`,
+  `LAUNCH_BUFFER_STRIDE`, `LAUNCH_BUFFER_VERTICES`, emitted from the
+  Rust constants; vertex fetch 6b), and `Layout::launch` fills it when
+  given a buffer, which no draw is until vertex fetch 7b), then at
+  `LAUNCH_SITES` the given bits of the
   program's scalar-load sites, one bit a site and 32 to a dword, then each
   site's dwords in site order (shader resources plan D1). No program has
   sites yet, so today the tail is the two headers alone. Which root
@@ -1318,7 +1359,10 @@ Runs happen on the owner's machine, and their logs stay out of git.
    not. The WARP tests, the placed-buffer test among them, are compiled
    only and first run on Windows CI. The hardware test is not run, and the
    write-watched part of the plan's Q15 is not tested. If the GPU refuses,
-   the fallback is a copied image, measured, and decided then.
+   the fallback is a copied image, measured, and decided then. Since
+   vertex fetch 6a and 6b the tail also holds the vertex buffer's header,
+   which the lowered fetch reads (§4, vertex fetch; §9.6); the WARP corpus
+   fills it from the interpreter's buffer, and no replayed draw does yet.
 8. **Shader: launch sources.** `Launch` gains the SGPR sources as data. The
    SGPR sources feed `Layout::launch`. An assumed map counts
    `Hatch::ShaderApproximate`. Proof: unit tested. The packing check on the

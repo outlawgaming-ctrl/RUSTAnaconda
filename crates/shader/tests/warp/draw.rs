@@ -689,7 +689,9 @@ impl Draw {
         let pixel = ps.pixel(&linkage, &targets).unwrap();
         // Both entries read the block's scalar head, the same in either
         // program's layout, and the region's header in its tail.
-        let launch = vs.layout.launch(&launched(memory), Region::of(memory));
+        let launch = vs
+            .layout
+            .launch(&launched(memory), Region::of(memory), None);
         let rtv_heap: ID3D12DescriptorHeap = unsafe {
             device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
