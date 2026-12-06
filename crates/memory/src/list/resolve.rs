@@ -255,10 +255,9 @@ pub type Filled = (Vec<(u8, u32)>, Option<u64>);
 /// [`Unresolved::LaunchSgprs`] when a root view it names is not bound. A
 /// row kind not known (5 and 6) leaves its SGPR 0, assumed: what it holds
 /// is open (static 104), and refusing it refuses 88 % of shaders. A table's SGPR
-/// is left unwritten: shaders read it as the low half of a 64-bit base
-/// whose high half is 0 (run 108), which no handle above 4 GiB fits, so
-/// scalar-load sites will take the handle from [`Draw::tables`] by
-/// parameter, never from the SGPR.
+/// holds the low half of its handle: shaders read it as the low half of a
+/// 64-bit base whose high half is 0 (run 108), so the wave sees memory
+/// through the low halves of addresses ([`low_window`]).
 // shortcut: kinds 5 and 6 are 0 until a run or a read shows what the
 // console's driver puts there (the design note launch-map.md, part C).
 pub fn launch_sgprs(launch: &Launch, draw: &Draw) -> Result<Filled, Unresolved> {
@@ -284,14 +283,28 @@ pub fn launch_sgprs(launch: &Launch, draw: &Draw) -> Result<Filled, Unresolved> 
                 sgprs.extend((source.first..).zip(values.iter().copied()));
             }
             SourceKind::Table { parameter } => {
-                if !draw.tables.contains_key(&u32::from(parameter)) {
-                    return Err(Unresolved::RootTable);
-                }
+                let handle = draw
+                    .tables
+                    .get(&u32::from(parameter))
+                    .ok_or(Unresolved::RootTable)?;
+                // The low half only: shaders pair it with a high half of 0.
+                sgprs.push((source.first, *handle as u32));
             }
             SourceKind::Unknown { .. } => {}
         }
     }
     Ok((sgprs, memory))
+}
+
+/// What to take off the title addresses of the `len` bytes at `base` so a
+/// wave reads them at their low halves: every scalar-load base in the
+/// title's shaders is one launch SGPR with a high half of 0 (run 108's
+/// survey), so a 32-bit address means the one 4 GiB window the region
+/// lies in. `None` when the region crosses a window, or is empty.
+pub fn low_window(base: u64, len: u64) -> Option<u64> {
+    let window = |address: u64| address >> u32::BITS << u32::BITS;
+    let last = base.checked_add(len.checked_sub(1)?)?;
+    (window(base) == window(last)).then_some(window(base))
 }
 
 /// One line that says what `draw` is drawn on and over, for the log of a
@@ -659,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    fn a_table_source_needs_its_table_bound_and_writes_no_sgpr() {
+    fn a_table_source_needs_its_table_bound_and_writes_its_low_half() {
         let table = Source {
             first: 10,
             kind: SourceKind::Table { parameter: 1 },
@@ -683,8 +696,19 @@ mod tests {
         d.tables.insert(1, 0x1_2e7f_0020);
         assert_eq!(
             launch_sgprs(&launch, &d),
-            Ok((vec![(8, 0x1000), (9, 0)], Some(0x1000)))
+            Ok((vec![(8, 0x1000), (9, 0), (10, 0x2e7f_0020)], Some(0x1000)))
         );
+    }
+
+    #[test]
+    fn a_low_window_is_the_one_4_gib_window_a_region_lies_in() {
+        assert_eq!(low_window(0x1_2f2f_0000, 0x1b0_0000), Some(0x1_0000_0000));
+        assert_eq!(low_window(0x2000, 0x10), Some(0));
+        // The last byte, not the end, must share the window.
+        assert_eq!(low_window(0xffff_fff0, 0x10), Some(0));
+        assert_eq!(low_window(0xffff_fff0, 0x11), None);
+        assert_eq!(low_window(0x1000, 0), None);
+        assert_eq!(low_window(u64::MAX, 2), None);
     }
 
     #[test]
