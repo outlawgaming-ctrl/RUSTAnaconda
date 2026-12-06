@@ -7,7 +7,9 @@
 //! (address space on the console, a privilege on the PC), physical memory
 //! and the graphics protections. A commit the GPU sees goes to the run's
 //! GPU memory (§2.1), which opens it in place; one it cannot take, or a
-//! run with no GPU, is counted as `Hatch::GpuMemoryNotTracked`.
+//! run with no GPU, is counted as `Hatch::GpuMemoryNotTracked`. The
+//! kernel's `VirtualFree` is served here too, so that memory lets go of
+//! what the title frees before the host frees it.
 
 use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
@@ -25,6 +27,11 @@ const MEM_RESERVE_PLACEHOLDER: u32 = 0x4_0000;
 /// memory.
 const MEM_PHYSICAL: u32 = 0x40_0000;
 const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
+/// `MEM_RELEASE`: a free gives back a whole allocation.
+const MEM_RELEASE: u32 = 0x8000;
+/// `MEM_PRESERVE_PLACEHOLDER`: with `MEM_RELEASE`, a free only splits a
+/// placeholder, and no pages go.
+const MEM_PRESERVE_PLACEHOLDER: u32 = 0x2;
 /// `MEM_COMMIT`, `MEM_RESERVE`, `MEM_RESERVE_PLACEHOLDER` and
 /// `MEM_TOP_DOWN`: the allocation types the host takes as the console
 /// means them.
@@ -95,8 +102,26 @@ extern "win64" fn x_mem_alloc(size: usize, attributes: u64) -> *mut c_void {
 /// `XMemFree(address, attributes)`: releases what `x_mem_alloc` gave.
 extern "win64" fn x_mem_free(address: *mut c_void, _attributes: u64) {
     if !address.is_null() {
-        os::virtual_free(address);
+        os::virtual_free(address, 0, MEM_RELEASE);
     }
+}
+
+/// The kernel's `VirtualFree(address, size, free_type)`: the host's, once
+/// the run's GPU memory has let go of the pages it frees (§2.1), so no heap
+/// stays open over freed pages.
+extern "win64" fn virtual_free(address: *mut c_void, size: usize, free_type: u32) -> i32 {
+    if free_type & MEM_PRESERVE_PLACEHOLDER == 0 {
+        with_run(|r| release(r, address as u64, size as u64));
+    }
+    os::virtual_free(address, size, free_type)
+}
+
+/// Whether the import `name` (`dll!function`) is the kernel's
+/// `VirtualFree`, from the kernel or one of its API sets.
+fn is_virtual_free(name: &str) -> bool {
+    name.split_once('!').is_some_and(|(dll, function)| {
+        function == "VirtualFree" && super::host_dll(dll) == Some("kernel32.dll")
+    })
 }
 
 /// Hands a GPU-visible commit to the run's GPU memory; counts it when the
@@ -112,6 +137,14 @@ pub(crate) fn track(run: &RunContext, address: u64, len: u64) {
     }
 }
 
+/// Tells the run's GPU memory, if it has one, that the title is about to
+/// free `len` bytes at `address` (0: the whole allocation there).
+pub(crate) fn release(run: &RunContext, address: u64, len: u64) {
+    if let Some(gpu) = run.gpu() {
+        gpu.release(address, len);
+    }
+}
+
 /// The GPU virtual memory layout: accepted with `S_OK`, as there is no GPU
 /// address space to lay out yet; counted.
 extern "win64" fn d3d12_configure_virtual_memory_x(_config: *const c_void) -> i32 {
@@ -124,14 +157,14 @@ mod os {
     use super::MEM_RESERVE_PLACEHOLDER;
     use std::ffi::c_void;
     use windows_sys::Win32::System::Memory::{
-        VirtualAlloc, VirtualAlloc2, VirtualFree, MEM_RELEASE, PAGE_PROTECTION_FLAGS,
+        VirtualAlloc, VirtualAlloc2, VirtualFree, PAGE_PROTECTION_FLAGS,
     };
 
-    /// Releases a whole allocation made by `virtual_alloc`.
-    pub(super) fn virtual_free(address: *mut c_void) {
-        // SAFETY: the base of an allocation the host made for the title,
-        // which the title hands back once.
-        unsafe { VirtualFree(address, 0, MEM_RELEASE) };
+    /// The host's `VirtualFree`, as the title asks it.
+    pub(super) fn virtual_free(address: *mut c_void, size: usize, free_type: u32) -> i32 {
+        // SAFETY: the title's own request on its own memory; the host
+        // refuses a bad one with `FALSE`, as the console does.
+        unsafe { VirtualFree(address, size, free_type) }
     }
 
     pub(super) fn virtual_alloc(
@@ -176,7 +209,9 @@ mod os {
         std::ptr::null_mut()
     }
 
-    pub(super) fn virtual_free(_: *mut c_void) {}
+    pub(super) fn virtual_free(_: *mut c_void, _: usize, _: u32) -> i32 {
+        0
+    }
 }
 
 const OWN: &[(&str, *const c_void)] = &[
@@ -192,11 +227,21 @@ const OWN: &[(&str, *const c_void)] = &[
     ),
 ];
 
+/// The host function for the import `name` (`dll!function`), if it is one
+/// of these.
+fn own(name: &str) -> Option<*const c_void> {
+    let listed = OWN.iter().chain(super::physical::OWN);
+    let listed = listed
+        .into_iter()
+        .find(|(n, _)| *n == name)
+        .map(|&(_, f)| f);
+    listed.or_else(|| is_virtual_free(name).then_some(virtual_free as *const c_void))
+}
+
 /// Serves each import of `dlls` that is one of these.
 pub(crate) fn serve<'a>(table: &mut HostTable, dlls: impl IntoIterator<Item = &'a ImportDll>) {
     for slot in slots(dlls) {
-        let own = OWN.iter().chain(super::physical::OWN);
-        if let Some(&(_, f)) = own.into_iter().find(|(n, _)| *n == slot.name) {
+        if let Some(f) = own(&slot.name) {
             // SAFETY: each has the console function's signature, takes at
             // most one stack argument and lives as long as the program.
             unsafe { table.insert(&slot.name, f.cast()) };
@@ -243,9 +288,14 @@ mod tests {
         assert_eq!(d3d12_configure_virtual_memory_x(std::ptr::null()), 0);
     }
 
-    /// Takes commits below `limit`, refuses the rest.
+    /// Takes commits below `limit`, refuses the rest, and keeps the
+    /// releases it is told of.
     #[derive(Debug)]
-    struct Below(u64, std::sync::Mutex<Vec<(u64, u64)>>);
+    struct Below(
+        u64,
+        std::sync::Mutex<Vec<(u64, u64)>>,
+        std::sync::Mutex<Vec<(u64, u64)>>,
+    );
 
     impl GpuMemory for Below {
         fn commit(&self, address: u64, len: u64) -> Result<(), String> {
@@ -255,12 +305,48 @@ mod tests {
             self.1.lock().unwrap().push((address, len));
             Ok(())
         }
+
+        fn release(&self, address: u64, len: u64) {
+            self.2.lock().unwrap().push((address, len));
+        }
+    }
+
+    #[test]
+    fn a_free_is_told_to_the_run_s_gpu() {
+        let hatches = Arc::new(HatchTally::new());
+        let gpu = Arc::new(Below(0x1000, Default::default(), Default::default()));
+        let run = RunContext::new(0, Arc::clone(&hatches), Some(gpu.clone()));
+        release(&run, 0x800, 0);
+        release(&run, 0x2000, 0x1000);
+        assert_eq!(*gpu.2.lock().unwrap(), [(0x800, 0), (0x2000, 0x1000)]);
+        // A run with no GPU has nothing to tell, and nothing to count.
+        release(&RunContext::new(0, Arc::clone(&hatches), None), 0x800, 0);
+        assert_eq!(hatches.get(Hatch::GpuMemoryNotTracked), 0);
+    }
+
+    #[test]
+    fn the_kernel_s_virtual_free_is_served_here_not_forwarded() {
+        for name in [
+            "api-ms-win-core-memory-l1-1-0.dll!VirtualFree",
+            "KERNEL32.dll!VirtualFree",
+            "kernelbase.dll!VirtualFree",
+        ] {
+            assert_eq!(own(name), Some(virtual_free as *const c_void), "{name}");
+            assert_eq!(crate::forward(name), None, "{name}");
+        }
+        for name in [
+            "api-ms-win-core-memory-l1-1-0.dll!VirtualAlloc",
+            "xmem.dll!VirtualFree",
+            "VirtualFree",
+        ] {
+            assert_eq!(own(name), None, "{name}");
+        }
     }
 
     #[test]
     fn a_gpu_commit_goes_to_the_run_s_gpu_and_a_refusal_is_counted() {
         let hatches = Arc::new(HatchTally::new());
-        let gpu = Arc::new(Below(0x1000, Default::default()));
+        let gpu = Arc::new(Below(0x1000, Default::default(), Default::default()));
         let run = RunContext::new(0, Arc::clone(&hatches), Some(gpu.clone()));
         track(&run, 0x800, 0x100);
         assert_eq!(*gpu.1.lock().unwrap(), [(0x800, 0x100)]);
@@ -307,18 +393,16 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn on_windows_a_placeholder_reserve_splits_as_the_title_splits_it() {
-        use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
-        const MEM_PRESERVE_PLACEHOLDER: u32 = 0x2;
         let size = 4 << 20;
         let reserved = x_mem_virtual_alloc(std::ptr::null_mut(), size, 0x4_2000, 7, 1);
         assert!(!reserved.is_null());
-        // SAFETY: the placeholder made above, split at 1 MiB then released.
-        unsafe {
-            assert_ne!(
-                VirtualFree(reserved, 1 << 20, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER),
-                0
-            );
-            assert_ne!(VirtualFree(reserved, 0, MEM_RELEASE), 0);
-        }
+        // Split at 1 MiB, then released, through the served `VirtualFree`.
+        assert_ne!(
+            virtual_free(reserved, 1 << 20, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER),
+            0
+        );
+        assert_ne!(virtual_free(reserved, 0, MEM_RELEASE), 0);
+        // A free the host refuses is refused to the title too.
+        assert_eq!(virtual_free(reserved, 0, MEM_RELEASE), 0);
     }
 }

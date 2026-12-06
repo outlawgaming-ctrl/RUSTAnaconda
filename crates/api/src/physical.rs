@@ -140,9 +140,10 @@ extern "win64" fn allocate(_attributes: u64, count: *mut u64, pages: *mut u64) -
 
 /// `XMemMapPhysicalPages(address, count, pages)`: maps the pages, in order,
 /// from `address` in a physical-page range; the address, or null.
-// shortcut: a page is mapped once into a range, never remapped or
-// unmapped, and write-combining is dropped from the view; serve those when
-// a title remaps or the pool's speed is measured.
+// shortcut: a run of pages is mapped once into a range (only a scatter's
+// one-page slots are unmapped and mapped again), and write-combining is
+// dropped from the view; serve those when a title remaps a run or the
+// pool's speed is measured.
 extern "win64" fn map(address: *mut c_void, count: u64, pages: *const u64) -> *mut c_void {
     if address.is_null() || pages.is_null() {
         return std::ptr::null_mut();
@@ -278,6 +279,10 @@ fn unmap(at: u64) -> bool {
     let Some(i) = range.single.iter().position(|&s| s == at) else {
         return false;
     };
+    if super::xmem::gpu_visible(range.protection) {
+        // The view is its own allocation: the GPU lets go of all of it.
+        with_run(|r| super::xmem::release(r, at, PAGE));
+    }
     if !os::unmap(at) {
         return false;
     }

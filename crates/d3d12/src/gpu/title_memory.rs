@@ -20,11 +20,13 @@ use super::resolve::DrawResolver;
 use crate::options::Opening;
 use anaconda_memory::list::replay::{refuse_all, Executed, Frame};
 use anaconda_memory::list::Recording;
-use anaconda_memory::{AddressMap, Descriptions, DrawPipeline, GpuMemory, Placement, ResourceId};
-use std::collections::BTreeSet;
+use anaconda_memory::{
+    freed, AddressMap, Descriptions, DrawPipeline, Freed, GpuMemory, Placement, ResourceId,
+};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12Device3, ID3D12Heap, ID3D12Resource,
@@ -124,11 +126,11 @@ pub struct TitleHeaps {
     replay: Option<Mutex<Replayer>>,
 }
 
-/// The committed regions, a region's resource id its index.
+/// The committed regions by base, a region's resource id its base.
 #[derive(Default)]
 pub(crate) struct Held {
     map: AddressMap,
-    regions: Vec<Region>,
+    regions: BTreeMap<u64, Region>,
 }
 
 /// A region opened for the GPU: the buffer over it, its title address and
@@ -138,13 +140,13 @@ pub(crate) type Opened = (ID3D12Resource, u64, u64);
 impl Held {
     /// How many regions are open, and so resident.
     fn opened(&self) -> usize {
-        self.regions.iter().filter(|r| r.opened.is_some()).count()
+        self.regions.values().filter(|r| r.opened.is_some()).count()
     }
 
     /// The base and bytes of the committed region that holds `address`.
     pub(crate) fn region_of(&self, address: u64) -> Option<(u64, u64)> {
         let at = self.map.find(address)?;
-        let region = &self.regions[at.resource.0 as usize];
+        let region = &self.regions[&at.resource.0];
         Some((region.base, region.len))
     }
 
@@ -159,9 +161,50 @@ impl Held {
         let Some(at) = self.map.find(address) else {
             return Ok(None);
         };
-        let region = &mut self.regions[at.resource.0 as usize];
+        let region = self
+            .regions
+            .get_mut(&at.resource.0)
+            .expect("a mapped range names a held region");
         let buffer = region.buffer(device)?.clone();
         Ok(Some((buffer, region.base, region.len)))
+    }
+
+    /// Lets go of what freeing `len` bytes at `address` touches
+    /// ([`freed`]): a region freed whole leaves the map, and one freed in
+    /// part is closed, to open again over its pages on its next use.
+    fn release(&mut self, address: u64, len: u64) {
+        let end = if len == 0 {
+            address.saturating_add(1)
+        } else {
+            address.saturating_add(len)
+        };
+        // Regions never overlap, so those that reach `address` are the
+        // last ones starting before `end`.
+        let touched: Vec<(u64, Freed)> = self
+            .regions
+            .range(..end)
+            .rev()
+            .take_while(|(_, r)| r.base + r.len > address)
+            .map(|(&base, r)| (base, freed(base..base + r.len, address, len)))
+            .collect();
+        for (base, how) in touched {
+            match how {
+                Freed::Whole => {
+                    self.map.unmap(base);
+                    self.regions.remove(&base);
+                }
+                Freed::Part => self.close(base),
+                Freed::Untouched => {}
+            }
+        }
+    }
+
+    /// Closes the heap over the region at `base`, if open: its next use
+    /// opens it again over the pages it has then.
+    fn close(&mut self, base: u64) {
+        if let Some(region) = self.regions.get_mut(&base) {
+            region.opened = None;
+        }
     }
 }
 
@@ -178,8 +221,8 @@ impl Region {
     /// The buffer over the region, opening it on `device` the first time.
     fn buffer(&mut self, device: &ID3D12Device) -> Result<&ID3D12Resource, String> {
         if self.opened.is_none() {
-            // SAFETY: the base of a whole allocation, checked at commit; the
-            // title keeps it while it uses it (see the shortcut on frees).
+            // SAFETY: the base of a whole allocation, checked at commit; a
+            // free lets go of the region before the host frees its pages.
             let memory = unsafe { TitleMemory::open(device, self.base as *const c_void) }?;
             // The address map was made from the query at commit; a heap
             // shorter than that would leave mapped addresses past its end.
@@ -300,6 +343,13 @@ impl TitleHeaps {
     pub fn opened(&self) -> usize {
         self.held.lock().unwrap().opened()
     }
+
+    /// Waits until no GPU work can use a heap, and holds it so: an execute
+    /// holds the replay lock until the GPU is done with it. Take it before
+    /// closing a heap (the lock order: replay, then held).
+    fn idle(&self) -> Option<MutexGuard<'_, Replayer>> {
+        self.replay.as_ref().map(|r| r.lock().unwrap())
+    }
 }
 
 impl fmt::Debug for TitleHeaps {
@@ -313,39 +363,58 @@ impl fmt::Debug for TitleHeaps {
     }
 }
 
-// shortcut: a region the title frees stays mapped, and opened if it was
-// (the heap then names freed pages); unmap it from the console's free call
-// once the title is seen to free GPU memory.
 impl GpuMemory for TitleHeaps {
+    /// Maps the whole allocation that holds `address`, as a heap opens over
+    /// a whole allocation only: a commit inside one held already is in it.
     fn commit(&self, address: u64, _len: u64) -> Result<(), String> {
         // Refused here, as when every commit opened at once, rather than
         // only at the GPU's first use: the device cannot open any.
         self.device
             .cast::<ID3D12Device3>()
             .map_err(|e| format!("the device cannot open heaps over existing memory: {e}"))?;
-        let len = allocation_len(address)?;
+        let base = allocation_base(address)?;
+        let len = allocation_len(base)?;
+        let mut held = self.held.lock().unwrap();
+        if let Some(region) = held.regions.get(&base) {
+            // An allocation keeps its size; another size means a free was
+            // missed, and the old heap would name pages that are gone.
+            if region.len != len {
+                return Err(format!(
+                    "the allocation at {base:#x} now spans {len:#x} bytes, not the {:#x} held",
+                    region.len
+                ));
+            }
+            if region.opened.is_some() {
+                // New pages in an allocation already open: close it, to
+                // open again over them, once no GPU work uses it.
+                drop(held);
+                let _idle = self.idle();
+                self.held.lock().unwrap().close(base);
+            }
+            return Ok(());
+        }
         let mut region = Region {
-            base: address,
+            base,
             len,
             opened: None,
         };
         if self.opening == Opening::AtCommit {
             region.buffer(&self.device)?;
         }
-        let mut held = self.held.lock().unwrap();
-        let id = ResourceId(held.regions.len() as u64);
         held.map
-            .map(address, len, id, 0)
+            .map(base, len, ResourceId(base), 0)
             .map_err(|e| e.to_string())?;
-        held.regions.push(region);
+        held.regions.insert(base, region);
         Ok(())
     }
 
+    fn release(&self, address: u64, len: u64) {
+        let _idle = self.idle();
+        self.held.lock().unwrap().release(address, len);
+    }
+
     fn region(&self, address: u64) -> Option<(u64, u64)> {
-        let held = self.held.lock().unwrap();
-        let at = held.map.find(address)?;
-        let region = &held.regions[at.resource.0 as usize];
-        Some((region.base, region.len))
+        self.held.lock().unwrap().region_of(address)
     }
 
     fn draw_pipeline(&self, pipeline: &DrawPipeline<'_>) -> Option<Result<usize, String>> {
@@ -378,6 +447,23 @@ impl GpuMemory for TitleHeaps {
             None => refuse_all(lists),
         }
     }
+}
+
+/// The base of the allocation that holds `address`.
+fn allocation_base(address: u64) -> Result<u64, String> {
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: a query only; `info` outlives the call.
+    let got = unsafe {
+        VirtualQuery(
+            Some(address as *const c_void),
+            &mut info,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if got == 0 || info.AllocationBase.is_null() {
+        return Err(format!("no allocation holds {address:#x}"));
+    }
+    Ok(info.AllocationBase as u64)
 }
 
 /// The bytes of the whole allocation that starts at `address`, as the heap
