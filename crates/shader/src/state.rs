@@ -147,7 +147,7 @@ impl Status {
 }
 
 /// The launch block's tail (docs/shader-draw-form.md §9.6), after its
-/// scalar head of [`SLOTS`] dwords: first the header of the one memory
+/// scalar head of [`SLOTS`] dwords: first the header of the first memory
 /// region a shader reads as `memory` (t0), [`REGION_DWORDS`] long: its
 /// base address as a pair, then its dwords' count.
 pub(crate) const LAUNCH_REGION: usize = SLOTS;
@@ -179,11 +179,20 @@ pub(crate) const LAUNCH_IMAGE_SIZE: usize = LAUNCH_IMAGE_WORDS + T_DWORDS;
 const T_DWORDS: usize = 8;
 /// Dwords of the image header.
 const IMAGE_DWORDS: usize = LAUNCH_IMAGE_SIZE + PAIR_DWORDS - LAUNCH_IMAGE;
+/// Then the header of the second memory region a shader reads as
+/// `memory1` (t3), shaped as the first's ([`LAUNCH_REGION`]): the title
+/// region of the draw's first descriptor table, when that is not the
+/// first region. All zero with none. It comes after the image header so
+/// the offsets before it did not move.
+pub(crate) const LAUNCH_REGION1: usize = LAUNCH_IMAGE + IMAGE_DWORDS;
+/// The SRV register (`t3`) of `memory1`, the second region's dwords; t2 is
+/// the sampled image's (`IMAGE_REGISTER`).
+pub const MEMORY1_REGISTER: u8 = 3;
 /// Where the rest of the tail starts: the given bits of the program's
 /// scalar-load sites, one bit a site and 32 to a dword, then each site's
 /// dwords in site order (shader resources plan D1). No program has sites
 /// yet, so today the block ends here.
-pub(crate) const LAUNCH_SITES: usize = LAUNCH_IMAGE + IMAGE_DWORDS;
+pub(crate) const LAUNCH_SITES: usize = LAUNCH_REGION1 + REGION_DWORDS;
 
 /// The memory region a draw or dispatch reads as `memory` (t0): what the
 /// launch block's tail says of it. The binding itself holds the region's
@@ -207,6 +216,18 @@ impl Region {
             dwords,
         }
     }
+
+    /// No region: no read reaches the buffer bound for it.
+    pub const NONE: Region = Region { base: 0, dwords: 0 };
+
+    /// The header the launch block's tail holds for the region.
+    fn header(self) -> [u32; REGION_DWORDS] {
+        [
+            self.base as u32,
+            (self.base >> DWORD_BITS) as u32,
+            self.dwords,
+        ]
+    }
 }
 
 /// The primitive mask a replayed draw's waves are launched with. Its
@@ -217,7 +238,8 @@ pub const DRAW_PRIM_MASK: u32 = 0x0000_a5a5;
 
 /// The launch block of a replayed draw (§9.9 step 8) whose entries take
 /// each `(sgpr, value)` of `sgprs` and the primitive mask in
-/// `s[prim_mask_sgpr]`, read `region` as `memory`, fetch their
+/// `s[prim_mask_sgpr]`, read `regions` as `memory` and `memory1`
+/// ([`Layout::launch`]), fetch their
 /// vertices from `buffer` (all zero with none) and sample the image bound
 /// for the T# `image`, if any. Every other SGPR is 0. The
 /// scalar head does not depend on the program's layout, as
@@ -228,7 +250,7 @@ pub const DRAW_PRIM_MASK: u32 = 0x0000_a5a5;
 pub fn draw_launch(
     sgprs: &[(u8, u32)],
     prim_mask_sgpr: u8,
-    region: Region,
+    regions: [Region; 2],
     buffer: Option<&Buffer>,
     image: Option<[u32; 8]>,
 ) -> Vec<u32> {
@@ -239,7 +261,7 @@ pub fn draw_launch(
     wave.sgprs[usize::from(prim_mask_sgpr)] = DRAW_PRIM_MASK;
     wave.m0 = DRAW_PRIM_MASK;
     wave.prim_mask = DRAW_PRIM_MASK;
-    Layout::default().launch(&wave, region, buffer, image)
+    Layout::default().launch(&wave, regions, buffer, image)
 }
 
 // The launch map's SGPR file is the wave's.
@@ -445,29 +467,26 @@ impl Layout {
     }
 
     /// The launch block (`launch`, t1) of a draw or dispatch that launches
-    /// `wave`, binds `region` as `memory`, fetches its vertices from
-    /// `buffer` and binds as `image0` an image for the T# `image`: the
-    /// scalar head of the state [`store`](Layout::store) makes of `wave`,
-    /// then the tail: the region's header ([`LAUNCH_REGION`]), then the
-    /// buffer header ([`LAUNCH_BUFFER`]), all zero with no buffer, then
-    /// the image header ([`LAUNCH_IMAGE`]), the size its base level's,
-    /// all zero with no image. This is the only filler of the block. The
-    /// compute entry reads only the tail: its waves' registers come from
-    /// `waves`.
+    /// `wave`, binds `regions` as `memory` and `memory1`, fetches its
+    /// vertices from `buffer` and binds as `image0` an image for the T#
+    /// `image`: the scalar head of the state [`store`](Layout::store)
+    /// makes of `wave`, then the tail: the first region's header
+    /// ([`LAUNCH_REGION`]), then the buffer header ([`LAUNCH_BUFFER`]),
+    /// all zero with no buffer, then the image header ([`LAUNCH_IMAGE`]),
+    /// the size its base level's, all zero with no image, then the second
+    /// region's header ([`LAUNCH_REGION1`]), [`Region::NONE`] for none.
+    /// This is the only filler of the block. The compute entry reads only
+    /// the tail: its waves' registers come from `waves`.
     pub fn launch(
         &self,
         wave: &Wave64,
-        region: Region,
+        [region, region1]: [Region; 2],
         buffer: Option<&Buffer>,
         image: Option<[u32; 8]>,
     ) -> Vec<u32> {
         let mut block = self.store(wave);
         block.truncate(LAUNCH_REGION);
-        block.extend([
-            region.base as u32,
-            (region.base >> DWORD_BITS) as u32,
-            region.dwords,
-        ]);
+        block.extend(region.header());
         block.extend(buffer.map_or([0; BUFFER_DWORDS], |buffer| {
             [
                 buffer.address() as u32,
@@ -484,6 +503,7 @@ impl Layout {
             header[T_DWORDS + 1..].copy_from_slice(&[width, height]);
             header
         }));
+        block.extend(region1.header());
         debug_assert_eq!(block.len(), LAUNCH_SITES, "no sites yet");
         block
     }
@@ -754,7 +774,7 @@ mod tests {
                 dwords: 3
             }
         );
-        let block = layout.launch(&wave, region, None, None);
+        let block = layout.launch(&wave, [region, Region::NONE], None, None);
         assert_eq!(block.len(), LAUNCH_SITES);
         assert_eq!(block[..SLOTS], layout.store(&wave)[..SLOTS], "the head");
         assert_eq!(
@@ -767,10 +787,19 @@ mod tests {
             [0; BUFFER_DWORDS],
             "no buffer"
         );
-        assert_eq!(block[LAUNCH_IMAGE..], [0; IMAGE_DWORDS], "no image");
+        assert_eq!(
+            block[LAUNCH_IMAGE..LAUNCH_REGION1],
+            [0; IMAGE_DWORDS],
+            "no image"
+        );
+        assert_eq!(
+            block[LAUNCH_REGION1..],
+            [0; REGION_DWORDS],
+            "no second region"
+        );
         // A fetching draw's buffer: its address, stride and whole vertices.
         let buffer = Buffer::checked(0x12_3456_7900, 100, 24, 24).unwrap();
-        let block = layout.launch(&wave, region, Some(&buffer), None);
+        let block = layout.launch(&wave, [region, Region::NONE], Some(&buffer), None);
         assert_eq!(block.len(), LAUNCH_SITES);
         assert_eq!(
             block[LAUNCH_BUFFER..LAUNCH_IMAGE],
@@ -790,11 +819,24 @@ mod tests {
             sw_mode: 0,
             kind: anaconda_wave::image::IMG_2D,
         };
-        let block = layout.launch(&wave, region, None, Some(t.words()));
+        let block = layout.launch(&wave, [region, Region::NONE], None, Some(t.words()));
         assert_eq!(block.len(), LAUNCH_SITES);
         assert_eq!(block[LAUNCH_IMAGE], 1);
         assert_eq!(block[LAUNCH_IMAGE_WORDS..LAUNCH_IMAGE_SIZE], t.words());
-        assert_eq!(block[LAUNCH_IMAGE_SIZE..LAUNCH_SITES], [12, 5]);
+        assert_eq!(block[LAUNCH_IMAGE_SIZE..LAUNCH_REGION1], [12, 5]);
+        // A second region's header, after the image's, shaped as the first.
+        let second = Region {
+            base: 0x1_2f2f_0000,
+            dwords: 0x80,
+        };
+        let block = layout.launch(&wave, [region, second], None, None);
+        assert_eq!(block.len(), LAUNCH_SITES);
+        assert_eq!(
+            block[LAUNCH_REGION..LAUNCH_BUFFER],
+            [0x3456_7800, 0x12, 3],
+            "the first region is still at its place"
+        );
+        assert_eq!(block[LAUNCH_REGION1..], [0x2f2f_0000, 1, 0x80]);
         // The binding holds the dwords alone, at index 0.
         assert_eq!(memory_image(&wave.memory), [7, 8, 9]);
         let empty = Memory {
@@ -812,7 +854,7 @@ mod tests {
             base: 0x12_3456_0000,
             dwords: 0x40,
         };
-        let block = draw_launch(&sgprs, 10, region, None, None);
+        let block = draw_launch(&sgprs, 10, [region, Region::NONE], None, None);
         assert_eq!(block.len(), LAUNCH_SITES);
         assert_eq!(block[8..11], [0x3456_7890, 0x12, DRAW_PRIM_MASK]);
         assert_eq!(block[M0], DRAW_PRIM_MASK);
@@ -833,9 +875,18 @@ mod tests {
             [0; BUFFER_DWORDS],
             "no buffer"
         );
-        assert_eq!(block[LAUNCH_IMAGE..], [0; IMAGE_DWORDS], "no image");
+        assert_eq!(
+            block[LAUNCH_IMAGE..LAUNCH_REGION1],
+            [0; IMAGE_DWORDS],
+            "no image"
+        );
+        assert_eq!(
+            block[LAUNCH_REGION1..],
+            [0; REGION_DWORDS],
+            "no second region"
+        );
         let buffer = Buffer::checked(0x12_3456_7900, 100, 24, 24).unwrap();
-        let block = draw_launch(&sgprs, 10, region, Some(&buffer), None);
+        let block = draw_launch(&sgprs, 10, [region, Region::NONE], Some(&buffer), None);
         assert_eq!(
             block[LAUNCH_BUFFER..LAUNCH_IMAGE],
             [0x3456_7900, 0x12, 24, 4]

@@ -166,7 +166,10 @@ const POINTER_LOADS: [(&str, u8); 5] = [
 
 /// The memory a wave is given: one run of dwords from `base`.
 // shortcut: one run, grow to a list when a program reads two far-apart
-// ranges.
+// ranges. A lowered draw is also given a second region (a descriptor
+// table's, `memory1` in anaconda-shader's prelude) that the interpreter
+// does not model; grow this to two runs when an interpreter-vs-shader
+// comparison needs a wave that reads both.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Memory {
     /// The address of the first dword; a multiple of 4.

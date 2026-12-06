@@ -30,6 +30,15 @@
 //!   region over 4 GiB refuses the draw. With neither the
 //!   launch block is bound as memory under a region of 0 dwords, so every
 //!   read stops its lane.
+//! - A draw is given a second region at `memory1` (t3): the title region
+//!   of the first bound descriptor table its launch map names
+//!   ([`table_address`]), when that is not the first region; a wave reads
+//!   it where the first gives nothing. When that region is not open or is
+//!   over 4 GiB, it is logged once a description and the draw has no
+//!   second region (a read there stops its lane). A table whose handle's
+//!   low half widens into the first region refuses the draw
+//!   ([`Unresolved::Memory`], [`table_shadowed`], logged once a
+//!   description): the wave would read the first region's dword instead.
 //! - A draw whose pipeline's fetch plan is not its description's entries'
 //!   is dropped ([`Unresolved::LayoutChanged`], design vertex-fetch.md
 //!   F3), logged once a description with both input layouts. A draw whose
@@ -72,7 +81,7 @@ use anaconda_memory::list::replay::{Barrier, Draw, Unresolved};
 use anaconda_memory::list::resolve::{
     fetch_assumed_line, fetch_buffer, fetch_view, image_address, launch_sgprs, made_line,
     memory_address, placeholder, probe_line, region_refusal, resource_description, stops_reached,
-    target_refusal, vertex_line, DrawFacts, ProbedImage,
+    table_address, table_shadowed, target_refusal, vertex_line, DrawFacts, ProbedImage,
 };
 use anaconda_memory::list::shader_view::{image_base, sampled};
 use anaconda_memory::list::target::{
@@ -575,6 +584,46 @@ impl DrawResolver {
         self.inner.lock().unwrap().log_once(line);
     }
 
+    /// The second region a draw of `description` is given (`memory1`):
+    /// the GPU address of its dwords and its header, opened at the table
+    /// handle `address` ([`table_address`]). `None` with no table, when
+    /// the handle lies in the `first` region already, or when its region
+    /// cannot be given (not open, or over 4 GiB), which is logged once a
+    /// description: a
+    /// draw that never reads it still draws, and one that does stops its
+    /// lane at the read, counted as any stop is.
+    fn second_region(
+        &self,
+        description: usize,
+        address: Option<u64>,
+        first: Region,
+    ) -> Option<(u64, Region)> {
+        let address = address?;
+        let opened = self.held.lock().unwrap().opened_at(&self.device, address);
+        let why = match opened {
+            Ok(Some((_, base, _))) if base == first.base => return None,
+            Ok(Some((buffer, base, len))) => match region_dwords(len) {
+                Some(dwords) => {
+                    // SAFETY: a live buffer: this clone holds it, and no free
+                    // closes its heap while the execute holds the replay lock.
+                    let memory = unsafe { buffer.GetGPUVirtualAddress() };
+                    return Some((memory, Region { base, dwords }));
+                }
+                None => format!("the region {base:#x}+{len:#x} is over 4 GiB"),
+            },
+            Ok(None) => "no region holds it".to_string(),
+            Err(e) => e,
+        };
+        // Keyed on the description, so another handle logs nothing more.
+        let key = format!("second region {description}");
+        if self.inner.lock().unwrap().logged.insert(key) {
+            eprintln!(
+                "[graphics] resolve: description {description}: second memory region at the table {address:#x} not given: {why}"
+            );
+        }
+        None
+    }
+
     /// The vertex-0 line of `draw`, made with a pipeline of `facts`, when
     /// its description fetches: vertex 0 of the buffer its plan reads,
     /// decoded by the plan, or why it was not read. Read without the
@@ -616,6 +665,13 @@ impl DrawResolver {
             vertex.as_deref(),
         ))
     }
+}
+
+/// The dwords a wave may read in a region of `len` bytes, or `None` when
+/// it is over 4 GiB: a 32-bit address names one byte only in a region of
+/// under 4 GiB (`anaconda_wave::memory::widened`).
+fn region_dwords(len: u64) -> Option<u32> {
+    (len <= 1 << u32::BITS).then_some((len / DWORD_BYTES) as u32)
 }
 
 /// An input layout's number as the layout-changed line says it.
@@ -1018,23 +1074,38 @@ impl Resolve for DrawResolver {
                         return Err(why);
                     }
                 }
-                // A 32-bit address names one byte only in a region of
-                // under 4 GiB (`anaconda_wave::memory::widened`).
-                if len > 1 << u32::BITS {
+                let Some(dwords) = region_dwords(len) else {
                     let line = format!(
                         "description {}: memory: the region {base:#x}+{len:#x} is over 4 GiB",
                         draw.description
                     );
                     self.inner.lock().unwrap().log_once(line);
                     return Err(Unresolved::Memory);
-                }
-                let dwords = u32::try_from(len / DWORD_BYTES).map_err(|_| Unresolved::Memory)?;
+                };
                 // SAFETY: a live buffer: this clone holds it, and no free closes its
                 // heap while the execute holds the replay lock.
                 let memory = unsafe { buffer.GetGPUVirtualAddress() };
                 (Some(memory), Region { base, dwords })
             }
         };
+        let table = table_address(launch, draw);
+        let first_len = u64::from(region.dwords) * DWORD_BYTES;
+        if let Some(handle) = table.filter(|&h| table_shadowed(h, region.base, first_len)) {
+            // Keyed on the description, so another handle logs nothing more.
+            let key = format!("table shadowed {}", draw.description);
+            if self.inner.lock().unwrap().logged.insert(key) {
+                eprintln!(
+                    "[graphics] resolve: description {}: memory: the low half of the table {handle:#x} names a dword of the first region {:#x}+{first_len:#x}, which a wave reads before the table's",
+                    draw.description, region.base
+                );
+            }
+            return Err(Unresolved::Memory);
+        }
+        let (memory1, region1) = self
+            .second_region(draw.description, table, region)
+            .map_or((None, Region::NONE), |(memory1, region1)| {
+                (Some(memory1), region1)
+            });
         let made = format!("made {}", draw.description);
         let first = !self.inner.lock().unwrap().logged.contains(&made);
         let fetch_lines = match (&facts.fetch, &fetched) {
@@ -1052,8 +1123,10 @@ impl Resolve for DrawResolver {
         let image = match facts.image {
             None => None,
             Some(site) => {
-                let len = u64::from(region.dwords) * DWORD_BYTES;
-                match self.image(&sgprs, site, region.base, len) {
+                // shortcut: the T# is looked up in the first region only,
+                // though a draw now has two; look in region1 too when a
+                // T# is found in a table's region.
+                match self.image(&sgprs, site, region.base, first_len) {
                     Ok(image) => Some(image),
                     Err(why) => {
                         // Keyed on the description, so another reason logs
@@ -1072,7 +1145,13 @@ impl Resolve for DrawResolver {
         };
         let buffer = fetched.as_ref().map(|(_, buffer)| buffer);
         let words = image.map(|(words, ..)| words);
-        let block = draw_launch(&sgprs, launch.prim_mask_sgpr, region, buffer, words);
+        let block = draw_launch(
+            &sgprs,
+            launch.prim_mask_sgpr,
+            [region, region1],
+            buffer,
+            words,
+        );
         let [vertex, pixel, geometry] = facts.stop_slots;
         let slots = vertex + pixel + geometry;
         let mut inner = self.inner.lock().unwrap();
@@ -1107,8 +1186,12 @@ impl Resolve for DrawResolver {
         let stops = inner.stops.address + stops_at;
         let dword = |n: usize| n as u64 * DWORD_BYTES;
         let launch = inner.launch.address + launch_at;
+        let memory = memory.unwrap_or(launch);
         Ok(Arguments {
-            memory: memory.unwrap_or(launch),
+            memory,
+            // With no second region its header gives 0 dwords, so the
+            // first's buffer stands in (a root SRV cannot be null).
+            memory1: memory1.unwrap_or(memory),
             launch,
             vertex_stops: stops,
             pixel_stops: stops + dword(vertex),

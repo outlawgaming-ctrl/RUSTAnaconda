@@ -485,6 +485,8 @@ void main(triangle Corner corners[{CORNERS}], inout TriangleStream<Corner> outpu
             view: unsafe { self.rtv_heap.GetCPUDescriptorHandleForHeapStart() },
             arguments: Arguments {
                 memory: address(&self.colours),
+                // No second region: the block's header gives it no dwords.
+                memory1: address(&self.colours),
                 launch: address(&self.points),
                 vertex_stops: address(&self.stops[0]),
                 pixel_stops: address(&self.stops[1]),

@@ -119,7 +119,7 @@ What a draw entry is given:
 | launch scalars: the SGPRs the console sets before a wave starts, and the primitive mask | `launch` (t1), the block `Layout::launch` makes: the scalar head of a state as `Layout::store` makes it from a `Wave64`, then the tail (§9.6); a draw binds its own block by the root descriptor's address | SGPRs, VCC, M0, SCC, `PRIM_MASK` |
 | vertex index | `SV_VertexID` (a draw with a base vertex is refused, §4) | the VGPR `Launch::vertex_index` names |
 | a flat attribute channel | `nointerpolation uint4` input of the parameter it is linked to | its `Slot::Attribute` |
-| memory | `memory` (t0), one region's dwords raw, as the wave form; the region's base and size from the launch block's tail | `mem_dword` |
+| memory | `memory` (t0), one region's dwords raw, as the wave form, and `memory1` (t3), a draw's second region (its first descriptor table's), read where the first gives nothing; each region's base and size from the launch block's tail | `mem_dword` |
 
 The launch block is an image of the scalar head of a wave state, so the
 host fills it with the code that fills a test's waves. EXEC starts as the
@@ -1059,8 +1059,20 @@ method is proven.
   none), or, with no root view, the region of the vertex buffer the draw
   fetches from (vertex fetch 7b, `list::resolve::memory_address`); a
   buffer not all inside the region a root view chose drops the draw as
-  `Unresolved::FetchRegion` (`list::resolve::region_refusal`: one region
-  a draw). With neither, the launch block itself is bound as memory
+  `Unresolved::FetchRegion` (`list::resolve::region_refusal`: the buffer
+  must lie in the first region). A draw is given a second region at
+  `memory1` (t3): the title region of the first bound descriptor table
+  its launch map names (`list::resolve::table_address`), when that is not
+  the first region; a table's SGPR holds only its handle's low half, and
+  the descriptors read through it point back at the first region, so the
+  wave needs both. When that region is not open or is over 4 GiB, it is
+  logged once a description and the draw has no second region (a read
+  there stops its lane). A table whose handle's low half widens into
+  the first region drops the draw as `Unresolved::Memory`
+  (`list::resolve::table_shadowed`, logged once a description), since a
+  wave reads the first region first and would take its dword instead of
+  the table's. With no second region `memory1` is bound to the
+  first's buffer under 0 dwords. With neither, the launch block itself is bound as memory
   under a region of 0 dwords, so every read stops its lane, and the launch block and stop buffers
   from two mapped rings; the stops are read after the list's fence
   (`Resolve::ran`, `Hatch::ShaderStopped`). D3D12 checks nothing a resolver promises
@@ -1110,11 +1122,14 @@ method is proven.
   `LAUNCH_BUFFER_VERTICES`, emitted from the Rust constants; vertex
   fetch 6b), and `Layout::launch` fills it when given a buffer, which the
   resolver gives `draw_launch` for each draw whose entry fetches, from
-  the view at its plan's slot (vertex fetch 7b), then at
+  the view at its plan's slot (vertex fetch 7b), then the sampled image's
+  header at `LAUNCH_IMAGE`, then the second memory region's header at
+  `LAUNCH_REGION1`, shaped as the first's (all zero with none; after the
+  image header so no earlier offset moved), then at
   `LAUNCH_SITES` the given bits of the
   program's scalar-load sites, one bit a site and 32 to a dword, then each
   site's dwords in site order (shader resources plan D1). No program has
-  sites yet, so today the tail is the two headers alone. Which root
+  sites yet, so today the tail is the four headers alone. Which root
   argument feeds which SGPR is data on `Launch`, read from the stage
   record's user-SGPR table (step 8). A draw whose launch is filled in
   part by assumption (today the primitive mask's SGPR) counts

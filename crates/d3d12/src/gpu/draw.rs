@@ -9,8 +9,8 @@ use anaconda_memory::list::resolve::DrawFacts;
 use anaconda_memory::{Descriptions, DrawPipeline};
 use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::{
-    ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS, IMAGE_REGISTER, PIXEL_PROFILE, PIXEL_STOPS,
-    VERTEX_PROFILE, VERTEX_STOPS,
+    ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS, IMAGE_REGISTER, MEMORY1_REGISTER, PIXEL_PROFILE,
+    PIXEL_STOPS, VERTEX_PROFILE, VERTEX_STOPS,
 };
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
@@ -36,6 +36,10 @@ pub const GEOMETRY_STOPS_ROOT: u32 = 4;
 /// [`IMAGE_REGISTER`] in a shader-visible heap; bound only for a draw
 /// whose pixel entry samples.
 pub const IMAGE_ROOT: u32 = 5;
+/// `memory1` ([`MEMORY1_REGISTER`]), the draw's second region of title
+/// memory: a descriptor table's, read where the first region gives
+/// nothing.
+pub const MEMORY1_ROOT: u32 = 6;
 
 /// The lowest feature level the entries run at: a vertex entry writes its
 /// `stops` buffer, and UAVs outside the pixel and compute stages need
@@ -106,8 +110,9 @@ pub fn highest_level(device: &ID3D12Device) -> Result<D3D_FEATURE_LEVEL, String>
 /// for every stage; and each stage's `stops`, a UAV in the root seen by
 /// that stage alone, the geometry entry's bound only for a pipeline with a
 /// geometry entry: a rectangle list, or a triangle list whose pixel
-/// interpolates; and the pixel entry's sampled image, a table of one SRV
-/// ([`IMAGE_ROOT`]).
+/// interpolates; the pixel entry's sampled image, a table of one SRV
+/// ([`IMAGE_ROOT`]); and `memory1` ([`MEMORY1_ROOT`]), a second region's
+/// dwords raw, as `memory`.
 pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
     let parameter = |kind, register, visibility| D3D12_ROOT_PARAMETER {
         ParameterType: kind,
@@ -122,7 +127,7 @@ pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, Stri
     let (srv, uav) = (D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
     let image = image_range();
     // In the order of MEMORY_ROOT, LAUNCH_ROOT, VERTEX_STOPS_ROOT,
-    // PIXEL_STOPS_ROOT, GEOMETRY_STOPS_ROOT and IMAGE_ROOT.
+    // PIXEL_STOPS_ROOT, GEOMETRY_STOPS_ROOT, IMAGE_ROOT and MEMORY1_ROOT.
     let parameters = [
         parameter(srv, 0, D3D12_SHADER_VISIBILITY_ALL),
         parameter(srv, 1, D3D12_SHADER_VISIBILITY_ALL),
@@ -130,6 +135,7 @@ pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, Stri
         parameter(uav, PIXEL_STOPS.into(), D3D12_SHADER_VISIBILITY_PIXEL),
         parameter(uav, GEOMETRY_STOPS.into(), D3D12_SHADER_VISIBILITY_GEOMETRY),
         image_table(&image),
+        parameter(srv, MEMORY1_REGISTER.into(), D3D12_SHADER_VISIBILITY_ALL),
     ];
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: parameters.len() as u32,
