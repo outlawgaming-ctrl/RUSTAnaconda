@@ -177,21 +177,28 @@ pub struct Memory {
 
 impl Memory {
     /// The dword at `address`, when it is dword-aligned and given. A
-    /// 32-bit address (high half 0) is read in the 4 GiB window the memory
-    /// starts in: the title's shaders pair a launch SGPR with a high half
-    /// of 0 (run 108), while the descriptors the title writes hold full
-    /// bases (run 123), and both name the same bytes.
+    /// 32-bit address (high half 0) is read as [`widened`] from the base.
     pub fn dword(&self, address: u64) -> Option<u32> {
-        let address = match address >> u32::BITS {
-            0 => address | self.base >> u32::BITS << u32::BITS,
-            _ => address,
-        };
-        let offset = address.checked_sub(self.base)?;
+        let offset = widened(address, self.base).checked_sub(self.base)?;
         if offset % DWORD_BYTES != 0 {
             return None;
         }
         let index = usize::try_from(offset / DWORD_BYTES).ok()?;
         self.dwords.get(index).copied()
+    }
+}
+
+/// The full address a 32-bit `address` (high half 0) names in memory that
+/// starts at `base`: the first at or after `base` with that low half, so
+/// memory that crosses a 4 GiB line reads each low half once (run 164: a
+/// region from 0xbfff0000 to 0x1093f0000). The title's shaders pair a
+/// launch SGPR with a high half of 0 (run 108), while the descriptors the
+/// title writes hold full bases (run 123), and both name the same bytes.
+/// An address with a high half is its own.
+pub fn widened(address: u64, base: u64) -> u64 {
+    match address >> u32::BITS {
+        0 => base.wrapping_add(u64::from((address as u32).wrapping_sub(base as u32))),
+        _ => address,
     }
 }
 

@@ -25,10 +25,9 @@
 //!   in, or with no root view the region of the vertex buffer the draw
 //!   fetches from, opened as `TitleHeaps::use_at` opens it; an address in
 //!   none refuses the draw ([`Unresolved::Memory`]). A wave reads a
-//!   32-bit address (high half 0) in the region's 4 GiB window, as the
-//!   title's shaders address it (`anaconda_wave::memory::Memory::dword`),
-//!   so a region across two windows refuses the draw
-//!   ([`anaconda_memory::list::resolve::low_window`]). With neither the
+//!   32-bit address (high half 0) as the first at or after the region's
+//!   base with that low half (`anaconda_wave::memory::widened`), so a
+//!   region over 4 GiB refuses the draw. With neither the
 //!   launch block is bound as memory under a region of 0 dwords, so every
 //!   read stops its lane.
 //! - A draw whose pipeline's fetch plan is not its description's entries'
@@ -71,9 +70,9 @@ use anaconda_memory::list::barrier::{
 };
 use anaconda_memory::list::replay::{Barrier, Draw, Unresolved};
 use anaconda_memory::list::resolve::{
-    fetch_assumed_line, fetch_buffer, fetch_view, image_address, launch_sgprs, low_window,
-    made_line, memory_address, placeholder, probe_line, region_refusal, resource_description,
-    stops_reached, target_refusal, vertex_line, DrawFacts, ProbedImage,
+    fetch_assumed_line, fetch_buffer, fetch_view, image_address, launch_sgprs, made_line,
+    memory_address, placeholder, probe_line, region_refusal, resource_description, stops_reached,
+    target_refusal, vertex_line, DrawFacts, ProbedImage,
 };
 use anaconda_memory::list::shader_view::{image_base, sampled};
 use anaconda_memory::list::target::{
@@ -1014,9 +1013,11 @@ impl Resolve for DrawResolver {
                         return Err(why);
                     }
                 }
-                if low_window(base, len).is_none() {
+                // A 32-bit address names one byte only in a region of
+                // under 4 GiB (`anaconda_wave::memory::widened`).
+                if len > 1 << u32::BITS {
                     let line = format!(
-                        "description {}: memory: the region {base:#x}+{len:#x} is not inside one 4 GiB window",
+                        "description {}: memory: the region {base:#x}+{len:#x} is over 4 GiB",
                         draw.description
                     );
                     self.inner.lock().unwrap().log_once(line);

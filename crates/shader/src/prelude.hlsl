@@ -111,11 +111,10 @@ uint2 add_pair(uint2 a, uint b)
 uint2 mem_dword(uint2 address)
 {
     uint2 base = uint2(launch[LAUNCH_REGION], launch[LAUNCH_REGION + 1u]);
-    // A 32-bit address is read in the window the region starts in
-    // (anaconda_wave::memory::Memory::dword).
-    address.y = address.y == 0u ? base.y : address.y;
+    // A 32-bit address is the first at or after the base with its low
+    // half (anaconda_wave::memory::widened): its offset wraps.
     uint low = address.x - base.x;
-    uint high = address.y - base.y - (address.x < base.x ? 1u : 0u);
+    uint high = address.y == 0u ? 0u : address.y - base.y - (address.x < base.x ? 1u : 0u);
     uint index = low / 4u;
     bool given = high == 0u && (low & 3u) == 0u && index < launch[LAUNCH_REGION + 2u];
     // A root view has no bounds, and the compiler may run both sides of a

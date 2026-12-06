@@ -15,9 +15,9 @@ use crate::launch::{
     HELPER_FIRST, HELPER_MASK, HELPER_STORE, LANE_NOT_LAUNCHED, MASK_AS_NUMBER,
 };
 use crate::memory::{
-    Memory, ADD_TID, ADD_TID_ENABLE, DESCRIPTOR, DWORD_BYTES, LOAD_POINTER, NOT_GIVEN, NO_BOUND,
-    OOB_MODE, OOB_SELECT_BITS, OOB_SELECT_SHIFT, RAW_BOUNDED, RAW_DWORDS, SELECTS_ONE, SELECT_MASK,
-    SELECT_ONE, STRADDLES, STRIDE_SHIFT, SWIZZLED, SWIZZLE_ENABLE, TYPE_BITS,
+    widened, Memory, ADD_TID, ADD_TID_ENABLE, DESCRIPTOR, DWORD_BYTES, LOAD_POINTER, NOT_GIVEN,
+    NO_BOUND, OOB_MODE, OOB_SELECT_BITS, OOB_SELECT_SHIFT, RAW_BOUNDED, RAW_DWORDS, SELECTS_ONE,
+    SELECT_MASK, SELECT_ONE, STRADDLES, STRIDE_SHIFT, SWIZZLED, SWIZZLE_ENABLE, TYPE_BITS,
 };
 use crate::scalar::{extracted, FIELD_WIDTH, MODE_ROUND, PURE, REGISTER_BITS};
 use crate::vector::{plain, COMPARES, LANEWISE, PACKED_HALF};
@@ -1279,6 +1279,19 @@ fn a_32_bit_address_is_read_in_the_window_the_memory_starts_in() {
         dwords: vec![7],
     };
     assert_eq!(low.dword(0x1000), Some(7));
+    assert_eq!(low.dword(0xffc), None, "below the base");
+    // A region across a 4 GiB line (run 164's: 0xbfff0000 to
+    // 0x1093f0000): a low half below the base's names the bytes past it.
+    let across = Memory {
+        base: 0xffff_fff8,
+        dwords: vec![1, 2, 3, 4],
+    };
+    assert_eq!(across.dword(0xffff_fffc), Some(2));
+    assert_eq!(across.dword(0x0000_0004), Some(4), "the last dword");
+    assert_eq!(across.dword(0x1_0000_0004), Some(4));
+    assert_eq!(across.dword(0x0000_0008), None, "past the end");
+    assert_eq!(widened(0x0000_0010, 0xbfff_0000), 0x1_0000_0010);
+    assert_eq!(widened(0x1_0000_0010, 0xbfff_0000), 0x1_0000_0010);
 }
 
 #[test]
