@@ -42,7 +42,7 @@ use super::{
     RS_SET_SCISSOR_RECTS, RS_SET_VIEWPORTS, SET_COMPUTE_ROOT_DESCRIPTOR_TABLE,
     SET_COMPUTE_ROOT_SIGNATURE, SET_DESCRIPTOR_HEAPS, SET_GRAPHICS_ROOT_32BIT_CONSTANTS,
     SET_GRAPHICS_ROOT_DESCRIPTOR_TABLE, SET_GRAPHICS_ROOT_SIGNATURE, SET_GRAPHICS_ROOT_VIEW,
-    SET_PIPELINE_STATE, S_OK, WRITE_VALUE,
+    SET_PIPELINE_STATE, S_OK, WAIT_MEMORY, WRITE_TIMESTAMP, WRITE_VALUE,
 };
 use super::{
     OM_SET_STENCIL_REF, SET_DEPTH_BOUNDS, SET_PIPELINE_BIT, SET_SAMPLE_MASK, SET_STATE_BYTES,
@@ -1126,6 +1126,56 @@ fn value_written(on: bool, this: *const List, words: Words) -> u32 {
 }
 
 handler!(
+    /// Slot 72, a timestamp written to the 8 bytes at an address, `(u64
+    /// address, 0, 0, stack 1)`: the call site's one form (run 177). The
+    /// queue writes it at the execute (the `queue` module).
+    write_timestamp,
+    timestamp_written
+);
+
+fn timestamp_written(on: bool, this: *const List, words: Words) -> u32 {
+    let (address, form) = (
+        words[0] as u64,
+        [words[1], words[2], words[3] as u32 as usize],
+    );
+    record(on, this, WRITE_TIMESTAMP, words, |_| {
+        if form != [0, 0, 1] || address == 0 || address % TIMESTAMP_BYTES != 0 {
+            return None;
+        }
+        title_writable(address, TIMESTAMP_BYTES).then_some(())?;
+        Some(Command::Timestamp { address })
+    })
+}
+
+/// The bytes of a timestamp.
+pub(super) const TIMESTAMP_BYTES: u64 = 8;
+
+/// Slot 74's compare: greater or equal, its call site's one (run 177).
+const GREATER_EQUAL: usize = 7;
+
+handler!(
+    /// Slot 74, a wait until the 64-bit value at an address is at least a
+    /// value, `(u64 address, u32 7, u64 value, stack 1)` (run 177): served
+    /// when the value there already meets it, as the title's CPU writes it
+    /// just before the call, so the wait does nothing. Unmet, it is not
+    /// served: the list is marked.
+    wait_memory,
+    memory_waited
+);
+
+fn memory_waited(on: bool, this: *const List, words: Words) -> u32 {
+    let (address, compare, value) = (words[0] as u64, words[1] as u32 as usize, words[2] as u64);
+    record(on, this, WAIT_MEMORY, words, |_| {
+        if compare != GREATER_EQUAL || words[3] as u32 != 1 || address % TIMESTAMP_BYTES != 0 {
+            return None;
+        }
+        let held = title_bytes(address, TIMESTAMP_BYTES)?;
+        let held = u64::from_le_bytes(held.try_into().ok()?);
+        (held >= value).then_some(Command::MetWait { address, value })
+    })
+}
+
+handler!(
     /// Slot 15, `CopyBufferRegion(dst, u64 dst offset, src, u64 src offset,
     /// u64 bytes)` (run 143): a copy between two buffers this module made
     /// over title memory, each range inside its buffer, the two apart. The
@@ -1974,6 +2024,57 @@ mod tests {
     }
 
     #[test]
+    fn a_timestamp_is_recorded_for_its_one_form() {
+        let l = list();
+        let slot = 0u64;
+        let at = &slot as *const u64 as usize;
+        // The stack word's high half is stale.
+        assert_eq!(
+            timestamp_written(true, l, w(&[at, 0, 0, 0x0000_0123_0000_0001])),
+            S_OK
+        );
+        assert_eq!(commands(l), [Command::Timestamp { address: at as u64 }]);
+        assert_eq!(marked(l).1, None);
+        for (words, why) in [
+            (w(&[0, 0, 0, 1]), "a null address"),
+            (w(&[at + 4, 0, 0, 1]), "a misaligned address"),
+            (w(&[at, 1, 0, 1]), "a second word"),
+            (w(&[at, 0, 0, 0]), "a stack word of 0"),
+        ] {
+            let off = list();
+            assert_eq!(timestamp_written(true, off, words), E_NOTIMPL, "{why}");
+            assert_eq!(marked(off).1, Some(WRITE_TIMESTAMP), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_wait_is_recorded_only_when_the_value_already_meets_it() {
+        let l = list();
+        let slot = 5u64;
+        let at = &slot as *const u64 as usize;
+        for value in [4, 5] {
+            assert_eq!(memory_waited(true, l, w(&[at, 7, value, 1])), S_OK);
+        }
+        let met = |value| Command::MetWait {
+            address: at as u64,
+            value,
+        };
+        assert_eq!(commands(l), [met(4), met(5)]);
+        assert_eq!(marked(l).1, None);
+        for (words, why) in [
+            (w(&[at, 7, 6, 1]), "an unmet wait"),
+            (w(&[at, 6, 5, 1]), "another compare"),
+            (w(&[at, 7, 5, 0]), "a stack word of 0"),
+            (w(&[at + 4, 7, 5, 1]), "a misaligned address"),
+            (w(&[0, 7, 0, 1]), "a null address"),
+        ] {
+            let off = list();
+            assert_eq!(memory_waited(true, off, words), E_NOTIMPL, "{why}");
+            assert_eq!(marked(off).1, Some(WAIT_MEMORY), "{why}");
+        }
+    }
+
+    #[test]
     fn a_reset_counts_the_value_writes_no_execute_took() {
         let l = list();
         // SAFETY: a list made by `list`.
@@ -2479,6 +2580,8 @@ mod tests {
             set_graphics_root_view as *const ()
         );
         assert_eq!(slot(WRITE_VALUE), write_value as *const ());
+        assert_eq!(slot(WRITE_TIMESTAMP), write_timestamp as *const ());
+        assert_eq!(slot(WAIT_MEMORY), wait_memory as *const ());
         assert_eq!(slot(BARRIER), barrier as *const ());
         assert_eq!(slot(OM_SET_STENCIL_REF), set_stencil_ref as *const ());
         assert_eq!(slot(SET_DEPTH_BOUNDS), set_depth_bounds as *const ());

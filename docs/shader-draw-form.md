@@ -790,7 +790,7 @@ still not served until its call site is read (§9.2 item 1). From slot 32 to
 | list 48 | PC 44 `IASetVertexBuffers` | **settled by run 62**: `(u32 start, u32 count, *const D3D12_VERTEX_BUFFER_VIEW)`; **proven by run 69 call site**: one call site, start always 0, the count is the number of non-null views, packed with no gap, never 0 at the call | Served, start-0 form only. |
 | list 50 | PC 46 `OMSetRenderTargets` | **settled by run 62**: `(u32 count, *const CPU handle, BOOL single range, *const CPU handle or null)` | Served; call site read in run 63. The descriptors behind the handles are device 20 and 21 views (run 86: the handles a draw dump binds are ones those methods filled, and the barrier before the draw names their resources); their bytes are copied at the call. |
 | list 52 | PC 48 `ClearRenderTargetView` | **settled by run 62**: `(CPU handle by value, *const [f32; 4], u32 rects, *const RECT)`; **proven by run 68 call site** (no rectangles passed) | Served, whole-target form only; the descriptor's bytes are copied at the call, as slot 50's are. A call with rectangles. |
-| list 70, 72, 74, 75 | a meta command name (70), `BuildRaytracingAccelerationStructure` (72), `CopyRaytracingAccelerationStructure` (74), `SetPipelineState1` (75) | do not fit as logged; candidates like the rest. The title uses ray tracing: `bvh.rs` serves the prebuild sizes of its structure builder. | Call site and four calls. For 72 and 74: the bytes behind the pointers read as build inputs or as structure addresses. For 75: the object kind of the pointer. Call order in a frame. |
+| list 70, 72, 74, 75 | a meta command name (70), `BuildRaytracingAccelerationStructure` (72), `CopyRaytracingAccelerationStructure` (74), `SetPipelineState1` (75); run 177's call sites read 72 as a timestamp written to memory and 74 as a wait on a 64-bit value (served) | do not fit as logged; candidates like the rest. The title uses ray tracing: `bvh.rs` serves the prebuild sizes of its structure builder. | Call site and four calls. For 72 and 74: the bytes behind the pointers read as build inputs or as structure addresses. For 75: the object kind of the pointer. Call order in a frame. |
 | list 126, 131, 132, 142, 146 | none (the PC list ends at slot 85 in `windows` 0.61.3) | console only; 146 is served for the texture form (§9.2); run 88 read 146's call sites and records (§9.2); the buffer group is served as nothing (`Hatch::BufferBarrierSkipped`) and layout 0x1f stays refused and counted until a later PR; 131 and 132 are called at load only; 126 is called once a frame with a struct argument | Call site, bytes behind pointers, call order. For 146: what layout 0x1f and the buffer group mean, and whether the 3 unproven resources are host-made. |
 | queue 31 | none | console only; a few calls, all before the counted frames, on another queue and thread (run 60) | Call site. |
 | queue 32 | none | console only; once a frame in run 58 | Bytes behind both pointers. |
@@ -1199,8 +1199,9 @@ method is proven.
   refused, because an unserved barrier always puts resources out of step.
   A value that does not parse is logged, and every call then marks its
   list. Deleted when those slots are served. Slots 24, 70, 75, 126 and 142
-  are served for their logged values (first-draw PR N, §9.2), so only 72,
-  74 and 131 still need it.
+  are served for their logged values (first-draw PR N, §9.2), and 72 (a
+  timestamp written to memory) and 74 (a met wait on a 64-bit value) from
+  their call sites (run 177), so only 131 still needs it.
 - `ANACONDA_DRAW_RESOLVE` also takes inclusive ranges (`1-60000`), and the
   replayer logs once a run, for each description and reason, why the host
   refused a draw that decoded whole (first-draw PR T). Run 100 showed
