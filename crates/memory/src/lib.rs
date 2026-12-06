@@ -269,13 +269,12 @@ impl AddressMap {
     pub fn touched(&self, address: u64, len: u64) -> Vec<(u64, Freed)> {
         let end = address.saturating_add(len.max(1));
         // Ranges never overlap, so those that reach `address` are the last
-        // ones starting before `end`.
+        // ones starting before `end`, and each is freed in part or whole.
         self.ranges
             .range(..end)
             .rev()
             .take_while(|(_, m)| m.end > address)
             .map(|(&start, m)| (start, freed(start..m.end, address, len)))
-            .filter(|&(_, how)| how != Freed::Untouched)
             .collect()
     }
 
