@@ -338,3 +338,29 @@ fn synthetic_streams_round_trip() {
         }
     }
 }
+
+/// The reference files hold no control codes or pair ranks; the shipped
+/// tables take both from `data/measured/`, complete.
+#[test]
+fn shipped_tables_take_controls_and_pairs_from_measured() {
+    let reference = bc7::Tables::from_json(bc7::DEFAULT_BC7_JSON).unwrap();
+    assert_eq!(reference.control.iter().flatten().count(), 0);
+    assert_eq!(
+        bc7::Tables::default_table()
+            .control
+            .iter()
+            .flatten()
+            .count(),
+        285
+    );
+    for (layout, text, mode) in [
+        (&bcn::BC3, bcn::DEFAULT_BC3_JSON, Mode::Bc3),
+        (&bcn::BC4, bcn::DEFAULT_BC4_JSON, Mode::Bc4),
+        (&bcn::BC5, bcn::DEFAULT_BC5_JSON, Mode::Bc5),
+    ] {
+        let reference = Tables::from_json(layout, text).unwrap();
+        assert!(reference.pairs.known.iter().all(|&k| !k));
+        let shipped = Tables::default_for(mode).unwrap();
+        assert!(shipped.pairs.known.iter().all(|&k| k));
+    }
+}
