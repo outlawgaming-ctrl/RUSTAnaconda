@@ -278,6 +278,17 @@ compiled, not run here; they run on Windows CI. Not run in the game.
   The primitive mask's SGPR, the one after the pixel stage's user SGPRs,
   is assumed. The map is a parameter of the entry (`Launch`), never a
   constant in the emitter. A launch SGPR found to be per wave is a stop.
+- **Vertex inputs.** A vertex shader with an input that is not a system
+  value calls a fetch at dword 0 whose code no container holds
+  (design/vertex-fetch.md). Its stage record says what the fetch hands
+  back: input entries at +0x78 (input register, used components, first
+  VGPR: v4, then four more for each next entry), their count at +0x118,
+  and at +0x220 the mask of those VGPRs plus v0 for `SV_VertexID` and v3
+  for `SV_InstanceID`. `anaconda_shader::input` reads that record and the
+  input signature, refusing by name any record that breaks a rule the
+  title's records held; the meaning of each field is inferred. Only tests
+  read it (vertex fetch 2a): compiled and unit tested, and the game census
+  counts its refusals, not run in the game.
 - **Vertex index.** `SV_VertexID` leaves out the draw's base vertex.
   Whether the console's index register includes it is not established: a
   draw with a base other than 0, or with instances, is refused until it

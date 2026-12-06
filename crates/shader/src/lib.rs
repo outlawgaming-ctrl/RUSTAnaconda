@@ -42,6 +42,7 @@
 pub mod container;
 mod draw;
 mod emit;
+pub mod input;
 mod provenance;
 mod rect;
 mod state;
