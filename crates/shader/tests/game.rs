@@ -5,7 +5,8 @@
 use anaconda_harness::require_game;
 use anaconda_pipeline::dxbc::{DXBC_TAG, PART_COUNT_AT};
 use anaconda_rdna::{Program, Wave};
-use anaconda_shader::container::{evidence_line, read};
+use anaconda_shader::container::{evidence_line, read, VERTEX_STAGE};
+use anaconda_shader::input::{signature, signature_differs};
 use anaconda_shader::{lower, lower_lane, survey, Stop};
 use anaconda_wave::launch::{CROSSES_UNLAUNCHED, MASK_AS_NUMBER};
 use anaconda_wave::Error;
@@ -21,6 +22,10 @@ fn every_shader_container_in_the_executables_reads_and_decodes() {
     let mut containers = 0;
     // The launch maps read (§9.9 step 8): taken, or refused by reason.
     let mut maps = std::collections::BTreeMap::<String, usize>::new();
+    // The vertex input census (vertex fetch 2a): each vertex shader's input
+    // record and signature, taken or refused by name, and the records that
+    // differ from their signature. A refusal says a rule of F1 is wrong.
+    let mut inputs = std::collections::BTreeMap::<&str, usize>::new();
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         if !path
@@ -77,8 +82,37 @@ fn every_shader_container_in_the_executables_reads_and_decodes() {
                 Err(why) => why.to_string(),
             };
             *maps.entry(map).or_default() += 1;
+            if shader.hardware_stage == VERTEX_STAGE {
+                let record = evidence.input_record();
+                let elements = match &evidence.isg1 {
+                    Ok(Some(isg1)) => Some(signature(isg1)),
+                    _ => None,
+                };
+                let outcomes = [
+                    match &record {
+                        Ok(Some(_)) => "record",
+                        Ok(None) => "no fetch",
+                        Err(why) => why.name(),
+                    },
+                    match &elements {
+                        Some(Ok(_)) => "signature",
+                        Some(Err(why)) => why.name(),
+                        None => "no signature",
+                    },
+                ];
+                for outcome in outcomes {
+                    *inputs.entry(outcome).or_default() += 1;
+                }
+                if let (Ok(record), Some(Ok(elements))) = (&record, &elements) {
+                    if signature_differs(record.as_ref(), elements) {
+                        *inputs.entry("SignatureDiffers").or_default() += 1;
+                    }
+                }
+            }
             containers += 1;
         }
     }
-    eprintln!("{containers} shader containers read; launch maps: {maps:?}");
+    eprintln!(
+        "{containers} shader containers read; launch maps: {maps:?}; vertex inputs: {inputs:?}"
+    );
 }

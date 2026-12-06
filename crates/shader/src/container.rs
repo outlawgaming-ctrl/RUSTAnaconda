@@ -29,7 +29,12 @@
 //! raw bytes, for the run log, until a game run shows their shape
 //! (shader-resources.md PR 3, Q7). Only the fields every shader seen agreed
 //! on with its own register use are read as values; the rest stay raw.
+//! A vertex record's input entries (+0x78, their count at +0x118) and the
+//! mask of the VGPRs its fetch hands back (+0x220) are read by
+//! [`Evidence::input_record`] ([`crate::input`], vertex fetch 2a); the
+//! fields' meaning is inferred, and only tests read them yet.
 
+use crate::input::{self, InputRecord, InputRefusal};
 use crate::{ColourTarget, DrawError, Launch, Linkage, Lowered, Stop, PARAMETERS_OUT};
 use anaconda_pipeline::dxbc::{self, PartError, DXBC_TAG};
 use anaconda_pipeline::launch::{self as sgprs, LaunchRefusal, StageMap};
@@ -125,7 +130,7 @@ const RECORD_STAGE_AT: u64 = 0x40;
 const USER_SGPRS_AT: u64 = 0x14;
 /// Where a stage record keeps its VGPR count, in the low half: one above
 /// the highest VGPR each shader seen used.
-const VGPRS_AT: u64 = 0x50;
+pub(crate) const VGPRS_AT: u64 = 0x50;
 /// The low byte and low half of a dword, and the shift to its high half.
 const LOW_BYTE: u32 = 0xff;
 const LOW_HALF: u32 = 0xffff;
@@ -153,6 +158,8 @@ pub const TABLE_ROW_DWORDS: usize = 5;
 // The launch map reads the user-SGPR table's rows by this length.
 const _: () = assert!(TABLE_ROW_DWORDS == sgprs::ROW_DWORDS);
 
+/// The hardware stage slot of every vertex shader seen.
+pub const VERTEX_STAGE: usize = 4;
 /// The hardware stage slot of every pixel shader seen.
 const PIXEL_STAGE: usize = 5;
 /// Where a pixel shader's record keeps how many dwords the runtime patches
@@ -247,6 +254,16 @@ impl Evidence {
     pub fn vgprs(&self) -> Result<u16, ContainerError> {
         let dword = u32_at(&self.record, VGPRS_AT, "VGPR count")?;
         Ok((dword & LOW_HALF) as u16)
+    }
+
+    /// A vertex shader's input record ([`input::input_record`]): none for a
+    /// shader with no fetch, or why it is not taken.
+    pub fn input_record(&self) -> Result<Option<InputRecord>, InputRefusal> {
+        // A record too short for its VGPR count is too short for its inputs.
+        let short = InputRefusal::Short {
+            len: self.record.len(),
+        };
+        input::input_record(&self.record, self.vgprs().map_err(|_| short)?)
     }
 }
 
@@ -811,7 +828,7 @@ fn slice<'a>(
         .ok_or(ContainerError::Truncated { what, offset, len })
 }
 
-fn u32_at(bytes: &[u8], offset: u64, what: &'static str) -> Result<u32, ContainerError> {
+pub(crate) fn u32_at(bytes: &[u8], offset: u64, what: &'static str) -> Result<u32, ContainerError> {
     let field = slice(bytes, offset, 4, what)?;
     Ok(u32::from_le_bytes(field.try_into().expect("four bytes")))
 }
