@@ -118,9 +118,11 @@ fn the_fetch_is_lowered_in_place_of_the_call_and_the_layout_holds_what_follows()
     assert!(text.contains("uint vertices = launch[LAUNCH_BUFFER_VERTICES];"));
     assert_eq!(
         text.matches("[loop]").count(),
-        3,
-        "a check with its dword loop, then the writes"
+        4,
+        "a check with its dword loop, then the writes with theirs"
     );
+    // Nothing is staged in an array indexed at run time.
+    assert!(!lowered.hlsl.contains("fetch_staged"));
 }
 
 #[test]
@@ -130,14 +132,16 @@ fn unsigned_bytes_are_written_as_they_are_without_the_table() {
     let lowered = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &fetch);
     let text = fetch_text(&lowered);
     let v = |reg| lowered.layout.first(Slot::Vgpr(reg)).unwrap();
-    for c in 0..4u8 {
-        let byte = format!(
-            "st({}u + lane, (fetch_staged[3u * HELD + lane] >> {}u) & 255u);",
-            v(8 + c),
-            u32::from(c) * 8
-        );
-        assert!(text.contains(&byte), "{byte}");
-    }
+    let to: Vec<String> = [4, 5, 6, 8, 9, 10, 11, 12, 13]
+        .iter()
+        .map(|&r| format!("{}u", v(r)))
+        .collect();
+    let to = format!("static const uint FETCH_TO[9] = {{ {} }};", to.join(", "));
+    assert!(lowered.hlsl.contains(&to), "{to}");
+    assert!(lowered
+        .hlsl
+        .contains("static const uint FETCH_KIND[9] = { 0u, 0u, 0u, 2u, 2u, 2u, 2u, 0u, 0u };"));
+    assert!(text.contains("st(FETCH_TO[k] + lane, FETCH_KIND[k] == 0u ? word : byte);"));
     assert!(!lowered.hlsl.contains("UNORM8"));
 }
 
@@ -155,29 +159,29 @@ fn the_fetch_reads_each_used_component_by_its_format() {
         .contains("static const uint FETCH_OFFSETS[6] = { 0u, 4u, 8u, 12u, 16u, 20u };"));
     assert!(text.contains("[loop] for (uint d = 0u; d < 6u; d++)"));
     assert!(text.contains(
-        "uint2 read = fetch_dword(vertex_base, at_vertex + FETCH_OFFSETS[d]);\nif (read.y == 0u)\n{\nrefused = 2u;"
+        "if (fetch_dword(vertex_base, at_vertex + FETCH_OFFSETS[d]).y == 0u)\n{\nrefused = 2u;"
     ));
-    // Floats are written as they are.
-    for (c, d) in [(0u8, 0), (1, 1), (2, 2)] {
-        let float = format!(
-            "st({}u + lane, fetch_staged[{d}u * HELD + lane]);",
-            v(4 + c)
-        );
-        assert!(text.contains(&float), "{float}");
+    // Each used component: its dword, VGPR, shift and kind (float, then
+    // the colour's normalised bytes through the table, then u, v).
+    let to: Vec<String> = [4, 5, 6, 8, 9, 10, 11, 12, 13]
+        .iter()
+        .map(|&r| format!("{}u", v(r)))
+        .collect();
+    for declared in [
+        "static const uint FETCH_AT[9] = { 0u, 4u, 8u, 12u, 12u, 12u, 12u, 16u, 20u };".to_string(),
+        format!("static const uint FETCH_TO[9] = {{ {} }};", to.join(", ")),
+        "static const uint FETCH_SHIFT[9] = { 0u, 0u, 0u, 0u, 8u, 16u, 24u, 0u, 0u };".to_string(),
+        "static const uint FETCH_KIND[9] = { 0u, 0u, 0u, 1u, 1u, 1u, 1u, 0u, 0u };".to_string(),
+    ] {
+        assert!(lowered.hlsl.contains(&declared), "{declared}");
     }
     assert!(text.contains(&format!(
-        "st({}u + lane, fetch_staged[5u * HELD + lane]);",
-        v(13)
+        "uint at_vertex = ld({}u + lane) * stride;",
+        v(VERTEX_INDEX)
     )));
-    // Normalised bytes: one dword, each byte through the table.
-    for c in 0..4u8 {
-        let byte = format!(
-            "st({}u + lane, UNORM8[(fetch_staged[3u * HELD + lane] >> {}u) & 255u]);",
-            v(8 + c),
-            u32::from(c) * 8
-        );
-        assert!(text.contains(&byte), "{byte}");
-    }
+    assert!(text.contains("uint word = fetch_dword(vertex_base, at_vertex + FETCH_AT[k]).x;"));
+    assert!(text.contains("uint byte = (word >> FETCH_SHIFT[k]) & 255u;"));
+    assert!(text.contains("st(FETCH_TO[k] + lane, FETCH_KIND[k] == 0u ? word : UNORM8[byte]);"));
     // The table is the interpreter's, bit for bit.
     let table = anaconda_wave::fetch::unorm8_table();
     let bits: Vec<String> = table.iter().map(|b| format!("{b:#x}u")).collect();
