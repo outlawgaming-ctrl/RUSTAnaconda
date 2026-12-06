@@ -257,6 +257,14 @@ impl Unresolved {
 pub static STATE_REFUSED: [AtomicU64; Refusal::KINDS] =
     [const { AtomicU64::new(0) }; Refusal::KINDS];
 
+/// List slots [`MARKED_REFUSED`] counts apart; a mark at a higher slot
+/// counts in the last entry.
+pub const MARKED_SLOTS: usize = 256;
+
+/// Draws refused as [`Unresolved::Marked`] in this process, by the list
+/// slot of the mark: which unrecorded list method drops the most draws.
+pub static MARKED_REFUSED: [AtomicU64; MARKED_SLOTS] = [const { AtomicU64::new(0) }; MARKED_SLOTS];
+
 /// [`Unresolved::State`], counting `why` in [`STATE_REFUSED`].
 fn state_refused(why: Refusal) -> Unresolved {
     STATE_REFUSED[why.kind()].fetch_add(1, Ordering::Relaxed);
@@ -602,9 +610,12 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
     for recording in lists {
         let mut bound = Bound::default();
         for (index, &command) in recording.commands().iter().enumerate() {
-            let marked = recording.marked_before(index).is_some();
+            let mark = recording.marked_before(index);
+            let marked = mark.is_some();
             match command {
                 Command::Draw { .. } | Command::DrawIndexed { .. } if marked => {
+                    let slot = mark.map_or(0, |slot| slot.min(MARKED_SLOTS - 1));
+                    MARKED_REFUSED[slot].fetch_add(1, Ordering::Relaxed);
                     executed.draws_refused.add(Unresolved::Marked)
                 }
                 Command::ClearRenderTarget { .. } if marked => {
@@ -1549,7 +1560,11 @@ mod tests {
         later.push(whole);
         later.push(Command::Dispatch { x: 1, y: 1, z: 1 });
         let mut host = Fake::default();
+        let counted = || MARKED_REFUSED[UNSERVED].load(Ordering::Relaxed);
+        let before = counted();
         let executed = replay(&[&later], &mut host);
+        // Other tests may count too, so only the rise is asserted.
+        assert!(counted() >= before + 2, "counted by the mark's slot");
         assert_eq!(executed.draws_refused.of(Unresolved::Marked), 2);
         assert_eq!(executed.clears_refused.of(Unresolved::Marked), 1);
         assert_eq!(executed.dispatches_refused.of(Unresolved::Marked), 1);
