@@ -985,7 +985,6 @@ fn check(
         .layout
         .launch(&Wave64::new(), region, buffer.as_ref());
     let after = run(lowered, &before, image, &launch, worlds.len());
-    let interp = std::time::Instant::now();
     assert_eq!(after.len(), before.len(), "{program:#x?}: states back");
 
     let tally = HatchTally::new();
@@ -1015,9 +1014,6 @@ fn check(
                 );
             }
         }
-    }
-    if fetching.is_some() {
-        eprintln!("DIAG interpret and compare {:.2?}", interp.elapsed());
     }
     assert_eq!(
         tally.get(Hatch::ShaderStopped),
