@@ -2,7 +2,8 @@
 //! `GameInputCreate` gives one `IGameInput` with one gamepad, read from the
 //! PC's first XInput controller, or from the keyboard while the title's
 //! window has focus (Enter A, Escape B, Tab Menu, Backspace View, the arrow
-//! keys the d-pad). Run 64: the title asks for connected gamepads with
+//! keys the d-pad), plus any presses `ANACONDA_INPUT_SCRIPT` names, which
+//! need no focus so runs stay in the background. Run 64: the title asks for connected gamepads with
 //! blocking enumeration and, told of none, waits at a full-screen pass for
 //! a controller press.
 //!
@@ -664,10 +665,81 @@ mod pad {
         (0x27, RIGHT), // Right
     ];
 
-    /// The controller and keyboard now.
+    /// One scripted press: buttons held from `from` to `to` seconds after
+    /// the title first created its input object.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) struct Press {
+        pub(super) buttons: u32,
+        pub(super) from: f32,
+        pub(super) to: f32,
+    }
+
+    /// `ANACONDA_INPUT_SCRIPT`: comma-separated `BUTTON@FROM-TO` (seconds),
+    /// such as `A@20-20.5,DOWN@25-26`. Buttons: A B MENU VIEW UP DOWN LEFT
+    /// RIGHT. An error names the first bad entry.
+    pub(super) fn script(text: &str) -> Result<Vec<Press>, String> {
+        text.split(',')
+            .map(str::trim)
+            .filter(|e| !e.is_empty())
+            .map(|entry| {
+                let bad = || format!("ANACONDA_INPUT_SCRIPT: bad entry {entry:?}");
+                let (name, span) = entry.split_once('@').ok_or_else(bad)?;
+                let (from, to) = span.split_once('-').ok_or_else(bad)?;
+                let buttons = match name.trim().to_ascii_uppercase().as_str() {
+                    "A" => A,
+                    "B" => B,
+                    "MENU" => MENU,
+                    "VIEW" => VIEW,
+                    "UP" => UP,
+                    "DOWN" => DOWN,
+                    "LEFT" => LEFT,
+                    "RIGHT" => RIGHT,
+                    _ => return Err(bad()),
+                };
+                let from: f32 = from.trim().parse().map_err(|_| bad())?;
+                let to: f32 = to.trim().parse().map_err(|_| bad())?;
+                if !(from >= 0.0 && to > from) {
+                    return Err(bad());
+                }
+                Ok(Press { buttons, from, to })
+            })
+            .collect()
+    }
+
+    /// The scripted buttons held at `seconds`.
+    pub(super) fn held(presses: &[Press], seconds: f32) -> u32 {
+        presses
+            .iter()
+            .filter(|p| p.from <= seconds && seconds < p.to)
+            .fold(0, |b, p| b | p.buttons)
+    }
+
+    /// The script, read once; an unreadable one is logged and ignored.
+    #[cfg(windows)]
+    fn scripted() -> u32 {
+        use std::sync::OnceLock;
+        static SCRIPT: OnceLock<Vec<Press>> = OnceLock::new();
+        let presses = SCRIPT.get_or_init(|| {
+            let text = anaconda_switch::Switches::from_env()
+                .ok()
+                .and_then(|s| s.text("ANACONDA_INPUT_SCRIPT").map(str::to_owned))
+                .unwrap_or_default();
+            script(&text).unwrap_or_else(|e| {
+                eprintln!("[input] {e}; no scripted presses");
+                Vec::new()
+            })
+        });
+        if presses.is_empty() {
+            return 0;
+        }
+        held(presses, super::since_create())
+    }
+
+    /// The controller, the keyboard and the script now.
     #[cfg(windows)]
     pub(super) fn sample() -> State {
         let mut state = os::controller().map_or_else(State::default, |g| from_xinput(&g));
+        state.buttons |= scripted();
         if os::focused() {
             for (key, button) in KEYS {
                 if os::key_down(key) {
@@ -768,12 +840,22 @@ mod pad {
     }
 }
 
+/// When the title first created its input object: scripted presses count
+/// from here.
+static CREATED: OnceLock<Instant> = OnceLock::new();
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn since_create() -> f32 {
+    CREATED.get_or_init(Instant::now).elapsed().as_secs_f32()
+}
+
 /// `GameInputCreate(gameInput)`: the one object, counted, as the device's
 /// description is a stand-in.
 extern "win64" fn game_input_create(out: *mut *const Input) -> u32 {
     if out.is_null() {
         return E_POINTER;
     }
+    CREATED.get_or_init(Instant::now);
     with_run(|r| r.hatches.add(Hatch::InputNotServed));
     // SAFETY: the title's out-pointer.
     unsafe { *out = &OBJECT };
@@ -934,6 +1016,20 @@ mod tests {
         );
         let heard = lock(&HEARD);
         assert_eq!(*heard, [(token, 0x1234, gamepad() as usize, CONNECTED, 0)]);
+    }
+
+    #[test]
+    fn a_script_holds_its_buttons_only_inside_their_spans() {
+        let presses = pad::script(" a@1-2, down@1.5-3 ,").unwrap();
+        assert_eq!(pad::held(&presses, 0.5), 0);
+        assert_eq!(pad::held(&presses, 1.0), pad::A);
+        assert_eq!(pad::held(&presses, 1.75), pad::A | pad::DOWN);
+        assert_eq!(pad::held(&presses, 2.0), pad::DOWN);
+        assert_eq!(pad::held(&presses, 3.0), 0);
+        assert!(pad::script("").unwrap().is_empty());
+        for bad in ["X@1-2", "A@2-1", "A1-2", "A@1", "A@-1-2"] {
+            assert!(pad::script(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
