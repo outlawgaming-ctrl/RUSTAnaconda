@@ -48,8 +48,9 @@ use super::{
 use crate::shaders::{title_bytes, title_writable};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::barrier::{
-    BarrierGroup, TextureBarrier, GROUPS_SERVED, GROUP_BYTES, TEXTURE_BARRIERS_MAX,
-    TEXTURE_BARRIER_BYTES, TEXTURE_GROUP,
+    buffer_resource, BarrierGroup, TextureBarrier, BUFFER_BARRIERS_MAX, BUFFER_BARRIER_BYTES,
+    BUFFER_GROUP, GROUPS_SERVED, GROUP_BYTES, TEXTURE_BARRIERS_MAX, TEXTURE_BARRIER_BYTES,
+    TEXTURE_GROUP,
 };
 use anaconda_memory::list::dump::Dumps;
 use anaconda_memory::list::target::{TargetView, ENTRY_BYTES};
@@ -1135,6 +1136,9 @@ fn barriers(on: bool, this: *const List, words: Words) -> u32 {
             return None;
         }
         let group = BarrierGroup::of(&title_bytes(at, GROUP_BYTES as u64)?)?;
+        if group.kind == BUFFER_GROUP {
+            return buffer_barriers(group);
+        }
         if group.kind != TEXTURE_GROUP {
             return None;
         }
@@ -1150,6 +1154,24 @@ fn barriers(on: bool, this: *const List, words: Words) -> u32 {
             host_object(barrier.resource, RESOURCE_KIND).then_some(())?;
         }
         Some(Command::Barrier(r.copy(&bytes).ok()?))
+    })
+}
+
+/// The command for a buffer `group` whose records each name a host
+/// resource object, counted `Hatch::BufferBarrierSkipped` once per record.
+fn buffer_barriers(group: BarrierGroup) -> Option<Command> {
+    let bytes = counted(
+        group.count,
+        BUFFER_BARRIERS_MAX,
+        BUFFER_BARRIER_BYTES,
+        group.records,
+    )?;
+    for record in bytes.chunks_exact(BUFFER_BARRIER_BYTES) {
+        host_object(buffer_resource(record)?, RESOURCE_KIND).then_some(())?;
+    }
+    with_run(|r| count(&r.hatches, Hatch::BufferBarrierSkipped, group.count.into()));
+    Some(Command::BufferBarrier {
+        records: group.count,
     })
 }
 
@@ -2535,6 +2557,48 @@ mod tests {
         g
     }
 
+    /// One buffer barrier record in the PC layout on `resource`.
+    fn buffer_record(resource: u64) -> Vec<u8> {
+        let mut r = vec![0; BUFFER_BARRIER_BYTES];
+        r[..16].copy_from_slice(&u32_bytes(&[0x1000, 0x40, 0x80, 0x8]));
+        r[16..24].copy_from_slice(&resource.to_le_bytes());
+        r[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+        r
+    }
+
+    #[test]
+    fn a_buffer_barrier_group_is_served_as_nothing() {
+        let l = list();
+        let records: Vec<u8> = (0..8)
+            .flat_map(|_| buffer_record(barrier_resource()))
+            .collect();
+        let eight = group(BUFFER_GROUP, 8, records.as_ptr() as usize);
+        assert_eq!(barriers(true, l, w(&[1, eight.as_ptr() as usize])), S_OK);
+        assert_eq!(commands(l), [Command::BufferBarrier { records: 8 }]);
+        assert_eq!(marked(l), (0, None));
+        // Not a barrier record replay applies.
+        // SAFETY: a list made by `list`.
+        assert_eq!(unsafe { &*l }.recording().barriers(), 0);
+        let null = buffer_record(0);
+        let plain = [0u8; 64];
+        let on_plain = buffer_record(plain.as_ptr() as u64);
+        let refused = [
+            group(BUFFER_GROUP, 0, records.as_ptr() as usize),
+            group(
+                BUFFER_GROUP,
+                BUFFER_BARRIERS_MAX + 1,
+                records.as_ptr() as usize,
+            ),
+            group(BUFFER_GROUP, 1, null.as_ptr() as usize),
+            group(BUFFER_GROUP, 1, on_plain.as_ptr() as usize),
+        ];
+        for g in &refused {
+            let l = list();
+            assert_eq!(barriers(true, l, w(&[1, g.as_ptr() as usize])), E_NOTIMPL);
+            assert_eq!(commands(l), [Command::LostBarrier]);
+        }
+    }
+
     #[test]
     fn a_texture_barrier_group_is_recorded_with_its_records() {
         let l = list();
@@ -2596,7 +2660,6 @@ mod tests {
             (0, one(&good), "no groups"),
             (2, one(&good), "two groups"),
             (1, group(0, 1, at(&good)), "a global group"),
-            (1, group(2, 1, at(&good)), "a buffer group"),
             (1, group(TEXTURE_GROUP, 0, at(&good)), "no records"),
             (
                 1,

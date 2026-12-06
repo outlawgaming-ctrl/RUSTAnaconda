@@ -429,6 +429,11 @@ pub enum Command {
     /// [`barrier::TEXTURE_BARRIER_BYTES`] each, copied at the call. It
     /// binds nothing and is not draw work: replay applies it in order.
     Barrier(Span),
+    /// Slot 146 with one buffer group of `records` records, each on a host
+    /// resource object: checked at the call and applied as nothing, since
+    /// the host keeps no state for title buffers
+    /// ([`barrier::BUFFER_GROUP`]). It binds nothing and is not draw work.
+    BufferBarrier { records: u32 },
     /// Slot 146 was called and not recorded (it also marks the list): a
     /// barrier on resources replay cannot name, so from here on no host
     /// resource is known to be in the state the title's barriers assume.
@@ -712,6 +717,7 @@ impl Bound {
             Command::ClearRenderTarget { .. }
             | Command::WriteValue { .. }
             | Command::Barrier(_)
+            | Command::BufferBarrier { .. }
             | Command::LostBarrier
             | Command::Draw { .. }
             | Command::DrawIndexed { .. }
