@@ -29,8 +29,8 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile3, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
     VirtualProtect, MEMORY_MAPPED_VIEW_ADDRESS, MEM_COMMIT, MEM_DECOMMIT, MEM_PRESERVE_PLACEHOLDER,
-    MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS,
-    PAGE_PROTECTION_FLAGS, PAGE_READWRITE, SEC_COMMIT,
+    MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_GUARD,
+    PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, PAGE_READWRITE, SEC_COMMIT,
 };
 use windows::Win32::System::Threading::GetCurrentProcess;
 
@@ -367,20 +367,16 @@ fn only_committed_readable_pages_are_readable() {
     // Into a reserved page on either side.
     assert!(!readable(base, 2 * page));
     assert!(!readable(base + 2 * page, 2 * page));
-    // A committed page the CPU may not read.
-    let mut old = PAGE_PROTECTION_FLAGS::default();
-    // SAFETY: the last committed page above.
-    unsafe {
-        VirtualProtect(
-            inside.wrapping_byte_add(PAGE),
-            PAGE,
-            PAGE_NOACCESS,
-            &mut old,
-        )
+    // A committed page the CPU may not read: a guard page, then one with
+    // no access. A query does not trip the guard.
+    let last = inside.wrapping_byte_add(PAGE);
+    for protection in [PAGE_READWRITE | PAGE_GUARD, PAGE_NOACCESS] {
+        let mut old = PAGE_PROTECTION_FLAGS::default();
+        // SAFETY: the last committed page above, which nothing reads.
+        unsafe { VirtualProtect(last, PAGE, protection, &mut old) }.unwrap();
+        assert!(!readable(base + page, 2 * page), "{protection:?}");
+        assert!(readable(base + page, page), "{protection:?}");
     }
-    .unwrap();
-    assert!(!readable(base + page, 2 * page));
-    assert!(readable(base + page, page));
     // A range past the top of the address space.
     assert!(!readable(u64::MAX - 1, 4));
     // SAFETY: the reserve made above, no longer used.

@@ -395,17 +395,13 @@ impl GpuMemory for TitleHeaps {
     }
 
     fn release(&self, address: u64, len: u64, free: &mut dyn FnMut() -> bool) -> bool {
-        // Most frees are of memory the GPU never held: no wait for it.
-        if self
-            .held
-            .lock()
-            .unwrap()
-            .map
-            .touched(address, len)
-            .is_empty()
-        {
+        let held = self.held.lock().unwrap();
+        if held.map.touched(address, len).is_empty() {
+            // Most frees are of memory the GPU never held: no wait for it,
+            // but `held` stays locked, so no commit maps the pages meanwhile.
             return free();
         }
+        drop(held);
         // Idle (no GPU work uses a heap) and `held` (no draw opens one
         // again) until the host has freed the pages.
         let _idle = self.idle();

@@ -294,7 +294,8 @@ impl AddressMap {
 pub enum Freed {
     /// None of its bytes go.
     Untouched,
-    /// Some go: the region stays, but nothing may stay open over it.
+    /// Some go, or a free inside it the host refuses: the region stays, but
+    /// nothing may stay open over it.
     Part,
     /// All of it goes.
     Whole,
@@ -302,7 +303,8 @@ pub enum Freed {
 
 /// What freeing the `len` bytes at `address` does to the committed
 /// `region`. `len` 0 frees the whole allocation that starts at `address`,
-/// as the host's `VirtualFree` takes a size of 0.
+/// as the host's `VirtualFree` takes a size of 0; inside a region the host
+/// refuses that, and it counts as [`Freed::Part`], which only closes it.
 pub fn freed(region: Range<u64>, address: u64, len: u64) -> Freed {
     if len == 0 {
         // Inside it, the host refuses such a free; closing over it is safe.
