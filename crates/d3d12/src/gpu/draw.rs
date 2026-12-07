@@ -1047,9 +1047,17 @@ fn compiled(hlsl: &str, profile: &'static str) -> Code {
 /// A compile worker's job: an entry, its profile, and where its code goes.
 type Job = (String, &'static str, Sender<Code>);
 
-/// The compile workers' queued jobs, shortest entry first, and the signal
-/// that wakes a worker when one is queued.
-type Jobs = (Mutex<CompileQueue<Job>>, Condvar);
+/// The compile workers' queued jobs, shortest entry first, with how many
+/// workers live to take them, and the signal that wakes a worker when one
+/// is queued.
+type Jobs = (Mutex<Queued>, Condvar);
+
+/// The queued jobs and the live workers, under one lock: a job is queued
+/// only while a worker lives to take it.
+struct Queued {
+    jobs: CompileQueue<Job>,
+    workers: usize,
+}
 
 /// Starts compiling `hlsl` for `profile` on a worker; its code comes on
 /// the receiver. Workers take the shortest queued entry first, so a small
@@ -1057,15 +1065,22 @@ type Jobs = (Mutex<CompileQueue<Job>>, Condvar);
 fn aside(hlsl: String, profile: &'static str) -> Receiver<Code> {
     static JOBS: OnceLock<Arc<Jobs>> = OnceLock::new();
     let jobs = JOBS.get_or_init(|| {
-        let jobs = Arc::new((Mutex::new(CompileQueue::new()), Condvar::new()));
+        let queued = Queued {
+            jobs: CompileQueue::new(),
+            workers: 0,
+        };
+        let jobs = Arc::new((Mutex::new(queued), Condvar::new()));
         // Half the cores: the title's own threads keep the rest.
         let workers = std::thread::available_parallelism().map_or(2, |n| n.get() / 2);
         for i in 0..workers.clamp(1, COMPILE_WORKERS_MAX) {
-            let jobs = jobs.clone();
+            // Counted before it starts, so its exit never counts below 0.
+            lock_queued(&jobs.0).workers += 1;
+            let worker = jobs.clone();
             let spawned = std::thread::Builder::new()
                 .name(format!("fxc {i}"))
-                .spawn(move || compile_worker(&jobs));
+                .spawn(move || compile_worker(&worker));
             if let Err(e) = spawned {
+                lock_queued(&jobs.0).workers -= 1;
                 eprintln!("[graphics] cannot start a compile worker: {e}");
             }
         }
@@ -1073,28 +1088,54 @@ fn aside(hlsl: String, profile: &'static str) -> Receiver<Code> {
     });
     let (done, code) = mpsc::channel();
     let (queue, queued) = &**jobs;
-    // A poisoned lock drops `done`: the receiver then says the worker
-    // stopped.
-    if let Ok(mut queue) = queue.lock() {
-        queue.push(hlsl.len(), (hlsl, profile, done));
+    // With no worker live (none started, or all stopped) `done` is
+    // dropped: the receiver then says the worker stopped.
+    let mut queue = lock_queued(queue);
+    if queue.workers > 0 {
+        queue.jobs.push(hlsl.len(), (hlsl, profile, done));
         queued.notify_one();
     }
     code
 }
 
+/// The compile queue's state, also after a worker panicked holding its
+/// lock: the queue and count are only changed whole under it.
+fn lock_queued(queue: &Mutex<Queued>) -> std::sync::MutexGuard<'_, Queued> {
+    queue
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// A compile worker: takes the shortest queued entry, blocking while none
-/// is queued, compiles it and sends its code, until the queue's lock is
-/// poisoned.
-fn compile_worker((queue, queued): &Jobs) {
-    loop {
-        let job = queue.lock().map_err(drop).and_then(|mut queue| loop {
-            if let Some(job) = queue.pop() {
-                break Ok(job);
+/// is queued, compiles it and sends its code. When it stops (a panic in
+/// the compiler) and was the last, the queued jobs are dropped, so their
+/// receivers say the worker stopped rather than wait for ever.
+fn compile_worker(jobs: &Jobs) {
+    struct Leaving<'a>(&'a Mutex<Queued>);
+    impl Drop for Leaving<'_> {
+        fn drop(&mut self) {
+            let mut queue = lock_queued(self.0);
+            queue.workers -= 1;
+            if queue.workers == 0 {
+                while queue.jobs.pop().is_some() {}
+                // Descriptions waiting on a dropped job try again.
+                FINISHED.fetch_add(1, Ordering::Release);
             }
-            queue = queued.wait(queue).map_err(drop)?;
-        });
-        let Ok((hlsl, profile, done)) = job else {
-            return;
+        }
+    }
+    let (queue, queued) = jobs;
+    let _leaving = Leaving(queue);
+    loop {
+        let (hlsl, profile, done) = {
+            let mut queue = lock_queued(queue);
+            loop {
+                if let Some(job) = queue.jobs.pop() {
+                    break job;
+                }
+                queue = queued
+                    .wait(queue)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
         };
         // The pipelines may be gone: nothing waits then.
         let _ = done.send(compiled(&hlsl, profile));
