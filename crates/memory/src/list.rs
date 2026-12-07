@@ -480,12 +480,17 @@ pub enum Command {
     /// draw work: the queue writes it at the execute
     /// ([`Recording::timestamps`]), replay skips it.
     Timestamp { address: u64 },
-    /// Slot 74, `(u64 address, 7, u64 value, stack 1)`: a wait until the
-    /// 64-bit value at `address` is at least `value` (7, greater or equal;
-    /// run 177's call site), recorded only when the title's CPU has
-    /// already written a value that meets it, so the wait is met and does
-    /// nothing. It binds nothing and is not draw work.
-    MetWait { address: u64, value: u64 },
+    /// Slot 72, `(u64 address, u32 value, 0x800, stack 0)`: `value` written
+    /// to the 8 bytes at `address` for another list's slot 74 wait on it
+    /// (run 186's lists). It binds nothing and is not draw work: the queue
+    /// writes it at the execute ([`Recording::signals`]), replay skips it.
+    Signal { address: u64, value: u64 },
+    /// Slot 74, `(u64 address, 7, u64 value, stack 0 or 1)`: a wait until
+    /// the 64-bit value at `address` is at least `value` (7, greater or
+    /// equal). The queue checks it at the execute and counts it when unmet,
+    /// as lists run in submit order on the CPU's view and cannot block
+    /// ([`Recording::waits`]). It binds nothing and is not draw work.
+    Wait { address: u64, value: u64 },
     /// Slot 146 was called and not recorded (it also marks the list): a
     /// barrier on resources replay cannot name, so from here on no host
     /// resource is known to be in the state the title's barriers assume.
@@ -625,6 +630,24 @@ impl Recording {
     pub fn timestamps(&self) -> impl Iterator<Item = u64> + '_ {
         self.commands.iter().filter_map(|c| match *c {
             Command::Timestamp { address } => Some(address),
+            _ => None,
+        })
+    }
+
+    /// The signals (slot 72's value form) as `(address, value)`, in call
+    /// order, whether or not they come after the mark.
+    pub fn signals(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.commands.iter().filter_map(|c| match *c {
+            Command::Signal { address, value } => Some((address, value)),
+            _ => None,
+        })
+    }
+
+    /// The waits (slot 74) as `(address, value)`, in call order, whether
+    /// or not they come after the mark.
+    pub fn waits(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.commands.iter().filter_map(|c| match *c {
+            Command::Wait { address, value } => Some((address, value)),
             _ => None,
         })
     }
@@ -806,7 +829,8 @@ impl Bound {
             | Command::BufferBarrier { .. }
             | Command::CopyBuffer(_)
             | Command::Timestamp { .. }
-            | Command::MetWait { .. }
+            | Command::Signal { .. }
+            | Command::Wait { .. }
             | Command::LostBarrier
             | Command::ComputeRootConstants { .. }
             | Command::Draw { .. }

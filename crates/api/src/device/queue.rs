@@ -186,6 +186,15 @@ fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Exec
         }
         hatches.add(Hatch::BufferCopyOnCpu);
     }
+    // shortcut: lists run on the CPU's view in submit order and cannot
+    // block, so an unmet wait only counts; order it on the host queue with
+    // a host fence (step 3).
+    for (address, value) in recordings.iter().flat_map(|r| r.waits()) {
+        let held = title_bytes(address, VALUE64_BYTES).and_then(|b| b.try_into().ok());
+        if held.map_or(true, |held| u64::from_le_bytes(held) < value) {
+            hatches.add(Hatch::GraphicsNotServed);
+        }
+    }
     let executed = gpu.execute(&recordings);
     // shortcut: the value is written when the list is submitted, not when
     // the host GPU reaches it; write it on the host queue's timeline once
@@ -206,11 +215,18 @@ fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Exec
         title_write(address, &host_ticks().to_le_bytes());
         hatches.add(Hatch::GraphicsNotServed);
     }
+    // shortcut: as the value writes; on the host queue's timeline (step 3).
+    for (address, value) in recordings.iter().flat_map(|r| r.signals()) {
+        title_write(address, &value.to_le_bytes());
+    }
     for recorded in &mut locked {
         recorded.mark_executed();
     }
     executed
 }
+
+/// The bytes a slot 74 wait reads and a slot 72 signal writes.
+const VALUE64_BYTES: u64 = 8;
 
 /// The host's clock in ticks of `GetTimestampFrequency`'s rate since the
 /// first call: a timestamp that only goes up.
@@ -427,6 +443,28 @@ mod tests {
         hand_over(&Fake::default(), &[first, second], &hatches);
         assert_eq!(dst, [1, 2, 1, 2], "the later list's copy wins");
         assert_eq!(hatches.get(Hatch::BufferCopyOnCpu), 2, "each copy");
+    }
+
+    #[test]
+    fn a_signal_meets_a_later_execute_s_wait_and_an_unmet_wait_counts() {
+        let mut slot = 0u64;
+        let at = &mut slot as *mut u64 as u64;
+        let wait = list(&[Command::Wait {
+            address: at,
+            value: 0x254,
+        }]);
+        let hatches = HatchTally::new();
+        hand_over(&Fake::default(), &[wait], &hatches);
+        assert_eq!(hatches.get(Hatch::GraphicsNotServed), 1, "unmet");
+        let signal = list(&[Command::Signal {
+            address: at,
+            value: 0x254,
+        }]);
+        hand_over(&Fake::default(), &[signal], &hatches);
+        // SAFETY: the slot outlives the test; the execute wrote it.
+        assert_eq!(unsafe { std::ptr::read_volatile(at as *const u64) }, 0x254);
+        hand_over(&Fake::default(), &[wait], &hatches);
+        assert_eq!(hatches.get(Hatch::GraphicsNotServed), 1, "now met");
     }
 
     #[test]
