@@ -2549,3 +2549,27 @@ compute, and drawn from what the waves exported.
    scratch test. WARP does not show the PC's driver takes unordered
    access on an opened heap. Not run in the game; memory traffic not
    measured with `anaconda-measure` (no game here).
+10. Built, evidence only (compute replay plan E): what step D needs, with
+   `ANACONDA_SHADER_SURVEY` off and under the caps above. The queue reads
+   eight descriptors of each logged dispatch's tables, not four, and each
+   shows its eight raw dwords beside the V# decode (`raw [...]`). Each
+   compute program's first lines add `compute program N: threads a group
+   ..., user SGPRs ..., user SGPR table ..., launch ...`, made or not. For
+   a logged dispatch the queue logs its compute root signature's
+   parameters once a root signature (`compute root signature R of a
+   logged dispatch: ...`), and an indirect one's values read at the
+   execute with its program and mark (`indirect dispatch argument of
+   program N at A: [x, y, z], gpu written ..., marked by ...`). The
+   refused indirect mesh dispatch line names the mesh pipeline's
+   description, graphics root signature, tables and constants, and the
+   tables read at the execute. Each logged unserved view creation
+   (device methods 17 to 21, 24 and 70; 17 and 70 newly logged, 256
+   calls each) adds `view creation by method M not served: ...`: its
+   resource objects' title addresses and bytes and its descriptor
+   handles' heap and index. The compute root view setters (list slots
+   41, 43, 45) were already logged and counted by C0. No refusal or count
+   changes. Proof: compiled and unit tested (the read and its line, the
+   launch line from containers built in the tests, the dispatch and mesh
+   picks under the replayer's caps, the mesh line, the heap index and
+   view line, the root signature line), and clippy-clean for a Windows
+   target. Not run in the game.

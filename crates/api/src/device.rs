@@ -425,6 +425,17 @@ fn not_served(
         let words = trace::words(&args);
         let line = trace::call_line(frame, KINDS[kind], n, this, &trace::thread(), &words);
         eprintln!("[graphics] {line} not served, callers {}", callers());
+        if kind == DEVICE_KIND {
+            let line = view::unserved_view_line(
+                n,
+                &args,
+                |id| view::host_resource(id).map(|r| (r.address, r.width())),
+                heap_slot,
+            );
+            if let Some(line) = line {
+                eprintln!("[graphics] frame {frame}: {line}");
+            }
+        }
         if kind == LIST_KIND && n == BARRIER {
             for line in trace::barrier_lines(args[0] as u32, args[1] as u64, trace::read) {
                 eprintln!("[graphics] frame {frame}: list {this:#x} method {n} {line}");
@@ -898,6 +909,16 @@ extern "win64" fn create_descriptor_heap(
         desc.address,
         desc.bytes
     );
+    remember_heap(
+        &mut HEAPS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        view::HeapSpan {
+            start,
+            count,
+            increment: descriptor_bytes(heap_type),
+        },
+    );
     let heap: &'static Heap = Box::leak(Box::new(Heap {
         object: Object::new(&VTABLES[HEAP_KIND]),
         desc: desc.desc,
@@ -906,6 +927,36 @@ extern "win64" fn create_descriptor_heap(
     // SAFETY: the title's out-pointer, not null.
     unsafe { *out = (heap as *const Heap).cast() };
     S_OK
+}
+
+/// Each descriptor heap made: its start, descriptor count and bytes a
+/// descriptor, so a logged descriptor handle can be named by its heap and
+/// index (compute replay plan E).
+// shortcut: a list for the process, scanned, capped at HEAPS_KEPT; enough
+// for the evidence logs, replace by the heap objects once views are served
+// (compute replay plan D).
+static HEAPS: Mutex<Vec<view::HeapSpan>> = Mutex::new(Vec::new());
+
+/// The most heaps [`HEAPS`] keeps; past it the oldest is dropped.
+const HEAPS_KEPT: usize = 256;
+
+/// Keeps `span` in `heaps`: a heap made again at the same start (title
+/// memory reused) replaces the old one, and past [`HEAPS_KEPT`] the oldest
+/// goes.
+fn remember_heap(heaps: &mut Vec<view::HeapSpan>, span: view::HeapSpan) {
+    heaps.retain(|heap| heap.start != span.start);
+    if heaps.len() >= HEAPS_KEPT {
+        heaps.remove(0);
+    }
+    heaps.push(span);
+}
+
+/// The heap start and descriptor index of `handle` in a heap made here.
+fn heap_slot(handle: u64) -> Option<(u64, u64)> {
+    let heaps = HEAPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    view::slot_in(&heaps, handle)
 }
 
 /// A heap method that returns a structure: the heap and the return
@@ -1266,6 +1317,18 @@ extern "win64" fn create_root_signature(
             layout: layout.ok(),
         },
     )
+}
+
+/// The layout of the root signature object `id` made here, `None` when it
+/// is not one or its blob was not read.
+fn root_layout_of(id: u64) -> Option<&'static RootLayout> {
+    let p = id as *const c_void;
+    // SAFETY: its vtable is the root signature's, so it is one made here,
+    // alive for the process.
+    is_kind(p, ROOT_SIGNATURE_KIND)
+        .then(|| unsafe { &*p.cast::<RootSignature>() })?
+        .layout
+        .as_ref()
 }
 
 /// The layout of the serialised root signature at `address`, or why it is
@@ -1817,15 +1880,23 @@ extern "win64" fn get_descriptor_handle_increment_size(
     increment(heap_type)
 }
 
-/// Bytes per descriptor of `heap_type`.
+/// Bytes per descriptor of `heap_type`, counting `GraphicsNotServed` for
+/// a heap type other than views and samplers.
 fn increment(heap_type: u32) -> u32 {
-    const SAMPLER: u32 = 1;
-    if heap_type == SAMPLER {
+    if heap_type != 0 && heap_type != SAMPLER_HEAP {
+        with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+    }
+    descriptor_bytes(heap_type)
+}
+
+/// The sampler descriptor heap type.
+const SAMPLER_HEAP: u32 = 1;
+
+/// Bytes per descriptor of `heap_type`, counting nothing: for logging.
+fn descriptor_bytes(heap_type: u32) -> u32 {
+    if heap_type == SAMPLER_HEAP {
         16
     } else {
-        if heap_type != 0 {
-            with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
-        }
         32
     }
 }
@@ -2066,6 +2137,26 @@ pub(crate) fn serve<'a>(table: &mut HostTable, dlls: impl IntoIterator<Item = &'
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_heap_made_again_at_its_start_replaces_the_old_and_the_list_is_capped() {
+        let span = |start, increment| view::HeapSpan {
+            start,
+            count: 4,
+            increment,
+        };
+        let mut heaps = Vec::new();
+        remember_heap(&mut heaps, span(0x1000, 32));
+        remember_heap(&mut heaps, span(0x1000, 16));
+        assert_eq!(heaps, [span(0x1000, 16)], "reused memory, newest kept");
+        assert_eq!(view::slot_in(&heaps, 0x1030), Some((0x1000, 3)));
+        for start in 0..HEAPS_KEPT as u64 {
+            remember_heap(&mut heaps, span(0x10_0000 + start * 0x100, 32));
+        }
+        assert_eq!(heaps.len(), HEAPS_KEPT);
+        assert!(!heaps.contains(&span(0x1000, 16)), "the oldest went");
+        assert_eq!((descriptor_bytes(1), descriptor_bytes(2)), (16, 32));
+    }
 
     pub(super) type Method = extern "win64" fn(
         *const Object,
@@ -2749,6 +2840,12 @@ mod tests {
             ),
             S_OK
         );
+        // The object keeps its layout, for a logged dispatch's line.
+        assert_eq!(
+            root_layout_of(out as u64).map(|l| l.to_string()),
+            Some("root signature 1.0 flags 0x0, 0 parameters: 0 static samplers:".into())
+        );
+        assert_eq!(root_layout_of(device as u64), None, "not a root signature");
         assert_eq!(
             root_layout(part.as_ptr() as u64, part.len() as u64).map(|l| l.to_string()),
             Ok("root signature 1.0 flags 0x0, 0 parameters: 0 static samplers:".into())

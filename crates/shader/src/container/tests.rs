@@ -1610,3 +1610,44 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
         )))
     );
 }
+
+#[test]
+fn a_compute_launch_line_says_the_threads_rows_and_launch_made_or_not() {
+    let program = [ENDPGM];
+    let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
+    let line = compute_launch_line(&compute_container(&program, &one_wave));
+    assert!(
+        line.starts_with("threads a group [64, 1, 1], user SGPRs 10, user SGPR table [["),
+        "{line}"
+    );
+    assert!(
+        line.ends_with("]], launch s[8:9] from root view 0"),
+        "{line}"
+    );
+    // Said even where the entry is refused: another group, a row not known.
+    let code = code(&program);
+    let (record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
+    let mut bad_row = tail.clone();
+    bad_row[..DWORD].copy_from_slice(&0x7fu32.to_le_bytes());
+    let shader = fssm_with(&[COMPUTE_TEST_SLOT], &record, &code, &bad_row);
+    let square = psv0(PSV0_INFO_SIZE, [8, 8, 1]);
+    let line = compute_launch_line(&container_with_psv0(&shader, &square));
+    assert!(
+        line.starts_with("threads a group [8, 8, 1], user SGPRs 10, "),
+        "{line}"
+    );
+    assert!(
+        line.ends_with(", launch not taken: row kind 0x7f, which is not known"),
+        "{line}"
+    );
+    let short = psv0(24, [64, 1, 1]);
+    let line = compute_launch_line(&container_with_psv0(&shader, &short));
+    assert!(
+        line.starts_with(
+            "threads a group not read (a PSV0 runtime info of 24 bytes, too short for the \
+             threads a group), "
+        ),
+        "{line}"
+    );
+    assert!(compute_launch_line(b"DXBC").starts_with("launch not read: "));
+}

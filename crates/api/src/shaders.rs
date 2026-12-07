@@ -43,8 +43,8 @@ use anaconda_pipeline::{
     MOST_SEMANTIC_BYTES, TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE,
 };
 use anaconda_shader::container::{
-    compute_entry, compute_line, draw_line, mesh_entry, pixel_entry, report, vertex_entry,
-    ComputeEntry, ComputeNotMade, DrawEntry, InputLayout, VertexInputs,
+    compute_entry, compute_launch_line, compute_line, draw_line, mesh_entry, pixel_entry, report,
+    vertex_entry, ComputeEntry, ComputeNotMade, DrawEntry, InputLayout, VertexInputs,
 };
 use anaconda_shader::input::{
     format_shape, highest_component, plan, Fetch, InputRecord, InputRefusal,
@@ -1294,7 +1294,10 @@ static COMPUTE_ENTRIES: Mutex<BTreeMap<usize, ComputeEntry>> = Mutex::new(BTreeM
 /// is lowered once a program (`anaconda_shader::container::compute_entry`,
 /// compute replay plan C3), with the lock free, and a made one is kept in
 /// [`COMPUTE_ENTRIES`] for the host (plan step C4); with it, at that first
-/// time, the line on it: what stops its waves, or why it is not made.
+/// time, the line on it: what stops its waves, or why it is not made; and
+/// a line on its launch (threads a group, user-SGPR rows, the launch map),
+/// made or not, so a run shows them without `ANACONDA_SHADER_SURVEY`
+/// (compute replay plan E).
 fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputeForm, Vec<String>) {
     first_seen_unlocked(&COMPUTE_FORMS, program, |&program| {
         let entry = compute_entry(code);
@@ -1310,7 +1313,8 @@ fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputeForm, Vec<Stri
             Err(ComputeNotMade::Undescribed(_)) => recorded::ComputeForm::Undescribed,
             Err(ComputeNotMade::GroupShared(_)) => recorded::ComputeForm::GroupShared,
         };
-        (form, vec![line])
+        let launch = format!("compute program {program}: {}", compute_launch_line(code));
+        (form, vec![line, launch])
     })
 }
 
@@ -2178,6 +2182,23 @@ pub(crate) mod tests {
         };
         assert_eq!(Described.compute(PROGRAM), Ok(program));
         assert!(Described.compute(PROGRAM).is_err(), "taken");
+    }
+
+    #[test]
+    fn a_compute_program_s_first_lines_say_its_entry_and_its_launch() {
+        // A number no other test gives, so this test sees the first lines.
+        let program = usize::MAX - 0xe;
+        let (form, lines) = compute_form(program, b"DXBC");
+        assert_eq!(form, recorded::ComputeForm::Undescribed);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let entry = format!("compute program {program}: compute entry undescribed: not read: ");
+        assert!(lines[0].starts_with(&entry), "{lines:?}");
+        let launch = format!("compute program {program}: launch not read: ");
+        assert!(lines[1].starts_with(&launch), "{lines:?}");
+        assert!(
+            compute_form(program, b"DXBC").1.is_empty(),
+            "once a program"
+        );
     }
 
     #[test]

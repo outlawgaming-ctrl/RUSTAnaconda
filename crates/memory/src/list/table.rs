@@ -7,31 +7,36 @@
 //! reads the first [`DESCRIPTORS_READ`] of each table a logged dispatch
 //! binds when its list is executed, as it reads an indirect mesh count,
 //! and keeps them on the recording ([`super::Recording::dispatch_tables`])
-//! for the dispatch's log line. Each descriptor's first four dwords are
-//! read as a buffer descriptor (V#), as a scalar load reads one
+//! for the dispatch's log line, each with its eight raw dwords (compute
+//! replay plan E: some slots hold small numbers, not V#s, and one program
+//! reads a slot as eight dwords). Each descriptor's first four dwords are
+//! also read as a buffer descriptor (V#), as a scalar load reads one
 //! ([`anaconda_wave::memory::scalar_descriptor`]); anything else is not a
 //! buffer. A buffer whose bytes overlap a buffer marked GPU-written, or an
 //! indirect mesh arguments buffer seen this run ([`WriteTargets`]), is a
 //! candidate for the pass that writes them. The read is unordered with the
 //! title's own writes: evidence only, never a dispatch's input.
 
-use super::replay::FirstDispatches;
+use super::replay::{shown_refusal, FirstDispatches, FirstMeshIndirects};
 use super::view::DESCRIPTOR_BYTES;
-use super::{u32_at, Bound, Command, WORD_BYTES};
+use super::{u32_at, Bound, Command, Recording, WORD_BYTES};
 use anaconda_wave::memory::scalar_descriptor;
 use std::collections::BTreeMap;
 use std::fmt;
 
-/// Descriptors read at the start of each table: as many as the draw
-/// tables' log reads (`TABLE_LOGGED_DWORDS` in anaconda-d3d12), enough for
-/// the first shaders' loads (run 122).
-pub const DESCRIPTORS_READ: usize = 4;
+/// Descriptors read at the start of each table: run 223/224 saw a compute
+/// program load its store target from slot 4 and read slot 2 as eight
+/// dwords (compute replay plan §13.1), so eight, past both.
+pub const DESCRIPTORS_READ: usize = 8;
 
 /// The bytes read of each table.
 pub const TABLE_READ_BYTES: u64 = (DESCRIPTORS_READ * DESCRIPTOR_BYTES) as u64;
 
 /// Dwords of a buffer descriptor (V#), at the start of a descriptor.
 const V_DWORDS: usize = 4;
+
+/// Dwords of one descriptor, all logged raw.
+pub const DESCRIPTOR_DWORDS: usize = DESCRIPTOR_BYTES / WORD_BYTES;
 
 /// Buffers seen this run that a compute pass may write: those marked
 /// GPU-written, and the indirect mesh arguments buffers, each by its title
@@ -127,7 +132,25 @@ impl fmt::Display for TableDescriptor {
     }
 }
 
-/// What the queue read of one compute root table a logged dispatch binds.
+/// One descriptor read from a table: its raw dwords, and what they decode
+/// to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadDescriptor {
+    /// All its dwords, as they were read.
+    pub raw: [u32; DESCRIPTOR_DWORDS],
+    /// Its first dwords read as a buffer descriptor.
+    pub decoded: TableDescriptor,
+}
+
+impl fmt::Display for ReadDescriptor {
+    /// The decode, then the raw dwords in hex without a prefix.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let raw: Vec<_> = self.raw.iter().map(|d| format!("{d:x}")).collect();
+        write!(f, "{} raw [{}]", self.decoded, raw.join(" "))
+    }
+}
+
+/// What the queue read of one root table a logged dispatch binds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableRead {
     /// The root parameter index.
@@ -136,7 +159,7 @@ pub struct TableRead {
     pub handle: u64,
     /// Its first [`DESCRIPTORS_READ`] descriptors, `None` when its bytes
     /// could not be read.
-    pub descriptors: Option<Vec<TableDescriptor>>,
+    pub descriptors: Option<Vec<ReadDescriptor>>,
 }
 
 impl TableRead {
@@ -149,9 +172,9 @@ impl TableRead {
                 .chunks_exact(DESCRIPTOR_BYTES)
                 .take(DESCRIPTORS_READ)
                 .map(|d| {
-                    let words =
-                        std::array::from_fn::<_, V_DWORDS, _>(|i| u32_at(d, i * WORD_BYTES));
-                    match scalar_descriptor(words) {
+                    let raw = std::array::from_fn(|i| u32_at(d, i * WORD_BYTES));
+                    let v_sharp = std::array::from_fn::<_, V_DWORDS, _>(|i| raw[i]);
+                    let decoded = match scalar_descriptor(v_sharp) {
                         Ok(buffer) => {
                             let bytes = buffer.bound.map_or(u64::from(u32::MAX), u64::from);
                             TableDescriptor::Buffer {
@@ -161,7 +184,8 @@ impl TableRead {
                             }
                         }
                         Err(_) => TableDescriptor::NotBuffer,
-                    }
+                    };
+                    ReadDescriptor { raw, decoded }
                 })
                 .collect()
         });
@@ -186,25 +210,75 @@ impl fmt::Display for TableRead {
     }
 }
 
-/// Each dispatch in `commands` that `first` takes for the log, by command
-/// index, with the compute root tables bound for it. A list in which no
-/// dispatch can be taken is not folded.
-pub fn logged_dispatch_tables(
-    commands: &[Command],
-    first: &mut FirstDispatches,
-) -> Vec<(usize, BTreeMap<u32, u64>)> {
+/// A dispatch the replayer logs, with what its list bound for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoggedDispatch {
+    /// Its command index.
+    pub index: usize,
+    /// The compute program bound, as [`Bound::compute_program`].
+    pub program: Option<usize>,
+    /// The compute root signature bound.
+    pub root_signature: Option<u64>,
+    /// The compute root tables bound, by root parameter index.
+    pub tables: BTreeMap<u32, u64>,
+    /// An indirect dispatch's arguments buffer object and offset.
+    pub indirect: Option<(u64, u64)>,
+}
+
+/// Each dispatch in `commands` that `first` takes for the log, with what
+/// its list bound for it. A list in which no dispatch can be taken is not
+/// folded.
+pub fn logged_dispatches(commands: &[Command], first: &mut FirstDispatches) -> Vec<LoggedDispatch> {
     if !any_dispatch_wanted(commands, first) {
         return Vec::new();
     }
     let mut bound = Bound::default();
     let mut taken = Vec::new();
     for (index, &command) in commands.iter().enumerate() {
-        let dispatch = matches!(
-            command,
-            Command::Dispatch { .. } | Command::DispatchIndirect { .. }
-        );
-        if dispatch && first.take_program(bound.compute_program()) {
-            taken.push((index, bound.compute_tables.clone()));
+        let indirect = match command {
+            Command::Dispatch { .. } => Some(None),
+            Command::DispatchIndirect { arguments, offset } => Some(Some((arguments, offset))),
+            _ => None,
+        };
+        if let Some(indirect) = indirect {
+            let program = bound.compute_program();
+            if first.take_program(program) {
+                taken.push(LoggedDispatch {
+                    index,
+                    program,
+                    root_signature: bound.compute_root_signature,
+                    tables: bound.compute_tables.clone(),
+                    indirect,
+                });
+            }
+        }
+        bound.apply(command);
+    }
+    taken
+}
+
+/// Each indirect mesh dispatch in `recording` that replay will show to the
+/// host as refused for its count ([`shown_refusal`], not after a mark) and
+/// that `first` takes for the log, by command index, with the graphics
+/// root tables bound for it: the replayer logs the same ones under the
+/// same caps (compute replay plan E). Read after the queue has kept the
+/// counts. Once `first` is full no list is folded.
+pub fn logged_mesh_indirects(
+    recording: &Recording,
+    first: &mut FirstMeshIndirects,
+) -> Vec<(usize, BTreeMap<u32, u64>)> {
+    if first.full() || recording.mesh_indirects().next().is_none() {
+        return Vec::new();
+    }
+    let mut bound = Bound::default();
+    let mut taken = Vec::new();
+    for (index, &command) in recording.commands().iter().enumerate() {
+        if let Command::DispatchMeshIndirect { buffer, .. } = command {
+            let shown = recording.marked_before(index).is_none()
+                && shown_refusal(recording.mesh_groups(index)).is_some();
+            if shown && first.take_buffer(buffer) {
+                taken.push((index, bound.graphics_tables.clone()));
+            }
         }
         bound.apply(command);
     }
@@ -271,32 +345,56 @@ mod tests {
         targets.add_mesh_arguments(0xd659c4000, 0x400);
         let mut image = vec![0u8; DESCRIPTOR_BYTES];
         image[12..16].copy_from_slice(&(2u32 << 30).to_le_bytes());
+        // A small number with no size, as run 223/224 read, and a slot
+        // whose last four dwords are set, read raw past the V#.
+        let mut number = vec![0u8; DESCRIPTOR_BYTES];
+        number[..4].copy_from_slice(&0x98u32.to_le_bytes());
+        let mut tail = v_sharp(0x4000, 0x10);
+        tail[16..].copy_from_slice(&[0x11, 0, 0, 0, 0x22, 0, 0, 0, 0x33, 0, 0, 0, 0x44, 0, 0, 0]);
+        let empty = vec![0; DESCRIPTOR_BYTES];
         let bytes = [
             v_sharp(0xd659c4000, 0x400),
             image,
             v_sharp(0x2000, 0x40),
-            vec![0; DESCRIPTOR_BYTES],
+            empty.clone(),
+            number,
+            tail,
+            empty.clone(),
+            empty,
             v_sharp(0x3000, 0x40),
         ]
         .concat();
         let read = TableRead::of(2, 0xabc0, Some(&bytes), &targets);
         let descriptors = read.descriptors.as_ref().unwrap();
-        assert_eq!(descriptors.len(), DESCRIPTORS_READ, "the first four only");
-        assert_eq!(descriptors[1], TableDescriptor::NotBuffer);
+        assert_eq!(descriptors.len(), DESCRIPTORS_READ, "the first eight only");
+        assert_eq!(descriptors[1].decoded, TableDescriptor::NotBuffer);
+        assert_eq!(
+            descriptors[5].raw,
+            [0x4000, 0, 0x10, RAW_BOUNDED, 0x11, 0x22, 0x33, 0x44]
+        );
+        let zero = "0x0+0x0 raw [0 0 0 0 0 0 0 0]";
         assert_eq!(
             read.to_string(),
-            "2 at 0xabc0: [0xd659c4000+0x400 writes candidate (mesh arguments), not a buffer, \
-             0x2000+0x40, 0x0+0x0]"
+            format!(
+                "2 at 0xabc0: [0xd659c4000+0x400 writes candidate (mesh arguments) \
+                 raw [659c4000 d 400 {raw:x} 0 0 0 0], \
+                 not a buffer raw [0 0 0 80000000 0 0 0 0], \
+                 0x2000+0x40 raw [2000 0 40 {raw:x} 0 0 0 0], {zero}, \
+                 0x98+0x0 raw [98 0 0 0 0 0 0 0], \
+                 0x4000+0x10 raw [4000 0 10 {raw:x} 11 22 33 44], {zero}, {zero}]",
+                raw = RAW_BOUNDED
+            )
         );
         let unread = TableRead::of(0, 0x10, None, &targets);
         assert_eq!(unread.to_string(), "0 at 0x10: unread");
     }
 
     #[test]
-    fn logged_dispatches_take_their_tables_under_the_program_cap() {
+    fn logged_dispatches_take_their_binds_under_the_program_cap() {
         let mut first = FirstDispatches::default();
         let mut commands = vec![
             compute(4),
+            Command::ComputeRootSignature(0xf00),
             Command::ComputeRootTable {
                 index: 1,
                 handle: 0xabc0,
@@ -307,25 +405,76 @@ mod tests {
             Command::Dispatch { x: 1, y: 1, z: 1 },
             dispatches,
         ));
-        let taken = logged_dispatch_tables(&commands, &mut first);
-        let tables = BTreeMap::from([(1, 0xabc0)]);
-        let expected: Vec<_> = (2..2 + DISPATCHES_LOGGED_EACH as usize)
-            .map(|index| (index, tables.clone()))
+        let taken = logged_dispatches(&commands, &mut first);
+        let expected: Vec<_> = (3..3 + DISPATCHES_LOGGED_EACH as usize)
+            .map(|index| LoggedDispatch {
+                index,
+                program: Some(4),
+                root_signature: Some(0xf00),
+                tables: BTreeMap::from([(1, 0xabc0)]),
+                indirect: None,
+            })
             .collect();
         assert_eq!(taken, expected, "the first of program 4 only");
         assert!(
-            logged_dispatch_tables(&commands, &mut first).is_empty(),
+            logged_dispatches(&commands, &mut first).is_empty(),
             "nothing more of a program past its cap"
         );
         // A dispatch under no program has a cap of its own.
         let bare = [Command::DispatchIndirect {
             arguments: 0x10,
-            offset: 0,
+            offset: 0x20,
         }];
         assert_eq!(
-            logged_dispatch_tables(&bare, &mut first),
-            [(0, BTreeMap::new())]
+            logged_dispatches(&bare, &mut first),
+            [LoggedDispatch {
+                index: 0,
+                program: None,
+                root_signature: None,
+                tables: BTreeMap::new(),
+                indirect: Some((0x10, 0x20)),
+            }]
         );
+    }
+
+    #[test]
+    fn logged_mesh_indirects_are_the_ones_replay_shows_under_its_caps() {
+        use crate::list::replay::{Unresolved, MESH_INDIRECTS_LOGGED_EACH_BUFFER};
+        let mesh = |buffer| Command::DispatchMeshIndirect {
+            arguments: 0x10,
+            offset: 0,
+            buffer,
+        };
+        let table = |handle| Command::GraphicsRootTable { index: 2, handle };
+        let mut r = Recording::new();
+        r.push(table(0xa0));
+        r.push(mesh(0x1000)); // 1: not read: shown
+        r.push(mesh(0x1000)); // 2: GPU-written: shown
+        r.push(table(0xb0));
+        r.push(mesh(0x1000)); // 4: a count read: made, not shown
+        r.push(mesh(0x2000)); // 5: shown
+        r.mark(0x29);
+        r.push(mesh(0x3000)); // 6: after the mark: refused as marked
+        r.set_mesh_groups(vec![
+            (2, Err(Unresolved::MeshIndirectGpuWritten)),
+            (4, Ok([1, 1, 1])),
+            (5, Err(Unresolved::MeshIndirect)),
+        ]);
+        let mut first = FirstMeshIndirects::new();
+        let at = |handle| BTreeMap::from([(2, handle)]);
+        assert_eq!(
+            logged_mesh_indirects(&r, &mut first),
+            [(1, at(0xa0)), (2, at(0xa0)), (5, at(0xb0))]
+        );
+        // The buffer's cap, then the run's: nothing more is folded.
+        let more = MESH_INDIRECTS_LOGGED_EACH_BUFFER as usize - 2;
+        assert_eq!(logged_mesh_indirects(&r, &mut first).len(), more + 1);
+        let mut buffer = 1 << 32;
+        while !first.full() {
+            first.take_buffer(buffer);
+            buffer += 1 << 32;
+        }
+        assert!(logged_mesh_indirects(&r, &mut first).is_empty());
     }
 
     #[test]

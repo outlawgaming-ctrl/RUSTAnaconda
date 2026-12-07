@@ -1110,12 +1110,7 @@ pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
     use anaconda_wave::compute::GROUP_THREADS;
     let undescribed = ComputeNotMade::Undescribed;
     let shader = read(container).map_err(|e| undescribed(format!("not read: {e}")))?;
-    let threads = match &shader.evidence.psv0 {
-        Ok(Some(psv0)) => group_threads(psv0),
-        Ok(None) => Err("no PSV0 part".to_string()),
-        Err(e) => Err(format!("PSV0 not read: {e}")),
-    }
-    .map_err(undescribed)?;
+    let threads = evidence_threads(&shader.evidence).map_err(undescribed)?;
     // Checked: three u32 counts from the title can overflow a u64 product.
     let total = threads
         .iter()
@@ -1156,6 +1151,50 @@ pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
         launch,
         wave_dwords: lowered.layout.wave_dwords(),
     })
+}
+
+/// The threads a group `evidence`'s `PSV0` part holds ([`group_threads`]),
+/// or why they are not read.
+fn evidence_threads(evidence: &Evidence) -> Result<[u32; 3], String> {
+    match &evidence.psv0 {
+        Ok(Some(psv0)) => group_threads(psv0),
+        Ok(None) => Err("no PSV0 part".to_string()),
+        Err(e) => Err(format!("PSV0 not read: {e}")),
+    }
+}
+
+/// One line on what a compute program's `container` says of its launch,
+/// whether its entry is made or not (compute replay plan E): its threads
+/// a group, its user SGPRs and user-SGPR table rows, and the launch SGPRs
+/// they fill or why they are not taken. Evidence for the launch rows a
+/// compute program needs, without `ANACONDA_SHADER_SURVEY`.
+pub fn compute_launch_line(container: &[u8]) -> String {
+    let shader = match read(container) {
+        Ok(shader) => shader,
+        Err(e) => return format!("launch not read: {e}"),
+    };
+    let evidence = &shader.evidence;
+    let threads = match evidence_threads(evidence) {
+        Ok(threads) => format!("{threads:?}"),
+        Err(why) => format!("not read ({why})"),
+    };
+    let user_sgprs = match evidence.user_sgprs() {
+        Ok(n) => n.to_string(),
+        Err(e) => format!("not read ({e})"),
+    };
+    let rows = match &evidence.user_sgpr_table {
+        Ok(rows) => format!("{rows:08x?}"),
+        Err(e) => format!("not read ({e})"),
+    };
+    let launch = match evidence.launch_sgprs() {
+        Ok(map) if map.sources.is_empty() => "launch no SGPRs".to_string(),
+        Ok(map) => {
+            let sources: Vec<_> = map.sources.iter().map(ToString::to_string).collect();
+            format!("launch {}", sources.join(", "))
+        }
+        Err(why) => format!("launch not taken: {why}"),
+    };
+    format!("threads a group {threads}, user SGPRs {user_sgprs}, user SGPR table {rows}, {launch}")
 }
 
 /// One line on [`compute_entry`]'s `entry`: made and what in its program
