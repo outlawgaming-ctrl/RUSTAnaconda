@@ -489,7 +489,8 @@ fn the_mesh_program_is_lowered_and_hands_on_its_two_triangles() {
     use anaconda_wave::mesh::{assemble, Meshlet, COUNTS};
     use corpus::mesh::{interpreted, memory, request, MESH_GROUP};
 
-    let source = include_str!("corpus/mesh.rs");
+    // A Windows checkout may end its lines with CR LF.
+    let source = include_str!("corpus/mesh.rs").replace('\r', "");
     let mut at = 0;
     while at < MESH_GROUP.len() {
         let (instruction, dwords) = decode(MESH_GROUP, at).unwrap();
