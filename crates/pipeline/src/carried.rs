@@ -233,7 +233,7 @@ pub fn carried(pipeline: &Pipeline<'_>) -> Result<Carried, String> {
             _ => {}
         }
     }
-    let mut carried = Carried {
+    let carried = Carried {
         blend: blend.ok_or("no blend record")?,
         sample_mask: sample_mask.ok_or("no sample mask record")?,
         rasterizer: rasterizer.ok_or("no rasterizer record")?,
@@ -250,27 +250,24 @@ pub fn carried(pipeline: &Pipeline<'_>) -> Result<Carried, String> {
     if topology == TOPOLOGY_RECTANGLE && cull_mode != CULL_NONE {
         return Err(format!("rectangle with cull mode {cull_mode}"));
     }
-    carried.depth_stencil = with_depth_format(&carried.depth_stencil, depth_format)?;
+    with_depth_format(&carried.depth_stencil, depth_format)?;
     Ok(carried)
 }
 
-/// `depth_stencil` testing a depth target of the DXGI `format`, which is
-/// a depth format or none. With none there is no depth target, so the
-/// console tests nothing (run 213: 33 pipelines test with none), and
-/// neither does the host.
-fn with_depth_format(depth_stencil: &DepthStencil, format: u32) -> Result<DepthStencil, String> {
+/// Whether `depth_stencil` can test a depth target of the DXGI `format`:
+/// a depth format, and one named at all when depth or stencil is tested.
+/// Drawing those with the tests off made run 215 a quarter slower (frame
+/// 3040 against 4000), so whether the console binds a depth target to them
+/// is to be read first.
+fn with_depth_format(depth_stencil: &DepthStencil, format: u32) -> Result<(), String> {
     if format == NO_DEPTH_FORMAT {
-        return Ok(DepthStencil {
-            depth: false,
-            stencil: false,
-            depth_bounds_test: false,
-            ..*depth_stencil
-        });
-    }
-    if !DEPTH_FORMATS.contains(&format) {
+        if depth_stencil.depth || depth_stencil.stencil || depth_stencil.depth_bounds_test {
+            return Err("a depth or stencil test with no depth format".into());
+        }
+    } else if !DEPTH_FORMATS.contains(&format) {
         return Err(format!("depth format {format}, not a depth format"));
     }
-    Ok(*depth_stencil)
+    Ok(())
 }
 
 /// `blend`, every target checked, even those past the render target
@@ -669,7 +666,7 @@ mod tests {
     }
 
     #[test]
-    fn a_depth_format_is_a_depth_format_and_none_tests_nothing() {
+    fn a_depth_format_is_a_depth_format_and_named_for_a_depth_test() {
         for format in DEPTH_FORMATS {
             let named = Subobject::DepthStencilFormat(format);
             assert!(carried(&pipeline(vec![named])).is_ok(), "{format}");
@@ -681,6 +678,10 @@ mod tests {
             "depth format 41, not a depth format"
         );
         let none = Subobject::DepthStencilFormat(NO_DEPTH_FORMAT);
+        assert_eq!(
+            refusal(none.clone()),
+            "a depth or stencil test with no depth format"
+        );
         let tests = [
             (true, false, false),
             (false, true, false),
@@ -698,8 +699,10 @@ mod tests {
                     };
                 }
             }
-            let carried = carried(&tested).unwrap().depth_stencil;
-            assert!(!(carried.depth || carried.stencil || carried.depth_bounds_test));
+            assert_eq!(
+                carried(&tested),
+                Err("a depth or stencil test with no depth format".to_string())
+            );
         }
         // No test needs no depth target.
         let mut untested = pipeline(vec![none]);
