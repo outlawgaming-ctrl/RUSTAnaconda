@@ -6,6 +6,7 @@
 
 use super::blit::{blob_bytes, blob_text};
 use super::replay::{Pipeline, WavesPipeline};
+use crate::compile_queue::CompileQueue;
 use anaconda_memory::list::replay::Unresolved;
 use anaconda_memory::list::resolve::DrawFacts;
 use anaconda_memory::{Descriptions, DrawPipeline};
@@ -20,7 +21,7 @@ use std::collections::HashMap;
 use std::ffi::{c_void, CString};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 use windows::core::{Interface, PCSTR};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
@@ -645,9 +646,12 @@ pub struct ComputeFacts {
 enum Computed {
     /// Made, or why not (logged once).
     Made(Result<(ID3D12PipelineState, Arc<ComputeFacts>), ()>),
-    /// Its entry's HLSL, compiling aside, with the [`FINISHED`] count it
-    /// was last tried at.
-    Aside(String, Arc<ComputeFacts>, usize),
+    /// Its entry's HLSL, asked for and not tried yet.
+    Entry(String, Arc<ComputeFacts>),
+    /// Its entry compiling aside: where its code comes. The worker holds
+    /// the entry's text, so a dispatch that finds it still compiling
+    /// neither copies nor hashes it.
+    Aside(Receiver<Code>, Arc<ComputeFacts>),
 }
 
 impl DrawPipelines {
@@ -804,8 +808,7 @@ impl DrawPipelines {
                         wave_dwords: entry.wave_dwords,
                         stop_names: Arc::new([entry.stop_names, Vec::new()]),
                     };
-                    // Never tried: the first count read differs.
-                    Computed::Aside(entry.hlsl, Arc::new(facts), usize::MAX)
+                    Computed::Entry(entry.hlsl, Arc::new(facts))
                 }
                 Err(e) => {
                     eprintln!("[graphics] compute program {program}: no host pipeline: {e}");
@@ -829,44 +832,47 @@ impl DrawPipelines {
             Ok(root) => root.clone(),
             Err(_) => return (computed, Err(Unresolved::PipelineNotMade)),
         };
-        let pipeline = |state, waited| Pipeline {
-            state,
-            root: root.clone(),
-            waited,
-            waves: None,
-        };
-        let (hlsl, facts, tried) = match computed {
+        let (done, facts) = match computed {
             Computed::Made(Ok((state, facts))) => {
-                let made = Ok((pipeline(state.clone(), false), facts.clone()));
+                let made = Ok((compute_pipeline_of(&state, root, false), facts.clone()));
                 return (Computed::Made(Ok((state, facts))), made);
             }
             Computed::Made(Err(())) => {
                 return (computed, Err(Unresolved::PipelineNotMade));
             }
-            Computed::Aside(hlsl, facts, tried) => (hlsl, facts, tried),
+            Computed::Entry(hlsl, facts) if !self.aside => {
+                let code = self.code(&hlsl, PROFILE, true).expect("waited for");
+                return self.compute_from(program, root, code, facts);
+            }
+            Computed::Entry(hlsl, facts) => (aside(hlsl, PROFILE), facts),
+            Computed::Aside(done, facts) => (done, facts),
         };
-        // Read before the entry is tried: one finishing meanwhile is then
-        // tried at the next dispatch.
-        let finished = FINISHED.load(Ordering::Acquire);
-        if self.aside && finished == tried {
-            return (
-                Computed::Aside(hlsl, facts, tried),
-                Err(Unresolved::PipelineCompiling),
-            );
-        }
-        let made = match self.code(&hlsl, PROFILE, !self.aside) {
-            None => {
+        let code = match done.try_recv() {
+            Ok(code) => code,
+            Err(TryRecvError::Empty) => {
                 return (
-                    Computed::Aside(hlsl, facts, finished),
+                    Computed::Aside(done, facts),
                     Err(Unresolved::PipelineCompiling),
                 )
             }
-            Some(code) => code.and_then(|cs| compute_pipeline(&self.device, &root, &cs)),
+            Err(TryRecvError::Disconnected) => Err("the compile worker stopped".into()),
         };
-        match made {
+        self.compute_from(program, root, code, facts)
+    }
+
+    /// What compute program `program` comes to from its entry's `code`,
+    /// logged: its pipeline, made now over `root`, or why there is none.
+    fn compute_from(
+        &self,
+        program: usize,
+        root: ID3D12RootSignature,
+        code: Code,
+        facts: Arc<ComputeFacts>,
+    ) -> (Computed, Result<(Pipeline, Arc<ComputeFacts>), Unresolved>) {
+        match code.and_then(|cs| compute_pipeline(&self.device, &root, &cs)) {
             Ok(state) => {
                 eprintln!("[graphics] compute program {program}: host pipeline made");
-                let made = Ok((pipeline(state.clone(), true), facts.clone()));
+                let made = Ok((compute_pipeline_of(&state, root, true), facts.clone()));
                 (Computed::Made(Ok((state, facts))), made)
             }
             Err(e) => {
@@ -996,6 +1002,21 @@ impl DrawPipelines {
     }
 }
 
+/// The pipeline a dispatch is made with: compute pipeline `state` over
+/// `root`, and whether this dispatch waited for it to be made.
+fn compute_pipeline_of(
+    state: &ID3D12PipelineState,
+    root: ID3D12RootSignature,
+    waited: bool,
+) -> Pipeline {
+    Pipeline {
+        state: state.clone(),
+        root,
+        waited,
+        waves: None,
+    }
+}
+
 /// What `p` makes a pipeline from.
 fn key(p: &DrawPipeline<'_>) -> PipelineKey {
     (
@@ -1023,48 +1044,62 @@ fn compiled(hlsl: &str, profile: &'static str) -> Code {
         .map_err(|e| format!("the {profile} entry does not compile: {e}"))
 }
 
-/// The compile workers' job queue: an entry, its profile, and where its
-/// code goes.
+/// A compile worker's job: an entry, its profile, and where its code goes.
 type Job = (String, &'static str, Sender<Code>);
 
+/// The compile workers' queued jobs, shortest entry first, and the signal
+/// that wakes a worker when one is queued.
+type Jobs = (Mutex<CompileQueue<Job>>, Condvar);
+
 /// Starts compiling `hlsl` for `profile` on a worker; its code comes on
-/// the receiver.
+/// the receiver. Workers take the shortest queued entry first, so a small
+/// entry does not wait behind every large one queued before it.
 fn aside(hlsl: String, profile: &'static str) -> Receiver<Code> {
-    static JOBS: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
+    static JOBS: OnceLock<Arc<Jobs>> = OnceLock::new();
     let jobs = JOBS.get_or_init(|| {
-        let (send, take) = mpsc::channel::<Job>();
-        let take = Arc::new(Mutex::new(take));
+        let jobs = Arc::new((Mutex::new(CompileQueue::new()), Condvar::new()));
         // Half the cores: the title's own threads keep the rest.
         let workers = std::thread::available_parallelism().map_or(2, |n| n.get() / 2);
         for i in 0..workers.clamp(1, COMPILE_WORKERS_MAX) {
-            let take = take.clone();
-            let spawned =
-                std::thread::Builder::new()
-                    .name(format!("fxc {i}"))
-                    .spawn(move || loop {
-                        let job = take
-                            .lock()
-                            .map_err(drop)
-                            .and_then(|t| t.recv().map_err(drop));
-                        let Ok((hlsl, profile, done)) = job else {
-                            return;
-                        };
-                        // The pipelines may be gone: nothing waits then.
-                        let _ = done.send(compiled(&hlsl, profile));
-                        FINISHED.fetch_add(1, Ordering::Release);
-                    });
+            let jobs = jobs.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("fxc {i}"))
+                .spawn(move || compile_worker(&jobs));
             if let Err(e) = spawned {
                 eprintln!("[graphics] cannot start a compile worker: {e}");
             }
         }
-        Mutex::new(send)
+        jobs
     });
     let (done, code) = mpsc::channel();
-    // A failed send drops `done`: the receiver then says the worker stopped.
-    if let Ok(jobs) = jobs.lock() {
-        let _ = jobs.send((hlsl, profile, done));
+    let (queue, queued) = &**jobs;
+    // A poisoned lock drops `done`: the receiver then says the worker
+    // stopped.
+    if let Ok(mut queue) = queue.lock() {
+        queue.push(hlsl.len(), (hlsl, profile, done));
+        queued.notify_one();
     }
     code
+}
+
+/// A compile worker: takes the shortest queued entry, blocking while none
+/// is queued, compiles it and sends its code, until the queue's lock is
+/// poisoned.
+fn compile_worker((queue, queued): &Jobs) {
+    loop {
+        let job = queue.lock().map_err(drop).and_then(|mut queue| loop {
+            if let Some(job) = queue.pop() {
+                break Ok(job);
+            }
+            queue = queued.wait(queue).map_err(drop)?;
+        });
+        let Ok((hlsl, profile, done)) = job else {
+            return;
+        };
+        // The pipelines may be gone: nothing waits then.
+        let _ = done.send(compiled(&hlsl, profile));
+        FINISHED.fetch_add(1, Ordering::Release);
+    }
 }
 
 /// The most compile workers: FXC holds a core each for seconds.
