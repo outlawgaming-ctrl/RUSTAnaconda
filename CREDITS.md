@@ -282,6 +282,22 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   finds nothing). Where a description gives no rule, the interpreter's
   choice is its own and not checked on hardware: `V_BFE_I32` with a field
   that runs past bit 31 fills from bit 31.
+- Use, for the scalar batch (`scalar.rs`, `prelude.hlsl`): the
+  descriptions of `S_BREV_B32`, `S_MUL_HI_U32`, `S_MUL_HI_I32`,
+  `S_MIN_U32`, `S_MAX_U32`, `S_MIN_I32`, `S_MAX_I32`, `S_ADDK_I32`,
+  `S_BFE_I32` and `S_WAITCNT_VMCNT`, `_EXPCNT`, `_LGKMCNT` and `_VSCNT`,
+  and their operand lists, were read as the rule of each: the minimum and
+  maximum set SCC when the first source is the one selected; the
+  reversal and the high products name no SCC output and leave it; the
+  counter waits read their SDST operand and write nothing. Where a
+  description gives no rule, the interpreter's choice is its own and not
+  checked on hardware or against the guide below: equal sources of a
+  minimum or maximum select the second, so SCC is clear; `S_ADDK_I32`'s
+  "carry-out" SCC is the signed overflow, as the same words for
+  `S_ADD_I32` are already run; `S_BFE_I32` takes its offset and width
+  from the bits `S_BFE_U32` does and gives 0 for a width of 0; and a
+  signed field that runs past bit 31 is refused
+  (`scalar::SIGNED_FIELD_END`), as is a width of 32 or more.
 - Use, for the provenance pass of `crates/shader` (`provenance.rs`): the
   value of `HW_REG_MODE` in the SIMM16 ID field (1); that
   `S_SETREG_IMM32_B32` writes the low bits of its literal; which scalar
