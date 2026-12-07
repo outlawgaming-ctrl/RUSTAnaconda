@@ -1197,8 +1197,10 @@ fn value_written(on: bool, this: *const List, words: Words) -> u32 {
 
 handler!(
     /// Slot 72, a timestamp written to the 8 bytes at an address, `(u64
-    /// address, 0, 0, stack 1)`: the call site's one form (run 177). The
-    /// queue writes it at the execute (the `queue` module).
+    /// address, 0, 0, stack 1)` (run 177), or a value written there for
+    /// another list's slot 74 wait, `(u64 address, u32 value, 0x800, stack
+    /// 0)` (run 186). The queue writes either at the execute (the `queue`
+    /// module).
     write_timestamp,
     timestamp_written
 );
@@ -1209,13 +1211,23 @@ fn timestamp_written(on: bool, this: *const List, words: Words) -> u32 {
         [words[1], words[2], words[3] as u32 as usize],
     );
     record(on, this, WRITE_TIMESTAMP, words, |_| {
-        if form != [0, 0, 1] || address == 0 || address % TIMESTAMP_BYTES != 0 {
+        let signal = form[0] >> u32::BITS == 0 && form[1..] == [SIGNAL_FLAGS, 0];
+        if (form != [0, 0, 1] && !signal) || address == 0 || address % TIMESTAMP_BYTES != 0 {
             return None;
         }
         title_writable(address, TIMESTAMP_BYTES).then_some(())?;
-        Some(Command::Timestamp { address })
+        Some(match signal {
+            true => Command::Signal {
+                address,
+                value: form[0] as u64,
+            },
+            false => Command::Timestamp { address },
+        })
     })
 }
+
+/// Slot 72's third word in its value form, every call of run 186.
+const SIGNAL_FLAGS: usize = 0x800;
 
 /// The bytes of a timestamp.
 pub(super) const TIMESTAMP_BYTES: u64 = 8;
@@ -1225,10 +1237,9 @@ const GREATER_EQUAL: usize = 7;
 
 handler!(
     /// Slot 74, a wait until the 64-bit value at an address is at least a
-    /// value, `(u64 address, u32 7, u64 value, stack 1)` (run 177): served
-    /// when the value there already meets it, as the title's CPU writes it
-    /// just before the call, so the wait does nothing. Unmet, it is not
-    /// served: the list is marked.
+    /// value, `(u64 address, u32 7, u64 value, stack 0 or 1)` (runs 177 and
+    /// 186). The queue checks it at the execute (the `queue` module): the
+    /// value comes from the title's CPU or another list's slot 72 signal.
     wait_memory,
     memory_waited
 );
@@ -1236,12 +1247,11 @@ handler!(
 fn memory_waited(on: bool, this: *const List, words: Words) -> u32 {
     let (address, compare, value) = (words[0] as u64, words[1] as u32 as usize, words[2] as u64);
     record(on, this, WAIT_MEMORY, words, |_| {
-        if compare != GREATER_EQUAL || words[3] as u32 != 1 || address % TIMESTAMP_BYTES != 0 {
+        let stack = words[3] as u32;
+        if compare != GREATER_EQUAL || stack > 1 || address == 0 || address % TIMESTAMP_BYTES != 0 {
             return None;
         }
-        let held = title_bytes(address, TIMESTAMP_BYTES)?;
-        let held = u64::from_le_bytes(held.try_into().ok()?);
-        (held >= value).then_some(Command::MetWait { address, value })
+        Some(Command::Wait { address, value })
     })
 }
 
@@ -2224,6 +2234,8 @@ mod tests {
             (w(&[at + 4, 0, 0, 1]), "a misaligned address"),
             (w(&[at, 1, 0, 1]), "a second word"),
             (w(&[at, 0, 0, 0]), "a stack word of 0"),
+            (w(&[at, 0x254, 0x800, 1]), "a signal with a stack word of 1"),
+            (w(&[at, 0x254, 0x400, 0]), "a signal with other flags"),
         ] {
             let off = list();
             assert_eq!(timestamp_written(true, off, words), E_NOTIMPL, "{why}");
@@ -2232,23 +2244,37 @@ mod tests {
     }
 
     #[test]
-    fn a_wait_is_recorded_only_when_the_value_already_meets_it() {
+    fn a_signal_is_recorded_with_its_value() {
         let l = list();
-        let slot = 5u64;
-        let at = &slot as *const u64 as usize;
-        for value in [4, 5] {
-            assert_eq!(memory_waited(true, l, w(&[at, 7, value, 1])), S_OK);
+        let mut slot = 0u64;
+        let at = &mut slot as *mut u64 as usize;
+        // The stack word's high half is stale, as run 186's.
+        let words = w(&[at, 0x254, 0x800, 0x0000_0015_0000_0000]);
+        assert_eq!(timestamp_written(true, l, words), S_OK);
+        let signal = Command::Signal {
+            address: at as u64,
+            value: 0x254,
+        };
+        assert_eq!(commands(l), [signal]);
+        assert_eq!(marked(l).1, None);
+    }
+
+    #[test]
+    fn a_wait_is_recorded_met_or_not_for_the_queue_to_check() {
+        let l = list();
+        let at = 0x1000;
+        for (value, stack) in [(4, 1), (6, 0)] {
+            assert_eq!(memory_waited(true, l, w(&[at, 7, value, stack])), S_OK);
         }
-        let met = |value| Command::MetWait {
+        let wait = |value| Command::Wait {
             address: at as u64,
             value,
         };
-        assert_eq!(commands(l), [met(4), met(5)]);
+        assert_eq!(commands(l), [wait(4), wait(6)]);
         assert_eq!(marked(l).1, None);
         for (words, why) in [
-            (w(&[at, 7, 6, 1]), "an unmet wait"),
             (w(&[at, 6, 5, 1]), "another compare"),
-            (w(&[at, 7, 5, 0]), "a stack word of 0"),
+            (w(&[at, 7, 5, 2]), "a stack word of 2"),
             (w(&[at + 4, 7, 5, 1]), "a misaligned address"),
             (w(&[0, 7, 0, 1]), "a null address"),
         ] {
