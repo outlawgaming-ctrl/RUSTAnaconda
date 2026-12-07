@@ -40,6 +40,28 @@
 //! dword whose channel select is 1 (which reads 1, not 0) are refused by
 //! name.
 //!
+//! A typed load (`buffer_load_format_x` to `xyzw`, and the MTBUF
+//! `tbuffer_load_format_x` to `xyzw`) reads one element a lane in the
+//! format word 3 names, or for MTBUF the instruction's own format field
+//! (the machine-readable ISA specification's descriptions of the two), by
+//! the gfx10 unified numbering llvm-mc prints for gfx1030
+//! ([`TYPED_FORMATS`]): 8-, 16- and 32-bit channels, one to four, as
+//! UNORM, SNORM, UINT, SINT or FLOAT. Each channel is made a dword by the
+//! Direct3D 11.3 functional specification's integer conversions (§3.2.3,
+//! which asks for the exact quotient) and its float16 widening (§3.1.5,
+//! §3.2.2: a subnormal half float becomes a normal single float); a
+//! 32-bit channel is kept as it is (recalled, not read: the format names
+//! no conversion). The descriptor's channel selects (`DST_SEL_X..W`) then
+//! give each result dword: 0, 1 (1.0 for a float or normalized format) or
+//! one of the element's channels. The descriptor shapes, the range checks
+//! and their refusals are those of the dword loads, applied to the whole
+//! element. Refused by name: another format ([`FORMAT`]); a select that is
+//! reserved or names a channel the format lacks ([`SELECT`]); an element
+//! not aligned to its channel size ([`UNALIGNED`]), or that straddles the
+//! stride or `num_records` it is checked against ([`ELEMENT_STRADDLES`]);
+//! and a 16-bit float NaN, whose widened payload is not established
+//! ([`HALF_NAN`]).
+//!
 //! A scalar load reads through either such a descriptor
 //! (`s_buffer_load_dword` to `s_buffer_load_dwordx16`) or a pointer in an SGPR pair (`s_load_dword`
 //! to `s_load_dwordx16`). Only a canonical pointer is read: its upper 16
@@ -68,14 +90,18 @@ pub const TYPE_BITS: u32 = 3 << 30;
 /// Word 2 of a buffer with no bound.
 pub const NO_BOUND: u32 = u32::MAX;
 
-/// Word 3's fields.
-const SELECT_X: u32 = 4;
+/// Word 3's fields. A channel select (`DST_SEL_*`) of the element's
+/// first channel; the next three name the others.
+pub const SELECT_X: u32 = 4;
 const SELECT_Y: u32 = 5;
 const SELECT_Z: u32 = 6;
 const SELECT_W: u32 = 7;
 /// Bits of each channel select (`DST_SEL_*`), from bit 0.
 pub const SELECT_BITS: u32 = 3;
-const FORMAT_SHIFT: u32 = 12;
+/// Where word 3's format (`FORMAT`, bits 18:12) starts.
+pub const FORMAT_SHIFT: u32 = 12;
+/// Word 3's format bits, above [`FORMAT_SHIFT`]; also the MTBUF field's.
+pub const FORMAT_BITS: u32 = 0x7f;
 /// `GFX10_FORMAT_32_UINT`.
 const FORMAT_32_UINT: u32 = 20;
 const RESOURCE_LEVEL: u32 = 1 << 24;
@@ -96,6 +122,13 @@ pub const ADD_TID_ENABLE: u32 = 1 << 23;
 pub const SELECT_ONE: u32 = 1;
 /// A channel select's mask.
 pub const SELECT_MASK: u32 = (1 << SELECT_BITS) - 1;
+/// A channel select (`DST_SEL_*`) of constant 0.
+pub const SELECT_ZERO: u32 = 0;
+/// Channels a descriptor selects.
+const SELECTS: u32 = 4;
+/// Word 3's bits a typed load reads as its own rather than as the
+/// descriptor's shape: the channel selects and the format.
+pub const TYPED_FIELDS: u32 = ((1 << (SELECTS * SELECT_BITS)) - 1) | (FORMAT_BITS << FORMAT_SHIFT);
 
 /// Word 3 of a buffer of raw dwords: each channel its own, 32-bit unsigned,
 /// bounds-checked by index only (`0x11014fac`).
@@ -137,6 +170,218 @@ pub const SELECTS_ONE: Refusal =
 /// out of range, Mesa's gfx10 rule as in range.
 pub const STRADDLES: Refusal =
     Refusal::Unestablished("an OOB_SELECT 3 dword that straddles num_records");
+
+/// What it gives a typed load of a format it does not read: scaled,
+/// packed, invalid or past the table.
+pub const FORMAT: Refusal = Refusal::Unestablished(
+    "a typed buffer format other than 8-, 16- or 32-bit UNORM, SNORM, UINT, SINT or FLOAT channels",
+);
+/// What it gives a typed load whose channel select is reserved (2 or 3) or
+/// names a channel its format lacks, for a dword it writes.
+pub const SELECT: Refusal = Refusal::Unestablished(
+    "a typed load's channel select that is reserved or names a missing channel",
+);
+/// What it gives a typed element whose address is not a multiple of its
+/// channel size.
+pub const UNALIGNED: Refusal =
+    Refusal::Unestablished("a typed element not aligned to its channel size");
+/// What it gives an indexed typed element that starts inside the stride
+/// (`OOB_SELECT` 0) or below `num_records` bytes (3) and ends past it.
+pub const ELEMENT_STRADDLES: Refusal =
+    Refusal::Unestablished("a typed element that straddles its stride or num_records");
+/// What it gives a 16-bit float channel that is a NaN: the specification
+/// asks for a NaN, not which.
+pub const HALF_NAN: Refusal = Refusal::Unestablished("a 16-bit float NaN widened by a typed load");
+
+/// How a typed load makes a channel's bits a dword (D3D11.3 §3.2.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Number {
+    /// `c / (2^n - 1)`, as a single float.
+    Unorm,
+    /// `c / (2^(n-1) - 1)`, as a single float; the most negative `-1.0`.
+    Snorm,
+    /// Zero-extended.
+    Uint,
+    /// Sign-extended.
+    Sint,
+    /// A single float: a 32-bit channel as it is, a 16-bit one widened.
+    Float,
+}
+
+/// A format a typed load reads: `channels` channels of `bytes` each, the
+/// first at the element's first byte, each read as `number`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Typed {
+    /// Bytes of a channel: 1, 2 or 4.
+    pub bytes: u8,
+    /// Channels of an element: 1 to 4.
+    pub channels: u8,
+    /// How each is made a dword.
+    pub number: Number,
+}
+
+const fn typed(bytes: u8, channels: u8, number: Number) -> Typed {
+    Typed {
+        bytes,
+        channels,
+        number,
+    }
+}
+
+/// The formats a typed load reads, by their gfx10 unified number (the
+/// `BUF_FMT_*` names llvm-mc prints for gfx1030, `anaconda_rdna`'s table;
+/// 1 is `8_UNORM`, which llvm-mc leaves unprinted as MTBUF's default).
+pub const TYPED_FORMATS: [(u32, Typed); 39] = [
+    (1, typed(1, 1, Number::Unorm)),
+    (2, typed(1, 1, Number::Snorm)),
+    (5, typed(1, 1, Number::Uint)),
+    (6, typed(1, 1, Number::Sint)),
+    (7, typed(2, 1, Number::Unorm)),
+    (8, typed(2, 1, Number::Snorm)),
+    (11, typed(2, 1, Number::Uint)),
+    (12, typed(2, 1, Number::Sint)),
+    (13, typed(2, 1, Number::Float)),
+    (14, typed(1, 2, Number::Unorm)),
+    (15, typed(1, 2, Number::Snorm)),
+    (18, typed(1, 2, Number::Uint)),
+    (19, typed(1, 2, Number::Sint)),
+    (20, typed(4, 1, Number::Uint)),
+    (21, typed(4, 1, Number::Sint)),
+    (22, typed(4, 1, Number::Float)),
+    (23, typed(2, 2, Number::Unorm)),
+    (24, typed(2, 2, Number::Snorm)),
+    (27, typed(2, 2, Number::Uint)),
+    (28, typed(2, 2, Number::Sint)),
+    (29, typed(2, 2, Number::Float)),
+    (56, typed(1, 4, Number::Unorm)),
+    (57, typed(1, 4, Number::Snorm)),
+    (60, typed(1, 4, Number::Uint)),
+    (61, typed(1, 4, Number::Sint)),
+    (62, typed(4, 2, Number::Uint)),
+    (63, typed(4, 2, Number::Sint)),
+    (64, typed(4, 2, Number::Float)),
+    (65, typed(2, 4, Number::Unorm)),
+    (66, typed(2, 4, Number::Snorm)),
+    (69, typed(2, 4, Number::Uint)),
+    (70, typed(2, 4, Number::Sint)),
+    (71, typed(2, 4, Number::Float)),
+    (72, typed(4, 3, Number::Uint)),
+    (73, typed(4, 3, Number::Sint)),
+    (74, typed(4, 3, Number::Float)),
+    (75, typed(4, 4, Number::Uint)),
+    (76, typed(4, 4, Number::Sint)),
+    (77, typed(4, 4, Number::Float)),
+];
+
+/// A half float's sign bit.
+const HALF_SIGN: u32 = 0x8000;
+/// A half float's fraction bits.
+const HALF_FRACTION_BITS: u32 = 10;
+/// A half float's exponent field, all ones for an infinity or NaN.
+const HALF_EXPONENT: u32 = 0x1f;
+/// A half float's exponent bias plus its fraction bits: a normal half
+/// float is its significand times 2 to its exponent field less this.
+const HALF_SCALE: i32 = 25;
+/// The power of 2 a subnormal half float's fraction counts.
+const HALF_SUBNORMAL_SCALE: i32 = -24;
+
+impl Typed {
+    /// The format numbered `format`, or [`FORMAT`].
+    pub fn of(format: u32) -> Result<Typed, Refusal> {
+        TYPED_FORMATS
+            .iter()
+            .find(|(number, _)| *number == format)
+            .map(|(_, typed)| *typed)
+            .ok_or(FORMAT)
+    }
+
+    /// Bytes of an element.
+    pub fn element_bytes(&self) -> u64 {
+        u64::from(self.bytes) * u64::from(self.channels)
+    }
+
+    /// What a channel select of 1 gives: 1.0 for a float or normalized
+    /// format, else 1.
+    pub fn one(&self) -> u32 {
+        match self.number {
+            Number::Uint | Number::Sint => 1,
+            Number::Unorm | Number::Snorm | Number::Float => 1.0f32.to_bits(),
+        }
+    }
+
+    /// The dword channel bits `raw` (its low `bytes` bytes) give, or
+    /// [`HALF_NAN`].
+    pub fn channel(&self, raw: u32) -> Result<u32, Refusal> {
+        let bits = u32::from(self.bytes) * u8::BITS;
+        let sign = 1u32 << (bits - 1);
+        let signed = (raw ^ sign).wrapping_sub(sign);
+        Ok(match self.number {
+            Number::Uint => raw,
+            Number::Sint => signed,
+            Number::Float if bits == u32::BITS => raw,
+            Number::Float => widened_half(raw)?,
+            Number::Unorm => quotient(f64::from(raw), u32::MAX >> (u32::BITS - bits)),
+            Number::Snorm => quotient(f64::from(signed as i32), sign - 1),
+        })
+    }
+
+    /// Checks the channel selects of word 3 `format` for the first `count`
+    /// dwords a load writes: [`SELECT`] for a reserved one or one past the
+    /// format's channels.
+    pub fn check_selects(&self, format: u32, count: u8) -> Result<(), Refusal> {
+        for select in selects(format, count) {
+            let named = select.checked_sub(SELECT_X);
+            match select {
+                SELECT_ZERO | SELECT_ONE => {}
+                _ if named.is_some_and(|c| c < u32::from(self.channels)) => {}
+                _ => return Err(SELECT),
+            }
+        }
+        Ok(())
+    }
+
+    /// What checked channel select `select` gives of the element's
+    /// `channels`.
+    pub fn selected(&self, select: u32, channels: &[u32; 4]) -> u32 {
+        match select {
+            SELECT_ZERO => 0,
+            SELECT_ONE => self.one(),
+            _ => channels[(select - SELECT_X) as usize],
+        }
+    }
+}
+
+/// The channel selects of word 3 `format` for the first `count` dwords.
+pub fn selects(format: u32, count: u8) -> impl Iterator<Item = u32> {
+    (0..u32::from(count)).map(move |j| format >> (j * SELECT_BITS) & SELECT_MASK)
+}
+
+/// `c / max` as a single float's bits, -1.0 at the least: the exact
+/// quotient rounded once. Its binary digits repeat with a period of at
+/// most 16, so its double never lies on a single float's tie and the
+/// second rounding gives the first's.
+fn quotient(c: f64, max: u32) -> u32 {
+    ((c / f64::from(max)).max(-1.0) as f32).to_bits()
+}
+
+/// The single float of half float `raw`, or [`HALF_NAN`]. Every half float
+/// is a single float, so each product is exact.
+fn widened_half(raw: u32) -> Result<u32, Refusal> {
+    let exponent = raw >> HALF_FRACTION_BITS & HALF_EXPONENT;
+    let fraction = raw & ((1 << HALF_FRACTION_BITS) - 1);
+    let magnitude = match exponent {
+        HALF_EXPONENT if fraction != 0 => return Err(HALF_NAN),
+        HALF_EXPONENT => f32::INFINITY,
+        0 => fraction as f32 * 2f32.powi(HALF_SUBNORMAL_SCALE),
+        _ => (fraction | 1 << HALF_FRACTION_BITS) as f32 * 2f32.powi(exponent as i32 - HALF_SCALE),
+    };
+    let value = if raw & HALF_SIGN != 0 {
+        -magnitude
+    } else {
+        magnitude
+    };
+    Ok(value.to_bits())
+}
 
 /// What it gives a pointer load whose base pair is not a canonical
 /// address: upper 16 bits set or not dword-aligned. How the hardware reads
@@ -219,10 +464,16 @@ impl Buffer {
     /// The address of the dword at byte `at` of the buffer, or
     /// [`NOT_GIVEN`] when it does not lie wholly within the bound.
     pub fn dword_at(&self, at: u64) -> Result<u64, Refusal> {
+        self.bytes_at(at, DWORD_BYTES)
+    }
+
+    /// The address of the `bytes` bytes at byte `at` of the buffer, or
+    /// [`NOT_GIVEN`] when they do not lie wholly within the bound.
+    pub fn bytes_at(&self, at: u64, bytes: u64) -> Result<u64, Refusal> {
         let inside = match self.bound {
             None => true,
             Some(bound) => at
-                .checked_add(DWORD_BYTES)
+                .checked_add(bytes)
                 .is_some_and(|end| end <= u64::from(bound)),
         };
         if inside {
@@ -270,6 +521,18 @@ pub fn descriptor(words: [u32; 4]) -> Result<Buffer, Refusal> {
     Ok(Buffer { base, bound })
 }
 
+/// The buffer the descriptor `words` names for a typed lane load: as
+/// [`descriptor`], whatever its channel selects and format.
+pub fn typed_descriptor(words: [u32; 4]) -> Result<Buffer, Refusal> {
+    let [low, high, records, format] = words;
+    descriptor([
+        low,
+        high,
+        records,
+        format & !TYPED_FIELDS | RAW_DWORDS & TYPED_FIELDS,
+    ])
+}
+
 /// How an indexed load's dwords are range-checked: `OOB_SELECT` 0, 1, and
 /// 3 with a stride of 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -298,14 +561,31 @@ pub struct Indexed {
 }
 
 impl Indexed {
-    /// Whether the dword at byte `offset` of record `index` is out of
-    /// range.
-    pub fn out_of_range(&self, index: u32, offset: u64) -> bool {
+    /// Whether the `bytes` bytes at byte `offset` of record `index` are
+    /// out of range.
+    pub fn out_of_range(&self, index: u32, offset: u64, bytes: u64) -> bool {
         match self.check {
             RangeCheck::IndexAndOffset => index >= self.records || offset >= u64::from(self.stride),
             RangeCheck::Index => index >= self.records,
-            RangeCheck::Bytes => offset + DWORD_BYTES > u64::from(self.records),
+            RangeCheck::Bytes => offset + bytes > u64::from(self.records),
         }
+    }
+
+    /// The address of a typed element of `bytes` at byte `offset` of
+    /// record `index`, `None` when it is out of range, or
+    /// [`ELEMENT_STRADDLES`] when it starts in range by the bound its mode
+    /// checks and ends past it.
+    pub fn element(&self, index: u32, offset: u64, bytes: u64) -> Result<Option<u64>, Refusal> {
+        let out = self.out_of_range(index, offset, bytes);
+        let straddles = match self.check {
+            RangeCheck::IndexAndOffset => !out && offset + bytes > u64::from(self.stride),
+            RangeCheck::Index => false,
+            RangeCheck::Bytes => out && offset < u64::from(self.records),
+        };
+        if straddles {
+            return Err(ELEMENT_STRADDLES);
+        }
+        Ok((!out).then(|| self.address(index, offset)))
     }
 
     /// The address of byte `offset` of record `index`.
@@ -505,6 +785,27 @@ const LANE_LOADS: [(&str, u8); 4] = [
     ("buffer_load_dwordx3", 3),
     ("buffer_load_dwordx4", 4),
 ];
+/// The typed lane loads, MUBUF and MTBUF, and the dwords each writes.
+const TYPED_LOADS: [(&str, u8); 8] = [
+    ("buffer_load_format_x", 1),
+    ("buffer_load_format_xy", 2),
+    ("buffer_load_format_xyz", 3),
+    ("buffer_load_format_xyzw", 4),
+    ("tbuffer_load_format_x", 1),
+    ("tbuffer_load_format_xy", 2),
+    ("tbuffer_load_format_xyz", 3),
+    ("tbuffer_load_format_xyzw", 4),
+];
+
+/// Where a typed load's format comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypedFrom {
+    /// `buffer_load_format_*`: word 3 of the descriptor.
+    Descriptor,
+    /// `tbuffer_load_format_*`: the instruction's field, which overrides
+    /// the descriptor's.
+    Instruction(Typed),
+}
 
 /// A `buffer_load_dword` to `x4` with `offen`, `idxen` or both: what each
 /// active lane reads and where it goes.
@@ -522,16 +823,23 @@ pub struct LaneLoad {
     pub descriptor: usize,
     /// The instruction's own byte offset, added to each lane's.
     pub offset: u32,
+    /// For a typed load, where its format comes from; `None` for a dword
+    /// load.
+    pub typed: Option<TypedFrom>,
 }
 
 impl LaneLoad {
-    /// The load of MUBUF instruction `inst`, named `name`, or why it is not
-    /// run: other opcodes (stores, bytes, shorts, formats), neither `offen`
-    /// nor an index (`idxen`), the cache and LDS modifiers, and an SGPR
-    /// offset (`soffset` other than 0).
+    /// The load of MUBUF or MTBUF instruction `inst`, named `name`, or why
+    /// it is not run: other opcodes (stores, bytes, shorts, half-float
+    /// results), neither `offen` nor an index (`idxen`), the cache and LDS
+    /// modifiers, an SGPR offset (`soffset` other than 0), and an MTBUF
+    /// format not read ([`FORMAT`]).
     pub fn of(inst: &Instruction, name: &str) -> Result<LaneLoad, Refusal> {
-        let Some((_, dwords)) = LANE_LOADS.iter().find(|(n, _)| *n == name) else {
-            return Err(Refusal::Opcode);
+        let named = |loads: &[(&str, u8)]| loads.iter().find(|(n, _)| *n == name).map(|(_, d)| *d);
+        let (dwords, typed) = match (named(&LANE_LOADS), named(&TYPED_LOADS)) {
+            (Some(dwords), _) => (dwords, false),
+            (None, Some(dwords)) => (dwords, true),
+            (None, None) => return Err(Refusal::Opcode),
         };
         let Modifiers::Buffer(m) = inst.modifiers else {
             return Err(Refusal::Opcode);
@@ -554,7 +862,7 @@ impl LaneLoad {
         let Value::Vgpr { first: dst, count } = data.value else {
             return Err(Refusal::Operand);
         };
-        if count != *dwords || soffset.value != Value::InlineInt(0) {
+        if count != dwords || soffset.value != Value::InlineInt(0) {
             return Err(Refusal::Operand);
         }
         let Value::Sgpr {
@@ -577,21 +885,28 @@ impl LaneLoad {
         if vaddrs != u8::from(m.offen) + u8::from(m.idxen) {
             return Err(Refusal::Operand);
         }
+        let descriptor = first_sgpr(first, misaligned)?;
+        let typed = match (typed, m.format) {
+            (false, _) => None,
+            (true, None) => Some(TypedFrom::Descriptor),
+            (true, Some(format)) => Some(TypedFrom::Instruction(Typed::of(u32::from(format))?)),
+        };
         Ok(LaneLoad {
             dst,
-            dwords: *dwords,
+            dwords,
             index_vgpr: m.idxen.then_some(vaddr),
             offset_vgpr: m.offen.then_some(vaddr + u8::from(m.idxen)),
-            descriptor: first_sgpr(first, misaligned)?,
+            descriptor,
             offset: u32::from(m.offset),
+            typed,
         })
     }
 }
 
 impl Wave64 {
-    /// A MUBUF instruction. With no lane active nothing is read, the
-    /// descriptor included; otherwise every active lane's dwords must be
-    /// given before any is written, so a refused load writes nothing.
+    /// A MUBUF or MTBUF instruction. With no lane active nothing is read,
+    /// the descriptor included; otherwise every active lane's dwords must
+    /// be given before any is written, so a refused load writes nothing.
     pub(crate) fn lane_memory(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
         let load = LaneLoad::of(inst, name)?;
         if self.exec == 0 {
@@ -600,17 +915,16 @@ impl Wave64 {
         let words = std::array::from_fn(|i| self.sgprs[load.descriptor + i]);
         let exec = self.exec;
         let mut read = Vec::new();
-        let at = |wave: &Wave64, lane| {
-            let offset = load.offset_vgpr.map_or(0, |reg| wave.vgpr(reg, lane));
-            u64::from(offset) + u64::from(load.offset)
-        };
-        if let Some(index_vgpr) = load.index_vgpr {
+        let at = |wave: &Wave64, lane| wave.lane_offset(&load, lane);
+        if let Some(from) = load.typed {
+            read = self.typed_read(&load, from, words)?;
+        } else if let Some(index_vgpr) = load.index_vgpr {
             let buffer = indexed(words)?;
             for lane in (0..LANES).filter(|lane| exec >> lane & 1 == 1) {
                 let index = self.vgpr(index_vgpr, lane);
                 for i in 0..load.dwords {
                     let offset = at(self, lane) + u64::from(i) * DWORD_BYTES;
-                    let value = if buffer.out_of_range(index, offset) {
+                    let value = if buffer.out_of_range(index, offset, DWORD_BYTES) {
                         buffer.out_of_range_dword(offset, i)?
                     } else {
                         let address = buffer.address(index, offset);
@@ -633,6 +947,82 @@ impl Wave64 {
             self.set_vgpr(reg, lane, value);
         }
         Ok(())
+    }
+
+    /// Lane `lane`'s byte offset: its offset VGPR's, if any, plus the
+    /// instruction's.
+    fn lane_offset(&self, load: &LaneLoad, lane: usize) -> u64 {
+        let offset = load.offset_vgpr.map_or(0, |reg| self.vgpr(reg, lane));
+        u64::from(offset) + u64::from(load.offset)
+    }
+
+    /// What a typed load writes, as (VGPR, lane, dword), for each active
+    /// lane, or the first refusal: the descriptor's, the format's
+    /// ([`FORMAT`]) and its selects' ([`SELECT`]), then lane by lane the
+    /// element's range ([`NOT_GIVEN`] past a raw bound,
+    /// [`ELEMENT_STRADDLES`], or [`SELECTS_ONE`] for an out-of-range
+    /// element) and its channels' ([`Wave64::typed_element`]). An
+    /// out-of-range element writes 0.
+    fn typed_read(
+        &self,
+        load: &LaneLoad,
+        from: TypedFrom,
+        words: [u32; 4],
+    ) -> Result<Vec<(u8, usize, u32)>, Refusal> {
+        let place = match load.index_vgpr {
+            Some(vgpr) => Ok((vgpr, indexed(words)?)),
+            None => Err(typed_descriptor(words)?),
+        };
+        let format = words[3];
+        let typed = match from {
+            TypedFrom::Descriptor => Typed::of(format >> FORMAT_SHIFT & FORMAT_BITS)?,
+            TypedFrom::Instruction(typed) => typed,
+        };
+        typed.check_selects(format, load.dwords)?;
+        let bytes = typed.element_bytes();
+        let mut read = Vec::new();
+        for lane in (0..LANES).filter(|lane| self.exec >> lane & 1 == 1) {
+            let at = self.lane_offset(load, lane);
+            let address = match place {
+                Ok((vgpr, buffer)) => buffer.element(self.vgpr(vgpr, lane), at, bytes)?,
+                Err(buffer) => Some(buffer.bytes_at(at, bytes)?),
+            };
+            let channels = match address {
+                Some(address) => Some(self.typed_element(typed, address)?),
+                None if selects(format, load.dwords).any(|s| s == SELECT_ONE) => {
+                    return Err(SELECTS_ONE)
+                }
+                None => None,
+            };
+            for (j, select) in (0..).zip(selects(format, load.dwords)) {
+                let value = channels.map_or(0, |channels| typed.selected(select, &channels));
+                read.push((load.dst + j, lane, value));
+            }
+        }
+        Ok(read)
+    }
+
+    /// The channels of the `typed` element at `address`, each made a
+    /// dword, or the first refusal: [`UNALIGNED`], then channel by channel
+    /// [`NOT_GIVEN`] and [`HALF_NAN`]. Aligned to its size, a channel lies
+    /// in one dword.
+    fn typed_element(&self, typed: Typed, address: u64) -> Result<[u32; 4], Refusal> {
+        let bytes = u64::from(typed.bytes);
+        if address % bytes != 0 {
+            return Err(UNALIGNED);
+        }
+        let mask = u32::MAX >> (u32::BITS - u32::from(typed.bytes) * u8::BITS);
+        let mut channels = [0; 4];
+        for (c, channel) in (0..u64::from(typed.channels)).zip(&mut channels) {
+            let at = address + c * bytes;
+            let dword = self
+                .memory
+                .dword(at & !(DWORD_BYTES - 1))
+                .ok_or(NOT_GIVEN)?;
+            let shift = at % DWORD_BYTES * u64::from(u8::BITS);
+            *channel = typed.channel(dword >> shift & mask)?;
+        }
+        Ok(channels)
     }
 
     /// An SMEM instruction: every dword is read before any is written, so

@@ -77,10 +77,11 @@ use anaconda_wave::lanes::{
 };
 use anaconda_wave::launch::helper_lanes;
 use anaconda_wave::memory::{
-    ADD_TID, ADD_TID_ENABLE, BASE_HIGH, DESCRIPTOR, DWORD_BYTES, NO_BOUND, OOB_MODE,
-    OOB_SELECT_BITS, OOB_SELECT_RAW, OOB_SELECT_SHIFT, OOB_SELECT_STRUCTURED,
+    ADD_TID, ADD_TID_ENABLE, BASE_HIGH, DESCRIPTOR, DWORD_BYTES, FORMAT_BITS, FORMAT_SHIFT,
+    NO_BOUND, OOB_MODE, OOB_SELECT_BITS, OOB_SELECT_RAW, OOB_SELECT_SHIFT, OOB_SELECT_STRUCTURED,
     OOB_SELECT_WITH_OFFSET, RAW_BOUNDED, RAW_DWORDS, SELECT_BITS, SELECT_MASK, SELECT_ONE,
-    STRIDE_BITS, STRIDE_ONE, STRIDE_SHIFT, SWIZZLED, SWIZZLE_ENABLE, TYPE_BITS,
+    SELECT_X, SELECT_ZERO, STRIDE_BITS, STRIDE_ONE, STRIDE_SHIFT, SWIZZLED, SWIZZLE_ENABLE,
+    TYPED_FIELDS, TYPE_BITS,
 };
 use anaconda_wave::scalar::{FIELD_OFFSET, FIELD_WIDTH_BITS, FIELD_WIDTH_SHIFT, NOT_FOUND};
 use anaconda_wave::{Error, HALF_LANES, LANES, QUAD_LANES};
@@ -343,6 +344,11 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         ("SELECT_BITS", SELECT_BITS as usize),
         ("SELECT_MASK", SELECT_MASK as usize),
         ("SELECT_ONE", SELECT_ONE as usize),
+        ("SELECT_ZERO", SELECT_ZERO as usize),
+        ("SELECT_X", SELECT_X as usize),
+        ("FORMAT_SHIFT", FORMAT_SHIFT as usize),
+        ("FORMAT_BITS", FORMAT_BITS as usize),
+        ("TYPED_FIELDS", TYPED_FIELDS as usize),
         ("REFUSED_NOT_BUFFER", indexed_refusal(DESCRIPTOR)),
         ("REFUSED_SWIZZLED", indexed_refusal(SWIZZLED)),
         ("REFUSED_ADD_TID", indexed_refusal(ADD_TID)),
@@ -354,6 +360,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         let _ = writeln!(text, "static const uint {name} = {value}u;");
     }
     text += &float_constants();
+    text += &emit::typed_constants();
     let mut program = String::from(PRELUDE);
     if emitter.image_site.is_some() {
         program += &sample::image_text();
@@ -985,6 +992,34 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_load_reads_its_formats_facts_from_one_table() {
+        use anaconda_wave::memory::Typed;
+        /// `buffer_load_format_xyzw v[4:7], v1, s[0:3], 0 offen`.
+        const LOAD_FORMAT: [u32; 2] = [0xe00c_1000, 0x8000_0401];
+        /// `tbuffer_load_format_xyzw v[4:7], v1, s[0:3], 0
+        /// format:[BUF_FMT_8_8_8_8_UNORM] offen`.
+        const TLOAD_UNORM: [u32; 2] = [0xe9c3_1000, 0x8000_0401];
+        /// `BUF_FMT_8_8_8_8_UNORM`.
+        const UNORM_8_8_8_8: u32 = 56;
+        let constants = emit::typed_constants();
+        let (_, table) = constants.split_once("TYPED_FACTS[128] = { ").unwrap();
+        let (table, _) = table.split_once(" }").unwrap();
+        for (format, facts) in (0..).zip(table.split(", ")) {
+            let want = Typed::of(format).map_or(0, emit::typed_facts);
+            assert_eq!(facts, format!("{want}u"), "format {format}");
+        }
+        let mubuf = lower(&[LOAD_FORMAT[0], LOAD_FORMAT[1], ENDPGM], STEP_LIMIT);
+        assert!(mubuf.head.contains(&constants));
+        assert!(mubuf
+            .program
+            .contains("uint facts = TYPED_FACTS[(word3 >> FORMAT_SHIFT) & FORMAT_BITS];"));
+        // MTBUF's format is the instruction's: its facts are a constant.
+        let mtbuf = lower(&[TLOAD_UNORM[0], TLOAD_UNORM[1], ENDPGM], STEP_LIMIT);
+        let facts = emit::typed_facts(Typed::of(UNORM_8_8_8_8).unwrap());
+        assert!(mtbuf.program.contains(&format!("uint facts = {facts}u;")));
+    }
+
+    #[test]
     fn a_barrier_goes_on_and_an_allocation_request_is_kept_once() {
         use anaconda_wave::mesh::SECOND_ALLOC;
         use state::{ALLOC, ALLOC_SENT, M0};
@@ -1184,9 +1219,10 @@ mod tests {
             .collect();
         // Changed only by the head's LAUNCH_REGION1 line (the second
         // memory region's header), then by every state offset after the
-        // head's two allocation dwords; the programs' own text is as it
+        // head's two allocation dwords, then by the typed loads' constants
+        // and facts table in the head; the programs' own text is as it
         // was.
-        assert_eq!(digest(&all), 12_040_550_003_856_073_392, "{all}");
+        assert_eq!(digest(&all), 4_137_519_672_453_077_368, "{all}");
     }
 
     #[test]

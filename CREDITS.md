@@ -233,6 +233,18 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   (§7.18.16.1), mipmap selection (§7.18.10), the anisotropic ratio
   (§7.18.11) and the sampling invariants (§7.18.16.3). Only behaviour was
   read; no text or code is copied into this repository.
+- Use, for the typed buffer loads in `crates/wave/src/memory.rs` and
+  `crates/shader/src/prelude.hlsl` (docs/shader-draw-form.md §12.4
+  step 5), the same copy read again on 2026-12-07: integer conversions
+  are exact, to 1/2 ULP of the infinitely precise result (§3.2.3.2);
+  SNORM is `c / (2^(n-1) - 1)` with the most negative value -1.0
+  (§3.2.3.3); UNORM is `c / (2^n - 1)` (§3.2.3.5); the float16 layout
+  (§3.1.5); and widening to a wider float keeps infinities and makes a
+  denormal normal (§3.2.2). It asks for a NaN to stay a NaN but not
+  which, so a half-float NaN is refused (`memory::HALF_NAN`). That the
+  console's buffer unit meets these rules is assumed, not checked on
+  hardware. That a 32-bit channel is passed on unchanged is recalled, not
+  read in any source.
 
 ## Khronos ARB_texture_compression_bptc specification (reference only)
 
@@ -320,6 +332,20 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   denormal mode, so a value not zero below the smallest normal half float
   is refused by value (`vector::PACKED_HALF`). What MODE's bits hold is
   from the guide below.
+- Use, for the typed buffer loads (`memory.rs`, docs/shader-draw-form.md
+  §12.4 step 5): the descriptions of `BUFFER_LOAD_FORMAT_X` (the
+  resource descriptor gives the data format) and `TBUFFER_LOAD_FORMAT_X`
+  (the instruction's format overrides the descriptor's), and the MTBUF
+  `FORMAT` field (7 bits at 19, read as the unified format; its legacy
+  split is not used). The numbering of the unified formats
+  (`memory::TYPED_FORMATS`) is the `BUF_FMT_*` names llvm-mc 18 prints for
+  gfx1030 (the LLVM entry above), not read from AMD; the RDNA 2 guide
+  below, whose buffer format table would confirm it, could not be fetched
+  again on 2026-12-07. Not read in any source, and so refused rather than
+  guessed: what a channel select of a missing channel gives
+  (`memory::SELECT`), how an element not aligned to its channel size reads
+  (`memory::UNALIGNED`), and how an element that straddles the stride or
+  `num_records` is range-checked (`memory::ELEMENT_STRADDLES`).
 
 ## AMD "RDNA 2" Instruction Set Architecture reference guide (reference only)
 

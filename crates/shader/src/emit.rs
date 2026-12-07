@@ -58,8 +58,9 @@ use anaconda_wave::launch::{
     LOD_FROM_QUAD,
 };
 use anaconda_wave::memory::{
-    LaneLoad, ScalarBase, ScalarLoad, ADD_TID, DESCRIPTOR, DWORD_BYTES, LOAD_POINTER, NOT_GIVEN,
-    OOB_MODE, SELECTS_ONE, STRADDLES, SWIZZLED,
+    LaneLoad, Number, ScalarBase, ScalarLoad, Typed, TypedFrom, ADD_TID, DESCRIPTOR, DWORD_BYTES,
+    ELEMENT_STRADDLES, FORMAT, HALF_NAN, LOAD_POINTER, NOT_GIVEN, OOB_MODE, SELECT, SELECTS_ONE,
+    SELECT_BITS, STRADDLES, SWIZZLED, TYPED_FORMATS, UNALIGNED,
 };
 use anaconda_wave::mesh::SECOND_ALLOC;
 use anaconda_wave::scalar::{
@@ -94,6 +95,75 @@ pub(crate) const NO_LANE: u32 = u32::MAX;
 /// in this order: `indexed_refusal` (prelude.hlsl) returns these numbers
 /// as the `REFUSED_` constants lib.rs defines from this list.
 pub(crate) const INDEXED_REFUSALS: [Refusal; 4] = [DESCRIPTOR, SWIZZLED, ADD_TID, OOB_MODE];
+
+/// The refusals of one lane of a typed load, numbered from 1 in this
+/// order: `typed_lane` (prelude.hlsl) returns these numbers as the named
+/// constants [`typed_constants`] defines.
+const TYPED_LANE_REFUSALS: [(Refusal, &str); 5] = [
+    (UNALIGNED, "TYPED_UNALIGNED"),
+    (NOT_GIVEN, "TYPED_NOT_GIVEN"),
+    (HALF_NAN, "TYPED_HALF_NAN"),
+    (SELECTS_ONE, "TYPED_SELECTS_ONE"),
+    (ELEMENT_STRADDLES, "TYPED_STRADDLES"),
+];
+/// A typed format's number formats, numbered from 1 in this order in its
+/// facts ([`typed_facts`]).
+const TYPED_NUMBERS: [(Number, &str); 5] = [
+    (Number::Unorm, "TYPED_UNORM"),
+    (Number::Snorm, "TYPED_SNORM"),
+    (Number::Uint, "TYPED_UINT"),
+    (Number::Sint, "TYPED_SINT"),
+    (Number::Float, "TYPED_FLOAT"),
+];
+/// A typed format's facts' fields: the log2 of its channel bytes in the
+/// low bits, then its channels, then its number.
+const TYPED_SIZE_LOG: u32 = 3;
+const TYPED_CHANNELS_SHIFT: u32 = 2;
+const TYPED_NUMBER_SHIFT: u32 = 5;
+/// Entries of the facts table: every value of the 7-bit format field.
+const TYPED_FACTS_ENTRIES: u32 = 1 << 7;
+
+/// The facts prelude.hlsl reads of typed format `typed`: never 0.
+pub(crate) fn typed_facts(typed: Typed) -> u32 {
+    let number = (1..)
+        .zip(TYPED_NUMBERS)
+        .find(|(_, (n, _))| *n == typed.number)
+        .map_or(0, |(i, _)| i);
+    u32::from(typed.bytes).trailing_zeros()
+        | u32::from(typed.channels) << TYPED_CHANNELS_SHIFT
+        | number << TYPED_NUMBER_SHIFT
+}
+
+/// The constants prelude.hlsl's typed loads read: the facts' fields, the
+/// number formats, the lane codes, and `TYPED_FACTS`, each format
+/// number's facts (0 for one not read).
+pub(crate) fn typed_constants() -> String {
+    let mut text = String::new();
+    let fields = [
+        ("TYPED_SIZE_LOG", TYPED_SIZE_LOG),
+        ("TYPED_CHANNELS_SHIFT", TYPED_CHANNELS_SHIFT),
+        ("TYPED_NUMBER_SHIFT", TYPED_NUMBER_SHIFT),
+    ];
+    let numbered = (1..).zip(TYPED_NUMBERS.map(|(_, name)| name));
+    let codes = (1..).zip(TYPED_LANE_REFUSALS.map(|(_, name)| name));
+    for (name, value) in fields
+        .into_iter()
+        .chain(numbered.chain(codes).map(|(n, name)| (name, n)))
+    {
+        text += &format!("static const uint {name} = {value}u;\n");
+    }
+    let facts: Vec<String> = (0..TYPED_FACTS_ENTRIES)
+        .map(|format| {
+            let typed = TYPED_FORMATS.iter().find(|(n, _)| *n == format);
+            format!("{}u", typed.map_or(0, |(_, typed)| typed_facts(*typed)))
+        })
+        .collect();
+    text += &format!(
+        "static const uint TYPED_FACTS[{TYPED_FACTS_ENTRIES}] = {{ {} }};\n",
+        facts.join(", ")
+    );
+    text
+}
 
 /// One instruction's HLSL in two parts: what it computes from the state
 /// before it, then what it writes.
@@ -470,7 +540,7 @@ impl<'a> Emitter<'a> {
             Encoding::Vintrp => self.interpolated(inst, name),
             Encoding::Exp => self.exported(inst),
             Encoding::Smem => scalar_load(inst, name),
-            Encoding::Mubuf => self.lane_load(inst, name),
+            Encoding::Mubuf | Encoding::Mtbuf => self.lane_load(inst, name),
             Encoding::Mimg => self.image_sample(at, inst, name),
             _ => None,
         };
@@ -701,6 +771,9 @@ impl<'a> Emitter<'a> {
     /// helper, in a loop, so the compiler inlines it once.
     fn lane_load(&mut self, inst: &Instruction, name: &str) -> Option<Body> {
         let load = LaneLoad::of(inst, name).ok()?;
+        if let Some(from) = load.typed {
+            return Some(self.typed_load(&load, from));
+        }
         self.cost.lane_loops += 1;
         let first = load.descriptor;
         let offset = match load.offset_vgpr {
@@ -760,6 +833,76 @@ impl<'a> Emitter<'a> {
             commit,
             refusals,
         })
+    }
+
+    /// A typed MUBUF or MTBUF load (`Wave64::typed_read`): with a lane
+    /// active, the descriptor's refusals, then the format's and its
+    /// selects', then each lane's element (prelude.hlsl's `typed_lane`),
+    /// read before any is written.
+    fn typed_load(&mut self, load: &LaneLoad, from: TypedFrom) -> Body {
+        self.cost.lane_loops += 1;
+        let first = load.descriptor;
+        let (index, indexed, descriptor, mut refusals) = match load.index_vgpr {
+            Some(reg) => (
+                format!("ld({}u + lane)", self.layout.vgpr(reg)),
+                "true",
+                format!("indexed_refusal({first}u)"),
+                INDEXED_REFUSALS.to_vec(),
+            ),
+            None => (
+                "0u".to_string(),
+                "false",
+                format!("(typed_base({first}u).z == 0u ? 1u : 0u)"),
+                vec![DESCRIPTOR],
+            ),
+        };
+        refusals.extend([FORMAT, SELECT]);
+        let (format_refused, select_refused) = (refusals.len() - 1, refusals.len());
+        refusals.extend(TYPED_LANE_REFUSALS.map(|(refusal, _)| refusal));
+        let facts = match from {
+            TypedFrom::Descriptor => {
+                "TYPED_FACTS[(word3 >> FORMAT_SHIFT) & FORMAT_BITS]".to_string()
+            }
+            TypedFrom::Instruction(typed) => format!("{}u", typed_facts(typed)),
+        };
+        let written = 0..load.dwords;
+        let joined = |each: &dyn Fn(u8) -> String, by: &str| {
+            written.clone().map(each).collect::<Vec<_>>().join(by)
+        };
+        let fits = joined(&|j| format!("select_fits(selects[{j}], facts)"), " && ");
+        let ones = joined(&|j| format!("selects[{j}] == SELECT_ONE"), " || ");
+        let selects = (0..4)
+            .map(|j| format!("(word3 >> {}u) & SELECT_MASK", j * SELECT_BITS))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let offset = match load.offset_vgpr {
+            Some(reg) => format!("ld({}u + lane)", self.layout.vgpr(reg)),
+            None => "0u".to_string(),
+        };
+        let mut lane = format!(
+            "uint4 typed_dwords;\nuint got = typed_lane({first}u, facts, {indexed}, {index}, add_pair(uint2({offset}, 0u), {}u), selects, selects_one, typed_dwords);\nif (got != 0u && refused == 0u)\n{{\nrefused = {select_refused}u + got;\n}}\n",
+            load.offset
+        );
+        let mut commit = String::new();
+        for j in written {
+            lane += &format!("lane_loaded[{j}u * HELD + lane] = typed_dwords[{j}];\n");
+            commit += &format!(
+                "write_loaded({}u, {}u, exec);\n",
+                self.layout.vgpr(load.dst + j),
+                usize::from(j) * self.layout.lanes()
+            );
+        }
+        let exec = self.exec();
+        let compute = format!(
+            "uint2 exec = {exec};\nuint word3 = ld({}u);\nuint facts = {facts};\nuint4 selects = uint4({selects});\nbool fits = {fits};\nbool selects_one = {ones};\nuint descriptor = {descriptor};\nuint why = !nonzero(exec) ? 0u : descriptor != 0u ? descriptor : facts == 0u ? {format_refused}u : fits ? 0u : {select_refused}u;\nif (why != 0u)\n{{\nrefused = why;\n}}\nelse\n{}",
+            first + 3,
+            each_active_lane(&lane)
+        );
+        Body {
+            compute,
+            commit,
+            refusals,
+        }
     }
 
     /// A MIMG instruction (`anaconda_wave::image`), by what the first
