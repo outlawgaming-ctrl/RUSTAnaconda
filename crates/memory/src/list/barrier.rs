@@ -82,14 +82,16 @@ pub fn buffer_resource(bytes: &[u8]) -> Option<u64> {
 /// The most groups one served call passes. Run 86 and run 88 logged one
 /// a call; run 157 logged calls of two (a buffer group, then a texture
 /// group), unserved then, which put every resource out of step. Run 182
-/// logged calls of up to ten, texture and buffer groups in turn.
-pub const GROUPS_MAX: u32 = 16;
+/// logged calls of up to ten, texture and buffer groups in turn, and run
+/// 183 (with that cap at 16) calls of up to 54 from frame 945.
+pub const GROUPS_MAX: u32 = 64;
 
 /// The most texture barriers one served group holds. It bounds the copy;
 /// each record is checked on its own, so the cap adds no new form. Run 86
 /// logged one or two; run 153 logged up to 31 at frames 780-781, run 182
-/// up to 86 from frame 537.
-pub const TEXTURE_BARRIERS_MAX: u32 = 128;
+/// up to 86 from frame 537, and run 183 (with that cap at 128) a group of
+/// 1024 records, one a subresource, from frame 945.
+pub const TEXTURE_BARRIERS_MAX: u32 = 2048;
 
 /// Where a record holds its sync before and after, one u32 each.
 pub const SYNC_AT: usize = 0;
