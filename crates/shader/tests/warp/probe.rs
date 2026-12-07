@@ -4,6 +4,7 @@ use super::compile;
 use crate::corpus;
 use anaconda_shader::{lower_compute, PROFILE};
 
+#[allow(dead_code)]
 fn body_of(h: &str, head: &str, body: &str) -> String {
     let start = h.find(head).unwrap();
     let open = start + h[start..].find("\n{\n").unwrap() + 3;
@@ -14,56 +15,24 @@ fn body_of(h: &str, head: &str, body: &str) -> String {
 #[test]
 fn probe_typed_store_commit() {
     let h = lower_compute(&corpus::writing_programs()[1], corpus::STEP_LIMIT).hlsl;
-    let tw = "void typed_write(";
-    let mm = "void memory_merge(";
+    let call = "typed_store(0u, facts, false, 0u, add_pair(uint2(ld(119u + lane), 0u), 0u), 0u, uint4(ld(183u + lane), 0u, 0u, 0u), places, values, masks);\n                    typed_write(places, values, masks);";
+    assert!(h.contains(call), "{h}");
+    let commit = |body: &str| h.replace(call, body);
+    let copy = {
+        let start = h.find("uint typed_store(").unwrap();
+        let end = start + h[start..].find("\n}\n").unwrap() + 3;
+        h[start..end].replace("uint typed_store(", "uint typed_store_copy(")
+    };
     let variants = [
         ("as is", h.clone()),
-        (
-            "no typed_write call",
-            h.replace("typed_write(places, values, masks);\n", ""),
-        ),
-        (
-            "typed_write = memory_store",
-            body_of(&h, tw, "memory_store(places[0], values[0]);"),
-        ),
-        (
-            "typed_write = merge const place",
-            body_of(
-                &h,
-                tw,
-                "memory_merge(uint2(0u, PLACE_FIRST), values[0], masks[0]);",
-            ),
-        ),
-        (
-            "typed_write = merge const value",
-            body_of(&h, tw, "memory_merge(places[0], 5u, 0xffu);"),
-        ),
-        (
-            "merge = memory_store",
-            body_of(&h, mm, "memory_store(place, value);"),
-        ),
-        (
-            "merge = InterlockedOr only",
-            body_of(
-                &h,
-                mm,
-                "uint old;\nmemory.InterlockedOr(place.x * DWORD_BYTES, value & mask, old);",
-            ),
-        ),
-        (
-            "one channel",
-            h.replace(
-                "[unroll] for (uint c = 0u; c < 4u; c++)",
-                "[unroll] for (uint c = 0u; c < 1u; c++)",
-            ),
-        ),
-        (
-            "break -> no break",
-            h.replace(
-                "        if (c >= count)\n        {\n            break;\n        }\n",
-                "",
-            ),
-        ),
+        ("result used", commit("uint got2 = typed_store(0u, facts, false, 0u, add_pair(uint2(ld(119u + lane), 0u), 0u), 0u, uint4(ld(183u + lane), 0u, 0u, 0u), places, values, masks);\nif (got2 == 0u)\n{\ntyped_write(places, values, masks);\n}")),
+        ("copy of function", commit(&call.replace("typed_store(", "typed_store_copy(")).replace("void typed_write(", &format!("{copy}\nvoid typed_write("))),
+        ("constant data", commit(&call.replace("uint4(ld(183u + lane), 0u, 0u, 0u)", "uint4(1u, 0u, 0u, 0u)"))),
+        ("constant offset", commit(&call.replace("add_pair(uint2(ld(119u + lane), 0u), 0u)", "uint2(4u, 0u)"))),
+        ("no check loop call", h.replacen("uint got = typed_store(0u, facts, false, 0u, add_pair(uint2(ld(119u + lane), 0u), 0u), 0u, uint4(ld(183u + lane), 0u, 0u, 0u), places, values, masks);", "uint got = 0u;", 1)),
+        ("no unroll attr on c", h.replace("[unroll] for (uint c = 0u; c < 4u; c++)", "for (uint c = 0u; c < 4u; c++)")),
+        ("no init loop", h.replace("[unroll] for (uint n = 0u; n < 4u; n++)", "for (uint n = 0u; n < 4u; n++)")),
+        ("commit is the check", commit("uint got = typed_store(0u, facts, false, 0u, add_pair(uint2(ld(119u + lane), 0u), 0u), 0u, uint4(ld(183u + lane), 0u, 0u, 0u), places, values, masks);\nif (got != 0u && refused == 0u)\n{\nrefused = 4u + got;\n}")),
     ];
     let mut out = String::new();
     for (name, text) in variants {
