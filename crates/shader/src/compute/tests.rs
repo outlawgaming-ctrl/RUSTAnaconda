@@ -303,10 +303,11 @@ fn a_typed_store_checks_every_lane_before_it_writes_and_adds_its_helpers_once() 
     assert!(own.contains("count > 4u ? 6u : in_order ? 0u : 7u"));
     assert!(own.contains("count > 1u ? 3u : in_order ? 0u : 4u"));
     // The checks run first, the writes after, each lane through the same
-    // function.
-    let checking = own.find(", false);\n").unwrap();
-    let writing = own.find(", true);\n").unwrap();
+    // function; the writes are typed_write's, apart from it.
+    let checking = own.find("uint got = typed_store(").unwrap();
+    let writing = own.find("typed_write(places, values, masks);\n").unwrap();
     assert!(checking < writing);
+    assert_eq!(own.matches("void typed_write(").count(), 1);
     assert!(own.contains("add_pair(uint2(0u, 0u), 0u), ld(4u), uint4("));
     assert_eq!(lowered.approximations().len(), 3, "the lane order");
     // The MTBUF format is the instruction's, a constant.

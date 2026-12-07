@@ -58,12 +58,20 @@ uint channel_placed(uint bits, uint sub)
 // (a pair) with the SGPR offset `soffset` added, of record `index` when
 // `indexed`, through the descriptor at SGPR `first`, its channels made
 // from `data`. Gives 0, or the first TYPED_ code that applies: an
-// out-of-range element gives 0 and is not written. With `writing`, writes
-// each channel's bytes, keeping the rest of its dword; run first without,
-// for every lane, so a refused store writes nothing.
+// out-of-range element gives 0 and is not written. Writes nothing: each
+// channel's dword, bits and byte mask go to `places`, `values` and
+// `masks` for typed_write, a place PLACE_NOT_GIVEN where none is written.
+// Run for every lane before any lane writes, so a refused store writes
+// nothing.
 uint typed_store(uint first, uint facts, bool indexed, uint index, uint2 offset, uint soffset,
-    uint4 data, bool writing)
+    uint4 data, out uint2 places[4], out uint values[4], out uint masks[4])
 {
+    [unroll] for (uint n = 0u; n < 4u; n++)
+    {
+        places[n] = uint2(0u, PLACE_NOT_GIVEN);
+        values[n] = 0u;
+        masks[n] = 0u;
+    }
     uint size = typed_channel_bytes(facts);
     uint count = typed_channels(facts);
     uint3 counted = typed_at(first, size * count, indexed, index, add_pair(offset, soffset));
@@ -89,11 +97,6 @@ uint typed_store(uint first, uint facts, bool indexed, uint index, uint2 offset,
         return TYPED_UNALIGNED;
     }
     uint mask = size == 1u ? 0xffu : size == 2u ? 0xffffu : 0xffffffffu;
-    // Each channel's dword, bits and mask, found before any is written.
-    uint2 places[4] = { uint2(0u, PLACE_NOT_GIVEN), uint2(0u, PLACE_NOT_GIVEN),
-        uint2(0u, PLACE_NOT_GIVEN), uint2(0u, PLACE_NOT_GIVEN) };
-    uint values[4] = { 0u, 0u, 0u, 0u };
-    uint masks[4] = { 0u, 0u, 0u, 0u };
     // Unrolled to its four channels, as typed_lane's: it indexes a vector.
     [unroll] for (uint c = 0u; c < 4u; c++)
     {
@@ -116,24 +119,17 @@ uint typed_store(uint first, uint facts, bool indexed, uint index, uint2 offset,
         values[c] = channel_placed(bits.x, at.x & 3u);
         masks[c] = channel_placed(mask, at.x & 3u);
     }
-    // Written after the channel loop, by constant indices, in channel
-    // order: FXC refuses the program's lane loop around atomics inside the
-    // unrolled loop (X3531, can't unroll loops marked with loop attribute).
-    if (writing)
-    {
-        memory_merge(places[0], values[0], masks[0]);
-        if (count > 1u)
-        {
-            memory_merge(places[1], values[1], masks[1]);
-        }
-        if (count > 2u)
-        {
-            memory_merge(places[2], values[2], masks[2]);
-        }
-        if (count > 3u)
-        {
-            memory_merge(places[3], values[3], masks[3]);
-        }
-    }
     return 0u;
+}
+
+// Writes what typed_store found for a lane: each channel's bytes, keeping
+// the rest of its dword, in channel order. Apart from typed_store, so its
+// atomics follow no return: with them in typed_store, FXC refused the lane
+// loop around it (X3531, can't unroll loops marked with loop attribute).
+void typed_write(uint2 places[4], uint values[4], uint masks[4])
+{
+    memory_merge(places[0], values[0], masks[0]);
+    memory_merge(places[1], values[1], masks[1]);
+    memory_merge(places[2], values[2], masks[2]);
+    memory_merge(places[3], values[3], masks[3]);
 }

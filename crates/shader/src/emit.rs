@@ -131,6 +131,8 @@ const TYPED_LANE_REFUSALS: [(Refusal, &str); 7] = [
 const TYPED_LOAD_REFUSALS: usize = 5;
 /// A typed store's helpers, added to a program's tables once.
 const TYPED_STORE: &str = include_str!("store.hlsl");
+/// The locals a lane's `typed_store` fills and `typed_write` writes.
+const STORE_FOUND: &str = "uint2 places[4];\nuint values[4];\nuint masks[4];";
 /// A typed format's number formats, numbered from 1 in this order in its
 /// facts ([`typed_facts`]).
 const TYPED_NUMBERS: [(Number, &str); 5] = [
@@ -1064,15 +1066,15 @@ impl<'a> Emitter<'a> {
         let soffset = place
             .soffset
             .map_or("0u".to_string(), |sgpr| format!("ld({sgpr}u)"));
-        let call = |write: bool| {
+        let call = || {
             format!(
-                "typed_store({first}u, facts, {indexed}, {index}, add_pair(uint2({offset}, 0u), {}u), {soffset}, uint4({data}), {write})",
+                "typed_store({first}u, facts, {indexed}, {index}, add_pair(uint2({offset}, 0u), {}u), {soffset}, uint4({data}), places, values, masks)",
                 place.offset
             )
         };
         let lane = format!(
-            "uint got = {};\nif (got != 0u && refused == 0u)\n{{\nrefused = {select_refused}u + got;\n}}\n",
-            call(false)
+            "{STORE_FOUND}\nuint got = {};\nif (got != 0u && refused == 0u)\n{{\nrefused = {select_refused}u + got;\n}}\n",
+            call()
         );
         let exec = self.exec();
         let compute = format!(
@@ -1083,13 +1085,10 @@ impl<'a> Emitter<'a> {
         );
         Body {
             compute,
-            // [fastopt], as run()'s loop: with [loop], FXC tries to unroll
-            // this loop around the store's atomics and refuses it (X3531,
-            // can't unroll loops marked with loop attribute).
-            commit: format!(
-                "{{\n[fastopt] for (uint lane = 0u; lane < HELD; lane++)\n{{\nif (lane_bit(exec, lane))\n{{\n{};\n}}\n}}\n}}\n",
-                call(true)
-            ),
+            commit: each_active_lane(&format!(
+                "{STORE_FOUND}\n{};\ntyped_write(places, values, masks);\n",
+                call()
+            )),
             refusals,
         }
     }
