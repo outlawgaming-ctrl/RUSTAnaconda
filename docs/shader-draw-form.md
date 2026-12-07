@@ -432,7 +432,14 @@ shifts that were there, which the same guide states, so no count stops a
 wave. A byte made a float (`v_cvt_f32_ubyte0`..`3`) is exact whatever the
 float mode and is not counted as approximate; its clamp, omod, DPP and
 SDWA forms stop every wave by name, as modifiers not applied.
-`v_mul_hi_u32` and `s_mulk_i32` are exact. The sources are in
+`v_mul_hi_u32` and `s_mulk_i32` are exact. The first instruction batch
+(§12.4 step 5) adds 22 integer vector opcodes with no stop of their own:
+the minimum, maximum and their three-source forms, unsigned and signed;
+the three-source sums, ors and shifts; the 24-bit multiply-adds; the bit
+field extracts, whose offset and width are their low 5 bits (a width of 0
+gives 0); the byte permute with its sign and constant selectors; and the
+bit searches, which give -1 when they find no bit. A VOP3 clamp on any of
+them stops a wave by name. The sources are in
 [CREDITS.md](../CREDITS.md).
 
 A write of the float mode (`s_setreg_imm32_b32`, the shader resources
