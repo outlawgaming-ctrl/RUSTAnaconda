@@ -69,8 +69,12 @@ impl WriteTargets {
         self.mesh_arguments.insert(address, bytes);
     }
 
-    /// Which kinds of buffer the `bytes` at `base` overlap.
+    /// Which kinds of buffer the `bytes` at `base` overlap: none when
+    /// `bytes` is 0.
     pub fn overlaps(&self, base: u64, bytes: u64) -> Overlaps {
+        if bytes == 0 {
+            return Overlaps::default();
+        }
         let end = base.saturating_add(bytes);
         let any = |buffers: &BTreeMap<u64, u64>| {
             buffers
@@ -189,12 +193,7 @@ pub fn logged_dispatch_tables(
     commands: &[Command],
     first: &mut FirstDispatches,
 ) -> Vec<(usize, BTreeMap<u32, u64>)> {
-    let wanted = commands.iter().any(|c| match *c {
-        Command::ComputePipeline(program) => !first.full(Some(program)),
-        Command::Dispatch { .. } | Command::DispatchIndirect { .. } => !first.full(None),
-        _ => false,
-    });
-    if !wanted {
+    if !any_dispatch_wanted(commands, first) {
         return Vec::new();
     }
     let mut bound = Bound::default();
@@ -210,6 +209,20 @@ pub fn logged_dispatch_tables(
         bound.apply(command);
     }
     taken
+}
+
+/// Whether any dispatch in `commands` is under a compute program, bound as
+/// [`Bound`] binds it, whose first dispatches `first` has not all taken.
+fn any_dispatch_wanted(commands: &[Command], first: &FirstDispatches) -> bool {
+    let mut bound = Bound::default();
+    commands.iter().any(|&command| {
+        let wanted = matches!(
+            command,
+            Command::Dispatch { .. } | Command::DispatchIndirect { .. }
+        ) && !first.full(bound.compute_program);
+        bound.apply(command);
+        wanted
+    })
 }
 
 #[cfg(test)]
@@ -238,6 +251,7 @@ mod tests {
         assert_eq!(targets.overlaps(0xf00, 0x100), none, "just before");
         assert!(targets.overlaps(0xf00, 0x101).gpu_written);
         assert_eq!(targets.overlaps(0x1000, 0), none, "no bytes");
+        assert_eq!(targets.overlaps(0x1050, 0), none, "no bytes inside");
         let both = targets.overlaps(0, u64::MAX);
         assert!(both.gpu_written && both.mesh_arguments);
         let mesh = targets.overlaps(0xd659c4020, 0xc);
@@ -311,5 +325,24 @@ mod tests {
             logged_dispatch_tables(&bare, &mut first),
             [(0, BTreeMap::new())]
         );
+    }
+
+    #[test]
+    fn a_list_is_folded_only_while_a_bound_program_has_dispatches_to_log() {
+        let mut first = FirstDispatches::default();
+        for _ in 0..DISPATCHES_LOGGED_EACH {
+            first.take_program(Some(4));
+        }
+        let dispatch = Command::Dispatch { x: 1, y: 1, z: 1 };
+        let under_4 = [Command::ComputePipeline(4), dispatch];
+        assert!(
+            !any_dispatch_wanted(&under_4, &first),
+            "program 4 is full, though no-program dispatches are not"
+        );
+        assert!(any_dispatch_wanted(&[dispatch], &first), "no program");
+        let unbound = [Command::ComputePipeline(4), Command::NoPipeline, dispatch];
+        assert!(any_dispatch_wanted(&unbound, &first), "an unbind unbinds");
+        let under_5 = [Command::ComputePipeline(5)];
+        assert!(!any_dispatch_wanted(&under_5, &first), "no dispatch");
     }
 }
