@@ -35,7 +35,7 @@ fn probe_typed_store_selects() {
     let merge_start = h.find("void memory_merge(").unwrap();
     let merge_open = merge_start + h[merge_start..].find("\n{\n").unwrap() + 3;
     let merge_close = merge_open + h[merge_open..].find("\n}\n").unwrap();
-    let with_merge = |body: &str| format!("{}{}{}", &h[..merge_open], body, &h[merge_close..]);
+    let _with_merge = |body: &str| format!("{}{}{}", &h[..merge_open], body, &h[merge_close..]);
     for (name, text) in [
         ("as is", h.clone()),
         ("lane sets 9", h.replacen("refused = 4u + got;", "refused = 9u;", 1)),
