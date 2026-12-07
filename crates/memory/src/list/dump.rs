@@ -118,7 +118,8 @@ pub fn draw_dump(
         return None;
     }
     // The last pipeline command is the fold's pipeline: a bind sets it and
-    // an undescribed or mesh bind (`NoPipeline`, `MeshPipeline`) clears it,
+    // an undescribed, mesh or compute bind (`NoPipeline`, `MeshPipeline`,
+    // `ComputePipeline`) clears it,
     // in `Bound::apply`; a described mesh pipeline draws no plain draw
     // (replay refuses it as `MeshPipeline`), so it is not dumped either;
     // finding it from the end spares a whole fold for each draw of a
@@ -126,7 +127,10 @@ pub fn draw_dump(
     let last = recording.commands().iter().rev().find(|c| {
         matches!(
             c,
-            Command::Pipeline(_) | Command::NoPipeline | Command::MeshPipeline
+            Command::Pipeline(_)
+                | Command::NoPipeline
+                | Command::MeshPipeline
+                | Command::ComputePipeline(_)
         )
     });
     let Some(Command::Pipeline(pipeline)) =

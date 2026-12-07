@@ -416,10 +416,17 @@ pub enum Command {
     /// Slot 25, `SetPipelineState(pipeline object)`.
     Pipeline(Pipeline),
     /// Slot 25 called with a pipeline the recording cannot describe: a
-    /// compute pipeline, a graphics pipeline whose draw entries were not
-    /// made, or no pipeline object at all. It unbinds, so no draw after it
-    /// is made with the pipeline bound before it.
+    /// compute pipeline whose code was not read, a graphics pipeline whose
+    /// draw entries were not made, or no pipeline object at all. It
+    /// unbinds, so no draw or dispatch after it is made with the pipeline
+    /// bound before it.
     NoPipeline,
+    /// Slot 25 called with a compute pipeline, by the number the api side
+    /// gives its program: one number for each distinct code. It unbinds the
+    /// graphics pipeline as [`Command::NoPipeline`] does; replay still
+    /// refuses the dispatches after it, and names the program when it logs
+    /// them (docs/shader-draw-form.md §12.4 step 7).
+    ComputePipeline(usize),
     /// Slot 25 called with a mesh pipeline whose draw entries were not
     /// made: one whose stream holds the console's primitive shader record,
     /// which a mesh dispatch draws with (docs/shader-draw-form.md §12). It
@@ -458,7 +465,7 @@ pub enum Command {
     GraphicsRootConstants { index: u32, values: Span },
     /// Slot 39 (PC slot 35), `SetComputeRoot32BitConstants`, as
     /// [`Command::GraphicsRootConstants`] for the compute root signature.
-    /// No dispatch is replayed, so nothing binds or reads it yet.
+    /// No dispatch is replayed: [`Bound`] folds it for the dispatch log.
     ComputeRootConstants { index: u32, values: Span },
     /// Slot 47 (PC slot 43), `IASetIndexBuffer(*const
     /// D3D12_INDEX_BUFFER_VIEW)`: the view, or `None` for a null view,
@@ -808,6 +815,13 @@ pub struct Bound {
     /// Compute root descriptor tables slot 35 bound, by root parameter
     /// index.
     pub compute_tables: BTreeMap<u32, u64>,
+    /// Compute root constants slot 39 set, by root parameter index, as
+    /// [`Bound::graphics_constants`] are. An index holds a table or
+    /// constants.
+    pub compute_constants: BTreeMap<u32, Span>,
+    /// The program number of the compute pipeline the last slot 25 call
+    /// bound ([`Command::ComputePipeline`]); `None` after any other bind.
+    pub compute_program: Option<usize>,
     /// The primitive topology slot 20 set.
     pub topology: Option<Topology>,
     /// Vertex buffer views, one [`VERTEX_BUFFER_VIEW_BYTES`] span each, by
@@ -849,11 +863,21 @@ impl Bound {
             Command::BlendFactor(span) => self.blend_factor = Some(span),
             Command::StencilRef(value) => self.stencil_ref = value,
             Command::DepthBounds(bounds) => self.depth_bounds = Some(bounds),
+            // A pipeline is graphics or compute, so a bind of one kind
+            // unbinds the other.
             Command::Pipeline(pipeline) => {
-                (self.pipeline, self.mesh) = (Some(pipeline), pipeline.mesh)
+                (self.pipeline, self.mesh) = (Some(pipeline), pipeline.mesh);
+                self.compute_program = None;
             }
-            Command::NoPipeline => (self.pipeline, self.mesh) = (None, false),
-            Command::MeshPipeline => (self.pipeline, self.mesh) = (None, true),
+            Command::NoPipeline => {
+                (self.pipeline, self.mesh, self.compute_program) = (None, false, None)
+            }
+            Command::MeshPipeline => {
+                (self.pipeline, self.mesh, self.compute_program) = (None, true, None)
+            }
+            Command::ComputePipeline(program) => {
+                (self.pipeline, self.mesh, self.compute_program) = (None, false, Some(program))
+            }
             Command::DescriptorHeaps(heaps) => self.descriptor_heaps = heaps,
             Command::Topology(topology) => self.topology = Some(topology),
             Command::NoTopology => self.topology = None,
@@ -862,6 +886,7 @@ impl Bound {
             Command::ComputeRootSignature(id) => {
                 if self.compute_root_signature != Some(id) {
                     self.compute_tables.clear();
+                    self.compute_constants.clear();
                 }
                 self.compute_root_signature = Some(id);
             }
@@ -874,7 +899,12 @@ impl Bound {
                 self.graphics_root_signature = Some(id);
             }
             Command::ComputeRootTable { index, handle } => {
+                self.compute_constants.remove(&index);
                 self.compute_tables.insert(index, handle);
+            }
+            Command::ComputeRootConstants { index, values } => {
+                self.compute_tables.remove(&index);
+                self.compute_constants.insert(index, values);
             }
             // A root parameter is a table, a view or constants, so the last
             // bind at an index replaces the other kinds there.
@@ -919,7 +949,6 @@ impl Bound {
             | Command::Signal { .. }
             | Command::Wait { .. }
             | Command::LostBarrier
-            | Command::ComputeRootConstants { .. }
             | Command::Draw { .. }
             | Command::DrawIndexed { .. }
             | Command::Dispatch { .. }
@@ -1752,6 +1781,53 @@ mod tests {
         });
         let bound = Bound::fold(r.commands());
         (r, bound)
+    }
+
+    #[test]
+    fn a_compute_pipeline_unbinds_the_graphics_one_and_the_reverse() {
+        let (_, mut bound) = drawable();
+        bound.apply(Command::MeshPipeline);
+        bound.apply(Command::ComputePipeline(7));
+        assert_eq!(bound.compute_program, Some(7));
+        assert!(bound.pipeline.is_none() && !bound.mesh, "graphics unbound");
+        assert_eq!(draw_refusal(&bound, 0), Some(Refusal::NoPipeline));
+        bound.apply(Command::Pipeline(PIPELINE));
+        assert_eq!(bound.compute_program, None, "a graphics bind unbinds");
+        assert_eq!(draw_refusal(&bound, 0), None);
+        for unbind in [Command::NoPipeline, Command::MeshPipeline] {
+            bound.apply(Command::ComputePipeline(8));
+            bound.apply(unbind);
+            assert_eq!(bound.compute_program, None, "{unbind:?} unbinds");
+        }
+    }
+
+    #[test]
+    fn a_compute_root_index_holds_the_last_table_or_constants_set_there() {
+        let mut bound = Bound::default();
+        bound.apply(Command::ComputeRootSignature(1));
+        let values = Span { start: 0, len: 8 };
+        bound.apply(Command::ComputeRootTable {
+            index: 0,
+            handle: 10,
+        });
+        bound.apply(Command::ComputeRootConstants { index: 0, values });
+        bound.apply(Command::ComputeRootTable {
+            index: 1,
+            handle: 11,
+        });
+        assert_eq!(bound.compute_constants, BTreeMap::from([(0, values)]));
+        assert_eq!(bound.compute_tables, BTreeMap::from([(1, 11)]));
+        bound.apply(Command::ComputeRootTable {
+            index: 0,
+            handle: 12,
+        });
+        assert!(bound.compute_constants.is_empty(), "a table replaces");
+        bound.apply(Command::ComputeRootConstants { index: 2, values });
+        bound.apply(Command::ComputeRootSignature(1));
+        assert_eq!(bound.compute_constants.len(), 1, "the same signature keeps");
+        bound.apply(Command::ComputeRootSignature(2));
+        assert!(bound.compute_constants.is_empty(), "a new signature drops");
+        assert!(bound.graphics_constants.is_empty(), "not the graphics ones");
     }
 
     #[test]
