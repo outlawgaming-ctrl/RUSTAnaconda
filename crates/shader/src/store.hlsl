@@ -89,6 +89,11 @@ uint typed_store(uint first, uint facts, bool indexed, uint index, uint2 offset,
         return TYPED_UNALIGNED;
     }
     uint mask = size == 1u ? 0xffu : size == 2u ? 0xffffu : 0xffffffffu;
+    // Each channel's dword, bits and mask, found before any is written.
+    uint2 places[4] = { uint2(0u, PLACE_NOT_GIVEN), uint2(0u, PLACE_NOT_GIVEN),
+        uint2(0u, PLACE_NOT_GIVEN), uint2(0u, PLACE_NOT_GIVEN) };
+    uint values[4] = { 0u, 0u, 0u, 0u };
+    uint masks[4] = { 0u, 0u, 0u, 0u };
     // Unrolled to its four channels, as typed_lane's: it indexes a vector.
     [unroll] for (uint c = 0u; c < 4u; c++)
     {
@@ -107,9 +112,27 @@ uint typed_store(uint first, uint facts, bool indexed, uint index, uint2 offset,
         {
             return TYPED_VALUE;
         }
-        if (writing)
+        places[c] = place;
+        values[c] = channel_placed(bits.x, at.x & 3u);
+        masks[c] = channel_placed(mask, at.x & 3u);
+    }
+    // Written after the channel loop, by constant indices, in channel
+    // order: FXC refuses the program's lane loop around atomics inside the
+    // unrolled loop (X3531, can't unroll loops marked with loop attribute).
+    if (writing)
+    {
+        memory_merge(places[0], values[0], masks[0]);
+        if (count > 1u)
         {
-            memory_merge(place, channel_placed(bits.x, at.x & 3u), channel_placed(mask, at.x & 3u));
+            memory_merge(places[1], values[1], masks[1]);
+        }
+        if (count > 2u)
+        {
+            memory_merge(places[2], values[2], masks[2]);
+        }
+        if (count > 3u)
+        {
+            memory_merge(places[3], values[3], masks[3]);
         }
     }
     return 0u;
