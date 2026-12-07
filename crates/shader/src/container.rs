@@ -171,6 +171,10 @@ const _: () = assert!(TABLE_ROW_DWORDS == sgprs::ROW_DWORDS);
 pub const VERTEX_STAGE: usize = 4;
 /// The hardware stage slot of every pixel shader seen.
 const PIXEL_STAGE: usize = 5;
+/// The hardware stage slot of every primitive (mesh) shader the run logs
+/// show (docs/shader-draw-form.md §12.1): the stage [`mesh_entry`] makes
+/// entries for.
+pub const PRIMITIVE_STAGE: usize = 8;
 /// Where a pixel shader's record keeps how many dwords the runtime patches
 /// for each bound render target.
 const EXPORT_PATCH_DWORDS_AT: u64 = 0x19c;
@@ -771,13 +775,35 @@ pub struct DrawEntry {
     /// ([`ConsoleShader::unwritten`]): the host pipeline must mask their
     /// writes. None for a vertex entry.
     pub unwritten: Vec<u8>,
+    /// A mesh shader's compute entry, which runs its waves before `hlsl`,
+    /// its assembly entry ([`crate::assembly`]), draws them
+    /// ([`mesh_entry`]); none for a vertex or pixel entry.
+    pub mesh: Option<MeshEntry>,
+}
+
+/// The compute pass of a mesh shader's draw entry
+/// (docs/shader-draw-form.md §12.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeshEntry {
+    /// The compute entry ([`Lowered::mesh_waves`]): HLSL for
+    /// [`PROFILE`](crate::PROFILE), thread `x` running wave `x` of the
+    /// pass.
+    pub waves_hlsl: String,
+    /// Dwords of one wave's state in its `waves` buffer
+    /// ([`Layout::wave_dwords`](crate::Layout::wave_dwords)): a pass of
+    /// `groups` groups needs `2 * groups` of them.
+    pub wave_dwords: usize,
 }
 
 impl DrawEntry {
     /// Dwords of the entry's `stops` buffer, as
-    /// [`Lowered::draw_stop_slots`] gives them.
+    /// [`Lowered::draw_stop_slots`] gives them, or for a mesh shader's
+    /// entry as [`mesh_stop_names`](crate::mesh_stop_names) names them.
     pub fn stop_slots(&self) -> usize {
-        crate::draw::stop_slots(self.stops.len())
+        match self.mesh {
+            Some(_) => crate::mesh::stop_slots(self.stops.len()),
+            None => crate::draw::stop_slots(self.stops.len()),
+        }
     }
 }
 
@@ -903,6 +929,43 @@ pub fn pixel_entry(
     })
 }
 
+/// The entry of a mesh pipeline's primitive `container`, in place of
+/// [`vertex_entry`]'s (docs/shader-draw-form.md §12.3), or why it is not
+/// made; and what its lowering hands on to the pixel
+/// ([`Lowered::handed_on`]), none when the container is not read or is
+/// not of [`PRIMITIVE_STAGE`]. The program is lowered for whole waves
+/// ([`crate::lower`]); the entry's `hlsl` is its assembly entry
+/// ([`crate::assembly`]), its `mesh` the compute entry of its waves, and
+/// its stop names [`mesh_stop_names`](crate::mesh_stop_names)'. A mesh
+/// shader has no fetch.
+pub fn mesh_entry(container: &[u8]) -> (Result<DrawEntry, String>, Option<Vec<u8>>) {
+    let mesh = read(container)
+        .map_err(|error| format!("not read: {error}"))
+        .and_then(|shader| match shader.hardware_stage {
+            PRIMITIVE_STAGE => Ok((
+                shader.evidence.launch_sgprs(),
+                crate::lower(&shader.program, REPORT_STEP_LIMIT),
+            )),
+            stage => Err(format!(
+                "not made: hardware stage {stage}, not the primitive stage {PRIMITIVE_STAGE}"
+            )),
+        });
+    let handed_on = mesh.as_ref().ok().map(|(_, lowered)| lowered.handed_on());
+    let mesh = mesh.and_then(|(user_sgprs, lowered)| {
+        let waves_hlsl = lowered.mesh_waves().map_err(|e| format!("not made: {e}"))?;
+        let made = entry(crate::assembly(&lowered), &lowered, user_sgprs, Ok(None))?;
+        Ok(DrawEntry {
+            stop_names: crate::mesh_stop_names(lowered.stops()),
+            mesh: Some(MeshEntry {
+                waves_hlsl,
+                wave_dwords: lowered.layout.wave_dwords(),
+            }),
+            ..made
+        })
+    });
+    (mesh, handed_on)
+}
+
 /// A vertex `program` lowered for a draw, with its fetch plan (design
 /// vertex-fetch.md F5, F6) when `layout` is given and `inputs` holds a
 /// record: [`input::plan`] joins them, the scan behind the call passes
@@ -969,6 +1032,7 @@ fn entry(
         fetch: None,
         image: lowered.image(),
         unwritten: Vec::new(),
+        mesh: None,
     })
 }
 

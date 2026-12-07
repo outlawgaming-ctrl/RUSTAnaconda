@@ -1449,6 +1449,7 @@ pub(crate) mod tests {
             fetch: None,
             image: None,
             unwritten: Vec::new(),
+            mesh: None,
         };
         let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
         draws
@@ -1600,6 +1601,7 @@ pub(crate) mod tests {
             fetch: None,
             image: None,
             unwritten: Vec::new(),
+            mesh: None,
         };
         let setup = Setup {
             read: vec![HANDED_ON],
@@ -2015,6 +2017,7 @@ pub(crate) mod tests {
             fetch: None,
             image: None,
             unwritten: Vec::new(),
+            mesh: None,
         };
         let mut draws = Draws {
             entries: BTreeMap::new(),
