@@ -10,7 +10,12 @@ use super::{compile, root_signature, run, turn, uploaded};
 use crate::corpus::mesh::{head, interpreted, memory, request, FIRST_GROUP, GROUPS, MESH_GROUP};
 use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT};
 use anaconda_d3d12::gpu::blit::{blob_bytes, committed, texture_desc};
-use anaconda_d3d12::gpu::draw::{created_root_signature, pipeline, Targets};
+// The mesh draw is made over the run's draw root signature, whose
+// `waves` parameter the assembly entry reads.
+use anaconda_d3d12::gpu::draw::{
+    pipeline, root_signature as draw_root_signature, Targets, LAUNCH_ROOT, MEMORY1_ROOT,
+    MEMORY_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT, WAVES_ROOT,
+};
 use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
@@ -18,8 +23,7 @@ use anaconda_measure::HatchTally;
 use anaconda_pipeline::OPAQUE;
 use anaconda_shader::{
     assembly, lower, lower_lane, memory_image, mesh_stop_names, ColourTarget, Linkage, Lowered,
-    PixelLaunch, Region, Stop, GROUP_VERTICES, MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS,
-    PROFILE, VERTEX_PROFILE, VERTEX_STOPS, WAVES_REGISTER,
+    PixelLaunch, Region, Stop, GROUP_VERTICES, PIXEL_PROFILE, PROFILE, VERTEX_PROFILE,
 };
 use anaconda_wave::export::ColourFormat;
 use anaconda_wave::memory::Memory;
@@ -33,15 +37,6 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32B32A32_FLOAT, DXG
 
 /// The target's width and height in pixels.
 const SIZE: u32 = 16;
-/// The root parameters of the mesh draw: `memory` (t0) and `launch` (t1),
-/// which the pixel entry declares, each stage's `stops`, `memory1` (t3)
-/// and the assembly entry's `waves`.
-const MEMORY_ROOT: u32 = 0;
-const LAUNCH_ROOT: u32 = 1;
-const VERTEX_STOPS_ROOT: u32 = 2;
-const PIXEL_STOPS_ROOT: u32 = 3;
-const MEMORY1_ROOT: u32 = 4;
-const WAVES_ROOT: u32 = 5;
 
 /// The states the pass's waves leave: `lowered`'s compute entry run on
 /// WARP over `memory`, one thread a wave, from a launch block whose first
@@ -53,7 +48,7 @@ fn pass(gpu: &GpuContext, lowered: &Lowered, memory: &Memory) -> Vec<u32> {
     let regions = [Region::of(memory), Region::NONE];
     let launch = lowered
         .layout
-        .mesh_launch(&head(memory), regions, FIRST_GROUP);
+        .mesh_launch(&head(memory), regions, None, FIRST_GROUP);
     let waves = GROUPS as usize * GROUP_WAVES;
     let before = vec![0; waves * lowered.layout.wave_dwords()];
     let image = memory_image(memory);
@@ -105,7 +100,7 @@ fn a_mesh_pass_leaves_each_wave_as_launch_and_the_interpreter_do() {
 /// Each group of the pass's meshlet, or why it has none, by
 /// `anaconda_wave::mesh::assemble` of the interpreter's waves over
 /// `memory`.
-fn meshlets(memory: &Memory) -> Vec<Result<Meshlet, Refusal>> {
+pub(super) fn meshlets(memory: &Memory) -> Vec<Result<Meshlet, Refusal>> {
     let ran: Vec<Wave64> = interpreted(memory, STEP_LIMIT)
         .into_iter()
         .map(|(_, ran, _)| ran)
@@ -117,7 +112,10 @@ fn meshlets(memory: &Memory) -> Vec<Result<Meshlet, Refusal>> {
 
 /// Each triangle of `meshlet` with its corners in clip space and the
 /// colour the pixel shape draws its first corner's `param0` in.
-fn triangles(meshlet: &Meshlet, memory: &Memory) -> Vec<(Vec<[f32; 4]>, [u32; CHANNELS])> {
+pub(super) fn triangles(
+    meshlet: &Meshlet,
+    memory: &Memory,
+) -> Vec<(Vec<[f32; 4]>, [u32; CHANNELS])> {
     let vertex = |v: u32| meshlet.vertices[v as usize].as_ref().unwrap();
     let made = meshlet.triangles.iter().flatten().map(|&corners| {
         let positions = corners.map(|v| vertex(v).position.map(f32::from_bits));
@@ -228,7 +226,7 @@ impl MeshDraw {
         let pixel = ps
             .pixel(&linkage, &targets, &PixelLaunch::default())
             .unwrap();
-        let root = mesh_root_signature(device);
+        let root = draw_root_signature(device).unwrap();
         let vs = compile(&vertex, VERTEX_PROFILE).unwrap();
         let ps_code = compile(&pixel, PIXEL_PROFILE).unwrap();
         let formats = Targets {
@@ -374,38 +372,4 @@ impl MeshDraw {
             pixel_stops,
         }
     }
-}
-
-/// The root signature of the mesh draw: the draw entries' bindings the
-/// assembly and pixel entries use, and `waves` for the vertex stage.
-fn mesh_root_signature(device: &ID3D12Device) -> ID3D12RootSignature {
-    let parameter = |kind, register: u8, visibility| D3D12_ROOT_PARAMETER {
-        ParameterType: kind,
-        Anonymous: D3D12_ROOT_PARAMETER_0 {
-            Descriptor: D3D12_ROOT_DESCRIPTOR {
-                ShaderRegister: register.into(),
-                RegisterSpace: 0,
-            },
-        },
-        ShaderVisibility: visibility,
-    };
-    let (srv, uav) = (D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
-    // In the order of MEMORY_ROOT, LAUNCH_ROOT, VERTEX_STOPS_ROOT,
-    // PIXEL_STOPS_ROOT, MEMORY1_ROOT and WAVES_ROOT.
-    let parameters = [
-        parameter(srv, 0, D3D12_SHADER_VISIBILITY_ALL),
-        parameter(srv, 1, D3D12_SHADER_VISIBILITY_ALL),
-        parameter(uav, VERTEX_STOPS, D3D12_SHADER_VISIBILITY_VERTEX),
-        parameter(uav, PIXEL_STOPS, D3D12_SHADER_VISIBILITY_PIXEL),
-        parameter(srv, MEMORY1_REGISTER, D3D12_SHADER_VISIBILITY_ALL),
-        parameter(srv, WAVES_REGISTER, D3D12_SHADER_VISIBILITY_VERTEX),
-    ];
-    let desc = D3D12_ROOT_SIGNATURE_DESC {
-        NumParameters: parameters.len() as u32,
-        pParameters: parameters.as_ptr(),
-        NumStaticSamplers: 0,
-        pStaticSamplers: std::ptr::null(),
-        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
-    };
-    created_root_signature(device, &desc, "mesh draw root signature").unwrap()
 }

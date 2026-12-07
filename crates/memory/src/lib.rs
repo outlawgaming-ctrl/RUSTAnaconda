@@ -177,6 +177,22 @@ pub struct DrawPipeline<'a> {
     /// it lowers a sample (docs/shader-draw-form.md §11.10): the draw's
     /// resolver reads the T# there and binds the image it names.
     pub image: Option<ImageSite>,
+    /// For a mesh pipeline (docs/shader-draw-form.md §12.3), the compute
+    /// pass that runs its waves before `vertex`, its assembly entry, draws
+    /// them; `None` for every other.
+    pub mesh: Option<MeshPipeline<'a>>,
+}
+
+/// The compute pass of a mesh pipeline's draw (docs/shader-draw-form.md
+/// §12.4 step 4): `anaconda_shader::MeshEntry`, as the GPU side takes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeshPipeline<'a> {
+    /// The compute entry's HLSL (`anaconda_shader::Lowered::mesh_waves`),
+    /// thread `x` running wave `x` of the pass.
+    pub waves: &'a str,
+    /// Dwords of one wave's state in the `waves` buffer: a pass of `n`
+    /// groups needs `2 * n` of them.
+    pub wave_dwords: usize,
 }
 
 /// The title's graphics pipeline descriptions by number

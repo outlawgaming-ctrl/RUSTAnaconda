@@ -265,6 +265,31 @@ pub fn draw_launch(
     buffer: Option<&Buffer>,
     image: Option<[u32; 8]>,
 ) -> Vec<u32> {
+    Layout::default().launch(&launched(sgprs, prim_mask_sgpr), regions, buffer, image)
+}
+
+/// The launch block of one pass of a replayed mesh draw
+/// (docs/shader-draw-form.md §12.4 step 4) whose first group is
+/// `first_group`: [`draw_launch`]'s, with no vertex buffer, as
+/// [`Layout::mesh_launch`] makes it. The compute entry's waves and the
+/// assembly and pixel entries of the pass's draw all read it.
+///
+/// Panics as [`draw_launch`] does.
+pub fn mesh_pass_launch(
+    sgprs: &[(u8, u32)],
+    prim_mask_sgpr: u8,
+    regions: [Region; 2],
+    image: Option<[u32; 8]>,
+    first_group: u32,
+) -> Vec<u32> {
+    let wave = launched(sgprs, prim_mask_sgpr);
+    Layout::default().mesh_launch(&wave, regions, image, first_group)
+}
+
+/// The wave a replayed draw's launch block is made of: each `(sgpr,
+/// value)` of `sgprs`, the primitive mask in `s[prim_mask_sgpr]`, M0 and
+/// `PRIM_MASK`, every other register 0.
+fn launched(sgprs: &[(u8, u32)], prim_mask_sgpr: u8) -> Wave64 {
     let mut wave = Wave64::new();
     for &(sgpr, value) in sgprs {
         wave.sgprs[usize::from(sgpr)] = value;
@@ -272,7 +297,7 @@ pub fn draw_launch(
     wave.sgprs[usize::from(prim_mask_sgpr)] = DRAW_PRIM_MASK;
     wave.m0 = DRAW_PRIM_MASK;
     wave.prim_mask = DRAW_PRIM_MASK;
-    Layout::default().launch(&wave, regions, buffer, image)
+    wave
 }
 
 // The launch map's SGPR file is the wave's.
@@ -526,11 +551,19 @@ impl Layout {
 
     /// The launch block of a mesh pass whose first group is `first_group`
     /// (docs/shader-draw-form.md §12.3): [`launch`](Layout::launch)'s with
-    /// no vertex buffer and no image, and `first_group` at
-    /// [`LAUNCH_MESH_GROUP`]. Its head is what every wave of the pass is
-    /// launched with before its place in its group is set.
-    pub fn mesh_launch(&self, wave: &Wave64, regions: [Region; 2], first_group: u32) -> Vec<u32> {
-        let mut block = self.launch(wave, regions, None, None);
+    /// no vertex buffer, the T# `image` the pass's pixel entry samples, if
+    /// any, and `first_group` at [`LAUNCH_MESH_GROUP`]. Its head is what
+    /// every wave of the pass is launched with before its place in its
+    /// group is set; the waves read no image (a program that samples has
+    /// no compute entry, [`Lowered::mesh_waves`](crate::Lowered::mesh_waves)).
+    pub fn mesh_launch(
+        &self,
+        wave: &Wave64,
+        regions: [Region; 2],
+        image: Option<[u32; 8]>,
+        first_group: u32,
+    ) -> Vec<u32> {
+        let mut block = self.launch(wave, regions, None, image);
         block[LAUNCH_MESH_GROUP] = first_group;
         block
     }
@@ -878,7 +911,7 @@ mod tests {
         );
         assert_eq!(block[LAUNCH_MESH_GROUP], 0, "not a mesh pass");
         // A mesh pass's block: the same, with its first group.
-        let mesh = layout.mesh_launch(&wave, [region, second], 7);
+        let mesh = layout.mesh_launch(&wave, [region, second], None, 7);
         assert_eq!(mesh.len(), LAUNCH_SITES);
         assert_eq!(mesh[..LAUNCH_MESH_GROUP], block[..LAUNCH_MESH_GROUP]);
         assert_eq!(mesh[LAUNCH_MESH_GROUP], 7);
@@ -936,6 +969,35 @@ mod tests {
             block[LAUNCH_BUFFER..LAUNCH_IMAGE],
             [0x3456_7900, 0x12, 24, 4]
         );
+    }
+
+    #[test]
+    fn a_mesh_pass_block_is_the_draws_with_its_first_group() {
+        let sgprs = [(8, 0x3456_7890), (9, 0x12)];
+        let region = Region {
+            base: 0x12_3456_0000,
+            dwords: 0x40,
+        };
+        let regions = [region, Region::NONE];
+        let draw = draw_launch(&sgprs, 10, regions, None, None);
+        let pass = mesh_pass_launch(&sgprs, 10, regions, None, 64);
+        assert_eq!(pass[..LAUNCH_MESH_GROUP], draw[..LAUNCH_MESH_GROUP]);
+        assert_eq!(pass[LAUNCH_MESH_GROUP], 64);
+        // The pixel entry of the pass samples the image the block names.
+        let t = Texture {
+            base: 0x12_3456_7a00,
+            format: anaconda_wave::image::FORMAT_8_8_8_8_UNORM,
+            width: 12,
+            height: 5,
+            dst_sel: [4, 5, 6, 7],
+            base_level: 0,
+            last_level: 0,
+            sw_mode: 0,
+            kind: anaconda_wave::image::IMG_2D,
+        };
+        let pass = mesh_pass_launch(&sgprs, 10, regions, Some(t.words()), 0);
+        assert_eq!(pass[LAUNCH_IMAGE], 1);
+        assert_eq!(pass[LAUNCH_IMAGE_WORDS..LAUNCH_IMAGE_SIZE], t.words());
     }
 
     #[test]

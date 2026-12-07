@@ -265,13 +265,22 @@ pub enum Hatch {
     /// blocks may differ from the console's where they read a wrongly
     /// guessed slot. Counted once per chunk. Removed with the switch.
     Bc1WindowGuess,
+    /// A made mesh draw (docs/shader-draw-form.md §12.4 step 4), whose
+    /// waves are launched as `anaconda_wave::mesh::launch` launches them:
+    /// EXEC every lane, the wave's place in its group in bits 24 to 27 of
+    /// `s3` (its other bits as the draw's launch block gives them), and
+    /// `v5` the thread's number, group times 128 plus its place in the
+    /// group. Those facts are read off the title's code, not seen on the
+    /// console. Counted once per such draw. Removed when a console capture
+    /// shows a mesh wave's launch registers.
+    MeshLaunchAssumed,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 38] = [
+    pub const ALL: [Hatch; 39] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -310,6 +319,7 @@ impl Hatch {
         Hatch::VideoNotDecoded,
         Hatch::TextureBlocksUnfitted,
         Hatch::Bc1WindowGuess,
+        Hatch::MeshLaunchAssumed,
     ];
 
     /// The hatch's position in [`Self::ALL`].

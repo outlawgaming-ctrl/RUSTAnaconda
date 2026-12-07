@@ -115,8 +115,14 @@ impl Lowered {
     /// its place in the group in `s3`, each lane's thread number in `v5`)
     /// and runs it; the state, exports and allocation request included,
     /// stays in `waves` for [`assembly`].
+    ///
+    /// A program that samples is refused ([`DrawError::VertexImage`]): the
+    /// image is bound for the pixel stage only.
     pub fn mesh_waves(&self) -> Result<String, DrawError> {
         whole_waves(self)?;
+        if self.image().is_some() {
+            return Err(DrawError::VertexImage);
+        }
         let wave_field = ((1u32 << WAVE_BITS) - 1) << WAVE_SHIFT;
         let mut text = self.head.clone();
         for (name, value) in [

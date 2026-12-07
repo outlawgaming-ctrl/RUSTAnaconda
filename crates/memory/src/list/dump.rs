@@ -119,7 +119,8 @@ pub fn draw_dump(
     }
     // The last pipeline command is the fold's pipeline: a bind sets it and
     // an undescribed or mesh bind (`NoPipeline`, `MeshPipeline`) clears it,
-    // in `Bound::apply`;
+    // in `Bound::apply`; a described mesh pipeline draws no plain draw
+    // (replay refuses it as `MeshPipeline`), so it is not dumped either;
     // finding it from the end spares a whole fold for each draw of a
     // dumped description.
     let last = recording.commands().iter().rev().find(|c| {
@@ -128,7 +129,9 @@ pub fn draw_dump(
             Command::Pipeline(_) | Command::NoPipeline | Command::MeshPipeline
         )
     });
-    let Some(Command::Pipeline(pipeline)) = last else {
+    let Some(Command::Pipeline(pipeline)) =
+        last.filter(|c| !matches!(c, Command::Pipeline(p) if p.mesh))
+    else {
         return None;
     };
     let number = lock().admit(pipeline.description)?;
@@ -513,6 +516,7 @@ mod tests {
             state_carried: false,
             topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
             plan_changed: None,
+            mesh: false,
         })
     }
 
@@ -572,6 +576,19 @@ mod tests {
         assert_eq!(dump(&fresh, &mesh), None, "a mesh bind unbinds");
         assert_eq!(
             fresh.lock().unwrap().admit(9),
+            Some(1),
+            "and admits nothing"
+        );
+        let mut described = Recording::new();
+        let Command::Pipeline(mut made) = pipeline(10) else {
+            unreachable!()
+        };
+        made.mesh = true;
+        described.push(Command::Pipeline(made));
+        let fresh = Mutex::new(Dumps::new());
+        assert_eq!(dump(&fresh, &described), None, "a mesh pipeline draws none");
+        assert_eq!(
+            fresh.lock().unwrap().admit(10),
             Some(1),
             "and admits nothing"
         );
@@ -893,6 +910,7 @@ mod tests {
             state_carried: true,
             topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
             plan_changed: None,
+            mesh: false,
         }));
         r.push(Command::GraphicsRootSignature(0x20));
         r.push(Command::RenderTargets(RenderTargets {
@@ -946,6 +964,7 @@ mod tests {
             state_carried: true,
             topology_type: TOPOLOGY_TRIANGLE,
             plan_changed: None,
+            mesh: false,
         }));
         r.push(Command::GraphicsRootSignature(0x20));
         let desc = texture_desc(DEPTH_FORMAT, 1, 1);

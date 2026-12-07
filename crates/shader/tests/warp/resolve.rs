@@ -12,14 +12,19 @@
 //! A fetching vertex entry (design vertex-fetch.md F7) reads its position
 //! from a bound vertex buffer through the launch block's buffer header,
 //! with no root view, so the region is the buffer's.
+//! A mesh dispatch (§12.4 step 4) runs the corpus's mesh-shaped program
+//! through its waves' compute pipeline and draws its assembly entry, in
+//! the resolver's passes.
 //! Not exercised here: a depth target, hardware, and a write-watched
 //! region.
 
 use super::draw::{
-    pixel, placed, triangle_drawn, vertex, Listed, Readback, CHANNELS, CLEAR, DEPTH, HOST_BYTES,
-    MEMORY_BASE, TRIANGLE,
+    pixel, placed, triangle_drawn, triangles_drawn, vertex, Listed, Readback, CHANNELS, CLEAR,
+    DEPTH, HOST_BYTES, MEMORY_BASE, TRIANGLE,
 };
+use super::mesh::{meshlets, triangles};
 use super::turn;
+use crate::corpus::mesh::{self, FIRST_GROUP, GROUPS, MESH_GROUP};
 use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT, VERTEX_FROM_SGPRS};
 use anaconda_d3d12::gpu::title_memory::TitleHeaps;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
@@ -28,16 +33,18 @@ use anaconda_memory::list::replay::{Executed, Unresolved};
 use anaconda_memory::list::resolve::{FetchFacts, FetchInput};
 use anaconda_memory::list::target::fixture::{bound_render_target, render_target_entry, SIDE};
 use anaconda_memory::list::{self as recorded, Command, Recording, Topology, VertexBuffer};
-use anaconda_memory::{DrawPipeline, GpuMemory};
+use anaconda_memory::{DrawPipeline, GpuMemory, MeshPipeline};
 use anaconda_pipeline::launch::{Launch as SgprLaunch, LaunchRefusal, Source, SourceKind};
 use anaconda_pipeline::root_signature::Descriptor;
 use anaconda_pipeline::{OPAQUE, TOPOLOGY_TRIANGLE};
 use anaconda_shader::{
-    lower_lane, lower_lane_fetching, ColourTarget, Launch, Linkage, Lowered, PixelLaunch,
+    assembly, lower, lower_lane, lower_lane_fetching, mesh_stop_names, ColourTarget, Launch,
+    Linkage, Lowered, PixelLaunch,
 };
 use anaconda_wave::export::ColourFormat;
 use anaconda_wave::fetch::{Fetch, Format, Input, FLOAT_BYTES};
 use anaconda_wave::memory::Memory;
+use std::collections::BTreeSet;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use windows::Win32::Graphics::Dxgi::Common::{
@@ -59,6 +66,8 @@ const NO_VIEW: usize = 3;
 const FETCHES: usize = 4;
 /// One whose vertex entry fetches, with root view 0 choosing the region.
 const FETCHES_IN_VIEW: usize = 5;
+/// The mesh description, alone in its list ([`mesh_described`]).
+const MESH: usize = 0;
 /// The target's format, and the other format.
 const FLOAT4: u32 = DXGI_FORMAT_R32G32B32A32_FLOAT.0 as u32;
 const UNORM4: u32 = DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32;
@@ -179,19 +188,7 @@ fn pipeline_of(vs: &Lowered) -> DrawPipeline<'static> {
             vertex_index: Some(0),
         })
         .unwrap();
-    let linkage = Linkage {
-        parameters: vec![0],
-        handed_on: Some(vs.handed_on()),
-    };
-    let targets = [ColourTarget {
-        slot: 0,
-        target: 0,
-        format: ColourFormat::Abgr16Float,
-        integer: false,
-    }];
-    let pixel = ps
-        .pixel(&linkage, &targets, &PixelLaunch::default())
-        .unwrap();
+    let pixel = pixel_shape(vs, &ps);
     DrawPipeline {
         vertex: vertex.leak(),
         geometry: None,
@@ -207,6 +204,72 @@ fn pipeline_of(vs: &Lowered) -> DrawPipeline<'static> {
         fetch: None,
         interpolates: false,
         image: None,
+        mesh: None,
+    }
+}
+
+/// The pixel shape `ps`'s entry, linked to what `vs` hands on and drawing
+/// to the float target.
+fn pixel_shape(vs: &Lowered, ps: &Lowered) -> String {
+    let linkage = Linkage {
+        parameters: vec![0],
+        handed_on: Some(vs.handed_on()),
+    };
+    let targets = [ColourTarget {
+        slot: 0,
+        target: 0,
+        format: ColourFormat::Abgr16Float,
+        integer: false,
+    }];
+    ps.pixel(&linkage, &targets, &PixelLaunch::default())
+        .unwrap()
+}
+
+/// The mesh description: [`MESH_GROUP`]'s assembly entry and the pixel
+/// shape drawing to the float target, with the waves' compute entry,
+/// s[0:1] from root view 0 (the memory's address, as the corpus launches
+/// it).
+fn mesh_pipeline() -> DrawPipeline<'static> {
+    let lowered = lower(MESH_GROUP, STEP_LIMIT);
+    let ps = lower_lane(PIXEL_SHAPE, STEP_LIMIT);
+    let launch = SgprLaunch {
+        sources: vec![Source {
+            first: 0,
+            kind: SourceKind::View { parameter: 0 },
+        }],
+        prim_mask_sgpr: USER_SGPRS as u8,
+    };
+    DrawPipeline {
+        vertex: assembly(&lowered).unwrap().leak(),
+        geometry: None,
+        pixel: pixel_shape(&lowered, &ps).leak(),
+        targets: &[FLOAT4],
+        depth: 0,
+        topology: TOPOLOGY_TRIANGLE,
+        samples: 1,
+        state: &OPAQUE,
+        launch: Ok(Box::leak(Box::new(launch))),
+        stop_slots: [
+            mesh_stop_names(lowered.stops()).len(),
+            ps.draw_stop_slots(),
+            0,
+        ],
+        stop_names: [&[], &[]],
+        fetch: None,
+        interpolates: false,
+        image: None,
+        mesh: Some(MeshPipeline {
+            waves: lowered.mesh_waves().unwrap().leak(),
+            wave_dwords: lowered.layout.wave_dwords(),
+        }),
+    }
+}
+
+/// The one description [`MESH`].
+fn mesh_described() -> Listed<'static> {
+    Listed {
+        pipelines: vec![mesh_pipeline()],
+        asked: AtomicUsize::new(0),
     }
 }
 
@@ -317,6 +380,7 @@ fn list_into(
             state_carried: true,
             topology_type: TOPOLOGY_TRIANGLE,
             plan_changed: None,
+            mesh: false,
         }),
         Command::GraphicsRootSignature(1),
         Command::GraphicsRootView {
@@ -363,35 +427,40 @@ struct Title {
 
 impl Title {
     fn new(gpu: &Arc<GpuContext>) -> Title {
-        // SAFETY: a fresh allocation, released in `drop`.
-        let host =
-            unsafe { VirtualAlloc(None, HOST_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
-        assert!(!host.is_null());
-        let memory = scene();
-        // SAFETY: the allocation is HOST_BYTES long and the scene ends at
-        // its end.
-        unsafe {
-            let dwords = std::slice::from_raw_parts_mut(host.cast::<u32>(), HOST_BYTES / 4);
-            dwords[SCENE_AT / 4..].copy_from_slice(&memory.dwords);
+        let listed = [
+            DRAWS,
+            OTHER_FORMAT,
+            NO_LAUNCH,
+            NO_VIEW,
+            FETCHES,
+            FETCHES_IN_VIEW,
+        ];
+        Title::of(gpu, described(), listed.into(), |dwords| {
+            dwords[SCENE_AT / 4..].copy_from_slice(&scene().dwords);
             let fetched = (0..TRIANGLE.len()).flat_map(|n| fetched_vertex(n).1[..3].to_vec());
             for (dword, value) in dwords[FETCHED_AT / 4..].iter_mut().zip(fetched) {
                 *dword = value;
             }
-        }
+        })
+    }
+
+    /// As [`Title::new`], with the descriptions `described`, of which
+    /// `listed` are resolved, and the allocation's dwords written by
+    /// `fill`.
+    fn of(
+        gpu: &Arc<GpuContext>,
+        described: Listed<'static>,
+        listed: BTreeSet<usize>,
+        fill: impl FnOnce(&mut [u32]),
+    ) -> Title {
+        // SAFETY: a fresh allocation, released in `drop`.
+        let host =
+            unsafe { VirtualAlloc(None, HOST_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!host.is_null());
+        // SAFETY: the allocation is HOST_BYTES long, and not yet shared.
+        fill(unsafe { std::slice::from_raw_parts_mut(host.cast::<u32>(), HOST_BYTES / 4) });
         let heaps = TitleHeaps::new(gpu.device().clone())
-            .with_draw_resolve(
-                gpu.clone(),
-                Arc::new(described()),
-                [
-                    DRAWS,
-                    OTHER_FORMAT,
-                    NO_LAUNCH,
-                    NO_VIEW,
-                    FETCHES,
-                    FETCHES_IN_VIEW,
-                ]
-                .into(),
-            )
+            .with_draw_resolve(gpu.clone(), Arc::new(described), listed)
             .unwrap();
         heaps.commit(host as u64, HOST_BYTES as u64).unwrap();
         Title {
@@ -666,4 +735,107 @@ fn a_draw_fetches_its_vertices_from_its_buffer_and_refuses_another_region() {
         fetching(FETCHES_IN_VIEW, title.address, Some(elsewhere)),
         Unresolved::FetchRegion,
     );
+}
+
+/// A list that clears the float target, binds the mesh description with
+/// root view 0 at `address` and every piece of state its draw needs, and
+/// dispatches `groups` mesh groups.
+fn mesh_list(address: u64, groups: u32) -> Recording {
+    let mut r = Recording::new();
+    let side = SIDE as f32;
+    let scissor: Vec<u8> = [0, 0, SIDE as i32, SIDE as i32]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let commands = [
+        Command::ClearRenderTarget {
+            handle: HANDLE,
+            color: r.copy(&le(&clear_colour(FLOAT4))).unwrap(),
+            rects: r.copy(&[]).unwrap(),
+            view: render_target_entry(&mut r, FLOAT4, RESOURCE),
+        },
+        Command::Viewports(r.copy(&le(&[0.0, 0.0, side, side, 0.0, 1.0])).unwrap()),
+        Command::Scissors(r.copy(&scissor).unwrap()),
+        Command::BlendFactor(r.copy(&le(&[1.0; 4])).unwrap()),
+        Command::Pipeline(recorded::Pipeline {
+            description: MESH,
+            state_carried: true,
+            topology_type: TOPOLOGY_TRIANGLE,
+            plan_changed: None,
+            mesh: true,
+        }),
+        Command::GraphicsRootSignature(1),
+        Command::GraphicsRootView {
+            index: 0,
+            address,
+            kind: Some(Descriptor::Srv),
+        },
+        bound_render_target(&mut r, HANDLE, FLOAT4, RESOURCE),
+        Command::DispatchMesh {
+            x: groups,
+            y: 1,
+            z: 1,
+        },
+    ];
+    for command in commands {
+        r.push(command);
+    }
+    r
+}
+
+/// What this proves: a mesh dispatch replayed through the resolver runs
+/// its waves' compute pipeline over the title region its root view lies
+/// in and draws, through its assembly entry, the triangles
+/// `anaconda_wave::mesh::assemble` gives for its groups, into the host
+/// target; it counts `Hatch::MeshLaunchAssumed`. Groups 0 to 4 ask for
+/// nothing (their count dwords are zero) and draw nothing.
+#[test]
+fn a_mesh_dispatch_through_the_resolver_draws_its_groups_triangles() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let scene = mesh::memory(None);
+    let title = Title::of(&gpu, mesh_described(), [MESH].into(), |dwords| {
+        dwords[..scene.dwords.len()].copy_from_slice(&scene.dwords);
+    });
+    let executed = title.execute(&mesh_list(title.host as u64, FIRST_GROUP + GROUPS));
+    assert_eq!(
+        executed,
+        Executed {
+            draws_made: 1,
+            draws_waited: 1,
+            clears_made: 1,
+            draws_approximate: 1,
+            draws_placeholder: 1,
+            draws_mesh_launch_assumed: 1,
+            ..Executed::default()
+        }
+    );
+
+    let target = title.heaps().host_target(RESOURCE).expect("a host target");
+    let pixels = Readback::of(&gpu, &target);
+    let expected: Vec<_> = meshlets(&scene)
+        .iter()
+        .flat_map(|meshlet| triangles(meshlet.as_ref().unwrap(), &scene))
+        .collect();
+    assert_eq!(expected.len(), GROUPS as usize, "a triangle a group");
+    let list: Vec<_> = expected
+        .iter()
+        .map(|(c, colour)| (&c[..], *colour))
+        .collect();
+    let clear = [CLEAR.to_bits(); CHANNELS];
+    let inside = triangles_drawn(&pixels, SIDE, &list, clear);
+    assert!(inside.iter().all(|n| *n > 0), "{inside:?}");
+
+    // An indirect mesh dispatch stays refused, by name.
+    let mut indirect = mesh_list(title.host as u64, 1);
+    indirect.push(Command::DispatchMeshIndirect {
+        arguments: 0,
+        offset: 0,
+    });
+    let executed = title.execute(&indirect);
+    assert_eq!(executed.draws_made, 1);
+    assert_eq!(executed.draws_refused.of(Unresolved::MeshDispatch), 1);
 }
