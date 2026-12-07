@@ -193,11 +193,17 @@ pub(crate) const LAUNCH_REGION1: usize = LAUNCH_IMAGE + IMAGE_DWORDS;
 /// The SRV register (`t3`) of `memory1`, the second region's dwords; t2 is
 /// the sampled image's (`IMAGE_REGISTER`).
 pub const MEMORY1_REGISTER: u8 = 3;
+/// Then the number of the first mesh group a mesh pass runs
+/// (docs/shader-draw-form.md §12.3): its compute entry's thread `x` runs
+/// wave `x % 2` of group `first + x / 2` ([`Lowered::mesh_waves`](crate::Lowered::mesh_waves)).
+/// 0 for every other draw or dispatch. After the second region's header,
+/// so the offsets before it did not move.
+pub(crate) const LAUNCH_MESH_GROUP: usize = LAUNCH_REGION1 + REGION_DWORDS;
 /// Where the rest of the tail starts: the given bits of the program's
 /// scalar-load sites, one bit a site and 32 to a dword, then each site's
 /// dwords in site order (shader resources plan D1). No program has sites
 /// yet, so today the block ends here.
-pub(crate) const LAUNCH_SITES: usize = LAUNCH_REGION1 + REGION_DWORDS;
+pub(crate) const LAUNCH_SITES: usize = LAUNCH_MESH_GROUP + 1;
 
 /// The memory region a draw or dispatch reads as `memory` (t0): what the
 /// launch block's tail says of it. The binding itself holds the region's
@@ -481,8 +487,10 @@ impl Layout {
     /// ([`LAUNCH_REGION`]), then the buffer header ([`LAUNCH_BUFFER`]),
     /// all zero with no buffer, then the image header ([`LAUNCH_IMAGE`]),
     /// the size its base level's, all zero with no image, then the second
-    /// region's header ([`LAUNCH_REGION1`]), [`Region::NONE`] for none.
-    /// This is the only filler of the block. The compute entry reads only
+    /// region's header ([`LAUNCH_REGION1`]), [`Region::NONE`] for none,
+    /// then the first mesh group ([`LAUNCH_MESH_GROUP`]), 0: a mesh pass's
+    /// block is [`mesh_launch`](Layout::mesh_launch)'s. This is the only
+    /// filler of the block. The compute entry reads only
     /// the tail: its waves' registers come from `waves`.
     pub fn launch(
         &self,
@@ -511,7 +519,19 @@ impl Layout {
             header
         }));
         block.extend(region1.header());
+        block.push(0);
         debug_assert_eq!(block.len(), LAUNCH_SITES, "no sites yet");
+        block
+    }
+
+    /// The launch block of a mesh pass whose first group is `first_group`
+    /// (docs/shader-draw-form.md §12.3): [`launch`](Layout::launch)'s with
+    /// no vertex buffer and no image, and `first_group` at
+    /// [`LAUNCH_MESH_GROUP`]. Its head is what every wave of the pass is
+    /// launched with before its place in its group is set.
+    pub fn mesh_launch(&self, wave: &Wave64, regions: [Region; 2], first_group: u32) -> Vec<u32> {
+        let mut block = self.launch(wave, regions, None, None);
+        block[LAUNCH_MESH_GROUP] = first_group;
         block
     }
 
@@ -809,7 +829,7 @@ mod tests {
             "no image"
         );
         assert_eq!(
-            block[LAUNCH_REGION1..],
+            block[LAUNCH_REGION1..LAUNCH_MESH_GROUP],
             [0; REGION_DWORDS],
             "no second region"
         );
@@ -852,7 +872,16 @@ mod tests {
             [0x3456_7800, 0x12, 3],
             "the first region is still at its place"
         );
-        assert_eq!(block[LAUNCH_REGION1..], [0x2f2f_0000, 1, 0x80]);
+        assert_eq!(
+            block[LAUNCH_REGION1..LAUNCH_MESH_GROUP],
+            [0x2f2f_0000, 1, 0x80]
+        );
+        assert_eq!(block[LAUNCH_MESH_GROUP], 0, "not a mesh pass");
+        // A mesh pass's block: the same, with its first group.
+        let mesh = layout.mesh_launch(&wave, [region, second], 7);
+        assert_eq!(mesh.len(), LAUNCH_SITES);
+        assert_eq!(mesh[..LAUNCH_MESH_GROUP], block[..LAUNCH_MESH_GROUP]);
+        assert_eq!(mesh[LAUNCH_MESH_GROUP], 7);
         // The binding holds the dwords alone, at index 0.
         assert_eq!(memory_image(&wave.memory), [7, 8, 9]);
         let empty = Memory {
@@ -897,7 +926,7 @@ mod tests {
             "no image"
         );
         assert_eq!(
-            block[LAUNCH_REGION1..],
+            block[LAUNCH_REGION1..LAUNCH_MESH_GROUP],
             [0; REGION_DWORDS],
             "no second region"
         );
