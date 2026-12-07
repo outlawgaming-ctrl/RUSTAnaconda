@@ -476,3 +476,65 @@ fn the_vertex_shape_from_sgprs_takes_its_base_from_s8_and_s9() {
     assert!(!exported.is_empty());
     assert_eq!(exported, run(corpus::VERTEX_SHAPE, 0x30));
 }
+
+/// The mesh-shaped program the WARP mesh tests run (docs/shader-draw-form.md
+/// §12.4 step 3) is what its comments say, is lowered whole, runs to the end
+/// on the interpreter as both waves of each group, and hands on the
+/// triangles it was written for; asking for more than 128 vertices, its
+/// first group is refused.
+#[test]
+fn the_mesh_program_is_lowered_and_hands_on_its_two_triangles() {
+    use anaconda_rdna::decode;
+    use anaconda_shader::assembly;
+    use anaconda_wave::mesh::{assemble, Meshlet, COUNTS};
+    use corpus::mesh::{interpreted, memory, request, MESH_GROUP};
+
+    let source = include_str!("corpus/mesh.rs");
+    let mut at = 0;
+    while at < MESH_GROUP.len() {
+        let (instruction, dwords) = decode(MESH_GROUP, at).unwrap();
+        let hex = format!("{:08x}", MESH_GROUP[at]);
+        let written = format!("0x{}_{}, // {instruction}\n", &hex[..4], &hex[4..]);
+        assert!(source.contains(&written), "{written}");
+        at += dwords;
+    }
+
+    let lowered = lower(MESH_GROUP, corpus::STEP_LIMIT);
+    for stop in lowered.stops() {
+        let lowered = !matches!(stop, Stop::NotLowered { .. });
+        assert!(lowered, "every instruction is lowered: {stop}");
+    }
+    assert!(lowered.mesh_waves().is_ok());
+    assert!(assembly(&lowered).is_ok());
+
+    let groups = |memory| -> Vec<Result<Meshlet, Refusal>> {
+        let waves = interpreted(&memory, corpus::STEP_LIMIT);
+        for (_, _, ended) in &waves {
+            assert!(ended.is_ok(), "{ended:?}");
+        }
+        let ran: Vec<Wave64> = waves.into_iter().map(|(_, ran, _)| ran).collect();
+        ran.chunks_exact(2)
+            .map(|group| assemble(&[group[0].clone(), group[1].clone()]))
+            .collect()
+    };
+    let meshlets = groups(memory(None));
+    let drawn = |meshlet: &Meshlet| -> Vec<(usize, [u32; 3])> {
+        let triangles = meshlet.triangles.iter().enumerate();
+        triangles.filter_map(|(p, t)| Some((p, (*t)?))).collect()
+    };
+    let first = meshlets[0].as_ref().unwrap();
+    assert_eq!(first.triangles.len(), 2);
+    assert_eq!(drawn(first), [(0, [0, 1, 2])]);
+    let second = meshlets[1].as_ref().unwrap();
+    assert_eq!(second.triangles.len(), 65);
+    assert_eq!(drawn(second), [(64, [64, 65, 0])]);
+    for meshlet in [first, second] {
+        let shaded = meshlet.vertices.iter().flatten().count();
+        assert_eq!(shaded, 3, "each triangle's corners are shaded");
+    }
+
+    // More than 128 vertices: the first group is refused, the second not.
+    let refused = groups(memory(Some(request((129, 1)))));
+    assert_eq!(refused[0], Err(COUNTS));
+    assert!(refused[1].is_ok());
+}
