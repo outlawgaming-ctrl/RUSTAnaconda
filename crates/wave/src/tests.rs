@@ -1505,6 +1505,22 @@ fn a_32_bit_address_is_read_in_the_window_the_memory_starts_in() {
 }
 
 #[test]
+fn a_dword_is_written_where_it_is_read_and_nowhere_else() {
+    let mut across = Memory {
+        base: 0xffff_fff8,
+        dwords: vec![1, 2, 3, 4],
+    };
+    // A 32-bit address names the same dword for a write as for a read.
+    assert_eq!(across.set_dword(0x0000_0004, 9), Some(()));
+    assert_eq!(across.dword(0x1_0000_0004), Some(9));
+    let before = across.clone();
+    for address in [0x0000_0008, 0xffff_fff4, 0xffff_fff9] {
+        assert_eq!(across.set_dword(address, 5), None, "{address:#x}");
+    }
+    assert_eq!(across, before, "a write not given writes nothing");
+}
+
+#[test]
 fn a_load_through_another_descriptor_or_outside_the_memory_is_refused() {
     // A scalar load reads raw dwords whatever word 3's format and channel
     // selects say.
