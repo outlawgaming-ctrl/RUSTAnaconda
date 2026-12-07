@@ -380,6 +380,11 @@ pub const LANEWISE: &[(&str, Lanewise)] = &[
                 .wrapping_add(b)
         }),
     ),
+    // The set bits of source 0, plus source 1 (`v_bcnt_u32_b32`).
+    (
+        "v_bcnt_u32_b32",
+        Lanewise::Value(|a, b| a.count_ones().wrapping_add(b)),
+    ),
     ("v_add_co_u32", Lanewise::CarryOut(u32::overflowing_add)),
     ("v_sub_co_u32", Lanewise::CarryOut(u32::overflowing_sub)),
     (

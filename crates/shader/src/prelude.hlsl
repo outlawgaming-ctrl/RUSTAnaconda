@@ -1056,6 +1056,9 @@ uint v_ffbh_i32(uint a, uint b)
     return unlike != 0u ? leading_zeros(unlike) : NOT_FOUND;
 }
 
+// The set bits of source 0, plus source 1.
+uint v_bcnt_u32_b32(uint a, uint b) { return countbits(a) + b; }
+
 // The lanes of `mask`'s low or high dword that are below wave lane `lane`,
 // counted, plus source 1.
 uint v_mbcnt_lo_u32_b32(uint lane, uint a, uint b)

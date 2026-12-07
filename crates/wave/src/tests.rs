@@ -579,6 +579,15 @@ const LANEWISE_CASES: &[LanewiseCase] = &[
         ]),
         None,
     ),
+    // 2, 1, 2 and 32 bits set in v0, plus v2.
+    (
+        ("v_bcnt_u32_b32 v1, v0, v2", &[0xd7640001, 0x00020500]),
+        Some([
+            0x00000000, 0x80000001, 0x800000f2, 0x00000020, 0x00000000, 0x80000001, 0x800000f2,
+            0x00000020,
+        ]),
+        None,
+    ),
     (
         ("v_and_b32_e32 v1, v0, v2", &[0x36020500]),
         Some([
