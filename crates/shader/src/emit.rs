@@ -1083,7 +1083,13 @@ impl<'a> Emitter<'a> {
         );
         Body {
             compute,
-            commit: each_active_lane(&format!("{};\n", call(true))),
+            // [fastopt], as run()'s loop: with [loop], FXC tries to unroll
+            // this loop around the store's atomics and refuses it (X3531,
+            // can't unroll loops marked with loop attribute).
+            commit: format!(
+                "{{\n[fastopt] for (uint lane = 0u; lane < HELD; lane++)\n{{\nif (lane_bit(exec, lane))\n{{\n{};\n}}\n}}\n}}\n",
+                call(true)
+            ),
             refusals,
         }
     }
