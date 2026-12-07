@@ -978,6 +978,7 @@ fn a_dispatch_through_the_resolver_writes_its_count_into_the_title_region() {
     let dwords =
         || unsafe { std::slice::from_raw_parts(title.host.cast::<u32>(), HOST_BYTES / 4).to_vec() };
     let handle = title.host as u64 + COUNT_AT as u64;
+    let sent = gpu.queue().timeline().sent();
     let executed = title.execute(&count_list(Some(handle), [COUNT_GROUPS, 1, 1]));
     assert_eq!(
         executed,
@@ -985,6 +986,11 @@ fn a_dispatch_through_the_resolver_writes_its_count_into_the_title_region() {
             dispatches_made: 1,
             ..Executed::default()
         }
+    );
+    assert_eq!(
+        gpu.queue().timeline().sent(),
+        sent + 1,
+        "one host list: no draw read the region first"
     );
     let mut expected = vec![UNTOUCHED; HOST_BYTES / 4];
     expected[COUNT_AT / 4] = COUNT_GROUPS * GROUP_LANES;
@@ -1003,4 +1009,70 @@ fn a_dispatch_through_the_resolver_writes_its_count_into_the_title_region() {
     refused(count_list(None, [1, 1, 1]), Unresolved::RootTable);
     refused(count_list(Some(UNTRACKED), [1, 1, 1]), Unresolved::Memory);
     assert!(dwords() == expected, "a refused dispatch writes nothing");
+}
+
+/// The draw descriptions of [`described`] and the compute program of
+/// [`counts`].
+struct DrawsAndCounts(Listed<'static>, Counts);
+
+impl Descriptions for DrawsAndCounts {
+    fn make(
+        &self,
+        description: usize,
+        make: &mut dyn FnMut(&DrawPipeline<'_>) -> Result<usize, String>,
+    ) -> Result<usize, String> {
+        self.0.make(description, make)
+    }
+
+    fn compute(&self, program: usize) -> Result<ComputeProgram, String> {
+        self.1.compute(program)
+    }
+}
+
+/// What this proves (compute replay plan C4): a dispatch that writes the
+/// title region a draw earlier in the same execute read is recorded in a
+/// host list of its own, submitted after the draw's, so the buffer is in
+/// the common state its transition names rather than the read state the
+/// draw promoted it to. Both are made, and the count lands in the
+/// title's bytes as when the dispatch runs alone.
+#[test]
+fn a_dispatch_after_a_draw_that_read_its_region_starts_a_new_host_list() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let described = DrawsAndCounts(described(), counts());
+    let title = Title::of(&gpu, described, [DRAWS].into(), |dwords| {
+        dwords[SCENE_AT / 4..].copy_from_slice(&scene().dwords);
+        dwords[COUNT_AT / 4] = 0;
+    });
+    let draw = list(DRAWS, 0, title.address, 3, true);
+    let dispatch = count_list(
+        Some(title.host as u64 + COUNT_AT as u64),
+        [COUNT_GROUPS, 1, 1],
+    );
+    let sent = gpu.queue().timeline().sent();
+    let executed = title.heaps().execute(&[&draw, &dispatch]);
+    assert_eq!(
+        executed,
+        Executed {
+            draws_made: 1,
+            draws_waited: 1,
+            clears_made: 1,
+            draws_approximate: 1,
+            draws_placeholder: 1,
+            dispatches_made: 1,
+            ..Executed::default()
+        }
+    );
+    assert_eq!(
+        gpu.queue().timeline().sent(),
+        sent + 2,
+        "the draw's list, then the dispatch's"
+    );
+    // SAFETY: the allocation lives as long as `title`; the replayer has
+    // waited for its lists before `execute` returns.
+    let count = unsafe { *title.host.cast::<u32>().add(COUNT_AT / 4) };
+    assert_eq!(count, COUNT_GROUPS * GROUP_LANES);
 }

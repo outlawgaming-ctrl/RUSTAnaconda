@@ -665,6 +665,7 @@ impl Replayer {
             resolve: &*self.resolve,
             list: None,
             depth_bounds: NO_DEPTH_BOUNDS,
+            read: Vec::new(),
             kept: Vec::new(),
             failed: None,
             probes: Vec::new(),
@@ -990,6 +991,12 @@ const RGBA8_FORMATS: [DXGI_FORMAT; 3] = [
     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
 ];
 
+/// Whether any of the addresses `read` lies in the `bytes` from `start`.
+fn reads_in(read: &[u64], start: u64, bytes: u64) -> bool {
+    read.iter()
+        .any(|&address| address.wrapping_sub(start) < bytes)
+}
+
 /// The depth bounds of a new D3D12 list.
 const NO_DEPTH_BOUNDS: [f32; 2] = [0.0, 1.0];
 
@@ -1004,6 +1011,10 @@ struct Recorder<'a> {
     /// The depth bounds last set on the list, least first: a new list's
     /// 0 to 1 until a draw sets others.
     depth_bounds: [f32; 2],
+    /// The title-memory addresses the open list's draws read through
+    /// (their root views and index buffers): each moves the buffer it lies
+    /// in out of the common state ([`Recorder::split_before_writing`]).
+    read: Vec<u64>,
     /// The pipelines the list names: a list holds no reference to them, so
     /// they are kept until the GPU has run it.
     kept: Vec<Pipeline>,
@@ -1048,6 +1059,48 @@ impl Recorder<'_> {
             }
         }
         self.list.clone().ok_or(Unresolved::Host)
+    }
+
+    /// Closes and submits the open list when one of its draws read
+    /// `region`, so a dispatch writing it is recorded in a new list.
+    ///
+    /// Why: a draw's read promotes the buffer from the common state to
+    /// whichever read states its stages' accesses need, which the recorder
+    /// does not know, while the dispatch's transition must name the state
+    /// the buffer is in. Every buffer decays to the common state once the
+    /// `ExecuteCommandLists` that holds it is done, and the next list is
+    /// begun only after the GPU has run this one, so the transition is
+    /// exact. The cost is one more submission and wait in the execute,
+    /// only when a dispatch writes a region its list already read.
+    fn split_before_writing(&mut self, region: &ID3D12Resource) -> Result<(), Unresolved> {
+        // SAFETY: a live buffer, held by the resolver until the list ran.
+        let (start, bytes) = unsafe { (region.GetGPUVirtualAddress(), region.GetDesc().Width) };
+        if self.list.is_none() || !reads_in(&self.read, start, bytes) {
+            return Ok(());
+        }
+        let submitted = self
+            .commands
+            .close()
+            .and_then(|list| {
+                list.cast()
+                    .map_err(|e| format!("a graphics command list is no command list: {e}"))
+            })
+            .and_then(|list| self.gpu.queue().submit(vec![list]));
+        // The pipelines stay in `kept` until the execute's last wait, which
+        // comes after this list's.
+        self.list = None;
+        self.read.clear();
+        self.depth_bounds = NO_DEPTH_BOUNDS;
+        match submitted {
+            Ok(submitted) => {
+                self.commands.submitted(submitted.value);
+                Ok(())
+            }
+            Err(e) => {
+                self.failed = Some(e);
+                Err(Unresolved::Host)
+            }
+        }
     }
 
     /// Logs `draw`'s probe line, if the resolver probes it, and records
@@ -1282,6 +1335,9 @@ impl Recorder<'_> {
         let arguments = self.resolve.arguments(draw)?;
         let image = self.image(&arguments)?;
         let list = self.list()?;
+        if let Some((view, _)) = &indices {
+            self.read.push(view.BufferLocation);
+        }
         // No entry of a draw that is not a mesh draw reads `waves`, and a
         // root SRV cannot be null.
         let set = Set {
@@ -1406,12 +1462,15 @@ impl Recorder<'_> {
     /// region as a UAV, with a UAV barrier on `waves` after it, since the
     /// next pass or mesh draw rewrites it. Around the passes the region
     /// goes from the common state to unordered access and back, after a
-    /// UAV barrier on it, so the reads after the dispatch see its writes.
+    /// UAV barrier on it, so the reads after the dispatch see its writes;
+    /// it is in the common state first, as
+    /// [`Recorder::split_before_writing`] makes sure.
     ///
     /// The `waves` buffer is not cleared: each wave's thread fills its
     /// whole state from the launch block before it runs.
     fn dispatch_on_host(&mut self, dispatch: &ComputeDispatch) -> Result<(), Unresolved> {
         let arguments = self.resolve.compute(dispatch)?;
+        self.split_before_writing(&arguments.region)?;
         let list = self.list()?;
         let ComputeArguments {
             pipeline,
@@ -1423,11 +1482,6 @@ impl Recorder<'_> {
         } = arguments;
         // SAFETY: a live buffer, held by the resolver until the list ran.
         let at = unsafe { waves.GetGPUVirtualAddress() };
-        // shortcut: the region is taken to be in the common state, where
-        // title buffers start each list; a draw earlier in the same list
-        // that read it left it in a promoted read state, which this
-        // transition misnames. Track the title buffers' states in the
-        // list, or split it, when a run's debug layer shows one.
         // SAFETY: the list is open. The pipeline and its root signature
         // are kept with `kept` until the GPU has run the list; the region,
         // `waves` and the rings are the resolver's, live until `execute`
@@ -1549,6 +1603,7 @@ impl Recorder<'_> {
             }
         }
         let (pipeline, arguments, targets) = (set.pipeline, set.arguments, set.targets);
+        self.read.extend([arguments.memory, arguments.memory1]);
         // SAFETY: the list is open. The pipeline and root signature are
         // kept until the GPU has run the list; the views and addresses are
         // the resolver's, live until `execute` returns (see `Resolve`).
@@ -1639,5 +1694,23 @@ impl Recorder<'_> {
         // The barrier borrows it, and `resource` outlives the call.
         unsafe { list.ResourceBarrier(&[host]) };
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reads_in;
+
+    #[test]
+    fn a_read_counts_only_inside_the_buffer() {
+        let (start, bytes) = (0x1000, 0x100);
+        assert!(reads_in(&[0x10, start], start, bytes), "its first byte");
+        assert!(
+            reads_in(&[start + bytes - 1], start, bytes),
+            "its last byte"
+        );
+        assert!(!reads_in(&[start + bytes], start, bytes), "just past it");
+        assert!(!reads_in(&[start - 1], start, bytes), "just before it");
+        assert!(!reads_in(&[], start, bytes), "nothing read");
     }
 }

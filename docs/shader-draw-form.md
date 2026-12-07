@@ -2528,11 +2528,13 @@ compute, and drawn from what the waves exported.
    back after a UAV barrier, so later reads see the writes; `waves` takes
    a UAV barrier after each pass. Stop counts are read after the fence as
    a draw's (`Hatch::ShaderStopped`, lines named `compute program N`), and
-   each made dispatch counts `Hatch::ComputeLaunchAssumed`. Not handled: a
-   second region (a wave that reaches one stops `NOT_GIVEN`, counted), a
-   region a draw read earlier in the same host list (its promoted read
-   state is not the common state the transition names; noted as a
-   shortcut), images in compute. Proof: compiled and unit tested (the
+   each made dispatch counts `Hatch::ComputeLaunchAssumed`. A dispatch
+   on a region a draw read earlier in the same host list closes and
+   submits that list first (`Recorder::split_before_writing`): the draw's
+   read promoted the buffer to read states the recorder does not know,
+   and the buffer decays to the common state once that list has run, so
+   the transition names its state. Not handled: a second region (a wave
+   that reaches one stops `NOT_GIVEN`, counted), images in compute. Proof: compiled and unit tested (the
    pass split and its edges, the table address, the y and z refusal in
    its order, seen failing with its check removed, the hatch counts, the
    entry handed over once, the compute stop lines, the pass block), and
