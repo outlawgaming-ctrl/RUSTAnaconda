@@ -33,7 +33,6 @@
 //! bound before them (§9.9 step 6, [`recorded::dump`]).
 
 use super::view::host_resource;
-use super::BARRIER;
 use super::COPY_BUFFER_REGION;
 use super::{
     increment, is_kind, trace, unserved, Heap, Object, Pipeline, RootSignature,
@@ -47,6 +46,7 @@ use super::{
     SET_PIPELINE_STATE, S_OK, WAIT_MEMORY, WRITE_TIMESTAMP, WRITE_VALUE,
 };
 use super::{CommandSignature, COMMAND_SIGNATURE_KIND, DISPATCH_MESH, EXECUTE_INDIRECT};
+use super::{WrittenBy, BARRIER};
 use super::{
     CLEAR_BRACKET, OM_SET_STENCIL_REF, SET_DEPTH_BOUNDS, SET_PIPELINE_BIT, SET_SAMPLE_MASK,
     SET_STATE_BYTES,
@@ -1376,7 +1376,7 @@ fn buffer_copied(on: bool, this: *const List, words: Words) -> u32 {
         // whose destination is not writable now is not served.
         title_writable(copy.dst, copy.bytes).then_some(())?;
         if src.gpu_written() {
-            dst.mark_gpu_written();
+            dst.mark_gpu_written(WrittenBy::Copy);
         }
         Some(Command::CopyBuffer(copy))
     })
@@ -1447,8 +1447,9 @@ pub(super) fn mesh_argument(arguments: u64, offset: u64) -> Option<([u32; 3], bo
     if trace::take(&MESH_ARGUMENTS, MESH_ARGUMENTS_LOGGED) {
         eprintln!(
             "[graphics] frame {}: indirect mesh argument at {at:#x}: {groups:?}, gpu written \
-             {gpu_written}",
-            trace::frame()
+             {gpu_written}, marked by {}",
+            trace::frame(),
+            resource.written_by()
         );
     }
     Some((groups, gpu_written))
@@ -1562,7 +1563,9 @@ fn buffer_barriers(group: BarrierGroup) -> Option<u32> {
             written.push(resource);
         }
     }
-    written.into_iter().for_each(|r| r.mark_gpu_written());
+    written
+        .into_iter()
+        .for_each(|r| r.mark_gpu_written(WrittenBy::Barrier));
     Some(group.count)
 }
 
@@ -3373,37 +3376,49 @@ mod tests {
         assert_eq!(mesh_argument(texture, 0), None, "not a buffer");
         let plain = [0u64; 4];
         assert_eq!(mesh_argument(plain.as_ptr() as u64, 0), None, "no resource");
-        host_resource(buffer).unwrap().mark_gpu_written();
+        host_resource(buffer)
+            .unwrap()
+            .mark_gpu_written(WrittenBy::Barrier);
         assert_eq!(mesh_argument(buffer, 8), Some(([5, 1, 1], true)));
     }
 
     #[test]
     fn unordered_access_marks_a_buffer_and_a_copy_carries_the_mark() {
         let gpu_written = |resource: u64| host_resource(resource).unwrap().gpu_written();
+        let written_by = |resource: u64| host_resource(resource).unwrap().written_by();
         let barred = |access: [u32; 2]| {
             let resource = barrier_resource();
             let mut record = buffer_record(resource);
             record[ACCESS_AT..ACCESS_AT + 8].copy_from_slice(&u32_bytes(&access));
             let g = group(BUFFER_GROUP, 1, record.as_ptr() as usize);
             assert_eq!(barriers(true, list(), w(&[1, g.as_ptr() as usize])), S_OK);
-            gpu_written(resource)
+            let by = written_by(resource);
+            assert_eq!(gpu_written(resource), by != "none", "{by}");
+            by
         };
         let uav = ACCESS_UNORDERED_ACCESS;
-        assert!(barred([uav, 0x8]), "before");
-        assert!(barred([0x8, uav]), "after");
-        assert!(!barred([0x80, 0x8]), "neither");
+        assert_eq!(barred([uav, 0x8]), "Barrier", "before");
+        assert_eq!(barred([0x8, uav]), "Barrier", "after");
+        assert_eq!(barred([0x80, 0x8]), "none", "neither");
 
         let held = [vec![0u8; 0x40], vec![0u8; 0x40], vec![0u8; 0x40]];
         let over = |b: &Vec<u8>| resource_over(buffer_desc(0x40), b.as_ptr() as u64, true);
         let [src, dst, refused_dst] = [0, 1, 2].map(|i| over(&held[i]));
         assert_eq!(copy(list(), &[dst, 0, src, 0, 4]), S_OK);
         assert!(!gpu_written(dst as u64), "from an unmarked buffer");
-        host_resource(src as u64).unwrap().mark_gpu_written();
+        host_resource(src as u64)
+            .unwrap()
+            .mark_gpu_written(WrittenBy::Barrier);
         // A copy that is not served carries nothing.
         assert_eq!(copy(list(), &[refused_dst, 0x3e, src, 0, 4]), E_NOTIMPL);
         assert!(!gpu_written(refused_dst as u64));
         assert_eq!(copy(list(), &[dst, 0, src, 0, 4]), S_OK);
-        assert!(gpu_written(dst as u64), "from a marked buffer");
+        assert_eq!(written_by(dst as u64), "Copy", "from a marked buffer");
+        // A buffer marked both ways names both.
+        host_resource(dst as u64)
+            .unwrap()
+            .mark_gpu_written(WrittenBy::Barrier);
+        assert_eq!(written_by(dst as u64), "Barrier and Copy");
     }
 
     /// Calls slot 15 on `l` with `words`, recording on.

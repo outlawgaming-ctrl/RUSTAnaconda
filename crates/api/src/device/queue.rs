@@ -546,7 +546,7 @@ mod tests {
         // A buffer the title's GPU may write is refused, whatever it holds.
         super::super::view::host_resource(arguments)
             .unwrap()
-            .mark_gpu_written();
+            .mark_gpu_written(super::super::WrittenBy::Barrier);
         let gpu = Fake::default();
         hand_over(&gpu, &[l], &HatchTally::new());
         assert_eq!(
