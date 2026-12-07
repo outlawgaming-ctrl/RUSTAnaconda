@@ -855,6 +855,23 @@ pub const FLOWS: &[&[u32]] = &[
         0x8000_0400,
         ENDPGM,
     ],
+    // Compute replay plan I's batch in one program: two stand-ins and a
+    // mixed-precision sum in one float unit, each feeding the next, then
+    // a negated choice, a bit count and an SDWA write into its own source.
+    &[
+        0x7e02_4f00, // v_log_f32_e32 v1, v0
+        0xd5a5_0003, // v_exp_f32_e64 v3, -v1
+        0x2000_0101,
+        0xcc20_1004, // v_fma_mix_f32 v4, v3, v2, v1 op_sel:[0,1,0] op_sel_hi:[0,1,0]
+        0x1406_0503,
+        0xd501_0005, // v_cndmask_b32_e64 v5, v4, -v4, vcc
+        0x41aa_0904,
+        0xd764_0006, // v_bcnt_u32_b32 v6, v5, v2
+        0x0002_0505,
+        0x360a_0af9, // v_and_b32_sdwa v5, v6, v5 dst_sel:WORD_1
+        0x0501_1506, // dst_unused:UNUSED_PRESERVE src0_sel:BYTE_1 src1_sel:WORD_1
+        ENDPGM,
+    ],
 ];
 
 /// Every program: each instruction of the interpreter's tests followed by

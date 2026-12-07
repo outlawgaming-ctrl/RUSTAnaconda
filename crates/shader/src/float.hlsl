@@ -585,6 +585,35 @@ uint float_sqrt(uint a, out uint why)
                             (root << 1u) | (remainder != 0u ? 1u : 0u), why);
 }
 
+// Half float `bits` (its low word) as a single float, as
+// anaconda_wave::float::of_half: exact for a zero, a normal and an
+// infinity; a half denormal gives the smallest single denormal of its sign
+// and a half NaN a quiet NaN, so either is refused as a single one.
+static const uint FLOAT_HALF_SIGN = 0x8000u;
+static const uint FLOAT_HALF_FRACTION_BITS = 10u;
+static const uint FLOAT_HALF_FRACTION = 0x3ffu;
+static const uint FLOAT_HALF_EXPONENT_MAX = 0x1fu;
+static const uint FLOAT_HALF_REBIAS = 112u;
+static const uint FLOAT_QUIET_NAN = 0x7fc00000u;
+
+uint float_of_half(uint bits)
+{
+    uint sign = (bits & FLOAT_HALF_SIGN) << 16u;
+    uint exponent = (bits >> FLOAT_HALF_FRACTION_BITS) & FLOAT_HALF_EXPONENT_MAX;
+    uint fraction = bits & FLOAT_HALF_FRACTION;
+    uint magnitude = ((exponent + FLOAT_HALF_REBIAS) << FLOAT_FRACTION_BITS)
+        | (fraction << (FLOAT_FRACTION_BITS - FLOAT_HALF_FRACTION_BITS));
+    if (exponent == 0u)
+    {
+        magnitude = fraction != 0u ? 1u : 0u;
+    }
+    if (exponent == FLOAT_HALF_EXPONENT_MAX)
+    {
+        magnitude = fraction != 0u ? FLOAT_QUIET_NAN : FLOAT_INFINITY;
+    }
+    return sign | magnitude;
+}
+
 // --- The power of two and the base-two logarithm ---------------------------
 //
 // anaconda_wave::float::power step for step, in integers, so the bits are

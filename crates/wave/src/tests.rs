@@ -3786,6 +3786,39 @@ const FLOAT_CASES: &[FloatCase] = &[
         ("v_exp_f32_e64 v1, -v0", &[0xd5a50001, 0x20000100]),
         &[([F1, 0, 0], Ok(F0_5))],
     ),
+    // Mixed precision: 1.5 times 2.5, a half float in v2's high word.
+    (
+        (
+            "v_fma_mix_f32 v1, v0, v2, 0 op_sel:[0,1,0] op_sel_hi:[0,1,0]",
+            &[0xcc201001, 0x12020500],
+        ),
+        &[([F1_5, 0x4100_3c00, 0], Ok(0x4070_0000))],
+    ),
+    // -1.5 (v0's high word) times |-2| (v2's low word) plus 0.5 (v3's low
+    // word); a half NaN, a half denormal, and both, the NaN named.
+    (
+        (
+            "v_fma_mix_f32 v1, -v0, |v2|, v3 op_sel:[1,0,0] op_sel_hi:[1,1,1]",
+            &[0xcc204a01, 0x3c0e0500],
+        ),
+        &[
+            ([0x3e00_0000, 0x0000_c000, 0x0000_3800], Ok(0xc020_0000)),
+            ([0x7e00_0000, 0x0000_c000, 0x0000_3800], Err(float::NAN)),
+            (
+                [0x3e00_0000, 0x0000_0001, 0x0000_3800],
+                Err(float::DENORMAL),
+            ),
+            ([0x3e00_0000, 0x0000_0001, 0x0000_7e00], Err(float::NAN)),
+        ],
+    ),
+    // Three single floats: 3.75, clamped to 1.
+    (
+        (
+            "v_fma_mix_f32 v1, v0, v2, v3 clamp",
+            &[0xcc208001, 0x040e0500],
+        ),
+        &[([F1_5, F2_5, 0], Ok(F1))],
+    ),
     // log2 4, of -1, and of |-4| and 0.5 clamped.
     (
         ("v_log_f32_e32 v1, v0", &[0x7e024f00]),
@@ -4359,7 +4392,7 @@ fn the_first_lane_to_refuse_names_the_stop() {
 fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
     let misaligned = Refusal::Unestablished("a misaligned SGPR tuple");
     let dpp16_source_mods = Refusal::Modifier("DPP16 source neg or abs");
-    let cases: [(Line, Refusal); 39] = [
+    let cases: [(Line, Refusal); 42] = [
         (("v_sin_f32_e32 v0, v1", &[0x7e006b01]), Refusal::Opcode),
         // Hardware register writes: a single-float round mode other than
         // nearest even, MODE bits past 7, another register, and the
@@ -4408,6 +4441,23 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
                 &[0xd5258000, 0x00020501],
             ),
             Refusal::Modifier("clamp"),
+        ),
+        // A mixed-precision constant other than 0, op_sel on a single
+        // float, and the mixed-precision FMAs to a half float.
+        (
+            ("v_fma_mix_f32 v1, v0, v2, 1.0", &[0xcc200001, 0x03ca0500]),
+            crate::mix::MIXED_CONSTANT,
+        ),
+        (
+            (
+                "v_fma_mix_f32 v1, v0, v2, v3 op_sel:[1,0,0]",
+                &[0xcc200801, 0x040e0500],
+            ),
+            Refusal::Modifier("op_sel"),
+        ),
+        (
+            ("v_fma_mixlo_f16 v1, v0, v2, v3", &[0xcc210001, 0x040e0500]),
+            Refusal::Opcode,
         ),
         // SDWA on what is not a lane-wise integer opcode, and its clamp.
         (

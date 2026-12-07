@@ -301,6 +301,12 @@ fn square_root(a: u32) -> Result<u32, Refusal> {
     settle(float(a).sqrt(), true)
 }
 
+/// `v_fma_f32`: `a * b + c`, rounded once; `v_fma_mix_f32` runs it too.
+pub const FUSED: Op = Op {
+    third: Third::Source,
+    ..rounded(fused)
+};
+
 /// The refusals of arithmetic that reads floats and gives one.
 const ARITHMETIC: &[Refusal] = &[NAN, DENORMAL];
 /// Those of the opcodes that order their operands.
@@ -353,13 +359,7 @@ pub const OPS: &[(&str, Op)] = &[
         "v_mul_legacy_f32",
         rounded(|[a, b, _]| legacy_multiply(a, b)),
     ),
-    (
-        "v_fma_f32",
-        Op {
-            third: Third::Source,
-            ..rounded(fused)
-        },
-    ),
+    ("v_fma_f32", FUSED),
     (
         "v_fmac_f32",
         Op {
@@ -531,6 +531,38 @@ pub fn compare(relations: u8, a: u32, b: u32) -> Result<bool, Refusal> {
         return Err(DENORMAL);
     }
     Ok(relations & relation(a, b) != 0)
+}
+
+/// A half float's fraction bits, its exponent field of an infinity or a
+/// NaN, and a single float's exponent field less a half float's of the
+/// same power of two (127 - 15).
+const HALF_FRACTION_BITS: u32 = 10;
+const HALF_EXPONENT_MAX: u32 = 0x1f;
+const HALF_REBIAS: u32 = 112;
+/// Bits of a single float's fraction.
+const SINGLE_FRACTION_BITS: u32 = 23;
+/// A quiet single NaN's magnitude.
+const QUIET_NAN: u32 = 0x7fc0_0000;
+
+/// Half float `half` (its low word) as a single float: exact for a zero,
+/// a normal and an infinity. A half denormal gives the smallest single
+/// denormal of its sign and a half NaN a quiet NaN of its sign, so either
+/// is refused as float arithmetic refuses a single one.
+pub fn of_half(half: u32) -> u32 {
+    let sign = (half >> (u16::BITS - 1) & 1) << (u32::BITS - 1);
+    let exponent = half >> HALF_FRACTION_BITS & HALF_EXPONENT_MAX;
+    let fraction = half & ((1 << HALF_FRACTION_BITS) - 1);
+    let magnitude = match (exponent, fraction) {
+        (0, 0) => 0,
+        (0, _) => 1,
+        (HALF_EXPONENT_MAX, 0) => INFINITY,
+        (HALF_EXPONENT_MAX, _) => QUIET_NAN,
+        _ => {
+            (exponent + HALF_REBIAS) << SINGLE_FRACTION_BITS
+                | fraction << (SINGLE_FRACTION_BITS - HALF_FRACTION_BITS)
+        }
+    };
+    sign | magnitude
 }
 
 /// `bits` as a source with `input`'s modifiers reads them: the absolute

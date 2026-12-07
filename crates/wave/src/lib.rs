@@ -78,6 +78,7 @@ pub mod lanes;
 pub mod launch;
 pub mod memory;
 pub mod mesh;
+pub mod mix;
 pub mod scalar;
 pub mod sdwa;
 pub mod store;
@@ -496,6 +497,7 @@ impl Wave64 {
             Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 => {
                 self.vector(inst, name).map(|()| Flow::Next)
             }
+            Encoding::Vop3p if name == mix::NAME => self.mix(inst).map(|()| Flow::Next),
             Encoding::Ds => self.data_share(inst, name).map(|()| Flow::Next),
             Encoding::Vintrp => self.interpolate(inst, name).map(|()| Flow::Next),
             Encoding::Exp => self.export(inst).map(|()| Flow::Next),

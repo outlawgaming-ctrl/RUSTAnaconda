@@ -37,7 +37,9 @@ use crate::state::{
 };
 use crate::Cost;
 use anaconda_rdna::table::Field;
-use anaconda_rdna::{decode_wave, Encoding, Instruction, Modifiers, Operand, Value, Wave};
+use anaconda_rdna::{
+    decode_wave, Encoding, InputMods, Instruction, Modifiers, Operand, Value, Wave,
+};
 use anaconda_wave::access::{vgpr, LaneSource, Register, Source, DWORD_BITS};
 use anaconda_wave::export::{Plan, REPEATED};
 use anaconda_wave::fetch::{self, unorm8_table, Format, FETCH_RANGE, UNORM8_VALUES};
@@ -64,6 +66,7 @@ use anaconda_wave::memory::{
     UNALIGNED,
 };
 use anaconda_wave::mesh::SECOND_ALLOC;
+use anaconda_wave::mix::{self, Part};
 use anaconda_wave::scalar::{
     destination, immediate, is_64, Condition, Control, Saved, ADD_CONSTANT, CLEAR_BIT,
     CLEAR_BIT_64, CONDITIONAL_MOVE, CONDITIONAL_MOVE_64, COUNTER_WAITS, EXEC_OPS, EXTRACT_FIELD,
@@ -591,6 +594,7 @@ impl<'a> Emitter<'a> {
             Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 => {
                 self.vector(at, inst, name)
             }
+            Encoding::Vop3p if name == mix::NAME => self.mix(inst),
             Encoding::Ds => self.data_share(at, inst, name),
             Encoding::Vintrp => self.interpolated(inst, name),
             Encoding::Exp => self.exported(inst),
@@ -1554,6 +1558,47 @@ refused = {number}u;
                 Some(refusal) => vec![refusal],
                 None => unestablished,
             },
+        })
+    }
+
+    /// `v_fma_mix_f32` (`anaconda_wave::mix`): each source read whole, its
+    /// part widened, then its abs and neg, and the float unit's fused
+    /// multiply-add of the three, clamped where the instruction says.
+    fn mix(&mut self, inst: &Instruction) -> Option<Body> {
+        self.cost.lane_loops += 1;
+        let parts = mix::parts(inst).ok()?;
+        let (destinations, sources) = split(inst);
+        let first = self.vgpr(destinations.first()?)?;
+        let exec = self.exec();
+        let mut compute = format!("uint2 exec = {exec};\nuint2 written = {ZERO};\n");
+        let mut values = Vec::new();
+        let everies = ["every_a", "every_b", "every_c"];
+        for ((source, part), every) in sources.iter().zip(parts).zip(everies) {
+            let whole = Operand {
+                input: InputMods::default(),
+                ..source.clone()
+            };
+            let bits = self.lane_source(inst, &whole, every, &mut compute)?;
+            let single = match part {
+                Part::Single => bits,
+                Part::LowHalf => format!("float_of_half({bits} & 0xffffu)"),
+                Part::HighHalf => format!("float_of_half({bits} >> 16u)"),
+            };
+            let (abs, neg) = (source.input.abs, source.input.neg);
+            values.push(format!("float_modified({single}, {abs}, {neg})"));
+        }
+        let clamp = matches!(inst.modifiers, Modifiers::Vop3p { clamp: true, .. });
+        let fused = float::FUSED;
+        let gather = self.float_gather(inst, mix::NAME, &fused, clamp, &values[2], 0);
+        let lane = format!(
+            "uint a = {};\nuint b = {};\n{gather}if (why == 0u)\n{{\nlane_result[lane] = value;\nwritten |= lane_mask(lane);\n}}\n",
+            values[0], values[1]
+        );
+        compute += &each_active_lane(&lane);
+        Some(Body {
+            compute,
+            commit: format!("write_lanes({first}u, written);\n"),
+            refusals: fused.stops(clamp),
         })
     }
 

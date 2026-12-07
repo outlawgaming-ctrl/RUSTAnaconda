@@ -107,6 +107,7 @@ pub const ENTRY: &str = "main";
 /// as `anaconda_wave::input::INTERPOLATED_AS`.
 pub const FLOAT_ALIASES: &[(&str, &str)] = &[
     ("v_fmac_f32", "v_fma_f32"),
+    ("v_fma_mix_f32", "v_fma_f32"),
     ("v_interp_p1_f32", "v_fma_f32"),
     ("v_interp_p2_f32", "v_fma_f32"),
 ];
