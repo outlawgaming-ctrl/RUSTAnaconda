@@ -68,6 +68,8 @@ const CULL_NONE: u32 = 1;
 const CULL_BACK: u32 = 3;
 /// D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF.
 const CONSERVATIVE_OFF: u32 = 0;
+/// D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON.
+const CONSERVATIVE_ON: u32 = 1;
 
 const DEPTH_WRITE_ZERO: u32 = 0;
 const DEPTH_WRITE_ALL: u32 = 1;
@@ -254,6 +256,9 @@ pub fn carried(pipeline: &Pipeline<'_>) -> Result<Carried, String> {
 
 /// Whether `depth_stencil` can test a depth target of the DXGI `format`:
 /// a depth format, and one named at all when depth or stencil is tested.
+/// Drawing those with the tests off made run 215 a quarter slower (frame
+/// 3040 against 4000), so whether the console binds a depth target to them
+/// is to be read first.
 fn with_depth_format(depth_stencil: &DepthStencil, format: u32) -> Result<(), String> {
     if format == NO_DEPTH_FORMAT {
         if depth_stencil.depth || depth_stencil.stencil || depth_stencil.depth_bounds_test {
@@ -396,7 +401,9 @@ fn carried_rasterizer(r: &Rasterizer) -> Result<Rasterizer, String> {
     if r.forced_sample_count != 0 {
         return Err(format!("forced sample count {}", r.forced_sample_count));
     }
-    if r.conservative != CONSERVATIVE_OFF {
+    // Carried as it is: a host without conservative rasterization makes
+    // no pipeline, and its draws are refused as not made.
+    if r.conservative > CONSERVATIVE_ON {
         return Err(format!("conservative rasterization {}", r.conservative));
     }
     for (name, bits) in [
@@ -456,8 +463,6 @@ mod tests {
     const STENCIL_REPLACE: u32 = 3;
     const COMPARISON_LESS_EQUAL: u32 = 4;
     const CULL_FRONT: u32 = 2;
-    /// D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON.
-    const CONSERVATIVE_ON: u32 = 1;
 
     const CODE: Option<Blob> = Some(Blob {
         address: 0x1000,
@@ -821,8 +826,8 @@ mod tests {
             "forced sample count 4"
         );
         assert_eq!(
-            refused(|r| r.conservative = 1),
-            "conservative rasterization 1"
+            refused(|r| r.conservative = 2),
+            "conservative rasterization 2"
         );
         assert_eq!(
             refused(|r| r.depth_bias_clamp = f32::NAN.to_bits()),
@@ -930,10 +935,7 @@ mod tests {
             conservative: CONSERVATIVE_ON,
             ..unculled
         };
-        assert_eq!(
-            carried(&rectangles(conservative)),
-            Err(format!("conservative rasterization {CONSERVATIVE_ON}"))
-        );
+        assert!(carried(&rectangles(conservative)).is_ok());
     }
 
     /// A depth target written ALWAYS, all of it, with stencil off.
