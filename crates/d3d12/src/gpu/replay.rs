@@ -1399,6 +1399,13 @@ impl Host for Recorder<'_> {
             eprintln!("[graphics] replay: {mesh}");
         }
     }
+
+    /// Takes the log slot the queue took for an indirect mesh dispatch
+    /// replay did not refuse, so the ones logged are the ones whose
+    /// tables the queue read.
+    fn unshown_mesh_indirect(&mut self, buffer: u64) {
+        self.mesh_indirects_logged.take_buffer(buffer);
+    }
 }
 
 impl Recorder<'_> {

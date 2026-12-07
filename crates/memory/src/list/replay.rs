@@ -1248,6 +1248,12 @@ pub trait Host {
     /// Sees `mesh`, an indirect mesh dispatch replay refuses for its count:
     /// a host may log it with what came before it.
     fn refused_mesh_indirect(&mut self, _mesh: &MeshIndirectRefused) {}
+    /// Sees an indirect mesh dispatch of the arguments `buffer` that
+    /// [`may_be_shown`] picks but replay did not show refused. A host that
+    /// logs refused ones under [`FirstMeshIndirects`] takes its slot here,
+    /// as the queue did when it read its tables, so both pick the same
+    /// dispatches.
+    fn unshown_mesh_indirect(&mut self, _buffer: u64) {}
     /// Reads the three u32 group counts at title address `at`, on the
     /// CPU: when `after_work`, only once the work it made so far has run
     /// (compute replay plan C6). By default it reads nothing and refuses
@@ -1391,8 +1397,8 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                         host,
                         &mut executed,
                     );
-                    match counts {
-                        Ok(None) => {}
+                    let shown = match counts {
+                        Ok(None) => None,
                         Ok(Some(groups)) => {
                             let made =
                                 mesh_made(recording, &bound, groups, stale, host).map(|made| {
@@ -1402,20 +1408,27 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                                     }
                                 });
                             executed.count_draw(made);
+                            None
                         }
                         Err(why) => {
-                            if shown_refusal(why) {
-                                host.refused_mesh_indirect(&MeshIndirectRefused {
-                                    buffer,
-                                    offset,
-                                    why,
-                                    recording,
-                                    since: since_mesh,
-                                    at: index,
-                                });
-                            }
                             executed.draws_refused.add(why);
+                            shown_refusal(why).then_some(why)
                         }
+                    };
+                    match shown {
+                        Some(why) => host.refused_mesh_indirect(&MeshIndirectRefused {
+                            buffer,
+                            offset,
+                            why,
+                            recording,
+                            since: since_mesh,
+                            at: index,
+                        }),
+                        // The queue took a log slot for it: so does the host.
+                        None if may_be_shown(recording.argument(index)) => {
+                            host.unshown_mesh_indirect(buffer)
+                        }
+                        None => {}
                     }
                 }
                 Command::Draw { .. } | Command::DrawIndexed { .. } if bound.mesh => {
@@ -2389,6 +2402,12 @@ mod tests {
         indirect_refusals: Vec<(Option<u64>, Unresolved)>,
         /// Each indirect dispatch shown with a count of 0.
         empties: Vec<(u64, IndirectKind)>,
+        /// The log slots of indirect mesh dispatches it took, as the
+        /// d3d12 replayer takes them.
+        mesh_slots: FirstMeshIndirects,
+        /// The command index of each refused indirect mesh dispatch it
+        /// would log under `mesh_slots`.
+        mesh_logged: Vec<usize>,
     }
 
     impl Host for Fake {
@@ -2461,6 +2480,13 @@ mod tests {
 
         fn refused_mesh_indirect(&mut self, mesh: &MeshIndirectRefused) {
             self.mesh_indirects.push((mesh.why, mesh.before()));
+            if self.mesh_slots.take(mesh) {
+                self.mesh_logged.push(mesh.at);
+            }
+        }
+
+        fn unshown_mesh_indirect(&mut self, buffer: u64) {
+            self.mesh_slots.take_buffer(buffer);
         }
     }
 
@@ -4140,6 +4166,45 @@ mod tests {
             1
         );
         assert!(stale.in_step(), "only the buffers are lost, not textures");
+    }
+
+    #[test]
+    fn the_host_logs_only_mesh_indirects_whose_tables_the_queue_read() {
+        // One read fresh and made, then more refused than a buffer's cap,
+        // all of one arguments buffer.
+        let mut r = mesh_bound();
+        push_buffer_barrier(&mut r, &[access(MESH_BUFFER, 0, 0x10)]);
+        let made = r.commands().len();
+        let refused = MESH_INDIRECTS_LOGGED_EACH_BUFFER as usize;
+        for _ in 0..=refused {
+            r.push(MESH_INDIRECT);
+        }
+        let fresh = Argument {
+            at: MESH_AT,
+            buffer: MESH_BUFFER,
+            writer: Writer::Barrier,
+        };
+        r.set_arguments(vec![(made, fresh)]);
+        let mut queue = FirstMeshIndirects::new();
+        let read: Vec<usize> = super::super::table::logged_mesh_indirects(&r, &mut queue)
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect();
+        let mut host = holding([6, 1, 1]);
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(executed.draws_made, 1);
+        assert_eq!(
+            executed.draws_refused.of(Unresolved::MeshIndirect),
+            refused as u64
+        );
+        assert_eq!(read[0], made, "the queue takes the made one's slot too");
+        assert!(
+            host.mesh_logged.iter().all(|at| read.contains(at)),
+            "logged {:?}, tables read {read:?}",
+            host.mesh_logged
+        );
+        assert_eq!(host.mesh_logged.len(), refused - 1);
+        assert_eq!(host.mesh_slots, queue, "the same slots taken");
     }
 
     #[test]

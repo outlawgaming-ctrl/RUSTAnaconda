@@ -260,10 +260,11 @@ pub fn logged_dispatches(commands: &[Command], first: &mut FirstDispatches) -> V
 /// Each indirect mesh dispatch in `recording` that replay may show to the
 /// host as refused for its count ([`may_be_shown`], not after a mark) and
 /// that `first` takes for the log, by command index, with the graphics
-/// root tables bound for it: the replayer logs the same ones under the
-/// same caps (compute replay plan E), unless replay reads a marked buffer
-/// fresh. Read after the queue has kept where the counts lie. Once `first`
-/// is full no list is folded.
+/// root tables bound for it: the replayer takes a slot under the same caps
+/// for the same ones, whatever replay makes of them, and logs those it
+/// refuses ([`crate::list::replay::Host::unshown_mesh_indirect`], compute
+/// replay plan E). Read after the queue has kept where the counts lie.
+/// Once `first` is full no list is folded.
 pub fn logged_mesh_indirects(
     recording: &Recording,
     first: &mut FirstMeshIndirects,
