@@ -2867,6 +2867,32 @@ mod tests {
     }
 
     #[test]
+    fn a_call_of_ten_groups_and_long_groups_is_served() {
+        // Run 182's form from frame 537: ten groups, texture and buffer in
+        // turn, with up to 86 texture and 85 buffer records in a group.
+        let buffers: Vec<u8> = (0..85)
+            .flat_map(|_| buffer_record(barrier_resource()))
+            .collect();
+        let textures: Vec<u8> = (0..86)
+            .flat_map(|_| barrier_record(barrier_resource()))
+            .collect();
+        let groups: Vec<u8> = (0..5)
+            .flat_map(|_| {
+                [
+                    group(TEXTURE_GROUP, 86, textures.as_ptr() as usize),
+                    group(BUFFER_GROUP, 85, buffers.as_ptr() as usize),
+                ]
+                .concat()
+            })
+            .collect();
+        let l = list();
+        assert_eq!(barriers(true, l, w(&[10, groups.as_ptr() as usize])), S_OK);
+        assert_eq!(commands(l).len(), 5);
+        assert!(commands(l).iter().all(|c| matches!(c, Command::Barrier(_))));
+        assert_eq!(marked(l), (0, None));
+    }
+
+    #[test]
     fn a_texture_barrier_group_is_recorded_with_its_records() {
         let l = list();
         let records = [
