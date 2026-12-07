@@ -1064,6 +1064,9 @@ const LDS_PREFIX: &str = "ds_";
 // shortcut: only each path's first stop is in the table, so a barrier or LDS
 // access behind another stop is not named here; it still stops the wave
 // when reached, as neither is lowered. Survey the program when one is seen.
+/// The one `ds_` instruction that touches no LDS memory.
+const LDS_NOP: &str = "ds_nop";
+
 fn group_shared_stop(stops: &[Stop]) -> Option<&str> {
     fn shared(error: &anaconda_wave::Error) -> Option<&str> {
         use anaconda_wave::{Error, Refusal};
@@ -1073,7 +1076,9 @@ fn group_shared_stop(stops: &[Stop]) -> Option<&str> {
                 refusal,
                 ..
             } => {
-                let lds = *refusal == Refusal::Opcode && instruction.starts_with(LDS_PREFIX);
+                let lds = *refusal == Refusal::Opcode
+                    && instruction.starts_with(LDS_PREFIX)
+                    && instruction != LDS_NOP;
                 let barrier = *refusal == anaconda_wave::store::SHARED_BARRIER;
                 (lds || barrier).then_some(instruction.as_str())
             }
@@ -1111,8 +1116,11 @@ pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
         Err(e) => Err(format!("PSV0 not read: {e}")),
     }
     .map_err(undescribed)?;
-    let total = threads.iter().map(|&n| u64::from(n)).product::<u64>();
-    if total > GROUP_THREADS as u64 {
+    // Checked: three u32 counts from the title can overflow a u64 product.
+    let total = threads
+        .iter()
+        .try_fold(1u64, |total, &n| total.checked_mul(u64::from(n)));
+    if total.is_none_or(|total| total > GROUP_THREADS as u64) {
         return Err(ComputeNotMade::GroupShared(format!(
             "{threads:?} threads a group, more than one wave"
         )));

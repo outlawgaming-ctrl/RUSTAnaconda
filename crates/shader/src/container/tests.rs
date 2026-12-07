@@ -1468,6 +1468,8 @@ const COMPUTE_TEST_SLOT: usize = 0;
 const BARRIER: u32 = 0xbf8a_0000;
 /// `ds_read_b32 v1, v0`, an LDS read.
 const LDS_READ: [u32; 2] = [0xd8d8_0000, 0x0100_0000];
+/// `ds_nop`, which touches no LDS memory.
+const DS_NOP: [u32; 2] = [0xd850_0000, 0];
 /// `ds_swizzle_b32 v1, v0 offset:swizzle(BITMASK_PERM, ...)`, which moves
 /// data between lanes and runs.
 const SWIZZLE: [u32; 2] = [0xd8d4_001f, 0x0100_0000];
@@ -1530,6 +1532,13 @@ fn a_compute_program_of_one_wave_a_group_gets_its_entry() {
 }
 
 #[test]
+fn a_ds_nop_is_not_an_lds_access() {
+    let program = [DS_NOP[0], DS_NOP[1], ENDPGM];
+    let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
+    assert!(compute_entry(&compute_container(&program, &one_wave)).is_ok());
+}
+
+#[test]
 fn a_compute_program_is_refused_by_the_first_reason_in_order() {
     let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
     let entry = |program: &[u32], psv0: &[u8]| {
@@ -1555,7 +1564,8 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
         undescribed("a PSV0 runtime info of 24 bytes, too short for the threads a group")
     );
     // More than one wave a group, before its shape.
-    for threads in [[128, 1, 1], [8, 16, 1]] {
+    // The last overflows a u64 product of the three counts.
+    for threads in [[128, 1, 1], [8, 16, 1], [1 << 31, 1 << 31, 4]] {
         assert_eq!(
             entry(&[], &psv0(PSV0_INFO_SIZE, threads)),
             shared(&format!("{threads:?} threads a group, more than one wave"))
