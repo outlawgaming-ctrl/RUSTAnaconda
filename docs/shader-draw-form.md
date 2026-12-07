@@ -1029,8 +1029,8 @@ method is proven.
   UAV or of unknown kind (`Unresolved::RootView`); CBV and SRV views pass
   to the host in `Draw.views`, with the bound graphics root signature's id
   in `Draw.root_signature` (§9.9 step 11, first-draw PR G). It decodes
-  each dispatch for the host and refuses it by name (§12.4 step 8); no host
-  makes one yet. A single range of more
+  each dispatch for the host and refuses it by name (§12.4 step 8); the
+  first real resolver makes it (§12.4 step 9). A single range of more
   than one target is
   refused: only the api side knows the heap's increment.
 - A barrier (slot 146) is handed to the host record by record, in command
@@ -2504,3 +2504,44 @@ compute, and drawn from what the waves exported.
    fake host, `Unresolved::ALL`; the group-shared stop and the indirect
    check seen failing with their steps removed), and clippy-clean for a
    Windows target. Not run in the game.
+9. Built, the host compute pass (compute replay plan C4): the first real
+   resolver makes a decoded dispatch. Title memory's placed buffers
+   allow unordered access beside cross-adapter use, so a dispatch writes
+   the title's bytes in place. A group in y or z is refused
+   (`ComputeGroups`, after `ComputeIndirect`). The api keeps each made
+   compute entry and hands it to the host once
+   (`Descriptions::compute`); a compute pipeline whose entry is not made
+   counts `Hatch::PipelineMissing` where the run's GPU makes pipelines.
+   The host compiles the entry through the draw pipelines' cache and
+   aside workers over the compute root signature
+   (`DrawPipelines::compute`: `PipelineCompiling`, `PipelineNotMade`),
+   fills the launch SGPRs by `resolve::dispatch_sgprs`, gives the waves
+   one memory region, the title region of the first root table the launch
+   map names (`dispatch_table_address`; `Memory` when there is none, it
+   is not open or it is over 4 GiB), and runs the dispatch in passes of at
+   most `COMPUTE_GROUPS_PER_PASS` (128, as many waves as a mesh pass;
+   proposed, not measured), each with its own launch block
+   (`compute_pass_launch`: the SGPRs, the region, the pass's first group
+   and the group's SGPR; `Arguments` when the ring is full), in the
+   resolver's one `waves` buffer, grown to the largest pass. Around the
+   passes the region goes from the common state to unordered access and
+   back after a UAV barrier, so later reads see the writes; `waves` takes
+   a UAV barrier after each pass. Stop counts are read after the fence as
+   a draw's (`Hatch::ShaderStopped`, lines named `compute program N`), and
+   each made dispatch counts `Hatch::ComputeLaunchAssumed`. Not handled: a
+   second region (a wave that reaches one stops `NOT_GIVEN`, counted), a
+   region a draw read earlier in the same host list (its promoted read
+   state is not the common state the transition names; noted as a
+   shortcut), images in compute. Proof: compiled and unit tested (the
+   pass split and its edges, the table address, the y and z refusal in
+   its order, seen failing with its check removed, the hatch counts, the
+   entry handed over once, the compute stop lines, the pass block), and
+   clippy-clean for a Windows target. Two WARP tests, type-checked for a
+   Windows target and run in Windows CI only: a compute shader writes
+   title memory placed as `TitleMemory::open` places it through a root
+   UAV, bytes checked; and a recorded dispatch of two passes through the
+   resolver adds its count into an opened region, bytes and counts
+   checked, its counting program first run in the interpreter in a
+   scratch test. WARP does not show the PC's driver takes unordered
+   access on an opened heap. Not run in the game; memory traffic not
+   measured with `anaconda-measure` (no game here).
