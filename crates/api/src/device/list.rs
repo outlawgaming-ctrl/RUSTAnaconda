@@ -6,7 +6,8 @@
 //! slots 12, 13, 14, 20, 21, 22, 23, 25, 32, 33, 34, 35, 36, 40, 44, 47, 48, 50, 52
 //! and 71, and slot 146, whose record shape at the call site run 88 read (run 86
 //! logged its records; its buffer group and layout 0x1f stay refused and
-//! counted until a later PR). Each handler checks every argument and records one [`Command`];
+//! counted until a later PR), and slot 61's one-command indirect dispatch,
+//! whose shape run 182 logged. Each handler checks every argument and records one [`Command`];
 //! payloads passed by pointer are copied through [`title_bytes`] at call
 //! time. A failed check,
 //! or recording off (`ANACONDA_DRAW_REPLAY`, through
@@ -44,6 +45,7 @@ use super::{
     SET_GRAPHICS_ROOT_DESCRIPTOR_TABLE, SET_GRAPHICS_ROOT_SIGNATURE, SET_GRAPHICS_ROOT_VIEW,
     SET_PIPELINE_STATE, S_OK, WAIT_MEMORY, WRITE_TIMESTAMP, WRITE_VALUE,
 };
+use super::{CommandSignature, COMMAND_SIGNATURE_KIND, EXECUTE_INDIRECT};
 use super::{
     OM_SET_STENCIL_REF, SET_DEPTH_BOUNDS, SET_PIPELINE_BIT, SET_SAMPLE_MASK, SET_STATE_BYTES,
 };
@@ -1201,6 +1203,44 @@ fn buffer_copied(on: bool, this: *const List, words: Words) -> u32 {
     })
 }
 
+handler!(
+    /// Slot 61 (PC slot 59), `ExecuteIndirect(command signature, u32 max
+    /// commands, argument buffer, u64 argument offset, count buffer, u64
+    /// count offset)`. Every call run 182 logged, from frame 536, passes a
+    /// signature of one 12-byte argument, one command and no count buffer.
+    /// That form is served when the argument is a dispatch: one
+    /// `Command::DispatchIndirect`, which replay refuses as compute, as it
+    /// does slot 14's dispatches.
+    execute_indirect,
+    executed_indirect
+);
+
+/// `D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH`.
+const INDIRECT_DISPATCH: u32 = 2;
+
+fn executed_indirect(on: bool, this: *const List, words: Words) -> u32 {
+    let [signature, commands, arguments, offset, count] = [0, 1, 2, 3, 4].map(|i| words[i] as u64);
+    record(on, this, EXECUTE_INDIRECT, words, |_| {
+        let taken = dispatch_signature(signature)
+            && commands == 1
+            && count == 0
+            && host_object(arguments, RESOURCE_KIND);
+        taken.then_some(Command::DispatchIndirect { arguments, offset })
+    })
+}
+
+/// Whether `id` names a command signature this module made whose one
+/// argument is a dispatch.
+fn dispatch_signature(id: u64) -> bool {
+    if !host_object(id, COMMAND_SIGNATURE_KIND) {
+        return false;
+    }
+    // SAFETY: its vtable is the command signature's, so it is one made
+    // here, alive for the process.
+    let signature = unsafe { &*(id as *const CommandSignature) };
+    signature.arguments.as_deref() == Some(&[INDIRECT_DISPATCH])
+}
+
 /// The bytes slot 71 writes: one u32.
 pub(super) const VALUE_BYTES: u64 = 4;
 
@@ -2097,6 +2137,58 @@ mod tests {
         assert_eq!(hatches.get(Hatch::GraphicsNotServed), 2, "nothing twice");
     }
 
+    /// A command signature as the creator makes it, with `arguments` read,
+    /// by its address; alive for the process.
+    fn signature(arguments: Option<Vec<u32>>) -> usize {
+        let object = Object::new(&VTABLES[COMMAND_SIGNATURE_KIND]);
+        address(Box::leak(Box::new(CommandSignature { object, arguments })))
+    }
+
+    #[test]
+    fn an_indirect_dispatch_of_one_command_is_recorded() {
+        let l = list();
+        let dispatch = signature(Some(vec![INDIRECT_DISPATCH]));
+        let arguments = resource(vec![0; super::super::RESOURCE_DESC_BYTES]);
+        // Run 182's form: the stack words are leftovers.
+        let words = w(&[dispatch, 1, arguments, 0x20, 0, 0, usize::MAX - 1, 7]);
+        assert_eq!(executed_indirect(true, l, words), S_OK);
+        let indirect = Command::DispatchIndirect {
+            arguments: arguments as u64,
+            offset: 0x20,
+        };
+        assert_eq!(commands(l), [indirect]);
+        assert_eq!(marked(l), (0, None));
+        // SAFETY: a list made by `list`.
+        assert_eq!(unsafe { &*l }.recording().work(), 1, "it is work");
+        let refused = [
+            (w(&[signature(Some(vec![0])), 1, arguments]), "a draw"),
+            (
+                w(&[signature(Some(vec![INDIRECT_DISPATCH, 5])), 1, arguments]),
+                "two arguments",
+            ),
+            (w(&[signature(None), 1, arguments]), "arguments not read"),
+            (w(&[arguments, 1, arguments]), "no signature"),
+            (w(&[0, 1, arguments]), "a null signature"),
+            (w(&[dispatch, 0, arguments]), "no command"),
+            (w(&[dispatch, 2, arguments]), "two commands"),
+            (w(&[dispatch, 1, arguments, 0, arguments]), "a count buffer"),
+            (w(&[dispatch, 1, dispatch]), "no resource"),
+            (w(&[dispatch, 1, 0]), "a null resource"),
+        ];
+        for (words, why) in refused {
+            let l = list();
+            assert_eq!(executed_indirect(true, l, words), E_NOTIMPL, "{why}");
+            assert_eq!(marked(l).1, Some(EXECUTE_INDIRECT), "{why}");
+        }
+        let off = list();
+        assert_eq!(executed_indirect(false, off, words), E_NOTIMPL);
+        assert_eq!(
+            marked(off).1,
+            Some(EXECUTE_INDIRECT),
+            "nothing while not recording"
+        );
+    }
+
     #[test]
     fn a_dispatch_is_recorded_with_its_three_counts() {
         let l = list();
@@ -2522,6 +2614,7 @@ mod tests {
             WRITE_VALUE,
             COPY_BUFFER_REGION,
             BARRIER,
+            EXECUTE_INDIRECT,
             OM_SET_STENCIL_REF,
             SET_DEPTH_BOUNDS,
             SET_PIPELINE_BIT,

@@ -316,6 +316,11 @@ const WAIT_MEMORY: usize = 74;
 /// read from its call site's registers (run 68, run 78) and its logged
 /// records (run 86); run 88 read the record shape at both call sites.
 const BARRIER: usize = 146;
+/// `ExecuteIndirect(command signature, u32 max commands, argument buffer,
+/// u64 argument offset, count buffer, u64 count offset)`, PC slot 59: every
+/// call run 182 logged passes these six words, one command and no count
+/// buffer.
+const EXECUTE_INDIRECT: usize = 61;
 /// The console's frame pacing, read from run 26's call sites:
 /// `(output, interval in microseconds, period in intervals, flags)` (the
 /// title passes 33 333 us, a 30 Hz interval, with period 3 or 2), then
@@ -1165,20 +1170,54 @@ extern "win64" fn create_query_heap(
     made(QUERY_HEAP_KIND, iid, format!("description {desc:?}"), out)
 }
 
+/// A command signature: the object, then the argument types its
+/// description names, when they were read; slot 61's handler checks them.
+#[repr(C)]
+struct CommandSignature {
+    object: Object,
+    arguments: Option<Vec<u32>>,
+}
+
+/// Bytes of the head of a `D3D12_COMMAND_SIGNATURE_DESC` read: the u32
+/// byte stride, the u32 argument count, then the pointer to the arguments.
+const COMMAND_SIGNATURE_DESC_BYTES: usize = 16;
+/// Where the head holds the argument count and the arguments' pointer.
+const ARGUMENT_COUNT_AT: usize = 4;
+const ARGUMENTS_AT: usize = 8;
+/// Bytes of one `D3D12_INDIRECT_ARGUMENT_DESC`: the u32 type, then a union
+/// of up to three u32.
+const ARGUMENT_DESC_BYTES: usize = 16;
+/// The most arguments read from one description. It bounds the copy; run
+/// 182 logged one in every signature.
+const ARGUMENTS_MAX: u32 = 16;
+
 /// `CreateCommandSignature(desc, rootSignature, riid, out)`.
 extern "win64" fn create_command_signature(
     _this: *const Object,
-    desc: *const [u8; 16],
+    desc: *const [u8; COMMAND_SIGNATURE_DESC_BYTES],
     root: *const c_void,
     iid: *const [u8; 16],
     out: *mut *const c_void,
 ) -> u32 {
-    made(
+    let desc = bytes(desc);
+    let arguments = desc.and_then(argument_types);
+    made_as(
         COMMAND_SIGNATURE_KIND,
         iid,
-        format!("description {:02x?}, root signature {root:p}", bytes(desc)),
+        format!("description {desc:02x?}, argument types {arguments:?}, root signature {root:p}"),
         out,
+        |object| CommandSignature { object, arguments },
     )
+}
+
+/// The type of each argument the description head `desc` points at, when
+/// it names 1 to [`ARGUMENTS_MAX`] readable ones.
+fn argument_types(desc: [u8; COMMAND_SIGNATURE_DESC_BYTES]) -> Option<Vec<u32>> {
+    let count = anaconda_memory::list::u32_at(&desc, ARGUMENT_COUNT_AT);
+    let at = anaconda_memory::list::u64_at(&desc, ARGUMENTS_AT);
+    let records = list::counted(count, ARGUMENTS_MAX, ARGUMENT_DESC_BYTES, at)?;
+    let types = records.chunks_exact(ARGUMENT_DESC_BYTES);
+    Some(types.map(|a| anaconda_memory::list::u32_at(a, 0)).collect())
 }
 
 /// The console's physical-page range registration: taken and named.
@@ -1833,6 +1872,7 @@ const fn list_vtable() -> Vtable {
     v.0[WAIT_MEMORY] = list::wait_memory as *const ();
     v.0[COPY_BUFFER_REGION] = list::copy_buffer_region as *const ();
     v.0[BARRIER] = list::barrier as *const ();
+    v.0[EXECUTE_INDIRECT] = list::execute_indirect as *const ();
     v
 }
 
@@ -2623,6 +2663,37 @@ mod tests {
             range(&DEVICE, 0xdd_4780_0000, 0x185c0, std::ptr::null_mut()),
             S_OK
         );
+    }
+
+    #[test]
+    fn a_command_signature_keeps_its_argument_types() {
+        // Two arguments: a constant (5) and a dispatch (2), each 16 bytes.
+        let mut records = [0u8; 2 * ARGUMENT_DESC_BYTES];
+        records[0] = 5;
+        records[ARGUMENT_DESC_BYTES] = 2;
+        let head = |count: u32, at: u64| {
+            let mut desc = [0u8; COMMAND_SIGNATURE_DESC_BYTES];
+            desc[..4].copy_from_slice(&16u32.to_le_bytes());
+            desc[ARGUMENT_COUNT_AT..ARGUMENTS_AT].copy_from_slice(&count.to_le_bytes());
+            desc[ARGUMENTS_AT..].copy_from_slice(&at.to_le_bytes());
+            desc
+        };
+        let at = records.as_ptr() as u64;
+        assert_eq!(argument_types(head(2, at)), Some(vec![5, 2]));
+        assert_eq!(argument_types(head(1, at)), Some(vec![5]));
+        assert_eq!(argument_types(head(0, at)), None, "no arguments");
+        let past = ARGUMENTS_MAX + 1;
+        assert_eq!(argument_types(head(past, at)), None, "past the cap");
+        assert_eq!(argument_types(head(1, 0)), None, "unreadable");
+        // The created object keeps them.
+        let mut out = std::ptr::null();
+        let desc = head(2, at);
+        let made = create_command_signature(&DEVICE, &desc, std::ptr::null(), &[0; 16], &mut out);
+        assert_eq!(made, S_OK);
+        assert!(is_kind(out, COMMAND_SIGNATURE_KIND));
+        // SAFETY: a command signature just made, alive for the process.
+        let signature = unsafe { &*out.cast::<CommandSignature>() };
+        assert_eq!(signature.arguments, Some(vec![5, 2]));
     }
 
     use anaconda_texture::PACKED_TILE;
