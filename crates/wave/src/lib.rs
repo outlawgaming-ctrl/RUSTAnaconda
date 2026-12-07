@@ -31,8 +31,9 @@
 //! ([`scalar::set_mode`]), and the 32-bit
 //! integer vector ALU (the high dword of a product and a shift and add of
 //! three sources among it), the pack of two single floats into half floats, a
-//! pixel shader's read of a flat attribute ([`input`]) and exports
-//! ([`export`]). Of single-float arithmetic ([`float`]) it runs sums,
+//! pixel shader's read of a flat attribute ([`input`]), exports
+//! ([`export`]), and a mesh group's barrier, allocation request and
+//! meaning ([`mesh`]). Of single-float arithmetic ([`float`]) it runs sums,
 //! products, the fused multiply-add, minimum, maximum and median, the
 //! roundings to a whole number, the fraction, the conversions to and from
 //! 32-bit integers and from a byte, the 16 compares, the reciprocal and
@@ -53,7 +54,7 @@
 //!
 //! The rules it runs by are public ([`access`], [`scalar`], [`vector`],
 //! [`float`], [`lanes`], [`input`], [`export`], [`memory`], [`launch`],
-//! [`jump`]): what an operand names, the opcode tables and the lane a
+//! [`jump`], [`mesh`]): what an operand names, the opcode tables and the lane a
 //! cross-lane operation reads. `anaconda-shader` lowers by them, so the
 //! shaders and their reference cannot come to differ on a rule.
 
