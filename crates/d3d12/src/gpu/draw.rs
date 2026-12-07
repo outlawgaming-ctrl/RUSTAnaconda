@@ -63,8 +63,8 @@ pub const COMPUTE_MEMORY_ROOT: u32 = 1;
 pub const COMPUTE_LAUNCH_ROOT: u32 = 2;
 /// The sampled image's table (t2), which a program that samples declares
 /// and reads only while the launch block's image header says it is
-/// bound; a mesh pass binds none, as the wave form stops at an image
-/// instruction.
+/// bound; a mesh pass binds none, as a mesh program that samples has no
+/// compute entry.
 pub const COMPUTE_IMAGE_ROOT: u32 = 3;
 /// `memory1` (t3).
 pub const COMPUTE_MEMORY1_ROOT: u32 = 4;

@@ -554,8 +554,8 @@ impl Layout {
     /// no vertex buffer, the T# `image` the pass's pixel entry samples, if
     /// any, and `first_group` at [`LAUNCH_MESH_GROUP`]. Its head is what
     /// every wave of the pass is launched with before its place in its
-    /// group is set; the waves read no image (the wave form stops at an
-    /// image instruction).
+    /// group is set; the waves read no image (a program that samples has
+    /// no compute entry, [`Lowered::mesh_waves`](crate::Lowered::mesh_waves)).
     pub fn mesh_launch(
         &self,
         wave: &Wave64,

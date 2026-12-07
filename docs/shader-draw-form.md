@@ -2299,7 +2299,9 @@ compute, and drawn from what the waves exported.
    other draws. A dispatch runs in passes of at most
    `MESH_GROUPS_PER_PASS` (64, proposed, not measured) groups, each with
    its own launch block (`mesh_pass_launch`, which carries the draw's
-   SGPRs, regions and sampled image); each pass dispatches exactly two
+   SGPRs, regions and the pixel entry's sampled image); a mesh program
+   that samples has no compute entry (`DrawError::VertexImage`, images in
+   compute are step 5), so a pass binds no image table; each pass dispatches exactly two
    waves a group into one default-heap `waves` buffer a resolver keeps,
    grown to the largest pass (so it is not cleared: the assembly entry
    reads no wave the pass did not write), turns it into a non-pixel
@@ -2308,12 +2310,17 @@ compute, and drawn from what the waves exported.
    mesh draw counts `Hatch::MeshLaunchAssumed`, the launch facts
    `mesh::launch` assumes, until a console capture shows them; the pixel
    entry's primitive-mask SGPR is also written into the waves' launch
-   head, under `Hatch::ShaderApproximate`. Proof: compiled and unit
+   head, under `Hatch::ShaderApproximate`. A mesh pipeline whose entries
+   are not made now counts `Hatch::PipelineMissing` as other pipelines
+   do, so that count rises against a baseline taken before this step; a
+   draw dump skips a described mesh pipeline, which draws no plain draw.
+   Proof: compiled and unit
    tested (the decode, its refusal order, the pass split, the launch
    block, the api's description), and clippy-clean for a Windows target;
    the WARP test of a dispatch of seven groups through the resolver
    (pixels against `mesh::assemble`, the counts and the hatch) is
-   type-checked for a Windows target and runs in Windows CI only. Not
+   type-checked for a Windows target and passes in Windows CI. It runs
+   one pass; a dispatch of more than one pass is unit tested only. Not
    run in the game, and memory traffic not measured with
    `anaconda-measure` (no game here). Not built: §7's table test of the
    assembly entry from CPU-built wave states (each refusal, a stopped

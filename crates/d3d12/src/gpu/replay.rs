@@ -30,9 +30,9 @@ use super::blit::{buffer_desc, committed, transition};
 use super::commands::Commands;
 use super::context::GpuContext;
 use super::draw::{
-    COMPUTE_IMAGE_ROOT, COMPUTE_LAUNCH_ROOT, COMPUTE_MEMORY1_ROOT, COMPUTE_MEMORY_ROOT,
-    COMPUTE_WAVES_ROOT, GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT, MEMORY1_ROOT, MEMORY_ROOT,
-    PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT, WAVES_ROOT,
+    COMPUTE_LAUNCH_ROOT, COMPUTE_MEMORY1_ROOT, COMPUTE_MEMORY_ROOT, COMPUTE_WAVES_ROOT,
+    GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT, MEMORY1_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT,
+    VERTEX_STOPS_ROOT, WAVES_ROOT,
 };
 use super::event::Event;
 use anaconda_memory::list::barrier::{
@@ -1235,15 +1235,6 @@ impl Recorder<'_> {
                 list.SetComputeRootShaderResourceView(COMPUTE_MEMORY_ROOT, arguments.draw.memory);
                 list.SetComputeRootShaderResourceView(COMPUTE_LAUNCH_ROOT, pass.launch);
                 list.SetComputeRootShaderResourceView(COMPUTE_MEMORY1_ROOT, arguments.draw.memory1);
-                // The block carries the image's T# for the pixel entry, so
-                // a wave that samples reads the same table.
-                if let Some((ptr, heap)) = &image {
-                    list.SetDescriptorHeaps(&[Some(heap.clone())]);
-                    list.SetComputeRootDescriptorTable(
-                        COMPUTE_IMAGE_ROOT,
-                        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: *ptr },
-                    );
-                }
                 list.Dispatch(pass.groups * GROUP_WAVES as u32, 1, 1);
                 list.ResourceBarrier(&[transition(
                     waves,

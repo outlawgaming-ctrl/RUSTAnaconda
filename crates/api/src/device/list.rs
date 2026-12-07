@@ -559,7 +559,8 @@ handler!(
     /// Slot 129, `DispatchMesh(u32 x, u32 y, u32 z)`: the thread group
     /// counts of a mesh dispatch, which draws with the mesh pipeline bound
     /// (docs/shader-draw-form.md §12). Recorded as slot 14's dispatches
-    /// are, and refused by replay until mesh work is made.
+    /// are; replay makes a direct `(n, 1, 1)` dispatch under a described
+    /// mesh pipeline and refuses the rest.
     dispatch_mesh,
     dispatched_mesh
 );

@@ -255,3 +255,10 @@ fn each_link_of_the_interpolation_chain_is_needed_for_its_footprint() {
     );
     assert!(!analytic(&flat));
 }
+
+#[test]
+fn a_mesh_program_that_samples_has_no_compute_entry() {
+    let lowered = crate::lower(&title_shaped(&[]), STEPS);
+    assert!(lowered.image().is_some());
+    assert_eq!(lowered.mesh_waves(), Err(DrawError::VertexImage));
+}
