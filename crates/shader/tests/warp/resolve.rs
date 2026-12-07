@@ -959,8 +959,9 @@ fn count_list(table: Option<u64>, groups: [u32; 3]) -> Recording {
 /// its root table lies in, written in place through a UAV: the count its
 /// lanes add lands in the title's bytes, and no other dword changes. It is
 /// counted made (each made dispatch counts `Hatch::ComputeLaunchAssumed`)
-/// with no stop reached. One with groups in y, and one with no table to
-/// give its region, are refused by name and write nothing.
+/// with no stop reached. One with groups in y, one with no table bound
+/// for the root table its launch map names, and one whose table lies in
+/// no title region, are refused by name and write nothing.
 #[test]
 fn a_dispatch_through_the_resolver_writes_its_count_into_the_title_region() {
     let _turn = turn();
@@ -998,6 +999,8 @@ fn a_dispatch_through_the_resolver_writes_its_count_into_the_title_region() {
         count_list(Some(handle), [1, 2, 1]),
         Unresolved::ComputeGroups,
     );
-    refused(count_list(None, [1, 1, 1]), Unresolved::Memory);
+    // The launch SGPRs are filled before the region is looked for.
+    refused(count_list(None, [1, 1, 1]), Unresolved::RootTable);
+    refused(count_list(Some(UNTRACKED), [1, 1, 1]), Unresolved::Memory);
     assert!(dwords() == expected, "a refused dispatch writes nothing");
 }
