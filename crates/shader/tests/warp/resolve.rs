@@ -1506,7 +1506,7 @@ fn a_dispatch_whose_slots_name_no_record_or_three_regions_is_refused() {
     let table = title.host as u64 + STORE_TABLE_AT as u64;
     // A free-list link, as the title leaves a descriptor no view filled.
     let mut link = [0u8; DESCRIPTOR_BYTES];
-    link[0] = 0x98;
+    link[0] = 0x63;
     write_table(table, &[link, store_record(first.address())]);
     let sent = gpu.queue().timeline().sent();
     let executed = title.execute(&store_list(table));

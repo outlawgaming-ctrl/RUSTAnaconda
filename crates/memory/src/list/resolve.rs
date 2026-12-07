@@ -1741,14 +1741,14 @@ mod tests {
         let target = record(BUFFER_AT, 0x400);
         // A free-list link, as the title leaves an unserved descriptor.
         let mut link = [0u8; 32];
-        link[0] = 0x98;
+        link[0] = 0x63;
         let dispatch = read_dispatch(&[link, target]);
         let refusal = dispatch_buffers(&[(0, 0), (0, 1)], &dispatch).unwrap_err();
         assert_eq!((refusal.parameter, refusal.slot), (0, 0));
-        assert_eq!(refusal.raw.unwrap()[0], 0x98);
+        assert_eq!(refusal.raw.unwrap()[0], 0x63);
         assert_eq!(
             refusal.to_string(),
-            "root table 0 slot 0 holds no view the host made: [00000098, 00000000, 00000000, \
+            "root table 0 slot 0 holds no view the host made: [00000063, 00000000, 00000000, \
              00000000, 00000000, 00000000, 00000000, 00000000]"
         );
         // Zeros, and the slot after the one named, which is fine.
