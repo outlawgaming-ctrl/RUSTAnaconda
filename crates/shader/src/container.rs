@@ -367,11 +367,10 @@ impl ConsoleShader {
         for (target, format) in (0u8..).zip(formats) {
             let slot = export_slot(target.into());
             let at = u32_at(record, slot, "export patch offset")?;
-            // shortcut: a bound target the shader does not write is refused,
-            // though leaving the code as it is may be right; relax it when a
-            // run shows a pipeline that binds one.
+            // A bound target the shader does not write: nothing to patch
+            // (run 204: 5,704 pipelines bind one); see `unwritten`.
             if at == NO_PATCH {
-                return Err(ContainerError::NoExportPatch { target });
+                continue;
             }
             let window = &mut program[self.patch_window(at, len)?];
             let field = format.field();
@@ -387,6 +386,27 @@ impl ConsoleShader {
             }
         }
         Ok(program)
+    }
+
+    /// Of the first `bound` render targets, those the pixel shader's export
+    /// table has no patch for: it writes none of them, so the host must
+    /// not either. Shaders of other stages write no target.
+    pub fn unwritten(&self, bound: usize) -> Result<Vec<u8>, ContainerError> {
+        if self.hardware_stage != PIXEL_STAGE {
+            return Ok(Vec::new());
+        }
+        let mut unwritten = Vec::new();
+        for target in (0u8..).take(bound.min(EXPORT_TARGETS as usize)) {
+            let at = u32_at(
+                &self.evidence.record,
+                export_slot(target.into()),
+                "export patch offset",
+            )?;
+            if at == NO_PATCH {
+                unwritten.push(target);
+            }
+        }
+        Ok(unwritten)
     }
 
     /// The dwords of [`ConsoleShader::program`] a patch of `len` dwords at
@@ -482,12 +502,6 @@ pub enum ContainerError {
     },
     /// The hardware stage slots in use, when that is not exactly one.
     Stages(Vec<usize>),
-    /// Render target `target` is bound, and the pixel shader's export table
-    /// has no patch for it.
-    NoExportPatch {
-        /// The render target.
-        target: u8,
-    },
     /// Render target `target` is bound with `SPI_SHADER_EX_FORMAT`
     /// `format`, and the export table has no snippet for that format.
     NoExportSnippet {
@@ -516,10 +530,6 @@ impl fmt::Display for ContainerError {
             ContainerError::Stages(slots) => write!(
                 f,
                 "hardware stage slots {slots:?} are in use; exactly one is expected"
-            ),
-            ContainerError::NoExportPatch { target } => write!(
-                f,
-                "target {target} is bound but the shader has no export patch for it"
             ),
             ContainerError::NoExportSnippet { target, format } => write!(
                 f,
@@ -757,6 +767,10 @@ pub struct DrawEntry {
     /// ([`Lowered::image`]); none for a vertex entry, which is not made
     /// when it samples one.
     pub image: Option<ImageSite>,
+    /// The bound render targets a pixel entry does not draw to
+    /// ([`ConsoleShader::unwritten`]): the host pipeline must mask their
+    /// writes. None for a vertex entry.
+    pub unwritten: Vec<u8>,
 }
 
 impl DrawEntry {
@@ -844,16 +858,20 @@ pub fn pixel_entry(
             let program = shader
                 .patched_program(targets)
                 .map_err(|error| format!("not patched: {error}"))?;
+            let unwritten = shader
+                .unwritten(targets.len())
+                .map_err(|error| format!("not patched: {error}"))?;
             let lowered = crate::lower_lane_with(&program, REPORT_STEP_LIMIT, pixel_quads);
-            Ok((shader.evidence.launch_sgprs(), lowered))
+            Ok((shader.evidence.launch_sgprs(), lowered, unwritten))
         });
-    pixel.and_then(|(user_sgprs, lowered)| {
+    pixel.and_then(|(user_sgprs, lowered, unwritten)| {
         let linkage = Linkage {
             parameters: (0..PARAMETERS_OUT as u8).collect(),
             handed_on,
         };
         let targets: Vec<_> = (0u8..)
             .zip(targets)
+            .filter(|(n, _)| !unwritten.contains(n))
             .map(|(n, &format)| ColourTarget {
                 slot: n,
                 target: n,
@@ -874,7 +892,11 @@ pub fn pixel_entry(
             user_sgprs,
             Ok(None),
         );
-        made.map(|made| DrawEntry { setup, ..made })
+        made.map(|made| DrawEntry {
+            setup,
+            unwritten,
+            ..made
+        })
     })
 }
 
@@ -943,6 +965,7 @@ fn entry(
         setup: None,
         fetch: None,
         image: lowered.image(),
+        unwritten: Vec::new(),
     })
 }
 

@@ -33,8 +33,8 @@ use anaconda_native::with_run;
 use anaconda_pipeline::launch::{combined, Launch, LaunchRefusal};
 use anaconda_pipeline::{
     carried, host_topology, input_layout_bytes, parse, Blob, Carried, InputElement, Stage,
-    Subobject, APPEND_ALIGNED, INPUT_ELEMENT_BYTES, MOST_SEMANTIC_BYTES, TOPOLOGY_RECTANGLE,
-    TOPOLOGY_TRIANGLE,
+    Subobject, APPEND_ALIGNED, INPUT_ELEMENT_BYTES, MAX_RENDER_TARGETS, MOST_SEMANTIC_BYTES,
+    TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE,
 };
 use anaconda_shader::container::{
     draw_line, pixel_entry, report, vertex_entry, DrawEntry, InputLayout, VertexInputs,
@@ -983,15 +983,37 @@ impl Descriptions for Described {
             .carried
             .as_ref()
             .map_err(|e| format!("state not carried: {e}"))?;
+        let carried = unwritten_masked(carried, &entries.1.unwritten);
         let geometry = geometry(&entries, &state).map_err(|e| format!("geometry not made: {e}"))?;
         make(&draw_pipeline(
             &entries,
             geometry.as_deref(),
             &state,
-            carried,
+            &carried,
             fetch.as_ref(),
         ))
     }
+}
+
+/// `carried` with no write to the render targets the pixel entry leaves
+/// `unwritten`: the console's pixel exports nothing to them, so they keep
+/// what they hold. Masking one needs each target's own blend state.
+fn unwritten_masked(carried: &Carried, unwritten: &[u8]) -> Carried {
+    let mut masked = *carried;
+    if unwritten.is_empty() {
+        return masked;
+    }
+    let blend = &mut masked.blend;
+    if !blend.independent {
+        blend.targets = [blend.targets[0]; MAX_RENDER_TARGETS];
+        blend.independent = true;
+    }
+    for &target in unwritten {
+        if let Some(t) = blend.targets.get_mut(usize::from(target)) {
+            t.write_mask = 0;
+        }
+    }
+    masked
 }
 
 /// The vertex and pixel entries of a pipeline's code drawing with `state`
@@ -1136,6 +1158,20 @@ pub(crate) fn of_compute(description: &[u8]) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// An unwritten target's writes are masked, its blend made its own
+    /// first; the others keep theirs.
+    #[test]
+    fn unwritten_targets_are_masked_and_the_rest_kept() {
+        let mut shared = anaconda_pipeline::OPAQUE;
+        shared.blend.independent = false;
+        shared.blend.targets[0].write_mask = 0xf;
+        assert_eq!(unwritten_masked(&shared, &[]), shared);
+        let masked = unwritten_masked(&shared, &[1, 9]);
+        assert!(masked.blend.independent);
+        let masks: Vec<u8> = masked.blend.targets.iter().map(|t| t.write_mask).collect();
+        assert_eq!(masks, [0xf, 0, 0xf, 0xf, 0xf, 0xf, 0xf, 0xf]);
+    }
 
     /// A resident page and one not yet touched are checked alike: by the
     /// working set and by region. A read-only or guard page is refused
@@ -1349,6 +1385,7 @@ pub(crate) mod tests {
             setup: None,
             fetch: None,
             image: None,
+            unwritten: Vec::new(),
         };
         let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
         draws
@@ -1457,6 +1494,7 @@ pub(crate) mod tests {
             setup,
             fetch: None,
             image: None,
+            unwritten: Vec::new(),
         };
         let setup = Setup {
             read: vec![HANDED_ON],
@@ -1871,6 +1909,7 @@ pub(crate) mod tests {
             setup: None,
             fetch: None,
             image: None,
+            unwritten: Vec::new(),
         };
         let mut draws = Draws {
             entries: BTreeMap::new(),
