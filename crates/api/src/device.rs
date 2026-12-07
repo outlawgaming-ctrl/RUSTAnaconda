@@ -287,6 +287,10 @@ const SET_GRAPHICS_ROOT_SIGNATURE: usize = 34;
 /// `SetGraphicsRoot32BitConstants(u32 index, u32 count, *const u32, u32
 /// offset)`, PC slot 36 (run 83).
 const SET_GRAPHICS_ROOT_32BIT_CONSTANTS: usize = 40;
+/// `SetComputeRoot32BitConstants(u32 index, u32 count, *const u32, u32
+/// offset)`, PC slot 35: run 182 logged 227 calls from frame 537, from two
+/// call sites, each at offset 0.
+const SET_COMPUTE_ROOT_32BIT_CONSTANTS: usize = 39;
 /// `SetComputeRootDescriptorTable(u32 index, u64 GPU descriptor handle)`,
 /// PC slot 31 (run 78).
 const SET_COMPUTE_ROOT_DESCRIPTOR_TABLE: usize = 35;
@@ -1861,6 +1865,7 @@ const fn list_vtable() -> Vtable {
     v.0[SET_COMPUTE_ROOT_SIGNATURE] = list::set_compute_root_signature as *const ();
     v.0[SET_GRAPHICS_ROOT_SIGNATURE] = list::set_graphics_root_signature as *const ();
     v.0[SET_GRAPHICS_ROOT_32BIT_CONSTANTS] = list::set_graphics_root_constants as *const ();
+    v.0[SET_COMPUTE_ROOT_32BIT_CONSTANTS] = list::set_compute_root_constants as *const ();
     v.0[CLEAR_RENDER_TARGET_VIEW] = list::clear_render_target_view as *const ();
     v.0[DISPATCH] = list::dispatch as *const ();
     v.0[IA_SET_PRIMITIVE_TOPOLOGY] = list::set_primitive_topology as *const ();

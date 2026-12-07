@@ -410,6 +410,10 @@ pub enum Command {
     /// count, *const u32, u32 offset)`, at offset 0, the only one served:
     /// the constants, [`ROOT_CONSTANT_BYTES`] each, copied at the call.
     GraphicsRootConstants { index: u32, values: Span },
+    /// Slot 39 (PC slot 35), `SetComputeRoot32BitConstants`, as
+    /// [`Command::GraphicsRootConstants`] for the compute root signature.
+    /// No dispatch is replayed, so nothing binds or reads it yet.
+    ComputeRootConstants { index: u32, values: Span },
     /// Slot 47 (PC slot 43), `IASetIndexBuffer(*const
     /// D3D12_INDEX_BUFFER_VIEW)`: the view, or `None` for a null view,
     /// which unbinds.
@@ -557,6 +561,14 @@ impl Recording {
     /// The commands, in call order.
     pub fn commands(&self) -> &[Command] {
         &self.commands
+    }
+
+    /// The compute root signature's id the last slot 33 call bound.
+    pub fn compute_root_signature(&self) -> Option<u64> {
+        self.commands.iter().rev().find_map(|c| match c {
+            Command::ComputeRootSignature(id) => Some(*id),
+            _ => None,
+        })
     }
 
     /// The graphics root signature's id the last slot 34 call bound.
@@ -775,6 +787,7 @@ impl Bound {
             | Command::Timestamp { .. }
             | Command::MetWait { .. }
             | Command::LostBarrier
+            | Command::ComputeRootConstants { .. }
             | Command::Draw { .. }
             | Command::DrawIndexed { .. }
             | Command::Dispatch { .. }
@@ -1009,6 +1022,7 @@ mod tests {
         assert_eq!(bound.viewports, Some(second));
         assert_eq!(bound.pipeline, Some(other));
         assert_eq!(bound.compute_root_signature, Some(2));
+        assert_eq!(r.compute_root_signature(), Some(2));
         assert_eq!(bound.descriptor_heaps, [Some(7), None]);
         assert_eq!(
             r.bytes(second),
