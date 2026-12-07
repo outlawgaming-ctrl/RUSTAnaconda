@@ -287,6 +287,102 @@ fn shader_view_made(this: *const Object, words: Words) -> Option<TextureView> {
     title_write(descriptor, &made.descriptor()).then_some(made)
 }
 
+/// A descriptor heap's memory: where it starts, how many descriptors it
+/// holds and the bytes of each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HeapSpan {
+    pub(super) start: u64,
+    pub(super) count: u32,
+    pub(super) increment: u32,
+}
+
+/// The start of the heap in `heaps` that holds `handle`, and the index of
+/// the descriptor it falls in.
+pub(super) fn slot_in(heaps: &[HeapSpan], handle: u64) -> Option<(u64, u64)> {
+    heaps.iter().find_map(|heap| {
+        let increment = u64::from(heap.increment).max(1);
+        let offset = handle.checked_sub(heap.start)?;
+        let index = offset / increment;
+        (index < u64::from(heap.count)).then_some((heap.start, index))
+    })
+}
+
+/// Where an unserved view creation's arguments are, by argument word: its
+/// resource object, its counter resource, and each descriptor handle with
+/// its role.
+struct ViewShape {
+    resource: Option<usize>,
+    counter: Option<usize>,
+    descriptors: &'static [(usize, &'static str)],
+}
+
+/// The argument layout of device method `slot` read as a view creation
+/// (`trace::VIEW_CREATIONS`), as the PC's methods take them; the console's
+/// slot 70 takes its descriptor third.
+fn view_shape(slot: usize) -> Option<ViewShape> {
+    const DESCRIPTOR_SECOND: &[(usize, &str)] = &[(1, "descriptor")];
+    const DESCRIPTOR_THIRD: &[(usize, &str)] = &[(2, "descriptor")];
+    let (resource, counter, descriptors) = match slot {
+        // CreateConstantBufferView(desc, handle).
+        17 => (None, None, DESCRIPTOR_SECOND),
+        // Shader resource, render target, depth: (resource, desc, handle).
+        18 | 20 | 21 => (Some(0), None, DESCRIPTOR_THIRD),
+        // CreateUnorderedAccessView(resource, counter, desc, handle).
+        19 => (Some(0), Some(1), &[(3, "descriptor")][..]),
+        // CopyDescriptorsSimple(count, destination, source, type).
+        24 => (None, None, &[(1, "destination"), (2, "source")][..]),
+        // The buffer view at an address: (resource desc, view desc, handle).
+        CREATE_BUFFER_VIEW => (None, None, DESCRIPTOR_THIRD),
+        _ => return None,
+    };
+    Some(ViewShape {
+        resource,
+        counter,
+        descriptors,
+    })
+}
+
+/// The evidence line on an unserved call of device method `slot` read as a
+/// view creation, from its argument `words` (compute replay plan E): each
+/// resource object with its title address and bytes when `resource` knows
+/// it, and each descriptor handle with its heap and index when `heap`
+/// knows it. `None` for a method not read as one.
+pub(super) fn unserved_view_line(
+    slot: usize,
+    words: &[usize],
+    resource: impl Fn(u64) -> Option<(u64, u64)>,
+    heap: impl Fn(u64) -> Option<(u64, u64)>,
+) -> Option<String> {
+    let shape = view_shape(slot)?;
+    let object = |role: &str, at: usize| {
+        let id = words[at] as u64;
+        match (id, resource(id)) {
+            (0, _) => format!("{role} none"),
+            (_, Some((address, bytes))) => {
+                format!("{role} {id:#x} at title address {address:#x} ({bytes:#x} bytes)")
+            }
+            (_, None) => format!("{role} {id:#x}, not a resource made here"),
+        }
+    };
+    let mut said: Vec<_> = [("resource", shape.resource), ("counter", shape.counter)]
+        .into_iter()
+        .filter_map(|(role, at)| Some(object(role, at?)))
+        .collect();
+    said.extend(shape.descriptors.iter().map(|&(at, role)| {
+        let handle = words[at] as u64;
+        match heap(handle) {
+            Some((start, index)) => {
+                format!("{role} {handle:#x} = heap {start:#x} index {index:#x}")
+            }
+            None => format!("{role} {handle:#x}, in no heap made here"),
+        }
+    }));
+    Some(format!(
+        "view creation by method {slot} not served: {}",
+        said.join(", ")
+    ))
+}
+
 /// The resource the host made at `address`, or `None` when the address is
 /// not aligned or readable or names no such resource.
 pub(super) fn host_resource(address: u64) -> Option<&'static Resource> {
@@ -316,6 +412,80 @@ pub(super) mod tests {
     use anaconda_memory::list::target::fixture::{with, SIDE};
     use anaconda_memory::list::target::{DSV_TEXTURE2D, DSV_TEXTURE2DARRAY, RTV_TEXTURE2D};
     use anaconda_memory::list::view::fixture::{resource_desc, view_desc, FORMAT_CODE};
+
+    #[test]
+    fn a_handle_is_named_by_its_heap_and_index() {
+        let heaps = [
+            HeapSpan {
+                start: 0x1000,
+                count: 4,
+                increment: 32,
+            },
+            HeapSpan {
+                start: 0x8000,
+                count: 2,
+                increment: 16,
+            },
+        ];
+        assert_eq!(slot_in(&heaps, 0x1000), Some((0x1000, 0)));
+        assert_eq!(
+            slot_in(&heaps, 0x1000 + 3 * 32 + 31),
+            Some((0x1000, 3)),
+            "last byte"
+        );
+        assert_eq!(slot_in(&heaps, 0x1000 + 4 * 32), None, "just past the heap");
+        assert_eq!(slot_in(&heaps, 0xfff), None, "just before");
+        assert_eq!(slot_in(&heaps, 0x8010), Some((0x8000, 1)), "a sampler heap");
+        assert_eq!(slot_in(&[], 0x1000), None);
+    }
+
+    #[test]
+    fn every_view_creation_logged_has_a_shape() {
+        for slot in super::super::trace::VIEW_CREATIONS {
+            assert!(view_shape(slot).is_some(), "slot {slot}");
+        }
+        assert!(view_shape(22).is_none());
+    }
+
+    #[test]
+    fn an_unserved_view_creation_names_its_resources_and_descriptors() {
+        let resource = |id| (id == 0x50).then_some((0xd659c4000, 0x8000));
+        let heap = |handle| {
+            slot_in(
+                &[HeapSpan {
+                    start: 0x1000,
+                    count: 0x100,
+                    increment: 32,
+                }],
+                handle,
+            )
+        };
+        let line = |slot, words: &[usize]| unserved_view_line(slot, words, resource, heap);
+        assert_eq!(
+            line(19, &[0x50, 0, 0x777, 0x1000 + 0x98 * 32]).unwrap(),
+            "view creation by method 19 not served: resource 0x50 at title address \
+             0xd659c4000 (0x8000 bytes), counter none, descriptor 0x2300 = heap 0x1000 index 0x98"
+        );
+        assert_eq!(
+            line(18, &[0x60, 0x777, 0x9000]).unwrap(),
+            "view creation by method 18 not served: resource 0x60, not a resource made here, \
+             descriptor 0x9000, in no heap made here"
+        );
+        assert_eq!(
+            line(24, &[1, 0x1020, 0x1040, 0]).unwrap(),
+            "view creation by method 24 not served: destination 0x1020 = heap 0x1000 index 0x1, \
+             source 0x1040 = heap 0x1000 index 0x2"
+        );
+        assert_eq!(
+            line(CREATE_BUFFER_VIEW, &[0x777, 0x778, 0x1000]).unwrap(),
+            "view creation by method 70 not served: descriptor 0x1000 = heap 0x1000 index 0x0"
+        );
+        assert_eq!(
+            line(17, &[0x777, 0x1000]).unwrap(),
+            "view creation by method 17 not served: descriptor 0x1000 = heap 0x1000 index 0x0"
+        );
+        assert_eq!(line(22, &[0; 8]), None, "not read as a view creation");
+    }
 
     /// The call as the vtable entry makes it, in `run`.
     fn call(run: &RunContext, this: *const Object, words: Words) -> u32 {

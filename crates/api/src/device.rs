@@ -425,6 +425,17 @@ fn not_served(
         let words = trace::words(&args);
         let line = trace::call_line(frame, KINDS[kind], n, this, &trace::thread(), &words);
         eprintln!("[graphics] {line} not served, callers {}", callers());
+        if kind == DEVICE_KIND {
+            let line = view::unserved_view_line(
+                n,
+                &args,
+                |id| view::host_resource(id).map(|r| (r.address, r.width())),
+                heap_slot,
+            );
+            if let Some(line) = line {
+                eprintln!("[graphics] frame {frame}: {line}");
+            }
+        }
         if kind == LIST_KIND && n == BARRIER {
             for line in trace::barrier_lines(args[0] as u32, args[1] as u64, trace::read) {
                 eprintln!("[graphics] frame {frame}: list {this:#x} method {n} {line}");
@@ -898,6 +909,14 @@ extern "win64" fn create_descriptor_heap(
         desc.address,
         desc.bytes
     );
+    HEAPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(view::HeapSpan {
+            start,
+            count,
+            increment: increment(heap_type),
+        });
     let heap: &'static Heap = Box::leak(Box::new(Heap {
         object: Object::new(&VTABLES[HEAP_KIND]),
         desc: desc.desc,
@@ -906,6 +925,21 @@ extern "win64" fn create_descriptor_heap(
     // SAFETY: the title's out-pointer, not null.
     unsafe { *out = (heap as *const Heap).cast() };
     S_OK
+}
+
+/// Each descriptor heap made: its start, descriptor count and bytes a
+/// descriptor, so a logged descriptor handle can be named by its heap and
+/// index (compute replay plan E).
+// shortcut: a list for the process, as heaps are never freed; a run makes
+// a few, so a scan is enough.
+static HEAPS: Mutex<Vec<view::HeapSpan>> = Mutex::new(Vec::new());
+
+/// The heap start and descriptor index of `handle` in a heap made here.
+fn heap_slot(handle: u64) -> Option<(u64, u64)> {
+    let heaps = HEAPS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    view::slot_in(&heaps, handle)
 }
 
 /// A heap method that returns a structure: the heap and the return

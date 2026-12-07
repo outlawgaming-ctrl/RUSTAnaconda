@@ -41,8 +41,11 @@ pub(super) const DRAW_LIKE: usize = 12;
 
 /// The device methods read as view creations and a descriptor copy
 /// (shader-resources PR 3): the PC's shader resource, unordered access,
-/// render target and depth views, and the simple copy.
-const VIEW_CREATIONS: [usize; 5] = [18, 19, 20, 21, 24];
+/// render target and depth views, and the simple copy; and, since compute
+/// replay plan E, the PC's constant buffer view and the console's buffer
+/// view at an address (slot 70), whose unserved calls may fill the
+/// descriptors compute tables hold.
+pub(super) const VIEW_CREATIONS: [usize; 7] = [17, 18, 19, 20, 21, 24, 70];
 
 /// Calls of each view creation logged from the start of a run: the title
 /// makes its targets' views at start-up, before any frame logged in order,
