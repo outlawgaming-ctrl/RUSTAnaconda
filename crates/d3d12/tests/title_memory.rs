@@ -362,7 +362,13 @@ fn only_committed_readable_pages_are_readable() {
         )
     };
     assert!(!inside.is_null());
-    assert!(readable(base + page, 2 * page));
+    // Untouched, then resident: the working set answers for the second.
+    for _ in 0..2 {
+        assert!(readable(base + page, 2 * page));
+        assert!(readable(base + page + 8, 8));
+        // SAFETY: the two committed pages above.
+        unsafe { std::ptr::write_bytes(inside.cast::<u8>(), 1, 2 * PAGE) };
+    }
     assert!(readable(base + page + 5, 0));
     // Into a reserved page on either side.
     assert!(!readable(base, 2 * page));

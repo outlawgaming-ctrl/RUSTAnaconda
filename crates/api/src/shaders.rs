@@ -114,6 +114,11 @@ pub(crate) fn title_writable(address: u64, len: u64) -> bool {
     let Some(end) = address.checked_add(len) else {
         return false;
     };
+    if let Some(writable) =
+        resident_pages(address, end, |p| p & WRITABLE != 0 && p & PAGE_GUARD == 0)
+    {
+        return writable;
+    }
     let mut at = address;
     while at < end {
         // SAFETY: zeroes are a valid MEMORY_BASIC_INFORMATION.
@@ -171,6 +176,56 @@ pub(crate) fn title_write(address: u64, bytes: &[u8]) -> bool {
         )
     };
     copied != 0 && written == bytes.len()
+}
+
+/// The most pages [`resident_pages`] asks about; a longer range is
+/// queried by region.
+#[cfg(windows)]
+const RESIDENT_PAGES_MAX: u64 = 16;
+
+/// Whether every page from `address` to `end` passes `ok` on its
+/// protection, read from the working set: a page there is committed. None
+/// when a page is not in the working set or the range is long; the caller
+/// then queries by region. `VirtualQuery` sizes the region it answers for,
+/// which costs milliseconds over a title's large views (run 189: most of
+/// the execute thread, at a check per value write).
+#[cfg(windows)]
+fn resident_pages(address: u64, end: u64, ok: impl Fn(u32) -> bool) -> Option<bool> {
+    use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    /// `PSAPI_WORKING_SET_EX_INFORMATION`: the address and its flags.
+    #[repr(C)]
+    struct Page {
+        at: usize,
+        flags: usize,
+    }
+    let first = address / PAGE_BYTES;
+    let last = end.checked_sub(1)? / PAGE_BYTES;
+    if last - first >= RESIDENT_PAGES_MAX {
+        return None;
+    }
+    let mut pages: Vec<Page> = (first..=last)
+        .map(|p| Page {
+            at: (p * PAGE_BYTES) as usize,
+            flags: 0,
+        })
+        .collect();
+    let bytes = (pages.len() * std::mem::size_of::<Page>()) as u32;
+    // SAFETY: `pages` is an array of the records the call fills, of `bytes`.
+    let read =
+        unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), pages.as_mut_ptr().cast(), bytes) };
+    if read == 0 {
+        return None;
+    }
+    let mut all = true;
+    for page in &pages {
+        // Bit 0 is Valid; Win32Protection is the 11 bits from bit 4.
+        if page.flags & 1 == 0 {
+            return None;
+        }
+        all &= ok(((page.flags >> 4) & 0x7ff) as u32);
+    }
+    Some(all)
 }
 
 /// As on Windows, for the tests elsewhere: they name only their own
@@ -1066,6 +1121,53 @@ pub(crate) fn of_compute(description: &[u8]) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A resident page and one not yet touched are checked alike: by the
+    /// working set and by region. A read-only or guard page is refused
+    /// either way.
+    #[cfg(windows)]
+    #[test]
+    fn writable_is_the_same_for_resident_and_untouched_pages() {
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+            PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE,
+        };
+        const PAGES: usize = 3;
+        let page = PAGE_BYTES as usize;
+        // SAFETY: a fresh allocation, released below.
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                PAGES * page,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as u64;
+        assert_ne!(at, 0);
+        let all = (PAGES * page) as u64;
+        for touched in [false, true] {
+            assert!(title_writable(at, all), "touched {touched}");
+            assert!(title_writable(at + 8, 8), "touched {touched}");
+            // SAFETY: inside the allocation above.
+            unsafe { std::ptr::write_bytes(at as *mut u8, 1, PAGES * page) };
+        }
+        let last = at + 2 * PAGE_BYTES;
+        for protection in [PAGE_READONLY, PAGE_READWRITE | PAGE_GUARD] {
+            let mut old = 0;
+            // SAFETY: the last page of the allocation above.
+            assert_ne!(
+                unsafe { VirtualProtect(last as *const _, page, protection, &mut old) },
+                0
+            );
+            assert!(!title_writable(at, all), "{protection:#x}");
+            assert!(!title_writable(last, 8), "{protection:#x}");
+            assert!(title_writable(at, 2 * PAGE_BYTES), "{protection:#x}");
+        }
+        // A range past the top of the address space.
+        assert!(!title_writable(u64::MAX - 1, 4));
+        // SAFETY: the allocation above, no longer used.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
     use crate::device::PIPELINE_DESC_BYTES;
     use anaconda_pipeline::TOPOLOGY_LINE;
     use anaconda_shader::input::SignatureElement;
