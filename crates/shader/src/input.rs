@@ -875,6 +875,12 @@ fn regs(value: &Value) -> Vec<Reg> {
     }
 }
 
+/// Whether `inst` is a MUBUF or MTBUF instruction, whose data VGPRs a
+/// load writes rather than reads.
+fn loads_lanes(inst: &Instruction) -> bool {
+    matches!(inst.encoding, Encoding::Mubuf | Encoding::Mtbuf)
+}
+
 /// What `inst`, named `name`, reads: its source operands, as the survey's
 /// provenance pass takes them, and what it reads that no operand names
 /// (SCC for a branch on it and the scalar operations that add or select
@@ -884,7 +890,7 @@ fn regs(value: &Value) -> Vec<Reg> {
 /// way is left out: every vector instruction reads it (F5).
 fn reads_of(inst: &Instruction, name: &str) -> Vec<Reg> {
     let mut read: Vec<Reg> = provenance::reads(inst, name)
-        .filter(|(op, _)| !(inst.encoding == Encoding::Mubuf && op.field == Field::Vdata))
+        .filter(|(op, _)| !(loads_lanes(inst) && op.field == Field::Vdata))
         .flat_map(|(op, _)| regs(&op.value))
         .collect();
     let by_scc = [&provenance::READS_SCC[..], &SELECTS, &CONDITIONAL_COPIES];
@@ -955,7 +961,7 @@ impl Written {
         let mut next = self.clone();
         let lanes_some = self.exec_changed || name == WRITE_LANE || moved_some(inst, name);
         let mut written = provenance::destinations(inst);
-        if inst.encoding == Encoding::Mubuf {
+        if loads_lanes(inst) {
             written.extend(inst.operand(Field::Vdata));
         }
         if CONDITIONAL_COPIES.contains(&name) {

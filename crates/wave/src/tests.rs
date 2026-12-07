@@ -15,9 +15,11 @@ use crate::launch::{
     HELPER_FIRST, HELPER_MASK, HELPER_STORE, LANE_NOT_LAUNCHED, MASK_AS_NUMBER,
 };
 use crate::memory::{
-    widened, Memory, ADD_TID, ADD_TID_ENABLE, DESCRIPTOR, DWORD_BYTES, LOAD_POINTER, NOT_GIVEN,
-    NO_BOUND, OOB_MODE, OOB_SELECT_BITS, OOB_SELECT_SHIFT, RAW_BOUNDED, RAW_DWORDS, SELECTS_ONE,
-    SELECT_MASK, SELECT_ONE, STRADDLES, STRIDE_SHIFT, SWIZZLED, SWIZZLE_ENABLE, TYPE_BITS,
+    widened, Memory, ADD_TID, ADD_TID_ENABLE, DESCRIPTOR, DWORD_BYTES, ELEMENT_STRADDLES, FORMAT,
+    FORMAT_SHIFT, HALF_NAN, LOAD_POINTER, NOT_GIVEN, NO_BOUND, OOB_MODE, OOB_SELECT_BITS,
+    OOB_SELECT_SHIFT, RAW_BOUNDED, RAW_DWORDS, SELECT, SELECTS_ONE, SELECT_BITS, SELECT_MASK,
+    SELECT_ONE, SELECT_X, SELECT_ZERO, STRADDLES, STRIDE_SHIFT, SWIZZLED, SWIZZLE_ENABLE,
+    TYPED_FIELDS, TYPED_FORMATS, TYPE_BITS, UNALIGNED,
 };
 use crate::mesh::{MESSAGE, SECOND_ALLOC};
 use crate::scalar::{
@@ -4787,8 +4789,8 @@ fn lane_memory_forms_not_modelled_are_refused_whatever_the_wave_holds() {
         ),
         (
             (
-                "buffer_load_format_x v4, v1, s[0:3], 0 offen",
-                &[0xe0001000, 0x80000401],
+                "buffer_load_format_d16_x v4, v1, s[0:3], 0 offen",
+                &[0xe2001000, 0x80000401],
             ),
             Refusal::Opcode,
         ),
@@ -5021,6 +5023,828 @@ fn an_indexed_load_through_a_descriptor_not_modelled_writes_nothing() {
     wave.exec &= !(1 << 63);
     run(&mut wave, &[LOAD_IDX_X4, ENDPGM]).unwrap();
     assert_eq!(wave.vgpr(4, 0), at_byte(0));
+}
+
+// --- Typed lane buffer loads -------------------------------------------------
+
+const LOAD_FORMAT_X: Line = (
+    "buffer_load_format_x v4, v1, s[0:3], 0 offen",
+    &[0xe0001000, 0x80000401],
+);
+const LOAD_FORMAT_XY: Line = (
+    "buffer_load_format_xy v[4:5], v1, s[0:3], 0 offen",
+    &[0xe0041000, 0x80000401],
+);
+const LOAD_FORMAT_XYZ: Line = (
+    "buffer_load_format_xyz v[4:6], v1, s[0:3], 0 offen",
+    &[0xe0081000, 0x80000401],
+);
+const LOAD_FORMAT_XYZW: Line = (
+    "buffer_load_format_xyzw v[4:7], v1, s[0:3], 0 offen",
+    &[0xe00c1000, 0x80000401],
+);
+const LOAD_FORMAT_IDX_XYZW: Line = (
+    "buffer_load_format_xyzw v[4:7], v1, s[0:3], 0 idxen",
+    &[0xe00c2000, 0x80000401],
+);
+/// Index in v1, offset in v2.
+const LOAD_FORMAT_IDX_OFF_XY_4: Line = (
+    "buffer_load_format_xy v[4:5], v[1:2], s[0:3], 0 idxen offen offset:4",
+    &[0xe0043004, 0x80000401],
+);
+const TLOAD_32_FLOAT_X: Line = (
+    "tbuffer_load_format_x v4, v1, s[0:3], 0 format:[BUF_FMT_32_FLOAT] offen",
+    &[0xe8b01000, 0x80000401],
+);
+const TLOAD_16_16_FLOAT_XY: Line = (
+    "tbuffer_load_format_xy v[4:5], v1, s[0:3], 0 format:[BUF_FMT_16_16_FLOAT] offen",
+    &[0xe8e91000, 0x80000401],
+);
+const TLOAD_32_32_32_UINT_XYZ: Line = (
+    "tbuffer_load_format_xyz v[4:6], v1, s[0:3], 0 format:[BUF_FMT_32_32_32_UINT] offen",
+    &[0xea421000, 0x80000401],
+);
+const TLOAD_8_8_8_8_UNORM_XYZW: Line = (
+    "tbuffer_load_format_xyzw v[4:7], v1, s[0:3], 0 format:[BUF_FMT_8_8_8_8_UNORM] offen",
+    &[0xe9c31000, 0x80000401],
+);
+const TLOAD_16_16_16_16_SNORM_IDX_XYZW: Line = (
+    "tbuffer_load_format_xyzw v[4:7], v1, s[0:3], 0 format:[BUF_FMT_16_16_16_16_SNORM] idxen",
+    &[0xea132000, 0x80000401],
+);
+/// MTBUF's default format, 8_UNORM, which llvm-mc does not print.
+const TLOAD_8_UNORM_X: Line = (
+    "tbuffer_load_format_x v4, v1, s[0:3], 0 offen",
+    &[0xe8081000, 0x80000401],
+);
+
+/// Channel selects of the element's own channels, in order.
+const XYZW: [u32; 4] = [SELECT_X, SELECT_X + 1, SELECT_X + 2, SELECT_X + 3];
+/// A channel select the descriptor reserves.
+const SELECT_RESERVED: u32 = 2;
+/// Unified formats the interpreter does not read: `8_USCALED`, `INVALID`,
+/// `10_10_10_2_UNORM`, and the first number past the table.
+const FORMAT_8_USCALED: u32 = 3;
+const FORMAT_INVALID: u32 = 0;
+const FORMAT_10_10_10_2_UNORM: u32 = 44;
+const FORMAT_PAST_TABLE: u32 = 78;
+/// Unified formats by name, where a test reads one by itself.
+const FORMAT_16_FLOAT: u32 = 13;
+const FORMAT_16_UINT: u32 = 11;
+const FORMAT_32_UINT: u32 = 20;
+const FORMAT_32_FLOAT: u32 = 22;
+const FORMAT_16_16_UINT: u32 = 27;
+const FORMAT_16_16_SNORM: u32 = 24;
+const FORMAT_8_8_8_8_UINT: u32 = 60;
+const FORMAT_32_32_UINT: u32 = 62;
+const FORMAT_32_32_32_32_UINT: u32 = 75;
+/// A single float's 1.0.
+const FLOAT_ONE: u32 = 0x3f80_0000;
+/// A single float's -1.0.
+const FLOAT_MINUS_ONE: u32 = 0xbf80_0000;
+
+/// Word 3's typed fields: format `format` and channel selects `selects`
+/// of x, y, z and w.
+fn typed_fields(format: u32, selects: [u32; 4]) -> u32 {
+    let selects = selects
+        .iter()
+        .rev()
+        .fold(0, |word, select| word << SELECT_BITS | select);
+    format << FORMAT_SHIFT | selects
+}
+
+/// The first dwords of the typed tests' memory: bytes 01 7f ff 80; half
+/// floats -2 and 1; 16-bit ffff, 8000, 8001 and 7fff; half floats 2^-24
+/// (subnormal), infinity, 0x3555 and -0; then a half-float NaN.
+const TYPED_MEMORY: [u32; 7] = [
+    0x80ff_7f01,
+    0x3c00_c000,
+    0x8000_ffff,
+    0x7fff_8001,
+    0x7c00_0001,
+    0x8000_3555,
+    0x0000_7e00,
+];
+/// The byte of [`TYPED_MEMORY`]'s half-float NaN.
+const HALF_NAN_BYTE: u32 = 24;
+
+/// [`lane_load_wave`] with every lane's offset `offset`, the memory
+/// starting with [`TYPED_MEMORY`], and word 3 typed by `format` and
+/// `selects`.
+fn typed_wave(format: u32, selects: [u32; 4], offset: u32) -> Wave64 {
+    let mut wave = lane_load_wave(|_| offset);
+    wave.memory.dwords[..TYPED_MEMORY.len()].copy_from_slice(&TYPED_MEMORY);
+    wave.sgprs[3] = RAW_DWORDS & !TYPED_FIELDS | typed_fields(format, selects);
+    wave
+}
+
+/// v4.., `count` dwords, of the active lanes of [`SOME_LANES`], which all
+/// read the same element.
+fn typed_read(wave: &Wave64, count: usize) -> Vec<u32> {
+    let lanes: Vec<Vec<u32>> = [0, 5, 32, 63]
+        .iter()
+        .map(|&lane| (0..count as u8).map(|i| wave.vgpr(4 + i, lane)).collect())
+        .collect();
+    assert!(lanes.iter().all(|l| *l == lanes[0]), "{lanes:x?}");
+    assert_eq!(wave.vgpr(4, 1), UNTOUCHED, "an inactive lane");
+    lanes[0].clone()
+}
+
+#[test]
+fn a_typed_load_makes_each_channel_by_its_descriptors_format() {
+    // (format, byte offset, load, dwords) for each format read. The dwords
+    // were worked out from TYPED_MEMORY in exact rationals, apart from the
+    // interpreter: UNORM c / (2^n - 1), SNORM c / (2^(n-1) - 1) with the
+    // most negative -1.0, each rounded once to nearest even (D3D11.3
+    // §3.2.3), and half floats widened exactly (§3.1.5).
+    let cases: [(u32, u32, Line, Vec<u32>); 39] = [
+        (1, 2, LOAD_FORMAT_X, vec![0x3f80_0000]),
+        (2, 3, LOAD_FORMAT_X, vec![0xbf80_0000]),
+        (5, 1, LOAD_FORMAT_X, vec![0x0000_007f]),
+        (6, 2, LOAD_FORMAT_X, vec![0xffff_ffff]),
+        (7, 8, LOAD_FORMAT_X, vec![0x3f80_0000]),
+        (8, 12, LOAD_FORMAT_X, vec![0xbf80_0000]),
+        (11, 10, LOAD_FORMAT_X, vec![0x0000_8000]),
+        (12, 10, LOAD_FORMAT_X, vec![0xffff_8000]),
+        (13, 4, LOAD_FORMAT_X, vec![0xc000_0000]),
+        (14, 2, LOAD_FORMAT_XY, vec![0x3f80_0000, 0x3f00_8081]),
+        (15, 0, LOAD_FORMAT_XY, vec![0x3c01_0204, 0x3f80_0000]),
+        (18, 2, LOAD_FORMAT_XY, vec![0x0000_00ff, 0x0000_0080]),
+        (19, 2, LOAD_FORMAT_XY, vec![0xffff_ffff, 0xffff_ff80]),
+        (20, 0, LOAD_FORMAT_X, vec![0x80ff_7f01]),
+        (21, 0, LOAD_FORMAT_X, vec![0x80ff_7f01]),
+        (22, 0, LOAD_FORMAT_X, vec![0x80ff_7f01]),
+        (23, 8, LOAD_FORMAT_XY, vec![0x3f80_0000, 0x3f00_0080]),
+        (24, 12, LOAD_FORMAT_XY, vec![0xbf80_0000, 0x3f80_0000]),
+        (27, 8, LOAD_FORMAT_XY, vec![0x0000_ffff, 0x0000_8000]),
+        (28, 8, LOAD_FORMAT_XY, vec![0xffff_ffff, 0xffff_8000]),
+        (29, 4, LOAD_FORMAT_XY, vec![0xc000_0000, 0x3f80_0000]),
+        (
+            56,
+            0,
+            LOAD_FORMAT_XYZW,
+            vec![0x3b80_8081, 0x3efe_feff, 0x3f80_0000, 0x3f00_8081],
+        ),
+        (
+            57,
+            0,
+            LOAD_FORMAT_XYZW,
+            vec![0x3c01_0204, 0x3f80_0000, 0xbc01_0204, 0xbf80_0000],
+        ),
+        (
+            60,
+            0,
+            LOAD_FORMAT_XYZW,
+            vec![0x0000_0001, 0x0000_007f, 0x0000_00ff, 0x0000_0080],
+        ),
+        (
+            61,
+            0,
+            LOAD_FORMAT_XYZW,
+            vec![0x0000_0001, 0x0000_007f, 0xffff_ffff, 0xffff_ff80],
+        ),
+        (62, 0, LOAD_FORMAT_XY, vec![0x80ff_7f01, 0x3c00_c000]),
+        (63, 0, LOAD_FORMAT_XY, vec![0x80ff_7f01, 0x3c00_c000]),
+        (64, 0, LOAD_FORMAT_XY, vec![0x80ff_7f01, 0x3c00_c000]),
+        (
+            65,
+            8,
+            LOAD_FORMAT_XYZW,
+            vec![0x3f80_0000, 0x3f00_0080, 0x3f00_0180, 0x3eff_ff00],
+        ),
+        (
+            66,
+            8,
+            LOAD_FORMAT_XYZW,
+            vec![0xb800_0100, 0xbf80_0000, 0xbf80_0000, 0x3f80_0000],
+        ),
+        (
+            69,
+            8,
+            LOAD_FORMAT_XYZW,
+            vec![0x0000_ffff, 0x0000_8000, 0x0000_8001, 0x0000_7fff],
+        ),
+        (
+            70,
+            8,
+            LOAD_FORMAT_XYZW,
+            vec![0xffff_ffff, 0xffff_8000, 0xffff_8001, 0x0000_7fff],
+        ),
+        (
+            71,
+            16,
+            LOAD_FORMAT_XYZW,
+            vec![0x3380_0000, 0x7f80_0000, 0x3eaa_a000, 0x8000_0000],
+        ),
+        (
+            72,
+            0,
+            LOAD_FORMAT_XYZ,
+            vec![0x80ff_7f01, 0x3c00_c000, 0x8000_ffff],
+        ),
+        (
+            73,
+            0,
+            LOAD_FORMAT_XYZ,
+            vec![0x80ff_7f01, 0x3c00_c000, 0x8000_ffff],
+        ),
+        (
+            74,
+            0,
+            LOAD_FORMAT_XYZ,
+            vec![0x80ff_7f01, 0x3c00_c000, 0x8000_ffff],
+        ),
+        (
+            75,
+            0,
+            LOAD_FORMAT_XYZW,
+            vec![0x80ff_7f01, 0x3c00_c000, 0x8000_ffff, 0x7fff_8001],
+        ),
+        (
+            76,
+            0,
+            LOAD_FORMAT_XYZW,
+            vec![0x80ff_7f01, 0x3c00_c000, 0x8000_ffff, 0x7fff_8001],
+        ),
+        (
+            77,
+            0,
+            LOAD_FORMAT_XYZW,
+            vec![0x80ff_7f01, 0x3c00_c000, 0x8000_ffff, 0x7fff_8001],
+        ),
+    ];
+    for (format, _) in TYPED_FORMATS {
+        assert!(cases.iter().any(|case| case.0 == format), "format {format}");
+    }
+    for (format, offset, line, want) in cases {
+        let mut wave = typed_wave(format, XYZW, offset);
+        run(&mut wave, &[line, ENDPGM]).unwrap_or_else(|e| panic!("format {format}: {e}"));
+        assert_eq!(typed_read(&wave, want.len()), want, "format {format}");
+    }
+    assert_eq!(Wave64::refusal(&decoded(LOAD_FORMAT_XYZW)), None);
+}
+
+#[test]
+fn an_mtbuf_load_reads_by_its_own_format() {
+    // Word 3 names a format not read: the instruction's overrides it.
+    let cases: [(Line, u32, Vec<u32>); 5] = [
+        (
+            TLOAD_8_8_8_8_UNORM_XYZW,
+            0,
+            vec![0x3b80_8081, 0x3efe_feff, 0x3f80_0000, 0x3f00_8081],
+        ),
+        (TLOAD_32_FLOAT_X, 4, vec![0x3c00_c000]),
+        (TLOAD_16_16_FLOAT_XY, 4, vec![0xc000_0000, 0x3f80_0000]),
+        (
+            TLOAD_32_32_32_UINT_XYZ,
+            0,
+            vec![0x80ff_7f01, 0x3c00_c000, 0x8000_ffff],
+        ),
+        (TLOAD_8_UNORM_X, 2, vec![FLOAT_ONE]),
+    ];
+    for (line, offset, want) in cases {
+        let mut wave = typed_wave(FORMAT_8_USCALED, XYZW, offset);
+        run(&mut wave, &[line, ENDPGM]).unwrap_or_else(|e| panic!("{}: {e}", line.0));
+        assert_eq!(typed_read(&wave, want.len()), want, "{}", line.0);
+        assert_eq!(Wave64::refusal(&decoded(line)), None, "{}", line.0);
+    }
+}
+
+#[test]
+fn a_typed_loads_channel_selects_give_0_1_or_a_channel() {
+    // 8_8_8_8_UINT selected w, 0, 1 and x: an integer format's 1 is 1.
+    let selects = [SELECT_X + 3, SELECT_ZERO, SELECT_ONE, SELECT_X];
+    let mut wave = typed_wave(FORMAT_8_8_8_8_UINT, selects, 0);
+    run(&mut wave, &[LOAD_FORMAT_XYZW, ENDPGM]).unwrap();
+    assert_eq!(typed_read(&wave, 4), [0x80, 0, 1, 1]);
+
+    // One channel of 32_FLOAT filled to four: a float format's 1 is 1.0.
+    let selects = [SELECT_X, SELECT_ZERO, SELECT_ONE, SELECT_ONE];
+    let mut wave = typed_wave(FORMAT_32_FLOAT, selects, 0);
+    run(&mut wave, &[LOAD_FORMAT_XYZW, ENDPGM]).unwrap();
+    assert_eq!(typed_read(&wave, 4), [0x80ff_7f01, 0, FLOAT_ONE, FLOAT_ONE]);
+
+    // Only the selects of the dwords written are checked: a reserved z
+    // and a w past 16_16_SNORM's two channels are left alone by xy.
+    let selects = [SELECT_X + 1, SELECT_X, SELECT_RESERVED, SELECT_X + 3];
+    let mut wave = typed_wave(FORMAT_16_16_SNORM, selects, 12);
+    run(&mut wave, &[LOAD_FORMAT_XY, ENDPGM]).unwrap();
+    assert_eq!(typed_read(&wave, 2), [FLOAT_ONE, FLOAT_MINUS_ONE]);
+}
+
+#[test]
+fn a_typed_load_not_modelled_writes_nothing() {
+    let unchanged = |_: &mut Wave64| {};
+    // 6 bytes of a host-written view: an 8-byte element does not fit.
+    let bound_6 = |wave: &mut Wave64| {
+        wave.sgprs[1] = (MEMORY_BASE >> u32::BITS) as u32;
+        wave.sgprs[2] = 6;
+        wave.sgprs[3] = RAW_BOUNDED & !TYPED_FIELDS | wave.sgprs[3] & TYPED_FIELDS;
+    };
+    let stride_2 = |wave: &mut Wave64| wave.sgprs[1] = wave.sgprs[1] & 0xffff | 2 << STRIDE_SHIFT;
+    let reserved = [SELECT_RESERVED, SELECT_X + 1, SELECT_X + 2, SELECT_X + 3];
+    let last_dwords = (MEMORY_DWORDS - 2) * DWORD_BYTES as u32;
+    type Case = (
+        &'static str,
+        u32,
+        [u32; 4],
+        u32,
+        Line,
+        fn(&mut Wave64),
+        Refusal,
+    );
+    let cases: [Case; 14] = [
+        (
+            "8_USCALED",
+            FORMAT_8_USCALED,
+            XYZW,
+            0,
+            LOAD_FORMAT_X,
+            unchanged,
+            FORMAT,
+        ),
+        (
+            "INVALID",
+            FORMAT_INVALID,
+            XYZW,
+            0,
+            LOAD_FORMAT_X,
+            unchanged,
+            FORMAT,
+        ),
+        (
+            "10_10_10_2_UNORM",
+            FORMAT_10_10_10_2_UNORM,
+            XYZW,
+            0,
+            LOAD_FORMAT_X,
+            unchanged,
+            FORMAT,
+        ),
+        (
+            "past the table",
+            FORMAT_PAST_TABLE,
+            XYZW,
+            0,
+            LOAD_FORMAT_X,
+            unchanged,
+            FORMAT,
+        ),
+        (
+            "a reserved select",
+            FORMAT_32_UINT,
+            reserved,
+            0,
+            LOAD_FORMAT_X,
+            unchanged,
+            SELECT,
+        ),
+        (
+            "a select of a missing channel",
+            FORMAT_16_16_UINT,
+            XYZW,
+            0,
+            LOAD_FORMAT_XYZ,
+            unchanged,
+            SELECT,
+        ),
+        (
+            "16 bits at an odd byte",
+            FORMAT_16_UINT,
+            XYZW,
+            1,
+            LOAD_FORMAT_X,
+            unchanged,
+            UNALIGNED,
+        ),
+        (
+            "32 bits at byte 2",
+            FORMAT_32_UINT,
+            XYZW,
+            2,
+            LOAD_FORMAT_X,
+            unchanged,
+            UNALIGNED,
+        ),
+        (
+            "a half-float NaN",
+            FORMAT_16_FLOAT,
+            XYZW,
+            HALF_NAN_BYTE,
+            LOAD_FORMAT_X,
+            unchanged,
+            HALF_NAN,
+        ),
+        (
+            "past the memory",
+            FORMAT_32_32_32_32_UINT,
+            XYZW,
+            last_dwords,
+            LOAD_FORMAT_XYZW,
+            unchanged,
+            NOT_GIVEN,
+        ),
+        (
+            "past a bound",
+            FORMAT_32_32_UINT,
+            XYZW,
+            0,
+            LOAD_FORMAT_XY,
+            bound_6,
+            NOT_GIVEN,
+        ),
+        (
+            "another shape",
+            FORMAT_32_UINT,
+            XYZW,
+            0,
+            LOAD_FORMAT_X,
+            stride_2,
+            DESCRIPTOR,
+        ),
+        // The descriptor's shape is named before the format, the format
+        // before the selects.
+        (
+            "shape and format",
+            FORMAT_8_USCALED,
+            XYZW,
+            0,
+            LOAD_FORMAT_X,
+            stride_2,
+            DESCRIPTOR,
+        ),
+        (
+            "format and select",
+            FORMAT_8_USCALED,
+            reserved,
+            0,
+            LOAD_FORMAT_X,
+            unchanged,
+            FORMAT,
+        ),
+    ];
+    for (what, format, selects, offset, line, change, want) in cases {
+        let mut wave = typed_wave(format, selects, offset);
+        change(&mut wave);
+        let before = (snapshot(&wave), low_vgprs(&wave));
+        assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), want, "{what}");
+        assert!(
+            (snapshot(&wave), low_vgprs(&wave)) == before,
+            "{what} wrote"
+        );
+        // With no lane active nothing is read, the descriptor included.
+        wave.exec = 0;
+        run(&mut wave, &[line, ENDPGM]).unwrap();
+    }
+
+    // Inside a bound it reads.
+    let mut wave = typed_wave(FORMAT_32_32_UINT, XYZW, 0);
+    bound_6(&mut wave);
+    wave.sgprs[2] = 8;
+    run(&mut wave, &[LOAD_FORMAT_XY, ENDPGM]).unwrap();
+    assert_eq!(typed_read(&wave, 2), &TYPED_MEMORY[..2]);
+}
+
+#[test]
+fn typed_forms_not_run_are_refused_whatever_the_wave_holds() {
+    let cases: [(Line, Refusal); 5] = [
+        (
+            (
+                "tbuffer_load_format_x v4, v1, s[0:3], 0 format:[BUF_FMT_8_USCALED] offen",
+                &[0xe8181000, 0x80000401],
+            ),
+            FORMAT,
+        ),
+        (
+            (
+                "tbuffer_load_format_x v4, v1, s[0:3], 0 format:[BUF_FMT_10_10_10_2_UNORM] offen",
+                &[0xe9601000, 0x80000401],
+            ),
+            FORMAT,
+        ),
+        (
+            (
+                "tbuffer_load_format_x v4, v1, s[0:3], 0 format:[BUF_FMT_INVALID] offen",
+                &[0xe8001000, 0x80000401],
+            ),
+            FORMAT,
+        ),
+        (
+            (
+                "buffer_load_format_x v4, v1, s[0:3], 0 offen glc",
+                &[0xe0005000, 0x80000401],
+            ),
+            Refusal::Modifier("glc"),
+        ),
+        (
+            (
+                "tbuffer_store_format_x v4, v1, s[0:3], 0 format:[BUF_FMT_32_FLOAT] offen",
+                &[0xe8b41000, 0x80000401],
+            ),
+            Refusal::Opcode,
+        ),
+    ];
+    for (line, want) in cases {
+        let mut wave = typed_wave(FORMAT_32_UINT, XYZW, 0);
+        let before = (snapshot(&wave), low_vgprs(&wave));
+        assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), want, "{}", line.0);
+        assert!(
+            (snapshot(&wave), low_vgprs(&wave)) == before,
+            "{} wrote",
+            line.0
+        );
+        assert_eq!(Wave64::refusal(&decoded(line)), Some(want), "{}", line.0);
+    }
+}
+
+/// [`indexed_wave`] with word 3's typed fields `format` and `selects`.
+fn indexed_typed_wave(
+    stride: u32,
+    oob_select: u32,
+    format: u32,
+    selects: [u32; 4],
+    offset: impl Fn(usize) -> u32,
+) -> Wave64 {
+    let mut wave = indexed_wave(stride, oob_select, offset);
+    wave.sgprs[3] = wave.sgprs[3] & !TYPED_FIELDS | typed_fields(format, selects);
+    wave
+}
+
+#[test]
+fn an_indexed_typed_load_reads_its_records_element_and_0_past_the_last() {
+    // OOB_SELECT 1: 32_32_32_32_UINT reads as buffer_load_dwordx4 does.
+    let mut wave = indexed_typed_wave(RECORD, 1, FORMAT_32_32_32_32_UINT, XYZW, |_| 0);
+    run(&mut wave, &[LOAD_FORMAT_IDX_XYZW, ENDPGM]).unwrap();
+    let record = |index: u32| (0..4).map(|i| at_byte(RECORD * index + 4 * i)).collect();
+    assert_eq!(
+        indexed_read(&wave, 4),
+        [record(0), record(4), record(RECORDS - 1), vec![0; 4]]
+    );
+    assert_eq!(wave.vgpr(4, 1), UNTOUCHED, "an inactive lane");
+
+    // 8_8_8_8_UINT selected y, 0, x and w: record r's first dword is
+    // 0x5000 + 4r, bytes 4r, 0x50, 0 and 0. Out of range, every dword 0.
+    let selects = [SELECT_X + 1, SELECT_ZERO, SELECT_X, SELECT_X + 3];
+    let mut wave = indexed_typed_wave(RECORD, 1, FORMAT_8_8_8_8_UINT, selects, |_| 0);
+    run(&mut wave, &[LOAD_FORMAT_IDX_XYZW, ENDPGM]).unwrap();
+    assert_eq!(
+        indexed_read(&wave, 4),
+        [
+            vec![0x50, 0, 0, 0],
+            vec![0x50, 0, 16, 0],
+            vec![0x50, 0, 28, 0],
+            vec![0, 0, 0, 0]
+        ]
+    );
+
+    // MTBUF's 16_16_16_16_SNORM over word 3's 32_32_32_32_UINT: halves
+    // 0x5000 + 4r, 0, 0x5001 + 4r, 0, divided by 32767.
+    let mut wave = indexed_typed_wave(RECORD, 1, FORMAT_32_32_32_32_UINT, XYZW, |_| 0);
+    run(&mut wave, &[TLOAD_16_16_16_16_SNORM_IDX_XYZW, ENDPGM]).unwrap();
+    assert_eq!(
+        indexed_read(&wave, 4),
+        [
+            vec![0x3f20_0140, 0, 0x3f20_0340, 0],
+            vec![0x3f20_2140, 0, 0x3f20_2340, 0],
+            vec![0x3f20_3940, 0, 0x3f20_3b40, 0],
+            vec![0, 0, 0, 0]
+        ]
+    );
+}
+
+#[test]
+fn an_indexed_typed_load_checks_its_whole_element() {
+    // OOB_SELECT 0: an 8-byte element at byte 4 + v2 of a 16-byte record.
+    // Lane 5's at 16 is past the stride and reads 0.
+    let offset = |lane| if lane == 5 { 12 } else { 0 };
+    let mut wave = indexed_typed_wave(RECORD, 0, FORMAT_32_32_UINT, XYZW, offset);
+    run(&mut wave, &[LOAD_FORMAT_IDX_OFF_XY_4, ENDPGM]).unwrap();
+    assert_eq!(
+        indexed_read(&wave, 2),
+        [
+            vec![at_byte(4), at_byte(8)],
+            vec![0, 0],
+            vec![at_byte(112 + 4), at_byte(112 + 8)],
+            vec![0, 0],
+        ]
+    );
+
+    // OOB_SELECT 3, stride 0: the element's bytes against num_records.
+    // 12 bytes hold bytes 4 to 12; 4 hold none of them, so it reads 0.
+    for (records, want) in [(12, vec![at_byte(4), at_byte(8)]), (4, vec![0, 0])] {
+        let mut wave = indexed_typed_wave(0, 3, FORMAT_32_32_UINT, XYZW, |_| 0);
+        wave.sgprs[2] = records;
+        run(&mut wave, &[LOAD_FORMAT_IDX_OFF_XY_4, ENDPGM]).unwrap();
+        assert_eq!(indexed_read(&wave, 2), vec![want; INDICES.len()]);
+    }
+
+    // Lane 63's index is past the last record.
+    let one_in_z = [SELECT_X, SELECT_X + 1, SELECT_ONE, SELECT_X + 3];
+    type Case = (&'static str, u32, u32, u32, fn(&mut Wave64), Line, Refusal);
+    let cases: [Case; 4] = [
+        // Lane 5's element at byte 12 ends past the 16-byte stride.
+        (
+            "past the stride",
+            RECORD,
+            0,
+            FORMAT_32_32_UINT,
+            |wave| wave.set_vgpr(2, 5, 8),
+            LOAD_FORMAT_IDX_OFF_XY_4,
+            ELEMENT_STRADDLES,
+        ),
+        // Bytes 4 to 12 against 6 bytes.
+        (
+            "past num_records",
+            0,
+            3,
+            FORMAT_32_32_UINT,
+            |wave| wave.sgprs[2] = 6,
+            LOAD_FORMAT_IDX_OFF_XY_4,
+            ELEMENT_STRADDLES,
+        ),
+        (
+            "out of range, selecting 1",
+            RECORD,
+            1,
+            FORMAT_32_32_32_32_UINT,
+            |_| {},
+            LOAD_FORMAT_IDX_XYZW,
+            SELECTS_ONE,
+        ),
+        (
+            "not a buffer",
+            RECORD,
+            1,
+            FORMAT_32_32_32_32_UINT,
+            |wave| wave.sgprs[3] |= TYPE_BITS,
+            LOAD_FORMAT_IDX_XYZW,
+            DESCRIPTOR,
+        ),
+    ];
+    for (what, stride, oob_select, format, change, line, want) in cases {
+        let selects = if want == SELECTS_ONE { one_in_z } else { XYZW };
+        let mut wave = indexed_typed_wave(stride, oob_select, format, selects, |_| 0);
+        change(&mut wave);
+        let before = (snapshot(&wave), low_vgprs(&wave));
+        assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), want, "{what}");
+        assert!(
+            (snapshot(&wave), low_vgprs(&wave)) == before,
+            "{what} wrote"
+        );
+    }
+
+    // A select of 1 in range gives the format's 1.
+    let mut wave = indexed_typed_wave(RECORD, 1, FORMAT_32_32_32_32_UINT, one_in_z, |_| 0);
+    wave.exec &= !(1 << 63);
+    run(&mut wave, &[LOAD_FORMAT_IDX_XYZW, ENDPGM]).unwrap();
+    assert_eq!(wave.vgpr(6, 0), 1);
+}
+
+/// Typed loads after the descriptor of the tests' memory is built, as a
+/// shader builds it (s0 = 0xffffff00, s1 = 0x10001, s2 = -1, then s3), each
+/// lane's offset from v0. The WARP corpus (`anaconda-shader`'s tests) runs
+/// these too, on memory of other values.
+const TYPED_FLOWS: [&[u32]; 7] = [
+    // s3 = 8_8_8_8_UNORM selecting xyzw; v_and_b32 v1, 0x3fc, v0;
+    // buffer_load_format_xyzw v[4:7], v1, s[0:3], 0 offen.
+    &[
+        0xbe80_03ff,
+        0xffff_ff00,
+        0xbe81_03ff,
+        0x0001_0001,
+        0xbe82_03c1,
+        0xbe83_03ff,
+        0x1103_8fac,
+        0x3602_00ff,
+        0x0000_03fc,
+        0xe00c_1000,
+        0x8000_0401,
+    ],
+    // s3 = 16_16_16_16_SNORM selecting w, z, 1, 0; v1 = v0 & 0x3f6.
+    &[
+        0xbe80_03ff,
+        0xffff_ff00,
+        0xbe81_03ff,
+        0x0001_0001,
+        0xbe82_03c1,
+        0xbe83_03ff,
+        0x1104_2077,
+        0x3602_00ff,
+        0x0000_03f6,
+        0xe00c_1000,
+        0x8000_0401,
+    ],
+    // s3 = 8_SNORM; v1 = v0 & 0x3ff, every byte;
+    // buffer_load_format_x v4, v1, s[0:3], 0 offen.
+    &[
+        0xbe80_03ff,
+        0xffff_ff00,
+        0xbe81_03ff,
+        0x0001_0001,
+        0xbe82_03c1,
+        0xbe83_03ff,
+        0x1100_2fac,
+        0x3602_00ff,
+        0x0000_03ff,
+        0xe000_1000,
+        0x8000_0401,
+    ],
+    // s3 = 32_UINT, overridden by
+    // tbuffer_load_format_xy v[4:5], v1, s[0:3], 0
+    // format:[BUF_FMT_16_16_FLOAT] offen; v1 = v0 & 0x3fc.
+    &[
+        0xbe80_03ff,
+        0xffff_ff00,
+        0xbe81_03ff,
+        0x0001_0001,
+        0xbe82_03c1,
+        0xbe83_03ff,
+        0x1101_4fac,
+        0x3602_00ff,
+        0x0000_03fc,
+        0xe8e9_1000,
+        0x8000_0401,
+    ],
+    // tbuffer_load_format_x v4, v1, s[0:3], 0 format:[BUF_FMT_16_SINT]
+    // offen; v1 = v0 & 0x3fe.
+    &[
+        0xbe80_03ff,
+        0xffff_ff00,
+        0xbe81_03ff,
+        0x0001_0001,
+        0xbe82_03c1,
+        0xbe83_03ff,
+        0x1101_4fac,
+        0x3602_00ff,
+        0x0000_03fe,
+        0xe860_1000,
+        0x8000_0401,
+    ],
+    // Indexed: s1 = 0x100001 (stride 16), s2 = 48 records, s3 =
+    // 8_8_SINT selecting y, x through OOB_SELECT 0; v1 = v0 & 63 (records
+    // 48 to 63 out of range), v2 = v0 & 30 (bytes past the stride out of
+    // range); buffer_load_format_xy v[4:5], v[1:2], s[0:3], 0 idxen offen
+    // offset:4.
+    &[
+        0xbe80_03ff,
+        0xffff_ff00,
+        0xbe81_03ff,
+        0x0010_0001,
+        0xbe82_03b0,
+        0xbe83_03ff,
+        0x0101_3025,
+        0x3602_00bf,
+        0x3604_009e,
+        0xe004_3004,
+        0x8000_0401,
+    ],
+    // Indexed: s2 = 64 records, s3 = 32_32_32_32_FLOAT through
+    // OOB_SELECT 1; v1 = v0 & 0x7f (records 64 on out of range);
+    // buffer_load_format_xyzw v[4:7], v1, s[0:3], 0 idxen.
+    &[
+        0xbe80_03ff,
+        0xffff_ff00,
+        0xbe81_03ff,
+        0x0010_0001,
+        0xbe82_03c0,
+        0xbe83_03ff,
+        0x1104_dfac,
+        0x3602_00ff,
+        0x0000_007f,
+        0xe00c_2000,
+        0x8000_0401,
+    ],
+];
+
+#[test]
+fn typed_flows_read_through_the_descriptor_they_build() {
+    // Lane 8 of each, v0 = 8 and the memory's dword i 0x5000 + i: worked
+    // out as the format table's dwords were.
+    let wants: [Vec<u32>; 7] = [
+        // Bytes 2, 0x50, 0, 0 by 255.
+        vec![0x3c00_8081, 0x3ea0_a0a1, 0, 0],
+        // Halves 0x5000, 0, 0x5001, 0 selected w, z, 1, 0.
+        vec![0, 0x3f20_0340, FLOAT_ONE, 0],
+        // Byte 2 by 127.
+        vec![0x3c81_0204],
+        // Half floats 0x5002 and 0.
+        vec![0x4200_4000, 0],
+        // 0x5002 sign-extended from 16 bits.
+        vec![0x5002],
+        // Record 8, byte 12: dword 35, bytes 0x23 and 0x50, selected y, x.
+        vec![0x50, 0x23],
+        // Record 8: dwords 32 to 35.
+        vec![0x5020, 0x5021, 0x5022, 0x5023],
+    ];
+    for (flow, want) in TYPED_FLOWS.iter().zip(wants) {
+        let mut wave = memory_wave();
+        wave.exec = ALL_LANES;
+        fill(&mut wave, 0, |lane| lane as u32);
+        let program = [flow, &[ENDPGM.1[0]][..]].concat();
+        wave.run(&program, STEP_LIMIT).unwrap();
+        let got: Vec<u32> = (0..want.len() as u8).map(|i| wave.vgpr(4 + i, 8)).collect();
+        assert_eq!(got, want, "{flow:x?}");
+    }
 }
 
 // --- A wave launched with only some lanes ----------------------------------

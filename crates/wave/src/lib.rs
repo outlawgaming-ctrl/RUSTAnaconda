@@ -44,7 +44,8 @@
 //! The other float opcodes (the legacy ones, the transcendentals,
 //! `v_cmp_class_f32`, half and double floats), the omod modifier, 16- and
 //! 64-bit vector operations, memory other than a scalar buffer load and
-//! the lane loads `buffer_load_dword` to `x4` ([`memory`]) and a
+//! the lane loads `buffer_load_dword` to `x4` and the typed
+//! `buffer_load_format_*` and `tbuffer_load_format_*` ([`memory`]) and a
 //! point- or bilinear-filtered `image_sample` of a 2D image the wave is given
 //! ([`image`]), and SDWA are refused for now.
 //!
@@ -411,7 +412,9 @@ impl Wave64 {
             // A scalar load reads its descriptor or pointer whatever EXEC holds.
             Encoding::Smem => memory::ScalarLoad::of(inst, base_name(inst.info.name)).err(),
             // So does a lane load with a lane active.
-            Encoding::Mubuf => memory::LaneLoad::of(inst, base_name(inst.info.name)).err(),
+            Encoding::Mubuf | Encoding::Mtbuf => {
+                memory::LaneLoad::of(inst, base_name(inst.info.name)).err()
+            }
             // So does an image sample.
             Encoding::Mimg => image::ImageSample::of(inst, base_name(inst.info.name)).err(),
             _ => Wave64::new().execute(inst).err(),
@@ -455,7 +458,7 @@ impl Wave64 {
             Encoding::Vintrp => self.interpolate(inst, name).map(|()| Flow::Next),
             Encoding::Exp => self.export(inst).map(|()| Flow::Next),
             Encoding::Smem => self.scalar_memory(inst, name).map(|()| Flow::Next),
-            Encoding::Mubuf => self.lane_memory(inst, name).map(|()| Flow::Next),
+            Encoding::Mubuf | Encoding::Mtbuf => self.lane_memory(inst, name).map(|()| Flow::Next),
             Encoding::Mimg => self.image_sample(inst, name).map(|()| Flow::Next),
             _ => Err(Refusal::Opcode),
         }

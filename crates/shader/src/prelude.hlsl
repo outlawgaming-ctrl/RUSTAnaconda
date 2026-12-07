@@ -67,17 +67,31 @@ uint2 lane_mask(uint lane)
     return lane < HALF_LANES ? uint2(bit, 0u) : uint2(0u, bit);
 }
 
-// The buffer the descriptor at SGPR `first` names: its base address as
-// a pair, z 0 when it is not a shape read, 1 for no bound and 2 for a
-// bound of w bytes (anaconda_wave::memory::descriptor).
-uint4 descriptor_base(uint first)
+// The buffer the descriptor at SGPR `first`, with word 3 `format`, names:
+// its base address as a pair, z 0 when it is not a shape read, 1 for no
+// bound and 2 for a bound of w bytes (anaconda_wave::memory::descriptor).
+uint4 buffer_shape(uint first, uint format)
 {
     uint stride = ld(first + 1u) >> STRIDE_SHIFT;
     uint records = ld(first + 2u);
-    uint format = ld(first + 3u);
     uint shape = stride == STRIDE_ONE && records == NO_BOUND && format == RAW_DWORDS ? 1u
         : stride == 0u && format == RAW_BOUNDED ? 2u : 0u;
     return uint4(ld(first), ld(first + 1u) & BASE_HIGH, shape, records);
+}
+
+// The buffer a dword lane load reads through the descriptor at SGPR
+// `first`, in buffer_shape's form.
+uint4 descriptor_base(uint first)
+{
+    return buffer_shape(first, ld(first + 3u));
+}
+
+// The buffer a typed lane load reads through the descriptor at SGPR
+// `first`, whatever its channel selects and format
+// (anaconda_wave::memory::typed_descriptor).
+uint4 typed_base(uint first)
+{
+    return buffer_shape(first, (ld(first + 3u) & ~TYPED_FIELDS) | (RAW_DWORDS & TYPED_FIELDS));
 }
 
 // The buffer a scalar load reads through the descriptor at SGPR `first`
@@ -141,17 +155,29 @@ uint2 mem_dword(uint2 address)
     return given ? uint2(value, 1u) : uint2(0u, 0u);
 }
 
-// The dword at byte `at` (a pair) of buffer `buffer` (descriptor_base's
-// shape), with y 1 when it lies wholly within the bound and the memory
+// Whether the `bytes` bytes at byte `at` (a pair) of buffer `buffer`
+// (buffer_shape's form) lie wholly within its bound.
+bool buffer_holds(uint4 buffer, uint2 at, uint bytes)
+{
+    return buffer.z == 1u
+        || (at.y == 0u && at.x <= buffer.w && buffer.w - at.x >= bytes);
+}
+
+// The address of byte `at` (a pair) from `base` (a pair).
+uint2 byte_address(uint2 base, uint2 at)
+{
+    uint2 address = add_pair(base, at.x);
+    address.y += at.y;
+    return address;
+}
+
+// The dword at byte `at` (a pair) of buffer `buffer` (buffer_shape's
+// form), with y 1 when it lies wholly within the bound and the memory
 // gives it, else 0 and 0.
 uint2 buffer_dword(uint4 buffer, uint2 at)
 {
-    bool inside = buffer.z == 1u
-        || (at.y == 0u && at.x <= buffer.w && buffer.w - at.x >= 4u);
-    uint2 address = add_pair(buffer.xy, at.x);
-    address.y += at.y;
-    uint2 loaded = mem_dword(address);
-    return inside ? loaded : uint2(0u, 0u);
+    uint2 loaded = mem_dword(byte_address(buffer.xy, at));
+    return buffer_holds(buffer, at, DWORD_BYTES) ? loaded : uint2(0u, 0u);
 }
 
 // Why an indexed lane load does not read through the descriptor at SGPR
@@ -213,6 +239,209 @@ uint2 indexed_dword(uint first, uint index, uint2 offset, uint i)
     bool one = ((format >> (i * SELECT_BITS)) & SELECT_MASK) == SELECT_ONE;
     uint refused_y = straddles ? LOADED_STRADDLES : one ? LOADED_SELECTS_ONE : 1u;
     return out_of_range ? uint2(0u, refused_y) : loaded;
+}
+
+// A typed format's facts (lib.rs, `typed_facts`; TYPED_FACTS by
+// number): 0 when the format is not read, else its channel bytes' log2
+// in bits 1:0, its channels in TYPED_CHANNELS_SHIFT and its number
+// (TYPED_UNORM ...) in TYPED_NUMBER_SHIFT.
+static const uint TYPED_FIELD_MASK = 7u;
+
+// Bytes of a channel of typed format `facts`.
+uint typed_channel_bytes(uint facts)
+{
+    uint size_log = facts & TYPED_SIZE_LOG;
+    return size_log == 0u ? 1u : size_log == 1u ? 2u : 4u;
+}
+
+// Channels of an element of typed format `facts`.
+uint typed_channels(uint facts)
+{
+    return (facts >> TYPED_CHANNELS_SHIFT) & TYPED_FIELD_MASK;
+}
+
+// Whether channel select `select` gives a dword of format `facts`: 0, 1
+// or one of its channels (anaconda_wave::memory::Typed::check_selects).
+bool select_fits(uint select, uint facts)
+{
+    return select == SELECT_ZERO || select == SELECT_ONE
+        || (select >= SELECT_X && select - SELECT_X < typed_channels(facts));
+}
+
+// `c` shifted left until it is at least `limit / 2` (a power of 2, `c` not
+// 0 and below it), and the shift, by constant shifts only.
+uint2 normalised(uint c, uint limit)
+{
+    uint shift = 0u;
+    bool by8 = c < (limit >> 8u);
+    c = by8 ? c << 8u : c;
+    shift += by8 ? 8u : 0u;
+    bool by4 = c < (limit >> 4u);
+    c = by4 ? c << 4u : c;
+    shift += by4 ? 4u : 0u;
+    bool by2 = c < (limit >> 2u);
+    c = by2 ? c << 2u : c;
+    shift += by2 ? 2u : 0u;
+    bool by1 = c < (limit >> 1u);
+    c = by1 ? c << 1u : c;
+    shift += by1 ? 1u : 0u;
+    return uint2(c, shift);
+}
+
+// Bits of a single float below its fraction's: the guard bit of a 32-bit
+// window whose top bit is the leading 1.
+static const uint WINDOW_GUARD_BITS = 32u - FLOAT_FRACTION_BITS - 1u;
+
+// c / (limit - 1) as a single float's bits, rounded to nearest, for
+// 0 < c < limit - 1 and `limit` 2^m with m 7, 8, 15 or 16
+// (anaconda_wave::memory's `quotient`). The quotient's binary digits are
+// c's m digits repeated, so once c is normalised its first 32 are known
+// without a division, and as they repeat no tie is possible: it rounds
+// up exactly when the digit after the 24 kept is 1.
+uint norm_quotient(uint c, uint limit)
+{
+    uint2 n = normalised(c, limit);
+    uint d = n.x;
+    uint window = limit == 0x80u ? (d << 25u) | (d << 18u) | (d << 11u) | (d << 4u) | (d >> 3u)
+        : limit == 0x100u ? d * 0x01010101u
+        : limit == 0x8000u ? (d << 17u) | (d << 2u) | (d >> 13u)
+        : d * 0x00010001u;
+    uint exponent = FLOAT_BIAS - 1u - n.y;
+    uint significand = window >> (WINDOW_GUARD_BITS + 1u);
+    uint guard = (window >> WINDOW_GUARD_BITS) & 1u;
+    return (exponent << FLOAT_FRACTION_BITS) + significand - FLOAT_MIN_NORMAL + guard;
+}
+
+// A half float's fields.
+static const uint HALF_SIGN = 0x8000u;
+static const uint HALF_FRACTION_BITS = 10u;
+static const uint HALF_FRACTION = (1u << HALF_FRACTION_BITS) - 1u;
+static const uint HALF_EXPONENT = 0x1fu;
+// A single float's exponent field less a half float's, for one value.
+static const uint HALF_TO_FLOAT_BIAS = 112u;
+// What normalised shifts a subnormal half's fraction below.
+static const uint HALF_NORMAL_LIMIT = 1u << (HALF_FRACTION_BITS + 1u);
+
+// The single float of half float `raw`, exact: a subnormal one is
+// normalised (anaconda_wave::memory's `widened_half`). A NaN gives an
+// infinity here; typed_channel refuses it.
+uint widened_half(uint raw)
+{
+    uint exponent = (raw >> HALF_FRACTION_BITS) & HALF_EXPONENT;
+    uint fraction = raw & HALF_FRACTION;
+    uint sign = (raw & HALF_SIGN) << HALF_DWORD_BITS;
+    uint2 n = normalised(fraction, HALF_NORMAL_LIMIT);
+    bool subnormal = exponent == 0u;
+    // A subnormal is a normal of exponent field 1 less the shift.
+    uint field = subnormal ? 1u - n.y : exponent;
+    uint kept = subnormal ? n.x & HALF_FRACTION : fraction;
+    uint finite = sign | ((field + HALF_TO_FLOAT_BIAS) << FLOAT_FRACTION_BITS)
+        | (kept << (FLOAT_FRACTION_BITS - HALF_FRACTION_BITS));
+    return exponent == HALF_EXPONENT ? sign | FLOAT_INFINITY
+        : subnormal && fraction == 0u ? sign : finite;
+}
+
+// The dword typed format `facts` makes of channel bits `raw`, with y 1,
+// or y 0 for a 16-bit float NaN (anaconda_wave::memory::Typed::channel).
+uint2 typed_channel(uint raw, uint facts)
+{
+    bool wide = (facts & TYPED_SIZE_LOG) == 2u;
+    uint number = (facts >> TYPED_NUMBER_SHIFT) & TYPED_FIELD_MASK;
+    uint sign = (facts & TYPED_SIZE_LOG) == 0u ? 0x80u : HALF_SIGN;
+    uint ones = sign * 2u - 1u;
+    uint unsigned_norm = raw == 0u ? 0u : raw == ones ? FLOAT_ONE : norm_quotient(raw, sign * 2u);
+    bool negative = (raw & sign) != 0u;
+    uint magnitude = negative ? sign * 2u - raw : raw;
+    uint signed_norm = (magnitude == 0u ? 0u : magnitude >= sign - 1u ? FLOAT_ONE : norm_quotient(magnitude, sign))
+        | (negative ? FLOAT_SIGN : 0u);
+    bool is_nan = ((raw >> HALF_FRACTION_BITS) & HALF_EXPONENT) == HALF_EXPONENT && (raw & HALF_FRACTION) != 0u;
+    uint value = number == TYPED_UINT || wide ? raw
+        : number == TYPED_SINT ? (raw ^ sign) - sign
+        : number == TYPED_UNORM ? unsigned_norm
+        : number == TYPED_SNORM ? signed_norm
+        : widened_half(raw);
+    return uint2(value, number == TYPED_FLOAT && !wide && is_nan ? 0u : 1u);
+}
+
+// Channel bits of `bytes` (1, 2 or 4) at byte `sub` (aligned to them) of
+// `dword`, by constant shifts.
+uint channel_bits(uint word, uint sub, uint bytes)
+{
+    uint bits8 = sub == 0u ? word & 0xffu : sub == 1u ? (word >> 8u) & 0xffu
+        : sub == 2u ? (word >> 16u) & 0xffu : word >> 24u;
+    uint bits16 = sub == 0u ? word & 0xffffu : word >> HALF_DWORD_BITS;
+    return bytes == 1u ? bits8 : bytes == 2u ? bits16 : word;
+}
+
+// One lane's typed load (anaconda_wave::memory, Wave64::typed_read and
+// typed_element): the element of format `facts` at byte `offset` (a
+// pair), of record `index` when `indexed`, through the descriptor at SGPR
+// `first`, its dwords by the channel selects `selects` into `result`.
+// Gives 0, or the first TYPED_ code that applies: an out-of-range element
+// gives 0s, or TYPED_SELECTS_ONE when `selects_one`.
+uint typed_lane(uint first, uint facts, bool indexed, uint index, uint2 offset, uint4 selects,
+    bool selects_one, out uint4 result)
+{
+    result = uint4(0u, 0u, 0u, 0u);
+    uint size = typed_channel_bytes(facts);
+    uint bytes = size * typed_channels(facts);
+    uint high = ld(first + 1u);
+    uint stride = (high >> STRIDE_SHIFT) & STRIDE_BITS;
+    uint records = ld(first + 2u);
+    uint mode = (ld(first + 3u) & OOB_SELECT_BITS) >> OOB_SELECT_SHIFT;
+    bool past_bytes = offset.y != 0u || offset.x > records || records - offset.x < bytes;
+    bool out_of_range = mode == OOB_SELECT_RAW ? past_bytes
+        : index >= records || (mode == OOB_SELECT_WITH_OFFSET && (offset.y != 0u || offset.x >= stride));
+    // In range by OOB_SELECT 0, the offset is below the stride.
+    bool straddles = mode == OOB_SELECT_RAW ? out_of_range && offset.y == 0u && offset.x < records
+        : mode == OOB_SELECT_WITH_OFFSET && !out_of_range && offset.x + bytes > stride;
+    uint4 raw = typed_base(first);
+    uint2 element = indexed
+        ? byte_address(uint2(ld(first), high & BASE_HIGH), add_pair(times_stride(index, stride), offset.x) + uint2(0u, offset.y))
+        : byte_address(raw.xy, offset);
+    if (indexed)
+    {
+        if (straddles)
+        {
+            return TYPED_STRADDLES;
+        }
+        if (out_of_range)
+        {
+            return selects_one ? TYPED_SELECTS_ONE : 0u;
+        }
+    }
+    else if (!buffer_holds(raw, offset, bytes))
+    {
+        return TYPED_NOT_GIVEN;
+    }
+    if ((element.x & (size - 1u)) != 0u)
+    {
+        return TYPED_UNALIGNED;
+    }
+    uint4 channels = uint4(0u, 0u, 0u, 0u);
+    [loop] for (uint c = 0u; c < typed_channels(facts); c++)
+    {
+        uint2 at = add_pair(element, c * size);
+        uint2 loaded = mem_dword(uint2(at.x & ~3u, at.y));
+        if (loaded.y == 0u)
+        {
+            return TYPED_NOT_GIVEN;
+        }
+        uint2 made = typed_channel(channel_bits(loaded.x, at.x & 3u, size), facts);
+        if (made.y == 0u)
+        {
+            return TYPED_HALF_NAN;
+        }
+        channels[c] = made.x;
+    }
+    uint number = (facts >> TYPED_NUMBER_SHIFT) & TYPED_FIELD_MASK;
+    uint one = number == TYPED_UINT || number == TYPED_SINT ? 1u : FLOAT_ONE;
+    [unroll] for (uint j = 0u; j < 4u; j++)
+    {
+        uint chosen = selects[j];
+        result[j] = chosen == SELECT_ZERO ? 0u : chosen == SELECT_ONE ? one : channels[chosen & 3u];
+    }
+    return 0u;
 }
 
 // Whether a lane is active that the wave was neither launched with nor
