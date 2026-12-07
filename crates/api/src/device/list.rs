@@ -942,13 +942,16 @@ fn pipeline_state(on: bool, this: *const List, words: Words) -> u32 {
             // replaces the graphics one, so a later draw finds none bound;
             // dispatches are refused and counted by replay.
             Some(p) if p.compute => Some(Command::NoPipeline),
-            // A mesh pipeline: its mesh dispatches are recorded, and refused
-            // by replay until mesh work is made (§12).
-            Some(p) if p.mesh => Some(Command::MeshPipeline),
+            // A described pipeline, a mesh one included
+            // (`recorded::Pipeline::mesh`): replay hands its mesh
+            // dispatches to the host (§12.4 step 4).
             Some(Pipeline {
                 description: Some(d),
                 ..
             }) => Some(Command::Pipeline(*d)),
+            // A mesh pipeline whose entries were not made: its mesh
+            // dispatches are recorded, and refused by replay (§12).
+            Some(p) if p.mesh => Some(Command::MeshPipeline),
             _ => {
                 // Not a pipeline, or a graphics pipeline whose draw entries
                 // were not made: the call stays unserved, and the unbind is
@@ -1691,6 +1694,24 @@ mod tests {
         let off = list();
         assert_eq!(pipeline_state(false, off, w(&[m])), E_NOTIMPL);
         assert_eq!(marked(off).1, Some(SET_PIPELINE_STATE));
+        // One whose entries were made binds as its description.
+        let made = recorded::Pipeline {
+            description: 7,
+            state_carried: true,
+            topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
+            plan_changed: None,
+            mesh: true,
+        };
+        let described = Pipeline {
+            object: Object::new(&VTABLES[PIPELINE_KIND]),
+            description: Some(made),
+            compute: false,
+            mesh: true,
+        };
+        let l = list();
+        let d = &described as *const Pipeline as usize;
+        assert_eq!(pipeline_state(true, l, w(&[d])), S_OK);
+        assert_eq!(commands(l), [Command::Pipeline(made)]);
     }
 
     #[test]

@@ -16,8 +16,10 @@
 //! come from an assumed map, `Hatch::VertexFetchAssumed` when its vertex
 //! entry fetches, `Hatch::InterpolationAssumed` when its pixel entry
 //! interpolates, and `Hatch::PlaceholderTexture` when its targets'
-//! earlier contents are not carried, and each stop reason a made
-//! draw reached counts `Hatch::ShaderStopped` (first-draw PR K item 7).
+//! earlier contents are not carried; each made mesh draw counts
+//! `Hatch::MeshLaunchAssumed` (docs/shader-draw-form.md §12.4 step 4);
+//! and each stop reason a made draw reached counts
+//! `Hatch::ShaderStopped` (first-draw PR K item 7).
 //!
 //! Each value write (list slot 71) the lists hold is made on the CPU after
 //! the GPU took them, in list order and call order, so a `Signal` the
@@ -108,8 +110,9 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// (`BarrierNotApplied`), each made draw whose launch
 /// SGPRs come from an assumed map (`ShaderApproximate`), whose vertex
 /// entry fetches (`VertexFetchAssumed`), whose pixel entry interpolates
-/// (`InterpolationAssumed`), or whose targets' earlier contents are not carried (`PlaceholderTexture`), and each stop
-/// reason a made draw reached (`ShaderStopped`).
+/// (`InterpolationAssumed`), or whose targets' earlier contents are not carried (`PlaceholderTexture`), each made
+/// mesh draw (`MeshLaunchAssumed`), and each stop reason a made draw
+/// reached (`ShaderStopped`).
 fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     list::count_dropped(hatches, not_made(executed));
     list::count_unapplied(hatches, executed.barriers_refused.total());
@@ -132,6 +135,11 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         hatches,
         Hatch::PlaceholderTexture,
         executed.draws_placeholder,
+    );
+    list::count(
+        hatches,
+        Hatch::MeshLaunchAssumed,
+        executed.draws_mesh_launch_assumed,
     );
     list::count(hatches, Hatch::ShaderStopped, executed.stops_reached);
 }
@@ -553,6 +561,7 @@ mod tests {
             draws_fetch_assumed: 2,
             draws_interpolation_assumed: 1,
             draws_placeholder: 3,
+            draws_mesh_launch_assumed: 1,
             stops_reached: 2,
             ..Executed::default()
         };
@@ -563,6 +572,7 @@ mod tests {
         assert_eq!(hatches.get(Hatch::VertexFetchAssumed), 2);
         assert_eq!(hatches.get(Hatch::InterpolationAssumed), 1);
         assert_eq!(hatches.get(Hatch::PlaceholderTexture), 3);
+        assert_eq!(hatches.get(Hatch::MeshLaunchAssumed), 1);
         assert_eq!(hatches.get(Hatch::ShaderStopped), 2);
         assert_eq!(hatches.get(Hatch::DrawDropped), 1, "the refused draw only");
     }
