@@ -520,6 +520,7 @@ pub(crate) fn of_stream(
             state_carried: state.carried.is_ok(),
             topology_type: state.topology,
             plan_changed,
+            mesh: false,
         });
     }
     (lines, bound, false)
@@ -975,6 +976,7 @@ fn draw_pipeline<'a>(
         fetch,
         interpolates: pixel.setup.is_some(),
         image: pixel.image,
+        mesh: None,
     }
 }
 

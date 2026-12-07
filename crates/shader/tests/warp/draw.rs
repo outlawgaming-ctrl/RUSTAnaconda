@@ -374,6 +374,7 @@ fn shape_pipeline<'a>(
         fetch: None,
         interpolates: false,
         image: None,
+        mesh: None,
     }
 }
 

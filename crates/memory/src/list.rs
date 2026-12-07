@@ -148,6 +148,11 @@ pub struct Pipeline {
     /// vertex-fetch.md F3): its draws are dropped as
     /// [`replay::Unresolved::LayoutChanged`].
     pub plan_changed: Option<PlanChanged>,
+    /// Whether it is a mesh pipeline (docs/shader-draw-form.md §12): its
+    /// stream holds the console's primitive shader record, and its
+    /// description's entries are a mesh shader's, drawn by mesh
+    /// dispatches ([`Command::DispatchMesh`]), not by draw calls.
+    pub mesh: bool,
 }
 
 /// The input layouts of a pipeline whose fetch plan is not its entries'
@@ -367,9 +372,10 @@ pub enum Command {
     DispatchIndirect { arguments: u64, offset: u64 },
     /// Slot 129, `DispatchMesh(u32 x, u32 y, u32 z)`: the thread group
     /// counts of a mesh dispatch, each 1 to [`DISPATCH_GROUPS_MAX`], drawn
-    /// with the mesh pipeline bound before it ([`Command::MeshPipeline`]).
-    /// Work, not bound state; replay refuses it until mesh work is made
-    /// (docs/shader-draw-form.md §12).
+    /// with the mesh pipeline bound before it ([`Pipeline::mesh`], or
+    /// [`Command::MeshPipeline`] when its entries were not made). Work,
+    /// not bound state; replay hands one of `x` groups to the host as a
+    /// [`replay::MeshDraw`] (docs/shader-draw-form.md §12.4 step 4).
     DispatchMesh { x: u32, y: u32, z: u32 },
     /// Slot 61, `ExecuteIndirect` of one mesh dispatch whose group counts
     /// lie at `offset` in the `arguments` buffer resource. Work, like
@@ -401,11 +407,13 @@ pub enum Command {
     /// made, or no pipeline object at all. It unbinds, so no draw after it
     /// is made with the pipeline bound before it.
     NoPipeline,
-    /// Slot 25 called with a mesh pipeline: one whose stream holds the
-    /// console's primitive shader record, which a mesh dispatch draws with
-    /// (docs/shader-draw-form.md §12). It unbinds the graphics pipeline as
-    /// [`Command::NoPipeline`] does, and a draw after it is refused by
-    /// name.
+    /// Slot 25 called with a mesh pipeline whose draw entries were not
+    /// made: one whose stream holds the console's primitive shader record,
+    /// which a mesh dispatch draws with (docs/shader-draw-form.md §12). It
+    /// unbinds the graphics pipeline as [`Command::NoPipeline`] does; a
+    /// draw after it and a mesh dispatch after it are refused by name. A
+    /// mesh pipeline whose entries were made binds as
+    /// [`Command::Pipeline`], with [`Pipeline::mesh`] set.
     MeshPipeline,
     /// Slot 32 (PC slot 28), `SetDescriptorHeaps(u32 count, *const *heap)`:
     /// the heaps by id, in order, `None` past the count.
@@ -733,8 +741,9 @@ impl RootView {
 pub struct Bound {
     /// The pipeline slot 25 bound.
     pub pipeline: Option<Pipeline>,
-    /// Whether the last slot 25 call bound a mesh pipeline
-    /// ([`Command::MeshPipeline`]); `pipeline` is `None` then.
+    /// Whether the last slot 25 call bound a mesh pipeline: one
+    /// described ([`Pipeline::mesh`]), or one whose entries were not made
+    /// ([`Command::MeshPipeline`]), with `pipeline` `None`.
     pub mesh: bool,
     /// The graphics root signature's id, bound by slot 34.
     pub graphics_root_signature: Option<u64>,
@@ -795,7 +804,9 @@ impl Bound {
             Command::BlendFactor(span) => self.blend_factor = Some(span),
             Command::StencilRef(value) => self.stencil_ref = value,
             Command::DepthBounds(bounds) => self.depth_bounds = Some(bounds),
-            Command::Pipeline(pipeline) => (self.pipeline, self.mesh) = (Some(pipeline), false),
+            Command::Pipeline(pipeline) => {
+                (self.pipeline, self.mesh) = (Some(pipeline), pipeline.mesh)
+            }
             Command::NoPipeline => (self.pipeline, self.mesh) = (None, false),
             Command::MeshPipeline => (self.pipeline, self.mesh) = (None, true),
             Command::DescriptorHeaps(heaps) => self.descriptor_heaps = heaps,
@@ -1039,6 +1050,7 @@ mod tests {
         state_carried: true,
         topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
         plan_changed: None,
+        mesh: false,
     };
     const TARGET: u64 = 0x100;
     const DEPTH: u64 = 0x200;
@@ -1678,6 +1690,15 @@ mod tests {
         assert_eq!(draw_refusal(&bound, 0), Some(Refusal::NoPipeline));
         bound.apply(Command::Pipeline(PIPELINE));
         assert!(!bound.mesh, "a later bind clears it");
+        let mesh = Pipeline {
+            mesh: true,
+            ..PIPELINE
+        };
+        bound.apply(Command::Pipeline(mesh));
+        assert!(
+            bound.mesh && bound.pipeline == Some(mesh),
+            "a described mesh pipeline binds as itself"
+        );
     }
 
     #[test]

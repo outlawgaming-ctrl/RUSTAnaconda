@@ -33,7 +33,7 @@ use anaconda_memory::list::barrier::{
 };
 use anaconda_memory::list::replay::{
     refuse_all, replay, Barrier, Clear, DepthStencilClear, Draw, Executed, Frame, Host, Made,
-    Stale, Tally, Unresolved, MARKED_REFUSED, STATE_REFUSED, VIEWPORT_BOUNDS_MAX,
+    MeshDraw, Stale, Tally, Unresolved, MARKED_REFUSED, STATE_REFUSED, VIEWPORT_BOUNDS_MAX,
     VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::resolve::{differing_texels, probe_points, texels_line, PROBE_POINTS};
@@ -1016,6 +1016,10 @@ impl Host for Recorder<'_> {
         made
     }
 
+    fn mesh(&mut self, _mesh: &MeshDraw) -> Result<Made, Unresolved> {
+        Err(Unresolved::MeshDispatch)
+    }
+
     fn clear(&mut self, clear: &Clear) -> Result<(), Unresolved> {
         self.clear_on_host(clear)
     }
@@ -1194,6 +1198,7 @@ impl Recorder<'_> {
             fetch_assumed: arguments.fetch_assumed,
             interpolation_assumed: arguments.interpolation_assumed,
             placeholder: arguments.placeholder,
+            mesh_launch_assumed: false,
         })
     }
 

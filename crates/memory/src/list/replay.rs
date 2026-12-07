@@ -17,7 +17,16 @@
 //! mark lasts to the list's reset, since the dropped call may have set
 //! state any later draw depends on.
 //!
-//! A dispatch is refused: nothing replays compute work yet. A draw under
+//! A dispatch is refused: nothing replays compute work yet. A mesh
+//! dispatch (slot 129) of `(n, 1, 1)` groups under a mesh pipeline whose
+//! entries were made is handed to the host as a [`MeshDraw`]: what a draw
+//! binds ([`Bindings`], decoded as a draw's is) and its groups
+//! (docs/shader-draw-form.md §12.4 step 4). It is counted with the draws,
+//! and refused by name under no mesh pipeline ([`Unresolved::MeshNotBound`]),
+//! under one whose entries were not made ([`Unresolved::MeshDispatch`], as
+//! every indirect mesh dispatch is), and with groups in y or z
+//! ([`Unresolved::MeshGroups`]). A draw call under a mesh pipeline is
+//! refused ([`Unresolved::MeshPipeline`]). A draw under
 //! the console's rectangle list is handed to the host as a triangle list,
 //! three vertices a rectangle, for a rectangle pipeline's geometry entry to
 //! complete (design/rect-list.md §5); it is refused under a pipeline that
@@ -209,13 +218,22 @@ pub enum Unresolved {
     /// wrote for it (`list::resolve::image_address`,
     /// `list::shader_view::sampled`; logged once a description with why).
     Image,
-    /// A mesh dispatch (slot 129, or slot 61 with a mesh argument): mesh
-    /// work is not made yet (docs/shader-draw-form.md §12).
+    /// A mesh dispatch the host does not make (docs/shader-draw-form.md
+    /// §12.4): an indirect one (slot 61 with a mesh argument), whose group
+    /// count the GPU may write, or one under a mesh pipeline whose draw
+    /// entries were not made ([`Command::MeshPipeline`]).
     MeshDispatch,
     /// A draw (slot 12 or 13) while a mesh pipeline is bound: how the
     /// console draws a pipeline whose vertex stage is its primitive shader
     /// for a draw call is not established (docs/shader-draw-form.md §12).
     MeshPipeline,
+    /// A mesh dispatch (slot 129) while no mesh pipeline is bound: a
+    /// graphics pipeline or none, which have no waves to run.
+    MeshNotBound,
+    /// A mesh dispatch of groups in y or z: the mesh shaders read their
+    /// group from one launch VGPR as a flat number (docs/shader-draw-form.md
+    /// §12.1), and every logged dispatch is `(n, 1, 1)`.
+    MeshGroups,
     /// This GPU replays nothing, or a host graphics call failed (logged).
     Host,
 }
@@ -261,6 +279,8 @@ impl Unresolved {
         Unresolved::Image,
         Unresolved::MeshDispatch,
         Unresolved::MeshPipeline,
+        Unresolved::MeshNotBound,
+        Unresolved::MeshGroups,
         Unresolved::Host,
     ];
 }
@@ -365,6 +385,9 @@ pub struct Executed {
     /// and the draw may not overwrite (`Hatch::PlaceholderTexture`,
     /// first-draw PR K item 5).
     pub draws_placeholder: u64,
+    /// Made mesh draws, whose waves are launched by assumed launch facts
+    /// (`Hatch::MeshLaunchAssumed`, docs/shader-draw-form.md §12.4 step 4).
+    pub draws_mesh_launch_assumed: u64,
     /// Stop reasons the made draws reached, one for each reason of each
     /// draw (`Hatch::ShaderStopped`).
     pub stops_reached: u64,
@@ -381,6 +404,7 @@ impl Executed {
                 self.draws_fetch_assumed += u64::from(made.fetch_assumed);
                 self.draws_interpolation_assumed += u64::from(made.interpolation_assumed);
                 self.draws_placeholder += u64::from(made.placeholder);
+                self.draws_mesh_launch_assumed += u64::from(made.mesh_launch_assumed);
             }
             Err(why) => self.draws_refused.add(why),
         }
@@ -390,7 +414,7 @@ impl Executed {
     /// finish: what it recorded is not shown to have been made (the GPU
     /// may have run some of it), so every made draw and clear is counted
     /// refused for [`Unresolved::Host`], and none waited, approximated,
-    /// drew a placeholder or reached a stop.
+    /// drew a placeholder, launched a mesh wave or reached a stop.
     pub fn host_failed(mut self) -> Executed {
         self.draws_refused
             .add_count(Unresolved::Host, self.draws_made);
@@ -406,19 +430,20 @@ impl Executed {
         self.draws_fetch_assumed = 0;
         self.draws_interpolation_assumed = 0;
         self.draws_placeholder = 0;
+        self.draws_mesh_launch_assumed = 0;
         self.stops_reached = 0;
         self
     }
 }
 
-/// A recorded draw with all its state decoded, for a [`Host`] to make.
+/// What a recorded draw or mesh draw binds, decoded: its pipeline, root
+/// arguments, viewports, blend and stencil state and targets. A
+/// [`Draw`] and a [`MeshDraw`] each hold one, and deref to it, so the
+/// resolver's checks of what both bind are shared.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Draw {
+pub struct Bindings {
     /// The bound pipeline's description number.
     pub description: usize,
-    /// Set when the bound pipeline's fetch plan is not its description's
-    /// entries' ([`super::Pipeline::plan_changed`]).
-    pub plan_changed: Option<PlanChanged>,
     /// The bound graphics root signature's id.
     pub root_signature: u64,
     /// The graphics root views bound, by root parameter index, each a CBV
@@ -430,6 +455,40 @@ pub struct Draw {
     /// The graphics root descriptor tables bound, by root parameter index:
     /// each GPU descriptor handle as the title passed it (slot 36).
     pub tables: BTreeMap<u32, u64>,
+    /// Each viewport: left, top, width, height, least and most depth.
+    pub viewports: Vec<[f32; 6]>,
+    /// Each scissor rectangle: left, top, right, bottom.
+    pub scissors: Vec<[i32; 4]>,
+    /// The blend factor.
+    pub blend_factor: [f32; 4],
+    /// The stencil reference.
+    pub stencil_ref: u32,
+    /// The depth bounds, least first: `None` for a new list's 0 to 1.
+    pub depth_bounds: Option<[f32; 2]>,
+    /// Each render target: its handle, as the title gave it, its view and
+    /// its resource's description, as they were when the list was
+    /// recorded.
+    pub targets: Vec<Target>,
+    /// The depth target, `None` for none.
+    pub depth: Option<Target>,
+}
+
+impl Bindings {
+    /// The title resource objects of the render and depth targets.
+    fn target_resources(&self) -> Vec<u64> {
+        let targets = self.targets.iter().chain(&self.depth);
+        targets.map(|t| t.view.resource).collect()
+    }
+}
+
+/// A recorded draw with all its state decoded, for a [`Host`] to make.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Draw {
+    /// What it binds.
+    pub bindings: Bindings,
+    /// Set when the bound pipeline's fetch plan is not its description's
+    /// entries' ([`super::Pipeline::plan_changed`]).
+    pub plan_changed: Option<PlanChanged>,
     /// The vertex buffer views bound, by input slot, as the title gave
     /// them (slot 48).
     pub vertex_buffers: BTreeMap<u32, VertexBuffer>,
@@ -447,26 +506,40 @@ pub struct Draw {
     /// [`Topology::TriangleList`] under a rectangle pipeline, so a host is
     /// never handed a [`Topology::RectangleList`].
     pub topology: Topology,
-    /// Each viewport: left, top, width, height, least and most depth.
-    pub viewports: Vec<[f32; 6]>,
-    /// Each scissor rectangle: left, top, right, bottom.
-    pub scissors: Vec<[i32; 4]>,
-    /// The blend factor.
-    pub blend_factor: [f32; 4],
-    /// The stencil reference.
-    pub stencil_ref: u32,
-    /// The depth bounds, least first: `None` for a new list's 0 to 1.
-    pub depth_bounds: Option<[f32; 2]>,
-    /// Each render target: its handle, as the title gave it, its view and
-    /// its resource's description, as they were when the list was
-    /// recorded.
-    pub targets: Vec<Target>,
-    /// The depth target, `None` for none.
-    pub depth: Option<Target>,
     /// For an indexed draw, its index buffer and start index; `None` for a
     /// draw of vertices. The decode checked that the buffer holds the
     /// indices.
     pub indexed: Option<Indexed>,
+}
+
+impl std::ops::Deref for Draw {
+    type Target = Bindings;
+
+    fn deref(&self) -> &Bindings {
+        &self.bindings
+    }
+}
+
+/// A recorded mesh dispatch (slot 129) with all its state decoded, for a
+/// [`Host`] to make (docs/shader-draw-form.md §12.4 step 4): what it binds
+/// under a mesh pipeline of the triangle topology type, and how many
+/// groups it runs. It has no vertices, indices or topology of its own:
+/// each group's waves give its triangles.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeshDraw {
+    /// What it binds.
+    pub bindings: Bindings,
+    /// The thread groups, 1 to [`super::DISPATCH_GROUPS_MAX`]: the
+    /// dispatch's x, its y and z being 1.
+    pub groups: u32,
+}
+
+impl std::ops::Deref for MeshDraw {
+    type Target = Bindings;
+
+    fn deref(&self) -> &Bindings {
+        &self.bindings
+    }
 }
 
 /// The index buffer of an indexed [`Draw`] and where its indices start.
@@ -564,12 +637,17 @@ pub struct Made {
     /// Whether its targets' earlier contents count and the host does not
     /// carry them.
     pub placeholder: bool,
+    /// Whether it is a mesh draw, whose waves are launched by assumed
+    /// launch facts (`Hatch::MeshLaunchAssumed`).
+    pub mesh_launch_assumed: bool,
 }
 
 /// What makes decoded draws, clears and barriers on a GPU, or says why not.
 pub trait Host {
     /// Makes `draw`.
     fn draw(&mut self, draw: &Draw) -> Result<Made, Unresolved>;
+    /// Makes `mesh`: runs its groups' waves, then draws what they give.
+    fn mesh(&mut self, mesh: &MeshDraw) -> Result<Made, Unresolved>;
     /// Makes `clear`.
     fn clear(&mut self, clear: &Clear) -> Result<(), Unresolved>;
     /// Applies `barrier`.
@@ -584,6 +662,10 @@ pub struct Refuses;
 
 impl Host for Refuses {
     fn draw(&mut self, _draw: &Draw) -> Result<Made, Unresolved> {
+        Err(Unresolved::Host)
+    }
+
+    fn mesh(&mut self, _mesh: &MeshDraw) -> Result<Made, Unresolved> {
         Err(Unresolved::Host)
     }
 
@@ -664,7 +746,13 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                     executed.draws_refused.add(Unresolved::Marked)
                 }
                 // A mesh dispatch draws: it is counted with the draws.
-                Command::DispatchMesh { .. } | Command::DispatchMeshIndirect { .. } => {
+                Command::DispatchMesh { x, y, z } => {
+                    let made = decode_mesh(recording, &bound, [x, y, z])
+                        .and_then(|m| in_step(stale, m.target_resources(), m))
+                        .and_then(|m| host.mesh(&m));
+                    executed.count_draw(made);
+                }
+                Command::DispatchMeshIndirect { .. } => {
                     executed.draws_refused.add(Unresolved::MeshDispatch)
                 }
                 Command::Draw { .. } | Command::DrawIndexed { .. } if bound.mesh => {
@@ -764,13 +852,7 @@ fn in_step<T>(
 
 /// `draw`, unless a render or depth target of it is out of step.
 fn draw_in_step(stale: &Stale, draw: Draw) -> Result<Draw, Unresolved> {
-    let targets: Vec<u64> = draw
-        .targets
-        .iter()
-        .chain(&draw.depth)
-        .map(|t| t.view.resource)
-        .collect();
-    in_step(stale, targets, draw)
+    in_step(stale, draw.target_resources(), draw)
 }
 
 /// Hands each barrier record in `span` to `host`, in order, counts what
@@ -853,7 +935,8 @@ fn apply_barrier(record: &[u8], host: &mut dyn Host, stale: &mut Stale) -> Resul
 
 /// The draw of `numbers` (vertices, instances, start vertex, start
 /// instance) with the state `bound` holds in `recording`, or the first
-/// reason it cannot be decoded.
+/// reason it cannot be decoded: the state's ([`draw_refusal`]), what it
+/// binds ([`decode_bindings`]), then its topology and vertex buffers.
 fn decode_draw(
     recording: &Recording,
     bound: &Bound,
@@ -864,6 +947,89 @@ fn decode_draw(
     }
     // `draw_refusal` refused a draw with no pipeline.
     let pipeline = bound.pipeline.ok_or(Unresolved::State)?;
+    let (bindings, topology) = decode_bindings(recording, bound, pipeline.description, || {
+        let topology = bound.topology.ok_or(Unresolved::Topology)?;
+        match topology_refusal(topology, pipeline.topology_type, vertices) {
+            Some(why) => Err(why),
+            None => Ok(topology),
+        }
+    })?;
+    let vertex_buffers = bound
+        .vertex_buffers
+        .iter()
+        .map(|(&slot, &span)| {
+            let view = recording.bytes(span).and_then(VertexBuffer::of_view);
+            Ok((slot, view.ok_or(Unresolved::Payload)?))
+        })
+        .collect::<Result<_, Unresolved>>()?;
+    Ok(Draw {
+        bindings,
+        plan_changed: pipeline.plan_changed,
+        vertex_buffers,
+        vertices,
+        instances,
+        first_vertex: start_vertex,
+        // The rectangle pipeline's geometry entry takes the rectangle's
+        // three corners as a triangle.
+        topology: match topology {
+            Topology::RectangleList => Topology::TriangleList,
+            other => other,
+        },
+        indexed: None,
+    })
+}
+
+/// The mesh draw of a mesh dispatch of `[x, y, z]` groups with the state
+/// `bound` holds in `recording` (docs/shader-draw-form.md §12.4 step 4),
+/// or the first reason it cannot be decoded: no mesh pipeline bound
+/// ([`Unresolved::MeshNotBound`]), one whose entries were not made
+/// ([`Unresolved::MeshDispatch`]), groups in y or z
+/// ([`Unresolved::MeshGroups`]), the state's ([`draw_refusal`], whose
+/// start instance rule does not apply), what it binds
+/// ([`decode_bindings`]), with, where a draw's topology is checked, a
+/// pipeline whose topology type is not the triangle the waves' primitives
+/// are ([`Unresolved::TopologyType`]).
+fn decode_mesh(
+    recording: &Recording,
+    bound: &Bound,
+    [x, y, z]: [u32; 3],
+) -> Result<MeshDraw, Unresolved> {
+    if !bound.mesh {
+        return Err(Unresolved::MeshNotBound);
+    }
+    let pipeline = bound.pipeline.ok_or(Unresolved::MeshDispatch)?;
+    if (y, z) != (1, 1) {
+        return Err(Unresolved::MeshGroups);
+    }
+    // A mesh dispatch has no start instance: 0 refuses nothing.
+    if let Some(why) = draw_refusal(bound, 0) {
+        return Err(state_refused(why));
+    }
+    let (bindings, ()) =
+        decode_bindings(recording, bound, pipeline.description, || {
+            match pipeline.topology_type {
+                TOPOLOGY_TRIANGLE => Ok(()),
+                _ => Err(Unresolved::TopologyType),
+            }
+        })?;
+    Ok(MeshDraw {
+        bindings,
+        groups: x,
+    })
+}
+
+/// What `bound` binds in `recording` for a draw or mesh draw of the
+/// pipeline described as `description`, which [`draw_refusal`] took, and
+/// what `topology` gives, or the first reason it cannot be decoded: no
+/// viewports, scissors or blend factor, then their payloads, the targets'
+/// handles, then `topology`'s reason, a root view that is not readable, a
+/// target with no view, then the root constants' payloads.
+fn decode_bindings<T>(
+    recording: &Recording,
+    bound: &Bound,
+    description: usize,
+    topology: impl FnOnce() -> Result<T, Unresolved>,
+) -> Result<(Bindings, T), Unresolved> {
     // `draw_refusal` refused a draw with no graphics root signature.
     let root_signature = bound.graphics_root_signature.ok_or(Unresolved::State)?;
     let (Some(viewports), Some(scissors), Some(blend_factor)) =
@@ -898,10 +1064,7 @@ fn decode_draw(
     if handles.len() != targets.count as usize * CPU_HANDLE_BYTES {
         return Err(Unresolved::Payload);
     }
-    let topology = bound.topology.ok_or(Unresolved::Topology)?;
-    if let Some(why) = topology_refusal(topology, pipeline.topology_type, vertices) {
-        return Err(why);
-    }
+    let topology = topology()?;
     if !bound.graphics_views.values().all(RootView::readable) {
         return Err(Unresolved::RootView);
     }
@@ -915,31 +1078,12 @@ fn decode_draw(
             Ok((index, values.map(|c| u32_at(c, 0)).collect()))
         })
         .collect::<Result<_, Unresolved>>()?;
-    let vertex_buffers = bound
-        .vertex_buffers
-        .iter()
-        .map(|(&slot, &span)| {
-            let view = recording.bytes(span).and_then(VertexBuffer::of_view);
-            Ok((slot, view.ok_or(Unresolved::Payload)?))
-        })
-        .collect::<Result<_, Unresolved>>()?;
-    Ok(Draw {
-        description: pipeline.description,
-        plan_changed: pipeline.plan_changed,
+    let bindings = Bindings {
+        description,
         root_signature,
         views: bound.graphics_views.clone(),
         constants,
         tables: bound.graphics_tables.clone(),
-        vertex_buffers,
-        vertices,
-        instances,
-        first_vertex: start_vertex,
-        // The rectangle pipeline's geometry entry takes the rectangle's
-        // three corners as a triangle.
-        topology: match topology {
-            Topology::RectangleList => Topology::TriangleList,
-            other => other,
-        },
         viewports,
         scissors,
         blend_factor,
@@ -947,8 +1091,8 @@ fn decode_draw(
         depth_bounds: bound.depth_bounds.map(|b| b.map(f32::from_bits)),
         targets: render,
         depth,
-        indexed: None,
-    })
+    };
+    Ok((bindings, topology))
 }
 
 /// Why a draw of `vertices` under `topology` cannot be drawn by a pipeline
@@ -1208,6 +1352,7 @@ mod tests {
             state_carried: true,
             topology_type,
             plan_changed: None,
+            mesh: false,
         })
     }
 
@@ -1252,10 +1397,11 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         draws: Vec<Draw>,
+        meshes: Vec<MeshDraw>,
         clears: Vec<Clear>,
         stencil_clears: Vec<DepthStencilClear>,
         barriers: Vec<Barrier>,
-        /// Every call, in order: "draw", "clear" or "barrier".
+        /// Every call, in order: "draw", "mesh", "clear" or "barrier".
         calls: Vec<&'static str>,
         draw_answers: Vec<Result<Made, Unresolved>>,
         clear_answers: Vec<Result<(), Unresolved>>,
@@ -1269,6 +1415,15 @@ mod tests {
             let next = self.draws.len() - 1;
             let made = Ok(Made::default());
             self.draw_answers.get(next).copied().unwrap_or(made)
+        }
+
+        fn mesh(&mut self, mesh: &MeshDraw) -> Result<Made, Unresolved> {
+            self.calls.push("mesh");
+            self.meshes.push(mesh.clone());
+            Ok(Made {
+                mesh_launch_assumed: true,
+                ..Made::default()
+            })
         }
 
         fn clear(&mut self, clear: &Clear) -> Result<(), Unresolved> {
@@ -1720,24 +1875,26 @@ mod tests {
         assert_eq!(
             host.draws,
             [Draw {
-                description: DESCRIPTION,
+                bindings: Bindings {
+                    description: DESCRIPTION,
+                    root_signature: 4,
+                    views: BTreeMap::new(),
+                    constants: BTreeMap::new(),
+                    tables: BTreeMap::new(),
+                    viewports: vec![VIEWPORT, odd],
+                    scissors: vec![SCISSOR, rect],
+                    blend_factor: FACTOR,
+                    stencil_ref: 0,
+                    depth_bounds: None,
+                    targets: vec![held(TARGET, color_view())],
+                    depth: None,
+                },
                 plan_changed: None,
-                root_signature: 4,
-                views: BTreeMap::new(),
-                constants: BTreeMap::new(),
-                tables: BTreeMap::new(),
                 vertex_buffers: BTreeMap::new(),
                 vertices: 3,
                 instances: 1,
                 first_vertex: 0,
                 topology: Topology::TriangleList,
-                viewports: vec![VIEWPORT, odd],
-                scissors: vec![SCISSOR, rect],
-                blend_factor: FACTOR,
-                stencil_ref: 0,
-                depth_bounds: None,
-                targets: vec![held(TARGET, color_view())],
-                depth: None,
                 indexed: None,
             }]
         );
@@ -2356,6 +2513,142 @@ mod tests {
         assert_eq!(executed.draws_refused.of(Unresolved::Marked), 1);
     }
 
+    /// The mesh pipeline of description `description`, of the
+    /// `topology_type`.
+    fn mesh_pipeline(description: usize, topology_type: u32) -> Command {
+        Command::Pipeline(Pipeline {
+            description,
+            state_carried: true,
+            topology_type,
+            plan_changed: None,
+            mesh: true,
+        })
+    }
+
+    #[test]
+    fn a_mesh_dispatch_under_a_described_mesh_pipeline_reaches_the_host() {
+        let mesh = Command::DispatchMesh { x: 130, y: 1, z: 1 };
+        // No topology: a mesh draw has none of its own.
+        let mut r = bound();
+        r.commands.remove(0);
+        r.push(mesh_pipeline(DESCRIPTION, TOPOLOGY_TRIANGLE));
+        r.push(mesh);
+        let mut host = Fake::default();
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(
+            executed,
+            Executed {
+                draws_made: 1,
+                draws_mesh_launch_assumed: 1,
+                ..Executed::default()
+            }
+        );
+        assert_eq!(host.calls, ["mesh"]);
+        let made = &host.meshes[0];
+        assert_eq!(made.groups, 130);
+        assert_eq!(made.description, DESCRIPTION);
+        assert_eq!(made.root_signature, 4);
+        assert_eq!(made.viewports, [VIEWPORT]);
+        assert_eq!(made.scissors, [SCISSOR]);
+        assert_eq!(made.blend_factor, FACTOR);
+        assert_eq!(made.targets, [held(TARGET, color_view())]);
+        // A host failure counts it refused for Host, as a draw.
+        assert_eq!(executed.host_failed().draws_refused.of(Unresolved::Host), 1);
+        assert_eq!(executed.host_failed().draws_mesh_launch_assumed, 0);
+    }
+
+    #[test]
+    fn a_mesh_dispatch_is_refused_by_name_in_its_order() {
+        let mesh = |x, y, z| Command::DispatchMesh { x, y, z };
+        let described = mesh_pipeline(DESCRIPTION, TOPOLOGY_TRIANGLE);
+        let refused = |more: Vec<Command>| {
+            let mut r = bound();
+            for command in more {
+                r.push(command);
+            }
+            let mut host = Fake::default();
+            let executed = replay(&[&r], &mut host);
+            assert!(
+                host.meshes.is_empty(),
+                "a refused mesh draw reached the host"
+            );
+            assert_eq!(executed.draws_refused.total(), 1, "{executed:?}");
+            Unresolved::ALL
+                .into_iter()
+                .find(|&why| executed.draws_refused.of(why) == 1)
+                .unwrap()
+        };
+        // Under a graphics pipeline, or none at all.
+        assert_eq!(refused(vec![mesh(4, 1, 1)]), Unresolved::MeshNotBound);
+        assert_eq!(
+            refused(vec![Command::NoPipeline, mesh(4, 1, 1)]),
+            Unresolved::MeshNotBound
+        );
+        // A mesh pipeline whose entries were not made, over its groups.
+        assert_eq!(
+            refused(vec![Command::MeshPipeline, mesh(4, 2, 1)]),
+            Unresolved::MeshDispatch
+        );
+        // Groups in y or z, over the state.
+        for (y, z) in [(2, 1), (1, 2)] {
+            let uncarried = Command::Pipeline(Pipeline {
+                description: DESCRIPTION,
+                state_carried: false,
+                topology_type: TOPOLOGY_TRIANGLE,
+                plan_changed: None,
+                mesh: true,
+            });
+            assert_eq!(
+                refused(vec![uncarried, mesh(4, y, z)]),
+                Unresolved::MeshGroups
+            );
+        }
+        // The bound state's reasons, as a draw's.
+        let uncarried = Command::Pipeline(Pipeline {
+            description: DESCRIPTION,
+            state_carried: false,
+            topology_type: TOPOLOGY_TRIANGLE,
+            plan_changed: None,
+            mesh: true,
+        });
+        assert_eq!(refused(vec![uncarried, mesh(4, 1, 1)]), Unresolved::State);
+        // A pipeline whose topology type is not the triangle, over a root
+        // view the root signature did not type.
+        let view = Command::GraphicsRootView {
+            index: 0,
+            address: 0x1000,
+            kind: None,
+        };
+        let lines = mesh_pipeline(DESCRIPTION, TOPOLOGY_LINE);
+        assert_eq!(
+            refused(vec![lines, view, mesh(4, 1, 1)]),
+            Unresolved::TopologyType
+        );
+        assert_eq!(
+            refused(vec![described, view, mesh(4, 1, 1)]),
+            Unresolved::RootView
+        );
+        // A draw call under a described mesh pipeline is still refused.
+        let r = drawn(|_| vec![described]);
+        assert_eq!(refusal(&r), Unresolved::MeshPipeline);
+    }
+
+    #[test]
+    fn a_mesh_draw_on_an_out_of_step_target_is_refused() {
+        let mut r = bound();
+        let command = barrier(&mut r, &[[6, 2]]);
+        r.push(command);
+        r.push(mesh_pipeline(DESCRIPTION, TOPOLOGY_TRIANGLE));
+        r.push(Command::DispatchMesh { x: 1, y: 1, z: 1 });
+        let mut host = Fake {
+            barrier_answers: vec![Err(Unresolved::Resource)],
+            ..Fake::default()
+        };
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(executed.draws_refused.of(Unresolved::Barrier), 1);
+        assert!(host.meshes.is_empty());
+    }
+
     /// An indirect dispatch on an argument buffer at offset 0x20.
     const INDIRECT: Command = Command::DispatchIndirect {
         arguments: 0x1000,
@@ -2734,6 +3027,7 @@ mod tests {
                     fetch_assumed: true,
                     interpolation_assumed: true,
                     placeholder: false,
+                    mesh_launch_assumed: false,
                 }),
                 Err(Unresolved::Topology),
                 Ok(Made {
@@ -2742,6 +3036,7 @@ mod tests {
                     fetch_assumed: false,
                     interpolation_assumed: false,
                     placeholder: true,
+                    mesh_launch_assumed: false,
                 }),
                 Err(Unresolved::Arguments),
             ],

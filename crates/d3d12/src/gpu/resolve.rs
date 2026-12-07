@@ -79,7 +79,7 @@ use anaconda_memory::list::barrier::{
 };
 use anaconda_memory::list::replay::{Barrier, Draw, Unresolved};
 use anaconda_memory::list::resolve::{
-    fetch_assumed_line, fetch_buffer, fetch_view, image_address, launch_sgprs, made_line,
+    draw_work, fetch_assumed_line, fetch_buffer, fetch_view, image_address, launch_sgprs, made_line,
     memory_address, placeholder, probe_line, region_refusal, resource_description, stops_reached,
     table_address, table_shadowed, target_refusal, vertex_line, DrawFacts, ProbedImage,
 };
@@ -1161,7 +1161,7 @@ impl Resolve for DrawResolver {
             .write(&vec![0; slots])
             .ok_or(Unresolved::Arguments)?;
         if inner.logged.insert(made) {
-            eprintln!("[graphics] resolve: {}", made_line(draw));
+            eprintln!("[graphics] resolve: {}", made_line(draw, &draw_work(draw)));
             for line in fetch_lines {
                 eprintln!("[graphics] resolve: {line}");
             }

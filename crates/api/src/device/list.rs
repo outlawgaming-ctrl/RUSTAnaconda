@@ -1626,6 +1626,7 @@ mod tests {
                 state_carried,
                 topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
                 plan_changed: None,
+                mesh: false,
             }),
             compute: false,
             mesh: false,
@@ -1731,6 +1732,7 @@ mod tests {
             state_carried: true,
             topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
             plan_changed: None,
+            mesh: false,
         };
         let [graphics, undescribed] = [Some(described), None].map(|description| Pipeline {
             object: Object::new(&VTABLES[PIPELINE_KIND]),

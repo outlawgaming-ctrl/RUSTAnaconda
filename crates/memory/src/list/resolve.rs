@@ -14,7 +14,7 @@
 //! vertex 0 decoded by the plan ([`vertex_line`]) and what a made draw
 //! assumes ([`fetch_assumed_line`], F8).
 
-use super::replay::{Draw, Unresolved};
+use super::replay::{Bindings, Draw, MeshDraw, Unresolved};
 use super::target::Target;
 use super::VertexBuffer;
 use crate::DrawPipeline;
@@ -24,6 +24,7 @@ use anaconda_texture::{Description, DESCRIPTION_BYTES};
 use anaconda_wave::fetch::{Buffer, BufferRefusal, FLOAT_BYTES};
 use anaconda_wave::image::ImageSite;
 use anaconda_wave::memory::widened;
+use anaconda_wave::mesh::GROUP_WAVES;
 use std::sync::Arc;
 
 /// DXGI_FORMAT_UNKNOWN: no depth target.
@@ -63,6 +64,9 @@ pub struct DrawFacts {
     /// The blend state the host pipeline was made with, for the draw
     /// probe's line ([`probe_line`]).
     pub blend: Blend,
+    /// For a mesh pipeline, the dwords of one wave's state in its `waves`
+    /// buffer (`crate::MeshPipeline::wave_dwords`); `None` for every other.
+    pub mesh: Option<usize>,
 }
 
 /// What a vertex entry's fetch plan reads of each vertex
@@ -108,6 +112,7 @@ impl DrawFacts {
             interpolates: pipeline.interpolates,
             image: pipeline.image,
             blend: pipeline.state.blend,
+            mesh: pipeline.mesh.map(|mesh| mesh.wave_dwords),
         }
     }
 }
@@ -161,7 +166,7 @@ pub fn memory_address(view: Option<u64>, fetched: Option<&VertexBuffer>) -> Opti
 /// bound, else `None`. A table's SGPR holds only the low half of the
 /// handle, and the descriptors read through it point back at the first
 /// region, so a wave reading both needs the table's region too.
-pub fn table_address(launch: &Launch, draw: &Draw) -> Option<u64> {
+pub fn table_address(launch: &Launch, draw: &Bindings) -> Option<u64> {
     launch.sources.iter().find_map(|source| match source.kind {
         SourceKind::Table { parameter } => draw.tables.get(&u32::from(parameter)).copied(),
         _ => None,
@@ -301,7 +306,7 @@ pub type Filled = (Vec<(u8, u32)>, Option<u64>);
 /// memory's 4 GiB window (`anaconda_wave::memory::Memory::dword`).
 // shortcut: kinds 5 and 6 are 0 until a run or a read shows what the
 // console's driver puts there (the design note launch-map.md, part C).
-pub fn launch_sgprs(launch: &Launch, draw: &Draw) -> Result<Filled, Unresolved> {
+pub fn launch_sgprs(launch: &Launch, draw: &Bindings) -> Result<Filled, Unresolved> {
     let mut sgprs = Vec::new();
     let mut memory = None;
     for source in &launch.sources {
@@ -371,12 +376,12 @@ pub fn image_address(sgprs: &[(u8, u32)], site: ImageSite, base: u64, len: u64) 
     inside.then_some(address)
 }
 
-/// One line that says what `draw` is drawn on and over, for the log of a
-/// description's first made draw (design pixel-inputs-and-calls.md, PR A):
-/// each target's resource, format and size, the depth target, the
-/// topology, vertex and instance counts, whether indexed, and the first
-/// viewport and scissor.
-pub fn made_line(draw: &Draw) -> String {
+/// One line that says what a draw binding `draw` is drawn on and over,
+/// for the log of a description's first made draw (design
+/// pixel-inputs-and-calls.md, PR A): each target's resource, format and
+/// size, the depth target, what is drawn (`work`: [`draw_work`] or
+/// [`mesh_work`]), and the first viewport and scissor.
+pub fn made_line(draw: &Bindings, work: &str) -> String {
     let target = |t: &Target| {
         let d = resource_description(t);
         format!(
@@ -386,24 +391,72 @@ pub fn made_line(draw: &Draw) -> String {
     };
     let targets: Vec<String> = draw.targets.iter().map(target).collect();
     format!(
-        "description {}: first made draw: targets [{}], depth {}, {:?}, vertices {}, instances {}, indexed {}, viewport {:?}, scissor {:?}",
+        "description {}: first made draw: targets [{}], depth {}, {work}, viewport {:?}, scissor {:?}",
         draw.description,
         targets.join(", "),
         draw.depth.as_ref().map_or("none".to_string(), target),
-        draw.topology,
-        draw.vertices,
-        draw.instances,
-        if draw.indexed.is_some() { "yes" } else { "no" },
         draw.viewports.first(),
         draw.scissors.first(),
     )
 }
 
+/// What `draw` draws, as [`made_line`] says it: the topology, vertex and
+/// instance counts, and whether indexed.
+pub fn draw_work(draw: &Draw) -> String {
+    format!(
+        "{:?}, vertices {}, instances {}, indexed {}",
+        draw.topology,
+        draw.vertices,
+        draw.instances,
+        if draw.indexed.is_some() { "yes" } else { "no" },
+    )
+}
+
+/// What `mesh` draws, as [`made_line`] says it: its groups and the passes
+/// the host runs them in ([`mesh_passes`]).
+pub fn mesh_work(mesh: &MeshDraw) -> String {
+    format!(
+        "mesh groups {} in {} passes",
+        mesh.groups,
+        mesh_passes(mesh.groups).count()
+    )
+}
+
+/// The most groups of a mesh draw one host pass runs
+/// (docs/shader-draw-form.md §12.4 step 4): its compute entry's waves
+/// and its draw's instances. The `waves` buffer holds one pass's waves.
+// Proposed, not measured: the largest logged mesh shader's wave state is
+// about 50 KB, so a pass's waves take up to about 6.4 MB of VRAM, and the
+// logged dispatches of 40, 92 and 130 groups run in one to three passes.
+// Measure in the first run that makes mesh draws (rule 19).
+pub const MESH_GROUPS_PER_PASS: u32 = 64;
+
+/// The host passes of a mesh draw of `groups` groups, in order: each its
+/// first group and how many groups it runs, at most
+/// [`MESH_GROUPS_PER_PASS`]; none for 0 groups.
+pub fn mesh_passes(groups: u32) -> impl Iterator<Item = (u32, u32)> {
+    (0..groups)
+        .step_by(MESH_GROUPS_PER_PASS as usize)
+        .map(move |first| (first, (groups - first).min(MESH_GROUPS_PER_PASS)))
+}
+
+/// The bytes of the `waves` buffer a pass of `groups` mesh groups whose
+/// waves hold `wave_dwords` dwords each needs: two waves a group
+/// (`anaconda_wave::mesh::GROUP_WAVES`), or `None` past `u64`.
+pub fn waves_bytes(groups: u32, wave_dwords: usize) -> Option<u64> {
+    let waves = u64::from(groups).checked_mul(GROUP_WAVES as u64)?;
+    let dwords = waves.checked_mul(u64::try_from(wave_dwords).ok()?)?;
+    dwords.checked_mul(DWORD_BYTES)
+}
+
+/// Bytes of a dword.
+const DWORD_BYTES: u64 = 4;
+
 /// [`Unresolved::TargetFormat`] when `draw`'s targets are not the ones a
 /// pipeline of `facts` draws to: another count, a view format or depth
 /// format that differs (a depth target on one side only included), or a
 /// target resource of another sample count. D3D12 checks none of this.
-pub fn target_refusal(facts: &DrawFacts, draw: &Draw) -> Option<Unresolved> {
+pub fn target_refusal(facts: &DrawFacts, draw: &Bindings) -> Option<Unresolved> {
     let formats = draw.targets.iter().map(|t| t.view.format);
     let depth = draw.depth.as_ref().map_or(NO_DEPTH, |t| t.view.format);
     // The host pipeline draws with at least one sample.
@@ -430,7 +483,7 @@ pub fn resource_description(target: &Target) -> Description {
 }
 
 /// Whether `draw` is shown to cover every pixel of its targets.
-pub fn coverage_proven(draw: &Draw) -> bool {
+pub fn coverage_proven(draw: &Bindings) -> bool {
     let _ = draw;
     // shortcut: coverage is not proven; prove it by running the vertex
     // entry over the root view bytes (first-draw PR K item 5) when a run
@@ -441,7 +494,7 @@ pub fn coverage_proven(draw: &Draw) -> bool {
 /// Whether `draw`, made with a pipeline of `facts`, counts
 /// `Hatch::PlaceholderTexture`: its targets' earlier contents count, as
 /// it may not overwrite them all, and the host does not carry them.
-pub fn placeholder(facts: &DrawFacts, draw: &Draw) -> bool {
+pub fn placeholder(facts: &DrawFacts, draw: &Bindings) -> bool {
     !(facts.overwrites_all && coverage_proven(draw))
 }
 
@@ -486,7 +539,7 @@ pub struct ProbedImage {
 /// targets with format and size, the blend state of each target as the
 /// host pipeline sets it (`blend`, from its description's facts), the
 /// blend factor the draw sets, and its sampled image, if any.
-pub fn probe_line(n: u64, draw: &Draw, blend: &Blend, image: Option<ProbedImage>) -> String {
+pub fn probe_line(n: u64, draw: &Bindings, blend: &Blend, image: Option<ProbedImage>) -> String {
     let targets: Vec<String> = draw
         .targets
         .iter()
@@ -621,24 +674,26 @@ mod tests {
 
     fn draw(targets: Vec<Target>, depth: Option<Target>) -> Draw {
         Draw {
-            description: 3,
+            bindings: Bindings {
+                description: 3,
+                root_signature: 1,
+                views: Default::default(),
+                constants: Default::default(),
+                tables: Default::default(),
+                viewports: Vec::new(),
+                scissors: Vec::new(),
+                blend_factor: [0.0; 4],
+                stencil_ref: 0,
+                depth_bounds: None,
+                targets,
+                depth,
+            },
             plan_changed: None,
-            root_signature: 1,
-            views: Default::default(),
-            constants: Default::default(),
-            tables: Default::default(),
             vertex_buffers: Default::default(),
             vertices: 3,
             instances: 1,
             first_vertex: 0,
             topology: Topology::TriangleList,
-            viewports: Vec::new(),
-            scissors: Vec::new(),
-            blend_factor: [0.0; 4],
-            stencil_ref: 0,
-            depth_bounds: None,
-            targets,
-            depth,
             indexed: None,
         }
     }
@@ -669,13 +724,41 @@ mod tests {
             None,
         );
         d.instances = 0;
-        d.viewports.push([0.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
+        d.bindings.viewports.push([0.0, 0.0, 1.0, 1.0, 0.0, 1.0]);
         assert_eq!(
-            made_line(&d),
+            made_line(&d, &draw_work(&d)),
             format!(
                 "description 3: first made draw: targets [0x5000 format {COLOR_FORMAT} 64x64], depth none, TriangleList, vertices 3, instances 0, indexed no, viewport Some([0.0, 0.0, 1.0, 1.0, 0.0, 1.0]), scissor None"
             )
         );
+        let mesh = MeshDraw {
+            bindings: d.bindings.clone(),
+            groups: 130,
+        };
+        assert_eq!(
+            made_line(&mesh, &mesh_work(&mesh)),
+            format!(
+                "description 3: first made draw: targets [0x5000 format {COLOR_FORMAT} 64x64], depth none, mesh groups 130 in 3 passes, viewport Some([0.0, 0.0, 1.0, 1.0, 0.0, 1.0]), scissor None"
+            )
+        );
+    }
+
+    #[test]
+    fn a_mesh_draw_runs_in_passes_of_at_most_the_pass_groups() {
+        let passes = |groups| mesh_passes(groups).collect::<Vec<_>>();
+        assert_eq!(passes(0), [], "no pass for no group");
+        assert_eq!(passes(1), [(0, 1)]);
+        assert_eq!(passes(MESH_GROUPS_PER_PASS), [(0, MESH_GROUPS_PER_PASS)]);
+        let past = MESH_GROUPS_PER_PASS + 1;
+        assert_eq!(passes(past), [(0, MESH_GROUPS_PER_PASS), (past - 1, 1)]);
+        // The most a dispatch is recorded with: every group run once.
+        let most = super::super::DISPATCH_GROUPS_MAX;
+        let all: Vec<_> = mesh_passes(most).collect();
+        assert_eq!(all.iter().map(|&(_, n)| n).sum::<u32>(), most);
+        assert!(all.windows(2).all(|p| p[0].0 + p[0].1 == p[1].0));
+        // Two waves a group, four bytes a dword.
+        assert_eq!(waves_bytes(3, 10), Some(3 * 2 * 10 * 4));
+        assert_eq!(waves_bytes(u32::MAX, usize::MAX), None);
     }
 
     /// A T# site through launch SGPR 4, 0x20 bytes on.
@@ -743,6 +826,7 @@ mod tests {
             interpolates: false,
             image: None,
             blend: OPAQUE.blend,
+            mesh: None,
         }
     }
 
@@ -855,6 +939,7 @@ mod tests {
             fetch: Some(&fetch),
             interpolates: true,
             image: Some(SITE),
+            mesh: None,
         };
         assert_eq!(
             DrawFacts::of(&pipeline),
@@ -870,6 +955,7 @@ mod tests {
                 interpolates: true,
                 image: Some(SITE),
                 blend: OPAQUE.blend,
+                mesh: None,
             }
         );
         let mut state = OPAQUE;
@@ -898,7 +984,9 @@ mod tests {
         let mut d = draw(Vec::new(), None);
         let srv = Some(Descriptor::Srv);
         for (parameter, address) in [(0, 0x12_3456_7890), (2, 0x9_0000_0040)] {
-            d.views.insert(parameter, RootView { address, kind: srv });
+            d.bindings
+                .views
+                .insert(parameter, RootView { address, kind: srv });
         }
         assert_eq!(
             launch_sgprs(&launch, &d),
@@ -908,7 +996,7 @@ mod tests {
             ))
         );
         // A view the map names is not bound.
-        d.views.remove(&2);
+        d.bindings.views.remove(&2);
         assert_eq!(launch_sgprs(&launch, &d), Err(Unresolved::LaunchSgprs));
     }
 
@@ -916,7 +1004,7 @@ mod tests {
     fn a_map_with_no_view_reads_no_memory_and_unknown_kinds_are_0() {
         let mut d = draw(Vec::new(), None);
         let srv = Some(Descriptor::Srv);
-        d.views.insert(
+        d.bindings.views.insert(
             0,
             RootView {
                 address: 0x1000,
@@ -956,7 +1044,7 @@ mod tests {
             prim_mask_sgpr: 11,
         };
         let mut d = draw(Vec::new(), None);
-        d.views.insert(
+        d.bindings.views.insert(
             0,
             RootView {
                 address: 0x1000,
@@ -965,9 +1053,9 @@ mod tests {
         );
         assert_eq!(launch_sgprs(&launch, &d), Err(Unresolved::RootTable));
         // A table at another parameter is not this one.
-        d.tables.insert(2, 0x1_2e7f_0000);
+        d.bindings.tables.insert(2, 0x1_2e7f_0000);
         assert_eq!(launch_sgprs(&launch, &d), Err(Unresolved::RootTable));
-        d.tables.insert(1, 0x1_2e7f_0020);
+        d.bindings.tables.insert(1, 0x1_2e7f_0020);
         assert_eq!(
             launch_sgprs(&launch, &d),
             Ok((vec![(8, 0x1000), (9, 0), (10, 0x2e7f_0020)], Some(0x1000)))
@@ -986,10 +1074,10 @@ mod tests {
         };
         let mut d = draw(Vec::new(), None);
         assert_eq!(table_address(&launch, &d), None, "no table bound");
-        d.tables.insert(1, 0x1_2f54_e1a0);
+        d.bindings.tables.insert(1, 0x1_2f54_e1a0);
         // The first table named is not bound, so the next one is taken.
         assert_eq!(table_address(&launch, &d), Some(0x1_2f54_e1a0));
-        d.tables.insert(3, 0x1_2e7f_0000);
+        d.bindings.tables.insert(3, 0x1_2e7f_0000);
         assert_eq!(
             table_address(&launch, &d),
             Some(0x1_2e7f_0000),
@@ -1036,7 +1124,7 @@ mod tests {
         };
         let mut d = draw(Vec::new(), None);
         let srv = Some(Descriptor::Srv);
-        d.views.insert(
+        d.bindings.views.insert(
             0,
             RootView {
                 address: 0x1000,
@@ -1046,10 +1134,10 @@ mod tests {
         // None bound at the parameter.
         assert_eq!(launch_sgprs(&launch, &d), Err(Unresolved::RootConstants));
         // Fewer than the run names.
-        d.constants.insert(1, vec![5]);
+        d.bindings.constants.insert(1, vec![5]);
         assert_eq!(launch_sgprs(&launch, &d), Err(Unresolved::RootConstants));
         // More than it names: the first ones.
-        d.constants.insert(1, vec![5, 6, 7]);
+        d.bindings.constants.insert(1, vec![5, 6, 7]);
         assert_eq!(
             launch_sgprs(&launch, &d),
             Ok((vec![(8, 0x1000), (9, 0), (10, 5), (11, 6)], Some(0x1000)))
@@ -1279,8 +1367,8 @@ mod tests {
         blend.targets[0].blend = true;
         blend.targets[0].write_mask = 0xf;
         let mut draw = draw(vec![target(COLOR, COLOR_FORMAT, 1); 2], None);
-        draw.description = 9;
-        draw.blend_factor = [0.5; 4];
+        draw.bindings.description = 9;
+        draw.bindings.blend_factor = [0.5; 4];
         let image = ProbedImage {
             base: 0xabc000,
             resource: 0x5000,

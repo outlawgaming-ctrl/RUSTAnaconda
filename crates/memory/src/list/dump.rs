@@ -513,6 +513,7 @@ mod tests {
             state_carried: false,
             topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
             plan_changed: None,
+            mesh: false,
         })
     }
 
@@ -893,6 +894,7 @@ mod tests {
             state_carried: true,
             topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
             plan_changed: None,
+            mesh: false,
         }));
         r.push(Command::GraphicsRootSignature(0x20));
         r.push(Command::RenderTargets(RenderTargets {
@@ -946,6 +948,7 @@ mod tests {
             state_carried: true,
             topology_type: TOPOLOGY_TRIANGLE,
             plan_changed: None,
+            mesh: false,
         }));
         r.push(Command::GraphicsRootSignature(0x20));
         let desc = texture_desc(DEPTH_FORMAT, 1, 1);

@@ -207,6 +207,7 @@ fn pipeline_of(vs: &Lowered) -> DrawPipeline<'static> {
         fetch: None,
         interpolates: false,
         image: None,
+        mesh: None,
     }
 }
 
@@ -317,6 +318,7 @@ fn list_into(
             state_carried: true,
             topology_type: TOPOLOGY_TRIANGLE,
             plan_changed: None,
+            mesh: false,
         }),
         Command::GraphicsRootSignature(1),
         Command::GraphicsRootView {
