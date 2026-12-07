@@ -495,6 +495,13 @@ impl Tally {
     }
 }
 
+/// Whether a running count that went from `before` to `after` reached a
+/// power of two it had not: a log of running totals printed then grows
+/// with the log of the count, not with the count.
+pub fn passed_power_of_two(before: u64, after: u64) -> bool {
+    after > before && (before == 0 || after.ilog2() > before.ilog2())
+}
+
 /// What one execute did with its lists' draws, clears and dispatches.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Executed {
@@ -3779,6 +3786,24 @@ mod tests {
         r.push(direct);
         let executed = refuse_all(&[&r]);
         assert_eq!(executed.dispatches_refused.of(Unresolved::Compute), 1);
+    }
+
+    #[test]
+    fn a_running_count_passes_each_power_of_two_once() {
+        assert!(!passed_power_of_two(0, 0), "nothing counted");
+        assert!(passed_power_of_two(0, 1));
+        assert!(passed_power_of_two(1, 2));
+        assert!(!passed_power_of_two(4, 7), "within one power");
+        assert!(passed_power_of_two(7, 8), "reaching one");
+        assert!(!passed_power_of_two(8, 8), "staying at one");
+        assert!(passed_power_of_two(3, 1 << 20), "a jump over many");
+        assert!(!passed_power_of_two(1 << 20, (1 << 21) - 1));
+        assert!(passed_power_of_two(u64::MAX >> 1, u64::MAX));
+        let logged = (0..=4096_u64)
+            .zip(1..=4097)
+            .filter(|&(before, after)| passed_power_of_two(before, after))
+            .count();
+        assert_eq!(logged, 13, "1, 2, 4 ... 4096");
     }
 
     #[test]

@@ -62,10 +62,11 @@ use anaconda_memory::list::barrier::{
     TEXTURE_GROUP,
 };
 use anaconda_memory::list::replay::{
-    refuse_all, replay, ArgumentRead, Barrier, Bindings, Clear, ComputeDispatch, DepthStencilClear,
-    Dispatch, Draw, Executed, FirstDispatches, FirstMeshIndirects, Frame, Host, IndirectKind, Made,
-    MeshDraw, MeshIndirectRefused, Stale, Tally, Unresolved, MARKED_DISPATCHES, MARKED_REFUSED,
-    MARKED_SLOTS, STATE_REFUSED, VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
+    passed_power_of_two, refuse_all, replay, ArgumentRead, Barrier, Bindings, Clear,
+    ComputeDispatch, DepthStencilClear, Dispatch, Draw, Executed, FirstDispatches,
+    FirstMeshIndirects, Frame, Host, IndirectKind, Made, MeshDraw, MeshIndirectRefused, Stale,
+    Tally, Unresolved, MARKED_DISPATCHES, MARKED_REFUSED, MARKED_SLOTS, STATE_REFUSED,
+    VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::resolve::{differing_texels, probe_points, texels_line, PROBE_POINTS};
 use anaconda_memory::list::target::Target;
@@ -571,17 +572,10 @@ fn log_refused(description: usize, why: Unresolved) {
     }
 }
 
-/// Refusals between two [`log_totals`] lines. Run 164 dropped 11,008
-/// draws and refused 6,827 barrier records, under one line each at 16384.
-const TOTALS_EVERY: u64 = 2048;
-
 /// Adds `new` to the run's `refused` `what` (draws, dispatches or barrier
-/// records) and, each time the total passes a multiple of
-/// [`TOTALS_EVERY`], logs every reason's count, most first, with the
-/// [`Unresolved::State`] ones of draws split by kind and the
-/// [`Unresolved::Marked`] ones split by the list slot `marked` counts them
-/// by: which gap drops the most work (run 140: 75,778 dropped, each reason
-/// logged once).
+/// records) and, each time the total passes a power of two
+/// ([`passed_power_of_two`]), logs them ([`log_refused_totals`]): a run that
+/// refuses millions logs a few dozen lines, not thousands (run 226).
 fn log_totals(
     what: &str,
     refused: &mut Tally,
@@ -590,9 +584,17 @@ fn log_totals(
 ) {
     let before = refused.total();
     refused.merge(new);
-    if refused.total() / TOTALS_EVERY == before / TOTALS_EVERY {
-        return;
+    if passed_power_of_two(before, refused.total()) {
+        log_refused_totals(what, refused, marked);
     }
+}
+
+/// Logs the run's `refused` `what` by reason, most first, with the
+/// [`Unresolved::State`] ones of draws split by kind and the
+/// [`Unresolved::Marked`] ones split by the list slot `marked` counts them
+/// by: which gap drops the most work (run 140: 75,778 dropped, each reason
+/// logged once).
+fn log_refused_totals(what: &str, refused: &Tally, marked: Option<&[AtomicU64; MARKED_SLOTS]>) {
     let mut reasons: Vec<_> = refused.reasons().collect();
     reasons.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
     let reasons: Vec<_> = reasons
@@ -920,6 +922,21 @@ impl Replayer {
 
 impl Drop for Replayer {
     fn drop(&mut self) {
+        // The run's last totals, past the last power of two logged.
+        let totals = [
+            ("draws", &self.refused, Some(&MARKED_REFUSED)),
+            (
+                "dispatches",
+                &self.dispatches_refused,
+                Some(&MARKED_DISPATCHES),
+            ),
+            ("barrier records", &self.barriers_refused, None),
+        ];
+        for (what, refused, marked) in totals {
+            if refused.total() > 0 {
+                log_refused_totals(what, refused, marked);
+            }
+        }
         // After a failure the GPU may still run the last list, which
         // holds no reference to its pipelines, allocator or the
         // resolver's resources: wait for it before the fields release
