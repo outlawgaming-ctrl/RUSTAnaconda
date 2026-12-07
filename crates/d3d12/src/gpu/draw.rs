@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
-use windows::core::PCSTR;
+use windows::core::{Interface, PCSTR};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{
     ID3DBlob, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -315,9 +315,112 @@ pub fn pipeline(
         ..Default::default()
     };
     desc.RTVFormats[..targets.formats.len()].copy_from_slice(&targets.formats);
+    if d.depth_bounds_test {
+        return bounds_tested(device, root, &desc);
+    }
     // SAFETY: desc and the blobs it points to outlive the call.
     unsafe { device.CreateGraphicsPipelineState(&desc) }
         .map_err(|e| format!("cannot create the pipeline: {e}"))
+}
+
+/// One subobject of a pipeline state stream, aligned as D3D12 reads them.
+#[repr(C, align(8))]
+struct Subobject<T> {
+    kind: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE,
+    inner: T,
+}
+
+fn subobject<T>(kind: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, inner: T) -> Subobject<T> {
+    Subobject { kind, inner }
+}
+
+/// The pipeline of `desc` with the depth bounds test on, which only a
+/// pipeline state stream can ask for: the same state, its depth-stencil
+/// state as `D3D12_DEPTH_STENCIL_DESC1`. A device without the test makes
+/// none, and the pipeline's draws are refused as not made.
+fn bounds_tested(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+) -> Result<ID3D12PipelineState, String> {
+    #[repr(C)]
+    struct Stream {
+        root: Subobject<*mut c_void>,
+        vs: Subobject<D3D12_SHADER_BYTECODE>,
+        gs: Subobject<D3D12_SHADER_BYTECODE>,
+        ps: Subobject<D3D12_SHADER_BYTECODE>,
+        blend: Subobject<D3D12_BLEND_DESC>,
+        sample_mask: Subobject<u32>,
+        rasterizer: Subobject<D3D12_RASTERIZER_DESC>,
+        depth_stencil: Subobject<D3D12_DEPTH_STENCIL_DESC1>,
+        topology: Subobject<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+        targets: Subobject<D3D12_RT_FORMAT_ARRAY>,
+        depth: Subobject<DXGI_FORMAT>,
+        samples: Subobject<DXGI_SAMPLE_DESC>,
+    }
+    let d = &desc.DepthStencilState;
+    let mut stream = Stream {
+        root: subobject(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+            root.as_raw(),
+        ),
+        vs: subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, desc.VS),
+        gs: subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, desc.GS),
+        ps: subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, desc.PS),
+        blend: subobject(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, desc.BlendState),
+        sample_mask: subobject(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK,
+            desc.SampleMask,
+        ),
+        rasterizer: subobject(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,
+            desc.RasterizerState,
+        ),
+        depth_stencil: subobject(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1,
+            D3D12_DEPTH_STENCIL_DESC1 {
+                DepthEnable: d.DepthEnable,
+                DepthWriteMask: d.DepthWriteMask,
+                DepthFunc: d.DepthFunc,
+                StencilEnable: d.StencilEnable,
+                StencilReadMask: d.StencilReadMask,
+                StencilWriteMask: d.StencilWriteMask,
+                FrontFace: d.FrontFace,
+                BackFace: d.BackFace,
+                DepthBoundsTestEnable: true.into(),
+            },
+        ),
+        topology: subobject(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
+            desc.PrimitiveTopologyType,
+        ),
+        targets: subobject(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+            D3D12_RT_FORMAT_ARRAY {
+                RTFormats: desc.RTVFormats,
+                NumRenderTargets: desc.NumRenderTargets,
+            },
+        ),
+        depth: subobject(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT,
+            desc.DSVFormat,
+        ),
+        samples: subobject(
+            D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC,
+            desc.SampleDesc,
+        ),
+    };
+    let device: ID3D12Device2 = device
+        .cast()
+        .map_err(|e| format!("cannot create the depth-bounds pipeline: {e}"))?;
+    let stream_desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+        SizeInBytes: std::mem::size_of::<Stream>(),
+        pPipelineStateSubobjectStream: std::ptr::from_mut(&mut stream).cast(),
+    };
+    // SAFETY: the stream, the root signature and the blobs `desc` points
+    // to outlive the call.
+    unsafe { device.CreatePipelineState(&stream_desc) }
+        .map_err(|e| format!("cannot create the depth-bounds pipeline: {e}"))
 }
 
 /// One render target's blend state as D3D12 takes it.

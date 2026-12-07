@@ -636,6 +636,7 @@ mod tests {
             scissors: Vec::new(),
             blend_factor: [0.0; 4],
             stencil_ref: 0,
+            depth_bounds: None,
             targets,
             depth,
             indexed: None,

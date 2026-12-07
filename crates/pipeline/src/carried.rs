@@ -240,7 +240,7 @@ pub fn carried(pipeline: &Pipeline<'_>) -> Result<Carried, String> {
 /// a depth format, and one named at all when depth or stencil is tested.
 fn with_depth_format(depth_stencil: &DepthStencil, format: u32) -> Result<(), String> {
     if format == NO_DEPTH_FORMAT {
-        if depth_stencil.depth || depth_stencil.stencil {
+        if depth_stencil.depth || depth_stencil.stencil || depth_stencil.depth_bounds_test {
             return Err("a depth or stencil test with no depth format".into());
         }
     } else if !DEPTH_FORMATS.contains(&format) {
@@ -392,9 +392,6 @@ fn carried_rasterizer(r: &Rasterizer) -> Result<Rasterizer, String> {
 }
 
 fn carried_depth_stencil(d: &DepthStencil) -> Result<DepthStencil, String> {
-    if d.depth_bounds_test {
-        return Err("the depth bounds test".into());
-    }
     let comparison = |function| (COMPARISON_NEVER..=COMPARISON_ALWAYS).contains(&function);
     let mut carried = *d;
     if d.depth {
@@ -661,13 +658,19 @@ mod tests {
             refusal(none.clone()),
             "a depth or stencil test with no depth format"
         );
-        for (depth, stencil) in [(true, false), (false, true)] {
+        let tests = [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ];
+        for (depth, stencil, depth_bounds_test) in tests {
             let mut tested = pipeline(vec![none.clone()]);
             for s in &mut tested.subobjects {
                 if let Subobject::DepthStencil(d) = s {
                     *d = DepthStencil {
                         depth,
                         stencil,
+                        depth_bounds_test,
                         ..*d
                     };
                 }
@@ -803,10 +806,6 @@ mod tests {
             change(&mut d);
             carried_depth_stencil(&d).unwrap_err()
         };
-        assert_eq!(
-            refused(|d| d.depth_bounds_test = true),
-            "the depth bounds test"
-        );
         assert_eq!(refused(|d| d.depth_write_mask = 2), "depth write mask 2");
         assert_eq!(refused(|d| d.depth_function = 0), "depth function 0");
         assert_eq!(refused(|d| d.depth_function = 9), "depth function 9");
