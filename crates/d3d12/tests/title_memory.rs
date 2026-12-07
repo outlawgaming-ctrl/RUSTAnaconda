@@ -26,11 +26,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Graphics::Direct3D12::{
-    ID3D12CommandAllocator, ID3D12Device, ID3D12Device3, ID3D12GraphicsCommandList, ID3D12Heap,
-    ID3D12Resource, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_TYPE_READBACK,
-    D3D12_HEAP_TYPE_UPLOAD, D3D12_RANGE, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
-    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ,
+    ID3D12CommandAllocator, ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_RANGE,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ,
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
 };
 use windows::Win32::System::Memory::{
@@ -232,42 +230,8 @@ memory.Store(thread.x * 4u, {WRITTEN_MARK}u + thread.x);
     )
 }
 
-/// A heap opened over the title region at `address` and a buffer placed
-/// across it, as `TitleMemory::open` places one, that also allows
-/// unordered access (compute replay plan section 3.1).
-///
-/// # Safety
-///
-/// As `TitleMemory::open`.
-unsafe fn open_unordered(
-    device: &ID3D12Device,
-    address: *mut c_void,
-) -> (ID3D12Heap, ID3D12Resource) {
-    let device3: ID3D12Device3 = device.cast().unwrap();
-    // SAFETY: the caller's contract.
-    let heap: ID3D12Heap = unsafe { device3.OpenExistingHeapFromAddress(address) }.unwrap();
-    // SAFETY: a live heap.
-    let mut desc = buffer_desc(unsafe { heap.GetDesc() }.SizeInBytes);
-    desc.Flags =
-        D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    let mut buffer: Option<ID3D12Resource> = None;
-    // SAFETY: the heap and the descriptor outlive the call.
-    unsafe {
-        device.CreatePlacedResource(
-            &heap,
-            0,
-            &desc,
-            D3D12_RESOURCE_STATE_COMMON,
-            None,
-            &mut buffer,
-        )
-    }
-    .unwrap();
-    (heap, buffer.unwrap())
-}
-
-/// What this proves: a buffer placed over title memory as the title's own
-/// regions are can be made with unordered access, and a compute shader's
+/// What this proves: the buffer `TitleMemory::open` places over title
+/// memory allows unordered access, and a compute shader's
 /// stores through a root UAV on it land in the title's bytes, seen by the
 /// CPU once the fence is reached, with the transitions the host's compute
 /// pass records around a dispatch (compute replay plan C4). WARP only:
@@ -285,7 +249,8 @@ fn a_compute_shader_writes_title_memory_in_place_through_a_root_uav() {
     {
         let device = gpu.device();
         // SAFETY: a whole committed region, freed only after this scope.
-        let (_heap, buffer) = unsafe { open_unordered(device, region) };
+        let memory = unsafe { TitleMemory::open(device, region) }.unwrap();
+        let buffer = memory.buffer();
         let root = compute_root_signature(device).unwrap();
         let code = compile(&writes_each_dword(), ENTRY, PROFILE).unwrap();
         let pipeline = compute_pipeline(device, &root, blob_bytes(&code)).unwrap();
@@ -295,7 +260,7 @@ fn a_compute_shader_writes_title_memory_in_place_through_a_root_uav() {
             list.SetComputeRootSignature(&root);
             list.SetPipelineState(&pipeline);
             list.ResourceBarrier(&[transition(
-                &buffer,
+                buffer,
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             )]);
@@ -305,7 +270,7 @@ fn a_compute_shader_writes_title_memory_in_place_through_a_root_uav() {
             );
             list.Dispatch(WRITING_GROUPS, 1, 1);
             list.ResourceBarrier(&[transition(
-                &buffer,
+                buffer,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COMMON,
             )]);

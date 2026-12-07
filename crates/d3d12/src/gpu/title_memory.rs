@@ -30,7 +30,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12Device3, ID3D12Heap, ID3D12Resource,
-    D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_STATE_COMMON,
 };
 use windows::Win32::System::Memory::{
     VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS,
@@ -64,8 +65,11 @@ impl TitleMemory {
         // SAFETY: a live heap.
         let size = unsafe { heap.GetDesc() }.SizeInBytes;
         let mut desc = buffer_desc(size);
-        // A buffer in a heap opened over existing memory must allow cross-adapter use.
-        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+        // A buffer in a heap opened over existing memory must allow
+        // cross-adapter use; a replayed compute dispatch writes it in place
+        // through a UAV (compute replay plan section 3.1).
+        desc.Flags =
+            D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: the heap and the descriptor outlive the call.
         unsafe {
