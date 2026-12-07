@@ -317,6 +317,20 @@ fn a_typed_store_checks_every_lane_before_it_writes_and_adds_its_helpers_once() 
     assert!(lowered
         .hlsl
         .contains("void memory_merge(uint2 place, uint value, uint mask)"));
+    // A part of a dword is one compare-exchange, retried until no other
+    // write came between; a whole dword is a plain store.
+    let merge = &lowered.hlsl[lowered.hlsl.find("void memory_merge").unwrap()..];
+    let merge = &merge[..merge.find("\n}\n").unwrap()];
+    for line in [
+        "if (mask == 0xffffffffu)",
+        "memory_store(place, value);",
+        "[allow_uav_condition] [loop] while (!merged)",
+        "memory.InterlockedCompareExchange(place.x * DWORD_BYTES, old, (old & ~mask) | (value & mask), seen);",
+        "memory1.InterlockedCompareExchange(place.x * DWORD_BYTES, old, (old & ~mask) | (value & mask), seen);",
+    ] {
+        assert!(merge.contains(line), "{line}");
+    }
+    assert!(!merge.contains("InterlockedAnd"));
     // Every other form stops at it.
     let wave = lower(&program(&STORE_FORMAT_IDX), STEP_LIMIT);
     assert_eq!(refusals(&wave)[0], READ_ONLY);
