@@ -8,7 +8,7 @@
 //! addresses, so the map is many-to-one: several title ranges may name the
 //! same bytes of one resource.
 
-use anaconda_pipeline::launch::{Launch, LaunchRefusal};
+use anaconda_pipeline::launch::{Launch, LaunchRefusal, StageMap};
 use anaconda_pipeline::Carried;
 use anaconda_wave::image::ImageSite;
 use list::resolve::FetchFacts;
@@ -195,10 +195,28 @@ pub struct MeshPipeline<'a> {
     pub wave_dwords: usize,
 }
 
+/// A compute program's entry as the GPU side takes it (compute replay
+/// plan C4): `anaconda_shader::container::ComputeEntry` without its stop
+/// table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComputeProgram {
+    /// The compute entry's HLSL (`anaconda_shader::Lowered::compute_waves`),
+    /// thread `x` of a pass running group `first + x`, one wave a group.
+    pub hlsl: String,
+    /// Which root arguments fill the launch SGPRs; the group's number goes
+    /// in `s[launch.user_sgprs]`.
+    pub launch: StageMap,
+    /// Dwords of one wave's state in the `waves` buffer.
+    pub wave_dwords: usize,
+    /// What each slot of the entry's `stops` buffer counts, one name a
+    /// slot (`anaconda_shader::draw_stop_names`).
+    pub stop_names: Vec<String>,
+}
+
 /// The title's graphics pipeline descriptions by number
-/// (docs/shader-draw-form.md §9.5), kept by the api side, for a GPU side
-/// that makes host pipelines from them at first use (§9.6) but cannot name
-/// the api's types.
+/// (docs/shader-draw-form.md §9.5), and its compute programs' entries,
+/// kept by the api side, for a GPU side that makes host pipelines from
+/// them at first use (§9.6) but cannot name the api's types.
 pub trait Descriptions: Send + Sync {
     /// Hands description `description`'s draw pipeline to `make` and gives
     /// back what it made, or says why the description has none: no
@@ -208,6 +226,12 @@ pub trait Descriptions: Send + Sync {
         description: usize,
         make: &mut dyn FnMut(&DrawPipeline<'_>) -> Result<usize, String>,
     ) -> Result<usize, String>;
+
+    /// Compute program `program`'s entry (compute replay plan C4), or why
+    /// there is none. By default there is none.
+    fn compute(&self, program: usize) -> Result<ComputeProgram, String> {
+        Err(format!("no compute program {program}"))
+    }
 }
 
 /// One mapped range: where it ends and what its first byte is.

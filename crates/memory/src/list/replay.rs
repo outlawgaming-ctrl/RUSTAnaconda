@@ -23,10 +23,11 @@
 //! groups. It is refused by name under no compute program
 //! ([`Unresolved::ComputeNotBound`]), one whose entry was not made
 //! ([`Unresolved::ComputeUndescribed`]) or whose group's waves share memory
-//! ([`Unresolved::ComputeGroupShared`]), and when indirect
-//! ([`Unresolved::ComputeIndirect`]); the host refuses it for its launch
+//! ([`Unresolved::ComputeGroupShared`]), when indirect
+//! ([`Unresolved::ComputeIndirect`]) and with groups in y or z
+//! ([`Unresolved::ComputeGroups`]); the host refuses it for its launch
 //! SGPRs ([`super::resolve::dispatch_sgprs`]), and a host that makes no
-//! compute work, every host yet, as [`Unresolved::Compute`]. Each refused
+//! compute work as [`Unresolved::Compute`]. Each refused
 //! dispatch is shown to the host, with the compute program and root
 //! arguments bound for it ([`Dispatch`], [`Host::refused_dispatch`]), as
 //! evidence of the title's compute work; one refused after a mark counts
@@ -195,8 +196,9 @@ pub enum Unresolved {
     /// An indexed draw whose start index and indices reach past the bound
     /// index buffer's size.
     IndexRange,
-    /// A dispatch that decodes whole, which the host makes none of: no
-    /// host makes compute work yet (compute replay plan C4).
+    /// A dispatch that decodes whole, which the host makes none of: a host
+    /// that makes no compute work (every host but the first real
+    /// resolver's, compute replay plan C4).
     Compute,
     /// A dispatch while no compute pipeline with a read program is bound:
     /// none in this list, a graphics or mesh one, or one whose code was not
@@ -213,6 +215,11 @@ pub enum Unresolved {
     /// counts are in memory the title's GPU may write, read in command
     /// order from plan step C6.
     ComputeIndirect,
+    /// A direct dispatch of groups in y or z: the host launch gives a wave
+    /// one group number (`anaconda_wave::compute::launch`), and where a
+    /// console wave finds its y and z is not seen yet (compute replay plan
+    /// C4).
+    ComputeGroups,
     /// A barrier record whose layouts have no host state
     /// ([`host_barrier`]).
     Layout,
@@ -336,6 +343,7 @@ impl Unresolved {
         Unresolved::ComputeUndescribed,
         Unresolved::ComputeGroupShared,
         Unresolved::ComputeIndirect,
+        Unresolved::ComputeGroups,
         Unresolved::Layout,
         Unresolved::Resource,
         Unresolved::Range,
@@ -1349,10 +1357,11 @@ fn dispatch(
 /// compute program bound ([`Unresolved::ComputeNotBound`]), one whose entry
 /// was not made ([`Unresolved::ComputeUndescribed`]), one whose group's
 /// waves share memory ([`Unresolved::ComputeGroupShared`]), an indirect
-/// dispatch ([`Unresolved::ComputeIndirect`]), then a root constants span
-/// the recording does not hold whole ([`Unresolved::Payload`]). Groups are
-/// handed on as the title gave them: slot 14 recorded only counts D3D12
-/// takes.
+/// dispatch ([`Unresolved::ComputeIndirect`]), groups in y or z
+/// ([`Unresolved::ComputeGroups`]), then a root constants span the
+/// recording does not hold whole ([`Unresolved::Payload`]). The x groups
+/// are handed on as the title gave them: slot 14 recorded only counts
+/// D3D12 takes.
 fn decode_dispatch(
     recording: &Recording,
     bound: &Bound,
@@ -1367,6 +1376,9 @@ fn decode_dispatch(
     let Groups::Direct(groups) = groups else {
         return Err(Unresolved::ComputeIndirect);
     };
+    if groups[1] != 1 || groups[2] != 1 {
+        return Err(Unresolved::ComputeGroups);
+    }
     let constants = root_constants(recording, &bound.compute_constants)?;
     Ok(ComputeDispatch {
         program: compute.program,
@@ -3169,13 +3181,13 @@ mod tests {
         });
         let values = r.copy(&le(&[7u32, 0x10], u32::to_le_bytes)).unwrap();
         r.push(Command::ComputeRootConstants { index: 1, values });
-        r.push(Command::Dispatch { x: 3, y: 2, z: 1 });
+        r.push(Command::Dispatch { x: 3, y: 1, z: 1 });
         let decoded = ComputeDispatch {
             program: 5,
             root_signature: Some(6),
             tables: BTreeMap::from([(0, 0x1_0000_0040)]),
             constants: BTreeMap::from([(1, vec![7, 0x10])]),
-            groups: [3, 2, 1],
+            groups: [3, 1, 1],
         };
         // A host that makes none refuses it as `Compute`, and is shown it.
         let mut host = Fake::default();
@@ -3263,6 +3275,12 @@ mod tests {
                 Command::ComputeRootConstants { index: 1, values },
             ]
         };
+        // Groups in y or z, before the constants.
+        for (y, z) in [(2, 1), (1, 2), (0, 1), (1, 0)] {
+            let dispatch = Command::Dispatch { x: 1, y, z };
+            let why = refused(&outside, dispatch, none());
+            assert_eq!(why, (Unresolved::ComputeGroups, 0), "y {y}, z {z}");
+        }
         assert_eq!(refused(&outside, direct, none()), (Unresolved::Payload, 0));
         // Then the host's: each launch SGPR run in SGPR order, filled from
         // the root argument its map names.
@@ -3317,6 +3335,7 @@ mod tests {
             Unresolved::ComputeUndescribed,
             Unresolved::ComputeGroupShared,
             Unresolved::ComputeIndirect,
+            Unresolved::ComputeGroups,
         ];
         let places: Vec<_> = order.into_iter().map(at).collect();
         let first = places[0];
