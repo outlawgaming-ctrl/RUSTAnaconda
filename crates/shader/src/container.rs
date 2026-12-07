@@ -1120,7 +1120,7 @@ pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
     let total = threads
         .iter()
         .try_fold(1u64, |total, &n| total.checked_mul(u64::from(n)));
-    if total.is_none_or(|total| total > GROUP_THREADS as u64) {
+    if total.map_or(true, |total| total > GROUP_THREADS as u64) {
         return Err(ComputeNotMade::GroupShared(format!(
             "{threads:?} threads a group, more than one wave"
         )));
