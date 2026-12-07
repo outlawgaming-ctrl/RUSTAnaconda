@@ -201,6 +201,16 @@ pub enum DrawError {
     // shortcut: images in the pixel entry only, as the title's one sample
     // is; bind t2 for every stage when a vertex program samples.
     VertexImage,
+    /// The program was lowered with writable memory
+    /// ([`lower_compute`](crate::lower_compute)): it has only the compute
+    /// entry ([`Lowered::compute_waves`]), whose memory is a UAV.
+    Writable,
+    /// The compute entry was asked of a program lowered with read-only
+    /// memory: its stores would all stop.
+    ReadOnly,
+    /// A compute program samples an image: the image is bound for the
+    /// pixel stage only (compute replay plan, images in compute).
+    ComputeImage,
 }
 
 impl fmt::Display for DrawError {
@@ -235,6 +245,13 @@ impl fmt::Display for DrawError {
                 "the pixel interpolates, and no setup geometry entry gives it differences"
             ),
             DrawError::VertexImage => f.write_str("a vertex program samples an image"),
+            DrawError::Writable => {
+                f.write_str("a program lowered with writable memory has only the compute entry")
+            }
+            DrawError::ReadOnly => {
+                f.write_str("a compute entry of a program lowered with read-only memory")
+            }
+            DrawError::ComputeImage => f.write_str("a compute program samples an image"),
         }
     }
 }
@@ -247,7 +264,7 @@ pub(crate) const STEP_LIMIT_SLOT: usize = 0;
 /// The slot that counts lanes that ran to the end but whose exports have
 /// no meaning in the stage (what `export::meaning` refuses, an export to a
 /// target the stage has no output for, or none where it needs one).
-const NO_MEANING_SLOT: usize = 1;
+pub(crate) const NO_MEANING_SLOT: usize = 1;
 /// The slot of the first of the program's stop reasons
 /// ([`Lowered::stops`]), the others following in order.
 pub(crate) const FIRST_REASON_SLOT: usize = 2;
@@ -347,7 +364,9 @@ fn draw_state(lowered: &Lowered, stops: u8) -> String {
         let _ = writeln!(text, "static const uint {name} = {value}u;");
     }
     text += &DRAW_STATE.replace("STOPS_REGISTER", &format!("u{stops}"));
+    text += crate::READ_MEMORY;
     text += &lowered.program;
+    text += COUNT_STOP;
     text += DRAW_HELPERS;
     text
 }
@@ -370,9 +389,10 @@ state[index] = value;
 }
 ";
 
-/// What both entries use after the program: the launch, and an export
-/// slot's fields and dwords (the one lane's).
-const DRAW_HELPERS: &str = "
+/// Counts the wave in the `stops` buffer by its status, in the slots of
+/// [`draw_stop_names`]: both draw entries and the compute entry of a
+/// compute program ([`Lowered::compute_waves`]) use it, after the program.
+pub(crate) const COUNT_STOP: &str = "
 // Counts the lane as stopped, by its status: the step limit, a reason of
 // the program's, or an export with no meaning where the run ended.
 void count_stop()
@@ -389,7 +409,11 @@ slot = STOP_FIRST_REASON + status - 1u;
 }
 InterlockedAdd(stops[slot], 1u);
 }
+";
 
+/// What both entries use after the program: the launch, and an export
+/// slot's fields and dwords (the one lane's).
+const DRAW_HELPERS: &str = "
 // The state as the draw launches the wave: the launch block's scalar head
 // (`launch`, declared with `memory`), zero elsewhere, EXEC the one lane.
 void begin()

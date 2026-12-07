@@ -34,11 +34,16 @@
 //! state and lane loops of the one lane, and it stops where the
 //! interpreter refuses such a wave (`anaconda_wave::launch`).
 //!
+//! [`lower_compute`] gives the wave form of a compute program, whose waves
+//! are given writable memory: its stores and atomics are lowered, and
+//! [`Lowered::compute_waves`] runs a pass of its groups.
+//!
 //! [`container::read`] gives the program of a shader as the title hands it
 //! to pipeline creation.
 
 #![deny(missing_docs)]
 
+mod compute;
 pub mod container;
 mod draw;
 mod emit;
@@ -53,6 +58,9 @@ mod survey;
 pub use anaconda_wave::export::ColourFormat;
 pub use anaconda_wave::image::ImageSite;
 pub use anaconda_wave::mesh::GROUP_WAVES;
+pub use compute::{
+    lower_compute, COMPUTE_STOPS, WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY_REGISTER,
+};
 pub use draw::{
     draw_stop_names, fourth_barycentrics, rectangle, triangle, ColourTarget, DrawError, DrawStop,
     Launch, Linkage, PixelLaunch, Setup, BARYCENTRICS, GEOMETRY_PROFILE, GEOMETRY_STOPS,
@@ -85,7 +93,7 @@ use anaconda_wave::memory::{
 };
 use anaconda_wave::scalar::{FIELD_OFFSET, FIELD_WIDTH_BITS, FIELD_WIDTH_SHIFT, NOT_FOUND};
 use anaconda_wave::{Error, HALF_LANES, LANES, QUAD_LANES};
-use emit::{Emitter, INDEXED_REFUSALS, NO_LANE};
+use emit::{Emitter, INDEXED_REFUSALS, NO_LANE, PLACES};
 use input::{InputRecord, InputRefusal};
 use state::{Status, AT, EXEC, LAUNCH_REGION, LAUNCH_REGION1, SCC, STATUS, STEPS, VCC};
 use std::collections::BTreeMap;
@@ -150,7 +158,11 @@ pub struct Lowered {
     /// `StructuredBuffer<uint> memory1 : register(t3)`
     /// ([`MEMORY1_REGISTER`]), a second region's dwords, which the tail
     /// gives 0 dwords when there is none; thread `x` of a dispatch runs
-    /// wave `x`.
+    /// wave `x`. A program lowered with writable memory
+    /// ([`lower_compute`]) binds the two regions as
+    /// `RWByteAddressBuffer memory` and `memory1` at UAV registers
+    /// [`WRITABLE_MEMORY_REGISTER`] and [`WRITABLE_MEMORY1_REGISTER`]
+    /// instead, and writes them.
     pub hlsl: String,
     /// Where the shader keeps a wave's registers.
     pub layout: Layout,
@@ -170,6 +182,8 @@ pub struct Lowered {
     fetches: bool,
     /// Where the T# of the image the program samples is loaded from.
     image: Option<ImageSite>,
+    /// Whether the waves were given writable memory ([`lower_compute`]).
+    writable: bool,
     step_limit: u32,
 }
 
@@ -359,6 +373,9 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     ] {
         let _ = writeln!(text, "static const uint {name} = {value}u;");
     }
+    for (name, value) in PLACES {
+        let _ = writeln!(text, "static const uint {name} = {value}u;");
+    }
     text += &float_constants();
     text += &emit::typed_constants();
     let mut program = String::from(PRELUDE);
@@ -386,8 +403,9 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     }
     program += RUN_END;
 
+    let memory = memory_state(emitter.writable);
     Lowered {
-        hlsl: indented(&(text.clone() + COMPUTE_STATE + &program + COMPUTE_MAIN)),
+        hlsl: indented(&(text.clone() + COMPUTE_STATE + &memory + &program + COMPUTE_MAIN)),
         head: text,
         program,
         layout,
@@ -396,9 +414,40 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         approximate: emitter.approximate,
         fetches: emitter.fetches,
         image: emitter.image_site,
+        writable: emitter.writable,
         step_limit,
     }
 }
+
+/// The memory regions' declarations and readers, before the program:
+/// read-only ([`READ_MEMORY`]) or, for waves given writable memory,
+/// [`compute::written_memory`].
+fn memory_state(writable: bool) -> String {
+    if writable {
+        compute::written_memory()
+    } else {
+        READ_MEMORY.to_string()
+    }
+}
+
+/// The two memory regions of every entry but a compute program's,
+/// read-only, and their dword readers (prelude.hlsl's `mem_dword`).
+pub(crate) const READ_MEMORY: &str = "
+// The dwords of the first memory region every wave is given.
+StructuredBuffer<uint> memory : register(t0);
+// The dwords of the second region, as `memory`.
+StructuredBuffer<uint> memory1 : register(t3);
+
+uint memory_load(uint index)
+{
+return memory[index];
+}
+
+uint memory1_load(uint index)
+{
+return memory1[index];
+}
+";
 
 /// The constants [`FLOAT`] reads: the float relations and the float
 /// refusals, each refusal numbered by its place in `float::REFUSALS`.
@@ -1151,9 +1200,11 @@ mod tests {
         assert!(hlsl.contains("region_index(LAUNCH_REGION, address)"));
         assert!(hlsl.contains("region_index(LAUNCH_REGION1, address)"));
         assert!(
-            hlsl.contains("first.y != 0u ? memory[first.x] : memory1[second.x]"),
+            hlsl.contains("first.y != 0u ? memory_load(first.x) : memory1_load(second.x)"),
             "no header in t0 or t3, and the first region first"
         );
+        assert!(hlsl.contains("return memory[index];"));
+        assert!(hlsl.contains("return memory1[index];"));
         // The draw entries declare the block once, with the prelude.
         let vertex = lower_lane(&[ENDPGM], STEP_LIMIT)
             .vertex(&Launch::default())
@@ -1197,8 +1248,9 @@ mod tests {
     }
 
     /// The text of a lowering that is the program's own: the shader less
-    /// its prelude and the helper lanes' constants, which every lowering
-    /// has (§11.2) and the prelude reads.
+    /// its prelude, the helper lanes' constants (§11.2) and the write
+    /// places' (compute replay plan C2), which every lowering has and the
+    /// prelude reads.
     fn own_text(lowered: &Lowered) -> String {
         let program = lowered
             .program
@@ -1207,7 +1259,7 @@ mod tests {
         let head = lowered
             .head
             .lines()
-            .filter(|line| !line.contains(" HELPERS_"));
+            .filter(|line| !line.contains(" HELPERS_") && !line.contains(" PLACE_"));
         head.map(|line| format!("{line}\n")).collect::<String>() + program
     }
 

@@ -11,19 +11,21 @@
 
 // Where the wave's state is (`ld`, `st`) comes before this text: a buffer
 // of waves for the compute entry, the invocation's own array for a draw's.
+// So do the two memory regions every wave is given, `memory` and
+// `memory1`, and their dword readers `memory_load` and `memory1_load`:
+// read-only for every entry but a compute program's, which writes them
+// (lib.rs, READ_MEMORY and WRITTEN_MEMORY). Each holds its region's dwords
+// raw (see state.rs, memory_image), so a buffer placed over title memory
+// can be bound.
 //
-// The dwords of the first memory region every wave is given, raw (see
-// state.rs, memory_image): a buffer placed over title memory can be bound.
-StructuredBuffer<uint> memory : register(t0);
 // The launch block (see state.rs, Layout::launch): the scalar head a draw
 // launches its wave with, then the tail, which starts with the first
 // region's header at LAUNCH_REGION: its base address as a pair, its dwords'
 // count. The second region's header, shaped the same, is at LAUNCH_REGION1.
 StructuredBuffer<uint> launch : register(t1);
-// The dwords of the second region, raw, as `memory`: the title region of a
-// draw's first descriptor table, whose handle a launch SGPR holds. Its
-// header's count is 0 when a wave is given no second region.
-StructuredBuffer<uint> memory1 : register(t3);
+// The second region, `memory1`, is the title region of a draw's first
+// descriptor table, whose handle a launch SGPR holds. Its header's count
+// is 0 when a wave is given no second region.
 
 // The destination's new value by lane, held until every lane has read.
 static uint lane_result[HELD];
@@ -150,9 +152,20 @@ uint2 mem_dword(uint2 address)
     // A root view has no bounds, and the compiler may run both sides of a
     // branch, so each read stays inside its region (index 0 when not
     // given).
-    uint value = first.y != 0u ? memory[first.x] : memory1[second.x];
+    uint value = first.y != 0u ? memory_load(first.x) : memory1_load(second.x);
     bool given = (first.y | second.y) != 0u;
     return given ? uint2(value, 1u) : uint2(0u, 0u);
+}
+
+// Where a write puts the dword at `address`: x its index in its region and
+// y the region, PLACE_FIRST or PLACE_SECOND (the first when both give it,
+// as mem_dword reads it), or y PLACE_NOT_GIVEN.
+uint2 mem_place(uint2 address)
+{
+    uint2 first = region_index(LAUNCH_REGION, address);
+    uint2 second = region_index(LAUNCH_REGION1, address);
+    uint2 place = second.y != 0u ? uint2(second.x, PLACE_SECOND) : uint2(0u, PLACE_NOT_GIVEN);
+    return first.y != 0u ? uint2(first.x, PLACE_FIRST) : place;
 }
 
 // Whether the `bytes` bytes at byte `at` (a pair) of buffer `buffer`
@@ -178,6 +191,14 @@ uint2 buffer_dword(uint4 buffer, uint2 at)
 {
     uint2 loaded = mem_dword(byte_address(buffer.xy, at));
     return buffer_holds(buffer, at, DWORD_BYTES) ? loaded : uint2(0u, 0u);
+}
+
+// Where a write puts the dword at byte `at` (a pair) of buffer `buffer`
+// (buffer_shape's form): mem_place's, PLACE_NOT_GIVEN past the bound.
+uint2 buffer_place(uint4 buffer, uint2 at)
+{
+    uint2 place = mem_place(byte_address(buffer.xy, at));
+    return buffer_holds(buffer, at, DWORD_BYTES) ? place : uint2(0u, PLACE_NOT_GIVEN);
 }
 
 // Why an indexed lane load does not read through the descriptor at SGPR
@@ -216,6 +237,33 @@ uint2 times_stride(uint a, uint stride)
 static const uint LOADED_SELECTS_ONE = 2u;
 static const uint LOADED_STRADDLES = 3u;
 
+// How indexed_at finds a dword: in range, out of range, or (OOB_SELECT 3)
+// out of range and straddling num_records bytes.
+static const uint RANGE_IN = 0u;
+static const uint RANGE_OUT = 1u;
+static const uint RANGE_STRADDLES = 2u;
+
+// The dword at byte `offset` (a pair) of record `index` of the buffer at
+// SGPR `first`: its address as xy, and z RANGE_IN, RANGE_OUT or
+// RANGE_STRADDLES (anaconda_wave::memory::Indexed::dword). A load and a
+// write both place a dword by this.
+uint3 indexed_at(uint first, uint index, uint2 offset)
+{
+    uint high = ld(first + 1u);
+    uint stride = (high >> STRIDE_SHIFT) & STRIDE_BITS;
+    uint records = ld(first + 2u);
+    uint mode = (ld(first + 3u) & OOB_SELECT_BITS) >> OOB_SELECT_SHIFT;
+    bool past_stride = offset.y != 0u || offset.x >= stride;
+    bool past_bytes = offset.y != 0u || offset.x > records || records - offset.x < DWORD_BYTES;
+    bool out_of_range = mode == OOB_SELECT_RAW ? past_bytes
+        : index >= records || (mode == OOB_SELECT_WITH_OFFSET && past_stride);
+    uint2 at = add_pair(times_stride(index, stride), offset.x);
+    at.y += offset.y;
+    bool straddles = mode == OOB_SELECT_RAW && offset.y == 0u && offset.x < records;
+    uint range = !out_of_range ? RANGE_IN : straddles ? RANGE_STRADDLES : RANGE_OUT;
+    return uint3(byte_address(uint2(ld(first), high & BASE_HIGH), at), range);
+}
+
 // Dword `i` of an indexed lane load, at byte `offset` (a pair) of record
 // `index` of the buffer at SGPR `first`: y 1 when it is read, 0 when the
 // memory does not give it, LOADED_STRADDLES or LOADED_SELECTS_ONE when it
@@ -223,22 +271,22 @@ static const uint LOADED_STRADDLES = 3u;
 // (anaconda_wave::memory::Indexed).
 uint2 indexed_dword(uint first, uint index, uint2 offset, uint i)
 {
-    uint high = ld(first + 1u);
-    uint stride = (high >> STRIDE_SHIFT) & STRIDE_BITS;
-    uint records = ld(first + 2u);
-    uint format = ld(first + 3u);
-    uint mode = (format & OOB_SELECT_BITS) >> OOB_SELECT_SHIFT;
-    bool past_stride = offset.y != 0u || offset.x >= stride;
-    bool past_bytes = offset.y != 0u || offset.x > records || records - offset.x < DWORD_BYTES;
-    bool out_of_range = mode == OOB_SELECT_RAW ? past_bytes
-        : index >= records || (mode == OOB_SELECT_WITH_OFFSET && past_stride);
-    uint2 at = add_pair(times_stride(index, stride), offset.x);
-    at.y += offset.y;
-    uint2 loaded = buffer_dword(uint4(ld(first), high & BASE_HIGH, 1u, 0u), at);
-    bool straddles = mode == OOB_SELECT_RAW && offset.y == 0u && offset.x < records;
-    bool one = ((format >> (i * SELECT_BITS)) & SELECT_MASK) == SELECT_ONE;
-    uint refused_y = straddles ? LOADED_STRADDLES : one ? LOADED_SELECTS_ONE : 1u;
-    return out_of_range ? uint2(0u, refused_y) : loaded;
+    uint3 at = indexed_at(first, index, offset);
+    uint2 loaded = mem_dword(at.xy);
+    bool one = ((ld(first + 3u) >> (i * SELECT_BITS)) & SELECT_MASK) == SELECT_ONE;
+    uint refused_y = at.z == RANGE_STRADDLES ? LOADED_STRADDLES : one ? LOADED_SELECTS_ONE : 1u;
+    return at.z == RANGE_IN ? loaded : uint2(0u, refused_y);
+}
+
+// Where a write puts the dword at byte `offset` (a pair) of record `index`
+// of the buffer at SGPR `first`: mem_place's when in range, else y
+// PLACE_DROPPED (not written) or PLACE_STRADDLES (refused).
+uint2 indexed_place(uint first, uint index, uint2 offset)
+{
+    uint3 at = indexed_at(first, index, offset);
+    uint2 place = mem_place(at.xy);
+    uint2 outside = uint2(0u, at.z == RANGE_STRADDLES ? PLACE_STRADDLES : PLACE_DROPPED);
+    return at.z == RANGE_IN ? place : outside;
 }
 
 // A typed format's facts (lib.rs, `typed_facts`; TYPED_FACTS by

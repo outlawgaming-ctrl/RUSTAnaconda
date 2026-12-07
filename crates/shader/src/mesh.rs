@@ -6,7 +6,7 @@
 
 use crate::draw::{exports, stage_fields, FIRST_REASON_SLOT, STEP_LIMIT_SLOT};
 use crate::state::{
-    ExportFlags, ExportSlot, Slot, Status, ALLOC, ALLOC_SENT, LAUNCH_MESH_GROUP, SLOTS, STATUS,
+    ExportFlags, ExportSlot, Slot, Status, ALLOC, ALLOC_SENT, LAUNCH_FIRST_GROUP, SLOTS, STATUS,
 };
 use crate::{draw_stop_names, indented, DrawError, Lowered, Stop, PARAMETERS_OUT, VERTEX_STOPS};
 use anaconda_rdna::{EXP_PARAM_FIRST, EXP_POS_FIRST, EXP_PRIM};
@@ -127,7 +127,7 @@ impl Lowered {
         let mut text = self.head.clone();
         for (name, value) in [
             ("LAUNCH_DWORDS", SLOTS as u32),
-            ("LAUNCH_MESH_GROUP", LAUNCH_MESH_GROUP as u32),
+            ("LAUNCH_FIRST_GROUP", LAUNCH_FIRST_GROUP as u32),
             ("GROUP_WAVES", GROUP_WAVES as u32),
             ("GROUP_THREADS", GROUP_THREADS as u32),
             ("WAVE_SGPR", WAVE_SGPR as u32),
@@ -139,6 +139,7 @@ impl Lowered {
             let _ = writeln!(text, "static const uint {name} = {value}u;");
         }
         text += crate::COMPUTE_STATE;
+        text += crate::READ_MEMORY;
         text += &self.program;
         text += "
 [numthreads(1, 1, 1)]
@@ -155,7 +156,7 @@ for (uint j = LAUNCH_DWORDS; j < WAVE_DWORDS; j++)
 {
 st(j, 0u);
 }
-uint group = launch[LAUNCH_MESH_GROUP] + wave.x / GROUP_WAVES;
+uint group = launch[LAUNCH_FIRST_GROUP] + wave.x / GROUP_WAVES;
 uint in_group = wave.x % GROUP_WAVES;
 st(EXEC, LAUNCH_EXEC_LOW);
 st(EXEC + 1u, LAUNCH_EXEC_HIGH);
@@ -179,8 +180,13 @@ st({first}u + lane, thread + lane);
 }
 
 /// Refuses a program not lowered for whole waves: a mesh group's waves
-/// are launched with every lane.
+/// are launched with every lane. A program lowered with writable memory
+/// ([`lower_compute`](crate::lower_compute)) is refused too: a mesh
+/// wave's memory is read-only, so its stores stop by name.
 fn whole_waves(lowered: &Lowered) -> Result<(), DrawError> {
+    if lowered.writable {
+        return Err(DrawError::Writable);
+    }
     match lowered.layout.lanes() {
         LANES => Ok(()),
         lanes => Err(DrawError::NotWholeWave(lanes)),

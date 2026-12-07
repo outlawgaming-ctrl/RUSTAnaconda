@@ -193,17 +193,23 @@ pub(crate) const LAUNCH_REGION1: usize = LAUNCH_IMAGE + IMAGE_DWORDS;
 /// The SRV register (`t3`) of `memory1`, the second region's dwords; t2 is
 /// the sampled image's (`IMAGE_REGISTER`).
 pub const MEMORY1_REGISTER: u8 = 3;
-/// Then the number of the first mesh group a mesh pass runs
-/// (docs/shader-draw-form.md §12.3): its compute entry's thread `x` runs
-/// wave `x % 2` of group `first + x / 2` ([`Lowered::mesh_waves`](crate::Lowered::mesh_waves)).
+/// Then the number of the first group a mesh or compute pass runs: a
+/// mesh pass's compute entry's thread `x` runs wave `x % 2` of group
+/// `first + x / 2` ([`Lowered::mesh_waves`](crate::Lowered::mesh_waves),
+/// docs/shader-draw-form.md §12.3), a compute pass's runs group
+/// `first + x` ([`Lowered::compute_waves`](crate::Lowered::compute_waves)).
 /// 0 for every other draw or dispatch. After the second region's header,
 /// so the offsets before it did not move.
-pub(crate) const LAUNCH_MESH_GROUP: usize = LAUNCH_REGION1 + REGION_DWORDS;
+pub(crate) const LAUNCH_FIRST_GROUP: usize = LAUNCH_REGION1 + REGION_DWORDS;
+/// Then the SGPR a compute pass's waves are given their group's number in
+/// (`anaconda_wave::compute::launch`); 0 for every other draw or dispatch,
+/// which reads no such number.
+pub(crate) const LAUNCH_GROUP_SGPR: usize = LAUNCH_FIRST_GROUP + 1;
 /// Where the rest of the tail starts: the given bits of the program's
 /// scalar-load sites, one bit a site and 32 to a dword, then each site's
 /// dwords in site order (shader resources plan D1). No program has sites
 /// yet, so today the block ends here.
-pub(crate) const LAUNCH_SITES: usize = LAUNCH_MESH_GROUP + 1;
+pub(crate) const LAUNCH_SITES: usize = LAUNCH_GROUP_SGPR + 1;
 
 /// The memory region a draw or dispatch reads as `memory` (t0): what the
 /// launch block's tail says of it. The binding itself holds the region's
@@ -513,7 +519,7 @@ impl Layout {
     /// all zero with no buffer, then the image header ([`LAUNCH_IMAGE`]),
     /// the size its base level's, all zero with no image, then the second
     /// region's header ([`LAUNCH_REGION1`]), [`Region::NONE`] for none,
-    /// then the first mesh group ([`LAUNCH_MESH_GROUP`]), 0: a mesh pass's
+    /// then the first mesh group ([`LAUNCH_FIRST_GROUP`]), 0: a mesh pass's
     /// block is [`mesh_launch`](Layout::mesh_launch)'s. This is the only
     /// filler of the block. The compute entry reads only
     /// the tail: its waves' registers come from `waves`.
@@ -544,7 +550,8 @@ impl Layout {
             header
         }));
         block.extend(region1.header());
-        block.push(0);
+        // No pass's first group, nor a compute group's SGPR.
+        block.extend([0, 0]);
         debug_assert_eq!(block.len(), LAUNCH_SITES, "no sites yet");
         block
     }
@@ -552,7 +559,7 @@ impl Layout {
     /// The launch block of a mesh pass whose first group is `first_group`
     /// (docs/shader-draw-form.md §12.3): [`launch`](Layout::launch)'s with
     /// no vertex buffer, the T# `image` the pass's pixel entry samples, if
-    /// any, and `first_group` at [`LAUNCH_MESH_GROUP`]. Its head is what
+    /// any, and `first_group` at [`LAUNCH_FIRST_GROUP`]. Its head is what
     /// every wave of the pass is launched with before its place in its
     /// group is set; the waves read no image (a program that samples has
     /// no compute entry, [`Lowered::mesh_waves`](crate::Lowered::mesh_waves)).
@@ -564,7 +571,34 @@ impl Layout {
         first_group: u32,
     ) -> Vec<u32> {
         let mut block = self.launch(wave, regions, None, image);
-        block[LAUNCH_MESH_GROUP] = first_group;
+        block[LAUNCH_FIRST_GROUP] = first_group;
+        block
+    }
+
+    /// The launch block of a compute pass whose first group is
+    /// `first_group` and whose waves take their group's number in
+    /// `s[group_sgpr]` ([`Lowered::compute_waves`](crate::Lowered::compute_waves)):
+    /// [`launch`](Layout::launch)'s with no vertex buffer and no image,
+    /// `first_group` at [`LAUNCH_FIRST_GROUP`] and `group_sgpr` at
+    /// [`LAUNCH_GROUP_SGPR`]. Its head is what every wave of the pass is
+    /// launched with before its numbers are set
+    /// (`anaconda_wave::compute::launch`).
+    ///
+    /// Panics when `group_sgpr` is not an SGPR, as that launch does.
+    pub fn compute_launch(
+        &self,
+        wave: &Wave64,
+        regions: [Region; 2],
+        first_group: u32,
+        group_sgpr: u8,
+    ) -> Vec<u32> {
+        assert!(
+            usize::from(group_sgpr) < SGPRS,
+            "s{group_sgpr} is not an SGPR"
+        );
+        let mut block = self.launch(wave, regions, None, None);
+        block[LAUNCH_FIRST_GROUP] = first_group;
+        block[LAUNCH_GROUP_SGPR] = group_sgpr.into();
         block
     }
 
@@ -862,7 +896,7 @@ mod tests {
             "no image"
         );
         assert_eq!(
-            block[LAUNCH_REGION1..LAUNCH_MESH_GROUP],
+            block[LAUNCH_REGION1..LAUNCH_FIRST_GROUP],
             [0; REGION_DWORDS],
             "no second region"
         );
@@ -906,15 +940,20 @@ mod tests {
             "the first region is still at its place"
         );
         assert_eq!(
-            block[LAUNCH_REGION1..LAUNCH_MESH_GROUP],
+            block[LAUNCH_REGION1..LAUNCH_FIRST_GROUP],
             [0x2f2f_0000, 1, 0x80]
         );
-        assert_eq!(block[LAUNCH_MESH_GROUP], 0, "not a mesh pass");
+        assert_eq!(block[LAUNCH_FIRST_GROUP], 0, "not a mesh pass");
+        assert_eq!(block[LAUNCH_GROUP_SGPR], 0, "not a compute pass");
+        let compute = layout.compute_launch(&wave, [region, second], 9, 12);
+        assert_eq!(compute.len(), LAUNCH_SITES);
+        assert_eq!(compute[..LAUNCH_FIRST_GROUP], block[..LAUNCH_FIRST_GROUP]);
+        assert_eq!(compute[LAUNCH_FIRST_GROUP..], [9, 12]);
         // A mesh pass's block: the same, with its first group.
         let mesh = layout.mesh_launch(&wave, [region, second], None, 7);
         assert_eq!(mesh.len(), LAUNCH_SITES);
-        assert_eq!(mesh[..LAUNCH_MESH_GROUP], block[..LAUNCH_MESH_GROUP]);
-        assert_eq!(mesh[LAUNCH_MESH_GROUP], 7);
+        assert_eq!(mesh[..LAUNCH_FIRST_GROUP], block[..LAUNCH_FIRST_GROUP]);
+        assert_eq!(mesh[LAUNCH_FIRST_GROUP], 7);
         // The binding holds the dwords alone, at index 0.
         assert_eq!(memory_image(&wave.memory), [7, 8, 9]);
         let empty = Memory {
@@ -959,7 +998,7 @@ mod tests {
             "no image"
         );
         assert_eq!(
-            block[LAUNCH_REGION1..LAUNCH_MESH_GROUP],
+            block[LAUNCH_REGION1..LAUNCH_FIRST_GROUP],
             [0; REGION_DWORDS],
             "no second region"
         );
@@ -981,8 +1020,8 @@ mod tests {
         let regions = [region, Region::NONE];
         let draw = draw_launch(&sgprs, 10, regions, None, None);
         let pass = mesh_pass_launch(&sgprs, 10, regions, None, 64);
-        assert_eq!(pass[..LAUNCH_MESH_GROUP], draw[..LAUNCH_MESH_GROUP]);
-        assert_eq!(pass[LAUNCH_MESH_GROUP], 64);
+        assert_eq!(pass[..LAUNCH_FIRST_GROUP], draw[..LAUNCH_FIRST_GROUP]);
+        assert_eq!(pass[LAUNCH_FIRST_GROUP], 64);
         // The pixel entry of the pass samples the image the block names.
         let t = Texture {
             base: 0x12_3456_7a00,
