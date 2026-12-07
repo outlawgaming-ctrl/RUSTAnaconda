@@ -909,14 +909,16 @@ extern "win64" fn create_descriptor_heap(
         desc.address,
         desc.bytes
     );
-    HEAPS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(view::HeapSpan {
+    remember_heap(
+        &mut HEAPS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        view::HeapSpan {
             start,
             count,
-            increment: increment(heap_type),
-        });
+            increment: descriptor_bytes(heap_type),
+        },
+    );
     let heap: &'static Heap = Box::leak(Box::new(Heap {
         object: Object::new(&VTABLES[HEAP_KIND]),
         desc: desc.desc,
@@ -930,9 +932,24 @@ extern "win64" fn create_descriptor_heap(
 /// Each descriptor heap made: its start, descriptor count and bytes a
 /// descriptor, so a logged descriptor handle can be named by its heap and
 /// index (compute replay plan E).
-// shortcut: a list for the process, as heaps are never freed; a run makes
-// a few, so a scan is enough.
+// shortcut: a list for the process, scanned, capped at HEAPS_KEPT; enough
+// for the evidence logs, replace by the heap objects once views are served
+// (compute replay plan D).
 static HEAPS: Mutex<Vec<view::HeapSpan>> = Mutex::new(Vec::new());
+
+/// The most heaps [`HEAPS`] keeps; past it the oldest is dropped.
+const HEAPS_KEPT: usize = 256;
+
+/// Keeps `span` in `heaps`: a heap made again at the same start (title
+/// memory reused) replaces the old one, and past [`HEAPS_KEPT`] the oldest
+/// goes.
+fn remember_heap(heaps: &mut Vec<view::HeapSpan>, span: view::HeapSpan) {
+    heaps.retain(|heap| heap.start != span.start);
+    if heaps.len() >= HEAPS_KEPT {
+        heaps.remove(0);
+    }
+    heaps.push(span);
+}
 
 /// The heap start and descriptor index of `handle` in a heap made here.
 fn heap_slot(handle: u64) -> Option<(u64, u64)> {
@@ -1863,15 +1880,23 @@ extern "win64" fn get_descriptor_handle_increment_size(
     increment(heap_type)
 }
 
-/// Bytes per descriptor of `heap_type`.
+/// Bytes per descriptor of `heap_type`, counting `GraphicsNotServed` for
+/// a heap type other than views and samplers.
 fn increment(heap_type: u32) -> u32 {
-    const SAMPLER: u32 = 1;
-    if heap_type == SAMPLER {
+    if heap_type != 0 && heap_type != SAMPLER_HEAP {
+        with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+    }
+    descriptor_bytes(heap_type)
+}
+
+/// The sampler descriptor heap type.
+const SAMPLER_HEAP: u32 = 1;
+
+/// Bytes per descriptor of `heap_type`, counting nothing: for logging.
+fn descriptor_bytes(heap_type: u32) -> u32 {
+    if heap_type == SAMPLER_HEAP {
         16
     } else {
-        if heap_type != 0 {
-            with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
-        }
         32
     }
 }
@@ -2112,6 +2137,26 @@ pub(crate) fn serve<'a>(table: &mut HostTable, dlls: impl IntoIterator<Item = &'
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_heap_made_again_at_its_start_replaces_the_old_and_the_list_is_capped() {
+        let span = |start, increment| view::HeapSpan {
+            start,
+            count: 4,
+            increment,
+        };
+        let mut heaps = Vec::new();
+        remember_heap(&mut heaps, span(0x1000, 32));
+        remember_heap(&mut heaps, span(0x1000, 16));
+        assert_eq!(heaps, [span(0x1000, 16)], "reused memory, newest kept");
+        assert_eq!(view::slot_in(&heaps, 0x1030), Some((0x1000, 3)));
+        for start in 0..HEAPS_KEPT as u64 {
+            remember_heap(&mut heaps, span(0x10_0000 + start * 0x100, 32));
+        }
+        assert_eq!(heaps.len(), HEAPS_KEPT);
+        assert!(!heaps.contains(&span(0x1000, 16)), "the oldest went");
+        assert_eq!((descriptor_bytes(1), descriptor_bytes(2)), (16, 32));
+    }
 
     pub(super) type Method = extern "win64" fn(
         *const Object,

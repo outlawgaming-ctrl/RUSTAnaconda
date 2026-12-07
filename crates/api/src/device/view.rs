@@ -296,10 +296,10 @@ pub(super) struct HeapSpan {
     pub(super) increment: u32,
 }
 
-/// The start of the heap in `heaps` that holds `handle`, and the index of
+/// The start of the newest heap in `heaps` that holds `handle`, and the index of
 /// the descriptor it falls in.
 pub(super) fn slot_in(heaps: &[HeapSpan], handle: u64) -> Option<(u64, u64)> {
-    heaps.iter().find_map(|heap| {
+    heaps.iter().rev().find_map(|heap| {
         let increment = u64::from(heap.increment).max(1);
         let offset = handle.checked_sub(heap.start)?;
         let index = offset / increment;
