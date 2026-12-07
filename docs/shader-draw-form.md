@@ -2185,7 +2185,7 @@ bilinear when the footprint is isotropic), wrap or clamp per axis.
 
 ## 12. Mesh shaders: the primitive shader record
 
-Status: design, with steps 1 to 4 built. [design.md](design.md) §3 and §5 step 5.
+Status: design, with steps 1 to 4 and 6 built. [design.md](design.md) §3 and §5 step 5.
 
 ### 12.1 What the code is
 
@@ -2307,7 +2307,7 @@ compute, and drawn from what the waves exported.
    refusing in order: no described mesh pipeline bound
    (`MeshNotBound`), undescribed (`MeshUndescribed`), `y` or `z` not 1
    (`MeshGroups`), then the draw's own state and binding reasons. An
-   indirect dispatch stays refused (`MeshIndirect`, step 6); `MeshDispatch` is left for a
+   indirect dispatch is made as step 6 says; `MeshDispatch` is left for a
    described pipeline the host makes no mesh draw for. On the host,
    the compute entry is compiled (`cs_5_0`) through the draw pipelines'
    cache and aside workers and made over the wave form's root signature
@@ -2357,4 +2357,42 @@ compute, and drawn from what the waves exported.
    target. The corpus's typed programs (seven of them build their own
    descriptor and run whole on some world) are compared lane by lane on
    WARP in Windows CI only, not run here. Not run in the game.
-6. Indirect mesh dispatches: where their group counts come from.
+6. Built. An indirect mesh dispatch (slot 61 with one mesh argument) is
+   made as a direct one is, from group counts the queue reads on the CPU
+   when its list is executed: the three dwords x, y, z at the argument's
+   offset in the argument buffer's memory, read after the execute's CPU
+   buffer copies and kept with the recording for replay, which hands
+   `decode_mesh` the counts and so shares the direct path whole. The host
+   needs the count on the CPU (passes, launch blocks, instances), so there
+   is no host `ExecuteIndirect`. Nothing served shows that the CPU wrote a
+   count: write watching is not wired, and a buffer needs no barrier to be
+   written by another list. One direction is shown: a buffer barrier record
+   that gives a buffer unordered access, or a list copy from such a buffer,
+   marks it GPU-written for the run, and a dispatch whose argument buffer
+   is marked is refused (`MeshIndirectGpuWritten`), since no compute
+   dispatch is replayed to write it. The mark is set when the barrier or
+   copy is recorded and checked when the dispatch's list is executed. Every
+   other count is used, and each draw made from one counts
+   `Hatch::MeshIndirectAssumed` (the read's time, the argument's layout,
+   and that the GPU does not write it), until GPU-written memory is tracked
+   and compute is replayed (design.md §5 step 6). Refused by name, in
+   order: no count read (`MeshIndirect`: the bytes are outside the buffer
+   or unreadable), GPU-written, a count of 0 in x, y or z
+   (`MeshIndirectEmpty`: nothing is drawn either way, and it is also what
+   an unwritten count reads as, so it is counted with the dropped draws), a
+   count over `DISPATCH_GROUPS_MAX` (`MeshIndirectRange`), then a direct
+   dispatch's reasons, `y` or `z` not 1 (`MeshGroups`) among them. The
+   first 16 reads log their address, dwords and mark. `anaconda-d3d12`
+   asserts the unordered access bit and the buffer record's access offsets
+   against the SDK at build time; that the console uses the PC's bit is not
+   shown by a run. Not handled: a count written by a slot 71 value write or
+   slot 72 signal of the same submit (the queue makes those after the
+   replay), a count written by a copy of a form slot 15 does not serve, a
+   command signature stride other than 12. Proof: compiled and unit tested
+   (the count rule, the barrier mark and the copy that carries it, the
+   queue's read after the copies and again at each execute, replay's lookup
+   by command index and its shared decode), each guard test seen failing
+   with its step removed; the WARP resolver test draws an indirect
+   dispatch's groups as the direct one's, type-checked for a Windows target
+   and left to Windows CI. Not run in the game; the read's cost (run 219:
+   about 17,000 a second) not measured.

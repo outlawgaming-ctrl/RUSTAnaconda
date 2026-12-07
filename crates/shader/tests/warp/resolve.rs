@@ -741,6 +741,16 @@ fn a_draw_fetches_its_vertices_from_its_buffer_and_refuses_another_region() {
 /// root view 0 at `address` and every piece of state its draw needs, and
 /// dispatches `groups` mesh groups.
 fn mesh_list(address: u64, groups: u32) -> Recording {
+    let dispatch = Command::DispatchMesh {
+        x: groups,
+        y: 1,
+        z: 1,
+    };
+    mesh_list_ending(address, dispatch)
+}
+
+/// As [`mesh_list`], ending with the mesh `dispatch`.
+fn mesh_list_ending(address: u64, dispatch: Command) -> Recording {
     let mut r = Recording::new();
     let side = SIDE as f32;
     let scissor: Vec<u8> = [0, 0, SIDE as i32, SIDE as i32]
@@ -771,11 +781,7 @@ fn mesh_list(address: u64, groups: u32) -> Recording {
             kind: Some(Descriptor::Srv),
         },
         bound_render_target(&mut r, HANDLE, FLOAT4, RESOURCE),
-        Command::DispatchMesh {
-            x: groups,
-            y: 1,
-            z: 1,
-        },
+        dispatch,
     ];
     for command in commands {
         r.push(command);
@@ -788,7 +794,11 @@ fn mesh_list(address: u64, groups: u32) -> Recording {
 /// in and draws, through its assembly entry, the triangles
 /// `anaconda_wave::mesh::assemble` gives for its groups, into the host
 /// target; it counts `Hatch::MeshLaunchAssumed`. Groups 0 to 4 ask for
-/// nothing (their count dwords are zero) and draw nothing.
+/// nothing (their count dwords are zero) and draw nothing. An indirect
+/// dispatch whose counts the queue read as the same groups draws the same
+/// pixels, and counts `Hatch::MeshIndirectAssumed` too
+/// (docs/shader-draw-form.md §12.4 step 6); one with no read stays
+/// refused.
 #[test]
 fn a_mesh_dispatch_through_the_resolver_draws_its_groups_triangles() {
     let _turn = turn();
@@ -829,13 +839,25 @@ fn a_mesh_dispatch_through_the_resolver_draws_its_groups_triangles() {
     let inside = triangles_drawn(&pixels, SIDE, &list, clear);
     assert!(inside.iter().all(|n| *n > 0), "{inside:?}");
 
-    // An indirect mesh dispatch stays refused, by name.
-    let mut indirect = mesh_list(title.host as u64, 1);
-    indirect.push(Command::DispatchMeshIndirect {
+    // An indirect mesh dispatch with no count read stays refused, by name.
+    let indirect = Command::DispatchMeshIndirect {
         arguments: 0,
         offset: 0,
-    });
-    let executed = title.execute(&indirect);
+    };
+    let mut unread = mesh_list(title.host as u64, 1);
+    unread.push(indirect);
+    let executed = title.execute(&unread);
     assert_eq!(executed.draws_made, 1);
     assert_eq!(executed.draws_refused.of(Unresolved::MeshIndirect), 1);
+
+    // With the queue's read of the same groups, it draws as the direct one.
+    let mut read = mesh_list_ending(title.host as u64, indirect);
+    let index = read.commands().len() - 1;
+    read.set_mesh_groups(vec![(index, Ok([FIRST_GROUP + GROUPS, 1, 1]))]);
+    let executed = title.execute(&read);
+    assert_eq!(executed.draws_made, 1);
+    assert_eq!(executed.draws_refused.total(), 0);
+    assert_eq!(executed.draws_mesh_launch_assumed, 1);
+    assert_eq!(executed.draws_mesh_indirect_assumed, 1);
+    assert_eq!(Readback::of(&gpu, &target), pixels);
 }
