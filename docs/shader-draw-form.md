@@ -2362,7 +2362,9 @@ compute, and drawn from what the waves exported.
    target. The corpus's typed programs (seven of them build their own
    descriptor and run whole on some world) are compared lane by lane on
    WARP in Windows CI only, not run here. Not run in the game.
-6. Built. An indirect mesh dispatch (slot 61 with one mesh argument) is
+6. Built, then rewritten by step 12 (the counts are now read in command
+   order, and a GPU-written buffer is read when fresh). An indirect mesh
+   dispatch (slot 61 with one mesh argument) is
    made as a direct one is, from group counts the queue reads on the CPU
    when its list is executed: the three dwords x, y, z at the argument's
    offset in the argument buffer's memory, read after the execute's CPU
@@ -2602,3 +2604,46 @@ compute, and drawn from what the waves exported.
    the forms and a pass whose groups append to one list, and
    clippy-clean for a Windows target. The WARP comparisons run on
    Windows CI only; not run there or in the game from this change.
+12. Built, indirect counts read in command order (compute replay plan
+   C6 and C7; step 6's early read is gone). At the execute the queue only
+   finds where each indirect mesh or compute dispatch's three counts lie
+   and what marked their buffer (`list::indirect::Argument`: the CPU's, a
+   barrier's, a copy's); replay reads them when it reaches the dispatch
+   (`Host::read_argument`). Replay follows the buffer barrier entries,
+   now kept in the arena (a call with no room for them is lost), across
+   lists and executes (`list::indirect::Written` in `Stale`): a record
+   that gives unordered access opens its buffer, any other closes it, a
+   dispatch refused while it is open leaves it stale until opened again,
+   and a buffer first seen open is stale. An unmarked argument is read at
+   once. A barrier-marked one whose buffer is fresh is read once the
+   host's work so far has run: the replayer submits its open list and
+   blocks on the fence's event (`Recorder::flush`, no spin), only when a
+   dispatch was made since its last wait, so one wait serves every read
+   until the next made dispatch. Each wait counts
+   `Executed::indirect_flushes` and `Hatch::IndirectFlush`, so a run shows
+   the waits a frame. A count of 0 runs nothing (`indirect_empty`; no
+   longer a dropped draw, and `MeshIndirectEmpty` is gone). Refused by
+   name, a mesh dispatch: `MeshIndirect` (not found or not read),
+   `MeshIndirectGpuWritten` (a copy marked it, the queue making copies on
+   the CPU before replay, or no barrier replay followed opened it),
+   `MeshIndirectStale` (its writer was refused), `MeshIndirectRange`; an
+   indirect compute dispatch, after its program's form:
+   `ComputeIndirect`, `ComputeIndirectGpuWritten` (stale or unordered),
+   `ComputeIndirectRange`, then a direct dispatch's reasons. A made
+   indirect mesh draw counts `Hatch::MeshIndirectAssumed` as before, a
+   made indirect dispatch `Hatch::ComputeIndirectAssumed` (the argument's
+   layout, and that an unmarked buffer is the CPU's). The replayer logs
+   each reason an argument is refused for once a run, with its address.
+   Not handled: a waves' stop in the writer (counted `ShaderStopped`, the
+   count used anyway); a buffer written with no barrier; aliasing
+   resources (freshness is by the buffer's title address); plan §13.6's
+   partial-writer draw (a writer refused leaves the count stale and the
+   draw refused). Proof: compiled and unit tested (the freshness rule,
+   the reads through a fake host, the wait only after a made dispatch,
+   staleness across executes, the refusal names and their order, the
+   queue's find and marks, the hatches; the barrier following, the stale
+   mark and the wait each seen failing when removed), and clippy-clean
+   for a Windows target. Two WARP resolver tests (a dispatch writes a
+   count an indirect dispatch then runs; an indirect mesh draw after a
+   made dispatch) are type-checked only and run in Windows CI. Not run in
+   the game; the waits a frame and their cost are not measured.
