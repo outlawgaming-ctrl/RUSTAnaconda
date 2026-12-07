@@ -2388,7 +2388,11 @@ compute, and drawn from what the waves exported.
    shown by a run. Not handled: a count written by a slot 71 value write or
    slot 72 signal of the same submit (the queue makes those after the
    replay), a count written by a copy of a form slot 15 does not serve, a
-   command signature stride other than 12. Proof: compiled and unit tested
+   command signature stride other than 12. The mark misses a buffer when
+   its barrier comes in a call the api refuses, when a copy from it is
+   recorded before its first unordered-access barrier, and when a second
+   resource object covers the same memory (the mark is per object): such a
+   count is used under the hatch. Proof: compiled and unit tested
    (the count rule, the barrier mark and the copy that carries it, the
    queue's read after the copies and again at each execute, replay's lookup
    by command index and its shared decode), each guard test seen failing
