@@ -2168,7 +2168,7 @@ bilinear when the footprint is isotropic), wrap or clamp per axis.
 
 ## 12. Mesh shaders: the primitive shader record
 
-Status: design, with steps 1 to 3 built. [design.md](design.md) §3 and §5 step 5.
+Status: design, with steps 1 to 4 built. [design.md](design.md) §3 and §5 step 5.
 
 ### 12.1 What the code is
 
@@ -2279,8 +2279,46 @@ compute, and drawn from what the waves exported.
    compared wave by wave with `mesh::launch` and the interpreter and its
    draw compared with `mesh::assemble`'s triangles, type-checked for a
    Windows target and run in Windows CI only. Not run in the game.
-4. The host pass: compute pipeline, waves buffer, barriers, the replay's
-   mesh draw.
+4. Built, for direct dispatches. The api lowers a stream with the
+   primitive record through `mesh_entry` (its own cache, keyed apart from
+   vertex entries) and describes its pipeline with `mesh` set
+   (`MeshPipeline`: the compute entry and its wave size); its bind is
+   recorded as a described pipeline with `mesh: true`, while a mesh
+   pipeline with no draw entries is still `Command::MeshPipeline`.
+   Replay decodes `DispatchMesh` into a `MeshDraw` (the draw's bindings,
+   shared through `Bindings`, and the group count) and calls `Host::mesh`,
+   refusing in order: no described mesh pipeline bound
+   (`MeshNotBound`), undescribed (`MeshDispatch`), `y` or `z` not 1
+   (`MeshGroups`), then the draw's own state and binding reasons. An
+   indirect dispatch stays refused (`MeshDispatch`, step 6). On the host,
+   the compute entry is compiled (`cs_5_0`) through the draw pipelines'
+   cache and aside workers and made over the wave form's root signature
+   (`compute_root_signature`: waves u0, memory t0, launch t1, image
+   table t2, memory1 t3), which the WARP tests now use too; the draw root
+   signature gains `waves` at t4 (`WAVES_ROOT`), bound to `memory` for
+   other draws. A dispatch runs in passes of at most
+   `MESH_GROUPS_PER_PASS` (64, proposed, not measured) groups, each with
+   its own launch block (`mesh_pass_launch`, which carries the draw's
+   SGPRs, regions and sampled image); each pass dispatches exactly two
+   waves a group into one default-heap `waves` buffer a resolver keeps,
+   grown to the largest pass (so it is not cleared: the assembly entry
+   reads no wave the pass did not write), turns it into a non-pixel
+   shader resource, draws `DrawInstanced(GROUP_VERTICES, groups)` and
+   turns it back. Stop counts are named by `mesh_stop_names`. Each made
+   mesh draw counts `Hatch::MeshLaunchAssumed`, the launch facts
+   `mesh::launch` assumes, until a console capture shows them; the pixel
+   entry's primitive-mask SGPR is also written into the waves' launch
+   head, under `Hatch::ShaderApproximate`. Proof: compiled and unit
+   tested (the decode, its refusal order, the pass split, the launch
+   block, the api's description), and clippy-clean for a Windows target;
+   the WARP test of a dispatch of seven groups through the resolver
+   (pixels against `mesh::assemble`, the counts and the hatch) is
+   type-checked for a Windows target and runs in Windows CI only. Not
+   run in the game, and memory traffic not measured with
+   `anaconda-measure` (no game here). Not built: §7's table test of the
+   assembly entry from CPU-built wave states (each refusal, a stopped
+   wave, the step limit, a wave not run, a high-lane triangle); the
+   existing WARP test covers the count refusal only.
 5. Instructions the title's mesh shaders use that the interpreter does not
    run yet, in batches ranked by the stop census; then images in compute and
    `pos1`.
