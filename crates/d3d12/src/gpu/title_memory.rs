@@ -514,6 +514,56 @@ fn allocation_len(address: u64) -> Result<u64, String> {
     Ok(len)
 }
 
+/// The most pages [`resident_pages`] asks about; a longer range is
+/// queried by region.
+const RESIDENT_PAGES_MAX: u64 = 16;
+
+/// The bytes of a page.
+const PAGE_BYTES: u64 = 0x1000;
+
+/// Whether every page from `address` to `end` passes `ok` on its
+/// protection, read from the working set: a page there is committed. None
+/// when a page is not in the working set or the range is long; the caller
+/// then queries by region. `VirtualQuery` sizes the region it answers for,
+/// which costs milliseconds over a title's large views (run 189).
+fn resident_pages(address: u64, end: u64, ok: impl Fn(u32) -> bool) -> Option<bool> {
+    use windows::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    /// `PSAPI_WORKING_SET_EX_INFORMATION`: the address and its flags.
+    #[repr(C)]
+    struct Page {
+        at: usize,
+        flags: usize,
+    }
+    let first = address / PAGE_BYTES;
+    let last = end.checked_sub(1)? / PAGE_BYTES;
+    if last - first >= RESIDENT_PAGES_MAX {
+        return None;
+    }
+    let mut pages: Vec<Page> = (first..=last)
+        .map(|p| Page {
+            at: (p * PAGE_BYTES) as usize,
+            flags: 0,
+        })
+        .collect();
+    let bytes = (pages.len() * size_of::<Page>()) as u32;
+    // SAFETY: `pages` is an array of the records the call fills, of `bytes`.
+    let read =
+        unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), pages.as_mut_ptr().cast(), bytes) };
+    if !read.as_bool() {
+        return None;
+    }
+    let mut all = true;
+    for page in &pages {
+        // Bit 0 is Valid; Win32Protection is the 11 bits from bit 4.
+        if page.flags & 1 == 0 {
+            return None;
+        }
+        all &= ok(((page.flags >> 4) & 0x7ff) as u32);
+    }
+    Some(all)
+}
+
 /// Whether every page of the `len` bytes at `address` is committed and
 /// readable by the CPU (not `PAGE_NOACCESS` or `PAGE_GUARD`): a held region
 /// is a whole allocation, which may hold pages only reserved.
@@ -521,6 +571,10 @@ pub fn readable(address: u64, len: u64) -> bool {
     let Some(end) = address.checked_add(len) else {
         return false;
     };
+    let unreadable = PAGE_NOACCESS.0 | PAGE_GUARD.0;
+    if let Some(readable) = resident_pages(address, end, |p| p & unreadable == 0) {
+        return readable;
+    }
     let mut at = address;
     while at < end {
         let mut info = MEMORY_BASIC_INFORMATION::default();
@@ -532,7 +586,6 @@ pub fn readable(address: u64, len: u64) -> bool {
                 size_of::<MEMORY_BASIC_INFORMATION>(),
             )
         };
-        let unreadable = PAGE_NOACCESS.0 | PAGE_GUARD.0;
         if got == 0 || info.State != MEM_COMMIT || info.Protect.0 & unreadable != 0 {
             return false;
         }
