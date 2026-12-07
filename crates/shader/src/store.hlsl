@@ -123,9 +123,7 @@ uint typed_store(uint first, uint facts, bool indexed, uint index, uint2 offset,
 }
 
 // Writes what typed_store found for a lane: each channel's bytes, keeping
-// the rest of its dword, in channel order. Apart from typed_store, so its
-// atomics follow no return: with them in typed_store, FXC refused the lane
-// loop around it (X3531, can't unroll loops marked with loop attribute).
+// the rest of its dword, in channel order.
 void typed_write(uint2 places[4], uint values[4], uint masks[4])
 {
     memory_merge(places[0], values[0], masks[0]);

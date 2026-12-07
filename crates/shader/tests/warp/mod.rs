@@ -13,7 +13,6 @@
 mod compute;
 mod draw;
 mod mesh;
-mod probe;
 mod resolve;
 
 use crate::corpus;

@@ -1086,7 +1086,10 @@ impl<'a> Emitter<'a> {
         Body {
             compute,
             commit: each_active_lane(&format!(
-                "{STORE_FOUND}\n{};\ntyped_write(places, values, masks);\n",
+                // Its result tested though every lane passed the checks:
+                // with it unused, FXC refused this loop (X3531, can't
+                // unroll loops marked with loop attribute).
+                "{STORE_FOUND}\nuint got = {};\nif (got == 0u)\n{{\ntyped_write(places, values, masks);\n}}\n",
                 call()
             )),
             refusals,

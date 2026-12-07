@@ -305,7 +305,9 @@ fn a_typed_store_checks_every_lane_before_it_writes_and_adds_its_helpers_once() 
     // The checks run first, the writes after, each lane through the same
     // function; the writes are typed_write's, apart from it.
     let checking = own.find("uint got = typed_store(").unwrap();
-    let writing = own.find("typed_write(places, values, masks);\n").unwrap();
+    let writing = own
+        .find("if (got == 0u)\n{\ntyped_write(places, values, masks);\n}")
+        .unwrap();
     assert!(checking < writing);
     assert_eq!(own.matches("void typed_write(").count(), 1);
     assert!(own.contains("add_pair(uint2(0u, 0u), 0u), ld(4u), uint4("));
