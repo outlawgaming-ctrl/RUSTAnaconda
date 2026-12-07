@@ -711,6 +711,30 @@ const LANEWISE_CASES: &[LanewiseCase] = &[
         ]),
         None,
     ),
+    // The VOP3 form's abs and neg act on a source's sign bit, as on a
+    // float's.
+    (
+        (
+            "v_cndmask_b32_e64 v1, v0, -v2, vcc",
+            &[0xd5010001, 0x41aa0500],
+        ),
+        Some([
+            0x7ffffffe, 0x80000000, 0x000000f0, 0xffffffff, 0x00000014, 0x00000000, 0x00000021,
+            0x80000000,
+        ]),
+        None,
+    ),
+    (
+        (
+            "v_cndmask_b32_e64 v1, -|v0|, |v2|, s[4:5]",
+            &[0xd5010301, 0x20120500],
+        ),
+        Some([
+            0x7ffffffe, 0x80000000, 0x000000f0, 0xffffffff, 0x80000014, 0x00000000, 0x80000021,
+            0x00000000,
+        ]),
+        None,
+    ),
     (
         ("v_cmp_f_i32_e32 vcc, v0, v2", &[0x7d000500]),
         None,

@@ -481,7 +481,7 @@ impl Wave64 {
         op: Lanewise,
         writes_exec: bool,
     ) -> Result<(), Refusal> {
-        modifiers(inst, 0, float_result(op))?;
+        modifiers(inst, 0, modified_sources(op))?;
         let dpp = matches!(inst.modifiers, Modifiers::Dpp16(_) | Modifiers::Dpp8(_));
         // No float compare's table entry has DPP today: named so that one
         // given it is refused too.
@@ -669,11 +669,15 @@ pub fn clamps(inst: &Instruction) -> bool {
     matches!(inst.modifiers, Modifiers::Vop3 { clamp: true, .. })
 }
 
-/// Whether `op` is a float opcode, and then whether its result is a float.
-fn float_result(op: Lanewise) -> Option<bool> {
+/// Whether `op`'s sources take abs and neg, and then whether its result is
+/// a float, which a clamp applies to. A float opcode's do, and so do
+/// `v_cndmask_b32`'s: LLVM gives its VOP3 form the float source modifiers
+/// and folds a float negation or absolute value of either choice into
+/// them, so they act on the sign bit as a float's do.
+fn modified_sources(op: Lanewise) -> Option<bool> {
     match op {
         Lanewise::Float(op) => Some(op.clamps),
-        Lanewise::FloatCompare(_) => Some(false),
+        Lanewise::FloatCompare(_) | Lanewise::Select => Some(false),
         _ => None,
     }
 }
@@ -696,9 +700,11 @@ pub(crate) fn plain(inst: &Instruction, op_sel_used: u8) -> Result<(), Refusal> 
     modifiers(inst, op_sel_used, None)
 }
 
-/// As [`plain`], but for a float opcode (`float_result`: whether its
-/// result is a float): there the abs and neg of a source are applied where
-/// the opcode's table entry has them, and so is a clamp of a float result.
+/// As [`plain`], but for an opcode whose sources take abs and neg
+/// (`float_result`: whether its result is a float, see
+/// [`modified_sources`]): there the abs and neg of a source are applied
+/// where the opcode's table entry has them, and so is a clamp of a float
+/// result.
 /// A bit set where the entry has none is still refused, and so are omod,
 /// which the hardware ignores under one float mode, and sext.
 fn modifiers(
