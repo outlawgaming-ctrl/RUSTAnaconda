@@ -1429,12 +1429,23 @@ const MESH_ARGUMENTS_LOGGED: u32 = 16;
 /// Indirect mesh arguments read so far, up to [`MESH_ARGUMENTS_LOGGED`].
 static MESH_ARGUMENTS: AtomicU32 = AtomicU32::new(0);
 
-/// The group counts x, y, z an indirect mesh dispatch's argument holds
-/// now, at `offset` in the buffer resource object `arguments`, and whether
-/// the title's GPU may write that buffer; `None` when `arguments` is no
-/// buffer this module made, the argument's bytes pass its width, or they
-/// cannot be read.
-pub(super) fn mesh_argument(arguments: u64, offset: u64) -> Option<([u32; 3], bool)> {
+/// Indirect compute dispatch arguments logged from the start of a run, as
+/// the mesh ones are: the group counts of the passes replay refuses, and
+/// whether their buffers are GPU-written (docs/shader-draw-form.md §12.4
+/// step 7).
+const DISPATCH_ARGUMENTS_LOGGED: u32 = 32;
+/// Indirect compute dispatch arguments logged so far, up to
+/// [`DISPATCH_ARGUMENTS_LOGGED`].
+static DISPATCH_ARGUMENTS: AtomicU32 = AtomicU32::new(0);
+
+/// The group counts x, y, z an indirect dispatch's argument holds now, at
+/// `offset` in the buffer resource object `arguments`, with where they lie
+/// and the buffer; `None` when `arguments` is no buffer this module made,
+/// the argument's bytes pass its width, or they cannot be read.
+fn dispatch_argument(
+    arguments: u64,
+    offset: u64,
+) -> Option<([u32; 3], u64, &'static super::Resource)> {
     let resource = host_resource(arguments)?;
     let buffer = Buffer {
         address: resource.address,
@@ -1443,16 +1454,50 @@ pub(super) fn mesh_argument(arguments: u64, offset: u64) -> Option<([u32; 3], bo
     let at = buffer.at(offset, MESH_ARGUMENT_BYTES)?;
     let bytes = title_bytes(at, MESH_ARGUMENT_BYTES)?;
     let groups = [0, 1, 2].map(|i| u32_at(&bytes, i * std::mem::size_of::<u32>()));
-    let gpu_written = resource.gpu_written();
+    Some((groups, at, resource))
+}
+
+/// Logs `what`, an argument of `groups` at `at` in `resource`, with its
+/// buffer's GPU-written mark.
+fn log_argument(what: &str, groups: [u32; 3], at: u64, resource: &super::Resource) {
+    eprintln!(
+        "[graphics] frame {}: {what} at {at:#x}: {groups:?}, gpu written {}, marked by {}",
+        trace::frame(),
+        resource.gpu_written(),
+        resource.written_by()
+    );
+}
+
+/// The group counts x, y, z an indirect mesh dispatch's argument holds
+/// now, at `offset` in the buffer resource object `arguments`, and whether
+/// the title's GPU may write that buffer; `None` as for
+/// [`dispatch_argument`].
+pub(super) fn mesh_argument(arguments: u64, offset: u64) -> Option<([u32; 3], bool)> {
+    let (groups, at, resource) = dispatch_argument(arguments, offset)?;
     if trace::take(&MESH_ARGUMENTS, MESH_ARGUMENTS_LOGGED) {
-        eprintln!(
-            "[graphics] frame {}: indirect mesh argument at {at:#x}: {groups:?}, gpu written \
-             {gpu_written}, marked by {}",
-            trace::frame(),
-            resource.written_by()
-        );
+        log_argument("indirect mesh argument", groups, at, resource);
     }
-    Some((groups, gpu_written))
+    Some((groups, resource.gpu_written()))
+}
+
+/// Logs what an indirect compute dispatch's argument, at `offset` in the
+/// buffer resource object `arguments`, holds now, for the first
+/// [`DISPATCH_ARGUMENTS_LOGGED`] of a run; for one that cannot be read,
+/// that it was not.
+pub(super) fn log_dispatch_argument(arguments: u64, offset: u64) {
+    if !trace::take(&DISPATCH_ARGUMENTS, DISPATCH_ARGUMENTS_LOGGED) {
+        return;
+    }
+    match dispatch_argument(arguments, offset) {
+        Some((groups, at, resource)) => {
+            log_argument("indirect dispatch argument", groups, at, resource)
+        }
+        None => eprintln!(
+            "[graphics] frame {}: indirect dispatch argument at {offset:#x} in {arguments:#x}: \
+             not read",
+            trace::frame()
+        ),
+    }
 }
 
 /// The argument type of `id` when it names a command signature this
