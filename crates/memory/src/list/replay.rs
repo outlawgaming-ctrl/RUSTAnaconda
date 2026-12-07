@@ -122,6 +122,7 @@ use super::barrier::{
     TEXTURE_BARRIERS_MAX,
 };
 use super::indirect::{Argument, Freshness, Writer, Written};
+use super::table::TableRead;
 use super::target::{bound_targets, Target, TargetKind};
 use super::{
     draw_refusal, indexed_draw_refusal, u32_at, Bound, Command, ComputeForm, IndexBuffer,
@@ -249,6 +250,12 @@ pub enum Unresolved {
     /// console wave finds its y and z is not seen yet (compute replay plan
     /// C4).
     ComputeGroups,
+    /// A dispatch whose program's launch rows name a table slot that holds
+    /// no view the host made when the queue read it at the execute: a view
+    /// of a form not served, a free-list link, or a table not read
+    /// (`list::resolve::dispatch_buffers`, logged once a program with the
+    /// slot's dwords; compute replay plan D).
+    ComputeDescriptor,
     /// A barrier record whose layouts have no host state
     /// ([`host_barrier`]).
     Layout,
@@ -377,6 +384,7 @@ impl Unresolved {
         Unresolved::ComputeIndirectGpuWritten,
         Unresolved::ComputeIndirectRange,
         Unresolved::ComputeGroups,
+        Unresolved::ComputeDescriptor,
         Unresolved::Layout,
         Unresolved::Resource,
         Unresolved::Range,
@@ -727,6 +735,11 @@ pub struct ComputeDispatch {
     pub constants: BTreeMap<u32, Vec<u32>>,
     /// Slot 14's x, y and z, as the title gave them.
     pub groups: [u32; 3],
+    /// What the queue read of the bound tables at the execute
+    /// (`Recording::dispatch_tables`), empty when it read none: where the
+    /// host finds the buffers the program's table slots name
+    /// ([`super::resolve::dispatch_buffers`]).
+    pub tables_read: Vec<TableRead>,
 }
 
 /// The index buffer of an indexed [`Draw`] and where its indices start.
@@ -1600,7 +1613,8 @@ fn dispatch(
             }
         };
         let made = counts.map(|counts| {
-            decode_dispatch(recording, bound, program, counts).and_then(|d| host.dispatch(&d))
+            decode_dispatch((recording, index), bound, program, counts)
+                .and_then(|d| host.dispatch(&d))
         });
         made.transpose()
     });
@@ -1641,7 +1655,7 @@ fn compute_program(bound: &Bound) -> Result<usize, Unresolved> {
 /// recorded only counts D3D12 takes, and an indirect count past them is
 /// refused when read.
 fn decode_dispatch(
-    recording: &Recording,
+    (recording, index): (&Recording, usize),
     bound: &Bound,
     program: usize,
     groups: [u32; 3],
@@ -1656,6 +1670,9 @@ fn decode_dispatch(
         tables: bound.compute_tables.clone(),
         constants,
         groups,
+        tables_read: recording
+            .dispatch_tables(index)
+            .map_or_else(Vec::new, <[_]>::to_vec),
     })
 }
 
@@ -3617,6 +3634,7 @@ mod tests {
             tables: BTreeMap::from([(0, 0x1_0000_0040)]),
             constants: BTreeMap::from([(1, vec![7, 0x10])]),
             groups: [3, 1, 1],
+            tables_read: Vec::new(),
         };
         // A host that makes none refuses it as `Compute`, and is shown it.
         let mut host = Fake::default();
@@ -3767,6 +3785,7 @@ mod tests {
             Unresolved::ComputeIndirectGpuWritten,
             Unresolved::ComputeIndirectRange,
             Unresolved::ComputeGroups,
+            Unresolved::ComputeDescriptor,
         ];
         let places: Vec<_> = order.into_iter().map(at).collect();
         let first = places[0];

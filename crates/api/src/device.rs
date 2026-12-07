@@ -203,6 +203,10 @@ const CREATE_BUFFER_VIEW: usize = 70;
 /// D3D12_SHADER_RESOURCE_VIEW_DESC, CPU handle)`, at the PC's slot (run
 /// 132; the `view` module).
 const CREATE_SHADER_RESOURCE_VIEW: usize = 18;
+/// The console device's `CreateUnorderedAccessView(resource, counter
+/// resource, *const D3D12_UNORDERED_ACCESS_VIEW_DESC, CPU handle)`, at the
+/// PC's slot (run 225; the `view` module).
+const CREATE_UNORDERED_ACCESS_VIEW: usize = 19;
 /// The console device's `CreateRenderTargetView(resource, *const
 /// D3D12_RENDER_TARGET_VIEW_DESC, CPU handle)`, at the PC's slot (run 86;
 /// the `view` module).
@@ -432,6 +436,7 @@ fn not_served(
                 &args,
                 |id| view::host_resource(id).map(|r| (r.address, r.width())),
                 heap_slot,
+                crate::shaders::title_bytes,
             );
             if let Some(line) = line {
                 eprintln!("[graphics] frame {frame}: {line}");
@@ -1994,6 +1999,7 @@ const fn device_vtable() -> Vtable {
     v.0[DEVICE_80] = device_80 as *const ();
     v.0[CREATE_BUFFER_VIEW] = view::create_buffer_view as *const ();
     v.0[CREATE_SHADER_RESOURCE_VIEW] = view::create_shader_resource_view as *const ();
+    v.0[CREATE_UNORDERED_ACCESS_VIEW] = view::create_unordered_access_view as *const ();
     v.0[CREATE_RENDER_TARGET_VIEW] = view::create_render_target_view as *const ();
     v.0[CREATE_DEPTH_STENCIL_VIEW] = view::create_depth_stencil_view as *const ();
     v.0[CREATE_PIPELINE_STATE] = create_pipeline_state as *const ();

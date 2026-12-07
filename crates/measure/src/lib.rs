@@ -288,7 +288,9 @@ pub enum Hatch {
     /// wave a group, EXEC every lane, the thread's number in `v0` and the
     /// group's number in the SGPR after the user SGPRs, and the threads a
     /// group read from the container's `PSV0` part. Those facts follow
-    /// public descriptions of the GPU family, not a console capture.
+    /// public descriptions of the GPU family, not a console capture. The
+    /// launch rows starting at s4 (compute replay plan D) are read off the
+    /// title's compute programs' code, not a capture either.
     /// Counted once per such dispatch. Removed when a console capture
     /// shows a compute wave's launch registers.
     ComputeLaunchAssumed,

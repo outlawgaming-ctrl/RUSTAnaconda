@@ -221,3 +221,41 @@ pub fn two_regions_interpreted() -> (Wave64, Result<u64, Error>, [Vec<u32>; 2]) 
     let regions = [after[..REGION_DWORDS].to_vec(), after[SECOND_AT..].to_vec()];
     (wave, ended, regions)
 }
+
+/// A program of the smallest title compute program's shape (compute
+/// replay plan D): its table's low half in s4, one root constant in s5,
+/// the group's number in s6 ([`TABLE_STORES_USER_SGPRS`]) and the thread's
+/// in v0. It copies the constant out (s_mov_b32 s7, s5), makes s[4:5] the
+/// table's address (s_mov_b32 s5, 0), loads slot 0's buffer descriptor
+/// (s_load_dwordx4 s[8:11], s[4:5], 0x0; s_waitcnt lgkmcnt(0)), and each
+/// thread stores [`TABLE_STORES_RECORD`] at `constant * (group * 64 +
+/// thread)` through it (s_lshl_b32 s12, s6, 6; v_add_nc_u32 v1, s12, v0;
+/// v_mul_lo_u32 v1, v1, s7; four v_mov_b32; buffer_store_dwordx4 v[2:5],
+/// v1, s[8:11], 0 offen).
+pub const TABLE_STORES: &[u32] = &[
+    0xbe87_0305, // s_mov_b32 s7, s5
+    0xbe85_0380, // s_mov_b32 s5, 0
+    0xf408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+    0xfa00_0000,
+    0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+    0x8f0c_8606, // s_lshl_b32 s12, s6, 6
+    0x4a02_000c, // v_add_nc_u32 v1, s12, v0
+    0xd569_0001, // v_mul_lo_u32 v1, v1, s7
+    0x0000_0f01,
+    0x7e04_0280, // v_mov_b32 v2, 0
+    0x7e06_0281, // v_mov_b32 v3, 1
+    0x7e08_0281, // v_mov_b32 v4, 1
+    0x7e0a_0280, // v_mov_b32 v5, 0
+    0xe078_1000, // buffer_store_dwordx4 v[2:5], v1, s[8:11], 0 offen
+    0x8002_0201,
+    0xbf81_0000, // s_endpgm
+];
+/// [`TABLE_STORES`]' user SGPRs: the table in s4 and the constant in s5;
+/// the group's number goes in the next.
+pub const TABLE_STORES_USER_SGPRS: u16 = 6;
+/// The SGPRs [`TABLE_STORES`] reads its table's low half and its constant
+/// from.
+pub const TABLE_STORES_TABLE_SGPR: u8 = 4;
+pub const TABLE_STORES_CONSTANT_SGPR: u8 = 5;
+/// The four dwords each thread of [`TABLE_STORES`] stores.
+pub const TABLE_STORES_RECORD: [u32; 4] = [0, 1, 1, 0];

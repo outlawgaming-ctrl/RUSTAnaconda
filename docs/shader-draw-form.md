@@ -2660,3 +2660,39 @@ compute, and drawn from what the waves exported.
    count an indirect dispatch then runs; an indirect mesh draw after a
    made dispatch) are type-checked only and run in Windows CI. Not run in
    the game; the waits a frame and their cost are not measured.
+13. Built, launch rows and descriptors (compute replay plan D): a
+   compute program's user-SGPR rows start at s4, not s8
+   (`launch::compute_stage`; draws keep `stage` and s8), as the title's
+   compute programs' code reads them; the group's number is in the SGPR
+   after the user SGPRs and the thread's in v0. Device method 19, the
+   PC's `CreateUnorderedAccessView(resource, counter, description,
+   handle)`, is served for a buffer the host made over title memory with
+   no counter and a structured, raw or typed buffer description: the
+   view's record goes into the descriptor with a writable tag, as slot
+   70's does (`BufferView::unordered`), counting `GraphicsNotServed`; an
+   unserved call's view line adds the description's ten dwords. The
+   execute reads the tables of every dispatch of a made program, direct
+   or indirect (an indirect one may be made once replay reads its counts,
+   C7); the resolver takes the records in the slots the program's rows name
+   (`dispatch_buffers`) and binds the region holding those buffers that
+   the table's region does not as region 1, with the same transitions
+   and UAV barrier. A named slot holding no record refuses the dispatch
+   as `ComputeDescriptor` (logged once a program with its dwords); named
+   buffers in two further regions refuse it as `Memory`. After the
+   execute of a program's first made dispatch each named buffer's first
+   eight dwords are logged (`after its first made dispatch, ... reads
+   [...]`); indirect mesh arguments that are not [0, 0, 0] are logged up
+   to 32 past the first ones. The compute launch line is short (rows by
+   kind, at most eight runs, the group's SGPR); the raw rows are logged
+   only for a program `ANACONDA_DUMP_COMPUTE` names, and both lines only
+   for the first 64 programs, a made one or a dumped one, with a tally
+   at 64 and each doubling. Not built: row kind 5 as the view heap's
+   base (D5), slot 18's buffer form, slot 70's other forms, slot 17.
+   Proof: compiled and unit tested (launch rows, table slots, the three
+   view forms and their refusals, slot 19's handler and line, the slot
+   pick and its refusal, the launch line's length, the tally, the
+   argument cap), the smallest program's shape checked against the
+   decoder and the interpreter, and clippy-clean for a Windows target
+   with three WARP tests (a second region, one region, a link and three
+   regions refused), which run on Windows CI only. Not run there or in
+   the game from this change.

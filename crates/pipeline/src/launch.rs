@@ -23,6 +23,12 @@ pub const SGPR_FILE: u16 = 106;
 /// 104), not read from a source: rows below it are refused.
 pub const FIRST_USER_SGPR: u16 = 8;
 
+/// The lowest SGPR a compute program's row names. Every compute table of
+/// a title run starts at s4 where a graphics stage's starts at s8, and the
+/// programs read do not read s0 to s3 before writing them; not read from
+/// a source: rows below it are refused.
+pub const FIRST_COMPUTE_SGPR: u16 = 4;
+
 /// The most root constants one root parameter holds (D3D12's 64 dwords).
 pub const ROOT_CONSTANTS_MAX: u32 = 64;
 
@@ -160,9 +166,13 @@ pub enum LaunchRefusal {
     Reserved { dword: u8, value: u32 },
     /// A row's SGPR count is not one its kind has.
     Count(u32),
-    /// A row's SGPRs run below the user SGPRs or past the stage's user
-    /// SGPRs or the SGPR file.
-    Range { first: u32, user_sgprs: u16 },
+    /// A row's SGPRs run below `lowest` or past the stage's user SGPRs or
+    /// the SGPR file.
+    Range {
+        first: u32,
+        user_sgprs: u16,
+        lowest: u16,
+    },
     /// Two rows of a stage fill one SGPR differently.
     Overlap(u8),
     /// The vertex and pixel stages fill one SGPR differently.
@@ -181,9 +191,13 @@ impl fmt::Display for LaunchRefusal {
                 write!(f, "row dword {dword} is {value:#x}, not what its kind has")
             }
             LaunchRefusal::Count(n) => write!(f, "{n} SGPRs in a row, not what its kind has"),
-            LaunchRefusal::Range { first, user_sgprs } => write!(
+            LaunchRefusal::Range {
+                first,
+                user_sgprs,
+                lowest,
+            } => write!(
                 f,
-                "SGPRs from s{first}, outside s{FIRST_USER_SGPR} to the {user_sgprs} user SGPRs or the SGPR file"
+                "SGPRs from s{first}, outside s{lowest} to the {user_sgprs} user SGPRs or the SGPR file"
             ),
             LaunchRefusal::Overlap(sgpr) => write!(f, "two rows fill s{sgpr}"),
             LaunchRefusal::StagesDiffer => f.write_str("the vertex and pixel stages fill an SGPR differently"),
@@ -198,15 +212,34 @@ impl fmt::Display for LaunchRefusal {
 /// holds `rows`, takes from its root arguments, or why they are not
 /// taken. A table with no row names no SGPR.
 pub fn stage(user_sgprs: u16, rows: &[[u32; ROW_DWORDS]]) -> Result<StageMap, LaunchRefusal> {
+    stage_from(FIRST_USER_SGPR, user_sgprs, rows)
+}
+
+/// [`stage`] for a compute program, whose rows start at
+/// [`FIRST_COMPUTE_SGPR`].
+pub fn compute_stage(
+    user_sgprs: u16,
+    rows: &[[u32; ROW_DWORDS]],
+) -> Result<StageMap, LaunchRefusal> {
+    stage_from(FIRST_COMPUTE_SGPR, user_sgprs, rows)
+}
+
+/// [`stage`] with rows refused below `lowest`.
+fn stage_from(
+    lowest: u16,
+    user_sgprs: u16,
+    rows: &[[u32; ROW_DWORDS]],
+) -> Result<StageMap, LaunchRefusal> {
     let mut sources = Vec::with_capacity(rows.len());
     for row in rows {
         if let Some(source) = source(row)? {
             let end = u32::from(source.first) + u32::from(source.kind.sgprs());
             let file = u32::from(user_sgprs.min(SGPR_FILE));
-            if u16::from(source.first) < FIRST_USER_SGPR || end > file {
+            if u16::from(source.first) < lowest || end > file {
                 return Err(LaunchRefusal::Range {
                     first: u32::from(source.first),
                     user_sgprs,
+                    lowest,
                 });
             }
             sources.push(source);
@@ -217,6 +250,32 @@ pub fn stage(user_sgprs: u16, rows: &[[u32; ROW_DWORDS]]) -> Result<StageMap, La
         user_sgprs,
         sources,
     })
+}
+
+/// Each descriptor table slot the rows name: its root parameter and its
+/// slot (a table row's `d1` in descriptors), by parameter then slot, once
+/// each; or why a row is refused. The launch map keeps one source a
+/// table, so it drops these.
+pub fn table_slots(rows: &[[u32; ROW_DWORDS]]) -> Result<Vec<(u8, u16)>, LaunchRefusal> {
+    let mut slots = Vec::new();
+    for row in rows {
+        if let Some(Source {
+            kind: SourceKind::Table { parameter },
+            ..
+        }) = source(row)?
+        {
+            // A slot past 64 Ki descriptors is refused, not truncated.
+            let slot =
+                u16::try_from(row[SLOT_AT] / SLOT_DWORDS).map_err(|_| LaunchRefusal::Reserved {
+                    dword: SLOT_AT as u8,
+                    value: row[SLOT_AT],
+                })?;
+            slots.push((parameter, slot));
+        }
+    }
+    slots.sort_unstable();
+    slots.dedup();
+    Ok(slots)
 }
 
 /// The SGPRs `row` names, none for a static sampler, or why it is
@@ -424,6 +483,7 @@ mod tests {
                 LaunchRefusal::Range {
                     first: 7,
                     user_sgprs: USER_SGPRS,
+                    lowest: FIRST_USER_SGPR,
                 },
             ),
             (
@@ -431,6 +491,7 @@ mod tests {
                 LaunchRefusal::Range {
                     first: 13,
                     user_sgprs: USER_SGPRS,
+                    lowest: FIRST_USER_SGPR,
                 },
             ),
             (
@@ -438,6 +499,7 @@ mod tests {
                 LaunchRefusal::Range {
                     first: 10,
                     user_sgprs: USER_SGPRS,
+                    lowest: FIRST_USER_SGPR,
                 },
             ),
         ];
@@ -451,7 +513,8 @@ mod tests {
             stage(past, &[view(0, 105)]),
             Err(LaunchRefusal::Range {
                 first: 105,
-                user_sgprs: past
+                user_sgprs: past,
+                lowest: FIRST_USER_SGPR,
             })
         );
         // Two rows that fill one SGPR differently.
@@ -525,6 +588,98 @@ mod tests {
         assert_eq!(
             combined(&file, &file),
             Err(LaunchRefusal::PrimMask(SGPR_FILE))
+        );
+    }
+
+    #[test]
+    fn a_compute_stage_takes_rows_from_s4() {
+        let rows = [table(0, 4, 0), constants(1, 5, 1)];
+        let map = compute_stage(6, &rows).unwrap();
+        assert_eq!(
+            map.sources,
+            [
+                at(4, SourceKind::Table { parameter: 0 }),
+                at(
+                    5,
+                    SourceKind::Constants {
+                        parameter: 1,
+                        count: 1
+                    }
+                ),
+            ]
+        );
+        // Below s4 for compute; the same s4 row is still refused for a draw.
+        assert_eq!(
+            compute_stage(6, &[table(0, 3, 0)]),
+            Err(LaunchRefusal::Range {
+                first: 3,
+                user_sgprs: 6,
+                lowest: FIRST_COMPUTE_SGPR,
+            })
+        );
+        let draw = stage(6, &rows);
+        assert_eq!(
+            draw,
+            Err(LaunchRefusal::Range {
+                first: 4,
+                user_sgprs: 6,
+                lowest: FIRST_USER_SGPR,
+            })
+        );
+        assert!(draw.unwrap_err().to_string().contains("outside s8"));
+        // Past the user SGPRs: the group's number is the SGPR after them.
+        assert!(compute_stage(5, &rows).is_err());
+    }
+
+    #[test]
+    fn a_compute_table_of_samplers_slots_constants_and_a_pointer_row() {
+        let mut rows: Vec<_> = (0..16).map(sampler).collect();
+        rows.extend((0..5).map(|n| table(0, 4, n * SLOT_DWORDS)));
+        rows.push(constants(1, 5, 2));
+        rows.push(unknown(5, 7));
+        let map = compute_stage(8, &rows).unwrap();
+        assert_eq!(
+            map.sources,
+            [
+                at(4, SourceKind::Table { parameter: 0 }),
+                at(
+                    5,
+                    SourceKind::Constants {
+                        parameter: 1,
+                        count: 2
+                    }
+                ),
+                at(7, SourceKind::Unknown { kind: 5 }),
+            ]
+        );
+        // With a kind 6 row last, kind 5 is the SGPR before it.
+        let mut with_six = rows.clone();
+        with_six.pop();
+        with_six.push(unknown(5, 7));
+        with_six.push(unknown(6, 8));
+        let map = compute_stage(9, &with_six).unwrap();
+        assert_eq!(map.sources.len(), 4);
+        assert_eq!(map.sources[2], at(7, SourceKind::Unknown { kind: 5 }));
+        assert_eq!(
+            table_slots(&rows).unwrap(),
+            [(0, 0), (0, 1), (0, 2), (0, 3), (0, 4)]
+        );
+    }
+
+    #[test]
+    fn table_slots_are_once_each_and_refuse_a_split_slot() {
+        let rows = [
+            table(1, 9, SLOT_DWORDS),
+            table(0, 8, 2 * SLOT_DWORDS),
+            table(0, 8, 2 * SLOT_DWORDS),
+            constants(2, 10, 1),
+            sampler(0),
+        ];
+        assert_eq!(table_slots(&rows).unwrap(), [(0, 2), (1, 1)]);
+        assert_eq!(table_slots(&[]).unwrap(), []);
+        assert_eq!(
+            table_slots(&[table(0, 8, 4)]),
+            Err(LaunchRefusal::Reserved { dword: 1, value: 4 })
         );
     }
 }

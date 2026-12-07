@@ -99,9 +99,9 @@ use anaconda_memory::list::replay::{
     Barrier, Bindings, ComputeDispatch, Draw, MeshDraw, Unresolved,
 };
 use anaconda_memory::list::resolve::{
-    compute_passes, compute_waves_bytes, dispatch_sgprs, dispatch_table_address, draw_work,
-    fetch_assumed_line, fetch_buffer, fetch_view, image_address, launch_sgprs, made_line,
-    memory_address, mesh_passes, mesh_work, placeholder, probe_line, region_refusal,
+    compute_passes, compute_waves_bytes, dispatch_buffers, dispatch_sgprs, dispatch_table_address,
+    draw_work, fetch_assumed_line, fetch_buffer, fetch_view, image_address, launch_sgprs,
+    made_line, memory_address, mesh_passes, mesh_work, placeholder, probe_line, region_refusal,
     resource_description, stops_reached, table_address, table_shadowed, target_refusal,
     vertex_line, waves_bytes, DrawFacts, ProbedImage, COMPUTE_GROUPS_PER_PASS,
     MESH_GROUPS_PER_PASS,
@@ -216,6 +216,10 @@ struct Inner {
     /// The draws since the last [`Resolve::ran`], each by its stop ring
     /// piece and what its slots count.
     pending: Vec<Pending>,
+    /// Each buffer of a compute program's first made dispatch since the
+    /// last [`Resolve::ran`], read back there and logged once (compute
+    /// replay plan D): the line's head and the buffer's address.
+    readbacks: Vec<(String, u64)>,
     /// The executes run, the fence the rings close and retire with.
     executes: u64,
     /// Every line logged, so each is logged once.
@@ -394,6 +398,7 @@ impl DrawResolver {
                 launch,
                 stops,
                 pending: Vec::new(),
+                readbacks: Vec::new(),
                 executes: 0,
                 logged: HashSet::new(),
                 fill: false,
@@ -635,6 +640,30 @@ impl DrawResolver {
         self.inner.lock().unwrap().log_once(line);
     }
 
+    /// The region of title memory at `address` opened for a dispatch to
+    /// write, or why not: no region holds it, it cannot be opened, it is
+    /// placed without unordered access, or it is over 4 GiB.
+    fn writable_region(&self, address: u64) -> Result<WritableRegion, String> {
+        // The held lock is let go before the caller logs through `inner`.
+        let mut held = self.held.lock().unwrap();
+        let (buffer, base, len) = held
+            .opened_at(&self.device, address)?
+            .ok_or_else(|| format!("no region holds {address:#x}"))?;
+        if let Some(why) = held.writes_refused(base) {
+            return Err(format!(
+                "the region {base:#x}+{len:#x} is placed without unordered access, so no dispatch writes it: {why}"
+            ));
+        }
+        let dwords = region_dwords(len)
+            .ok_or_else(|| format!("the region {base:#x}+{len:#x} is over 4 GiB"))?;
+        Ok(WritableRegion {
+            buffer,
+            base,
+            len,
+            dwords,
+        })
+    }
+
     /// The second region a draw of `description` is given (`memory1`):
     /// the GPU address of its dwords and its header, opened at the table
     /// handle `address` ([`table_address`]). `None` with no table, when
@@ -718,6 +747,28 @@ impl DrawResolver {
     }
 }
 
+/// A region of title memory a dispatch may write
+/// ([`DrawResolver::writable_region`]).
+struct WritableRegion {
+    /// The buffer placed over it.
+    buffer: ID3D12Resource,
+    /// Its title address and bytes.
+    base: u64,
+    len: u64,
+    /// The dwords a wave may read in it ([`region_dwords`]).
+    dwords: u32,
+}
+
+impl WritableRegion {
+    /// Whether the `bytes` at `address` are all inside it.
+    fn holds(&self, address: u64, bytes: u64) -> bool {
+        address >= self.base
+            && address
+                .checked_add(bytes)
+                .is_some_and(|end| end <= self.base + self.len)
+    }
+}
+
 /// The dwords a wave may read in a region of `len` bytes, or `None` when
 /// it is over 4 GiB: a 32-bit address names one byte only in a region of
 /// under 4 GiB (`anaconda_wave::memory::widened`).
@@ -734,6 +785,9 @@ fn layout_number(layout: Option<usize>) -> String {
 /// descriptors of the first shader-visible heap (32 bytes each), as far
 /// as the first shaders load from a table (0x40, run 122).
 const TABLE_LOGGED_DWORDS: usize = 32;
+/// Dwords read back from each buffer of a compute program's first made
+/// dispatch: one of the smallest program's 32-byte elements.
+const READBACK_DWORDS: usize = 8;
 
 impl Inner {
     /// How many host textures were made, or tried, for the title resource
@@ -1082,6 +1136,14 @@ impl Resolve for DrawResolver {
             );
             self.inner.lock().unwrap().log_once(line);
         })?;
+        let buffers = dispatch_buffers(&facts.table_slots, dispatch).map_err(|refusal| {
+            // Keyed on the program, so another slot or value logs no more.
+            let mut inner = self.inner.lock().unwrap();
+            if inner.logged.insert(format!("descriptor {program}")) {
+                eprintln!("[graphics] resolve: compute program {program}: {refusal}");
+            }
+            Unresolved::ComputeDescriptor
+        })?;
         let memory_refused = |why: String| {
             let line = format!("compute program {program}: memory: {why}");
             self.inner.lock().unwrap().log_once(line);
@@ -1089,30 +1151,50 @@ impl Resolve for DrawResolver {
         };
         let address = dispatch_table_address(launch, dispatch)
             .ok_or_else(|| memory_refused("no bound table names a region".to_string()))?;
-        // The held lock is let go before `memory_refused` takes `inner`.
-        let (opened, writes_refused) = {
-            let mut held = self.held.lock().unwrap();
-            let opened = held.opened_at(&self.device, address);
-            let refused = match &opened {
-                Ok(Some((_, base, _))) => held.writes_refused(*base).map(str::to_string),
-                _ => None,
-            };
-            (opened, refused)
+        let first = self.writable_region(address).map_err(memory_refused)?;
+        // Region 1 holds the named buffers that region 0 does not; one
+        // region more is all the launch block gives.
+        let outside: Vec<_> = buffers
+            .iter()
+            .filter(|b| !first.holds(b.view.address, b.view.bytes()))
+            .collect();
+        let second = match outside.first() {
+            None => None,
+            Some(from) => {
+                let second = self
+                    .writable_region(from.view.address)
+                    .map_err(memory_refused)?;
+                if let Some(other) = outside
+                    .iter()
+                    .find(|b| !second.holds(b.view.address, b.view.bytes()))
+                {
+                    return Err(memory_refused(format!(
+                        "the buffer {:#x}+{:#x} of root table {} slot {} is in neither the table's region {:#x}+{:#x} nor {:#x}+{:#x}, which slot {} gives",
+                        other.view.address,
+                        other.view.bytes(),
+                        other.parameter,
+                        other.slot,
+                        first.base,
+                        first.len,
+                        second.base,
+                        second.len,
+                        from.slot
+                    )));
+                }
+                Some((second, (from.parameter, from.slot)))
+            }
         };
-        let (region, base, len) = match opened {
-            Ok(Some(opened)) => opened,
-            Ok(None) => return Err(memory_refused(format!("no region holds {address:#x}"))),
-            Err(e) => return Err(memory_refused(e)),
-        };
-        if let Some(why) = writes_refused {
-            return Err(memory_refused(format!(
-                "the region {base:#x}+{len:#x} is placed without unordered access, so no dispatch writes it: {why}"
-            )));
-        }
-        let dwords = region_dwords(len).ok_or_else(|| {
-            memory_refused(format!("the region {base:#x}+{len:#x} is over 4 GiB"))
-        })?;
-        let regions = [Region { base, dwords }, Region::NONE];
+        let (base, len) = (first.base, first.len);
+        let regions = [
+            Region {
+                base,
+                dwords: first.dwords,
+            },
+            second.as_ref().map_or(Region::NONE, |(r, _)| Region {
+                base: r.base,
+                dwords: r.dwords,
+            }),
+        ];
         let groups = dispatch.groups[0];
         let mut inner = self.inner.lock().unwrap();
         // Made before any ring space is taken: it is what can fail. A
@@ -1138,10 +1220,42 @@ impl Resolve for DrawResolver {
             .ok_or(Unresolved::Arguments)?;
         let what = format!("compute program {program}");
         if inner.logged.insert(format!("made {what}")) {
+            let region1 = match &second {
+                Some((r, (parameter, slot))) => format!(
+                    "region 1 {:#x}+{:#x} from root table {parameter} slot {slot}",
+                    r.base, r.len
+                ),
+                None => "no region 1".to_string(),
+            };
+            let said: Vec<_> = buffers
+                .iter()
+                .map(|b| {
+                    let access = if b.view.writable {
+                        "writable"
+                    } else {
+                        "read only"
+                    };
+                    format!(
+                        "table {} slot {} {:#x}+{:#x} {access}",
+                        b.parameter,
+                        b.slot,
+                        b.view.address,
+                        b.view.bytes()
+                    )
+                })
+                .collect();
             eprintln!(
-                "[graphics] resolve: {what}: first made dispatch: groups {groups} in {} passes, region {base:#x}+{len:#x} from the table at {address:#x}",
-                passes.len()
+                "[graphics] resolve: {what}: first made dispatch: groups {groups} in {} passes, region 0 {base:#x}+{len:#x} from the table at {address:#x}, {region1}, buffers [{}]",
+                passes.len(),
+                said.join(", ")
             );
+            inner.readbacks.extend(buffers.iter().map(|b| {
+                let head = format!(
+                    "{what}: after its first made dispatch, root table {} slot {} buffer at {:#x}",
+                    b.parameter, b.slot, b.view.address
+                );
+                (head, b.view.address)
+            }));
         }
         inner.pending.push(Pending {
             at: stops_at,
@@ -1151,13 +1265,19 @@ impl Resolve for DrawResolver {
             stop_names: facts.stop_names.clone(),
         });
         let stops = inner.stops.address + stops_at;
-        // SAFETY: a live buffer: this clone holds it, and no free closes its
-        // heap while the execute holds the replay lock.
-        let memory = unsafe { region.GetGPUVirtualAddress() };
+        // SAFETY: live buffers: these clones hold them, and no free closes
+        // their heaps while the execute holds the replay lock.
+        let memory = unsafe { first.buffer.GetGPUVirtualAddress() };
+        let region1 = second.map(|(r, _)| {
+            // SAFETY: as above.
+            let at = unsafe { r.buffer.GetGPUVirtualAddress() };
+            (r.buffer, at)
+        });
         Ok(ComputeArguments {
             pipeline,
-            region,
+            region: first.buffer,
             memory,
+            region1,
             waves,
             stops,
             passes,
@@ -1266,6 +1386,16 @@ impl Resolve for DrawResolver {
         inner.launch.free(execute);
         inner.stops.free(execute);
         inner.retired.clear();
+        // Read with `inner` let go: `title_dwords` takes the held lock.
+        let readbacks = std::mem::take(&mut inner.readbacks);
+        drop(inner);
+        for (head, address) in readbacks {
+            let line = match self.title_dwords::<READBACK_DWORDS>(address) {
+                Ok((_, dwords)) => format!("{head} reads {dwords:?}"),
+                Err(why) => format!("{head} not read: {why}"),
+            };
+            eprintln!("[graphics] resolve: {line}");
+        }
         reached
     }
 }

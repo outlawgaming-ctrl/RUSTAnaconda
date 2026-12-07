@@ -56,7 +56,8 @@ use crate::shaders::{title_bytes, title_write};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::replay::{Executed, FirstDispatches, FirstMeshIndirects};
 use anaconda_memory::list::table::{
-    logged_dispatches, logged_mesh_indirects, TableRead, WriteTargets, TABLE_READ_BYTES,
+    logged_dispatches, logged_mesh_indirects, made_dispatches, TableRead, WriteTargets,
+    TABLE_READ_BYTES,
 };
 use anaconda_memory::list::{Command, Recording};
 use anaconda_memory::GpuMemory;
@@ -329,6 +330,11 @@ static ROOT_SIGNATURES_SAID: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 /// its program. Evidence only: the bytes are read unordered with the
 /// title's GPU work. Read after the mesh counts, which decide which mesh
 /// dispatches are logged.
+///
+/// The tables of every dispatch, direct or indirect, of a program whose
+/// entry was made are read too, once each with the logged ones: the host
+/// binds the buffers its program's slots name from them (compute replay
+/// plan D).
 fn read_dispatch_tables(recording: &mut Recording) {
     let taken = {
         let mut first = TABLES_READ.lock().unwrap_or_else(PoisonError::into_inner);
@@ -348,15 +354,21 @@ fn read_dispatch_tables(recording: &mut Recording) {
             list::log_program_dispatch_argument(dispatch.program, arguments, offset);
         }
     }
-    let targets = super::write_targets();
-    let dispatches = taken.into_iter().map(|d| (d.index, d.tables));
-    let mut read: Vec<_> = dispatches
+    let made = made_dispatches(recording.commands());
+    // By command index, for replay's lookup; a dispatch both logged and
+    // made is read once.
+    let wanted: BTreeMap<_, _> = taken
+        .into_iter()
+        .map(|d| (d.index, d.tables))
         .chain(meshes)
+        .chain(made)
+        .collect();
+    let targets = super::write_targets();
+    let read = wanted
+        .into_iter()
         .map(|(index, tables)| (index, read_tables(tables, &targets)))
         .collect();
     drop(targets);
-    // Kept by command index, for replay's lookup.
-    read.sort_by_key(|&(index, _)| index);
     recording.set_dispatch_tables(read);
 }
 
@@ -735,12 +747,22 @@ mod tests {
                 zero.repeat(6)
             )
         );
-        // Past the program's cap nothing more is read.
+        // Past the program's cap a dispatch of a program whose entry was
+        // made is still read, for the buffers its slots name; one whose
+        // entry was not made is not.
         for _ in 1..anaconda_memory::list::replay::DISPATCHES_LOGGED_EACH {
             hand_over(&Fake::default(), &[list(&commands)], &HatchTally::new());
         }
         let gpu = Fake::default();
         hand_over(&gpu, &[list(&commands)], &HatchTally::new());
+        assert_eq!(gpu.dispatch_tables.lock().unwrap()[0], Some(read));
+        let mut unmade = commands;
+        unmade[0] = Command::ComputePipeline(ComputePipeline {
+            program,
+            form: ComputeForm::Undescribed,
+        });
+        let gpu = Fake::default();
+        hand_over(&gpu, &[list(&unmade)], &HatchTally::new());
         assert_eq!(*gpu.dispatch_tables.lock().unwrap(), [None]);
     }
 

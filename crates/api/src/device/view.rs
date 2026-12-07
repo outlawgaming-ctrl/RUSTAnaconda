@@ -38,19 +38,29 @@
 //! real T# there, not a record: the shader reads those words as they are.
 //! Nothing makes a host view from it yet, so it counts and logs as the
 //! others.
+//!
+//! Slot 19 takes the PC's `(resource, counter, description, handle)` (251
+//! logged calls of run 225 name a resource and a heap index in that
+//! order; none passed a counter). Only a buffer the host made over title
+//! memory is served, with no counter and its description one of the three
+//! buffer forms `BufferView::unordered` takes; the record goes into the
+//! descriptor as slot 70's does, tagged writable, and a dispatch binds
+//! the buffer from it (compute replay plan D). It counts and logs as the
+//! others. An unserved call's line holds the description's dwords, so a
+//! run names a form not taken.
 
 use super::list::POINTER_BYTES;
 use super::{
     callers, is_kind, trace, unserved, Object, Resource, CREATE_BUFFER_VIEW,
-    CREATE_DEPTH_STENCIL_VIEW, CREATE_RENDER_TARGET_VIEW, CREATE_SHADER_RESOURCE_VIEW, DEVICE_KIND,
-    RESOURCE_KIND, S_OK,
+    CREATE_DEPTH_STENCIL_VIEW, CREATE_RENDER_TARGET_VIEW, CREATE_SHADER_RESOURCE_VIEW,
+    CREATE_UNORDERED_ACCESS_VIEW, DEVICE_KIND, RESOURCE_KIND, S_OK,
 };
 use crate::shaders::{title_bytes, title_write};
 use anaconda_measure::Hatch;
 use anaconda_memory::list::shader_view::{self, TextureView};
 use anaconda_memory::list::target::{self, TargetKind, TargetView};
 use anaconda_memory::list::view::{
-    BufferView, DESCRIPTOR_BYTES, RESOURCE_DESC_BYTES, VIEW_DESC_BYTES,
+    BufferView, DESCRIPTOR_BYTES, RESOURCE_DESC_BYTES, UNORDERED_DESC_BYTES, VIEW_DESC_BYTES,
 };
 use anaconda_native::{with_run, RunContext};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -60,11 +70,12 @@ use std::sync::atomic::{AtomicU32, Ordering};
 const VIEW_BYTES_MAX: u64 = 64 << 10;
 
 /// The served device slots, in the order [`SERVED`] counts them.
-const SERVED_SLOTS: [usize; 4] = [
+const SERVED_SLOTS: [usize; 5] = [
     CREATE_BUFFER_VIEW,
     CREATE_RENDER_TARGET_VIEW,
     CREATE_DEPTH_STENCIL_VIEW,
     CREATE_SHADER_RESOURCE_VIEW,
+    CREATE_UNORDERED_ACCESS_VIEW,
 ];
 
 /// Served calls so far, by slot in [`SERVED_SLOTS`]. A slot's own count in
@@ -159,6 +170,41 @@ pub(super) extern "win64" fn create_shader_resource_view(
         made.map(|v| shader_view_line(&v, words[2])),
         this,
         words,
+    )
+}
+
+/// Slot 19, `CreateUnorderedAccessView(resource, counter resource, *const
+/// description, CPU handle)`: three registers and the handle on the stack.
+#[allow(clippy::too_many_arguments)]
+pub(super) extern "win64" fn create_unordered_access_view(
+    this: *const Object,
+    a: usize,
+    b: usize,
+    c: usize,
+    s0: usize,
+    s1: usize,
+    s2: usize,
+    s3: usize,
+    s4: usize,
+) -> u32 {
+    let words = [a, b, c, s0, s1, s2, s3, s4];
+    let made = with_run(|run| counted_in(run, || unordered_made(this, words))).flatten();
+    serve(
+        CREATE_UNORDERED_ACCESS_VIEW,
+        made.map(|v| unordered_line(&v, words[3])),
+        this,
+        words,
+    )
+}
+
+/// A made unordered-access view as logged.
+fn unordered_line(view: &BufferView, handle: usize) -> String {
+    format!(
+        "unordered access view {handle:#x} -> buffer {:#x}, {:#x} bytes, stride {}, format {}",
+        view.address,
+        view.bytes(),
+        view.stride,
+        view.format_code
     )
 }
 
@@ -287,6 +333,24 @@ fn shader_view_made(this: *const Object, words: Words) -> Option<TextureView> {
     title_write(descriptor, &made.descriptor()).then_some(made)
 }
 
+/// The unordered-access view the call makes, its record written into the
+/// title's descriptor, or `None` when an argument fails a check. Nothing
+/// is written unless every check passed.
+fn unordered_made(this: *const Object, words: Words) -> Option<BufferView> {
+    let [resource, counter, view, descriptor] = [0, 1, 2, 3].map(|i| words[i] as u64);
+    if !is_kind(this.cast(), DEVICE_KIND) || counter != 0 {
+        return None;
+    }
+    // A buffer over title memory: the wave writes the title's bytes.
+    let made_over = host_resource(resource).filter(|r| r.title)?;
+    let view = title_bytes(view, UNORDERED_DESC_BYTES as u64)?;
+    let made = BufferView::unordered(made_over.address, made_over.width(), &view)?;
+    // As a target view's: the title copies the descriptor, so its bytes
+    // must be there to read back, not only to write.
+    title_bytes(descriptor, DESCRIPTOR_BYTES as u64)?;
+    title_write(descriptor, &made.descriptor()).then_some(made)
+}
+
 /// A descriptor heap's memory: where it starts, how many descriptors it
 /// holds and the bytes of each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,12 +372,13 @@ pub(super) fn slot_in(heaps: &[HeapSpan], handle: u64) -> Option<(u64, u64)> {
 }
 
 /// Where an unserved view creation's arguments are, by argument word: its
-/// resource object, its counter resource, and each descriptor handle with
-/// its role.
+/// resource object, its counter resource, each descriptor handle with its
+/// role, and the description whose dwords the line holds, with its bytes.
 struct ViewShape {
     resource: Option<usize>,
     counter: Option<usize>,
     descriptors: &'static [(usize, &'static str)],
+    description: Option<(usize, usize)>,
 }
 
 /// The argument layout of device method `slot` read as a view creation
@@ -328,17 +393,20 @@ fn view_shape(slot: usize) -> Option<ViewShape> {
         // Shader resource, render target, depth: (resource, desc, handle).
         18 | 20 | 21 => (Some(0), None, DESCRIPTOR_THIRD),
         // CreateUnorderedAccessView(resource, counter, desc, handle).
-        19 => (Some(0), Some(1), &[(3, "descriptor")][..]),
+        CREATE_UNORDERED_ACCESS_VIEW => (Some(0), Some(1), &[(3, "descriptor")][..]),
         // CopyDescriptorsSimple(count, destination, source, type).
         24 => (None, None, &[(1, "destination"), (2, "source")][..]),
         // The buffer view at an address: (resource desc, view desc, handle).
         CREATE_BUFFER_VIEW => (None, None, DESCRIPTOR_THIRD),
         _ => return None,
     };
+    // Only slot 19's description: its forms are the ones a run must name.
+    let description = (slot == CREATE_UNORDERED_ACCESS_VIEW).then_some((2, UNORDERED_DESC_BYTES));
     Some(ViewShape {
         resource,
         counter,
         descriptors,
+        description,
     })
 }
 
@@ -346,12 +414,14 @@ fn view_shape(slot: usize) -> Option<ViewShape> {
 /// view creation, from its argument `words` (compute replay plan E): each
 /// resource object with its title address and bytes when `resource` knows
 /// it, and each descriptor handle with its heap and index when `heap`
-/// knows it. `None` for a method not read as one.
+/// knows it, and slot 19's description's dwords when `read` reads them.
+/// `None` for a method not read as one.
 pub(super) fn unserved_view_line(
     slot: usize,
     words: &[usize],
     resource: impl Fn(u64) -> Option<(u64, u64)>,
     heap: impl Fn(u64) -> Option<(u64, u64)>,
+    read: impl Fn(u64, u64) -> Option<Vec<u8>>,
 ) -> Option<String> {
     let shape = view_shape(slot)?;
     let object = |role: &str, at: usize| {
@@ -377,6 +447,19 @@ pub(super) fn unserved_view_line(
             None => format!("{role} {handle:#x}, in no heap made here"),
         }
     }));
+    if let Some((at, bytes)) = shape.description {
+        let pointer = words[at] as u64;
+        said.push(match read(pointer, bytes as u64) {
+            Some(bytes) => {
+                let dwords: Vec<u32> = bytes
+                    .chunks_exact(4)
+                    .map(|d| u32::from_le_bytes([d[0], d[1], d[2], d[3]]))
+                    .collect();
+                format!("description {dwords:08x?}")
+            }
+            None => format!("description {pointer:#x}, not readable"),
+        });
+    }
     Some(format!(
         "view creation by method {slot} not served: {}",
         said.join(", ")
@@ -460,12 +543,19 @@ pub(super) mod tests {
                 handle,
             )
         };
-        let line = |slot, words: &[usize]| unserved_view_line(slot, words, resource, heap);
+        let description: Vec<u8> = (1..=10u32).flat_map(u32::to_le_bytes).collect();
+        let read = |at, len| (at == 0x777 && len == 0x28).then(|| description.clone());
+        let line = |slot, words: &[usize]| unserved_view_line(slot, words, resource, heap, read);
         assert_eq!(
             line(19, &[0x50, 0, 0x777, 0x1000 + 0x98 * 32]).unwrap(),
             "view creation by method 19 not served: resource 0x50 at title address \
-             0xd659c4000 (0x8000 bytes), counter none, descriptor 0x2300 = heap 0x1000 index 0x98"
+             0xd659c4000 (0x8000 bytes), counter none, descriptor 0x2300 = heap 0x1000 index 0x98, \
+             description [00000001, 00000002, 00000003, 00000004, 00000005, 00000006, 00000007, \
+             00000008, 00000009, 0000000a]"
         );
+        assert!(line(19, &[0x50, 0, 0x778, 0x1000])
+            .unwrap()
+            .ends_with(", description 0x778, not readable"));
         assert_eq!(
             line(18, &[0x60, 0x777, 0x9000]).unwrap(),
             "view creation by method 18 not served: resource 0x60, not a resource made here, \
@@ -533,6 +623,7 @@ pub(super) mod tests {
                 elements: 6,
                 stride: 0,
                 format_code: FORMAT_CODE,
+                writable: false,
             }
         );
         assert_eq!(hatches.get(Hatch::GraphicsNotServed), 1);
@@ -936,5 +1027,102 @@ pub(super) mod tests {
             VTABLES[DEVICE_KIND].0[CREATE_BUFFER_VIEW],
             create_buffer_view as *const ()
         );
+    }
+
+    use anaconda_memory::list::view::fixture::{unordered_desc, R32_TYPELESS, UNORDERED_RAW};
+
+    /// A slot 19 call as the vtable entry makes it, in `run`.
+    fn call_unordered(run: &RunContext, this: *const Object, words: [usize; 4]) -> u32 {
+        let [a, b, c, d] = words;
+        let words = [a, b, c, d, 7, 7, 7, 7];
+        let made =
+            counted_in(run, || unordered_made(this, words)).map(|v| unordered_line(&v, words[3]));
+        serve(CREATE_UNORDERED_ACCESS_VIEW, made, this, words)
+    }
+
+    /// Where the test buffer's title memory is. Nothing reads it.
+    const BUFFER_AT: u64 = 0xd_6000_0000;
+
+    #[test]
+    fn an_unordered_view_of_a_host_buffer_writes_a_writable_record() {
+        let (run, hatches) = run(Some(Replays(true)));
+        let buffer = resource_at(resource_desc(0x8000), BUFFER_AT);
+        let view = unordered_desc(0, 0, 0x400, 32, 0);
+        let mut descriptor = free_slot();
+        let d = descriptor.as_mut_ptr() as usize;
+        assert_eq!(
+            call_unordered(&run, device(), [buffer, 0, at(&view), d]),
+            S_OK
+        );
+        let made = BufferView::from_descriptor(&descriptor).unwrap();
+        assert_eq!(
+            (made.address, made.bytes(), made.writable),
+            (BUFFER_AT, 0x8000, true)
+        );
+        assert_eq!(hatches.get(Hatch::GraphicsNotServed), 1);
+        // The raw form too.
+        let raw = unordered_desc(R32_TYPELESS, 0, 0x2000, 0, UNORDERED_RAW);
+        assert_eq!(
+            call_unordered(&run, device(), [buffer, 0, at(&raw), d]),
+            S_OK
+        );
+        assert_eq!(hatches.get(Hatch::GraphicsNotServed), 2);
+        assert_eq!(
+            VTABLES[DEVICE_KIND].0[CREATE_UNORDERED_ACCESS_VIEW],
+            create_unordered_access_view as *const ()
+        );
+    }
+
+    #[test]
+    fn an_unordered_view_that_fails_a_check_leaves_the_descriptor_alone() {
+        let (on, hatches) = run(Some(Replays(true)));
+        let (off, off_hatches) = run(Some(Replays(false)));
+        let buffer = resource_at(resource_desc(0x8000), BUFFER_AT);
+        let host_memory = resource_over(resource_desc(0x8000), BUFFER_AT, false);
+        let texture = resource_at(texture_desc(R8G8B8A8_UNORM, 1, 1), BUFFER_AT);
+        let view = unordered_desc(0, 0, 0x400, 32, 0);
+        let past = unordered_desc(0, 0, 0x401, 32, 0);
+        let mut descriptor = free_slot();
+        let (r, v, d) = (buffer, at(&view), descriptor.as_mut_ptr() as usize);
+        let word = [0u64; 8];
+        let queue = Object::new(&VTABLES[QUEUE_KIND]);
+        let refused: [(&RunContext, *const Object, [usize; 4]); 10] = [
+            (&off, device(), [r, 0, v, d]),
+            (&on, &queue, [r, 0, v, d]),
+            // A counter resource.
+            (&on, device(), [r, r, v, d]),
+            // No resource, not a resource made here, one over host memory,
+            // a texture.
+            (&on, device(), [0, 0, v, d]),
+            (&on, device(), [address(&word), 0, v, d]),
+            (&on, device(), [host_memory, 0, v, d]),
+            (&on, device(), [texture, 0, v, d]),
+            // No description, one past the buffer, no descriptor.
+            (&on, device(), [r, 0, 0, d]),
+            (&on, device(), [r, 0, at(&past), d]),
+            (&on, device(), [r, 0, v, 0]),
+        ];
+        for (n, (run, this, words)) in refused.into_iter().enumerate() {
+            assert_eq!(call_unordered(run, this, words), E_NOTIMPL, "case {n}");
+        }
+        assert_eq!(descriptor, free_slot());
+        for tally in [&hatches, &off_hatches] {
+            assert_eq!(tally.get(Hatch::GraphicsNotServed), 0, "no view made");
+        }
+        // The same call with nothing wrong is served.
+        assert_eq!(call_unordered(&on, device(), [r, 0, v, d]), S_OK);
+        assert_ne!(descriptor, free_slot());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_unordered_view_into_an_unmapped_descriptor_is_not_served() {
+        let (run, hatches) = run(Some(Replays(true)));
+        let unmapped = super::super::tests::reserved_page();
+        let buffer = resource_at(resource_desc(0x8000), BUFFER_AT);
+        let view = unordered_desc(0, 0, 0x400, 32, 0);
+        let words = [buffer, 0, at(&view), unmapped];
+        assert_eq!(call_unordered(&run, device(), words), E_NOTIMPL);
+        assert_eq!(hatches.get(Hatch::GraphicsNotServed), 0);
     }
 }
