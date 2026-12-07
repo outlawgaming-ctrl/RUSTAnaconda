@@ -34,6 +34,14 @@ pub const THREAD_VGPR: u8 = 0;
 /// EXEC at launch for a group of `threads` threads: its first `threads`
 /// lanes, as the hardware leaves the lanes of a partial wave out.
 ///
+/// The lanes past `threads` are still launched in the wave's sense
+/// (`Wave64::launched` stays whole), holding `v0` = their lane number and
+/// the head's other registers. A program that widens EXEC runs them on
+/// that state, in the interpreter and the lowered HLSL alike, where the
+/// hardware leaves it undefined (`Hatch::ComputeLaunchAssumed`).
+// shortcut: a widened partial wave is run, not refused; mark the lanes
+// unlaunched (`LANE_NOT_LAUNCHED`) if a compute program is seen to widen.
+///
 /// Panics when `threads` is 0 or more than [`GROUP_THREADS`].
 pub fn launch_exec(threads: usize) -> u64 {
     assert!(
@@ -158,6 +166,19 @@ mod tests {
         }
         assert_eq!(after[COUNT_AT], before[COUNT_AT] + THREADS as u32);
         assert_eq!(after[LANES..COUNT_AT], before[LANES..COUNT_AT]);
+    }
+
+    #[test]
+    fn a_partial_group_that_widens_exec_runs_its_other_lanes() {
+        // s_mov_b64 exec, -1; v_mov_b32 v3, v0; s_endpgm.
+        const WIDEN_THEN_MOVE: &[u32] = &[0xbefe_04c1, 0x7e06_0300, 0xbf81_0000];
+        const THREADS: usize = 17;
+        let mut wave = launch(&Wave64::new(), 4, 0, THREADS);
+        let ended = wave.run(WIDEN_THEN_MOVE, 64);
+        assert!(ended.is_ok(), "{ended:?}");
+        for lane in 0..LANES {
+            assert_eq!(wave.vgpr(3, lane), lane as u32, "lane {lane}");
+        }
     }
 
     #[test]

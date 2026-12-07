@@ -70,6 +70,16 @@ fn a_one_thread_pass_stores_one_element_a_group_as_the_interpreter_does() {
     group_writes_as_interpreted(&gpu, 1);
 }
 
+#[test]
+fn a_pass_of_a_partial_high_dword_stores_as_the_interpreter_does() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    // 33 threads: EXEC's low dword whole, its high dword lane 32 alone.
+    group_writes_as_interpreted(&gpu, 33);
+}
+
 /// Checks a WARP pass of [`GROUP_WRITES`] in groups of `threads` threads
 /// against the interpreter: each wave's registers and outcome, and the
 /// memory after.

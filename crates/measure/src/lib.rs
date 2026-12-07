@@ -293,7 +293,10 @@ pub enum Hatch {
     /// group read from the container's `PSV0` part. Those facts follow
     /// public descriptions of the GPU family, not a console capture. The
     /// launch rows starting at s4 (compute replay plan D) are read off the
-    /// title's compute programs' code, not a capture either.
+    /// title's compute programs' code, not a capture either. The lanes
+    /// past a partial group's threads hold their lane number in `v0` and
+    /// zero or the head's values elsewhere, and run if the program widens
+    /// EXEC; the hardware leaves their state undefined.
     /// Counted once per such dispatch. Removed when a console capture
     /// shows a compute wave's launch registers.
     ComputeLaunchAssumed,

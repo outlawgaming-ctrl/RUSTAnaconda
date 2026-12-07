@@ -18,7 +18,7 @@ use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::fetch::FETCH_RANGE;
 use anaconda_wave::float;
 use anaconda_wave::launch::{packing_difference, CROSSES_UNLAUNCHED, LANE_NOT_LAUNCHED};
-use anaconda_wave::memory::NOT_GIVEN;
+use anaconda_wave::memory::{DWORD_BYTES, NOT_GIVEN};
 use anaconda_wave::scalar::{
     extracted_signed, field_width, EXEC_OPS, FIELD_WIDTH, PURE, SIGNED_FIELD_END,
 };
@@ -265,7 +265,7 @@ fn a_one_thread_group_writes_one_element_and_its_other_lanes_nothing() {
     // names; every other entry and dword as it was.
     let (waves, memory) = interpreted_threads(GROUP_APPENDS, 1);
     assert!(waves.iter().all(|(_, _, ended)| ended.is_ok()));
-    let count_at = (APPEND_COUNT_BYTE / 4) as usize;
+    let count_at = (APPEND_COUNT_BYTE / DWORD_BYTES as u32) as usize;
     let mut want = before.clone();
     want[count_at] = before[count_at].wrapping_add(GROUPS);
     for group in 0..GROUPS {

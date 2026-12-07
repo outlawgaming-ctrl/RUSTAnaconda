@@ -2773,8 +2773,15 @@ compute, and drawn from what the waves exported.
    (`DrawError::GroupThreads`). Every vector instruction, load, store and
    atomic already reads EXEC, in the interpreter and in the lowered lane
    loops (`lane_bit(exec, lane)`), so the lanes past the group's threads
-   load, store and write nothing; v0 still holds each lane's number in
-   every lane, as before. `Hatch::ComputeLaunchAssumed`'s text now says
+   load, store and write nothing while EXEC is not widened; v0 still
+   holds each lane's number in every lane, as before. Those lanes stay
+   launched in the wave's sense (`Wave64::launched` whole, no
+   `LANE_NOT_LAUNCHED` check in the entry): a program that widens EXEC
+   runs them on v0 = lane and the head's other registers, in the
+   interpreter and the HLSL alike, where the hardware leaves them
+   undefined. That is chosen over refusing, because the draw rules would
+   also refuse every `v_mbcnt` and cross-lane read in a partial group;
+   `Hatch::ComputeLaunchAssumed` says it, and a wave test pins it. `Hatch::ComputeLaunchAssumed`'s text now says
    EXEC as the group's first lanes is assumed. The host pass is
    unchanged: it dispatches groups only. Proof: compiled and unit tested
    (the EXEC masks, a wave of 17 threads whose other lanes neither load,
