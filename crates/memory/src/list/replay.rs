@@ -24,8 +24,15 @@
 //! (docs/shader-draw-form.md §12.4 step 4). It is counted with the draws,
 //! and refused by name under no mesh pipeline ([`Unresolved::MeshNotBound`]),
 //! under one whose entries were not made ([`Unresolved::MeshUndescribed`]),
-//! indirect ([`Unresolved::MeshIndirect`]), and with groups in y or z
-//! ([`Unresolved::MeshGroups`]). A draw call under a mesh pipeline is
+//! and with groups in y or z ([`Unresolved::MeshGroups`]). An indirect mesh
+//! dispatch (slot 61) is made as a direct one, from the group counts the
+//! queue read when its list was executed ([`Recording::mesh_groups`],
+//! §12.4 step 6), and counted [`Executed::draws_mesh_indirect_assumed`].
+//! Its count is refused first: none read ([`Unresolved::MeshIndirect`]), a
+//! buffer the GPU may write ([`Unresolved::MeshIndirectGpuWritten`]), a
+//! count of 0 ([`Unresolved::MeshIndirectEmpty`]) or past
+//! [`super::DISPATCH_GROUPS_MAX`] ([`Unresolved::MeshIndirectRange`]),
+//! then a direct dispatch's reasons. A draw call under a mesh pipeline is
 //! refused ([`Unresolved::MeshPipeline`]). A draw under
 //! the console's rectangle list is handed to the host as a triangle list,
 //! three vertices a rectangle, for a rectangle pipeline's geometry entry to
@@ -223,9 +230,24 @@ pub enum Unresolved {
     /// facts carry no mesh, it has no passes, or the resolver makes no
     /// mesh draws.
     MeshDispatch,
-    /// An indirect mesh dispatch (slot 61 with a mesh argument), whose
-    /// group count the GPU may write (§12.4 step 6).
+    /// An indirect mesh dispatch (slot 61 with a mesh argument) whose group
+    /// counts the queue did not read at the execute: the argument's bytes
+    /// are outside its buffer or unreadable, or no execute read them
+    /// (§12.4 step 6).
     MeshIndirect,
+    /// An indirect mesh dispatch whose argument buffer the title's GPU may
+    /// write: a buffer barrier gave it unordered access, or a list copy
+    /// from such a buffer landed in it. No compute dispatch is replayed to
+    /// write it, so what memory holds is not its count.
+    MeshIndirectGpuWritten,
+    /// An indirect mesh dispatch whose count read 0 in x, y or z: D3D12
+    /// runs nothing for it, and it is also what a count no replayed pass
+    /// wrote reads as, so it is counted with the dropped draws.
+    MeshIndirectEmpty,
+    /// An indirect mesh dispatch whose count read past
+    /// [`super::DISPATCH_GROUPS_MAX`] in x, y or z: slot 129 serves no
+    /// such count, so the bytes are most likely not one.
+    MeshIndirectRange,
     /// A mesh dispatch under a mesh pipeline whose draw entries were not
     /// made ([`Command::MeshPipeline`]): no pixel shader, or an entry
     /// refused (logged once a pipeline).
@@ -286,6 +308,9 @@ impl Unresolved {
         Unresolved::Image,
         Unresolved::MeshDispatch,
         Unresolved::MeshIndirect,
+        Unresolved::MeshIndirectGpuWritten,
+        Unresolved::MeshIndirectEmpty,
+        Unresolved::MeshIndirectRange,
         Unresolved::MeshUndescribed,
         Unresolved::MeshPipeline,
         Unresolved::MeshNotBound,
@@ -397,6 +422,10 @@ pub struct Executed {
     /// Made mesh draws, whose waves are launched by assumed launch facts
     /// (`Hatch::MeshLaunchAssumed`, docs/shader-draw-form.md §12.4 step 4).
     pub draws_mesh_launch_assumed: u64,
+    /// Made indirect mesh draws, whose group counts were read from title
+    /// memory at the execute (`Hatch::MeshIndirectAssumed`,
+    /// docs/shader-draw-form.md §12.4 step 6).
+    pub draws_mesh_indirect_assumed: u64,
     /// Stop reasons the made draws reached, one for each reason of each
     /// draw (`Hatch::ShaderStopped`).
     pub stops_reached: u64,
@@ -414,6 +443,7 @@ impl Executed {
                 self.draws_interpolation_assumed += u64::from(made.interpolation_assumed);
                 self.draws_placeholder += u64::from(made.placeholder);
                 self.draws_mesh_launch_assumed += u64::from(made.mesh_launch_assumed);
+                self.draws_mesh_indirect_assumed += u64::from(made.mesh_indirect_assumed);
             }
             Err(why) => self.draws_refused.add(why),
         }
@@ -423,7 +453,8 @@ impl Executed {
     /// finish: what it recorded is not shown to have been made (the GPU
     /// may have run some of it), so every made draw and clear is counted
     /// refused for [`Unresolved::Host`], and none waited, approximated,
-    /// drew a placeholder, launched a mesh wave or reached a stop.
+    /// drew a placeholder, launched a mesh wave, read an indirect count or
+    /// reached a stop.
     pub fn host_failed(mut self) -> Executed {
         self.draws_refused
             .add_count(Unresolved::Host, self.draws_made);
@@ -440,6 +471,7 @@ impl Executed {
         self.draws_interpolation_assumed = 0;
         self.draws_placeholder = 0;
         self.draws_mesh_launch_assumed = 0;
+        self.draws_mesh_indirect_assumed = 0;
         self.stops_reached = 0;
         self
     }
@@ -649,6 +681,9 @@ pub struct Made {
     /// Whether it is a mesh draw, whose waves are launched by assumed
     /// launch facts (`Hatch::MeshLaunchAssumed`).
     pub mesh_launch_assumed: bool,
+    /// Whether it is an indirect mesh draw, whose group counts were read
+    /// from title memory at the execute (`Hatch::MeshIndirectAssumed`).
+    pub mesh_indirect_assumed: bool,
 }
 
 /// What makes decoded draws, clears and barriers on a GPU, or says why not.
@@ -756,13 +791,19 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                 }
                 // A mesh dispatch draws: it is counted with the draws.
                 Command::DispatchMesh { x, y, z } => {
-                    let made = decode_mesh(recording, &bound, [x, y, z])
-                        .and_then(|m| in_step(stale, m.target_resources(), m))
-                        .and_then(|m| host.mesh(&m));
-                    executed.count_draw(made);
+                    executed.count_draw(mesh_made(recording, &bound, [x, y, z], stale, host));
                 }
+                // Made as a direct one, from the counts the queue read.
                 Command::DispatchMeshIndirect { .. } => {
-                    executed.draws_refused.add(Unresolved::MeshIndirect)
+                    let made = recording
+                        .mesh_groups(index)
+                        .unwrap_or(Err(Unresolved::MeshIndirect))
+                        .and_then(|groups| mesh_made(recording, &bound, groups, stale, host))
+                        .map(|made| Made {
+                            mesh_indirect_assumed: true,
+                            ..made
+                        });
+                    executed.count_draw(made);
                 }
                 Command::Draw { .. } | Command::DrawIndexed { .. } if bound.mesh => {
                     executed.draws_refused.add(Unresolved::MeshPipeline)
@@ -845,6 +886,40 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
         }
     }
     executed
+}
+
+/// The mesh draw of `groups` the host made with the state `bound` holds in
+/// `recording`, or why not: [`decode_mesh`]'s reasons, a target out of
+/// step, then the host's.
+fn mesh_made(
+    recording: &Recording,
+    bound: &Bound,
+    groups: [u32; 3],
+    stale: &Stale,
+    host: &mut dyn Host,
+) -> Result<Made, Unresolved> {
+    decode_mesh(recording, bound, groups)
+        .and_then(|m| in_step(stale, m.target_resources(), m))
+        .and_then(|m| host.mesh(&m))
+}
+
+/// The group counts of an indirect mesh dispatch that `read` from its
+/// argument, or why replay refuses it, in this order: its buffer may be
+/// `gpu_written` ([`Unresolved::MeshIndirectGpuWritten`]), a count is 0
+/// ([`Unresolved::MeshIndirectEmpty`]), a count is past
+/// [`super::DISPATCH_GROUPS_MAX`] ([`Unresolved::MeshIndirectRange`]).
+/// Groups in y or z are left to [`decode_mesh`], as a direct dispatch's
+/// are (docs/shader-draw-form.md §12.4 step 6).
+pub fn indirect_groups(read: [u32; 3], gpu_written: bool) -> super::MeshGroupsRead {
+    if gpu_written {
+        Err(Unresolved::MeshIndirectGpuWritten)
+    } else if read.contains(&0) {
+        Err(Unresolved::MeshIndirectEmpty)
+    } else if read.iter().any(|&n| n > super::DISPATCH_GROUPS_MAX) {
+        Err(Unresolved::MeshIndirectRange)
+    } else {
+        Ok(read)
+    }
 }
 
 /// `decoded`, unless one of its `targets` resources is out of step.
@@ -989,7 +1064,9 @@ fn decode_draw(
 }
 
 /// The mesh draw of a mesh dispatch of `[x, y, z]` groups with the state
-/// `bound` holds in `recording` (docs/shader-draw-form.md §12.4 step 4),
+/// `bound` holds in `recording` (docs/shader-draw-form.md §12.4 step 4;
+/// an indirect dispatch's groups are first checked by [`indirect_groups`],
+/// step 6),
 /// or the first reason it cannot be decoded: no mesh pipeline bound
 /// ([`Unresolved::MeshNotBound`]), one whose entries were not made
 /// ([`Unresolved::MeshUndescribed`]), groups in y or z
@@ -1240,7 +1317,9 @@ mod tests {
         depth_desc, entry, render_target_desc, texture_desc, COLOR_FORMAT, DEPTH_FORMAT,
     };
     use super::super::target::{TargetView, DSV_TEXTURE2D, ENTRY_BYTES};
-    use super::super::{Pipeline, RenderTargets, VERTEX_BUFFER_VIEW_BYTES};
+    use super::super::{
+        MeshGroupsRead, Pipeline, RenderTargets, DISPATCH_GROUPS_MAX, VERTEX_BUFFER_VIEW_BYTES,
+    };
     use super::*;
     use anaconda_pipeline::root_signature::Descriptor;
     use anaconda_pipeline::TOPOLOGY_LINE;
@@ -2659,6 +2738,162 @@ mod tests {
         assert!(host.meshes.is_empty());
     }
 
+    /// An indirect mesh dispatch on an argument buffer at offset 0x40.
+    const MESH_INDIRECT: Command = Command::DispatchMeshIndirect {
+        arguments: 0x1000,
+        offset: 0x40,
+    };
+
+    /// Pushes [`MESH_INDIRECT`] on `r` with the queue's `read` of its
+    /// counts, `None` for no read.
+    fn push_indirect(r: &mut Recording, read: Option<MeshGroupsRead>) {
+        let index = r.commands().len();
+        r.push(MESH_INDIRECT);
+        r.set_mesh_groups(read.map(|read| (index, read)).into_iter().collect());
+    }
+
+    #[test]
+    fn indirect_counts_are_refused_by_name_in_their_order() {
+        let max = DISPATCH_GROUPS_MAX;
+        let groups = |read| indirect_groups(read, false);
+        assert_eq!(
+            indirect_groups([4, 1, 1], true),
+            Err(Unresolved::MeshIndirectGpuWritten),
+            "the mark over a good count"
+        );
+        for empty in [[0, 1, 1], [1, 0, 1], [1, 1, 0]] {
+            assert_eq!(groups(empty), Err(Unresolved::MeshIndirectEmpty));
+        }
+        for past in [[max + 1, 1, 1], [1, 1, max + 1], [u32::MAX, 1, 1]] {
+            assert_eq!(groups(past), Err(Unresolved::MeshIndirectRange));
+        }
+        assert_eq!(
+            groups([0, max + 1, 1]),
+            Err(Unresolved::MeshIndirectEmpty),
+            "empty before range"
+        );
+        // y and z are left to the direct dispatch's rule.
+        for good in [[max, 1, 1], [3, 2, 1], [1, 1, 1]] {
+            assert_eq!(groups(good), Ok(good));
+        }
+    }
+
+    /// A recording bound for a mesh draw under a described mesh pipeline.
+    fn mesh_bound() -> Recording {
+        // No topology: a mesh draw has none of its own.
+        let mut r = bound();
+        r.commands.remove(0);
+        r.push(mesh_pipeline(DESCRIPTION, TOPOLOGY_TRIANGLE));
+        r
+    }
+
+    #[test]
+    fn an_indirect_mesh_dispatch_is_made_as_the_direct_one() {
+        let mut direct = mesh_bound();
+        direct.push(Command::DispatchMesh { x: 7, y: 1, z: 1 });
+        let mut direct_host = Fake::default();
+        let direct_made = replay(&[&direct], &mut direct_host);
+        assert_eq!(direct_made.draws_mesh_indirect_assumed, 0);
+
+        let mut indirect = mesh_bound();
+        push_indirect(&mut indirect, Some(Ok([7, 1, 1])));
+        let mut host = Fake::default();
+        let executed = replay(&[&indirect], &mut host);
+        assert_eq!(host.meshes, direct_host.meshes);
+        assert_eq!(host.meshes.len(), 1);
+        assert_eq!(
+            executed,
+            Executed {
+                draws_mesh_indirect_assumed: 1,
+                ..direct_made
+            }
+        );
+        assert_eq!(executed.draws_made, 1);
+        let failed = executed.host_failed();
+        assert_eq!(failed.draws_mesh_indirect_assumed, 0);
+        assert_eq!(failed.draws_refused.of(Unresolved::Host), 1);
+    }
+
+    #[test]
+    fn an_indirect_mesh_dispatch_is_refused_by_name_in_its_order() {
+        let refused = |r: Recording| {
+            let mut host = Fake::default();
+            let executed = replay(&[&r], &mut host);
+            assert!(
+                host.meshes.is_empty(),
+                "a refused mesh draw reached the host"
+            );
+            assert_eq!(executed.draws_refused.total(), 1, "{executed:?}");
+            assert_eq!(executed.draws_mesh_indirect_assumed, 0);
+            Unresolved::ALL
+                .into_iter()
+                .find(|&why| executed.draws_refused.of(why) == 1)
+                .unwrap()
+        };
+        let described = |read| {
+            let mut r = mesh_bound();
+            push_indirect(&mut r, read);
+            r
+        };
+        assert_eq!(refused(described(None)), Unresolved::MeshIndirect);
+        for why in [
+            Unresolved::MeshIndirect,
+            Unresolved::MeshIndirectGpuWritten,
+            Unresolved::MeshIndirectEmpty,
+            Unresolved::MeshIndirectRange,
+        ] {
+            assert_eq!(refused(described(Some(Err(why)))), why);
+        }
+        assert_eq!(
+            refused(described(Some(Ok([3, 2, 1])))),
+            Unresolved::MeshGroups
+        );
+        // A good count under a graphics pipeline, and under a mesh one
+        // whose entries were not made.
+        let mut graphics = bound();
+        push_indirect(&mut graphics, Some(Ok([3, 1, 1])));
+        assert_eq!(refused(graphics), Unresolved::MeshNotBound);
+        let mut undescribed = bound();
+        undescribed.push(Command::MeshPipeline);
+        push_indirect(&mut undescribed, Some(Ok([3, 1, 1])));
+        assert_eq!(refused(undescribed), Unresolved::MeshUndescribed);
+        // After a mark.
+        let mut marked = mesh_bound();
+        marked.mark(129);
+        push_indirect(&mut marked, Some(Ok([3, 1, 1])));
+        assert_eq!(refused(marked), Unresolved::Marked);
+        // On an out-of-step target.
+        let mut r = mesh_bound();
+        let command = barrier(&mut r, &[[6, 2]]);
+        r.push(command);
+        push_indirect(&mut r, Some(Ok([1, 1, 1])));
+        let mut host = Fake {
+            barrier_answers: vec![Err(Unresolved::Resource)],
+            ..Fake::default()
+        };
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(executed.draws_refused.of(Unresolved::Barrier), 1);
+        assert!(host.meshes.is_empty());
+    }
+
+    #[test]
+    fn each_indirect_mesh_dispatch_gets_its_own_read() {
+        let mut r = mesh_bound();
+        // A direct one first, so command index and position differ.
+        r.push(Command::DispatchMesh { x: 2, y: 1, z: 1 });
+        let first = r.commands().len();
+        r.push(MESH_INDIRECT);
+        r.push(Command::DispatchMesh { x: 3, y: 1, z: 1 });
+        let second = r.commands().len();
+        r.push(MESH_INDIRECT);
+        r.set_mesh_groups(vec![(first, Ok([5, 1, 1])), (second, Ok([9, 1, 1]))]);
+        let mut host = Fake::default();
+        let executed = replay(&[&r], &mut host);
+        let groups: Vec<u32> = host.meshes.iter().map(|m| m.groups).collect();
+        assert_eq!(groups, [2, 5, 3, 9]);
+        assert_eq!(executed.draws_mesh_indirect_assumed, 2);
+    }
+
     /// An indirect dispatch on an argument buffer at offset 0x20.
     const INDIRECT: Command = Command::DispatchIndirect {
         arguments: 0x1000,
@@ -3038,6 +3273,7 @@ mod tests {
                     interpolation_assumed: true,
                     placeholder: false,
                     mesh_launch_assumed: false,
+                    mesh_indirect_assumed: false,
                 }),
                 Err(Unresolved::Topology),
                 Ok(Made {
@@ -3047,6 +3283,7 @@ mod tests {
                     interpolation_assumed: false,
                     placeholder: true,
                     mesh_launch_assumed: false,
+                    mesh_indirect_assumed: false,
                 }),
                 Err(Unresolved::Arguments),
             ],

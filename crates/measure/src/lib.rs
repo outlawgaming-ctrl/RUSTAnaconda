@@ -274,13 +274,20 @@ pub enum Hatch {
     /// console. Counted once per such draw. Removed when a console capture
     /// shows a mesh wave's launch registers.
     MeshLaunchAssumed,
+    /// A made indirect mesh draw (docs/shader-draw-form.md §12.4 step 6),
+    /// whose group counts were read from title memory when its list was
+    /// executed, as three u32 x, y, z, with nothing showing the title's GPU
+    /// does not write them. Counted once per such draw. Removed when
+    /// GPU-written memory is tracked and compute dispatches are replayed
+    /// (docs/design.md §5 step 6).
+    MeshIndirectAssumed,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 39] = [
+    pub const ALL: [Hatch; 40] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -320,6 +327,7 @@ impl Hatch {
         Hatch::TextureBlocksUnfitted,
         Hatch::Bc1WindowGuess,
         Hatch::MeshLaunchAssumed,
+        Hatch::MeshIndirectAssumed,
     ];
 
     /// The hatch's position in [`Self::ALL`].

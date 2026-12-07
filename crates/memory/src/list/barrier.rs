@@ -79,6 +79,20 @@ pub fn buffer_resource(bytes: &[u8]) -> Option<u64> {
         .filter(|&r| r != 0)
 }
 
+/// `D3D12_BARRIER_ACCESS_UNORDERED_ACCESS`, the PC's bit, as every layout
+/// here is the PC's. A buffer record that gives this access before or
+/// after shows that the title's GPU may write the buffer
+/// (docs/shader-draw-form.md §12.4 step 6).
+pub const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
+
+/// Whether the buffer barrier record `bytes` gives its buffer unordered
+/// access before or after: the title's GPU may write it. A buffer record
+/// holds its access at [`ACCESS_AT`], as a texture record does.
+pub fn buffer_gpu_written(bytes: &[u8]) -> bool {
+    let access = |at| u32_at(bytes, at) & ACCESS_UNORDERED_ACCESS != 0;
+    bytes.len() == BUFFER_BARRIER_BYTES && (access(ACCESS_AT) || access(ACCESS_AT + FIELD_BYTES))
+}
+
 /// The most groups one served call passes. Run 86 and run 88 logged one
 /// a call; run 157 logged calls of two (a buffer group, then a texture
 /// group), unserved then, which put every resource out of step. Run 182
@@ -323,6 +337,28 @@ pub(super) mod tests {
         }
         .to_record()
         .to_vec()
+    }
+
+    /// A buffer record on `resource` with `access` before and after.
+    fn buffer_record(resource: u64, access: [u32; 2]) -> Vec<u8> {
+        let mut record = vec![0; BUFFER_BARRIER_BYTES];
+        record[ACCESS_AT..ACCESS_AT + 4].copy_from_slice(&access[0].to_le_bytes());
+        record[ACCESS_AT + 4..ACCESS_AT + 8].copy_from_slice(&access[1].to_le_bytes());
+        record[BUFFER_RESOURCE_AT..BUFFER_RESOURCE_AT + 8].copy_from_slice(&resource.to_le_bytes());
+        record
+    }
+
+    #[test]
+    fn unordered_access_before_or_after_marks_a_buffer_gpu_written() {
+        let uav = ACCESS_UNORDERED_ACCESS;
+        // Another access bit beside it, as a real record may hold.
+        assert!(buffer_gpu_written(&buffer_record(1, [uav | 0x8, 0x8])));
+        assert!(buffer_gpu_written(&buffer_record(1, [0x8, uav])));
+        assert!(!buffer_gpu_written(&buffer_record(1, [0x8, 0x1])));
+        let mut long = buffer_record(1, [uav, uav]);
+        long.push(0);
+        assert!(!buffer_gpu_written(&long), "not one record");
+        assert!(!buffer_gpu_written(&long[..ACCESS_AT + 8]), "short");
     }
 
     #[test]

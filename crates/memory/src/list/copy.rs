@@ -34,7 +34,7 @@ impl Buffer<'_> {
 
     /// The title address `offset` bytes in, when `bytes` from there stay
     /// inside the buffer.
-    fn at(&self, offset: u64, bytes: u64) -> Option<u64> {
+    pub fn at(&self, offset: u64, bytes: u64) -> Option<u64> {
         let end = offset.checked_add(bytes)?;
         (end <= self.width()?).then_some(())?;
         self.address.checked_add(offset)
