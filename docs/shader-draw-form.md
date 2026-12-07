@@ -2518,7 +2518,9 @@ compute, and drawn from what the waves exported.
    fills the launch SGPRs by `resolve::dispatch_sgprs`, gives the waves
    one memory region, the title region of the first root table the launch
    map names (`dispatch_table_address`; `Memory` when there is none, it
-   is not open or it is over 4 GiB), and runs the dispatch in passes of at
+   is not open, it is over 4 GiB, or a driver refused unordered access on
+   it, so `TitleMemory::open` placed it for reading only, logged once),
+   and runs the dispatch in passes of at
    most `COMPUTE_GROUPS_PER_PASS` (128, as many waves as a mesh pass;
    proposed, not measured), each with its own launch block
    (`compute_pass_launch`: the SGPRs, the region, the pass's first group

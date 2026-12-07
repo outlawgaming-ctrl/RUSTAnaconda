@@ -1089,12 +1089,26 @@ impl Resolve for DrawResolver {
         };
         let address = dispatch_table_address(launch, dispatch)
             .ok_or_else(|| memory_refused("no bound table names a region".to_string()))?;
-        let opened = self.held.lock().unwrap().opened_at(&self.device, address);
+        // The held lock is let go before `memory_refused` takes `inner`.
+        let (opened, writes_refused) = {
+            let mut held = self.held.lock().unwrap();
+            let opened = held.opened_at(&self.device, address);
+            let refused = match &opened {
+                Ok(Some((_, base, _))) => held.writes_refused(*base).map(str::to_string),
+                _ => None,
+            };
+            (opened, refused)
+        };
         let (region, base, len) = match opened {
             Ok(Some(opened)) => opened,
             Ok(None) => return Err(memory_refused(format!("no region holds {address:#x}"))),
             Err(e) => return Err(memory_refused(e)),
         };
+        if let Some(why) = writes_refused {
+            return Err(memory_refused(format!(
+                "the region {base:#x}+{len:#x} is placed without unordered access, so no dispatch writes it: {why}"
+            )));
+        }
         let dwords = region_dwords(len).ok_or_else(|| {
             memory_refused(format!("the region {base:#x}+{len:#x} is over 4 GiB"))
         })?;

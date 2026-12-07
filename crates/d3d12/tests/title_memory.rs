@@ -250,6 +250,7 @@ fn a_compute_shader_writes_title_memory_in_place_through_a_root_uav() {
         let device = gpu.device();
         // SAFETY: a whole committed region, freed only after this scope.
         let memory = unsafe { TitleMemory::open(device, region) }.unwrap();
+        assert_eq!(memory.writes_refused(), None, "placed writable");
         let buffer = memory.buffer();
         let root = compute_root_signature(device).unwrap();
         let code = compile(&writes_each_dword(), ENTRY, PROFILE).unwrap();
