@@ -70,6 +70,7 @@ use anaconda_wave::scalar::{
     EXTRACT_SIGNED_FIELD, FIELD_WIDTH, MOVE_CONSTANT, MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64,
     SET_REGISTER, SIGNED_FIELD_END,
 };
+use anaconda_wave::sdwa::{self, SubDword, Unused};
 use anaconda_wave::store::{
     Atomic, LaneWrite, WriteOp, ATOMIC_RETURN, STORE_CHANNELS, STORE_SELECT,
 };
@@ -1466,12 +1467,23 @@ refused = {number}u;
         let (b, c) = (rest[0].take()?, rest[1].take()?);
         let writes_mask = mask_dst.is_some() || writes_exec;
         let fetch = self.source0(at, inst, sources.first()?, &mut compute)?;
+        // SDWA's fields (`anaconda_wave::sdwa`), on lane-wise integer
+        // opcodes only: the interpreter refuses it elsewhere.
+        let sub_dword = SubDword::of(inst, op).ok()?;
+        let selects = sub_dword.map_or(String::new(), |sub| {
+            let [(a, a_sext), (b, b_sext)] = sub.sources;
+            sdwa_read("a", a, a_sext) + &sdwa_read("b", b, b_sext)
+        });
+        let placed = |value: String| match (sub_dword, vector_dst) {
+            (Some(sub), Some(first)) => sdwa_place(&value, sub, &format!("ld({first}u + lane)")),
+            _ => value,
+        };
 
         let result =
             |call: &str| format!("lane_result[lane] = {call};\nwritten |= lane_mask(lane);\n");
         let carried = "if (carry)\n{\nmask |= lane_mask(lane);\n}\n";
         let apply = match op {
-            Lanewise::Value(_) => result(&format!("{name}(a, b)")),
+            Lanewise::Value(_) => result(&placed(format!("{name}(a, b)"))),
             Lanewise::Three(_) => result(&format!("{name}(a, b, {c})")),
             Lanewise::Numbered(_) => result(&format!("{name}(lane, a, b)")),
             Lanewise::Checked(..) => format!(
@@ -1504,7 +1516,7 @@ refused = {number}u;
                 float_refusal(float::compare_refusals(relations), 0)
             ),
         };
-        let run = format!("uint b = {b};\n{apply}");
+        let run = format!("uint b = {b};\n{selects}{apply}");
         let lane = match (fetch.guarded, writes_mask) {
             (false, _) => format!("{}{run}", fetch.lines),
             (true, false) => format!("{}if (have)\n{{\n{run}}}\n", fetch.lines),
@@ -2031,6 +2043,44 @@ refused = {not_launched};
         each_active_lane(&lane)
     };
     (tables, compute, commit)
+}
+
+/// The statement that makes lane variable `name` the field SDWA selects of
+/// it, zero- or sign-extended (`sdwa::Field::read`), by constant shifts;
+/// none for the whole dword.
+fn sdwa_read(name: &str, field: sdwa::Field, sext: bool) -> String {
+    if field.whole() {
+        return String::new();
+    }
+    let above = DWORD_BITS - field.width;
+    if sext {
+        let up = above - field.shift;
+        format!("{name} = uint(int({name} << {up}u) >> {above}u);\n")
+    } else {
+        let bits = field.mask() >> field.shift;
+        format!("{name} = ({name} >> {}u) & {bits:#x}u;\n", field.shift)
+    }
+}
+
+/// `value` written to SDWA destination field of `sub`, `old` the
+/// destination's dword before (`sdwa::SubDword::place`), by constant
+/// shifts.
+fn sdwa_place(value: &str, sub: SubDword, old: &str) -> String {
+    let field = sub.destination;
+    if field.whole() {
+        return value.to_string();
+    }
+    let mask = field.mask();
+    let placed = format!("((({value}) << {}u) & {mask:#x}u)", field.shift);
+    match sub.unused {
+        Unused::Pad => placed,
+        Unused::SignExtend => {
+            let above = DWORD_BITS - field.width;
+            let down = above - field.shift;
+            format!("uint(int(({value}) << {above}u) >> {down}u)")
+        }
+        Unused::Preserve => format!("(({old} & {:#x}u) | {placed})", !mask),
+    }
 }
 
 /// The lines of a lane, after a float opcode has set `why`, that refuse

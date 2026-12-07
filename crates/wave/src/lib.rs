@@ -79,6 +79,7 @@ pub mod launch;
 pub mod memory;
 pub mod mesh;
 pub mod scalar;
+pub mod sdwa;
 pub mod store;
 pub mod vector;
 
