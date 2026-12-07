@@ -1470,6 +1470,7 @@ fn log_argument(what: &str, groups: [u32; 3], at: u64, resource: &super::Resourc
 /// [`dispatch_argument`].
 pub(super) fn mesh_argument(arguments: u64, offset: u64) -> Option<([u32; 3], bool)> {
     let (groups, at, resource) = dispatch_argument(arguments, offset)?;
+    super::write_targets().add_mesh_arguments(resource.address, resource.width());
     if trace::take(&MESH_ARGUMENTS, MESH_ARGUMENTS_LOGGED) {
         log_argument("indirect mesh argument", groups, at, resource);
     }

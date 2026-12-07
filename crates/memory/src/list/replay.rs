@@ -736,6 +736,8 @@ pub struct Dispatch<'a> {
     /// [`Unresolved::Marked`] after an unserved call in its list.
     pub why: Unresolved,
     recording: &'a Recording,
+    /// Its command index in the recording.
+    index: usize,
 }
 
 impl Dispatch<'_> {
@@ -790,7 +792,12 @@ impl fmt::Display for Dispatch<'_> {
             ", tables {{{}}}, constants {{{}}}",
             tables.join(", "),
             constants.join(", ")
-        )
+        )?;
+        if let Some(read) = self.recording.dispatch_tables(self.index) {
+            let read: Vec<_> = read.iter().map(|t| t.to_string()).collect();
+            write!(f, ", tables read at the execute {{{}}}", read.join("; "))?;
+        }
+        Ok(())
     }
 }
 
@@ -804,13 +811,31 @@ pub const DISPATCHES_LOGGED_EACH: u32 = 8;
 pub struct FirstDispatches(BTreeMap<Option<usize>, u32>);
 
 impl FirstDispatches {
+    /// None logged yet.
+    pub const fn new() -> FirstDispatches {
+        FirstDispatches(BTreeMap::new())
+    }
+
     /// Whether `dispatch` is one of its program's first; counted when it
     /// is.
     pub fn take(&mut self, dispatch: &Dispatch) -> bool {
-        let logged = self.0.entry(dispatch.program()).or_default();
+        self.take_program(dispatch.program())
+    }
+
+    /// Whether a dispatch of `program` is one of its first; counted when
+    /// it is.
+    pub fn take_program(&mut self, program: Option<usize>) -> bool {
+        let logged = self.0.entry(program).or_default();
         let first = *logged < DISPATCHES_LOGGED_EACH;
         *logged += u32::from(first);
         first
+    }
+
+    /// Whether `program` has had its first dispatches.
+    pub fn full(&self, program: Option<usize>) -> bool {
+        self.0
+            .get(&program)
+            .is_some_and(|&logged| logged >= DISPATCHES_LOGGED_EACH)
     }
 }
 
@@ -1148,13 +1173,13 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                     count_marked(&MARKED_DISPATCHES, mark.unwrap_or(0));
                     let groups = Groups::Direct([x, y, z]);
                     let why = Unresolved::Marked;
-                    refuse_dispatch(recording, &bound, groups, why, host, &mut executed)
+                    refuse_dispatch((recording, index), &bound, groups, why, host, &mut executed)
                 }
                 Command::DispatchIndirect { arguments, offset } if marked => {
                     count_marked(&MARKED_DISPATCHES, mark.unwrap_or(0));
                     let groups = Groups::Indirect { arguments, offset };
                     let why = Unresolved::Marked;
-                    refuse_dispatch(recording, &bound, groups, why, host, &mut executed)
+                    refuse_dispatch((recording, index), &bound, groups, why, host, &mut executed)
                 }
                 Command::Draw {
                     vertices,
@@ -1218,12 +1243,12 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                 Command::Dispatch { x, y, z } => {
                     let groups = Groups::Direct([x, y, z]);
                     let why = Unresolved::Compute;
-                    refuse_dispatch(recording, &bound, groups, why, host, &mut executed)
+                    refuse_dispatch((recording, index), &bound, groups, why, host, &mut executed)
                 }
                 Command::DispatchIndirect { arguments, offset } => {
                     let groups = Groups::Indirect { arguments, offset };
                     let why = Unresolved::Compute;
-                    refuse_dispatch(recording, &bound, groups, why, host, &mut executed)
+                    refuse_dispatch((recording, index), &bound, groups, why, host, &mut executed)
                 }
                 Command::Barrier(span) => {
                     apply_barriers(recording, span, host, stale, &mut executed)
@@ -1243,11 +1268,12 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
     executed
 }
 
-/// Shows `host` the dispatch of `groups` with the state `bound` holds in
-/// `recording`, then counts it refused as `why`. A marked dispatch is
+/// Shows `host` the dispatch of `groups` at command `index` of
+/// `recording`, with the state `bound` holds there, then counts it refused
+/// as `why`. A marked dispatch is
 /// shown too: the work after an unserved call is what the evidence needs.
 fn refuse_dispatch(
-    recording: &Recording,
+    (recording, index): (&Recording, usize),
     bound: &Bound,
     groups: Groups,
     why: Unresolved,
@@ -1259,6 +1285,7 @@ fn refuse_dispatch(
         bound,
         why,
         recording,
+        index,
     });
     executed.dispatches_refused.add(why)
 }
@@ -2997,6 +3024,32 @@ mod tests {
     }
 
     #[test]
+    fn a_dispatch_shows_the_tables_the_execute_read_for_it() {
+        let mut r = Recording::new();
+        r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        r.push(Command::Dispatch { x: 2, y: 1, z: 1 });
+        let unread = super::super::table::TableRead {
+            index: 1,
+            handle: 0xabc0,
+            descriptors: None,
+        };
+        r.set_dispatch_tables(vec![(1, vec![unread])]);
+        let mut host = Fake::default();
+        replay(&[&r], &mut host);
+        let base = "program none, root signature none, groups";
+        assert_eq!(
+            host.dispatches,
+            [
+                format!("{base} [1, 1, 1], tables {{}}, constants {{}}"),
+                format!(
+                    "{base} [2, 1, 1], tables {{}}, constants {{}}, \
+                     tables read at the execute {{1 at 0xabc0: unread}}"
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn each_program_logs_its_first_dispatches_only() {
         let mut first = FirstDispatches::default();
         let mut r = Recording::new();
@@ -3008,6 +3061,7 @@ mod tests {
             bound,
             why: Unresolved::Compute,
             recording: &r,
+            index: 0,
         };
         for _ in 0..DISPATCHES_LOGGED_EACH {
             assert!(first.take(&dispatch(&bound)));

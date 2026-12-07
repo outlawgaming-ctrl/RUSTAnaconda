@@ -29,6 +29,7 @@ pub mod dump;
 pub mod replay;
 pub mod resolve;
 pub mod shader_view;
+pub mod table;
 pub mod target;
 pub mod view;
 
@@ -590,6 +591,9 @@ pub struct Recording {
     /// What the last execute read of each indirect mesh dispatch's group
     /// counts, by command index, in order.
     mesh_groups: Vec<(usize, MeshGroupsRead)>,
+    /// What the last execute read of the compute root tables of each
+    /// logged dispatch, by command index, in order.
+    dispatch_tables: Vec<(usize, Vec<table::TableRead>)>,
 }
 
 /// The first list call that was not recorded (§9.9 step 11): an unserved
@@ -757,6 +761,23 @@ impl Recording {
             .binary_search_by_key(&index, |&(i, _)| i)
             .ok()?;
         Some(self.mesh_groups[at].1)
+    }
+
+    /// Keeps what an execute read of the compute root tables of the
+    /// dispatches it logs, by command index in call order, in place of the
+    /// last execute's.
+    pub fn set_dispatch_tables(&mut self, read: Vec<(usize, Vec<table::TableRead>)>) {
+        self.dispatch_tables = read;
+    }
+
+    /// What the last execute read of the compute root tables of the
+    /// dispatch at command `index`, or `None` when it read none.
+    pub fn dispatch_tables(&self, index: usize) -> Option<&[table::TableRead]> {
+        let at = self
+            .dispatch_tables
+            .binary_search_by_key(&index, |(i, _)| *i)
+            .ok()?;
+        Some(&self.dispatch_tables[at].1)
     }
 
     /// How many barrier records (slot 146) are recorded, whether or not

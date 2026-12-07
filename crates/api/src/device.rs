@@ -43,6 +43,7 @@ pub use capture::capture_frames;
 use crate::shaders;
 use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
+use anaconda_memory::list::table::WriteTargets;
 use anaconda_native::{with_run, HostTable};
 use anaconda_pipeline::root_signature::RootLayout;
 use anaconda_texture::format::texel;
@@ -572,6 +573,18 @@ enum WrittenBy {
     Copy = 2,
 }
 
+/// The buffers the compute root tables' log checks a descriptor against:
+/// every buffer marked GPU-written, and every indirect mesh arguments
+/// buffer read, this run (docs/shader-draw-form.md §12.4 step 7).
+static WRITE_TARGETS: Mutex<WriteTargets> = Mutex::new(WriteTargets::new());
+
+/// [`WRITE_TARGETS`], locked.
+fn write_targets() -> std::sync::MutexGuard<'static, WriteTargets> {
+    WRITE_TARGETS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Buffers logged when first marked one way or the other, from the start
 /// of a run: which of the GPU-written buffers a barrier marks and which a
 /// copy (docs/shader-draw-form.md §12.4 step 7).
@@ -584,6 +597,9 @@ impl Resource {
     /// and why; the first time for each reason, logs it under its cap.
     fn mark_gpu_written(&self, by: WrittenBy) {
         let before = self.gpu_written.fetch_or(by as u8, Ordering::Relaxed);
+        if before == 0 {
+            write_targets().add_gpu_written(self.address, self.width());
+        }
         if before & by as u8 == 0 && trace::take(&MARKS, MARKS_LOGGED) {
             eprintln!(
                 "[graphics] frame {}: buffer at {:#x} marked GPU-written by {by:?}",
@@ -591,6 +607,15 @@ impl Resource {
                 self.address
             );
         }
+    }
+
+    /// Its width in bytes, 0 when it is not a buffer.
+    fn width(&self) -> u64 {
+        let buffer = anaconda_memory::list::copy::Buffer {
+            address: self.address,
+            desc: &self.desc,
+        };
+        buffer.width().unwrap_or(0)
     }
 
     /// Whether the title's GPU may write it.

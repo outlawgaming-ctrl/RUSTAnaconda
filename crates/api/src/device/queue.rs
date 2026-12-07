@@ -55,12 +55,14 @@ use super::{
 };
 use crate::shaders::{title_bytes, title_write};
 use anaconda_measure::{Hatch, HatchTally};
-use anaconda_memory::list::replay::{indirect_groups, Executed, Unresolved};
+use anaconda_memory::list::replay::{indirect_groups, Executed, FirstDispatches, Unresolved};
+use anaconda_memory::list::table::{logged_dispatch_tables, TableRead, TABLE_READ_BYTES};
 use anaconda_memory::list::{Command, Recording};
 use anaconda_memory::GpuMemory;
 use anaconda_native::{with_run, RunContext};
 use std::ffi::c_void;
 use std::sync::atomic::Ordering;
+use std::sync::{Mutex, PoisonError};
 
 /// The most lists one call submits: the call site sends its batch when it
 /// holds this many.
@@ -213,6 +215,10 @@ fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Exec
     for recorded in &mut locked {
         read_mesh_groups(recorded);
     }
+    // After the mesh counts, whose buffers the tables are checked against.
+    for recorded in &mut locked {
+        read_dispatch_tables(recorded);
+    }
     let dispatch_indirects = locked
         .iter()
         .flat_map(|r| r.commands())
@@ -283,6 +289,36 @@ fn read_mesh_groups(recording: &mut Recording) {
     recording.set_mesh_groups(read);
 }
 
+/// How many dispatches of each compute program had their tables read, so
+/// that the reads match the dispatches the replayer logs
+/// ([`FirstDispatches`], the same cap in the same order).
+static TABLES_READ: Mutex<FirstDispatches> = Mutex::new(FirstDispatches::new());
+
+/// Reads, from title memory now, the first descriptors of each compute
+/// root table of the dispatches `recording` holds that are logged, and
+/// keeps them for this execute's replay to log
+/// (docs/shader-draw-form.md §12.4 step 7). Evidence only: the bytes are
+/// read unordered with the title's GPU work.
+fn read_dispatch_tables(recording: &mut Recording) {
+    let taken = {
+        let mut first = TABLES_READ.lock().unwrap_or_else(PoisonError::into_inner);
+        logged_dispatch_tables(recording.commands(), &mut first)
+    };
+    let targets = super::write_targets();
+    let read = taken
+        .into_iter()
+        .map(|(index, tables)| {
+            let read = tables.into_iter().map(|(table, handle)| {
+                let bytes = title_bytes(handle, TABLE_READ_BYTES);
+                TableRead::of(table, handle, bytes.as_deref(), &targets)
+            });
+            (index, read.collect())
+        })
+        .collect();
+    drop(targets);
+    recording.set_dispatch_tables(read);
+}
+
 /// The bytes a slot 74 wait reads and a slot 72 signal writes.
 const VALUE64_BYTES: u64 = 8;
 
@@ -347,6 +383,9 @@ mod tests {
     struct Fake {
         handed: Mutex<Vec<usize>>,
         mesh_groups: Mutex<Vec<Option<MeshGroupsRead>>>,
+        /// What the execute read of each dispatch's tables, by its place
+        /// among the dispatches.
+        dispatch_tables: Mutex<Vec<Option<Vec<TableRead>>>>,
     }
 
     impl GpuMemory for Fake {
@@ -364,6 +403,16 @@ mod tests {
             let mut held = self.mesh_groups.lock().unwrap();
             for r in lists {
                 held.extend(r.mesh_indirects().map(|(index, ..)| r.mesh_groups(index)));
+            }
+            let mut tables = self.dispatch_tables.lock().unwrap();
+            for r in lists {
+                let dispatches = r.commands().iter().enumerate().filter(|(_, c)| {
+                    matches!(
+                        c,
+                        Command::Dispatch { .. } | Command::DispatchIndirect { .. }
+                    )
+                });
+                tables.extend(dispatches.map(|(i, _)| r.dispatch_tables(i).map(<[_]>::to_vec)));
             }
             refuse_all(lists)
         }
@@ -568,6 +617,59 @@ mod tests {
             gpu.mesh_groups.lock().unwrap()[0],
             Some(Err(Unresolved::MeshIndirectGpuWritten))
         );
+    }
+
+    #[test]
+    fn an_execute_reads_a_logged_dispatch_s_tables_against_the_mesh_arguments() {
+        // A mesh arguments buffer, read in the same execute.
+        let mut held = [0u32; 3];
+        let at = held.as_mut_ptr() as u64;
+        let mesh = Command::DispatchMeshIndirect {
+            arguments: argument_buffer(at),
+            offset: 0,
+            buffer: at,
+        };
+        // A table whose first descriptor is a raw V# over that buffer, and
+        // whose second is another buffer, as a scalar load reads them.
+        let v_sharp = |base: u64, bytes: u32| {
+            let mut words = [0u32; 8];
+            words[..4].copy_from_slice(&[
+                base as u32,
+                (base >> 32) as u32,
+                bytes,
+                // A buffer's type (0), no swizzle: a scalar load reads it.
+                0,
+            ]);
+            words
+        };
+        let mut table = [v_sharp(at, 12), v_sharp(0x10, 4), [0; 8], [0; 8]];
+        let handle = table.as_mut_ptr() as u64;
+        // A program number no other test logs, so the cap is this test's.
+        let program = usize::MAX - 0xc0b;
+        let commands = [
+            Command::ComputePipeline(program),
+            Command::ComputeRootTable { index: 2, handle },
+            Command::Dispatch { x: 1, y: 1, z: 1 },
+            mesh,
+        ];
+        let gpu = Fake::default();
+        hand_over(&gpu, &[list(&commands)], &HatchTally::new());
+        let read = gpu.dispatch_tables.lock().unwrap()[0].clone().unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(
+            read[0].to_string(),
+            format!(
+                "2 at {handle:#x}: [{at:#x}+0xc writes candidate (mesh arguments), 0x10+0x4, \
+                 0x0+0x0, 0x0+0x0]"
+            )
+        );
+        // Past the program's cap nothing more is read.
+        for _ in 1..anaconda_memory::list::replay::DISPATCHES_LOGGED_EACH {
+            hand_over(&Fake::default(), &[list(&commands)], &HatchTally::new());
+        }
+        let gpu = Fake::default();
+        hand_over(&gpu, &[list(&commands)], &HatchTally::new());
+        assert_eq!(*gpu.dispatch_tables.lock().unwrap(), [None]);
     }
 
     #[test]

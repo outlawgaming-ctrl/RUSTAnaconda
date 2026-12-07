@@ -26,7 +26,7 @@ pub struct Buffer<'a> {
 
 impl Buffer<'_> {
     /// Its width in bytes, when the description is a buffer's.
-    fn width(&self) -> Option<u64> {
+    pub fn width(&self) -> Option<u64> {
         (self.desc.len() > in_resource::WIDTH + 8
             && u32_at(self.desc, in_resource::DIMENSION) == DIMENSION_BUFFER)
             .then(|| u64_at(self.desc, in_resource::WIDTH))
