@@ -1285,6 +1285,9 @@ handler!(
 
 /// `D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH`.
 const INDIRECT_DISPATCH: u32 = 2;
+/// The console's own dispatch argument type: its signature's stride is a
+/// dispatch's 12 bytes, and nothing else is in it (run 184).
+const INDIRECT_DISPATCH_CONSOLE: u32 = 105;
 
 fn executed_indirect(on: bool, this: *const List, words: Words) -> u32 {
     let [signature, commands, arguments, offset, count] = [0, 1, 2, 3, 4].map(|i| words[i] as u64);
@@ -1306,7 +1309,10 @@ fn dispatch_signature(id: u64) -> bool {
     // SAFETY: its vtable is the command signature's, so it is one made
     // here, alive for the process.
     let signature = unsafe { &*(id as *const CommandSignature) };
-    signature.arguments.as_deref() == Some(&[INDIRECT_DISPATCH])
+    matches!(
+        signature.arguments.as_deref(),
+        Some([INDIRECT_DISPATCH | INDIRECT_DISPATCH_CONSOLE])
+    )
 }
 
 /// The bytes slot 71 writes: one u32.
@@ -2304,8 +2310,19 @@ mod tests {
         assert_eq!(marked(l), (0, None));
         // SAFETY: a list made by `list`.
         assert_eq!(unsafe { &*l }.recording().work(), 1, "it is work");
+        let console = signature(Some(vec![INDIRECT_DISPATCH_CONSOLE]));
+        let l = list();
+        assert_eq!(
+            executed_indirect(true, l, w(&[console, 1, arguments])),
+            S_OK
+        );
+        assert_eq!(marked(l), (0, None), "the console's dispatch type");
         let refused = [
             (w(&[signature(Some(vec![0])), 1, arguments]), "a draw"),
+            (
+                w(&[signature(Some(vec![10])), 1, arguments]),
+                "a mesh dispatch",
+            ),
             (
                 w(&[signature(Some(vec![INDIRECT_DISPATCH, 5])), 1, arguments]),
                 "two arguments",
