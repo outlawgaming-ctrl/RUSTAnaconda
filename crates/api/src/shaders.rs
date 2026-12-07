@@ -119,6 +119,14 @@ pub(crate) fn title_writable(address: u64, len: u64) -> bool {
     {
         return writable;
     }
+    // Each region query costs up to milliseconds: a run says how many.
+    static BY_REGION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = BY_REGION.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        eprintln!(
+            "[graphics] writable checks by region so far: {n} (pages not resident, or over 64 MiB)"
+        );
+    }
     let mut at = address;
     while at < end {
         // SAFETY: zeroes are a valid MEMORY_BASIC_INFORMATION.
@@ -178,10 +186,11 @@ pub(crate) fn title_write(address: u64, bytes: &[u8]) -> bool {
     copied != 0 && written == bytes.len()
 }
 
-/// The most pages [`resident_pages`] asks about; a longer range is
-/// queried by region.
+/// The most pages [`resident_pages`] asks about, 64 MiB: a longer range
+/// is queried by region. Run 192 still spent most of the execute thread in
+/// region queries with 16, from longer copies.
 #[cfg(windows)]
-const RESIDENT_PAGES_MAX: u64 = 16;
+const RESIDENT_PAGES_MAX: u64 = 0x4000;
 
 /// Whether every page from `address` to `end` passes `ok` on its
 /// protection, read from the working set: a page there is committed. None

@@ -514,9 +514,10 @@ fn allocation_len(address: u64) -> Result<u64, String> {
     Ok(len)
 }
 
-/// The most pages [`resident_pages`] asks about; a longer range is
-/// queried by region.
-const RESIDENT_PAGES_MAX: u64 = 16;
+/// The most pages [`resident_pages`] asks about, 64 MiB: a longer range
+/// is queried by region. Run 192 still spent most of the execute thread in
+/// region queries with 16, from longer copies.
+const RESIDENT_PAGES_MAX: u64 = 0x4000;
 
 /// The bytes of a page.
 const PAGE_BYTES: u64 = 0x1000;
