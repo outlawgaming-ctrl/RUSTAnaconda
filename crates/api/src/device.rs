@@ -1094,9 +1094,9 @@ struct Pipeline {
     description: Option<anaconda_memory::list::Pipeline>,
     /// Made by the description form, which makes only compute pipelines.
     compute: bool,
-    /// A compute pipeline's program number (`shaders::of_compute`), which
-    /// its bind records; `None` when its code was not read.
-    program: Option<usize>,
+    /// A compute pipeline's program number and form (`shaders::of_compute`),
+    /// which its bind records; `None` when its code was not read.
+    program: Option<anaconda_memory::list::ComputePipeline>,
     /// Its stream holds the console's primitive shader record: a mesh
     /// pipeline, drawn by mesh dispatches (docs/shader-draw-form.md §12).
     mesh: bool,
@@ -1104,7 +1104,7 @@ struct Pipeline {
 
 /// The console's pipeline-state creation from a description `(desc, 0, 0,
 /// riid, out)`: a typed pipeline that names its methods, with no description
-/// number since it is compute, and its program's number.
+/// number since it is compute, and its program's number and form.
 // shortcut: no host pipeline is built, counted; the console shaders need the
 // translator first (step 5), then this builds one (step 4).
 extern "win64" fn create_pipeline_state(

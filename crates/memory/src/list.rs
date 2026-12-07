@@ -177,6 +177,33 @@ pub struct Pipeline {
     pub depth_unnamed: bool,
 }
 
+/// A bound compute pipeline (compute replay plan C3): its program's number,
+/// one for each distinct code, and what the api side made of the program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComputePipeline {
+    /// The program's number (`[shader] compute program N` in the log).
+    pub program: usize,
+    /// Whether its compute entry was made, and if not, why.
+    pub form: ComputeForm,
+}
+
+/// What the api side made of a compute program (compute replay plan C3,
+/// section 2.2): the reasons replay refuses its dispatches by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComputeForm {
+    /// Its compute entry was made: a group is one wave, and its waves share
+    /// nothing.
+    Waves,
+    /// No compute entry was made (logged once a program): its container
+    /// was not read, its threads a group or launch SGPR rows were not read
+    /// as the plan reads them, or its lowering has no compute entry.
+    Undescribed,
+    /// Its groups are more than one wave, or it reaches a barrier or LDS:
+    /// a group's waves share memory, which needs the group form (plan step
+    /// C8).
+    GroupShared,
+}
+
 /// The input layouts of a pipeline whose fetch plan is not its entries'
 /// (design vertex-fetch.md F3), by the numbers the api side's log gives
 /// them; `None` for a pipeline with no input layout.
@@ -437,12 +464,12 @@ pub enum Command {
     /// unbinds, so no draw or dispatch after it is made with the pipeline
     /// bound before it.
     NoPipeline,
-    /// Slot 25 called with a compute pipeline, by the number the api side
-    /// gives its program: one number for each distinct code. It unbinds the
-    /// graphics pipeline as [`Command::NoPipeline`] does; replay still
-    /// refuses the dispatches after it, and names the program when it logs
-    /// them (docs/shader-draw-form.md §12.4 step 7).
-    ComputePipeline(usize),
+    /// Slot 25 called with a compute pipeline whose code was read: its
+    /// program's number and form. It unbinds the graphics pipeline as
+    /// [`Command::NoPipeline`] does; replay decodes the dispatches after
+    /// it (compute replay plan C3) and names the program when it logs them
+    /// (docs/shader-draw-form.md §12.4 step 7).
+    ComputePipeline(ComputePipeline),
     /// Slot 25 called with a mesh pipeline whose draw entries were not
     /// made: one whose stream holds the console's primitive shader record,
     /// which a mesh dispatch draws with (docs/shader-draw-form.md §12). It
@@ -883,9 +910,9 @@ pub struct Bound {
     /// [`Bound::graphics_constants`] are. An index holds a table or
     /// constants.
     pub compute_constants: BTreeMap<u32, Span>,
-    /// The program number of the compute pipeline the last slot 25 call
-    /// bound ([`Command::ComputePipeline`]); `None` after any other bind.
-    pub compute_program: Option<usize>,
+    /// The compute pipeline the last slot 25 call bound
+    /// ([`Command::ComputePipeline`]); `None` after any other bind.
+    pub compute: Option<ComputePipeline>,
     /// The primitive topology slot 20 set.
     pub topology: Option<Topology>,
     /// Vertex buffer views, one [`VERTEX_BUFFER_VIEW_BYTES`] span each, by
@@ -919,6 +946,12 @@ impl Bound {
         bound
     }
 
+    /// The program number of the bound compute pipeline, `None` when the
+    /// last slot 25 call bound none.
+    pub fn compute_program(&self) -> Option<usize> {
+        self.compute.map(|c| c.program)
+    }
+
     /// Folds one command in. The last write of each piece of state wins.
     pub fn apply(&mut self, command: Command) {
         match command {
@@ -931,16 +964,12 @@ impl Bound {
             // unbinds the other.
             Command::Pipeline(pipeline) => {
                 (self.pipeline, self.mesh) = (Some(pipeline), pipeline.mesh);
-                self.compute_program = None;
+                self.compute = None;
             }
-            Command::NoPipeline => {
-                (self.pipeline, self.mesh, self.compute_program) = (None, false, None)
-            }
-            Command::MeshPipeline => {
-                (self.pipeline, self.mesh, self.compute_program) = (None, true, None)
-            }
-            Command::ComputePipeline(program) => {
-                (self.pipeline, self.mesh, self.compute_program) = (None, false, Some(program))
+            Command::NoPipeline => (self.pipeline, self.mesh, self.compute) = (None, false, None),
+            Command::MeshPipeline => (self.pipeline, self.mesh, self.compute) = (None, true, None),
+            Command::ComputePipeline(compute) => {
+                (self.pipeline, self.mesh, self.compute) = (None, false, Some(compute))
             }
             Command::DescriptorHeaps(heaps) => self.descriptor_heaps = heaps,
             Command::Topology(topology) => self.topology = Some(topology),
@@ -1169,7 +1198,15 @@ pub fn u32_at(bytes: &[u8], at: usize) -> u32 {
 /// What the tests of this module's children share.
 #[cfg(test)]
 mod fixtures {
-    use super::Command;
+    use super::{Command, ComputeForm, ComputePipeline};
+
+    /// A bind of compute program `program`, whose entry was made.
+    pub fn compute(program: usize) -> Command {
+        Command::ComputePipeline(ComputePipeline {
+            program,
+            form: ComputeForm::Waves,
+        })
+    }
 
     /// `values` as little-endian payload bytes, `bytes` turning each.
     pub fn le<T: Copy, const N: usize>(values: &[T], bytes: fn(T) -> [u8; N]) -> Vec<u8> {
@@ -1191,7 +1228,7 @@ mod fixtures {
 
 #[cfg(test)]
 mod tests {
-    use super::fixtures::indexed;
+    use super::fixtures::{compute, indexed};
     use super::*;
 
     const PIPELINE: Pipeline = Pipeline {
@@ -1883,17 +1920,17 @@ mod tests {
     fn a_compute_pipeline_unbinds_the_graphics_one_and_the_reverse() {
         let (_, mut bound) = drawable();
         bound.apply(Command::MeshPipeline);
-        bound.apply(Command::ComputePipeline(7));
-        assert_eq!(bound.compute_program, Some(7));
+        bound.apply(compute(7));
+        assert_eq!(bound.compute_program(), Some(7));
         assert!(bound.pipeline.is_none() && !bound.mesh, "graphics unbound");
         assert_eq!(draw_refusal(&bound, 0), Some(Refusal::NoPipeline));
         bound.apply(Command::Pipeline(PIPELINE));
-        assert_eq!(bound.compute_program, None, "a graphics bind unbinds");
+        assert_eq!(bound.compute_program(), None, "a graphics bind unbinds");
         assert_eq!(draw_refusal(&bound, 0), None);
         for unbind in [Command::NoPipeline, Command::MeshPipeline] {
-            bound.apply(Command::ComputePipeline(8));
+            bound.apply(compute(8));
             bound.apply(unbind);
-            assert_eq!(bound.compute_program, None, "{unbind:?} unbinds");
+            assert_eq!(bound.compute_program(), None, "{unbind:?} unbinds");
         }
     }
 

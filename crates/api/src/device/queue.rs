@@ -342,7 +342,9 @@ mod tests {
     use super::*;
     use anaconda_memory::list::barrier::TEXTURE_BARRIER_BYTES;
     use anaconda_memory::list::replay::refuse_all;
-    use anaconda_memory::list::{Command, MeshGroupsRead, MESH_ARGUMENT_BYTES};
+    use anaconda_memory::list::{
+        Command, ComputeForm, ComputePipeline, MeshGroupsRead, MESH_ARGUMENT_BYTES,
+    };
     use std::sync::Mutex;
 
     const LAST_TOKEN: u64 = 5;
@@ -502,9 +504,13 @@ mod tests {
         let gpu = Fake::default();
         let executed = hand_over(&gpu, &[first, second, third], &HatchTally::new());
         assert_eq!(*gpu.handed.lock().unwrap(), [3, 1, 1]);
-        // Nothing is bound, so each draw is refused for its state.
+        // Nothing is bound, so each draw is refused for its state, and the
+        // dispatch for its program.
         assert_eq!(executed.draws_refused.of(Unresolved::State), 3);
-        assert_eq!(executed.dispatches_refused.of(Unresolved::Compute), 1);
+        assert_eq!(
+            executed.dispatches_refused.of(Unresolved::ComputeNotBound),
+            1
+        );
         assert_eq!(not_made(&executed), 4);
         let hatches = HatchTally::new();
         list::count_dropped(&hatches, not_made(&executed));
@@ -647,7 +653,10 @@ mod tests {
         // A program number no other test logs, so the cap is this test's.
         let program = usize::MAX - 0xc0b;
         let commands = [
-            Command::ComputePipeline(program),
+            Command::ComputePipeline(ComputePipeline {
+                program,
+                form: ComputeForm::Waves,
+            }),
             Command::ComputeRootTable { index: 2, handle },
             Command::Dispatch { x: 1, y: 1, z: 1 },
             mesh,

@@ -14,17 +14,18 @@
 //! vertex 0 decoded by the plan ([`vertex_line`]) and what a made draw
 //! assumes ([`fetch_assumed_line`], F8).
 
-use super::replay::{Bindings, Draw, MeshDraw, Unresolved};
+use super::replay::{Bindings, ComputeDispatch, Draw, MeshDraw, Unresolved};
 use super::target::Target;
-use super::VertexBuffer;
+use super::{RootView, VertexBuffer};
 use crate::DrawPipeline;
-use anaconda_pipeline::launch::{Launch, LaunchRefusal, SourceKind};
+use anaconda_pipeline::launch::{Launch, LaunchRefusal, Source, SourceKind, StageMap};
 use anaconda_pipeline::{overwrites_all, Blend};
 use anaconda_texture::{Description, DESCRIPTION_BYTES};
 use anaconda_wave::fetch::{Buffer, BufferRefusal, FLOAT_BYTES};
 use anaconda_wave::image::ImageSite;
 use anaconda_wave::memory::widened;
 use anaconda_wave::mesh::GROUP_WAVES;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// DXGI_FORMAT_UNKNOWN: no depth target.
@@ -307,12 +308,48 @@ pub type Filled = (Vec<(u8, u32)>, Option<u64>);
 // shortcut: kinds 5 and 6 are 0 until a run or a read shows what the
 // console's driver puts there (the design note launch-map.md, part C).
 pub fn launch_sgprs(launch: &Launch, draw: &Bindings) -> Result<Filled, Unresolved> {
+    let arguments = RootArguments {
+        views: &draw.views,
+        constants: &draw.constants,
+        tables: &draw.tables,
+    };
+    filled(&launch.sources, arguments)
+}
+
+/// The values a compute `dispatch`'s launch SGPRs take by its program's
+/// `map`, as [`launch_sgprs`] fills a draw's (compute replay plan C3),
+/// refused for the same reasons. A dispatch binds no root view (the
+/// compute root view setters are not served), so a map that names one is
+/// refused as [`Unresolved::LaunchSgprs`].
+// shortcut: the plan reads a compute record's user-SGPR rows as a graphics
+// stage's (`anaconda_pipeline::launch::stage`), not yet seen in a compute
+// program's code; check against the first compute disassembly (plan C0).
+pub fn dispatch_sgprs(map: &StageMap, dispatch: &ComputeDispatch) -> Result<Filled, Unresolved> {
+    let arguments = RootArguments {
+        views: &BTreeMap::new(),
+        constants: &dispatch.constants,
+        tables: &dispatch.tables,
+    };
+    filled(&map.sources, arguments)
+}
+
+/// The root arguments a draw or dispatch binds, by root parameter index.
+#[derive(Clone, Copy)]
+struct RootArguments<'a> {
+    views: &'a BTreeMap<u32, RootView>,
+    constants: &'a BTreeMap<u32, Vec<u32>>,
+    tables: &'a BTreeMap<u32, u64>,
+}
+
+/// The values the launch SGPR runs `sources` take from `arguments`, as
+/// [`launch_sgprs`] says.
+fn filled(sources: &[Source], arguments: RootArguments<'_>) -> Result<Filled, Unresolved> {
     let mut sgprs = Vec::new();
     let mut memory = None;
-    for source in &launch.sources {
+    for source in sources {
         match source.kind {
             SourceKind::View { parameter } => {
-                let view = draw
+                let view = arguments
                     .views
                     .get(&u32::from(parameter))
                     .ok_or(Unresolved::LaunchSgprs)?;
@@ -321,7 +358,7 @@ pub fn launch_sgprs(launch: &Launch, draw: &Bindings) -> Result<Filled, Unresolv
                 memory.get_or_insert(view.address);
             }
             SourceKind::Constants { parameter, count } => {
-                let values = draw
+                let values = arguments
                     .constants
                     .get(&u32::from(parameter))
                     .and_then(|values| values.get(..usize::from(count)))
@@ -329,7 +366,7 @@ pub fn launch_sgprs(launch: &Launch, draw: &Bindings) -> Result<Filled, Unresolv
                 sgprs.extend((source.first..).zip(values.iter().copied()));
             }
             SourceKind::Table { parameter } => {
-                let handle = draw
+                let handle = arguments
                     .tables
                     .get(&u32::from(parameter))
                     .ok_or(Unresolved::RootTable)?;
@@ -1141,6 +1178,42 @@ mod tests {
         assert_eq!(
             launch_sgprs(&launch, &d),
             Ok((vec![(8, 0x1000), (9, 0), (10, 5), (11, 6)], Some(0x1000)))
+        );
+    }
+
+    #[test]
+    fn a_dispatch_fills_its_tables_and_constants_and_binds_no_view() {
+        let constants = Source {
+            first: 9,
+            kind: SourceKind::Constants {
+                parameter: 1,
+                count: 2,
+            },
+        };
+        let table = Source {
+            first: 8,
+            kind: SourceKind::Table { parameter: 0 },
+        };
+        let map = |sources| StageMap {
+            user_sgprs: 12,
+            sources,
+        };
+        let dispatch = ComputeDispatch {
+            program: 0,
+            root_signature: Some(1),
+            tables: BTreeMap::from([(0, 0x2_0000_0040)]),
+            constants: BTreeMap::from([(1, vec![5, 6, 7])]),
+            groups: [1, 1, 1],
+        };
+        assert_eq!(
+            dispatch_sgprs(&map(vec![table, constants]), &dispatch),
+            Ok((vec![(8, 0x40), (9, 5), (10, 6)], None)),
+            "a table's low half; the first constants"
+        );
+        let viewed = map(vec![table, view_at(10, 2)]);
+        assert_eq!(
+            dispatch_sgprs(&viewed, &dispatch),
+            Err(Unresolved::LaunchSgprs)
         );
     }
 
