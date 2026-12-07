@@ -121,6 +121,11 @@ fn dxbc(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
 /// A container shaped like the title's around the unpacked `shader`:
 /// other parts and blocks on both sides of the ones read.
 fn container_of(shader: &[u8]) -> Vec<u8> {
+    container_with_psv0(shader, &[1; 20])
+}
+
+/// [`container_of`] with the `PSV0` part's data `psv0`.
+fn container_with_psv0(shader: &[u8], psv0: &[u8]) -> Vec<u8> {
     let block = xbch(shader, shader.len() as u64);
     let part = dxil(&[
         (XDAT_SAME_IN_ALL, &[7; 16]),
@@ -128,7 +133,7 @@ fn container_of(shader: &[u8]) -> Vec<u8> {
         (7, &[9; 28]),
     ]);
     dxbc(&[
-        (&PSV0_TAG.to_le_bytes(), &[1; 20]),
+        (&PSV0_TAG.to_le_bytes(), psv0),
         (b"ISG1", &[3; 8]),
         (b"OSG1", &[4; 6]),
         (b"DXIL", &part),
@@ -1444,4 +1449,154 @@ fn a_primitive_shader_gets_a_mesh_entry_and_any_other_stage_none() {
     assert_eq!(handed_on, None);
     let (vertex, _) = vertex_entry(&vertex, None);
     assert_eq!(vertex.unwrap().mesh, None);
+}
+
+/// A `PSV0` part's data whose runtime info is `size` bytes, holding
+/// `threads` where the public layout keeps them when it is long enough.
+fn psv0(size: u32, threads: [u32; 3]) -> Vec<u8> {
+    let mut info = vec![0; PSV0_INFO_WITH_THREADS + DWORD];
+    info[PSV0_THREADS_AT..PSV0_INFO_WITH_THREADS].copy_from_slice(&bytes(&threads));
+    info.truncate(size as usize);
+    [size.to_le_bytes().to_vec(), info].concat()
+}
+
+/// The runtime info's size in the third revision of the public layout.
+const PSV0_INFO_SIZE: u32 = 52;
+/// The stage slot the compute test containers use: not checked.
+const COMPUTE_TEST_SLOT: usize = 0;
+/// `s_barrier`.
+const BARRIER: u32 = 0xbf8a_0000;
+/// `ds_read_b32 v1, v0`, an LDS read.
+const LDS_READ: [u32; 2] = [0xd8d8_0000, 0x0100_0000];
+/// `ds_swizzle_b32 v1, v0 offset:swizzle(BITMASK_PERM, ...)`, which moves
+/// data between lanes and runs.
+const SWIZZLE: [u32; 2] = [0xd8d4_001f, 0x0100_0000];
+
+/// A compute container of `program`, its record filled in, whose `PSV0`
+/// part is `psv0`.
+fn compute_container(program: &[u32], psv0: &[u8]) -> Vec<u8> {
+    let code = code(program);
+    let (record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
+    container_with_psv0(
+        &fssm_with(&[COMPUTE_TEST_SLOT], &record, &code, &tail),
+        psv0,
+    )
+}
+
+#[test]
+fn the_threads_a_group_are_read_where_the_public_layout_keeps_them() {
+    let one_wave = [64, 1, 1];
+    assert_eq!(group_threads(&psv0(PSV0_INFO_SIZE, one_wave)), Ok(one_wave));
+    let second = PSV0_INFO_WITH_THREADS as u32;
+    assert_eq!(group_threads(&psv0(second, [8, 8, 1])), Ok([8, 8, 1]));
+    // An earlier revision holds none.
+    assert_eq!(
+        group_threads(&psv0(second - 1, one_wave)),
+        Err("a PSV0 runtime info of 47 bytes, too short for the threads a group".to_string())
+    );
+    assert_eq!(
+        group_threads(&[1, 0]),
+        Err("no PSV0 runtime info size".to_string())
+    );
+    let whole = psv0(PSV0_INFO_SIZE, one_wave);
+    let cut = &whole[..PSV0_INFO_SIZE_BYTES + PSV0_THREADS_AT + 8];
+    assert_eq!(
+        group_threads(cut),
+        Err("a PSV0 part shorter than its runtime info".to_string())
+    );
+    assert_eq!(
+        group_threads(&psv0(PSV0_INFO_SIZE, [64, 0, 1])),
+        Err("[64, 0, 1] threads a group".to_string())
+    );
+}
+
+#[test]
+fn a_compute_program_of_one_wave_a_group_gets_its_entry() {
+    let program = [SWIZZLE[0], SWIZZLE[1], ENDPGM];
+    let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
+    let made = compute_entry(&compute_container(&program, &one_wave)).unwrap();
+    let lowered = crate::lower_compute(&program, REPORT_STEP_LIMIT);
+    assert_eq!(made.hlsl, lowered.compute_waves().unwrap());
+    assert_eq!(made.stops, lowered.stops());
+    assert_eq!(made.stop_names, crate::draw_stop_names(lowered.stops()));
+    assert_eq!(made.wave_dwords, lowered.layout.wave_dwords());
+    // The filled record's ten user SGPRs and its one row, a root view.
+    assert_eq!(made.launch.user_sgprs, 10);
+    let view = Source {
+        first: 8,
+        kind: SourceKind::View { parameter: 0 },
+    };
+    assert_eq!(made.launch.sources, [view]);
+}
+
+#[test]
+fn a_compute_program_is_refused_by_the_first_reason_in_order() {
+    let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
+    let entry = |program: &[u32], psv0: &[u8]| {
+        let program = [program, &[ENDPGM]].concat();
+        compute_entry(&compute_container(&program, psv0)).unwrap_err()
+    };
+    let undescribed = |why: &str| ComputeNotMade::Undescribed(why.to_string());
+    let shared = |why: &str| ComputeNotMade::GroupShared(why.to_string());
+    assert!(matches!(
+        compute_entry(b"DXBC"),
+        Err(ComputeNotMade::Undescribed(why)) if why.starts_with("not read: ")
+    ));
+    // No PSV0 part, or one with no threads.
+    let code = code(&[ENDPGM]);
+    let (record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
+    let shader = fssm_with(&[COMPUTE_TEST_SLOT], &record, &code, &tail);
+    let block = xbch(&shader, shader.len() as u64);
+    let part = dxil(&[(XDAT_PACKED_SHADER, &block)]);
+    let no_psv0 = dxbc(&[(b"DXIL", &part)]);
+    assert_eq!(compute_entry(&no_psv0), Err(undescribed("no PSV0 part")));
+    assert_eq!(
+        entry(&[], &psv0(24, [64, 1, 1])),
+        undescribed("a PSV0 runtime info of 24 bytes, too short for the threads a group")
+    );
+    // More than one wave a group, before its shape.
+    for threads in [[128, 1, 1], [8, 16, 1]] {
+        assert_eq!(
+            entry(&[], &psv0(PSV0_INFO_SIZE, threads)),
+            shared(&format!("{threads:?} threads a group, more than one wave"))
+        );
+    }
+    // One wave or less, of another shape.
+    for threads in [[8, 8, 1], [32, 1, 1], [1, 64, 1]] {
+        assert_eq!(
+            entry(&[], &psv0(PSV0_INFO_SIZE, threads)),
+            undescribed(&format!("{threads:?} threads a group, not one wave in x"))
+        );
+    }
+    // A wave that reaches a barrier or LDS, before its launch rows.
+    assert_eq!(
+        entry(&[BARRIER], &one_wave),
+        shared("a wave reaches s_barrier")
+    );
+    assert!(matches!(
+        entry(&LDS_READ, &one_wave),
+        ComputeNotMade::GroupShared(why) if why.starts_with("a wave reaches ds_read_b32")
+    ));
+    // Launch rows not read: a row kind no table has.
+    let mut bad_row = tail.clone();
+    bad_row[..DWORD].copy_from_slice(&0x7fu32.to_le_bytes());
+    let shader = fssm_with(&[COMPUTE_TEST_SLOT], &record, &code, &bad_row);
+    assert_eq!(
+        compute_entry(&container_with_psv0(&shader, &one_wave)),
+        Err(undescribed(
+            "launch SGPRs: row kind 0x7f, which is not known"
+        ))
+    );
+    // The group's number past the SGPRs: no row, and every SGPR a user one.
+    let mut record = record;
+    let past = anaconda_wave::SGPRS as u32;
+    put(&mut record, USER_SGPRS_AT, past << HIGH_HALF_SHIFT);
+    put(&mut record, USER_SGPR_TABLE.count_at, 0);
+    let shader = fssm_with(&[COMPUTE_TEST_SLOT], &record, &code, &tail);
+    assert_eq!(
+        compute_entry(&container_with_psv0(&shader, &one_wave)),
+        Err(undescribed(&format!(
+            "the group's number in s{past}, past the SGPRs"
+        )))
+    );
 }
