@@ -33,8 +33,9 @@
 //! can see what another wrote (`scalar::Control::of`).
 //!
 //! Each lane's dwords are placed exactly as a load's are, by the same
-//! operands ([`LanePlace`]), descriptor shapes ([`descriptor`],
-//! [`indexed`]) and range checks (`Indexed::dword`). An out-of-range
+//! operands ([`LanePlace`]), descriptor shapes ([`lane_buffer`]: a raw
+//! shape, or else a structured buffer's record, record 0 without `idxen`)
+//! and range checks (`Indexed::dword`). An out-of-range
 //! dword of an indexed write is not written, which the RDNA 1.0 ISA guide
 //! gives (§8.1.5.1 "Range Checking", note 2; the module text of
 //! [`memory`](crate::memory) names the guide); past a raw descriptor's
@@ -59,7 +60,7 @@
 //! refused write writes nothing.
 
 use crate::memory::{
-    descriptor, indexed, selects, soffset_place, typed_descriptor, widened, LanePlace, Typed,
+    descriptor, lane_buffer, selects, soffset_place, typed_descriptor, widened, LanePlace, Typed,
     TypedFrom, DWORD_BYTES, FORMAT_BITS, FORMAT_SHIFT, NOT_GIVEN, SELECT_X, UNALIGNED,
 };
 use crate::{Refusal, Wave64, LANES};
@@ -331,20 +332,15 @@ impl Wave64 {
     fn write_targets(&self, write: &LaneWrite) -> Result<Vec<Target>, Refusal> {
         let place = write.place;
         let words = std::array::from_fn(|i| self.sgprs[place.descriptor + i]);
-        let buffer = match place.index_vgpr {
-            Some(vgpr) => Ok((vgpr, indexed(words)?)),
-            None => Err(descriptor(words)?),
-        };
+        let buffer = lane_buffer(words, place.index_vgpr.is_some(), descriptor)?;
         let soffset = self.soffset(&place);
         let mut targets = Vec::new();
         for lane in (0..LANES).filter(|lane| self.exec >> lane & 1 == 1) {
             let at = self.lane_offset(place.offset_vgpr, place.offset, lane);
+            let index = self.lane_index(place.index_vgpr, lane);
             for i in 0..write.memory_dwords() {
                 let offset = at + u64::from(i) * DWORD_BYTES;
-                let address = soffset_place(soffset, offset, |offset| match buffer {
-                    Ok((vgpr, buffer)) => buffer.dword(self.vgpr(vgpr, lane), offset),
-                    Err(buffer) => buffer.dword_at(offset).map(Some),
-                })?;
+                let address = soffset_place(soffset, offset, |offset| buffer.dword(index, offset))?;
                 match address {
                     Some(address) => {
                         self.memory.dword(address).ok_or(NOT_GIVEN)?;
@@ -403,10 +399,7 @@ impl Wave64 {
     ) -> Result<Vec<(u64, u8, u32)>, Refusal> {
         let place = write.place;
         let words: [u32; 4] = std::array::from_fn(|i| self.sgprs[place.descriptor + i]);
-        let buffer = match place.index_vgpr {
-            Some(vgpr) => Ok((vgpr, indexed(words)?)),
-            None => Err(typed_descriptor(words)?),
-        };
+        let buffer = lane_buffer(words, place.index_vgpr.is_some(), typed_descriptor)?;
         let format = words[3];
         let typed = match from {
             TypedFrom::Descriptor => Typed::of(format >> FORMAT_SHIFT & FORMAT_BITS)?,
@@ -423,10 +416,8 @@ impl Wave64 {
         let mut channels = Vec::new();
         for lane in (0..LANES).filter(|lane| self.exec >> lane & 1 == 1) {
             let at = self.lane_offset(place.offset_vgpr, place.offset, lane);
-            let element = soffset_place(soffset, at, |at| match buffer {
-                Ok((vgpr, buffer)) => buffer.element(self.vgpr(vgpr, lane), at, bytes),
-                Err(buffer) => buffer.bytes_at(at, bytes).map(Some),
-            })?;
+            let index = self.lane_index(place.index_vgpr, lane);
+            let element = soffset_place(soffset, at, |at| buffer.element(index, at, bytes))?;
             let Some(element) = element else {
                 continue;
             };

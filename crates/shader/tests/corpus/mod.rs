@@ -407,7 +407,7 @@ pub const FLOWS: &[&[u32]] = &[
     // A lane load in a vertex shader's shape, then with each lane's offset
     // moved 16 bytes on (lanes at 0x3f0 read past the end), unaligned
     // (v_and_b32 v1, 0x3f2, v0), and through the descriptor with s3
-    // changed.
+    // changed (no raw shape, so read at record 0).
     VERTEX_SHAPE,
     &[
         0xbe80_03ff,
@@ -706,6 +706,60 @@ pub const FLOWS: &[&[u32]] = &[
         0xbe84_0388, // s_mov_b32 s4, 8
         0xe070_00f8, // buffer_store_dword v4, off, s[0:3], s4 offset:248
         0x0400_0400,
+        ENDPGM,
+    ],
+    // Byte offsets through a host view's structured record (stride 16,
+    // OOB_SELECT 1, compute replay plan D): without idxen the index is 0,
+    // so with one record every load reads at its offset, past the stride
+    // too, and with none every load reads 0.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x100001
+        0x0010_0001,
+        0xbe82_0381, // s_mov_b32 s2, 1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x3602_00ff, // v_and_b32 v1, 0x3fc, v0
+        0x0000_03fc,
+        0xe030_1000, // buffer_load_dword v2, v1, s[0:3], 0 offen
+        0x8000_0201,
+        0xe000_1000, // buffer_load_format_x v3, v1, s[0:3], 0 offen
+        0x8000_0301,
+        0xbe82_0380, // s_mov_b32 s2, 0
+        0xe030_1000, // buffer_load_dword v4, v1, s[0:3], 0 offen
+        0x8000_0401,
+        0xe000_1000, // buffer_load_format_x v5, v1, s[0:3], 0 offen
+        0x8000_0501,
+        ENDPGM,
+    ],
+    // The writes through it: with one record they land at their offsets,
+    // the plain atomic at s4's; with none they are dropped.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x100001
+        0x0010_0001,
+        0xbe82_0381, // s_mov_b32 s2, 1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x3602_00ff, // v_and_b32 v1, 0x3fc, v0
+        0x0000_03fc,
+        0x8704_ff04, // s_and_b32 s4, s4, 0x1f0
+        0x0000_01f0,
+        0xe0c8_4000, // buffer_atomic_add v5, off, s[0:3], s4 glc
+        0x0400_0500,
+        0xe070_1000, // buffer_store_dword v6, v1, s[0:3], 0 offen
+        0x8000_0601,
+        0xe010_1000, // buffer_store_format_x v9, v1, s[0:3], 0 offen
+        0x8000_0901,
+        0xbe82_0380, // s_mov_b32 s2, 0
+        0xe0c8_0000, // buffer_atomic_add v8, off, s[0:3], s4
+        0x0400_0800,
+        0xe070_1000, // buffer_store_dword v6, v1, s[0:3], 0 offen
+        0x8000_0601,
+        0xe010_1000, // buffer_store_format_x v9, v1, s[0:3], 0 offen
+        0x8000_0901,
         ENDPGM,
     ],
     // Typed stores through a structured descriptor (stride 16, 48

@@ -1365,9 +1365,8 @@ fn stores(slots: Vec<(u8, u16)>) -> Counts {
 }
 
 /// A writable view record of the [`STORE_BYTES`] at `address`: a raw view,
-/// as [`TABLE_STORES`] stores at byte offsets (`offen`), which a wave
-/// reads through a raw record alone; a structured record is read by
-/// element index.
+/// as [`TABLE_STORES`] stores at byte offsets (`offen`), bounded by its
+/// bytes.
 fn store_record(address: u64) -> [u8; DESCRIPTOR_BYTES] {
     let dwords = (STORE_BYTES / std::mem::size_of::<u32>()) as u32;
     let desc = unordered_desc(R32_TYPELESS, 0, dwords, 0, UNORDERED_RAW);

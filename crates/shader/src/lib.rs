@@ -1310,9 +1310,11 @@ mod tests {
         // head's two allocation dwords, then by the typed loads' constants
         // and facts table in the head, then by the typed stores' two lane
         // codes there (compute replay plan S), then by the four tables of
-        // the power of two and the logarithm (compute replay plan I); the
+        // the power of two and the logarithm (compute replay plan I), then
+        // by a lane load without idxen, which reads record 0 of a descriptor
+        // of no raw shape (compute replay plan D); the rest of the
         // programs' own text is as it was.
-        assert_eq!(digest(&all), 17_405_128_336_476_543_244, "{all}");
+        assert_eq!(digest(&all), 1_088_693_944_340_862_842, "{all}");
     }
 
     #[test]

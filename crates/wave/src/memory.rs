@@ -42,6 +42,14 @@
 //! `offen` nor `idxen`); the writes run both ([`store`](crate::store),
 //! [`soffset_place`]).
 //!
+//! A lane access without `idxen` through a descriptor of neither raw shape
+//! (a host view's structured or typed record, which has a stride and its
+//! elements as the records) reads record 0 by the same rules: with `idxen`
+//! off the hardware's index is 0, so the address is the base plus the
+//! offset, range-checked by the descriptor's `OOB_SELECT` ([`lane_buffer`]).
+//! Under `OOB_SELECT` 1 that is record 0 against `num_records` alone,
+//! whatever the offset.
+//!
 //! A typed load (`buffer_load_format_x` to `xyzw`, and the MTBUF
 //! `tbuffer_load_format_x` to `xyzw`) reads one element a lane in the
 //! format word 3 names, or for MTBUF the instruction's own format field
@@ -618,6 +626,71 @@ pub fn typed_descriptor(words: [u32; 4]) -> Result<Buffer, Refusal> {
     ])
 }
 
+/// What a lane access reaches through a descriptor: one of the two raw
+/// shapes ([`descriptor`], [`typed_descriptor`]), or a structured buffer
+/// ([`indexed`]) whose record each lane names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaneBuffer {
+    /// A raw shape, read without `idxen`: bytes from the base.
+    Raw(Buffer),
+    /// A structured buffer: with `idxen` each lane's record, without it
+    /// record 0.
+    Record(Indexed),
+}
+
+/// What a lane access with `idxen` (`indexed_access`) or without reaches
+/// through the descriptor `words`, or why not. Without `idxen` a raw shape
+/// (`raw`: [`descriptor`] or [`typed_descriptor`]) is read as before; any
+/// other descriptor is read as [`indexed`] reads it, at record 0, as the
+/// hardware reads one: with `idxen` off the index is 0, so the address is
+/// the base plus the offset and the range check is the descriptor's
+/// `OOB_SELECT`'s (the RDNA 1.0 ISA guide's §8.1.3 and §8.1.5.1). So
+/// `OOB_SELECT` 1 checks only record 0 against `num_records`, 0 also the
+/// offset against the stride, and 3 with a stride stays refused
+/// ([`OOB_MODE`]).
+pub fn lane_buffer(
+    words: [u32; 4],
+    indexed_access: bool,
+    raw: fn([u32; 4]) -> Result<Buffer, Refusal>,
+) -> Result<LaneBuffer, Refusal> {
+    match raw(words) {
+        Ok(buffer) if !indexed_access => Ok(LaneBuffer::Raw(buffer)),
+        _ => Ok(LaneBuffer::Record(indexed(words)?)),
+    }
+}
+
+impl LaneBuffer {
+    /// Where the dword at byte `offset` of record `index` lands: a raw
+    /// shape's ([`Buffer::dword_at`], whatever the index) or
+    /// [`Indexed::dword`].
+    pub fn dword(&self, index: u32, offset: u64) -> Result<Option<u64>, Refusal> {
+        match self {
+            LaneBuffer::Raw(buffer) => buffer.dword_at(offset).map(Some),
+            LaneBuffer::Record(buffer) => buffer.dword(index, offset),
+        }
+    }
+
+    /// Where the typed element of `bytes` at byte `offset` of record
+    /// `index` lands: a raw shape's ([`Buffer::bytes_at`]) or
+    /// [`Indexed::element`].
+    pub fn element(&self, index: u32, offset: u64, bytes: u64) -> Result<Option<u64>, Refusal> {
+        match self {
+            LaneBuffer::Raw(buffer) => buffer.bytes_at(offset, bytes).map(Some),
+            LaneBuffer::Record(buffer) => buffer.element(index, offset, bytes),
+        }
+    }
+
+    /// What out-of-range dword `i` of a load reads
+    /// ([`Indexed::out_of_range_dword`]); a raw shape refuses a dword
+    /// past its bound instead ([`NOT_GIVEN`]), so it has none.
+    pub fn out_of_range_dword(&self, i: u8) -> Result<u32, Refusal> {
+        match self {
+            LaneBuffer::Raw(_) => Err(NOT_GIVEN),
+            LaneBuffer::Record(buffer) => buffer.out_of_range_dword(i),
+        }
+    }
+}
+
 /// How an indexed load's dwords are range-checked: `OOB_SELECT` 0, 1, and
 /// 3 with a stride of 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1108,25 +1181,16 @@ impl Wave64 {
         let at = |wave: &Wave64, lane| wave.lane_offset(load.offset_vgpr, load.offset, lane);
         if let Some(from) = load.typed {
             read = self.typed_read(&load, from, words)?;
-        } else if let Some(index_vgpr) = load.index_vgpr {
-            let buffer = indexed(words)?;
+        } else {
+            let buffer = lane_buffer(words, load.index_vgpr.is_some(), descriptor)?;
             for lane in (0..LANES).filter(|lane| exec >> lane & 1 == 1) {
-                let index = self.vgpr(index_vgpr, lane);
+                let index = self.lane_index(load.index_vgpr, lane);
                 for i in 0..load.dwords {
                     let offset = at(self, lane) + u64::from(i) * DWORD_BYTES;
                     let value = match buffer.dword(index, offset)? {
                         None => buffer.out_of_range_dword(i)?,
                         Some(address) => self.memory.dword(address).ok_or(NOT_GIVEN)?,
                     };
-                    read.push((load.dst + i, lane, value));
-                }
-            }
-        } else {
-            let buffer = descriptor(words)?;
-            for lane in (0..LANES).filter(|lane| exec >> lane & 1 == 1) {
-                for i in 0..load.dwords {
-                    let address = buffer.dword_at(at(self, lane) + u64::from(i) * DWORD_BYTES)?;
-                    let value = self.memory.dword(address).ok_or(NOT_GIVEN)?;
                     read.push((load.dst + i, lane, value));
                 }
             }
@@ -1144,6 +1208,12 @@ impl Wave64 {
         u64::from(lanes) + u64::from(offset)
     }
 
+    /// Lane `lane`'s record index: index VGPR `vgpr`'s, or 0 without one
+    /// (no `idxen`).
+    pub(crate) fn lane_index(&self, vgpr: Option<u8>, lane: usize) -> u32 {
+        vgpr.map_or(0, |reg| self.vgpr(reg, lane))
+    }
+
     /// What a typed load writes, as (VGPR, lane, dword), for each active
     /// lane, or the first refusal: the descriptor's, the format's
     /// ([`FORMAT`]) and its selects' ([`SELECT`]), then lane by lane the
@@ -1157,10 +1227,7 @@ impl Wave64 {
         from: TypedFrom,
         words: [u32; 4],
     ) -> Result<Vec<(u8, usize, u32)>, Refusal> {
-        let place = match load.index_vgpr {
-            Some(vgpr) => Ok((vgpr, indexed(words)?)),
-            None => Err(typed_descriptor(words)?),
-        };
+        let buffer = lane_buffer(words, load.index_vgpr.is_some(), typed_descriptor)?;
         let format = words[3];
         let typed = match from {
             TypedFrom::Descriptor => Typed::of(format >> FORMAT_SHIFT & FORMAT_BITS)?,
@@ -1171,10 +1238,8 @@ impl Wave64 {
         let mut read = Vec::new();
         for lane in (0..LANES).filter(|lane| self.exec >> lane & 1 == 1) {
             let at = self.lane_offset(load.offset_vgpr, load.offset, lane);
-            let address = match place {
-                Ok((vgpr, buffer)) => buffer.element(self.vgpr(vgpr, lane), at, bytes)?,
-                Err(buffer) => Some(buffer.bytes_at(at, bytes)?),
-            };
+            let index = self.lane_index(load.index_vgpr, lane);
+            let address = buffer.element(index, at, bytes)?;
             let channels = match address {
                 Some(address) => Some(self.typed_element(typed, address)?),
                 None if selects(format, load.dwords).any(|s| s == SELECT_ONE) => {
