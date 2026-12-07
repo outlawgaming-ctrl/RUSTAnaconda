@@ -357,6 +357,11 @@ pub enum Command {
     /// each 1 to [`DISPATCH_GROUPS_MAX`]. A dispatch is work, not bound
     /// state; replay refuses it until compute work is replayed.
     Dispatch { x: u32, y: u32, z: u32 },
+    /// Slot 61, `ExecuteIndirect` of one dispatch whose group counts lie at
+    /// `offset` in the `arguments` buffer resource, which the GPU may write
+    /// before the list runs. Work, like [`Command::Dispatch`], and refused
+    /// by replay with it.
+    DispatchIndirect { arguments: u64, offset: u64 },
     /// Slot 20, `IASetPrimitiveTopology(u32 topology)`.
     Topology(Topology),
     /// Slot 20 with a value that is not served: the topology set before it
@@ -568,7 +573,10 @@ impl Recording {
         let work = |c: &&Command| {
             matches!(
                 c,
-                Command::Draw { .. } | Command::DrawIndexed { .. } | Command::Dispatch { .. }
+                Command::Draw { .. }
+                    | Command::DrawIndexed { .. }
+                    | Command::Dispatch { .. }
+                    | Command::DispatchIndirect { .. }
             )
         };
         self.commands.iter().filter(work).count() as u64
@@ -769,7 +777,8 @@ impl Bound {
             | Command::LostBarrier
             | Command::Draw { .. }
             | Command::DrawIndexed { .. }
-            | Command::Dispatch { .. } => {}
+            | Command::Dispatch { .. }
+            | Command::DispatchIndirect { .. } => {}
         }
     }
 
@@ -1237,6 +1246,14 @@ mod tests {
         r.push(dispatch);
         r.push(indexed(0, 0));
         assert_eq!(r.work(), 4);
+        let indirect = Command::DispatchIndirect {
+            arguments: 0x1000,
+            offset: 0,
+        };
+        after.apply(indirect);
+        assert_eq!(after, bound);
+        r.push(indirect);
+        assert_eq!(r.work(), 5);
         r.clear();
         assert_eq!(r.work(), 0);
     }

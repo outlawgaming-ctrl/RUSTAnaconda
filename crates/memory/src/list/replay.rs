@@ -621,7 +621,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                 Command::ClearRenderTarget { .. } if marked => {
                     executed.clears_refused.add(Unresolved::Marked)
                 }
-                Command::Dispatch { .. } if marked => {
+                Command::Dispatch { .. } | Command::DispatchIndirect { .. } if marked => {
                     executed.dispatches_refused.add(Unresolved::Marked)
                 }
                 Command::Draw {
@@ -661,7 +661,9 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                     Ok(()) => executed.clears_made += 1,
                     Err(why) => executed.clears_refused.add(why),
                 },
-                Command::Dispatch { .. } => executed.dispatches_refused.add(Unresolved::Compute),
+                Command::Dispatch { .. } | Command::DispatchIndirect { .. } => {
+                    executed.dispatches_refused.add(Unresolved::Compute)
+                }
                 Command::Barrier(span) => {
                     apply_barriers(recording, span, host, stale, &mut executed)
                 }
@@ -1562,6 +1564,7 @@ mod tests {
         let whole = clear(&mut later, &[]);
         later.push(whole);
         later.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        later.push(INDIRECT);
         let mut host = Fake::default();
         let counted = || MARKED_REFUSED[UNSERVED].load(Ordering::Relaxed);
         let before = counted();
@@ -1570,9 +1573,9 @@ mod tests {
         assert!(counted() >= before + 2, "counted by the mark's slot");
         assert_eq!(executed.draws_refused.of(Unresolved::Marked), 2);
         assert_eq!(executed.clears_refused.of(Unresolved::Marked), 1);
-        assert_eq!(executed.dispatches_refused.of(Unresolved::Marked), 1);
+        assert_eq!(executed.dispatches_refused.of(Unresolved::Marked), 2);
         assert_eq!(executed.draws_refused.total(), 2);
-        assert_eq!(executed.dispatches_refused.total(), 1);
+        assert_eq!(executed.dispatches_refused.total(), 2);
         assert!(host.draws.is_empty() && host.clears.is_empty());
     }
 
@@ -2191,17 +2194,24 @@ mod tests {
             ]
         });
         r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        r.push(INDIRECT);
         let mut host = Fake::default();
         let executed = replay(&[&r], &mut host);
-        assert_eq!(executed.dispatches_refused.of(Unresolved::Compute), 2);
-        assert_eq!(executed.dispatches_refused.total(), 2);
+        assert_eq!(executed.dispatches_refused.of(Unresolved::Compute), 3);
+        assert_eq!(executed.dispatches_refused.total(), 3);
         assert_eq!(executed.draws_made, 1, "the draw between them is made");
         assert_eq!(executed.draws_refused, Tally::default());
         assert_eq!(executed.clears_refused, Tally::default());
         let refused = refuse_all(&[&r]);
-        assert_eq!(refused.dispatches_refused.of(Unresolved::Compute), 2);
-        assert_eq!(refused.host_failed().dispatches_refused.total(), 2);
+        assert_eq!(refused.dispatches_refused.of(Unresolved::Compute), 3);
+        assert_eq!(refused.host_failed().dispatches_refused.total(), 3);
     }
+
+    /// An indirect dispatch on an argument buffer at offset 0x20.
+    const INDIRECT: Command = Command::DispatchIndirect {
+        arguments: 0x1000,
+        offset: 0x20,
+    };
 
     #[test]
     fn a_bad_payload_is_refused_whole() {
