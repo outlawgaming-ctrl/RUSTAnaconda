@@ -25,7 +25,10 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_12_1,
 };
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+    DXGI_FORMAT_X24_TYPELESS_G8_UINT, DXGI_SAMPLE_DESC,
+};
 
 /// The root parameters of [`root_signature`], by index.
 pub const MEMORY_ROOT: u32 = 0;
@@ -204,12 +207,41 @@ pub fn created_root_signature(
         .map_err(|e| format!("cannot create the {what}: {e}"))
 }
 
+/// The console's D16_UNORM_S8_UINT (DirectXTex's
+/// `XBOX_DXGI_FORMAT_D16_UNORM_S8_UINT`), which the PC has no format for.
+pub const XBOX_D16_UNORM_S8_UINT: u32 = 118;
+/// Its views: R16_UNORM_X8_TYPELESS and X16_TYPELESS_G8_UINT.
+const XBOX_R16_UNORM_X8_TYPELESS: u32 = 119;
+const XBOX_X16_TYPELESS_G8_UINT: u32 = 120;
+
+/// The host format of the title's DXGI `format`: the console's 16-bit
+/// depth with stencil and its views as the PC's 24-bit ones, the rest as
+/// they are. Only host calls take it; every check compares title formats.
+pub fn host_format(format: u32) -> u32 {
+    match format {
+        XBOX_D16_UNORM_S8_UINT => DXGI_FORMAT_D24_UNORM_S8_UINT.0 as u32,
+        XBOX_R16_UNORM_X8_TYPELESS => DXGI_FORMAT_R24_UNORM_X8_TYPELESS.0 as u32,
+        XBOX_X16_TYPELESS_G8_UINT => DXGI_FORMAT_X24_TYPELESS_G8_UINT.0 as u32,
+        other => other,
+    }
+}
+
+/// `bias`, in units of the title's depth format, in units of the host's
+/// (`host_format`): a 16-bit depth's unit is 2^8 of a 24-bit one's.
+fn host_depth_bias(bias: i32, depth: DXGI_FORMAT) -> i32 {
+    if depth.0 as u32 == XBOX_D16_UNORM_S8_UINT {
+        bias.saturating_mul(1 << 8)
+    } else {
+        bias
+    }
+}
+
 /// What a pipeline draws to and how.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Targets {
     /// Each render target's format, in order.
     pub formats: Vec<DXGI_FORMAT>,
-    /// The depth target's format; `DXGI_FORMAT_UNKNOWN` for none.
+    /// The depth target's title format; `DXGI_FORMAT_UNKNOWN` for none.
     pub depth: DXGI_FORMAT,
     pub topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
     /// Samples a pixel.
@@ -254,7 +286,7 @@ pub fn pipeline(
             FillMode: D3D12_FILL_MODE(r.fill_mode as i32),
             CullMode: D3D12_CULL_MODE(r.cull_mode as i32),
             FrontCounterClockwise: r.front_counter_clockwise.into(),
-            DepthBias: r.depth_bias,
+            DepthBias: host_depth_bias(r.depth_bias, targets.depth),
             DepthBiasClamp: f32::from_bits(r.depth_bias_clamp),
             SlopeScaledDepthBias: f32::from_bits(r.slope_scaled_depth_bias),
             DepthClipEnable: r.depth_clip.into(),
@@ -275,7 +307,7 @@ pub fn pipeline(
         },
         PrimitiveTopologyType: targets.topology,
         NumRenderTargets: targets.formats.len() as u32,
-        DSVFormat: targets.depth,
+        DSVFormat: DXGI_FORMAT(host_format(targets.depth.0 as u32) as i32),
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: targets.samples.max(1),
             Quality: 0,
@@ -677,5 +709,22 @@ fn dump(hlsl: &str, profile: &str) {
     match std::fs::write(&path, hlsl) {
         Ok(()) => eprintln!("[graphics] HLSL written to {}", path.display()),
         Err(e) => eprintln!("[graphics] cannot write {}: {e}", path.display()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_consoles_16_bit_depth_with_stencil_is_drawn_as_24_bit() {
+        assert_eq!(host_format(XBOX_D16_UNORM_S8_UINT), 45);
+        assert_eq!(host_format(119), 46);
+        assert_eq!(host_format(120), 47);
+        assert_eq!(host_format(55), 55, "D16_UNORM is the PC's own");
+        let d16s8 = DXGI_FORMAT(XBOX_D16_UNORM_S8_UINT as i32);
+        assert_eq!(host_depth_bias(-2, d16s8), -512);
+        assert_eq!(host_depth_bias(i32::MAX, d16s8), i32::MAX);
+        assert_eq!(host_depth_bias(-2, DXGI_FORMAT_D24_UNORM_S8_UINT), -2);
     }
 }
