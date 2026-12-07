@@ -60,7 +60,8 @@ use anaconda_wave::launch::{
 use anaconda_wave::memory::{
     LaneLoad, Number, ScalarBase, ScalarLoad, Typed, TypedFrom, ADD_TID, DESCRIPTOR, DWORD_BYTES,
     ELEMENT_STRADDLES, FORMAT, HALF_NAN, LOAD_POINTER, NOT_GIVEN, OOB_MODE, SELECT, SELECTS_ONE,
-    SELECT_BITS, STRADDLES, SWIZZLED, TYPED_FORMATS, UNALIGNED,
+    SELECT_BITS, SELECT_X, SOFFSET_RANGE, STORE_VALUE, STRADDLES, SWIZZLED, TYPED_FORMATS,
+    UNALIGNED,
 };
 use anaconda_wave::mesh::SECOND_ALLOC;
 use anaconda_wave::scalar::{
@@ -69,7 +70,9 @@ use anaconda_wave::scalar::{
     EXTRACT_SIGNED_FIELD, FIELD_WIDTH, MOVE_CONSTANT, MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64,
     SET_REGISTER, SIGNED_FIELD_END,
 };
-use anaconda_wave::store::{Atomic, LaneWrite, WriteOp, ATOMIC_RETURN};
+use anaconda_wave::store::{
+    Atomic, LaneWrite, WriteOp, ATOMIC_RETURN, STORE_CHANNELS, STORE_SELECT,
+};
 use anaconda_wave::vector::{
     clamps, dpp16_ctrl, lanewise, split, Lanewise, MASK_BIT_OF_DISABLED_LANE, MASK_SOURCE,
 };
@@ -110,16 +113,27 @@ pub(crate) const PLACES: [(&str, usize); 5] = [
 /// as the `REFUSED_` constants lib.rs defines from this list.
 pub(crate) const INDEXED_REFUSALS: [Refusal; 4] = [DESCRIPTOR, SWIZZLED, ADD_TID, OOB_MODE];
 
-/// The refusals of one lane of a typed load, numbered from 1 in this
-/// order: `typed_lane` (prelude.hlsl) returns these numbers as the named
-/// constants [`typed_constants`] defines.
-const TYPED_LANE_REFUSALS: [(Refusal, &str); 5] = [
+/// The refusals of one lane of a typed load or store, numbered from 1 in
+/// this order: `typed_lane` (prelude.hlsl) and `typed_store` (store.hlsl)
+/// return these numbers as the named constants [`typed_constants`]
+/// defines. A load gives the first [`TYPED_LOAD_REFUSALS`]; a store all
+/// but the half-float NaN and the select of 1, and lists all seven so
+/// that the numbers match.
+const TYPED_LANE_REFUSALS: [(Refusal, &str); 7] = [
     (UNALIGNED, "TYPED_UNALIGNED"),
     (NOT_GIVEN, "TYPED_NOT_GIVEN"),
     (HALF_NAN, "TYPED_HALF_NAN"),
     (SELECTS_ONE, "TYPED_SELECTS_ONE"),
     (ELEMENT_STRADDLES, "TYPED_STRADDLES"),
+    (SOFFSET_RANGE, "TYPED_SOFFSET"),
+    (STORE_VALUE, "TYPED_VALUE"),
 ];
+/// How many of [`TYPED_LANE_REFUSALS`] a typed load gives.
+const TYPED_LOAD_REFUSALS: usize = 5;
+/// A typed store's helpers, added to a program's tables once.
+const TYPED_STORE: &str = include_str!("store.hlsl");
+/// The locals a lane's `typed_store` fills and `typed_write` writes.
+const STORE_FOUND: &str = "uint2 places[4];\nuint values[4];\nuint masks[4];";
 /// A typed format's number formats, numbered from 1 in this order in its
 /// facts ([`typed_facts`]).
 const TYPED_NUMBERS: [(Number, &str); 5] = [
@@ -190,6 +204,23 @@ struct Body {
     /// the number of the first that applies (from 1), and nothing is
     /// written.
     refusals: Vec<Refusal>,
+}
+
+/// The HLSL a typed load or store builds a lane's place from
+/// (`Emitter::typed_place`).
+struct TypedPlace {
+    /// The lane's index, or `0u` with no index VGPR.
+    index: String,
+    /// Whether the instruction is indexed, as an HLSL `bool`.
+    indexed: &'static str,
+    /// The descriptor's refusal, from 1, or 0.
+    descriptor: String,
+    /// The refusals `descriptor` numbers.
+    refusals: Vec<Refusal>,
+    /// The format's facts, a `uint` given `word3`.
+    facts: String,
+    /// The lane's offset, or `0u` with no offset VGPR.
+    offset: String,
 }
 
 /// How a lane gets its source 0.
@@ -879,32 +910,52 @@ impl<'a> Emitter<'a> {
     fn lane_write(&mut self, inst: &Instruction, write: &LaneWrite) -> Body {
         self.cost.lane_loops += 1;
         self.approximate.push(inst.info.name);
+        if let WriteOp::Typed(from) = write.op {
+            return self.typed_store(write, from);
+        }
         let place = write.place;
         let first = place.descriptor;
         let offset = match place.offset_vgpr {
             Some(reg) => format!("ld({}u + lane)", self.layout.vgpr(reg)),
             None => "0u".to_string(),
         };
-        let (descriptor, why, placed, mut refusals) = match place.index_vgpr {
+        // Whether dword `i`'s range is the same without the SGPR offset
+        // (`memory::soffset_place`): its range code at `unshifted`.
+        let (descriptor, why, placed, unshifted_range, mut refusals) = match place.index_vgpr {
             None => (
                 format!("uint4 base = descriptor_base({first}u);\n"),
                 "(base.z == 0u ? 1u : 0u)".to_string(),
                 "buffer_place(base, at)".to_string(),
+                "buffer_holds(base, at, DWORD_BYTES) == buffer_holds(base, unshifted, DWORD_BYTES)"
+                    .to_string(),
                 vec![DESCRIPTOR, NOT_GIVEN],
             ),
-            Some(index) => (
-                String::new(),
-                format!("indexed_refusal({first}u)"),
-                format!(
-                    "indexed_place({first}u, ld({}u + lane), at)",
-                    self.layout.vgpr(index)
-                ),
-                [&INDEXED_REFUSALS[..], &[NOT_GIVEN, STRADDLES]].concat(),
-            ),
+            Some(index) => {
+                let index = format!("ld({}u + lane)", self.layout.vgpr(index));
+                (
+                    String::new(),
+                    format!("indexed_refusal({first}u)"),
+                    format!("indexed_place({first}u, {index}, at)"),
+                    format!("indexed_at({first}u, {index}, at).z == indexed_at({first}u, {index}, unshifted).z"),
+                    [&INDEXED_REFUSALS[..], &[NOT_GIVEN, STRADDLES]].concat(),
+                )
+            }
         };
         if write.returns {
             refusals.push(ATOMIC_RETURN);
         }
+        // With an SGPR offset each lane's offset holds it, and each dword
+        // is refused first when its range is not the same without it.
+        let (shifting, agreeing) = match place.soffset {
+            None => (String::new(), String::new()),
+            Some(sgpr) => {
+                refusals.push(SOFFSET_RANGE);
+                (
+                    format!("uint2 unshifted_offset = offset;\noffset = add_pair(offset, ld({sgpr}u));\n"),
+                    format!("uint2 unshifted = add_pair(unshifted_offset, i * DWORD_BYTES);\nif (!({unshifted_range}))\n{{\nrefuse = {}u;\n}}\n", refusals.len()),
+                )
+            }
+        };
         // Each refusal by its number, 0 for one this write cannot give.
         let number = |refusal| {
             (1..)
@@ -919,11 +970,11 @@ impl<'a> Emitter<'a> {
             0
         };
         let placing = format!(
-            "uint2 offset = add_pair(uint2({offset}, 0u), {}u);\n",
+            "uint2 offset = add_pair(uint2({offset}, 0u), {}u);\n{shifting}",
             place.offset
         );
         let check = format!(
-            "{placing}[loop] for (uint i = 0u; i < {}u; i++)\n{{\nuint2 at = add_pair(offset, i * DWORD_BYTES);\nuint2 place = {placed};\nuint refuse = place.y == PLACE_NOT_GIVEN ? {not_given}u : place.y == PLACE_STRADDLES ? {straddles}u : place.y == PLACE_DROPPED ? {dropped}u : 0u;\nif (refuse != 0u && refused == 0u)\n{{\nrefused = refuse;\n}}\n}}\n",
+            "{placing}[loop] for (uint i = 0u; i < {}u; i++)\n{{\nuint2 at = add_pair(offset, i * DWORD_BYTES);\nuint2 place = {placed};\nuint refuse = place.y == PLACE_NOT_GIVEN ? {not_given}u : place.y == PLACE_STRADDLES ? {straddles}u : place.y == PLACE_DROPPED ? {dropped}u : 0u;\n{agreeing}if (refuse != 0u && refused == 0u)\n{{\nrefused = refuse;\n}}\n}}\n",
             write.memory_dwords()
         );
         let exec = self.exec();
@@ -933,7 +984,8 @@ impl<'a> Emitter<'a> {
         );
         let data = self.layout.vgpr(place.data);
         let lane = match write.op {
-            WriteOp::Store => {
+            // A typed store is lowered above, by `typed_store`.
+            WriteOp::Store | WriteOp::Typed(_) => {
                 // The data VGPRs' slots, chosen by `i` from constants: a
                 // register's slots are not in order.
                 let slots: Vec<usize> = (0..write.data_dwords)
@@ -966,6 +1018,89 @@ impl<'a> Emitter<'a> {
         Body {
             compute,
             commit,
+            refusals,
+        }
+    }
+
+    /// A typed MUBUF or MTBUF store in a wave given writable memory
+    /// (`Wave64::typed_targets`): with a lane active, the descriptor's
+    /// refusals, the format's, [`STORE_CHANNELS`] and [`STORE_SELECT`],
+    /// then each active lane's element, lowest lane first
+    /// (store.hlsl's `typed_store`, added to the tables once), before any
+    /// is written; then the lanes write in ascending order.
+    fn typed_store(&mut self, write: &LaneWrite, from: TypedFrom) -> Body {
+        if !self.tables.contains(TYPED_STORE) {
+            self.tables += TYPED_STORE;
+        }
+        let place = write.place;
+        let first = place.descriptor;
+        let TypedPlace {
+            index,
+            indexed,
+            descriptor,
+            mut refusals,
+            facts,
+            offset,
+        } = self.typed_place(first, place.index_vgpr, place.offset_vgpr, from);
+        refusals.extend([FORMAT, STORE_CHANNELS, STORE_SELECT]);
+        let (format_refused, channels_refused, select_refused) =
+            (refusals.len() - 2, refusals.len() - 1, refusals.len());
+        refusals.extend(TYPED_LANE_REFUSALS.map(|(refusal, _)| refusal));
+        // Each of the format's channels selected in order: the select
+        // fields of its `count` channels against their in-order pattern,
+        // whole constants picked by `count`. A test of each field by
+        // constant shifts refused a store on WARP that the interpreter
+        // runs, as a shifted bit test did in the integer batch.
+        let by_count = |value: &dyn Fn(u32) -> u32| {
+            (1..4u32)
+                .rev()
+                .fold(format!("{:#x}u", value(4)), |rest, k| {
+                    format!("count == {k}u ? {:#x}u : {rest}", value(k))
+                })
+        };
+        let fields = |k: u32| (1u32 << (k * SELECT_BITS)) - 1;
+        let pattern = |k: u32| (0..k).map(|c| (SELECT_X + c) << (c * SELECT_BITS)).sum();
+        let in_order = format!(
+            "count == 0u || (word3 & ({})) == ({})",
+            by_count(&fields),
+            by_count(&pattern)
+        );
+        let data = (0..4u8)
+            .map(|c| match c < write.data_dwords {
+                true => format!("ld({}u + lane)", self.layout.vgpr(place.data + c)),
+                false => "0u".to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let soffset = place
+            .soffset
+            .map_or("0u".to_string(), |sgpr| format!("ld({sgpr}u)"));
+        let call = || {
+            format!(
+                "typed_store({first}u, facts, {indexed}, {index}, add_pair(uint2({offset}, 0u), {}u), {soffset}, uint4({data}), places, values, masks)",
+                place.offset
+            )
+        };
+        let lane = format!(
+            "{STORE_FOUND}\nuint got = {};\nif (got != 0u && refused == 0u)\n{{\nrefused = {select_refused}u + got;\n}}\n",
+            call()
+        );
+        let exec = self.exec();
+        let compute = format!(
+            "uint2 exec = {exec};\nuint word3 = ld({}u);\nuint facts = {facts};\nuint count = typed_channels(facts);\nbool in_order = {in_order};\nuint descriptor = {descriptor};\nuint why = !nonzero(exec) ? 0u : descriptor != 0u ? descriptor : facts == 0u ? {format_refused}u : count > {}u ? {channels_refused}u : in_order ? 0u : {select_refused}u;\nif (why != 0u)\n{{\nrefused = why;\n}}\nelse\n{}",
+            first + 3,
+            write.data_dwords,
+            each_active_lane(&lane)
+        );
+        Body {
+            compute,
+            commit: each_active_lane(&format!(
+                // Its result tested though every lane passed the checks:
+                // with it unused, FXC refused this loop (X3531, can't
+                // unroll loops marked with loop attribute).
+                "{STORE_FOUND}\nuint got = {};\nif (got == 0u)\n{{\ntyped_write(places, values, masks);\n}}\n",
+                call()
+            )),
             refusals,
         }
     }
@@ -1013,6 +1148,50 @@ impl<'a> Emitter<'a> {
         name
     }
 
+    /// What a typed load and a typed store share: the HLSL of a lane's
+    /// index, its offset and the format's facts, and the descriptor's
+    /// refusal and the refusals it numbers, to which each caller adds its
+    /// own. `first` is the descriptor's first SGPR.
+    fn typed_place(
+        &mut self,
+        first: usize,
+        index_vgpr: Option<u8>,
+        offset_vgpr: Option<u8>,
+        from: TypedFrom,
+    ) -> TypedPlace {
+        let mut lane_value = |vgpr: Option<u8>| match vgpr {
+            Some(reg) => format!("ld({}u + lane)", self.layout.vgpr(reg)),
+            None => "0u".to_string(),
+        };
+        let (index, offset) = (lane_value(index_vgpr), lane_value(offset_vgpr));
+        let (indexed, descriptor, refusals) = match index_vgpr {
+            Some(_) => (
+                "true",
+                format!("indexed_refusal({first}u)"),
+                INDEXED_REFUSALS.to_vec(),
+            ),
+            None => (
+                "false",
+                format!("(typed_base({first}u).z == 0u ? 1u : 0u)"),
+                vec![DESCRIPTOR],
+            ),
+        };
+        let facts = match from {
+            TypedFrom::Descriptor => {
+                "TYPED_FACTS[(word3 >> FORMAT_SHIFT) & FORMAT_BITS]".to_string()
+            }
+            TypedFrom::Instruction(typed) => format!("{}u", typed_facts(typed)),
+        };
+        TypedPlace {
+            index,
+            indexed,
+            descriptor,
+            refusals,
+            facts,
+            offset,
+        }
+    }
+
     /// A typed MUBUF or MTBUF load (`Wave64::typed_read`): with a lane
     /// active, the descriptor's refusals, then the format's and its
     /// selects', then each lane's element (prelude.hlsl's `typed_lane`),
@@ -1020,29 +1199,18 @@ impl<'a> Emitter<'a> {
     fn typed_load(&mut self, load: &LaneLoad, from: TypedFrom) -> Body {
         self.cost.lane_loops += 1;
         let first = load.descriptor;
-        let (index, indexed, descriptor, mut refusals) = match load.index_vgpr {
-            Some(reg) => (
-                format!("ld({}u + lane)", self.layout.vgpr(reg)),
-                "true",
-                format!("indexed_refusal({first}u)"),
-                INDEXED_REFUSALS.to_vec(),
-            ),
-            None => (
-                "0u".to_string(),
-                "false",
-                format!("(typed_base({first}u).z == 0u ? 1u : 0u)"),
-                vec![DESCRIPTOR],
-            ),
-        };
+        let TypedPlace {
+            index,
+            indexed,
+            descriptor,
+            mut refusals,
+            facts,
+            offset,
+        } = self.typed_place(first, load.index_vgpr, load.offset_vgpr, from);
         refusals.extend([FORMAT, SELECT]);
         let (format_refused, select_refused) = (refusals.len() - 1, refusals.len());
-        refusals.extend(TYPED_LANE_REFUSALS.map(|(refusal, _)| refusal));
-        let facts = match from {
-            TypedFrom::Descriptor => {
-                "TYPED_FACTS[(word3 >> FORMAT_SHIFT) & FORMAT_BITS]".to_string()
-            }
-            TypedFrom::Instruction(typed) => format!("{}u", typed_facts(typed)),
-        };
+        let lane_refusals = TYPED_LANE_REFUSALS.map(|(refusal, _)| refusal);
+        refusals.extend(&lane_refusals[..TYPED_LOAD_REFUSALS]);
         let written = 0..load.dwords;
         let joined = |each: &dyn Fn(u8) -> String, by: &str| {
             written.clone().map(each).collect::<Vec<_>>().join(by)
@@ -1053,10 +1221,6 @@ impl<'a> Emitter<'a> {
             .map(|j| format!("(word3 >> {}u) & SELECT_MASK", j * SELECT_BITS))
             .collect::<Vec<_>>()
             .join(", ");
-        let offset = match load.offset_vgpr {
-            Some(reg) => format!("ld({}u + lane)", self.layout.vgpr(reg)),
-            None => "0u".to_string(),
-        };
         let mut lane = format!(
             "uint4 typed_dwords;\nuint got = typed_lane({first}u, facts, {indexed}, {index}, add_pair(uint2({offset}, 0u), {}u), selects, selects_one, typed_dwords);\nif (got != 0u && refused == 0u)\n{{\nrefused = {select_refused}u + got;\n}}\n",
             load.offset

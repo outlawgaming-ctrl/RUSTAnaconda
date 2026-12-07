@@ -38,7 +38,9 @@
 //! out when `offset >= num_records`), so that dword is refused by name.
 //! Mode 2, a swizzled buffer, an added thread id and an out-of-range
 //! dword whose channel select is 1 (which reads 1, not 0) are refused by
-//! name.
+//! name. A lane load refuses an SGPR offset and the plain form (neither
+//! `offen` nor `idxen`); the writes run both ([`store`](crate::store),
+//! [`soffset_place`]).
 //!
 //! A typed load (`buffer_load_format_x` to `xyzw`, and the MTBUF
 //! `tbuffer_load_format_x` to `xyzw`) reads one element a lane in the
@@ -193,6 +195,11 @@ pub const ELEMENT_STRADDLES: Refusal =
 /// What it gives a 16-bit float channel that is a NaN: the specification
 /// asks for a NaN, not which.
 pub const HALF_NAN: Refusal = Refusal::Unestablished("a 16-bit float NaN widened by a typed load");
+/// What it gives a typed store of a dword its format does not hold
+/// exactly: one a typed load of no channel bits gives back. How the
+/// console rounds, clamps or wraps such a value is not established.
+pub const STORE_VALUE: Refusal =
+    Refusal::Unestablished("a typed store of a value its format does not hold exactly");
 
 /// How a typed load makes a channel's bits a dword (D3D11.3 §3.2.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -326,6 +333,29 @@ impl Typed {
         })
     }
 
+    /// The channel bits a typed store writes for dword `value`: the bits
+    /// whose [`channel`](Typed::channel) is `value`, or [`STORE_VALUE`]
+    /// when no bits are. A value the format holds exactly is the nearest
+    /// bits' by any rounding, and the only one taken; which is written
+    /// for any other is not established. A normalized format's -0.0 is
+    /// refused, as its bits read +0.0.
+    pub fn stored(&self, value: u32) -> Result<u32, Refusal> {
+        let bits = u32::from(self.bytes) * u8::BITS;
+        let mask = u32::MAX >> (u32::BITS - bits);
+        let float = f64::from(f32::from_bits(value));
+        let candidate = match self.number {
+            _ if bits == u32::BITS => value,
+            Number::Uint | Number::Sint => value & mask,
+            Number::Unorm => nearest(float, mask, 0.0),
+            Number::Snorm => nearest(float, mask >> 1, -1.0) & mask,
+            Number::Float => half_candidate(value),
+        };
+        match self.channel(candidate) {
+            Ok(read) if read == value => Ok(candidate),
+            _ => Err(STORE_VALUE),
+        }
+    }
+
     /// Checks the channel selects of word 3 `format` for the first `count`
     /// dwords a load writes: [`SELECT`] for a reserved one or one past the
     /// format's channels.
@@ -364,6 +394,44 @@ pub fn selects(format: u32, count: u8) -> impl Iterator<Item = u32> {
 fn quotient(c: f64, max: u32) -> u32 {
     ((c / f64::from(max)).max(-1.0) as f32).to_bits()
 }
+
+/// The integer nearest `float * max`, at least `low * max` and at most
+/// `max`, as a dword's bits (0 for a NaN).
+fn nearest(float: f64, max: u32, low: f64) -> u32 {
+    let max = f64::from(max);
+    (float * max).round().clamp(low * max, max) as i32 as u32
+}
+
+/// A single float's fraction bits.
+const SINGLE_FRACTION_BITS: u32 = 23;
+/// A single float's exponent field.
+const SINGLE_EXPONENT: u32 = 0xff;
+/// A single float's exponent field less a half float's, for one value.
+const HALF_TO_SINGLE_BIAS: u32 = 112;
+
+/// The half float whose bits [`widened_half`] makes single float `value`,
+/// when one does: the fraction cut to a half's, a magnitude past the
+/// largest half an infinity, and one below the smallest normal half the
+/// subnormal its magnitude times 2^24 cuts to. [`Typed::stored`] keeps it
+/// only when it widens back to `value`.
+fn half_candidate(value: u32) -> u32 {
+    let sign = value >> HALF_DWORD_BITS & HALF_SIGN;
+    let field =
+        (value >> SINGLE_FRACTION_BITS & SINGLE_EXPONENT).saturating_sub(HALF_TO_SINGLE_BIAS);
+    let magnitude = f32::from_bits(value).abs();
+    sign | match field {
+        0 => (magnitude * 2f32.powi(-HALF_SUBNORMAL_SCALE)) as u32,
+        field if field >= HALF_EXPONENT => HALF_EXPONENT << HALF_FRACTION_BITS,
+        field => {
+            let fraction = (value & ((1 << SINGLE_FRACTION_BITS) - 1))
+                >> (SINGLE_FRACTION_BITS - HALF_FRACTION_BITS);
+            field << HALF_FRACTION_BITS | fraction
+        }
+    }
+}
+
+/// Bits in half a dword.
+const HALF_DWORD_BITS: u32 = 16;
 
 /// The single float of half float `raw`, or [`HALF_NAN`]. Every half float
 /// is a single float, so each product is exact.
@@ -664,6 +732,34 @@ pub fn indexed(words: [u32; 4]) -> Result<Indexed, Refusal> {
     })
 }
 
+/// What it gives a lane access with an SGPR offset whose place depends on
+/// whether the range check counts that offset. The ISA guide's MUBUF
+/// address is the base plus the SGPR offset plus the buffer offset
+/// (instruction, offset VGPR, index times stride); whether its range
+/// checking (§8.1.5.1) reads the SGPR offset is recalled from the guides
+/// both ways, not read, so a place where it matters is refused.
+pub const SOFFSET_RANGE: Refusal =
+    Refusal::Unestablished("a range check that depends on whether it counts the SGPR offset");
+
+/// Where `place` puts the bytes at byte `at` with the SGPR offset
+/// `soffset` added: `place(at + soffset)`, when `place(at)` moved by
+/// `soffset` gives the same (both in range, both out, or both refused
+/// alike), else [`SOFFSET_RANGE`]. The address the offset adds to is the
+/// guide's whichever check is right; only the range decides.
+pub fn soffset_place(
+    soffset: u32,
+    at: u64,
+    place: impl Fn(u64) -> Result<Option<u64>, Refusal>,
+) -> Result<Option<u64>, Refusal> {
+    let soffset = u64::from(soffset);
+    let counted = place(at + soffset);
+    let uncounted = place(at).map(|address| address.map(|a| a + soffset));
+    if soffset != 0 && uncounted != counted {
+        return Err(SOFFSET_RANGE);
+    }
+    counted
+}
+
 /// The address of pointer pair `low`, `high`, or [`LOAD_POINTER`] when it
 /// is not canonical.
 pub fn pointer_base(low: u32, high: u32) -> Result<u64, Refusal> {
@@ -871,7 +967,15 @@ impl LaneLoad {
         let Modifiers::Buffer(m) = inst.modifiers else {
             return Err(Refusal::Opcode);
         };
+        // The plain form and an SGPR offset are run for writes only
+        // (`store`); a load refuses them as it did before they were.
+        if !m.offen && !m.idxen {
+            return Err(Refusal::Modifier("offen"));
+        }
         let place = LanePlace::of(inst, &m, dwords, false)?;
+        if place.soffset.is_some() {
+            return Err(Refusal::Operand);
+        }
         let typed = match (typed, m.format) {
             (false, _) => None,
             (true, None) => Some(TypedFrom::Descriptor),
@@ -906,14 +1010,19 @@ pub struct LanePlace {
     pub descriptor: usize,
     /// The instruction's own byte offset, added to each lane's.
     pub offset: u32,
+    /// The SGPR whose byte offset every lane adds (`soffset`), `None` for
+    /// the constant 0.
+    pub soffset: Option<usize>,
 }
 
 impl LanePlace {
     /// The place of MUBUF or MTBUF instruction `inst`, with modifiers `m`
-    /// and `dwords` data VGPRs, or why it is not run: neither `offen` nor
-    /// an index (`idxen`), `glc` unless `takes_glc` (an atomic's return),
-    /// the other cache and LDS modifiers, an SGPR offset (`soffset` other
-    /// than 0), and data that is not `dwords` VGPRs.
+    /// and `dwords` data VGPRs, or why it is not run: `glc` unless
+    /// `takes_glc` (an atomic's return), the other cache and LDS
+    /// modifiers, an offset (`soffset`) other than one SGPR or 0, and data
+    /// that is not `dwords` VGPRs. With neither `offen` nor `idxen` (the
+    /// plain form) no address VGPR is read: a lane's offset is the
+    /// instruction's alone.
     pub fn of(
         inst: &Instruction,
         m: &BufferModifiers,
@@ -921,7 +1030,6 @@ impl LanePlace {
         takes_glc: bool,
     ) -> Result<LanePlace, Refusal> {
         for (set, name) in [
-            (!m.offen && !m.idxen, "offen"),
             (m.glc && !takes_glc, "glc"),
             (m.slc, "slc"),
             (m.dlc, "dlc"),
@@ -938,9 +1046,18 @@ impl LanePlace {
         let Value::Vgpr { first: data, count } = data.value else {
             return Err(Refusal::Operand);
         };
-        if count != dwords || soffset.value != Value::InlineInt(0) {
+        if count != dwords {
             return Err(Refusal::Operand);
         }
+        let soffset = match soffset.value {
+            Value::InlineInt(0) => None,
+            Value::Sgpr {
+                first,
+                count: 1,
+                misaligned,
+            } => Some(first_sgpr(first, misaligned)?),
+            _ => return Err(Refusal::Operand),
+        };
         let Value::Sgpr {
             first,
             count: 4,
@@ -951,12 +1068,10 @@ impl LanePlace {
         };
         // The index is in the first address VGPR and the offset in the
         // last (the RDNA ISA guide's "Address VGPRs").
-        let Value::Vgpr {
-            first: vaddr,
-            count: vaddrs,
-        } = address.value
-        else {
-            return Err(Refusal::Operand);
+        let (vaddr, vaddrs) = match address.value {
+            Value::Vgpr { first, count } => (first, count),
+            Value::Off => (0, 0),
+            _ => return Err(Refusal::Operand),
         };
         if vaddrs != u8::from(m.offen) + u8::from(m.idxen) {
             return Err(Refusal::Operand);
@@ -967,6 +1082,7 @@ impl LanePlace {
             offset_vgpr: m.offen.then_some(vaddr + u8::from(m.idxen)),
             descriptor: first_sgpr(first, misaligned)?,
             offset: u32::from(m.offset),
+            soffset,
         })
     }
 }

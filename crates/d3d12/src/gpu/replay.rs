@@ -33,6 +33,17 @@
 //! A recorded barrier (list slot 146) is applied in command order as a
 //! legacy barrier on the host resource the resolver names: a transition
 //! between the states its layouts map to, or an unordered access barrier.
+//!
+//! An indirect argument (compute replay plan C6) is read on the CPU, in
+//! place in title memory, when replay reaches its dispatch. One a made
+//! dispatch may have written is read once the host's work so far has run:
+//! the open list is submitted and the execute blocks on its fence's event
+//! (`Recorder::flush`, never a spin), only when a dispatch was made since
+//! the last wait. Each such wait counts `Hatch::IndirectFlush`, and
+//! reads the stops of the dispatches it waited for, as the execute's end
+//! does: a buffer a stopped dispatch wrote is not read fresh. Each
+//! reason an argument is refused for is logged once a run, with its
+//! address, and so is the first count of 0 of each kind of dispatch.
 
 use super::blit::{buffer_desc, committed, transition};
 use super::commands::Commands;
@@ -44,21 +55,23 @@ use super::draw::{
     VERTEX_STOPS_ROOT, WAVES_ROOT,
 };
 use super::event::Event;
+use super::title_memory;
 use anaconda_memory::list::barrier::{
     self as barrier, HostBarrier, ACCESS_AT, FLAGS_AT, GROUP_BYTES, GROUP_COUNT_AT,
     GROUP_RECORDS_AT, LAYOUT_AT, RESOURCE_AT, SUBRESOURCES_AT, SYNC_AT, TEXTURE_BARRIER_BYTES,
     TEXTURE_GROUP,
 };
 use anaconda_memory::list::replay::{
-    refuse_all, replay, Barrier, Bindings, Clear, ComputeDispatch, DepthStencilClear, Dispatch,
-    Draw, Executed, FirstDispatches, FirstMeshIndirects, Frame, Host, Made, MeshDraw,
-    MeshIndirectRefused, Stale, Tally, Unresolved, MARKED_DISPATCHES, MARKED_REFUSED, MARKED_SLOTS,
-    STATE_REFUSED, VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
+    refuse_all, replay, ArgumentRead, Barrier, Bindings, Clear, ComputeDispatch, DepthStencilClear,
+    Dispatch, Draw, Executed, FirstDispatches, FirstMeshIndirects, Frame, Host, IndirectKind, Made,
+    MeshDraw, MeshIndirectRefused, Stale, Tally, Unresolved, MARKED_DISPATCHES, MARKED_REFUSED,
+    MARKED_SLOTS, STATE_REFUSED, VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::resolve::{differing_texels, probe_points, texels_line, PROBE_POINTS};
 use anaconda_memory::list::target::Target;
 use anaconda_memory::list::{
-    IndexBuffer, IndexFormat, Recording, Refusal, Topology, RENDER_TARGETS_MAX, VIEWPORTS_MAX,
+    IndexBuffer, IndexFormat, Recording, Refusal, Topology, MESH_ARGUMENT_BYTES,
+    RENDER_TARGETS_MAX, VIEWPORTS_MAX,
 };
 use anaconda_shader::{GROUP_VERTICES, GROUP_WAVES};
 use std::collections::{BTreeSet, HashSet};
@@ -270,6 +283,16 @@ pub trait Resolve: Send + Sync {
         0
     }
 
+    /// Whether a wave of the made dispatch whose `stops` buffer is at
+    /// that GPU address stopped, once the list that ran it has run and
+    /// before [`Resolve::ran`] frees it (compute replay plan §3.3). A
+    /// resolver that does not know says so: by default every dispatch
+    /// stopped, so nothing it wrote is read as fresh.
+    fn stopped(&self, stops: u64) -> bool {
+        let _ = stops;
+        true
+    }
+
     /// What the host holds for the title resource object `barrier`
     /// names: its host resource, or [`Held::NotYet`] when the resolver has
     /// made none and will make it in the state `barrier` leaves.
@@ -331,6 +354,10 @@ impl<R: Resolve + ?Sized> Resolve for Arc<R> {
 
     fn ran(&self) -> u64 {
         (**self).ran()
+    }
+
+    fn stopped(&self, stops: u64) -> bool {
+        (**self).stopped(stops)
     }
 
     fn resource(&self, barrier: &Barrier) -> Option<Held> {
@@ -628,6 +655,11 @@ pub struct Replayer {
     dispatches_logged: FirstDispatches,
     /// How many refused indirect mesh dispatches were logged.
     mesh_indirects_logged: FirstMeshIndirects,
+    /// Indirect arguments refused so far in the run, by reason: each
+    /// reason is logged the first time.
+    indirect_refused: Tally,
+    /// The kinds of indirect dispatch whose first count of 0 was logged.
+    empty_logged: BTreeSet<IndirectKind>,
 }
 
 impl Replayer {
@@ -647,6 +679,8 @@ impl Replayer {
             dispatches_refused: Tally::default(),
             dispatches_logged: FirstDispatches::default(),
             mesh_indirects_logged: FirstMeshIndirects::default(),
+            indirect_refused: Tally::default(),
+            empty_logged: BTreeSet::new(),
         })
     }
 
@@ -661,6 +695,7 @@ impl Replayer {
         }
         let mut recorder = Recorder {
             commands: &mut self.commands,
+            event: &mut self.event,
             gpu: &self.gpu,
             resolve: &*self.resolve,
             list: None,
@@ -671,6 +706,10 @@ impl Replayer {
             probes: Vec::new(),
             dispatches_logged: &mut self.dispatches_logged,
             mesh_indirects_logged: &mut self.mesh_indirects_logged,
+            indirect_refused: &mut self.indirect_refused,
+            empty_logged: &mut self.empty_logged,
+            submitted: None,
+            unwaited: Vec::new(),
         };
         let executed = replay(lists, &mut recorder, &mut self.stale);
         // `kept` lives past the wait: to the end of this call, or in
@@ -680,6 +719,7 @@ impl Replayer {
             kept,
             failed,
             probes,
+            unwaited,
             ..
         } = recorder;
         self.log_new(&executed);
@@ -704,18 +744,19 @@ impl Replayer {
         let result = match (failed, list) {
             // The begin failed, so no list is open and nothing was made.
             (Some(e), _) => Err(e),
-            // A draw refused after its arguments took space: free it.
-            (None, None) => {
-                return Executed {
-                    stops_reached: self.resolve.ran(),
-                    ..executed
-                }
-            }
+            // No list open: nothing was made, or a flush submitted it all
+            // and waited for it.
+            (None, None) => Ok(()),
             (None, Some(_)) => self.submit(),
         };
         match result {
             Ok(()) => {
                 probes.iter().for_each(log_texels);
+                // Read before `ran` frees them: a buffer a stopped dispatch
+                // wrote is stale for the next execute's reads.
+                let stopped: Vec<bool> =
+                    unwaited.iter().map(|&s| self.resolve.stopped(s)).collect();
+                self.stale.stops_read(&stopped);
                 Executed {
                     stops_reached: self.resolve.ran(),
                     ..executed
@@ -991,6 +1032,17 @@ const RGBA8_FORMATS: [DXGI_FORMAT; 3] = [
     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
 ];
 
+/// The three u32 group counts at title address `at`, read on the CPU in
+/// place; `None` when `at` is not dword-aligned or a page is not readable.
+fn title_counts(at: u64) -> Option<[u32; 3]> {
+    const DWORD_BYTES: u64 = 4;
+    let readable = at % DWORD_BYTES == 0 && title_memory::readable(at, MESH_ARGUMENT_BYTES);
+    // SAFETY: every page of the bytes checked committed and readable, and
+    // `at` aligned for a `u32`; the title may write them meanwhile, so the
+    // read is volatile.
+    readable.then(|| std::array::from_fn(|n| unsafe { (at as *const u32).add(n).read_volatile() }))
+}
+
 /// Whether any of the addresses `read` lies in the `bytes` from `start`.
 fn reads_in(read: &[u64], start: u64, bytes: u64) -> bool {
     read.iter()
@@ -1003,6 +1055,8 @@ const NO_DEPTH_BOUNDS: [f32; 2] = [0.0, 1.0];
 /// One execute's host list as it is recorded.
 struct Recorder<'a> {
     commands: &'a mut Commands,
+    /// The replayer's event, which a flush blocks on.
+    event: &'a mut Event,
     gpu: &'a GpuContext,
     resolve: &'a dyn Resolve,
     /// The host list, begun at the first draw, clear or barrier that
@@ -1029,6 +1083,19 @@ struct Recorder<'a> {
     /// How many refused indirect mesh dispatches were logged, across the
     /// replayer's executes.
     mesh_indirects_logged: &'a mut FirstMeshIndirects,
+    /// Indirect arguments refused across the replayer's executes, by
+    /// reason.
+    indirect_refused: &'a mut Tally,
+    /// The kinds of indirect dispatch whose first count of 0 was logged,
+    /// across the replayer's executes.
+    empty_logged: &'a mut BTreeSet<IndirectKind>,
+    /// The fence value of the last list this execute submitted before its
+    /// end ([`Recorder::submit_open`]).
+    submitted: Option<u64>,
+    /// The `stops` buffer of each dispatch made since the last wait, in
+    /// order: a fresh indirect argument is read only after a flush, which
+    /// reads whether each stopped.
+    unwaited: Vec<u64>,
 }
 
 /// What [`Recorder::set_draw_state`] sets of one draw or mesh pass.
@@ -1078,6 +1145,40 @@ impl Recorder<'_> {
         if self.list.is_none() || !reads_in(&self.read, start, bytes) {
             return Ok(());
         }
+        self.submit_open()
+    }
+
+    /// Submits everything recorded so far and blocks until the GPU has run
+    /// it (compute replay plan C6): the open list, if any, is closed and
+    /// submitted first, and the wait is on the fence's event, never a
+    /// spin (coding rule 22). A failure ends the replay as one at the
+    /// execute's own submit does.
+    fn flush(&mut self) -> Result<(), Unresolved> {
+        if self.list.is_some() {
+            self.submit_open()?;
+        }
+        if let Some(value) = self.submitted {
+            if let Err(e) = self.gpu.queue().timeline().wait(value, self.event) {
+                self.failed = Some(e);
+                return Err(Unresolved::Host);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a wave of each dispatch made since the last wait stopped, in
+    /// order, once the GPU has run them (compute replay plan §3.3).
+    fn stopped(&mut self) -> Vec<bool> {
+        let unwaited = std::mem::take(&mut self.unwaited);
+        unwaited
+            .into_iter()
+            .map(|s| self.resolve.stopped(s))
+            .collect()
+    }
+
+    /// Closes and submits the open list, so the next work begins a new
+    /// one, and notes its fence value.
+    fn submit_open(&mut self) -> Result<(), Unresolved> {
         let submitted = self
             .commands
             .close()
@@ -1094,6 +1195,7 @@ impl Recorder<'_> {
         match submitted {
             Ok(submitted) => {
                 self.commands.submitted(submitted.value);
+                self.submitted = Some(submitted.value);
                 Ok(())
             }
             Err(e) => {
@@ -1272,7 +1374,43 @@ impl Host for Recorder<'_> {
     }
 
     fn dispatch(&mut self, dispatch: &ComputeDispatch) -> Result<(), Unresolved> {
-        self.dispatch_on_host(dispatch)
+        let stops = self.dispatch_on_host(dispatch)?;
+        self.unwaited.push(stops);
+        Ok(())
+    }
+
+    /// Reads the counts in place, after a flush when `after_work` and a
+    /// dispatch was made since the last wait (compute replay plan C6).
+    fn read_argument(&mut self, at: u64, after_work: bool) -> Result<ArgumentRead, Unresolved> {
+        let waited = after_work && !self.unwaited.is_empty();
+        let mut stopped = Vec::new();
+        if waited {
+            self.flush()?;
+            stopped = self.stopped();
+        }
+        Ok(ArgumentRead {
+            counts: title_counts(at),
+            waited,
+            stopped,
+        })
+    }
+
+    /// Logs each reason an indirect argument is refused for, the first
+    /// time in the run, with where it lies.
+    fn refused_indirect(&mut self, at: Option<u64>, why: Unresolved) {
+        if self.indirect_refused.of(why) == 0 {
+            let at = at.map_or("not found".to_string(), |at| format!("at {at:#x}"));
+            eprintln!("[graphics] replay: an indirect argument {at} refused: {why:?}");
+        }
+        self.indirect_refused.add(why);
+    }
+
+    /// Logs the first indirect dispatch of each kind whose count read 0:
+    /// evidence that a title's zeros are real, not a misread argument.
+    fn empty_indirect(&mut self, at: u64, kind: IndirectKind) {
+        if self.empty_logged.insert(kind) {
+            eprintln!("[graphics] replay: an indirect {kind:?} dispatch at {at:#x} read a count of 0: nothing runs");
+        }
     }
 
     /// Logs each compute program's first refused dispatches: which programs
@@ -1295,6 +1433,13 @@ impl Host for Recorder<'_> {
         if self.mesh_indirects_logged.take(mesh) {
             eprintln!("[graphics] replay: {mesh}");
         }
+    }
+
+    /// Takes the log slot the queue took for an indirect mesh dispatch
+    /// replay did not refuse, so the ones logged are the ones whose
+    /// tables the queue read.
+    fn unshown_mesh_indirect(&mut self, buffer: u64) {
+        self.mesh_indirects_logged.take_buffer(buffer);
     }
 }
 
@@ -1457,7 +1602,8 @@ impl Recorder<'_> {
         })
     }
 
-    /// [`Host::dispatch`] (compute replay plan C4): each pass dispatches
+    /// [`Host::dispatch`] (compute replay plan C4), returning the GPU
+    /// address of its `stops` buffer: each pass dispatches
     /// the program's compute entry, one wave a group, over the title
     /// region as a UAV, with a UAV barrier on `waves` after it, since the
     /// next pass or mesh draw rewrites it. Around the passes the region
@@ -1468,7 +1614,7 @@ impl Recorder<'_> {
     ///
     /// The `waves` buffer is not cleared: each wave's thread fills its
     /// whole state from the launch block before it runs.
-    fn dispatch_on_host(&mut self, dispatch: &ComputeDispatch) -> Result<(), Unresolved> {
+    fn dispatch_on_host(&mut self, dispatch: &ComputeDispatch) -> Result<u64, Unresolved> {
         let arguments = self.resolve.compute(dispatch)?;
         self.split_before_writing(&arguments.region)?;
         let list = self.list()?;
@@ -1515,7 +1661,7 @@ impl Recorder<'_> {
             ]);
         }
         self.kept.push(pipeline);
-        Ok(())
+        Ok(stops)
     }
 
     /// The host views of `draw`'s render targets and depth target, or

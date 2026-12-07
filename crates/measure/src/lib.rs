@@ -277,7 +277,9 @@ pub enum Hatch {
     /// A made indirect mesh draw (docs/shader-draw-form.md §12.4 step 6),
     /// whose group counts were read from title memory when its list was
     /// executed, as three u32 x, y, z, with nothing showing the title's GPU
-    /// does not write them. Counted once per such draw. Removed when
+    /// does not write them. Counted once per such draw, and once per
+    /// indirect mesh dispatch skipped for a count of 0 read from a buffer
+    /// nothing marked GPU-written (compute replay plan C6). Removed when
     /// GPU-written memory is tracked and compute dispatches are replayed
     /// (docs/design.md §5 step 6).
     MeshIndirectAssumed,
@@ -290,13 +292,31 @@ pub enum Hatch {
     /// Counted once per such dispatch. Removed when a console capture
     /// shows a compute wave's launch registers.
     ComputeLaunchAssumed,
+    /// The host replayer submitted the work it had recorded so far in an
+    /// execute and waited for it to run, so an indirect argument a made
+    /// dispatch may have written could be read on the CPU (compute replay
+    /// plan C6). A real wait, not a skipped one: it is counted because it
+    /// splits the execute's host work and costs frame time. Counted once
+    /// per wait. Removed by a host `ExecuteIndirect` (compute replay plan
+    /// C10), built only if the count costs frames.
+    IndirectFlush,
+    /// A made indirect compute dispatch (compute replay plan C7), whose
+    /// group counts were read from title memory in command order as three
+    /// u32 x, y, z: the layout of the console's own dispatch argument type
+    /// is taken to be D3D12's, and nothing shows that the title's GPU does
+    /// not write a buffer no barrier or copy marked. Counted once per such
+    /// dispatch, and once per indirect dispatch skipped for a count of 0
+    /// read from such a buffer. Removed when a run shows the argument's
+    /// layout and GPU-written memory is tracked whole (docs/design.md §5
+    /// step 6).
+    ComputeIndirectAssumed,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 41] = [
+    pub const ALL: [Hatch; 43] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -338,6 +358,8 @@ impl Hatch {
         Hatch::MeshLaunchAssumed,
         Hatch::MeshIndirectAssumed,
         Hatch::ComputeLaunchAssumed,
+        Hatch::IndirectFlush,
+        Hatch::ComputeIndirectAssumed,
     ];
 
     /// The hatch's position in [`Self::ALL`].

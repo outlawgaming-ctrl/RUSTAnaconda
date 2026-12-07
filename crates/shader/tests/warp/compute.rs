@@ -2,14 +2,17 @@
 //! corpus's group program run for a pass of four groups through its
 //! compute entry (`Lowered::compute_waves`), each wave compared with
 //! `anaconda_wave::compute::launch` and the interpreter, and the memory
-//! with the interpreter's after every group; then a program whose every
-//! wave stops, counted in the entry's `stops`; and writes to each of two
-//! regions, each bound to its own view.
+//! with the interpreter's after every group; a pass whose groups append
+//! to one list (compute replay plan S), compared in what any order of its
+//! groups gives alike; then a program whose every wave stops, counted in
+//! the entry's `stops`; and writes to each of two regions, each bound to
+//! its own view.
 
 use super::{compile, root_signature, run_writing, turn};
 use crate::corpus::compute::{
-    head, interpreted, two_region_images, two_region_wave, two_regions_interpreted, GROUPS,
-    GROUP_BARRIER, GROUP_SGPR, GROUP_WRITES, TWO_REGIONS, TWO_REGION_WRITES,
+    appended, head, interpreted, two_region_images, two_region_wave, two_regions_interpreted,
+    APPEND_ENTRIES, GROUPS, GROUP_APPENDS, GROUP_BARRIER, GROUP_SGPR, GROUP_WRITES, TWO_REGIONS,
+    TWO_REGION_WRITES,
 };
 use crate::corpus::{memory, STEP_LIMIT};
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
@@ -77,6 +80,33 @@ fn a_compute_pass_leaves_each_wave_and_the_memory_as_launch_and_the_interpreter_
     assert_eq!(memory, written.dwords, "the memory after the pass");
     assert!(stops.iter().all(|count| *count == 0), "{stops:?}");
     assert_eq!(tally.get(Hatch::ShaderStopped), 0);
+}
+
+#[test]
+fn an_append_pass_counts_every_thread_and_lists_each_once_in_any_order() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let lowered = lower_compute(GROUP_APPENDS, STEP_LIMIT);
+    let [after, memory, stops] = pass(&gpu, &lowered);
+    let (expected, written) = interpreted(GROUP_APPENDS);
+    let tally = HatchTally::new();
+    let states = after.chunks_exact(lowered.layout.wave_dwords());
+    for (group, ((_, _, ended), state)) in expected.iter().zip(states).enumerate() {
+        let outcome = lowered.outcome(state, &tally);
+        assert_eq!(
+            outcome,
+            ended.clone().map_err(Stop::Program),
+            "group {group}"
+        );
+    }
+    assert!(stops.iter().all(|count| *count == 0), "{stops:?}");
+    // The groups ran on host threads in no order: the count and the set
+    // of entries are the interpreter's, each entry's place need not be.
+    assert_eq!(appended(&memory), appended(&written.dwords));
+    let list = (APPEND_ENTRIES / 2) as usize;
+    assert_eq!(memory[list..], written.dwords[list..], "past the list");
 }
 
 #[test]

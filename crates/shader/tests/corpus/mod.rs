@@ -660,6 +660,201 @@ pub const FLOWS: &[&[u32]] = &[
         0x8000_0501,
         ENDPGM,
     ],
+    // The plain form and an SGPR offset (compute replay plan S), through
+    // the raw descriptor of the worlds' memory, s4 the world's & 0x1f0:
+    // every lane writes the same four dwords, then adds to one, returning;
+    // then at v_and_b32 v1, 60, v0 a store and a returning umax with
+    // offen, and a store with idxen (index-only range check).
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x8704_ff04, // s_and_b32 s4, s4, 0x1f0
+        0x0000_01f0,
+        0xe078_0010, // buffer_store_dwordx4 v[4:7], off, s[0:3], s4 offset:16
+        0x0400_0400,
+        0xe0c8_4000, // buffer_atomic_add v5, off, s[0:3], s4 glc
+        0x0400_0500,
+        0x3602_00bc, // v_and_b32 v1, 60, v0
+        0xe070_1000, // buffer_store_dword v6, v1, s[0:3], s4 offen
+        0x0400_0601,
+        0xe0e0_5040, // buffer_atomic_umax v7, v1, s[0:3], s4 offen offset:64 glc
+        0x0400_0701,
+        0xe070_2000, // buffer_store_dword v8, v1, s[0:3], s4 idxen
+        0x0400_0801,
+        ENDPGM,
+    ],
+    // An SGPR offset the range check would decide: OOB_SELECT 3 with a
+    // bound of 0x102 bytes, offset:248. With s4 = 4 the dword at 252 is in
+    // range counted or not, and written; with s4 = 8 it is past the bound
+    // only if counted (SOFFSET_RANGE).
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_0381, // s_mov_b32 s1, 1
+        0xbe82_03ff, // s_mov_b32 s2, 0x102
+        0x0000_0102,
+        0xbe83_03ff, // s_mov_b32 s3, 0x31014fac
+        0x3101_4fac,
+        0xbe84_0384, // s_mov_b32 s4, 4
+        0xe070_00f8, // buffer_store_dword v4, off, s[0:3], s4 offset:248
+        0x0400_0400,
+        0xbe84_0388, // s_mov_b32 s4, 8
+        0xe070_00f8, // buffer_store_dword v4, off, s[0:3], s4 offset:248
+        0x0400_0400,
+        ENDPGM,
+    ],
+    // Typed stores through a structured descriptor (stride 16, 48
+    // records, OOB_SELECT 0, 32_32_32_32_UINT) at index v_and_b32 v1, 63,
+    // v0, records from 48 dropped whole; then the instruction's 32_UINT,
+    // one dword a record, from v8.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x100001
+        0x0010_0001,
+        0xbe82_03b0, // s_mov_b32 s2, 48
+        0xbe83_03ff, // s_mov_b32 s3, 0x104bfac
+        0x0104_bfac,
+        0x3602_00bf, // v_and_b32 v1, 63, v0
+        0xe01c_2000, // buffer_store_format_xyzw v[4:7], v1, s[0:3], 0 idxen
+        0x8000_0401,
+        0xe8a7_2000, // tbuffer_store_format_xyzw v[8:11], v1, s[0:3], 0 format:[BUF_FMT_32_UINT] idxen
+        0x8000_0801,
+        ENDPGM,
+    ],
+    // Byte channels merged into their dwords: 8_8_8_8_UINT of v4-v7 cut
+    // to bytes at v_and_b32 v1, 0x3fc, v0; the instruction's 8_UINT of
+    // v4 at v_and_b32 v2, 0x3ff, v0, where lanes meet at a byte or share
+    // a dword; then of v8 as it is, which 8 bits hold in few worlds
+    // (STORE_VALUE).
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x1103cfac
+        0x1103_cfac,
+        0x3608_08ff, // v_and_b32 v4, 0xff, v4
+        0x0000_00ff,
+        0x360a_0aff, // v_and_b32 v5, 0xff, v5
+        0x0000_00ff,
+        0x360c_0cff, // v_and_b32 v6, 0xff, v6
+        0x0000_00ff,
+        0x360e_0eff, // v_and_b32 v7, 0xff, v7
+        0x0000_00ff,
+        0x3602_00ff, // v_and_b32 v1, 0x3fc, v0
+        0x0000_03fc,
+        0xe01c_1000, // buffer_store_format_xyzw v[4:7], v1, s[0:3], 0 offen
+        0x8000_0401,
+        0x3604_00ff, // v_and_b32 v2, 0x3ff, v0
+        0x0000_03ff,
+        0xe82c_1000, // tbuffer_store_format_x v4, v2, s[0:3], 0 format:[BUF_FMT_8_UINT] offen
+        0x8000_0402,
+        0xe82c_1000, // tbuffer_store_format_x v8, v2, s[0:3], 0 format:[BUF_FMT_8_UINT] offen
+        0x8000_0802,
+        ENDPGM,
+    ],
+    // Half floats in the plain form: 16_16_FLOAT of v4 and v5 cut to 11
+    // bits and made floats (each a half exactly), at s4 the world's &
+    // 0x1fc plus 2, so x ends one dword and y starts the next.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x1101dfac
+        0x1101_dfac,
+        0x3608_08ff, // v_and_b32 v4, 0x7ff, v4
+        0x0000_07ff,
+        0x7e08_0d04, // v_cvt_f32_u32 v4, v4
+        0x360a_0aff, // v_and_b32 v5, 0x7ff, v5
+        0x0000_07ff,
+        0x7e0a_0d05, // v_cvt_f32_u32 v5, v5
+        0x8704_ff04, // s_and_b32 s4, s4, 0x1fc
+        0x0000_01fc,
+        0xe014_0002, // buffer_store_format_xy v[4:5], off, s[0:3], s4 offset:2
+        0x0400_0400,
+        ENDPGM,
+    ],
+    // Normalized bytes: the instruction's 8_8_UNORM of 0.0 or 1.0 at
+    // v_and_b32 v1, 0x3fe, v0, whatever the descriptor's format.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x3608_0881, // v_and_b32 v4, 1, v4
+        0x7e08_0d04, // v_cvt_f32_u32 v4, v4
+        0x360a_0081, // v_and_b32 v5, 1, v0
+        0x7e0a_0d05, // v_cvt_f32_u32 v5, v5
+        0x3602_00ff, // v_and_b32 v1, 0x3fe, v0
+        0x0000_03fe,
+        0xe875_1000, // tbuffer_store_format_xy v[4:5], v1, s[0:3], 0 format:[BUF_FMT_8_8_UNORM] offen
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // A typed store refused by its descriptor: buffer_store_format_x v4,
+    // v1 offen through 32_32_32_32_UINT (STORE_CHANNELS), through
+    // 32_UINT with x selecting y (STORE_SELECT), and through 8_USCALED
+    // (FORMAT); then 16_FLOAT at offset:1 in the plain form (UNALIGNED).
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x1104bfac
+        0x1104_bfac,
+        0xe010_1000, // buffer_store_format_x v4, v1, s[0:3], 0 offen
+        0x8000_0401,
+        ENDPGM,
+    ],
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fad
+        0x1101_4fad,
+        0xe010_1000, // buffer_store_format_x v4, v1, s[0:3], 0 offen
+        0x8000_0401,
+        ENDPGM,
+    ],
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11003fac
+        0x1100_3fac,
+        0xe010_1000, // buffer_store_format_x v4, v1, s[0:3], 0 offen
+        0x8000_0401,
+        ENDPGM,
+    ],
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x1100dfac
+        0x1100_dfac,
+        0xe010_0001, // buffer_store_format_x v4, off, s[0:3], 0 offset:1
+        0x8000_0400,
+        ENDPGM,
+    ],
 ];
 
 /// Every program: each instruction of the interpreter's tests followed by

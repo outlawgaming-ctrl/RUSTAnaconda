@@ -52,7 +52,9 @@ pub fn lower_compute(program: &[u32], step_limit: u32) -> Lowered {
 /// The writable memory regions' declarations, before the program: their
 /// dword readers, as [`READ_MEMORY`](crate::READ_MEMORY)'s, and
 /// `memory_store`, which writes a dword where `mem_place` (prelude.hlsl)
-/// put it. The atomics are the emitter's (`Emitter::atomic_function`).
+/// put it, and `memory_merge`, which writes some of its bits (a typed
+/// store's channel, store.hlsl). The atomics are the emitter's
+/// (`Emitter::atomic_function`).
 // shortcut: a dword's byte offset is its index times 4 in 32 bits, so a
 // region of 4 GiB or more wraps; such a region is past what a D3D12 view
 // of a buffer reaches today. Split the region when one is seen.
@@ -84,6 +86,35 @@ memory.Store(place.x * DWORD_BYTES, value);
 else if (place.y == PLACE_SECOND)
 {{
 memory1.Store(place.x * DWORD_BYTES, value);
+}}
+}}
+
+// Writes the bits of `value` that `mask` holds to the dword at `place`
+// (mem_place's form), keeping its others; nothing where it names no
+// region. Two atomics, so a wave of another group that writes other bytes
+// of the dword keeps them; a whole dword is a plain store, as
+// memory_store's. Not a compare-exchange retried in a loop: FXC refuses
+// that loop inside the program's lane loops (X3531, can't unroll loops
+// marked with loop attribute).
+// shortcut: between the two atomics the written bytes read 0, so a group
+// reading or writing the same bytes at that moment can see a value no
+// serial order gives; revisit if a title races on one byte.
+void memory_merge(uint2 place, uint value, uint mask)
+{{
+uint old;
+if (mask == 0xffffffffu)
+{{
+memory_store(place, value);
+}}
+else if (place.y == PLACE_FIRST)
+{{
+memory.InterlockedAnd(place.x * DWORD_BYTES, ~mask, old);
+memory.InterlockedOr(place.x * DWORD_BYTES, value & mask, old);
+}}
+else if (place.y == PLACE_SECOND)
+{{
+memory1.InterlockedAnd(place.x * DWORD_BYTES, ~mask, old);
+memory1.InterlockedOr(place.x * DWORD_BYTES, value & mask, old);
 }}
 }}
 "

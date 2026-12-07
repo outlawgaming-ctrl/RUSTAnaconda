@@ -60,6 +60,7 @@ use anaconda_memory::list::barrier::{
 };
 use anaconda_memory::list::copy::{Buffer, BufferCopy};
 use anaconda_memory::list::dump::Dumps;
+use anaconda_memory::list::indirect::Argument;
 use anaconda_memory::list::target::{TargetView, ENTRY_BYTES};
 use anaconda_memory::list::view::DESCRIPTOR_BYTES;
 use anaconda_memory::list::{
@@ -1381,11 +1382,12 @@ handler!(
     /// count offset)`. Every call run 182 logged, from frame 536, passes a
     /// signature of one 12-byte argument, one command and no count buffer.
     /// That form is served when the argument is a dispatch, as one
-    /// `Command::DispatchIndirect`, which replay refuses as compute, as it
-    /// does slot 14's dispatches; or a mesh dispatch, as one
-    /// `Command::DispatchMeshIndirect`, which replay makes as slot 129's
-    /// from the group counts the queue reads at the execute
-    /// ([`mesh_argument`], docs/shader-draw-form.md §12.4 step 6).
+    /// `Command::DispatchIndirect`, which replay makes as slot 14's; or a
+    /// mesh dispatch, as one `Command::DispatchMeshIndirect`, which replay
+    /// makes as slot 129's. Each from the group counts replay reads in
+    /// command order where the queue found them at the execute
+    /// ([`indirect_argument`], [`mesh_argument`], docs/shader-draw-form.md
+    /// §12.4 step 6, compute replay plan C6 and C7).
     execute_indirect,
     executed_indirect
 );
@@ -1465,17 +1467,48 @@ fn log_argument(what: &str, groups: [u32; 3], at: u64, resource: &super::Resourc
     );
 }
 
-/// The group counts x, y, z an indirect mesh dispatch's argument holds
-/// now, at `offset` in the buffer resource object `arguments`, and whether
-/// the title's GPU may write that buffer; `None` as for
-/// [`dispatch_argument`].
-pub(super) fn mesh_argument(arguments: u64, offset: u64) -> Option<([u32; 3], bool)> {
-    let (groups, at, resource) = dispatch_argument(arguments, offset)?;
+/// Where an indirect dispatch's group counts lie, at `offset` in the
+/// buffer resource object `arguments`, with what marked the buffer
+/// GPU-written (compute replay plan C6), and the buffer; `None` when
+/// `arguments` is no buffer this module made or the counts pass its
+/// width. Nothing is read: replay reads the counts in command order.
+pub(super) fn indirect_argument(
+    arguments: u64,
+    offset: u64,
+) -> Option<(Argument, &'static super::Resource)> {
+    let resource = host_resource(arguments)?;
+    let buffer = Buffer {
+        address: resource.address,
+        desc: &resource.desc,
+    };
+    let argument = Argument {
+        at: buffer.at(offset, MESH_ARGUMENT_BYTES)?,
+        buffer: resource.address,
+        writer: resource.writer(),
+    };
+    Some((argument, resource))
+}
+
+/// [`indirect_argument`] for an indirect mesh dispatch: its buffer is
+/// noted for the compute root tables' log, and the first
+/// [`MESH_ARGUMENTS_LOGGED`] are logged with what they hold now and their
+/// mark.
+pub(super) fn mesh_argument(arguments: u64, offset: u64) -> Option<Argument> {
+    let (argument, resource) = indirect_argument(arguments, offset)?;
     super::write_targets().add_mesh_arguments(resource.address, resource.width());
     if trace::take(&MESH_ARGUMENTS, MESH_ARGUMENTS_LOGGED) {
-        log_argument("indirect mesh argument", groups, at, resource);
+        match dispatch_argument(arguments, offset) {
+            Some((groups, at, resource)) => {
+                log_argument("indirect mesh argument", groups, at, resource)
+            }
+            None => eprintln!(
+                "[graphics] frame {}: indirect mesh argument at {:#x}: not read",
+                trace::frame(),
+                argument.at
+            ),
+        }
     }
-    Some((groups, resource.gpu_written()))
+    Some(argument)
 }
 
 /// Logs what an indirect compute dispatch's argument, at `offset` in the
@@ -1575,16 +1608,18 @@ fn barriers(on: bool, this: *const List, words: Words) -> u32 {
                 _ => return None,
             }
         }
-        // One command per group, in order. A buffer group's entries are
-        // evidence only, kept apart from the arena so they never take room
-        // a served copy needs: with no room for them it is recorded without.
+        // One command per group, in order. A buffer group's entries are a
+        // payload replay follows to know which buffers they open (compute
+        // replay plan C6). With no room for them the group is still
+        // recorded, with an empty span: replay then loses track of the
+        // buffers only, not the textures' states.
         let mut commands = Vec::new();
         for (kind, records, bytes) in taken {
             commands.push(match kind {
                 TEXTURE_GROUP => Command::Barrier(r.copy(&bytes).ok()?),
                 _ => Command::BufferBarrier {
                     records,
-                    entries: r.copy_evidence(&bytes).unwrap_or_default(),
+                    entries: r.copy(&bytes).unwrap_or_default(),
                 },
             });
         }
@@ -1657,6 +1692,7 @@ mod tests {
     use super::super::{CLOSE, E_NOTIMPL, LIST_RESET_X, VTABLES};
     use super::*;
     use anaconda_memory::list::barrier::{ACCESS_AT, ACCESS_UNORDERED_ACCESS};
+    use anaconda_memory::list::indirect::Writer;
     use anaconda_memory::list::target::fixture::{
         depth_desc, entry, render_target_desc, texture_desc, COLOR_FORMAT, DEPTH_FORMAT,
     };
@@ -3454,22 +3490,33 @@ mod tests {
     }
 
     #[test]
-    fn an_indirect_mesh_argument_is_read_from_its_buffer_with_its_mark() {
+    fn an_indirect_argument_is_found_in_its_buffer_with_its_mark() {
         let held = u32_bytes(&[0, 0, 5, 1, 1, 0xdead]);
         let width = held.len() as u64;
-        let buffer = resource_over(buffer_desc(width), held.as_ptr() as u64, true) as u64;
-        assert_eq!(mesh_argument(buffer, 8), Some(([5, 1, 1], false)));
-        assert_eq!(mesh_argument(buffer, 12), Some(([1, 1, 0xdead], false)));
+        let base = held.as_ptr() as u64;
+        let buffer = resource_over(buffer_desc(width), base, true) as u64;
+        let found = |at, writer| {
+            Some(Argument {
+                at,
+                buffer: base,
+                writer,
+            })
+        };
+        assert_eq!(mesh_argument(buffer, 8), found(base + 8, Writer::Cpu));
+        assert_eq!(mesh_argument(buffer, 12), found(base + 12, Writer::Cpu));
         assert_eq!(mesh_argument(buffer, 16), None, "past the width");
         assert_eq!(mesh_argument(buffer, u64::MAX), None, "wraps");
         let texture = resource(texture_desc(COLOR_FORMAT, 1, 1)) as u64;
         assert_eq!(mesh_argument(texture, 0), None, "not a buffer");
         let plain = [0u64; 4];
         assert_eq!(mesh_argument(plain.as_ptr() as u64, 0), None, "no resource");
-        host_resource(buffer)
-            .unwrap()
-            .mark_gpu_written(WrittenBy::Barrier);
-        assert_eq!(mesh_argument(buffer, 8), Some(([5, 1, 1], true)));
+        let resource = host_resource(buffer).unwrap();
+        resource.mark_gpu_written(WrittenBy::Barrier);
+        assert_eq!(mesh_argument(buffer, 8), found(base + 8, Writer::Barrier));
+        // A copy's mark wins: it landed out of order.
+        resource.mark_gpu_written(WrittenBy::Copy);
+        let compute = indirect_argument(buffer, 8).map(|(a, _)| a);
+        assert_eq!(compute, found(base + 8, Writer::Copy));
     }
 
     #[test]
@@ -3542,13 +3589,9 @@ mod tests {
         else {
             panic!("{:?}", commands(l));
         };
-        // Each record's buffer and access, kept for the log.
+        // Each record's buffer and access, kept for replay and the log.
         // SAFETY: a list made by `list`.
-        let kept = unsafe { &*l }
-            .recording()
-            .evidence(entries)
-            .unwrap()
-            .to_vec();
+        let kept = unsafe { &*l }.recording().bytes(entries).unwrap().to_vec();
         assert_eq!(kept.len(), 8 * BUFFER_ENTRY_BYTES);
         let first = BufferEntry::of_bytes(&kept[..BUFFER_ENTRY_BYTES]).unwrap();
         assert_eq!(
@@ -3638,36 +3681,49 @@ mod tests {
     }
 
     #[test]
-    fn buffer_barrier_entries_take_no_room_a_served_copy_needs() {
-        // The arena holds room for one texture record and no more.
-        let l = list();
-        let filler = vec![0; ARENA_BYTES_MAX - TEXTURE_BARRIER_BYTES];
-        // SAFETY: a list made by `list`.
-        unsafe { &*l }.recording().copy(&filler).unwrap();
+    fn buffer_barrier_entries_are_a_payload_and_need_room() {
         let buffers = buffer_record(barrier_resource());
         let textures = barrier_record(barrier_resource());
         let groups = [
-            group(BUFFER_GROUP, 1, buffers.as_ptr() as usize),
             group(TEXTURE_GROUP, 1, textures.as_ptr() as usize),
+            group(BUFFER_GROUP, 1, buffers.as_ptr() as usize),
         ]
         .concat();
+        let filled = |room| {
+            let l = list();
+            let filler = vec![0; ARENA_BYTES_MAX - room];
+            // SAFETY: a list made by `list`.
+            unsafe { &*l }.recording().copy(&filler).unwrap();
+            l
+        };
+        // Room for the texture record and no more: the call is still
+        // served, its buffer group kept with no entries, so replay loses
+        // track of the buffers only and the textures stay in step.
+        let l = filled(TEXTURE_BARRIER_BYTES);
         assert_eq!(barriers(true, l, w(&[2, groups.as_ptr() as usize])), S_OK);
-        let [Command::BufferBarrier {
+        let [Command::Barrier(texture), Command::BufferBarrier {
             records: 1,
             entries,
-        }, Command::Barrier(texture)] = commands(l)[..]
+        }] = commands(l)[..]
+        else {
+            panic!("{:?}", commands(l));
+        };
+        assert_eq!(bytes(l, texture), textures);
+        assert_eq!(entries, recorded::Span::default());
+        assert_eq!(marked(l), (0, None));
+        // Room for both: the entries are kept in the arena.
+        let l = filled(TEXTURE_BARRIER_BYTES + BUFFER_ENTRY_BYTES);
+        assert_eq!(barriers(true, l, w(&[2, groups.as_ptr() as usize])), S_OK);
+        let [Command::Barrier(texture), Command::BufferBarrier {
+            records: 1,
+            entries,
+        }] = commands(l)[..]
         else {
             panic!("{:?}", commands(l));
         };
         assert_eq!(bytes(l, texture), textures);
         assert_eq!(marked(l), (0, None));
-        // The entries are still kept, apart from the arena.
-        // SAFETY: a list made by `list`.
-        let kept = unsafe { &*l }
-            .recording()
-            .evidence(entries)
-            .map(<[u8]>::len);
-        assert_eq!(kept, Some(BUFFER_ENTRY_BYTES));
+        assert_eq!(bytes(l, entries).len(), BUFFER_ENTRY_BYTES);
     }
 
     #[test]

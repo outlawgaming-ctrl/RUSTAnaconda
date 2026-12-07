@@ -26,6 +26,7 @@ use std::fmt;
 pub mod barrier;
 pub mod copy;
 pub mod dump;
+pub mod indirect;
 pub mod replay;
 pub mod resolve;
 pub mod shader_view;
@@ -36,11 +37,6 @@ pub mod view;
 /// The most payload bytes one recording keeps. A copy past it is refused,
 /// never cut short, so a replay never reads half a payload.
 pub const ARENA_BYTES_MAX: usize = 1 << 20;
-
-/// The most evidence bytes one recording keeps for the log, apart from the
-/// arena, so that evidence never takes room a served copy needs. Past it
-/// evidence is dropped, never cut short.
-pub const EVIDENCE_BYTES_MAX: usize = 1 << 16;
 
 /// The most descriptor heaps bound at once: D3D12 binds at most one
 /// shader-visible CBV/SRV/UAV heap and one sampler heap.
@@ -102,12 +98,6 @@ pub const DISPATCH_GROUPS_MAX: u32 = 65535;
 /// counts, x, y, z (`D3D12_DISPATCH_MESH_ARGUMENTS`; run 182 logged a
 /// 12-byte stride).
 pub const MESH_ARGUMENT_BYTES: u64 = 12;
-
-/// What the queue read of an indirect mesh dispatch's group counts at the
-/// execute (docs/shader-draw-form.md §12.4 step 6): the counts, or why
-/// replay refuses the dispatch
-/// ([`replay::indirect_groups`]).
-pub type MeshGroupsRead = Result<[u32; 3], replay::Unresolved>;
 
 /// The largest stencil reference: a stencil plane holds 8 bits.
 pub const STENCIL_REF_MAX: u32 = 0xff;
@@ -429,9 +419,9 @@ pub enum Command {
     /// Slot 61, `ExecuteIndirect` of one mesh dispatch whose group counts
     /// lie at `offset` in the `arguments` buffer resource. Work, like
     /// [`Command::DispatchMesh`]: replay makes it as one, from the counts
-    /// the queue read when the list was executed
-    /// ([`Recording::mesh_groups`], docs/shader-draw-form.md §12.4 step 6).
-    /// `buffer` is the arguments buffer's title address, for the log.
+    /// it reads where the queue found them when the list was executed
+    /// ([`Recording::argument`], compute replay plan C6). `buffer` is the
+    /// arguments buffer's title address, for the log.
     DispatchMeshIndirect {
         arguments: u64,
         offset: u64,
@@ -561,9 +551,10 @@ pub enum Command {
     /// nothing, since
     /// the host keeps no state for title buffers
     /// ([`barrier::BUFFER_GROUP`]). It binds nothing and is not draw work.
-    /// `entries` holds a [`barrier::BufferEntry`] a record in the evidence
-    /// store ([`Recording::evidence`]), for the log of what comes before an
-    /// indirect mesh dispatch; it is empty when the store had no room.
+    /// `entries` holds a [`barrier::BufferEntry`] a record in the arena:
+    /// replay follows which buffers are open for unordered access by them
+    /// (compute replay plan C6), and logs them before an indirect mesh
+    /// dispatch.
     BufferBarrier { records: u32, entries: Span },
     /// Slot 15, `CopyBufferRegion(dst, u64 dst offset, src, u64 src offset,
     /// u64 bytes)` between two buffers over title memory (run 143). It
@@ -619,12 +610,10 @@ impl std::error::Error for ArenaFull {}
 pub struct Recording {
     commands: Vec<Command>,
     arena: Vec<u8>,
-    /// Bytes kept for the log only, capped by [`EVIDENCE_BYTES_MAX`].
-    evidence: Vec<u8>,
     mark: Option<Mark>,
-    /// What the last execute read of each indirect mesh dispatch's group
+    /// Where the last execute found each indirect dispatch's group
     /// counts, by command index, in order.
-    mesh_groups: Vec<(usize, MeshGroupsRead)>,
+    arguments: Vec<(usize, indirect::Argument)>,
     /// What the last execute read of the compute root tables of each
     /// logged dispatch, by command index, in order.
     dispatch_tables: Vec<(usize, Vec<table::TableRead>)>,
@@ -681,25 +670,6 @@ impl Recording {
             start: used,
             len: bytes.len(),
         })
-    }
-
-    /// Copies `bytes` into the evidence store, or `None` when they would
-    /// pass [`EVIDENCE_BYTES_MAX`]. The arena is untouched either way.
-    pub fn copy_evidence(&mut self, bytes: &[u8]) -> Option<Span> {
-        let used = self.evidence.len();
-        (bytes.len() <= EVIDENCE_BYTES_MAX - used).then_some(())?;
-        self.evidence.extend_from_slice(bytes);
-        Some(Span {
-            start: used,
-            len: bytes.len(),
-        })
-    }
-
-    /// The evidence bytes `span` names, or `None` when it reaches past the
-    /// store.
-    pub fn evidence(&self, span: Span) -> Option<&[u8]> {
-        self.evidence
-            .get(span.start..span.start.checked_add(span.len)?)
     }
 
     /// The commands, in call order.
@@ -786,34 +756,35 @@ impl Recording {
         })
     }
 
-    /// Each indirect mesh dispatch as `(command index, arguments, offset)`,
-    /// in call order, whether or not it comes after the mark: the queue
-    /// reads its group counts either way.
-    pub fn mesh_indirects(&self) -> impl Iterator<Item = (usize, u64, u64)> + '_ {
+    /// Each indirect mesh or compute dispatch as `(command index,
+    /// arguments, offset)`, in call order, whether or not it comes after
+    /// the mark: the queue finds its group counts either way.
+    pub fn indirects(&self) -> impl Iterator<Item = (usize, u64, u64)> + '_ {
         let indirect = |(index, c): (usize, &Command)| match *c {
             Command::DispatchMeshIndirect {
                 arguments, offset, ..
-            } => Some((index, arguments, offset)),
+            }
+            | Command::DispatchIndirect { arguments, offset } => Some((index, arguments, offset)),
             _ => None,
         };
         self.commands.iter().enumerate().filter_map(indirect)
     }
 
-    /// Keeps what an execute read of the indirect mesh dispatches' group
-    /// counts, by command index in call order, in place of the last
-    /// execute's.
-    pub fn set_mesh_groups(&mut self, read: Vec<(usize, MeshGroupsRead)>) {
-        self.mesh_groups = read;
+    /// Keeps where an execute found the indirect dispatches' group counts,
+    /// by command index in call order, in place of the last execute's.
+    pub fn set_arguments(&mut self, found: Vec<(usize, indirect::Argument)>) {
+        self.arguments = found;
     }
 
-    /// What the last execute read of the group counts of the indirect mesh
-    /// dispatch at command `index`, or `None` when none was read.
-    pub fn mesh_groups(&self, index: usize) -> Option<MeshGroupsRead> {
+    /// Where the last execute found the group counts of the indirect
+    /// dispatch at command `index`, or `None` when it found none: the
+    /// bytes are outside the buffer, or no execute looked.
+    pub fn argument(&self, index: usize) -> Option<indirect::Argument> {
         let at = self
-            .mesh_groups
+            .arguments
             .binary_search_by_key(&index, |&(i, _)| i)
             .ok()?;
-        Some(self.mesh_groups[at].1)
+        Some(self.arguments[at].1)
     }
 
     /// Keeps what an execute read of the compute root tables of the
@@ -853,9 +824,8 @@ impl Recording {
     pub fn clear(&mut self) {
         self.commands.clear();
         self.arena.clear();
-        self.evidence.clear();
         self.mark = None;
-        self.mesh_groups.clear();
+        self.arguments.clear();
     }
 }
 
@@ -1296,43 +1266,45 @@ mod tests {
     }
 
     #[test]
-    fn indirect_mesh_dispatches_and_their_reads_are_kept_by_command_index() {
-        let indirect = |arguments, offset| Command::DispatchMeshIndirect {
+    fn indirect_dispatches_and_their_arguments_are_kept_by_command_index() {
+        let mesh = |arguments, offset| Command::DispatchMeshIndirect {
             arguments,
             offset,
             buffer: arguments,
         };
+        let found = |at| indirect::Argument {
+            at,
+            buffer: at,
+            writer: indirect::Writer::Cpu,
+        };
         let mut r = Recording::new();
         r.push(Command::DispatchMesh { x: 1, y: 1, z: 1 });
-        r.push(indirect(0x1000, 0x40));
+        r.push(mesh(0x1000, 0x40));
         r.push(Command::NoPipeline);
         r.mark(129);
-        r.push(indirect(0x2000, 0));
-        let listed: Vec<_> = r.mesh_indirects().collect();
+        r.push(Command::DispatchIndirect {
+            arguments: 0x2000,
+            offset: 0,
+        });
+        let listed: Vec<_> = r.indirects().collect();
         assert_eq!(
             listed,
             [(1, 0x1000, 0x40), (3, 0x2000, 0)],
-            "after a mark too"
+            "mesh and compute, after a mark too"
         );
-        assert_eq!(r.mesh_groups(1), None, "no execute read them");
-        r.set_mesh_groups(vec![
-            (1, Ok([4, 1, 1])),
-            (3, Err(replay::Unresolved::MeshIndirect)),
-        ]);
-        assert_eq!(r.mesh_groups(1), Some(Ok([4, 1, 1])));
-        assert_eq!(
-            r.mesh_groups(3),
-            Some(Err(replay::Unresolved::MeshIndirect))
-        );
-        assert_eq!(r.mesh_groups(0), None, "a direct dispatch");
-        assert_eq!(r.mesh_groups(2), None);
-        // A later execute's read replaces the last.
-        r.set_mesh_groups(vec![(3, Ok([9, 1, 1]))]);
-        assert_eq!(r.mesh_groups(1), None);
-        assert_eq!(r.mesh_groups(3), Some(Ok([9, 1, 1])));
+        assert_eq!(r.argument(1), None, "no execute looked");
+        r.set_arguments(vec![(1, found(0x1040)), (3, found(0x2000))]);
+        assert_eq!(r.argument(1), Some(found(0x1040)));
+        assert_eq!(r.argument(3), Some(found(0x2000)));
+        assert_eq!(r.argument(0), None, "a direct dispatch");
+        assert_eq!(r.argument(2), None);
+        // A later execute's find replaces the last.
+        r.set_arguments(vec![(3, found(0x3000))]);
+        assert_eq!(r.argument(1), None);
+        assert_eq!(r.argument(3), Some(found(0x3000)));
         r.clear();
-        assert_eq!(r.mesh_groups(3), None, "the reset drops the read");
-        assert_eq!(r.mesh_indirects().count(), 0);
+        assert_eq!(r.argument(3), None, "the reset drops the find");
+        assert_eq!(r.indirects().count(), 0);
     }
 
     #[test]
@@ -1839,22 +1811,6 @@ mod tests {
             ARENA_BYTES_MAX,
             "a refused copy writes nothing"
         );
-    }
-
-    #[test]
-    fn evidence_is_kept_apart_from_the_arena_under_its_own_cap() {
-        let mut r = Recording::new();
-        let full = vec![0; ARENA_BYTES_MAX];
-        r.copy(&full).unwrap();
-        let a = r.copy_evidence(&[1, 2]).unwrap();
-        assert_eq!(r.evidence(a), Some(&[1, 2][..]));
-        assert_eq!(r.arena.len(), ARENA_BYTES_MAX, "the arena is untouched");
-        let rest = vec![0; EVIDENCE_BYTES_MAX - 2];
-        r.copy_evidence(&rest).unwrap();
-        assert_eq!(r.copy_evidence(&[9]), None, "past its cap");
-        assert_eq!(r.evidence.len(), EVIDENCE_BYTES_MAX);
-        r.clear();
-        assert_eq!(r.evidence(a), None, "a reset empties it");
     }
 
     #[test]

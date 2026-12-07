@@ -2362,7 +2362,9 @@ compute, and drawn from what the waves exported.
    target. The corpus's typed programs (seven of them build their own
    descriptor and run whole on some world) are compared lane by lane on
    WARP in Windows CI only, not run here. Not run in the game.
-6. Built. An indirect mesh dispatch (slot 61 with one mesh argument) is
+6. Built, then rewritten by step 12 (the counts are now read in command
+   order, and a GPU-written buffer is read when fresh). An indirect mesh
+   dispatch (slot 61 with one mesh argument) is
    made as a direct one is, from group counts the queue reads on the CPU
    when its list is executed: the three dwords x, y, z at the argument's
    offset in the argument buffer's memory, read after the execute's CPU
@@ -2573,3 +2575,88 @@ compute, and drawn from what the waves exported.
    picks under the replayer's caps, the mesh line, the heap index and
    view line, the root signature line), and clippy-clean for a Windows
    target. Not run in the game.
+11. Built, interpreter and lowering only (compute replay plan S): the
+   store forms the logged compute programs use, for waves given
+   writable memory (`anaconda_wave::store`, `lower_compute`). Every
+   write takes the plain
+   form, with neither `offen` nor `idxen` (each lane at the instruction's
+   offset, through the loads' raw descriptor shapes), and an SGPR offset
+   that every lane adds; a place that offset would move across the range
+   check is refused `SOFFSET_RANGE`, as whether the check counts it is
+   not established. A `glc` atomic returns in the plain form as with
+   `offen`. The typed stores `buffer_store_format_x` to `xyzw` (plain,
+   `offen`, `idxen`) and `tbuffer_store_format_x` to `xyzw` write one
+   element a lane in the descriptor's format, or the instruction's, by
+   the typed loads' table: the format's channels from the first data
+   VGPRs, more VGPRs than channels ignored and fewer refused
+   (`STORE_CHANNELS`), each channel the bits a typed load reads back as
+   its dword, any other value refused (`STORE_VALUE`). Elements are
+   placed and range-checked whole as a typed load's; out of range they
+   are not written. Refused by name besides: a format not read, channel
+   selects other than the format's in order (`STORE_SELECT`), and the
+   typed loads' element refusals. The loads still refuse the plain form
+   and an SGPR offset. The lowering merges a channel's bytes into its
+   dword with two atomics, so groups writing other bytes keep them.
+   Proof: compiled and unit tested (each form, format number and channel
+   size, partial widths, the drop and each refusal; the offset agreement,
+   the channel, select and value checks and the loads' refusal seen
+   failing with their steps removed), the corpus's writing programs gain
+   the forms and a pass whose groups append to one list, and
+   clippy-clean for a Windows target. The WARP comparisons run on
+   Windows CI only; not run there or in the game from this change.
+12. Built, indirect counts read in command order (compute replay plan
+   C6 and C7; step 6's early read is gone). At the execute the queue only
+   finds where each indirect mesh or compute dispatch's three counts lie
+   and what marked their buffer (`list::indirect::Argument`: the CPU's, a
+   barrier's, a copy's); replay reads them when it reaches the dispatch
+   (`Host::read_argument`). Replay follows the buffer barrier entries,
+   now kept in the arena (with no room for them the group is kept with
+   none, and replay loses every buffer but no texture), across lists
+   and executes (`list::indirect::Written` in `Stale`): a record
+   that gives unordered access opens its buffer, any other closes it, a
+   dispatch refused while it is open leaves it stale until opened again,
+   and a buffer first seen open is stale. A list's mark counts as such a
+   refused dispatch, and so does each buffer barrier after it, since the
+   call it stands for and any later unrecorded call may have dispatched
+   (an unserved call let pass by `ANACONDA_LIST_UNMARKED` is recorded
+   nowhere and is not counted: a `shortcut:` gap until that switch goes).
+   An unmarked argument is read at once. A barrier-marked one whose buffer is fresh is read once the
+   host's work so far has run: the replayer submits its open list and
+   blocks on the fence's event (`Recorder::flush`, no spin), only when a
+   dispatch was made since its last wait, so one wait serves every read
+   until the next made dispatch. Each wait counts
+   `Executed::indirect_flushes` and `Hatch::IndirectFlush`, so a run shows
+   the waits a frame. A count of 0 runs nothing (`indirect_empty`; no
+   longer a dropped draw, and `MeshIndirectEmpty` is gone); one read from
+   a buffer nothing marked counts its kind's assumed hatch, since that
+   the CPU wrote it is assumed (a fresh 0 is the replayed GPU's and is
+   not counted), and the replayer logs the first 0 of each kind. Refused by
+   name, a mesh dispatch: `MeshIndirect` (not found or not read),
+   `MeshIndirectGpuWritten` (a copy marked it, the queue making copies on
+   the CPU before replay, or no barrier replay followed opened it),
+   `MeshIndirectStale` (its writer was refused), `MeshIndirectRange`; an
+   indirect compute dispatch, after its program's form:
+   `ComputeIndirect`, `ComputeIndirectGpuWritten` (stale or unordered),
+   `ComputeIndirectRange`, then a direct dispatch's reasons. A made
+   indirect mesh draw counts `Hatch::MeshIndirectAssumed` as before, a
+   made indirect dispatch `Hatch::ComputeIndirectAssumed` (the argument's
+   layout, and that an unmarked buffer is the CPU's). The replayer logs
+   each reason an argument is refused for once a run, with its address.
+   A wave's stop in a writer (plan §3.3) is read with the wait: each
+   dispatch made since the last wait keeps the buffers open when it ran
+   (`Written::stops_read`), and the host reads its `stops` piece after
+   the flush (`ArgumentRead::stopped`, `Resolve::stopped`) or at the
+   execute's end; one that stopped leaves those buffers stale, unless
+   reopened since, and the count just read is refused as stale. Not
+   handled: a buffer written with no barrier; aliasing
+   resources (freshness is by the buffer's title address); plan §13.6's
+   partial-writer draw (a writer refused leaves the count stale and the
+   draw refused). Proof: compiled and unit tested (the freshness rule,
+   the reads through a fake host, the wait only after a made dispatch,
+   staleness across executes, the refusal names and their order, the
+   queue's find and marks, the hatches; the barrier following, the stale
+   mark and the wait each seen failing when removed), and clippy-clean
+   for a Windows target. Two WARP resolver tests (a dispatch writes a
+   count an indirect dispatch then runs; an indirect mesh draw after a
+   made dispatch) are type-checked only and run in Windows CI. Not run in
+   the game; the waits a frame and their cost are not measured.
