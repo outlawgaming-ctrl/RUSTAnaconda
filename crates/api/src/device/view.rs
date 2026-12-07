@@ -481,6 +481,7 @@ pub(super) mod tests {
             address: at,
             desc: desc.try_into().unwrap(),
             title,
+            gpu_written: Default::default(),
         }));
         address(made)
     }

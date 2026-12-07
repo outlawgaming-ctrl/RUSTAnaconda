@@ -33,6 +33,17 @@
 //! `Hatch::BufferCopyOnCpu`, made or not: it lands before any of the
 //! lists' draws runs, not in order with them.
 //!
+//! The group counts of each indirect mesh dispatch (list slot 61 with a
+//! mesh argument) the lists hold are read on the CPU from title memory
+//! after those copies and before the replay, and kept with the recording
+//! for replay to make the dispatch as a direct one (docs/shader-draw-form.md
+//! §12.4 step 6). An argument buffer a barrier or copy marked as one the
+//! title's GPU may write is refused by name, since no compute dispatch is
+//! replayed to write it; each draw made from any other count counts
+//! `Hatch::MeshIndirectAssumed`: nothing shows that the title's GPU does
+//! not write it, and it is read at submission, not when the GPU reaches
+//! the dispatch.
+//!
 //! The mark for list calls that were not recorded is built
 //! (`Unresolved::Marked`), and so are host pipelines by description
 //! number and the first real resolver, behind `ANACONDA_DRAW_RESOLVE`
@@ -44,7 +55,7 @@ use super::{
 };
 use crate::shaders::{title_bytes, title_write};
 use anaconda_measure::{Hatch, HatchTally};
-use anaconda_memory::list::replay::Executed;
+use anaconda_memory::list::replay::{indirect_groups, Executed, Unresolved};
 use anaconda_memory::list::Recording;
 use anaconda_memory::GpuMemory;
 use anaconda_native::{with_run, RunContext};
@@ -141,6 +152,11 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         Hatch::MeshLaunchAssumed,
         executed.draws_mesh_launch_assumed,
     );
+    list::count(
+        hatches,
+        Hatch::MeshIndirectAssumed,
+        executed.draws_mesh_indirect_assumed,
+    );
     list::count(hatches, Hatch::ShaderStopped, executed.stops_reached);
 }
 
@@ -184,16 +200,20 @@ fn submitted(this: *const Object, words: Words, last_token: u64) -> Option<Vec<&
 /// counted in `hatches`.
 fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Executed {
     let mut locked: Vec<_> = lists.iter().map(|list| list.recording()).collect();
-    let recordings: Vec<&Recording> = locked.iter().map(|recorded| &***recorded).collect();
     // shortcut: each copy lands before any of the lists' draws runs, not
     // in order with them; replay it on the host GPU in order (step 3).
-    for copy in recordings.iter().flat_map(|r| r.copies()) {
+    for copy in locked.iter().flat_map(|r| r.copies()) {
         // Counted made or not: a made copy lands early (the shortcut above).
         if let Some(bytes) = title_bytes(copy.src, copy.bytes) {
             title_write(copy.dst, &bytes);
         }
         hatches.add(Hatch::BufferCopyOnCpu);
     }
+    // After the copies, which may write a count.
+    for recorded in &mut locked {
+        read_mesh_groups(recorded);
+    }
+    let recordings: Vec<&Recording> = locked.iter().map(|recorded| &***recorded).collect();
     // shortcut: lists run on the CPU's view in submit order and cannot
     // block, so an unmet wait only counts; order it on the host queue with
     // a host fence (step 3).
@@ -233,6 +253,26 @@ fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Exec
     executed
 }
 
+/// Reads the group counts of each indirect mesh dispatch `recording`
+/// holds from title memory now, and keeps them, or why replay refuses the
+/// dispatch, for this execute's replay.
+// shortcut: the count is read when the list is submitted and nothing shows
+// the GPU does not write it; replay compute and track GPU-written ranges
+// (design.md §5 step 6).
+fn read_mesh_groups(recording: &mut Recording) {
+    let read = recording
+        .mesh_indirects()
+        .map(|(index, arguments, offset)| {
+            let groups = list::mesh_argument(arguments, offset)
+                .map_or(Err(Unresolved::MeshIndirect), |(read, gpu_written)| {
+                    indirect_groups(read, gpu_written)
+                });
+            (index, groups)
+        })
+        .collect();
+    recording.set_mesh_groups(read);
+}
+
 /// The bytes a slot 74 wait reads and a slot 72 signal writes.
 const VALUE64_BYTES: u64 = 8;
 
@@ -255,8 +295,8 @@ mod tests {
     use super::super::{E_NOTIMPL, HEAP_KIND, VTABLES};
     use super::*;
     use anaconda_memory::list::barrier::TEXTURE_BARRIER_BYTES;
-    use anaconda_memory::list::replay::{refuse_all, Unresolved};
-    use anaconda_memory::list::Command;
+    use anaconda_memory::list::replay::refuse_all;
+    use anaconda_memory::list::{Command, MeshGroupsRead, MESH_ARGUMENT_BYTES};
     use std::sync::Mutex;
 
     const LAST_TOKEN: u64 = 5;
@@ -291,10 +331,12 @@ mod tests {
     }
 
     /// A GPU that says it replays, refuses everything as the default does,
-    /// and keeps the command count of each recording it was handed.
+    /// and keeps the command count of each recording it was handed and
+    /// what it holds of each indirect mesh dispatch's counts.
     #[derive(Debug, Default)]
     struct Fake {
         handed: Mutex<Vec<usize>>,
+        mesh_groups: Mutex<Vec<Option<MeshGroupsRead>>>,
     }
 
     impl GpuMemory for Fake {
@@ -309,6 +351,10 @@ mod tests {
         fn execute(&self, lists: &[&Recording]) -> Executed {
             let counts = lists.iter().map(|r| r.commands().len());
             self.handed.lock().unwrap().extend(counts);
+            let mut held = self.mesh_groups.lock().unwrap();
+            for r in lists {
+                held.extend(r.mesh_indirects().map(|(index, ..)| r.mesh_groups(index)));
+            }
             refuse_all(lists)
         }
     }
@@ -453,6 +499,62 @@ mod tests {
         assert_eq!(hatches.get(Hatch::BufferCopyOnCpu), 2, "each copy");
     }
 
+    /// A buffer resource object over the `MESH_ARGUMENT_BYTES` at `at`.
+    fn argument_buffer(at: u64) -> u64 {
+        let mut desc = vec![0u8; super::super::RESOURCE_DESC_BYTES];
+        desc[..4].copy_from_slice(&1u32.to_le_bytes());
+        desc[0x10..0x18].copy_from_slice(&MESH_ARGUMENT_BYTES.to_le_bytes());
+        super::super::view::tests::resource_over(desc, at, true) as u64
+    }
+
+    #[test]
+    fn an_execute_reads_each_indirect_mesh_count_after_its_copies() {
+        let mut held = [5u32, 1, 1];
+        let at = held.as_mut_ptr() as u64;
+        let arguments = argument_buffer(at);
+        let indirect = |offset| Command::DispatchMeshIndirect { arguments, offset };
+        let l = list(&[DRAW, indirect(0), indirect(4)]);
+        let gpu = Fake::default();
+        hand_over(&gpu, &[l], &HatchTally::new());
+        // The second's bytes pass the buffer: no count is read.
+        let first = [Some(Ok([5, 1, 1])), Some(Err(Unresolved::MeshIndirect))];
+        assert_eq!(*gpu.mesh_groups.lock().unwrap(), first);
+        // The title writes a new count: the next execute reads it again.
+        // SAFETY: `held` outlives the call; the read goes through memory.
+        unsafe { std::ptr::write_volatile(at as *mut u32, 9) };
+        let gpu = Fake::default();
+        hand_over(&gpu, &[l], &HatchTally::new());
+        assert_eq!(gpu.mesh_groups.lock().unwrap()[0], Some(Ok([9, 1, 1])));
+
+        // A copy in the same submit, in an earlier list, lands first.
+        let mut counted = [0u32; 3];
+        let source = [6u32, 1, 1];
+        let to = counted.as_mut_ptr() as u64;
+        let copy = Command::CopyBuffer(anaconda_memory::list::copy::BufferCopy {
+            dst: to,
+            src: source.as_ptr() as u64,
+            bytes: MESH_ARGUMENT_BYTES,
+        });
+        let read = list(&[Command::DispatchMeshIndirect {
+            arguments: argument_buffer(to),
+            offset: 0,
+        }]);
+        let gpu = Fake::default();
+        hand_over(&gpu, &[list(&[copy]), read], &HatchTally::new());
+        assert_eq!(*gpu.mesh_groups.lock().unwrap(), [Some(Ok([6, 1, 1]))]);
+
+        // A buffer the title's GPU may write is refused, whatever it holds.
+        super::super::view::host_resource(arguments)
+            .unwrap()
+            .mark_gpu_written();
+        let gpu = Fake::default();
+        hand_over(&gpu, &[l], &HatchTally::new());
+        assert_eq!(
+            gpu.mesh_groups.lock().unwrap()[0],
+            Some(Err(Unresolved::MeshIndirectGpuWritten))
+        );
+    }
+
     #[test]
     fn a_signal_meets_a_later_execute_s_wait_and_an_unmet_wait_counts() {
         let mut slot = 0u64;
@@ -562,6 +664,7 @@ mod tests {
             draws_interpolation_assumed: 1,
             draws_placeholder: 3,
             draws_mesh_launch_assumed: 1,
+            draws_mesh_indirect_assumed: 1,
             stops_reached: 2,
             ..Executed::default()
         };
@@ -573,6 +676,7 @@ mod tests {
         assert_eq!(hatches.get(Hatch::InterpolationAssumed), 1);
         assert_eq!(hatches.get(Hatch::PlaceholderTexture), 3);
         assert_eq!(hatches.get(Hatch::MeshLaunchAssumed), 1);
+        assert_eq!(hatches.get(Hatch::MeshIndirectAssumed), 1);
         assert_eq!(hatches.get(Hatch::ShaderStopped), 2);
         assert_eq!(hatches.get(Hatch::DrawDropped), 1, "the refused draw only");
     }

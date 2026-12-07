@@ -92,6 +92,17 @@ pub const VERTEX_INPUT_SLOTS: u32 = 32;
 /// (`D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION`).
 pub const DISPATCH_GROUPS_MAX: u32 = 65535;
 
+/// The bytes of one indirect mesh dispatch's argument: three u32 group
+/// counts, x, y, z (`D3D12_DISPATCH_MESH_ARGUMENTS`; run 182 logged a
+/// 12-byte stride).
+pub const MESH_ARGUMENT_BYTES: u64 = 12;
+
+/// What the queue read of an indirect mesh dispatch's group counts at the
+/// execute (docs/shader-draw-form.md §12.4 step 6): the counts, or why
+/// replay refuses the dispatch
+/// ([`replay::indirect_groups`]).
+pub type MeshGroupsRead = Result<[u32; 3], replay::Unresolved>;
+
 /// The largest stencil reference: a stencil plane holds 8 bits.
 pub const STENCIL_REF_MAX: u32 = 0xff;
 
@@ -379,7 +390,9 @@ pub enum Command {
     DispatchMesh { x: u32, y: u32, z: u32 },
     /// Slot 61, `ExecuteIndirect` of one mesh dispatch whose group counts
     /// lie at `offset` in the `arguments` buffer resource. Work, like
-    /// [`Command::DispatchMesh`], and refused by replay with it.
+    /// [`Command::DispatchMesh`]: replay makes it as one, from the counts
+    /// the queue read when the list was executed
+    /// ([`Recording::mesh_groups`], docs/shader-draw-form.md §12.4 step 6).
     DispatchMeshIndirect { arguments: u64, offset: u64 },
     /// Slot 20, `IASetPrimitiveTopology(u32 topology)`.
     Topology(Topology),
@@ -553,6 +566,9 @@ pub struct Recording {
     commands: Vec<Command>,
     arena: Vec<u8>,
     mark: Option<Mark>,
+    /// What the last execute read of each indirect mesh dispatch's group
+    /// counts, by command index, in order.
+    mesh_groups: Vec<(usize, MeshGroupsRead)>,
 }
 
 /// The first list call that was not recorded (§9.9 step 11): an unserved
@@ -692,6 +708,34 @@ impl Recording {
         })
     }
 
+    /// Each indirect mesh dispatch as `(command index, arguments, offset)`,
+    /// in call order, whether or not it comes after the mark: the queue
+    /// reads its group counts either way.
+    pub fn mesh_indirects(&self) -> impl Iterator<Item = (usize, u64, u64)> + '_ {
+        let indirect = |(index, c): (usize, &Command)| match *c {
+            Command::DispatchMeshIndirect { arguments, offset } => Some((index, arguments, offset)),
+            _ => None,
+        };
+        self.commands.iter().enumerate().filter_map(indirect)
+    }
+
+    /// Keeps what an execute read of the indirect mesh dispatches' group
+    /// counts, by command index in call order, in place of the last
+    /// execute's.
+    pub fn set_mesh_groups(&mut self, read: Vec<(usize, MeshGroupsRead)>) {
+        self.mesh_groups = read;
+    }
+
+    /// What the last execute read of the group counts of the indirect mesh
+    /// dispatch at command `index`, or `None` when none was read.
+    pub fn mesh_groups(&self, index: usize) -> Option<MeshGroupsRead> {
+        let at = self
+            .mesh_groups
+            .binary_search_by_key(&index, |&(i, _)| i)
+            .ok()?;
+        Some(self.mesh_groups[at].1)
+    }
+
     /// How many barrier records (slot 146) are recorded, whether or not
     /// they come after the mark: replay applies a barrier either way.
     pub fn barriers(&self) -> u64 {
@@ -713,6 +757,7 @@ impl Recording {
         self.commands.clear();
         self.arena.clear();
         self.mark = None;
+        self.mesh_groups.clear();
     }
 }
 
@@ -1106,6 +1151,42 @@ mod tests {
             r.bytes(second),
             Some(&f32_bytes(&[1.0, 1.0, 4.0, 4.0, 0.0, 1.0])[..])
         );
+    }
+
+    #[test]
+    fn indirect_mesh_dispatches_and_their_reads_are_kept_by_command_index() {
+        let indirect = |arguments, offset| Command::DispatchMeshIndirect { arguments, offset };
+        let mut r = Recording::new();
+        r.push(Command::DispatchMesh { x: 1, y: 1, z: 1 });
+        r.push(indirect(0x1000, 0x40));
+        r.push(Command::NoPipeline);
+        r.mark(129);
+        r.push(indirect(0x2000, 0));
+        let listed: Vec<_> = r.mesh_indirects().collect();
+        assert_eq!(
+            listed,
+            [(1, 0x1000, 0x40), (3, 0x2000, 0)],
+            "after a mark too"
+        );
+        assert_eq!(r.mesh_groups(1), None, "no execute read them");
+        r.set_mesh_groups(vec![
+            (1, Ok([4, 1, 1])),
+            (3, Err(replay::Unresolved::MeshIndirect)),
+        ]);
+        assert_eq!(r.mesh_groups(1), Some(Ok([4, 1, 1])));
+        assert_eq!(
+            r.mesh_groups(3),
+            Some(Err(replay::Unresolved::MeshIndirect))
+        );
+        assert_eq!(r.mesh_groups(0), None, "a direct dispatch");
+        assert_eq!(r.mesh_groups(2), None);
+        // A later execute's read replaces the last.
+        r.set_mesh_groups(vec![(3, Ok([9, 1, 1]))]);
+        assert_eq!(r.mesh_groups(1), None);
+        assert_eq!(r.mesh_groups(3), Some(Ok([9, 1, 1])));
+        r.clear();
+        assert_eq!(r.mesh_groups(3), None, "the reset drops the read");
+        assert_eq!(r.mesh_indirects().count(), 0);
     }
 
     #[test]

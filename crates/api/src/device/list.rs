@@ -54,27 +54,28 @@ use super::{
 use crate::shaders::{title_bytes, title_writable};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::barrier::{
-    buffer_resource, BarrierGroup, TextureBarrier, BUFFER_BARRIERS_MAX, BUFFER_BARRIER_BYTES,
-    BUFFER_GROUP, GROUPS_MAX, GROUP_BYTES, TEXTURE_BARRIERS_MAX, TEXTURE_BARRIER_BYTES,
-    TEXTURE_GROUP,
+    buffer_gpu_written, buffer_resource, BarrierGroup, TextureBarrier, BUFFER_BARRIERS_MAX,
+    BUFFER_BARRIER_BYTES, BUFFER_GROUP, GROUPS_MAX, GROUP_BYTES, TEXTURE_BARRIERS_MAX,
+    TEXTURE_BARRIER_BYTES, TEXTURE_GROUP,
 };
 use anaconda_memory::list::copy::{Buffer, BufferCopy};
 use anaconda_memory::list::dump::Dumps;
 use anaconda_memory::list::target::{TargetView, ENTRY_BYTES};
-use anaconda_memory::list::u64_at;
 use anaconda_memory::list::view::DESCRIPTOR_BYTES;
 use anaconda_memory::list::{
     self as recorded, Command, IndexBuffer, Recording, RenderTargets, Topology, BLEND_FACTOR_BYTES,
     CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, DESCRIPTOR_HEAPS_MAX, DISPATCH_GROUPS_MAX,
-    INDEX_BUFFER_VIEW_BYTES, RECT_BYTES, RENDER_TARGETS_MAX, ROOT_CONSTANTS_MAX,
-    ROOT_CONSTANT_BYTES, ROOT_PARAMETERS_MAX, STENCIL_REF_MAX, VERTEX_BUFFER_VIEW_BYTES,
-    VERTEX_INPUT_SLOTS, VIEWPORTS_MAX, VIEWPORT_BYTES,
+    INDEX_BUFFER_VIEW_BYTES, MESH_ARGUMENT_BYTES, RECT_BYTES, RENDER_TARGETS_MAX,
+    ROOT_CONSTANTS_MAX, ROOT_CONSTANT_BYTES, ROOT_PARAMETERS_MAX, STENCIL_REF_MAX,
+    VERTEX_BUFFER_VIEW_BYTES, VERTEX_INPUT_SLOTS, VIEWPORTS_MAX, VIEWPORT_BYTES,
 };
+use anaconda_memory::list::{u32_at, u64_at};
 use anaconda_native::with_run;
 use anaconda_pipeline::root_signature::ParameterKind;
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::AtomicU32;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// The bytes of one object pointer in an array the title passes.
@@ -1350,7 +1351,9 @@ handler!(
     /// Slot 15, `CopyBufferRegion(dst, u64 dst offset, src, u64 src offset,
     /// u64 bytes)` (run 143): a copy between two buffers this module made
     /// over title memory, each range inside its buffer, the two apart. The
-    /// queue makes it on the CPU at the execute (the `queue` module).
+    /// queue makes it on the CPU at the execute (the `queue` module). A
+    /// copy from a buffer the title's GPU may write marks its destination
+    /// so too (docs/shader-draw-form.md §12.4 step 6).
     copy_buffer_region,
     buffer_copied
 );
@@ -1368,6 +1371,9 @@ fn buffer_copied(on: bool, this: *const List, words: Words) -> u32 {
         // A copy that cannot land at the execute is counted there; one
         // whose destination is not writable now is not served.
         title_writable(copy.dst, copy.bytes).then_some(())?;
+        if src.gpu_written() {
+            dst.mark_gpu_written();
+        }
         Some(Command::CopyBuffer(copy))
     })
 }
@@ -1380,7 +1386,9 @@ handler!(
     /// That form is served when the argument is a dispatch, as one
     /// `Command::DispatchIndirect`, which replay refuses as compute, as it
     /// does slot 14's dispatches; or a mesh dispatch, as one
-    /// `Command::DispatchMeshIndirect`, which it refuses as slot 129's.
+    /// `Command::DispatchMeshIndirect`, which replay makes as slot 129's
+    /// from the group counts the queue reads at the execute
+    /// ([`mesh_argument`], docs/shader-draw-form.md §12.4 step 6).
     execute_indirect,
     executed_indirect
 );
@@ -1407,6 +1415,39 @@ fn executed_indirect(on: bool, this: *const List, words: Words) -> u32 {
             _ => None,
         }
     })
+}
+
+/// Indirect mesh arguments logged from the start of a run, with their
+/// address, counts and mark: the evidence for the argument's layout and
+/// whether the title's GPU writes it (docs/shader-draw-form.md §12.4 step
+/// 6).
+const MESH_ARGUMENTS_LOGGED: u32 = 16;
+/// Indirect mesh arguments read so far, up to [`MESH_ARGUMENTS_LOGGED`].
+static MESH_ARGUMENTS: AtomicU32 = AtomicU32::new(0);
+
+/// The group counts x, y, z an indirect mesh dispatch's argument holds
+/// now, at `offset` in the buffer resource object `arguments`, and whether
+/// the title's GPU may write that buffer; `None` when `arguments` is no
+/// buffer this module made, the argument's bytes pass its width, or they
+/// cannot be read.
+pub(super) fn mesh_argument(arguments: u64, offset: u64) -> Option<([u32; 3], bool)> {
+    let resource = host_resource(arguments)?;
+    let buffer = Buffer {
+        address: resource.address,
+        desc: &resource.desc,
+    };
+    let at = buffer.at(offset, MESH_ARGUMENT_BYTES)?;
+    let bytes = title_bytes(at, MESH_ARGUMENT_BYTES)?;
+    let groups = [0, 1, 2].map(|i| u32_at(&bytes, i * std::mem::size_of::<u32>()));
+    let gpu_written = resource.gpu_written();
+    if trace::take(&MESH_ARGUMENTS, MESH_ARGUMENTS_LOGGED) {
+        eprintln!(
+            "[graphics] frame {}: indirect mesh argument at {at:#x}: {groups:?}, gpu written \
+             {gpu_written}",
+            trace::frame()
+        );
+    }
+    Some((groups, gpu_written))
 }
 
 /// The argument type of `id` when it names a command signature this
@@ -1437,7 +1478,9 @@ handler!(
     /// Run 157 logged calls of two groups. A call of 1 to [`GROUPS_MAX`]
     /// groups is served: a buffer group as nothing (`buffer_barriers`), a
     /// texture group as one `Command::Barrier`; a global group, or any group
-    /// not taken, leaves the call unserved and marks the list.
+    /// not taken, leaves the call unserved and marks the list. A buffer
+    /// record that gives unordered access marks its buffer as one the
+    /// title's GPU may write (docs/shader-draw-form.md §12.4 step 6).
     barrier,
     barriers
 );
@@ -1497,7 +1540,10 @@ fn texture_barriers(group: BarrierGroup) -> Option<Vec<u8>> {
 
 /// How many records a buffer `group` holds, when each names a host
 /// resource object: they are applied as nothing and counted
-/// `Hatch::BufferBarrierSkipped` once each by the caller.
+/// `Hatch::BufferBarrierSkipped` once each by the caller. Once all are
+/// taken, each record that gives unordered access marks its buffer as one
+/// the title's GPU may write. A later group that leaves the call unserved
+/// does not take the mark back: it only refuses more.
 fn buffer_barriers(group: BarrierGroup) -> Option<u32> {
     let bytes = counted(
         group.count,
@@ -1505,9 +1551,14 @@ fn buffer_barriers(group: BarrierGroup) -> Option<u32> {
         BUFFER_BARRIER_BYTES,
         group.records,
     )?;
+    let mut written = Vec::new();
     for record in bytes.chunks_exact(BUFFER_BARRIER_BYTES) {
-        host_object(buffer_resource(record)?, RESOURCE_KIND).then_some(())?;
+        let resource = host_resource(buffer_resource(record)?)?;
+        if buffer_gpu_written(record) {
+            written.push(resource);
+        }
     }
+    written.into_iter().for_each(|r| r.mark_gpu_written());
     Some(group.count)
 }
 
@@ -1517,6 +1568,7 @@ mod tests {
     use super::super::view::tests::{resource, resource_over};
     use super::super::{CLOSE, E_NOTIMPL, LIST_RESET_X, VTABLES};
     use super::*;
+    use anaconda_memory::list::barrier::{ACCESS_AT, ACCESS_UNORDERED_ACCESS};
     use anaconda_memory::list::target::fixture::{
         depth_desc, entry, render_target_desc, texture_desc, COLOR_FORMAT, DEPTH_FORMAT,
     };
@@ -3290,6 +3342,52 @@ mod tests {
             assert_eq!(copy(l, words), E_NOTIMPL, "{why}");
             assert_eq!(marked(l).1, Some(COPY_BUFFER_REGION), "{why}");
         }
+    }
+
+    #[test]
+    fn an_indirect_mesh_argument_is_read_from_its_buffer_with_its_mark() {
+        let held = u32_bytes(&[0, 0, 5, 1, 1, 0xdead]);
+        let width = held.len() as u64;
+        let buffer = resource_over(buffer_desc(width), held.as_ptr() as u64, true) as u64;
+        assert_eq!(mesh_argument(buffer, 8), Some(([5, 1, 1], false)));
+        assert_eq!(mesh_argument(buffer, 12), Some(([1, 1, 0xdead], false)));
+        assert_eq!(mesh_argument(buffer, 16), None, "past the width");
+        assert_eq!(mesh_argument(buffer, u64::MAX), None, "wraps");
+        let texture = resource(texture_desc(COLOR_FORMAT, 1, 1)) as u64;
+        assert_eq!(mesh_argument(texture, 0), None, "not a buffer");
+        let plain = [0u64; 4];
+        assert_eq!(mesh_argument(plain.as_ptr() as u64, 0), None, "no resource");
+        host_resource(buffer).unwrap().mark_gpu_written();
+        assert_eq!(mesh_argument(buffer, 8), Some(([5, 1, 1], true)));
+    }
+
+    #[test]
+    fn unordered_access_marks_a_buffer_and_a_copy_carries_the_mark() {
+        let gpu_written = |resource: u64| host_resource(resource).unwrap().gpu_written();
+        let barred = |access: [u32; 2]| {
+            let resource = barrier_resource();
+            let mut record = buffer_record(resource);
+            record[ACCESS_AT..ACCESS_AT + 8].copy_from_slice(&u32_bytes(&access));
+            let g = group(BUFFER_GROUP, 1, record.as_ptr() as usize);
+            assert_eq!(barriers(true, list(), w(&[1, g.as_ptr() as usize])), S_OK);
+            gpu_written(resource)
+        };
+        let uav = ACCESS_UNORDERED_ACCESS;
+        assert!(barred([uav, 0x8]), "before");
+        assert!(barred([0x8, uav]), "after");
+        assert!(!barred([0x80, 0x8]), "neither");
+
+        let held = [vec![0u8; 0x40], vec![0u8; 0x40], vec![0u8; 0x40]];
+        let over = |b: &Vec<u8>| resource_over(buffer_desc(0x40), b.as_ptr() as u64, true);
+        let [src, dst, refused_dst] = [0, 1, 2].map(|i| over(&held[i]));
+        assert_eq!(copy(list(), &[dst, 0, src, 0, 4]), S_OK);
+        assert!(!gpu_written(dst as u64), "from an unmarked buffer");
+        host_resource(src as u64).unwrap().mark_gpu_written();
+        // A copy that is not served carries nothing.
+        assert_eq!(copy(list(), &[refused_dst, 0x3e, src, 0, 4]), E_NOTIMPL);
+        assert!(!gpu_written(refused_dst as u64));
+        assert_eq!(copy(list(), &[dst, 0, src, 0, 4]), S_OK);
+        assert!(gpu_written(dst as u64), "from a marked buffer");
     }
 
     /// Calls slot 15 on `l` with `words`, recording on.

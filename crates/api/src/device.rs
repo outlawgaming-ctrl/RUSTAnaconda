@@ -48,7 +48,7 @@ use anaconda_pipeline::root_signature::RootLayout;
 use anaconda_texture::format::texel;
 use anaconda_texture::{Description, Layout, Rows, Tiles, DESCRIPTION_BYTES};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -553,6 +553,23 @@ struct Resource {
     desc: [u8; RESOURCE_DESC_BYTES],
     /// Made over title memory (`CreateResourceAtAddress`), not host memory.
     title: bool,
+    /// A buffer barrier gave it unordered access, or a list copy from such
+    /// a buffer landed in it: the title's GPU may write it
+    /// (docs/shader-draw-form.md §12.4 step 6). Only ever set: the object
+    /// is leaked and shared by the title's threads.
+    gpu_written: AtomicBool,
+}
+
+impl Resource {
+    /// Notes that the title's GPU may write it, for the rest of the run.
+    fn mark_gpu_written(&self) {
+        self.gpu_written.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the title's GPU may write it.
+    fn gpu_written(&self) -> bool {
+        self.gpu_written.load(Ordering::Relaxed)
+    }
 }
 
 /// The console's `CreateResourceAtAddress(address, desc, state, clear,
@@ -584,6 +601,7 @@ extern "win64" fn create_resource_at_address(
         address,
         desc: bytes(desc).unwrap_or([0; RESOURCE_DESC_BYTES]),
         title: true,
+        gpu_written: AtomicBool::new(false),
     }));
     // SAFETY: the title's out-pointer, not null.
     unsafe { *out = (resource as *const Resource).cast() };
@@ -713,6 +731,7 @@ fn committed(
         address,
         desc: bytes(desc).unwrap_or([0; RESOURCE_DESC_BYTES]),
         title: false,
+        gpu_written: AtomicBool::new(false),
     }));
     // SAFETY: the title's out-pointer, not null.
     unsafe { *out = (resource as *const Resource).cast() };
