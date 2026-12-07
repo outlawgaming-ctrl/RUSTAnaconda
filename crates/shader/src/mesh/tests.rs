@@ -65,7 +65,9 @@ fn the_wave_entry_launches_each_wave_as_mesh_launch_does() {
     // In this order: the state, then the launch facts, then the run.
     let steps = [
         "wave_base = wave.x * WAVE_DWORDS;".to_string(),
-        "st(i, i < LAUNCH_DWORDS ? launch[i] : 0u);".to_string(),
+        "st(i, launch[i]);".to_string(),
+        "for (uint j = LAUNCH_DWORDS; j < WAVE_DWORDS; j++)".to_string(),
+        "st(j, 0u);".to_string(),
         "uint group = launch[LAUNCH_MESH_GROUP] + wave.x / GROUP_WAVES;".to_string(),
         "uint in_group = wave.x % GROUP_WAVES;".to_string(),
         "st(EXEC, LAUNCH_EXEC_LOW);".to_string(),

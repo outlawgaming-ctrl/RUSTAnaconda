@@ -782,7 +782,10 @@ pub struct DrawEntry {
 }
 
 /// The compute pass of a mesh shader's draw entry
-/// (docs/shader-draw-form.md §12.3).
+/// (docs/shader-draw-form.md §12.3). The host fills each wave's status in
+/// the `waves` buffer with a value that is not `ENDED` (0) before the
+/// pass, or runs exactly two waves for each group it draws: a zeroed
+/// state reads as a wave that ended with nothing exported.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MeshEntry {
     /// The compute entry ([`Lowered::mesh_waves`]): HLSL for

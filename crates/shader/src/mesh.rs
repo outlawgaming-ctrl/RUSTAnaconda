@@ -139,9 +139,15 @@ impl Lowered {
 void main(uint3 wave : SV_DispatchThreadID)
 {
 wave_base = wave.x * WAVE_DWORDS;
-for (uint i = 0u; i < WAVE_DWORDS; i++)
+// Two loops: both arms of a ?: are read, and the launch block ends at
+// LAUNCH_DWORDS.
+for (uint i = 0u; i < LAUNCH_DWORDS; i++)
 {
-st(i, i < LAUNCH_DWORDS ? launch[i] : 0u);
+st(i, launch[i]);
+}
+for (uint j = LAUNCH_DWORDS; j < WAVE_DWORDS; j++)
+{
+st(j, 0u);
 }
 uint group = launch[LAUNCH_MESH_GROUP] + wave.x / GROUP_WAVES;
 uint in_group = wave.x % GROUP_WAVES;
@@ -202,7 +208,9 @@ fn whole_waves(lowered: &Lowered) -> Result<(), DrawError> {
 /// ([`mesh_stop_names`]).
 pub fn assembly(lowered: &Lowered) -> Result<String, DrawError> {
     whole_waves(lowered)?;
-    let parameters = exports(lowered, Kind::Parameter);
+    let mut parameters = exports(lowered, Kind::Parameter);
+    // Refused in `assemble`'s order: by target, not by layout.
+    parameters.sort_unstable();
     if parameters.len() > PARAMETERS_OUT {
         return Err(DrawError::TooManyParameters(parameters.len()));
     }
@@ -409,6 +417,12 @@ else if (p < (waves[first + ALLOC] >> ALLOC_PRIMITIVES_SHIFT))
 // Below the count the primitive was exported: group_refusal says so.
 primitive(group, p, value);
 }
+// A null primitive's corners are any bits: zero them, so a flattened
+// branch below reads inside the group.
+if ((value & NULL_PRIMITIVE) != 0u)
+{
+value = NULL_PRIMITIVE;
+}
 if ((value & NULL_PRIMITIVE) == 0u)
 {
 ";
@@ -480,7 +494,10 @@ return uint4(source(base, first, 0u, lane), source(base, first, 1u, lane), sourc
 
 uint corner(uint value, uint c)
 {
-return value >> CORNER_SHIFTS[c] & CORNER_MASK;
+// Constant shifts, chosen after: a shift by a looked-up count read a
+// wrong bit on WARP before (docs/shader-draw-form.md §12.4 step 5).
+uint3 corners = uint3(value >> CORNER_SHIFTS[0], value >> CORNER_SHIFTS[1], value >> CORNER_SHIFTS[2]) & CORNER_MASK;
+return c == 0u ? corners.x : (c == 1u ? corners.y : corners.z);
 }
 
 // The slot that counts a group one of whose waves ended with status, not
