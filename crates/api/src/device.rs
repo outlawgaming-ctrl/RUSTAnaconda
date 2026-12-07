@@ -302,6 +302,10 @@ const SET_GRAPHICS_ROOT_VIEW: usize = 44;
 /// `ClearRenderTargetView(CPU handle, *const [f32; 4], u32 rects, *const
 /// RECT)`, PC slot 48 (run 68).
 const CLEAR_RENDER_TARGET_VIEW: usize = 52;
+/// `ClearDepthStencilView(CPU handle, flags, f32 depth, u8 stencil, u32
+/// rects, *const RECT)`, PC slot 47: the depth is in xmm3, so the fourth
+/// word is a leftover (run 184).
+const CLEAR_DEPTH_STENCIL_VIEW: usize = 51;
 /// A value write, `(u64 address, u32 value, u32 0, stack dword 0)`: the
 /// queue writes the 32-bit value to the address when the list is executed
 /// (run 88). PC candidate by meaning, not by slot: `WriteBufferImmediate`
@@ -1872,6 +1876,7 @@ const fn list_vtable() -> Vtable {
     v.0[SET_GRAPHICS_ROOT_32BIT_CONSTANTS] = list::set_graphics_root_constants as *const ();
     v.0[SET_COMPUTE_ROOT_32BIT_CONSTANTS] = list::set_compute_root_constants as *const ();
     v.0[CLEAR_RENDER_TARGET_VIEW] = list::clear_render_target_view as *const ();
+    v.0[CLEAR_DEPTH_STENCIL_VIEW] = list::clear_depth_stencil_view as *const ();
     v.0[DISPATCH] = list::dispatch as *const ();
     v.0[IA_SET_PRIMITIVE_TOPOLOGY] = list::set_primitive_topology as *const ();
     v.0[SET_COMPUTE_ROOT_DESCRIPTOR_TABLE] = list::set_compute_root_descriptor_table as *const ();

@@ -439,6 +439,16 @@ pub enum Command {
         rects: Span,
         view: Span,
     },
+    /// Slot 51 (PC slot 47), `ClearDepthStencilView(CPU handle, flags, f32
+    /// depth, u8 stencil, u32 rects, *const RECT)` in its logged form: the
+    /// stencil only, of the whole target. `view` is what the handle's
+    /// descriptor held at the call, one [`target::ENTRY_BYTES`] entry. A
+    /// clear is work, not bound state.
+    ClearStencil {
+        handle: u64,
+        stencil: u8,
+        view: Span,
+    },
     /// Slot 71, a 32-bit value the queue writes to `address` when the list
     /// is executed (run 88). It binds nothing and is not draw work: the
     /// queue makes it from [`Recording::writes`], replay skips it.
@@ -780,6 +790,7 @@ impl Bound {
             Command::IndexBuffer(buffer) => self.index_buffer = buffer,
             Command::RenderTargets(targets) => self.render_targets = targets,
             Command::ClearRenderTarget { .. }
+            | Command::ClearStencil { .. }
             | Command::WriteValue { .. }
             | Command::Barrier(_)
             | Command::BufferBarrier { .. }
