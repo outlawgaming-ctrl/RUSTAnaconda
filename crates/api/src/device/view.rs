@@ -743,6 +743,7 @@ pub(super) mod tests {
             desc: desc.try_into().unwrap(),
             title,
             gpu_written: Default::default(),
+            mesh_arguments: Default::default(),
         }));
         address(made)
     }

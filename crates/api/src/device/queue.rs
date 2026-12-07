@@ -261,6 +261,7 @@ fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Exec
         }
     }
     let executed = gpu.execute(&recordings);
+    list::note_dispatches_made(executed.dispatches_made);
     // shortcut: the value is written when the list is submitted, not when
     // the host GPU reaches it; write it on the host queue's timeline once
     // replayed work is waited on (step 3).
