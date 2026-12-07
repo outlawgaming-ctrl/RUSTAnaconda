@@ -473,12 +473,16 @@ pub struct Clear {
     pub color: [f32; 4],
 }
 
-/// A recorded clear of a whole depth target's stencil.
+/// A recorded clear of a whole depth target's depth, stencil or both.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct StencilClear {
+pub struct DepthStencilClear {
     /// The target, as for [`Clear::target`].
     pub target: Target,
-    /// The stencil value.
+    /// The D3D12 clear flags: 1 depth, 2 stencil.
+    pub flags: u8,
+    /// The depth value, for a clear of the depth.
+    pub depth: f32,
+    /// The stencil value, for a clear of the stencil.
     pub stencil: u8,
 }
 
@@ -556,7 +560,7 @@ pub trait Host {
     /// Applies `barrier`.
     fn barrier(&mut self, barrier: &Barrier) -> Result<(), Unresolved>;
     /// Makes `clear`.
-    fn clear_stencil(&mut self, clear: &StencilClear) -> Result<(), Unresolved>;
+    fn clear_depth_stencil(&mut self, clear: &DepthStencilClear) -> Result<(), Unresolved>;
 }
 
 /// The host of a GPU that replays nothing: every call is refused for
@@ -576,7 +580,7 @@ impl Host for Refuses {
         Err(Unresolved::Host)
     }
 
-    fn clear_stencil(&mut self, _clear: &StencilClear) -> Result<(), Unresolved> {
+    fn clear_depth_stencil(&mut self, _clear: &DepthStencilClear) -> Result<(), Unresolved> {
         Err(Unresolved::Host)
     }
 }
@@ -639,7 +643,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                     MARKED_REFUSED[slot].fetch_add(1, Ordering::Relaxed);
                     executed.draws_refused.add(Unresolved::Marked)
                 }
-                Command::ClearRenderTarget { .. } | Command::ClearStencil { .. } if marked => {
+                Command::ClearRenderTarget { .. } | Command::ClearDepthStencil { .. } if marked => {
                     executed.clears_refused.add(Unresolved::Marked)
                 }
                 Command::Dispatch { .. } | Command::DispatchIndirect { .. } if marked => {
@@ -682,17 +686,24 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                     Ok(()) => executed.clears_made += 1,
                     Err(why) => executed.clears_refused.add(why),
                 },
-                Command::ClearStencil {
+                Command::ClearDepthStencil {
                     handle,
+                    flags,
+                    depth,
                     stencil,
                     view,
                 } => match Target::bound(handle, recording.bytes(view), TargetKind::Depth)
                     .ok_or(Unresolved::TargetView)
                     .and_then(|target| {
-                        let clear = StencilClear { target, stencil };
+                        let clear = DepthStencilClear {
+                            target,
+                            flags,
+                            depth: f32::from_bits(depth),
+                            stencil,
+                        };
                         in_step(stale, [target.view.resource], clear)
                     })
-                    .and_then(|c| host.clear_stencil(&c))
+                    .and_then(|c| host.clear_depth_stencil(&c))
                 {
                     Ok(()) => executed.clears_made += 1,
                     Err(why) => executed.clears_refused.add(why),
@@ -1207,7 +1218,7 @@ mod tests {
     struct Fake {
         draws: Vec<Draw>,
         clears: Vec<Clear>,
-        stencil_clears: Vec<StencilClear>,
+        stencil_clears: Vec<DepthStencilClear>,
         barriers: Vec<Barrier>,
         /// Every call, in order: "draw", "clear" or "barrier".
         calls: Vec<&'static str>,
@@ -1232,7 +1243,7 @@ mod tests {
             self.clear_answers.get(next).copied().unwrap_or(Ok(()))
         }
 
-        fn clear_stencil(&mut self, clear: &StencilClear) -> Result<(), Unresolved> {
+        fn clear_depth_stencil(&mut self, clear: &DepthStencilClear) -> Result<(), Unresolved> {
             self.calls.push("stencil clear");
             self.stencil_clears.push(*clear);
             Ok(())
@@ -2517,15 +2528,19 @@ mod tests {
         let mut r = Recording::new();
         let depth = entry(&depth_view(), &texture_desc(DEPTH_FORMAT, 1, 1));
         let view = r.copy(&depth).unwrap();
-        r.push(Command::ClearStencil {
+        r.push(Command::ClearDepthStencil {
             handle: DEPTH,
+            flags: 2,
+            depth: 0,
             stencil: 7,
             view,
         });
         // A render target view is no depth target.
         let colour = color_entries(&mut r, 1);
-        r.push(Command::ClearStencil {
+        r.push(Command::ClearDepthStencil {
             handle: TARGET,
+            flags: 2,
+            depth: 0,
             stencil: 7,
             view: colour,
         });
@@ -2540,8 +2555,10 @@ mod tests {
         assert_eq!(made.target.view.resource, DEPTH_RESOURCE);
         // After a mark it is refused as marked.
         r.mark(1);
-        r.push(Command::ClearStencil {
+        r.push(Command::ClearDepthStencil {
             handle: DEPTH,
+            flags: 2,
+            depth: 0,
             stencil: 7,
             view,
         });

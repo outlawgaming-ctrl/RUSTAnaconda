@@ -446,12 +446,14 @@ pub enum Command {
         view: Span,
     },
     /// Slot 51 (PC slot 47), `ClearDepthStencilView(CPU handle, flags, f32
-    /// depth, u8 stencil, u32 rects, *const RECT)` in its logged form: the
-    /// stencil only, of the whole target. `view` is what the handle's
-    /// descriptor held at the call, one [`target::ENTRY_BYTES`] entry. A
-    /// clear is work, not bound state.
-    ClearStencil {
+    /// depth, u8 stencil, u32 rects, *const RECT)` of the whole target:
+    /// `flags` the D3D12 clear flags (1 depth, 2 stencil), `depth` the f32's
+    /// bits. `view` is what the handle's descriptor held at the call, one
+    /// [`target::ENTRY_BYTES`] entry. A clear is work, not bound state.
+    ClearDepthStencil {
         handle: u64,
+        flags: u8,
+        depth: u32,
         stencil: u8,
         view: Span,
     },
@@ -823,7 +825,7 @@ impl Bound {
             Command::IndexBuffer(buffer) => self.index_buffer = buffer,
             Command::RenderTargets(targets) => self.render_targets = targets,
             Command::ClearRenderTarget { .. }
-            | Command::ClearStencil { .. }
+            | Command::ClearDepthStencil { .. }
             | Command::WriteValue { .. }
             | Command::Barrier(_)
             | Command::BufferBarrier { .. }

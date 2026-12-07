@@ -1138,30 +1138,46 @@ fn clear_render_target(on: bool, this: *const List, words: Words) -> u32 {
     })
 }
 
-handler!(
-    /// Slot 51 (PC slot 47), `ClearDepthStencilView(CPU handle, flags, f32
-    /// depth, u8 stencil, u32 rects, *const RECT)`. Every call run 184
-    /// logged clears the stencil only (flag 2), of the whole target, from
-    /// one call site; only that form is served. The depth is in xmm3, unread
-    /// as the stencil-only clear writes no depth.
-    clear_depth_stencil_view,
-    clear_depth_stencil
-);
+/// Slot 51 (PC slot 47), `ClearDepthStencilView(CPU handle, flags, f32
+/// depth, u8 stencil, u32 rects, *const RECT)`: the depth comes in xmm3, so
+/// this handler takes it as an `f32` and passes its bits as the third word,
+/// where r9 is unused. Runs 184 to 194 logged the stencil (2), the depth
+/// (1) and both (3), each of the whole target.
+#[allow(clippy::too_many_arguments)]
+pub(super) extern "win64" fn clear_depth_stencil_view(
+    this: *const List,
+    handle: usize,
+    flags: usize,
+    depth: f32,
+    s0: usize,
+    s1: usize,
+    s2: usize,
+    s3: usize,
+    s4: usize,
+) -> u32 {
+    let words = [handle, flags, depth.to_bits() as usize, s0, s1, s2, s3, s4];
+    clear_depth_stencil(records(), this, words)
+}
 
-/// `D3D12_CLEAR_FLAG_STENCIL`.
-const CLEAR_STENCIL: u32 = 2;
+/// `D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL`.
+const CLEAR_DEPTH_STENCIL: u32 = 3;
 
 fn clear_depth_stencil(on: bool, this: *const List, words: Words) -> u32 {
-    let (handle, flags) = (words[0] as u64, words[1] as u32);
-    // words[2] is r9, unused: the depth goes in xmm3.
+    let (handle, flags, depth) = (words[0] as u64, words[1] as u32, words[2] as u32);
     let (stencil, rects, rect_at) = (words[3] as u8, words[4] as u32, words[5]);
     record(on, this, CLEAR_DEPTH_STENCIL_VIEW, words, |r| {
-        if handle == 0 || flags != CLEAR_STENCIL || rects != 0 || rect_at != 0 {
+        let whole = rects == 0 && rect_at == 0;
+        let flagged = flags != 0 && flags & !CLEAR_DEPTH_STENCIL == 0;
+        // D3D12 takes a depth in [0, 1] only.
+        let depth_ok = flags & 1 == 0 || (0.0..=1.0).contains(&f32::from_bits(depth));
+        if handle == 0 || !whole || !flagged || !depth_ok {
             return None;
         }
         let view = r.copy(&descriptor_entry(handle)).ok()?;
-        Some(Command::ClearStencil {
+        Some(Command::ClearDepthStencil {
             handle,
+            flags: flags as u8,
+            depth,
             stencil,
             view,
         })
@@ -2029,31 +2045,38 @@ mod tests {
     }
 
     #[test]
-    fn a_whole_target_stencil_clear_is_recorded_with_its_value() {
-        let l = list();
+    fn a_whole_target_depth_or_stencil_clear_is_recorded_with_its_values() {
         let (descriptor, entry) = viewed(TargetKind::Depth);
         let target = address(&descriptor);
-        // Run 184's form: r9 and the stencil word's upper bytes are
-        // leftovers.
-        let words = w(&[target, 2, 0xae35400, 0xbf00_0105, 0, 0]);
-        assert_eq!(clear_depth_stencil(true, l, words), S_OK);
-        let [Command::ClearStencil {
-            handle,
-            stencil: 5,
-            view,
-        }] = commands(l)[..]
-        else {
-            panic!("{:?}", commands(l));
-        };
-        assert_eq!(handle, target as u64);
-        assert_eq!(bytes(l, view), entry);
-        assert_eq!(marked(l), (0, None));
+        let one = 1f32.to_bits() as usize;
+        // Run 184's form: the stencil word's upper bytes are leftovers.
+        for (flags, depth) in [(2, 0), (1, one), (3, 0)] {
+            let l = list();
+            let words = w(&[target, flags, depth, 0xbf00_0105, 0, 0]);
+            assert_eq!(clear_depth_stencil(true, l, words), S_OK);
+            let clear = Command::ClearDepthStencil {
+                handle: target as u64,
+                flags: flags as u8,
+                depth: depth as u32,
+                stencil: 5,
+                view: match commands(l)[..] {
+                    [Command::ClearDepthStencil { view, .. }] => view,
+                    _ => panic!("{:?}", commands(l)),
+                },
+            };
+            assert_eq!(commands(l), [clear]);
+            if let Command::ClearDepthStencil { view, .. } = clear {
+                assert_eq!(bytes(l, view), entry);
+            }
+            assert_eq!(marked(l), (0, None));
+        }
         let rect = [0i32, 0, 8, 8];
+        let two = 2f32.to_bits() as usize;
         for (words, why) in [
             (w(&[0, 2, 0, 5]), "a null handle"),
-            (w(&[target, 1, 0, 5]), "depth"),
-            (w(&[target, 3, 0, 5]), "depth and stencil"),
             (w(&[target, 0, 0, 5]), "no flag"),
+            (w(&[target, 4, 0, 5]), "another flag"),
+            (w(&[target, 1, two, 5]), "a depth past 1"),
             (w(&[target, 2, 0, 5, 1, address(&rect)]), "a rectangle"),
             (w(&[target, 2, 0, 5, 0, address(&rect)]), "a stray pointer"),
         ] {
