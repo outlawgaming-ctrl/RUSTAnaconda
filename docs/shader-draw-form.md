@@ -2224,9 +2224,22 @@ compute, and drawn from what the waves exported.
    a count out of range, another slot 61 form, or a call while not
    recording still marks it. The
    `[shader]` line of each primitive shader already names what stops its
-   wave-form lowering, which ranks the instructions step 5 adds.
-2. The interpreter and the wave-form lowering run `s_barrier`,
-   `s_sendmsg(MSG_GS_ALLOC_REQ)` and `exp prim`; the group's meaning.
+   wave-form lowering. That line names only the first stop on each path
+   (the walk ends there) and also names sites that stop only for some
+   values, so it is a frontier, not the list of what is owed; the survey
+   (§10) gives the whole list.
+2. Built. The interpreter runs `s_barrier` as nothing (exact while every
+   LDS access and memory write stays refused, which a test sweeping the
+   decoder's opcodes pins), `s_sendmsg(MSG_GS_ALLOC_REQ)` as the wave's
+   allocation request (`Wave64::alloc`) and `exp prim` as an export kind
+   of its own. `anaconda_wave::mesh` gives a group's launch and meaning.
+   The wave-form lowering keeps the request in two head dwords before the
+   slots (`ALLOC_SENT`, `ALLOC`: one cannot tell no request from a request
+   with `m0` 0); a vertex or pixel entry refuses a wave that made one. The
+   launch facts `mesh::launch` assumes are counted by the host pass
+   (step 4), its first caller outside tests. Proof: compiled and unit
+   tested; the corpus program is compared lane by lane on WARP in CI. Not
+   run in the game.
 3. The compute entry and the fixed vertex entry, checked on WARP against
    the interpreter on a hand-written mesh-shaped program.
 4. The host pass: compute pipeline, waves buffer, barriers, the replay's

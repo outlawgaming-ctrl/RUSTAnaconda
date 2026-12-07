@@ -31,8 +31,9 @@
 //! ([`scalar::set_mode`]), and the 32-bit
 //! integer vector ALU (the high dword of a product and a shift and add of
 //! three sources among it), the pack of two single floats into half floats, a
-//! pixel shader's read of a flat attribute ([`input`]) and exports
-//! ([`export`]). Of single-float arithmetic ([`float`]) it runs sums,
+//! pixel shader's read of a flat attribute ([`input`]), exports
+//! ([`export`]), and a mesh group's barrier, allocation request and
+//! meaning ([`mesh`]). Of single-float arithmetic ([`float`]) it runs sums,
 //! products, the fused multiply-add, minimum, maximum and median, the
 //! roundings to a whole number, the fraction, the conversions to and from
 //! 32-bit integers and from a byte, the 16 compares, the reciprocal and
@@ -53,7 +54,7 @@
 //!
 //! The rules it runs by are public ([`access`], [`scalar`], [`vector`],
 //! [`float`], [`lanes`], [`input`], [`export`], [`memory`], [`launch`],
-//! [`jump`]): what an operand names, the opcode tables and the lane a
+//! [`jump`], [`mesh`]): what an operand names, the opcode tables and the lane a
 //! cross-lane operation reads. `anaconda-shader` lowers by them, so the
 //! shaders and their reference cannot come to differ on a rule.
 
@@ -70,6 +71,7 @@ pub mod jump;
 pub mod lanes;
 pub mod launch;
 pub mod memory;
+pub mod mesh;
 pub mod scalar;
 pub mod vector;
 
@@ -141,6 +143,8 @@ pub struct Wave64 {
     /// The image level an image sample reads, if the wave is given one
     /// (see [`image`]).
     pub image: Option<image::Image>,
+    /// M0 at the wave's allocation request, if it made one (see [`mesh`]).
+    pub alloc: Option<u32>,
     /// Each lane's barycentrics' screen derivatives, if the wave was
     /// given them (see [`Wave64::give_barycentric_derivatives`]).
     barycentric_derivatives: Option<Box<[[u32; image::DERIVATIVES]; LANES]>>,
@@ -246,6 +250,7 @@ impl Wave64 {
             launched: LANES,
             pixel_quads: false,
             image: None,
+            alloc: None,
             barycentric_derivatives: None,
             tags: BTreeMap::new(),
         }
@@ -382,6 +387,7 @@ impl Wave64 {
     /// [`vector::MASK_BIT_OF_DISABLED_LANE`],
     /// those of float arithmetic ([`float::REFUSALS`]),
     /// [`input::NOT_THE_PRIM_MASK`], [`export::REPEATED`],
+    /// [`mesh::SECOND_ALLOC`],
     /// [`memory::DESCRIPTOR`], [`memory::LOAD_POINTER`], [`memory::NOT_GIVEN`],
     /// [`jump::CODE_NOT_GIVEN`], [`scalar::FIELD_WIDTH`], and an image
     /// sample's [`image::SAMPLER_FORM`], [`image::NOT_GIVEN`],
@@ -392,7 +398,8 @@ impl Wave64 {
     /// [`jump::CALL_LITERAL`] are among those it gives.
     ///
     /// The first four, float arithmetic's and the prim mask's need an
-    /// active lane, [`export::REPEATED`] an earlier export and
+    /// active lane, [`export::REPEATED`] an earlier export,
+    /// [`mesh::SECOND_ALLOC`] an earlier request and
     /// [`scalar::FIELD_WIDTH`] a width no register of a new wave holds (a
     /// constant one is refused whatever the wave holds), so running
     /// `inst` on a new wave finds exactly the others; a scalar or lane

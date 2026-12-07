@@ -1127,9 +1127,13 @@ fn a_misaligned_tuple_writes_nothing_for_certain() {
 }
 
 #[test]
-fn interpolation_reads_m0() {
-    let (inst, name) = decoded(&[INTERP]);
-    assert!(reads_of(&inst, name).contains(&Reg::M0));
+fn interpolation_and_an_allocation_request_read_m0() {
+    /// `s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)`: it reads M0.
+    const ALLOC_REQ: u32 = 0xbf90_0009;
+    for words in [INTERP, ALLOC_REQ] {
+        let (inst, name) = decoded(&[words]);
+        assert!(reads_of(&inst, name).contains(&Reg::M0), "{name}");
+    }
 }
 
 #[test]

@@ -32,8 +32,8 @@
 use crate::container::VERTEX_INDEX;
 use crate::sample::{Traced, DESCRIPTOR_NOT_TRACED, FILTER_NOT_LOWERED, T_DWORDS};
 use crate::state::{
-    done_bit, ExportFlags, ExportSlot, Layout, Slot, Stop, EXEC, EXPORTS_DONE, LAUNCH_BUFFER,
-    LAUNCH_BUFFER_STRIDE, LAUNCH_BUFFER_VERTICES, M0, PRIM_MASK, SCC, VCC,
+    done_bit, ExportFlags, ExportSlot, Layout, Slot, Stop, ALLOC, ALLOC_SENT, EXEC, EXPORTS_DONE,
+    LAUNCH_BUFFER, LAUNCH_BUFFER_STRIDE, LAUNCH_BUFFER_VERTICES, M0, PRIM_MASK, SCC, VCC,
 };
 use crate::Cost;
 use anaconda_rdna::table::Field;
@@ -61,6 +61,7 @@ use anaconda_wave::memory::{
     LaneLoad, ScalarBase, ScalarLoad, ADD_TID, DESCRIPTOR, DWORD_BYTES, LOAD_POINTER, NOT_GIVEN,
     OOB_MODE, SELECTS_ONE, STRADDLES, SWIZZLED,
 };
+use anaconda_wave::mesh::SECOND_ALLOC;
 use anaconda_wave::scalar::{
     destination, immediate, is_64, Condition, Control, Saved, CLEAR_BIT, CLEAR_BIT_64,
     CONDITIONAL_MOVE, CONDITIONAL_MOVE_64, EXEC_OPS, EXTRACT_FIELD, FIELD_WIDTH, MOVE_CONSTANT,
@@ -608,6 +609,11 @@ impl<'a> Emitter<'a> {
             Ok(Control::Next) => {
                 successors.push(next);
                 return format!("go = {next}u;\n");
+            }
+            Ok(Control::Alloc) => {
+                successors.push(next);
+                let second = self.stop(refused(at, inst, SECOND_ALLOC));
+                return format!("if (ld({ALLOC_SENT}u) != 0u)\n{{\n{second}}}\nelse\n{{\nst({ALLOC}u, ld({M0}u));\nst({ALLOC_SENT}u, 1u);\ngo = {next}u;\n}}\n");
             }
             Ok(Control::Branch { when, dwords }) => (when, dwords),
             Err(_) => return self.not_lowered(at, inst, next, successors),

@@ -8,7 +8,7 @@
 //! time. The refusal table also holds words llvm-mc only disassembles, or
 //! refuses, and each such line says so.
 
-use crate::export::{Exported, REPEATED, SOURCES};
+use crate::export::{Exported, PRIMITIVE_FIELDS, REPEATED, SOURCES};
 use crate::input::{setup, Param, NOT_THE_PRIM_MASK};
 use crate::launch::{
     crosses, packing_difference, reads_mask_as_number, refusal_with_helpers, CROSSES_UNLAUNCHED,
@@ -19,6 +19,7 @@ use crate::memory::{
     NO_BOUND, OOB_MODE, OOB_SELECT_BITS, OOB_SELECT_SHIFT, RAW_BOUNDED, RAW_DWORDS, SELECTS_ONE,
     SELECT_MASK, SELECT_ONE, STRADDLES, STRIDE_SHIFT, SWIZZLED, SWIZZLE_ENABLE, TYPE_BITS,
 };
+use crate::mesh::{MESSAGE, SECOND_ALLOC};
 use crate::scalar::{extracted, FIELD_WIDTH, MODE_ROUND, PURE, REGISTER_BITS};
 use crate::vector::{plain, COMPARES, LANEWISE};
 use crate::{base_name, float, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES};
@@ -1093,11 +1094,10 @@ fn a_target_exported_twice_or_after_its_kinds_done_is_refused() {
 
 #[test]
 fn exports_to_targets_not_modelled_are_refused_whatever_the_wave_holds() {
-    let lines: [Line; 5] = [
+    let lines: [Line; 4] = [
         ("exp mrtz v0, off, off, off", &[0xf8000081, 0x00000000]),
         ("exp null off, off, off, off", &[0xf8000090, 0x00000000]),
         ("exp pos4 v0, off, off, off", &[0xf8000101, 0x00000000]),
-        ("exp prim v0, off, off, off", &[0xf8000141, 0x00000000]),
         (
             "exp invalid_target_10 v0, off, off, off",
             &[0xf80000a1, 0x00000000],
@@ -1118,6 +1118,53 @@ fn exports_to_targets_not_modelled_are_refused_whatever_the_wave_holds() {
     let mut wave = numbered_wave(ALL_LANES);
     run(&mut wave, &[last, ENDPGM]).unwrap();
     assert_eq!(wave.exports[&63].values[0][5], 305);
+}
+
+const EXPORT_PRIM: Line = ("exp prim v1, off, off, off done", &[0xf8000941, 0x00000001]);
+
+#[test]
+fn a_primitive_export_is_recorded_as_the_others_and_is_done_once() {
+    let exec = 0x0000_0003_8000_0001;
+    let mut wave = numbered_wave(exec);
+    run(&mut wave, &[EXPORT_PRIM, EXPORT_POS0, ENDPGM]).unwrap();
+    let prim = &wave.exports[&20];
+    assert!(prim.how.done && !prim.how.compr && !prim.how.vm);
+    assert_eq!(prim.how.enable, 1);
+    assert_eq!(prim.lanes, exec);
+    assert_eq!(
+        prim.values,
+        numbered_values(exec, [Some(1), None, None, None])
+    );
+    // Its done ends its own kind only.
+    let mut wave = numbered_wave(exec);
+    let stopped = run(&mut wave, &[EXPORT_PRIM, EXPORT_PRIM, ENDPGM]);
+    assert_eq!(refusal(stopped), REPEATED);
+}
+
+#[test]
+fn a_primitive_export_of_other_than_x_alone_is_refused_whatever_the_wave_holds() {
+    let lines: [Line; 4] = [
+        ("exp prim v1, v2, off, off", &[0xf8000143, 0x00000201]),
+        ("exp prim v1, v1, off, off compr", &[0xf8000543, 0x00000001]),
+        ("exp prim v1, off, off, off vm", &[0xf8001141, 0x00000001]),
+        ("exp prim off, off, off, off", &[0xf8000140, 0x00000000]),
+    ];
+    for line in lines {
+        let mut wave = numbered_wave(ALL_LANES);
+        assert_eq!(
+            refusal(run(&mut wave, &[line, ENDPGM])),
+            PRIMITIVE_FIELDS,
+            "{}",
+            line.0
+        );
+        assert!(wave.exports.is_empty(), "{}", line.0);
+        assert_eq!(
+            Wave64::refusal(&decoded(line)),
+            Some(PRIMITIVE_FIELDS),
+            "{}",
+            line.0
+        );
+    }
 }
 
 // --- Scalar buffer loads -----------------------------------------------------
@@ -2750,6 +2797,115 @@ fn vcc_and_exec_tests_read_all_64_bits() {
     assert_eq!(wave.sgprs[2], 1, "vccz did not branch");
 }
 
+const BARRIER: Line = ("s_barrier", &[0xbf8a0000]);
+
+#[test]
+fn a_barrier_changes_nothing_while_lds_and_stores_stay_refused() {
+    let mut wave = source_wave();
+    let before = snapshot(&wave);
+    assert_eq!(run(&mut wave, &[BARRIER, ENDPGM]), Ok(2));
+    assert!(snapshot(&wave) == before, "a barrier writes no register");
+    // The barrier is exact only while no wave can see another's LDS or
+    // memory writes (`Control::of`): these must stay refused until it is
+    // a real one.
+    let shared: [Line; 3] = [
+        ("ds_read_b32 v1, v0", &[0xd8d80000, 0x01000000]),
+        ("ds_write_b32 v0, v1", &[0xd8340000, 0x00000100]),
+        (
+            "buffer_store_dword v1, v0, s[0:3], 0 offen",
+            &[0xe0701000, 0x80000100],
+        ),
+    ];
+    for line in shared {
+        assert!(Wave64::refusal(&decoded(line)).is_some(), "{}", line.0);
+        let mut wave = source_wave();
+        assert!(run(&mut wave, &[line, ENDPGM]).is_err(), "{}", line.0);
+    }
+}
+
+/// Every opcode the decoder knows in the memory encodings, swept: each one
+/// that reaches LDS (every DS instruction but the three lane exchanges) or
+/// writes memory (a store or an atomic) must stay refused, or the barrier
+/// that runs as nothing is no longer exact.
+#[test]
+fn every_shared_access_the_decoder_knows_stays_refused_for_the_barrier() {
+    /// The lane exchanges DS runs without LDS.
+    const EXCHANGES: [&str; 3] = ["ds_swizzle_b32", "ds_permute_b32", "ds_bpermute_b32"];
+    /// (prefix, opcode bit count) of DS, MUBUF, flat/global/scratch and
+    /// MIMG; each opcode sits at bit 18.
+    const FAMILIES: [(u32, u32); 4] = [(0b110110, 8), (0b111000, 7), (0b110111, 7), (0b111100, 7)];
+    /// The flat segment field (bits 14..15): flat, scratch, global.
+    const SEGMENTS: [u32; 3] = [0, 1, 2];
+    let mut shared = 0;
+    for (prefix, bits) in FAMILIES {
+        for op in 0..1u32 << bits {
+            for segment in SEGMENTS {
+                let first = prefix << 26 | op << 18 | segment << 14;
+                let Ok((inst, _)) = decode_wave(&[first, 0, 0, 0, 0], 0, Wave::Wave64) else {
+                    continue;
+                };
+                let name = base_name(inst.info.name);
+                let lds = name.starts_with("ds_") && !EXCHANGES.contains(&name);
+                if lds || name.contains("_store") || name.contains("_atomic") {
+                    shared += 1;
+                    assert!(Wave64::refusal(&inst).is_some(), "{name} runs");
+                }
+            }
+        }
+    }
+    // The sweep reached the families, not just nothing.
+    assert!(shared > 100, "{shared} shared accesses swept");
+}
+
+const ALLOC_REQ: Line = ("s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)", &[0xbf900009]);
+/// 3 primitives and 5 vertices, as a mesh shader packs them.
+const MOV_M0_ALLOC: Line = ("s_mov_b32 m0, 0x3005", &[0xbefc03ff, 0x00003005]);
+
+#[test]
+fn an_allocation_request_records_m0_and_changes_no_register() {
+    let mut wave = source_wave();
+    run(&mut wave, &[MOV_M0_ALLOC, ENDPGM]).unwrap();
+    let before = snapshot(&wave);
+    assert_eq!(wave.alloc, None);
+    run(&mut wave, &[ALLOC_REQ, ENDPGM]).unwrap();
+    assert_eq!(wave.alloc, Some(0x3005));
+    assert!(snapshot(&wave) == before, "a request writes no register");
+    assert_eq!(Wave64::refusal(&decoded(ALLOC_REQ)), None);
+}
+
+#[test]
+fn a_second_allocation_request_in_a_wave_is_refused() {
+    let mut wave = Wave64::new();
+    wave.m0 = 7;
+    let stopped = run(&mut wave, &[ALLOC_REQ, MOV_M0_ALLOC, ALLOC_REQ, ENDPGM]);
+    assert!(
+        matches!(stopped, Err(Error::Refused { offset: 3, refusal, .. }) if refusal == SECOND_ALLOC),
+        "{stopped:?}"
+    );
+    assert_eq!(wave.alloc, Some(7), "the first request is kept");
+}
+
+#[test]
+fn every_other_message_is_refused_whatever_the_wave_holds() {
+    let lines: [Line; 3] = [
+        ("s_sendmsg sendmsg(MSG_INTERRUPT)", &[0xbf900001]),
+        ("s_sendmsg sendmsg(MSG_GS_DONE, GS_OP_NOP)", &[0xbf900003]),
+        // The request's message with a stream set.
+        ("s_sendmsg sendmsg(9, 0, 1)", &[0xbf900109]),
+    ];
+    for line in lines {
+        let mut wave = Wave64::new();
+        assert_eq!(
+            refusal(run(&mut wave, &[line, ENDPGM])),
+            MESSAGE,
+            "{}",
+            line.0
+        );
+        assert_eq!(wave.alloc, None, "{}", line.0);
+        assert_eq!(Wave64::refusal(&decoded(line)), Some(MESSAGE), "{}", line.0);
+    }
+}
+
 // --- Whole instructions ----------------------------------------------------
 
 const ADD_CO_OVER_ITS_SOURCE: Line = ("v_add_co_u32 v0, s[4:5], s4, v0", &[0xd70f0400, 0x00020004]);
@@ -3528,7 +3684,7 @@ fn the_first_lane_to_refuse_names_the_stop() {
 fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
     let misaligned = Refusal::Unestablished("a misaligned SGPR tuple");
     let dpp16_source_mods = Refusal::Modifier("DPP16 source neg or abs");
-    let cases: [(Line, Refusal); 36] = [
+    let cases: [(Line, Refusal); 35] = [
         (("v_exp_f32_e32 v0, v1", &[0x7e004b01]), Refusal::Opcode),
         // Hardware register writes: a single-float round mode other than
         // nearest even, MODE bits past 7, another register, and the
@@ -3559,7 +3715,6 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
             Refusal::Operand,
         ),
         (("s_brev_b32 s0, s1", &[0xbe800b01]), Refusal::Opcode),
-        (("s_barrier", &[0xbf8a0000]), Refusal::Opcode),
         (
             ("ds_read_b32 v1, v0", &[0xd8d80000, 0x01000000]),
             Refusal::Opcode,
@@ -4794,7 +4949,7 @@ const QUARTER: u32 = 0x3e80_0000;
 
 #[test]
 fn a_position_parameter_and_colour_mean_what_the_host_draws() {
-    use crate::export::{meaning, ColourFormat as F, Output, FIELDS};
+    use crate::export::{meaning, ColourFormat as F, Output, FIELDS, PRIMITIVE};
     let pos0 = made_export(12, 0xf, false, false, 1, [ONE, TWO, HALF, QUARTER]);
     assert_eq!(
         meaning(&pos0, 0, F::R32),
@@ -4819,6 +4974,11 @@ fn a_position_parameter_and_colour_mean_what_the_host_draws() {
     );
     let param = made_export(33, 0b0011, true, false, 1, [1, 1, 3, 3]);
     assert_eq!(meaning(&param, 0, F::R32), Err(FIELDS));
+    // A primitive is the group's, active or not.
+    for lanes in [0, 1] {
+        let prim = made_export(20, 1, false, false, lanes, [5, 0, 0, 0]);
+        assert_eq!(meaning(&prim, 0, F::R32), Err(PRIMITIVE));
+    }
 
     // Each format puts its dwords in its channels.
     let mrt = |enable, compr, values| made_export(2, enable, compr, false, 1, values);

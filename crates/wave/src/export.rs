@@ -1,8 +1,9 @@
 //! What a vertex or pixel shader's wave hands on: its exports.
 //!
 //! `exp` sends up to four dwords per lane to a target: a colour (`mrt0`
-//! ..`mrt7`), a position (`pos0`..`pos3`) or a parameter the pixel shaders
-//! interpolate (`param0`..`param31`). What the hardware makes of the
+//! ..`mrt7`), a position (`pos0`..`pos3`), a parameter the pixel shaders
+//! interpolate (`param0`..`param31`) or a mesh shader's primitive (`prim`,
+//! one dword, read by [`mesh`](crate::mesh)). What the hardware makes of the
 //! dwords (two half floats each with `compr`, the valid mask with `vm`) is
 //! the consumer's to establish, so an export is recorded as the
 //! instruction gives it: its fields, the lanes active and each source's
@@ -12,13 +13,15 @@ use crate::access::vgpr;
 use crate::{Refusal, Wave64, LANES};
 use anaconda_rdna::{
     Export, Instruction, Modifiers, Value, EXP_MRT_LAST, EXP_PARAM_FIRST, EXP_PARAM_LAST,
-    EXP_POS_FIRST,
+    EXP_POS_FIRST, EXP_PRIM,
 };
 
 /// Sources of an export.
 pub const SOURCES: usize = 4;
 /// Position targets: `pos0`..`pos3`.
 const POSITIONS: u8 = 4;
+/// The one channel a primitive export enables: x.
+const PRIMITIVE_ENABLE: u8 = 1;
 
 /// What the interpreter gives an export to a target already exported, or
 /// one after the `done` export of its kind: what the hardware does then
@@ -26,6 +29,12 @@ const POSITIONS: u8 = 4;
 pub const REPEATED: Refusal = Refusal::Unestablished(
     "a second export to one target, or one after the done export of its kind",
 );
+
+/// What the interpreter gives a primitive export that enables a channel
+/// other than x, or no channel, or has `compr` or `vm`: what the hardware
+/// makes of those is not established.
+pub const PRIMITIVE_FIELDS: Refusal =
+    Refusal::Unestablished("a primitive export of other than its x channel alone");
 
 /// The kinds of export target; `done` ends the exports of one kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,16 +45,19 @@ pub enum Kind {
     Position,
     /// `param0`..`param31`.
     Parameter,
+    /// `prim`.
+    Primitive,
 }
 
 impl Kind {
     /// The kind of export target `target`; `None` for the targets not
-    /// modelled (`mrtz`, `null`, `pos4`, `prim` and those with no name).
+    /// modelled (`mrtz`, `null`, `pos4` and those with no name).
     pub fn of(target: u8) -> Option<Kind> {
         match target {
             0..=EXP_MRT_LAST => Some(Kind::Colour),
             t if (EXP_POS_FIRST..EXP_POS_FIRST + POSITIONS).contains(&t) => Some(Kind::Position),
             EXP_PARAM_FIRST..=EXP_PARAM_LAST => Some(Kind::Parameter),
+            EXP_PRIM => Some(Kind::Primitive),
             _ => None,
         }
     }
@@ -71,6 +83,9 @@ impl Plan {
             return Err(Refusal::Opcode);
         };
         let kind = Kind::of(how.target).ok_or(Refusal::Operand)?;
+        if kind == Kind::Primitive && (how.compr || how.vm || how.enable != PRIMITIVE_ENABLE) {
+            return Err(PRIMITIVE_FIELDS);
+        }
         if inst.operands.len() != SOURCES {
             return Err(Refusal::Operand);
         }
@@ -209,6 +224,10 @@ pub const FORMAT: Refusal = Refusal::Unestablished("a colour export format not s
 /// outside the format, no channel at all, or a position missing one.
 pub const FIELDS: Refusal =
     Refusal::Unestablished("export fields its format or target kind does not take");
+/// What it gives a primitive export: its meaning is the mesh group's,
+/// read by [`mesh::assemble`](crate::mesh::assemble), not one lane's.
+pub const PRIMITIVE: Refusal =
+    Refusal::Unestablished("a primitive export read as one lane's output");
 /// What it gives a lane not active at a position or parameter export, or
 /// at a colour export without `vm`.
 pub const INACTIVE: Refusal =
@@ -231,13 +250,15 @@ pub enum Output {
 /// What lane `lane` hands on through `exported`, a colour export read by
 /// `format` (ignored for the other kinds). Only `pos0` of the positions is
 /// a position the host draws with: the others (point size, layer, clip
-/// distances) are refused until they are needed.
+/// distances) are refused until they are needed. A primitive is refused
+/// ([`PRIMITIVE`]): it is the group's, not the lane's.
 pub fn meaning(exported: &Exported, lane: usize, format: ColourFormat) -> Result<Output, Refusal> {
     let how = exported.how;
     let active = exported.lanes >> lane & 1 == 1;
     let value = |source: usize| exported.values[source][lane];
     let enabled = |source: usize| how.enable >> source & 1 == 1;
     match Kind::of(how.target).ok_or(Refusal::Operand)? {
+        Kind::Primitive => Err(PRIMITIVE),
         Kind::Colour if !active => how.vm.then_some(Output::Discard).ok_or(INACTIVE),
         _ if !active => Err(INACTIVE),
         Kind::Position if how.target != EXP_POS_FIRST => Err(FIELDS),
