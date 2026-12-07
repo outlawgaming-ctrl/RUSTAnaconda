@@ -422,18 +422,17 @@ uint channel_bits(uint word, uint sub, uint bytes)
     return bytes == 1u ? bits8 : bytes == 2u ? bits16 : word;
 }
 
-// One lane's typed load (anaconda_wave::memory, Wave64::typed_read and
-// typed_element): the element of format `facts` at byte `offset` (a
-// pair), of record `index` when `indexed`, through the descriptor at SGPR
-// `first`, its dwords by the channel selects `selects` into `result`.
-// Gives 0, or the first TYPED_ code that applies: an out-of-range element
-// gives 0s, or TYPED_SELECTS_ONE when `selects_one`.
-uint typed_lane(uint first, uint facts, bool indexed, uint index, uint2 offset, uint4 selects,
-    bool selects_one, out uint4 result)
+// How typed_at finds an element past a raw descriptor's bound.
+static const uint RANGE_NOT_GIVEN = 3u;
+
+// The typed element of `bytes` bytes at byte `offset` (a pair), of record
+// `index` when `indexed`, through the descriptor at SGPR `first`: its
+// address as xy, and z RANGE_IN, RANGE_OUT or RANGE_STRADDLES when
+// indexed (anaconda_wave::memory::Indexed::element), RANGE_IN or
+// RANGE_NOT_GIVEN past a raw bound (Buffer::bytes_at). A typed load and a
+// typed store both place an element by this.
+uint3 typed_at(uint first, uint bytes, bool indexed, uint index, uint2 offset)
 {
-    result = uint4(0u, 0u, 0u, 0u);
-    uint size = typed_channel_bytes(facts);
-    uint bytes = size * typed_channels(facts);
     uint high = ld(first + 1u);
     uint stride = (high >> STRIDE_SHIFT) & STRIDE_BITS;
     uint records = ld(first + 2u);
@@ -448,21 +447,36 @@ uint typed_lane(uint first, uint facts, bool indexed, uint index, uint2 offset, 
     uint2 element = indexed
         ? byte_address(uint2(ld(first), high & BASE_HIGH), add_pair(times_stride(index, stride), offset.x) + uint2(0u, offset.y))
         : byte_address(raw.xy, offset);
-    if (indexed)
+    uint range = !indexed ? (buffer_holds(raw, offset, bytes) ? RANGE_IN : RANGE_NOT_GIVEN)
+        : straddles ? RANGE_STRADDLES : out_of_range ? RANGE_OUT : RANGE_IN;
+    return uint3(element, range);
+}
+
+// One lane's typed load (anaconda_wave::memory, Wave64::typed_read and
+// typed_element): the element of format `facts` at byte `offset` (a
+// pair), of record `index` when `indexed`, through the descriptor at SGPR
+// `first`, its dwords by the channel selects `selects` into `result`.
+// Gives 0, or the first TYPED_ code that applies: an out-of-range element
+// gives 0s, or TYPED_SELECTS_ONE when `selects_one`.
+uint typed_lane(uint first, uint facts, bool indexed, uint index, uint2 offset, uint4 selects,
+    bool selects_one, out uint4 result)
+{
+    result = uint4(0u, 0u, 0u, 0u);
+    uint size = typed_channel_bytes(facts);
+    uint3 placed = typed_at(first, size * typed_channels(facts), indexed, index, offset);
+    if (placed.z == RANGE_STRADDLES)
     {
-        if (straddles)
-        {
-            return TYPED_STRADDLES;
-        }
-        if (out_of_range)
-        {
-            return selects_one ? TYPED_SELECTS_ONE : 0u;
-        }
+        return TYPED_STRADDLES;
     }
-    else if (!buffer_holds(raw, offset, bytes))
+    if (placed.z == RANGE_OUT)
+    {
+        return selects_one ? TYPED_SELECTS_ONE : 0u;
+    }
+    if (placed.z == RANGE_NOT_GIVEN)
     {
         return TYPED_NOT_GIVEN;
     }
+    uint2 element = placed.xy;
     if ((element.x & (size - 1u)) != 0u)
     {
         return TYPED_UNALIGNED;

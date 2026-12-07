@@ -214,3 +214,111 @@ fn the_compute_entry_launches_each_group_as_compute_launch_does() {
         .unwrap();
     assert!(!unnamed.contains("+ lane, lane);"));
 }
+
+/// `buffer_store_dword v4, off, s[0:3], s4 offset:8`: the plain form.
+const STORE_PLAIN_S4: [u32; 2] = [0xe070_0008, 0x0400_0400];
+/// `buffer_atomic_add v4, off, s[0:3], s4 glc`.
+const ADD_PLAIN_S4_GLC: [u32; 2] = [0xe0c8_4000, 0x0400_0400];
+/// `buffer_store_dword v4, v1, s[0:3], s4 idxen`.
+const STORE_IDX_S4: [u32; 2] = [0xe070_2000, 0x0400_0401];
+/// `buffer_store_format_xyzw v[4:7], v1, s[0:3], 0 idxen`.
+const STORE_FORMAT_IDX: [u32; 2] = [0xe01c_2000, 0x8000_0401];
+/// `buffer_store_format_x v4, off, s[0:3], s4`.
+const STORE_FORMAT_PLAIN_S4: [u32; 2] = [0xe010_0000, 0x0400_0400];
+/// `tbuffer_store_format_xy v[4:5], v1, s[0:3], 0
+/// format:[BUF_FMT_8_8_UNORM] offen`.
+const TSTORE_8_8_UNORM: [u32; 2] = [0xe875_1000, 0x8000_0401];
+
+#[test]
+fn an_sgpr_offset_is_added_and_its_range_agreement_checked_last() {
+    use anaconda_wave::memory::SOFFSET_RANGE;
+    let raw = lower_compute(&program(&STORE_PLAIN_S4), STEP_LIMIT);
+    assert_eq!(refusals(&raw), [DESCRIPTOR, NOT_GIVEN, SOFFSET_RANGE]);
+    let own = own_text(&raw);
+    // No address VGPR: the offset is the instruction's, then s4's.
+    for line in [
+        "uint2 offset = add_pair(uint2(0u, 0u), 8u);",
+        "offset = add_pair(offset, ld(4u));",
+        "buffer_holds(base, at, DWORD_BYTES) == buffer_holds(base, unshifted, DWORD_BYTES)",
+        "refuse = 3u;",
+    ] {
+        assert!(own.contains(line), "{line}\n{own}");
+    }
+    let indexed = lower_compute(&program(&STORE_IDX_S4), STEP_LIMIT);
+    assert_eq!(
+        refusals(&indexed),
+        [
+            DESCRIPTOR,
+            SWIZZLED,
+            ADD_TID,
+            OOB_MODE,
+            NOT_GIVEN,
+            STRADDLES,
+            SOFFSET_RANGE
+        ]
+    );
+    assert!(own_text(&indexed).contains(").z == indexed_at(0u, "));
+    // An atomic's return is refused before the offset's agreement.
+    let returned = lower_compute(&program(&ADD_PLAIN_S4_GLC), STEP_LIMIT);
+    assert_eq!(
+        refusals(&returned),
+        [DESCRIPTOR, NOT_GIVEN, ATOMIC_RETURN, SOFFSET_RANGE]
+    );
+    assert!(own_text(&returned).contains("uint2 at = offset;\nlane_result[lane] = memory_add("));
+    // With no SGPR offset the text is as it was.
+    let plain = lower_compute(&program(&STORE_X2), STEP_LIMIT);
+    assert!(!own_text(&plain).contains("unshifted"));
+}
+
+#[test]
+fn a_typed_store_checks_every_lane_before_it_writes_and_adds_its_helpers_once() {
+    use crate::emit::typed_facts;
+    use anaconda_wave::memory::{
+        Typed, ELEMENT_STRADDLES, FORMAT, HALF_NAN, SELECTS_ONE, SOFFSET_RANGE, STORE_VALUE,
+        UNALIGNED,
+    };
+    use anaconda_wave::store::{STORE_CHANNELS, STORE_SELECT};
+    let lanes = [
+        UNALIGNED,
+        NOT_GIVEN,
+        HALF_NAN,
+        SELECTS_ONE,
+        ELEMENT_STRADDLES,
+        SOFFSET_RANGE,
+        STORE_VALUE,
+    ];
+    let words = [STORE_FORMAT_IDX, STORE_FORMAT_IDX, STORE_FORMAT_PLAIN_S4].concat();
+    let lowered = lower_compute(&program(&words), STEP_LIMIT);
+    let indexed = [DESCRIPTOR, SWIZZLED, ADD_TID, OOB_MODE];
+    let checks = [FORMAT, STORE_CHANNELS, STORE_SELECT];
+    let raw = [&[DESCRIPTOR][..], &checks, &lanes].concat();
+    let indexed = [&indexed[..], &checks, &lanes].concat();
+    assert_eq!(refusals(&lowered), [&indexed[..], &indexed, &raw].concat());
+    let own = own_text(&lowered);
+    assert_eq!(own.matches("uint typed_store(").count(), 1, "{own}");
+    assert_eq!(own.matches("uint half_candidate(").count(), 1);
+    // Its lanes' codes follow the select refusal: 7 indexed, 4 raw.
+    assert!(own.contains("refused = 7u + got;"), "{own}");
+    assert!(own.contains("refused = 4u + got;"));
+    assert!(own.contains("count > 4u ? 6u : in_order ? 0u : 7u"));
+    assert!(own.contains("count > 1u ? 3u : in_order ? 0u : 4u"));
+    // The checks run first, the writes after, each lane through the same
+    // function.
+    let checking = own.find(", false);\n").unwrap();
+    let writing = own.find(", true);\n").unwrap();
+    assert!(checking < writing);
+    assert!(own.contains("add_pair(uint2(0u, 0u), 0u), ld(4u), uint4("));
+    assert_eq!(lowered.approximations().len(), 3, "the lane order");
+    // The MTBUF format is the instruction's, a constant.
+    let mtbuf = lower_compute(&program(&TSTORE_8_8_UNORM), STEP_LIMIT);
+    let facts = typed_facts(Typed::of(14).unwrap());
+    assert!(own_text(&mtbuf).contains(&format!("uint facts = {facts}u;")));
+    // The bytes merge into their dword where the regions are written.
+    assert!(lowered
+        .hlsl
+        .contains("void memory_merge(uint2 place, uint value, uint mask)"));
+    // Every other form stops at it.
+    let wave = lower(&program(&STORE_FORMAT_IDX), STEP_LIMIT);
+    assert_eq!(refusals(&wave)[0], READ_ONLY);
+    assert!(!own_text(&wave).contains("typed_store("));
+}

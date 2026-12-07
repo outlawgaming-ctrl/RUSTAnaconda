@@ -18,15 +18,15 @@ use crate::memory::{
     widened, Memory, ADD_TID, ADD_TID_ENABLE, DESCRIPTOR, DWORD_BYTES, ELEMENT_STRADDLES, FORMAT,
     FORMAT_SHIFT, HALF_NAN, LOAD_POINTER, NOT_GIVEN, NO_BOUND, OOB_MODE, OOB_SELECT_BITS,
     OOB_SELECT_SHIFT, RAW_BOUNDED, RAW_DWORDS, SELECT, SELECTS_ONE, SELECT_BITS, SELECT_MASK,
-    SELECT_ONE, SELECT_X, SELECT_ZERO, STRADDLES, STRIDE_SHIFT, SWIZZLED, SWIZZLE_ENABLE,
-    TYPED_FIELDS, TYPED_FORMATS, TYPE_BITS, UNALIGNED,
+    SELECT_ONE, SELECT_X, SELECT_ZERO, SOFFSET_RANGE, STORE_VALUE, STRADDLES, STRIDE_SHIFT,
+    SWIZZLED, SWIZZLE_ENABLE, TYPED_FIELDS, TYPED_FORMATS, TYPE_BITS, UNALIGNED,
 };
 use crate::mesh::{MESSAGE, SECOND_ALLOC};
 use crate::scalar::{
     extracted, extracted_signed, COUNTER_WAITS, FIELD_WIDTH, MODE_ROUND, PURE, REGISTER_BITS,
     SIGNED_FIELD_END,
 };
-use crate::store::{ATOMIC_RETURN, READ_ONLY, SHARED_BARRIER};
+use crate::store::{ATOMIC_RETURN, READ_ONLY, SHARED_BARRIER, STORE_CHANNELS, STORE_SELECT};
 use crate::vector::{plain, COMPARES, LANEWISE};
 use crate::{base_name, float, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES};
 use anaconda_rdna::{decode_wave, ErrorKind, Instruction, Modifiers, Wave};
@@ -5568,10 +5568,10 @@ fn typed_forms_not_run_are_refused_whatever_the_wave_holds() {
         ),
         (
             (
-                "tbuffer_store_format_x v4, v1, s[0:3], 0 format:[BUF_FMT_32_FLOAT] offen",
-                &[0xe8b41000, 0x80000401],
+                "tbuffer_store_format_x v4, v1, s[0:3], 0 format:[BUF_FMT_8_USCALED] offen",
+                &[0xe81c1000, 0x80000401],
             ),
-            Refusal::Opcode,
+            FORMAT,
         ),
     ];
     for (line, want) in cases {
@@ -6962,8 +6962,8 @@ fn write_forms_not_run_are_refused_whatever_the_wave_holds() {
         ),
         (
             (
-                "buffer_store_dword v4, v1, s[0:3], s4 offen",
-                &[0xe0701000, 0x04000401],
+                "buffer_store_dword v4, v1, s[0:3], 1 offen",
+                &[0xe0701000, 0x81000401],
             ),
             Refusal::Operand,
         ),
@@ -6997,4 +6997,488 @@ fn write_forms_not_run_are_refused_whatever_the_wave_holds() {
         assert!((snapshot(&wave), low_vgprs(&wave)) == before, "{}", line.0);
         assert_eq!(Wave64::refusal(&decoded(line)), Some(want), "{}", line.0);
     }
+}
+
+// --- Store forms (compute replay plan S) ---------------------------------------
+
+/// The plain form: no address VGPR, every lane at the instruction's offset.
+const STORE_PLAIN_X4_16: Line = (
+    "buffer_store_dwordx4 v[4:7], off, s[0:3], 0 offset:16",
+    &[0xe0780010, 0x80000400],
+);
+const STORE_PLAIN_S4_8: Line = (
+    "buffer_store_dword v4, off, s[0:3], s4 offset:8",
+    &[0xe0700008, 0x04000400],
+);
+const ATOMIC_ADD_PLAIN_S4: Line = (
+    "buffer_atomic_add v4, off, s[0:3], s4 glc",
+    &[0xe0c84000, 0x04000400],
+);
+const STORE_S4: Line = (
+    "buffer_store_dword v4, v1, s[0:3], s4 offen",
+    &[0xe0701000, 0x04000401],
+);
+const STORE_IDX_S4: Line = (
+    "buffer_store_dword v4, v1, s[0:3], s4 idxen",
+    &[0xe0702000, 0x04000401],
+);
+
+#[test]
+fn a_plain_store_writes_at_the_instruction_and_sgpr_offsets() {
+    // Every lane writes dwords 4..8, the last lane last.
+    let mut wave = store_data_wave(|_| UNTOUCHED);
+    run(&mut wave, &[STORE_PLAIN_X4_16, ENDPGM]).unwrap();
+    let written = (0..4).map(|i| (4 + u32::from(i), store_data(63, i)));
+    assert_eq!(wave.memory.dwords, memory_with(written));
+    assert_eq!(wave.lane_order_chosen, 1, "the lanes meet");
+    assert_eq!(
+        Wave64::refusal(&decoded(STORE_PLAIN_X4_16)),
+        Some(READ_ONLY)
+    );
+    assert_eq!(Wave64::writable_refusal(&decoded(STORE_PLAIN_X4_16)), None);
+
+    // s4 = 32 and offset:8: byte 40, dword 10.
+    let mut wave = store_data_wave(|_| UNTOUCHED);
+    wave.sgprs[4] = 32;
+    run(&mut wave, &[STORE_PLAIN_S4_8, ENDPGM]).unwrap();
+    assert_eq!(wave.memory.dwords, memory_with([(10, store_data(63, 0))]));
+
+    // With offen, s4 = 4 adds to each lane's 16 * l: dword 4l + 1.
+    let mut wave = store_data_wave(|l| 16 * l as u32);
+    wave.sgprs[4] = 4;
+    run(&mut wave, &[STORE_S4, ENDPGM]).unwrap();
+    let written = SOME.map(|l| (4 * l as u32 + 1, store_data(l, 0)));
+    assert_eq!(wave.memory.dwords, memory_with(written));
+    assert_eq!(wave.lane_order_chosen, 0);
+
+    // With idxen, s4 = 8 is a byte of the record: dword 4 * index + 2;
+    // lane 63's record 8 is past the last (OOB_SELECT 1) and dropped.
+    let mut wave = indexed_store_wave(RECORD, 1, |_| 0);
+    wave.sgprs[4] = 8;
+    run(&mut wave, &[STORE_IDX_S4, ENDPGM]).unwrap();
+    let written = [(0, 0), (5, 4), (32, RECORDS - 1)]
+        .map(|(l, index)| (RECORD / 4 * index + 2, store_data(l, 0)));
+    assert_eq!(wave.memory.dwords, memory_with(written));
+}
+
+#[test]
+fn a_plain_atomic_returns_each_lanes_dword_as_it_was() {
+    // s4 = 12: every lane adds its data to dword 3, lowest lane first,
+    // and gets the dword as it was before its own add.
+    let mut wave = store_data_wave(|_| UNTOUCHED);
+    wave.sgprs[4] = 12;
+    run(&mut wave, &[ATOMIC_ADD_PLAIN_S4, ENDPGM]).unwrap();
+    let mut sum = 0x5003;
+    for l in SOME {
+        assert_eq!(wave.vgpr(4, l), sum, "lane {l}");
+        sum += store_data(l, 0);
+    }
+    assert_eq!(wave.memory.dwords, memory_with([(3, sum)]));
+    assert_eq!(wave.lane_order_chosen, 1);
+}
+
+#[test]
+fn an_sgpr_offset_is_refused_where_the_range_check_would_read_it() {
+    // A raw bound of 1024 bytes: lane 63's dword at 16 * 63 is in range,
+    // and with s4 = 16 past it, so the place depends on the check.
+    let bounded = |soffset| {
+        let mut wave = store_data_wave(|l| 16 * l as u32);
+        let high = (MEMORY_BASE >> u32::BITS) as u32;
+        let words = [MEMORY_BASE as u32, high, 16 * 64, RAW_BOUNDED, soffset];
+        wave.sgprs[..5].copy_from_slice(&words);
+        wave
+    };
+    let mut wave = bounded(16);
+    let before = (snapshot(&wave), low_vgprs(&wave));
+    assert_eq!(refusal(run(&mut wave, &[STORE_S4, ENDPGM])), SOFFSET_RANGE);
+    assert_eq!(wave.memory.dwords, memory_with([]));
+    assert!((snapshot(&wave), low_vgprs(&wave)) == before);
+    // With s4 = 12 both ways are in range: dword 4l + 3.
+    let mut wave = bounded(12);
+    run(&mut wave, &[STORE_S4, ENDPGM]).unwrap();
+    let written = SOME.map(|l| (4 * l as u32 + 3, store_data(l, 0)));
+    assert_eq!(wave.memory.dwords, memory_with(written));
+
+    // OOB_SELECT 0 checks the offset against the stride: s4 = 16 makes
+    // every in-range record's dword out of range, but only if counted.
+    let mut wave = indexed_store_wave(RECORD, 0, |_| 0);
+    wave.sgprs[4] = RECORD;
+    assert_eq!(
+        refusal(run(&mut wave, &[STORE_IDX_S4, ENDPGM])),
+        SOFFSET_RANGE
+    );
+    assert_eq!(wave.memory.dwords, memory_with([]));
+}
+
+#[test]
+fn a_load_keeps_refusing_the_plain_form_and_an_sgpr_offset() {
+    let cases: [(Line, Refusal); 2] = [
+        (
+            (
+                "buffer_load_dword v4, off, s[0:3], 0",
+                &[0xe0300000, 0x80000400],
+            ),
+            Refusal::Modifier("offen"),
+        ),
+        (
+            (
+                "buffer_load_dword v4, v1, s[0:3], s4 offen",
+                &[0xe0301000, 0x04000401],
+            ),
+            Refusal::Operand,
+        ),
+    ];
+    for (line, want) in cases {
+        let mut wave = lane_load_wave(|_| 0);
+        wave.sgprs[4] = 0;
+        let before = (snapshot(&wave), low_vgprs(&wave));
+        assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), want, "{}", line.0);
+        assert!((snapshot(&wave), low_vgprs(&wave)) == before, "{}", line.0);
+        let inst = decoded(line);
+        assert_eq!(Wave64::refusal(&inst), Some(want), "{}", line.0);
+        assert_eq!(Wave64::writable_refusal(&inst), Some(want), "{}", line.0);
+    }
+}
+
+const STORE_FORMAT_X: Line = (
+    "buffer_store_format_x v4, v1, s[0:3], 0 offen",
+    &[0xe0101000, 0x80000401],
+);
+const STORE_FORMAT_XY: Line = (
+    "buffer_store_format_xy v[4:5], v1, s[0:3], 0 offen",
+    &[0xe0141000, 0x80000401],
+);
+const STORE_FORMAT_XYZ: Line = (
+    "buffer_store_format_xyz v[4:6], v1, s[0:3], 0 offen",
+    &[0xe0181000, 0x80000401],
+);
+const STORE_FORMAT_XYZW: Line = (
+    "buffer_store_format_xyzw v[4:7], v1, s[0:3], 0 offen",
+    &[0xe01c1000, 0x80000401],
+);
+const STORE_FORMAT_PLAIN_S4: Line = (
+    "buffer_store_format_xyzw v[4:7], off, s[0:3], s4 offset:4",
+    &[0xe01c0004, 0x04000400],
+);
+const STORE_FORMAT_IDX: Line = (
+    "buffer_store_format_xyzw v[4:7], v1, s[0:3], 0 idxen",
+    &[0xe01c2000, 0x80000401],
+);
+/// The format the instruction names, not the descriptor's.
+const TSTORE_8_8_UNORM: Line = (
+    "tbuffer_store_format_xy v[4:5], v1, s[0:3], 0 format:[BUF_FMT_8_8_UNORM] offen",
+    &[0xe8751000, 0x80000401],
+);
+
+/// [`store_wave`] with lane 5 alone active at byte `offset`, word 3 typed
+/// by `format` with the selects x, y, z, w, and v4..v8 of every lane
+/// `data`.
+fn typed_store_wave(format: u32, offset: u32, data: [u32; 4]) -> Wave64 {
+    let mut wave = store_wave(|_| offset);
+    wave.exec = 1 << 5;
+    wave.sgprs[3] = RAW_DWORDS & !TYPED_FIELDS | typed_fields(format, XYZW);
+    for (reg, value) in (4..).zip(data) {
+        fill(&mut wave, reg, |_| value);
+    }
+    wave
+}
+
+/// The single float nearest `value`.
+fn single(value: f64) -> u32 {
+    (value as f32).to_bits()
+}
+
+/// One typed store: (store, format, byte, data, dwords written).
+type TypedStoreCase = (Line, u32, u32, [u32; 4], &'static [(u32, u32)]);
+
+/// Typed stores of every number format and channel size, each worked out
+/// by hand: the bits whose typed load gives the data back.
+const TYPED_STORE_CASES: [TypedStoreCase; 12] = [
+    (
+        STORE_FORMAT_XYZW,
+        FORMAT_32_32_32_32_UINT,
+        0,
+        [1, 2, 3, 4],
+        &[(0, 1), (1, 2), (2, 3), (3, 4)],
+    ),
+    (
+        STORE_FORMAT_XYZ,
+        74,
+        4,
+        [FLOAT_ONE, FLOAT_MINUS_ONE, 0x7f80_0000, 0],
+        &[(1, FLOAT_ONE), (2, FLOAT_MINUS_ONE), (3, 0x7f80_0000)],
+    ),
+    // 16_FLOAT 1.0 in the high half of dword 1.
+    (
+        STORE_FORMAT_X,
+        13,
+        6,
+        [FLOAT_ONE, 0, 0, 0],
+        &[(1, 0x3c00_5001)],
+    ),
+    // 8_SINT -2 in byte 1.
+    (
+        STORE_FORMAT_X,
+        6,
+        1,
+        [0xffff_fffe, 0, 0, 0],
+        &[(0, 0x0000_fe00)],
+    ),
+    // 16_16_FLOAT: 2^-24, the least subnormal half, and -infinity.
+    (
+        STORE_FORMAT_XY,
+        29,
+        12,
+        [0x3380_0000, 0xff80_0000, 0, 0],
+        &[(3, 0xfc00_0001)],
+    ),
+    (
+        STORE_FORMAT_XY,
+        27,
+        16,
+        [0xffff, 0, 0, 0],
+        &[(4, 0x0000_ffff)],
+    ),
+    (
+        STORE_FORMAT_XYZW,
+        60,
+        20,
+        [1, 2, 3, 0xff],
+        &[(5, 0xff03_0201)],
+    ),
+    (
+        STORE_FORMAT_XY,
+        63,
+        24,
+        [u32::MAX, 7, 0, 0],
+        &[(6, u32::MAX), (7, 7)],
+    ),
+    // 8_SNORM -1.0 (-127) in byte 3.
+    (
+        STORE_FORMAT_X,
+        2,
+        3,
+        [FLOAT_MINUS_ONE, 0, 0, 0],
+        &[(0, 0x8100_5000)],
+    ),
+    // 16_16_SNORM -1.0 (-32767), and 0.
+    (
+        STORE_FORMAT_XY,
+        24,
+        8,
+        [FLOAT_MINUS_ONE, 0, 0, 0],
+        &[(2, 0x0000_8001)],
+    ),
+    // Partial: xyzw into 32_UINT writes x alone, xyz into 8_8_UNORM x
+    // and y.
+    (
+        STORE_FORMAT_XYZW,
+        FORMAT_32_UINT,
+        0,
+        [9, 8, 7, 6],
+        &[(0, 9)],
+    ),
+    (
+        STORE_FORMAT_XYZ,
+        14,
+        2,
+        [FLOAT_ONE, 0, 123, 0],
+        &[(0, 0x00ff_5000)],
+    ),
+];
+
+#[test]
+fn a_typed_store_writes_its_formats_channels_and_keeps_the_other_bytes() {
+    // Normalized quotients are not constants: 8_8_8_8_UNORM 0, 1.0,
+    // 128/255 and 1/255, and 16_16_SNORM 1/32767 and -1/32767.
+    let unorm = [0, FLOAT_ONE, single(128.0 / 255.0), single(1.0 / 255.0)];
+    let snorm = [single(1.0 / 32767.0), single(-1.0 / 32767.0), 0, 0];
+    let quotients: [TypedStoreCase; 2] = [
+        (STORE_FORMAT_XYZW, 56, 0, unorm, &[(0, 0x0180_ff00)]),
+        (STORE_FORMAT_XY, 24, 8, snorm, &[(2, 0xffff_0001)]),
+    ];
+    for (line, format, at, data, written) in TYPED_STORE_CASES.into_iter().chain(quotients) {
+        let what = format!("{} format {format}", line.0);
+        let mut wave = typed_store_wave(format, at, data);
+        let registers = (snapshot(&wave), low_vgprs(&wave));
+        run(&mut wave, &[line, ENDPGM]).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let want = memory_with(written.iter().copied());
+        assert_eq!(wave.memory.dwords, want, "{what}");
+        assert!((snapshot(&wave), low_vgprs(&wave)) == registers, "{what}");
+        assert_eq!(Wave64::refusal(&decoded(line)), Some(READ_ONLY), "{what}");
+        assert_eq!(Wave64::writable_refusal(&decoded(line)), None, "{what}");
+    }
+
+    // An MTBUF store's own format: 8_8_UNORM, whatever the descriptor's.
+    let data = [FLOAT_ONE, single(1.0 / 255.0), 0, 0];
+    let mut wave = typed_store_wave(FORMAT_32_UINT, 0, data);
+    run(&mut wave, &[TSTORE_8_8_UNORM, ENDPGM]).unwrap();
+    assert_eq!(wave.memory.dwords, memory_with([(0, 0x0000_01ff)]));
+}
+
+#[test]
+fn a_typed_store_counts_only_lanes_that_meet_at_a_channel() {
+    // Lanes 0, 5, 32 and 63 write bytes 0, 1, 2 and 3 of dword 0: no two
+    // meet. Then lane 32 writes byte 0 too, after lane 0.
+    for (lane_32, want, chosen) in [(2, 0x3f20_0500, 0), (0, 0x3f00_0520, 1)] {
+        let at = move |l| match l {
+            0 => 0,
+            5 => 1,
+            32 => lane_32,
+            _ => 3,
+        };
+        let mut wave = store_wave(at);
+        wave.sgprs[3] = RAW_DWORDS & !TYPED_FIELDS | typed_fields(5, XYZW);
+        fill(&mut wave, 4, |l| l as u32);
+        run(&mut wave, &[STORE_FORMAT_X, ENDPGM]).unwrap();
+        assert_eq!(wave.memory.dwords, memory_with([(0, want)]));
+        assert_eq!(wave.lane_order_chosen, chosen);
+    }
+
+    // The plain form with s4 = 12: every lane at byte 16, the last last.
+    let mut wave = store_data_wave(|_| UNTOUCHED);
+    wave.sgprs[3] = RAW_DWORDS & !TYPED_FIELDS | typed_fields(FORMAT_32_32_32_32_UINT, XYZW);
+    wave.sgprs[4] = 12;
+    run(&mut wave, &[STORE_FORMAT_PLAIN_S4, ENDPGM]).unwrap();
+    let written = (0..4).map(|i| (4 + u32::from(i), store_data(63, i)));
+    assert_eq!(wave.memory.dwords, memory_with(written));
+    assert_eq!(wave.lane_order_chosen, 1);
+}
+
+#[test]
+fn an_indexed_typed_store_drops_an_element_out_of_range_whole() {
+    let typed = |stride, oob_select, format| {
+        let mut wave = indexed_store_wave(stride, oob_select, |_| 0);
+        wave.sgprs[3] = wave.sgprs[3] & !TYPED_FIELDS | typed_fields(format, XYZW);
+        wave
+    };
+    // Records 0, 4 and 7 written; lane 63's record 8 is past the last.
+    let records = [(0, 0), (5, 4), (32, RECORDS - 1)];
+    let mut wave = typed(RECORD, 1, FORMAT_32_32_32_32_UINT);
+    run(&mut wave, &[STORE_FORMAT_IDX, ENDPGM]).unwrap();
+    let written = records.iter().flat_map(|&(l, index)| {
+        (0..4).map(move |i| (RECORD / 4 * index + u32::from(i), store_data(l, i)))
+    });
+    assert_eq!(wave.memory.dwords, memory_with(written));
+    // The width is the format's: one dword a record of 4 bytes.
+    let mut wave = typed(4, 1, FORMAT_32_UINT);
+    run(&mut wave, &[STORE_FORMAT_IDX, ENDPGM]).unwrap();
+    let written = records.map(|(l, index)| (index, store_data(l, 0)));
+    assert_eq!(wave.memory.dwords, memory_with(written));
+    // OOB_SELECT 0: a 16-byte element in an 8-byte stride straddles it.
+    let mut wave = typed(8, 0, FORMAT_32_32_32_32_UINT);
+    assert_eq!(
+        refusal(run(&mut wave, &[STORE_FORMAT_IDX, ENDPGM])),
+        ELEMENT_STRADDLES
+    );
+    assert_eq!(wave.memory.dwords, memory_with([]));
+}
+
+#[test]
+fn a_typed_store_not_established_writes_nothing() {
+    let x = |format, value| typed_store_wave(format, 0, [value, 0, 0, 0]);
+    let with_selects = |format, selects| {
+        let mut wave = typed_store_wave(format, 0, [1, 2, 3, 4]);
+        wave.sgprs[3] = RAW_DWORDS & !TYPED_FIELDS | typed_fields(format, selects);
+        wave
+    };
+    let mut bounded = typed_store_wave(FORMAT_32_32_32_32_UINT, 0, [1, 2, 3, 4]);
+    bounded.sgprs[1] = (MEMORY_BASE >> u32::BITS) as u32;
+    bounded.sgprs[2] = 8;
+    bounded.sgprs[3] = RAW_BOUNDED & !TYPED_FIELDS | typed_fields(FORMAT_32_32_32_32_UINT, XYZW);
+    // Lane 32 of four writes 256 as 8_UINT; the lanes before it write
+    // nothing either.
+    let mut one_lane = store_wave(|l| l as u32);
+    one_lane.sgprs[3] = RAW_DWORDS & !TYPED_FIELDS | typed_fields(5, XYZW);
+    fill(&mut one_lane, 4, |l| if l == 32 { 256 } else { 1 });
+    let w_zero = [SELECT_X, SELECT_X + 1, SELECT_X + 2, SELECT_ZERO];
+    let x_from_y = [SELECT_X + 1, SELECT_ZERO, SELECT_ZERO, SELECT_ONE];
+    let cases: [(&str, Wave64, Line, Refusal); 17] = [
+        ("8_UINT 256", x(5, 256), STORE_FORMAT_X, STORE_VALUE),
+        ("8_SINT 128", x(6, 128), STORE_FORMAT_X, STORE_VALUE),
+        (
+            "8_UNORM 0.5",
+            x(1, single(0.5)),
+            STORE_FORMAT_X,
+            STORE_VALUE,
+        ),
+        (
+            "8_UNORM 2.0",
+            x(1, single(2.0)),
+            STORE_FORMAT_X,
+            STORE_VALUE,
+        ),
+        (
+            "8_SNORM -0.0",
+            x(2, 0x8000_0000),
+            STORE_FORMAT_X,
+            STORE_VALUE,
+        ),
+        (
+            "16_FLOAT 1/3",
+            x(13, single(1.0 / 3.0)),
+            STORE_FORMAT_X,
+            STORE_VALUE,
+        ),
+        (
+            "16_FLOAT NaN",
+            x(13, 0x7fc0_0000),
+            STORE_FORMAT_X,
+            STORE_VALUE,
+        ),
+        (
+            "16_FLOAT 2^16",
+            x(13, single(65536.0)),
+            STORE_FORMAT_X,
+            STORE_VALUE,
+        ),
+        ("a lane of four", one_lane, STORE_FORMAT_X, STORE_VALUE),
+        ("8_USCALED", x(3, 1), STORE_FORMAT_X, FORMAT),
+        ("INVALID", x(0, 1), STORE_FORMAT_X, FORMAT),
+        (
+            "x of four",
+            x(FORMAT_32_32_32_32_UINT, 1),
+            STORE_FORMAT_X,
+            STORE_CHANNELS,
+        ),
+        ("xyz of four", x(56, 0), STORE_FORMAT_XYZ, STORE_CHANNELS),
+        (
+            "w selected 0",
+            with_selects(75, w_zero),
+            STORE_FORMAT_XYZW,
+            STORE_SELECT,
+        ),
+        (
+            "x from y",
+            with_selects(FORMAT_32_UINT, x_from_y),
+            STORE_FORMAT_X,
+            STORE_SELECT,
+        ),
+        (
+            "16_FLOAT at byte 1",
+            typed_store_wave(13, 1, [FLOAT_ONE; 4]),
+            STORE_FORMAT_X,
+            UNALIGNED,
+        ),
+        ("past the bound", bounded, STORE_FORMAT_XYZW, NOT_GIVEN),
+    ];
+    for (what, mut wave, line, want) in cases {
+        let before = (snapshot(&wave), low_vgprs(&wave));
+        assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), want, "{what}");
+        assert_eq!(wave.memory.dwords, memory_with([]), "{what}: wrote");
+        assert!((snapshot(&wave), low_vgprs(&wave)) == before, "{what}");
+    }
+    // Past the memory: the last dword of 256 is given, the next is not.
+    let mut wave = typed_store_wave(FORMAT_32_32_32_32_UINT, 1020, [1, 2, 3, 4]);
+    assert_eq!(
+        refusal(run(&mut wave, &[STORE_FORMAT_XYZW, ENDPGM])),
+        NOT_GIVEN
+    );
+    assert_eq!(wave.memory.dwords, memory_with([]));
+    // Selects past a format's channels are not read: x, 0, 0, 1 of
+    // 32_UINT writes.
+    let x_only = [SELECT_X, SELECT_ZERO, SELECT_ZERO, SELECT_ONE];
+    let mut wave = with_selects(FORMAT_32_UINT, x_only);
+    run(&mut wave, &[STORE_FORMAT_X, ENDPGM]).unwrap();
+    assert_eq!(wave.memory.dwords, memory_with([(0, 1)]));
 }

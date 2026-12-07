@@ -1272,9 +1272,10 @@ mod tests {
         // Changed only by the head's LAUNCH_REGION1 line (the second
         // memory region's header), then by every state offset after the
         // head's two allocation dwords, then by the typed loads' constants
-        // and facts table in the head; the programs' own text is as it
-        // was.
-        assert_eq!(digest(&all), 4_137_519_672_453_077_368, "{all}");
+        // and facts table in the head, then by the typed stores' two lane
+        // codes there (compute replay plan S); the programs' own text is
+        // as it was.
+        assert_eq!(digest(&all), 12_299_110_441_501_188_048, "{all}");
     }
 
     #[test]
