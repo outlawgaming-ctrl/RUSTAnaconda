@@ -291,6 +291,7 @@ fn pixel(lane: &Lowered) -> String {
                 slot: *mrt,
                 target: *mrt,
                 format: ColourFormat::Abgr32,
+                integer: false,
             }),
             _ => None,
         })

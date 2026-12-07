@@ -164,6 +164,9 @@ pub struct ColourTarget {
     pub target: u8,
     /// The target's export format.
     pub format: ColourFormat,
+    /// Whether the host target is an integer format: the entry hands it
+    /// the export's bits as they are, not as floats.
+    pub integer: bool,
 }
 
 /// Why an entry is not made: what it is given does not fit the program or
@@ -1094,7 +1097,8 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
         text += &format!("\nstruct Linked\n{{\n{fields}}};\n");
         text += "\nstruct Pixel\n{\n";
         for t in targets {
-            let _ = writeln!(text, "float4 target{0} : SV_Target{0};", t.target);
+            let kind = if t.integer { "uint4" } else { "float4" };
+            let _ = writeln!(text, "{kind} target{0} : SV_Target{0};", t.target);
         }
         if targets.is_empty() {
             // Not drawn: such a pixel is always discarded.
@@ -1152,18 +1156,20 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
             }
         }
         for t in targets {
+            // An integer target takes the export's dwords as bits.
+            let cast = if t.integer { "asuint" } else { "" };
             let Some((_, first)) = colours.iter().find(|(slot, _)| *slot == t.slot) else {
                 // A target its pixels never export to.
                 let _ = writeln!(
                     text,
-                    "result.target{} = float4(0.0f, 0.0f, 0.0f, 0.0f);\nok = false;",
+                    "result.target{} = {cast}(float4(0.0f, 0.0f, 0.0f, 0.0f));\nok = false;",
                     t.target
                 );
                 continue;
             };
             let _ = write!(
                 text,
-                "result.target{target} = float4(0.0f, 0.0f, 0.0f, 0.0f);
+                "result.target{target} = {cast}(float4(0.0f, 0.0f, 0.0f, 0.0f));
 if (!written({first}u))
 {{
 ok = false;
@@ -1181,7 +1187,7 @@ ok = false;
 }}
 else
 {{
-result.target{target} = colour({first}u, {format}u, ok);
+result.target{target} = {cast}(colour({first}u, {format}u, ok));
 }}
 ",
                 target = t.target,
@@ -1241,6 +1247,7 @@ mod tests {
             slot,
             target,
             format,
+            integer: false,
         }
     }
 
@@ -1327,6 +1334,23 @@ mod tests {
         let refused = Err(DrawError::TooManyParameters(PARAMETERS_OUT + 1));
         assert_eq!(naming(&all).vertex(&launch), refused);
         assert!(naming(&all[1..]).vertex(&launch).is_ok());
+    }
+
+    #[test]
+    fn an_integer_target_takes_the_exports_bits() {
+        let lowered = naming(&[Slot::Export(0), Slot::Export(1)]);
+        let linkage = Linkage::default();
+        let integer = ColourTarget {
+            integer: true,
+            ..target(1, 1)
+        };
+        let text = lowered
+            .pixel(&linkage, &[target(0, 0), integer], &PixelLaunch::default())
+            .unwrap();
+        assert!(text.contains("float4 target0 : SV_Target0;"));
+        assert!(text.contains("uint4 target1 : SV_Target1;"));
+        assert!(text.contains("result.target1 = asuint(colour("));
+        assert!(text.contains("result.target0 = (colour("));
     }
 
     #[test]

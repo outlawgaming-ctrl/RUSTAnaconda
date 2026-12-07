@@ -803,7 +803,7 @@ pub fn draw_entries(
     layout: Option<&InputLayout>,
 ) -> (Result<DrawEntry, String>, Result<DrawEntry, String>) {
     let (vertex, handed_on) = vertex_entry(vertex, layout);
-    (vertex, pixel_entry(pixel, targets, handed_on))
+    (vertex, pixel_entry(pixel, targets, 0, handed_on))
 }
 
 /// The vertex half of [`draw_entries`]: the entry of the vertex
@@ -837,11 +837,13 @@ pub fn vertex_entry(
 }
 
 /// The pixel half of [`draw_entries`]: the entry of the pixel `container`
-/// patched for `targets`, taking in what the vertex hands on
-/// ([`vertex_entry`]), or why it is not made.
+/// patched for `targets`, those whose bit is set in `integer` integer
+/// targets, taking in what the vertex hands on ([`vertex_entry`]), or why
+/// it is not made.
 pub fn pixel_entry(
     container: &[u8],
     targets: &[ColourFormat],
+    integer: u8,
     handed_on: Option<Vec<u8>>,
 ) -> Result<DrawEntry, String> {
     // The pixel's wave has helper lanes in its lane's quad (§11.2); the
@@ -876,6 +878,7 @@ pub fn pixel_entry(
                 slot: n,
                 target: n,
                 format,
+                integer: integer >> n & 1 != 0,
             })
             .collect();
         // The pipeline's setup geometry entry gives I and J to v0 and v1

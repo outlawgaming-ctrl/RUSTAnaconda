@@ -650,9 +650,9 @@ type VertexCode = (Vec<u8>, Option<usize>);
 /// from.
 static VERTICES: Mutex<BTreeMap<VertexCode, VertexHalf>> = Mutex::new(BTreeMap::new());
 
-/// What a pixel half is lowered from: its code, export formats, and what
-/// the vertex hands on.
-type PixelCode = (Vec<u8>, Vec<ColourFormat>, Option<Vec<u8>>);
+/// What a pixel half is lowered from: its code, export formats, which
+/// targets are integer ([`integer_targets`]), and what the vertex hands on.
+type PixelCode = (Vec<u8>, Vec<ColourFormat>, u8, Option<Vec<u8>>);
 
 /// The pixel halves made ([`pixel_entry`]), by what they are lowered from.
 static PIXELS: Mutex<BTreeMap<PixelCode, Half>> = Mutex::new(BTreeMap::new());
@@ -1042,7 +1042,8 @@ fn entries_of(
     // behind it (run 119: up to 16,466 new pairs in the long tick).
     let mut lowerings = None;
     let made = seen.is_none().then(|| {
-        let (made, lowered) = lowered_entries(&key.0, &key.1, &formats, layout);
+        let integer = integer_targets(targets);
+        let (made, lowered) = lowered_entries(&key.0, &key.1, &formats, integer, layout);
         lowerings = Some(lowered);
         made
     });
@@ -1085,6 +1086,7 @@ fn lowered_entries(
     vertex: &[u8],
     pixel: &[u8],
     formats: &[ColourFormat],
+    integer: u8,
     layout: Option<&(usize, InputLayout)>,
 ) -> (Result<Arc<Entries>, String>, (bool, bool)) {
     let mut lowered = (false, false);
@@ -1094,10 +1096,10 @@ fn lowered_entries(
         let (entry, handed_on) = vertex_entry(code, layout.map(|(_, layout)| layout));
         ((entry.map(Arc::new), handed_on), Vec::new())
     });
-    let key = (pixel.to_vec(), formats.to_vec(), handed_on);
-    let (pixel, _) = first_seen_unlocked(&PIXELS, key, |(code, formats, handed_on)| {
+    let key = (pixel.to_vec(), formats.to_vec(), integer, handed_on);
+    let (pixel, _) = first_seen_unlocked(&PIXELS, key, |(code, formats, integer, handed_on)| {
         lowered.1 = true;
-        let entry = pixel_entry(code, formats, handed_on.clone());
+        let entry = pixel_entry(code, formats, *integer, handed_on.clone());
         (entry.map(Arc::new), Vec::new())
     });
     let made = match (vertex, pixel) {
@@ -1117,24 +1119,39 @@ fn lowerings_said() -> Option<String> {
 /// The export format a pixel shader writes a render target of the DXGI
 /// `format` with: the 32-bit float formats channel for channel, and the
 /// float and normalised ones of at most 16 bits a channel as half floats.
-/// Integer targets have none until the pixel entry writes integers.
+/// Of the integer formats, the 32-bit ones are written as their export's
+/// dwords ([`integer_targets`]); the narrower ones have none yet.
 // shortcut: assumed, not read from the console's pipeline state; a wrong
 // one is counted as an export with no meaning when the entry runs. Read the
 // export formats when a real shader needs them (§8 step 7).
 fn export_format(format: u32) -> Option<ColourFormat> {
     Some(match format {
-        // R32G32B32A32_FLOAT
-        2 => ColourFormat::Abgr32,
+        // R32G32B32A32_FLOAT, R32G32B32A32_UINT
+        2 | INTEGER_ABGR32 => ColourFormat::Abgr32,
         // R32G32_FLOAT
         16 => ColourFormat::Gr32,
-        // R32_FLOAT
-        41 => ColourFormat::R32,
+        // R32_FLOAT, R32_UINT
+        41 | INTEGER_R32 => ColourFormat::R32,
         // R16G16B16A16_FLOAT, R10G10B10A2_UNORM, R11G11B10_FLOAT,
         // R8G8B8A8_UNORM(_SRGB), R16G16_FLOAT, R8G8_UNORM, R16_FLOAT,
         // R8_UNORM, A8_UNORM, B5G5R5A1_UNORM, B8G8R8A8_UNORM(_SRGB)
         10 | 24 | 26 | 28 | 29 | 34 | 49 | 54 | 61 | 65 | 86 | 87 | 91 => ColourFormat::Abgr16Float,
         _ => return None,
     })
+}
+
+/// DXGI's R32G32B32A32_UINT (run 204: 474 pipelines bind one).
+const INTEGER_ABGR32: u32 = 3;
+/// DXGI's R32_UINT (run 204: 300 pipelines).
+const INTEGER_R32: u32 = 42;
+
+/// Bit `n` set for each target `n` of the DXGI `targets` that is an
+/// integer format: its pixel entry hands it the export's bits.
+fn integer_targets(targets: &[u32]) -> u8 {
+    (0u8..8)
+        .zip(targets)
+        .filter(|(_, &f)| f == INTEGER_ABGR32 || f == INTEGER_R32)
+        .fold(0, |mask, (n, _)| mask | 1 << n)
 }
 
 /// The line for the shader of a compute pipeline description.
@@ -1419,6 +1436,11 @@ pub(crate) mod tests {
             "draw entries: a target format of [1] has no export format"
         );
         assert_eq!(export_format(87), Some(ColourFormat::Abgr16Float));
+        assert_eq!(export_format(INTEGER_R32), Some(ColourFormat::R32));
+        assert_eq!(
+            integer_targets(&[28, INTEGER_R32, 2, INTEGER_ABGR32]),
+            0b1010
+        );
     }
 
     /// The stream's primitive topology type record, as D3D12 numbers it.
@@ -1951,7 +1973,7 @@ pub(crate) mod tests {
         // Code no other test names, so no other test lowers its halves.
         let (vertex, pixel, other) = (b"halves v", b"halves p", b"halves o");
         let one = [ColourFormat::Abgr32];
-        let (made, lowered) = lowered_entries(vertex, pixel, &one, None);
+        let (made, lowered) = lowered_entries(vertex, pixel, &one, 0, None);
         let line = made.expect_err("not containers");
         assert!(
             line.starts_with("draw entries: vertex not read: "),
@@ -1959,15 +1981,21 @@ pub(crate) mod tests {
         );
         assert_eq!(lowered, (true, true));
         // Another pixel shares the vertex half; the same pair shares both.
-        assert_eq!(lowered_entries(vertex, other, &one, None).1, (false, true));
-        let (again, lowered) = lowered_entries(vertex, pixel, &one, None);
+        assert_eq!(
+            lowered_entries(vertex, other, &one, 0, None).1,
+            (false, true)
+        );
+        let (again, lowered) = lowered_entries(vertex, pixel, &one, 0, None);
         assert_eq!(lowered, (false, false));
         assert_eq!(again.expect_err("not containers"), line);
         // Other formats or another layout are other halves.
         let two = [ColourFormat::R32; 2];
-        assert_eq!(lowered_entries(vertex, pixel, &two, None).1, (false, true));
+        assert_eq!(
+            lowered_entries(vertex, pixel, &two, 0, None).1,
+            (false, true)
+        );
         let layout = (usize::MAX, Ok(Vec::new()));
-        let lowered = lowered_entries(vertex, pixel, &one, Some(&layout)).1;
+        let lowered = lowered_entries(vertex, pixel, &one, 0, Some(&layout)).1;
         assert_eq!(lowered, (true, false));
     }
 

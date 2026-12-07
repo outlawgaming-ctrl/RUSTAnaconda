@@ -339,6 +339,7 @@ fn shape_entries() -> (String, String) {
         slot: 0,
         target: 0,
         format: ColourFormat::Abgr16Float,
+        integer: false,
     }];
     let linkage = Linkage {
         parameters: vec![0],
@@ -1172,6 +1173,7 @@ impl Draw {
             slot: 0,
             target: 0,
             format,
+            integer: false,
         }];
         let pixel = ps.pixel(&linkage, &targets, &launch).unwrap();
         let setup = ps.setup(&linkage, &launch).unwrap();
