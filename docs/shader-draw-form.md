@@ -2288,9 +2288,10 @@ compute, and drawn from what the waves exported.
    Replay decodes `DispatchMesh` into a `MeshDraw` (the draw's bindings,
    shared through `Bindings`, and the group count) and calls `Host::mesh`,
    refusing in order: no described mesh pipeline bound
-   (`MeshNotBound`), undescribed (`MeshDispatch`), `y` or `z` not 1
+   (`MeshNotBound`), undescribed (`MeshUndescribed`), `y` or `z` not 1
    (`MeshGroups`), then the draw's own state and binding reasons. An
-   indirect dispatch stays refused (`MeshDispatch`, step 6). On the host,
+   indirect dispatch stays refused (`MeshIndirect`, step 6); `MeshDispatch` is left for a
+   described pipeline the host makes no mesh draw for. On the host,
    the compute entry is compiled (`cs_5_0`) through the draw pipelines'
    cache and aside workers and made over the wave form's root signature
    (`compute_root_signature`: waves u0, memory t0, launch t1, image

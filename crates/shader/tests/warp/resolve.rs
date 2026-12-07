@@ -837,5 +837,5 @@ fn a_mesh_dispatch_through_the_resolver_draws_its_groups_triangles() {
     });
     let executed = title.execute(&indirect);
     assert_eq!(executed.draws_made, 1);
-    assert_eq!(executed.draws_refused.of(Unresolved::MeshDispatch), 1);
+    assert_eq!(executed.draws_refused.of(Unresolved::MeshIndirect), 1);
 }
