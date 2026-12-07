@@ -960,6 +960,27 @@ mod tests {
     }
 
     #[test]
+    fn a_primitive_export_has_a_slot_and_a_done_bit_of_its_own() {
+        use anaconda_rdna::EXP_PRIM;
+        use anaconda_wave::export::Kind;
+        use state::{done_bit, EXPORTS_DONE};
+        /// `exp prim v1, off, off, off done`.
+        const EXPORT_PRIM: [u32; 2] = [0xf800_0941, 0x0000_0001];
+        let lowered = lower(&[EXPORT_PRIM[0], EXPORT_PRIM[1], ENDPGM], STEP_LIMIT);
+        assert_eq!(
+            lowered.layout.slots(),
+            [Slot::Export(EXP_PRIM), Slot::Vgpr(1)]
+        );
+        let done = done_bit(Kind::Primitive);
+        assert_ne!(done, done_bit(Kind::Position));
+        assert!(lowered.program.contains(&format!(
+            "st({EXPORTS_DONE}u, ld({EXPORTS_DONE}u) | {done}u);"
+        )));
+        // Only a second export to the target stops.
+        assert_eq!(lowered.stops().len(), 1);
+    }
+
+    #[test]
     fn a_barrier_goes_on_and_an_allocation_request_is_kept_once() {
         use anaconda_wave::mesh::SECOND_ALLOC;
         use state::{ALLOC, ALLOC_SENT, M0};

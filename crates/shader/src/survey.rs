@@ -138,6 +138,7 @@ pub fn survey_inputs(program: &[u32], record: Option<&InputRecord>) -> Survey {
                     Some(Kind::Colour) => "mrt".to_string(),
                     Some(Kind::Position) => "pos".to_string(),
                     Some(Kind::Parameter) => "param".to_string(),
+                    Some(Kind::Primitive) => "prim".to_string(),
                     None => format!("target {}", export.target),
                 };
                 let mut kind = format!("{target} en:{:#x}", export.enable);

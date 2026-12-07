@@ -8,7 +8,7 @@
 //! time. The refusal table also holds words llvm-mc only disassembles, or
 //! refuses, and each such line says so.
 
-use crate::export::{Exported, REPEATED, SOURCES};
+use crate::export::{Exported, PRIMITIVE_FIELDS, REPEATED, SOURCES};
 use crate::input::{setup, Param, NOT_THE_PRIM_MASK};
 use crate::launch::{
     crosses, packing_difference, reads_mask_as_number, refusal_with_helpers, CROSSES_UNLAUNCHED,
@@ -1094,11 +1094,10 @@ fn a_target_exported_twice_or_after_its_kinds_done_is_refused() {
 
 #[test]
 fn exports_to_targets_not_modelled_are_refused_whatever_the_wave_holds() {
-    let lines: [Line; 5] = [
+    let lines: [Line; 4] = [
         ("exp mrtz v0, off, off, off", &[0xf8000081, 0x00000000]),
         ("exp null off, off, off, off", &[0xf8000090, 0x00000000]),
         ("exp pos4 v0, off, off, off", &[0xf8000101, 0x00000000]),
-        ("exp prim v0, off, off, off", &[0xf8000141, 0x00000000]),
         (
             "exp invalid_target_10 v0, off, off, off",
             &[0xf80000a1, 0x00000000],
@@ -1119,6 +1118,53 @@ fn exports_to_targets_not_modelled_are_refused_whatever_the_wave_holds() {
     let mut wave = numbered_wave(ALL_LANES);
     run(&mut wave, &[last, ENDPGM]).unwrap();
     assert_eq!(wave.exports[&63].values[0][5], 305);
+}
+
+const EXPORT_PRIM: Line = ("exp prim v1, off, off, off done", &[0xf8000941, 0x00000001]);
+
+#[test]
+fn a_primitive_export_is_recorded_as_the_others_and_is_done_once() {
+    let exec = 0x0000_0003_8000_0001;
+    let mut wave = numbered_wave(exec);
+    run(&mut wave, &[EXPORT_PRIM, EXPORT_POS0, ENDPGM]).unwrap();
+    let prim = &wave.exports[&20];
+    assert!(prim.how.done && !prim.how.compr && !prim.how.vm);
+    assert_eq!(prim.how.enable, 1);
+    assert_eq!(prim.lanes, exec);
+    assert_eq!(
+        prim.values,
+        numbered_values(exec, [Some(1), None, None, None])
+    );
+    // Its done ends its own kind only.
+    let mut wave = numbered_wave(exec);
+    let stopped = run(&mut wave, &[EXPORT_PRIM, EXPORT_PRIM, ENDPGM]);
+    assert_eq!(refusal(stopped), REPEATED);
+}
+
+#[test]
+fn a_primitive_export_of_other_than_x_alone_is_refused_whatever_the_wave_holds() {
+    let lines: [Line; 4] = [
+        ("exp prim v1, v2, off, off", &[0xf8000143, 0x00000201]),
+        ("exp prim v1, v1, off, off compr", &[0xf8000543, 0x00000001]),
+        ("exp prim v1, off, off, off vm", &[0xf8001141, 0x00000001]),
+        ("exp prim off, off, off, off", &[0xf8000140, 0x00000000]),
+    ];
+    for line in lines {
+        let mut wave = numbered_wave(ALL_LANES);
+        assert_eq!(
+            refusal(run(&mut wave, &[line, ENDPGM])),
+            PRIMITIVE_FIELDS,
+            "{}",
+            line.0
+        );
+        assert!(wave.exports.is_empty(), "{}", line.0);
+        assert_eq!(
+            Wave64::refusal(&decoded(line)),
+            Some(PRIMITIVE_FIELDS),
+            "{}",
+            line.0
+        );
+    }
 }
 
 // --- Scalar buffer loads -----------------------------------------------------
@@ -4869,7 +4915,7 @@ const QUARTER: u32 = 0x3e80_0000;
 
 #[test]
 fn a_position_parameter_and_colour_mean_what_the_host_draws() {
-    use crate::export::{meaning, ColourFormat as F, Output, FIELDS};
+    use crate::export::{meaning, ColourFormat as F, Output, FIELDS, PRIMITIVE};
     let pos0 = made_export(12, 0xf, false, false, 1, [ONE, TWO, HALF, QUARTER]);
     assert_eq!(
         meaning(&pos0, 0, F::R32),
@@ -4894,6 +4940,11 @@ fn a_position_parameter_and_colour_mean_what_the_host_draws() {
     );
     let param = made_export(33, 0b0011, true, false, 1, [1, 1, 3, 3]);
     assert_eq!(meaning(&param, 0, F::R32), Err(FIELDS));
+    // A primitive is the group's, active or not.
+    for lanes in [0, 1] {
+        let prim = made_export(20, 1, false, false, lanes, [5, 0, 0, 0]);
+        assert_eq!(meaning(&prim, 0, F::R32), Err(PRIMITIVE));
+    }
 
     // Each format puts its dwords in its channels.
     let mrt = |enable, compr, values| made_export(2, enable, compr, false, 1, values);

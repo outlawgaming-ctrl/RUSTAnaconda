@@ -955,6 +955,7 @@ impl Lowered {
         // Only pos0 and parameters have a meaning in a vertex.
         refuse_written(&mut text, &others);
         refuse_written(&mut text, &exports(self, Kind::Colour));
+        refuse_written(&mut text, &exports(self, Kind::Primitive));
         for (target, first) in &parameters {
             let n = target - EXP_PARAM_FIRST;
             let _ = write!(
@@ -1156,6 +1157,7 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
         // Only colour exports have a meaning in a pixel.
         refuse_written(&mut text, &exports(self, Kind::Position));
         refuse_written(&mut text, &exports(self, Kind::Parameter));
+        refuse_written(&mut text, &exports(self, Kind::Primitive));
         let colours = exports(self, Kind::Colour);
         for (slot, first) in &colours {
             if !slots.contains(slot) {
@@ -1341,6 +1343,24 @@ mod tests {
         let refused = Err(DrawError::TooManyParameters(PARAMETERS_OUT + 1));
         assert_eq!(naming(&all).vertex(&launch), refused);
         assert!(naming(&all[1..]).vertex(&launch).is_ok());
+    }
+
+    #[test]
+    fn a_primitive_export_hands_nothing_on_in_a_vertex_or_a_pixel() {
+        use anaconda_rdna::EXP_PRIM;
+        let lowered = naming(&[Slot::Export(EXP_PRIM)]);
+        let prim = lowered.layout.first(Slot::Export(EXP_PRIM)).unwrap();
+        let refused = format!("if (written({prim}u))");
+        let vertex = lowered.vertex(&Launch::default()).unwrap();
+        assert!(vertex.contains(&refused), "{vertex}");
+        let pixel = lowered
+            .pixel(
+                &Linkage::default(),
+                &[target(0, 0)],
+                &PixelLaunch::default(),
+            )
+            .unwrap();
+        assert!(pixel.contains(&refused), "{pixel}");
     }
 
     #[test]
