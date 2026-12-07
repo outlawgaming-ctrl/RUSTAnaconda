@@ -674,6 +674,7 @@ fn pipeline(description: usize) -> Command {
         topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
         plan_changed: None,
         mesh: false,
+        depth_unnamed: false,
     })
 }
 

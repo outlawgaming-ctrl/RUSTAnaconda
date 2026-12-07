@@ -381,6 +381,7 @@ fn list_into(
             topology_type: TOPOLOGY_TRIANGLE,
             plan_changed: None,
             mesh: false,
+            depth_unnamed: false,
         }),
         Command::GraphicsRootSignature(1),
         Command::GraphicsRootView {
@@ -773,6 +774,7 @@ fn mesh_list_ending(address: u64, dispatch: Command) -> Recording {
             topology_type: TOPOLOGY_TRIANGLE,
             plan_changed: None,
             mesh: true,
+            depth_unnamed: false,
         }),
         Command::GraphicsRootSignature(1),
         Command::GraphicsRootView {

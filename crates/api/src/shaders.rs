@@ -35,9 +35,9 @@ use anaconda_memory::{Descriptions, DrawPipeline, MeshPipeline};
 use anaconda_native::with_run;
 use anaconda_pipeline::launch::{combined, Launch, LaunchRefusal};
 use anaconda_pipeline::{
-    carried, dual_source, host_topology, input_layout_bytes, parse, Blob, Carried, InputElement,
-    Stage, Subobject, APPEND_ALIGNED, INPUT_ELEMENT_BYTES, MAX_RENDER_TARGETS, MOST_SEMANTIC_BYTES,
-    TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE,
+    carried, depth_unnamed, dual_source, host_topology, input_layout_bytes, parse, Blob, Carried,
+    InputElement, Stage, Subobject, APPEND_ALIGNED, INPUT_ELEMENT_BYTES, MAX_RENDER_TARGETS,
+    MOST_SEMANTIC_BYTES, TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE,
 };
 use anaconda_shader::container::{
     draw_line, mesh_entry, pixel_entry, report, vertex_entry, DrawEntry, InputLayout, VertexInputs,
@@ -531,6 +531,7 @@ pub(crate) fn of_stream(
                 topology_type: state.topology,
                 plan_changed,
                 mesh,
+                depth_unnamed: depth_unnamed(&pipeline),
             });
         }
         None if mesh => lines.push(MESH_LINE.to_string()),

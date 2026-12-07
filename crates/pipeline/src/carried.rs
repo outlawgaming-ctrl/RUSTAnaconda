@@ -233,7 +233,7 @@ pub fn carried(pipeline: &Pipeline<'_>) -> Result<Carried, String> {
             _ => {}
         }
     }
-    let carried = Carried {
+    let mut carried = Carried {
         blend: blend.ok_or("no blend record")?,
         sample_mask: sample_mask.ok_or("no sample mask record")?,
         rasterizer: rasterizer.ok_or("no rasterizer record")?,
@@ -250,24 +250,46 @@ pub fn carried(pipeline: &Pipeline<'_>) -> Result<Carried, String> {
     if topology == TOPOLOGY_RECTANGLE && cull_mode != CULL_NONE {
         return Err(format!("rectangle with cull mode {cull_mode}"));
     }
-    with_depth_format(&carried.depth_stencil, depth_format)?;
+    carried.depth_stencil = with_depth_format(&carried.depth_stencil, depth_format)?;
     Ok(carried)
 }
 
-/// Whether `depth_stencil` can test a depth target of the DXGI `format`:
-/// a depth format, and one named at all when depth or stencil is tested.
-/// Drawing those with the tests off made run 215 a quarter slower (frame
-/// 3040 against 4000), so whether the console binds a depth target to them
-/// is to be read first.
-fn with_depth_format(depth_stencil: &DepthStencil, format: u32) -> Result<(), String> {
-    if format == NO_DEPTH_FORMAT {
-        if depth_stencil.depth || depth_stencil.stencil || depth_stencil.depth_bounds_test {
-            return Err("a depth or stencil test with no depth format".into());
+/// Whether `pipeline` tests depth or stencil but names no depth format:
+/// [`carried`] gives it no test, which is what the console does with no
+/// depth target bound; a draw with one bound is the replay's to refuse.
+pub fn depth_unnamed(pipeline: &Pipeline<'_>) -> bool {
+    let mut format = NO_DEPTH_FORMAT;
+    let mut tested = false;
+    for subobject in &pipeline.subobjects {
+        match subobject {
+            Subobject::DepthStencilFormat(f) => format = *f,
+            Subobject::DepthStencil(d) => tested = tests(d),
+            _ => {}
         }
-    } else if !DEPTH_FORMATS.contains(&format) {
+    }
+    tested && format == NO_DEPTH_FORMAT
+}
+
+/// Whether `d` tests depth, stencil or depth bounds.
+fn tests(d: &DepthStencil) -> bool {
+    d.depth || d.stencil || d.depth_bounds_test
+}
+
+/// `depth_stencil` testing a depth target of the DXGI `format`, a depth
+/// format or none. With none it tests nothing ([`depth_unnamed`]).
+fn with_depth_format(depth_stencil: &DepthStencil, format: u32) -> Result<DepthStencil, String> {
+    if format == NO_DEPTH_FORMAT {
+        return Ok(DepthStencil {
+            depth: false,
+            stencil: false,
+            depth_bounds_test: false,
+            ..*depth_stencil
+        });
+    }
+    if !DEPTH_FORMATS.contains(&format) {
         return Err(format!("depth format {format}, not a depth format"));
     }
-    Ok(())
+    Ok(*depth_stencil)
 }
 
 /// `blend`, every target checked, even those past the render target
@@ -666,7 +688,7 @@ mod tests {
     }
 
     #[test]
-    fn a_depth_format_is_a_depth_format_and_named_for_a_depth_test() {
+    fn a_depth_format_is_a_depth_format_and_none_tests_nothing() {
         for format in DEPTH_FORMATS {
             let named = Subobject::DepthStencilFormat(format);
             assert!(carried(&pipeline(vec![named])).is_ok(), "{format}");
@@ -678,10 +700,10 @@ mod tests {
             "depth format 41, not a depth format"
         );
         let none = Subobject::DepthStencilFormat(NO_DEPTH_FORMAT);
-        assert_eq!(
-            refusal(none.clone()),
-            "a depth or stencil test with no depth format"
-        );
+        assert!(depth_unnamed(&pipeline(vec![none.clone()])));
+        assert!(!depth_unnamed(&pipeline(vec![
+            Subobject::DepthStencilFormat(DEPTH_FORMATS[0])
+        ])));
         let tests = [
             (true, false, false),
             (false, true, false),
@@ -699,10 +721,9 @@ mod tests {
                     };
                 }
             }
-            assert_eq!(
-                carried(&tested),
-                Err("a depth or stencil test with no depth format".to_string())
-            );
+            assert!(depth_unnamed(&tested));
+            let untested = carried(&tested).unwrap().depth_stencil;
+            assert!(!super::tests(&untested));
         }
         // No test needs no depth target.
         let mut untested = pipeline(vec![none]);
