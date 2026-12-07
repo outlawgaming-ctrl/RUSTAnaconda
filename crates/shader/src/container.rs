@@ -1118,7 +1118,8 @@ fn group_shared_stop(stops: &[Stop]) -> Option<&str> {
 /// The compute entry of a compute pipeline's `container` (compute replay
 /// plan C3), or why it is not made, refused in this order: the container
 /// not read, its threads a group not read ([`group_threads`]), more than
-/// one wave a group (group shared), a group other than one wave in x, a
+/// one wave a group (group shared), a group not of one dimension in x
+/// (1 to 64 threads, the lanes past them left out of EXEC), a
 /// wave that reaches a barrier or LDS (group shared), the launch SGPR rows
 /// not read, the group's SGPR past the SGPRs, then the lowering's own
 /// refusal of the entry. The program is lowered given writable memory
@@ -1143,9 +1144,10 @@ pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
             "{threads:?} threads a group, more than one wave"
         )));
     }
-    if threads != [GROUP_THREADS as u32, 1, 1] {
+    let [x, y, z] = threads;
+    if y != 1 || z != 1 {
         return Err(undescribed(format!(
-            "{threads:?} threads a group, not one wave in x"
+            "{threads:?} threads a group, not one dimension in x"
         )));
     }
     let lowered = crate::lower_compute(&shader.program, REPORT_STEP_LIMIT);
@@ -1170,7 +1172,8 @@ pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
         )));
     }
     let hlsl = lowered
-        .compute_waves()
+        // At most GROUP_THREADS, checked above, so it fits.
+        .compute_waves(x as usize)
         .map_err(|e| undescribed(format!("not made: {e}")))?;
     Ok(ComputeEntry {
         hlsl,

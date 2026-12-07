@@ -211,6 +211,9 @@ pub enum DrawError {
     /// A compute program samples an image: the image is bound for the
     /// pixel stage only (compute replay plan, images in compute).
     ComputeImage,
+    /// The compute entry was asked for a group of no threads, or of more
+    /// than one wave's (`anaconda_wave::compute::GROUP_THREADS`).
+    GroupThreads(usize),
 }
 
 impl fmt::Display for DrawError {
@@ -252,6 +255,11 @@ impl fmt::Display for DrawError {
                 f.write_str("a compute entry of a program lowered with read-only memory")
             }
             DrawError::ComputeImage => f.write_str("a compute program samples an image"),
+            DrawError::GroupThreads(threads) => write!(
+                f,
+                "a compute group of {threads} threads, not 1 to {}",
+                anaconda_wave::compute::GROUP_THREADS
+            ),
         }
     }
 }

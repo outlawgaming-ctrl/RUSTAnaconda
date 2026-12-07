@@ -53,6 +53,7 @@ use anaconda_shader::{
     assembly, draw_stop_names, lower, lower_compute, lower_lane, lower_lane_fetching,
     mesh_stop_names, ColourTarget, Launch, Linkage, Lowered, PixelLaunch,
 };
+use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::export::ColourFormat;
 use anaconda_wave::fetch::{Fetch, Format, Input, FLOAT_BYTES};
 use anaconda_wave::memory::Memory;
@@ -954,7 +955,7 @@ impl Descriptions for Counts {
 fn counts() -> Counts {
     let lowered = lower_compute(COUNTS, STEP_LIMIT);
     Counts(ComputeProgram {
-        hlsl: lowered.compute_waves().unwrap(),
+        hlsl: lowered.compute_waves(GROUP_THREADS).unwrap(),
         launch: StageMap {
             user_sgprs: COUNT_USER_SGPRS,
             sources: vec![Source {
@@ -1382,7 +1383,7 @@ fn dwords_at(address: u64, bytes: usize) -> Vec<u32> {
 fn stores(slots: Vec<(u8, u16)>) -> Counts {
     let lowered = lower_compute(TABLE_STORES, STEP_LIMIT);
     Counts(ComputeProgram {
-        hlsl: lowered.compute_waves().unwrap(),
+        hlsl: lowered.compute_waves(GROUP_THREADS).unwrap(),
         launch: StageMap {
             user_sgprs: TABLE_STORES_USER_SGPRS,
             sources: vec![

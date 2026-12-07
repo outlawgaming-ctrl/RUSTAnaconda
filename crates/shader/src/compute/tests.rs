@@ -61,11 +61,11 @@ fn a_write_is_lowered_in_a_compute_program_and_stops_in_every_other_form() {
         }
         assert!(wave.mesh_waves().is_ok());
         assert!(lane.vertex(&Launch::default()).is_ok());
-        assert_eq!(wave.compute_waves(), Err(DrawError::ReadOnly));
+        assert_eq!(wave.compute_waves(GROUP_THREADS), Err(DrawError::ReadOnly));
         // A compute program has the compute entries alone.
         assert_eq!(compute.mesh_waves(), Err(DrawError::Writable));
         assert_eq!(crate::assembly(&compute), Err(DrawError::Writable));
-        assert!(compute.compute_waves().is_ok());
+        assert!(compute.compute_waves(GROUP_THREADS).is_ok());
     }
 }
 
@@ -192,7 +192,7 @@ fn a_compute_program_stops_at_a_barrier_and_the_others_go_on() {
 fn the_compute_entry_launches_each_group_as_compute_launch_does() {
     // v_readfirstlane_b32 s12, v0: the program names v0.
     let lowered = lower_compute(&[0x7e18_0500, ENDPGM], STEP_LIMIT);
-    let hlsl = lowered.compute_waves().unwrap();
+    let hlsl = lowered.compute_waves(GROUP_THREADS).unwrap();
     let constant = |name: &str, value: usize| format!("static const uint {name} = {value}u;");
     for line in [
         constant("LAUNCH_DWORDS", SLOTS),
@@ -217,9 +217,35 @@ fn the_compute_entry_launches_each_group_as_compute_launch_does() {
     }
     // A program that does not name v0 has no state for it.
     let unnamed = lower_compute(&[ENDPGM], STEP_LIMIT)
-        .compute_waves()
+        .compute_waves(GROUP_THREADS)
         .unwrap();
     assert!(!unnamed.contains("+ lane, lane);"));
+}
+
+#[test]
+fn the_compute_entry_launches_a_partial_groups_lanes_only() {
+    let lowered = lower_compute(&[ENDPGM], STEP_LIMIT);
+    let exec_constants = |threads: usize| {
+        let hlsl = lowered.compute_waves(threads).unwrap();
+        let constant = |name: &str| {
+            let start = format!("static const uint {name} = ");
+            let line = hlsl.lines().find_map(|l| l.trim().strip_prefix(&start));
+            line.and_then(|v| v.strip_suffix("u;")).unwrap().to_string()
+        };
+        [constant("LAUNCH_EXEC_LOW"), constant("LAUNCH_EXEC_HIGH")]
+    };
+    assert_eq!(exec_constants(1), ["1", "0"]);
+    assert_eq!(
+        exec_constants(17),
+        [((1u32 << 17) - 1).to_string(), "0".into()]
+    );
+    assert_eq!(exec_constants(33), [u32::MAX.to_string(), "1".to_string()]);
+    for threads in [0, GROUP_THREADS + 1] {
+        assert_eq!(
+            lowered.compute_waves(threads),
+            Err(DrawError::GroupThreads(threads))
+        );
+    }
 }
 
 /// `buffer_store_dword v4, off, s[0:3], s4 offset:8`: the plain form.

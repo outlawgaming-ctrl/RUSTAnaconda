@@ -14,6 +14,7 @@ use anaconda_rdna::{decode_wave, Wave};
 use anaconda_shader::{
     lower, lower_fetching, lower_lane, lower_lane_fetching, Lowered, Stop, FLOAT_ALIASES,
 };
+use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::fetch::FETCH_RANGE;
 use anaconda_wave::float;
 use anaconda_wave::launch::{packing_difference, CROSSES_UNLAUNCHED, LANE_NOT_LAUNCHED};
@@ -157,7 +158,10 @@ fn the_writing_programs_lower_as_compute_programs_and_reach_each_outcome() {
                 "{program:#x?}: the interpreter runs what the translator does not: {stop}"
             );
         }
-        assert!(lowered.compute_waves().is_ok(), "{program:#x?}");
+        assert!(
+            lowered.compute_waves(GROUP_THREADS).is_ok(),
+            "{program:#x?}"
+        );
     }
     // The WARP check compares waves that write, that are refused by the
     // descriptor, by memory not given, by a straddle, by an atomic's
@@ -230,6 +234,47 @@ fn an_append_pass_counts_every_thread_and_lists_each_once() {
     let (count, entries) = appended(&memory.dwords);
     assert_eq!(count, before.wrapping_add(APPEND_ENTRIES));
     assert_eq!(entries, (0..APPEND_ENTRIES).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_one_thread_group_writes_one_element_and_its_other_lanes_nothing() {
+    use corpus::compute::{
+        interpreted_threads, APPEND_COUNT_BYTE, APPEND_ENTRIES, GROUPS, GROUP_APPENDS, GROUP_WRITES,
+    };
+    // What the WARP pass of one-thread groups is compared with. A raw
+    // store: each group's lane 0 stores its thread number 0 at the group's
+    // first dword and adds 0 there, returning the dword before into v0;
+    // no other dword changes, and no other lane's v0 takes a return.
+    let before = corpus::memory().dwords;
+    let (waves, memory) = interpreted_threads(GROUP_WRITES, 1);
+    let firsts: Vec<usize> = (0..GROUPS as usize).map(|group| group * LANES).collect();
+    for (at, (&was, &is)) in before.iter().zip(&memory.dwords).enumerate() {
+        let want = if firsts.contains(&at) { 0 } else { was };
+        assert_eq!(is, want, "dword {at}");
+    }
+    for (group, (launched, ran, ended)) in waves.iter().enumerate() {
+        assert!(ended.is_ok(), "group {group}: {ended:?}");
+        assert_eq!(launched.exec, 1, "group {group}: lane 0 alone");
+        assert_eq!(ran.vgpr(0, 0), 0, "group {group}: lane 0's return");
+        for lane in 1..LANES {
+            assert_eq!(ran.vgpr(0, lane), lane as u32, "group {group}, lane {lane}");
+        }
+    }
+    // A typed store: the count one higher a group, and one 16-bit list
+    // entry a group, its first thread's number, where the count it took
+    // names; every other entry and dword as it was.
+    let (waves, memory) = interpreted_threads(GROUP_APPENDS, 1);
+    assert!(waves.iter().all(|(_, _, ended)| ended.is_ok()));
+    let count_at = (APPEND_COUNT_BYTE / 4) as usize;
+    let mut want = before.clone();
+    want[count_at] = before[count_at].wrapping_add(GROUPS);
+    for group in 0..GROUPS {
+        let entry = (before[count_at].wrapping_add(group) % APPEND_ENTRIES) as usize;
+        let shift = 16 * (entry % 2);
+        let dword = &mut want[entry / 2];
+        *dword = *dword & !(0xffff << shift) | (group * LANES as u32) << shift;
+    }
+    assert_eq!(memory.dwords, want);
 }
 
 #[test]
@@ -324,7 +369,7 @@ fn the_table_stores_are_what_they_say_and_store_each_threads_record() {
     head.sgprs[usize::from(TABLE_STORES_TABLE_SGPR)] = base as u32;
     head.sgprs[usize::from(TABLE_STORES_CONSTANT_SGPR)] = STRIDE;
     for group in 0..GROUPS {
-        let mut wave = launch(&head, TABLE_STORES_USER_SGPRS.into(), group);
+        let mut wave = launch(&head, TABLE_STORES_USER_SGPRS.into(), group, GROUP_THREADS);
         let ended = wave.run(TABLE_STORES, u64::from(corpus::STEP_LIMIT));
         assert!(ended.is_ok(), "group {group}: {ended:?}");
         head.memory = wave.memory;
