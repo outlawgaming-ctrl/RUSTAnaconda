@@ -62,11 +62,10 @@ use anaconda_memory::list::barrier::{
     TEXTURE_GROUP,
 };
 use anaconda_memory::list::replay::{
-    passed_power_of_two, refuse_all, replay, ArgumentRead, Barrier, Bindings, Clear,
-    ComputeDispatch, DepthStencilClear, Dispatch, Draw, Executed, FirstDispatches,
-    FirstMeshIndirects, Frame, Host, IndirectKind, Made, MeshDraw, MeshIndirectRefused, Stale,
-    Tally, Unresolved, MARKED_DISPATCHES, MARKED_REFUSED, MARKED_SLOTS, STATE_REFUSED,
-    VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
+    passed_log_mark, refuse_all, replay, ArgumentRead, Barrier, Bindings, Clear, ComputeDispatch,
+    DepthStencilClear, Dispatch, Draw, Executed, FirstDispatches, FirstMeshIndirects, Frame, Host,
+    IndirectKind, Made, MeshDraw, MeshIndirectRefused, Stale, Tally, Unresolved, MARKED_DISPATCHES,
+    MARKED_REFUSED, MARKED_SLOTS, STATE_REFUSED, VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::resolve::{differing_texels, probe_points, texels_line, PROBE_POINTS};
 use anaconda_memory::list::target::Target;
@@ -573,9 +572,10 @@ fn log_refused(description: usize, why: Unresolved) {
 }
 
 /// Adds `new` to the run's `refused` `what` (draws, dispatches or barrier
-/// records) and, each time the total passes a power of two
-/// ([`passed_power_of_two`]), logs them ([`log_refused_totals`]): a run that
-/// refuses millions logs a few dozen lines, not thousands (run 226).
+/// records) and, each time the total passes a power of two or a late step
+/// ([`passed_log_mark`]), logs them ([`log_refused_totals`]): a run that
+/// refuses millions logs a few dozen lines, not thousands (run 226), and
+/// its last line is at most a step behind.
 fn log_totals(
     what: &str,
     refused: &mut Tally,
@@ -584,7 +584,7 @@ fn log_totals(
 ) {
     let before = refused.total();
     refused.merge(new);
-    if passed_power_of_two(before, refused.total()) {
+    if passed_log_mark(before, refused.total()) {
         log_refused_totals(what, refused, marked);
     }
 }
@@ -922,21 +922,6 @@ impl Replayer {
 
 impl Drop for Replayer {
     fn drop(&mut self) {
-        // The run's last totals, past the last power of two logged.
-        let totals = [
-            ("draws", &self.refused, Some(&MARKED_REFUSED)),
-            (
-                "dispatches",
-                &self.dispatches_refused,
-                Some(&MARKED_DISPATCHES),
-            ),
-            ("barrier records", &self.barriers_refused, None),
-        ];
-        for (what, refused, marked) in totals {
-            if refused.total() > 0 {
-                log_refused_totals(what, refused, marked);
-            }
-        }
         // After a failure the GPU may still run the last list, which
         // holds no reference to its pipelines, allocator or the
         // resolver's resources: wait for it before the fields release

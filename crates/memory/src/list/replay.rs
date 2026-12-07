@@ -495,11 +495,21 @@ impl Tally {
     }
 }
 
+/// The step a running total is logged at once it has reached it
+/// ([`passed_log_mark`]): late in a run of millions (run 226) a line
+/// still comes every 262,144 more, not only at the next power of two.
+pub const LATE_LOG_STEP: u64 = 1 << 18;
+
 /// Whether a running count that went from `before` to `after` reached a
-/// power of two it had not: a log of running totals printed then grows
-/// with the log of the count, not with the count.
-pub fn passed_power_of_two(before: u64, after: u64) -> bool {
-    after > before && (before == 0 || after.ilog2() > before.ilog2())
+/// power of two it had not, or a multiple of [`LATE_LOG_STEP`]: a log of
+/// running totals printed then grows with the log of the count early on,
+/// and keeps a line for the late part of the run, which the host ends
+/// without dropping anything that could log a last one.
+pub fn passed_log_mark(before: u64, after: u64) -> bool {
+    after > before
+        && (before == 0
+            || after.ilog2() > before.ilog2()
+            || after / LATE_LOG_STEP > before / LATE_LOG_STEP)
 }
 
 /// What one execute did with its lists' draws, clears and dispatches.
@@ -3790,20 +3800,35 @@ mod tests {
 
     #[test]
     fn a_running_count_passes_each_power_of_two_once() {
-        assert!(!passed_power_of_two(0, 0), "nothing counted");
-        assert!(passed_power_of_two(0, 1));
-        assert!(passed_power_of_two(1, 2));
-        assert!(!passed_power_of_two(4, 7), "within one power");
-        assert!(passed_power_of_two(7, 8), "reaching one");
-        assert!(!passed_power_of_two(8, 8), "staying at one");
-        assert!(passed_power_of_two(3, 1 << 20), "a jump over many");
-        assert!(!passed_power_of_two(1 << 20, (1 << 21) - 1));
-        assert!(passed_power_of_two(u64::MAX >> 1, u64::MAX));
+        assert!(!passed_log_mark(0, 0), "nothing counted");
+        assert!(passed_log_mark(0, 1));
+        assert!(passed_log_mark(1, 2));
+        assert!(!passed_log_mark(4, 7), "within one power");
+        assert!(passed_log_mark(7, 8), "reaching one");
+        assert!(!passed_log_mark(8, 8), "staying at one");
+        assert!(passed_log_mark(3, 1 << 20), "a jump over many");
+        assert!(passed_log_mark(u64::MAX >> 1, u64::MAX));
         let logged = (0..=4096_u64)
             .zip(1..=4097)
-            .filter(|&(before, after)| passed_power_of_two(before, after))
+            .filter(|&(before, after)| passed_log_mark(before, after))
             .count();
         assert_eq!(logged, 13, "1, 2, 4 ... 4096");
+    }
+
+    #[test]
+    fn a_running_count_past_the_late_step_passes_each_multiple_of_it() {
+        let step = LATE_LOG_STEP;
+        assert!(!passed_log_mark(step, 2 * step - 1), "within one step");
+        assert!(passed_log_mark(2 * step - 1, 2 * step), "a power");
+        assert!(passed_log_mark(3 * step - 1, 3 * step), "not a power");
+        assert!(!passed_log_mark(3 * step, 3 * step + 1));
+        assert!(passed_log_mark(step + 1, 5 * step), "a jump over many");
+        let logged = (step..=10 * step)
+            .step_by(1000)
+            .zip((step + 1000..).step_by(1000))
+            .filter(|&(before, after)| passed_log_mark(before, after))
+            .count();
+        assert_eq!(logged, 9, "2 ... 10 times the step, none twice");
     }
 
     #[test]
