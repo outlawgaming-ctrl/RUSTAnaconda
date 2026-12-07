@@ -615,11 +615,15 @@ fn a_pipelines_draw_entries_are_made_or_say_why_not() {
         "draw entries: vertex made (runs whole), pixel not patched: export patch length: needs 0x4 bytes \
          at offset 0x19c, past the end"
     );
+    // A bound target it has no patch for is left unwritten.
     assert_eq!(
         report_of(&shader, &pixel, &[ColourFormat::R32; 2]),
-        "draw entries: vertex made (runs whole), pixel not patched: target 1 is bound but the shader has no \
-         export patch for it"
+        "draw entries: vertex made (runs whole), pixel made (runs whole)"
     );
+    let (_, made) = draw_entries(&shader, &pixel, &[ColourFormat::R32; 2], None);
+    let made = made.unwrap();
+    assert_eq!(made.unwritten, [1]);
+    assert!(made.hlsl.contains("SV_Target0") && !made.hlsl.contains("SV_Target1"));
 }
 
 #[test]
@@ -1063,16 +1067,12 @@ fn each_bound_target_is_patched_with_its_formats_snippet_and_nothing_else() {
     // The shipped code is kept as it is.
     assert_eq!(shader.program, program);
 
-    // A bound target with no patch, and one past the table.
+    // A bound target with no patch is left unwritten, and one past the
+    // table is refused.
     let three = [ColourFormat::R32; 3];
-    assert_eq!(
-        patched(&three),
-        Err(ContainerError::NoExportPatch { target: 2 })
-    );
-    assert_eq!(
-        ContainerError::NoExportPatch { target: 2 }.to_string(),
-        "target 2 is bound but the shader has no export patch for it"
-    );
+    assert_eq!(patched(&three), Ok(with(1)));
+    assert_eq!(shader.unwritten(3), Ok(vec![2]));
+    assert_eq!(shader.unwritten(2), Ok(vec![]));
     let all = [ColourFormat::R32; EXPORT_TARGETS as usize + 1];
     assert_eq!(
         patched(&all),
