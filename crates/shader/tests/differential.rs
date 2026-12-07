@@ -141,8 +141,10 @@ fn the_helper_programs_reach_each_refusal_for_helpers_and_run_whole() {
 
 #[test]
 fn the_writing_programs_lower_as_compute_programs_and_reach_each_outcome() {
-    use anaconda_wave::memory::{DESCRIPTOR, STRADDLES};
-    use anaconda_wave::store::{ATOMIC_RETURN, SHARED_BARRIER};
+    use anaconda_wave::memory::{
+        DESCRIPTOR, FORMAT, SOFFSET_RANGE, STORE_VALUE, STRADDLES, UNALIGNED,
+    };
+    use anaconda_wave::store::{ATOMIC_RETURN, SHARED_BARRIER, STORE_CHANNELS, STORE_SELECT};
     let programs = corpus::writing_programs();
     // The interpreter's lines of the eleven atomics and the four stores
     // among them, and the flows.
@@ -159,7 +161,9 @@ fn the_writing_programs_lower_as_compute_programs_and_reach_each_outcome() {
     }
     // The WARP check compares waves that write, that are refused by the
     // descriptor, by memory not given, by a straddle, by an atomic's
-    // return and by a barrier, and runs where the lane order decides.
+    // return and by a barrier, by an SGPR offset the range check would
+    // decide, and by each typed store refusal (compute replay plan S), and
+    // runs where the lane order decides.
     let (outcomes, chosen) = corpus::writing_outcomes();
     for outcome in [
         Ok(()),
@@ -168,6 +172,12 @@ fn the_writing_programs_lower_as_compute_programs_and_reach_each_outcome() {
         Err(STRADDLES),
         Err(ATOMIC_RETURN),
         Err(SHARED_BARRIER),
+        Err(SOFFSET_RANGE),
+        Err(STORE_VALUE),
+        Err(STORE_CHANNELS),
+        Err(STORE_SELECT),
+        Err(FORMAT),
+        Err(UNALIGNED),
     ] {
         assert!(outcomes.contains(&outcome), "{outcome:?}");
     }
@@ -201,6 +211,25 @@ fn a_compute_pass_writes_each_groups_bytes_in_lane_order() {
             "{ended:?}"
         );
     }
+}
+
+#[test]
+fn an_append_pass_counts_every_thread_and_lists_each_once() {
+    use corpus::compute::{
+        appended, interpreted, APPEND_COUNT_BYTE, APPEND_ENTRIES, GROUP_APPENDS,
+    };
+    // What the WARP pass is compared with, whatever order its groups run
+    // in: the count APPEND_ENTRIES past where it started, and the list
+    // each thread's number once.
+    let (waves, memory) = interpreted(GROUP_APPENDS);
+    for (_, ran, ended) in &waves {
+        assert!(ended.is_ok(), "{ended:?}");
+        assert_eq!(ran.lane_order_chosen, 1, "the lanes meet at the count");
+    }
+    let before = corpus::memory().dwords[(APPEND_COUNT_BYTE / 4) as usize];
+    let (count, entries) = appended(&memory.dwords);
+    assert_eq!(count, before.wrapping_add(APPEND_ENTRIES));
+    assert_eq!(entries, (0..APPEND_ENTRIES).collect::<Vec<_>>());
 }
 
 #[test]

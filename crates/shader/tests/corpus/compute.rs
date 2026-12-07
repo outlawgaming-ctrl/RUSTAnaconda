@@ -45,6 +45,67 @@ pub const GROUP_WRITES: &[u32] = &[
     0xbf81_0000,
 ];
 
+/// The byte of the count [`GROUP_APPENDS`] adds to.
+pub const APPEND_COUNT_BYTE: u32 = 0x200;
+/// Entries of [`GROUP_APPENDS`]' list, 16 bits each, from byte 0: one for
+/// each thread of the pass.
+pub const APPEND_ENTRIES: u32 = GROUPS * 64;
+
+/// Appends each thread's number in the pass to a list, as a culling pass
+/// appends what it keeps (compute replay plan S, 13.5's append test):
+/// every lane adds 1 to the count at [`APPEND_COUNT_BYTE`] in the plain
+/// form, its SGPR offset s5 (v_mov_b32 v1, 1; buffer_atomic_add v1, off,
+/// s[0:3], s5 glc), then writes `group * 64 + v0` (s_lshl_b32 s6, s4, 6;
+/// v_add_nc_u32 v2, s6, v0) to the list entry its returned count names,
+/// modulo [`APPEND_ENTRIES`] as the count starts at the memory's value
+/// (v_and_b32 v1, 0xff, v1): a 16_UINT typed store, idxen, through a
+/// structured descriptor of stride 2 in s[8:11]. Whatever order the groups
+/// run in, the count ends [`APPEND_ENTRIES`] higher and the list holds
+/// each number once, the entries a dword packs written apart.
+pub const GROUP_APPENDS: &[u32] = &[
+    0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+    0xffff_ff00,
+    0xbe81_03ff, // s_mov_b32 s1, 0x10001
+    0x0001_0001,
+    0xbe82_03c1, // s_mov_b32 s2, -1
+    0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+    0x1101_4fac,
+    0xbe85_03ff, // s_mov_b32 s5, 0x200
+    0x0000_0200,
+    0x7e02_0281, // v_mov_b32 v1, 1
+    0xe0c8_4000, // buffer_atomic_add v1, off, s[0:3], s5 glc
+    0x0500_0100,
+    0xbe88_03ff, // s_mov_b32 s8, 0xffffff00
+    0xffff_ff00,
+    0xbe89_03ff, // s_mov_b32 s9, 0x20001
+    0x0002_0001,
+    0xbe8a_03ff, // s_mov_b32 s10, 0x100
+    0x0000_0100,
+    0xbe8b_03ff, // s_mov_b32 s11, 0x1100bfac
+    0x1100_bfac,
+    0x3602_02ff, // v_and_b32 v1, 0xff, v1
+    0x0000_00ff,
+    0x8f06_8604, // s_lshl_b32 s6, s4, 6
+    0x4a04_0006, // v_add_nc_u32 v2, s6, v0
+    0xe010_2000, // buffer_store_format_x v2, v1, s[8:11], 0 idxen
+    0x8002_0201,
+    0xbf81_0000, // s_endpgm
+];
+
+/// The count and the list's entries, sorted, of `dwords`, the memory
+/// after a pass of [`GROUP_APPENDS`]: what any order of its groups gives
+/// alike.
+pub fn appended(dwords: &[u32]) -> (u32, Vec<u32>) {
+    let list = &dwords[..(APPEND_ENTRIES / 2) as usize];
+    let mut entries: Vec<u32> = list
+        .iter()
+        .flat_map(|dword| [dword & 0xffff, dword >> 16])
+        .collect();
+    entries.sort_unstable();
+    let count = dwords[(APPEND_COUNT_BYTE / DWORD_BYTES as u32) as usize];
+    (count, entries)
+}
+
 /// `s_barrier`, then `s_endpgm`: every group's wave stops, given writable
 /// memory.
 pub const GROUP_BARRIER: &[u32] = &[0xbf8a_0000, 0xbf81_0000];
