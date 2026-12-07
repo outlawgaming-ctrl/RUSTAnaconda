@@ -1230,6 +1230,19 @@ impl Resolve for DrawResolver {
         Some(replay::Probe { n, line, textures })
     }
 
+    fn stopped(&self, stops: u64) -> bool {
+        let inner = self.inner.lock().unwrap();
+        let piece = inner
+            .pending
+            .iter()
+            .find(|p| inner.stops.address + p.at == stops);
+        // A piece not pending is not known to have run: taken as stopped.
+        piece.map_or(true, |p| {
+            let counts = inner.stops.read(p.at, p.stop_slots.iter().sum());
+            stops_reached(&counts) != 0
+        })
+    }
+
     fn ran(&self) -> u64 {
         let mut inner = self.inner.lock().unwrap();
         let pending = std::mem::take(&mut inner.pending);

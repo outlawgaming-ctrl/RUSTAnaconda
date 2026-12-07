@@ -13,7 +13,9 @@
 //! unordered access. A dispatch replay refuses while a buffer is open
 //! leaves that buffer stale (its writes, if any, never landed) until a
 //! record opens it again, and so does a list call replay never saw (the
-//! list's mark); a made dispatch leaves it fresh, and the host
+//! list's mark), or a made dispatch a wave of which stopped (plan §3.3:
+//! its writes are cut short), once the host has read its stops; a made
+//! dispatch with no stop leaves it fresh, and the host
 //! waits for it before the read. A buffer no record opened, or one marked
 //! by a list copy (which the queue makes on the CPU before replay, out of
 //! order), is not ordered at all.
@@ -70,6 +72,9 @@ struct Opened {
     open: bool,
     /// A dispatch was refused while it was open, since it was last opened.
     stale: bool,
+    /// How many times a record opened it: a made dispatch's stops, read
+    /// later, reach only the opening it ran in.
+    opening: u64,
 }
 
 /// The buffers the title's GPU has opened for unordered access, as replay
@@ -83,6 +88,9 @@ pub struct Written {
     /// A barrier call was not recorded, or its records not kept: which
     /// buffers it opened is unknown for the rest of the run.
     lost: bool,
+    /// Each made dispatch whose stops the host has not read yet, in order:
+    /// the buffers open when it ran, each with its opening.
+    unchecked: Vec<Vec<(u64, u64)>>,
 }
 
 impl Written {
@@ -98,11 +106,13 @@ impl Written {
             (None, after) => Opened {
                 open: after,
                 stale: before,
+                opening: 0,
             },
             (Some(was), true) if was.open => was,
-            (Some(_), true) => Opened {
+            (Some(was), true) => Opened {
                 open: true,
                 stale: false,
+                opening: was.opening + 1,
             },
             (Some(was), false) => Opened { open: false, ..was },
         };
@@ -116,13 +126,36 @@ impl Written {
     }
 
     /// One dispatch was replayed, `made` or refused: a refused one leaves
-    /// every open buffer stale.
+    /// every open buffer stale, and a made one is kept until its stops
+    /// are read ([`Self::stops_read`]).
     pub fn dispatched(&mut self, made: bool) {
+        let open = self.buffers.iter().filter(|(_, o)| o.open);
         if made {
+            let open = open.map(|(&address, o)| (address, o.opening)).collect();
+            self.unchecked.push(open);
             return;
         }
         for opened in self.buffers.values_mut().filter(|o| o.open) {
             opened.stale = true;
+        }
+    }
+
+    /// The host has read the stops of every dispatch made since it last
+    /// read them: `stopped` says, in the order they were made, whether a
+    /// wave of each stopped. A stopped one leaves each buffer open when it
+    /// ran stale, unless a record has opened it again since. A dispatch
+    /// `stopped` does not reach is taken to have stopped: its stops are
+    /// unknown.
+    pub fn stops_read(&mut self, stopped: &[bool]) {
+        for (n, open) in std::mem::take(&mut self.unchecked).into_iter().enumerate() {
+            if !stopped.get(n).copied().unwrap_or(true) {
+                continue;
+            }
+            for (address, opening) in open {
+                if let Some(opened) = self.buffers.get_mut(&address) {
+                    opened.stale |= opened.opening == opening;
+                }
+            }
         }
     }
 
@@ -222,6 +255,37 @@ mod tests {
         assert_eq!(of(&written, BUFFER), Freshness::Stale, "closing keeps it");
         written.barrier(record(BUFFER, INDIRECT, UAV));
         assert_eq!(of(&written, BUFFER), Freshness::Fresh, "opened again");
+    }
+
+    #[test]
+    fn a_made_dispatch_that_stopped_leaves_the_buffers_open_for_it_stale() {
+        let mut written = Written::default();
+        written.barrier(record(BUFFER, 0, UAV));
+        written.barrier(record(OTHER, 0, UAV));
+        written.dispatched(true);
+        written.barrier(record(OTHER, UAV, INDIRECT));
+        written.dispatched(true);
+        written.barrier(record(BUFFER, UAV, INDIRECT));
+        assert_eq!(of(&written, BUFFER), Freshness::Fresh, "not read yet");
+        // Only the second stopped: OTHER was closed by then.
+        written.stops_read(&[false, true]);
+        assert_eq!(of(&written, BUFFER), Freshness::Stale);
+        assert_eq!(of(&written, OTHER), Freshness::Fresh);
+        // Read once: a later read reaches no earlier dispatch.
+        written.barrier(record(BUFFER, INDIRECT, UAV));
+        written.stops_read(&[true]);
+        assert_eq!(of(&written, BUFFER), Freshness::Fresh, "opened again");
+        // Opened again after the dispatch ran: its stop is the old
+        // opening's.
+        written.dispatched(true);
+        written.barrier(record(BUFFER, UAV, INDIRECT));
+        written.barrier(record(BUFFER, INDIRECT, UAV));
+        written.stops_read(&[true]);
+        assert_eq!(of(&written, BUFFER), Freshness::Fresh);
+        // Stops not given are unknown: taken as stopped.
+        written.dispatched(true);
+        written.stops_read(&[]);
+        assert_eq!(of(&written, BUFFER), Freshness::Stale);
     }
 
     #[test]

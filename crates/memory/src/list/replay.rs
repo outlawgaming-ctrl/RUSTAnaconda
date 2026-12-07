@@ -803,6 +803,13 @@ impl Stale {
     pub fn left(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
         self.left.iter().map(|(&r, &l)| (r, l))
     }
+
+    /// The host has read the stops of the dispatches it made since it last
+    /// read them, at an execute's end: `stopped` says, in order, whether a
+    /// wave of each stopped ([`Written::stops_read`]).
+    pub fn stops_read(&mut self, stopped: &[bool]) {
+        self.buffers.stops_read(stopped);
+    }
 }
 
 /// A recorded barrier record, decoded for a [`Host`] to apply.
@@ -1279,13 +1286,16 @@ pub enum IndirectKind {
 }
 
 /// What a [`Host`] read of an indirect argument.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ArgumentRead {
     /// The counts x, y, z, `None` when the bytes could not be read.
     pub counts: Option<[u32; 3]>,
     /// Whether the host submitted its work so far and waited for it to run
     /// first.
     pub waited: bool,
+    /// When it waited: for each dispatch it made since its last wait, in
+    /// order, whether a wave of it stopped (compute replay plan §3.3).
+    pub stopped: Vec<bool>,
 }
 
 /// The host of a GPU that replays nothing: every call is refused for
@@ -1393,7 +1403,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                     let counts = indirect_counts(
                         (recording, index),
                         &MESH_INDIRECT_NAMES,
-                        &stale.buffers,
+                        &mut stale.buffers,
                         host,
                         &mut executed,
                     );
@@ -1728,7 +1738,9 @@ const COMPUTE_INDIRECT_NAMES: IndirectNames = IndirectNames {
 /// shown to `host`. Or why not, by `names`, in
 /// this order: the queue found no argument, its buffer's writes are not
 /// ordered with replay or a refused dispatch left them stale (`written`),
-/// the host's failure, the bytes not read, a count past
+/// the host's failure, a wave of a dispatch made while the buffer was open
+/// stopped (read with the wait, kept in `written`), the bytes not read, a
+/// count past
 /// [`super::DISPATCH_GROUPS_MAX`]. A fresh argument is read once the
 /// host's work so far has run; each wait that took is counted in
 /// `executed`. Each refusal but the host's is shown to `host`, with where
@@ -1737,7 +1749,7 @@ const COMPUTE_INDIRECT_NAMES: IndirectNames = IndirectNames {
 fn indirect_counts(
     (recording, index): (&Recording, usize),
     names: &IndirectNames,
-    written: &Written,
+    written: &mut Written,
     host: &mut dyn Host,
     executed: &mut Executed,
 ) -> Result<Option<[u32; 3]>, Unresolved> {
@@ -1751,6 +1763,12 @@ fn indirect_counts(
         };
         let read = host.read_argument(argument.at, after_work)?;
         executed.indirect_flushes += u64::from(read.waited);
+        if read.waited {
+            written.stops_read(&read.stopped);
+            if written.freshness(&argument) == Freshness::Stale {
+                return Err(names.stale);
+            }
+        }
         let counts = read.counts.ok_or(names.not_read)?;
         if counts.contains(&0) {
             empty(names.kind, argument.at, after_work, host, executed);
@@ -2396,8 +2414,14 @@ mod tests {
         held: BTreeMap<u64, [u32; 3]>,
         /// Each argument read: its address, and whether after the work.
         reads: Vec<(u64, bool)>,
-        /// A dispatch was made since its last wait.
-        pending: bool,
+        /// Whether each dispatch it made since its last wait stopped, in
+        /// order: what its next wait reads.
+        unwaited: Vec<bool>,
+        /// Whether each dispatch it makes stops, in order; past its end,
+        /// none does.
+        stop_answers: Vec<bool>,
+        /// Dispatches it made.
+        made_dispatches: usize,
         /// Each indirect dispatch shown refused for its argument.
         indirect_refusals: Vec<(Option<u64>, Unresolved)>,
         /// Each indirect dispatch shown with a count of 0.
@@ -2441,15 +2465,26 @@ mod tests {
                 Some(map) => dispatch_sgprs(map, dispatch).map(drop),
                 None => Err(Unresolved::Compute),
             };
-            self.pending |= made.is_ok();
+            if made.is_ok() {
+                let stops = self.stop_answers.get(self.made_dispatches);
+                self.unwaited.push(stops.copied().unwrap_or(false));
+                self.made_dispatches += 1;
+            }
             made
         }
 
         fn read_argument(&mut self, at: u64, after_work: bool) -> Result<ArgumentRead, Unresolved> {
             self.reads.push((at, after_work));
+            let waited = after_work && !self.unwaited.is_empty();
+            let stopped = if waited {
+                std::mem::take(&mut self.unwaited)
+            } else {
+                Vec::new()
+            };
             Ok(ArgumentRead {
                 counts: self.held.get(&at).copied(),
-                waited: after_work && std::mem::take(&mut self.pending),
+                waited,
+                stopped,
             })
         }
 
@@ -4100,6 +4135,42 @@ mod tests {
         let executed = replay(&[&cpu], &mut host);
         assert_eq!(host.reads, [(MESH_AT, false)]);
         assert_eq!(executed.indirect_flushes, 0);
+    }
+
+    #[test]
+    fn a_count_whose_writer_stopped_is_read_then_refused_as_stale() {
+        let r = written_then_read();
+        let mut host = Fake {
+            dispatch_map: Some(stage_map(&[])),
+            stop_answers: vec![true],
+            ..holding([6, 1, 1])
+        };
+        let mut stale = Stale::default();
+        let executed = super::replay(&[&r], &mut host, &mut stale);
+        assert_eq!(executed.dispatches_made, 1);
+        assert_eq!(host.reads, [(MESH_AT, true)], "the wait reads the stops");
+        assert_eq!(executed.draws_refused.of(Unresolved::MeshIndirectStale), 1);
+        assert_eq!(executed.draws_made, 0);
+        // Stale for a later execute too.
+        let mut later = mesh_bound();
+        push_indirect(&mut later, Some(Writer::Barrier));
+        let executed = super::replay(&[&later], &mut holding([6, 1, 1]), &mut stale);
+        assert_eq!(executed.draws_refused.of(Unresolved::MeshIndirectStale), 1);
+        // Stops read at an execute's end reach the next execute's reads.
+        let mut r = mesh_bound();
+        r.push(compute(4));
+        push_buffer_barrier(&mut r, &[access(MESH_BUFFER, 0, 0x10)]);
+        r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        push_buffer_barrier(&mut r, &[access(MESH_BUFFER, 0x10, 0x200)]);
+        let mut stale = Stale::default();
+        let mut host = Fake {
+            dispatch_map: Some(stage_map(&[])),
+            ..Fake::default()
+        };
+        super::replay(&[&r], &mut host, &mut stale);
+        stale.stops_read(&[true]);
+        let executed = super::replay(&[&later], &mut holding([6, 1, 1]), &mut stale);
+        assert_eq!(executed.draws_refused.of(Unresolved::MeshIndirectStale), 1);
     }
 
     #[test]

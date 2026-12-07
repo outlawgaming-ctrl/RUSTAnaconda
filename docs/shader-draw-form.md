@@ -2642,8 +2642,13 @@ compute, and drawn from what the waves exported.
    made indirect dispatch `Hatch::ComputeIndirectAssumed` (the argument's
    layout, and that an unmarked buffer is the CPU's). The replayer logs
    each reason an argument is refused for once a run, with its address.
-   Not handled: a waves' stop in the writer (counted `ShaderStopped`, the
-   count used anyway); a buffer written with no barrier; aliasing
+   A wave's stop in a writer (plan §3.3) is read with the wait: each
+   dispatch made since the last wait keeps the buffers open when it ran
+   (`Written::stops_read`), and the host reads its `stops` piece after
+   the flush (`ArgumentRead::stopped`, `Resolve::stopped`) or at the
+   execute's end; one that stopped leaves those buffers stale, unless
+   reopened since, and the count just read is refused as stale. Not
+   handled: a buffer written with no barrier; aliasing
    resources (freshness is by the buffer's title address); plan §13.6's
    partial-writer draw (a writer refused leaves the count stale and the
    draw refused). Proof: compiled and unit tested (the freshness rule,

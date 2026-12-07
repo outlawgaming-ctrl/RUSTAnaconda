@@ -39,7 +39,9 @@
 //! dispatch may have written is read once the host's work so far has run:
 //! the open list is submitted and the execute blocks on its fence's event
 //! (`Recorder::flush`, never a spin), only when a dispatch was made since
-//! the last wait. Each such wait counts `Hatch::IndirectFlush`. Each
+//! the last wait. Each such wait counts `Hatch::IndirectFlush`, and
+//! reads the stops of the dispatches it waited for, as the execute's end
+//! does: a buffer a stopped dispatch wrote is not read fresh. Each
 //! reason an argument is refused for is logged once a run, with its
 //! address, and so is the first count of 0 of each kind of dispatch.
 
@@ -281,6 +283,16 @@ pub trait Resolve: Send + Sync {
         0
     }
 
+    /// Whether a wave of the made dispatch whose `stops` buffer is at
+    /// that GPU address stopped, once the list that ran it has run and
+    /// before [`Resolve::ran`] frees it (compute replay plan §3.3). A
+    /// resolver that does not know says so: by default every dispatch
+    /// stopped, so nothing it wrote is read as fresh.
+    fn stopped(&self, stops: u64) -> bool {
+        let _ = stops;
+        true
+    }
+
     /// What the host holds for the title resource object `barrier`
     /// names: its host resource, or [`Held::NotYet`] when the resolver has
     /// made none and will make it in the state `barrier` leaves.
@@ -342,6 +354,10 @@ impl<R: Resolve + ?Sized> Resolve for Arc<R> {
 
     fn ran(&self) -> u64 {
         (**self).ran()
+    }
+
+    fn stopped(&self, stops: u64) -> bool {
+        (**self).stopped(stops)
     }
 
     fn resource(&self, barrier: &Barrier) -> Option<Held> {
@@ -693,7 +709,7 @@ impl Replayer {
             indirect_refused: &mut self.indirect_refused,
             empty_logged: &mut self.empty_logged,
             submitted: None,
-            unwaited: false,
+            unwaited: Vec::new(),
         };
         let executed = replay(lists, &mut recorder, &mut self.stale);
         // `kept` lives past the wait: to the end of this call, or in
@@ -703,6 +719,7 @@ impl Replayer {
             kept,
             failed,
             probes,
+            unwaited,
             ..
         } = recorder;
         self.log_new(&executed);
@@ -735,6 +752,11 @@ impl Replayer {
         match result {
             Ok(()) => {
                 probes.iter().for_each(log_texels);
+                // Read before `ran` frees them: a buffer a stopped dispatch
+                // wrote is stale for the next execute's reads.
+                let stopped: Vec<bool> =
+                    unwaited.iter().map(|&s| self.resolve.stopped(s)).collect();
+                self.stale.stops_read(&stopped);
                 Executed {
                     stops_reached: self.resolve.ran(),
                     ..executed
@@ -1070,9 +1092,10 @@ struct Recorder<'a> {
     /// The fence value of the last list this execute submitted before its
     /// end ([`Recorder::submit_open`]).
     submitted: Option<u64>,
-    /// A dispatch was made since the last wait: a fresh indirect argument
-    /// is read only after a flush.
-    unwaited: bool,
+    /// The `stops` buffer of each dispatch made since the last wait, in
+    /// order: a fresh indirect argument is read only after a flush, which
+    /// reads whether each stopped.
+    unwaited: Vec<u64>,
 }
 
 /// What [`Recorder::set_draw_state`] sets of one draw or mesh pass.
@@ -1140,8 +1163,17 @@ impl Recorder<'_> {
                 return Err(Unresolved::Host);
             }
         }
-        self.unwaited = false;
         Ok(())
+    }
+
+    /// Whether a wave of each dispatch made since the last wait stopped, in
+    /// order, once the GPU has run them (compute replay plan §3.3).
+    fn stopped(&mut self) -> Vec<bool> {
+        let unwaited = std::mem::take(&mut self.unwaited);
+        unwaited
+            .into_iter()
+            .map(|s| self.resolve.stopped(s))
+            .collect()
     }
 
     /// Closes and submits the open list, so the next work begins a new
@@ -1342,21 +1374,24 @@ impl Host for Recorder<'_> {
     }
 
     fn dispatch(&mut self, dispatch: &ComputeDispatch) -> Result<(), Unresolved> {
-        self.dispatch_on_host(dispatch)?;
-        self.unwaited = true;
+        let stops = self.dispatch_on_host(dispatch)?;
+        self.unwaited.push(stops);
         Ok(())
     }
 
     /// Reads the counts in place, after a flush when `after_work` and a
     /// dispatch was made since the last wait (compute replay plan C6).
     fn read_argument(&mut self, at: u64, after_work: bool) -> Result<ArgumentRead, Unresolved> {
-        let waited = after_work && self.unwaited;
+        let waited = after_work && !self.unwaited.is_empty();
+        let mut stopped = Vec::new();
         if waited {
             self.flush()?;
+            stopped = self.stopped();
         }
         Ok(ArgumentRead {
             counts: title_counts(at),
             waited,
+            stopped,
         })
     }
 
@@ -1567,7 +1602,8 @@ impl Recorder<'_> {
         })
     }
 
-    /// [`Host::dispatch`] (compute replay plan C4): each pass dispatches
+    /// [`Host::dispatch`] (compute replay plan C4), returning the GPU
+    /// address of its `stops` buffer: each pass dispatches
     /// the program's compute entry, one wave a group, over the title
     /// region as a UAV, with a UAV barrier on `waves` after it, since the
     /// next pass or mesh draw rewrites it. Around the passes the region
@@ -1578,7 +1614,7 @@ impl Recorder<'_> {
     ///
     /// The `waves` buffer is not cleared: each wave's thread fills its
     /// whole state from the launch block before it runs.
-    fn dispatch_on_host(&mut self, dispatch: &ComputeDispatch) -> Result<(), Unresolved> {
+    fn dispatch_on_host(&mut self, dispatch: &ComputeDispatch) -> Result<u64, Unresolved> {
         let arguments = self.resolve.compute(dispatch)?;
         self.split_before_writing(&arguments.region)?;
         let list = self.list()?;
@@ -1625,7 +1661,7 @@ impl Recorder<'_> {
             ]);
         }
         self.kept.push(pipeline);
-        Ok(())
+        Ok(stops)
     }
 
     /// The host views of `draw`'s render targets and depth target, or
