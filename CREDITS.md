@@ -400,3 +400,40 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
 - The sentence under LLVM llvm-mc above ("no AMD manual text or table was
   read or copied") is about `crates/rdna`'s tables and still holds for
   them.
+
+## AMD "RDNA 1.0" Instruction Set Architecture reference guide (reference only)
+
+- Document: "RDNA 1.0" Instruction Set Architecture Reference Guide, dated
+  25 September 2020, as https://gpuopen.com/download/RDNA_Shader_ISA_25September2020.pdf
+  serves it, fetched 2026-12-07 (SHA-256
+  `4c0de2f448343fc2ced043a1485bf987f7b8b9283ac97747efbca231764adf4d`).
+  `crates/wave/src/memory.rs` already named it for MUBUF addressing; the
+  RDNA 2 guide above could not be fetched again on 2026-12-07.
+- Licence: not an open one. Its Specification Agreement, like the RDNA 2
+  guide's, lets it be reviewed as a reference and forbids duplicating any
+  part of it. It is used for behaviour only: no text, table or
+  pseudo-code of it is copied, and the rules are written in this
+  project's own words and code.
+- Use, for the lane buffer writes of `crates/wave` (`store.rs`; compute
+  replay plan C1): section 8.1.5.1 (an out-of-range write writes nothing;
+  an atomic is range-checked whole), section 8.1.3 (an atomic reads its
+  data from the VGPRs from VDATA and returns to VDATA), section 8.1.10.1
+  (`glc` on an atomic returns the value before the operation), and the
+  MUBUF opcode entries of section 12.14 for `BUFFER_ATOMIC_SWAP`,
+  `_CMPSWAP` (the new value in the first data dword, the compare value in
+  the second), `_ADD`, `_SUB`, `_SMIN`, `_UMIN`, `_SMAX`, `_UMAX`, `_AND`,
+  `_OR` and `_XOR`. The descriptions of the same opcodes in the
+  machine-readable specification above agree (the original value is
+  returned only with `glc`).
+- Not stated in the guide, and so refused rather than guessed: what an
+  out-of-range atomic with `glc` returns (`store::ATOMIC_RETURN`). A write
+  past a raw descriptor's bound is refused (`memory::NOT_GIVEN`), as a load
+  there already is.
+- Not stated in the guide either: the order in which the lanes of one
+  instruction write. The interpreter's rule is its own, one order the
+  hardware may take and not measured on it: lanes write in ascending
+  order, lane 0 first, each lane's atomic seeing what the lanes before it
+  wrote, so a later lane's store to a dword is the one kept. Each
+  instruction where two active lanes write one dword is counted in
+  `Wave64::lane_order_chosen`, and the shaders lowered from such programs
+  are to count it as `Hatch::ShaderApproximate`.
