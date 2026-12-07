@@ -209,6 +209,13 @@ pub enum Unresolved {
     /// wrote for it (`list::resolve::image_address`,
     /// `list::shader_view::sampled`; logged once a description with why).
     Image,
+    /// A mesh dispatch (slot 129, or slot 61 with a mesh argument): mesh
+    /// work is not made yet (docs/shader-draw-form.md §12).
+    MeshDispatch,
+    /// A draw (slot 12 or 13) while a mesh pipeline is bound: how the
+    /// console draws a pipeline whose vertex stage is its primitive shader
+    /// for a draw call is not established (docs/shader-draw-form.md §12).
+    MeshPipeline,
     /// This GPU replays nothing, or a host graphics call failed (logged).
     Host,
 }
@@ -252,6 +259,8 @@ impl Unresolved {
         Unresolved::LayoutChanged,
         Unresolved::FetchRegion,
         Unresolved::Image,
+        Unresolved::MeshDispatch,
+        Unresolved::MeshPipeline,
         Unresolved::Host,
     ];
 }
@@ -638,10 +647,22 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
             let mark = recording.marked_before(index);
             let marked = mark.is_some();
             match command {
-                Command::Draw { .. } | Command::DrawIndexed { .. } if marked => {
+                Command::Draw { .. }
+                | Command::DrawIndexed { .. }
+                | Command::DispatchMesh { .. }
+                | Command::DispatchMeshIndirect { .. }
+                    if marked =>
+                {
                     let slot = mark.map_or(0, |slot| slot.min(MARKED_SLOTS - 1));
                     MARKED_REFUSED[slot].fetch_add(1, Ordering::Relaxed);
                     executed.draws_refused.add(Unresolved::Marked)
+                }
+                // A mesh dispatch draws: it is counted with the draws.
+                Command::DispatchMesh { .. } | Command::DispatchMeshIndirect { .. } => {
+                    executed.draws_refused.add(Unresolved::MeshDispatch)
+                }
+                Command::Draw { .. } | Command::DrawIndexed { .. } if bound.mesh => {
+                    executed.draws_refused.add(Unresolved::MeshPipeline)
                 }
                 Command::ClearRenderTarget { .. } | Command::ClearDepthStencil { .. } if marked => {
                     executed.clears_refused.add(Unresolved::Marked)
@@ -2261,6 +2282,36 @@ mod tests {
         let refused = refuse_all(&[&r]);
         assert_eq!(refused.dispatches_refused.of(Unresolved::Compute), 3);
         assert_eq!(refused.host_failed().dispatches_refused.total(), 3);
+    }
+
+    #[test]
+    fn mesh_work_is_refused_by_name_and_counted_with_the_draws() {
+        let mesh_indirect = Command::DispatchMeshIndirect {
+            arguments: 0x1000,
+            offset: 0x40,
+        };
+        let mesh = Command::DispatchMesh { x: 40, y: 1, z: 1 };
+        let mut r = drawn(|_| vec![Command::MeshPipeline, mesh, mesh_indirect, DRAW]);
+        // A graphics bind after the mesh one: its draw is made again.
+        r.push(pipeline(DESCRIPTION));
+        r.push(DRAW);
+        let mut host = Fake::default();
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(executed.draws_refused.of(Unresolved::MeshDispatch), 2);
+        assert_eq!(
+            executed.draws_refused.of(Unresolved::MeshPipeline),
+            2,
+            "the draws while the mesh pipeline is bound"
+        );
+        assert_eq!(executed.draws_made, 1, "the draw after the graphics bind");
+        assert_eq!(executed.dispatches_refused.total(), 0);
+        assert_eq!(r.work(), 5);
+        // After a mark, mesh dispatches are refused for the mark, as draws.
+        let mut marked = Recording::new();
+        marked.mark(129);
+        marked.push(mesh);
+        let executed = replay(&[&marked], &mut Fake::default());
+        assert_eq!(executed.draws_refused.of(Unresolved::Marked), 1);
     }
 
     /// An indirect dispatch on an argument buffer at offset 0x20.

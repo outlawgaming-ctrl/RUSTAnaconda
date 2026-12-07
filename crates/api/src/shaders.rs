@@ -439,19 +439,28 @@ fn of_code(stage: Stage, address: u64, len: u64) -> (String, Vec<String>) {
 }
 
 /// A line per shader of the pipeline stream of `size` bytes at `address`,
-/// or the one line that says why the stream gives no pipeline; and, when
-/// its draw entries are made, the number of its description and whether
-/// the host carries its state.
-pub(crate) fn of_stream(address: u64, size: u64) -> (Vec<String>, Option<recorded::Pipeline>) {
+/// or the one line that says why the stream gives no pipeline; when its
+/// draw entries are made, the number of its description and whether the
+/// host carries its state; and whether it is a mesh pipeline: one whose
+/// stream holds the console's primitive shader record (§12), which gets no
+/// draw entries.
+pub(crate) fn of_stream(
+    address: u64,
+    size: u64,
+) -> (Vec<String>, Option<recorded::Pipeline>, bool) {
     let Some(stream) = title_bytes(address, size) else {
-        return (vec!["no readable pipeline stream".to_string()], None);
+        return (vec!["no readable pipeline stream".to_string()], None, false);
     };
     let pipeline = match parse(&stream) {
         Ok(pipeline) => pipeline,
-        Err(error) => return (vec![format!("pipeline stream not parsed: {error}")], None),
+        Err(error) => {
+            let line = format!("pipeline stream not parsed: {error}");
+            return (vec![line], None, false);
+        }
     };
     let mut lines = Vec::new();
     let (mut vertex, mut pixel, mut layout) = (None, None, None);
+    let mut mesh = false;
     let mut state = State {
         targets: Vec::new(),
         depth: 0,
@@ -472,9 +481,12 @@ pub(crate) fn of_stream(address: u64, size: u64) -> (Vec<String>, Option<recorde
                 lines.extend(first);
                 lines.push(line);
                 match stage {
+                    Stage::Vertex => vertex = Some(*code),
                     // The console's own record stands where the vertex
-                    // shader does (run 53c).
-                    Stage::Vertex | Stage::Primitive => vertex = Some(*code),
+                    // shader does (run 53c). Its code is a mesh shader: a
+                    // group of two whole waves, each lane a vertex and a
+                    // primitive, which one lane alone cannot run (§12).
+                    Stage::Primitive => mesh = true,
                     Stage::Pixel => pixel = Some(*code),
                     _ => {}
                 }
@@ -494,6 +506,10 @@ pub(crate) fn of_stream(address: u64, size: u64) -> (Vec<String>, Option<recorde
             _ => {}
         }
     }
+    if mesh {
+        lines.push(MESH_LINE.to_string());
+        return (lines, None, true);
+    }
     let mut bound = None;
     if let Some((vertex, pixel)) = vertex.zip(pixel) {
         let (line, described) = of_draw(vertex, pixel, layout.as_ref(), &state);
@@ -506,8 +522,12 @@ pub(crate) fn of_stream(address: u64, size: u64) -> (Vec<String>, Option<recorde
             plan_changed,
         });
     }
-    (lines, bound)
+    (lines, bound, false)
 }
+
+/// The line for a mesh pipeline, in place of the draw line.
+const MESH_LINE: &str =
+    "mesh pipeline: no draw entries; its mesh dispatches are refused until mesh work is made";
 
 /// What of a graphics pipeline's stream its host pipeline is made with,
 /// besides the shaders; as D3D12 numbers it.
@@ -1297,7 +1317,7 @@ pub(crate) mod tests {
         let at = code.as_ptr() as u64;
         let stream = shader_record(VERTEX_SHADER, &code);
         let stream_at = stream.as_ptr() as u64;
-        let (lines, bound) = of_stream(stream_at, stream.len() as u64);
+        let (lines, bound, _) = of_stream(stream_at, stream.len() as u64);
         assert_eq!(bound, None);
         let [line] = lines.as_slice() else {
             panic!("{lines:?}");
@@ -1307,10 +1327,10 @@ pub(crate) mod tests {
 
         // A null or empty stream is not read, and one cut short names no
         // code.
-        let unread = (vec!["no readable pipeline stream".to_string()], None);
+        let unread = (vec!["no readable pipeline stream".to_string()], None, false);
         assert_eq!(of_stream(0, 8), unread);
         assert_eq!(of_stream(stream_at, 0), unread);
-        let (cut, _) = of_stream(stream_at, 12);
+        let (cut, _, _) = of_stream(stream_at, 12);
         assert!(
             cut[0].starts_with("pipeline stream not parsed: "),
             "{cut:?}"
@@ -1423,7 +1443,7 @@ pub(crate) mod tests {
     fn a_pipeline_with_vertex_and_pixel_code_gets_a_draw_line() {
         let code = *b"not a container!";
         let stream = graphics_stream(&code, FLOAT4, 0);
-        let (lines, bound) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        let (lines, bound, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
         let [_, _, draw] = lines.as_slice() else {
             panic!("{lines:?}");
         };
@@ -1437,7 +1457,7 @@ pub(crate) mod tests {
 
         // A target format with no export format makes no entry.
         let stream = graphics_stream(&code, TYPELESS4, 0);
-        let (lines, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        let (lines, _, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
         assert_eq!(
             lines[2],
             "draw entries: a target format of [1] has no export format"
@@ -1451,6 +1471,40 @@ pub(crate) mod tests {
             integer_targets(&[28, INTEGER_R32, 2, INTEGER_ABGR32]),
             0b1010
         );
+    }
+
+    #[test]
+    fn a_stream_with_the_primitive_record_is_a_mesh_pipeline_with_no_entries() {
+        /// The console's primitive shader record, as `anaconda-pipeline`
+        /// numbers it.
+        const PRIMITIVE_SHADER: u32 = 0x18;
+        // The described stream with its vertex record retagged: read as a
+        // vertex shader it would be described.
+        let described = described_stream(0);
+        assert!(of_stream(described.as_ptr() as u64, described.len() as u64)
+            .1
+            .is_some());
+        let mut stream = described.clone();
+        assert_eq!(stream[..4], VERTEX_SHADER.to_le_bytes(), "the first tag");
+        stream[..4].copy_from_slice(&PRIMITIVE_SHADER.to_le_bytes());
+        let (lines, bound, mesh) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        assert!(mesh);
+        assert_eq!(bound, None, "no description");
+        assert_eq!(lines.last().map(String::as_str), Some(MESH_LINE));
+        assert!(
+            lines[0].starts_with("Primitive shader of 0x8 bytes"),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with("draw entries")),
+            "{lines:?}"
+        );
+        // With no pixel shader it is a mesh pipeline too.
+        let alone = shader_record(PRIMITIVE_SHADER, &DESCRIBED_CODE);
+        let (_, bound, mesh) = of_stream(alone.as_ptr() as u64, alone.len() as u64);
+        assert!(mesh && bound.is_none());
+        let (_, _, mesh) = of_stream(described.as_ptr() as u64, described.len() as u64);
+        assert!(!mesh, "a vertex shader's pipeline is not");
     }
 
     /// The stream's primitive topology type record, as D3D12 numbers it.
@@ -1599,7 +1653,7 @@ pub(crate) mod tests {
         state.extend(record(PRIMITIVE_TOPOLOGY, &[TOPOLOGY_RECTANGLE]));
         let mut stream = described_stream(0);
         stream.extend(state);
-        let (lines, rectangles) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        let (lines, rectangles, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
         let rectangles = rectangles.unwrap_or_else(|| panic!("{lines:?}"));
         assert!(rectangles.state_carried);
         assert_eq!(rectangles.topology_type, TOPOLOGY_RECTANGLE);
@@ -1680,7 +1734,7 @@ pub(crate) mod tests {
         // The same entries without state records: described, not carried,
         // and the line says why.
         let stream = described_stream(0);
-        let (lines, bare) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        let (lines, bare, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
         let line = lines.last().unwrap();
         let bare = bare.expect("entries made");
         let said = format!(
@@ -1844,7 +1898,7 @@ pub(crate) mod tests {
         descs.extend(element_desc(&name, 1, R8G8B8A8_UNORM, APPEND_ALIGNED));
         let mut stream = described_with(&LAYOUT_CODE, 0);
         stream.extend(layout_record(descs.as_ptr() as u64, 2));
-        let (lines, bound) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        let (lines, bound, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
         let logged = line_starting(&lines, "input layout ");
         let number: usize = logged["input layout ".len()..]
             .split(' ')
@@ -1861,7 +1915,7 @@ pub(crate) mod tests {
         assert!(lines.last().unwrap().contains(&named), "{lines:?}");
         assert!(bound.is_some());
         // Seen again: named, not logged.
-        let (lines, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        let (lines, _, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
         assert!(!lines.iter().any(|l| l.starts_with("input layout ")));
         assert!(lines.last().unwrap().contains(&named), "{lines:?}");
     }
@@ -1881,7 +1935,7 @@ pub(crate) mod tests {
         for (record, why) in refused {
             let mut stream = described_with(&LAYOUT_CODE, 0);
             stream.extend(record);
-            let (lines, bound) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+            let (lines, bound, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
             let logged = line_starting(&lines, "input layout ");
             assert!(
                 logged.contains(&format!(" not read: {why}, first at ")),
@@ -1895,7 +1949,7 @@ pub(crate) mod tests {
         let elsewhere = element_desc(&elsewhere, 0, 0, 0);
         let mut stream = described_with(&LAYOUT_CODE, 0);
         stream.extend(layout_record(elsewhere.as_ptr() as u64, 1));
-        let (lines, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        let (lines, _, _) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
         assert!(
             !lines.iter().any(|l| l.starts_with("input layout ")),
             "{lines:?}"

@@ -896,7 +896,8 @@ and no list field set, so no command copies fields.
   host carries its state, set by the api side from the description at bind.
   `NoPipeline` records slot 25 called with a pipeline that has no
   description number, or with no pipeline object: the call stays unserved
-  (a compute pipeline is the one exception, served as this unbind), and the
+  (a compute pipeline is the one exception, served as this unbind; a mesh
+  pipeline is served as `MeshPipeline`, §12), and the
   fold unbinds, so no draw after it uses the pipeline bound before.
   `draw_refusal` names why a draw cannot be made: no pipeline, no graphics
   root signature, no targets, a start vertex other than 0, more than one
@@ -1370,7 +1371,8 @@ Runs happen on the owner's machine, and their logs stay out of git.
    number (a compute pipeline, or a graphics pipeline whose draw entries
    were not made) stays unserved, and so does a pointer that is no
    pipeline; either is recorded as an unbind (`NoPipeline`), so a draw
-   after it is refused. Proof: compiled and unit tested. Not run in the game. A run
+   after it is refused (a mesh pipeline is now served as `MeshPipeline`,
+   §12.4). Proof: compiled and unit tested. Not run in the game. A run
    in the game shows any new slots the title calls once methods succeed,
    and the draws dropped each frame.
 6. **Bounded draw dump (built).** With `ANACONDA_DRAW_REPLAY` on, the
@@ -2140,3 +2142,89 @@ bilinear when the footprint is isotropic), wrap or clamp per axis.
 9. **Parameter budget.** How many parameters does the motivating pixel read, and how many with p1/p2? Do they fit `2 + read + |diff10| + |diff20| <= 32`?
 10. **Integer channels.** Does any channel read by p1/p2 hold integer bits whose differences would refuse as NaN or denormal and drop primitives?
 11. **Cost.** What do the extra GS stage and the per-pixel stores cost at 3840×2160, and what does `float.hlsl` add to FXC compile time for the GS? Measure with `anaconda-measure` and the CI compile-time print.
+
+## 12. Mesh shaders: the primitive shader record
+
+Status: design, with step 1 built. [design.md](design.md) §3 and §5 step 5.
+
+### 12.1 What the code is
+
+A pipeline stream may hold the console's primitive shader record
+(`anaconda_pipeline::Stage::Primitive`) where a vertex shader would be.
+Its code, read off the title's own shaders and matching the shape the
+open-source drivers for this GPU family emit for mesh shaders (a reference
+for behaviour only), is a mesh shader:
+
+- a thread group is 128 threads, two whole wave64 waves. A thread's number
+  is its lane (`v_mbcnt_lo/hi`) plus 64 times the wave's place in the group,
+  read from bits 24 to 27 of `s3`; the group's number comes from a launch
+  VGPR, read with `v_readfirstlane`;
+- thread `t` shades vertex `t` and makes primitive `t` of the group's
+  meshlet, whose vertex and primitive counts (up to 128 each) the group
+  reads from memory through its user SGPRs;
+- the first thread sends `s_sendmsg(MSG_GS_ALLOC_REQ)` with
+  `m0 = primitives << 12 | vertices`, the group meets at `s_barrier`, and
+  each thread exports `prim` (three vertex numbers in bits 0, 10 and 20; bit
+  31 a null primitive), `pos0`, sometimes `pos1`, and its parameters;
+- the values a lane reads with `v_readfirstlane`, `v_readlane` and DPP come
+  from loads and wave-wide reductions, not only from launch registers.
+
+Such a pipeline is drawn by `DispatchMesh` (list slot 129) or by
+`ExecuteIndirect` of a mesh dispatch argument (slot 61, argument type 10).
+
+### 12.2 Why the form of one lane cannot run it
+
+A lane alone stops at `v_mbcnt` (§1 rule 2), and nothing it could be given
+would tell it what `v_readfirstlane` of a loaded value or a reduction over
+its wave gives. The wave form (`lower`), which runs a whole wave exactly and
+is checked against the interpreter lane by lane, already lowers every
+cross-lane instruction these shaders use but the message and the barrier.
+So a mesh group is run as its two waves in the wave form, on the host as
+compute, and drawn from what the waves exported.
+
+### 12.3 Data flow (planned)
+
+1. Each group's two waves run in a compute entry made from the wave-form
+   lowering: thread `x` is wave `x`, its state built from the draw's launch
+   block and its wave number (`s3`, EXEC, the group VGPR), then the same
+   body; its state, exports included, stays in a buffer.
+2. A fixed vertex entry draws `DrawInstanced(128 * 3, groups)`: host vertex
+   (group, primitive `p`, corner `c`) reads primitive `p`'s export and gives
+   vertex `index[c]`'s `pos0` and parameters, with the outputs a lowered
+   vertex entry has, so the geometry and pixel entries link as they do now.
+   A wave that stopped, a null primitive and a vertex number past the count
+   give the NaN position, counted as stops are (§5).
+3. The interpreter keeps the definition: `s_barrier` runs as nothing while a
+   wave can share nothing with its group (no LDS access and no store is
+   run), `s_sendmsg(MSG_GS_ALLOC_REQ)` records `m0`, `exp prim` is an
+   export kind of its own, and a group's meaning (its triangles and
+   vertices) is a headless function the vertex entry is checked against.
+   The launch facts above are read off code, not seen on the console, and
+   are a counted hatch until they are.
+
+### 12.4 Build steps
+
+1. **Record mesh work (built).** A stream with the primitive record is a
+   mesh pipeline: it gets no draw entries (its code is not lowered as a
+   vertex shader), and its slot 25 bind is recorded as
+   `Command::MeshPipeline`, which unbinds the graphics pipeline. Slot 129
+   records `Command::DispatchMesh`, with slot 14's group count rules, and
+   slot 61 with one mesh dispatch argument records
+   `Command::DispatchMeshIndirect`. Replay counts both with the draws,
+   refused as `Unresolved::MeshDispatch`, and refuses a draw call while a
+   mesh pipeline is bound as `Unresolved::MeshPipeline`. The logged forms
+   no longer mark their list, so the work after them in the list is made;
+   a count out of range, another slot 61 form, or a call while not
+   recording still marks it. The
+   `[shader]` line of each primitive shader already names what stops its
+   wave-form lowering, which ranks the instructions step 5 adds.
+2. The interpreter and the wave-form lowering run `s_barrier`,
+   `s_sendmsg(MSG_GS_ALLOC_REQ)` and `exp prim`; the group's meaning.
+3. The compute entry and the fixed vertex entry, checked on WARP against
+   the interpreter on a hand-written mesh-shaped program.
+4. The host pass: compute pipeline, waves buffer, barriers, the replay's
+   mesh draw.
+5. Instructions the title's mesh shaders use that the interpreter does not
+   run yet, in batches ranked by the stop census; then images in compute and
+   `pos1`.
+6. Indirect mesh dispatches: where their group counts come from.
