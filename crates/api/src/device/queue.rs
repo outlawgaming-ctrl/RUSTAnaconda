@@ -160,10 +160,12 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         Hatch::MeshLaunchAssumed,
         executed.draws_mesh_launch_assumed,
     );
+    // An indirect count of 0 read from a buffer nothing marked rests on
+    // the same assumption as a made one's.
     list::count(
         hatches,
         Hatch::MeshIndirectAssumed,
-        executed.draws_mesh_indirect_assumed,
+        executed.draws_mesh_indirect_assumed + executed.mesh_indirect_empty_assumed,
     );
     // Every made dispatch is launched by the assumed launch facts.
     list::count(
@@ -176,7 +178,7 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     list::count(
         hatches,
         Hatch::ComputeIndirectAssumed,
-        executed.dispatches_indirect_assumed,
+        executed.dispatches_indirect_assumed + executed.dispatches_indirect_empty_assumed,
     );
 }
 
@@ -907,6 +909,8 @@ mod tests {
             stops_reached: 2,
             indirect_flushes: 2,
             indirect_empty: 5,
+            mesh_indirect_empty_assumed: 2,
+            dispatches_indirect_empty_assumed: 3,
             ..Executed::default()
         };
         executed.draws_refused.add(Unresolved::Memory);
@@ -917,11 +921,11 @@ mod tests {
         assert_eq!(hatches.get(Hatch::InterpolationAssumed), 1);
         assert_eq!(hatches.get(Hatch::PlaceholderTexture), 3);
         assert_eq!(hatches.get(Hatch::MeshLaunchAssumed), 1);
-        assert_eq!(hatches.get(Hatch::MeshIndirectAssumed), 1);
+        assert_eq!(hatches.get(Hatch::MeshIndirectAssumed), 1 + 2);
         assert_eq!(hatches.get(Hatch::ComputeLaunchAssumed), 3);
         assert_eq!(hatches.get(Hatch::ShaderStopped), 2);
         assert_eq!(hatches.get(Hatch::IndirectFlush), 2);
-        assert_eq!(hatches.get(Hatch::ComputeIndirectAssumed), 1);
+        assert_eq!(hatches.get(Hatch::ComputeIndirectAssumed), 1 + 3);
         assert_eq!(
             hatches.get(Hatch::DrawDropped),
             1,

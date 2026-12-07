@@ -62,8 +62,11 @@
 //! makes or refuses ([`Stale`]): a buffer the CPU writes is read at once,
 //! a fresh one once the host's work so far has run
 //! ([`Executed::indirect_flushes`]). A count of 0 is nothing to draw
-//! ([`Executed::indirect_empty`]). The count is refused first: not found
-//! or not read ([`Unresolved::MeshIndirect`]), in a buffer whose writes
+//! ([`Executed::indirect_empty`]), shown to the host
+//! ([`Host::empty_indirect`]); one from a buffer the CPU writes counts as
+//! assumed ([`Executed::mesh_indirect_empty_assumed`]), since nothing
+//! proves the title's GPU did not write it. The count is refused first:
+//! not found or not read ([`Unresolved::MeshIndirect`]), in a buffer whose writes
 //! replay does not order ([`Unresolved::MeshIndirectGpuWritten`]) or that
 //! a refused dispatch left stale ([`Unresolved::MeshIndirectStale`]), past
 //! [`super::DISPATCH_GROUPS_MAX`] ([`Unresolved::MeshIndirectRange`]),
@@ -527,6 +530,16 @@ pub struct Executed {
     /// a buffer the CPU writes or one read fresh: D3D12 runs nothing for
     /// them, so they are neither made nor refused.
     pub indirect_empty: u64,
+    /// The indirect mesh dispatches of [`Self::indirect_empty`] whose count
+    /// lies in a buffer nothing marked GPU-written: that it is the CPU's
+    /// 0 is assumed (`Hatch::MeshIndirectAssumed`). Kept after a host
+    /// failure: the host made nothing for them.
+    pub mesh_indirect_empty_assumed: u64,
+    /// The indirect compute dispatches of [`Self::indirect_empty`] whose
+    /// count lies in a buffer nothing marked GPU-written
+    /// (`Hatch::ComputeIndirectAssumed`), as
+    /// [`Self::mesh_indirect_empty_assumed`].
+    pub dispatches_indirect_empty_assumed: u64,
     /// Times the host submitted its work so far and waited for it to run,
     /// so a fresh indirect argument could be read on the CPU
     /// (`Hatch::IndirectFlush`, compute replay plan C6). Counted after a
@@ -1245,6 +1258,18 @@ pub trait Host {
     /// Sees an indirect dispatch replay refuses as `why` for its argument,
     /// which lies at `at` when the queue found it: a host may log it.
     fn refused_indirect(&mut self, _at: Option<u64>, _why: Unresolved) {}
+    /// Sees an indirect dispatch of `kind` whose count at `at` read 0, so
+    /// nothing runs: a host may log it.
+    fn empty_indirect(&mut self, _at: u64, _kind: IndirectKind) {}
+}
+
+/// Which kind of indirect dispatch an argument is read for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IndirectKind {
+    /// An indirect mesh dispatch: a draw.
+    Mesh,
+    /// An indirect compute dispatch.
+    Compute,
 }
 
 /// What a [`Host`] read of an indirect argument.
@@ -1367,7 +1392,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                         &mut executed,
                     );
                     match counts {
-                        Ok(None) => executed.indirect_empty += 1,
+                        Ok(None) => {}
                         Ok(Some(groups)) => {
                             let made =
                                 mesh_made(recording, &bound, groups, stale, host).map(|made| {
@@ -1557,7 +1582,7 @@ fn dispatch(
         made.transpose()
     });
     match made {
-        Ok(None) => executed.indirect_empty += 1,
+        Ok(None) => {}
         Ok(Some(())) => {
             executed.dispatches_made += 1;
             let indirect = matches!(groups, Groups::Indirect { .. });
@@ -1653,6 +1678,8 @@ fn mesh_made(
 /// The names one kind of indirect dispatch is refused by for its
 /// argument ([`indirect_counts`]).
 struct IndirectNames {
+    /// The kind of dispatch.
+    kind: IndirectKind,
     /// Not found, or not read.
     not_read: Unresolved,
     /// In a buffer whose writes replay does not order.
@@ -1665,6 +1692,7 @@ struct IndirectNames {
 
 /// An indirect mesh dispatch's names.
 const MESH_INDIRECT_NAMES: IndirectNames = IndirectNames {
+    kind: IndirectKind::Mesh,
     not_read: Unresolved::MeshIndirect,
     unordered: Unresolved::MeshIndirectGpuWritten,
     stale: Unresolved::MeshIndirectStale,
@@ -1674,6 +1702,7 @@ const MESH_INDIRECT_NAMES: IndirectNames = IndirectNames {
 /// An indirect compute dispatch's names: stale and unordered bytes are
 /// one reason (compute replay plan §13.4 step 5).
 const COMPUTE_INDIRECT_NAMES: IndirectNames = IndirectNames {
+    kind: IndirectKind::Compute,
     not_read: Unresolved::ComputeIndirect,
     unordered: Unresolved::ComputeIndirectGpuWritten,
     stale: Unresolved::ComputeIndirectGpuWritten,
@@ -1682,7 +1711,8 @@ const COMPUTE_INDIRECT_NAMES: IndirectNames = IndirectNames {
 
 /// The group counts of the indirect dispatch at command `index` of
 /// `recording`, read by `host` in command order (compute replay plan C6):
-/// `None` when a count is 0, so nothing runs. Or why not, by `names`, in
+/// `None` when a count is 0, so nothing runs, counted in `executed` and
+/// shown to `host`. Or why not, by `names`, in
 /// this order: the queue found no argument, its buffer's writes are not
 /// ordered with replay or a refused dispatch left them stale (`written`),
 /// the host's failure, the bytes not read, a count past
@@ -1710,6 +1740,7 @@ fn indirect_counts(
         executed.indirect_flushes += u64::from(read.waited);
         let counts = read.counts.ok_or(names.not_read)?;
         if counts.contains(&0) {
+            empty(names.kind, argument.at, after_work, host, executed);
             Ok(None)
         } else if counts.iter().any(|&n| n > super::DISPATCH_GROUPS_MAX) {
             Err(names.range)
@@ -1722,6 +1753,27 @@ fn indirect_counts(
         Err(why) => host.refused_indirect(argument.map(|a| a.at), why),
     }
     counts
+}
+
+/// Counts in `executed` one indirect dispatch of `kind` whose count at
+/// `at` read 0, and shows it to `host`. A 0 read `after_work` is the
+/// title's GPU's, as replayed; one read at once rests on the assumption
+/// that the CPU wrote it, and counts with that kind's assumed hatch.
+fn empty(
+    kind: IndirectKind,
+    at: u64,
+    after_work: bool,
+    host: &mut dyn Host,
+    executed: &mut Executed,
+) {
+    executed.indirect_empty += 1;
+    if !after_work {
+        match kind {
+            IndirectKind::Mesh => executed.mesh_indirect_empty_assumed += 1,
+            IndirectKind::Compute => executed.dispatches_indirect_empty_assumed += 1,
+        }
+    }
+    host.empty_indirect(at, kind);
 }
 
 /// The `records` buffer barrier entries `span` holds in `recording`'s
@@ -2335,6 +2387,8 @@ mod tests {
         pending: bool,
         /// Each indirect dispatch shown refused for its argument.
         indirect_refusals: Vec<(Option<u64>, Unresolved)>,
+        /// Each indirect dispatch shown with a count of 0.
+        empties: Vec<(u64, IndirectKind)>,
     }
 
     impl Host for Fake {
@@ -2382,6 +2436,10 @@ mod tests {
 
         fn refused_indirect(&mut self, at: Option<u64>, why: Unresolved) {
             self.indirect_refusals.push((at, why));
+        }
+
+        fn empty_indirect(&mut self, at: u64, kind: IndirectKind) {
+            self.empties.push((at, kind));
         }
 
         fn clear_depth_stencil(&mut self, clear: &DepthStencilClear) -> Result<(), Unresolved> {
@@ -4551,6 +4609,40 @@ mod tests {
         direct.push(Command::Dispatch { x: 5, y: 1, z: 1 });
         let executed = replay(&[&direct], &mut making([5, 1, 1]));
         assert_eq!(executed.dispatches_indirect_assumed, 0);
+    }
+
+    #[test]
+    fn a_count_of_0_the_cpu_is_assumed_to_write_counts_its_kind_s_hatch() {
+        // The CPU's 0, for each kind: shown, and counted assumed.
+        let mut mesh = mesh_bound();
+        push_indirect(&mut mesh, Some(Writer::Cpu));
+        let mut host = holding([0, 1, 1]);
+        let executed = replay(&[&mesh], &mut host);
+        assert_eq!(host.empties, [(MESH_AT, IndirectKind::Mesh)]);
+        assert_eq!(
+            (
+                executed.indirect_empty,
+                executed.mesh_indirect_empty_assumed
+            ),
+            (1, 1)
+        );
+        assert_eq!(executed.dispatches_indirect_empty_assumed, 0);
+        assert_eq!(executed.host_failed().mesh_indirect_empty_assumed, 1);
+        let mut compute_list = Recording::new();
+        compute_list.push(compute(2));
+        push_compute_indirect(&mut compute_list, Writer::Cpu);
+        let mut host = making([1, 1, 0]);
+        let executed = replay(&[&compute_list], &mut host);
+        assert_eq!(host.empties, [(COMPUTE_AT, IndirectKind::Compute)]);
+        assert_eq!(executed.dispatches_indirect_empty_assumed, 1);
+        assert_eq!(executed.mesh_indirect_empty_assumed, 0);
+        // A fresh 0 is the replayed GPU's: shown, not assumed.
+        let r = written_then_dispatched(compute(1));
+        let mut host = making([0, 1, 1]);
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(host.empties, [(COMPUTE_AT, IndirectKind::Compute)]);
+        assert_eq!(executed.indirect_empty, 1);
+        assert_eq!(executed.dispatches_indirect_empty_assumed, 0);
     }
 
     /// A list whose first dispatch, of `writer`'s program, writes

@@ -277,7 +277,9 @@ pub enum Hatch {
     /// A made indirect mesh draw (docs/shader-draw-form.md §12.4 step 6),
     /// whose group counts were read from title memory when its list was
     /// executed, as three u32 x, y, z, with nothing showing the title's GPU
-    /// does not write them. Counted once per such draw. Removed when
+    /// does not write them. Counted once per such draw, and once per
+    /// indirect mesh dispatch skipped for a count of 0 read from a buffer
+    /// nothing marked GPU-written (compute replay plan C6). Removed when
     /// GPU-written memory is tracked and compute dispatches are replayed
     /// (docs/design.md §5 step 6).
     MeshIndirectAssumed,
@@ -303,8 +305,10 @@ pub enum Hatch {
     /// u32 x, y, z: the layout of the console's own dispatch argument type
     /// is taken to be D3D12's, and nothing shows that the title's GPU does
     /// not write a buffer no barrier or copy marked. Counted once per such
-    /// dispatch. Removed when a run shows the argument's layout and
-    /// GPU-written memory is tracked whole (docs/design.md §5 step 6).
+    /// dispatch, and once per indirect dispatch skipped for a count of 0
+    /// read from such a buffer. Removed when a run shows the argument's
+    /// layout and GPU-written memory is tracked whole (docs/design.md §5
+    /// step 6).
     ComputeIndirectAssumed,
 }
 

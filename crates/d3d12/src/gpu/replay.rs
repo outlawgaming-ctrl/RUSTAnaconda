@@ -41,7 +41,7 @@
 //! (`Recorder::flush`, never a spin), only when a dispatch was made since
 //! the last wait. Each such wait counts `Hatch::IndirectFlush`. Each
 //! reason an argument is refused for is logged once a run, with its
-//! address.
+//! address, and so is the first count of 0 of each kind of dispatch.
 
 use super::blit::{buffer_desc, committed, transition};
 use super::commands::Commands;
@@ -61,9 +61,9 @@ use anaconda_memory::list::barrier::{
 };
 use anaconda_memory::list::replay::{
     refuse_all, replay, ArgumentRead, Barrier, Bindings, Clear, ComputeDispatch, DepthStencilClear,
-    Dispatch, Draw, Executed, FirstDispatches, FirstMeshIndirects, Frame, Host, Made, MeshDraw,
-    MeshIndirectRefused, Stale, Tally, Unresolved, MARKED_DISPATCHES, MARKED_REFUSED, MARKED_SLOTS,
-    STATE_REFUSED, VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
+    Dispatch, Draw, Executed, FirstDispatches, FirstMeshIndirects, Frame, Host, IndirectKind, Made,
+    MeshDraw, MeshIndirectRefused, Stale, Tally, Unresolved, MARKED_DISPATCHES, MARKED_REFUSED,
+    MARKED_SLOTS, STATE_REFUSED, VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::resolve::{differing_texels, probe_points, texels_line, PROBE_POINTS};
 use anaconda_memory::list::target::Target;
@@ -642,6 +642,8 @@ pub struct Replayer {
     /// Indirect arguments refused so far in the run, by reason: each
     /// reason is logged the first time.
     indirect_refused: Tally,
+    /// The kinds of indirect dispatch whose first count of 0 was logged.
+    empty_logged: BTreeSet<IndirectKind>,
 }
 
 impl Replayer {
@@ -662,6 +664,7 @@ impl Replayer {
             dispatches_logged: FirstDispatches::default(),
             mesh_indirects_logged: FirstMeshIndirects::default(),
             indirect_refused: Tally::default(),
+            empty_logged: BTreeSet::new(),
         })
     }
 
@@ -688,6 +691,7 @@ impl Replayer {
             dispatches_logged: &mut self.dispatches_logged,
             mesh_indirects_logged: &mut self.mesh_indirects_logged,
             indirect_refused: &mut self.indirect_refused,
+            empty_logged: &mut self.empty_logged,
             submitted: None,
             unwaited: false,
         };
@@ -1060,6 +1064,9 @@ struct Recorder<'a> {
     /// Indirect arguments refused across the replayer's executes, by
     /// reason.
     indirect_refused: &'a mut Tally,
+    /// The kinds of indirect dispatch whose first count of 0 was logged,
+    /// across the replayer's executes.
+    empty_logged: &'a mut BTreeSet<IndirectKind>,
     /// The fence value of the last list this execute submitted before its
     /// end ([`Recorder::submit_open`]).
     submitted: Option<u64>,
@@ -1361,6 +1368,14 @@ impl Host for Recorder<'_> {
             eprintln!("[graphics] replay: an indirect argument {at} refused: {why:?}");
         }
         self.indirect_refused.add(why);
+    }
+
+    /// Logs the first indirect dispatch of each kind whose count read 0:
+    /// evidence that a title's zeros are real, not a misread argument.
+    fn empty_indirect(&mut self, at: u64, kind: IndirectKind) {
+        if self.empty_logged.insert(kind) {
+            eprintln!("[graphics] replay: an indirect {kind:?} dispatch at {at:#x} read a count of 0: nothing runs");
+        }
     }
 
     /// Logs each compute program's first refused dispatches: which programs

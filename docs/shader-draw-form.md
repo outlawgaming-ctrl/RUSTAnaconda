@@ -2627,7 +2627,10 @@ compute, and drawn from what the waves exported.
    until the next made dispatch. Each wait counts
    `Executed::indirect_flushes` and `Hatch::IndirectFlush`, so a run shows
    the waits a frame. A count of 0 runs nothing (`indirect_empty`; no
-   longer a dropped draw, and `MeshIndirectEmpty` is gone). Refused by
+   longer a dropped draw, and `MeshIndirectEmpty` is gone); one read from
+   a buffer nothing marked counts its kind's assumed hatch, since that
+   the CPU wrote it is assumed (a fresh 0 is the replayed GPU's and is
+   not counted), and the replayer logs the first 0 of each kind. Refused by
    name, a mesh dispatch: `MeshIndirect` (not found or not read),
    `MeshIndirectGpuWritten` (a copy marked it, the queue making copies on
    the CPU before replay, or no barrier replay followed opened it),
