@@ -211,7 +211,7 @@ fn numbers(bound: &Bound, draw: Command) -> (String, Option<Refusal>) {
                 "indexed draw: {indices} indices, {instances} instances, start index \
                  {start_index}, base vertex {base_vertex}, start instance {start_instance}"
             ),
-            indexed_draw_refusal(bound, instances, base_vertex, start_instance),
+            indexed_draw_refusal(bound, base_vertex, start_instance),
         ),
         Command::Draw {
             vertices,
@@ -223,7 +223,7 @@ fn numbers(bound: &Bound, draw: Command) -> (String, Option<Refusal>) {
                 "draw: {vertices} vertices, {instances} instances, start vertex \
                  {start_vertex}, start instance {start_instance}"
             ),
-            draw_refusal(bound, instances, start_vertex, start_instance),
+            draw_refusal(bound, start_instance),
         ),
         _ => (String::new(), None),
     }
@@ -968,7 +968,7 @@ mod tests {
             )
         );
         assert!(
-            first(indexed(-2, 0)).ends_with("; refused: base vertex -2, not 0"),
+            first(indexed(-2, 0)).ends_with("; refused: base vertex -2, below 0"),
             "the draw rules are named first"
         );
         assert!(first(DRAW).ends_with("; not refused"), "a draw needs none");

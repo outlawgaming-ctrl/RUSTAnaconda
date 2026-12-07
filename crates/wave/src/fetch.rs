@@ -239,6 +239,20 @@ impl Buffer {
     pub fn vertices(&self) -> u32 {
         self.vertices
     }
+
+    /// The buffer a draw from vertex `first` fetches its vertex 0 from:
+    /// `first` vertices on, holding the vertices past it (none when
+    /// `first` is past the last).
+    pub fn from_vertex(self, first: u32) -> Buffer {
+        let first = first.min(self.vertices);
+        Buffer {
+            address: self
+                .address
+                .saturating_add(u64::from(first) * u64::from(self.stride)),
+            vertices: self.vertices - first,
+            ..self
+        }
+    }
 }
 
 impl Wave64 {
@@ -679,6 +693,15 @@ mod tests {
             Buffer::checked(ADDRESS, 4080, 24, 24).unwrap().vertices(),
             170
         );
+        // A draw from vertex 1 fetches its vertex 0 one stride on.
+        let four = Buffer::checked(ADDRESS, 64, 16, 16).unwrap();
+        let on = four.from_vertex(1);
+        assert_eq!(
+            (on.address(), on.stride(), on.vertices()),
+            (ADDRESS + 16, 16, 3)
+        );
+        assert_eq!(four.from_vertex(9).vertices(), 0, "past the last");
+        assert_eq!(four.from_vertex(0), four);
     }
 
     #[test]

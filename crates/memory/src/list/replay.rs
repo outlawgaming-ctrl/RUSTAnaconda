@@ -436,8 +436,12 @@ pub struct Draw {
     /// The vertices to draw, from vertex 0, or for an indexed draw the
     /// indices, from its start index.
     pub vertices: u32,
-    /// The instances: 0 or 1 ([`draw_refusal`] refuses more).
+    /// The instances.
     pub instances: u32,
+    /// The vertex the fetch's vertex 0 is: the start vertex, or an indexed
+    /// draw's base vertex. The host draws from 0, so v0 and `SV_VertexID`
+    /// leave it out, as the console's do (§4).
+    pub first_vertex: u32,
     /// The primitive topology the host draws with. The decode hands a draw
     /// under the console's rectangle list on as a
     /// [`Topology::TriangleList`] under a rectangle pipeline, so a host is
@@ -853,7 +857,7 @@ fn decode_draw(
     bound: &Bound,
     [vertices, instances, start_vertex, start_instance]: [u32; 4],
 ) -> Result<Draw, Unresolved> {
-    if let Some(why) = draw_refusal(bound, instances, start_vertex, start_instance) {
+    if let Some(why) = draw_refusal(bound, start_instance) {
         return Err(state_refused(why));
     }
     // `draw_refusal` refused a draw with no pipeline.
@@ -927,6 +931,7 @@ fn decode_draw(
         vertex_buffers,
         vertices,
         instances,
+        first_vertex: start_vertex,
         // The rectangle pipeline's geometry entry takes the rectangle's
         // three corners as a triangle.
         topology: match topology {
@@ -982,10 +987,16 @@ fn decode_indexed(
     [indices, instances, start_index, start_instance]: [u32; 4],
     base_vertex: i32,
 ) -> Result<Draw, Unresolved> {
-    if let Some(why) = indexed_draw_refusal(bound, instances, base_vertex, start_instance) {
+    if let Some(why) = indexed_draw_refusal(bound, base_vertex, start_instance) {
         return Err(state_refused(why));
     }
-    let draw = decode_draw(recording, bound, [indices, instances, 0, start_instance])?;
+    // Refused above when negative.
+    let base_vertex = base_vertex as u32;
+    let draw = decode_draw(
+        recording,
+        bound,
+        [indices, instances, base_vertex, start_instance],
+    )?;
     let buffer = bound.index_buffer.ok_or(Unresolved::IndexBuffer)?;
     if !buffer.holds(start_index, indices) {
         return Err(Unresolved::IndexRange);
@@ -1473,10 +1484,10 @@ mod tests {
 
     #[test]
     fn a_state_refusal_is_counted_by_its_kind() {
-        let kind = Refusal::Instances(2).kind();
-        assert_eq!(Refusal::NAMES[kind], "instances");
+        let kind = Refusal::StartInstance(2).kind();
+        assert_eq!(Refusal::NAMES[kind], "start instance");
         let before = STATE_REFUSED[kind].load(Ordering::Relaxed);
-        assert_eq!(state_refused(Refusal::Instances(2)), Unresolved::State);
+        assert_eq!(state_refused(Refusal::StartInstance(2)), Unresolved::State);
         assert!(STATE_REFUSED[kind].load(Ordering::Relaxed) > before);
     }
 
@@ -1617,8 +1628,8 @@ mod tests {
         r.push(Command::Draw {
             vertices: 3,
             instances: 1,
-            start_vertex: 1,
-            start_instance: 0,
+            start_vertex: 0,
+            start_instance: 1,
         });
         assert_eq!(refusal(&r), Unresolved::Marked, "Marked beats State");
         // A whole draw with the mark anywhere before it.
@@ -1715,6 +1726,7 @@ mod tests {
                 vertex_buffers: BTreeMap::new(),
                 vertices: 3,
                 instances: 1,
+                first_vertex: 0,
                 topology: Topology::TriangleList,
                 viewports: vec![VIEWPORT, odd],
                 scissors: vec![SCISSOR, rect],
@@ -1749,8 +1761,8 @@ mod tests {
         r.push(Command::Draw {
             vertices: 3,
             instances: 1,
-            start_vertex: 1,
-            start_instance: 0,
+            start_vertex: 0,
+            start_instance: 1,
         });
         assert_eq!(refusal(&r), Unresolved::State, "State beats Unset");
 
@@ -2110,6 +2122,24 @@ mod tests {
     }
 
     #[test]
+    fn a_draw_from_a_start_vertex_with_instances_reaches_the_host() {
+        let mut r = bound();
+        r.push(Command::Draw {
+            vertices: 3,
+            instances: 2,
+            start_vertex: 6,
+            start_instance: 0,
+        });
+        let mut host = Fake::default();
+        assert_eq!(replay(&[&r], &mut host).draws_made, 1);
+        let draw = &host.draws[0];
+        assert_eq!(
+            (draw.vertices, draw.instances, draw.first_vertex),
+            (3, 2, 6)
+        );
+    }
+
+    #[test]
     fn an_indexed_draw_with_its_buffer_bound_reaches_the_host() {
         // The fixture draws 6 indices from index 8: 28 bytes of R16.
         let buffer = index_buffer(28);
@@ -2125,6 +2155,14 @@ mod tests {
             })
         );
         assert_eq!((draw.vertices, draw.instances), (6, 1), "the indices");
+        assert_eq!(draw.first_vertex, 0);
+        // A base vertex is the fetch's first vertex; a negative one is refused.
+        let based =
+            |base| drawn_indexed(vec![Command::IndexBuffer(Some(buffer))], indexed(base, 0));
+        let mut host = Fake::default();
+        assert_eq!(replay(&[&based(5)], &mut host).draws_made, 1);
+        assert_eq!(host.draws[0].first_vertex, 5);
+        assert_eq!(refusal(&based(-3)), Unresolved::State);
         // One byte short, and the last bind wins.
         let short = drawn_indexed(
             vec![Command::IndexBuffer(Some(index_buffer(27)))],

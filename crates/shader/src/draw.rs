@@ -13,6 +13,7 @@
 //! `stops` buffer by reason (§5; [`Lowered::draw_outcome`]).
 
 use crate::container::VERTEX_INDEX;
+use crate::input::INSTANCE_ID_VGPR;
 use crate::rect::{GeometryStop, INFINITY, MAGNITUDE};
 use crate::state::{ExportFlags, ExportSlot, Slot, SLOTS};
 use crate::{float_constants, indented, Lowered, Stop, FLOAT};
@@ -945,11 +946,19 @@ impl Lowered {
             "\nstruct Vertex\n{{\n{}}};\n",
             stage_fields(&self.handed_on(), None)
         );
-        text += "\nVertex main(uint vertex : SV_VertexID)\n{\nbegin();\n";
+        text += "\nVertex main(uint vertex : SV_VertexID, uint instance : SV_InstanceID)\n{\nbegin();\n";
         if let Some(reg) = launch.vertex_index {
             if let Some(first) = self.layout.first(Slot::Vgpr(reg)) {
                 let _ = writeln!(text, "st({first}u, vertex);");
             }
+        }
+        // Both leave the draw's start out, as the console's v0 and v3 do.
+        let instance_vgpr = INSTANCE_ID_VGPR as u8;
+        let instance_at = (launch.vertex_index != Some(instance_vgpr))
+            .then(|| self.layout.first(Slot::Vgpr(instance_vgpr)))
+            .flatten();
+        if let Some(first) = instance_at {
+            let _ = writeln!(text, "st({first}u, instance);");
         }
         text += "run();\nVertex result;\nbool ok = ld(STATUS) == ENDED;\n";
         // Only pos0 and parameters have a meaning in a vertex.
@@ -1323,6 +1332,17 @@ mod tests {
         assert!(text.contains("nointerpolation uint4 param5 : PARAM5;"));
         assert_eq!(lowered.handed_on(), [5]);
         assert!(text.contains(&format!("st({v3}u, vertex);")));
+        assert!(
+            !text.contains(", instance);"),
+            "v3 is the vertex index here"
+        );
+        // Launched with the index in v0, v3 is the instance.
+        let at_v0 = Launch {
+            vertex_index: Some(0),
+        };
+        let text = lowered.vertex(&at_v0).unwrap();
+        assert!(text.contains(&format!("st({v3}u, instance);")));
+        assert!(text.contains("uint instance : SV_InstanceID"));
         assert!(text.contains("float4 position : SV_Position;"));
         // A VGPR the program never names is given nothing.
         let unnamed = Launch {

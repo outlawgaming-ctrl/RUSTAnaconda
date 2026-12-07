@@ -673,15 +673,15 @@ fn prologue(r: &mut Recording) -> Vec<Command> {
 }
 
 /// Two hand-built lists. The first clears the target, draws the points,
-/// then makes three draws that must be refused: from start vertex 1, with
+/// then makes three draws that must be refused: from start instance 1, with
 /// an unknown description, and to an unknown target. The second is a lone
 /// draw, which inherits nothing from the first.
 fn recordings() -> [Recording; 2] {
-    let draw = |start_vertex| Command::Draw {
+    let draw = |start_instance| Command::Draw {
         vertices: POINTS.len() as u32 * CORNERS,
         instances: 1,
-        start_vertex,
-        start_instance: 0,
+        start_vertex: 0,
+        start_instance,
     };
     let mut r = Recording::new();
     let mut commands = prologue(&mut r);

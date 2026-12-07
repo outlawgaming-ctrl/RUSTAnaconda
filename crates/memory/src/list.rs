@@ -897,22 +897,17 @@ pub enum Refusal {
     StateNotCarried,
     /// No render target and no depth target is bound.
     NoTargets,
-    /// A start vertex other than 0 (§4: whether the console's index
-    /// includes it is not established).
-    StartVertex(u32),
-    /// An indexed draw's base vertex other than 0: every logged call passes
-    /// 0, and as with the start vertex, whether the console's index
-    /// includes it is not established.
+    /// An indexed draw's negative base vertex: the fetch's buffer would
+    /// start before the view (§4).
     BaseVertex(i32),
-    /// More than one instance (§4).
-    Instances(u32),
-    /// A start instance other than 0, refused with instances (§4).
+    /// A start instance other than 0 (§4): a title shader may read it from
+    /// a user SGPR the host does not fill.
     StartInstance(u32),
 }
 
 impl Refusal {
     /// How many kinds of refusal there are, payloads aside.
-    pub const KINDS: usize = 8;
+    pub const KINDS: usize = 6;
 
     /// This refusal's kind, payload aside, below [`Refusal::KINDS`].
     pub fn kind(&self) -> usize {
@@ -921,10 +916,8 @@ impl Refusal {
             Refusal::NoRootSignature => 1,
             Refusal::StateNotCarried => 2,
             Refusal::NoTargets => 3,
-            Refusal::StartVertex(_) => 4,
-            Refusal::BaseVertex(_) => 5,
-            Refusal::Instances(_) => 6,
-            Refusal::StartInstance(_) => 7,
+            Refusal::BaseVertex(_) => 4,
+            Refusal::StartInstance(_) => 5,
         }
     }
 
@@ -934,9 +927,7 @@ impl Refusal {
         "no root signature",
         "state not carried",
         "no targets",
-        "start vertex",
         "base vertex",
-        "instances",
         "start instance",
     ];
 }
@@ -950,23 +941,17 @@ impl fmt::Display for Refusal {
                 write!(f, "the pipeline holds state the host does not carry")
             }
             Refusal::NoTargets => write!(f, "no render or depth target is bound"),
-            Refusal::StartVertex(v) => write!(f, "start vertex {v}, not 0"),
-            Refusal::BaseVertex(v) => write!(f, "base vertex {v}, not 0"),
-            Refusal::Instances(n) => write!(f, "{n} instances, more than one"),
+            Refusal::BaseVertex(v) => write!(f, "base vertex {v}, below 0"),
             Refusal::StartInstance(i) => write!(f, "start instance {i}, not 0"),
         }
     }
 }
 
-/// Why an instanced draw from `start_vertex` cannot be made with `bound`,
-/// or `None` when it can. The vertex count refuses nothing: a draw of no
-/// vertices draws nothing.
-pub fn draw_refusal(
-    bound: &Bound,
-    instances: u32,
-    start_vertex: u32,
-    start_instance: u32,
-) -> Option<Refusal> {
+/// Why a draw from `start_instance` cannot be made with `bound`, or `None`
+/// when it can. The vertex count, the start vertex and the instances refuse
+/// nothing: the console's vertex and instance indices leave the start out,
+/// and the fetch's buffer starts at the start vertex (§4).
+pub fn draw_refusal(bound: &Bound, start_instance: u32) -> Option<Refusal> {
     let Some(pipeline) = bound.pipeline else {
         return Some(Refusal::NoPipeline);
     };
@@ -977,10 +962,6 @@ pub fn draw_refusal(
         Some(Refusal::StateNotCarried)
     } else if targets.count == 0 && targets.depth.is_none() {
         Some(Refusal::NoTargets)
-    } else if start_vertex != 0 {
-        Some(Refusal::StartVertex(start_vertex))
-    } else if instances > 1 {
-        Some(Refusal::Instances(instances))
     } else if start_instance != 0 {
         Some(Refusal::StartInstance(start_instance))
     } else {
@@ -990,16 +971,14 @@ pub fn draw_refusal(
 
 /// Why an indexed draw from `base_vertex` cannot be made with `bound`, or
 /// `None` when the bound state can make it; the index buffer is replay's
-/// to check. The rules are [`draw_refusal`]'s, the base vertex in place of
-/// the start vertex, checked after the instances.
+/// to check. The rules are [`draw_refusal`]'s, then a negative base vertex.
 pub fn indexed_draw_refusal(
     bound: &Bound,
-    instances: u32,
     base_vertex: i32,
     start_instance: u32,
 ) -> Option<Refusal> {
-    match draw_refusal(bound, instances, 0, start_instance) {
-        None if base_vertex != 0 => Some(Refusal::BaseVertex(base_vertex)),
+    match draw_refusal(bound, start_instance) {
+        None if base_vertex < 0 => Some(Refusal::BaseVertex(base_vertex)),
         why => why,
     }
 }
@@ -1530,29 +1509,29 @@ mod tests {
     #[test]
     fn an_indexed_draw_is_refused_by_the_draw_rules_and_its_base_vertex() {
         let (_, bound) = drawable();
-        assert_eq!(indexed_draw_refusal(&bound, 1, 0, 0), None);
+        assert_eq!(indexed_draw_refusal(&bound, 0, 0), None);
+        assert_eq!(indexed_draw_refusal(&bound, 5, 0), None);
         assert_eq!(
-            indexed_draw_refusal(&bound, 1, -3, 0),
+            indexed_draw_refusal(&bound, -3, 0),
             Some(Refusal::BaseVertex(-3))
         );
         assert_eq!(
-            indexed_draw_refusal(&bound, 2, -3, 0),
-            Some(Refusal::Instances(2)),
-            "the instances are named first"
-        );
-        assert_eq!(
-            indexed_draw_refusal(&bound, 1, 0, 1),
-            Some(Refusal::StartInstance(1))
+            indexed_draw_refusal(&bound, -3, 1),
+            Some(Refusal::StartInstance(1)),
+            "the start instance is named first"
         );
         let without_pipeline = Bound {
             pipeline: None,
             ..bound
         };
         assert_eq!(
-            indexed_draw_refusal(&without_pipeline, 1, 5, 0),
+            indexed_draw_refusal(&without_pipeline, -5, 0),
             Some(Refusal::NoPipeline)
         );
-        assert_eq!(Refusal::BaseVertex(-3).to_string(), "base vertex -3, not 0");
+        assert_eq!(
+            Refusal::BaseVertex(-3).to_string(),
+            "base vertex -3, below 0"
+        );
     }
 
     #[test]
@@ -1672,18 +1651,18 @@ mod tests {
     #[test]
     fn an_undescribed_pipeline_unbinds_the_one_before_it() {
         let (_, mut bound) = drawable();
-        assert_eq!(draw_refusal(&bound, 1, 0, 0), None);
+        assert_eq!(draw_refusal(&bound, 0), None);
         bound.apply(Command::NoPipeline);
         assert_eq!(bound.pipeline, None);
-        assert_eq!(draw_refusal(&bound, 1, 0, 0), Some(Refusal::NoPipeline));
+        assert_eq!(draw_refusal(&bound, 0), Some(Refusal::NoPipeline));
         bound.apply(Command::Pipeline(PIPELINE));
-        assert_eq!(draw_refusal(&bound, 1, 0, 0), None, "a later bind draws");
+        assert_eq!(draw_refusal(&bound, 0), None, "a later bind draws");
         bound.apply(Command::MeshPipeline);
         assert!(
             bound.mesh && bound.pipeline.is_none(),
             "a mesh bind unbinds"
         );
-        assert_eq!(draw_refusal(&bound, 1, 0, 0), Some(Refusal::NoPipeline));
+        assert_eq!(draw_refusal(&bound, 0), Some(Refusal::NoPipeline));
         bound.apply(Command::Pipeline(PIPELINE));
         assert!(!bound.mesh, "a later bind clears it");
     }
@@ -1691,8 +1670,7 @@ mod tests {
     #[test]
     fn a_full_draw_sequence_is_not_refused() {
         let (r, bound) = drawable();
-        assert_eq!(draw_refusal(&bound, 1, 0, 0), None);
-        assert_eq!(draw_refusal(&bound, 0, 0, 0), None, "no instances");
+        assert_eq!(draw_refusal(&bound, 0), None);
         assert_eq!(bound.graphics_tables[&0], 0x40);
         assert_eq!(bound.render_targets.depth, Some(DEPTH));
         let handles = r.bytes(bound.render_targets.handles.unwrap()).unwrap();
@@ -1711,7 +1689,7 @@ mod tests {
             ..bound.clone()
         };
         assert_eq!(
-            draw_refusal(&without_pipeline, 1, 0, 0),
+            draw_refusal(&without_pipeline, 0),
             Some(Refusal::NoPipeline)
         );
 
@@ -1720,7 +1698,7 @@ mod tests {
             ..bound.clone()
         };
         assert_eq!(
-            draw_refusal(&without_signature, 1, 0, 0),
+            draw_refusal(&without_signature, 0),
             Some(Refusal::NoRootSignature)
         );
 
@@ -1732,13 +1710,13 @@ mod tests {
             ..bound.clone()
         };
         assert_eq!(
-            draw_refusal(&not_carried, 1, 0, 0),
+            draw_refusal(&not_carried, 0),
             Some(Refusal::StateNotCarried)
         );
 
         let mut untargeted = bound.clone();
         untargeted.apply(Command::RenderTargets(RenderTargets::default()));
-        assert_eq!(draw_refusal(&untargeted, 1, 0, 0), Some(Refusal::NoTargets));
+        assert_eq!(draw_refusal(&untargeted, 0), Some(Refusal::NoTargets));
         let depth_only = Bound {
             render_targets: RenderTargets {
                 depth: Some(DEPTH),
@@ -1747,16 +1725,11 @@ mod tests {
             ..bound.clone()
         };
         assert_eq!(
-            draw_refusal(&depth_only, 1, 0, 0),
+            draw_refusal(&depth_only, 0),
             None,
             "a depth-only pass draws"
         );
 
-        assert_eq!(draw_refusal(&bound, 1, 6, 0), Some(Refusal::StartVertex(6)));
-        assert_eq!(draw_refusal(&bound, 2, 0, 0), Some(Refusal::Instances(2)));
-        assert_eq!(
-            draw_refusal(&bound, 1, 0, 1),
-            Some(Refusal::StartInstance(1))
-        );
+        assert_eq!(draw_refusal(&bound, 1), Some(Refusal::StartInstance(1)));
     }
 }
