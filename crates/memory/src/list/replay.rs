@@ -22,7 +22,12 @@
 //! compute program and root arguments bound for it ([`Dispatch`],
 //! [`Host::refused_dispatch`]), as evidence of the title's compute work;
 //! one refused after a mark counts in [`MARKED_DISPATCHES`] by the mark's
-//! slot (docs/shader-draw-form.md §12.4 step 7). A mesh
+//! slot (docs/shader-draw-form.md §12.4 step 7). An indirect mesh dispatch
+//! whose count was not read, or was read from a buffer the GPU may write,
+//! is shown to the host with the compute dispatches and buffer barriers
+//! its list holds before it, since the list's start or its last mesh
+//! dispatch ([`MeshIndirectRefused`], [`Host::refused_mesh_indirect`]),
+//! the evidence of which pass writes its count. A mesh
 //! dispatch (slot 129) of `(n, 1, 1)` groups under a mesh pipeline whose
 //! entries were made is handed to the host as a [`MeshDraw`]: what a draw
 //! binds ([`Bindings`], decoded as a draw's is) and its groups
@@ -85,7 +90,8 @@
 
 use super::barrier::TEXTURE_BARRIER_BYTES;
 use super::barrier::{
-    host_barrier, HostBarrier, TextureBarrier, LAYOUT_UNDEFINED, TEXTURE_BARRIERS_MAX,
+    host_barrier, BufferEntry, HostBarrier, TextureBarrier, BUFFER_ENTRY_BYTES, LAYOUT_UNDEFINED,
+    TEXTURE_BARRIERS_MAX,
 };
 use super::target::{bound_targets, Target, TargetKind};
 use super::{
@@ -808,6 +814,190 @@ impl FirstDispatches {
     }
 }
 
+/// What a list holds before an indirect mesh dispatch, since its start or
+/// its last mesh dispatch ([`MeshIndirectRefused::before`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Before {
+    /// A compute dispatch, which replay refused, with the compute program
+    /// and root tables bound for it.
+    Dispatch {
+        program: Option<usize>,
+        groups: Groups,
+        tables: BTreeMap<u32, u64>,
+    },
+    /// A buffer barrier call of `records` records: each one's buffer and
+    /// access, `None` when the recording kept no entries for it.
+    BufferBarrier {
+        records: u32,
+        entries: Option<Vec<BufferEntry>>,
+    },
+}
+
+impl fmt::Display for Before {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Before::Dispatch {
+                program,
+                groups,
+                tables,
+            } => {
+                let program = program.map_or("none".to_string(), |p| p.to_string());
+                write!(f, "dispatch of program {program}, ")?;
+                match groups {
+                    Groups::Direct(groups) => write!(f, "groups {groups:?}")?,
+                    Groups::Indirect { arguments, offset } => {
+                        write!(f, "indirect from {arguments:#x} at {offset:#x}")?
+                    }
+                }
+                let tables: Vec<_> = tables.iter().map(|(i, h)| format!("{i}: {h:#x}")).collect();
+                write!(f, ", tables {{{}}}", tables.join(", "))
+            }
+            Before::BufferBarrier { records, entries } => match entries {
+                None => write!(f, "buffer barrier of {records} records, unread"),
+                Some(entries) => {
+                    let entries: Vec<_> = entries
+                        .iter()
+                        .map(|e| {
+                            let [before, after] = e.access;
+                            format!("{:#x} access {before:#x} to {after:#x}", e.address)
+                        })
+                        .collect();
+                    write!(f, "buffer barrier [{}]", entries.join(", "))
+                }
+            },
+        }
+    }
+}
+
+/// The most [`Before`] entries [`MeshIndirectRefused`]'s line shows, the
+/// last ones: a list's culling passes sit just before its mesh dispatch.
+pub const BEFORE_SHOWN: usize = 32;
+
+/// An indirect mesh dispatch replay refused as [`Unresolved::MeshIndirect`]
+/// or [`Unresolved::MeshIndirectGpuWritten`], for a [`Host`] to log with
+/// what its list holds before it (docs/shader-draw-form.md §12.4 step 7).
+/// It borrows the recording: a host that logs nothing pays nothing.
+#[derive(Clone, Copy, Debug)]
+pub struct MeshIndirectRefused<'a> {
+    /// The arguments buffer's title address.
+    pub buffer: u64,
+    /// The argument's offset in it.
+    pub offset: u64,
+    /// Why it was refused.
+    pub why: Unresolved,
+    recording: &'a Recording,
+    /// The first command of the stretch [`Self::before`] reads: after the
+    /// list's last mesh dispatch, or 0.
+    since: usize,
+    /// The dispatch's own command index.
+    at: usize,
+}
+
+impl MeshIndirectRefused<'_> {
+    /// The compute dispatches and buffer barrier calls between the list's
+    /// start or last mesh dispatch and this one, in order, each dispatch
+    /// with the state bound for it.
+    pub fn before(&self) -> Vec<Before> {
+        let commands = self.recording.commands();
+        let mut bound = Bound::fold(&commands[..self.since]);
+        let mut before = Vec::new();
+        for &command in &commands[self.since..self.at] {
+            let groups = match command {
+                Command::Dispatch { x, y, z } => Some(Groups::Direct([x, y, z])),
+                Command::DispatchIndirect { arguments, offset } => {
+                    Some(Groups::Indirect { arguments, offset })
+                }
+                _ => None,
+            };
+            if let Some(groups) = groups {
+                before.push(Before::Dispatch {
+                    program: bound.compute_program,
+                    groups,
+                    tables: bound.compute_tables.clone(),
+                });
+            }
+            if let Command::BufferBarrier { records, entries } = command {
+                before.push(Before::BufferBarrier {
+                    records,
+                    entries: self.entries(records, entries),
+                });
+            }
+            bound.apply(command);
+        }
+        before
+    }
+
+    /// The `records` entries `span` holds, `None` when it holds another
+    /// number of them.
+    fn entries(&self, records: u32, span: Span) -> Option<Vec<BufferEntry>> {
+        let bytes = self.recording.bytes(span)?;
+        (bytes.len() == records as usize * BUFFER_ENTRY_BYTES).then_some(())?;
+        bytes
+            .chunks_exact(BUFFER_ENTRY_BYTES)
+            .map(BufferEntry::of_bytes)
+            .collect()
+    }
+}
+
+impl fmt::Display for MeshIndirectRefused<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let before = self.before();
+        let dispatches = before
+            .iter()
+            .filter(|b| matches!(b, Before::Dispatch { .. }))
+            .count();
+        let since = match self.since {
+            0 => "the list's start",
+            _ => "its last mesh dispatch",
+        };
+        write!(
+            f,
+            "indirect mesh argument at {:#x} refused as {:?}; since {since}, {dispatches} dispatches and {} buffer barriers",
+            self.buffer.wrapping_add(self.offset),
+            self.why,
+            before.len() - dispatches
+        )?;
+        let hidden = before.len().saturating_sub(BEFORE_SHOWN);
+        if hidden > 0 {
+            write!(f, ", the first {hidden} not shown")?;
+        }
+        let shown: Vec<_> = before[hidden..].iter().map(Before::to_string).collect();
+        write!(f, ": [{}]", shown.join("; "))
+    }
+}
+
+/// Refused indirect mesh dispatches a host logs in a run: enough to see
+/// the passes before the first few, in more than one list.
+pub const MESH_INDIRECTS_LOGGED: u32 = 32;
+
+/// Refused indirect mesh dispatches a host logs of each arguments buffer,
+/// so that one busy buffer does not use up [`MESH_INDIRECTS_LOGGED`].
+pub const MESH_INDIRECTS_LOGGED_EACH_BUFFER: u32 = 4;
+
+/// How many refused indirect mesh dispatches a host logged, in all and by
+/// arguments buffer, so that it logs no more than the caps allow.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FirstMeshIndirects {
+    logged: u32,
+    by_buffer: BTreeMap<u64, u32>,
+}
+
+impl FirstMeshIndirects {
+    /// Whether `mesh` is to be logged; counted when it is.
+    pub fn take(&mut self, mesh: &MeshIndirectRefused) -> bool {
+        if self.logged >= MESH_INDIRECTS_LOGGED {
+            return false;
+        }
+        let of_buffer = self.by_buffer.entry(mesh.buffer).or_default();
+        if *of_buffer >= MESH_INDIRECTS_LOGGED_EACH_BUFFER {
+            return false;
+        }
+        *of_buffer += 1;
+        self.logged += 1;
+        true
+    }
+}
+
 /// What makes decoded draws, clears and barriers on a GPU, or says why not.
 pub trait Host {
     /// Makes `draw`.
@@ -823,6 +1013,9 @@ pub trait Host {
     /// Sees `dispatch`, which replay refuses as [`Unresolved::Compute`]:
     /// a host may log it. Nothing replays compute work yet.
     fn refused_dispatch(&mut self, _dispatch: &Dispatch) {}
+    /// Sees `mesh`, an indirect mesh dispatch replay refuses for its count:
+    /// a host may log it with what came before it.
+    fn refused_mesh_indirect(&mut self, _mesh: &MeshIndirectRefused) {}
 }
 
 /// The host of a GPU that replays nothing: every call is refused for
@@ -900,6 +1093,8 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
     let mut executed = Executed::default();
     for recording in lists {
         let mut bound = Bound::default();
+        // The first command after the list's last mesh dispatch.
+        let mut since_mesh = 0;
         for (index, &command) in recording.commands().iter().enumerate() {
             let mark = recording.marked_before(index);
             let marked = mark.is_some();
@@ -918,10 +1113,24 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                     executed.count_draw(mesh_made(recording, &bound, [x, y, z], stale, host));
                 }
                 // Made as a direct one, from the counts the queue read.
-                Command::DispatchMeshIndirect { .. } => {
-                    let made = recording
+                Command::DispatchMeshIndirect { buffer, offset, .. } => {
+                    let read = recording
                         .mesh_groups(index)
-                        .unwrap_or(Err(Unresolved::MeshIndirect))
+                        .unwrap_or(Err(Unresolved::MeshIndirect));
+                    if let Err(
+                        why @ (Unresolved::MeshIndirect | Unresolved::MeshIndirectGpuWritten),
+                    ) = read
+                    {
+                        host.refused_mesh_indirect(&MeshIndirectRefused {
+                            buffer,
+                            offset,
+                            why,
+                            recording,
+                            since: since_mesh,
+                            at: index,
+                        });
+                    }
+                    let made = read
                         .and_then(|groups| mesh_made(recording, &bound, groups, stale, host))
                         .map(|made| Made {
                             mesh_indirect_assumed: true,
@@ -1021,6 +1230,12 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                 }
                 Command::LostBarrier => stale.lost = true,
                 _ => {}
+            }
+            if matches!(
+                command,
+                Command::DispatchMesh { .. } | Command::DispatchMeshIndirect { .. }
+            ) {
+                since_mesh = index + 1;
             }
             bound.apply(command);
         }
@@ -1652,6 +1867,9 @@ mod tests {
         barriers: Vec<Barrier>,
         /// Each refused dispatch it was shown, as a host logs it.
         dispatches: Vec<String>,
+        /// Each refused indirect mesh dispatch it was shown: its reason and
+        /// what came before it.
+        mesh_indirects: Vec<(Unresolved, Vec<Before>)>,
         /// Every call, in order: "draw", "mesh", "clear" or "barrier".
         calls: Vec<&'static str>,
         draw_answers: Vec<Result<Made, Unresolved>>,
@@ -1699,6 +1917,10 @@ mod tests {
 
         fn refused_dispatch(&mut self, dispatch: &Dispatch) {
             self.dispatches.push(dispatch.to_string());
+        }
+
+        fn refused_mesh_indirect(&mut self, mesh: &MeshIndirectRefused) {
+            self.mesh_indirects.push((mesh.why, mesh.before()));
         }
     }
 
@@ -2800,6 +3022,7 @@ mod tests {
         let mesh_indirect = Command::DispatchMeshIndirect {
             arguments: 0x1000,
             offset: 0x40,
+            buffer: 0xd659c4000,
         };
         let mesh = Command::DispatchMesh { x: 40, y: 1, z: 1 };
         let mut r = drawn(|_| vec![Command::MeshPipeline, mesh, mesh_indirect, DRAW]);
@@ -2969,6 +3192,7 @@ mod tests {
     const MESH_INDIRECT: Command = Command::DispatchMeshIndirect {
         arguments: 0x1000,
         offset: 0x40,
+        buffer: 0xd659c4000,
     };
 
     /// Pushes [`MESH_INDIRECT`] on `r` with the queue's `read` of its
@@ -3012,6 +3236,190 @@ mod tests {
         r.commands.remove(0);
         r.push(mesh_pipeline(DESCRIPTION, TOPOLOGY_TRIANGLE));
         r
+    }
+
+    /// The [`BufferEntry`] of a barrier on the buffer at `address` from
+    /// unordered access to none.
+    fn opened(address: u64) -> BufferEntry {
+        BufferEntry {
+            address,
+            access: [0x10, 0x8],
+        }
+    }
+
+    /// Pushes a buffer barrier call of `entries` on `r`, kept as the api
+    /// side keeps them.
+    fn push_buffer_barrier(r: &mut Recording, entries: &[BufferEntry]) {
+        let bytes: Vec<u8> = entries.iter().flat_map(|e| e.to_bytes()).collect();
+        let entries_span = r.copy(&bytes).unwrap();
+        r.push(Command::BufferBarrier {
+            records: entries.len() as u32,
+            entries: entries_span,
+        });
+    }
+
+    #[test]
+    fn a_refused_indirect_mesh_dispatch_shows_the_dispatches_and_barriers_since_the_last_mesh() {
+        let mut r = mesh_bound();
+        // Before the earlier mesh dispatch: not shown.
+        r.push(Command::ComputePipeline(1));
+        r.push(Command::Dispatch { x: 9, y: 1, z: 1 });
+        r.push(Command::DispatchMesh { x: 2, y: 1, z: 1 });
+        // Since it: two dispatches with a barrier between, the second
+        // under a table bound after the first.
+        r.push(Command::ComputePipeline(7));
+        r.push(Command::Dispatch { x: 4, y: 1, z: 1 });
+        push_buffer_barrier(&mut r, &[opened(0xd659c4000), opened(0xd65a0e8a0)]);
+        r.push(Command::ComputeRootTable {
+            index: 1,
+            handle: 0xabc0,
+        });
+        r.push(Command::DispatchIndirect {
+            arguments: 0x2000,
+            offset: 0x20,
+        });
+        r.push(Command::BufferBarrier {
+            records: 3,
+            entries: Span::default(),
+        });
+        r.push(mesh_pipeline(DESCRIPTION, TOPOLOGY_TRIANGLE));
+        push_indirect(&mut r, Some(Err(Unresolved::MeshIndirectGpuWritten)));
+        let mut host = Fake::default();
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(
+            executed
+                .draws_refused
+                .of(Unresolved::MeshIndirectGpuWritten),
+            1,
+            "still refused"
+        );
+        let tables = BTreeMap::from([(1, 0xabc0)]);
+        assert_eq!(
+            host.mesh_indirects,
+            [(
+                Unresolved::MeshIndirectGpuWritten,
+                vec![
+                    Before::Dispatch {
+                        program: Some(7),
+                        groups: Groups::Direct([4, 1, 1]),
+                        tables: BTreeMap::new(),
+                    },
+                    Before::BufferBarrier {
+                        records: 2,
+                        entries: Some(vec![opened(0xd659c4000), opened(0xd65a0e8a0)]),
+                    },
+                    Before::Dispatch {
+                        program: Some(7),
+                        groups: Groups::Indirect {
+                            arguments: 0x2000,
+                            offset: 0x20,
+                        },
+                        tables,
+                    },
+                    Before::BufferBarrier {
+                        records: 3,
+                        entries: None,
+                    },
+                ]
+            )]
+        );
+    }
+
+    #[test]
+    fn only_an_unread_or_gpu_written_count_is_shown_and_from_the_list_start() {
+        let shown = |read: Option<MeshGroupsRead>| {
+            let mut r = mesh_bound();
+            r.push(Command::ComputePipeline(3));
+            r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+            r.push(mesh_pipeline(DESCRIPTION, TOPOLOGY_TRIANGLE));
+            push_indirect(&mut r, read);
+            let mut host = Fake::default();
+            replay(&[&r], &mut host);
+            host.mesh_indirects
+        };
+        let dispatch = Before::Dispatch {
+            program: Some(3),
+            groups: Groups::Direct([1, 1, 1]),
+            tables: BTreeMap::new(),
+        };
+        assert_eq!(shown(None), [(Unresolved::MeshIndirect, vec![dispatch])]);
+        assert!(shown(Some(Err(Unresolved::MeshIndirectEmpty))).is_empty());
+        assert!(shown(Some(Err(Unresolved::MeshIndirectRange))).is_empty());
+        assert!(shown(Some(Ok([2, 1, 1]))).is_empty());
+    }
+
+    #[test]
+    fn a_marked_indirect_mesh_dispatch_is_not_shown() {
+        let mut r = mesh_bound();
+        r.mark(41);
+        push_indirect(&mut r, Some(Err(Unresolved::MeshIndirectGpuWritten)));
+        let mut host = Fake::default();
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(executed.draws_refused.of(Unresolved::Marked), 1);
+        assert!(host.mesh_indirects.is_empty());
+    }
+
+    #[test]
+    fn the_mesh_indirect_line_names_the_argument_and_shows_the_last_entries() {
+        let mut r = Recording::new();
+        r.push(Command::ComputePipeline(5));
+        for _ in 0..BEFORE_SHOWN + 2 {
+            r.push(Command::Dispatch { x: 2, y: 1, z: 1 });
+        }
+        push_buffer_barrier(&mut r, &[opened(0xd659c4000)]);
+        let at = r.commands().len();
+        let mesh = MeshIndirectRefused {
+            buffer: 0xd659c4000,
+            offset: 0x20,
+            why: Unresolved::MeshIndirectGpuWritten,
+            recording: &r,
+            since: 0,
+            at,
+        };
+        let line = mesh.to_string();
+        assert!(
+            line.starts_with(
+                "indirect mesh argument at 0xd659c4020 refused as MeshIndirectGpuWritten; \
+                 since the list's start, 34 dispatches and 1 buffer barriers, \
+                 the first 3 not shown: [dispatch of program 5, groups [2, 1, 1], tables {}; "
+            ),
+            "{line}"
+        );
+        assert!(
+            line.ends_with("buffer barrier [0xd659c4000 access 0x10 to 0x8]]"),
+            "{line}"
+        );
+        assert_eq!(
+            line.matches("dispatch of program").count(),
+            BEFORE_SHOWN - 1
+        );
+    }
+
+    #[test]
+    fn mesh_indirects_are_logged_under_the_run_and_buffer_caps() {
+        let r = Recording::new();
+        let mesh = |buffer| MeshIndirectRefused {
+            buffer,
+            offset: 0,
+            why: Unresolved::MeshIndirectGpuWritten,
+            recording: &r,
+            since: 0,
+            at: 0,
+        };
+        let mut first = FirstMeshIndirects::default();
+        for _ in 0..MESH_INDIRECTS_LOGGED_EACH_BUFFER {
+            assert!(first.take(&mesh(0x1000)));
+        }
+        assert!(!first.take(&mesh(0x1000)), "past the buffer's cap");
+        let mut buffer = 0x2000;
+        while first.take(&mesh(buffer)) {
+            buffer += 0x1000;
+        }
+        assert_eq!(first.logged, MESH_INDIRECTS_LOGGED, "the run's cap");
+        assert!(
+            !first.take(&mesh(0xf000_0000)),
+            "a new buffer past the run's cap"
+        );
     }
 
     #[test]

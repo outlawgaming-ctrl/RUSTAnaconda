@@ -54,9 +54,9 @@ use super::{
 use crate::shaders::{title_bytes, title_writable};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::barrier::{
-    buffer_gpu_written, buffer_resource, BarrierGroup, TextureBarrier, BUFFER_BARRIERS_MAX,
-    BUFFER_BARRIER_BYTES, BUFFER_GROUP, GROUPS_MAX, GROUP_BYTES, TEXTURE_BARRIERS_MAX,
-    TEXTURE_BARRIER_BYTES, TEXTURE_GROUP,
+    buffer_gpu_written, buffer_resource, BarrierGroup, BufferEntry, TextureBarrier,
+    BUFFER_BARRIERS_MAX, BUFFER_BARRIER_BYTES, BUFFER_ENTRY_BYTES, BUFFER_GROUP, GROUPS_MAX,
+    GROUP_BYTES, TEXTURE_BARRIERS_MAX, TEXTURE_BARRIER_BYTES, TEXTURE_GROUP,
 };
 use anaconda_memory::list::copy::{Buffer, BufferCopy};
 use anaconda_memory::list::dump::Dumps;
@@ -1407,7 +1407,11 @@ fn executed_indirect(on: bool, this: *const List, words: Words) -> u32 {
             INDIRECT_DISPATCH | INDIRECT_DISPATCH_CONSOLE => {
                 Some(Command::DispatchIndirect { arguments, offset })
             }
-            INDIRECT_DISPATCH_MESH => Some(Command::DispatchMeshIndirect { arguments, offset }),
+            INDIRECT_DISPATCH_MESH => Some(Command::DispatchMeshIndirect {
+                arguments,
+                offset,
+                buffer: host_resource(arguments)?.address,
+            }),
             _ => None,
         }
     })
@@ -1518,8 +1522,9 @@ handler!(
     /// shape at both call sites: one group per call, texture records 0x40
     /// apart with flags 0 and every subresource, the result never tested.
     /// Run 157 logged calls of two groups. A call of 1 to [`GROUPS_MAX`]
-    /// groups is served: a buffer group as nothing (`buffer_barriers`), a
-    /// texture group as one `Command::Barrier`; a global group, or any group
+    /// groups is served: a buffer group as one `Command::BufferBarrier`,
+    /// applied as nothing (`buffer_barriers`), a texture group as one
+    /// `Command::Barrier`, in order; a global group, or any group
     /// not taken, leaves the call unserved and marks the list. A buffer
     /// record that gives unordered access marks its buffer as one the
     /// title's GPU may write (docs/shader-draw-form.md §12.4 step 6).
@@ -1532,21 +1537,31 @@ fn barriers(on: bool, this: *const List, words: Words) -> u32 {
     record(on, this, BARRIER, words, |r| {
         let bytes = counted(groups, GROUPS_MAX, GROUP_BYTES, at)?;
         // Every group is checked before any is recorded or counted.
-        let mut texture_groups = Vec::new();
+        let mut taken = Vec::new();
         let mut buffer_records = 0;
         for group in bytes.chunks_exact(GROUP_BYTES) {
             let group = BarrierGroup::of(group)?;
             match group.kind {
-                BUFFER_GROUP => buffer_records += buffer_barriers(group)?,
-                TEXTURE_GROUP => texture_groups.push(texture_barriers(group)?),
+                BUFFER_GROUP => {
+                    let entries = buffer_barriers(group)?;
+                    buffer_records += group.count;
+                    taken.push((BUFFER_GROUP, group.count, entries));
+                }
+                TEXTURE_GROUP => taken.push((TEXTURE_GROUP, group.count, texture_barriers(group)?)),
                 _ => return None,
             }
         }
-        // One command per texture group, in order; a call of buffer groups
-        // only records how many records it held.
+        // One command per group, in order. A buffer group's entries are
+        // evidence only: with no room for them it is recorded without.
         let mut commands = Vec::new();
-        for records in texture_groups {
-            commands.push(Command::Barrier(r.copy(&records).ok()?));
+        for (kind, records, bytes) in taken {
+            commands.push(match kind {
+                TEXTURE_GROUP => Command::Barrier(r.copy(&bytes).ok()?),
+                _ => Command::BufferBarrier {
+                    records,
+                    entries: r.copy(&bytes).unwrap_or_default(),
+                },
+            });
         }
         with_run(|run| {
             count(
@@ -1556,7 +1571,8 @@ fn barriers(on: bool, this: *const List, words: Words) -> u32 {
             )
         });
         let last = commands.pop().unwrap_or(Command::BufferBarrier {
-            records: buffer_records,
+            records: 0,
+            entries: Default::default(),
         });
         commands.into_iter().for_each(|c| r.push(c));
         Some(last)
@@ -1580,13 +1596,14 @@ fn texture_barriers(group: BarrierGroup) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// How many records a buffer `group` holds, when each names a host
-/// resource object: they are applied as nothing and counted
-/// `Hatch::BufferBarrierSkipped` once each by the caller. Once all are
-/// taken, each record that gives unordered access marks its buffer as one
-/// the title's GPU may write. A later group that leaves the call unserved
-/// does not take the mark back: it only refuses more.
-fn buffer_barriers(group: BarrierGroup) -> Option<u32> {
+/// The [`BufferEntry`] bytes of a buffer `group`'s records, when each
+/// names a host resource object: they are applied as nothing and counted
+/// `Hatch::BufferBarrierSkipped` once each by the caller, and the entries
+/// kept for the log. Once all are taken, each record that gives unordered
+/// access marks its buffer as one the title's GPU may write. A later group
+/// that leaves the call unserved does not take the mark back: it only
+/// refuses more.
+fn buffer_barriers(group: BarrierGroup) -> Option<Vec<u8>> {
     let bytes = counted(
         group.count,
         BUFFER_BARRIERS_MAX,
@@ -1594,8 +1611,10 @@ fn buffer_barriers(group: BarrierGroup) -> Option<u32> {
         group.records,
     )?;
     let mut written = Vec::new();
+    let mut entries = Vec::with_capacity(group.count as usize * BUFFER_ENTRY_BYTES);
     for record in bytes.chunks_exact(BUFFER_BARRIER_BYTES) {
         let resource = host_resource(buffer_resource(record)?)?;
+        entries.extend(BufferEntry::of_record(resource.address, record)?.to_bytes());
         if buffer_gpu_written(record) {
             written.push(resource);
         }
@@ -1603,7 +1622,7 @@ fn buffer_barriers(group: BarrierGroup) -> Option<u32> {
     written
         .into_iter()
         .for_each(|r| r.mark_gpu_written(WrittenBy::Barrier));
-    Some(group.count)
+    Some(entries)
 }
 
 #[cfg(test)]
@@ -2640,6 +2659,7 @@ mod tests {
         let indirect = Command::DispatchMeshIndirect {
             arguments: arguments as u64,
             offset: 0x40,
+            buffer: host_resource(arguments as u64).unwrap().address,
         };
         assert_eq!(commands(l), [indirect], "a mesh dispatch");
         let refused = [
@@ -3478,12 +3498,32 @@ mod tests {
     #[test]
     fn a_buffer_barrier_group_is_served_as_nothing() {
         let l = list();
+        let desc = vec![0; super::super::RESOURCE_DESC_BYTES];
+        let at_title = resource_over(desc, 0xd659c4000, true) as u64;
         let records: Vec<u8> = (0..8)
-            .flat_map(|_| buffer_record(barrier_resource()))
+            .flat_map(|n| buffer_record(if n == 0 { at_title } else { barrier_resource() }))
             .collect();
         let eight = group(BUFFER_GROUP, 8, records.as_ptr() as usize);
         assert_eq!(barriers(true, l, w(&[1, eight.as_ptr() as usize])), S_OK);
-        assert_eq!(commands(l), [Command::BufferBarrier { records: 8 }]);
+        let [Command::BufferBarrier {
+            records: 8,
+            entries,
+        }] = commands(l)[..]
+        else {
+            panic!("{:?}", commands(l));
+        };
+        // Each record's buffer and access, kept for the log.
+        let kept = bytes(l, entries);
+        assert_eq!(kept.len(), 8 * BUFFER_ENTRY_BYTES);
+        let first = BufferEntry::of_bytes(&kept[..BUFFER_ENTRY_BYTES]).unwrap();
+        assert_eq!(
+            first,
+            BufferEntry {
+                address: 0xd659c4000,
+                access: [0x80, 0x8]
+            },
+            "the buffer's title address, not its object"
+        );
         assert_eq!(marked(l), (0, None));
         // Not a barrier record replay applies.
         // SAFETY: a list made by `list`.
@@ -3509,7 +3549,7 @@ mod tests {
     }
 
     #[test]
-    fn a_call_of_several_groups_records_each_texture_group() {
+    fn a_call_of_several_groups_records_each_group() {
         // Run 157's form: a buffer group of 3, then a texture group; and a
         // second texture group after them.
         let buffers: Vec<u8> = (0..3)
@@ -3528,13 +3568,15 @@ mod tests {
         .concat();
         let l = list();
         assert_eq!(barriers(true, l, w(&[3, groups.as_ptr() as usize])), S_OK);
-        let [Command::Barrier(both), Command::Barrier(first)] = commands(l)[..] else {
+        let [Command::BufferBarrier { records: 3, .. }, Command::Barrier(both), Command::Barrier(first)] =
+            commands(l)[..]
+        else {
             panic!("{:?}", commands(l));
         };
         assert_eq!(bytes(l, both), textures);
         assert_eq!(bytes(l, first), textures[..TEXTURE_BARRIER_BYTES]);
         assert_eq!(marked(l), (0, None));
-        // Buffer groups only: how many records they held.
+        // Buffer groups only: a command each.
         let two_buffers = [
             group(BUFFER_GROUP, 3, buffers.as_ptr() as usize),
             group(BUFFER_GROUP, 1, buffers.as_ptr() as usize),
@@ -3543,7 +3585,11 @@ mod tests {
         let l = list();
         let words = w(&[2, two_buffers.as_ptr() as usize]);
         assert_eq!(barriers(true, l, words), S_OK);
-        assert_eq!(commands(l), [Command::BufferBarrier { records: 4 }]);
+        let [Command::BufferBarrier { records: 3, .. }, Command::BufferBarrier { records: 1, .. }] =
+            commands(l)[..]
+        else {
+            panic!("{:?}", commands(l));
+        };
         // One group not taken leaves the whole call unserved.
         let global = [
             group(TEXTURE_GROUP, 1, textures.as_ptr() as usize),
@@ -3577,8 +3623,16 @@ mod tests {
             .collect();
         let l = list();
         assert_eq!(barriers(true, l, w(&[10, groups.as_ptr() as usize])), S_OK);
-        assert_eq!(commands(l).len(), 5);
-        assert!(commands(l).iter().all(|c| matches!(c, Command::Barrier(_))));
+        assert_eq!(commands(l).len(), 10, "a command a group");
+        for pair in commands(l).chunks_exact(2) {
+            assert!(matches!(
+                pair,
+                [
+                    Command::Barrier(_),
+                    Command::BufferBarrier { records: 85, .. }
+                ]
+            ));
+        }
         assert_eq!(marked(l), (0, None));
     }
 

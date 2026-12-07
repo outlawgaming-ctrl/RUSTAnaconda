@@ -522,7 +522,11 @@ mod tests {
         let mut held = [5u32, 1, 1];
         let at = held.as_mut_ptr() as u64;
         let arguments = argument_buffer(at);
-        let indirect = |offset| Command::DispatchMeshIndirect { arguments, offset };
+        let indirect = |offset| Command::DispatchMeshIndirect {
+            arguments,
+            offset,
+            buffer: at,
+        };
         let l = list(&[DRAW, indirect(0), indirect(4)]);
         let gpu = Fake::default();
         hand_over(&gpu, &[l], &HatchTally::new());
@@ -548,6 +552,7 @@ mod tests {
         let read = list(&[Command::DispatchMeshIndirect {
             arguments: argument_buffer(to),
             offset: 0,
+            buffer: to,
         }]);
         let gpu = Fake::default();
         hand_over(&gpu, &[list(&[copy]), read], &HatchTally::new());
