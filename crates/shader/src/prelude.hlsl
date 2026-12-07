@@ -288,9 +288,10 @@ uint2 normalised(uint c, uint limit)
     return uint2(c, shift);
 }
 
-// Bits of a single float below its fraction's: the guard bit of a 32-bit
-// window whose top bit is the leading 1.
-static const uint WINDOW_GUARD_BITS = 32u - FLOAT_FRACTION_BITS - 1u;
+// The guard bit's place in a 32-bit window whose top bit is the leading
+// 1: below the 24 bits a single float keeps (the leading 1 and its
+// fraction).
+static const uint WINDOW_GUARD_BITS = 32u - (FLOAT_FRACTION_BITS + 1u) - 1u;
 
 // c / (limit - 1) as a single float's bits, rounded to nearest, for
 // 0 < c < limit - 1 and `limit` 2^m with m 7, 8, 15 or 16
