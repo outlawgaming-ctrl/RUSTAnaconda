@@ -419,8 +419,15 @@ uint typed_lane(uint first, uint facts, bool indexed, uint index, uint2 offset, 
         return TYPED_UNALIGNED;
     }
     uint4 channels = uint4(0u, 0u, 0u, 0u);
-    [loop] for (uint c = 0u; c < typed_channels(facts); c++)
+    uint count = typed_channels(facts);
+    // Unrolled to its four channels: FXC unrolls a loop that indexes a
+    // vector, and refuses one marked [loop] (X3531).
+    [unroll] for (uint c = 0u; c < 4u; c++)
     {
+        if (c >= count)
+        {
+            break;
+        }
         uint2 at = add_pair(element, c * size);
         uint2 loaded = mem_dword(uint2(at.x & ~3u, at.y));
         if (loaded.y == 0u)
