@@ -14,6 +14,14 @@
 //! `ANACONDA_DRAW_RESOLVE` lists descriptions for the first real resolver
 //! ([`DrawResolver`](super::resolve::DrawResolver), first-draw PR K).
 //!
+//! A mesh dispatch (docs/shader-draw-form.md §12.4 step 4) runs in
+//! passes of at most `MESH_GROUPS_PER_PASS` groups: the waves' compute
+//! pipeline writes the pass's wave states into the resolver's `waves`
+//! buffer, which is then read as a resource by the assembly entry's draw
+//! of `GROUP_VERTICES` vertices for each group, and turned back into an
+//! unordered access buffer for the next pass. Each made one counts
+//! `Hatch::MeshLaunchAssumed`.
+//!
 //! A recorded barrier (list slot 146) is applied in command order as a
 //! legacy barrier on the host resource the resolver names: a transition
 //! between the states its layouts map to, or an unordered access barrier.
@@ -22,8 +30,9 @@ use super::blit::{buffer_desc, committed, transition};
 use super::commands::Commands;
 use super::context::GpuContext;
 use super::draw::{
-    GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT, MEMORY1_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT,
-    VERTEX_STOPS_ROOT,
+    COMPUTE_IMAGE_ROOT, COMPUTE_LAUNCH_ROOT, COMPUTE_MEMORY1_ROOT, COMPUTE_MEMORY_ROOT,
+    COMPUTE_WAVES_ROOT, GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT, MEMORY1_ROOT, MEMORY_ROOT,
+    PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT, WAVES_ROOT,
 };
 use super::event::Event;
 use anaconda_memory::list::barrier::{
@@ -32,8 +41,8 @@ use anaconda_memory::list::barrier::{
     TEXTURE_GROUP,
 };
 use anaconda_memory::list::replay::{
-    refuse_all, replay, Barrier, Clear, DepthStencilClear, Draw, Executed, Frame, Host, Made,
-    MeshDraw, Stale, Tally, Unresolved, MARKED_REFUSED, STATE_REFUSED, VIEWPORT_BOUNDS_MAX,
+    refuse_all, replay, Barrier, Bindings, Clear, DepthStencilClear, Draw, Executed, Frame, Host,
+    Made, MeshDraw, Stale, Tally, Unresolved, MARKED_REFUSED, STATE_REFUSED, VIEWPORT_BOUNDS_MAX,
     VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::resolve::{differing_texels, probe_points, texels_line, PROBE_POINTS};
@@ -41,6 +50,7 @@ use anaconda_memory::list::target::Target;
 use anaconda_memory::list::{
     IndexBuffer, IndexFormat, Recording, Refusal, Topology, RENDER_TARGETS_MAX, VIEWPORTS_MAX,
 };
+use anaconda_shader::{GROUP_VERTICES, GROUP_WAVES};
 use std::collections::{BTreeSet, HashSet};
 use std::mem::{offset_of, size_of, ManuallyDrop};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -65,9 +75,10 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATES,
     D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST,
     D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_READ,
-    D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-    D3D12_RESOURCE_UAV_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT, D3D12_TEXTURE_BARRIER,
+    D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_UAV_BARRIER,
+    D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT, D3D12_TEXTURE_BARRIER,
     D3D12_TEXTURE_BARRIER_FLAG_DISCARD, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
     D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE,
@@ -215,6 +226,14 @@ pub trait Resolve: Send + Sync {
         Err(Unresolved::Arguments)
     }
 
+    /// The shader inputs of `mesh`, its passes' launch blocks and the
+    /// `waves` buffer they run in, or why there are none:
+    /// [`Unresolved::MeshDispatch`] when the resolver makes no mesh draws.
+    fn mesh_arguments(&self, mesh: &MeshDraw) -> Result<MeshArguments, Unresolved> {
+        let _ = mesh;
+        Err(Unresolved::MeshDispatch)
+    }
+
     /// The shader-visible heap that [`Arguments::image`] handles lie in,
     /// set on the list before a draw that samples.
     fn image_heap(&self) -> Option<ID3D12DescriptorHeap> {
@@ -248,7 +267,7 @@ pub trait Resolve: Send + Sync {
     /// What `ANACONDA_DRAW_PROBE` says of `draw`, just made: its line and
     /// the textures whose texels are read right after it; `None` when the
     /// draw is not probed. Evidence only: nothing it returns is drawn with.
-    fn probe(&self, draw: &Draw) -> Option<Probe> {
+    fn probe(&self, draw: &Bindings) -> Option<Probe> {
         let _ = draw;
         None
     }
@@ -276,6 +295,10 @@ impl<R: Resolve + ?Sized> Resolve for Arc<R> {
         (**self).arguments(draw)
     }
 
+    fn mesh_arguments(&self, mesh: &MeshDraw) -> Result<MeshArguments, Unresolved> {
+        (**self).mesh_arguments(mesh)
+    }
+
     fn image_heap(&self) -> Option<ID3D12DescriptorHeap> {
         (**self).image_heap()
     }
@@ -292,7 +315,7 @@ impl<R: Resolve + ?Sized> Resolve for Arc<R> {
         (**self).state(resource)
     }
 
-    fn probe(&self, draw: &Draw) -> Option<Probe> {
+    fn probe(&self, draw: &Bindings) -> Option<Probe> {
         (**self).probe(draw)
     }
 }
@@ -351,6 +374,46 @@ pub struct Pipeline {
     pub root: ID3D12RootSignature,
     /// Whether the draw waited for it to compile (§9.6).
     pub waited: bool,
+    /// A mesh pipeline's compute pipeline of its waves; `None` for every
+    /// other pipeline.
+    pub waves: Option<WavesPipeline>,
+}
+
+/// A mesh pipeline's compute pipeline of its waves
+/// (`anaconda_shader::Lowered::mesh_waves`) and the compute root signature
+/// it was made over ([`draw::compute_root_signature`](super::draw::compute_root_signature)).
+#[derive(Clone)]
+pub struct WavesPipeline {
+    /// The compute pipeline state a mesh pass sets before its dispatch.
+    pub state: ID3D12PipelineState,
+    /// The root signature `state` was made over.
+    pub root: ID3D12RootSignature,
+}
+
+/// The shader inputs of a mesh draw ([`Resolve::mesh_arguments`]).
+pub struct MeshArguments {
+    /// What both stages of every pass read, as a draw's: `launch` is the
+    /// first pass's block.
+    pub draw: Arguments,
+    /// The buffer the waves of each pass are written to, at
+    /// [`COMPUTE_WAVES_ROOT`], and read from, at [`WAVES_ROOT`]: in the
+    /// unordered access state between passes, held by the resolver until
+    /// [`Resolve::ran`], and as large as the largest pass needs.
+    pub waves: ID3D12Resource,
+    /// Each pass in order
+    /// (`anaconda_memory::list::resolve::mesh_passes`): its launch block
+    /// (`anaconda_shader::mesh_pass_launch`) and its groups.
+    pub passes: Vec<MeshPass>,
+}
+
+/// One host pass of a mesh draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeshPass {
+    /// The GPU address of its launch block, whose tail names its first
+    /// group.
+    pub launch: u64,
+    /// Its groups: two waves each dispatched, one instance each drawn.
+    pub groups: u32,
 }
 
 /// The GPU addresses of the buffers behind the parameters of
@@ -866,6 +929,18 @@ struct Recorder<'a> {
     probes: Vec<Probed>,
 }
 
+/// What [`Recorder::set_draw_state`] sets of one draw or mesh pass.
+struct Set<'a> {
+    pipeline: &'a Pipeline,
+    arguments: &'a Arguments,
+    /// The sampled image's table and its heap.
+    image: Option<&'a (u64, ID3D12DescriptorHeap)>,
+    targets: &'a [D3D12_CPU_DESCRIPTOR_HANDLE],
+    depth: Option<&'a D3D12_CPU_DESCRIPTOR_HANDLE>,
+    /// What [`WAVES_ROOT`] reads: a mesh pass's `waves` buffer.
+    waves: u64,
+}
+
 impl Recorder<'_> {
     /// The host list, begun now if this is its first use.
     fn list(&mut self) -> Result<ID3D12GraphicsCommandList, Unresolved> {
@@ -887,7 +962,7 @@ impl Recorder<'_> {
     /// Logs `draw`'s probe line, if the resolver probes it, and records
     /// into `list`, after the draw, the copies of each probed texture's
     /// texels. A texture that cannot be probed is logged and skipped.
-    fn probe(&mut self, list: &ID3D12GraphicsCommandList, draw: &Draw) {
+    fn probe(&mut self, list: &ID3D12GraphicsCommandList, draw: &Bindings) {
         let Some(probe) = self.resolve.probe(draw) else {
             return;
         };
@@ -1016,8 +1091,12 @@ impl Host for Recorder<'_> {
         made
     }
 
-    fn mesh(&mut self, _mesh: &MeshDraw) -> Result<Made, Unresolved> {
-        Err(Unresolved::MeshDispatch)
+    fn mesh(&mut self, mesh: &MeshDraw) -> Result<Made, Unresolved> {
+        let made = self.mesh_on_host(mesh);
+        if let Err(why) = made {
+            log_refused(mesh.description, why);
+        }
+        made
     }
 
     fn clear(&mut self, clear: &Clear) -> Result<(), Unresolved> {
@@ -1064,20 +1143,7 @@ impl Recorder<'_> {
             Topology::RectangleList => return Err(Unresolved::RectangleTopologyType),
         };
         let pipeline = self.resolve.pipeline(draw.description)?;
-        let targets = draw
-            .targets
-            .iter()
-            .map(|target| self.resolve.render_target(target))
-            .collect::<Option<Vec<_>>>()
-            .ok_or(Unresolved::Targets)?;
-        let depth = match &draw.depth {
-            Some(target) => Some(
-                self.resolve
-                    .depth_target(target)
-                    .ok_or(Unresolved::Targets)?,
-            ),
-            None => None,
-        };
+        let (targets, depth) = self.targets(draw)?;
         let indices = match draw.indexed {
             Some(indexed) => {
                 let location = self
@@ -1097,12 +1163,185 @@ impl Recorder<'_> {
         // name the frame's shown target, so only a draw about to be made
         // asks for them.
         let arguments = self.resolve.arguments(draw)?;
-        // A resolver that gives an image gives its heap; a draw that samples
-        // with no heap to bind is refused, never made with t2 unbound.
-        let image = match arguments.image {
-            None => None,
-            Some(ptr) => Some((ptr, self.resolve.image_heap().ok_or(Unresolved::Host)?)),
+        let image = self.image(&arguments)?;
+        let list = self.list()?;
+        // No entry of a draw that is not a mesh draw reads `waves`, and a
+        // root SRV cannot be null.
+        let set = Set {
+            pipeline: &pipeline,
+            arguments: &arguments,
+            image: image.as_ref(),
+            targets: &targets,
+            depth: depth.as_ref(),
+            waves: arguments.memory,
         };
+        self.set_draw_state(&list, draw, &set);
+        // SAFETY: the list is open and its state is set; the decode capped
+        // every count and checked that an index buffer holds the indices.
+        unsafe {
+            list.IASetPrimitiveTopology(topology);
+            match indices {
+                // The base vertex is 0: the decode refuses any other.
+                Some((view, start_index)) => {
+                    list.IASetIndexBuffer(Some(&view));
+                    list.DrawIndexedInstanced(draw.vertices, draw.instances, start_index, 0, 0);
+                }
+                None => list.DrawInstanced(draw.vertices, draw.instances, 0, 0),
+            }
+        }
+        self.probe(&list, draw);
+        let waited = pipeline.waited;
+        self.kept.push(pipeline);
+        Ok(Made {
+            waited,
+            approximate: arguments.approximate,
+            fetch_assumed: arguments.fetch_assumed,
+            interpolation_assumed: arguments.interpolation_assumed,
+            placeholder: arguments.placeholder,
+            mesh_launch_assumed: false,
+        })
+    }
+
+    /// [`Host::mesh`], without the log: each pass dispatches the waves'
+    /// compute pipeline, two waves a group, then draws the assembly entry
+    /// over them, [`GROUP_VERTICES`] vertices for each group.
+    ///
+    /// The `waves` buffer is not cleared first: a pass dispatches exactly
+    /// the waves its groups own and the assembly entry reads no other, so
+    /// every state it reads was written by that pass.
+    fn mesh_on_host(&mut self, mesh: &MeshDraw) -> Result<Made, Unresolved> {
+        let pipeline = self.resolve.pipeline(mesh.description)?;
+        // A pipeline the api described as a mesh one is made with its
+        // waves' compute pipeline, or not made.
+        let compute = pipeline.waves.clone().ok_or(Unresolved::PipelineNotMade)?;
+        let (targets, depth) = self.targets(mesh)?;
+        let arguments = self.resolve.mesh_arguments(mesh)?;
+        let image = self.image(&arguments.draw)?;
+        let list = self.list()?;
+        let waves = &arguments.waves;
+        // SAFETY: a live buffer, held by the resolver until the list ran.
+        let at = unsafe { waves.GetGPUVirtualAddress() };
+        for (n, pass) in arguments.passes.iter().enumerate() {
+            // SAFETY: the list is open. The compute pipeline and its root
+            // signature are kept with `pipeline` until the GPU has run the
+            // list; the addresses and the heap are the resolver's, live
+            // until `execute` returns. The waves buffer is in the unordered
+            // access state between passes, and `MESH_GROUPS_PER_PASS`
+            // keeps the dispatch far under D3D12's group count limit.
+            unsafe {
+                list.SetComputeRootSignature(&compute.root);
+                list.SetPipelineState(&compute.state);
+                list.SetComputeRootUnorderedAccessView(COMPUTE_WAVES_ROOT, at);
+                list.SetComputeRootShaderResourceView(COMPUTE_MEMORY_ROOT, arguments.draw.memory);
+                list.SetComputeRootShaderResourceView(COMPUTE_LAUNCH_ROOT, pass.launch);
+                list.SetComputeRootShaderResourceView(COMPUTE_MEMORY1_ROOT, arguments.draw.memory1);
+                // The block carries the image's T# for the pixel entry, so
+                // a wave that samples reads the same table.
+                if let Some((ptr, heap)) = &image {
+                    list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                    list.SetComputeRootDescriptorTable(
+                        COMPUTE_IMAGE_ROOT,
+                        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: *ptr },
+                    );
+                }
+                list.Dispatch(pass.groups * GROUP_WAVES as u32, 1, 1);
+                list.ResourceBarrier(&[transition(
+                    waves,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
+            }
+            let pass_arguments = Arguments {
+                launch: pass.launch,
+                // A placeholder target is filled once, before the first pass.
+                fill: arguments.draw.fill && n == 0,
+                ..arguments.draw
+            };
+            let set = Set {
+                pipeline: &pipeline,
+                arguments: &pass_arguments,
+                image: image.as_ref(),
+                targets: &targets,
+                depth: depth.as_ref(),
+                waves: at,
+            };
+            self.set_draw_state(&list, mesh, &set);
+            // SAFETY: the list is open and its state is set; the waves
+            // buffer goes back to unordered access for the next pass.
+            unsafe {
+                list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                list.DrawInstanced(GROUP_VERTICES as u32, pass.groups, 0, 0);
+                list.ResourceBarrier(&[transition(
+                    waves,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+            }
+        }
+        self.probe(&list, mesh);
+        let waited = pipeline.waited;
+        self.kept.push(pipeline);
+        Ok(Made {
+            waited,
+            approximate: arguments.draw.approximate,
+            fetch_assumed: false,
+            interpolation_assumed: arguments.draw.interpolation_assumed,
+            placeholder: arguments.draw.placeholder,
+            mesh_launch_assumed: true,
+        })
+    }
+
+    /// The host views of `draw`'s render targets and depth target, or
+    /// [`Unresolved::Targets`] when the resolver has one of them not.
+    #[allow(clippy::type_complexity)]
+    fn targets(
+        &self,
+        draw: &Bindings,
+    ) -> Result<
+        (
+            Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+            Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+        ),
+        Unresolved,
+    > {
+        let targets = draw
+            .targets
+            .iter()
+            .map(|target| self.resolve.render_target(target))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Unresolved::Targets)?;
+        let depth = match &draw.depth {
+            Some(target) => Some(
+                self.resolve
+                    .depth_target(target)
+                    .ok_or(Unresolved::Targets)?,
+            ),
+            None => None,
+        };
+        Ok((targets, depth))
+    }
+
+    /// The sampled image's table in `arguments` with the heap it lies in.
+    /// A resolver that gives an image gives its heap; a draw that samples
+    /// with no heap to bind is refused, never made with t2 unbound.
+    fn image(
+        &self,
+        arguments: &Arguments,
+    ) -> Result<Option<(u64, ID3D12DescriptorHeap)>, Unresolved> {
+        match arguments.image {
+            None => Ok(None),
+            Some(ptr) => Ok(Some((
+                ptr,
+                self.resolve.image_heap().ok_or(Unresolved::Host)?,
+            ))),
+        }
+    }
+
+    /// Sets on `list` all the graphics state a draw of `draw` reads but
+    /// its topology: `set`'s pipeline, root arguments and views, and
+    /// `draw`'s viewports, scissors, blend factor, stencil reference and
+    /// depth bounds; and fills a placeholder target when `set` says to.
+    fn set_draw_state(&mut self, list: &ID3D12GraphicsCommandList, draw: &Bindings, set: &Set) {
         let viewports: Vec<D3D12_VIEWPORT> = draw
             .viewports
             .iter()
@@ -1125,7 +1364,6 @@ impl Recorder<'_> {
                 bottom,
             })
             .collect();
-        let list = self.list()?;
         let bounds = draw.depth_bounds.unwrap_or(NO_DEPTH_BOUNDS);
         if bounds != self.depth_bounds {
             let bounded = list.cast::<ID3D12GraphicsCommandList1>();
@@ -1137,40 +1375,40 @@ impl Recorder<'_> {
                 self.depth_bounds = bounds;
             }
         }
+        let (pipeline, arguments, targets) = (set.pipeline, set.arguments, set.targets);
         // SAFETY: the list is open. The pipeline and root signature are
         // kept until the GPU has run the list; the views and addresses are
         // the resolver's, live until `execute` returns (see `Resolve`).
-        // The decode capped every count, checked every viewport and
-        // rectangle, and checked that an index buffer holds the indices. The draw sets all the state it uses, so none is left
-        // from an earlier draw; the stencil reference stays at the list's
-        // reset value, as no recorded command sets it.
+        // The decode capped every count and checked every viewport and
+        // rectangle. The draw sets all the state it uses, so none is left
+        // from an earlier draw.
         unsafe {
             list.SetGraphicsRootSignature(&pipeline.root);
             list.SetPipelineState(&pipeline.state);
             list.SetGraphicsRootShaderResourceView(MEMORY_ROOT, arguments.memory);
             list.SetGraphicsRootShaderResourceView(LAUNCH_ROOT, arguments.launch);
             list.SetGraphicsRootShaderResourceView(MEMORY1_ROOT, arguments.memory1);
+            list.SetGraphicsRootShaderResourceView(WAVES_ROOT, set.waves);
             list.SetGraphicsRootUnorderedAccessView(VERTEX_STOPS_ROOT, arguments.vertex_stops);
             list.SetGraphicsRootUnorderedAccessView(PIXEL_STOPS_ROOT, arguments.pixel_stops);
             list.SetGraphicsRootUnorderedAccessView(GEOMETRY_STOPS_ROOT, arguments.geometry_stops);
-            if let Some((ptr, heap)) = image {
-                list.SetDescriptorHeaps(&[Some(heap)]);
+            if let Some((ptr, heap)) = set.image {
+                list.SetDescriptorHeaps(&[Some(heap.clone())]);
                 list.SetGraphicsRootDescriptorTable(
                     IMAGE_ROOT,
-                    D3D12_GPU_DESCRIPTOR_HANDLE { ptr },
+                    D3D12_GPU_DESCRIPTOR_HANDLE { ptr: *ptr },
                 );
             }
             list.OMSetRenderTargets(
                 targets.len() as u32,
                 (!targets.is_empty()).then_some(targets.as_ptr()),
                 false,
-                depth.as_ref().map(std::ptr::from_ref),
+                set.depth.map(std::ptr::from_ref),
             );
             list.RSSetViewports(&viewports);
             list.RSSetScissorRects(&scissors);
             list.OMSetBlendFactor(Some(&draw.blend_factor));
             list.OMSetStencilRef(draw.stencil_ref);
-            list.IASetPrimitiveTopology(topology);
             if let Some(&view) = targets.first().filter(|_| arguments.fill) {
                 list.ClearRenderTargetView(view, &PLACEHOLDER_FILL, None);
                 if let Some(first) = draw.targets.first() {
@@ -1180,26 +1418,7 @@ impl Recorder<'_> {
                     ));
                 }
             }
-            match indices {
-                // The base vertex is 0: the decode refuses any other.
-                Some((view, start_index)) => {
-                    list.IASetIndexBuffer(Some(&view));
-                    list.DrawIndexedInstanced(draw.vertices, draw.instances, start_index, 0, 0);
-                }
-                None => list.DrawInstanced(draw.vertices, draw.instances, 0, 0),
-            }
         }
-        self.probe(&list, draw);
-        let waited = pipeline.waited;
-        self.kept.push(pipeline);
-        Ok(Made {
-            waited,
-            approximate: arguments.approximate,
-            fetch_assumed: arguments.fetch_assumed,
-            interpolation_assumed: arguments.interpolation_assumed,
-            placeholder: arguments.placeholder,
-            mesh_launch_assumed: false,
-        })
     }
 
     /// [`Host::clear`].

@@ -68,20 +68,28 @@
 //!   mapped for the CPU: the launch ring in an upload heap, the stop ring
 //!   in a custom write-back heap the GPU writes as a UAV, zeroed on the CPU
 //!   before the list and read after its fence (`Hatch::ShaderStopped`).
+//! - A mesh draw (docs/shader-draw-form.md §12.4 step 4) is resolved as
+//!   a draw is, but fetches nothing, and gets one launch block for each
+//!   of its passes (`mesh_passes`, `mesh_pass_launch`) and the one
+//!   `waves` buffer, on a default heap in the unordered access state,
+//!   grown to the largest pass yet; a buffer outgrown is held until the
+//!   execute ran. Its pipeline must be a mesh one
+//!   ([`Unresolved::MeshDispatch`]).
 
 use super::blit::{buffer_desc, committed, committed_on, shader_visible_heap};
 use super::draw::{host_format, DrawPipelines};
-use super::replay::{self, Arguments, Pipeline, Resolve};
+use super::replay::{self, Arguments, MeshArguments, MeshPass, Pipeline, Resolve};
 use super::title_memory::{self, Held};
 use crate::upload_ring::UploadRing;
 use anaconda_memory::list::barrier::{
     STATE_DEPTH_WRITE, STATE_PIXEL_SHADER_RESOURCE, STATE_RENDER_TARGET, STATE_UNORDERED_ACCESS,
 };
-use anaconda_memory::list::replay::{Barrier, Draw, Unresolved};
+use anaconda_memory::list::replay::{Barrier, Bindings, Draw, MeshDraw, Unresolved};
 use anaconda_memory::list::resolve::{
-    draw_work, fetch_assumed_line, fetch_buffer, fetch_view, image_address, launch_sgprs, made_line,
-    memory_address, placeholder, probe_line, region_refusal, resource_description, stops_reached,
-    table_address, table_shadowed, target_refusal, vertex_line, DrawFacts, ProbedImage,
+    draw_work, fetch_assumed_line, fetch_buffer, fetch_view, image_address, launch_sgprs,
+    made_line, memory_address, mesh_passes, mesh_work, placeholder, probe_line, region_refusal,
+    resource_description, stops_reached, table_address, table_shadowed, target_refusal,
+    vertex_line, waves_bytes, DrawFacts, ProbedImage, MESH_GROUPS_PER_PASS,
 };
 use anaconda_memory::list::shader_view::{image_base, sampled};
 use anaconda_memory::list::target::{
@@ -90,7 +98,7 @@ use anaconda_memory::list::target::{
 use anaconda_memory::list::{IndexBuffer, PlanChanged};
 use anaconda_memory::Descriptions;
 use anaconda_pipeline::launch::SourceKind;
-use anaconda_shader::{draw_launch, ImageSite, Region};
+use anaconda_shader::{draw_launch, mesh_pass_launch, ImageSite, Region};
 use anaconda_texture::Description;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -131,6 +139,26 @@ type TextureKey = (u64, Description, TargetKind);
 /// A view of one target's texture: its descriptor's one-slot heap, kept
 /// alive, and the descriptor.
 type View = (ID3D12DescriptorHeap, D3D12_CPU_DESCRIPTOR_HANDLE);
+
+/// What the shader inputs are resolved for.
+#[derive(Clone, Copy)]
+enum Work<'a> {
+    Draw(&'a Draw),
+    Mesh(&'a MeshDraw),
+}
+
+impl Work<'_> {
+    /// What it binds.
+    fn bindings(&self) -> &Bindings {
+        match self {
+            Work::Draw(draw) => draw,
+            Work::Mesh(mesh) => mesh,
+        }
+    }
+}
+
+/// The waves buffer of a mesh draw and its passes.
+type Passes = (ID3D12Resource, Vec<MeshPass>);
 
 /// The first real resolver: it shares the heaps' regions and draw
 /// pipelines, and owns the targets and the two rings.
@@ -177,6 +205,12 @@ struct Inner {
     executes: u64,
     /// Every line logged, so each is logged once.
     logged: HashSet<String>,
+    /// The mesh passes' `waves` buffer and its bytes, grown to the largest
+    /// pass yet.
+    waves: Option<(ID3D12Resource, u64)>,
+    /// The `waves` buffers outgrown since the last [`Resolve::ran`]: a
+    /// list not yet run may read them.
+    retired: Vec<ID3D12Resource>,
     /// Whether a placeholder target is filled with
     /// [`replay::PLACEHOLDER_FILL`] before its first draw
     /// (`ANACONDA_PLACEHOLDER_FILL`).
@@ -356,6 +390,8 @@ impl DrawResolver {
                 probed: 0,
                 probed_descriptions: HashSet::new(),
                 last_image: None,
+                waves: None,
+                retired: Vec::new(),
             }),
         })
     }
@@ -526,7 +562,7 @@ impl DrawResolver {
     /// format, and whether it can be read in place). Read without the
     /// title's ordering, so a value may be torn or stale: evidence only,
     /// never a draw's input.
-    fn log_tables(&self, draw: &Draw) {
+    fn log_tables(&self, draw: &Bindings) {
         if draw.tables.is_empty()
             || !self
                 .inner
@@ -991,6 +1027,120 @@ impl Resolve for DrawResolver {
     }
 
     fn arguments(&self, draw: &Draw) -> Result<Arguments, Unresolved> {
+        self.argued(Work::Draw(draw))
+            .map(|(arguments, _)| arguments)
+    }
+
+    fn mesh_arguments(&self, mesh: &MeshDraw) -> Result<MeshArguments, Unresolved> {
+        let (draw, passes) = self.argued(Work::Mesh(mesh))?;
+        // `argued` gives a mesh draw its passes.
+        let (waves, passes) = passes.ok_or(Unresolved::MeshDispatch)?;
+        Ok(MeshArguments {
+            draw,
+            waves,
+            passes,
+        })
+    }
+
+    fn image_heap(&self) -> Option<ID3D12DescriptorHeap> {
+        Some(self.images.clone())
+    }
+
+    fn probe(&self, draw: &Bindings) -> Option<replay::Probe> {
+        let n = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.probes_left == 0 {
+                return None;
+            }
+            if !inner.probed_descriptions.insert(draw.description) {
+                inner.last_image = None;
+                return None;
+            }
+            inner.probes_left -= 1;
+            inner.probed += 1;
+            inner.probed
+        };
+        // The pipeline was asked for before the draw was made. Taken with
+        // the inner lock released, as `arguments` takes them.
+        let Some(blend) = self
+            .draws
+            .lock()
+            .unwrap()
+            .facts(draw.description)
+            .map(|f| f.blend)
+        else {
+            eprintln!(
+                "[graphics] resolve: description {}: probe {n}: no draw facts",
+                draw.description
+            );
+            return None;
+        };
+        let mut inner = self.inner.lock().unwrap();
+        let mut textures = Vec::new();
+        for target in &draw.targets {
+            let what = format!("target {:#x}", target.view.resource);
+            match inner.texture_in(texture_key(target)) {
+                Some((texture, state)) => textures.push((what, texture, state)),
+                None => eprintln!(
+                    "[graphics] resolve: description {}: probe {n}: {what}: no texture in a known state",
+                    draw.description
+                ),
+            }
+        }
+        let image = inner.last_image.take().map(|(base, written)| {
+            // `image` found this key for the draw just made.
+            let key = inner.by_address.get(&base).copied();
+            let what = format!("sampled {base:#x}");
+            match key.and_then(|key| inner.texture_in(key)) {
+                Some((texture, state)) => textures.push((what, texture, state)),
+                None => eprintln!(
+                    "[graphics] resolve: description {}: probe {n}: {what}: no texture in a known state",
+                    draw.description
+                ),
+            }
+            ProbedImage {
+                base,
+                resource: key.map_or(0, |key| key.0),
+                written,
+            }
+        });
+        let line = probe_line(n, draw, &blend, image);
+        Some(replay::Probe { n, line, textures })
+    }
+
+    fn ran(&self) -> u64 {
+        let mut inner = self.inner.lock().unwrap();
+        let pending = std::mem::take(&mut inner.pending);
+        let mut reached = 0;
+        for draw in &pending {
+            let counts = inner.stops.read(draw.at, draw.stop_slots.iter().sum());
+            reached += stops_reached(&counts);
+            for (line, lanes) in draw.reached(&counts) {
+                // Logged once a reason; the first draw's count says how
+                // many lanes ran (millions: the pixel entry ran screen-wide).
+                if inner.logged.insert(line.clone()) {
+                    eprintln!("[graphics] resolve: {line} ({lanes} lanes, first draw)");
+                }
+            }
+        }
+        inner.executes += 1;
+        // A placeholder target is filled again in the next execute, so a
+        // capture of any frame shows what that frame's draws wrote.
+        inner.filled.clear();
+        let execute = inner.executes;
+        inner.launch.free(execute);
+        inner.stops.free(execute);
+        inner.retired.clear();
+        reached
+    }
+}
+
+impl DrawResolver {
+    /// [`Resolve::arguments`] and [`Resolve::mesh_arguments`]: a mesh
+    /// draw's passes come with its arguments, whose launch block is the
+    /// first pass's.
+    fn argued(&self, work: Work<'_>) -> Result<(Arguments, Option<Passes>), Unresolved> {
+        let draw = work.bindings();
         // The pipeline was asked for first, which kept its facts.
         let facts = self
             .draws
@@ -1002,9 +1152,18 @@ impl Resolve for DrawResolver {
         if let Some(why) = target_refusal(&facts, draw) {
             return Err(why);
         }
-        let fetched = fetch_buffer(&facts, draw).inspect_err(|_| {
-            self.log_fetch_refused(&facts, draw);
-        })?;
+        // A mesh draw is made only under a mesh pipeline, which fetches
+        // nothing.
+        let wave_dwords = match work {
+            Work::Draw(_) => None,
+            Work::Mesh(_) => Some(facts.mesh.ok_or(Unresolved::MeshDispatch)?),
+        };
+        let fetched = match work {
+            Work::Draw(drawn) => fetch_buffer(&facts, drawn).inspect_err(|_| {
+                self.log_fetch_refused(&facts, drawn);
+            })?,
+            Work::Mesh(_) => None,
+        };
         let launch = match &facts.launch {
             Ok(launch) => launch,
             Err(why) => {
@@ -1108,9 +1267,9 @@ impl Resolve for DrawResolver {
             });
         let made = format!("made {}", draw.description);
         let first = !self.inner.lock().unwrap().logged.contains(&made);
-        let fetch_lines = match (&facts.fetch, &fetched) {
-            (Some(fetch), Some((buffer, _))) if first => {
-                let vertex_0 = self.vertex_said(&facts, draw);
+        let fetch_lines = match (&facts.fetch, &fetched, work) {
+            (Some(fetch), Some((buffer, _)), Work::Draw(drawn)) if first => {
+                let vertex_0 = self.vertex_said(&facts, drawn);
                 let assumed = fetch_assumed_line(draw.description, fetch, buffer);
                 vertex_0
                     .map(|line| format!("{line} (read unordered, evidence only)"))
@@ -1145,23 +1304,49 @@ impl Resolve for DrawResolver {
         };
         let buffer = fetched.as_ref().map(|(_, buffer)| buffer);
         let words = image.map(|(words, ..)| words);
-        let block = draw_launch(
-            &sgprs,
-            launch.prim_mask_sgpr,
-            [region, region1],
-            buffer,
-            words,
-        );
+        let regions = [region, region1];
+        // One block for a draw; one for each pass of a mesh draw.
+        let blocks: Vec<(Vec<u32>, u32)> = match work {
+            Work::Draw(_) => {
+                let block = draw_launch(&sgprs, launch.prim_mask_sgpr, regions, buffer, words);
+                vec![(block, 0)]
+            }
+            Work::Mesh(mesh) => mesh_passes(mesh.groups)
+                .map(|(first, groups)| {
+                    let block =
+                        mesh_pass_launch(&sgprs, launch.prim_mask_sgpr, regions, words, first);
+                    (block, groups)
+                })
+                .collect(),
+        };
         let [vertex, pixel, geometry] = facts.stop_slots;
         let slots = vertex + pixel + geometry;
         let mut inner = self.inner.lock().unwrap();
-        let launch_at = inner.launch.write(&block).ok_or(Unresolved::Arguments)?;
+        // Made before any ring space is taken: it is what can fail.
+        let waves = match (work, wave_dwords) {
+            (Work::Mesh(mesh), Some(wave_dwords)) => {
+                Some(self.waves(&mut inner, mesh.groups, wave_dwords)?)
+            }
+            _ => None,
+        };
+        let mut launches = Vec::with_capacity(blocks.len());
+        for (block, groups) in &blocks {
+            let at = inner.launch.write(block).ok_or(Unresolved::Arguments)?;
+            launches.push(MeshPass {
+                launch: inner.launch.address + at,
+                groups: *groups,
+            });
+        }
         let stops_at = inner
             .stops
             .write(&vec![0; slots])
             .ok_or(Unresolved::Arguments)?;
         if inner.logged.insert(made) {
-            eprintln!("[graphics] resolve: {}", made_line(draw, &draw_work(draw)));
+            let what = match work {
+                Work::Draw(drawn) => draw_work(drawn),
+                Work::Mesh(mesh) => mesh_work(mesh),
+            };
+            eprintln!("[graphics] resolve: {}", made_line(draw, &what));
             for line in fetch_lines {
                 eprintln!("[graphics] resolve: {line}");
             }
@@ -1185,9 +1370,13 @@ impl Resolve for DrawResolver {
         let fill = inner.fill && placeholder && shown.is_some_and(|key| inner.filled.insert(key));
         let stops = inner.stops.address + stops_at;
         let dword = |n: usize| n as u64 * DWORD_BYTES;
-        let launch = inner.launch.address + launch_at;
+        // A mesh draw of 0 groups has no pass, so no block: the ring's base
+        // stands in, as nothing reads it.
+        let launch = launches
+            .first()
+            .map_or(inner.launch.address, |pass| pass.launch);
         let memory = memory.unwrap_or(launch);
-        Ok(Arguments {
+        let arguments = Arguments {
             memory,
             // With no second region its header gives 0 dwords, so the
             // first's buffer stands in (a root SRV cannot be null).
@@ -1208,98 +1397,44 @@ impl Resolve for DrawResolver {
             placeholder: placeholder || unwritten,
             fill,
             image: image.map(|(_, table, _)| table.ptr),
-        })
+        };
+        Ok((arguments, waves.map(|waves| (waves, launches))))
     }
 
-    fn image_heap(&self) -> Option<ID3D12DescriptorHeap> {
-        Some(self.images.clone())
-    }
-
-    fn probe(&self, draw: &Draw) -> Option<replay::Probe> {
-        let n = {
-            let mut inner = self.inner.lock().unwrap();
-            if inner.probes_left == 0 {
-                return None;
-            }
-            if !inner.probed_descriptions.insert(draw.description) {
-                inner.last_image = None;
-                return None;
-            }
-            inner.probes_left -= 1;
-            inner.probed += 1;
-            inner.probed
-        };
-        // The pipeline was asked for before the draw was made. Taken with
-        // the inner lock released, as `arguments` takes them.
-        let Some(blend) = self
-            .draws
-            .lock()
-            .unwrap()
-            .facts(draw.description)
-            .map(|f| f.blend)
-        else {
-            eprintln!(
-                "[graphics] resolve: description {}: probe {n}: no draw facts",
-                draw.description
-            );
-            return None;
-        };
-        let mut inner = self.inner.lock().unwrap();
-        let mut textures = Vec::new();
-        for target in &draw.targets {
-            let what = format!("target {:#x}", target.view.resource);
-            match inner.texture_in(texture_key(target)) {
-                Some((texture, state)) => textures.push((what, texture, state)),
-                None => eprintln!(
-                    "[graphics] resolve: description {}: probe {n}: {what}: no texture in a known state",
-                    draw.description
-                ),
+    /// The `waves` buffer, made or grown now to hold a pass of a mesh
+    /// draw of `groups` groups whose waves hold `wave_dwords` dwords
+    /// each, in the unordered access state; [`Unresolved::Arguments`]
+    /// when it cannot be made (logged once).
+    fn waves(
+        &self,
+        inner: &mut Inner,
+        groups: u32,
+        wave_dwords: usize,
+    ) -> Result<ID3D12Resource, Unresolved> {
+        // A draw of 0 groups runs no pass; it still gets a buffer, as a
+        // buffer of 0 bytes cannot be made.
+        let pass = groups.clamp(1, MESH_GROUPS_PER_PASS);
+        let bytes = waves_bytes(pass, wave_dwords).ok_or(Unresolved::Arguments)?;
+        if let Some((buffer, held)) = &inner.waves {
+            if *held >= bytes {
+                return Ok(buffer.clone());
             }
         }
-        let image = inner.last_image.take().map(|(base, written)| {
-            // `image` found this key for the draw just made.
-            let key = inner.by_address.get(&base).copied();
-            let what = format!("sampled {base:#x}");
-            match key.and_then(|key| inner.texture_in(key)) {
-                Some((texture, state)) => textures.push((what, texture, state)),
-                None => eprintln!(
-                    "[graphics] resolve: description {}: probe {n}: {what}: no texture in a known state",
-                    draw.description
-                ),
-            }
-            ProbedImage {
-                base,
-                resource: key.map_or(0, |key| key.0),
-                written,
-            }
-        });
-        let line = probe_line(n, draw, &blend, image);
-        Some(replay::Probe { n, line, textures })
-    }
-
-    fn ran(&self) -> u64 {
-        let mut inner = self.inner.lock().unwrap();
-        let pending = std::mem::take(&mut inner.pending);
-        let mut reached = 0;
-        for draw in &pending {
-            let counts = inner.stops.read(draw.at, draw.stop_slots.iter().sum());
-            reached += stops_reached(&counts);
-            for (line, lanes) in draw.reached(&counts) {
-                // Logged once a reason; the first draw's count says how
-                // many lanes ran (millions: the pixel entry ran screen-wide).
-                if inner.logged.insert(line.clone()) {
-                    eprintln!("[graphics] resolve: {line} ({lanes} lanes, first draw)");
-                }
-            }
+        let mut desc = buffer_desc(bytes);
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let made = committed(
+            &self.device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            &desc,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            None,
+        )
+        .map_err(|e| format!("the mesh waves buffer of {bytes} bytes: {e}"));
+        let buffer = inner.logged_ok(made).ok_or(Unresolved::Arguments)?;
+        if let Some((old, _)) = inner.waves.replace((buffer.clone(), bytes)) {
+            inner.retired.push(old);
         }
-        inner.executes += 1;
-        // A placeholder target is filled again in the next execute, so a
-        // capture of any frame shows what that frame's draws wrote.
-        inner.filled.clear();
-        let execute = inner.executes;
-        inner.launch.free(execute);
-        inner.stops.free(execute);
-        reached
+        Ok(buffer)
     }
 }
 

@@ -640,6 +640,7 @@ impl Resolve for Fixed {
                 state: self.state.clone(),
                 root: self.root.clone(),
                 waited: true,
+                waves: None,
             })
             .ok_or(Unresolved::Pipeline)
     }

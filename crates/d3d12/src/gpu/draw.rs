@@ -1,16 +1,18 @@
 //! Host graphics pipelines from the draw form's vertex and pixel entries
 //! (docs/shader-draw-form.md §5, §8 step 6): FXC, the entries' root
-//! signature, and the pipeline over them.
+//! signature, and the pipeline over them; for a mesh pipeline, also the
+//! compute pipeline of its waves over the wave form's root signature
+//! (§12.4 step 4).
 
 use super::blit::{blob_bytes, blob_text};
-use super::replay::Pipeline;
+use super::replay::{Pipeline, WavesPipeline};
 use anaconda_memory::list::replay::Unresolved;
 use anaconda_memory::list::resolve::DrawFacts;
 use anaconda_memory::{Descriptions, DrawPipeline};
 use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::{
     ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS, IMAGE_REGISTER, MEMORY1_REGISTER, PIXEL_PROFILE,
-    PIXEL_STOPS, VERTEX_PROFILE, VERTEX_STOPS,
+    PIXEL_STOPS, PROFILE, VERTEX_PROFILE, VERTEX_STOPS, WAVES_REGISTER,
 };
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
@@ -46,6 +48,26 @@ pub const IMAGE_ROOT: u32 = 5;
 /// memory: a descriptor table's, read where the first region gives
 /// nothing.
 pub const MEMORY1_ROOT: u32 = 6;
+/// A mesh draw's `waves` ([`WAVES_REGISTER`]), the states its compute
+/// pass left, read by its assembly entry; a draw that is not a mesh draw
+/// binds `memory` there, as no entry of it reads the register.
+pub const WAVES_ROOT: u32 = 7;
+
+/// The root parameters of [`compute_root_signature`], by index: the
+/// wave form's bindings (`anaconda_shader::Lowered::hlsl`).
+/// `waves` (u0), the wave states.
+pub const COMPUTE_WAVES_ROOT: u32 = 0;
+/// `memory` (t0).
+pub const COMPUTE_MEMORY_ROOT: u32 = 1;
+/// `launch` (t1).
+pub const COMPUTE_LAUNCH_ROOT: u32 = 2;
+/// The sampled image's table (t2), which a program that samples declares
+/// and reads only while the launch block's image header says it is
+/// bound; a mesh pass binds none, as the wave form stops at an image
+/// instruction.
+pub const COMPUTE_IMAGE_ROOT: u32 = 3;
+/// `memory1` (t3).
+pub const COMPUTE_MEMORY1_ROOT: u32 = 4;
 
 /// The lowest feature level the entries run at: a vertex entry writes its
 /// `stops` buffer, and UAVs outside the pixel and compute stages need
@@ -117,8 +139,9 @@ pub fn highest_level(device: &ID3D12Device) -> Result<D3D_FEATURE_LEVEL, String>
 /// that stage alone, the geometry entry's bound only for a pipeline with a
 /// geometry entry: a rectangle list, or a triangle list whose pixel
 /// interpolates; the pixel entry's sampled image, a table of one SRV
-/// ([`IMAGE_ROOT`]); and `memory1` ([`MEMORY1_ROOT`]), a second region's
-/// dwords raw, as `memory`.
+/// ([`IMAGE_ROOT`]); `memory1` ([`MEMORY1_ROOT`]), a second region's
+/// dwords raw, as `memory`; and a mesh draw's `waves` ([`WAVES_ROOT`]),
+/// for the vertex stage.
 pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
     let parameter = |kind, register, visibility| D3D12_ROOT_PARAMETER {
         ParameterType: kind,
@@ -133,7 +156,8 @@ pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, Stri
     let (srv, uav) = (D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
     let image = image_range();
     // In the order of MEMORY_ROOT, LAUNCH_ROOT, VERTEX_STOPS_ROOT,
-    // PIXEL_STOPS_ROOT, GEOMETRY_STOPS_ROOT, IMAGE_ROOT and MEMORY1_ROOT.
+    // PIXEL_STOPS_ROOT, GEOMETRY_STOPS_ROOT, IMAGE_ROOT, MEMORY1_ROOT and
+    // WAVES_ROOT.
     let parameters = [
         parameter(srv, 0, D3D12_SHADER_VISIBILITY_ALL),
         parameter(srv, 1, D3D12_SHADER_VISIBILITY_ALL),
@@ -142,6 +166,7 @@ pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, Stri
         parameter(uav, GEOMETRY_STOPS.into(), D3D12_SHADER_VISIBILITY_GEOMETRY),
         image_table(&image),
         parameter(srv, MEMORY1_REGISTER.into(), D3D12_SHADER_VISIBILITY_ALL),
+        parameter(srv, WAVES_REGISTER.into(), D3D12_SHADER_VISIBILITY_VERTEX),
     ];
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: parameters.len() as u32,
@@ -151,6 +176,66 @@ pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, Stri
         Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
     };
     created_root_signature(device, &desc, "draw root signature")
+}
+
+/// The root signature of the wave form's compute entries
+/// (`anaconda_shader::Lowered::hlsl`), a mesh pass's included: `waves`
+/// (u0, [`COMPUTE_WAVES_ROOT`]), `memory` (t0) and `launch` (t1), the
+/// sampled image's table (t2, [`COMPUTE_IMAGE_ROOT`]) and `memory1` (t3),
+/// each seen by every stage, as a compute root signature's are.
+pub fn compute_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
+    let parameter = |kind, register: u8| D3D12_ROOT_PARAMETER {
+        ParameterType: kind,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR {
+                ShaderRegister: register.into(),
+                RegisterSpace: 0,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    let (srv, uav) = (D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
+    let range = image_range();
+    let mut image = image_table(&range);
+    image.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    // In the order of COMPUTE_WAVES_ROOT, COMPUTE_MEMORY_ROOT,
+    // COMPUTE_LAUNCH_ROOT, COMPUTE_IMAGE_ROOT and COMPUTE_MEMORY1_ROOT.
+    let parameters = [
+        parameter(uav, 0),
+        parameter(srv, 0),
+        parameter(srv, 1),
+        image,
+        parameter(srv, MEMORY1_REGISTER),
+    ];
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: parameters.len() as u32,
+        pParameters: parameters.as_ptr(),
+        NumStaticSamplers: 0,
+        pStaticSamplers: std::ptr::null(),
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+    };
+    created_root_signature(device, &desc, "compute root signature")
+}
+
+/// The compute pipeline of the compiled `cs` entry over `root`.
+pub fn compute_pipeline(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    cs: &[u8],
+) -> Result<ID3D12PipelineState, String> {
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        // A borrowed pointer: not released when desc drops.
+        pRootSignature: unsafe { std::mem::transmute_copy(root) },
+        CS: D3D12_SHADER_BYTECODE {
+            // The bytes live until the pipeline is made.
+            pShaderBytecode: cs.as_ptr().cast(),
+            BytecodeLength: cs.len(),
+        },
+        ..Default::default()
+    };
+    // SAFETY: desc and the code it points to outlive the call.
+    unsafe { device.CreateComputePipelineState(&desc) }
+        .map_err(|e| format!("cannot create the compute pipeline: {e}"))
 }
 
 /// The one SRV at [`IMAGE_REGISTER`] a sampling pixel entry reads.
@@ -477,8 +562,20 @@ const COMPILING: &str = "\0compiling aside";
 
 /// What a draw pipeline is made from: the vertex, geometry and pixel
 /// entries' HLSL, the target formats, the depth format, topology and
-/// samples, and the title's state.
-type PipelineKey = (String, Option<String>, String, Vec<u32>, [u32; 3], Carried);
+/// samples, the title's state, and a mesh pipeline's compute entry's HLSL.
+type PipelineKey = (
+    String,
+    Option<String>,
+    String,
+    Vec<u32>,
+    [u32; 3],
+    Carried,
+    Option<String>,
+);
+
+/// A made pipeline: the graphics pipeline, and a mesh pipeline's compute
+/// pipeline of its waves.
+type Made = (ID3D12PipelineState, Option<ID3D12PipelineState>);
 
 /// The draw pipelines a run has made, each made once: the entries compiled
 /// once each, over one root signature.
@@ -486,6 +583,9 @@ pub struct DrawPipelines {
     device: ID3D12Device,
     /// The root signature, or why the device makes no draw pipelines.
     root: Result<ID3D12RootSignature, String>,
+    /// The compute root signature of mesh pipelines' waves, or why the
+    /// device makes no mesh pipelines.
+    compute_root: Result<ID3D12RootSignature, String>,
     /// Each entry compiled, or FXC's refusal, so a refused entry many
     /// pipelines share is compiled once; or being compiled aside.
     compiled: HashMap<(String, &'static str), Compile>,
@@ -493,7 +593,7 @@ pub struct DrawPipelines {
     /// aside and refuses their draws until done, instead of waiting.
     aside: bool,
     made: HashMap<PipelineKey, usize>,
-    pipelines: Vec<ID3D12PipelineState>,
+    pipelines: Vec<Made>,
     /// Each api description number asked for, and the number of its
     /// pipeline here or why it was not made, so a refused one is asked
     /// for and logged once.
@@ -515,9 +615,14 @@ impl DrawPipelines {
             }
             root_signature(&device)
         });
+        let compute_root = match &root {
+            Ok(_) => compute_root_signature(&device),
+            Err(e) => Err(e.clone()),
+        };
         DrawPipelines {
             device,
             root,
+            compute_root,
             compiled: HashMap::new(),
             aside: false,
             made: HashMap::new(),
@@ -599,7 +704,7 @@ impl DrawPipelines {
         let n = made.map_err(|_| Unresolved::PipelineNotMade)?;
         // `descriptions` is outside code: a number `make` never gave is
         // refused, not indexed.
-        let state = self
+        let (state, waves) = self
             .pipelines
             .get(n)
             .ok_or(Unresolved::PipelineNotMade)?
@@ -608,11 +713,23 @@ impl DrawPipelines {
             .root
             .as_ref()
             .map_err(|_| Unresolved::PipelineNotMade)?;
+        // A pipeline with waves was made over the compute root signature.
+        let waves = match waves {
+            None => None,
+            Some(state) => Some(WavesPipeline {
+                state,
+                root: self
+                    .compute_root
+                    .clone()
+                    .map_err(|_| Unresolved::PipelineNotMade)?,
+            }),
+        };
         Ok(Pipeline {
             state,
             root: root.clone(),
             // `make` gives a new pipeline the next number.
             waited: n >= made_before,
+            waves,
         })
     }
 
@@ -645,7 +762,11 @@ impl DrawPipelines {
         if let Some(&n) = self.made.get(key) {
             return Ok(Some(n));
         }
-        let (vertex, geometry, pixel, formats, [depth, topology, samples], state) = key;
+        let (vertex, geometry, pixel, formats, [depth, topology, samples], state, waves) = key;
+        let compute_root = match waves {
+            Some(_) => Some(self.compute_root.as_ref().map_err(Clone::clone)?.clone()),
+            None => None,
+        };
         let started = Instant::now();
         // Each entry is started before any is waited for, so they compile
         // side by side.
@@ -654,12 +775,18 @@ impl DrawPipelines {
             .as_ref()
             .map(|hlsl| self.code(hlsl, GEOMETRY_PROFILE, wait));
         let ps = self.code(pixel, PIXEL_PROFILE, wait);
+        let cs = waves.as_ref().map(|hlsl| self.code(hlsl, PROFILE, wait));
         let (Some(vs), Some(ps)) = (vs, ps) else {
             return Ok(None);
         };
         let gs = match gs {
             Some(None) => return Ok(None),
             Some(Some(gs)) => Some(gs?),
+            None => None,
+        };
+        let cs = match cs {
+            Some(None) => return Ok(None),
+            Some(Some(cs)) => Some(cs?),
             None => None,
         };
         let (vs, ps) = (vs?, ps?);
@@ -679,6 +806,10 @@ impl DrawPipelines {
             &targets,
             state,
         )?;
+        let waves = match (&compute_root, &cs) {
+            (Some(root), Some(cs)) => Some(compute_pipeline(&self.device, root, cs)?),
+            _ => None,
+        };
         let n = self.pipelines.len();
         // A draw waits for both: a run tells a compile stall from GPU time.
         eprintln!(
@@ -688,7 +819,7 @@ impl DrawPipelines {
             pixel.len(),
             (started.elapsed() - compiled).as_millis()
         );
-        self.pipelines.push(made);
+        self.pipelines.push((made, waves));
         self.made.insert(key.clone(), n);
         Ok(Some(n))
     }
@@ -731,6 +862,7 @@ fn key(p: &DrawPipeline<'_>) -> PipelineKey {
         p.targets.to_vec(),
         [p.depth, p.topology, p.samples],
         *p.state,
+        p.mesh.map(|mesh| mesh.waves.to_string()),
     )
 }
 

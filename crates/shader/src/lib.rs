@@ -52,6 +52,7 @@ mod survey;
 
 pub use anaconda_wave::export::ColourFormat;
 pub use anaconda_wave::image::ImageSite;
+pub use anaconda_wave::mesh::GROUP_WAVES;
 pub use draw::{
     draw_stop_names, fourth_barycentrics, rectangle, triangle, ColourTarget, DrawError, DrawStop,
     Launch, Linkage, PixelLaunch, Setup, BARYCENTRICS, GEOMETRY_PROFILE, GEOMETRY_STOPS,
