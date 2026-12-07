@@ -139,6 +139,70 @@ fn the_helper_programs_reach_each_refusal_for_helpers_and_run_whole() {
     }
 }
 
+#[test]
+fn the_writing_programs_lower_as_compute_programs_and_reach_each_outcome() {
+    use anaconda_wave::memory::{DESCRIPTOR, STRADDLES};
+    use anaconda_wave::store::{ATOMIC_RETURN, SHARED_BARRIER};
+    let programs = corpus::writing_programs();
+    // The interpreter's lines of the eleven atomics and the four stores
+    // among them, and the flows.
+    assert!(programs.len() >= 15, "{} writing programs", programs.len());
+    for program in &programs {
+        let lowered = anaconda_shader::lower_compute(program, corpus::STEP_LIMIT);
+        for stop in lowered.stops() {
+            assert!(
+                !matches!(stop, Stop::NotLowered { .. }),
+                "{program:#x?}: the interpreter runs what the translator does not: {stop}"
+            );
+        }
+        assert!(lowered.compute_waves().is_ok(), "{program:#x?}");
+    }
+    // The WARP check compares waves that write, that are refused by the
+    // descriptor, by memory not given, by a straddle, by an atomic's
+    // return and by a barrier, and runs where the lane order decides.
+    let (outcomes, chosen) = corpus::writing_outcomes();
+    for outcome in [
+        Ok(()),
+        Err(DESCRIPTOR),
+        Err(NOT_GIVEN),
+        Err(STRADDLES),
+        Err(ATOMIC_RETURN),
+        Err(SHARED_BARRIER),
+    ] {
+        assert!(outcomes.contains(&outcome), "{outcome:?}");
+    }
+    assert!(chosen > 0, "no run where the lane order decides");
+}
+
+#[test]
+fn a_compute_pass_writes_each_groups_bytes_in_lane_order() {
+    use anaconda_wave::store::SHARED_BARRIER;
+    use corpus::compute::{interpreted, GROUPS, GROUP_BARRIER, GROUP_WRITES};
+    // What the WARP pass is compared with: every group ends, and its
+    // 64 dwords hold each lane's number, the first four with the lanes
+    // that meet there added in.
+    let (waves, memory) = interpreted(GROUP_WRITES);
+    for (_, ran, ended) in &waves {
+        assert!(ended.is_ok(), "{ended:?}");
+        assert_eq!(ran.lane_order_chosen, 1, "the atomic's lanes meet");
+    }
+    for group in 0..GROUPS as usize {
+        let bytes = &memory.dwords[group * LANES..(group + 1) * LANES];
+        for (i, &dword) in bytes.iter().enumerate() {
+            let met: u32 = (0..LANES as u32).filter(|l| *l % 4 == i as u32).sum();
+            let want = if i < 4 { i as u32 + met } else { i as u32 };
+            assert_eq!(dword, want, "group {group}, dword {i}");
+        }
+    }
+    let (stopped, _) = interpreted(GROUP_BARRIER);
+    for (_, _, ended) in stopped {
+        assert!(
+            matches!(ended, Err(Error::Refused { refusal, .. }) if refusal == SHARED_BARRIER),
+            "{ended:?}"
+        );
+    }
+}
+
 /// One instruction followed by `s_endpgm`.
 fn alone_program(words: &[u32]) -> Vec<u32> {
     let program = [words, &[0xbf81_0000]].concat();
