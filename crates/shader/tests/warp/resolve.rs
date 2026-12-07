@@ -39,7 +39,7 @@ use anaconda_memory::list::replay::{Executed, Unresolved};
 use anaconda_memory::list::resolve::{FetchFacts, FetchInput, COMPUTE_GROUPS_PER_PASS};
 use anaconda_memory::list::table::{TableRead, WriteTargets, TABLE_READ_BYTES};
 use anaconda_memory::list::target::fixture::{bound_render_target, render_target_entry, SIDE};
-use anaconda_memory::list::view::fixture::unordered_desc;
+use anaconda_memory::list::view::fixture::{unordered_desc, R32_TYPELESS, UNORDERED_RAW};
 use anaconda_memory::list::view::{BufferView, DESCRIPTOR_BYTES};
 use anaconda_memory::list::{self as recorded, Command, Recording, Topology, VertexBuffer};
 use anaconda_memory::{ComputeProgram, Descriptions, DrawPipeline, GpuMemory, MeshPipeline};
@@ -1364,9 +1364,13 @@ fn stores(slots: Vec<(u8, u16)>) -> Counts {
     })
 }
 
-/// A writable view record of the [`STORE_BYTES`] at `address`.
+/// A writable view record of the [`STORE_BYTES`] at `address`: a raw view,
+/// as [`TABLE_STORES`] stores at byte offsets (`offen`), which a wave
+/// reads through a raw record alone; a structured record is read by
+/// element index.
 fn store_record(address: u64) -> [u8; DESCRIPTOR_BYTES] {
-    let desc = unordered_desc(0, 0, STORE_BYTES as u32 / STORE_STRIDE, STORE_STRIDE, 0);
+    let dwords = (STORE_BYTES / std::mem::size_of::<u32>()) as u32;
+    let desc = unordered_desc(R32_TYPELESS, 0, dwords, 0, UNORDERED_RAW);
     BufferView::unordered(address, STORE_BYTES as u64, &desc)
         .unwrap()
         .descriptor()

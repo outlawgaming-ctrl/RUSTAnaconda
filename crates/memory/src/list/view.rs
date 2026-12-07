@@ -9,10 +9,18 @@
 //! [`BufferView::from_descriptor`] reads it back wherever they end up.
 //!
 //! The record's first 16 bytes are the buffer descriptor a wave reads
-//! through (`anaconda_wave::memory::descriptor`): the view's bytes at its
-//! full address, as the descriptors the title writes itself hold them
-//! (run 123), raw dwords, bound to its size. The rest keeps what the
-//! descriptor does not.
+//! through, at the view's full address, as the descriptors the title
+//! writes itself hold it (run 123). A raw view is raw dwords bound to its
+//! bytes (`anaconda_wave::memory::descriptor`), for byte offsets. A
+//! structured or typed view is a structured buffer
+//! (`anaconda_wave::memory::indexed`), for an element index: its element's
+//! bytes as the stride, its elements as the records, the index alone
+//! range-checked, and a typed view's format and channel selects in word
+//! 3; so a lane reaching element n reads `base + n * stride`. A wave
+//! refuses a byte-offset access (`offen` alone) through such a record
+//! rather than guess its bound. A view whose element is wider than the
+//! descriptor's stride field holds is refused. The rest of the record
+//! keeps what the descriptor does not.
 //!
 //! Run 78 read two call sites, which build two forms: a structured view
 //! (no format, a stride) and a raw view of dwords. Every other form is
@@ -24,7 +32,10 @@
 //! from one it may only read ([`BufferView::unordered`]).
 
 use super::{u32_at, u64_at, WORD_BYTES};
-use anaconda_wave::memory::{BASE_HIGH, RAW_BOUNDED};
+use anaconda_wave::memory::{
+    Typed, BASE_HIGH, FORMAT_SHIFT, RAW_BOUNDED, RAW_DWORDS, SELECT_BITS, SELECT_ONE, SELECT_X,
+    SELECT_ZERO, STRIDE_BITS, STRIDE_SHIFT, TYPED_FIELDS,
+};
 
 /// The bytes of the resource description the title passes: a
 /// `D3D12_RESOURCE_DESC`.
@@ -56,36 +67,54 @@ const UNORDERED_DIMENSION_BUFFER: u32 = 1;
 /// `D3D12_BUFFER_UAV_FLAG_RAW`.
 const UNORDERED_FLAG_RAW: u32 = 1;
 
-/// The typed formats an unordered-access buffer view is taken in, with
-/// the bytes of one element: the 32-bit one-channel formats and the
+/// The typed formats an unordered-access buffer view is taken in, each
+/// with the gfx10 buffer format a wave reads it in (`anaconda_wave`'s
+/// `TYPED_FORMATS` numbering): the 32-bit one-channel formats and the
 /// four-channel ones. Another format is added by name when a run shows it.
 const TYPED_FORMATS: [(u32, u32); 12] = [
-    // DXGI_FORMAT_R32G32B32A32_FLOAT, _UINT, _SINT.
-    (2, 16),
-    (3, 16),
-    (4, 16),
-    // DXGI_FORMAT_R16G16B16A16_FLOAT, _UINT, _SINT.
-    (10, 8),
-    (12, 8),
-    (14, 8),
-    // DXGI_FORMAT_R8G8B8A8_UNORM, _UINT, _SINT.
-    (28, 4),
-    (30, 4),
-    (32, 4),
-    // DXGI_FORMAT_R32_FLOAT, _UINT, _SINT.
-    (41, 4),
-    (42, 4),
-    (43, 4),
+    // DXGI_FORMAT_R32G32B32A32_FLOAT, _UINT, _SINT: 32_32_32_32_FLOAT,
+    // _UINT, _SINT.
+    (2, 77),
+    (3, 75),
+    (4, 76),
+    // DXGI_FORMAT_R16G16B16A16_FLOAT, _UINT, _SINT: 16_16_16_16_FLOAT,
+    // _UINT, _SINT.
+    (10, 71),
+    (12, 69),
+    (14, 70),
+    // DXGI_FORMAT_R8G8B8A8_UNORM, _UINT, _SINT: 8_8_8_8_UNORM, _UINT, _SINT.
+    (28, 56),
+    (30, 60),
+    (32, 61),
+    // DXGI_FORMAT_R32_FLOAT, _UINT, _SINT: 32_FLOAT, _UINT, _SINT.
+    (41, 22),
+    (42, 20),
+    (43, 21),
 ];
 
-/// The bytes of one element of a typed view in `format`, or `None` for a
-/// format not in [`TYPED_FORMATS`].
-fn typed_element_bytes(format: u32) -> Option<u32> {
-    TYPED_FORMATS
-        .iter()
-        .find(|&&(f, _)| f == format)
-        .map(|&(_, bytes)| bytes)
+/// The gfx10 buffer format a typed view in DXGI `format` is read in, and
+/// its element, or `None` for a format not in [`TYPED_FORMATS`].
+fn typed_format(format: u32) -> Option<(u32, Typed)> {
+    let &(_, buffer) = TYPED_FORMATS.iter().find(|&&(f, _)| f == format)?;
+    Typed::of(buffer).ok().map(|typed| (buffer, typed))
 }
+
+/// The channel selects of a typed view's word 3: the element's channels in
+/// order, then Direct3D's defaults for the channels it lacks (0, 0, 1).
+fn typed_selects(typed: Typed) -> u32 {
+    let last = CHANNEL_SELECTS - 1;
+    (0..CHANNEL_SELECTS).fold(0, |selects, c| {
+        let select = match c {
+            c if c < u32::from(typed.channels) => SELECT_X + c,
+            c if c == last => SELECT_ONE,
+            _ => SELECT_ZERO,
+        };
+        selects | select << (c * SELECT_BITS)
+    })
+}
+
+/// Channels a descriptor's word 3 selects.
+const CHANNEL_SELECTS: u32 = 4;
 
 /// `D3D12_RESOURCE_DIMENSION_BUFFER` and `D3D12_SRV_DIMENSION_BUFFER`.
 const DIMENSION_BUFFER: u32 = 1;
@@ -152,7 +181,7 @@ mod in_unordered {
 }
 
 /// Field offsets in the record: the buffer descriptor's four words, then
-/// what it does not hold.
+/// what it does not hold. The dword at 24 is reserved, written 0.
 mod record {
     pub const BASE_LOW: usize = 0;
     pub const BASE_HIGH_AND_STRIDE: usize = 4;
@@ -160,7 +189,6 @@ mod record {
     pub const FORMAT: usize = 12;
     pub const TAG: usize = 16;
     pub const FORMAT_CODE: usize = 20;
-    pub const RESERVED: usize = 24;
     pub const STRIDE: usize = 28;
 }
 
@@ -219,13 +247,7 @@ impl BufferView {
         };
         // The elements fill the buffer exactly: the call sites divide the
         // width by the element size, so anything else is another form.
-        // The descriptor holds a 48-bit base and bounds the view in a
-        // dword of bytes.
-        let whole = made.elements != 0
-            && made.address != 0
-            && made.address >> 48 == 0
-            && made.bytes() == width
-            && u32::try_from(width).is_ok();
+        let whole = made.bytes() == width && made.expressible();
         (form_fits && fixed_fits && whole).then_some(made)
     }
 
@@ -235,7 +257,8 @@ impl BufferView {
     /// names, or `None` when it is not one of three forms: structured (no
     /// format, a stride, no flag), raw (R32 typeless, no stride, the raw
     /// flag) or typed (a format in [`TYPED_FORMATS`], no stride, no flag).
-    /// No counter, and the elements inside the resource.
+    /// No counter, the elements inside the resource, and a record that
+    /// says the view exactly.
     pub fn unordered(
         resource_address: u64,
         resource_bytes: u64,
@@ -249,7 +272,7 @@ impl BufferView {
         let element = match (format, stride, dword(in_unordered::FLAGS)) {
             (FORMAT_UNKNOWN, 1.., 0) => stride,
             (FORMAT_R32_TYPELESS, 0, UNORDERED_FLAG_RAW) => WORD_BYTES as u32,
-            (_, 0, 0) => typed_element_bytes(format)?,
+            (_, 0, 0) => typed_format(format)?.1.element_bytes() as u32,
             _ => return None,
         };
         let fixed_fits = dword(in_unordered::DIMENSION) == UNORDERED_DIMENSION_BUFFER
@@ -266,13 +289,33 @@ impl BufferView {
             format_code: format,
             writable: true,
         };
-        // As a proven view: a 48-bit base, bound in a dword of bytes.
-        let inside = elements != 0
-            && start.checked_add(bytes)? <= resource_bytes
-            && made.address != 0
-            && made.address >> 48 == 0
-            && u32::try_from(bytes).is_ok();
-        (fixed_fits && inside).then_some(made)
+        let inside = start.checked_add(bytes)? <= resource_bytes;
+        (fixed_fits && inside && made.expressible()).then_some(made)
+    }
+
+    /// Whether the record says the view exactly: some elements at a 48-bit
+    /// base other than 0, their bytes within a dword (a scalar load bounds
+    /// a strided buffer at its records times its stride), and an element
+    /// no wider than the descriptor's stride field holds.
+    fn expressible(&self) -> bool {
+        self.elements != 0
+            && self.address != 0
+            && self.address >> 48 == 0
+            && u32::try_from(self.bytes()).is_ok()
+            && self.element_bytes() <= STRIDE_BITS
+    }
+
+    /// A typed writable view's buffer format and element, else `None`.
+    fn typed(&self) -> Option<(u32, Typed)> {
+        self.writable
+            .then(|| typed_format(self.format_code))
+            .flatten()
+    }
+
+    /// Whether a wave reaches the view by element index: a structured or
+    /// typed view, not a raw one.
+    fn indexed(&self) -> bool {
+        self.stride != 0 || self.typed().is_some()
     }
 
     /// The bytes the view spans.
@@ -283,24 +326,42 @@ impl BufferView {
     /// The bytes of one element: the stride, else a typed writable view's
     /// format's, else a dword.
     fn element_bytes(&self) -> u32 {
-        let typed = self.writable.then(|| typed_element_bytes(self.format_code));
-        match (self.stride, typed.flatten()) {
-            (0, Some(bytes)) => bytes,
+        match (self.stride, self.typed()) {
+            // The table's formats are at most 16 bytes.
+            (0, Some((_, typed))) => typed.element_bytes() as u32,
             (0, None) => WORD_BYTES as u32,
             (stride, _) => stride,
         }
+    }
+
+    /// The descriptor's stride, records and word 3: a raw view's bytes,
+    /// bound in bytes, with no stride; a structured or typed view's
+    /// elements of its element's bytes, the index range-checked, a typed
+    /// view in its format.
+    fn shape(&self) -> (u32, u32, u32) {
+        if !self.indexed() {
+            return (0, self.bytes() as u32, RAW_BOUNDED);
+        }
+        let format = match self.typed() {
+            Some((buffer, typed)) => {
+                RAW_DWORDS & !TYPED_FIELDS | buffer << FORMAT_SHIFT | typed_selects(typed)
+            }
+            None => RAW_DWORDS,
+        };
+        (self.element_bytes(), self.elements, format)
     }
 
     /// The record the host writes into the title's descriptor.
     pub fn descriptor(&self) -> [u8; DESCRIPTOR_BYTES] {
         let mut bytes = [0; DESCRIPTOR_BYTES];
         let mut put = |at: usize, value: &[u8]| bytes[at..at + value.len()].copy_from_slice(value);
+        let (stride, records, format) = self.shape();
         put(record::BASE_LOW, &(self.address as u32).to_le_bytes());
-        // The base's bits 47:32 and a stride of 0: bound in bytes.
-        let high = (self.address >> u32::BITS) as u32 & BASE_HIGH;
+        // The base's bits 47:32, then the stride.
+        let high = (self.address >> u32::BITS) as u32 & BASE_HIGH | stride << STRIDE_SHIFT;
         put(record::BASE_HIGH_AND_STRIDE, &high.to_le_bytes());
-        put(record::RECORDS, &(self.bytes() as u32).to_le_bytes());
-        put(record::FORMAT, &RAW_BOUNDED.to_le_bytes());
+        put(record::RECORDS, &records.to_le_bytes());
+        put(record::FORMAT, &format.to_le_bytes());
         let tag = if self.writable {
             WRITABLE_TAG
         } else {
@@ -319,15 +380,11 @@ impl BufferView {
             return None;
         }
         let tag = u32_at(bytes, record::TAG);
-        let recorded = (tag == RECORD_TAG || tag == WRITABLE_TAG)
-            && u32_at(bytes, record::BASE_HIGH_AND_STRIDE) & !BASE_HIGH == 0
-            && u32_at(bytes, record::FORMAT) == RAW_BOUNDED
-            && u32_at(bytes, record::RESERVED) == 0;
-        if !recorded {
+        if tag != RECORD_TAG && tag != WRITABLE_TAG {
             return None;
         }
         let address = u64::from(u32_at(bytes, record::BASE_LOW))
-            | u64::from(u32_at(bytes, record::BASE_HIGH_AND_STRIDE)) << u32::BITS;
+            | u64::from(u32_at(bytes, record::BASE_HIGH_AND_STRIDE) & BASE_HIGH) << u32::BITS;
         let mut view = BufferView {
             format_code: u32_at(bytes, record::FORMAT_CODE),
             address,
@@ -335,11 +392,15 @@ impl BufferView {
             stride: u32_at(bytes, record::STRIDE),
             writable: tag == WRITABLE_TAG,
         };
-        let element = view.element_bytes();
-        let bytes_viewed = u32_at(bytes, record::RECORDS);
-        view.elements = bytes_viewed / element;
-        let whole = bytes_viewed % element == 0;
-        (whole && view.elements != 0 && view.address != 0).then_some(view)
+        let records = u32_at(bytes, record::RECORDS);
+        view.elements = if view.indexed() {
+            records
+        } else {
+            records / view.element_bytes()
+        };
+        // The host wrote it only if it writes these bytes again: every
+        // field, the reserved dword's zero included.
+        (view.expressible() && view.descriptor()[..] == *bytes).then_some(view)
     }
 }
 
@@ -505,12 +566,50 @@ mod tests {
             let descriptor = made.descriptor();
             assert_eq!(BufferView::from_descriptor(&descriptor), Some(made));
             assert_eq!(&descriptor[16..20], b"AVBV");
-            // The first 16 bytes are the descriptor a wave reads through.
-            let words = std::array::from_fn(|i| u32_at(&descriptor, i * 4));
-            let buffer = anaconda_wave::memory::descriptor(words).unwrap();
-            assert_eq!(buffer.base, made.address);
-            assert_eq!(buffer.bound, Some(made.bytes() as u32));
         }
+        // The first 16 bytes are the descriptor a wave reads through.
+        assert_reaches_raw(&raw.descriptor(), ADDRESS, 40);
+        assert_reaches_raw(&high.descriptor(), high.address, 40);
+        assert_reaches_elements(&structured.descriptor(), ADDRESS, 24, 3);
+    }
+
+    /// The record's first 16 bytes as the four words a wave reads.
+    fn words(record: &[u8; DESCRIPTOR_BYTES]) -> [u32; 4] {
+        std::array::from_fn(|i| u32_at(record, i * WORD_BYTES))
+    }
+
+    /// Asserts a wave reads `record` as a raw view of `bytes` bytes at
+    /// `base`: dword n at `base + 4n` by byte offset, none past the bound.
+    fn assert_reaches_raw(record: &[u8; DESCRIPTOR_BYTES], base: u64, bytes: u64) {
+        let buffer = anaconda_wave::memory::descriptor(words(record)).unwrap();
+        assert_eq!(buffer.bound, Some(bytes as u32));
+        let dword = WORD_BYTES as u64;
+        for n in 0..bytes / dword {
+            assert_eq!(buffer.dword_at(n * dword), Ok(base + n * dword));
+        }
+        assert!(buffer.dword_at(bytes).is_err());
+    }
+
+    /// Asserts a wave reads `record` by element index, as an indexed
+    /// dword access does: element n at `base + n * stride`, the index
+    /// alone range-checked against `elements`.
+    fn assert_reaches_elements(
+        record: &[u8; DESCRIPTOR_BYTES],
+        base: u64,
+        stride: u32,
+        elements: u32,
+    ) {
+        use anaconda_wave::memory::{indexed, RangeCheck};
+        let buffer = indexed(words(record)).unwrap();
+        assert_eq!(
+            (buffer.base, buffer.stride, buffer.records, buffer.check),
+            (base, stride, elements, RangeCheck::Index)
+        );
+        for n in [0, 1, elements - 1] {
+            let at = base + u64::from(n) * u64::from(stride);
+            assert_eq!(buffer.dword(n, 0), Ok(Some(at)), "element {n}");
+        }
+        assert_eq!(buffer.dword(elements, 0), Ok(None));
     }
 
     #[test]
@@ -638,10 +737,14 @@ mod tests {
     }
 
     use super::fixture::{unordered_desc, R32_TYPELESS, UNORDERED_RAW};
+    use anaconda_wave::memory::{Number, FORMAT_BITS};
 
     /// `DXGI_FORMAT_R32_UINT` and `DXGI_FORMAT_R32G32B32A32_UINT`.
     const R32_UINT: u32 = 42;
     const R32G32B32A32_UINT: u32 = 3;
+
+    /// The bytes every unordered view of the tests below spans.
+    const VIEW_BYTES: u64 = 128;
 
     #[test]
     fn the_three_unordered_forms_are_taken_and_round_trip_writable() {
@@ -655,23 +758,101 @@ mod tests {
             (typed, 0, R32G32B32A32_UINT),
             (one, 0, R32_UINT),
         ] {
-            let made = BufferView::unordered(ADDRESS, 128, &desc).unwrap();
+            let made = BufferView::unordered(ADDRESS, VIEW_BYTES, &desc).unwrap();
             assert_eq!(
                 (made.address, made.stride, made.format_code, made.writable),
                 (ADDRESS, stride, format, true)
             );
-            assert_eq!(made.bytes(), 128);
+            assert_eq!(made.bytes(), VIEW_BYTES);
             let descriptor = made.descriptor();
             assert_eq!(&descriptor[16..20], b"AVBW");
             assert_eq!(BufferView::from_descriptor(&descriptor), Some(made));
-            let words = std::array::from_fn(|i| u32_at(&descriptor, i * 4));
-            let buffer = anaconda_wave::memory::descriptor(words).unwrap();
-            assert_eq!((buffer.base, buffer.bound), (ADDRESS, Some(128)));
         }
         // A slot 70 record reads back as one the dispatch may not write.
         let read_only = BufferView::checked(&resource_desc(40), &view_desc(10, 0)).unwrap();
         let back = BufferView::from_descriptor(&read_only.descriptor()).unwrap();
         assert!(!back.writable);
+    }
+
+    #[test]
+    fn a_wave_reaches_each_element_of_a_raw_or_structured_unordered_view() {
+        let raw = unordered_desc(R32_TYPELESS, 0, 32, 0, UNORDERED_RAW);
+        let made = BufferView::unordered(ADDRESS, VIEW_BYTES, &raw).unwrap();
+        assert_reaches_raw(&made.descriptor(), ADDRESS, VIEW_BYTES);
+        // Strides of an element of one dword, of two and of the most the
+        // descriptor's stride field holds.
+        for stride in [4, 32, STRIDE_BITS] {
+            let elements = 3;
+            let bytes = u64::from(elements * stride);
+            let desc = unordered_desc(FORMAT_UNKNOWN, 0, elements, stride, 0);
+            let made = BufferView::unordered(ADDRESS, bytes, &desc).unwrap();
+            assert_reaches_elements(&made.descriptor(), ADDRESS, stride, elements);
+        }
+    }
+
+    #[test]
+    fn a_wave_reads_each_typed_unordered_view_in_its_format() {
+        // Each DXGI format the views take: its channels, their bytes and
+        // how a wave reads each.
+        let formats = [
+            (2, 4, 4, Number::Float),
+            (3, 4, 4, Number::Uint),
+            (4, 4, 4, Number::Sint),
+            (10, 4, 2, Number::Float),
+            (12, 4, 2, Number::Uint),
+            (14, 4, 2, Number::Sint),
+            (28, 4, 1, Number::Unorm),
+            (30, 4, 1, Number::Uint),
+            (32, 4, 1, Number::Sint),
+            (41, 1, 4, Number::Float),
+            (42, 1, 4, Number::Uint),
+            (43, 1, 4, Number::Sint),
+        ];
+        assert_eq!(formats.len(), TYPED_FORMATS.len());
+        for (format, channels, bytes, number) in formats {
+            let element = u32::from(channels) * u32::from(bytes);
+            let elements = VIEW_BYTES as u32 / element;
+            let desc = unordered_desc(format, 0, elements, 0, 0);
+            let made = BufferView::unordered(ADDRESS, VIEW_BYTES, &desc).unwrap();
+            let record = made.descriptor();
+            let words = words(&record);
+            // A typed access takes its format from word 3.
+            let typed = Typed::of(words[3] >> FORMAT_SHIFT & FORMAT_BITS).unwrap();
+            assert_eq!(
+                (typed.channels, typed.bytes, typed.number),
+                (channels, bytes, number),
+                "format {format}"
+            );
+            // A typed store's channels in order; a load of all four reads
+            // the missing ones as Direct3D does.
+            let selects: Vec<u32> = anaconda_wave::memory::selects(words[3], 4).collect();
+            let present = SELECT_X..SELECT_X + u32::from(channels);
+            assert!(selects.iter().copied().take(channels.into()).eq(present));
+            assert_eq!(typed.check_selects(words[3], 4), Ok(()), "format {format}");
+            if channels == 1 {
+                assert_eq!(selects[1..], [SELECT_ZERO, SELECT_ZERO, SELECT_ONE]);
+            }
+            // An indexed typed element n at `base + n * element`, the index
+            // range-checked against the elements.
+            let buffer = anaconda_wave::memory::indexed(words).unwrap();
+            let element_bytes = typed.element_bytes();
+            for n in [0, 1, elements - 1] {
+                let at = ADDRESS + u64::from(n) * element_bytes;
+                assert_eq!(buffer.element(n, 0, element_bytes), Ok(Some(at)));
+            }
+            assert_eq!(buffer.element(elements, 0, element_bytes), Ok(None));
+            assert_eq!(BufferView::from_descriptor(&record), Some(made));
+        }
+    }
+
+    #[test]
+    fn a_stride_past_the_descriptor_field_is_refused() {
+        let wide = STRIDE_BITS + 1;
+        let desc = unordered_desc(FORMAT_UNKNOWN, 0, 1, wide, 0);
+        assert_eq!(BufferView::unordered(ADDRESS, u64::from(wide), &desc), None);
+        let width = u64::from(wide);
+        let view = fixture::view_desc(1, wide, ADDRESS);
+        assert_eq!(BufferView::checked(&resource_desc(width), &view), None);
     }
 
     #[test]
