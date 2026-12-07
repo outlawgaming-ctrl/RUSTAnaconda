@@ -624,6 +624,108 @@ uint v_lshrrev_b32(uint a, uint b) { return b >> (a & 31u); }
 uint v_ashrrev_i32(uint a, uint b) { return arithmetic_shift_right(b, a); }
 // The count of the shift is its low 5 bits, as the other shifts'.
 uint v_lshl_add_u32(uint a, uint b, uint c) { return (a << (b & 31u)) + c; }
+uint v_lshl_or_b32(uint a, uint b, uint c) { return (a << (b & 31u)) | c; }
+uint v_add_lshl_u32(uint a, uint b, uint c) { return (a + b) << (c & 31u); }
+uint v_xad_u32(uint a, uint b, uint c) { return (a ^ b) + c; }
+uint v_or3_b32(uint a, uint b, uint c) { return a | b | c; }
+uint v_and_or_b32(uint a, uint b, uint c) { return (a & b) | c; }
+uint v_add3_u32(uint a, uint b, uint c) { return a + b + c; }
+uint v_min_u32(uint a, uint b) { return min(a, b); }
+uint v_max_u32(uint a, uint b) { return max(a, b); }
+uint v_min_i32(uint a, uint b) { return uint(min(int(a), int(b))); }
+uint v_max_i32(uint a, uint b) { return uint(max(int(a), int(b))); }
+uint v_min3_u32(uint a, uint b, uint c) { return min(min(a, b), c); }
+uint v_max3_u32(uint a, uint b, uint c) { return max(max(a, b), c); }
+uint v_min3_i32(uint a, uint b, uint c) { return uint(min(min(int(a), int(b)), int(c))); }
+uint v_max3_i32(uint a, uint b, uint c) { return uint(max(max(int(a), int(b)), int(c))); }
+
+// The bits a 24-bit multiply reads of its first two sources: 23:0.
+static const uint MULTIPLY_24_BITS = 24u;
+
+// The low 32 bits of the product of the sources' low 24 bits, as
+// unsigned or as signed numbers, plus source 2.
+uint v_mad_u32_u24(uint a, uint b, uint c)
+{
+    uint low = (1u << MULTIPLY_24_BITS) - 1u;
+    return (a & low) * (b & low) + c;
+}
+
+uint v_mad_i32_i24(uint a, uint b, uint c)
+{
+    uint unused = 32u - MULTIPLY_24_BITS;
+    return uint((int(a << unused) >> unused) * (int(b << unused) >> unused)) + c;
+}
+
+// The `c[4:0]` bits of `a` from bit `b[4:0]`: a width of 0 gives 0, and
+// bits past bit 31 are 0, or copies of bit 31 for the signed field, whose
+// top bit is copied above it.
+uint v_bfe_u32(uint a, uint b, uint c)
+{
+    return (a >> (b & 31u)) & ((1u << (c & 31u)) - 1u);
+}
+
+uint v_bfe_i32(uint a, uint b, uint c)
+{
+    uint width = c & 31u;
+    int shifted = int(a) >> (b & 31u);
+    // A width of 0 shifts by 0 and is masked to 0 instead.
+    uint above = (32u - width) & 31u;
+    return width == 0u ? 0u : uint((shifted << above) >> above);
+}
+
+// A `v_perm_b32` selector byte that gives 0, the first that gives 0xff (as
+// all above it do), and the first of the four that give copies of bit 7 of
+// byte 1, 3, 5 or 7.
+static const uint PERM_ZERO = 0x0cu;
+static const uint PERM_ONES = 0x0du;
+static const uint PERM_SIGNS = 8u;
+
+// The byte of `b` (bytes 0 to 3) and `a` (bytes 4 to 7) that `selector`
+// names, a copy of the sign of an odd one, or a constant.
+uint permuted_byte(uint a, uint b, uint selector)
+{
+    uint value = 0u;
+    if (selector >= PERM_ONES)
+    {
+        value = 0xffu;
+    }
+    else if (selector == PERM_ZERO)
+    {
+        value = 0u;
+    }
+    else if (selector >= PERM_SIGNS)
+    {
+        uint odd = (selector - PERM_SIGNS) * 2u + 1u;
+        uint word = odd < 4u ? b : a;
+        value = ((word >> ((odd & 3u) * 8u + 7u)) & 1u) * 0xffu;
+    }
+    else
+    {
+        uint word = selector < 4u ? b : a;
+        value = (word >> ((selector & 3u) * 8u)) & 0xffu;
+    }
+    return value;
+}
+
+uint v_perm_b32(uint a, uint b, uint c)
+{
+    uint d = 0u;
+    [unroll] for (uint place = 0u; place < 4u; place++)
+    {
+        d |= permuted_byte(a, b, (c >> (place * 8u)) & 0xffu) << (place * 8u);
+    }
+    return d;
+}
+
+// The bits above the highest set bit, below the lowest set bit, and from
+// bit 31 down to the highest bit unlike bit 31; -1 when there is none.
+uint v_ffbh_u32(uint a, uint b) { return a != 0u ? leading_zeros(a) : NOT_FOUND; }
+uint v_ffbl_b32(uint a, uint b) { return a != 0u ? trailing_zeros(a) : NOT_FOUND; }
+uint v_ffbh_i32(uint a, uint b)
+{
+    uint unlike = a ^ uint(int(a) >> 31u);
+    return unlike != 0u ? leading_zeros(unlike) : NOT_FOUND;
+}
 
 // The lanes of `mask`'s low or high dword that are below wave lane `lane`,
 // counted, plus source 1.
