@@ -156,26 +156,41 @@ pub(crate) fn title_writable(address: u64, _len: u64) -> bool {
 /// ([`title_writable`]) is refused, never made writable.
 #[cfg(windows)]
 pub(crate) fn title_write(address: u64, bytes: &[u8]) -> bool {
-    use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+    use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // `WriteProcessMemory` without its region query, which costs
+    // milliseconds over a title's large views (run 192: most of the
+    // execute thread). It refuses a page it cannot write: it never lifts a
+    // protection as `WriteProcessMemory` does.
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtWriteVirtualMemory(
+            process: HANDLE,
+            at: *mut core::ffi::c_void,
+            from: *const core::ffi::c_void,
+            len: usize,
+            written: *mut usize,
+        ) -> i32;
+    }
     // shortcut: the protection can change between this query and the
     // write; hold the title's threads if a run shows a write racing one.
+    // The check also keeps a guard page untouched.
     if !title_writable(address, bytes.len() as u64) {
         return false;
     }
     let mut written = 0;
     // SAFETY: a copy out of `bytes`, of its length; an unwritable
     // destination is the call's failure.
-    let copied = unsafe {
-        WriteProcessMemory(
+    let status = unsafe {
+        NtWriteVirtualMemory(
             GetCurrentProcess(),
-            address as *const _,
+            address as *mut _,
             bytes.as_ptr().cast(),
             bytes.len(),
             &mut written,
         )
     };
-    copied != 0 && written == bytes.len()
+    status >= 0 && written == bytes.len()
 }
 
 /// The most pages [`resident_pages`] asks about; a longer range is
@@ -1163,6 +1178,23 @@ pub(crate) mod tests {
             assert!(!title_writable(last, 8), "{protection:#x}");
             assert!(title_writable(at, 2 * PAGE_BYTES), "{protection:#x}");
         }
+        // A write lands where the page is writable and is refused where
+        // it is read-only, the protection left as it was.
+        assert!(title_write(at + 8, &7u64.to_le_bytes()));
+        // SAFETY: inside the allocation above, just written.
+        assert_eq!(unsafe { ((at + 8) as *const u64).read_volatile() }, 7);
+        let mut old = 0;
+        // SAFETY: the last page of the allocation above.
+        assert_ne!(
+            unsafe { VirtualProtect(last as *const _, page, PAGE_READONLY, &mut old) },
+            0
+        );
+        assert!(!title_write(last, &7u64.to_le_bytes()));
+        // SAFETY: the read-only page above.
+        assert_eq!(
+            unsafe { (last as *const u64).read_volatile() },
+            0x0101_0101_0101_0101
+        );
         // A range past the top of the address space.
         assert!(!title_writable(u64::MAX - 1, 4));
         // SAFETY: the allocation above, no longer used.
