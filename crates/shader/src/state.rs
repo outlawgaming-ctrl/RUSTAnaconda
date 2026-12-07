@@ -292,6 +292,25 @@ pub fn mesh_pass_launch(
     Layout::default().mesh_launch(&wave, regions, image, first_group)
 }
 
+/// The launch block of one pass of a replayed compute dispatch (compute
+/// replay plan C4) whose first group is `first_group`: each `(sgpr,
+/// value)` of `sgprs`, every other register 0, the `regions`, and the
+/// group's SGPR `group_sgpr`, as [`Layout::compute_launch`] makes it.
+///
+/// Panics when an SGPR is past the file.
+pub fn compute_pass_launch(
+    sgprs: &[(u8, u32)],
+    regions: [Region; 2],
+    first_group: u32,
+    group_sgpr: u8,
+) -> Vec<u32> {
+    let mut wave = Wave64::new();
+    for &(sgpr, value) in sgprs {
+        wave.sgprs[usize::from(sgpr)] = value;
+    }
+    Layout::default().compute_launch(&wave, regions, first_group, group_sgpr)
+}
+
 /// The wave a replayed draw's launch block is made of: each `(sgpr,
 /// value)` of `sgprs`, the primitive mask in `s[prim_mask_sgpr]`, M0 and
 /// `PRIM_MASK`, every other register 0.
@@ -1037,6 +1056,27 @@ mod tests {
         let pass = mesh_pass_launch(&sgprs, 10, regions, Some(t.words()), 0);
         assert_eq!(pass[LAUNCH_IMAGE], 1);
         assert_eq!(pass[LAUNCH_IMAGE_WORDS..LAUNCH_IMAGE_SIZE], t.words());
+    }
+
+    #[test]
+    fn a_compute_pass_block_holds_its_sgprs_regions_first_group_and_group_sgpr() {
+        let sgprs = [(8, 0x3456_7890), (2, 7)];
+        let region = Region {
+            base: 0x12_3456_0000,
+            dwords: 0x40,
+        };
+        let regions = [region, Region::NONE];
+        let block = compute_pass_launch(&sgprs, regions, 128, 9);
+        let mut head = Wave64::new();
+        head.sgprs[8] = 0x3456_7890;
+        head.sgprs[2] = 7;
+        assert_eq!(
+            block,
+            Layout::default().compute_launch(&head, regions, 128, 9),
+            "no primitive mask or M0: a compute wave is given none"
+        );
+        assert_eq!(block[LAUNCH_FIRST_GROUP], 128);
+        assert_eq!(block[LAUNCH_GROUP_SGPR], 9);
     }
 
     #[test]

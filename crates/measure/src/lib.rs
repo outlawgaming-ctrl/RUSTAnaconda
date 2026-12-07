@@ -281,13 +281,22 @@ pub enum Hatch {
     /// GPU-written memory is tracked and compute dispatches are replayed
     /// (docs/design.md §5 step 6).
     MeshIndirectAssumed,
+    /// A made compute dispatch (compute replay plan C4), whose waves are
+    /// launched as `anaconda_wave::compute::launch` launches them: one
+    /// wave a group, EXEC every lane, the thread's number in `v0` and the
+    /// group's number in the SGPR after the user SGPRs, and the threads a
+    /// group read from the container's `PSV0` part. Those facts follow
+    /// public descriptions of the GPU family, not a console capture.
+    /// Counted once per such dispatch. Removed when a console capture
+    /// shows a compute wave's launch registers.
+    ComputeLaunchAssumed,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 40] = [
+    pub const ALL: [Hatch; 41] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -328,6 +337,7 @@ impl Hatch {
         Hatch::Bc1WindowGuess,
         Hatch::MeshLaunchAssumed,
         Hatch::MeshIndirectAssumed,
+        Hatch::ComputeLaunchAssumed,
     ];
 
     /// The hatch's position in [`Self::ALL`].

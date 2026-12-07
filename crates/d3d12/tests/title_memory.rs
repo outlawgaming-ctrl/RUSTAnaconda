@@ -10,13 +10,17 @@
 
 #![cfg(windows)]
 
-use anaconda_d3d12::gpu::blit::{buffer_desc, committed};
+use anaconda_d3d12::gpu::blit::{blob_bytes, buffer_desc, committed, transition};
+use anaconda_d3d12::gpu::draw::{
+    compile, compute_pipeline, compute_root_signature, COMPUTE_WRITABLE_MEMORY_ROOT,
+};
 use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::gpu::title_memory::{readable, TitleHeaps, TitleMemory};
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext, Opening};
 use anaconda_harness::require_gpu;
 use anaconda_measure::memory::host_rss;
 use anaconda_memory::{GpuMemory, Placement, ResourceId};
+use anaconda_shader::{ENTRY, PROFILE, WRITABLE_MEMORY_REGISTER};
 use std::ffi::c_void;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use windows::core::{Interface, PCWSTR};
@@ -24,7 +28,8 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandAllocator, ID3D12GraphicsCommandList, ID3D12Resource,
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_RANGE,
-    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
 };
 use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile3, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
@@ -113,16 +118,23 @@ fn gpu_copy_at(
     offset: u64,
     len: usize,
 ) {
+    // SAFETY: both buffers live until the list has run.
+    run_list(gpu, |list| unsafe {
+        list.CopyBufferRegion(to, 0, from, offset, len as u64)
+    });
+}
+
+/// Records a list with `record`, runs it on `gpu`'s queue and blocks until
+/// it is done.
+fn run_list(gpu: &GpuContext, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
     let device = gpu.device();
     let allocator: ID3D12CommandAllocator =
         unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
     let list: ID3D12GraphicsCommandList =
         unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
             .unwrap();
-    unsafe {
-        list.CopyBufferRegion(to, 0, from, offset, len as u64);
-        list.Close().unwrap();
-    }
+    record(&list);
+    unsafe { list.Close() }.unwrap();
     let value = gpu
         .queue()
         .submit(vec![list.cast().unwrap()])
@@ -189,6 +201,90 @@ fn the_gpu_reads_and_writes_title_memory_in_place() {
             "the title's memory does not hold what the GPU wrote"
         );
     }
+    unsafe { VirtualFree(region, 0, MEM_RELEASE) }.unwrap();
+}
+
+/// Threads of a group of [`writes_each_dword`]'s shader.
+const GROUP_THREADS: u32 = 64;
+/// Groups the shader is dispatched with.
+const WRITING_GROUPS: u32 = 4;
+/// What thread `t` writes to dword `t`, less `t`: no dword of
+/// [`pattern`] `0x77` reads as it.
+const WRITTEN_MARK: u32 = 0xc0de_0000;
+/// The seed of the title's bytes before the dispatch.
+const BEFORE_SEED: u8 = 0x77;
+
+/// A compute shader that writes `WRITTEN_MARK + t` to dword `t` of the
+/// buffer at the root UAV where a compute program's writable `memory` is
+/// bound (`anaconda_shader::WRITABLE_MEMORY_REGISTER`), for each thread
+/// `t` of its dispatch.
+fn writes_each_dword() -> String {
+    format!(
+        "RWByteAddressBuffer memory : register(u{WRITABLE_MEMORY_REGISTER});
+[numthreads({GROUP_THREADS}, 1, 1)]
+void main(uint3 thread : SV_DispatchThreadID)
+{{
+memory.Store(thread.x * 4u, {WRITTEN_MARK}u + thread.x);
+}}
+"
+    )
+}
+
+/// What this proves: the buffer `TitleMemory::open` places over title
+/// memory allows unordered access, and a compute shader's
+/// stores through a root UAV on it land in the title's bytes, seen by the
+/// CPU once the fence is reached, with the transitions the host's compute
+/// pass records around a dispatch (compute replay plan C4). WARP only:
+/// the PC's driver is not shown by it.
+#[test]
+fn a_compute_shader_writes_title_memory_in_place_through_a_root_uav() {
+    let (_turn, gpu) = require_gpu!(warp());
+    let region = title_region(BYTES);
+    // SAFETY: the region is committed until it is freed below.
+    let title = unsafe { title_bytes(region, BYTES) };
+    title
+        .iter_mut()
+        .enumerate()
+        .for_each(|(i, b)| *b = pattern(BEFORE_SEED, i));
+    {
+        let device = gpu.device();
+        // SAFETY: a whole committed region, freed only after this scope.
+        let memory = unsafe { TitleMemory::open(device, region) }.unwrap();
+        assert_eq!(memory.writes_refused(), None, "placed writable");
+        let buffer = memory.buffer();
+        let root = compute_root_signature(device).unwrap();
+        let code = compile(&writes_each_dword(), ENTRY, PROFILE).unwrap();
+        let pipeline = compute_pipeline(device, &root, blob_bytes(&code)).unwrap();
+        // SAFETY: the pipeline, its root signature and the buffer live
+        // until the list has run; the buffer starts in the common state.
+        run_list(&gpu, |list| unsafe {
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pipeline);
+            list.ResourceBarrier(&[transition(
+                buffer,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            list.SetComputeRootUnorderedAccessView(
+                COMPUTE_WRITABLE_MEMORY_ROOT,
+                buffer.GetGPUVirtualAddress(),
+            );
+            list.Dispatch(WRITING_GROUPS, 1, 1);
+            list.ResourceBarrier(&[transition(
+                buffer,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        });
+    }
+    let written = (WRITING_GROUPS * GROUP_THREADS) as usize;
+    for (t, dword) in title[..written * 4].chunks_exact(4).enumerate() {
+        let dword = u32::from_le_bytes(dword.try_into().unwrap());
+        assert_eq!(dword, WRITTEN_MARK + t as u32, "dword {t}");
+    }
+    let wrong = (written * 4..BYTES).find(|&i| title[i] != pattern(BEFORE_SEED, i));
+    assert_eq!(wrong, None, "a byte past the threads' dwords changed");
+    // SAFETY: the region allocated above, no longer used.
     unsafe { VirtualFree(region, 0, MEM_RELEASE) }.unwrap();
 }
 

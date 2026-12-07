@@ -29,8 +29,9 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::{
-    ID3D12Device, ID3D12Device3, ID3D12Heap, ID3D12Resource,
-    D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, D3D12_RESOURCE_STATE_COMMON,
+    ID3D12Device, ID3D12Device3, ID3D12Heap, ID3D12Resource, D3D12_RESOURCE_FLAGS,
+    D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_STATE_COMMON,
 };
 use windows::Win32::System::Memory::{
     VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS,
@@ -42,6 +43,38 @@ pub struct TitleMemory {
     _heap: ID3D12Heap,
     buffer: ID3D12Resource,
     size: u64,
+    /// Why the buffer was placed without unordered access, so no dispatch
+    /// writes it; `None` when it allows it.
+    writes_refused: Option<String>,
+}
+
+/// A buffer in a heap opened over existing memory must allow cross-adapter
+/// use; a replayed compute dispatch writes it in place through a UAV
+/// (compute replay plan section 3.1).
+const WRITABLE_FLAGS: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAGS(
+    D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER.0 | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0,
+);
+/// What a buffer over title memory is placed with when a driver refuses
+/// [`WRITABLE_FLAGS`]: draws still read it.
+const READ_ONLY_FLAGS: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+
+/// What `place` makes with [`WRITABLE_FLAGS`], or, when it refuses them,
+/// with [`READ_ONLY_FLAGS`] and why the first was refused: a driver that
+/// takes no unordered access on an opened heap then loses only the
+/// dispatches, not every draw's title memory. Both errors when neither is
+/// placed.
+fn place_writable_first<T>(
+    mut place: impl FnMut(D3D12_RESOURCE_FLAGS) -> Result<T, String>,
+) -> Result<(T, Option<String>), String> {
+    match place(WRITABLE_FLAGS) {
+        Ok(made) => Ok((made, None)),
+        Err(writable) => match place(READ_ONLY_FLAGS) {
+            Ok(made) => Ok((made, Some(writable))),
+            Err(read_only) => Err(format!(
+                "{writable}; and without unordered access: {read_only}"
+            )),
+        },
+    }
 }
 
 impl TitleMemory {
@@ -63,30 +96,41 @@ impl TitleMemory {
             .map_err(|e| format!("cannot open a heap over the memory at {address:p}: {e}"))?;
         // SAFETY: a live heap.
         let size = unsafe { heap.GetDesc() }.SizeInBytes;
-        let mut desc = buffer_desc(size);
-        // A buffer in a heap opened over existing memory must allow cross-adapter use.
-        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
-        let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: the heap and the descriptor outlive the call.
-        unsafe {
-            device.CreatePlacedResource(
-                &heap,
-                0,
-                &desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut buffer,
-            )
-        }
-        .map_err(|e| {
-            format!("cannot place a {size:#x}-byte buffer over the memory at {address:p}: {e}")
+        let (buffer, writes_refused) = place_writable_first(|flags| {
+            let mut desc = buffer_desc(size);
+            desc.Flags = flags;
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: the heap and the descriptor outlive the call.
+            unsafe {
+                device.CreatePlacedResource(
+                    &heap,
+                    0,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+            }
+            .map_err(|e| {
+                format!(
+                    "cannot place a {size:#x}-byte buffer with flags {:#x} over the memory at {address:p}: {e}",
+                    flags.0
+                )
+            })?;
+            buffer.ok_or_else(|| "CreatePlacedResource gave no resource".to_string())
         })?;
-        let buffer = buffer.ok_or("CreatePlacedResource gave no resource")?;
         Ok(TitleMemory {
             _heap: heap,
             buffer,
             size,
+            writes_refused,
         })
+    }
+
+    /// Why the buffer was placed without unordered access, so no dispatch
+    /// may write it; `None` when it allows unordered access.
+    pub fn writes_refused(&self) -> Option<&str> {
+        self.writes_refused.as_deref()
     }
 
     /// The buffer over the whole region: byte `n` is the title's byte at
@@ -133,6 +177,9 @@ pub struct TitleHeaps {
 pub(crate) struct Held {
     map: AddressMap,
     regions: BTreeMap<u64, Region>,
+    /// Whether a region placed without unordered access was logged: a
+    /// driver that refuses it refuses it for every region.
+    writes_refused_logged: bool,
 }
 
 /// A region opened for the GPU: the buffer over it, its title address and
@@ -168,7 +215,23 @@ impl Held {
             .get_mut(&at.resource.0)
             .expect("a mapped range names a held region");
         let buffer = region.buffer(device)?.clone();
+        if let Some(why) = region.writes_refused() {
+            if !self.writes_refused_logged {
+                self.writes_refused_logged = true;
+                eprintln!(
+                    "[graphics] title memory: the region at {:#x} is placed without unordered \
+                     access, so draws read it and no dispatch writes it: {why}",
+                    region.base
+                );
+            }
+        }
         Ok(Some((buffer, region.base, region.len)))
+    }
+
+    /// Why the region at `base` was placed without unordered access, so
+    /// no dispatch may write it; `None` when it allows it or is not open.
+    pub(crate) fn writes_refused(&self, base: u64) -> Option<&str> {
+        self.regions.get(&base)?.writes_refused()
     }
 
     /// Closes the heap over the region at `base`, if open: its next use
@@ -190,6 +253,11 @@ struct Region {
 }
 
 impl Region {
+    /// Why the open buffer over the region takes no unordered access.
+    fn writes_refused(&self) -> Option<&str> {
+        self.opened.as_ref()?.writes_refused()
+    }
+
     /// The buffer over the region, opening it on `device` the first time.
     fn buffer(&mut self, device: &ID3D12Device) -> Result<&ID3D12Resource, String> {
         if self.opened.is_none() {
@@ -596,4 +664,58 @@ pub fn readable(address: u64, len: u64) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{place_writable_first, READ_ONLY_FLAGS, WRITABLE_FLAGS};
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS;
+
+    /// What [`place_writable_first`] gave: the flags placed with and why
+    /// unordered access was refused, or both refusals.
+    type Placed = Result<(i32, Option<String>), String>;
+
+    /// Places with the flags each attempt is given, refusing those in
+    /// `refused`, and notes the attempts.
+    fn attempts(refused: &[D3D12_RESOURCE_FLAGS]) -> (Placed, Vec<D3D12_RESOURCE_FLAGS>) {
+        let mut tried = Vec::new();
+        let placed = place_writable_first(|flags| {
+            tried.push(flags);
+            if refused.contains(&flags) {
+                Err(format!("refused {:#x}", flags.0))
+            } else {
+                Ok(flags.0)
+            }
+        });
+        (placed, tried)
+    }
+
+    #[test]
+    fn a_buffer_is_placed_writable_when_the_driver_takes_it() {
+        let (placed, tried) = attempts(&[]);
+        assert_eq!(placed, Ok((WRITABLE_FLAGS.0, None)));
+        assert_eq!(tried, [WRITABLE_FLAGS], "one attempt");
+    }
+
+    #[test]
+    fn a_refused_unordered_access_falls_back_to_a_read_only_buffer() {
+        let (placed, tried) = attempts(&[WRITABLE_FLAGS]);
+        let why = format!("refused {:#x}", WRITABLE_FLAGS.0);
+        assert_eq!(placed, Ok((READ_ONLY_FLAGS.0, Some(why))));
+        assert_eq!(tried, [WRITABLE_FLAGS, READ_ONLY_FLAGS]);
+    }
+
+    #[test]
+    fn a_buffer_placed_neither_way_names_both_refusals() {
+        let (placed, _) = attempts(&[WRITABLE_FLAGS, READ_ONLY_FLAGS]);
+        let e = placed.unwrap_err();
+        assert!(
+            e.contains(&format!("refused {:#x}", WRITABLE_FLAGS.0)),
+            "{e}"
+        );
+        assert!(
+            e.contains(&format!("refused {:#x}", READ_ONLY_FLAGS.0)),
+            "{e}"
+        );
+    }
 }

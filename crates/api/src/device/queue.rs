@@ -124,7 +124,8 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// SGPRs come from an assumed map (`ShaderApproximate`), whose vertex
 /// entry fetches (`VertexFetchAssumed`), whose pixel entry interpolates
 /// (`InterpolationAssumed`), or whose targets' earlier contents are not carried (`PlaceholderTexture`), each made
-/// mesh draw (`MeshLaunchAssumed`), and each stop reason a made draw
+/// mesh draw (`MeshLaunchAssumed`), each made dispatch
+/// (`ComputeLaunchAssumed`), and each stop reason a made draw or dispatch
 /// reached (`ShaderStopped`).
 fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     list::count_dropped(hatches, not_made(executed));
@@ -158,6 +159,12 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         hatches,
         Hatch::MeshIndirectAssumed,
         executed.draws_mesh_indirect_assumed,
+    );
+    // Every made dispatch is launched by the assumed launch facts.
+    list::count(
+        hatches,
+        Hatch::ComputeLaunchAssumed,
+        executed.dispatches_made,
     );
     list::count(hatches, Hatch::ShaderStopped, executed.stops_reached);
 }
@@ -791,6 +798,7 @@ mod tests {
             draws_placeholder: 3,
             draws_mesh_launch_assumed: 1,
             draws_mesh_indirect_assumed: 1,
+            dispatches_made: 3,
             stops_reached: 2,
             ..Executed::default()
         };
@@ -803,6 +811,7 @@ mod tests {
         assert_eq!(hatches.get(Hatch::PlaceholderTexture), 3);
         assert_eq!(hatches.get(Hatch::MeshLaunchAssumed), 1);
         assert_eq!(hatches.get(Hatch::MeshIndirectAssumed), 1);
+        assert_eq!(hatches.get(Hatch::ComputeLaunchAssumed), 3);
         assert_eq!(hatches.get(Hatch::ShaderStopped), 2);
         assert_eq!(hatches.get(Hatch::DrawDropped), 1, "the refused draw only");
     }

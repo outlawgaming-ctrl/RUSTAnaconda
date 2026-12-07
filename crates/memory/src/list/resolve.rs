@@ -168,8 +168,25 @@ pub fn memory_address(view: Option<u64>, fetched: Option<&VertexBuffer>) -> Opti
 /// handle, and the descriptors read through it point back at the first
 /// region, so a wave reading both needs the table's region too.
 pub fn table_address(launch: &Launch, draw: &Bindings) -> Option<u64> {
-    launch.sources.iter().find_map(|source| match source.kind {
-        SourceKind::Table { parameter } => draw.tables.get(&u32::from(parameter)).copied(),
+    first_table(&launch.sources, &draw.tables)
+}
+
+/// The title address whose region a dispatch's waves are given as their
+/// memory (compute replay plan C4): the handle of the first descriptor
+/// table its launch map names, in launch order, when that table is bound,
+/// else `None`. No root view is bound for a dispatch, so the table is
+/// where its descriptors, and so its buffers' addresses, are read from.
+// shortcut: one region, the table's; a wave that reaches a buffer in
+// another region stops NOT_GIVEN, counted. Give a second region (another
+// table, or a buffer a descriptor names) when a run shows that stop.
+pub fn dispatch_table_address(map: &StageMap, dispatch: &ComputeDispatch) -> Option<u64> {
+    first_table(&map.sources, &dispatch.tables)
+}
+
+/// The handle of the first table `sources` names that `tables` binds.
+fn first_table(sources: &[Source], tables: &BTreeMap<u32, u64>) -> Option<u64> {
+    sources.iter().find_map(|source| match source.kind {
+        SourceKind::Table { parameter } => tables.get(&u32::from(parameter)).copied(),
         _ => None,
     })
 }
@@ -472,9 +489,31 @@ pub const MESH_GROUPS_PER_PASS: u32 = 64;
 /// first group and how many groups it runs, at most
 /// [`MESH_GROUPS_PER_PASS`]; none for 0 groups.
 pub fn mesh_passes(groups: u32) -> impl Iterator<Item = (u32, u32)> {
+    passes(groups, MESH_GROUPS_PER_PASS)
+}
+
+/// The most groups of a compute dispatch one host pass runs (compute
+/// replay plan C4), one wave a group: as many waves as a mesh pass's, so
+/// the shared `waves` buffer is as large for either.
+// Proposed, not measured, as MESH_GROUPS_PER_PASS. Measure in the first run
+// that makes dispatches (rule 19).
+pub const COMPUTE_GROUPS_PER_PASS: u32 = MESH_GROUPS_PER_PASS * GROUP_WAVES as u32;
+
+/// The host passes of a compute dispatch of `groups` groups in x, as
+/// [`mesh_passes`] gives a mesh draw's, at most
+/// [`COMPUTE_GROUPS_PER_PASS`] each. Groups of one dispatch run in no
+/// order on the console, so the passes need nothing between them but the
+/// `waves` buffer's reuse.
+pub fn compute_passes(groups: u32) -> impl Iterator<Item = (u32, u32)> {
+    passes(groups, COMPUTE_GROUPS_PER_PASS)
+}
+
+/// `groups` split in order into passes of at most `most` (not 0): each
+/// its first group and how many it runs; none for 0 groups.
+fn passes(groups: u32, most: u32) -> impl Iterator<Item = (u32, u32)> {
     (0..groups)
-        .step_by(MESH_GROUPS_PER_PASS as usize)
-        .map(move |first| (first, (groups - first).min(MESH_GROUPS_PER_PASS)))
+        .step_by(most as usize)
+        .map(move |first| (first, (groups - first).min(most)))
 }
 
 /// The bytes of the `waves` buffer a pass of `groups` mesh groups whose
@@ -482,6 +521,12 @@ pub fn mesh_passes(groups: u32) -> impl Iterator<Item = (u32, u32)> {
 /// (`anaconda_wave::mesh::GROUP_WAVES`), or `None` past `u64`.
 pub fn waves_bytes(groups: u32, wave_dwords: usize) -> Option<u64> {
     let waves = u64::from(groups).checked_mul(GROUP_WAVES as u64)?;
+    compute_waves_bytes(waves, wave_dwords)
+}
+
+/// The bytes of the `waves` buffer `waves` waves of `wave_dwords` dwords
+/// each need, or `None` past `u64`: a compute pass's, one wave a group.
+pub fn compute_waves_bytes(waves: u64, wave_dwords: usize) -> Option<u64> {
     let dwords = waves.checked_mul(u64::try_from(wave_dwords).ok()?)?;
     dwords.checked_mul(DWORD_BYTES)
 }
@@ -796,6 +841,72 @@ mod tests {
         // Two waves a group, four bytes a dword.
         assert_eq!(waves_bytes(3, 10), Some(3 * 2 * 10 * 4));
         assert_eq!(waves_bytes(u32::MAX, usize::MAX), None);
+    }
+
+    #[test]
+    fn a_dispatch_runs_in_passes_of_at_most_the_compute_pass_groups() {
+        let passes = |groups| compute_passes(groups).collect::<Vec<_>>();
+        let most = COMPUTE_GROUPS_PER_PASS;
+        assert_eq!(passes(0), [], "no pass for no group");
+        assert_eq!(passes(1), [(0, 1)]);
+        assert_eq!(passes(most), [(0, most)]);
+        assert_eq!(passes(most + 1), [(0, most), (most, 1)]);
+        assert_eq!(
+            passes(2 * most + 3),
+            [(0, most), (most, most), (2 * most, 3)]
+        );
+        let all: Vec<_> = compute_passes(super::super::DISPATCH_GROUPS_MAX).collect();
+        let total = all.iter().map(|&(_, n)| n).sum::<u32>();
+        assert_eq!(total, super::super::DISPATCH_GROUPS_MAX);
+        assert!(all.windows(2).all(|p| p[0].0 + p[0].1 == p[1].0));
+        // As many waves a pass as a mesh pass's: one a group.
+        assert_eq!(
+            compute_waves_bytes(u64::from(most), 10),
+            waves_bytes(MESH_GROUPS_PER_PASS, 10)
+        );
+        assert_eq!(compute_waves_bytes(3, 10), Some(3 * 10 * 4));
+        assert_eq!(compute_waves_bytes(u64::MAX, 2), None);
+    }
+
+    #[test]
+    fn a_dispatch_is_given_the_region_of_the_first_bound_table_its_map_names() {
+        let table = |first, parameter| Source {
+            first,
+            kind: SourceKind::Table { parameter },
+        };
+        let constants = Source {
+            first: 2,
+            kind: SourceKind::Constants {
+                parameter: 0,
+                count: 1,
+            },
+        };
+        let map = StageMap {
+            user_sgprs: 8,
+            sources: vec![constants, table(4, 3), table(6, 1)],
+        };
+        let dispatch = ComputeDispatch {
+            program: 0,
+            root_signature: Some(1),
+            tables: BTreeMap::from([(1, 0x2_0000_0100), (3, 0x3_0000_0200)]),
+            constants: BTreeMap::new(),
+            groups: [1, 1, 1],
+        };
+        assert_eq!(
+            dispatch_table_address(&map, &dispatch),
+            Some(0x3_0000_0200),
+            "the first table in launch order"
+        );
+        let unbound = ComputeDispatch {
+            tables: BTreeMap::from([(1, 0x2_0000_0100)]),
+            ..dispatch.clone()
+        };
+        assert_eq!(dispatch_table_address(&map, &unbound), Some(0x2_0000_0100));
+        let none = ComputeDispatch {
+            tables: BTreeMap::new(),
+            ..dispatch
+        };
+        assert_eq!(dispatch_table_address(&map, &none), None);
     }
 
     /// A T# site through launch SGPR 4, 0x20 bytes on.

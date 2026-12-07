@@ -30,16 +30,18 @@ use anaconda_d3d12::gpu::title_memory::TitleHeaps;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
 use anaconda_memory::list::replay::{Executed, Unresolved};
-use anaconda_memory::list::resolve::{FetchFacts, FetchInput};
+use anaconda_memory::list::resolve::{FetchFacts, FetchInput, COMPUTE_GROUPS_PER_PASS};
 use anaconda_memory::list::target::fixture::{bound_render_target, render_target_entry, SIDE};
 use anaconda_memory::list::{self as recorded, Command, Recording, Topology, VertexBuffer};
-use anaconda_memory::{DrawPipeline, GpuMemory, MeshPipeline};
-use anaconda_pipeline::launch::{Launch as SgprLaunch, LaunchRefusal, Source, SourceKind};
+use anaconda_memory::{ComputeProgram, Descriptions, DrawPipeline, GpuMemory, MeshPipeline};
+use anaconda_pipeline::launch::{
+    Launch as SgprLaunch, LaunchRefusal, Source, SourceKind, StageMap,
+};
 use anaconda_pipeline::root_signature::Descriptor;
 use anaconda_pipeline::{OPAQUE, TOPOLOGY_TRIANGLE};
 use anaconda_shader::{
-    assembly, lower, lower_lane, lower_lane_fetching, mesh_stop_names, ColourTarget, Launch,
-    Linkage, Lowered, PixelLaunch,
+    assembly, draw_stop_names, lower, lower_compute, lower_lane, lower_lane_fetching,
+    mesh_stop_names, ColourTarget, Launch, Linkage, Lowered, PixelLaunch,
 };
 use anaconda_wave::export::ColourFormat;
 use anaconda_wave::fetch::{Fetch, Format, Input, FLOAT_BYTES};
@@ -450,7 +452,7 @@ impl Title {
     /// `fill`.
     fn of(
         gpu: &Arc<GpuContext>,
-        described: Listed<'static>,
+        described: impl Descriptions + 'static,
         listed: BTreeSet<usize>,
         fill: impl FnOnce(&mut [u32]),
     ) -> Title {
@@ -863,4 +865,214 @@ fn a_mesh_dispatch_through_the_resolver_draws_its_groups_triangles() {
     assert_eq!(executed.draws_mesh_launch_assumed, 1);
     assert_eq!(executed.draws_mesh_indirect_assumed, 1);
     assert_eq!(Readback::of(&gpu, &target), pixels);
+}
+
+/// A counting compute program, synthetic encodings: builds a raw
+/// descriptor whose base is the table's low half, `s8`, in s[0:3]
+/// (`s_mov_b32 s0, s8`, then as `TWO_REGION_WRITES` does), then every
+/// lane adds 1 to the dword at that address (`v_mov_b32_e32 v1, 0`,
+/// `v_mov_b32_e32 v2, 1`, `buffer_atomic_add v2, v1, s[0:3], 0 offen`),
+/// `s_endpgm`: a pass leaves 64 times its groups there.
+const COUNTS: &[u32] = &[
+    0xbe80_0308,
+    0xbe81_03ff,
+    0x0001_0000,
+    0xbe82_03c1,
+    0xbe83_03ff,
+    0x1101_4fac,
+    0x7e02_0280,
+    0x7e04_0281,
+    0xe0c8_1000,
+    0x8000_0201,
+    0xbf81_0000,
+];
+/// The SGPR [`COUNTS`] reads the table's low half from, and its user
+/// SGPRs: the group's number goes in the next.
+const COUNT_TABLE_SGPR: u8 = 8;
+const COUNT_USER_SGPRS: u16 = 9;
+/// Where the count lies in the allocation, and the table handle naming it.
+const COUNT_AT: usize = 0x100;
+/// Groups dispatched: more than one pass's, so the second pass's waves
+/// are launched from their own block.
+const COUNT_GROUPS: u32 = COMPUTE_GROUPS_PER_PASS + 2;
+/// Each allocation dword before the dispatch, apart from the count's 0.
+const UNTOUCHED: u32 = 0x5eed_0000;
+/// Lanes of a group: each adds 1.
+const GROUP_LANES: u32 = 64;
+
+/// The one compute program, [`COUNTS`], numbered 0: no descriptions.
+struct Counts(ComputeProgram);
+
+impl Descriptions for Counts {
+    fn make(
+        &self,
+        description: usize,
+        _make: &mut dyn FnMut(&DrawPipeline<'_>) -> Result<usize, String>,
+    ) -> Result<usize, String> {
+        Err(format!("no description {description}"))
+    }
+
+    fn compute(&self, program: usize) -> Result<ComputeProgram, String> {
+        (program == 0)
+            .then(|| self.0.clone())
+            .ok_or_else(|| format!("no compute program {program}"))
+    }
+}
+
+/// [`COUNTS`]'s entry, its launch map naming root table 0 at
+/// [`COUNT_TABLE_SGPR`].
+fn counts() -> Counts {
+    let lowered = lower_compute(COUNTS, STEP_LIMIT);
+    Counts(ComputeProgram {
+        hlsl: lowered.compute_waves().unwrap(),
+        launch: StageMap {
+            user_sgprs: COUNT_USER_SGPRS,
+            sources: vec![Source {
+                first: COUNT_TABLE_SGPR,
+                kind: SourceKind::Table { parameter: 0 },
+            }],
+        },
+        wave_dwords: lowered.layout.wave_dwords(),
+        stop_names: draw_stop_names(lowered.stops()),
+    })
+}
+
+/// A list that binds compute program 0, with root table 0 at `table`
+/// when given, and dispatches `groups`.
+fn count_list(table: Option<u64>, groups: [u32; 3]) -> Recording {
+    let mut r = Recording::new();
+    r.push(Command::ComputePipeline(recorded::ComputePipeline {
+        program: 0,
+        form: recorded::ComputeForm::Waves,
+    }));
+    r.push(Command::ComputeRootSignature(1));
+    if let Some(handle) = table {
+        r.push(Command::ComputeRootTable { index: 0, handle });
+    }
+    let [x, y, z] = groups;
+    r.push(Command::Dispatch { x, y, z });
+    r
+}
+
+/// What this proves (compute replay plan C4): a dispatch replayed through
+/// the resolver runs its compute entry in passes over the title region
+/// its root table lies in, written in place through a UAV: the count its
+/// lanes add lands in the title's bytes, and no other dword changes. It is
+/// counted made (each made dispatch counts `Hatch::ComputeLaunchAssumed`)
+/// with no stop reached. One with groups in y, one with no table bound
+/// for the root table its launch map names, and one whose table lies in
+/// no title region, are refused by name and write nothing.
+#[test]
+fn a_dispatch_through_the_resolver_writes_its_count_into_the_title_region() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let title = Title::of(&gpu, counts(), BTreeSet::new(), |dwords| {
+        dwords.fill(UNTOUCHED);
+        dwords[COUNT_AT / 4] = 0;
+    });
+    // SAFETY: the allocation lives as long as `title`; the replayer has
+    // waited for its list before `execute` returns.
+    let dwords =
+        || unsafe { std::slice::from_raw_parts(title.host.cast::<u32>(), HOST_BYTES / 4).to_vec() };
+    let handle = title.host as u64 + COUNT_AT as u64;
+    let sent = gpu.queue().timeline().sent();
+    let executed = title.execute(&count_list(Some(handle), [COUNT_GROUPS, 1, 1]));
+    assert_eq!(
+        executed,
+        Executed {
+            dispatches_made: 1,
+            ..Executed::default()
+        }
+    );
+    assert_eq!(
+        gpu.queue().timeline().sent(),
+        sent + 1,
+        "one host list: no draw read the region first"
+    );
+    let mut expected = vec![UNTOUCHED; HOST_BYTES / 4];
+    expected[COUNT_AT / 4] = COUNT_GROUPS * GROUP_LANES;
+    assert!(dwords() == expected, "only the count is written, and whole");
+
+    let refused = |list: Recording, why: Unresolved| {
+        let executed = title.execute(&list);
+        assert_eq!(executed.dispatches_made, 0, "{why:?}: {executed:?}");
+        assert_eq!(executed.dispatches_refused.of(why), 1, "{executed:?}");
+    };
+    refused(
+        count_list(Some(handle), [1, 2, 1]),
+        Unresolved::ComputeGroups,
+    );
+    // The launch SGPRs are filled before the region is looked for.
+    refused(count_list(None, [1, 1, 1]), Unresolved::RootTable);
+    refused(count_list(Some(UNTRACKED), [1, 1, 1]), Unresolved::Memory);
+    assert!(dwords() == expected, "a refused dispatch writes nothing");
+}
+
+/// The draw descriptions of [`described`] and the compute program of
+/// [`counts`].
+struct DrawsAndCounts(Listed<'static>, Counts);
+
+impl Descriptions for DrawsAndCounts {
+    fn make(
+        &self,
+        description: usize,
+        make: &mut dyn FnMut(&DrawPipeline<'_>) -> Result<usize, String>,
+    ) -> Result<usize, String> {
+        self.0.make(description, make)
+    }
+
+    fn compute(&self, program: usize) -> Result<ComputeProgram, String> {
+        self.1.compute(program)
+    }
+}
+
+/// What this proves (compute replay plan C4): a dispatch that writes the
+/// title region a draw earlier in the same execute read is recorded in a
+/// host list of its own, submitted after the draw's, so the buffer is in
+/// the common state its transition names rather than the read state the
+/// draw promoted it to. Both are made, and the count lands in the
+/// title's bytes as when the dispatch runs alone.
+#[test]
+fn a_dispatch_after_a_draw_that_read_its_region_starts_a_new_host_list() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let described = DrawsAndCounts(described(), counts());
+    let title = Title::of(&gpu, described, [DRAWS].into(), |dwords| {
+        dwords[SCENE_AT / 4..].copy_from_slice(&scene().dwords);
+        dwords[COUNT_AT / 4] = 0;
+    });
+    let draw = list(DRAWS, 0, title.address, 3, true);
+    let dispatch = count_list(
+        Some(title.host as u64 + COUNT_AT as u64),
+        [COUNT_GROUPS, 1, 1],
+    );
+    let sent = gpu.queue().timeline().sent();
+    let executed = title.heaps().execute(&[&draw, &dispatch]);
+    assert_eq!(
+        executed,
+        Executed {
+            draws_made: 1,
+            draws_waited: 1,
+            clears_made: 1,
+            draws_approximate: 1,
+            draws_placeholder: 1,
+            dispatches_made: 1,
+            ..Executed::default()
+        }
+    );
+    assert_eq!(
+        gpu.queue().timeline().sent(),
+        sent + 2,
+        "the draw's list, then the dispatch's"
+    );
+    // SAFETY: the allocation lives as long as `title`; the replayer has
+    // waited for its lists before `execute` returns.
+    let count = unsafe { *title.host.cast::<u32>().add(COUNT_AT / 4) };
+    assert_eq!(count, COUNT_GROUPS * GROUP_LANES);
 }

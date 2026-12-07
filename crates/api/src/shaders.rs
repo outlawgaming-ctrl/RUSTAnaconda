@@ -34,7 +34,7 @@ use anaconda_measure::Hatch;
 use anaconda_memory::list as recorded;
 use anaconda_memory::list::resolve::{FetchFacts, FetchInput};
 use anaconda_memory::list::PlanChanged;
-use anaconda_memory::{Descriptions, DrawPipeline, MeshPipeline};
+use anaconda_memory::{ComputeProgram, Descriptions, DrawPipeline, MeshPipeline};
 use anaconda_native::with_run;
 use anaconda_pipeline::launch::{combined, Launch, LaunchRefusal};
 use anaconda_pipeline::{
@@ -44,7 +44,7 @@ use anaconda_pipeline::{
 };
 use anaconda_shader::container::{
     compute_entry, compute_line, draw_line, mesh_entry, pixel_entry, report, vertex_entry,
-    ComputeNotMade, DrawEntry, InputLayout, VertexInputs,
+    ComputeEntry, ComputeNotMade, DrawEntry, InputLayout, VertexInputs,
 };
 use anaconda_shader::input::{
     format_shape, highest_component, plan, Fetch, InputRecord, InputRefusal,
@@ -1055,6 +1055,23 @@ impl Descriptions for Described {
             fetch.as_ref(),
         ))
     }
+
+    /// Hands the host compute program `program`'s made entry once: the
+    /// host keeps what it makes of it, so the entry's text is not kept
+    /// twice (rule 19).
+    fn compute(&self, program: usize) -> Result<ComputeProgram, String> {
+        let entry = COMPUTE_ENTRIES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&program)
+            .ok_or_else(|| format!("no compute entry for program {program}, or taken before"))?;
+        Ok(ComputeProgram {
+            hlsl: entry.hlsl,
+            launch: entry.launch,
+            wave_dwords: entry.wave_dwords,
+            stop_names: entry.stop_names,
+        })
+    }
 }
 
 /// `carried` with no write to the render targets the pixel entry leaves
@@ -1269,19 +1286,27 @@ fn program_number(programs: &mut BTreeMap<Vec<u8>, usize>, code: &[u8]) -> (usiz
 /// What each compute program's entry is ([`compute_form`]), by its number.
 static COMPUTE_FORMS: Mutex<BTreeMap<usize, recorded::ComputeForm>> = Mutex::new(BTreeMap::new());
 
+/// Each made compute entry ([`compute_form`]) the host has not taken yet
+/// ([`Described::compute`]), by its program's number.
+static COMPUTE_ENTRIES: Mutex<BTreeMap<usize, ComputeEntry>> = Mutex::new(BTreeMap::new());
+
 /// The form of compute program `program`, whose code is `code`: its entry
 /// is lowered once a program (`anaconda_shader::container::compute_entry`,
-/// compute replay plan C3), with the lock free; with it, at that first
+/// compute replay plan C3), with the lock free, and a made one is kept in
+/// [`COMPUTE_ENTRIES`] for the host (plan step C4); with it, at that first
 /// time, the line on it: what stops its waves, or why it is not made.
-// shortcut: only the form is kept, as no host makes a dispatch yet; keep
-// the entry, for its HLSL and launch map, when the host pass is built (plan
-// step C4).
 fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputeForm, Vec<String>) {
-    first_seen_unlocked(&COMPUTE_FORMS, program, |program| {
+    first_seen_unlocked(&COMPUTE_FORMS, program, |&program| {
         let entry = compute_entry(code);
         let line = format!("compute program {program}: {}", compute_line(&entry));
         let form = match entry {
-            Ok(_) => recorded::ComputeForm::Waves,
+            Ok(entry) => {
+                COMPUTE_ENTRIES
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(program, entry);
+                recorded::ComputeForm::Waves
+            }
             Err(ComputeNotMade::Undescribed(_)) => recorded::ComputeForm::Undescribed,
             Err(ComputeNotMade::GroupShared(_)) => recorded::ComputeForm::GroupShared,
         };
@@ -1370,6 +1395,15 @@ pub(crate) fn of_compute(description: &[u8]) -> (String, Option<recorded::Comput
     let compute = form.map(|(program, (form, first))| {
         for line in first {
             eprintln!("[shader] {line}");
+        }
+        if form != recorded::ComputeForm::Waves {
+            // As a draw pipeline whose entries are not made: counted only
+            // where the run's GPU makes pipelines.
+            with_run(|r| {
+                if r.gpu().is_some_and(|gpu| gpu.makes_draw_pipelines()) {
+                    r.hatches.add(Hatch::PipelineMissing);
+                }
+            });
         }
         recorded::ComputePipeline { program, form }
     });
@@ -2118,6 +2152,32 @@ pub(crate) mod tests {
         assert_ne!(code.as_ptr(), copy.as_ptr());
         assert_eq!(number(&code), number(&copy));
         assert_ne!(number(&code), number(&other));
+    }
+
+    #[test]
+    fn a_compute_entry_is_handed_to_the_host_once() {
+        // A number no test's program reaches.
+        const PROGRAM: usize = usize::MAX;
+        let launch = anaconda_pipeline::launch::StageMap {
+            user_sgprs: 4,
+            sources: Vec::new(),
+        };
+        let entry = ComputeEntry {
+            hlsl: "entry".to_string(),
+            stops: Vec::new(),
+            stop_names: vec!["the step limit".to_string()],
+            launch: launch.clone(),
+            wave_dwords: 9,
+        };
+        COMPUTE_ENTRIES.lock().unwrap().insert(PROGRAM, entry);
+        let program = ComputeProgram {
+            hlsl: "entry".to_string(),
+            launch,
+            wave_dwords: 9,
+            stop_names: vec!["the step limit".to_string()],
+        };
+        assert_eq!(Described.compute(PROGRAM), Ok(program));
+        assert!(Described.compute(PROGRAM).is_err(), "taken");
     }
 
     #[test]

@@ -75,21 +75,36 @@
 //!   grown to the largest pass yet; a buffer outgrown is held until the
 //!   execute ran. Its pipeline must be a mesh one
 //!   ([`Unresolved::MeshDispatch`]).
+//! - A dispatch (compute replay plan C4) gets its compute program's host
+//!   pipeline ([`DrawPipelines::compute`]), its launch SGPRs from its
+//!   root tables and constants
+//!   ([`anaconda_memory::list::resolve::dispatch_sgprs`]), the title
+//!   region of the first table its launch map names as its one memory
+//!   region, written in place ([`Unresolved::Memory`] when there is none
+//!   or it is over 4 GiB), one launch block for each of its passes
+//!   ([`compute_passes`], [`compute_pass_launch`]), the shared `waves`
+//!   buffer and a piece of the stop ring, read as a draw's is.
 
 use super::blit::{buffer_desc, committed, committed_on, shader_visible_heap};
 use super::draw::{host_format, DrawPipelines};
-use super::replay::{self, Arguments, MeshArguments, MeshPass, Pipeline, Resolve};
+use super::replay::{
+    self, Arguments, ComputeArguments, MeshArguments, MeshPass, Pipeline, Resolve,
+};
 use super::title_memory::{self, Held};
 use crate::upload_ring::UploadRing;
 use anaconda_memory::list::barrier::{
     STATE_DEPTH_WRITE, STATE_PIXEL_SHADER_RESOURCE, STATE_RENDER_TARGET, STATE_UNORDERED_ACCESS,
 };
-use anaconda_memory::list::replay::{Barrier, Bindings, Draw, MeshDraw, Unresolved};
+use anaconda_memory::list::replay::{
+    Barrier, Bindings, ComputeDispatch, Draw, MeshDraw, Unresolved,
+};
 use anaconda_memory::list::resolve::{
-    draw_work, fetch_assumed_line, fetch_buffer, fetch_view, image_address, launch_sgprs,
-    made_line, memory_address, mesh_passes, mesh_work, placeholder, probe_line, region_refusal,
+    compute_passes, compute_waves_bytes, dispatch_sgprs, dispatch_table_address, draw_work,
+    fetch_assumed_line, fetch_buffer, fetch_view, image_address, launch_sgprs, made_line,
+    memory_address, mesh_passes, mesh_work, placeholder, probe_line, region_refusal,
     resource_description, stops_reached, table_address, table_shadowed, target_refusal,
-    vertex_line, waves_bytes, DrawFacts, ProbedImage, MESH_GROUPS_PER_PASS,
+    vertex_line, waves_bytes, DrawFacts, ProbedImage, COMPUTE_GROUPS_PER_PASS,
+    MESH_GROUPS_PER_PASS,
 };
 use anaconda_memory::list::shader_view::{image_base, sampled};
 use anaconda_memory::list::target::{
@@ -97,8 +112,8 @@ use anaconda_memory::list::target::{
 };
 use anaconda_memory::list::{IndexBuffer, PlanChanged};
 use anaconda_memory::Descriptions;
-use anaconda_pipeline::launch::SourceKind;
-use anaconda_shader::{draw_launch, mesh_pass_launch, ImageSite, Region};
+use anaconda_pipeline::launch::{SourceKind, SGPR_FILE};
+use anaconda_shader::{compute_pass_launch, draw_launch, mesh_pass_launch, ImageSite, Region};
 use anaconda_texture::Description;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -757,16 +772,25 @@ impl Inner {
     }
 }
 
-/// A made draw whose `stops` buffer is read after its execute.
+/// The stages of a draw's `stops` buffers, in their order in its piece.
+const DRAW_STAGES: [&str; 3] = ["vertex", "pixel", "geometry"];
+/// The stage of a dispatch's one `stops` buffer, then two of no slots.
+const COMPUTE_STAGES: [&str; 3] = ["compute", "", ""];
+
+/// A made draw or dispatch whose `stops` buffers are read after its
+/// execute.
 struct Pending {
     /// Its piece of the stop ring.
     at: u64,
-    /// Its pipeline description.
-    description: usize,
-    /// Dwords of its vertex, pixel and geometry `stops` buffers, in that
-    /// order in the piece.
+    /// What its lines name it: its pipeline description, or its compute
+    /// program.
+    what: String,
+    /// The stage of each of its `stops` buffers, in their order.
+    stages: [&'static str; 3],
+    /// Dwords of each `stops` buffer, in that order in the piece: a
+    /// draw's vertex, pixel and geometry ones, a dispatch's one.
     stop_slots: [usize; 3],
-    /// What the vertex and pixel slots count.
+    /// What the first two buffers' slots count.
     stop_names: Arc<[Vec<String>; 2]>,
 }
 
@@ -777,11 +801,7 @@ impl Pending {
     fn reached(&self, counts: &[u32]) -> Vec<(String, u32)> {
         let mut lines = Vec::new();
         let mut from = 0;
-        for (stage, (name, slots)) in ["vertex", "pixel", "geometry"]
-            .into_iter()
-            .zip(self.stop_slots)
-            .enumerate()
-        {
+        for (stage, (name, slots)) in self.stages.into_iter().zip(self.stop_slots).enumerate() {
             for (slot, &count) in counts[from..from + slots]
                 .iter()
                 .enumerate()
@@ -792,21 +812,12 @@ impl Pending {
                     .get(stage)
                     .and_then(|names| names.get(slot))
                     .map_or_else(|| format!("slot {slot}"), String::clone);
-                lines.push((
-                    format!(
-                        "description {}: {name} stopped at {reason}",
-                        self.description
-                    ),
-                    count,
-                ));
+                lines.push((format!("{}: {name} stopped at {reason}", self.what), count));
             }
             from += slots;
         }
         if lines.is_empty() {
-            lines.push((
-                format!("description {}: no stop reached", self.description),
-                0,
-            ));
+            lines.push((format!("{}: no stop reached", self.what), 0));
         }
         lines
     }
@@ -1038,6 +1049,117 @@ impl Resolve for DrawResolver {
         Ok(MeshArguments {
             draw,
             waves,
+            passes,
+        })
+    }
+
+    fn compute(&self, dispatch: &ComputeDispatch) -> Result<ComputeArguments, Unresolved> {
+        let program = dispatch.program;
+        let (pipeline, facts) = self
+            .draws
+            .lock()
+            .unwrap()
+            .compute(program, &*self.descriptions)?;
+        let launch = &facts.launch;
+        // `descriptions` is outside code: a group SGPR past the file would
+        // panic in the launch block.
+        let group_sgpr = u8::try_from(launch.user_sgprs)
+            .ok()
+            .filter(|&sgpr| u16::from(sgpr) < SGPR_FILE)
+            .ok_or_else(|| {
+                let line = format!(
+                    "compute program {program}: the group's number in s{}, past the SGPRs",
+                    launch.user_sgprs
+                );
+                self.inner.lock().unwrap().log_once(line);
+                Unresolved::LaunchSgprs
+            })?;
+        let (sgprs, _) = dispatch_sgprs(launch, dispatch).inspect_err(|_| {
+            let line = format!(
+                "compute program {program}: launch {launch:?} not filled from constants {:?} and tables {:?}",
+                dispatch.constants.keys().collect::<Vec<_>>(),
+                dispatch.tables.keys().collect::<Vec<_>>()
+            );
+            self.inner.lock().unwrap().log_once(line);
+        })?;
+        let memory_refused = |why: String| {
+            let line = format!("compute program {program}: memory: {why}");
+            self.inner.lock().unwrap().log_once(line);
+            Unresolved::Memory
+        };
+        let address = dispatch_table_address(launch, dispatch)
+            .ok_or_else(|| memory_refused("no bound table names a region".to_string()))?;
+        // The held lock is let go before `memory_refused` takes `inner`.
+        let (opened, writes_refused) = {
+            let mut held = self.held.lock().unwrap();
+            let opened = held.opened_at(&self.device, address);
+            let refused = match &opened {
+                Ok(Some((_, base, _))) => held.writes_refused(*base).map(str::to_string),
+                _ => None,
+            };
+            (opened, refused)
+        };
+        let (region, base, len) = match opened {
+            Ok(Some(opened)) => opened,
+            Ok(None) => return Err(memory_refused(format!("no region holds {address:#x}"))),
+            Err(e) => return Err(memory_refused(e)),
+        };
+        if let Some(why) = writes_refused {
+            return Err(memory_refused(format!(
+                "the region {base:#x}+{len:#x} is placed without unordered access, so no dispatch writes it: {why}"
+            )));
+        }
+        let dwords = region_dwords(len).ok_or_else(|| {
+            memory_refused(format!("the region {base:#x}+{len:#x} is over 4 GiB"))
+        })?;
+        let regions = [Region { base, dwords }, Region::NONE];
+        let groups = dispatch.groups[0];
+        let mut inner = self.inner.lock().unwrap();
+        // Made before any ring space is taken: it is what can fail. A
+        // dispatch of 0 groups runs no pass but still gets a buffer, as a
+        // buffer of 0 bytes cannot be made.
+        let pass = groups.clamp(1, COMPUTE_GROUPS_PER_PASS);
+        let bytes =
+            compute_waves_bytes(pass.into(), facts.wave_dwords).ok_or(Unresolved::Arguments)?;
+        let waves = self.waves(&mut inner, bytes)?;
+        let mut passes = Vec::new();
+        for (first, groups) in compute_passes(groups) {
+            let block = compute_pass_launch(&sgprs, regions, first, group_sgpr);
+            let at = inner.launch.write(&block).ok_or(Unresolved::Arguments)?;
+            passes.push(MeshPass {
+                launch: inner.launch.address + at,
+                groups,
+            });
+        }
+        let slots = facts.stop_names[0].len();
+        let stops_at = inner
+            .stops
+            .write(&vec![0; slots])
+            .ok_or(Unresolved::Arguments)?;
+        let what = format!("compute program {program}");
+        if inner.logged.insert(format!("made {what}")) {
+            eprintln!(
+                "[graphics] resolve: {what}: first made dispatch: groups {groups} in {} passes, region {base:#x}+{len:#x} from the table at {address:#x}",
+                passes.len()
+            );
+        }
+        inner.pending.push(Pending {
+            at: stops_at,
+            what,
+            stages: COMPUTE_STAGES,
+            stop_slots: [slots, 0, 0],
+            stop_names: facts.stop_names.clone(),
+        });
+        let stops = inner.stops.address + stops_at;
+        // SAFETY: a live buffer: this clone holds it, and no free closes its
+        // heap while the execute holds the replay lock.
+        let memory = unsafe { region.GetGPUVirtualAddress() };
+        Ok(ComputeArguments {
+            pipeline,
+            region,
+            memory,
+            waves,
+            stops,
             passes,
         })
     }
@@ -1325,7 +1447,11 @@ impl DrawResolver {
         // Made before any ring space is taken: it is what can fail.
         let waves = match (work, wave_dwords) {
             (Work::Mesh(mesh), Some(wave_dwords)) => {
-                Some(self.waves(&mut inner, mesh.groups, wave_dwords)?)
+                // A draw of 0 groups runs no pass; it still gets a buffer,
+                // as a buffer of 0 bytes cannot be made.
+                let pass = mesh.groups.clamp(1, MESH_GROUPS_PER_PASS);
+                let bytes = waves_bytes(pass, wave_dwords).ok_or(Unresolved::Arguments)?;
+                Some(self.waves(&mut inner, bytes)?)
             }
             _ => None,
         };
@@ -1353,7 +1479,8 @@ impl DrawResolver {
         }
         inner.pending.push(Pending {
             at: stops_at,
-            description: draw.description,
+            what: format!("description {}", draw.description),
+            stages: DRAW_STAGES,
             stop_slots: facts.stop_slots,
             stop_names: facts.stop_names.clone(),
         });
@@ -1401,20 +1528,10 @@ impl DrawResolver {
         Ok((arguments, waves.map(|waves| (waves, launches))))
     }
 
-    /// The `waves` buffer, made or grown now to hold a pass of a mesh
-    /// draw of `groups` groups whose waves hold `wave_dwords` dwords
-    /// each, in the unordered access state; [`Unresolved::Arguments`]
-    /// when it cannot be made (logged once).
-    fn waves(
-        &self,
-        inner: &mut Inner,
-        groups: u32,
-        wave_dwords: usize,
-    ) -> Result<ID3D12Resource, Unresolved> {
-        // A draw of 0 groups runs no pass; it still gets a buffer, as a
-        // buffer of 0 bytes cannot be made.
-        let pass = groups.clamp(1, MESH_GROUPS_PER_PASS);
-        let bytes = waves_bytes(pass, wave_dwords).ok_or(Unresolved::Arguments)?;
+    /// The `waves` buffer, made or grown now to hold `bytes`, a pass of a
+    /// mesh draw or a dispatch, in the unordered access state;
+    /// [`Unresolved::Arguments`] when it cannot be made (logged once).
+    fn waves(&self, inner: &mut Inner, bytes: u64) -> Result<ID3D12Resource, Unresolved> {
         if let Some((buffer, held)) = &inner.waves {
             if *held >= bytes {
                 return Ok(buffer.clone());
@@ -1429,7 +1546,7 @@ impl DrawResolver {
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             None,
         )
-        .map_err(|e| format!("the mesh waves buffer of {bytes} bytes: {e}"));
+        .map_err(|e| format!("the waves buffer of {bytes} bytes: {e}"));
         let buffer = inner.logged_ok(made).ok_or(Unresolved::Arguments)?;
         if let Some((old, _)) = inner.waves.replace((buffer.clone(), bytes)) {
             inner.retired.push(old);
@@ -1446,7 +1563,8 @@ mod tests {
     fn each_reached_slot_is_named_by_its_stage_and_reason() {
         let pending = Pending {
             at: 0,
-            description: 7,
+            what: "description 7".to_string(),
+            stages: DRAW_STAGES,
             stop_slots: [3, 2, 1],
             stop_names: Arc::new([
                 vec!["a".to_string(), "b".to_string(), "c".to_string()],
@@ -1465,6 +1583,23 @@ mod tests {
         assert_eq!(
             pending.reached(&[0; 6]),
             [("description 7: no stop reached".to_string(), 0)]
+        );
+        let dispatch = Pending {
+            at: 0,
+            what: "compute program 3".to_string(),
+            stages: COMPUTE_STAGES,
+            stop_slots: [3, 0, 0],
+            stop_names: Arc::new([vec!["a".to_string(), "b".to_string()], Vec::new()]),
+        };
+        assert_eq!(
+            dispatch.reached(&[0, 4, 2]),
+            [
+                ("compute program 3: compute stopped at b".to_string(), 4),
+                (
+                    "compute program 3: compute stopped at slot 2".to_string(),
+                    2
+                ),
+            ]
         );
     }
 }
