@@ -934,8 +934,9 @@ fn pipeline_state(on: bool, this: *const List, words: Words) -> u32 {
         match made {
             // A compute pipeline (run 88: set before a served dispatch)
             // replaces the graphics one, so a later draw finds none bound;
-            // dispatches are refused and counted by replay, which logs the
-            // program by its number (§12.4 step 7).
+            // replay decodes its dispatches by its program's form and logs
+            // the program by its number (§12.4 step 7, compute replay plan
+            // C3).
             Some(p) if p.compute => Some(
                 p.program
                     .map_or(Command::NoPipeline, Command::ComputePipeline),
@@ -1781,7 +1782,11 @@ mod tests {
     #[test]
     fn a_compute_pipeline_is_served_as_its_program_or_an_unbind() {
         let l = list();
-        let [numbered, unread] = [Some(3), None].map(|program| Pipeline {
+        let program = anaconda_memory::list::ComputePipeline {
+            program: 3,
+            form: anaconda_memory::list::ComputeForm::GroupShared,
+        };
+        let [numbered, unread] = [Some(program), None].map(|program| Pipeline {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
             description: None,
             compute: true,
@@ -1794,7 +1799,7 @@ mod tests {
         }
         assert_eq!(
             commands(l),
-            [Command::ComputePipeline(3), Command::NoPipeline]
+            [Command::ComputePipeline(program), Command::NoPipeline]
         );
         assert_eq!(
             marked(l),

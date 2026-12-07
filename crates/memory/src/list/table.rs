@@ -203,7 +203,7 @@ pub fn logged_dispatch_tables(
             command,
             Command::Dispatch { .. } | Command::DispatchIndirect { .. }
         );
-        if dispatch && first.take_program(bound.compute_program) {
+        if dispatch && first.take_program(bound.compute_program()) {
             taken.push((index, bound.compute_tables.clone()));
         }
         bound.apply(command);
@@ -219,7 +219,7 @@ fn any_dispatch_wanted(commands: &[Command], first: &FirstDispatches) -> bool {
         let wanted = matches!(
             command,
             Command::Dispatch { .. } | Command::DispatchIndirect { .. }
-        ) && !first.full(bound.compute_program);
+        ) && !first.full(bound.compute_program());
         bound.apply(command);
         wanted
     })
@@ -228,6 +228,7 @@ fn any_dispatch_wanted(commands: &[Command], first: &FirstDispatches) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::list::fixtures::compute;
     use crate::list::replay::DISPATCHES_LOGGED_EACH;
     use anaconda_wave::memory::RAW_BOUNDED;
 
@@ -295,7 +296,7 @@ mod tests {
     fn logged_dispatches_take_their_tables_under_the_program_cap() {
         let mut first = FirstDispatches::default();
         let mut commands = vec![
-            Command::ComputePipeline(4),
+            compute(4),
             Command::ComputeRootTable {
                 index: 1,
                 handle: 0xabc0,
@@ -334,15 +335,19 @@ mod tests {
             first.take_program(Some(4));
         }
         let dispatch = Command::Dispatch { x: 1, y: 1, z: 1 };
-        let under_4 = [Command::ComputePipeline(4), dispatch];
+        let under_4 = [crate::list::fixtures::compute(4), dispatch];
         assert!(
             !any_dispatch_wanted(&under_4, &first),
             "program 4 is full, though no-program dispatches are not"
         );
         assert!(any_dispatch_wanted(&[dispatch], &first), "no program");
-        let unbound = [Command::ComputePipeline(4), Command::NoPipeline, dispatch];
+        let unbound = [
+            crate::list::fixtures::compute(4),
+            Command::NoPipeline,
+            dispatch,
+        ];
         assert!(any_dispatch_wanted(&unbound, &first), "an unbind unbinds");
-        let under_5 = [Command::ComputePipeline(5)];
+        let under_5 = [crate::list::fixtures::compute(5)];
         assert!(!any_dispatch_wanted(&under_5, &first), "no dispatch");
     }
 }

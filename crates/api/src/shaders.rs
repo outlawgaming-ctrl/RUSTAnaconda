@@ -43,7 +43,8 @@ use anaconda_pipeline::{
     MOST_SEMANTIC_BYTES, TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE,
 };
 use anaconda_shader::container::{
-    draw_line, mesh_entry, pixel_entry, report, vertex_entry, DrawEntry, InputLayout, VertexInputs,
+    compute_entry, compute_line, draw_line, mesh_entry, pixel_entry, report, vertex_entry,
+    ComputeNotMade, DrawEntry, InputLayout, VertexInputs,
 };
 use anaconda_shader::input::{
     format_shape, highest_component, plan, Fetch, InputRecord, InputRefusal,
@@ -1265,6 +1266,29 @@ fn program_number(programs: &mut BTreeMap<Vec<u8>, usize>, code: &[u8]) -> (usiz
     (number, true)
 }
 
+/// What each compute program's entry is ([`compute_form`]), by its number.
+static COMPUTE_FORMS: Mutex<BTreeMap<usize, recorded::ComputeForm>> = Mutex::new(BTreeMap::new());
+
+/// The form of compute program `program`, whose code is `code`: its entry
+/// is lowered once a program (`anaconda_shader::container::compute_entry`,
+/// compute replay plan C3), with the lock free; with it, at that first
+/// time, the line on it: what stops its waves, or why it is not made.
+// shortcut: only the form is kept, as no host makes a dispatch yet; keep
+// the entry, for its HLSL and launch map, when the host pass is built (plan
+// step C4).
+fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputeForm, Vec<String>) {
+    first_seen_unlocked(&COMPUTE_FORMS, program, |program| {
+        let entry = compute_entry(code);
+        let line = format!("compute program {program}: {}", compute_line(&entry));
+        let form = match entry {
+            Ok(_) => recorded::ComputeForm::Waves,
+            Err(ComputeNotMade::Undescribed(_)) => recorded::ComputeForm::Undescribed,
+            Err(ComputeNotMade::GroupShared(_)) => recorded::ComputeForm::GroupShared,
+        };
+        (form, vec![line])
+    })
+}
+
 /// Switch naming the compute programs whose code is written to the log
 /// folder.
 const DUMP_COMPUTE_SWITCH: &str = "ANACONDA_DUMP_COMPUTE";
@@ -1309,9 +1333,10 @@ fn dump_compute(number: usize, code: &[u8]) {
     }
 }
 
-/// The line for the shader of a compute pipeline description, and the
-/// number of its program, `None` when its code cannot be read.
-pub(crate) fn of_compute(description: &[u8]) -> (String, Option<usize>) {
+/// The line for the shader of a compute pipeline description, and its
+/// program's number and form ([`compute_form`]), `None` when its code
+/// cannot be read.
+pub(crate) fn of_compute(description: &[u8]) -> (String, Option<recorded::ComputePipeline>) {
     let field = |at: usize| {
         let bytes = description.get(at..at + 8)?;
         Some(u64::from_le_bytes(bytes.try_into().expect("eight bytes")))
@@ -1329,6 +1354,8 @@ pub(crate) fn of_compute(description: &[u8]) -> (String, Option<usize>) {
         }
         number
     });
+    let form = program.zip(code.as_deref());
+    let form = form.map(|(program, code)| (program, compute_form(program, code)));
     let (line, first) = of_read(Stage::Compute, address, len, code);
     // shortcut: the caller logs the one line it is given, so the first-seen
     // lines go out here under the caller's tag; return them all and print
@@ -1340,7 +1367,13 @@ pub(crate) fn of_compute(description: &[u8]) -> (String, Option<usize>) {
     if let Some(program) = program {
         eprintln!("[shader] compute program {program}: {len:#x} bytes at {address:#x}");
     }
-    (line, program)
+    let compute = form.map(|(program, (form, first))| {
+        for line in first {
+            eprintln!("[shader] {line}");
+        }
+        recorded::ComputePipeline { program, form }
+    });
+    (line, compute)
 }
 
 #[cfg(test)]
@@ -2099,6 +2132,11 @@ pub(crate) mod tests {
         let start = format!("Compute shader of 0x4 bytes at {at:#x}: not read: ");
         assert!(line.starts_with(&start), "{line}");
         assert!(program.is_some(), "read code has a program number");
+        assert_eq!(
+            program.map(|p| p.form),
+            Some(recorded::ComputeForm::Undescribed),
+            "a container that is not read makes no compute entry"
+        );
         let none = of_compute(&[0; PIPELINE_DESC_BYTES]);
         let unread = "Compute shader of 0x0 bytes at 0x0: no readable code";
         assert_eq!(none, (unread.to_string(), None));

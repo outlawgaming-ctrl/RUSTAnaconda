@@ -1028,8 +1028,9 @@ method is proven.
   It refuses a draw with a graphics root view bound that is a
   UAV or of unknown kind (`Unresolved::RootView`); CBV and SRV views pass
   to the host in `Draw.views`, with the bound graphics root signature's id
-  in `Draw.root_signature` (§9.9 step 11, first-draw PR G). It refuses
-  every dispatch. A single range of more
+  in `Draw.root_signature` (§9.9 step 11, first-draw PR G). It decodes
+  each dispatch for the host and refuses it by name (§12.4 step 8); no host
+  makes one yet. A single range of more
   than one target is
   refused: only the api side knows the heap's increment.
 - A barrier (slot 146) is handed to the host record by record, in command
@@ -2475,3 +2476,31 @@ compute, and drawn from what the waves exported.
    read through the queue, the list parse; the stretch's start and the
    mesh-arguments mark seen failing with their steps removed), and
    clippy-clean for a Windows target. Not run in the game.
+8. Built, record and decode only (compute replay plan C3): no dispatch is
+   made yet. The api lowers each compute program once
+   (`container::compute_entry`: `lower_compute`, then
+   `Lowered::compute_waves`) and its bind records
+   `Command::ComputePipeline` with the program's form: entry made (one
+   wave a group), undescribed, or group shared; one line a program says
+   which and why. Threads a group are read from the container's `PSV0`
+   part where its public layout keeps them, and the launch SGPR rows as a
+   graphics stage's: both the plan's reading, not yet shown by a compute
+   program's code, so a group other than 64 threads in x is undescribed
+   (more than 64, or a wave that reaches `s_barrier` or LDS, is group
+   shared), as is a record whose rows are refused. Replay decodes a
+   dispatch into a `ComputeDispatch` (program, compute root tables and
+   constants, groups) for `Host::dispatch`, refusing in order: no
+   program bound (`ComputeNotBound`), undescribed (`ComputeUndescribed`),
+   group shared (`ComputeGroupShared`), indirect (`ComputeIndirect`), a
+   constants span not whole (`Payload`); the host fills the launch SGPRs
+   by `resolve::dispatch_sgprs`, refusing `RootTable`, `RootConstants` or
+   `LaunchSgprs` (a root view, never bound for a dispatch), in SGPR
+   order. Every host refuses it as `Compute` until the host pass (C4), so
+   `Compute` splits into those names and no other count changes. A group
+   in y or z is handed on as the title gave it: the launch sets one group
+   number, so C4 must refuse or launch it. Proof: compiled and unit tested
+   (the entry and each refusal from containers built in the tests, the
+   threads' read and its edges, the decode, the refusal order through a
+   fake host, `Unresolved::ALL`; the group-shared stop and the indirect
+   check seen failing with their steps removed), and clippy-clean for a
+   Windows target. Not run in the game.

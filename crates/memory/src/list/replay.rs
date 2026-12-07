@@ -17,12 +17,21 @@
 //! mark lasts to the list's reset, since the dropped call may have set
 //! state any later draw depends on.
 //!
-//! A dispatch is refused: nothing replays compute work yet. Each one
-//! refused as [`Unresolved::Compute`] is shown to the host first, with the
-//! compute program and root arguments bound for it ([`Dispatch`],
-//! [`Host::refused_dispatch`]), as evidence of the title's compute work;
-//! one refused after a mark counts in [`MARKED_DISPATCHES`] by the mark's
-//! slot (docs/shader-draw-form.md §12.4 step 7). An indirect mesh dispatch
+//! A direct dispatch (slot 14) of a compute program whose entry was made
+//! is handed to the host as a [`ComputeDispatch`] (compute replay plan
+//! C3): the program, the compute root tables and constants bound and the
+//! groups. It is refused by name under no compute program
+//! ([`Unresolved::ComputeNotBound`]), one whose entry was not made
+//! ([`Unresolved::ComputeUndescribed`]) or whose group's waves share memory
+//! ([`Unresolved::ComputeGroupShared`]), and when indirect
+//! ([`Unresolved::ComputeIndirect`]); the host refuses it for its launch
+//! SGPRs ([`super::resolve::dispatch_sgprs`]), and a host that makes no
+//! compute work, every host yet, as [`Unresolved::Compute`]. Each refused
+//! dispatch is shown to the host, with the compute program and root
+//! arguments bound for it ([`Dispatch`], [`Host::refused_dispatch`]), as
+//! evidence of the title's compute work; one refused after a mark counts
+//! in [`MARKED_DISPATCHES`] by the mark's slot (docs/shader-draw-form.md
+//! §12.4 step 7). An indirect mesh dispatch
 //! whose count was not read, or was read from a buffer the GPU may write,
 //! is shown to the host with the compute dispatches and buffer barriers
 //! its list holds before it, since the list's start or its last mesh
@@ -95,8 +104,8 @@ use super::barrier::{
 };
 use super::target::{bound_targets, Target, TargetKind};
 use super::{
-    draw_refusal, indexed_draw_refusal, u32_at, Bound, Command, IndexBuffer, PlanChanged,
-    Recording, Refusal, RootView, Span, Topology, VertexBuffer, BLEND_FACTOR_BYTES,
+    draw_refusal, indexed_draw_refusal, u32_at, Bound, Command, ComputeForm, IndexBuffer,
+    PlanChanged, Recording, Refusal, RootView, Span, Topology, VertexBuffer, BLEND_FACTOR_BYTES,
     CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, RECT_BYTES, RENDER_TARGETS_MAX, ROOT_CONSTANTS_MAX,
     ROOT_CONSTANT_BYTES, VIEWPORTS_MAX, VIEWPORT_BYTES, WORD_BYTES,
 };
@@ -186,8 +195,24 @@ pub enum Unresolved {
     /// An indexed draw whose start index and indices reach past the bound
     /// index buffer's size.
     IndexRange,
-    /// A dispatch: nothing replays compute work yet.
+    /// A dispatch that decodes whole, which the host makes none of: no
+    /// host makes compute work yet (compute replay plan C4).
     Compute,
+    /// A dispatch while no compute pipeline with a read program is bound:
+    /// none in this list, a graphics or mesh one, or one whose code was not
+    /// read ([`Command::NoPipeline`]).
+    ComputeNotBound,
+    /// A dispatch of a compute program whose compute entry was not made
+    /// ([`super::ComputeForm::Undescribed`], why logged once a program).
+    ComputeUndescribed,
+    /// A dispatch of a compute program whose group's waves share memory
+    /// ([`super::ComputeForm::GroupShared`]): the group form is plan step
+    /// C8.
+    ComputeGroupShared,
+    /// An indirect dispatch (slot 61 with a dispatch argument): its group
+    /// counts are in memory the title's GPU may write, read in command
+    /// order from plan step C6.
+    ComputeIndirect,
     /// A barrier record whose layouts have no host state
     /// ([`host_barrier`]).
     Layout,
@@ -307,6 +332,10 @@ impl Unresolved {
         Unresolved::IndexBuffer,
         Unresolved::IndexRange,
         Unresolved::Compute,
+        Unresolved::ComputeNotBound,
+        Unresolved::ComputeUndescribed,
+        Unresolved::ComputeGroupShared,
+        Unresolved::ComputeIndirect,
         Unresolved::Layout,
         Unresolved::Resource,
         Unresolved::Range,
@@ -423,7 +452,9 @@ pub struct Executed {
     pub clears_made: u64,
     /// Clears not made, by reason.
     pub clears_refused: Tally,
-    /// Dispatches not made, by reason. None is made yet.
+    /// Dispatches the host made.
+    pub dispatches_made: u64,
+    /// Dispatches not made, by reason.
     pub dispatches_refused: Tally,
     /// Barrier records (slot 146) the host applied.
     pub barriers_made: u64,
@@ -475,8 +506,8 @@ impl Executed {
 
     /// These counts after the host failed to submit its work or to see it
     /// finish: what it recorded is not shown to have been made (the GPU
-    /// may have run some of it), so every made draw and clear is counted
-    /// refused for [`Unresolved::Host`], and none waited, approximated,
+    /// may have run some of it), so every made draw, clear and dispatch is
+    /// counted refused for [`Unresolved::Host`], and none waited, approximated,
     /// drew a placeholder, launched a mesh wave, read an indirect count or
     /// reached a stop.
     pub fn host_failed(mut self) -> Executed {
@@ -486,7 +517,10 @@ impl Executed {
             .add_count(Unresolved::Host, self.clears_made);
         self.barriers_refused
             .add_count(Unresolved::Host, self.barriers_made);
+        self.dispatches_refused
+            .add_count(Unresolved::Host, self.dispatches_made);
         self.draws_made = 0;
+        self.dispatches_made = 0;
         self.draws_waited = 0;
         self.clears_made = 0;
         self.barriers_made = 0;
@@ -607,6 +641,29 @@ impl std::ops::Deref for MeshDraw {
     }
 }
 
+/// A recorded direct dispatch (slot 14) with all its state decoded, for a
+/// [`Host`] to make (compute replay plan C3): the compute program bound,
+/// the compute root arguments bound for it and its groups. The host fills
+/// the program's launch SGPRs from the arguments
+/// ([`super::resolve::dispatch_sgprs`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComputeDispatch {
+    /// The compute program's number; its entry was made
+    /// ([`super::ComputeForm::Waves`]).
+    pub program: usize,
+    /// The bound compute root signature's id, `None` when none is bound in
+    /// the list.
+    pub root_signature: Option<u64>,
+    /// The compute root descriptor tables bound, by root parameter index:
+    /// each GPU descriptor handle as the title passed it (slot 35).
+    pub tables: BTreeMap<u32, u64>,
+    /// The compute root constants bound, by root parameter index: the last
+    /// slot 39 call's values at each.
+    pub constants: BTreeMap<u32, Vec<u32>>,
+    /// Slot 14's x, y and z, as the title gave them.
+    pub groups: [u32; 3],
+}
+
 /// The index buffer of an indexed [`Draw`] and where its indices start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Indexed {
@@ -720,7 +777,7 @@ pub enum Groups {
     Indirect { arguments: u64, offset: u64 },
 }
 
-/// A compute dispatch replay refused as [`Unresolved::Compute`], with the
+/// A compute dispatch replay or the host refused, with the
 /// state its list bound for it: evidence of the title's compute work for a
 /// [`Host`] to log (docs/shader-draw-form.md §12.4 step 7). Nothing in it
 /// is checked; it borrows the fold, so a host that logs nothing pays
@@ -732,8 +789,8 @@ pub struct Dispatch<'a> {
     /// What its list bound before it: the compute program, root signature,
     /// tables and constants.
     pub bound: &'a Bound,
-    /// Why it was refused: [`Unresolved::Compute`], or
-    /// [`Unresolved::Marked`] after an unserved call in its list.
+    /// Why it was refused: [`Unresolved::Marked`] after an unserved call in
+    /// its list, a reason the decode gives, or the host's.
     pub why: Unresolved,
     recording: &'a Recording,
     /// Its command index in the recording.
@@ -744,7 +801,7 @@ impl Dispatch<'_> {
     /// The bound compute program's number, `None` when the last slot 25
     /// call bound no compute pipeline with one.
     pub fn program(&self) -> Option<usize> {
-        self.bound.compute_program
+        self.bound.compute_program()
     }
 
     /// The compute root constants bound, by root parameter index: the last
@@ -936,7 +993,7 @@ impl MeshIndirectRefused<'_> {
             };
             if let Some(groups) = groups {
                 before.push(Before::Dispatch {
-                    program: bound.compute_program,
+                    program: bound.compute_program(),
                     groups,
                     tables: bound.compute_tables.clone(),
                 });
@@ -1035,8 +1092,13 @@ pub trait Host {
     fn barrier(&mut self, barrier: &Barrier) -> Result<(), Unresolved>;
     /// Makes `clear`.
     fn clear_depth_stencil(&mut self, clear: &DepthStencilClear) -> Result<(), Unresolved>;
-    /// Sees `dispatch`, which replay refuses as [`Unresolved::Compute`]:
-    /// a host may log it. Nothing replays compute work yet.
+    /// Makes `dispatch`. No host makes one yet (compute replay plan C4):
+    /// by default it is refused as [`Unresolved::Compute`].
+    fn dispatch(&mut self, _dispatch: &ComputeDispatch) -> Result<(), Unresolved> {
+        Err(Unresolved::Compute)
+    }
+    /// Sees `dispatch`, which replay or the host refused: a host may log
+    /// it.
     fn refused_dispatch(&mut self, _dispatch: &Dispatch) {}
     /// Sees `mesh`, an indirect mesh dispatch replay refuses for its count:
     /// a host may log it with what came before it.
@@ -1242,13 +1304,11 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                 },
                 Command::Dispatch { x, y, z } => {
                     let groups = Groups::Direct([x, y, z]);
-                    let why = Unresolved::Compute;
-                    refuse_dispatch((recording, index), &bound, groups, why, host, &mut executed)
+                    dispatch((recording, index), &bound, groups, host, &mut executed)
                 }
                 Command::DispatchIndirect { arguments, offset } => {
                     let groups = Groups::Indirect { arguments, offset };
-                    let why = Unresolved::Compute;
-                    refuse_dispatch((recording, index), &bound, groups, why, host, &mut executed)
+                    dispatch((recording, index), &bound, groups, host, &mut executed)
                 }
                 Command::Barrier(span) => {
                     apply_barriers(recording, span, host, stale, &mut executed)
@@ -1266,6 +1326,55 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
         }
     }
     executed
+}
+
+/// Hands `host` the dispatch of `groups` at command `index` of `recording`
+/// when it decodes whole ([`decode_dispatch`]), and counts what became of
+/// it: made, or refused and shown to `host` ([`refuse_dispatch`]).
+fn dispatch(
+    (recording, index): (&Recording, usize),
+    bound: &Bound,
+    groups: Groups,
+    host: &mut dyn Host,
+    executed: &mut Executed,
+) {
+    match decode_dispatch(recording, bound, groups).and_then(|d| host.dispatch(&d)) {
+        Ok(()) => executed.dispatches_made += 1,
+        Err(why) => refuse_dispatch((recording, index), bound, groups, why, host, executed),
+    }
+}
+
+/// The dispatch of `groups` with the state `bound` holds in `recording`
+/// (compute replay plan C3), or the first reason it cannot be decoded: no
+/// compute program bound ([`Unresolved::ComputeNotBound`]), one whose entry
+/// was not made ([`Unresolved::ComputeUndescribed`]), one whose group's
+/// waves share memory ([`Unresolved::ComputeGroupShared`]), an indirect
+/// dispatch ([`Unresolved::ComputeIndirect`]), then a root constants span
+/// the recording does not hold whole ([`Unresolved::Payload`]). Groups are
+/// handed on as the title gave them: slot 14 recorded only counts D3D12
+/// takes.
+fn decode_dispatch(
+    recording: &Recording,
+    bound: &Bound,
+    groups: Groups,
+) -> Result<ComputeDispatch, Unresolved> {
+    let compute = bound.compute.ok_or(Unresolved::ComputeNotBound)?;
+    match compute.form {
+        ComputeForm::Waves => {}
+        ComputeForm::Undescribed => return Err(Unresolved::ComputeUndescribed),
+        ComputeForm::GroupShared => return Err(Unresolved::ComputeGroupShared),
+    }
+    let Groups::Direct(groups) = groups else {
+        return Err(Unresolved::ComputeIndirect);
+    };
+    let constants = root_constants(recording, &bound.compute_constants)?;
+    Ok(ComputeDispatch {
+        program: compute.program,
+        root_signature: bound.compute_root_signature,
+        tables: bound.compute_tables.clone(),
+        constants,
+        groups,
+    })
 }
 
 /// Shows `host` the dispatch of `groups` at command `index` of
@@ -1558,14 +1667,7 @@ fn decode_bindings<T>(
     }
     // The handles were checked above; a target with no view stops here.
     let (render, depth) = bound_targets(recording, targets).ok_or(Unresolved::TargetView)?;
-    let constants = bound
-        .graphics_constants
-        .iter()
-        .map(|(&index, &span)| {
-            let values = elements(recording, span, ROOT_CONSTANT_BYTES, ROOT_CONSTANTS_MAX)?;
-            Ok((index, values.map(|c| u32_at(c, 0)).collect()))
-        })
-        .collect::<Result<_, Unresolved>>()?;
+    let constants = root_constants(recording, &bound.graphics_constants)?;
     let bindings = Bindings {
         description,
         root_signature,
@@ -1581,6 +1683,22 @@ fn decode_bindings<T>(
         depth,
     };
     Ok((bindings, topology))
+}
+
+/// The root constants `spans` hold in `recording`, by root parameter
+/// index, or [`Unresolved::Payload`] for a span that is not whole
+/// constants, from one to [`ROOT_CONSTANTS_MAX`].
+fn root_constants(
+    recording: &Recording,
+    spans: &BTreeMap<u32, Span>,
+) -> Result<BTreeMap<u32, Vec<u32>>, Unresolved> {
+    spans
+        .iter()
+        .map(|(&index, &span)| {
+            let values = elements(recording, span, ROOT_CONSTANT_BYTES, ROOT_CONSTANTS_MAX)?;
+            Ok((index, values.map(|c| u32_at(c, 0)).collect()))
+        })
+        .collect()
 }
 
 /// Why a draw of `vertices` under `topology` cannot be drawn by a pipeline
@@ -1714,7 +1832,8 @@ fn scissor_valid(&[left, top, right, bottom]: &[i32; 4]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::barrier::tests::record;
-    use super::super::fixtures::{indexed, le};
+    use super::super::fixtures::{compute, indexed, le};
+    use super::super::resolve::dispatch_sgprs;
     use super::super::target::fixture::{
         depth_desc, entry, render_target_desc, texture_desc, COLOR_FORMAT, DEPTH_FORMAT,
     };
@@ -1723,6 +1842,7 @@ mod tests {
         MeshGroupsRead, Pipeline, RenderTargets, DISPATCH_GROUPS_MAX, VERTEX_BUFFER_VIEW_BYTES,
     };
     use super::*;
+    use anaconda_pipeline::launch::{Source, SourceKind, StageMap};
     use anaconda_pipeline::root_signature::Descriptor;
     use anaconda_pipeline::TOPOLOGY_LINE;
 
@@ -1902,6 +2022,11 @@ mod tests {
         draw_answers: Vec<Result<Made, Unresolved>>,
         clear_answers: Vec<Result<(), Unresolved>>,
         barrier_answers: Vec<Result<(), Unresolved>>,
+        /// Each dispatch that decoded whole.
+        computes: Vec<ComputeDispatch>,
+        /// The launch map it fills a dispatch's SGPRs by, making it when
+        /// they fill; with none it makes no dispatch, as no host yet does.
+        dispatch_map: Option<StageMap>,
     }
 
     impl Host for Fake {
@@ -1927,6 +2052,14 @@ mod tests {
             self.clears.push(*clear);
             let next = self.clears.len() - 1;
             self.clear_answers.get(next).copied().unwrap_or(Ok(()))
+        }
+
+        fn dispatch(&mut self, dispatch: &ComputeDispatch) -> Result<(), Unresolved> {
+            self.computes.push(dispatch.clone());
+            match &self.dispatch_map {
+                Some(map) => dispatch_sgprs(map, dispatch).map(drop),
+                None => Err(Unresolved::Compute),
+            }
         }
 
         fn clear_depth_stencil(&mut self, clear: &DepthStencilClear) -> Result<(), Unresolved> {
@@ -2976,14 +3109,22 @@ mod tests {
                 Command::Dispatch { x: 4, y: 4, z: 1 },
             ]
         });
-        r.push(Command::ComputePipeline(2));
+        r.push(compute(2));
         let values = r.copy(&le(&[7u32, 0x10], u32::to_le_bytes)).unwrap();
         r.push(Command::ComputeRootConstants { index: 1, values });
         r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
         r.push(INDIRECT);
         let mut host = Fake::default();
         let executed = replay(&[&r], &mut host);
-        assert_eq!(executed.dispatches_refused.of(Unresolved::Compute), 3);
+        // No program, then one the host does not make, then indirect.
+        let reasons = [
+            Unresolved::ComputeNotBound,
+            Unresolved::Compute,
+            Unresolved::ComputeIndirect,
+        ];
+        for why in reasons {
+            assert_eq!(executed.dispatches_refused.of(why), 1, "{why:?}");
+        }
         // Each is shown to the host with what was bound for it.
         let shown = [
             "program none, root signature 0x6, groups [4, 4, 1], tables {0: 0x40}, constants {}",
@@ -2999,13 +3140,192 @@ mod tests {
         assert_eq!(executed.draws_refused, Tally::default());
         assert_eq!(executed.clears_refused, Tally::default());
         let refused = refuse_all(&[&r]);
-        assert_eq!(refused.dispatches_refused.of(Unresolved::Compute), 3);
+        assert_eq!(refused.dispatches_refused, executed.dispatches_refused);
         assert_eq!(refused.host_failed().dispatches_refused.total(), 3);
+    }
+
+    /// A bind of compute program `program` of `form`.
+    fn compute_of(program: usize, form: ComputeForm) -> Command {
+        Command::ComputePipeline(super::super::ComputePipeline { program, form })
+    }
+
+    /// A launch map of the runs `sources`, each `(first SGPR, kind)`.
+    fn stage_map(sources: &[(u8, SourceKind)]) -> StageMap {
+        let sources = sources.iter().map(|&(first, kind)| Source { first, kind });
+        StageMap {
+            user_sgprs: 16,
+            sources: sources.collect(),
+        }
+    }
+
+    #[test]
+    fn a_dispatch_hands_the_host_its_program_root_arguments_and_groups() {
+        let mut r = Recording::new();
+        r.push(Command::ComputeRootSignature(6));
+        r.push(compute(5));
+        r.push(Command::ComputeRootTable {
+            index: 0,
+            handle: 0x1_0000_0040,
+        });
+        let values = r.copy(&le(&[7u32, 0x10], u32::to_le_bytes)).unwrap();
+        r.push(Command::ComputeRootConstants { index: 1, values });
+        r.push(Command::Dispatch { x: 3, y: 2, z: 1 });
+        let decoded = ComputeDispatch {
+            program: 5,
+            root_signature: Some(6),
+            tables: BTreeMap::from([(0, 0x1_0000_0040)]),
+            constants: BTreeMap::from([(1, vec![7, 0x10])]),
+            groups: [3, 2, 1],
+        };
+        // A host that makes none refuses it as `Compute`, and is shown it.
+        let mut host = Fake::default();
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(host.computes, std::slice::from_ref(&decoded));
+        assert_eq!(executed.dispatches_made, 0);
+        assert_eq!(executed.dispatches_refused.of(Unresolved::Compute), 1);
+        assert_eq!(host.dispatches.len(), 1);
+        // One that makes it counts it made and shows nothing.
+        let mut host = Fake {
+            dispatch_map: Some(stage_map(&[])),
+            ..Fake::default()
+        };
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(host.computes, [decoded]);
+        assert_eq!(executed.dispatches_made, 1);
+        assert_eq!(executed.dispatches_refused, Tally::default());
+        assert!(host.dispatches.is_empty());
+        let failed = executed.host_failed();
+        assert_eq!(failed.dispatches_made, 0);
+        assert_eq!(failed.dispatches_refused.of(Unresolved::Host), 1);
+    }
+
+    #[test]
+    fn a_dispatch_is_refused_for_the_first_reason_in_order() {
+        // Why a list of what `build` gives, then `dispatch`, is refused by a
+        // host that fills the launch SGPRs by `map`, and whether the host
+        // was handed it.
+        let refused =
+            |build: &dyn Fn(&mut Recording) -> Vec<Command>, dispatch: Command, map: StageMap| {
+                let mut r = Recording::new();
+                for command in build(&mut r) {
+                    r.push(command);
+                }
+                r.push(dispatch);
+                let mut host = Fake {
+                    dispatch_map: Some(map),
+                    ..Fake::default()
+                };
+                let executed = replay(&[&r], &mut host);
+                assert_eq!(executed.dispatches_made, 0);
+                assert_eq!(executed.dispatches_refused.total(), 1, "{executed:?}");
+                assert_eq!(host.dispatches.len(), 1, "a refused dispatch is shown");
+                let why = Unresolved::ALL
+                    .into_iter()
+                    .find(|&why| executed.dispatches_refused.of(why) == 1)
+                    .unwrap();
+                (why, host.computes.len())
+            };
+        let direct = Command::Dispatch { x: 1, y: 1, z: 1 };
+        let none = || stage_map(&[]);
+        // No compute program: none bound, or unbound by another bind.
+        for unbind in [
+            None,
+            Some(Command::NoPipeline),
+            Some(Command::MeshPipeline),
+            Some(pipeline(DESCRIPTION)),
+        ] {
+            let build = |_: &mut Recording| match unbind {
+                None => vec![],
+                Some(unbind) => vec![compute(1), unbind],
+            };
+            let why = refused(&build, INDIRECT, none());
+            assert_eq!(why, (Unresolved::ComputeNotBound, 0), "{unbind:?}");
+        }
+        // The program's form comes before the dispatch's own kind.
+        let bind = |form| move |_: &mut Recording| vec![compute_of(2, form)];
+        assert_eq!(
+            refused(&bind(ComputeForm::Undescribed), INDIRECT, none()),
+            (Unresolved::ComputeUndescribed, 0)
+        );
+        assert_eq!(
+            refused(&bind(ComputeForm::GroupShared), INDIRECT, none()),
+            (Unresolved::ComputeGroupShared, 0)
+        );
+        assert_eq!(
+            refused(&bind(ComputeForm::Waves), INDIRECT, none()),
+            (Unresolved::ComputeIndirect, 0)
+        );
+        // Constants the recording does not hold.
+        let outside = |_: &mut Recording| {
+            let values = Span { start: 0, len: 8 };
+            vec![
+                compute(2),
+                Command::ComputeRootConstants { index: 1, values },
+            ]
+        };
+        assert_eq!(refused(&outside, direct, none()), (Unresolved::Payload, 0));
+        // Then the host's: each launch SGPR run in SGPR order, filled from
+        // the root argument its map names.
+        let table = (8, SourceKind::Table { parameter: 0 });
+        let constants = (
+            9,
+            SourceKind::Constants {
+                parameter: 1,
+                count: 2,
+            },
+        );
+        let view = (11, SourceKind::View { parameter: 2 });
+        let map = || stage_map(&[table, constants, view]);
+        let bound = |r: &mut Recording, table: bool, constants: bool| {
+            let mut commands = vec![compute(2)];
+            if table {
+                let handle = 0x40;
+                commands.push(Command::ComputeRootTable { index: 0, handle });
+            }
+            if constants {
+                let values = r.copy(&le(&[7u32, 0x10], u32::to_le_bytes)).unwrap();
+                commands.push(Command::ComputeRootConstants { index: 1, values });
+            }
+            commands
+        };
+        let host_refused = [
+            (false, false, Unresolved::RootTable),
+            (true, false, Unresolved::RootConstants),
+            // No root view is ever bound for a dispatch.
+            (true, true, Unresolved::LaunchSgprs),
+        ];
+        for (table, constants, why) in host_refused {
+            let build = |r: &mut Recording| bound(r, table, constants);
+            assert_eq!(refused(&build, direct, map()), (why, 1));
+        }
+        // With no host making any, every whole dispatch is `Compute`.
+        let mut r = Recording::new();
+        for command in bound(&mut r, true, true) {
+            r.push(command);
+        }
+        r.push(direct);
+        let executed = refuse_all(&[&r]);
+        assert_eq!(executed.dispatches_refused.of(Unresolved::Compute), 1);
+    }
+
+    #[test]
+    fn the_compute_reasons_follow_compute_in_their_refusal_order() {
+        let at = |why| Unresolved::ALL.iter().position(|&w| w == why).unwrap();
+        let order = [
+            Unresolved::Compute,
+            Unresolved::ComputeNotBound,
+            Unresolved::ComputeUndescribed,
+            Unresolved::ComputeGroupShared,
+            Unresolved::ComputeIndirect,
+        ];
+        let places: Vec<_> = order.into_iter().map(at).collect();
+        let first = places[0];
+        assert_eq!(places, (first..first + order.len()).collect::<Vec<_>>());
     }
 
     #[test]
     fn a_draw_after_a_compute_bind_is_refused_for_no_pipeline() {
-        let r = drawn(|_| vec![Command::ComputePipeline(1)]);
+        let r = drawn(|_| vec![compute(1)]);
         assert_eq!(refusal(&r), Unresolved::State);
     }
 
@@ -3053,7 +3373,7 @@ mod tests {
     fn each_program_logs_its_first_dispatches_only() {
         let mut first = FirstDispatches::default();
         let mut r = Recording::new();
-        r.push(Command::ComputePipeline(4));
+        r.push(compute(4));
         let bound = Bound::fold(r.commands());
         let none = Bound::default();
         let dispatch = |bound| Dispatch {
@@ -3316,12 +3636,12 @@ mod tests {
     fn a_refused_indirect_mesh_dispatch_shows_the_dispatches_and_barriers_since_the_last_mesh() {
         let mut r = mesh_bound();
         // Before the earlier mesh dispatch: not shown.
-        r.push(Command::ComputePipeline(1));
+        r.push(compute(1));
         r.push(Command::Dispatch { x: 9, y: 1, z: 1 });
         r.push(Command::DispatchMesh { x: 2, y: 1, z: 1 });
         // Since it: two dispatches with a barrier between, the second
         // under a table bound after the first.
-        r.push(Command::ComputePipeline(7));
+        r.push(compute(7));
         r.push(Command::Dispatch { x: 4, y: 1, z: 1 });
         push_buffer_barrier(&mut r, &[opened(0xd659c4000), opened(0xd65a0e8a0)]);
         r.push(Command::ComputeRootTable {
@@ -3383,7 +3703,7 @@ mod tests {
     fn only_an_unread_or_gpu_written_count_is_shown_and_from_the_list_start() {
         let shown = |read: Option<MeshGroupsRead>| {
             let mut r = mesh_bound();
-            r.push(Command::ComputePipeline(3));
+            r.push(compute(3));
             r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
             r.push(mesh_pipeline(DESCRIPTION, TOPOLOGY_TRIANGLE));
             push_indirect(&mut r, read);
@@ -3416,7 +3736,7 @@ mod tests {
     #[test]
     fn the_mesh_indirect_line_names_the_argument_and_shows_the_last_entries() {
         let mut r = Recording::new();
-        r.push(Command::ComputePipeline(5));
+        r.push(compute(5));
         for _ in 0..BEFORE_SHOWN + 2 {
             r.push(Command::Dispatch { x: 2, y: 1, z: 1 });
         }
