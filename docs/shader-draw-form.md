@@ -117,7 +117,7 @@ What a draw entry is given:
 | input | from | into |
 |---|---|---|
 | launch scalars: the SGPRs the console sets before a wave starts, and the primitive mask | `launch` (t1), the block `Layout::launch` makes: the scalar head of a state as `Layout::store` makes it from a `Wave64`, then the tail (§9.6); a draw binds its own block by the root descriptor's address | SGPRs, VCC, M0, SCC, `PRIM_MASK` |
-| vertex index | `SV_VertexID` (a draw with a base vertex is refused, §4) | the VGPR `Launch::vertex_index` names |
+| vertex index | `SV_VertexID`, from 0: the draw's start or base vertex moves the fetch's buffer instead (§4) | the VGPR `Launch::vertex_index` names |
 | a flat attribute channel | `nointerpolation uint4` input of the parameter it is linked to | its `Slot::Attribute` |
 | memory | `memory` (t0), one region's dwords raw, as the wave form, and `memory1` (t3), a draw's second region (its first descriptor table's), read where the first gives nothing; each region's base and size from the launch block's tail | `mem_dword` |
 
@@ -346,13 +346,20 @@ compiled, not run here; they run on Windows CI. Not run in the game.
   every vertex wave, fetching or not: the vertex entry writes it when the
   layout holds v0, and a fetching program's layout always does, since
   the fetch reads it. A fetching program drawn with the index anywhere
-  but v0 is not made (`DrawError::FetchIndex`). v3 (`SV_InstanceID`) is
-  given nothing yet; a draw has at most one instance, so it would be 0.
+  but v0 is not made (`DrawError::FetchIndex`). v3 is given
+  `SV_InstanceID` when the layout holds it and the index is not there.
   The input VGPRs hold nothing at launch: the fetch writes them.
-- **Vertex index.** `SV_VertexID` leaves out the draw's base vertex.
-  Whether the console's index register includes it is not established: a
-  draw with a base other than 0, or with instances, is refused until it
-  is seen.
+- **Vertex index.** v0 and v3 leave out the draw's start (or base)
+  vertex and start instance, as AMD's drivers launch them on gfx10 and as
+  D3D's `SV_VertexID` and `SV_InstanceID` do: the start or base vertex is
+  added only where the fetch reads, so the host draws from vertex 0 and
+  moves the fetch's buffer on by it (`Buffer::from_vertex`, through
+  `Draw::first_vertex`). A negative base vertex, and a start instance
+  other than 0, are still refused: the first would read before the view,
+  and a title shader may read the second from a user SGPR the host does
+  not fill. That v0 is zero based is AMD's and D3D's rule, not read on
+  the console; it matters only to a program that reads v0 without the
+  fetch.
 - **Primitive mask.** Its format is never decoded: the host puts one value
   in the launch SGPR and in `PRIM_MASK`, and the interpreter's rule (an
   attribute is read only while M0 holds that value) carries over.

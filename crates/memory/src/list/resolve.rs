@@ -144,7 +144,7 @@ pub fn fetch_view(fetch: &FetchFacts, draw: &Draw) -> Result<Fetched, Option<Buf
     let view = draw.vertex_buffers.get(&fetch.slot).ok_or(None)?;
     let buffer =
         Buffer::checked(view.address, view.size, view.stride, fetch.reads).map_err(Some)?;
-    Ok((*view, buffer))
+    Ok((*view, buffer.from_vertex(draw.first_vertex)))
 }
 
 /// The title address whose region a draw reads as memory (design
@@ -630,6 +630,7 @@ mod tests {
             vertex_buffers: Default::default(),
             vertices: 3,
             instances: 1,
+            first_vertex: 0,
             topology: Topology::TriangleList,
             viewports: Vec::new(),
             scissors: Vec::new(),
@@ -1098,6 +1099,15 @@ mod tests {
         let buffer = Buffer::checked(BUFFER.address, BUFFER.size, BUFFER.stride, 24).unwrap();
         assert_eq!(fetch_buffer(&f, &d), Ok(Some((BUFFER, buffer))));
         assert_eq!(buffer.vertices(), 170, "4080 bytes of 24");
+        // A draw from vertex 2 fetches from two strides on.
+        let from_two = Draw {
+            first_vertex: 2,
+            ..d.clone()
+        };
+        assert_eq!(
+            fetch_buffer(&f, &from_two),
+            Ok(Some((BUFFER, buffer.from_vertex(2))))
+        );
         // Each view the fetch cannot read.
         for (what, refusal, view) in [
             (
