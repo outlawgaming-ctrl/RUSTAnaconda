@@ -1441,6 +1441,7 @@ mod tests {
             topology_type,
             plan_changed: None,
             mesh: false,
+            depth_unnamed: false,
         })
     }
 
@@ -2611,6 +2612,7 @@ mod tests {
             topology_type,
             plan_changed: None,
             mesh: true,
+            depth_unnamed: false,
         })
     }
 
@@ -2686,6 +2688,7 @@ mod tests {
                 topology_type: TOPOLOGY_TRIANGLE,
                 plan_changed: None,
                 mesh: true,
+                depth_unnamed: false,
             });
             assert_eq!(
                 refused(vec![uncarried, mesh(4, y, z)]),
@@ -2699,6 +2702,7 @@ mod tests {
             topology_type: TOPOLOGY_TRIANGLE,
             plan_changed: None,
             mesh: true,
+            depth_unnamed: false,
         });
         assert_eq!(refused(vec![uncarried, mesh(4, 1, 1)]), Unresolved::State);
         // A pipeline whose topology type is not the triangle, over a root

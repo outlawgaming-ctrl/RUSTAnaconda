@@ -164,6 +164,11 @@ pub struct Pipeline {
     /// description's entries are a mesh shader's, drawn by mesh
     /// dispatches ([`Command::DispatchMesh`]), not by draw calls.
     pub mesh: bool,
+    /// Whether its stream tests depth or stencil but names no depth
+    /// format: the host pipeline tests nothing, as the console does with no
+    /// depth target, and a draw with one bound is refused
+    /// ([`Refusal::DepthTargetUnnamed`]).
+    pub depth_unnamed: bool,
 }
 
 /// The input layouts of a pipeline whose fetch plan is not its entries'
@@ -966,11 +971,15 @@ pub enum Refusal {
     /// A start instance other than 0 (§4): a title shader may read it from
     /// a user SGPR the host does not fill.
     StartInstance(u32),
+    /// A depth target bound under a pipeline that tests depth or stencil
+    /// but names no depth format ([`Pipeline::depth_unnamed`]): the host
+    /// pipeline does not test it, where the console may.
+    DepthTargetUnnamed,
 }
 
 impl Refusal {
     /// How many kinds of refusal there are, payloads aside.
-    pub const KINDS: usize = 6;
+    pub const KINDS: usize = 7;
 
     /// This refusal's kind, payload aside, below [`Refusal::KINDS`].
     pub fn kind(&self) -> usize {
@@ -981,6 +990,7 @@ impl Refusal {
             Refusal::NoTargets => 3,
             Refusal::BaseVertex(_) => 4,
             Refusal::StartInstance(_) => 5,
+            Refusal::DepthTargetUnnamed => 6,
         }
     }
 
@@ -992,6 +1002,7 @@ impl Refusal {
         "no targets",
         "base vertex",
         "start instance",
+        "depth target unnamed",
     ];
 }
 
@@ -1006,6 +1017,9 @@ impl fmt::Display for Refusal {
             Refusal::NoTargets => write!(f, "no render or depth target is bound"),
             Refusal::BaseVertex(v) => write!(f, "base vertex {v}, below 0"),
             Refusal::StartInstance(i) => write!(f, "start instance {i}, not 0"),
+            Refusal::DepthTargetUnnamed => {
+                write!(f, "a depth target under a pipeline naming no depth format")
+            }
         }
     }
 }
@@ -1025,6 +1039,8 @@ pub fn draw_refusal(bound: &Bound, start_instance: u32) -> Option<Refusal> {
         Some(Refusal::StateNotCarried)
     } else if targets.count == 0 && targets.depth.is_none() {
         Some(Refusal::NoTargets)
+    } else if pipeline.depth_unnamed && targets.depth.is_some() {
+        Some(Refusal::DepthTargetUnnamed)
     } else if start_instance != 0 {
         Some(Refusal::StartInstance(start_instance))
     } else {
@@ -1096,6 +1112,7 @@ mod tests {
         topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
         plan_changed: None,
         mesh: false,
+        depth_unnamed: false,
     };
     const TARGET: u64 = 0x100;
     const DEPTH: u64 = 0x200;
@@ -1843,6 +1860,28 @@ mod tests {
             draw_refusal(&depth_only, 0),
             None,
             "a depth-only pass draws"
+        );
+        let unnamed = Pipeline {
+            depth_unnamed: true,
+            ..PIPELINE
+        };
+        let depth_unnamed = Bound {
+            pipeline: Some(unnamed),
+            ..depth_only
+        };
+        assert_eq!(
+            draw_refusal(&depth_unnamed, 0),
+            Some(Refusal::DepthTargetUnnamed)
+        );
+        let mut colour_unnamed = Bound {
+            pipeline: Some(unnamed),
+            ..bound.clone()
+        };
+        colour_unnamed.render_targets.depth = None;
+        assert_eq!(
+            draw_refusal(&colour_unnamed, 0),
+            None,
+            "with no depth target there is nothing to test"
         );
 
         assert_eq!(draw_refusal(&bound, 1), Some(Refusal::StartInstance(1)));

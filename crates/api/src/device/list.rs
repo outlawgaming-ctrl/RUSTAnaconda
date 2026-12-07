@@ -1683,6 +1683,7 @@ mod tests {
                 topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
                 plan_changed: None,
                 mesh: false,
+                depth_unnamed: false,
             }),
             compute: false,
             mesh: false,
@@ -1754,6 +1755,7 @@ mod tests {
             topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
             plan_changed: None,
             mesh: true,
+            depth_unnamed: false,
         };
         let described = Pipeline {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
@@ -1807,6 +1809,7 @@ mod tests {
             topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
             plan_changed: None,
             mesh: false,
+            depth_unnamed: false,
         };
         let [graphics, undescribed] = [Some(described), None].map(|description| Pipeline {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
