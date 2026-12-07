@@ -3,16 +3,20 @@
 //! compute entry (`Lowered::compute_waves`), each wave compared with
 //! `anaconda_wave::compute::launch` and the interpreter, and the memory
 //! with the interpreter's after every group; then a program whose every
-//! wave stops, counted in the entry's `stops`.
+//! wave stops, counted in the entry's `stops`; and writes to each of two
+//! regions, each bound to its own view.
 
 use super::{compile, root_signature, run_writing, turn};
-use crate::corpus::compute::{head, interpreted, GROUPS, GROUP_BARRIER, GROUP_SGPR, GROUP_WRITES};
+use crate::corpus::compute::{
+    head, interpreted, two_region_images, two_region_wave, two_regions_interpreted, GROUPS,
+    GROUP_BARRIER, GROUP_SGPR, GROUP_WRITES, TWO_REGIONS, TWO_REGION_WRITES,
+};
 use crate::corpus::{memory, STEP_LIMIT};
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_shader::{lower_compute, memory_image, DrawStop, Lowered, Region, Stop, PROFILE};
-use anaconda_wave::LANES;
+use anaconda_wave::{Wave64, LANES};
 
 /// The states, memory and stops a pass of `lowered`'s compute entry
 /// leaves on WARP over the worlds' memory, one thread a group, from a
@@ -31,7 +35,13 @@ fn pass(gpu: &GpuContext, lowered: &Lowered) -> [Vec<u32>; 3] {
     let before = vec![0; groups * lowered.layout.wave_dwords()];
     let image = memory_image(&memory);
     let stops = lowered.draw_stop_slots();
-    run_writing(gpu, &root, &code, &before, &image, &launch, groups, stops)
+    // The launch block's second header gives no dwords: one is bound
+    // there, as a root view needs a buffer.
+    let no_region = memory_image(&Default::default());
+    let [states, memory, _, stops] = run_writing(
+        gpu, &root, &code, &before, &image, &no_region, &launch, groups, stops,
+    );
+    [states, memory, stops]
 }
 
 #[test]
@@ -83,4 +93,42 @@ fn a_compute_pass_counts_each_stopped_wave_by_its_reason() {
     assert_eq!(reached, [(barrier, GROUPS)]);
     assert_eq!(tally.get(Hatch::ShaderStopped), 1);
     assert_eq!(memory, crate::corpus::memory().dwords, "nothing written");
+}
+
+/// Dwords bound after the first region, which no write may reach.
+const PAST_FIRST: [u32; 4] = [0x5e47_1001; 4];
+
+#[test]
+fn writes_reach_the_region_that_gives_their_address_each_through_its_own_view() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let root = root_signature(&gpu);
+    let lowered = lower_compute(TWO_REGION_WRITES, STEP_LIMIT);
+    let code = compile(&lowered.hlsl, PROFILE).unwrap();
+    let wave = two_region_wave();
+    let before = lowered.layout.store(&wave);
+    let launch = lowered
+        .layout
+        .launch(&Wave64::new(), TWO_REGIONS, None, None);
+    let [first, second] = two_region_images();
+    let first = [first.as_slice(), &PAST_FIRST].concat();
+    let [after, written, written1, _] =
+        run_writing(&gpu, &root, &code, &before, &first, &second, &launch, 1, 1);
+    let (ran, ended, [want, want1]) = two_regions_interpreted();
+    let tally = HatchTally::new();
+    assert_eq!(
+        lowered.outcome(&after, &tally),
+        ended.map_err(Stop::Program)
+    );
+    let mut shader = wave.clone();
+    lowered.layout.load(&after, &mut shader);
+    assert_eq!(shader.sgprs, ran.sgprs, "SGPRs");
+    assert_eq!(
+        written,
+        [want.as_slice(), &PAST_FIRST].concat(),
+        "the first region"
+    );
+    assert_eq!(written1, want1, "the second region");
 }
