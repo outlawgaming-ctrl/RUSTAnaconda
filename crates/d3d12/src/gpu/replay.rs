@@ -32,8 +32,9 @@ use anaconda_memory::list::barrier::{
     TEXTURE_GROUP,
 };
 use anaconda_memory::list::replay::{
-    refuse_all, replay, Barrier, Clear, Draw, Executed, Frame, Host, Made, Stale, StencilClear,
-    Tally, Unresolved, MARKED_REFUSED, STATE_REFUSED, VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
+    refuse_all, replay, Barrier, Clear, DepthStencilClear, Draw, Executed, Frame, Host, Made,
+    Stale, Tally, Unresolved, MARKED_REFUSED, STATE_REFUSED, VIEWPORT_BOUNDS_MAX,
+    VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::resolve::{differing_texels, probe_points, texels_line, PROBE_POINTS};
 use anaconda_memory::list::target::Target;
@@ -56,7 +57,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_RENDER_TARGET,
     D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNDEFINED,
     D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_BOX, D3D12_BUFFER_BARRIER, D3D12_CLEAR_FLAG_STENCIL, D3D12_CPU_DESCRIPTOR_HANDLE,
+    D3D12_BOX, D3D12_BUFFER_BARRIER, D3D12_CLEAR_FLAGS, D3D12_CPU_DESCRIPTOR_HANDLE,
     D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_TYPE_READBACK, D3D12_INDEX_BUFFER_VIEW,
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE, D3D12_RESOURCE_BARRIER,
     D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -1015,7 +1016,7 @@ impl Host for Recorder<'_> {
         self.barrier_on_host(barrier)
     }
 
-    fn clear_stencil(&mut self, clear: &StencilClear) -> Result<(), Unresolved> {
+    fn clear_depth_stencil(&mut self, clear: &DepthStencilClear) -> Result<(), Unresolved> {
         let view = self
             .resolve
             .depth_target(&clear.target)
@@ -1024,7 +1025,13 @@ impl Host for Recorder<'_> {
         // SAFETY: the list is open; the view is the resolver's, live and in
         // the depth write state, as for a draw's depth target.
         unsafe {
-            list.ClearDepthStencilView(view, D3D12_CLEAR_FLAG_STENCIL, 0.0, clear.stencil, None)
+            list.ClearDepthStencilView(
+                view,
+                D3D12_CLEAR_FLAGS(clear.flags.into()),
+                clear.depth,
+                clear.stencil,
+                None,
+            )
         };
         Ok(())
     }
