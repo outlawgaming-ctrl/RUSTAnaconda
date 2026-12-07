@@ -26,6 +26,7 @@ use crate::scalar::{
     extracted, extracted_signed, COUNTER_WAITS, FIELD_WIDTH, MODE_ROUND, PURE, REGISTER_BITS,
     SIGNED_FIELD_END,
 };
+use crate::store::{ATOMIC_RETURN, READ_ONLY, SHARED_BARRIER};
 use crate::vector::{plain, COMPARES, LANEWISE};
 use crate::{base_name, float, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES};
 use anaconda_rdna::{decode_wave, ErrorKind, Instruction, Modifiers, Wave};
@@ -3320,33 +3321,46 @@ fn vcc_and_exec_tests_read_all_64_bits() {
 const BARRIER: Line = ("s_barrier", &[0xbf8a0000]);
 
 #[test]
-fn a_barrier_changes_nothing_while_lds_and_stores_stay_refused() {
+fn a_barrier_changes_nothing_while_lds_stays_refused_and_writes_outside_a_writable_wave() {
     let mut wave = source_wave();
     let before = snapshot(&wave);
     assert_eq!(run(&mut wave, &[BARRIER, ENDPGM]), Ok(2));
     assert!(snapshot(&wave) == before, "a barrier writes no register");
     // The barrier is exact only while no wave can see another's LDS or
-    // memory writes (`Control::of`): these must stay refused until it is
-    // a real one.
-    let shared: [Line; 3] = [
+    // memory writes (`Control::of`): LDS must stay refused until it is a
+    // real one.
+    let lds: [Line; 2] = [
         ("ds_read_b32 v1, v0", &[0xd8d80000, 0x01000000]),
         ("ds_write_b32 v0, v1", &[0xd8340000, 0x00000100]),
-        (
-            "buffer_store_dword v1, v0, s[0:3], 0 offen",
-            &[0xe0701000, 0x80000100],
-        ),
     ];
-    for line in shared {
+    for line in lds {
         assert!(Wave64::refusal(&decoded(line)).is_some(), "{}", line.0);
         let mut wave = source_wave();
         assert!(run(&mut wave, &[line, ENDPGM]).is_err(), "{}", line.0);
     }
+    // A write is refused by name in a wave whose memory is read-only,
+    // though the memory it names is given.
+    let mut wave = store_data_wave(|_| 0);
+    wave.writable = false;
+    assert_eq!(refusal(run(&mut wave, &[STORE_DWORD, ENDPGM])), READ_ONLY);
+    assert_eq!(wave.memory.dwords, memory_with([]));
+    assert_eq!(Wave64::refusal(&decoded(STORE_DWORD)), Some(READ_ONLY));
+    // A wave that may write refuses the barrier instead, and writes
+    // nothing; a new wave, read-only, runs it.
+    let mut wave = store_data_wave(|_| 0);
+    let before = (snapshot(&wave), low_vgprs(&wave));
+    assert_eq!(refusal(run(&mut wave, &[BARRIER, ENDPGM])), SHARED_BARRIER);
+    assert!((snapshot(&wave), low_vgprs(&wave)) == before);
+    assert_eq!(wave.memory.dwords, memory_with([]));
+    assert_eq!(Wave64::refusal(&decoded(BARRIER)), None);
 }
 
 /// Every opcode the decoder knows in the memory encodings, swept: each one
 /// that reaches LDS (every DS instruction but the three lane exchanges) or
-/// writes memory (a store or an atomic) must stay refused, or the barrier
-/// that runs as nothing is no longer exact.
+/// writes memory (a store or an atomic) must stay refused in a new wave,
+/// whose memory is read-only, or the barrier that runs as nothing is no
+/// longer exact. `anaconda-shader` lowers by the same `Wave64::refusal`,
+/// so its shaders keep stopping at every such access.
 #[test]
 fn every_shared_access_the_decoder_knows_stays_refused_for_the_barrier() {
     /// The lane exchanges DS runs without LDS.
@@ -4812,8 +4826,8 @@ fn lane_memory_forms_not_modelled_are_refused_whatever_the_wave_holds() {
         ),
         (
             (
-                "buffer_store_dwordx4 v[4:7], v1, s[0:3], 0 offen",
-                &[0xe0781000, 0x80000401],
+                "buffer_store_byte v4, v1, s[0:3], 0 offen",
+                &[0xe0601000, 0x80000401],
             ),
             Refusal::Opcode,
         ),
@@ -6472,5 +6486,463 @@ fn every_half_float_is_its_single_float_exactly() {
             (value as f32).to_bits(),
             "{half:#06x}"
         );
+    }
+}
+
+// --- Lane buffer writes (compute replay plan C1) ------------------------------
+
+const STORE_DWORD: Line = (
+    "buffer_store_dword v4, v1, s[0:3], 0 offen",
+    &[0xe0701000, 0x80000401],
+);
+const STORE_X2: Line = (
+    "buffer_store_dwordx2 v[4:5], v1, s[0:3], 0 offen",
+    &[0xe0741000, 0x80000401],
+);
+const STORE_X3: Line = (
+    "buffer_store_dwordx3 v[4:6], v1, s[0:3], 0 offen",
+    &[0xe07c1000, 0x80000401],
+);
+const STORE_X4_16: Line = (
+    "buffer_store_dwordx4 v[4:7], v1, s[0:3], 0 offen offset:16",
+    &[0xe0781010, 0x80000401],
+);
+const STORE_IDX_X4: Line = (
+    "buffer_store_dwordx4 v[4:7], v1, s[0:3], 0 idxen",
+    &[0xe0782000, 0x80000401],
+);
+/// Index in v1, offset in v2.
+const STORE_IDX_OFF_X2_4: Line = (
+    "buffer_store_dwordx2 v[4:5], v[1:2], s[0:3], 0 idxen offen offset:4",
+    &[0xe0743004, 0x80000401],
+);
+const ATOMIC_ADD: Line = (
+    "buffer_atomic_add v4, v1, s[0:3], 0 offen glc",
+    &[0xe0c85000, 0x80000401],
+);
+const ATOMIC_ADD_NO_RETURN: Line = (
+    "buffer_atomic_add v4, v1, s[0:3], 0 offen",
+    &[0xe0c81000, 0x80000401],
+);
+const ATOMIC_ADD_IDX: Line = (
+    "buffer_atomic_add v4, v1, s[0:3], 0 idxen glc",
+    &[0xe0c86000, 0x80000401],
+);
+const ATOMIC_ADD_IDX_NO_RETURN: Line = (
+    "buffer_atomic_add v4, v1, s[0:3], 0 idxen",
+    &[0xe0c82000, 0x80000401],
+);
+const CMPSWAP: Line = (
+    "buffer_atomic_cmpswap v[4:5], v1, s[0:3], 0 offen glc",
+    &[0xe0c45000, 0x80000401],
+);
+
+/// [`lane_load_wave`] given its memory to write.
+fn store_wave(offset: impl Fn(usize) -> u32) -> Wave64 {
+    let mut wave = lane_load_wave(offset);
+    wave.writable = true;
+    wave
+}
+
+/// The tests' memory as [`memory_wave`] gives it, with dword `i` set to
+/// `value` for each `(i, value)` of `written`.
+fn memory_with(written: impl IntoIterator<Item = (u32, u32)>) -> Vec<u32> {
+    let mut dwords: Vec<u32> = (0..MEMORY_DWORDS).map(|i| 0x5000 + i).collect();
+    for (i, value) in written {
+        dwords[i as usize] = value;
+    }
+    dwords
+}
+
+/// What the store tests put in v4.. of lane `l`: dword `i` of its data.
+fn store_data(l: usize, i: u8) -> u32 {
+    0xa000 + 0x10 * l as u32 + u32::from(i)
+}
+
+/// Sets v4..v8 of every lane to its [`store_data`].
+fn fill_store_data(wave: &mut Wave64) {
+    for i in 0..4 {
+        fill(wave, 4 + i, |l| store_data(l, i));
+    }
+}
+
+/// [`store_wave`] with v4..v8 of every lane its [`store_data`].
+fn store_data_wave(offset: impl Fn(usize) -> u32) -> Wave64 {
+    let mut wave = store_wave(offset);
+    fill_store_data(&mut wave);
+    wave
+}
+
+/// [`indexed_wave`] given its memory to write, v4..v8 its
+/// [`store_data`].
+fn indexed_store_wave(stride: u32, oob_select: u32, offset: impl Fn(usize) -> u32) -> Wave64 {
+    let mut wave = indexed_wave(stride, oob_select, offset);
+    wave.writable = true;
+    fill_store_data(&mut wave);
+    wave
+}
+
+/// The lanes of [`SOME_LANES`].
+const SOME: [usize; 4] = [0, 5, 32, 63];
+
+#[test]
+fn a_store_writes_each_active_lanes_dwords_at_its_offset_and_no_register() {
+    // Lane l writes from byte 16 * l: dwords 4l.., the rest kept.
+    for (line, dwords) in [
+        (STORE_DWORD, 1),
+        (STORE_X2, 2),
+        (STORE_X3, 3),
+        (STORE_X4, 4),
+    ] {
+        let mut wave = store_data_wave(|lane| 16 * lane as u32);
+        let registers = (snapshot(&wave), low_vgprs(&wave));
+        run(&mut wave, &[line, ENDPGM]).unwrap();
+        let written = SOME.iter().flat_map(|&l| {
+            (0..dwords).map(move |i| (4 * l as u32 + u32::from(i), store_data(l, i)))
+        });
+        assert_eq!(wave.memory.dwords, memory_with(written), "{}", line.0);
+        assert!(
+            (snapshot(&wave), low_vgprs(&wave)) == registers,
+            "{}: a store writes no register",
+            line.0
+        );
+        assert_eq!(wave.lane_order_chosen, 0, "{}: no two lanes met", line.0);
+        assert_eq!(
+            Wave64::refusal(&decoded(line)),
+            Some(READ_ONLY),
+            "{}: a new wave's memory is read-only",
+            line.0
+        );
+    }
+    // The instruction's offset adds to each lane's: lane 5 at byte 4 * 5
+    // + 16, dword 9.
+    let mut wave = store_data_wave(|lane| 4 * lane as u32);
+    wave.exec = 1 << 5;
+    run(&mut wave, &[STORE_X4_16, ENDPGM]).unwrap();
+    let written = (0..4).map(|i| (9 + u32::from(i), store_data(5, i)));
+    assert_eq!(wave.memory.dwords, memory_with(written));
+}
+
+#[test]
+fn an_indexed_store_drops_its_out_of_range_dwords_by_the_loads_checks() {
+    // OOB_SELECT 1: records 0, 4 and 7 written; lane 63's index 8 is past
+    // the last record, so bytes 128.. (dwords 32..36) keep their values.
+    let mut wave = indexed_store_wave(RECORD, 1, |_| 0);
+    run(&mut wave, &[STORE_IDX_X4, ENDPGM]).unwrap();
+    let records = [(0, 0), (5, 4), (32, RECORDS - 1)];
+    let written = records.iter().flat_map(|&(l, index)| {
+        (0..4).map(move |i| (RECORD / 4 * index + u32::from(i), store_data(l, i)))
+    });
+    assert_eq!(wave.memory.dwords, memory_with(written));
+    assert_eq!(Wave64::refusal(&decoded(STORE_IDX_X4)), Some(READ_ONLY));
+
+    // OOB_SELECT 0 also checks each dword's offset against the stride:
+    // lane 5's second dword, at byte 16 of its record, is dropped.
+    let offset = |lane| if lane == 5 { 8 } else { 0 };
+    let mut wave = indexed_store_wave(RECORD, 0, offset);
+    run(&mut wave, &[STORE_IDX_OFF_X2_4, ENDPGM]).unwrap();
+    let written = [
+        (1, store_data(0, 0)),
+        (2, store_data(0, 1)),
+        (16 + 3, store_data(5, 0)),
+        (28 + 1, store_data(32, 0)),
+        (28 + 2, store_data(32, 1)),
+    ];
+    assert_eq!(wave.memory.dwords, memory_with(written));
+
+    // OOB_SELECT 3: a dword that straddles num_records bytes is refused as
+    // a load's is, and the lane before it writes nothing either.
+    let offset = |lane| if lane == 5 { 2 } else { 0 };
+    let mut wave = indexed_store_wave(0, 3, offset);
+    assert_eq!(
+        refusal(run(&mut wave, &[STORE_IDX_OFF_X2_4, ENDPGM])),
+        STRADDLES
+    );
+    assert_eq!(wave.memory.dwords, memory_with([]));
+}
+
+#[test]
+fn a_store_past_the_memory_or_a_raw_bound_or_in_a_read_only_wave_writes_nothing() {
+    let bounded = |bytes: u32| {
+        let mut wave = store_data_wave(|lane| 16 * lane as u32);
+        let high = (MEMORY_BASE >> u32::BITS) as u32;
+        wave.sgprs[..4].copy_from_slice(&[MEMORY_BASE as u32, high, bytes, RAW_BOUNDED]);
+        wave
+    };
+    let mut read_only = store_data_wave(|lane| 16 * lane as u32);
+    read_only.writable = false;
+    let cases = [
+        // Lane 63 writes dwords 256..260 of 256.
+        (
+            "past the memory",
+            store_data_wave(|l| 16 * l as u32),
+            STORE_X4_16,
+            NOT_GIVEN,
+        ),
+        // Lane 63's last dword ends at byte 1024, past a bound of 1023.
+        ("past the bound", bounded(16 * 64 - 1), STORE_X4, NOT_GIVEN),
+        ("read-only", read_only, STORE_X4, READ_ONLY),
+    ];
+    for (what, mut wave, line, want) in cases {
+        let before = (snapshot(&wave), low_vgprs(&wave));
+        assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), want, "{what}");
+        assert_eq!(wave.memory.dwords, memory_with([]), "{what}: wrote");
+        assert!((snapshot(&wave), low_vgprs(&wave)) == before, "{what}");
+    }
+    // Within the bound it writes.
+    let mut wave = bounded(16 * 64);
+    run(&mut wave, &[STORE_X4, ENDPGM]).unwrap();
+    assert_eq!(wave.memory.dwords[4 * 63], store_data(63, 0));
+
+    // A read-only wave refuses a write whatever EXEC holds, as
+    // `Wave64::refusal` gives it; a writable one with no lane active
+    // writes nothing and reads no descriptor.
+    let mut wave = store_data_wave(|_| 0);
+    wave.writable = false;
+    wave.exec = 0;
+    assert_eq!(refusal(run(&mut wave, &[STORE_X4, ENDPGM])), READ_ONLY);
+    let mut wave = store_data_wave(|_| 0);
+    wave.exec = 0;
+    wave.sgprs[3] = 0;
+    run(&mut wave, &[STORE_X4, ENDPGM]).unwrap();
+    assert_eq!(wave.memory.dwords, memory_with([]));
+}
+
+/// One lane's atomic: (line, the dword before, data, compare, the dword
+/// after), worked out by hand from the ISA guide's opcode entries.
+type AtomicCase = (Line, u32, u32, u32, u32);
+
+const ATOMIC_CASES: [AtomicCase; 13] = [
+    (
+        (
+            "buffer_atomic_swap v4, v1, s[0:3], 0 offen glc",
+            &[0xe0c05000, 0x80000401],
+        ),
+        7,
+        9,
+        0,
+        9,
+    ),
+    // Equal to the compare value: the new value is written.
+    (CMPSWAP, 7, 9, 7, 9),
+    (CMPSWAP, 7, 9, 8, 7),
+    // Wraps.
+    (ATOMIC_ADD, 0xffff_fffe, 3, 0, 1),
+    (
+        (
+            "buffer_atomic_sub v4, v1, s[0:3], 0 offen glc",
+            &[0xe0cc5000, 0x80000401],
+        ),
+        1,
+        3,
+        0,
+        0xffff_fffe,
+    ),
+    // -1 against 1, signed and unsigned.
+    (
+        (
+            "buffer_atomic_smin v4, v1, s[0:3], 0 offen glc",
+            &[0xe0d45000, 0x80000401],
+        ),
+        u32::MAX,
+        1,
+        0,
+        u32::MAX,
+    ),
+    (
+        (
+            "buffer_atomic_umin v4, v1, s[0:3], 0 offen glc",
+            &[0xe0d85000, 0x80000401],
+        ),
+        u32::MAX,
+        1,
+        0,
+        1,
+    ),
+    (
+        (
+            "buffer_atomic_smax v4, v1, s[0:3], 0 offen glc",
+            &[0xe0dc5000, 0x80000401],
+        ),
+        u32::MAX,
+        1,
+        0,
+        1,
+    ),
+    (
+        (
+            "buffer_atomic_umax v4, v1, s[0:3], 0 offen glc",
+            &[0xe0e05000, 0x80000401],
+        ),
+        u32::MAX,
+        1,
+        0,
+        u32::MAX,
+    ),
+    (
+        (
+            "buffer_atomic_and v4, v1, s[0:3], 0 offen glc",
+            &[0xe0e45000, 0x80000401],
+        ),
+        0b1100,
+        0b1010,
+        0,
+        0b1000,
+    ),
+    (
+        (
+            "buffer_atomic_or v4, v1, s[0:3], 0 offen glc",
+            &[0xe0e85000, 0x80000401],
+        ),
+        0b1100,
+        0b1010,
+        0,
+        0b1110,
+    ),
+    (
+        (
+            "buffer_atomic_xor v4, v1, s[0:3], 0 offen glc",
+            &[0xe0ec5000, 0x80000401],
+        ),
+        0b1100,
+        0b1010,
+        0,
+        0b0110,
+    ),
+    // Without glc nothing is returned.
+    (ATOMIC_ADD_NO_RETURN, 0xffff_fffe, 3, 0, 1),
+];
+
+#[test]
+fn each_atomic_writes_its_result_and_with_glc_returns_the_dword_before() {
+    /// The dword lane 5 reaches: byte 12.
+    const AT: u32 = 3;
+    for (line, old, data, compare, new) in ATOMIC_CASES {
+        let mut wave = store_wave(|_| 4 * AT);
+        wave.exec = 1 << 5;
+        wave.memory.dwords[AT as usize] = old;
+        wave.set_vgpr(4, 5, data);
+        wave.set_vgpr(5, 5, compare);
+        run(&mut wave, &[line, ENDPGM]).unwrap();
+        assert_eq!(wave.memory.dwords, memory_with([(AT, new)]), "{}", line.0);
+        let returned = if line.0.ends_with("glc") { old } else { data };
+        expect(&wave, 4, |l| if l == 5 { returned } else { UNTOUCHED });
+        assert_eq!(wave.vgpr(5, 5), compare, "{}: v5 is only read", line.0);
+        assert_eq!(
+            Wave64::refusal(&decoded(line)),
+            Some(READ_ONLY),
+            "{}",
+            line.0
+        );
+    }
+}
+
+#[test]
+fn lanes_write_in_ascending_order_and_count_where_the_order_decides() {
+    // Every active lane adds lane + 1 to dword 0: each returns the dword
+    // with the lanes below it added, and the dword ends with all four.
+    let mut wave = store_wave(|_| 0);
+    fill(&mut wave, 4, |l| l as u32 + 1);
+    run(&mut wave, &[ATOMIC_ADD, ENDPGM]).unwrap();
+    let returned = [0x5000, 0x5000 + 1, 0x5000 + 1 + 6, 0x5000 + 1 + 6 + 33];
+    for (lane, want) in SOME.into_iter().zip(returned) {
+        assert_eq!(wave.vgpr(4, lane), want, "lane {lane}");
+    }
+    assert_eq!(wave.memory.dwords[0], 0x5000 + 1 + 6 + 33 + 64);
+    assert_eq!(wave.lane_order_chosen, 1);
+
+    // Four lanes store to dword 0: the highest lane's dword is kept.
+    let mut wave = store_data_wave(|_| 0);
+    run(&mut wave, &[STORE_DWORD, ENDPGM]).unwrap();
+    assert_eq!(wave.memory.dwords, memory_with([(0, store_data(63, 0))]));
+    assert_eq!(wave.lane_order_chosen, 1);
+    run(&mut wave, &[STORE_DWORD, STORE_DWORD, ENDPGM]).unwrap();
+    assert_eq!(wave.lane_order_chosen, 3, "counted by instruction");
+
+    // One lane alone decides nothing, nor do lanes that never meet.
+    let mut wave = store_data_wave(|_| 0);
+    wave.exec = 1;
+    run(&mut wave, &[STORE_X4, ENDPGM]).unwrap();
+    assert_eq!(wave.lane_order_chosen, 0);
+}
+
+#[test]
+fn an_out_of_range_atomic_writes_nothing_and_its_return_is_refused() {
+    // Lane 63's index is past the last record: its add is dropped.
+    let mut wave = indexed_store_wave(RECORD, 1, |_| 0);
+    fill(&mut wave, 4, |_| 1);
+    run(&mut wave, &[ATOMIC_ADD_IDX_NO_RETURN, ENDPGM]).unwrap();
+    let written = [(0, 0x5001), (16, 0x5011), (28, 0x501d)];
+    assert_eq!(wave.memory.dwords, memory_with(written));
+    expect(&wave, 4, |_| 1);
+
+    // With glc what it would return is not given.
+    let mut wave = indexed_store_wave(RECORD, 1, |_| 0);
+    let before = (snapshot(&wave), low_vgprs(&wave));
+    assert_eq!(
+        refusal(run(&mut wave, &[ATOMIC_ADD_IDX, ENDPGM])),
+        ATOMIC_RETURN
+    );
+    assert_eq!(wave.memory.dwords, memory_with([]));
+    assert!((snapshot(&wave), low_vgprs(&wave)) == before);
+    // In range it returns.
+    wave.exec = SOME_LANES & !(1 << 63);
+    run(&mut wave, &[ATOMIC_ADD_IDX, ENDPGM]).unwrap();
+    assert_eq!(wave.vgpr(4, 5), 0x5010);
+}
+
+#[test]
+fn write_forms_not_run_are_refused_whatever_the_wave_holds() {
+    let cases: [(Line, Refusal); 6] = [
+        (
+            (
+                "buffer_store_dword v4, v1, s[0:3], 0 offen glc",
+                &[0xe0705000, 0x80000401],
+            ),
+            Refusal::Modifier("glc"),
+        ),
+        (
+            (
+                "buffer_store_dword v4, v1, s[0:3], 0 offen slc",
+                &[0xe0701000, 0x80400401],
+            ),
+            Refusal::Modifier("slc"),
+        ),
+        (
+            (
+                "buffer_store_dword v4, v1, s[0:3], s4 offen",
+                &[0xe0701000, 0x04000401],
+            ),
+            Refusal::Operand,
+        ),
+        (
+            (
+                "buffer_atomic_add v4, v1, s[0:3], 0 offen glc slc",
+                &[0xe0c85000, 0x80400401],
+            ),
+            Refusal::Modifier("slc"),
+        ),
+        (
+            (
+                "buffer_atomic_inc v4, v1, s[0:3], 0 offen glc",
+                &[0xe0f05000, 0x80000401],
+            ),
+            Refusal::Opcode,
+        ),
+        (
+            (
+                "buffer_atomic_add_x2 v[4:5], v1, s[0:3], 0 offen glc",
+                &[0xe1485000, 0x80000401],
+            ),
+            Refusal::Opcode,
+        ),
+    ];
+    for (line, want) in cases {
+        let mut wave = store_data_wave(|_| 0);
+        let before = (snapshot(&wave), low_vgprs(&wave));
+        assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), want, "{}", line.0);
+        assert_eq!(wave.memory.dwords, memory_with([]), "{}: wrote", line.0);
+        assert!((snapshot(&wave), low_vgprs(&wave)) == before, "{}", line.0);
+        assert_eq!(Wave64::refusal(&decoded(line)), Some(want), "{}", line.0);
     }
 }

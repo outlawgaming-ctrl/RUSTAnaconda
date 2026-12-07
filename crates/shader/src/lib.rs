@@ -1278,7 +1278,8 @@ mod tests {
             ENDPGM,
         ];
         let quads = lower_lane_with(&program, STEP_LIMIT, pixel);
-        let opcode = anaconda_wave::Refusal::Opcode;
+        // No lowered form is given writable memory: the store stops.
+        let read_only = anaconda_wave::store::READ_ONLY;
         assert_eq!(
             reasons(&quads),
             [
@@ -1286,7 +1287,7 @@ mod tests {
                 (1, LANE_NOT_LAUNCHED),
                 (2, HELPER_FIRST),
                 (2, LANE_NOT_LAUNCHED),
-                (3, opcode),
+                (3, read_only),
                 (3, LANE_NOT_LAUNCHED),
                 (3, HELPER_STORE),
             ]
@@ -1301,7 +1302,7 @@ mod tests {
             [
                 (1, LANE_NOT_LAUNCHED),
                 (2, LANE_NOT_LAUNCHED),
-                (3, opcode),
+                (3, read_only),
                 (3, LANE_NOT_LAUNCHED),
             ]
         );

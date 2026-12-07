@@ -70,6 +70,7 @@
 //! nothing.
 
 use crate::access::{first_sgpr, Register};
+use crate::store::LaneWrite;
 use crate::{Refusal, Wave64, LANES};
 use anaconda_rdna::{Buffer as BufferModifiers, Instruction, Modifiers, Operand, Special, Value};
 
@@ -971,10 +972,16 @@ impl LanePlace {
 }
 
 impl Wave64 {
-    /// A MUBUF or MTBUF instruction. With no lane active nothing is read,
+    /// A MUBUF or MTBUF instruction: a write ([`store`](crate::store)), or a
+    /// load. With no lane active a load reads nothing,
     /// the descriptor included; otherwise every active lane's dwords must
     /// be given before any is written, so a refused load writes nothing.
     pub(crate) fn lane_memory(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
+        match LaneWrite::of(inst, name) {
+            Ok(write) => return self.lane_write(&write),
+            Err(Refusal::Opcode) => {}
+            Err(refusal) => return Err(refusal),
+        }
         let load = LaneLoad::of(inst, name)?;
         if self.exec == 0 {
             return Ok(());
