@@ -2730,3 +2730,28 @@ compute, and drawn from what the waves exported.
    completes on 4 whole and 94 lone worlds, and clippy-clean for a
    Windows target. The HLSL was not compiled with FXC here; the WARP
    comparisons run on Windows CI only; not run in the game.
+15. Built, compile order and fewer reads at the execute (after run 226;
+   step 12 and 13 follow-up). The compile workers take the shortest
+   queued entry first, ties in the order queued (`compile_queue`), and
+   block on a condition variable while none is queued; a compute program
+   compiling aside keeps the receiver its code comes on, not its HLSL, so
+   a dispatch that finds it still compiling copies and hashes nothing.
+   An argument a refused dispatch left stale is refused as
+   `ComputeIndirectStale`, apart from `ComputeIndirectGpuWritten`, as
+   mesh's are. The queue finds the logged, mesh and made dispatches'
+   tables in one fold of each list (`table::wanted_tables`) and reads a
+   made program's dispatch tables only where replay may make it: not
+   after a mark, not a direct one of groups in y or z, not an indirect
+   one whose argument was not found or that a copy marked. Indirect mesh
+   arguments past the first 16 are read for the non-zero log only once
+   a dispatch was made in the run, and each buffer is noted in the write
+   targets once. `Written` keeps its open buffers apart, so a dispatch
+   visits only those. The refusal totals are logged at each power of two
+   and when the replayer is dropped. What is made or refused and every
+   hatch count are unchanged by the trims; their speed is not measured.
+   Proof: compiled and unit tested (the queue order, the split names,
+   the read decision, the one fold and the left-out dispatches, the
+   power-of-two rule; the left-out dispatches and the open set seen
+   failing when removed), and clippy-clean for a Windows target, where
+   the workers, the receiver and the totals build. Not run on Windows CI
+   or in the game from this change.
