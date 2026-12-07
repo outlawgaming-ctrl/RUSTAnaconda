@@ -105,13 +105,23 @@ const ATOMICS: [(&str, Atomic); 11] = [
     ("buffer_atomic_xor", Atomic::Xor),
 ];
 
+/// Which of `cmpswap`'s data VGPRs holds the compare value: the one after
+/// the new value.
+pub const CMPSWAP_COMPARE: u8 = 1;
+
 impl Atomic {
     /// Data VGPRs it reads: `cmpswap`'s value and compare value, else one.
     pub fn data_dwords(self) -> u8 {
-        match self {
-            Atomic::CmpSwap => 2,
-            _ => 1,
+        match self.compare_dword() {
+            Some(compare) => compare + 1,
+            None => 1,
         }
+    }
+
+    /// Which data VGPR, counted from the first, holds the compare value:
+    /// [`CMPSWAP_COMPARE`] for `cmpswap`, `None` for the others.
+    pub fn compare_dword(self) -> Option<u8> {
+        (self == Atomic::CmpSwap).then_some(CMPSWAP_COMPARE)
     }
 
     /// The dword written in place of `old` from a lane's `data` (its
@@ -226,10 +236,9 @@ impl Wave64 {
             let value = match write.op {
                 WriteOp::Store => self.vgpr(data + i, lane),
                 WriteOp::Atomic(atomic) => {
-                    let compare = match write.data_dwords {
-                        2 => self.vgpr(data + 1, lane),
-                        _ => 0,
-                    };
+                    let compare = atomic
+                        .compare_dword()
+                        .map_or(0, |i| self.vgpr(data + i, lane));
                     returned.push((lane, old));
                     atomic.apply(old, [self.vgpr(data, lane), compare])
                 }

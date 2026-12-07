@@ -6867,6 +6867,37 @@ fn lanes_write_in_ascending_order_and_count_where_the_order_decides() {
 }
 
 #[test]
+fn a_32_bit_address_and_its_full_form_are_one_dword_to_the_order_count() {
+    // Records of 16 bytes from the memory base's low half alone: lane 0's
+    // record 0 is at 0xffff_ff00, a 32-bit address, and lane 5's record
+    // 2^28 at 0x1_ffff_ff00, its full form. Both write dword 0.
+    const FULL_FORM_INDEX: u32 = 1 << 28;
+    let mut wave = indexed_store_wave(RECORD, 1, |_| 0);
+    wave.exec = 1 | 1 << 5;
+    wave.set_vgpr(1, 5, FULL_FORM_INDEX);
+    wave.sgprs[1] = RECORD << STRIDE_SHIFT;
+    wave.sgprs[2] = u32::MAX;
+    run(&mut wave, &[STORE_IDX_X4, ENDPGM]).unwrap();
+    let written = (0..4).map(|i| (u32::from(i), store_data(5, i)));
+    assert_eq!(wave.memory.dwords, memory_with(written), "lane 5's kept");
+    assert_eq!(wave.lane_order_chosen, 1);
+}
+
+#[test]
+fn a_writable_waves_lane_alone_writes_as_it_did() {
+    let whole = store_data_wave(|lane| 16 * lane as u32);
+    let mut alone = whole.alone(5);
+    assert!(alone.writable);
+    run(&mut alone, &[STORE_DWORD, ENDPGM]).unwrap();
+    assert_eq!(alone.memory.dwords, memory_with([(20, store_data(5, 0))]));
+
+    let mut read_only = whole.clone();
+    read_only.writable = false;
+    let mut alone = read_only.alone(5);
+    assert_eq!(refusal(run(&mut alone, &[STORE_DWORD, ENDPGM])), READ_ONLY);
+}
+
+#[test]
 fn an_out_of_range_atomic_writes_nothing_and_its_return_is_refused() {
     // Lane 63's index is past the last record: its add is dropped.
     let mut wave = indexed_store_wave(RECORD, 1, |_| 0);
