@@ -1166,7 +1166,10 @@ impl Host for Recorder<'_> {
     /// §12.4 step 7).
     fn refused_dispatch(&mut self, dispatch: &Dispatch) {
         if self.dispatches_logged.take(dispatch) {
-            eprintln!("[graphics] replay: a dispatch refused as Compute: {dispatch}");
+            eprintln!(
+                "[graphics] replay: a dispatch refused as {:?}: {dispatch}",
+                dispatch.why
+            );
         }
     }
 }

@@ -726,6 +726,9 @@ pub struct Dispatch<'a> {
     /// What its list bound before it: the compute program, root signature,
     /// tables and constants.
     pub bound: &'a Bound,
+    /// Why it was refused: [`Unresolved::Compute`], or
+    /// [`Unresolved::Marked`] after an unserved call in its list.
+    pub why: Unresolved,
     recording: &'a Recording,
 }
 
@@ -932,9 +935,17 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                 Command::ClearRenderTarget { .. } | Command::ClearDepthStencil { .. } if marked => {
                     executed.clears_refused.add(Unresolved::Marked)
                 }
-                Command::Dispatch { .. } | Command::DispatchIndirect { .. } if marked => {
+                Command::Dispatch { x, y, z } if marked => {
                     count_marked(&MARKED_DISPATCHES, mark.unwrap_or(0));
-                    executed.dispatches_refused.add(Unresolved::Marked)
+                    let groups = Groups::Direct([x, y, z]);
+                    let why = Unresolved::Marked;
+                    refuse_dispatch(recording, &bound, groups, why, host, &mut executed)
+                }
+                Command::DispatchIndirect { arguments, offset } if marked => {
+                    count_marked(&MARKED_DISPATCHES, mark.unwrap_or(0));
+                    let groups = Groups::Indirect { arguments, offset };
+                    let why = Unresolved::Marked;
+                    refuse_dispatch(recording, &bound, groups, why, host, &mut executed)
                 }
                 Command::Draw {
                     vertices,
@@ -997,11 +1008,13 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                 },
                 Command::Dispatch { x, y, z } => {
                     let groups = Groups::Direct([x, y, z]);
-                    refuse_dispatch(recording, &bound, groups, host, &mut executed)
+                    let why = Unresolved::Compute;
+                    refuse_dispatch(recording, &bound, groups, why, host, &mut executed)
                 }
                 Command::DispatchIndirect { arguments, offset } => {
                     let groups = Groups::Indirect { arguments, offset };
-                    refuse_dispatch(recording, &bound, groups, host, &mut executed)
+                    let why = Unresolved::Compute;
+                    refuse_dispatch(recording, &bound, groups, why, host, &mut executed)
                 }
                 Command::Barrier(span) => {
                     apply_barriers(recording, span, host, stale, &mut executed)
@@ -1016,20 +1029,23 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
 }
 
 /// Shows `host` the dispatch of `groups` with the state `bound` holds in
-/// `recording`, then counts it refused as [`Unresolved::Compute`].
+/// `recording`, then counts it refused as `why`. A marked dispatch is
+/// shown too: the work after an unserved call is what the evidence needs.
 fn refuse_dispatch(
     recording: &Recording,
     bound: &Bound,
     groups: Groups,
+    why: Unresolved,
     host: &mut dyn Host,
     executed: &mut Executed,
 ) {
     host.refused_dispatch(&Dispatch {
         groups,
         bound,
+        why,
         recording,
     });
-    executed.dispatches_refused.add(Unresolved::Compute)
+    executed.dispatches_refused.add(why)
 }
 
 /// The mesh draw of `groups` the host made with the state `bound` holds in
@@ -2056,7 +2072,7 @@ mod tests {
         // Other tests may count too, so only the rise is asserted.
         assert!(counted() >= before.0 + 2, "counted by the mark's slot");
         assert!(dispatches() >= before.1 + 2, "dispatches counted apart");
-        assert!(host.dispatches.is_empty(), "a marked dispatch is not shown");
+        assert_eq!(host.dispatches.len(), 2, "a marked dispatch is shown too");
         assert_eq!(executed.draws_refused.of(Unresolved::Marked), 2);
         assert_eq!(executed.clears_refused.of(Unresolved::Marked), 1);
         assert_eq!(executed.dispatches_refused.of(Unresolved::Marked), 2);
@@ -2767,6 +2783,7 @@ mod tests {
         let dispatch = |bound| Dispatch {
             groups: Groups::Direct([1, 1, 1]),
             bound,
+            why: Unresolved::Compute,
             recording: &r,
         };
         for _ in 0..DISPATCHES_LOGGED_EACH {
