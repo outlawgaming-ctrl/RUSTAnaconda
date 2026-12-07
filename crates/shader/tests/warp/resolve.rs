@@ -29,6 +29,7 @@ use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT, VERTEX_FROM_SGPRS};
 use anaconda_d3d12::gpu::title_memory::TitleHeaps;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
+use anaconda_memory::list::indirect::{Argument, Writer};
 use anaconda_memory::list::replay::{Executed, Unresolved};
 use anaconda_memory::list::resolve::{FetchFacts, FetchInput, COMPUTE_GROUPS_PER_PASS};
 use anaconda_memory::list::target::fixture::{bound_render_target, render_target_entry, SIDE};
@@ -799,9 +800,10 @@ fn mesh_list_ending(address: u64, dispatch: Command) -> Recording {
 /// `anaconda_wave::mesh::assemble` gives for its groups, into the host
 /// target; it counts `Hatch::MeshLaunchAssumed`. Groups 0 to 4 ask for
 /// nothing (their count dwords are zero) and draw nothing. An indirect
-/// dispatch whose counts the queue read as the same groups draws the same
-/// pixels, and counts `Hatch::MeshIndirectAssumed` too
-/// (docs/shader-draw-form.md §12.4 step 6); one with no read stays
+/// dispatch whose argument in title memory the CPU wrote with the same
+/// groups draws the same pixels, read with no wait, and counts
+/// `Hatch::MeshIndirectAssumed` too (docs/shader-draw-form.md §12.4 step
+/// 6, compute replay plan C6); one whose argument was not found stays
 /// refused.
 #[test]
 fn a_mesh_dispatch_through_the_resolver_draws_its_groups_triangles() {
@@ -813,6 +815,7 @@ fn a_mesh_dispatch_through_the_resolver_draws_its_groups_triangles() {
     let scene = mesh::memory(None);
     let title = Title::of(&gpu, mesh_described(), [MESH].into(), |dwords| {
         dwords[..scene.dwords.len()].copy_from_slice(&scene.dwords);
+        dwords[ARGUMENT_AT / 4..][..3].copy_from_slice(&[FIRST_GROUP + GROUPS, 1, 1]);
     });
     let executed = title.execute(&mesh_list(title.host as u64, FIRST_GROUP + GROUPS));
     assert_eq!(
@@ -855,16 +858,33 @@ fn a_mesh_dispatch_through_the_resolver_draws_its_groups_triangles() {
     assert_eq!(executed.draws_made, 1);
     assert_eq!(executed.draws_refused.of(Unresolved::MeshIndirect), 1);
 
-    // With the queue's read of the same groups, it draws as the direct one.
+    // With its argument found where the CPU wrote the same groups, it
+    // draws as the direct one.
     let mut read = mesh_list_ending(title.host as u64, indirect);
     let index = read.commands().len() - 1;
-    read.set_mesh_groups(vec![(index, Ok([FIRST_GROUP + GROUPS, 1, 1]))]);
+    read.set_arguments(vec![(index, argument(&title, Writer::Cpu))]);
     let executed = title.execute(&read);
     assert_eq!(executed.draws_made, 1);
     assert_eq!(executed.draws_refused.total(), 0);
     assert_eq!(executed.draws_mesh_launch_assumed, 1);
     assert_eq!(executed.draws_mesh_indirect_assumed, 1);
+    assert_eq!(executed.indirect_flushes, 0, "the CPU's: no wait");
     assert_eq!(Readback::of(&gpu, &target), pixels);
+}
+
+/// Where the indirect tests' argument lies in the allocation: past the
+/// mesh scene, apart from the counting program's count.
+const ARGUMENT_AT: usize = SCENE_AT;
+
+/// The argument at [`ARGUMENT_AT`] in `title`'s allocation, in a buffer
+/// that starts there, marked by `writer`.
+fn argument(title: &Title, writer: Writer) -> Argument {
+    let at = title.host as u64 + ARGUMENT_AT as u64;
+    Argument {
+        at,
+        buffer: at,
+        writer,
+    }
 }
 
 /// A counting compute program, synthetic encodings: builds a raw

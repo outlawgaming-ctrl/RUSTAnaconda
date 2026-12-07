@@ -17,7 +17,7 @@
 //! candidate for the pass that writes them. The read is unordered with the
 //! title's own writes: evidence only, never a dispatch's input.
 
-use super::replay::{shown_refusal, FirstDispatches, FirstMeshIndirects};
+use super::replay::{may_be_shown, FirstDispatches, FirstMeshIndirects};
 use super::view::DESCRIPTOR_BYTES;
 use super::{u32_at, Bound, Command, Recording, WORD_BYTES};
 use anaconda_wave::memory::scalar_descriptor;
@@ -257,25 +257,27 @@ pub fn logged_dispatches(commands: &[Command], first: &mut FirstDispatches) -> V
     taken
 }
 
-/// Each indirect mesh dispatch in `recording` that replay will show to the
-/// host as refused for its count ([`shown_refusal`], not after a mark) and
+/// Each indirect mesh dispatch in `recording` that replay may show to the
+/// host as refused for its count ([`may_be_shown`], not after a mark) and
 /// that `first` takes for the log, by command index, with the graphics
 /// root tables bound for it: the replayer logs the same ones under the
-/// same caps (compute replay plan E). Read after the queue has kept the
-/// counts. Once `first` is full no list is folded.
+/// same caps (compute replay plan E), unless replay reads a marked buffer
+/// fresh. Read after the queue has kept where the counts lie. Once `first`
+/// is full no list is folded.
 pub fn logged_mesh_indirects(
     recording: &Recording,
     first: &mut FirstMeshIndirects,
 ) -> Vec<(usize, BTreeMap<u32, u64>)> {
-    if first.full() || recording.mesh_indirects().next().is_none() {
+    let mesh = |c: &Command| matches!(c, Command::DispatchMeshIndirect { .. });
+    if first.full() || !recording.commands().iter().any(mesh) {
         return Vec::new();
     }
     let mut bound = Bound::default();
     let mut taken = Vec::new();
     for (index, &command) in recording.commands().iter().enumerate() {
         if let Command::DispatchMeshIndirect { buffer, .. } = command {
-            let shown = recording.marked_before(index).is_none()
-                && shown_refusal(recording.mesh_groups(index)).is_some();
+            let shown =
+                recording.marked_before(index).is_none() && may_be_shown(recording.argument(index));
             if shown && first.take_buffer(buffer) {
                 taken.push((index, bound.graphics_tables.clone()));
             }
@@ -439,7 +441,8 @@ mod tests {
 
     #[test]
     fn logged_mesh_indirects_are_the_ones_replay_shows_under_its_caps() {
-        use crate::list::replay::{Unresolved, MESH_INDIRECTS_LOGGED_EACH_BUFFER};
+        use crate::list::indirect::{Argument, Writer};
+        use crate::list::replay::MESH_INDIRECTS_LOGGED_EACH_BUFFER;
         let mesh = |buffer| Command::DispatchMeshIndirect {
             arguments: 0x10,
             offset: 0,
@@ -448,17 +451,22 @@ mod tests {
         let table = |handle| Command::GraphicsRootTable { index: 2, handle };
         let mut r = Recording::new();
         r.push(table(0xa0));
-        r.push(mesh(0x1000)); // 1: not read: shown
-        r.push(mesh(0x1000)); // 2: GPU-written: shown
+        r.push(mesh(0x1000)); // 1: not found: shown
+        r.push(mesh(0x1000)); // 2: GPU-written: may be shown
         r.push(table(0xb0));
-        r.push(mesh(0x1000)); // 4: a count read: made, not shown
-        r.push(mesh(0x2000)); // 5: shown
+        r.push(mesh(0x1000)); // 4: the CPU's: read, not shown
+        r.push(mesh(0x2000)); // 5: copied into: may be shown
         r.mark(0x29);
         r.push(mesh(0x3000)); // 6: after the mark: refused as marked
-        r.set_mesh_groups(vec![
-            (2, Err(Unresolved::MeshIndirectGpuWritten)),
-            (4, Ok([1, 1, 1])),
-            (5, Err(Unresolved::MeshIndirect)),
+        let found = |writer| Argument {
+            at: 0x1000,
+            buffer: 0x1000,
+            writer,
+        };
+        r.set_arguments(vec![
+            (2, found(Writer::Barrier)),
+            (4, found(Writer::Cpu)),
+            (5, found(Writer::Copy)),
         ]);
         let mut first = FirstMeshIndirects::new();
         let at = |handle| BTreeMap::from([(2, handle)]);

@@ -43,6 +43,7 @@ pub use capture::capture_frames;
 use crate::shaders;
 use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
+use anaconda_memory::list::indirect::Writer;
 use anaconda_memory::list::table::WriteTargets;
 use anaconda_native::{with_run, HostTable};
 use anaconda_pipeline::root_signature::RootLayout;
@@ -632,6 +633,20 @@ impl Resource {
     /// Whether the title's GPU may write it.
     fn gpu_written(&self) -> bool {
         self.gpu_written.load(Ordering::Relaxed) != 0
+    }
+
+    /// What marked it GPU-written, as replay's freshness rule takes it
+    /// (compute replay plan C6): a copy's mark wins, since the queue makes
+    /// copies on the CPU out of order with replay.
+    fn writer(&self) -> Writer {
+        let bits = self.gpu_written.load(Ordering::Relaxed);
+        if bits & WrittenBy::Copy as u8 != 0 {
+            Writer::Copy
+        } else if bits & WrittenBy::Barrier as u8 != 0 {
+            Writer::Barrier
+        } else {
+            Writer::Cpu
+        }
     }
 
     /// The ways it was marked GPU-written, as a log names them: `none`,

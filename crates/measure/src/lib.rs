@@ -290,13 +290,21 @@ pub enum Hatch {
     /// Counted once per such dispatch. Removed when a console capture
     /// shows a compute wave's launch registers.
     ComputeLaunchAssumed,
+    /// The host replayer submitted the work it had recorded so far in an
+    /// execute and waited for it to run, so an indirect argument a made
+    /// dispatch may have written could be read on the CPU (compute replay
+    /// plan C6). A real wait, not a skipped one: it is counted because it
+    /// splits the execute's host work and costs frame time. Counted once
+    /// per wait. Removed by a host `ExecuteIndirect` (compute replay plan
+    /// C10), built only if the count costs frames.
+    IndirectFlush,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 41] = [
+    pub const ALL: [Hatch; 42] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -338,6 +346,7 @@ impl Hatch {
         Hatch::MeshLaunchAssumed,
         Hatch::MeshIndirectAssumed,
         Hatch::ComputeLaunchAssumed,
+        Hatch::IndirectFlush,
     ];
 
     /// The hatch's position in [`Self::ALL`].

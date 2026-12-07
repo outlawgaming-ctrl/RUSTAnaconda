@@ -33,16 +33,15 @@
 //! `Hatch::BufferCopyOnCpu`, made or not: it lands before any of the
 //! lists' draws runs, not in order with them.
 //!
-//! The group counts of each indirect mesh dispatch (list slot 61 with a
-//! mesh argument) the lists hold are read on the CPU from title memory
-//! after those copies and before the replay, and kept with the recording
-//! for replay to make the dispatch as a direct one (docs/shader-draw-form.md
-//! §12.4 step 6). An argument buffer a barrier or copy marked as one the
-//! title's GPU may write is refused by name, since no compute dispatch is
-//! replayed to write it; each draw made from any other count counts
-//! `Hatch::MeshIndirectAssumed`: nothing shows that the title's GPU does
-//! not write it, and it is read at submission, not when the GPU reaches
-//! the dispatch.
+//! Where the group counts of each indirect dispatch (list slot 61) the
+//! lists hold lie, and what marked their buffer as one the title's GPU may
+//! write, is found after those copies and kept with the recording; replay
+//! reads the counts in command order, after the host's work before them
+//! when a made dispatch may have written them (docs/shader-draw-form.md
+//! §12.4 step 6, compute replay plan C6). Each draw made from one counts
+//! `Hatch::MeshIndirectAssumed`: the argument's layout is assumed, and
+//! nothing shows that the title's GPU does not write an unmarked buffer.
+//! Each wait the host took to read one counts `Hatch::IndirectFlush`.
 //!
 //! The mark for list calls that were not recorded is built
 //! (`Unresolved::Marked`), and so are host pipelines by description
@@ -55,9 +54,7 @@ use super::{
 };
 use crate::shaders::{title_bytes, title_write};
 use anaconda_measure::{Hatch, HatchTally};
-use anaconda_memory::list::replay::{
-    indirect_groups, Executed, FirstDispatches, FirstMeshIndirects, Unresolved,
-};
+use anaconda_memory::list::replay::{Executed, FirstDispatches, FirstMeshIndirects};
 use anaconda_memory::list::table::{
     logged_dispatches, logged_mesh_indirects, TableRead, WriteTargets, TABLE_READ_BYTES,
 };
@@ -131,8 +128,9 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// entry fetches (`VertexFetchAssumed`), whose pixel entry interpolates
 /// (`InterpolationAssumed`), or whose targets' earlier contents are not carried (`PlaceholderTexture`), each made
 /// mesh draw (`MeshLaunchAssumed`), each made dispatch
-/// (`ComputeLaunchAssumed`), and each stop reason a made draw or dispatch
-/// reached (`ShaderStopped`).
+/// (`ComputeLaunchAssumed`), each stop reason a made draw or dispatch
+/// reached (`ShaderStopped`), and each wait to read an indirect argument
+/// (`IndirectFlush`).
 fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     list::count_dropped(hatches, not_made(executed));
     list::count_unapplied(hatches, executed.barriers_refused.total());
@@ -173,6 +171,7 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         executed.dispatches_made,
     );
     list::count(hatches, Hatch::ShaderStopped, executed.stops_reached);
+    list::count(hatches, Hatch::IndirectFlush, executed.indirect_flushes);
 }
 
 /// The lists a call on the queue `this` submits, in the title's order,
@@ -224,11 +223,11 @@ fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Exec
         }
         hatches.add(Hatch::BufferCopyOnCpu);
     }
-    // After the copies, which may write a count.
+    // After the copies, which may mark a buffer.
     for recorded in &mut locked {
-        read_mesh_groups(recorded);
+        find_arguments(recorded);
     }
-    // After the mesh counts, whose buffers the tables are checked against.
+    // After the arguments, whose buffers the tables are checked against.
     for recorded in &mut locked {
         read_dispatch_tables(recorded);
     }
@@ -282,24 +281,21 @@ fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Exec
     executed
 }
 
-/// Reads the group counts of each indirect mesh dispatch `recording`
-/// holds from title memory now, and keeps them, or why replay refuses the
-/// dispatch, for this execute's replay.
-// shortcut: the count is read when the list is submitted and nothing shows
-// the GPU does not write it; replay compute and track GPU-written ranges
-// (design.md §5 step 6).
-fn read_mesh_groups(recording: &mut Recording) {
-    let read = recording
-        .mesh_indirects()
-        .map(|(index, arguments, offset)| {
-            let groups = list::mesh_argument(arguments, offset)
-                .map_or(Err(Unresolved::MeshIndirect), |(read, gpu_written)| {
-                    indirect_groups(read, gpu_written)
-                });
-            (index, groups)
-        })
-        .collect();
-    recording.set_mesh_groups(read);
+/// Finds where each indirect dispatch `recording` holds takes its group
+/// counts, with what marked their buffer, and keeps them for this
+/// execute's replay to read in command order (compute replay plan C6). One
+/// whose counts pass its buffer, or whose buffer is no resource this
+/// module made, is left out: replay refuses it as not read.
+fn find_arguments(recording: &mut Recording) {
+    let mut found = Vec::new();
+    for (index, arguments, offset) in recording.indirects() {
+        let argument = match recording.commands()[index] {
+            Command::DispatchMeshIndirect { .. } => list::mesh_argument(arguments, offset),
+            _ => list::indirect_argument(arguments, offset).map(|(argument, _)| argument),
+        };
+        found.extend(argument.map(|argument| (index, argument)));
+    }
+    recording.set_arguments(found);
 }
 
 /// How many dispatches of each compute program had their tables read, so
@@ -411,10 +407,10 @@ mod tests {
     use super::super::{E_NOTIMPL, HEAP_KIND, VTABLES};
     use super::*;
     use anaconda_memory::list::barrier::TEXTURE_BARRIER_BYTES;
+    use anaconda_memory::list::indirect::{Argument, Writer};
     use anaconda_memory::list::replay::refuse_all;
-    use anaconda_memory::list::{
-        Command, ComputeForm, ComputePipeline, MeshGroupsRead, MESH_ARGUMENT_BYTES,
-    };
+    use anaconda_memory::list::replay::Unresolved;
+    use anaconda_memory::list::{Command, ComputeForm, ComputePipeline, MESH_ARGUMENT_BYTES};
     use std::sync::Mutex;
 
     const LAST_TOKEN: u64 = 5;
@@ -450,11 +446,11 @@ mod tests {
 
     /// A GPU that says it replays, refuses everything as the default does,
     /// and keeps the command count of each recording it was handed and
-    /// what it holds of each indirect mesh dispatch's counts.
+    /// where each indirect dispatch's counts were found.
     #[derive(Debug, Default)]
     struct Fake {
         handed: Mutex<Vec<usize>>,
-        mesh_groups: Mutex<Vec<Option<MeshGroupsRead>>>,
+        arguments: Mutex<Vec<Option<Argument>>>,
         /// What the execute read of each dispatch's tables, by its place
         /// among the dispatches.
         dispatch_tables: Mutex<Vec<Option<Vec<TableRead>>>>,
@@ -472,9 +468,9 @@ mod tests {
         fn execute(&self, lists: &[&Recording]) -> Executed {
             let counts = lists.iter().map(|r| r.commands().len());
             self.handed.lock().unwrap().extend(counts);
-            let mut held = self.mesh_groups.lock().unwrap();
+            let mut held = self.arguments.lock().unwrap();
             for r in lists {
-                held.extend(r.mesh_indirects().map(|(index, ..)| r.mesh_groups(index)));
+                held.extend(r.indirects().map(|(index, ..)| r.argument(index)));
             }
             let mut tables = self.dispatch_tables.lock().unwrap();
             for r in lists {
@@ -643,56 +639,39 @@ mod tests {
     }
 
     #[test]
-    fn an_execute_reads_each_indirect_mesh_count_after_its_copies() {
-        let mut held = [5u32, 1, 1];
-        let at = held.as_mut_ptr() as u64;
+    fn an_execute_finds_each_indirect_argument_with_its_buffer_s_mark() {
+        let held = [5u32, 1, 1];
+        let at = held.as_ptr() as u64;
         let arguments = argument_buffer(at);
-        let indirect = |offset| Command::DispatchMeshIndirect {
+        let mesh = |offset| Command::DispatchMeshIndirect {
             arguments,
             offset,
             buffer: at,
         };
-        let l = list(&[DRAW, indirect(0), indirect(4)]);
-        let gpu = Fake::default();
-        hand_over(&gpu, &[l], &HatchTally::new());
-        // The second's bytes pass the buffer: no count is read.
-        let first = [Some(Ok([5, 1, 1])), Some(Err(Unresolved::MeshIndirect))];
-        assert_eq!(*gpu.mesh_groups.lock().unwrap(), first);
-        // The title writes a new count: the next execute reads it again.
-        // SAFETY: `held` outlives the call; the read goes through memory.
-        unsafe { std::ptr::write_volatile(at as *mut u32, 9) };
-        let gpu = Fake::default();
-        hand_over(&gpu, &[l], &HatchTally::new());
-        assert_eq!(gpu.mesh_groups.lock().unwrap()[0], Some(Ok([9, 1, 1])));
-
-        // A copy in the same submit, in an earlier list, lands first.
-        let mut counted = [0u32; 3];
-        let source = [6u32, 1, 1];
-        let to = counted.as_mut_ptr() as u64;
-        let copy = Command::CopyBuffer(anaconda_memory::list::copy::BufferCopy {
-            dst: to,
-            src: source.as_ptr() as u64,
-            bytes: MESH_ARGUMENT_BYTES,
-        });
-        let read = list(&[Command::DispatchMeshIndirect {
-            arguments: argument_buffer(to),
+        let compute = Command::DispatchIndirect {
+            arguments,
             offset: 0,
-            buffer: to,
-        }]);
+        };
+        let l = list(&[DRAW, mesh(0), compute, mesh(4)]);
         let gpu = Fake::default();
-        hand_over(&gpu, &[list(&[copy]), read], &HatchTally::new());
-        assert_eq!(*gpu.mesh_groups.lock().unwrap(), [Some(Ok([6, 1, 1]))]);
-
-        // A buffer the title's GPU may write is refused, whatever it holds.
+        hand_over(&gpu, &[l], &HatchTally::new());
+        let found = |writer| {
+            Some(Argument {
+                at,
+                buffer: at,
+                writer,
+            })
+        };
+        // The last one's counts pass the buffer: it is not found.
+        let first = [found(Writer::Cpu), found(Writer::Cpu), None];
+        assert_eq!(*gpu.arguments.lock().unwrap(), first);
+        // Marked since: the next execute finds it with its mark.
         super::super::view::host_resource(arguments)
             .unwrap()
             .mark_gpu_written(super::super::WrittenBy::Barrier);
         let gpu = Fake::default();
         hand_over(&gpu, &[l], &HatchTally::new());
-        assert_eq!(
-            gpu.mesh_groups.lock().unwrap()[0],
-            Some(Err(Unresolved::MeshIndirectGpuWritten))
-        );
+        assert_eq!(gpu.arguments.lock().unwrap()[1], found(Writer::Barrier));
     }
 
     #[test]
@@ -919,6 +898,8 @@ mod tests {
             draws_mesh_indirect_assumed: 1,
             dispatches_made: 3,
             stops_reached: 2,
+            indirect_flushes: 2,
+            indirect_empty: 5,
             ..Executed::default()
         };
         executed.draws_refused.add(Unresolved::Memory);
@@ -932,7 +913,12 @@ mod tests {
         assert_eq!(hatches.get(Hatch::MeshIndirectAssumed), 1);
         assert_eq!(hatches.get(Hatch::ComputeLaunchAssumed), 3);
         assert_eq!(hatches.get(Hatch::ShaderStopped), 2);
-        assert_eq!(hatches.get(Hatch::DrawDropped), 1, "the refused draw only");
+        assert_eq!(hatches.get(Hatch::IndirectFlush), 2);
+        assert_eq!(
+            hatches.get(Hatch::DrawDropped),
+            1,
+            "the refused draw only, not the empty ones"
+        );
     }
 
     #[test]
