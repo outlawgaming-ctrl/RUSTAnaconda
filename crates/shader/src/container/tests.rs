@@ -1595,6 +1595,29 @@ fn a_compute_program_whose_rows_start_at_s4_gets_its_entry() {
 }
 
 #[test]
+fn a_launch_line_of_a_long_table_is_short_and_holds_no_raw_row() {
+    // 280 static samplers and 20 slots of one table at s4, then a constant
+    // at s5 and kind 5 at s6: the smallest program's rows past the eighth
+    // run are counted, not said.
+    let mut rows: Vec<[u32; TABLE_ROW_DWORDS]> = (0..280).map(|n| [4, 0, 0, 0, n << 8]).collect();
+    rows.extend((0..20).map(|n| [3, n * 8, 1, 0, 4]));
+    rows.push([0, 0, 1, 0, 0x105]);
+    rows.push([5, 0, 1, 0, 6]);
+    let line = compute_launch_line(&compute_container_with_rows(&[ENDPGM], 7, &rows));
+    assert_eq!(
+        line,
+        "threads a group [64, 1, 1], user SGPRs 7, rows 302 (kind 0 x1, kind 3 x20, kind 4 \
+         x280, kind 5 x1), launch s4 from root table 0, s5 from root constants 1, s6 from row \
+         kind 5, group s7"
+    );
+    assert!(line.len() < 300, "{} bytes", line.len());
+    // More than eight runs: the rest are counted.
+    let many: Vec<_> = (0..10).map(|n| [0, 0, 1, 0, (n << 8) | (4 + n)]).collect();
+    let line = compute_launch_line(&compute_container_with_rows(&[ENDPGM], 14, &many));
+    assert!(line.ends_with(", and 2 more, group s14"), "{line}");
+}
+
+#[test]
 fn a_ds_nop_is_not_an_lds_access() {
     let program = [DS_NOP[0], DS_NOP[1], ENDPGM];
     let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
@@ -1678,15 +1701,18 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
 fn a_compute_launch_line_says_the_threads_rows_and_launch_made_or_not() {
     let program = [ENDPGM];
     let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
-    let line = compute_launch_line(&compute_container(&program, &one_wave));
-    assert!(
-        line.starts_with("threads a group [64, 1, 1], user SGPRs 10, user SGPR table [["),
-        "{line}"
+    let container = compute_container(&program, &one_wave);
+    let line = compute_launch_line(&container);
+    assert_eq!(
+        line,
+        "threads a group [64, 1, 1], user SGPRs 10, rows 1 (kind 1 x1), launch s[8:9] from \
+         root view 0, group s10"
     );
-    assert!(
-        line.ends_with("]], launch s[8:9] from root view 0"),
-        "{line}"
+    assert_eq!(
+        compute_rows_line(&container),
+        "user SGPR table [[00000001, 00000000, 00000002, 00000000, 00000008]]"
     );
+    assert!(compute_rows_line(b"DXBC").starts_with("user SGPR table not read: "));
     // Said even where the entry is refused: another group, a row not known.
     let code = code(&program);
     let (record, tail) = filled_record(FILLED_RECORD_BYTES, &code);

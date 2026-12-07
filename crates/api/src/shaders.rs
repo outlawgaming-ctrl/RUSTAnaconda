@@ -43,8 +43,9 @@ use anaconda_pipeline::{
     MOST_SEMANTIC_BYTES, TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE,
 };
 use anaconda_shader::container::{
-    compute_entry, compute_launch_line, compute_line, draw_line, mesh_entry, pixel_entry, report,
-    vertex_entry, ComputeEntry, ComputeNotMade, DrawEntry, InputLayout, VertexInputs,
+    compute_entry, compute_launch_line, compute_line, compute_rows_line, draw_line, mesh_entry,
+    pixel_entry, report, vertex_entry, ComputeEntry, ComputeNotMade, DrawEntry, InputLayout,
+    VertexInputs,
 };
 use anaconda_shader::input::{
     format_shape, highest_component, plan, Fetch, InputRecord, InputRefusal,
@@ -1291,14 +1292,70 @@ static COMPUTE_FORMS: Mutex<BTreeMap<usize, recorded::ComputeForm>> = Mutex::new
 /// ([`Described::compute`]), by its program's number.
 static COMPUTE_ENTRIES: Mutex<BTreeMap<usize, ComputeEntry>> = Mutex::new(BTreeMap::new());
 
+/// Compute programs whose entry and launch lines are logged whatever they
+/// are; after them only a made program's, or one the dump switch names.
+const COMPUTE_PROGRAMS_LOGGED: u64 = 64;
+
+/// Compute programs seen so far, by what their entry came to: a run of
+/// thousands of programs logs a tally instead of two lines each (compute
+/// replay plan D).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ComputeTally {
+    programs: u64,
+    made: u64,
+    group_shared: u64,
+    undescribed: u64,
+}
+
+impl ComputeTally {
+    /// None seen.
+    const fn new() -> ComputeTally {
+        ComputeTally {
+            programs: 0,
+            made: 0,
+            group_shared: 0,
+            undescribed: 0,
+        }
+    }
+
+    /// Counts a program of `form`, and says whether its lines are logged:
+    /// for the first [`COMPUTE_PROGRAMS_LOGGED`], a made one, or one the
+    /// dump switch `named`. With it the tally line, when the count reaches
+    /// [`COMPUTE_PROGRAMS_LOGGED`] and each time it doubles after.
+    fn count(&mut self, form: recorded::ComputeForm, named: bool) -> (bool, Option<String>) {
+        use recorded::ComputeForm::{GroupShared, Undescribed, Waves};
+        self.programs += 1;
+        match form {
+            Waves => self.made += 1,
+            GroupShared => self.group_shared += 1,
+            Undescribed => self.undescribed += 1,
+        }
+        let n = self.programs;
+        let logged = n <= COMPUTE_PROGRAMS_LOGGED || form == Waves || named;
+        let tally = (n >= COMPUTE_PROGRAMS_LOGGED && n.is_power_of_two()).then(|| {
+            format!(
+                "compute programs so far {n}: made {}, group shared {}, undescribed {}",
+                self.made, self.group_shared, self.undescribed
+            )
+        });
+        (logged, tally)
+    }
+}
+
+/// The compute programs seen in this process ([`ComputeTally`]).
+static COMPUTE_TALLY: Mutex<ComputeTally> = Mutex::new(ComputeTally::new());
+
 /// The form of compute program `program`, whose code is `code`: its entry
 /// is lowered once a program (`anaconda_shader::container::compute_entry`,
 /// compute replay plan C3), with the lock free, and a made one is kept in
 /// [`COMPUTE_ENTRIES`] for the host (plan step C4); with it, at that first
 /// time, the line on it: what stops its waves, or why it is not made; and
-/// a line on its launch (threads a group, user-SGPR rows, the launch map),
-/// made or not, so a run shows them without `ANACONDA_SHADER_SURVEY`
-/// (compute replay plan E).
+/// a short line on its launch (threads a group, user-SGPR rows by kind,
+/// the launch map), made or not, so a run shows them without
+/// `ANACONDA_SHADER_SURVEY` (compute replay plan E). Past the first
+/// programs both lines are kept to the made ones and the dumped ones, and
+/// a tally is logged instead ([`ComputeTally`]); a dumped program's raw
+/// rows are logged too (plan D).
 fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputeForm, Vec<String>) {
     first_seen_unlocked(&COMPUTE_FORMS, program, |&program| {
         let entry = compute_entry(code);
@@ -1314,8 +1371,24 @@ fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputeForm, Vec<Stri
             Err(ComputeNotMade::Undescribed(_)) => recorded::ComputeForm::Undescribed,
             Err(ComputeNotMade::GroupShared(_)) => recorded::ComputeForm::GroupShared,
         };
-        let launch = format!("compute program {program}: {}", compute_launch_line(code));
-        (form, vec![line, launch])
+        let named = dumped_programs().0.contains(&program);
+        let (logged, tally) = COMPUTE_TALLY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .count(form, named);
+        let mut lines = Vec::new();
+        if logged {
+            let launch = format!("compute program {program}: {}", compute_launch_line(code));
+            lines.extend([line, launch]);
+        }
+        if named {
+            lines.push(format!(
+                "compute program {program}: {}",
+                compute_rows_line(code)
+            ));
+        }
+        lines.extend(tally);
+        (form, lines)
     })
 }
 
@@ -2202,6 +2275,36 @@ pub(crate) mod tests {
             compute_form(program, b"DXBC").1.is_empty(),
             "once a program"
         );
+    }
+
+    #[test]
+    fn compute_programs_past_the_first_log_a_tally_and_the_made_ones() {
+        use recorded::ComputeForm::{GroupShared, Undescribed, Waves};
+        let mut tally = ComputeTally::new();
+        let first = COMPUTE_PROGRAMS_LOGGED - 1;
+        for n in 0..first {
+            let form = if n % 2 == 0 { Undescribed } else { GroupShared };
+            assert_eq!(tally.count(form, false), (true, None), "program {n}");
+        }
+        let (logged, line) = tally.count(Waves, false);
+        assert!(logged);
+        assert_eq!(
+            line.as_deref(),
+            Some("compute programs so far 64: made 1, group shared 31, undescribed 32")
+        );
+        // The 65th undescribed one logs nothing; a made or named one does.
+        assert_eq!(tally.count(Undescribed, false), (false, None));
+        assert_eq!(tally.count(Waves, false), (true, None));
+        assert_eq!(tally.count(GroupShared, true), (true, None));
+        while tally.programs < 2 * COMPUTE_PROGRAMS_LOGGED - 1 {
+            assert_eq!(tally.count(Undescribed, false), (false, None));
+        }
+        let (logged, line) = tally.count(Undescribed, false);
+        assert!(!logged);
+        assert!(line
+            .unwrap()
+            .starts_with("compute programs so far 128: made 2, "));
+        assert_eq!(tally.count(Undescribed, false), (false, None));
     }
 
     #[test]

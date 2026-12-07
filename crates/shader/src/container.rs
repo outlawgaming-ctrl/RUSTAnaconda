@@ -1192,11 +1192,16 @@ fn evidence_threads(evidence: &Evidence) -> Result<[u32; 3], String> {
     }
 }
 
-/// One line on what a compute program's `container` says of its launch,
-/// whether its entry is made or not (compute replay plan E): its threads
-/// a group, its user SGPRs and user-SGPR table rows, and the launch SGPRs
-/// they fill or why they are not taken. Evidence for the launch rows a
-/// compute program needs, without `ANACONDA_SHADER_SURVEY`.
+/// The most launch runs [`compute_launch_line`] names; the rest are
+/// counted.
+const LAUNCH_RUNS_SAID: usize = 8;
+
+/// One short line on what a compute program's `container` says of its
+/// launch, whether its entry is made or not (compute replay plan E, D):
+/// its threads a group, its user SGPRs, its user-SGPR rows counted by
+/// kind, and the launch SGPRs they fill (the first [`LAUNCH_RUNS_SAID`]
+/// runs) with the group's SGPR, or why they are not taken. The raw rows
+/// are [`compute_rows_line`]'s.
 pub fn compute_launch_line(container: &[u8]) -> String {
     let shader = match read(container) {
         Ok(shader) => shader,
@@ -1212,18 +1217,46 @@ pub fn compute_launch_line(container: &[u8]) -> String {
         Err(e) => format!("not read ({e})"),
     };
     let rows = match &evidence.user_sgpr_table {
-        Ok(rows) => format!("{rows:08x?}"),
+        Ok(rows) => {
+            let mut kinds = std::collections::BTreeMap::<u32, usize>::new();
+            for row in rows {
+                *kinds.entry(row[0]).or_default() += 1;
+            }
+            let kinds: Vec<_> = kinds
+                .iter()
+                .map(|(k, n)| format!("kind {k} x{n}"))
+                .collect();
+            format!("{} ({})", rows.len(), kinds.join(", "))
+        }
         Err(e) => format!("not read ({e})"),
     };
     let launch = match evidence.compute_launch_sgprs() {
-        Ok(map) if map.sources.is_empty() => "launch no SGPRs".to_string(),
         Ok(map) => {
-            let sources: Vec<_> = map.sources.iter().map(ToString::to_string).collect();
-            format!("launch {}", sources.join(", "))
+            let mut runs: Vec<_> = map
+                .sources
+                .iter()
+                .take(LAUNCH_RUNS_SAID)
+                .map(ToString::to_string)
+                .collect();
+            if map.sources.len() > LAUNCH_RUNS_SAID {
+                runs.push(format!("and {} more", map.sources.len() - LAUNCH_RUNS_SAID));
+            }
+            runs.push(format!("group s{}", map.user_sgprs));
+            format!("launch {}", runs.join(", "))
         }
         Err(why) => format!("launch not taken: {why}"),
     };
-    format!("threads a group {threads}, user SGPRs {user_sgprs}, user SGPR table {rows}, {launch}")
+    format!("threads a group {threads}, user SGPRs {user_sgprs}, rows {rows}, {launch}")
+}
+
+/// A compute program's `container`'s user-SGPR table rows, raw, for a
+/// program `ANACONDA_DUMP_COMPUTE` names.
+pub fn compute_rows_line(container: &[u8]) -> String {
+    match read(container).map(|shader| shader.evidence.user_sgpr_table) {
+        Ok(Ok(rows)) => format!("user SGPR table {rows:08x?}"),
+        Ok(Err(e)) => format!("user SGPR table not read: {e}"),
+        Err(e) => format!("user SGPR table not read: {e}"),
+    }
 }
 
 /// One line on [`compute_entry`]'s `entry`: made and what in its program

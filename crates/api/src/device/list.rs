@@ -76,7 +76,7 @@ use anaconda_pipeline::root_signature::ParameterKind;
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// The bytes of one object pointer in an array the title passes.
@@ -1427,6 +1427,18 @@ fn executed_indirect(on: bool, this: *const List, words: Words) -> u32 {
 const MESH_ARGUMENTS_LOGGED: u32 = 16;
 /// Indirect mesh arguments read so far, up to [`MESH_ARGUMENTS_LOGGED`].
 static MESH_ARGUMENTS: AtomicU32 = AtomicU32::new(0);
+/// Indirect mesh arguments not [0, 0, 0] logged past the first ones: the
+/// first are read before any replayed dispatch wrote them, so a count a
+/// dispatch wrote shows only here (compute replay plan D).
+const NONZERO_MESH_ARGUMENTS_LOGGED: u32 = 32;
+/// Such arguments logged so far, up to [`NONZERO_MESH_ARGUMENTS_LOGGED`].
+static NONZERO_MESH_ARGUMENTS: AtomicU32 = AtomicU32::new(0);
+
+/// Whether an argument read as `groups` is logged as one not [0, 0, 0],
+/// counted in `logged` up to [`NONZERO_MESH_ARGUMENTS_LOGGED`].
+fn nonzero_logged(groups: [u32; 3], logged: &AtomicU32) -> bool {
+    groups != [0; 3] && trace::take(logged, NONZERO_MESH_ARGUMENTS_LOGGED)
+}
 
 /// Indirect compute dispatch arguments logged from the start of a run, as
 /// the mesh ones are: the group counts of the passes replay refuses, and
@@ -1496,16 +1508,24 @@ pub(super) fn indirect_argument(
 pub(super) fn mesh_argument(arguments: u64, offset: u64) -> Option<Argument> {
     let (argument, resource) = indirect_argument(arguments, offset)?;
     super::write_targets().add_mesh_arguments(resource.address, resource.width());
-    if trace::take(&MESH_ARGUMENTS, MESH_ARGUMENTS_LOGGED) {
+    let first = trace::take(&MESH_ARGUMENTS, MESH_ARGUMENTS_LOGGED);
+    // Read now only to log: the first ones, or one not [0, 0, 0] while
+    // those have room.
+    let nonzero_room =
+        NONZERO_MESH_ARGUMENTS.load(Ordering::Relaxed) < NONZERO_MESH_ARGUMENTS_LOGGED;
+    if first || nonzero_room {
         match dispatch_argument(arguments, offset) {
             Some((groups, at, resource)) => {
-                log_argument("indirect mesh argument", groups, at, resource)
+                if first || nonzero_logged(groups, &NONZERO_MESH_ARGUMENTS) {
+                    log_argument("indirect mesh argument", groups, at, resource)
+                }
             }
-            None => eprintln!(
+            None if first => eprintln!(
                 "[graphics] frame {}: indirect mesh argument at {:#x}: not read",
                 trace::frame(),
                 argument.at
             ),
+            None => {}
         }
     }
     Some(argument)
@@ -3487,6 +3507,17 @@ mod tests {
             assert_eq!(copy(l, words), E_NOTIMPL, "{why}");
             assert_eq!(marked(l).1, Some(COPY_BUFFER_REGION), "{why}");
         }
+    }
+
+    #[test]
+    fn arguments_not_zero_are_logged_up_to_their_cap() {
+        let logged = AtomicU32::new(0);
+        assert!(!nonzero_logged([0, 0, 0], &logged));
+        for n in 0..NONZERO_MESH_ARGUMENTS_LOGGED {
+            assert!(nonzero_logged([0, 1, 1], &logged), "argument {n}");
+            assert!(!nonzero_logged([0, 0, 0], &logged), "zeros are not counted");
+        }
+        assert!(!nonzero_logged([16, 1, 1], &logged), "past the cap");
     }
 
     #[test]

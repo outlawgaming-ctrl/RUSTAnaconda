@@ -216,6 +216,10 @@ struct Inner {
     /// The draws since the last [`Resolve::ran`], each by its stop ring
     /// piece and what its slots count.
     pending: Vec<Pending>,
+    /// Each buffer of a compute program's first made dispatch since the
+    /// last [`Resolve::ran`], read back there and logged once (compute
+    /// replay plan D): the line's head and the buffer's address.
+    readbacks: Vec<(String, u64)>,
     /// The executes run, the fence the rings close and retire with.
     executes: u64,
     /// Every line logged, so each is logged once.
@@ -394,6 +398,7 @@ impl DrawResolver {
                 launch,
                 stops,
                 pending: Vec::new(),
+                readbacks: Vec::new(),
                 executes: 0,
                 logged: HashSet::new(),
                 fill: false,
@@ -780,6 +785,9 @@ fn layout_number(layout: Option<usize>) -> String {
 /// descriptors of the first shader-visible heap (32 bytes each), as far
 /// as the first shaders load from a table (0x40, run 122).
 const TABLE_LOGGED_DWORDS: usize = 32;
+/// Dwords read back from each buffer of a compute program's first made
+/// dispatch: one of the smallest program's 32-byte elements.
+const READBACK_DWORDS: usize = 8;
 
 impl Inner {
     /// How many host textures were made, or tried, for the title resource
@@ -1241,6 +1249,13 @@ impl Resolve for DrawResolver {
                 passes.len(),
                 said.join(", ")
             );
+            inner.readbacks.extend(buffers.iter().map(|b| {
+                let head = format!(
+                    "{what}: after its first made dispatch, root table {} slot {} buffer at {:#x}",
+                    b.parameter, b.slot, b.view.address
+                );
+                (head, b.view.address)
+            }));
         }
         inner.pending.push(Pending {
             at: stops_at,
@@ -1371,6 +1386,16 @@ impl Resolve for DrawResolver {
         inner.launch.free(execute);
         inner.stops.free(execute);
         inner.retired.clear();
+        // Read with `inner` let go: `title_dwords` takes the held lock.
+        let readbacks = std::mem::take(&mut inner.readbacks);
+        drop(inner);
+        for (head, address) in readbacks {
+            let line = match self.title_dwords::<READBACK_DWORDS>(address) {
+                Ok((_, dwords)) => format!("{head} reads {dwords:?}"),
+                Err(why) => format!("{head} not read: {why}"),
+            };
+            eprintln!("[graphics] resolve: {line}");
+        }
         reached
     }
 }
