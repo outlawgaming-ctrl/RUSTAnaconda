@@ -507,6 +507,39 @@ pub const FLOWS: &[&[u32]] = &[
         0xbf90_0009,
         ENDPGM,
     ],
+    // A mesh shader's shape (`anaconda_wave::mesh`'s tests): thread t =
+    // s3 bits 24..27 times 64 plus the lane; the wave numbered 0 asks for
+    // the counts in s4 (s_mov_b32 m0, s4; s_sendmsg), then s_barrier,
+    // then exp prim of t | t+1 << 10 | t+2 << 20, exp pos0 of t and exp
+    // param0 of v5. A world whose s3 names another wave skips the request.
+    &[
+        0xd765_0000,
+        0x0001_00c1,
+        0xd766_0000,
+        0x0002_00c1,
+        0x9380_ff03,
+        0x0004_0018,
+        0x8f01_8600,
+        0x4a00_0001,
+        0xbf07_8000,
+        0xbf85_0002,
+        0xbefc_0304,
+        0xbf90_0009,
+        0xbf8a_0000,
+        0x4a04_0081,
+        0x3404_048a,
+        0x4a06_0082,
+        0x3406_0694,
+        0x3802_0500,
+        0x3802_0701,
+        0xf800_0941,
+        0x0000_0001,
+        0xf800_08cf,
+        0x0000_0000,
+        0xf800_0201,
+        0x0000_0005,
+        ENDPGM,
+    ],
 ];
 
 /// Every program: each instruction of the interpreter's tests followed by
