@@ -6884,6 +6884,27 @@ fn a_32_bit_address_and_its_full_form_are_one_dword_to_the_order_count() {
 }
 
 #[test]
+fn a_writable_wave_runs_every_write_and_refuses_the_barrier_whatever_it_holds() {
+    for line in [STORE_DWORD, STORE_IDX_X4, ATOMIC_ADD, CMPSWAP] {
+        let inst = decoded(line);
+        assert_eq!(Wave64::refusal(&inst), Some(READ_ONLY), "{}", line.0);
+        assert_eq!(Wave64::writable_refusal(&inst), None, "{}", line.0);
+    }
+    assert_eq!(Wave64::refusal(&decoded(BARRIER)), None);
+    assert_eq!(
+        Wave64::writable_refusal(&decoded(BARRIER)),
+        Some(SHARED_BARRIER)
+    );
+    // The rest as in a read-only wave: a load, a write form not run.
+    assert_eq!(Wave64::writable_refusal(&decoded(LOAD_X4)), None);
+    let glc_store = Wave64::writable_refusal(&decoded((
+        "buffer_store_dword v4, v1, s[0:3], 0 offen glc",
+        &[0xe0705000, 0x80000401],
+    )));
+    assert_eq!(glc_store, Some(Refusal::Modifier("glc")));
+}
+
+#[test]
 fn a_writable_waves_lane_alone_writes_as_it_did() {
     let whole = store_data_wave(|lane| 16 * lane as u32);
     let mut alone = whole.alone(5);

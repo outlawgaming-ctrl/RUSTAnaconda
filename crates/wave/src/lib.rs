@@ -57,13 +57,14 @@
 //!
 //! The rules it runs by are public ([`access`], [`scalar`], [`vector`],
 //! [`float`], [`lanes`], [`input`], [`export`], [`memory`], [`launch`],
-//! [`jump`], [`mesh`], [`store`]): what an operand names, the opcode tables and the lane a
+//! [`jump`], [`mesh`], [`store`], [`compute`]): what an operand names, the opcode tables and the lane a
 //! cross-lane operation reads. `anaconda-shader` lowers by them, so the
 //! shaders and their reference cannot come to differ on a rule.
 
 #![deny(missing_docs)]
 
 pub mod access;
+pub mod compute;
 mod error;
 pub mod export;
 pub mod fetch;
@@ -421,14 +422,29 @@ impl Wave64 {
     /// program's entries, and a wave meets it only where a jump's target
     /// is looked up.
     pub fn refusal(inst: &Instruction) -> Option<Refusal> {
+        Wave64::refusal_in(inst, false)
+    }
+
+    /// As [`refusal`](Wave64::refusal), in a wave given writable memory
+    /// ([`Wave64::writable`], a compute wave's): a store or atomic is run,
+    /// not refused [`store::READ_ONLY`], and `s_barrier` is refused
+    /// [`store::SHARED_BARRIER`] whatever the wave holds.
+    pub fn writable_refusal(inst: &Instruction) -> Option<Refusal> {
+        Wave64::refusal_in(inst, true)
+    }
+
+    /// The refusal `inst` gets in a new wave whose memory is `writable`
+    /// or read-only.
+    fn refusal_in(inst: &Instruction, writable: bool) -> Option<Refusal> {
         match inst.encoding {
             // A scalar load reads its descriptor or pointer whatever EXEC holds.
             Encoding::Smem => memory::ScalarLoad::of(inst, base_name(inst.info.name)).err(),
-            // So does a lane load with a lane active. A new wave's memory
-            // is read-only, so a write it would run is refused.
+            // So does a lane load with a lane active. A write in a wave
+            // whose memory is read-only is refused.
             Encoding::Mubuf | Encoding::Mtbuf => {
                 let name = base_name(inst.info.name);
                 match store::LaneWrite::of(inst, name) {
+                    Ok(_) if writable => None,
                     Ok(_) => Some(store::READ_ONLY),
                     Err(Refusal::Opcode) => memory::LaneLoad::of(inst, name).err(),
                     Err(refusal) => Some(refusal),
@@ -436,7 +452,11 @@ impl Wave64 {
             }
             // So does an image sample.
             Encoding::Mimg => image::ImageSample::of(inst, base_name(inst.info.name)).err(),
-            _ => Wave64::new().execute(inst).err(),
+            _ => {
+                let mut wave = Wave64::new();
+                wave.writable = writable;
+                wave.execute(inst).err()
+            }
         }
     }
 
