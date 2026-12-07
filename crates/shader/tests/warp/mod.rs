@@ -2,13 +2,15 @@
 //! compiler and run as a compute pipeline over one buffer of waves, and
 //! the buffer is read back and compared with the interpreter's waves.
 //!
-//! The draws through the vertex and pixel entries are in [`draw`], and
-//! those through the first real resolver in [`resolve`]. The
+//! The draws through the vertex and pixel entries are in [`draw`], a
+//! mesh shader's pass and draw in [`mesh`], and those through the first
+//! real resolver in [`resolve`]. The
 //! tests of this binary take turns at WARP ([`turn`]; see
 //! `crates/d3d12/tests/warp.rs`: two queues of one device must not compile
 //! shaders at once).
 
 mod draw;
+mod mesh;
 mod resolve;
 
 use crate::corpus;
