@@ -210,8 +210,8 @@ fn carry(wide: u64, carried: bool) -> (u64, Option<bool>) {
 }
 
 /// A minimum or maximum: source 0 when `first`, else source 1, with SCC
-/// set when source 0 is the one chosen (ISA XML). Equal sources choose
-/// source 1, so SCC is clear (CREDITS.md).
+/// set when source 0 is the one chosen (ISA XML). On equal sources a
+/// minimum chooses source 1 and a maximum source 0 (CREDITS.md).
 fn chosen(first: bool, a: u64, b: u64) -> (u64, Option<bool>) {
     (if first { a } else { b }, Some(first))
 }
@@ -322,9 +322,9 @@ pub const PURE: &[(&str, Pure)] = &[
     }),
     ("s_mul_hi_i32", |a, b, _| keep(signed_product_high(a, b))),
     ("s_min_u32", |a, b, _| chosen(a < b, a, b)),
-    ("s_max_u32", |a, b, _| chosen(a > b, a, b)),
+    ("s_max_u32", |a, b, _| chosen(a >= b, a, b)),
     ("s_min_i32", |a, b, _| chosen(signed(a) < signed(b), a, b)),
-    ("s_max_i32", |a, b, _| chosen(signed(a) > signed(b), a, b)),
+    ("s_max_i32", |a, b, _| chosen(signed(a) >= signed(b), a, b)),
     ("s_and_b32", |a, b, _| nonzero(a & b)),
     ("s_and_b64", |a, b, _| nonzero(a & b)),
     ("s_or_b32", |a, b, _| nonzero(a | b)),

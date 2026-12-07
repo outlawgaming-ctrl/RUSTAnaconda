@@ -291,8 +291,10 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   reversal and the high products name no SCC output and leave it; the
   counter waits read their SDST operand and write nothing. Where a
   description gives no rule, the interpreter's choice is its own and not
-  checked on hardware or against the guide below: equal sources of a
-  minimum or maximum select the second, so SCC is clear; `S_ADDK_I32`'s
+  checked on hardware or against the guide below: on equal sources a
+  minimum selects the second, so SCC is clear, and a maximum the first,
+  so SCC is set (the rule of the later generations' guides, S0 < S1 and
+  S0 >= S1, not re-read here); `S_ADDK_I32`'s
   "carry-out" SCC is the signed overflow, as the same words for
   `S_ADD_I32` are already run; `S_BFE_I32` takes its offset and width
   from the bits `S_BFE_U32` does and gives 0 for a width of 0; and a

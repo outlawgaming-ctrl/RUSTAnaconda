@@ -547,3 +547,11 @@ fn the_parts_are_in_the_survey_line() {
         "1 instructions reached"
     );
 }
+
+#[test]
+fn the_extracts_and_the_constant_add_write_scc() {
+    for name in ["s_bfe_u32", "s_bfe_i32", "s_addk_i32"] {
+        assert!(writes_scc(name), "{name}");
+    }
+    assert!(!writes_scc("s_mulk_i32"));
+}

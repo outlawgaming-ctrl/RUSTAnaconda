@@ -493,7 +493,8 @@ uint2 s_mul_hi_i32(uint2 a, uint2 b, inout bool scc)
 }
 
 // A minimum or maximum: source 0 when `first`, else source 1, and SCC set
-// when source 0 is the one chosen; equal sources choose source 1.
+// when source 0 is the one chosen; on equal sources a minimum chooses
+// source 1 and a maximum source 0.
 uint2 chosen(bool first, uint2 a, uint2 b, inout bool scc)
 {
     scc = first;
@@ -501,9 +502,9 @@ uint2 chosen(bool first, uint2 a, uint2 b, inout bool scc)
 }
 
 uint2 s_min_u32(uint2 a, uint2 b, inout bool scc) { return chosen(a.x < b.x, a, b, scc); }
-uint2 s_max_u32(uint2 a, uint2 b, inout bool scc) { return chosen(a.x > b.x, a, b, scc); }
+uint2 s_max_u32(uint2 a, uint2 b, inout bool scc) { return chosen(a.x >= b.x, a, b, scc); }
 uint2 s_min_i32(uint2 a, uint2 b, inout bool scc) { return chosen(int(a.x) < int(b.x), a, b, scc); }
-uint2 s_max_i32(uint2 a, uint2 b, inout bool scc) { return chosen(int(a.x) > int(b.x), a, b, scc); }
+uint2 s_max_i32(uint2 a, uint2 b, inout bool scc) { return chosen(int(a.x) >= int(b.x), a, b, scc); }
 uint2 s_and_b32(uint2 a, uint2 b, inout bool scc) { return flagged(a & b, scc); }
 uint2 s_and_b64(uint2 a, uint2 b, inout bool scc) { return flagged(a & b, scc); }
 uint2 s_or_b32(uint2 a, uint2 b, inout bool scc) { return flagged(a | b, scc); }

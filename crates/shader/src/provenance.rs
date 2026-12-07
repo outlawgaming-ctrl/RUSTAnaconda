@@ -56,7 +56,8 @@ use anaconda_wave::memory::{ScalarLoad, DWORD_BYTES};
 use anaconda_wave::scalar::{
     hardware_register, immediate, mode_write, register_write, Pure, ADD_CONSTANT, CLEAR_BIT,
     CLEAR_BIT_64, CONDITIONAL_MOVE, CONDITIONAL_MOVE_64, COUNTER_WAITS, EXTRACT_FIELD,
-    MODE_REGISTER, MOVE_CONSTANT, MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64,
+    EXTRACT_SIGNED_FIELD, MODE_REGISTER, MOVE_CONSTANT, MULTIPLY_CONSTANT, PURE, SET_BIT,
+    SET_BIT_64,
 };
 use anaconda_wave::vector::{lanewise, split, Lanewise};
 use anaconda_wave::{base_name, Refusal, SGPRS};
@@ -78,15 +79,18 @@ pub(crate) const READS_SCC: [&str; 2] = ["s_addc_u32", "s_subb_u32"];
 /// The selects: source 0 when SCC is set, source 1 when not.
 pub(crate) const SELECTS: [&str; 2] = ["s_cselect_b32", "s_cselect_b64"];
 /// The scalar operations, beside [`PURE`], that the interpreter runs as a
-/// function of their sources and destination, and that leave SCC alone but
-/// for `s_bfe_u32` (`scalar.rs`).
-const READS_DESTINATION: [&str; 5] = [
+/// function of their sources and destination (`scalar.rs`). Of them only
+/// `s_addk_i32` writes SCC ([`writes_scc`]).
+const READS_DESTINATION: [&str; 6] = [
     MULTIPLY_CONSTANT,
+    ADD_CONSTANT,
     CLEAR_BIT,
     CLEAR_BIT_64,
     SET_BIT,
     SET_BIT_64,
 ];
+/// The scalar field extracts, which write SCC (`scalar.rs`).
+const EXTRACT_FIELDS: [&str; 2] = [EXTRACT_FIELD, EXTRACT_SIGNED_FIELD];
 /// How the SOPK compares' names start. Their SDST operand is a source:
 /// they write SCC only (ISA XML).
 const COMPARE_CONSTANT: &str = "s_cmpk_";
@@ -496,7 +500,7 @@ impl State {
             self.write(dst, iter::once(Origin::Const(i32::from(constant) as u32)));
             return true;
         }
-        if pure.is_none() && name != EXTRACT_FIELD && !READS_DESTINATION.contains(&name) {
+        if pure.is_none() && !EXTRACT_FIELDS.contains(&name) && !READS_DESTINATION.contains(&name) {
             return false;
         }
         let dst = inst.operand(Field::Sdst);
@@ -586,16 +590,19 @@ fn sets_scc(op: Pure) -> bool {
 }
 
 /// Whether the scalar operation named `name` that the interpreter runs as
-/// a function of its sources writes SCC: one of [`PURE`] that sets it, or
-/// `s_bfe_u32`.
+/// a function of its sources writes SCC: one of [`PURE`] that sets it, a
+/// field extract, or `s_addk_i32` (its signed overflow).
 pub(crate) fn writes_scc(name: &str) -> bool {
     let pure = PURE.iter().find(|(n, _)| *n == name);
-    pure.map_or(name == EXTRACT_FIELD, |(_, op)| sets_scc(*op))
+    pure.map_or(
+        EXTRACT_FIELDS.contains(&name) || name == ADD_CONSTANT,
+        |(_, op)| sets_scc(*op),
+    )
 }
 
 /// The operands `inst` writes: a scalar load's data, none for a SOPK
-/// compare, or the destinations before an instruction's sources. A source
-/// taken for one is only made `Unknown`.
+/// compare or counter wait, or the destinations before an instruction's
+/// sources. A source taken for one is only made `Unknown`.
 pub(crate) fn destinations(inst: &Instruction) -> Vec<&Operand> {
     match inst.encoding {
         Encoding::Smem => inst.operand(Field::Sdata).into_iter().collect(),
@@ -677,7 +684,7 @@ pub(crate) fn reads<'a>(
     name: &'a str,
 ) -> impl Iterator<Item = (&'a Operand, Use)> {
     let written = destinations(inst);
-    let reads_destination = READS_DESTINATION.contains(&name) || name == ADD_CONSTANT;
+    let reads_destination = READS_DESTINATION.contains(&name);
     inst.operands
         .iter()
         .filter(move |op| reads_destination || !written.iter().any(|dst| std::ptr::eq(*dst, *op)))

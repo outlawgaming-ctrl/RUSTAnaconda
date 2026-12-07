@@ -2658,7 +2658,7 @@ const SCALAR_CASES: &[ScalarCase] = &[
     ),
     (
         ("s_max_i32 s4, s2, s2", &[0x84040202]),
-        [(0xdeadbeef_00000067, false), (0xdeadbeef_00000067, false)],
+        [(0xdeadbeef_00000067, true), (0xdeadbeef_00000067, true)],
     ),
     // 0xdeadbeef less 0x8000, no signed overflow.
     (
