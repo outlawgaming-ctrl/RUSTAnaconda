@@ -270,6 +270,9 @@ const SET_PIPELINE_BIT: usize = 75;
 /// Three console-only state bytes: edx, and an 8-byte struct of two u32 at
 /// r8 (run 92).
 const SET_STATE_BYTES: usize = 126;
+/// A console-only on/off pair, `(2, 1)` before and `(2, 0)` after three
+/// or more `ClearRenderTargetView` calls in a row (run 195's call site).
+const CLEAR_BRACKET: usize = 101;
 /// A console-only 64-bit mask in rdx, all ones by default (run 92).
 const SET_SAMPLE_MASK: usize = 142;
 /// `IASetVertexBuffers(u32 start, u32 count, *const
@@ -1866,6 +1869,7 @@ const fn list_vtable() -> Vtable {
     v.0[SET_DEPTH_BOUNDS] = list::set_depth_bounds as *const ();
     v.0[SET_PIPELINE_BIT] = list::set_pipeline_bit as *const ();
     v.0[SET_STATE_BYTES] = list::set_state_bytes as *const ();
+    v.0[CLEAR_BRACKET] = list::clear_bracket as *const ();
     v.0[SET_SAMPLE_MASK] = list::set_sample_mask as *const ();
     v.0[IA_SET_VERTEX_BUFFERS] = list::set_vertex_buffers as *const ();
     v.0[IA_SET_INDEX_BUFFER] = list::set_index_buffer as *const ();

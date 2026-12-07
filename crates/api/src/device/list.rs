@@ -48,7 +48,8 @@ use super::{
 };
 use super::{CommandSignature, COMMAND_SIGNATURE_KIND, EXECUTE_INDIRECT};
 use super::{
-    OM_SET_STENCIL_REF, SET_DEPTH_BOUNDS, SET_PIPELINE_BIT, SET_SAMPLE_MASK, SET_STATE_BYTES,
+    CLEAR_BRACKET, OM_SET_STENCIL_REF, SET_DEPTH_BOUNDS, SET_PIPELINE_BIT, SET_SAMPLE_MASK,
+    SET_STATE_BYTES,
 };
 use crate::shaders::{title_bytes, title_writable};
 use anaconda_measure::{Hatch, HatchTally};
@@ -823,6 +824,23 @@ fn pipeline_bit(on: bool, this: *const List, words: Words) -> u32 {
     // off; serve 1 once what it controls is read.
     let fits = words[0] as u32 == 0;
     without_command(on, this, SET_PIPELINE_BIT, words, fits)
+}
+
+handler!(
+    /// Slot 101, a console-only on/off pair in edx and r8d around a run of
+    /// render target clears.
+    clear_bracket,
+    bracket
+);
+
+/// Slot 101's first word, the only one logged.
+const CLEAR_BRACKET_KIND: usize = 2;
+
+fn bracket(on: bool, this: *const List, words: Words) -> u32 {
+    // shortcut: read as a hint around the clears, which the host records
+    // in order either way; record it if a run shows it changes a clear.
+    let fits = words[0] as u32 as usize == CLEAR_BRACKET_KIND && words[1] as u32 <= 1;
+    without_command(on, this, CLEAR_BRACKET, words, fits)
 }
 
 /// Bytes of slot 126's struct at r8: two u32.
@@ -2832,6 +2850,7 @@ mod tests {
             SET_PIPELINE_BIT,
             SET_STATE_BYTES,
             SET_SAMPLE_MASK,
+            CLEAR_BRACKET,
         ] {
             let before = calls(n);
             // SAFETY: every served slot takes `this` and eight words; the
@@ -2897,6 +2916,7 @@ mod tests {
         assert_eq!(slot(SET_PIPELINE_BIT), set_pipeline_bit as *const ());
         assert_eq!(slot(SET_STATE_BYTES), set_state_bytes as *const ());
         assert_eq!(slot(SET_SAMPLE_MASK), set_sample_mask as *const ());
+        assert_eq!(slot(CLEAR_BRACKET), clear_bracket as *const ());
     }
 
     /// The draws `l`'s recording refuses for its mark, and its marking slot.
@@ -2979,6 +2999,10 @@ mod tests {
         refused(state_bytes, &[0, 0], SET_STATE_BYTES);
         served(sample_mask, &[usize::MAX]);
         refused(sample_mask, &[0xffff], SET_SAMPLE_MASK);
+        served(bracket, &[2, 1]);
+        served(bracket, &[2, 0]);
+        refused(bracket, &[2, 2], CLEAR_BRACKET);
+        refused(bracket, &[3, 1], CLEAR_BRACKET);
         // Recording off: unserved, as every served slot.
         let off = list();
         assert_eq!(depth_bounds(false, off, w(&[])), E_NOTIMPL);
