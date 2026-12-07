@@ -2573,3 +2573,32 @@ compute, and drawn from what the waves exported.
    picks under the replayer's caps, the mesh line, the heap index and
    view line, the root signature line), and clippy-clean for a Windows
    target. Not run in the game.
+11. Built, interpreter and lowering only (compute replay plan S): the
+   store forms the logged compute programs use, for waves given
+   writable memory (`anaconda_wave::store`, `lower_compute`). Every
+   write takes the plain
+   form, with neither `offen` nor `idxen` (each lane at the instruction's
+   offset, through the loads' raw descriptor shapes), and an SGPR offset
+   that every lane adds; a place that offset would move across the range
+   check is refused `SOFFSET_RANGE`, as whether the check counts it is
+   not established. A `glc` atomic returns in the plain form as with
+   `offen`. The typed stores `buffer_store_format_x` to `xyzw` (plain,
+   `offen`, `idxen`) and `tbuffer_store_format_x` to `xyzw` write one
+   element a lane in the descriptor's format, or the instruction's, by
+   the typed loads' table: the format's channels from the first data
+   VGPRs, more VGPRs than channels ignored and fewer refused
+   (`STORE_CHANNELS`), each channel the bits a typed load reads back as
+   its dword, any other value refused (`STORE_VALUE`). Elements are
+   placed and range-checked whole as a typed load's; out of range they
+   are not written. Refused by name besides: a format not read, channel
+   selects other than the format's in order (`STORE_SELECT`), and the
+   typed loads' element refusals. The loads still refuse the plain form
+   and an SGPR offset. The lowering merges a channel's bytes into its
+   dword with two atomics, so groups writing other bytes keep them.
+   Proof: compiled and unit tested (each form, format number and channel
+   size, partial widths, the drop and each refusal; the offset agreement,
+   the channel, select and value checks and the loads' refusal seen
+   failing with their steps removed), the corpus's writing programs gain
+   the forms and a pass whose groups append to one list, and
+   clippy-clean for a Windows target. The WARP comparisons run on
+   Windows CI only; not run there or in the game from this change.
