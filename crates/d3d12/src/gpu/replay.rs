@@ -41,9 +41,9 @@ use anaconda_memory::list::barrier::{
     TEXTURE_GROUP,
 };
 use anaconda_memory::list::replay::{
-    refuse_all, replay, Barrier, Bindings, Clear, DepthStencilClear, Draw, Executed, Frame, Host,
-    Made, MeshDraw, Stale, Tally, Unresolved, MARKED_REFUSED, STATE_REFUSED, VIEWPORT_BOUNDS_MAX,
-    VIEWPORT_BOUNDS_MIN,
+    refuse_all, replay, Barrier, Bindings, Clear, DepthStencilClear, Dispatch, Draw, Executed,
+    FirstDispatches, Frame, Host, Made, MeshDraw, Stale, Tally, Unresolved, MARKED_DISPATCHES,
+    MARKED_REFUSED, MARKED_SLOTS, STATE_REFUSED, VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::resolve::{differing_texels, probe_points, texels_line, PROBE_POINTS};
 use anaconda_memory::list::target::Target;
@@ -53,7 +53,7 @@ use anaconda_memory::list::{
 use anaconda_shader::{GROUP_VERTICES, GROUP_WAVES};
 use std::collections::{BTreeSet, HashSet};
 use std::mem::{offset_of, size_of, ManuallyDrop};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
@@ -493,12 +493,19 @@ fn log_refused(description: usize, why: Unresolved) {
 /// draws and refused 6,827 barrier records, under one line each at 16384.
 const TOTALS_EVERY: u64 = 2048;
 
-/// Adds `new` to the run's `refused` `what` (draws or barrier records)
-/// and, each time the total passes a multiple of [`TOTALS_EVERY`], logs
-/// every reason's count, most first, with the [`Unresolved::State`] ones
-/// split by kind: which gap drops the most draws (run 140: 75,778 dropped,
-/// each reason logged once).
-fn log_totals(what: &str, refused: &mut Tally, new: &Tally) {
+/// Adds `new` to the run's `refused` `what` (draws, dispatches or barrier
+/// records) and, each time the total passes a multiple of
+/// [`TOTALS_EVERY`], logs every reason's count, most first, with the
+/// [`Unresolved::State`] ones of draws split by kind and the
+/// [`Unresolved::Marked`] ones split by the list slot `marked` counts them
+/// by: which gap drops the most work (run 140: 75,778 dropped, each reason
+/// logged once).
+fn log_totals(
+    what: &str,
+    refused: &mut Tally,
+    new: &Tally,
+    marked: Option<&[AtomicU64; MARKED_SLOTS]>,
+) {
     let before = refused.total();
     refused.merge(new);
     if refused.total() / TOTALS_EVERY == before / TOTALS_EVERY {
@@ -517,9 +524,11 @@ fn log_totals(what: &str, refused: &mut Tally, new: &Tally) {
         .filter(|&(_, n)| n != 0 && what == "draws")
         .map(|(name, n)| format!("{name} {n}"))
         .collect();
-    let marked: Vec<_> = (0..MARKED_REFUSED.len())
-        .map(|slot| (slot, MARKED_REFUSED[slot].load(Ordering::Relaxed)))
-        .filter(|&(_, n)| n != 0 && what == "draws")
+    let marked: Vec<_> = marked
+        .into_iter()
+        .flat_map(|counts| counts.iter().enumerate())
+        .map(|(slot, n)| (slot, n.load(Ordering::Relaxed)))
+        .filter(|&(_, n)| n != 0)
         .map(|(slot, n)| format!("{slot} {n}"))
         .collect();
     eprintln!(
@@ -563,6 +572,10 @@ pub struct Replayer {
     refused: Tally,
     /// Barrier records refused so far in the run, by reason.
     barriers_refused: Tally,
+    /// Dispatches refused so far in the run, by reason.
+    dispatches_refused: Tally,
+    /// How many refused dispatches of each compute program were logged.
+    dispatches_logged: FirstDispatches,
 }
 
 impl Replayer {
@@ -579,6 +592,8 @@ impl Replayer {
             logged: HashSet::new(),
             refused: Tally::default(),
             barriers_refused: Tally::default(),
+            dispatches_refused: Tally::default(),
+            dispatches_logged: FirstDispatches::default(),
         })
     }
 
@@ -600,6 +615,7 @@ impl Replayer {
             kept: Vec::new(),
             failed: None,
             probes: Vec::new(),
+            dispatches_logged: &mut self.dispatches_logged,
         };
         let executed = replay(lists, &mut recorder, &mut self.stale);
         // `kept` lives past the wait: to the end of this call, or in
@@ -612,11 +628,23 @@ impl Replayer {
             ..
         } = recorder;
         self.log_new(&executed);
-        log_totals("draws", &mut self.refused, &executed.draws_refused);
+        log_totals(
+            "draws",
+            &mut self.refused,
+            &executed.draws_refused,
+            Some(&MARKED_REFUSED),
+        );
+        log_totals(
+            "dispatches",
+            &mut self.dispatches_refused,
+            &executed.dispatches_refused,
+            Some(&MARKED_DISPATCHES),
+        );
         log_totals(
             "barrier records",
             &mut self.barriers_refused,
             &executed.barriers_refused,
+            None,
         );
         let result = match (failed, list) {
             // The begin failed, so no list is open and nothing was made.
@@ -930,6 +958,9 @@ struct Recorder<'a> {
     /// The textures probed after their draws ([`Resolve::probe`]), read
     /// once the list has run.
     probes: Vec<Probed>,
+    /// How many refused dispatches of each compute program were logged,
+    /// across the replayer's executes.
+    dispatches_logged: &'a mut FirstDispatches,
 }
 
 /// What [`Recorder::set_draw_state`] sets of one draw or mesh pass.
@@ -1128,6 +1159,15 @@ impl Host for Recorder<'_> {
             )
         };
         Ok(())
+    }
+
+    /// Logs each compute program's first refused dispatches: which programs
+    /// run, with what groups and root arguments (docs/shader-draw-form.md
+    /// §12.4 step 7).
+    fn refused_dispatch(&mut self, dispatch: &Dispatch) {
+        if self.dispatches_logged.take(dispatch) {
+            eprintln!("[graphics] replay: a dispatch refused as Compute: {dispatch}");
+        }
     }
 }
 
