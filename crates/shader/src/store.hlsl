@@ -89,8 +89,10 @@ uint typed_store(uint first, uint facts, bool indexed, uint index, uint2 offset,
         return TYPED_UNALIGNED;
     }
     uint mask = size == 1u ? 0xffu : size == 2u ? 0xffffu : 0xffffffffu;
-    // Unrolled to its four channels, as typed_lane's: it indexes a vector.
-    [unroll] for (uint c = 0u; c < 4u; c++)
+    // A [loop], not unrolled: memory_merge's compare-exchange is a [loop],
+    // which FXC cannot unroll (X3531). So the channel is picked without
+    // indexing the vector, which would make FXC unroll this loop too.
+    [loop] for (uint c = 0u; c < 4u; c++)
     {
         if (c >= count)
         {
@@ -102,7 +104,7 @@ uint typed_store(uint first, uint facts, bool indexed, uint index, uint2 offset,
         {
             return TYPED_NOT_GIVEN;
         }
-        uint2 bits = typed_stored(data[c], facts);
+        uint2 bits = typed_stored(c == 0u ? data.x : c == 1u ? data.y : c == 2u ? data.z : data.w, facts);
         if (bits.y == 0u)
         {
             return TYPED_VALUE;
