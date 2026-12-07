@@ -1204,9 +1204,13 @@ impl Recorder<'_> {
             Held::NotYet => return Ok(()),
         };
         let host = match barrier.kind {
-            HostBarrier::Transition { before, after } => {
-                transition(&resource, state(before), state(after))
-            }
+            // From the state the host texture is in, where known: the
+            // title's before state may be one the texture cannot take (run
+            // 203: unordered access, which closes the list with an error).
+            HostBarrier::Transition { before, after } => match held_in.unwrap_or(before) {
+                before if before == after => return Ok(()),
+                before => transition(&resource, state(before), state(after)),
+            },
             HostBarrier::Unordered => unordered(&resource),
             HostBarrier::Discard { after } => match held_in.ok_or(Unresolved::Resource)? {
                 before if before == after => return Ok(()),
