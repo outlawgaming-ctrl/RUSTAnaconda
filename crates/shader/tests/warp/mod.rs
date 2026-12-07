@@ -3,12 +3,14 @@
 //! the buffer is read back and compared with the interpreter's waves.
 //!
 //! The draws through the vertex and pixel entries are in [`draw`], a
-//! mesh shader's pass and draw in [`mesh`], and those through the first
-//! real resolver in [`resolve`]. The
+//! mesh shader's pass and draw in [`mesh`], a compute program's pass in
+//! [`compute`], and those through the first real resolver in
+//! [`resolve`]. The
 //! tests of this binary take turns at WARP ([`turn`]; see
 //! `crates/d3d12/tests/warp.rs`: two queues of one device must not compile
 //! shaders at once).
 
+mod compute;
 mod draw;
 mod mesh;
 mod resolve;
@@ -20,8 +22,8 @@ use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
 use anaconda_measure::HatchTally;
 use anaconda_shader::{
-    lower, lower_lane, lower_lane_fetching, ColourTarget, Launch, Linkage, Lowered, PixelLaunch,
-    Region, Slot, ENTRY, PIXEL_PROFILE, PROFILE, VERTEX_PROFILE,
+    lower, lower_compute, lower_lane, lower_lane_fetching, ColourTarget, Launch, Linkage, Lowered,
+    PixelLaunch, Region, Slot, ENTRY, PIXEL_PROFILE, PROFILE, VERTEX_PROFILE,
 };
 use anaconda_wave::export::ColourFormat;
 use anaconda_wave::Wave64;
@@ -48,8 +50,11 @@ const DWORD: usize = 4;
 // is 0).
 use anaconda_d3d12::gpu::draw::{
     COMPUTE_LAUNCH_ROOT as LAUNCH, COMPUTE_MEMORY1_ROOT as MEMORY1, COMPUTE_MEMORY_ROOT as MEMORY,
-    COMPUTE_WAVES_ROOT as WAVES,
+    COMPUTE_STOPS_ROOT as STOPS, COMPUTE_WAVES_ROOT as WAVES,
+    COMPUTE_WRITABLE_MEMORY1_ROOT as WRITABLE_MEMORY1,
+    COMPUTE_WRITABLE_MEMORY_ROOT as WRITABLE_MEMORY,
 };
+use draw::Counter;
 
 /// Held by each test while it uses WARP. Bind it before the context, so
 /// that it is released last.
@@ -170,6 +175,36 @@ fn a_pixels_helper_lanes_leave_each_wave_as_the_interpreter_does() {
     corpus::check_helpers(|lowered, before, image, launch, waves| {
         let code = compiled.code(&lowered.hlsl, PROFILE).unwrap();
         run(&gpu, &root, &code, before, image, None, launch, waves)
+    });
+}
+
+#[test]
+fn every_writing_program_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let root = root_signature(&gpu);
+    // Every program's two compute entries compile before any is run.
+    let mut compiled = Compiled::default();
+    let mut refused = Vec::new();
+    for program in corpus::writing_programs() {
+        let lowered = lower_compute(&program, corpus::STEP_LIMIT);
+        let entries = [
+            ("state", lowered.hlsl.clone()),
+            ("pass", lowered.compute_waves().unwrap()),
+        ];
+        for (form, hlsl) in entries {
+            if let Err(error) = compiled.code(&hlsl, PROFILE) {
+                refused.push(format!("{program:#x?}, {form}: {error}"));
+            }
+        }
+    }
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+    corpus::check_writing(|lowered, before, image, launch| {
+        let code = compiled.code(&lowered.hlsl, PROFILE).unwrap();
+        let [states, memory, _] = run_writing(&gpu, &root, &code, before, image, launch, 1, 1);
+        (states, memory)
     });
 }
 
@@ -433,6 +468,68 @@ fn run(
         readback.Unmap(0, Some(&none));
         after
     }
+}
+
+/// Runs a compute program's compiled `code` ([`lower_compute`]) for
+/// `waves` threads over the states `before`, with `image` bound writable
+/// as both memory regions (the launch block's second header gives it no
+/// dwords), the `launch` block, and a `stops` buffer of `stops` zeroed
+/// dwords, and gives back the states, the image and the stops: each
+/// filled, run in place, and read back.
+#[allow(clippy::too_many_arguments)]
+fn run_writing(
+    gpu: &GpuContext,
+    root: &ID3D12RootSignature,
+    code: &ID3DBlob,
+    before: &[u32],
+    image: &[u32],
+    launch: &[u32],
+    waves: usize,
+    stops: usize,
+) -> [Vec<u32>; 3] {
+    let device = gpu.device();
+    let pipeline = pipeline(gpu, root, code);
+    let written = [
+        Counter::filled(device, before),
+        Counter::filled(device, image),
+        Counter::new(device, stops),
+    ];
+    let launch = uploaded(device, launch);
+    let allocator: ID3D12CommandAllocator =
+        unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+    let list: ID3D12GraphicsCommandList =
+        unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
+            .unwrap();
+    let [states, memory, counts] = &written;
+    // SAFETY: every resource recorded lives until the GPU has run the list.
+    unsafe {
+        for buffer in &written {
+            buffer.fill(&list);
+        }
+        list.SetComputeRootSignature(root);
+        list.SetPipelineState(&pipeline);
+        list.SetComputeRootUnorderedAccessView(WAVES, states.buffer.GetGPUVirtualAddress());
+        list.SetComputeRootShaderResourceView(LAUNCH, launch.GetGPUVirtualAddress());
+        let memory_at = memory.buffer.GetGPUVirtualAddress();
+        list.SetComputeRootUnorderedAccessView(WRITABLE_MEMORY, memory_at);
+        list.SetComputeRootUnorderedAccessView(WRITABLE_MEMORY1, memory_at);
+        list.SetComputeRootUnorderedAccessView(STOPS, counts.buffer.GetGPUVirtualAddress());
+        list.Dispatch(waves as u32, 1, 1);
+        for buffer in &written {
+            buffer.copy_out(&list);
+        }
+        list.Close().unwrap();
+    }
+    let ran = gpu
+        .queue()
+        .submit(vec![list.cast().unwrap()])
+        .unwrap()
+        .value;
+    gpu.queue()
+        .timeline()
+        .wait(ran, &mut Event::new().unwrap())
+        .unwrap();
+    written.map(|buffer| buffer.read())
 }
 
 /// A buffer in an upload heap holding `dwords`.

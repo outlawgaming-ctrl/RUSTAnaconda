@@ -297,9 +297,10 @@ impl Wave64 {
     /// Lane `lane` of this wave as a wave of its own, as launched: the
     /// lane is lane 0 and the only one launched, active if it was here,
     /// with its bit of VCC, its barycentric derivatives and where its
-    /// VGPR values come from. The other scalar registers and the memory are
-    /// the wave's (a lane mask held in SGPRs is not moved). Exports are
-    /// not carried over.
+    /// VGPR values come from. The other scalar registers, the memory and
+    /// whether it may be written are the wave's (a lane mask held in SGPRs
+    /// is not moved), so a compute wave's lane writes alone as it did.
+    /// Exports and the lane order count are not carried over.
     ///
     /// Panics on a lane past 63.
     pub fn alone(&self, lane: usize) -> Wave64 {
@@ -309,6 +310,7 @@ impl Wave64 {
         wave.vcc = self.vcc >> lane & 1;
         wave.prim_mask = self.prim_mask;
         wave.memory = self.memory.clone();
+        wave.writable = self.writable;
         wave.exec = self.exec >> lane & 1;
         wave.launched = 1;
         wave.pixel_quads = self.pixel_quads;

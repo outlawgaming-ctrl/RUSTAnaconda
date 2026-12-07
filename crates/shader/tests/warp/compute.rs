@@ -1,0 +1,86 @@
+//! A compute program's pass on WARP (compute replay plan C2): the
+//! corpus's group program run for a pass of four groups through its
+//! compute entry (`Lowered::compute_waves`), each wave compared with
+//! `anaconda_wave::compute::launch` and the interpreter, and the memory
+//! with the interpreter's after every group; then a program whose every
+//! wave stops, counted in the entry's `stops`.
+
+use super::{compile, root_signature, run_writing, turn};
+use crate::corpus::compute::{head, interpreted, GROUPS, GROUP_BARRIER, GROUP_SGPR, GROUP_WRITES};
+use crate::corpus::{memory, STEP_LIMIT};
+use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
+use anaconda_harness::require_gpu;
+use anaconda_measure::{Hatch, HatchTally};
+use anaconda_shader::{lower_compute, memory_image, DrawStop, Lowered, Region, Stop, PROFILE};
+use anaconda_wave::LANES;
+
+/// The states, memory and stops a pass of `lowered`'s compute entry
+/// leaves on WARP over the worlds' memory, one thread a group, from a
+/// launch block whose first group is 0 and whose group SGPR is
+/// [`GROUP_SGPR`]. The states it starts from are zero: the entry fills
+/// each itself.
+fn pass(gpu: &GpuContext, lowered: &Lowered) -> [Vec<u32>; 3] {
+    let root = root_signature(gpu);
+    let code = compile(&lowered.compute_waves().unwrap(), PROFILE).unwrap();
+    let memory = memory();
+    let regions = [Region::of(&memory), Region::NONE];
+    let launch = lowered
+        .layout
+        .compute_launch(&head(), regions, 0, GROUP_SGPR);
+    let groups = GROUPS as usize;
+    let before = vec![0; groups * lowered.layout.wave_dwords()];
+    let image = memory_image(&memory);
+    let stops = lowered.draw_stop_slots();
+    run_writing(gpu, &root, &code, &before, &image, &launch, groups, stops)
+}
+
+#[test]
+fn a_compute_pass_leaves_each_wave_and_the_memory_as_launch_and_the_interpreter_do() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let lowered = lower_compute(GROUP_WRITES, STEP_LIMIT);
+    let [after, memory, stops] = pass(&gpu, &lowered);
+    let (expected, written) = interpreted(GROUP_WRITES);
+    let states = after.chunks_exact(lowered.layout.wave_dwords());
+    assert_eq!(states.len(), expected.len());
+    let tally = HatchTally::new();
+    for (group, ((launched, ran, ended), state)) in expected.iter().zip(states).enumerate() {
+        let at = format!("group {group} of the pass");
+        assert!(ended.is_ok(), "{at}: {ended:?}");
+        let outcome = lowered.outcome(state, &tally);
+        assert_eq!(outcome, ended.clone().map_err(Stop::Program), "{at}");
+        let mut shader = launched.clone();
+        lowered.layout.load(state, &mut shader);
+        assert_eq!(shader.sgprs, ran.sgprs, "{at}: SGPRs");
+        assert_eq!(shader.vcc, ran.vcc, "{at}: VCC");
+        assert_eq!(shader.exec, ran.exec, "{at}: EXEC");
+        assert_eq!(shader.scc, ran.scc, "{at}: SCC");
+        for reg in 0..=u8::MAX {
+            for lane in 0..LANES {
+                let (got, want) = (shader.vgpr(reg, lane), ran.vgpr(reg, lane));
+                assert_eq!(got, want, "{at}: v{reg} lane {lane}");
+            }
+        }
+    }
+    assert_eq!(memory, written.dwords, "the memory after the pass");
+    assert!(stops.iter().all(|count| *count == 0), "{stops:?}");
+    assert_eq!(tally.get(Hatch::ShaderStopped), 0);
+}
+
+#[test]
+fn a_compute_pass_counts_each_stopped_wave_by_its_reason() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let lowered = lower_compute(GROUP_BARRIER, STEP_LIMIT);
+    let [_, memory, stops] = pass(&gpu, &lowered);
+    let tally = HatchTally::new();
+    let reached = lowered.draw_outcome(&stops, &tally);
+    let barrier = DrawStop::Program(lowered.stops()[0].clone());
+    assert_eq!(reached, [(barrier, GROUPS)]);
+    assert_eq!(tally.get(Hatch::ShaderStopped), 1);
+    assert_eq!(memory, crate::corpus::memory().dwords, "nothing written");
+}

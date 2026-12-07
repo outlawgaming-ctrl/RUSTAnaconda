@@ -46,7 +46,7 @@ fn the_wave_entry_launches_each_wave_as_mesh_launch_does() {
     let hlsl = lowered.mesh_waves().unwrap();
     for line in [
         constant("LAUNCH_DWORDS", SLOTS),
-        constant("LAUNCH_MESH_GROUP", LAUNCH_MESH_GROUP),
+        constant("LAUNCH_FIRST_GROUP", LAUNCH_FIRST_GROUP),
         constant("GROUP_WAVES", GROUP_WAVES),
         constant("GROUP_THREADS", GROUP_THREADS),
         constant("WAVE_SGPR", WAVE_SGPR),
@@ -68,7 +68,7 @@ fn the_wave_entry_launches_each_wave_as_mesh_launch_does() {
         "st(i, launch[i]);".to_string(),
         "for (uint j = LAUNCH_DWORDS; j < WAVE_DWORDS; j++)".to_string(),
         "st(j, 0u);".to_string(),
-        "uint group = launch[LAUNCH_MESH_GROUP] + wave.x / GROUP_WAVES;".to_string(),
+        "uint group = launch[LAUNCH_FIRST_GROUP] + wave.x / GROUP_WAVES;".to_string(),
         "uint in_group = wave.x % GROUP_WAVES;".to_string(),
         "st(EXEC, LAUNCH_EXEC_LOW);".to_string(),
         "st(EXEC + 1u, LAUNCH_EXEC_HIGH);".to_string(),

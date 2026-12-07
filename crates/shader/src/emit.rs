@@ -69,6 +69,7 @@ use anaconda_wave::scalar::{
     EXTRACT_SIGNED_FIELD, FIELD_WIDTH, MOVE_CONSTANT, MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64,
     SET_REGISTER, SIGNED_FIELD_END,
 };
+use anaconda_wave::store::{Atomic, LaneWrite, WriteOp, ATOMIC_RETURN};
 use anaconda_wave::vector::{
     clamps, dpp16_ctrl, lanewise, split, Lanewise, MASK_BIT_OF_DISABLED_LANE, MASK_SOURCE,
 };
@@ -90,6 +91,19 @@ const FIRST_LANE_HELPER: &str = "nonzero(pair(EXEC)) && first_lane(pair(EXEC)) >
 const ZERO: &str = "uint2(0u, 0u)";
 /// What a lane pattern holds where a lane has no source.
 pub(crate) const NO_LANE: u32 = u32::MAX;
+
+/// Where `mem_place`, `buffer_place` and `indexed_place` (prelude.hlsl)
+/// put a written dword, as their y: no region gives it, the first region,
+/// the second, out of range and not written, or out of range and
+/// straddling `num_records` bytes. lib.rs defines each as the `PLACE_`
+/// constant of its name.
+pub(crate) const PLACES: [(&str, usize); 5] = [
+    ("PLACE_NOT_GIVEN", 0),
+    ("PLACE_FIRST", 1),
+    ("PLACE_SECOND", 2),
+    ("PLACE_DROPPED", 3),
+    ("PLACE_STRADDLES", 4),
+];
 
 /// The refusals an indexed lane load's descriptor brings, numbered from 1
 /// in this order: `indexed_refusal` (prelude.hlsl) returns these numbers
@@ -353,6 +367,9 @@ pub(crate) struct Emitter<'a> {
     /// The VGPR a pixel's wave is launched with I in, J in the next, if
     /// any (`crate::LaneLaunch::barycentrics`).
     pub(crate) barycentrics: Option<u8>,
+    /// Whether the waves are given writable memory (`Wave64::writable`, a
+    /// compute program's): stores and atomics are lowered, not stopped.
+    pub(crate) writable: bool,
 }
 
 impl<'a> Emitter<'a> {
@@ -377,6 +394,7 @@ impl<'a> Emitter<'a> {
             samples: false,
             image_site: None,
             barycentrics: None,
+            writable: false,
         }
     }
 
@@ -388,6 +406,7 @@ impl<'a> Emitter<'a> {
             fetching: self.fetching,
             pixel_quads: self.pixel_quads,
             barycentrics: self.barycentrics,
+            writable: self.writable,
             ..Emitter::new(self.program, self.layout.lanes())
         }
     }
@@ -507,8 +526,12 @@ impl<'a> Emitter<'a> {
             return self.stop(refused(refusal));
         }
         let unlaunched = partial && runs_lanes(inst);
-        if let Some(refusal) = Wave64::refusal(inst).or_else(|| unlinked(base_name(inst.info.name)))
-        {
+        let refusal = if self.writable {
+            Wave64::writable_refusal(inst)
+        } else {
+            Wave64::refusal(inst)
+        };
+        if let Some(refusal) = refusal.or_else(|| unlinked(base_name(inst.info.name))) {
             self.stops_always(at, inst, next, successors);
             let stop = self.stop(refused(refusal));
             if !unlaunched {
@@ -540,7 +563,12 @@ impl<'a> Emitter<'a> {
             Encoding::Vintrp => self.interpolated(inst, name),
             Encoding::Exp => self.exported(inst),
             Encoding::Smem => scalar_load(inst, name),
-            Encoding::Mubuf | Encoding::Mtbuf => self.lane_load(inst, name),
+            Encoding::Mubuf | Encoding::Mtbuf => match LaneWrite::of(inst, name) {
+                // A write the refusal above let through: the wave's memory
+                // is writable.
+                Ok(write) => Some(self.lane_write(inst, &write)),
+                Err(_) => self.lane_load(inst, name),
+            },
             Encoding::Mimg => self.image_sample(at, inst, name),
             _ => None,
         };
@@ -833,6 +861,156 @@ impl<'a> Emitter<'a> {
             commit,
             refusals,
         })
+    }
+
+    /// A store or atomic in a wave given writable memory
+    /// (`anaconda_wave::store`): with a lane active, the descriptor's
+    /// refusals, then each active lane's dwords, lowest lane first, placed
+    /// as a load places them; the first that no region gives
+    /// ([`NOT_GIVEN`]), that straddles ([`STRADDLES`]), or that is out of
+    /// range in an atomic with `glc` ([`ATOMIC_RETURN`]) stops the wave
+    /// before anything is written. Then the lanes write in ascending
+    /// order, finding their places again, and an atomic with `glc`
+    /// returns each lane's dword as it was. The lane order is the
+    /// interpreter's choice, so the instruction is counted approximate.
+    // shortcut: counted for every write, not only where two lanes meet at
+    // a dword as the interpreter counts it; count in the state when a
+    // compute program's ShaderApproximate count needs to tell them apart.
+    fn lane_write(&mut self, inst: &Instruction, write: &LaneWrite) -> Body {
+        self.cost.lane_loops += 1;
+        self.approximate.push(inst.info.name);
+        let place = write.place;
+        let first = place.descriptor;
+        let offset = match place.offset_vgpr {
+            Some(reg) => format!("ld({}u + lane)", self.layout.vgpr(reg)),
+            None => "0u".to_string(),
+        };
+        let (descriptor, why, placed, mut refusals) = match place.index_vgpr {
+            None => (
+                format!("uint4 base = descriptor_base({first}u);\n"),
+                "(base.z == 0u ? 1u : 0u)".to_string(),
+                "buffer_place(base, at)".to_string(),
+                vec![DESCRIPTOR, NOT_GIVEN],
+            ),
+            Some(index) => (
+                String::new(),
+                format!("indexed_refusal({first}u)"),
+                format!(
+                    "indexed_place({first}u, ld({}u + lane), at)",
+                    self.layout.vgpr(index)
+                ),
+                [&INDEXED_REFUSALS[..], &[NOT_GIVEN, STRADDLES]].concat(),
+            ),
+        };
+        if write.returns {
+            refusals.push(ATOMIC_RETURN);
+        }
+        // Each refusal by its number, 0 for one this write cannot give.
+        let number = |refusal| {
+            (1..)
+                .zip(&refusals)
+                .find(|(_, r)| **r == refusal)
+                .map_or(0, |(n, _)| n)
+        };
+        let (not_given, straddles) = (number(NOT_GIVEN), number(STRADDLES));
+        let dropped = if write.returns {
+            number(ATOMIC_RETURN)
+        } else {
+            0
+        };
+        let placing = format!(
+            "uint2 offset = add_pair(uint2({offset}, 0u), {}u);\n",
+            place.offset
+        );
+        let check = format!(
+            "{placing}[loop] for (uint i = 0u; i < {}u; i++)\n{{\nuint2 at = add_pair(offset, i * DWORD_BYTES);\nuint2 place = {placed};\nuint refuse = place.y == PLACE_NOT_GIVEN ? {not_given}u : place.y == PLACE_STRADDLES ? {straddles}u : place.y == PLACE_DROPPED ? {dropped}u : 0u;\nif (refuse != 0u && refused == 0u)\n{{\nrefused = refuse;\n}}\n}}\n",
+            write.memory_dwords()
+        );
+        let exec = self.exec();
+        let compute = format!(
+            "uint2 exec = {exec};\n{descriptor}uint why = nonzero(exec) ? {why} : 0u;\nif (why != 0u)\n{{\nrefused = why;\n}}\nelse\n{}",
+            each_active_lane(&check)
+        );
+        let data = self.layout.vgpr(place.data);
+        let lane = match write.op {
+            WriteOp::Store => {
+                // The data VGPRs' slots, chosen by `i` from constants: a
+                // register's slots are not in order.
+                let slots: Vec<usize> = (0..write.data_dwords)
+                    .map(|i| self.layout.vgpr(place.data + i))
+                    .collect();
+                let mut slot = format!("{}u", slots[slots.len() - 1]);
+                for (i, at) in slots.iter().enumerate().rev().skip(1) {
+                    slot = format!("i == {i}u ? {at}u : {slot}");
+                }
+                format!(
+                    "{placing}[loop] for (uint i = 0u; i < {}u; i++)\n{{\nuint2 at = add_pair(offset, i * DWORD_BYTES);\nuint data = {slot};\nmemory_store({placed}, ld(data + lane));\n}}\n",
+                    write.data_dwords
+                )
+            }
+            WriteOp::Atomic(atomic) => {
+                let function = self.atomic_function(atomic);
+                let compare = match atomic.compare_dword() {
+                    Some(i) => format!("ld({}u + lane)", self.layout.vgpr(place.data + i)),
+                    None => "0u".to_string(),
+                };
+                format!(
+                    "{placing}uint2 at = offset;\nlane_result[lane] = {function}({placed}, ld({data}u + lane), {compare});\n"
+                )
+            }
+        };
+        let mut commit = each_active_lane(&lane);
+        if write.returns {
+            commit += &format!("write_lanes({data}u, exec);\n");
+        }
+        Body {
+            compute,
+            commit,
+            refusals,
+        }
+    }
+
+    /// The name of the function that runs `atomic` on the dword a place
+    /// names and gives the dword as it was, added to the program's tables
+    /// the first time an instruction needs it. It writes through
+    /// `RWByteAddressBuffer`'s atomics, whose signed minimum and maximum
+    /// are the forms given an `int` (lib.rs, WRITTEN_MEMORY).
+    fn atomic_function(&mut self, atomic: Atomic) -> String {
+        let (method, value, signed) = match atomic {
+            Atomic::Swap => ("InterlockedExchange", "value", false),
+            Atomic::CmpSwap => ("InterlockedCompareExchange", "compare, value", false),
+            Atomic::Add => ("InterlockedAdd", "value", false),
+            // Adding the negation is a wrapping subtraction.
+            Atomic::Sub => ("InterlockedAdd", "0u - value", false),
+            Atomic::Smin => ("InterlockedMin", "int(value)", true),
+            Atomic::Umin => ("InterlockedMin", "value", false),
+            Atomic::Smax => ("InterlockedMax", "int(value)", true),
+            Atomic::Umax => ("InterlockedMax", "value", false),
+            Atomic::And => ("InterlockedAnd", "value", false),
+            Atomic::Or => ("InterlockedOr", "value", false),
+            Atomic::Xor => ("InterlockedXor", "value", false),
+        };
+        let name = format!("memory_{}", format!("{atomic:?}").to_lowercase());
+        let declaration = format!("uint {name}(uint2 place, uint value, uint compare)");
+        if self.tables.contains(&declaration) {
+            return name;
+        }
+        let (old, given) = if signed {
+            ("int signed_old = 0;\n", "asuint(signed_old)")
+        } else {
+            ("uint old = 0u;\n", "old")
+        };
+        let out = if signed { "signed_old" } else { "old" };
+        let mut text = format!("\n{declaration}\n{{\n{old}");
+        for (region, buffer) in [("PLACE_FIRST", "memory"), ("PLACE_SECOND", "memory1")] {
+            let other = if region == "PLACE_FIRST" { "" } else { "else " };
+            text += &format!(
+                "{other}if (place.y == {region})\n{{\n{buffer}.{method}(place.x * DWORD_BYTES, {value}, {out});\n}}\n"
+            );
+        }
+        text += &format!("return {given};\n}}\n");
+        self.tables += &text;
+        name
     }
 
     /// A typed MUBUF or MTBUF load (`Wave64::typed_read`): with a lane

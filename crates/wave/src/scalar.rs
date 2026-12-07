@@ -3,12 +3,16 @@
 //! mask.
 
 use crate::access::{Register, DWORD_BITS, LOW_DWORD};
-use crate::{base_name, mesh, Flow, Refusal, Wave64, LANES, QUAD_LANES};
+use crate::{base_name, mesh, store, Flow, Refusal, Wave64, LANES, QUAD_LANES};
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{Hwreg, Instruction, Operand, Special, Value, MSG_GS_ALLOC_REQ};
 
 /// What `s_ff*` and `s_flbit*` give when no bit is found: -1.
 pub const NOT_FOUND: u64 = LOW_DWORD;
+
+/// The barrier among the waves of a group.
+const BARRIER: &str = "s_barrier";
+
 /// One quad's bits in a lane mask.
 const QUAD_BITS: u64 = (1 << QUAD_LANES) - 1;
 
@@ -549,6 +553,11 @@ impl Wave64 {
         inst: &Instruction,
         name: &str,
     ) -> Result<Flow, Refusal> {
+        // A wave that may write is one whose group could see its writes
+        // across the barrier (`Control::of`).
+        if name == BARRIER && self.writable {
+            return Err(store::SHARED_BARRIER);
+        }
         Ok(match Control::of(inst, name)? {
             Control::End => Flow::End,
             Control::Next => Flow::Next,
@@ -590,9 +599,10 @@ pub enum Condition {
 /// next instruction, as it runs the SOPP `s_waitcnt` (see [`Control::of`]).
 ///
 /// That is exact because nothing is ever outstanding: every memory access
-/// the interpreter runs (scalar and buffer loads, image samples, exports)
-/// has its whole effect in the instruction that makes it, and every LDS
-/// access and memory store is refused. So each counter is 0 whenever a
+/// the interpreter runs (scalar and buffer loads, buffer stores and
+/// atomics, image samples, exports) has its whole effect in the
+/// instruction that makes it, and every LDS access is refused. So each
+/// counter is 0 whenever a
 /// wait is reached, and a wait for any level its SDST operand and
 /// immediate name is met at once. The SDST operand is read, not written
 /// (ISA XML), so the wait changes no register.
@@ -628,9 +638,11 @@ impl Control {
     ///
     /// `s_barrier` goes on to the next instruction. That is exact only
     /// because a wave shares nothing with the other waves of its group:
-    /// every LDS read and write and every memory store is refused, so no
-    /// wave can see what another did before or after the barrier. The day
-    /// one of them runs, the barrier has to become a real one.
+    /// every LDS read and write is refused, and so is every memory store
+    /// and atomic but in a wave given writable memory, which refuses the
+    /// barrier instead ([`store::SHARED_BARRIER`]). So no wave can see
+    /// what another did before or after the barrier. The day a group's
+    /// waves share LDS or writes, the barrier has to become a real one.
     pub fn of(inst: &Instruction, name: &str) -> Result<Control, Refusal> {
         let when = match name {
             "s_endpgm" => return Ok(Control::End),
@@ -639,7 +651,7 @@ impl Control {
             // A prefetch is a hint about the code that follows: it changes
             // no register.
             // A barrier waits for nothing a wave can see (see above).
-            "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_barrier" => return Ok(Control::Next),
+            "s_nop" | "s_waitcnt" | "s_inst_prefetch" | BARRIER => return Ok(Control::Next),
             "s_sendmsg" if immediate(inst)? as u16 == MSG_GS_ALLOC_REQ => {
                 return Ok(Control::Alloc)
             }

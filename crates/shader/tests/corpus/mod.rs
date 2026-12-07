@@ -5,12 +5,14 @@
 //! from that file's source so the two stay one list: every opcode the
 //! interpreter runs, every modifier, and every word it refuses.
 
+pub mod compute;
 pub mod mesh;
 
 use anaconda_measure::{Hatch, HatchTally};
+use anaconda_rdna::{decode_wave, Wave};
 use anaconda_shader::{
-    lower, lower_fetching, lower_lane, lower_lane_fetching, lower_lane_with, memory_image,
-    LaneLaunch, Lowered, Region, Stop,
+    lower, lower_compute, lower_fetching, lower_lane, lower_lane_fetching, lower_lane_with,
+    memory_image, LaneLaunch, Lowered, Region, Stop,
 };
 use anaconda_wave::fetch::{Buffer, Fetch, Fetching, Format, Input, FLOAT_BYTES};
 use anaconda_wave::input::Param;
@@ -542,6 +544,122 @@ pub const FLOWS: &[&[u32]] = &[
         0x0000_0005,
         ENDPGM,
     ],
+    // Writes through a raw descriptor of the worlds' memory (that of
+    // READ_MEMORY), which stop in every form but a compute program's
+    // (compute replay plan C2): buffer_store_dwordx4 v[4:7] at
+    // v_and_b32 v1, 0x3f0, v0; then at v_and_b32 v1, 60, v2, so lanes
+    // meet at 16 dwords and their order decides, buffer_atomic_add v4
+    // glc, buffer_atomic_smax v5 offset:64 glc, buffer_load_dword v7
+    // offset:128 then buffer_atomic_cmpswap v[6:7] offset:128 glc (the
+    // first lane at a dword swaps), buffer_atomic_xor v8 offset:192.
+    &[
+        0xbe80_03ff,
+        0xffff_ff00,
+        0xbe81_03ff,
+        0x0001_0001,
+        0xbe82_03c1,
+        0xbe83_03ff,
+        0x1101_4fac,
+        0x3602_00ff,
+        0x0000_03f0,
+        0xe078_1000,
+        0x8000_0401,
+        0x3602_04bc,
+        0xe0c8_5000,
+        0x8000_0401,
+        0xe0dc_5040,
+        0x8000_0501,
+        0xe030_1080,
+        0x8000_0701,
+        0xe0c4_5080,
+        0x8000_0601,
+        0xe0ec_10c0,
+        0x8000_0801,
+        ENDPGM,
+    ],
+    // The other atomics through it, each returning, at v_and_b32 v1,
+    // 0x7c, v0: sub v2, umin v3 offset:128, umax v4 offset:256, smin v5
+    // offset:384, and v6 offset:512, or v7 offset:640, swap v8
+    // offset:768.
+    &[
+        0xbe80_03ff,
+        0xffff_ff00,
+        0xbe81_03ff,
+        0x0001_0001,
+        0xbe82_03c1,
+        0xbe83_03ff,
+        0x1101_4fac,
+        0x3602_00ff,
+        0x0000_007c,
+        0xe0cc_5000,
+        0x8000_0201,
+        0xe0d8_5080,
+        0x8000_0301,
+        0xe0e0_5100,
+        0x8000_0401,
+        0xe0d4_5180,
+        0x8000_0501,
+        0xe0e4_5200,
+        0x8000_0601,
+        0xe0e8_5280,
+        0x8000_0701,
+        0xe0c0_5300,
+        0x8000_0801,
+        ENDPGM,
+    ],
+    // Indexed writes through the structured descriptor of the indexed
+    // loads' flow (stride 16, 48 records, OOB_SELECT 0), index v_and_b32
+    // v1, 63, v0 and offset v_and_b32 v2, 28, v0: out-of-range dwords
+    // are dropped by buffer_store_dwordx2 v[4:5], v[1:2] idxen offen
+    // offset:4 and buffer_atomic_add v6, v1 idxen, and refused by
+    // buffer_atomic_add v7, v1 idxen glc; then buffer_store_dword v4, v1
+    // idxen through stride 32, 64 records, OOB_SELECT 1, whose records
+    // from 32 lie past the memory.
+    &[
+        0xbe80_03ff,
+        0xffff_ff00,
+        0xbe81_03ff,
+        0x0010_0001,
+        0xbe82_03b0,
+        0xbe83_03ff,
+        0x0101_4fac,
+        0x3602_00bf,
+        0x3604_009c,
+        0xe074_3004,
+        0x8000_0401,
+        0xe0c8_2000,
+        0x8000_0601,
+        0xe0c8_6000,
+        0x8000_0701,
+        0xbe81_03ff,
+        0x0020_0001,
+        0xbe82_03c0,
+        0xbe83_03ff,
+        0x1101_4fac,
+        0xe070_2000,
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // Raw writes through OOB_SELECT 3 (stride 0, 0x102 bytes): at
+    // v_and_b32 v2, 0x3fc, v0, a dword at 0x100 straddles the bound and
+    // is refused, those past it are dropped: buffer_store_dword v4 and
+    // buffer_atomic_or v5, v[1:2] idxen offen.
+    &[
+        0xbe80_03ff,
+        0xffff_ff00,
+        0xbe81_0381,
+        0xbe82_03ff,
+        0x0000_0102,
+        0xbe83_03ff,
+        0x3101_4fac,
+        0x3604_00ff,
+        0x0000_03fc,
+        0xe070_3000,
+        0x8000_0401,
+        0xe0e8_3000,
+        0x8000_0501,
+        ENDPGM,
+    ],
 ];
 
 /// Every program: each instruction of the interpreter's tests followed by
@@ -884,7 +1002,7 @@ pub const FIRST_EDGE_WORLD: usize = WORLDS.len() - EDGE_WORLDS;
 /// The memory every world is given: 256 dwords from an address whose low
 /// dword carries 0x100 bytes in, as the descriptor programs of [`FLOWS`]
 /// name it.
-fn memory() -> Memory {
+pub fn memory() -> Memory {
     Memory {
         base: 0x1_ffff_ff00,
         dwords: (0..256).map(scrambled).collect(),
@@ -947,6 +1065,94 @@ pub fn lone_worlds() -> Vec<Wave64> {
         .iter()
         .flat_map(|world| ALONE.map(|lane| world.alone(lane)));
     lanes.collect()
+}
+
+/// Whether `program`, run from dword 0 until a word does not decode, has
+/// an instruction a wave given writable memory runs or refuses otherwise
+/// than one whose memory is read-only: a store, an atomic, `s_barrier`.
+fn writes(program: &[u32]) -> bool {
+    let mut at = 0;
+    while let Ok((inst, dwords)) = decode_wave(program, at, Wave::Wave64) {
+        if Wave64::writable_refusal(&inst) != Wave64::refusal(&inst) {
+            return true;
+        }
+        at += dwords;
+    }
+    false
+}
+
+/// The programs of [`programs`] a compute program's lowering
+/// ([`lower_compute`]) runs otherwise than the other forms.
+pub fn writing_programs() -> Vec<Vec<u32>> {
+    programs().into_iter().filter(|p| writes(p)).collect()
+}
+
+/// The worlds as a compute program's waves: [`worlds`] given writable
+/// memory.
+pub fn writable_worlds() -> Vec<Wave64> {
+    let mut worlds = worlds();
+    for world in &mut worlds {
+        world.writable = true;
+    }
+    worlds
+}
+
+/// How the interpreter ends each of [`writing_programs`] on each writable
+/// world: at the end, or the refusal it stops for; and how many runs had
+/// the lane order decide a result. What the check compares the shader
+/// with.
+pub fn writing_outcomes() -> (Vec<Result<(), Refusal>>, u64) {
+    let mut outcomes = Vec::new();
+    let mut chosen = 0;
+    for program in writing_programs() {
+        for mut wave in writable_worlds() {
+            outcomes.push(match interpreted(&mut wave, &program, None) {
+                Ok(_) => Ok(()),
+                Err(Error::Refused { refusal, .. }) => Err(refusal),
+                Err(other) => panic!("{other}"),
+            });
+            chosen += u64::from(wave.lane_order_chosen != 0);
+        }
+    }
+    (outcomes, chosen)
+}
+
+/// A writing shader runner: runs a shader on one wave's state, with the
+/// memory image and the launch block given, the image bound writable,
+/// and gives the state and the image back.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub trait RunWriting: FnMut(&Lowered, &[u32], &[u32], &[u32]) -> (Vec<u32>, Vec<u32>) {}
+impl<F: FnMut(&Lowered, &[u32], &[u32], &[u32]) -> (Vec<u32>, Vec<u32>)> RunWriting for F {}
+
+/// Runs each of [`writing_programs`] lowered as a compute program
+/// ([`lower_compute`]) on each writable world, each world alone with its
+/// own copy of the memory, and compares the wave as [`check_all`] does
+/// and the memory dword for dword with the interpreter's.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn check_writing(mut run: impl RunWriting) {
+    let memory = memory();
+    let image = memory_image(&memory);
+    let region = Region::of(&memory);
+    for program in writing_programs() {
+        let lowered = lower_compute(&program, STEP_LIMIT);
+        for (index, world) in writable_worlds().into_iter().enumerate() {
+            let mut written = Vec::new();
+            let mut alone =
+                |lowered: &Lowered, before: &[u32], image: &[u32], launch: &[u32], _| {
+                    let (states, memory) = run(lowered, before, image, launch);
+                    written = memory;
+                    states
+                };
+            let world = std::slice::from_ref(&world);
+            check(&lowered, &program, world, &image, region, None, &mut alone);
+            let mut expected = world[0].clone();
+            let _ = interpreted(&mut expected, &program, None);
+            assert_eq!(
+                written, expected.memory.dwords,
+                "{program:#x?}, world {index}: memory"
+            );
+        }
+    }
 }
 
 /// `s_swappc_b64 s[4:5], s[4:5]`: the call a fetching vertex program

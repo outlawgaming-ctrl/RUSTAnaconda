@@ -70,8 +70,9 @@
 //! nothing.
 
 use crate::access::{first_sgpr, Register};
+use crate::store::LaneWrite;
 use crate::{Refusal, Wave64, LANES};
-use anaconda_rdna::{Instruction, Modifiers, Operand, Special, Value};
+use anaconda_rdna::{Buffer as BufferModifiers, Instruction, Modifiers, Operand, Special, Value};
 
 /// Bytes in a dword.
 pub const DWORD_BYTES: u64 = 4;
@@ -427,12 +428,28 @@ impl Memory {
     /// The dword at `address`, when it is dword-aligned and given. A
     /// 32-bit address (high half 0) is read as [`widened`] from the base.
     pub fn dword(&self, address: u64) -> Option<u32> {
+        self.dwords.get(self.index(address)?).copied()
+    }
+
+    /// Writes `value` to the dword at `address`, read as [`dword`]
+    /// reads it; `None`, writing nothing, when that dword is not given.
+    /// Whether a wave may write is the wave's (`Wave64::writable`).
+    ///
+    /// [`dword`]: Memory::dword
+    pub fn set_dword(&mut self, address: u64, value: u32) -> Option<()> {
+        let index = self.index(address)?;
+        *self.dwords.get_mut(index)? = value;
+        Some(())
+    }
+
+    /// The number of the dword at `address`, when it is dword-aligned and
+    /// at or after the base.
+    fn index(&self, address: u64) -> Option<usize> {
         let offset = widened(address, self.base).checked_sub(self.base)?;
         if offset % DWORD_BYTES != 0 {
             return None;
         }
-        let index = usize::try_from(offset / DWORD_BYTES).ok()?;
-        self.dwords.get(index).copied()
+        usize::try_from(offset / DWORD_BYTES).ok()
     }
 }
 
@@ -593,13 +610,23 @@ impl Indexed {
         self.base + u64::from(index) * u64::from(self.stride) + offset
     }
 
-    /// What an out-of-range dword `i`, at byte `offset`, reads: 0,
-    /// [`STRADDLES`] when it starts below `num_records` bytes (mode 3), or
-    /// else [`SELECTS_ONE`] when its channel select is 1.
-    pub fn out_of_range_dword(&self, offset: u64, i: u8) -> Result<u32, Refusal> {
+    /// The address of the dword at byte `offset` of record `index`, `None`
+    /// when it is out of range, or [`STRADDLES`] when it is out of range
+    /// but starts below `num_records` bytes (mode 3). A load and a write
+    /// both place a dword by this.
+    pub fn dword(&self, index: u32, offset: u64) -> Result<Option<u64>, Refusal> {
+        if !self.out_of_range(index, offset, DWORD_BYTES) {
+            return Ok(Some(self.address(index, offset)));
+        }
         if self.check == RangeCheck::Bytes && offset < u64::from(self.records) {
             return Err(STRADDLES);
         }
+        Ok(None)
+    }
+
+    /// What out-of-range dword `i` of a load reads: 0, or
+    /// [`SELECTS_ONE`] when its channel select is 1.
+    pub fn out_of_range_dword(&self, i: u8) -> Result<u32, Refusal> {
         match self.selects >> (u32::from(i) * SELECT_BITS) & SELECT_MASK {
             SELECT_ONE => Err(SELECTS_ONE),
             _ => Ok(0),
@@ -844,9 +871,58 @@ impl LaneLoad {
         let Modifiers::Buffer(m) = inst.modifiers else {
             return Err(Refusal::Opcode);
         };
+        let place = LanePlace::of(inst, &m, dwords, false)?;
+        let typed = match (typed, m.format) {
+            (false, _) => None,
+            (true, None) => Some(TypedFrom::Descriptor),
+            (true, Some(format)) => Some(TypedFrom::Instruction(Typed::of(u32::from(format))?)),
+        };
+        Ok(LaneLoad {
+            dst: place.data,
+            dwords,
+            index_vgpr: place.index_vgpr,
+            offset_vgpr: place.offset_vgpr,
+            descriptor: place.descriptor,
+            offset: place.offset,
+            typed,
+        })
+    }
+}
+
+/// What a lane buffer instruction's operands name: its data VGPRs and
+/// what each lane addresses. The loads and the writes
+/// ([`store`](crate::store)) both read it, so the two cannot differ on
+/// where an address lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LanePlace {
+    /// The first data VGPR: what a load writes, a store or an atomic
+    /// reads, and an atomic returns to.
+    pub data: u8,
+    /// The VGPR holding each lane's record index (`idxen`).
+    pub index_vgpr: Option<u8>,
+    /// The VGPR holding each lane's byte offset (`offen`).
+    pub offset_vgpr: Option<u8>,
+    /// The descriptor's first SGPR.
+    pub descriptor: usize,
+    /// The instruction's own byte offset, added to each lane's.
+    pub offset: u32,
+}
+
+impl LanePlace {
+    /// The place of MUBUF or MTBUF instruction `inst`, with modifiers `m`
+    /// and `dwords` data VGPRs, or why it is not run: neither `offen` nor
+    /// an index (`idxen`), `glc` unless `takes_glc` (an atomic's return),
+    /// the other cache and LDS modifiers, an SGPR offset (`soffset` other
+    /// than 0), and data that is not `dwords` VGPRs.
+    pub fn of(
+        inst: &Instruction,
+        m: &BufferModifiers,
+        dwords: u8,
+        takes_glc: bool,
+    ) -> Result<LanePlace, Refusal> {
         for (set, name) in [
             (!m.offen && !m.idxen, "offen"),
-            (m.glc, "glc"),
+            (m.glc && !takes_glc, "glc"),
             (m.slc, "slc"),
             (m.dlc, "dlc"),
             (m.lds, "lds"),
@@ -859,7 +935,7 @@ impl LaneLoad {
         let [data, address, base, soffset] = inst.operands.as_slice() else {
             return Err(Refusal::Operand);
         };
-        let Value::Vgpr { first: dst, count } = data.value else {
+        let Value::Vgpr { first: data, count } = data.value else {
             return Err(Refusal::Operand);
         };
         if count != dwords || soffset.value != Value::InlineInt(0) {
@@ -885,29 +961,27 @@ impl LaneLoad {
         if vaddrs != u8::from(m.offen) + u8::from(m.idxen) {
             return Err(Refusal::Operand);
         }
-        let descriptor = first_sgpr(first, misaligned)?;
-        let typed = match (typed, m.format) {
-            (false, _) => None,
-            (true, None) => Some(TypedFrom::Descriptor),
-            (true, Some(format)) => Some(TypedFrom::Instruction(Typed::of(u32::from(format))?)),
-        };
-        Ok(LaneLoad {
-            dst,
-            dwords,
+        Ok(LanePlace {
+            data,
             index_vgpr: m.idxen.then_some(vaddr),
             offset_vgpr: m.offen.then_some(vaddr + u8::from(m.idxen)),
-            descriptor,
+            descriptor: first_sgpr(first, misaligned)?,
             offset: u32::from(m.offset),
-            typed,
         })
     }
 }
 
 impl Wave64 {
-    /// A MUBUF or MTBUF instruction. With no lane active nothing is read,
+    /// A MUBUF or MTBUF instruction: a write ([`store`](crate::store)), or a
+    /// load. With no lane active a load reads nothing,
     /// the descriptor included; otherwise every active lane's dwords must
     /// be given before any is written, so a refused load writes nothing.
     pub(crate) fn lane_memory(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
+        match LaneWrite::of(inst, name) {
+            Ok(write) => return self.lane_write(&write),
+            Err(Refusal::Opcode) => {}
+            Err(refusal) => return Err(refusal),
+        }
         let load = LaneLoad::of(inst, name)?;
         if self.exec == 0 {
             return Ok(());
@@ -915,7 +989,7 @@ impl Wave64 {
         let words = std::array::from_fn(|i| self.sgprs[load.descriptor + i]);
         let exec = self.exec;
         let mut read = Vec::new();
-        let at = |wave: &Wave64, lane| wave.lane_offset(&load, lane);
+        let at = |wave: &Wave64, lane| wave.lane_offset(load.offset_vgpr, load.offset, lane);
         if let Some(from) = load.typed {
             read = self.typed_read(&load, from, words)?;
         } else if let Some(index_vgpr) = load.index_vgpr {
@@ -924,11 +998,9 @@ impl Wave64 {
                 let index = self.vgpr(index_vgpr, lane);
                 for i in 0..load.dwords {
                     let offset = at(self, lane) + u64::from(i) * DWORD_BYTES;
-                    let value = if buffer.out_of_range(index, offset, DWORD_BYTES) {
-                        buffer.out_of_range_dword(offset, i)?
-                    } else {
-                        let address = buffer.address(index, offset);
-                        self.memory.dword(address).ok_or(NOT_GIVEN)?
+                    let value = match buffer.dword(index, offset)? {
+                        None => buffer.out_of_range_dword(i)?,
+                        Some(address) => self.memory.dword(address).ok_or(NOT_GIVEN)?,
                     };
                     read.push((load.dst + i, lane, value));
                 }
@@ -949,11 +1021,11 @@ impl Wave64 {
         Ok(())
     }
 
-    /// Lane `lane`'s byte offset: its offset VGPR's, if any, plus the
-    /// instruction's.
-    fn lane_offset(&self, load: &LaneLoad, lane: usize) -> u64 {
-        let offset = load.offset_vgpr.map_or(0, |reg| self.vgpr(reg, lane));
-        u64::from(offset) + u64::from(load.offset)
+    /// Lane `lane`'s byte offset: offset VGPR `vgpr`'s, if any, plus the
+    /// instruction's `offset`.
+    pub(crate) fn lane_offset(&self, vgpr: Option<u8>, offset: u32, lane: usize) -> u64 {
+        let lanes = vgpr.map_or(0, |reg| self.vgpr(reg, lane));
+        u64::from(lanes) + u64::from(offset)
     }
 
     /// What a typed load writes, as (VGPR, lane, dword), for each active
@@ -982,7 +1054,7 @@ impl Wave64 {
         let bytes = typed.element_bytes();
         let mut read = Vec::new();
         for lane in (0..LANES).filter(|lane| self.exec >> lane & 1 == 1) {
-            let at = self.lane_offset(load, lane);
+            let at = self.lane_offset(load.offset_vgpr, load.offset, lane);
             let address = match place {
                 Ok((vgpr, buffer)) => buffer.element(self.vgpr(vgpr, lane), at, bytes)?,
                 Err(buffer) => Some(buffer.bytes_at(at, bytes)?),

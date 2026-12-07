@@ -1348,7 +1348,7 @@ impl Draw {
         // list.
         unsafe {
             for counter in &counters {
-                counter.zero(&list);
+                counter.fill(&list);
             }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.ClearRenderTargetView(rtv, &[CLEAR; CHANNELS], None);
@@ -1580,16 +1580,23 @@ impl Readback {
     }
 }
 
-/// A stage's `stops` buffer: zeroed before a draw and read back after it.
+/// A buffer a shader writes, filled before a run and read back after it:
+/// a stage's `stops` buffer, zeroed, or a compute program's memory.
 pub(super) struct Counter {
     pub(super) buffer: ID3D12Resource,
-    zeros: ID3D12Resource,
+    contents: ID3D12Resource,
     readback: ID3D12Resource,
     slots: usize,
 }
 
 impl Counter {
     pub(super) fn new(device: &ID3D12Device, slots: usize) -> Counter {
+        Counter::filled(device, &vec![0; slots])
+    }
+
+    /// A buffer that [`fill`](Counter::fill) fills with `dwords`.
+    pub(super) fn filled(device: &ID3D12Device, dwords: &[u32]) -> Counter {
+        let slots = dwords.len();
         let bytes = (slots * 4) as u64;
         let mut desc = buffer_desc(bytes);
         desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -1602,7 +1609,7 @@ impl Counter {
                 None,
             )
             .unwrap(),
-            zeros: uploaded(device, &vec![0; slots]),
+            contents: uploaded(device, dwords),
             readback: committed(
                 device,
                 D3D12_HEAP_TYPE_READBACK,
@@ -1615,9 +1622,10 @@ impl Counter {
         }
     }
 
-    /// Records zeroing the buffer and readying it for the draw.
-    pub(super) unsafe fn zero(&self, list: &ID3D12GraphicsCommandList) {
-        list.CopyResource(&self.buffer, &self.zeros);
+    /// Records filling the buffer with what it was made with and readying
+    /// it for the run.
+    pub(super) unsafe fn fill(&self, list: &ID3D12GraphicsCommandList) {
+        list.CopyResource(&self.buffer, &self.contents);
         list.ResourceBarrier(&[transition(
             &self.buffer,
             D3D12_RESOURCE_STATE_COPY_DEST,

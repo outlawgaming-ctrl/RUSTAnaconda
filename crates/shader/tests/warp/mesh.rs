@@ -311,7 +311,7 @@ impl MeshDraw {
         // list.
         unsafe {
             for counter in &counters {
-                counter.zero(&list);
+                counter.fill(&list);
             }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.ClearRenderTargetView(rtv, &[CLEAR; CHANNELS], None);

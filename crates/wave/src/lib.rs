@@ -43,9 +43,11 @@
 //! few more cases are refused by value.
 //! The other float opcodes (the legacy ones, the transcendentals,
 //! `v_cmp_class_f32`, half and double floats), the omod modifier, 16- and
-//! 64-bit vector operations, memory other than a scalar buffer load and
+//! 64-bit vector operations, memory other than a scalar buffer load,
 //! the lane loads `buffer_load_dword` to `x4` and the typed
-//! `buffer_load_format_*` and `tbuffer_load_format_*` ([`memory`]) and a
+//! `buffer_load_format_*` and `tbuffer_load_format_*` ([`memory`]), the
+//! stores `buffer_store_dword` to `x4` and the 32-bit buffer atomics in a
+//! wave given writable memory ([`store`]) and a
 //! point- or bilinear-filtered `image_sample` of a 2D image the wave is given
 //! ([`image`]), and SDWA are refused for now.
 //!
@@ -55,13 +57,14 @@
 //!
 //! The rules it runs by are public ([`access`], [`scalar`], [`vector`],
 //! [`float`], [`lanes`], [`input`], [`export`], [`memory`], [`launch`],
-//! [`jump`], [`mesh`]): what an operand names, the opcode tables and the lane a
+//! [`jump`], [`mesh`], [`store`], [`compute`]): what an operand names, the opcode tables and the lane a
 //! cross-lane operation reads. `anaconda-shader` lowers by them, so the
 //! shaders and their reference cannot come to differ on a rule.
 
 #![deny(missing_docs)]
 
 pub mod access;
+pub mod compute;
 mod error;
 pub mod export;
 pub mod fetch;
@@ -74,6 +77,7 @@ pub mod launch;
 pub mod memory;
 pub mod mesh;
 pub mod scalar;
+pub mod store;
 pub mod vector;
 
 #[cfg(test)]
@@ -135,6 +139,13 @@ pub struct Wave64 {
     pub exports: BTreeMap<u8, export::Exported>,
     /// The memory the wave reads (see [`memory`]).
     pub memory: memory::Memory,
+    /// Whether the wave may write its memory: a compute wave's may, and
+    /// runs stores and atomics ([`store`]); every other wave's memory is
+    /// read-only.
+    pub writable: bool,
+    /// Instructions whose result the lane order decided: two active
+    /// lanes wrote one dword ([`store`]). An approximation, counted.
+    pub lane_order_chosen: u64,
     /// How many lanes the wave was launched with, from lane 0: all 64, or
     /// fewer for the wave of a draw's one vertex or pixel (see [`launch`]).
     pub launched: usize,
@@ -248,6 +259,8 @@ impl Wave64 {
             attributes: BTreeMap::new(),
             exports: BTreeMap::new(),
             memory: memory::Memory::default(),
+            writable: false,
+            lane_order_chosen: 0,
             launched: LANES,
             pixel_quads: false,
             image: None,
@@ -390,6 +403,7 @@ impl Wave64 {
     /// [`input::NOT_THE_PRIM_MASK`], [`export::REPEATED`],
     /// [`mesh::SECOND_ALLOC`],
     /// [`memory::DESCRIPTOR`], [`memory::LOAD_POINTER`], [`memory::NOT_GIVEN`],
+    /// a write's [`store::ATOMIC_RETURN`], [`store::SHARED_BARRIER`],
     /// [`jump::CODE_NOT_GIVEN`], [`scalar::FIELD_WIDTH`], and an image
     /// sample's [`image::SAMPLER_FORM`], [`image::NOT_GIVEN`],
     /// [`image::TEXTURE_FORM`], [`launch::LOD_FROM_QUAD`] and
@@ -408,16 +422,41 @@ impl Wave64 {
     /// program's entries, and a wave meets it only where a jump's target
     /// is looked up.
     pub fn refusal(inst: &Instruction) -> Option<Refusal> {
+        Wave64::refusal_in(inst, false)
+    }
+
+    /// As [`refusal`](Wave64::refusal), in a wave given writable memory
+    /// ([`Wave64::writable`], a compute wave's): a store or atomic is run,
+    /// not refused [`store::READ_ONLY`], and `s_barrier` is refused
+    /// [`store::SHARED_BARRIER`] whatever the wave holds.
+    pub fn writable_refusal(inst: &Instruction) -> Option<Refusal> {
+        Wave64::refusal_in(inst, true)
+    }
+
+    /// The refusal `inst` gets in a new wave whose memory is `writable`
+    /// or read-only.
+    fn refusal_in(inst: &Instruction, writable: bool) -> Option<Refusal> {
         match inst.encoding {
             // A scalar load reads its descriptor or pointer whatever EXEC holds.
             Encoding::Smem => memory::ScalarLoad::of(inst, base_name(inst.info.name)).err(),
-            // So does a lane load with a lane active.
+            // So does a lane load with a lane active. A write in a wave
+            // whose memory is read-only is refused.
             Encoding::Mubuf | Encoding::Mtbuf => {
-                memory::LaneLoad::of(inst, base_name(inst.info.name)).err()
+                let name = base_name(inst.info.name);
+                match store::LaneWrite::of(inst, name) {
+                    Ok(_) if writable => None,
+                    Ok(_) => Some(store::READ_ONLY),
+                    Err(Refusal::Opcode) => memory::LaneLoad::of(inst, name).err(),
+                    Err(refusal) => Some(refusal),
+                }
             }
             // So does an image sample.
             Encoding::Mimg => image::ImageSample::of(inst, base_name(inst.info.name)).err(),
-            _ => Wave64::new().execute(inst).err(),
+            _ => {
+                let mut wave = Wave64::new();
+                wave.writable = writable;
+                wave.execute(inst).err()
+            }
         }
     }
 
