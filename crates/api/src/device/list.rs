@@ -1504,7 +1504,7 @@ pub(super) fn indirect_argument(
 /// [`indirect_argument`] for an indirect mesh dispatch: its buffer is
 /// noted for the compute root tables' log, and the first
 /// [`MESH_ARGUMENTS_LOGGED`] are logged with what they hold now and their
-/// mark.
+/// mark, then those not [0, 0, 0] up to [`NONZERO_MESH_ARGUMENTS_LOGGED`].
 pub(super) fn mesh_argument(arguments: u64, offset: u64) -> Option<Argument> {
     let (argument, resource) = indirect_argument(arguments, offset)?;
     super::write_targets().add_mesh_arguments(resource.address, resource.width());

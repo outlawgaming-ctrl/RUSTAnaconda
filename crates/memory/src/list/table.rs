@@ -17,11 +17,12 @@
 //! candidate for the pass that writes them. The read is unordered with the
 //! title's own writes: evidence only, never a dispatch's input.
 //!
-//! The tables of every direct dispatch under a program whose entry was
-//! made are read the same way ([`made_dispatches`]): a host-made view's
-//! record in a slot the program names is where the dispatch's buffers are
-//! found (compute replay plan D). Those reads are a dispatch's input: the
-//! title wrote its tables when it recorded the list, before the execute.
+//! The tables of every dispatch, direct or indirect, under a program whose
+//! entry was made are read the same way ([`made_dispatches`]): a host-made
+//! view's record in a slot the program names is where the dispatch's
+//! buffers are found (compute replay plan D). Those reads are a
+//! dispatch's input: the title wrote its tables when it recorded the list,
+//! before the execute.
 
 use super::replay::{may_be_shown, FirstDispatches, FirstMeshIndirects};
 use super::view::DESCRIPTOR_BYTES;
@@ -263,17 +264,22 @@ pub fn logged_dispatches(commands: &[Command], first: &mut FirstDispatches) -> V
     taken
 }
 
-/// Each direct dispatch in `commands` under a compute program whose entry
-/// was made ([`ComputeForm::Waves`]), by command index, with the compute
-/// root tables bound for it: the host finds the buffers its program's
-/// slots name in them (compute replay plan D). Indirect ones are refused
-/// before their tables are looked at.
+/// Each dispatch in `commands`, direct or indirect, under a compute program
+/// whose entry was made ([`ComputeForm::Waves`]), by command index, with
+/// the compute root tables bound for it: the host finds the buffers its
+/// program's slots name in them (compute replay plan D). An indirect one
+/// may be made once its counts are read (compute replay plan C7), so its
+/// tables are read too.
 pub fn made_dispatches(commands: &[Command]) -> Vec<(usize, BTreeMap<u32, u64>)> {
     let mut bound = Bound::default();
     let mut taken = Vec::new();
     for (index, &command) in commands.iter().enumerate() {
         let made = bound.compute.is_some_and(|c| c.form == ComputeForm::Waves);
-        if made && matches!(command, Command::Dispatch { .. }) {
+        let dispatch = matches!(
+            command,
+            Command::Dispatch { .. } | Command::DispatchIndirect { .. }
+        );
+        if made && dispatch {
             taken.push((index, bound.compute_tables.clone()));
         }
         bound.apply(command);
@@ -534,7 +540,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tables_of_each_direct_dispatch_of_a_made_program_are_taken() {
+    fn the_tables_of_each_dispatch_of_a_made_program_are_taken() {
         use crate::list::{ComputeForm, ComputePipeline};
         let under = |form| Command::ComputePipeline(ComputePipeline { program: 3, form });
         let table = Command::ComputeRootTable {
@@ -551,14 +557,19 @@ mod tests {
             under(ComputeForm::Undescribed),
             table,
             direct,
+            indirect,
             under(ComputeForm::Waves),
             direct,
             indirect,
             under(ComputeForm::GroupShared),
             direct,
+            indirect,
         ];
+        // An indirect one is taken as a direct one is: its counts are read
+        // later, and it may be made (compute replay plan C7).
+        let tables = BTreeMap::from([(0, 0x2_0000_0100)]);
         let taken = made_dispatches(&commands);
-        assert_eq!(taken, [(5, BTreeMap::from([(0, 0x2_0000_0100)]))]);
+        assert_eq!(taken, [(6, tables.clone()), (7, tables)]);
         assert_eq!(made_dispatches(&[]), []);
     }
 }

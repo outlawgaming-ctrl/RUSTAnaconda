@@ -2671,8 +2671,9 @@ compute, and drawn from what the waves exported.
    view's record goes into the descriptor with a writable tag, as slot
    70's does (`BufferView::unordered`), counting `GraphicsNotServed`; an
    unserved call's view line adds the description's ten dwords. The
-   execute reads the tables of every direct dispatch of a made program;
-   the resolver takes the records in the slots the program's rows name
+   execute reads the tables of every dispatch of a made program, direct
+   or indirect (an indirect one may be made once replay reads its counts,
+   C7); the resolver takes the records in the slots the program's rows name
    (`dispatch_buffers`) and binds the region holding those buffers that
    the table's region does not as region 1, with the same transitions
    and UAV barrier. A named slot holding no record refuses the dispatch

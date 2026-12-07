@@ -331,9 +331,10 @@ static ROOT_SIGNATURES_SAID: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 /// title's GPU work. Read after the mesh counts, which decide which mesh
 /// dispatches are logged.
 ///
-/// The tables of every direct dispatch of a program whose entry was made
-/// are read too, once each with the logged ones: the host binds the
-/// buffers its program's slots name from them (compute replay plan D).
+/// The tables of every dispatch, direct or indirect, of a program whose
+/// entry was made are read too, once each with the logged ones: the host
+/// binds the buffers its program's slots name from them (compute replay
+/// plan D).
 fn read_dispatch_tables(recording: &mut Recording) {
     let taken = {
         let mut first = TABLES_READ.lock().unwrap_or_else(PoisonError::into_inner);
