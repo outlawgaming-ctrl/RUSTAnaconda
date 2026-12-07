@@ -23,8 +23,8 @@
 //! binds ([`Bindings`], decoded as a draw's is) and its groups
 //! (docs/shader-draw-form.md §12.4 step 4). It is counted with the draws,
 //! and refused by name under no mesh pipeline ([`Unresolved::MeshNotBound`]),
-//! under one whose entries were not made ([`Unresolved::MeshDispatch`], as
-//! every indirect mesh dispatch is), and with groups in y or z
+//! under one whose entries were not made ([`Unresolved::MeshUndescribed`]),
+//! indirect ([`Unresolved::MeshIndirect`]), and with groups in y or z
 //! ([`Unresolved::MeshGroups`]). A draw call under a mesh pipeline is
 //! refused ([`Unresolved::MeshPipeline`]). A draw under
 //! the console's rectangle list is handed to the host as a triangle list,
@@ -218,11 +218,18 @@ pub enum Unresolved {
     /// wrote for it (`list::resolve::image_address`,
     /// `list::shader_view::sampled`; logged once a description with why).
     Image,
-    /// A mesh dispatch the host does not make (docs/shader-draw-form.md
-    /// §12.4): an indirect one (slot 61 with a mesh argument), whose group
-    /// count the GPU may write, or one under a mesh pipeline whose draw
-    /// entries were not made ([`Command::MeshPipeline`]).
+    /// A direct mesh dispatch under a described mesh pipeline that the
+    /// host does not make (docs/shader-draw-form.md §12.4): its pipeline's
+    /// facts carry no mesh, it has no passes, or the resolver makes no
+    /// mesh draws.
     MeshDispatch,
+    /// An indirect mesh dispatch (slot 61 with a mesh argument), whose
+    /// group count the GPU may write (§12.4 step 6).
+    MeshIndirect,
+    /// A mesh dispatch under a mesh pipeline whose draw entries were not
+    /// made ([`Command::MeshPipeline`]): no pixel shader, or an entry
+    /// refused (logged once a pipeline).
+    MeshUndescribed,
     /// A draw (slot 12 or 13) while a mesh pipeline is bound: how the
     /// console draws a pipeline whose vertex stage is its primitive shader
     /// for a draw call is not established (docs/shader-draw-form.md §12).
@@ -278,6 +285,8 @@ impl Unresolved {
         Unresolved::FetchRegion,
         Unresolved::Image,
         Unresolved::MeshDispatch,
+        Unresolved::MeshIndirect,
+        Unresolved::MeshUndescribed,
         Unresolved::MeshPipeline,
         Unresolved::MeshNotBound,
         Unresolved::MeshGroups,
@@ -753,7 +762,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                     executed.count_draw(made);
                 }
                 Command::DispatchMeshIndirect { .. } => {
-                    executed.draws_refused.add(Unresolved::MeshDispatch)
+                    executed.draws_refused.add(Unresolved::MeshIndirect)
                 }
                 Command::Draw { .. } | Command::DrawIndexed { .. } if bound.mesh => {
                     executed.draws_refused.add(Unresolved::MeshPipeline)
@@ -983,7 +992,7 @@ fn decode_draw(
 /// `bound` holds in `recording` (docs/shader-draw-form.md §12.4 step 4),
 /// or the first reason it cannot be decoded: no mesh pipeline bound
 /// ([`Unresolved::MeshNotBound`]), one whose entries were not made
-/// ([`Unresolved::MeshDispatch`]), groups in y or z
+/// ([`Unresolved::MeshUndescribed`]), groups in y or z
 /// ([`Unresolved::MeshGroups`]), the state's ([`draw_refusal`], whose
 /// start instance rule does not apply), what it binds
 /// ([`decode_bindings`]), with, where a draw's topology is checked, a
@@ -997,7 +1006,7 @@ fn decode_mesh(
     if !bound.mesh {
         return Err(Unresolved::MeshNotBound);
     }
-    let pipeline = bound.pipeline.ok_or(Unresolved::MeshDispatch)?;
+    let pipeline = bound.pipeline.ok_or(Unresolved::MeshUndescribed)?;
     if (y, z) != (1, 1) {
         return Err(Unresolved::MeshGroups);
     }
@@ -2496,7 +2505,8 @@ mod tests {
         r.push(DRAW);
         let mut host = Fake::default();
         let executed = replay(&[&r], &mut host);
-        assert_eq!(executed.draws_refused.of(Unresolved::MeshDispatch), 2);
+        assert_eq!(executed.draws_refused.of(Unresolved::MeshUndescribed), 1);
+        assert_eq!(executed.draws_refused.of(Unresolved::MeshIndirect), 1);
         assert_eq!(
             executed.draws_refused.of(Unresolved::MeshPipeline),
             2,
@@ -2587,7 +2597,7 @@ mod tests {
         // A mesh pipeline whose entries were not made, over its groups.
         assert_eq!(
             refused(vec![Command::MeshPipeline, mesh(4, 2, 1)]),
-            Unresolved::MeshDispatch
+            Unresolved::MeshUndescribed
         );
         // Groups in y or z, over the state.
         for (y, z) in [(2, 1), (1, 2)] {
