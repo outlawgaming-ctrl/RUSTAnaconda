@@ -272,6 +272,16 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   count is masked, which bits a byte is, or where `s_bfe_u32`'s second
   source holds the offset and the width: those are from the guide below.
   No text or table of the file is copied into this repository.
+- Use, for the first integer batch (`vector.rs`, `prelude.hlsl`): the
+  descriptions of `V_MIN_U32`, `V_MAX_U32`, `V_MIN_I32`, `V_MAX_I32`,
+  `V_MIN3_*`, `V_MAX3_*`, `V_FFBH_U32`, `V_FFBL_B32`, `V_FFBH_I32`,
+  `V_LSHL_OR_B32`, `V_ADD_LSHL_U32`, `V_XAD_U32`, `V_OR3_B32`,
+  `V_AND_OR_B32`, `V_ADD3_U32`, `V_MAD_U32_U24`, `V_MAD_I32_I24`,
+  `V_BFE_U32`, `V_BFE_I32` and `V_PERM_B32` were read as the rule of each
+  (which source holds which bytes of the permute; -1 when a bit search
+  finds nothing). Where a description gives no rule, the interpreter's
+  choice is its own and not checked on hardware: `V_BFE_I32` with a field
+  that runs past bit 31 fills from bit 31.
 - Use, for the provenance pass of `crates/shader` (`provenance.rs`): the
   value of `HW_REG_MODE` in the SIMM16 ID field (1); that
   `S_SETREG_IMM32_B32` writes the low bits of its literal; which scalar
