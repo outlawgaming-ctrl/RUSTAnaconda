@@ -50,19 +50,19 @@ pub const MAX_VERTICES: u32 = GROUP_THREADS as u32;
 pub const MAX_PRIMITIVES: u32 = GROUP_THREADS as u32;
 /// Where the request's primitive count starts in M0; the vertex count is
 /// the bits below it.
-const ALLOC_PRIMITIVES_SHIFT: u32 = 12;
+pub const ALLOC_PRIMITIVES_SHIFT: u32 = 12;
 /// The request's vertex count bits.
-const ALLOC_VERTICES_MASK: u32 = (1 << ALLOC_PRIMITIVES_SHIFT) - 1;
+pub const ALLOC_VERTICES_MASK: u32 = (1 << ALLOC_PRIMITIVES_SHIFT) - 1;
 
 /// A primitive export's bit that makes it a null primitive.
-const NULL_PRIMITIVE: u32 = 1 << 31;
+pub const NULL_PRIMITIVE: u32 = 1 << 31;
 /// Where each of a primitive's three vertex numbers starts.
-const CORNER_SHIFTS: [u32; 3] = [0, 10, 20];
+pub const CORNER_SHIFTS: [u32; 3] = [0, 10, 20];
 /// Bits of a vertex number.
-const CORNER_BITS: u32 = 9;
+pub const CORNER_BITS: u32 = 9;
 /// The bits between and above the vertex numbers (the edge flags at 9,
 /// 19 and 29, and bit 30), refused until a shader is seen to set them.
-const UNSEEN_PRIMITIVE_BITS: u32 = 1 << 9 | 1 << 19 | 1 << 29 | 1 << 30;
+pub const UNSEEN_PRIMITIVE_BITS: u32 = 1 << 9 | 1 << 19 | 1 << 29 | 1 << 30;
 
 /// What [`assemble`] gives a group whose first wave made no allocation
 /// request.

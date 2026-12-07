@@ -1140,11 +1140,14 @@ method is proven.
   the view at its plan's slot (vertex fetch 7b), then the sampled image's
   header at `LAUNCH_IMAGE`, then the second memory region's header at
   `LAUNCH_REGION1`, shaped as the first's (all zero with none; after the
-  image header so no earlier offset moved), then at
+  image header so no earlier offset moved), then at `LAUNCH_MESH_GROUP`
+  the first group of a mesh pass (§12.4 step 3; 0 for every other draw,
+  `Layout::mesh_launch` sets it), then at
   `LAUNCH_SITES` the given bits of the
   program's scalar-load sites, one bit a site and 32 to a dword, then each
   site's dwords in site order (shader resources plan D1). No program has
-  sites yet, so today the tail is the four headers alone. Which root
+  sites yet, so today the tail is the four headers and the mesh group
+  alone. Which root
   argument feeds which SGPR is data on `Launch`, read from the stage
   record's user-SGPR table (step 8). A draw whose launch is filled in
   part by assumption (today the primitive mask's SGPR) counts
@@ -2159,7 +2162,7 @@ bilinear when the footprint is isotropic), wrap or clamp per axis.
 
 ## 12. Mesh shaders: the primitive shader record
 
-Status: design, with step 1 built. [design.md](design.md) §3 and §5 step 5.
+Status: design, with steps 1 to 3 built. [design.md](design.md) §3 and §5 step 5.
 
 ### 12.1 What the code is
 
@@ -2247,8 +2250,29 @@ compute, and drawn from what the waves exported.
    (step 4), its first caller outside tests. Proof: compiled and unit
    tested; the corpus program is compared lane by lane on WARP in CI. Not
    run in the game.
-3. The compute entry and the fixed vertex entry, checked on WARP against
-   the interpreter on a hand-written mesh-shaped program.
+3. Built. `Lowered::mesh_waves` is the compute entry of a wave-form
+   lowering, with the wave form's bindings: thread `x` runs wave `x % 2`
+   of group `LAUNCH_MESH_GROUP + x / 2` (a new launch tail dword, set by
+   `Layout::mesh_launch`), its state from the launch block's head, then
+   EXEC, `s3` and `v5` as `mesh::launch` sets them, by its constants.
+   `mesh::assembly` is the fixed vertex entry, drawn
+   `DrawInstanced(GROUP_VERTICES, groups)`: it reads the waves at t4
+   (`WAVES_REGISTER`), follows `mesh::assemble` rule for rule and in its
+   order, and hands on the `Vertex` a vertex entry does. A stopped wave
+   counts in the vertex `stops` slots as a stopped lane does; each group
+   refusal, and a wave the pass did not run, has a named slot after the
+   program's reasons (`mesh_stop_names`). `container::mesh_entry` makes a
+   primitive shader's `DrawEntry` (`PRIMITIVE_STAGE`, 8): `hlsl` the
+   assembly entry, `mesh` the compute entry and its wave size; the pixel
+   entry is made from what it hands on, as for a vertex entry. Each
+   group's refusal check walks its primitives in every host vertex: exact,
+   and its cost is the host pass's to measure (step 4). Proof: compiled
+   and unit tested (text tests of both entries, seen failing with a
+   rule or the thread number's fill removed; the corpus's mesh-shaped program checked against
+   the interpreter and `mesh::assemble`); the WARP tests, a two-group pass
+   compared wave by wave with `mesh::launch` and the interpreter and its
+   draw compared with `mesh::assemble`'s triangles, type-checked for a
+   Windows target and run in Windows CI only. Not run in the game.
 4. The host pass: compute pipeline, waves buffer, barriers, the replay's
    mesh draw.
 5. Instructions the title's mesh shaders use that the interpreter does not

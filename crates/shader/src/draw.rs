@@ -176,6 +176,9 @@ pub struct ColourTarget {
 pub enum DrawError {
     /// The program was lowered for a wave of more than one lane.
     NotOneLane(usize),
+    /// A mesh shader's program was lowered for a wave of fewer than 64
+    /// lanes: a mesh group's waves are launched whole.
+    NotWholeWave(usize),
     /// The program hands on more parameters than the vertex stage can.
     TooManyParameters(usize),
     /// The program reads an attribute the linkage does not link, or links
@@ -205,6 +208,9 @@ impl fmt::Display for DrawError {
         match self {
             DrawError::NotOneLane(lanes) => {
                 write!(f, "a draw runs a wave of one lane, not {lanes}")
+            }
+            DrawError::NotWholeWave(lanes) => {
+                write!(f, "a mesh group runs waves of 64 lanes, not {lanes}")
             }
             DrawError::TooManyParameters(n) => {
                 write!(
@@ -237,14 +243,14 @@ impl std::error::Error for DrawError {}
 
 /// The slot of the `stops` buffer that counts lanes stopped by the step
 /// limit.
-const STEP_LIMIT_SLOT: usize = 0;
+pub(crate) const STEP_LIMIT_SLOT: usize = 0;
 /// The slot that counts lanes that ran to the end but whose exports have
 /// no meaning in the stage (what `export::meaning` refuses, an export to a
 /// target the stage has no output for, or none where it needs one).
 const NO_MEANING_SLOT: usize = 1;
 /// The slot of the first of the program's stop reasons
 /// ([`Lowered::stops`]), the others following in order.
-const FIRST_REASON_SLOT: usize = 2;
+pub(crate) const FIRST_REASON_SLOT: usize = 2;
 
 /// Dwords of a draw entry's `stops` buffer for a program of `reasons` stop
 /// reasons: one per [`DrawStop`] it can give.
@@ -489,7 +495,7 @@ return format == FORMAT_AR32 ? float4(value.x, 0.0f, 0.0f, value.y) : value;
 ";
 
 /// The export slots of the program by kind, with their first dwords.
-fn exports(lowered: &Lowered, kind: Kind) -> Vec<(u8, usize)> {
+pub(crate) fn exports(lowered: &Lowered, kind: Kind) -> Vec<(u8, usize)> {
     let placed = lowered.layout.placed();
     let slots = placed.filter_map(|(slot, first)| match slot {
         Slot::Export(target) if Kind::of(target) == Some(kind) => Some((target, first)),
@@ -502,7 +508,10 @@ fn exports(lowered: &Lowered, kind: Kind) -> Vec<(u8, usize)> {
 /// position, then each parameter by number, so that the host matches them
 /// register for register; with a `setup`, then each P10 and P20 it reads
 /// and the barycentrics, which the host interpolates.
-fn stage_fields<'a>(parameters: impl IntoIterator<Item = &'a u8>, setup: Option<&Setup>) -> String {
+pub(crate) fn stage_fields<'a>(
+    parameters: impl IntoIterator<Item = &'a u8>,
+    setup: Option<&Setup>,
+) -> String {
     let mut text = String::from("float4 position : SV_Position;\n");
     for n in parameters {
         let _ = writeln!(text, "nointerpolation uint4 param{n} : PARAM{n};");

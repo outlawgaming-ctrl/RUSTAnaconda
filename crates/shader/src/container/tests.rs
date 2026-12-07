@@ -1402,3 +1402,46 @@ fn the_draw_line_says_whether_the_vertex_entry_fetches() {
     };
     assert_eq!(fetch_said(&Some(Ok(plan))), "; fetches");
 }
+
+#[test]
+fn a_primitive_shader_gets_a_mesh_entry_and_any_other_stage_none() {
+    // exp pos0 v1, v2, v3, v0 done; exp param2 v4, off, off, off.
+    let program = [0xf800_08cf, 0x0003_0201, 0xf800_0221, 0x0000_0004, ENDPGM];
+    let code = code(&program);
+    let (record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
+    let primitive = container_of(&fssm_with(&[PRIMITIVE_STAGE], &record, &code, &tail));
+    let (made, handed_on) = mesh_entry(&primitive);
+    let made = made.unwrap();
+    let lowered = lower(&program, REPORT_STEP_LIMIT);
+    assert_eq!(handed_on, Some(vec![2]));
+    assert_eq!(made.handed_on, [2]);
+    assert_eq!(made.hlsl, crate::assembly(&lowered).unwrap());
+    let mesh = made.mesh.as_ref().unwrap();
+    assert_eq!(mesh.waves_hlsl, lowered.mesh_waves().unwrap());
+    assert_eq!(mesh.wave_dwords, lowered.layout.wave_dwords());
+    assert_eq!(made.stops, lowered.stops());
+    assert_eq!(made.stop_names, crate::mesh_stop_names(lowered.stops()));
+    assert_eq!(made.stop_slots(), made.stop_names.len());
+    assert!(made.stop_slots() > crate::draw::stop_slots(made.stops.len()));
+    let launch = read(&primitive).unwrap().evidence.launch_sgprs();
+    assert!(launch.is_ok());
+    assert_eq!(made.user_sgprs, launch);
+    assert_eq!(
+        (made.inputs, made.fetch, made.setup),
+        (Ok(None), None, None)
+    );
+
+    // A vertex shader's container is not a mesh shader's.
+    let vertex = container_of(&fssm_with(&[VERTEX_SLOT], &record, &code, &tail));
+    let (refused, handed_on) = mesh_entry(&vertex);
+    assert_eq!(
+        refused,
+        Err("not made: hardware stage 4, not the primitive stage 8".to_string())
+    );
+    assert_eq!(handed_on, None);
+    let (not_read, handed_on) = mesh_entry(b"DXBC");
+    assert!(not_read.unwrap_err().starts_with("not read: "));
+    assert_eq!(handed_on, None);
+    let (vertex, _) = vertex_entry(&vertex, None);
+    assert_eq!(vertex.unwrap().mesh, None);
+}

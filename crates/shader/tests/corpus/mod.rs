@@ -5,6 +5,8 @@
 //! from that file's source so the two stay one list: every opcode the
 //! interpreter runs, every modifier, and every word it refuses.
 
+pub mod mesh;
+
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_shader::{
     lower, lower_fetching, lower_lane, lower_lane_fetching, lower_lane_with, memory_image,

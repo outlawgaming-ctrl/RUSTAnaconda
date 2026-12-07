@@ -43,6 +43,7 @@ pub mod container;
 mod draw;
 mod emit;
 pub mod input;
+mod mesh;
 mod provenance;
 mod rect;
 mod sample;
@@ -56,6 +57,7 @@ pub use draw::{
     Launch, Linkage, PixelLaunch, Setup, BARYCENTRICS, GEOMETRY_PROFILE, GEOMETRY_STOPS,
     PARAMETERS_OUT, PIXEL_PROFILE, PIXEL_STOPS, STAGE_REGISTERS, VERTEX_PROFILE, VERTEX_STOPS,
 };
+pub use mesh::{assembly, mesh_stop_names, GROUP_VERTICES, WAVES_REGISTER};
 pub use provenance::{Most, Provenance};
 pub use rect::{fourth, Corner, GeometryStop, Rect};
 pub use sample::IMAGE_REGISTER;
@@ -410,7 +412,7 @@ pub(crate) fn float_constants() -> String {
 
 /// The compute entry's state: the waves' states end to end in `waves`,
 /// thread `x` running wave `x`.
-const COMPUTE_STATE: &str = "
+pub(crate) const COMPUTE_STATE: &str = "
 RWStructuredBuffer<uint> waves : register(u0);
 // The first dword of the wave this thread runs.
 static uint wave_base;

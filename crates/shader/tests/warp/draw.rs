@@ -511,25 +511,49 @@ pub(super) fn triangle_drawn(
     colour: [u32; CHANNELS],
     clear: [u32; CHANNELS],
 ) -> usize {
+    triangles_drawn(pixels, size, &[(corner, colour)], clear)[0]
+}
+
+/// [`triangle_drawn`] of each of `triangles`, which do not overlap, each
+/// with its clip space corners and colour: a pixel whose centre is inside
+/// one is drawn in its colour, one on an edge of some is left to the
+/// host's rules, and the rest are `clear`.
+pub(super) fn triangles_drawn(
+    pixels: &[[u32; CHANNELS]],
+    size: u32,
+    triangles: &[(&[[f32; 4]], [u32; CHANNELS])],
+    clear: [u32; CHANNELS],
+) -> Vec<usize> {
     assert_eq!(pixels.len(), (size * size) as usize);
-    let mut inside = 0;
+    let mut inside = vec![0; triangles.len()];
     for (at, got) in pixels.iter().enumerate() {
         let at = (at as u32 % size, at as u32 / size);
         let (x, y) = centre_in(at, size);
         let side =
             |a: [f32; 4], b: [f32; 4]| (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
-        let sides = [
-            side(corner[0], corner[1]),
-            side(corner[1], corner[2]),
-            side(corner[2], corner[0]),
-        ];
-        if sides.iter().all(|s| *s > f32::EPSILON) || sides.iter().all(|s| *s < -f32::EPSILON) {
-            inside += 1;
-            assert_eq!(*got, colour, "pixel {at:?} is inside");
-        } else if sides.iter().any(|s| s.abs() <= f32::EPSILON) {
-            assert!(*got == colour || *got == clear, "pixel {at:?} on an edge");
-        } else {
-            assert_eq!(*got, clear, "pixel {at:?} is outside");
+        let (mut within, mut edges) = (None, Vec::new());
+        for (k, (corner, colour)) in triangles.iter().enumerate() {
+            let sides = [
+                side(corner[0], corner[1]),
+                side(corner[1], corner[2]),
+                side(corner[2], corner[0]),
+            ];
+            if sides.iter().all(|s| *s > f32::EPSILON) || sides.iter().all(|s| *s < -f32::EPSILON) {
+                within = Some((k, *colour));
+            } else if sides.iter().any(|s| s.abs() <= f32::EPSILON) {
+                edges.push(*colour);
+            }
+        }
+        match within {
+            Some((k, colour)) => {
+                inside[k] += 1;
+                assert_eq!(*got, colour, "pixel {at:?} is inside triangle {k}");
+            }
+            None if !edges.is_empty() => assert!(
+                *got == clear || edges.contains(got),
+                "pixel {at:?} on an edge"
+            ),
+            None => assert_eq!(*got, clear, "pixel {at:?} is outside"),
         }
     }
     inside
@@ -1556,15 +1580,15 @@ impl Readback {
 }
 
 /// A stage's `stops` buffer: zeroed before a draw and read back after it.
-struct Counter {
-    buffer: ID3D12Resource,
+pub(super) struct Counter {
+    pub(super) buffer: ID3D12Resource,
     zeros: ID3D12Resource,
     readback: ID3D12Resource,
     slots: usize,
 }
 
 impl Counter {
-    fn new(device: &ID3D12Device, slots: usize) -> Counter {
+    pub(super) fn new(device: &ID3D12Device, slots: usize) -> Counter {
         let bytes = (slots * 4) as u64;
         let mut desc = buffer_desc(bytes);
         desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -1591,7 +1615,7 @@ impl Counter {
     }
 
     /// Records zeroing the buffer and readying it for the draw.
-    unsafe fn zero(&self, list: &ID3D12GraphicsCommandList) {
+    pub(super) unsafe fn zero(&self, list: &ID3D12GraphicsCommandList) {
         list.CopyResource(&self.buffer, &self.zeros);
         list.ResourceBarrier(&[transition(
             &self.buffer,
@@ -1601,7 +1625,7 @@ impl Counter {
     }
 
     /// Records copying the counts out after the draw.
-    unsafe fn copy_out(&self, list: &ID3D12GraphicsCommandList) {
+    pub(super) unsafe fn copy_out(&self, list: &ID3D12GraphicsCommandList) {
         list.ResourceBarrier(&[transition(
             &self.buffer,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -1611,7 +1635,7 @@ impl Counter {
     }
 
     /// The counts, once the list has run.
-    fn read(&self) -> Vec<u32> {
+    pub(super) fn read(&self) -> Vec<u32> {
         let mut mapped = std::ptr::null_mut();
         let all = D3D12_RANGE {
             Begin: 0,
