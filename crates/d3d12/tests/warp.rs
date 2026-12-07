@@ -278,6 +278,55 @@ fn the_upload_ring_is_reused_and_grown_across_frames_and_sizes() {
     }
 }
 
+/// What this proves: a pipeline that tests depth bounds is made through
+/// the pipeline state stream on a device that has the test, with the rest
+/// of its state as the plain description gives it.
+#[test]
+fn a_pipeline_testing_depth_bounds_is_made_where_the_test_is_supported() {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_D3D12_OPTIONS2, D3D12_FEATURE_DATA_D3D12_OPTIONS2,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT;
+    let (_turn, gpu) = require_gpu!(warp());
+    let device = gpu.device();
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS2::default();
+    // SAFETY: `options` is the structure the feature names, and outlives
+    // the call.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS2,
+            std::ptr::from_mut(&mut options).cast(),
+            std::mem::size_of_val(&options) as u32,
+        )
+    };
+    let vertex = "float4 main(uint v : SV_VertexID) : SV_Position { return float4(0, 0, 0.5, 1); }";
+    let pixel = "float4 main() : SV_Target { return 1; }";
+    let [vs, ps] = [(vertex, VERTEX_PROFILE), (pixel, PIXEL_PROFILE)]
+        .map(|(hlsl, profile)| draw::compile(hlsl, "main", profile).unwrap());
+    let root = draw::root_signature(device).unwrap();
+    let mut state = OPAQUE;
+    state.depth_stencil.depth_bounds_test = true;
+    let made = draw::pipeline(
+        device,
+        &root,
+        blob_bytes(&vs),
+        None,
+        blob_bytes(&ps),
+        &Targets {
+            formats: vec![FRAME_FORMAT],
+            depth: DXGI_FORMAT_D32_FLOAT,
+            topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            samples: 1,
+        },
+        &state,
+    );
+    if asked.is_ok() && options.DepthBoundsTestSupported.as_bool() {
+        made.unwrap();
+    } else {
+        assert!(made.is_err(), "made without the test");
+    }
+}
+
 #[test]
 fn a_frame_without_pixels_leaves_only_the_bars() {
     let (_turn, gpu) = require_gpu!(warp());

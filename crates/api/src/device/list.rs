@@ -826,17 +826,41 @@ fn stencil_ref(on: bool, this: *const List, words: Words) -> u32 {
     })
 }
 
-handler!(
-    /// Slot 70, depth bounds `(f32 min, f32 max)` in xmm1 and xmm2, which
-    /// no word carries.
-    set_depth_bounds,
-    depth_bounds
-);
+/// Slot 70, `OMSetDepthBounds(f32 min, f32 max)`: the bounds come in xmm1
+/// and xmm2, so this handler takes them as `f32`s and passes their bits as
+/// the first two words.
+#[allow(clippy::too_many_arguments)]
+pub(super) extern "win64" fn set_depth_bounds(
+    this: *const List,
+    min: f32,
+    max: f32,
+    c: usize,
+    s0: usize,
+    s1: usize,
+    s2: usize,
+    s3: usize,
+    s4: usize,
+) -> u32 {
+    let words = [
+        min.to_bits() as usize,
+        max.to_bits() as usize,
+        c,
+        s0,
+        s1,
+        s2,
+        s3,
+        s4,
+    ];
+    depth_bounds(records(), this, words)
+}
 
 fn depth_bounds(on: bool, this: *const List, words: Words) -> u32 {
-    // Any bounds: a pipeline that enables the depth bounds test is not
-    // carried (`anaconda_pipeline::carried`), so no draw made reads them.
-    without_command(on, this, SET_DEPTH_BOUNDS, words, true)
+    let bounds = [words[0] as u32, words[1] as u32];
+    let [min, max] = bounds.map(f32::from_bits);
+    record(on, this, SET_DEPTH_BOUNDS, words, |_| {
+        // D3D12 takes bounds in [0, 1], the least first.
+        (0.0 <= min && min <= max && max <= 1.0).then_some(Command::DepthBounds(bounds))
+    })
 }
 
 handler!(
@@ -3077,6 +3101,28 @@ mod tests {
     }
 
     #[test]
+    fn depth_bounds_in_0_to_1_least_first_are_recorded() {
+        let bits = |f: f32| f.to_bits() as usize;
+        let l = list();
+        assert_eq!(depth_bounds(true, l, w(&[bits(0.0), bits(1.0)])), S_OK);
+        assert_eq!(depth_bounds(true, l, w(&[bits(0.25), bits(0.25)])), S_OK);
+        assert_eq!(
+            commands(l),
+            [
+                Command::DepthBounds([0, 0x3f80_0000]),
+                Command::DepthBounds([0x3e80_0000; 2])
+            ]
+        );
+        assert_eq!(marked(l), (0, None));
+        for refused in [[0.5, 0.25], [-0.5, 1.0], [0.0, 2.0], [f32::NAN, 1.0]] {
+            let l = list();
+            let words = w(&[bits(refused[0]), bits(refused[1])]);
+            assert_eq!(depth_bounds(true, l, words), E_NOTIMPL, "{refused:?}");
+            assert_eq!(marked(l).1, Some(SET_DEPTH_BOUNDS));
+        }
+    }
+
+    #[test]
     fn the_pre_draw_flush_is_served_for_its_logged_values_and_marks_otherwise() {
         let zeros = [0u32; 2];
         let draw_words = w(&[3, 1, 0, 0]);
@@ -3097,7 +3143,6 @@ mod tests {
             assert_eq!(draw(true, l, draw_words), S_OK);
             assert_eq!(marked(l), (1, Some(slot)), "{words:x?}");
         };
-        served(depth_bounds, &[0x4b_0000, 7]);
         served(pipeline_bit, &[0]);
         refused(pipeline_bit, &[1], SET_PIPELINE_BIT);
         served(state_bytes, &[0, address(&zeros)]);

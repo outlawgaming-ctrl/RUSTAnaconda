@@ -51,16 +51,17 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
 };
 use windows::Win32::Graphics::Direct3D12::{
-    ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12Resource,
-    ID3D12RootSignature, D3D12_BARRIER_GROUP, D3D12_BARRIER_LAYOUT_COPY_DEST,
-    D3D12_BARRIER_LAYOUT_COPY_SOURCE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ,
-    D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_RENDER_TARGET,
-    D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNDEFINED,
-    D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_BOX, D3D12_BUFFER_BARRIER, D3D12_CLEAR_FLAGS, D3D12_CPU_DESCRIPTOR_HANDLE,
-    D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_HEAP_TYPE_READBACK, D3D12_INDEX_BUFFER_VIEW,
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE, D3D12_RESOURCE_BARRIER,
-    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+    ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList1,
+    ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature, D3D12_BARRIER_GROUP,
+    D3D12_BARRIER_LAYOUT_COPY_DEST, D3D12_BARRIER_LAYOUT_COPY_SOURCE,
+    D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+    D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+    D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+    D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_TEXTURE, D3D12_BOX, D3D12_BUFFER_BARRIER,
+    D3D12_CLEAR_FLAGS, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_GPU_DESCRIPTOR_HANDLE,
+    D3D12_HEAP_TYPE_READBACK, D3D12_INDEX_BUFFER_VIEW, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    D3D12_RANGE, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
+    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATES,
     D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST,
     D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_READ,
@@ -529,6 +530,7 @@ impl Replayer {
             gpu: &self.gpu,
             resolve: &*self.resolve,
             list: None,
+            depth_bounds: NO_DEPTH_BOUNDS,
             kept: Vec::new(),
             failed: None,
             probes: Vec::new(),
@@ -840,6 +842,9 @@ const RGBA8_FORMATS: [DXGI_FORMAT; 3] = [
     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
 ];
 
+/// The depth bounds of a new D3D12 list.
+const NO_DEPTH_BOUNDS: [f32; 2] = [0.0, 1.0];
+
 /// One execute's host list as it is recorded.
 struct Recorder<'a> {
     commands: &'a mut Commands,
@@ -848,6 +853,9 @@ struct Recorder<'a> {
     /// The host list, begun at the first draw, clear or barrier that
     /// resolves; a list of barriers alone is submitted too.
     list: Option<ID3D12GraphicsCommandList>,
+    /// The depth bounds last set on the list, least first: a new list's
+    /// 0 to 1 until a draw sets others.
+    depth_bounds: [f32; 2],
     /// The pipelines the list names: a list holds no reference to them, so
     /// they are kept until the GPU has run it.
     kept: Vec<Pipeline>,
@@ -1114,6 +1122,17 @@ impl Recorder<'_> {
             })
             .collect();
         let list = self.list()?;
+        let bounds = draw.depth_bounds.unwrap_or(NO_DEPTH_BOUNDS);
+        if bounds != self.depth_bounds {
+            let bounded = list.cast::<ID3D12GraphicsCommandList1>();
+            // SAFETY: the list is open; the decode took bounds in [0, 1],
+            // the least first. A list without the call draws only with
+            // pipelines that do not test them: those that do are not made.
+            if let Ok(bounded) = bounded {
+                unsafe { bounded.OMSetDepthBounds(bounds[0], bounds[1]) };
+                self.depth_bounds = bounds;
+            }
+        }
         // SAFETY: the list is open. The pipeline and root signature are
         // kept until the GPU has run the list; the views and addresses are
         // the resolver's, live until `execute` returns (see `Resolve`).

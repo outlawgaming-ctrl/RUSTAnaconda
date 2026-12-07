@@ -455,6 +455,8 @@ pub struct Draw {
     pub blend_factor: [f32; 4],
     /// The stencil reference.
     pub stencil_ref: u32,
+    /// The depth bounds, least first: `None` for a new list's 0 to 1.
+    pub depth_bounds: Option<[f32; 2]>,
     /// Each render target: its handle, as the title gave it, its view and
     /// its resource's description, as they were when the list was
     /// recorded.
@@ -942,6 +944,7 @@ fn decode_draw(
         scissors,
         blend_factor,
         stencil_ref: bound.stencil_ref,
+        depth_bounds: bound.depth_bounds.map(|b| b.map(f32::from_bits)),
         targets: render,
         depth,
         indexed: None,
@@ -1732,6 +1735,7 @@ mod tests {
                 scissors: vec![SCISSOR, rect],
                 blend_factor: FACTOR,
                 stencil_ref: 0,
+                depth_bounds: None,
                 targets: vec![held(TARGET, color_view())],
                 depth: None,
                 indexed: None,

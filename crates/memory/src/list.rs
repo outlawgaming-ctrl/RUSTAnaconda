@@ -391,6 +391,9 @@ pub enum Command {
     /// Slot 24, `OMSetStencilRef(u32)`: the reference, 0 to
     /// [`STENCIL_REF_MAX`].
     StencilRef(u32),
+    /// Slot 70, `OMSetDepthBounds(f32 min, f32 max)`: the bounds' bits,
+    /// each in [0, 1], the least first.
+    DepthBounds([u32; 2]),
     /// Slot 25, `SetPipelineState(pipeline object)`.
     Pipeline(Pipeline),
     /// Slot 25 called with a pipeline the recording cannot describe: a
@@ -769,6 +772,9 @@ pub struct Bound {
     /// The stencil reference slot 24 set: 0, as a new D3D12 list's, until
     /// one is set.
     pub stencil_ref: u32,
+    /// The depth bounds slot 70 set, as bits: `None`, a new D3D12 list's
+    /// 0 to 1, until they are set.
+    pub depth_bounds: Option<[u32; 2]>,
 }
 
 impl Bound {
@@ -788,6 +794,7 @@ impl Bound {
             Command::Scissors(span) => self.scissors = Some(span),
             Command::BlendFactor(span) => self.blend_factor = Some(span),
             Command::StencilRef(value) => self.stencil_ref = value,
+            Command::DepthBounds(bounds) => self.depth_bounds = Some(bounds),
             Command::Pipeline(pipeline) => (self.pipeline, self.mesh) = (Some(pipeline), false),
             Command::NoPipeline => (self.pipeline, self.mesh) = (None, false),
             Command::MeshPipeline => (self.pipeline, self.mesh) = (None, true),
@@ -1076,6 +1083,12 @@ mod tests {
         assert_eq!(bound.stencil_ref, 0, "a new list's");
         r.push(Command::StencilRef(0xff));
         assert_eq!(Bound::fold(r.commands()).stencil_ref, 0xff);
+        assert_eq!(bound.depth_bounds, None, "a new list's");
+        r.push(Command::DepthBounds([0, 0x3f80_0000]));
+        assert_eq!(
+            Bound::fold(r.commands()).depth_bounds,
+            Some([0, 0x3f80_0000])
+        );
         assert_eq!(bound.descriptor_heaps, [Some(7), None]);
         assert_eq!(
             r.bytes(second),
