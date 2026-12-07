@@ -26,6 +26,7 @@ use std::fmt;
 pub mod barrier;
 pub mod copy;
 pub mod dump;
+pub mod indirect;
 pub mod replay;
 pub mod resolve;
 pub mod shader_view;
