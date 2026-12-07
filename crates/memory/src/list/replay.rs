@@ -436,6 +436,8 @@ pub struct Draw {
     pub scissors: Vec<[i32; 4]>,
     /// The blend factor.
     pub blend_factor: [f32; 4],
+    /// The stencil reference.
+    pub stencil_ref: u32,
     /// Each render target: its handle, as the title gave it, its view and
     /// its resource's description, as they were when the list was
     /// recorded.
@@ -868,6 +870,7 @@ fn decode_draw(
         viewports,
         scissors,
         blend_factor,
+        stencil_ref: bound.stencil_ref,
         targets: render,
         depth,
         indexed: None,
@@ -1643,6 +1646,7 @@ mod tests {
                 viewports: vec![VIEWPORT, odd],
                 scissors: vec![SCISSOR, rect],
                 blend_factor: FACTOR,
+                stencil_ref: 0,
                 targets: vec![held(TARGET, color_view())],
                 depth: None,
                 indexed: None,
@@ -2453,6 +2457,18 @@ mod tests {
         let executed = replay(&[&r], &mut host);
         assert_eq!(executed.clears_refused.of(Unresolved::TargetView), 1);
         assert!(host.clears.is_empty());
+    }
+
+    #[test]
+    fn a_draw_carries_the_stencil_reference_bound_before_it() {
+        let r = drawn(|_| vec![Command::StencilRef(0xff)]);
+        let mut host = Fake::default();
+        assert_eq!(replay(&[&r], &mut host).draws_made, 1);
+        assert_eq!(host.draws[0].stencil_ref, 0xff);
+        let r = drawn(|_| Vec::new());
+        let mut host = Fake::default();
+        replay(&[&r], &mut host);
+        assert_eq!(host.draws[0].stencil_ref, 0, "a new list's");
     }
 
     #[test]

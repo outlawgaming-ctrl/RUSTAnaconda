@@ -66,8 +66,8 @@ use anaconda_memory::list::{
     self as recorded, Command, IndexBuffer, Recording, RenderTargets, Topology, BLEND_FACTOR_BYTES,
     CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, DESCRIPTOR_HEAPS_MAX, DISPATCH_GROUPS_MAX,
     INDEX_BUFFER_VIEW_BYTES, RECT_BYTES, RENDER_TARGETS_MAX, ROOT_CONSTANTS_MAX,
-    ROOT_CONSTANT_BYTES, ROOT_PARAMETERS_MAX, VERTEX_BUFFER_VIEW_BYTES, VERTEX_INPUT_SLOTS,
-    VIEWPORTS_MAX, VIEWPORT_BYTES,
+    ROOT_CONSTANT_BYTES, ROOT_PARAMETERS_MAX, STENCIL_REF_MAX, VERTEX_BUFFER_VIEW_BYTES,
+    VERTEX_INPUT_SLOTS, VIEWPORTS_MAX, VIEWPORT_BYTES,
 };
 use anaconda_native::with_run;
 use anaconda_pipeline::root_signature::ParameterKind;
@@ -792,11 +792,11 @@ handler!(
 );
 
 fn stencil_ref(on: bool, this: *const List, words: Words) -> u32 {
-    // shortcut: only 0 is served, the reference a host list starts with
-    // (no recorded command sets it); record and apply other values once
-    // a description that tests stencil is drawn.
-    let fits = words[0] as u32 == 0;
-    without_command(on, this, OM_SET_STENCIL_REF, words, fits)
+    // Run 92 logged 0 and run 185 0xff; a stencil plane holds 8 bits.
+    let value = words[0] as u32;
+    record(on, this, OM_SET_STENCIL_REF, words, |_| {
+        (value <= STENCIL_REF_MAX).then_some(Command::StencilRef(value))
+    })
 }
 
 handler!(
@@ -2798,6 +2798,26 @@ mod tests {
     }
 
     #[test]
+    fn a_stencil_reference_is_recorded_up_to_eight_bits() {
+        let l = list();
+        assert_eq!(stencil_ref(true, l, w(&[0])), S_OK);
+        assert_eq!(stencil_ref(true, l, w(&[0xff])), S_OK);
+        // Only the low dword is the title's.
+        assert_eq!(stencil_ref(true, l, w(&[0xdead_0000_0007])), S_OK);
+        assert_eq!(
+            commands(l),
+            [
+                Command::StencilRef(0),
+                Command::StencilRef(0xff),
+                Command::StencilRef(7)
+            ]
+        );
+        assert_eq!(marked(l), (0, None));
+        assert_eq!(stencil_ref(true, l, w(&[0x100])), E_NOTIMPL);
+        assert_eq!(marked(l).1, Some(OM_SET_STENCIL_REF));
+    }
+
+    #[test]
     fn the_pre_draw_flush_is_served_for_its_logged_values_and_marks_otherwise() {
         let zeros = [0u32; 2];
         let draw_words = w(&[3, 1, 0, 0]);
@@ -2818,10 +2838,6 @@ mod tests {
             assert_eq!(draw(true, l, draw_words), S_OK);
             assert_eq!(marked(l), (1, Some(slot)), "{words:x?}");
         };
-        served(stencil_ref, &[0]);
-        refused(stencil_ref, &[0xff], OM_SET_STENCIL_REF);
-        // Only the low dword is the title's.
-        served(stencil_ref, &[0xdead_0000_0000]);
         served(depth_bounds, &[0x4b_0000, 7]);
         served(pipeline_bit, &[0]);
         refused(pipeline_bit, &[1], SET_PIPELINE_BIT);

@@ -1125,6 +1125,7 @@ impl Recorder<'_> {
             list.RSSetViewports(&viewports);
             list.RSSetScissorRects(&scissors);
             list.OMSetBlendFactor(Some(&draw.blend_factor));
+            list.OMSetStencilRef(draw.stencil_ref);
             list.IASetPrimitiveTopology(topology);
             if let Some(&view) = targets.first().filter(|_| arguments.fill) {
                 list.ClearRenderTargetView(view, &PLACEHOLDER_FILL, None);

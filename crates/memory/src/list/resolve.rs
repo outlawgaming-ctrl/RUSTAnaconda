@@ -634,6 +634,7 @@ mod tests {
             viewports: Vec::new(),
             scissors: Vec::new(),
             blend_factor: [0.0; 4],
+            stencil_ref: 0,
             targets,
             depth,
             indexed: None,

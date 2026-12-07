@@ -92,6 +92,9 @@ pub const VERTEX_INPUT_SLOTS: u32 = 32;
 /// (`D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION`).
 pub const DISPATCH_GROUPS_MAX: u32 = 65535;
 
+/// The largest stencil reference: a stencil plane holds 8 bits.
+pub const STENCIL_REF_MAX: u32 = 0xff;
+
 /// The most parameters a root signature holds: D3D12 caps it at 64 dwords
 /// and each parameter costs at least one.
 pub const ROOT_PARAMETERS_MAX: u32 = 64;
@@ -375,6 +378,9 @@ pub enum Command {
     Scissors(Span),
     /// Slot 23, `OMSetBlendFactor(*const [f32; 4])`: the 16 bytes.
     BlendFactor(Span),
+    /// Slot 24, `OMSetStencilRef(u32)`: the reference, 0 to
+    /// [`STENCIL_REF_MAX`].
+    StencilRef(u32),
     /// Slot 25, `SetPipelineState(pipeline object)`.
     Pipeline(Pipeline),
     /// Slot 25 called with a pipeline the recording cannot describe: a
@@ -704,6 +710,9 @@ pub struct Bound {
     pub scissors: Option<Span>,
     /// The blend factor slot 23 set, 16 bytes.
     pub blend_factor: Option<Span>,
+    /// The stencil reference slot 24 set: 0, as a new D3D12 list's, until
+    /// one is set.
+    pub stencil_ref: u32,
 }
 
 impl Bound {
@@ -722,6 +731,7 @@ impl Bound {
             Command::Viewports(span) => self.viewports = Some(span),
             Command::Scissors(span) => self.scissors = Some(span),
             Command::BlendFactor(span) => self.blend_factor = Some(span),
+            Command::StencilRef(value) => self.stencil_ref = value,
             Command::Pipeline(pipeline) => self.pipeline = Some(pipeline),
             Command::NoPipeline => self.pipeline = None,
             Command::DescriptorHeaps(heaps) => self.descriptor_heaps = heaps,
@@ -1023,6 +1033,9 @@ mod tests {
         assert_eq!(bound.pipeline, Some(other));
         assert_eq!(bound.compute_root_signature, Some(2));
         assert_eq!(r.compute_root_signature(), Some(2));
+        assert_eq!(bound.stencil_ref, 0, "a new list's");
+        r.push(Command::StencilRef(0xff));
+        assert_eq!(Bound::fold(r.commands()).stencil_ref, 0xff);
         assert_eq!(bound.descriptor_heaps, [Some(7), None]);
         assert_eq!(
             r.bytes(second),
