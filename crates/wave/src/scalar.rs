@@ -318,7 +318,7 @@ pub const PURE: &[(&str, Pure)] = &[
         keep(u64::from((a as u32).wrapping_mul(b as u32)))
     }),
     ("s_mul_hi_u32", |a, b, _| {
-        keep((a & LOW_DWORD) * (b & LOW_DWORD) >> DWORD_BITS)
+        keep(((a & LOW_DWORD) * (b & LOW_DWORD)) >> DWORD_BITS)
     }),
     ("s_mul_hi_i32", |a, b, _| keep(signed_product_high(a, b))),
     ("s_min_u32", |a, b, _| chosen(a < b, a, b)),
