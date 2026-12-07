@@ -19,9 +19,11 @@
 //! Two classes of single-float result are the exception, and are named
 //! so that a shader holding one is counted as approximate
 //! ([`float::Basis`]): results that round, which assume the console
-//! rounds to nearest even, and the reciprocal and roots, which run as a
-//! stand-in for the console's (correctly rounded, but for `v_rsq_f32`,
-//! the reciprocal of the rounded root).
+//! rounds to nearest even, and the reciprocal, roots, power of two and
+//! base-two logarithm, which run as a stand-in for the console's
+//! (correctly rounded, but for `v_rsq_f32`, the reciprocal of the rounded
+//! root, and the power and logarithm, within 0.51 units in the last
+//! place).
 //!
 //! It runs the instructions around the wave operations: the scalar ALU and
 //! compares on 32- and 64-bit values, program control, jumps and calls

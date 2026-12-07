@@ -650,7 +650,14 @@ fn the_opcodes_that_round_or_stand_in_are_the_ones_named() {
     );
     assert_eq!(
         of(Basis::StandIn),
-        ["v_rcp_f32", "v_rcp_iflag_f32", "v_rsq_f32", "v_sqrt_f32"]
+        [
+            "v_rcp_f32",
+            "v_rcp_iflag_f32",
+            "v_rsq_f32",
+            "v_sqrt_f32",
+            "v_exp_f32",
+            "v_log_f32"
+        ]
     );
     // Only a float result is clamped: not the conversions to integers.
     // A byte made a float takes no modifier, so its clamp is refused too.

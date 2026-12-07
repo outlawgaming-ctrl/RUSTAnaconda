@@ -23,7 +23,10 @@
 //! square root correctly rounded, and `v_rsq_f32` as the reciprocal of
 //! that root, so rounded twice. Over every single float that is never
 //! more than one unit in the last place from the correctly rounded value,
-//! and under 1.5 from the true one.
+//! and under 1.5 from the true one. The power of two and the base-two
+//! logarithm, which the console also gives to about one unit, run as the
+//! stand-ins of [`power`], in integers, within 0.51 units of the true
+//! value.
 //!
 //! Each opcode checks a lane's inputs for a NaN, then for a denormal, then
 //! its result, so a lane has one reason to stop.
@@ -101,7 +104,8 @@ pub enum Basis {
     NearestEven,
     /// The hardware's result is within about one unit in the last place
     /// and no reference gives it: a stand-in runs, correctly rounded but
-    /// for `v_rsq_f32`, which rounds twice (the module's text).
+    /// for `v_rsq_f32`, which rounds twice, and `v_exp_f32` and
+    /// `v_log_f32`, within 0.51 units ([`power`]; the module's text).
     StandIn,
 }
 
@@ -477,6 +481,8 @@ pub const OPS: &[(&str, Op)] = &[
         stand_in(|[a, _, _]| square_root(a).and_then(reciprocal)),
     ),
     ("v_sqrt_f32", stand_in(|[a, _, _]| square_root(a))),
+    ("v_exp_f32", stand_in(|[a, _, _]| power::exp(a))),
+    ("v_log_f32", stand_in(|[a, _, _]| power::log(a))),
 ];
 
 /// The relations of two floats, as the bits of a compare's condition.
@@ -549,6 +555,8 @@ pub fn clamped(bits: u32) -> Result<u32, Refusal> {
         Ok(bits.min(ONE))
     }
 }
+
+pub mod power;
 
 #[cfg(test)]
 mod tests;

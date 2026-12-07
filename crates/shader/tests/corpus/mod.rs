@@ -249,11 +249,11 @@ pub const FLOWS: &[&[u32]] = &[
     // zero below the smallest normal half float, as without the write.
     &[0xba80_3801, 0x0000_0000, 0x5e02_0500, ENDPGM],
     // s_mov_b64 exec, -1, then a lane instruction: v_mov_b32 v1, 7, and
-    // one the interpreter refuses whatever a wave holds (v_exp_f32 v0,
+    // one the interpreter refuses whatever a wave holds (v_sin_f32 v0,
     // v1). A wave launched with one lane stops at either for the lanes
     // that were not launched.
     &[0xbefe_04c1, 0x7e02_0287, ENDPGM],
-    &[0xbefe_04c1, 0x7e00_4b01, ENDPGM],
+    &[0xbefe_04c1, 0x7e00_6b01, ENDPGM],
     // A target exported twice, and a position after the done one: exp
     // param0 v4, v5, v6, v7 twice; exp pos0 v1, v2, v3, v0 done then exp
     // pos1 v0, v0, v0, v0 done.

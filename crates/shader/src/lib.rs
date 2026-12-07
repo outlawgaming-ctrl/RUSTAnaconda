@@ -465,6 +465,41 @@ pub(crate) fn float_constants() -> String {
     for (number, (name, _)) in (1..).zip(float::REFUSALS) {
         let _ = writeln!(text, "static const uint {name} = {number}u;");
     }
+    text + &power_tables()
+}
+
+/// The tables of `anaconda_wave::float::power`, which `float.hlsl`'s power
+/// of two and base-two logarithm read: a 64-bit entry as `uint2(low,
+/// high)`.
+fn power_tables() -> String {
+    use anaconda_wave::float::power::{EXP_OFFSETS, EXP_SERIES, LOG_OFFSETS, LOG_SERIES};
+    let dwords = |values: &[u32]| -> String {
+        let entries: Vec<String> = values.iter().map(|v| format!("{v:#x}u")).collect();
+        entries.join(", ")
+    };
+    let pairs: Vec<String> = LOG_OFFSETS
+        .iter()
+        .map(|v| format!("uint2({:#x}u, {:#x}u)", *v as u32, v >> u32::BITS))
+        .collect();
+    let mut text = String::new();
+    let _ = writeln!(
+        text,
+        "static const uint2 FLOAT_LOG_OFFSETS[{}] = {{ {} }};",
+        LOG_OFFSETS.len(),
+        pairs.join(", ")
+    );
+    for (name, values) in [
+        ("FLOAT_LOG_SERIES", &LOG_SERIES[..]),
+        ("FLOAT_EXP_OFFSETS", &EXP_OFFSETS[..]),
+        ("FLOAT_EXP_SERIES", &EXP_SERIES[..]),
+    ] {
+        let _ = writeln!(
+            text,
+            "static const uint {name}[{}] = {{ {} }};",
+            values.len(),
+            dwords(values)
+        );
+    }
     text
 }
 
@@ -826,10 +861,10 @@ mod tests {
                 && n.len() > 1
         }) {
             let own = FLOAT.contains(&format!("static const uint {name} ="));
-            assert!(
-                own || constants.contains(&format!("static const uint {name} =")),
-                "{name}"
-            );
+            let given = constants.contains(&format!("static const uint {name} ="));
+            // The power's tables are arrays.
+            let table = constants.contains(&format!(" {name}["));
+            assert!(own || given || table, "{name}");
         }
     }
 
@@ -1132,9 +1167,9 @@ mod tests {
 
         // An instruction refused whatever the wave holds still stops first
         // for a lane that was not launched, as the interpreter does.
-        /// `v_exp_f32_e32 v0, v1`.
-        const FLOAT_EXP: u32 = 0x7e00_4b01;
-        let lane = lower_lane(&[FLOAT_EXP, ENDPGM], STEP_LIMIT);
+        /// `v_sin_f32_e32 v0, v1`.
+        const FLOAT_SINE: u32 = 0x7e00_6b01;
+        let lane = lower_lane(&[FLOAT_SINE, ENDPGM], STEP_LIMIT);
         let reasons = lane.stops().iter().map(|stop| match stop {
             Stop::Program(Error::Refused { refusal, .. }) => *refusal,
             other => panic!("{other}"),
@@ -1151,18 +1186,18 @@ mod tests {
 
     #[test]
     fn stops_are_counted_by_the_instruction_or_fault_that_makes_them() {
-        /// `v_exp_f32_e32 v0, v1`, which the interpreter refuses.
-        const FLOAT_EXP: u32 = 0x7e00_4b01;
+        /// `v_sin_f32_e32 v0, v1`, which the interpreter refuses.
+        const FLOAT_SINE: u32 = 0x7e00_6b01;
         /// No encoding has these high bits.
         const NO_ENCODING: u32 = 0xec44_60cd;
         // Branches lead to each fault: two float exponentials, a word that does
         // not decode and a branch outside.
         let program = [
             0xbf85_0002, // s_cbranch_scc1 2
-            FLOAT_EXP,
+            FLOAT_SINE,
             ENDPGM,
             0xbf85_0001, // s_cbranch_scc1 1
-            FLOAT_EXP,
+            FLOAT_SINE,
             0xbf85_0001, // s_cbranch_scc1 1
             NO_ENCODING,
             BRANCH_5,
@@ -1171,7 +1206,7 @@ mod tests {
         let counts: Vec<_> = lowered.stops_by_name().into_iter().collect();
         assert_eq!(
             counts,
-            [(BRANCH_OUTSIDE, 1), (UNDECODED, 1), ("v_exp_f32_e32", 2)]
+            [(BRANCH_OUTSIDE, 1), (UNDECODED, 1), ("v_sin_f32_e32", 2)]
         );
         // No `s_endpgm`, and a literal the end cuts (`s_mov_b32 s0, lit`).
         const MOV_LITERAL: u32 = 0xbe80_03ff;
@@ -1273,9 +1308,10 @@ mod tests {
         // memory region's header), then by every state offset after the
         // head's two allocation dwords, then by the typed loads' constants
         // and facts table in the head, then by the typed stores' two lane
-        // codes there (compute replay plan S); the programs' own text is
-        // as it was.
-        assert_eq!(digest(&all), 12_299_110_441_501_188_048, "{all}");
+        // codes there (compute replay plan S), then by the four tables of
+        // the power of two and the logarithm (compute replay plan I); the
+        // programs' own text is as it was.
+        assert_eq!(digest(&all), 17_405_128_336_476_543_244, "{all}");
     }
 
     #[test]

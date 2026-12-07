@@ -837,8 +837,8 @@ const ZERO_V1: u32 = 0x7e02_0280;
 const fn copy_to_v20(n: u32) -> u32 {
     0x7e28_0300 | n
 }
-/// `v_exp_f32_e32 v0, v1`, which the interpreter refuses.
-const FLOAT_EXP: u32 = 0x7e00_4b01;
+/// `v_sin_f32_e32 v0, v1`, which the interpreter refuses.
+const FLOAT_SINE: u32 = 0x7e00_6b01;
 /// `s_mov_b64 s[8:9], exec`.
 const READ_EXEC: u32 = 0xbe88_047e;
 /// `s_nop 0`.
@@ -879,8 +879,8 @@ const ZERO_EXEC_LO: u32 = 0xbefe_0380;
 const LOAD_V1: [u32; 2] = [0xe030_1000, 0x8002_0104];
 /// `s_cbranch_scc1 65532`, from dword 4 back to dword 1.
 const BACK_TO_1: u32 = 0xbf85_fffc;
-/// `v_exp_f32_e32 v0, s4`, which the interpreter refuses.
-const FLOAT_EXP_S4: u32 = 0x7e00_4a04;
+/// `v_sin_f32_e32 v0, s4`, which the interpreter refuses.
+const FLOAT_SINE_S4: u32 = 0x7e00_6a04;
 /// `s_endpgm`.
 const ENDPGM: u32 = 0xbf81_0000;
 
@@ -901,7 +901,7 @@ fn each_scanned_word_is_the_instruction_meant() {
         (JUMP_ONE, "s_branch 1"),
         (ZERO_V1, "v_mov_b32_e32 v1, 0"),
         (copy_to_v20(7), "v_mov_b32_e32 v20, v7"),
-        (FLOAT_EXP, "v_exp_f32_e32 v0, v1"),
+        (FLOAT_SINE, "v_sin_f32_e32 v0, v1"),
         (READ_EXEC, "s_mov_b64 s[8:9], exec"),
         (FMAC_V7, "v_fmac_f32_e32 v7, v4, v5"),
         (VCCZ_SKIP, "s_cbranch_vccz 1"),
@@ -914,7 +914,7 @@ fn each_scanned_word_is_the_instruction_meant() {
         (ZERO_S0_PAIR_MISALIGNED, "s_mov_b64 s[0:1], 0"),
         (ZERO_EXEC_LO, "s_mov_b32 exec_lo, 0"),
         (BACK_TO_1, "s_cbranch_scc1 65532"),
-        (FLOAT_EXP_S4, "v_exp_f32_e32 v0, s4"),
+        (FLOAT_SINE_S4, "v_sin_f32_e32 v0, s4"),
     ] {
         let (inst, dwords) = decode_wave(&[word], 0, Wave::Wave64).unwrap();
         assert_eq!((inst.to_string().as_str(), dwords), (text, 1));
@@ -1039,8 +1039,8 @@ fn a_write_on_one_branch_only_leaves_the_read_after_the_join_fetch_reads() {
 
 #[test]
 fn what_stops_every_wave_reads_nothing_and_ends_the_path() {
-    // The refused v_exp reads v1; the read of v7 after it is not reached.
-    let program = [CALL, FLOAT_EXP, copy_to_v20(7), ENDPGM];
+    // The refused v_sin reads v1; the read of v7 after it is not reached.
+    let program = [CALL, FLOAT_SINE, copy_to_v20(7), ENDPGM];
     assert_eq!(scan(&program), Ok(()));
 }
 
@@ -1147,10 +1147,10 @@ fn a_loop_bodys_later_write_does_not_count_at_its_head() {
 #[test]
 fn what_stops_every_wave_is_still_looked_at_for_link_read() {
     assert_eq!(
-        scan(&[CALL, FLOAT_EXP_S4, ENDPGM]),
+        scan(&[CALL, FLOAT_SINE_S4, ENDPGM]),
         Err(InputRefusal::LinkRead {
             at: 1,
-            mnemonic: "v_exp_f32_e32",
+            mnemonic: "v_sin_f32_e32",
         })
     );
 }

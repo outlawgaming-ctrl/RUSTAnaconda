@@ -302,7 +302,7 @@ fn a_group_whose_second_wave_stops_before_its_exports_hands_on_no_meshlet() {
         ("s_bfe_u32 s0, s3, 0x40018", &[0x9380ff03, 0x00040018]),
         ("s_cmp_lg_u32 s0, 0", &[0xbf078000]),
         ("s_cbranch_scc0 1", &[0xbf840001]),
-        ("v_exp_f32_e32 v0, v1", &[0x7e004b01]),
+        ("v_sin_f32_e32 v0, v1", &[0x7e006b01]),
     ];
     let lines = [&stop_in_wave_1[..], &MESH_SHAPE].concat();
     let (waves, ran) = run_group(&lines, 0, request(67, 65));

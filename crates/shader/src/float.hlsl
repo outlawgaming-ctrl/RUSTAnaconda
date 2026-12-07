@@ -585,6 +585,174 @@ uint float_sqrt(uint a, out uint why)
                             (root << 1u) | (remainder != 0u ? 1u : 0u), why);
 }
 
+// --- The power of two and the base-two logarithm ---------------------------
+//
+// anaconda_wave::float::power step for step, in integers, so the bits are
+// the interpreter's: a table and a short series, then one rounding. The
+// writer puts its tables (FLOAT_LOG_OFFSETS ...) above this text.
+
+// Fraction bits below the logarithm's table index, and the bits of its
+// reciprocals: 1.0 is 2^15.
+static const uint FLOAT_LOG_INDEX_SHIFT = 17u;
+static const uint FLOAT_LOG_RECIPROCAL_ROUNDING = 1u << 22u;
+// The logarithm's steps of 1/64.
+static const uint FLOAT_LOG_STEPS_OVER_ONE = 64u;
+// 1.0 as a significand times a reciprocal, 2^38: its high dword.
+static const uint FLOAT_LOG_REDUCED_ONE_HIGH = 1u << 6u;
+// The series' term is a product's bits from 38 up: the high dword's from 6.
+static const uint FLOAT_LOG_TERM_SHIFT = 6u;
+// A product of r and the series, 2^-69 a unit, to the sum's 2^-54.
+static const uint FLOAT_LOG_PRODUCT_SHIFT = 15u;
+// The sum's unit, 2^-54, and where an exponent's units start in its high
+// dword: 54 - 32.
+static const uint FLOAT_LOG_SUM_BITS = 54u;
+static const uint FLOAT_LOG_EXPONENT_SHIFT = 22u;
+// The power's fraction: 1.0 is 2^32; its table index is the top 6 bits.
+static const uint FLOAT_EXP_INDEX_SHIFT = 26u;
+static const uint FLOAT_EXP_REST = (1u << 26u) - 1u;
+// The exponent field the significand is moved to bit 32 from: 150 - 32.
+static const uint FLOAT_EXP_UNIT_FIELD = 118u;
+// 1.0 as the series' 2^-31 units, and the product's unit: 2^-62.
+static const uint FLOAT_EXP_SERIES_ONE = 1u << 31u;
+static const uint FLOAT_EXP_PRODUCT_BITS = 62u;
+// The bits of 128.0, from which the power is infinite, and of -126.0's
+// magnitude, from which it is at or below the smallest normal.
+static const uint FLOAT_EXP_OVERFLOW = 0x43000000u;
+static const uint FLOAT_EXP_UNDERFLOW = 0x42fc0000u;
+
+// The float nearest `sign` and `magnitude` * 2^`scale`, ties to even: the
+// magnitude, not zero, cut to 32 bits with its lower bits as one sticky
+// bit, then rounded once.
+uint float_pack_64(uint sign, uint2 magnitude, int scale, out uint why)
+{
+    uint significand = magnitude.x;
+    if (magnitude.y != 0u)
+    {
+        uint zeros = leading_zeros(magnitude.y);
+        uint2 top = shift_left_64(magnitude, zeros);
+        significand = top.y | (top.x != 0u ? 1u : 0u);
+        scale += 32 - int(zeros);
+    }
+    return float_round_pack(sign, scale, significand, why);
+}
+
+// One step of Horner's rule for log2(1 + r) / r: the coefficient, less
+// r times the series, or plus it below 1.
+uint float_log_term(uint r, uint series, uint coefficient, bool below_one)
+{
+    uint term = multiply_32(r, series).y >> FLOAT_LOG_TERM_SHIFT;
+    return below_one ? coefficient + term : coefficient - term;
+}
+
+uint float_log(uint a, out uint why)
+{
+    why = float_admit(a, 0u, 0u);
+    uint result = 0u;
+    if (why != 0u)
+    {
+    }
+    else if (float_is_zero(a))
+    {
+        result = FLOAT_SIGN | FLOAT_INFINITY;
+    }
+    else if ((a & FLOAT_SIGN) != 0u)
+    {
+        why = FLOAT_NAN;
+    }
+    else if (a == FLOAT_INFINITY)
+    {
+        result = a;
+    }
+    else
+    {
+        int exponent = int(float_exponent(a)) - int(FLOAT_BIAS);
+        uint fraction = a & FLOAT_FRACTION;
+        uint step = (fraction + (1u << (FLOAT_LOG_INDEX_SHIFT - 1u))) >> FLOAT_LOG_INDEX_SHIFT;
+        uint reciprocal = (FLOAT_LOG_RECIPROCAL_ROUNDING / (FLOAT_LOG_STEPS_OVER_ONE + step) + 1u) / 2u;
+        // r = significand * reciprocal - 1, under 2^32 units in magnitude.
+        uint2 reduced = subtract_64(multiply_32(float_significand(a), reciprocal),
+                                    uint2(0u, FLOAT_LOG_REDUCED_ONE_HIGH));
+        bool below_one = (reduced.y & FLOAT_SIGN) != 0u;
+        uint r = below_one ? 0u - reduced.x : reduced.x;
+        uint series = FLOAT_LOG_SERIES[5];
+        series = float_log_term(r, series, FLOAT_LOG_SERIES[4], below_one);
+        series = float_log_term(r, series, FLOAT_LOG_SERIES[3], below_one);
+        series = float_log_term(r, series, FLOAT_LOG_SERIES[2], below_one);
+        series = float_log_term(r, series, FLOAT_LOG_SERIES[1], below_one);
+        series = float_log_term(r, series, FLOAT_LOG_SERIES[0], below_one);
+        uint2 fraction_part = shift_right_64(multiply_32(r, series), FLOAT_LOG_PRODUCT_SHIFT);
+        uint2 sum = add_64(uint2(0u, uint(exponent) << FLOAT_LOG_EXPONENT_SHIFT),
+                           FLOAT_LOG_OFFSETS[step]);
+        sum = below_one ? subtract_64(sum, fraction_part) : add_64(sum, fraction_part);
+        bool negative = (sum.y & FLOAT_SIGN) != 0u;
+        uint2 magnitude = negative ? subtract_64(uint2(0u, 0u), sum) : sum;
+        // Only log2(1) is 0.
+        if (nonzero(magnitude))
+        {
+            result = float_pack_64(negative ? FLOAT_SIGN : 0u, magnitude,
+                                   -int(FLOAT_LOG_SUM_BITS), why);
+        }
+    }
+    return result;
+}
+
+uint float_exp(uint a, out uint why)
+{
+    why = float_admit(a, 0u, 0u);
+    uint magnitude = float_magnitude(a);
+    bool negative = (a & FLOAT_SIGN) != 0u;
+    uint result = 0u;
+    if (why != 0u)
+    {
+    }
+    else if (magnitude == 0u)
+    {
+        result = FLOAT_ONE;
+    }
+    else if (negative && magnitude == FLOAT_INFINITY)
+    {
+        result = 0u;
+    }
+    else if (!negative && magnitude >= FLOAT_EXP_OVERFLOW)
+    {
+        result = FLOAT_INFINITY;
+    }
+    else if (negative && magnitude >= FLOAT_EXP_UNDERFLOW)
+    {
+        why = FLOAT_DENORMAL;
+    }
+    else
+    {
+        // The value in units of 2^-32, toward zero.
+        int shift = int(float_exponent(a)) - int(FLOAT_EXP_UNIT_FIELD);
+        uint2 units = uint2(float_significand(a), 0u);
+        if (shift >= 0)
+        {
+            units = shift_left_64(units, uint(shift));
+        }
+        else
+        {
+            units = shift_right_64(units, uint(min(-shift, 63)));
+        }
+        if (negative)
+        {
+            units = subtract_64(uint2(0u, 0u), units);
+        }
+        // Its floor, and 2^d for the fraction d past the table's step.
+        int whole = int(units.y);
+        uint step = units.x >> FLOAT_EXP_INDEX_SHIFT;
+        uint d = units.x & FLOAT_EXP_REST;
+        uint series = FLOAT_EXP_SERIES[3];
+        series = FLOAT_EXP_SERIES[2] + multiply_32(d, series).y;
+        series = FLOAT_EXP_SERIES[1] + multiply_32(d, series).y;
+        series = FLOAT_EXP_SERIES[0] + multiply_32(d, series).y;
+        uint power = FLOAT_EXP_SERIES_ONE + multiply_32(d, series).y;
+        result = float_pack_64(0u, multiply_32(FLOAT_EXP_OFFSETS[step], power),
+                               whole - int(FLOAT_EXP_PRODUCT_BITS), why);
+    }
+    return result;
+}
+
 // Whether `a` has one of `relations` (FLOAT_LESS ...) to `b`. A NaN is
 // unordered; a denormal is refused, but by the conditions that hold for
 // no relation or for every one, which read nothing.
@@ -691,3 +859,6 @@ uint v_rsq_f32(uint a, uint b, uint c, out uint why)
     if (why != 0u) { return 0u; }
     return float_rcp(root, why);
 }
+
+uint v_exp_f32(uint a, uint b, uint c, out uint why) { return float_exp(a, why); }
+uint v_log_f32(uint a, uint b, uint c, out uint why) { return float_log(a, why); }
