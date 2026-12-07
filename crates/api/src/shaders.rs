@@ -32,8 +32,8 @@ use anaconda_memory::{Descriptions, DrawPipeline};
 use anaconda_native::with_run;
 use anaconda_pipeline::launch::{combined, Launch, LaunchRefusal};
 use anaconda_pipeline::{
-    carried, host_topology, input_layout_bytes, parse, Blob, Carried, InputElement, Stage,
-    Subobject, APPEND_ALIGNED, INPUT_ELEMENT_BYTES, MAX_RENDER_TARGETS, MOST_SEMANTIC_BYTES,
+    carried, dual_source, host_topology, input_layout_bytes, parse, Blob, Carried, InputElement,
+    Stage, Subobject, APPEND_ALIGNED, INPUT_ELEMENT_BYTES, MAX_RENDER_TARGETS, MOST_SEMANTIC_BYTES,
     TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE,
 };
 use anaconda_shader::container::{
@@ -1003,6 +1003,9 @@ impl Descriptions for Described {
             .carried
             .as_ref()
             .map_err(|e| format!("state not carried: {e}"))?;
+        if dual_source(&carried.blend) && entries.1.unwritten.contains(&1) {
+            return Err("state not carried: dual-source blend with no second colour".into());
+        }
         let carried = unwritten_masked(carried, &entries.1.unwritten);
         let geometry = geometry(&entries, &state).map_err(|e| format!("geometry not made: {e}"))?;
         make(&draw_pipeline(
@@ -1048,7 +1051,23 @@ fn entries_of(
     layout: Option<&(usize, InputLayout)>,
     state: &State,
 ) -> Result<(Arc<Entries>, usize), String> {
-    let targets = &state.targets;
+    // Dual-source blending reads a second colour from the pixel's target 1
+    // export into the one bound target, so the pixel is lowered as if a
+    // second target of its format were bound.
+    let dual = state.carried.as_ref().is_ok_and(|c| dual_source(&c.blend));
+    let doubled;
+    let targets = if dual {
+        let [first] = state.targets[..] else {
+            return Err(format!(
+                "draw entries: dual-source blend with {} targets",
+                state.targets.len()
+            ));
+        };
+        doubled = vec![first, first];
+        &doubled
+    } else {
+        &state.targets
+    };
     let code = title_bytes(vertex.address, vertex.len).zip(title_bytes(pixel.address, pixel.len));
     let (vertex, pixel) = code.ok_or("draw entries: no readable code")?;
     let formats: Option<Vec<_>> = targets.iter().map(|&f| export_format(f)).collect();

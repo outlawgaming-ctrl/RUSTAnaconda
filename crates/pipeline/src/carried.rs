@@ -29,13 +29,29 @@ const BLEND_INV_DEST_COLOR: u32 = 10;
 const BLEND_SRC_ALPHA_SAT: u32 = 11;
 const BLEND_BLEND_FACTOR: u32 = 14;
 const BLEND_INV_BLEND_FACTOR: u32 = 15;
+// The dual-source factors, SRC1_COLOR to INV_SRC1_ALPHA, with no gaps.
+const BLEND_SRC1_COLOR: u32 = 16;
+const BLEND_INV_SRC1_COLOR: u32 = 17;
+const BLEND_INV_SRC1_ALPHA: u32 = 19;
 /// The factors that read a colour, which D3D12 refuses for alpha.
-const COLOUR_FACTORS: [u32; 4] = [
+const COLOUR_FACTORS: [u32; 6] = [
     BLEND_SRC_COLOR,
     BLEND_INV_SRC_COLOR,
     BLEND_DEST_COLOR,
     BLEND_INV_DEST_COLOR,
+    BLEND_SRC1_COLOR,
+    BLEND_INV_SRC1_COLOR,
 ];
+
+/// Whether `blend` reads the pixel's second source (dual-source blending):
+/// a factor of the first target's, the only one D3D12 lets read it.
+pub fn dual_source(blend: &Blend) -> bool {
+    let t = &blend.targets[0];
+    t.blend
+        && [t.source, t.destination, t.source_alpha, t.destination_alpha]
+            .iter()
+            .any(|f| (BLEND_SRC1_COLOR..=BLEND_INV_SRC1_ALPHA).contains(f))
+}
 
 // D3D12_BLEND_OP: ADD to MAX, with no gaps.
 const BLEND_OP_ADD: u32 = 1;
@@ -256,7 +272,7 @@ fn carried_blend(blend: &Blend) -> Result<Blend, String> {
     let mut carried = *blend;
     for (i, target) in blend.targets.iter().enumerate() {
         carried.targets[i] = if i == 0 || blend.independent {
-            carried_target(target).map_err(|e| format!("blend target {i}: {e}"))?
+            carried_target(target, i == 0).map_err(|e| format!("blend target {i}: {e}"))?
         } else {
             carried.targets[0]
         };
@@ -264,7 +280,9 @@ fn carried_blend(blend: &Blend) -> Result<Blend, String> {
     Ok(carried)
 }
 
-fn carried_target(target: &TargetBlend) -> Result<TargetBlend, String> {
+/// `target`'s blend state, whose factors may read the second source when
+/// it is the first target (`first`).
+fn carried_target(target: &TargetBlend, first: bool) -> Result<TargetBlend, String> {
     if target.logic_op_enable {
         return Err(format!("logic op {}", target.logic_op));
     }
@@ -285,7 +303,8 @@ fn carried_target(target: &TargetBlend) -> Result<TargetBlend, String> {
     ];
     for (name, factor, alpha) in factors {
         let known = (BLEND_ZERO..=BLEND_SRC_ALPHA_SAT).contains(&factor)
-            || [BLEND_BLEND_FACTOR, BLEND_INV_BLEND_FACTOR].contains(&factor);
+            || [BLEND_BLEND_FACTOR, BLEND_INV_BLEND_FACTOR].contains(&factor)
+            || first && (BLEND_SRC1_COLOR..=BLEND_INV_SRC1_ALPHA).contains(&factor);
         if !known || alpha && COLOUR_FACTORS.contains(&factor) {
             return Err(format!("{name} factor {factor}"));
         }
@@ -691,6 +710,28 @@ mod tests {
     }
 
     /// The refusal of the blend state with target 1 changed by `change`.
+    /// The first target may blend with the pixel's second colour; others
+    /// may not, nor may an alpha factor read its colour.
+    #[test]
+    fn second_source_factors_are_carried_on_the_first_target_only() {
+        let mut blend = blend();
+        blend.targets[0] = OVER;
+        assert!(!dual_source(&blend));
+        blend.targets[0].destination = BLEND_INV_SRC1_COLOR;
+        blend.targets[0].source_alpha = BLEND_INV_SRC1_ALPHA;
+        assert_eq!(carried_blend(&blend), Ok(blend));
+        assert!(dual_source(&blend));
+        let mut alpha = blend;
+        alpha.targets[0].destination_alpha = BLEND_SRC1_COLOR;
+        assert_eq!(
+            carried_blend(&alpha),
+            Err("blend target 0: destination alpha factor 16".into())
+        );
+        let mut off = blend;
+        off.targets[0].blend = false;
+        assert!(!dual_source(&off));
+    }
+
     fn blend_refusal(change: impl FnOnce(&mut TargetBlend)) -> Result<Blend, String> {
         let mut blend = blend();
         change(&mut blend.targets[1]);
