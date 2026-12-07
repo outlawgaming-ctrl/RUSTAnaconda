@@ -60,7 +60,8 @@ use anaconda_wave::launch::{
 use anaconda_wave::memory::{
     LaneLoad, Number, ScalarBase, ScalarLoad, Typed, TypedFrom, ADD_TID, DESCRIPTOR, DWORD_BYTES,
     ELEMENT_STRADDLES, FORMAT, HALF_NAN, LOAD_POINTER, NOT_GIVEN, OOB_MODE, SELECT, SELECTS_ONE,
-    SELECT_BITS, SOFFSET_RANGE, STORE_VALUE, STRADDLES, SWIZZLED, TYPED_FORMATS, UNALIGNED,
+    SELECT_BITS, SELECT_X, SOFFSET_RANGE, STORE_VALUE, STRADDLES, SWIZZLED, TYPED_FORMATS,
+    UNALIGNED,
 };
 use anaconda_wave::mesh::SECOND_ALLOC;
 use anaconda_wave::scalar::{
@@ -1045,17 +1046,25 @@ impl<'a> Emitter<'a> {
         let (format_refused, channels_refused, select_refused) =
             (refusals.len() - 2, refusals.len() - 1, refusals.len());
         refusals.extend(TYPED_LANE_REFUSALS.map(|(refusal, _)| refusal));
-        // Each of the format's channels selected in order, by constant
-        // shifts.
-        let in_order = (0..4u32)
-            .map(|c| {
-                format!(
-                    "(count <= {c}u || ((word3 >> {}u) & SELECT_MASK) == SELECT_X + {c}u)",
-                    c * SELECT_BITS
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" && ");
+        // Each of the format's channels selected in order: the select
+        // fields of its `count` channels against their in-order pattern,
+        // whole constants picked by `count`. A test of each field by
+        // constant shifts refused a store on WARP that the interpreter
+        // runs, as a shifted bit test did in the integer batch.
+        let by_count = |value: &dyn Fn(u32) -> u32| {
+            (1..4u32)
+                .rev()
+                .fold(format!("{:#x}u", value(4)), |rest, k| {
+                    format!("count == {k}u ? {:#x}u : {rest}", value(k))
+                })
+        };
+        let fields = |k: u32| (1u32 << (k * SELECT_BITS)) - 1;
+        let pattern = |k: u32| (0..k).map(|c| (SELECT_X + c) << (c * SELECT_BITS)).sum();
+        let in_order = format!(
+            "count == 0u || (word3 & ({})) == ({})",
+            by_count(&fields),
+            by_count(&pattern)
+        );
         let data = (0..4u8)
             .map(|c| match c < write.data_dwords {
                 true => format!("ld({}u + lane)", self.layout.vgpr(place.data + c)),

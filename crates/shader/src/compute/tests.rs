@@ -301,6 +301,9 @@ fn a_typed_store_checks_every_lane_before_it_writes_and_adds_its_helpers_once() 
     assert!(own.contains("refused = 7u + got;"), "{own}");
     assert!(own.contains("refused = 4u + got;"));
     assert!(own.contains("count > 4u ? 6u : in_order ? 0u : 7u"));
+    // The selects in order, x y z w from the lowest field, as whole
+    // fields against whole patterns.
+    assert!(own.contains("count == 3u ? 0x1ffu : 0xfffu)) == (count == 1u ? 0x4u : count == 2u ? 0x2cu : count == 3u ? 0x1acu : 0xfacu)"));
     assert!(own.contains("count > 1u ? 3u : in_order ? 0u : 4u"));
     // The checks run first, the writes after, each lane through the same
     // function; the writes are typed_write's, apart from it.
