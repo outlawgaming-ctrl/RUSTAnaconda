@@ -2711,6 +2711,159 @@ fn a_shift_count_is_its_low_five_bits_from_0_to_63_and_past() {
     }
 }
 
+/// Source 0 (v0), source 1 (v2), source 2 (v3) and the result the ISA
+/// gives, worked out apart from the interpreter.
+type EdgeCase = (u32, u32, u32, u32);
+
+/// A packed pair of dwords for `v_perm_b32` whose odd bytes have both
+/// signs: bytes 7 to 4 (source 0) and 3 to 0 (source 1).
+const PERM_HIGH: u32 = 0x7f80_90c1;
+const PERM_LOW: u32 = 0x8001_7fa2;
+/// What a bit search gives when it finds none.
+const NONE_FOUND: u32 = crate::scalar::NOT_FOUND as u32;
+
+/// The integer opcodes of the first instruction batch at their edges: widths and offsets of 0, 31 and
+/// past bit 4, fields past bit 31, the bits above a 24-bit source, every
+/// kind of `v_perm_b32` selector, and the bit searches of 0 and of all ones.
+const INTEGER_EDGES: &[(Line, &[EdgeCase])] = &[
+    (
+        ("v_bfe_u32 v1, v0, v2, v3", &[0xd5480001, 0x040e0500]),
+        &[
+            (0xffff_ffff, 0, 0, 0),
+            (0xffff_ffff, 0, 31, 0x7fff_ffff),
+            (0x1234_5678, 4, 8, 0x67),
+            (0x1234_5678, 0x24, 0x28, 0x67),
+            (0x8000_0000, 31, 1, 1),
+            (0xf000_0000, 28, 8, 0xf),
+            (0x1234_5678, 0, 32, 0),
+        ],
+    ),
+    (
+        ("v_bfe_i32 v1, v0, v2, v3", &[0xd5490001, 0x040e0500]),
+        &[
+            (0xffff_ffff, 0, 0, 0),
+            (0x80, 0, 8, 0xffff_ff80),
+            (0x7f, 0, 8, 0x7f),
+            (0x8000_0000, 31, 1, 0xffff_ffff),
+            (0xf000_0000, 28, 8, 0xffff_ffff),
+            (0x7000_0000, 28, 8, 7),
+            (0x1234_5f78, 4, 8, 0xffff_fff7),
+            (0x1234_5f78, 0x24, 0x28, 0xffff_fff7),
+        ],
+    ),
+    (
+        ("v_mad_u32_u24 v1, v0, v2, v3", &[0xd5430001, 0x040e0500]),
+        &[
+            (0xffff_ffff, 0xffff_ffff, 0, 0xfe00_0001),
+            (0x0100_0002, 0x0300_0003, 1, 7),
+            (0x00ff_ffff, 2, 0xffff_ffff, 0x01ff_fffd),
+            (0, 0xffff_ffff, 5, 5),
+        ],
+    ),
+    (
+        ("v_mad_i32_i24 v1, v0, v2, v3", &[0xd5420001, 0x040e0500]),
+        &[
+            (0xffff_ffff, 0xffff_ffff, 0, 1),
+            (0x0080_0000, 2, 0, 0xff00_0000),
+            (0x0100_0002, 0x0300_0003, 1, 7),
+            (0x00ff_ffff, 5, 10, 5),
+            (0x007f_ffff, 0x007f_ffff, 0, 0xff00_0001),
+        ],
+    ),
+    (
+        ("v_perm_b32 v1, v0, v2, v3", &[0xd7440001, 0x040e0500]),
+        &[
+            (PERM_HIGH, PERM_LOW, 0x0302_0100, PERM_LOW),
+            (PERM_HIGH, PERM_LOW, 0x0706_0504, PERM_HIGH),
+            (PERM_HIGH, PERM_LOW, 0x0b0a_0908, 0x00ff_ff00),
+            (PERM_HIGH, PERM_LOW, 0x0c0d_0eff, 0x00ff_ffff),
+            (PERM_HIGH, PERM_LOW, 0x0d0c_0c0d, 0xff00_00ff),
+            (PERM_HIGH, PERM_LOW, 0x0007_0401, 0xa27f_c17f),
+            (PERM_HIGH, PERM_LOW, 0x1080_0e05, 0xffff_ff90),
+        ],
+    ),
+    (
+        ("v_ffbh_u32_e64 v1, v0", &[0xd5b90001, 0x00000100]),
+        &[
+            (0, 0, 0, NONE_FOUND),
+            (1, 0, 0, 31),
+            (0x8000_0000, 0, 0, 0),
+            (0xffff_ffff, 0, 0, 0),
+            (0x0001_0000, 0, 0, 15),
+            (0x7fff_ffff, 0, 0, 1),
+        ],
+    ),
+    (
+        ("v_ffbl_b32_e64 v1, v0", &[0xd5ba0001, 0x00000100]),
+        &[
+            (0, 0, 0, NONE_FOUND),
+            (1, 0, 0, 0),
+            (0x8000_0000, 0, 0, 31),
+            (0xffff_ffff, 0, 0, 0),
+            (0x0001_0000, 0, 0, 16),
+            (0xffff_fffe, 0, 0, 1),
+        ],
+    ),
+    (
+        ("v_ffbh_i32_e64 v1, v0", &[0xd5bb0001, 0x00000100]),
+        &[
+            (0, 0, 0, NONE_FOUND),
+            (0xffff_ffff, 0, 0, NONE_FOUND),
+            (1, 0, 0, 31),
+            (0x8000_0000, 0, 0, 1),
+            (0x4000_0000, 0, 0, 1),
+            (0xffff_fffe, 0, 0, 31),
+            (0x0001_0000, 0, 0, 15),
+        ],
+    ),
+    (
+        ("v_min_i32_e64 v1, v0, v2", &[0xd5110001, 0x00020500]),
+        &[
+            (0x8000_0000, 0x7fff_ffff, 0, 0x8000_0000),
+            (0xffff_ffff, 0, 0, 0xffff_ffff),
+        ],
+    ),
+    (
+        ("v_max_u32_e64 v1, v0, v2", &[0xd5140001, 0x00020500]),
+        &[
+            (0x8000_0000, 0x7fff_ffff, 0, 0x8000_0000),
+            (0xffff_ffff, 0, 0, 0xffff_ffff),
+        ],
+    ),
+];
+
+#[test]
+fn the_integer_batch_gives_the_isa_result_at_its_edges() {
+    for (line, cases) in INTEGER_EDGES {
+        let case = |l: usize| cases[l % cases.len()];
+        let mut wave = source_wave();
+        fill(&mut wave, 0, |l| case(l).0);
+        fill(&mut wave, 2, |l| case(l).1);
+        fill(&mut wave, 3, |l| case(l).2);
+        run(&mut wave, &[*line, ENDPGM]).unwrap_or_else(|e| panic!("{}: {e}", line.0));
+        let got: Vec<u32> = (0..LANES).map(|l| wave.vgpr(1, l)).collect();
+        let want: Vec<u32> = (0..LANES).map(|l| case(l).3).collect();
+        assert_eq!(got, want, "{}: v1 by lane", line.0);
+    }
+    // These are integer results: a VOP3 clamp bit is refused, not applied,
+    // and nothing is written.
+    let clamped: Line = (
+        "v_mad_u32_u24 v1, v0, v2, v3 clamp",
+        &[0xd5438001, 0x040e0500],
+    );
+    let mut wave = source_wave();
+    let before = snapshot(&wave);
+    assert_eq!(
+        refusal(run(&mut wave, &[clamped, ENDPGM])),
+        Refusal::Modifier("clamp")
+    );
+    assert!(snapshot(&wave) == before);
+    assert_eq!(
+        Wave64::refusal(&decoded(clamped)),
+        Some(Refusal::Modifier("clamp"))
+    );
+}
+
 const BFE_S0_S1: Line = ("s_bfe_u32 s4, s0, s1", &[0x93840100]);
 const MULK_3: Line = ("s_mulk_i32 s4, 0x3", &[0xb8040003]);
 const MULK_MINUS_3: Line = ("s_mulk_i32 s4, 0xfffd", &[0xb804fffd]);
