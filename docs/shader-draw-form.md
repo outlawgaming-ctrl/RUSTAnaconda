@@ -2636,8 +2636,8 @@ compute, and drawn from what the waves exported.
    the CPU before replay, or no barrier replay followed opened it),
    `MeshIndirectStale` (its writer was refused), `MeshIndirectRange`; an
    indirect compute dispatch, after its program's form:
-   `ComputeIndirect`, `ComputeIndirectGpuWritten` (stale or unordered),
-   `ComputeIndirectRange`, then a direct dispatch's reasons. A made
+   `ComputeIndirect`, `ComputeIndirectGpuWritten` (unordered, as mesh),
+   `ComputeIndirectStale` (its writer was refused), `ComputeIndirectRange`, then a direct dispatch's reasons. A made
    indirect mesh draw counts `Hatch::MeshIndirectAssumed` as before, a
    made indirect dispatch `Hatch::ComputeIndirectAssumed` (the argument's
    layout, and that an unmarked buffer is the CPU's). The replayer logs

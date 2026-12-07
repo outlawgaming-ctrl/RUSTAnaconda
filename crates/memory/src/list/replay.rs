@@ -29,7 +29,8 @@
 //! ([`Unresolved::ComputeUndescribed`]) or whose group's waves share memory
 //! ([`Unresolved::ComputeGroupShared`]), an indirect argument not found or
 //! read ([`Unresolved::ComputeIndirect`]), in a buffer replay cannot read
-//! fresh ([`Unresolved::ComputeIndirectGpuWritten`]) or past
+//! fresh ([`Unresolved::ComputeIndirectGpuWritten`], or
+//! [`Unresolved::ComputeIndirectStale`] after a refused writer) or past
 //! [`super::DISPATCH_GROUPS_MAX`] ([`Unresolved::ComputeIndirectRange`]),
 //! and with groups in y or z
 //! ([`Unresolved::ComputeGroups`]); the host refuses it for its launch
@@ -237,10 +238,15 @@ pub enum Unresolved {
     /// (compute replay plan C7).
     ComputeIndirect,
     /// An indirect dispatch whose argument buffer the title's GPU may
-    /// write and replay cannot read fresh: a dispatch was refused while it
-    /// was open, a list copy marked it, or no buffer barrier replay
-    /// followed opened it ([`super::indirect::Freshness`]).
+    /// write, by work replay does not order with it: a list copy marked
+    /// it, or no buffer barrier record replay followed opened it
+    /// ([`super::indirect::Freshness::Unordered`]).
     ComputeIndirectGpuWritten,
+    /// An indirect dispatch whose argument buffer was open for unordered
+    /// access while replay refused a dispatch: what that dispatch would
+    /// have written never landed, so the count is stale
+    /// ([`super::indirect::Freshness::Stale`]).
+    ComputeIndirectStale,
     /// An indirect dispatch whose count read past
     /// [`super::DISPATCH_GROUPS_MAX`] in x, y or z: D3D12 takes no such
     /// dispatch, so the bytes are most likely not a count.
@@ -382,6 +388,7 @@ impl Unresolved {
         Unresolved::ComputeGroupShared,
         Unresolved::ComputeIndirect,
         Unresolved::ComputeIndirectGpuWritten,
+        Unresolved::ComputeIndirectStale,
         Unresolved::ComputeIndirectRange,
         Unresolved::ComputeGroups,
         Unresolved::ComputeDescriptor,
@@ -1740,12 +1747,13 @@ const MESH_INDIRECT_NAMES: IndirectNames = IndirectNames {
 };
 
 /// An indirect compute dispatch's names: stale and unordered bytes are
-/// one reason (compute replay plan §13.4 step 5).
+/// told apart, as a mesh dispatch's are, so a run's counts say which
+/// rule refused it.
 const COMPUTE_INDIRECT_NAMES: IndirectNames = IndirectNames {
     kind: IndirectKind::Compute,
     not_read: Unresolved::ComputeIndirect,
     unordered: Unresolved::ComputeIndirectGpuWritten,
-    stale: Unresolved::ComputeIndirectGpuWritten,
+    stale: Unresolved::ComputeIndirectStale,
     range: Unresolved::ComputeIndirectRange,
 };
 
@@ -3783,6 +3791,7 @@ mod tests {
             Unresolved::ComputeGroupShared,
             Unresolved::ComputeIndirect,
             Unresolved::ComputeIndirectGpuWritten,
+            Unresolved::ComputeIndirectStale,
             Unresolved::ComputeIndirectRange,
             Unresolved::ComputeGroups,
             Unresolved::ComputeDescriptor,
@@ -4833,18 +4842,28 @@ mod tests {
                 .of(Unresolved::ComputeUndescribed),
             1
         );
-        let why = Unresolved::ComputeIndirectGpuWritten;
+        let why = Unresolved::ComputeIndirectStale;
         assert_eq!(executed.dispatches_refused.of(why), 1);
         assert!(host.reads.is_empty(), "stale bytes are not read");
         assert_eq!(host.indirect_refusals, [(Some(COMPUTE_AT), why)]);
         assert_eq!(executed.indirect_flushes, 0);
 
-        // Marked by a copy: never ordered.
+        // Marked by a copy: never ordered, and named apart from stale.
         let mut copied = Recording::new();
         copied.push(compute(2));
         push_compute_indirect(&mut copied, Writer::Copy);
         let executed = replay(&[&copied], &mut making([3, 1, 1]));
-        assert_eq!(executed.dispatches_refused.of(why), 1);
+        let unordered = Unresolved::ComputeIndirectGpuWritten;
+        assert_eq!(executed.dispatches_refused.of(unordered), 1);
+        assert_eq!(executed.dispatches_refused.of(why), 0);
+    }
+
+    #[test]
+    fn stale_and_unordered_arguments_have_their_own_names_for_both_kinds() {
+        for names in [&COMPUTE_INDIRECT_NAMES, &MESH_INDIRECT_NAMES] {
+            assert_ne!(names.stale, names.unordered);
+            assert_ne!(names.stale, names.not_read);
+        }
     }
 
     #[test]

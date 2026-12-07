@@ -1212,7 +1212,7 @@ fn an_indirect_dispatch_runs_the_groups_a_dispatch_before_it_wrote() {
     let executed = title.execute(&indirect_after(None));
     assert_eq!(executed.dispatches_made, 0);
     assert_eq!(executed.dispatches_refused.of(Unresolved::RootTable), 1);
-    let why = Unresolved::ComputeIndirectGpuWritten;
+    let why = Unresolved::ComputeIndirectStale;
     assert_eq!(executed.dispatches_refused.of(why), 1, "{executed:?}");
     assert_eq!(executed.indirect_flushes, 0);
     assert_eq!(
