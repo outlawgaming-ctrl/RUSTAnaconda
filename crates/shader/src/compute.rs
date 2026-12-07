@@ -91,41 +91,30 @@ memory1.Store(place.x * DWORD_BYTES, value);
 
 // Writes the bits of `value` that `mask` holds to the dword at `place`
 // (mem_place's form), keeping its others; nothing where it names no
-// region. Waves of other groups run at the same time and may write the
-// dword's other bytes, so a part of a dword is one compare-exchange, tried
-// again from what the dword held until no other write came between: the
-// bytes it does not write never read as anything but a whole write's, and
-// it lands before or after each other write, never inside one. A whole
-// dword is a plain store, as memory_store's.
+// region. Two atomics, so a wave of another group that writes other bytes
+// of the dword keeps them; a whole dword is a plain store, as
+// memory_store's. Not a compare-exchange retried in a loop: FXC refuses
+// that loop inside the program's lane loops (X3531, can't unroll loops
+// marked with loop attribute).
+// shortcut: between the two atomics the written bytes read 0, so a group
+// reading or writing the same bytes at that moment can see a value no
+// serial order gives; revisit if a title races on one byte.
 void memory_merge(uint2 place, uint value, uint mask)
 {{
+uint old;
 if (mask == 0xffffffffu)
 {{
 memory_store(place, value);
 }}
 else if (place.y == PLACE_FIRST)
 {{
-uint old = memory.Load(place.x * DWORD_BYTES);
-bool merged = false;
-[allow_uav_condition] [loop] while (!merged)
-{{
-uint seen;
-memory.InterlockedCompareExchange(place.x * DWORD_BYTES, old, (old & ~mask) | (value & mask), seen);
-merged = seen == old;
-old = seen;
-}}
+memory.InterlockedAnd(place.x * DWORD_BYTES, ~mask, old);
+memory.InterlockedOr(place.x * DWORD_BYTES, value & mask, old);
 }}
 else if (place.y == PLACE_SECOND)
 {{
-uint old = memory1.Load(place.x * DWORD_BYTES);
-bool merged = false;
-[allow_uav_condition] [loop] while (!merged)
-{{
-uint seen;
-memory1.InterlockedCompareExchange(place.x * DWORD_BYTES, old, (old & ~mask) | (value & mask), seen);
-merged = seen == old;
-old = seen;
-}}
+memory1.InterlockedAnd(place.x * DWORD_BYTES, ~mask, old);
+memory1.InterlockedOr(place.x * DWORD_BYTES, value & mask, old);
 }}
 }}
 "
