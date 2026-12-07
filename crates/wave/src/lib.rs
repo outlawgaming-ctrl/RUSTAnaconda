@@ -70,6 +70,7 @@ pub mod jump;
 pub mod lanes;
 pub mod launch;
 pub mod memory;
+pub mod mesh;
 pub mod scalar;
 pub mod vector;
 
@@ -141,6 +142,8 @@ pub struct Wave64 {
     /// The image level an image sample reads, if the wave is given one
     /// (see [`image`]).
     pub image: Option<image::Image>,
+    /// M0 at the wave's allocation request, if it made one (see [`mesh`]).
+    pub alloc: Option<u32>,
     /// Each lane's barycentrics' screen derivatives, if the wave was
     /// given them (see [`Wave64::give_barycentric_derivatives`]).
     barycentric_derivatives: Option<Box<[[u32; image::DERIVATIVES]; LANES]>>,
@@ -246,6 +249,7 @@ impl Wave64 {
             launched: LANES,
             pixel_quads: false,
             image: None,
+            alloc: None,
             barycentric_derivatives: None,
             tags: BTreeMap::new(),
         }
@@ -382,6 +386,7 @@ impl Wave64 {
     /// [`vector::MASK_BIT_OF_DISABLED_LANE`],
     /// those of float arithmetic ([`float::REFUSALS`]),
     /// [`input::NOT_THE_PRIM_MASK`], [`export::REPEATED`],
+    /// [`mesh::SECOND_ALLOC`],
     /// [`memory::DESCRIPTOR`], [`memory::LOAD_POINTER`], [`memory::NOT_GIVEN`],
     /// [`jump::CODE_NOT_GIVEN`], [`scalar::FIELD_WIDTH`], and an image
     /// sample's [`image::SAMPLER_FORM`], [`image::NOT_GIVEN`],
@@ -392,7 +397,8 @@ impl Wave64 {
     /// [`jump::CALL_LITERAL`] are among those it gives.
     ///
     /// The first four, float arithmetic's and the prim mask's need an
-    /// active lane, [`export::REPEATED`] an earlier export and
+    /// active lane, [`export::REPEATED`] an earlier export,
+    /// [`mesh::SECOND_ALLOC`] an earlier request and
     /// [`scalar::FIELD_WIDTH`] a width no register of a new wave holds (a
     /// constant one is refused whatever the wave holds), so running
     /// `inst` on a new wave finds exactly the others; a scalar or lane

@@ -496,6 +496,17 @@ pub const FLOWS: &[&[u32]] = &[
     // 64-bit results onto their own sources: s_and_b64 s[4:5], s[4:5],
     // s[6:7]; s_lshl_b64 s[6:7], s[6:7], s2; s_not_b64 s[8:9], s[8:9].
     &[0x8784_0604, 0x8f86_0206, 0xbe88_0808, ENDPGM],
+    // A mesh group's request: s_mov_b32 m0, 0x3005; s_barrier;
+    // s_sendmsg sendmsg(MSG_GS_ALLOC_REQ); then a second request, which
+    // stops.
+    &[
+        0xbefc_03ff,
+        0x0000_3005,
+        0xbf8a_0000,
+        0xbf90_0009,
+        0xbf90_0009,
+        ENDPGM,
+    ],
 ];
 
 /// Every program: each instruction of the interpreter's tests followed by
@@ -1230,6 +1241,7 @@ fn check(
         assert_eq!(shader.vcc, expected.vcc, "{at}: VCC");
         assert_eq!(shader.exec, expected.exec, "{at}: EXEC");
         assert_eq!(shader.m0, expected.m0, "{at}: M0");
+        assert_eq!(shader.alloc, expected.alloc, "{at}: allocation request");
         assert_eq!(shader.scc, expected.scc, "{at}: SCC");
         assert_eq!(shader.exports, expected.exports, "{at}: exports");
         for reg in 0..=u8::MAX {

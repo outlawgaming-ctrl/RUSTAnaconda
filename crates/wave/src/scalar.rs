@@ -3,9 +3,9 @@
 //! mask.
 
 use crate::access::{Register, DWORD_BITS, LOW_DWORD};
-use crate::{base_name, Flow, Refusal, Wave64, LANES, QUAD_LANES};
+use crate::{base_name, mesh, Flow, Refusal, Wave64, LANES, QUAD_LANES};
 use anaconda_rdna::table::Field;
-use anaconda_rdna::{Hwreg, Instruction, Operand, Special, Value};
+use anaconda_rdna::{Hwreg, Instruction, Operand, Special, Value, MSG_GS_ALLOC_REQ};
 
 /// What `s_ff*` and `s_flbit*` give when no bit is found: -1.
 pub const NOT_FOUND: u64 = LOW_DWORD;
@@ -465,10 +465,19 @@ impl Wave64 {
     }
 
     /// An SOPP instruction.
-    pub(crate) fn program_control(&self, inst: &Instruction, name: &str) -> Result<Flow, Refusal> {
+    pub(crate) fn program_control(
+        &mut self,
+        inst: &Instruction,
+        name: &str,
+    ) -> Result<Flow, Refusal> {
         Ok(match Control::of(inst, name)? {
             Control::End => Flow::End,
             Control::Next => Flow::Next,
+            Control::Alloc if self.alloc.is_some() => return Err(mesh::SECOND_ALLOC),
+            Control::Alloc => {
+                self.alloc = Some(self.m0);
+                Flow::Next
+            }
             Control::Branch { when, dwords } if self.meets(when) => Flow::Branch(dwords),
             Control::Branch { .. } => Flow::Next,
         })
@@ -505,6 +514,9 @@ pub enum Control {
     Next,
     /// `s_endpgm`.
     End,
+    /// `s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)`: M0 becomes the wave's
+    /// allocation request (see [`mesh`]), then the next instruction.
+    Alloc,
     /// When `when` is met, the instruction `dwords` after the next one.
     Branch {
         /// The branch's condition.
@@ -532,6 +544,10 @@ impl Control {
             // no register.
             // A barrier waits for nothing a wave can see (see above).
             "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_barrier" => return Ok(Control::Next),
+            "s_sendmsg" if immediate(inst)? as u16 == MSG_GS_ALLOC_REQ => {
+                return Ok(Control::Alloc)
+            }
+            "s_sendmsg" => return Err(mesh::MESSAGE),
             "s_branch" => Condition::Always,
             "s_cbranch_scc0" => Condition::Scc(false),
             "s_cbranch_scc1" => Condition::Scc(true),

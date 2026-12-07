@@ -960,6 +960,28 @@ mod tests {
     }
 
     #[test]
+    fn a_barrier_goes_on_and_an_allocation_request_is_kept_once() {
+        use anaconda_wave::mesh::SECOND_ALLOC;
+        use state::{ALLOC, ALLOC_SENT, M0};
+        /// `s_barrier`.
+        const BARRIER: u32 = 0xbf8a_0000;
+        /// `s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)`.
+        const ALLOC_REQ: u32 = 0xbf90_0009;
+        let lowered = lower(&[BARRIER, ALLOC_REQ, ENDPGM], STEP_LIMIT);
+        assert!(lowered.program.contains("// s_barrier\ngo = 1u;"));
+        assert!(lowered.program.contains(&format!(
+            "st({ALLOC}u, ld({M0}u));\nst({ALLOC_SENT}u, 1u);\ngo = 2u;"
+        )));
+        // Only a second request stops, by name.
+        let refused = Stop::Program(Error::Refused {
+            offset: 1,
+            instruction: "s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)".to_string(),
+            refusal: SECOND_ALLOC,
+        });
+        assert_eq!(lowered.stops(), [refused]);
+    }
+
+    #[test]
     fn a_lowering_for_one_lane_holds_one_lane_and_has_that_waves_stops() {
         use anaconda_wave::launch::{CROSSES_UNLAUNCHED, LANE_NOT_LAUNCHED};
         /// `v_mov_b32 v1, 7`.
@@ -1136,8 +1158,10 @@ mod tests {
             .map(|program| own_text(&lower_lane(program, STEP_LIMIT)))
             .collect();
         // Changed only by the head's LAUNCH_REGION1 line (the second
-        // memory region's header); the programs' own text is as it was.
-        assert_eq!(digest(&all), 6_825_662_450_666_177_717, "{all}");
+        // memory region's header), then by every state offset after the
+        // head's two allocation dwords; the programs' own text is as it
+        // was.
+        assert_eq!(digest(&all), 12_040_550_003_856_073_392, "{all}");
     }
 
     #[test]

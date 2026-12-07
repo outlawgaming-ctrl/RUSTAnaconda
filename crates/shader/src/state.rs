@@ -34,8 +34,13 @@ pub(crate) const PRIM_MASK: usize = STEPS + 1;
 /// A bit for each kind of export target whose `done` export was made (see
 /// [`done_bit`]).
 pub(crate) const EXPORTS_DONE: usize = PRIM_MASK + 1;
-/// The first slot's first dword.
-pub(crate) const SLOTS: usize = EXPORTS_DONE + 1;
+/// Whether the wave made its allocation request: 0 or 1.
+pub(crate) const ALLOC_SENT: usize = EXPORTS_DONE + 1;
+/// M0 at the allocation request (`Wave64::alloc`); 0 with none.
+pub(crate) const ALLOC: usize = ALLOC_SENT + 1;
+/// The first slot's first dword. Every offset after the scalar head,
+/// the launch block's tail too, follows from it.
+pub(crate) const SLOTS: usize = ALLOC + 1;
 
 /// The bit of [`EXPORTS_DONE`] for `kind`.
 pub(crate) fn done_bit(kind: Kind) -> u32 {
@@ -436,6 +441,8 @@ impl Layout {
         state[SCC] = u32::from(wave.scc);
         state[STATUS] = Status::NOT_RUN;
         state[PRIM_MASK] = wave.prim_mask;
+        state[ALLOC_SENT] = u32::from(wave.alloc.is_some());
+        state[ALLOC] = wave.alloc.unwrap_or(0);
         for (slot, lane, at) in self.by_lane() {
             state[at] = match slot {
                 Slot::Vgpr(reg) => wave.vgpr(reg, lane),
@@ -508,7 +515,7 @@ impl Layout {
         block
     }
 
-    /// Sets `wave`'s scalar registers, the VGPRs the program names in the
+    /// Sets `wave`'s scalar registers, its allocation request, the VGPRs the program names in the
     /// lanes held and its exports to the targets the program names from
     /// one wave's `state`; an export's dwords in a lane not held are 0.
     /// Other VGPRs and exports keep their values, and so does what the wave
@@ -523,6 +530,7 @@ impl Layout {
         wave.exec = pair(state, EXEC);
         wave.m0 = state[M0];
         wave.scc = state[SCC] != 0;
+        wave.alloc = (state[ALLOC_SENT] != 0).then_some(state[ALLOC]);
         for (slot, lane, at) in self.by_lane() {
             if let Slot::Vgpr(reg) = slot {
                 wave.set_vgpr(reg, lane, state[at]);
@@ -605,6 +613,7 @@ mod tests {
         wave.m0 = 0x5555_aaaa;
         wave.scc = true;
         wave.prim_mask = 0x0c03_8421;
+        wave.alloc = Some(0x0004_0003);
         for lane in 0..LANES {
             wave.set_attribute(3, 1, lane, 3100 + lane as u32);
             wave.set_attribute(3, 2, lane, 3200 + lane as u32);
@@ -616,6 +625,7 @@ mod tests {
         assert_eq!(state[STATUS], Status::NOT_RUN);
         assert_eq!(state[SCC], 1);
         assert_eq!(state[PRIM_MASK], 0x0c03_8421);
+        assert_eq!(state[ALLOC_SENT..SLOTS], [1, 0x0004_0003]);
         assert_eq!(state[SLOTS + 5], 705);
         assert_eq!(state[SLOTS + LANES + 9], 3109, "attr3.y, not attr3.z");
         assert_eq!(state[SLOTS + 2 * LANES + 63], 263);
@@ -625,9 +635,15 @@ mod tests {
         layout.load(&state, &mut loaded);
         assert_eq!(loaded.sgprs, wave.sgprs);
         assert_eq!(
-            (loaded.vcc, loaded.exec, loaded.m0, loaded.scc),
-            (wave.vcc, wave.exec, wave.m0, wave.scc)
+            (loaded.vcc, loaded.exec, loaded.m0, loaded.scc, loaded.alloc),
+            (wave.vcc, wave.exec, wave.m0, wave.scc, wave.alloc)
         );
+        // No request, and a request of M0 = 0, are told apart.
+        for alloc in [None, Some(0)] {
+            wave.alloc = alloc;
+            layout.load(&layout.store(&wave), &mut loaded);
+            assert_eq!(loaded.alloc, alloc);
+        }
         for lane in 0..LANES {
             assert_eq!(loaded.vgpr(7, lane), wave.vgpr(7, lane));
             assert_eq!(loaded.vgpr(2, lane), wave.vgpr(2, lane));

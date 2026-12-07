@@ -19,6 +19,7 @@ use crate::memory::{
     NO_BOUND, OOB_MODE, OOB_SELECT_BITS, OOB_SELECT_SHIFT, RAW_BOUNDED, RAW_DWORDS, SELECTS_ONE,
     SELECT_MASK, SELECT_ONE, STRADDLES, STRIDE_SHIFT, SWIZZLED, SWIZZLE_ENABLE, TYPE_BITS,
 };
+use crate::mesh::{MESSAGE, SECOND_ALLOC};
 use crate::scalar::{extracted, FIELD_WIDTH, MODE_ROUND, PURE, REGISTER_BITS};
 use crate::vector::{plain, COMPARES, LANEWISE};
 use crate::{base_name, float, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES};
@@ -2773,6 +2774,55 @@ fn a_barrier_changes_nothing_while_lds_and_stores_stay_refused() {
         assert!(Wave64::refusal(&decoded(line)).is_some(), "{}", line.0);
         let mut wave = source_wave();
         assert!(run(&mut wave, &[line, ENDPGM]).is_err(), "{}", line.0);
+    }
+}
+
+const ALLOC_REQ: Line = ("s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)", &[0xbf900009]);
+/// 3 primitives and 5 vertices, as a mesh shader packs them.
+const MOV_M0_ALLOC: Line = ("s_mov_b32 m0, 0x3005", &[0xbefc03ff, 0x00003005]);
+
+#[test]
+fn an_allocation_request_records_m0_and_changes_no_register() {
+    let mut wave = source_wave();
+    run(&mut wave, &[MOV_M0_ALLOC, ENDPGM]).unwrap();
+    let before = snapshot(&wave);
+    assert_eq!(wave.alloc, None);
+    run(&mut wave, &[ALLOC_REQ, ENDPGM]).unwrap();
+    assert_eq!(wave.alloc, Some(0x3005));
+    assert!(snapshot(&wave) == before, "a request writes no register");
+    assert_eq!(Wave64::refusal(&decoded(ALLOC_REQ)), None);
+}
+
+#[test]
+fn a_second_allocation_request_in_a_wave_is_refused() {
+    let mut wave = Wave64::new();
+    wave.m0 = 7;
+    let stopped = run(&mut wave, &[ALLOC_REQ, MOV_M0_ALLOC, ALLOC_REQ, ENDPGM]);
+    assert!(
+        matches!(stopped, Err(Error::Refused { offset: 3, refusal, .. }) if refusal == SECOND_ALLOC),
+        "{stopped:?}"
+    );
+    assert_eq!(wave.alloc, Some(7), "the first request is kept");
+}
+
+#[test]
+fn every_other_message_is_refused_whatever_the_wave_holds() {
+    let lines: [Line; 3] = [
+        ("s_sendmsg sendmsg(MSG_INTERRUPT)", &[0xbf900001]),
+        ("s_sendmsg sendmsg(MSG_GS_DONE, GS_OP_NOP)", &[0xbf900003]),
+        // The request's message with a stream set.
+        ("s_sendmsg sendmsg(9, 0, 1)", &[0xbf900109]),
+    ];
+    for line in lines {
+        let mut wave = Wave64::new();
+        assert_eq!(
+            refusal(run(&mut wave, &[line, ENDPGM])),
+            MESSAGE,
+            "{}",
+            line.0
+        );
+        assert_eq!(wave.alloc, None, "{}", line.0);
+        assert_eq!(Wave64::refusal(&decoded(line)), Some(MESSAGE), "{}", line.0);
     }
 }
 
