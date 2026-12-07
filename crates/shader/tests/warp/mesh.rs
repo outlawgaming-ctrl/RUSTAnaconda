@@ -53,7 +53,7 @@ fn pass(gpu: &GpuContext, lowered: &Lowered, memory: &Memory) -> Vec<u32> {
     let regions = [Region::of(memory), Region::NONE];
     let launch = lowered
         .layout
-        .mesh_launch(&head(memory), regions, FIRST_GROUP);
+        .mesh_launch(&head(memory), regions, None, FIRST_GROUP);
     let waves = GROUPS as usize * GROUP_WAVES;
     let before = vec![0; waves * lowered.layout.wave_dwords()];
     let image = memory_image(memory);

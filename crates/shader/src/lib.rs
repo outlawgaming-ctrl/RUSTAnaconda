@@ -62,7 +62,8 @@ pub use provenance::{Most, Provenance};
 pub use rect::{fourth, Corner, GeometryStop, Rect};
 pub use sample::IMAGE_REGISTER;
 pub use state::{
-    draw_launch, memory_image, Layout, Region, Slot, Stop, DRAW_PRIM_MASK, MEMORY1_REGISTER,
+    draw_launch, memory_image, mesh_pass_launch, Layout, Region, Slot, Stop, DRAW_PRIM_MASK,
+    MEMORY1_REGISTER,
 };
 pub use survey::{survey, survey_inputs, Count, Survey, Tally};
 
