@@ -142,11 +142,17 @@ pub enum ColourFormat {
     /// `SPI_SHADER_FP16_ABGR`, compressed: red and green as half floats in
     /// dword 0 (red low), blue and alpha in dword 1.
     Abgr16Float,
+    /// `SPI_SHADER_UNORM16_ABGR`, compressed as [`ColourFormat::Abgr16Float`]
+    /// is, each channel an unsigned 16-bit fraction of 65535.
+    Abgr16Unorm,
+    /// `SPI_SHADER_UINT16_ABGR`, compressed as [`ColourFormat::Abgr16Float`]
+    /// is, each channel an unsigned 16-bit integer handed on as its bits.
+    Abgr16Uint,
 }
 
 impl ColourFormat {
-    /// The format a field value names; the 16-bit integer and normalised
-    /// formats, and a target that takes no export (`SPI_SHADER_ZERO`), are
+    /// The format a field value names; the 16-bit signed integer and signed
+    /// normalised formats, and a target that takes no export (`SPI_SHADER_ZERO`), are
     /// refused until a shader is seen to use them.
     pub fn of(field: u32) -> Result<ColourFormat, Refusal> {
         match field {
@@ -154,6 +160,8 @@ impl ColourFormat {
             2 => Ok(ColourFormat::Gr32),
             3 => Ok(ColourFormat::Ar32),
             4 => Ok(ColourFormat::Abgr16Float),
+            5 => Ok(ColourFormat::Abgr16Unorm),
+            7 => Ok(ColourFormat::Abgr16Uint),
             9 => Ok(ColourFormat::Abgr32),
             _ => Err(FORMAT),
         }
@@ -167,6 +175,8 @@ impl ColourFormat {
             ColourFormat::Gr32 => 2,
             ColourFormat::Ar32 => 3,
             ColourFormat::Abgr16Float => 4,
+            ColourFormat::Abgr16Unorm => 5,
+            ColourFormat::Abgr16Uint => 7,
             ColourFormat::Abgr32 => 9,
         }
     }
@@ -179,7 +189,9 @@ impl ColourFormat {
             ColourFormat::Gr32 => [Some(0), Some(1), None, None],
             ColourFormat::Ar32 => [Some(0), Some(ALPHA), None, None],
             ColourFormat::Abgr32 => [Some(0), Some(1), Some(2), Some(ALPHA)],
-            ColourFormat::Abgr16Float => [Some(0), Some(0), Some(2), Some(2)],
+            ColourFormat::Abgr16Float | ColourFormat::Abgr16Unorm | ColourFormat::Abgr16Uint => {
+                [Some(0), Some(0), Some(2), Some(2)]
+            }
         }
     }
 }
@@ -242,7 +254,15 @@ pub fn meaning(exported: &Exported, lane: usize, format: ColourFormat) -> Result
 /// An active lane's colour through `format`.
 fn colour(exported: &Exported, lane: usize, format: ColourFormat) -> Result<Output, Refusal> {
     let how = exported.how;
-    let compressed = format == ColourFormat::Abgr16Float;
+    let compressed = matches!(
+        format,
+        ColourFormat::Abgr16Float | ColourFormat::Abgr16Unorm | ColourFormat::Abgr16Uint
+    );
+    let single = |half: u32| match format {
+        ColourFormat::Abgr16Unorm => (half as f32 / f32::from(u16::MAX)).to_bits(),
+        ColourFormat::Abgr16Uint => half,
+        _ => half_to_single(half as u16),
+    };
     let channels = format.channels();
     let outside = (0..SOURCES).any(|s| how.enable >> s & 1 == 1 && channels[s].is_none());
     if how.compr != compressed || how.enable == 0 || outside {
@@ -257,8 +277,8 @@ fn colour(exported: &Exported, lane: usize, format: ColourFormat) -> Result<Outp
                 0 => {}
                 0b11 => {
                     let dword = exported.values[source][lane];
-                    out[2 * pair] = Some(half_to_single(dword as u16));
-                    out[2 * pair + 1] = Some(half_to_single((dword >> 16) as u16));
+                    out[2 * pair] = Some(single(dword & 0xffff));
+                    out[2 * pair + 1] = Some(single(dword >> 16));
                 }
                 _ => return Err(FIELDS),
             }

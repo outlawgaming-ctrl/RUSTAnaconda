@@ -4849,8 +4849,20 @@ fn a_position_parameter_and_colour_mean_what_the_host_draws() {
         meaning(&mrt(0xc, true, halves), 0, F::Abgr16Float),
         Ok(Output::Colour([None, None, Some(HALF), Some(QUARTER)]))
     );
+    // Unsigned fractions: 1.0 and 0.0 in sources 0 and 2.
+    let fractions = [0x0000_ffff; SOURCES];
+    assert_eq!(
+        meaning(&mrt(0xf, true, fractions), 0, F::Abgr16Unorm),
+        Ok(Output::Colour([ONE, 0, ONE, 0].map(Some)))
+    );
+    // Unsigned integers: their bits.
+    assert_eq!(
+        meaning(&mrt(0x3, true, [0x0002_0001; SOURCES]), 0, F::Abgr16Uint),
+        Ok(Output::Colour([Some(1), Some(2), None, None]))
+    );
     // Fields the format does not take.
     let refused = [
+        (F::Abgr16Unorm, 0b0001, false),
         (F::R32, 0b0010, false),
         (F::R32, 0b0000, false),
         (F::Gr32, 0b0100, false),
@@ -4895,6 +4907,8 @@ fn only_the_colour_formats_shaders_use_are_read() {
         (2, F::Gr32),
         (3, F::Ar32),
         (4, F::Abgr16Float),
+        (5, F::Abgr16Unorm),
+        (7, F::Abgr16Uint),
         (9, F::Abgr32),
     ];
     for field in 0..16 {
