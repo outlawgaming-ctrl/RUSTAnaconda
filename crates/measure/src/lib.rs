@@ -78,9 +78,11 @@ pub enum Hatch {
     /// it. There are two kinds. A result that rounds assumes the console
     /// rounds to nearest even; that count goes when the program resource
     /// register, which holds the float mode, reaches the launch. A
-    /// reciprocal or root runs as a stand-in for the console's, which is
-    /// within about one unit in the last place (correctly rounded, but
-    /// for `v_rsq_f32`, the reciprocal of the rounded root); that
+    /// reciprocal, root, power of two or base-two logarithm runs as a
+    /// stand-in for the console's, which is within about one unit in the
+    /// last place (correctly rounded, but for `v_rsq_f32`, the reciprocal
+    /// of the rounded root, and `v_exp_f32` and `v_log_f32`, within 0.51
+    /// units); that
     /// count goes when a captured run establishes the console's results.
     /// An `image_sample` counts it too: its bilinear weights, snapped to
     /// 256ths, and its footprint gate (docs/shader-draw-form.md §11.10)

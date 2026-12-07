@@ -249,11 +249,11 @@ pub const FLOWS: &[&[u32]] = &[
     // zero below the smallest normal half float, as without the write.
     &[0xba80_3801, 0x0000_0000, 0x5e02_0500, ENDPGM],
     // s_mov_b64 exec, -1, then a lane instruction: v_mov_b32 v1, 7, and
-    // one the interpreter refuses whatever a wave holds (v_exp_f32 v0,
+    // one the interpreter refuses whatever a wave holds (v_sin_f32 v0,
     // v1). A wave launched with one lane stops at either for the lanes
     // that were not launched.
     &[0xbefe_04c1, 0x7e02_0287, ENDPGM],
-    &[0xbefe_04c1, 0x7e00_4b01, ENDPGM],
+    &[0xbefe_04c1, 0x7e00_6b01, ENDPGM],
     // A target exported twice, and a position after the done one: exp
     // param0 v4, v5, v6, v7 twice; exp pos0 v1, v2, v3, v0 done then exp
     // pos1 v0, v0, v0, v0 done.
@@ -853,6 +853,23 @@ pub const FLOWS: &[&[u32]] = &[
         0x1100_dfac,
         0xe010_0001, // buffer_store_format_x v4, off, s[0:3], 0 offset:1
         0x8000_0400,
+        ENDPGM,
+    ],
+    // Compute replay plan I's batch in one program: two stand-ins and a
+    // mixed-precision sum in one float unit, each feeding the next, then
+    // a negated choice, a bit count and an SDWA write into its own source.
+    &[
+        0x7e02_4f00, // v_log_f32_e32 v1, v0
+        0xd5a5_0003, // v_exp_f32_e64 v3, -v1
+        0x2000_0101,
+        0xcc20_1004, // v_fma_mix_f32 v4, v3, v2, v1 op_sel:[0,1,0] op_sel_hi:[0,1,0]
+        0x1406_0503,
+        0xd501_0005, // v_cndmask_b32_e64 v5, v4, -v4, vcc
+        0x41aa_0904,
+        0xd764_0006, // v_bcnt_u32_b32 v6, v5, v2
+        0x0002_0505,
+        0x360a_0af9, // v_and_b32_sdwa v5, v6, v5 dst_sel:WORD_1
+        0x0501_1506, // dst_unused:UNUSED_PRESERVE src0_sel:BYTE_1 src1_sel:WORD_1
         ENDPGM,
     ],
 ];

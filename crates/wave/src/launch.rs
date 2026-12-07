@@ -162,10 +162,12 @@ pub fn reads_mask_as_number(inst: &Instruction) -> bool {
             read.into_iter()
                 .any(|(source, _)| is_test(source) || !mask_to_mask && is_mask(source))
         }
-        Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 => {
-            // A third value is a value too.
+        Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 | Encoding::Vop3p => {
+            // A third value is a value too, and so is every source of a
+            // packed opcode.
             let values = match lanewise(base_name(inst.info.name)) {
                 Some((op, _)) if op.third().is_some() => sources.len(),
+                _ if inst.encoding == Encoding::Vop3p => sources.len(),
                 _ => MASK_SOURCE,
             };
             let given = sources.iter().take(values);

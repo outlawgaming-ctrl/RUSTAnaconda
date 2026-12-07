@@ -490,6 +490,9 @@ fn a_call_targets_class_is_named_and_nothing_is_known_behind_it() {
     );
 }
 
+/// `v_fma_mix_f32 v1, v0, v2, 0 op_sel:[0,1,0] op_sel_hi:[0,1,0]`.
+const FMA_MIX: [u32; 2] = [0xcc20_1001, 0x1202_0500];
+
 #[test]
 fn the_mode_is_followed_through_its_accepted_writes() {
     let mode = |parts: &[&[u32]]| {
@@ -513,6 +516,9 @@ fn the_mode_is_followed_through_its_accepted_writes() {
     assert_eq!(mode(&[SKIP_TWO, MODE_F0]), "not static");
     // An exact float operation does not rest on the mode.
     assert_eq!(traced(&[VECTOR_COPY, ENDPGM]).modes, Tally::new());
+    // The mixed-precision fused multiply-add rounds its f32 result.
+    let mixed = traced(&[&FMA_MIX, ENDPGM]).modes;
+    assert_eq!(mixed.into_keys().collect::<Vec<_>>(), ["launch"]);
 }
 
 #[test]

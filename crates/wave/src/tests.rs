@@ -579,6 +579,15 @@ const LANEWISE_CASES: &[LanewiseCase] = &[
         ]),
         None,
     ),
+    // 2, 1, 2 and 32 bits set in v0, plus v2.
+    (
+        ("v_bcnt_u32_b32 v1, v0, v2", &[0xd7640001, 0x00020500]),
+        Some([
+            0x00000000, 0x80000001, 0x800000f2, 0x00000020, 0x00000000, 0x80000001, 0x800000f2,
+            0x00000020,
+        ]),
+        None,
+    ),
     (
         ("v_and_b32_e32 v1, v0, v2", &[0x36020500]),
         Some([
@@ -698,6 +707,30 @@ const LANEWISE_CASES: &[LanewiseCase] = &[
         ),
         Some([
             0xfffffffe, 0x80000000, 0x800000f0, 0xffffffff, 0x00000014, 0x80000000, 0x00000021,
+            0x00000000,
+        ]),
+        None,
+    ),
+    // The VOP3 form's abs and neg act on a source's sign bit, as on a
+    // float's.
+    (
+        (
+            "v_cndmask_b32_e64 v1, v0, -v2, vcc",
+            &[0xd5010001, 0x41aa0500],
+        ),
+        Some([
+            0x7ffffffe, 0x80000000, 0x000000f0, 0xffffffff, 0x00000014, 0x00000000, 0x00000021,
+            0x80000000,
+        ]),
+        None,
+    ),
+    (
+        (
+            "v_cndmask_b32_e64 v1, -|v0|, |v2|, s[4:5]",
+            &[0xd5010301, 0x20120500],
+        ),
+        Some([
+            0x7ffffffe, 0x80000000, 0x000000f0, 0xffffffff, 0x80000014, 0x00000000, 0x80000021,
             0x00000000,
         ]),
         None,
@@ -838,6 +871,90 @@ fn every_lanewise_opcode_gives_the_isa_result_in_both_halves() {
         assert_eq!(wave.vcc, vcc, "{}: VCC", line.0);
         assert_eq!(wave.exec, exec, "{}: EXEC", line.0);
         assert_eq!(pair(&wave, 4), s4, "{}: s[4:5]", line.0);
+    }
+}
+
+// --- SDWA -------------------------------------------------------------------
+
+/// What the SDWA lines read: v0, v2 and s0, and v1 before them.
+const SDWA_V0: u32 = 0xf1e2_d3c4;
+const SDWA_V2: u32 = 0x8070_60df;
+const SDWA_S0: u32 = 0x1234_80ff;
+const SDWA_OLD: u32 = 0x1234_5678;
+
+/// Lane-wise integer opcodes with SDWA, and v1 in each active lane after,
+/// worked out by hand from the selects.
+const SDWA_CASES: [(Line, u32); 6] = [
+    // 0xd3c4 & v2.
+    (
+        (
+            "v_and_b32_sdwa v1, v0, v2 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:WORD_0 src1_sel:DWORD",
+            &[0x360204f9, 0x06040600],
+        ),
+        0x0000_40c4,
+    ),
+    // 0xd3 & 0x8070 = 0x50 to the high word, the low word kept.
+    (
+        (
+            "v_and_b32_sdwa v1, v0, v2 dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE src0_sel:BYTE_1 src1_sel:WORD_1",
+            &[0x360204f9, 0x05011500],
+        ),
+        0x0050_5678,
+    ),
+    // 0xfffffff1 & 0xdf = 0xd1 to byte 2, copies of its bit 7 above.
+    (
+        (
+            "v_and_b32_sdwa v1, sext(v0), v2 dst_sel:BYTE_2 dst_unused:UNUSED_SEXT src0_sel:BYTE_3 src1_sel:BYTE_0",
+            &[0x360204f9, 0x000b0a00],
+        ),
+        0xffd1_0000,
+    ),
+    (
+        (
+            "v_mov_b32_sdwa v1, v0 dst_sel:WORD_1 dst_unused:UNUSED_PAD src0_sel:DWORD",
+            &[0x7e0202f9, 0x00060500],
+        ),
+        0xd3c4_0000,
+    ),
+    (
+        (
+            "v_mov_b32_sdwa v1, sext(v0) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:WORD_1",
+            &[0x7e0202f9, 0x000d0600],
+        ),
+        0xffff_f1e2,
+    ),
+    // 0x80 + 0xdf = 0x15f: its low byte over v1's.
+    (
+        (
+            "v_add_nc_u32_sdwa v1, s0, v2 dst_sel:BYTE_0 dst_unused:UNUSED_PRESERVE src0_sel:BYTE_1 src1_sel:BYTE_0",
+            &[0x4a0204f9, 0x00811000],
+        ),
+        0x1234_565f,
+    ),
+];
+
+#[test]
+fn sdwa_reads_and_writes_the_fields_it_selects() {
+    let exec = 0xffff_0000_0000_ffff;
+    for (line, want) in SDWA_CASES {
+        let mut wave = Wave64::new();
+        wave.exec = exec;
+        wave.sgprs[0] = SDWA_S0;
+        fill(&mut wave, 0, |_| SDWA_V0);
+        fill(&mut wave, 1, |_| SDWA_OLD);
+        fill(&mut wave, 2, |_| SDWA_V2);
+        run(&mut wave, &[line, ENDPGM]).unwrap_or_else(|e| panic!("{}: {e}", line.0));
+        expect(
+            &wave,
+            1,
+            |l| {
+                if exec >> l & 1 == 1 {
+                    want
+                } else {
+                    SDWA_OLD
+                }
+            },
+        );
     }
 }
 
@@ -3657,6 +3774,63 @@ const FLOAT_CASES: &[FloatCase] = &[
             ([F1 | MINUS, 0, 0], Err(float::NAN)),
         ],
     ),
+    // 2^0.5, and 2^-126, the smallest normal; 2^-1.
+    (
+        ("v_exp_f32_e32 v1, v0", &[0x7e024b00]),
+        &[
+            ([F0_5, 0, 0], Ok(0x3fb5_04f3)),
+            ([0xc2fc_0000, 0, 0], Err(float::DENORMAL)),
+        ],
+    ),
+    (
+        ("v_exp_f32_e64 v1, -v0", &[0xd5a50001, 0x20000100]),
+        &[([F1, 0, 0], Ok(F0_5))],
+    ),
+    // Mixed precision: 1.5 times 2.5, a half float in v2's high word.
+    (
+        (
+            "v_fma_mix_f32 v1, v0, v2, 0 op_sel:[0,1,0] op_sel_hi:[0,1,0]",
+            &[0xcc201001, 0x12020500],
+        ),
+        &[([F1_5, 0x4100_3c00, 0], Ok(0x4070_0000))],
+    ),
+    // -1.5 (v0's high word) times |-2| (v2's low word) plus 0.5 (v3's low
+    // word); a half NaN, a half denormal, and both, the NaN named.
+    (
+        (
+            "v_fma_mix_f32 v1, -v0, |v2|, v3 op_sel:[1,0,0] op_sel_hi:[1,1,1]",
+            &[0xcc204a01, 0x3c0e0500],
+        ),
+        &[
+            ([0x3e00_0000, 0x0000_c000, 0x0000_3800], Ok(0xc020_0000)),
+            ([0x7e00_0000, 0x0000_c000, 0x0000_3800], Err(float::NAN)),
+            (
+                [0x3e00_0000, 0x0000_0001, 0x0000_3800],
+                Err(float::DENORMAL),
+            ),
+            ([0x3e00_0000, 0x0000_0001, 0x0000_7e00], Err(float::NAN)),
+        ],
+    ),
+    // Three single floats: 3.75, clamped to 1.
+    (
+        (
+            "v_fma_mix_f32 v1, v0, v2, v3 clamp",
+            &[0xcc208001, 0x040e0500],
+        ),
+        &[([F1_5, F2_5, 0], Ok(F1))],
+    ),
+    // log2 4, of -1, and of |-4| and 0.5 clamped.
+    (
+        ("v_log_f32_e32 v1, v0", &[0x7e024f00]),
+        &[
+            ([F4, 0, 0], Ok(0x4000_0000)),
+            ([F1 | MINUS, 0, 0], Err(float::NAN)),
+        ],
+    ),
+    (
+        ("v_log_f32_e64 v1, |v0| clamp", &[0xd5a78101, 0x00000100]),
+        &[([F4 | MINUS, 0, 0], Ok(F1)), ([F0_5, 0, 0], Ok(0))],
+    ),
     (
         ("v_add_f32_e64 v1, v0, v2", &[0xd5030001, 0x00020500]),
         &[([F1_5, F2_5, 0], Ok(F4))],
@@ -4168,7 +4342,7 @@ fn float_modifiers_not_applied_are_refused_whatever_the_wave_holds() {
         ),
         // Opcodes with no established result stay refused.
         (
-            ("v_exp_f32_e64 v1, v0", &[0xd5a50001, 0x00000100]),
+            ("v_sin_f32_e64 v1, v0", &[0xd5b50001, 0x00000100]),
             Refusal::Opcode,
         ),
     ];
@@ -4218,8 +4392,8 @@ fn the_first_lane_to_refuse_names_the_stop() {
 fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
     let misaligned = Refusal::Unestablished("a misaligned SGPR tuple");
     let dpp16_source_mods = Refusal::Modifier("DPP16 source neg or abs");
-    let cases: [(Line, Refusal); 36] = [
-        (("v_exp_f32_e32 v0, v1", &[0x7e004b01]), Refusal::Opcode),
+    let cases: [(Line, Refusal); 42] = [
+        (("v_sin_f32_e32 v0, v1", &[0x7e006b01]), Refusal::Opcode),
         // Hardware register writes: a single-float round mode other than
         // nearest even, MODE bits past 7, another register, and the
         // forms that read or write a register's value.
@@ -4268,12 +4442,51 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
             ),
             Refusal::Modifier("clamp"),
         ),
+        // A mixed-precision constant other than 0, op_sel on a single
+        // float, and the mixed-precision FMAs to a half float.
+        (
+            ("v_fma_mix_f32 v1, v0, v2, 1.0", &[0xcc200001, 0x03ca0500]),
+            crate::mix::MIXED_CONSTANT,
+        ),
         (
             (
-                "v_mov_b32_sdwa v0, v1 dst_sel:WORD_1 dst_unused:UNUSED_PAD src0_sel:DWORD",
-                &[0x7e0002f9, 0x00060501],
+                "v_fma_mix_f32 v1, v0, v2, v3 op_sel:[1,0,0]",
+                &[0xcc200801, 0x040e0500],
+            ),
+            Refusal::Modifier("op_sel"),
+        ),
+        (
+            ("v_fma_mixlo_f16 v1, v0, v2, v3", &[0xcc210001, 0x040e0500]),
+            Refusal::Opcode,
+        ),
+        // SDWA on what is not a lane-wise integer opcode, and its clamp.
+        (
+            (
+                "v_cmp_eq_u32_sdwa vcc, v0, v2 src0_sel:WORD_0 src1_sel:DWORD",
+                &[0x7d8404f9, 0x06040000],
             ),
             Refusal::Modifier("sdwa"),
+        ),
+        (
+            (
+                "v_add_co_ci_u32_sdwa v1, vcc, v0, v2, vcc dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:WORD_0 src1_sel:DWORD",
+                &[0x500204f9, 0x06040600],
+            ),
+            Refusal::Modifier("sdwa"),
+        ),
+        (
+            (
+                "v_cndmask_b32_sdwa v1, v0, v2, vcc dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:WORD_0 src1_sel:DWORD",
+                &[0x020204f9, 0x06040600],
+            ),
+            Refusal::Modifier("sdwa"),
+        ),
+        (
+            (
+                "v_add_nc_u32_sdwa v1, v0, v2 clamp dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:DWORD",
+                &[0x4a0204f9, 0x06062600],
+            ),
+            Refusal::Modifier("clamp"),
         ),
         (("s_mov_b32 s0, ttmp0", &[0xbe80036c]), Refusal::Operand),
         (
@@ -4634,10 +4847,10 @@ fn branches_and_falling_off_the_end_leave_the_program_with_an_error() {
 #[test]
 fn errors_name_the_instruction() {
     let mut wave = Wave64::new();
-    let error = run(&mut wave, &[NOP, ("v_exp_f32_e32 v0, v1", &[0x7e004b01])]).unwrap_err();
+    let error = run(&mut wave, &[NOP, ("v_sin_f32_e32 v0, v1", &[0x7e006b01])]).unwrap_err();
     assert_eq!(
         error.to_string(),
-        "dword 1: v_exp_f32_e32 v0, v1: opcode not run by the reference interpreter"
+        "dword 1: v_sin_f32_e32 v0, v1: opcode not run by the reference interpreter"
     );
     let error = run(&mut wave, &[BRANCH_SELF]).unwrap_err();
     assert_eq!(

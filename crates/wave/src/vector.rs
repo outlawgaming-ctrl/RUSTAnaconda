@@ -8,6 +8,7 @@
 
 use crate::access::{vgpr, Register, DWORD_BITS};
 use crate::float::{self, Third};
+use crate::sdwa::SubDword;
 use crate::{lane_set, Half, Refusal, Wave64, HALF_LANES, HALVES};
 use anaconda_rdna::table::{Field, Mods};
 use anaconda_rdna::{Dpp16, DppCtrl, InputMods, Instruction, Modifiers, Operand, Special, Value};
@@ -380,6 +381,11 @@ pub const LANEWISE: &[(&str, Lanewise)] = &[
                 .wrapping_add(b)
         }),
     ),
+    // The set bits of source 0, plus source 1 (`v_bcnt_u32_b32`).
+    (
+        "v_bcnt_u32_b32",
+        Lanewise::Value(|a, b| a.count_ones().wrapping_add(b)),
+    ),
     ("v_add_co_u32", Lanewise::CarryOut(u32::overflowing_add)),
     ("v_sub_co_u32", Lanewise::CarryOut(u32::overflowing_sub)),
     (
@@ -476,7 +482,10 @@ impl Wave64 {
         op: Lanewise,
         writes_exec: bool,
     ) -> Result<(), Refusal> {
-        modifiers(inst, 0, float_result(op))?;
+        let sub_dword = SubDword::of(inst, op)?;
+        if sub_dword.is_none() {
+            modifiers(inst, 0, modified_sources(op))?;
+        }
         let dpp = matches!(inst.modifiers, Modifiers::Dpp16(_) | Modifiers::Dpp8(_));
         // No float compare's table entry has DPP today: named so that one
         // given it is refused too.
@@ -496,6 +505,8 @@ impl Wave64 {
             .find(|o| matches!(o.value, Value::Vgpr { .. }));
         let third = op.third_value(vector_dst, sources);
         let vector_dst = vector_dst.map(vgpr).transpose()?;
+        // An SDWA destination keeps or replaces its other bits.
+        let held = (sub_dword, vector_dst);
         let mask_dst = destinations
             .iter()
             .find(|o| !matches!(o.value, Value::Vgpr { .. }));
@@ -513,8 +524,14 @@ impl Wave64 {
         }
         let mut results = [HalfResult::default(); HALVES];
         for half in Half::BOTH {
-            results[half.index()] =
-                self.lanewise_half(inst, op, (sources, third), mask_in, half, writes_mask)?;
+            results[half.index()] = self.lanewise_half(
+                inst,
+                op,
+                (sources, third),
+                (mask_in, writes_mask),
+                held,
+                half,
+            )?;
         }
         let mask = Half::join(results.map(|r| r.mask));
         if let Some(dst) = mask_dst {
@@ -534,15 +551,16 @@ impl Wave64 {
         Ok(())
     }
 
-    /// One half of a lane-wise instruction, from the state before it.
+    /// One half of a lane-wise instruction, from the state before it:
+    /// `held` is its SDWA fields and its VGPR destination.
     fn lanewise_half(
         &self,
         inst: &Instruction,
         op: Lanewise,
         (sources, third): (&[Operand], Option<&Operand>),
-        mask_in: u64,
+        (mask_in, writes_mask): (u64, bool),
+        (sub_dword, destination): (Option<SubDword>, Option<u8>),
         half: Half,
-        writes_mask: bool,
     ) -> Result<HalfResult, Refusal> {
         let clamp = clamps(inst);
         let exec = half.bits(self.exec);
@@ -560,8 +578,18 @@ impl Wave64 {
                 Some(op) => self.lane_value(inst, op, half, lane),
                 None => Ok(0),
             });
-            let values = [a, rest[0]?, rest[1]?];
+            let mut values = [a, rest[0]?, rest[1]?];
+            if let Some(sub) = sub_dword {
+                values[0] = sub.source(0, values[0]);
+                values[1] = sub.source(1, values[1]);
+            }
             let (value, bit) = op.apply(half.wave_lane(lane), values, lane_set(mask_in, lane))?;
+            let value = match (sub_dword, value, destination) {
+                (Some(sub), Some(value), Some(reg)) => {
+                    Some(sub.place(value, self.vgpr_in(half, reg, lane)))
+                }
+                (_, value, _) => value,
+            };
             // Only a float result is clamped (`modifiers`).
             let value = match value {
                 Some(value) if clamp => Some(float::clamped(value)?),
@@ -664,11 +692,15 @@ pub fn clamps(inst: &Instruction) -> bool {
     matches!(inst.modifiers, Modifiers::Vop3 { clamp: true, .. })
 }
 
-/// Whether `op` is a float opcode, and then whether its result is a float.
-fn float_result(op: Lanewise) -> Option<bool> {
+/// Whether `op`'s sources take abs and neg, and then whether its result is
+/// a float, which a clamp applies to. A float opcode's do, and so do
+/// `v_cndmask_b32`'s: LLVM gives its VOP3 form the float source modifiers
+/// and folds a float negation or absolute value of either choice into
+/// them, so they act on the sign bit as a float's do.
+fn modified_sources(op: Lanewise) -> Option<bool> {
     match op {
         Lanewise::Float(op) => Some(op.clamps),
-        Lanewise::FloatCompare(_) => Some(false),
+        Lanewise::FloatCompare(_) | Lanewise::Select => Some(false),
         _ => None,
     }
 }
@@ -691,9 +723,11 @@ pub(crate) fn plain(inst: &Instruction, op_sel_used: u8) -> Result<(), Refusal> 
     modifiers(inst, op_sel_used, None)
 }
 
-/// As [`plain`], but for a float opcode (`float_result`: whether its
-/// result is a float): there the abs and neg of a source are applied where
-/// the opcode's table entry has them, and so is a clamp of a float result.
+/// As [`plain`], but for an opcode whose sources take abs and neg
+/// (`float_result`: whether its result is a float, see
+/// [`modified_sources`]): there the abs and neg of a source are applied
+/// where the opcode's table entry has them, and so is a clamp of a float
+/// result.
 /// A bit set where the entry has none is still refused, and so are omod,
 /// which the hardware ignores under one float mode, and sext.
 fn modifiers(

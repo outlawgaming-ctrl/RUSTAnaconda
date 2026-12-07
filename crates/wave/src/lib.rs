@@ -19,9 +19,11 @@
 //! Two classes of single-float result are the exception, and are named
 //! so that a shader holding one is counted as approximate
 //! ([`float::Basis`]): results that round, which assume the console
-//! rounds to nearest even, and the reciprocal and roots, which run as a
-//! stand-in for the console's (correctly rounded, but for `v_rsq_f32`,
-//! the reciprocal of the rounded root).
+//! rounds to nearest even, and the reciprocal, roots, power of two and
+//! base-two logarithm, which run as a stand-in for the console's
+//! (correctly rounded, but for `v_rsq_f32`, the reciprocal of the rounded
+//! root, and the power and logarithm, within 0.51 units in the last
+//! place).
 //!
 //! It runs the instructions around the wave operations: the scalar ALU and
 //! compares on 32- and 64-bit values, program control, jumps and calls
@@ -76,7 +78,9 @@ pub mod lanes;
 pub mod launch;
 pub mod memory;
 pub mod mesh;
+pub mod mix;
 pub mod scalar;
+pub mod sdwa;
 pub mod store;
 pub mod vector;
 
@@ -493,6 +497,7 @@ impl Wave64 {
             Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 => {
                 self.vector(inst, name).map(|()| Flow::Next)
             }
+            Encoding::Vop3p if name == mix::NAME => self.mix(inst).map(|()| Flow::Next),
             Encoding::Ds => self.data_share(inst, name).map(|()| Flow::Next),
             Encoding::Vintrp => self.interpolate(inst, name).map(|()| Flow::Next),
             Encoding::Exp => self.export(inst).map(|()| Flow::Next),

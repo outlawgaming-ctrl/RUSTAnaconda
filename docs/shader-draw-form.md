@@ -2696,3 +2696,37 @@ compute, and drawn from what the waves exported.
    with three WARP tests (a second region, one region, a link and three
    regions refused), which run on Windows CI only. Not run there or in
    the game from this change.
+14. Built, interpreter and lowering only (compute replay plan I): the
+   instruction batch the logged cull program 654 needs beyond the store
+   forms. `v_bcnt_u32_b32` counts source 0's set bits and adds source 1.
+   `v_cndmask_b32_e64` takes neg and abs on its sources as bit edits.
+   SDWA on the lane-wise integer opcodes (`anaconda_wave::sdwa`) reads
+   each source's byte, word or dword field, zero- or sign-extended, and
+   places the result in the destination field padded, sign-extended or
+   with the other bits kept; refused: SDWA on a compare, a carry, a
+   select or any non-lane-wise opcode, clamp, omod, source neg or abs,
+   and `dst_unused` 3. `v_exp_f32` and `v_log_f32` run integer stand-ins
+   for exp2 and log2 (`float::power`): table and series steps whose
+   result is within 0.51 ulp of the true value, the same bits in the
+   interpreter and the lowering, so each counts
+   `Hatch::ShaderApproximate`; a result the hardware would make a
+   denormal (exp2 at or below -126) is refused `DENORMAL`. The hardware's
+   results are approximate too, and how is not established from an
+   open source, so no stand-in is claimed to match them bit for bit. `v_fma_mix_f32` widens each source
+   it reads as a half (op_sel_hi, with op_sel for the high half)
+   exactly, maps a half denormal or NaN to the single forms the fused
+   multiply-add refuses, and runs `v_fma_f32`'s fused step; refused:
+   op_sel without op_sel_hi, a constant other than 0 in a mixed source,
+   and the mixlo and mixhi forms. Read from the disassembly, the one
+   form 654 still stops on by name is `image_gather4_l` and
+   `image_gather4_l_o` (step G); at run time it can stop on a refused
+   value (a denormal, a NaN, exp2 at or below -126).
+   Proof: compiled and unit tested (each opcode and modifier, the exp2
+   and log2 stand-ins against correctly rounded worked values and f64
+   sweeps, the tables against their definitions, each refusal; the mix
+   halves seen failing swapped), a C++ translation of the HLSL helpers
+   matched the interpreter on 1,080,028 exp2 and log2 inputs and all
+   65,536 halves, the corpus gains a pass using every new form, which
+   completes on 4 whole and 94 lone worlds, and clippy-clean for a
+   Windows target. The HLSL was not compiled with FXC here; the WARP
+   comparisons run on Windows CI only; not run in the game.

@@ -23,7 +23,10 @@
 //! square root correctly rounded, and `v_rsq_f32` as the reciprocal of
 //! that root, so rounded twice. Over every single float that is never
 //! more than one unit in the last place from the correctly rounded value,
-//! and under 1.5 from the true one.
+//! and under 1.5 from the true one. The power of two and the base-two
+//! logarithm, which the console also gives to about one unit, run as the
+//! stand-ins of [`power`], in integers, within 0.51 units of the true
+//! value.
 //!
 //! Each opcode checks a lane's inputs for a NaN, then for a denormal, then
 //! its result, so a lane has one reason to stop.
@@ -101,7 +104,8 @@ pub enum Basis {
     NearestEven,
     /// The hardware's result is within about one unit in the last place
     /// and no reference gives it: a stand-in runs, correctly rounded but
-    /// for `v_rsq_f32`, which rounds twice (the module's text).
+    /// for `v_rsq_f32`, which rounds twice, and `v_exp_f32` and
+    /// `v_log_f32`, within 0.51 units ([`power`]; the module's text).
     StandIn,
 }
 
@@ -297,6 +301,12 @@ fn square_root(a: u32) -> Result<u32, Refusal> {
     settle(float(a).sqrt(), true)
 }
 
+/// `v_fma_f32`: `a * b + c`, rounded once; `v_fma_mix_f32` runs it too.
+pub const FUSED: Op = Op {
+    third: Third::Source,
+    ..rounded(fused)
+};
+
 /// The refusals of arithmetic that reads floats and gives one.
 const ARITHMETIC: &[Refusal] = &[NAN, DENORMAL];
 /// Those of the opcodes that order their operands.
@@ -349,13 +359,7 @@ pub const OPS: &[(&str, Op)] = &[
         "v_mul_legacy_f32",
         rounded(|[a, b, _]| legacy_multiply(a, b)),
     ),
-    (
-        "v_fma_f32",
-        Op {
-            third: Third::Source,
-            ..rounded(fused)
-        },
-    ),
+    ("v_fma_f32", FUSED),
     (
         "v_fmac_f32",
         Op {
@@ -477,6 +481,8 @@ pub const OPS: &[(&str, Op)] = &[
         stand_in(|[a, _, _]| square_root(a).and_then(reciprocal)),
     ),
     ("v_sqrt_f32", stand_in(|[a, _, _]| square_root(a))),
+    ("v_exp_f32", stand_in(|[a, _, _]| power::exp(a))),
+    ("v_log_f32", stand_in(|[a, _, _]| power::log(a))),
 ];
 
 /// The relations of two floats, as the bits of a compare's condition.
@@ -527,6 +533,38 @@ pub fn compare(relations: u8, a: u32, b: u32) -> Result<bool, Refusal> {
     Ok(relations & relation(a, b) != 0)
 }
 
+/// A half float's fraction bits, its exponent field of an infinity or a
+/// NaN, and a single float's exponent field less a half float's of the
+/// same power of two (127 - 15).
+const HALF_FRACTION_BITS: u32 = 10;
+const HALF_EXPONENT_MAX: u32 = 0x1f;
+const HALF_REBIAS: u32 = 112;
+/// Bits of a single float's fraction.
+const SINGLE_FRACTION_BITS: u32 = 23;
+/// A quiet single NaN's magnitude.
+const QUIET_NAN: u32 = 0x7fc0_0000;
+
+/// Half float `half` (its low word) as a single float: exact for a zero,
+/// a normal and an infinity. A half denormal gives the smallest single
+/// denormal of its sign and a half NaN a quiet NaN of its sign, so either
+/// is refused as float arithmetic refuses a single one.
+pub fn of_half(half: u32) -> u32 {
+    let sign = (half >> (u16::BITS - 1) & 1) << (u32::BITS - 1);
+    let exponent = half >> HALF_FRACTION_BITS & HALF_EXPONENT_MAX;
+    let fraction = half & ((1 << HALF_FRACTION_BITS) - 1);
+    let magnitude = match (exponent, fraction) {
+        (0, 0) => 0,
+        (0, _) => 1,
+        (HALF_EXPONENT_MAX, 0) => INFINITY,
+        (HALF_EXPONENT_MAX, _) => QUIET_NAN,
+        _ => {
+            (exponent + HALF_REBIAS) << SINGLE_FRACTION_BITS
+                | fraction << (SINGLE_FRACTION_BITS - HALF_FRACTION_BITS)
+        }
+    };
+    sign | magnitude
+}
+
 /// `bits` as a source with `input`'s modifiers reads them: the absolute
 /// value first, then the negation.
 pub fn modified(bits: u32, input: InputMods) -> u32 {
@@ -549,6 +587,8 @@ pub fn clamped(bits: u32) -> Result<u32, Refusal> {
         Ok(bits.min(ONE))
     }
 }
+
+pub mod power;
 
 #[cfg(test)]
 mod tests;

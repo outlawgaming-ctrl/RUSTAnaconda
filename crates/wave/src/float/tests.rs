@@ -650,7 +650,14 @@ fn the_opcodes_that_round_or_stand_in_are_the_ones_named() {
     );
     assert_eq!(
         of(Basis::StandIn),
-        ["v_rcp_f32", "v_rcp_iflag_f32", "v_rsq_f32", "v_sqrt_f32"]
+        [
+            "v_rcp_f32",
+            "v_rcp_iflag_f32",
+            "v_rsq_f32",
+            "v_sqrt_f32",
+            "v_exp_f32",
+            "v_log_f32"
+        ]
     );
     // Only a float result is clamped: not the conversions to integers.
     // A byte made a float takes no modifier, so its clamp is refused too.
@@ -672,4 +679,27 @@ fn the_opcodes_that_round_or_stand_in_are_the_ones_named() {
     assert!(
         exact.clone().count() == 4 && exact.into_iter().all(|(_, op)| op.basis == Basis::Exact)
     );
+}
+
+#[test]
+fn a_half_float_widens_exactly_or_to_what_is_refused() {
+    let widened = [
+        // 1, -2, the largest half (65504), the smallest normal (2^-14).
+        (0x3c00, ONE),
+        (0xc000, 0xc000_0000),
+        (0x7bff, 0x477f_e000),
+        (0x0400, 0x3880_0000),
+        (0x0000, ZERO),
+        (0x8000, MINUS_ZERO),
+        (0x7c00, INF),
+        (0xfc00, MINUS_INF),
+        // A denormal stays one, and a NaN a NaN, with their signs.
+        (0x0001, TINIEST),
+        (0x83ff, TINIEST | SIGN),
+        (0x7e00, QUIET),
+        (0xfc01, QUIET | SIGN),
+    ];
+    for (half, single) in widened {
+        assert_eq!(of_half(half), single, "{half:#06x}");
+    }
 }

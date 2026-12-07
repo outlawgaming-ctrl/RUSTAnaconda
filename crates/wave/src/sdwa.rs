@@ -1,0 +1,215 @@
+//! SDWA, sub-dword addressing, on the lane-wise integer opcodes
+//! ([`Lanewise::Value`]): each source is read from a byte, a word or the
+//! dword of its value, zero- or sign-extended, and the result is written
+//! to a byte, a word or the dword of the destination, its other bits zero,
+//! copies of the written field's top bit above it, or as they were.
+//!
+//! The selects are the RDNA 2 ISA guide's SDWA fields, as LLVM names them:
+//! `BYTE_0` to `BYTE_3` (0 to 3), `WORD_0`, `WORD_1` and `DWORD` (4 to 6);
+//! `dst_unused` 0 pads with zeros, 1 (`UNUSED_SEXT`) sign-extends the
+//! written field upward and zeros the bits below it, and 2
+//! (`UNUSED_PRESERVE`) keeps the destination's other bits. A float
+//! opcode, a compare and every other kind with SDWA stay refused, as do a
+//! reserved select, an SDWA clamp or output modifier, and a source abs or
+//! neg.
+
+use crate::access::DWORD_BITS;
+use crate::vector::Lanewise;
+use crate::Refusal;
+use anaconda_rdna::{Instruction, Modifiers};
+
+/// The select of a whole dword.
+const DWORD_SELECT: u8 = 6;
+/// The selects of the low and the high word.
+const WORD_0: u8 = 4;
+const WORD_1: u8 = 5;
+
+/// What an SDWA select names: the bits from `shift`, `width` of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Field {
+    /// The field's lowest bit.
+    pub shift: u32,
+    /// Its bits: 8, 16 or 32.
+    pub width: u32,
+}
+
+impl Field {
+    /// The field select `code` names; a reserved code is refused.
+    pub fn of(code: u8) -> Result<Field, Refusal> {
+        let (shift, width) = match code {
+            0..=3 => (u32::from(code) * u8::BITS, u8::BITS),
+            WORD_0 => (0, u16::BITS),
+            WORD_1 => (u16::BITS, u16::BITS),
+            DWORD_SELECT => (0, DWORD_BITS),
+            _ => return Err(Refusal::Modifier("sdwa select")),
+        };
+        Ok(Field { shift, width })
+    }
+
+    /// Whether it is the whole dword, which no select changes.
+    pub fn whole(self) -> bool {
+        self.width == DWORD_BITS
+    }
+
+    /// The field's bits where they are in a dword.
+    pub fn mask(self) -> u32 {
+        (u32::MAX >> (DWORD_BITS - self.width)) << self.shift
+    }
+
+    /// The field of `value` as a dword: zero-extended, or sign-extended
+    /// when `sext`.
+    pub fn read(self, value: u32, sext: bool) -> u32 {
+        if self.whole() {
+            return value;
+        }
+        let above = DWORD_BITS - self.width;
+        // The field's top bit to bit 31, then back down.
+        let top = value << (above - self.shift);
+        if sext {
+            ((top as i32) >> above) as u32
+        } else {
+            top >> above
+        }
+    }
+}
+
+/// What a destination's bits outside the written field become.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unused {
+    /// Zeros (`UNUSED_PAD`).
+    Pad,
+    /// Copies of the field's top bit above it, zeros below
+    /// (`UNUSED_SEXT`).
+    SignExtend,
+    /// The destination's bits as they were (`UNUSED_PRESERVE`).
+    Preserve,
+}
+
+/// The SDWA fields of one instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubDword {
+    /// Each source's field, and whether it is sign-extended.
+    pub sources: [(Field, bool); 2],
+    /// The destination's field.
+    pub destination: Field,
+    /// What the destination's other bits become.
+    pub unused: Unused,
+}
+
+impl SubDword {
+    /// The SDWA fields of `inst`, run as opcode kind `op`; `None` when it
+    /// has none. What the interpreter does not run is refused.
+    pub fn of(inst: &Instruction, op: Lanewise) -> Result<Option<SubDword>, Refusal> {
+        let Modifiers::Sdwa(sdwa) = inst.modifiers else {
+            return Ok(None);
+        };
+        if !matches!(op, Lanewise::Value(_)) || sdwa.sdst.is_some() {
+            return Err(Refusal::Modifier("sdwa"));
+        }
+        if sdwa.clamp {
+            return Err(Refusal::Modifier("clamp"));
+        }
+        if sdwa.omod != 0 {
+            return Err(Refusal::Modifier("omod"));
+        }
+        let (_, sources) = crate::vector::split(inst);
+        if sources.iter().any(|o| o.input.abs || o.input.neg) {
+            return Err(Refusal::Modifier("source abs, neg or sext"));
+        }
+        let sext = |place: usize| sources.get(place).is_some_and(|o| o.input.sext);
+        let unused = match sdwa.dst_unused {
+            0 => Unused::Pad,
+            1 => Unused::SignExtend,
+            2 => Unused::Preserve,
+            _ => return Err(Refusal::Modifier("sdwa dst_unused")),
+        };
+        Ok(Some(SubDword {
+            sources: [
+                (Field::of(sdwa.src0_sel)?, sext(0)),
+                (Field::of(sdwa.src1_sel)?, sext(1)),
+            ],
+            destination: Field::of(sdwa.dst_sel)?,
+            unused,
+        }))
+    }
+
+    /// Source `place`'s value as the opcode reads it.
+    pub fn source(&self, place: usize, value: u32) -> u32 {
+        let (field, sext) = self.sources[place];
+        field.read(value, sext)
+    }
+
+    /// The destination's new value: `result` written to its field, `old`
+    /// the value before the instruction.
+    pub fn place(&self, result: u32, old: u32) -> u32 {
+        let field = self.destination;
+        if field.whole() {
+            return result;
+        }
+        let placed = (result << field.shift) & field.mask();
+        match self.unused {
+            Unused::Pad => placed,
+            // The field's top bit to bit 31, then down to its place: the
+            // bits above it copy it, the bits below are zeros.
+            Unused::SignExtend => {
+                let above = DWORD_BITS - field.width;
+                (((result << above) as i32) >> (above - field.shift)) as u32
+            }
+            Unused::Preserve => old & !field.mask() | placed,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_select_reads_and_writes_its_bits() {
+        let value = 0xf1e2_d3c4;
+        let reads = [
+            (0, 0xc4, 0xffff_ffc4),
+            (1, 0xd3, 0xffff_ffd3),
+            (2, 0xe2, 0xffff_ffe2),
+            (3, 0xf1, 0xffff_fff1),
+            (4, 0xd3c4, 0xffff_d3c4),
+            (5, 0xf1e2, 0xffff_f1e2),
+            (6, value, value),
+        ];
+        for (code, zero, sign) in reads {
+            let field = Field::of(code).unwrap();
+            assert_eq!(field.read(value, false), zero, "{code}");
+            assert_eq!(field.read(value, true), sign, "{code}");
+        }
+        assert_eq!(Field::of(1).unwrap().read(0x0000_7f00, true), 0x7f);
+        assert_eq!(Field::of(7), Err(Refusal::Modifier("sdwa select")));
+
+        // A result of 0x1234_56a5 written to each field: padded, signed
+        // and over 0x9999_9999.
+        let writes = [
+            (0, 0xa5, 0xffff_ffa5, 0x9999_99a5),
+            (1, 0xa500, 0xffff_a500, 0x9999_a599),
+            (2, 0x00a5_0000, 0xffa5_0000, 0x99a5_9999),
+            (3, 0xa500_0000, 0xa500_0000, 0xa599_9999),
+            (4, 0x56a5, 0x56a5, 0x9999_56a5),
+            (5, 0x56a5_0000, 0x56a5_0000, 0x56a5_9999),
+            (6, 0x1234_56a5, 0x1234_56a5, 0x1234_56a5),
+        ];
+        for (code, pad, sign, kept) in writes {
+            let destination = Field::of(code).unwrap();
+            let fields = |unused| SubDword {
+                sources: [(destination, false); 2],
+                destination,
+                unused,
+            };
+            let (result, old) = (0x1234_56a5, 0x9999_9999);
+            assert_eq!(fields(Unused::Pad).place(result, old), pad, "{code}");
+            assert_eq!(
+                fields(Unused::SignExtend).place(result, old),
+                sign,
+                "{code}"
+            );
+            assert_eq!(fields(Unused::Preserve).place(result, old), kept, "{code}");
+        }
+    }
+}

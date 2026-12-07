@@ -38,8 +38,8 @@ const COMPRESSED: u32 = 1 << 10;
 const EXPORT_POSITION: [u32; 2] = [0xf800_18cf, 0x0302_0100];
 /// `exp param0 v0, v1, v2, v3`.
 const EXPORT_PARAMETER: [u32; 2] = [0xf800_020f, 0x0302_0100];
-/// `v_exp_f32_e32 v0, v1`, which the interpreter refuses.
-const FLOAT_EXP: u32 = 0x7e00_4b01;
+/// `v_sin_f32_e32 v0, v1`, which the interpreter refuses.
+const FLOAT_SINE: u32 = 0x7e00_6b01;
 /// No encoding has these high bits.
 const NO_ENCODING: u32 = 0xec44_60cd;
 /// `s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 8), 0x1c3`: single floats
@@ -70,7 +70,7 @@ fn tally<const N: usize>(counts: [(String, Count); N]) -> Tally {
 
 #[test]
 fn a_survey_goes_on_past_an_instruction_that_stops_every_wave() {
-    let program = [FLOAT_EXP, FLOAT_EXP, NOP, ENDPGM];
+    let program = [FLOAT_SINE, FLOAT_SINE, NOP, ENDPGM];
     // Lowering sees the first stop only.
     let lowered = lower(&program, 1);
     assert_eq!(lowered.stops().len(), 1);
@@ -79,16 +79,16 @@ fn a_survey_goes_on_past_an_instruction_that_stops_every_wave() {
     let found = survey(&program);
     assert_eq!(found.reached, 4);
     let twice = Count { all: 2, assumed: 0 };
-    assert_eq!(found.stops, tally([("v_exp_f32_e32".to_string(), twice)]));
+    assert_eq!(found.stops, tally([("v_sin_f32_e32".to_string(), twice)]));
     // Only the first is one a wave reaches; it is named whole, with why.
     assert_eq!(
         found.first_stops,
-        ["dword 0: v_exp_f32_e32 v0, v1: opcode not run by the reference interpreter"]
+        ["dword 0: v_sin_f32_e32 v0, v1: opcode not run by the reference interpreter"]
     );
     assert_eq!(
         found.to_string(),
-        "4 instructions reached | first stops: dword 0: v_exp_f32_e32 v0, v1: opcode not run \
-         by the reference interpreter | stops: v_exp_f32_e32 x2"
+        "4 instructions reached | first stops: dword 0: v_sin_f32_e32 v0, v1: opcode not run \
+         by the reference interpreter | stops: v_sin_f32_e32 x2"
     );
     // A program that runs whole has nothing to list.
     assert_eq!(survey(&[NOP, ENDPGM]).to_string(), "2 instructions reached");
@@ -97,25 +97,25 @@ fn a_survey_goes_on_past_an_instruction_that_stops_every_wave() {
 #[test]
 fn a_word_that_does_not_decode_ends_the_path() {
     // Its size is unknown, so the `s_endpgm` after it is never decoded.
-    let found = survey(&[FLOAT_EXP, NO_ENCODING, ENDPGM]);
+    let found = survey(&[FLOAT_SINE, NO_ENCODING, ENDPGM]);
     assert_eq!(found.reached, 1);
     assert_eq!(
         found.stops,
         tally([
             one(&format!("{BEHIND_A_STOP}{}", crate::UNDECODED), 0),
-            one("v_exp_f32_e32", 0)
+            one("v_sin_f32_e32", 0)
         ])
     );
     // So does the program's end, and a jump: what follows may be data.
-    let found = survey(&[FLOAT_EXP]);
+    let found = survey(&[FLOAT_SINE]);
     assert_eq!(
         found.stops,
         tally([
             one(&format!("{BEHIND_A_STOP}{}", crate::PAST_END), 0),
-            one("v_exp_f32_e32", 0)
+            one("v_sin_f32_e32", 0)
         ])
     );
-    let found = survey(&[JUMP, FLOAT_EXP, ENDPGM]);
+    let found = survey(&[JUMP, FLOAT_SINE, ENDPGM]);
     assert_eq!(found.reached, 1);
     assert_eq!(found.stops, tally([one("s_setpc_b64", 0)]));
     assert_eq!(
@@ -126,39 +126,39 @@ fn a_word_that_does_not_decode_ends_the_path() {
 
 #[test]
 fn what_is_reached_only_behind_an_unlinked_call_is_an_assumed_return() {
-    let found = survey(&[FLOAT_EXP, CALL, FLOAT_EXP, ENDPGM]);
+    let found = survey(&[FLOAT_SINE, CALL, FLOAT_SINE, ENDPGM]);
     assert_eq!(found.reached, 4);
     // The call itself is behind the first stop, not behind a call.
     assert_eq!(
         found.stops,
         tally([
             one("s_swappc_b64", 0),
-            ("v_exp_f32_e32".to_string(), Count { all: 2, assumed: 1 }),
+            ("v_sin_f32_e32".to_string(), Count { all: 2, assumed: 1 }),
         ])
     );
     assert_eq!(found.first_stops.len(), 1);
     assert!(found
         .to_string()
-        .contains(" | stops: s_swappc_b64 x1; v_exp_f32_e32 x2~1 | "));
+        .contains(" | stops: s_swappc_b64 x1; v_sin_f32_e32 x2~1 | "));
 
     // A branch around the call: what follows is reached without it too,
     // so it is no assumed return, though the path by the call is walked
     // first. What comes after it is not behind the call either.
-    let around = [SKIP_TWO, CALL, NOP, FLOAT_EXP, FLOAT_EXP, ENDPGM];
+    let around = [SKIP_TWO, CALL, NOP, FLOAT_SINE, FLOAT_SINE, ENDPGM];
     let found = survey(&around);
     assert_eq!(found.reached, 6);
     assert_eq!(
         found.stops,
         tally([
             one("s_swappc_b64", 0),
-            ("v_exp_f32_e32".to_string(), Count { all: 2, assumed: 0 }),
+            ("v_sin_f32_e32".to_string(), Count { all: 2, assumed: 0 }),
         ])
     );
     assert_eq!(
         found.first_stops,
         [
             format!("dword 1: s_swappc_b64 s[4:5], s[2:3]: {NO_CALLEE}"),
-            "dword 3: v_exp_f32_e32 v0, v1: opcode not run by the reference interpreter"
+            "dword 3: v_sin_f32_e32 v0, v1: opcode not run by the reference interpreter"
                 .to_string(),
         ]
     );
@@ -298,11 +298,11 @@ fn a_fault_only_a_path_past_a_stop_reaches_is_counted_apart() {
     ] {
         assert_eq!(survey(program).stops, tally([one(fault, 0)]), "{fault}");
         // Behind a stop the survey may have walked off the code itself.
-        let behind: Vec<u32> = [&[FLOAT_EXP], program].concat();
+        let behind: Vec<u32> = [&[FLOAT_SINE], program].concat();
         let apart = format!("{BEHIND_A_STOP}{fault}");
         assert_eq!(
             survey(&behind).stops,
-            tally([one(&apart, 0), one("v_exp_f32_e32", 0)]),
+            tally([one(&apart, 0), one("v_sin_f32_e32", 0)]),
             "{fault}"
         );
         // Behind a call it is an assumed return as well.
@@ -314,10 +314,10 @@ fn a_fault_only_a_path_past_a_stop_reaches_is_counted_apart() {
         );
     }
     assert_eq!(
-        survey(&[FLOAT_EXP, AHEAD_FIVE]).to_string(),
-        "2 instructions reached | first stops: dword 0: v_exp_f32_e32 v0, v1: opcode not run \
+        survey(&[FLOAT_SINE, AHEAD_FIVE]).to_string(),
+        "2 instructions reached | first stops: dword 0: v_sin_f32_e32 v0, v1: opcode not run \
          by the reference interpreter | stops: behind a stop (branch outside the program) x1; \
-         v_exp_f32_e32 x1"
+         v_sin_f32_e32 x1"
     );
 }
 
@@ -334,7 +334,7 @@ fn a_path_ends_at_each_instruction_no_wave_falls_through() {
         ),
         (0xbf9f_0000, "dword 0: s_code_end", Refusal::Opcode),
     ] {
-        let found = survey(&[word, FLOAT_EXP, ENDPGM]);
+        let found = survey(&[word, FLOAT_SINE, ENDPGM]);
         assert_eq!(found.reached, 1, "{stop}");
         assert_eq!(found.first_stops, [format!("{stop}: {refusal}")]);
     }
@@ -342,7 +342,7 @@ fn a_path_ends_at_each_instruction_no_wave_falls_through() {
 
 #[test]
 fn a_call_to_a_place_in_the_program_is_a_call_too() {
-    let found = survey(&[CALL_PLACE, FLOAT_EXP, ENDPGM]);
+    let found = survey(&[CALL_PLACE, FLOAT_SINE, ENDPGM]);
     assert_eq!(found.reached, 3);
     assert_eq!(
         found.first_stops,
@@ -350,15 +350,15 @@ fn a_call_to_a_place_in_the_program_is_a_call_too() {
     );
     assert_eq!(
         found.stops,
-        tally([one("s_call_b64", 0), one("v_exp_f32_e32", 1)])
+        tally([one("s_call_b64", 0), one("v_sin_f32_e32", 1)])
     );
     // The place it names is walked too, behind its refusal: the callee's
     // registers are the caller's, so it is no assumed return.
-    let found = survey(&[CALL_PLACE, ENDPGM, FLOAT_EXP, ENDPGM]);
+    let found = survey(&[CALL_PLACE, ENDPGM, FLOAT_SINE, ENDPGM]);
     assert_eq!(found.reached, 4);
     assert_eq!(
         found.stops,
-        tally([one("s_call_b64", 0), one("v_exp_f32_e32", 0)])
+        tally([one("s_call_b64", 0), one("v_sin_f32_e32", 0)])
     );
     // A place outside the program is not.
     let outside = CALL_PLACE | 0x10;
@@ -370,17 +370,17 @@ fn a_call_to_a_place_in_the_program_is_a_call_too() {
 #[test]
 fn a_loop_past_a_stop_ends_and_the_least_path_stands() {
     // A branch back to a stop: the survey ends, each case counted once.
-    let found = survey(&[FLOAT_EXP, NOP, BACK_THREE, ENDPGM]);
+    let found = survey(&[FLOAT_SINE, NOP, BACK_THREE, ENDPGM]);
     assert_eq!(found.reached, 4);
-    assert_eq!(found.stops, tally([one("v_exp_f32_e32", 0)]));
+    assert_eq!(found.stops, tally([one("v_sin_f32_e32", 0)]));
 
     // The loop's body is walked behind the call first, then again from
     // the branch around the call: what follows the loop is behind nothing.
-    let found = survey(&[SKIP_ONE, CALL, NOP, BACK_THREE, FLOAT_EXP, ENDPGM]);
+    let found = survey(&[SKIP_ONE, CALL, NOP, BACK_THREE, FLOAT_SINE, ENDPGM]);
     assert_eq!(found.reached, 6);
     assert_eq!(
         found.stops,
-        tally([one("s_swappc_b64", 0), one("v_exp_f32_e32", 0)])
+        tally([one("s_swappc_b64", 0), one("v_sin_f32_e32", 0)])
     );
     assert_eq!(found.first_stops.len(), 2);
 }
