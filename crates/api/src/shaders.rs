@@ -1136,6 +1136,8 @@ fn export_format(format: u32) -> Option<ColourFormat> {
         // R8G8B8A8_UNORM(_SRGB), R16G16_FLOAT, R8G8_UNORM, R16_FLOAT,
         // R8_UNORM, A8_UNORM, B5G5R5A1_UNORM, B8G8R8A8_UNORM(_SRGB)
         10 | 24 | 26 | 28 | 29 | 34 | 49 | 54 | 61 | 65 | 86 | 87 | 91 => ColourFormat::Abgr16Float,
+        // R16_UNORM, unblended as AMD's drivers export it.
+        56 => ColourFormat::Abgr16Unorm,
         _ => return None,
     })
 }
@@ -1436,6 +1438,7 @@ pub(crate) mod tests {
             "draw entries: a target format of [1] has no export format"
         );
         assert_eq!(export_format(87), Some(ColourFormat::Abgr16Float));
+        assert_eq!(export_format(56), Some(ColourFormat::Abgr16Unorm));
         assert_eq!(export_format(INTEGER_R32), Some(ColourFormat::R32));
         assert_eq!(
             integer_targets(&[28, INTEGER_R32, 2, INTEGER_ABGR32]),

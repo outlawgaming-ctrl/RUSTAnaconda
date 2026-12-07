@@ -330,6 +330,7 @@ fn draw_state(lowered: &Lowered, stops: u8) -> String {
         ("FORMAT_AR32", ColourFormat::Ar32.field()),
         ("FORMAT_ABGR32", ColourFormat::Abgr32.field()),
         ("FORMAT_FP16_ABGR", ColourFormat::Abgr16Float.field()),
+        ("FORMAT_UNORM16_ABGR", ColourFormat::Abgr16Unorm.field()),
         ("STOP_STEP_LIMIT", STEP_LIMIT_SLOT as u32),
         ("STOP_NO_MEANING", NO_MEANING_SLOT as u32),
         ("STOP_FIRST_REASON", FIRST_REASON_SLOT as u32),
@@ -438,7 +439,7 @@ return dwords * on;
 float4 colour(uint first, uint format, inout bool ok)
 {
 uint enable = enabled(first);
-bool packed = format == FORMAT_FP16_ABGR;
+bool packed = format == FORMAT_FP16_ABGR || format == FORMAT_UNORM16_ABGR;
 if (compressed(first) != packed || enable == 0u)
 {
 ok = false;
@@ -454,7 +455,8 @@ if ((low != 0u && low != 3u) || (high != 0u && high != 3u))
 {
 ok = false;
 }
-return f16tof32(uint4(dwords.x & 0xffffu, dwords.x >> 16, dwords.z & 0xffffu, dwords.z >> 16));
+uint4 halves = uint4(dwords.x & 0xffffu, dwords.x >> 16, dwords.z & 0xffffu, dwords.z >> 16);
+return format == FORMAT_UNORM16_ABGR ? float4(halves) / 65535.0f : f16tof32(halves);
 }
 // The sources each 32-bit format takes.
 uint takes = 0u;
