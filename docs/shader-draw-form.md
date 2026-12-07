@@ -2615,8 +2615,12 @@ compute, and drawn from what the waves exported.
    and executes (`list::indirect::Written` in `Stale`): a record
    that gives unordered access opens its buffer, any other closes it, a
    dispatch refused while it is open leaves it stale until opened again,
-   and a buffer first seen open is stale. An unmarked argument is read at
-   once. A barrier-marked one whose buffer is fresh is read once the
+   and a buffer first seen open is stale. A list's mark counts as such a
+   refused dispatch, and so does each buffer barrier after it, since the
+   call it stands for and any later unrecorded call may have dispatched
+   (an unserved call let pass by `ANACONDA_LIST_UNMARKED` is recorded
+   nowhere and is not counted: a `shortcut:` gap until that switch goes).
+   An unmarked argument is read at once. A barrier-marked one whose buffer is fresh is read once the
    host's work so far has run: the replayer submits its open list and
    blocks on the fence's event (`Recorder::flush`, no spin), only when a
    dispatch was made since its last wait, so one wait serves every read

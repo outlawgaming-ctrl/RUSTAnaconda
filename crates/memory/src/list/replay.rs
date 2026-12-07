@@ -1334,9 +1334,15 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
         let mut bound = Bound::default();
         // The first command after the list's last mesh dispatch.
         let mut since_mesh = 0;
+        // The work of the call that marked the list has been counted.
+        let mut unrecorded = false;
         for (index, &command) in recording.commands().iter().enumerate() {
             let mark = recording.marked_before(index);
             let marked = mark.is_some();
+            if marked && !unrecorded {
+                unrecorded_work(&mut stale.buffers);
+                unrecorded = true;
+            }
             match command {
                 Command::Draw { .. }
                 | Command::DrawIndexed { .. }
@@ -1484,6 +1490,11 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                         Some(entries) => entries.into_iter().for_each(|e| stale.buffers.barrier(e)),
                         None => stale.buffers.lose(),
                     }
+                    // A buffer opened after the mark may be written by
+                    // another call the list did not record.
+                    if marked {
+                        unrecorded_work(&mut stale.buffers);
+                    }
                 }
                 Command::LostBarrier => {
                     stale.lost = true;
@@ -1499,8 +1510,24 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
             }
             bound.apply(command);
         }
+        // A mark after the last command.
+        let end = recording.commands().len();
+        if !unrecorded && recording.marked_before(end).is_some() {
+            unrecorded_work(&mut stale.buffers);
+        }
     }
     executed
+}
+
+/// Counts in `written` the work of a list call that was not recorded, at
+/// its mark: it may have been a dispatch, and replay made none of it, so
+/// every buffer open there is stale (compute replay plan §3.3).
+// shortcut: a call left unmarked by ANACONDA_LIST_UNMARKED is recorded
+// nowhere, so the buffers open across it stay fresh (each such call is
+// counted `Hatch::ListCallUnmarked`); the gap goes with the switch, which
+// step 3 of its plan deletes.
+fn unrecorded_work(written: &mut Written) {
+    written.dispatched(false);
 }
 
 /// Hands `host` the dispatch of `groups` at command `index` of `recording`
@@ -4055,6 +4082,40 @@ mod tests {
             1
         );
         assert!(stale.in_step(), "only the buffers are lost, not textures");
+    }
+
+    #[test]
+    fn work_a_list_did_not_record_leaves_its_open_buffers_stale() {
+        let read_later = |first: &Recording| {
+            let mut stale = Stale::default();
+            super::replay(&[first], &mut holding([6, 1, 1]), &mut stale);
+            let mut later = mesh_bound();
+            push_indirect(&mut later, Some(Writer::Barrier));
+            let executed = super::replay(&[&later], &mut holding([6, 1, 1]), &mut stale);
+            let stale = executed.draws_refused.of(Unresolved::MeshIndirectStale);
+            (executed.draws_made, stale)
+        };
+        // Open, closed with nothing between: fresh.
+        let mut r = Recording::new();
+        push_buffer_barrier(&mut r, &[access(MESH_BUFFER, 0, 0x10)]);
+        push_buffer_barrier(&mut r, &[access(MESH_BUFFER, 0x10, 0x200)]);
+        assert_eq!(read_later(&r), (1, 0));
+        // An unrecorded call between them may have written it.
+        let mut r = Recording::new();
+        push_buffer_barrier(&mut r, &[access(MESH_BUFFER, 0, 0x10)]);
+        r.mark(UNSERVED);
+        push_buffer_barrier(&mut r, &[access(MESH_BUFFER, 0x10, 0x200)]);
+        assert_eq!(read_later(&r), (0, 1), "marked between");
+        // A mark after the list's last command.
+        let mut r = Recording::new();
+        push_buffer_barrier(&mut r, &[access(MESH_BUFFER, 0, 0x10)]);
+        r.mark(UNSERVED);
+        assert_eq!(read_later(&r), (0, 1), "marked at the end");
+        // Opened after the mark: a later unrecorded call may write it.
+        let mut r = Recording::new();
+        r.mark(UNSERVED);
+        push_buffer_barrier(&mut r, &[access(MESH_BUFFER, 0, 0x10)]);
+        assert_eq!(read_later(&r), (0, 1), "opened after the mark");
     }
 
     /// A recording bound for a mesh draw under a described mesh pipeline.

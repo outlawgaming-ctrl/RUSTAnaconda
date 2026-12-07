@@ -12,7 +12,8 @@
 //! command order: a buffer is open while its last record gives it
 //! unordered access. A dispatch replay refuses while a buffer is open
 //! leaves that buffer stale (its writes, if any, never landed) until a
-//! record opens it again; a made dispatch leaves it fresh, and the host
+//! record opens it again, and so does a list call replay never saw (the
+//! list's mark); a made dispatch leaves it fresh, and the host
 //! waits for it before the read. A buffer no record opened, or one marked
 //! by a list copy (which the queue makes on the CPU before replay, out of
 //! order), is not ordered at all.
