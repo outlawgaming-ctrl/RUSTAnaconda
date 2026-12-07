@@ -98,8 +98,9 @@ const SAMPLE_MASK_ALL: u32 = u32::MAX;
 /// DXGI_FORMAT_UNKNOWN: no depth target.
 const NO_DEPTH_FORMAT: u32 = 0;
 /// The DXGI formats a depth target can have: D32_FLOAT_S8X24_UINT,
-/// D32_FLOAT, D24_UNORM_S8_UINT and D16_UNORM.
-const DEPTH_FORMATS: [u32; 4] = [20, 40, 45, 55];
+/// D32_FLOAT, D24_UNORM_S8_UINT, D16_UNORM and the console's
+/// D16_UNORM_S8_UINT (118, drawn on the host as D24_UNORM_S8_UINT).
+const DEPTH_FORMATS: [u32; 5] = [20, 40, 45, 55, 118];
 
 /// A target that does not blend, with D3D12's default factors.
 const NO_BLEND: TargetBlend = TargetBlend {

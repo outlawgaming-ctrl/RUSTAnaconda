@@ -70,7 +70,7 @@
 //!   before the list and read after its fence (`Hatch::ShaderStopped`).
 
 use super::blit::{buffer_desc, committed, committed_on, shader_visible_heap};
-use super::draw::DrawPipelines;
+use super::draw::{host_format, DrawPipelines};
 use super::replay::{self, Arguments, Pipeline, Resolve};
 use super::title_memory::{self, Held};
 use crate::upload_ring::UploadRing;
@@ -801,7 +801,7 @@ fn texture(device: &ID3D12Device, target: &Target, state: u32) -> Result<ID3D12R
         Height: d.height,
         DepthOrArraySize: d.depth_or_array,
         MipLevels: d.mips,
-        Format: DXGI_FORMAT(d.format as i32),
+        Format: DXGI_FORMAT(host_format(d.format) as i32),
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: d.samples,
             Quality: 0,
@@ -841,7 +841,7 @@ fn view(
         .map_err(|e| format!("target resource {:#x}: no view heap: {e}", view.resource))?;
     // SAFETY: a live heap.
     let handle = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
-    let format = DXGI_FORMAT(view.format as i32);
+    let format = DXGI_FORMAT(host_format(view.format) as i32);
     // SAFETY: the texture, the descriptions and the handle outlive the
     // calls; the decode took only the forms whose view lies inside the
     // resource (`TargetView::fits`).
@@ -897,7 +897,7 @@ fn shader_view(
     handle: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: DXGI_FORMAT(format as i32),
+        Format: DXGI_FORMAT(host_format(format) as i32),
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
