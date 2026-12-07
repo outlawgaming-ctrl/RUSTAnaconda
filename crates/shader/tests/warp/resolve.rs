@@ -187,6 +187,7 @@ fn pipeline_of(vs: &Lowered) -> DrawPipeline<'static> {
         slot: 0,
         target: 0,
         format: ColourFormat::Abgr16Float,
+        integer: false,
     }];
     let pixel = ps
         .pixel(&linkage, &targets, &PixelLaunch::default())

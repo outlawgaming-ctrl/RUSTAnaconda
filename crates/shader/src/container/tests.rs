@@ -742,7 +742,7 @@ fn one_vertex_half_serves_every_pixel_it_is_paired_with() {
             for pixel in &pixels {
                 for targets in &targets {
                     let whole = draw_entries(vertex, pixel, targets, layout.as_ref());
-                    let pixel_half = pixel_entry(pixel, targets, handed_on.clone());
+                    let pixel_half = pixel_entry(pixel, targets, 0, handed_on.clone());
                     assert_eq!(whole, (vertex_half.clone(), pixel_half));
                 }
             }
