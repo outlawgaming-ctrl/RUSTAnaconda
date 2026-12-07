@@ -215,8 +215,9 @@ struct Body {
 struct TypedPlace {
     /// The lane's index, or `0u` with no index VGPR.
     index: String,
-    /// Whether the instruction is indexed, as an HLSL `bool`.
-    indexed: &'static str,
+    /// Whether the lane reads a record (`idxen`, or a descriptor of no
+    /// raw shape), as an HLSL `bool`.
+    indexed: String,
     /// The descriptor's refusal, from 1, or 0.
     descriptor: String,
     /// The refusals `descriptor` numbers.
@@ -225,6 +226,37 @@ struct TypedPlace {
     facts: String,
     /// The lane's offset, or `0u` with no offset VGPR.
     offset: String,
+}
+
+/// The record a lane access names through the descriptor at SGPR `first`
+/// (`anaconda_wave::memory::lane_buffer`): with `idxen` each lane's;
+/// without it a raw shape's bytes, or record 0 of any other descriptor.
+struct Record {
+    /// The descriptor's first SGPR.
+    first: usize,
+    /// The lane's index, or `0u` with no index VGPR.
+    index: String,
+    /// Whether the instruction has `idxen`.
+    indexed: bool,
+}
+
+impl Record {
+    /// The HLSL of the descriptor's lines, its refusal (from 1, or 0)
+    /// and an access: `record`, through the record's helpers, with
+    /// `idxen`; without it `raw` through a raw shape (`base`,
+    /// `descriptor_base`'s) and `record` through any other descriptor.
+    fn or_raw(&self, raw: &str, record: String) -> (String, String, String) {
+        let first = self.first;
+        let why = format!("indexed_refusal({first}u)");
+        if self.indexed {
+            return (String::new(), why, record);
+        }
+        (
+            format!("uint4 base = descriptor_base({first}u);\n"),
+            format!("(base.z != 0u ? 0u : {why})"),
+            format!("(base.z != 0u ? {raw} : {record})"),
+        )
+    }
 }
 
 /// How a lane gets its source 0.
@@ -845,36 +877,23 @@ impl<'a> Emitter<'a> {
             None => "0u".to_string(),
         };
         // The descriptor's checks are numbered as the refusals they give.
-        let (descriptor, why, read, refusals) = match load.index_vgpr {
-            None => (
-                format!("uint4 base = descriptor_base({first}u);\n"),
-                "(base.z == 0u ? 1u : 0u)".to_string(),
-                "buffer_dword(base, at)".to_string(),
-                vec![DESCRIPTOR, NOT_GIVEN],
-            ),
-            Some(index) => (
-                String::new(),
-                format!("indexed_refusal({first}u)"),
-                format!(
-                    "indexed_dword({first}u, ld({}u + lane), at, i)",
-                    self.layout.vgpr(index)
-                ),
-                [&INDEXED_REFUSALS[..], &[NOT_GIVEN, SELECTS_ONE, STRADDLES]].concat(),
-            ),
-        };
+        let refusals = [&INDEXED_REFUSALS[..], &[NOT_GIVEN, SELECTS_ONE, STRADDLES]].concat();
+        let record = self.record(first, load.index_vgpr);
+        let (descriptor, why, read) = record.or_raw(
+            "buffer_dword(base, at)",
+            format!("indexed_dword({first}u, {}, at, i)", record.index),
+        );
         let number = |refusal| {
             (1..)
                 .zip(&refusals)
                 .find(|(_, r)| **r == refusal)
-                .map(|(n, _)| n)
+                .map_or(0, |(n, _)| n)
         };
-        let not_given = number(NOT_GIVEN)?;
-        let refuse = match (number(SELECTS_ONE), number(STRADDLES)) {
-            (Some(selects_one), Some(straddles)) => format!(
-                "loaded.y == 0u ? {not_given}u : loaded.y == LOADED_SELECTS_ONE ? {selects_one}u : {straddles}u"
-            ),
-            _ => format!("{not_given}u"),
-        };
+        let (not_given, selects_one, straddles) =
+            (number(NOT_GIVEN), number(SELECTS_ONE), number(STRADDLES));
+        let refuse = format!(
+            "loaded.y == 0u ? {not_given}u : loaded.y == LOADED_SELECTS_ONE ? {selects_one}u : {straddles}u"
+        );
         let lane = format!(
             "uint2 offset = add_pair(uint2({offset}, 0u), {}u);\n[loop] for (uint i = 0u; i < {}u; i++)\n{{\nuint2 at = add_pair(offset, i * DWORD_BYTES);\nuint2 loaded = {read};\nif (loaded.y != 1u && refused == 0u)\n{{\nrefused = {refuse};\n}}\nlane_loaded[i * HELD + lane] = loaded.x;\n}}\n",
             load.offset, load.dwords
@@ -924,28 +943,21 @@ impl<'a> Emitter<'a> {
             Some(reg) => format!("ld({}u + lane)", self.layout.vgpr(reg)),
             None => "0u".to_string(),
         };
+        let mut refusals = [&INDEXED_REFUSALS[..], &[NOT_GIVEN, STRADDLES]].concat();
+        let record = self.record(first, place.index_vgpr);
+        let index = &record.index;
+        let (descriptor, why, placed) = record.or_raw(
+            "buffer_place(base, at)",
+            format!("indexed_place({first}u, {index}, at)"),
+        );
         // Whether dword `i`'s range is the same without the SGPR offset
         // (`memory::soffset_place`): its range code at `unshifted`.
-        let (descriptor, why, placed, unshifted_range, mut refusals) = match place.index_vgpr {
-            None => (
-                format!("uint4 base = descriptor_base({first}u);\n"),
-                "(base.z == 0u ? 1u : 0u)".to_string(),
-                "buffer_place(base, at)".to_string(),
-                "buffer_holds(base, at, DWORD_BYTES) == buffer_holds(base, unshifted, DWORD_BYTES)"
-                    .to_string(),
-                vec![DESCRIPTOR, NOT_GIVEN],
+        let (_, _, unshifted_range) = record.or_raw(
+            "buffer_holds(base, at, DWORD_BYTES) == buffer_holds(base, unshifted, DWORD_BYTES)",
+            format!(
+                "indexed_at({first}u, {index}, at).z == indexed_at({first}u, {index}, unshifted).z"
             ),
-            Some(index) => {
-                let index = format!("ld({}u + lane)", self.layout.vgpr(index));
-                (
-                    String::new(),
-                    format!("indexed_refusal({first}u)"),
-                    format!("indexed_place({first}u, {index}, at)"),
-                    format!("indexed_at({first}u, {index}, at).z == indexed_at({first}u, {index}, unshifted).z"),
-                    [&INDEXED_REFUSALS[..], &[NOT_GIVEN, STRADDLES]].concat(),
-                )
-            }
-        };
+        );
         if write.returns {
             refusals.push(ATOMIC_RETURN);
         }
@@ -1153,6 +1165,20 @@ impl<'a> Emitter<'a> {
         name
     }
 
+    /// The record a lane access through the descriptor at SGPR `first`
+    /// names, with index VGPR `index_vgpr` if it has `idxen`.
+    fn record(&mut self, first: usize, index_vgpr: Option<u8>) -> Record {
+        let index = match index_vgpr {
+            Some(reg) => format!("ld({}u + lane)", self.layout.vgpr(reg)),
+            None => "0u".to_string(),
+        };
+        Record {
+            first,
+            index,
+            indexed: index_vgpr.is_some(),
+        }
+    }
+
     /// What a typed load and a typed store share: the HLSL of a lane's
     /// index, its offset and the format's facts, and the descriptor's
     /// refusal and the refusals it numbers, to which each caller adds its
@@ -1169,18 +1195,16 @@ impl<'a> Emitter<'a> {
             None => "0u".to_string(),
         };
         let (index, offset) = (lane_value(index_vgpr), lane_value(offset_vgpr));
-        let (indexed, descriptor, refusals) = match index_vgpr {
-            Some(_) => (
-                "true",
-                format!("indexed_refusal({first}u)"),
-                INDEXED_REFUSALS.to_vec(),
-            ),
+        // Without idxen typed_at reads a raw shape, else record 0
+        // (`anaconda_wave::memory::lane_buffer`).
+        let (indexed, descriptor) = match index_vgpr {
+            Some(_) => ("true".to_string(), format!("indexed_refusal({first}u)")),
             None => (
-                "false",
-                format!("(typed_base({first}u).z == 0u ? 1u : 0u)"),
-                vec![DESCRIPTOR],
+                format!("(typed_base({first}u).z == 0u)"),
+                format!("(typed_base({first}u).z != 0u ? 0u : indexed_refusal({first}u))"),
             ),
         };
+        let refusals = INDEXED_REFUSALS.to_vec();
         let facts = match from {
             TypedFrom::Descriptor => {
                 "TYPED_FACTS[(word3 >> FORMAT_SHIFT) & FORMAT_BITS]".to_string()

@@ -4974,7 +4974,7 @@ fn a_lane_load_past_the_memory_or_through_another_descriptor_writes_nothing() {
     }
 
     let mut wave = lane_load_wave(|_| 0);
-    wave.sgprs[2] = 0x100;
+    wave.sgprs[3] |= TYPE_BITS;
     let before = low_vgprs(&wave);
     assert_eq!(refusal(run(&mut wave, &[LOAD_X4, ENDPGM])), DESCRIPTOR);
     assert!(low_vgprs(&wave) == before, "a refused descriptor wrote");
@@ -5584,7 +5584,7 @@ fn a_typed_load_not_modelled_writes_nothing() {
         wave.sgprs[2] = 6;
         wave.sgprs[3] = RAW_BOUNDED & !TYPED_FIELDS | wave.sgprs[3] & TYPED_FIELDS;
     };
-    let stride_2 = |wave: &mut Wave64| wave.sgprs[1] = wave.sgprs[1] & 0xffff | 2 << STRIDE_SHIFT;
+    let not_a_buffer = |wave: &mut Wave64| wave.sgprs[3] |= TYPE_BITS;
     let reserved = [SELECT_RESERVED, SELECT_X + 1, SELECT_X + 2, SELECT_X + 3];
     let last_dwords = (MEMORY_DWORDS - 2) * DWORD_BYTES as u32;
     type Case = (
@@ -5697,12 +5697,12 @@ fn a_typed_load_not_modelled_writes_nothing() {
             NOT_GIVEN,
         ),
         (
-            "another shape",
+            "not a buffer",
             FORMAT_32_UINT,
             XYZW,
             0,
             LOAD_FORMAT_X,
-            stride_2,
+            not_a_buffer,
             DESCRIPTOR,
         ),
         // The descriptor's shape is named before the format, the format
@@ -5713,7 +5713,7 @@ fn a_typed_load_not_modelled_writes_nothing() {
             XYZW,
             0,
             LOAD_FORMAT_X,
-            stride_2,
+            not_a_buffer,
             DESCRIPTOR,
         ),
         (
@@ -7288,6 +7288,87 @@ fn a_plain_atomic_returns_each_lanes_dword_as_it_was() {
     }
     assert_eq!(wave.memory.dwords, memory_with([(3, sum)]));
     assert_eq!(wave.lane_order_chosen, 1);
+}
+
+// --- Byte offsets through a strided record (compute replay plan D) ----------
+
+/// [`store_data_wave`] at `16 * l` through a host view's structured record:
+/// a stride of [`RECORD`], `records` records from the memory's base,
+/// range-checked by `oob_select`.
+fn strided_wave(records: u32, oob_select: u32) -> Wave64 {
+    let mut wave = store_data_wave(|l| 16 * l as u32);
+    wave.sgprs[1] = (MEMORY_BASE >> u32::BITS) as u32 | RECORD << STRIDE_SHIFT;
+    wave.sgprs[2] = records;
+    wave.sgprs[3] = RAW_DWORDS & !OOB_SELECT_BITS | oob_select << OOB_SELECT_SHIFT;
+    wave
+}
+
+#[test]
+fn a_byte_offset_through_a_strided_record_reads_record_0() {
+    // OOB_SELECT 1 checks the index alone, 0 without idxen: with one
+    // record each lane reads its offset's dwords, past the stride too.
+    // The typed load reads the record's 32_UINT.
+    for (line, dwords) in [(LOAD_X4, 4), (LOAD_FORMAT_X, 1)] {
+        let mut wave = strided_wave(1, 1);
+        run(&mut wave, &[line, ENDPGM]).unwrap();
+        for l in SOME {
+            let got: Vec<u32> = (0..dwords).map(|i| wave.vgpr(4 + i, l)).collect();
+            let want: Vec<u32> = (0..dwords)
+                .map(|i| 0x5000 + 4 * l as u32 + u32::from(i))
+                .collect();
+            assert_eq!(got, want, "{} {l}", line.0);
+        }
+        // With no record, record 0 is out of range: every dword reads 0.
+        let mut wave = strided_wave(0, 1);
+        run(&mut wave, &[line, ENDPGM]).unwrap();
+        for l in SOME {
+            assert_eq!(wave.vgpr(4, l), 0, "{} {l}", line.0);
+        }
+    }
+    // OOB_SELECT 0 checks the offset against the stride too: lane 0's
+    // offset 0 is in range, the others' (80 and up) are not.
+    let mut wave = strided_wave(1, 0);
+    run(&mut wave, &[LOAD_X4, ENDPGM]).unwrap();
+    assert_eq!(wave.vgpr(7, 0), 0x5003);
+    assert_eq!(wave.vgpr(4, 5), 0);
+    // OOB_SELECT 3 with a stride stays refused, writing nothing.
+    let mut wave = strided_wave(1, 3);
+    let before = low_vgprs(&wave);
+    assert_eq!(refusal(run(&mut wave, &[LOAD_X4, ENDPGM])), OOB_MODE);
+    assert!(low_vgprs(&wave) == before);
+}
+
+#[test]
+fn a_write_through_a_strided_record_lands_at_record_0() {
+    // A store at each lane's offset.
+    let mut wave = strided_wave(1, 1);
+    run(&mut wave, &[STORE_DWORD, ENDPGM]).unwrap();
+    let written = SOME.map(|l| (4 * l as u32, store_data(l, 0)));
+    assert_eq!(wave.memory.dwords, memory_with(written));
+    let mut wave = strided_wave(0, 1);
+    run(&mut wave, &[STORE_DWORD, ENDPGM]).unwrap();
+    assert_eq!(wave.memory.dwords, memory_with([]), "dropped");
+
+    // The plain form with an SGPR offset (s4 = 12): every lane adds to
+    // dword 3, past the stride, and gets it as it was.
+    let mut wave = strided_wave(1, 1);
+    wave.sgprs[4] = 12;
+    run(&mut wave, &[ATOMIC_ADD_PLAIN_S4, ENDPGM]).unwrap();
+    let mut sum = 0x5003;
+    for l in SOME {
+        assert_eq!(wave.vgpr(4, l), sum, "lane {l}");
+        sum += store_data(l, 0);
+    }
+    assert_eq!(wave.memory.dwords, memory_with([(3, sum)]));
+    // With no record the add is out of range: one returning is refused,
+    // writing nothing.
+    let mut wave = strided_wave(0, 1);
+    wave.sgprs[4] = 12;
+    assert_eq!(
+        refusal(run(&mut wave, &[ATOMIC_ADD_PLAIN_S4, ENDPGM])),
+        ATOMIC_RETURN
+    );
+    assert_eq!(wave.memory.dwords, memory_with([]));
 }
 
 #[test]

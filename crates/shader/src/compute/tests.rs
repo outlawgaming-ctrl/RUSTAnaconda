@@ -71,11 +71,13 @@ fn a_write_is_lowered_in_a_compute_program_and_stops_in_every_other_form() {
 
 #[test]
 fn a_writes_refusals_are_the_interpreters_in_its_order() {
-    let raw = lower_compute(&program(&STORE_X2), STEP_LIMIT);
-    assert_eq!(refusals(&raw), [DESCRIPTOR, NOT_GIVEN]);
+    // Without idxen a descriptor of no raw shape is read at record 0, so
+    // the refusals are the indexed ones (compute replay plan D).
     let indexed = [
         DESCRIPTOR, SWIZZLED, ADD_TID, OOB_MODE, NOT_GIVEN, STRADDLES,
     ];
+    let raw = lower_compute(&program(&STORE_X2), STEP_LIMIT);
+    assert_eq!(refusals(&raw), indexed);
     let store = lower_compute(&program(&STORE_IDX_X4), STEP_LIMIT);
     assert_eq!(refusals(&store), indexed);
     // Only an atomic that returns refuses an out-of-range dword.
@@ -109,7 +111,12 @@ fn a_store_writes_each_lanes_dwords_from_its_data_registers_after_every_check() 
         own.contains(&format!("uint data = i == 0u ? {v4}u : {v5}u;")),
         "{own}"
     );
-    assert!(own.contains("memory_store(buffer_place(base, at), ld(data + lane));"));
+    assert!(own.contains(
+        "memory_store((base.z != 0u ? buffer_place(base, at) : indexed_place(0u, 0u, at)), ld(data + lane));"
+    ));
+    assert!(
+        own.contains("uint why = nonzero(exec) ? (base.z != 0u ? 0u : indexed_refusal(0u)) : 0u;")
+    );
     // The checks come first, in compute; the writes in the commit.
     let checks = own.find("uint refuse = ").unwrap();
     let writes = own.find("memory_store(").unwrap();
@@ -161,7 +168,7 @@ fn each_atomic_runs_its_own_function_once_and_returns_with_glc() {
         layout.first(Slot::Vgpr(5)).unwrap(),
     );
     assert!(own.contains(&format!(
-        "lane_result[lane] = memory_cmpswap(buffer_place(base, at), ld({v4}u + lane), ld({v5}u + lane));"
+        "lane_result[lane] = memory_cmpswap((base.z != 0u ? buffer_place(base, at) : indexed_place(0u, 0u, at)), ld({v4}u + lane), ld({v5}u + lane));"
     )));
     // Four return to v4; the last, without glc, does not.
     assert_eq!(
@@ -232,37 +239,29 @@ const TSTORE_8_8_UNORM: [u32; 2] = [0xe875_1000, 0x8000_0401];
 #[test]
 fn an_sgpr_offset_is_added_and_its_range_agreement_checked_last() {
     use anaconda_wave::memory::SOFFSET_RANGE;
+    let indexed = [
+        DESCRIPTOR, SWIZZLED, ADD_TID, OOB_MODE, NOT_GIVEN, STRADDLES,
+    ];
     let raw = lower_compute(&program(&STORE_PLAIN_S4), STEP_LIMIT);
-    assert_eq!(refusals(&raw), [DESCRIPTOR, NOT_GIVEN, SOFFSET_RANGE]);
+    assert_eq!(refusals(&raw), [&indexed[..], &[SOFFSET_RANGE]].concat());
     let own = own_text(&raw);
     // No address VGPR: the offset is the instruction's, then s4's.
     for line in [
         "uint2 offset = add_pair(uint2(0u, 0u), 8u);",
         "offset = add_pair(offset, ld(4u));",
-        "buffer_holds(base, at, DWORD_BYTES) == buffer_holds(base, unshifted, DWORD_BYTES)",
-        "refuse = 3u;",
+        "(base.z != 0u ? buffer_holds(base, at, DWORD_BYTES) == buffer_holds(base, unshifted, DWORD_BYTES) : indexed_at(0u, 0u, at).z == indexed_at(0u, 0u, unshifted).z)",
+        "refuse = 7u;",
     ] {
         assert!(own.contains(line), "{line}\n{own}");
     }
-    let indexed = lower_compute(&program(&STORE_IDX_S4), STEP_LIMIT);
-    assert_eq!(
-        refusals(&indexed),
-        [
-            DESCRIPTOR,
-            SWIZZLED,
-            ADD_TID,
-            OOB_MODE,
-            NOT_GIVEN,
-            STRADDLES,
-            SOFFSET_RANGE
-        ]
-    );
-    assert!(own_text(&indexed).contains(").z == indexed_at(0u, "));
+    let store = lower_compute(&program(&STORE_IDX_S4), STEP_LIMIT);
+    assert_eq!(refusals(&store), refusals(&raw));
+    assert!(own_text(&store).contains(").z == indexed_at(0u, ld("));
     // An atomic's return is refused before the offset's agreement.
     let returned = lower_compute(&program(&ADD_PLAIN_S4_GLC), STEP_LIMIT);
     assert_eq!(
         refusals(&returned),
-        [DESCRIPTOR, NOT_GIVEN, ATOMIC_RETURN, SOFFSET_RANGE]
+        [&indexed[..], &[ATOMIC_RETURN, SOFFSET_RANGE]].concat()
     );
     assert!(own_text(&returned).contains("uint2 at = offset;\nlane_result[lane] = memory_add("));
     // With no SGPR offset the text is as it was.
@@ -291,20 +290,26 @@ fn a_typed_store_checks_every_lane_before_it_writes_and_adds_its_helpers_once() 
     let lowered = lower_compute(&program(&words), STEP_LIMIT);
     let indexed = [DESCRIPTOR, SWIZZLED, ADD_TID, OOB_MODE];
     let checks = [FORMAT, STORE_CHANNELS, STORE_SELECT];
-    let raw = [&[DESCRIPTOR][..], &checks, &lanes].concat();
+    // The plain form's descriptor refuses as an indexed one: a descriptor
+    // of no raw shape is read at record 0 (compute replay plan D).
     let indexed = [&indexed[..], &checks, &lanes].concat();
-    assert_eq!(refusals(&lowered), [&indexed[..], &indexed, &raw].concat());
+    assert_eq!(
+        refusals(&lowered),
+        [&indexed[..], &indexed, &indexed].concat()
+    );
     let own = own_text(&lowered);
     assert_eq!(own.matches("uint typed_store(").count(), 1, "{own}");
     assert_eq!(own.matches("uint half_candidate(").count(), 1);
-    // Its lanes' codes follow the select refusal: 7 indexed, 4 raw.
+    // Its lanes' codes follow the select refusal, 7.
     assert!(own.contains("refused = 7u + got;"), "{own}");
-    assert!(own.contains("refused = 4u + got;"));
+    assert!(!own.contains("refused = 4u + got;"));
     assert!(own.contains("count > 4u ? 6u : in_order ? 0u : 7u"));
+    assert!(own.contains("(typed_base(0u).z != 0u ? 0u : indexed_refusal(0u))"));
+    assert!(own.contains("typed_store(0u, facts, (typed_base(0u).z == 0u), 0u, "));
     // The selects in order, x y z w from the lowest field, as whole
     // fields against whole patterns.
     assert!(own.contains("count == 3u ? 0x1ffu : 0xfffu)) == (count == 1u ? 0x4u : count == 2u ? 0x2cu : count == 3u ? 0x1acu : 0xfacu)"));
-    assert!(own.contains("count > 1u ? 3u : in_order ? 0u : 4u"));
+    assert!(own.contains("count > 1u ? 6u : in_order ? 0u : 7u"));
     // The checks run first, the writes after, each lane through the same
     // function; the writes are typed_write's, apart from it.
     let checking = own.find("uint got = typed_store(").unwrap();

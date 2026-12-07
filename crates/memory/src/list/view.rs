@@ -16,9 +16,11 @@
 //! (`anaconda_wave::memory::indexed`), for an element index: its element's
 //! bytes as the stride, its elements as the records, the index alone
 //! range-checked, and a typed view's format and channel selects in word
-//! 3; so a lane reaching element n reads `base + n * stride`. A wave
-//! refuses a byte-offset access (`offen` alone) through such a record
-//! rather than guess its bound. A view whose element is wider than the
+//! 3; so a lane reaching element n reads `base + n * stride`. A
+//! byte-offset access (`offen` or the plain form, no `idxen`) through such
+//! a record reads it as the hardware does, at index 0: `base + offset`,
+//! range-checked as record 0 (`anaconda_wave::memory::lane_buffer`). A
+//! view whose element is wider than the
 //! descriptor's stride field holds is refused. The rest of the record
 //! keeps what the descriptor does not.
 //!
