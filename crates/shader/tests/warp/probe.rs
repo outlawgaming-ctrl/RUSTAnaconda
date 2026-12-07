@@ -38,10 +38,11 @@ fn probe_typed_store_selects() {
     let with_merge = |body: &str| format!("{}{}{}", &h[..merge_open], body, &h[merge_close..]);
     for (name, text) in [
         ("as is", h.clone()),
-        ("no typed_write", h.replace("typed_write(places, values, masks);", "")),
-        ("merge = store", with_merge("memory_store(place, value);")),
-        ("merge = nothing", with_merge("")),
-        ("merge = or only", with_merge("uint old;\nif (place.y == PLACE_FIRST)\n{\nmemory.InterlockedOr(place.x * DWORD_BYTES, value & mask, old);\n}")),
+        ("lane sets 9", h.replacen("refused = 4u + got;", "refused = 9u;", 1)),
+        ("lane guard false", h.replacen("if (got != 0u && refused == 0u)", "if (false)", 1)),
+        ("why 0 and guard false", h.replacen("if (got != 0u && refused == 0u)", "if (false)", 1).replacen("uint why = !nonzero(exec)", "uint why = 0u; uint why_was = !nonzero(exec)", 1)),
+        ("store returns 0 first", h.replacen("    uint size = typed_channel_bytes(facts);\n    uint count = typed_channels(facts);\n    uint3 counted", "    return 0u;\n    uint size = typed_channel_bytes(facts);\n    uint count = typed_channels(facts);\n    uint3 counted", 1)),
+        ("no chain stop 4", h.replacen("stop = 4u;", "stop = 9u;", 1)),
     ] {
         let got = match compile(&text, PROFILE) {
             Err(e) => format!("compile: {}", e.lines().next().unwrap_or("")),
