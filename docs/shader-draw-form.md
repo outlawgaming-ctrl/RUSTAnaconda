@@ -448,6 +448,23 @@ instruction, as `s_waitcnt` does: every memory access that runs has its
 whole effect in its own instruction. The sources are in
 [CREDITS.md](../CREDITS.md).
 
+The typed load batch runs `buffer_load_format_x` to `xyzw`, whose format
+is the descriptor's, and the MTBUF `tbuffer_load_format_x` to `xyzw`,
+whose format is the instruction's (`anaconda_wave::memory`). It reads
+8-, 16- and 32-bit channels, one to four, as UNORM, SNORM, UINT, SINT or
+FLOAT: 39 of the unified formats. The conversions are exact, by the
+Direct3D 11.3 rules (the quotient rounded once; a half float widened,
+its subnormals made normal), and the descriptor's channel selects give
+0, 1 (1.0 for a float or normalized format) or a channel. The descriptor
+shapes and range checks are the dword loads', applied to the whole
+element; an element out of range reads 0. Each other case stops a wave by
+name: another format (scaled, packed, invalid), a channel select that is
+reserved or names a channel the format lacks, an element not aligned to
+its channel size or straddling the stride or `num_records` it is checked
+against, and a half-float NaN. The lowering reads a MUBUF load's format
+through a table of 128 entries (`TYPED_FACTS`) and an MTBUF load's as a
+constant, and normalizes by constant shifts only.
+
 A write of the float mode (`s_setreg_imm32_b32`, the shader resources
 plan's D5) runs, and changes nothing the shader keeps, when it writes
 only MODE bits 7:0 and leaves single floats rounding to nearest even: the
@@ -2329,5 +2346,15 @@ compute, and drawn from what the waves exported.
    existing WARP test covers the count refusal only.
 5. Instructions the title's mesh shaders use that the interpreter does not
    run yet, in batches ranked by the stop census; then images in compute and
-   `pos1`.
+   `pos1`. The typed load batch (P4: `buffer_load_format_*`,
+   `tbuffer_load_format_*`) is built (§5, after the scalar batch).
+   Proof: compiled and unit tested, each of the 39 formats, the channel
+   selects, the range checks and each refusal against values worked out
+   apart from the interpreter, and its guard steps seen failing when
+   removed; the lowering's unsigned and signed quotient and half-float
+   widening were checked against exact rationals for every input in a
+   scratch script, not in the repository; clippy-clean for a Windows
+   target. The corpus's typed programs (seven of them build their own
+   descriptor and run whole on some world) are compared lane by lane on
+   WARP in Windows CI only, not run here. Not run in the game.
 6. Indirect mesh dispatches: where their group counts come from.
