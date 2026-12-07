@@ -55,11 +55,17 @@ use super::{
 };
 use crate::shaders::{title_bytes, title_write};
 use anaconda_measure::{Hatch, HatchTally};
-use anaconda_memory::list::replay::{indirect_groups, Executed, FirstDispatches, Unresolved};
-use anaconda_memory::list::table::{logged_dispatch_tables, TableRead, TABLE_READ_BYTES};
+use anaconda_memory::list::replay::{
+    indirect_groups, Executed, FirstDispatches, FirstMeshIndirects, Unresolved,
+};
+use anaconda_memory::list::table::{
+    logged_dispatches, logged_mesh_indirects, TableRead, WriteTargets, TABLE_READ_BYTES,
+};
 use anaconda_memory::list::{Command, Recording};
 use anaconda_memory::GpuMemory;
 use anaconda_native::{with_run, RunContext};
+use anaconda_pipeline::root_signature::RootLayout;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, PoisonError};
@@ -301,29 +307,86 @@ fn read_mesh_groups(recording: &mut Recording) {
 /// ([`FirstDispatches`], the same cap in the same order).
 static TABLES_READ: Mutex<FirstDispatches> = Mutex::new(FirstDispatches::new());
 
+/// How many refused indirect mesh dispatches had their graphics tables
+/// read, so that the reads match the ones the replayer logs
+/// ([`FirstMeshIndirects`], the same caps in the same order).
+static MESH_TABLES_READ: Mutex<FirstMeshIndirects> = Mutex::new(FirstMeshIndirects::new());
+
+/// Compute root signatures already described for a logged dispatch.
+static ROOT_SIGNATURES_SAID: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
 /// Reads, from title memory now, the first descriptors of each compute
-/// root table of the dispatches `recording` holds that are logged, and
-/// keeps them for this execute's replay to log
-/// (docs/shader-draw-form.md §12.4 step 7). Evidence only: the bytes are
-/// read unordered with the title's GPU work.
+/// root table of the dispatches `recording` holds that are logged, and of
+/// each graphics root table of the refused indirect mesh dispatches that
+/// are logged, and keeps them for this execute's replay to log
+/// (docs/shader-draw-form.md §12.4 step 7, compute replay plan E). For
+/// each logged dispatch it also logs its compute root signature's
+/// parameters, once a root signature, and an indirect one's argument with
+/// its program. Evidence only: the bytes are read unordered with the
+/// title's GPU work. Read after the mesh counts, which decide which mesh
+/// dispatches are logged.
 fn read_dispatch_tables(recording: &mut Recording) {
     let taken = {
         let mut first = TABLES_READ.lock().unwrap_or_else(PoisonError::into_inner);
-        logged_dispatch_tables(recording.commands(), &mut first)
+        logged_dispatches(recording.commands(), &mut first)
     };
+    let meshes = {
+        let mut first = MESH_TABLES_READ
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        logged_mesh_indirects(recording, &mut first)
+    };
+    for dispatch in &taken {
+        if let Some(signature) = dispatch.root_signature {
+            log_root_signature_once(signature);
+        }
+        if let Some((arguments, offset)) = dispatch.indirect {
+            list::log_program_dispatch_argument(dispatch.program, arguments, offset);
+        }
+    }
     let targets = super::write_targets();
-    let read = taken
-        .into_iter()
-        .map(|(index, tables)| {
-            let read = tables.into_iter().map(|(table, handle)| {
-                let bytes = title_bytes(handle, TABLE_READ_BYTES);
-                TableRead::of(table, handle, bytes.as_deref(), &targets)
-            });
-            (index, read.collect())
-        })
+    let dispatches = taken.into_iter().map(|d| (d.index, d.tables));
+    let mut read: Vec<_> = dispatches
+        .chain(meshes)
+        .map(|(index, tables)| (index, read_tables(tables, &targets)))
         .collect();
     drop(targets);
+    // Kept by command index, for replay's lookup.
+    read.sort_by_key(|&(index, _)| index);
     recording.set_dispatch_tables(read);
+}
+
+/// Each of `tables`, by root parameter index and handle, read from title
+/// memory now and checked against `targets`.
+fn read_tables(tables: BTreeMap<u32, u64>, targets: &WriteTargets) -> Vec<TableRead> {
+    let read = tables.into_iter().map(|(table, handle)| {
+        let bytes = title_bytes(handle, TABLE_READ_BYTES);
+        TableRead::of(table, handle, bytes.as_deref(), targets)
+    });
+    read.collect()
+}
+
+/// Logs the parameters of the compute root signature `id`, the first time
+/// a logged dispatch binds it (compute replay plan E).
+fn log_root_signature_once(id: u64) {
+    let first = ROOT_SIGNATURES_SAID
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(id);
+    if first {
+        eprintln!(
+            "[graphics] frame {}: {}",
+            super::trace::frame(),
+            root_signature_line(id, super::root_layout_of(id))
+        );
+    }
+}
+
+/// The line on compute root signature `id` of a logged dispatch, with its
+/// `layout` (parameters: kind, register, space, table ranges) when read.
+fn root_signature_line(id: u64, layout: Option<&RootLayout>) -> String {
+    let said = layout.map_or("layout not read".to_string(), ToString::to_string);
+    format!("compute root signature {id:#x} of a logged dispatch: {said}")
 }
 
 /// The bytes a slot 74 wait reads and a slot 72 signal writes.
@@ -692,6 +755,56 @@ mod tests {
         let gpu = Fake::default();
         hand_over(&gpu, &[list(&commands)], &HatchTally::new());
         assert_eq!(*gpu.dispatch_tables.lock().unwrap(), [None]);
+    }
+
+    #[test]
+    fn a_logged_dispatch_s_root_signature_line_says_its_layout_or_not() {
+        assert_eq!(
+            root_signature_line(0xf00, None),
+            "compute root signature 0xf00 of a logged dispatch: layout not read"
+        );
+        let part: Vec<u8> = [1u32, 0, 24, 0, 24, 0]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let layout = anaconda_pipeline::root_signature::parse(&part).unwrap();
+        assert_eq!(
+            root_signature_line(0xf00, Some(&layout)),
+            "compute root signature 0xf00 of a logged dispatch: root signature 1.0 flags 0x0, \
+             0 parameters: 0 static samplers:"
+        );
+    }
+
+    #[test]
+    fn an_execute_reads_a_logged_mesh_dispatch_s_graphics_tables() {
+        let mut table = [[0u32; 8]; anaconda_memory::list::table::DESCRIPTORS_READ];
+        table[0][0] = 0x98;
+        let handle = table.as_mut_ptr() as u64;
+        // A buffer marked GPU-written, so replay shows the dispatch, at an
+        // address no other test names, so the buffer's cap is this test's.
+        let held = [0u32; 3];
+        let arguments = argument_buffer(held.as_ptr() as u64);
+        // SAFETY: a resource object `argument_buffer` made.
+        let resource = unsafe { &*(arguments as *const super::super::Resource) };
+        resource.mark_gpu_written(super::super::WrittenBy::Barrier);
+        let mesh = Command::DispatchMeshIndirect {
+            arguments,
+            offset: 0,
+            buffer: u64::MAX - 0xe0,
+        };
+        let commands = [Command::GraphicsRootTable { index: 3, handle }, mesh];
+        let l = list(&commands);
+        hand_over(&Fake::default(), &[l], &HatchTally::new());
+        let recording = l.recording();
+        let read = recording.dispatch_tables(1).unwrap();
+        assert_eq!(read.len(), 1);
+        assert!(
+            read[0].to_string().starts_with(&format!(
+                "3 at {handle:#x}: [0x98+0x0 raw [98 0 0 0 0 0 0 0], "
+            )),
+            "{}",
+            read[0]
+        );
     }
 
     #[test]

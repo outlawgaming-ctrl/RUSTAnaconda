@@ -816,12 +816,52 @@ impl Dispatch<'_> {
     /// slot 39 call's dwords at each, `None` for a span the recording does
     /// not hold.
     pub fn constants(&self) -> impl Iterator<Item = (u32, Option<Vec<u32>>)> + '_ {
-        self.bound.compute_constants.iter().map(|(&index, &span)| {
-            let bytes = self.recording.bytes(span);
-            let dwords = bytes.map(|b| b.chunks_exact(WORD_BYTES).map(|w| u32_at(w, 0)).collect());
-            (index, dwords)
-        })
+        constants_of(self.recording, &self.bound.compute_constants)
     }
+}
+
+/// The root `constants` bound, by root parameter index: each span's dwords
+/// in `recording`, `None` for a span it does not hold.
+fn constants_of<'a>(
+    recording: &'a Recording,
+    constants: &'a BTreeMap<u32, Span>,
+) -> impl Iterator<Item = (u32, Option<Vec<u32>>)> + 'a {
+    constants.iter().map(|(&index, &span)| {
+        let bytes = recording.bytes(span);
+        let dwords = bytes.map(|b| b.chunks_exact(WORD_BYTES).map(|w| u32_at(w, 0)).collect());
+        (index, dwords)
+    })
+}
+
+/// Root constants as logged: `{index: [dwords], ...}`.
+fn constants_said(constants: impl Iterator<Item = (u32, Option<Vec<u32>>)>) -> String {
+    let said: Vec<_> = constants
+        .map(|(i, dwords)| match dwords {
+            Some(dwords) => {
+                let dwords: Vec<_> = dwords.iter().map(|d| format!("{d:#x}")).collect();
+                format!("{i}: [{}]", dwords.join(", "))
+            }
+            None => format!("{i}: unread"),
+        })
+        .collect();
+    format!("{{{}}}", said.join(", "))
+}
+
+/// Root tables as logged: `{index: handle, ...}`.
+fn tables_said(tables: &BTreeMap<u32, u64>) -> String {
+    let said: Vec<_> = tables.iter().map(|(i, h)| format!("{i}: {h:#x}")).collect();
+    format!("{{{}}}", said.join(", "))
+}
+
+/// What the queue read of the tables of the command at `index`, as logged
+/// after a dispatch's or mesh dispatch's line, or nothing.
+fn tables_read_said(recording: &Recording, index: usize) -> String {
+    recording
+        .dispatch_tables(index)
+        .map_or(String::new(), |read| {
+            let read: Vec<_> = read.iter().map(|t| t.to_string()).collect();
+            format!(", tables read at the execute {{{}}}", read.join("; "))
+        })
 }
 
 /// `value` as hex, or `none`.
@@ -840,29 +880,13 @@ impl fmt::Display for Dispatch<'_> {
                 write!(f, "indirect from {arguments:#x} at {offset:#x}")?
             }
         }
-        let tables = self.bound.compute_tables.iter();
-        let tables: Vec<_> = tables.map(|(i, h)| format!("{i}: {h:#x}")).collect();
-        let constants: Vec<_> = self
-            .constants()
-            .map(|(i, dwords)| match dwords {
-                Some(dwords) => {
-                    let dwords: Vec<_> = dwords.iter().map(|d| format!("{d:#x}")).collect();
-                    format!("{i}: [{}]", dwords.join(", "))
-                }
-                None => format!("{i}: unread"),
-            })
-            .collect();
         write!(
             f,
-            ", tables {{{}}}, constants {{{}}}",
-            tables.join(", "),
-            constants.join(", ")
-        )?;
-        if let Some(read) = self.recording.dispatch_tables(self.index) {
-            let read: Vec<_> = read.iter().map(|t| t.to_string()).collect();
-            write!(f, ", tables read at the execute {{{}}}", read.join("; "))?;
-        }
-        Ok(())
+            ", tables {}, constants {}{}",
+            tables_said(&self.bound.compute_tables),
+            constants_said(self.constants()),
+            tables_read_said(self.recording, self.index)
+        )
     }
 }
 
@@ -939,8 +963,7 @@ impl fmt::Display for Before {
                         write!(f, "indirect from {arguments:#x} at {offset:#x}")?
                     }
                 }
-                let tables: Vec<_> = tables.iter().map(|(i, h)| format!("{i}: {h:#x}")).collect();
-                write!(f, ", tables {{{}}}", tables.join(", "))
+                write!(f, ", tables {}", tables_said(tables))
             }
             Before::BufferBarrier { records, entries } => match entries {
                 None => write!(f, "buffer barrier of {records} records, unread"),
@@ -956,6 +979,17 @@ impl fmt::Display for Before {
                 }
             },
         }
+    }
+}
+
+/// Why an indirect mesh dispatch not after a mark, whose count the queue
+/// read as `read` (`None`: not read), is shown to the host
+/// ([`Host::refused_mesh_indirect`]): its count not read or in a buffer the
+/// GPU may write; `None` for any other read.
+pub fn shown_refusal(read: Option<super::MeshGroupsRead>) -> Option<Unresolved> {
+    match read.unwrap_or(Err(Unresolved::MeshIndirect)) {
+        Err(why @ (Unresolved::MeshIndirect | Unresolved::MeshIndirectGpuWritten)) => Some(why),
+        _ => None,
     }
 }
 
@@ -1017,6 +1051,28 @@ impl MeshIndirectRefused<'_> {
         before
     }
 
+    /// What its list bound for it, as logged: the mesh pipeline's
+    /// description number (its mesh program's), the graphics root
+    /// signature, tables and constants, and what the queue read of those
+    /// tables at the execute (compute replay plan E).
+    fn bound_said(&self) -> String {
+        let commands = self.recording.commands();
+        let bound = Bound::fold(&commands[..self.at.min(commands.len())]);
+        let pipeline = match bound.pipeline {
+            Some(p) if p.mesh => format!("mesh pipeline description {}", p.description),
+            _ if bound.mesh => "a mesh pipeline not described".to_string(),
+            Some(p) => format!("pipeline description {}, not a mesh one", p.description),
+            None => "no pipeline".to_string(),
+        };
+        format!(
+            "{pipeline}, root signature {}, tables {}, constants {}{}",
+            hex_or_none(bound.graphics_root_signature),
+            tables_said(&bound.graphics_tables),
+            constants_said(constants_of(self.recording, &bound.graphics_constants)),
+            tables_read_said(self.recording, self.at)
+        )
+    }
+
     /// The `records` entries `span` holds, `None` when it holds another
     /// number of them.
     fn entries(&self, records: u32, span: Span) -> Option<Vec<BufferEntry>> {
@@ -1042,9 +1098,10 @@ impl fmt::Display for MeshIndirectRefused<'_> {
         };
         write!(
             f,
-            "indirect mesh argument at {:#x} refused as {:?}; since {since}, {dispatches} dispatches and {} buffer barriers",
+            "indirect mesh argument at {:#x} refused as {:?}; {}; since {since}, {dispatches} dispatches and {} buffer barriers",
             self.buffer.wrapping_add(self.offset),
             self.why,
+            self.bound_said(),
             before.len() - dispatches
         )?;
         let hidden = before.len().saturating_sub(BEFORE_SHOWN);
@@ -1073,12 +1130,31 @@ pub struct FirstMeshIndirects {
 }
 
 impl FirstMeshIndirects {
+    /// None logged yet.
+    pub const fn new() -> FirstMeshIndirects {
+        FirstMeshIndirects {
+            logged: 0,
+            by_buffer: BTreeMap::new(),
+        }
+    }
+
     /// Whether `mesh` is to be logged; counted when it is.
     pub fn take(&mut self, mesh: &MeshIndirectRefused) -> bool {
-        if self.logged >= MESH_INDIRECTS_LOGGED {
+        self.take_buffer(mesh.buffer)
+    }
+
+    /// Whether the run's cap is reached: no more is logged.
+    pub fn full(&self) -> bool {
+        self.logged >= MESH_INDIRECTS_LOGGED
+    }
+
+    /// Whether a refused indirect mesh dispatch of the arguments `buffer`
+    /// is to be logged; counted when it is.
+    pub fn take_buffer(&mut self, buffer: u64) -> bool {
+        if self.full() {
             return false;
         }
-        let of_buffer = self.by_buffer.entry(mesh.buffer).or_default();
+        let of_buffer = self.by_buffer.entry(buffer).or_default();
         if *of_buffer >= MESH_INDIRECTS_LOGGED_EACH_BUFFER {
             return false;
         }
@@ -1209,13 +1285,8 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                 }
                 // Made as a direct one, from the counts the queue read.
                 Command::DispatchMeshIndirect { buffer, offset, .. } => {
-                    let read = recording
-                        .mesh_groups(index)
-                        .unwrap_or(Err(Unresolved::MeshIndirect));
-                    if let Err(
-                        why @ (Unresolved::MeshIndirect | Unresolved::MeshIndirectGpuWritten),
-                    ) = read
-                    {
+                    let read = recording.mesh_groups(index);
+                    if let Some(why) = shown_refusal(read) {
                         host.refused_mesh_indirect(&MeshIndirectRefused {
                             buffer,
                             offset,
@@ -1226,6 +1297,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                         });
                     }
                     let made = read
+                        .unwrap_or(Err(Unresolved::MeshIndirect))
                         .and_then(|groups| mesh_made(recording, &bound, groups, stale, host))
                         .map(|made| Made {
                             mesh_indirect_assumed: true,
@@ -3755,12 +3827,28 @@ mod tests {
     #[test]
     fn the_mesh_indirect_line_names_the_argument_and_shows_the_last_entries() {
         let mut r = Recording::new();
+        r.push(Command::GraphicsRootSignature(0xf00));
+        r.push(Command::GraphicsRootTable {
+            index: 1,
+            handle: 0xabc0,
+        });
+        let values = r.copy(&0x15u32.to_le_bytes()).unwrap();
+        r.push(Command::GraphicsRootConstants { index: 0, values });
         r.push(compute(5));
         for _ in 0..BEFORE_SHOWN + 2 {
             r.push(Command::Dispatch { x: 2, y: 1, z: 1 });
         }
         push_buffer_barrier(&mut r, &[opened(0xd659c4000)]);
+        // A compute bind unbinds the graphics pipeline: the mesh one comes
+        // after the passes, as the title binds it.
+        r.push(mesh_pipeline(330, TOPOLOGY_TRIANGLE));
         let at = r.commands().len();
+        let unread = super::super::table::TableRead {
+            index: 1,
+            handle: 0xabc0,
+            descriptors: None,
+        };
+        r.set_dispatch_tables(vec![(at, vec![unread])]);
         let mesh = MeshIndirectRefused {
             buffer: 0xd659c4000,
             offset: 0x20,
@@ -3773,6 +3861,8 @@ mod tests {
         assert!(
             line.starts_with(
                 "indirect mesh argument at 0xd659c4020 refused as MeshIndirectGpuWritten; \
+                 mesh pipeline description 330, root signature 0xf00, tables {1: 0xabc0}, \
+                 constants {0: [0x15]}, tables read at the execute {1 at 0xabc0: unread}; \
                  since the list's start, 34 dispatches and 1 buffer barriers, \
                  the first 3 not shown: [dispatch of program 5, groups [2, 1, 1], tables {}; "
             ),

@@ -1268,6 +1268,18 @@ extern "win64" fn create_root_signature(
     )
 }
 
+/// The layout of the root signature object `id` made here, `None` when it
+/// is not one or its blob was not read.
+fn root_layout_of(id: u64) -> Option<&'static RootLayout> {
+    let p = id as *const c_void;
+    // SAFETY: its vtable is the root signature's, so it is one made here,
+    // alive for the process.
+    is_kind(p, ROOT_SIGNATURE_KIND)
+        .then(|| unsafe { &*p.cast::<RootSignature>() })?
+        .layout
+        .as_ref()
+}
+
 /// The layout of the serialised root signature at `address`, or why it is
 /// not read.
 fn root_layout(address: u64, size: u64) -> Result<RootLayout, String> {
@@ -2749,6 +2761,12 @@ mod tests {
             ),
             S_OK
         );
+        // The object keeps its layout, for a logged dispatch's line.
+        assert_eq!(
+            root_layout_of(out as u64).map(|l| l.to_string()),
+            Some("root signature 1.0 flags 0x0, 0 parameters: 0 static samplers:".into())
+        );
+        assert_eq!(root_layout_of(device as u64), None, "not a root signature");
         assert_eq!(
             root_layout(part.as_ptr() as u64, part.len() as u64).map(|l| l.to_string()),
             Ok("root signature 1.0 flags 0x0, 0 parameters: 0 static samplers:".into())

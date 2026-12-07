@@ -1498,6 +1498,28 @@ pub(super) fn log_dispatch_argument(arguments: u64, offset: u64) {
     }
 }
 
+/// Logs what an indirect compute dispatch of compute `program` (`None`:
+/// no program bound) holds now at `offset` in the buffer resource object
+/// `arguments`, and how its buffer was marked GPU-written, for a dispatch
+/// the replayer logs (compute replay plan E): the cap is the replayer's
+/// per program.
+pub(super) fn log_program_dispatch_argument(program: Option<usize>, arguments: u64, offset: u64) {
+    let program = program.map_or("none".to_string(), |p| p.to_string());
+    match dispatch_argument(arguments, offset) {
+        Some((groups, at, resource)) => log_argument(
+            &format!("indirect dispatch argument of program {program}"),
+            groups,
+            at,
+            resource,
+        ),
+        None => eprintln!(
+            "[graphics] frame {}: indirect dispatch argument of program {program} at {offset:#x} \
+             in {arguments:#x}: not read",
+            trace::frame()
+        ),
+    }
+}
+
 /// The argument type of `id` when it names a command signature this
 /// module made with exactly one argument.
 fn sole_argument(id: u64) -> Option<u32> {
