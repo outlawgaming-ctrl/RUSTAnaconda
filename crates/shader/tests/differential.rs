@@ -10,6 +10,7 @@ mod corpus;
 #[cfg(windows)]
 mod warp;
 
+use anaconda_rdna::Wave;
 use anaconda_shader::{
     lower, lower_fetching, lower_lane, lower_lane_fetching, Lowered, Stop, FLOAT_ALIASES,
 };
@@ -424,6 +425,39 @@ fn every_world_reads_its_memory_through_the_pointer_it_builds() {
             .unwrap_or_else(|e| panic!("world {index}: {e}"));
         assert_eq!(wave.sgprs[4..20], dwords[0x3e..0x4e], "world {index}");
         assert_eq!(wave.sgprs[2..4], dwords[0xfe..], "world {index}");
+    }
+}
+
+/// The typed loads (MUBUF `buffer_load_format_*`, MTBUF
+/// `tbuffer_load_format_*`) the interpreter runs.
+const TYPED_LOAD: &str = "buffer_load_format_";
+
+#[test]
+fn every_typed_program_that_builds_its_descriptor_runs_whole_on_some_world() {
+    // The interpreter's tests' typed programs that set up s[0:3] first:
+    // with the worlds' memory as their elements, each must reach the end
+    // somewhere, so that WARP compares the formats' values and not only
+    // their refusals.
+    let typed: Vec<Vec<u32>> = corpus::programs()
+        .into_iter()
+        .filter(|program| {
+            let mut at = 0;
+            let mut names = Vec::new();
+            while let Ok((inst, len)) = anaconda_rdna::decode_wave(program, at, Wave::Wave64) {
+                names.push(inst.info.name);
+                at += len;
+            }
+            names.len() > 2 && names.iter().any(|name| name.contains(TYPED_LOAD))
+        })
+        .collect();
+    assert!(typed.len() >= 7, "{} typed programs", typed.len());
+    for program in &typed {
+        let whole = corpus::worlds()
+            .into_iter()
+            .filter(|world| world.exec != 0)
+            .filter_map(|mut world| world.run(program, u64::from(corpus::STEP_LIMIT)).ok())
+            .count();
+        assert!(whole > 0, "{program:#x?} runs whole on no world");
     }
 }
 
