@@ -9,6 +9,7 @@ use super::replay::{Pipeline, WavesPipeline};
 use anaconda_memory::list::replay::Unresolved;
 use anaconda_memory::list::resolve::DrawFacts;
 use anaconda_memory::{Descriptions, DrawPipeline};
+use anaconda_pipeline::launch::StageMap;
 use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::{
     COMPUTE_STOPS, ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS, IMAGE_REGISTER, MEMORY1_REGISTER,
@@ -619,6 +620,31 @@ pub struct DrawPipelines {
     /// What each description asked for says of its draws, kept when it
     /// was first asked for.
     facts: HashMap<usize, DrawFacts>,
+    /// Each compute program asked for ([`compute`](DrawPipelines::compute)):
+    /// its pipeline, or why it has none, or its entry compiling aside.
+    computes: HashMap<usize, Computed>,
+}
+
+/// What a compute program's dispatches need besides its pipeline (compute
+/// replay plan C4): `anaconda_memory::ComputeProgram` without its HLSL.
+pub struct ComputeFacts {
+    /// Which root arguments fill the launch SGPRs; the group's number goes
+    /// in `s[launch.user_sgprs]`.
+    pub launch: StageMap,
+    /// Dwords of one wave's state.
+    pub wave_dwords: usize,
+    /// What each slot of the entry's `stops` buffer counts, as a draw's
+    /// vertex names are kept; the second list is empty.
+    pub stop_names: Arc<[Vec<String>; 2]>,
+}
+
+/// What a compute program's host pipeline came to.
+enum Computed {
+    /// Made, or why not (logged once).
+    Made(Result<(ID3D12PipelineState, Arc<ComputeFacts>), ()>),
+    /// Its entry's HLSL, compiling aside, with the [`FINISHED`] count it
+    /// was last tried at.
+    Aside(String, Arc<ComputeFacts>, usize),
 }
 
 impl DrawPipelines {
@@ -647,6 +673,7 @@ impl DrawPipelines {
             pipelines: Vec::new(),
             described: HashMap::new(),
             facts: HashMap::new(),
+            computes: HashMap::new(),
         }
     }
 
@@ -749,6 +776,100 @@ impl DrawPipelines {
             waited: n >= made_before,
             waves,
         })
+    }
+
+    /// The host compute pipeline of compute program `program` (compute
+    /// replay plan C4), over the compute root signature, and what its
+    /// dispatches need; made at its first use from the entry
+    /// `descriptions` gives, compiled as a draw's entries are (aside when
+    /// [`compile_aside`](DrawPipelines::compile_aside) was called). Refused
+    /// as [`Unresolved::PipelineCompiling`] while it compiles aside and as
+    /// [`Unresolved::PipelineNotMade`] when there is no entry or it is not
+    /// made, logged once.
+    pub fn compute(
+        &mut self,
+        program: usize,
+        descriptions: &dyn Descriptions,
+    ) -> Result<(Pipeline, Arc<ComputeFacts>), Unresolved> {
+        let computed = match self.computes.remove(&program) {
+            Some(computed) => computed,
+            None => match descriptions.compute(program) {
+                Ok(entry) => {
+                    let facts = ComputeFacts {
+                        launch: entry.launch,
+                        wave_dwords: entry.wave_dwords,
+                        stop_names: Arc::new([entry.stop_names, Vec::new()]),
+                    };
+                    // Never tried: the first count read differs.
+                    Computed::Aside(entry.hlsl, Arc::new(facts), usize::MAX)
+                }
+                Err(e) => {
+                    eprintln!("[graphics] compute program {program}: no host pipeline: {e}");
+                    Computed::Made(Err(()))
+                }
+            },
+        };
+        let (computed, made) = self.compute_made(program, computed);
+        self.computes.insert(program, computed);
+        made
+    }
+
+    /// What `computed`, compute program `program`'s, comes to now, and its
+    /// pipeline or why there is none ([`compute`](DrawPipelines::compute)).
+    fn compute_made(
+        &mut self,
+        program: usize,
+        computed: Computed,
+    ) -> (Computed, Result<(Pipeline, Arc<ComputeFacts>), Unresolved>) {
+        let root = match &self.compute_root {
+            Ok(root) => root.clone(),
+            Err(_) => return (computed, Err(Unresolved::PipelineNotMade)),
+        };
+        let pipeline = |state, waited| Pipeline {
+            state,
+            root: root.clone(),
+            waited,
+            waves: None,
+        };
+        let (hlsl, facts, tried) = match computed {
+            Computed::Made(Ok((state, facts))) => {
+                let made = Ok((pipeline(state.clone(), false), facts.clone()));
+                return (Computed::Made(Ok((state, facts))), made);
+            }
+            Computed::Made(Err(())) => {
+                return (computed, Err(Unresolved::PipelineNotMade));
+            }
+            Computed::Aside(hlsl, facts, tried) => (hlsl, facts, tried),
+        };
+        // Read before the entry is tried: one finishing meanwhile is then
+        // tried at the next dispatch.
+        let finished = FINISHED.load(Ordering::Acquire);
+        if self.aside && finished == tried {
+            return (
+                Computed::Aside(hlsl, facts, tried),
+                Err(Unresolved::PipelineCompiling),
+            );
+        }
+        let made = match self.code(&hlsl, PROFILE, !self.aside) {
+            None => {
+                return (
+                    Computed::Aside(hlsl, facts, finished),
+                    Err(Unresolved::PipelineCompiling),
+                )
+            }
+            Some(code) => code.and_then(|cs| compute_pipeline(&self.device, &root, &cs)),
+        };
+        match made {
+            Ok(state) => {
+                eprintln!("[graphics] compute program {program}: host pipeline made");
+                let made = Ok((pipeline(state.clone(), true), facts.clone()));
+                (Computed::Made(Ok((state, facts))), made)
+            }
+            Err(e) => {
+                eprintln!("[graphics] compute program {program}: no host pipeline: {e}");
+                (Computed::Made(Err(())), Err(Unresolved::PipelineNotMade))
+            }
+        }
     }
 
     /// What description `description`'s pipeline says of its draws, once

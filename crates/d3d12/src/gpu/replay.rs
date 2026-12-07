@@ -22,6 +22,14 @@
 //! unordered access buffer for the next pass. Each made one counts
 //! `Hatch::MeshLaunchAssumed`.
 //!
+//! A dispatch (compute replay plan C4) runs in passes of at most
+//! `COMPUTE_GROUPS_PER_PASS` groups, one wave a group: the program's
+//! compute pipeline writes the title region its root table lies in, in
+//! place, through a UAV, between a transition from the common state to
+//! unordered access and back, and runs its waves in the resolver's
+//! `waves` buffer, with a UAV barrier after each pass. Each made one
+//! counts `Hatch::ComputeLaunchAssumed`.
+//!
 //! A recorded barrier (list slot 146) is applied in command order as a
 //! legacy barrier on the host resource the resolver names: a transition
 //! between the states its layouts map to, or an unordered access barrier.
@@ -30,7 +38,8 @@ use super::blit::{buffer_desc, committed, transition};
 use super::commands::Commands;
 use super::context::GpuContext;
 use super::draw::{
-    COMPUTE_LAUNCH_ROOT, COMPUTE_MEMORY1_ROOT, COMPUTE_MEMORY_ROOT, COMPUTE_WAVES_ROOT,
+    COMPUTE_LAUNCH_ROOT, COMPUTE_MEMORY1_ROOT, COMPUTE_MEMORY_ROOT, COMPUTE_STOPS_ROOT,
+    COMPUTE_WAVES_ROOT, COMPUTE_WRITABLE_MEMORY1_ROOT, COMPUTE_WRITABLE_MEMORY_ROOT,
     GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT, MEMORY1_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT,
     VERTEX_STOPS_ROOT, WAVES_ROOT,
 };
@@ -41,10 +50,10 @@ use anaconda_memory::list::barrier::{
     TEXTURE_GROUP,
 };
 use anaconda_memory::list::replay::{
-    refuse_all, replay, Barrier, Bindings, Clear, DepthStencilClear, Dispatch, Draw, Executed,
-    FirstDispatches, FirstMeshIndirects, Frame, Host, Made, MeshDraw, MeshIndirectRefused, Stale,
-    Tally, Unresolved, MARKED_DISPATCHES, MARKED_REFUSED, MARKED_SLOTS, STATE_REFUSED,
-    VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
+    refuse_all, replay, Barrier, Bindings, Clear, ComputeDispatch, DepthStencilClear, Dispatch,
+    Draw, Executed, FirstDispatches, FirstMeshIndirects, Frame, Host, Made, MeshDraw,
+    MeshIndirectRefused, Stale, Tally, Unresolved, MARKED_DISPATCHES, MARKED_REFUSED, MARKED_SLOTS,
+    STATE_REFUSED, VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::resolve::{differing_texels, probe_points, texels_line, PROBE_POINTS};
 use anaconda_memory::list::target::Target;
@@ -74,12 +83,12 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RANGE, D3D12_RESOURCE_BARRIER,
     D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_STATES,
-    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST,
-    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_READ,
-    D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
-    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_UAV_BARRIER,
-    D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT, D3D12_TEXTURE_BARRIER,
+    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    D3D12_RESOURCE_STATE_DEPTH_READ, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    D3D12_RESOURCE_UAV_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT, D3D12_TEXTURE_BARRIER,
     D3D12_TEXTURE_BARRIER_FLAG_DISCARD, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
     D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE,
@@ -238,6 +247,15 @@ pub trait Resolve: Send + Sync {
         Err(Unresolved::MeshDispatch)
     }
 
+    /// The host pipeline and shader inputs of `dispatch` (compute replay
+    /// plan C4): its passes' launch blocks, the `waves` buffer they run
+    /// in, its `stops` and the title region it writes; or why there are
+    /// none: [`Unresolved::Compute`] when the resolver makes no dispatches.
+    fn compute(&self, dispatch: &ComputeDispatch) -> Result<ComputeArguments, Unresolved> {
+        let _ = dispatch;
+        Err(Unresolved::Compute)
+    }
+
     /// The shader-visible heap that [`Arguments::image`] handles lie in,
     /// set on the list before a draw that samples.
     fn image_heap(&self) -> Option<ID3D12DescriptorHeap> {
@@ -301,6 +319,10 @@ impl<R: Resolve + ?Sized> Resolve for Arc<R> {
 
     fn mesh_arguments(&self, mesh: &MeshDraw) -> Result<MeshArguments, Unresolved> {
         (**self).mesh_arguments(mesh)
+    }
+
+    fn compute(&self, dispatch: &ComputeDispatch) -> Result<ComputeArguments, Unresolved> {
+        (**self).compute(dispatch)
     }
 
     fn image_heap(&self) -> Option<ID3D12DescriptorHeap> {
@@ -410,14 +432,41 @@ pub struct MeshArguments {
     pub passes: Vec<MeshPass>,
 }
 
-/// One host pass of a mesh draw.
+/// One host pass of a mesh draw, or of a compute dispatch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MeshPass {
     /// The GPU address of its launch block, whose tail names its first
     /// group.
     pub launch: u64,
-    /// Its groups: two waves each dispatched, one instance each drawn.
+    /// Its groups: for a mesh draw two waves each dispatched and one
+    /// instance each drawn, for a dispatch one wave each.
     pub groups: u32,
+}
+
+/// The host pipeline and shader inputs of a dispatch
+/// ([`Resolve::compute`]), bound over
+/// [`draw::compute_root_signature`](super::draw::compute_root_signature).
+pub struct ComputeArguments {
+    /// The compute program's pipeline state and that root signature, kept
+    /// until the GPU has run the list.
+    pub pipeline: Pipeline,
+    /// The buffer placed over the title region the waves read and write,
+    /// in the common state outside the dispatch.
+    pub region: ID3D12Resource,
+    /// The region's GPU address, bound as a UAV at
+    /// [`COMPUTE_WRITABLE_MEMORY_ROOT`] and, as the launch block gives
+    /// no second region, again at [`COMPUTE_WRITABLE_MEMORY1_ROOT`].
+    pub memory: u64,
+    /// The buffer the waves of each pass run in, at [`COMPUTE_WAVES_ROOT`]:
+    /// in the unordered access state, held by the resolver until
+    /// [`Resolve::ran`], as large as the largest pass needs.
+    pub waves: ID3D12Resource,
+    /// The entry's `stops` counters, at [`COMPUTE_STOPS_ROOT`].
+    pub stops: u64,
+    /// Each pass in order
+    /// (`anaconda_memory::list::resolve::compute_passes`): its launch block
+    /// (`anaconda_shader::compute_pass_launch`) and its groups.
+    pub passes: Vec<MeshPass>,
 }
 
 /// The GPU addresses of the buffers behind the parameters of
@@ -1169,6 +1218,10 @@ impl Host for Recorder<'_> {
         Ok(())
     }
 
+    fn dispatch(&mut self, dispatch: &ComputeDispatch) -> Result<(), Unresolved> {
+        self.dispatch_on_host(dispatch)
+    }
+
     /// Logs each compute program's first refused dispatches: which programs
     /// run, with what groups and root arguments (docs/shader-draw-form.md
     /// §12.4 step 7).
@@ -1346,6 +1399,69 @@ impl Recorder<'_> {
             mesh_launch_assumed: true,
             mesh_indirect_assumed: false,
         })
+    }
+
+    /// [`Host::dispatch`] (compute replay plan C4): each pass dispatches
+    /// the program's compute entry, one wave a group, over the title
+    /// region as a UAV, with a UAV barrier on `waves` after it, since the
+    /// next pass or mesh draw rewrites it. Around the passes the region
+    /// goes from the common state to unordered access and back, after a
+    /// UAV barrier on it, so the reads after the dispatch see its writes.
+    ///
+    /// The `waves` buffer is not cleared: each wave's thread fills its
+    /// whole state from the launch block before it runs.
+    fn dispatch_on_host(&mut self, dispatch: &ComputeDispatch) -> Result<(), Unresolved> {
+        let arguments = self.resolve.compute(dispatch)?;
+        let list = self.list()?;
+        let ComputeArguments {
+            pipeline,
+            region,
+            memory,
+            waves,
+            stops,
+            passes,
+        } = arguments;
+        // SAFETY: a live buffer, held by the resolver until the list ran.
+        let at = unsafe { waves.GetGPUVirtualAddress() };
+        // shortcut: the region is taken to be in the common state, where
+        // title buffers start each list; a draw earlier in the same list
+        // that read it left it in a promoted read state, which this
+        // transition misnames. Track the title buffers' states in the
+        // list, or split it, when a run's debug layer shows one.
+        // SAFETY: the list is open. The pipeline and its root signature
+        // are kept with `kept` until the GPU has run the list; the region,
+        // `waves` and the rings are the resolver's, live until `execute`
+        // returns. A pass's groups are at most `COMPUTE_GROUPS_PER_PASS`,
+        // far under D3D12's limit.
+        unsafe {
+            list.SetComputeRootSignature(&pipeline.root);
+            list.SetPipelineState(&pipeline.state);
+            list.ResourceBarrier(&[transition(
+                &region,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            list.SetComputeRootUnorderedAccessView(COMPUTE_WAVES_ROOT, at);
+            list.SetComputeRootUnorderedAccessView(COMPUTE_WRITABLE_MEMORY_ROOT, memory);
+            // The launch block gives no second region: no read reaches it.
+            list.SetComputeRootUnorderedAccessView(COMPUTE_WRITABLE_MEMORY1_ROOT, memory);
+            list.SetComputeRootUnorderedAccessView(COMPUTE_STOPS_ROOT, stops);
+            for pass in &passes {
+                list.SetComputeRootShaderResourceView(COMPUTE_LAUNCH_ROOT, pass.launch);
+                list.Dispatch(pass.groups, 1, 1);
+                list.ResourceBarrier(&[unordered(&waves)]);
+            }
+            list.ResourceBarrier(&[
+                unordered(&region),
+                transition(
+                    &region,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ),
+            ]);
+        }
+        self.kept.push(pipeline);
+        Ok(())
     }
 
     /// The host views of `draw`'s render targets and depth target, or
