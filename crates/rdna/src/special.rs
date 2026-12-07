@@ -80,6 +80,10 @@ const MSG_STREAM_SHIFT: u32 = 8;
 const MSG_STREAM_BITS: u32 = 2;
 /// GS operation 0 (no operation) takes no stream.
 const GS_OP_NOP: u16 = 0;
+/// The message `MSG_GS_ALLOC_REQ`, with no operation or stream: the whole
+/// `s_sendmsg` immediate that asks for a mesh group's vertices and
+/// primitives, their counts in M0.
+pub const MSG_GS_ALLOC_REQ: u16 = 9;
 
 /// `sendmsg(...)` as llvm-mc prints it: by name when the message, operation
 /// and stream are all valid (bits outside the fields are then ignored), by
@@ -333,7 +337,8 @@ const EXP_NULL: u8 = 9;
 /// The first position target, `pos0`.
 pub const EXP_POS_FIRST: u8 = 12;
 const EXP_POS_LAST: u8 = 16;
-const EXP_PRIM: u8 = 20;
+/// The primitive target, `prim`: a mesh shader's connectivity.
+pub const EXP_PRIM: u8 = 20;
 /// The first parameter target, `param0`.
 pub const EXP_PARAM_FIRST: u8 = 32;
 /// The last parameter target, `param31`.
@@ -374,6 +379,7 @@ mod tests {
         assert_eq!(sendmsg(0x0), "sendmsg(0, 0, 0)");
         assert_eq!(sendmsg(0x80), "128");
         assert_eq!(sendmsg(0x13f), "sendmsg(15, 3, 1)");
+        assert_eq!(sendmsg(MSG_GS_ALLOC_REQ), "sendmsg(MSG_GS_ALLOC_REQ)");
     }
 
     #[test]

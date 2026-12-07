@@ -45,6 +45,7 @@ pub use operand::{
 };
 pub use special::{
     DppCtrl, Hwreg, Swizzle, EXP_MRT_LAST, EXP_PARAM_FIRST, EXP_PARAM_LAST, EXP_POS_FIRST,
+    EXP_PRIM, MSG_GS_ALLOC_REQ,
 };
 
 /// Decodes the instruction at dword `at` of `words` (wave32). Returns it and
