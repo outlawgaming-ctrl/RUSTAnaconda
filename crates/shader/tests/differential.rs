@@ -270,6 +270,75 @@ fn the_two_region_writes_are_what_they_say_and_write_each_region() {
     assert_eq!(second, want_second, "the second region");
 }
 
+#[test]
+fn the_table_stores_are_what_they_say_and_store_each_threads_record() {
+    use anaconda_wave::compute::launch;
+    use anaconda_wave::memory::{Memory, RAW_BOUNDED};
+    use corpus::compute::{
+        TABLE_STORES, TABLE_STORES_CONSTANT_SGPR, TABLE_STORES_RECORD, TABLE_STORES_TABLE_SGPR,
+        TABLE_STORES_USER_SGPRS,
+    };
+    let mut text = Vec::new();
+    let mut at = 0;
+    while at < TABLE_STORES.len() {
+        let (inst, dwords) = decode_wave(TABLE_STORES, at, Wave::Wave64).unwrap();
+        text.push(inst.to_string());
+        at += dwords;
+    }
+    let said = [
+        "s_mov_b32 s7, s5",
+        "s_mov_b32 s5, 0",
+        "s_load_dwordx4 s[8:11], s[4:5], null",
+        "s_waitcnt lgkmcnt(0)",
+        "s_lshl_b32 s12, s6, 6",
+        "v_add_nc_u32_e32 v1, s12, v0",
+        "v_mul_lo_u32 v1, v1, s7",
+        "v_mov_b32_e32 v2, 0",
+        "v_mov_b32_e32 v3, 1",
+        "v_mov_b32_e32 v4, 1",
+        "v_mov_b32_e32 v5, 0",
+        "buffer_store_dwordx4 v[2:5], v1, s[8:11], 0 offen",
+        "s_endpgm",
+    ];
+    assert_eq!(text, said);
+    let lowered = anaconda_shader::lower_compute(TABLE_STORES, corpus::STEP_LIMIT);
+    assert!(lowered
+        .stops()
+        .iter()
+        .all(|s| !matches!(s, Stop::NotLowered { .. })));
+    // What the WARP dispatch is compared with: a table at the memory's
+    // base whose slot 0 holds a raw bounded buffer descriptor, as the
+    // host's view record begins, of 32-byte elements after it; 16 groups,
+    // each thread's first 16 bytes the record and the rest as they were.
+    const GROUPS: u32 = 16;
+    const STRIDE: u32 = 32;
+    const BUFFER_AT: usize = 0x1000;
+    let base = 0x1_0000_0000;
+    let bytes = GROUPS * LANES as u32 * STRIDE;
+    let buffer = base + BUFFER_AT as u64;
+    let v_sharp = [buffer as u32, (buffer >> 32) as u32, bytes, RAW_BOUNDED];
+    let mut dwords = vec![0x5eed_0000; (BUFFER_AT + bytes as usize) / 4];
+    dwords[..4].copy_from_slice(&v_sharp);
+    let mut head = Wave64::new();
+    head.memory = Memory { base, dwords };
+    head.sgprs[usize::from(TABLE_STORES_TABLE_SGPR)] = base as u32;
+    head.sgprs[usize::from(TABLE_STORES_CONSTANT_SGPR)] = STRIDE;
+    for group in 0..GROUPS {
+        let mut wave = launch(&head, TABLE_STORES_USER_SGPRS.into(), group);
+        let ended = wave.run(TABLE_STORES, u64::from(corpus::STEP_LIMIT));
+        assert!(ended.is_ok(), "group {group}: {ended:?}");
+        head.memory = wave.memory;
+    }
+    let after = &head.memory.dwords[BUFFER_AT / 4..];
+    for (n, element) in after.chunks_exact(STRIDE as usize / 4).enumerate() {
+        assert_eq!(element[..4], TABLE_STORES_RECORD, "element {n}");
+        assert!(
+            element[4..].iter().all(|&d| d == 0x5eed_0000),
+            "element {n}"
+        );
+    }
+}
+
 /// One instruction followed by `s_endpgm`.
 fn alone_program(words: &[u32]) -> Vec<u32> {
     let program = [words, &[0xbf81_0000]].concat();

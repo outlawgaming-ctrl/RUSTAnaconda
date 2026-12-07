@@ -206,6 +206,10 @@ pub struct ComputeProgram {
     /// Which root arguments fill the launch SGPRs; the group's number goes
     /// in `s[launch.user_sgprs]`.
     pub launch: StageMap,
+    /// The descriptor table slots its launch rows name, root parameter and
+    /// slot, once each: where a dispatch's buffers are read from
+    /// (`list::resolve::dispatch_buffers`).
+    pub table_slots: Vec<(u8, u16)>,
     /// Dwords of one wave's state in the `waves` buffer.
     pub wave_dwords: usize,
     /// What each slot of the entry's `stops` buffer counts, one name a

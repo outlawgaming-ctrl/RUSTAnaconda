@@ -24,6 +24,10 @@ use super::draw::{
 };
 use super::mesh::{meshlets, triangles};
 use super::turn;
+use crate::corpus::compute::{
+    TABLE_STORES, TABLE_STORES_CONSTANT_SGPR, TABLE_STORES_RECORD, TABLE_STORES_TABLE_SGPR,
+    TABLE_STORES_USER_SGPRS,
+};
 use crate::corpus::mesh::{self, FIRST_GROUP, GROUPS, MESH_GROUP};
 use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT, VERTEX_FROM_SGPRS};
 use anaconda_d3d12::gpu::title_memory::TitleHeaps;
@@ -33,7 +37,10 @@ use anaconda_memory::list::barrier::{BufferEntry, ACCESS_UNORDERED_ACCESS};
 use anaconda_memory::list::indirect::{Argument, Writer};
 use anaconda_memory::list::replay::{Executed, Unresolved};
 use anaconda_memory::list::resolve::{FetchFacts, FetchInput, COMPUTE_GROUPS_PER_PASS};
+use anaconda_memory::list::table::{TableRead, WriteTargets, TABLE_READ_BYTES};
 use anaconda_memory::list::target::fixture::{bound_render_target, render_target_entry, SIDE};
+use anaconda_memory::list::view::fixture::unordered_desc;
+use anaconda_memory::list::view::{BufferView, DESCRIPTOR_BYTES};
 use anaconda_memory::list::{self as recorded, Command, Recording, Topology, VertexBuffer};
 use anaconda_memory::{ComputeProgram, Descriptions, DrawPipeline, GpuMemory, MeshPipeline};
 use anaconda_pipeline::launch::{
@@ -954,6 +961,7 @@ fn counts() -> Counts {
                 kind: SourceKind::Table { parameter: 0 },
             }],
         },
+        table_slots: Vec::new(),
         wave_dwords: lowered.layout.wave_dwords(),
         stop_names: draw_stop_names(lowered.stops()),
     })
@@ -1264,3 +1272,269 @@ fn an_indirect_mesh_dispatch_after_a_made_dispatch_waits_and_draws() {
 /// Where the mesh test's dispatch writes its count: past the argument at
 /// [`ARGUMENT_AT`], inside the allocation.
 const SECOND_COUNT_AT_MESH: usize = ARGUMENT_AT + 0x40;
+
+/// Groups of a [`TABLE_STORES`] dispatch, and the bytes of each thread's
+/// element: its root constant.
+const STORE_GROUPS: u32 = 16;
+const STORE_STRIDE: u32 = 32;
+/// The bytes the dispatch's buffer holds: one element a thread.
+const STORE_BYTES: usize = (STORE_GROUPS * GROUP_LANES * STORE_STRIDE) as usize;
+/// Where the table lies in the title's allocation.
+const STORE_TABLE_AT: usize = 0x100;
+/// Each buffer dword before the dispatch.
+const STORE_PATTERN: u32 = 0x0bad_f00d;
+/// The bytes of an [`Allocation`]: room for the stored buffer.
+const ALLOCATION_BYTES: usize = 1 << 16;
+
+/// A host allocation of [`ALLOCATION_BYTES`], each dword one value, to be
+/// committed as title memory; freed on drop, so made before the heaps
+/// that hold it.
+struct Allocation(*mut std::ffi::c_void);
+
+impl Allocation {
+    fn of(fill: u32) -> Allocation {
+        // SAFETY: a fresh allocation, released in `drop`.
+        let host = unsafe {
+            VirtualAlloc(
+                None,
+                ALLOCATION_BYTES,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!host.is_null());
+        // SAFETY: the allocation is ALLOCATION_BYTES long, and not yet
+        // shared.
+        unsafe { std::slice::from_raw_parts_mut(host.cast::<u32>(), ALLOCATION_BYTES / 4) }
+            .fill(fill);
+        Allocation(host)
+    }
+
+    fn address(&self) -> u64 {
+        self.0 as u64
+    }
+
+    /// Commits it as title memory to `heaps`.
+    fn commit(&self, heaps: &TitleHeaps) {
+        heaps
+            .commit(self.address(), ALLOCATION_BYTES as u64)
+            .unwrap();
+    }
+}
+
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        // SAFETY: the allocation made in `of`, no longer used.
+        unsafe { VirtualFree(self.0, 0, MEM_RELEASE) }.unwrap();
+    }
+}
+
+/// `bytes` dwords at `address`, which the replayer has finished with.
+fn dwords_at(address: u64, bytes: usize) -> Vec<u32> {
+    // SAFETY: a live allocation of the test's; the replayer has waited for
+    // its lists before `execute` returns.
+    unsafe { std::slice::from_raw_parts(address as *const u32, bytes / 4).to_vec() }
+}
+
+/// [`TABLE_STORES`]' entry as program 0, its launch map a table at s4 and
+/// one root constant at s5, its rows naming table 0's `slots`.
+fn stores(slots: Vec<(u8, u16)>) -> Counts {
+    let lowered = lower_compute(TABLE_STORES, STEP_LIMIT);
+    Counts(ComputeProgram {
+        hlsl: lowered.compute_waves().unwrap(),
+        launch: StageMap {
+            user_sgprs: TABLE_STORES_USER_SGPRS,
+            sources: vec![
+                Source {
+                    first: TABLE_STORES_TABLE_SGPR,
+                    kind: SourceKind::Table { parameter: 0 },
+                },
+                Source {
+                    first: TABLE_STORES_CONSTANT_SGPR,
+                    kind: SourceKind::Constants {
+                        parameter: 1,
+                        count: 1,
+                    },
+                },
+            ],
+        },
+        table_slots: slots,
+        wave_dwords: lowered.layout.wave_dwords(),
+        stop_names: draw_stop_names(lowered.stops()),
+    })
+}
+
+/// A writable view record of the [`STORE_BYTES`] at `address`.
+fn store_record(address: u64) -> [u8; DESCRIPTOR_BYTES] {
+    let desc = unordered_desc(0, 0, STORE_BYTES as u32 / STORE_STRIDE, STORE_STRIDE, 0);
+    BufferView::unordered(address, STORE_BYTES as u64, &desc)
+        .unwrap()
+        .descriptor()
+}
+
+/// Writes `descriptors` into the table at `table` from slot 0.
+fn write_table(table: u64, descriptors: &[[u8; DESCRIPTOR_BYTES]]) {
+    let bytes = descriptors.concat();
+    // SAFETY: the table lies in the test's allocation, which holds its
+    // first TABLE_READ_BYTES.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), table as *mut u8, bytes.len()) };
+}
+
+/// A list that binds program 0 with root table 0 at `table` and root
+/// constant 1 the stride, and dispatches [`STORE_GROUPS`]; with the table
+/// read as the queue reads it at the execute.
+fn store_list(table: u64) -> Recording {
+    let mut r = Recording::new();
+    r.push(Command::ComputePipeline(recorded::ComputePipeline {
+        program: 0,
+        form: recorded::ComputeForm::Waves,
+    }));
+    r.push(Command::ComputeRootSignature(1));
+    r.push(Command::ComputeRootTable {
+        index: 0,
+        handle: table,
+    });
+    let values = r.copy(&STORE_STRIDE.to_le_bytes()).unwrap();
+    r.push(Command::ComputeRootConstants { index: 1, values });
+    r.push(Command::Dispatch {
+        x: STORE_GROUPS,
+        y: 1,
+        z: 1,
+    });
+    let bytes = dwords_at(table, TABLE_READ_BYTES as usize);
+    let bytes: Vec<u8> = bytes.iter().flat_map(|d| d.to_le_bytes()).collect();
+    let read = TableRead::of(0, table, Some(&bytes), &WriteTargets::default());
+    let index = r.commands().len() - 1;
+    r.set_dispatch_tables(vec![(index, vec![read])]);
+    r
+}
+
+/// Each thread's element of `dwords`, the buffer after a made dispatch:
+/// the stored record in its first 16 bytes, the pattern after.
+fn assert_stored(dwords: &[u32]) {
+    let element = (STORE_STRIDE / 4) as usize;
+    for (n, element) in dwords.chunks_exact(element).enumerate() {
+        assert_eq!(element[..4], TABLE_STORES_RECORD, "element {n}");
+        assert!(
+            element[4..].iter().all(|&d| d == STORE_PATTERN),
+            "element {n}: {element:x?}"
+        );
+    }
+}
+
+/// What this proves (compute replay plan D): a dispatch of the smallest
+/// title program's shape, its table in one title region and the buffer its
+/// slot 0 names in another, binds the second region from the view record
+/// in the slot; every thread's record lands in the buffer's bytes, the
+/// rest of each element and the table's region stay as they were, and it
+/// is counted made with no stop.
+#[test]
+fn a_dispatch_writes_the_buffer_its_slot_names_in_a_second_region() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let target = Allocation::of(STORE_PATTERN);
+    let title = Title::of(&gpu, stores(vec![(0, 0)]), BTreeSet::new(), |dwords| {
+        dwords.fill(UNTOUCHED);
+    });
+    target.commit(title.heaps());
+    let table = title.host as u64 + STORE_TABLE_AT as u64;
+    write_table(table, &[store_record(target.address())]);
+    let before = dwords_at(title.host as u64, HOST_BYTES);
+    let executed = title.execute(&store_list(table));
+    assert_eq!(
+        executed,
+        Executed {
+            dispatches_made: 1,
+            ..Executed::default()
+        }
+    );
+    assert_stored(&dwords_at(target.address(), STORE_BYTES));
+    assert!(
+        dwords_at(title.host as u64, HOST_BYTES) == before,
+        "the table's region is unchanged"
+    );
+}
+
+/// What this proves: with the table and the buffer in one region the
+/// dispatch is made all the same, in one host list.
+#[test]
+fn a_dispatch_whose_buffer_shares_the_tables_region_is_made() {
+    const BUFFER_AT: usize = 0x1000;
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let title = Title::of(&gpu, stores(vec![(0, 0)]), BTreeSet::new(), |dwords| {
+        dwords.fill(STORE_PATTERN);
+    });
+    let table = title.host as u64 + STORE_TABLE_AT as u64;
+    let target = title.host as u64 + BUFFER_AT as u64;
+    write_table(table, &[store_record(target)]);
+    let sent = gpu.queue().timeline().sent();
+    let executed = title.execute(&store_list(table));
+    assert_eq!(executed.dispatches_made, 1, "{executed:?}");
+    assert_eq!(gpu.queue().timeline().sent(), sent + 1);
+    assert_stored(&dwords_at(target, STORE_BYTES));
+}
+
+/// What this proves: a named slot that holds a free-list link, not a view
+/// record, refuses the dispatch as `ComputeDescriptor` before anything is
+/// recorded, and the buffer is unchanged; two named slots whose buffers
+/// lie in two regions besides the table's refuse it as `Memory`.
+#[test]
+fn a_dispatch_whose_slots_name_no_record_or_three_regions_is_refused() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let (first, second) = (Allocation::of(STORE_PATTERN), Allocation::of(STORE_PATTERN));
+    let title = Title::of(
+        &gpu,
+        stores(vec![(0, 0), (0, 1)]),
+        BTreeSet::new(),
+        |dwords| dwords.fill(UNTOUCHED),
+    );
+    first.commit(title.heaps());
+    second.commit(title.heaps());
+    let table = title.host as u64 + STORE_TABLE_AT as u64;
+    // A free-list link, as the title leaves a descriptor no view filled.
+    let mut link = [0u8; DESCRIPTOR_BYTES];
+    link[0] = 0x98;
+    write_table(table, &[link, store_record(first.address())]);
+    let sent = gpu.queue().timeline().sent();
+    let executed = title.execute(&store_list(table));
+    assert_eq!(executed.dispatches_made, 0, "{executed:?}");
+    assert_eq!(
+        executed
+            .dispatches_refused
+            .of(Unresolved::ComputeDescriptor),
+        1,
+        "{executed:?}"
+    );
+    assert_eq!(gpu.queue().timeline().sent(), sent, "nothing submitted");
+    let untouched = vec![STORE_PATTERN; STORE_BYTES / 4];
+    assert!(dwords_at(first.address(), STORE_BYTES) == untouched);
+    // Two records in two regions past the table's.
+    write_table(
+        table,
+        &[
+            store_record(first.address()),
+            store_record(second.address()),
+        ],
+    );
+    let executed = title.execute(&store_list(table));
+    assert_eq!(
+        executed.dispatches_refused.of(Unresolved::Memory),
+        1,
+        "{executed:?}"
+    );
+    assert!(dwords_at(first.address(), STORE_BYTES) == untouched);
+    assert!(dwords_at(second.address(), STORE_BYTES) == untouched);
+}

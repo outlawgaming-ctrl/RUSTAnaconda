@@ -16,10 +16,16 @@
 //! indirect mesh arguments buffer seen this run ([`WriteTargets`]), is a
 //! candidate for the pass that writes them. The read is unordered with the
 //! title's own writes: evidence only, never a dispatch's input.
+//!
+//! The tables of every direct dispatch under a program whose entry was
+//! made are read the same way ([`made_dispatches`]): a host-made view's
+//! record in a slot the program names is where the dispatch's buffers are
+//! found (compute replay plan D). Those reads are a dispatch's input: the
+//! title wrote its tables when it recorded the list, before the execute.
 
 use super::replay::{may_be_shown, FirstDispatches, FirstMeshIndirects};
 use super::view::DESCRIPTOR_BYTES;
-use super::{u32_at, Bound, Command, Recording, WORD_BYTES};
+use super::{u32_at, Bound, Command, ComputeForm, Recording, WORD_BYTES};
 use anaconda_wave::memory::scalar_descriptor;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -251,6 +257,24 @@ pub fn logged_dispatches(commands: &[Command], first: &mut FirstDispatches) -> V
                     indirect,
                 });
             }
+        }
+        bound.apply(command);
+    }
+    taken
+}
+
+/// Each direct dispatch in `commands` under a compute program whose entry
+/// was made ([`ComputeForm::Waves`]), by command index, with the compute
+/// root tables bound for it: the host finds the buffers its program's
+/// slots name in them (compute replay plan D). Indirect ones are refused
+/// before their tables are looked at.
+pub fn made_dispatches(commands: &[Command]) -> Vec<(usize, BTreeMap<u32, u64>)> {
+    let mut bound = Bound::default();
+    let mut taken = Vec::new();
+    for (index, &command) in commands.iter().enumerate() {
+        let made = bound.compute.is_some_and(|c| c.form == ComputeForm::Waves);
+        if made && matches!(command, Command::Dispatch { .. }) {
+            taken.push((index, bound.compute_tables.clone()));
         }
         bound.apply(command);
     }
@@ -507,5 +531,34 @@ mod tests {
         assert!(any_dispatch_wanted(&unbound, &first), "an unbind unbinds");
         let under_5 = [crate::list::fixtures::compute(5)];
         assert!(!any_dispatch_wanted(&under_5, &first), "no dispatch");
+    }
+
+    #[test]
+    fn the_tables_of_each_direct_dispatch_of_a_made_program_are_taken() {
+        use crate::list::{ComputeForm, ComputePipeline};
+        let under = |form| Command::ComputePipeline(ComputePipeline { program: 3, form });
+        let table = Command::ComputeRootTable {
+            index: 0,
+            handle: 0x2_0000_0100,
+        };
+        let direct = Command::Dispatch { x: 1, y: 1, z: 1 };
+        let indirect = Command::DispatchIndirect {
+            arguments: 0x50,
+            offset: 0,
+        };
+        let commands = [
+            direct,
+            under(ComputeForm::Undescribed),
+            table,
+            direct,
+            under(ComputeForm::Waves),
+            direct,
+            indirect,
+            under(ComputeForm::GroupShared),
+            direct,
+        ];
+        let taken = made_dispatches(&commands);
+        assert_eq!(taken, [(5, BTreeMap::from([(0, 0x2_0000_0100)]))]);
+        assert_eq!(made_dispatches(&[]), []);
     }
 }

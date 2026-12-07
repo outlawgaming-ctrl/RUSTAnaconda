@@ -481,9 +481,14 @@ pub struct ComputeArguments {
     /// in the common state outside the dispatch.
     pub region: ID3D12Resource,
     /// The region's GPU address, bound as a UAV at
-    /// [`COMPUTE_WRITABLE_MEMORY_ROOT`] and, as the launch block gives
-    /// no second region, again at [`COMPUTE_WRITABLE_MEMORY1_ROOT`].
+    /// [`COMPUTE_WRITABLE_MEMORY_ROOT`] and, when there is no second
+    /// region, again at [`COMPUTE_WRITABLE_MEMORY1_ROOT`].
     pub memory: u64,
+    /// The second region, holding the buffers the program's table slots
+    /// name that the first does not (compute replay plan D): the buffer
+    /// placed over it, in the common state outside the dispatch, and its
+    /// GPU address, bound at [`COMPUTE_WRITABLE_MEMORY1_ROOT`].
+    pub region1: Option<(ID3D12Resource, u64)>,
     /// The buffer the waves of each pass run in, at [`COMPUTE_WAVES_ROOT`]:
     /// in the unordered access state, held by the resolver until
     /// [`Resolve::ran`], as large as the largest pass needs.
@@ -1606,7 +1611,7 @@ impl Recorder<'_> {
     /// address of its `stops` buffer: each pass dispatches
     /// the program's compute entry, one wave a group, over the title
     /// region as a UAV, with a UAV barrier on `waves` after it, since the
-    /// next pass or mesh draw rewrites it. Around the passes the region
+    /// next pass or mesh draw rewrites it. Around the passes each region
     /// goes from the common state to unordered access and back, after a
     /// UAV barrier on it, so the reads after the dispatch see its writes;
     /// it is in the common state first, as
@@ -1617,15 +1622,46 @@ impl Recorder<'_> {
     fn dispatch_on_host(&mut self, dispatch: &ComputeDispatch) -> Result<u64, Unresolved> {
         let arguments = self.resolve.compute(dispatch)?;
         self.split_before_writing(&arguments.region)?;
+        if let Some((region1, _)) = &arguments.region1 {
+            self.split_before_writing(region1)?;
+        }
         let list = self.list()?;
         let ComputeArguments {
             pipeline,
             region,
             memory,
+            region1,
             waves,
             stops,
             passes,
         } = arguments;
+        let memory1 = region1.as_ref().map_or(memory, |&(_, at)| at);
+        let written: Vec<&ID3D12Resource> = std::iter::once(&region)
+            .chain(region1.as_ref().map(|(r, _)| r))
+            .collect();
+        let to_unordered: Vec<_> = written
+            .iter()
+            .map(|r| {
+                transition(
+                    r,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )
+            })
+            .collect();
+        let back: Vec<_> = written
+            .iter()
+            .flat_map(|r| {
+                [
+                    unordered(r),
+                    transition(
+                        r,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    ),
+                ]
+            })
+            .collect();
         // SAFETY: a live buffer, held by the resolver until the list ran.
         let at = unsafe { waves.GetGPUVirtualAddress() };
         // SAFETY: the list is open. The pipeline and its root signature
@@ -1636,29 +1672,19 @@ impl Recorder<'_> {
         unsafe {
             list.SetComputeRootSignature(&pipeline.root);
             list.SetPipelineState(&pipeline.state);
-            list.ResourceBarrier(&[transition(
-                &region,
-                D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            )]);
+            list.ResourceBarrier(&to_unordered);
             list.SetComputeRootUnorderedAccessView(COMPUTE_WAVES_ROOT, at);
             list.SetComputeRootUnorderedAccessView(COMPUTE_WRITABLE_MEMORY_ROOT, memory);
-            // The launch block gives no second region: no read reaches it.
-            list.SetComputeRootUnorderedAccessView(COMPUTE_WRITABLE_MEMORY1_ROOT, memory);
+            // With no second region the launch block gives one of 0 dwords:
+            // no read reaches the first bound again.
+            list.SetComputeRootUnorderedAccessView(COMPUTE_WRITABLE_MEMORY1_ROOT, memory1);
             list.SetComputeRootUnorderedAccessView(COMPUTE_STOPS_ROOT, stops);
             for pass in &passes {
                 list.SetComputeRootShaderResourceView(COMPUTE_LAUNCH_ROOT, pass.launch);
                 list.Dispatch(pass.groups, 1, 1);
                 list.ResourceBarrier(&[unordered(&waves)]);
             }
-            list.ResourceBarrier(&[
-                unordered(&region),
-                transition(
-                    &region,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_COMMON,
-                ),
-            ]);
+            list.ResourceBarrier(&back);
         }
         self.kept.push(pipeline);
         Ok(stops)

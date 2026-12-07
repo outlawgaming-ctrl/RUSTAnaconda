@@ -15,7 +15,9 @@
 //! assumes ([`fetch_assumed_line`], F8).
 
 use super::replay::{Bindings, ComputeDispatch, Draw, MeshDraw, Unresolved};
+use super::table::{DESCRIPTORS_READ, DESCRIPTOR_DWORDS};
 use super::target::Target;
+use super::view::BufferView;
 use super::{RootView, VertexBuffer};
 use crate::DrawPipeline;
 use anaconda_pipeline::launch::{Launch, LaunchRefusal, Source, SourceKind, StageMap};
@@ -181,6 +183,92 @@ pub fn table_address(launch: &Launch, draw: &Bindings) -> Option<u64> {
 // table, or a buffer a descriptor names) when a run shows that stop.
 pub fn dispatch_table_address(map: &StageMap, dispatch: &ComputeDispatch) -> Option<u64> {
     first_table(&map.sources, &dispatch.tables)
+}
+
+/// A table slot a dispatch's launch rows name that gives no buffer
+/// ([`Unresolved::ComputeDescriptor`], [`dispatch_buffers`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DescriptorRefusal {
+    /// The table's root parameter.
+    pub parameter: u8,
+    /// The slot, in descriptors.
+    pub slot: u16,
+    /// The slot's dwords as the queue read them at the execute, `None`
+    /// when the table's bytes were not read.
+    pub raw: Option<[u32; DESCRIPTOR_DWORDS]>,
+}
+
+impl std::fmt::Display for DescriptorRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (parameter, slot) = (self.parameter, self.slot);
+        write!(
+            f,
+            "root table {parameter} slot {slot} holds no view the host made: "
+        )?;
+        match self.raw {
+            Some(raw) => write!(f, "{raw:08x?}"),
+            None => f.write_str("its table was not read at the execute"),
+        }
+    }
+}
+
+/// A buffer a dispatch reads or writes through a table slot its launch
+/// rows name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotBuffer {
+    /// The table's root parameter.
+    pub parameter: u8,
+    /// The slot, in descriptors.
+    pub slot: u16,
+    /// The view the host recorded in the slot's descriptor.
+    pub view: BufferView,
+}
+
+/// The buffers in the table `slots` a compute program's rows name
+/// (`anaconda_pipeline::launch::table_slots`) under the first
+/// [`DESCRIPTORS_READ`] of each bound table, from what the queue read of
+/// `dispatch`'s tables at the execute; or the first named slot that holds
+/// no record the host wrote (a free-list link, zeros, an image's T#) or
+/// whose table was not read. Slots the rows do not name are never looked
+/// at: a table lies in a ring, and its neighbours' descriptors follow it.
+/// A slot past those read is left to the wave, which stops at a read
+/// outside its regions, counted.
+// shortcut: slots past the first eight are not checked; read more of each
+// table when a program names one.
+pub fn dispatch_buffers(
+    slots: &[(u8, u16)],
+    dispatch: &ComputeDispatch,
+) -> Result<Vec<SlotBuffer>, DescriptorRefusal> {
+    let mut buffers = Vec::new();
+    for &(parameter, slot) in slots {
+        if usize::from(slot) >= DESCRIPTORS_READ {
+            continue;
+        }
+        let handle = dispatch.tables.get(&u32::from(parameter));
+        let raw = dispatch
+            .tables_read
+            .iter()
+            .find(|read| read.index == u32::from(parameter) && Some(&read.handle) == handle)
+            .and_then(|read| read.descriptors.as_ref()?.get(usize::from(slot)))
+            .map(|descriptor| descriptor.raw);
+        let refusal = DescriptorRefusal {
+            parameter,
+            slot,
+            raw,
+        };
+        let bytes: Vec<u8> = raw
+            .ok_or(refusal)?
+            .iter()
+            .flat_map(|d| d.to_le_bytes())
+            .collect();
+        let view = BufferView::from_descriptor(&bytes).ok_or(refusal)?;
+        buffers.push(SlotBuffer {
+            parameter,
+            slot,
+            view,
+        });
+    }
+    Ok(buffers)
 }
 
 /// The handle of the first table `sources` names that `tables` binds.
@@ -893,6 +981,7 @@ mod tests {
             tables: BTreeMap::from([(1, 0x2_0000_0100), (3, 0x3_0000_0200)]),
             constants: BTreeMap::new(),
             groups: [1, 1, 1],
+            tables_read: Vec::new(),
         };
         assert_eq!(
             dispatch_table_address(&map, &dispatch),
@@ -1317,6 +1406,7 @@ mod tests {
             tables: BTreeMap::from([(0, 0x2_0000_0040)]),
             constants: BTreeMap::from([(1, vec![5, 6, 7])]),
             groups: [1, 1, 1],
+            tables_read: Vec::new(),
         };
         assert_eq!(
             dispatch_sgprs(&map(vec![table, constants]), &dispatch),
@@ -1588,5 +1678,94 @@ mod tests {
             texels_line(1, 4, "target 0x10", &[((2, 3), &black[..]), ((0, 1), &[0x7f][..])]),
             "description 4: probe 1: target 0x10 after the draw: (2, 3) [00, 00, 00, ff], (0, 1) [7f]"
         );
+    }
+
+    use super::super::table::{TableRead, WriteTargets, TABLE_READ_BYTES};
+    use super::super::view::fixture::unordered_desc;
+
+    /// Where the made-up table is, and the buffer its records name.
+    const TABLE_AT: u64 = 0x2_0000_0100;
+    const BUFFER_AT: u64 = 0x3_0000_0000;
+
+    /// A dispatch binding the table at [`TABLE_AT`] at root parameter 0,
+    /// whose eight descriptors the queue read as `descriptors`.
+    fn read_dispatch(descriptors: &[[u8; 32]]) -> ComputeDispatch {
+        let mut bytes: Vec<u8> = descriptors.concat();
+        bytes.resize(TABLE_READ_BYTES as usize, 0);
+        let read = TableRead::of(0, TABLE_AT, Some(&bytes), &WriteTargets::default());
+        ComputeDispatch {
+            program: 0,
+            root_signature: Some(1),
+            tables: BTreeMap::from([(0, TABLE_AT)]),
+            constants: BTreeMap::new(),
+            groups: [1, 1, 1],
+            tables_read: vec![read],
+        }
+    }
+
+    /// A writable record of `elements` 32-byte elements at `at`.
+    fn record(at: u64, elements: u32) -> [u8; 32] {
+        let desc = unordered_desc(0, 0, elements, 32, 0);
+        BufferView::unordered(at, u64::from(elements) * 32, &desc)
+            .unwrap()
+            .descriptor()
+    }
+
+    #[test]
+    fn a_dispatch_takes_its_buffers_only_from_the_slots_its_rows_name() {
+        let target = record(BUFFER_AT, 0x400);
+        let neighbour = record(BUFFER_AT + 0x10_0000, 4);
+        let dispatch = read_dispatch(&[target, neighbour]);
+        let buffers = dispatch_buffers(&[(0, 0)], &dispatch).unwrap();
+        assert_eq!(buffers.len(), 1);
+        assert_eq!((buffers[0].parameter, buffers[0].slot), (0, 0));
+        assert_eq!(
+            (buffers[0].view.address, buffers[0].view.writable),
+            (BUFFER_AT, true)
+        );
+        // Both, when both are named; none when none is.
+        assert_eq!(
+            dispatch_buffers(&[(0, 0), (0, 1)], &dispatch)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(dispatch_buffers(&[], &dispatch).unwrap(), []);
+        // A slot past those read is not looked at.
+        let past = DESCRIPTORS_READ as u16;
+        assert_eq!(dispatch_buffers(&[(0, past)], &dispatch).unwrap(), []);
+    }
+
+    #[test]
+    fn a_named_slot_with_no_host_record_is_refused_with_its_dwords() {
+        let target = record(BUFFER_AT, 0x400);
+        // A free-list link, as the title leaves an unserved descriptor.
+        let mut link = [0u8; 32];
+        link[0] = 0x98;
+        let dispatch = read_dispatch(&[link, target]);
+        let refusal = dispatch_buffers(&[(0, 0), (0, 1)], &dispatch).unwrap_err();
+        assert_eq!((refusal.parameter, refusal.slot), (0, 0));
+        assert_eq!(refusal.raw.unwrap()[0], 0x98);
+        assert_eq!(
+            refusal.to_string(),
+            "root table 0 slot 0 holds no view the host made: [00000098, 00000000, 00000000, \
+             00000000, 00000000, 00000000, 00000000, 00000000]"
+        );
+        // Zeros, and the slot after the one named, which is fine.
+        let zeros = read_dispatch(&[[0; 32], target]);
+        assert!(dispatch_buffers(&[(0, 0)], &zeros).is_err());
+        assert!(dispatch_buffers(&[(0, 1)], &zeros).is_ok());
+        // A table not read, or read at another handle, or another parameter.
+        let mut unread = read_dispatch(&[target]);
+        unread.tables_read.clear();
+        let refusal = dispatch_buffers(&[(0, 0)], &unread).unwrap_err();
+        assert_eq!(refusal.raw, None);
+        assert!(refusal
+            .to_string()
+            .ends_with("its table was not read at the execute"));
+        let mut moved = read_dispatch(&[target]);
+        moved.tables.insert(0, TABLE_AT + 0x100);
+        assert!(dispatch_buffers(&[(0, 0)], &moved).is_err());
+        assert!(dispatch_buffers(&[(1, 0)], &read_dispatch(&[target])).is_err());
     }
 }

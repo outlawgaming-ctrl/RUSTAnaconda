@@ -631,6 +631,9 @@ pub struct ComputeFacts {
     /// Which root arguments fill the launch SGPRs; the group's number goes
     /// in `s[launch.user_sgprs]`.
     pub launch: StageMap,
+    /// The descriptor table slots its launch rows name, root parameter and
+    /// slot, once each: where a dispatch's buffers are read from.
+    pub table_slots: Vec<(u8, u16)>,
     /// Dwords of one wave's state.
     pub wave_dwords: usize,
     /// What each slot of the entry's `stops` buffer counts, as a draw's
@@ -797,6 +800,7 @@ impl DrawPipelines {
                 Ok(entry) => {
                     let facts = ComputeFacts {
                         launch: entry.launch,
+                        table_slots: entry.table_slots,
                         wave_dwords: entry.wave_dwords,
                         stop_names: Arc::new([entry.stop_names, Vec::new()]),
                     };
