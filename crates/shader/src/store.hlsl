@@ -76,50 +76,42 @@ uint typed_store(uint first, uint facts, bool indexed, uint index, uint2 offset,
     uint count = typed_channels(facts);
     uint3 counted = typed_at(first, size * count, indexed, index, add_pair(offset, soffset));
     uint3 uncounted = typed_at(first, size * count, indexed, index, offset);
-    if (counted.z != uncounted.z)
-    {
-        return TYPED_SOFFSET;
-    }
-    if (counted.z == RANGE_OUT)
-    {
-        return 0u;
-    }
-    if (counted.z == RANGE_STRADDLES)
-    {
-        return TYPED_STRADDLES;
-    }
-    if (counted.z == RANGE_NOT_GIVEN)
-    {
-        return TYPED_NOT_GIVEN;
-    }
-    if ((counted.x & (size - 1u)) != 0u)
-    {
-        return TYPED_UNALIGNED;
-    }
+    // One exit, no return inside the channel loop: with early returns,
+    // WARP gave a lane's code as nonzero to its test and as 0 to the sum
+    // after it.
+    uint code = counted.z != uncounted.z ? TYPED_SOFFSET
+        : counted.z == RANGE_OUT ? 0u
+        : counted.z == RANGE_STRADDLES ? TYPED_STRADDLES
+        : counted.z == RANGE_NOT_GIVEN ? TYPED_NOT_GIVEN
+        : (counted.x & (size - 1u)) != 0u ? TYPED_UNALIGNED
+        : 0u;
+    bool placing = code == 0u && counted.z == RANGE_IN;
     uint mask = size == 1u ? 0xffu : size == 2u ? 0xffffu : 0xffffffffu;
     // Unrolled to its four channels, as typed_lane's: it indexes a vector.
     [unroll] for (uint c = 0u; c < 4u; c++)
     {
-        if (c >= count)
+        if (placing && code == 0u && c < count)
         {
-            break;
+            uint2 at = add_pair(counted.xy, c * size);
+            uint2 place = mem_place(uint2(at.x & ~3u, at.y));
+            uint2 bits = typed_stored(data[c], facts);
+            if (place.y == PLACE_NOT_GIVEN)
+            {
+                code = TYPED_NOT_GIVEN;
+            }
+            else if (bits.y == 0u)
+            {
+                code = TYPED_VALUE;
+            }
+            else
+            {
+                places[c] = place;
+                values[c] = channel_placed(bits.x, at.x & 3u);
+                masks[c] = channel_placed(mask, at.x & 3u);
+            }
         }
-        uint2 at = add_pair(counted.xy, c * size);
-        uint2 place = mem_place(uint2(at.x & ~3u, at.y));
-        if (place.y == PLACE_NOT_GIVEN)
-        {
-            return TYPED_NOT_GIVEN;
-        }
-        uint2 bits = typed_stored(data[c], facts);
-        if (bits.y == 0u)
-        {
-            return TYPED_VALUE;
-        }
-        places[c] = place;
-        values[c] = channel_placed(bits.x, at.x & 3u);
-        masks[c] = channel_placed(mask, at.x & 3u);
     }
-    return 0u;
+    return code;
 }
 
 // Writes what typed_store found for a lane: each channel's bytes, keeping
