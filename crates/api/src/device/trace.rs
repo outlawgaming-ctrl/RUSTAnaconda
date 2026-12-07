@@ -99,6 +99,23 @@ const UNSERVED_BARRIERS_LOGGED: u32 = 16;
 /// Unserved barrier calls so far.
 static UNSERVED_BARRIERS: AtomicU32 = AtomicU32::new(0);
 
+/// Unserved calls of each list method logged from any frame, after the
+/// ones logged for another reason: a served method's failed check can come
+/// long after its first calls. Run 183 marked draws by slots 24, 25, 72 and
+/// 74 and logged none of those calls.
+const LATE_UNSERVED_LOGGED: u32 = 4;
+/// Unserved list calls so far logged as late, by method.
+static LATE_UNSERVED: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
+
+/// Whether an unserved call of `kind` method `n` that nothing else logs is
+/// logged: a list method's, under [`LATE_UNSERVED_LOGGED`].
+pub(super) fn late_unserved_logged(kind: usize, n: usize) -> bool {
+    kind == LIST_KIND
+        && LATE_UNSERVED
+            .get(n)
+            .is_some_and(|counter| take(counter, LATE_UNSERVED_LOGGED))
+}
+
 /// Index buffer calls with a non-null view so far.
 pub(super) static INDEX_VIEWS: AtomicU32 = AtomicU32::new(0);
 /// Slot 20 calls with an unserved value so far.
@@ -781,6 +798,19 @@ mod tests {
             .collect();
         assert_eq!(logged.last(), Some(&false), "a view past the cap");
         assert_eq!(INDEX_VIEWS.load(Ordering::Relaxed), INDEX_VIEWS_LOGGED);
+    }
+
+    #[test]
+    fn late_unserved_list_calls_are_logged_up_to_the_cap() {
+        // A slot no other test calls.
+        let slot = SLOTS - 1;
+        let logged: Vec<bool> = (0..=LATE_UNSERVED_LOGGED)
+            .map(|_| late_unserved_logged(LIST_KIND, slot))
+            .collect();
+        assert_eq!(logged.iter().filter(|&&l| l).count(), 4);
+        assert_eq!(logged.last(), Some(&false), "past the cap");
+        assert!(!late_unserved_logged(DEVICE_KIND, slot), "a list's only");
+        assert!(!late_unserved_logged(LIST_KIND, SLOTS), "no such method");
     }
 
     #[test]

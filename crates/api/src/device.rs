@@ -403,7 +403,12 @@ fn not_served(
     }
     // Counted first: the index buffer's cap counts its non-null views.
     let evidence = trace::evidence_logged(kind, n, seen.before, &args);
-    if seen.logged() || trace::view_creation_logged(kind, n, seen.before) || evidence {
+    // Last, so a call logged for another reason takes no late turn.
+    if seen.logged()
+        || trace::view_creation_logged(kind, n, seen.before)
+        || evidence
+        || trace::late_unserved_logged(kind, n)
+    {
         let frame = seen.frame;
         let words = trace::words(&args);
         let line = trace::call_line(frame, KINDS[kind], n, this, &trace::thread(), &words);
