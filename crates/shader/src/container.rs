@@ -266,6 +266,25 @@ impl Evidence {
         }
     }
 
+    /// [`Evidence::launch_sgprs`] for a compute program, whose rows start
+    /// at s4 ([`anaconda_pipeline::launch::compute_stage`]).
+    pub fn compute_launch_sgprs(&self) -> Result<StageMap, LaunchRefusal> {
+        match (self.user_sgprs(), &self.user_sgpr_table) {
+            (Ok(user_sgprs), Ok(rows)) => sgprs::compute_stage(user_sgprs, rows),
+            _ => Err(LaunchRefusal::NotRead),
+        }
+    }
+
+    /// The descriptor table slots the user-SGPR table names
+    /// ([`anaconda_pipeline::launch::table_slots`]): root parameter and
+    /// slot, once each.
+    pub fn table_slots(&self) -> Result<Vec<(u8, u16)>, LaunchRefusal> {
+        match &self.user_sgpr_table {
+            Ok(rows) => sgprs::table_slots(rows),
+            Err(_) => Err(LaunchRefusal::NotRead),
+        }
+    }
+
     /// The VGPRs the shader uses.
     pub fn vgprs(&self) -> Result<u16, ContainerError> {
         let dword = u32_at(&self.record, VGPRS_AT, "VGPR count")?;
@@ -1025,6 +1044,10 @@ pub struct ComputeEntry {
     /// user-SGPR table. The group's number goes in the SGPR after the user
     /// SGPRs (`anaconda_wave::compute::launch`): `launch.user_sgprs`.
     pub launch: StageMap,
+    /// The descriptor table slots the rows name, root parameter and slot,
+    /// once each ([`Evidence::table_slots`]): the only slots a dispatch
+    /// reads its buffers from.
+    pub table_slots: Vec<(u8, u16)>,
     /// Dwords of one wave's state in the `waves` buffer
     /// ([`Layout::wave_dwords`](crate::Layout::wave_dwords)): one wave a
     /// group.
@@ -1102,10 +1125,10 @@ fn group_shared_stop(stops: &[Stop]) -> Option<&str> {
 /// ([`crate::lower_compute`]).
 ///
 /// The hardware stage is not checked: the pipeline is made by the compute
-/// description form, and no compute container was seen when this was
-/// written. The launch SGPR rows are read as a graphics stage's
-/// ([`Evidence::launch_sgprs`]), the plan's reading, not yet shown by a
-/// compute program's code.
+/// description form. The launch SGPR rows are read from s4
+/// ([`Evidence::compute_launch_sgprs`]), as the title's compute programs'
+/// code shows: the rows end at the user SGPR count, the group's number is
+/// in the SGPR after them and the thread's number in its group in v0.
 pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
     use anaconda_wave::compute::GROUP_THREADS;
     let undescribed = ComputeNotMade::Undescribed;
@@ -1133,8 +1156,13 @@ pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
     }
     let launch = shader
         .evidence
-        .launch_sgprs()
+        .compute_launch_sgprs()
         .map_err(|e| undescribed(format!("launch SGPRs: {e}")))?;
+    // The rows were just read whole, so a refusal here is a table slot's.
+    let table_slots = shader
+        .evidence
+        .table_slots()
+        .map_err(|e| undescribed(format!("table slots: {e}")))?;
     if usize::from(launch.user_sgprs) >= anaconda_wave::SGPRS {
         return Err(undescribed(format!(
             "the group's number in s{}, past the SGPRs",
@@ -1149,6 +1177,7 @@ pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
         stops: lowered.stops().to_vec(),
         stop_names: crate::draw_stop_names(lowered.stops()),
         launch,
+        table_slots,
         wave_dwords: lowered.layout.wave_dwords(),
     })
 }
@@ -1186,7 +1215,7 @@ pub fn compute_launch_line(container: &[u8]) -> String {
         Ok(rows) => format!("{rows:08x?}"),
         Err(e) => format!("not read ({e})"),
     };
-    let launch = match evidence.launch_sgprs() {
+    let launch = match evidence.compute_launch_sgprs() {
         Ok(map) if map.sources.is_empty() => "launch no SGPRs".to_string(),
         Ok(map) => {
             let sources: Vec<_> = map.sources.iter().map(ToString::to_string).collect();

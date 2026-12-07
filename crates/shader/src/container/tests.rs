@@ -1531,6 +1531,69 @@ fn a_compute_program_of_one_wave_a_group_gets_its_entry() {
     assert_eq!(made.launch.sources, [view]);
 }
 
+/// A compute container of `program`, one wave a group, whose user-SGPR
+/// table holds `rows` and whose record says `user_sgprs`.
+fn compute_container_with_rows(
+    program: &[u32],
+    user_sgprs: u32,
+    rows: &[[u32; TABLE_ROW_DWORDS]],
+) -> Vec<u8> {
+    let code = code(program);
+    let (mut record, _) = filled_record(FILLED_RECORD_BYTES, &code);
+    let tail_at = after_code(FILLED_RECORD_BYTES, &code);
+    let row_bytes = (TABLE_ROW_DWORDS * DWORD) as u64;
+    put(&mut record, USER_SGPRS_AT, user_sgprs << HIGH_HALF_SHIFT);
+    put(&mut record, USER_SGPR_TABLE.count_at, rows.len() as u32);
+    let second_at = tail_at + rows.len() as u64 * row_bytes;
+    put_qword(&mut record, SECOND_TABLE.offset_at, second_at);
+    let tail = bytes(&[rows.concat(), SECOND_ROW.to_vec()].concat());
+    let shader = fssm_with(&[COMPUTE_TEST_SLOT], &record, &code, &tail);
+    container_with_psv0(&shader, &psv0(PSV0_INFO_SIZE, [64, 1, 1]))
+}
+
+#[test]
+fn a_compute_program_whose_rows_start_at_s4_gets_its_entry() {
+    // A table at s4 (slots 0 and 1) and one root constant at s5; 6 user
+    // SGPRs, so the group's number is in s6.
+    let rows = [[3, 0, 1, 0, 4], [3, 8, 1, 0, 4], [0, 0, 1, 0, 0x105]];
+    let container = compute_container_with_rows(&[ENDPGM], 6, &rows);
+    let made = compute_entry(&container).unwrap();
+    assert_eq!(made.launch.user_sgprs, 6);
+    assert_eq!(
+        made.launch.sources,
+        [
+            Source {
+                first: 4,
+                kind: SourceKind::Table { parameter: 0 },
+            },
+            Source {
+                first: 5,
+                kind: SourceKind::Constants {
+                    parameter: 1,
+                    count: 1
+                },
+            },
+        ]
+    );
+    assert_eq!(made.table_slots, [(0, 0), (0, 1)]);
+    // The same rows read as a graphics stage's are still refused.
+    let evidence = read(&container).unwrap().evidence;
+    assert!(matches!(
+        evidence.launch_sgprs(),
+        Err(LaunchRefusal::Range { first: 4, .. })
+    ));
+    assert!(evidence.compute_launch_sgprs().is_ok());
+    // Below s4 is refused for compute too.
+    let below = compute_container_with_rows(&[ENDPGM], 6, &[[3, 0, 1, 0, 3]]);
+    assert_eq!(
+        compute_entry(&below),
+        Err(ComputeNotMade::Undescribed(
+            "launch SGPRs: SGPRs from s3, outside s4 to the 6 user SGPRs or the SGPR file"
+                .to_string()
+        ))
+    );
+}
+
 #[test]
 fn a_ds_nop_is_not_an_lds_access() {
     let program = [DS_NOP[0], DS_NOP[1], ENDPGM];

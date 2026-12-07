@@ -338,9 +338,11 @@ pub fn launch_sgprs(launch: &Launch, draw: &Bindings) -> Result<Filled, Unresolv
 /// refused for the same reasons. A dispatch binds no root view (the
 /// compute root view setters are not served), so a map that names one is
 /// refused as [`Unresolved::LaunchSgprs`].
-// shortcut: the plan reads a compute record's user-SGPR rows as a graphics
-// stage's (`anaconda_pipeline::launch::stage`), not yet seen in a compute
-// program's code; check against the first compute disassembly (plan C0).
+///
+/// The map is read from s4 (`anaconda_pipeline::launch::compute_stage`):
+/// the title's compute programs' code reads its rows from s4, the group's
+/// number from the SGPR after the user SGPRs and the thread's in its group
+/// from v0.
 pub fn dispatch_sgprs(map: &StageMap, dispatch: &ComputeDispatch) -> Result<Filled, Unresolved> {
     let arguments = RootArguments {
         views: &BTreeMap::new(),

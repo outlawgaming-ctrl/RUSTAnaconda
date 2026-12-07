@@ -2171,6 +2171,7 @@ pub(crate) mod tests {
             stops: Vec::new(),
             stop_names: vec!["the step limit".to_string()],
             launch: launch.clone(),
+            table_slots: Vec::new(),
             wave_dwords: 9,
         };
         COMPUTE_ENTRIES.lock().unwrap().insert(PROGRAM, entry);
