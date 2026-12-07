@@ -37,12 +37,12 @@ uint2 typed_stored(uint value, uint facts)
     float f = asfloat(value);
     float unsigned_max = float(mask);
     float signed_max = float(mask >> 1u);
-    uint unorm = (uint)clamp(round(f * unsigned_max), 0.0, unsigned_max) & mask;
-    uint snorm = asuint((int)clamp(round(f * signed_max), -signed_max, signed_max)) & mask;
+    uint as_unorm = (uint)clamp(round(f * unsigned_max), 0.0, unsigned_max) & mask;
+    uint as_snorm = asuint((int)clamp(round(f * signed_max), -signed_max, signed_max)) & mask;
     uint candidate = size_log == 2u ? value
         : number == TYPED_UINT || number == TYPED_SINT ? value & mask
-        : number == TYPED_UNORM ? unorm
-        : number == TYPED_SNORM ? snorm
+        : number == TYPED_UNORM ? as_unorm
+        : number == TYPED_SNORM ? as_snorm
         : half_candidate(value);
     uint2 made = typed_channel(candidate, facts);
     return uint2(candidate, made.y == 1u && made.x == value ? 1u : 0u);
