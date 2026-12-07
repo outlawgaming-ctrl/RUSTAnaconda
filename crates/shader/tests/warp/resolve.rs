@@ -29,6 +29,7 @@ use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT, VERTEX_FROM_SGPRS};
 use anaconda_d3d12::gpu::title_memory::TitleHeaps;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
+use anaconda_memory::list::barrier::{BufferEntry, ACCESS_UNORDERED_ACCESS};
 use anaconda_memory::list::indirect::{Argument, Writer};
 use anaconda_memory::list::replay::{Executed, Unresolved};
 use anaconda_memory::list::resolve::{FetchFacts, FetchInput, COMPUTE_GROUPS_PER_PASS};
@@ -50,6 +51,7 @@ use anaconda_wave::memory::Memory;
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
+use windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
 };
@@ -1096,3 +1098,169 @@ fn a_dispatch_after_a_draw_that_read_its_region_starts_a_new_host_list() {
     let count = unsafe { *title.host.cast::<u32>().add(COUNT_AT / 4) };
     assert_eq!(count, COUNT_GROUPS * GROUP_LANES);
 }
+
+/// `D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT`, which the title closes an
+/// argument buffer to after the pass that writes it.
+const INDIRECT_ARGUMENT: u32 = D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 as u32;
+
+/// Pushes on `r` a buffer barrier call of one record on the buffer at
+/// `buffer`, from access `before` to `after`, kept as the api keeps it.
+fn push_buffer_barrier(r: &mut Recording, buffer: u64, [before, after]: [u32; 2]) {
+    let entry = BufferEntry {
+        address: buffer,
+        access: [before, after],
+    };
+    let entries = r.copy(&entry.to_bytes()).unwrap();
+    r.push(Command::BufferBarrier {
+        records: 1,
+        entries,
+    });
+}
+
+/// [`count_list`], its dispatch between barriers that open the buffer at
+/// `buffer` for unordered access and close it to indirect argument
+/// access, as the title brackets the passes that write its counts.
+fn writing_list(table: Option<u64>, groups: [u32; 3], buffer: u64) -> Recording {
+    let direct = count_list(table, groups);
+    let mut r = Recording::new();
+    let (dispatch, bind) = direct.commands().split_last().unwrap();
+    bind.iter().for_each(|&command| r.push(command));
+    push_buffer_barrier(&mut r, buffer, [0, ACCESS_UNORDERED_ACCESS]);
+    r.push(*dispatch);
+    push_buffer_barrier(&mut r, buffer, [ACCESS_UNORDERED_ACCESS, INDIRECT_ARGUMENT]);
+    r
+}
+
+/// Where the indirect dispatch's own count lies, apart from the count its
+/// argument is.
+const SECOND_COUNT_AT: usize = COUNT_AT + 0x40;
+
+/// What this proves (compute replay plan C6, C7): a dispatch writes its
+/// count, 64 for each of its groups, as x of an argument whose y and z
+/// are 1, and an indirect dispatch later in the same execute reads that
+/// argument after the host has waited for the first and runs that many
+/// groups: its own count is 64 times the first's. One wait, and two host
+/// lists. When the writer is refused (no table bound), the argument is
+/// stale: the indirect dispatch is refused by name, not read, and writes
+/// nothing.
+#[test]
+fn an_indirect_dispatch_runs_the_groups_a_dispatch_before_it_wrote() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let title = Title::of(&gpu, counts(), BTreeSet::new(), |dwords| {
+        dwords.fill(UNTOUCHED);
+        dwords[COUNT_AT / 4..][..3].copy_from_slice(&[0, 1, 1]);
+        dwords[SECOND_COUNT_AT / 4] = 0;
+    });
+    let dword = |at: usize| {
+        // SAFETY: inside the allocation, which lives as long as `title`;
+        // the replayer has waited for its lists before `execute` returns.
+        unsafe { *title.host.cast::<u32>().add(at / 4) }
+    };
+    let buffer = title.host as u64 + COUNT_AT as u64;
+    let indirect_after = |writer: Option<u64>| {
+        let mut r = writing_list(writer, [1, 1, 1], buffer);
+        r.push(Command::ComputeRootTable {
+            index: 0,
+            handle: title.host as u64 + SECOND_COUNT_AT as u64,
+        });
+        let index = r.commands().len();
+        r.push(Command::DispatchIndirect {
+            arguments: 0,
+            offset: 0,
+        });
+        let argument = Argument {
+            at: buffer,
+            buffer,
+            writer: Writer::Barrier,
+        };
+        r.set_arguments(vec![(index, argument)]);
+        r
+    };
+    let sent = gpu.queue().timeline().sent();
+    let executed = title.execute(&indirect_after(Some(buffer)));
+    assert_eq!(
+        executed,
+        Executed {
+            dispatches_made: 2,
+            dispatches_indirect_assumed: 1,
+            indirect_flushes: 1,
+            ..Executed::default()
+        }
+    );
+    assert_eq!(
+        gpu.queue().timeline().sent(),
+        sent + 2,
+        "the writer's list, then the reader's"
+    );
+    assert_eq!(dword(COUNT_AT), GROUP_LANES, "the argument's x");
+    assert_eq!(dword(SECOND_COUNT_AT), GROUP_LANES * GROUP_LANES);
+
+    // The writer refused: the argument is stale and nothing reads it.
+    let before = dword(SECOND_COUNT_AT);
+    let executed = title.execute(&indirect_after(None));
+    assert_eq!(executed.dispatches_made, 0);
+    assert_eq!(executed.dispatches_refused.of(Unresolved::RootTable), 1);
+    let why = Unresolved::ComputeIndirectGpuWritten;
+    assert_eq!(executed.dispatches_refused.of(why), 1, "{executed:?}");
+    assert_eq!(executed.indirect_flushes, 0);
+    assert_eq!(
+        dword(SECOND_COUNT_AT),
+        before,
+        "a refused dispatch writes nothing"
+    );
+}
+
+/// What this proves (compute replay plan C6): an indirect mesh dispatch
+/// whose argument buffer a made dispatch had open, in an earlier list of
+/// the same execute, is read only after the host waited for that
+/// dispatch, and draws the groups its argument holds as the direct
+/// dispatch draws them.
+#[test]
+fn an_indirect_mesh_dispatch_after_a_made_dispatch_waits_and_draws() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let scene = mesh::memory(None);
+    let described = DrawsAndCounts(mesh_described(), counts());
+    let title = Title::of(&gpu, described, [MESH].into(), |dwords| {
+        dwords[..scene.dwords.len()].copy_from_slice(&scene.dwords);
+        dwords[ARGUMENT_AT / 4..][..3].copy_from_slice(&[FIRST_GROUP + GROUPS, 1, 1]);
+        dwords[SECOND_COUNT_AT_MESH / 4] = 0;
+    });
+    let direct = title.execute(&mesh_list(title.host as u64, FIRST_GROUP + GROUPS));
+    assert_eq!(direct.draws_made, 1);
+    let target = title.heaps().host_target(RESOURCE).expect("a host target");
+    let pixels = Readback::of(&gpu, &target);
+
+    let argument = argument(&title, Writer::Barrier);
+    let count = title.host as u64 + SECOND_COUNT_AT_MESH as u64;
+    let writer = writing_list(Some(count), [1, 1, 1], argument.buffer);
+    let indirect = Command::DispatchMeshIndirect {
+        arguments: 0,
+        offset: 0,
+        buffer: argument.buffer,
+    };
+    let mut read = mesh_list_ending(title.host as u64, indirect);
+    let index = read.commands().len() - 1;
+    read.set_arguments(vec![(index, argument)]);
+    let executed = title.heaps().execute(&[&writer, &read]);
+    assert_eq!(executed.dispatches_made, 1);
+    assert_eq!(executed.draws_made, 1, "{executed:?}");
+    assert_eq!(executed.draws_refused.total(), 0);
+    assert_eq!(executed.draws_mesh_indirect_assumed, 1);
+    assert_eq!(executed.indirect_flushes, 1);
+    assert_eq!(Readback::of(&gpu, &target), pixels);
+    // SAFETY: inside the allocation; the replayer waited for its lists.
+    let written = unsafe { *title.host.cast::<u32>().add(SECOND_COUNT_AT_MESH / 4) };
+    assert_eq!(written, GROUP_LANES, "the dispatch ran");
+}
+
+/// Where the mesh test's dispatch writes its count: past the argument at
+/// [`ARGUMENT_AT`], inside the allocation.
+const SECOND_COUNT_AT_MESH: usize = ARGUMENT_AT + 0x40;
