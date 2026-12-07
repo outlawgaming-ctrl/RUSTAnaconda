@@ -7,8 +7,10 @@
 //! reads the first [`DESCRIPTORS_READ`] of each table a logged dispatch
 //! binds when its list is executed, as it reads an indirect mesh count,
 //! and keeps them on the recording ([`super::Recording::dispatch_tables`])
-//! for the dispatch's log line. Each descriptor's first four dwords are
-//! read as a buffer descriptor (V#), as a scalar load reads one
+//! for the dispatch's log line, each with its eight raw dwords (compute
+//! replay plan E: some slots hold small numbers, not V#s, and one program
+//! reads a slot as eight dwords). Each descriptor's first four dwords are
+//! also read as a buffer descriptor (V#), as a scalar load reads one
 //! ([`anaconda_wave::memory::scalar_descriptor`]); anything else is not a
 //! buffer. A buffer whose bytes overlap a buffer marked GPU-written, or an
 //! indirect mesh arguments buffer seen this run ([`WriteTargets`]), is a
@@ -22,16 +24,19 @@ use anaconda_wave::memory::scalar_descriptor;
 use std::collections::BTreeMap;
 use std::fmt;
 
-/// Descriptors read at the start of each table: as many as the draw
-/// tables' log reads (`TABLE_LOGGED_DWORDS` in anaconda-d3d12), enough for
-/// the first shaders' loads (run 122).
-pub const DESCRIPTORS_READ: usize = 4;
+/// Descriptors read at the start of each table: run 223/224 saw a compute
+/// program load its store target from slot 4 and read slot 2 as eight
+/// dwords (compute replay plan §13.1), so eight, past both.
+pub const DESCRIPTORS_READ: usize = 8;
 
 /// The bytes read of each table.
 pub const TABLE_READ_BYTES: u64 = (DESCRIPTORS_READ * DESCRIPTOR_BYTES) as u64;
 
 /// Dwords of a buffer descriptor (V#), at the start of a descriptor.
 const V_DWORDS: usize = 4;
+
+/// Dwords of one descriptor, all logged raw.
+pub const DESCRIPTOR_DWORDS: usize = DESCRIPTOR_BYTES / WORD_BYTES;
 
 /// Buffers seen this run that a compute pass may write: those marked
 /// GPU-written, and the indirect mesh arguments buffers, each by its title
@@ -127,7 +132,25 @@ impl fmt::Display for TableDescriptor {
     }
 }
 
-/// What the queue read of one compute root table a logged dispatch binds.
+/// One descriptor read from a table: its raw dwords, and what they decode
+/// to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadDescriptor {
+    /// All its dwords, as they were read.
+    pub raw: [u32; DESCRIPTOR_DWORDS],
+    /// Its first dwords read as a buffer descriptor.
+    pub decoded: TableDescriptor,
+}
+
+impl fmt::Display for ReadDescriptor {
+    /// The decode, then the raw dwords in hex without a prefix.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let raw: Vec<_> = self.raw.iter().map(|d| format!("{d:x}")).collect();
+        write!(f, "{} raw [{}]", self.decoded, raw.join(" "))
+    }
+}
+
+/// What the queue read of one root table a logged dispatch binds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableRead {
     /// The root parameter index.
@@ -136,7 +159,7 @@ pub struct TableRead {
     pub handle: u64,
     /// Its first [`DESCRIPTORS_READ`] descriptors, `None` when its bytes
     /// could not be read.
-    pub descriptors: Option<Vec<TableDescriptor>>,
+    pub descriptors: Option<Vec<ReadDescriptor>>,
 }
 
 impl TableRead {
@@ -149,9 +172,9 @@ impl TableRead {
                 .chunks_exact(DESCRIPTOR_BYTES)
                 .take(DESCRIPTORS_READ)
                 .map(|d| {
-                    let words =
-                        std::array::from_fn::<_, V_DWORDS, _>(|i| u32_at(d, i * WORD_BYTES));
-                    match scalar_descriptor(words) {
+                    let raw = std::array::from_fn(|i| u32_at(d, i * WORD_BYTES));
+                    let v_sharp = std::array::from_fn::<_, V_DWORDS, _>(|i| raw[i]);
+                    let decoded = match scalar_descriptor(v_sharp) {
                         Ok(buffer) => {
                             let bytes = buffer.bound.map_or(u64::from(u32::MAX), u64::from);
                             TableDescriptor::Buffer {
@@ -161,7 +184,8 @@ impl TableRead {
                             }
                         }
                         Err(_) => TableDescriptor::NotBuffer,
-                    }
+                    };
+                    ReadDescriptor { raw, decoded }
                 })
                 .collect()
         });
@@ -271,22 +295,45 @@ mod tests {
         targets.add_mesh_arguments(0xd659c4000, 0x400);
         let mut image = vec![0u8; DESCRIPTOR_BYTES];
         image[12..16].copy_from_slice(&(2u32 << 30).to_le_bytes());
+        // A small number with no size, as run 223/224 read, and a slot
+        // whose last four dwords are set, read raw past the V#.
+        let mut number = vec![0u8; DESCRIPTOR_BYTES];
+        number[..4].copy_from_slice(&0x98u32.to_le_bytes());
+        let mut tail = v_sharp(0x4000, 0x10);
+        tail[16..].copy_from_slice(&[0x11, 0, 0, 0, 0x22, 0, 0, 0, 0x33, 0, 0, 0, 0x44, 0, 0, 0]);
+        let empty = vec![0; DESCRIPTOR_BYTES];
         let bytes = [
             v_sharp(0xd659c4000, 0x400),
             image,
             v_sharp(0x2000, 0x40),
-            vec![0; DESCRIPTOR_BYTES],
+            empty.clone(),
+            number,
+            tail,
+            empty.clone(),
+            empty,
             v_sharp(0x3000, 0x40),
         ]
         .concat();
         let read = TableRead::of(2, 0xabc0, Some(&bytes), &targets);
         let descriptors = read.descriptors.as_ref().unwrap();
-        assert_eq!(descriptors.len(), DESCRIPTORS_READ, "the first four only");
-        assert_eq!(descriptors[1], TableDescriptor::NotBuffer);
+        assert_eq!(descriptors.len(), DESCRIPTORS_READ, "the first eight only");
+        assert_eq!(descriptors[1].decoded, TableDescriptor::NotBuffer);
+        assert_eq!(
+            descriptors[5].raw,
+            [0x4000, 0, 0x10, RAW_BOUNDED, 0x11, 0x22, 0x33, 0x44]
+        );
+        let zero = "0x0+0x0 raw [0 0 0 0 0 0 0 0]";
         assert_eq!(
             read.to_string(),
-            "2 at 0xabc0: [0xd659c4000+0x400 writes candidate (mesh arguments), not a buffer, \
-             0x2000+0x40, 0x0+0x0]"
+            format!(
+                "2 at 0xabc0: [0xd659c4000+0x400 writes candidate (mesh arguments) \
+                 raw [659c4000 d 400 {raw:x} 0 0 0 0], \
+                 not a buffer raw [0 0 0 80000000 0 0 0 0], \
+                 0x2000+0x40 raw [2000 0 40 {raw:x} 0 0 0 0], {zero}, \
+                 0x98+0x0 raw [98 0 0 0 0 0 0 0], \
+                 0x4000+0x10 raw [4000 0 10 {raw:x} 11 22 33 44], {zero}, {zero}]",
+                raw = RAW_BOUNDED
+            )
         );
         let unread = TableRead::of(0, 0x10, None, &targets);
         assert_eq!(unread.to_string(), "0 at 0x10: unread");

@@ -655,7 +655,9 @@ mod tests {
             ]);
             words
         };
-        let mut table = [v_sharp(at, 12), v_sharp(0x10, 4), [0; 8], [0; 8]];
+        let mut table = [[0; 8]; anaconda_memory::list::table::DESCRIPTORS_READ];
+        table[0] = v_sharp(at, 12);
+        table[1] = v_sharp(0x10, 4);
         let handle = table.as_mut_ptr() as u64;
         // A program number no other test logs, so the cap is this test's.
         let program = usize::MAX - 0xc0b;
@@ -672,11 +674,15 @@ mod tests {
         hand_over(&gpu, &[list(&commands)], &HatchTally::new());
         let read = gpu.dispatch_tables.lock().unwrap()[0].clone().unwrap();
         assert_eq!(read.len(), 1);
+        let zero = ", 0x0+0x0 raw [0 0 0 0 0 0 0 0]";
         assert_eq!(
             read[0].to_string(),
             format!(
-                "2 at {handle:#x}: [{at:#x}+0xc writes candidate (mesh arguments), 0x10+0x4, \
-                 0x0+0x0, 0x0+0x0]"
+                "2 at {handle:#x}: [{at:#x}+0xc writes candidate (mesh arguments) raw [{:x} {:x} c 0 \
+                 0 0 0 0], 0x10+0x4 raw [10 0 4 0 0 0 0 0]{}]",
+                at as u32,
+                at >> 32,
+                zero.repeat(6)
             )
         );
         // Past the program's cap nothing more is read.
