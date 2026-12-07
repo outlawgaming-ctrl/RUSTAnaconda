@@ -3,7 +3,7 @@
 //!
 //! A method is served only when a run settled its signature and run 63,
 //! run 68, run 69, run 78, run 83, run 88 or run 108 read its call site (§9.2):
-//! slots 12, 13, 14, 20, 21, 22, 23, 25, 32, 33, 34, 35, 36, 40, 44, 47, 48, 50, 52
+//! slots 12, 13, 14, 20, 21, 22, 23, 25, 32, 33, 34, 35, 36, 39, 40, 44, 47, 48, 50, 52
 //! and 71, and slot 146, whose record shape at the call site run 88 read (run 86
 //! logged its records; its buffer group and layout 0x1f stay refused and
 //! counted until a later PR). Each handler checks every argument and records one [`Command`];
@@ -39,10 +39,11 @@ use super::{
     CLEAR_RENDER_TARGET_VIEW, DISPATCH, DRAW_INDEXED_INSTANCED, DRAW_INSTANCED, HEAP_KIND,
     IA_SET_INDEX_BUFFER, IA_SET_PRIMITIVE_TOPOLOGY, IA_SET_VERTEX_BUFFERS, LIST_KIND,
     OM_SET_BLEND_FACTOR, OM_SET_RENDER_TARGETS, PIPELINE_KIND, RESOURCE_KIND, ROOT_SIGNATURE_KIND,
-    RS_SET_SCISSOR_RECTS, RS_SET_VIEWPORTS, SET_COMPUTE_ROOT_DESCRIPTOR_TABLE,
-    SET_COMPUTE_ROOT_SIGNATURE, SET_DESCRIPTOR_HEAPS, SET_GRAPHICS_ROOT_32BIT_CONSTANTS,
-    SET_GRAPHICS_ROOT_DESCRIPTOR_TABLE, SET_GRAPHICS_ROOT_SIGNATURE, SET_GRAPHICS_ROOT_VIEW,
-    SET_PIPELINE_STATE, S_OK, WAIT_MEMORY, WRITE_TIMESTAMP, WRITE_VALUE,
+    RS_SET_SCISSOR_RECTS, RS_SET_VIEWPORTS, SET_COMPUTE_ROOT_32BIT_CONSTANTS,
+    SET_COMPUTE_ROOT_DESCRIPTOR_TABLE, SET_COMPUTE_ROOT_SIGNATURE, SET_DESCRIPTOR_HEAPS,
+    SET_GRAPHICS_ROOT_32BIT_CONSTANTS, SET_GRAPHICS_ROOT_DESCRIPTOR_TABLE,
+    SET_GRAPHICS_ROOT_SIGNATURE, SET_GRAPHICS_ROOT_VIEW, SET_PIPELINE_STATE, S_OK, WAIT_MEMORY,
+    WRITE_TIMESTAMP, WRITE_VALUE,
 };
 use super::{
     OM_SET_STENCIL_REF, SET_DEPTH_BOUNDS, SET_PIPELINE_BIT, SET_SAMPLE_MASK, SET_STATE_BYTES,
@@ -623,10 +624,20 @@ fn graphics_root_table(on: bool, this: *const List, words: Words) -> u32 {
 /// The bound graphics root signature's parameter `index`, when a graphics
 /// root signature is bound, its layout was read and it has that parameter.
 fn graphics_parameter(r: &Recording, index: u32) -> Option<&'static ParameterKind> {
-    let signature = r.graphics_root_signature()? as *const RootSignature;
-    // SAFETY: slot 34 records only root signatures this module made,
-    // typed and alive for the process.
-    let layout = unsafe { &*signature }.layout.as_ref()?;
+    parameter(r.graphics_root_signature()?, index)
+}
+
+/// As [`graphics_parameter`], of the bound compute root signature.
+fn compute_parameter(r: &Recording, index: u32) -> Option<&'static ParameterKind> {
+    parameter(r.compute_root_signature()?, index)
+}
+
+/// Parameter `index` of the root signature `id`, when its layout was read
+/// and it has that parameter.
+fn parameter(id: u64, index: u32) -> Option<&'static ParameterKind> {
+    // SAFETY: slots 33 and 34 record only root signatures this module
+    // made, typed and alive for the process.
+    let layout = unsafe { &*(id as *const RootSignature) }.layout.as_ref()?;
     layout.parameters.get(index as usize).map(|p| &p.kind)
 }
 
@@ -669,23 +680,50 @@ handler!(
 );
 
 fn graphics_root_constants(on: bool, this: *const List, words: Words) -> u32 {
-    let (count, at, offset) = (words[1] as u32, words[2] as u64, words[3] as u32);
     record(on, this, SET_GRAPHICS_ROOT_32BIT_CONSTANTS, words, |r| {
-        let index = root_index(words[0])?;
-        if offset != 0 {
-            return None;
-        }
-        // The index means a parameter of the bound graphics root signature
-        // only, and must name constants that hold `count` dwords there.
-        match *graphics_parameter(r, index)? {
-            ParameterKind::Constants { count: held, .. } if count <= held => {}
-            _ => return None,
-        }
-        // The title reuses the buffer for every call: copy it now.
-        let bytes = counted(count, ROOT_CONSTANTS_MAX, ROOT_CONSTANT_BYTES, at)?;
-        let values = r.copy(&bytes).ok()?;
+        let (index, values) = root_constants(r, words, graphics_parameter)?;
         Some(Command::GraphicsRootConstants { index, values })
     })
+}
+
+handler!(
+    /// Slot 39 (PC slot 35), `SetComputeRoot32BitConstants(u32 index, u32
+    /// count, *const u32, u32 offset)`, checked as slot 40 is against the
+    /// bound compute root signature. Run 182 logged index 1 or 2, one or
+    /// four values, offset 0. No dispatch is replayed, so nothing reads it
+    /// yet.
+    set_compute_root_constants,
+    compute_root_constants
+);
+
+fn compute_root_constants(on: bool, this: *const List, words: Words) -> u32 {
+    record(on, this, SET_COMPUTE_ROOT_32BIT_CONSTANTS, words, |r| {
+        let (index, values) = root_constants(r, words, compute_parameter)?;
+        Some(Command::ComputeRootConstants { index, values })
+    })
+}
+
+/// The index and copied values of a root constants call's `words`, when
+/// the offset is 0 and `parameter` names constants that hold the count.
+fn root_constants(
+    r: &mut Recording,
+    words: Words,
+    parameter: fn(&Recording, u32) -> Option<&'static ParameterKind>,
+) -> Option<(u32, recorded::Span)> {
+    let (count, at, offset) = (words[1] as u32, words[2] as u64, words[3] as u32);
+    let index = root_index(words[0])?;
+    if offset != 0 {
+        return None;
+    }
+    // The index means a parameter of the bound root signature of the
+    // call's kind only, and must name constants that hold `count` dwords.
+    match *parameter(r, index)? {
+        ParameterKind::Constants { count: held, .. } if count <= held => {}
+        _ => return None,
+    }
+    // The title reuses the buffer for every call: copy it now.
+    let bytes = counted(count, ROOT_CONSTANTS_MAX, ROOT_CONSTANT_BYTES, at)?;
+    Some((index, r.copy(&bytes).ok()?))
 }
 
 handler!(
@@ -1767,6 +1805,47 @@ mod tests {
     }
 
     #[test]
+    fn compute_root_constants_are_checked_against_the_compute_signature() {
+        // Run 182's forms: index 2, four values; index 1, one value; the
+        // offset's high dword a leftover.
+        let l = list();
+        let table = ParameterKind::Table(Vec::new());
+        let signature = typed_root_signature(vec![table, constants(1), constants(4)]);
+        assert_eq!(compute_root_signature(true, l, w(&[signature])), S_OK);
+        let values = [3u32, 5, 7, 9];
+        let at = address(&values);
+        assert_eq!(compute_root_constants(true, l, w(&[2, 4, at, 0])), S_OK);
+        let words = w(&[1, 1, at, 0x1_0000_0000]);
+        assert_eq!(compute_root_constants(true, l, words), S_OK);
+        let [_, Command::ComputeRootConstants {
+            index: 2,
+            values: four,
+        }, Command::ComputeRootConstants {
+            index: 1,
+            values: one,
+        }] = commands(l)[..]
+        else {
+            panic!("{:?}", commands(l));
+        };
+        assert_eq!(bytes(l, four), u32_bytes(&values));
+        assert_eq!(bytes(l, one), u32_bytes(&values[..1]));
+        assert_eq!(marked(l).1, None);
+        // A table, more than the parameter holds, an offset.
+        for words in [w(&[0, 1, at, 0]), w(&[1, 2, at, 0]), w(&[2, 4, at, 1])] {
+            let l = list();
+            assert_eq!(compute_root_signature(true, l, w(&[signature])), S_OK);
+            assert_eq!(compute_root_constants(true, l, words), E_NOTIMPL);
+            assert_eq!(marked(l).1, Some(SET_COMPUTE_ROOT_32BIT_CONSTANTS));
+        }
+        // Only a graphics root signature bound.
+        let l = with_constants();
+        assert_eq!(
+            compute_root_constants(true, l, w(&[1, 1, at, 0])),
+            E_NOTIMPL
+        );
+    }
+
+    #[test]
     fn bad_root_constants_are_not_served_and_mark_the_list() {
         let values = [0u32; ROOT_CONSTANTS_MAX as usize + 1];
         let at = address(&values);
@@ -2512,6 +2591,7 @@ mod tests {
             SET_COMPUTE_ROOT_SIGNATURE,
             SET_GRAPHICS_ROOT_SIGNATURE,
             SET_GRAPHICS_ROOT_32BIT_CONSTANTS,
+            SET_COMPUTE_ROOT_32BIT_CONSTANTS,
             IA_SET_VERTEX_BUFFERS,
             IA_SET_INDEX_BUFFER,
             CLEAR_RENDER_TARGET_VIEW,
