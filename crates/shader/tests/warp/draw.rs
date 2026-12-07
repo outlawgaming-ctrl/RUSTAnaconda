@@ -12,7 +12,7 @@
 use super::{compile, turn, uploaded};
 use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT, VERTEX_SHAPE};
 use anaconda_d3d12::gpu::blit::{
-    buffer_desc, committed, shader_visible_heap, texture_desc, transition,
+    blob_bytes, buffer_desc, committed, shader_visible_heap, texture_desc, transition,
 };
 use anaconda_d3d12::gpu::draw::{
     pipeline, root_signature, DrawPipelines, Targets, GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT,
@@ -197,41 +197,9 @@ fn draw_pipelines_are_made_once_for_each_description() {
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-    let vertex = lower_lane(VERTEX_SHAPE, STEP_LIMIT)
-        .vertex(&Launch {
-            vertex_index: Some(0),
-        })
-        .unwrap();
-    let targets = [ColourTarget {
-        slot: 0,
-        target: 0,
-        format: ColourFormat::Abgr16Float,
-    }];
-    let linkage = Linkage {
-        parameters: vec![0],
-        handed_on: Some(vec![0]),
-    };
-    let pixel = lower_lane(PIXEL_SHAPE, STEP_LIMIT)
-        .pixel(&linkage, &targets, &PixelLaunch::default())
-        .unwrap();
+    let (vertex, pixel) = shape_entries();
     let mut draws = DrawPipelines::new(gpu.device().clone());
-    let float = [DXGI_FORMAT_R32G32B32A32_FLOAT.0 as u32];
-    let described = |topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE| DrawPipeline {
-        vertex: &vertex,
-        geometry: None,
-        pixel: &pixel,
-        targets: &float,
-        depth: 0,
-        topology: topology.0 as u32,
-        samples: 1,
-        state: &OPAQUE,
-        launch: Err(LaunchRefusal::NotRead),
-        stop_slots: [0; 3],
-        stop_names: [&[], &[]],
-        fetch: None,
-        interpolates: false,
-        image: None,
-    };
+    let described = |topology| shape_pipeline(&vertex, &pixel, topology);
     let triangles = described(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
     assert_eq!(draws.make(&triangles), Ok(0));
     assert_eq!(
@@ -307,6 +275,105 @@ fn draw_pipelines_are_made_once_for_each_description() {
     assert_eq!(draws.described(1, &listed).err(), not_made);
     assert_eq!(draws.described(3, &listed).err(), not_made);
     assert_eq!(listed.asked.load(Ordering::Relaxed), 4);
+}
+
+/// What this proves: compiled aside, a description's draws are refused as
+/// compiling, without asking for the description again, until its entries
+/// are done; then its pipeline is made, and an entry FXC refuses is
+/// refused as not made. On WARP.
+#[test]
+fn draw_pipelines_compiled_aside_refuse_draws_until_done() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let (vertex, pixel) = shape_entries();
+    let mut draws = DrawPipelines::new(gpu.device().clone());
+    draws.compile_aside();
+    let triangles = shape_pipeline(&vertex, &pixel, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+    let broken = DrawPipeline {
+        pixel: "not hlsl",
+        ..triangles
+    };
+    let listed = Listed {
+        pipelines: vec![triangles, broken],
+        asked: AtomicUsize::new(0),
+    };
+    let compiling = Err(Unresolved::PipelineCompiling);
+    assert_eq!(draws.described(0, &listed).map(|_| ()), compiling);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let made = loop {
+        match draws.described(0, &listed) {
+            Err(Unresolved::PipelineCompiling) if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            made => break made,
+        }
+    };
+    assert!(made.is_ok(), "{:?}", made.err());
+    assert!(draws.described(0, &listed).is_ok(), "found once made");
+    let refused = loop {
+        match draws.described(1, &listed) {
+            Err(Unresolved::PipelineCompiling) if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            refused => break refused,
+        }
+    };
+    assert_eq!(refused.err(), Some(Unresolved::PipelineNotMade));
+    assert_eq!(
+        listed.asked.load(Ordering::Relaxed),
+        2,
+        "each asked for once"
+    );
+}
+
+/// The vertex and pixel entries of the shapes these tests draw.
+fn shape_entries() -> (String, String) {
+    let vertex = lower_lane(VERTEX_SHAPE, STEP_LIMIT)
+        .vertex(&Launch {
+            vertex_index: Some(0),
+        })
+        .unwrap();
+    let targets = [ColourTarget {
+        slot: 0,
+        target: 0,
+        format: ColourFormat::Abgr16Float,
+    }];
+    let linkage = Linkage {
+        parameters: vec![0],
+        handed_on: Some(vec![0]),
+    };
+    let pixel = lower_lane(PIXEL_SHAPE, STEP_LIMIT)
+        .pixel(&linkage, &targets, &PixelLaunch::default())
+        .unwrap();
+    (vertex, pixel)
+}
+
+/// An opaque pipeline of `vertex` and `pixel` drawing `topology` into one
+/// float target.
+fn shape_pipeline<'a>(
+    vertex: &'a str,
+    pixel: &'a str,
+    topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
+) -> DrawPipeline<'a> {
+    const FLOAT: [u32; 1] = [DXGI_FORMAT_R32G32B32A32_FLOAT.0 as u32];
+    DrawPipeline {
+        vertex,
+        geometry: None,
+        pixel,
+        targets: &FLOAT,
+        depth: 0,
+        topology: topology.0 as u32,
+        samples: 1,
+        state: &OPAQUE,
+        launch: Err(LaunchRefusal::NotRead),
+        stop_slots: [0; 3],
+        stop_names: [&[], &[]],
+        fetch: None,
+        interpolates: false,
+        image: None,
+    }
 }
 
 /// The api's descriptions as a test lists them, a description's number its
@@ -1347,7 +1414,16 @@ impl Draw {
             topology: kind,
             samples: 1,
         };
-        pipeline(device, &self.root, &self.vs, gs, &self.ps, &targets, state).unwrap()
+        pipeline(
+            device,
+            &self.root,
+            blob_bytes(&self.vs),
+            gs.map(blob_bytes),
+            blob_bytes(&self.ps),
+            &targets,
+            state,
+        )
+        .unwrap()
     }
 }
 

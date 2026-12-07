@@ -181,7 +181,7 @@ fn compile(entry: &str, target: &str) -> Result<ID3DBlob, String> {
 }
 
 /// A blob's bytes.
-pub(crate) fn blob_bytes(b: &ID3DBlob) -> &[u8] {
+pub fn blob_bytes(b: &ID3DBlob) -> &[u8] {
     // SAFETY: the blob owns this many bytes at this pointer while it lives.
     unsafe { std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()) }
 }
@@ -250,8 +250,16 @@ fn pipeline(
         topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
         samples: 1,
     };
-    super::draw::pipeline(device, root, &vs, None, &ps, &targets, &OPAQUE)
-        .map_err(|e| format!("cannot create the present pipeline: {e}"))
+    super::draw::pipeline(
+        device,
+        root,
+        blob_bytes(&vs),
+        None,
+        blob_bytes(&ps),
+        &targets,
+        &OPAQUE,
+    )
+    .map_err(|e| format!("cannot create the present pipeline: {e}"))
 }
 
 /// The persistent upload buffer: mapped once, written at offsets the ring

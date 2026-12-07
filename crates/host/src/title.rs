@@ -123,7 +123,7 @@ fn title_gpu(
     Ok(Arc::new(
         match (options.draw_replay, options.draw_resolve.is_empty()) {
             (true, false) => {
-                let heaps = heaps.with_draw_resolve(
+                let heaps = heaps.with_compiles_aside().with_draw_resolve(
                     gpu,
                     Arc::new(anaconda_api::Described),
                     options.draw_resolve,
