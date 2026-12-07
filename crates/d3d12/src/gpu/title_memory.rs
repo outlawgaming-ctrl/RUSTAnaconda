@@ -254,6 +254,19 @@ impl TitleHeaps {
         self
     }
 
+    /// These heaps, with draw pipelines made at a draw compiling their
+    /// entries aside ([`DrawPipelines::compile_aside`]).
+    pub fn with_compiles_aside(mut self) -> TitleHeaps {
+        let device = self.device.clone();
+        let draws = self
+            .draws
+            .get_or_insert_with(|| Arc::new(Mutex::new(DrawPipelines::new(device))));
+        if let Ok(mut draws) = draws.lock() {
+            draws.compile_aside();
+        }
+        self
+    }
+
     /// These heaps, with the title's command lists recorded and replayed
     /// on `gpu`'s queue through the first real resolver
     /// ([`DrawResolver`], `ANACONDA_DRAW_RESOLVE`), which makes host

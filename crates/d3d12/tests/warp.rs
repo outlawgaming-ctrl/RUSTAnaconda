@@ -14,7 +14,9 @@
 
 #![cfg(windows)]
 
-use anaconda_d3d12::gpu::blit::{buffer_desc, committed, texture_desc, transition, FRAME_FORMAT};
+use anaconda_d3d12::gpu::blit::{
+    blob_bytes, buffer_desc, committed, texture_desc, transition, FRAME_FORMAT,
+};
 use anaconda_d3d12::gpu::draw::{self, Targets};
 use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::gpu::replay::{Arguments, Held, Pipeline, Resolve, Unproven};
@@ -434,12 +436,18 @@ void main(triangle Corner corners[{CORNERS}], inout TriangleStream<Corner> outpu
 "
         );
         let root = draw::root_signature(device).unwrap();
+        let [vs, gs, ps] = [
+            (&vertex, VERTEX_PROFILE),
+            (&geometry, GEOMETRY_PROFILE),
+            (&pixel, PIXEL_PROFILE),
+        ]
+        .map(|(hlsl, profile)| draw::compile(hlsl, ENTRY, profile).unwrap());
         let state = draw::pipeline(
             device,
             &root,
-            &draw::compile(&vertex, ENTRY, VERTEX_PROFILE).unwrap(),
-            Some(&draw::compile(&geometry, ENTRY, GEOMETRY_PROFILE).unwrap()),
-            &draw::compile(&pixel, ENTRY, PIXEL_PROFILE).unwrap(),
+            blob_bytes(&vs),
+            Some(blob_bytes(&gs)),
+            blob_bytes(&ps),
             &Targets {
                 formats: vec![FRAME_FORMAT],
                 depth: DXGI_FORMAT_UNKNOWN,

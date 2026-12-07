@@ -14,6 +14,9 @@ use anaconda_shader::{
 };
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use windows::core::PCSTR;
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
@@ -220,19 +223,19 @@ pub struct Targets {
 pub fn pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
-    vs: &ID3DBlob,
-    gs: Option<&ID3DBlob>,
-    ps: &ID3DBlob,
+    vs: &[u8],
+    gs: Option<&[u8]>,
+    ps: &[u8],
     targets: &Targets,
     state: &Carried,
 ) -> Result<ID3D12PipelineState, String> {
     if targets.formats.len() > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT as usize {
         return Err(format!("{} render targets", targets.formats.len()));
     }
-    let bytecode = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
-        // SAFETY: the blob lives until the pipeline is made.
-        pShaderBytecode: unsafe { b.GetBufferPointer() },
-        BytecodeLength: unsafe { b.GetBufferSize() },
+    let bytecode = |b: &[u8]| D3D12_SHADER_BYTECODE {
+        // The bytes live until the pipeline is made.
+        pShaderBytecode: b.as_ptr().cast(),
+        BytecodeLength: b.len(),
     };
     let (blend, r, d) = (&state.blend, &state.rasterizer, &state.depth_stencil);
     let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
@@ -311,6 +314,32 @@ fn stencil_ops(ops: &StencilOps) -> D3D12_DEPTH_STENCILOP_DESC {
     }
 }
 
+/// An entry's compiled code, or FXC's refusal.
+type Code = Result<Vec<u8>, String>;
+
+/// An entry being compiled aside, or done.
+enum Compile {
+    Aside(Receiver<Code>),
+    Done(Code),
+}
+
+/// What a description's pipeline came to: its number here or why it has
+/// none, or the key it is made from once its entries are compiled aside,
+/// with the [`FINISHED`] count it was last tried at.
+enum Described {
+    Made(Result<usize, String>),
+    Aside(Box<PipelineKey>, usize),
+}
+
+/// How many entries the compile workers have finished: a description
+/// waiting on them is tried again only once this moves, so its draws are
+/// refused without copying its entries' text each time.
+static FINISHED: AtomicUsize = AtomicUsize::new(0);
+
+/// The refusal a [`Descriptions::make`] callback gives for a pipeline
+/// whose entries are still compiling aside: never a compiler's message.
+const COMPILING: &str = "\0compiling aside";
+
 /// What a draw pipeline is made from: the vertex, geometry and pixel
 /// entries' HLSL, the target formats, the depth format, topology and
 /// samples, and the title's state.
@@ -323,14 +352,17 @@ pub struct DrawPipelines {
     /// The root signature, or why the device makes no draw pipelines.
     root: Result<ID3D12RootSignature, String>,
     /// Each entry compiled, or FXC's refusal, so a refused entry many
-    /// pipelines share is compiled once.
-    compiled: HashMap<(String, &'static str), Result<ID3DBlob, String>>,
+    /// pipelines share is compiled once; or being compiled aside.
+    compiled: HashMap<(String, &'static str), Compile>,
+    /// Whether [`described`](DrawPipelines::described) compiles new entries
+    /// aside and refuses their draws until done, instead of waiting.
+    aside: bool,
     made: HashMap<PipelineKey, usize>,
     pipelines: Vec<ID3D12PipelineState>,
     /// Each api description number asked for, and the number of its
     /// pipeline here or why it was not made, so a refused one is asked
     /// for and logged once.
-    described: HashMap<usize, Result<usize, String>>,
+    described: HashMap<usize, Described>,
     /// What each description asked for says of its draws, kept when it
     /// was first asked for.
     facts: HashMap<usize, DrawFacts>,
@@ -352,11 +384,20 @@ impl DrawPipelines {
             device,
             root,
             compiled: HashMap::new(),
+            aside: false,
             made: HashMap::new(),
             pipelines: Vec::new(),
             described: HashMap::new(),
             facts: HashMap::new(),
         }
+    }
+
+    /// These pipelines, with [`described`](DrawPipelines::described)
+    /// compiling new entries on worker threads: their draws are refused
+    /// as [`Unresolved::PipelineCompiling`] until the entries are done,
+    /// so a frame does not wait seconds for FXC (run 187: 135 s of 240).
+    pub fn compile_aside(&mut self) {
+        self.aside = true;
     }
 
     /// The host pipeline of the api's description numbered `description`
@@ -371,21 +412,52 @@ impl DrawPipelines {
         descriptions: &dyn Descriptions,
     ) -> Result<Pipeline, Unresolved> {
         let made_before = self.pipelines.len();
-        let made = match self.described.get(&description) {
-            Some(made) => made.clone(),
+        let made = match self.described.get_mut(&description) {
+            Some(Described::Made(made)) => made.clone(),
+            Some(Described::Aside(key, tried)) => {
+                let finished = FINISHED.load(Ordering::Acquire);
+                if finished == *tried {
+                    return Err(Unresolved::PipelineCompiling);
+                }
+                *tried = finished;
+                let key = key.clone();
+                match self.finish(&key, false) {
+                    Ok(None) => return Err(Unresolved::PipelineCompiling),
+                    made => {
+                        let made = made.map(|n| n.expect("not None"));
+                        self.note_made(description, &made);
+                        made
+                    }
+                }
+            }
             None => {
                 let mut facts = None;
+                let mut aside = None;
+                // Read before any entry starts: one finishing meanwhile is
+                // then tried at the next draw.
+                let finished = FINISHED.load(Ordering::Acquire);
+                let wait = !self.aside;
                 let made = descriptions.make(description, &mut |p| {
                     facts = Some(DrawFacts::of(p));
-                    self.make(p)
+                    let key = key(p);
+                    match self.finish(&key, wait)? {
+                        Some(n) => Ok(n),
+                        None => {
+                            aside = Some(key);
+                            Err(COMPILING.into())
+                        }
+                    }
                 });
                 if let Some(facts) = facts {
                     self.facts.insert(description, facts);
                 }
-                if let Err(e) = &made {
-                    eprintln!("[graphics] description {description}: no host pipeline: {e}");
+                if let (Some(key), Err(COMPILING)) = (aside, made.as_ref().map_err(String::as_str))
+                {
+                    self.described
+                        .insert(description, Described::Aside(Box::new(key), finished));
+                    return Err(Unresolved::PipelineCompiling);
                 }
-                self.described.insert(description, made.clone());
+                self.note_made(description, &made);
                 made
             }
         };
@@ -415,75 +487,178 @@ impl DrawPipelines {
         self.facts.get(&description)
     }
 
-    /// `pipeline`'s number, made now if it is new.
-    pub fn make(&mut self, pipeline: &DrawPipeline<'_>) -> Result<usize, String> {
-        let root = self.root.as_ref().map_err(Clone::clone)?.clone();
-        let p = pipeline;
-        let key = (
-            p.vertex.to_string(),
-            p.geometry.map(str::to_string),
-            p.pixel.to_string(),
-            p.targets.to_vec(),
-            [p.depth, p.topology, p.samples],
-            *p.state,
-        );
-        if let Some(&n) = self.made.get(&key) {
-            return Ok(n);
+    /// Keeps what description `description` came to, logging a refusal.
+    fn note_made(&mut self, description: usize, made: &Result<usize, String>) {
+        if let Err(e) = made {
+            eprintln!("[graphics] description {description}: no host pipeline: {e}");
         }
-        let targets = Targets {
-            formats: p.targets.iter().map(|&f| DXGI_FORMAT(f as i32)).collect(),
-            depth: DXGI_FORMAT(p.depth as i32),
-            topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE(p.topology as i32),
-            samples: p.samples,
-        };
+        self.described
+            .insert(description, Described::Made(made.clone()));
+    }
+
+    /// `pipeline`'s number, made now if it is new, waiting for its
+    /// entries' compiles.
+    pub fn make(&mut self, pipeline: &DrawPipeline<'_>) -> Result<usize, String> {
+        Ok(self.finish(&key(pipeline), true)?.expect("waited for"))
+    }
+
+    /// The number of the pipeline `key` makes, made now if it is new; None
+    /// while an entry is compiling aside, which `wait` false starts and
+    /// does not wait for.
+    fn finish(&mut self, key: &PipelineKey, wait: bool) -> Result<Option<usize>, String> {
+        let root = self.root.as_ref().map_err(Clone::clone)?.clone();
+        if let Some(&n) = self.made.get(key) {
+            return Ok(Some(n));
+        }
+        let (vertex, geometry, pixel, formats, [depth, topology, samples], state) = key;
         let started = Instant::now();
-        let vs = self.compiled(pipeline.vertex, VERTEX_PROFILE)?;
-        let gs = match pipeline.geometry {
-            Some(hlsl) => Some(self.compiled(hlsl, GEOMETRY_PROFILE)?),
+        // Each entry is started before any is waited for, so they compile
+        // side by side.
+        let vs = self.code(vertex, VERTEX_PROFILE, wait);
+        let gs = geometry
+            .as_ref()
+            .map(|hlsl| self.code(hlsl, GEOMETRY_PROFILE, wait));
+        let ps = self.code(pixel, PIXEL_PROFILE, wait);
+        let (Some(vs), Some(ps)) = (vs, ps) else {
+            return Ok(None);
+        };
+        let gs = match gs {
+            Some(None) => return Ok(None),
+            Some(Some(gs)) => Some(gs?),
             None => None,
         };
-        let ps = self.compiled(pipeline.pixel, PIXEL_PROFILE)?;
+        let (vs, ps) = (vs?, ps?);
         let compiled = started.elapsed();
+        let targets = Targets {
+            formats: formats.iter().map(|&f| DXGI_FORMAT(f as i32)).collect(),
+            depth: DXGI_FORMAT(*depth as i32),
+            topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE(*topology as i32),
+            samples: *samples,
+        };
         let made = self::pipeline(
             &self.device,
             &root,
             &vs,
-            gs.as_ref(),
+            gs.as_deref(),
             &ps,
             &targets,
-            p.state,
+            state,
         )?;
         let n = self.pipelines.len();
         // A draw waits for both: a run tells a compile stall from GPU time.
         eprintln!(
             "[graphics] host pipeline {n}: compiled in {} ms ({} + {} chars), made in {} ms",
             compiled.as_millis(),
-            pipeline.vertex.len(),
-            pipeline.pixel.len(),
+            vertex.len(),
+            pixel.len(),
             (started.elapsed() - compiled).as_millis()
         );
         self.pipelines.push(made);
-        self.made.insert(key, n);
-        Ok(n)
+        self.made.insert(key.clone(), n);
+        Ok(Some(n))
     }
 
-    /// `hlsl` compiled for `profile`, compiled now if it is new.
-    fn compiled(&mut self, hlsl: &str, profile: &'static str) -> Result<ID3DBlob, String> {
+    /// `hlsl` compiled for `profile`: compiled now if it is new and `wait`,
+    /// else started on a worker; None while it compiles aside and not
+    /// `wait`.
+    fn code(&mut self, hlsl: &str, profile: &'static str, wait: bool) -> Option<Code> {
         let key = (hlsl.to_string(), profile);
-        let code = self.compiled.entry(key).or_insert_with(|| {
-            dump(hlsl, profile);
-            let started = Instant::now();
-            let code = compile(hlsl, ENTRY, profile);
-            eprintln!(
-                "[graphics] {profile} compiled in {} ms ({} chars)",
-                started.elapsed().as_millis(),
-                hlsl.len()
-            );
-            code.map_err(|e| format!("the {profile} entry does not compile: {e}"))
+        let compile = self.compiled.entry(key).or_insert_with(|| match wait {
+            true => Compile::Done(compiled(hlsl, profile)),
+            false => Compile::Aside(aside(hlsl.to_string(), profile)),
         });
-        code.clone()
+        if let Compile::Aside(done) = compile {
+            let code = match wait {
+                // Not in line behind the workers' other entries: compiled
+                // here unless already done; the worker's copy is dropped.
+                true => done.try_recv().unwrap_or_else(|_| compiled(hlsl, profile)),
+                false => match done.try_recv() {
+                    Ok(code) => code,
+                    Err(TryRecvError::Empty) => return None,
+                    Err(TryRecvError::Disconnected) => Err("the compile worker stopped".into()),
+                },
+            };
+            *compile = Compile::Done(code);
+        }
+        match compile {
+            Compile::Done(code) => Some(code.clone()),
+            Compile::Aside(_) => unreachable!("done above"),
+        }
     }
 }
+
+/// What `p` makes a pipeline from.
+fn key(p: &DrawPipeline<'_>) -> PipelineKey {
+    (
+        p.vertex.to_string(),
+        p.geometry.map(str::to_string),
+        p.pixel.to_string(),
+        p.targets.to_vec(),
+        [p.depth, p.topology, p.samples],
+        *p.state,
+    )
+}
+
+/// `hlsl` compiled for `profile` now, dumped and logged.
+fn compiled(hlsl: &str, profile: &'static str) -> Code {
+    dump(hlsl, profile);
+    let started = Instant::now();
+    let code = compile(hlsl, ENTRY, profile);
+    eprintln!(
+        "[graphics] {profile} compiled in {} ms ({} chars)",
+        started.elapsed().as_millis(),
+        hlsl.len()
+    );
+    code.map(|b| blob_bytes(&b).to_vec())
+        .map_err(|e| format!("the {profile} entry does not compile: {e}"))
+}
+
+/// The compile workers' job queue: an entry, its profile, and where its
+/// code goes.
+type Job = (String, &'static str, Sender<Code>);
+
+/// Starts compiling `hlsl` for `profile` on a worker; its code comes on
+/// the receiver.
+fn aside(hlsl: String, profile: &'static str) -> Receiver<Code> {
+    static JOBS: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
+    let jobs = JOBS.get_or_init(|| {
+        let (send, take) = mpsc::channel::<Job>();
+        let take = Arc::new(Mutex::new(take));
+        // Half the cores: the title's own threads keep the rest.
+        let workers = std::thread::available_parallelism().map_or(2, |n| n.get() / 2);
+        for i in 0..workers.clamp(1, COMPILE_WORKERS_MAX) {
+            let take = take.clone();
+            let spawned =
+                std::thread::Builder::new()
+                    .name(format!("fxc {i}"))
+                    .spawn(move || loop {
+                        let job = take
+                            .lock()
+                            .map_err(drop)
+                            .and_then(|t| t.recv().map_err(drop));
+                        let Ok((hlsl, profile, done)) = job else {
+                            return;
+                        };
+                        // The pipelines may be gone: nothing waits then.
+                        let _ = done.send(compiled(&hlsl, profile));
+                        FINISHED.fetch_add(1, Ordering::Release);
+                    });
+            if let Err(e) = spawned {
+                eprintln!("[graphics] cannot start a compile worker: {e}");
+            }
+        }
+        Mutex::new(send)
+    });
+    let (done, code) = mpsc::channel();
+    // A failed send drops `done`: the receiver then says the worker stopped.
+    if let Ok(jobs) = jobs.lock() {
+        let _ = jobs.send((hlsl, profile, done));
+    }
+    code
+}
+
+/// The most compile workers: FXC holds a core each for seconds.
+const COMPILE_WORKERS_MAX: usize = 4;
 
 /// Writes `hlsl` to the `ANACONDA_HLSL_DUMP` folder, if one is set, and
 /// logs where; a failure is logged and nothing else changes.
