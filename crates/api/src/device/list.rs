@@ -942,8 +942,12 @@ fn pipeline_state(on: bool, this: *const List, words: Words) -> u32 {
         match made {
             // A compute pipeline (run 88: set before a served dispatch)
             // replaces the graphics one, so a later draw finds none bound;
-            // dispatches are refused and counted by replay.
-            Some(p) if p.compute => Some(Command::NoPipeline),
+            // dispatches are refused and counted by replay, which logs the
+            // program by its number (§12.4 step 7).
+            Some(p) if p.compute => Some(
+                p.program
+                    .map_or(Command::NoPipeline, Command::ComputePipeline),
+            ),
             // A described pipeline, a mesh one included
             // (`recorded::Pipeline::mesh`): replay hands its mesh
             // dispatches to the host (§12.4 step 4).
@@ -1685,6 +1689,7 @@ mod tests {
                 mesh: false,
             }),
             compute: false,
+            program: None,
             mesh: false,
         });
         for pipeline in &pipelines {
@@ -1697,6 +1702,7 @@ mod tests {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
             description: None,
             compute: false,
+            program: None,
             mesh: false,
         };
         let u: *const c_void = (&undescribed as *const Pipeline).cast();
@@ -1710,17 +1716,23 @@ mod tests {
     }
 
     #[test]
-    fn a_compute_pipeline_is_served_as_a_graphics_unbind() {
+    fn a_compute_pipeline_is_served_as_its_program_or_an_unbind() {
         let l = list();
-        let compute = Pipeline {
+        let [numbered, unread] = [Some(3), None].map(|program| Pipeline {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
             description: None,
             compute: true,
+            program,
             mesh: false,
-        };
-        let c = &compute as *const Pipeline as usize;
-        assert_eq!(pipeline_state(true, l, w(&[c])), S_OK);
-        assert_eq!(commands(l), [Command::NoPipeline]);
+        });
+        for compute in [&numbered, &unread] {
+            let c = compute as *const Pipeline as usize;
+            assert_eq!(pipeline_state(true, l, w(&[c])), S_OK);
+        }
+        assert_eq!(
+            commands(l),
+            [Command::ComputePipeline(3), Command::NoPipeline]
+        );
         assert_eq!(
             marked(l),
             (0, None),
@@ -1728,6 +1740,7 @@ mod tests {
         );
         // With recording off it stays unserved.
         let off = list();
+        let c = &numbered as *const Pipeline as usize;
         assert_eq!(pipeline_state(false, off, w(&[c])), E_NOTIMPL);
     }
 
@@ -1738,6 +1751,7 @@ mod tests {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
             description: None,
             compute: false,
+            program: None,
             mesh: true,
         };
         let m = &mesh as *const Pipeline as usize;
@@ -1759,6 +1773,7 @@ mod tests {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
             description: Some(made),
             compute: false,
+            program: None,
             mesh: true,
         };
         let l = list();
@@ -1812,6 +1827,7 @@ mod tests {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
             description,
             compute: false,
+            program: None,
             mesh: false,
         });
         let address = |p: &Pipeline| p as *const Pipeline as usize;

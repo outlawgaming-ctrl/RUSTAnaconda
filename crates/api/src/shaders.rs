@@ -25,7 +25,10 @@
 //! (design vertex-fetch.md F3). A mesh pipeline, whose stream holds the
 //! primitive shader record (docs/shader-draw-form.md §12), is described
 //! the same way from its mesh entry and its pixel entry
-//! (`recorded::Pipeline::mesh`, §12.4 step 4).
+//! (`recorded::Pipeline::mesh`, §12.4 step 4). Each distinct compute
+//! program is given a number when a pipeline is made of it, logged with
+//! its code's address, which its binds record and replay's dispatch log
+//! names (§12.4 step 7).
 
 use anaconda_measure::Hatch;
 use anaconda_memory::list as recorded;
@@ -428,7 +431,11 @@ fn surveyed() -> bool {
 /// code is seen, the lines that go before it: in a run that surveys its
 /// shaders, its survey (docs/shader-draw-form.md §10), then its evidence.
 fn of_code(stage: Stage, address: u64, len: u64) -> (String, Vec<String>) {
-    let code = title_bytes(address, len);
+    of_read(stage, address, len, title_bytes(address, len))
+}
+
+/// As [`of_code`], for the `code` already read from `address`.
+fn of_read(stage: Stage, address: u64, len: u64, code: Option<Vec<u8>>) -> (String, Vec<String>) {
     let (outcome, first) = code.map_or(("no readable code".to_string(), Vec::new()), |code| {
         first_seen_unlocked(&REPORTS, code, |code| report(code, surveyed()))
     });
@@ -1242,22 +1249,44 @@ fn integer_targets(targets: &[u32]) -> u8 {
         .fold(0, |mask, (n, _)| mask | 1 << n)
 }
 
-/// The line for the shader of a compute pipeline description.
-pub(crate) fn of_compute(description: &[u8]) -> String {
+/// Each distinct compute program's code, with its number: how many were
+/// seen before it.
+static COMPUTE_PROGRAMS: Mutex<BTreeMap<Vec<u8>, usize>> = Mutex::new(BTreeMap::new());
+
+/// The number of `code` in `programs`, given it now when it is new.
+fn program_number(programs: &mut BTreeMap<Vec<u8>, usize>, code: Vec<u8>) -> usize {
+    let next = programs.len();
+    *programs.entry(code).or_insert(next)
+}
+
+/// The line for the shader of a compute pipeline description, and the
+/// number of its program, `None` when its code cannot be read.
+pub(crate) fn of_compute(description: &[u8]) -> (String, Option<usize>) {
     let field = |at: usize| {
         let bytes = description.get(at..at + 8)?;
         Some(u64::from_le_bytes(bytes.try_into().expect("eight bytes")))
     };
     let code = field(COMPUTE_CODE_AT).zip(field(COMPUTE_CODE_AT + 8));
     let (address, len) = code.unwrap_or_default();
-    let (line, first) = of_code(Stage::Compute, address, len);
+    let code = title_bytes(address, len);
+    let program = code.clone().map(|code| {
+        let mut programs = COMPUTE_PROGRAMS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        program_number(&mut programs, code)
+    });
+    let (line, first) = of_read(Stage::Compute, address, len, code);
     // shortcut: the caller logs the one line it is given, so the first-seen
     // lines go out here under the caller's tag; return them all and print
     // them at the caller when the device module is next changed.
     for first in first {
         eprintln!("[shader] {first}");
     }
-    line
+    // A line of its own, so a census of the line above reads it unchanged.
+    if let Some(program) = program {
+        eprintln!("[shader] compute program {program}: {len:#x} bytes at {address:#x}");
+    }
+    (line, program)
 }
 
 #[cfg(test)]
@@ -1977,6 +2006,33 @@ pub(crate) mod tests {
         assert!(!handed);
     }
 
+    /// A compute pipeline description naming `code` as its shader.
+    fn compute_description(code: &[u8]) -> [u8; PIPELINE_DESC_BYTES] {
+        let mut description = [0u8; PIPELINE_DESC_BYTES];
+        let (code_at, len_at) = (COMPUTE_CODE_AT, COMPUTE_CODE_AT + 8);
+        let at = code.as_ptr() as u64;
+        description[code_at..len_at].copy_from_slice(&at.to_le_bytes());
+        description[len_at..len_at + 8].copy_from_slice(&(code.len() as u64).to_le_bytes());
+        description
+    }
+
+    #[test]
+    fn each_distinct_compute_program_has_one_number() {
+        let mut programs = BTreeMap::new();
+        assert_eq!(program_number(&mut programs, b"one".to_vec()), 0);
+        assert_eq!(program_number(&mut programs, b"two".to_vec()), 1);
+        assert_eq!(program_number(&mut programs, b"one".to_vec()), 0);
+        assert_eq!(program_number(&mut programs, b"three".to_vec()), 2);
+        // Through the descriptions: the same code at two addresses is one
+        // program, other code another. Other tests number programs too, so
+        // only sameness is asserted.
+        let (code, copy, other) = (*b"CODE-A01", *b"CODE-A01", *b"CODE-B02");
+        let number = |code: &[u8]| of_compute(&compute_description(code)).1;
+        assert_ne!(code.as_ptr(), copy.as_ptr());
+        assert_eq!(number(&code), number(&copy));
+        assert_ne!(number(&code), number(&other));
+    }
+
     #[test]
     fn a_compute_description_names_its_shader_after_the_root_signature() {
         let code = *b"DXBC";
@@ -1985,14 +2041,18 @@ pub(crate) mod tests {
         let (code_at, len_at) = (COMPUTE_CODE_AT, COMPUTE_CODE_AT + 8);
         description[code_at..len_at].copy_from_slice(&at.to_le_bytes());
         description[len_at..len_at + 8].copy_from_slice(&4u64.to_le_bytes());
-        let line = of_compute(&description);
+        let (line, program) = of_compute(&description);
         let start = format!("Compute shader of 0x4 bytes at {at:#x}: not read: ");
         assert!(line.starts_with(&start), "{line}");
+        assert!(program.is_some(), "read code has a program number");
         let none = of_compute(&[0; PIPELINE_DESC_BYTES]);
-        assert_eq!(none, "Compute shader of 0x0 bytes at 0x0: no readable code");
+        let unread = "Compute shader of 0x0 bytes at 0x0: no readable code";
+        assert_eq!(none, (unread.to_string(), None));
         // A length no shader has is a misread field: nothing is copied.
         description[len_at..len_at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert!(of_compute(&description).ends_with(": no readable code"));
+        let (line, program) = of_compute(&description);
+        assert!(line.ends_with(": no readable code"));
+        assert_eq!(program, None);
         assert_eq!(of_stream(at, u64::MAX).0, ["no readable pipeline stream"]);
         assert_eq!(copied_len(MOST_COPIED as u64), Some(MOST_COPIED));
         assert_eq!(copied_len(MOST_COPIED as u64 + 1), None);
