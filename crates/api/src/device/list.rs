@@ -1609,15 +1609,17 @@ fn barriers(on: bool, this: *const List, words: Words) -> u32 {
             }
         }
         // One command per group, in order. A buffer group's entries are a
-        // payload: replay follows which buffers they open (compute replay
-        // plan C6), so with no room for them the call is not served.
+        // payload replay follows to know which buffers they open (compute
+        // replay plan C6). With no room for them the group is still
+        // recorded, with an empty span: replay then loses track of the
+        // buffers only, not the textures' states.
         let mut commands = Vec::new();
         for (kind, records, bytes) in taken {
             commands.push(match kind {
                 TEXTURE_GROUP => Command::Barrier(r.copy(&bytes).ok()?),
                 _ => Command::BufferBarrier {
                     records,
-                    entries: r.copy(&bytes).ok()?,
+                    entries: r.copy(&bytes).unwrap_or_default(),
                 },
             });
         }
@@ -3683,8 +3685,8 @@ mod tests {
         let buffers = buffer_record(barrier_resource());
         let textures = barrier_record(barrier_resource());
         let groups = [
-            group(BUFFER_GROUP, 1, buffers.as_ptr() as usize),
             group(TEXTURE_GROUP, 1, textures.as_ptr() as usize),
+            group(BUFFER_GROUP, 1, buffers.as_ptr() as usize),
         ]
         .concat();
         let filled = |room| {
@@ -3694,21 +3696,28 @@ mod tests {
             unsafe { &*l }.recording().copy(&filler).unwrap();
             l
         };
-        // Room for the texture record and no more: the call is lost.
+        // Room for the texture record and no more: the call is still
+        // served, its buffer group kept with no entries, so replay loses
+        // track of the buffers only and the textures stay in step.
         let l = filled(TEXTURE_BARRIER_BYTES);
-        assert_eq!(
-            barriers(true, l, w(&[2, groups.as_ptr() as usize])),
-            E_NOTIMPL
-        );
-        assert_eq!(commands(l), [Command::LostBarrier]);
-        assert_eq!(marked(l).1, Some(BARRIER));
+        assert_eq!(barriers(true, l, w(&[2, groups.as_ptr() as usize])), S_OK);
+        let [Command::Barrier(texture), Command::BufferBarrier {
+            records: 1,
+            entries,
+        }] = commands(l)[..]
+        else {
+            panic!("{:?}", commands(l));
+        };
+        assert_eq!(bytes(l, texture), textures);
+        assert_eq!(entries, recorded::Span::default());
+        assert_eq!(marked(l), (0, None));
         // Room for both: the entries are kept in the arena.
         let l = filled(TEXTURE_BARRIER_BYTES + BUFFER_ENTRY_BYTES);
         assert_eq!(barriers(true, l, w(&[2, groups.as_ptr() as usize])), S_OK);
-        let [Command::BufferBarrier {
+        let [Command::Barrier(texture), Command::BufferBarrier {
             records: 1,
             entries,
-        }, Command::Barrier(texture)] = commands(l)[..]
+        }] = commands(l)[..]
         else {
             panic!("{:?}", commands(l));
         };

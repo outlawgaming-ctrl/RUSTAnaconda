@@ -2610,8 +2610,9 @@ compute, and drawn from what the waves exported.
    and what marked their buffer (`list::indirect::Argument`: the CPU's, a
    barrier's, a copy's); replay reads them when it reaches the dispatch
    (`Host::read_argument`). Replay follows the buffer barrier entries,
-   now kept in the arena (a call with no room for them is lost), across
-   lists and executes (`list::indirect::Written` in `Stale`): a record
+   now kept in the arena (with no room for them the group is kept with
+   none, and replay loses every buffer but no texture), across lists
+   and executes (`list::indirect::Written` in `Stale`): a record
    that gives unordered access opens its buffer, any other closes it, a
    dispatch refused while it is open leaves it stale until opened again,
    and a buffer first seen open is stale. An unmarked argument is read at

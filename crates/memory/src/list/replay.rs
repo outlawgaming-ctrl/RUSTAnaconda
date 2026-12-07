@@ -4046,13 +4046,15 @@ mod tests {
             entries: Span::default(),
         });
         push_indirect(&mut r, Some(Writer::Barrier));
-        let executed = replay(&[&r], &mut holding([6, 1, 1]));
+        let mut stale = Stale::default();
+        let executed = super::replay(&[&r], &mut holding([6, 1, 1]), &mut stale);
         assert_eq!(
             executed
                 .draws_refused
                 .of(Unresolved::MeshIndirectGpuWritten),
             1
         );
+        assert!(stale.in_step(), "only the buffers are lost, not textures");
     }
 
     /// A recording bound for a mesh draw under a described mesh pipeline.
