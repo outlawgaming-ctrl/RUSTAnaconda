@@ -845,6 +845,7 @@ fn a_mesh_dispatch_through_the_resolver_draws_its_groups_triangles() {
     let indirect = Command::DispatchMeshIndirect {
         arguments: 0,
         offset: 0,
+        buffer: 0,
     };
     let mut unread = mesh_list(title.host as u64, 1);
     unread.push(indirect);
