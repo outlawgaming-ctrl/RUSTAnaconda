@@ -20,11 +20,18 @@
 //! A direct dispatch (slot 14) of a compute program whose entry was made
 //! is handed to the host as a [`ComputeDispatch`] (compute replay plan
 //! C3): the program, the compute root tables and constants bound and the
-//! groups. It is refused by name under no compute program
+//! groups. An indirect one (slot 61) is too, with the groups the host
+//! reads in command order, as an indirect mesh dispatch's are (compute
+//! replay plan C7), and counted
+//! [`Executed::dispatches_indirect_assumed`]. It is refused by name under
+//! no compute program
 //! ([`Unresolved::ComputeNotBound`]), one whose entry was not made
 //! ([`Unresolved::ComputeUndescribed`]) or whose group's waves share memory
-//! ([`Unresolved::ComputeGroupShared`]), when indirect
-//! ([`Unresolved::ComputeIndirect`]) and with groups in y or z
+//! ([`Unresolved::ComputeGroupShared`]), an indirect argument not found or
+//! read ([`Unresolved::ComputeIndirect`]), in a buffer replay cannot read
+//! fresh ([`Unresolved::ComputeIndirectGpuWritten`]) or past
+//! [`super::DISPATCH_GROUPS_MAX`] ([`Unresolved::ComputeIndirectRange`]),
+//! and with groups in y or z
 //! ([`Unresolved::ComputeGroups`]); the host refuses it for its launch
 //! SGPRs ([`super::resolve::dispatch_sgprs`]), and a host that makes no
 //! compute work as [`Unresolved::Compute`]. Each refused
@@ -220,10 +227,20 @@ pub enum Unresolved {
     /// ([`super::ComputeForm::GroupShared`]): the group form is plan step
     /// C8.
     ComputeGroupShared,
-    /// An indirect dispatch (slot 61 with a dispatch argument): its group
-    /// counts are in memory the title's GPU may write, read in command
-    /// order from plan step C6.
+    /// An indirect dispatch (slot 61 with a dispatch argument) whose group
+    /// counts were not read: the queue found the argument's bytes outside
+    /// its buffer, or no execute looked, or the host could not read them
+    /// (compute replay plan C7).
     ComputeIndirect,
+    /// An indirect dispatch whose argument buffer the title's GPU may
+    /// write and replay cannot read fresh: a dispatch was refused while it
+    /// was open, a list copy marked it, or no buffer barrier replay
+    /// followed opened it ([`super::indirect::Freshness`]).
+    ComputeIndirectGpuWritten,
+    /// An indirect dispatch whose count read past
+    /// [`super::DISPATCH_GROUPS_MAX`] in x, y or z: D3D12 takes no such
+    /// dispatch, so the bytes are most likely not a count.
+    ComputeIndirectRange,
     /// A direct dispatch of groups in y or z: the host launch gives a wave
     /// one group number (`anaconda_wave::compute::launch`), and where a
     /// console wave finds its y and z is not seen yet (compute replay plan
@@ -354,6 +371,8 @@ impl Unresolved {
         Unresolved::ComputeUndescribed,
         Unresolved::ComputeGroupShared,
         Unresolved::ComputeIndirect,
+        Unresolved::ComputeIndirectGpuWritten,
+        Unresolved::ComputeIndirectRange,
         Unresolved::ComputeGroups,
         Unresolved::Layout,
         Unresolved::Resource,
@@ -500,6 +519,10 @@ pub struct Executed {
     /// memory in command order (`Hatch::MeshIndirectAssumed`,
     /// docs/shader-draw-form.md §12.4 step 6, compute replay plan C6).
     pub draws_mesh_indirect_assumed: u64,
+    /// Made indirect dispatches, whose group counts were read from title
+    /// memory in command order (`Hatch::ComputeIndirectAssumed`, compute
+    /// replay plan C7).
+    pub dispatches_indirect_assumed: u64,
     /// Indirect draws and dispatches whose count read 0 in x, y or z, from
     /// a buffer the CPU writes or one read fresh: D3D12 runs nothing for
     /// them, so they are neither made nor refused.
@@ -558,6 +581,7 @@ impl Executed {
         self.draws_placeholder = 0;
         self.draws_mesh_launch_assumed = 0;
         self.draws_mesh_indirect_assumed = 0;
+        self.dispatches_indirect_assumed = 0;
         self.stops_reached = 0;
         self
     }
@@ -1480,8 +1504,10 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
 }
 
 /// Hands `host` the dispatch of `groups` at command `index` of `recording`
-/// when it decodes whole ([`decode_dispatch`]), and counts what became of
-/// it in `executed` and in `written`: made, or refused and shown to `host`
+/// when it decodes whole ([`decode_dispatch`]), an indirect one with the
+/// counts read in command order ([`indirect_counts`], compute replay plan
+/// C7), and counts what became of it in `executed` and in `written`: made,
+/// nothing to run (a count of 0), or refused and shown to `host`
 /// ([`refuse_dispatch`]).
 fn dispatch(
     (recording, index): (&Recording, usize),
@@ -1490,9 +1516,25 @@ fn dispatch(
     host: &mut dyn Host,
     (written, executed): (&mut Written, &mut Executed),
 ) {
-    match decode_dispatch(recording, bound, groups).and_then(|d| host.dispatch(&d)) {
-        Ok(()) => {
+    let made = compute_program(bound).and_then(|program| {
+        let counts = match groups {
+            Groups::Direct(groups) => Some(groups),
+            Groups::Indirect { .. } => {
+                let names = &COMPUTE_INDIRECT_NAMES;
+                indirect_counts((recording, index), names, written, host, executed)?
+            }
+        };
+        let made = counts.map(|counts| {
+            decode_dispatch(recording, bound, program, counts).and_then(|d| host.dispatch(&d))
+        });
+        made.transpose()
+    });
+    match made {
+        Ok(None) => executed.indirect_empty += 1,
+        Ok(Some(())) => {
             executed.dispatches_made += 1;
+            let indirect = matches!(groups, Groups::Indirect { .. });
+            executed.dispatches_indirect_assumed += u64::from(indirect);
             written.dispatched(true);
         }
         Err(why) => {
@@ -1502,36 +1544,39 @@ fn dispatch(
     }
 }
 
-/// The dispatch of `groups` with the state `bound` holds in `recording`
-/// (compute replay plan C3), or the first reason it cannot be decoded: no
-/// compute program bound ([`Unresolved::ComputeNotBound`]), one whose entry
-/// was not made ([`Unresolved::ComputeUndescribed`]), one whose group's
-/// waves share memory ([`Unresolved::ComputeGroupShared`]), an indirect
-/// dispatch ([`Unresolved::ComputeIndirect`]), groups in y or z
-/// ([`Unresolved::ComputeGroups`]), then a root constants span the
-/// recording does not hold whole ([`Unresolved::Payload`]). The x groups
-/// are handed on as the title gave them: slot 14 recorded only counts
-/// D3D12 takes.
+/// The number of the compute program `bound` holds (compute replay plan
+/// C3), or why a dispatch under it cannot be decoded: none bound
+/// ([`Unresolved::ComputeNotBound`]), one whose entry was not made
+/// ([`Unresolved::ComputeUndescribed`]), one whose group's waves share
+/// memory ([`Unresolved::ComputeGroupShared`]).
+fn compute_program(bound: &Bound) -> Result<usize, Unresolved> {
+    let compute = bound.compute.ok_or(Unresolved::ComputeNotBound)?;
+    match compute.form {
+        ComputeForm::Waves => Ok(compute.program),
+        ComputeForm::Undescribed => Err(Unresolved::ComputeUndescribed),
+        ComputeForm::GroupShared => Err(Unresolved::ComputeGroupShared),
+    }
+}
+
+/// The dispatch of `groups` of compute `program` with the state `bound`
+/// holds in `recording` (compute replay plan C3), or the first reason it
+/// cannot be decoded: groups in y or z ([`Unresolved::ComputeGroups`]),
+/// then a root constants span the recording does not hold whole
+/// ([`Unresolved::Payload`]). The x groups are handed on as given: slot 14
+/// recorded only counts D3D12 takes, and an indirect count past them is
+/// refused when read.
 fn decode_dispatch(
     recording: &Recording,
     bound: &Bound,
-    groups: Groups,
+    program: usize,
+    groups: [u32; 3],
 ) -> Result<ComputeDispatch, Unresolved> {
-    let compute = bound.compute.ok_or(Unresolved::ComputeNotBound)?;
-    match compute.form {
-        ComputeForm::Waves => {}
-        ComputeForm::Undescribed => return Err(Unresolved::ComputeUndescribed),
-        ComputeForm::GroupShared => return Err(Unresolved::ComputeGroupShared),
-    }
-    let Groups::Direct(groups) = groups else {
-        return Err(Unresolved::ComputeIndirect);
-    };
     if groups[1] != 1 || groups[2] != 1 {
         return Err(Unresolved::ComputeGroups);
     }
     let constants = root_constants(recording, &bound.compute_constants)?;
     Ok(ComputeDispatch {
-        program: compute.program,
+        program,
         root_signature: bound.compute_root_signature,
         tables: bound.compute_tables.clone(),
         constants,
@@ -1597,6 +1642,15 @@ const MESH_INDIRECT_NAMES: IndirectNames = IndirectNames {
     unordered: Unresolved::MeshIndirectGpuWritten,
     stale: Unresolved::MeshIndirectStale,
     range: Unresolved::MeshIndirectRange,
+};
+
+/// An indirect compute dispatch's names: stale and unordered bytes are
+/// one reason (compute replay plan §13.4 step 5).
+const COMPUTE_INDIRECT_NAMES: IndirectNames = IndirectNames {
+    not_read: Unresolved::ComputeIndirect,
+    unordered: Unresolved::ComputeIndirectGpuWritten,
+    stale: Unresolved::ComputeIndirectGpuWritten,
+    range: Unresolved::ComputeIndirectRange,
 };
 
 /// The group counts of the indirect dispatch at command `index` of
@@ -3564,6 +3618,8 @@ mod tests {
             Unresolved::ComputeUndescribed,
             Unresolved::ComputeGroupShared,
             Unresolved::ComputeIndirect,
+            Unresolved::ComputeIndirectGpuWritten,
+            Unresolved::ComputeIndirectRange,
             Unresolved::ComputeGroups,
         ];
         let places: Vec<_> = order.into_iter().map(at).collect();
@@ -4371,6 +4427,165 @@ mod tests {
         arguments: 0x1000,
         offset: 0x20,
     };
+
+    /// [`INDIRECT`]'s argument buffer and where its counts lie.
+    const COMPUTE_BUFFER: u64 = 0xdbb0_1000;
+    const COMPUTE_AT: u64 = COMPUTE_BUFFER + 0x20;
+
+    /// Pushes [`INDIRECT`] on `r`, its argument at [`COMPUTE_AT`] in a
+    /// buffer `writer` marked, keeping the arguments found before it.
+    fn push_compute_indirect(r: &mut Recording, writer: Writer) {
+        let index = r.commands().len();
+        r.push(INDIRECT);
+        let mut found: Vec<_> = (0..index)
+            .filter_map(|i| Some((i, r.argument(i)?)))
+            .collect();
+        let argument = Argument {
+            at: COMPUTE_AT,
+            buffer: COMPUTE_BUFFER,
+            writer,
+        };
+        found.push((index, argument));
+        r.set_arguments(found);
+    }
+
+    /// A host that makes every dispatch, its memory holding `counts` at
+    /// [`COMPUTE_AT`].
+    fn making(counts: [u32; 3]) -> Fake {
+        Fake {
+            dispatch_map: Some(stage_map(&[])),
+            held: BTreeMap::from([(COMPUTE_AT, counts)]),
+            ..Fake::default()
+        }
+    }
+
+    #[test]
+    fn an_indirect_dispatch_is_made_from_the_counts_read_in_order() {
+        let mut r = Recording::new();
+        r.push(compute(2));
+        r.push(Command::ComputeRootSignature(6));
+        push_compute_indirect(&mut r, Writer::Cpu);
+        let mut host = making([5, 1, 1]);
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(host.reads, [(COMPUTE_AT, false)], "the CPU's: no wait");
+        assert_eq!(host.computes.len(), 1);
+        assert_eq!(host.computes[0].groups, [5, 1, 1]);
+        assert_eq!(host.computes[0].program, 2);
+        assert_eq!(
+            executed,
+            Executed {
+                dispatches_made: 1,
+                dispatches_indirect_assumed: 1,
+                ..Executed::default()
+            }
+        );
+        let failed = executed.host_failed();
+        assert_eq!(failed.dispatches_indirect_assumed, 0);
+        assert_eq!(failed.dispatches_refused.of(Unresolved::Host), 1);
+        // A direct one counts no indirect read.
+        let mut direct = Recording::new();
+        direct.push(compute(2));
+        direct.push(Command::Dispatch { x: 5, y: 1, z: 1 });
+        let executed = replay(&[&direct], &mut making([5, 1, 1]));
+        assert_eq!(executed.dispatches_indirect_assumed, 0);
+    }
+
+    /// A list whose first dispatch, of `writer`'s program, writes
+    /// [`COMPUTE_BUFFER`] between barriers that open and close it, and
+    /// whose second, of program 2, reads its counts there.
+    fn written_then_dispatched(writer: Command) -> Recording {
+        let mut r = Recording::new();
+        r.push(writer);
+        push_buffer_barrier(&mut r, &[access(COMPUTE_BUFFER, 0, 0x10)]);
+        r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        push_buffer_barrier(&mut r, &[access(COMPUTE_BUFFER, 0x10, 0x200)]);
+        r.push(compute(2));
+        push_compute_indirect(&mut r, Writer::Barrier);
+        r
+    }
+
+    #[test]
+    fn an_indirect_dispatch_after_its_writer_waits_and_a_stale_one_is_refused() {
+        let made = written_then_dispatched(compute(1));
+        let mut host = making([3, 1, 1]);
+        let executed = replay(&[&made], &mut host);
+        assert_eq!(host.reads, [(COMPUTE_AT, true)]);
+        assert_eq!(executed.indirect_flushes, 1);
+        assert_eq!(executed.dispatches_made, 2);
+        assert_eq!(host.computes[1].groups, [3, 1, 1]);
+
+        let refused = written_then_dispatched(compute_of(1, ComputeForm::Undescribed));
+        let mut host = making([3, 1, 1]);
+        let executed = replay(&[&refused], &mut host);
+        assert_eq!(
+            executed
+                .dispatches_refused
+                .of(Unresolved::ComputeUndescribed),
+            1
+        );
+        let why = Unresolved::ComputeIndirectGpuWritten;
+        assert_eq!(executed.dispatches_refused.of(why), 1);
+        assert!(host.reads.is_empty(), "stale bytes are not read");
+        assert_eq!(host.indirect_refusals, [(Some(COMPUTE_AT), why)]);
+        assert_eq!(executed.indirect_flushes, 0);
+
+        // Marked by a copy: never ordered.
+        let mut copied = Recording::new();
+        copied.push(compute(2));
+        push_compute_indirect(&mut copied, Writer::Copy);
+        let executed = replay(&[&copied], &mut making([3, 1, 1]));
+        assert_eq!(executed.dispatches_refused.of(why), 1);
+    }
+
+    #[test]
+    fn an_indirect_dispatch_s_counts_are_checked_after_its_program() {
+        let of = |counts: [u32; 3], program: Command| {
+            let mut r = Recording::new();
+            r.push(program);
+            push_compute_indirect(&mut r, Writer::Cpu);
+            let mut host = making(counts);
+            let executed = replay(&[&r], &mut host);
+            (executed, host.reads.len())
+        };
+        let waves = || compute(2);
+        let (empty, reads) = of([0, 1, 1], waves());
+        assert_eq!((empty.indirect_empty, reads), (1, 1));
+        assert_eq!(empty.dispatches_made + empty.dispatches_refused.total(), 0);
+        let past = DISPATCH_GROUPS_MAX + 1;
+        let (range, _) = of([past, 1, 1], waves());
+        let why = Unresolved::ComputeIndirectRange;
+        assert_eq!(range.dispatches_refused.of(why), 1);
+        let (groups, _) = of([2, 2, 1], waves());
+        assert_eq!(groups.dispatches_refused.of(Unresolved::ComputeGroups), 1);
+        // The program's form first: no read for an undescribed program.
+        let (undescribed, reads) = of([2, 1, 1], compute_of(2, ComputeForm::Undescribed));
+        let why = Unresolved::ComputeUndescribed;
+        assert_eq!((undescribed.dispatches_refused.of(why), reads), (1, 0));
+        // An empty dispatch writes nothing, so it leaves no buffer stale.
+        let mut r = Recording::new();
+        r.push(compute(2));
+        push_buffer_barrier(&mut r, &[access(MESH_BUFFER, 0, 0x10)]);
+        push_compute_indirect(&mut r, Writer::Cpu);
+        push_buffer_barrier(&mut r, &[access(MESH_BUFFER, 0x10, 0x200)]);
+        r.push(mesh_pipeline(DESCRIPTION, TOPOLOGY_TRIANGLE));
+        push_indirect_keeping(&mut r, Writer::Barrier);
+        let mut host = making([0, 1, 1]);
+        host.held.insert(MESH_AT, [4, 1, 1]);
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(executed.indirect_empty, 1);
+        assert_eq!(executed.draws_refused.of(Unresolved::MeshIndirectStale), 0);
+    }
+
+    /// As [`push_indirect`], keeping the arguments found before it.
+    fn push_indirect_keeping(r: &mut Recording, writer: Writer) {
+        let index = r.commands().len();
+        let mut found: Vec<_> = (0..index)
+            .filter_map(|i| Some((i, r.argument(i)?)))
+            .collect();
+        push_indirect(r, Some(writer));
+        found.extend(r.argument(index).map(|a| (index, a)));
+        r.set_arguments(found);
+    }
 
     #[test]
     fn a_bad_payload_is_refused_whole() {

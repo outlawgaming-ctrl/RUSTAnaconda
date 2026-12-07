@@ -298,13 +298,21 @@ pub enum Hatch {
     /// per wait. Removed by a host `ExecuteIndirect` (compute replay plan
     /// C10), built only if the count costs frames.
     IndirectFlush,
+    /// A made indirect compute dispatch (compute replay plan C7), whose
+    /// group counts were read from title memory in command order as three
+    /// u32 x, y, z: the layout of the console's own dispatch argument type
+    /// is taken to be D3D12's, and nothing shows that the title's GPU does
+    /// not write a buffer no barrier or copy marked. Counted once per such
+    /// dispatch. Removed when a run shows the argument's layout and
+    /// GPU-written memory is tracked whole (docs/design.md §5 step 6).
+    ComputeIndirectAssumed,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 42] = [
+    pub const ALL: [Hatch; 43] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -347,6 +355,7 @@ impl Hatch {
         Hatch::MeshIndirectAssumed,
         Hatch::ComputeLaunchAssumed,
         Hatch::IndirectFlush,
+        Hatch::ComputeIndirectAssumed,
     ];
 
     /// The hatch's position in [`Self::ALL`].

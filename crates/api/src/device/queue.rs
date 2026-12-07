@@ -129,8 +129,9 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// (`InterpolationAssumed`), or whose targets' earlier contents are not carried (`PlaceholderTexture`), each made
 /// mesh draw (`MeshLaunchAssumed`), each made dispatch
 /// (`ComputeLaunchAssumed`), each stop reason a made draw or dispatch
-/// reached (`ShaderStopped`), and each wait to read an indirect argument
-/// (`IndirectFlush`).
+/// reached (`ShaderStopped`), each wait to read an indirect argument
+/// (`IndirectFlush`), and each made indirect dispatch
+/// (`ComputeIndirectAssumed`).
 fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     list::count_dropped(hatches, not_made(executed));
     list::count_unapplied(hatches, executed.barriers_refused.total());
@@ -172,6 +173,11 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     );
     list::count(hatches, Hatch::ShaderStopped, executed.stops_reached);
     list::count(hatches, Hatch::IndirectFlush, executed.indirect_flushes);
+    list::count(
+        hatches,
+        Hatch::ComputeIndirectAssumed,
+        executed.dispatches_indirect_assumed,
+    );
 }
 
 /// The lists a call on the queue `this` submits, in the title's order,
@@ -897,6 +903,7 @@ mod tests {
             draws_mesh_launch_assumed: 1,
             draws_mesh_indirect_assumed: 1,
             dispatches_made: 3,
+            dispatches_indirect_assumed: 1,
             stops_reached: 2,
             indirect_flushes: 2,
             indirect_empty: 5,
@@ -914,6 +921,7 @@ mod tests {
         assert_eq!(hatches.get(Hatch::ComputeLaunchAssumed), 3);
         assert_eq!(hatches.get(Hatch::ShaderStopped), 2);
         assert_eq!(hatches.get(Hatch::IndirectFlush), 2);
+        assert_eq!(hatches.get(Hatch::ComputeIndirectAssumed), 1);
         assert_eq!(
             hatches.get(Hatch::DrawDropped),
             1,

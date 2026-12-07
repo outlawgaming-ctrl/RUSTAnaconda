@@ -1382,12 +1382,12 @@ handler!(
     /// count offset)`. Every call run 182 logged, from frame 536, passes a
     /// signature of one 12-byte argument, one command and no count buffer.
     /// That form is served when the argument is a dispatch, as one
-    /// `Command::DispatchIndirect`, which replay refuses as compute, as it
-    /// does slot 14's dispatches; or a mesh dispatch, as one
-    /// `Command::DispatchMeshIndirect`, which replay makes as slot 129's
-    /// from the group counts it reads in command order where the queue
-    /// found them at the execute ([`mesh_argument`],
-    /// docs/shader-draw-form.md §12.4 step 6, compute replay plan C6).
+    /// `Command::DispatchIndirect`, which replay makes as slot 14's; or a
+    /// mesh dispatch, as one `Command::DispatchMeshIndirect`, which replay
+    /// makes as slot 129's. Each from the group counts replay reads in
+    /// command order where the queue found them at the execute
+    /// ([`indirect_argument`], [`mesh_argument`], docs/shader-draw-form.md
+    /// §12.4 step 6, compute replay plan C6 and C7).
     execute_indirect,
     executed_indirect
 );
