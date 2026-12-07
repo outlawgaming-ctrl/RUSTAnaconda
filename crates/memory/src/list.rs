@@ -37,6 +37,11 @@ pub mod view;
 /// never cut short, so a replay never reads half a payload.
 pub const ARENA_BYTES_MAX: usize = 1 << 20;
 
+/// The most evidence bytes one recording keeps for the log, apart from the
+/// arena, so that evidence never takes room a served copy needs. Past it
+/// evidence is dropped, never cut short.
+pub const EVIDENCE_BYTES_MAX: usize = 1 << 16;
+
 /// The most descriptor heaps bound at once: D3D12 binds at most one
 /// shader-visible CBV/SRV/UAV heap and one sampler heap.
 pub const DESCRIPTOR_HEAPS_MAX: usize = 2;
@@ -529,9 +534,9 @@ pub enum Command {
     /// nothing, since
     /// the host keeps no state for title buffers
     /// ([`barrier::BUFFER_GROUP`]). It binds nothing and is not draw work.
-    /// `entries` holds a [`barrier::BufferEntry`] a record, for the log of
-    /// what comes before an indirect mesh dispatch; it is empty when the
-    /// arena had no room.
+    /// `entries` holds a [`barrier::BufferEntry`] a record in the evidence
+    /// store ([`Recording::evidence`]), for the log of what comes before an
+    /// indirect mesh dispatch; it is empty when the store had no room.
     BufferBarrier { records: u32, entries: Span },
     /// Slot 15, `CopyBufferRegion(dst, u64 dst offset, src, u64 src offset,
     /// u64 bytes)` between two buffers over title memory (run 143). It
@@ -587,6 +592,8 @@ impl std::error::Error for ArenaFull {}
 pub struct Recording {
     commands: Vec<Command>,
     arena: Vec<u8>,
+    /// Bytes kept for the log only, capped by [`EVIDENCE_BYTES_MAX`].
+    evidence: Vec<u8>,
     mark: Option<Mark>,
     /// What the last execute read of each indirect mesh dispatch's group
     /// counts, by command index, in order.
@@ -647,6 +654,25 @@ impl Recording {
             start: used,
             len: bytes.len(),
         })
+    }
+
+    /// Copies `bytes` into the evidence store, or `None` when they would
+    /// pass [`EVIDENCE_BYTES_MAX`]. The arena is untouched either way.
+    pub fn copy_evidence(&mut self, bytes: &[u8]) -> Option<Span> {
+        let used = self.evidence.len();
+        (bytes.len() <= EVIDENCE_BYTES_MAX - used).then_some(())?;
+        self.evidence.extend_from_slice(bytes);
+        Some(Span {
+            start: used,
+            len: bytes.len(),
+        })
+    }
+
+    /// The evidence bytes `span` names, or `None` when it reaches past the
+    /// store.
+    pub fn evidence(&self, span: Span) -> Option<&[u8]> {
+        self.evidence
+            .get(span.start..span.start.checked_add(span.len)?)
     }
 
     /// The commands, in call order.
@@ -800,6 +826,7 @@ impl Recording {
     pub fn clear(&mut self) {
         self.commands.clear();
         self.arena.clear();
+        self.evidence.clear();
         self.mark = None;
         self.mesh_groups.clear();
     }
@@ -1775,6 +1802,22 @@ mod tests {
             ARENA_BYTES_MAX,
             "a refused copy writes nothing"
         );
+    }
+
+    #[test]
+    fn evidence_is_kept_apart_from_the_arena_under_its_own_cap() {
+        let mut r = Recording::new();
+        let full = vec![0; ARENA_BYTES_MAX];
+        r.copy(&full).unwrap();
+        let a = r.copy_evidence(&[1, 2]).unwrap();
+        assert_eq!(r.evidence(a), Some(&[1, 2][..]));
+        assert_eq!(r.arena.len(), ARENA_BYTES_MAX, "the arena is untouched");
+        let rest = vec![0; EVIDENCE_BYTES_MAX - 2];
+        r.copy_evidence(&rest).unwrap();
+        assert_eq!(r.copy_evidence(&[9]), None, "past its cap");
+        assert_eq!(r.evidence.len(), EVIDENCE_BYTES_MAX);
+        r.clear();
+        assert_eq!(r.evidence(a), None, "a reset empties it");
     }
 
     #[test]

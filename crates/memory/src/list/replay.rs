@@ -955,7 +955,7 @@ impl MeshIndirectRefused<'_> {
     /// The `records` entries `span` holds, `None` when it holds another
     /// number of them.
     fn entries(&self, records: u32, span: Span) -> Option<Vec<BufferEntry>> {
-        let bytes = self.recording.bytes(span)?;
+        let bytes = self.recording.evidence(span)?;
         (bytes.len() == records as usize * BUFFER_ENTRY_BYTES).then_some(())?;
         bytes
             .chunks_exact(BUFFER_ENTRY_BYTES)
@@ -3305,7 +3305,7 @@ mod tests {
     /// side keeps them.
     fn push_buffer_barrier(r: &mut Recording, entries: &[BufferEntry]) {
         let bytes: Vec<u8> = entries.iter().flat_map(|e| e.to_bytes()).collect();
-        let entries_span = r.copy(&bytes).unwrap();
+        let entries_span = r.copy_evidence(&bytes).unwrap();
         r.push(Command::BufferBarrier {
             records: entries.len() as u32,
             entries: entries_span,

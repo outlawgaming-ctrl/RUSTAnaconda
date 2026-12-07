@@ -1553,14 +1553,15 @@ fn barriers(on: bool, this: *const List, words: Words) -> u32 {
             }
         }
         // One command per group, in order. A buffer group's entries are
-        // evidence only: with no room for them it is recorded without.
+        // evidence only, kept apart from the arena so they never take room
+        // a served copy needs: with no room for them it is recorded without.
         let mut commands = Vec::new();
         for (kind, records, bytes) in taken {
             commands.push(match kind {
                 TEXTURE_GROUP => Command::Barrier(r.copy(&bytes).ok()?),
                 _ => Command::BufferBarrier {
                     records,
-                    entries: r.copy(&bytes).unwrap_or_default(),
+                    entries: r.copy_evidence(&bytes).unwrap_or_default(),
                 },
             });
         }
@@ -1637,6 +1638,7 @@ mod tests {
         depth_desc, entry, render_target_desc, texture_desc, COLOR_FORMAT, DEPTH_FORMAT,
     };
     use anaconda_memory::list::target::{Target, TargetKind, DSV_TEXTURE2D};
+    use anaconda_memory::list::ARENA_BYTES_MAX;
     use anaconda_pipeline::root_signature::{Descriptor, Register};
 
     /// A list as the creator makes it, alive for the process.
@@ -3514,7 +3516,12 @@ mod tests {
             panic!("{:?}", commands(l));
         };
         // Each record's buffer and access, kept for the log.
-        let kept = bytes(l, entries);
+        // SAFETY: a list made by `list`.
+        let kept = unsafe { &*l }
+            .recording()
+            .evidence(entries)
+            .unwrap()
+            .to_vec();
         assert_eq!(kept.len(), 8 * BUFFER_ENTRY_BYTES);
         let first = BufferEntry::of_bytes(&kept[..BUFFER_ENTRY_BYTES]).unwrap();
         assert_eq!(
@@ -3601,6 +3608,39 @@ mod tests {
         let words = w(&[2, global.as_ptr() as usize]);
         assert_eq!(barriers(true, l, words), E_NOTIMPL);
         assert_eq!(commands(l), [Command::LostBarrier]);
+    }
+
+    #[test]
+    fn buffer_barrier_entries_take_no_room_a_served_copy_needs() {
+        // The arena holds room for one texture record and no more.
+        let l = list();
+        let filler = vec![0; ARENA_BYTES_MAX - TEXTURE_BARRIER_BYTES];
+        // SAFETY: a list made by `list`.
+        unsafe { &*l }.recording().copy(&filler).unwrap();
+        let buffers = buffer_record(barrier_resource());
+        let textures = barrier_record(barrier_resource());
+        let groups = [
+            group(BUFFER_GROUP, 1, buffers.as_ptr() as usize),
+            group(TEXTURE_GROUP, 1, textures.as_ptr() as usize),
+        ]
+        .concat();
+        assert_eq!(barriers(true, l, w(&[2, groups.as_ptr() as usize])), S_OK);
+        let [Command::BufferBarrier {
+            records: 1,
+            entries,
+        }, Command::Barrier(texture)] = commands(l)[..]
+        else {
+            panic!("{:?}", commands(l));
+        };
+        assert_eq!(bytes(l, texture), textures);
+        assert_eq!(marked(l), (0, None));
+        // The entries are still kept, apart from the arena.
+        // SAFETY: a list made by `list`.
+        let kept = unsafe { &*l }
+            .recording()
+            .evidence(entries)
+            .map(<[u8]>::len);
+        assert_eq!(kept, Some(BUFFER_ENTRY_BYTES));
     }
 
     #[test]
