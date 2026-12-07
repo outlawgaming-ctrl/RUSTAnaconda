@@ -2823,6 +2823,40 @@ fn a_barrier_changes_nothing_while_lds_and_stores_stay_refused() {
     }
 }
 
+/// Every opcode the decoder knows in the memory encodings, swept: each one
+/// that reaches LDS (every DS instruction but the three lane exchanges) or
+/// writes memory (a store or an atomic) must stay refused, or the barrier
+/// that runs as nothing is no longer exact.
+#[test]
+fn every_shared_access_the_decoder_knows_stays_refused_for_the_barrier() {
+    /// The lane exchanges DS runs without LDS.
+    const EXCHANGES: [&str; 3] = ["ds_swizzle_b32", "ds_permute_b32", "ds_bpermute_b32"];
+    /// (prefix, opcode bit count) of DS, MUBUF, flat/global/scratch and
+    /// MIMG; each opcode sits at bit 18.
+    const FAMILIES: [(u32, u32); 4] = [(0b110110, 8), (0b111000, 7), (0b110111, 7), (0b111100, 7)];
+    /// The flat segment field (bits 14..15): flat, scratch, global.
+    const SEGMENTS: [u32; 3] = [0, 1, 2];
+    let mut shared = 0;
+    for (prefix, bits) in FAMILIES {
+        for op in 0..1u32 << bits {
+            for segment in SEGMENTS {
+                let first = prefix << 26 | op << 18 | segment << 14;
+                let Ok((inst, _)) = decode_wave(&[first, 0, 0, 0, 0], 0, Wave::Wave64) else {
+                    continue;
+                };
+                let name = base_name(inst.info.name);
+                let lds = name.starts_with("ds_") && !EXCHANGES.contains(&name);
+                if lds || name.contains("_store") || name.contains("_atomic") {
+                    shared += 1;
+                    assert!(Wave64::refusal(&inst).is_some(), "{name} runs");
+                }
+            }
+        }
+    }
+    // The sweep reached the families, not just nothing.
+    assert!(shared > 100, "{shared} shared accesses swept");
+}
+
 const ALLOC_REQ: Line = ("s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)", &[0xbf900009]);
 /// 3 primitives and 5 vertices, as a mesh shader packs them.
 const MOV_M0_ALLOC: Line = ("s_mov_b32 m0, 0x3005", &[0xbefc03ff, 0x00003005]);

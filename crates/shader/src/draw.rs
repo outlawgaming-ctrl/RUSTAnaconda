@@ -904,6 +904,17 @@ fn refuse_written(text: &mut String, slots: &[(u8, usize)]) {
     }
 }
 
+/// Refuses a wave that sent a mesh group's allocation request: the request
+/// has a meaning only in a mesh group (§12), never in a draw's vertex or
+/// pixel, so it must not be dropped there.
+fn refuse_alloc(text: &mut String) {
+    let _ = writeln!(
+        text,
+        "if (ld({}u) != 0u)\n{{\nok = false;\n}}",
+        crate::state::ALLOC_SENT
+    );
+}
+
 impl Lowered {
     /// The vertex entry of a program lowered for one lane: HLSL for
     /// [`VERTEX_PROFILE`], entry point [`ENTRY`](crate::ENTRY). Its
@@ -956,6 +967,7 @@ impl Lowered {
         refuse_written(&mut text, &others);
         refuse_written(&mut text, &exports(self, Kind::Colour));
         refuse_written(&mut text, &exports(self, Kind::Primitive));
+        refuse_alloc(&mut text);
         for (target, first) in &parameters {
             let n = target - EXP_PARAM_FIRST;
             let _ = write!(
@@ -1158,6 +1170,7 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
         refuse_written(&mut text, &exports(self, Kind::Position));
         refuse_written(&mut text, &exports(self, Kind::Parameter));
         refuse_written(&mut text, &exports(self, Kind::Primitive));
+        refuse_alloc(&mut text);
         let colours = exports(self, Kind::Colour);
         for (slot, first) in &colours {
             if !slots.contains(slot) {
@@ -1346,7 +1359,7 @@ mod tests {
     }
 
     #[test]
-    fn a_primitive_export_hands_nothing_on_in_a_vertex_or_a_pixel() {
+    fn a_primitive_export_or_an_allocation_request_hands_nothing_on_in_a_vertex_or_a_pixel() {
         use anaconda_rdna::EXP_PRIM;
         let lowered = naming(&[Slot::Export(EXP_PRIM)]);
         let prim = lowered.layout.first(Slot::Export(EXP_PRIM)).unwrap();
@@ -1361,6 +1374,10 @@ mod tests {
             )
             .unwrap();
         assert!(pixel.contains(&refused), "{pixel}");
+        // Nor does an allocation request.
+        let alloc = format!("if (ld({}u) != 0u)", crate::state::ALLOC_SENT);
+        assert!(vertex.contains(&alloc), "{vertex}");
+        assert!(pixel.contains(&alloc), "{pixel}");
     }
 
     #[test]
