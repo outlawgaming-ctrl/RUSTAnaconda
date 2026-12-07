@@ -24,6 +24,7 @@
 //! dispatch's input: the title wrote its tables when it recorded the list,
 //! before the execute.
 
+use super::indirect::Writer;
 use super::replay::{may_be_shown, FirstDispatches, FirstMeshIndirects};
 use super::view::DESCRIPTOR_BYTES;
 use super::{u32_at, Bound, Command, ComputeForm, Recording, WORD_BYTES};
@@ -243,8 +244,9 @@ pub struct WantedTables {
     /// count that [`FirstMeshIndirects`] takes, by command index, with the
     /// graphics root tables bound.
     pub meshes: Vec<(usize, BTreeMap<u32, u64>)>,
-    /// The dispatches whose program's entry was made, by command index,
-    /// with the compute root tables bound.
+    /// The dispatches whose program's entry was made and that replay may
+    /// make ([`may_be_made`]), by command index, with the compute root
+    /// tables bound.
     pub made: Vec<(usize, BTreeMap<u32, u64>)>,
 }
 
@@ -260,10 +262,10 @@ pub struct WantedTables {
 ///   ([`crate::list::replay::Host::unshown_mesh_indirect`], compute replay
 ///   plan E). Read after the queue has kept where the counts lie;
 /// - each dispatch under a compute program whose entry was made
-///   ([`ComputeForm::Waves`]): the host finds the buffers its program's
-///   slots name in its tables (compute replay plan D). An indirect one may
-///   be made once its counts are read (compute replay plan C7), so its
-///   tables are read too.
+///   ([`ComputeForm::Waves`]) that replay may make ([`may_be_made`]): the
+///   host finds the buffers its program's slots name in its tables
+///   (compute replay plan D). An indirect one may be made once its counts
+///   are read (compute replay plan C7), so its tables are read too.
 pub fn wanted_tables(
     recording: &Recording,
     first: &mut FirstDispatches,
@@ -273,10 +275,12 @@ pub fn wanted_tables(
     let mut bound = Bound::default();
     let mut wanted = WantedTables::default();
     for (index, &command) in recording.commands().iter().enumerate() {
+        let made = may_be_made(recording, index, command);
         match command {
-            Command::Dispatch { .. } => wanted.dispatch(index, &bound, None, first),
+            Command::Dispatch { .. } => wanted.dispatch((index, made), &bound, None, first),
             Command::DispatchIndirect { arguments, offset } => {
-                wanted.dispatch(index, &bound, Some((arguments, offset)), first)
+                let indirect = Some((arguments, offset));
+                wanted.dispatch((index, made), &bound, indirect, first)
             }
             Command::DispatchMeshIndirect { buffer, .. } if meshes_open => {
                 let shown = recording.marked_before(index).is_none()
@@ -292,14 +296,35 @@ pub fn wanted_tables(
     wanted
 }
 
+/// Whether replay may make the dispatch `command` at `index` of
+/// `recording`, as far as the queue can tell before replay: not after a
+/// mark, a direct one of one group in y and z, an indirect one whose
+/// argument was found in a buffer no copy marked. Replay refuses every
+/// other one before its tables are used: as marked, for its groups
+/// ([`super::replay::Unresolved::ComputeGroups`]), or for its argument
+/// (not read, or unordered: [`super::indirect::Written::freshness`]
+/// takes a copy's mark as never ordered).
+fn may_be_made(recording: &Recording, index: usize, command: Command) -> bool {
+    if recording.marked_before(index).is_some() {
+        return false;
+    }
+    match command {
+        Command::Dispatch { y, z, .. } => y == 1 && z == 1,
+        Command::DispatchIndirect { .. } => recording
+            .argument(index)
+            .is_some_and(|argument| argument.writer != Writer::Copy),
+        _ => false,
+    }
+}
+
 impl WantedTables {
     /// Takes the dispatch at command `index`, with what `bound` holds for
     /// it and an indirect one's arguments buffer object and offset, for
     /// the log when `first` takes it and for making when its program's
-    /// entry was made.
+    /// entry was made and replay `may_be_made` it.
     fn dispatch(
         &mut self,
-        index: usize,
+        (index, may_be_made): (usize, bool),
         bound: &Bound,
         indirect: Option<(u64, u64)>,
         first: &mut FirstDispatches,
@@ -314,7 +339,8 @@ impl WantedTables {
                 indirect,
             });
         }
-        if bound.compute.is_some_and(|c| c.form == ComputeForm::Waves) {
+        let waves = bound.compute.is_some_and(|c| c.form == ComputeForm::Waves);
+        if waves && may_be_made {
             self.made.push((index, bound.compute_tables.clone()));
         }
     }
@@ -433,10 +459,19 @@ mod tests {
         wanted_tables(r, &mut FirstDispatches::new(), first).meshes
     }
 
-    /// The dispatches of `commands` under a made program.
-    fn made(commands: &[Command]) -> Vec<(usize, BTreeMap<u32, u64>)> {
+    /// The dispatches of `r` under a made program that replay may make.
+    fn made(r: &Recording) -> Vec<(usize, BTreeMap<u32, u64>)> {
         let (first, meshes) = (&mut FirstDispatches::new(), &mut FirstMeshIndirects::new());
-        wanted_tables(&recorded(commands), first, meshes).made
+        wanted_tables(r, first, meshes).made
+    }
+
+    /// An indirect argument found at `at`, marked by `writer`.
+    fn found(at: u64, writer: Writer) -> crate::list::indirect::Argument {
+        crate::list::indirect::Argument {
+            at,
+            buffer: at,
+            writer,
+        }
     }
 
     #[test]
@@ -622,9 +657,48 @@ mod tests {
         ];
         // An indirect one is taken as a direct one is: its counts are read
         // later, and it may be made (compute replay plan C7).
+        let mut r = recorded(&commands);
+        let barrier = found(0x50, Writer::Barrier);
+        r.set_arguments(vec![(4, barrier), (7, barrier), (10, barrier)]);
         let tables = BTreeMap::from([(0, 0x2_0000_0100)]);
-        let taken = made(&commands);
-        assert_eq!(taken, [(6, tables.clone()), (7, tables)]);
-        assert_eq!(made(&[]), []);
+        assert_eq!(made(&r), [(6, tables.clone()), (7, tables)]);
+        assert_eq!(made(&Recording::new()), []);
+    }
+
+    #[test]
+    fn a_dispatch_replay_must_refuse_is_not_taken_for_making() {
+        use crate::list::{ComputeForm, ComputePipeline};
+        let waves = Command::ComputePipeline(ComputePipeline {
+            program: 3,
+            form: ComputeForm::Waves,
+        });
+        let indirect = Command::DispatchIndirect {
+            arguments: 0x50,
+            offset: 0,
+        };
+        let mut r = recorded(&[
+            waves,
+            Command::Dispatch { x: 4, y: 1, z: 1 }, // 1: made
+            Command::Dispatch { x: 1, y: 2, z: 1 }, // 2: groups in y
+            Command::Dispatch { x: 1, y: 1, z: 2 }, // 3: groups in z
+            indirect,                               // 4: the CPU's: made
+            indirect,                               // 5: a barrier's: made
+            indirect,                               // 6: a copy's: unordered
+            indirect,                               // 7: not found
+        ]);
+        r.set_arguments(vec![
+            (4, found(0x50, Writer::Cpu)),
+            (5, found(0x50, Writer::Barrier)),
+            (6, found(0x50, Writer::Copy)),
+        ]);
+        let taken: Vec<_> = made(&r).into_iter().map(|(index, _)| index).collect();
+        assert_eq!(taken, [1, 4, 5]);
+        // After a mark nothing is made, though the log still takes it.
+        r.mark(0x29);
+        r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        let taken: Vec<_> = made(&r).into_iter().map(|(index, _)| index).collect();
+        assert_eq!(taken, [1, 4, 5]);
+        let logged = logged(r.commands(), &mut FirstDispatches::new());
+        assert_eq!(logged.last().map(|d| d.index), Some(8));
     }
 }
