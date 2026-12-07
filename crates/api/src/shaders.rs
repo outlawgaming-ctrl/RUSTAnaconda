@@ -1138,6 +1138,8 @@ fn export_format(format: u32) -> Option<ColourFormat> {
         10 | 24 | 26 | 28 | 29 | 34 | 49 | 54 | 61 | 65 | 86 | 87 | 91 => ColourFormat::Abgr16Float,
         // R16_UNORM, unblended as AMD's drivers export it.
         56 => ColourFormat::Abgr16Unorm,
+        // R16_UINT, R8_UINT: 8-bit integers too are exported as 16-bit.
+        INTEGER_R16 | INTEGER_R8 => ColourFormat::Abgr16Uint,
         _ => return None,
     })
 }
@@ -1146,13 +1148,16 @@ fn export_format(format: u32) -> Option<ColourFormat> {
 const INTEGER_ABGR32: u32 = 3;
 /// DXGI's R32_UINT (run 204: 300 pipelines).
 const INTEGER_R32: u32 = 42;
+/// DXGI's R16_UINT and R8_UINT.
+const INTEGER_R16: u32 = 57;
+const INTEGER_R8: u32 = 62;
 
 /// Bit `n` set for each target `n` of the DXGI `targets` that is an
 /// integer format: its pixel entry hands it the export's bits.
 fn integer_targets(targets: &[u32]) -> u8 {
     (0u8..8)
         .zip(targets)
-        .filter(|(_, &f)| f == INTEGER_ABGR32 || f == INTEGER_R32)
+        .filter(|(_, f)| [INTEGER_ABGR32, INTEGER_R32, INTEGER_R16, INTEGER_R8].contains(f))
         .fold(0, |mask, (n, _)| mask | 1 << n)
 }
 
@@ -1439,6 +1444,8 @@ pub(crate) mod tests {
         );
         assert_eq!(export_format(87), Some(ColourFormat::Abgr16Float));
         assert_eq!(export_format(56), Some(ColourFormat::Abgr16Unorm));
+        assert_eq!(export_format(62), Some(ColourFormat::Abgr16Uint));
+        assert_eq!(integer_targets(&[57, 56, 62]), 0b101);
         assert_eq!(export_format(INTEGER_R32), Some(ColourFormat::R32));
         assert_eq!(
             integer_targets(&[28, INTEGER_R32, 2, INTEGER_ABGR32]),

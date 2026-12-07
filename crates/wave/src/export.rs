@@ -145,10 +145,13 @@ pub enum ColourFormat {
     /// `SPI_SHADER_UNORM16_ABGR`, compressed as [`ColourFormat::Abgr16Float`]
     /// is, each channel an unsigned 16-bit fraction of 65535.
     Abgr16Unorm,
+    /// `SPI_SHADER_UINT16_ABGR`, compressed as [`ColourFormat::Abgr16Float`]
+    /// is, each channel an unsigned 16-bit integer handed on as its bits.
+    Abgr16Uint,
 }
 
 impl ColourFormat {
-    /// The format a field value names; the 16-bit integer and signed
+    /// The format a field value names; the 16-bit signed integer and signed
     /// normalised formats, and a target that takes no export (`SPI_SHADER_ZERO`), are
     /// refused until a shader is seen to use them.
     pub fn of(field: u32) -> Result<ColourFormat, Refusal> {
@@ -158,6 +161,7 @@ impl ColourFormat {
             3 => Ok(ColourFormat::Ar32),
             4 => Ok(ColourFormat::Abgr16Float),
             5 => Ok(ColourFormat::Abgr16Unorm),
+            7 => Ok(ColourFormat::Abgr16Uint),
             9 => Ok(ColourFormat::Abgr32),
             _ => Err(FORMAT),
         }
@@ -172,6 +176,7 @@ impl ColourFormat {
             ColourFormat::Ar32 => 3,
             ColourFormat::Abgr16Float => 4,
             ColourFormat::Abgr16Unorm => 5,
+            ColourFormat::Abgr16Uint => 7,
             ColourFormat::Abgr32 => 9,
         }
     }
@@ -184,7 +189,7 @@ impl ColourFormat {
             ColourFormat::Gr32 => [Some(0), Some(1), None, None],
             ColourFormat::Ar32 => [Some(0), Some(ALPHA), None, None],
             ColourFormat::Abgr32 => [Some(0), Some(1), Some(2), Some(ALPHA)],
-            ColourFormat::Abgr16Float | ColourFormat::Abgr16Unorm => {
+            ColourFormat::Abgr16Float | ColourFormat::Abgr16Unorm | ColourFormat::Abgr16Uint => {
                 [Some(0), Some(0), Some(2), Some(2)]
             }
         }
@@ -251,10 +256,11 @@ fn colour(exported: &Exported, lane: usize, format: ColourFormat) -> Result<Outp
     let how = exported.how;
     let compressed = matches!(
         format,
-        ColourFormat::Abgr16Float | ColourFormat::Abgr16Unorm
+        ColourFormat::Abgr16Float | ColourFormat::Abgr16Unorm | ColourFormat::Abgr16Uint
     );
     let single = |half: u32| match format {
         ColourFormat::Abgr16Unorm => (half as f32 / f32::from(u16::MAX)).to_bits(),
+        ColourFormat::Abgr16Uint => half,
         _ => half_to_single(half as u16),
     };
     let channels = format.channels();
