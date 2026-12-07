@@ -21,7 +21,7 @@ use anaconda_harness::require_gpu;
 use anaconda_measure::HatchTally;
 use anaconda_shader::{
     lower, lower_lane, lower_lane_fetching, ColourTarget, Launch, Linkage, Lowered, PixelLaunch,
-    Region, Slot, ENTRY, MEMORY1_REGISTER, PIXEL_PROFILE, PROFILE, VERTEX_PROFILE,
+    Region, Slot, ENTRY, PIXEL_PROFILE, PROFILE, VERTEX_PROFILE,
 };
 use anaconda_wave::export::ColourFormat;
 use anaconda_wave::Wave64;
@@ -33,29 +33,23 @@ use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandAllocator, ID3D12Device, ID3D12GraphicsCommandList, ID3D12PipelineState,
-    ID3D12Resource, ID3D12RootSignature, D3D12_COMMAND_LIST_TYPE_DIRECT,
-    D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
-    D3D12_HEAP_TYPE_UPLOAD, D3D12_RANGE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
-    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-    D3D12_ROOT_DESCRIPTOR, D3D12_ROOT_PARAMETER, D3D12_ROOT_PARAMETER_0,
-    D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_ROOT_SIGNATURE_DESC,
-    D3D12_ROOT_SIGNATURE_FLAG_NONE, D3D12_SHADER_BYTECODE, D3D12_SHADER_VISIBILITY_ALL,
+    ID3D12Resource, ID3D12RootSignature, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_TYPE_DEFAULT,
+    D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_RANGE,
+    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_GENERIC_READ,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
 };
 
 /// Bytes in a dword.
 const DWORD: usize = 4;
-/// The root parameters of the shader's bindings: `waves` (u0), `memory`
-/// (t0) and `launch` (t1); a table of the sampled image (t2), which a
-/// program that samples declares and reads only while the launch block's
-/// image header says it is bound, which no wave-form test does; and
-/// `memory1` (t3).
-const WAVES: u32 = 0;
-const MEMORY: u32 = 1;
-const LAUNCH: u32 = 2;
-/// `memory1`, after the image's table; bound to `memory` again when a test
-/// gives no second region (its header's count is 0).
-const MEMORY1: u32 = 4;
+// The root parameters of the shader's bindings, the run's; no wave-form
+// test binds the sampled image's table, and `memory1` is bound to
+// `memory` again when a test gives no second region (its header's count
+// is 0).
+use anaconda_d3d12::gpu::draw::{
+    COMPUTE_LAUNCH_ROOT as LAUNCH, COMPUTE_MEMORY1_ROOT as MEMORY1, COMPUTE_MEMORY_ROOT as MEMORY,
+    COMPUTE_WAVES_ROOT as WAVES,
+};
 
 /// Held by each test while it uses WARP. Bind it before the context, so
 /// that it is released last.
@@ -326,40 +320,10 @@ fn report(times: &[Timed]) {
     }
 }
 
-/// The root signature of a lowered shader: `waves`, a UAV, and `memory`
-/// and `launch`, SRVs, all in the root, then the image's table.
+/// The root signature of a lowered shader: the run's
+/// (`anaconda_d3d12::gpu::draw::compute_root_signature`).
 fn root_signature(gpu: &GpuContext) -> ID3D12RootSignature {
-    let parameter = |kind, register| D3D12_ROOT_PARAMETER {
-        ParameterType: kind,
-        Anonymous: D3D12_ROOT_PARAMETER_0 {
-            Descriptor: D3D12_ROOT_DESCRIPTOR {
-                ShaderRegister: register,
-                RegisterSpace: 0,
-            },
-        },
-        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-    };
-    let range = anaconda_d3d12::gpu::draw::image_range();
-    let mut image = anaconda_d3d12::gpu::draw::image_table(&range);
-    image.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    // In the order of WAVES, MEMORY and LAUNCH, then the image, then
-    // MEMORY1.
-    let parameters = [
-        parameter(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
-        parameter(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
-        parameter(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
-        image,
-        parameter(D3D12_ROOT_PARAMETER_TYPE_SRV, MEMORY1_REGISTER.into()),
-    ];
-    let desc = D3D12_ROOT_SIGNATURE_DESC {
-        NumParameters: parameters.len() as u32,
-        pParameters: parameters.as_ptr(),
-        NumStaticSamplers: 0,
-        pStaticSamplers: std::ptr::null(),
-        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
-    };
-    anaconda_d3d12::gpu::draw::created_root_signature(gpu.device(), &desc, "root signature")
-        .unwrap()
+    anaconda_d3d12::gpu::draw::compute_root_signature(gpu.device()).unwrap()
 }
 
 /// `hlsl` compiled for `profile` the way the run compiles its draw
@@ -369,20 +333,14 @@ fn compile(hlsl: &str, profile: &str) -> Result<ID3DBlob, String> {
     anaconda_d3d12::gpu::draw::compile(hlsl, ENTRY, profile)
 }
 
-/// Compiled compute `code` as a pipeline.
+/// Compiled compute `code` as a pipeline, as the run makes a mesh
+/// pipeline's (`anaconda_d3d12::gpu::draw::compute_pipeline`).
 fn pipeline(gpu: &GpuContext, root: &ID3D12RootSignature, code: &ID3DBlob) -> ID3D12PipelineState {
-    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-        // A borrowed pointer: not released when desc drops.
-        pRootSignature: unsafe { std::mem::transmute_copy(root) },
-        CS: D3D12_SHADER_BYTECODE {
-            // SAFETY: the blob lives until the pipeline is made.
-            pShaderBytecode: unsafe { code.GetBufferPointer() },
-            BytecodeLength: unsafe { code.GetBufferSize() },
-        },
-        ..Default::default()
+    // SAFETY: the blob's bytes live as long as it.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize())
     };
-    // SAFETY: desc and what it points to outlive the call.
-    unsafe { gpu.device().CreateComputePipelineState(&desc) }.unwrap()
+    anaconda_d3d12::gpu::draw::compute_pipeline(gpu.device(), root, bytes).unwrap()
 }
 
 /// Runs a lowered shader's compiled `code` on the `waves` waves of
