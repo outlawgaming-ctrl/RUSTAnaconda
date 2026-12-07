@@ -684,12 +684,15 @@ static const uint PERM_SIGNS = 8u;
 // names, a copy of the sign of an odd one, or a constant.
 uint permuted_byte(uint a, uint b, uint selector)
 {
-    // Every case is computed and one chosen, with no branch: the same
-    // cases as an if/else chain, inlined into the unrolled loop below, gave
-    // some lanes a different byte from the interpreter on WARP.
+    // Every case is computed and one chosen, and the sign bits are named by
+    // fixed masks, with no shift by a computed count: the if/else chain,
+    // and then the same cases with a shift by (odd & 3) * 8 + 7, each gave
+    // some lanes the sign of the wrong byte on WARP.
     uint plain = ((selector < 4u ? b : a) >> ((selector & 3u) * 8u)) & 0xffu;
-    uint odd = (selector & 3u) * 2u + 1u;
-    uint sign = (((odd < 4u ? b : a) >> ((odd & 3u) * 8u + 7u)) & 1u) * 0xffu;
+    // Selectors 8 to 11: bit 1 picks the source, bit 0 the byte (1 or 3).
+    uint signs = (selector & 2u) != 0u ? a : b;
+    uint sign_bit = (selector & 1u) != 0u ? 0x80000000u : 0x8000u;
+    uint sign = (signs & sign_bit) != 0u ? 0xffu : 0u;
     uint low = selector >= PERM_SIGNS ? sign : plain;
     uint constant = selector == PERM_ZERO ? 0u : low;
     return selector >= PERM_ONES ? 0xffu : constant;
