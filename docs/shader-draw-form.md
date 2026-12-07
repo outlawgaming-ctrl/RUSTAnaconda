@@ -816,7 +816,7 @@ still not served until its call site is read (§9.2 item 1). From slot 32 to
 | list 22 | `RSSetScissorRects` | **settled by run 62**: `(u32 count, *const RECT)` | Served; call site read in run 63. |
 | list 23 | `OMSetBlendFactor` | **settled by run 62**: `(*const [f32; 4])` | Served; call site read in run 63. |
 | list 24 | `OMSetStencilRef` | weak (the logged value fits any method); run 62 still saw only one value; run 68 read the call site: one u32 from title state, not proven, its layout is not known; run 92 read it as the pre-draw flush's stencil state, 0 in every logged call | Served for 0 (first-draw PR N). A nonzero call, or the console packet it stands in for. |
-| list 25 | `SetPipelineState` | **settled by run 62**: `(pipeline object)` | Served; call site read in run 63. Whether run 42's inline pipeline bytes repeat this bind. Run 88 read the call site that binds a compute pipeline (2 logged calls of that form among the method's 15): the pipeline object now records that the description form (compute only) made it, so that bind is served as a graphics unbind (`NoPipeline`) and no longer marks the list; a later draw is refused for no pipeline, and the dispatch after it stays refused as compute. A stream pipeline with no description number stays unserved. |
+| list 25 | `SetPipelineState` | **settled by run 62**: `(pipeline object)` | Served; call site read in run 63. Whether run 42's inline pipeline bytes repeat this bind. Run 88 read the call site that binds a compute pipeline (2 logged calls of that form among the method's 15): the pipeline object now records that the description form (compute only) made it, so that bind is served as a graphics unbind and no longer marks the list (`ComputePipeline` with its program's number since §12.4 step 7, `NoPipeline` when its code was not read); a later draw is refused for no pipeline, and the dispatch after it stays refused as compute. A stream pipeline with no description number stays unserved. |
 | list 32 | PC 28 `SetDescriptorHeaps` | **settled by run 62**: `(u32 count, *const *heap)`; **proven by run 68 call site** | Served. |
 | list 33 | PC 29 `SetComputeRootSignature` | **settled by run 62**: `(root signature object)`; **proven by run 68 call site** | Served. No dispatch is served, so nothing reads it yet. |
 | list 34 | PC 30 `SetGraphicsRootSignature` | **settled by run 62**: `(root signature object)`; **proven by run 68 call site** | Served. |
@@ -926,15 +926,18 @@ and no list field set, so no command copies fields.
   payloads. A variant is added once a run settles its method's signature on
   the trace side (§9.3); serving it still waits for the call site (§9.2
   item 1). `Bound` folds commands into the draw state (pipeline,
-  viewport, scissor, root arguments, targets, topology) and the compute
-  root tables. A root parameter index holds the last table or view bound
-  there, and a different root signature drops its root arguments. It is
+  viewport, scissor, root arguments, targets, topology), the compute
+  root tables and constants and the bound compute program. A root
+  parameter index holds the last table or view bound there, and a
+  different root signature drops its root arguments. It is
   the only state fold, and replay uses it. The pipeline command carries whether the
   host carries its state, set by the api side from the description at bind.
   `NoPipeline` records slot 25 called with a pipeline that has no
   description number, or with no pipeline object: the call stays unserved
-  (a compute pipeline is the one exception, served as this unbind; a mesh
-  pipeline is served as `MeshPipeline`, §12), and the
+  (a compute pipeline whose code was not read is the one exception,
+  served as this unbind; one whose code was read is served as
+  `ComputePipeline`, §12.4 step 7; a mesh pipeline is served as
+  `MeshPipeline`, §12), and the
   fold unbinds, so no draw after it uses the pipeline bound before.
   `draw_refusal` names why a draw cannot be made: no pipeline, no graphics
   root signature, no targets, a start vertex other than 0, more than one
@@ -1344,8 +1347,9 @@ Runs happen on the owner's machine, and their logs stay out of git.
    each description once in `DRAWS`, beside the entries it shares, and its
    number is its place there. A stream with no draw entries gets no number.
    The pipeline object is typed and keeps that number; a compute pipeline
-   keeps none. Proof: compiled and unit tested. Not run in the game, and
-   memory for each pipeline is not measured yet.
+   keeps none (it keeps its program's number since §12.4 step 7). Proof:
+   compiled and unit tested. Not run in the game, and memory for each
+   pipeline is not measured yet.
 4. **Recording types (built).** `anaconda_memory::list` holds `Command`,
    `Span`, `Recording`, `Bound` and `draw_refusal`. `Command` has one
    variant for each slot run 62 settled: 21, 22, 23, 25, 32, 33, 34, 36,
@@ -2400,3 +2404,33 @@ compute, and drawn from what the waves exported.
    dispatch's groups as the direct one's, type-checked for a Windows target
    and left to Windows CI. Not run in the game; the read's cost (run 219:
    about 17,000 a second) not measured.
+7. Built, as evidence only: the compute passes that write the indirect
+   counts are not in any run's evidence yet, so a run first shows them.
+   Each distinct compute program gets a number when a pipeline is made of
+   it (`[shader] compute program N: ... bytes at ...`, a line of its own
+   beside the compute shader line), and its slot 25 bind records
+   `Command::ComputePipeline(N)` in place of `NoPipeline` (still
+   `NoPipeline` when its code was not read). It unbinds the graphics
+   pipeline as before, and any graphics bind unbinds it. `Bound` also
+   folds the compute root constants (slot 39) and the bound program.
+   Replay shows each dispatch it refuses as `Compute` to the host
+   (`Host::refused_dispatch`), which logs each program's first eight
+   (`DISPATCHES_LOGGED_EACH`): program, root signature, direct groups or
+   indirect buffer and offset, tables and constants. The replayer's
+   running totals gain a dispatches line, with `Marked` split by the list
+   slot of the mark (`MARKED_DISPATCHES`), as draws have. The queue logs
+   the first 32 indirect compute dispatch arguments as it does the mesh
+   ones. A GPU-written buffer keeps which way it was marked (a buffer
+   barrier with unordered access, a copy from a marked buffer, or both);
+   the first mark each way is logged (64 a run), and so is the way on
+   each logged indirect argument. List slots 41, 43 and 45, read by their
+   place as the compute root CBV, SRV and UAV setters (PC slots 37, 39
+   and 41) and not proven by a call site, log their first 16 calls; they
+   are not served, so a call marks its list and the dispatches after it
+   count by its slot. Every dispatch is still refused, with the same
+   counts. Proof: compiled and unit tested (the bind, the fold, the
+   dispatch shown to the host and its line, the per-program cap, the
+   marked-slot count seen failing with its step removed, the program
+   numbering, both marks), and clippy-clean for a Windows target; the
+   replayer's log lines build only for Windows and were not run. Not run
+   in the game.

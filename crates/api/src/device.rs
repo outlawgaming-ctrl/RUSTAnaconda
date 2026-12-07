@@ -48,7 +48,7 @@ use anaconda_pipeline::root_signature::RootLayout;
 use anaconda_texture::format::texel;
 use anaconda_texture::{Description, Layout, Rows, Tiles, DESCRIPTION_BYTES};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -555,20 +555,63 @@ struct Resource {
     title: bool,
     /// A buffer barrier gave it unordered access, or a list copy from such
     /// a buffer landed in it: the title's GPU may write it
-    /// (docs/shader-draw-form.md §12.4 step 6). Only ever set: the object
-    /// is leaked and shared by the title's threads.
-    gpu_written: AtomicBool,
+    /// (docs/shader-draw-form.md §12.4 step 6). The [`WrittenBy`] bits of
+    /// each way it was marked. Only ever set: the object is leaked and
+    /// shared by the title's threads.
+    gpu_written: AtomicU8,
 }
 
+/// Why a buffer is taken as one the title's GPU may write: a bit each in
+/// [`Resource::gpu_written`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum WrittenBy {
+    /// A buffer barrier record gave it unordered access.
+    Barrier = 1,
+    /// A list copy from a buffer the title's GPU may write landed in it.
+    Copy = 2,
+}
+
+/// Buffers logged when first marked one way or the other, from the start
+/// of a run: which of the GPU-written buffers a barrier marks and which a
+/// copy (docs/shader-draw-form.md §12.4 step 7).
+const MARKS_LOGGED: u32 = 64;
+/// Marks logged so far, up to [`MARKS_LOGGED`].
+static MARKS: AtomicU32 = AtomicU32::new(0);
+
 impl Resource {
-    /// Notes that the title's GPU may write it, for the rest of the run.
-    fn mark_gpu_written(&self) {
-        self.gpu_written.store(true, Ordering::Relaxed);
+    /// Notes that the title's GPU may write it, for the rest of the run,
+    /// and why; the first time for each reason, logs it under its cap.
+    fn mark_gpu_written(&self, by: WrittenBy) {
+        let before = self.gpu_written.fetch_or(by as u8, Ordering::Relaxed);
+        if before & by as u8 == 0 && trace::take(&MARKS, MARKS_LOGGED) {
+            eprintln!(
+                "[graphics] frame {}: buffer at {:#x} marked GPU-written by {by:?}",
+                trace::frame(),
+                self.address
+            );
+        }
     }
 
     /// Whether the title's GPU may write it.
     fn gpu_written(&self) -> bool {
-        self.gpu_written.load(Ordering::Relaxed)
+        self.gpu_written.load(Ordering::Relaxed) != 0
+    }
+
+    /// The ways it was marked GPU-written, as a log names them: `none`,
+    /// `Barrier`, `Copy` or both.
+    fn written_by(&self) -> String {
+        let bits = self.gpu_written.load(Ordering::Relaxed);
+        let ways: Vec<_> = [WrittenBy::Barrier, WrittenBy::Copy]
+            .into_iter()
+            .filter(|&by| bits & by as u8 != 0)
+            .map(|by| format!("{by:?}"))
+            .collect();
+        if ways.is_empty() {
+            "none".to_string()
+        } else {
+            ways.join(" and ")
+        }
     }
 }
 
@@ -601,7 +644,7 @@ extern "win64" fn create_resource_at_address(
         address,
         desc: bytes(desc).unwrap_or([0; RESOURCE_DESC_BYTES]),
         title: true,
-        gpu_written: AtomicBool::new(false),
+        gpu_written: AtomicU8::new(0),
     }));
     // SAFETY: the title's out-pointer, not null.
     unsafe { *out = (resource as *const Resource).cast() };
@@ -731,7 +774,7 @@ fn committed(
         address,
         desc: bytes(desc).unwrap_or([0; RESOURCE_DESC_BYTES]),
         title: false,
-        gpu_written: AtomicBool::new(false),
+        gpu_written: AtomicU8::new(0),
     }));
     // SAFETY: the title's out-pointer, not null.
     unsafe { *out = (resource as *const Resource).cast() };
@@ -1026,6 +1069,9 @@ struct Pipeline {
     description: Option<anaconda_memory::list::Pipeline>,
     /// Made by the description form, which makes only compute pipelines.
     compute: bool,
+    /// A compute pipeline's program number (`shaders::of_compute`), which
+    /// its bind records; `None` when its code was not read.
+    program: Option<usize>,
     /// Its stream holds the console's primitive shader record: a mesh
     /// pipeline, drawn by mesh dispatches (docs/shader-draw-form.md §12).
     mesh: bool,
@@ -1033,7 +1079,7 @@ struct Pipeline {
 
 /// The console's pipeline-state creation from a description `(desc, 0, 0,
 /// riid, out)`: a typed pipeline that names its methods, with no description
-/// number since it is compute.
+/// number since it is compute, and its program's number.
 // shortcut: no host pipeline is built, counted; the console shaders need the
 // translator first (step 5), then this builds one (step 4).
 extern "win64" fn create_pipeline_state(
@@ -1044,14 +1090,17 @@ extern "win64" fn create_pipeline_state(
     iid: *const [u8; 16],
     out: *mut *const c_void,
 ) -> u32 {
-    if let Some(desc) = bytes(desc) {
-        eprintln!("[shader] {}", shaders::of_compute(&desc));
-    }
+    let program = bytes(desc).and_then(|desc| {
+        let (line, program) = shaders::of_compute(&desc);
+        eprintln!("[shader] {line}");
+        program
+    });
     let detail = format!("from description {:02x?}", bytes(desc));
     made_as(PIPELINE_KIND, iid, detail, out, |object| Pipeline {
         object,
         description: None,
         compute: true,
+        program,
         mesh: false,
     })
 }
@@ -1080,6 +1129,7 @@ extern "win64" fn create_pipeline_state_stream(
         object,
         description,
         compute: false,
+        program: None,
         mesh,
     })
 }

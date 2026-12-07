@@ -77,10 +77,27 @@ const COPY_SOURCE_BYTES: u64 = 128;
 /// The list method whose callers the provers asked for (§9.2 evidence).
 pub(super) const LIST_62: usize = 62;
 
+/// The list methods read as the compute root views by their place: PC
+/// `SetComputeRootConstantBufferView`, `ShaderResourceView` and
+/// `UnorderedAccessView` (PC slots 37, 39 and 41), four slots on as the
+/// served slots 32 to 48 are. None is served, so a call marks its list,
+/// and the dispatches after it count by its slot (docs/shader-draw-form.md
+/// §12.4 step 7). Not proven by a call site.
+const COMPUTE_ROOT_VIEW_LIKE: [usize; 3] = [41, 43, 45];
+
+/// Calls of each compute root view logged from the start of a run.
+const COMPUTE_ROOT_VIEWS_LOGGED: u32 = 16;
+
 /// List methods logged in full past the first [`LOGGED`] calls, with
-/// how many calls of each: every copy up to a cap, and slot 62's first
-/// calls.
-const LIST_EVIDENCE: [(usize, u32); 2] = [(COPY_LIKE, 64), (LIST_62, 16)];
+/// how many calls of each: every copy up to a cap, slot 62's first calls
+/// and the compute root views' first calls.
+const LIST_EVIDENCE: [(usize, u32); 5] = [
+    (COPY_LIKE, 64),
+    (LIST_62, 16),
+    (COMPUTE_ROOT_VIEW_LIKE[0], COMPUTE_ROOT_VIEWS_LOGGED),
+    (COMPUTE_ROOT_VIEW_LIKE[1], COMPUTE_ROOT_VIEWS_LOGGED),
+    (COMPUTE_ROOT_VIEW_LIKE[2], COMPUTE_ROOT_VIEWS_LOGGED),
+];
 
 /// Calls of slot 20 with a value it does not serve logged from any frame,
 /// and slot 12 or 13 draws logged after such a value on the same list.

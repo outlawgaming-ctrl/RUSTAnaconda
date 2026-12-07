@@ -56,7 +56,7 @@ use super::{
 use crate::shaders::{title_bytes, title_write};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::replay::{indirect_groups, Executed, Unresolved};
-use anaconda_memory::list::Recording;
+use anaconda_memory::list::{Command, Recording};
 use anaconda_memory::GpuMemory;
 use anaconda_native::{with_run, RunContext};
 use std::ffi::c_void;
@@ -212,6 +212,16 @@ fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Exec
     // After the copies, which may write a count.
     for recorded in &mut locked {
         read_mesh_groups(recorded);
+    }
+    let dispatch_indirects = locked
+        .iter()
+        .flat_map(|r| r.commands())
+        .filter_map(|c| match *c {
+            Command::DispatchIndirect { arguments, offset } => Some((arguments, offset)),
+            _ => None,
+        });
+    for (arguments, offset) in dispatch_indirects {
+        list::log_dispatch_argument(arguments, offset);
     }
     let recordings: Vec<&Recording> = locked.iter().map(|recorded| &***recorded).collect();
     // shortcut: lists run on the CPU's view in submit order and cannot
@@ -546,7 +556,7 @@ mod tests {
         // A buffer the title's GPU may write is refused, whatever it holds.
         super::super::view::host_resource(arguments)
             .unwrap()
-            .mark_gpu_written();
+            .mark_gpu_written(super::super::WrittenBy::Barrier);
         let gpu = Fake::default();
         hand_over(&gpu, &[l], &HatchTally::new());
         assert_eq!(

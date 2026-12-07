@@ -17,7 +17,12 @@
 //! mark lasts to the list's reset, since the dropped call may have set
 //! state any later draw depends on.
 //!
-//! A dispatch is refused: nothing replays compute work yet. A mesh
+//! A dispatch is refused: nothing replays compute work yet. Each one
+//! refused as [`Unresolved::Compute`] is shown to the host first, with the
+//! compute program and root arguments bound for it ([`Dispatch`],
+//! [`Host::refused_dispatch`]), as evidence of the title's compute work;
+//! one refused after a mark counts in [`MARKED_DISPATCHES`] by the mark's
+//! slot (docs/shader-draw-form.md §12.4 step 7). A mesh
 //! dispatch (slot 129) of `(n, 1, 1)` groups under a mesh pipeline whose
 //! entries were made is handed to the host as a [`MeshDraw`]: what a draw
 //! binds ([`Bindings`], decoded as a draw's is) and its groups
@@ -91,6 +96,7 @@ use super::{
 };
 use anaconda_pipeline::{TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The lowest viewport origin D3D12 takes (`D3D12_VIEWPORT_BOUNDS_MIN`).
@@ -331,6 +337,18 @@ pub const MARKED_SLOTS: usize = 256;
 /// Draws refused as [`Unresolved::Marked`] in this process, by the list
 /// slot of the mark: which unrecorded list method drops the most draws.
 pub static MARKED_REFUSED: [AtomicU64; MARKED_SLOTS] = [const { AtomicU64::new(0) }; MARKED_SLOTS];
+
+/// Dispatches refused as [`Unresolved::Marked`] in this process, by the
+/// list slot of the mark, as [`MARKED_REFUSED`] counts draws: which
+/// unrecorded list method drops the most compute work.
+pub static MARKED_DISPATCHES: [AtomicU64; MARKED_SLOTS] =
+    [const { AtomicU64::new(0) }; MARKED_SLOTS];
+
+/// Counts one refusal after a mark at list `slot` in `counts`: a slot
+/// past the last entry counts in the last.
+fn count_marked(counts: &[AtomicU64; MARKED_SLOTS], slot: usize) {
+    counts[slot.min(MARKED_SLOTS - 1)].fetch_add(1, Ordering::Relaxed);
+}
 
 /// [`Unresolved::State`], counting `why` in [`STATE_REFUSED`].
 fn state_refused(why: Refusal) -> Unresolved {
@@ -686,6 +704,110 @@ pub struct Made {
     pub mesh_indirect_assumed: bool,
 }
 
+/// Where a dispatch's group counts come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Groups {
+    /// Slot 14's x, y and z.
+    Direct([u32; 3]),
+    /// Slot 61's: at `offset` in the `arguments` buffer resource, which
+    /// the title's GPU may write before the list runs.
+    Indirect { arguments: u64, offset: u64 },
+}
+
+/// A compute dispatch replay refused as [`Unresolved::Compute`], with the
+/// state its list bound for it: evidence of the title's compute work for a
+/// [`Host`] to log (docs/shader-draw-form.md §12.4 step 7). Nothing in it
+/// is checked; it borrows the fold, so a host that logs nothing pays
+/// nothing.
+#[derive(Clone, Copy, Debug)]
+pub struct Dispatch<'a> {
+    /// Its group counts.
+    pub groups: Groups,
+    /// What its list bound before it: the compute program, root signature,
+    /// tables and constants.
+    pub bound: &'a Bound,
+    /// Why it was refused: [`Unresolved::Compute`], or
+    /// [`Unresolved::Marked`] after an unserved call in its list.
+    pub why: Unresolved,
+    recording: &'a Recording,
+}
+
+impl Dispatch<'_> {
+    /// The bound compute program's number, `None` when the last slot 25
+    /// call bound no compute pipeline with one.
+    pub fn program(&self) -> Option<usize> {
+        self.bound.compute_program
+    }
+
+    /// The compute root constants bound, by root parameter index: the last
+    /// slot 39 call's dwords at each, `None` for a span the recording does
+    /// not hold.
+    pub fn constants(&self) -> impl Iterator<Item = (u32, Option<Vec<u32>>)> + '_ {
+        self.bound.compute_constants.iter().map(|(&index, &span)| {
+            let bytes = self.recording.bytes(span);
+            let dwords = bytes.map(|b| b.chunks_exact(WORD_BYTES).map(|w| u32_at(w, 0)).collect());
+            (index, dwords)
+        })
+    }
+}
+
+/// `value` as hex, or `none`.
+fn hex_or_none(value: Option<impl fmt::LowerHex>) -> String {
+    value.map_or("none".to_string(), |v| format!("{v:#x}"))
+}
+
+impl fmt::Display for Dispatch<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let program = self.program().map_or("none".to_string(), |p| p.to_string());
+        let signature = hex_or_none(self.bound.compute_root_signature);
+        write!(f, "program {program}, root signature {signature}, ")?;
+        match self.groups {
+            Groups::Direct(groups) => write!(f, "groups {groups:?}")?,
+            Groups::Indirect { arguments, offset } => {
+                write!(f, "indirect from {arguments:#x} at {offset:#x}")?
+            }
+        }
+        let tables = self.bound.compute_tables.iter();
+        let tables: Vec<_> = tables.map(|(i, h)| format!("{i}: {h:#x}")).collect();
+        let constants: Vec<_> = self
+            .constants()
+            .map(|(i, dwords)| match dwords {
+                Some(dwords) => {
+                    let dwords: Vec<_> = dwords.iter().map(|d| format!("{d:#x}")).collect();
+                    format!("{i}: [{}]", dwords.join(", "))
+                }
+                None => format!("{i}: unread"),
+            })
+            .collect();
+        write!(
+            f,
+            ", tables {{{}}}, constants {{{}}}",
+            tables.join(", "),
+            constants.join(", ")
+        )
+    }
+}
+
+/// Dispatches logged of each compute program, and of none bound: enough
+/// to see a pass's group counts and root arguments change between frames.
+pub const DISPATCHES_LOGGED_EACH: u32 = 8;
+
+/// How many dispatches of each compute program a host logged, so that it
+/// logs each program's first [`DISPATCHES_LOGGED_EACH`] and no more.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FirstDispatches(BTreeMap<Option<usize>, u32>);
+
+impl FirstDispatches {
+    /// Whether `dispatch` is one of its program's first; counted when it
+    /// is.
+    pub fn take(&mut self, dispatch: &Dispatch) -> bool {
+        let logged = self.0.entry(dispatch.program()).or_default();
+        let first = *logged < DISPATCHES_LOGGED_EACH;
+        *logged += u32::from(first);
+        first
+    }
+}
+
 /// What makes decoded draws, clears and barriers on a GPU, or says why not.
 pub trait Host {
     /// Makes `draw`.
@@ -698,6 +820,9 @@ pub trait Host {
     fn barrier(&mut self, barrier: &Barrier) -> Result<(), Unresolved>;
     /// Makes `clear`.
     fn clear_depth_stencil(&mut self, clear: &DepthStencilClear) -> Result<(), Unresolved>;
+    /// Sees `dispatch`, which replay refuses as [`Unresolved::Compute`]:
+    /// a host may log it. Nothing replays compute work yet.
+    fn refused_dispatch(&mut self, _dispatch: &Dispatch) {}
 }
 
 /// The host of a GPU that replays nothing: every call is refused for
@@ -785,8 +910,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                 | Command::DispatchMeshIndirect { .. }
                     if marked =>
                 {
-                    let slot = mark.map_or(0, |slot| slot.min(MARKED_SLOTS - 1));
-                    MARKED_REFUSED[slot].fetch_add(1, Ordering::Relaxed);
+                    count_marked(&MARKED_REFUSED, mark.unwrap_or(0));
                     executed.draws_refused.add(Unresolved::Marked)
                 }
                 // A mesh dispatch draws: it is counted with the draws.
@@ -811,8 +935,17 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                 Command::ClearRenderTarget { .. } | Command::ClearDepthStencil { .. } if marked => {
                     executed.clears_refused.add(Unresolved::Marked)
                 }
-                Command::Dispatch { .. } | Command::DispatchIndirect { .. } if marked => {
-                    executed.dispatches_refused.add(Unresolved::Marked)
+                Command::Dispatch { x, y, z } if marked => {
+                    count_marked(&MARKED_DISPATCHES, mark.unwrap_or(0));
+                    let groups = Groups::Direct([x, y, z]);
+                    let why = Unresolved::Marked;
+                    refuse_dispatch(recording, &bound, groups, why, host, &mut executed)
+                }
+                Command::DispatchIndirect { arguments, offset } if marked => {
+                    count_marked(&MARKED_DISPATCHES, mark.unwrap_or(0));
+                    let groups = Groups::Indirect { arguments, offset };
+                    let why = Unresolved::Marked;
+                    refuse_dispatch(recording, &bound, groups, why, host, &mut executed)
                 }
                 Command::Draw {
                     vertices,
@@ -873,8 +1006,15 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                     Ok(()) => executed.clears_made += 1,
                     Err(why) => executed.clears_refused.add(why),
                 },
-                Command::Dispatch { .. } | Command::DispatchIndirect { .. } => {
-                    executed.dispatches_refused.add(Unresolved::Compute)
+                Command::Dispatch { x, y, z } => {
+                    let groups = Groups::Direct([x, y, z]);
+                    let why = Unresolved::Compute;
+                    refuse_dispatch(recording, &bound, groups, why, host, &mut executed)
+                }
+                Command::DispatchIndirect { arguments, offset } => {
+                    let groups = Groups::Indirect { arguments, offset };
+                    let why = Unresolved::Compute;
+                    refuse_dispatch(recording, &bound, groups, why, host, &mut executed)
                 }
                 Command::Barrier(span) => {
                     apply_barriers(recording, span, host, stale, &mut executed)
@@ -886,6 +1026,26 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
         }
     }
     executed
+}
+
+/// Shows `host` the dispatch of `groups` with the state `bound` holds in
+/// `recording`, then counts it refused as `why`. A marked dispatch is
+/// shown too: the work after an unserved call is what the evidence needs.
+fn refuse_dispatch(
+    recording: &Recording,
+    bound: &Bound,
+    groups: Groups,
+    why: Unresolved,
+    host: &mut dyn Host,
+    executed: &mut Executed,
+) {
+    host.refused_dispatch(&Dispatch {
+        groups,
+        bound,
+        why,
+        recording,
+    });
+    executed.dispatches_refused.add(why)
 }
 
 /// The mesh draw of `groups` the host made with the state `bound` holds in
@@ -1490,6 +1650,8 @@ mod tests {
         clears: Vec<Clear>,
         stencil_clears: Vec<DepthStencilClear>,
         barriers: Vec<Barrier>,
+        /// Each refused dispatch it was shown, as a host logs it.
+        dispatches: Vec<String>,
         /// Every call, in order: "draw", "mesh", "clear" or "barrier".
         calls: Vec<&'static str>,
         draw_answers: Vec<Result<Made, Unresolved>>,
@@ -1533,6 +1695,10 @@ mod tests {
             self.barriers.push(*barrier);
             let next = self.barriers.len() - 1;
             self.barrier_answers.get(next).copied().unwrap_or(Ok(()))
+        }
+
+        fn refused_dispatch(&mut self, dispatch: &Dispatch) {
+            self.dispatches.push(dispatch.to_string());
         }
     }
 
@@ -1901,10 +2067,13 @@ mod tests {
         later.push(INDIRECT);
         let mut host = Fake::default();
         let counted = || MARKED_REFUSED[UNSERVED].load(Ordering::Relaxed);
-        let before = counted();
+        let dispatches = || MARKED_DISPATCHES[UNSERVED].load(Ordering::Relaxed);
+        let before = (counted(), dispatches());
         let executed = replay(&[&later], &mut host);
         // Other tests may count too, so only the rise is asserted.
-        assert!(counted() >= before + 2, "counted by the mark's slot");
+        assert!(counted() >= before.0 + 2, "counted by the mark's slot");
+        assert!(dispatches() >= before.1 + 2, "dispatches counted apart");
+        assert_eq!(host.dispatches.len(), 2, "a marked dispatch is shown too");
         assert_eq!(executed.draws_refused.of(Unresolved::Marked), 2);
         assert_eq!(executed.clears_refused.of(Unresolved::Marked), 1);
         assert_eq!(executed.dispatches_refused.of(Unresolved::Marked), 2);
@@ -2558,11 +2727,24 @@ mod tests {
                 Command::Dispatch { x: 4, y: 4, z: 1 },
             ]
         });
+        r.push(Command::ComputePipeline(2));
+        let values = r.copy(&le(&[7u32, 0x10], u32::to_le_bytes)).unwrap();
+        r.push(Command::ComputeRootConstants { index: 1, values });
         r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
         r.push(INDIRECT);
         let mut host = Fake::default();
         let executed = replay(&[&r], &mut host);
         assert_eq!(executed.dispatches_refused.of(Unresolved::Compute), 3);
+        // Each is shown to the host with what was bound for it.
+        let shown = [
+            "program none, root signature 0x6, groups [4, 4, 1], tables {0: 0x40}, constants {}",
+            "program 2, root signature 0x6, groups [1, 1, 1], tables {0: 0x40}, \
+             constants {1: [0x7, 0x10]}",
+            "program 2, root signature 0x6, indirect from 0x1000 at 0x20, tables {0: 0x40}, \
+             constants {1: [0x7, 0x10]}",
+        ];
+        assert_eq!(host.dispatches, shown);
+        assert_eq!(executed.draws_refused.of(Unresolved::State), 0);
         assert_eq!(executed.dispatches_refused.total(), 3);
         assert_eq!(executed.draws_made, 1, "the draw between them is made");
         assert_eq!(executed.draws_refused, Tally::default());
@@ -2570,6 +2752,47 @@ mod tests {
         let refused = refuse_all(&[&r]);
         assert_eq!(refused.dispatches_refused.of(Unresolved::Compute), 3);
         assert_eq!(refused.host_failed().dispatches_refused.total(), 3);
+    }
+
+    #[test]
+    fn a_draw_after_a_compute_bind_is_refused_for_no_pipeline() {
+        let r = drawn(|_| vec![Command::ComputePipeline(1)]);
+        assert_eq!(refusal(&r), Unresolved::State);
+    }
+
+    #[test]
+    fn constants_outside_the_arena_are_shown_unread() {
+        let mut r = Recording::new();
+        let values = Span { start: 0, len: 8 };
+        r.push(Command::ComputeRootConstants { index: 3, values });
+        r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        let mut host = Fake::default();
+        replay(&[&r], &mut host);
+        assert_eq!(
+            host.dispatches,
+            ["program none, root signature none, groups [1, 1, 1], tables {}, constants {3: unread}"]
+        );
+    }
+
+    #[test]
+    fn each_program_logs_its_first_dispatches_only() {
+        let mut first = FirstDispatches::default();
+        let mut r = Recording::new();
+        r.push(Command::ComputePipeline(4));
+        let bound = Bound::fold(r.commands());
+        let none = Bound::default();
+        let dispatch = |bound| Dispatch {
+            groups: Groups::Direct([1, 1, 1]),
+            bound,
+            why: Unresolved::Compute,
+            recording: &r,
+        };
+        for _ in 0..DISPATCHES_LOGGED_EACH {
+            assert!(first.take(&dispatch(&bound)));
+        }
+        assert!(!first.take(&dispatch(&bound)), "past the cap");
+        assert!(!first.take(&dispatch(&bound)), "and stays past it");
+        assert!(first.take(&dispatch(&none)), "another program has its own");
     }
 
     #[test]

@@ -33,7 +33,6 @@
 //! bound before them (§9.9 step 6, [`recorded::dump`]).
 
 use super::view::host_resource;
-use super::BARRIER;
 use super::COPY_BUFFER_REGION;
 use super::{
     increment, is_kind, trace, unserved, Heap, Object, Pipeline, RootSignature,
@@ -47,6 +46,7 @@ use super::{
     SET_PIPELINE_STATE, S_OK, WAIT_MEMORY, WRITE_TIMESTAMP, WRITE_VALUE,
 };
 use super::{CommandSignature, COMMAND_SIGNATURE_KIND, DISPATCH_MESH, EXECUTE_INDIRECT};
+use super::{WrittenBy, BARRIER};
 use super::{
     CLEAR_BRACKET, OM_SET_STENCIL_REF, SET_DEPTH_BOUNDS, SET_PIPELINE_BIT, SET_SAMPLE_MASK,
     SET_STATE_BYTES,
@@ -942,8 +942,12 @@ fn pipeline_state(on: bool, this: *const List, words: Words) -> u32 {
         match made {
             // A compute pipeline (run 88: set before a served dispatch)
             // replaces the graphics one, so a later draw finds none bound;
-            // dispatches are refused and counted by replay.
-            Some(p) if p.compute => Some(Command::NoPipeline),
+            // dispatches are refused and counted by replay, which logs the
+            // program by its number (§12.4 step 7).
+            Some(p) if p.compute => Some(
+                p.program
+                    .map_or(Command::NoPipeline, Command::ComputePipeline),
+            ),
             // A described pipeline, a mesh one included
             // (`recorded::Pipeline::mesh`): replay hands its mesh
             // dispatches to the host (§12.4 step 4).
@@ -1372,7 +1376,7 @@ fn buffer_copied(on: bool, this: *const List, words: Words) -> u32 {
         // whose destination is not writable now is not served.
         title_writable(copy.dst, copy.bytes).then_some(())?;
         if src.gpu_written() {
-            dst.mark_gpu_written();
+            dst.mark_gpu_written(WrittenBy::Copy);
         }
         Some(Command::CopyBuffer(copy))
     })
@@ -1425,12 +1429,23 @@ const MESH_ARGUMENTS_LOGGED: u32 = 16;
 /// Indirect mesh arguments read so far, up to [`MESH_ARGUMENTS_LOGGED`].
 static MESH_ARGUMENTS: AtomicU32 = AtomicU32::new(0);
 
-/// The group counts x, y, z an indirect mesh dispatch's argument holds
-/// now, at `offset` in the buffer resource object `arguments`, and whether
-/// the title's GPU may write that buffer; `None` when `arguments` is no
-/// buffer this module made, the argument's bytes pass its width, or they
-/// cannot be read.
-pub(super) fn mesh_argument(arguments: u64, offset: u64) -> Option<([u32; 3], bool)> {
+/// Indirect compute dispatch arguments logged from the start of a run, as
+/// the mesh ones are: the group counts of the passes replay refuses, and
+/// whether their buffers are GPU-written (docs/shader-draw-form.md §12.4
+/// step 7).
+const DISPATCH_ARGUMENTS_LOGGED: u32 = 32;
+/// Indirect compute dispatch arguments logged so far, up to
+/// [`DISPATCH_ARGUMENTS_LOGGED`].
+static DISPATCH_ARGUMENTS: AtomicU32 = AtomicU32::new(0);
+
+/// The group counts x, y, z an indirect dispatch's argument holds now, at
+/// `offset` in the buffer resource object `arguments`, with where they lie
+/// and the buffer; `None` when `arguments` is no buffer this module made,
+/// the argument's bytes pass its width, or they cannot be read.
+fn dispatch_argument(
+    arguments: u64,
+    offset: u64,
+) -> Option<([u32; 3], u64, &'static super::Resource)> {
     let resource = host_resource(arguments)?;
     let buffer = Buffer {
         address: resource.address,
@@ -1439,15 +1454,50 @@ pub(super) fn mesh_argument(arguments: u64, offset: u64) -> Option<([u32; 3], bo
     let at = buffer.at(offset, MESH_ARGUMENT_BYTES)?;
     let bytes = title_bytes(at, MESH_ARGUMENT_BYTES)?;
     let groups = [0, 1, 2].map(|i| u32_at(&bytes, i * std::mem::size_of::<u32>()));
-    let gpu_written = resource.gpu_written();
+    Some((groups, at, resource))
+}
+
+/// Logs `what`, an argument of `groups` at `at` in `resource`, with its
+/// buffer's GPU-written mark.
+fn log_argument(what: &str, groups: [u32; 3], at: u64, resource: &super::Resource) {
+    eprintln!(
+        "[graphics] frame {}: {what} at {at:#x}: {groups:?}, gpu written {}, marked by {}",
+        trace::frame(),
+        resource.gpu_written(),
+        resource.written_by()
+    );
+}
+
+/// The group counts x, y, z an indirect mesh dispatch's argument holds
+/// now, at `offset` in the buffer resource object `arguments`, and whether
+/// the title's GPU may write that buffer; `None` as for
+/// [`dispatch_argument`].
+pub(super) fn mesh_argument(arguments: u64, offset: u64) -> Option<([u32; 3], bool)> {
+    let (groups, at, resource) = dispatch_argument(arguments, offset)?;
     if trace::take(&MESH_ARGUMENTS, MESH_ARGUMENTS_LOGGED) {
-        eprintln!(
-            "[graphics] frame {}: indirect mesh argument at {at:#x}: {groups:?}, gpu written \
-             {gpu_written}",
-            trace::frame()
-        );
+        log_argument("indirect mesh argument", groups, at, resource);
     }
-    Some((groups, gpu_written))
+    Some((groups, resource.gpu_written()))
+}
+
+/// Logs what an indirect compute dispatch's argument, at `offset` in the
+/// buffer resource object `arguments`, holds now, for the first
+/// [`DISPATCH_ARGUMENTS_LOGGED`] of a run; for one that cannot be read,
+/// that it was not.
+pub(super) fn log_dispatch_argument(arguments: u64, offset: u64) {
+    if !trace::take(&DISPATCH_ARGUMENTS, DISPATCH_ARGUMENTS_LOGGED) {
+        return;
+    }
+    match dispatch_argument(arguments, offset) {
+        Some((groups, at, resource)) => {
+            log_argument("indirect dispatch argument", groups, at, resource)
+        }
+        None => eprintln!(
+            "[graphics] frame {}: indirect dispatch argument at {offset:#x} in {arguments:#x}: \
+             not read",
+            trace::frame()
+        ),
+    }
 }
 
 /// The argument type of `id` when it names a command signature this
@@ -1558,7 +1608,9 @@ fn buffer_barriers(group: BarrierGroup) -> Option<u32> {
             written.push(resource);
         }
     }
-    written.into_iter().for_each(|r| r.mark_gpu_written());
+    written
+        .into_iter()
+        .for_each(|r| r.mark_gpu_written(WrittenBy::Barrier));
     Some(group.count)
 }
 
@@ -1686,6 +1738,7 @@ mod tests {
                 depth_unnamed: false,
             }),
             compute: false,
+            program: None,
             mesh: false,
         });
         for pipeline in &pipelines {
@@ -1698,6 +1751,7 @@ mod tests {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
             description: None,
             compute: false,
+            program: None,
             mesh: false,
         };
         let u: *const c_void = (&undescribed as *const Pipeline).cast();
@@ -1711,17 +1765,23 @@ mod tests {
     }
 
     #[test]
-    fn a_compute_pipeline_is_served_as_a_graphics_unbind() {
+    fn a_compute_pipeline_is_served_as_its_program_or_an_unbind() {
         let l = list();
-        let compute = Pipeline {
+        let [numbered, unread] = [Some(3), None].map(|program| Pipeline {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
             description: None,
             compute: true,
+            program,
             mesh: false,
-        };
-        let c = &compute as *const Pipeline as usize;
-        assert_eq!(pipeline_state(true, l, w(&[c])), S_OK);
-        assert_eq!(commands(l), [Command::NoPipeline]);
+        });
+        for compute in [&numbered, &unread] {
+            let c = compute as *const Pipeline as usize;
+            assert_eq!(pipeline_state(true, l, w(&[c])), S_OK);
+        }
+        assert_eq!(
+            commands(l),
+            [Command::ComputePipeline(3), Command::NoPipeline]
+        );
         assert_eq!(
             marked(l),
             (0, None),
@@ -1729,6 +1789,7 @@ mod tests {
         );
         // With recording off it stays unserved.
         let off = list();
+        let c = &numbered as *const Pipeline as usize;
         assert_eq!(pipeline_state(false, off, w(&[c])), E_NOTIMPL);
     }
 
@@ -1739,6 +1800,7 @@ mod tests {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
             description: None,
             compute: false,
+            program: None,
             mesh: true,
         };
         let m = &mesh as *const Pipeline as usize;
@@ -1761,6 +1823,7 @@ mod tests {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
             description: Some(made),
             compute: false,
+            program: None,
             mesh: true,
         };
         let l = list();
@@ -1815,6 +1878,7 @@ mod tests {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
             description,
             compute: false,
+            program: None,
             mesh: false,
         });
         let address = |p: &Pipeline| p as *const Pipeline as usize;
@@ -3360,37 +3424,49 @@ mod tests {
         assert_eq!(mesh_argument(texture, 0), None, "not a buffer");
         let plain = [0u64; 4];
         assert_eq!(mesh_argument(plain.as_ptr() as u64, 0), None, "no resource");
-        host_resource(buffer).unwrap().mark_gpu_written();
+        host_resource(buffer)
+            .unwrap()
+            .mark_gpu_written(WrittenBy::Barrier);
         assert_eq!(mesh_argument(buffer, 8), Some(([5, 1, 1], true)));
     }
 
     #[test]
     fn unordered_access_marks_a_buffer_and_a_copy_carries_the_mark() {
         let gpu_written = |resource: u64| host_resource(resource).unwrap().gpu_written();
+        let written_by = |resource: u64| host_resource(resource).unwrap().written_by();
         let barred = |access: [u32; 2]| {
             let resource = barrier_resource();
             let mut record = buffer_record(resource);
             record[ACCESS_AT..ACCESS_AT + 8].copy_from_slice(&u32_bytes(&access));
             let g = group(BUFFER_GROUP, 1, record.as_ptr() as usize);
             assert_eq!(barriers(true, list(), w(&[1, g.as_ptr() as usize])), S_OK);
-            gpu_written(resource)
+            let by = written_by(resource);
+            assert_eq!(gpu_written(resource), by != "none", "{by}");
+            by
         };
         let uav = ACCESS_UNORDERED_ACCESS;
-        assert!(barred([uav, 0x8]), "before");
-        assert!(barred([0x8, uav]), "after");
-        assert!(!barred([0x80, 0x8]), "neither");
+        assert_eq!(barred([uav, 0x8]), "Barrier", "before");
+        assert_eq!(barred([0x8, uav]), "Barrier", "after");
+        assert_eq!(barred([0x80, 0x8]), "none", "neither");
 
         let held = [vec![0u8; 0x40], vec![0u8; 0x40], vec![0u8; 0x40]];
         let over = |b: &Vec<u8>| resource_over(buffer_desc(0x40), b.as_ptr() as u64, true);
         let [src, dst, refused_dst] = [0, 1, 2].map(|i| over(&held[i]));
         assert_eq!(copy(list(), &[dst, 0, src, 0, 4]), S_OK);
         assert!(!gpu_written(dst as u64), "from an unmarked buffer");
-        host_resource(src as u64).unwrap().mark_gpu_written();
+        host_resource(src as u64)
+            .unwrap()
+            .mark_gpu_written(WrittenBy::Barrier);
         // A copy that is not served carries nothing.
         assert_eq!(copy(list(), &[refused_dst, 0x3e, src, 0, 4]), E_NOTIMPL);
         assert!(!gpu_written(refused_dst as u64));
         assert_eq!(copy(list(), &[dst, 0, src, 0, 4]), S_OK);
-        assert!(gpu_written(dst as u64), "from a marked buffer");
+        assert_eq!(written_by(dst as u64), "Copy", "from a marked buffer");
+        // A buffer marked both ways names both.
+        host_resource(dst as u64)
+            .unwrap()
+            .mark_gpu_written(WrittenBy::Barrier);
+        assert_eq!(written_by(dst as u64), "Barrier and Copy");
     }
 
     /// Calls slot 15 on `l` with `words`, recording on.
