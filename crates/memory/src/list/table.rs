@@ -18,7 +18,7 @@
 //! title's own writes: evidence only, never a dispatch's input.
 //!
 //! The tables of every dispatch, direct or indirect, under a program whose
-//! entry was made are read the same way ([`made_dispatches`]): a host-made
+//! entry was made are read the same way ([`WantedTables::made`]): a host-made
 //! view's record in a slot the program names is where the dispatch's
 //! buffers are found (compute replay plan D). Those reads are a
 //! dispatch's input: the title wrote its tables when it recorded the list,
@@ -232,104 +232,92 @@ pub struct LoggedDispatch {
     pub indirect: Option<(u64, u64)>,
 }
 
-/// Each dispatch in `commands` that `first` takes for the log, with what
-/// its list bound for it. A list in which no dispatch can be taken is not
-/// folded.
-pub fn logged_dispatches(commands: &[Command], first: &mut FirstDispatches) -> Vec<LoggedDispatch> {
-    if !any_dispatch_wanted(commands, first) {
-        return Vec::new();
-    }
-    let mut bound = Bound::default();
-    let mut taken = Vec::new();
-    for (index, &command) in commands.iter().enumerate() {
-        let indirect = match command {
-            Command::Dispatch { .. } => Some(None),
-            Command::DispatchIndirect { arguments, offset } => Some(Some((arguments, offset))),
-            _ => None,
-        };
-        if let Some(indirect) = indirect {
-            let program = bound.compute_program();
-            if first.take_program(program) {
-                taken.push(LoggedDispatch {
-                    index,
-                    program,
-                    root_signature: bound.compute_root_signature,
-                    tables: bound.compute_tables.clone(),
-                    indirect,
-                });
-            }
-        }
-        bound.apply(command);
-    }
-    taken
+/// The commands of one list whose root tables the queue reads at an
+/// execute, each with the tables bound for it, found in one fold of the
+/// list ([`wanted_tables`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WantedTables {
+    /// The dispatches the replayer logs, as [`FirstDispatches`] takes them.
+    pub logged: Vec<LoggedDispatch>,
+    /// The indirect mesh dispatches replay may show refused for their
+    /// count that [`FirstMeshIndirects`] takes, by command index, with the
+    /// graphics root tables bound.
+    pub meshes: Vec<(usize, BTreeMap<u32, u64>)>,
+    /// The dispatches whose program's entry was made, by command index,
+    /// with the compute root tables bound.
+    pub made: Vec<(usize, BTreeMap<u32, u64>)>,
 }
 
-/// Each dispatch in `commands`, direct or indirect, under a compute program
-/// whose entry was made ([`ComputeForm::Waves`]), by command index, with
-/// the compute root tables bound for it: the host finds the buffers its
-/// program's slots name in them (compute replay plan D). An indirect one
-/// may be made once its counts are read (compute replay plan C7), so its
-/// tables are read too.
-pub fn made_dispatches(commands: &[Command]) -> Vec<(usize, BTreeMap<u32, u64>)> {
-    let mut bound = Bound::default();
-    let mut taken = Vec::new();
-    for (index, &command) in commands.iter().enumerate() {
-        let made = bound.compute.is_some_and(|c| c.form == ComputeForm::Waves);
-        let dispatch = matches!(
-            command,
-            Command::Dispatch { .. } | Command::DispatchIndirect { .. }
-        );
-        if made && dispatch {
-            taken.push((index, bound.compute_tables.clone()));
-        }
-        bound.apply(command);
-    }
-    taken
-}
-
-/// Each indirect mesh dispatch in `recording` that replay may show to the
-/// host as refused for its count ([`may_be_shown`], not after a mark) and
-/// that `first` takes for the log, by command index, with the graphics
-/// root tables bound for it: the replayer takes a slot under the same caps
-/// for the same ones, whatever replay makes of them, and logs those it
-/// refuses ([`crate::list::replay::Host::unshown_mesh_indirect`], compute
-/// replay plan E). Read after the queue has kept where the counts lie.
-/// Once `first` is full no list is folded.
-pub fn logged_mesh_indirects(
+/// Each command of `recording` whose root tables the queue reads, in one
+/// fold of its binds:
+///
+/// - each dispatch, direct or indirect, that `first` takes for the log;
+/// - each indirect mesh dispatch that replay may show to the host as
+///   refused for its count ([`may_be_shown`], not after a mark) and that
+///   `first_meshes` takes, while it is not full at the start: the replayer
+///   takes a slot under the same caps for the same ones, whatever replay
+///   makes of them, and logs those it refuses
+///   ([`crate::list::replay::Host::unshown_mesh_indirect`], compute replay
+///   plan E). Read after the queue has kept where the counts lie;
+/// - each dispatch under a compute program whose entry was made
+///   ([`ComputeForm::Waves`]): the host finds the buffers its program's
+///   slots name in its tables (compute replay plan D). An indirect one may
+///   be made once its counts are read (compute replay plan C7), so its
+///   tables are read too.
+pub fn wanted_tables(
     recording: &Recording,
-    first: &mut FirstMeshIndirects,
-) -> Vec<(usize, BTreeMap<u32, u64>)> {
-    let mesh = |c: &Command| matches!(c, Command::DispatchMeshIndirect { .. });
-    if first.full() || !recording.commands().iter().any(mesh) {
-        return Vec::new();
-    }
+    first: &mut FirstDispatches,
+    first_meshes: &mut FirstMeshIndirects,
+) -> WantedTables {
+    let meshes_open = !first_meshes.full();
     let mut bound = Bound::default();
-    let mut taken = Vec::new();
+    let mut wanted = WantedTables::default();
     for (index, &command) in recording.commands().iter().enumerate() {
-        if let Command::DispatchMeshIndirect { buffer, .. } = command {
-            let shown =
-                recording.marked_before(index).is_none() && may_be_shown(recording.argument(index));
-            if shown && first.take_buffer(buffer) {
-                taken.push((index, bound.graphics_tables.clone()));
+        match command {
+            Command::Dispatch { .. } => wanted.dispatch(index, &bound, None, first),
+            Command::DispatchIndirect { arguments, offset } => {
+                wanted.dispatch(index, &bound, Some((arguments, offset)), first)
             }
+            Command::DispatchMeshIndirect { buffer, .. } if meshes_open => {
+                let shown = recording.marked_before(index).is_none()
+                    && may_be_shown(recording.argument(index));
+                if shown && first_meshes.take_buffer(buffer) {
+                    wanted.meshes.push((index, bound.graphics_tables.clone()));
+                }
+            }
+            _ => {}
         }
         bound.apply(command);
     }
-    taken
+    wanted
 }
 
-/// Whether any dispatch in `commands` is under a compute program, bound as
-/// [`Bound`] binds it, whose first dispatches `first` has not all taken.
-fn any_dispatch_wanted(commands: &[Command], first: &FirstDispatches) -> bool {
-    let mut bound = Bound::default();
-    commands.iter().any(|&command| {
-        let wanted = matches!(
-            command,
-            Command::Dispatch { .. } | Command::DispatchIndirect { .. }
-        ) && !first.full(bound.compute_program());
-        bound.apply(command);
-        wanted
-    })
+impl WantedTables {
+    /// Takes the dispatch at command `index`, with what `bound` holds for
+    /// it and an indirect one's arguments buffer object and offset, for
+    /// the log when `first` takes it and for making when its program's
+    /// entry was made.
+    fn dispatch(
+        &mut self,
+        index: usize,
+        bound: &Bound,
+        indirect: Option<(u64, u64)>,
+        first: &mut FirstDispatches,
+    ) {
+        let program = bound.compute_program();
+        if first.take_program(program) {
+            self.logged.push(LoggedDispatch {
+                index,
+                program,
+                root_signature: bound.compute_root_signature,
+                tables: bound.compute_tables.clone(),
+                indirect,
+            });
+        }
+        if bound.compute.is_some_and(|c| c.form == ComputeForm::Waves) {
+            self.made.push((index, bound.compute_tables.clone()));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -422,6 +410,35 @@ mod tests {
         assert_eq!(unread.to_string(), "0 at 0x10: unread");
     }
 
+    /// A recording of `commands`.
+    fn recorded(commands: &[Command]) -> Recording {
+        let mut r = Recording::new();
+        for &command in commands {
+            r.push(command);
+        }
+        r
+    }
+
+    /// The dispatches of `commands` that `first` takes for the log.
+    fn logged(commands: &[Command], first: &mut FirstDispatches) -> Vec<LoggedDispatch> {
+        let meshes = &mut FirstMeshIndirects::new();
+        wanted_tables(&recorded(commands), first, meshes).logged
+    }
+
+    /// The indirect mesh dispatches of `r` that `first` takes for the log.
+    fn logged_meshes(
+        r: &Recording,
+        first: &mut FirstMeshIndirects,
+    ) -> Vec<(usize, BTreeMap<u32, u64>)> {
+        wanted_tables(r, &mut FirstDispatches::new(), first).meshes
+    }
+
+    /// The dispatches of `commands` under a made program.
+    fn made(commands: &[Command]) -> Vec<(usize, BTreeMap<u32, u64>)> {
+        let (first, meshes) = (&mut FirstDispatches::new(), &mut FirstMeshIndirects::new());
+        wanted_tables(&recorded(commands), first, meshes).made
+    }
+
     #[test]
     fn logged_dispatches_take_their_binds_under_the_program_cap() {
         let mut first = FirstDispatches::default();
@@ -438,7 +455,7 @@ mod tests {
             Command::Dispatch { x: 1, y: 1, z: 1 },
             dispatches,
         ));
-        let taken = logged_dispatches(&commands, &mut first);
+        let taken = logged(&commands, &mut first);
         let expected: Vec<_> = (3..3 + DISPATCHES_LOGGED_EACH as usize)
             .map(|index| LoggedDispatch {
                 index,
@@ -450,7 +467,7 @@ mod tests {
             .collect();
         assert_eq!(taken, expected, "the first of program 4 only");
         assert!(
-            logged_dispatches(&commands, &mut first).is_empty(),
+            logged(&commands, &mut first).is_empty(),
             "nothing more of a program past its cap"
         );
         // A dispatch under no program has a cap of its own.
@@ -459,7 +476,7 @@ mod tests {
             offset: 0x20,
         }];
         assert_eq!(
-            logged_dispatches(&bare, &mut first),
+            logged(&bare, &mut first),
             [LoggedDispatch {
                 index: 0,
                 program: None,
@@ -502,41 +519,79 @@ mod tests {
         let mut first = FirstMeshIndirects::new();
         let at = |handle| BTreeMap::from([(2, handle)]);
         assert_eq!(
-            logged_mesh_indirects(&r, &mut first),
+            logged_meshes(&r, &mut first),
             [(1, at(0xa0)), (2, at(0xa0)), (5, at(0xb0))]
         );
         // The buffer's cap, then the run's: nothing more is folded.
         let more = MESH_INDIRECTS_LOGGED_EACH_BUFFER as usize - 2;
-        assert_eq!(logged_mesh_indirects(&r, &mut first).len(), more + 1);
+        assert_eq!(logged_meshes(&r, &mut first).len(), more + 1);
         let mut buffer = 1 << 32;
         while !first.full() {
             first.take_buffer(buffer);
             buffer += 1 << 32;
         }
-        assert!(logged_mesh_indirects(&r, &mut first).is_empty());
+        assert!(logged_meshes(&r, &mut first).is_empty());
     }
 
     #[test]
-    fn a_list_is_folded_only_while_a_bound_program_has_dispatches_to_log() {
+    fn a_dispatch_is_logged_only_while_its_bound_program_has_room() {
         let mut first = FirstDispatches::default();
         for _ in 0..DISPATCHES_LOGGED_EACH {
             first.take_program(Some(4));
         }
+        let full = first.clone();
         let dispatch = Command::Dispatch { x: 1, y: 1, z: 1 };
         let under_4 = [crate::list::fixtures::compute(4), dispatch];
         assert!(
-            !any_dispatch_wanted(&under_4, &first),
+            logged(&under_4, &mut first).is_empty(),
             "program 4 is full, though no-program dispatches are not"
         );
-        assert!(any_dispatch_wanted(&[dispatch], &first), "no program");
+        assert_eq!(first, full, "a full program's dispatch takes nothing");
+        assert_eq!(logged(&[dispatch], &mut first).len(), 1, "no program");
         let unbound = [
             crate::list::fixtures::compute(4),
             Command::NoPipeline,
             dispatch,
         ];
-        assert!(any_dispatch_wanted(&unbound, &first), "an unbind unbinds");
+        assert_eq!(logged(&unbound, &mut first).len(), 1, "an unbind unbinds");
         let under_5 = [crate::list::fixtures::compute(5)];
-        assert!(!any_dispatch_wanted(&under_5, &first), "no dispatch");
+        assert!(logged(&under_5, &mut first).is_empty(), "no dispatch");
+    }
+
+    #[test]
+    fn one_fold_finds_the_logged_the_mesh_and_the_made_together() {
+        use crate::list::{ComputeForm, ComputePipeline};
+        let waves = Command::ComputePipeline(ComputePipeline {
+            program: 3,
+            form: ComputeForm::Waves,
+        });
+        let compute_table = Command::ComputeRootTable {
+            index: 0,
+            handle: 0x100,
+        };
+        let graphics_table = Command::GraphicsRootTable {
+            index: 2,
+            handle: 0x200,
+        };
+        let mesh = Command::DispatchMeshIndirect {
+            arguments: 0x10,
+            offset: 0,
+            buffer: 0x1000,
+        };
+        let r = recorded(&[
+            waves,
+            compute_table,
+            graphics_table,
+            Command::Dispatch { x: 1, y: 1, z: 1 },
+            mesh,
+        ]);
+        let (first, meshes) = (&mut FirstDispatches::new(), &mut FirstMeshIndirects::new());
+        let wanted = wanted_tables(&r, first, meshes);
+        let compute_tables = BTreeMap::from([(0, 0x100)]);
+        assert_eq!(wanted.logged.len(), 1);
+        assert_eq!(wanted.logged[0].index, 3);
+        assert_eq!(wanted.made, [(3, compute_tables)]);
+        assert_eq!(wanted.meshes, [(4, BTreeMap::from([(2, 0x200)]))]);
     }
 
     #[test]
@@ -568,8 +623,8 @@ mod tests {
         // An indirect one is taken as a direct one is: its counts are read
         // later, and it may be made (compute replay plan C7).
         let tables = BTreeMap::from([(0, 0x2_0000_0100)]);
-        let taken = made_dispatches(&commands);
+        let taken = made(&commands);
         assert_eq!(taken, [(6, tables.clone()), (7, tables)]);
-        assert_eq!(made_dispatches(&[]), []);
+        assert_eq!(made(&[]), []);
     }
 }

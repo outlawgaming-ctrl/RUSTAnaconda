@@ -4285,10 +4285,9 @@ mod tests {
         };
         r.set_arguments(vec![(made, fresh)]);
         let mut queue = FirstMeshIndirects::new();
-        let read: Vec<usize> = super::super::table::logged_mesh_indirects(&r, &mut queue)
-            .into_iter()
-            .map(|(index, _)| index)
-            .collect();
+        let wanted =
+            super::super::table::wanted_tables(&r, &mut FirstDispatches::new(), &mut queue);
+        let read: Vec<usize> = wanted.meshes.into_iter().map(|(index, _)| index).collect();
         let mut host = holding([6, 1, 1]);
         let executed = replay(&[&r], &mut host);
         assert_eq!(executed.draws_made, 1);
