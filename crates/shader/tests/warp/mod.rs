@@ -22,8 +22,8 @@ use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
 use anaconda_measure::HatchTally;
 use anaconda_shader::{
-    lower, lower_compute, lower_lane, lower_lane_fetching, ColourTarget, Launch, Linkage, Lowered,
-    PixelLaunch, Region, Slot, ENTRY, PIXEL_PROFILE, PROFILE, VERTEX_PROFILE,
+    lower, lower_compute, lower_lane, lower_lane_fetching, memory_image, ColourTarget, Launch,
+    Linkage, Lowered, PixelLaunch, Region, Slot, ENTRY, PIXEL_PROFILE, PROFILE, VERTEX_PROFILE,
 };
 use anaconda_wave::export::ColourFormat;
 use anaconda_wave::Wave64;
@@ -45,9 +45,9 @@ use windows::Win32::Graphics::Direct3D12::{
 /// Bytes in a dword.
 const DWORD: usize = 4;
 // The root parameters of the shader's bindings, the run's; no wave-form
-// test binds the sampled image's table, and `memory1` is bound to
-// `memory` again when a test gives no second region (its header's count
-// is 0).
+// test binds the sampled image's table, and a reading test's `memory1`
+// is bound to `memory` again when it gives no second region (its
+// header's count is 0).
 use anaconda_d3d12::gpu::draw::{
     COMPUTE_LAUNCH_ROOT as LAUNCH, COMPUTE_MEMORY1_ROOT as MEMORY1, COMPUTE_MEMORY_ROOT as MEMORY,
     COMPUTE_STOPS_ROOT as STOPS, COMPUTE_WAVES_ROOT as WAVES,
@@ -203,7 +203,11 @@ fn every_writing_program_leaves_each_wave_and_its_memory_as_the_interpreter_does
     assert!(refused.is_empty(), "{}", refused.join("\n"));
     corpus::check_writing(|lowered, before, image, launch| {
         let code = compiled.code(&lowered.hlsl, PROFILE).unwrap();
-        let [states, memory, _] = run_writing(&gpu, &root, &code, before, image, launch, 1, 1);
+        // The launch block's second header gives no dwords: one is bound
+        // there, as a root view needs a buffer.
+        let no_region = memory_image(&Default::default());
+        let [states, memory, ..] =
+            run_writing(&gpu, &root, &code, before, image, &no_region, launch, 1, 1);
         (states, memory)
     });
 }
@@ -472,10 +476,10 @@ fn run(
 
 /// Runs a compute program's compiled `code` ([`lower_compute`]) for
 /// `waves` threads over the states `before`, with `image` bound writable
-/// as both memory regions (the launch block's second header gives it no
-/// dwords), the `launch` block, and a `stops` buffer of `stops` zeroed
-/// dwords, and gives back the states, the image and the stops: each
-/// filled, run in place, and read back.
+/// as the first memory region and `image1` as the second, the `launch`
+/// block, and a `stops` buffer of `stops` zeroed dwords, and gives back
+/// the states, the two images and the stops: each filled, run in place,
+/// and read back.
 #[allow(clippy::too_many_arguments)]
 fn run_writing(
     gpu: &GpuContext,
@@ -483,15 +487,17 @@ fn run_writing(
     code: &ID3DBlob,
     before: &[u32],
     image: &[u32],
+    image1: &[u32],
     launch: &[u32],
     waves: usize,
     stops: usize,
-) -> [Vec<u32>; 3] {
+) -> [Vec<u32>; 4] {
     let device = gpu.device();
     let pipeline = pipeline(gpu, root, code);
     let written = [
         Counter::filled(device, before),
         Counter::filled(device, image),
+        Counter::filled(device, image1),
         Counter::new(device, stops),
     ];
     let launch = uploaded(device, launch);
@@ -500,7 +506,7 @@ fn run_writing(
     let list: ID3D12GraphicsCommandList =
         unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
             .unwrap();
-    let [states, memory, counts] = &written;
+    let [states, memory, memory1, counts] = &written;
     // SAFETY: every resource recorded lives until the GPU has run the list.
     unsafe {
         for buffer in &written {
@@ -510,9 +516,14 @@ fn run_writing(
         list.SetPipelineState(&pipeline);
         list.SetComputeRootUnorderedAccessView(WAVES, states.buffer.GetGPUVirtualAddress());
         list.SetComputeRootShaderResourceView(LAUNCH, launch.GetGPUVirtualAddress());
-        let memory_at = memory.buffer.GetGPUVirtualAddress();
-        list.SetComputeRootUnorderedAccessView(WRITABLE_MEMORY, memory_at);
-        list.SetComputeRootUnorderedAccessView(WRITABLE_MEMORY1, memory_at);
+        list.SetComputeRootUnorderedAccessView(
+            WRITABLE_MEMORY,
+            memory.buffer.GetGPUVirtualAddress(),
+        );
+        list.SetComputeRootUnorderedAccessView(
+            WRITABLE_MEMORY1,
+            memory1.buffer.GetGPUVirtualAddress(),
+        );
         list.SetComputeRootUnorderedAccessView(STOPS, counts.buffer.GetGPUVirtualAddress());
         list.Dispatch(waves as u32, 1, 1);
         for buffer in &written {

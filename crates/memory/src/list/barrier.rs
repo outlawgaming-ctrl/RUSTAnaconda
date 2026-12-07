@@ -93,6 +93,52 @@ pub fn buffer_gpu_written(bytes: &[u8]) -> bool {
     bytes.len() == BUFFER_BARRIER_BYTES && (access(ACCESS_AT) || access(ACCESS_AT + FIELD_BYTES))
 }
 
+/// What a recording keeps of one buffer barrier record: its buffer's title
+/// address and its access before and after. Evidence of which buffers the
+/// title's GPU opens for writes between its dispatches
+/// (docs/shader-draw-form.md §12.4 step 7); replay applies nothing of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferEntry {
+    /// The buffer's address in title memory.
+    pub address: u64,
+    /// The record's access bits before and after, the PC's.
+    pub access: [u32; 2],
+}
+
+/// The bytes of one [`BufferEntry`] in a recording's arena.
+pub const BUFFER_ENTRY_BYTES: usize = 16;
+
+impl BufferEntry {
+    /// The entry for the buffer barrier record `record` on the buffer at
+    /// `address`, when `record` is one record's bytes.
+    pub fn of_record(address: u64, record: &[u8]) -> Option<BufferEntry> {
+        (record.len() == BUFFER_BARRIER_BYTES).then(|| BufferEntry {
+            address,
+            access: [
+                u32_at(record, ACCESS_AT),
+                u32_at(record, ACCESS_AT + FIELD_BYTES),
+            ],
+        })
+    }
+
+    /// Its bytes in the arena: the address, then the two accesses.
+    pub fn to_bytes(self) -> [u8; BUFFER_ENTRY_BYTES] {
+        let mut bytes = [0; BUFFER_ENTRY_BYTES];
+        bytes[..8].copy_from_slice(&self.address.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.access[0].to_le_bytes());
+        bytes[12..].copy_from_slice(&self.access[1].to_le_bytes());
+        bytes
+    }
+
+    /// The entry `bytes` hold, when they are one entry's.
+    pub fn of_bytes(bytes: &[u8]) -> Option<BufferEntry> {
+        (bytes.len() == BUFFER_ENTRY_BYTES).then(|| BufferEntry {
+            address: u64_at(bytes, 0),
+            access: [u32_at(bytes, 8), u32_at(bytes, 12)],
+        })
+    }
+}
+
 /// The most groups one served call passes. Run 86 and run 88 logged one
 /// a call; run 157 logged calls of two (a buffer group, then a texture
 /// group), unserved then, which put every resource out of step. Run 182
@@ -324,6 +370,18 @@ pub fn host_barrier(barrier: &TextureBarrier) -> Option<HostBarrier> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn a_buffer_entry_keeps_the_address_and_both_accesses() {
+        let mut record = [0u8; BUFFER_BARRIER_BYTES];
+        record[ACCESS_AT..ACCESS_AT + 4].copy_from_slice(&0x8u32.to_le_bytes());
+        record[ACCESS_AT + 4..ACCESS_AT + 8].copy_from_slice(&0x10u32.to_le_bytes());
+        let entry = BufferEntry::of_record(0xd659c4000, &record).unwrap();
+        assert_eq!(entry.access, [0x8, 0x10]);
+        assert_eq!(BufferEntry::of_bytes(&entry.to_bytes()), Some(entry));
+        assert_eq!(BufferEntry::of_record(0, &record[1..]), None);
+        assert_eq!(BufferEntry::of_bytes(&[0; BUFFER_ENTRY_BYTES - 1]), None);
+    }
 
     /// A record's bytes on `resource` from `layout[0]` to `layout[1]`,
     /// with synthetic sync and access.

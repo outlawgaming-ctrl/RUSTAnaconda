@@ -2434,3 +2434,44 @@ compute, and drawn from what the waves exported.
    numbering, both marks), and clippy-clean for a Windows target; the
    replayer's log lines build only for Windows and were not run. Not run
    in the game.
+
+   Run 222 (PR 285's logging) shows 2,682 compute programs and 11.75M
+   indirect mesh dispatches refused `MeshIndirectGpuWritten`, every logged
+   argument at 0xd659c4000 + 0x20 * k reading `[0, 0, 0]`, marked by a
+   buffer barrier; the log could not tie a mesh dispatch to the passes
+   before it. A follow-up (C0b), still evidence only:
+   - Slot 146 records one `Command::BufferBarrier` per buffer group, in
+     order with the texture groups (a mixed call kept only its texture
+     groups before), each record kept as a `BufferEntry`: the buffer's
+     title address and its access before and after. Replay still applies
+     it as nothing. `Command::DispatchMeshIndirect` keeps its arguments
+     buffer's address.
+   - An indirect mesh dispatch refused as `MeshIndirect` or
+     `MeshIndirectGpuWritten` is shown to the host
+     (`Host::refused_mesh_indirect`, a no-op by default) with what its
+     list holds since its start or last mesh dispatch: each compute
+     dispatch (program, groups, tables) and each buffer barrier
+     (`MeshIndirectRefused::before`). The replayer logs the first 32 a
+     run, 4 an arguments buffer (`FirstMeshIndirects`), each with the last
+     32 entries: `[graphics] replay: indirect mesh argument at A refused
+     as ...; since ..., N dispatches and M buffer barriers: [...]`.
+   - For the dispatches the replayer logs, the queue reads the first four
+     32-byte descriptors of each compute root table at the execute, after
+     the indirect mesh counts (`list::table`), and the dispatch line ends
+     with `tables read at the execute {...}`: each descriptor's V# base
+     and bound as a scalar load reads it, or `not a buffer`, marked
+     `writes candidate (GPU-written, mesh arguments)` when its bytes
+     overlap a buffer marked GPU-written or an indirect mesh arguments
+     buffer read this run. The read is unordered with the title's GPU
+     work.
+   - `ANACONDA_DUMP_COMPUTE` (a debug switch) lists compute program
+     numbers; each one's code is written once, when first seen, to the
+     run's log folder as `compute-program-N.bin`, for `llvm-objdump` or
+     `llvm-mc` on the PC. The title's bytes: that folder only, never git.
+
+   Every dispatch and mesh dispatch is refused as before, with the same
+   counts. Proof: compiled and unit tested (what is reported and from
+   where, the caps, the descriptor decode and overlap edges, the table
+   read through the queue, the list parse; the stretch's start and the
+   mesh-arguments mark seen failing with their steps removed), and
+   clippy-clean for a Windows target. Not run in the game.

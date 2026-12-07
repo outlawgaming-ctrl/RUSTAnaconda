@@ -10,7 +10,7 @@ mod corpus;
 #[cfg(windows)]
 mod warp;
 
-use anaconda_rdna::Wave;
+use anaconda_rdna::{decode_wave, Wave};
 use anaconda_shader::{
     lower, lower_fetching, lower_lane, lower_lane_fetching, Lowered, Stop, FLOAT_ALIASES,
 };
@@ -201,6 +201,44 @@ fn a_compute_pass_writes_each_groups_bytes_in_lane_order() {
             "{ended:?}"
         );
     }
+}
+
+#[test]
+fn the_two_region_writes_are_what_they_say_and_write_each_region() {
+    use corpus::compute::{two_region_images, two_regions_interpreted, TWO_REGION_WRITES};
+    // The hand encodings, as the decoder reads them.
+    let mut text = Vec::new();
+    let mut at = 0;
+    while at < TWO_REGION_WRITES.len() {
+        let (inst, dwords) = decode_wave(TWO_REGION_WRITES, at, Wave::Wave64).unwrap();
+        text.push(inst.to_string());
+        at += dwords;
+    }
+    let said = [
+        "s_mov_b32 s0, 0",
+        "s_mov_b32 s1, 0x10000",
+        "s_mov_b32 s2, -1",
+        "s_mov_b32 s3, 0x11014fac",
+        "buffer_store_dword v4, v1, s[0:3], 0 offen offset:260",
+        "buffer_atomic_add v5, v1, s[0:3], 0 offen offset:264",
+        "buffer_store_dword v6, v1, s[0:3], 0 offen offset:8",
+        "s_endpgm",
+    ];
+    assert_eq!(text, said);
+    let lowered = anaconda_shader::lower_compute(TWO_REGION_WRITES, corpus::STEP_LIMIT);
+    for stop in lowered.stops() {
+        assert!(!matches!(stop, Stop::NotLowered { .. }), "{stop}");
+    }
+    // What the WARP run is compared with: each write lands in the one
+    // region that gives its address, and nothing else changes.
+    let (ran, ended, [first, second]) = two_regions_interpreted();
+    assert!(ended.is_ok(), "{ended:?}");
+    let [mut want_first, mut want_second] = two_region_images();
+    want_second[1] = ran.vgpr(4, 0);
+    want_second[2] += ran.vgpr(5, 0);
+    want_first[2] = ran.vgpr(6, 0);
+    assert_eq!(first, want_first, "the first region");
+    assert_eq!(second, want_second, "the second region");
 }
 
 /// One instruction followed by `s_endpgm`.

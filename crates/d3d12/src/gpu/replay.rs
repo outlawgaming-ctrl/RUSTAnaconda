@@ -42,8 +42,9 @@ use anaconda_memory::list::barrier::{
 };
 use anaconda_memory::list::replay::{
     refuse_all, replay, Barrier, Bindings, Clear, DepthStencilClear, Dispatch, Draw, Executed,
-    FirstDispatches, Frame, Host, Made, MeshDraw, Stale, Tally, Unresolved, MARKED_DISPATCHES,
-    MARKED_REFUSED, MARKED_SLOTS, STATE_REFUSED, VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
+    FirstDispatches, FirstMeshIndirects, Frame, Host, Made, MeshDraw, MeshIndirectRefused, Stale,
+    Tally, Unresolved, MARKED_DISPATCHES, MARKED_REFUSED, MARKED_SLOTS, STATE_REFUSED,
+    VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::resolve::{differing_texels, probe_points, texels_line, PROBE_POINTS};
 use anaconda_memory::list::target::Target;
@@ -576,6 +577,8 @@ pub struct Replayer {
     dispatches_refused: Tally,
     /// How many refused dispatches of each compute program were logged.
     dispatches_logged: FirstDispatches,
+    /// How many refused indirect mesh dispatches were logged.
+    mesh_indirects_logged: FirstMeshIndirects,
 }
 
 impl Replayer {
@@ -594,6 +597,7 @@ impl Replayer {
             barriers_refused: Tally::default(),
             dispatches_refused: Tally::default(),
             dispatches_logged: FirstDispatches::default(),
+            mesh_indirects_logged: FirstMeshIndirects::default(),
         })
     }
 
@@ -616,6 +620,7 @@ impl Replayer {
             failed: None,
             probes: Vec::new(),
             dispatches_logged: &mut self.dispatches_logged,
+            mesh_indirects_logged: &mut self.mesh_indirects_logged,
         };
         let executed = replay(lists, &mut recorder, &mut self.stale);
         // `kept` lives past the wait: to the end of this call, or in
@@ -961,6 +966,9 @@ struct Recorder<'a> {
     /// How many refused dispatches of each compute program were logged,
     /// across the replayer's executes.
     dispatches_logged: &'a mut FirstDispatches,
+    /// How many refused indirect mesh dispatches were logged, across the
+    /// replayer's executes.
+    mesh_indirects_logged: &'a mut FirstMeshIndirects,
 }
 
 /// What [`Recorder::set_draw_state`] sets of one draw or mesh pass.
@@ -1170,6 +1178,16 @@ impl Host for Recorder<'_> {
                 "[graphics] replay: a dispatch refused as {:?}: {dispatch}",
                 dispatch.why
             );
+        }
+    }
+
+    /// Logs the first refused indirect mesh dispatches, each with the
+    /// compute dispatches and buffer barriers its list holds before it:
+    /// which pass may write its count (docs/shader-draw-form.md §12.4 step
+    /// 7).
+    fn refused_mesh_indirect(&mut self, mesh: &MeshIndirectRefused) {
+        if self.mesh_indirects_logged.take(mesh) {
+            eprintln!("[graphics] replay: {mesh}");
         }
     }
 }

@@ -17,8 +17,9 @@
 //! running, by default, something other than what its code says. The
 //! `census` test fails if the code names a switch that is not registered.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 /// Prefix shared by every switch.
 pub const PREFIX: &str = "ANACONDA_";
@@ -194,6 +195,12 @@ pub const REGISTRY: &[Switch] = &[
         kind: Kind::Debug,
         default: Default::Text(""),
         doc: "A local folder: each host draw entry's HLSL is written there as it is first compiled, as <profile>-<FNV hash>.hlsl, so its FXC time can be measured apart from a run (docs/shader-draw-form.md §9.6). Derived from the title's shaders: keep the folder out of git and the shared folder. Empty: nothing is written.",
+    },
+    Switch {
+        name: "ANACONDA_DUMP_COMPUTE",
+        kind: Kind::Debug,
+        default: Default::Text(""),
+        doc: "Comma-separated compute program numbers (as the '[shader] compute program N' lines name them): each named program's code is written once, as it is first seen, to the run's log folder (ANACONDA_WORK, else beside the program) as compute-program-N.bin, for llvm-objdump or llvm-mc (docs/shader-draw-form.md §12.4 step 7). The title's own bytes: keep the folder out of git and the shared folder. Empty: nothing is written.",
     },
     Switch {
         name: "ANACONDA_SHADER_SURVEY",
@@ -437,6 +444,30 @@ impl Switches {
     }
 }
 
+/// Folder for the run's log and its other work files: the local work
+/// folder (`ANACONDA_WORK`) when set, else the folder of the program
+/// itself, as `program` (the running executable's path) says.
+pub fn log_dir(switches: &Switches, program: &Path) -> PathBuf {
+    match switches.text("ANACONDA_WORK") {
+        Some(work) => PathBuf::from(work),
+        None => program.parent().unwrap_or(Path::new(".")).to_path_buf(),
+    }
+}
+
+/// The whole numbers a [`Default::Text`] switch `name` lists in `text`,
+/// comma-separated, spaces and empty items ignored; or why not, naming
+/// the switch and the item that is no number.
+pub fn numbers(name: &str, text: &str) -> Result<BTreeSet<usize>, String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<usize>()
+                .map_err(|_| format!("{name}: {s:?} is not a whole number"))
+        })
+        .collect()
+}
+
 fn parse(switch: &'static Switch, raw: &str) -> Result<Value, SwitchError> {
     let bad = |expected: String| SwitchError::BadValue {
         name: switch.name,
@@ -528,6 +559,31 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn a_number_list_parses_and_names_a_bad_item() {
+        let listed = numbers("ANACONDA_T_LIST", " 3, 12,,3 ").unwrap();
+        assert_eq!(listed.into_iter().collect::<Vec<_>>(), [3, 12]);
+        assert!(numbers("ANACONDA_T_LIST", "").unwrap().is_empty());
+        let e = numbers("ANACONDA_T_LIST", "3,x1").unwrap_err();
+        assert!(e.contains("ANACONDA_T_LIST") && e.contains("\"x1\""), "{e}");
+        assert!(numbers("ANACONDA_T_LIST", "-1").is_err());
+    }
+
+    #[test]
+    fn the_log_goes_to_the_work_folder_or_beside_the_program() {
+        let program = Path::new("/opt/anaconda/bin/anaconda-host");
+        let switches = |pairs: &[(&str, &str)]| Switches::from_vars(REGISTRY, vars(pairs)).unwrap();
+        assert_eq!(
+            log_dir(&switches(&[]), program),
+            Path::new("/opt/anaconda/bin")
+        );
+        assert_eq!(
+            log_dir(&switches(&[("ANACONDA_WORK", "/work")]), program),
+            Path::new("/work")
+        );
+        assert_eq!(log_dir(&switches(&[]), Path::new("")), Path::new("."));
     }
 
     #[test]

@@ -29,12 +29,18 @@ pub mod dump;
 pub mod replay;
 pub mod resolve;
 pub mod shader_view;
+pub mod table;
 pub mod target;
 pub mod view;
 
 /// The most payload bytes one recording keeps. A copy past it is refused,
 /// never cut short, so a replay never reads half a payload.
 pub const ARENA_BYTES_MAX: usize = 1 << 20;
+
+/// The most evidence bytes one recording keeps for the log, apart from the
+/// arena, so that evidence never takes room a served copy needs. Past it
+/// evidence is dropped, never cut short.
+pub const EVIDENCE_BYTES_MAX: usize = 1 << 16;
 
 /// The most descriptor heaps bound at once: D3D12 binds at most one
 /// shader-visible CBV/SRV/UAV heap and one sampler heap.
@@ -398,7 +404,12 @@ pub enum Command {
     /// [`Command::DispatchMesh`]: replay makes it as one, from the counts
     /// the queue read when the list was executed
     /// ([`Recording::mesh_groups`], docs/shader-draw-form.md §12.4 step 6).
-    DispatchMeshIndirect { arguments: u64, offset: u64 },
+    /// `buffer` is the arguments buffer's title address, for the log.
+    DispatchMeshIndirect {
+        arguments: u64,
+        offset: u64,
+        buffer: u64,
+    },
     /// Slot 20, `IASetPrimitiveTopology(u32 topology)`.
     Topology(Topology),
     /// Slot 20 with a value that is not served: the topology set before it
@@ -518,11 +529,15 @@ pub enum Command {
     /// [`barrier::TEXTURE_BARRIER_BYTES`] each, copied at the call. It
     /// binds nothing and is not draw work: replay applies it in order.
     Barrier(Span),
-    /// Slot 146 with one buffer group of `records` records, each on a host
-    /// resource object: checked at the call and applied as nothing, since
+    /// Slot 146's buffer group of `records` records, one command a group,
+    /// each on a host resource object: checked at the call and applied as
+    /// nothing, since
     /// the host keeps no state for title buffers
     /// ([`barrier::BUFFER_GROUP`]). It binds nothing and is not draw work.
-    BufferBarrier { records: u32 },
+    /// `entries` holds a [`barrier::BufferEntry`] a record in the evidence
+    /// store ([`Recording::evidence`]), for the log of what comes before an
+    /// indirect mesh dispatch; it is empty when the store had no room.
+    BufferBarrier { records: u32, entries: Span },
     /// Slot 15, `CopyBufferRegion(dst, u64 dst offset, src, u64 src offset,
     /// u64 bytes)` between two buffers over title memory (run 143). It
     /// binds nothing and is not draw work: the queue makes it on the CPU
@@ -577,10 +592,15 @@ impl std::error::Error for ArenaFull {}
 pub struct Recording {
     commands: Vec<Command>,
     arena: Vec<u8>,
+    /// Bytes kept for the log only, capped by [`EVIDENCE_BYTES_MAX`].
+    evidence: Vec<u8>,
     mark: Option<Mark>,
     /// What the last execute read of each indirect mesh dispatch's group
     /// counts, by command index, in order.
     mesh_groups: Vec<(usize, MeshGroupsRead)>,
+    /// What the last execute read of the compute root tables of each
+    /// logged dispatch, by command index, in order.
+    dispatch_tables: Vec<(usize, Vec<table::TableRead>)>,
 }
 
 /// The first list call that was not recorded (§9.9 step 11): an unserved
@@ -634,6 +654,25 @@ impl Recording {
             start: used,
             len: bytes.len(),
         })
+    }
+
+    /// Copies `bytes` into the evidence store, or `None` when they would
+    /// pass [`EVIDENCE_BYTES_MAX`]. The arena is untouched either way.
+    pub fn copy_evidence(&mut self, bytes: &[u8]) -> Option<Span> {
+        let used = self.evidence.len();
+        (bytes.len() <= EVIDENCE_BYTES_MAX - used).then_some(())?;
+        self.evidence.extend_from_slice(bytes);
+        Some(Span {
+            start: used,
+            len: bytes.len(),
+        })
+    }
+
+    /// The evidence bytes `span` names, or `None` when it reaches past the
+    /// store.
+    pub fn evidence(&self, span: Span) -> Option<&[u8]> {
+        self.evidence
+            .get(span.start..span.start.checked_add(span.len)?)
     }
 
     /// The commands, in call order.
@@ -725,7 +764,9 @@ impl Recording {
     /// reads its group counts either way.
     pub fn mesh_indirects(&self) -> impl Iterator<Item = (usize, u64, u64)> + '_ {
         let indirect = |(index, c): (usize, &Command)| match *c {
-            Command::DispatchMeshIndirect { arguments, offset } => Some((index, arguments, offset)),
+            Command::DispatchMeshIndirect {
+                arguments, offset, ..
+            } => Some((index, arguments, offset)),
             _ => None,
         };
         self.commands.iter().enumerate().filter_map(indirect)
@@ -748,6 +789,23 @@ impl Recording {
         Some(self.mesh_groups[at].1)
     }
 
+    /// Keeps what an execute read of the compute root tables of the
+    /// dispatches it logs, by command index in call order, in place of the
+    /// last execute's.
+    pub fn set_dispatch_tables(&mut self, read: Vec<(usize, Vec<table::TableRead>)>) {
+        self.dispatch_tables = read;
+    }
+
+    /// What the last execute read of the compute root tables of the
+    /// dispatch at command `index`, or `None` when it read none.
+    pub fn dispatch_tables(&self, index: usize) -> Option<&[table::TableRead]> {
+        let at = self
+            .dispatch_tables
+            .binary_search_by_key(&index, |(i, _)| *i)
+            .ok()?;
+        Some(&self.dispatch_tables[at].1)
+    }
+
     /// How many barrier records (slot 146) are recorded, whether or not
     /// they come after the mark: replay applies a barrier either way.
     pub fn barriers(&self) -> u64 {
@@ -768,6 +826,7 @@ impl Recording {
     pub fn clear(&mut self) {
         self.commands.clear();
         self.arena.clear();
+        self.evidence.clear();
         self.mark = None;
         self.mesh_groups.clear();
     }
@@ -1201,7 +1260,11 @@ mod tests {
 
     #[test]
     fn indirect_mesh_dispatches_and_their_reads_are_kept_by_command_index() {
-        let indirect = |arguments, offset| Command::DispatchMeshIndirect { arguments, offset };
+        let indirect = |arguments, offset| Command::DispatchMeshIndirect {
+            arguments,
+            offset,
+            buffer: arguments,
+        };
         let mut r = Recording::new();
         r.push(Command::DispatchMesh { x: 1, y: 1, z: 1 });
         r.push(indirect(0x1000, 0x40));
@@ -1739,6 +1802,22 @@ mod tests {
             ARENA_BYTES_MAX,
             "a refused copy writes nothing"
         );
+    }
+
+    #[test]
+    fn evidence_is_kept_apart_from_the_arena_under_its_own_cap() {
+        let mut r = Recording::new();
+        let full = vec![0; ARENA_BYTES_MAX];
+        r.copy(&full).unwrap();
+        let a = r.copy_evidence(&[1, 2]).unwrap();
+        assert_eq!(r.evidence(a), Some(&[1, 2][..]));
+        assert_eq!(r.arena.len(), ARENA_BYTES_MAX, "the arena is untouched");
+        let rest = vec![0; EVIDENCE_BYTES_MAX - 2];
+        r.copy_evidence(&rest).unwrap();
+        assert_eq!(r.copy_evidence(&[9]), None, "past its cap");
+        assert_eq!(r.evidence.len(), EVIDENCE_BYTES_MAX);
+        r.clear();
+        assert_eq!(r.evidence(a), None, "a reset empties it");
     }
 
     #[test]

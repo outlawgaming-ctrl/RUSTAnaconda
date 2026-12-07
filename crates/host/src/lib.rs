@@ -21,22 +21,14 @@ use anaconda_compare::capture::{CaptureSpec, DIR_SWITCH, FRAMES_SWITCH};
 use anaconda_measure::{Recorder, Summary, OUT_SWITCH};
 use anaconda_stub::{Policy, Sink, StubLog};
 use anaconda_switch::Switches;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Source commit this host was built from, 12 hex digits, with `-dirty`
 /// when tracked files had local edits, or `unknown` when built outside git.
 /// Set by `build.rs`.
 pub const BUILD: &str = env!("HOST_BUILD_ID");
 
-/// Folder for the run log: the local work folder (`ANACONDA_WORK`) when set,
-/// else the folder of the program itself, as `program` (the running
-/// executable's path) says.
-pub fn log_dir(switches: &Switches, program: &Path) -> PathBuf {
-    match switches.text("ANACONDA_WORK") {
-        Some(work) => PathBuf::from(work),
-        None => program.parent().unwrap_or(Path::new(".")).to_path_buf(),
-    }
-}
+pub use anaconda_switch::log_dir;
 
 /// Everything a run shares.
 pub struct Run {
@@ -106,19 +98,5 @@ mod tests {
         assert!(!BUILD.is_empty());
         let run = Run::new(switches(&[]), Box::new(|_| ())).unwrap();
         assert_eq!(run.summary().build, BUILD);
-    }
-
-    #[test]
-    fn the_log_goes_to_the_work_folder_or_beside_the_program() {
-        let program = Path::new("/opt/anaconda/bin/anaconda-host");
-        assert_eq!(
-            log_dir(&switches(&[]), program),
-            Path::new("/opt/anaconda/bin")
-        );
-        assert_eq!(
-            log_dir(&switches(&[("ANACONDA_WORK", "/work")]), program),
-            Path::new("/work")
-        );
-        assert_eq!(log_dir(&switches(&[]), Path::new("")), Path::new("."));
     }
 }
