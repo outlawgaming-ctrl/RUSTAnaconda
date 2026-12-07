@@ -132,6 +132,87 @@ fn subtract_with_borrow(a: u32, b: u32, borrow: bool) -> (u32, bool) {
     (difference, first || second)
 }
 
+/// The bits of a 24-bit multiply's sources that it reads (`v_mad_u32_u24`,
+/// `v_mad_i32_i24`): 23:0.
+const MULTIPLY_24_BITS: u32 = 24;
+
+/// Source `a`'s low 24 bits, as an unsigned number.
+fn low_24(a: u32) -> u32 {
+    a & ((1 << MULTIPLY_24_BITS) - 1)
+}
+
+/// Source `a`'s low 24 bits, as a signed number.
+fn low_24_signed(a: u32) -> u32 {
+    let unused = u32::BITS - MULTIPLY_24_BITS;
+    ((a << unused) as i32 >> unused) as u32
+}
+
+/// The bits of a field's offset and width that `v_bfe_u32` and
+/// `v_bfe_i32` read from sources 1 and 2: 4:0, so a width of 0 (or 32)
+/// gives 0.
+const VECTOR_FIELD_BITS: u32 = DWORD_BITS - 1;
+
+/// `v_bfe_u32`: the `c[4:0]` bits of `a` from bit `b[4:0]`; bits past
+/// bit 31 are 0.
+fn field_unsigned(a: u32, b: u32, c: u32) -> u32 {
+    let width = c & VECTOR_FIELD_BITS;
+    (a >> (b & VECTOR_FIELD_BITS)) & ((1 << width) - 1)
+}
+
+/// `v_bfe_i32`: as [`field_unsigned`], with the field's top bit copied
+/// above it; bits past bit 31 are copies of bit 31.
+fn field_signed(a: u32, b: u32, c: u32) -> u32 {
+    let width = c & VECTOR_FIELD_BITS;
+    if width == 0 {
+        return 0;
+    }
+    let shifted = (a as i32) >> (b & VECTOR_FIELD_BITS);
+    let above = u32::BITS - width;
+    (shifted << above >> above) as u32
+}
+
+/// A `v_perm_b32` selector byte that gives a zero byte.
+const PERM_ZERO: u32 = 0x0c;
+/// The first of the `v_perm_b32` selectors that give 0xff; every selector
+/// from it up does.
+const PERM_ONES: u32 = 0x0d;
+/// The first of the `v_perm_b32` selectors that give a byte of copies of
+/// a sign bit: 8 to 11 copy bit 7 of bytes 1, 3, 5 and 7.
+const PERM_SIGNS: u32 = 8;
+
+/// `v_perm_b32`: each byte of `c` selects a byte of the eight of `b`
+/// (bytes 0 to 3) and `a` (bytes 4 to 7), a copy of the sign of one of
+/// the odd ones, or a constant.
+fn permute_bytes(a: u32, b: u32, c: u32) -> u32 {
+    let bytes = u64::from(a) << DWORD_BITS | u64::from(b);
+    let byte = |selector: u32| -> u32 {
+        match selector {
+            PERM_ONES.. => u8::MAX.into(),
+            PERM_ZERO => 0,
+            PERM_SIGNS.. => {
+                let odd = (selector - PERM_SIGNS) * 2 + 1;
+                let sign = (bytes >> (odd * u8::BITS + u8::BITS - 1)) & 1;
+                sign as u32 * u32::from(u8::MAX)
+            }
+            _ => (bytes >> (selector * u8::BITS)) as u32 & u32::from(u8::MAX),
+        }
+    };
+    (0..u32::BITS / u8::BITS).fold(0, |d, place| {
+        let shift = place * u8::BITS;
+        d | byte(c >> shift & u32::from(u8::MAX)) << shift
+    })
+}
+
+/// A count of bits, or [`NOT_FOUND`](crate::scalar::NOT_FOUND) for all
+/// 32 (`v_ffbh_u32`, `v_ffbl_b32`, `v_ffbh_i32`).
+fn found(count: u32) -> u32 {
+    if count == u32::BITS {
+        crate::scalar::NOT_FOUND as u32
+    } else {
+        count
+    }
+}
+
 /// Bits of a single float's fraction, and of a half float's.
 const SINGLE_FRACTION_BITS: u32 = 23;
 const HALF_FRACTION_BITS: u32 = 10;
@@ -205,7 +286,8 @@ pub const LANEWISE: &[(&str, Lanewise)] = &[
     ("v_xnor_b32", Lanewise::Value(|a, b| !(a ^ b))),
     // `wrapping_shl` and `wrapping_shr` read the low 5 bits of the shift
     // amount, as the hardware does: the vendor's reference guide gives
-    // each of these shifts, and `v_lshl_add_u32`'s, a count of bits 4:0
+    // each of these shifts, and `v_lshl_add_u32`'s, `v_lshl_or_b32`'s and
+    // `v_add_lshl_u32`'s, a count of bits 4:0
     // (CREDITS.md).
     ("v_lshlrev_b32", Lanewise::Value(|a, b| b.wrapping_shl(a))),
     ("v_lshrrev_b32", Lanewise::Value(|a, b| b.wrapping_shr(a))),
@@ -216,6 +298,73 @@ pub const LANEWISE: &[(&str, Lanewise)] = &[
     (
         "v_lshl_add_u32",
         Lanewise::Three(|a, b, c| a.wrapping_shl(b).wrapping_add(c)),
+    ),
+    (
+        "v_lshl_or_b32",
+        Lanewise::Three(|a, b, c| a.wrapping_shl(b) | c),
+    ),
+    (
+        "v_add_lshl_u32",
+        Lanewise::Three(|a, b, c| a.wrapping_add(b).wrapping_shl(c)),
+    ),
+    (
+        "v_xad_u32",
+        Lanewise::Three(|a, b, c| (a ^ b).wrapping_add(c)),
+    ),
+    ("v_or3_b32", Lanewise::Three(|a, b, c| a | b | c)),
+    ("v_and_or_b32", Lanewise::Three(|a, b, c| a & b | c)),
+    (
+        "v_add3_u32",
+        Lanewise::Three(|a, b, c| a.wrapping_add(b).wrapping_add(c)),
+    ),
+    (
+        "v_mad_u32_u24",
+        Lanewise::Three(|a, b, c| low_24(a).wrapping_mul(low_24(b)).wrapping_add(c)),
+    ),
+    (
+        "v_mad_i32_i24",
+        Lanewise::Three(|a, b, c| {
+            low_24_signed(a)
+                .wrapping_mul(low_24_signed(b))
+                .wrapping_add(c)
+        }),
+    ),
+    ("v_bfe_u32", Lanewise::Three(field_unsigned)),
+    ("v_bfe_i32", Lanewise::Three(field_signed)),
+    ("v_perm_b32", Lanewise::Three(permute_bytes)),
+    ("v_min_u32", Lanewise::Value(u32::min)),
+    ("v_max_u32", Lanewise::Value(u32::max)),
+    (
+        "v_min_i32",
+        Lanewise::Value(|a, b| (a as i32).min(b as i32) as u32),
+    ),
+    (
+        "v_max_i32",
+        Lanewise::Value(|a, b| (a as i32).max(b as i32) as u32),
+    ),
+    ("v_min3_u32", Lanewise::Three(|a, b, c| a.min(b).min(c))),
+    ("v_max3_u32", Lanewise::Three(|a, b, c| a.max(b).max(c))),
+    (
+        "v_min3_i32",
+        Lanewise::Three(|a, b, c| (a as i32).min(b as i32).min(c as i32) as u32),
+    ),
+    (
+        "v_max3_i32",
+        Lanewise::Three(|a, b, c| (a as i32).max(b as i32).max(c as i32) as u32),
+    ),
+    // The bits above the highest set bit, below the lowest set bit, and
+    // from bit 31 down to the highest bit unlike bit 31.
+    (
+        "v_ffbh_u32",
+        Lanewise::Value(|a, _| found(a.leading_zeros())),
+    ),
+    (
+        "v_ffbl_b32",
+        Lanewise::Value(|a, _| found(a.trailing_zeros())),
+    ),
+    (
+        "v_ffbh_i32",
+        Lanewise::Value(|a, _| found((a ^ ((a as i32) >> (u32::BITS - 1)) as u32).leading_zeros())),
     ),
     (
         "v_mbcnt_lo_u32_b32",
