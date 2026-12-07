@@ -1254,10 +1254,59 @@ fn integer_targets(targets: &[u32]) -> u8 {
 /// seen before it.
 static COMPUTE_PROGRAMS: Mutex<BTreeMap<Vec<u8>, usize>> = Mutex::new(BTreeMap::new());
 
-/// The number of `code` in `programs`, given it now when it is new.
-fn program_number(programs: &mut BTreeMap<Vec<u8>, usize>, code: Vec<u8>) -> usize {
-    let next = programs.len();
-    *programs.entry(code).or_insert(next)
+/// The number of `code` in `programs`, given it now when it is new, and
+/// whether it is.
+fn program_number(programs: &mut BTreeMap<Vec<u8>, usize>, code: &[u8]) -> (usize, bool) {
+    if let Some(&number) = programs.get(code) {
+        return (number, false);
+    }
+    let number = programs.len();
+    programs.insert(code.to_vec(), number);
+    (number, true)
+}
+
+/// Switch naming the compute programs whose code is written to the log
+/// folder.
+const DUMP_COMPUTE_SWITCH: &str = "ANACONDA_DUMP_COMPUTE";
+
+/// The compute programs [`DUMP_COMPUTE_SWITCH`] names and the folder they
+/// go to, read once. A value that does not parse is logged and names none.
+fn dumped_programs() -> &'static (BTreeSet<usize>, std::path::PathBuf) {
+    static DUMPED: OnceLock<(BTreeSet<usize>, std::path::PathBuf)> = OnceLock::new();
+    DUMPED.get_or_init(|| {
+        let Ok(switches) = anaconda_switch::Switches::from_env() else {
+            return Default::default();
+        };
+        let text = switches.text(DUMP_COMPUTE_SWITCH).unwrap_or("");
+        let programs = anaconda_switch::numbers(DUMP_COMPUTE_SWITCH, text).unwrap_or_else(|e| {
+            eprintln!("[shader] {e}; no compute program is written");
+            BTreeSet::new()
+        });
+        let program = std::env::current_exe().unwrap_or_default();
+        (programs, anaconda_switch::log_dir(&switches, &program))
+    })
+}
+
+/// Writes compute program `number`'s `code` to the log folder as
+/// `compute-program-N.bin` when [`DUMP_COMPUTE_SWITCH`] names it, and logs
+/// where; a failure is logged and nothing else changes. The title's own
+/// bytes: the folder is local, never git (DATA-RULES.md).
+fn dump_compute(number: usize, code: &[u8]) {
+    let (programs, dir) = dumped_programs();
+    if !programs.contains(&number) {
+        return;
+    }
+    let path = dir.join(format!("compute-program-{number}.bin"));
+    match std::fs::write(&path, code) {
+        Ok(()) => eprintln!(
+            "[shader] compute program {number}: code written to {}",
+            path.display()
+        ),
+        Err(e) => eprintln!(
+            "[shader] compute program {number}: cannot write {}: {e}",
+            path.display()
+        ),
+    }
 }
 
 /// The line for the shader of a compute pipeline description, and the
@@ -1270,11 +1319,15 @@ pub(crate) fn of_compute(description: &[u8]) -> (String, Option<usize>) {
     let code = field(COMPUTE_CODE_AT).zip(field(COMPUTE_CODE_AT + 8));
     let (address, len) = code.unwrap_or_default();
     let code = title_bytes(address, len);
-    let program = code.clone().map(|code| {
+    let program = code.as_deref().map(|code| {
         let mut programs = COMPUTE_PROGRAMS
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        program_number(&mut programs, code)
+        let (number, new) = program_number(&mut programs, code);
+        if new {
+            dump_compute(number, code);
+        }
+        number
     });
     let (line, first) = of_read(Stage::Compute, address, len, code);
     // shortcut: the caller logs the one line it is given, so the first-seen
@@ -2020,10 +2073,10 @@ pub(crate) mod tests {
     #[test]
     fn each_distinct_compute_program_has_one_number() {
         let mut programs = BTreeMap::new();
-        assert_eq!(program_number(&mut programs, b"one".to_vec()), 0);
-        assert_eq!(program_number(&mut programs, b"two".to_vec()), 1);
-        assert_eq!(program_number(&mut programs, b"one".to_vec()), 0);
-        assert_eq!(program_number(&mut programs, b"three".to_vec()), 2);
+        assert_eq!(program_number(&mut programs, b"one"), (0, true));
+        assert_eq!(program_number(&mut programs, b"two"), (1, true));
+        assert_eq!(program_number(&mut programs, b"one"), (0, false));
+        assert_eq!(program_number(&mut programs, b"three"), (2, true));
         // Through the descriptions: the same code at two addresses is one
         // program, other code another. Other tests number programs too, so
         // only sameness is asserted.

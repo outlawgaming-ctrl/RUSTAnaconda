@@ -260,15 +260,7 @@ pub(super) fn unmarked(slot: usize) -> bool {
 /// The slots `text` lists, comma-separated. Slot [`BARRIER`] is refused:
 /// an unserved barrier always puts its resources out of step.
 fn unmarked_slots(text: &str) -> Result<BTreeSet<usize>, String> {
-    let slots = text
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            s.parse::<usize>()
-                .map_err(|_| format!("{UNMARKED_SWITCH}: {s:?} is no list slot"))
-        })
-        .collect::<Result<BTreeSet<_>, _>>()?;
+    let slots = anaconda_switch::numbers(UNMARKED_SWITCH, text)?;
     if slots.contains(&BARRIER) {
         return Err(format!(
             "{UNMARKED_SWITCH}: slot {BARRIER} (barriers) always marks"
