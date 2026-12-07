@@ -517,6 +517,12 @@ pub enum Control {
 impl Control {
     /// What SOPP instruction `inst`, named `name` (see
     /// [`base_name`](crate::base_name)), does.
+    ///
+    /// `s_barrier` goes on to the next instruction. That is exact only
+    /// because a wave shares nothing with the other waves of its group:
+    /// every LDS read and write and every memory store is refused, so no
+    /// wave can see what another did before or after the barrier. The day
+    /// one of them runs, the barrier has to become a real one.
     pub fn of(inst: &Instruction, name: &str) -> Result<Control, Refusal> {
         let when = match name {
             "s_endpgm" => return Ok(Control::End),
@@ -524,7 +530,8 @@ impl Control {
             // before the next starts.
             // A prefetch is a hint about the code that follows: it changes
             // no register.
-            "s_nop" | "s_waitcnt" | "s_inst_prefetch" => return Ok(Control::Next),
+            // A barrier waits for nothing a wave can see (see above).
+            "s_nop" | "s_waitcnt" | "s_inst_prefetch" | "s_barrier" => return Ok(Control::Next),
             "s_branch" => Condition::Always,
             "s_cbranch_scc0" => Condition::Scc(false),
             "s_cbranch_scc1" => Condition::Scc(true),

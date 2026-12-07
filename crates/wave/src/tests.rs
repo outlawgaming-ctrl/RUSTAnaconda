@@ -2750,6 +2750,32 @@ fn vcc_and_exec_tests_read_all_64_bits() {
     assert_eq!(wave.sgprs[2], 1, "vccz did not branch");
 }
 
+const BARRIER: Line = ("s_barrier", &[0xbf8a0000]);
+
+#[test]
+fn a_barrier_changes_nothing_while_lds_and_stores_stay_refused() {
+    let mut wave = source_wave();
+    let before = snapshot(&wave);
+    assert_eq!(run(&mut wave, &[BARRIER, ENDPGM]), Ok(2));
+    assert!(snapshot(&wave) == before, "a barrier writes no register");
+    // The barrier is exact only while no wave can see another's LDS or
+    // memory writes (`Control::of`): these must stay refused until it is
+    // a real one.
+    let shared: [Line; 3] = [
+        ("ds_read_b32 v1, v0", &[0xd8d80000, 0x01000000]),
+        ("ds_write_b32 v0, v1", &[0xd8340000, 0x00000100]),
+        (
+            "buffer_store_dword v1, v0, s[0:3], 0 offen",
+            &[0xe0701000, 0x80000100],
+        ),
+    ];
+    for line in shared {
+        assert!(Wave64::refusal(&decoded(line)).is_some(), "{}", line.0);
+        let mut wave = source_wave();
+        assert!(run(&mut wave, &[line, ENDPGM]).is_err(), "{}", line.0);
+    }
+}
+
 // --- Whole instructions ----------------------------------------------------
 
 const ADD_CO_OVER_ITS_SOURCE: Line = ("v_add_co_u32 v0, s[4:5], s4, v0", &[0xd70f0400, 0x00020004]);
@@ -3528,7 +3554,7 @@ fn the_first_lane_to_refuse_names_the_stop() {
 fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
     let misaligned = Refusal::Unestablished("a misaligned SGPR tuple");
     let dpp16_source_mods = Refusal::Modifier("DPP16 source neg or abs");
-    let cases: [(Line, Refusal); 36] = [
+    let cases: [(Line, Refusal); 35] = [
         (("v_exp_f32_e32 v0, v1", &[0x7e004b01]), Refusal::Opcode),
         // Hardware register writes: a single-float round mode other than
         // nearest even, MODE bits past 7, another register, and the
@@ -3559,7 +3585,6 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
             Refusal::Operand,
         ),
         (("s_brev_b32 s0, s1", &[0xbe800b01]), Refusal::Opcode),
-        (("s_barrier", &[0xbf8a0000]), Refusal::Opcode),
         (
             ("ds_read_b32 v1, v0", &[0xd8d80000, 0x01000000]),
             Refusal::Opcode,
