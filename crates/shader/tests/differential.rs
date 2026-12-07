@@ -17,7 +17,9 @@ use anaconda_wave::fetch::FETCH_RANGE;
 use anaconda_wave::float;
 use anaconda_wave::launch::{packing_difference, CROSSES_UNLAUNCHED, LANE_NOT_LAUNCHED};
 use anaconda_wave::memory::NOT_GIVEN;
-use anaconda_wave::scalar::{field_width, EXEC_OPS, FIELD_WIDTH, PURE};
+use anaconda_wave::scalar::{
+    extracted_signed, field_width, EXEC_OPS, FIELD_WIDTH, PURE, SIGNED_FIELD_END,
+};
 use anaconda_wave::vector::{Lanewise, COMPARES, LANEWISE};
 use anaconda_wave::{Error, Refusal, Wave64, LANES};
 
@@ -193,6 +195,13 @@ const SHIFT_ADD: &[u32] = &[0xd746_0001, 0x0402_0102];
 const TIMES_CONSTANT: &[u32] = &[0xb804_8000];
 /// `s_bfe_u32 s4, s0, s1`.
 const EXTRACT: &[u32] = &[0x9384_0100];
+/// `s_addk_i32 s4, 0x8000`, `s_bfe_i32 s4, s0, s1` and
+/// `s_waitcnt_vscnt null, 0x0`.
+const ADD_CONSTANT: &[u32] = &[0xb784_8000];
+const EXTRACT_SIGNED: &[u32] = &[0x9404_0100];
+const WAIT_STORES: &[u32] = &[0xbbfd_0000];
+/// `s_bfe_i32 s4, s0, 0x8001c`: 8 bits from bit 28.
+const EXTRACT_PAST_BIT_31: [u32; 2] = [0x9404_ff00, 0x0008_001c];
 
 #[test]
 fn the_small_exact_operations_are_exact_and_only_a_wide_field_stops() {
@@ -203,6 +212,11 @@ fn the_small_exact_operations_are_exact_and_only_a_wide_field_stops() {
         (PRODUCT_HIGH, " v_mul_hi_u32(a, b)"),
         (SHIFT_ADD, " v_lshl_add_u32(a, b, ld("),
         (TIMES_CONSTANT, ".x * 0xffff8000u"),
+        (
+            ADD_CONSTANT,
+            " s_add_i32(single(4u), uint2(0xffff8000u, 0x0u), scc)",
+        ),
+        (WAIT_STORES, "go = 1u;"),
     ] {
         let program = alone_program(words);
         for form in [lower, lower_lane] {
@@ -237,6 +251,31 @@ fn the_small_exact_operations_are_exact_and_only_a_wide_field_stops() {
     for world in &worlds {
         let ran = world.clone().run(&program, limit);
         assert_eq!(ran.is_err(), wide(world), "{ran:?}");
+    }
+    // The signed extract stops for that and for a field that runs past bit
+    // 31. The worlds reach the first stop and fields that run; a field
+    // past bit 31 is a constant in the interpreter's refusal tests.
+    let program = alone_program(EXTRACT_SIGNED);
+    let outcome = |world: &Wave64| extracted_signed(world.sgprs[0], world.sgprs[1]).err();
+    for want in [None, Some(FIELD_WIDTH)] {
+        assert!(worlds.iter().any(|w| outcome(w) == want), "{want:?}");
+    }
+    alone_program(&EXTRACT_PAST_BIT_31);
+    for form in [lower, lower_lane] {
+        let lowered = form(&program, corpus::STEP_LIMIT);
+        assert!(lowered.hlsl.contains(" s_bfe_i32(single(0u), field, scc)"));
+        let refusals = lowered.stops().iter().map(|stop| match stop {
+            Stop::Program(Error::Refused { refusal, .. }) => Some(*refusal),
+            _ => None,
+        });
+        assert_eq!(
+            refusals.collect::<Vec<_>>(),
+            [Some(FIELD_WIDTH), Some(SIGNED_FIELD_END)]
+        );
+    }
+    for world in &worlds {
+        let ran = world.clone().run(&program, limit);
+        assert_eq!(ran.is_err(), outcome(world).is_some(), "{ran:?}");
     }
 }
 

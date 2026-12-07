@@ -439,7 +439,13 @@ the three-source sums, ors and shifts; the 24-bit multiply-adds; the bit
 field extracts, whose offset and width are their low 5 bits (a width of 0
 gives 0); the byte permute with its sign and constant selectors; and the
 bit searches, which give -1 when they find no bit. A VOP3 clamp on any of
-them stops a wave by name. The sources are in
+them stops a wave by name. The scalar batch adds the bit reversal, the
+high products, the minimum and maximum (SCC set when source 0 is chosen;
+on equal sources a minimum chooses source 1, a maximum source 0), `s_addk_i32` (SCC the signed overflow) and
+`s_bfe_i32`, which stops a wave by name for a field 32 or more bits wide
+or one that runs past bit 31. The SOPK counter waits go on to the next
+instruction, as `s_waitcnt` does: every memory access that runs has its
+whole effect in its own instruction. The sources are in
 [CREDITS.md](../CREDITS.md).
 
 A write of the float mode (`s_setreg_imm32_b32`, the shader resources

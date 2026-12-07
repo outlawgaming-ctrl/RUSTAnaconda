@@ -433,6 +433,7 @@ uint2 s_wqm_b32(uint2 a, uint2 b, inout bool scc) { return flagged(whole_quads(a
 uint2 s_wqm_b64(uint2 a, uint2 b, inout bool scc) { return flagged(whole_quads(a), scc); }
 uint2 s_quadmask_b32(uint2 a, uint2 b, inout bool scc) { return flagged(quad_mask(a), scc); }
 uint2 s_quadmask_b64(uint2 a, uint2 b, inout bool scc) { return flagged(quad_mask(a), scc); }
+uint2 s_brev_b32(uint2 a, uint2 b, inout bool scc) { return uint2(reversebits(a.x), 0u); }
 
 // --- SOP2 ------------------------------------------------------------------
 
@@ -479,6 +480,31 @@ uint2 s_sub_i32(uint2 a, uint2 b, inout bool scc)
 }
 
 uint2 s_mul_i32(uint2 a, uint2 b, inout bool scc) { return uint2(a.x * b.x, 0u); }
+uint2 s_mul_hi_u32(uint2 a, uint2 b, inout bool scc) { return uint2(v_mul_hi_u32(a.x, b.x), 0u); }
+
+// The signed product's high dword is the unsigned one's less each source
+// that the other's sign bit made 2^32 too large.
+uint2 s_mul_hi_i32(uint2 a, uint2 b, inout bool scc)
+{
+    uint high = v_mul_hi_u32(a.x, b.x);
+    high -= sign_bit(a.x) ? b.x : 0u;
+    high -= sign_bit(b.x) ? a.x : 0u;
+    return uint2(high, 0u);
+}
+
+// A minimum or maximum: source 0 when `first`, else source 1, and SCC set
+// when source 0 is the one chosen; on equal sources a minimum chooses
+// source 1 and a maximum source 0.
+uint2 chosen(bool first, uint2 a, uint2 b, inout bool scc)
+{
+    scc = first;
+    return uint2(first ? a.x : b.x, 0u);
+}
+
+uint2 s_min_u32(uint2 a, uint2 b, inout bool scc) { return chosen(a.x < b.x, a, b, scc); }
+uint2 s_max_u32(uint2 a, uint2 b, inout bool scc) { return chosen(a.x >= b.x, a, b, scc); }
+uint2 s_min_i32(uint2 a, uint2 b, inout bool scc) { return chosen(int(a.x) < int(b.x), a, b, scc); }
+uint2 s_max_i32(uint2 a, uint2 b, inout bool scc) { return chosen(int(a.x) >= int(b.x), a, b, scc); }
 uint2 s_and_b32(uint2 a, uint2 b, inout bool scc) { return flagged(a & b, scc); }
 uint2 s_and_b64(uint2 a, uint2 b, inout bool scc) { return flagged(a & b, scc); }
 uint2 s_or_b32(uint2 a, uint2 b, inout bool scc) { return flagged(a | b, scc); }
@@ -540,6 +566,19 @@ uint2 s_bfe_u32(uint2 a, uint2 b, out bool scc)
 {
     uint mask = (1u << (field_width(b.x) & 31u)) - 1u;
     uint2 result = uint2((a.x >> (b.x & FIELD_OFFSET)) & mask, 0u);
+    scc = nonzero(result);
+    return result;
+}
+
+// The same field with its top bit copied above it; a width of 0 gives 0.
+// The caller also refuses a field that runs past bit 31, so the field's
+// top bit is at or below bit 31 and both shifts are below 32.
+uint2 s_bfe_i32(uint2 a, uint2 b, out bool scc)
+{
+    uint width = field_width(b.x) & 31u;
+    uint offset = b.x & FIELD_OFFSET;
+    uint top = a.x << ((32u - offset - width) & 31u);
+    uint2 result = uint2(width == 0u ? 0u : arithmetic_shift_right(top, 32u - width), 0u);
     scc = nonzero(result);
     return result;
 }

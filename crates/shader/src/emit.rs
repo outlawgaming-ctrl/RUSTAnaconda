@@ -63,9 +63,10 @@ use anaconda_wave::memory::{
 };
 use anaconda_wave::mesh::SECOND_ALLOC;
 use anaconda_wave::scalar::{
-    destination, immediate, is_64, Condition, Control, Saved, CLEAR_BIT, CLEAR_BIT_64,
-    CONDITIONAL_MOVE, CONDITIONAL_MOVE_64, EXEC_OPS, EXTRACT_FIELD, FIELD_WIDTH, MOVE_CONSTANT,
-    MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64, SET_REGISTER,
+    destination, immediate, is_64, Condition, Control, Saved, ADD_CONSTANT, CLEAR_BIT,
+    CLEAR_BIT_64, CONDITIONAL_MOVE, CONDITIONAL_MOVE_64, COUNTER_WAITS, EXEC_OPS, EXTRACT_FIELD,
+    EXTRACT_SIGNED_FIELD, FIELD_WIDTH, MOVE_CONSTANT, MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64,
+    SET_REGISTER, SIGNED_FIELD_END,
 };
 use anaconda_wave::vector::{
     clamps, dpp16_ctrl, lanewise, split, Lanewise, MASK_BIT_OF_DISABLED_LANE, MASK_SOURCE,
@@ -1736,7 +1737,11 @@ fn scalar(inst: &Instruction, name: &str) -> Option<Body> {
     match name {
         MOVE_CONSTANT => return move_constant(inst),
         MULTIPLY_CONSTANT => return multiply_constant(inst),
-        EXTRACT_FIELD => return extract_field(inst),
+        ADD_CONSTANT => return add_constant(inst),
+        EXTRACT_FIELD => return extract_field(inst, false),
+        EXTRACT_SIGNED_FIELD => return extract_field(inst, true),
+        // Nothing is outstanding when a wait is reached (`COUNTER_WAITS`).
+        _ if COUNTER_WAITS.contains(&name) => return Some(Body::default()),
         CONDITIONAL_MOVE | CONDITIONAL_MOVE_64 => return conditional_move(inst),
         CLEAR_BIT | CLEAR_BIT_64 => return set_bit(inst, "old & ~bit"),
         SET_BIT | SET_BIT_64 => return set_bit(inst, "old | bit"),
@@ -1806,19 +1811,51 @@ fn multiply_constant(inst: &Instruction) -> Option<Body> {
     })
 }
 
-/// `s_bfe_u32`: a field of source 0, named by source 1, and SCC set when it
-/// is not zero; a field 32 or more bits wide is refused.
-fn extract_field(inst: &Instruction) -> Option<Body> {
-    let (data, field) = (source(inst, Field::Ssrc0)?, source(inst, Field::Ssrc1)?);
+/// `s_addk_i32`: the destination plus the sign-extended 16-bit immediate,
+/// and SCC its signed overflow, by `s_add_i32`'s function.
+fn add_constant(inst: &Instruction) -> Option<Body> {
+    let dst = destination(inst).ok()?;
+    let addend = value(
+        Source::Constant(u64::from(i32::from(immediate(inst).ok()?) as u32)),
+        false,
+    );
     Some(Body {
         compute: format!(
-            "bool scc;\nuint2 field = {field};\nuint2 result = s_bfe_u32({data}, field, scc);\nif (field_width(field.x) >= {DWORD_BITS}u)\n{{\nrefused = 1u;\n}}\n"
+            "bool scc = false;\nuint2 result = s_add_i32({}, {addend}, scc);\n",
+            read(inst, dst)?
         ),
+        commit: format!("{}st(SCC, scc ? 1u : 0u);\n", write(inst, dst, "result")?),
+        refusals: Vec::new(),
+    })
+}
+
+/// `s_bfe_u32`, or `s_bfe_i32` when `signed`: a field of source 0, named
+/// by source 1, and SCC set when it is not zero. A field 32 or more bits
+/// wide is refused, and so is a signed one that runs past bit 31.
+fn extract_field(inst: &Instruction, signed: bool) -> Option<Body> {
+    let (data, field) = (source(inst, Field::Ssrc0)?, source(inst, Field::Ssrc1)?);
+    let name = if signed {
+        EXTRACT_SIGNED_FIELD
+    } else {
+        EXTRACT_FIELD
+    };
+    let mut compute = format!(
+        "bool scc;\nuint2 field = {field};\nuint2 result = {name}({data}, field, scc);\nif (field_width(field.x) >= {DWORD_BITS}u)\n{{\nrefused = 1u;\n}}\n"
+    );
+    let mut refusals = vec![FIELD_WIDTH];
+    if signed {
+        compute += &format!(
+            "else if ((field.x & FIELD_OFFSET) + field_width(field.x) > {DWORD_BITS}u)\n{{\nrefused = 2u;\n}}\n"
+        );
+        refusals.push(SIGNED_FIELD_END);
+    }
+    Some(Body {
+        compute,
         commit: format!(
             "{}st(SCC, scc ? 1u : 0u);\n",
             write(inst, destination(inst).ok()?, "result")?
         ),
-        refusals: vec![FIELD_WIDTH],
+        refusals,
     })
 }
 

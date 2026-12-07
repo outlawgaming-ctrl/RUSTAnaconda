@@ -20,7 +20,10 @@ use crate::memory::{
     SELECT_MASK, SELECT_ONE, STRADDLES, STRIDE_SHIFT, SWIZZLED, SWIZZLE_ENABLE, TYPE_BITS,
 };
 use crate::mesh::{MESSAGE, SECOND_ALLOC};
-use crate::scalar::{extracted, FIELD_WIDTH, MODE_ROUND, PURE, REGISTER_BITS};
+use crate::scalar::{
+    extracted, extracted_signed, COUNTER_WAITS, FIELD_WIDTH, MODE_ROUND, PURE, REGISTER_BITS,
+    SIGNED_FIELD_END,
+};
 use crate::vector::{plain, COMPARES, LANEWISE};
 use crate::{base_name, float, Error, Refusal, Wave64, HALF_LANES, HALVES, LANES};
 use anaconda_rdna::{decode_wave, ErrorKind, Instruction, Modifiers, Wave};
@@ -2618,6 +2621,60 @@ const SCALAR_CASES: &[ScalarCase] = &[
         ("s_bfe_u32 s4, s0, s1", &[0x93840100]),
         [(0xdeadbeef_00000000, false), (0xdeadbeef_00000000, false)],
     ),
+    // The scalar batch: s0 reversed, the high dwords of s0 times s3
+    // unsigned and signed, and SCC set when source 0 is the minimum or
+    // maximum chosen, clear when the two are equal.
+    (
+        ("s_brev_b32 s4, s0", &[0xbe840b00]),
+        [(0xdeadbeef_04f00001, false), (0xdeadbeef_04f00001, true)],
+    ),
+    (
+        ("s_mul_hi_u32 s4, s0, s3", &[0x9a840300]),
+        [(0xdeadbeef_7fff8f1f, false), (0xdeadbeef_7fff8f1f, true)],
+    ),
+    (
+        ("s_mul_hi_i32 s4, s0, s3", &[0x9b040300]),
+        [(0xdeadbeef_00007fff, false), (0xdeadbeef_00007fff, true)],
+    ),
+    (
+        ("s_min_u32 s4, s0, s1", &[0x83840100]),
+        [(0xdeadbeef_00000034, false), (0xdeadbeef_00000034, false)],
+    ),
+    (
+        ("s_max_u32 s4, s0, s1", &[0x84840100]),
+        [(0xdeadbeef_80000f20, true), (0xdeadbeef_80000f20, true)],
+    ),
+    (
+        ("s_min_i32 s4, s0, s1", &[0x83040100]),
+        [(0xdeadbeef_80000f20, true), (0xdeadbeef_80000f20, true)],
+    ),
+    (
+        ("s_max_i32 s4, s0, s1", &[0x84040100]),
+        [(0xdeadbeef_00000034, false), (0xdeadbeef_00000034, false)],
+    ),
+    (
+        ("s_min_u32 s4, s1, s1", &[0x83840101]),
+        [(0xdeadbeef_00000034, false), (0xdeadbeef_00000034, false)],
+    ),
+    (
+        ("s_max_i32 s4, s2, s2", &[0x84040202]),
+        [(0xdeadbeef_00000067, true), (0xdeadbeef_00000067, true)],
+    ),
+    // 0xdeadbeef less 0x8000, no signed overflow.
+    (
+        ("s_addk_i32 s4, 0x8000", &[0xb7848000]),
+        [(0xdeadbeef_dead3eef, false), (0xdeadbeef_dead3eef, false)],
+    ),
+    // Four bits of s0 from bit 8, all set, so -1; and s1's field, which
+    // is 0 bits wide.
+    (
+        ("s_bfe_i32 s4, s0, 0x40008", &[0x9404ff00, 0x00040008]),
+        [(0xdeadbeef_ffffffff, true), (0xdeadbeef_ffffffff, true)],
+    ),
+    (
+        ("s_bfe_i32 s4, s0, s1", &[0x94040100]),
+        [(0xdeadbeef_00000000, false), (0xdeadbeef_00000000, false)],
+    ),
     (
         ("s_cmov_b32 s4, s1", &[0xbe840501]),
         [(0xdeadbeef_deadbeef, false), (0xdeadbeef_00000034, true)],
@@ -2938,6 +2995,122 @@ fn a_multiply_by_a_constant_wraps_and_extends_the_constants_sign() {
     wave.exec = 0x0000_0005_8000_0002;
     run(&mut wave, &[MULK_EXEC_LO, ENDPGM]).unwrap();
     assert_eq!(wave.exec, 0x0000_0005_8000_0006);
+}
+
+const BFE_I32_S0_S1: Line = ("s_bfe_i32 s4, s0, s1", &[0x94040100]);
+const ADDK_1: Line = ("s_addk_i32 s4, 0x1", &[0xb7840001]);
+const ADDK_MINUS_1: Line = ("s_addk_i32 s4, 0xffff", &[0xb784ffff]);
+const ADDK_EXEC_LO: Line = ("s_addk_i32 exec_lo, 0x1", &[0xb7fe0001]);
+
+#[test]
+fn a_signed_bit_field_is_extracted_for_every_offset_and_width_inside_bit_31() {
+    const DATA: [u32; 2] = [0x9e37_79b9, 0x61c8_8646];
+    // Bits of the second source outside the offset and the width.
+    const AROUND: u32 = 0xff80_ffe0;
+    const WIDTHS: u32 = 128;
+    for data in DATA {
+        for around in [0, AROUND] {
+            for offset in 0..u32::BITS {
+                for width in 0..WIDTHS {
+                    let field = around | width << 16 | offset;
+                    let mut wave = Wave64::new();
+                    (wave.sgprs[0], wave.sgprs[1], wave.sgprs[4]) = (data, field, UNTOUCHED);
+                    wave.scc = width % 2 == 0;
+                    let before = snapshot(&wave);
+                    let ran = run(&mut wave, &[BFE_I32_S0_S1, ENDPGM]);
+                    let at = format!("{data:#x}, offset {offset}, width {width}");
+                    let refused = if width >= u32::BITS {
+                        Some(FIELD_WIDTH)
+                    } else if offset + width > u32::BITS {
+                        Some(SIGNED_FIELD_END)
+                    } else {
+                        None
+                    };
+                    if let Some(why) = refused {
+                        assert_eq!(refusal(ran), why, "{at}");
+                        assert!(snapshot(&wave) == before, "{at}: wrote");
+                        assert_eq!(extracted_signed(data, field), Err(why), "{at}");
+                        continue;
+                    }
+                    ran.unwrap_or_else(|e| panic!("{at}: {e}"));
+                    // The `width` bits from `offset` as a number, less
+                    // 2^width when the top one is set.
+                    let bits = (u64::from(data) >> offset) % (1u64 << width);
+                    let negative = width > 0 && bits >> (width - 1) == 1;
+                    let value = bits as i64 - if negative { 1i64 << width } else { 0 };
+                    let want = value as u32;
+                    assert_eq!((wave.sgprs[4], wave.scc), (want, want != 0), "{at}");
+                }
+            }
+        }
+    }
+    // A destination that is not written is refused before the field is
+    // looked at, as for the unsigned extract.
+    let unwritten: Line = ("s_bfe_i32 ttmp0, s0, s1", &[0x946c0100]);
+    let mut wave = Wave64::new();
+    wave.sgprs[1] = u32::BITS << 16;
+    assert_eq!(
+        refusal(run(&mut wave, &[unwritten, ENDPGM])),
+        Refusal::Operand
+    );
+}
+
+#[test]
+fn a_constant_added_sets_scc_on_signed_overflow_not_on_carry() {
+    for (line, start, want) in [
+        (ADDK_1, 7, (8, false)),
+        (ADDK_1, 0x7fff_ffff, (0x8000_0000, true)),
+        // A carry out of bit 31 that is no signed overflow.
+        (ADDK_1, 0xffff_ffff, (0, false)),
+        (ADDK_MINUS_1, 0x8000_0000, (0x7fff_ffff, true)),
+        (ADDK_MINUS_1, 0, (0xffff_ffff, false)),
+    ] {
+        for scc in [false, true] {
+            let mut wave = Wave64::new();
+            (wave.sgprs[4], wave.sgprs[5], wave.scc) = (start, UNTOUCHED, scc);
+            run(&mut wave, &[line, ENDPGM]).unwrap();
+            let at = format!("{} of {start:#x} with SCC {scc}", line.0);
+            assert_eq!((wave.sgprs[4], wave.scc), want, "{at}");
+            assert_eq!(wave.sgprs[5], UNTOUCHED, "{at}");
+        }
+    }
+    // Its destination is its source: EXEC's low dword, whose high dword
+    // is left alone.
+    let mut wave = Wave64::new();
+    wave.exec = 0x0000_0005_8000_0002;
+    run(&mut wave, &[ADDK_EXEC_LO, ENDPGM]).unwrap();
+    assert_eq!(wave.exec, 0x0000_0005_8000_0003);
+}
+
+#[test]
+fn a_counter_wait_goes_on_to_the_next_instruction_and_changes_nothing() {
+    let waits: [Line; 8] = [
+        ("s_waitcnt_vmcnt null, 0x0", &[0xbc7d0000]),
+        ("s_waitcnt_expcnt null, 0x0", &[0xbcfd0000]),
+        ("s_waitcnt_lgkmcnt null, 0x0", &[0xbd7d0000]),
+        ("s_waitcnt_vscnt null, 0x0", &[0xbbfd0000]),
+        ("s_waitcnt_vmcnt s0, 0x3", &[0xbc000003]),
+        ("s_waitcnt_expcnt s0, 0x3", &[0xbc800003]),
+        ("s_waitcnt_lgkmcnt s0, 0x3", &[0xbd000003]),
+        ("s_waitcnt_vscnt s0, 0x3", &[0xbb800003]),
+    ];
+    for name in COUNTER_WAITS {
+        assert!(
+            waits.iter().any(|(text, _)| text.starts_with(name)),
+            "{name}"
+        );
+    }
+    for line in waits {
+        for scc in [false, true] {
+            let mut wave = Wave64::new();
+            wave.sgprs[..SCALAR_INPUTS.len()].copy_from_slice(&SCALAR_INPUTS);
+            wave.scc = scc;
+            let before = snapshot(&wave);
+            // Two steps: the wait, then the end.
+            assert_eq!(run(&mut wave, &[line, ENDPGM]), Ok(2), "{}", line.0);
+            assert!(snapshot(&wave) == before, "{}: wrote", line.0);
+        }
+    }
 }
 
 /// Every opcode of the interpreter's tables has a row in a case table, so
@@ -4013,7 +4186,7 @@ fn the_first_lane_to_refuse_names_the_stop() {
 fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
     let misaligned = Refusal::Unestablished("a misaligned SGPR tuple");
     let dpp16_source_mods = Refusal::Modifier("DPP16 source neg or abs");
-    let cases: [(Line, Refusal); 35] = [
+    let cases: [(Line, Refusal); 36] = [
         (("v_exp_f32_e32 v0, v1", &[0x7e004b01]), Refusal::Opcode),
         // Hardware register writes: a single-float round mode other than
         // nearest even, MODE bits past 7, another register, and the
@@ -4037,13 +4210,17 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
             ("s_bfe_u32 s4, s0, 0x200000", &[0x9384ff00, 0x00200000]),
             FIELD_WIDTH,
         ),
+        (
+            ("s_bfe_i32 s4, s0, 0x8001c", &[0x9404ff00, 0x0008001c]),
+            SIGNED_FIELD_END,
+        ),
         // A pointer load runs (see the scalar pointer loads below); one
         // whose offset is not a whole dword does not.
         (
             ("s_load_dword s0, s[0:1], 0x2", &[0xf4000000, 0xfa000002]),
             Refusal::Operand,
         ),
-        (("s_brev_b32 s0, s1", &[0xbe800b01]), Refusal::Opcode),
+        (("s_abs_i32 s0, s1", &[0xbe803401]), Refusal::Opcode),
         (
             ("ds_read_b32 v1, v0", &[0xd8d80000, 0x01000000]),
             Refusal::Opcode,
