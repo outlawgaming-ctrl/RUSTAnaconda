@@ -31,7 +31,8 @@
 //!   base and offset is; else unknown, which a tuple holding one of them
 //!   is too.
 //! - The SOPK compares (`s_cmpk_*`) read their SDST operand and write SCC
-//!   only; `s_addk_i32` reads it as well as writing it.
+//!   only; the SOPK counter waits read it and write nothing; `s_addk_i32`
+//!   reads it as well as writing it, and what it writes is `Unknown`.
 //! - VCC, EXEC and M0 are not followed: what is read from them is
 //!   `Unknown`. So is what a vector instruction writes to an SGPR.
 //! - A write to a tuple on a register it cannot start on, or to an SGPR an
@@ -53,9 +54,9 @@ use anaconda_wave::input::{Interpolated, Read};
 use anaconda_wave::jump::{CALLS, CALL_PLACE, CALL_REGISTER, JUMP_REGISTER};
 use anaconda_wave::memory::{ScalarLoad, DWORD_BYTES};
 use anaconda_wave::scalar::{
-    hardware_register, immediate, mode_write, register_write, Pure, CLEAR_BIT, CLEAR_BIT_64,
-    CONDITIONAL_MOVE, CONDITIONAL_MOVE_64, EXTRACT_FIELD, MODE_REGISTER, MOVE_CONSTANT,
-    MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64,
+    hardware_register, immediate, mode_write, register_write, Pure, ADD_CONSTANT, CLEAR_BIT,
+    CLEAR_BIT_64, CONDITIONAL_MOVE, CONDITIONAL_MOVE_64, COUNTER_WAITS, EXTRACT_FIELD,
+    MODE_REGISTER, MOVE_CONSTANT, MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64,
 };
 use anaconda_wave::vector::{lanewise, split, Lanewise};
 use anaconda_wave::{base_name, Refusal, SGPRS};
@@ -86,10 +87,6 @@ const READS_DESTINATION: [&str; 5] = [
     SET_BIT,
     SET_BIT_64,
 ];
-/// The SOPK sum, which the interpreter does not run: it adds its
-/// immediate to its SDST operand (ISA XML), which it reads and the pass
-/// makes `Unknown`.
-const ADD_CONSTANT: &str = "s_addk_i32";
 /// How the SOPK compares' names start. Their SDST operand is a source:
 /// they write SCC only (ISA XML).
 const COMPARE_CONSTANT: &str = "s_cmpk_";
@@ -449,6 +446,10 @@ impl State {
 
     /// A scalar operation the pass follows; false for any other.
     fn scalar(&mut self, at: usize, inst: &Instruction, name: &str) -> bool {
+        // A counter wait changes no register and not SCC (`COUNTER_WAITS`).
+        if COUNTER_WAITS.contains(&name) {
+            return true;
+        }
         let source = |field| inst.operand(field);
         let Some(dst) = source(Field::Sdst) else {
             return self.computed(at, inst, name);
@@ -598,9 +599,16 @@ pub(crate) fn writes_scc(name: &str) -> bool {
 pub(crate) fn destinations(inst: &Instruction) -> Vec<&Operand> {
     match inst.encoding {
         Encoding::Smem => inst.operand(Field::Sdata).into_iter().collect(),
-        Encoding::Sopk if base_name(inst.info.name).starts_with(COMPARE_CONSTANT) => Vec::new(),
+        Encoding::Sopk if reads_sdst_only(base_name(inst.info.name)) => Vec::new(),
         _ => split(inst).0.iter().collect(),
     }
+}
+
+/// Whether SOPK opcode `name` only reads its SDST operand: a compare,
+/// which writes SCC alone, or a counter wait, which writes nothing (ISA
+/// XML).
+fn reads_sdst_only(name: &str) -> bool {
+    name.starts_with(COMPARE_CONSTANT) || COUNTER_WAITS.contains(&name)
 }
 
 /// What reads a register tuple.

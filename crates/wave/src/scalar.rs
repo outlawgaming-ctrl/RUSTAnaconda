@@ -19,13 +19,25 @@ const QUAD_BITS: u64 = (1 << QUAD_LANES) - 1;
 pub const FIELD_WIDTH: Refusal =
     Refusal::Unestablished("a bit field of 32 or more bits extracted from a dword");
 
+/// What the interpreter gives `s_bfe_i32` of a field that runs past bit
+/// 31: the vendor's ISA XML says only that the field is sign-extended, so
+/// whether its top bit is the field's or bit 31 is not established
+/// (CREDITS.md).
+pub const SIGNED_FIELD_END: Refusal =
+    Refusal::Unestablished("a signed bit field that runs past bit 31");
+
 /// The opcode that multiplies its destination by its immediate, and so
 /// reads the destination.
 pub const MULTIPLY_CONSTANT: &str = "s_mulk_i32";
+/// The opcode that adds its sign-extended immediate to its destination,
+/// and so reads the destination; SCC is the sum's signed overflow.
+pub const ADD_CONSTANT: &str = "s_addk_i32";
 /// The opcode that writes its sign-extended immediate.
 pub const MOVE_CONSTANT: &str = "s_movk_i32";
-/// The bit field extract the interpreter runs.
+/// The bit field extracts the interpreter runs: unsigned and signed.
 pub const EXTRACT_FIELD: &str = "s_bfe_u32";
+/// See [`EXTRACT_FIELD`].
+pub const EXTRACT_SIGNED_FIELD: &str = "s_bfe_i32";
 /// The moves made when SCC is set, of a dword and of two.
 pub const CONDITIONAL_MOVE: &str = "s_cmov_b32";
 /// See [`CONDITIONAL_MOVE`].
@@ -59,6 +71,27 @@ pub fn field_width(field: u32) -> u32 {
 pub fn extracted(data: u32, field: u32) -> Option<u32> {
     let mask = 1u32.checked_shl(field_width(field))? - 1;
     Some(data >> (field & FIELD_OFFSET) & mask)
+}
+
+/// The field of `data` that `field` names, as [`extracted`] reads it,
+/// with its top bit copied above it; a width of 0 gives 0.
+/// [`FIELD_WIDTH`] for a width of 32 or more, and [`SIGNED_FIELD_END`] for
+/// a field that runs past bit 31.
+pub fn extracted_signed(data: u32, field: u32) -> Result<u32, Refusal> {
+    let width = field_width(field);
+    if width >= DWORD_BITS {
+        return Err(FIELD_WIDTH);
+    }
+    let offset = field & FIELD_OFFSET;
+    if offset + width > DWORD_BITS {
+        return Err(SIGNED_FIELD_END);
+    }
+    if width == 0 {
+        return Ok(0);
+    }
+    // The field's top bit to bit 31, then back down copying it.
+    let top = data << (DWORD_BITS - offset - width);
+    Ok(((top as i32) >> (DWORD_BITS - width)) as u32)
 }
 
 /// The write of a literal to hardware register bits.
@@ -176,6 +209,18 @@ fn carry(wide: u64, carried: bool) -> (u64, Option<bool>) {
     (wide & LOW_DWORD, Some(carried))
 }
 
+/// A minimum or maximum: source 0 when `first`, else source 1, with SCC
+/// set when source 0 is the one chosen (ISA XML). Equal sources choose
+/// source 1, so SCC is clear (CREDITS.md).
+fn chosen(first: bool, a: u64, b: u64) -> (u64, Option<bool>) {
+    (if first { a } else { b }, Some(first))
+}
+
+/// The high dword of the 64-bit product of two signed dwords.
+fn signed_product_high(a: u64, b: u64) -> u64 {
+    u64::from(((signed(a) * signed(b)) >> DWORD_BITS) as u32)
+}
+
 /// A 32-bit signed sum or difference, with SCC its overflow.
 fn overflow(exact: i64) -> (u64, Option<bool>) {
     let wrapped = exact as i32;
@@ -253,6 +298,9 @@ pub const PURE: &[(&str, Pure)] = &[
     ("s_wqm_b64", |a, _, _| nonzero(whole_quads(a))),
     ("s_quadmask_b32", |a, _, _| nonzero(quad_mask(a))),
     ("s_quadmask_b64", |a, _, _| nonzero(quad_mask(a))),
+    ("s_brev_b32", |a, _, _| {
+        keep(u64::from((a as u32).reverse_bits()))
+    }),
     // SOP2
     ("s_add_u32", |a, b, _| carry(a + b, a + b > LOW_DWORD)),
     ("s_sub_u32", |a, b, _| carry(a.wrapping_sub(b), b > a)),
@@ -269,6 +317,14 @@ pub const PURE: &[(&str, Pure)] = &[
     ("s_mul_i32", |a, b, _| {
         keep(u64::from((a as u32).wrapping_mul(b as u32)))
     }),
+    ("s_mul_hi_u32", |a, b, _| {
+        keep((a & LOW_DWORD) * (b & LOW_DWORD) >> DWORD_BITS)
+    }),
+    ("s_mul_hi_i32", |a, b, _| keep(signed_product_high(a, b))),
+    ("s_min_u32", |a, b, _| chosen(a < b, a, b)),
+    ("s_max_u32", |a, b, _| chosen(a > b, a, b)),
+    ("s_min_i32", |a, b, _| chosen(signed(a) < signed(b), a, b)),
+    ("s_max_i32", |a, b, _| chosen(signed(a) > signed(b), a, b)),
     ("s_and_b32", |a, b, _| nonzero(a & b)),
     ("s_and_b64", |a, b, _| nonzero(a & b)),
     ("s_or_b32", |a, b, _| nonzero(a | b)),
@@ -370,7 +426,14 @@ impl Wave64 {
         match name {
             MOVE_CONSTANT => return self.move_constant(inst),
             MULTIPLY_CONSTANT => return self.multiply_constant(inst),
-            EXTRACT_FIELD => return self.extract_field(inst),
+            ADD_CONSTANT => return self.add_constant(inst),
+            EXTRACT_FIELD => {
+                return self.extract_field(inst, |data, field| {
+                    extracted(data, field).ok_or(FIELD_WIDTH)
+                })
+            }
+            EXTRACT_SIGNED_FIELD => return self.extract_field(inst, extracted_signed),
+            _ if COUNTER_WAITS.contains(&name) => return Ok(()),
             CONDITIONAL_MOVE | CONDITIONAL_MOVE_64 => return self.conditional_move(inst),
             CLEAR_BIT | CLEAR_BIT_64 => return self.set_bit(inst, false),
             SET_BIT | SET_BIT_64 => return self.set_bit(inst, true),
@@ -428,15 +491,31 @@ impl Wave64 {
         self.write(inst, dst, u64::from(product))
     }
 
-    /// `s_bfe_u32`: a field of source 0, named by source 1 ([`extracted`]),
-    /// and SCC set when it is not zero. A destination the interpreter does
-    /// not write is refused whatever the width.
-    fn extract_field(&mut self, inst: &Instruction) -> Result<(), Refusal> {
+    /// `s_addk_i32`: the destination plus the sign-extended 16-bit
+    /// immediate, and SCC its signed overflow, as `s_add_i32`'s.
+    fn add_constant(&mut self, inst: &Instruction) -> Result<(), Refusal> {
+        let dst = destination(inst)?;
+        let addend = i64::from(immediate(inst)?);
+        let (sum, scc) = overflow(signed(self.read(inst, dst)?) + addend);
+        self.write(inst, dst, sum)?;
+        self.scc = scc == Some(true);
+        Ok(())
+    }
+
+    /// `s_bfe_u32` and `s_bfe_i32`: the field of source 0 that source 1
+    /// names, by `extract` ([`extracted`], [`extracted_signed`]), and SCC
+    /// set when it is not zero. A destination the interpreter does not
+    /// write is refused whatever the field.
+    fn extract_field(
+        &mut self,
+        inst: &Instruction,
+        extract: fn(u32, u32) -> Result<u32, Refusal>,
+    ) -> Result<(), Refusal> {
         let data = self.source(inst, Field::Ssrc0)? as u32;
         let field = self.source(inst, Field::Ssrc1)? as u32;
         let dst = destination(inst)?;
         Register::written(inst, dst)?;
-        let result = extracted(data, field).ok_or(FIELD_WIDTH)?;
+        let result = extract(data, field)?;
         self.write(inst, dst, u64::from(result))?;
         self.scc = result != 0;
         Ok(())
@@ -506,6 +585,23 @@ pub enum Condition {
     /// When "EXEC is zero" is this (`s_cbranch_execz`, `s_cbranch_execnz`).
     ExecZero(bool),
 }
+
+/// The SOPK waits for one counter each, which the interpreter runs as the
+/// next instruction, as it runs the SOPP `s_waitcnt` (see [`Control::of`]).
+///
+/// That is exact because nothing is ever outstanding: every memory access
+/// the interpreter runs (scalar and buffer loads, image samples, exports)
+/// has its whole effect in the instruction that makes it, and every LDS
+/// access and memory store is refused. So each counter is 0 whenever a
+/// wait is reached, and a wait for any level its SDST operand and
+/// immediate name is met at once. The SDST operand is read, not written
+/// (ISA XML), so the wait changes no register.
+pub const COUNTER_WAITS: [&str; 4] = [
+    "s_waitcnt_vmcnt",
+    "s_waitcnt_expcnt",
+    "s_waitcnt_lgkmcnt",
+    "s_waitcnt_vscnt",
+];
 
 /// What an SOPP instruction does to the program counter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

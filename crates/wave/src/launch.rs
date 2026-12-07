@@ -21,7 +21,7 @@
 //! ([`HELPER_MASK`], [`HELPER_FIRST`], [`HELPER_STORE`]).
 
 use crate::access::{LaneSource, Register, Source};
-use crate::scalar::{destination, EXEC_OPS, MULTIPLY_CONSTANT};
+use crate::scalar::{destination, ADD_CONSTANT, EXEC_OPS, MULTIPLY_CONSTANT};
 use crate::vector::{lanewise, split, Lanewise, MASK_SOURCE};
 use crate::{base_name, Error, Refusal, Wave64, LANES, QUAD_LANES, VGPRS};
 use anaconda_rdna::{Encoding, Instruction, Modifiers, Value};
@@ -141,7 +141,8 @@ pub fn crosses(inst: &Instruction) -> bool {
 /// as a scalar source of anything but a mask-to-mask operation, or as the
 /// value a vector instruction gives every lane. A carry-in or select mask
 /// is read by lane, and is not one; a third value ([`Lanewise::third`])
-/// is a value like the first two. `s_mulk_i32` reads its destination.
+/// is a value like the first two. `s_mulk_i32` and `s_addk_i32` read
+/// their destination.
 pub fn reads_mask_as_number(inst: &Instruction) -> bool {
     use Register::{ExecHi, ExecLo, VccHi, VccLo};
     let is_mask = |source| matches!(source, Source::Register(ExecLo | ExecHi | VccLo | VccHi));
@@ -154,8 +155,9 @@ pub fn reads_mask_as_number(inst: &Instruction) -> bool {
             let sized = name.strip_suffix("_b32").or(name.strip_suffix("_b64"));
             let mask_to_mask = sized.is_some_and(|op| MASK_TO_MASK.contains(&op))
                 || EXEC_OPS.iter().any(|(op, _, _)| *op == name);
-            let multiplied = destination(inst).ok().filter(|_| name == MULTIPLY_CONSTANT);
-            let read = sources.iter().chain(multiplied);
+            let by_constant = [MULTIPLY_CONSTANT, ADD_CONSTANT].contains(&name);
+            let constant_onto = destination(inst).ok().filter(|_| by_constant);
+            let read = sources.iter().chain(constant_onto);
             let read = read.filter_map(|op| Source::of(inst, op).ok());
             read.into_iter()
                 .any(|(source, _)| is_test(source) || !mask_to_mask && is_mask(source))

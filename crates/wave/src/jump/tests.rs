@@ -42,7 +42,7 @@ const ADD_TO_LINK: Line = ("s_add_u32 s30, s30, 4", &[0x801e841e]);
 const SET_V1: Line = ("v_mov_b32_e32 v1, 7", &[0x7e020287]);
 const SET_V2: Line = ("v_mov_b32_e32 v2, 9", &[0x7e040289]);
 const BUMP_V1: Line = ("v_add_nc_u32_e32 v1, 1, v1", &[0x4a020281]);
-const NOT_RUN: Line = ("s_brev_b32 s0, s1", &[0xbe800b01]);
+const NOT_RUN: Line = ("s_abs_i32 s0, s1", &[0xbe803401]);
 
 /// A wave with every lane active and the callees' entries in s[2:3] and
 /// s[4:5].
