@@ -68,6 +68,8 @@ const CULL_NONE: u32 = 1;
 const CULL_BACK: u32 = 3;
 /// D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF.
 const CONSERVATIVE_OFF: u32 = 0;
+/// D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON.
+const CONSERVATIVE_ON: u32 = 1;
 
 const DEPTH_WRITE_ZERO: u32 = 0;
 const DEPTH_WRITE_ALL: u32 = 1;
@@ -231,7 +233,7 @@ pub fn carried(pipeline: &Pipeline<'_>) -> Result<Carried, String> {
             _ => {}
         }
     }
-    let carried = Carried {
+    let mut carried = Carried {
         blend: blend.ok_or("no blend record")?,
         sample_mask: sample_mask.ok_or("no sample mask record")?,
         rasterizer: rasterizer.ok_or("no rasterizer record")?,
@@ -248,21 +250,27 @@ pub fn carried(pipeline: &Pipeline<'_>) -> Result<Carried, String> {
     if topology == TOPOLOGY_RECTANGLE && cull_mode != CULL_NONE {
         return Err(format!("rectangle with cull mode {cull_mode}"));
     }
-    with_depth_format(&carried.depth_stencil, depth_format)?;
+    carried.depth_stencil = with_depth_format(&carried.depth_stencil, depth_format)?;
     Ok(carried)
 }
 
-/// Whether `depth_stencil` can test a depth target of the DXGI `format`:
-/// a depth format, and one named at all when depth or stencil is tested.
-fn with_depth_format(depth_stencil: &DepthStencil, format: u32) -> Result<(), String> {
+/// `depth_stencil` testing a depth target of the DXGI `format`, which is
+/// a depth format or none. With none there is no depth target, so the
+/// console tests nothing (run 213: 33 pipelines test with none), and
+/// neither does the host.
+fn with_depth_format(depth_stencil: &DepthStencil, format: u32) -> Result<DepthStencil, String> {
     if format == NO_DEPTH_FORMAT {
-        if depth_stencil.depth || depth_stencil.stencil || depth_stencil.depth_bounds_test {
-            return Err("a depth or stencil test with no depth format".into());
-        }
-    } else if !DEPTH_FORMATS.contains(&format) {
+        return Ok(DepthStencil {
+            depth: false,
+            stencil: false,
+            depth_bounds_test: false,
+            ..*depth_stencil
+        });
+    }
+    if !DEPTH_FORMATS.contains(&format) {
         return Err(format!("depth format {format}, not a depth format"));
     }
-    Ok(())
+    Ok(*depth_stencil)
 }
 
 /// `blend`, every target checked, even those past the render target
@@ -396,7 +404,9 @@ fn carried_rasterizer(r: &Rasterizer) -> Result<Rasterizer, String> {
     if r.forced_sample_count != 0 {
         return Err(format!("forced sample count {}", r.forced_sample_count));
     }
-    if r.conservative != CONSERVATIVE_OFF {
+    // Carried as it is: a host without conservative rasterization makes
+    // no pipeline, and its draws are refused as not made.
+    if r.conservative > CONSERVATIVE_ON {
         return Err(format!("conservative rasterization {}", r.conservative));
     }
     for (name, bits) in [
@@ -456,8 +466,6 @@ mod tests {
     const STENCIL_REPLACE: u32 = 3;
     const COMPARISON_LESS_EQUAL: u32 = 4;
     const CULL_FRONT: u32 = 2;
-    /// D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON.
-    const CONSERVATIVE_ON: u32 = 1;
 
     const CODE: Option<Blob> = Some(Blob {
         address: 0x1000,
@@ -661,7 +669,7 @@ mod tests {
     }
 
     #[test]
-    fn a_depth_format_is_a_depth_format_and_named_for_a_depth_test() {
+    fn a_depth_format_is_a_depth_format_and_none_tests_nothing() {
         for format in DEPTH_FORMATS {
             let named = Subobject::DepthStencilFormat(format);
             assert!(carried(&pipeline(vec![named])).is_ok(), "{format}");
@@ -673,10 +681,6 @@ mod tests {
             "depth format 41, not a depth format"
         );
         let none = Subobject::DepthStencilFormat(NO_DEPTH_FORMAT);
-        assert_eq!(
-            refusal(none.clone()),
-            "a depth or stencil test with no depth format"
-        );
         let tests = [
             (true, false, false),
             (false, true, false),
@@ -694,10 +698,8 @@ mod tests {
                     };
                 }
             }
-            assert_eq!(
-                carried(&tested),
-                Err("a depth or stencil test with no depth format".to_string())
-            );
+            let carried = carried(&tested).unwrap().depth_stencil;
+            assert!(!(carried.depth || carried.stencil || carried.depth_bounds_test));
         }
         // No test needs no depth target.
         let mut untested = pipeline(vec![none]);
@@ -821,8 +823,8 @@ mod tests {
             "forced sample count 4"
         );
         assert_eq!(
-            refused(|r| r.conservative = 1),
-            "conservative rasterization 1"
+            refused(|r| r.conservative = 2),
+            "conservative rasterization 2"
         );
         assert_eq!(
             refused(|r| r.depth_bias_clamp = f32::NAN.to_bits()),
@@ -930,10 +932,7 @@ mod tests {
             conservative: CONSERVATIVE_ON,
             ..unculled
         };
-        assert_eq!(
-            carried(&rectangles(conservative)),
-            Err(format!("conservative rasterization {CONSERVATIVE_ON}"))
-        );
+        assert!(carried(&rectangles(conservative)).is_ok());
     }
 
     /// A depth target written ALWAYS, all of it, with stencil off.
