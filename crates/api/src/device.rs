@@ -332,6 +332,10 @@ const BARRIER: usize = 146;
 /// call run 182 logged passes these six words, one command and no count
 /// buffer.
 const EXECUTE_INDIRECT: usize = 61;
+/// `DispatchMesh(u32 x, u32 y, u32 z)`: the thread group counts of a mesh
+/// dispatch. Its logged call sites jump to it through the list's table with
+/// the counts in edx, r8d and r9d, y and z each 1.
+const DISPATCH_MESH: usize = 129;
 /// The console's frame pacing, read from run 26's call sites:
 /// `(output, interval in microseconds, period in intervals, flags)` (the
 /// title passes 33 333 us, a 30 Hz interval, with period 3 or 2), then
@@ -1003,6 +1007,9 @@ struct Pipeline {
     description: Option<anaconda_memory::list::Pipeline>,
     /// Made by the description form, which makes only compute pipelines.
     compute: bool,
+    /// Its stream holds the console's primitive shader record: a mesh
+    /// pipeline, drawn by mesh dispatches (docs/shader-draw-form.md §12).
+    mesh: bool,
 }
 
 /// The console's pipeline-state creation from a description `(desc, 0, 0,
@@ -1026,6 +1033,7 @@ extern "win64" fn create_pipeline_state(
         object,
         description: None,
         compute: true,
+        mesh: false,
     })
 }
 
@@ -1044,7 +1052,7 @@ extern "win64" fn create_pipeline_state_stream(
     let [size, stream] = bytes(desc.cast::<[u8; 16]>()).map_or([0; 2], |b| {
         [0, 8].map(|o| u64::from_le_bytes(b[o..o + 8].try_into().unwrap()))
     });
-    let (lines, description) = shaders::of_stream(stream, size);
+    let (lines, description, mesh) = shaders::of_stream(stream, size);
     for line in lines {
         eprintln!("[shader] {line}");
     }
@@ -1053,6 +1061,7 @@ extern "win64" fn create_pipeline_state_stream(
         object,
         description,
         compute: false,
+        mesh,
     })
 }
 
@@ -1892,6 +1901,7 @@ const fn list_vtable() -> Vtable {
     v.0[COPY_BUFFER_REGION] = list::copy_buffer_region as *const ();
     v.0[BARRIER] = list::barrier as *const ();
     v.0[EXECUTE_INDIRECT] = list::execute_indirect as *const ();
+    v.0[DISPATCH_MESH] = list::dispatch_mesh as *const ();
     v
 }
 
@@ -2363,7 +2373,7 @@ mod tests {
         let mut c = std::ptr::null();
         let sized = [described.len() as u64, described.as_ptr() as u64];
         assert_eq!(from_stream(&DEVICE, &sized, &[6; 16], &mut c), S_OK);
-        let (_, number) = shaders::of_stream(sized[1], sized[0]);
+        let (_, number, _) = shaders::of_stream(sized[1], sized[0]);
         assert!(number.is_some());
         for (p, description) in [(a, None), (b, None), (c, number)] {
             assert!(is_kind(p, PIPELINE_KIND));

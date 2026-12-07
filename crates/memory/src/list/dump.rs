@@ -118,14 +118,16 @@ pub fn draw_dump(
         return None;
     }
     // The last pipeline command is the fold's pipeline: a bind sets it and
-    // an undescribed bind (`NoPipeline`) clears it, in `Bound::apply`;
+    // an undescribed or mesh bind (`NoPipeline`, `MeshPipeline`) clears it,
+    // in `Bound::apply`;
     // finding it from the end spares a whole fold for each draw of a
     // dumped description.
-    let last = recording
-        .commands()
-        .iter()
-        .rev()
-        .find(|c| matches!(c, Command::Pipeline(_) | Command::NoPipeline));
+    let last = recording.commands().iter().rev().find(|c| {
+        matches!(
+            c,
+            Command::Pipeline(_) | Command::NoPipeline | Command::MeshPipeline
+        )
+    });
     let Some(Command::Pipeline(pipeline)) = last else {
         return None;
     };
@@ -560,6 +562,16 @@ mod tests {
         assert_eq!(dump(&fresh, &r), None, "an undescribed bind unbinds");
         assert_eq!(
             fresh.lock().unwrap().admit(8),
+            Some(1),
+            "and admits nothing"
+        );
+        let mut mesh = Recording::new();
+        mesh.push(pipeline(9));
+        mesh.push(Command::MeshPipeline);
+        let fresh = Mutex::new(Dumps::new());
+        assert_eq!(dump(&fresh, &mesh), None, "a mesh bind unbinds");
+        assert_eq!(
+            fresh.lock().unwrap().admit(9),
             Some(1),
             "and admits nothing"
         );

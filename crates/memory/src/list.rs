@@ -365,6 +365,16 @@ pub enum Command {
     /// before the list runs. Work, like [`Command::Dispatch`], and refused
     /// by replay with it.
     DispatchIndirect { arguments: u64, offset: u64 },
+    /// Slot 129, `DispatchMesh(u32 x, u32 y, u32 z)`: the thread group
+    /// counts of a mesh dispatch, each 1 to [`DISPATCH_GROUPS_MAX`], drawn
+    /// with the mesh pipeline bound before it ([`Command::MeshPipeline`]).
+    /// Work, not bound state; replay refuses it until mesh work is made
+    /// (docs/shader-draw-form.md §12).
+    DispatchMesh { x: u32, y: u32, z: u32 },
+    /// Slot 61, `ExecuteIndirect` of one mesh dispatch whose group counts
+    /// lie at `offset` in the `arguments` buffer resource. Work, like
+    /// [`Command::DispatchMesh`], and refused by replay with it.
+    DispatchMeshIndirect { arguments: u64, offset: u64 },
     /// Slot 20, `IASetPrimitiveTopology(u32 topology)`.
     Topology(Topology),
     /// Slot 20 with a value that is not served: the topology set before it
@@ -388,6 +398,12 @@ pub enum Command {
     /// made, or no pipeline object at all. It unbinds, so no draw after it
     /// is made with the pipeline bound before it.
     NoPipeline,
+    /// Slot 25 called with a mesh pipeline: one whose stream holds the
+    /// console's primitive shader record, which a mesh dispatch draws with
+    /// (docs/shader-draw-form.md §12). It unbinds the graphics pipeline as
+    /// [`Command::NoPipeline`] does, and a draw after it is refused by
+    /// name.
+    MeshPipeline,
     /// Slot 32 (PC slot 28), `SetDescriptorHeaps(u32 count, *const *heap)`:
     /// the heaps by id, in order, `None` past the count.
     DescriptorHeaps([Option<u64>; DESCRIPTOR_HEAPS_MAX]),
@@ -612,6 +628,8 @@ impl Recording {
                     | Command::DrawIndexed { .. }
                     | Command::Dispatch { .. }
                     | Command::DispatchIndirect { .. }
+                    | Command::DispatchMesh { .. }
+                    | Command::DispatchMeshIndirect { .. }
             )
         };
         self.commands.iter().filter(work).count() as u64
@@ -712,6 +730,9 @@ impl RootView {
 pub struct Bound {
     /// The pipeline slot 25 bound.
     pub pipeline: Option<Pipeline>,
+    /// Whether the last slot 25 call bound a mesh pipeline
+    /// ([`Command::MeshPipeline`]); `pipeline` is `None` then.
+    pub mesh: bool,
     /// The graphics root signature's id, bound by slot 34.
     pub graphics_root_signature: Option<u64>,
     /// The compute root signature's id, bound by slot 33.
@@ -767,8 +788,9 @@ impl Bound {
             Command::Scissors(span) => self.scissors = Some(span),
             Command::BlendFactor(span) => self.blend_factor = Some(span),
             Command::StencilRef(value) => self.stencil_ref = value,
-            Command::Pipeline(pipeline) => self.pipeline = Some(pipeline),
-            Command::NoPipeline => self.pipeline = None,
+            Command::Pipeline(pipeline) => (self.pipeline, self.mesh) = (Some(pipeline), false),
+            Command::NoPipeline => (self.pipeline, self.mesh) = (None, false),
+            Command::MeshPipeline => (self.pipeline, self.mesh) = (None, true),
             Command::DescriptorHeaps(heaps) => self.descriptor_heaps = heaps,
             Command::Topology(topology) => self.topology = Some(topology),
             Command::NoTopology => self.topology = None,
@@ -838,7 +860,9 @@ impl Bound {
             | Command::Draw { .. }
             | Command::DrawIndexed { .. }
             | Command::Dispatch { .. }
-            | Command::DispatchIndirect { .. } => {}
+            | Command::DispatchIndirect { .. }
+            | Command::DispatchMesh { .. }
+            | Command::DispatchMeshIndirect { .. } => {}
         }
     }
 
@@ -1654,6 +1678,14 @@ mod tests {
         assert_eq!(draw_refusal(&bound, 1, 0, 0), Some(Refusal::NoPipeline));
         bound.apply(Command::Pipeline(PIPELINE));
         assert_eq!(draw_refusal(&bound, 1, 0, 0), None, "a later bind draws");
+        bound.apply(Command::MeshPipeline);
+        assert!(
+            bound.mesh && bound.pipeline.is_none(),
+            "a mesh bind unbinds"
+        );
+        assert_eq!(draw_refusal(&bound, 1, 0, 0), Some(Refusal::NoPipeline));
+        bound.apply(Command::Pipeline(PIPELINE));
+        assert!(!bound.mesh, "a later bind clears it");
     }
 
     #[test]

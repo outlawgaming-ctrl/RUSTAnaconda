@@ -46,7 +46,7 @@ use super::{
     SET_GRAPHICS_ROOT_DESCRIPTOR_TABLE, SET_GRAPHICS_ROOT_SIGNATURE, SET_GRAPHICS_ROOT_VIEW,
     SET_PIPELINE_STATE, S_OK, WAIT_MEMORY, WRITE_TIMESTAMP, WRITE_VALUE,
 };
-use super::{CommandSignature, COMMAND_SIGNATURE_KIND, EXECUTE_INDIRECT};
+use super::{CommandSignature, COMMAND_SIGNATURE_KIND, DISPATCH_MESH, EXECUTE_INDIRECT};
 use super::{
     CLEAR_BRACKET, OM_SET_STENCIL_REF, SET_DEPTH_BOUNDS, SET_PIPELINE_BIT, SET_SAMPLE_MASK,
     SET_STATE_BYTES,
@@ -534,14 +534,40 @@ handler!(
 );
 
 fn dispatched(on: bool, this: *const List, words: Words) -> u32 {
-    let [x, y, z] = [0, 1, 2].map(|i| words[i] as u32);
+    let [x, y, z] = group_counts(words);
     record(on, this, DISPATCH, words, |_| {
-        // D3D12 takes 0 as a dispatch of nothing, but no logged call
-        // passes it, so it is not served.
-        let taken = [x, y, z]
-            .iter()
-            .all(|groups| (1..=DISPATCH_GROUPS_MAX).contains(groups));
-        taken.then_some(Command::Dispatch { x, y, z })
+        groups_taken([x, y, z]).then_some(Command::Dispatch { x, y, z })
+    })
+}
+
+/// The three thread group counts a dispatch passes in its first three
+/// words; its call sites write 32 bits of each.
+fn group_counts(words: Words) -> [u32; 3] {
+    [0, 1, 2].map(|i| words[i] as u32)
+}
+
+/// Whether a dispatch of `groups` is served: each count 1 to
+/// [`DISPATCH_GROUPS_MAX`]. D3D12 takes 0 as a dispatch of nothing, but no
+/// logged call passes it, so it is not served.
+fn groups_taken(groups: [u32; 3]) -> bool {
+    groups
+        .iter()
+        .all(|count| (1..=DISPATCH_GROUPS_MAX).contains(count))
+}
+
+handler!(
+    /// Slot 129, `DispatchMesh(u32 x, u32 y, u32 z)`: the thread group
+    /// counts of a mesh dispatch, which draws with the mesh pipeline bound
+    /// (docs/shader-draw-form.md §12). Recorded as slot 14's dispatches
+    /// are, and refused by replay until mesh work is made.
+    dispatch_mesh,
+    dispatched_mesh
+);
+
+fn dispatched_mesh(on: bool, this: *const List, words: Words) -> u32 {
+    let [x, y, z] = group_counts(words);
+    record(on, this, DISPATCH_MESH, words, |_| {
+        groups_taken([x, y, z]).then_some(Command::DispatchMesh { x, y, z })
     })
 }
 
@@ -892,6 +918,9 @@ fn pipeline_state(on: bool, this: *const List, words: Words) -> u32 {
             // replaces the graphics one, so a later draw finds none bound;
             // dispatches are refused and counted by replay.
             Some(p) if p.compute => Some(Command::NoPipeline),
+            // A mesh pipeline: its mesh dispatches are recorded, and refused
+            // by replay until mesh work is made (§12).
+            Some(p) if p.mesh => Some(Command::MeshPipeline),
             Some(Pipeline {
                 description: Some(d),
                 ..
@@ -1320,9 +1349,10 @@ handler!(
     /// commands, argument buffer, u64 argument offset, count buffer, u64
     /// count offset)`. Every call run 182 logged, from frame 536, passes a
     /// signature of one 12-byte argument, one command and no count buffer.
-    /// That form is served when the argument is a dispatch: one
+    /// That form is served when the argument is a dispatch, as one
     /// `Command::DispatchIndirect`, which replay refuses as compute, as it
-    /// does slot 14's dispatches.
+    /// does slot 14's dispatches; or a mesh dispatch, as one
+    /// `Command::DispatchMeshIndirect`, which it refuses as slot 129's.
     execute_indirect,
     executed_indirect
 );
@@ -1332,31 +1362,38 @@ const INDIRECT_DISPATCH: u32 = 2;
 /// The console's own dispatch argument type: its signature's stride is a
 /// dispatch's 12 bytes, and nothing else is in it (run 184).
 const INDIRECT_DISPATCH_CONSOLE: u32 = 105;
+/// `D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH`: the type of the mesh
+/// pipelines' indirect calls, which pass the same one-command form.
+const INDIRECT_DISPATCH_MESH: u32 = 10;
 
 fn executed_indirect(on: bool, this: *const List, words: Words) -> u32 {
     let [signature, commands, arguments, offset, count] = [0, 1, 2, 3, 4].map(|i| words[i] as u64);
     record(on, this, EXECUTE_INDIRECT, words, |_| {
-        let taken = dispatch_signature(signature)
-            && commands == 1
-            && count == 0
-            && host_object(arguments, RESOURCE_KIND);
-        taken.then_some(Command::DispatchIndirect { arguments, offset })
+        let taken = commands == 1 && count == 0 && host_object(arguments, RESOURCE_KIND);
+        taken.then_some(())?;
+        match sole_argument(signature)? {
+            INDIRECT_DISPATCH | INDIRECT_DISPATCH_CONSOLE => {
+                Some(Command::DispatchIndirect { arguments, offset })
+            }
+            INDIRECT_DISPATCH_MESH => Some(Command::DispatchMeshIndirect { arguments, offset }),
+            _ => None,
+        }
     })
 }
 
-/// Whether `id` names a command signature this module made whose one
-/// argument is a dispatch.
-fn dispatch_signature(id: u64) -> bool {
+/// The argument type of `id` when it names a command signature this
+/// module made with exactly one argument.
+fn sole_argument(id: u64) -> Option<u32> {
     if !host_object(id, COMMAND_SIGNATURE_KIND) {
-        return false;
+        return None;
     }
     // SAFETY: its vtable is the command signature's, so it is one made
     // here, alive for the process.
     let signature = unsafe { &*(id as *const CommandSignature) };
-    matches!(
-        signature.arguments.as_deref(),
-        Some([INDIRECT_DISPATCH | INDIRECT_DISPATCH_CONSOLE])
-    )
+    match signature.arguments.as_deref()? {
+        &[argument] => Some(argument),
+        _ => None,
+    }
 }
 
 /// The bytes slot 71 writes: one u32.
@@ -1567,6 +1604,7 @@ mod tests {
                 plan_changed: None,
             }),
             compute: false,
+            mesh: false,
         });
         for pipeline in &pipelines {
             let p: *const c_void = (pipeline as *const Pipeline).cast();
@@ -1578,6 +1616,7 @@ mod tests {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
             description: None,
             compute: false,
+            mesh: false,
         };
         let u: *const c_void = (&undescribed as *const Pipeline).cast();
         assert_eq!(pipeline_state(true, l, w(&[u as usize])), E_NOTIMPL);
@@ -1596,6 +1635,7 @@ mod tests {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
             description: None,
             compute: true,
+            mesh: false,
         };
         let c = &compute as *const Pipeline as usize;
         assert_eq!(pipeline_state(true, l, w(&[c])), S_OK);
@@ -1611,6 +1651,55 @@ mod tests {
     }
 
     #[test]
+    fn a_mesh_pipeline_is_served_as_a_mesh_bind() {
+        let l = list();
+        let mesh = Pipeline {
+            object: Object::new(&VTABLES[PIPELINE_KIND]),
+            description: None,
+            compute: false,
+            mesh: true,
+        };
+        let m = &mesh as *const Pipeline as usize;
+        assert_eq!(pipeline_state(true, l, w(&[m])), S_OK);
+        assert_eq!(commands(l), [Command::MeshPipeline]);
+        assert_eq!(marked(l), (0, None), "a mesh pipeline does not mark");
+        let off = list();
+        assert_eq!(pipeline_state(false, off, w(&[m])), E_NOTIMPL);
+        assert_eq!(marked(off).1, Some(SET_PIPELINE_STATE));
+    }
+
+    #[test]
+    fn a_mesh_dispatch_is_recorded_as_work_with_the_dispatch_rules() {
+        let l = list();
+        // The logged form: x, 1 and 1, then made-up leftover stack words.
+        let logged = w(&[0x28, 1, 1, 7, 0x7fff, 7, 0, 0]);
+        assert_eq!(dispatched_mesh(true, l, logged), S_OK);
+        let max = DISPATCH_GROUPS_MAX as usize;
+        assert_eq!(dispatched_mesh(true, l, w(&[max, 1, 1])), S_OK);
+        let m = DISPATCH_GROUPS_MAX;
+        assert_eq!(
+            commands(l),
+            [
+                Command::DispatchMesh {
+                    x: 0x28,
+                    y: 1,
+                    z: 1
+                },
+                Command::DispatchMesh { x: m, y: 1, z: 1 },
+            ]
+        );
+        // SAFETY: a list made by `list`.
+        assert_eq!(unsafe { &*l }.recording().work(), 2, "it is work");
+        for words in [w(&[0, 1, 1]), w(&[1, 0, 1]), w(&[max + 1, 1, 1])] {
+            let l = list();
+            assert_eq!(dispatched_mesh(true, l, words), E_NOTIMPL, "{words:?}");
+            assert_eq!(marked(l).1, Some(DISPATCH_MESH), "{words:?}");
+        }
+        let off = list();
+        assert_eq!(dispatched_mesh(false, off, w(&[1, 1, 1])), E_NOTIMPL);
+    }
+
+    #[test]
     fn an_undescribed_pipeline_is_unserved_and_recorded_as_an_unbind() {
         let l = list();
         let described = recorded::Pipeline {
@@ -1623,6 +1712,7 @@ mod tests {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
             description,
             compute: false,
+            mesh: false,
         });
         let address = |p: &Pipeline| p as *const Pipeline as usize;
         let before = calls(SET_PIPELINE_STATE);
@@ -2384,12 +2474,27 @@ mod tests {
             S_OK
         );
         assert_eq!(marked(l), (0, None), "the console's dispatch type");
+        let mesh = signature(Some(vec![INDIRECT_DISPATCH_MESH]));
+        let l = list();
+        let words = w(&[mesh, 1, arguments, 0x40, 0, 0, 7, 0x7fff]);
+        assert_eq!(executed_indirect(true, l, words), S_OK);
+        let indirect = Command::DispatchMeshIndirect {
+            arguments: arguments as u64,
+            offset: 0x40,
+        };
+        assert_eq!(commands(l), [indirect], "a mesh dispatch");
         let refused = [
             (w(&[signature(Some(vec![0])), 1, arguments]), "a draw"),
             (
-                w(&[signature(Some(vec![10])), 1, arguments]),
-                "a mesh dispatch",
+                w(&[
+                    signature(Some(vec![INDIRECT_DISPATCH_MESH, 5])),
+                    1,
+                    arguments,
+                ]),
+                "a mesh dispatch and another argument",
             ),
+            (w(&[mesh, 2, arguments]), "two mesh dispatches"),
+            (w(&[signature(Some(vec![])), 1, arguments]), "no argument"),
             (
                 w(&[signature(Some(vec![INDIRECT_DISPATCH, 5])), 1, arguments]),
                 "two arguments",
@@ -2845,6 +2950,7 @@ mod tests {
             COPY_BUFFER_REGION,
             BARRIER,
             EXECUTE_INDIRECT,
+            DISPATCH_MESH,
             OM_SET_STENCIL_REF,
             SET_DEPTH_BOUNDS,
             SET_PIPELINE_BIT,
@@ -2917,6 +3023,7 @@ mod tests {
         assert_eq!(slot(SET_STATE_BYTES), set_state_bytes as *const ());
         assert_eq!(slot(SET_SAMPLE_MASK), set_sample_mask as *const ());
         assert_eq!(slot(CLEAR_BRACKET), clear_bracket as *const ());
+        assert_eq!(slot(DISPATCH_MESH), dispatch_mesh as *const ());
     }
 
     /// The draws `l`'s recording refuses for its mark, and its marking slot.
