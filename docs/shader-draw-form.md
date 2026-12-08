@@ -4784,7 +4784,9 @@ compute, and drawn from what the waves exported.
     draw made and no log line that showed why). Logging and counters
     only: nothing replay makes or refuses changes, no switch is added,
     and nothing new runs on the title thread or where a compute entry is
-    described. A count of 0 was counted nowhere apart:
+    described (a first cut made the queue's argument log take only an x
+    not 0; a run that never reads one then kept reading each indirect
+    mesh argument on the title thread, so it was reverted). A count of 0 was counted nowhere apart:
     `Executed::mesh_indirect_empty` counts the indirect mesh dispatches
     of `indirect_empty`, assumed or not, and the draws' totals line ends
     `; indirect empty: mesh N, compute M`. The draw tallies merged draws
@@ -4799,25 +4801,33 @@ compute, and drawn from what the waves exported.
     (`Host::mesh_read`, `MeshRead`: made, nothing to draw, or refused by
     reason); the host logs the first 32, `[graphics] replay: K of 32:
     indirect mesh read at 0x..: counts [x, y, z], description D, made`.
-    The queue's own log of arguments read after a made dispatch spent its
-    32 slots on cleared records, `[0, 1, 1]`; it now takes only those
-    whose x is not 0. After a compute program's first made dispatch each
-    buffer its tables name is summarized whole, up to 64 MiB from its
-    start, after the first-eight line: `... buffer at 0x..: its 0x.. bytes:
-    N of M dwords not 0, the first at dword I; R of T 32-byte records with
-    x not 0, first [index:x ...]` (`list::evidence::BufferSummary`, at most
-    eight listed; a record is the view's stride when it is structured in
-    whole dwords of at least an argument's twelve bytes, else 32 bytes).
+    The queue's own log of arguments read after a made dispatch still
+    spends its 32 slots on cleared records, `[0, 1, 1]`; replay's mesh
+    read line above is the one that shows an x. Under
+    `ANACONDA_DUMP_COMPUTE`, after a dumped compute program's first made
+    dispatch, each distinct buffer its tables name is summarized whole,
+    up to 64 MiB from its start, after the first-eight line: `... buffer
+    at 0x..: its 0x.. bytes: N of M dwords not 0, the first at dword I; R
+    of T 32-byte records with x not 0, first [index:x ...] (read in U us)`
+    (`list::evidence::BufferSummary`, at most eight listed; a record is
+    the view's stride when it is structured in whole dwords of at least
+    an argument's twelve bytes, else 32 bytes). It is read one dword at a
+    time in `Resolve::ran`, after the execute's fence wait, with the
+    replay lock held, and keeps no copy; the time it took is on the line,
+    as it has not been measured in a run.
     The resolver does not know which buffers are indirect arguments, so
-    every buffer gets the record part. At the same first made dispatch,
-    when the launch names the view heap, each root constant below the
+    every buffer gets the record part. Under the same switch, when that
+    dispatch's launch names the view heap, each root constant below the
     heap's record count is taken as a record index (once each, at most
-    16, as which constants index the heap is not known): `[graphics]
-    resolve: compute program P: first made dispatch: view heap 0x..+0x..
-    records by root constant: [record I (root constant R[W]) [8 raw
-    dwords] host-written; ...] (evidence)`, host-written meaning the
-    record is the host's view record exactly
-    (`BufferView::from_descriptor`). Whether an unserved list call last
+    16, as which constants index the heap is not known), read in
+    `Resolve::ran` too: `[graphics] resolve: compute program P: first
+    made dispatch: view heap 0x..+0x.. records by root constant: [record
+    I (root constant R[W]) [8 raw dwords] S; ...], K more not read
+    (evidence)`, where S is `host record` (the host's view record
+    exactly, `BufferView::from_descriptor`), `tag, not exact` (a record
+    tag in its place but a field the host would not write) or `no tag`
+    (such as a free-list link), and K counts the indexes that fit past
+    the 16. Whether an unserved list call last
     named the record is not said: the resolver keeps no such record.
     The `host pipeline N: compiled ... made in T ms` line ends `, for
     description D`, or `, made at creation`. The measure line read the
@@ -4826,7 +4836,11 @@ compute, and drawn from what the waves exported.
     replayer's counts are now copied after each execute
     (`TitleHeaps::replay_seen`, its sets copied only when they grew) and
     read from there, so those parts never say `busy`; `pipelines busy`
-    and `key bytes busy` still mean a pipeline was being made. The stale
+    and `key bytes busy` still mean a pipeline was being made. The copy is
+    as of the last execute that returned: GPU waits are counted when the
+    next execute settles, so they lag one execute, and in a stuck run the
+    numbers are those of the last execute that finished, with nothing on
+    the line to say so. The stale
     arguments line is spelled `Mesh arguments at` and `Compute arguments
     at` (the kind's name), capital first; no tool in the repository greps
     either spelling, so it is kept.
@@ -4836,9 +4850,10 @@ compute, and drawn from what the waves exported.
     ones included, and a host failure's by kind; only reads with an x
     shown, each outcome; the read's line; the summary all zero, one record
     past the old eight-dword window, x-only counting and the list's cap, a
-    part record and a stride; the heap indexes that fit, once each, capped;
-    a heap record's line, host-written or not; the queue log skipping
-    `[0, 1, 1]`), and clippy-clean for a Windows target. Not run on Windows
+    part record and a stride; the heap indexes that fit, once each, capped,
+    and the count past the cap; a heap record's line in its three states;
+    a host failure's direct mesh count saturating), and clippy-clean for a
+    Windows target. Not run on Windows
     CI, WARP or in the game. The next run should show how many indirect
     mesh dispatches read 0, how many read an x and what refused them,
     whether the cull programs write anywhere in their buffers, and
