@@ -1284,7 +1284,7 @@ mod tests {
         ] {
             let slot = read(&no_records(words, tail), &targets);
             assert!(slot.descriptors.as_ref().unwrap()[4].names_no_bytes());
-            assert_eq!(slot.unknown_slots, 0, "{words:x?}");
+            assert_eq!(slot.unknown_slots, past_read, "{words:x?}");
             assert_eq!(slot.writes_through(SLOT_4), Some(Vec::new()), "{words:x?}");
         }
         let one_record = read(&no_records([0x124, 0, 1, 0], 0), &targets);

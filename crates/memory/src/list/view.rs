@@ -214,6 +214,21 @@ pub struct BufferView {
 }
 
 impl BufferView {
+    /// The view of the `bytes` at `address` that a V# the title wrote
+    /// itself bounds (docs/shader-draw-form.md §12.4 step 41): one-byte
+    /// elements, so its bytes are the bound's exactly; not writable as the
+    /// host's records count it. `None` for a bound of 0, which no buffer
+    /// has.
+    pub fn bounded(address: u64, bytes: u32) -> Option<BufferView> {
+        (bytes != 0).then_some(BufferView {
+            address,
+            elements: bytes,
+            stride: 1,
+            format_code: 0,
+            writable: false,
+        })
+    }
+
     /// The view the two descriptions name, or `None` when a field is not
     /// what the two proven forms hold. `resource` and `view` are the bytes
     /// the title passed, [`RESOURCE_DESC_BYTES`] and [`VIEW_DESC_BYTES`]

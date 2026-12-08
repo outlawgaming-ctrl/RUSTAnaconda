@@ -1391,10 +1391,10 @@ impl Resolve for DrawResolver {
             let said: Vec<_> = buffers
                 .iter()
                 .map(|b| {
-                    let access = if b.view.writable {
-                        "writable"
-                    } else {
-                        "read only"
+                    let access = match (b.title_written, b.view.writable) {
+                        (true, _) => "title-written",
+                        (false, true) => "writable",
+                        (false, false) => "read only",
                     };
                     format!(
                         "table {} slot {} {:#x}+{:#x} {access}",
