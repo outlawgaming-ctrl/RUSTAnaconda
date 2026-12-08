@@ -59,7 +59,7 @@ use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::export::ColourFormat;
 use anaconda_wave::fetch::{Fetch, Format, Input, FLOAT_BYTES};
 use anaconda_wave::memory::Memory;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT;
@@ -1071,6 +1071,47 @@ fn compute_pipelines_compiled_aside_refuse_dispatches_until_done() {
         Some(Unresolved::PipelineNotMade),
         "no entry"
     );
+}
+
+/// What this proves: an urgent mark before any dispatch starts a compute
+/// program's entry compiling aside and flags it (§12.4 step 39); a mark
+/// of a program with no entry, or of one whose pipeline is made, flags
+/// nothing. That a flagged entry is taken first is shown by the unit
+/// tests. On WARP.
+#[test]
+fn an_urgent_mark_starts_a_compute_entry_and_flags_it() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let mut computes = DrawPipelines::new(gpu.device().clone());
+    computes.compile_aside();
+    let program = counts();
+    let none = HashSet::new();
+    let flagged_and_started = |computes: &DrawPipelines| {
+        let counts = computes.counts(&none, &none);
+        (counts.flagged, counts.started_by_mark)
+    };
+    computes.urgent_compute(0, &program);
+    assert_eq!(
+        flagged_and_started(&computes),
+        (1, 1),
+        "started and flagged"
+    );
+    computes.urgent_compute(1, &program);
+    assert_eq!(flagged_and_started(&computes), (1, 1), "no entry");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let made = loop {
+        match computes.compute(0, &program) {
+            Err(Unresolved::PipelineCompiling) if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            made => break made,
+        }
+    };
+    assert!(made.is_ok(), "compute program 0 not made: {:?}", made.err());
+    computes.urgent_compute(0, &program);
+    assert_eq!(flagged_and_started(&computes), (1, 1), "made already");
 }
 
 /// A list that binds compute program 0, with root table 0 at `table`

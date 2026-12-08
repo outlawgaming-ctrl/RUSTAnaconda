@@ -1460,10 +1460,18 @@ pub trait Host {
     fn refused_indirect(&mut self, _at: Option<u64>, _why: Unresolved) {}
     /// Sees an indirect mesh dispatch refused as
     /// [`Unresolved::MeshIndirectStale`], whose arguments `buffer` was first
-    /// left stale by `staler` since it was last opened (`None`: not kept):
-    /// a host may log each first staler once (docs/shader-draw-form.md
-    /// §12.4 step 34).
-    fn mesh_indirect_stale(&mut self, _buffer: u64, _staler: Option<Staler>) {}
+    /// left stale by `staler` since it was last opened (`None`: not kept),
+    /// drawn with the mesh pipeline of `description` (`None`: no described
+    /// mesh pipeline bound): a host may log each first staler once
+    /// (docs/shader-draw-form.md §12.4 step 34), and start what the draw
+    /// waits on (step 39).
+    fn mesh_indirect_stale(
+        &mut self,
+        _buffer: u64,
+        _staler: Option<Staler>,
+        _description: Option<usize>,
+    ) {
+    }
     /// Sees an indirect dispatch of `kind` whose count at `at` read 0, so
     /// nothing runs: a host may log it.
     fn empty_indirect(&mut self, _at: u64, _kind: IndirectKind) {}
@@ -1596,6 +1604,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                     let counts = indirect_counts(
                         (recording, index),
                         &MESH_INDIRECT_NAMES,
+                        mesh_pipeline(&bound).ok().map(|p| p.description),
                         &mut stale.buffers,
                         host,
                         &mut executed,
@@ -1819,7 +1828,7 @@ fn dispatch(
             Groups::Direct(groups) => Some(groups),
             Groups::Indirect { .. } => {
                 let names = &COMPUTE_INDIRECT_NAMES;
-                indirect_counts((recording, index), names, written, host, executed)?
+                indirect_counts((recording, index), names, None, written, host, executed)?
             }
         };
         let made = counts.map(|counts| {
@@ -2052,11 +2061,13 @@ const COMPUTE_INDIRECT_NAMES: IndirectNames = IndirectNames {
 /// [`super::DISPATCH_GROUPS_MAX`]. A fresh argument is read once the
 /// host's work so far has run; each wait that took is counted in
 /// `executed`. Each refusal but the host's is shown to `host`, with where
-/// the argument lies. Groups in y or z are left to the direct dispatch's
-/// rule.
+/// the argument lies; a stale mesh argument with the description of the
+/// mesh pipeline it draws with, `mesh`. Groups in y or z are left to the
+/// direct dispatch's rule.
 fn indirect_counts(
     (recording, index): (&Recording, usize),
     names: &IndirectNames,
+    mesh: Option<usize>,
     written: &mut Written,
     host: &mut dyn Host,
     executed: &mut Executed,
@@ -2068,7 +2079,7 @@ fn indirect_counts(
             if names.kind == IndirectKind::Mesh {
                 let staler = written.first_staler(argument.buffer);
                 count_mesh_stale(staler);
-                host.mesh_indirect_stale(argument.buffer, staler);
+                host.mesh_indirect_stale(argument.buffer, staler, mesh);
             }
             names.stale
         };
@@ -2792,6 +2803,8 @@ mod tests {
         /// Each mesh arguments buffer shown refused stale, with its first
         /// staler.
         mesh_stale: Vec<(u64, Option<Staler>)>,
+        /// The mesh pipeline description each of `mesh_stale` was shown.
+        mesh_stale_descriptions: Vec<Option<usize>>,
         /// What it refuses a dispatch for with no `dispatch_map`:
         /// [`Unresolved::Compute`] when `None`.
         dispatch_refused: Option<Unresolved>,
@@ -2860,8 +2873,14 @@ mod tests {
             self.indirect_refusals.push((at, why));
         }
 
-        fn mesh_indirect_stale(&mut self, buffer: u64, staler: Option<Staler>) {
+        fn mesh_indirect_stale(
+            &mut self,
+            buffer: u64,
+            staler: Option<Staler>,
+            description: Option<usize>,
+        ) {
             self.mesh_stale.push((buffer, staler));
+            self.mesh_stale_descriptions.push(description);
         }
 
         fn empty_indirect(&mut self, at: u64, kind: IndirectKind) {
@@ -4749,6 +4768,26 @@ mod tests {
         stale.stops_read(&[true]);
         let executed = super::replay(&[&later], &mut holding([6, 1, 1]), &mut stale);
         assert_eq!(executed.draws_refused.of(Unresolved::MeshIndirectStale), 1);
+    }
+
+    #[test]
+    fn a_mesh_dispatch_refused_stale_shows_the_host_its_pipelines_description() {
+        let binds = [
+            (
+                mesh_pipeline(DESCRIPTION, TOPOLOGY_TRIANGLE),
+                Some(DESCRIPTION),
+            ),
+            (pipeline(DESCRIPTION), None),
+            (Command::MeshPipeline(MeshGap::EntriesRefused), None),
+        ];
+        for (bind, description) in binds {
+            let r = written_then_read_under(bind);
+            // This host makes no dispatch: the writer is refused.
+            let mut host = holding([6, 1, 1]);
+            let executed = replay(&[&r], &mut host);
+            assert_eq!(executed.draws_refused.of(Unresolved::MeshIndirectStale), 1);
+            assert_eq!(host.mesh_stale_descriptions, [description]);
+        }
     }
 
     #[test]

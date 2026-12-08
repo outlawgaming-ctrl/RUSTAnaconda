@@ -1125,6 +1125,19 @@ impl Resolve for DrawResolver {
         draws.described(description, &*self.descriptions)
     }
 
+    fn urgent_compute(&self, program: usize) {
+        let mut draws = self.draws.lock().unwrap();
+        draws.urgent_compute(program, &*self.descriptions);
+    }
+
+    fn urgent_pipeline(&self, description: usize) {
+        // As `pipeline`: an unproven description gets no pipeline.
+        if self.listed.contains(&description) {
+            let mut draws = self.draws.lock().unwrap();
+            draws.urgent_described(description, &*self.descriptions);
+        }
+    }
+
     fn render_target(&self, target: &Target) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         (target.view.kind == TargetKind::RenderTarget)
             .then(|| self.view(target))

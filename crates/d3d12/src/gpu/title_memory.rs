@@ -23,8 +23,8 @@ use crate::options::Opening;
 use anaconda_memory::list::replay::{refuse_all, Executed, Frame};
 use anaconda_memory::list::Recording;
 use anaconda_memory::{
-    if_free, AddressMap, Descriptions, DrawPipeline, Freed, GpuMemory, HostCounters, KeyBytes,
-    Placement, ResourceId,
+    if_free, AddressMap, CompileCounts, Descriptions, DrawPipeline, Freed, GpuMemory, HostCounters,
+    KeyBytes, PipelineCounts, Placement, ResourceId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
@@ -691,25 +691,42 @@ impl GpuMemory for TitleHeaps {
                         replayer.list_splits(),
                         replayer.written_counts(),
                         replayer.gpu_waits(),
+                        (
+                            replayer.indirect_stale_programs().clone(),
+                            replayer.mesh_stale_descriptions().clone(),
+                            replayer.urgent_marks(),
+                        ),
                     )
                 })
             });
-        let list_splits = replay.map(|(splits, ..)| splits);
-        let written = replay.map(|(_, written, _)| written);
-        let gpu_waits = replay.map(|(.., waits)| waits);
-        let key_bytes = self
-            .draws
-            .as_ref()
-            .map_or(Some(KeyBytes::default()), |draws| {
-                if_free(draws, DrawPipelines::key_bytes)
-            });
-        let (compile_queue_depth, longest_compile_wait) = compile_queue_counts();
+        let list_splits = replay.as_ref().map(|(splits, ..)| *splits);
+        let written = replay.as_ref().map(|(_, written, ..)| *written);
+        let gpu_waits = replay.as_ref().map(|(_, _, waits, _)| *waits);
+        let never_asked = replay.map(|(.., never_asked)| never_asked);
+        let draws = self.draws.as_ref().map_or(
+            Some((KeyBytes::default(), Some(PipelineCounts::default()))),
+            |draws| {
+                if_free(draws, |draws| {
+                    let counts = never_asked
+                        .as_ref()
+                        .map(|(programs, descriptions, marked)| PipelineCounts {
+                            marked: *marked,
+                            ..draws.counts(programs, descriptions)
+                        });
+                    (draws.key_bytes(), counts)
+                })
+            },
+        );
+        let key_bytes = draws.map(|(bytes, _)| bytes);
+        let compile = CompileCounts {
+            pipelines: draws.and_then(|(_, counts)| counts),
+            ..compile_queue_counts()
+        };
         Some(HostCounters {
             list_splits,
             written,
             gpu_waits,
-            compile_queue_depth,
-            longest_compile_wait,
+            compile,
             key_bytes,
         })
     }

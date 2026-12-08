@@ -178,13 +178,134 @@ pub struct HostCounters {
     /// The waits for the GPU to run each execute's host list; `None` when
     /// an execute held the replay.
     pub gpu_waits: Option<GpuWaits>,
-    /// Entries queued for the compile workers now.
-    pub compile_queue_depth: usize,
-    /// The longest an entry waited, or has waited, in that queue.
-    pub longest_compile_wait: std::time::Duration,
+    /// The compile workers' queue and time, and the draw pipelines'
+    /// compile counts ([`CompileCounts`]).
+    pub compile: CompileCounts,
     /// The bytes the draw pipelines' keys hold; `None` when a pipeline was
     /// being made.
     pub key_bytes: Option<KeyBytes>,
+}
+
+/// How long a stage of the shader compile work took in a run: how many
+/// times it ended, its total time and its longest, with any time in it
+/// now added, so a stage that never ends still shows
+/// (docs/shader-draw-form.md §12.4 step 39).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StageTime {
+    /// Times it ended.
+    pub count: u64,
+    /// Its total time.
+    pub total: std::time::Duration,
+    /// The longest one.
+    pub longest: std::time::Duration,
+}
+
+impl StageTime {
+    /// Counts one ended stage that took `took`.
+    pub fn add(&mut self, took: std::time::Duration) {
+        self.count += 1;
+        self.total += took;
+        self.longest = self.longest.max(took);
+    }
+}
+
+impl fmt::Display for StageTime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} totalling {} ms, longest {} ms",
+            self.count,
+            self.total.as_millis(),
+            self.longest.as_millis()
+        )
+    }
+}
+
+/// The shader compile work of a run so far, for its measure line
+/// (docs/shader-draw-form.md §12.4 step 39): the workers' queue split by
+/// class and compiler, the workers' time by stage, and the draw
+/// pipelines' counts, which decide what to build next.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompileCounts {
+    /// Entries queued now: compute entries DXC compiles, compute entries
+    /// FXC compiles, draw entries DXC compiles, draw entries FXC compiles.
+    pub queued: [usize; 4],
+    /// Entries queued now that are urgent: what a mesh draw waits on.
+    pub queued_urgent: usize,
+    /// The longest an entry waited, or has waited, in the queue.
+    pub longest_wait: std::time::Duration,
+    /// The compile workers' time in FXC, DXC, the driver (a compute
+    /// pipeline state) and idle, in that order.
+    pub stages: [StageTime; 4],
+    /// Workers in a stage other than idle now.
+    pub busy: usize,
+    /// The longest a worker has been in its stage now, idle excepted.
+    pub longest_busy: std::time::Duration,
+    /// The draw pipelines' counts; `None` when a pipeline was being made.
+    pub pipelines: Option<PipelineCounts>,
+}
+
+/// What the host's draw and compute pipelines came to so far in a run
+/// (docs/shader-draw-form.md §12.4 step 39).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PipelineCounts {
+    /// Programs and descriptions that got no host pipeline ("no host
+    /// pipeline" lines).
+    pub not_made: u64,
+    /// Compute entries whose same text was compiled again after its first
+    /// job's answer was taken.
+    pub compiled_again: u64,
+    /// The graphics pipeline states (with a mesh pipeline's waves) made on
+    /// the replay thread.
+    pub draw_driver: StageTime,
+    /// Compute programs refused for stale indirect arguments that have no
+    /// entry queued or made: replay never asked for their pipeline.
+    pub never_queued_programs: usize,
+    /// Mesh pipeline descriptions drawn from stale arguments that have no
+    /// entry queued or made.
+    pub never_queued_descriptions: usize,
+    /// Compute programs and mesh pipeline descriptions marked urgent.
+    pub marked: usize,
+    /// Of those marks, the ones that flagged an entry still compiling:
+    /// a mark finds none when its entries are done or not compiled aside.
+    pub flagged: u64,
+    /// Of those marks, the ones whose compile a mark started, not a
+    /// dispatch or draw.
+    pub started_by_mark: u64,
+}
+
+impl fmt::Display for CompileCounts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [compute_dxc, compute_fxc, draw_dxc, draw_fxc] = self.queued;
+        let [fxc, dxc, driver, idle] = &self.stages;
+        write!(
+            f,
+            "compile queue {} deep (compute {compute_dxc} DXC {compute_fxc} FXC, draw \
+             {draw_dxc} DXC {draw_fxc} FXC, urgent {}), longest compile wait {} ms, \
+             FXC {fxc}, DXC {dxc}, driver {driver}, idle {idle}, {} busy (longest {} ms), ",
+            self.queued.iter().sum::<usize>(),
+            self.queued_urgent,
+            self.longest_wait.as_millis(),
+            self.busy,
+            self.longest_busy.as_millis(),
+        )?;
+        match self.pipelines {
+            Some(p) => write!(
+                f,
+                "not made {}, compiled again {}, draw driver {}, never queued {} programs \
+                 {} descriptions, marked urgent {} ({} flagged, {} started by a mark)",
+                p.not_made,
+                p.compiled_again,
+                p.draw_driver,
+                p.never_queued_programs,
+                p.never_queued_descriptions,
+                p.marked,
+                p.flagged,
+                p.started_by_mark
+            ),
+            None => write!(f, "pipelines busy"),
+        }
+    }
 }
 
 /// The waits for the GPU to run the host lists of the title's executes
@@ -264,12 +385,7 @@ impl fmt::Display for HostCounters {
             Some(written) => write!(f, "{written}, ")?,
             None => write!(f, "buffers busy, ")?,
         }
-        write!(
-            f,
-            "compile queue {} deep, longest compile wait {} ms, key bytes ",
-            self.compile_queue_depth,
-            self.longest_compile_wait.as_millis(),
-        )?;
+        write!(f, "{}, key bytes ", self.compile)?;
         match self.key_bytes {
             Some(KeyBytes {
                 compiled,
@@ -564,6 +680,27 @@ pub fn freed(region: Range<u64>, address: u64, len: u64) -> Freed {
 mod tests {
     use super::*;
 
+    /// A stage that ended once, after `millis` ms, `count` times over.
+    fn stage(count: u64, millis: u64) -> StageTime {
+        let total = std::time::Duration::from_millis(millis);
+        StageTime {
+            count,
+            total,
+            longest: total,
+        }
+    }
+
+    #[test]
+    fn a_stage_keeps_its_count_total_and_longest() {
+        let mut time = StageTime::default();
+        time.add(std::time::Duration::from_millis(30));
+        time.add(std::time::Duration::from_millis(50));
+        time.add(std::time::Duration::from_millis(20));
+        assert_eq!(time.count, 3);
+        assert_eq!(time.total, std::time::Duration::from_millis(100));
+        assert_eq!(time.longest, std::time::Duration::from_millis(50));
+    }
+
     #[test]
     fn host_counters_read_as_one_measure_fragment() {
         let mut counters = HostCounters {
@@ -580,8 +717,29 @@ mod tests {
                 longest: std::time::Duration::from_micros(110_400),
                 slow: 2,
             }),
-            compile_queue_depth: 12,
-            longest_compile_wait: std::time::Duration::from_millis(1500),
+            compile: CompileCounts {
+                queued: [1, 2, 3, 6],
+                queued_urgent: 2,
+                longest_wait: std::time::Duration::from_millis(1500),
+                stages: [
+                    stage(1, 40_000),
+                    stage(2, 9000),
+                    stage(2, 100_000),
+                    stage(5, 7),
+                ],
+                busy: 3,
+                longest_busy: std::time::Duration::from_millis(60_000),
+                pipelines: Some(PipelineCounts {
+                    not_made: 4,
+                    compiled_again: 1,
+                    draw_driver: stage(8, 300),
+                    never_queued_programs: 17,
+                    never_queued_descriptions: 5,
+                    marked: 9,
+                    flagged: 7,
+                    started_by_mark: 6,
+                }),
+            },
             key_bytes: Some(KeyBytes {
                 compiled: 100,
                 made: 60,
@@ -592,17 +750,30 @@ mod tests {
             counters.to_string(),
             "list splits 4, GPU waits 2 totalling 130 ms, longest 110 ms, buffers open 3 \
              (most 9), refusals of unknown writes 20 of named \
-             writes 5, compile queue 12 deep, longest compile wait 1500 ms, \
-             key bytes compiled 100 made 60 aside 7"
+             writes 5, compile queue 12 deep (compute 1 DXC 2 FXC, draw 3 DXC 6 FXC, urgent 2), \
+             longest compile wait 1500 ms, FXC 1 totalling 40000 ms, longest 40000 ms, \
+             DXC 2 totalling 9000 ms, longest 9000 ms, driver 2 totalling 100000 ms, \
+             longest 100000 ms, idle 5 totalling 7 ms, longest 7 ms, 3 busy (longest \
+             60000 ms), not made 4, compiled again 1, draw driver 8 totalling 300 ms, \
+             longest 300 ms, never queued 17 programs 5 descriptions, marked urgent 9 (7 flagged, \
+             6 started by a mark), key bytes compiled 100 made 60 aside 7"
         );
         counters.list_splits = None;
         counters.written = None;
         counters.gpu_waits = None;
         counters.key_bytes = None;
+        counters.compile = CompileCounts {
+            queued: [0, 0, 0, 12],
+            pipelines: None,
+            ..CompileCounts::default()
+        };
         assert_eq!(
             counters.to_string(),
-            "list splits busy, GPU waits busy, buffers busy, compile queue 12 deep, longest compile wait \
-             1500 ms, key bytes busy"
+            "list splits busy, GPU waits busy, buffers busy, compile queue 12 deep (compute 0 \
+             DXC 0 FXC, draw 0 DXC 12 FXC, urgent 0), longest compile wait 0 ms, FXC 0 totalling 0 ms, \
+             longest 0 ms, DXC 0 totalling 0 ms, longest 0 ms, driver 0 totalling 0 ms, \
+             longest 0 ms, idle 0 totalling 0 ms, longest 0 ms, 0 busy (longest 0 ms), \
+             pipelines busy, key bytes busy"
         );
     }
 

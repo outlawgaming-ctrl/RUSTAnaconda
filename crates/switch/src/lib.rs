@@ -281,6 +281,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "A host entry whose HLSL is at least this many bytes, or whose shape tables are more than FXC's immediate constant buffer takes (docs/shader-draw-form.md §12.4 steps 31 and 37), compiles with DXC at -O0 (shader model 6.0) instead of FXC, which does not finish on very large entries (entries of 0.88 to 0.92 MB did not in 600 s). 0: none. 1: every entry, to compare the two compilers' frames.",
     },
     Switch {
+        name: "ANACONDA_COMPILE_WORKERS",
+        kind: Kind::Performance,
+        default: Default::Count(0),
+        doc: "Host shader compile workers (docs/shader-draw-form.md §12.4 step 39). 0: half the cores, at most 4. Any other number: that many, at most the number of cores. Each worker compiles an entry and makes a compute pipeline state in the driver; more workers make more pipelines at once but take more cores and memory beside the title's threads. Every count must give the same frames.",
+    },
+    Switch {
         name: "ANACONDA_REQUIRE_DXC",
         kind: Kind::Setup,
         default: Default::Flag(false),

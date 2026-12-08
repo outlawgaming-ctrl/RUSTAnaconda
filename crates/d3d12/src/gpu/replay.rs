@@ -57,6 +57,7 @@ use super::draw::{
 };
 use super::event::Event;
 use super::title_memory;
+use crate::urgent::UrgentMarks;
 use anaconda_memory::list::barrier::{
     self as barrier, HostBarrier, ACCESS_AT, FLAGS_AT, GROUP_BYTES, GROUP_COUNT_AT,
     GROUP_RECORDS_AT, LAYOUT_AT, RESOURCE_AT, SUBRESOURCES_AT, SYNC_AT, TEXTURE_BARRIER_BYTES,
@@ -279,6 +280,22 @@ pub trait Resolve: Send + Sync {
         Err(Unresolved::Compute)
     }
 
+    /// Starts compute program `program`'s pipeline if it is new and marks
+    /// its entry urgent: a mesh draw waits on it (docs/shader-draw-form.md
+    /// §12.4 step 39). A hint: what it comes to is not a dispatch's. By
+    /// default nothing.
+    fn urgent_compute(&self, program: usize) {
+        let _ = program;
+    }
+
+    /// Starts the pipeline of the description numbered `description` if
+    /// it is new and marks its entries urgent, as
+    /// [`Resolve::urgent_compute`]: a mesh draw of it waits on them. By
+    /// default nothing.
+    fn urgent_pipeline(&self, description: usize) {
+        let _ = description;
+    }
+
     /// The shader-visible heap that [`Arguments::image`] handles lie in,
     /// set on the list before a draw that samples.
     fn image_heap(&self) -> Option<ID3D12DescriptorHeap> {
@@ -356,6 +373,14 @@ impl<R: Resolve + ?Sized> Resolve for Arc<R> {
 
     fn compute(&self, dispatch: &ComputeDispatch<'_>) -> Result<ComputeArguments, Unresolved> {
         (**self).compute(dispatch)
+    }
+
+    fn urgent_compute(&self, program: usize) {
+        (**self).urgent_compute(program)
+    }
+
+    fn urgent_pipeline(&self, description: usize) {
+        (**self).urgent_pipeline(description)
     }
 
     fn image_heap(&self) -> Option<ID3D12DescriptorHeap> {
@@ -709,6 +734,14 @@ pub struct Replayer {
     mesh_stalers_logged: FirstStalings,
     /// The writers of unknown writes logged as staling every open buffer.
     unknown_writers_logged: FirstUnknownWriters,
+    /// The compute programs of dispatches refused for stale indirect
+    /// arguments: replay never asks for their pipelines (§12.4 step 39).
+    indirect_stale_programs: HashSet<usize>,
+    /// The mesh pipeline descriptions of draws refused for stale
+    /// arguments: replay never asks for their pipelines either.
+    mesh_stale_descriptions: HashSet<usize>,
+    /// The programs and descriptions a mesh draw waits on, marked urgent.
+    urgent: UrgentMarks,
     /// The waits for each execute's host list to run, so far in the run.
     gpu_waits: GpuWaits,
     /// The last execute's host list, while the GPU may still run it.
@@ -760,6 +793,9 @@ impl Replayer {
             stalings_logged: FirstStalings::default(),
             mesh_stalers_logged: FirstStalings::default(),
             unknown_writers_logged: FirstUnknownWriters::default(),
+            indirect_stale_programs: HashSet::new(),
+            mesh_stale_descriptions: HashSet::new(),
+            urgent: UrgentMarks::default(),
             gpu_waits: GpuWaits::default(),
             pending: None,
             stops_unreported: 0,
@@ -775,6 +811,24 @@ impl Replayer {
     /// region its list's draws read.
     pub fn list_splits(&self) -> u64 {
         self.list_splits
+    }
+
+    /// The compute programs of dispatches refused for stale indirect
+    /// arguments so far in the run.
+    pub fn indirect_stale_programs(&self) -> &HashSet<usize> {
+        &self.indirect_stale_programs
+    }
+
+    /// The mesh pipeline descriptions of draws refused for stale arguments
+    /// so far in the run.
+    pub fn mesh_stale_descriptions(&self) -> &HashSet<usize> {
+        &self.mesh_stale_descriptions
+    }
+
+    /// How many compute programs and mesh pipeline descriptions were
+    /// marked urgent so far in the run.
+    pub fn urgent_marks(&self) -> usize {
+        self.urgent.len()
     }
 
     /// The indirect argument buffers replay follows and the refusals that
@@ -817,6 +871,9 @@ impl Replayer {
             stalings_logged: &mut self.stalings_logged,
             mesh_stalers_logged: &mut self.mesh_stalers_logged,
             unknown_writers_logged: &mut self.unknown_writers_logged,
+            indirect_stale_programs: &mut self.indirect_stale_programs,
+            mesh_stale_descriptions: &mut self.mesh_stale_descriptions,
+            urgent: &mut self.urgent,
             submitted: None,
             unwaited: Vec::new(),
             splits: 0,
@@ -1285,6 +1342,15 @@ struct Recorder<'a> {
     /// The writers of unknown writes logged as staling every open buffer,
     /// across the replayer's executes.
     unknown_writers_logged: &'a mut FirstUnknownWriters,
+    /// The compute programs of dispatches refused for stale indirect
+    /// arguments, across the replayer's executes.
+    indirect_stale_programs: &'a mut HashSet<usize>,
+    /// The mesh pipeline descriptions of draws refused for stale
+    /// arguments, across the replayer's executes.
+    mesh_stale_descriptions: &'a mut HashSet<usize>,
+    /// The programs and descriptions marked urgent, across the replayer's
+    /// executes.
+    urgent: &'a mut UrgentMarks,
     /// The fence value of the last list this execute submitted before its
     /// end ([`Recorder::submit_open`]).
     submitted: Option<u64>,
@@ -1626,8 +1692,14 @@ impl Host for Recorder<'_> {
 
     /// Logs each compute program's first refused dispatches: which programs
     /// run, with what groups and root arguments (docs/shader-draw-form.md
-    /// §12.4 step 7).
+    /// §12.4 step 7); and keeps the program of one refused for stale
+    /// indirect arguments, whose pipeline replay never asks for (step 39).
     fn refused_dispatch(&mut self, dispatch: &Dispatch) {
+        if let (Unresolved::ComputeIndirectStale, Some(program)) =
+            (dispatch.why, dispatch.program())
+        {
+            self.indirect_stale_programs.insert(program);
+        }
         if self.dispatches_logged.take(dispatch) {
             eprintln!(
                 "[graphics] replay: a dispatch refused as {:?}: {dispatch}",
@@ -1647,17 +1719,38 @@ impl Host for Recorder<'_> {
     }
 
     /// Logs each buffer's first distinct writers that leave it stale
-    /// ([`log_staling`]).
+    /// ([`log_staling`]), and marks a refused one urgent when a mesh draw
+    /// waits on the buffer ([`UrgentMarks::staled`]).
     fn staled(&mut self, buffer: u64, program: Option<usize>, by: StaledBy) {
         log_staling(self.stalings_logged, buffer, program, by);
+        if let Some(program) = self.urgent.staled(buffer, program, by) {
+            self.resolve.urgent_compute(program);
+        }
     }
 
     /// Logs each mesh arguments buffer's first distinct first stalers
     /// ([`FirstStalings`]): what to serve first so its draws are made,
     /// refusals of unknown writes among them (docs/shader-draw-form.md
     /// §12.4 step 34). A staler not kept is counted `not kept` in the
-    /// totals line, not logged.
-    fn mesh_indirect_stale(&mut self, buffer: u64, staler: Option<Staler>) {
+    /// totals line, not logged. The draw's pipeline and a refused first
+    /// staler are marked urgent, and the buffer watched
+    /// ([`UrgentMarks::mesh_stale`], step 39).
+    fn mesh_indirect_stale(
+        &mut self,
+        buffer: u64,
+        staler: Option<Staler>,
+        description: Option<usize>,
+    ) {
+        if let Some(description) = description {
+            self.mesh_stale_descriptions.insert(description);
+        }
+        let marked = self.urgent.mesh_stale(buffer, staler, description);
+        if let Some(program) = marked.program {
+            self.resolve.urgent_compute(program);
+        }
+        if let Some(description) = marked.description {
+            self.resolve.urgent_pipeline(description);
+        }
         let Some((program, by)) = staler else {
             return;
         };
@@ -1669,8 +1762,13 @@ impl Host for Recorder<'_> {
 
     /// Logs each writer of unknown writes once, as staling every open
     /// buffer, for its first writers ([`FirstUnknownWriters`]): one line,
-    /// not one per buffer (docs/shader-draw-form.md §12.4 step 20).
+    /// not one per buffer (docs/shader-draw-form.md §12.4 step 20); marks
+    /// it urgent once a mesh draw waits on any buffer
+    /// ([`UrgentMarks::staled_every_open`], step 39).
     fn staled_every_open(&mut self, program: Option<usize>, why: Unresolved) {
+        if let Some(program) = self.urgent.staled_every_open(program) {
+            self.resolve.urgent_compute(program);
+        }
         if self.unknown_writers_logged.take(program, why) {
             let program = program.map_or("none".to_string(), |p| p.to_string());
             eprintln!("[graphics] replay: program {program} ({why:?}) stales every open buffer");
@@ -2115,7 +2213,41 @@ impl Recorder<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::reads_in;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use super::{reads_in, Resolve};
+
+    /// A resolver that keeps the last program and description marked
+    /// urgent, each plus one so 0 is none.
+    #[derive(Default)]
+    struct Marks {
+        program: AtomicUsize,
+        description: AtomicUsize,
+    }
+
+    impl Resolve for Marks {
+        fn urgent_compute(&self, program: usize) {
+            self.program.store(program + 1, Ordering::Relaxed);
+        }
+
+        fn urgent_pipeline(&self, description: usize) {
+            self.description.store(description + 1, Ordering::Relaxed);
+        }
+    }
+
+    /// The product hands the replayer its resolver as an `Arc` behind a
+    /// box (§12.4 step 39): an urgent mark must reach the resolver, not
+    /// the trait's default that does nothing.
+    #[test]
+    fn a_shared_resolver_is_handed_its_urgent_marks() {
+        let marks = Arc::new(Marks::default());
+        let resolve: Box<dyn Resolve> = Box::new(marks.clone());
+        resolve.urgent_compute(4);
+        resolve.urgent_pipeline(6);
+        assert_eq!(marks.program.load(Ordering::Relaxed), 5);
+        assert_eq!(marks.description.load(Ordering::Relaxed), 7);
+    }
 
     #[test]
     fn a_read_counts_only_inside_the_buffer() {

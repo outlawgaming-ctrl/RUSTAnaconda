@@ -8,11 +8,15 @@
 use super::blit::{blob_bytes, blob_text, uploaded};
 use super::dxc;
 use super::replay::{Pipeline, WavesPipeline};
-use crate::compile_queue::{reply, try_again, Class, CompileQueue, JobOver, Shared};
-use crate::shader_compiler::{dxc_profile, queue_length, uses_dxc};
+use crate::compile_queue::{
+    reply, try_again, workers, Class, CompileQueue, JobOver, Shared, Stage, Urgent, WorkerTimes,
+};
+use crate::shader_compiler::{dxc_profile, uses_dxc};
 use anaconda_memory::list::replay::Unresolved;
 use anaconda_memory::list::resolve::DrawFacts;
-use anaconda_memory::{ComputeProgram, Descriptions, DrawPipeline, KeyBytes};
+use anaconda_memory::{
+    CompileCounts, ComputeProgram, Descriptions, DrawPipeline, KeyBytes, PipelineCounts, StageTime,
+};
 use anaconda_pipeline::launch::StageMap;
 use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::{
@@ -21,11 +25,11 @@ use anaconda_shader::{
     SHAPE_ARGS_REGISTER, SHAPE_ROWS_REGISTER, VERTEX_PROFILE, VERTEX_STOPS, WAVES_REGISTER,
     WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, CString};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use windows::core::{Interface, PCSTR};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{
@@ -593,9 +597,10 @@ fn stencil_ops(ops: &StencilOps) -> D3D12_DEPTH_STENCILOP_DESC {
 /// An entry's compiled code, or the compiler's refusal.
 type Code = Result<Vec<u8>, String>;
 
-/// An entry being compiled aside, with whether its job is over, or done.
+/// An entry being compiled aside, with whether its job is over and its
+/// urgent mark, or done.
 enum Compile {
-    Aside(Receiver<Code>, JobOver),
+    Aside(Receiver<Code>, JobOver, Urgent),
     Done(Code),
 }
 
@@ -661,9 +666,21 @@ pub struct DrawPipelines {
     /// The compute entries compiled aside, each with its pipeline state
     /// made on the same worker, one job a text while it runs.
     compute_states: Shared<ComputeState>,
+    /// The urgent mark of each job of `compute_states`, by its slot.
+    compute_urgent: Vec<Urgent>,
+    /// Compute programs and descriptions whose compile an urgent mark
+    /// started, not a dispatch or draw.
+    started_by_mark: u64,
+    /// Urgent marks that flagged an entry still compiling aside.
+    flagged: u64,
     /// The bytes of text (HLSL and formats) the keys of `compiled`,
     /// `made` and the descriptions aside hold, kept as they change.
     key_bytes: KeyBytes,
+    /// Programs and descriptions logged with no host pipeline.
+    not_made: u64,
+    /// The graphics pipeline states, with a mesh pipeline's waves, made on
+    /// the replay thread ([`finish`](DrawPipelines::finish)).
+    draw_driver: StageTime,
 }
 
 /// The bytes of text `key` holds: its entries' HLSL and its formats.
@@ -822,8 +839,100 @@ impl DrawPipelines {
             facts: HashMap::new(),
             computes: HashMap::new(),
             compute_states: Shared::new(),
+            compute_urgent: Vec::new(),
+            started_by_mark: 0,
+            flagged: 0,
             key_bytes: KeyBytes::default(),
+            not_made: 0,
+            draw_driver: StageTime::default(),
         }
+    }
+
+    /// What the pipelines came to so far, for the run's measure line,
+    /// with how many of `indirect_stale`, the compute programs refused for
+    /// stale indirect arguments, and of `mesh_stale`, the mesh pipeline
+    /// descriptions drawn from stale arguments, were never asked for here:
+    /// no entry of theirs is queued or made. Walks those sets. The count
+    /// of marks is the replay's, left 0.
+    pub fn counts(
+        &self,
+        indirect_stale: &HashSet<usize>,
+        mesh_stale: &HashSet<usize>,
+    ) -> PipelineCounts {
+        let never_asked = |program: &&usize| !self.computes.contains_key(program);
+        let never_described = |description: &&usize| !self.described.contains_key(description);
+        PipelineCounts {
+            not_made: self.not_made,
+            compiled_again: self.compute_states.again(),
+            draw_driver: self.draw_driver,
+            never_queued_programs: indirect_stale.iter().filter(never_asked).count(),
+            never_queued_descriptions: mesh_stale.iter().filter(never_described).count(),
+            marked: 0,
+            flagged: self.flagged,
+            started_by_mark: self.started_by_mark,
+        }
+    }
+
+    /// Starts compute program `program`'s pipeline if it is new, as its
+    /// first dispatch would ([`compute`](DrawPipelines::compute)), and
+    /// marks its entry urgent while it compiles aside: a mesh draw waits on
+    /// it (§12.4 step 39). What it comes to is not this call's: a refusal
+    /// here is no dispatch's. Nothing without
+    /// [`compile_aside`](DrawPipelines::compile_aside), where it would
+    /// compile on the calling thread.
+    pub fn urgent_compute(&mut self, program: usize, descriptions: &dyn Descriptions) {
+        if !self.aside {
+            return;
+        }
+        let new = !self.computes.contains_key(&program);
+        let _ = self.compute(program, descriptions);
+        if let Some(Computed::Aside(slot, _)) = self.computes.get(&program) {
+            self.compute_urgent[*slot].set();
+            self.flagged += 1;
+            self.started_by_mark += u64::from(new);
+        }
+    }
+
+    /// Starts description `description`'s pipeline if it is new, as its
+    /// first draw would ([`described`](DrawPipelines::described)), and
+    /// marks each of its entries still compiling aside urgent: a mesh draw
+    /// of it waits on them (§12.4 step 39). As
+    /// [`urgent_compute`](DrawPipelines::urgent_compute): the result is
+    /// not kept, and nothing without compiling aside.
+    pub fn urgent_described(&mut self, description: usize, descriptions: &dyn Descriptions) {
+        if !self.aside {
+            return;
+        }
+        let new = !self.described.contains_key(&description);
+        let _ = self.described(description, descriptions);
+        let Some(Described::Aside(key, _)) = self.described.get(&description) else {
+            return;
+        };
+        let (vertex, geometry, pixel, _, _, _, waves) = &**key;
+        let entries = [
+            (Some(vertex), VERTEX_PROFILE),
+            (geometry.as_ref(), GEOMETRY_PROFILE),
+            (pixel.as_ref(), PIXEL_PROFILE),
+            (waves.as_ref(), PROFILE),
+        ];
+        let mut flagged = false;
+        for (hlsl, profile) in entries {
+            // Once a description: the key's text is copied to look it up.
+            let compile = hlsl.and_then(|hlsl| self.compiled.get(&(hlsl.clone(), profile)));
+            if let Some(Compile::Aside(_, _, urgent)) = compile {
+                urgent.set();
+                flagged = true;
+            }
+        }
+        self.flagged += u64::from(flagged);
+        self.started_by_mark += u64::from(new);
+    }
+
+    /// Logs that compute program `program` has no host pipeline, for
+    /// `why`, and counts it.
+    fn not_made(&mut self, program: usize, why: &str) {
+        self.not_made += 1;
+        eprintln!("[graphics] compute program {program}: no host pipeline: {why}");
     }
 
     /// The bytes of text (HLSL and formats) their keys hold now.
@@ -975,14 +1084,12 @@ impl DrawPipelines {
                         Computed::Entry(entry.hlsl, Arc::new(facts))
                     }
                     Err(e) => {
-                        eprintln!(
-                            "[graphics] compute program {program}: no host pipeline: the shape tables' buffer: {e}"
-                        );
+                        self.not_made(program, &format!("the shape tables' buffer: {e}"));
                         Computed::Made(Err(()))
                     }
                 },
                 Err(e) => {
-                    eprintln!("[graphics] compute program {program}: no host pipeline: {e}");
+                    self.not_made(program, &e);
                     Computed::Made(Err(()))
                 }
             },
@@ -1031,16 +1138,26 @@ impl DrawPipelines {
                     let code = self
                         .code(&hlsl, PROFILE, true, &mut Vec::new())
                         .expect("waited for");
-                    let state = compute_state(&self.device, &root, program, code, large, &tables);
-                    return Self::compute_from(program, root, state, facts);
+                    let state =
+                        compute_state(&self.device, &root, program, code, large, &tables, None);
+                    return self.compute_from(program, root, state, facts);
                 }
                 let (device, worker_root) = (self.device.clone(), root.clone());
+                let mut urgent = None;
                 let (slot, started) = self.compute_states.slot(hlsl.into(), |text| {
-                    let state = move |code| {
-                        compute_state(&device, &worker_root, program, code, large, &tables)
+                    let state = move |code, worker: &Worker| {
+                        let worker = Some(worker);
+                        compute_state(&device, &worker_root, program, code, large, &tables, worker)
                     };
-                    aside(text, PROFILE, Class::Compute, state).0
+                    let (done, _, mark) = aside(text, PROFILE, Class::Compute, state);
+                    urgent = Some(mark);
+                    done
                 });
+                if let Some(urgent) = urgent {
+                    // A new slot is the next number.
+                    self.compute_urgent.push(urgent);
+                    debug_assert_eq!(slot + 1, self.compute_urgent.len(), "marks by slot");
+                }
                 if !started {
                     eprintln!("[graphics] compute program {program}: same entry as one compiling");
                 }
@@ -1050,7 +1167,7 @@ impl DrawPipelines {
         };
         let stopped = || Err("the compile worker stopped".into());
         match self.compute_states.answer(slot, stopped) {
-            Some(state) => Self::compute_from(program, root, state, facts),
+            Some(state) => self.compute_from(program, root, state, facts),
             None => (
                 Computed::Aside(slot, facts),
                 Err(Unresolved::PipelineCompiling),
@@ -1062,6 +1179,7 @@ impl DrawPipelines {
     /// made over `root` by [`compute_state`]: the pipeline, or why there
     /// is none, logged once.
     fn compute_from(
+        &mut self,
         program: usize,
         root: ID3D12RootSignature,
         state: ComputeState,
@@ -1076,7 +1194,7 @@ impl DrawPipelines {
                 (Computed::Made(Ok((state, facts))), made)
             }
             Err(e) => {
-                eprintln!("[graphics] compute program {program}: no host pipeline: {e}");
+                self.not_made(program, &e);
                 (Computed::Made(Err(())), Err(Unresolved::PipelineNotMade))
             }
         }
@@ -1091,6 +1209,7 @@ impl DrawPipelines {
     /// Keeps what description `description` came to, logging a refusal.
     fn note_made(&mut self, description: usize, made: &Result<usize, String>) {
         if let Err(e) = made {
+            self.not_made += 1;
             eprintln!("[graphics] description {description}: no host pipeline: {e}");
         }
         self.described
@@ -1194,13 +1313,15 @@ impl DrawPipelines {
             _ => None,
         };
         let n = self.pipelines.len();
+        let driver = started.elapsed() - compiled;
+        self.draw_driver.add(driver);
         // A draw waits for both: a run tells a compile stall from GPU time.
         eprintln!(
             "[graphics] host pipeline {n}: compiled in {} ms ({} + {} chars), made in {} ms",
             compiled.as_millis(),
             vertex.len(),
             pixel.as_ref().map_or(0, String::len),
-            (started.elapsed() - compiled).as_millis()
+            driver.as_millis()
         );
         self.pipelines.push((made, waves));
         self.made.insert(key.clone(), n);
@@ -1222,18 +1343,21 @@ impl DrawPipelines {
         let compile = self.compiled.entry(key).or_insert_with(|| {
             self.key_bytes.compiled += hlsl.len();
             match wait {
-                true => Compile::Done(compiled(hlsl, profile)),
+                true => Compile::Done(compiled(hlsl, profile, None)),
                 false => {
-                    let (done, over) = aside(hlsl.into(), profile, Class::Draw, |code| code);
-                    Compile::Aside(done, over)
+                    let (done, over, urgent) =
+                        aside(hlsl.into(), profile, Class::Draw, |code, _| code);
+                    Compile::Aside(done, over, urgent)
                 }
             }
         });
-        if let Compile::Aside(done, over) = compile {
+        if let Compile::Aside(done, over, _) = compile {
             let code = match wait {
                 // Not in line behind the workers' other entries: compiled
                 // here unless already done; the worker's copy is dropped.
-                true => done.try_recv().unwrap_or_else(|_| compiled(hlsl, profile)),
+                true => done
+                    .try_recv()
+                    .unwrap_or_else(|_| compiled(hlsl, profile, None)),
                 false => match done.try_recv() {
                     Ok(code) => code,
                     Err(TryRecvError::Empty) => {
@@ -1256,9 +1380,12 @@ impl DrawPipelines {
 /// `program`, timed and logged; run on a compile worker for an entry
 /// compiled aside, so the replay thread never waits for the driver. For a
 /// `large` entry, one DXC compiled, a line says when the driver starts:
-/// it may take minutes over unoptimized DXIL. An error is returned, not
-/// logged; a refused pipeline's error ends with the code's size and
-/// `tables` ([`tables_note`]), the evidence of what the driver refused.
+/// it may take minutes over unoptimized DXIL. The made line names the
+/// code's size for every entry, so a run pairs driver time with bytes at
+/// all sizes. On a `worker`, the driver's time is its
+/// [`Stage::Driver`]. An error is returned, not logged; a refused
+/// pipeline's error ends with the code's size and `tables`
+/// ([`tables_note`]), the evidence of what the driver refused.
 fn compute_state(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
@@ -1266,6 +1393,7 @@ fn compute_state(
     code: Code,
     large: bool,
     tables: &str,
+    worker: Option<&Worker>,
 ) -> ComputeState {
     let cs = code?;
     if large {
@@ -1274,12 +1402,16 @@ fn compute_state(
             cs.len()
         );
     }
+    if let Some(worker) = worker {
+        worker.enter(Stage::Driver);
+    }
     let started = Instant::now();
     let state = compute_pipeline(device, root, &cs)
         .map_err(|e| format!("{e} (code of {} bytes; {tables})", cs.len()))?;
     eprintln!(
-        "[graphics] compute program {program}: host pipeline made in {} ms",
-        started.elapsed().as_millis()
+        "[graphics] compute program {program}: host pipeline made in {} ms from {} bytes",
+        started.elapsed().as_millis(),
+        cs.len()
     );
     Ok(state)
 }
@@ -1336,8 +1468,16 @@ fn key(p: &DrawPipeline<'_>) -> PipelineKey {
 /// whose shape tables are in buffers ([`tables_in_buffers`], §12.4 step
 /// 36) is refused instead ("does not compile: its tables in buffers need
 /// DXC"), as FXC would accept it and maybe never finish. With the
-/// threshold 0 every other entry goes to FXC, with no such line.
-fn compiled(hlsl: &str, profile: &'static str) -> Code {
+/// threshold 0 every other entry goes to FXC, with no such line. An FXC
+/// entry of [`FXC_START_LOGGED_BYTES`] or more gets a line at its start,
+/// as a DXC one does, so one FXC never finishes shows. On a `worker`, the
+/// compile's time is its [`Stage::Fxc`] or [`Stage::Dxc`].
+fn compiled(hlsl: &str, profile: &'static str, worker: Option<&Worker>) -> Code {
+    let enter = |stage| {
+        if let Some(worker) = worker {
+            worker.enter(stage);
+        }
+    };
     dump(hlsl, profile);
     let refused = |why: &str| {
         Err(format!(
@@ -1347,6 +1487,7 @@ fn compiled(hlsl: &str, profile: &'static str) -> Code {
     if let Some(target) = dxc_target(hlsl, profile) {
         match dxc::loaded() {
             Ok(dxc) => {
+                enter(Stage::Dxc);
                 let started = Instant::now();
                 let code = dxc.compile(hlsl, ENTRY, target);
                 eprintln!(
@@ -1367,6 +1508,13 @@ fn compiled(hlsl: &str, profile: &'static str) -> Code {
     if tables_in_buffers(hlsl) {
         return refused("");
     }
+    enter(Stage::Fxc);
+    if hlsl.len() >= FXC_START_LOGGED_BYTES {
+        eprintln!(
+            "[graphics] {profile} entry of {} chars: FXC starts",
+            hlsl.len()
+        );
+    }
     let started = Instant::now();
     let code = compile(hlsl, ENTRY, profile);
     eprintln!(
@@ -1378,9 +1526,32 @@ fn compiled(hlsl: &str, profile: &'static str) -> Code {
         .map_err(|e| format!("the {profile} entry does not compile: {e}"))
 }
 
+/// The least length of an entry FXC compiles that gets a line at its
+/// start: FXC was not measured on entries this large below the DXC
+/// threshold, and one may never finish.
+const FXC_START_LOGGED_BYTES: usize = 64 * 1024;
+
 /// A compile worker's job: an entry's compile, what follows it, and
-/// sending the answer. A job that panics drops its reply unanswered.
-type Job = Box<dyn FnOnce() + Send>;
+/// sending the answer, told the worker it runs on, which reports its
+/// stages. A job that panics drops its reply unanswered.
+type Job = Box<dyn FnOnce(&Worker) + Send>;
+
+/// The compile worker a job runs on, as its job sees it: it reports the
+/// stage it enters to the workers' times, under the queue's lock.
+struct Worker<'a> {
+    queue: &'a Mutex<Queued>,
+    /// Its number in [`Queued::times`].
+    number: usize,
+}
+
+impl Worker<'_> {
+    /// The worker enters `stage` now.
+    fn enter(&self, stage: Stage) {
+        lock_queued(self.queue)
+            .times
+            .enter(self.number, stage, Instant::now());
+    }
+}
 
 /// The compile workers' queued jobs, compute entries first, then the
 /// shortest entry, with how many workers live to take them, and the
@@ -1392,6 +1563,8 @@ type Jobs = (Mutex<Queued>, Condvar);
 struct Queued {
     jobs: CompileQueue<Job>,
     workers: usize,
+    /// The workers' time by stage.
+    times: WorkerTimes,
 }
 
 /// The 6.0 profile DXC compiles `hlsl` for, when it goes to DXC by its
@@ -1412,62 +1585,95 @@ fn goes_to_dxc(hlsl: &str, profile: &str) -> bool {
 /// over once it can be received or the worker stopped. Workers take
 /// compute entries (`class`) first, then the shortest queued entry, so a
 /// small entry does not wait behind every large one queued before it; an
-/// entry DXC compiles ranks as the shortest.
+/// entry DXC compiles ranks as the shortest. An entry marked urgent with
+/// the returned [`Urgent`] goes before all of those.
 fn aside<T: Send + 'static>(
     hlsl: Arc<str>,
     profile: &'static str,
     class: Class,
-    then: impl FnOnce(Code) -> T + Send + 'static,
-) -> (Receiver<T>, JobOver) {
+    then: impl FnOnce(Code, &Worker) -> T + Send + 'static,
+) -> (Receiver<T>, JobOver, Urgent) {
     let jobs = JOBS.get_or_init(|| {
         let queued = Queued {
             jobs: CompileQueue::new(),
             workers: 0,
+            times: WorkerTimes::default(),
         };
         let jobs = Arc::new((Mutex::new(queued), Condvar::new()));
-        // Half the cores: the title's own threads keep the rest.
-        let workers = std::thread::available_parallelism().map_or(2, |n| n.get() / 2);
-        for i in 0..workers.clamp(1, COMPILE_WORKERS_MAX) {
+        let cores = std::thread::available_parallelism().map_or(CORES_NOT_KNOWN, |n| n.get());
+        let asked = anaconda_switch::Switches::from_env()
+            .map_or(0, |switches| switches.count(COMPILE_WORKERS_SWITCH));
+        let count = workers(cores, asked);
+        eprintln!(
+            "[graphics] {count} compile workers ({cores} cores, {COMPILE_WORKERS_SWITCH} {asked})"
+        );
+        for i in 0..count {
             // Counted before it starts, so its exit never counts below 0.
-            lock_queued(&jobs.0).workers += 1;
+            let number = {
+                let mut queue = lock_queued(&jobs.0);
+                queue.workers += 1;
+                queue.times.join(Instant::now())
+            };
             let worker = jobs.clone();
             let spawned = std::thread::Builder::new()
                 .name(format!("compile {i}"))
-                .spawn(move || compile_worker(&worker));
+                .spawn(move || compile_worker(&worker, number));
             if let Err(e) = spawned {
-                lock_queued(&jobs.0).workers -= 1;
+                let mut queue = lock_queued(&jobs.0);
+                queue.workers -= 1;
+                queue.times.leave(number, Instant::now());
                 eprintln!("[graphics] cannot start a compile worker: {e}");
             }
         }
         jobs
     });
     // The rank matches the compile.
-    let length = queue_length(hlsl.len(), goes_to_dxc(&hlsl, profile));
+    let dxc = goes_to_dxc(&hlsl, profile);
+    let length = hlsl.len();
     let (done, answer, over) = reply();
+    let urgent = Urgent::default();
     // The pipelines may be gone: nothing waits then.
-    let job: Job = Box::new(move || done.send(then(compiled(&hlsl, profile))));
+    let job: Job = Box::new(move |worker| {
+        let code = compiled(&hlsl, profile, Some(worker));
+        done.send(then(code, worker))
+    });
     let (queue, queued) = &**jobs;
     // With no worker live (none started, or all stopped) `done` is
     // dropped: the job is over and the receiver says the worker stopped.
     let mut queue = lock_queued(queue);
     if queue.workers > 0 {
-        queue.jobs.push(class, length, job, Instant::now());
+        queue
+            .jobs
+            .push(class, length, dxc, urgent.clone(), job, Instant::now());
         queued.notify_one();
     }
-    (answer, over)
+    (answer, over, urgent)
 }
 
 /// The compile workers' queue, made with the workers at the first entry
 /// compiled aside.
 static JOBS: OnceLock<Arc<Jobs>> = OnceLock::new();
 
-/// How many entries are queued for the compile workers, and the longest
-/// one waited or has waited to be taken; none before the first.
-pub fn compile_queue_counts() -> (usize, Duration) {
-    JOBS.get().map_or((0, Duration::ZERO), |jobs| {
-        let queue = lock_queued(&jobs.0);
-        (queue.jobs.len(), queue.jobs.longest_wait(Instant::now()))
-    })
+/// The entries queued for the compile workers by class and compiler, the
+/// longest one waited or has waited to be taken, and the workers' time by
+/// stage; none before the first. The pipelines' counts are left `None`
+/// for the caller, which holds them.
+pub fn compile_queue_counts() -> CompileCounts {
+    let Some(jobs) = JOBS.get() else {
+        return CompileCounts::default();
+    };
+    let queue = lock_queued(&jobs.0);
+    let now = Instant::now();
+    let times = queue.times.snapshot(now);
+    CompileCounts {
+        queued: queue.jobs.counts(),
+        queued_urgent: queue.jobs.urgent(),
+        longest_wait: queue.jobs.longest_wait(now),
+        stages: times.stages,
+        busy: times.busy,
+        longest_busy: times.longest_busy,
+        pipelines: None,
+    }
 }
 
 /// The compile queue's state, also after a worker panicked holding its
@@ -1484,12 +1690,13 @@ fn lock_queued(queue: &Mutex<Queued>) -> std::sync::MutexGuard<'_, Queued> {
 /// compiler) and was the last, the queued jobs are dropped, so they are
 /// over and their receivers say the worker stopped rather than wait for
 /// ever.
-fn compile_worker(jobs: &Jobs) {
-    struct Leaving<'a>(&'a Mutex<Queued>);
+fn compile_worker(jobs: &Jobs, number: usize) {
+    struct Leaving<'a>(&'a Mutex<Queued>, usize);
     impl Drop for Leaving<'_> {
         fn drop(&mut self) {
             let mut queue = lock_queued(self.0);
             queue.workers -= 1;
+            queue.times.leave(self.1, Instant::now());
             if queue.workers == 0 {
                 let now = Instant::now();
                 while queue.jobs.pop(now).is_some() {}
@@ -1497,10 +1704,13 @@ fn compile_worker(jobs: &Jobs) {
         }
     }
     let (queue, queued) = jobs;
-    let _leaving = Leaving(queue);
+    let _leaving = Leaving(queue, number);
+    let worker = Worker { queue, number };
     loop {
         let job = {
             let mut queue = lock_queued(queue);
+            // The last job's stage ends: waiting is idle.
+            queue.times.enter(number, Stage::Idle, Instant::now());
             loop {
                 if let Some(job) = queue.jobs.pop(Instant::now()) {
                     break job;
@@ -1510,12 +1720,17 @@ fn compile_worker(jobs: &Jobs) {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         };
-        job();
+        job(&worker);
     }
 }
 
-/// The most compile workers: the compiler holds a core each for seconds.
-const COMPILE_WORKERS_MAX: usize = 4;
+/// The cores taken when the system does not say: the rule then starts 2
+/// workers, as before the switch.
+const CORES_NOT_KNOWN: usize = 4;
+
+/// The switch that sets how many compile workers start
+/// ([`workers`]); 0 keeps the rule.
+const COMPILE_WORKERS_SWITCH: &str = "ANACONDA_COMPILE_WORKERS";
 
 /// Writes `hlsl` to the `ANACONDA_HLSL_DUMP` folder, if one is set, and
 /// logs where; a failure is logged and nothing else changes.
