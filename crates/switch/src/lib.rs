@@ -268,6 +268,24 @@ pub const REGISTRY: &[Switch] = &[
         default: Default::Flag(false),
         doc: "1: a test that needs a D3D12 device (WARP counts) fails instead of skipping when none can be made.",
     },
+    Switch {
+        name: "ANACONDA_DXC_DIR",
+        kind: Kind::Setup,
+        default: Default::Text(""),
+        doc: "Folder holding dxcompiler.dll and dxil.dll (absolute). Empty: the host's own folder, then the newest Windows SDK bin\\<version>\\x64 that has it. Entries at least ANACONDA_DXC_LEAST_BYTES long compile with it (docs/shader-draw-form.md §12.4 step 30); without it they compile with FXC.",
+    },
+    Switch {
+        name: "ANACONDA_DXC_LEAST_BYTES",
+        kind: Kind::Performance,
+        default: Default::Count(1_048_576),
+        doc: "A host entry whose HLSL is at least this many bytes compiles with DXC at -O0 (shader model 6.0) instead of FXC, which does not finish on very large entries. 0: none. 1: every entry, to compare the two compilers' frames.",
+    },
+    Switch {
+        name: "ANACONDA_REQUIRE_DXC",
+        kind: Kind::Setup,
+        default: Default::Flag(false),
+        doc: "1: a test that needs dxcompiler.dll fails instead of skipping when it is not found.",
+    },
 ];
 
 /// A parsed switch value.
