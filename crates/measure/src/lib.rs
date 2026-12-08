@@ -429,13 +429,21 @@ pub enum Hatch {
     /// when a run shows what those slots hold and they are either given
     /// memory or shown never to be read.
     SlotInNoCommitPassedOver,
+    /// A buffer view at an address (device slot 70) served though its
+    /// bytes were past the 64 KiB cap of the creation-time check or not
+    /// readable title memory when it was made (docs/shader-draw-form.md
+    /// §12.4 step 50): on the console a view is an address and a size,
+    /// and what a dispatch may touch through it is checked when it is
+    /// used. Counted once per such view made. Removed when a run shows
+    /// each such view's buffer in a held commit at its first use.
+    ViewOverUncheckedBytes,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 52] = [
+    pub const ALL: [Hatch; 53] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -488,6 +496,7 @@ impl Hatch {
         Hatch::ScalarLoadPastBoundZero,
         Hatch::LdsSizeAssumed,
         Hatch::SlotInNoCommitPassedOver,
+        Hatch::ViewOverUncheckedBytes,
     ];
 
     /// The hatch's position in [`Self::ALL`].

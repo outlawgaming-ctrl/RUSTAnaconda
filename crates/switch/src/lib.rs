@@ -257,6 +257,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "1 refuses a compute dispatch as Memory when a table slot its program names holds a buffer in no held commit, as before docs/shader-draw-form.md §12.4 step 48, to compare against; 0 passes the slot over with no region, counted Hatch::SlotInNoCommitPassedOver.",
     },
     Switch {
+        name: "ANACONDA_EARLY_VIEWS_REFUSED",
+        kind: Kind::Compare { delete_in_step: 5 },
+        default: Default::Flag(false),
+        doc: "1 refuses a buffer view at an address (device slot 70) past 64 KiB or over bytes not readable when it is made, as before docs/shader-draw-form.md §12.4 step 50, to compare against; 0 serves it when its descriptions pass, counted Hatch::ViewOverUncheckedBytes.",
+    },
+    Switch {
         name: "ANACONDA_LIST_UNMARKED",
         kind: Kind::Hatch { delete_in_step: 3 },
         default: Default::Text(""),
