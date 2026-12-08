@@ -4042,8 +4042,9 @@ compute, and drawn from what the waves exported.
     buffer and needs no region, and the lowered program reads the zeros
     off the table as the interpreter does. No host view is made for it:
     a compute program reads its buffers' descriptors from title memory,
-    not from host views. Only all eight dwords zero qualify; any other
-    descriptor the host did not write is still refused, and so are zeros
+    not from host views. Only all eight dwords zero qualify (step 40
+    widens this to any V# of no records); any other descriptor the host
+    did not write is still refused, and so are zeros
     in a slot that a view creation of any kind the host did not serve
     last named (`TableRead::unserved_slots`), as the title's GPU uses a
     view there that the zeros do not name. Buffer and shader-resource
@@ -4165,3 +4166,65 @@ compute, and drawn from what the waves exported.
     handed its urgent marks, and a mark before any dispatch starts a
     compute entry and flags it, while a mark of a program with no entry
     or a made one flags nothing. Not run in the game.
+
+40. Built, a table slot of no records read as a buffer of no bytes,
+    whatever its base (after a run in which a compute program's
+    dispatches were refused `ComputeDescriptor`, "holds no view the host
+    made", for a named slot whose first dword was a small nonzero value
+    and whose other seven were zero: step 38 passed over only eight
+    zeros). **The rule:** a buffer access reads only the slot's first
+    four dwords, the V#, and word 2 is `num_records`. With
+    `num_records` 0 every access is out of range, whatever the base, the
+    stride and `OOB_SELECT` (the RDNA 1.0 ISA guide's §8.1.5.1 "Range
+    Checking" and Mesa's gfx10 rules in `src/amd/common/ac_descriptors.c`,
+    as `anaconda_wave::memory` reads them): `OOB_SELECT` 0 is out when
+    the index is at or past `num_records` or the offset at or past the
+    stride, 1 when the index is at or past `num_records`, 3 (raw) when
+    the offset is at or past `num_records` bytes, and 2 when
+    `num_records` is 0. Every index and offset is at or past 0, with a
+    stride or without, and a lane access without `idxen` is record 0. So
+    every load through it reads 0 (each channel select of 0), and every
+    store and atomic without `glc` is dropped. `dispatch_buffers` now
+    passes over a named slot whose first four dwords are a buffer
+    descriptor of `num_records` 0 (`ReadDescriptor::names_no_bytes`:
+    word 3's type 0, not swizzled), whatever dwords 4 to 7 hold; eight
+    zeros are one such slot. Still refused: a slot whose dwords give
+    records and that the host did not write, dwords that are not a
+    buffer descriptor (swizzled, or an image's type) though their word
+    2 is 0, and such a slot that a view creation the host did not serve
+    last named (`TableRead::unserved_slots`), as step 38 refuses zeros
+    there. The write-slot check of steps 33 and 34 takes the same
+    predicate (`ReadDescriptor::writes_known`), so a made dispatch that
+    stores only through such a slot stales nothing through it. The
+    interpreter already gave this: it range-checks before it forms an
+    address, so a base outside its memory is never read; the lowered
+    program's `indexed_at` and `typed_at` do the same and drop or zero
+    the dword before `mem_dword` or `mem_place` is used. Modes the wave
+    refuses by name (`OOB_SELECT` 2, 3 with a stride, `FORMAT` for a
+    typed load of format 0, `ATOMIC_RETURN`) still stop the wave,
+    counted, through such a slot; passing the slot over only lets the
+    dispatch reach them. **Why no hatch:** the slot may be a free-list
+    link the title never meant as a buffer, but the console GPU reads
+    exactly those four dwords as a V# when the program reads them, and
+    with `num_records` 0 that V# reads 0 and writes nothing, so passing
+    it over is what the hardware does, not an assumption. As in step
+    38 it is a miss only under step 18's named shortcut (dwords copied
+    from an unserved descriptor are not followed).
+
+    Proof: compiled and unit tested (a slot of no records with a nonzero
+    base, with a stride, with `OOB_SELECT` 2 or 3, or with nonzero dwords
+    past the V# passed over beside a host record, seen failing without
+    the predicate; one record still refused; swizzled or image-typed
+    dwords of no records still refused; such a slot an unserved
+    unordered-access or buffer view creation named still refused; a
+    write slot of no records known and naming nothing, with one record
+    not known, seen failing without the predicate; interpreter lane
+    loads, stores, an atomic without `glc` and a scalar load through
+    a descriptor of no records with a base outside its memory reading 0
+    and writing nothing, under `OOB_SELECT` 0 and 1 and with a stride;
+    a corpus flow of the same stores and loads runs whole on every
+    writable world leaving memory as it was), and clippy-clean for a
+    Windows target. That flow lowers here as a compute program; it is
+    compared with the interpreter only on WARP on Windows CI, not here.
+    Not run in the game: the next run says whether that program's
+    dispatches are made and what refuses or stops them next.

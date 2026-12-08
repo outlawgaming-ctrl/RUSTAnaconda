@@ -212,12 +212,6 @@ impl std::fmt::Display for DescriptorRefusal {
     }
 }
 
-/// A slot's dwords that name no buffer: a V# of base 0 and `num_records`
-/// 0 (word 3 of 0 is `OOB_SELECT` 0 with a stride of 0), so every load
-/// through it reads 0 and every store is dropped, by the hardware and by
-/// the wave (docs/shader-draw-form.md §12.4 steps 34 and 38).
-const NULL_DESCRIPTOR: [u32; DESCRIPTOR_DWORDS] = [0; DESCRIPTOR_DWORDS];
-
 /// A buffer a dispatch reads or writes through a table slot its launch
 /// rows name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,9 +229,11 @@ pub struct SlotBuffer {
 /// [`DESCRIPTORS_READ`] of each bound table, from what the queue read of
 /// `dispatch`'s tables at the execute; or the first named slot that holds
 /// no record the host wrote (a free-list link, an image's T#) or whose
-/// table was not read. A slot of eight zero dwords ([`NULL_DESCRIPTOR`])
-/// is a buffer of no bytes and is passed over, as no region is needed for
-/// it, unless a view creation of any kind the host did not serve last
+/// table was not read. A slot whose first dwords are a buffer descriptor
+/// of `num_records` 0 (eight zero dwords among them) is a buffer of no
+/// bytes ([`super::table::ReadDescriptor::names_no_bytes`]): every access through it is
+/// out of range, whatever its base, so it is passed over, as no region is
+/// needed for it, unless a view creation of any kind the host did not serve last
 /// named it ([`TableRead::unserved_slots`]). Slots the rows do not name
 /// are never looked at: a table lies in a ring, and its neighbours'
 /// descriptors follow it.
@@ -266,26 +262,28 @@ pub fn dispatch_buffers(
             .tables_read
             .iter()
             .find(|read| read.index == u32::from(parameter) && Some(&read.handle) == handle);
-        let raw = read
-            .and_then(|read| read.descriptors.as_ref()?.get(usize::from(slot)))
-            .map(|descriptor| descriptor.raw);
+        let descriptor = read.and_then(|read| read.descriptors.as_ref()?.get(usize::from(slot)));
         let refusal = DescriptorRefusal {
             parameter,
             slot,
-            raw,
+            raw: descriptor.map(|descriptor| descriptor.raw),
         };
-        let raw = raw.ok_or(refusal)?;
+        let descriptor = descriptor.ok_or(refusal)?;
         if non_buffer.contains(&(parameter, slot)) {
             continue;
         }
-        // Zeros are a buffer of no bytes, which needs no region; unless an
-        // unserved view creation last named the slot, so the title's GPU
-        // reads a buffer there that the zeros do not name.
+        // A buffer of no bytes needs no region; unless an unserved view
+        // creation last named the slot, so the title's GPU reads a buffer
+        // there that these dwords do not name.
         let unserved = read.is_some_and(|read| read.slot_unserved(slot));
-        if raw == NULL_DESCRIPTOR && !unserved {
+        if descriptor.names_no_bytes() && !unserved {
             continue;
         }
-        let bytes: Vec<u8> = raw.iter().flat_map(|d| d.to_le_bytes()).collect();
+        let bytes: Vec<u8> = descriptor
+            .raw
+            .iter()
+            .flat_map(|d| d.to_le_bytes())
+            .collect();
         let Some(view) = BufferView::from_descriptor(&bytes) else {
             return Err(refusal);
         };
@@ -1945,23 +1943,36 @@ mod tests {
     #[test]
     fn a_named_slot_with_no_host_record_is_refused_with_its_dwords() {
         let target = record(BUFFER_AT, 0x400);
-        // A free-list link, as the title leaves an unserved descriptor.
+        // A free-list link, as the title leaves an unserved descriptor,
+        // whose dwords read as a V# of records.
         let mut link = [0u8; 32];
         link[0] = 0x63;
+        link[8] = 0x10;
         let dispatch = read_dispatch(&[link, target]);
         let refusal = dispatch_buffers(&[(0, 0), (0, 1)], &[], &dispatch).unwrap_err();
         assert_eq!((refusal.parameter, refusal.slot), (0, 0));
         assert_eq!(refusal.raw.unwrap()[0], 0x63);
         assert_eq!(
             refusal.to_string(),
-            "root table 0 slot 0 holds no view the host made: [00000063, 00000000, 00000000, \
+            "root table 0 slot 0 holds no view the host made: [00000063, 00000000, 00000010, \
              00000000, 00000000, 00000000, 00000000, 00000000]"
         );
-        // One nonzero dword in a slot of zeros is still no host record.
+        // One record in a slot of zeros is still no host record.
         let mut almost = [0u8; 32];
-        almost[31] = 1;
+        almost[8] = 1;
         let refusal = dispatch_buffers(&[(0, 0)], &[], &read_dispatch(&[almost])).unwrap_err();
-        assert_eq!(refusal.raw.unwrap()[7], 0x0100_0000);
+        assert_eq!(refusal.raw.unwrap()[2], 1);
+        // Nor are dwords that are not a buffer descriptor: swizzled, or an
+        // image's type, though their num_records is 0.
+        for (dword, bit) in [(1, 31), (3, 30)] {
+            let mut not_buffer = [0u8; 32];
+            not_buffer[dword * 4..][..4].copy_from_slice(&(1u32 << bit).to_le_bytes());
+            let dispatch = read_dispatch(&[not_buffer]);
+            assert!(
+                dispatch_buffers(&[(0, 0)], &[], &dispatch).is_err(),
+                "{dword}"
+            );
+        }
         // A table not read, or read at another handle, or another parameter.
         let mut unread = read_dispatch(&[target]);
         unread.tables_read = &[];
@@ -2019,6 +2030,58 @@ mod tests {
             dispatch_buffers(&[(0, 0)], &[], &unserved_read(&targets)).unwrap(),
             []
         );
+    }
+
+    #[test]
+    fn a_named_slot_of_no_records_is_a_buffer_of_no_bytes_whatever_its_base() {
+        // As a link with a base and no records leaves it: read as a V#,
+        // base 0x124, stride 0, num_records 0, OOB_SELECT 0, so every load
+        // through it reads 0 and every store is dropped. So with a stride,
+        // OOB_SELECT 3 or 2, or nonzero dwords past the V#'s four.
+        let target = record(BUFFER_AT, 0x400);
+        let no_records = |words: [u32; 4], tail: u32| {
+            let mut slot = [0u8; 32];
+            for (at, word) in words.into_iter().enumerate() {
+                slot[at * 4..][..4].copy_from_slice(&word.to_le_bytes());
+            }
+            slot[28..].copy_from_slice(&tail.to_le_bytes());
+            slot
+        };
+        let oob_select = |mode: u32| mode << anaconda_wave::memory::OOB_SELECT_SHIFT;
+        let stride = 0x10 << anaconda_wave::memory::STRIDE_SHIFT;
+        for (words, tail) in [
+            ([0x124, 0, 0, 0], 0),
+            ([0x124, 0, 0, 0], 0x63),
+            ([0x124, stride, 0, 0], 0),
+            ([0x124, 0, 0, oob_select(3)], 0),
+            ([0x124, stride, 0, oob_select(2)], 0),
+        ] {
+            let dispatch = read_dispatch(&[no_records(words, tail), target]);
+            let buffers = dispatch_buffers(&[(0, 0), (0, 1)], &[], &dispatch).unwrap();
+            assert_eq!(buffers.len(), 1, "{words:x?}");
+            assert_eq!((buffers[0].slot, buffers[0].view.address), (1, BUFFER_AT));
+        }
+        // With a record it names a buffer the host did not make: refused.
+        let one = read_dispatch(&[no_records([0x124, 0, 1, 0], 0)]);
+        let refusal = dispatch_buffers(&[(0, 0)], &[], &one).unwrap_err();
+        assert_eq!(refusal.raw.unwrap()[..4], [0x124, 0, 1, 0]);
+        // Left by a view creation the host did not serve: refused, as
+        // zeros are, for the title's GPU reads a buffer there.
+        let mut bytes = vec![0u8; TABLE_READ_BYTES as usize];
+        bytes[..32].copy_from_slice(&no_records([0x124, 0, 0, 0], 0));
+        for unordered in [true, false] {
+            let mut targets = WriteTargets::new();
+            if unordered {
+                targets.view_created(TABLE_AT, false);
+            } else {
+                targets.read_view_created(TABLE_AT, false);
+            }
+            let mut unserved = read_dispatch(&[]);
+            let read = TableRead::of(0, TABLE_AT, Some(&bytes), &targets, false);
+            unserved.tables_read = Box::leak(Box::new([read]));
+            let refusal = dispatch_buffers(&[(0, 0)], &[], &unserved).unwrap_err();
+            assert_eq!(refusal.raw.unwrap()[0], 0x124, "{unordered}");
+        }
     }
 
     /// An image's descriptor (a T#) of a one-texel texture: what a slot an
