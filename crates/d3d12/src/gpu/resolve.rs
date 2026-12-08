@@ -81,9 +81,13 @@
 //!   ([`anaconda_memory::list::resolve::dispatch_sgprs`]), the title
 //!   region of the first table its launch map names as its first memory
 //!   region, written in place ([`Unresolved::Memory`] when there is none
-//!   or it is over 4 GiB), the regions of the named buffers that one
-//!   does not hold, up to `COMPUTE_REGIONS` in all ([`dispatch_regions`];
-//!   `Memory` past them), one launch block for each of its passes
+//!   or it is over 4 GiB), then, when its launch names the view heap and
+//!   that region does not hold the heap whole, the heap's region
+//!   ([`heap_region`], docs/shader-draw-form.md §12.4 step 43; `Memory`
+//!   when it cannot be opened, straddles, or its low half would read the
+//!   first region), the regions of the named buffers those do not hold,
+//!   up to `COMPUTE_REGIONS` in all ([`dispatch_regions`]; `Memory` past
+//!   them), one launch block for each of its passes
 //!   ([`compute_passes`], [`compute_pass_launch`]), the shared `waves`
 //!   buffer and a piece of the stop ring, read as a draw's is.
 
@@ -103,18 +107,20 @@ use anaconda_memory::list::replay::{
 };
 use anaconda_memory::list::resolve::{
     compute_passes, compute_waves_bytes, dispatch_buffers, dispatch_regions, dispatch_sgprs,
-    dispatch_table_address, draw_work, fetch_assumed_line, fetch_buffer, fetch_view, image_address,
-    launch_sgprs, made_line, memory_address, mesh_passes, mesh_work, named_slots_line, placeholder,
-    probe_line, region_refusal, regions_wanted, regions_wanted_line, resource_description,
-    stops_reached, table_address, table_shadowed, target_refusal, vertex_line, wanted_addresses,
-    waves_bytes, with_non_buffer_slots, DescriptorRefusal, DrawFacts, ProbedImage, RegionsRefusal,
-    SlotBuffer, WantedFor, COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
+    dispatch_table_address, draw_work, fetch_assumed_line, fetch_buffer, fetch_view, heap_region,
+    image_address, launch_sgprs, made_line, memory_address, mesh_passes, mesh_work,
+    named_slots_line, placeholder, probe_line, region_refusal, regions_wanted, regions_wanted_line,
+    resource_description, stops_reached, table_address, table_shadowed, target_refusal,
+    vertex_line, wanted_addresses, waves_bytes, with_non_buffer_slots, DescriptorRefusal,
+    DrawFacts, GivenRegion, OpenedFor, ProbedImage, RegionsRefusal, SlotBuffer, WantedFor,
+    COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
 };
 use anaconda_memory::list::shader_view::{image_base, sampled};
 use anaconda_memory::list::table::tables_said;
 use anaconda_memory::list::target::{
     Target, TargetKind, TargetView, DSV_TEXTURE2D, DSV_TEXTURE2DARRAY, RTV_TEXTURE2D,
 };
+use anaconda_memory::list::ViewHeap;
 use anaconda_memory::list::{IndexBuffer, PlanChanged};
 use anaconda_memory::Descriptions;
 use anaconda_pipeline::launch::{SourceKind, SGPR_FILE};
@@ -826,6 +832,7 @@ impl DrawResolver {
 
 /// A region of title memory a dispatch may write
 /// ([`DrawResolver::writable_region`]).
+#[derive(Clone)]
 struct WritableRegion {
     /// The buffer placed over it.
     buffer: ID3D12Resource,
@@ -906,6 +913,22 @@ fn regions_refusal(refusal: RegionsRefusal<WritableRegion, RegionRefusal>) -> Re
                 region: region.span(),
             }
         }
+        RegionsRefusal::HeapStraddles { heap, region } => RegionRefusal::HeapStraddles {
+            heap: heap_span(heap),
+            region: region.span(),
+        },
+        RegionsRefusal::Shadowed { heap, region } => RegionRefusal::Shadowed {
+            heap: heap_span(heap),
+            region: region.span(),
+        },
+    }
+}
+
+/// The view heap's span, as a refusal names it.
+fn heap_span(heap: ViewHeap) -> Span {
+    Span {
+        base: heap.start,
+        bytes: heap.bytes,
     }
 }
 
@@ -1325,6 +1348,10 @@ impl Resolve for DrawResolver {
                 );
             }
         })?;
+        let names_heap = launch
+            .sources
+            .iter()
+            .any(|s| s.kind == SourceKind::ViewHeap);
         // Buffers, then regions for them; a step refused is why the
         // dispatch is refused.
         enum Refused {
@@ -1338,11 +1365,36 @@ impl Resolve for DrawResolver {
             let address = dispatch_table_address(launch, dispatch)
                 .ok_or(Refused::Table(RegionRefusal::NoTable))?;
             let first = self.writable_region(address).map_err(Refused::Table)?;
-            // Each named buffer the table's region does not hold is given
-            // the region at its address, up to the regions the launch
-            // block holds.
+            // The view heap's region next, when the launch names the heap
+            // and the table's region does not hold it; `dispatch_sgprs`
+            // refused a launch naming an unbound heap. Not liftable: the
+            // slot survey cannot help.
+            let heap = dispatch
+                .view_heap
+                .filter(|_| names_heap)
+                .map(|heap| {
+                    heap_region(
+                        &first,
+                        heap,
+                        |at| self.writable_region(at),
+                        |r| (r.base, r.len),
+                    )
+                })
+                .transpose()
+                .map_err(|refusal| Refused::Table(regions_refusal(refusal)))?
+                .flatten();
+            let mut given = vec![GivenRegion {
+                region: first,
+                opened_for: OpenedFor::Table,
+            }];
+            given.extend(heap.map(|region| GivenRegion {
+                region,
+                opened_for: OpenedFor::ViewHeap,
+            }));
+            // Each named buffer no region given holds is given the region
+            // at its address, up to the regions the launch block holds.
             let given = dispatch_regions(
-                first,
+                given,
                 &buffers,
                 COMPUTE_REGIONS,
                 |at| self.writable_region(at),
@@ -1446,15 +1498,27 @@ impl Resolve for DrawResolver {
                 .iter()
                 .enumerate()
                 .filter_map(|(n, g)| {
-                    let from = g.opened_for?;
-                    Some(format!(
-                        "region {n} {} from root table {} slot {}",
-                        g.region.span(),
-                        from.parameter,
-                        from.slot
-                    ))
+                    let span = g.region.span();
+                    match g.opened_for {
+                        OpenedFor::Table => None,
+                        OpenedFor::ViewHeap => {
+                            Some(format!("region {n} {span} from the view heap"))
+                        }
+                        OpenedFor::Buffer(from) => Some(format!(
+                            "region {n} {span} from root table {} slot {}",
+                            from.parameter, from.slot
+                        )),
+                    }
                 })
                 .collect();
+            // A heap the table's region holds: said so, as region 0's.
+            let heap_in_first = dispatch
+                .view_heap
+                .filter(|_| {
+                    names_heap && !given.iter().any(|g| g.opened_for == OpenedFor::ViewHeap)
+                })
+                .map(|heap| format!(", view heap {} in region 0", heap_span(heap)))
+                .unwrap_or_default();
             let more = if more.is_empty() {
                 "no region 1".to_string()
             } else {
@@ -1478,7 +1542,7 @@ impl Resolve for DrawResolver {
                 })
                 .collect();
             eprintln!(
-                "[graphics] resolve: {what}: first made dispatch: groups {groups} in {} passes, region 0 {base:#x}+{len:#x} from the table at {address:#x}, {more}, buffers [{}]{}",
+                "[graphics] resolve: {what}: first made dispatch: groups {groups} in {} passes, region 0 {base:#x}+{len:#x} from the table at {address:#x}{heap_in_first}, {more}, buffers [{}]{}",
                 passes.len(),
                 said.join(", "),
                 tables_said(dispatch.tables_read, &facts.table_slots)

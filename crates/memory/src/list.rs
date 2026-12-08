@@ -617,13 +617,13 @@ pub enum Command {
     /// the pipeline has no description.
     MeshPipeline(MeshGap),
     /// Slot 32 (PC slot 28), `SetDescriptorHeaps(u32 count, *const *heap)`:
-    /// the heaps by id, in order, `None` past the count, and the start of
-    /// the CBV/SRV/UAV heap among them, its title address, `None` when
-    /// none is: what a compute program's view heap row holds
-    /// (docs/shader-draw-form.md §12.4 step 21).
+    /// the heaps by id, in order, `None` past the count, and the span of
+    /// the CBV/SRV/UAV heap among them, `None` when none is: its start is
+    /// what a compute program's view heap row holds
+    /// (docs/shader-draw-form.md §12.4 steps 21 and 43).
     DescriptorHeaps {
         ids: [Option<u64>; DESCRIPTOR_HEAPS_MAX],
-        view_heap: Option<u64>,
+        view_heap: Option<ViewHeap>,
     },
     /// Slot 33 (PC slot 29), `SetComputeRootSignature`, by id.
     ComputeRootSignature(u64),
@@ -998,6 +998,19 @@ impl Recording {
     }
 }
 
+/// The CBV/SRV/UAV heap slot 32 bound: its title address and bytes, its
+/// descriptor count times their size at its creation
+/// (docs/shader-draw-form.md §12.4 step 43). A launch row takes the
+/// start's low half; a dispatch whose launch names the heap is given its
+/// whole span as a region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewHeap {
+    /// The title address of its first descriptor.
+    pub start: u64,
+    /// The bytes of all its descriptors.
+    pub bytes: u64,
+}
+
 /// A graphics root view slot 44 bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RootView {
@@ -1036,9 +1049,8 @@ pub struct Bound {
     pub compute_root_signature: Option<u64>,
     /// The descriptor heaps' ids, bound by slot 32.
     pub descriptor_heaps: [Option<u64>; DESCRIPTOR_HEAPS_MAX],
-    /// The start of the CBV/SRV/UAV heap slot 32 bound, `None` when it
-    /// bound none.
-    pub view_heap: Option<u64>,
+    /// The CBV/SRV/UAV heap slot 32 bound, `None` when it bound none.
+    pub view_heap: Option<ViewHeap>,
     /// Graphics root descriptor tables, by root parameter index.
     pub graphics_tables: BTreeMap<u32, u64>,
     /// Graphics root views slot 44 bound, by root parameter index. An
@@ -1485,7 +1497,10 @@ mod tests {
         r.push(Command::ComputeRootSignature(2));
         r.push(Command::DescriptorHeaps {
             ids: [Some(5), Some(6)],
-            view_heap: Some(0x5000),
+            view_heap: Some(ViewHeap {
+                start: 0x5000,
+                bytes: 0x100,
+            }),
         });
         r.push(Command::DescriptorHeaps {
             ids: [Some(7), None],
@@ -2080,7 +2095,10 @@ mod tests {
         let mut r = Recording::new();
         r.push(Command::DescriptorHeaps {
             ids: [Some(1), Some(2)],
-            view_heap: Some(0x1000),
+            view_heap: Some(ViewHeap {
+                start: 0x1000,
+                bytes: 0x100,
+            }),
         });
         let viewport = r
             .copy(&f32_bytes(&[0.0, 0.0, 64.0, 32.0, 0.0, 1.0]))

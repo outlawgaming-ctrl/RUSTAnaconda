@@ -75,6 +75,22 @@ pub enum RegionRefusal {
         /// The region opened at its address.
         region: Span,
     },
+    /// The region opened at the view heap's start does not hold all of
+    /// it (docs/shader-draw-form.md §12.4 step 43).
+    HeapStraddles {
+        /// The heap's span.
+        heap: Span,
+        /// The region opened at its start.
+        region: Span,
+    },
+    /// The view heap, read by its low half, would be served bytes of the
+    /// first region, or its low half crosses 4 GiB (§12.4 step 43).
+    Shadowed {
+        /// The heap's span.
+        heap: Span,
+        /// The first region.
+        region: Span,
+    },
 }
 
 impl fmt::Display for RegionRefusal {
@@ -112,6 +128,14 @@ impl fmt::Display for RegionRefusal {
             } => write!(
                 f,
                 "the buffer {buffer} of root table {parameter} slot {slot} runs past the region {region} opened at it"
+            ),
+            RegionRefusal::HeapStraddles { heap, region } => write!(
+                f,
+                "the view heap {heap} runs past the region {region} opened at it"
+            ),
+            RegionRefusal::Shadowed { heap, region } => write!(
+                f,
+                "the view heap {heap}, read by its low half, lands in the first region {region} or crosses 4 GiB"
             ),
         }
     }
@@ -338,6 +362,21 @@ mod tests {
                 },
                 "the buffer 0x50f0+0x20 of root table 2 slot 1 runs past the region \
                  0x5000+0x100 opened at it",
+            ),
+            (
+                RegionRefusal::HeapStraddles {
+                    heap: span(0x8000, 0x300),
+                    region: span(0x8000, 0x200),
+                },
+                "the view heap 0x8000+0x300 runs past the region 0x8000+0x200 opened at it",
+            ),
+            (
+                RegionRefusal::Shadowed {
+                    heap: span(0x1_0000_8000, 0x300),
+                    region: span(0x8000, 0x200),
+                },
+                "the view heap 0x100008000+0x300, read by its low half, lands in the first \
+                 region 0x8000+0x200 or crosses 4 GiB",
             ),
         ];
         for (refusal, line) in said {

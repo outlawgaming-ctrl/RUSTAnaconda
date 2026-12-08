@@ -15,12 +15,10 @@
 //! assumes ([`fetch_assumed_line`], F8).
 
 use super::replay::{Bindings, ComputeDispatch, Draw, MeshDraw, Unresolved};
-use super::table::{
-    ReadDescriptor, TableDescriptor, TableRead, DESCRIPTOR_DWORDS, TABLE_READ_BYTES,
-};
+use super::table::{ReadDescriptor, TableDescriptor, TableRead, DESCRIPTOR_DWORDS};
 use super::target::Target;
 use super::view::{BufferView, DESCRIPTOR_BYTES};
-use super::{RootView, VertexBuffer};
+use super::{RootView, VertexBuffer, ViewHeap};
 use crate::DrawPipeline;
 use anaconda_pipeline::launch::{Launch, LaunchRefusal, Source, SourceKind, StageMap};
 use anaconda_pipeline::{overwrites_all, Blend};
@@ -379,15 +377,25 @@ pub fn with_non_buffer_slots<'a, T, E>(
     }
 }
 
+/// What a region a dispatch's waves are given was opened for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenedFor {
+    /// The first table the launch names: the first region, always.
+    Table,
+    /// The bound view heap ([`heap_region`]).
+    ViewHeap,
+    /// This named buffer.
+    Buffer(SlotBuffer),
+}
+
 /// A memory region a dispatch's waves are given ([`dispatch_regions`]),
-/// of the opener's type, and the named buffer it was opened for: none for
-/// the first, the table's.
+/// of the opener's type, and what it was opened for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GivenRegion<R> {
     /// The region.
     pub region: R,
-    /// The buffer it was opened at, or `None` for the table's region.
-    pub opened_for: Option<SlotBuffer>,
+    /// What it was opened for.
+    pub opened_for: OpenedFor,
 }
 
 /// Why [`dispatch_regions`] gives a dispatch no regions.
@@ -410,27 +418,80 @@ pub enum RegionsRefusal<R, E> {
         /// The region opened at its address.
         region: R,
     },
+    /// The region opened at the view heap's start does not hold all of it.
+    HeapStraddles {
+        /// The heap.
+        heap: ViewHeap,
+        /// The region opened at its start.
+        region: R,
+    },
+    /// The view heap, read by its low half as its launch row holds it,
+    /// would be served bytes of `region`, the first region, which a wave
+    /// is given before the heap's own, or its low half plus its bytes
+    /// cross 4 GiB, where the wave's 64-bit sum is no longer widened.
+    Shadowed {
+        /// The heap.
+        heap: ViewHeap,
+        /// The first region.
+        region: R,
+    },
+}
+
+/// The region a dispatch whose launch names the view `heap` is given for
+/// it after `first`, the first table's (docs/shader-draw-form.md §12.4
+/// step 43): `None` when `first` holds the heap's whole span, else the
+/// region `open` gives at its start. `span` gives a region's first byte
+/// and bytes. The heap's region comes second, before any buffer's, so
+/// only `first` can serve a heap address taken by its low half: refused
+/// as [`RegionsRefusal::Shadowed`] when it would, or when the low half
+/// crosses 4 GiB, before anything is opened; as
+/// [`RegionsRefusal::HeapStraddles`] when the region opened does not hold
+/// the heap whole; as [`RegionsRefusal::Open`] when none is opened.
+pub fn heap_region<R: Clone, E>(
+    first: &R,
+    heap: ViewHeap,
+    open: impl FnOnce(u64) -> Result<R, E>,
+    span: impl Fn(&R) -> (u64, u64),
+) -> Result<Option<R>, RegionsRefusal<R, E>> {
+    let holds_heap = |region: &R| {
+        let (base, len) = span(region);
+        let offset = heap.start.wrapping_sub(base);
+        offset < len && heap.bytes <= len - offset
+    };
+    if holds_heap(first) {
+        return Ok(None);
+    }
+    let (base, len) = span(first);
+    let crosses_4_gib = u64::from(heap.start as u32) + heap.bytes > LOW_HALF_SPAN;
+    if crosses_4_gib || low_span_lands(heap.start, heap.bytes, base, len) {
+        return Err(RegionsRefusal::Shadowed {
+            heap,
+            region: first.clone(),
+        });
+    }
+    let region = open(heap.start).map_err(RegionsRefusal::Open)?;
+    if !holds_heap(&region) {
+        return Err(RegionsRefusal::HeapStraddles { heap, region });
+    }
+    Ok(Some(region))
 }
 
 /// The memory regions a dispatch's waves are given (compute replay plan
-/// D), at most `most`: `first`, the region of the table the launch
-/// names, then, for each of `buffers` in order that no region given so
-/// far `holds`, the region `open` gives at its address. A buffer is then
+/// D), at most `most`: `given`, the region of the table the launch
+/// names and the view heap's when it has one ([`heap_region`]), then,
+/// for each of `buffers` in order that no region given so far `holds`,
+/// the region `open` gives at its address. A buffer is then
 /// read and written in the first region that holds it, as the lowering's
 /// `mem_place` (anaconda-shader's prelude) finds it. Refused when a
 /// region cannot be opened, when one more would be past `most`, or when
 /// the region opened at a buffer does not hold it whole.
 pub fn dispatch_regions<R, E>(
-    first: R,
+    mut given: Vec<GivenRegion<R>>,
     buffers: &[SlotBuffer],
     most: usize,
     mut open: impl FnMut(u64) -> Result<R, E>,
     holds: impl Fn(&R, &BufferView) -> bool,
 ) -> Result<Vec<GivenRegion<R>>, RegionsRefusal<R, E>> {
-    let mut given = vec![GivenRegion {
-        region: first,
-        opened_for: None,
-    }];
     for buffer in buffers {
         if given.iter().any(|g| holds(&g.region, &buffer.view)) {
             continue;
@@ -450,7 +511,7 @@ pub fn dispatch_regions<R, E>(
         }
         given.push(GivenRegion {
             region,
-            opened_for: Some(*buffer),
+            opened_for: OpenedFor::Buffer(*buffer),
         });
     }
     Ok(given)
@@ -483,7 +544,7 @@ impl std::fmt::Display for WantedFor {
 /// first byte and its bytes, in order: each table `map` names that the
 /// dispatch binds, in launch order, as far as `slots` name of it (one
 /// descriptor at least); the view heap when `map` names it and one is
-/// bound, as far as its records are read; then the buffer of each of
+/// bound, all its bytes; then the buffer of each of
 /// `slots` (root parameter and slot) not in `non_buffer` that a host
 /// record or a decode with a bound names. No region is opened for them:
 /// evidence for how many a dispatch wants.
@@ -517,7 +578,7 @@ pub fn wanted_addresses(
                 wanted.extend(
                     dispatch
                         .view_heap
-                        .map(|heap| (WantedFor::ViewHeap, heap, TABLE_READ_BYTES)),
+                        .map(|heap| (WantedFor::ViewHeap, heap.start, heap.bytes)),
                 );
             }
             _ => {}
@@ -553,8 +614,8 @@ pub struct RegionWanted {
     /// What among `wanted` ends in another commit, or in none: one region
     /// does not hold it.
     pub straddling: Vec<WantedFor>,
-    /// Whether it holds a buffer or the first table wanted: the regions
-    /// the host gives a dispatch today, the view heap and later tables
+    /// Whether it holds a buffer, the first table or the view heap
+    /// wanted: the regions the host gives a dispatch today, later tables
     /// not among them.
     pub given: bool,
 }
@@ -579,7 +640,8 @@ pub fn regions_wanted(
         let commit = region_of(at);
         let last = at.saturating_add(bytes.max(1) - 1);
         let straddles = region_of(last) != commit;
-        let given = matches!(what, WantedFor::Slot(..)) || Some(what) == first_table;
+        let given =
+            matches!(what, WantedFor::Slot(..) | WantedFor::ViewHeap) || Some(what) == first_table;
         let region = match regions.iter_mut().position(|r| r.commit == commit) {
             Some(n) => &mut regions[n],
             None => {
@@ -604,8 +666,8 @@ pub fn regions_wanted(
 }
 
 /// The line on `regions` ([`regions_wanted`]): how many commits, and how
-/// many of those hold a buffer or the first table (the count without the
-/// view heap and later tables as regions), then each with what starts in
+/// many of those hold a buffer, the first table or the view heap (the
+/// count without later tables as regions), then each with what starts in
 /// it, a straddling one marked, then what starts in none.
 pub fn regions_wanted_line(regions: &[RegionWanted]) -> String {
     let said = |region: &RegionWanted| {
@@ -635,7 +697,7 @@ pub fn regions_wanted_line(regions: &[RegionWanted]) -> String {
         .filter(|r| r.commit.is_some() && r.given)
         .count();
     let mut line = format!(
-        "regions wanted {} ({given} for buffers and the first table): {}",
+        "regions wanted {} ({given} for buffers, the first table and the view heap): {}",
         held.len(),
         held.join("; ")
     );
@@ -694,8 +756,20 @@ fn first_table(sources: &[Source], tables: &BTreeMap<u32, u64>) -> Option<u64> {
 // shortcut: only the handle's own address is checked, not the table's
 // later descriptors; check the table's whole span when its size is known.
 pub fn table_shadowed(handle: u64, base: u64, len: u64) -> bool {
-    let inside = |address: u64| address.wrapping_sub(base) < len;
-    !inside(handle) && inside(widened(u64::from(handle as u32), base))
+    let inside = handle.wrapping_sub(base) < len;
+    !inside && low_span_lands(handle, 1, base, len)
+}
+
+/// The bytes one 32-bit low half spans: 4 GiB.
+const LOW_HALF_SPAN: u64 = 1 << u32::BITS;
+
+/// Whether any of `bytes` bytes from `at`, taken by the low half of each
+/// address and widened against the region of `len` bytes at `base`
+/// (`anaconda_wave::memory::widened`), lands in that region. Both lengths
+/// are at most 4 GiB.
+fn low_span_lands(at: u64, bytes: u64, base: u64, len: u64) -> bool {
+    let offset = u64::from((at as u32).wrapping_sub(base as u32));
+    bytes != 0 && (offset < len || offset + bytes > LOW_HALF_SPAN)
 }
 
 /// [`Unresolved::FetchRegion`] when a root view at `view` chose the
@@ -852,7 +926,7 @@ pub fn dispatch_sgprs(
         views: &BTreeMap::new(),
         constants: &dispatch.constants,
         tables: &dispatch.tables,
-        view_heap: dispatch.view_heap,
+        view_heap: dispatch.view_heap.map(|heap| heap.start),
     };
     filled(&map.sources, arguments)
 }
@@ -901,12 +975,12 @@ fn filled(sources: &[Source], arguments: RootArguments<'_>) -> Result<Filled, Un
             }
             SourceKind::ViewHeap => {
                 let start = arguments.view_heap.ok_or(Unresolved::ViewHeapUnbound)?;
-                // The low half only, as a table's.
-                // shortcut: a compute dispatch checks neither this nor a
+                // The low half only, as a table's. A dispatch checks it
+                // for aliasing into the first region ([`heap_region`]).
+                // shortcut: a compute dispatch does not check a later
                 // table's low half for aliasing into the first region
-                // ([`table_shadowed`] is checked for draws only); check both
-                // before making a dispatch once a heap or table is seen
-                // outside that region's 4 GiB window.
+                // ([`table_shadowed`] is checked for draws only); check it
+                // once a dispatch is given a later table's region.
                 sgprs.push((source.first, start as u32));
             }
             SourceKind::Unknown { .. } => {}
@@ -1875,9 +1949,12 @@ mod tests {
             Err(Unresolved::ViewHeapUnbound),
             "no heap bound"
         );
-        let heap_start = 0x3_1234_5600;
+        let heap = ViewHeap {
+            start: 0x3_1234_5600,
+            bytes: 0x100,
+        };
         let bound = ComputeDispatch {
-            view_heap: Some(heap_start),
+            view_heap: Some(heap),
             ..unbound
         };
         assert_eq!(
@@ -2578,8 +2655,17 @@ mod tests {
         view.address >= base && view.address + view.bytes() <= base + bytes
     }
 
+    /// The first region alone, the table's, as [`dispatch_regions`]
+    /// takes it.
+    fn table_given(region: (u64, u64)) -> Vec<GivenRegion<(u64, u64)>> {
+        vec![GivenRegion {
+            region,
+            opened_for: OpenedFor::Table,
+        }]
+    }
+
     fn regions(buffers: &[SlotBuffer]) -> RegionsResult {
-        dispatch_regions(REGIONS[0], buffers, MOST, open, holds)
+        dispatch_regions(table_given(REGIONS[0]), buffers, MOST, open, holds)
     }
     type RegionsResult = Result<Vec<GivenRegion<(u64, u64)>>, RegionsRefusal<(u64, u64), String>>;
 
@@ -2594,9 +2680,9 @@ mod tests {
         assert_eq!(
             said,
             [
-                (REGIONS[0], None),
-                (REGIONS[1], Some(second)),
-                (REGIONS[2], Some(third)),
+                (REGIONS[0], OpenedFor::Table),
+                (REGIONS[1], OpenedFor::Buffer(second)),
+                (REGIONS[2], OpenedFor::Buffer(third)),
             ],
             "a buffer in a region given opens none"
         );
@@ -2616,7 +2702,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         // One fewer region allowed refuses the third.
-        let fewer = dispatch_regions(REGIONS[0], &buffers, MOST - 1, open, holds);
+        let fewer = dispatch_regions(table_given(REGIONS[0]), &buffers, MOST - 1, open, holds);
         assert!(matches!(fewer, Err(RegionsRefusal::PastMost { buffer, .. }) if buffer.slot == 2));
     }
 
@@ -2661,12 +2747,12 @@ mod tests {
         let buffers: Vec<_> = (1..=3u16)
             .map(|n| slot_buffer(n, REGIONS[usize::from(n)].0))
             .collect();
-        let refused = dispatch_regions(REGIONS[0], &buffers, MOST, open, holds);
+        let refused = dispatch_regions(table_given(REGIONS[0]), &buffers, MOST, open, holds);
         assert!(matches!(refused, Err(RegionsRefusal::PastMost { .. })));
         let line = regions_wanted_line(&regions);
         assert!(
             line.starts_with(
-                "regions wanted 4 (4 for buffers and the first table): \
+                "regions wanted 4 (4 for buffers, the first table and the view heap): \
                  0x100000000+0x1000 [table 0 at 0x100000100]; "
             ),
             "{line}"
@@ -2688,8 +2774,19 @@ mod tests {
         );
         assert_eq!(
             regions_wanted_line(&regions_wanted(&[], region_of)),
-            "regions wanted 0 (0 for buffers and the first table): "
+            "regions wanted 0 (0 for buffers, the first table and the view heap): "
         );
+        // The view heap's commit is given, though no buffer is in it.
+        let heap_in_commit = [
+            wanted[0],
+            wanted[1],
+            (WantedFor::ViewHeap, at(2, 0x80), 0x40),
+        ];
+        let given: Vec<_> = regions_wanted(&heap_in_commit, region_of)
+            .iter()
+            .map(|r| r.given)
+            .collect();
+        assert_eq!(given, [true, false, true], "table 1's commit alone is not");
     }
 
     #[test]
@@ -2714,17 +2811,20 @@ mod tests {
             10,
             &[(1, record(BUFFER_AT, 4)), (2, [0x63; 32]), (9, title)],
         );
-        dispatch.view_heap = Some(0x7000_0000);
+        dispatch.view_heap = Some(ViewHeap {
+            start: 0x7000_0000,
+            bytes: 0x20_0000,
+        });
         let slots = [(0, 0), (0, 1), (0, 2), (0, 9), (1, 0)];
         let wanted = wanted_addresses(&map, &slots, &[(0, 9)], &dispatch);
         // Table 1 is not bound; slot 0 holds zeros, slot 2 no buffer, and
         // slot 9 is read as no buffer.
-        // Table 0 spans the ten slots named, the heap the records read.
+        // Table 0 spans the ten slots named, the heap all its bytes.
         assert_eq!(
             wanted,
             [
                 (WantedFor::Table(0), TABLE_AT, 10 * 32),
-                (WantedFor::ViewHeap, 0x7000_0000, TABLE_READ_BYTES),
+                (WantedFor::ViewHeap, 0x7000_0000, 0x20_0000),
                 (WantedFor::Slot(0, 1), BUFFER_AT, 4 * 32),
             ]
         );
@@ -2766,5 +2866,186 @@ mod tests {
                 region: REGIONS[1],
             })
         );
+    }
+
+    type HeapResult = Result<Option<(u64, u64)>, RegionsRefusal<(u64, u64), String>>;
+
+    /// A region as `(base, bytes)` is its own span.
+    fn span(&region: &(u64, u64)) -> (u64, u64) {
+        region
+    }
+
+    /// [`heap_region`] for `heap` after `first`, its region opened as
+    /// `opened`, and the addresses it was opened at.
+    fn heap_given(first: (u64, u64), heap: ViewHeap, opened: (u64, u64)) -> (HeapResult, Vec<u64>) {
+        let mut at = Vec::new();
+        let open = |address| {
+            at.push(address);
+            Ok(opened)
+        };
+        (heap_region(&first, heap, open, span), at)
+    }
+
+    #[test]
+    fn a_heap_the_first_region_holds_whole_opens_nothing() {
+        let first = (0x1_1000_0000, 0x1000_0000);
+        let heap = ViewHeap {
+            start: 0x1_1800_0000,
+            bytes: 0x10_0000,
+        };
+        assert_eq!(heap_given(first, heap, first), (Ok(None), Vec::new()));
+        // A heap that ends exactly at the region's end is held.
+        let at_end = ViewHeap {
+            start: first.0 + first.1 - 0x100,
+            bytes: 0x100,
+        };
+        assert_eq!(heap_given(first, at_end, first).0, Ok(None));
+    }
+
+    #[test]
+    fn a_heap_in_its_own_commit_is_given_that_region_or_refused_if_it_straddles() {
+        let first = (0x1_1000_0000, 0x1000_0000);
+        let heap = ViewHeap {
+            start: 0x2_4000_0000,
+            bytes: 0x10_0000,
+        };
+        let own = (heap.start, 0x100_0000);
+        assert_eq!(
+            heap_given(first, heap, own),
+            (Ok(Some(own)), vec![heap.start])
+        );
+        let short = (heap.start, heap.bytes - 1);
+        assert_eq!(
+            heap_given(first, heap, short).0,
+            Err(RegionsRefusal::HeapStraddles {
+                heap,
+                region: short
+            })
+        );
+        let refused = heap_region(&first, heap, |_| Err("not held".to_string()), span);
+        assert_eq!(refused, Err(RegionsRefusal::Open("not held".to_string())));
+    }
+
+    #[test]
+    fn a_heap_whose_low_half_lands_in_the_first_region_is_shadowed() {
+        let heap = ViewHeap {
+            start: 0x2_1000_0000,
+            bytes: 0x1000,
+        };
+        let own = (heap.start, 0x10_0000);
+        // Its low half 0x10000000 widens into the first region.
+        let long = (0x1_0000_0000, 0x2000_0000);
+        assert_eq!(
+            heap_given(long, heap, own),
+            (
+                Err(RegionsRefusal::Shadowed { heap, region: long }),
+                Vec::new()
+            ),
+            "refused before anything is opened"
+        );
+        // A first region that ends where the heap's low half starts.
+        let short = (0x1_0000_0000, 0x1000_0000);
+        assert_eq!(heap_given(short, heap, own).0, Ok(Some(own)));
+        // A heap of no descriptors lands nowhere.
+        let empty = ViewHeap { bytes: 0, ..heap };
+        assert_eq!(heap_given(long, empty, own).0, Ok(Some(own)));
+    }
+
+    #[test]
+    fn a_heap_that_ends_at_the_first_regions_base_is_not_shadowed() {
+        let first = (0x1_4100_0000, 0x200_0000);
+        let heap = ViewHeap {
+            start: 0x1_4000_0000,
+            bytes: 0x100_0000,
+        };
+        let own = (heap.start, 0x200_0000);
+        assert_eq!(heap_given(first, heap, own).0, Ok(Some(own)));
+        // One byte more lands on the first region's base.
+        let longer = ViewHeap {
+            bytes: heap.bytes + 1,
+            ..heap
+        };
+        assert_eq!(
+            heap_given(first, longer, own).0,
+            Err(RegionsRefusal::Shadowed {
+                heap: longer,
+                region: first
+            })
+        );
+    }
+
+    #[test]
+    fn a_heap_whose_low_half_crosses_4_gib_is_shadowed() {
+        let first = (0x3_2000_0000, 0x1000);
+        let heap = ViewHeap {
+            start: 0x1_fff0_0000,
+            bytes: 0x20_0000,
+        };
+        let own = (heap.start, 0x100_0000);
+        assert_eq!(
+            heap_given(first, heap, own).0,
+            Err(RegionsRefusal::Shadowed {
+                heap,
+                region: first
+            })
+        );
+        // Up to the line exactly is not.
+        let to_line = ViewHeap {
+            bytes: 0x10_0000,
+            ..heap
+        };
+        assert_eq!(heap_given(first, to_line, own).0, Ok(Some(own)));
+    }
+
+    #[test]
+    fn a_later_region_whose_low_window_holds_the_heap_does_not_refuse_it() {
+        let first = (0x6100_0000, 0x100_0000);
+        let heap = ViewHeap {
+            start: 0x6000_0000,
+            bytes: 0x10_0000,
+        };
+        let own = (heap.start, heap.bytes);
+        let (heap_region, _) = heap_given(first, heap, own);
+        assert_eq!(heap_region, Ok(Some(own)));
+        // A buffer commit whose low window holds the heap's low half: the
+        // heap's own region comes first, so it serves the heap.
+        let buffer_commit = (0xd_0000_0000, 0x8000_0000);
+        let buffer = slot_buffer(3, buffer_commit.0 + 0x1000);
+        let mut given = table_given(first);
+        given.push(GivenRegion {
+            region: own,
+            opened_for: OpenedFor::ViewHeap,
+        });
+        let regions = dispatch_regions(given, &[buffer], MOST, |_| Ok(buffer_commit), holds);
+        let said: Result<Vec<_>, RegionsRefusal<_, String>> =
+            regions.map(|r| r.into_iter().map(|g| g.opened_for).collect());
+        assert_eq!(
+            said,
+            Ok(vec![
+                OpenedFor::Table,
+                OpenedFor::ViewHeap,
+                OpenedFor::Buffer(buffer)
+            ])
+        );
+    }
+
+    #[test]
+    fn after_the_table_and_the_heap_one_buffer_region_fits() {
+        let mut given = table_given(REGIONS[0]);
+        given.push(GivenRegion {
+            region: REGIONS[1],
+            opened_for: OpenedFor::ViewHeap,
+        });
+        let one = slot_buffer(1, REGIONS[2].0);
+        let two = slot_buffer(2, REGIONS[3].0);
+        let fits = dispatch_regions(given.clone(), &[one], MOST, open, holds);
+        assert_eq!(fits.map(|r| r.len()), Ok(MOST));
+        match dispatch_regions(given, &[one, two], MOST, open, holds) {
+            Err(RegionsRefusal::PastMost { buffer, regions }) => {
+                assert_eq!(buffer, two);
+                assert_eq!(regions, REGIONS[..MOST]);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

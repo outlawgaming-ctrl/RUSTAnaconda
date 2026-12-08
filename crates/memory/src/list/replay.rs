@@ -887,10 +887,11 @@ pub struct ComputeDispatch<'a> {
     /// ([`super::resolve::dispatch_buffers`]). Borrowed from the
     /// recording: most dispatches handed over are refused.
     pub tables_read: &'a [TableRead],
-    /// The start of the CBV/SRV/UAV heap the list bound (slot 32), `None`
-    /// when it bound none: what a kind 5 launch row takes
-    /// (docs/shader-draw-form.md §12.4 step 21).
-    pub view_heap: Option<u64>,
+    /// The CBV/SRV/UAV heap the list bound (slot 32), `None` when it bound
+    /// none: its start's low half is what a kind 5 launch row takes
+    /// (docs/shader-draw-form.md §12.4 step 21), its span the region a
+    /// dispatch is given for it (step 43).
+    pub view_heap: Option<super::ViewHeap>,
 }
 
 /// The index buffer of an indexed [`Draw`] and where its indices start.
@@ -5939,6 +5940,12 @@ mod tests {
     /// The view heap's start in [`written_through_heap`].
     const HEAP_START: u64 = 0x7000_0000;
 
+    /// The view heap at [`HEAP_START`], as slot 32 binds it.
+    const HEAP: super::super::ViewHeap = super::super::ViewHeap {
+        start: HEAP_START,
+        bytes: 0x1000,
+    };
+
     /// What a dispatch of a program whose launch names the view heap, with
     /// `heap_slots` its heap write slots, `slot` holding a title-written V#
     /// or nothing, may write, its heap's first eight records read as `slot`
@@ -5948,7 +5955,7 @@ mod tests {
         let mut r = Recording::new();
         r.push(Command::DescriptorHeaps {
             ids: [Some(1), None],
-            view_heap: Some(HEAP_START),
+            view_heap: Some(HEAP),
         });
         r.push(Command::ComputePipeline(super::super::ComputePipeline {
             program: 1,
@@ -6014,7 +6021,7 @@ mod tests {
         let mut r = Recording::new();
         r.push(Command::DescriptorHeaps {
             ids: [Some(1), None],
-            view_heap: heap_bound.then_some(HEAP_START),
+            view_heap: heap_bound.then_some(HEAP),
         });
         r.push(Command::ComputePipeline(super::super::ComputePipeline {
             program: 1,

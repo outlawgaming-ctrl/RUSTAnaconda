@@ -43,7 +43,9 @@ use anaconda_memory::list::table::{TableRead, WriteTargets, TABLE_READ_BYTES};
 use anaconda_memory::list::target::fixture::{bound_render_target, render_target_entry, SIDE};
 use anaconda_memory::list::view::fixture::{unordered_desc, R32_TYPELESS, UNORDERED_RAW};
 use anaconda_memory::list::view::{BufferView, DESCRIPTOR_BYTES};
-use anaconda_memory::list::{self as recorded, Command, Recording, Topology, VertexBuffer};
+use anaconda_memory::list::{
+    self as recorded, Command, Recording, Topology, VertexBuffer, ViewHeap,
+};
 use anaconda_memory::{ComputeProgram, Descriptions, DrawPipeline, GpuMemory, MeshPipeline};
 use anaconda_pipeline::launch::{
     Launch as SgprLaunch, LaunchRefusal, Source, SourceKind, StageMap,
@@ -1288,9 +1290,9 @@ fn heap_counts() -> Counts {
 }
 
 /// A list that binds compute program 0, whose launch names the view heap,
-/// with root table 0 at `table` and the CBV/SRV/UAV heap at `view_heap`
+/// with root table 0 at `table` and the CBV/SRV/UAV heap `view_heap`
 /// bound when given, and dispatches one group.
-fn heap_count_list(table: u64, view_heap: Option<u64>) -> Recording {
+fn heap_count_list(table: u64, view_heap: Option<ViewHeap>) -> Recording {
     let mut r = Recording::new();
     r.push(Command::DescriptorHeaps {
         ids: [Some(1), None],
@@ -1330,9 +1332,13 @@ fn a_view_heap_dispatch_is_launched_with_the_bound_heaps_start() {
         dwords.fill(UNTOUCHED);
         dwords[COUNT_AT / 4] = 0;
     });
-    // The table places the region; the heap lies in it, apart.
+    // The table places the region; the heap lies in it, apart, so it is
+    // given no region of its own.
     let table = title.host as u64;
-    let heap = title.host as u64 + COUNT_AT as u64;
+    let heap = ViewHeap {
+        start: title.host as u64 + COUNT_AT as u64,
+        bytes: DESCRIPTOR_BYTES as u64,
+    };
     let executed = title.execute(&heap_count_list(table, Some(heap)));
     assert_eq!(
         executed,

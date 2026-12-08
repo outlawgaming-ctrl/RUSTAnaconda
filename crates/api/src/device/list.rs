@@ -35,7 +35,7 @@
 use super::view::host_resource;
 use super::COPY_BUFFER_REGION;
 use super::{
-    increment, is_kind, trace, unserved, Heap, Object, Pipeline, RootSignature,
+    descriptor_bytes, increment, is_kind, trace, unserved, Heap, Object, Pipeline, RootSignature,
     CLEAR_DEPTH_STENCIL_VIEW, CLEAR_RENDER_TARGET_VIEW, DISPATCH, DRAW_INDEXED_INSTANCED,
     DRAW_INSTANCED, HEAP_KIND, IA_SET_INDEX_BUFFER, IA_SET_PRIMITIVE_TOPOLOGY,
     IA_SET_VERTEX_BUFFERS, LIST_KIND, OM_SET_BLEND_FACTOR, OM_SET_RENDER_TARGETS, PIPELINE_KIND,
@@ -64,11 +64,11 @@ use anaconda_memory::list::indirect::Argument;
 use anaconda_memory::list::target::{TargetView, ENTRY_BYTES};
 use anaconda_memory::list::view::DESCRIPTOR_BYTES;
 use anaconda_memory::list::{
-    self as recorded, Command, IndexBuffer, Recording, RenderTargets, Topology, BLEND_FACTOR_BYTES,
-    CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, DESCRIPTOR_HEAPS_MAX, DISPATCH_GROUPS_MAX,
-    INDEX_BUFFER_VIEW_BYTES, MESH_ARGUMENT_BYTES, RECT_BYTES, RENDER_TARGETS_MAX,
-    ROOT_CONSTANTS_MAX, ROOT_CONSTANT_BYTES, ROOT_PARAMETERS_MAX, STENCIL_REF_MAX,
-    VERTEX_BUFFER_VIEW_BYTES, VERTEX_INPUT_SLOTS, VIEWPORTS_MAX, VIEWPORT_BYTES,
+    self as recorded, Command, IndexBuffer, Recording, RenderTargets, Topology, ViewHeap,
+    BLEND_FACTOR_BYTES, CLEAR_COLOR_BYTES, CPU_HANDLE_BYTES, DESCRIPTOR_HEAPS_MAX,
+    DISPATCH_GROUPS_MAX, INDEX_BUFFER_VIEW_BYTES, MESH_ARGUMENT_BYTES, RECT_BYTES,
+    RENDER_TARGETS_MAX, ROOT_CONSTANTS_MAX, ROOT_CONSTANT_BYTES, ROOT_PARAMETERS_MAX,
+    STENCIL_REF_MAX, VERTEX_BUFFER_VIEW_BYTES, VERTEX_INPUT_SLOTS, VIEWPORTS_MAX, VIEWPORT_BYTES,
 };
 use anaconda_memory::list::{u32_at, u64_at};
 use anaconda_native::with_run;
@@ -1145,7 +1145,7 @@ fn descriptor_heaps(on: bool, this: *const List, words: Words) -> u32 {
             }
             // SAFETY: a heap this module made, alive for the process.
             let made = unsafe { &*(id as *const Heap) };
-            let [heap_type, _, flags, _] = made.desc;
+            let [heap_type, count, flags, _] = made.desc;
             if !SHADER_HEAP_TYPES.contains(&heap_type)
                 || flags & SHADER_VISIBLE == 0
                 || seen[heap_type as usize]
@@ -1155,7 +1155,10 @@ fn descriptor_heaps(on: bool, this: *const List, words: Words) -> u32 {
             seen[heap_type as usize] = true;
             *heap = Some(id);
             if heap_type == SHADER_HEAP_TYPES[0] {
-                view_heap = Some(made.start);
+                view_heap = Some(ViewHeap {
+                    start: made.start,
+                    bytes: u64::from(count) * u64::from(descriptor_bytes(heap_type)),
+                });
             }
         }
         Some(Command::DescriptorHeaps {
@@ -2200,11 +2203,14 @@ mod tests {
     fn heap(heap_type: u32, flags: u32) -> usize {
         let heap = Box::leak(Box::new(Heap {
             object: Object::new(&VTABLES[HEAP_KIND]),
-            desc: [heap_type, 1, flags, 0],
+            desc: [heap_type, HEAP_DESCRIPTORS, flags, 0],
             start: heap_start(heap_type),
         }));
         address(heap)
     }
+
+    /// The descriptors of a heap [`heap`] makes.
+    const HEAP_DESCRIPTORS: u32 = 3;
 
     /// The start [`heap`] gives a heap of `heap_type`.
     fn heap_start(heap_type: u32) -> u64 {
@@ -2224,7 +2230,11 @@ mod tests {
             descriptor_heaps(true, l, w(&[1, address(&samplers_only)])),
             S_OK
         );
-        let view_heap = Some(heap_start(SHADER_HEAP_TYPES[0]));
+        // The view heap's span: its start and its descriptors' bytes.
+        let view_heap = Some(ViewHeap {
+            start: heap_start(SHADER_HEAP_TYPES[0]),
+            bytes: u64::from(HEAP_DESCRIPTORS) * DESCRIPTOR_BYTES as u64,
+        });
         assert_eq!(
             commands(l),
             [

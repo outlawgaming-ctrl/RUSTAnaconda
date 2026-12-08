@@ -117,7 +117,10 @@ pub fn view_heap_read(bound: &Bound) -> Option<u64> {
     let names_heap = bound.compute.is_some_and(|c| {
         c.view_heap && matches!(c.writes, ProgramWrites::Named | ProgramWrites::Partly)
     });
-    bound.view_heap.filter(|_| names_heap)
+    bound
+        .view_heap
+        .filter(|_| names_heap)
+        .map(|heap| heap.start)
 }
 
 /// Dwords of a buffer descriptor (V#), at the start of a descriptor.
@@ -1444,7 +1447,10 @@ mod tests {
             under(true),
             table,
             direct, // 2: no heap bound
-            heaps(Some(HEAP_START)),
+            heaps(Some(crate::list::ViewHeap {
+                start: HEAP_START,
+                bytes: 0x1000,
+            })),
             direct, // 4: the heap read too
             under(false),
             direct, // 6: a program that does not name it
@@ -1568,7 +1574,10 @@ mod tests {
         let mut r = recorded(&[
             Command::DescriptorHeaps {
                 ids: [Some(1), None],
-                view_heap: Some(0x7000_0000),
+                view_heap: Some(crate::list::ViewHeap {
+                    start: 0x7000_0000,
+                    bytes: 0x1000,
+                }),
             },
             under(1),
             table(0, 0x100),
