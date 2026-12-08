@@ -1957,8 +1957,9 @@ mod tests {
         assert!(dispatch_buffers(&[(1, 0)], &[], &read_dispatch(&[target])).is_err());
     }
 
-    #[test]
-    fn a_named_slot_holding_an_image_passes_only_when_the_program_reads_no_buffer_there() {
+    /// An image's descriptor (a T#) of a one-texel texture: what a slot an
+    /// image instruction reads holds.
+    fn image_descriptor() -> [u8; 32] {
         use super::super::shader_view::fixture::texture_view_desc;
         use super::super::shader_view::{TextureView, R8G8B8A8_UNORM};
         use super::super::target::fixture::texture_desc;
@@ -1966,9 +1967,14 @@ mod tests {
         const IMAGE_AT: u64 = 0x4_0000_0000;
         let view = texture_view_desc(R8G8B8A8_UNORM);
         let desc = texture_desc(R8G8B8A8_UNORM, 1, 1);
-        let image = TextureView::checked(RESOURCE, IMAGE_AT, &view, &desc)
+        TextureView::checked(RESOURCE, IMAGE_AT, &view, &desc)
             .unwrap()
-            .descriptor();
+            .descriptor()
+    }
+
+    #[test]
+    fn a_named_slot_holding_an_image_passes_only_when_the_program_reads_no_buffer_there() {
+        let image = image_descriptor();
         let target = record(BUFFER_AT, 0x400);
         let dispatch = read_dispatch(&[target, image]);
         let named = [(0, 0), (0, 1)];
@@ -2001,15 +2007,8 @@ mod tests {
 
     #[test]
     fn the_non_buffer_slots_are_surveyed_only_when_a_dispatch_is_refused_without_them() {
-        use super::super::shader_view::fixture::texture_view_desc;
-        use super::super::shader_view::{TextureView, R8G8B8A8_UNORM};
-        use super::super::target::fixture::texture_desc;
         use std::cell::Cell;
-        let view = texture_view_desc(R8G8B8A8_UNORM);
-        let desc = texture_desc(R8G8B8A8_UNORM, 1, 1);
-        let image = TextureView::checked(0x7000_2000, 0x4_0000_0000, &view, &desc)
-            .unwrap()
-            .descriptor();
+        let image = image_descriptor();
         let target = record(BUFFER_AT, 0x400);
         let named = [(0, 0), (0, 1)];
         let surveys = Cell::new(0);

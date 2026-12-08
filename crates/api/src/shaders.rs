@@ -1363,12 +1363,14 @@ static COMPUTE_FORMS: Mutex<BTreeMap<usize, recorded::ComputePipeline>> =
 /// ([`Described::compute`]), by its program's number.
 static COMPUTE_ENTRIES: Mutex<ComputeEntries> = Mutex::new(ComputeEntries::new());
 
-/// Made compute entries by program number, with the bytes of HLSL they
-/// hold kept as they change, so the run's measure line walks no map.
+/// Made compute entries by program number, with the bytes of HLSL and of
+/// program dwords they hold kept as they change, so the run's measure line
+/// walks no map.
 #[derive(Debug)]
 struct ComputeEntries {
     by_program: BTreeMap<usize, ComputeEntry>,
     hlsl_bytes: usize,
+    program_bytes: usize,
 }
 
 impl ComputeEntries {
@@ -1377,6 +1379,7 @@ impl ComputeEntries {
         ComputeEntries {
             by_program: BTreeMap::new(),
             hlsl_bytes: 0,
+            program_bytes: 0,
         }
     }
 
@@ -1384,8 +1387,10 @@ impl ComputeEntries {
     /// before.
     fn insert(&mut self, program: usize, entry: ComputeEntry) {
         self.hlsl_bytes += entry.hlsl.len();
+        self.program_bytes += std::mem::size_of_val(entry.program.as_slice());
         if let Some(before) = self.by_program.insert(program, entry) {
             self.hlsl_bytes -= before.hlsl.len();
+            self.program_bytes -= std::mem::size_of_val(before.program.as_slice());
         }
     }
 
@@ -1394,19 +1399,22 @@ impl ComputeEntries {
     fn take(&mut self, program: usize) -> Option<ComputeEntry> {
         let entry = self.by_program.remove(&program)?;
         self.hlsl_bytes -= entry.hlsl.len();
+        self.program_bytes -= std::mem::size_of_val(entry.program.as_slice());
         Some(entry)
     }
 
-    /// How many entries are kept, and the bytes of HLSL they hold.
-    fn left(&self) -> (usize, usize) {
-        (self.by_program.len(), self.hlsl_bytes)
+    /// How many entries are kept, and the bytes of HLSL and of program
+    /// dwords they hold.
+    fn left(&self) -> (usize, usize, usize) {
+        (self.by_program.len(), self.hlsl_bytes, self.program_bytes)
     }
 }
 
 /// How many made compute entries the host has not taken, and the bytes of
-/// HLSL they hold, for the run's measure line: entries of programs the
-/// host never asks for stay held for the run.
-pub fn compute_entries_left() -> (usize, usize) {
+/// HLSL and of program dwords (kept for replay's slot survey) they hold,
+/// for the run's measure line: entries of programs the host never asks for
+/// stay held for the run.
+pub fn compute_entries_left() -> (usize, usize, usize) {
     COMPUTE_ENTRIES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -2490,8 +2498,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn compute_entries_keep_the_bytes_of_hlsl_they_hold() {
-        let entry = |hlsl: &str| ComputeEntry {
+    fn compute_entries_keep_the_bytes_of_hlsl_and_program_they_hold() {
+        let entry = |hlsl: &str, dwords: usize| ComputeEntry {
             hlsl: hlsl.to_string(),
             stops: Vec::new(),
             stop_names: Vec::new(),
@@ -2500,20 +2508,20 @@ pub(crate) mod tests {
                 sources: Vec::new(),
             },
             table_slots: Vec::new(),
-            program: vec![1, 2],
+            program: vec![0; dwords],
             wave_dwords: 1,
             depth_assumed: false,
         };
         let mut entries = ComputeEntries::new();
-        assert_eq!(entries.left(), (0, 0));
-        entries.insert(1, entry("abcd"));
-        entries.insert(2, entry("ef"));
-        assert_eq!(entries.left(), (2, 6));
-        entries.insert(1, entry("g"));
-        assert_eq!(entries.left(), (2, 3), "replaced");
+        assert_eq!(entries.left(), (0, 0, 0));
+        entries.insert(1, entry("abcd", 3));
+        entries.insert(2, entry("ef", 2));
+        assert_eq!(entries.left(), (2, 6, 20));
+        entries.insert(1, entry("g", 1));
+        assert_eq!(entries.left(), (2, 3, 12), "replaced");
         assert_eq!(entries.take(2).map(|e| e.hlsl), Some("ef".to_string()));
         assert!(entries.take(2).is_none(), "taken");
-        assert_eq!(entries.left(), (1, 1));
+        assert_eq!(entries.left(), (1, 1, 4));
     }
 
     #[test]

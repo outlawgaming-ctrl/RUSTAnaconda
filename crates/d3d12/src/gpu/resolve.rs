@@ -122,6 +122,7 @@ use anaconda_shader::{
 use anaconda_texture::Description;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 
@@ -1252,7 +1253,17 @@ impl Resolve for DrawResolver {
         };
         let made = with_non_buffer_slots(
             facts.surveyed.get().map(Vec::as_slice),
-            || facts.non_buffer_slots(),
+            || {
+                // Once a program (`surveyed`), so each survey's cost is a
+                // line of the run.
+                let started = Instant::now();
+                let slots = facts.non_buffer_slots();
+                eprintln!(
+                    "[graphics] resolve: compute program {program}: surveyed in {:?} for slots read as no buffer: {slots:?}",
+                    started.elapsed()
+                );
+                slots
+            },
             liftable,
             attempt,
         );

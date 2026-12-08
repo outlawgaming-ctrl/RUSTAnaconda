@@ -1051,8 +1051,8 @@ pub struct ComputeEntry {
     /// The program's dwords, from which [`non_buffer_slots`] tells the
     /// slots of `table_slots` it never reads a buffer descriptor from.
     /// That survey is not made here, at the pipeline's creation, but at
-    /// replay, once a program's dispatch is refused for a slot holding no
-    /// buffer view (`anaconda_memory::list::resolve::dispatch_buffers`).
+    /// replay, once a program's dispatch is refused for a reason the slots
+    /// can lift (`anaconda_memory::list::resolve::with_non_buffer_slots`).
     pub program: Vec<u32>,
     /// Dwords of one wave's state in the `waves` buffer
     /// ([`Layout::wave_dwords`](crate::Layout::wave_dwords)): one wave a

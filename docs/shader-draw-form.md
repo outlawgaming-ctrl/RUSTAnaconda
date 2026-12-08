@@ -2831,7 +2831,8 @@ compute, and drawn from what the waves exported.
    not a scan. Each run report adds a `[measure] replay:` line: dispatches
    made, indirect flushes, list splits, compile queue depth and longest
    wait, key bytes held by the compiled entries, made pipelines and
-   descriptions aside, and compute entries left with their HLSL bytes,
+   descriptions aside, and compute entries left with their HLSL bytes
+   (and, since step 26, their program bytes),
    all running totals (`HostCounters`). The report never waits on the
    replay or pipeline lock: a count behind one held is said `busy`, so a
    stuck replay still ends at the time limit. What is made or refused and
@@ -3309,13 +3310,25 @@ compute, and drawn from what the waves exported.
    table not read or the table's own region refused asks no survey, as
    the slots cannot lift them. Until a program is surveyed a buffer view
    in a slot it reads no buffer from is taken as a buffer, as before
-   step 22; once surveyed every dispatch passes over it as step 22 does.
+   step 22 (a region opened for it, listed in the first made dispatch's
+   line and read back), and a region the first attempt opened stays open
+   when the dispatch is made again; once surveyed every dispatch passes
+   over it as step 22 does. A region refused for any of the dispatch's
+   buffers asks the survey, as a slot read as no buffer can hold the
+   buffer refused or one given a region before it: each such program pays
+   one survey, on the replay thread inside the title's execute call. Each
+   survey logs one line with its time and slots, so the next run shows
+   how many programs paid it and what it cost. The program's dwords are
+   held for the run (moved, not copied, from the parsed container): the
+   measure line counts them while the entries wait for the host (`program
+   bytes`); once taken they stay in `ComputeFacts`, not counted.
    The provenance pass also finds a load site's dword by its number, not
    by a search of the site map at each descriptor read. Results are
    otherwise unchanged.
 
    Proof: compiled and unit tested (the survey's slots from the entry's
    program as before; the survey made only on a liftable refusal, once
-   known passed at once, a survey naming no slot leaving the refusal),
-   and clippy-clean for a Windows target. Not run in the game: the next
+   known passed at once, a survey naming no slot leaving the refusal;
+   the entries' program bytes counted as they are kept, replaced and
+   taken), and clippy-clean for a Windows target. Not run in the game: the next
    run tells the load time.

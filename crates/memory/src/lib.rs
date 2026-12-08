@@ -373,7 +373,8 @@ pub struct ComputeProgram {
     pub table_slots: Vec<(u8, u16)>,
     /// The program's dwords, from which the slots of `table_slots` it
     /// never reads a buffer descriptor from are surveyed at replay, only
-    /// when a dispatch needs them (`list::resolve::with_non_buffer_slots`).
+    /// once a dispatch is refused for a reason they can lift
+    /// (`list::resolve::with_non_buffer_slots`).
     pub program: Vec<u32>,
     /// Dwords of one wave's state in the `waves` buffer.
     pub wave_dwords: usize,
