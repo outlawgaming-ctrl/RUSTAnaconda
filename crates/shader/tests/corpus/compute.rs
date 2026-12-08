@@ -546,3 +546,45 @@ pub const TABLE_STORES_TABLE_SGPR: u8 = 4;
 pub const TABLE_STORES_CONSTANT_SGPR: u8 = 5;
 /// The four dwords each thread of [`TABLE_STORES`] stores.
 pub const TABLE_STORES_RECORD: [u32; 4] = [0, 1, 1, 0];
+
+/// A program that reads a view heap record at a run-time index (§12.4
+/// step 43): its table's low half in s4, the view heap's low half in s5
+/// and the record's index, a root constant, in s6; the group's number
+/// goes in s7 ([`HEAP_LOADS_USER_SGPRS`]). It makes s[12:13] the heap's
+/// address (s_mov_b32 s12, s5; s_mov_b32 s13, 0) and s[4:5] the table's
+/// (s_mov_b32 s5, 0), takes the record's offset (s_lshl_b32 s6, s6, 5),
+/// loads the record off the heap with the offset in a register
+/// (s_load_dwordx4 s[16:19], s[12:13], s6) and slot 0's buffer
+/// descriptor (s_load_dwordx4 s[8:11], s[4:5], 0x0), loads the first
+/// dword of the record's buffer (s_buffer_load_dword s20, s[16:19], 0x0)
+/// and every thread stores it at the start of slot 0's buffer
+/// (v_mov_b32 v1, s20; buffer_store_dword v1, off, s[8:11], 0).
+pub const HEAP_LOADS: &[u32] = &[
+    0xbe8c_0305, // s_mov_b32 s12, s5
+    0xbe8d_0380, // s_mov_b32 s13, 0
+    0xbe85_0380, // s_mov_b32 s5, 0
+    0x8f06_8506, // s_lshl_b32 s6, s6, 5
+    0xf408_0406, // s_load_dwordx4 s[16:19], s[12:13], s6
+    0x0c00_0000,
+    0xf408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+    0xfa00_0000,
+    0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+    0xf420_0508, // s_buffer_load_dword s20, s[16:19], 0x0
+    0xfa00_0000,
+    0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+    0x7e02_0214, // v_mov_b32 v1, s20
+    0xe070_0000, // buffer_store_dword v1, off, s[8:11], 0
+    0x8002_0100,
+    0xbf81_0000, // s_endpgm
+];
+/// [`HEAP_LOADS`]' user SGPRs: the table in s4, the heap in s5 and the
+/// record's index in s6; the group's number goes in the next.
+pub const HEAP_LOADS_USER_SGPRS: u16 = 7;
+/// The SGPRs [`HEAP_LOADS`] reads its table's low half, the heap's low
+/// half and the record's index from.
+pub const HEAP_LOADS_TABLE_SGPR: u8 = 4;
+pub const HEAP_LOADS_HEAP_SGPR: u8 = 5;
+pub const HEAP_LOADS_INDEX_SGPR: u8 = 6;
+/// The heap record [`HEAP_LOADS`] is given: past the eight the queue reads
+/// on the CPU, so only the wave reads it.
+pub const HEAP_LOADS_INDEX: u32 = 0x11;

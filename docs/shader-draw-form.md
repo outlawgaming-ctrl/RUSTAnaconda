@@ -4347,3 +4347,97 @@ compute, and drawn from what the waves exported.
     Proof: compiled and unit tested (the threshold rule, the switch's
     default equal to the constant). Run in the game with the switch set
     to 1 before this change; the default itself is not yet run there.
+
+43. Built, a compute dispatch whose launch names the view heap is given
+    the heap's commit as a region (after a run in which programs stopped
+    at their first scalar load, a heap record at an index a root
+    constant gives, because the heap lay in no region given: below the
+    table's, outside it). **The span:** slot 32 now records the
+    CBV/SRV/UAV heap's start and its bytes, its descriptor count times
+    their size at its creation (`ViewHeap`), in place of the start
+    alone; a launch row still takes the start's low half. **The
+    region:** after the first table's region, when the launch names the
+    heap and the heap does not start in that region, the region opened
+    at the heap's start is given second, before any named buffer's
+    (`heap_region`, then `dispatch_regions` given both), through the
+    same opener as the others (held, wholly committed, unordered access,
+    under 4 GiB). `COMPUTE_REGIONS` stays 3: a buffer past them is
+    refused `Memory` `PastMost` as before. **The check:** the wave widens
+    the heap's 32-bit address against each region in order, so only the
+    first region can serve a heap address before the heap's own. Before
+    anything is opened: a heap starting at or above 4 GiB whose low half
+    plus its bytes crosses 4 GiB is refused `HeapCarries`, held by the
+    first region or not, since the wave's 64-bit sum carries into a high
+    half that is not the heap's and is read as a true address (below
+    4 GiB the carried sum is the true address, and the heap is given); a
+    heap any of whose bytes, taken by their low half, land in the first
+    region at an address not their own (`low_span_misreads`: the region
+    moved by a whole nonzero number of 4 GiB meets the heap's span) is
+    refused `Shadowed`, and one whose region cannot be opened is refused
+    with the opener's reason, its line naming the view heap. A heap's
+    span may run on past the region at its start: a title run showed a
+    heap of more descriptors than its own commit holds, its span running
+    through the commits after it that hold the table rings, the first
+    table's among them. A heap byte in the first region there is that
+    region's own byte, so it is not shadowed, and a record past the
+    heap's commit is read from whichever given region holds it, or stops
+    the wave, counted, as any load outside its regions does. (A first
+    build refused both cases, as `Shadowed` and `HeapStraddles`; the run
+    showed every program naming the heap refused so.) **Buffers:** a named buffer whose
+    base has a high half of 0, read by its low half, that lands in a
+    region given before the one that holds it, the heap's now among
+    them, is refused `BufferShadowed`: `mem_place` takes the first
+    region that gives an address, so a store there would land in the
+    wrong bytes. Every refusal is `Memory`, counted and logged once a
+    program and reason; the slot survey does not lift it.
+    A later region whose low window holds the heap's low half is not a
+    refusal: the heap's own region comes first. A draw's table check
+    (`table_shadowed`) is the one-byte case of the same test, one
+    helper. **Writes:** unchanged. A store through a descriptor loaded
+    off the heap with its offset in a register is not named, so the
+    program's writes are not known, as before; one test pins it.
+    **Evidence:** the first made dispatch's line names the heap's
+    region, or says the heap lies in region 0; step 41's regions-wanted
+    line counts the heap's commit among those given and spans the
+    heap's true bytes. No switch and no hatch: nothing is skipped or
+    approximated. Not built: giving a region to the buffer a heap record
+    names, which the host cannot know before the wave runs (a load
+    through it in no region stops as any such load does); a later
+    table's low half is still not checked for aliasing; a read-only
+    binding for the heap's region. The heap's region is bound as the
+    others are, as written: the replay moves its commit to unordered
+    access and back and may split the execute before it, though the wave
+    only reads it, and the commit is opened during the execute even when
+    the dispatch is then refused. Not measured: one more region opened
+    for such dispatches, and the execute's `splits` count; the
+    `anaconda-measure` numbers and `splits` before and after are owed
+    from the next run. Expected: a program that names the heap
+    and already filled three regions with its table and buffers, or
+    whose heap cannot be given, moves from made to refused `Memory`; the
+    next run's refusal counts by reason show how many.
+
+    Proof: compiled and unit tested (a heap the first region holds opens
+    nothing; a heap in its own commit given that region, or refused when
+    it straddles or is not opened; a heap starting in the first region
+    and running past it; a low half landing in the first region, one
+    ending exactly at its base, one byte more, and a heap of no bytes; a
+    heap above 4 GiB whose low half crosses it refused, held by the
+    first region or not, and one below 4 GiB that crosses it given; a
+    heap over 4 GiB; only a heap the launch names given a region; a
+    later region whose low window holds the heap; a buffer below 4 GiB
+    landing in an earlier region refused, and one clear of it, one held
+    by the first region and one with a high half given; one buffer
+    region fitting after the table's and the heap's and a second past
+    the most; the regions wanted counting the heap's commit; slot 32's
+    span; the refusal lines; a store through a heap record at a
+    run-time index not known; the corpus program that loads such a
+    record read by the interpreter, with the heap in its one memory, the
+    case of a heap the first region holds; the guards of the heap and
+    buffer checks each seen failing without them), and clippy-clean for
+    a Windows target. Written for WARP in Windows CI, not run here: the
+    heap in an allocation of its own, a record past the eight read on
+    the CPU loaded at a root constant's index, the dword it names
+    stored through table slot 0, counted made (a spare heap allocation
+    is taken when the first falls where it would be refused); the same
+    heap never committed refused `Memory`. A heap in a region of its own
+    is loaded from only in those WARP tests. Not run in the game.

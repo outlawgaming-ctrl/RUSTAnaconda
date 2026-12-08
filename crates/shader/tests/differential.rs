@@ -588,6 +588,74 @@ fn the_table_stores_are_what_they_say_and_store_each_threads_record() {
     }
 }
 
+#[test]
+fn the_heap_loads_are_what_they_say_and_read_a_heap_record_at_a_run_time_index() {
+    use anaconda_wave::compute::launch;
+    use anaconda_wave::memory::{Memory, RAW_BOUNDED};
+    use corpus::compute::{
+        HEAP_LOADS, HEAP_LOADS_HEAP_SGPR, HEAP_LOADS_INDEX, HEAP_LOADS_INDEX_SGPR,
+        HEAP_LOADS_TABLE_SGPR, HEAP_LOADS_USER_SGPRS,
+    };
+    let mut text = Vec::new();
+    let mut at = 0;
+    while at < HEAP_LOADS.len() {
+        let (inst, dwords) = decode_wave(HEAP_LOADS, at, Wave::Wave64).unwrap();
+        text.push(inst.to_string());
+        at += dwords;
+    }
+    let said = [
+        "s_mov_b32 s12, s5",
+        "s_mov_b32 s13, 0",
+        "s_mov_b32 s5, 0",
+        "s_lshl_b32 s6, s6, 5",
+        "s_load_dwordx4 s[16:19], s[12:13], s6",
+        "s_load_dwordx4 s[8:11], s[4:5], null",
+        "s_waitcnt lgkmcnt(0)",
+        "s_buffer_load_dword s20, s[16:19], null",
+        "s_waitcnt lgkmcnt(0)",
+        "v_mov_b32_e32 v1, s20",
+        "buffer_store_dword v1, off, s[8:11], 0",
+        "s_endpgm",
+    ];
+    assert_eq!(text, said);
+    let lowered = anaconda_shader::lower_compute(HEAP_LOADS, corpus::STEP_LIMIT);
+    assert!(lowered
+        .stops()
+        .iter()
+        .all(|s| !matches!(s, Stop::NotLowered { .. })));
+    // What the WARP dispatch is compared with: one run of memory holding
+    // the table at its base, whose slot 0 names the output dword, the
+    // heap after it, whose record HEAP_LOADS_INDEX names the source
+    // dword, and both dwords.
+    const HEAP_AT: usize = 0x400;
+    const SOURCE_AT: usize = 0x1000;
+    const OUTPUT_AT: usize = 0x1100;
+    const SOURCE: u32 = 0xfeed_1234;
+    const UNTOUCHED: u32 = 0x5eed_0000;
+    let base = 0x1_0000_0000;
+    let v_sharp = |at: usize| {
+        let address = base + at as u64;
+        [address as u32, (address >> 32) as u32, 4, RAW_BOUNDED]
+    };
+    let mut dwords = vec![UNTOUCHED; (OUTPUT_AT + 0x100) / 4];
+    dwords[..4].copy_from_slice(&v_sharp(OUTPUT_AT));
+    let record = (HEAP_AT + HEAP_LOADS_INDEX as usize * 32) / 4;
+    dwords[record..record + 4].copy_from_slice(&v_sharp(SOURCE_AT));
+    dwords[SOURCE_AT / 4] = SOURCE;
+    let before = dwords.clone();
+    let mut head = Wave64::new();
+    head.memory = Memory { base, dwords };
+    head.sgprs[usize::from(HEAP_LOADS_TABLE_SGPR)] = base as u32;
+    head.sgprs[usize::from(HEAP_LOADS_HEAP_SGPR)] = (base + HEAP_AT as u64) as u32;
+    head.sgprs[usize::from(HEAP_LOADS_INDEX_SGPR)] = HEAP_LOADS_INDEX;
+    let mut wave = launch(&head, HEAP_LOADS_USER_SGPRS.into(), 0, GROUP_THREADS);
+    let ended = wave.run(HEAP_LOADS, u64::from(corpus::STEP_LIMIT));
+    assert!(ended.is_ok(), "{ended:?}");
+    let mut expected = before;
+    expected[OUTPUT_AT / 4] = SOURCE;
+    assert!(wave.memory.dwords == expected, "only the output dword");
+}
+
 /// One instruction followed by `s_endpgm`.
 fn alone_program(words: &[u32]) -> Vec<u32> {
     let program = [words, &[0xbf81_0000]].concat();
