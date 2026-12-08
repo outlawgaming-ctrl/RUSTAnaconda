@@ -76,7 +76,7 @@ use anaconda_pipeline::root_signature::ParameterKind;
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// The bytes of one object pointer in an array the title passes.
@@ -1433,6 +1433,26 @@ static MESH_ARGUMENTS: AtomicU32 = AtomicU32::new(0);
 const NONZERO_MESH_ARGUMENTS_LOGGED: u32 = 32;
 /// Such arguments logged so far, up to [`NONZERO_MESH_ARGUMENTS_LOGGED`].
 static NONZERO_MESH_ARGUMENTS: AtomicU32 = AtomicU32::new(0);
+/// Whether replay made a dispatch this run: until one is made nothing
+/// replayed can have written an argument, so those past the first are not
+/// read for the non-zero log.
+static DISPATCH_MADE: AtomicBool = AtomicBool::new(false);
+
+/// Notes that an execute's replay made `made` dispatches: once any is
+/// made, indirect mesh arguments are read for the non-zero log.
+pub(super) fn note_dispatches_made(made: u64) {
+    if made > 0 {
+        DISPATCH_MADE.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Whether an indirect mesh argument is read now, only to log it: one of
+/// the `first` ones, or, once a dispatch was made this run, one that may
+/// be logged as not [0, 0, 0] while `nonzero_logged` such are under their
+/// cap.
+fn read_to_log(first: bool, dispatch_made: bool, nonzero_logged: u32) -> bool {
+    first || (dispatch_made && nonzero_logged < NONZERO_MESH_ARGUMENTS_LOGGED)
+}
 
 /// Whether an argument read as `groups` is logged as one not [0, 0, 0],
 /// counted in `logged` up to [`NONZERO_MESH_ARGUMENTS_LOGGED`].
@@ -1502,18 +1522,17 @@ pub(super) fn indirect_argument(
 }
 
 /// [`indirect_argument`] for an indirect mesh dispatch: its buffer is
-/// noted for the compute root tables' log, and the first
+/// noted for the compute root tables' log, once a buffer, and the first
 /// [`MESH_ARGUMENTS_LOGGED`] are logged with what they hold now and their
-/// mark, then those not [0, 0, 0] up to [`NONZERO_MESH_ARGUMENTS_LOGGED`].
+/// mark, then, once a dispatch was made this run, those not [0, 0, 0] up
+/// to [`NONZERO_MESH_ARGUMENTS_LOGGED`].
 pub(super) fn mesh_argument(arguments: u64, offset: u64) -> Option<Argument> {
     let (argument, resource) = indirect_argument(arguments, offset)?;
-    super::write_targets().add_mesh_arguments(resource.address, resource.width());
+    resource.note_mesh_arguments();
     let first = trace::take(&MESH_ARGUMENTS, MESH_ARGUMENTS_LOGGED);
-    // Read now only to log: the first ones, or one not [0, 0, 0] while
-    // those have room.
-    let nonzero_room =
-        NONZERO_MESH_ARGUMENTS.load(Ordering::Relaxed) < NONZERO_MESH_ARGUMENTS_LOGGED;
-    if first || nonzero_room {
+    let dispatch_made = DISPATCH_MADE.load(Ordering::Relaxed);
+    let nonzero = NONZERO_MESH_ARGUMENTS.load(Ordering::Relaxed);
+    if read_to_log(first, dispatch_made, nonzero) {
         match dispatch_argument(arguments, offset) {
             Some((groups, at, resource)) => {
                 if first || nonzero_logged(groups, &NONZERO_MESH_ARGUMENTS) {
@@ -3518,6 +3537,20 @@ mod tests {
             assert!(!nonzero_logged([0, 0, 0], &logged), "zeros are not counted");
         }
         assert!(!nonzero_logged([16, 1, 1], &logged), "past the cap");
+    }
+
+    #[test]
+    fn arguments_past_the_first_are_read_only_once_a_dispatch_was_made() {
+        assert!(
+            read_to_log(true, false, 0),
+            "the first, before any dispatch"
+        );
+        assert!(read_to_log(true, true, NONZERO_MESH_ARGUMENTS_LOGGED));
+        assert!(!read_to_log(false, false, 0), "nothing replayed wrote it");
+        assert!(read_to_log(false, true, 0));
+        assert!(read_to_log(false, true, NONZERO_MESH_ARGUMENTS_LOGGED - 1));
+        let full = NONZERO_MESH_ARGUMENTS_LOGGED;
+        assert!(!read_to_log(false, true, full), "the log is full");
     }
 
     #[test]

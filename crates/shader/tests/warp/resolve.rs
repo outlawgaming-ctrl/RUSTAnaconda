@@ -30,6 +30,7 @@ use crate::corpus::compute::{
 };
 use crate::corpus::mesh::{self, FIRST_GROUP, GROUPS, MESH_GROUP};
 use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT, VERTEX_FROM_SGPRS};
+use anaconda_d3d12::gpu::draw::DrawPipelines;
 use anaconda_d3d12::gpu::title_memory::TitleHeaps;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
@@ -967,6 +968,46 @@ fn counts() -> Counts {
     })
 }
 
+/// What this proves: compiled aside, a compute program's dispatches are
+/// refused as compiling until its entry is done; then its pipeline is
+/// made, by the dispatch that waited for it, and found by the next. On
+/// WARP.
+#[test]
+fn compute_pipelines_compiled_aside_refuse_dispatches_until_done() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let mut computes = DrawPipelines::new(gpu.device().clone());
+    computes.compile_aside();
+    let program = counts();
+    let compiling = Err(Unresolved::PipelineCompiling);
+    assert_eq!(computes.compute(0, &program).map(|_| ()), compiling);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let made = loop {
+        match computes.compute(0, &program) {
+            Err(Unresolved::PipelineCompiling) if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            made => break made,
+        }
+    };
+    let Ok((first, _)) = made else {
+        panic!("compute program 0 not made: {:?}", made.err());
+    };
+    assert!(first.waited);
+    let Ok((again, _)) = computes.compute(0, &program) else {
+        panic!("compute program 0 not found");
+    };
+    assert!(!again.waited);
+    assert_eq!(again.state, first.state);
+    assert_eq!(
+        computes.compute(1, &program).err(),
+        Some(Unresolved::PipelineNotMade),
+        "no entry"
+    );
+}
+
 /// A list that binds compute program 0, with root table 0 at `table`
 /// when given, and dispatches `groups`.
 fn count_list(table: Option<u64>, groups: [u32; 3]) -> Recording {
@@ -1212,7 +1253,7 @@ fn an_indirect_dispatch_runs_the_groups_a_dispatch_before_it_wrote() {
     let executed = title.execute(&indirect_after(None));
     assert_eq!(executed.dispatches_made, 0);
     assert_eq!(executed.dispatches_refused.of(Unresolved::RootTable), 1);
-    let why = Unresolved::ComputeIndirectGpuWritten;
+    let why = Unresolved::ComputeIndirectStale;
     assert_eq!(executed.dispatches_refused.of(why), 1, "{executed:?}");
     assert_eq!(executed.indirect_flushes, 0);
     assert_eq!(

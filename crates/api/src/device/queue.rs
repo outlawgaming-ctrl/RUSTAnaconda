@@ -55,10 +55,7 @@ use super::{
 use crate::shaders::{title_bytes, title_write};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::replay::{Executed, FirstDispatches, FirstMeshIndirects};
-use anaconda_memory::list::table::{
-    logged_dispatches, logged_mesh_indirects, made_dispatches, TableRead, WriteTargets,
-    TABLE_READ_BYTES,
-};
+use anaconda_memory::list::table::{wanted_tables, TableRead, WriteTargets, TABLE_READ_BYTES};
 use anaconda_memory::list::{Command, Recording};
 use anaconda_memory::GpuMemory;
 use anaconda_native::{with_run, RunContext};
@@ -261,6 +258,7 @@ fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Exec
         }
     }
     let executed = gpu.execute(&recordings);
+    list::note_dispatches_made(executed.dispatches_made);
     // shortcut: the value is written when the list is submitted, not when
     // the host GPU reaches it; write it on the host queue's timeline once
     // replayed work is waited on (step 3).
@@ -336,16 +334,14 @@ static ROOT_SIGNATURES_SAID: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 /// binds the buffers its program's slots name from them (compute replay
 /// plan D).
 fn read_dispatch_tables(recording: &mut Recording) {
-    let taken = {
+    let wanted = {
         let mut first = TABLES_READ.lock().unwrap_or_else(PoisonError::into_inner);
-        logged_dispatches(recording.commands(), &mut first)
-    };
-    let meshes = {
-        let mut first = MESH_TABLES_READ
+        let mut first_meshes = MESH_TABLES_READ
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        logged_mesh_indirects(recording, &mut first)
+        wanted_tables(recording, &mut first, &mut first_meshes)
     };
+    let taken = wanted.logged;
     for dispatch in &taken {
         if let Some(signature) = dispatch.root_signature {
             log_root_signature_once(signature);
@@ -354,14 +350,13 @@ fn read_dispatch_tables(recording: &mut Recording) {
             list::log_program_dispatch_argument(dispatch.program, arguments, offset);
         }
     }
-    let made = made_dispatches(recording.commands());
     // By command index, for replay's lookup; a dispatch both logged and
     // made is read once.
     let wanted: BTreeMap<_, _> = taken
         .into_iter()
         .map(|d| (d.index, d.tables))
-        .chain(meshes)
-        .chain(made)
+        .chain(wanted.meshes)
+        .chain(wanted.made)
         .collect();
     let targets = super::write_targets();
     let read = wanted

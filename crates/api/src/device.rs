@@ -50,7 +50,7 @@ use anaconda_pipeline::root_signature::RootLayout;
 use anaconda_texture::format::texel;
 use anaconda_texture::{Description, Layout, Rows, Tiles, DESCRIPTION_BYTES};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -577,6 +577,9 @@ struct Resource {
     /// each way it was marked. Only ever set: the object is leaked and
     /// shared by the title's threads.
     gpu_written: AtomicU8,
+    /// An indirect mesh dispatch took its arguments from it, and it was
+    /// noted in [`WRITE_TARGETS`] then. Only ever set.
+    mesh_arguments: AtomicBool,
 }
 
 /// Why a buffer is taken as one the title's GPU may write: a bit each in
@@ -623,6 +626,15 @@ impl Resource {
                 trace::frame(),
                 self.address
             );
+        }
+    }
+
+    /// Notes it in [`WRITE_TARGETS`] as an indirect mesh arguments buffer,
+    /// the first time only: its address and width never change, so a
+    /// later note would change nothing but take the lock.
+    fn note_mesh_arguments(&self) {
+        if !self.mesh_arguments.swap(true, Ordering::Relaxed) {
+            write_targets().add_mesh_arguments(self.address, self.width());
         }
     }
 
@@ -701,6 +713,7 @@ extern "win64" fn create_resource_at_address(
         desc: bytes(desc).unwrap_or([0; RESOURCE_DESC_BYTES]),
         title: true,
         gpu_written: AtomicU8::new(0),
+        mesh_arguments: AtomicBool::new(false),
     }));
     // SAFETY: the title's out-pointer, not null.
     unsafe { *out = (resource as *const Resource).cast() };
@@ -831,6 +844,7 @@ fn committed(
         desc: bytes(desc).unwrap_or([0; RESOURCE_DESC_BYTES]),
         title: false,
         gpu_written: AtomicU8::new(0),
+        mesh_arguments: AtomicBool::new(false),
     }));
     // SAFETY: the title's out-pointer, not null.
     unsafe { *out = (resource as *const Resource).cast() };

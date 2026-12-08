@@ -29,7 +29,8 @@
 //! ([`Unresolved::ComputeUndescribed`]) or whose group's waves share memory
 //! ([`Unresolved::ComputeGroupShared`]), an indirect argument not found or
 //! read ([`Unresolved::ComputeIndirect`]), in a buffer replay cannot read
-//! fresh ([`Unresolved::ComputeIndirectGpuWritten`]) or past
+//! fresh ([`Unresolved::ComputeIndirectGpuWritten`], or
+//! [`Unresolved::ComputeIndirectStale`] after a refused writer) or past
 //! [`super::DISPATCH_GROUPS_MAX`] ([`Unresolved::ComputeIndirectRange`]),
 //! and with groups in y or z
 //! ([`Unresolved::ComputeGroups`]); the host refuses it for its launch
@@ -237,10 +238,15 @@ pub enum Unresolved {
     /// (compute replay plan C7).
     ComputeIndirect,
     /// An indirect dispatch whose argument buffer the title's GPU may
-    /// write and replay cannot read fresh: a dispatch was refused while it
-    /// was open, a list copy marked it, or no buffer barrier replay
-    /// followed opened it ([`super::indirect::Freshness`]).
+    /// write, by work replay does not order with it: a list copy marked
+    /// it, or no buffer barrier record replay followed opened it
+    /// ([`super::indirect::Freshness::Unordered`]).
     ComputeIndirectGpuWritten,
+    /// An indirect dispatch whose argument buffer was open for unordered
+    /// access while replay refused a dispatch: what that dispatch would
+    /// have written never landed, so the count is stale
+    /// ([`super::indirect::Freshness::Stale`]).
+    ComputeIndirectStale,
     /// An indirect dispatch whose count read past
     /// [`super::DISPATCH_GROUPS_MAX`] in x, y or z: D3D12 takes no such
     /// dispatch, so the bytes are most likely not a count.
@@ -382,6 +388,7 @@ impl Unresolved {
         Unresolved::ComputeGroupShared,
         Unresolved::ComputeIndirect,
         Unresolved::ComputeIndirectGpuWritten,
+        Unresolved::ComputeIndirectStale,
         Unresolved::ComputeIndirectRange,
         Unresolved::ComputeGroups,
         Unresolved::ComputeDescriptor,
@@ -486,6 +493,23 @@ impl Tally {
             .map(|why| (why, self.of(why)))
             .filter(|&(_, n)| n != 0)
     }
+}
+
+/// The step a running total is logged at once it has reached it
+/// ([`passed_log_mark`]): late in a run of millions (run 226) a line
+/// still comes every 262,144 more, not only at the next power of two.
+pub const LATE_LOG_STEP: u64 = 1 << 18;
+
+/// Whether a running count that went from `before` to `after` reached a
+/// power of two it had not, or a multiple of [`LATE_LOG_STEP`]: a log of
+/// running totals printed then grows with the log of the count early on,
+/// and keeps a line for the late part of the run, which the host ends
+/// without dropping anything that could log a last one.
+pub fn passed_log_mark(before: u64, after: u64) -> bool {
+    after > before
+        && (before == 0
+            || after.ilog2() > before.ilog2()
+            || after / LATE_LOG_STEP > before / LATE_LOG_STEP)
 }
 
 /// What one execute did with its lists' draws, clears and dispatches.
@@ -1740,12 +1764,13 @@ const MESH_INDIRECT_NAMES: IndirectNames = IndirectNames {
 };
 
 /// An indirect compute dispatch's names: stale and unordered bytes are
-/// one reason (compute replay plan §13.4 step 5).
+/// told apart, as a mesh dispatch's are, so a run's counts say which
+/// rule refused it.
 const COMPUTE_INDIRECT_NAMES: IndirectNames = IndirectNames {
     kind: IndirectKind::Compute,
     not_read: Unresolved::ComputeIndirect,
     unordered: Unresolved::ComputeIndirectGpuWritten,
-    stale: Unresolved::ComputeIndirectGpuWritten,
+    stale: Unresolved::ComputeIndirectStale,
     range: Unresolved::ComputeIndirectRange,
 };
 
@@ -3774,6 +3799,39 @@ mod tests {
     }
 
     #[test]
+    fn a_running_count_passes_each_power_of_two_once() {
+        assert!(!passed_log_mark(0, 0), "nothing counted");
+        assert!(passed_log_mark(0, 1));
+        assert!(passed_log_mark(1, 2));
+        assert!(!passed_log_mark(4, 7), "within one power");
+        assert!(passed_log_mark(7, 8), "reaching one");
+        assert!(!passed_log_mark(8, 8), "staying at one");
+        assert!(passed_log_mark(3, 1 << 20), "a jump over many");
+        assert!(passed_log_mark(u64::MAX >> 1, u64::MAX));
+        let logged = (0..=4096_u64)
+            .zip(1..=4097)
+            .filter(|&(before, after)| passed_log_mark(before, after))
+            .count();
+        assert_eq!(logged, 13, "1, 2, 4 ... 4096");
+    }
+
+    #[test]
+    fn a_running_count_past_the_late_step_passes_each_multiple_of_it() {
+        let step = LATE_LOG_STEP;
+        assert!(!passed_log_mark(step, 2 * step - 1), "within one step");
+        assert!(passed_log_mark(2 * step - 1, 2 * step), "a power");
+        assert!(passed_log_mark(3 * step - 1, 3 * step), "not a power");
+        assert!(!passed_log_mark(3 * step, 3 * step + 1));
+        assert!(passed_log_mark(step + 1, 5 * step), "a jump over many");
+        let logged = (step..=10 * step)
+            .step_by(1000)
+            .zip((step + 1000..).step_by(1000))
+            .filter(|&(before, after)| passed_log_mark(before, after))
+            .count();
+        assert_eq!(logged, 9, "2 ... 10 times the step, none twice");
+    }
+
+    #[test]
     fn the_compute_reasons_follow_compute_in_their_refusal_order() {
         let at = |why| Unresolved::ALL.iter().position(|&w| w == why).unwrap();
         let order = [
@@ -3783,6 +3841,7 @@ mod tests {
             Unresolved::ComputeGroupShared,
             Unresolved::ComputeIndirect,
             Unresolved::ComputeIndirectGpuWritten,
+            Unresolved::ComputeIndirectStale,
             Unresolved::ComputeIndirectRange,
             Unresolved::ComputeGroups,
             Unresolved::ComputeDescriptor,
@@ -4276,10 +4335,9 @@ mod tests {
         };
         r.set_arguments(vec![(made, fresh)]);
         let mut queue = FirstMeshIndirects::new();
-        let read: Vec<usize> = super::super::table::logged_mesh_indirects(&r, &mut queue)
-            .into_iter()
-            .map(|(index, _)| index)
-            .collect();
+        let wanted =
+            super::super::table::wanted_tables(&r, &mut FirstDispatches::new(), &mut queue);
+        let read: Vec<usize> = wanted.meshes.into_iter().map(|(index, _)| index).collect();
         let mut host = holding([6, 1, 1]);
         let executed = replay(&[&r], &mut host);
         assert_eq!(executed.draws_made, 1);
@@ -4833,18 +4891,28 @@ mod tests {
                 .of(Unresolved::ComputeUndescribed),
             1
         );
-        let why = Unresolved::ComputeIndirectGpuWritten;
+        let why = Unresolved::ComputeIndirectStale;
         assert_eq!(executed.dispatches_refused.of(why), 1);
         assert!(host.reads.is_empty(), "stale bytes are not read");
         assert_eq!(host.indirect_refusals, [(Some(COMPUTE_AT), why)]);
         assert_eq!(executed.indirect_flushes, 0);
 
-        // Marked by a copy: never ordered.
+        // Marked by a copy: never ordered, and named apart from stale.
         let mut copied = Recording::new();
         copied.push(compute(2));
         push_compute_indirect(&mut copied, Writer::Copy);
         let executed = replay(&[&copied], &mut making([3, 1, 1]));
-        assert_eq!(executed.dispatches_refused.of(why), 1);
+        let unordered = Unresolved::ComputeIndirectGpuWritten;
+        assert_eq!(executed.dispatches_refused.of(unordered), 1);
+        assert_eq!(executed.dispatches_refused.of(why), 0);
+    }
+
+    #[test]
+    fn stale_and_unordered_arguments_have_their_own_names_for_both_kinds() {
+        for names in [&COMPUTE_INDIRECT_NAMES, &MESH_INDIRECT_NAMES] {
+            assert_ne!(names.stale, names.unordered);
+            assert_ne!(names.stale, names.not_read);
+        }
     }
 
     #[test]

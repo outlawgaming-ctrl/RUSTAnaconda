@@ -21,7 +21,7 @@
 //! order), is not ordered at all.
 
 use super::barrier::{BufferEntry, ACCESS_UNORDERED_ACCESS};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What had marked an indirect argument's buffer as one the title's GPU
 /// may write when its list was executed.
@@ -85,6 +85,9 @@ struct Opened {
 pub struct Written {
     /// Each buffer a barrier record named, by title address.
     buffers: BTreeMap<u64, Opened>,
+    /// The addresses of the buffers in `buffers` that are open, so a
+    /// dispatch visits only those, not every buffer named this run.
+    open: BTreeSet<u64>,
     /// A barrier call was not recorded, or its records not kept: which
     /// buffers it opened is unknown for the rest of the run.
     lost: bool,
@@ -116,6 +119,10 @@ impl Written {
             },
             (Some(was), false) => Opened { open: false, ..was },
         };
+        match state.open {
+            true => self.open.insert(entry.address),
+            false => self.open.remove(&entry.address),
+        };
         self.buffers.insert(entry.address, state);
     }
 
@@ -129,14 +136,17 @@ impl Written {
     /// every open buffer stale, and a made one is kept until its stops
     /// are read ([`Self::stops_read`]).
     pub fn dispatched(&mut self, made: bool) {
-        let open = self.buffers.iter().filter(|(_, o)| o.open);
+        let buffers = &mut self.buffers;
         if made {
-            let open = open.map(|(&address, o)| (address, o.opening)).collect();
-            self.unchecked.push(open);
+            let open = self.open.iter();
+            let open = open.filter_map(|&address| Some((address, buffers.get(&address)?.opening)));
+            self.unchecked.push(open.collect());
             return;
         }
-        for opened in self.buffers.values_mut().filter(|o| o.open) {
-            opened.stale = true;
+        for address in &self.open {
+            if let Some(opened) = buffers.get_mut(address) {
+                opened.stale = true;
+            }
         }
     }
 
