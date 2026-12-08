@@ -3750,3 +3750,61 @@ compute, and drawn from what the waves exported.
    the game: the next run gives the counts of mesh draws made and of
    `MeshIndirectStale`, and the `(stopped, writes unknown)` lines for
    the mesh argument buffers.
+
+34. Built, write slots kept per table (after the run of step 33). Step
+    33's one mask was tested in every table a program binds, so a slot
+    one table is stored through failed the dispatch when another table
+    held a free-list link or a title-written descriptor there: a program
+    whose store slots 0 and 1 are in table 1 stayed unknown for table
+    0's slot 1, which it never stores through. **Per table:**
+    `writes_within_tables` returns a mask for each table SGPR (0 for one
+    no store goes through) or why not; `ComputeWrites::slots` puts each
+    at its row's root parameter (`WriteSlots`, index 0 to 6, the view
+    heap's at 7; two rows of one parameter share a mask; a store through
+    a table of a later parameter keeps the writes unknown). The pipeline
+    carries the array, and replay tests and names each table, and the
+    heap's first records, by its own mask (`write_slots_of`). Every case
+    that was unknown stays unknown; no switch, no hatch. **Zero slots:**
+    a store through a slot of eight zero dwords is named as writing
+    nothing, which is exact: word 3 of 0 is `OOB_SELECT` 0 with a stride
+    of 0 and `num_records` 0, so every index is out of range and every
+    dword of the store is dropped, by the hardware and by the wave
+    (tested). It is a miss only under step 33's named shortcut, zeros
+    copied from a descriptor whose creation was not served. **Evidence:**
+    each compute program's launch line ends with `write slots {table 1:
+    0x3, heap: 0x1}` or `write slots not known: <why>` (rows not read, a
+    root view row, a row kind not known, a store through a table past
+    parameter 6, an instruction not decoded, a jump or call not
+    followed, a flat or global or scalar write, a store through a
+    descriptor not loaded whole off a table, a store at an offset, said,
+    that starts no slot or lies past the bytes read), read off the work
+    already done once a program. A program's `first made dispatch` line
+    ends with the tables read at the execute, each descriptor's decode
+    and raw dwords. Each followed buffer keeps the work that first left
+    it stale since it was last opened (a refusal, named or of unknown
+    writes, a stop, or work before its first record), cleared on a
+    reopening; each `MeshIndirectStale` refusal is counted by that
+    staler's kind, printed on the draws' refused-totals line as
+    `MeshIndirectStale by first staler: ...`, and each mesh arguments
+    buffer's first 32 distinct first stalers are logged once. Limit: a
+    store through a slot past those read, or through a descriptor loaded
+    at a computed offset, still stales every open buffer.
+
+    Proof: compiled and unit tested (a mask for each of two tables, 0 for
+    a table not stored through, a shared parameter, the last parameter
+    kept and the one past it, each reason and its text; the pipeline's
+    mask by index, the heap's and past those kept; through replay, a
+    stopped dispatch storing through table 1 slot 1 with a title-written
+    descriptor or a writable record in table 0 slot 1 staling only what
+    table 1 slot 1 names, seen failing with the one mask, and with the
+    title's descriptor in table 1 slot 1 every open buffer; a store
+    through an all-zero descriptor writing nothing; the first staler kept
+    against later ones, seen failing when replaced, cleared on a
+    reopening, and checked against the old walk over random sequences; a
+    stale mesh argument shown and counted by its first staler; the
+    tally's and the tables' texts), and clippy-clean for a Windows
+    target. Not run in the game: the next run gives the counts of mesh
+    draws made, of `MeshIndirectStale` and of refusals of unknown and
+    named writes, the whole `MeshIndirectStale by first staler` tally,
+    and the write slots and first made dispatch lines of each program
+    still logged `(stopped, writes unknown)`.

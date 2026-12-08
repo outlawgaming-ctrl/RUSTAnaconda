@@ -6979,6 +6979,21 @@ fn an_indexed_store_drops_its_out_of_range_dwords_by_the_loads_checks() {
 }
 
 #[test]
+fn a_store_through_an_all_zero_descriptor_writes_nothing() {
+    // Word 3 of 0 is OOB_SELECT 0 with a stride of 0 and num_records 0:
+    // every index is at or past num_records, so every dword of a raw,
+    // indexed or plain store is out of range and dropped, as the hardware
+    // drops it. A table slot of zeros names no buffer a dispatch writes
+    // (docs/shader-draw-form.md §12.4 step 34).
+    for line in [STORE_DWORD, STORE_X4, STORE_IDX_X4, STORE_IDX_OFF_X2_4] {
+        let mut wave = store_data_wave(|lane| 16 * lane as u32);
+        wave.sgprs[..4].copy_from_slice(&[0; 4]);
+        run(&mut wave, &[line, ENDPGM]).unwrap();
+        assert_eq!(wave.memory.dwords, memory_with([]), "{}", line.0);
+    }
+}
+
+#[test]
 fn a_store_past_the_memory_or_a_raw_bound_or_in_a_read_only_wave_writes_nothing() {
     let bounded = |bytes: u32| {
         let mut wave = store_data_wave(|lane| 16 * lane as u32);
