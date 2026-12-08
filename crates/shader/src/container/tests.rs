@@ -1738,7 +1738,7 @@ fn a_named_slot_the_program_reads_no_buffer_from_is_a_non_buffer_slot() {
         let rows = [[3, 0, 1, 0, 4], [3, 0x10, 1, 0, 4], [0, 0, 1, 0, 0x105]];
         let made = compute_entry(&compute_container_with_rows(&program, 6, &rows)).unwrap();
         assert_eq!(made.table_slots, [(0, 0), (0, 2)]);
-        made.non_buffer_slots
+        non_buffer_slots(&made.program, &made.launch, &made.table_slots)
     };
     let store_at = |offset| [&table_v_sharp(offset)[..], &STORE_S8].concat();
     let sample = [&TABLE_T_SHARP_SLOT_2[..], &SAMPLE_S8].concat();
@@ -1775,7 +1775,10 @@ fn a_gather_s_slot_is_a_non_buffer_slot_and_its_entry_assumes_the_depth() {
     let store = [&table_v_sharp(0)[..], &STORE_S8].concat();
     let gather = [&TABLE_T_SHARP_SLOT_2[..], &GATHER_S8, &store].concat();
     let entry = made(&gather).unwrap();
-    assert_eq!(entry.non_buffer_slots, [(0, 2)]);
+    assert_eq!(
+        non_buffer_slots(&entry.program, &entry.launch, &entry.table_slots),
+        [(0, 2)]
+    );
     assert!(entry.depth_assumed);
     let line = compute_line(&Ok(entry));
     assert!(

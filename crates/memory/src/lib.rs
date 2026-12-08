@@ -371,9 +371,10 @@ pub struct ComputeProgram {
     /// slot, once each: where a dispatch's buffers are read from
     /// (`list::resolve::dispatch_buffers`).
     pub table_slots: Vec<(u8, u16)>,
-    /// The slots of `table_slots` the program never reads a buffer
-    /// descriptor from (`anaconda_shader::ComputeEntry::non_buffer_slots`).
-    pub non_buffer_slots: Vec<(u8, u16)>,
+    /// The program's dwords, from which the slots of `table_slots` it
+    /// never reads a buffer descriptor from are surveyed at replay, only
+    /// when a dispatch needs them (`list::resolve::with_non_buffer_slots`).
+    pub program: Vec<u32>,
     /// Dwords of one wave's state in the `waves` buffer.
     pub wave_dwords: usize,
     /// What each slot of the entry's `stops` buffer counts, one name a

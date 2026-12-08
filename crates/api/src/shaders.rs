@@ -1138,7 +1138,7 @@ impl Descriptions for Described {
             hlsl: entry.hlsl,
             launch: entry.launch,
             table_slots: entry.table_slots,
-            non_buffer_slots: entry.non_buffer_slots,
+            program: entry.program,
             wave_dwords: entry.wave_dwords,
             stop_names: entry.stop_names,
         })
@@ -2470,7 +2470,7 @@ pub(crate) mod tests {
             stop_names: vec!["the step limit".to_string()],
             launch: launch.clone(),
             table_slots: Vec::new(),
-            non_buffer_slots: Vec::new(),
+            program: vec![1, 2],
             wave_dwords: 9,
             depth_assumed: false,
         };
@@ -2481,7 +2481,7 @@ pub(crate) mod tests {
             hlsl: "entry".to_string(),
             launch,
             table_slots: Vec::new(),
-            non_buffer_slots: Vec::new(),
+            program: vec![1, 2],
             wave_dwords: 9,
             stop_names: vec!["the step limit".to_string()],
         };
@@ -2500,7 +2500,7 @@ pub(crate) mod tests {
                 sources: Vec::new(),
             },
             table_slots: Vec::new(),
-            non_buffer_slots: Vec::new(),
+            program: vec![1, 2],
             wave_dwords: 1,
             depth_assumed: false,
         };

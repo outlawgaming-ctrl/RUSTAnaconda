@@ -3293,3 +3293,29 @@ compute, and drawn from what the waves exported.
    or one whose read the host failed adds nothing, seen failing without
    the host check; the line names the gap), and clippy-clean for a Windows
    target. Not run in the game.
+26. Built, cost only: the non-buffer slot survey off the pipeline's
+   creation. Step 22's survey of which named table slots a compute
+   program never reads a buffer descriptor from
+   (`container::non_buffer_slots`: a second surveying emitter, reach and
+   provenance pass over the whole program) ran in `compute_entry`, inside
+   the title's own pipeline-create call. A run measured describing the
+   compute programs about 3.5 times slower with it, and loading stalled.
+   The entry now carries the program's dwords instead
+   (`ComputeEntry::program`, through `ComputeProgram` to `ComputeFacts`),
+   and replay surveys a program once, kept in `ComputeFacts::surveyed`,
+   at its first dispatch refused without the survey
+   (`list::resolve::with_non_buffer_slots`): a named slot read that holds
+   no buffer view, or a region refused for the dispatch's buffers. A
+   table not read or the table's own region refused asks no survey, as
+   the slots cannot lift them. Until a program is surveyed a buffer view
+   in a slot it reads no buffer from is taken as a buffer, as before
+   step 22; once surveyed every dispatch passes over it as step 22 does.
+   The provenance pass also finds a load site's dword by its number, not
+   by a search of the site map at each descriptor read. Results are
+   otherwise unchanged.
+
+   Proof: compiled and unit tested (the survey's slots from the entry's
+   program as before; the survey made only on a liftable refusal, once
+   known passed at once, a survey naming no slot leaving the refusal),
+   and clippy-clean for a Windows target. Not run in the game: the next
+   run tells the load time.
