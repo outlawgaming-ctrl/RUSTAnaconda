@@ -73,8 +73,9 @@ use crate::shaders::{title_bytes, title_write, TitlePages};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::replay::{Executed, FirstDispatches, FirstMeshIndirects};
 use anaconda_memory::list::table::{
-    wanted_tables, TableRead, TablesToRead, WriteTargets, TABLE_READ_BYTES,
+    wanted_tables, TableRead, TablesToRead, WriteTargets, DESCRIPTORS_READ,
 };
+use anaconda_memory::list::view::DESCRIPTOR_BYTES;
 use anaconda_memory::list::{Command, Recording};
 use anaconda_memory::GpuMemory;
 use anaconda_native::{with_run, RunContext};
@@ -453,9 +454,11 @@ static ROOT_SIGNATURES_SAID: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 /// refused one may write is named by its tables' writable views, each
 /// kept in the write targets for the run (docs/shader-draw-form.md §12.4
 /// step 18). A table read for several dispatches of the execute's list is
-/// read from title memory once.
+/// read from title memory once, as far as the most any of them wants
+/// (`WantedTables::descriptors`, §12.4 step 41), up to where its readable
+/// bytes end.
 fn read_dispatch_tables(recording: &mut Recording) {
-    let wanted = {
+    let mut wanted = {
         let mut first = TABLES_READ.lock().unwrap_or_else(PoisonError::into_inner);
         let mut first_meshes = MESH_TABLES_READ
             .lock()
@@ -470,15 +473,25 @@ fn read_dispatch_tables(recording: &mut Recording) {
             list::log_program_dispatch_argument(dispatch.program, arguments, offset);
         }
     }
+    let descriptor = DESCRIPTOR_BYTES as u64;
+    let descriptors = std::mem::take(&mut wanted.descriptors);
+    let want = |handle| {
+        let count = descriptors
+            .get(&handle)
+            .copied()
+            .unwrap_or(DESCRIPTORS_READ);
+        count as u64 * descriptor
+    };
+    let mut pages = TitlePages::default();
+    let mut read_at = |handle| pages.read_prefix(handle, want(handle), descriptor);
     let wanted = wanted.by_command();
     // Each distinct table's bytes, copied once through `pages` before the
     // write targets are locked: other threads mark buffers while title
     // memory is read.
-    let mut pages = TitlePages::default();
     let bytes: BTreeMap<u64, Option<TableBytes>> = wanted
         .values()
         .flat_map(|wanted| wanted.tables.values())
-        .map(|&handle| (handle, pages.read(handle)))
+        .map(|&handle| (handle, read_at(handle)))
         .collect();
     let mut targets = super::write_targets();
     let mut held = BTreeMap::new();
@@ -492,8 +505,8 @@ fn read_dispatch_tables(recording: &mut Recording) {
     recording.set_dispatch_tables(read);
 }
 
-/// A root table's first bytes, as the queue reads them.
-type TableBytes = [u8; TABLE_READ_BYTES as usize];
+/// A root table's bytes, as the queue reads them: whole descriptors.
+type TableBytes = Vec<u8>;
 
 /// Each of `wanted`'s tables, by root parameter index and handle, from the
 /// `bytes` copied of its handle, unless `held` holds it from an earlier
@@ -892,7 +905,6 @@ mod tests {
                 form: ComputeForm::Waves,
                 writes: anaconda_memory::list::ProgramWrites::Unknown,
                 view_heap: false,
-                write_slots: Default::default(),
                 depth_assumed: false,
                 past_bound_zero: false,
                 lds_assumed: false,
@@ -945,7 +957,6 @@ mod tests {
             form: ComputeForm::Undescribed,
             writes: anaconda_memory::list::ProgramWrites::Unknown,
             view_heap: false,
-            write_slots: Default::default(),
             depth_assumed: false,
             past_bound_zero: false,
             lds_assumed: false,
@@ -964,6 +975,50 @@ mod tests {
     }
 
     #[test]
+    fn an_execute_reads_a_table_as_far_as_its_program_s_rows_name() {
+        // A program number no other test logs, so the cap is this test's.
+        let program = usize::MAX - 0xc0e;
+        // 26 descriptors, the last a raw V# a read of eight would miss.
+        let mut table = vec![[0u32; 8]; 26];
+        table[25][..3].copy_from_slice(&[0x2500, 0, 4]);
+        let handle = table.as_mut_ptr() as u64;
+        let commands = [
+            Command::ComputePipeline(ComputePipeline {
+                program,
+                form: ComputeForm::Waves,
+                writes: anaconda_memory::list::ProgramWrites::Unknown,
+                view_heap: false,
+                depth_assumed: false,
+                past_bound_zero: false,
+                lds_assumed: false,
+            }),
+            Command::ComputeRootTable { index: 2, handle },
+            Command::Dispatch { x: 1, y: 1, z: 1 },
+        ];
+        let read_of = |named: Option<u16>| {
+            let l = list(&commands);
+            if let Some(named) = named {
+                let mut slots = anaconda_memory::list::ProgramSlots::default();
+                slots.slots_named[2] = named;
+                l.recording().set_program_slots(program, slots);
+            }
+            let gpu = Fake::default();
+            hand_over(&gpu, &[l], &HatchTally::new());
+            let read = gpu.dispatch_tables.lock().unwrap()[0].clone().unwrap();
+            read[0].descriptors.clone().unwrap()
+        };
+        let named = read_of(Some(26));
+        assert_eq!(named.len(), 26, "every slot the rows name");
+        assert_eq!(named[25].raw[..3], [0x2500, 0, 4]);
+        let unnamed = read_of(None);
+        assert_eq!(
+            unnamed.len(),
+            anaconda_memory::list::table::DESCRIPTORS_READ,
+            "no entry: the default read"
+        );
+    }
+
+    #[test]
     fn a_table_on_an_unmapped_page_is_unread_not_a_fault() {
         // A program number no other test logs, so the cap is this test's.
         let program = usize::MAX - 0xc0c;
@@ -975,7 +1030,6 @@ mod tests {
                 form: ComputeForm::Waves,
                 writes: anaconda_memory::list::ProgramWrites::Unknown,
                 view_heap: false,
-                write_slots: Default::default(),
                 depth_assumed: false,
                 past_bound_zero: false,
                 lds_assumed: false,

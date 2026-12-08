@@ -168,6 +168,10 @@ pub enum Said {
     SecondRegion(usize),
     /// A compute program refused for its memory, and why.
     Memory(usize, RegionRefusal),
+    /// A dumped compute program's evidence of what its tables want
+    /// (docs/shader-draw-form.md §12.4 step 41): its first dispatch the
+    /// host takes, made or refused.
+    TablesWanted(usize),
     /// A made draw or dispatch that reached no stop.
     Unreached(Subject),
     /// A draw or dispatch whose arguments were refused, and which check
@@ -189,6 +193,7 @@ impl fmt::Display for Said {
             Said::Memory(program, why) => {
                 write!(f, "{}: memory: {why}", Subject::Program(*program))
             }
+            Said::TablesWanted(program) => write!(f, "tables wanted {program}"),
             Said::Unreached(subject) => write!(f, "{subject}: no stop reached"),
             Said::Arguments(subject, why) => write!(f, "{subject}: arguments refused: {why}"),
         }

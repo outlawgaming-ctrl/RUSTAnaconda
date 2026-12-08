@@ -46,7 +46,7 @@ use crate::container::WritesUnknown;
 use crate::emit::{Behind, Reached};
 use crate::sample::{DESCRIPTOR_NOT_TRACED, SAMPLER_SOURCE, S_DWORDS, T_DWORDS};
 use crate::survey::{count, loads, tallied, Tally};
-use anaconda_pipeline::launch::SLOT_DWORDS;
+use anaconda_pipeline::launch::{SlotMask, SLOT_DWORDS};
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{Encoding, Instruction, Operand, Special, Value};
 use anaconda_wave::access::Source;
@@ -962,11 +962,12 @@ pub(crate) fn writes_within_tables(
     cases: &BTreeMap<usize, Reached>,
     tables: &BTreeSet<usize>,
     reach: u64,
-) -> Result<BTreeMap<usize, u8>, WritesUnknown> {
+) -> Result<BTreeMap<usize, SlotMask>, WritesUnknown> {
     let sites = sites_of(cases);
     let states = flow(cases, &sites);
     let site_dwords = site_dwords(&sites);
-    let mut slots: BTreeMap<usize, u8> = tables.iter().map(|&sgpr| (sgpr, 0)).collect();
+    let mut slots: BTreeMap<usize, SlotMask> =
+        tables.iter().map(|&sgpr| (sgpr, SlotMask::NONE)).collect();
     for (at, reached) in cases {
         let inst = reached
             .case
@@ -997,9 +998,11 @@ pub(crate) fn writes_within_tables(
                 if whole.offset + V_BYTES > reach {
                     return Err(past);
                 }
-                let slot = u32::try_from(whole.offset / TABLE_SLOT_BYTES).map_err(|_| past)?;
-                let bit = 1u8.checked_shl(slot).ok_or(past)?;
-                *slots.entry(whole.sgpr).or_default() |= bit;
+                // A slot past the mask's bits cannot be named.
+                let slot = u16::try_from(whole.offset / TABLE_SLOT_BYTES).map_err(|_| past)?;
+                let bit = SlotMask::bit(slot).ok_or(past)?;
+                let mask = slots.entry(whole.sgpr).or_default();
+                *mask = mask.union(bit);
             }
             Encoding::Flat | Encoding::Global | Encoding::Smem if writes_memory(name) => {
                 return Err(WritesUnknown::MemoryWrite)

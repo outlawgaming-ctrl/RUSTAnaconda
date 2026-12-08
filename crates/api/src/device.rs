@@ -1235,8 +1235,9 @@ struct Pipeline {
     /// Made by the description form, which makes only compute pipelines.
     compute: bool,
     /// A compute pipeline's program number and form (`shaders::of_compute`),
-    /// which its bind records; `None` when its code was not read.
-    program: Option<anaconda_memory::list::ComputePipeline>,
+    /// which its bind records, with what its list keeps for its program;
+    /// `None` when its code was not read.
+    program: Option<shaders::ComputeForm>,
     /// Set when its stream holds the console's primitive shader record (a
     /// mesh pipeline, drawn by mesh dispatches, docs/shader-draw-form.md
     /// §12) and it has no description: why not, which its bind records

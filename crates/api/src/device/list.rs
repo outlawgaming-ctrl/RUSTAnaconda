@@ -938,10 +938,10 @@ fn pipeline_state(on: bool, this: *const List, words: Words) -> u32 {
             // replay decodes its dispatches by its program's form and logs
             // the program by its number (§12.4 step 7, compute replay plan
             // C3).
-            Some(p) if p.compute => Some(
-                p.program
-                    .map_or(Command::NoPipeline, Command::ComputePipeline),
-            ),
+            Some(p) if p.compute => Some(p.program.map_or(Command::NoPipeline, |(c, slots)| {
+                r.set_program_slots(c.program, slots);
+                Command::ComputePipeline(c)
+            })),
             // A described pipeline, a mesh one included
             // (`recorded::Pipeline::mesh`): replay hands its mesh
             // dispatches to the host (§12.4 step 4).
@@ -1898,12 +1898,17 @@ mod tests {
             form: anaconda_memory::list::ComputeForm::GroupShared,
             writes: anaconda_memory::list::ProgramWrites::Unknown,
             view_heap: false,
-            write_slots: Default::default(),
             depth_assumed: false,
             past_bound_zero: false,
             lds_assumed: false,
         };
-        let [numbered, unread] = [Some(program), None].map(|program| Pipeline {
+        let mut write_slots = anaconda_pipeline::launch::WriteSlots::default();
+        write_slots[0] = anaconda_pipeline::launch::SlotMask(0x10);
+        let slots = anaconda_memory::list::ProgramSlots {
+            write_slots,
+            ..Default::default()
+        };
+        let [numbered, unread] = [Some((program, slots)), None].map(|program| Pipeline {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
             description: None,
             compute: true,
@@ -1918,6 +1923,10 @@ mod tests {
             commands(l),
             [Command::ComputePipeline(program), Command::NoPipeline]
         );
+        // What its program's dispatches read is kept on the list.
+        // SAFETY: a list made by `list`.
+        let kept = unsafe { &*l }.recording().program_slots(3).copied();
+        assert_eq!(kept, Some(slots));
         assert_eq!(
             marked(l),
             (0, None),

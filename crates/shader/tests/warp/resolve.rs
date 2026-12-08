@@ -1014,6 +1014,7 @@ fn counts_of(program: &[u32], lowered: &Lowered, threads: usize) -> Counts {
         stop_names: draw_stop_names(lowered.stops()),
         shape_image: lowered.shape_image().0.to_vec(),
         shape_rows: lowered.shape_image().1,
+        dumped: false,
     })
 }
 
@@ -1123,7 +1124,6 @@ fn count_list(table: Option<u64>, groups: [u32; 3]) -> Recording {
         form: recorded::ComputeForm::Waves,
         writes: anaconda_memory::list::ProgramWrites::Unknown,
         view_heap: false,
-        write_slots: Default::default(),
         depth_assumed: false,
         past_bound_zero: false,
         lds_assumed: false,
@@ -1301,7 +1301,6 @@ fn heap_count_list(table: u64, view_heap: Option<u64>) -> Recording {
         form: recorded::ComputeForm::Waves,
         writes: anaconda_memory::list::ProgramWrites::Unknown,
         view_heap: true,
-        write_slots: Default::default(),
         depth_assumed: false,
         past_bound_zero: false,
         lds_assumed: false,
@@ -1729,6 +1728,7 @@ fn stores(slots: Vec<(u8, u16)>) -> Counts {
         stop_names: draw_stop_names(lowered.stops()),
         shape_image: lowered.shape_image().0.to_vec(),
         shape_rows: lowered.shape_image().1,
+        dumped: false,
     })
 }
 
@@ -1761,7 +1761,6 @@ fn store_list(table: u64) -> Recording {
         form: recorded::ComputeForm::Waves,
         writes: anaconda_memory::list::ProgramWrites::Unknown,
         view_heap: false,
-        write_slots: Default::default(),
         depth_assumed: false,
         past_bound_zero: false,
         lds_assumed: false,

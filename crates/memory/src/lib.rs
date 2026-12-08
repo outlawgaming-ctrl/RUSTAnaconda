@@ -511,6 +511,10 @@ pub struct ComputeProgram {
     pub shape_image: Vec<u32>,
     /// The rows at the start of `shape_image`; 0 when it is empty.
     pub shape_rows: usize,
+    /// Whether the owner named it for evidence (`ANACONDA_DUMP_COMPUTE`):
+    /// its first dispatch the host takes logs what its tables want
+    /// (docs/shader-draw-form.md §12.4 step 41).
+    pub dumped: bool,
 }
 
 /// The title's graphics pipeline descriptions by number

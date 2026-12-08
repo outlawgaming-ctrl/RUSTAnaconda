@@ -83,7 +83,88 @@ pub const WRITE_SLOTS_HEAP: usize = WRITE_SLOT_TABLES;
 /// below [`WRITE_SLOT_TABLES`], by its index, and for the view heap's
 /// first records at [`WRITE_SLOTS_HEAP`], a mask with a bit for each
 /// slot a buffer store's descriptor is loaded from.
-pub type WriteSlots = [u8; WRITE_SLOT_TABLES + 1];
+pub type WriteSlots = [SlotMask; WRITE_SLOT_TABLES + 1];
+
+/// The slots of one table, a bit for each of the first
+/// [`SlotMask::SLOTS`] (docs/shader-draw-form.md §12.4 step 41): a slot at
+/// or past them has no bit, so a mask cannot name it, and what goes through
+/// it is not known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SlotMask(pub u64);
+
+impl SlotMask {
+    /// The slots a mask has a bit for: 64 cover every store slot seen
+    /// past the first eight read before (slot 33).
+    pub const SLOTS: u16 = u64::BITS as u16;
+
+    /// The bytes of a table the mask's slots cover, a descriptor of
+    /// [`SLOT_DWORDS`] dwords each.
+    pub const BYTES: u64 = Self::SLOTS as u64 * SLOT_DWORDS as u64 * 4;
+
+    /// No slot.
+    pub const NONE: SlotMask = SlotMask(0);
+
+    /// Every slot a mask has a bit for.
+    pub const ALL: SlotMask = SlotMask(u64::MAX);
+
+    /// The mask of `slot` alone, or `None` at or past [`Self::SLOTS`].
+    pub fn bit(slot: u16) -> Option<SlotMask> {
+        1u64.checked_shl(u32::from(slot)).map(SlotMask)
+    }
+
+    /// Whether it holds `slot`: never one at or past [`Self::SLOTS`].
+    pub fn contains(self, slot: u16) -> bool {
+        Self::bit(slot).is_some_and(|bit| self.0 & bit.0 != 0)
+    }
+
+    /// The slots of both.
+    pub fn union(self, other: SlotMask) -> SlotMask {
+        SlotMask(self.0 | other.0)
+    }
+
+    /// Whether it shares a slot with `other`.
+    pub fn meets(self, other: SlotMask) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    /// Whether it holds no slot.
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl fmt::LowerHex for SlotMask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::LowerHex::fmt(&self.0, f)
+    }
+}
+
+/// The root parameters a table can be bound at: a root signature holds
+/// at most 64 dwords, and a table takes one.
+pub const ROOT_PARAMETERS: usize = 64;
+
+/// How many slots of each table the launch rows name, by root parameter,
+/// every one a root signature can bind a table at, not only those below
+/// [`WRITE_SLOT_TABLES`]: for each, the highest slot named plus one, 0
+/// when none is named (docs/shader-draw-form.md §12.4 step 41). The view
+/// heap has none: no table row names it.
+pub type SlotsNamed = [u16; ROOT_PARAMETERS];
+
+/// [`SlotsNamed`] with no slot named.
+pub const NO_SLOTS_NAMED: SlotsNamed = [0; ROOT_PARAMETERS];
+
+/// [`SlotsNamed`] of the slots `table_slots` gives: those of a parameter
+/// at or past [`ROOT_PARAMETERS`], which no root signature binds, are not
+/// kept. A slot of `u16::MAX` counts as `u16::MAX` slots.
+pub fn slots_named(table_slots: &[(u8, u16)]) -> SlotsNamed {
+    let mut named = NO_SLOTS_NAMED;
+    for &(parameter, slot) in table_slots {
+        if let Some(count) = named.get_mut(usize::from(parameter)) {
+            *count = (*count).max(slot.saturating_add(1));
+        }
+    }
+    named
+}
 
 /// What fills a run of launch SGPRs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -779,5 +860,43 @@ mod tests {
             table_slots(&[table(0, 8, 4)]),
             Err(LaunchRefusal::Reserved { dword: 1, value: 4 })
         );
+    }
+
+    #[test]
+    fn slots_named_are_the_highest_slot_of_each_parameter_plus_one() {
+        // Rows like 0..25 of table 0 and 0..9 of table 1, as a program
+        // loading at slots 24 and 25 and through table 1 slot 8 names.
+        let mut slots: Vec<(u8, u16)> = (0..26).map(|slot| (0, slot)).collect();
+        slots.extend((0..10).map(|slot| (1, slot)));
+        let named = slots_named(&slots);
+        assert_eq!(named[0], 26);
+        assert_eq!(named[1], 10);
+        assert!(named[2..].iter().all(|&count| count == 0), "none named");
+        // Out of order, and a slot alone well past the others.
+        assert_eq!(slots_named(&[(2, 185), (2, 86)])[2], 186);
+        // A parameter past the write-slot tables is kept; one past any
+        // root signature's is not.
+        let past = WRITE_SLOT_TABLES as u8;
+        assert_eq!(slots_named(&[(past, 3)])[usize::from(past)], 4);
+        assert_eq!(slots_named(&[(ROOT_PARAMETERS as u8, 3)]), NO_SLOTS_NAMED);
+        // The highest slot there is.
+        assert_eq!(slots_named(&[(0, u16::MAX)])[0], u16::MAX);
+        assert_eq!(slots_named(&[]), NO_SLOTS_NAMED);
+    }
+
+    #[test]
+    fn a_slot_mask_has_a_bit_for_each_of_its_slots_only() {
+        assert_eq!(SlotMask::bit(0), Some(SlotMask(1)));
+        assert_eq!(SlotMask::bit(33), Some(SlotMask(1 << 33)));
+        assert_eq!(SlotMask::bit(SlotMask::SLOTS - 1), Some(SlotMask(1 << 63)));
+        assert_eq!(SlotMask::bit(SlotMask::SLOTS), None, "past its bits");
+        assert_eq!(SlotMask::bit(u16::MAX), None);
+        let mask = SlotMask(1 << 33).union(SlotMask(1 << 2));
+        assert!(mask.contains(33) && mask.contains(2) && !mask.contains(3));
+        assert!(!SlotMask::ALL.contains(SlotMask::SLOTS), "no bit to hold");
+        assert!(mask.meets(SlotMask(1 << 2)) && !mask.meets(SlotMask(1 << 3)));
+        assert!(SlotMask::NONE.is_empty() && !mask.is_empty());
+        assert_eq!(SlotMask::BYTES, 64 * 32);
+        assert_eq!(format!("{mask:#x}"), "0x200000004");
     }
 }
