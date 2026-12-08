@@ -175,6 +175,13 @@ pub struct ComputePipeline {
     pub program: usize,
     /// Whether its compute entry was made, and if not, why.
     pub form: ComputeForm,
+    /// Whether every descriptor its launch rows name lies in the first
+    /// [`table::DESCRIPTORS_READ`] of a root table, and no row is of a
+    /// kind that may reach the whole view heap: then a refused dispatch of
+    /// it writes only through the writable views the queue reads in its
+    /// tables (docs/shader-draw-form.md §12.4 step 16). `false` when its
+    /// rows were not read.
+    pub writes_named: bool,
 }
 
 /// What the api side made of a compute program (compute replay plan C3,
@@ -1175,6 +1182,7 @@ mod fixtures {
         Command::ComputePipeline(ComputePipeline {
             program,
             form: ComputeForm::Waves,
+            writes_named: false,
         })
     }
 

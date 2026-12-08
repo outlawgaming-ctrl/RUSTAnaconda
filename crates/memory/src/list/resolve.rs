@@ -1683,7 +1683,7 @@ mod tests {
         );
     }
 
-    use super::super::table::{TableRead, TABLE_READ_BYTES};
+    use super::super::table::{TableRead, WriteTargets, TABLE_READ_BYTES};
     use super::super::view::fixture::unordered_desc;
 
     /// Where the made-up table is, and the buffer its records name.
@@ -1695,7 +1695,7 @@ mod tests {
     fn read_dispatch(descriptors: &[[u8; 32]]) -> ComputeDispatch<'static> {
         let mut bytes: Vec<u8> = descriptors.concat();
         bytes.resize(TABLE_READ_BYTES as usize, 0);
-        let read = TableRead::of(0, TABLE_AT, Some(&bytes), None);
+        let read = TableRead::of(0, TABLE_AT, Some(&bytes), &WriteTargets::new(), false);
         ComputeDispatch {
             program: 0,
             root_signature: Some(1),

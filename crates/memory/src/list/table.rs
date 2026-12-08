@@ -23,11 +23,19 @@
 //! buffers are found (compute replay plan D). Those reads are a
 //! dispatch's input: the title wrote its tables when it recorded the list,
 //! before the execute.
+//!
+//! The tables of every other dispatch not after a mark are read too
+//! ([`WantedTables::writers`]): a refused dispatch whose tables were read
+//! may write only the buffers the host's writable records in them overlap
+//! ([`TableRead::writes`]), so replay leaves only those stale
+//! (docs/shader-draw-form.md §12.4 step 16). Each writable record read is
+//! kept in [`WriteTargets`] for the run: an indirect argument no such
+//! view overlaps is read as the CPU's.
 
-use super::indirect::Writer;
+use super::indirect::{Argument, Writer};
 use super::replay::{may_be_shown, FirstDispatches, FirstMeshIndirects};
-use super::view::DESCRIPTOR_BYTES;
-use super::{u32_at, Bound, Command, ComputeForm, Recording, WORD_BYTES};
+use super::view::{BufferView, DESCRIPTOR_BYTES};
+use super::{u32_at, Bound, Command, ComputeForm, Recording, MESH_ARGUMENT_BYTES, WORD_BYTES};
 use anaconda_wave::memory::scalar_descriptor;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -48,11 +56,13 @@ pub const DESCRIPTOR_DWORDS: usize = DESCRIPTOR_BYTES / WORD_BYTES;
 
 /// Buffers seen this run that a compute pass may write: those marked
 /// GPU-written, and the indirect mesh arguments buffers, each by its title
-/// address and width.
+/// address and width; and the writable views read from a dispatch's root
+/// tables, each by its first byte and width.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WriteTargets {
     gpu_written: BTreeMap<u64, u64>,
     mesh_arguments: BTreeMap<u64, u64>,
+    writable_views: BTreeMap<u64, u64>,
 }
 
 /// Which kinds of [`WriteTargets`] a range overlaps.
@@ -68,6 +78,7 @@ impl WriteTargets {
         WriteTargets {
             gpu_written: BTreeMap::new(),
             mesh_arguments: BTreeMap::new(),
+            writable_views: BTreeMap::new(),
         }
     }
 
@@ -82,23 +93,70 @@ impl WriteTargets {
         self.mesh_arguments.insert(address, bytes);
     }
 
+    /// Keeps each writable view `read` holds, for the rest of the run.
+    /// A view read again at the same first byte keeps the wider width.
+    pub fn add_writable_views(&mut self, read: &TableRead) {
+        for view in read.writable_views() {
+            let width = self.writable_views.entry(view.address).or_default();
+            *width = (*width).max(view.bytes());
+        }
+    }
+
+    /// Whether a writable view read from a table so far overlaps the
+    /// `bytes` at `base`: whether the title's GPU is seen to be able to
+    /// write them. Overlap, not cover: a view that reaches one of the
+    /// bytes may write it.
+    pub fn writable(&self, base: u64, bytes: u64) -> bool {
+        overlapping(&self.writable_views, base, bytes)
+            .next()
+            .is_some()
+    }
+
     /// Which kinds of buffer the `bytes` at `base` overlap: none when
     /// `bytes` is 0.
     pub fn overlaps(&self, base: u64, bytes: u64) -> Overlaps {
-        if bytes == 0 {
-            return Overlaps::default();
-        }
-        let end = base.saturating_add(bytes);
-        let any = |buffers: &BTreeMap<u64, u64>| {
-            buffers
-                .range(..end)
-                .any(|(&at, &len)| base < at.saturating_add(len))
-        };
+        let any = |ranges| overlapping(ranges, base, bytes).next().is_some();
         Overlaps {
             gpu_written: any(&self.gpu_written),
             mesh_arguments: any(&self.mesh_arguments),
         }
     }
+
+    /// An indirect compute dispatch's `argument` as the title's GPU is seen
+    /// to write it (docs/shader-draw-form.md §12.4 step 16): a buffer
+    /// barrier's mark holds only where a writable view read so far
+    /// overlaps its three counts; elsewhere they are the CPU's, as an
+    /// unmarked buffer's are (`Hatch::ComputeIndirectAssumed`). A copy's
+    /// mark is kept: the copy landed out of order either way.
+    pub fn compute_argument(&self, argument: Argument) -> Argument {
+        let unseen = !self.writable(argument.at, MESH_ARGUMENT_BYTES);
+        match argument.writer {
+            Writer::Barrier if unseen => Argument {
+                writer: Writer::Cpu,
+                ..argument
+            },
+            _ => argument,
+        }
+    }
+
+    /// The title addresses of the buffers marked GPU-written that the
+    /// `bytes` at `base` overlap, lowest first.
+    pub fn gpu_written_in(&self, base: u64, bytes: u64) -> Vec<u64> {
+        overlapping(&self.gpu_written, base, bytes).collect()
+    }
+}
+
+/// The first bytes of the ranges in `ranges` (first byte to width) that
+/// the `bytes` at `base` overlap, lowest first: none when `bytes` is 0.
+fn overlapping(
+    ranges: &BTreeMap<u64, u64>,
+    base: u64,
+    bytes: u64,
+) -> impl Iterator<Item = u64> + '_ {
+    ranges
+        .range(..base.saturating_add(bytes))
+        .filter(move |&(&at, &len)| bytes != 0 && base < at.saturating_add(len))
+        .map(|(&at, _)| at)
 }
 
 /// One descriptor read from a table.
@@ -155,6 +213,17 @@ pub struct ReadDescriptor {
     pub decoded: TableDescriptor,
 }
 
+impl ReadDescriptor {
+    /// The writable view the host's record in it says
+    /// ([`BufferView::from_descriptor`]: dword 4 holds
+    /// [`super::view::WRITABLE_TAG`]), or `None` for a read-only record or
+    /// bytes the host did not write.
+    pub fn writable_view(&self) -> Option<BufferView> {
+        let bytes: Vec<u8> = self.raw.iter().flat_map(|d| d.to_le_bytes()).collect();
+        BufferView::from_descriptor(&bytes).filter(|view| view.writable)
+    }
+}
+
 impl fmt::Display for ReadDescriptor {
     /// The decode, then the raw dwords in hex without a prefix.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -173,19 +242,28 @@ pub struct TableRead {
     /// Its first [`DESCRIPTORS_READ`] descriptors, `None` when its bytes
     /// could not be read.
     pub descriptors: Option<Vec<ReadDescriptor>>,
+    /// The title addresses of the buffers marked GPU-written that a
+    /// writable view among `descriptors` overlaps, lowest first, once
+    /// each: what a dispatch may write through the table's first
+    /// descriptors. `None` when its bytes could not be read.
+    pub writes: Option<Vec<u64>>,
 }
 
 impl TableRead {
     /// The read of table `index` at `handle` from `bytes`, its first
     /// [`TABLE_READ_BYTES`] when they could be read, each buffer checked
-    /// against `targets` when given. Only a logged read is checked: the
-    /// check is for its line, and walks the targets below each buffer.
+    /// against `targets` when `logged`, and what a dispatch may write
+    /// through it named from `targets` always. Only a logged read is
+    /// checked: the check is for its line, and walks the targets below
+    /// each buffer.
     pub fn of(
         index: u32,
         handle: u64,
         bytes: Option<&[u8]>,
-        targets: Option<&WriteTargets>,
+        targets: &WriteTargets,
+        logged: bool,
     ) -> TableRead {
+        let checked = logged.then_some(targets);
         let descriptors = bytes.map(|bytes| {
             bytes
                 .chunks_exact(DESCRIPTOR_BYTES)
@@ -199,21 +277,45 @@ impl TableRead {
                             TableDescriptor::Buffer {
                                 base: buffer.base,
                                 bytes,
-                                overlaps: targets.map(|t| t.overlaps(buffer.base, bytes)),
+                                overlaps: checked.map(|t| t.overlaps(buffer.base, bytes)),
                             }
                         }
                         Err(_) => TableDescriptor::NotBuffer,
                     };
                     ReadDescriptor { raw, decoded }
                 })
-                .collect()
+                .collect::<Vec<_>>()
         });
+        let writes = descriptors
+            .as_deref()
+            .map(|read| written_through(read, targets));
         TableRead {
             index,
             handle,
             descriptors,
+            writes,
         }
     }
+
+    /// The writable views among its descriptors, in slot order: none when
+    /// they were not read.
+    pub fn writable_views(&self) -> impl Iterator<Item = BufferView> + '_ {
+        let descriptors = self.descriptors.as_deref().unwrap_or_default();
+        descriptors.iter().filter_map(ReadDescriptor::writable_view)
+    }
+}
+
+/// The buffers marked GPU-written in `targets` that a writable view among
+/// `descriptors` overlaps, lowest first, once each.
+fn written_through(descriptors: &[ReadDescriptor], targets: &WriteTargets) -> Vec<u64> {
+    let mut writes: Vec<u64> = descriptors
+        .iter()
+        .filter_map(ReadDescriptor::writable_view)
+        .flat_map(|view| targets.gpu_written_in(view.address, view.bytes()))
+        .collect();
+    writes.sort_unstable();
+    writes.dedup();
+    writes
 }
 
 impl fmt::Display for TableRead {
@@ -259,6 +361,11 @@ pub struct WantedTables {
     /// make ([`may_be_made`]), by command index, with the compute root
     /// tables bound.
     pub made: Vec<(usize, BTreeMap<u32, u64>)>,
+    /// Every other dispatch not after a mark, by command index, with the
+    /// compute root tables bound: replay refuses it, and leaves stale only
+    /// the buffers its tables' writable views name (docs/shader-draw-form.md
+    /// §12.4 step 16).
+    pub writers: Vec<(usize, BTreeMap<u32, u64>)>,
 }
 
 /// Each command of `recording` whose root tables the queue reads, in one
@@ -276,7 +383,10 @@ pub struct WantedTables {
 ///   ([`ComputeForm::Waves`]) that replay may make ([`may_be_made`]): the
 ///   host finds the buffers its program's slots name in its tables
 ///   (compute replay plan D). An indirect one may be made once its counts
-///   are read (compute replay plan C7), so its tables are read too.
+///   are read (compute replay plan C7), so its tables are read too;
+/// - each other dispatch not after a mark: replay refuses it, and what it
+///   may write is named by its tables (docs/shader-draw-form.md §12.4
+///   step 16).
 pub fn wanted_tables(
     recording: &Recording,
     first: &mut FirstDispatches,
@@ -287,11 +397,12 @@ pub fn wanted_tables(
     let mut wanted = WantedTables::default();
     for (index, &command) in recording.commands().iter().enumerate() {
         let made = may_be_made(recording, index, command);
+        let marked = recording.marked_before(index).is_some();
         match command {
-            Command::Dispatch { .. } => wanted.dispatch((index, made), &bound, None, first),
+            Command::Dispatch { .. } => wanted.dispatch((index, made, marked), &bound, None, first),
             Command::DispatchIndirect { arguments, offset } => {
                 let indirect = Some((arguments, offset));
-                wanted.dispatch((index, made), &bound, indirect, first)
+                wanted.dispatch((index, made, marked), &bound, indirect, first)
             }
             Command::DispatchMeshIndirect { buffer, .. } if meshes_open => {
                 let shown = recording.marked_before(index).is_none()
@@ -335,15 +446,16 @@ pub struct TablesToRead {
     pub tables: BTreeMap<u32, u64>,
     /// Whether its read is logged, so its buffers are checked against the
     /// [`WriteTargets`]: a logged dispatch or mesh dispatch, not one only
-    /// taken for making. The replayer counts its own first dispatches,
-    /// refused ones only, so it may log a dispatch read only for making:
-    /// its buffers then say they were not checked.
+    /// taken for making or for what it may write. The replayer counts its
+    /// own first dispatches, refused ones only, so it may log a dispatch
+    /// read only for making: its buffers then say they were not checked.
     pub logged: bool,
 }
 
 impl WantedTables {
     /// Each command whose tables are read, by command index, once: a
-    /// dispatch both logged and taken for making is read once, logged.
+    /// dispatch both logged and taken for making or for what it may write
+    /// is read once, logged.
     pub fn by_command(self) -> BTreeMap<usize, TablesToRead> {
         let logged = |(index, tables)| {
             (
@@ -354,7 +466,8 @@ impl WantedTables {
                 },
             )
         };
-        let made = self.made.into_iter().map(|(index, tables)| {
+        let made = self.made.into_iter().chain(self.writers);
+        let made = made.map(|(index, tables)| {
             let read = TablesToRead {
                 tables,
                 logged: false,
@@ -369,11 +482,12 @@ impl WantedTables {
 
     /// Takes the dispatch at command `index`, with what `bound` holds for
     /// it and an indirect one's arguments buffer object and offset, for
-    /// the log when `first` takes it and for making when its program's
-    /// entry was made and replay `may_be_made` it.
+    /// the log when `first` takes it, for making when its program's entry
+    /// was made and replay `may_be_made` it, and else, when not `marked`,
+    /// for what it may write.
     fn dispatch(
         &mut self,
-        (index, may_be_made): (usize, bool),
+        (index, may_be_made, marked): (usize, bool, bool),
         bound: &Bound,
         indirect: Option<(u64, u64)>,
         first: &mut FirstDispatches,
@@ -391,6 +505,8 @@ impl WantedTables {
         let waves = bound.compute.is_some_and(|c| c.form == ComputeForm::Waves);
         if waves && may_be_made {
             self.made.push((index, bound.compute_tables.clone()));
+        } else if !marked {
+            self.writers.push((index, bound.compute_tables.clone()));
         }
     }
 }
@@ -460,7 +576,7 @@ mod tests {
             v_sharp(0x3000, 0x40),
         ]
         .concat();
-        let read = TableRead::of(2, 0xabc0, Some(&bytes), Some(&targets));
+        let read = TableRead::of(2, 0xabc0, Some(&bytes), &targets, true);
         let descriptors = read.descriptors.as_ref().unwrap();
         assert_eq!(descriptors.len(), DESCRIPTORS_READ, "the first eight only");
         assert_eq!(descriptors[1].decoded, TableDescriptor::NotBuffer);
@@ -481,11 +597,11 @@ mod tests {
                 raw = RAW_BOUNDED
             )
         );
-        let unread = TableRead::of(0, 0x10, None, Some(&targets));
+        let unread = TableRead::of(0, 0x10, None, &targets, true);
         assert_eq!(unread.to_string(), "0 at 0x10: unread");
         // Unchecked, the same bytes decode the same, and each buffer says
         // it was not checked rather than read as one with no candidate.
-        let unchecked = TableRead::of(2, 0xabc0, Some(&bytes), None);
+        let unchecked = TableRead::of(2, 0xabc0, Some(&bytes), &targets, false);
         let line = unchecked.to_string();
         let descriptors = unchecked.descriptors.unwrap();
         assert_eq!(
@@ -523,6 +639,7 @@ mod tests {
             logged: vec![logged(1), logged(4)],
             meshes: vec![(2, tables(0x200))],
             made: vec![(1, tables(0x100)), (3, tables(0x300))],
+            writers: vec![(4, tables(0x100)), (5, tables(0x500))],
         };
         let read = |tables, logged| TablesToRead { tables, logged };
         assert_eq!(
@@ -532,8 +649,149 @@ mod tests {
                 (2, read(tables(0x200), true)),
                 (3, read(tables(0x300), false)),
                 (4, read(tables(0x100), true)),
+                (5, read(tables(0x500), false)),
             ])
         );
+    }
+
+    /// The host's record of a structured view of `elements` dwords at
+    /// `address`, writable or read-only.
+    fn record(address: u64, elements: u32, writable: bool) -> Vec<u8> {
+        let view = BufferView {
+            address,
+            elements,
+            stride: 4,
+            format_code: 0,
+            writable,
+        };
+        view.descriptor().to_vec()
+    }
+
+    #[test]
+    fn only_a_writable_record_names_what_a_dispatch_may_write() {
+        let mut targets = WriteTargets::default();
+        targets.add_gpu_written(0x10_0000, 0x1000);
+        targets.add_gpu_written(0x20_0000, 0x1000);
+        targets.add_gpu_written(0x30_0000, 0x1000);
+        let bytes = [
+            // Read-only: dword 4 holds the read-only tag.
+            record(0x10_0000, 4, false),
+            // Writable, up to the end of one buffer.
+            record(0x20_0ff0, 4, true),
+            // A V# the title wrote itself: no record.
+            v_sharp(0x30_0000, 0x10),
+        ]
+        .concat();
+        let read = TableRead::of(0, 0xabc0, Some(&bytes), &targets, true);
+        let descriptors = read.descriptors.as_ref().unwrap();
+        assert_eq!(descriptors[0].writable_view(), None, "read-only");
+        assert!(descriptors[1].writable_view().is_some());
+        assert_eq!(descriptors[2].writable_view(), None, "not the host's");
+        assert_eq!(read.writes, Some(vec![0x20_0000]));
+        // Not logged, its buffers are not checked, but its writes are named.
+        let unlogged = TableRead::of(0, 0xabc0, Some(&bytes), &targets, false);
+        assert_eq!(unlogged.writes, read.writes);
+        let views: Vec<_> = read
+            .writable_views()
+            .map(|v| (v.address, v.bytes()))
+            .collect();
+        assert_eq!(views, [(0x20_0ff0, 0x10)]);
+        // Overlapping two marked buffers: both, once each.
+        let across = [record(0x20_0ff8, 4, true), record(0x20_0ff8, 4, true)].concat();
+        targets.add_gpu_written(0x20_1000, 0x1000);
+        let read = TableRead::of(0, 0xabc0, Some(&across), &targets, true);
+        assert_eq!(read.writes, Some(vec![0x20_0000, 0x20_1000]));
+        let unread = TableRead::of(0, 0xabc0, None, &targets, true);
+        assert_eq!(unread.writable_views().count(), 0);
+        assert_eq!(unread.writes, None);
+    }
+
+    #[test]
+    fn an_argument_is_writable_only_where_a_view_read_overlaps_its_bytes() {
+        const ARGUMENT_BYTES: u64 = 12;
+        let mut targets = WriteTargets::default();
+        assert!(!targets.writable(0x20_0100, ARGUMENT_BYTES), "none read");
+        let bytes = [record(0x20_0100, 4, true), record(0x20_0400, 4, false)].concat();
+        let read = TableRead::of(0, 0xabc0, Some(&bytes), &targets, true);
+        targets.add_writable_views(&read);
+        assert!(targets.writable(0x20_0100, ARGUMENT_BYTES));
+        assert!(
+            targets.writable(0x20_00f8, ARGUMENT_BYTES),
+            "its first bytes"
+        );
+        assert!(
+            targets.writable(0x20_010c, ARGUMENT_BYTES),
+            "its last bytes"
+        );
+        assert!(!targets.writable(0x20_00f4, ARGUMENT_BYTES), "just before");
+        assert!(!targets.writable(0x20_0110, ARGUMENT_BYTES), "just after");
+        assert!(!targets.writable(0x20_0400, ARGUMENT_BYTES), "read-only");
+        assert!(!targets.writable(0x20_0100, 0), "no bytes");
+        // A wider view at the same first byte widens it; a narrower one
+        // does not narrow it.
+        let wider = record(0x20_0100, 8, true);
+        let read = TableRead::of(0, 0xabc0, Some(&wider), &targets, true);
+        targets.add_writable_views(&read);
+        let narrower = record(0x20_0100, 1, true);
+        let read = TableRead::of(0, 0xabc0, Some(&narrower), &targets, true);
+        targets.add_writable_views(&read);
+        assert!(targets.writable(0x20_0118, ARGUMENT_BYTES));
+    }
+
+    #[test]
+    fn a_barrier_s_mark_holds_only_for_an_argument_a_writable_view_reaches() {
+        let mut targets = WriteTargets::default();
+        let bytes = record(0x20_0100, 4, true);
+        targets.add_writable_views(&TableRead::of(0, 0xabc0, Some(&bytes), &targets, true));
+        let at = |at, writer| Argument {
+            at,
+            buffer: 0x20_0000,
+            writer,
+        };
+        let inside = at(0x20_0104, Writer::Barrier);
+        assert_eq!(targets.compute_argument(inside), inside);
+        let outside = at(0x20_0200, Writer::Barrier);
+        assert_eq!(
+            targets.compute_argument(outside),
+            at(0x20_0200, Writer::Cpu),
+            "outside every writable view: the CPU's"
+        );
+        for writer in [Writer::Cpu, Writer::Copy] {
+            let kept = at(0x20_0200, writer);
+            assert_eq!(targets.compute_argument(kept), kept);
+        }
+    }
+
+    #[test]
+    fn every_dispatch_not_after_a_mark_is_taken_for_what_it_may_write() {
+        use crate::list::{ComputeForm, ComputePipeline};
+        let under = |form| {
+            Command::ComputePipeline(ComputePipeline {
+                program: 3,
+                form,
+                writes_named: true,
+            })
+        };
+        let table = Command::ComputeRootTable {
+            index: 0,
+            handle: 0x100,
+        };
+        let direct = Command::Dispatch { x: 1, y: 1, z: 1 };
+        let mut r = recorded(&[
+            under(ComputeForm::GroupShared),
+            table,
+            direct, // 2: refused, a writer
+            under(ComputeForm::Waves),
+            direct,                                 // 4: made
+            Command::Dispatch { x: 1, y: 2, z: 1 }, // 5: refused, a writer
+        ]);
+        r.mark(0x29);
+        r.push(direct); // 6: marked: its writes are unknown anyway
+        let (first, meshes) = (&mut FirstDispatches::new(), &mut FirstMeshIndirects::new());
+        let wanted = wanted_tables(&r, first, meshes);
+        let tables = BTreeMap::from([(0, 0x100)]);
+        assert_eq!(wanted.made, [(4, tables.clone())]);
+        assert_eq!(wanted.writers, [(2, tables.clone()), (5, tables)]);
     }
 
     /// A recording of `commands`.
@@ -699,6 +957,7 @@ mod tests {
         let waves = Command::ComputePipeline(ComputePipeline {
             program: 3,
             form: ComputeForm::Waves,
+            writes_named: false,
         });
         let compute_table = Command::ComputeRootTable {
             index: 0,
@@ -732,7 +991,13 @@ mod tests {
     #[test]
     fn the_tables_of_each_dispatch_of_a_made_program_are_taken() {
         use crate::list::{ComputeForm, ComputePipeline};
-        let under = |form| Command::ComputePipeline(ComputePipeline { program: 3, form });
+        let under = |form| {
+            Command::ComputePipeline(ComputePipeline {
+                program: 3,
+                form,
+                writes_named: false,
+            })
+        };
         let table = Command::ComputeRootTable {
             index: 0,
             handle: 0x2_0000_0100,
@@ -771,6 +1036,7 @@ mod tests {
         let waves = Command::ComputePipeline(ComputePipeline {
             program: 3,
             form: ComputeForm::Waves,
+            writes_named: false,
         });
         let indirect = Command::DispatchIndirect {
             arguments: 0x50,

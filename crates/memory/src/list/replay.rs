@@ -122,7 +122,7 @@ use super::barrier::{
     host_barrier, BufferEntry, HostBarrier, TextureBarrier, BUFFER_ENTRY_BYTES, LAYOUT_UNDEFINED,
     TEXTURE_BARRIERS_MAX,
 };
-use super::indirect::{Argument, Freshness, Writer, Written};
+use super::indirect::{Argument, Freshness, Writer, Writes, Written};
 use super::table::TableRead;
 use super::target::{bound_targets, Target, TargetKind};
 use super::{
@@ -572,6 +572,11 @@ pub struct Executed {
     /// (`Hatch::ComputeIndirectAssumed`), as
     /// [`Self::mesh_indirect_empty_assumed`].
     pub dispatches_indirect_empty_assumed: u64,
+    /// Indirect arguments read from a buffer a refused dispatch of a
+    /// group-shared program named while it was open
+    /// (`Hatch::ComputePartialWriter`, docs/shader-draw-form.md §12.4 step
+    /// 16). Kept after a host failure: the read happened.
+    pub partial_writer_reads: u64,
     /// Times the host submitted its work so far and waited for it to run,
     /// so a fresh indirect argument could be read on the CPU
     /// (`Hatch::IndirectFlush`, compute replay plan C6). Counted after a
@@ -1299,6 +1304,11 @@ pub trait Host {
     /// as the queue did when it read its tables, so both pick the same
     /// dispatches.
     fn unshown_mesh_indirect(&mut self, _buffer: u64) {}
+    /// Sees the buffer at title address `buffer` left stale by a refused
+    /// dispatch of compute `program` (`None`: none bound, or a list call
+    /// replay never saw), refused as `why`: a host may log what stales a
+    /// buffer (docs/shader-draw-form.md §12.4 step 16).
+    fn staled(&mut self, _buffer: u64, _program: Option<usize>, _why: Unresolved) {}
     /// Reads the three u32 group counts at title address `at`, on the
     /// CPU: when `after_work`, only once the work it made so far has run
     /// (compute replay plan C6). By default it reads nothing and refuses
@@ -1419,7 +1429,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
             let mark = recording.marked_before(index);
             let marked = mark.is_some();
             if marked && !unrecorded {
-                unrecorded_work(&mut stale.buffers);
+                unrecorded_work(&mut stale.buffers, host);
                 unrecorded = true;
             }
             match command {
@@ -1579,7 +1589,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                     // A buffer opened after the mark may be written by
                     // another call the list did not record.
                     if marked {
-                        unrecorded_work(&mut stale.buffers);
+                        unrecorded_work(&mut stale.buffers, host);
                     }
                 }
                 Command::LostBarrier => {
@@ -1599,7 +1609,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
         // A mark after the last command.
         let end = recording.commands().len();
         if !unrecorded && recording.marked_before(end).is_some() {
-            unrecorded_work(&mut stale.buffers);
+            unrecorded_work(&mut stale.buffers, host);
         }
     }
     executed
@@ -1607,13 +1617,16 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
 
 /// Counts in `written` the work of a list call that was not recorded, at
 /// its mark: it may have been a dispatch, and replay made none of it, so
-/// every buffer open there is stale (compute replay plan §3.3).
+/// every buffer open there is stale (compute replay plan §3.3); each one
+/// it leaves stale is shown to `host`.
 // shortcut: a call left unmarked by ANACONDA_LIST_UNMARKED is recorded
 // nowhere, so the buffers open across it stay fresh (each such call is
 // counted `Hatch::ListCallUnmarked`); the gap goes with the switch, which
 // step 3 of its plan deletes.
-fn unrecorded_work(written: &mut Written) {
-    written.dispatched(false);
+fn unrecorded_work(written: &mut Written, host: &mut dyn Host) {
+    for buffer in written.refused(&Writes::Unknown) {
+        host.staled(buffer, None, Unresolved::Marked);
+    }
 }
 
 /// Hands `host` the dispatch of `groups` at command `index` of `recording`
@@ -1649,7 +1662,7 @@ fn dispatch(
             executed.dispatches_made += 1;
             let indirect = matches!(groups, Groups::Indirect { .. });
             executed.dispatches_indirect_assumed += u64::from(indirect);
-            written.dispatched(true);
+            written.made();
         }
         Err(why) => {
             let done = (written, executed);
@@ -1701,8 +1714,9 @@ fn decode_dispatch<'a>(
 
 /// Shows `host` the dispatch of `groups` at command `index` of
 /// `recording`, with the state `bound` holds there, then counts it refused
-/// as `why` in `executed`, and in `written` (every buffer open for it is
-/// left stale). A marked dispatch is
+/// as `why` in `executed`, and in `written` (each open buffer it may have
+/// written is left stale, [`refused_writes`], and shown to `host`). A
+/// marked dispatch is
 /// shown too: the work after an unserved call is what the evidence needs.
 fn refuse_dispatch(
     (recording, index): (&Recording, usize),
@@ -1720,7 +1734,38 @@ fn refuse_dispatch(
         index,
     });
     executed.dispatches_refused.add(why);
-    written.dispatched(false);
+    let program = bound.compute.map(|compute| compute.program);
+    for buffer in written.refused(&refused_writes((recording, index), bound, why)) {
+        host.staled(buffer, program, why);
+    }
+}
+
+/// What the dispatch at command `index` of `recording`, refused as `why`
+/// under the state `bound` holds, may have written
+/// (docs/shader-draw-form.md §12.4 step 16): unknown after a mark, under
+/// no program or one whose rows may reach a descriptor the queue does not
+/// read, or when a table bound for it was not read; else the buffers its
+/// tables' writable views overlap, in part for a group-shared program.
+fn refused_writes(
+    (recording, index): (&Recording, usize),
+    bound: &Bound,
+    why: Unresolved,
+) -> Writes {
+    let Some(compute) = bound.compute.filter(|c| c.writes_named) else {
+        return Writes::Unknown;
+    };
+    let tables = recording.dispatch_tables(index);
+    let named = tables.and_then(|tables| {
+        let read_whole = tables.len() == bound.compute_tables.len();
+        let writes = tables.iter().map(|table| table.writes.as_deref());
+        let writes: Option<Vec<&[u64]>> = writes.collect();
+        writes.filter(|_| read_whole).map(|writes| writes.concat())
+    });
+    match (why, named) {
+        (Unresolved::Marked, _) | (_, None) => Writes::Unknown,
+        (_, Some(named)) if compute.form == ComputeForm::GroupShared => Writes::Partly(named),
+        (_, Some(named)) => Writes::Named(named),
+    }
 }
 
 /// The mesh draw of `groups` the host made with the state `bound` holds in
@@ -1796,9 +1841,10 @@ fn indirect_counts(
 ) -> Result<Option<[u32; 3]>, Unresolved> {
     let argument = recording.argument(index);
     let counts = argument.ok_or(names.not_read).and_then(|argument| {
-        let after_work = match written.freshness(&argument) {
+        let freshness = written.freshness(&argument);
+        let after_work = match freshness {
             Freshness::Cpu => false,
-            Freshness::Fresh => true,
+            Freshness::Fresh | Freshness::Partial => true,
             Freshness::Stale => return Err(names.stale),
             Freshness::Unordered => return Err(names.unordered),
         };
@@ -1811,6 +1857,8 @@ fn indirect_counts(
             }
         }
         let counts = read.counts.ok_or(names.not_read)?;
+        // The read goes ahead, past a writer replay did not make.
+        executed.partial_writer_reads += u64::from(freshness == Freshness::Partial);
         if counts.contains(&0) {
             empty(names.kind, argument.at, after_work, host, executed);
             Ok(None)
@@ -2473,6 +2521,9 @@ mod tests {
         /// The command index of each refused indirect mesh dispatch it
         /// would log under `mesh_slots`.
         mesh_logged: Vec<usize>,
+        /// Each buffer it was shown left stale, with the program and
+        /// reason that left it so.
+        staled: Vec<(u64, Option<usize>, Unresolved)>,
     }
 
     impl Host for Fake {
@@ -2568,6 +2619,10 @@ mod tests {
 
         fn unshown_mesh_indirect(&mut self, buffer: u64) {
             self.mesh_slots.take_buffer(buffer);
+        }
+
+        fn staled(&mut self, buffer: u64, program: Option<usize>, why: Unresolved) {
+            self.staled.push((buffer, program, why));
         }
     }
 
@@ -3633,7 +3688,11 @@ mod tests {
 
     /// A bind of compute program `program` of `form`.
     fn compute_of(program: usize, form: ComputeForm) -> Command {
-        Command::ComputePipeline(super::super::ComputePipeline { program, form })
+        Command::ComputePipeline(super::super::ComputePipeline {
+            program,
+            form,
+            writes_named: false,
+        })
     }
 
     /// A launch map of the runs `sources`, each `(first SGPR, kind)`.
@@ -3689,7 +3748,7 @@ mod tests {
 
     #[test]
     fn a_dispatch_hands_the_host_the_tables_read_for_it_and_no_other() {
-        use super::super::table::TableRead;
+        use super::super::table::{TableRead, WriteTargets};
         let mut r = Recording::new();
         r.push(compute(5));
         r.push(Command::ComputeRootTable {
@@ -3698,7 +3757,7 @@ mod tests {
         });
         r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
         r.push(Command::Dispatch { x: 2, y: 1, z: 1 });
-        let read = |handle| TableRead::of(0, handle, Some(&[0; 256]), None);
+        let read = |handle| TableRead::of(0, handle, Some(&[0; 256]), &WriteTargets::new(), false);
         // Command 1 is not a dispatch: its read is no dispatch's.
         r.set_dispatch_tables(vec![(1, vec![read(0x80)]), (2, vec![read(0x40)])]);
         let mut host = Fake::default();
@@ -3904,6 +3963,7 @@ mod tests {
             index: 1,
             handle: 0xabc0,
             descriptors: None,
+            writes: None,
         };
         r.set_dispatch_tables(vec![(1, vec![unread])]);
         let mut host = Fake::default();
@@ -4595,6 +4655,7 @@ mod tests {
             index: 1,
             handle: 0xabc0,
             descriptors: None,
+            writes: None,
         };
         r.set_dispatch_tables(vec![(at, vec![unread])]);
         let mesh = MeshIndirectRefused {
@@ -4929,6 +4990,152 @@ mod tests {
         let unordered = Unresolved::ComputeIndirectGpuWritten;
         assert_eq!(executed.dispatches_refused.of(unordered), 1);
         assert_eq!(executed.dispatches_refused.of(why), 0);
+    }
+
+    /// Another buffer open beside [`COMPUTE_BUFFER`] in
+    /// [`written_through_tables`].
+    const OTHER_BUFFER: u64 = 0xdbb0_8000;
+
+    /// A list whose first dispatch, under `writer` (program 1), is made
+    /// or refused while [`COMPUTE_BUFFER`] and [`OTHER_BUFFER`] are open,
+    /// with its one root table read as holding writable views of `writes`
+    /// (`None`: not read), and whose second, of program 2, reads its counts
+    /// in [`COMPUTE_BUFFER`] once both are closed.
+    fn written_through_tables(writer: Command, writes: Option<Vec<u64>>) -> Recording {
+        written_through(writer, writes, 1)
+    }
+
+    /// [`written_through_tables`] with `tables` root tables bound for the
+    /// writer, only the first read.
+    fn written_through(writer: Command, writes: Option<Vec<u64>>, tables: u32) -> Recording {
+        let mut r = Recording::new();
+        r.push(writer);
+        for index in 0..tables {
+            r.push(Command::ComputeRootTable {
+                index,
+                handle: 0xabc0,
+            });
+        }
+        let open = [COMPUTE_BUFFER, OTHER_BUFFER].map(|b| access(b, 0, 0x10));
+        push_buffer_barrier(&mut r, &open);
+        let dispatch = r.commands().len();
+        r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        let closed = [COMPUTE_BUFFER, OTHER_BUFFER].map(|b| access(b, 0x10, 0x200));
+        push_buffer_barrier(&mut r, &closed);
+        r.push(compute(2));
+        push_compute_indirect(&mut r, Writer::Barrier);
+        let table = super::super::table::TableRead {
+            index: 0,
+            handle: 0xabc0,
+            descriptors: None,
+            writes,
+        };
+        r.set_dispatch_tables(vec![(dispatch, vec![table])]);
+        r
+    }
+
+    /// A bind of program 1 in `form`, whose rows name only descriptors the
+    /// queue reads.
+    fn named_writer(form: ComputeForm) -> Command {
+        Command::ComputePipeline(super::super::ComputePipeline {
+            program: 1,
+            form,
+            writes_named: true,
+        })
+    }
+
+    #[test]
+    fn a_refused_dispatch_stales_only_the_open_buffers_its_tables_name() {
+        let undescribed = named_writer(ComputeForm::Undescribed);
+        let why = Unresolved::ComputeUndescribed;
+        // It names the other buffer: the argument's is read fresh.
+        let r = written_through_tables(undescribed, Some(vec![OTHER_BUFFER]));
+        let mut host = making([3, 1, 1]);
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(host.reads, [(COMPUTE_AT, true)]);
+        assert_eq!(executed.dispatches_made, 1);
+        assert_eq!(host.staled, [(OTHER_BUFFER, Some(1), why)]);
+        // It names the argument's buffer: stale, never read.
+        let r = written_through_tables(undescribed, Some(vec![COMPUTE_BUFFER]));
+        let mut host = making([3, 1, 1]);
+        let executed = replay(&[&r], &mut host);
+        assert!(host.reads.is_empty());
+        let stale = Unresolved::ComputeIndirectStale;
+        assert_eq!(executed.dispatches_refused.of(stale), 1);
+        assert_eq!(host.staled, [(COMPUTE_BUFFER, Some(1), why)]);
+        // It names none: both stay fresh.
+        let r = written_through_tables(undescribed, Some(Vec::new()));
+        let mut host = making([3, 1, 1]);
+        replay(&[&r], &mut host);
+        assert_eq!(host.reads, [(COMPUTE_AT, true)]);
+        assert!(host.staled.is_empty());
+    }
+
+    #[test]
+    fn a_refused_dispatch_whose_writes_are_unknown_stales_every_open_buffer() {
+        let both = vec![(COMPUTE_BUFFER, Some(1)), (OTHER_BUFFER, Some(1))];
+        let cases = [
+            // Its table was not read.
+            (named_writer(ComputeForm::Undescribed), None),
+            // Its rows may reach a descriptor past the ones read.
+            (
+                compute_of(1, ComputeForm::Undescribed),
+                Some(vec![OTHER_BUFFER]),
+            ),
+        ];
+        for (writer, writes) in cases {
+            let r = written_through_tables(writer, writes);
+            let mut host = making([3, 1, 1]);
+            let executed = replay(&[&r], &mut host);
+            assert!(host.reads.is_empty(), "{writer:?}");
+            let stale = Unresolved::ComputeIndirectStale;
+            assert_eq!(executed.dispatches_refused.of(stale), 1);
+            let staled: Vec<_> = host.staled.iter().map(|&(b, p, _)| (b, p)).collect();
+            assert_eq!(staled, both);
+        }
+        // A second table bound for it, not read.
+        let r = written_through(
+            named_writer(ComputeForm::Undescribed),
+            Some(vec![OTHER_BUFFER]),
+            2,
+        );
+        let mut host = making([3, 1, 1]);
+        replay(&[&r], &mut host);
+        assert!(host.reads.is_empty(), "two tables bound, one read");
+        assert_eq!(host.staled.len(), 2);
+    }
+
+    #[test]
+    fn a_refused_group_shared_writer_leaves_its_buffer_fresh_and_counts_each_read() {
+        let shared = named_writer(ComputeForm::GroupShared);
+        let r = written_through_tables(shared, Some(vec![COMPUTE_BUFFER]));
+        let mut host = making([3, 1, 1]);
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(host.reads, [(COMPUTE_AT, true)], "read as fresh");
+        assert_eq!(executed.dispatches_made, 1);
+        assert_eq!(executed.partial_writer_reads, 1);
+        assert!(host.staled.is_empty(), "a partial writer stales nothing");
+        assert_eq!(executed.host_failed().partial_writer_reads, 1);
+        // Naming the other buffer: no partial read.
+        let r = written_through_tables(shared, Some(vec![OTHER_BUFFER]));
+        let executed = replay(&[&r], &mut making([3, 1, 1]));
+        assert_eq!(executed.partial_writer_reads, 0);
+        // Its writes unknown: as any refused dispatch's.
+        let r = written_through_tables(shared, None);
+        let executed = replay(&[&r], &mut making([3, 1, 1]));
+        let stale = Unresolved::ComputeIndirectStale;
+        assert_eq!(executed.dispatches_refused.of(stale), 1);
+        assert_eq!(executed.partial_writer_reads, 0);
+    }
+
+    #[test]
+    fn work_a_list_did_not_record_shows_the_buffers_it_stales() {
+        let mut r = Recording::new();
+        push_buffer_barrier(&mut r, &[access(COMPUTE_BUFFER, 0, 0x10)]);
+        r.mark(0x1a);
+        let mut host = Fake::default();
+        replay(&[&r], &mut host);
+        assert_eq!(host.staled, [(COMPUTE_BUFFER, None, Unresolved::Marked)]);
     }
 
     #[test]

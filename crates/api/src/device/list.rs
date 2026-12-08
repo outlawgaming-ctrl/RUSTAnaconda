@@ -1882,6 +1882,7 @@ mod tests {
         let program = anaconda_memory::list::ComputePipeline {
             program: 3,
             form: anaconda_memory::list::ComputeForm::GroupShared,
+            writes_named: false,
         };
         let [numbered, unread] = [Some(program), None].map(|program| Pipeline {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
