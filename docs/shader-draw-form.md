@@ -4552,3 +4552,101 @@ compute, and drawn from what the waves exported.
     argument still stale, the work whose view covers its bytes: the
     producer to serve. A run with the switch set compares frames if the
     cull output looks wrong.
+
+48. Built, a named table slot whose buffer lies in no held commit is
+    passed over with no region, not refused (after a run in which
+    programs were refused `Memory`, "no region holds", for slots whose
+    V# names a few records at an odd base above 4 GiB in no commit the
+    host holds, while neighbouring slots held bare small integers: more
+    likely a packed index than a buffer the program reads on the path it
+    takes; that is an inference, the run does not say). **The rule:**
+    after `dispatch_buffers`, `without_unheld` splits the named buffers,
+    host records and title-written V#s alike: one is passed over when
+    `Held::region_of` finds its **first byte** in no held commit (no
+    host allocation tracked as GPU-visible; nothing is said of the
+    bytes after) and its base has a high half other than 0. Otherwise
+    nothing changes. An unheld base with a high half of 0 keeps the
+    `Memory` refusal: the wave widens its low half against the given
+    regions and could be served another region's bytes. One held lock
+    serves every lookup and is let go before any region is opened; no
+    pass over the program, nothing on `compute_entry` or a description
+    path. **Why it is safe:** with no region for the slot, a program
+    that never reads it gives what the console gives; one that does
+    reads or writes outside its regions, `PLACE_NOT_GIVEN`, so the wave
+    stops, counted `ShaderStopped`, and the dispatch's writes go stale:
+    the fallback step 41 uses for `NotBuffer` slots past eight. An
+    offset from an unheld base that lands truly inside a given region
+    reads that region's own bytes at their true address, as the console
+    does. Replay's write tracking (`writes_named`) does not use the
+    resolver's buffer list, so no staling rule changes. **Not used to
+    decide:** whether the title can read the pages (readable but unheld
+    is CPU-only memory, or a commit the host failed to track, already
+    counted `GpuMemoryNotTracked`; either way the access stops), and
+    the descriptor's shape or the base's alignment (no guess). The view
+    heap and the tables are not named buffers and keep their refusals.
+    A commit freed between the lookup and the open is still refused
+    `NotHeld`; one made in between is passed over for that dispatch
+    only. **Counted:** `Hatch::SlotInNoCommitPassedOver`, once per
+    passed-over slot of a made dispatch (`ComputeArguments::
+    slots_passed_over`, the recorder, `Executed::slots_in_no_commit`,
+    zeroed on a host failure, `count_hatches`); removed when a run shows
+    what those slots hold and they are either given memory or shown
+    never to be read. A hatch although step 41's pass-over has none:
+    here the slot decodes as a buffer with bytes, and the host gives it
+    no memory. **Switch:** `ANACONDA_UNHELD_SLOT_REFUSED`, a compare
+    flag off by default, deleted in step 5: 1 refuses as before.
+    **Evidence:** each program's first made dispatch that passes a slot
+    over logs the slots once, each with its span and whether the title
+    can read its pages; passed-over buffers get no readback.
+
+    **A buffer that runs past the commit at its start stays refused**
+    (`Straddles`; a run showed a buffer of many megabytes whose first
+    byte lay in a 64 KiB commit). A held region is one host allocation,
+    and a heap is opened over one whole allocation; a wave region is one
+    buffer at one root UAV, so two allocations cannot be one region.
+    `XMemMapPhysicalPages` maps each run of consecutive page numbers as
+    one view, so one allocation, however long; `XMemMapPhysicalPagesScatter`
+    maps one 64 KiB page per view, so each page is its own allocation
+    and its own held region, even when its neighbours are adjacent and
+    consecutive in one section. The 64 KiB commit is therefore likely a
+    scattered page, with other one-page views after it (an inference).
+    Options looked at: (1) coalesce in `map_scatter`, mapping adjacent
+    addresses backed by consecutive pages of one section as one view, so
+    the run is one allocation and one region with no resolve change:
+    the real fix, a later step, as it needs per-run bookkeeping, unmapping
+    or renumbering one page out of a run (closing its GPU heap and
+    mapping the rest again) on the title's thread with heaps open over
+    it, and it helps only if the pages really are consecutive; (2) a
+    region for each page: hundreds for one buffer, no; (3) a host copy
+    of the span: against §2.1, megabytes copied both ways a dispatch,
+    no; (4) give the first commit only and let reads past it stop: safe,
+    but a program handed so large a buffer reads past its first page, so
+    it buys made-and-stopped for refused at a GPU cost; not built.
+    **Evidence for (1):** a dumped program's step 41 lines gain one:
+    `straddling spans [...]`, each span that starts in a held commit and
+    runs past it, walked by `covering` from commit end to commit end (at
+    most `COVERING_COMMITS_MOST`), with how many commits, their
+    shortest and longest, and contiguous to its end or the first byte
+    in none. Owed: the api-side count of scatter slots that are adjacent
+    with consecutive pages of one section, outside this step.
+
+    Not measured: dispatches that were refused are now made, so more
+    GPU work, more regions opened (opening makes a commit resident),
+    perhaps more execute splits, and no survey for them (the refusal
+    that asked for it is gone). `anaconda-measure` before and after is
+    owed from the next run, with `SlotInNoCommitPassedOver`, `Memory`
+    refusals, `ShaderStopped`, dispatches made and splits. Expected:
+    such programs move from `Memory` to made, to their next refusal
+    (`PastMost`, a straddle), or to made and stopped if they read the
+    slot, which their stop names then say.
+
+    Proof: compiled and unit tested (a buffer in a held commit kept, one
+    in none above 4 GiB passed over, one in none below it kept, order
+    kept, the high-half guard seen failing without it; three buffers
+    filling the most regions plus an unheld one given their regions once
+    split, refused `Open` without the split; the hatch's count and its
+    zeroing on a host failure; the said-once key; the switch's default
+    and registry kind; `covering` through two adjacent commits, to a
+    gap, and stopped at its cap; the straddling line naming only spans
+    past their first commit), and clippy-clean for a Windows target.
+    Not run on WARP, not run in the game.
