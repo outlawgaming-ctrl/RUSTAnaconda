@@ -19,6 +19,7 @@ use anaconda_memory::{
 };
 use anaconda_pipeline::launch::StageMap;
 use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
+use anaconda_shader::container::compute_entry_wide;
 use anaconda_shader::{
     fxc_takes, shape_table_entries, tables_in_buffers, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST,
     COMPUTE_STOPS, ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS, IMAGE_REGISTER, MEMORY1_REGISTER,
@@ -693,9 +694,13 @@ pub struct DrawPipelines {
     device: ID3D12Device,
     /// The root signature, or why the device makes no draw pipelines.
     root: Result<ID3D12RootSignature, String>,
-    /// The compute root signature of mesh pipelines' waves, or why the
-    /// device makes no mesh pipelines.
+    /// The compute root signature of mesh pipelines' waves and of compute
+    /// entries of three regions, or why the device makes no mesh
+    /// pipelines.
     compute_root: Result<ID3D12RootSignature, String>,
+    /// The compute root signature of wide compute entries
+    /// ([`COMPUTE_REGIONS`] regions), or why the device has none.
+    compute_root_wide: Result<ID3D12RootSignature, String>,
     /// Each entry compiled, or the compiler's refusal, so a refused entry
     /// many pipelines share is compiled once; or being compiled aside.
     compiled: HashMap<(String, &'static str), Compile>,
@@ -719,6 +724,14 @@ pub struct DrawPipelines {
     compute_states: Shared<ComputeState>,
     /// The urgent mark of each job of `compute_states`, by its slot.
     compute_urgent: Vec<Urgent>,
+    /// Each compute program a dispatch of which wanted more regions than
+    /// its entry has, with its wide entry ([`widen`](DrawPipelines::widen),
+    /// §12.4 step 46). Keyed by program, not by text.
+    // shortcut: two programs of one text each compile their own wide entry; share them through Shared once a run shows such a pair widened.
+    wide: HashMap<usize, Wide>,
+    /// The compute programs marked urgent ([`urgent_compute`](DrawPipelines::urgent_compute)),
+    /// so a wide entry started after the mark is urgent too.
+    urgent_programs: HashSet<usize>,
     /// Compute programs and descriptions whose compile an urgent mark
     /// started, not a dispatch or draw.
     started_by_mark: u64,
@@ -768,6 +781,13 @@ pub struct ComputeFacts {
     /// Whether the owner named it for evidence
     /// (`anaconda_memory::ComputeProgram::dumped`, §12.4 step 41).
     pub dumped: bool,
+    /// The threads of a group its entry was made for
+    /// (`anaconda_memory::ComputeProgram::threads`): its wide entry is made
+    /// for as many (§12.4 step 46).
+    pub threads: usize,
+    /// Its entry's length and whether DXC compiles it, taken before the
+    /// text went to a worker: its wide entry's rank in the compile queue.
+    pub rank: (usize, bool),
 }
 
 /// A compute program's shape tables on the GPU
@@ -829,6 +849,14 @@ impl ShapeTableBuffer {
 const SHAPE_ROW_DWORDS: usize = 2;
 
 impl ComputeFacts {
+    /// The rows and arguments of the program's shape tables in buffers,
+    /// both 0 for none.
+    fn table_counts(&self) -> [usize; 2] {
+        self.tables
+            .as_ref()
+            .map_or([0, 0], ShapeTableBuffer::counts)
+    }
+
     /// The slots of `table_slots` the program never reads a buffer
     /// descriptor from (`anaconda_shader::container::non_buffer_slots`),
     /// passed over whatever they hold: surveyed at the first call, kept
@@ -860,6 +888,14 @@ enum Computed {
 /// A compute entry's pipeline state, or why it has none.
 type ComputeState = Result<ID3D12PipelineState, String>;
 
+/// A compute program's wide entry ([`DrawPipelines::widen`]).
+enum Wide {
+    /// Being lowered, compiled and made on a worker, with its job's mark.
+    Compiling(Receiver<ComputeState>, Urgent),
+    /// Its pipeline state, or none (logged once).
+    Made(Option<ID3D12PipelineState>),
+}
+
 impl DrawPipelines {
     /// None yet, on `device`.
     pub fn new(device: ID3D12Device) -> DrawPipelines {
@@ -876,6 +912,10 @@ impl DrawPipelines {
             Ok(_) => compute_root_signature(&device, COMPUTE_REGIONS_FIRST),
             Err(e) => Err(e.clone()),
         };
+        let compute_root_wide = match &root {
+            Ok(_) => compute_root_signature(&device, COMPUTE_REGIONS),
+            Err(e) => Err(e.clone()),
+        };
         if !shader_model_6(&device) {
             eprintln!(
                 "[graphics] the device has no shader model 6.0: entries compiled by DXC (ANACONDA_DXC_LEAST_BYTES) will get no pipeline"
@@ -885,6 +925,7 @@ impl DrawPipelines {
             device,
             root,
             compute_root,
+            compute_root_wide,
             compiled: HashMap::new(),
             aside: false,
             made: HashMap::new(),
@@ -894,6 +935,8 @@ impl DrawPipelines {
             computes: HashMap::new(),
             compute_states: Shared::new(),
             compute_urgent: Vec::new(),
+            wide: HashMap::new(),
+            urgent_programs: HashSet::new(),
             started_by_mark: 0,
             flagged: 0,
             key_bytes: KeyBytes::default(),
@@ -940,10 +983,16 @@ impl DrawPipelines {
         }
         let new = !self.computes.contains_key(&program);
         let _ = self.compute(program, descriptions);
+        self.urgent_programs.insert(program);
         if let Some(Computed::Aside(slot, _)) = self.computes.get(&program) {
             self.compute_urgent[*slot].set();
             self.flagged += 1;
             self.started_by_mark += u64::from(new);
+        }
+        // A wide entry compiling: the mesh draw may wait on it too.
+        if let Some(Wide::Compiling(_, urgent)) = self.wide.get(&program) {
+            urgent.set();
+            self.flagged += 1;
         }
     }
 
@@ -1135,6 +1184,8 @@ impl DrawPipelines {
                             stop_names: Arc::new([entry.stop_names, Vec::new()]),
                             tables,
                             dumped: entry.dumped,
+                            threads: entry.threads,
+                            rank: (entry.hlsl.len(), goes_to_dxc(&entry.hlsl, PROFILE)),
                         };
                         Computed::Entry(entry.hlsl, Arc::new(facts))
                     }
@@ -1187,8 +1238,8 @@ impl DrawPipelines {
             }
             Computed::Entry(hlsl, facts) => {
                 // Taken before the text moves to the worker.
-                let large = goes_to_dxc(&hlsl, PROFILE);
-                let tables = tables_note(&hlsl, facts.tables.as_ref());
+                let large = facts.rank.1;
+                let tables = tables_note(&hlsl, facts.table_counts());
                 if !self.aside {
                     let code = self
                         .code(&hlsl, PROFILE, true, &mut Vec::new())
@@ -1253,6 +1304,110 @@ impl DrawPipelines {
                 (Computed::Made(Err(())), Err(Unresolved::PipelineNotMade))
             }
         }
+    }
+
+    /// The pipeline of compute program `program`'s wide entry, given
+    /// [`COMPUTE_REGIONS`] regions, over the wide compute root signature
+    /// (docs/shader-draw-form.md §12.4 step 46): for a dispatch refused
+    /// past the regions of the entry [`compute`](DrawPipelines::compute)
+    /// gives. Its first call starts it: lowered from `facts`' dwords
+    /// ([`compute_entry_wide`]), compiled and made on a compile worker,
+    /// urgent if the program was marked, and refused as
+    /// [`Unresolved::PipelineCompiling`] meanwhile; without
+    /// [`compile_aside`](DrawPipelines::compile_aside), made now. Refused
+    /// as [`Unresolved::PipelineNotMade`] when it is not made, logged
+    /// once.
+    pub fn widen(&mut self, program: usize, facts: &ComputeFacts) -> Result<Pipeline, Unresolved> {
+        let root = self
+            .compute_root_wide
+            .clone()
+            .map_err(|_| Unresolved::PipelineNotMade)?;
+        let new = !self.wide.contains_key(&program);
+        if new {
+            eprintln!(
+                "[graphics] compute program {program}: a dispatch wants more than {COMPUTE_REGIONS_FIRST} regions; making its {COMPUTE_REGIONS}-region entry"
+            );
+            let (dwords, threads, counts) =
+                (facts.program.clone(), facts.threads, facts.table_counts());
+            let lowered = move || {
+                let started = Instant::now();
+                let text = compute_entry_wide(&dwords, threads);
+                eprintln!(
+                    "[graphics] compute program {program}: {COMPUTE_REGIONS}-region entry lowered in {} ms",
+                    started.elapsed().as_millis()
+                );
+                text
+            };
+            let wide = if self.aside {
+                let (device, root) = (self.device.clone(), root.clone());
+                let state = move |code, hlsl: &str, worker: &Worker| {
+                    let (large, tables) = (goes_to_dxc(hlsl, PROFILE), tables_note(hlsl, counts));
+                    compute_state(&device, &root, program, code, large, &tables, Some(worker))
+                };
+                let text = move || lowered().map(Arc::from);
+                let (done, _, urgent) =
+                    aside_made(text, facts.rank, PROFILE, Class::Compute, state);
+                if self.urgent_programs.contains(&program) {
+                    urgent.set();
+                    self.flagged += 1;
+                }
+                Wide::Compiling(done, urgent)
+            } else {
+                let state = lowered().and_then(|hlsl| {
+                    let large = goes_to_dxc(&hlsl, PROFILE);
+                    let code = self.code(&hlsl, PROFILE, true, &mut Vec::new());
+                    let code = code.expect("waited for");
+                    let tables = tables_note(&hlsl, counts);
+                    compute_state(&self.device, &root, program, code, large, &tables, None)
+                });
+                self.wide_made(program, state)
+            };
+            self.wide.insert(program, wide);
+        }
+        match self.wide_if_made(program, facts) {
+            // Made now, in line: this dispatch waited for it.
+            Some(pipeline) => Ok(Pipeline {
+                waited: new && !self.aside,
+                ..pipeline
+            }),
+            None => match self.wide.get(&program) {
+                Some(Wide::Compiling(..)) => Err(Unresolved::PipelineCompiling),
+                _ => Err(Unresolved::PipelineNotMade),
+            },
+        }
+    }
+
+    /// The pipeline of compute program `program`'s wide entry once made
+    /// ([`widen`](DrawPipelines::widen)), with `facts`' shape tables, which
+    /// do not depend on the regions; None before, while it compiles or if
+    /// it was not made. Never starts it.
+    pub fn wide_if_made(&mut self, program: usize, facts: &ComputeFacts) -> Option<Pipeline> {
+        let root = self.compute_root_wide.clone().ok()?;
+        if let Some(Wide::Compiling(done, _)) = self.wide.get(&program) {
+            let state = match done.try_recv() {
+                Ok(state) => state,
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => Err("the compile worker stopped".into()),
+            };
+            let made = self.wide_made(program, state);
+            self.wide.insert(program, made);
+        }
+        match self.wide.get(&program)? {
+            Wide::Made(Some(state)) => Some(compute_pipeline_of(state, root, false, facts)),
+            _ => None,
+        }
+    }
+
+    /// What compute program `program`'s wide entry comes to from its
+    /// pipeline `state`, a refusal logged.
+    fn wide_made(&mut self, program: usize, state: ComputeState) -> Wide {
+        Wide::Made(
+            state
+                .map_err(|e| {
+                    self.not_made(program, &format!("its {COMPUTE_REGIONS}-region entry: {e}"))
+                })
+                .ok(),
+        )
     }
 
     /// What description `description`'s pipeline says of its draws, once
@@ -1472,12 +1627,12 @@ fn compute_state(
 }
 
 /// What a compute entry's tables are, for the line of a refused pipeline:
-/// the rows and arguments of `tables`, its shape tables in buffers, if
-/// any, and the entries its first line counts ([`shape_table_entries`])
-/// less those, which a driver may hold as constant arrays: the static
-/// shape tables or the instructions' own.
-fn tables_note(hlsl: &str, tables: Option<&ShapeTableBuffer>) -> String {
-    let [rows, args] = tables.map_or([0, 0], ShapeTableBuffer::counts);
+/// the rows and arguments of its shape tables in buffers (`tables`, both
+/// 0 for none, [`ShapeTableBuffer::counts`]), and the entries its first
+/// line counts ([`shape_table_entries`]) less those, which a driver may
+/// hold as constant arrays: the static shape tables or the instructions'
+/// own.
+fn tables_note(hlsl: &str, [rows, args]: [usize; 2]) -> String {
     let left = shape_table_entries(hlsl).saturating_sub(rows + args);
     format!("tables: {rows} rows and {args} args in buffers, {left} static entries")
 }
@@ -1648,6 +1803,24 @@ fn aside<T: Send + 'static>(
     class: Class,
     then: impl FnOnce(Code, &Worker) -> T + Send + 'static,
 ) -> (Receiver<T>, JobOver, Urgent) {
+    // The rank matches the compile.
+    let rank = (hlsl.len(), goes_to_dxc(&hlsl, profile));
+    let then = move |code, _: &str, worker: &Worker| then(code, worker);
+    aside_made(move || Ok(hlsl), rank, profile, class, then)
+}
+
+/// As [`aside`], for an entry whose text the worker makes first with
+/// `text`, ranked in the queue by `rank`, a text's length and whether DXC
+/// compiles it: a wide compute entry, lowered off the replay thread
+/// (docs/shader-draw-form.md §12.4 step 46). `then` is also given the
+/// text, empty when `text` failed; that failure is the code's error.
+fn aside_made<T: Send + 'static>(
+    text: impl FnOnce() -> Result<Arc<str>, String> + Send + 'static,
+    (length, dxc): (usize, bool),
+    profile: &'static str,
+    class: Class,
+    then: impl FnOnce(Code, &str, &Worker) -> T + Send + 'static,
+) -> (Receiver<T>, JobOver, Urgent) {
     let jobs = JOBS.get_or_init(|| {
         let queued = Queued {
             jobs: CompileQueue::new(),
@@ -1682,15 +1855,15 @@ fn aside<T: Send + 'static>(
         }
         jobs
     });
-    // The rank matches the compile.
-    let dxc = goes_to_dxc(&hlsl, profile);
-    let length = hlsl.len();
     let (done, answer, over) = reply();
     let urgent = Urgent::default();
     // The pipelines may be gone: nothing waits then.
     let job: Job = Box::new(move |worker| {
-        let code = compiled(&hlsl, profile, Some(worker));
-        done.send(then(code, worker))
+        let (code, hlsl) = match text() {
+            Ok(hlsl) => (compiled(&hlsl, profile, Some(worker)), hlsl),
+            Err(e) => (Err(e), Arc::from("")),
+        };
+        done.send(then(code, &hlsl, worker))
     });
     let (queue, queued) = &**jobs;
     // With no worker live (none started, or all stopped) `done` is

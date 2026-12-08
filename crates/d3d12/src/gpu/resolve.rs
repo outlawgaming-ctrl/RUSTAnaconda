@@ -86,9 +86,17 @@
 //!   start ([`heap_region`], docs/shader-draw-form.md §12.4 step 43;
 //!   `Memory` when it cannot be opened or its low half would read the
 //!   first region at addresses not its own), the regions of the named buffers those do not hold,
-//!   up to `COMPUTE_REGIONS` in all ([`dispatch_regions`]; `Memory` past
-//!   them; a named buffer in no held commit, based at or above 4 GiB, is
-//!   passed over with none, [`without_unheld`], step 48), one launch block for each of its passes
+//!   up to `COMPUTE_REGIONS_FIRST` in all, the regions of the program's
+//!   entry ([`dispatch_regions`]; a named buffer in no held commit, based
+//!   at or above 4 GiB, is passed over with none, [`without_unheld`],
+//!   step 48). A dispatch refused past them after the
+//!   slot survey starts the program's wide entry
+//!   ([`DrawPipelines::widen`], §12.4 step 46), lowered and compiled on a
+//!   compile worker, and is refused `PipelineCompiling` until it is made,
+//!   `Memory` if it is not; once made, a dispatch is given up to
+//!   `COMPUTE_REGIONS` and runs on the wide entry when it is given more
+//!   than three, else on the default one (`Memory` past them), then one
+//!   launch block for each of its passes
 //!   ([`compute_passes`], [`compute_pass_launch`]), the shared `waves`
 //!   buffer and a piece of the stop ring, read as a draw's is.
 
@@ -112,7 +120,7 @@ use anaconda_memory::list::resolve::{
     image_address, launch_sgprs, made_line, memory_address, mesh_passes, mesh_work,
     named_slots_line, named_view_heap, placeholder, probe_line, region_refusal, regions_wanted,
     regions_wanted_line, resource_description, stops_reached, straddling_line, table_address,
-    table_shadowed, target_refusal, vertex_line, wanted_addresses, waves_bytes,
+    table_shadowed, target_refusal, vertex_line, wanted_addresses, wants_wider, waves_bytes,
     with_non_buffer_slots, without_unheld, DescriptorRefusal, DrawFacts, GivenRegion, OpenedFor,
     ProbedImage, RegionsRefusal, SlotBuffer, WantedFor, COMPUTE_GROUPS_PER_PASS,
     MESH_GROUPS_PER_PASS,
@@ -127,7 +135,8 @@ use anaconda_memory::list::{IndexBuffer, PlanChanged};
 use anaconda_memory::Descriptions;
 use anaconda_pipeline::launch::{SourceKind, SGPR_FILE};
 use anaconda_shader::{
-    compute_pass_launch, draw_launch, mesh_pass_launch, ImageSite, Region, COMPUTE_REGIONS_FIRST,
+    compute_pass_launch, draw_launch, mesh_pass_launch, ImageSite, Region, COMPUTE_REGIONS,
+    COMPUTE_REGIONS_FIRST,
 };
 use anaconda_texture::Description;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -675,6 +684,18 @@ impl DrawResolver {
             }
         };
         self.inner.lock().unwrap().log_once(line);
+    }
+
+    /// Logs compute program `program`'s dispatch refused `Memory` for
+    /// `why`, the first time it is refused for that reason.
+    fn memory_refused_once(&self, program: usize, why: RegionRefusal) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(line) = inner
+            .said
+            .first(Said::Memory(program, why), Said::to_string)
+        {
+            eprintln!("[graphics] resolve: {line}");
+        }
     }
 
     /// Logs, the first time a dumped compute program's dispatch is taken,
@@ -1408,14 +1429,22 @@ impl Resolve for DrawResolver {
         })?;
         let named_heap = named_view_heap(launch, dispatch);
         let refuse_unheld = self.inner.lock().unwrap().refuse_unheld;
+        // The program's wide entry once made: its dispatches may be given
+        // up to COMPUTE_REGIONS regions (§12.4 step 46).
+        let wide = self.draws.lock().unwrap().wide_if_made(program, &facts);
+        let most = match wide {
+            Some(_) => COMPUTE_REGIONS,
+            None => COMPUTE_REGIONS_FIRST,
+        };
         // Buffers, then regions for them; a step refused is why the
-        // dispatch is refused.
+        // dispatch is refused. A refusal of regions says whether a wider
+        // entry would lift it.
         enum Refused {
             Descriptor(DescriptorRefusal),
             Table(RegionRefusal),
-            Regions(RegionRefusal),
+            Regions(RegionRefusal, bool),
         }
-        let attempt = |non_buffer: &[(u8, u16)]| {
+        let attempt = |most: usize, non_buffer: &[(u8, u16)]| {
             let buffers = dispatch_buffers(&facts.table_slots, non_buffer, dispatch)
                 .map_err(Refused::Descriptor)?;
             // One held lock for every lookup, let go before any region is
@@ -1458,11 +1487,14 @@ impl Resolve for DrawResolver {
             let given = dispatch_regions(
                 given,
                 &buffers,
-                COMPUTE_REGIONS_FIRST,
+                most,
                 |at| self.writable_region(at),
                 |r| (r.base, r.len),
             )
-            .map_err(|refusal| Refused::Regions(regions_refusal(refusal)))?;
+            .map_err(|refusal| {
+                let wider = wants_wider(&refusal, most, COMPUTE_REGIONS);
+                Refused::Regions(regions_refusal(refusal), wider)
+            })?;
             Ok((buffers, address, given, passed_over))
         };
         // The slots read as no buffer lift a slot read that holds no buffer
@@ -1471,26 +1503,45 @@ impl Resolve for DrawResolver {
         let liftable = |refused: &Refused| match refused {
             Refused::Descriptor(refusal) => refusal.raw.is_some(),
             Refused::Table(_) => false,
-            Refused::Regions(_) => true,
+            Refused::Regions(..) => true,
         };
-        let made = with_non_buffer_slots(
-            facts.surveyed.get().map(Vec::as_slice),
-            || {
-                // Once a program (`surveyed`), so each survey's cost is a
-                // line of the run.
-                let started = Instant::now();
-                let slots = facts.non_buffer_slots();
-                eprintln!(
-                    "[graphics] resolve: compute program {program}: surveyed in {:?} for slots read as no buffer: {slots:?}",
-                    started.elapsed()
-                );
-                slots
-            },
-            liftable,
-            attempt,
-        );
+        let made_with = |most: usize| {
+            with_non_buffer_slots(
+                facts.surveyed.get().map(Vec::as_slice),
+                || {
+                    // Once a program (`surveyed`), so each survey's cost is a
+                    // line of the run.
+                    let started = Instant::now();
+                    let slots = facts.non_buffer_slots();
+                    eprintln!(
+                        "[graphics] resolve: compute program {program}: surveyed in {:?} for slots read as no buffer: {slots:?}",
+                        started.elapsed()
+                    );
+                    slots
+                },
+                liftable,
+                |non_buffer| attempt(most, non_buffer),
+            )
+        };
+        let mut made = made_with(most);
         if facts.dumped {
             self.tables_wanted_once(program, &facts, dispatch);
+        }
+        // Past the default entry's regions after the survey: its wide
+        // entry is made (aside, on a compile worker) and used once made.
+        let mut wide = wide;
+        if let Err(Refused::Regions(why, true)) = made {
+            self.memory_refused_once(program, why);
+            let widened = self.draws.lock().unwrap().widen(program, &facts);
+            match widened {
+                Ok(pipeline) => {
+                    wide = Some(pipeline);
+                    made = made_with(COMPUTE_REGIONS);
+                }
+                // Not made: refused as before, its PastMost line said.
+                Err(Unresolved::PipelineNotMade) => return Err(Unresolved::Memory),
+                Err(why) => return Err(why),
+            }
         }
         let (buffers, address, given, passed_over) = made.map_err(|refused| match refused {
             Refused::Descriptor(refusal) => {
@@ -1504,26 +1555,27 @@ impl Resolve for DrawResolver {
                 }
                 Unresolved::ComputeDescriptor
             }
-            // The line is made only the first time the program is refused
-            // for this reason.
-            Refused::Table(why) | Refused::Regions(why) => {
-                let mut inner = self.inner.lock().unwrap();
-                if let Some(line) = inner
-                    .said
-                    .first(Said::Memory(program, why), Said::to_string)
-                {
-                    eprintln!("[graphics] resolve: {line}");
-                }
+            Refused::Table(why) | Refused::Regions(why, _) => {
+                self.memory_refused_once(program, why);
                 Unresolved::Memory
             }
         })?;
         let (base, len) = (given[0].region.base, given[0].region.len);
-        let regions: [Region; COMPUTE_REGIONS_FIRST] = std::array::from_fn(|n| {
-            given.get(n).map_or(Region::NONE, |g| Region {
-                base: g.region.base,
-                dwords: g.region.dwords,
+        // A dispatch that fits in three regions runs on the default entry,
+        // also once the wide one is made.
+        let (pipeline, count) = match wide {
+            Some(wide) if given.len() > COMPUTE_REGIONS_FIRST => (wide, COMPUTE_REGIONS),
+            _ => (pipeline, COMPUTE_REGIONS_FIRST),
+        };
+        debug_assert!(given.len() <= count, "regions past the entry's");
+        let regions: Vec<Region> = (0..count)
+            .map(|n| {
+                given.get(n).map_or(Region::NONE, |g| Region {
+                    base: g.region.base,
+                    dwords: g.region.dwords,
+                })
             })
-        });
+            .collect();
         let groups = dispatch.groups[0];
         let mut inner = self.inner.lock().unwrap();
         // Made before any ring space is taken: it is what can fail. A
@@ -1647,7 +1699,7 @@ impl Resolve for DrawResolver {
             region,
             memory,
             more: opened.collect(),
-            regions: COMPUTE_REGIONS_FIRST,
+            regions: count,
             waves,
             stops,
             passes,

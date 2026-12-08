@@ -526,11 +526,10 @@ pub struct ComputeArguments {
     pub memory: u64,
     /// The regions after the first, holding the buffers the program's
     /// table slots name that the ones before do not (compute replay plan
-    /// D; `anaconda_memory::list::resolve::dispatch_regions`), at most
-    /// one fewer than `anaconda_shader::COMPUTE_REGIONS`: each the buffer
-    /// placed over it, in the common state outside the dispatch, and its
-    /// GPU address, bound in order at the roots after the first in
-    /// [`COMPUTE_WRITABLE_MEMORY_ROOTS`]. Fewer than `regions`.
+    /// D; `anaconda_memory::list::resolve::dispatch_regions`), fewer than
+    /// `regions`: each the buffer placed over it, in the common state
+    /// outside the dispatch, and its GPU address, bound in order at the
+    /// roots after the first in [`COMPUTE_WRITABLE_MEMORY_ROOTS`].
     pub more: Vec<(ID3D12Resource, u64)>,
     /// The regions the pipeline's entry is given
     /// (`anaconda_shader::Lowered::memory_regions`): three, or eight for a
