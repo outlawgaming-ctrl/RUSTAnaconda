@@ -61,6 +61,7 @@ use anaconda_memory::list::barrier::{
     GROUP_RECORDS_AT, LAYOUT_AT, RESOURCE_AT, SUBRESOURCES_AT, SYNC_AT, TEXTURE_BARRIER_BYTES,
     TEXTURE_GROUP,
 };
+use anaconda_memory::list::indirect::FirstStalings;
 use anaconda_memory::list::replay::{
     passed_log_mark, refuse_all, replay, ArgumentRead, Barrier, Bindings, Clear, ComputeDispatch,
     DepthStencilClear, Dispatch, Draw, Executed, FirstDispatches, FirstMeshIndirects, Frame, Host,
@@ -670,6 +671,8 @@ pub struct Replayer {
     /// Host lists split so far in the run
     /// ([`Recorder::split_before_writing`]).
     list_splits: u64,
+    /// How many times each buffer was logged as left stale.
+    stalings_logged: FirstStalings,
 }
 
 impl Replayer {
@@ -692,6 +695,7 @@ impl Replayer {
             indirect_refused: Tally::default(),
             empty_logged: BTreeSet::new(),
             list_splits: 0,
+            stalings_logged: FirstStalings::default(),
         })
     }
 
@@ -725,6 +729,7 @@ impl Replayer {
             mesh_indirects_logged: &mut self.mesh_indirects_logged,
             indirect_refused: &mut self.indirect_refused,
             empty_logged: &mut self.empty_logged,
+            stalings_logged: &mut self.stalings_logged,
             submitted: None,
             unwaited: Vec::new(),
             splits: 0,
@@ -776,7 +781,9 @@ impl Replayer {
                 // wrote is stale for the next execute's reads.
                 let stopped: Vec<bool> =
                     unwaited.iter().map(|&s| self.resolve.stopped(s)).collect();
-                self.stale.stops_read(&stopped);
+                for (buffer, program) in self.stale.stops_read(&stopped) {
+                    log_staling(&mut self.stalings_logged, buffer, program, None);
+                }
                 Executed {
                     stops_reached: self.resolve.ran(),
                     ..executed
@@ -1109,6 +1116,9 @@ struct Recorder<'a> {
     /// The kinds of indirect dispatch whose first count of 0 was logged,
     /// across the replayer's executes.
     empty_logged: &'a mut BTreeSet<IndirectKind>,
+    /// How many times each buffer was logged as left stale, across the
+    /// replayer's executes.
+    stalings_logged: &'a mut FirstStalings,
     /// The fence value of the last list this execute submitted before its
     /// end ([`Recorder::submit_open`]).
     submitted: Option<u64>,
@@ -1351,6 +1361,24 @@ fn index_format(format: IndexFormat) -> DXGI_FORMAT {
     }
 }
 
+/// Logs `buffer` left stale by compute `program` (`None`: none, or a list
+/// call replay never saw), refused as `why` (`None`: made, and a wave of
+/// it stopped), the first time that writer stales it, for its first
+/// writers ([`FirstStalings`]): what still stales an indirect argument's
+/// buffer (docs/shader-draw-form.md §12.4 step 18).
+fn log_staling(
+    logged: &mut FirstStalings,
+    buffer: u64,
+    program: Option<usize>,
+    why: Option<Unresolved>,
+) {
+    if logged.take(buffer, (program, why)) {
+        let program = program.map_or("none".to_string(), |p| p.to_string());
+        let why = why.map_or("stopped".to_string(), |why| format!("{why:?}"));
+        eprintln!("[graphics] replay: buffer at {buffer:#x} staled by program {program} ({why})");
+    }
+}
+
 impl Host for Recorder<'_> {
     fn draw(&mut self, draw: &Draw) -> Result<Made, Unresolved> {
         let made = self.draw_on_host(draw);
@@ -1456,6 +1484,12 @@ impl Host for Recorder<'_> {
         if self.mesh_indirects_logged.take(mesh) {
             eprintln!("[graphics] replay: {mesh}");
         }
+    }
+
+    /// Logs each buffer's first distinct writers that leave it stale
+    /// ([`log_staling`]).
+    fn staled(&mut self, buffer: u64, program: Option<usize>, why: Option<Unresolved>) {
+        log_staling(self.stalings_logged, buffer, program, why);
     }
 
     /// Takes the log slot the queue took for an indirect mesh dispatch

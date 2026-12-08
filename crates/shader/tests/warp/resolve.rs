@@ -38,7 +38,7 @@ use anaconda_memory::list::barrier::{BufferEntry, ACCESS_UNORDERED_ACCESS};
 use anaconda_memory::list::indirect::{Argument, Writer};
 use anaconda_memory::list::replay::{Executed, Unresolved};
 use anaconda_memory::list::resolve::{FetchFacts, FetchInput, COMPUTE_GROUPS_PER_PASS};
-use anaconda_memory::list::table::{TableRead, TABLE_READ_BYTES};
+use anaconda_memory::list::table::{TableRead, WriteTargets, TABLE_READ_BYTES};
 use anaconda_memory::list::target::fixture::{bound_render_target, render_target_entry, SIDE};
 use anaconda_memory::list::view::fixture::{unordered_desc, R32_TYPELESS, UNORDERED_RAW};
 use anaconda_memory::list::view::{BufferView, DESCRIPTOR_BYTES};
@@ -1016,6 +1016,7 @@ fn count_list(table: Option<u64>, groups: [u32; 3]) -> Recording {
     r.push(Command::ComputePipeline(recorded::ComputePipeline {
         program: 0,
         form: recorded::ComputeForm::Waves,
+        writes: anaconda_memory::list::ProgramWrites::Unknown,
     }));
     r.push(Command::ComputeRootSignature(1));
     if let Some(handle) = table {
@@ -1433,6 +1434,7 @@ fn store_list(table: u64) -> Recording {
     r.push(Command::ComputePipeline(recorded::ComputePipeline {
         program: 0,
         form: recorded::ComputeForm::Waves,
+        writes: anaconda_memory::list::ProgramWrites::Unknown,
     }));
     r.push(Command::ComputeRootSignature(1));
     r.push(Command::ComputeRootTable {
@@ -1448,7 +1450,7 @@ fn store_list(table: u64) -> Recording {
     });
     let bytes = dwords_at(table, TABLE_READ_BYTES as usize);
     let bytes: Vec<u8> = bytes.iter().flat_map(|d| d.to_le_bytes()).collect();
-    let read = TableRead::of(0, table, Some(&bytes), None);
+    let read = TableRead::of(0, table, Some(&bytes), &WriteTargets::new(), false);
     let index = r.commands().len() - 1;
     r.set_dispatch_tables(vec![(index, vec![read])]);
     r

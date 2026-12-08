@@ -233,6 +233,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "With ANACONDA_DRAW_RESOLVE, the number of made draws to probe: for the first made draw of each of the first that many descriptions, log one line on its targets (format, size), the blend state its host pipeline sets and, for a draw that samples, the T# base, the host texture it bound and whether a made draw wrote it; then copy five texels (centre and quarters) of each target and of the sampled texture right after the draw and log their raw bytes. Evidence only: what is drawn does not change. 0: off.",
     },
     Switch {
+        name: "ANACONDA_PARTIAL_WRITERS",
+        kind: Kind::Hatch { delete_in_step: 5 },
+        default: Default::Text(""),
+        doc: "Comma-separated compute program numbers (as the '[shader] compute program N' lines name them) the owner accepts as partial writers: a refused dispatch of one leaves the buffers its tables' writable views name fresh, not stale, and each indirect argument a writable view reaches later read from one counts Hatch::ComputePartialWriter (docs/shader-draw-form.md §12.4 step 18). Only a program whose writes its tables name is taken. Empty: every refused writer stales what it names. Deleted with the group form, compute replay plan C8 (LDS replay).",
+    },
+    Switch {
         name: "ANACONDA_LIST_UNMARKED",
         kind: Kind::Hatch { delete_in_step: 3 },
         default: Default::Text(""),

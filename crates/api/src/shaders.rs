@@ -33,6 +33,7 @@
 use anaconda_measure::Hatch;
 use anaconda_memory::list as recorded;
 use anaconda_memory::list::resolve::{FetchFacts, FetchInput};
+use anaconda_memory::list::table::TABLE_READ_BYTES;
 use anaconda_memory::list::PlanChanged;
 use anaconda_memory::{ComputeProgram, Descriptions, DrawPipeline, MeshPipeline};
 use anaconda_native::with_run;
@@ -43,9 +44,9 @@ use anaconda_pipeline::{
     MOST_SEMANTIC_BYTES, TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE,
 };
 use anaconda_shader::container::{
-    compute_entry, compute_launch_line, compute_line, compute_rows_line, draw_line, mesh_entry,
-    pixel_entry, report, vertex_entry, ComputeEntry, ComputeNotMade, DrawEntry, InputLayout,
-    VertexInputs,
+    compute_entry, compute_launch_line, compute_line, compute_rows_line, compute_writes_named,
+    draw_line, mesh_entry, pixel_entry, report, vertex_entry, ComputeEntry, ComputeNotMade,
+    DrawEntry, InputLayout, VertexInputs,
 };
 use anaconda_shader::input::{
     format_shape, highest_component, plan, Fetch, InputRecord, InputRefusal,
@@ -1341,8 +1342,10 @@ fn program_number(programs: &mut BTreeMap<Vec<u8>, usize>, code: &[u8]) -> (usiz
     (number, true)
 }
 
-/// What each compute program's entry is ([`compute_form`]), by its number.
-static COMPUTE_FORMS: Mutex<BTreeMap<usize, recorded::ComputeForm>> = Mutex::new(BTreeMap::new());
+/// What each compute program's entry is, and whether its writes are named
+/// by its tables ([`compute_form`]), by its number.
+static COMPUTE_FORMS: Mutex<BTreeMap<usize, recorded::ComputePipeline>> =
+    Mutex::new(BTreeMap::new());
 
 /// Each made compute entry ([`compute_form`]) the host has not taken yet
 /// ([`Described::compute`]), by its program's number.
@@ -1461,8 +1464,10 @@ static COMPUTE_TALLY: Mutex<ComputeTally> = Mutex::new(ComputeTally::new());
 /// `ANACONDA_SHADER_SURVEY` (compute replay plan E). Past the first
 /// programs both lines are kept to the made ones and the dumped ones, and
 /// a tally is logged instead ([`ComputeTally`]); a dumped program's raw
-/// rows are logged too (plan D).
-fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputeForm, Vec<String>) {
+/// rows are logged too (plan D). The pipeline returned says too what a
+/// refused dispatch of it may write ([`program_writes`],
+/// docs/shader-draw-form.md §12.4 step 18).
+fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputePipeline, Vec<String>) {
     first_seen_unlocked(&COMPUTE_FORMS, program, |&program| {
         let entry = compute_entry(code);
         let line = format!("compute program {program}: {}", compute_line(&entry));
@@ -1494,7 +1499,47 @@ fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputeForm, Vec<Stri
             ));
         }
         lines.extend(tally);
-        (form, lines)
+        let writes = program_writes(
+            compute_writes_named(code, TABLE_READ_BYTES),
+            partial_writers().contains(&program),
+        );
+        let pipeline = recorded::ComputePipeline {
+            program,
+            form,
+            writes,
+        };
+        (pipeline, lines)
+    })
+}
+
+/// What a refused dispatch of a program may write: what its tables name
+/// when `named`, in part when the owner `accepted` it as a partial writer
+/// (`ANACONDA_PARTIAL_WRITERS`); else not known.
+fn program_writes(named: bool, accepted: bool) -> recorded::ProgramWrites {
+    match (named, accepted) {
+        (false, _) => recorded::ProgramWrites::Unknown,
+        (true, false) => recorded::ProgramWrites::Named,
+        (true, true) => recorded::ProgramWrites::Partly,
+    }
+}
+
+/// Switch naming the compute programs the owner accepts as partial
+/// writers.
+const PARTIAL_WRITERS_SWITCH: &str = "ANACONDA_PARTIAL_WRITERS";
+
+/// The compute programs [`PARTIAL_WRITERS_SWITCH`] names, read once. A
+/// value that does not parse is logged and names none.
+fn partial_writers() -> &'static BTreeSet<usize> {
+    static PARTIAL: OnceLock<BTreeSet<usize>> = OnceLock::new();
+    PARTIAL.get_or_init(|| {
+        let Ok(switches) = anaconda_switch::Switches::from_env() else {
+            return BTreeSet::new();
+        };
+        let text = switches.text(PARTIAL_WRITERS_SWITCH).unwrap_or("");
+        anaconda_switch::numbers(PARTIAL_WRITERS_SWITCH, text).unwrap_or_else(|e| {
+            eprintln!("[shader] {e}; no compute program is a partial writer");
+            BTreeSet::new()
+        })
     })
 }
 
@@ -1564,7 +1609,7 @@ pub(crate) fn of_compute(description: &[u8]) -> (String, Option<recorded::Comput
         number
     });
     let form = program.zip(code.as_deref());
-    let form = form.map(|(program, code)| (program, compute_form(program, code)));
+    let form = form.map(|(program, code)| compute_form(program, code));
     let (line, first) = of_read(Stage::Compute, address, len, code);
     // shortcut: the caller logs the one line it is given, so the first-seen
     // lines go out here under the caller's tag; return them all and print
@@ -1576,11 +1621,11 @@ pub(crate) fn of_compute(description: &[u8]) -> (String, Option<recorded::Comput
     if let Some(program) = program {
         eprintln!("[shader] compute program {program}: {len:#x} bytes at {address:#x}");
     }
-    let compute = form.map(|(program, (form, first))| {
+    let compute = form.map(|(pipeline, first)| {
         for line in first {
             eprintln!("[shader] {line}");
         }
-        if form != recorded::ComputeForm::Waves {
+        if pipeline.form != recorded::ComputeForm::Waves {
             // As a draw pipeline whose entries are not made: counted only
             // where the run's GPU makes pipelines.
             with_run(|r| {
@@ -1589,7 +1634,7 @@ pub(crate) fn of_compute(description: &[u8]) -> (String, Option<recorded::Comput
                 }
             });
         }
-        recorded::ComputePipeline { program, form }
+        pipeline
     });
     (line, compute)
 }
@@ -2409,11 +2454,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_program_is_a_partial_writer_only_when_accepted_and_its_writes_named() {
+        use recorded::ProgramWrites::{Named, Partly, Unknown};
+        assert_eq!(program_writes(false, false), Unknown);
+        assert_eq!(program_writes(false, true), Unknown, "not named");
+        assert_eq!(program_writes(true, false), Named);
+        assert_eq!(program_writes(true, true), Partly);
+    }
+
+    #[test]
     fn a_compute_program_s_first_lines_say_its_entry_and_its_launch() {
         // A number no other test gives, so this test sees the first lines.
         let program = usize::MAX - 0xe;
-        let (form, lines) = compute_form(program, b"DXBC");
-        assert_eq!(form, recorded::ComputeForm::Undescribed);
+        let (pipeline, lines) = compute_form(program, b"DXBC");
+        assert_eq!(pipeline.form, recorded::ComputeForm::Undescribed);
+        assert_eq!(
+            pipeline.writes,
+            recorded::ProgramWrites::Unknown,
+            "its rows were not read"
+        );
         assert_eq!(lines.len(), 2, "{lines:?}");
         let entry = format!("compute program {program}: compute entry undescribed: not read: ");
         assert!(lines[0].starts_with(&entry), "{lines:?}");

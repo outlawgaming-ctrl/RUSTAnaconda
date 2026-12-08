@@ -752,46 +752,19 @@ pub(crate) fn image_sources(
     let state = states.get(&at).ok_or(DESCRIPTOR_NOT_TRACED)?;
     let tuple = |first: usize, count: usize| state.sgprs.get(first..first + count);
     let t = tuple(texture, T_DWORDS).ok_or(DESCRIPTOR_NOT_TRACED)?;
-    // The address is checked below, whatever the pass calls it: a base of
+    // The address is checked here, whatever the pass calls it: a base of
     // a launch SGPR with the next or with a high half of 0 (uniform to the
     // pass, not static), and no offset register.
-    let Some(&Origin::Loaded {
-        site,
-        dword: first,
-        address,
-    }) = t.first()
-    else {
-        return Err(DESCRIPTOR_NOT_TRACED);
-    };
-    let one_run = (first..).zip(t).all(|(dword, origin)| {
-        *origin
-            == Origin::Loaded {
-                site,
-                dword,
-                address,
-            }
-    });
-    let site_at = sites.iter().find(|(_, s)| **s == site).map(|(at, _)| *at);
-    let loaded = site_at.filter(|_| one_run).and_then(|site_at| {
-        let inst = cases.get(&site_at)?.case.inst.as_ref()?;
-        let load = ScalarLoad::of(inst, base_name(inst.info.name)).ok()?;
-        if load.soffset.is_some() {
-            return None;
-        }
-        let base = states
-            .get(&site_at)?
-            .read(inst, inst.operand(Field::Sbase)?);
-        let (sgpr, paired) = match base.as_slice() {
-            [Origin::Launch(low), Origin::Const(0)] => (*low, false),
-            [Origin::Launch(low), Origin::Launch(high)] if *high == low + 1 => (*low, true),
+    let loaded = loaded_whole(cases, &sites, &states, t).and_then(|whole| {
+        let paired = match whole.high {
+            Origin::Const(0) => false,
+            Origin::Launch(high) if high == whole.sgpr + 1 => true,
             _ => return None,
         };
-        let offset = u64::from(load.offset) + first as u64 * DWORD_BYTES;
-        let offset = u32::try_from(offset).ok()?;
         Some(ImageSite {
-            sgpr: u8::try_from(sgpr).ok()?,
+            sgpr: u8::try_from(whole.sgpr).ok()?,
             paired,
-            offset,
+            offset: u32::try_from(whole.offset).ok()?,
         })
     });
     let site = loaded.ok_or(DESCRIPTOR_NOT_TRACED)?;
@@ -805,6 +778,118 @@ pub(crate) fn image_sources(
         .collect();
     let words = words.try_into().map_err(|_| SAMPLER_SOURCE)?;
     Ok((site, words))
+}
+
+/// Where a descriptor was loaded whole ([`loaded_whole`]): off the launch
+/// SGPR `sgpr`, with `high` the high half of the address, at byte
+/// `offset`.
+struct LoadedWhole {
+    sgpr: usize,
+    high: Origin,
+    offset: u64,
+}
+
+/// Where the descriptor `tuple` was loaded, by `cases`, their `sites` and
+/// the pass's `states`: one scalar load's run of its dwords in order,
+/// with no offset register, whose base's low half is a launch SGPR
+/// unchanged. `None` otherwise.
+fn loaded_whole(
+    cases: &BTreeMap<usize, Reached>,
+    sites: &BTreeMap<usize, usize>,
+    states: &BTreeMap<usize, State>,
+    tuple: &[Origin],
+) -> Option<LoadedWhole> {
+    let Some(&Origin::Loaded {
+        site,
+        dword: first,
+        address,
+    }) = tuple.first()
+    else {
+        return None;
+    };
+    let one_run = (first..).zip(tuple).all(|(dword, origin)| {
+        *origin
+            == Origin::Loaded {
+                site,
+                dword,
+                address,
+            }
+    });
+    if !one_run {
+        return None;
+    }
+    let site_at = sites.iter().find(|(_, s)| **s == site).map(|(at, _)| *at)?;
+    let inst = cases.get(&site_at)?.case.inst.as_ref()?;
+    let load = ScalarLoad::of(inst, base_name(inst.info.name)).ok()?;
+    if load.soffset.is_some() {
+        return None;
+    }
+    let base = states
+        .get(&site_at)?
+        .read(inst, inst.operand(Field::Sbase)?);
+    let [Origin::Launch(sgpr), high] = base.as_slice() else {
+        return None;
+    };
+    Some(LoadedWhole {
+        sgpr: *sgpr,
+        high: high.clone(),
+        offset: u64::from(load.offset) + first as u64 * DWORD_BYTES,
+    })
+}
+
+/// The bytes of a buffer descriptor (V#).
+const V_BYTES: u64 = 4 * DWORD_BYTES;
+
+/// Whether `name`, an instruction of a memory encoding, writes memory: a
+/// store or an atomic.
+fn writes_memory(name: &str) -> bool {
+    name.contains("store") || name.contains("atomic")
+}
+
+/// Whether every write to memory that `cases` (a survey's) can reach goes
+/// through a buffer descriptor loaded whole off one of the launch SGPRs
+/// `tables` (each a descriptor table's address), at a static offset that
+/// ends within the table's first `reach` bytes (docs/shader-draw-form.md
+/// §12.4 step 18): then what the program may write is named by those
+/// bytes. `false` for anything the pass cannot follow: an instruction not
+/// decoded, a jump or call to a register, a path behind a call with no
+/// callee linked, a flat, global or scalar write, or a buffer write
+/// through any other descriptor.
+// shortcut: image writes (MIMG) are taken to write no buffer; a buffer
+// aliased as an image would be missed. Upgrade when an image UAV over
+// title buffer memory is served.
+pub(crate) fn writes_within_tables(
+    cases: &BTreeMap<usize, Reached>,
+    tables: &BTreeSet<usize>,
+    reach: u64,
+) -> bool {
+    let sites = sites_of(cases);
+    let states = flow(cases, &sites);
+    cases.iter().all(|(at, reached)| {
+        let Some(inst) = &reached.case.inst else {
+            return false;
+        };
+        let name = base_name(inst.info.name);
+        let unfollowed = JUMPS.contains(&name)
+            || reached.behind == Behind::Call
+            || reached.case.adds() == Behind::Call;
+        if unfollowed {
+            return false;
+        }
+        match inst.encoding {
+            Encoding::Mubuf | Encoding::Mtbuf if writes_memory(name) => {
+                let descriptor = inst.operand(Field::Srsrc).zip(states.get(at));
+                let whole = descriptor.and_then(|(op, state)| {
+                    loaded_whole(cases, &sites, &states, &state.read(inst, op))
+                });
+                whole.is_some_and(|whole| {
+                    tables.contains(&whole.sgpr) && whole.offset + V_BYTES <= reach
+                })
+            }
+            Encoding::Flat | Encoding::Global | Encoding::Smem => !writes_memory(name),
+            _ => true,
+        }
+    })
 }
 
 /// Runs the pass over `cases`, a survey's.

@@ -42,6 +42,17 @@
 //! `Hatch::MeshIndirectAssumed`: the argument's layout is assumed, and
 //! nothing shows that the title's GPU does not write an unmarked buffer.
 //! Each wait the host took to read one counts `Hatch::IndirectFlush`.
+//! An indirect compute dispatch's argument in a buffer a barrier marked is
+//! taken as GPU-written only where a writable view read from a dispatch's
+//! root table so far overlaps its counts; elsewhere it is the CPU's,
+//! counted `Hatch::ComputeIndirectAssumed` when made
+//! (docs/shader-draw-form.md §12.4 step 18). An indirect mesh dispatch's
+//! argument follows the same rule, counted `Hatch::MeshIndirectAssumed`
+//! (step 19); one read so from a buffer that work whose writes are not
+//! known left stale also counts `Hatch::IndirectUnseenPastUnknown`. Each
+//! argument a writable view reaches, read from a buffer a refused
+//! group-shared dispatch named while open, counts
+//! `Hatch::ComputePartialWriter`.
 //!
 //! The mark for list calls that were not recorded is built
 //! (`Unresolved::Marked`), and so are host pipelines by description
@@ -62,7 +73,7 @@ use anaconda_memory::list::{Command, Recording};
 use anaconda_memory::GpuMemory;
 use anaconda_native::{with_run, RunContext};
 use anaconda_pipeline::root_signature::RootLayout;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, PoisonError};
@@ -130,8 +141,11 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// mesh draw (`MeshLaunchAssumed`), each made dispatch
 /// (`ComputeLaunchAssumed`), each stop reason a made draw or dispatch
 /// reached (`ShaderStopped`), each wait to read an indirect argument
-/// (`IndirectFlush`), and each made indirect dispatch
-/// (`ComputeIndirectAssumed`).
+/// (`IndirectFlush`), each made indirect dispatch
+/// (`ComputeIndirectAssumed`), each argument a writable view reaches read
+/// past a refused group-shared writer (`ComputePartialWriter`), and each
+/// one no view reaches read past work whose writes are not known
+/// (`IndirectUnseenPastUnknown`).
 fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     list::count_dropped(hatches, not_made(executed));
     list::count_unapplied(hatches, executed.barriers_refused.total());
@@ -160,8 +174,9 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         Hatch::MeshLaunchAssumed,
         executed.draws_mesh_launch_assumed,
     );
-    // An indirect count of 0 read from a buffer nothing marked rests on
-    // the same assumption as a made one's.
+    // An indirect count of 0 read at once (from a buffer nothing marked,
+    // or bytes no writable view reaches) rests on the same assumption as a
+    // made one's.
     list::count(
         hatches,
         Hatch::MeshIndirectAssumed,
@@ -179,6 +194,16 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         hatches,
         Hatch::ComputeIndirectAssumed,
         executed.dispatches_indirect_assumed + executed.dispatches_indirect_empty_assumed,
+    );
+    list::count(
+        hatches,
+        Hatch::ComputePartialWriter,
+        executed.partial_writer_reads,
+    );
+    list::count(
+        hatches,
+        Hatch::IndirectUnseenPastUnknown,
+        executed.unseen_past_unknown_reads,
     );
 }
 
@@ -239,6 +264,12 @@ fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Exec
     for recorded in &mut locked {
         read_dispatch_tables(recorded);
     }
+    // After the tables, whose writable views it is checked against.
+    let targets = super::write_targets();
+    for recorded in &mut locked {
+        seen_written(recorded, &targets);
+    }
+    drop(targets);
     let dispatch_indirects = locked
         .iter()
         .flat_map(|r| r.commands())
@@ -307,6 +338,22 @@ fn find_arguments(recording: &mut Recording) {
     recording.set_arguments(found);
 }
 
+/// Takes each indirect compute and mesh dispatch's argument in
+/// `recording` as `targets` shows its GPU writes it
+/// ([`WriteTargets::seen_argument`], docs/shader-draw-form.md §12.4 steps
+/// 18 and 19): a barrier's mark only where a writable view read so far
+/// overlaps its counts. An argument read before its writer's tables were
+/// read is taken as the CPU's; the assumed hatches of both kinds count
+/// that risk.
+fn seen_written(recording: &mut Recording, targets: &WriteTargets) {
+    let found = recording.indirects().filter_map(|(index, _, _)| {
+        let argument = recording.argument(index)?;
+        Some((index, targets.seen_argument(argument)))
+    });
+    let found = found.collect();
+    recording.set_arguments(found);
+}
+
 /// How many dispatches of each compute program had their tables read, so
 /// that the reads match the dispatches the replayer logs
 /// ([`FirstDispatches`], the same cap in the same order).
@@ -334,7 +381,11 @@ static ROOT_SIGNATURES_SAID: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 /// The tables of every dispatch, direct or indirect, of a program whose
 /// entry was made are read too, once each with the logged ones: the host
 /// binds the buffers its program's slots name from them (compute replay
-/// plan D).
+/// plan D). So are those of every other dispatch not after a mark: what a
+/// refused one may write is named by its tables' writable views, each
+/// kept in the write targets for the run (docs/shader-draw-form.md §12.4
+/// step 18). A table read for several dispatches of the execute's list is
+/// read from title memory once.
 fn read_dispatch_tables(recording: &mut Recording) {
     let wanted = {
         let mut first = TABLES_READ.lock().unwrap_or_else(PoisonError::into_inner);
@@ -351,30 +402,53 @@ fn read_dispatch_tables(recording: &mut Recording) {
             list::log_program_dispatch_argument(dispatch.program, arguments, offset);
         }
     }
-    let targets = super::write_targets();
+    let wanted = wanted.by_command();
+    // Each distinct table's bytes, copied once through `pages` before the
+    // write targets are locked: other threads mark buffers while title
+    // memory is read.
     let mut pages = TitlePages::default();
-    let read = wanted
-        .by_command()
-        .into_iter()
-        .map(|(index, wanted)| (index, read_tables(wanted, &targets, &mut pages)))
+    let bytes: BTreeMap<u64, Option<TableBytes>> = wanted
+        .values()
+        .flat_map(|wanted| wanted.tables.values())
+        .map(|&handle| (handle, pages.read(handle)))
         .collect();
+    let mut targets = super::write_targets();
+    let mut held = BTreeMap::new();
+    let read: Vec<_> = wanted
+        .into_iter()
+        .map(|(index, wanted)| (index, read_tables(wanted, &bytes, &mut held, &targets)))
+        .collect();
+    held.values()
+        .for_each(|table| targets.add_writable_views(table));
     drop(targets);
     recording.set_dispatch_tables(read);
 }
 
-/// Each of `wanted`'s tables, by root parameter index and handle, copied
-/// once from title memory now, through `pages`; checked against
-/// `targets` when the read is logged. A table on a page not readable is
+/// A root table's first bytes, as the queue reads them.
+type TableBytes = [u8; TABLE_READ_BYTES as usize];
+
+/// Each of `wanted`'s tables, by root parameter index and handle, from the
+/// `bytes` copied of its handle, unless `held` holds it from an earlier
+/// dispatch of the same list; each read is kept in `held`. Checked against
+/// `targets` when the read is logged, and what a dispatch may write
+/// through it named from them always. A table on a page not readable is
 /// unread.
+// shortcut: each dispatch gets its own copy of its tables' reads; share
+// them (an index into the list's reads) if a measure shows the copies
+// cost.
 fn read_tables(
     wanted: TablesToRead,
+    bytes: &BTreeMap<u64, Option<TableBytes>>,
+    held: &mut BTreeMap<(u32, u64, bool), TableRead>,
     targets: &WriteTargets,
-    pages: &mut TitlePages,
 ) -> Vec<TableRead> {
-    let targets = wanted.logged.then_some(targets);
+    let logged = wanted.logged;
     let read = wanted.tables.into_iter().map(|(table, handle)| {
-        let bytes = pages.read::<{ TABLE_READ_BYTES as usize }>(handle);
-        TableRead::of(table, handle, bytes.as_ref().map(|b| &b[..]), targets)
+        let read = held.entry((table, handle, logged)).or_insert_with(|| {
+            let bytes = bytes.get(&handle).and_then(Option::as_ref);
+            TableRead::of(table, handle, bytes.map(|b| &b[..]), targets, logged)
+        });
+        read.clone()
     });
     read.collect()
 }
@@ -657,7 +731,9 @@ mod tests {
 
     #[test]
     fn an_execute_finds_each_indirect_argument_with_its_buffer_s_mark() {
-        let held = [5u32, 1, 1];
+        // Leaked: the run-wide write targets keep a view over it, so no
+        // other test may be handed its address.
+        let held: &'static [u32; 3] = Box::leak(Box::new([5, 1, 1]));
         let at = held.as_ptr() as u64;
         let arguments = argument_buffer(at);
         let mesh = |offset| Command::DispatchMeshIndirect {
@@ -688,7 +764,29 @@ mod tests {
             .mark_gpu_written(super::super::WrittenBy::Barrier);
         let gpu = Fake::default();
         hand_over(&gpu, &[l], &HatchTally::new());
-        assert_eq!(gpu.arguments.lock().unwrap()[1], found(Writer::Barrier));
+        let marked = [found(Writer::Unseen), found(Writer::Unseen), None];
+        assert_eq!(
+            *gpu.arguments.lock().unwrap(),
+            marked,
+            "mesh and compute alike: no writable view read reaches them"
+        );
+        // A writable view over its counts, read from a table: the mark
+        // holds for it too.
+        let view = anaconda_memory::list::view::BufferView {
+            address: at,
+            elements: 3,
+            stride: 4,
+            format_code: 0,
+            writable: true,
+        };
+        let mut targets = super::super::write_targets();
+        let read = TableRead::of(0, 0, Some(&view.descriptor()), &targets, true);
+        targets.add_writable_views(&read);
+        drop(targets);
+        let gpu = Fake::default();
+        hand_over(&gpu, &[l], &HatchTally::new());
+        let seen = [found(Writer::Barrier), found(Writer::Barrier), None];
+        assert_eq!(*gpu.arguments.lock().unwrap(), seen);
     }
 
     #[test]
@@ -724,6 +822,7 @@ mod tests {
             Command::ComputePipeline(ComputePipeline {
                 program,
                 form: ComputeForm::Waves,
+                writes: anaconda_memory::list::ProgramWrites::Unknown,
             }),
             Command::ComputeRootTable { index: 2, handle },
             Command::Dispatch { x: 1, y: 1, z: 1 },
@@ -746,7 +845,8 @@ mod tests {
         );
         // Past the program's cap a dispatch of a program whose entry was
         // made is still read, for the buffers its slots name; one whose
-        // entry was not made is not.
+        // entry was not made is too, for what it may write; one after a
+        // mark is not.
         for _ in 1..anaconda_memory::list::replay::DISPATCHES_LOGGED_EACH {
             hand_over(&Fake::default(), &[list(&commands)], &HatchTally::new());
         }
@@ -770,9 +870,18 @@ mod tests {
         unmade[0] = Command::ComputePipeline(ComputePipeline {
             program,
             form: ComputeForm::Undescribed,
+            writes: anaconda_memory::list::ProgramWrites::Unknown,
         });
         let gpu = Fake::default();
         hand_over(&gpu, &[list(&unmade)], &HatchTally::new());
+        assert_eq!(gpu.dispatch_tables.lock().unwrap()[0], Some(unlogged));
+        let marked = list(&[]);
+        marked.recording().mark(0x1a);
+        for command in unmade {
+            marked.recording().push(command);
+        }
+        let gpu = Fake::default();
+        hand_over(&gpu, &[marked], &HatchTally::new());
         assert_eq!(*gpu.dispatch_tables.lock().unwrap(), [None]);
     }
 
@@ -786,6 +895,7 @@ mod tests {
             Command::ComputePipeline(ComputePipeline {
                 program,
                 form: ComputeForm::Waves,
+                writes: anaconda_memory::list::ProgramWrites::Unknown,
             }),
             Command::ComputeRootTable { index: 1, handle },
             Command::Dispatch { x: 1, y: 1, z: 1 },
@@ -793,7 +903,10 @@ mod tests {
         let gpu = Fake::default();
         hand_over(&gpu, &[list(&commands)], &HatchTally::new());
         let read = gpu.dispatch_tables.lock().unwrap()[0].clone().unwrap();
-        assert_eq!(read, [TableRead::of(1, handle, None, None)]);
+        assert_eq!(
+            read,
+            [TableRead::of(1, handle, None, &WriteTargets::new(), false)]
+        );
         assert_eq!(read[0].to_string(), "1 at 0x10: unread");
     }
 
@@ -964,6 +1077,8 @@ mod tests {
             indirect_empty: 5,
             mesh_indirect_empty_assumed: 2,
             dispatches_indirect_empty_assumed: 3,
+            partial_writer_reads: 4,
+            unseen_past_unknown_reads: 6,
             ..Executed::default()
         };
         executed.draws_refused.add(Unresolved::Memory);
@@ -979,6 +1094,8 @@ mod tests {
         assert_eq!(hatches.get(Hatch::ShaderStopped), 2);
         assert_eq!(hatches.get(Hatch::IndirectFlush), 2);
         assert_eq!(hatches.get(Hatch::ComputeIndirectAssumed), 1 + 3);
+        assert_eq!(hatches.get(Hatch::ComputePartialWriter), 4);
+        assert_eq!(hatches.get(Hatch::IndirectUnseenPastUnknown), 6);
         assert_eq!(
             hatches.get(Hatch::DrawDropped),
             1,

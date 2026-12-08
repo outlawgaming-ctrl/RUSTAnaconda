@@ -281,7 +281,12 @@ pub enum Hatch {
     /// executed, as three u32 x, y, z, with nothing showing the title's GPU
     /// does not write them. Counted once per such draw, and once per
     /// indirect mesh dispatch skipped for a count of 0 read from a buffer
-    /// nothing marked GPU-written (compute replay plan C6). Removed when
+    /// nothing marked GPU-written (compute replay plan C6). A buffer a
+    /// barrier marked counts as no mark for the bytes of an argument that
+    /// no writable view read from a dispatch's root table overlaps, as for
+    /// `ComputeIndirectAssumed` (docs/shader-draw-form.md §12.4 step 19),
+    /// whatever stales the buffer. Those reads past work whose writes are
+    /// not known are counted again as `IndirectUnseenPastUnknown`. Removed when
     /// GPU-written memory is tracked and compute dispatches are replayed
     /// (docs/design.md §5 step 6).
     MeshIndirectAssumed,
@@ -314,17 +319,50 @@ pub enum Hatch {
     /// is taken to be D3D12's, and nothing shows that the title's GPU does
     /// not write a buffer no barrier or copy marked. Counted once per such
     /// dispatch, and once per indirect dispatch skipped for a count of 0
-    /// read from such a buffer. Removed when a run shows the argument's
-    /// layout and GPU-written memory is tracked whole (docs/design.md §5
-    /// step 6).
+    /// read from such a buffer. A buffer a barrier marked counts as no
+    /// mark for the bytes of an argument that no writable view read from a
+    /// dispatch's root table overlaps (docs/shader-draw-form.md §12.4 step
+    /// 18): nothing shows the title's GPU writes them through a view the
+    /// host never saw. That holds whatever stales the buffer, even work
+    /// whose writes are not known (step 19); those reads are counted again
+    /// as `IndirectUnseenPastUnknown`.
+    /// Removed when a run shows the argument's layout and
+    /// GPU-written memory is tracked whole (docs/design.md §5 step 6).
     ComputeIndirectAssumed,
+    /// An indirect argument read from a buffer that a refused dispatch of a
+    /// compute program the owner accepts as a partial writer
+    /// (`ANACONDA_PARTIAL_WRITERS`: a group-shared cull pass that writes
+    /// only part of what it names) names through a writable view in its
+    /// root tables, refused while the buffer was open
+    /// (docs/shader-draw-form.md §12.4 step 18). The buffer is not left
+    /// stale for it: the read goes ahead with the bytes the made work left.
+    /// Every other refused writer stales what it names. Counted once per
+    /// such read. Removed by the group form, compute replay plan step C8
+    /// (LDS replay). An argument no writable view in its tables reaches
+    /// is read as the CPU's and not counted here
+    /// (`ComputeIndirectAssumed`, `MeshIndirectAssumed`).
+    ComputePartialWriter,
+    /// An indirect argument read as the CPU's because no writable view
+    /// read from a dispatch's root table so far overlaps its bytes, from a
+    /// buffer that work whose writes are not known left stale since it
+    /// was last opened (docs/shader-draw-form.md §12.4 step 19): a mark, a
+    /// refused dispatch whose descriptor slots hold no host record, a
+    /// program that may reach heap descriptors (kind 5), a dispatch whose
+    /// tables were not read whole, a made dispatch whose wave stopped, or
+    /// work before the buffer's first barrier record. That writer may have
+    /// written the argument through a view the host never read, or its
+    /// tables may be read only in a later execute. Counted once per such
+    /// read, made or of a count of 0, on top of `ComputeIndirectAssumed`
+    /// or `MeshIndirectAssumed`. Removed when GPU-written memory is
+    /// tracked whole (docs/design.md §5 step 6).
+    IndirectUnseenPastUnknown,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 43] = [
+    pub const ALL: [Hatch; 45] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -368,6 +406,8 @@ impl Hatch {
         Hatch::ComputeLaunchAssumed,
         Hatch::IndirectFlush,
         Hatch::ComputeIndirectAssumed,
+        Hatch::ComputePartialWriter,
+        Hatch::IndirectUnseenPastUnknown,
     ];
 
     /// The hatch's position in [`Self::ALL`].
