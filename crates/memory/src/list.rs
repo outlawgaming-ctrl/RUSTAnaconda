@@ -19,6 +19,7 @@
 //! and counted until a later PR); the others are not served until their
 //! call site is read (§9.2).
 
+use anaconda_pipeline::launch::{WriteSlots, WRITE_SLOTS_HEAP, WRITE_SLOT_TABLES};
 use anaconda_pipeline::root_signature::Descriptor;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -199,13 +200,15 @@ pub struct ComputePipeline {
     /// reads the heap's first records as it reads a table, and what it
     /// may write is named by them too (§12.4 step 21).
     pub view_heap: bool,
-    /// The slots of its tables, and of the view heap's first records, that
-    /// its buffer stores go through, a bit for each
-    /// (`anaconda_shader::ComputeWrites::slots`): what it may write is
-    /// named by the writable records in those slots only, and only those
-    /// are tested (docs/shader-draw-form.md §12.4 step 33). 0 when its
-    /// writes are not known ([`ProgramWrites::Unknown`]).
-    pub write_slots: u8,
+    /// The slots of each of its tables, and of the view heap's first
+    /// records, that its buffer stores go through, a mask a table by root
+    /// parameter, then the heap's ([`WriteSlots`],
+    /// `anaconda_shader::ComputeWrites::slots`): what it may write is
+    /// named by the writable records in a table's own write slots only,
+    /// and only those are tested (docs/shader-draw-form.md §12.4 steps 33
+    /// and 34). All 0 when its writes are not known
+    /// ([`ProgramWrites::Unknown`]). Read by [`Self::write_slots_of`].
+    pub write_slots: WriteSlots,
     /// Whether its entry gathers from an assumed image, the depth pyramid
     /// (`anaconda_shader::ComputeEntry::depth_assumed`): each made
     /// dispatch of it counts `Hatch::DepthPyramidAssumed` (§12.4 step
@@ -218,6 +221,29 @@ pub struct ComputePipeline {
     /// 32).
     pub past_bound_zero: bool,
 }
+
+impl ComputePipeline {
+    /// The write slots of its table at root parameter `index`
+    /// ([`Self::write_slots`]), the view heap's at
+    /// [`table::VIEW_HEAP_INDEX`]. Every slot for a parameter past those
+    /// kept: a program that stores through one has writes that are not
+    /// known, so this is never asked for it, and every slot is the answer
+    /// that cannot name too little.
+    pub fn write_slots_of(&self, index: u32) -> u8 {
+        if index == table::VIEW_HEAP_INDEX {
+            return self.write_slots[WRITE_SLOTS_HEAP];
+        }
+        let kept = usize::try_from(index)
+            .ok()
+            .filter(|&index| index < WRITE_SLOT_TABLES);
+        kept.map_or(u8::MAX, |index| self.write_slots[index])
+    }
+}
+
+/// Write slots with every slot of every table and of the heap: a test's
+/// writer tested and named through each.
+#[cfg(test)]
+pub(crate) const ALL_WRITE_SLOTS: WriteSlots = [u8::MAX; WRITE_SLOT_TABLES + 1];
 
 /// What a refused dispatch of a compute program may write, by its code
 /// (docs/shader-draw-form.md §12.4 step 18).
@@ -1267,7 +1293,7 @@ mod fixtures {
             form: ComputeForm::Waves,
             writes: crate::list::ProgramWrites::Unknown,
             view_heap: false,
-            write_slots: 0,
+            write_slots: Default::default(),
             depth_assumed: false,
             past_bound_zero: false,
         })
@@ -1306,6 +1332,28 @@ mod tests {
     };
     const TARGET: u64 = 0x100;
     const DEPTH: u64 = 0x200;
+
+    #[test]
+    fn a_compute_pipeline_gives_each_table_its_own_write_slots() {
+        let mut write_slots = WriteSlots::default();
+        write_slots[0] = 0x2;
+        write_slots[WRITE_SLOT_TABLES - 1] = 0x10;
+        write_slots[WRITE_SLOTS_HEAP] = 0x4;
+        let Command::ComputePipeline(pipeline) = compute(1) else {
+            unreachable!("a compute pipeline")
+        };
+        let pipeline = ComputePipeline {
+            write_slots,
+            ..pipeline
+        };
+        assert_eq!(pipeline.write_slots_of(0), 0x2);
+        assert_eq!(pipeline.write_slots_of(1), 0, "no store through it");
+        assert_eq!(pipeline.write_slots_of(WRITE_SLOT_TABLES as u32 - 1), 0x10);
+        assert_eq!(pipeline.write_slots_of(table::VIEW_HEAP_INDEX), 0x4);
+        // Past those kept: every slot, which never names too little.
+        assert_eq!(pipeline.write_slots_of(WRITE_SLOT_TABLES as u32), u8::MAX);
+        assert_eq!(pipeline.write_slots_of(63), u8::MAX);
+    }
 
     fn f32_bytes(values: &[f32]) -> Vec<u8> {
         values.iter().flat_map(|v| v.to_le_bytes()).collect()

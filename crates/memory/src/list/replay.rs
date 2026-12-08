@@ -1928,7 +1928,7 @@ fn writes_named((recording, index): (&Recording, usize), bound: &Bound, unknown:
         let read_whole = tables.len() == wanted;
         let writes = tables
             .iter()
-            .map(|table| table.writes_through(compute.write_slots));
+            .map(|table| table.writes_through(compute.write_slots_of(table.index)));
         let writes: Option<Vec<Vec<u64>>> = writes.collect();
         writes.filter(|_| read_whole).map(|writes| writes.concat())
     });
@@ -2516,7 +2516,7 @@ mod tests {
         MeshGap, Pipeline, RenderTargets, DISPATCH_GROUPS_MAX, VERTEX_BUFFER_VIEW_BYTES,
     };
     use super::*;
-    use anaconda_pipeline::launch::{Source, SourceKind, StageMap};
+    use anaconda_pipeline::launch::{Source, SourceKind, StageMap, WriteSlots};
     use anaconda_pipeline::root_signature::Descriptor;
     use anaconda_pipeline::TOPOLOGY_LINE;
 
@@ -3905,7 +3905,7 @@ mod tests {
             form,
             writes: ProgramWrites::Unknown,
             view_heap: false,
-            write_slots: 0,
+            write_slots: Default::default(),
             depth_assumed: false,
             past_bound_zero: false,
         })
@@ -5485,13 +5485,13 @@ mod tests {
     /// writer, only the first read.
     fn written_through(writer: Command, writes: Option<Vec<u64>>, tables: u32) -> Recording {
         let read = super::super::table::TableRead::naming(0, 0xabc0, writes);
-        written_through_read(writer, read, tables)
+        written_through_read(writer, vec![read], tables)
     }
 
-    /// [`written_through`] with its first table read as `table`.
+    /// [`written_through`] with its first tables read as `reads`.
     fn written_through_read(
         writer: Command,
-        table: super::super::table::TableRead,
+        reads: Vec<super::super::table::TableRead>,
         tables: u32,
     ) -> Recording {
         let mut r = Recording::new();
@@ -5510,7 +5510,7 @@ mod tests {
         push_buffer_barrier(&mut r, &closed);
         r.push(compute(2));
         push_compute_indirect(&mut r, Writer::Barrier);
-        r.set_dispatch_tables(vec![(dispatch, vec![table])]);
+        r.set_dispatch_tables(vec![(dispatch, reads)]);
         r
     }
 
@@ -5521,7 +5521,7 @@ mod tests {
             form,
             writes,
             view_heap: false,
-            write_slots: u8::MAX,
+            write_slots: crate::list::ALL_WRITE_SLOTS,
             depth_assumed: false,
             past_bound_zero: false,
         })
@@ -5611,13 +5611,7 @@ mod tests {
             stop_answers: vec![true],
             ..making([3, 1, 1])
         };
-        let writer = Command::ComputePipeline(super::super::ComputePipeline {
-            write_slots: 1 << STORE_SLOT,
-            ..match named_writer(ComputeForm::Waves) {
-                Command::ComputePipeline(pipeline) => pipeline,
-                _ => unreachable!("a compute pipeline"),
-            }
-        });
+        let writer = slots_writer([(0, 1 << STORE_SLOT)]);
         // A title-written descriptor in `title_slot`, a writable record
         // over the other buffer in the store slot and one over the
         // argument's buffer in slot 0.
@@ -5630,14 +5624,78 @@ mod tests {
         };
         // Outside the store slot: only what the store slot names is stale,
         // and the argument is read.
-        let r = written_through_read(writer, read(TITLE_SLOT), 1);
+        let r = written_through_read(writer, vec![read(TITLE_SLOT)], 1);
         let mut host = stopping();
         let executed = replay(&[&r], &mut host);
         assert_eq!(host.reads, [(COMPUTE_AT, true)]);
         assert_eq!(executed.dispatches_made, 2);
         assert_eq!(host.staled, [(OTHER_BUFFER, Some(1), STOPPED_NAMED)]);
         // In the store slot: not known, so every open buffer.
-        let r = written_through_read(writer, read(STORE_SLOT), 1);
+        let r = written_through_read(writer, vec![read(STORE_SLOT)], 1);
+        let mut host = stopping();
+        let executed = replay(&[&r], &mut host);
+        let stale = Unresolved::ComputeIndirectStale;
+        assert_eq!(executed.dispatches_refused.of(stale), 1);
+        let both = [COMPUTE_BUFFER, OTHER_BUFFER].map(|b| (b, Some(1), STOPPED_UNKNOWN));
+        assert_eq!(host.staled, both);
+    }
+
+    /// A bind of program 1 made, whose writes its tables name, with
+    /// `masks` its write slots (a table's index and its mask) and none
+    /// elsewhere.
+    fn slots_writer(masks: impl IntoIterator<Item = (usize, u8)>) -> Command {
+        let mut write_slots = WriteSlots::default();
+        for (index, mask) in masks {
+            write_slots[index] = mask;
+        }
+        Command::ComputePipeline(super::super::ComputePipeline {
+            write_slots,
+            ..match named_writer(ComputeForm::Waves) {
+                Command::ComputePipeline(pipeline) => pipeline,
+                _ => unreachable!("a compute pipeline"),
+            }
+        })
+    }
+
+    #[test]
+    fn a_stopped_dispatch_tests_and_names_each_table_by_its_own_write_slots() {
+        const SLOT: u8 = 1;
+        let stopping = || Fake {
+            stop_answers: vec![true],
+            ..making([3, 1, 1])
+        };
+        // It stores through slot 1 of table 1 only.
+        let writer = slots_writer([(1, 1 << SLOT)]);
+        // Table `index`'s read: slot 1 holds a title-written descriptor
+        // when `title`, else a writable record over `buffer`.
+        let read = |index: u32, title: bool, buffer| super::super::table::TableRead {
+            index,
+            handle: 0xabc0 + u64::from(index) * 0x100,
+            descriptors: Some(Vec::new()),
+            unknown_slots: if title { 1 << SLOT } else { 0 },
+            slot_writes: if title {
+                Vec::new()
+            } else {
+                vec![(SLOT, buffer)]
+            },
+        };
+        // A title-written descriptor in table 0's slot 1, or a writable
+        // record over the argument's buffer there: neither is table 1's,
+        // so only what table 1's slot 1 names is stale, and the argument
+        // is read. One mask over both tables found table 0's slot unknown.
+        for title in [true, false] {
+            let reads = vec![read(0, title, COMPUTE_BUFFER), read(1, false, OTHER_BUFFER)];
+            let r = written_through_read(writer, reads, 2);
+            let mut host = stopping();
+            let executed = replay(&[&r], &mut host);
+            assert_eq!(host.reads, [(COMPUTE_AT, true)], "{title}");
+            assert_eq!(executed.dispatches_made, 2, "{title}");
+            assert_eq!(host.staled, [(OTHER_BUFFER, Some(1), STOPPED_NAMED)]);
+        }
+        // The title-written descriptor in table 1's slot 1: not known, so
+        // every open buffer.
+        let reads = vec![read(0, false, COMPUTE_BUFFER), read(1, true, OTHER_BUFFER)];
+        let r = written_through_read(writer, reads, 2);
         let mut host = stopping();
         let executed = replay(&[&r], &mut host);
         let stale = Unresolved::ComputeIndirectStale;
@@ -5701,7 +5759,7 @@ mod tests {
             form: ComputeForm::Undescribed,
             writes: ProgramWrites::Named,
             view_heap: true,
-            write_slots: u8::MAX,
+            write_slots: crate::list::ALL_WRITE_SLOTS,
             depth_assumed: false,
             past_bound_zero: false,
         }));
@@ -5824,7 +5882,7 @@ mod tests {
             form: ComputeForm::GroupShared,
             writes: ProgramWrites::PartlyUnknown,
             view_heap: true,
-            write_slots: 0,
+            write_slots: Default::default(),
             depth_assumed: false,
             past_bound_zero: false,
         });

@@ -1163,7 +1163,7 @@ mod tests {
                 form,
                 writes: crate::list::ProgramWrites::Named,
                 view_heap: false,
-                write_slots: u8::MAX,
+                write_slots: crate::list::ALL_WRITE_SLOTS,
                 depth_assumed: false,
                 past_bound_zero: false,
             })
@@ -1200,7 +1200,7 @@ mod tests {
                 form: ComputeForm::Undescribed,
                 writes,
                 view_heap,
-                write_slots: u8::MAX,
+                write_slots: crate::list::ALL_WRITE_SLOTS,
                 depth_assumed: false,
                 past_bound_zero: false,
             })
@@ -1424,7 +1424,7 @@ mod tests {
             form: ComputeForm::Waves,
             writes: crate::list::ProgramWrites::Unknown,
             view_heap: false,
-            write_slots: 0,
+            write_slots: Default::default(),
             depth_assumed: false,
             past_bound_zero: false,
         });
@@ -1466,7 +1466,7 @@ mod tests {
                 form,
                 writes: crate::list::ProgramWrites::Unknown,
                 view_heap: false,
-                write_slots: 0,
+                write_slots: Default::default(),
                 depth_assumed: false,
                 past_bound_zero: false,
             })
@@ -1511,7 +1511,7 @@ mod tests {
             form: ComputeForm::Waves,
             writes: crate::list::ProgramWrites::Unknown,
             view_heap: false,
-            write_slots: 0,
+            write_slots: Default::default(),
             depth_assumed: false,
             past_bound_zero: false,
         });

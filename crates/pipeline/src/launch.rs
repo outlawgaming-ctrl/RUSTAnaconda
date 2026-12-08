@@ -69,6 +69,22 @@ const ONE_SGPR: u32 = 1;
 /// does the shader's provenance pass, which must name the same slots.
 pub const SLOT_DWORDS: u32 = 8;
 
+/// The root parameters a compute program's write slots are kept for, by
+/// index, 0 up to this (docs/shader-draw-form.md §12.4 step 34): its
+/// write slots are one mask a table, these first, then the view heap's
+/// ([`WRITE_SLOTS_HEAP`]). A program that stores through a table of a
+/// later parameter has writes that are not known.
+pub const WRITE_SLOT_TABLES: usize = 7;
+
+/// The index of the view heap's mask among a program's write slots.
+pub const WRITE_SLOTS_HEAP: usize = WRITE_SLOT_TABLES;
+
+/// A compute program's write slots: for each table of a root parameter
+/// below [`WRITE_SLOT_TABLES`], by its index, and for the view heap's
+/// first records at [`WRITE_SLOTS_HEAP`], a mask with a bit for each
+/// slot a buffer store's descriptor is loaded from.
+pub type WriteSlots = [u8; WRITE_SLOT_TABLES + 1];
+
 /// What fills a run of launch SGPRs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SourceKind {

@@ -37,7 +37,7 @@ use anaconda_memory::list::table::TABLE_READ_BYTES;
 use anaconda_memory::list::{MeshGap, PlanChanged};
 use anaconda_memory::{ComputeProgram, Descriptions, DrawPipeline, MeshPipeline};
 use anaconda_native::with_run;
-use anaconda_pipeline::launch::{combined, Launch, LaunchRefusal};
+use anaconda_pipeline::launch::{combined, Launch, LaunchRefusal, WriteSlots};
 use anaconda_pipeline::{
     carried, depth_unnamed, dual_source, host_topology, input_layout_bytes, parse, Blob, Carried,
     InputElement, Stage, Subobject, APPEND_ALIGNED, INPUT_ELEMENT_BYTES, MAX_RENDER_TARGETS,
@@ -1570,9 +1570,11 @@ fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputePipeline, Vec<
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .count(form, named);
+        let code_writes = compute_writes(code, TABLE_READ_BYTES);
         let mut lines = Vec::new();
         if logged {
-            let launch = format!("compute program {program}: {}", compute_launch_line(code));
+            let launch = compute_launch_line(code);
+            let launch = format!("compute program {program}: {launch}, {code_writes}");
             lines.extend([line, launch]);
         }
         if named {
@@ -1582,9 +1584,8 @@ fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputePipeline, Vec<
             ));
         }
         lines.extend(tally);
-        let code_writes = compute_writes(code, TABLE_READ_BYTES);
         let (writes, write_slots) =
-            program_writes(code_writes.slots, partial_writers().contains(&program));
+            program_writes(code_writes.slots.ok(), partial_writers().contains(&program));
         let pipeline = recorded::ComputePipeline {
             program,
             form,
@@ -1602,16 +1603,20 @@ fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputePipeline, Vec<
 /// when `named`, in part when the owner `accepted` it as a partial writer
 /// (`ANACONDA_PARTIAL_WRITERS`); else not known, an accepted one's marked
 /// so, since replay skips its dispatches refused for their group-shared
-/// form (docs/shader-draw-form.md §12.4 step 28). With it the mask of
-/// the table slots it stores through, `slots`, or 0 when not named (step 33).
-fn program_writes(slots: Option<u8>, accepted: bool) -> (recorded::ProgramWrites, u8) {
+/// form (docs/shader-draw-form.md §12.4 step 28). With it the masks of
+/// the table slots it stores through, `slots`, a table each, or all 0
+/// when not named (steps 33 and 34).
+fn program_writes(
+    slots: Option<WriteSlots>,
+    accepted: bool,
+) -> (recorded::ProgramWrites, WriteSlots) {
     let writes = match (slots.is_some(), accepted) {
         (false, false) => recorded::ProgramWrites::Unknown,
         (false, true) => recorded::ProgramWrites::PartlyUnknown,
         (true, false) => recorded::ProgramWrites::Named,
         (true, true) => recorded::ProgramWrites::Partly,
     };
-    (writes, slots.unwrap_or(0))
+    (writes, slots.unwrap_or_default())
 }
 
 /// Switch naming the compute programs the owner accepts as partial
@@ -2757,12 +2762,17 @@ pub(crate) mod tests {
     #[test]
     fn a_program_is_a_partial_writer_only_when_accepted_named_or_not() {
         use recorded::ProgramWrites::{Named, Partly, PartlyUnknown, Unknown};
-        const SLOTS: u8 = 0b1_0010;
-        assert_eq!(program_writes(None, false), (Unknown, 0));
-        assert_eq!(program_writes(None, true), (PartlyUnknown, 0), "not named");
+        const SLOTS: WriteSlots = [0b1_0010, 0, 0b1, 0, 0, 0, 0, 0b100];
+        const NONE: WriteSlots = [0; 8];
+        assert_eq!(program_writes(None, false), (Unknown, NONE));
+        assert_eq!(
+            program_writes(None, true),
+            (PartlyUnknown, NONE),
+            "not named"
+        );
         assert_eq!(program_writes(Some(SLOTS), false), (Named, SLOTS));
         assert_eq!(program_writes(Some(SLOTS), true), (Partly, SLOTS));
-        assert_eq!(program_writes(Some(0), false), (Named, 0), "no write");
+        assert_eq!(program_writes(Some(NONE), false), (Named, NONE), "no write");
     }
 
     #[test]
@@ -2781,6 +2791,8 @@ pub(crate) mod tests {
         assert!(lines[0].starts_with(&entry), "{lines:?}");
         let launch = format!("compute program {program}: launch not read: ");
         assert!(lines[1].starts_with(&launch), "{lines:?}");
+        let why = ", write slots not known: launch rows not read";
+        assert!(lines[1].ends_with(why), "{lines:?}");
         assert!(
             compute_form(program, b"DXBC").1.is_empty(),
             "once a program"
