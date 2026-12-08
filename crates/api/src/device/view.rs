@@ -1233,7 +1233,7 @@ pub(super) mod tests {
     const BUFFER_AT: u64 = 0xd_6000_0000;
 
     /// The slot mask of a table's first record: a store through slot 0.
-    const SLOT_0: u8 = 1 << 0;
+    const SLOT_0: anaconda_pipeline::launch::SlotMask = anaconda_pipeline::launch::SlotMask(1 << 0);
 
     #[test]
     fn an_unordered_view_of_a_host_buffer_writes_a_writable_record() {

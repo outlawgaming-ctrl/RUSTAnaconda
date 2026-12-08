@@ -19,7 +19,7 @@
 //! and counted until a later PR); the others are not served until their
 //! call site is read (§9.2).
 
-use anaconda_pipeline::launch::{WriteSlots, WRITE_SLOTS_HEAP, WRITE_SLOT_TABLES};
+use anaconda_pipeline::launch::{SlotMask, WriteSlots, WRITE_SLOTS_HEAP, WRITE_SLOT_TABLES};
 use anaconda_pipeline::root_signature::Descriptor;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -232,7 +232,7 @@ impl ComputePipeline {
     /// [`table::VIEW_HEAP_INDEX`]. For a parameter past those kept: none
     /// when its writes are named, since a store through one leaves them
     /// not known; else every slot, the answer that cannot name too little.
-    pub fn write_slots_of(&self, index: u32) -> u8 {
+    pub fn write_slots_of(&self, index: u32) -> SlotMask {
         if index == table::VIEW_HEAP_INDEX {
             return self.write_slots[WRITE_SLOTS_HEAP];
         }
@@ -240,21 +240,23 @@ impl ComputePipeline {
             .ok()
             .filter(|&index| index < WRITE_SLOT_TABLES);
         let past = match self.writes {
-            ProgramWrites::Named | ProgramWrites::Partly => 0,
-            ProgramWrites::Unknown | ProgramWrites::PartlyUnknown => u8::MAX,
+            ProgramWrites::Named | ProgramWrites::Partly => SlotMask::NONE,
+            ProgramWrites::Unknown | ProgramWrites::PartlyUnknown => SlotMask::ALL,
         };
         kept.map_or(past, |index| self.write_slots[index])
     }
 }
 
-/// Write slots with every slot of table 0 and of the heap: a test's
-/// writer tested and named through each. Other tables get none, since a
-/// table stored through must be bound for its writes to be named.
+/// Write slots with every slot read by default of table 0 and of the
+/// heap: a test's writer tested and named through each. Other tables get
+/// none, since a table stored through must be bound for its writes to be
+/// named.
 #[cfg(test)]
 pub(crate) const ALL_WRITE_SLOTS: WriteSlots = {
-    let mut slots = [0; WRITE_SLOT_TABLES + 1];
-    slots[0] = u8::MAX;
-    slots[WRITE_SLOTS_HEAP] = u8::MAX;
+    let read = SlotMask((1 << table::DESCRIPTORS_READ) - 1);
+    let mut slots = [SlotMask::NONE; WRITE_SLOT_TABLES + 1];
+    slots[0] = read;
+    slots[WRITE_SLOTS_HEAP] = read;
     slots
 };
 
@@ -1350,9 +1352,9 @@ mod tests {
     #[test]
     fn a_compute_pipeline_gives_each_table_its_own_write_slots() {
         let mut write_slots = WriteSlots::default();
-        write_slots[0] = 0x2;
-        write_slots[WRITE_SLOT_TABLES - 1] = 0x10;
-        write_slots[WRITE_SLOTS_HEAP] = 0x4;
+        write_slots[0] = SlotMask(0x2);
+        write_slots[WRITE_SLOT_TABLES - 1] = SlotMask(0x10);
+        write_slots[WRITE_SLOTS_HEAP] = SlotMask(0x4);
         let Command::ComputePipeline(pipeline) = compute(1) else {
             unreachable!("a compute pipeline")
         };
@@ -1360,20 +1362,36 @@ mod tests {
             write_slots,
             ..pipeline
         };
-        assert_eq!(pipeline.write_slots_of(0), 0x2);
-        assert_eq!(pipeline.write_slots_of(1), 0, "no store through it");
-        assert_eq!(pipeline.write_slots_of(WRITE_SLOT_TABLES as u32 - 1), 0x10);
-        assert_eq!(pipeline.write_slots_of(table::VIEW_HEAP_INDEX), 0x4);
+        assert_eq!(pipeline.write_slots_of(0), SlotMask(0x2));
+        assert_eq!(
+            pipeline.write_slots_of(1),
+            SlotMask::NONE,
+            "no store through it"
+        );
+        assert_eq!(
+            pipeline.write_slots_of(WRITE_SLOT_TABLES as u32 - 1),
+            SlotMask(0x10)
+        );
+        assert_eq!(
+            pipeline.write_slots_of(table::VIEW_HEAP_INDEX),
+            SlotMask(0x4)
+        );
         // Past those kept, writes not known: every slot, which never names
         // too little.
         assert_eq!(pipeline.writes, ProgramWrites::Unknown);
-        assert_eq!(pipeline.write_slots_of(WRITE_SLOT_TABLES as u32), u8::MAX);
-        assert_eq!(pipeline.write_slots_of(63), u8::MAX);
+        assert_eq!(
+            pipeline.write_slots_of(WRITE_SLOT_TABLES as u32),
+            SlotMask::ALL
+        );
+        assert_eq!(pipeline.write_slots_of(63), SlotMask::ALL);
         // Past those kept, writes named: no store goes through them.
         for writes in [ProgramWrites::Named, ProgramWrites::Partly] {
             let pipeline = ComputePipeline { writes, ..pipeline };
-            assert_eq!(pipeline.write_slots_of(WRITE_SLOT_TABLES as u32), 0);
-            assert_eq!(pipeline.write_slots_of(63), 0);
+            assert_eq!(
+                pipeline.write_slots_of(WRITE_SLOT_TABLES as u32),
+                SlotMask::NONE
+            );
+            assert_eq!(pipeline.write_slots_of(63), SlotMask::NONE);
         }
     }
 

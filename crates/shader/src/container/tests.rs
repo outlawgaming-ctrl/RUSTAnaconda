@@ -5,7 +5,7 @@ use super::*;
 use crate::lower;
 use anaconda_pipeline::dxbc::{CONTAINER_SIZE_AT, PART_COUNT_AT, PART_HEADER};
 use anaconda_pipeline::launch::{
-    LaunchRefusal, Source, SourceKind, StageMap, WriteSlots, WRITE_SLOTS_HEAP,
+    LaunchRefusal, SlotMask, Source, SourceKind, StageMap, WriteSlots, WRITE_SLOTS_HEAP,
 };
 use anaconda_rdna::decode;
 
@@ -1706,9 +1706,9 @@ fn a_compute_program_of_a_partial_wave_a_group_gets_its_entry() {
 }
 
 /// Write slots with `mask` at `index` alone.
-fn only(index: usize, mask: u8) -> Result<WriteSlots, WritesUnknown> {
+fn only(index: usize, mask: u64) -> Result<WriteSlots, WritesUnknown> {
     let mut slots = WriteSlots::default();
-    slots[index] = mask;
+    slots[index] = SlotMask(mask);
     Ok(slots)
 }
 
@@ -1757,14 +1757,20 @@ fn a_program_s_write_slots_are_named_only_when_each_write_goes_through_a_table_s
         slots(&store_at(0x100), 6, &rows),
         Err(WritesUnknown::PastRead(0x100))
     );
-    // A read long enough for it, but its slot is past the mask's bits.
-    let past = [&store_at(0x100)[..], &[ENDPGM]].concat();
-    let past = compute_container_with_rows(&past, 6, &rows);
-    assert_eq!(
-        compute_writes(&past, 2 * READ).slots,
-        Err(WritesUnknown::PastRead(0x100)),
-        "slot 8"
-    );
+    // A read long enough for it: slot 8 and slot 33 are named, slot 64,
+    // past the mask's bits, is not.
+    let wide = |offset| {
+        let program = [&store_at(offset)[..], &[ENDPGM]].concat();
+        compute_writes(
+            &compute_container_with_rows(&program, 6, &rows),
+            2 * SlotMask::BYTES,
+        )
+        .slots
+    };
+    assert_eq!(wide(0x100), only(0, 1 << 8), "slot 8");
+    assert_eq!(wide(0x420), only(0, 1 << 33), "slot 33");
+    assert_eq!(wide(0x7e0), only(0, 1 << 63), "the mask's last slot");
+    assert_eq!(wide(0x800), Err(WritesUnknown::PastRead(0x800)), "slot 64");
     assert_eq!(
         slots(&STORE_S0, 6, &rows),
         Err(WritesUnknown::NotOffATable),
@@ -1830,8 +1836,8 @@ fn a_program_s_write_slots_are_kept_for_each_table_by_its_root_parameter() {
     // Slot 1 of one table and slot 4 of the other: a mask each, one bit
     // each, not their union in both.
     let mut want = WriteSlots::default();
-    want[0] = 1 << 1;
-    want[4] = 1 << 4;
+    want[0] = SlotMask(1 << 1);
+    want[4] = SlotMask(1 << 4);
     assert_eq!(slots(&both, 4), Ok(want));
     // A table no store goes through has a mask of 0.
     assert_eq!(slots(&first, 4), only(0, 1 << 1));
@@ -1856,8 +1862,8 @@ fn write_slots_said_name_each_table_or_why_they_are_not_known() {
         .to_string()
     };
     let mut slots = WriteSlots::default();
-    slots[1] = 0x3;
-    slots[WRITE_SLOTS_HEAP] = 0x1;
+    slots[1] = SlotMask(0x3);
+    slots[WRITE_SLOTS_HEAP] = SlotMask(0x1);
     assert_eq!(said(Ok(slots)), "write slots {table 1: 0x3, heap: 0x1}");
     assert_eq!(said(Ok(WriteSlots::default())), "write slots {}");
     for (why, text) in [
@@ -1921,8 +1927,8 @@ fn a_view_heap_program_s_write_slots_are_named_only_through_heap_records_read() 
     // Through the table at s4 as well: a mask each.
     let both = [&table_v_sharp(0x20)[..], &STORE_S8, &store_off_heap(0x40)].concat();
     let mut want = WriteSlots::default();
-    want[0] = 1 << 1;
-    want[WRITE_SLOTS_HEAP] = 1 << 2;
+    want[0] = SlotMask(1 << 1);
+    want[WRITE_SLOTS_HEAP] = SlotMask(1 << 2);
     assert_eq!(slots(&both), Ok(want));
     // Without the heap row s6 holds nothing a read names.
     let unheaped = [&store_off_heap(0x40)[..], &[ENDPGM]].concat();

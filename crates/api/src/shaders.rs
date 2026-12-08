@@ -2787,9 +2787,16 @@ pub(crate) mod tests {
 
     #[test]
     fn a_program_is_a_partial_writer_only_when_accepted_named_or_not() {
+        use anaconda_pipeline::launch::SlotMask;
         use recorded::ProgramWrites::{Named, Partly, PartlyUnknown, Unknown};
-        const SLOTS: WriteSlots = [0b1_0010, 0, 0b1, 0, 0, 0, 0, 0b100];
-        const NONE: WriteSlots = [0; 8];
+        const SLOTS: WriteSlots = {
+            let mut slots = [SlotMask::NONE; 8];
+            slots[0] = SlotMask(0b1_0010);
+            slots[2] = SlotMask(0b1);
+            slots[7] = SlotMask(0b100);
+            slots
+        };
+        const NONE: WriteSlots = [SlotMask::NONE; 8];
         assert_eq!(program_writes(None, false), (Unknown, NONE));
         assert_eq!(
             program_writes(None, true),

@@ -1983,7 +1983,8 @@ fn writes_named((recording, index): (&Recording, usize), bound: &Bound, unknown:
         // A table it stores through that is not bound puts no host read in
         // its SGPR, so what that store writes is not known.
         let stored_unbound = (0..WRITE_SLOT_TABLES as u32).any(|index| {
-            compute.write_slots_of(index) != 0 && tables.iter().all(|table| table.index != index)
+            !compute.write_slots_of(index).is_empty()
+                && tables.iter().all(|table| table.index != index)
         });
         let read_whole = tables.len() == wanted && !stored_unbound;
         let writes = tables
@@ -2587,7 +2588,7 @@ mod tests {
         MeshGap, Pipeline, RenderTargets, DISPATCH_GROUPS_MAX, VERTEX_BUFFER_VIEW_BYTES,
     };
     use super::*;
-    use anaconda_pipeline::launch::{Source, SourceKind, StageMap, WriteSlots};
+    use anaconda_pipeline::launch::{SlotMask, Source, SourceKind, StageMap, WriteSlots};
     use anaconda_pipeline::root_signature::Descriptor;
     use anaconda_pipeline::TOPOLOGY_LINE;
 
@@ -4267,9 +4268,9 @@ mod tests {
             index: 1,
             handle: 0xabc0,
             descriptors: None,
-            unknown_slots: u8::MAX,
+            unknown_slots: SlotMask::ALL,
             slot_writes: Vec::new(),
-            unserved_slots: 0,
+            unserved_slots: Vec::new(),
         };
         r.set_dispatch_tables(vec![(1, vec![unread])]);
         let mut host = Fake::default();
@@ -5138,9 +5139,9 @@ mod tests {
             index: 1,
             handle: 0xabc0,
             descriptors: None,
-            unknown_slots: u8::MAX,
+            unknown_slots: SlotMask::ALL,
             slot_writes: Vec::new(),
-            unserved_slots: 0,
+            unserved_slots: Vec::new(),
         };
         r.set_dispatch_tables(vec![(at, vec![unread])]);
         let mesh = MeshIndirectRefused {
@@ -5775,8 +5776,8 @@ mod tests {
 
     #[test]
     fn a_stopped_dispatch_tests_and_names_only_the_slots_its_program_stores_through() {
-        const STORE_SLOT: u8 = 4;
-        const TITLE_SLOT: u8 = 1;
+        const STORE_SLOT: u16 = 4;
+        const TITLE_SLOT: u16 = 1;
         let stopping = || Fake {
             stop_answers: vec![true],
             ..making([3, 1, 1])
@@ -5785,13 +5786,13 @@ mod tests {
         // A title-written descriptor in `title_slot`, a writable record
         // over the other buffer in the store slot and one over the
         // argument's buffer in slot 0.
-        let read = |title_slot: u8| super::super::table::TableRead {
+        let read = |title_slot: u16| super::super::table::TableRead {
             index: 0,
             handle: 0xabc0,
             descriptors: Some(Vec::new()),
-            unknown_slots: 1 << title_slot,
+            unknown_slots: SlotMask(1 << title_slot),
             slot_writes: vec![(0, COMPUTE_BUFFER), (STORE_SLOT, OTHER_BUFFER)],
-            unserved_slots: 0,
+            unserved_slots: Vec::new(),
         };
         // Outside the store slot: only what the store slot names is stale,
         // and the argument is read.
@@ -5814,10 +5815,10 @@ mod tests {
     /// A bind of program 1 made, whose writes its tables name, with
     /// `masks` its write slots (a table's index and its mask) and none
     /// elsewhere.
-    fn slots_writer(masks: impl IntoIterator<Item = (usize, u8)>) -> Command {
+    fn slots_writer(masks: impl IntoIterator<Item = (usize, u64)>) -> Command {
         let mut write_slots = WriteSlots::default();
         for (index, mask) in masks {
-            write_slots[index] = mask;
+            write_slots[index] = SlotMask(mask);
         }
         Command::ComputePipeline(super::super::ComputePipeline {
             write_slots,
@@ -5830,7 +5831,7 @@ mod tests {
 
     #[test]
     fn a_stopped_dispatch_tests_and_names_each_table_by_its_own_write_slots() {
-        const SLOT: u8 = 1;
+        const SLOT: u16 = 1;
         let stopping = || Fake {
             stop_answers: vec![true],
             ..making([3, 1, 1])
@@ -5843,13 +5844,17 @@ mod tests {
             index,
             handle: 0xabc0 + u64::from(index) * 0x100,
             descriptors: Some(Vec::new()),
-            unknown_slots: if title { 1 << SLOT } else { 0 },
+            unknown_slots: if title {
+                SlotMask(1 << SLOT)
+            } else {
+                SlotMask::NONE
+            },
             slot_writes: if title {
                 Vec::new()
             } else {
                 vec![(SLOT, buffer)]
             },
-            unserved_slots: 0,
+            unserved_slots: Vec::new(),
         };
         // A title-written descriptor in table 0's slot 1, or a writable
         // record over the argument's buffer there: neither is table 1's,

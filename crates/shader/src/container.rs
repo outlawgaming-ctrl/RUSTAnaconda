@@ -1352,7 +1352,7 @@ impl fmt::Display for ComputeWrites {
         let said: Vec<_> = slots
             .iter()
             .enumerate()
-            .filter(|&(_, &mask)| mask != 0)
+            .filter(|&(_, &mask)| !mask.is_empty())
             .map(|(index, mask)| match index {
                 sgprs::WRITE_SLOTS_HEAP => format!("heap: {mask:#x}"),
                 _ => format!("table {index}: {mask:#x}"),
@@ -1470,7 +1470,7 @@ fn write_slots(
     let cases = crate::emit::reach(&mut emitter);
     let masks = crate::provenance::writes_within_tables(&cases, &tables, read_bytes)?;
     let mut slots = sgprs::WriteSlots::default();
-    for (sgpr, mask) in masks.into_iter().filter(|&(_, mask)| mask != 0) {
+    for (sgpr, mask) in masks.into_iter().filter(|&(_, mask)| !mask.is_empty()) {
         let index = match parameters.get(&sgpr).copied() {
             Some(None) => sgprs::WRITE_SLOTS_HEAP,
             Some(Some(parameter)) if usize::from(parameter) < sgprs::WRITE_SLOT_TABLES => {
@@ -1480,7 +1480,7 @@ fn write_slots(
             // The pass gives a mask only for an SGPR it was given.
             None => return Err(WritesUnknown::NotOffATable),
         };
-        slots[index] |= mask;
+        slots[index] = slots[index].union(mask);
     }
     Ok(slots)
 }
