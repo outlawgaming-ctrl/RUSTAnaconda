@@ -2899,7 +2899,9 @@ compute, and drawn from what the waves exported.
    reopening the buffer forgets it. A program with a kind 5 row, as the
    partial writer of the owner's plan §13.6 decision is read to have, has
    unknown writes, so it stales every open buffer until kind 5 rows are
-   read. Mesh arguments follow the same rule, through the same `Written`.
+   read, unless the owner names it in the switch and it is refused as
+   group shared (step 28: skipped, counted
+   `Hatch::GroupSharedPassSkipped`). Mesh arguments follow the same rule, through the same `Written`.
    The replayer logs, for each buffer, each distinct writer that stales
    it, stale before or not, up to 32 writers a buffer
    (`FirstStalings`): `buffer at A staled by program N (reason)`, with
