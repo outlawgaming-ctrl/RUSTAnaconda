@@ -1164,6 +1164,56 @@ fn an_urgent_mark_starts_a_compute_entry_and_flags_it() {
     assert_eq!(flagged_and_started(&computes), (1, 1), "made already");
 }
 
+/// What this proves (§12.4 step 51): a mesh pipeline raised to
+/// `MeshRefused` while it compiles aside is counted wanted and waiting
+/// once, however often it is raised; once a draw of it finds it made it
+/// is counted made with its wait, and no longer waiting; a raise after
+/// that counts nothing. Under `ANACONDA_MESH_TIERS_AS_URGENT` the entries
+/// are stored as urgent and the wanted counters count the same. A raise
+/// to `Urgent` alone counts nothing wanted. On WARP.
+#[test]
+fn a_mesh_pipeline_raised_while_it_compiles_is_counted_wanted_until_made() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let described = mesh_described();
+    let none = HashSet::new();
+    for as_urgent in [false, true] {
+        let mut draws = DrawPipelines::new(gpu.device().clone());
+        draws.compile_aside();
+        if as_urgent {
+            draws.mesh_tiers_as_urgent();
+        }
+        let wanted = |draws: &DrawPipelines| {
+            let counts = draws.counts(&none, &none);
+            (
+                counts.wanted,
+                counts.wanted_made.count,
+                counts.wanted_waiting,
+            )
+        };
+        draws.urgent_described(MESH, Tier::Urgent, &described);
+        assert_eq!(wanted(&draws), (0, 0, 0), "urgent alone is not wanted");
+        draws.urgent_described(MESH, Tier::MeshRefused, &described);
+        draws.urgent_described(MESH, Tier::MeshRefused, &described);
+        assert_eq!(wanted(&draws), (1, 0, 1), "wanted once, waiting");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let made = loop {
+            match draws.described(MESH, &described) {
+                Err(Unresolved::PipelineCompiling) if std::time::Instant::now() < until => {
+                    std::thread::sleep(std::time::Duration::from_millis(5))
+                }
+                made => break made,
+            }
+        };
+        assert!(made.is_ok(), "mesh pipeline not made: {:?}", made.err());
+        assert_eq!(wanted(&draws), (1, 1, 0), "made, no longer waiting");
+        draws.urgent_described(MESH, Tier::MeshRefused, &described);
+        assert_eq!(wanted(&draws), (1, 1, 0), "made already");
+    }
+}
+
 /// A list that binds compute program 0, with root table 0 at `table`
 /// when given, and dispatches `groups`.
 fn count_list(table: Option<u64>, groups: [u32; 3]) -> Recording {

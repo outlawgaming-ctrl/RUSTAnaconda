@@ -281,12 +281,13 @@ pub struct PipelineCounts {
     /// Mesh pipeline descriptions a dispatch was refused for while their
     /// entries compiled, raised above urgent (§12.4 step 51).
     pub wanted: usize,
-    /// Of those, the ones made: the wait from the first refusal to made.
+    /// Of those, the ones made: the wait from the first refusal to the
+    /// first dispatch that found it made.
     pub wanted_made: StageTime,
-    /// Of those, the ones still compiling now.
+    /// Of those, the ones no dispatch has found made yet: still
+    /// compiling, or compiled and not asked for again since.
     pub wanted_waiting: usize,
-    /// The longest one still compiling now has waited since its first
-    /// refusal.
+    /// The longest one of those has waited since its first refusal.
     pub wanted_longest_waiting: std::time::Duration,
 }
 

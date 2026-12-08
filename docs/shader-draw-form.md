@@ -4979,19 +4979,22 @@ compute, and drawn from what the waves exported.
     `Recorder::mesh` serves direct and indirect mesh dispatches: one
     refused `PipelineCompiling` raises its description's entries still
     compiling to `MeshRefused`, once a description
-    (`UrgentMarks::mesh_refused`), so the pipelines' lock is not taken at
-    every refusal. A dispatch refused before its pipeline is asked for
+    (`UrgentMarks::mesh_refused`, which takes the refusal's reason), so
+    the pipelines' lock is not taken at every refusal. A dispatch refused before its pipeline is asked for
     (`Barrier`, `Marked`) raises nothing. An indirect mesh dispatch
     refused stale raises its refused first staler's entry, and its wide
     entry, to `MeshStaler`; a compute dispatch's staler stays `Urgent`
     (`UrgentMarks::argument_stale` takes the `IndirectKind`). A program
     first marked `Urgent` and later seen as a mesh staler is raised once
-    more, so `flagged` may count it twice. Nothing is added on the title
+    more, so `flagged` may count it twice; so may a description marked
+    `Urgent` by a stale refusal and later raised to `MeshRefused`, so
+    `flagged` can pass `marked`. Nothing is added on the title
     thread or where a compute entry or description is described. Under
     `ANACONDA_MESH_TIERS_AS_URGENT=1` (compare switch, deleted in step 6)
     both new tiers are stored as `Urgent`, the order before this step;
-    the counters and lines below stay on, so the old order's waits are
-    measured the same way. No hatch: nothing is skipped or approximated,
+    the wanted mesh pipeline counters and lines below stay on, so the old
+    order's waits are measured the same way, and the queue's `wanted`
+    reads 0, as no job is stored above `Urgent`. No hatch: nothing is skipped or approximated,
     the same jobs run in another order.
     Log lines: `[graphics] description D: a mesh dispatch is refused
     while it compiles: N entries still compiling go first (K wanted so
@@ -5001,7 +5004,11 @@ compute, and drawn from what the waves exported.
     counting the jobs queued now above `Urgent` (`urgent` still counts
     every raised job, so it compares across runs), and after `started by
     a mark)` it says `wanted mesh pipelines P (made M, longest wait L ms,
-    waiting W, longest so far X ms)`.
+    waiting W, longest so far X ms)`. "Made" is stamped when a dispatch
+    next asks for the pipeline (`note_made`, inside `described`), not
+    when its entries finish: `longest wait` holds the time to the next
+    asking dispatch, and a description no dispatch asks for again stays
+    in `waiting`, its `longest so far` growing.
     Left out: a running job is not pre-empted and no worker is kept for
     the new tiers, so a wanted entry waits for the next free worker; the
     graphics state and the waves' compute state are still made on the
@@ -5015,6 +5022,15 @@ compute, and drawn from what the waves exported.
     the compare switch's mapping and its registration; a description
     raised once; a mesh staler raised to `MeshStaler`, a compute one
     `Urgent`, an urgent program raised once and never lowered, seen
-    failing with the mesh tier taken out; the tier reaching the resolver through the shared box;
-    the measure line), and clippy-clean for a Windows target. Not run on
-    Windows CI, WARP or in the game.
+    failing with the mesh tier taken out; the tier reaching the resolver
+    through the shared box; a refusal raised only while compiling, seen
+    failing with the reason check taken out; the measure line), and
+    clippy-clean for a Windows target. A WARP test (a pipeline raised to
+    `MeshRefused` counted wanted and waiting once, then made with its
+    wait, the same under the compare switch, `Urgent` alone not wanted)
+    is compiled for Windows but not run here. Not checked by any test:
+    a wide entry started after its program's mark gets the mark's tier,
+    and the compare switch's mapping inside `DrawPipelines`. The
+    per-refusal cost (one set insert on the replay thread, beside the
+    refusal's log line) is not measured; read `GPU waits` and frame time
+    in the next run. Not run on Windows CI, WARP or in the game.

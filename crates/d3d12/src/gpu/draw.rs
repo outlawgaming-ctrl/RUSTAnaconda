@@ -1009,7 +1009,9 @@ impl DrawPipelines {
     /// Stores the two mesh tiers as [`Tier::Urgent`] from now, the order
     /// before docs/shader-draw-form.md §12.4 step 51
     /// (`ANACONDA_MESH_TIERS_AS_URGENT`), to compare against. The wanted
-    /// counters and lines stay on, so the old order's waits show.
+    /// mesh pipeline counters and lines stay on, so the old order's waits
+    /// show; the queue's wanted count reads 0, as no job is stored above
+    /// urgent.
     pub fn mesh_tiers_as_urgent(&mut self) {
         self.tiers_as_urgent = true;
     }

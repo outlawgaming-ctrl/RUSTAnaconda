@@ -160,8 +160,8 @@ impl<J> CompileQueue<J> {
     }
 
     /// Queues `job`, of `class`, whose text is `length` bytes long and
-    /// which DXC compiles when `dxc`, urgent once `urgent` is set, at
-    /// `now`.
+    /// which DXC compiles when `dxc`, at `now`, ranked by the tier
+    /// `urgent` holds when a job is taken.
     pub fn push(
         &mut self,
         class: Class,

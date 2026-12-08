@@ -248,7 +248,7 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_MESH_TIERS_AS_URGENT",
         kind: Kind::Compare { delete_in_step: 6 },
         default: Default::Flag(false),
-        doc: "1: the compile queue stores its two mesh tiers (the entries of a mesh pipeline a dispatch was refused for while they compile, and the programs that first left a refused indirect mesh dispatch's arguments stale) as urgent, the order before docs/shader-draw-form.md §12.4 step 51, to compare against. The wanted mesh pipeline counters and log lines stay on, so the old order's waits show. Nothing is skipped: the same jobs run in another order. Deleted in step 6.",
+        doc: "1: the compile queue stores its two mesh tiers (the entries of a mesh pipeline a dispatch was refused for while they compile, and the programs that first left a refused indirect mesh dispatch's arguments stale) as urgent, the order before docs/shader-draw-form.md §12.4 step 51, to compare against. The wanted mesh pipeline counters and log lines stay on, so the old order's waits show; the queue's wanted count reads 0, as no job is stored above urgent. Nothing is skipped: the same jobs run in another order. Deleted in step 6.",
     },
     Switch {
         name: "ANACONDA_PARTIAL_WRITERS",

@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anaconda_memory::list::indirect::{StaledBy, Staler};
-use anaconda_memory::list::replay::IndirectKind;
+use anaconda_memory::list::replay::{IndirectKind, Unresolved};
 
 use crate::compile_queue::Tier;
 
@@ -85,13 +85,14 @@ impl UrgentMarks {
             .map(|(program, _)| program)
     }
 
-    /// A mesh dispatch of `description` was refused while its pipeline
-    /// compiles: true the first time, when its entries are raised to
+    /// A mesh dispatch of `description` was refused for `why`: true the
+    /// first time it is refused while its pipeline compiles, when its
+    /// entries are raised to
     /// [`Tier::MeshRefused`](crate::compile_queue::Tier::MeshRefused)
     /// (docs/shader-draw-form.md §12.4 step 51). Once a description, so
     /// the host's lock is not taken at every refusal.
-    pub fn mesh_refused(&mut self, description: usize) -> bool {
-        self.refused.insert(description)
+    pub fn mesh_refused(&mut self, description: usize, why: Unresolved) -> bool {
+        why == Unresolved::PipelineCompiling && self.refused.insert(description)
     }
 
     /// How many programs and descriptions are marked.
@@ -169,12 +170,17 @@ mod tests {
     #[test]
     fn a_refused_mesh_description_is_raised_once() {
         let mut marks = watching();
+        let compiling = Unresolved::PipelineCompiling;
         assert!(
-            marks.mesh_refused(3),
+            !marks.mesh_refused(3, Unresolved::PipelineNotMade),
+            "refused for another reason: not raised"
+        );
+        assert!(
+            marks.mesh_refused(3, compiling),
             "marked urgent before: raised all the same"
         );
-        assert!(!marks.mesh_refused(3), "once");
-        assert!(marks.mesh_refused(4));
+        assert!(!marks.mesh_refused(3, compiling), "once");
+        assert!(marks.mesh_refused(4, compiling));
         assert_eq!(marks.len(), 1, "a raise is not an urgent mark");
     }
 

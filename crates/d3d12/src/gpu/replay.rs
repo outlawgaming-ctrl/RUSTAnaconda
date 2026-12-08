@@ -1712,7 +1712,7 @@ impl Host for Recorder<'_> {
         let made = self.mesh_on_host(mesh);
         if let Err(why) = made {
             log_refused(mesh.description, why);
-            if why == Unresolved::PipelineCompiling && self.urgent.mesh_refused(mesh.description) {
+            if self.urgent.mesh_refused(mesh.description, why) {
                 self.resolve
                     .urgent_pipeline(mesh.description, Tier::MeshRefused);
             }
