@@ -77,7 +77,8 @@ impl AfterWork {
     }
 
     /// Makes `action` once the GPU has run every submission sent to the
-    /// queue so far, after every action held before it.
+    /// queue so far, after every action held before it: at once when
+    /// nothing is held and the GPU has run all of it already.
     pub fn push(&self, action: Action) {
         let mut state = self.shared.lock();
         if state.ended {
@@ -86,7 +87,14 @@ impl AfterWork {
             return;
         }
         // Read under the lock, so a later push never takes a lower value.
-        let after = self.gpu.queue().timeline().sent();
+        let timeline = self.gpu.queue().timeline();
+        let after = timeline.sent();
+        if state.held.next().is_none() && timeline.completed() >= after {
+            // Under the lock, as the thread makes its actions, so every
+            // action before this one is made already: the order holds.
+            action();
+            return;
+        }
         state.held.push(after, action);
         drop(state);
         self.shared.changed.notify_all();

@@ -259,7 +259,7 @@ fn submitted(this: *const Object, words: Words, last_token: u64) -> Option<Vec<&
 /// memory, the earlier executes' signals included, as they did when an
 /// execute blocked to its end (docs/shader-draw-form.md §12.4 step 23).
 fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Executed {
-    gpu.finish_work();
+    list::count(hatches, Hatch::ShaderStopped, gpu.finish_work());
     let mut locked: Vec<_> = lists.iter().map(|list| list.recording()).collect();
     // shortcut: each copy lands before any of the lists' draws runs, not
     // in order with them; replay it on the host GPU in order (step 3).
@@ -1049,9 +1049,10 @@ mod tests {
             self.held.lock().unwrap().push(action);
         }
 
-        fn finish_work(&self) {
+        fn finish_work(&self) -> u64 {
             let held = std::mem::take(&mut *self.held.lock().unwrap());
             held.into_iter().for_each(|action| action());
+            0
         }
     }
 

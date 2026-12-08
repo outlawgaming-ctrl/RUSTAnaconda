@@ -3130,7 +3130,7 @@ compute, and drawn from what the waves exported.
 23. Built, cost and the GPU wait's place (after the profile of run 233).
    What is
    made or refused is unchanged; every hatch count is too, except that
-   `Hatch::ShaderStopped` is counted one execute late (below).
+   `Hatch::ShaderStopped` is counted at the settle's next reader (below).
    - The wait for each execute's host list to run is timed
      (`GpuWaits`): the `[measure] replay:` line adds `GPU waits N
      totalling T ms, longest L ms` (`GPU waits busy` while an execute
@@ -3145,8 +3145,9 @@ compute, and drawn from what the waves exported.
      probes and the stops buffers of its dispatches wait in a pending
      record; the settle reads them as the execute's end did, frees the
      resolver's rings and keeps the stop reasons, which the next execute
-     reports (`Hatch::ShaderStopped` one execute late; the last
-     execute's are not counted if no execute follows). `REPLAY_SLOTS`
+     or `GpuMemory::finish_work` reports (`Hatch::ShaderStopped`; the
+     stops of executes after the title's last frame-token or queue wait
+     are not counted). `REPLAY_SLOTS`
      stays 1 and the flushes keep their own waits, so a split is still
      exact and no two executes' lists merge on the submit thread. The
      `GPU waits` count is now taken at the settle: the time the title
@@ -3158,6 +3159,16 @@ compute, and drawn from what the waves exported.
      reached the value last sent when it came (`Completions`). The plan
      moved only the lists' writes; the queue `Signal` completed its fence
      at once, which was true only while execute blocked, so it moves too.
+     An action is made at once when nothing is held and the GPU has run
+     all it was sent. A queue `Wait` on a fence still short first waits
+     for the GPU and the held writes (`GpuMemory::finish_work`), so the
+     `queue waits unmet when made` count means what it did before this
+     step and compares with earlier runs.
+   - A free of title memory (`TitleHeaps::release`) first waits for the
+     held writes, which may target its pages, so none lands in memory
+     reused after the free.
+   - A region whose heap open panics is closed again and its waiters
+     woken (`OpenUnwind`), so no later lookup or close waits forever.
    - Every execute first waits for the GPU and for those writes
      (`GpuMemory::finish_work`), before its CPU buffer copies, its reads
      of title memory and its check of the lists' waits, which therefore

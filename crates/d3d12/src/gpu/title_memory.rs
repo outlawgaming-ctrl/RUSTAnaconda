@@ -29,7 +29,7 @@ use anaconda_memory::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::fmt;
-use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12Device3, ID3D12Heap, ID3D12Resource, D3D12_RESOURCE_FLAGS,
@@ -259,7 +259,9 @@ impl SharedHeld {
                 Found::Opening => held = self.open_ended.wait(held).unwrap(),
                 Found::ToOpen(base, len) => {
                     drop(held);
+                    let unwinding = OpenUnwind { shared: self, base };
                     let made = open_region(device, base, len);
+                    std::mem::forget(unwinding);
                     held = self.lock().unwrap();
                     let region = held
                         .regions
@@ -291,6 +293,26 @@ impl SharedHeld {
             held = self.open_ended.wait(held).unwrap();
         }
         held
+    }
+}
+
+/// Closes again a region whose open panicked, and wakes its waiters, so
+/// they and every later close do not wait forever for an open that has
+/// ended. Forgotten once the open returns.
+struct OpenUnwind<'a> {
+    shared: &'a SharedHeld,
+    base: u64,
+}
+
+impl Drop for OpenUnwind<'_> {
+    fn drop(&mut self) {
+        // Never panics while unwinding: a poisoned lock still holds whole
+        // regions, as only this caller touches one that is opening.
+        let mut held = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(region) = held.regions.get_mut(&self.base) {
+            region.opened.opened(None);
+        }
+        self.shared.open_ended.notify_all();
     }
 }
 
@@ -517,9 +539,9 @@ impl TitleHeaps {
         })
     }
 
-    /// [`GpuMemory::finish_work`], then the stop reasons the settled lists
-    /// reached, which the next execute would report otherwise: for a
-    /// caller that reads what an execute did at once.
+    /// [`GpuMemory::finish_work`]: settles the last execute and makes the
+    /// held writes, then returns the stop reasons the settled lists reached
+    /// that no execute has reported.
     pub fn settle(&self) -> u64 {
         let stops = self.idle().map_or(0, |mut replayer| replayer.take_stops());
         if let Some(after_work) = &self.after_work {
@@ -590,6 +612,11 @@ impl GpuMemory for TitleHeaps {
     }
 
     fn release(&self, address: u64, len: u64, free: &mut dyn FnMut() -> bool) -> bool {
+        // A held write may target the pages: it lands before they are
+        // freed, never into memory reused after. At once when none is held.
+        if let Some(after_work) = &self.after_work {
+            after_work.finish();
+        }
         let held = self.held.lock().unwrap();
         if held.map.touched(address, len).is_empty() {
             // Most frees are of memory the GPU never held: no wait for it,
@@ -694,12 +721,8 @@ impl GpuMemory for TitleHeaps {
         }
     }
 
-    fn finish_work(&self) {
-        // The settled lists' stops stay for the next execute to report.
-        drop(self.idle());
-        if let Some(after_work) = &self.after_work {
-            after_work.finish();
-        }
+    fn finish_work(&self) -> u64 {
+        self.settle()
     }
 
     fn execute(&self, lists: &[&Recording]) -> Executed {

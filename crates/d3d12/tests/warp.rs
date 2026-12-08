@@ -792,6 +792,14 @@ fn a_recorded_list_is_replayed_into_its_target_and_the_rest_refused() {
         let ran = on.queue().timeline().completed() > sent;
         seen.store(ran, Ordering::SeqCst);
     }));
+    // A free waits for the held writes, which may target its pages.
+    let page = 0u64;
+    let mut made_before_free = false;
+    heaps.release(std::ptr::addr_of!(page) as u64, 8, &mut || {
+        made_before_free = list_ran.load(Ordering::SeqCst);
+        true
+    });
+    assert!(made_before_free, "a free ran before the held write");
     heaps.settle();
     assert!(
         timeline.completed() >= timeline.sent(),

@@ -137,8 +137,12 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
     /// Blocks until this GPU has run every list executed so far and every
     /// action given to [`after_work`](GpuMemory::after_work) before the
     /// call is made: title memory, the title's fences included, is then as
-    /// the work so far left it. Never a spin.
-    fn finish_work(&self) {}
+    /// the work so far left it. Never a spin. Returns the stop reasons
+    /// the lists it settled reached that no execute has reported yet, for
+    /// the caller to count as `Hatch::ShaderStopped`.
+    fn finish_work(&self) -> u64 {
+        0
+    }
 
     /// What the present-like call reads back: the shown target's pixels,
     /// or why they could not be read (not an 8-bit RGBA target, or a host

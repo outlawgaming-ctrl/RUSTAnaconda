@@ -45,7 +45,7 @@ use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
 use anaconda_memory::list::indirect::Writer;
 use anaconda_memory::list::table::{TargetCounts, WriteTargets};
-use anaconda_native::{with_run, HostTable};
+use anaconda_native::{with_run, HostTable, RunContext};
 use anaconda_pipeline::root_signature::RootLayout;
 use anaconda_texture::format::texel;
 use anaconda_texture::{Description, Layout, Rows, Tiles, DESCRIPTION_BYTES};
@@ -1132,9 +1132,13 @@ extern "win64" fn queue_signal(this: *const Object, fence: *const Fence, value: 
 }
 
 /// A queue's `Wait(fence, value)`: nothing queued after it can start early,
-/// as nothing runs. A wait made before its fence reached `value` is
-/// counted, as the queue must hold its work for such a wait once it runs
-/// any (docs/shader-draw-form.md §9.6). The first unmet waits, and each
+/// as nothing runs. A fence short of `value` may have its signal held
+/// for the GPU's work (`queue_signal`): the wait then waits for that work
+/// and the writes after it ([`finish_work`]), as when each execute blocked
+/// to its end, so the unmet count compares with runs before §12.4 step 23.
+/// A wait still short after that is counted, as the queue must hold its
+/// work for such a wait once it runs any (docs/shader-draw-form.md §9.6).
+/// The first unmet waits, and each
 /// one in a frame whose every call is logged, are named with the fence, the
 /// waited value and the completed value, to pair with the signal lines of
 /// that frame.
@@ -1146,7 +1150,13 @@ extern "win64" fn queue_wait(this: *const Object, fence: *const Fence, value: u6
         return E_INVALIDARG;
     }
     // SAFETY: a fence made here.
-    let completed = unsafe { &(*fence).value }.load(Ordering::Acquire);
+    let completed = || unsafe { &(*fence).value }.load(Ordering::Acquire);
+    let mut completed_now = completed();
+    if unmet(completed_now, value) {
+        with_run(finish_work);
+        completed_now = completed();
+    }
+    let completed = completed_now;
     if unmet(completed, value) {
         let before = UNMET_WAITS.fetch_add(1, Ordering::Relaxed);
         if before < UNMET_LOGGED || seen.ordered {
@@ -1158,6 +1168,15 @@ extern "win64" fn queue_wait(this: *const Object, fence: *const Fence, value: u6
         }
     }
     S_OK
+}
+
+/// Waits for the run's GPU work and the writes held after it
+/// ([`GpuMemory::finish_work`](anaconda_memory::GpuMemory::finish_work)),
+/// counting the stop reasons the lists it settled reached.
+fn finish_work(run: &RunContext) {
+    if let Some(gpu) = run.gpu() {
+        list::count(&run.hatches, Hatch::ShaderStopped, gpu.finish_work());
+    }
 }
 
 /// Whether a wait for `waited` is made before its fence, at `completed`,
@@ -1346,11 +1365,12 @@ extern "win64" fn device_80(
             trace::mark(DEVICE_KIND, DEVICE_80, this as usize, &[]);
             // The frame's work and the writes after it are done before the
             // title presents, as when each execute blocked to its end.
+            // shortcut: stops of executes after the title's last frame wait
+            // (or a queue wait) are not counted; settle in the run's end
+            // report once that may wait for the GPU without risk of a hang.
             with_run(|r| {
                 r.hatches.add(Hatch::GraphicsNotServed);
-                if let Some(gpu) = r.gpu() {
-                    gpu.finish_work();
-                }
+                finish_work(r);
             });
             let title_micros = FRAME_MICROS.load(Ordering::Relaxed);
             let micros = match shortened_frame_micros(title_micros, frame_hz()) {

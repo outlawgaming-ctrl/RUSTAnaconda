@@ -292,7 +292,8 @@ fn made(this: *const Object, words: Words) -> Option<BufferView> {
         return None;
     }
     // Each description is copied once, out of place, before it is decoded:
-    // no copy through the system and no buffer (run 233).
+    // no copy through the system (run 233). The page map still allocates
+    // once per call, for the one or two pages the descriptions span.
     let mut pages = TitlePages::default();
     let resource = pages.read::<RESOURCE_DESC_BYTES>(resource)?;
     let view = pages.read::<VIEW_DESC_BYTES>(view)?;
