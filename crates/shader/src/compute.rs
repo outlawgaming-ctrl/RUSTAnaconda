@@ -18,7 +18,7 @@
 //! interpreter's do (`anaconda_wave::store`).
 
 use crate::draw::{COUNT_STOP, FIRST_REASON_SLOT, STEP_LIMIT_SLOT};
-use crate::emit::Emitter;
+use crate::emit::{Emitter, WRITTEN_REGIONS};
 use crate::state::{Slot, LAUNCH_FIRST_GROUP, LAUNCH_GROUP_SGPR, SLOTS};
 use crate::{indented, lowered, DrawError, Lowered};
 use anaconda_wave::access::DWORD_BITS;
@@ -65,6 +65,15 @@ pub fn lower_compute(program: &[u32], step_limit: u32) -> Lowered {
 // of a buffer reaches today. Split the region when one is seen.
 pub(crate) fn written_memory() -> String {
     let regions = crate::COMPUTE_REGIONS;
+    let store = region_branches(false, |buffer| {
+        format!("{buffer}.Store(place.x * DWORD_BYTES, value);\n")
+    });
+    let merge = region_branches(true, |buffer| {
+        format!(
+            "{buffer}.InterlockedAnd(place.x * DWORD_BYTES, ~mask, old);\n\
+             {buffer}.InterlockedOr(place.x * DWORD_BYTES, value & mask, old);\n"
+        )
+    });
     format!(
         "
 // The memory regions a wave is given.
@@ -93,19 +102,7 @@ return memory2.Load(index * DWORD_BYTES);
 // it names no region.
 void memory_store(uint2 place, uint value)
 {{
-if (place.y == PLACE_FIRST)
-{{
-memory.Store(place.x * DWORD_BYTES, value);
-}}
-else if (place.y == PLACE_SECOND)
-{{
-memory1.Store(place.x * DWORD_BYTES, value);
-}}
-else if (place.y == PLACE_THIRD)
-{{
-memory2.Store(place.x * DWORD_BYTES, value);
-}}
-}}
+{store}}}
 
 // Writes the bits of `value` that `mask` holds to the dword at `place`
 // (mem_place's form), keeping its others; nothing where it names no
@@ -124,24 +121,24 @@ if (mask == 0xffffffffu)
 {{
 memory_store(place, value);
 }}
-else if (place.y == PLACE_FIRST)
-{{
-memory.InterlockedAnd(place.x * DWORD_BYTES, ~mask, old);
-memory.InterlockedOr(place.x * DWORD_BYTES, value & mask, old);
-}}
-else if (place.y == PLACE_SECOND)
-{{
-memory1.InterlockedAnd(place.x * DWORD_BYTES, ~mask, old);
-memory1.InterlockedOr(place.x * DWORD_BYTES, value & mask, old);
-}}
-else if (place.y == PLACE_THIRD)
-{{
-memory2.InterlockedAnd(place.x * DWORD_BYTES, ~mask, old);
-memory2.InterlockedOr(place.x * DWORD_BYTES, value & mask, old);
-}}
-}}
+{merge}}}
 "
     )
+}
+
+/// One branch for each region a write may name ([`WRITTEN_REGIONS`]), in
+/// its order, each running `statement` of its buffer's name; the first is
+/// an `else if` when `after_if`, as each other is.
+fn region_branches(after_if: bool, statement: impl Fn(&str) -> String) -> String {
+    let mut text = String::new();
+    for (n, (place, buffer)) in WRITTEN_REGIONS.into_iter().enumerate() {
+        let other = if n == 0 && !after_if { "" } else { "else " };
+        text += &format!(
+            "{other}if (place.y == {place})\n{{\n{}}}\n",
+            statement(buffer)
+        );
+    }
+    text
 }
 
 impl Lowered {

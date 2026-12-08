@@ -1050,8 +1050,9 @@ pub struct ComputeEntry {
     pub table_slots: Vec<(u8, u16)>,
     /// The slots of `table_slots` the program is shown never to read a
     /// buffer descriptor from ([`non_buffer_slots`]): a dispatch passes
-    /// over one that holds no buffer view (an image's T#) where it refuses
-    /// any other (`anaconda_memory::list::resolve::dispatch_buffers`).
+    /// over one whatever it holds (an image's T#, a buffer view it opens
+    /// no region for), where it refuses any other slot holding no buffer
+    /// view (`anaconda_memory::list::resolve::dispatch_buffers`).
     pub non_buffer_slots: Vec<(u8, u16)>,
     /// Dwords of one wave's state in the `waves` buffer
     /// ([`Layout::wave_dwords`](crate::Layout::wave_dwords)): one wave a

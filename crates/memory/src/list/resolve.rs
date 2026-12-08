@@ -234,9 +234,11 @@ pub struct SlotBuffer {
 /// A slot past those read is left to the wave, which stops at a read
 /// outside its regions, counted. A slot of `non_buffer`, which the
 /// program never reads a buffer descriptor from
-/// (`anaconda_shader::ComputeEntry::non_buffer_slots`), that holds no
-/// buffer view is passed over: an image's T# there is the image
-/// instruction's to take or refuse by its own name, not this check's.
+/// (`anaconda_shader::ComputeEntry::non_buffer_slots`), is passed over
+/// once its table was read, whatever it holds: an image's T# there is the
+/// image instruction's to take or refuse by its own name, not this
+/// check's, and a buffer view there is memory the program reads no
+/// buffer from, so no region is opened for it.
 // shortcut: slots past the first eight are not checked; read more of each
 // table when a program names one.
 pub fn dispatch_buffers(
@@ -261,15 +263,12 @@ pub fn dispatch_buffers(
             slot,
             raw,
         };
-        let bytes: Vec<u8> = raw
-            .ok_or(refusal)?
-            .iter()
-            .flat_map(|d| d.to_le_bytes())
-            .collect();
+        let raw = raw.ok_or(refusal)?;
+        if non_buffer.contains(&(parameter, slot)) {
+            continue;
+        }
+        let bytes: Vec<u8> = raw.iter().flat_map(|d| d.to_le_bytes()).collect();
         let Some(view) = BufferView::from_descriptor(&bytes) else {
-            if non_buffer.contains(&(parameter, slot)) {
-                continue;
-            }
             return Err(refusal);
         };
         buffers.push(SlotBuffer {
@@ -1948,15 +1947,20 @@ mod tests {
         // Not shown to be read as no buffer: refused, as before.
         let refusal = dispatch_buffers(&named, &[], &dispatch).unwrap_err();
         assert_eq!((refusal.parameter, refusal.slot), (0, 1));
-        // A buffer view in a slot read as no buffer is still taken.
+        // The other slot is still checked.
         assert_eq!(
             dispatch_buffers(&named, &[(0, 0)], &dispatch)
                 .unwrap_err()
                 .slot,
             1
         );
+        // A buffer view in a slot read as no buffer is passed over too: no
+        // region is opened for memory the program reads no buffer from.
         let two = read_dispatch(&[target, target]);
-        assert_eq!(dispatch_buffers(&named, &named, &two).unwrap().len(), 2);
+        assert_eq!(dispatch_buffers(&named, &named, &two).unwrap(), []);
+        let buffers = dispatch_buffers(&named, &[(0, 1)], &two).unwrap();
+        assert_eq!(buffers.len(), 1);
+        assert_eq!(buffers[0].slot, 0);
         // A table not read is refused whatever the slot holds.
         let mut unread = read_dispatch(&[target, image]);
         unread.tables_read = &[];

@@ -64,8 +64,9 @@ const VIEW_SGPRS: u32 = 2;
 /// SGPRs of a descriptor table, and of each unknown kind.
 const ONE_SGPR: u32 = 1;
 /// A table slot's dword offset (`d1`) is a multiple of this: descriptors
-/// of 32 bytes.
-const SLOT_DWORDS: u32 = 8;
+/// of 32 bytes. [`table_slots`] numbers a table's slots by it, and so
+/// does the shader's provenance pass, which must name the same slots.
+pub const SLOT_DWORDS: u32 = 8;
 
 /// What fills a run of launch SGPRs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

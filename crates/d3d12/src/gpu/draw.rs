@@ -646,7 +646,7 @@ pub struct ComputeFacts {
     /// slot, once each: where a dispatch's buffers are read from.
     pub table_slots: Vec<(u8, u16)>,
     /// The slots of `table_slots` the program never reads a buffer
-    /// descriptor from: one holding no buffer view is passed over.
+    /// descriptor from: passed over whatever it holds.
     pub non_buffer_slots: Vec<(u8, u16)>,
     /// Dwords of one wave's state.
     pub wave_dwords: usize,

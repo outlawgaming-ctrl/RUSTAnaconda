@@ -45,6 +45,7 @@
 use crate::emit::{Behind, Reached};
 use crate::sample::{DESCRIPTOR_NOT_TRACED, SAMPLER_SOURCE, S_DWORDS, T_DWORDS};
 use crate::survey::{count, loads, tallied, Tally};
+use anaconda_pipeline::launch::SLOT_DWORDS;
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{Encoding, Instruction, Operand, Special, Value};
 use anaconda_wave::access::Source;
@@ -850,20 +851,27 @@ fn site_load(
     Some((load, base))
 }
 
-/// The bytes of a descriptor table slot: descriptors of 32 bytes.
-const TABLE_SLOT_BYTES: u64 = 32;
+/// The bytes of a descriptor table slot, as the launch numbers its slots
+/// (`anaconda_pipeline::launch::table_slots`).
+const TABLE_SLOT_BYTES: u64 = SLOT_DWORDS as u64 * DWORD_BYTES;
 
 /// The slots of the descriptor tables at the launch SGPRs `tables` that a
 /// buffer instruction `cases` (a survey's) can reach reads its descriptor
 /// from, as `(table SGPR, slot)`: each slot a descriptor loaded whole off
 /// a table at a static offset covers. A descriptor loaded off any other
-/// launch SGPR, at any offset, is in no table slot. `None` when a buffer
-/// descriptor may come from a table slot the pass cannot name: one loaded
-/// off a table at an offset register, through a base that is no launch
-/// SGPR, or not loaded at all, or anything [`writes_within_tables`] does
-/// not follow (an instruction not decoded, a jump or call to a register,
-/// a path behind a call with no callee linked). So a slot outside the set
-/// is one the program never reads a buffer from, whatever it holds.
+/// launch SGPR, at any offset, is taken to be in no table slot. `None`
+/// when a buffer descriptor may come from a table slot the pass cannot
+/// name: one loaded off a table at an offset register, through a base
+/// that is no launch SGPR, or not loaded at all, or anything
+/// [`writes_within_tables`] does not follow (an instruction not decoded,
+/// a jump or call to a register, a path behind a call with no callee
+/// linked). So a slot outside the set is one the program reads no buffer
+/// from through its table, whatever it holds.
+// shortcut: a launch SGPR that is no table is assumed not to alias a
+// table's records. Once the view heap's base is loaded into its own
+// launch SGPR (the kind 5 view heap, compute replay plan PR B), a load
+// off it can read a named slot's record; a slot that holds no buffer is
+// then still refused by the wave, counted, not read wrong. Revisit then.
 pub(crate) fn table_slots_read_as_buffers(
     cases: &BTreeMap<usize, Reached>,
     tables: &BTreeSet<usize>,

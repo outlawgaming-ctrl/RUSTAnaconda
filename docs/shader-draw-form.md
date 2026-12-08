@@ -3066,16 +3066,26 @@ compute, and drawn from what the waves exported.
    the table slots a buffer instruction reads its descriptor from
    (`table_slots_read_as_buffers`): a descriptor loaded whole off a
    table SGPR at a static offset names the slots it covers, and one
-   loaded off any other launch SGPR (a root constant, a kind 5 row) is in
-   no table slot. Where the pass cannot place a buffer descriptor (an
+   loaded off any other launch SGPR (a root constant, a kind 5 row) is
+   taken to be in no table slot. That is a shortcut: it assumes no
+   launch SGPR that is no table aliases a table's records. Once the view
+   heap's base is in its own launch SGPR (the kind 5 view heap, compute
+   replay plan PR B), a load off it can read a named slot's record; a
+   slot there that holds no buffer is then refused by the wave, counted,
+   not read wrong. Revisit it then. Where the pass cannot place a buffer descriptor (an
    offset register off a table, a base that is no launch SGPR, a
    descriptor not loaded, a path the pass does not follow) every slot
    may be a buffer's. The named slots outside that set are the entry's
    `non_buffer_slots`, carried to the resolver; `dispatch_buffers`
-   passes over such a slot when it holds no buffer view and checks every
-   other slot as before (a table not read is still refused). An image
-   instruction the lowering does not run still stops the wave by its own
-   name. A dispatch is also given up to three memory regions
+   passes over such a slot whatever it holds, so no region is opened for
+   a buffer view there, and checks every other slot as before (a table
+   not read is still refused). An image instruction the lowering does
+   not run (its T# not traced, or point-filtered) still stops the wave by
+   its own name. A traced bilinear sample is lowered, and a compute
+   program with one is refused whole at pipeline creation as
+   `ComputeImage` ("a compute program samples an image"), before any
+   slot is checked. So the acceptance run looks for both
+   `ComputeDescriptor` and that refusal for the program. A dispatch is also given up to three memory regions
    (`COMPUTE_REGIONS`), not two: `dispatch_regions` gives the table's
    region, then for each named buffer no region given holds the region
    at its address, and refuses a buffer past the third
@@ -3100,4 +3110,10 @@ compute, and drawn from what the waves exported.
    program checked against the decoder and the interpreter), the slot
    rule checked offline against two title programs' code (not kept), and
    clippy-clean for a Windows target with the three-region WARP test,
-   which runs on Windows CI only. Not run there, on WARP or in the game.
+   which runs on Windows CI only. Not compiled by FXC, not run on WARP
+   or in the game. Still open: slot 2's contents confirmed from the full
+   log, not only the offline reading; the HLSL (`mem_dword`'s nested
+   select, `memory2` at u4, root parameter 8) on FXC and WARP through
+   Windows CI; and an `anaconda-measure` before/after run, which needs
+   the game: every launch block, draws' and mesh passes' included, grew
+   by the third region's three dwords.
