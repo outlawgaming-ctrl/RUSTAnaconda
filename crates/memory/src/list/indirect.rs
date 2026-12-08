@@ -239,6 +239,8 @@ pub struct Written {
     stale_ranges_most: usize,
     /// Times a buffer's ranges passed [`super::stale_bytes::STALE_RANGES_EACH_BUFFER`].
     ranges_overflowed: u64,
+    /// Times a record opened a buffer again.
+    reopenings: u64,
     /// The old rule (`ANACONDA_UNKNOWN_STALES_ARGUMENTS`): an argument a
     /// writable view reaches is stale while work whose writes are not known
     /// marks its buffer.
@@ -267,6 +269,10 @@ pub struct WrittenCounts {
     /// Times a buffer's stale ranges passed their cap, leaving it stale
     /// whole until it was opened again.
     pub ranges_overflowed: u64,
+    /// Times a record opened a buffer again, dropping its stale ranges: a
+    /// ring never reopened keeps an earlier frame's ranges, which a cap hit
+    /// alone does not tell apart from too many views in one opening.
+    pub reopenings: u64,
 }
 
 impl fmt::Display for WrittenCounts {
@@ -274,14 +280,15 @@ impl fmt::Display for WrittenCounts {
         write!(
             f,
             "buffers open {} (most {}), refusals of unknown writes {} of named writes {}, \
-             stale ranges {} (most {}), range caps hit {}",
+             stale ranges {} (most {}), range caps hit {}, reopenings {}",
             self.open,
             self.open_most,
             self.refused_unknown,
             self.refused_named,
             self.stale_ranges,
             self.stale_ranges_most,
-            self.ranges_overflowed
+            self.ranges_overflowed,
+            self.reopenings
         )
     }
 }
@@ -312,6 +319,7 @@ impl Written {
                 let opened = occupied.into_mut();
                 if after && !opened.open {
                     self.stale_ranges -= opened.stale.len();
+                    self.reopenings += 1;
                     opened.reopen();
                 }
                 opened
@@ -339,6 +347,7 @@ impl Written {
             stale_ranges: self.stale_ranges,
             stale_ranges_most: self.stale_ranges_most,
             ranges_overflowed: self.ranges_overflowed,
+            reopenings: self.reopenings,
         }
     }
 
@@ -1664,12 +1673,13 @@ mod tests {
             stale_ranges: 0,
             stale_ranges_most: 2,
             ranges_overflowed: 0,
+            reopenings: 1,
         };
         assert_eq!(written.counts(), counts);
         assert_eq!(
             counts.to_string(),
             "buffers open 1 (most 2), refusals of unknown writes 2 of named writes 3, \
-             stale ranges 0 (most 2), range caps hit 0"
+             stale ranges 0 (most 2), range caps hit 0, reopenings 1"
         );
     }
 

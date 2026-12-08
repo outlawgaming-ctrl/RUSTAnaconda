@@ -4484,7 +4484,13 @@ compute, and drawn from what the waves exported.
     ranges. A buffer holds at most 4096
     ranges; past it the buffer is stale whole until reopened, which
     refuses more, never less, so it is a counter, not a hatch. The
-    measure line adds `stale ranges N (most M), range caps hit K`.
+    measure line adds `stale ranges N (most M), range caps hit K,
+    reopenings R`: a ring that is not reopened each frame keeps an
+    earlier frame's ranges over the bytes this frame's arguments reuse,
+    so the next run should show the cap never hit and `most` well under
+    4096; `reopenings` tells a ring never reopened from one opening of
+    too many views. If the cap is hit, the next change is to join
+    touching ranges of different stalers before falling back to whole.
     **Unknown writes, approximated:** work whose writes are not known
     (`Writes::Unknown`: a mark, a refused dispatch of unknown writes, a
     made one of unknown writes whose wave stopped, work before a buffer's
