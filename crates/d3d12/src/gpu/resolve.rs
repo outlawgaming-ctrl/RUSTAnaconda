@@ -1540,7 +1540,7 @@ impl Resolve for DrawResolver {
         let waves = self.waves(&mut inner, what, bytes)?;
         let mut passes = Vec::new();
         for (first, groups) in compute_passes(groups) {
-            let block = compute_pass_launch(&sgprs, regions, first, group_sgpr);
+            let block = compute_pass_launch(&sgprs, &regions, first, group_sgpr);
             let at = inner
                 .launch
                 .write(&block)
