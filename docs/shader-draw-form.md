@@ -3179,3 +3179,29 @@ compute, and drawn from what the waves exported.
      array on the stack, not a `Vec`. A committed page not in the working
      set still goes to the region query (`VirtualQuery`), which the copy
      did not need; the next profile shows whether that costs.
+   - A title region's heap is opened with the regions' lock let go
+     (`SharedHeld::opened_at`, `OpenSlot`): the first caller marks the
+     region opening and opens it unlocked; another caller for it waits on
+     a condition variable for that open; a close (a commit that grows an
+     open allocation, a free) waits for it too, so a region is neither
+     closed nor freed while it opens. Lookups (`region`, `find`) no
+     longer wait for an open (run 233: one held every record thread for
+     663 ms). The lock stays a `Mutex`, not the plan's `RwLock`: the
+     stall was one long hold, not many readers, and the lookups are
+     short. The lock order stays replay, then held. A heap opened at
+     commit (`Opening::AtCommit`) still opens under the lock, before the
+     region is mapped.
+
+   Proof: compiled and unit tested (the GPU wait's tally, cap and texts;
+   the order of held work: never ahead of its value, never out of order,
+   a lower value pushed later waits, seen failing without that clamp;
+   the queue's writes and signals held while the GPU's work runs and
+   made before the next execute's wait check, seen failing without that
+   wait; a served buffer view's descriptor equals the decode's record,
+   and null, unmapped and over-the-cap views are refused as before; one
+   of two openers opens and the other waits, a failed open is tried
+   again), and clippy-clean for a Windows target. The WARP tests changed
+   or added (a write held for an execute is made only after its list
+   ran; the next execute reads what an unsettled execute's dispatch
+   wrote) and the Windows unit test of 17 resident pages were compiled,
+   not run. Not run in the game; no speed is measured here.
