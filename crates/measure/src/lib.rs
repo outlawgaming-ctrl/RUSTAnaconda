@@ -356,13 +356,21 @@ pub enum Hatch {
     /// `ComputeIndirectAssumed` or `MeshIndirectAssumed`. Removed when
     /// GPU-written memory is tracked whole (docs/design.md §5 step 6).
     IndirectUnseenPastUnknown,
+    /// A frame wait (device method 80, op 2) kept a shorter interval than
+    /// the one the title set, because `ANACONDA_FRAME_HZ` asked for more
+    /// frames a second. Frames may then run ahead of the title's own
+    /// timing, which its animation and physics may assume, so such a run
+    /// only measures how fast the host can go. Counted once per wait so
+    /// shortened. Removed with the switch in step 3, when frame waits
+    /// follow frame events and the GPU work their tokens stand for.
+    FrameIntervalShortened,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 45] = [
+    pub const ALL: [Hatch; 46] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -408,6 +416,7 @@ impl Hatch {
         Hatch::ComputeIndirectAssumed,
         Hatch::ComputePartialWriter,
         Hatch::IndirectUnseenPastUnknown,
+        Hatch::FrameIntervalShortened,
     ];
 
     /// The hatch's position in [`Self::ALL`].
