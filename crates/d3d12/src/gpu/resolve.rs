@@ -316,7 +316,8 @@ impl Ring {
         let bytes = dwords.len() as u64 * DWORD_BYTES;
         let at = self.ring.alloc(bytes).ok()?;
         // SAFETY: the ring handed out `bytes` from `at`, inside the mapped
-        // buffer, and no list in flight reads them (`execute` waits).
+        // buffer, and no list in flight reads them (`ran` frees a piece only once
+        // its list is settled, and the next execute settles the last first).
         unsafe {
             std::ptr::copy_nonoverlapping(
                 dwords.as_ptr(),

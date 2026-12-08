@@ -21,12 +21,18 @@
 //! and each stop reason a made draw reached counts
 //! `Hatch::ShaderStopped` (first-draw PR K item 7).
 //!
-//! Each value write (list slot 71) the lists hold is made on the CPU after
-//! the GPU took them, in list order and call order, so a `Signal` the
-//! title queues after the execute sees it. Each write counts
+//! Each value write (list slot 71), timestamp and signal (slot 72) the
+//! lists hold is made on the CPU once the host GPU has run every list
+//! handed to it so far, in list order and call order, after the writes of
+//! every execute before (`GpuMemory::after_work`, docs/shader-draw-form.md
+//! §12.4 step 23), so the title never sees a value before the work it
+//! follows has run. Each write and timestamp counts
 //! `Hatch::GraphicsNotServed`, made or not: its effect is not yet shown
-//! by a run, and a made write lands at submission, not when the host GPU
-//! reaches it. A destination not writable as it stands is not written.
+//! by a run, and a made write lands once all the host's work so far has
+//! run, not when the host GPU reaches it in its list. A destination not
+//! writable as it stands is not written. An execute first waits for the
+//! work and the writes of the executes before it, so what it reads of
+//! title memory is as when each execute blocked to its end.
 //!
 //! Each buffer copy (list slot 15) the lists hold is made on the CPU
 //! before the replay, in list order and call order, counted
@@ -242,10 +248,18 @@ fn submitted(this: *const Object, words: Words, last_token: u64) -> Option<Vec<&
 }
 
 /// Hands the recordings of `lists` to `gpu`, in order, with every list
-/// locked until the GPU has answered, makes their value writes, and notes
-/// on each list that an execute took it. Each write, made or not, is
-/// counted in `hatches`.
+/// locked until the GPU has answered, has it make their value writes,
+/// timestamps and signals once it has run them ([`title_writes`]), and
+/// notes on each list that an execute took it. Each write and timestamp,
+/// made or not, is counted in `hatches`.
+///
+/// It first waits for the GPU to finish the executes before
+/// ([`GpuMemory::finish_work`]): the copies made on the CPU, the reads of
+/// title memory below and the check of the lists' waits then see title
+/// memory, the earlier executes' signals included, as they did when an
+/// execute blocked to its end (docs/shader-draw-form.md §12.4 step 23).
 fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Executed {
+    gpu.finish_work();
     let mut locked: Vec<_> = lists.iter().map(|list| list.recording()).collect();
     // shortcut: each copy lands before any of the lists' draws runs, not
     // in order with them; replay it on the host GPU in order (step 3).
@@ -292,33 +306,61 @@ fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Exec
     }
     let executed = gpu.execute(&recordings);
     list::note_dispatches_made(executed.dispatches_made);
-    // shortcut: the value is written when the list is submitted, not when
-    // the host GPU reaches it; write it on the host queue's timeline once
-    // replayed work is waited on (step 3).
-    for (address, value) in recordings.iter().flat_map(|r| r.writes()) {
-        let bytes = value.to_le_bytes();
-        debug_assert_eq!(bytes.len() as u64, VALUE_BYTES);
-        // Each write is counted, made or not: what the call does is a
-        // reading of its call site that no run has shown, and a made write
-        // lands early (the shortcut above).
-        title_write(address, &bytes);
+    let writes = TitleWrites::of(&recordings);
+    // Each write and timestamp is counted, made or not: what the call does
+    // is a reading of its call site that no run has shown, and a made one
+    // lands once all the host's work so far has run, not when the host GPU
+    // reaches it in its list (the shortcut on `TitleWrites`).
+    for _ in 0..writes.values.len() + writes.timestamps.len() {
         hatches.add(Hatch::GraphicsNotServed);
     }
-    // shortcut: as the value writes: written at the submit, in ticks of
-    // the frequency the queue reports, from the host's clock; take the
-    // host queue's timestamps when lists run in order on it (step 3).
-    for address in recordings.iter().flat_map(|r| r.timestamps()) {
-        title_write(address, &host_ticks().to_le_bytes());
-        hatches.add(Hatch::GraphicsNotServed);
-    }
-    // shortcut: as the value writes; on the host queue's timeline (step 3).
-    for (address, value) in recordings.iter().flat_map(|r| r.signals()) {
-        title_write(address, &value.to_le_bytes());
-    }
+    gpu.after_work(Box::new(move || writes.make()));
     for recorded in &mut locked {
         recorded.mark_executed();
     }
     executed
+}
+
+/// The value writes (list slot 71), timestamps and signals (slot 72) of an
+/// execute's lists, in list order and call order, to be made once the host
+/// GPU has run the work handed to it so far ([`GpuMemory::after_work`]).
+// shortcut: made once all the host's work so far has run, not when the
+// host GPU reaches each in its list, and the timestamps are the host's
+// clock then; write them on the host queue's timeline (step 3).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TitleWrites {
+    values: Vec<(u64, u32)>,
+    timestamps: Vec<u64>,
+    signals: Vec<(u64, u64)>,
+}
+
+impl TitleWrites {
+    /// The writes `recordings` hold.
+    fn of(recordings: &[&Recording]) -> TitleWrites {
+        TitleWrites {
+            values: recordings.iter().flat_map(|r| r.writes()).collect(),
+            timestamps: recordings.iter().flat_map(|r| r.timestamps()).collect(),
+            signals: recordings.iter().flat_map(|r| r.signals()).collect(),
+        }
+    }
+
+    /// Makes them: the values, then the timestamps, in ticks of the
+    /// frequency the queue reports, then the signals, the order an execute
+    /// made them in when it blocked to its end. A destination not writable
+    /// as it stands is not written.
+    fn make(self) {
+        for (address, value) in self.values {
+            let bytes = value.to_le_bytes();
+            debug_assert_eq!(bytes.len() as u64, VALUE_BYTES);
+            title_write(address, &bytes);
+        }
+        for address in self.timestamps {
+            title_write(address, &host_ticks().to_le_bytes());
+        }
+        for (address, value) in self.signals {
+            title_write(address, &value.to_le_bytes());
+        }
+    }
 }
 
 /// Finds where each indirect dispatch `recording` holds takes its group
@@ -983,6 +1025,79 @@ mod tests {
         assert_eq!(unsafe { std::ptr::read_volatile(at as *const u64) }, 0x254);
         hand_over(&Fake::default(), &[wait], &hatches);
         assert_eq!(hatches.get(Hatch::GraphicsNotServed), 1, "now met");
+    }
+
+    /// A GPU whose work is still running when an execute returns: what
+    /// waits for it is held until `finish_work`.
+    #[derive(Default)]
+    struct Running {
+        held: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl std::fmt::Debug for Running {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Running")
+        }
+    }
+
+    impl GpuMemory for Running {
+        fn commit(&self, _address: u64, _len: u64) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn after_work(&self, action: Box<dyn FnOnce() + Send>) {
+            self.held.lock().unwrap().push(action);
+        }
+
+        fn finish_work(&self) {
+            let held = std::mem::take(&mut *self.held.lock().unwrap());
+            held.into_iter().for_each(|action| action());
+        }
+    }
+
+    #[test]
+    fn writes_and_signals_wait_for_the_work_and_the_next_execute_waits_for_them() {
+        let mut slots = [0u64; 2];
+        let [value_at, signal_at] = [0, 1].map(|i| &mut slots[i] as *mut u64 as u64);
+        let read = |at: u64| {
+            // SAFETY: the slots outlive the test; only an execute writes them.
+            unsafe { std::ptr::read_volatile(at as *const u64) }
+        };
+        let signal = list(&[
+            Command::WriteValue {
+                address: value_at,
+                value: 3,
+            },
+            DRAW,
+            Command::Signal {
+                address: signal_at,
+                value: 0x254,
+            },
+        ]);
+        let gpu = Running::default();
+        let hatches = HatchTally::new();
+        hand_over(&gpu, &[signal], &hatches);
+        assert_eq!(
+            [read(value_at), read(signal_at)],
+            [0, 0],
+            "nothing is seen while the work may run"
+        );
+        assert_eq!(
+            hatches.get(Hatch::GraphicsNotServed),
+            1,
+            "the write is counted"
+        );
+        let wait = list(&[Command::Wait {
+            address: signal_at,
+            value: 0x254,
+        }]);
+        hand_over(&gpu, &[wait], &hatches);
+        assert_eq!([read(value_at), read(signal_at)], [3, 0x254]);
+        assert_eq!(
+            hatches.get(Hatch::GraphicsNotServed),
+            1,
+            "the next execute saw the signal: its wait is met"
+        );
     }
 
     #[test]

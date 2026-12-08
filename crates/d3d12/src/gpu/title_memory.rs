@@ -12,6 +12,7 @@
 //! the first real resolver, which shares the regions and the draw
 //! pipelines with the heaps.
 
+use super::after_work::AfterWork;
 use super::blit::buffer_desc;
 use super::context::GpuContext;
 use super::draw::{compile_queue_counts, DrawPipelines};
@@ -165,12 +166,18 @@ pub struct TitleHeaps {
     /// (`ANACONDA_DRAW_RESOLVE`); the replayer owns another handle and
     /// drops it after the GPU is done with its resources.
     resolver: Option<Arc<DrawResolver>>,
+    /// The thread that makes the title's writes once the replayed work
+    /// before them has run, with the replayer (docs/shader-draw-form.md
+    /// §12.4 step 23). It drops before the replayer, having made every
+    /// write it held.
+    after_work: Option<AfterWork>,
     /// The replayer of the title's command lists, which are recorded when
     /// there is one (`ANACONDA_DRAW_REPLAY`). The last field: it keeps the
     /// GPU's queue alive, and so drops after everything made on the device.
-    /// The lock is held for a whole execute, its fence wait included, so
-    /// executes run one at a time in call order; it is taken before `held`
-    /// or `draws`, never after.
+    /// The lock is held for a whole execute, the wait for the last
+    /// execute's list included ([`Replayer::settle`]), so executes run one
+    /// at a time in call order; it is taken before `held` or `draws`,
+    /// never after.
     replay: Option<Mutex<Replayer>>,
 }
 
@@ -310,6 +317,7 @@ impl TitleHeaps {
             draws: None,
             at_creation: false,
             resolver: None,
+            after_work: None,
             replay: None,
         }
     }
@@ -390,6 +398,7 @@ impl TitleHeaps {
         if gpu.device() != &self.device {
             return Err("the replay context is on another device than the title's heaps".into());
         }
+        self.after_work = Some(AfterWork::new(gpu.clone())?);
         self.replay = Some(Mutex::new(Replayer::new(gpu, resolve)?));
         Ok(self)
     }
@@ -412,11 +421,27 @@ impl TitleHeaps {
         self.held.lock().unwrap().opened()
     }
 
-    /// Waits until no GPU work can use a heap, and holds it so: an execute
-    /// holds the replay lock until the GPU is done with it. Take it before
-    /// closing a heap (the lock order: replay, then held).
+    /// Waits until no GPU work can use a heap, and holds it so: the last
+    /// execute's list is settled, and the next is not recorded while the
+    /// replay lock is held. Take it before closing a heap (the lock order:
+    /// replay, then held).
     fn idle(&self) -> Option<MutexGuard<'_, Replayer>> {
-        self.replay.as_ref().map(|r| r.lock().unwrap())
+        self.replay.as_ref().map(|r| {
+            let mut replayer = r.lock().unwrap();
+            replayer.settle();
+            replayer
+        })
+    }
+
+    /// [`GpuMemory::finish_work`], then the stop reasons the settled lists
+    /// reached, which the next execute would report otherwise: for a
+    /// caller that reads what an execute did at once.
+    pub fn settle(&self) -> u64 {
+        let stops = self.idle().map_or(0, |mut replayer| replayer.take_stops());
+        if let Some(after_work) = &self.after_work {
+            after_work.finish();
+        }
+        stops
     }
 }
 
@@ -566,6 +591,21 @@ impl GpuMemory for TitleHeaps {
             longest_compile_wait,
             key_bytes,
         })
+    }
+
+    fn after_work(&self, action: Box<dyn FnOnce() + Send>) {
+        match &self.after_work {
+            Some(after_work) => after_work.push(action),
+            None => action(),
+        }
+    }
+
+    fn finish_work(&self) {
+        // The settled lists' stops stay for the next execute to report.
+        drop(self.idle());
+        if let Some(after_work) = &self.after_work {
+            after_work.finish();
+        }
     }
 
     fn execute(&self, lists: &[&Recording]) -> Executed {

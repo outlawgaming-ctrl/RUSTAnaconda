@@ -1105,17 +1105,30 @@ extern "win64" fn completed_value_address(this: *const Fence) -> *const AtomicU6
     unsafe { &(*this).value }
 }
 
-/// A queue's `Signal(fence, value)`: the fence completes at once.
-// shortcut: queues run nothing yet, so the work before a signal is done when
-// the signal is queued; complete the fence when the host queue reaches it
-// once the translator submits work (step 3).
+/// A queue's `Signal(fence, value)`: the fence completes once the host
+/// GPU has run every list executed so far, after the writes of those
+/// executes (`GpuMemory::after_work`, docs/shader-draw-form.md §12.4 step
+/// 23); at once when the run has no GPU or nothing is in flight.
+// shortcut: after all of the host's work so far, not only the queue's own;
+// complete the fence when the host queue reaches it once each title queue
+// has its own (step 3).
 extern "win64" fn queue_signal(this: *const Object, fence: *const Fence, value: u64) -> u32 {
     let words = [fence as usize, value as usize];
     trace::mark(QUEUE_KIND, QUEUE_SIGNAL, this as usize, &words);
     if !is_kind(fence.cast(), FENCE_KIND) {
         return E_INVALIDARG;
     }
-    fence_signal(fence, value)
+    // A fence lives for the process (`create_fence` leaks it), so its
+    // address may go to the thread that signals it.
+    let at = fence as usize;
+    let signal = move || {
+        fence_signal(at as *const Fence, value);
+    };
+    let held = with_run(|run| run.gpu().map(|gpu| gpu.after_work(Box::new(signal))));
+    if held.flatten().is_none() {
+        signal();
+    }
+    S_OK
 }
 
 /// A queue's `Wait(fence, value)`: nothing queued after it can start early,
@@ -1310,9 +1323,9 @@ fn frame_deadline(next: Option<Instant>, now: Instant, interval: Duration) -> (I
 /// `token`; op 2 waits on the token `token` holds, with the timeout, before
 /// the title presents. The tokens are not objects: the title never releases
 /// them.
-// shortcut: op 2 waits for the frame clock, not for the GPU work the token
-// stands for, as queues run nothing yet; wait for the host queue's fence
-// when the translator submits work (step 3).
+// shortcut: op 2 waits for all of the host's work so far and the writes
+// after it, then for the frame clock, not for the GPU work the token stands
+// for; wait for that work's fence when tokens are tied to it (step 3).
 extern "win64" fn device_80(
     this: *const Object,
     op: u32,
@@ -1331,7 +1344,14 @@ extern "win64" fn device_80(
         }
         2 => {
             trace::mark(DEVICE_KIND, DEVICE_80, this as usize, &[]);
-            with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+            // The frame's work and the writes after it are done before the
+            // title presents, as when each execute blocked to its end.
+            with_run(|r| {
+                r.hatches.add(Hatch::GraphicsNotServed);
+                if let Some(gpu) = r.gpu() {
+                    gpu.finish_work();
+                }
+            });
             let title_micros = FRAME_MICROS.load(Ordering::Relaxed);
             let micros = match shortened_frame_micros(title_micros, frame_hz()) {
                 Some(shorter) => {

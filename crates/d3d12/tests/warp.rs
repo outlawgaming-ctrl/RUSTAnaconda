@@ -36,6 +36,7 @@ use anaconda_shader::{
     VERTEX_STOPS,
 };
 use anaconda_window::blit::{blit, Image};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::{
@@ -782,9 +783,23 @@ fn a_recorded_list_is_replayed_into_its_target_and_the_rest_refused() {
     let sent = timeline.sent();
     let executed = heaps.execute(&[&first, &lone]);
     assert_eq!(timeline.sent(), sent + 1, "one host list for the execute");
+    // What waits for the list is made only once the GPU has run it, and
+    // a settle returns only then (§12.4 step 23).
+    let list_ran = Arc::new(AtomicBool::new(false));
+    let seen = list_ran.clone();
+    let on = gpu.clone();
+    heaps.after_work(Box::new(move || {
+        let ran = on.queue().timeline().completed() > sent;
+        seen.store(ran, Ordering::SeqCst);
+    }));
+    heaps.settle();
     assert!(
         timeline.completed() >= timeline.sent(),
-        "execute returned before the GPU had run its list"
+        "settle returned before the GPU had run the list"
+    );
+    assert!(
+        list_ran.load(Ordering::SeqCst),
+        "a write held for the list was made before the GPU had run it"
     );
     assert_eq!((executed.draws_made, executed.draws_waited), (1, 1));
     assert_eq!(executed.clears_made, 1);

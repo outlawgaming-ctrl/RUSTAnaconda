@@ -119,10 +119,26 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
     /// Replays the title's recorded `lists`, in order, and says what
     /// became of each draw, clear and dispatch
     /// (docs/shader-draw-form.md §9.6). A GPU that replays nothing refuses
-    /// them all.
+    /// them all. The GPU may still run them when it returns: what must
+    /// wait for that goes to [`after_work`](GpuMemory::after_work).
     fn execute(&self, lists: &[&list::Recording]) -> list::replay::Executed {
         list::replay::refuse_all(lists)
     }
+
+    /// Makes `action` once this GPU has run every list executed so far,
+    /// after every action given before it (docs/shader-draw-form.md §12.4
+    /// step 23): the title's value writes, timestamps and fence signals,
+    /// which the title must not see before the work they follow has run.
+    /// A GPU that runs nothing makes it at once.
+    fn after_work(&self, action: Box<dyn FnOnce() + Send>) {
+        action();
+    }
+
+    /// Blocks until this GPU has run every list executed so far and every
+    /// action given to [`after_work`](GpuMemory::after_work) before the
+    /// call is made: title memory, the title's fences included, is then as
+    /// the work so far left it. Never a spin.
+    fn finish_work(&self) {}
 
     /// What the present-like call reads back: the shown target's pixels,
     /// or why they could not be read (not an 8-bit RGBA target, or a host

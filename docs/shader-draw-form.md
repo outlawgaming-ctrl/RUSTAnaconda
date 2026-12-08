@@ -1135,10 +1135,14 @@ method is proven.
   list; after a failed D3D12 call they are kept until the replayer drops,
   as the GPU may still run it. A failed D3D12 call is logged once, counts
   what the list held as not made, and stops replay for the run.
-- After submitting, execute blocks on the timeline fence with an event. No
-  spin, no timeout. A queue signal made after it then completes at once and
-  is true, because the work is done. This is a marked shortcut until frame
-  time is measured.
+- After submitting, execute returns. The next execute, a heap's close and
+  the frame's read-back first wait on the timeline fence with an event (no
+  spin, no timeout) and then do what waited for the list: probes, stops,
+  the resolver's rings, the kept pipelines. The lists' value writes,
+  timestamps and signals, and every queue signal the title makes, are made
+  by one thread once the GPU has run all the work before them, in the order
+  they came; an execute and the frame-token wait first wait for those too
+  (§12.4 step 23). Before that step execute blocked to its end.
 - A list call that was not recorded marks the recording, and every draw,
   clear and dispatch after the mark is refused, first among the decode's
   reasons, as `Unresolved::Marked`: the unserved calls include the stencil
@@ -3123,9 +3127,10 @@ compute, and drawn from what the waves exported.
    Windows CI; and an `anaconda-measure` before/after run, which needs
    the game: every launch block, draws' and mesh passes' included, grew
    by the third region's three dwords.
-23. Built, cost only (after the profile of run 233; there is no step 22
-   on main yet, so this is numbered past it). What is made or refused
-   and every hatch count are unchanged.
+23. Built, cost and the GPU wait's place (after the profile of run 233).
+   What is
+   made or refused is unchanged; every hatch count is too, except that
+   `Hatch::ShaderStopped` is counted one execute late (below).
    - The wait for each execute's host list to run is timed
      (`GpuWaits`): the `[measure] replay:` line adds `GPU waits N
      totalling T ms, longest L ms` (`GPU waits busy` while an execute
@@ -3134,3 +3139,33 @@ compute, and drawn from what the waves exported.
      dispatches, mesh draws, probed textures and list splits), for the
      first `SLOW_GPU_WAITS_LOGGED` (32) of a run. The indirect flushes'
      waits and the capture's read-back are not in the count.
+   - The end-of-execute wait moves to the next user of the replayer
+     (`Replayer::settle`): the next execute, a heap's close (`idle`), the
+     frame's read-back and the replayer's drop. The execute's pipelines,
+     probes and the stops buffers of its dispatches wait in a pending
+     record; the settle reads them as the execute's end did, frees the
+     resolver's rings and keeps the stop reasons, which the next execute
+     reports (`Hatch::ShaderStopped` one execute late; the last
+     execute's are not counted if no execute follows). `REPLAY_SLOTS`
+     stays 1 and the flushes keep their own waits, so a split is still
+     exact and no two executes' lists merge on the submit thread. The
+     `GPU waits` count is now taken at the settle: the time the title
+     still waits for the GPU, not the list's whole run.
+   - The title's value writes, timestamps and signals of an execute, and
+     every queue `Signal`, go to one thread (`AfterWork`,
+     `GpuMemory::after_work`), which waits on the timeline with its own
+     event and makes them in the order they came, each only once the GPU
+     reached the value last sent when it came (`Completions`). The plan
+     moved only the lists' writes; the queue `Signal` completed its fence
+     at once, which was true only while execute blocked, so it moves too.
+   - Every execute first waits for the GPU and for those writes
+     (`GpuMemory::finish_work`), before its CPU buffer copies, its reads
+     of title memory and its check of the lists' waits, which therefore
+     see what they saw when execute blocked. Device method 80 op 2 (the
+     frame-token wait) does too, before the frame clock, as the title may
+     reuse the frame's memory after it. What overlaps the GPU is the
+     title's own work between two executes.
+   - After a failed wait the thread makes the writes at once, as an
+     execute made them after a host failure before. A settle whose wait
+     fails ends the replay as a failed submit does; the execute it
+     belongs to was already counted made.

@@ -1,7 +1,8 @@
 //! The host replayer of the title's recorded lists
 //! (docs/shader-draw-form.md §9.6, §9.9 step 10): each execute records the
-//! draws and clears that resolve into one host command list, submits it
-//! and blocks until the GPU has run it.
+//! draws and clears that resolve into one host command list and submits
+//! it; the next execute, a heap's close or the frame's read-back first
+//! waits until the GPU has run it ([`Replayer::settle`], §12.4 step 23).
 //!
 //! The topology is a triangle list, the only one the decode hands on: a
 //! draw under the console's rectangle list comes as a triangle list under
@@ -174,9 +175,10 @@ const _: () = {
 };
 
 /// The host lists a replayer keeps.
-// shortcut: one, as `execute` blocks until its list has run, so none is in
-// flight at the next begin; more come with the wait below when frame time
-// is measured (§9.6).
+// shortcut: one, as each execute settles the last before it records, so
+// none is in flight at the next begin and the submit thread never merges
+// two executes' lists, which a split relies on; more need a fence value per
+// resolver ring piece and staleness from an unsettled execute (§9.6).
 const REPLAY_SLOTS: usize = 1;
 
 /// What the host must name for a recorded draw or clear. Every default is
@@ -204,7 +206,9 @@ const REPLAY_SLOTS: usize = 1;
 ///   resolver can see;
 /// - the views, their resources, the resources barriers name and the
 ///   buffers behind the addresses stay (index buffers included) alive until
-///   `execute` returns, and after an execute that failed on
+///   the execute's list is settled ([`Replayer::settle`]: at the next
+///   execute, a heap's close, the frame's read-back or the replayer's
+///   drop), and after an execute that failed on
 ///   the host (the GPU may still run its list) until the heaps that own
 ///   the replayer drop.
 ///
@@ -683,6 +687,29 @@ pub struct Replayer {
     unknown_writers_logged: FirstUnknownWriters,
     /// The waits for each execute's host list to run, so far in the run.
     gpu_waits: GpuWaits,
+    /// The last execute's host list, while the GPU may still run it.
+    pending: Option<Pending>,
+    /// Stop reasons reached by lists settled since the last execute
+    /// returned, which the next one reports.
+    stops_unreported: u64,
+}
+
+/// An execute's host list the GPU may still be running, and what waits
+/// for it to have run ([`Replayer::settle`]).
+struct Pending {
+    /// The fence value of the list the execute submitted at its end;
+    /// `None` when it submitted none there, so nothing of it is in flight.
+    value: Option<u64>,
+    /// The pipelines its lists name: a list holds no reference to them.
+    kept: Vec<Pipeline>,
+    /// The textures probed after their draws, read once it has run.
+    probes: Vec<Probed>,
+    /// The `stops` buffer of each dispatch made since its last wait.
+    unwaited: Vec<u64>,
+    /// What the execute made, for the slow wait's line.
+    executed: Executed,
+    /// Lists the execute split.
+    splits: u64,
 }
 
 impl Replayer {
@@ -708,6 +735,8 @@ impl Replayer {
             stalings_logged: FirstStalings::default(),
             unknown_writers_logged: FirstUnknownWriters::default(),
             gpu_waits: GpuWaits::default(),
+            pending: None,
+            stops_unreported: 0,
         })
     }
 
@@ -728,12 +757,19 @@ impl Replayer {
         self.stale.written_counts()
     }
 
-    /// Replays `lists` in order into one host list and returns once the
-    /// GPU has run it. Nothing is submitted when nothing was made: no draw,
-    /// clear or barrier. After a host failure, logged once, every draw,
-    /// clear and barrier that reaches the host is refused for
+    /// Replays `lists` in order into one host list, once the last
+    /// execute's list has run ([`Replayer::settle`]), and returns once it
+    /// is submitted: the GPU may still be running it, until the next
+    /// settle. Nothing is submitted when nothing was made: no draw, clear
+    /// or barrier. The stop reasons reported are those of the lists
+    /// settled since the last execute returned (this one's, when it
+    /// submitted nothing at its end). After a host failure, logged once,
+    /// every draw, clear and barrier that reaches the host is refused for
     /// [`Unresolved::Host`].
     pub fn execute(&mut self, lists: &[&Recording]) -> Executed {
+        // The resolver's rings, the staleness and the stops the replay
+        // reads are then as they were when an execute blocked to its end.
+        self.settle();
         if self.failed.is_some() {
             return refuse_all(lists);
         }
@@ -759,8 +795,8 @@ impl Replayer {
             splits: 0,
         };
         let executed = replay(lists, &mut recorder, &mut self.stale);
-        // `kept` lives past the wait: to the end of this call, or in
-        // `failed` when the wait is not shown to have happened.
+        // `kept` lives past the wait: in `pending` until the settle, or in
+        // `failed` when the submit is not shown to have happened.
         let Recorder {
             list,
             kept,
@@ -796,26 +832,24 @@ impl Replayer {
             // No list open: nothing was made, or a flush submitted it all
             // and waited for it.
             (None, None) => Ok(None),
-            (None, Some(_)) => self
-                .submit_list()
-                .and_then(|value| self.wait_timed(value))
-                .map(Some),
+            (None, Some(_)) => self.submit_list().map(Some),
         };
         match result {
-            Ok(waited) => {
-                if let Some(waited) = waited {
-                    self.count_wait(waited, &executed, probes.len(), splits);
-                }
-                probes.iter().for_each(log_texels);
-                // Read before `ran` frees them: a buffer a stopped dispatch
-                // wrote is stale for the next execute's reads.
-                let stopped: Vec<bool> =
-                    unwaited.iter().map(|&s| self.resolve.stopped(s)).collect();
-                for (buffer, program) in self.stale.stops_read(&stopped) {
-                    log_staling(&mut self.stalings_logged, buffer, program, None);
+            Ok(value) => {
+                self.pending = Some(Pending {
+                    value,
+                    kept,
+                    probes,
+                    unwaited,
+                    executed,
+                    splits,
+                });
+                if value.is_none() {
+                    // Nothing in flight: settled now, as before.
+                    self.settle();
                 }
                 Executed {
-                    stops_reached: self.resolve.ran(),
+                    stops_reached: std::mem::take(&mut self.stops_unreported),
                     ..executed
                 }
             }
@@ -827,6 +861,54 @@ impl Replayer {
                 executed.host_failed()
             }
         }
+    }
+
+    /// Waits for the last execute's host list to run, if the GPU may
+    /// still be running it, then does what waits for that: logs its probed
+    /// texels, reads which of its dispatches stopped (a buffer a stopped
+    /// dispatch wrote is stale for the next execute's reads), lets the
+    /// resolver free its rings ([`Resolve::ran`]), keeping the stop reasons
+    /// for the next execute to report, and drops its pipelines. Every
+    /// user of the replayer's state calls it first: the next execute, the
+    /// frame's read-back, a heap's close ([`super::title_memory`]) and the
+    /// drop. A failed wait ends the replay as a failed submit does.
+    pub fn settle(&mut self) {
+        let Some(Pending {
+            value,
+            kept,
+            probes,
+            unwaited,
+            executed,
+            splits,
+        }) = self.pending.take()
+        else {
+            return;
+        };
+        if let Some(value) = value {
+            match self.wait_timed(value) {
+                Ok(waited) => self.count_wait(waited, &executed, probes.len(), splits),
+                Err(e) => {
+                    eprintln!("[graphics] replay: {e}; nothing more is replayed in this run");
+                    // The GPU may still write them, as `read_back` leaks its buffer.
+                    std::mem::forget(probes);
+                    self.failed = Some((e, kept));
+                    return;
+                }
+            }
+        }
+        probes.iter().for_each(log_texels);
+        // Read before `ran` frees them.
+        let stopped: Vec<bool> = unwaited.iter().map(|&s| self.resolve.stopped(s)).collect();
+        for (buffer, program) in self.stale.stops_read(&stopped) {
+            log_staling(&mut self.stalings_logged, buffer, program, None);
+        }
+        self.stops_unreported += self.resolve.ran();
+    }
+
+    /// The stop reasons reached by the lists settled since the last
+    /// execute returned, which the next execute would report otherwise.
+    pub fn take_stops(&mut self) -> u64 {
+        std::mem::take(&mut self.stops_unreported)
     }
 
     /// Logs, once each in the run, every reason `executed` refused a draw,
@@ -867,6 +949,7 @@ impl Replayer {
         texture: &ID3D12Resource,
         state: D3D12_RESOURCE_STATES,
     ) -> Result<Frame, String> {
+        self.settle();
         if let Some((e, _)) = &self.failed {
             return Err(format!("nothing is replayed after {e}"));
         }
@@ -953,10 +1036,6 @@ impl Replayer {
     }
 
     /// Blocks until the GPU reaches `value`, timed: how long it took.
-    // shortcut: blocks the title's execute until the GPU is done, so a
-    // signal made after it is true; let frames overlap (more
-    // REPLAY_SLOTS, the wait at the fence the title asks for) once
-    // frame time is measured (§9.6).
     fn wait_timed(&mut self, value: u64) -> Result<Duration, String> {
         let start = Instant::now();
         self.gpu.queue().timeline().wait(value, &mut self.event)?;
@@ -989,10 +1068,11 @@ impl Replayer {
 
 impl Drop for Replayer {
     fn drop(&mut self) {
-        // After a failure the GPU may still run the last list, which
-        // holds no reference to its pipelines, allocator or the
-        // resolver's resources: wait for it before the fields release
-        // them. Without a failure `execute` already waited.
+        // The GPU may still run the last list, which holds no reference
+        // to its pipelines, allocator or the resolver's resources: wait
+        // for it before the fields release them. After a failure, the
+        // queue is waited idle below.
+        self.settle();
         let Some((_, kept)) = self.failed.take() else {
             return;
         };
@@ -1368,7 +1448,7 @@ impl Recorder<'_> {
             None,
         )?;
         // SAFETY: the list is open; the texture is the resolver's, live
-        // until `execute` returns and in `state` after the draw (see
+        // until the execute is settled and in `state` after the draw (see
         // `Resolve::probe`); the buffer is kept in `probes` past the wait.
         unsafe { record_copies(list, texture, state, &buffer, &[(footprint, None)]) };
         let image = ProbedImage {
@@ -1661,7 +1741,7 @@ impl Recorder<'_> {
             // SAFETY: the list is open. The compute pipeline and its root
             // signature are kept with `pipeline` until the GPU has run the
             // list; the addresses and the heap are the resolver's, live
-            // until `execute` returns. The waves buffer is in the unordered
+            // until the execute is settled. The waves buffer is in the unordered
             // access state between passes, and `MESH_GROUPS_PER_PASS`
             // keeps the dispatch far under D3D12's group count limit.
             unsafe {
@@ -1780,8 +1860,8 @@ impl Recorder<'_> {
         let at = unsafe { waves.GetGPUVirtualAddress() };
         // SAFETY: the list is open. The pipeline and its root signature
         // are kept with `kept` until the GPU has run the list; the region,
-        // `waves` and the rings are the resolver's, live until `execute`
-        // returns. A pass's groups are at most `COMPUTE_GROUPS_PER_PASS`,
+        // `waves` and the rings are the resolver's, live until the execute
+        // is settled. A pass's groups are at most `COMPUTE_GROUPS_PER_PASS`,
         // far under D3D12's limit.
         unsafe {
             list.SetComputeRootSignature(&pipeline.root);
@@ -1893,7 +1973,7 @@ impl Recorder<'_> {
         self.read.extend([arguments.memory, arguments.memory1]);
         // SAFETY: the list is open. The pipeline and root signature are
         // kept until the GPU has run the list; the views and addresses are
-        // the resolver's, live until `execute` returns (see `Resolve`).
+        // the resolver's, live until the execute is settled (see `Resolve`).
         // The decode capped every count and checked every viewport and
         // rectangle. The draw sets all the state it uses, so none is left
         // from an earlier draw.
@@ -1977,7 +2057,7 @@ impl Recorder<'_> {
         };
         let list = self.list()?;
         // SAFETY: the list is open; the resource is the resolver's, live
-        // until `execute` returns and in the before state (see `Resolve`).
+        // until the execute is settled and in the before state (see `Resolve`).
         // The barrier borrows it, and `resource` outlives the call.
         unsafe { list.ResourceBarrier(&[host]) };
         Ok(())
