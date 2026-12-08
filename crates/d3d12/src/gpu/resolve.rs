@@ -88,7 +88,7 @@
 //!   buffer and a piece of the stop ring, read as a draw's is.
 
 use super::blit::{buffer_desc, committed, committed_on, shader_visible_heap};
-use super::draw::{host_format, DrawPipelines};
+use super::draw::{host_format, ComputeFacts, DrawPipelines};
 use super::replay::{
     self, Arguments, ComputeArguments, MeshArguments, MeshPass, Pipeline, Resolve,
 };
@@ -104,10 +104,11 @@ use anaconda_memory::list::replay::{
 use anaconda_memory::list::resolve::{
     compute_passes, compute_waves_bytes, dispatch_buffers, dispatch_regions, dispatch_sgprs,
     dispatch_table_address, draw_work, fetch_assumed_line, fetch_buffer, fetch_view, image_address,
-    launch_sgprs, made_line, memory_address, mesh_passes, mesh_work, placeholder, probe_line,
-    region_refusal, resource_description, stops_reached, table_address, table_shadowed,
-    target_refusal, vertex_line, waves_bytes, with_non_buffer_slots, DescriptorRefusal, DrawFacts,
-    ProbedImage, RegionsRefusal, SlotBuffer, COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
+    launch_sgprs, made_line, memory_address, mesh_passes, mesh_work, named_slots_line, placeholder,
+    probe_line, region_refusal, regions_wanted, regions_wanted_line, resource_description,
+    stops_reached, table_address, table_shadowed, target_refusal, vertex_line, wanted_addresses,
+    waves_bytes, with_non_buffer_slots, DescriptorRefusal, DrawFacts, ProbedImage, RegionsRefusal,
+    SlotBuffer, WantedFor, COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
 };
 use anaconda_memory::list::shader_view::{image_base, sampled};
 use anaconda_memory::list::table::tables_said;
@@ -655,6 +656,52 @@ impl DrawResolver {
         self.inner.lock().unwrap().log_once(line);
     }
 
+    /// Logs, the first time a dumped compute program's dispatch is taken,
+    /// made or refused, what its tables want (docs/shader-draw-form.md
+    /// §12.4 step 41): each named slot's dwords and the held commit of its
+    /// buffer, the regions its tables, view heap and named buffers want
+    /// folded with no cap, and each table's and the heap's commit, opening
+    /// nothing. Evidence only: whether more regions or tables as regions
+    /// are needed.
+    fn tables_wanted_once(
+        &self,
+        program: usize,
+        facts: &ComputeFacts,
+        dispatch: &ComputeDispatch<'_>,
+    ) {
+        if !self
+            .inner
+            .lock()
+            .unwrap()
+            .said
+            .first_time(Said::TablesWanted(program))
+        {
+            return;
+        }
+        let non_buffer = facts.surveyed.get().map_or(&[][..], Vec::as_slice);
+        let wanted = wanted_addresses(&facts.launch, &facts.table_slots, non_buffer, dispatch);
+        // The lookups take the held lock only; the lines go out after it.
+        let lines = {
+            let held = self.held.lock().unwrap();
+            let region_of = |at| held.region_of(at);
+            let slots = named_slots_line(&facts.table_slots, dispatch, region_of);
+            let regions = regions_wanted_line(&regions_wanted(&wanted, region_of));
+            let arenas: Vec<_> = wanted
+                .iter()
+                .filter(|(what, _)| !matches!(what, WantedFor::Slot(..)))
+                .map(|&(what, at)| format!("{what} at {at:#x} {}", arena_said(&held, at)))
+                .collect();
+            [
+                slots,
+                regions,
+                format!("commits of its tables [{}]", arenas.join("; ")),
+            ]
+        };
+        for line in lines {
+            eprintln!("[graphics] resolve: compute program {program}: {line} (evidence)");
+        }
+    }
+
     /// The region of title memory at `address` opened for a dispatch to
     /// write, or why not: no region holds it, it cannot be opened, it is
     /// placed without unordered access, or it is over 4 GiB.
@@ -805,6 +852,28 @@ impl WritableRegion {
                 .checked_add(bytes)
                 .is_some_and(|end| end <= self.base + self.len)
     }
+}
+
+/// What the held commit at `at` is, as a table's or the view heap's
+/// evidence says it (docs/shader-draw-form.md §12.4 step 41): none held, or
+/// its base and bytes, whether every page of it is committed and readable
+/// (a heap opens over such a commit only), and whether it is open and
+/// takes unordered access. Opens nothing.
+fn arena_said(held: &title_memory::Held, at: u64) -> String {
+    let Some((base, len)) = held.region_of(at) else {
+        return "in no held commit".to_string();
+    };
+    let committed = if title_memory::readable(base, len) {
+        "committed whole"
+    } else {
+        "not all committed"
+    };
+    let open = match held.open_unordered(base) {
+        None => "not open",
+        Some(true) => "open with unordered access",
+        Some(false) => "open without unordered access",
+    };
+    format!("in commit {base:#x}+{len:#x}, {committed}, {open}")
 }
 
 /// The refusal a resolve line names for `refusal`, a
@@ -1306,6 +1375,9 @@ impl Resolve for DrawResolver {
             liftable,
             attempt,
         );
+        if facts.dumped {
+            self.tables_wanted_once(program, &facts, dispatch);
+        }
         let (buffers, address, given) = made.map_err(|refused| match refused {
             Refused::Descriptor(refusal) => {
                 // Keyed on the program, so another slot or value logs no more.

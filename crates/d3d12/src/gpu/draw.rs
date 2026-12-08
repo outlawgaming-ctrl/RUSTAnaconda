@@ -714,6 +714,9 @@ pub struct ComputeFacts {
     /// from buffers (§12.4 step 36). Kept per program, not per text: two
     /// programs of one text share a pipeline state, each with its tables.
     pub tables: Option<ShapeTableBuffer>,
+    /// Whether the owner named it for evidence
+    /// (`anaconda_memory::ComputeProgram::dumped`, §12.4 step 41).
+    pub dumped: bool,
 }
 
 /// A compute program's shape tables on the GPU
@@ -1080,6 +1083,7 @@ impl DrawPipelines {
                             waves_a_group: entry.waves_a_group,
                             stop_names: Arc::new([entry.stop_names, Vec::new()]),
                             tables,
+                            dumped: entry.dumped,
                         };
                         Computed::Entry(entry.hlsl, Arc::new(facts))
                     }

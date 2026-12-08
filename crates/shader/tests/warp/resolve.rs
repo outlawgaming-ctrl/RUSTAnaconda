@@ -1014,6 +1014,7 @@ fn counts_of(program: &[u32], lowered: &Lowered, threads: usize) -> Counts {
         stop_names: draw_stop_names(lowered.stops()),
         shape_image: lowered.shape_image().0.to_vec(),
         shape_rows: lowered.shape_image().1,
+        dumped: false,
     })
 }
 
@@ -1727,6 +1728,7 @@ fn stores(slots: Vec<(u8, u16)>) -> Counts {
         stop_names: draw_stop_names(lowered.stops()),
         shape_image: lowered.shape_image().0.to_vec(),
         shape_rows: lowered.shape_image().1,
+        dumped: false,
     })
 }
 

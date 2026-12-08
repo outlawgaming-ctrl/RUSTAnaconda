@@ -347,6 +347,13 @@ impl Held {
         }
     }
 
+    /// Whether the region at `base` is open, and if so whether its buffer
+    /// takes unordered access: `None` when it is not open. Opens nothing.
+    pub(crate) fn open_unordered(&self, base: u64) -> Option<bool> {
+        let memory = self.regions.get(&base)?.opened.get()?;
+        Some(memory.writes_refused().is_none())
+    }
+
     /// Why the region at `base` was placed without unordered access, so
     /// no dispatch may write it; `None` when it allows it or is not open.
     pub(crate) fn writes_refused(&self, base: u64) -> Option<&Arc<str>> {

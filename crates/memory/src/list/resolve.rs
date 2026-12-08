@@ -434,6 +434,170 @@ pub fn dispatch_regions<R, E>(
     Ok(given)
 }
 
+/// What a dispatch wants a region of title memory for, in the evidence a
+/// dumped program's dispatch logs (docs/shader-draw-form.md §12.4 step
+/// 41): a table its launch names, the view heap, or a named slot's buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WantedFor {
+    /// The table of this root parameter.
+    Table(u8),
+    /// The bound view heap.
+    ViewHeap,
+    /// The buffer in this slot of the table of this root parameter.
+    Slot(u8, u16),
+}
+
+impl std::fmt::Display for WantedFor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WantedFor::Table(parameter) => write!(f, "table {parameter}"),
+            WantedFor::ViewHeap => write!(f, "view heap"),
+            WantedFor::Slot(parameter, slot) => write!(f, "table {parameter} slot {slot}"),
+        }
+    }
+}
+
+/// The title addresses `dispatch` wants regions for, each with what for,
+/// in order: each table `map` names that the dispatch binds, in launch
+/// order; the view heap when `map` names it and one is bound; then the
+/// buffer of each of `slots` (root parameter and slot) not in
+/// `non_buffer` that a host record or a decode with a bound names. No
+/// region is opened for them: evidence for how many a dispatch wants.
+pub fn wanted_addresses(
+    map: &StageMap,
+    slots: &[(u8, u16)],
+    non_buffer: &[(u8, u16)],
+    dispatch: &ComputeDispatch<'_>,
+) -> Vec<(WantedFor, u64)> {
+    let mut wanted = Vec::new();
+    for source in &map.sources {
+        match source.kind {
+            SourceKind::Table { parameter } => {
+                let handle = dispatch.tables.get(&u32::from(parameter));
+                wanted.extend(handle.map(|&handle| (WantedFor::Table(parameter), handle)));
+            }
+            SourceKind::ViewHeap => {
+                wanted.extend(dispatch.view_heap.map(|heap| (WantedFor::ViewHeap, heap)));
+            }
+            _ => {}
+        }
+    }
+    let buffers = slots
+        .iter()
+        .filter(|named| !non_buffer.contains(named))
+        .filter_map(|&(parameter, slot)| {
+            let descriptor = read_slot(table_read(dispatch, parameter), slot)?;
+            let bytes: Vec<u8> = descriptor
+                .raw
+                .iter()
+                .flat_map(|d| d.to_le_bytes())
+                .collect();
+            let view =
+                BufferView::from_descriptor(&bytes).or_else(|| title_written_view(descriptor))?;
+            Some((WantedFor::Slot(parameter, slot), view.address))
+        });
+    wanted.extend(buffers);
+    wanted
+}
+
+/// One held commit (base and bytes) that addresses a dispatch wants lie
+/// in, with each of them and what for; `commit` is `None` for those no
+/// held commit holds ([`regions_wanted`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegionWanted {
+    /// The commit, `None` for addresses in none.
+    pub commit: Option<(u64, u64)>,
+    /// What lies in it, in the order wanted.
+    pub wanted: Vec<(WantedFor, u64)>,
+}
+
+/// The distinct commits `wanted` lies in, each once, by `region_of` (a
+/// held-commit lookup that opens nothing), in the order first wanted;
+/// the addresses in none last, together. Folded with no cap, where
+/// [`dispatch_regions`] stops at the first buffer past its most: how many
+/// regions a dispatch wants (docs/shader-draw-form.md §12.4 step 41).
+pub fn regions_wanted(
+    wanted: &[(WantedFor, u64)],
+    region_of: impl Fn(u64) -> Option<(u64, u64)>,
+) -> Vec<RegionWanted> {
+    let mut regions: Vec<RegionWanted> = Vec::new();
+    let mut not_held = Vec::new();
+    for &(what, at) in wanted {
+        let Some(commit) = region_of(at) else {
+            not_held.push((what, at));
+            continue;
+        };
+        match regions.iter_mut().find(|r| r.commit == Some(commit)) {
+            Some(region) => region.wanted.push((what, at)),
+            None => regions.push(RegionWanted {
+                commit: Some(commit),
+                wanted: vec![(what, at)],
+            }),
+        }
+    }
+    if !not_held.is_empty() {
+        regions.push(RegionWanted {
+            commit: None,
+            wanted: not_held,
+        });
+    }
+    regions
+}
+
+/// The line on `regions` ([`regions_wanted`]): how many commits, then
+/// each with what lies in it, then what lies in none.
+pub fn regions_wanted_line(regions: &[RegionWanted]) -> String {
+    let said = |wanted: &[(WantedFor, u64)]| {
+        let each: Vec<_> = wanted
+            .iter()
+            .map(|(what, at)| format!("{what} at {at:#x}"))
+            .collect();
+        each.join(", ")
+    };
+    let held: Vec<_> = regions
+        .iter()
+        .filter_map(|r| {
+            let (base, len) = r.commit?;
+            Some(format!("{base:#x}+{len:#x} [{}]", said(&r.wanted)))
+        })
+        .collect();
+    let mut line = format!("regions wanted {}: {}", held.len(), held.join("; "));
+    if let Some(none) = regions.iter().find(|r| r.commit.is_none()) {
+        line.push_str(&format!("; in no held commit [{}]", said(&none.wanted)));
+    }
+    line
+}
+
+/// The line on each of `slots` (root parameter and slot) `dispatch`'s
+/// tables hold: its decode and raw dwords as read at the execute, and the
+/// held commit `region_of` finds its buffer in, or why there is none: the
+/// first line of a dumped program's evidence (docs/shader-draw-form.md
+/// §12.4 step 41).
+pub fn named_slots_line(
+    slots: &[(u8, u16)],
+    dispatch: &ComputeDispatch<'_>,
+    region_of: impl Fn(u64) -> Option<(u64, u64)>,
+) -> String {
+    let said: Vec<_> = slots
+        .iter()
+        .map(|&(parameter, slot)| {
+            let head = format!("table {parameter} slot {slot}");
+            let Some(descriptor) = read_slot(table_read(dispatch, parameter), slot) else {
+                return format!("{head} not read");
+            };
+            let commit = match descriptor.decoded {
+                TableDescriptor::Buffer { base, bytes, .. } if bytes != 0 => region_of(base)
+                    .map_or("in no held commit".to_string(), |(at, len)| {
+                        format!("in commit {at:#x}+{len:#x}")
+                    }),
+                _ => "no bytes".to_string(),
+            };
+            format!("{head} {descriptor} {commit}")
+        })
+        .collect();
+    format!("named slots [{}]", said.join("; "))
+}
+
 /// The handle of the first table `sources` names that `tables` binds.
 fn first_table(sources: &[Source], tables: &BTreeMap<u32, u64>) -> Option<u64> {
     sources.iter().find_map(|source| match source.kind {
@@ -2355,6 +2519,113 @@ mod tests {
         // One fewer region allowed refuses the third.
         let fewer = dispatch_regions(REGIONS[0], &buffers, MOST - 1, open, holds);
         assert!(matches!(fewer, Err(RegionsRefusal::PastMost { buffer, .. }) if buffer.slot == 2));
+    }
+
+    #[test]
+    fn the_regions_wanted_count_each_commit_once_and_name_every_buffer() {
+        let region_of = |at| open(at).ok();
+        let at = |n: usize, offset: u64| REGIONS[n].0 + offset;
+        let wanted = [
+            (WantedFor::Table(0), at(0, 0x100)),
+            (WantedFor::Table(1), at(1, 0)),
+            (WantedFor::ViewHeap, 0x9_0000_0000),
+            (WantedFor::Slot(1, 8), at(1, 0x200)),
+            (WantedFor::Slot(0, 9), at(2, 0)),
+            (WantedFor::Slot(0, 24), at(3, 0)),
+            (WantedFor::Slot(0, 25), at(3, 0x40)),
+        ];
+        let regions = regions_wanted(&wanted, region_of);
+        let commits: Vec<_> = regions.iter().map(|r| r.commit).collect();
+        // Four commits, each once, past the three dispatch_regions gives.
+        assert_eq!(
+            commits,
+            [
+                Some(REGIONS[0]),
+                Some(REGIONS[1]),
+                Some(REGIONS[2]),
+                Some(REGIONS[3]),
+                None
+            ]
+        );
+        assert_eq!(
+            regions[1].wanted,
+            [wanted[1], wanted[3]],
+            "a buffer in table 1's commit"
+        );
+        assert_eq!(regions[3].wanted, [wanted[5], wanted[6]]);
+        assert_eq!(regions[4].wanted, [wanted[2]], "the heap in none");
+        // dispatch_regions stops at the first buffer past its most.
+        let buffers: Vec<_> = (1..=3u16)
+            .map(|n| slot_buffer(n, REGIONS[usize::from(n)].0))
+            .collect();
+        let refused = dispatch_regions(REGIONS[0], &buffers, MOST, open, holds);
+        assert!(matches!(refused, Err(RegionsRefusal::PastMost { .. })));
+        let line = regions_wanted_line(&regions);
+        assert!(
+            line.starts_with("regions wanted 4: 0x100000000+0x1000 [table 0 at 0x100000100]; "),
+            "{line}"
+        );
+        assert!(
+            line.ends_with("; in no held commit [view heap at 0x900000000]"),
+            "{line}"
+        );
+        assert_eq!(
+            regions_wanted_line(&regions_wanted(&[], region_of)),
+            "regions wanted 0: "
+        );
+    }
+
+    #[test]
+    fn a_dispatch_wants_its_named_tables_its_heap_and_each_named_buffer() {
+        let table = |first, parameter| Source {
+            first,
+            kind: SourceKind::Table { parameter },
+        };
+        let map = StageMap {
+            user_sgprs: 8,
+            sources: vec![
+                table(4, 0),
+                table(5, 1),
+                Source {
+                    first: 6,
+                    kind: SourceKind::ViewHeap,
+                },
+            ],
+        };
+        let title = title_v_sharp(BUFFER_AT + 0x1000, 0x40);
+        let mut dispatch = read_slots(
+            10,
+            &[(1, record(BUFFER_AT, 4)), (2, [0x63; 32]), (9, title)],
+        );
+        dispatch.view_heap = Some(0x7000_0000);
+        let slots = [(0, 0), (0, 1), (0, 2), (0, 9), (1, 0)];
+        let wanted = wanted_addresses(&map, &slots, &[(0, 9)], &dispatch);
+        // Table 1 is not bound; slot 0 holds zeros, slot 2 no buffer, and
+        // slot 9 is read as no buffer.
+        assert_eq!(
+            wanted,
+            [
+                (WantedFor::Table(0), TABLE_AT),
+                (WantedFor::ViewHeap, 0x7000_0000),
+                (WantedFor::Slot(0, 1), BUFFER_AT),
+            ]
+        );
+        let with_title = wanted_addresses(&map, &slots, &[], &dispatch);
+        assert_eq!(
+            with_title.last(),
+            Some(&(WantedFor::Slot(0, 9), BUFFER_AT + 0x1000))
+        );
+        // The slots' line: each read with its commit, or why none.
+        let line = named_slots_line(&[(0, 9), (0, 0), (0, 20)], &dispatch, |at| {
+            (at == BUFFER_AT + 0x1000).then_some((BUFFER_AT, 0x10_0000))
+        });
+        let slot_9 =
+            "named slots [table 0 slot 9 0x300001000+0x40 writes unchecked raw [1000 3 40 ";
+        assert!(line.starts_with(slot_9), "{line}");
+        let slot_0 = "0 0 0 0] in commit 0x300000000+0x100000; \
+                      table 0 slot 0 0x0+0x0 writes unchecked raw [0 0 0 0 0 0 0 0] no bytes; ";
+        assert!(line.contains(slot_0), "{line}");
+        assert!(line.ends_with("; table 0 slot 20 not read]"), "{line}");
     }
 
     #[test]
