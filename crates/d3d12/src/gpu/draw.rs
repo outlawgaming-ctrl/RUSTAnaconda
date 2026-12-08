@@ -967,6 +967,7 @@ impl DrawPipelines {
             marked: 0,
             flagged: self.flagged,
             started_by_mark: self.started_by_mark,
+            widened: self.wide.len(),
         }
     }
 
