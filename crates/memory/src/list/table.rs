@@ -248,9 +248,9 @@ impl WriteTargets {
     /// GPU-written after; nothing logs that change. A copy's mark is kept: the copy landed out of order either way. Both
     /// kinds take three u32 counts, so one width serves them.
     pub fn seen_argument(&self, argument: Argument) -> Argument {
-        let unseen = !self.writable(argument.at, MESH_ARGUMENT_BYTES);
+        // Only a barrier's mark is tested: the lookup is skipped for the rest.
         match argument.writer {
-            Writer::Barrier if unseen => Argument {
+            Writer::Barrier if !self.writable(argument.at, MESH_ARGUMENT_BYTES) => Argument {
                 writer: Writer::Unseen,
                 ..argument
             },
