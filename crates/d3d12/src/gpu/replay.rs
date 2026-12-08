@@ -62,7 +62,9 @@ use anaconda_memory::list::barrier::{
     GROUP_RECORDS_AT, LAYOUT_AT, RESOURCE_AT, SUBRESOURCES_AT, SYNC_AT, TEXTURE_BARRIER_BYTES,
     TEXTURE_GROUP,
 };
-use anaconda_memory::list::indirect::{FirstStalings, FirstUnknownWriters, WrittenCounts};
+use anaconda_memory::list::indirect::{
+    FirstStalings, FirstUnknownWriters, StaledBy, WrittenCounts,
+};
 use anaconda_memory::list::replay::{
     passed_log_mark, refuse_all, replay, ArgumentRead, Barrier, Bindings, Clear, ComputeDispatch,
     DepthStencilClear, Dispatch, Draw, Executed, FirstDispatches, FirstMeshIndirects, Frame, Host,
@@ -912,8 +914,8 @@ impl Replayer {
         probes.iter().for_each(log_texels);
         // Read before `ran` frees them.
         let stopped: Vec<bool> = unwaited.iter().map(|&s| self.resolve.stopped(s)).collect();
-        for (buffer, program) in self.stale.stops_read(&stopped) {
-            log_staling(&mut self.stalings_logged, buffer, program, None);
+        for (buffer, (program, by)) in self.stale.stops_read(&stopped) {
+            log_staling(&mut self.stalings_logged, buffer, program, by);
         }
         self.stops_unreported += self.resolve.ran();
     }
@@ -1505,20 +1507,14 @@ fn index_format(format: IndexFormat) -> DXGI_FORMAT {
 }
 
 /// Logs `buffer` left stale by compute `program` (`None`: none, or a list
-/// call replay never saw), refused as `why` (`None`: made, and a wave of
-/// it stopped), the first time that writer stales it, for its first
+/// call replay never saw), refused or stopped as `by` (a stop kept as
+/// unknown says so), the first time that writer stales it, for its first
 /// writers ([`FirstStalings`]): what still stales an indirect argument's
-/// buffer (docs/shader-draw-form.md §12.4 step 18).
-fn log_staling(
-    logged: &mut FirstStalings,
-    buffer: u64,
-    program: Option<usize>,
-    why: Option<Unresolved>,
-) {
-    if logged.take(buffer, (program, why)) {
+/// buffer (docs/shader-draw-form.md §12.4 steps 18 and 33).
+fn log_staling(logged: &mut FirstStalings, buffer: u64, program: Option<usize>, by: StaledBy) {
+    if logged.take(buffer, (program, by)) {
         let program = program.map_or("none".to_string(), |p| p.to_string());
-        let why = why.map_or("stopped".to_string(), |why| format!("{why:?}"));
-        eprintln!("[graphics] replay: buffer at {buffer:#x} staled by program {program} ({why})");
+        eprintln!("[graphics] replay: buffer at {buffer:#x} staled by program {program} ({by})");
     }
 }
 
@@ -1631,8 +1627,8 @@ impl Host for Recorder<'_> {
 
     /// Logs each buffer's first distinct writers that leave it stale
     /// ([`log_staling`]).
-    fn staled(&mut self, buffer: u64, program: Option<usize>, why: Option<Unresolved>) {
-        log_staling(self.stalings_logged, buffer, program, why);
+    fn staled(&mut self, buffer: u64, program: Option<usize>, by: StaledBy) {
+        log_staling(self.stalings_logged, buffer, program, by);
     }
 
     /// Logs each writer of unknown writes once, as staling every open

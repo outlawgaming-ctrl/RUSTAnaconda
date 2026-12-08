@@ -344,8 +344,9 @@ impl Written {
     /// again since; by unknown work only when its writes are not known. A
     /// dispatch `stopped` does not reach is taken to have stopped: its
     /// stops are unknown. Returns each buffer a stopped one left stale,
-    /// with its program, in the order they were made.
-    pub fn stops_read(&mut self, stopped: &[bool]) -> Vec<(u64, Option<usize>)> {
+    /// with its program and whether it was kept as unknown, in the order
+    /// they were made.
+    pub fn stops_read(&mut self, stopped: &[bool]) -> Vec<(u64, Staler)> {
         let mut staled = Vec::new();
         let unchecked = std::mem::take(&mut self.unchecked);
         for (n, dispatch) in unchecked.into_iter().enumerate() {
@@ -360,7 +361,10 @@ impl Written {
                         opened.unknown_stale = true;
                         self.open_not_unknown_stale.remove(&address);
                     }
-                    staled.push((address, dispatch.program));
+                    let by = StaledBy::Stopped {
+                        writes_unknown: dispatch.unknown,
+                    };
+                    staled.push((address, (dispatch.program, by)));
                 }
             }
         }
@@ -427,9 +431,34 @@ pub enum Writes {
 pub const STALINGS_LOGGED_EACH_BUFFER: usize = 32;
 
 /// What left a buffer stale: the compute program bound (`None`: none, or
-/// a list call replay never saw), and the reason its dispatch was refused
-/// (`None`: it was made, and a wave of it stopped).
-pub type Staler = (Option<usize>, Option<Unresolved>);
+/// a list call replay never saw), and how its dispatch did ([`StaledBy`]).
+pub type Staler = (Option<usize>, StaledBy);
+
+/// How a dispatch that left a buffer stale did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaledBy {
+    /// It was refused for this reason.
+    Refused(Unresolved),
+    /// It was made, and a wave of it stopped; `writes_unknown` when it was
+    /// kept as unknown ([`Written::made`]), so it staled every open
+    /// buffer, not only those its writes name. A run's log tells the two
+    /// apart (docs/shader-draw-form.md §12.4 step 33).
+    Stopped { writes_unknown: bool },
+}
+
+impl fmt::Display for StaledBy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(why) => write!(f, "{why:?}"),
+            Self::Stopped {
+                writes_unknown: false,
+            } => write!(f, "stopped"),
+            Self::Stopped {
+                writes_unknown: true,
+            } => write!(f, "stopped, writes unknown"),
+        }
+    }
+}
 
 /// The writers each buffer was logged as left stale by, so that a host
 /// logs each buffer's first [`STALINGS_LOGGED_EACH_BUFFER`] distinct
@@ -475,6 +504,23 @@ impl FirstUnknownWriters {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stop of a dispatch kept with the buffers its writes name.
+    const NAMED: StaledBy = StaledBy::Stopped {
+        writes_unknown: false,
+    };
+    /// A stop of a dispatch kept as unknown.
+    const UNKNOWN: StaledBy = StaledBy::Stopped {
+        writes_unknown: true,
+    };
+
+    #[test]
+    fn a_stop_says_whether_its_writes_were_unknown() {
+        assert_eq!(NAMED.to_string(), "stopped");
+        assert_eq!(UNKNOWN.to_string(), "stopped, writes unknown");
+        let refused = StaledBy::Refused(Unresolved::ComputeUndescribed);
+        assert_eq!(refused.to_string(), "ComputeUndescribed");
+    }
 
     const BUFFER: u64 = 0xd659_c000;
     const OTHER: u64 = 0xd659_d000;
@@ -598,7 +644,7 @@ mod tests {
         // unknown work.
         let mut written = both_open();
         written.made(Some(1), &Writes::Named(vec![OTHER, 0x10]));
-        assert_eq!(written.stops_read(&[true]), [(OTHER, Some(1))]);
+        assert_eq!(written.stops_read(&[true]), [(OTHER, (Some(1), NAMED))]);
         assert_eq!(of(&written, BUFFER), Freshness::Fresh);
         assert_eq!(of(&written, OTHER), Freshness::Stale);
         assert!(!written.unseen_past_unknown(&argument(OTHER, Writer::Unseen)));
@@ -612,7 +658,7 @@ mod tests {
         // Its stops not given: taken as stopped, still only what it names.
         let mut written = both_open();
         written.made(Some(1), &Writes::Named(vec![OTHER]));
-        assert_eq!(written.stops_read(&[]), [(OTHER, Some(1))]);
+        assert_eq!(written.stops_read(&[]), [(OTHER, (Some(1), NAMED))]);
         assert_eq!(of(&written, BUFFER), Freshness::Fresh);
         // Its writes not known, or a group-shared program's: every open
         // buffer, by unknown work.
@@ -623,7 +669,7 @@ mod tests {
         ] {
             let mut written = both_open();
             written.made(Some(1), &writes);
-            let staled = [(BUFFER, Some(1)), (OTHER, Some(1))];
+            let staled = [(BUFFER, (Some(1), UNKNOWN)), (OTHER, (Some(1), UNKNOWN))];
             assert_eq!(written.stops_read(&[true]), staled, "{writes:?}");
             assert!(written.unseen_past_unknown(&argument(OTHER, Writer::Unseen)));
             assert!(written.refused(&Writes::Unknown).is_empty(), "{writes:?}");
@@ -723,11 +769,12 @@ mod tests {
     #[test]
     fn each_buffer_s_distinct_writers_are_taken_once_under_its_cap() {
         let mut first = FirstStalings::default();
-        let refused = Some(Unresolved::Marked);
+        let refused = StaledBy::Refused(Unresolved::Marked);
         assert!(first.take(BUFFER, (None, refused)));
         assert!(!first.take(BUFFER, (None, refused)), "the same writer");
-        assert!(first.take(BUFFER, (Some(0), None)), "a stopped one");
-        for program in 1..STALINGS_LOGGED_EACH_BUFFER - 1 {
+        assert!(first.take(BUFFER, (Some(0), NAMED)), "a stopped one");
+        assert!(first.take(BUFFER, (Some(0), UNKNOWN)), "stopped, unknown");
+        for program in 1..STALINGS_LOGGED_EACH_BUFFER - 2 {
             assert!(first.take(BUFFER, (Some(program), refused)));
         }
         let past = (Some(STALINGS_LOGGED_EACH_BUFFER), refused);
@@ -764,7 +811,7 @@ mod tests {
         assert!(!risked(&written));
         // A made dispatch whose wave stopped is work not known too.
         written.made(Some(7), &Writes::Unknown);
-        assert_eq!(written.stops_read(&[true]), [(BUFFER, Some(7))]);
+        assert_eq!(written.stops_read(&[true]), [(BUFFER, (Some(7), UNKNOWN))]);
         assert_eq!(of(&written, BUFFER), Freshness::Stale);
         assert_eq!(unseen(&written), Freshness::Cpu);
         assert!(risked(&written));
