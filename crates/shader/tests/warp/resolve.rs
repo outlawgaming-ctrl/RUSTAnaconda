@@ -25,9 +25,10 @@ use super::draw::{
 use super::mesh::{meshlets, triangles};
 use super::turn;
 use crate::corpus::compute::{
-    HEAP_LOADS, HEAP_LOADS_HEAP_SGPR, HEAP_LOADS_INDEX, HEAP_LOADS_INDEX_SGPR,
-    HEAP_LOADS_TABLE_SGPR, HEAP_LOADS_USER_SGPRS, TABLE_STORES, TABLE_STORES_CONSTANT_SGPR,
-    TABLE_STORES_RECORD, TABLE_STORES_TABLE_SGPR, TABLE_STORES_USER_SGPRS,
+    table_stores_through, HEAP_LOADS, HEAP_LOADS_HEAP_SGPR, HEAP_LOADS_INDEX,
+    HEAP_LOADS_INDEX_SGPR, HEAP_LOADS_TABLE_SGPR, HEAP_LOADS_USER_SGPRS, TABLE_STORES,
+    TABLE_STORES_CONSTANT_SGPR, TABLE_STORES_RECORD, TABLE_STORES_TABLE_SGPR,
+    TABLE_STORES_USER_SGPRS,
 };
 use crate::corpus::mesh::{self, FIRST_GROUP, GROUPS, MESH_GROUP};
 use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT, VERTEX_FROM_SGPRS};
@@ -1732,11 +1733,18 @@ impl Allocation {
             )
         };
         assert!(!host.is_null());
-        // SAFETY: the allocation is ALLOCATION_BYTES long, and not yet
-        // shared.
-        unsafe { std::slice::from_raw_parts_mut(host.cast::<u32>(), ALLOCATION_BYTES / 4) }
+        let allocation = Allocation(host);
+        allocation.fill(fill);
+        allocation
+    }
+
+    /// Sets each dword to `fill`, while no list the replayer has not
+    /// finished with uses it.
+    fn fill(&self, fill: u32) {
+        // SAFETY: the allocation is ALLOCATION_BYTES long, and the
+        // replayer has waited for its lists before `execute` returns.
+        unsafe { std::slice::from_raw_parts_mut(self.0.cast::<u32>(), ALLOCATION_BYTES / 4) }
             .fill(fill);
-        Allocation(host)
     }
 
     fn address(&self) -> u64 {
@@ -1768,16 +1776,22 @@ fn dwords_at(address: u64, bytes: usize) -> Vec<u32> {
 /// [`TABLE_STORES`]' entry as program 0, its launch map a table at s4 and
 /// one root constant at s5, its rows naming table 0's `slots`.
 fn stores(slots: Vec<(u8, u16)>) -> Counts {
-    stores_through(0, slots)
+    table_stores(TABLE_STORES, slots)
 }
 
-/// As [`stores`], with the program loading its buffer descriptor from
-/// table slot `slot` instead of slot 0: the offset of its
-/// `s_load_dwordx4 s[8:11], s[4:5]` (dword 3, bits 0..21) is the slot's.
-fn stores_through(slot: u8, slots: Vec<(u8, u16)>) -> Counts {
-    let mut program = TABLE_STORES.to_vec();
-    assert_eq!(program[3], 0xfa00_0000, "s_load_dwordx4's offset");
-    program[3] |= u32::from(slot) * DESCRIPTOR_BYTES as u32;
+/// As [`stores`], with the program storing through the buffer descriptor
+/// in each of table slots `read` in turn ([`table_stores_through`]).
+fn stores_through(read: &[u16], slots: Vec<(u8, u16)>) -> Counts {
+    let offsets: Vec<u32> = read
+        .iter()
+        .map(|&slot| u32::from(slot) * DESCRIPTOR_BYTES as u32)
+        .collect();
+    table_stores(&table_stores_through(&offsets), slots)
+}
+
+/// `program`, of [`TABLE_STORES`]' launch, as program 0: a table at s4
+/// and one root constant at s5, its rows naming table 0's `slots`.
+fn table_stores(program: &[u32], slots: Vec<(u8, u16)>) -> Counts {
     let launch = StageMap {
         user_sgprs: TABLE_STORES_USER_SGPRS,
         sources: vec![
@@ -1794,7 +1808,7 @@ fn stores_through(slot: u8, slots: Vec<(u8, u16)>) -> Counts {
             },
         ],
     };
-    lowered_program(&program, launch, slots)
+    lowered_program(program, launch, slots)
 }
 
 /// `program`'s entry as program 0, with its launch map and its rows
@@ -2237,7 +2251,8 @@ fn a_link_is_a_buffer_of_no_bytes() {
 /// survey, made at the first refusal they cause, §12.4 step 26): the table
 /// and a buffer in each of [`COMPUTE_REGIONS`] slots are one region too
 /// many (`Refused::Regions`), the program reads a buffer from slot 0 only,
-/// so the dispatch is made with two, writes slot 0's buffer and leaves the
+/// so the dispatch is made with two on the default entry, the program
+/// not widened (§12.4 step 46), writes slot 0's buffer and leaves the
 /// others unchanged. A buffer past the regions the launch block holds is
 /// refused headless (`anaconda_memory::list::resolve` tests, `PastMost`).
 #[test]
@@ -2263,6 +2278,7 @@ fn slots_never_read_as_buffers_are_passed_over_past_the_most_regions() {
     write_table(table, &records);
     let executed = title.execute(&store_list(table));
     assert_eq!(executed.dispatches_made, 1, "{executed:?}");
+    assert_eq!(widened(&title), 0, "two regions after the survey");
     assert_eq!(
         executed.dispatches_refused.of(Unresolved::Memory),
         0,
@@ -2275,15 +2291,48 @@ fn slots_never_read_as_buffers_are_passed_over_past_the_most_regions() {
     }
 }
 
-/// What this proves (§12.4 step 46): a dispatch given as many regions as
-/// it may hold, the table's and a buffer in each of the next
-/// `COMPUTE_REGIONS - 1` slots, binds the last of them from its view
-/// record: a program that stores through the last slot's buffer writes
-/// that buffer, through a region past the third, and leaves the others
-/// unchanged. Compiled in line, so this is the whole on-demand path: the
-/// dispatch is refused past the default entry's three regions, the wide
-/// entry is made, and the dispatch is given its regions again and bound
-/// over the wide root signature.
+/// The table slots the wide resolver tests' program stores through: one
+/// buffer region each, so with the table's region one past the default
+/// entry's three after the slot survey passes over the slots before
+/// them.
+const WIDE_READ: [u16; 3] = [
+    COMPUTE_REGIONS as u16 - 4,
+    COMPUTE_REGIONS as u16 - 3,
+    COMPUTE_REGIONS as u16 - 2,
+];
+
+/// The compute programs whose wide entry a dispatch asked for so far.
+fn widened(title: &Title) -> usize {
+    let counters = title.heaps().counters().expect("the host's counters");
+    counters
+        .compile
+        .pipelines
+        .expect("the pipelines' counts")
+        .widened
+}
+
+/// That every buffer of `buffers`, one a table slot from 0, in a slot of
+/// [`WIDE_READ`] was stored and every other is unchanged.
+fn assert_stored_through_wide_read(buffers: &[Allocation]) {
+    let untouched = vec![STORE_PATTERN; STORE_BYTES / 4];
+    for (slot, buffer) in buffers.iter().enumerate() {
+        let dwords = dwords_at(buffer.address(), STORE_BYTES);
+        if WIDE_READ.contains(&(slot as u16)) {
+            assert_stored(&dwords);
+        } else {
+            assert!(dwords == untouched, "slot {slot}");
+        }
+    }
+}
+
+/// What this proves (§12.4 step 46), compiled in line: a dispatch whose
+/// program stores through the buffers in table slots [`WIDE_READ`], each
+/// in a commit of its own, wants four regions after the slot survey
+/// passes over the other slots: it is refused `PastMost` at the default
+/// entry's three, its program is widened (counted once), and the
+/// dispatch is given its regions again, bound over the wide root
+/// signature, and made once: every read buffer is stored, through a
+/// region past the third, and the others are unchanged.
 #[test]
 fn a_dispatch_writes_a_buffer_in_its_last_region() {
     let _turn = turn();
@@ -2295,11 +2344,10 @@ fn a_dispatch_writes_a_buffer_in_its_last_region() {
     let buffers: Vec<Allocation> = (1..COMPUTE_REGIONS)
         .map(|_| Allocation::of(STORE_PATTERN))
         .collect();
-    let last = (buffers.len() - 1) as u8;
     let slots = (0..buffers.len() as u16).map(|slot| (0, slot)).collect();
     let title = Title::of(
         &gpu,
-        stores_through(last, slots),
+        stores_through(&WIDE_READ, slots),
         BTreeSet::new(),
         |dwords| {
             dwords.fill(UNTOUCHED);
@@ -2311,6 +2359,7 @@ fn a_dispatch_writes_a_buffer_in_its_last_region() {
     let table = title.host as u64 + STORE_TABLE_AT as u64;
     let records: Vec<_> = buffers.iter().map(|b| store_record(b.address())).collect();
     write_table(table, &records);
+    assert_eq!(widened(&title), 0);
     let executed = title.execute(&store_list(table));
     assert_eq!(
         executed,
@@ -2319,14 +2368,8 @@ fn a_dispatch_writes_a_buffer_in_its_last_region() {
             ..Executed::default()
         }
     );
-    let untouched = vec![STORE_PATTERN; STORE_BYTES / 4];
-    for buffer in &buffers[..buffers.len() - 1] {
-        assert!(dwords_at(buffer.address(), STORE_BYTES) == untouched);
-    }
-    assert_stored(&dwords_at(
-        buffers[usize::from(last)].address(),
-        STORE_BYTES,
-    ));
+    assert_eq!(widened(&title), 1);
+    assert_stored_through_wide_read(&buffers);
 }
 
 /// Where [`a_dispatch_past_three_regions_waits_for_the_wide_entry_while_one_within_runs`]
@@ -2335,10 +2378,14 @@ const NARROW_TABLE_AT: usize = STORE_TABLE_AT + 0x1000;
 
 /// What this proves (§12.4 step 46), compiled aside as the run compiles:
 /// a dispatch of a program whose buffers fit in three regions is made on
-/// its default entry, while one of the same program wanting
-/// `COMPUTE_REGIONS` regions is refused as compiling until the program's
-/// wide entry is made on a compile worker, then stores through the
-/// buffer in its last region and leaves the others unchanged.
+/// its default entry; the first dispatch of the same program wanting
+/// four regions after the survey, once that entry is made, starts the
+/// wide entry and is refused as compiling, made nothing, and the
+/// dispatches after are refused so until the wide entry is made on a
+/// compile worker. Then it stores through every read buffer and leaves
+/// the others unchanged, the program counted widened once, and a
+/// dispatch that fits in three regions is still made, on the default
+/// entry, with the wide one made.
 #[test]
 fn a_dispatch_past_three_regions_waits_for_the_wide_entry_while_one_within_runs() {
     let _turn = turn();
@@ -2351,11 +2398,10 @@ fn a_dispatch_past_three_regions_waits_for_the_wide_entry_while_one_within_runs(
         .map(|_| Allocation::of(STORE_PATTERN))
         .collect();
     let near = Allocation::of(STORE_PATTERN);
-    let last = (buffers.len() - 1) as u8;
     let slots = (0..buffers.len() as u16).map(|slot| (0, slot)).collect();
     let title = Title::of_aside(
         &gpu,
-        stores_through(last, slots),
+        stores_through(&WIDE_READ, slots),
         BTreeSet::new(),
         |dwords| dwords.fill(UNTOUCHED),
     );
@@ -2379,8 +2425,8 @@ fn a_dispatch_past_three_regions_waits_for_the_wide_entry_while_one_within_runs(
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     };
-    // The first dispatch starts the default entry compiling; the wide one
-    // starts at the first dispatch past three regions once it is made.
+    // The first dispatch starts the default entry compiling, refused
+    // before its regions are asked for.
     let first = title.execute(&store_list(wide));
     assert_eq!(first.dispatches_made, 0, "{first:?}");
     let within = made_when_compiled(narrow);
@@ -2390,6 +2436,16 @@ fn a_dispatch_past_three_regions_waits_for_the_wide_entry_while_one_within_runs(
     for buffer in &buffers {
         assert!(dwords_at(buffer.address(), STORE_BYTES) == untouched);
     }
+    assert_eq!(widened(&title), 0, "a dispatch within three widens nothing");
+    // The default entry is made: this dispatch starts the wide one.
+    let started = title.execute(&store_list(wide));
+    assert_eq!(started.dispatches_made, 0, "{started:?}");
+    assert_eq!(
+        started.dispatches_refused.of(Unresolved::PipelineCompiling),
+        1,
+        "{started:?}"
+    );
+    assert_eq!(widened(&title), 1);
     let past = made_when_compiled(wide);
     assert_eq!(past.dispatches_made, 1, "{past:?}");
     assert_eq!(
@@ -2397,11 +2453,17 @@ fn a_dispatch_past_three_regions_waits_for_the_wide_entry_while_one_within_runs(
         0,
         "{past:?}"
     );
-    for buffer in &buffers[..buffers.len() - 1] {
-        assert!(dwords_at(buffer.address(), STORE_BYTES) == untouched);
-    }
-    assert_stored(&dwords_at(
-        buffers[usize::from(last)].address(),
-        STORE_BYTES,
-    ));
+    assert_stored_through_wide_read(&buffers);
+    // With the wide entry made, a dispatch within three keeps the default.
+    near.fill(STORE_PATTERN);
+    let again = title.execute(&store_list(narrow));
+    assert_eq!(
+        again,
+        Executed {
+            dispatches_made: 1,
+            ..Executed::default()
+        }
+    );
+    assert_stored(&dwords_at(near.address(), STORE_BYTES));
+    assert_eq!(widened(&title), 1);
 }
