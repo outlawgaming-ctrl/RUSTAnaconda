@@ -1,20 +1,30 @@
-//! The order the shader compile workers take queued entries in: compute
-//! entries first ([`Class`]), then the shortest text, so a small entry is
-//! not left behind many large ones for the whole run, and entries of the
-//! same class and length in the order they were queued, so the order is the same every run; and how a job's
-//! answer comes back ([`Reply`]), with whether the job is over
-//! ([`JobOver`]). The queue also says how deep it is and the longest a
-//! job has waited in it, for the run's measure line; and one job for
-//! every asker of the same text while it runs ([`Shared`]). Pure logic,
+//! The order the shader compile workers take queued entries in: urgent
+//! entries first ([`Urgent`]: what a mesh draw waits on), then compute
+//! entries ([`Class`]), then the shortest text, so a small entry is not
+//! left behind many large ones for the whole run, and entries of the same
+//! class and length in the order they were queued. Among entries that are
+//! not urgent the order is the same every run; when an entry turns urgent
+//! depends on the frame that refused its program, so the place of an
+//! urgent one may differ between runs.
+//!
+//! And how a job's answer comes back ([`Reply`]), with whether the job is
+//! over ([`JobOver`]). The queue also says how deep it is, split by class
+//! and compiler, and the longest a job has waited in it, for the run's
+//! measure line; the workers' time by stage ([`WorkerTimes`]); and one job
+//! for every asker of the same text while it runs ([`Shared`]). Pure logic,
 //! tested headless; the workers and their lock are in the D3D12 code.
 
-use std::cmp::{Ordering, Reverse};
-use std::collections::hash_map::Entry;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::hash_map::{Entry, RandomState};
+use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use anaconda_memory::StageTime;
+
+use crate::shader_compiler::queue_length;
 
 /// What a queued entry is for, declared in the order the workers take
 /// them. A dispatch refused while its program compiles leaves the buffers
@@ -32,8 +42,10 @@ pub enum Class {
 /// compiles.
 #[derive(Debug)]
 pub struct CompileQueue<J> {
-    /// The jobs, least (compute, then shortest, then earliest) on top.
-    queued: BinaryHeap<Reverse<Queued<J>>>,
+    /// The jobs, in no order: each is ranked when one is taken, as an
+    /// urgent mark may change a queued job's rank. A few hundred deep and
+    /// taken a few times a second, so a walk costs nothing.
+    queued: Vec<Queued<J>>,
     /// How many jobs were ever queued: the next job's sequence number.
     pushed: u64,
     /// The longest a job taken off the queue waited in it.
@@ -47,6 +59,11 @@ struct Queued<J> {
     class: Class,
     /// The length of the job's text, in bytes.
     length: usize,
+    /// Whether DXC compiles it: it then ranks as the shortest
+    /// ([`queue_length`]).
+    dxc: bool,
+    /// Whether it is urgent, read when a job is taken.
+    urgent: Urgent,
     /// When it was queued, among all jobs: ties go to the earlier.
     sequence: u64,
     /// When it was queued, by the clock.
@@ -55,30 +72,32 @@ struct Queued<J> {
 }
 
 impl<J> Queued<J> {
-    /// What the queue orders by.
-    fn rank(&self) -> (Class, usize, u64) {
-        (self.class, self.length, self.sequence)
+    /// What the queue orders by, least first: urgent, then compute, then
+    /// the shortest, then the earliest queued.
+    fn rank(&self) -> (bool, Class, usize, u64) {
+        (
+            !self.urgent.get(),
+            self.class,
+            queue_length(self.length, self.dxc),
+            self.sequence,
+        )
     }
 }
 
-// Ordered by rank alone: the job itself need not be comparable.
-impl<J> PartialEq for Queued<J> {
-    fn eq(&self, other: &Self) -> bool {
-        self.rank() == other.rank()
+/// Whether a queued job is urgent: set by whoever holds a clone, at any
+/// time, and read each time the queue picks a job. Set once, it stays.
+#[derive(Clone, Debug, Default)]
+pub struct Urgent(Arc<AtomicBool>);
+
+impl Urgent {
+    /// Marks the job urgent.
+    pub fn set(&self) {
+        self.0.store(true, AtomicOrdering::Relaxed);
     }
-}
 
-impl<J> Eq for Queued<J> {}
-
-impl<J> PartialOrd for Queued<J> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<J> Ord for Queued<J> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.rank().cmp(&other.rank())
+    /// Whether the job is urgent.
+    pub fn get(&self) -> bool {
+        self.0.load(AtomicOrdering::Relaxed)
     }
 }
 
@@ -86,31 +105,49 @@ impl<J> CompileQueue<J> {
     /// An empty queue.
     pub fn new() -> CompileQueue<J> {
         CompileQueue {
-            queued: BinaryHeap::new(),
+            queued: Vec::new(),
             pushed: 0,
             longest_wait: Duration::ZERO,
         }
     }
 
-    /// Queues `job`, of `class`, whose text is `length` bytes long, at
+    /// Queues `job`, of `class`, whose text is `length` bytes long and
+    /// which DXC compiles when `dxc`, urgent once `urgent` is set, at
     /// `now`.
-    pub fn push(&mut self, class: Class, length: usize, job: J, now: Instant) {
+    pub fn push(
+        &mut self,
+        class: Class,
+        length: usize,
+        dxc: bool,
+        urgent: Urgent,
+        job: J,
+        now: Instant,
+    ) {
         let sequence = self.pushed;
         self.pushed += 1;
-        self.queued.push(Reverse(Queued {
+        self.queued.push(Queued {
             class,
             length,
+            dxc,
+            urgent,
             sequence,
             queued_at: now,
             job,
-        }));
+        });
     }
 
-    /// The first queued compute job, else draw job: the shortest of its
-    /// class, the earliest queued of equal ones, taken
-    /// off the queue at `now`; None when it is empty.
+    /// The first queued urgent job, else any: of those, the first compute
+    /// job, else draw job, the shortest of its class, the earliest queued
+    /// of equal ones, taken off the queue at `now`; None when it is empty.
     pub fn pop(&mut self, now: Instant) -> Option<J> {
-        let Reverse(queued) = self.queued.pop()?;
+        let (first, _) = self
+            .queued
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, queued)| queued.rank())?;
+        // The order is by rank alone, so where the last job moves to does
+        // not matter.
+        let queued = self.queued.swap_remove(first);
         let waited = now.saturating_duration_since(queued.queued_at);
         self.longest_wait = self.longest_wait.max(waited);
         Some(queued.job)
@@ -126,11 +163,35 @@ impl<J> CompileQueue<J> {
         self.queued.is_empty()
     }
 
+    /// The jobs queued now by class and compiler: compute jobs DXC
+    /// compiles, compute jobs FXC compiles, then the same of draw jobs.
+    /// Walks the queue: for the run's measure line.
+    pub fn counts(&self) -> [usize; 4] {
+        let mut counts = [0; 4];
+        for queued in &self.queued {
+            let class = match queued.class {
+                Class::Compute => 0,
+                Class::Draw => 2,
+            };
+            counts[class + usize::from(!queued.dxc)] += 1;
+        }
+        counts
+    }
+
+    /// How many jobs queued now are urgent. Walks the queue: for the run's
+    /// measure line.
+    pub fn urgent(&self) -> usize {
+        self.queued
+            .iter()
+            .filter(|queued| queued.urgent.get())
+            .count()
+    }
+
     /// The longest a job has waited in the queue as at `now`: taken off
     /// it, or still queued, so a job left behind for ever shows. Walks the
     /// queued jobs: for the run's measure line, not for every frame.
     pub fn longest_wait(&self, now: Instant) -> Duration {
-        let queued = self.queued.iter().map(|Reverse(queued)| queued.queued_at);
+        let queued = self.queued.iter().map(|queued| queued.queued_at);
         queued
             .map(|at| now.saturating_duration_since(at))
             .fold(self.longest_wait, Duration::max)
@@ -140,6 +201,110 @@ impl<J> CompileQueue<J> {
 impl<J> Default for CompileQueue<J> {
     fn default() -> CompileQueue<J> {
         CompileQueue::new()
+    }
+}
+
+/// The most compile workers the rule in code starts: the compiler holds a
+/// core each for seconds, and more were not measured.
+pub const COMPILE_WORKERS_MAX: usize = 4;
+
+/// How many compile workers to start on `cores` cores when
+/// `ANACONDA_COMPILE_WORKERS` is `asked`: 0 keeps the rule, half the cores
+/// (the title's own threads keep the rest), from 1 to
+/// [`COMPILE_WORKERS_MAX`]; any other count is taken, from 1 to the cores,
+/// as more workers than cores only wait on each other.
+pub fn workers(cores: usize, asked: u64) -> usize {
+    let cores = cores.max(1);
+    match asked {
+        0 => (cores / 2).clamp(1, COMPILE_WORKERS_MAX),
+        asked => usize::try_from(asked).unwrap_or(usize::MAX).min(cores),
+    }
+}
+
+/// What a compile worker is doing, in the order
+/// [`anaconda_memory::CompileCounts::stages`] lists them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// Compiling an entry with FXC.
+    Fxc,
+    /// Compiling an entry with DXC.
+    Dxc,
+    /// Making a compute pipeline state in the driver.
+    Driver,
+    /// Waiting for a job, or between a job's stages.
+    Idle,
+}
+
+/// How many [`Stage`]s there are.
+pub const STAGES: usize = 4;
+
+/// The compile workers' time by [`Stage`]: each stage's count, total and
+/// longest once it ended, and the stage each worker is in now and since
+/// when, so a stage that never ends shows while it lasts. Kept under the
+/// queue's lock; the clock is the caller's, so it is tested on a fake one.
+#[derive(Debug, Default)]
+pub struct WorkerTimes {
+    /// The stages that ended, by [`Stage`].
+    ended: [StageTime; STAGES],
+    /// Each worker's stage now and since when; `None` once it left.
+    now: Vec<Option<(Stage, Instant)>>,
+}
+
+/// The workers' time as at one moment ([`WorkerTimes::snapshot`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkerSnapshot {
+    /// Each stage's time, the time in it now added to its total and
+    /// longest, but not counted as ended.
+    pub stages: [StageTime; STAGES],
+    /// Workers in a stage other than idle now.
+    pub busy: usize,
+    /// The longest a worker has been in a stage other than idle now.
+    pub longest_busy: Duration,
+}
+
+impl WorkerTimes {
+    /// A new worker, idle from `now`: the number it reports by.
+    pub fn join(&mut self, now: Instant) -> usize {
+        self.now.push(Some((Stage::Idle, now)));
+        self.now.len() - 1
+    }
+
+    /// Worker `worker` enters `stage` at `now`; the stage it was in ends.
+    /// A worker that left, or was never given, is passed over.
+    pub fn enter(&mut self, worker: usize, stage: Stage, now: Instant) {
+        if let Some(Some(was)) = self.now.get_mut(worker) {
+            let (ended, since) = std::mem::replace(was, (stage, now));
+            self.ended[ended as usize].add(now.saturating_duration_since(since));
+        }
+    }
+
+    /// Worker `worker` leaves at `now` (it stopped): its stage ends, and
+    /// it is in none after.
+    pub fn leave(&mut self, worker: usize, now: Instant) {
+        self.enter(worker, Stage::Idle, now);
+        if let Some(left) = self.now.get_mut(worker) {
+            *left = None;
+        }
+    }
+
+    /// The time by stage as at `now`, with the time each worker has spent
+    /// in its stage so far.
+    pub fn snapshot(&self, now: Instant) -> WorkerSnapshot {
+        let mut snapshot = WorkerSnapshot {
+            stages: self.ended,
+            ..WorkerSnapshot::default()
+        };
+        for &(stage, since) in self.now.iter().flatten() {
+            let so_far = now.saturating_duration_since(since);
+            let time = &mut snapshot.stages[stage as usize];
+            time.total += so_far;
+            time.longest = time.longest.max(so_far);
+            if stage != Stage::Idle {
+                snapshot.busy += 1;
+                snapshot.longest_busy = snapshot.longest_busy.max(so_far);
+            }
+        }
+        snapshot
     }
 }
 
@@ -212,6 +377,14 @@ pub struct Shared<T> {
     by_text: HashMap<Arc<str>, usize>,
     /// The bytes of the texts in `by_text`, kept as they change.
     text_bytes: usize,
+    /// A hash of each text whose job's answer was taken, so a text asked
+    /// for again after that is counted ([`Shared::again`]); a hash, so no
+    /// text is kept. Two texts of one hash would count one too few.
+    done: HashSet<u64>,
+    /// What hashes them, one for the run.
+    hasher: RandomState,
+    /// Jobs started for a text whose earlier job's answer was taken.
+    again: u64,
 }
 
 /// One job: running, with where its answer comes and its text, or done.
@@ -228,6 +401,9 @@ impl<T: Clone> Shared<T> {
             slots: Vec::new(),
             by_text: HashMap::new(),
             text_bytes: 0,
+            done: HashSet::new(),
+            hasher: RandomState::new(),
+            again: 0,
         }
     }
 
@@ -246,6 +422,9 @@ impl<T: Clone> Shared<T> {
                 let slot = self.slots.len();
                 let text = new.key().clone();
                 self.text_bytes += text.len();
+                if self.done.contains(&self.hasher.hash_one(&text)) {
+                    self.again += 1;
+                }
                 self.slots.push(Slot::Waiting(start(text.clone()), text));
                 new.insert(slot);
                 (slot, true)
@@ -274,6 +453,7 @@ impl<T: Clone> Shared<T> {
         if let Slot::Waiting(_, text) = done {
             self.by_text.remove(&text);
             self.text_bytes -= text.len();
+            self.done.insert(self.hasher.hash_one(&text));
         }
         Some(answer)
     }
@@ -281,6 +461,12 @@ impl<T: Clone> Shared<T> {
     /// The bytes of text held as keys now: those of the jobs running.
     pub fn text_bytes(&self) -> usize {
         self.text_bytes
+    }
+
+    /// How many jobs were started for a text whose earlier job's answer
+    /// had been taken: the same entry compiled again.
+    pub fn again(&self) -> u64 {
+        self.again
     }
 }
 
@@ -304,10 +490,10 @@ mod tests {
     fn a_short_entry_queued_last_is_taken_first() {
         let mut queue = CompileQueue::new();
         let now = Instant::now();
-        queue.push(Class::Draw, 90_000, "large", now);
-        queue.push(Class::Draw, 40_000, "middle", now);
-        queue.push(Class::Draw, 70_000, "larger", now);
-        queue.push(Class::Draw, 500, "small", now);
+        queue.push(Class::Draw, 90_000, false, Urgent::default(), "large", now);
+        queue.push(Class::Draw, 40_000, false, Urgent::default(), "middle", now);
+        queue.push(Class::Draw, 70_000, false, Urgent::default(), "larger", now);
+        queue.push(Class::Draw, 500, false, Urgent::default(), "small", now);
         assert_eq!(drained(&mut queue), ["small", "middle", "larger", "large"]);
         assert_eq!(queue.pop(now), None);
     }
@@ -317,7 +503,7 @@ mod tests {
         let mut queue = CompileQueue::new();
         let now = Instant::now();
         for job in ["first", "second", "third", "fourth"] {
-            queue.push(Class::Draw, 1000, job, now);
+            queue.push(Class::Draw, 1000, false, Urgent::default(), job, now);
         }
         assert_eq!(drained(&mut queue), ["first", "second", "third", "fourth"]);
     }
@@ -326,11 +512,11 @@ mod tests {
     fn an_entry_queued_after_some_were_taken_still_goes_by_its_length() {
         let mut queue = CompileQueue::new();
         let now = Instant::now();
-        queue.push(Class::Draw, 300, "a", now);
-        queue.push(Class::Draw, 200, "b", now);
+        queue.push(Class::Draw, 300, false, Urgent::default(), "a", now);
+        queue.push(Class::Draw, 200, false, Urgent::default(), "b", now);
         assert_eq!(queue.pop(now), Some("b"));
-        queue.push(Class::Draw, 300, "c", now);
-        queue.push(Class::Draw, 100, "d", now);
+        queue.push(Class::Draw, 300, false, Urgent::default(), "c", now);
+        queue.push(Class::Draw, 100, false, Urgent::default(), "d", now);
         assert_eq!(drained(&mut queue), ["d", "a", "c"]);
     }
 
@@ -338,9 +524,30 @@ mod tests {
     fn a_compute_entry_is_taken_before_every_draw_entry() {
         let mut queue = CompileQueue::new();
         let now = Instant::now();
-        queue.push(Class::Draw, 500, "small draw", now);
-        queue.push(Class::Draw, 40_000, "large draw", now);
-        queue.push(Class::Compute, 90_000, "compute", now);
+        queue.push(
+            Class::Draw,
+            500,
+            false,
+            Urgent::default(),
+            "small draw",
+            now,
+        );
+        queue.push(
+            Class::Draw,
+            40_000,
+            false,
+            Urgent::default(),
+            "large draw",
+            now,
+        );
+        queue.push(
+            Class::Compute,
+            90_000,
+            false,
+            Urgent::default(),
+            "compute",
+            now,
+        );
         assert_eq!(drained(&mut queue), ["compute", "small draw", "large draw"]);
     }
 
@@ -348,10 +555,24 @@ mod tests {
     fn compute_entries_go_shortest_first_among_themselves() {
         let mut queue = CompileQueue::new();
         let now = Instant::now();
-        queue.push(Class::Compute, 9000, "large", now);
-        queue.push(Class::Draw, 10, "draw", now);
-        queue.push(Class::Compute, 300, "first small", now);
-        queue.push(Class::Compute, 300, "second small", now);
+        queue.push(Class::Compute, 9000, false, Urgent::default(), "large", now);
+        queue.push(Class::Draw, 10, false, Urgent::default(), "draw", now);
+        queue.push(
+            Class::Compute,
+            300,
+            false,
+            Urgent::default(),
+            "first small",
+            now,
+        );
+        queue.push(
+            Class::Compute,
+            300,
+            false,
+            Urgent::default(),
+            "second small",
+            now,
+        );
         assert_eq!(
             drained(&mut queue),
             ["first small", "second small", "large", "draw"]
@@ -386,8 +607,8 @@ mod tests {
         let start = Instant::now();
         let at = |seconds| start + Duration::from_secs(seconds);
         let mut queue = CompileQueue::new();
-        queue.push(Class::Draw, 900, "large", at(0));
-        queue.push(Class::Draw, 100, "small", at(2));
+        queue.push(Class::Draw, 900, false, Urgent::default(), "large", at(0));
+        queue.push(Class::Draw, 100, false, Urgent::default(), "small", at(2));
         assert_eq!(queue.len(), 2);
         assert_eq!(
             queue.longest_wait(at(2)),
@@ -401,9 +622,241 @@ mod tests {
         assert_eq!(queue.pop(at(9)), Some("large"));
         assert!(queue.is_empty());
         // Taken, its wait is kept; a later short one does not lower it.
-        queue.push(Class::Draw, 10, "tiny", at(20));
+        queue.push(Class::Draw, 10, false, Urgent::default(), "tiny", at(20));
         assert_eq!(queue.pop(at(21)), Some("tiny"));
         assert_eq!(queue.longest_wait(at(30)), Duration::from_secs(9));
+    }
+
+    #[test]
+    fn an_entry_dxc_compiles_ranks_as_the_shortest_of_its_class() {
+        let mut queue = CompileQueue::new();
+        let now = Instant::now();
+        queue.push(Class::Compute, 500, false, Urgent::default(), "small", now);
+        queue.push(
+            Class::Compute,
+            900_000,
+            true,
+            Urgent::default(),
+            "large by DXC",
+            now,
+        );
+        queue.push(
+            Class::Draw,
+            900_000,
+            true,
+            Urgent::default(),
+            "draw by DXC",
+            now,
+        );
+        assert_eq!(
+            drained(&mut queue),
+            ["large by DXC", "small", "draw by DXC"]
+        );
+    }
+
+    #[test]
+    fn the_queue_counts_its_jobs_by_class_and_compiler() {
+        let mut queue = CompileQueue::new();
+        let now = Instant::now();
+        queue.push(
+            Class::Compute,
+            900_000,
+            true,
+            Urgent::default(),
+            "compute by DXC",
+            now,
+        );
+        queue.push(
+            Class::Compute,
+            500,
+            false,
+            Urgent::default(),
+            "compute by FXC",
+            now,
+        );
+        queue.push(
+            Class::Compute,
+            600,
+            false,
+            Urgent::default(),
+            "compute by FXC",
+            now,
+        );
+        queue.push(
+            Class::Draw,
+            900_000,
+            true,
+            Urgent::default(),
+            "draw by DXC",
+            now,
+        );
+        for _ in 0..4 {
+            queue.push(
+                Class::Draw,
+                100,
+                false,
+                Urgent::default(),
+                "draw by FXC",
+                now,
+            );
+        }
+        assert_eq!(queue.counts(), [1, 2, 1, 4]);
+        assert_eq!(queue.pop(now), Some("compute by DXC"));
+        assert_eq!(queue.counts(), [0, 2, 1, 4], "taken, not counted");
+        assert_eq!(CompileQueue::<()>::new().counts(), [0; 4]);
+    }
+
+    #[test]
+    fn worker_times_add_each_ended_stage_and_the_time_in_one_now() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut times = WorkerTimes::default();
+        let first = times.join(at(0));
+        let second = times.join(at(0));
+        times.enter(first, Stage::Fxc, at(1));
+        times.enter(second, Stage::Dxc, at(2));
+        times.enter(second, Stage::Driver, at(7));
+        times.enter(second, Stage::Idle, at(57));
+        let seconds = Duration::from_secs;
+        let snapshot = times.snapshot(at(60));
+        let [fxc, dxc, driver, idle] = snapshot.stages;
+        // The first worker is in FXC from 1 s: 59 s so far, not ended.
+        assert_eq!(
+            (fxc.count, fxc.total, fxc.longest),
+            (0, seconds(59), seconds(59))
+        );
+        assert_eq!(
+            (dxc.count, dxc.total, dxc.longest),
+            (1, seconds(5), seconds(5))
+        );
+        assert_eq!((driver.count, driver.total), (1, seconds(50)));
+        // Idle: 1 s and 2 s ended, and 3 s now.
+        assert_eq!(
+            (idle.count, idle.total, idle.longest),
+            (2, seconds(6), seconds(3))
+        );
+        assert_eq!((snapshot.busy, snapshot.longest_busy), (1, seconds(59)));
+        // A stuck stage keeps growing while it lasts.
+        assert_eq!(times.snapshot(at(600)).longest_busy, seconds(599));
+        times.leave(first, at(100));
+        let snapshot = times.snapshot(at(200));
+        assert_eq!(snapshot.stages[Stage::Fxc as usize].count, 1);
+        assert_eq!(snapshot.busy, 0, "a worker that left is in no stage");
+        times.enter(first, Stage::Dxc, at(300));
+        assert_eq!(times.snapshot(at(400)).busy, 0, "nor enters one");
+    }
+
+    #[test]
+    fn an_urgent_entry_queued_last_is_taken_first() {
+        let mut queue = CompileQueue::new();
+        let now = Instant::now();
+        let urgent = Urgent::default();
+        urgent.set();
+        queue.push(
+            Class::Compute,
+            10,
+            true,
+            Urgent::default(),
+            "compute by DXC",
+            now,
+        );
+        queue.push(Class::Draw, 10, false, Urgent::default(), "small draw", now);
+        queue.push(Class::Draw, 90_000, false, urgent, "urgent large draw", now);
+        assert_eq!(queue.urgent(), 1);
+        assert_eq!(
+            drained(&mut queue),
+            ["urgent large draw", "compute by DXC", "small draw"]
+        );
+    }
+
+    #[test]
+    fn an_entry_made_urgent_once_queued_is_taken_next() {
+        let mut queue = CompileQueue::new();
+        let now = Instant::now();
+        let later = Urgent::default();
+        queue.push(Class::Compute, 10, false, Urgent::default(), "first", now);
+        queue.push(Class::Compute, 20, false, Urgent::default(), "second", now);
+        queue.push(Class::Compute, 90_000, false, later.clone(), "large", now);
+        assert_eq!(queue.pop(now), Some("first"));
+        assert_eq!(queue.urgent(), 0);
+        later.set();
+        assert_eq!(queue.urgent(), 1);
+        assert_eq!(drained(&mut queue), ["large", "second"]);
+    }
+
+    #[test]
+    fn urgent_entries_keep_the_old_rank_among_themselves() {
+        let mut queue = CompileQueue::new();
+        let now = Instant::now();
+        let urgent = || {
+            let urgent = Urgent::default();
+            urgent.set();
+            urgent
+        };
+        queue.push(Class::Draw, 10, false, Urgent::default(), "draw", now);
+        queue.push(Class::Draw, 900, false, urgent(), "large draw", now);
+        queue.push(Class::Draw, 90, false, urgent(), "small draw", now);
+        queue.push(Class::Compute, 9000, false, urgent(), "compute", now);
+        queue.push(Class::Compute, 9000, false, urgent(), "later compute", now);
+        queue.push(
+            Class::Compute,
+            900_000,
+            true,
+            urgent(),
+            "compute by DXC",
+            now,
+        );
+        assert_eq!(
+            drained(&mut queue),
+            [
+                "compute by DXC",
+                "compute",
+                "later compute",
+                "small draw",
+                "large draw",
+                "draw"
+            ]
+        );
+    }
+
+    #[test]
+    fn with_nothing_urgent_the_order_is_class_then_length_then_queued() {
+        // The rank before urgent marks, over a mix: a many-job check that
+        // nothing else moved.
+        let mut queue = CompileQueue::new();
+        let now = Instant::now();
+        let jobs = [
+            (Class::Draw, 50, false, "d50"),
+            (Class::Compute, 70, false, "c70"),
+            (Class::Draw, 900, true, "d-dxc"),
+            (Class::Compute, 70, false, "c70b"),
+            (Class::Compute, 5, false, "c5"),
+            (Class::Draw, 50, false, "d50b"),
+            (Class::Compute, 900, true, "c-dxc"),
+        ];
+        for (class, length, dxc, job) in jobs {
+            queue.push(class, length, dxc, Urgent::default(), job, now);
+        }
+        assert_eq!(
+            drained(&mut queue),
+            ["c-dxc", "c5", "c70", "c70b", "d-dxc", "d50", "d50b"]
+        );
+    }
+
+    #[test]
+    fn the_worker_count_is_half_the_cores_unless_asked() {
+        // The rule: half the cores, at least 1, at most the cap.
+        assert_eq!(workers(16, 0), COMPILE_WORKERS_MAX);
+        assert_eq!(workers(6, 0), 3);
+        assert_eq!(workers(1, 0), 1);
+        assert_eq!(workers(0, 0), 1, "cores not known as 0");
+        // Asked: taken past the cap, up to the cores.
+        assert_eq!(workers(16, 1), 1);
+        assert_eq!(workers(16, 8), 8);
+        assert_eq!(workers(16, 16), 16);
+        assert_eq!(workers(16, 25), 16);
+        assert_eq!(workers(16, u64::MAX), 16);
+        assert_eq!(workers(0, 3), 1);
     }
 
     #[test]
@@ -447,10 +900,14 @@ mod tests {
         assert_eq!(shared.answer(first, || 0), Some(7));
         assert_eq!(shared.answer(second, || 0), Some(7), "every asker");
         assert_eq!(shared.text_bytes(), 0, "a done text is not kept");
+        assert_eq!(shared.again(), 0);
         let (again, new, _) = started(&mut shared, "entry", &mut starts);
         assert!(new, "done: the same text starts again");
         assert_ne!(again, first);
         assert_eq!(starts, 2);
+        assert_eq!(shared.again(), 1, "and is counted");
+        started(&mut shared, "entry", &mut starts);
+        assert_eq!(shared.again(), 1, "running: shared, not started again");
     }
 
     #[test]
@@ -462,6 +919,7 @@ mod tests {
         assert!(new);
         assert_ne!(a, b);
         assert_eq!((starts, shared.text_bytes()), (2, 3));
+        assert_eq!(shared.again(), 0, "a new text is not one again");
     }
 
     #[test]

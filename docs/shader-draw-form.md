@@ -4083,3 +4083,85 @@ compute, and drawn from what the waves exported.
     game: the next run says whether that program's dispatches are made,
     whether the mesh argument buffers stop being staled by it, and what
     refuses or stops them next.
+39. Built, compile throughput: where the compile workers' time goes, and
+    what a mesh draw waits on first. **Worker time (measure only):** the
+    compile workers report each stage they enter to a headless tally
+    under the queue's lock (`compile_queue::WorkerTimes`): FXC, DXC, the
+    driver's compute pipeline state, and idle, each with its count,
+    total and longest, and the stage each worker is in now and since
+    when, so a compile or driver call that never ends shows while it
+    lasts. The queue says its depth by class and compiler
+    (`CompileQueue::counts`; whether DXC compiles an entry is kept beside
+    its length, and the rank reads it as before). The measure line's
+    `CompileCounts` carries these, with the draw pipelines' counts: "no
+    host pipeline" lines, compute entries compiled again after their
+    first answer was taken (`Shared::again`, by a hash of the text), the
+    graphics pipeline states made on the replay thread (`draw driver`),
+    and the compute programs refused for stale indirect arguments that
+    replay never asked a pipeline for. An FXC entry of 64 KiB or more
+    (`FXC_START_LOGGED_BYTES`) gets a line when it starts, as a DXC one
+    does, and every compute pipeline state's line names its code's
+    bytes. No switch and no hatch: nothing is skipped or changes order.
+    Not built: a count of queued entries not asked for lately, which
+    needs a frame number the draw pipelines do not have; nothing reads
+    it until a rank by recent demand is planned.
+
+    **Urgent rank:** a mesh draw refused for stale arguments waits on
+    every program that left them stale, but a buffer keeps only its
+    first staler, so each next one showed only after the one before it
+    was made, one compile after another. The replay now watches every
+    mesh arguments buffer a draw was refused stale on, and marks urgent
+    (`urgent::UrgentMarks`, once each) every program refused while
+    staling a watched buffer (`Host::staled`), every program refused
+    with unknown writes once any buffer is watched
+    (`Host::staled_every_open`), a refused first staler, and the draw's
+    mesh pipeline: `Host::mesh_indirect_stale` now carries its
+    description. A mark goes to the resolver (`Resolve::urgent_compute`,
+    `Resolve::urgent_pipeline`), which starts the compile if it is new
+    (a program whose dispatches are refused for stale arguments, or a
+    mesh pipeline whose draws are, was never queued before) and sets
+    its entries' `compile_queue::Urgent` flag; only when compiling
+    aside, as otherwise it would compile on the replay thread. The
+    queue ranks urgent entries first, then as before, read each time a
+    job is taken, so it is a list walked at each take, not a heap. With
+    nothing urgent the order is the same every run, as before; when an
+    entry turns urgent depends on the frame that refused it. No switch
+    and no hatch: every entry is still compiled, some sooner. The
+    measure line counts urgent marks, the marks that flagged an entry
+    still compiling, the urgent entries queued, the compiles a mark
+    started, and the mesh pipelines drawn from stale
+    arguments that were never asked for. Not built: marking the
+    programs whose own indirect arguments a non-urgent program staled
+    (the link one step further back), until a run's counts show it is
+    needed. Mesh draws still also wait on the `ComputeDescriptor` and
+    `ComputeUndescribed` refusals, which no compile order fixes.
+
+    **Worker count:** `ANACONDA_COMPILE_WORKERS` (performance, default
+    0) sets how many compile workers start: 0 keeps the rule, half the
+    cores from 1 to 4 (`COMPILE_WORKERS_MAX`), any other count is taken
+    up to the number of cores (`compile_queue::workers`). A line says
+    the count at the first entry compiled aside. The default and the cap
+    are unchanged until runs at several counts compare pipelines made,
+    "no host pipeline" lines and resident memory; a failed pipeline
+    state is kept for the run, so a count that loses one to memory is
+    not a candidate. Not built: compile lanes and a two-stage driver
+    job, each waiting on the worker time this step measures.
+
+    Proof: compiled and unit tested (the stage tally on a fake clock,
+    with the time in a stage now seen failing without it; the queue's
+    split by class and compiler; a DXC entry ranked as the shortest; the
+    same text compiled again, seen failing without the count; the
+    measure fragment; an urgent entry taken first, one marked once
+    queued taken next, the old rank among urgent ones and with none
+    urgent, the first three seen failing without the urgent term; a
+    staler of a watched buffer marked once, one of an unwatched buffer
+    not, seen failing without the watch check, an every-open staler and
+    the first staler of a buffer watched late marked; a mesh dispatch
+    refused stale shows its pipeline's description, none when no
+    described mesh pipeline is bound; the worker count at 0, 1, past the
+    cap and past the cores, seen failing without the clamp to the
+    cores), and clippy-clean for a Windows target. Written for WARP in
+    Windows CI, not run here: a resolver shared behind an `Arc` is
+    handed its urgent marks, and a mark before any dispatch starts a
+    compute entry and flags it, while a mark of a program with no entry
+    or a made one flags nothing. Not run in the game.
