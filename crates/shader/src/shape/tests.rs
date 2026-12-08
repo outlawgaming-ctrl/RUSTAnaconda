@@ -313,6 +313,9 @@ fn the_entry_says_its_table_entries_on_its_first_line() {
         shape_table_entries(&lowered.compute_waves(LANES).unwrap()),
         entries
     );
+    // Two instructions an addition: the rows alone are past FXC's tables.
+    let past = lower_compute(&many_instances(FXC_SHAPE_ENTRIES as u32 / 2), 1);
+    assert!(shape_table_entries(&past.hlsl) > FXC_SHAPE_ENTRIES);
     assert_eq!(shape_table_entries("float4 main() : SV_Target"), 0);
     assert_eq!(shape_table_entries(""), 0);
 }
