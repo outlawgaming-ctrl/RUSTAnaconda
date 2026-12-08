@@ -23,8 +23,8 @@ use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
 use anaconda_measure::HatchTally;
 use anaconda_shader::{
-    lower, lower_compute, lower_lane, lower_lane_fetching, memory_image, ColourTarget, Launch,
-    Linkage, Lowered, PixelLaunch, Region, Slot, ENTRY, PIXEL_PROFILE, PROFILE, VERTEX_PROFILE,
+    lower, lower_compute, lower_lane, lower_lane_fetching, ColourTarget, Launch, Linkage, Lowered,
+    PixelLaunch, Region, Slot, COMPUTE_REGIONS, ENTRY, PIXEL_PROFILE, PROFILE, VERTEX_PROFILE,
 };
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::export::ColourFormat;
@@ -52,9 +52,7 @@ const DWORD: usize = 4;
 use anaconda_d3d12::gpu::draw::{
     COMPUTE_LAUNCH_ROOT as LAUNCH, COMPUTE_MEMORY1_ROOT as MEMORY1, COMPUTE_MEMORY_ROOT as MEMORY,
     COMPUTE_STOPS_ROOT as STOPS, COMPUTE_WAVES_ROOT as WAVES,
-    COMPUTE_WRITABLE_MEMORY1_ROOT as WRITABLE_MEMORY1,
-    COMPUTE_WRITABLE_MEMORY2_ROOT as WRITABLE_MEMORY2,
-    COMPUTE_WRITABLE_MEMORY_ROOT as WRITABLE_MEMORY,
+    COMPUTE_WRITABLE_MEMORY_ROOTS as WRITABLE_MEMORY,
 };
 use draw::Counter;
 
@@ -205,21 +203,19 @@ fn every_writing_program_leaves_each_wave_and_its_memory_as_the_interpreter_does
     assert!(refused.is_empty(), "{}", refused.join("\n"));
     corpus::check_writing(|lowered, before, image, launch| {
         let code = compiled.code(&lowered.hlsl, PROFILE).unwrap();
-        // The launch block's second and third headers give no dwords: one
-        // is bound at each, as a root view needs a buffer.
-        let no_region = memory_image(&Default::default());
-        let images = [image, &no_region, &no_region];
-        let [states, memory, ..] = run_writing(
+        let [states, memory, _]: [Vec<u32>; 3] = run_writing(
             &gpu,
             &root,
             blob_bytes(&code),
             before,
-            images,
+            &[image],
             lowered.shape_image(),
             launch,
             1,
             1,
-        );
+        )
+        .try_into()
+        .unwrap();
         (states, memory)
     });
 }
@@ -510,41 +506,40 @@ fn run(
 
 /// Runs a compute program's compiled `code` ([`lower_compute`]) for
 /// `waves` threads over the states `before`, with `images` bound writable
-/// as the three memory regions in order, the shape tables' image and
-/// rows (`Lowered::shape_image`) bound as buffers when not empty, the
-/// `launch` block, and a `stops` buffer of `stops` zeroed dwords, and
-/// gives back the states,
-/// the three images and the stops: each filled, run in place, and read
-/// back.
+/// as the first memory regions in order, each region after them bound to
+/// the first's buffer again, as the run binds a region not given (its
+/// header gives 0 dwords), the shape tables' image and rows
+/// (`Lowered::shape_image`) bound as buffers when not empty, the `launch`
+/// block, and a `stops` buffer of `stops` zeroed dwords, and gives back
+/// the states, each image and the stops in that order: each filled, run
+/// in place, and read back.
 #[allow(clippy::too_many_arguments)]
 fn run_writing(
     gpu: &GpuContext,
     root: &ID3D12RootSignature,
     code: &[u8],
     before: &[u32],
-    [image, image1, image2]: [&[u32]; 3],
+    images: &[&[u32]],
     (tables, rows): (&[u32], usize),
     launch: &[u32],
     waves: usize,
     stops: usize,
-) -> [Vec<u32>; 5] {
+) -> Vec<Vec<u32>> {
+    assert!((1..=COMPUTE_REGIONS).contains(&images.len()));
     let device = gpu.device();
     let pipeline = pipeline(gpu, root, code);
     let tables = (!tables.is_empty()).then(|| ShapeTableBuffer::new(device, tables, rows).unwrap());
-    let written = [
-        Counter::filled(device, before),
-        Counter::filled(device, image),
-        Counter::filled(device, image1),
-        Counter::filled(device, image2),
-        Counter::new(device, stops),
-    ];
+    let mut written = vec![Counter::filled(device, before)];
+    written.extend(images.iter().map(|image| Counter::filled(device, image)));
+    written.push(Counter::new(device, stops));
     let launch = uploaded(device, launch);
     let allocator: ID3D12CommandAllocator =
         unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
     let list: ID3D12GraphicsCommandList =
         unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
             .unwrap();
-    let [states, memory, memory1, memory2, counts] = &written;
+    let (states, counts) = (&written[0], &written[written.len() - 1]);
+    let regions = &written[1..=images.len()];
     // SAFETY: every resource recorded lives until the GPU has run the list.
     unsafe {
         for buffer in &written {
@@ -554,18 +549,10 @@ fn run_writing(
         list.SetPipelineState(&pipeline);
         list.SetComputeRootUnorderedAccessView(WAVES, states.buffer.GetGPUVirtualAddress());
         list.SetComputeRootShaderResourceView(LAUNCH, launch.GetGPUVirtualAddress());
-        list.SetComputeRootUnorderedAccessView(
-            WRITABLE_MEMORY,
-            memory.buffer.GetGPUVirtualAddress(),
-        );
-        list.SetComputeRootUnorderedAccessView(
-            WRITABLE_MEMORY1,
-            memory1.buffer.GetGPUVirtualAddress(),
-        );
-        list.SetComputeRootUnorderedAccessView(
-            WRITABLE_MEMORY2,
-            memory2.buffer.GetGPUVirtualAddress(),
-        );
+        for (n, root) in WRITABLE_MEMORY.into_iter().enumerate() {
+            let region = regions.get(n).unwrap_or(&regions[0]);
+            list.SetComputeRootUnorderedAccessView(root, region.buffer.GetGPUVirtualAddress());
+        }
         list.SetComputeRootUnorderedAccessView(STOPS, counts.buffer.GetGPUVirtualAddress());
         if let Some(tables) = &tables {
             tables.bind(&list);
@@ -585,7 +572,7 @@ fn run_writing(
         .timeline()
         .wait(ran, &mut Event::new().unwrap())
         .unwrap();
-    written.map(|buffer| buffer.read())
+    written.iter().map(|buffer| buffer.read()).collect()
 }
 
 /// A buffer in an upload heap holding `dwords`.

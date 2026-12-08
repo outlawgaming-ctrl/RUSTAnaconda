@@ -71,6 +71,7 @@ pub use anaconda_wave::mesh::GROUP_WAVES;
 pub use compute::{
     lower_compute, lower_compute_shared, COMPUTE_GROUP_WAVES, COMPUTE_STOPS, LDS_ASSUMED_BYTES,
     WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER,
+    WRITABLE_MEMORY_REGISTERS,
 };
 pub use draw::{
     draw_stop_names, fourth_barycentrics, rectangle, triangle, ColourTarget, DrawError, DrawStop,
@@ -104,7 +105,7 @@ use anaconda_wave::memory::{
 };
 use anaconda_wave::scalar::{FIELD_OFFSET, FIELD_WIDTH_BITS, FIELD_WIDTH_SHIFT, NOT_FOUND};
 use anaconda_wave::{Error, HALF_LANES, LANES, QUAD_LANES};
-use emit::{Emitter, INDEXED_REFUSALS, NO_LANE, PLACES};
+use emit::{later_places, region_buffer, region_place, Emitter, INDEXED_REFUSALS, NO_LANE, PLACES};
 use input::{InputRecord, InputRefusal};
 use state::{
     Status, AT, EXEC, LAUNCH_REGION, LAUNCH_REGION1, LAUNCH_REGION2, SCC, STATUS, STEPS, VCC,
@@ -257,8 +258,8 @@ pub struct Lowered {
     /// ([`lower_compute`]) binds the two regions as
     /// `RWByteAddressBuffer memory` and `memory1` at UAV registers
     /// [`WRITABLE_MEMORY_REGISTER`] and [`WRITABLE_MEMORY1_REGISTER`]
-    /// instead, and a third ([`COMPUTE_REGIONS`]) as `memory2` at
-    /// [`WRITABLE_MEMORY2_REGISTER`], and writes them.
+    /// instead, and the others of its [`COMPUTE_REGIONS`] as `memory2`
+    /// and on at [`WRITABLE_MEMORY_REGISTERS`], and writes them.
     ///
     /// For a program whose waves share a group ([`Lowered::shares_group`],
     /// §12.4 step 35) this entry runs each wave alone and once: it neither
@@ -516,6 +517,9 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     for (name, value) in PLACES {
         let _ = writeln!(text, "static const uint {name} = {value}u;");
     }
+    for (name, value) in later_places() {
+        let _ = writeln!(text, "static const uint {name} = {value}u;");
+    }
     text += &float_constants();
     text += &emit::typed_constants();
     let mut program = String::from(PRELUDE);
@@ -568,43 +572,95 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
 }
 
 /// The memory regions' declarations and readers, before the program:
-/// read-only ([`READ_MEMORY`]) or, for waves given writable memory,
+/// read-only ([`read_memory`]) or, for waves given writable memory,
 /// [`compute::written_memory`].
 fn memory_state(writable: bool) -> String {
     if writable {
         compute::written_memory()
     } else {
-        READ_MEMORY.to_string()
+        read_memory()
     }
 }
 
+/// The regions every entry but a compute program's is given.
+const READ_REGIONS: usize = 2;
+
 /// The two memory regions of every entry but a compute program's,
-/// read-only, and their dword readers (prelude.hlsl's `mem_dword`). Such
-/// an entry is given no third region: `memory2_load` is never reached.
-pub(crate) const READ_MEMORY: &str = "
+/// read-only, their dword readers, and the functions prelude.hlsl's
+/// `mem_dword` finds a region by ([`region_functions`]).
+pub(crate) fn read_memory() -> String {
+    format!(
+        "
 // The memory regions a wave is given.
-static const uint MEMORY_REGIONS = 2u;
+static const uint MEMORY_REGIONS = {READ_REGIONS}u;
 // The dwords of the first memory region every wave is given.
 StructuredBuffer<uint> memory : register(t0);
 // The dwords of the second region, as `memory`.
 StructuredBuffer<uint> memory1 : register(t3);
 
 uint memory_load(uint index)
-{
+{{
 return memory[index];
-}
+}}
 
 uint memory1_load(uint index)
-{
+{{
 return memory1[index];
+}}
+{}",
+        region_functions(READ_REGIONS)
+    )
 }
 
-// No third region: mem_dword reads none past MEMORY_REGIONS.
-uint memory2_load(uint index)
-{
-return 0u;
+/// The functions by which prelude.hlsl's `mem_dword` and `mem_place` take
+/// region `n` of the first `regions`: where its header is in the launch
+/// block (`state::launch_region`), the place a write to it is given
+/// (`emit::region_place`), and its dword at an index (its buffer's
+/// `_load`). Each is one expression of `n`, which the callers' unrolled
+/// loops give as a literal.
+pub(crate) fn region_functions(regions: usize) -> String {
+    let chain = |of: &dyn Fn(usize) -> String| {
+        let mut text = String::new();
+        for n in 1..regions {
+            let _ = write!(text, "n == {n}u ? {} : ", of(n));
+        }
+        text + &of(0)
+    };
+    let header = |n| match n {
+        0 => "LAUNCH_REGION".to_string(),
+        1 => "LAUNCH_REGION1".to_string(),
+        2 => "LAUNCH_REGION2".to_string(),
+        n => format!(
+            "LAUNCH_REGION2 + {}u",
+            state::launch_region(n) - LAUNCH_REGION2
+        ),
+    };
+    format!(
+        "
+// Where the header of region n (below MEMORY_REGIONS) is in the launch
+// block.
+uint region_header(uint n)
+{{
+return {};
+}}
+
+// The place a write to region n is given (mem_place).
+uint region_place(uint n)
+{{
+return {};
+}}
+
+// The dword at `index` of region n.
+uint region_load(uint n, uint index)
+{{
+return {};
+}}
+",
+        chain(&header),
+        chain(&region_place),
+        chain(&|n| format!("{}_load(index)", region_buffer(n)))
+    )
 }
-";
 
 /// The constants [`FLOAT`] reads: the float relations and the float
 /// refusals, each refusal numbered by its place in `float::REFUSALS`.
@@ -1519,20 +1575,18 @@ pub(crate) mod tests {
         )));
         assert!(hlsl.contains("uint2(launch[header], launch[header + 1u])"));
         assert!(hlsl.contains("index < launch[header + 2u]"));
-        assert!(hlsl.contains("region_index(LAUNCH_REGION, address)"));
-        assert!(hlsl.contains("region_index(LAUNCH_REGION1, address)"));
+        assert!(hlsl.contains("region_index(region_header(n - 1u), address)"));
         let at2 = state::LAUNCH_REGION2;
         assert!(hlsl.contains(&format!("static const uint LAUNCH_REGION2 = {at2}u;")));
-        assert!(hlsl.contains(
-            "MEMORY_REGIONS > 2u ? region_index(LAUNCH_REGION2, address) : uint2(0u, 0u)"
-        ));
         assert!(hlsl.contains("static const uint MEMORY_REGIONS = 2u;"));
+        // Two regions: the first's header and reader when n is not 1.
+        assert!(hlsl.contains("return n == 1u ? LAUNCH_REGION1 : LAUNCH_REGION;"));
+        assert!(hlsl.contains("return n == 1u ? memory1_load(index) : memory_load(index);"));
         assert!(
-            hlsl.contains(
-                "first.y != 0u ? memory_load(first.x) : second.y != 0u ? memory1_load(second.x) : memory2_load(third.x)"
-            ),
-            "no header in t0 or t3, and the first region first"
+            hlsl.contains("value = at.y != 0u ? region_load(n - 1u, at.x) : value;"),
+            "no header in t0 or t3, and the first region last, so it wins"
         );
+        assert!(!hlsl.contains("n == 2u"), "a draw has no third region");
         assert!(hlsl.contains("return memory[index];"));
         assert!(hlsl.contains("return memory1[index];"));
         // The draw entries declare the block once, with the prelude.

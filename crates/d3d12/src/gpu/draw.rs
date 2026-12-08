@@ -20,10 +20,11 @@ use anaconda_memory::{
 use anaconda_pipeline::launch::StageMap;
 use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::{
-    fxc_takes, shape_table_entries, tables_in_buffers, COMPUTE_STOPS, ENTRY, GEOMETRY_PROFILE,
-    GEOMETRY_STOPS, IMAGE_REGISTER, MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS, PROFILE,
-    SHAPE_ARGS_REGISTER, SHAPE_ROWS_REGISTER, VERTEX_PROFILE, VERTEX_STOPS, WAVES_REGISTER,
-    WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER,
+    fxc_takes, shape_table_entries, tables_in_buffers, COMPUTE_REGIONS, COMPUTE_STOPS, ENTRY,
+    GEOMETRY_PROFILE, GEOMETRY_STOPS, IMAGE_REGISTER, MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS,
+    PROFILE, SHAPE_ARGS_REGISTER, SHAPE_ROWS_REGISTER, VERTEX_PROFILE, VERTEX_STOPS,
+    WAVES_REGISTER, WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER,
+    WRITABLE_MEMORY_REGISTERS,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_void, CString};
@@ -97,6 +98,25 @@ pub const COMPUTE_WRITABLE_MEMORY2_ROOT: u32 = 8;
 pub const COMPUTE_SHAPE_ROWS_ROOT: u32 = 9;
 /// `shape_args` ([`SHAPE_ARGS_REGISTER`]) of such an entry.
 pub const COMPUTE_SHAPE_ARGS_ROOT: u32 = 10;
+/// The root parameter of each of a compute program's regions, in region
+/// order ([`WRITABLE_MEMORY_REGISTERS`]): [`COMPUTE_WRITABLE_MEMORY_ROOT`],
+/// [`COMPUTE_WRITABLE_MEMORY1_ROOT`], [`COMPUTE_WRITABLE_MEMORY2_ROOT`],
+/// then each after the third in turn after [`COMPUTE_SHAPE_ARGS_ROOT`],
+/// appended, so no index before them moved.
+pub const COMPUTE_WRITABLE_MEMORY_ROOTS: [u32; COMPUTE_REGIONS] = {
+    let mut roots = [0; COMPUTE_REGIONS];
+    let mut n = 0;
+    while n < COMPUTE_REGIONS {
+        roots[n] = match n {
+            0 => COMPUTE_WRITABLE_MEMORY_ROOT,
+            1 => COMPUTE_WRITABLE_MEMORY1_ROOT,
+            2 => COMPUTE_WRITABLE_MEMORY2_ROOT,
+            n => COMPUTE_SHAPE_ARGS_ROOT + (n - 2) as u32,
+        };
+        n += 1;
+    }
+    roots
+};
 
 /// The lowest feature level the entries run at: a vertex entry writes its
 /// `stops` buffer, and UAVs outside the pixel and compute stages need
@@ -229,10 +249,12 @@ pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, Stri
 /// (u0, [`COMPUTE_WAVES_ROOT`]), `memory` (t0) and `launch` (t1), the
 /// sampled image's table (t2, [`COMPUTE_IMAGE_ROOT`]) and `memory1` (t3),
 /// then a compute program's writable `memory` and `memory1` (u1, u2),
-/// `stops` (u3) and writable `memory2` (u4), and a compute entry's
+/// `stops` (u3) and writable `memory2` (u4), a compute entry's
 /// `shape_rows` and `shape_args` (t5, t6) when its shape tables are read
-/// from a buffer, each seen by every stage, as a compute root signature's
-/// are. 21 of the 64 dwords a root signature holds.
+/// from a buffer, then a compute program's writable `memory3` to
+/// `memory7` (u5 to u9, [`COMPUTE_WRITABLE_MEMORY_ROOTS`]), each seen by
+/// every stage, as a compute root signature's are. 31 of the 64 dwords a
+/// root signature holds.
 pub fn compute_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
     let parameter = |kind, register: u8| D3D12_ROOT_PARAMETER {
         ParameterType: kind,
@@ -252,8 +274,9 @@ pub fn compute_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignatu
     // COMPUTE_LAUNCH_ROOT, COMPUTE_IMAGE_ROOT, COMPUTE_MEMORY1_ROOT,
     // COMPUTE_WRITABLE_MEMORY_ROOT, COMPUTE_WRITABLE_MEMORY1_ROOT,
     // COMPUTE_STOPS_ROOT, COMPUTE_WRITABLE_MEMORY2_ROOT,
-    // COMPUTE_SHAPE_ROWS_ROOT and COMPUTE_SHAPE_ARGS_ROOT.
-    let parameters = [
+    // COMPUTE_SHAPE_ROWS_ROOT and COMPUTE_SHAPE_ARGS_ROOT, then the later
+    // regions' (COMPUTE_WRITABLE_MEMORY_ROOTS).
+    let mut parameters = vec![
         parameter(uav, 0),
         parameter(srv, 0),
         parameter(srv, 1),
@@ -266,6 +289,10 @@ pub fn compute_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignatu
         parameter(srv, SHAPE_ROWS_REGISTER),
         parameter(srv, SHAPE_ARGS_REGISTER),
     ];
+    for (n, &register) in WRITABLE_MEMORY_REGISTERS.iter().enumerate().skip(3) {
+        debug_assert_eq!(parameters.len(), COMPUTE_WRITABLE_MEMORY_ROOTS[n] as usize);
+        parameters.push(parameter(uav, register));
+    }
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: parameters.len() as u32,
         pParameters: parameters.as_ptr(),
