@@ -1583,7 +1583,10 @@ fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputePipeline, Vec<
         }
         lines.extend(tally);
         let code_writes = compute_writes(code, TABLE_READ_BYTES);
-        let writes = program_writes(code_writes.named, partial_writers().contains(&program));
+        let writes = program_writes(
+            code_writes.slots.is_some(),
+            partial_writers().contains(&program),
+        );
         let pipeline = recorded::ComputePipeline {
             program,
             form,
