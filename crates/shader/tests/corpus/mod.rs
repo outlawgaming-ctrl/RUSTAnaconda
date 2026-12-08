@@ -128,8 +128,10 @@ pub const SCALAR_SGPR_PAST: &[u32] = &[
     ENDPGM,
 ];
 
-/// As [`SCALAR_SGPR_PAST`] with s12 = 0xfffffff0: the offset sum reaches
-/// 4 GiB, which stays refused (see [`FLOWS`]).
+/// As [`SCALAR_SGPR_PAST`] with s12 = 0xffffffec: the first dword is past
+/// the bound and would read 0, but the second's offset sum reaches 4 GiB,
+/// which stays refused, so the load stops at that dword's reason (see
+/// [`FLOWS`]).
 pub const SCALAR_PAST_4_GIB: &[u32] = &[
     0xbe80_03ff,
     0xffff_ff00,
@@ -138,7 +140,7 @@ pub const SCALAR_PAST_4_GIB: &[u32] = &[
     0xbe83_03ff,
     0x3101_4fac,
     0xbe8c_03ff,
-    0xffff_fff0,
+    0xffff_ffec,
     0xf424_0100,
     0x1800_0010,
     ENDPGM,

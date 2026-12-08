@@ -3456,8 +3456,8 @@ compute, and drawn from what the waves exported.
    or its buffer lies outside the dispatch's regions (a descriptor
    loaded off the view heap at a computed offset, which step 21 leaves
    open). What to build for it waits for that run: reading 0 past a
-   bound is not established (built on the later guides' rule in step
-   32), and following such a descriptor is resolver work. Not built: `image_load` and `image_store` in a compute
+   bound is not established, and following such a descriptor is
+   resolver work. Not built: `image_load` and `image_store` in a compute
    program, which need images bound to the compute entry and the
    freshness of an image a dispatch wrote; a named writer of them stops
    staling the argument buffers by the first change.
@@ -3635,24 +3635,23 @@ compute, and drawn from what the waves exported.
    and the mesh draws made.
 
 32. Built, a scalar load past its bound reads 0 (after the run of step
-   31). A compute program
-   stopped at an `s_buffer_load_dwordx2` with an SGPR offset, as
-   `SCALAR_PAST_BOUND`, in every group of its dispatch. **The sources:**
-   the RDNA 2 ISA guide (30 November 2020), §7.2.1 "Reads using Buffer
-   Constant": "Buffer constant fields used: base_address, stride,
-   num_records. Other fields are ignored", and "Stride is used only for
-   memory address bounds checking, not for computing the address to
-   access"; §7.5: "If the memory address is out-of-range (clamped), the
-   operation is not performed for any Dwords that are out-of-range". It
-   does not say what the SGPR holds for such a dword. The RDNA3 guide
-   (15 August 2023) and the RDNA4 guide, §8.4.1 "Address and GPR Range
-   Checking": "Address Out-of-Range if offset >= ( (stride==0 ? 1 :
-   stride) * num_records)", and "Any DWORDs that are out of range in
-   memory from a buffer_load return zero. If a multi-DWORD request (e.g.
-   S_BUFFER_LOAD_B256) is partially out of range, the DWORDs that are in
-   range return data as normal, and the out-of-range DWORDs return
-   zero." The GCN3 guide's §7.2.2 clamps with a stride when `offset >
-   stride * num_records`, one byte off RDNA3's `>=`; Mesa states only the
+   31). A compute program stopped at an
+   `s_buffer_load_dwordx2` with an SGPR offset, as `SCALAR_PAST_BOUND`,
+   in every group of its dispatch. **The sources**, each read for
+   behaviour only and restated here in this project's words (CREDITS.md
+   lists them): the RDNA 2 ISA guide (30 November 2020), §7.2.1, has a
+   scalar buffer read use only the descriptor's base address, stride and
+   `num_records`, the stride only to form the bound and never the
+   address; its §7.5 says the read is "not performed" for each dword out
+   of range, checked per dword, and does not say what the SGPR then
+   holds. The RDNA3 guide (15 August 2023) and the RDNA4 guide, §8.4.1,
+   put the bound at `num_records` times the stride (`num_records` bytes
+   when the stride is 0), a byte offset at or past it being out of
+   range, and say that the out-of-range dwords of a load "return zero"
+   while a partly out-of-range load's in-range dwords read as usual.
+   The GCN3 guide (revision 1.1, August 2016), §7.2.3, clamps a strided
+   load only when the offset is greater than the stride times
+   `num_records`, one byte off RDNA3's at-or-past; Mesa states only the
    vector rule. **The rule:** for each dword of a scalar load through a
    descriptor, at byte `at = offset + 4 * i` with the bound `num_records`
    bytes (stride 0) or `num_records * stride`: at or past the bound, the
@@ -3679,18 +3678,23 @@ compute, and drawn from what the waves exported.
    lowered entry does not report the dwords it zero-filled, and counting
    them in the stops buffer is left as a shortcut. The interpreter counts
    each zero-filled dword (`Wave64::past_bound_zeroed`). Draw and mesh
-   entries lower the same load and read the same zero; their made draws
-   count `ShaderApproximate` and `MeshLaunchAssumed` as before, not this
-   hatch. No switch.
+   entries lower the same load and read the same zero, but nothing
+   counts which draws did: every made draw already counts
+   `ShaderApproximate` (a blanket count, not tied to this zero) and a
+   mesh draw `MeshLaunchAssumed`, as before, and a draw that used to
+   stop and count `ShaderStopped` now reads 0 with no count of its own.
+   A draw-side flag is left for later. No switch.
 
    Proof: compiled and unit tested (all dwords past, two of four and one
    of two past, a stride's bound, an SGPR offset far past, a 4 GiB sum
-   and a straddle refused, an unaligned base past the bound reading
-   zeros, a dword not given before one past still stopping, the
-   one-dword form writing 0, the count; the 4 GiB refusal and the replay
-   count each seen failing when removed; the emitted text and the flag),
-   corpus flows of a partly-past, an SGPR-past, a one-dword-past, a
-   straddling and a 4 GiB load checked on the interpreter everywhere,
+   (also after a dword past, counting nothing) and a straddle refused,
+   an unaligned base past the bound reading zeros, a dword not given
+   before one past still stopping, the one-dword form writing 0, the
+   count; the 4 GiB refusal and the replay count each seen failing when
+   removed; the emitted text and the flag), corpus flows of a
+   partly-past, an SGPR-past, a one-dword-past, a straddling and a
+   4 GiB load (its first dword past the bound) checked on the
+   interpreter everywhere,
    and clippy-clean for a Windows target. The HLSL is compiled only by
    FXC and run only on WARP on Windows CI, against the interpreter, for
    those flows; neither has run it here. Not run in the game, and not

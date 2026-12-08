@@ -1349,7 +1349,6 @@ impl Wave64 {
                     })
             })
             .collect::<Result<Vec<u32>, Refusal>>()?;
-        self.past_bound_zeroed += zeroed;
         match load.run() {
             Some(first) => self.store_sgprs(first, &read),
             None => {
@@ -1359,6 +1358,8 @@ impl Wave64 {
                 self.write(inst, dst, u64::from(read[0]))?;
             }
         }
+        // Counted only once the load has written.
+        self.past_bound_zeroed += zeroed;
         Ok(())
     }
 }

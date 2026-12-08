@@ -409,6 +409,14 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   call with a literal source is refused (`jump::CALL_LITERAL`); the
   machine-readable specification above lists `S_SWAPPC_B64`'s SSRC0 as a
   register operand.
+- Use, for a scalar load through a buffer descriptor (`crates/wave`
+  `memory.rs` and the prelude's `buffer_past`;
+  docs/shader-draw-form.md §12.4 step 32): section 7.2.1 (a scalar buffer
+  read uses only the descriptor's base address, stride and `num_records`,
+  the stride only for the bound) and section 7.5 (the range check is per
+  dword, and an out-of-range dword's read is not performed). The guide
+  does not say what the register then holds; the zero is taken from the
+  RDNA3 and RDNA4 guides below.
 - The sentence under LLVM llvm-mc above ("no AMD manual text or table was
   read or copied") is about `crates/rdna`'s tables and still holds for
   them.
@@ -449,3 +457,37 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   instruction where two active lanes write one dword is counted in
   `Wave64::lane_order_chosen`, and the shaders lowered from such programs
   are to count it as `Hatch::ShaderApproximate`.
+
+## AMD "RDNA3" and "RDNA4" Instruction Set Architecture reference guides (reference only)
+
+- Documents: the "RDNA3" Instruction Set Architecture Reference Guide,
+  dated 15 August 2023, and the "RDNA4" Instruction Set Architecture
+  Reference Guide, as AMD publishes them. Neither could be fetched again
+  from this environment on 2026-12-08 (AMD's site answered with a page,
+  not the document), so no SHA-256 is recorded; record one when they are
+  next fetched.
+- Licence: not an open one. They are used as a reference for behaviour
+  only: no text, table or pseudo-code of them is copied, and the rules
+  are written in this project's own words and code.
+- Use, for a scalar load through a buffer descriptor (`crates/wave`
+  `memory.rs` and the prelude's `buffer_past`;
+  docs/shader-draw-form.md §12.4 step 32): section 8.4.1 of each (the
+  bound is `num_records` times the stride, or `num_records` bytes when
+  the stride is 0, and a byte offset at or past it is out of range; the
+  out-of-range dwords of a load read zero, and a partly out-of-range
+  load's in-range dwords read as usual). The RDNA 2 guide above does not
+  contradict this; the zero is counted as `Hatch::ScalarLoadPastBoundZero`.
+
+## AMD "Graphics Core Next Architecture, Generation 3" reference guide (reference only)
+
+- Document: revision 1.1, dated August 2016, as
+  https://gpuopen.com/download/AMD_GCN3_Instruction_Set_Architecture_rev1.1.pdf
+  serves it, fetched 2026-12-08 (SHA-256
+  `8e49a3767b337ec8aff451494c654c84c026720de8e3fa35177b0656f4bc2853`).
+- Licence: not an open one; the document grants no licence. It is used as
+  a reference for behaviour only: no text, table or pseudo-code of it is
+  copied.
+- Use, as a comparison only (docs/shader-draw-form.md §12.4 step 32):
+  section 7.2.3 clamps a strided scalar buffer load only when the offset
+  is greater than the stride times `num_records`, one byte off the RDNA3
+  guide's at-or-past. Nothing is built on it.

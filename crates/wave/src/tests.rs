@@ -1669,8 +1669,10 @@ fn an_sgpr_offset_far_past_the_bound_reads_zeros_but_one_past_4_gib_is_refused()
     assert_eq!(wave.sgprs[4..6], [0, 0]);
     assert_eq!(wave.past_bound_zeroed, 2);
     // The immediate plus the SGPR at 4 GiB and past: whether the console
-    // wraps the sum is not stated.
-    for register in [0xffff_fff0, 0xffff_fff4, 0xffff_fffc] {
+    // wraps the sum is not stated. At 0xffff_ffec the first dword is past
+    // the bound and would read 0, but the second is at 4 GiB, so the
+    // load is refused with nothing written or counted.
+    for register in [0xffff_ffec, 0xffff_fff0, 0xffff_fff4, 0xffff_fffc] {
         let mut wave = bounded(24);
         wave.sgprs[12] = register;
         let before = snapshot(&wave);
@@ -1680,6 +1682,7 @@ fn an_sgpr_offset_far_past_the_bound_reads_zeros_but_one_past_4_gib_is_refused()
             "{register:#x}"
         );
         assert!(snapshot(&wave) == before, "{register:#x} wrote");
+        assert_eq!(wave.past_bound_zeroed, 0, "{register:#x} counted");
     }
 }
 
