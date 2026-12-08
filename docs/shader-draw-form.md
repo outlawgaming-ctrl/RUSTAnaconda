@@ -4347,6 +4347,7 @@ compute, and drawn from what the waves exported.
     Proof: compiled and unit tested (the threshold rule, the switch's
     default equal to the constant). Run in the game with the switch set
     to 1 before this change; the default itself is not yet run there.
+
 43. Built, a compute dispatch whose launch names the view heap is given
     the heap's commit as a region (after a run in which programs stopped
     at their first scalar load, a heap record at an index a root
