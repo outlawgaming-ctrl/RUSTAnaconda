@@ -3293,3 +3293,15 @@ compute, and drawn from what the waves exported.
    or one whose read the host failed adds nothing, seen failing without
    the host check; the line names the gap), and clippy-clean for a Windows
    target. Not run in the game.
+
+26. Built, a fix: a queue's `Signal` completes its fence before it
+   returns again. Step 23 held it, with the lists' writes, until the GPU
+   reached it, so the title met a short fence for the first time;
+   probably it then waits through fence methods the host does not serve
+   (not yet seen in a log), and loading stopped in every run after step 23 (few draws, no dispatch, the
+   later modules never loaded). `queue_signal` now finishes the held work
+   first (`finish_work`, which also counts the stops), then signals: what
+   the title sees is as before step 23, and an execute still overlaps the
+   title's work up to the next signal, wait, frame wait or hand-over.
+   Proof: compiled and unit tested (a queue signal reads complete at
+   once); the run that shows loading again is the acceptance.

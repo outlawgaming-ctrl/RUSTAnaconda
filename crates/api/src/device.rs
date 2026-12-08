@@ -1105,35 +1105,28 @@ extern "win64" fn completed_value_address(this: *const Fence) -> *const AtomicU6
     unsafe { &(*this).value }
 }
 
-/// A queue's `Signal(fence, value)`: the fence completes once the host
-/// GPU has run every list executed so far, after the writes of those
-/// executes (`GpuMemory::after_work`, docs/shader-draw-form.md §12.4 step
-/// 23); at once when the run has no GPU or nothing is in flight.
-// shortcut: after all of the host's work so far, not only the queue's own;
-// complete the fence when the host queue reaches it once each title queue
-// has its own (step 3).
+/// A queue's `Signal(fence, value)`: the host GPU's work so far and the
+/// writes after it are finished first ([`finish_work`]), then the fence
+/// completes before the call returns, as when each execute blocked to its
+/// end. A held signal showed the title a short fence, and loading stopped
+/// (docs/shader-draw-form.md §12.4 step 26).
+// shortcut: waits for all of the host's work so far, not only the queue's
+// own; complete the fence when the host queue reaches it once each title
+// queue has its own and the fence's event methods are served (step 3).
 extern "win64" fn queue_signal(this: *const Object, fence: *const Fence, value: u64) -> u32 {
     let words = [fence as usize, value as usize];
     trace::mark(QUEUE_KIND, QUEUE_SIGNAL, this as usize, &words);
     if !is_kind(fence.cast(), FENCE_KIND) {
         return E_INVALIDARG;
     }
-    // A fence lives for the process (`create_fence` leaks it), so its
-    // address may go to the thread that signals it.
-    let at = fence as usize;
-    let signal = move || {
-        fence_signal(at as *const Fence, value);
-    };
-    let held = with_run(|run| run.gpu().map(|gpu| gpu.after_work(Box::new(signal))));
-    if held.flatten().is_none() {
-        signal();
-    }
+    with_run(finish_work);
+    fence_signal(fence, value);
     S_OK
 }
 
 /// A queue's `Wait(fence, value)`: nothing queued after it can start early,
 /// as nothing runs. A fence short of `value` may have its signal held
-/// for the GPU's work (`queue_signal`): the wait then waits for that work
+/// for the GPU's work (a signal recorded in a list): the wait then waits for that work
 /// and the writes after it ([`finish_work`]), as when each execute blocked
 /// to its end, so the unmet count compares with runs before §12.4 step 23.
 /// A wait still short after that is counted, as the queue must hold its
