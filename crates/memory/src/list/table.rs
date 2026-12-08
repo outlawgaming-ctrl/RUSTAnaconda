@@ -104,14 +104,16 @@ pub const DESCRIPTOR_DWORDS: usize = DESCRIPTOR_BYTES / WORD_BYTES;
 /// Buffers seen this run that a compute pass may write: those marked
 /// GPU-written, and the indirect mesh arguments buffers, each by its title
 /// address and width; the writable views read from a dispatch's root
-/// tables, each by its first byte and width; and the descriptors whose
-/// last unordered-access view creation the host did not serve.
+/// tables, each by its first byte and width; the descriptors whose last
+/// unordered-access view creation the host did not serve; and those whose
+/// last buffer or shader-resource view creation it did not serve.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WriteTargets {
     gpu_written: Ranges,
     mesh_arguments: Ranges,
     writable_views: Ranges,
     unserved_views: BTreeSet<u64>,
+    unserved_reads: BTreeSet<u64>,
 }
 
 /// Ranges of title memory by first byte, each with its width, and the
@@ -210,6 +212,7 @@ impl WriteTargets {
             mesh_arguments: Ranges::new(),
             writable_views: Ranges::new(),
             unserved_views: BTreeSet::new(),
+            unserved_reads: BTreeSet::new(),
         }
     }
 
@@ -256,11 +259,34 @@ impl WriteTargets {
         }
     }
 
+    /// Notes a buffer or shader-resource view creation into the
+    /// descriptor at title address `descriptor`, `served` or not: an
+    /// unserved one leaves bytes there (zeros, an older record) that do
+    /// not name the view the title's GPU reads through it. Kept apart
+    /// from [`Self::view_created`]'s, as the title's GPU writes nothing
+    /// through such a view (docs/shader-draw-form.md §12.4 step 38).
+    // shortcut: as view_created's, a descriptor copied from an unserved
+    // one is not followed. Upgrade when descriptor copies are served.
+    pub fn read_view_created(&mut self, descriptor: u64, served: bool) {
+        if served {
+            self.unserved_reads.remove(&descriptor);
+        } else {
+            self.unserved_reads.insert(descriptor);
+        }
+    }
+
     /// Whether an unordered-access view creation the host did not serve
     /// last named a descriptor among the `bytes` at `base`.
     fn unserved_in(&self, base: u64, bytes: u64) -> bool {
         let end = base.saturating_add(bytes);
         self.unserved_views.range(base..end).next().is_some()
+    }
+
+    /// Whether a view creation of any kind the host did not serve last
+    /// named a descriptor among the `bytes` at `base`.
+    fn any_unserved_in(&self, base: u64, bytes: u64) -> bool {
+        let end = base.saturating_add(bytes);
+        self.unserved_in(base, bytes) || self.unserved_reads.range(base..end).next().is_some()
     }
 
     /// Whether a writable view read from a table so far overlaps the
@@ -430,6 +456,11 @@ pub struct TableRead {
     /// GPU-written the view overlaps, in slot order: what a dispatch may
     /// write through that slot.
     pub slot_writes: Vec<(u8, u64)>,
+    /// The slots, a bit for each, that a view creation of any kind the
+    /// host did not serve last named: what they hold, zeros included, is
+    /// not the view the title's GPU uses there
+    /// (docs/shader-draw-form.md §12.4 step 38).
+    pub unserved_slots: u8,
 }
 
 impl TableRead {
@@ -479,7 +510,17 @@ impl TableRead {
             descriptors,
             unknown_slots,
             slot_writes,
+            unserved_slots: slots_unserved(handle, targets),
         }
+    }
+
+    /// Whether a view creation the host did not serve last named `slot`
+    /// ([`Self::unserved_slots`]); never for a slot past those read.
+    pub fn slot_unserved(&self, slot: u16) -> bool {
+        u8::try_from(slot)
+            .ok()
+            .filter(|&slot| usize::from(slot) < DESCRIPTORS_READ)
+            .is_some_and(|slot| self.unserved_slots & slot_bit(slot) != 0)
     }
 
     /// The title addresses of the buffers marked GPU-written that a
@@ -527,6 +568,7 @@ impl TableRead {
                 .into_iter()
                 .map(|b| (0, b))
                 .collect(),
+            unserved_slots: 0,
         }
     }
 }
@@ -534,6 +576,21 @@ impl TableRead {
 /// The bit of `slot` in a slot mask.
 fn slot_bit(slot: u8) -> u8 {
     1 << slot
+}
+
+/// [`TableRead::unserved_slots`] of the table at `handle`, by `targets`.
+fn slots_unserved(handle: u64, targets: &WriteTargets) -> u8 {
+    // Each slot is looked up only when one of them is unserved.
+    if !targets.any_unserved_in(handle, TABLE_READ_BYTES) {
+        return 0;
+    }
+    let slot_bytes = DESCRIPTOR_BYTES as u64;
+    (0..DESCRIPTORS_READ as u8)
+        .filter(|&slot| {
+            let at = handle.saturating_add(u64::from(slot) * slot_bytes);
+            targets.any_unserved_in(at, slot_bytes)
+        })
+        .fold(0, |slots, slot| slots | slot_bit(slot))
 }
 
 /// [`TableRead::unknown_slots`] and [`TableRead::slot_writes`] of the
@@ -1102,6 +1159,18 @@ mod tests {
             read(&bytes, &unserved).writes_through(SLOT_1),
             Some(vec![0x10_0000])
         );
+        assert_eq!(read(&bytes, &unserved).unserved_slots, SLOT_4);
+        // An unserved buffer or shader-resource view creation names a slot
+        // unserved, and leaves what is written through the table known:
+        // the title's GPU writes nothing through such a view.
+        let mut unserved_read = targets.clone();
+        unserved_read.read_view_created(0xabc0 + DESCRIPTOR_BYTES as u64, false);
+        let read_unserved = read(&bytes, &unserved_read);
+        assert_eq!(read_unserved.unserved_slots, SLOT_1);
+        assert!(read_unserved.slot_unserved(1) && !read_unserved.slot_unserved(4));
+        assert!(!read_unserved.slot_unserved(DESCRIPTORS_READ as u16));
+        assert_eq!(read_unserved.unknown_slots, 0);
+        assert_eq!(read_unserved.writes_through(SLOT_1), Some(vec![0x10_0000]));
         // A slot past those read is not known.
         let short = read(&bytes[..2 * DESCRIPTOR_BYTES], &targets);
         assert_eq!(short.writes_through(SLOT_1), Some(vec![0x10_0000]));

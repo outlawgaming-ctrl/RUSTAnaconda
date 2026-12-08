@@ -4025,3 +4025,61 @@ compute, and drawn from what the waves exported.
     wave (step 35's). Not run in the game: the next run says whether
     those programs' waves get past the conversion, and which value or
     instruction stops them next.
+
+38. Built, a table slot of zeros read as a buffer of no bytes (after a
+    run in which a compute program's dispatches were refused
+    `ComputeDescriptor` for root table 0 slot 0 holding eight zero
+    dwords, a slot its survey does not list as read as no buffer, and
+    that refusal, as the first staler of the mesh argument buffers, kept
+    them stale about 700,000 times). **The rule:** a slot of eight zero
+    dwords is a V# of base 0 and `num_records` 0 whose word 3 of 0 is
+    `OOB_SELECT` 0 with a stride of 0, so every index is out of range:
+    every dword a lane load reads through it is 0 (each channel select
+    is 0) and every dword a store writes is dropped (the RDNA 1.0 ISA
+    guide's §8.1.5.1 "Range Checking" and Mesa's gfx10 rules, as the
+    wave already reads them; step 34 named such a store as writing
+    nothing). So `dispatch_buffers` passes such a slot over: it names no
+    buffer and needs no region, and the lowered program reads the zeros
+    off the table as the interpreter does. No host view is made for it:
+    a compute program reads its buffers' descriptors from title memory,
+    not from host views. Only all eight dwords zero qualify; any other
+    descriptor the host did not write is still refused, and so are zeros
+    in a slot that a view creation of any kind the host did not serve
+    last named (`TableRead::unserved_slots`), as the title's GPU uses a
+    view there that the zeros do not name. Buffer and shader-resource
+    view creations are now noted for this by their descriptor
+    (`WriteTargets::read_view_created`), apart from the unordered-access
+    ones step 18 notes, so what is known to be written through a table
+    does not change. Writes through the slot are named as nothing, as in
+    step 34, so a made dispatch stales nothing through it. Exact by the
+    ISA once the zeros are known to be the title's own, so no hatch and
+    no switch; it is a miss only under step 18's named shortcut (zeros
+    copied from an unserved descriptor are not followed). Two forms
+    through such a slot still stop the wave, counted, as before this
+    step for any slot: a typed load from the descriptor's format, as
+    format 0 is no format the interpreter reads (`FORMAT`), and an
+    atomic with `glc`, whose out-of-range return is not given
+    (`ATOMIC_RETURN`). **Evidence:** a draw or dispatch refused
+    `Arguments` now logs, once for each subject and cause, which check
+    refused it: `compute program N: arguments refused: <cause>` (or
+    `description N: ...` for a draw), the cause one of a pass's wave
+    count or its wave states' bytes past 64 bits, a waves buffer that
+    cannot be made (whose device error is still its own line), or no
+    room in the launch or stops ring (`said::ArgumentsRefusal`).
+
+    Proof: compiled and unit tested (a slot of zeros taken as no buffer
+    beside a host record, seen failing without the check; zeros an
+    unserved unordered-access, buffer or shader-resource view creation
+    named still refused, seen failing without that test; a failed buffer
+    view creation noted unserved and a served one clearing it, seen
+    failing without the note; one nonzero dword still refused; lane
+    loads through an all-zero descriptor reading 0 in the interpreter,
+    and a typed load or returning atomic through one refused; the
+    arguments lines once for each subject and cause, and their texts),
+    and
+    clippy-clean for a Windows target. A corpus flow of lane loads
+    through an all-zero descriptor lowers here; it is run against the
+    interpreter only on WARP on Windows CI, not here. Not run in the
+    game: the next run says whether that program's dispatches are made,
+    whether the mesh argument buffers stop being staled by it, and what
+    refuses or stops them next.

@@ -93,7 +93,7 @@ use super::replay::{
     self, Arguments, ComputeArguments, MeshArguments, MeshPass, Pipeline, Resolve,
 };
 use super::title_memory::{self, SharedHeld};
-use crate::said::{RegionRefusal, Said, SaidOnce, Span, Subject};
+use crate::said::{ArgumentsRefusal, RegionRefusal, Said, SaidOnce, Span, Subject};
 use crate::upload_ring::UploadRing;
 use anaconda_memory::list::barrier::{
     STATE_DEPTH_WRITE, STATE_PIXEL_SHADER_RESOURCE, STATE_RENDER_TARGET, STATE_UNORDERED_ACCESS,
@@ -900,6 +900,15 @@ impl Inner {
         Some((texture, D3D12_RESOURCE_STATES(state as i32)))
     }
 
+    /// [`Unresolved::Arguments`] for `what`, refused by the check `why`,
+    /// its line said once for each subject and cause.
+    fn arguments_refused(&mut self, what: Subject, why: ArgumentsRefusal) -> Unresolved {
+        if let Some(line) = self.said.first(Said::Arguments(what, why), Said::to_string) {
+            eprintln!("[graphics] resolve: {line}");
+        }
+        Unresolved::Arguments
+    }
+
     /// `made`'s value, or `None` with its error logged the first time.
     fn logged_ok<T>(&mut self, made: Result<T, String>) -> Option<T> {
         made.map_err(|e| self.log_once(e)).ok()
@@ -1323,15 +1332,20 @@ impl Resolve for DrawResolver {
         // buffer of 0 bytes cannot be made.
         let pass = groups.clamp(1, COMPUTE_GROUPS_PER_PASS);
         // Each group's waves have a state each (§12.4 step 35).
+        let what = Subject::Program(program);
         let waves = u64::from(pass)
             .checked_mul(facts.waves_a_group as u64)
-            .ok_or(Unresolved::Arguments)?;
-        let bytes = compute_waves_bytes(waves, facts.wave_dwords).ok_or(Unresolved::Arguments)?;
-        let waves = self.waves(&mut inner, bytes)?;
+            .ok_or_else(|| inner.arguments_refused(what, ArgumentsRefusal::WaveCount))?;
+        let bytes = compute_waves_bytes(waves, facts.wave_dwords)
+            .ok_or_else(|| inner.arguments_refused(what, ArgumentsRefusal::WavesBytes))?;
+        let waves = self.waves(&mut inner, what, bytes)?;
         let mut passes = Vec::new();
         for (first, groups) in compute_passes(groups) {
             let block = compute_pass_launch(&sgprs, regions, first, group_sgpr);
-            let at = inner.launch.write(&block).ok_or(Unresolved::Arguments)?;
+            let at = inner
+                .launch
+                .write(&block)
+                .ok_or_else(|| inner.arguments_refused(what, ArgumentsRefusal::LaunchRing))?;
             passes.push(MeshPass {
                 launch: inner.launch.address + at,
                 groups,
@@ -1341,8 +1355,7 @@ impl Resolve for DrawResolver {
         let stops_at = inner
             .stops
             .write(&vec![0; slots])
-            .ok_or(Unresolved::Arguments)?;
-        let what = Subject::Program(program);
+            .ok_or_else(|| inner.arguments_refused(what, ArgumentsRefusal::StopsRing))?;
         if inner.said.first_time(Said::Made(program)) {
             let more: Vec<_> = given
                 .iter()
@@ -1734,20 +1747,26 @@ impl DrawResolver {
         };
         let slots = facts.stop_slots.iter().sum();
         let mut inner = self.inner.lock().unwrap();
+        let subject = Subject::Description(draw.description);
         // Made before any ring space is taken: it is what can fail.
         let waves = match (work, wave_dwords) {
             (Work::Mesh(mesh), Some(wave_dwords)) => {
                 // A draw of 0 groups runs no pass; it still gets a buffer,
                 // as a buffer of 0 bytes cannot be made.
                 let pass = mesh.groups.clamp(1, MESH_GROUPS_PER_PASS);
-                let bytes = waves_bytes(pass, wave_dwords).ok_or(Unresolved::Arguments)?;
-                Some(self.waves(&mut inner, bytes)?)
+                let bytes = waves_bytes(pass, wave_dwords).ok_or_else(|| {
+                    inner.arguments_refused(subject, ArgumentsRefusal::WavesBytes)
+                })?;
+                Some(self.waves(&mut inner, subject, bytes)?)
             }
             _ => None,
         };
         let mut launches = Vec::with_capacity(blocks.len());
         for (block, groups) in &blocks {
-            let at = inner.launch.write(block).ok_or(Unresolved::Arguments)?;
+            let at = inner
+                .launch
+                .write(block)
+                .ok_or_else(|| inner.arguments_refused(subject, ArgumentsRefusal::LaunchRing))?;
             launches.push(MeshPass {
                 launch: inner.launch.address + at,
                 groups: *groups,
@@ -1756,7 +1775,7 @@ impl DrawResolver {
         let stops_at = inner
             .stops
             .write(&vec![0; slots])
-            .ok_or(Unresolved::Arguments)?;
+            .ok_or_else(|| inner.arguments_refused(subject, ArgumentsRefusal::StopsRing))?;
         if inner.logged.insert(made) {
             let what = match work {
                 Work::Draw(drawn) => draw_work(drawn),
@@ -1821,9 +1840,15 @@ impl DrawResolver {
     }
 
     /// The `waves` buffer, made or grown now to hold `bytes`, a pass of a
-    /// mesh draw or a dispatch, in the unordered access state;
-    /// [`Unresolved::Arguments`] when it cannot be made (logged once).
-    fn waves(&self, inner: &mut Inner, bytes: u64) -> Result<ID3D12Resource, Unresolved> {
+    /// mesh draw or a dispatch, `what`, in the unordered access state;
+    /// [`Unresolved::Arguments`] when it cannot be made, the device's
+    /// error logged once and `what`'s refusal once for each subject.
+    fn waves(
+        &self,
+        inner: &mut Inner,
+        what: Subject,
+        bytes: u64,
+    ) -> Result<ID3D12Resource, Unresolved> {
         if let Some((buffer, held)) = &inner.waves {
             if *held >= bytes {
                 return Ok(buffer.clone());
@@ -1839,7 +1864,9 @@ impl DrawResolver {
             None,
         )
         .map_err(|e| format!("the waves buffer of {bytes} bytes: {e}"));
-        let buffer = inner.logged_ok(made).ok_or(Unresolved::Arguments)?;
+        let buffer = inner
+            .logged_ok(made)
+            .ok_or_else(|| inner.arguments_refused(what, ArgumentsRefusal::WavesBuffer))?;
         if let Some((old, _)) = inner.waves.replace((buffer.clone(), bytes)) {
             inner.retired.push(old);
         }

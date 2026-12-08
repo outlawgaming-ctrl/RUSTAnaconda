@@ -117,6 +117,35 @@ impl fmt::Display for RegionRefusal {
     }
 }
 
+/// Which check refused a made draw's or dispatch's arguments
+/// (`Unresolved::Arguments`), as its line names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ArgumentsRefusal {
+    /// A pass's waves, its groups times each group's, past `u64`.
+    WaveCount,
+    /// The bytes of a pass's wave states past `u64`.
+    WavesBytes,
+    /// The waves buffer for a pass's wave states could not be made: the
+    /// device's error is its own line.
+    WavesBuffer,
+    /// No room in the launch ring for a pass's launch block.
+    LaunchRing,
+    /// No room in the stops ring for the stop slots.
+    StopsRing,
+}
+
+impl fmt::Display for ArgumentsRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            ArgumentsRefusal::WaveCount => "a pass's waves count past 64 bits",
+            ArgumentsRefusal::WavesBytes => "a pass's wave states are past 64 bits of bytes",
+            ArgumentsRefusal::WavesBuffer => "the waves buffer could not be made",
+            ArgumentsRefusal::LaunchRing => "the launch ring has no room for a pass's block",
+            ArgumentsRefusal::StopsRing => "the stops ring has no room for the stop slots",
+        })
+    }
+}
+
 /// What a resolve line said once is about.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Said {
@@ -141,6 +170,9 @@ pub enum Said {
     Memory(usize, RegionRefusal),
     /// A made draw or dispatch that reached no stop.
     Unreached(Subject),
+    /// A draw or dispatch whose arguments were refused, and which check
+    /// refused them (docs/shader-draw-form.md §12.4 step 38).
+    Arguments(Subject, ArgumentsRefusal),
 }
 
 impl fmt::Display for Said {
@@ -158,6 +190,7 @@ impl fmt::Display for Said {
                 write!(f, "{}: memory: {why}", Subject::Program(*program))
             }
             Said::Unreached(subject) => write!(f, "{subject}: no stop reached"),
+            Said::Arguments(subject, why) => write!(f, "{subject}: arguments refused: {why}"),
         }
     }
 }
@@ -217,6 +250,48 @@ mod tests {
         assert!(!said.first_time(Said::Made(3)), "said once only");
         assert!(said.first_time(Said::LaunchSgprs(3)), "its own key");
         assert!(said.first_time(Said::ViewHeapUnbound(3)), "its own key");
+    }
+
+    #[test]
+    fn an_arguments_refusal_is_said_once_a_subject_and_cause_naming_the_cause() {
+        let mut said = SaidOnce::default();
+        let program = Subject::Program(3);
+        let key = |what, why| Said::Arguments(what, why);
+        let line = said.first(key(program, ArgumentsRefusal::LaunchRing), Said::to_string);
+        assert_eq!(
+            line.as_deref(),
+            Some("compute program 3: arguments refused: the launch ring has no room for a pass's block")
+        );
+        assert!(said
+            .first(
+                key(program, ArgumentsRefusal::LaunchRing),
+                |_| unreachable!()
+            )
+            .is_none());
+        // Another cause, or another subject, is its own line.
+        assert!(said.first_time(key(program, ArgumentsRefusal::StopsRing)));
+        assert!(said.first_time(key(Subject::Description(3), ArgumentsRefusal::LaunchRing)));
+        let texts = [
+            (
+                ArgumentsRefusal::WaveCount,
+                "a pass's waves count past 64 bits",
+            ),
+            (
+                ArgumentsRefusal::WavesBytes,
+                "a pass's wave states are past 64 bits of bytes",
+            ),
+            (
+                ArgumentsRefusal::WavesBuffer,
+                "the waves buffer could not be made",
+            ),
+            (
+                ArgumentsRefusal::StopsRing,
+                "the stops ring has no room for the stop slots",
+            ),
+        ];
+        for (why, text) in texts {
+            assert_eq!(why.to_string(), text);
+        }
     }
 
     #[test]

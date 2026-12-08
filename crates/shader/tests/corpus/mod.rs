@@ -619,6 +619,30 @@ pub const FLOWS: &[&[u32]] = &[
         0x8000_0801,
         ENDPGM,
     ],
+    // Lane loads through an all-zero descriptor (s[0:3] = 0: base 0,
+    // num_records 0, OOB_SELECT 0), as a table slot of zeros gives
+    // (docs/shader-draw-form.md §12.4 step 38): every dword reads 0 and no
+    // address is formed. Each lane's index and offset is v_and_b32 v1,
+    // 0x3f, v0; then buffer_load_dwordx4 v[4:7], v1, s[0:3], 0 idxen,
+    // buffer_load_dwordx2 v[8:9], v[1:2], s[0:3], 0 idxen offen offset:4
+    // and buffer_load_dwordx4 v[10:13], v1, s[0:3], 0 offen.
+    &[
+        0xbe80_0380,
+        0xbe81_0380,
+        0xbe82_0380,
+        0xbe83_0380,
+        0x3602_00ff,
+        0x0000_003f,
+        0x3604_00ff,
+        0x0000_003f,
+        0xe038_2000,
+        0x8000_0401,
+        0xe034_3004,
+        0x8000_0801,
+        0xe038_1000,
+        0x8000_0a01,
+        ENDPGM,
+    ],
     // The same through OOB_SELECT 1 (s3 = 0x11014fac) and 64 records, so
     // only the index is checked and the last records' dwords lie past the
     // memory.

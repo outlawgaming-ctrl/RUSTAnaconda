@@ -4250,6 +4250,7 @@ mod tests {
             descriptors: None,
             unknown_slots: u8::MAX,
             slot_writes: Vec::new(),
+            unserved_slots: 0,
         };
         r.set_dispatch_tables(vec![(1, vec![unread])]);
         let mut host = Fake::default();
@@ -5100,6 +5101,7 @@ mod tests {
             descriptors: None,
             unknown_slots: u8::MAX,
             slot_writes: Vec::new(),
+            unserved_slots: 0,
         };
         r.set_dispatch_tables(vec![(at, vec![unread])]);
         let mesh = MeshIndirectRefused {
@@ -5750,6 +5752,7 @@ mod tests {
             descriptors: Some(Vec::new()),
             unknown_slots: 1 << title_slot,
             slot_writes: vec![(0, COMPUTE_BUFFER), (STORE_SLOT, OTHER_BUFFER)],
+            unserved_slots: 0,
         };
         // Outside the store slot: only what the store slot names is stale,
         // and the argument is read.
@@ -5807,6 +5810,7 @@ mod tests {
             } else {
                 vec![(SLOT, buffer)]
             },
+            unserved_slots: 0,
         };
         // A title-written descriptor in table 0's slot 1, or a writable
         // record over the argument's buffer there: neither is table 1's,

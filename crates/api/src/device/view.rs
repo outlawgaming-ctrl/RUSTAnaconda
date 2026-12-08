@@ -110,7 +110,8 @@ pub(super) extern "win64" fn create_buffer_view(
     s4: usize,
 ) -> u32 {
     let words = [a, b, c, s0, s1, s2, s3, s4];
-    let made = with_run(|run| counted_in(run, || made(this, words))).flatten();
+    let made =
+        with_run(|run| counted_in(run, || read_noted(made(this, words), words[2]))).flatten();
     serve(
         CREATE_BUFFER_VIEW,
         made.map(|_| "buffer view".into()),
@@ -170,7 +171,9 @@ pub(super) extern "win64" fn create_shader_resource_view(
     s4: usize,
 ) -> u32 {
     let words = [a, b, c, s0, s1, s2, s3, s4];
-    let made = with_run(|run| counted_in(run, || shader_view_made(this, words))).flatten();
+    let made =
+        with_run(|run| counted_in(run, || read_noted(shader_view_made(this, words), words[2])))
+            .flatten();
     serve(
         CREATE_SHADER_RESOURCE_VIEW,
         made.map(|v| shader_view_line(&v, words[2])),
@@ -370,6 +373,18 @@ fn unordered_noted(this: *const Object, words: Words) -> Option<BufferView> {
     let descriptor = words[3] as u64;
     if descriptor != 0 {
         super::write_targets().view_created(descriptor, made.is_some());
+    }
+    made
+}
+
+/// A buffer or shader-resource view creation's `made` view, noted in the
+/// write targets by its `descriptor`: one whose last creation was not
+/// served holds bytes, zeros among them, that do not name the view the
+/// title's GPU reads through it (docs/shader-draw-form.md §12.4 step 38).
+fn read_noted<T>(made: Option<T>, descriptor: usize) -> Option<T> {
+    // A null handle names no descriptor a table can hold.
+    if descriptor != 0 {
+        super::write_targets().read_view_created(descriptor as u64, made.is_some());
     }
     made
 }
@@ -602,7 +617,8 @@ pub(super) mod tests {
 
     /// The call as the vtable entry makes it, in `run`.
     fn call(run: &RunContext, this: *const Object, words: Words) -> u32 {
-        let made = counted_in(run, || made(this, words)).map(|_| "buffer view".into());
+        let made = counted_in(run, || read_noted(made(this, words), words[2]))
+            .map(|_| "buffer view".into());
         serve(CREATE_BUFFER_VIEW, made, this, words)
     }
 
@@ -693,10 +709,21 @@ pub(super) mod tests {
         for tally in [&hatches, &off_hatches, &no_gpu_hatches] {
             assert_eq!(tally.get(Hatch::GraphicsNotServed), 0, "no view made");
         }
+        // The zeros left are not a null buffer: the creation was not served.
+        assert!(slot_unserved(d));
         // The same call with nothing wrong is served.
         assert_eq!(call(&on, device(), w([r, v, d])), S_OK);
         assert_ne!(descriptor, [0; DESCRIPTOR_BYTES]);
         assert_eq!(hatches.get(Hatch::GraphicsNotServed), 1);
+        assert!(!slot_unserved(d), "served since");
+    }
+
+    /// Whether a table at descriptor `d` reads its first slot as last
+    /// named by a view creation the host did not serve.
+    fn slot_unserved(d: usize) -> bool {
+        let targets = super::super::write_targets();
+        let zeros = [0; DESCRIPTOR_BYTES];
+        TableRead::of(0, d as u64, Some(&zeros), &targets, false).slot_unserved(0)
     }
 
     #[cfg(windows)]
@@ -902,7 +929,7 @@ pub(super) mod tests {
 
     /// A slot 18 call as the vtable entry makes it, in `run`.
     fn call_shader_view(run: &RunContext, this: *const Object, words: Words) -> u32 {
-        let made = counted_in(run, || shader_view_made(this, words))
+        let made = counted_in(run, || read_noted(shader_view_made(this, words), words[2]))
             .map(|v| shader_view_line(&v, words[2]));
         serve(CREATE_SHADER_RESOURCE_VIEW, made, this, words)
     }
@@ -991,10 +1018,12 @@ pub(super) mod tests {
         for tally in [&hatches, &off_hatches, &no_gpu_hatches] {
             assert_eq!(tally.get(Hatch::GraphicsNotServed), 0, "no view made");
         }
+        assert!(slot_unserved(d), "noted unserved");
         // The same call with nothing wrong is served.
         assert_eq!(call_shader_view(&on, device(), w([r, v, d])), S_OK);
         assert_ne!(descriptor, free_slot());
         assert_eq!(hatches.get(Hatch::GraphicsNotServed), 1);
+        assert!(!slot_unserved(d), "served since");
     }
 
     #[cfg(windows)]

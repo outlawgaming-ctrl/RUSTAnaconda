@@ -212,6 +212,12 @@ impl std::fmt::Display for DescriptorRefusal {
     }
 }
 
+/// A slot's dwords that name no buffer: a V# of base 0 and `num_records`
+/// 0 (word 3 of 0 is `OOB_SELECT` 0 with a stride of 0), so every load
+/// through it reads 0 and every store is dropped, by the hardware and by
+/// the wave (docs/shader-draw-form.md §12.4 steps 34 and 38).
+const NULL_DESCRIPTOR: [u32; DESCRIPTOR_DWORDS] = [0; DESCRIPTOR_DWORDS];
+
 /// A buffer a dispatch reads or writes through a table slot its launch
 /// rows name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,9 +234,13 @@ pub struct SlotBuffer {
 /// (`anaconda_pipeline::launch::table_slots`) under the first
 /// [`DESCRIPTORS_READ`] of each bound table, from what the queue read of
 /// `dispatch`'s tables at the execute; or the first named slot that holds
-/// no record the host wrote (a free-list link, zeros, an image's T#) or
-/// whose table was not read. Slots the rows do not name are never looked
-/// at: a table lies in a ring, and its neighbours' descriptors follow it.
+/// no record the host wrote (a free-list link, an image's T#) or whose
+/// table was not read. A slot of eight zero dwords ([`NULL_DESCRIPTOR`])
+/// is a buffer of no bytes and is passed over, as no region is needed for
+/// it, unless a view creation of any kind the host did not serve last
+/// named it ([`TableRead::unserved_slots`]). Slots the rows do not name
+/// are never looked at: a table lies in a ring, and its neighbours'
+/// descriptors follow it.
 /// A slot past those read is left to the wave, which stops at a read
 /// outside its regions, counted. A slot of `non_buffer`, which the
 /// program never reads a buffer descriptor from
@@ -252,10 +262,11 @@ pub fn dispatch_buffers(
             continue;
         }
         let handle = dispatch.tables.get(&u32::from(parameter));
-        let raw = dispatch
+        let read = dispatch
             .tables_read
             .iter()
-            .find(|read| read.index == u32::from(parameter) && Some(&read.handle) == handle)
+            .find(|read| read.index == u32::from(parameter) && Some(&read.handle) == handle);
+        let raw = read
             .and_then(|read| read.descriptors.as_ref()?.get(usize::from(slot)))
             .map(|descriptor| descriptor.raw);
         let refusal = DescriptorRefusal {
@@ -265,6 +276,13 @@ pub fn dispatch_buffers(
         };
         let raw = raw.ok_or(refusal)?;
         if non_buffer.contains(&(parameter, slot)) {
+            continue;
+        }
+        // Zeros are a buffer of no bytes, which needs no region; unless an
+        // unserved view creation last named the slot, so the title's GPU
+        // reads a buffer there that the zeros do not name.
+        let unserved = read.is_some_and(|read| read.slot_unserved(slot));
+        if raw == NULL_DESCRIPTOR && !unserved {
             continue;
         }
         let bytes: Vec<u8> = raw.iter().flat_map(|d| d.to_le_bytes()).collect();
@@ -1939,10 +1957,11 @@ mod tests {
             "root table 0 slot 0 holds no view the host made: [00000063, 00000000, 00000000, \
              00000000, 00000000, 00000000, 00000000, 00000000]"
         );
-        // Zeros, and the slot after the one named, which is fine.
-        let zeros = read_dispatch(&[[0; 32], target]);
-        assert!(dispatch_buffers(&[(0, 0)], &[], &zeros).is_err());
-        assert!(dispatch_buffers(&[(0, 1)], &[], &zeros).is_ok());
+        // One nonzero dword in a slot of zeros is still no host record.
+        let mut almost = [0u8; 32];
+        almost[31] = 1;
+        let refusal = dispatch_buffers(&[(0, 0)], &[], &read_dispatch(&[almost])).unwrap_err();
+        assert_eq!(refusal.raw.unwrap()[7], 0x0100_0000);
         // A table not read, or read at another handle, or another parameter.
         let mut unread = read_dispatch(&[target]);
         unread.tables_read = &[];
@@ -1955,6 +1974,51 @@ mod tests {
         moved.tables.insert(0, TABLE_AT + 0x100);
         assert!(dispatch_buffers(&[(0, 0)], &[], &moved).is_err());
         assert!(dispatch_buffers(&[(1, 0)], &[], &read_dispatch(&[target])).is_err());
+    }
+
+    #[test]
+    fn a_named_slot_of_zeros_is_a_buffer_of_no_bytes_unless_an_unserved_creation_named_it() {
+        let target = record(BUFFER_AT, 0x400);
+        // Zeros read through give 0 and drop every store: no buffer, no
+        // region, nothing refused; the host record beside them still taken.
+        let zeros = read_dispatch(&[[0; 32], target]);
+        let buffers = dispatch_buffers(&[(0, 0), (0, 1)], &[], &zeros).unwrap();
+        assert_eq!(buffers.len(), 1);
+        assert_eq!((buffers[0].slot, buffers[0].view.address), (1, BUFFER_AT));
+        assert_eq!(dispatch_buffers(&[(0, 0)], &[], &zeros).unwrap(), []);
+        // Zeros an unserved unordered-access view creation left: the
+        // title's GPU writes a buffer there the zeros do not name.
+        let mut targets = WriteTargets::new();
+        targets.view_created(TABLE_AT, false);
+        let mut bytes = vec![0u8; TABLE_READ_BYTES as usize];
+        bytes[32..64].copy_from_slice(&target);
+        let read = TableRead::of(0, TABLE_AT, Some(&bytes), &targets, false);
+        let mut unserved = read_dispatch(&[]);
+        unserved.tables_read = Box::leak(Box::new([read]));
+        let refusal = dispatch_buffers(&[(0, 0)], &[], &unserved).unwrap_err();
+        assert_eq!((refusal.slot, refusal.raw), (0, Some([0; 8])));
+        assert_eq!(
+            dispatch_buffers(&[(0, 1)], &[], &unserved).unwrap().len(),
+            1
+        );
+        // So are zeros an unserved buffer or shader-resource view creation
+        // left: the title's GPU reads a buffer there. Served since, the
+        // zeros the title then leaves are a null buffer again.
+        let mut targets = WriteTargets::new();
+        targets.read_view_created(TABLE_AT, false);
+        let unserved_read = |targets: &WriteTargets| {
+            let mut dispatch = read_dispatch(&[]);
+            let read = TableRead::of(0, TABLE_AT, Some(&bytes), targets, false);
+            dispatch.tables_read = Box::leak(Box::new([read]));
+            dispatch
+        };
+        let refusal = dispatch_buffers(&[(0, 0)], &[], &unserved_read(&targets)).unwrap_err();
+        assert_eq!((refusal.slot, refusal.raw), (0, Some([0; 8])));
+        targets.read_view_created(TABLE_AT, true);
+        assert_eq!(
+            dispatch_buffers(&[(0, 0)], &[], &unserved_read(&targets)).unwrap(),
+            []
+        );
     }
 
     /// An image's descriptor (a T#) of a one-texel texture: what a slot an
