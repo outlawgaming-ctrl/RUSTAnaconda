@@ -106,6 +106,32 @@ pub fn appended(dwords: &[u32]) -> (u32, Vec<u32>) {
     (count, entries)
 }
 
+/// A cull program's occlusion test against an assumed depth pyramid
+/// (docs/shader-draw-form.md §12.4 step 24): v4 to v11 set to -1 in the
+/// active lanes, a box depth of 0.5 in v12, an `image_gather4_l` into
+/// v[4:7] and an `image_gather4_l_o` into v[8:11], each through the T# at
+/// s8 and the S# at s16, which no group sets (no depth compare), then the
+/// box counted visible where its depth is at or above the first texel
+/// gathered, in VCC. A compute wave's gathers read
+/// `anaconda_wave::image::FAR_DEPTH`, so every active lane is visible.
+pub const GROUP_GATHERS: &[u32] = &[
+    0x7e08_02c1, // v_mov_b32 v4, -1
+    0x7e0a_02c1, // v_mov_b32 v5, -1
+    0x7e0c_02c1, // v_mov_b32 v6, -1
+    0x7e0e_02c1, // v_mov_b32 v7, -1
+    0x7e10_02c1, // v_mov_b32 v8, -1
+    0x7e12_02c1, // v_mov_b32 v9, -1
+    0x7e14_02c1, // v_mov_b32 v10, -1
+    0x7e16_02c1, // v_mov_b32 v11, -1
+    0x7e18_02f0, // v_mov_b32 v12, 0.5
+    0xf110_0108, // image_gather4_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D
+    0x0082_0400,
+    0xf150_0108, // image_gather4_l_o v[8:11], v[0:3], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D
+    0x0082_0800,
+    0x7c0c_090c, // v_cmp_ge_f32 vcc, v12, v4
+    0xbf81_0000, // s_endpgm
+];
+
 /// `s_barrier`, then `s_endpgm`: every group's wave stops, given writable
 /// memory.
 pub const GROUP_BARRIER: &[u32] = &[0xbf8a_0000, 0xbf81_0000];

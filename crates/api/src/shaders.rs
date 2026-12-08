@@ -1470,11 +1470,14 @@ static COMPUTE_TALLY: Mutex<ComputeTally> = Mutex::new(ComputeTally::new());
 /// a tally is logged instead ([`ComputeTally`]); a dumped program's raw
 /// rows are logged too (plan D). The pipeline returned says too what a
 /// refused dispatch of it may write ([`program_writes`],
-/// docs/shader-draw-form.md §12.4 step 18).
+/// docs/shader-draw-form.md §12.4 step 18), and whether its entry
+/// gathers from an assumed depth pyramid (§12.4 step 24).
 fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputePipeline, Vec<String>) {
     first_seen_unlocked(&COMPUTE_FORMS, program, |&program| {
         let entry = compute_entry(code);
         let line = format!("compute program {program}: {}", compute_line(&entry));
+        // Read before the entry moves into the host's keeping.
+        let depth_assumed = entry.as_ref().is_ok_and(|entry| entry.depth_assumed);
         let form = match entry {
             Ok(entry) => {
                 COMPUTE_ENTRIES
@@ -1510,6 +1513,7 @@ fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputePipeline, Vec<
             form,
             writes,
             view_heap: code_writes.view_heap,
+            depth_assumed,
         };
         (pipeline, lines)
     })
@@ -2455,6 +2459,7 @@ pub(crate) mod tests {
             table_slots: Vec::new(),
             non_buffer_slots: Vec::new(),
             wave_dwords: 9,
+            depth_assumed: false,
         };
         let mut entries = COMPUTE_ENTRIES.lock().unwrap();
         entries.insert(PROGRAM, entry);
@@ -2484,6 +2489,7 @@ pub(crate) mod tests {
             table_slots: Vec::new(),
             non_buffer_slots: Vec::new(),
             wave_dwords: 1,
+            depth_assumed: false,
         };
         let mut entries = ComputeEntries::new();
         assert_eq!(entries.left(), (0, 0));

@@ -45,7 +45,9 @@ use anaconda_wave::export::{Plan, REPEATED};
 use anaconda_wave::fetch::{self, unorm8_table, Format, FETCH_RANGE, UNORM8_VALUES};
 use anaconda_wave::float::{self, Basis};
 use anaconda_wave::image::{
-    Filter, ImageSample, ImageSite, CHANNELS, DERIVATIVES, NOT_GIVEN as IMAGE_NOT_GIVEN, TEX_WRAP,
+    Filter, ImageGather, ImageSample, ImageSite, CHANNELS, DEPTH_COMPARE_FUNC, DEPTH_COMPARE_NEVER,
+    DERIVATIVES, GATHER_NOT_GIVEN, GATHER_TEXELS, NOT_GIVEN as IMAGE_NOT_GIVEN, SAMPLER_FORM,
+    TEX_WRAP,
 };
 use anaconda_wave::input::{interpolation_op, Interpolated, Param, Read, NOT_THE_PRIM_MASK};
 use anaconda_wave::jump::{
@@ -447,6 +449,11 @@ pub(crate) struct Emitter<'a> {
     /// Whether the waves are given writable memory (`Wave64::writable`, a
     /// compute program's): stores and atomics are lowered, not stopped.
     pub(crate) writable: bool,
+    /// The value every texel an image gather reads is assumed to hold, if
+    /// the waves are given one (`Wave64::gather_assumed`).
+    pub(crate) gather_assumed: Option<u32>,
+    /// Whether a gather was lowered with that value.
+    pub(crate) gathers: bool,
 }
 
 impl<'a> Emitter<'a> {
@@ -472,6 +479,8 @@ impl<'a> Emitter<'a> {
             image_site: None,
             barycentrics: None,
             writable: false,
+            gather_assumed: None,
+            gathers: false,
         }
     }
 
@@ -484,6 +493,7 @@ impl<'a> Emitter<'a> {
             pixel_quads: self.pixel_quads,
             barycentrics: self.barycentrics,
             writable: self.writable,
+            gather_assumed: self.gather_assumed,
             ..Emitter::new(self.program, self.layout.lanes())
         }
     }
@@ -647,7 +657,10 @@ impl<'a> Emitter<'a> {
                 Ok(write) => Some(self.lane_write(inst, &write)),
                 Err(_) => self.lane_load(inst, name),
             },
-            Encoding::Mimg => self.image_sample(at, inst, name),
+            Encoding::Mimg => match ImageGather::of(inst, name) {
+                Ok(gather) => Some(self.image_gather(&gather)),
+                Err(_) => self.image_sample(at, inst, name),
+            },
             _ => None,
         };
         let Some(mut body) = body else {
@@ -1375,6 +1388,56 @@ impl<'a> Emitter<'a> {
             commit,
             refusals,
         })
+    }
+
+    /// An image gather (`Wave64::image_gather`): with no lane active
+    /// nothing is read. Otherwise an S# with a depth compare stops the
+    /// wave (`SAMPLER_FORM`), then, in waves given no assumed result, so
+    /// does the gather (`GATHER_NOT_GIVEN`); else each active lane's four
+    /// data VGPRs get the assumed value. No image is bound or read, and a
+    /// gather is no sample: it sets none of [`Emitter::samples`],
+    /// [`Emitter::image_site`] and [`Emitter::approximate`].
+    fn image_gather(&mut self, gather: &ImageGather) -> Body {
+        let exec = self.exec();
+        let (word, bits) = DEPTH_COMPARE_FUNC;
+        let mut refusals = vec![SAMPLER_FORM];
+        let mut test = format!(
+            "if (((ld({}u) >> {}u) & {}u) != {DEPTH_COMPARE_NEVER}u)\n{{\nrefused = 1u;\n}}\n",
+            gather.sampler + word,
+            bits.shift,
+            bits.mask() >> bits.shift
+        );
+        // The value written when none is given is never committed: every
+        // wave with a lane active has stopped first.
+        let value = match self.gather_assumed {
+            Some(value) => {
+                self.gathers = true;
+                value
+            }
+            None => {
+                refusals.push(GATHER_NOT_GIVEN);
+                test += "else\n{\nrefused = 2u;\n}\n";
+                0
+            }
+        };
+        self.cost.lane_loops += 1;
+        let compute = format!(
+            "uint2 exec = {exec};\nif (nonzero(exec))\n{{\n{test}}}\n{}",
+            each_active_lane(&format!("lane_result[lane] = {value}u;\n"))
+        );
+        let commit = (0..GATHER_TEXELS)
+            .map(|texel| {
+                format!(
+                    "write_lanes({}u, exec);\n",
+                    self.layout.vgpr(gather.vdata + texel)
+                )
+            })
+            .collect();
+        Body {
+            compute,
+            commit,
+            refusals,
+        }
     }
 
     /// The footprint gate of an image sample whose u and v are

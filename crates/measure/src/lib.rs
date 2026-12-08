@@ -364,13 +364,23 @@ pub enum Hatch {
     /// shortened. Removed with the switch in step 3, when frame waits
     /// follow frame events and the GPU work their tokens stand for.
     FrameIntervalShortened,
+    /// A made compute dispatch whose program gathers from an image
+    /// (`image_gather4_l`, `image_gather4_l_o`): no image is bound, and
+    /// every gathered texel is taken to be +0.0, the far plane of a
+    /// reversed depth range, as if the depth pyramid a cull program tests
+    /// against held no occluder, so nothing is culled by occlusion.
+    /// Counted once per made dispatch of such a program, whether or not a
+    /// lane reached a gather. Removed when the depth pyramid's pass is
+    /// replayed and its image bound to the compute entry
+    /// (docs/shader-draw-form.md §12.4 step 24).
+    DepthPyramidAssumed,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 46] = [
+    pub const ALL: [Hatch; 47] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -417,6 +427,7 @@ impl Hatch {
         Hatch::ComputePartialWriter,
         Hatch::IndirectUnseenPastUnknown,
         Hatch::FrameIntervalShortened,
+        Hatch::DepthPyramidAssumed,
     ];
 
     /// The hatch's position in [`Self::ALL`].

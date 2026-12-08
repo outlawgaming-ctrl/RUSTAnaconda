@@ -183,6 +183,11 @@ pub struct ComputePipeline {
     /// reads the heap's first records as it reads a table, and what it
     /// may write is named by them too (§12.4 step 21).
     pub view_heap: bool,
+    /// Whether its entry gathers from an assumed image, the depth pyramid
+    /// (`anaconda_shader::ComputeEntry::depth_assumed`): each made
+    /// dispatch of it counts `Hatch::DepthPyramidAssumed` (§12.4 step
+    /// 24).
+    pub depth_assumed: bool,
 }
 
 /// What a refused dispatch of a compute program may write, by its code
@@ -1216,6 +1221,7 @@ mod fixtures {
             form: ComputeForm::Waves,
             writes: crate::list::ProgramWrites::Unknown,
             view_heap: false,
+            depth_assumed: false,
         })
     }
 

@@ -564,6 +564,11 @@ pub struct Executed {
     /// memory in command order (`Hatch::ComputeIndirectAssumed`, compute
     /// replay plan C7).
     pub dispatches_indirect_assumed: u64,
+    /// Made dispatches of a program whose entry gathers from an assumed
+    /// depth pyramid (`ComputePipeline::depth_assumed`,
+    /// `Hatch::DepthPyramidAssumed`, docs/shader-draw-form.md §12.4 step
+    /// 24).
+    pub dispatches_depth_assumed: u64,
     /// Indirect draws and dispatches whose count read 0 in x, y or z, from
     /// a buffer the CPU writes or one read fresh: D3D12 runs nothing for
     /// them, so they are neither made nor refused.
@@ -641,8 +646,8 @@ impl Executed {
     /// finish: what it recorded is not shown to have been made (the GPU
     /// may have run some of it), so every made draw, clear and dispatch is
     /// counted refused for [`Unresolved::Host`], and none waited, approximated,
-    /// drew a placeholder, launched a mesh wave, read an indirect count or
-    /// reached a stop.
+    /// drew a placeholder, launched a mesh wave, read an indirect count,
+    /// assumed a depth pyramid or reached a stop.
     pub fn host_failed(mut self) -> Executed {
         self.draws_refused
             .add_count(Unresolved::Host, self.draws_made);
@@ -664,6 +669,7 @@ impl Executed {
         self.draws_mesh_launch_assumed = 0;
         self.draws_mesh_indirect_assumed = 0;
         self.dispatches_indirect_assumed = 0;
+        self.dispatches_depth_assumed = 0;
         self.stops_reached = 0;
         self
     }
@@ -1735,6 +1741,8 @@ fn dispatch(
             executed.dispatches_made += 1;
             let indirect = matches!(groups, Groups::Indirect { .. });
             executed.dispatches_indirect_assumed += u64::from(indirect);
+            let depth_assumed = bound.compute.is_some_and(|c| c.depth_assumed);
+            executed.dispatches_depth_assumed += u64::from(depth_assumed);
             written.made(bound.compute.map(|compute| compute.program));
         }
         Err(why) => {
@@ -3807,6 +3815,7 @@ mod tests {
             form,
             writes: ProgramWrites::Unknown,
             view_heap: false,
+            depth_assumed: false,
         })
     }
 
@@ -5026,6 +5035,33 @@ mod tests {
     }
 
     #[test]
+    fn a_made_dispatch_of_a_depth_assumed_program_counts_the_assumption() {
+        let dispatched = |depth_assumed| {
+            let mut r = Recording::new();
+            r.push(Command::ComputePipeline(super::super::ComputePipeline {
+                depth_assumed,
+                ..match compute(2) {
+                    Command::ComputePipeline(pipeline) => pipeline,
+                    _ => unreachable!("a compute pipeline"),
+                }
+            }));
+            r.push(Command::Dispatch { x: 5, y: 1, z: 1 });
+            r
+        };
+        let assumed = replay(&[&dispatched(true)], &mut making([5, 1, 1]));
+        assert_eq!(assumed.dispatches_made, 1);
+        assert_eq!(assumed.dispatches_depth_assumed, 1);
+        assert_eq!(assumed.host_failed().dispatches_depth_assumed, 0);
+        let plain = replay(&[&dispatched(false)], &mut making([5, 1, 1]));
+        assert_eq!(plain.dispatches_made, 1);
+        assert_eq!(plain.dispatches_depth_assumed, 0);
+        // A host that makes none refuses it: nothing ran, nothing assumed.
+        let refused = replay(&[&dispatched(true)], &mut Fake::default());
+        assert_eq!(refused.dispatches_refused.of(Unresolved::Compute), 1);
+        assert_eq!(refused.dispatches_depth_assumed, 0);
+    }
+
+    #[test]
     fn a_count_of_0_the_cpu_is_assumed_to_write_counts_its_kind_s_hatch() {
         // The CPU's 0, for each kind: shown, and counted assumed.
         let mut mesh = mesh_bound();
@@ -5224,6 +5260,7 @@ mod tests {
             form,
             writes,
             view_heap: false,
+            depth_assumed: false,
         })
     }
 
@@ -5319,6 +5356,7 @@ mod tests {
             form: ComputeForm::Undescribed,
             writes: ProgramWrites::Named,
             view_heap: true,
+            depth_assumed: false,
         }));
         r.push(Command::ComputeRootTable {
             index: 0,

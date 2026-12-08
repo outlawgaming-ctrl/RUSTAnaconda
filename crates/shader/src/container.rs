@@ -1058,6 +1058,10 @@ pub struct ComputeEntry {
     /// ([`Layout::wave_dwords`](crate::Layout::wave_dwords)): one wave a
     /// group.
     pub wave_dwords: usize,
+    /// Whether the program gathers from an assumed depth pyramid
+    /// ([`Lowered::depth_assumed`]): each made dispatch of it counts
+    /// `Hatch::DepthPyramidAssumed`.
+    pub depth_assumed: bool,
 }
 
 /// Why a compute program has no [`ComputeEntry`]: the two ways replay
@@ -1190,6 +1194,7 @@ pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
         table_slots,
         non_buffer_slots,
         wave_dwords: lowered.layout.wave_dwords(),
+        depth_assumed: lowered.depth_assumed(),
     })
 }
 
@@ -1370,7 +1375,15 @@ pub fn compute_rows_line(container: &[u8]) -> String {
 /// stops a wave, or why it is not made.
 pub fn compute_line(entry: &Result<ComputeEntry, ComputeNotMade>) -> String {
     match entry {
-        Ok(entry) => format!("compute entry made ({})", stops_said(&entry.stops)),
+        Ok(entry) => format!(
+            "compute entry made ({}{})",
+            stops_said(&entry.stops),
+            if entry.depth_assumed {
+                ", gathers assumed far depth"
+            } else {
+                ""
+            }
+        ),
         Err(why) => format!("compute entry {why}"),
     }
 }

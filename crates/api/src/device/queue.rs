@@ -149,9 +149,10 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// reached (`ShaderStopped`), each wait to read an indirect argument
 /// (`IndirectFlush`), each made indirect dispatch
 /// (`ComputeIndirectAssumed`), each argument a writable view reaches read
-/// past a refused group-shared writer (`ComputePartialWriter`), and each
+/// past a refused group-shared writer (`ComputePartialWriter`), each
 /// one no view reaches read past work whose writes are not known
-/// (`IndirectUnseenPastUnknown`).
+/// (`IndirectUnseenPastUnknown`), and each made dispatch of a program
+/// that gathers from an assumed depth pyramid (`DepthPyramidAssumed`).
 fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     list::count_dropped(hatches, not_made(executed));
     list::count_unapplied(hatches, executed.barriers_refused.total());
@@ -210,6 +211,11 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         hatches,
         Hatch::IndirectUnseenPastUnknown,
         executed.unseen_past_unknown_reads,
+    );
+    list::count(
+        hatches,
+        Hatch::DepthPyramidAssumed,
+        executed.dispatches_depth_assumed,
     );
 }
 
@@ -866,6 +872,7 @@ mod tests {
                 form: ComputeForm::Waves,
                 writes: anaconda_memory::list::ProgramWrites::Unknown,
                 view_heap: false,
+                depth_assumed: false,
             }),
             Command::ComputeRootTable { index: 2, handle },
             Command::Dispatch { x: 1, y: 1, z: 1 },
@@ -915,6 +922,7 @@ mod tests {
             form: ComputeForm::Undescribed,
             writes: anaconda_memory::list::ProgramWrites::Unknown,
             view_heap: false,
+            depth_assumed: false,
         });
         let gpu = Fake::default();
         hand_over(&gpu, &[list(&unmade)], &HatchTally::new());
@@ -941,6 +949,7 @@ mod tests {
                 form: ComputeForm::Waves,
                 writes: anaconda_memory::list::ProgramWrites::Unknown,
                 view_heap: false,
+                depth_assumed: false,
             }),
             Command::ComputeRootTable { index: 1, handle },
             Command::Dispatch { x: 1, y: 1, z: 1 },
@@ -1191,6 +1200,7 @@ mod tests {
             draws_mesh_indirect_assumed: 1,
             dispatches_made: 3,
             dispatches_indirect_assumed: 1,
+            dispatches_depth_assumed: 2,
             stops_reached: 2,
             indirect_flushes: 2,
             indirect_empty: 5,
@@ -1215,6 +1225,7 @@ mod tests {
         assert_eq!(hatches.get(Hatch::ComputeIndirectAssumed), 1 + 3);
         assert_eq!(hatches.get(Hatch::ComputePartialWriter), 4);
         assert_eq!(hatches.get(Hatch::IndirectUnseenPastUnknown), 6);
+        assert_eq!(hatches.get(Hatch::DepthPyramidAssumed), 2);
         assert_eq!(
             hatches.get(Hatch::DrawDropped),
             1,

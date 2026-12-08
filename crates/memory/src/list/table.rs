@@ -1018,6 +1018,7 @@ mod tests {
                 form,
                 writes: crate::list::ProgramWrites::Named,
                 view_heap: false,
+                depth_assumed: false,
             })
         };
         let table = Command::ComputeRootTable {
@@ -1052,6 +1053,7 @@ mod tests {
                 form: ComputeForm::Undescribed,
                 writes,
                 view_heap,
+                depth_assumed: false,
             })
         };
         let under = |view_heap| under_writing(ProgramWrites::Named, view_heap);
@@ -1266,6 +1268,7 @@ mod tests {
             form: ComputeForm::Waves,
             writes: crate::list::ProgramWrites::Unknown,
             view_heap: false,
+            depth_assumed: false,
         });
         let compute_table = Command::ComputeRootTable {
             index: 0,
@@ -1305,6 +1308,7 @@ mod tests {
                 form,
                 writes: crate::list::ProgramWrites::Unknown,
                 view_heap: false,
+                depth_assumed: false,
             })
         };
         let table = Command::ComputeRootTable {
@@ -1347,6 +1351,7 @@ mod tests {
             form: ComputeForm::Waves,
             writes: crate::list::ProgramWrites::Unknown,
             view_heap: false,
+            depth_assumed: false,
         });
         let indirect = Command::DispatchIndirect {
             arguments: 0x50,

@@ -49,12 +49,19 @@
 //! snaps a coordinate to its sub-texel grid and rounds its weights is not
 //! established, so a shader holding a sample is counted as approximate by
 //! the lowering.
+//!
+//! Image gathers: `image_gather4_l` and `image_gather4_l_o` of a 2D image,
+//! channel x only (dmask 0x1), run in a wave given an assumed result
+//! ([`Wave64::gather_assumed`]): each of the four texels gathered is that
+//! value, and no image is read ([`ImageGather`]). A cull program gathers
+//! from a depth pyramid this way; with no pyramid replayed yet, a compute
+//! wave is given [`FAR_DEPTH`], as if the pyramid hid nothing.
 
 use crate::access::first_sgpr;
 use crate::input::{Param, Tag};
 use crate::{float, launch, Refusal, Wave64, LANES, QUAD_LANES};
 use anaconda_rdna::layout::Bits;
-use anaconda_rdna::{Instruction, Modifiers, Value};
+use anaconda_rdna::{Instruction, Modifiers, Operand, Value};
 
 /// What the interpreter gives an image instruction other than a plain
 /// `image_sample` of a 2D image: another opcode, NSA addresses, an empty
@@ -82,9 +89,31 @@ pub const SAMPLER_FORM: Refusal = Refusal::Unestablished(
 /// T#'s level.
 pub const NOT_GIVEN: Refusal =
     Refusal::Unestablished("an image sample of an image the wave was not given");
+/// What it gives an image gather with a lane active in a wave given no
+/// assumed result ([`Wave64::gather_assumed`]): a draw's or a mesh
+/// pass's wave.
+pub const GATHER_NOT_GIVEN: Refusal =
+    Refusal::Unestablished("an image gather in a wave given no assumed result");
+
+/// The bits of +0.0: the far plane of a reversed depth range (near 1.0,
+/// far 0.0), what a cleared reversed depth target holds and what the
+/// border of a clamp-to-border sampler gives. Every texel a compute
+/// wave's gather reads is assumed to hold it, as if the depth pyramid a
+/// cull program tests against hid nothing: a box is then culled only by
+/// the program's own rules. +0.0, not -0.0: a min of zeros of both signs
+/// is refused (`float::SIGNED_ZERO`), and a cull program folds the
+/// gathered texels with the +0.0 and 1.0 it already holds.
+pub const FAR_DEPTH: u32 = 0;
+/// The texels a gather writes, one VGPR each: the 2 by 2 footprint.
+pub const GATHER_TEXELS: u8 = 4;
 
 /// The opcode run.
 const IMAGE_SAMPLE: &str = "image_sample";
+/// The gathers run, each with its address VGPRs: u, v and the level;
+/// the packed offset, then those.
+const GATHERS: [(&str, u8); 2] = [("image_gather4_l", 3), ("image_gather4_l_o", 4)];
+/// The one channel a gather is run for: x.
+const GATHER_DMASK: u8 = 1;
 /// The instruction's dim field for a 2D image (`SQ_RSRC_IMG_2D` in the
 /// 3-bit field).
 const DIM_2D: u8 = 1;
@@ -98,7 +127,7 @@ const ADDRESSES_2D: u8 = 2;
 pub const CHANNELS: usize = 4;
 
 /// A descriptor field: its dword and its bits there.
-type Field = (usize, Bits);
+pub type Field = (usize, Bits);
 
 /// The value of `field` in descriptor `words`.
 fn get(words: &[u32], (word, bits): Field) -> u32 {
@@ -135,7 +164,8 @@ const TYPE: Field = (3, Bits::at(28, 4));
 /// `CLAMP_X` and `CLAMP_Y`.
 const CLAMP: [Field; 2] = [(0, Bits::at(0, 3)), (0, Bits::at(3, 3))];
 const MAX_ANISO_RATIO: Field = (0, Bits::at(9, 3));
-const DEPTH_COMPARE_FUNC: Field = (0, Bits::at(12, 3));
+/// `DEPTH_COMPARE_FUNC`; the lowering tests it too.
+pub const DEPTH_COMPARE_FUNC: Field = (0, Bits::at(12, 3));
 const FORCE_UNNORMALIZED: Field = (0, Bits::bit(15));
 const ANISO_THRESHOLD: Field = (0, Bits::at(16, 3));
 const MC_COORD_TRUNC: Field = (0, Bits::bit(19));
@@ -178,8 +208,8 @@ pub const XY_FILTER_BILINEAR: u32 = 1;
 /// `SQ_TEX_XY_FILTER_ANISO_BILINEAR`: bilinear taps, as many as the
 /// footprint's anisotropy asks for, up to `MAX_ANISO_RATIO`.
 pub const XY_FILTER_ANISO_BILINEAR: u32 = 3;
-/// `SQ_TEX_DEPTH_COMPARE_NEVER`.
-const DEPTH_COMPARE_NEVER: u32 = 0;
+/// `SQ_TEX_DEPTH_COMPARE_NEVER`: no compare.
+pub const DEPTH_COMPARE_NEVER: u32 = 0;
 /// `SQ_IMG_FILTER_MODE_BLEND`: no min or max reduction.
 const FILTER_MODE_BLEND: u32 = 0;
 
@@ -614,27 +644,12 @@ impl ImageSample {
     /// refuse them; 16-bit data with one channel does not, so it is
     /// refused by its flag.
     pub fn of(inst: &Instruction, name: &str) -> Result<ImageSample, Refusal> {
-        let Modifiers::Image(m) = inst.modifiers else {
-            return Err(FORM);
-        };
-        let flags = [m.d16, m.lwe, m.unorm, m.r128, m.glc, m.slc, m.dlc];
-        if name != IMAGE_SAMPLE || m.dim != DIM_2D || flags.contains(&true) {
+        let m = plain_2d(inst)?;
+        if name != IMAGE_SAMPLE {
             return Err(FORM);
         }
         let [data, address, texture, sampler] = inst.operands.as_slice() else {
             return Err(FORM);
-        };
-        let vgprs = |op: &anaconda_rdna::Operand, want: u8| match op.value {
-            Value::Vgpr { first, count } if count == want => Ok(first),
-            _ => Err(FORM),
-        };
-        let sgprs = |op: &anaconda_rdna::Operand, want: u8| match op.value {
-            Value::Sgpr {
-                first,
-                count,
-                misaligned,
-            } if count == want => first_sgpr(first, misaligned),
-            _ => Err(FORM),
         };
         Ok(ImageSample {
             vdata: vgprs(data, m.dmask.count_ones() as u8)?,
@@ -646,13 +661,93 @@ impl ImageSample {
     }
 }
 
+/// The modifiers of MIMG instruction `inst`, or [`FORM`] unless it is of
+/// a 2D image with no flag set: 16-bit data, an LOD warning, unnormalized
+/// coordinates, a 128-bit resource or a cache modifier.
+fn plain_2d(inst: &Instruction) -> Result<anaconda_rdna::Image, Refusal> {
+    let Modifiers::Image(m) = inst.modifiers else {
+        return Err(FORM);
+    };
+    let flags = [m.d16, m.lwe, m.unorm, m.r128, m.glc, m.slc, m.dlc];
+    if m.dim != DIM_2D || flags.contains(&true) {
+        return Err(FORM);
+    }
+    Ok(m)
+}
+
+/// The first VGPR of operand `op` when it names `want` in a run, else
+/// [`FORM`].
+fn vgprs(op: &Operand, want: u8) -> Result<u8, Refusal> {
+    match op.value {
+        Value::Vgpr { first, count } if count == want => Ok(first),
+        _ => Err(FORM),
+    }
+}
+
+/// The first SGPR of operand `op` when it names `want`, else [`FORM`]
+/// (or the alignment's refusal).
+fn sgprs(op: &Operand, want: u8) -> Result<usize, Refusal> {
+    match op.value {
+        Value::Sgpr {
+            first,
+            count,
+            misaligned,
+        } if count == want => first_sgpr(first, misaligned),
+        _ => Err(FORM),
+    }
+}
+
+/// An image gather the interpreter runs in a wave given an assumed
+/// result: `image_gather4_l` or `image_gather4_l_o` of a 2D image, x
+/// only. Only where it writes and its S# are kept: the T#, the
+/// coordinates, the level and the offset are not read.
+// shortcut: the texels are assumed (`Wave64::gather_assumed`), so the
+// gather's texel order, level, offset and border are not modelled; model
+// them when the depth pyramid's pass is replayed and its image bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageGather {
+    /// The first of the [`GATHER_TEXELS`] VGPRs written.
+    pub vdata: u8,
+    /// The S#'s first SGPR.
+    pub sampler: usize,
+}
+
+impl ImageGather {
+    /// The gather of MIMG instruction `inst`, named `name`, or [`FORM`]
+    /// when it is not one of the two run, of a 2D image, with dmask 0x1,
+    /// no flag set, four data VGPRs and its address VGPRs in a run. NSA
+    /// addresses, 16-bit addresses and a status dword decode to operands
+    /// of another shape, so the operand checks refuse them.
+    pub fn of(inst: &Instruction, name: &str) -> Result<ImageGather, Refusal> {
+        let m = plain_2d(inst)?;
+        let Some(&(_, addresses)) = GATHERS.iter().find(|(gather, _)| *gather == name) else {
+            return Err(FORM);
+        };
+        if m.dmask != GATHER_DMASK {
+            return Err(FORM);
+        }
+        let [data, address, texture, sampler] = inst.operands.as_slice() else {
+            return Err(FORM);
+        };
+        vgprs(address, addresses)?;
+        sgprs(texture, TEXTURE_SGPRS)?;
+        Ok(ImageGather {
+            vdata: vgprs(data, GATHER_TEXELS)?,
+            sampler: sgprs(sampler, SAMPLER_SGPRS)?,
+        })
+    }
+}
+
 impl Wave64 {
-    /// A MIMG instruction. With no lane active nothing is read, the
-    /// descriptors included. Otherwise the S# is checked, then that the
-    /// wave holds the image for the T#, then the T#; every active lane's
-    /// result is found before any is written, so a refused sample writes
-    /// nothing.
+    /// A MIMG instruction: a gather ([`Wave64::image_gather`]), else a
+    /// sample. With no lane active nothing is read, the descriptors
+    /// included. Otherwise the S# is checked, then that the wave holds the
+    /// image for the T#, then the T#; every active lane's result is found
+    /// before any is written, so a refused sample writes nothing.
     pub(crate) fn image_sample(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
+        if let Ok(gather) = ImageGather::of(inst, name) {
+            return self.image_gather(&gather);
+        }
         let sample = ImageSample::of(inst, name)?;
         if self.exec == 0 {
             return Ok(());
@@ -694,6 +789,30 @@ impl Wave64 {
         }
         for (reg, lane, value) in written {
             self.set_vgpr(reg, lane, value);
+        }
+        Ok(())
+    }
+
+    /// An image gather: with no lane active nothing is read. Otherwise an
+    /// S# with a depth compare is [`SAMPLER_FORM`] (such a gather gives
+    /// each texel's compare result, not the texel), then a wave given no
+    /// assumed result is [`GATHER_NOT_GIVEN`]; else each active lane's
+    /// four data VGPRs are set to that result. The T#, the coordinates
+    /// (a NaN included), the level and the offset are not read.
+    fn image_gather(&mut self, gather: &ImageGather) -> Result<(), Refusal> {
+        if self.exec == 0 {
+            return Ok(());
+        }
+        let (word, bits) = DEPTH_COMPARE_FUNC;
+        if bits.get(self.sgprs[gather.sampler + word]) != DEPTH_COMPARE_NEVER {
+            return Err(SAMPLER_FORM);
+        }
+        let value = self.gather_assumed.ok_or(GATHER_NOT_GIVEN)?;
+        let exec = self.exec;
+        for lane in (0..LANES).filter(|lane| exec >> lane & 1 == 1) {
+            for texel in 0..GATHER_TEXELS {
+                self.set_vgpr(gather.vdata + texel, lane, value);
+            }
         }
         Ok(())
     }

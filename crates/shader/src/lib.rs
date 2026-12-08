@@ -189,6 +189,8 @@ pub struct Lowered {
     image: Option<ImageSite>,
     /// Whether the waves were given writable memory ([`lower_compute`]).
     writable: bool,
+    /// Whether an image gather was lowered with an assumed result.
+    depth_assumed: bool,
     step_limit: u32,
 }
 
@@ -421,6 +423,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         fetches: emitter.fetches,
         image: emitter.image_site,
         writable: emitter.writable,
+        depth_assumed: emitter.gathers,
         step_limit,
     }
 }
@@ -720,6 +723,16 @@ impl Lowered {
     /// (`anaconda_wave::image::NOT_GIVEN`).
     pub fn image(&self) -> Option<ImageSite> {
         self.image
+    }
+
+    /// Whether the program gathers from an image whose every texel is
+    /// assumed (`anaconda_wave::image::FAR_DEPTH` in [`lower_compute`]):
+    /// no image is bound for it, and each made dispatch of the program
+    /// counts `Hatch::DepthPyramidAssumed`. False in the other lowerings,
+    /// whose waves stop at a gather
+    /// (`anaconda_wave::image::GATHER_NOT_GIVEN`).
+    pub fn depth_assumed(&self) -> bool {
+        self.depth_assumed
     }
 
     /// The mnemonic of each instruction lowered whose result is not
