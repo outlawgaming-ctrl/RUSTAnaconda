@@ -1085,6 +1085,91 @@ fn a_dispatch_through_the_resolver_writes_its_count_into_the_title_region() {
     assert!(dwords() == expected, "a refused dispatch writes nothing");
 }
 
+/// [`COUNTS`] with its launch naming the view heap's base at
+/// [`COUNT_TABLE_SGPR`], and root table 0 the SGPR before, which it does
+/// not read: the table only places the first region (§12.4 step 20).
+fn heap_counts() -> Counts {
+    let Counts(mut program) = counts();
+    program.launch.sources = vec![
+        Source {
+            first: COUNT_TABLE_SGPR - 1,
+            kind: SourceKind::Table { parameter: 0 },
+        },
+        Source {
+            first: COUNT_TABLE_SGPR,
+            kind: SourceKind::ViewHeap,
+        },
+    ];
+    Counts(program)
+}
+
+/// A list that binds compute program 0, whose launch names the view heap,
+/// with root table 0 at `table` and the CBV/SRV/UAV heap at `view_heap`
+/// bound when given, and dispatches one group.
+fn heap_count_list(table: u64, view_heap: Option<u64>) -> Recording {
+    let mut r = Recording::new();
+    r.push(Command::DescriptorHeaps {
+        ids: [Some(1), None],
+        view_heap,
+    });
+    r.push(Command::ComputePipeline(recorded::ComputePipeline {
+        program: 0,
+        form: recorded::ComputeForm::Waves,
+        writes: anaconda_memory::list::ProgramWrites::Unknown,
+        view_heap: true,
+    }));
+    r.push(Command::ComputeRootSignature(1));
+    r.push(Command::ComputeRootTable {
+        index: 0,
+        handle: table,
+    });
+    r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+    r
+}
+
+/// What this proves (§12.4 step 20): a dispatch whose launch names the
+/// view heap's base is launched with the bound heap's low half in that
+/// SGPR, so the wave reads and writes at the heap's start in the title
+/// region: the count lands there and nowhere else, counted made. With no
+/// view heap bound it is refused as `ViewHeapUnbound` and writes nothing.
+#[test]
+fn a_view_heap_dispatch_is_launched_with_the_bound_heaps_start() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let title = Title::of(&gpu, heap_counts(), BTreeSet::new(), |dwords| {
+        dwords.fill(UNTOUCHED);
+        dwords[COUNT_AT / 4] = 0;
+    });
+    // The table places the region; the heap lies in it, apart.
+    let table = title.host as u64;
+    let heap = title.host as u64 + COUNT_AT as u64;
+    let executed = title.execute(&heap_count_list(table, Some(heap)));
+    assert_eq!(
+        executed,
+        Executed {
+            dispatches_made: 1,
+            ..Executed::default()
+        }
+    );
+    let mut expected = vec![UNTOUCHED; HOST_BYTES / 4];
+    expected[COUNT_AT / 4] = GROUP_LANES;
+    assert!(
+        dwords_at(title.host as u64, HOST_BYTES) == expected,
+        "only the dword at the heap's start is written"
+    );
+    let executed = title.execute(&heap_count_list(table, None));
+    assert_eq!(executed.dispatches_made, 0, "{executed:?}");
+    assert_eq!(
+        executed.dispatches_refused.of(Unresolved::ViewHeapUnbound),
+        1,
+        "{executed:?}"
+    );
+    assert!(dwords_at(title.host as u64, HOST_BYTES) == expected);
+}
+
 /// The draw descriptions of [`described`] and the compute program of
 /// [`counts`].
 struct DrawsAndCounts(Listed<'static>, Counts);

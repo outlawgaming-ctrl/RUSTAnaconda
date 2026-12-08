@@ -1817,7 +1817,8 @@ fn refused_writes(
     if compute.view_heap && bound.view_heap.is_none() {
         return Writes::Unknown;
     }
-    let wanted = super::table::dispatch_tables(bound).len();
+    let heap_read = super::table::view_heap_read(bound).is_some();
+    let wanted = bound.compute_tables.len() + usize::from(heap_read);
     let tables = recording.dispatch_tables(index);
     let named = tables.and_then(|tables| {
         let read_whole = tables.len() == wanted;

@@ -350,12 +350,11 @@ pub enum Hatch {
     /// program that may reach heap records the queue does not read, a
     /// dispatch whose tables were not read whole, a made dispatch whose
     /// wave stopped, or work before the buffer's first barrier record.
-    /// That writer may have
-    /// written the argument through a view the host never read, or its
-    /// tables may be read only in a later execute. Counted once per such
-    /// read, made or of a count of 0, on top of `ComputeIndirectAssumed`
-    /// or `MeshIndirectAssumed`. Removed when GPU-written memory is
-    /// tracked whole (docs/design.md §5 step 6).
+    /// That writer may have written the argument through a view the host
+    /// never read, or its tables may be read only in a later execute.
+    /// Counted once per such read, made or of a count of 0, on top of
+    /// `ComputeIndirectAssumed` or `MeshIndirectAssumed`. Removed when
+    /// GPU-written memory is tracked whole (docs/design.md §5 step 6).
     IndirectUnseenPastUnknown,
 }
 

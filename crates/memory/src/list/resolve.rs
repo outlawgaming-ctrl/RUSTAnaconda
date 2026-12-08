@@ -496,6 +496,11 @@ fn filled(sources: &[Source], arguments: RootArguments<'_>) -> Result<Filled, Un
             SourceKind::ViewHeap => {
                 let start = arguments.view_heap.ok_or(Unresolved::ViewHeapUnbound)?;
                 // The low half only, as a table's.
+                // shortcut: a compute dispatch checks neither this nor a
+                // table's low half for aliasing into the first region
+                // ([`table_shadowed`] is checked for draws only); check both
+                // before making a dispatch once a heap or table is seen
+                // outside that region's 4 GiB window.
                 sgprs.push((source.first, start as u32));
             }
             SourceKind::Unknown { .. } => {}

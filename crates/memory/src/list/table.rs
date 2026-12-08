@@ -41,7 +41,9 @@
 use super::indirect::{Argument, Writer};
 use super::replay::{may_be_shown, FirstDispatches, FirstMeshIndirects};
 use super::view::{BufferView, DESCRIPTOR_BYTES};
-use super::{u32_at, Bound, Command, ComputeForm, Recording, MESH_ARGUMENT_BYTES, WORD_BYTES};
+use super::{
+    u32_at, Bound, Command, ComputeForm, ProgramWrites, Recording, MESH_ARGUMENT_BYTES, WORD_BYTES,
+};
 use anaconda_wave::memory::scalar_descriptor;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -60,18 +62,31 @@ pub const TABLE_READ_BYTES: u64 = (DESCRIPTORS_READ * DESCRIPTOR_BYTES) as u64;
 pub const VIEW_HEAP_INDEX: u32 = u32::MAX;
 
 /// The tables the queue reads for a dispatch with the state `bound`
-/// holds, by root parameter index: its compute root tables, and the bound
-/// view heap's start at [`VIEW_HEAP_INDEX`] when its program's launch
-/// names the heap ([`super::ComputePipeline::view_heap`]) and one is bound.
+/// holds, by root parameter index: its compute root tables, and the
+/// bound view heap's start at [`VIEW_HEAP_INDEX`] when
+/// [`view_heap_read`] gives one.
 // shortcut: only the heap's first records are read, as a table's; read the
 // records a program reaches when one loads past them at fixed offsets.
 pub fn dispatch_tables(bound: &Bound) -> BTreeMap<u32, u64> {
     let mut tables = bound.compute_tables.clone();
-    let names_heap = bound.compute.is_some_and(|c| c.view_heap);
-    if let Some(start) = bound.view_heap.filter(|_| names_heap) {
+    if let Some(start) = view_heap_read(bound) {
         tables.insert(VIEW_HEAP_INDEX, start);
     }
     tables
+}
+
+/// The bound view heap's start, when the queue reads its first records
+/// for a dispatch with the state `bound` holds: its program's launch
+/// names the heap ([`super::ComputePipeline::view_heap`]) and its writes
+/// may be named by them. A program whose writes are not known gets no
+/// heap read: it could name nothing, and the heap's first records are
+/// not records it is shown to use, so their writable views are kept out
+/// of [`WriteTargets`].
+pub fn view_heap_read(bound: &Bound) -> Option<u64> {
+    let names_heap = bound
+        .compute
+        .is_some_and(|c| c.view_heap && c.writes != ProgramWrites::Unknown);
+    bound.view_heap.filter(|_| names_heap)
 }
 
 /// Dwords of a buffer descriptor (V#), at the start of a descriptor.
@@ -1031,14 +1046,15 @@ mod tests {
     fn a_view_heap_program_has_the_bound_heap_read_as_one_more_table() {
         use crate::list::{ComputeForm, ComputePipeline};
         const HEAP_START: u64 = 0x7000_0000;
-        let under = |view_heap| {
+        let under_writing = |writes, view_heap| {
             Command::ComputePipeline(ComputePipeline {
                 program: 3,
                 form: ComputeForm::Undescribed,
-                writes: crate::list::ProgramWrites::Named,
+                writes,
                 view_heap,
             })
         };
+        let under = |view_heap| under_writing(ProgramWrites::Named, view_heap);
         let heaps = |view_heap| Command::DescriptorHeaps {
             ids: [Some(1), None],
             view_heap,
@@ -1056,6 +1072,8 @@ mod tests {
             direct, // 4: the heap read too
             under(false),
             direct, // 6: a program that does not name it
+            under_writing(ProgramWrites::Unknown, true),
+            direct, // 8: its writes cannot be named by the heap's records
         ]);
         let (first, meshes) = (&mut FirstDispatches::new(), &mut FirstMeshIndirects::new());
         let wanted = wanted_tables(&r, first, meshes);
@@ -1063,7 +1081,12 @@ mod tests {
         let with_heap = BTreeMap::from([(0, 0x100), (VIEW_HEAP_INDEX, HEAP_START)]);
         assert_eq!(
             wanted.writers,
-            [(2, tables.clone()), (4, with_heap.clone()), (6, tables)]
+            [
+                (2, tables.clone()),
+                (4, with_heap.clone()),
+                (6, tables.clone()),
+                (8, tables)
+            ]
         );
         assert_eq!(wanted.logged[0].tables, BTreeMap::from([(0, 0x100)]));
         // The heap's read says it is the heap's.

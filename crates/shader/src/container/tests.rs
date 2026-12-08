@@ -1661,10 +1661,11 @@ fn a_program_s_writes_are_named_only_when_each_goes_through_a_table_slot_read() 
     const READ: u64 = 0x100;
     let named = |program: &[u32], user_sgprs, rows: &[[u32; TABLE_ROW_DWORDS]]| {
         let program = [program, &[ENDPGM]].concat();
-        compute_writes_named(
+        compute_writes(
             &compute_container_with_rows(&program, user_sgprs, rows),
             READ,
         )
+        .named
     };
     // A table at s4, a constant at s5.
     let table = [3, 0, 1, 0, 4];
@@ -1691,7 +1692,7 @@ fn a_program_s_writes_are_named_only_when_each_goes_through_a_table_slot_read() 
         !named(&[], 4, &[table, [0, 0, 1, 0, 0x105]]),
         "past the SGPRs"
     );
-    assert!(!compute_writes_named(b"DXBC", READ));
+    assert!(!compute_writes(b"DXBC", READ).named);
 }
 
 #[test]
@@ -1701,9 +1702,9 @@ fn a_view_heap_program_s_writes_are_named_only_through_heap_records_read() {
     let rows = [[3, 0, 1, 0, 4], [0, 0, 1, 0, 0x105], [5, 0, 1, 0, 6]];
     let container =
         |program: &[u32]| compute_container_with_rows(&[program, &[ENDPGM]].concat(), 7, &rows);
-    let named = |program: &[u32]| compute_writes_named(&container(program), READ);
+    let named = |program: &[u32]| compute_writes(&container(program), READ).named;
     let store_off_heap = |offset| [&s6_v_sharp(offset)[..], &STORE_S8].concat();
-    assert!(compute_names_view_heap(&container(&[])));
+    assert!(compute_writes(&container(&[]), READ).view_heap);
     assert!(named(&[]), "no write");
     assert!(named(&store_off_heap(0x40)), "a heap record read");
     assert!(named(&store_off_heap(0xf0)), "the last heap record read");
@@ -1714,10 +1715,10 @@ fn a_view_heap_program_s_writes_are_named_only_through_heap_records_read() {
     // Without the heap row s6 holds nothing a read names.
     let unheaped = [&store_off_heap(0x40)[..], &[ENDPGM]].concat();
     let unheaped = compute_container_with_rows(&unheaped, 7, &rows[..2]);
-    assert!(!compute_writes_named(&unheaped, READ));
+    assert!(!compute_writes(&unheaped, READ).named);
     // A program with no view heap row, or no container, names none.
-    assert!(!compute_names_view_heap(&unheaped));
-    assert!(!compute_names_view_heap(b"DXBC"));
+    assert!(!compute_writes(&unheaped, READ).view_heap);
+    assert!(!compute_writes(b"DXBC", READ).view_heap);
 }
 
 #[test]
