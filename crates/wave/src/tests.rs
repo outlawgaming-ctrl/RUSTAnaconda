@@ -899,9 +899,10 @@ const SDWA_V2: u32 = 0x8070_60df;
 const SDWA_S0: u32 = 0x1234_80ff;
 const SDWA_OLD: u32 = 0x1234_5678;
 
-/// Lane-wise integer opcodes with SDWA, and v1 in each active lane after,
-/// worked out by hand from the selects.
-const SDWA_CASES: [(Line, u32); 6] = [
+/// Lane-wise integer opcodes and conversions of an integer to a float with
+/// SDWA, and v1 in each active lane after, worked out by hand from the
+/// selects.
+const SDWA_CASES: [(Line, u32); 10] = [
     // 0xd3c4 & v2.
     (
         (
@@ -947,6 +948,38 @@ const SDWA_CASES: [(Line, u32); 6] = [
             &[0x4a0204f9, 0x00811000],
         ),
         0x1234_565f,
+    ),
+    // 0xf1e2 = 61922.0.
+    (
+        (
+            "v_cvt_f32_u32_sdwa v1, v0 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:WORD_1",
+            &[0x7e020cf9, 0x00050600],
+        ),
+        0x4771_e200,
+    ),
+    // 0xfffffff1 read unsigned rounds to 2^32.
+    (
+        (
+            "v_cvt_f32_u32_sdwa v1, sext(v0) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_3",
+            &[0x7e020cf9, 0x000b0600],
+        ),
+        0x4f80_0000,
+    ),
+    // 0xfffff1e2 = -3614.0.
+    (
+        (
+            "v_cvt_f32_i32_sdwa v1, sext(v0) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:WORD_1",
+            &[0x7e020af9, 0x000d0600],
+        ),
+        0xc561_e000,
+    ),
+    // 0xf1e2d3c4 rounds to 0x4f71e2d4: its low word over v1's.
+    (
+        (
+            "v_cvt_f32_u32_sdwa v1, v0 dst_sel:WORD_0 dst_unused:UNUSED_PRESERVE src0_sel:DWORD",
+            &[0x7e020cf9, 0x00061400],
+        ),
+        0x1234_e2d4,
     ),
 ];
 

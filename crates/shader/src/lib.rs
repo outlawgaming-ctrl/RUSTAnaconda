@@ -1040,6 +1040,35 @@ pub(crate) mod tests {
         }
     }
 
+    /// `v_cvt_f32_u32_sdwa v1, v0 dst_sel:WORD_0
+    /// dst_unused:UNUSED_PRESERVE src0_sel:WORD_1`, `s_endpgm`.
+    const CONVERTED_HIGH_WORD_TO_LOW: &[u32] = &[0x7e02_0cf9, 0x0005_1400, ENDPGM];
+
+    #[test]
+    fn an_sdwa_conversion_to_a_float_reads_its_field_and_places_its_result() {
+        for lowered in [
+            lower(CONVERTED_HIGH_WORD_TO_LOW, STEP_LIMIT),
+            lower_lane(CONVERTED_HIGH_WORD_TO_LOW, STEP_LIMIT),
+        ] {
+            let not_lowered = |stop: &Stop| matches!(stop, Stop::NotLowered { .. });
+            assert!(
+                !lowered.stops().iter().any(not_lowered),
+                "{:?}",
+                lowered.stops()
+            );
+            let own = lowered
+                .program
+                .strip_prefix(PRELUDE)
+                .expect("the prelude first");
+            assert!(own.contains("a = (a >> 16u) & 0xffffu;"), "{own}");
+            // The float unit's value to the low word, the high word kept.
+            assert!(
+                own.contains("& 0xffff0000u) | (((value) << 0u) & 0xffffu))"),
+                "{own}"
+            );
+        }
+    }
+
     #[test]
     fn the_software_floats_use_no_state_and_call_only_their_own_functions() {
         assert!(PRELUDE.starts_with(FLOAT));

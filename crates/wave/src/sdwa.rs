@@ -8,14 +8,19 @@
 //! `BYTE_0` to `BYTE_3` (0 to 3), `WORD_0`, `WORD_1` and `DWORD` (4 to 6);
 //! `dst_unused` 0 pads with zeros, 1 (`UNUSED_SEXT`) sign-extends the
 //! written field upward and zeros the bits below it, and 2
-//! (`UNUSED_PRESERVE`) keeps the destination's other bits. A float
-//! opcode, a compare and every other kind with SDWA stay refused, as do a
-//! reserved select, an SDWA clamp or output modifier, and a source abs or
-//! neg.
+//! (`UNUSED_PRESERVE`) keeps the destination's other bits.
+//!
+//! The conversions of an integer to a single float
+//! ([`INTEGER_SOURCE_FLOATS`]) take SDWA too: their source is an integer,
+//! so its field is read as an integer opcode's is (LLVM gives their SDWA
+//! form `sext`, not abs and neg), and the float result is placed as an
+//! integer result is. Every other float opcode, a compare and every other
+//! kind with SDWA stay refused, as do a reserved select, an SDWA clamp or
+//! output modifier, and a source abs or neg.
 
 use crate::access::DWORD_BITS;
 use crate::vector::Lanewise;
-use crate::Refusal;
+use crate::{base_name, Refusal};
 use anaconda_rdna::{Instruction, Modifiers};
 
 /// The select of a whole dword.
@@ -23,6 +28,10 @@ const DWORD_SELECT: u8 = 6;
 /// The selects of the low and the high word.
 const WORD_0: u8 = 4;
 const WORD_1: u8 = 5;
+
+/// The float opcodes whose source is an integer, which SDWA reads as it
+/// reads a lane-wise integer opcode's: the conversions to a single float.
+pub const INTEGER_SOURCE_FLOATS: [&str; 2] = ["v_cvt_f32_u32", "v_cvt_f32_i32"];
 
 /// What an SDWA select names: the bits from `shift`, `width` of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,7 +112,12 @@ impl SubDword {
         let Modifiers::Sdwa(sdwa) = inst.modifiers else {
             return Ok(None);
         };
-        if !matches!(op, Lanewise::Value(_)) || sdwa.sdst.is_some() {
+        let integer_source = match op {
+            Lanewise::Value(_) => true,
+            Lanewise::Float(_) => INTEGER_SOURCE_FLOATS.contains(&base_name(inst.info.name)),
+            _ => false,
+        };
+        if !integer_source || sdwa.sdst.is_some() {
             return Err(Refusal::Modifier("sdwa"));
         }
         if sdwa.clamp {
