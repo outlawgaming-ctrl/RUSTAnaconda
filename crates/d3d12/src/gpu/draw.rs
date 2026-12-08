@@ -1382,8 +1382,9 @@ impl DrawPipelines {
     /// do not depend on the regions; None before, while it compiles or if
     /// it was not made. Never starts it.
     pub fn wide_if_made(&mut self, program: usize, facts: &ComputeFacts) -> Option<Pipeline> {
-        let root = self.compute_root_wide.clone().ok()?;
-        if let Some(Wide::Compiling(done, _)) = self.wide.get(&program) {
+        // Asked of every dispatch: a program never widened returns before
+        // any root is cloned.
+        if let Wide::Compiling(done, _) = self.wide.get(&program)? {
             let state = match done.try_recv() {
                 Ok(state) => state,
                 Err(TryRecvError::Empty) => return None,
@@ -1393,7 +1394,10 @@ impl DrawPipelines {
             self.wide.insert(program, made);
         }
         match self.wide.get(&program)? {
-            Wide::Made(Some(state)) => Some(compute_pipeline_of(state, root, false, facts)),
+            Wide::Made(Some(state)) => {
+                let root = self.compute_root_wide.clone().ok()?;
+                Some(compute_pipeline_of(state, root, false, facts))
+            }
             _ => None,
         }
     }

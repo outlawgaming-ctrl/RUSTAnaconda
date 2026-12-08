@@ -1390,11 +1390,15 @@ impl Resolve for DrawResolver {
 
     fn compute(&self, dispatch: &ComputeDispatch<'_>) -> Result<ComputeArguments, Unresolved> {
         let program = dispatch.program;
-        let (pipeline, facts) = self
-            .draws
-            .lock()
-            .unwrap()
-            .compute(program, &*self.descriptions)?;
+        // With the program's wide entry once made, under one lock: its
+        // dispatches may be given up to COMPUTE_REGIONS regions (§12.4
+        // step 46).
+        let (pipeline, facts, wide) = {
+            let mut draws = self.draws.lock().unwrap();
+            let (pipeline, facts) = draws.compute(program, &*self.descriptions)?;
+            let wide = draws.wide_if_made(program, &facts);
+            (pipeline, facts, wide)
+        };
         let launch = &facts.launch;
         // `descriptions` is outside code: a group SGPR past the file would
         // panic in the launch block.
@@ -1429,9 +1433,6 @@ impl Resolve for DrawResolver {
         })?;
         let named_heap = named_view_heap(launch, dispatch);
         let refuse_unheld = self.inner.lock().unwrap().refuse_unheld;
-        // The program's wide entry once made: its dispatches may be given
-        // up to COMPUTE_REGIONS regions (§12.4 step 46).
-        let wide = self.draws.lock().unwrap().wide_if_made(program, &facts);
         let most = match wide {
             Some(_) => COMPUTE_REGIONS,
             None => COMPUTE_REGIONS_FIRST,
