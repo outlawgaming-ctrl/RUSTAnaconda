@@ -1209,6 +1209,7 @@ impl Descriptions for Described {
             stop_names: entry.stop_names,
             shape_image: entry.shape_image,
             shape_rows: entry.shape_rows,
+            threads: entry.threads,
             dumped: dumped_programs().0.contains(&program),
         })
     }
@@ -2832,6 +2833,7 @@ pub(crate) mod tests {
             lds_assumed: false,
             shape_image: vec![3, 0, 0, 0, 7],
             shape_rows: 2,
+            threads: 64,
         };
         let mut entries = COMPUTE_ENTRIES.lock().unwrap();
         entries.insert(PROGRAM, entry);
@@ -2846,6 +2848,7 @@ pub(crate) mod tests {
             stop_names: vec!["the step limit".to_string()],
             shape_image: vec![3, 0, 0, 0, 7],
             shape_rows: 2,
+            threads: 64,
             dumped: false,
         };
         assert_eq!(Described.compute(PROGRAM), Ok(program));
@@ -2871,6 +2874,7 @@ pub(crate) mod tests {
             lds_assumed: false,
             shape_image: vec![0; tables],
             shape_rows: tables / 2,
+            threads: 64,
         };
         let mut entries = ComputeEntries::new();
         assert_eq!(entries.left(), (0, 0, 0, 0));

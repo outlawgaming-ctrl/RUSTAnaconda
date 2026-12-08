@@ -1078,6 +1078,9 @@ pub struct ComputeEntry {
     pub shape_image: Vec<u32>,
     /// The rows at the start of `shape_image`; 0 when it is empty.
     pub shape_rows: usize,
+    /// The threads of a group, all in x: what `hlsl` was made for, and
+    /// what [`compute_entry_wide`] makes the program's wide entry for.
+    pub threads: usize,
 }
 
 /// Why a compute program has no [`ComputeEntry`]: the two ways replay
@@ -1175,7 +1178,22 @@ pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
         shape_image: lowered.shape_image().0.to_vec(),
         shape_rows: lowered.shape_image().1,
         program: shader.program,
+        threads: x as usize,
     })
+}
+
+/// The wide compute entry of `program`, a [`ComputeEntry::program`], for
+/// groups of `threads` threads ([`ComputeEntry::threads`]): as
+/// [`compute_entry`]'s, given [`COMPUTE_REGIONS`](crate::COMPUTE_REGIONS)
+/// regions ([`crate::lower_compute_wide`], docs/shader-draw-form.md
+/// §12.4 step 46), or why the lowering made none. As costly as lowering
+/// the program: for a compile worker, made only for a program whose
+/// dispatch wants more regions than its entry has, never by
+/// [`compute_entry`] on the title's thread.
+pub fn compute_entry_wide(program: &[u32], threads: usize) -> Result<String, String> {
+    crate::lower_compute_wide(program, REPORT_STEP_LIMIT)
+        .compute_waves(threads)
+        .map_err(|e| format!("not made: {e}"))
 }
 
 /// The slots of `table_slots` (root parameter and slot) that `program`,

@@ -511,6 +511,12 @@ pub struct ComputeProgram {
     pub shape_image: Vec<u32>,
     /// The rows at the start of `shape_image`; 0 when it is empty.
     pub shape_rows: usize,
+    /// The threads of a group, all in x: what `hlsl` was made for, and
+    /// what the host makes the program's wide entry for when a dispatch
+    /// wants more regions than `hlsl` has
+    /// (`anaconda_shader::container::compute_entry_wide`,
+    /// docs/shader-draw-form.md §12.4 step 46).
+    pub threads: usize,
     /// Whether the owner named it for evidence (`ANACONDA_DUMP_COMPUTE`):
     /// its first dispatch the host takes logs what its tables want
     /// (docs/shader-draw-form.md §12.4 step 41).

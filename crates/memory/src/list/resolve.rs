@@ -494,6 +494,16 @@ pub fn named_view_heap(map: &StageMap, dispatch: &ComputeDispatch<'_>) -> Option
     dispatch.view_heap.filter(|_| names)
 }
 
+/// Whether a dispatch refused `refusal` by [`dispatch_regions`] given at
+/// most `most` regions would be given more by an entry of `widest`: only
+/// a buffer past the most ([`RegionsRefusal::PastMost`]) while `most` is
+/// below `widest`. Every other refusal is the same whatever the count. A
+/// compute program's entry has three regions until such a dispatch asks
+/// for its wide one (docs/shader-draw-form.md §12.4 step 46).
+pub fn wants_wider<R, E>(refusal: &RegionsRefusal<R, E>, most: usize, widest: usize) -> bool {
+    matches!(refusal, RegionsRefusal::PastMost { .. }) && most < widest
+}
+
 /// The memory regions a dispatch's waves are given (compute replay plan
 /// D), at most `most`: `given`, the region of the table the launch
 /// names and the view heap's when it has one ([`heap_region`]), then,
@@ -2885,6 +2895,27 @@ mod tests {
     /// Made-up region `n` as `(base, bytes)`, in its own 4 GiB span.
     fn far_region(n: u64) -> (u64, u64) {
         ((n + 1) << u32::BITS, 0x1000)
+    }
+
+    #[test]
+    fn only_a_buffer_past_fewer_than_the_widest_regions_wants_a_wider_entry() {
+        let buffer = slot_buffer(3, 0x40);
+        let past = RegionsRefusal::<u8, ()>::PastMost {
+            buffer,
+            regions: vec![0, 1, 2],
+        };
+        assert!(wants_wider(&past, 3, COMPUTE_MOST));
+        assert!(
+            !wants_wider(&past, COMPUTE_MOST, COMPUTE_MOST),
+            "the widest"
+        );
+        for other in [
+            RegionsRefusal::Open(()),
+            RegionsRefusal::Straddles { buffer, region: 1 },
+            RegionsRefusal::BufferShadowed { buffer, region: 0 },
+        ] {
+            assert!(!wants_wider(&other, 3, COMPUTE_MOST));
+        }
     }
 
     #[test]
