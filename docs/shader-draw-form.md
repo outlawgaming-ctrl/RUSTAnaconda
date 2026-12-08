@@ -4247,3 +4247,21 @@ compute, and drawn from what the waves exported.
     compared with the interpreter only on WARP on Windows CI, not here.
     Not run in the game: the next run says whether that program's
     dispatches are made and what refuses or stops them next.
+
+42. Built, DXC compiles every entry by default (`ANACONDA_DXC_LEAST_BYTES`
+    1, was 512 KiB, step 37). **Why:** with FXC on the entries under the
+    threshold, a title run's compile workers spent most of their time on
+    a few dozen FXC compiles, one of them minutes long, while the urgent
+    entries the mesh arguments wait on sat in the queue behind them. A
+    run with the switch at 1 compiled every entry with DXC with no
+    compile error and no pipeline the driver refused, made more
+    pipelines and more frames a second in the same time, and had no
+    minutes-long compile. FXC stays the compiler where DXC is not found
+    (the entry is then compiled by FXC, as before), and the switch at 0
+    or at 524288 gives the old choices back to compare. A device with no
+    shader model 6.0 gets no pipeline for a DXC entry, as before; its
+    start line says so.
+
+    Proof: compiled and unit tested (the threshold rule, the switch's
+    default equal to the constant). Run in the game with the switch set
+    to 1 before this change; the default itself is not yet run there.
