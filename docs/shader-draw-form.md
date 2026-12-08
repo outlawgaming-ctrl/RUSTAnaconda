@@ -2942,3 +2942,45 @@ compute, and drawn from what the waves exported.
    counted, and a 0 counts the empty hatch; the queue finds a mesh
    argument unseen until a writable view is read), and clippy-clean for
    a Windows target. Not run on Windows CI, WARP or in the game.
+20. Built, cost only (after the run of step 19: start-up frames slower
+   since step 17, the late frame rate slower since step 18). What is
+   made or refused and every hatch count are unchanged.
+   - A refusal of unknown writes (`Writes::Unknown`, a mark included)
+     walked every open buffer, sorted them and showed each to the host,
+     and the open set grows late in a run. `Written` now keeps the open
+     buffers that unknown work has not left stale since they were last
+     opened (a barrier that opens or reopens one adds it; a close or a
+     stopped wave removes it), and such a refusal takes only those.
+     For unknown writes `refused` returns only the buffers it newly left
+     so; for named writes it returns every open buffer they name, as
+     before. An unknown writer is logged once per (program, reason),
+     while a buffer is open, as `program N (reason) stales every open
+     buffer` (`Host::staled_every_open`, `FirstUnknownWriters`, at most
+     `UNKNOWN_WRITERS_LOGGED`), not once per buffer. The
+     `staled by program` lines now come from named writers and stopped
+     waves only, so there are fewer of them.
+   - The `[measure] replay:` line adds the buffers open now and the most
+     at once, the refusals of unknown and of named writes
+     (`WrittenCounts`, read with the list splits), and the writable views
+     and GPU-written buffers held, each with the widest range ever held
+     (`TargetCounts`, `write_target_counts`; `write targets busy` while
+     held). All are running totals or set lengths, and neither lock is
+     waited on.
+   - `ReadDescriptor::recorded` builds its 32 bytes on the stack, not in
+     a `Vec`. `WriteTargets::seen_argument` looks up the writable views
+     only for a barrier's mark.
+   - The compile workers run at normal priority again: step 17's
+     below-normal priority came with the start-up regression and is
+     reverted.
+
+   Proof: compiled and unit tested (the new `Written` against the old
+   walk over 64 seeded sequences of barriers that open, close and
+   reopen, made dispatches, stops read, and named, partial and unknown
+   refusals, with buffer states and open sets equal after every step,
+   seen failing when the set's update in `stops_read` is removed; a
+   second unknown refusal visits nothing; a reopened buffer, and one
+   staled by named writes, is visited again; each unknown writer is
+   shown once; the counts and their text, busy forms included; a
+   writable view read back equal to its record), and clippy-clean for a
+   Windows target. Not run on Windows CI, WARP or in the game; the speed
+   is not measured here.
