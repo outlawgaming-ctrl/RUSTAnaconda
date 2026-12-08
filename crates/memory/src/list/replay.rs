@@ -5982,7 +5982,7 @@ mod tests {
         // It names the other buffer: the argument's is read fresh.
         let r = written_through_tables(made, Some(vec![OTHER_BUFFER]));
         let mut host = stopping();
-        let executed = replay_old(&[&r], &mut host);
+        let executed = replay(&[&r], &mut host);
         assert_eq!(host.reads, [(COMPUTE_AT, true)]);
         assert_eq!(executed.dispatches_made, 2);
         assert_eq!(host.staled, [(OTHER_BUFFER, Some(1), STOPPED_NAMED)]);
@@ -5990,18 +5990,18 @@ mod tests {
         // It names the argument's buffer: read, then refused as stale.
         let r = written_through_tables(made, Some(vec![COMPUTE_BUFFER]));
         let mut host = stopping();
-        let executed = replay_old(&[&r], &mut host);
+        let executed = replay(&[&r], &mut host);
         let stale = Unresolved::ComputeIndirectStale;
         assert_eq!(executed.dispatches_refused.of(stale), 1);
         assert_eq!(host.staled, [(COMPUTE_BUFFER, Some(1), STOPPED_NAMED)]);
         // It names none: both stay fresh.
         let r = written_through_tables(made, Some(Vec::new()));
         let mut host = stopping();
-        let executed = replay_old(&[&r], &mut host);
+        let executed = replay(&[&r], &mut host);
         assert_eq!(executed.dispatches_made, 2);
         assert!(host.staled.is_empty());
         // Its writes not known (its program's, or its table not read):
-        // every open buffer.
+        // every open buffer, refused under the old rule.
         let unknown = [
             (compute_of(1, ComputeForm::Waves), Some(vec![OTHER_BUFFER])),
             (made, None),

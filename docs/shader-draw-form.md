@@ -4483,7 +4483,9 @@ compute, and drawn from what the waves exported.
     the default rule neither stales an argument. A reopening drops the
     ranges. A buffer holds at most 4096
     ranges; past it the buffer is stale whole until reopened, which
-    refuses more, never less, so it is a counter, not a hatch. The
+    refuses more, never less, so it is a counter, not a hatch. Its ranges
+    are dropped then, so every argument in it names the staler that
+    overflowed it as its first staler. The
     measure line adds `stale ranges N (most M), range caps hit K,
     reopenings R`: a ring that is not reopened each frame keeps an
     earlier frame's ranges over the bytes this frame's arguments reuse,

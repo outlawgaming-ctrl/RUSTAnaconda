@@ -169,7 +169,8 @@ struct Opened {
     stale: StaleBytes,
     /// The whole buffer is stale: its ranges passed
     /// [`super::stale_bytes::STALE_RANGES_EACH_BUFFER`]. Holds the staler whose range did not
-    /// fit.
+    /// fit; the ranges are dropped, so bytes an earlier staler left stale
+    /// now name this one as their first staler.
     whole: Option<Staler>,
     /// The first work whose writes are not known since it was last opened:
     /// a mark, a refused dispatch of [`Writes::Unknown`], a made dispatch

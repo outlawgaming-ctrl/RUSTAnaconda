@@ -34,6 +34,8 @@ impl StaleBytes {
     /// stale already, so an earlier staler keeps its bytes. Returns the
     /// change in the number of ranges held, or `Err(Full)`, inserting
     /// nothing, when it would hold more than [`STALE_RANGES_EACH_BUFFER`].
+    /// Ends saturate to an exclusive `u64::MAX`, so the byte at `u64::MAX`
+    /// is never stale: no title address reaches it.
     pub(super) fn insert(&mut self, at: u64, bytes: u64, staler: Staler) -> Result<isize, Full> {
         let gaps = self.gaps(at, at.saturating_add(bytes));
         // Each gap is one range, less one for each neighbour it joins.
@@ -223,6 +225,10 @@ mod tests {
         );
         assert_eq!(stale.insert(u64::MAX - 8, 0x100, SECOND), Ok(1));
         assert_eq!(stale.first_overlapping(u64::MAX - 8, 1), Some(SECOND));
+        // The end is exclusive: the last byte is never stale.
+        let mut top = StaleBytes::default();
+        assert_eq!(top.insert(u64::MAX, 4, FIRST), Ok(0));
+        assert_eq!(top.len(), 0);
     }
 
     #[test]

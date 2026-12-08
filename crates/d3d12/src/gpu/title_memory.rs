@@ -454,6 +454,10 @@ impl TitleHeaps {
     /// (`ANACONDA_UNKNOWN_STALES_ARGUMENTS`, docs/shader-draw-form.md §12.4
     /// step 47). Asked before [`Self::with_draw_replay`].
     pub fn with_unknown_stales_arguments(mut self, old_rule: bool) -> TitleHeaps {
+        debug_assert!(
+            self.replay.is_none(),
+            "the replayer was made under the rule before this"
+        );
         self.unknown_stales_arguments = old_rule;
         self
     }
