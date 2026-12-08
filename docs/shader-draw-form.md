@@ -4858,3 +4858,84 @@ compute, and drawn from what the waves exported.
     mesh dispatches read 0, how many read an x and what refused them,
     whether the cull programs write anywhere in their buffers, and
     whether the heap records their constants index are the host's.
+50. Built, a buffer view at an address is served over bytes it could not
+    check readable, and an unserved one names the check that refused it
+    (after a run in which a GPU cull chain read a view heap record, and
+    records it points to, as buffer V#s at computed indexes: the record
+    still held a free-list link, so every load read 0, every lane
+    exited, no visible list or mesh count was written and mesh draws
+    stayed 0; the only creation naming that record was a slot 70 call of
+    frame 0, unserved). **What the code says:** the GPU is set before
+    the title's first instruction and `replays_lists` is fixed when the
+    title's heaps are built, so the replay gate did not refuse frame 0;
+    calls of the same slot at the same frames were served. What is left
+    is one of `made`'s checks: the form (`BufferView::checked`; a third
+    call site, at load, was never read), the 64 KiB cap, or the bytes
+    not readable when the view is made (reserved, committed later). The
+    old line held only the descriptor, so neither the log nor the code
+    tells them apart. **First change (log):** `made` is split into
+    `described_view` (device, both descriptions, form) and
+    `bytes_unchecked` (cap, readable), each naming its failure as a
+    `Refused` value; `buffer_view_refusal` runs them again only when an
+    unserved call is logged, so a served call costs what it did. The
+    line gains the dwords of slot 70's resource and view descriptions
+    (and of slot 18's description) and ends `, refused: <reason>`, one
+    of `lists not replayed`, `not the device`, `resource description not
+    readable`, `view description not readable`, `form not taken`, `past
+    the cap`, `bytes not readable`, `descriptor not writable`.
+    **The rule:** a slot 70 view whose descriptions pass
+    `BufferView::checked` is served whether or not its bytes are past
+    the cap or readable now. **Why it is safe:** no host code reads a
+    view's bytes on the strength of the creation-time check. The replay
+    maps the record's address to held commits when a dispatch uses it,
+    and passes over, counts or refuses a buffer in none (step 48); the
+    one CPU read checks held and readable itself, when it reads. The cap
+    only bounded the cost of that check. On the console a view is an
+    address and a size, and creation touches no memory. **Not chosen:**
+    deferring a refused creation until its memory is committed (kept
+    state, a hook on the hot commit path, and a late write into a
+    descriptor the title may have copied or reused since; the record
+    written at once travels with the title's copies), and checking the
+    range is reserved (a region walk that adds nothing the use-time
+    commit lookup does not check). Not a deferral, so no count of views
+    served late. **Still refused:** not the device, a description not
+    readable, any field `BufferView::checked` refuses (address 0 or past
+    48 bits, bytes not whole dwords, elements not filling the buffer),
+    and a descriptor that cannot be written. The write targets are as
+    before: a served call clears its descriptor's unserved mark, an
+    unserved one sets it. **Counted:** `Hatch::ViewOverUncheckedBytes`,
+    once per view so served; the first 16 are logged as `frame N:
+    buffer view <descriptor> made over bytes not checked readable:
+    <address>+<bytes>, <why>`. Removed when a run shows each such view's
+    buffer in a held commit at its first use. **Switch:**
+    `ANACONDA_EARLY_VIEWS_REFUSED`, a compare flag off by default,
+    deleted in step 5: 1 refuses as before; read only when a view fails
+    the readable check. **The trigger to turn it on or revert:** stops
+    naming a load through a slot whose record counted
+    `ViewOverUncheckedBytes`, with no held commit ever appearing for
+    it.
+
+    **Open:** if the next run's line says `form not taken` for the
+    record, the change above does nothing for it; the description
+    dwords in the same line give the load call site's form, and
+    `BufferView::checked` is widened for exactly that form then, not
+    guessed now. Slots 18 and 19 were refused at frame 0 for forms not
+    taken (null resources, texture descriptions), not timing: not this
+    step. A record reached only through a computed heap index has no
+    named slot to give its buffer a region; if its commit is not among
+    the dispatch's regions the wave stops, counted, and its stop names
+    say so. Not measured: more dispatches may be made; `anaconda-measure`
+    before and after is owed from the next run, with
+    `ViewOverUncheckedBytes`, the refusal reasons, mesh indirect counts
+    and mesh draws.
+
+    Proof: compiled and unit tested headless (each refusing input names
+    its `Refused` value, the unchecked ones only with the switch; the
+    line with both descriptions' dwords and the reason; a view past the
+    cap and one over unreadable bytes refused with the switch, served,
+    decoded and counted without it, the descriptor's unserved mark
+    cleared; the count seen failing with the counting or the refusal
+    removed; the logged line; the switch's default and registry kind),
+    and clippy-clean for a Windows target. The Windows test
+    `a_view_of_unmapped_bytes_is_served_and_counted` compiles here and
+    runs only in CI. Not run in the game.
