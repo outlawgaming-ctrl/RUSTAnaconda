@@ -207,11 +207,12 @@ mod tests {
     #[test]
     fn the_switch_folder_is_the_only_one_tried() {
         let versions = ["10.0.2.0".to_string(), "10.0.1.0".to_string()];
-        let switch = Path::new("/sdk/dxc");
+        // Absolute on every host: "/sdk/dxc" has no drive on Windows.
+        let switch = std::env::temp_dir().join("dxc");
         let (exe, bin) = (Path::new("/host"), Path::new("/kits/bin"));
         assert_eq!(
-            folders(Some(switch), Some(exe), Some(bin), &versions),
-            Ok(vec![switch.to_path_buf()])
+            folders(Some(&switch), Some(exe), Some(bin), &versions),
+            Ok(vec![switch.clone()])
         );
         let e = folders(Some(Path::new("dxc")), Some(exe), Some(bin), &versions).unwrap_err();
         assert!(e.contains(DXC_DIR_SWITCH) && e.contains("absolute"), "{e}");
