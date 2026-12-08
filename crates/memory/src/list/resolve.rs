@@ -232,11 +232,16 @@ pub struct SlotBuffer {
 /// whose table was not read. Slots the rows do not name are never looked
 /// at: a table lies in a ring, and its neighbours' descriptors follow it.
 /// A slot past those read is left to the wave, which stops at a read
-/// outside its regions, counted.
+/// outside its regions, counted. A slot of `non_buffer`, which the
+/// program never reads a buffer descriptor from
+/// (`anaconda_shader::ComputeEntry::non_buffer_slots`), that holds no
+/// buffer view is passed over: an image's T# there is the image
+/// instruction's to take or refuse by its own name, not this check's.
 // shortcut: slots past the first eight are not checked; read more of each
 // table when a program names one.
 pub fn dispatch_buffers(
     slots: &[(u8, u16)],
+    non_buffer: &[(u8, u16)],
     dispatch: &ComputeDispatch<'_>,
 ) -> Result<Vec<SlotBuffer>, DescriptorRefusal> {
     let mut buffers = Vec::new();
@@ -261,7 +266,12 @@ pub fn dispatch_buffers(
             .iter()
             .flat_map(|d| d.to_le_bytes())
             .collect();
-        let view = BufferView::from_descriptor(&bytes).ok_or(refusal)?;
+        let Some(view) = BufferView::from_descriptor(&bytes) else {
+            if non_buffer.contains(&(parameter, slot)) {
+                continue;
+            }
+            return Err(refusal);
+        };
         buffers.push(SlotBuffer {
             parameter,
             slot,
@@ -1786,7 +1796,7 @@ mod tests {
         let target = record(BUFFER_AT, 0x400);
         let neighbour = record(BUFFER_AT + 0x10_0000, 4);
         let dispatch = read_dispatch(&[target, neighbour]);
-        let buffers = dispatch_buffers(&[(0, 0)], &dispatch).unwrap();
+        let buffers = dispatch_buffers(&[(0, 0)], &[], &dispatch).unwrap();
         assert_eq!(buffers.len(), 1);
         assert_eq!((buffers[0].parameter, buffers[0].slot), (0, 0));
         assert_eq!(
@@ -1795,15 +1805,15 @@ mod tests {
         );
         // Both, when both are named; none when none is.
         assert_eq!(
-            dispatch_buffers(&[(0, 0), (0, 1)], &dispatch)
+            dispatch_buffers(&[(0, 0), (0, 1)], &[], &dispatch)
                 .unwrap()
                 .len(),
             2
         );
-        assert_eq!(dispatch_buffers(&[], &dispatch).unwrap(), []);
+        assert_eq!(dispatch_buffers(&[], &[], &dispatch).unwrap(), []);
         // A slot past those read is not looked at.
         let past = DESCRIPTORS_READ as u16;
-        assert_eq!(dispatch_buffers(&[(0, past)], &dispatch).unwrap(), []);
+        assert_eq!(dispatch_buffers(&[(0, past)], &[], &dispatch).unwrap(), []);
     }
 
     #[test]
@@ -1813,7 +1823,7 @@ mod tests {
         let mut link = [0u8; 32];
         link[0] = 0x63;
         let dispatch = read_dispatch(&[link, target]);
-        let refusal = dispatch_buffers(&[(0, 0), (0, 1)], &dispatch).unwrap_err();
+        let refusal = dispatch_buffers(&[(0, 0), (0, 1)], &[], &dispatch).unwrap_err();
         assert_eq!((refusal.parameter, refusal.slot), (0, 0));
         assert_eq!(refusal.raw.unwrap()[0], 0x63);
         assert_eq!(
@@ -1823,19 +1833,56 @@ mod tests {
         );
         // Zeros, and the slot after the one named, which is fine.
         let zeros = read_dispatch(&[[0; 32], target]);
-        assert!(dispatch_buffers(&[(0, 0)], &zeros).is_err());
-        assert!(dispatch_buffers(&[(0, 1)], &zeros).is_ok());
+        assert!(dispatch_buffers(&[(0, 0)], &[], &zeros).is_err());
+        assert!(dispatch_buffers(&[(0, 1)], &[], &zeros).is_ok());
         // A table not read, or read at another handle, or another parameter.
         let mut unread = read_dispatch(&[target]);
         unread.tables_read = &[];
-        let refusal = dispatch_buffers(&[(0, 0)], &unread).unwrap_err();
+        let refusal = dispatch_buffers(&[(0, 0)], &[], &unread).unwrap_err();
         assert_eq!(refusal.raw, None);
         assert!(refusal
             .to_string()
             .ends_with("its table was not read at the execute"));
         let mut moved = read_dispatch(&[target]);
         moved.tables.insert(0, TABLE_AT + 0x100);
-        assert!(dispatch_buffers(&[(0, 0)], &moved).is_err());
-        assert!(dispatch_buffers(&[(1, 0)], &read_dispatch(&[target])).is_err());
+        assert!(dispatch_buffers(&[(0, 0)], &[], &moved).is_err());
+        assert!(dispatch_buffers(&[(1, 0)], &[], &read_dispatch(&[target])).is_err());
+    }
+
+    #[test]
+    fn a_named_slot_holding_an_image_passes_only_when_the_program_reads_no_buffer_there() {
+        use super::super::shader_view::fixture::texture_view_desc;
+        use super::super::shader_view::{TextureView, R8G8B8A8_UNORM};
+        use super::super::target::fixture::texture_desc;
+        const RESOURCE: u64 = 0x7000_2000;
+        const IMAGE_AT: u64 = 0x4_0000_0000;
+        let view = texture_view_desc(R8G8B8A8_UNORM);
+        let desc = texture_desc(R8G8B8A8_UNORM, 1, 1);
+        let image = TextureView::checked(RESOURCE, IMAGE_AT, &view, &desc)
+            .unwrap()
+            .descriptor();
+        let target = record(BUFFER_AT, 0x400);
+        let dispatch = read_dispatch(&[target, image]);
+        let named = [(0, 0), (0, 1)];
+        // Read as no buffer: passed over, the buffer beside it still taken.
+        let buffers = dispatch_buffers(&named, &[(0, 1)], &dispatch).unwrap();
+        assert_eq!(buffers.len(), 1);
+        assert_eq!((buffers[0].slot, buffers[0].view.address), (0, BUFFER_AT));
+        // Not shown to be read as no buffer: refused, as before.
+        let refusal = dispatch_buffers(&named, &[], &dispatch).unwrap_err();
+        assert_eq!((refusal.parameter, refusal.slot), (0, 1));
+        // A buffer view in a slot read as no buffer is still taken.
+        assert_eq!(
+            dispatch_buffers(&named, &[(0, 0)], &dispatch)
+                .unwrap_err()
+                .slot,
+            1
+        );
+        let two = read_dispatch(&[target, target]);
+        assert_eq!(dispatch_buffers(&named, &named, &two).unwrap().len(), 2);
+        // A table not read is refused whatever the slot holds.
+        let mut unread = read_dispatch(&[target, image]);
+        unread.tables_read = &[];
+        assert!(dispatch_buffers(&[(0, 1)], &[(0, 1)], &unread).is_err());
     }
 }

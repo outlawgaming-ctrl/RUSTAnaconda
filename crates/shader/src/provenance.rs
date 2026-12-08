@@ -818,15 +818,10 @@ fn loaded_whole(
     if !one_run {
         return None;
     }
-    let site_at = sites.iter().find(|(_, s)| **s == site).map(|(at, _)| *at)?;
-    let inst = cases.get(&site_at)?.case.inst.as_ref()?;
-    let load = ScalarLoad::of(inst, base_name(inst.info.name)).ok()?;
+    let (load, base) = site_load(cases, sites, states, site)?;
     if load.soffset.is_some() {
         return None;
     }
-    let base = states
-        .get(&site_at)?
-        .read(inst, inst.operand(Field::Sbase)?);
     let [Origin::Launch(sgpr), high] = base.as_slice() else {
         return None;
     };
@@ -835,6 +830,86 @@ fn loaded_whole(
         high: high.clone(),
         offset: u64::from(load.offset) + first as u64 * DWORD_BYTES,
     })
+}
+
+/// The scalar load of site `site` of `cases` (numbered by `sites`) and
+/// what its base reads by the pass's `states`, or `None` when the site is
+/// not found or not a scalar load.
+fn site_load(
+    cases: &BTreeMap<usize, Reached>,
+    sites: &BTreeMap<usize, usize>,
+    states: &BTreeMap<usize, State>,
+    site: usize,
+) -> Option<(ScalarLoad, Vec<Origin>)> {
+    let site_at = sites.iter().find(|(_, s)| **s == site).map(|(at, _)| *at)?;
+    let inst = cases.get(&site_at)?.case.inst.as_ref()?;
+    let load = ScalarLoad::of(inst, base_name(inst.info.name)).ok()?;
+    let base = states
+        .get(&site_at)?
+        .read(inst, inst.operand(Field::Sbase)?);
+    Some((load, base))
+}
+
+/// The bytes of a descriptor table slot: descriptors of 32 bytes.
+const TABLE_SLOT_BYTES: u64 = 32;
+
+/// The slots of the descriptor tables at the launch SGPRs `tables` that a
+/// buffer instruction `cases` (a survey's) can reach reads its descriptor
+/// from, as `(table SGPR, slot)`: each slot a descriptor loaded whole off
+/// a table at a static offset covers. A descriptor loaded off any other
+/// launch SGPR, at any offset, is in no table slot. `None` when a buffer
+/// descriptor may come from a table slot the pass cannot name: one loaded
+/// off a table at an offset register, through a base that is no launch
+/// SGPR, or not loaded at all, or anything [`writes_within_tables`] does
+/// not follow (an instruction not decoded, a jump or call to a register,
+/// a path behind a call with no callee linked). So a slot outside the set
+/// is one the program never reads a buffer from, whatever it holds.
+pub(crate) fn table_slots_read_as_buffers(
+    cases: &BTreeMap<usize, Reached>,
+    tables: &BTreeSet<usize>,
+) -> Option<BTreeSet<(usize, u64)>> {
+    let sites = sites_of(cases);
+    let states = flow(cases, &sites);
+    let mut slots = BTreeSet::new();
+    for (at, reached) in cases {
+        let inst = reached.case.inst.as_ref()?;
+        let name = base_name(inst.info.name);
+        let unfollowed = JUMPS.contains(&name)
+            || reached.behind == Behind::Call
+            || reached.case.adds() == Behind::Call;
+        if unfollowed {
+            return None;
+        }
+        let state = states.get(at)?;
+        for (op, _) in reads(inst, name).filter(|(_, kind)| *kind == Use::Buffer) {
+            let tuple = state.read(inst, op);
+            match loaded_whole(cases, &sites, &states, &tuple) {
+                Some(whole) if tables.contains(&whole.sgpr) => {
+                    let bytes = tuple.len() as u64 * DWORD_BYTES;
+                    let first = whole.offset / TABLE_SLOT_BYTES;
+                    let last = (whole.offset + bytes - 1) / TABLE_SLOT_BYTES;
+                    slots.extend((first..=last).map(|slot| (whole.sgpr, slot)));
+                }
+                Some(_) => {}
+                None => {
+                    let off_a_table_or_unknown = tuple.iter().any(|origin| {
+                        let Origin::Loaded { site, .. } = origin else {
+                            return true;
+                        };
+                        let base = site_load(cases, &sites, &states, *site).map(|(_, base)| base);
+                        !matches!(
+                            base.as_deref(),
+                            Some([Origin::Launch(sgpr), ..]) if !tables.contains(sgpr)
+                        )
+                    });
+                    if off_a_table_or_unknown {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    Some(slots)
 }
 
 /// The bytes of a buffer descriptor (V#).

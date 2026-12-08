@@ -964,6 +964,7 @@ fn counts() -> Counts {
             }],
         },
         table_slots: Vec::new(),
+        non_buffer_slots: Vec::new(),
         wave_dwords: lowered.layout.wave_dwords(),
         stop_names: draw_stop_names(lowered.stops()),
     })
@@ -1488,6 +1489,7 @@ fn stores(slots: Vec<(u8, u16)>) -> Counts {
             ],
         },
         table_slots: slots,
+        non_buffer_slots: Vec::new(),
         wave_dwords: lowered.layout.wave_dwords(),
         stop_names: draw_stop_names(lowered.stops()),
     })

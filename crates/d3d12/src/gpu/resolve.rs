@@ -1173,17 +1173,18 @@ impl Resolve for DrawResolver {
                 );
             }
         })?;
-        let buffers = dispatch_buffers(&facts.table_slots, dispatch).map_err(|refusal| {
-            // Keyed on the program, so another slot or value logs no more.
-            let mut inner = self.inner.lock().unwrap();
-            let said = inner.said.first(Said::Descriptor(program), |_| {
-                format!("compute program {program}: {refusal}")
-            });
-            if let Some(line) = said {
-                eprintln!("[graphics] resolve: {line}");
-            }
-            Unresolved::ComputeDescriptor
-        })?;
+        let buffers = dispatch_buffers(&facts.table_slots, &facts.non_buffer_slots, dispatch)
+            .map_err(|refusal| {
+                // Keyed on the program, so another slot or value logs no more.
+                let mut inner = self.inner.lock().unwrap();
+                let said = inner.said.first(Said::Descriptor(program), |_| {
+                    format!("compute program {program}: {refusal}")
+                });
+                if let Some(line) = said {
+                    eprintln!("[graphics] resolve: {line}");
+                }
+                Unresolved::ComputeDescriptor
+            })?;
         // The line is made only the first time the program is refused for
         // this reason.
         let memory_refused = |why: RegionRefusal| {

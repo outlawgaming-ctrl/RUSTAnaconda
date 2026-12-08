@@ -1721,6 +1721,45 @@ fn a_view_heap_program_s_writes_are_named_only_through_heap_records_read() {
     assert!(!compute_writes(b"DXBC", READ).view_heap);
 }
 
+/// `s_load_dwordx8 s[8:15], s[4:5], 0x40`: a T# off slot 2 of the table
+/// at s4.
+const TABLE_T_SHARP_SLOT_2: [u32; 2] = [0xf40c_0202, 0xfa00_0040];
+/// `image_sample v[0:3], v[4:5], s[8:15], s[16:19]`: reads the T# at s8.
+const SAMPLE_S8: [u32; 2] = [0xf080_0f08, 0x0082_0004];
+/// `s_load_dwordx4 s[8:11], s[4:5], s9`: a V# off the table at s4 at an
+/// offset register.
+const TABLE_V_SHARP_AT_S9: [u32; 2] = [0xf408_0202, 0x1200_0000];
+
+#[test]
+fn a_named_slot_the_program_reads_no_buffer_from_is_a_non_buffer_slot() {
+    let slots = |program: &[u32]| {
+        let program = [program, &[ENDPGM]].concat();
+        // A table at s4 naming slots 0 and 2, a constant at s5.
+        let rows = [[3, 0, 1, 0, 4], [3, 0x10, 1, 0, 4], [0, 0, 1, 0, 0x105]];
+        let made = compute_entry(&compute_container_with_rows(&program, 6, &rows)).unwrap();
+        assert_eq!(made.table_slots, [(0, 0), (0, 2)]);
+        made.non_buffer_slots
+    };
+    let store_at = |offset| [&table_v_sharp(offset)[..], &STORE_S8].concat();
+    let sample = [&TABLE_T_SHARP_SLOT_2[..], &SAMPLE_S8].concat();
+    // Slot 2 is read as an image only, slot 0 as a buffer.
+    assert_eq!(slots(&[&sample[..], &store_at(0)].concat()), [(0, 2)]);
+    // A buffer read through slot 2 makes it a buffer slot.
+    assert_eq!(slots(&store_at(0x40)), [(0, 0)]);
+    assert_eq!(slots(&[]), [(0, 0), (0, 2)], "no buffer read at all");
+    // A V# off another launch SGPR is in no table slot.
+    let off_s0 = [0xf408_0200, 0xfa00_0020];
+    assert_eq!(slots(&[&off_s0[..], &STORE_S8].concat()), [(0, 0), (0, 2)]);
+    // Where the pass cannot name the slot, every slot may be a buffer's.
+    assert_eq!(slots(&STORE_S0), [], "a V# in launch SGPRs");
+    let dynamic = [&TABLE_V_SHARP_AT_S9[..], &STORE_S8].concat();
+    assert_eq!(
+        slots(&[&sample[..], &dynamic].concat()),
+        [],
+        "at an offset register"
+    );
+}
+
 #[test]
 fn a_ds_nop_is_not_an_lds_access() {
     let program = [DS_NOP[0], DS_NOP[1], ENDPGM];
