@@ -607,7 +607,10 @@ mod tests {
     #[test]
     fn a_dump_names_the_bound_state_one_group_a_line() {
         let mut r = Recording::new();
-        r.push(Command::DescriptorHeaps([Some(0x10), None]));
+        r.push(Command::DescriptorHeaps {
+            ids: [Some(0x10), None],
+            view_heap: None,
+        });
         let viewport = r
             .copy(&le(&[0.0f32, 0.0, 64.0, 32.0, 0.0, 1.0], f32::to_le_bytes))
             .unwrap();

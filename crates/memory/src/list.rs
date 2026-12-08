@@ -490,8 +490,14 @@ pub enum Command {
     /// [`Command::Pipeline`], with [`Pipeline::mesh`] set.
     MeshPipeline,
     /// Slot 32 (PC slot 28), `SetDescriptorHeaps(u32 count, *const *heap)`:
-    /// the heaps by id, in order, `None` past the count.
-    DescriptorHeaps([Option<u64>; DESCRIPTOR_HEAPS_MAX]),
+    /// the heaps by id, in order, `None` past the count, and the start of
+    /// the CBV/SRV/UAV heap among them, its title address, `None` when
+    /// none is: what a compute program's view heap row holds
+    /// (docs/shader-draw-form.md §12.4 step 20).
+    DescriptorHeaps {
+        ids: [Option<u64>; DESCRIPTOR_HEAPS_MAX],
+        view_heap: Option<u64>,
+    },
     /// Slot 33 (PC slot 29), `SetComputeRootSignature`, by id.
     ComputeRootSignature(u64),
     /// Slot 34 (PC slot 30), `SetGraphicsRootSignature`, by id.
@@ -885,6 +891,9 @@ pub struct Bound {
     pub compute_root_signature: Option<u64>,
     /// The descriptor heaps' ids, bound by slot 32.
     pub descriptor_heaps: [Option<u64>; DESCRIPTOR_HEAPS_MAX],
+    /// The start of the CBV/SRV/UAV heap slot 32 bound, `None` when it
+    /// bound none.
+    pub view_heap: Option<u64>,
     /// Graphics root descriptor tables, by root parameter index.
     pub graphics_tables: BTreeMap<u32, u64>,
     /// Graphics root views slot 44 bound, by root parameter index. An
@@ -962,7 +971,9 @@ impl Bound {
             Command::ComputePipeline(compute) => {
                 (self.pipeline, self.mesh, self.compute) = (None, false, Some(compute))
             }
-            Command::DescriptorHeaps(heaps) => self.descriptor_heaps = heaps,
+            Command::DescriptorHeaps { ids, view_heap } => {
+                (self.descriptor_heaps, self.view_heap) = (ids, view_heap)
+            }
             Command::Topology(topology) => self.topology = Some(topology),
             Command::NoTopology => self.topology = None,
             // D3D12: a different root signature leaves the old root
@@ -1264,8 +1275,14 @@ mod tests {
         r.push(Command::Pipeline(other));
         r.push(Command::ComputeRootSignature(1));
         r.push(Command::ComputeRootSignature(2));
-        r.push(Command::DescriptorHeaps([Some(5), Some(6)]));
-        r.push(Command::DescriptorHeaps([Some(7), None]));
+        r.push(Command::DescriptorHeaps {
+            ids: [Some(5), Some(6)],
+            view_heap: Some(0x5000),
+        });
+        r.push(Command::DescriptorHeaps {
+            ids: [Some(7), None],
+            view_heap: None,
+        });
         let bound = Bound::fold(r.commands());
         assert_eq!(bound.viewports, Some(second));
         assert_eq!(bound.pipeline, Some(other));
@@ -1281,6 +1298,7 @@ mod tests {
             Some([0, 0x3f80_0000])
         );
         assert_eq!(bound.descriptor_heaps, [Some(7), None]);
+        assert_eq!(bound.view_heap, None, "the last call's heaps hold none");
         assert_eq!(
             r.bytes(second),
             Some(&f32_bytes(&[1.0, 1.0, 4.0, 4.0, 0.0, 1.0])[..])
@@ -1852,7 +1870,10 @@ mod tests {
     /// The state of a drawable list, the way a frame's list binds it.
     fn drawable() -> (Recording, Bound) {
         let mut r = Recording::new();
-        r.push(Command::DescriptorHeaps([Some(1), Some(2)]));
+        r.push(Command::DescriptorHeaps {
+            ids: [Some(1), Some(2)],
+            view_heap: Some(0x1000),
+        });
         let viewport = r
             .copy(&f32_bytes(&[0.0, 0.0, 64.0, 32.0, 0.0, 1.0]))
             .unwrap();
