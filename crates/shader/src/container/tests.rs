@@ -1529,6 +1529,8 @@ fn a_compute_program_of_one_wave_a_group_gets_its_entry() {
     assert_eq!(made.stops, lowered.stops());
     assert_eq!(made.stop_names, crate::draw_stop_names(lowered.stops()));
     assert_eq!(made.wave_dwords, lowered.layout.wave_dwords());
+    assert_eq!(made.waves_a_group, 1);
+    assert!(!made.lds_assumed);
     // The filled record's ten user SGPRs and its one row, a root view.
     assert_eq!(made.launch.user_sgprs, 10);
     let view = Source {
@@ -1536,6 +1538,33 @@ fn a_compute_program_of_one_wave_a_group_gets_its_entry() {
         kind: SourceKind::View { parameter: 0 },
     };
     assert_eq!(made.launch.sources, [view]);
+}
+
+#[test]
+fn a_group_shared_program_of_one_or_more_waves_gets_its_group_entry() {
+    // A barrier, then an LDS read (§12.4 step 35).
+    let program = [BARRIER, LDS_READ[0], LDS_READ[1], ENDPGM];
+    let lowered = crate::lower_compute(&program, REPORT_STEP_LIMIT);
+    for (threads, waves) in [(64, 1), (128, 2), (200, 4), (256, 4)] {
+        let psv0 = psv0(PSV0_INFO_SIZE, [threads, 1, 1]);
+        let made = compute_entry(&compute_container(&program, &psv0)).unwrap();
+        assert_eq!(made.hlsl, lowered.compute_waves(threads as usize).unwrap());
+        assert_eq!(made.waves_a_group, waves, "{threads} threads");
+        assert!(made.lds_assumed);
+        assert!(made.hlsl.contains("groupshared uint lds[LDS_DWORDS];"));
+    }
+    // A barrier alone shares the group but assumes no LDS size.
+    let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
+    let made = compute_entry(&compute_container(&[BARRIER, ENDPGM], &one_wave)).unwrap();
+    assert!(!made.lds_assumed && made.hlsl.contains("AT_BARRIER"));
+    // Groups of more threads than an entry runs together are refused.
+    let past = psv0(PSV0_INFO_SIZE, [257, 1, 1]);
+    assert_eq!(
+        compute_entry(&compute_container(&program, &past)),
+        Err(ComputeNotMade::GroupShared(
+            "[257, 1, 1] threads a group, more than 4 waves".to_string()
+        ))
+    );
 }
 
 /// A compute container of `program`, one wave a group, whose user-SGPR
@@ -1615,13 +1644,13 @@ fn a_launch_line_of_a_long_table_is_short_and_holds_no_raw_row() {
         line,
         "threads a group [64, 1, 1], user SGPRs 7, rows 302 (kind 0 x1, kind 3 x20, kind 4 \
          x280, kind 5 x1), launch s4 from root table 0, s5 from root constants 1, s6 from the \
-         view heap, group s7"
+         view heap, group s7, PSV0 info past the threads [00000000]"
     );
     assert!(line.len() < 300, "{} bytes", line.len());
     // More than eight runs: the rest are counted.
     let many: Vec<_> = (0..10).map(|n| [0, 0, 1, 0, (n << 8) | (4 + n)]).collect();
     let line = compute_launch_line(&compute_container_with_rows(&[ENDPGM], 14, &many));
-    assert!(line.ends_with(", and 2 more, group s14"), "{line}");
+    assert!(line.contains(", and 2 more, group s14,"), "{line}");
 }
 
 /// `s_load_dwordx4 s[8:11], s[4:5], <offset>`: a V# off the table at s4.
@@ -1990,16 +2019,16 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
         entry(&[], &psv0(24, [64, 1, 1])),
         undescribed("a PSV0 runtime info of 24 bytes, too short for the threads a group")
     );
-    // More than one wave a group, before its shape.
+    // More waves a group than an entry runs together, before its shape.
     // The last overflows a u64 product of the three counts.
-    for threads in [[65, 1, 1], [128, 1, 1], [8, 16, 1], [1 << 31, 1 << 31, 4]] {
+    for threads in [[257, 1, 1], [512, 1, 1], [32, 16, 1], [1 << 31, 1 << 31, 4]] {
         assert_eq!(
             entry(&[], &psv0(PSV0_INFO_SIZE, threads)),
-            shared(&format!("{threads:?} threads a group, more than one wave"))
+            shared(&format!("{threads:?} threads a group, more than 4 waves"))
         );
     }
-    // One wave or less, of another shape.
-    for threads in [[8, 8, 1], [1, 64, 1], [1, 1, 2], [32, 1, 2]] {
+    // Four waves or less, of another shape.
+    for threads in [[8, 8, 1], [1, 64, 1], [1, 1, 2], [32, 1, 2], [64, 4, 1]] {
         assert_eq!(
             entry(&[], &psv0(PSV0_INFO_SIZE, threads)),
             undescribed(&format!(
@@ -2007,15 +2036,6 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
             ))
         );
     }
-    // A wave that reaches a barrier or LDS, before its launch rows.
-    assert_eq!(
-        entry(&[BARRIER], &one_wave),
-        shared("a wave reaches s_barrier")
-    );
-    assert!(matches!(
-        entry(&LDS_READ, &one_wave),
-        ComputeNotMade::GroupShared(why) if why.starts_with("a wave reaches ds_read_b32")
-    ));
     // Launch rows not read: a row kind no table has.
     let mut bad_row = tail.clone();
     bad_row[..DWORD].copy_from_slice(&0x7fu32.to_le_bytes());
@@ -2049,8 +2069,12 @@ fn a_compute_launch_line_says_the_threads_rows_and_launch_made_or_not() {
     assert_eq!(
         line,
         "threads a group [64, 1, 1], user SGPRs 10, rows 1 (kind 1 x1), launch s[8:9] from \
-         root view 0, group s10"
+         root view 0, group s10, PSV0 info past the threads [00000000]"
     );
+    // A runtime info that ends at the threads has nothing past them.
+    let second = psv0(PSV0_INFO_WITH_THREADS as u32, [64, 1, 1]);
+    let line = compute_launch_line(&compute_container(&program, &second));
+    assert!(line.ends_with(", group s10"), "{line}");
     assert_eq!(
         compute_rows_line(&container),
         "user SGPR table [[00000001, 00000000, 00000002, 00000000, 00000008]]"
@@ -2069,7 +2093,7 @@ fn a_compute_launch_line_says_the_threads_rows_and_launch_made_or_not() {
         "{line}"
     );
     assert!(
-        line.ends_with(", launch not taken: row kind 0x7f, which is not known"),
+        line.contains(", launch not taken: row kind 0x7f, which is not known"),
         "{line}"
     );
     let short = psv0(24, [64, 1, 1]);

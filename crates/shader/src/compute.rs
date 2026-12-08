@@ -3,12 +3,14 @@
 //! given writable memory, and [`Lowered::compute_waves`] runs a pass of
 //! its groups, one host thread a group.
 //!
-//! A group is one wave (`anaconda_wave::compute`), so a host thread runs
-//! the whole group. That is exact while the waves of a group share
-//! nothing, which the lowering keeps: a wave given writable memory stops
-//! at `s_barrier` (`anaconda_wave::store::SHARED_BARRIER`), and LDS is not
-//! lowered. Groups of more waves share LDS and wait at barriers, and need
-//! the group form of the plan's section 2.2 (its step C8).
+//! A host thread runs a whole guest group. A group of one wave whose
+//! program has no LDS instruction and no barrier runs as it always did.
+//! Any other group's waves run in turn in that thread, from barrier to
+//! barrier, as `anaconda_wave::group` runs them, and share the group's
+//! LDS in a `groupshared` array, which no other host thread sees with one
+//! thread a host group (docs/shader-draw-form.md §12.4 step 35). Its
+//! size is not read from the container yet: it is assumed
+//! ([`LDS_ASSUMED_BYTES`], `Hatch::LdsSizeAssumed`).
 //!
 //! The memory regions are raw views of title memory
 //! (`RWByteAddressBuffer`), whose atomics take a signed or an unsigned
@@ -23,8 +25,23 @@ use crate::state::{Slot, LAUNCH_FIRST_GROUP, LAUNCH_GROUP_SGPR, SLOTS};
 use crate::{indented, lowered, DrawError, Lowered};
 use anaconda_wave::access::DWORD_BITS;
 use anaconda_wave::compute::{launch_exec, GROUP_THREADS, THREAD_VGPR};
+use anaconda_wave::memory::DWORD_BYTES;
 use anaconda_wave::{LANES, SGPRS};
 use std::fmt::Write;
+
+/// The most waves a group of a compute entry: groups of more threads are
+/// refused by name (`ComputeNotMade::GroupShared`).
+// shortcut: four waves, 256 threads, as one host thread runs them in turn;
+// raise it when a refused program shows a larger group.
+pub const COMPUTE_GROUP_WAVES: usize = 4;
+
+/// The bytes of a compute group's LDS: the most a D3D compute shader may
+/// declare `groupshared`. No container field giving the program's own size
+/// is known yet, so it is assumed, and each made dispatch of a program
+/// that uses its LDS counts `Hatch::LdsSizeAssumed`: exact for a program
+/// that stays within its own allocation, not known otherwise. Deleted when
+/// the size is read (§12.4 step 35, the evidence step L0).
+pub const LDS_ASSUMED_BYTES: u32 = 32768;
 
 /// The UAV register (`u1`) of `memory` in a program lowered with writable
 /// memory; u0 is `waves`.
@@ -41,15 +58,20 @@ pub const WRITABLE_MEMORY2_REGISTER: u8 = 4;
 
 /// As [`lower`](crate::lower), for the waves of a compute program, which
 /// are given writable memory (`Wave64::writable`): its stores and atomics
-/// are lowered where the other forms stop at them, and `s_barrier` stops
-/// (`Wave64::writable_refusal`). Its shader ([`Lowered::hlsl`]) binds the
+/// are lowered where the other forms stop at them
+/// (`Wave64::group_refusal`). Its shader ([`Lowered::hlsl`]) binds the
 /// three regions as UAVs; its only other entry is
 /// [`compute_waves`](Lowered::compute_waves). Every store and atomic is
 /// among its [`approximations`](Lowered::approximations): the lanes'
 /// order is the interpreter's choice. Its waves are given
 /// `anaconda_wave::image::FAR_DEPTH` as every texel an image gather reads,
 /// as `anaconda_wave::compute::launch` gives it
-/// ([`depth_assumed`](Lowered::depth_assumed)).
+/// ([`depth_assumed`](Lowered::depth_assumed)). Its waves are a compute
+/// group's (`anaconda_wave::group`): the LDS instructions are lowered on
+/// an LDS of [`LDS_ASSUMED_BYTES`] ([`lds_assumed`](Lowered::lds_assumed))
+/// and `s_barrier` pauses the wave for its group
+/// ([`shares_group`](Lowered::shares_group)); a program with neither
+/// lowers as it always did.
 pub fn lower_compute(program: &[u32], step_limit: u32) -> Lowered {
     lowered(compute_emitter(program, false), step_limit)
 }
@@ -70,6 +92,7 @@ fn compute_emitter(program: &[u32], share_always: bool) -> Emitter<'_> {
     emitter.writable = true;
     emitter.gather_assumed = Some(anaconda_wave::image::FAR_DEPTH);
     emitter.share_always = share_always;
+    emitter.lds_dwords = Some(LDS_ASSUMED_BYTES / DWORD_BYTES as u32);
     emitter
 }
 
@@ -182,12 +205,21 @@ impl Lowered {
     /// counts a lane, and [`draw_outcome`](Lowered::draw_outcome) reads
     /// them (the slot of an export with no meaning stays 0).
     ///
+    /// A group of more than one wave, or one whose program shares its
+    /// group ([`shares_group`](Lowered::shares_group)), runs its waves in
+    /// thread `x` as `anaconda_wave::group::Group` runs them: each
+    /// launched as `anaconda_wave::compute::launch_wave` launches it, at
+    /// state `x * waves + w`, then run in turn from barrier to barrier
+    /// until none is left running, then each stop counted. Its LDS's
+    /// written bits are zeroed first. Its `waves` buffer holds `waves`
+    /// states a group.
+    ///
     /// Refused for a program lowered with read-only memory
     /// ([`DrawError::ReadOnly`]), and for one that samples
     /// ([`DrawError::ComputeImage`]): the image is bound for the pixel
     /// stage only. A gather reads no image, so it is not refused here.
-    /// Refused for a group of no threads or of more than one
-    /// wave's ([`DrawError::GroupThreads`]).
+    /// Refused for a group of no threads or of more than [`COMPUTE_GROUP_WAVES`]
+    /// waves' ([`DrawError::GroupThreads`]).
     pub fn compute_waves(&self, threads: usize) -> Result<String, DrawError> {
         if !self.writable {
             return Err(DrawError::ReadOnly);
@@ -195,10 +227,13 @@ impl Lowered {
         if self.image().is_some() {
             return Err(DrawError::ComputeImage);
         }
-        if !(1..=GROUP_THREADS).contains(&threads) {
+        if !(1..=COMPUTE_GROUP_WAVES * GROUP_THREADS).contains(&threads) {
             return Err(DrawError::GroupThreads(threads));
         }
-        let exec = launch_exec(threads);
+        let waves = threads.div_ceil(LANES);
+        let grouped = waves > 1 || self.shares_group;
+        // The last wave's lanes: every other wave's are whole.
+        let exec = launch_exec(threads - (waves - 1) * LANES);
         let mut text = self.head.clone();
         for (name, value) in [
             ("LAUNCH_DWORDS", SLOTS as u32),
@@ -213,6 +248,11 @@ impl Lowered {
         ] {
             let _ = writeln!(text, "static const uint {name} = {value}u;");
         }
+        if grouped {
+            for (name, value) in [("GROUP_WAVES", waves as u32), ("WHOLE_EXEC", u32::MAX)] {
+                let _ = writeln!(text, "static const uint {name} = {value}u;");
+            }
+        }
         text += crate::COMPUTE_STATE;
         text += &written_memory();
         let _ = writeln!(
@@ -221,44 +261,137 @@ impl Lowered {
         );
         text += &self.program;
         text += COUNT_STOP;
-        text += "
+        if grouped {
+            text += &self.group_main();
+        } else {
+            text += "
 [numthreads(1, 1, 1)]
 void main(uint3 wave : SV_DispatchThreadID)
 {
 wave_base = wave.x * WAVE_DWORDS;
-// Two loops: both arms of a ?: are read, and the launch block ends at
+";
+            text +=
+                &self.launch_statements("wave.x", ["LAUNCH_EXEC_LOW", "LAUNCH_EXEC_HIGH"], "lane");
+            text += "run();\nif (ld(STATUS) != ENDED)\n{\ncount_stop();\n}\n}\n";
+        }
+        Ok(indented(&text))
+    }
+
+    /// The statements that launch the wave at `wave_base`: the launch
+    /// block's scalar head, every other dword zero, EXEC `exec`, the
+    /// group's number `first + group`, and lane `l`'s thread number,
+    /// `thread`, in v0.
+    fn launch_statements(&self, group: &str, exec: [&str; 2], thread: &str) -> String {
+        let [low, high] = exec;
+        let mut text = format!(
+            "// Two loops: both arms of a ?: are read, and the launch block ends at
 // LAUNCH_DWORDS.
 for (uint i = 0u; i < LAUNCH_DWORDS; i++)
-{
+{{
 st(i, launch[i]);
-}
+}}
 for (uint j = LAUNCH_DWORDS; j < WAVE_DWORDS; j++)
-{
+{{
 st(j, 0u);
-}
-st(EXEC, LAUNCH_EXEC_LOW);
-st(EXEC + 1u, LAUNCH_EXEC_HIGH);
+}}
+st(EXEC, {low});
+st(EXEC + 1u, {high});
 // The host gives an SGPR (Layout::compute_launch); one past them would
 // write the state's other dwords.
 uint group_sgpr = launch[LAUNCH_GROUP_SGPR];
 if (group_sgpr < SGPRS)
-{
-st(group_sgpr, launch[LAUNCH_FIRST_GROUP] + wave.x);
-}
-";
+{{
+st(group_sgpr, launch[LAUNCH_FIRST_GROUP] + {group});
+}}
+"
+        );
         // Only a VGPR the program names has state.
         if let Some(first) = self.layout.first(Slot::Vgpr(THREAD_VGPR)) {
             let _ = write!(
                 text,
                 "for (uint lane = 0u; lane < LANES; lane++)
 {{
-st({first}u + lane, lane);
+st({first}u + lane, {thread});
 }}
 "
             );
         }
-        text += "run();\nif (ld(STATUS) != ENDED)\n{\ncount_stop();\n}\n}\n";
-        Ok(indented(&text))
+        text
+    }
+
+    /// The entry of a group's waves run together (§12.4 step 35), as
+    /// [`compute_waves`](Lowered::compute_waves) gives it. The loops over
+    /// the waves are `[fastopt]`, as `run()`'s is, so `run()`, called
+    /// once, is not unrolled into copies.
+    fn group_main(&self) -> String {
+        let mut text = String::from(
+            "
+// Launches wave `w` of the pass's group `group_x` at its state.
+void launch_wave(uint group_x, uint w)
+{
+wave_base = (group_x * GROUP_WAVES + w) * WAVE_DWORDS;
+bool last = w + 1u == GROUP_WAVES;
+",
+        );
+        text += &self.launch_statements(
+            "group_x",
+            [
+                "last ? LAUNCH_EXEC_LOW : WHOLE_EXEC",
+                "last ? LAUNCH_EXEC_HIGH : WHOLE_EXEC",
+            ],
+            "w * LANES + lane",
+        );
+        text += "st(STATUS, RUNNING);
+}
+
+[numthreads(1, 1, 1)]
+void main(uint3 wave : SV_DispatchThreadID)
+{
+";
+        if self.lds {
+            text += "for (uint b = 0u; b < LDS_WRITTEN_DWORDS; b++)
+{
+lds_written[b] = 0u;
+}
+";
+        }
+        // A wave goes on from a barrier once every wave still running is
+        // at one; a wave that ended or stopped is not waited for.
+        let release = if self.barrier {
+            "if (ld(STATUS) == AT_BARRIER)\n{\nst(STATUS, RUNNING);\nlive++;\n}\n"
+        } else {
+            ""
+        };
+        text += &format!(
+            "[fastopt] for (uint w = 0u; w < GROUP_WAVES; w++)
+{{
+launch_wave(wave.x, w);
+}}
+uint live = GROUP_WAVES;
+[fastopt] while (live != 0u)
+{{
+live = 0u;
+[fastopt] for (uint v = 0u; v < GROUP_WAVES; v++)
+{{
+wave_base = (wave.x * GROUP_WAVES + v) * WAVE_DWORDS;
+if (ld(STATUS) == RUNNING)
+{{
+run();
+}}
+{release}}}
+}}
+[fastopt] for (uint e = 0u; e < GROUP_WAVES; e++)
+{{
+wave_base = (wave.x * GROUP_WAVES + e) * WAVE_DWORDS;
+if (ld(STATUS) != ENDED)
+{{
+count_stop();
+}}
+}}
+}}
+"
+        );
+        text
     }
 }
 

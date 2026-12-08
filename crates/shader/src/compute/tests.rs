@@ -1,9 +1,10 @@
 use super::*;
 use crate::{lower, lower_lane, Launch, Stop, COMPUTE_REGIONS};
+use anaconda_rdna::{decode_wave, Wave};
 use anaconda_wave::memory::ADD_TID;
 use anaconda_wave::memory::{DESCRIPTOR, NOT_GIVEN, OOB_MODE, STRADDLES, SWIZZLED};
 use anaconda_wave::store::{ATOMIC_RETURN, READ_ONLY, SHARED_BARRIER};
-use anaconda_wave::{Error, Refusal};
+use anaconda_wave::{Error, Refusal, Wave64};
 
 /// `s_endpgm`.
 const ENDPGM: u32 = 0xbf81_0000;
@@ -188,13 +189,116 @@ fn each_atomic_runs_its_own_function_once_and_returns_with_glc() {
 }
 
 #[test]
-fn a_compute_program_stops_at_a_barrier_and_the_others_go_on() {
+fn a_compute_programs_barrier_pauses_the_wave_and_the_others_go_on() {
     let program = [BARRIER, ENDPGM];
-    assert_eq!(
-        refusals(&lower_compute(&program, STEP_LIMIT)),
-        [SHARED_BARRIER]
-    );
+    let compute = lower_compute(&program, STEP_LIMIT);
+    assert!(refusals(&compute).is_empty(), "no SHARED_BARRIER");
+    assert!(compute.shares_group() && !compute.lds_assumed());
+    assert!(own_text(&compute).contains("go = 1u;\nstop = AT_BARRIER;\n"));
+    assert!(compute
+        .program
+        .contains("uint pc = ld(AT);\nuint steps = ld(STEPS);\n"));
     assert!(refusals(&lower(&program, STEP_LIMIT)).is_empty());
+    // A wave not of a group stops there, as the interpreter's does.
+    assert_eq!(
+        Wave64::writable_refusal(&decode_wave(&program, 0, Wave::Wave64).unwrap().0),
+        Some(SHARED_BARRIER)
+    );
+}
+
+/// `ds_write_b32 v1, v0`, then `ds_read2_b32 v[2:3], v1 offset1:1`.
+const LDS_WRITE_READ2: [u32; 4] = [0xd834_0000, 0x0000_0001, 0xd8dc_0100, 0x0200_0001];
+/// `ds_write2_b32 v1, v0, v0 offset0:1 offset1:1`: refused whatever the
+/// wave holds.
+const LDS_SAME_OFFSETS: [u32; 2] = [0xd838_0101, 0x0000_0001];
+
+#[test]
+fn an_lds_program_declares_its_groupshared_lds_once_and_counts_the_size_assumed() {
+    let lowered = lower_compute(&program(&LDS_WRITE_READ2), STEP_LIMIT);
+    let text = own_text(&lowered);
+    assert_eq!(text.matches("groupshared uint lds[LDS_DWORDS];").count(), 1);
+    let dwords = LDS_ASSUMED_BYTES / 4;
+    assert!(text.contains(&format!("static const uint LDS_DWORDS = {dwords}u;")));
+    assert!(lowered.lds_assumed() && lowered.shares_group());
+    assert_eq!(lowered.approximations(), ["ds_write_b32"], "the lane order");
+    // Its place refusals are the interpreter's, in its order: a write's
+    // two, then a read's three.
+    use anaconda_wave::lds::{PAST_SIZE, UNALIGNED, UNWRITTEN};
+    let places = [UNALIGNED, PAST_SIZE, UNALIGNED, PAST_SIZE, UNWRITTEN];
+    assert_eq!(refusals(&lowered), places);
+    let shared = lower_compute_shared(&program(&LDS_WRITE_READ2), STEP_LIMIT);
+    assert_eq!(refusals(&shared), places);
+    // A program of neither runs as it always did.
+    let plain = lower_compute(&program(&STORE_X2), STEP_LIMIT);
+    assert!(!plain.shares_group() && !plain.lds_assumed());
+    assert!(!plain.program.contains("groupshared"));
+    // The wave form, of no group, stops at LDS by name.
+    let wave = lower(&program(&LDS_WRITE_READ2), STEP_LIMIT);
+    assert_eq!(
+        refusals(&wave),
+        [Refusal::Opcode],
+        "the first stops every wave"
+    );
+    assert!(!wave.program.contains("groupshared"));
+}
+
+#[test]
+fn an_lds_access_refused_whatever_the_wave_holds_stops_every_wave() {
+    let lowered = lower_compute(&program(&LDS_SAME_OFFSETS), STEP_LIMIT);
+    assert_eq!(refusals(&lowered), [anaconda_wave::lds::SAME_OFFSETS]);
+    assert!(!lowered.lds_assumed(), "nothing lowered on the LDS");
+}
+
+#[test]
+fn a_compute_entry_without_lds_or_barrier_is_what_it_was() {
+    // A store, an atomic, a gather and v0 named: their entries for a
+    // partial and a whole wave, pinned as they were before groups
+    // (§12.4 step 35).
+    let programs = [
+        program(&STORE_X2),
+        program(&ADD_GLC),
+        program(&GATHER_L),
+        vec![0x7e18_0500, ENDPGM],
+    ];
+    let mut all = String::new();
+    for program in &programs {
+        let lowered = lower_compute(program, STEP_LIMIT);
+        for threads in [17, GROUP_THREADS] {
+            all += &lowered.compute_waves(threads).unwrap();
+        }
+    }
+    assert_eq!(crate::tests::digest(&all), PINNED_ENTRIES, "{all}");
+}
+
+/// [`a_compute_entry_without_lds_or_barrier_is_what_it_was`]'s digest.
+const PINNED_ENTRIES: u64 = 3_233_267_243_535_210_579;
+
+#[test]
+fn a_group_entry_launches_each_wave_and_runs_them_from_barrier_to_barrier() {
+    let barrier = lower_compute(&[0x7e18_0500, BARRIER, ENDPGM], STEP_LIMIT);
+    let hlsl = barrier.compute_waves(GROUP_THREADS + 3).unwrap();
+    for line in [
+        "static const uint GROUP_WAVES = 2u;",
+        "static const uint LAUNCH_EXEC_LOW = 7u;",
+        "static const uint LAUNCH_EXEC_HIGH = 0u;",
+        "st(EXEC, last ? LAUNCH_EXEC_LOW : WHOLE_EXEC);",
+        "st(group_sgpr, launch[LAUNCH_FIRST_GROUP] + group_x);",
+        "+ lane, w * LANES + lane);",
+        "if (ld(STATUS) == AT_BARRIER)",
+        "count_stop();",
+    ] {
+        assert!(hlsl.contains(line), "{line}\n{hlsl}");
+    }
+    assert!(!hlsl.contains("lds_written[b] = 0u;"), "no LDS to clear");
+    // A program of neither in a group of two waves runs each once.
+    let plain = lower_compute(&[ENDPGM], STEP_LIMIT);
+    let two = plain.compute_waves(GROUP_THREADS + 1).unwrap();
+    assert!(two.contains("launch_wave(wave.x, w);"));
+    assert!(!two.contains("AT_BARRIER"));
+    // An LDS program's entry clears the written bits first.
+    let lds = lower_compute(&program(&LDS_WRITE_READ2), STEP_LIMIT);
+    let one = lds.compute_waves(1).unwrap();
+    assert!(one.contains("lds_written[b] = 0u;") && one.contains("GROUP_WAVES = 1u;"));
 }
 
 #[test]
@@ -249,7 +353,7 @@ fn the_compute_entry_launches_a_partial_groups_lanes_only() {
         [((1u32 << 17) - 1).to_string(), "0".into()]
     );
     assert_eq!(exec_constants(33), [u32::MAX.to_string(), "1".to_string()]);
-    for threads in [0, GROUP_THREADS + 1] {
+    for threads in [0, COMPUTE_GROUP_WAVES * GROUP_THREADS + 1] {
         assert_eq!(
             lowered.compute_waves(threads),
             Err(DrawError::GroupThreads(threads))

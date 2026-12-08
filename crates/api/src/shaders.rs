@@ -2713,8 +2713,10 @@ pub(crate) mod tests {
             table_slots: Vec::new(),
             program: vec![1, 2],
             wave_dwords: 9,
+            waves_a_group: 1,
             depth_assumed: false,
             past_bound_zero: false,
+            lds_assumed: false,
         };
         let mut entries = COMPUTE_ENTRIES.lock().unwrap();
         entries.insert(PROGRAM, entry);
@@ -2744,8 +2746,10 @@ pub(crate) mod tests {
             table_slots: Vec::new(),
             program: vec![0; dwords],
             wave_dwords: 1,
+            waves_a_group: 1,
             depth_assumed: false,
             past_bound_zero: false,
+            lds_assumed: false,
         };
         let mut entries = ComputeEntries::new();
         assert_eq!(entries.left(), (0, 0, 0));

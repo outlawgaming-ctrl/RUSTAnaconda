@@ -1055,9 +1055,11 @@ pub struct ComputeEntry {
     /// can lift (`anaconda_memory::list::resolve::with_non_buffer_slots`).
     pub program: Vec<u32>,
     /// Dwords of one wave's state in the `waves` buffer
-    /// ([`Layout::wave_dwords`](crate::Layout::wave_dwords)): one wave a
-    /// group.
+    /// ([`Layout::wave_dwords`](crate::Layout::wave_dwords)).
     pub wave_dwords: usize,
+    /// The waves of a group: its `waves` buffer holds as many states a
+    /// group (§12.4 step 35).
+    pub waves_a_group: usize,
     /// Whether the program gathers from an assumed depth pyramid
     /// ([`Lowered::depth_assumed`]): each made dispatch of it counts
     /// `Hatch::DepthPyramidAssumed`.
@@ -1066,6 +1068,10 @@ pub struct ComputeEntry {
     /// dwords wholly past the bound read 0 ([`Lowered::past_bound_zero`]):
     /// each made dispatch of it counts `Hatch::ScalarLoadPastBoundZero`.
     pub past_bound_zero: bool,
+    /// Whether the program's LDS is of the assumed size
+    /// ([`Lowered::lds_assumed`]): each made dispatch of it counts
+    /// `Hatch::LdsSizeAssumed`.
+    pub lds_assumed: bool,
 }
 
 /// Why a compute program has no [`ComputeEntry`]: the two ways replay
@@ -1076,8 +1082,8 @@ pub enum ComputeNotMade {
     /// Its container, threads a group or launch SGPR rows are not read as
     /// the plan reads them, or its lowering has no compute entry.
     Undescribed(String),
-    /// Its groups are more than one wave, or a wave reaches a barrier or
-    /// LDS: the group form is plan step C8.
+    /// Its groups are more waves than a compute entry runs together
+    /// ([`COMPUTE_GROUP_WAVES`](crate::COMPUTE_GROUP_WAVES)).
     GroupShared(String),
 }
 
@@ -1090,54 +1096,16 @@ impl fmt::Display for ComputeNotMade {
     }
 }
 
-/// The mnemonics of the LDS instructions start with this; the three that
-/// move data between lanes without LDS memory run, so only the others
-/// stop.
-const LDS_PREFIX: &str = "ds_";
-
-/// The instruction of a stop in `stops` that shares memory between the
-/// waves of a group: a barrier in a wave that writes memory
-/// ([`anaconda_wave::store::SHARED_BARRIER`]), or an LDS access.
-// shortcut: only each path's first stop is in the table, so a barrier or LDS
-// access behind another stop is not named here; it still stops the wave
-// when reached, as neither is lowered. Survey the program when one is seen.
-/// The one `ds_` instruction that touches no LDS memory.
-const LDS_NOP: &str = "ds_nop";
-
-fn group_shared_stop(stops: &[Stop]) -> Option<&str> {
-    fn shared(error: &anaconda_wave::Error) -> Option<&str> {
-        use anaconda_wave::{Error, Refusal};
-        match error {
-            Error::Refused {
-                instruction,
-                refusal,
-                ..
-            } => {
-                let lds = *refusal == Refusal::Opcode
-                    && instruction.starts_with(LDS_PREFIX)
-                    && instruction != LDS_NOP;
-                let barrier = *refusal == anaconda_wave::store::SHARED_BARRIER;
-                (lds || barrier).then_some(instruction.as_str())
-            }
-            Error::InRun { error, .. } => shared(error),
-            _ => None,
-        }
-    }
-    stops.iter().find_map(|stop| match stop {
-        Stop::Program(error) => shared(error),
-        _ => None,
-    })
-}
-
 /// The compute entry of a compute pipeline's `container` (compute replay
 /// plan C3), or why it is not made, refused in this order: the container
 /// not read, its threads a group not read ([`group_threads`]), more than
-/// one wave a group (group shared), a group not of one dimension in x
-/// (1 to 64 threads, the lanes past them left out of EXEC), a
-/// wave that reaches a barrier or LDS (group shared), the launch SGPR rows
-/// not read, the group's SGPR past the SGPRs, then the lowering's own
-/// refusal of the entry. The program is lowered given writable memory
-/// ([`crate::lower_compute`]).
+/// [`COMPUTE_GROUP_WAVES`](crate::COMPUTE_GROUP_WAVES) waves a group
+/// (group shared), a group not of one dimension in x (the lanes past its
+/// threads left out of EXEC), the launch SGPR rows not read, the group's
+/// SGPR past the SGPRs, then the lowering's own refusal of the entry. The
+/// program is lowered given writable memory ([`crate::lower_compute`]),
+/// as a compute group's waves, which share an LDS and wait at barriers
+/// (docs/shader-draw-form.md §12.4 step 35).
 ///
 /// The hardware stage is not checked: the pipeline is made by the compute
 /// description form. The launch SGPR rows are read from s4
@@ -1145,6 +1113,7 @@ fn group_shared_stop(stops: &[Stop]) -> Option<&str> {
 /// code shows: the rows end at the user SGPR count, the group's number is
 /// in the SGPR after them and the thread's number in its group in v0.
 pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
+    use crate::COMPUTE_GROUP_WAVES;
     use anaconda_wave::compute::GROUP_THREADS;
     let undescribed = ComputeNotMade::Undescribed;
     let shader = read(container).map_err(|e| undescribed(format!("not read: {e}")))?;
@@ -1153,9 +1122,11 @@ pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
     let total = threads
         .iter()
         .try_fold(1u64, |total, &n| total.checked_mul(u64::from(n)));
-    if total.map_or(true, |total| total > GROUP_THREADS as u64) {
+    if total.map_or(true, |total| {
+        total > (COMPUTE_GROUP_WAVES * GROUP_THREADS) as u64
+    }) {
         return Err(ComputeNotMade::GroupShared(format!(
-            "{threads:?} threads a group, more than one wave"
+            "{threads:?} threads a group, more than {COMPUTE_GROUP_WAVES} waves"
         )));
     }
     let [x, y, z] = threads;
@@ -1165,11 +1136,6 @@ pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
         )));
     }
     let lowered = crate::lower_compute(&shader.program, REPORT_STEP_LIMIT);
-    if let Some(instruction) = group_shared_stop(lowered.stops()) {
-        return Err(ComputeNotMade::GroupShared(format!(
-            "a wave reaches {instruction}"
-        )));
-    }
     let launch = shader
         .evidence
         .compute_launch_sgprs()
@@ -1186,7 +1152,7 @@ pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
         )));
     }
     let hlsl = lowered
-        // At most GROUP_THREADS, checked above, so it fits.
+        // At most COMPUTE_GROUP_WAVES waves, checked above, so it fits.
         .compute_waves(x as usize)
         .map_err(|e| undescribed(format!("not made: {e}")))?;
     Ok(ComputeEntry {
@@ -1196,8 +1162,10 @@ pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
         launch,
         table_slots,
         wave_dwords: lowered.layout.wave_dwords(),
+        waves_a_group: (x as usize).div_ceil(GROUP_THREADS),
         depth_assumed: lowered.depth_assumed(),
         past_bound_zero: lowered.past_bound_zero(),
+        lds_assumed: lowered.lds_assumed(),
         program: shader.program,
     })
 }
@@ -1266,8 +1234,9 @@ const LAUNCH_RUNS_SAID: usize = 8;
 /// launch, whether its entry is made or not (compute replay plan E, D):
 /// its threads a group, its user SGPRs, its user-SGPR rows counted by
 /// kind, and the launch SGPRs they fill (the first [`LAUNCH_RUNS_SAID`]
-/// runs) with the group's SGPR, or why they are not taken. The raw rows
-/// are [`compute_rows_line`]'s.
+/// runs) with the group's SGPR, or why they are not taken, then the
+/// `PSV0` runtime info past the threads, if any ([`psv0_past_threads`]).
+/// The raw rows are [`compute_rows_line`]'s.
 pub fn compute_launch_line(container: &[u8]) -> String {
     let shader = match read(container) {
         Ok(shader) => shader,
@@ -1312,7 +1281,27 @@ pub fn compute_launch_line(container: &[u8]) -> String {
         }
         Err(why) => format!("launch not taken: {why}"),
     };
-    format!("threads a group {threads}, user SGPRs {user_sgprs}, rows {rows}, {launch}")
+    let past = psv0_past_threads(evidence).map_or(String::new(), |dwords| {
+        format!(", PSV0 info past the threads {dwords}")
+    });
+    format!("threads a group {threads}, user SGPRs {user_sgprs}, rows {rows}, {launch}{past}")
+}
+
+/// The dwords of the `PSV0` part's runtime info after the threads a
+/// group, in hex, when it holds any: where a compute program's LDS size
+/// may be given, logged until one is found (docs/shader-draw-form.md
+/// §12.4 step 35, the evidence step L0). The whole part and the stage
+/// record are [`evidence_line`]'s.
+fn psv0_past_threads(evidence: &Evidence) -> Option<String> {
+    let Ok(Some(psv0)) = &evidence.psv0 else {
+        return None;
+    };
+    let size = psv0.get(..PSV0_INFO_SIZE_BYTES).map(padded_dword)? as usize;
+    let info = psv0.get(PSV0_INFO_SIZE_BYTES..PSV0_INFO_SIZE_BYTES + size)?;
+    let past = info
+        .get(PSV0_INFO_WITH_THREADS..)
+        .filter(|past| !past.is_empty())?;
+    Some(hex_dwords(past))
 }
 
 /// What the compute program `container`'s code says of a refused

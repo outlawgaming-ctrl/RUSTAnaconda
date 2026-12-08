@@ -149,6 +149,10 @@ impl Status {
     /// Every counter the shader sets has a case, so this is never stored
     /// either.
     pub(crate) const NO_CASE: u32 = u32::MAX - 3;
+    /// A wave of a compute group ran `s_barrier` and waits for its
+    /// group's other waves (§12.4 step 35): the compute group entry runs
+    /// it on, so this is never left once the entry ends.
+    pub(crate) const AT_BARRIER: u32 = u32::MAX - 4;
 }
 
 /// The launch block's tail (docs/shader-draw-form.md §9.6), after its

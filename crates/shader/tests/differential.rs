@@ -238,8 +238,7 @@ fn the_writing_programs_lower_as_compute_programs_and_reach_each_outcome() {
 
 #[test]
 fn a_compute_pass_writes_each_groups_bytes_in_lane_order() {
-    use anaconda_wave::store::SHARED_BARRIER;
-    use corpus::compute::{interpreted, GROUPS, GROUP_BARRIER, GROUP_WRITES};
+    use corpus::compute::{interpreted, GROUPS, GROUP_STOPS, GROUP_WRITES};
     // What the WARP pass is compared with: every group ends, and its
     // 64 dwords hold each lane's number, the first four with the lanes
     // that meet there added in.
@@ -256,12 +255,48 @@ fn a_compute_pass_writes_each_groups_bytes_in_lane_order() {
             assert_eq!(dword, want, "group {group}, dword {i}");
         }
     }
-    let (stopped, _) = interpreted(GROUP_BARRIER);
+    let (stopped, _) = interpreted(GROUP_STOPS);
     for (_, _, ended) in stopped {
         assert!(
-            matches!(ended, Err(Error::Refused { refusal, .. }) if refusal == SHARED_BARRIER),
+            matches!(ended, Err(Error::Refused { refusal, .. }) if refusal == Refusal::Opcode),
             "{ended:?}"
         );
+    }
+}
+
+#[test]
+fn a_group_pass_shares_its_lds_across_its_waves_from_barrier_to_barrier() {
+    use anaconda_wave::lds::UNWRITTEN;
+    use corpus::compute::{interpreted_groups, GROUPS, GROUP_EXCHANGE, GROUP_FLAGS};
+    // What the WARP group passes are compared with (§12.4 step 35).
+    let unwritten = |ended: &Result<u64, Error>| matches!(ended, Err(Error::Refused { refusal, .. }) if *refusal == UNWRITTEN);
+    // Two waves: each thread reads its partner's number; wave 1 stores
+    // last, so each group's dword `l` holds thread `l`'s number.
+    let (waves, memory) = interpreted_groups(GROUP_EXCHANGE, 2 * LANES, corpus::STEP_LIMIT);
+    assert_eq!(waves.len(), 2 * GROUPS as usize);
+    for (n, (_, ran, ended)) in waves.iter().enumerate() {
+        assert!(ended.is_ok(), "wave {n}: {ended:?}");
+        for lane in 0..LANES {
+            let thread = (n % 2) * LANES + lane;
+            assert_eq!(ran.vgpr(3, lane), (thread ^ LANES) as u32, "wave {n}");
+        }
+    }
+    for group in 0..GROUPS as usize {
+        let dwords = &memory.dwords[group * LANES..(group + 1) * LANES];
+        assert!(dwords.iter().enumerate().all(|(l, d)| *d == l as u32));
+    }
+    // One wave: every partner unwritten. A partial third wave: its own.
+    let (alone, _) = interpreted_groups(GROUP_EXCHANGE, LANES, corpus::STEP_LIMIT);
+    assert!(alone.iter().all(|(_, _, ended)| unwritten(ended)));
+    let (three, _) = interpreted_groups(GROUP_EXCHANGE, 2 * LANES + 9, corpus::STEP_LIMIT);
+    for (n, (_, _, ended)) in three.iter().enumerate() {
+        assert_eq!(unwritten(ended), n % 3 == 2, "wave {n}: {ended:?}");
+    }
+    // The flag pattern: every thread reads the union of its group's bits.
+    let (flags, _) = interpreted_groups(GROUP_FLAGS, LANES + 8, corpus::STEP_LIMIT);
+    for (_, ran, ended) in &flags {
+        assert!(ended.is_ok(), "{ended:?}");
+        assert_eq!(ran.vgpr(7, 0), 0x1f);
     }
 }
 

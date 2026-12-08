@@ -69,8 +69,8 @@ pub use anaconda_wave::export::ColourFormat;
 pub use anaconda_wave::image::ImageSite;
 pub use anaconda_wave::mesh::GROUP_WAVES;
 pub use compute::{
-    lower_compute, lower_compute_shared, COMPUTE_STOPS, WRITABLE_MEMORY1_REGISTER,
-    WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER,
+    lower_compute, lower_compute_shared, COMPUTE_GROUP_WAVES, COMPUTE_STOPS, LDS_ASSUMED_BYTES,
+    WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER,
 };
 pub use draw::{
     draw_stop_names, fourth_barycentrics, rectangle, triangle, ColourTarget, DrawError, DrawStop,
@@ -251,6 +251,14 @@ pub struct Lowered {
     /// Whether a scalar load through a descriptor was lowered, which
     /// reads 0 for a dword wholly past the bound.
     past_bound_zero: bool,
+    /// Whether the program's LDS instructions were lowered, on an LDS of
+    /// the assumed size ([`compute::LDS_ASSUMED_BYTES`]).
+    lds: bool,
+    /// Whether an `s_barrier` was lowered as a pause for the group.
+    barrier: bool,
+    /// Whether the waves share a group: an LDS instruction or a barrier
+    /// was lowered, so the compute entry runs a group's waves together.
+    shares_group: bool,
     step_limit: u32,
 }
 
@@ -464,6 +472,14 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     program += &shaped.tables;
     program += &shaped.functions;
     program += &float_unit;
+    let shares_group = emitter.lds || emitter.barrier;
+    program += RUN_HEAD;
+    // A group's wave runs on from where it paused at a barrier.
+    program += if shares_group {
+        RUN_FROM_STATE
+    } else {
+        RUN_FROM_START
+    };
     program += RUN_START;
     program += &shaped.dispatch;
     program += "}\n";
@@ -486,6 +502,9 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         writable: emitter.writable,
         depth_assumed: emitter.gathers,
         past_bound_zero: emitter.past_bound_zero,
+        lds: emitter.lds,
+        barrier: emitter.barrier,
+        shares_group,
         step_limit,
     }
 }
@@ -632,12 +651,7 @@ run();
 /// The loop is marked `[fastopt]`, which keeps FXC from unrolling it. With
 /// `[loop]`, FXC refuses the `v_cmpx` then `exp` program ("can't unroll
 /// loops marked with loop attribute").
-const RUN_START: &str = "
-void run()
-{
-uint pc = 0u;
-uint steps = 0u;
-uint stop = RUNNING;
+const RUN_START: &str = "uint stop = RUNNING;
 [fastopt] while (stop == RUNNING)
 {
 if (steps == STEP_LIMIT)
@@ -706,6 +720,22 @@ uint value = 0u;
     text += "default:\nbreak;\n}\nfloat_out[lane] = value;\nfloat_why[lane] = why;\n}\n}\nfloat_lanes = uint2(0u, 0u);\nfloat_given = true;\n}\n";
     (state, text)
 }
+
+/// What [`RUN_START`] follows: the function's head, then its program
+/// counter and step count, [`RUN_FROM_START`] or [`RUN_FROM_STATE`].
+const RUN_HEAD: &str = "
+void run()
+{
+";
+/// A wave run once, from dword 0.
+const RUN_FROM_START: &str = "uint pc = 0u;
+uint steps = 0u;
+";
+/// A group's wave, run on from where it paused (§12.4 step 35): its
+/// state's place and steps, both 0 at its launch.
+const RUN_FROM_STATE: &str = "uint pc = ld(AT);
+uint steps = ld(STEPS);
+";
 
 /// The run after the last case and the float step: how it ended, for
 /// [`Lowered::outcome`].
@@ -814,6 +844,21 @@ impl Lowered {
         self.past_bound_zero
     }
 
+    /// Whether the program's LDS instructions were lowered on an LDS of
+    /// the assumed size ([`compute::LDS_ASSUMED_BYTES`]): each made
+    /// dispatch of such a program counts `Hatch::LdsSizeAssumed`.
+    pub fn lds_assumed(&self) -> bool {
+        self.lds
+    }
+
+    /// Whether the waves of a group share an LDS or wait at a barrier
+    /// (§12.4 step 35), so that the compute entry runs each group's waves
+    /// together, one after another from barrier to barrier
+    /// ([`compute_waves`](Lowered::compute_waves)).
+    pub fn shares_group(&self) -> bool {
+        self.shares_group
+    }
+
     /// The mnemonic of each instruction lowered whose result is not
     /// established: one that rounds, on the assumption that the console
     /// rounds to nearest even, or a reciprocal or root, which runs as a
@@ -870,7 +915,7 @@ impl Lowered {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use anaconda_wave::Wave64;
 
@@ -1391,7 +1436,7 @@ mod tests {
     ];
 
     /// FNV-1a of `text`: a digest that does not change with the toolchain.
-    fn digest(text: &str) -> u64 {
+    pub(crate) fn digest(text: &str) -> u64 {
         const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
         const PRIME: u64 = 0x0000_0100_0000_01b3;
         text.bytes().fold(OFFSET, |hash, byte| {
