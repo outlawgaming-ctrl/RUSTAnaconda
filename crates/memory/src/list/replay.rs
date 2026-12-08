@@ -583,6 +583,16 @@ pub fn passed_log_mark(before: u64, after: u64) -> bool {
             || after / LATE_LOG_STEP > before / LATE_LOG_STEP)
 }
 
+/// The run's indirect dispatches whose count read 0, by kind, as the
+/// draws' totals line ends with them (docs/shader-draw-form.md §12.4 step
+/// 49): `empty` is all of them, `mesh` the mesh ones among them.
+pub fn indirect_empty_said(empty: u64, mesh: u64) -> String {
+    format!(
+        "; indirect empty: mesh {mesh}, compute {}",
+        empty.saturating_sub(mesh)
+    )
+}
+
 /// What one execute did with its lists' draws, clears and dispatches.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Executed {
@@ -702,6 +712,17 @@ pub struct Executed {
     /// reads would draw (docs/shader-draw-form.md §12.4 step 25). Kept
     /// after a host failure: it describes the recorded state.
     pub mesh_indirect_pipelines: Tally,
+    /// The indirect mesh dispatches of [`Self::indirect_empty`], assumed
+    /// or not: the rest are compute ones (docs/shader-draw-form.md §12.4
+    /// step 49). Kept after a host failure: the host made nothing for them.
+    pub mesh_indirect_empty: u64,
+    /// Direct mesh dispatches not made, by reason: the ones
+    /// [`Self::draws_refused`] counts among every kind of draw
+    /// (docs/shader-draw-form.md §12.4 step 49).
+    pub mesh_direct_refused: Tally,
+    /// Indirect mesh dispatches not made, by reason, as
+    /// [`Self::mesh_direct_refused`].
+    pub mesh_indirect_refused: Tally,
 }
 
 impl Executed {
@@ -742,6 +763,24 @@ impl Executed {
         }
     }
 
+    /// Counts one mesh dispatch, `indirect` or not, the host `made`, or
+    /// why not: with the draws, and its refusal with its own kind's.
+    fn count_mesh(&mut self, indirect: bool, made: Result<Made, Unresolved>) {
+        if let Err(why) = made {
+            self.mesh_refused(indirect).add(why);
+        }
+        self.count_draw(made);
+    }
+
+    /// The refusals of mesh dispatches, `indirect` or direct.
+    fn mesh_refused(&mut self, indirect: bool) -> &mut Tally {
+        if indirect {
+            &mut self.mesh_indirect_refused
+        } else {
+            &mut self.mesh_direct_refused
+        }
+    }
+
     /// These counts after the host failed to submit its work or to see it
     /// finish: what it recorded is not shown to have been made (the GPU
     /// may have run some of it), so every made draw, clear and dispatch is
@@ -757,6 +796,14 @@ impl Executed {
             .add_count(Unresolved::Host, self.barriers_made);
         self.dispatches_refused
             .add_count(Unresolved::Host, self.dispatches_made);
+        // Every made mesh draw launched assumed waves; the indirect ones
+        // read their counts too.
+        self.mesh_indirect_refused
+            .add_count(Unresolved::Host, self.draws_mesh_indirect_assumed);
+        self.mesh_direct_refused.add_count(
+            Unresolved::Host,
+            self.draws_mesh_launch_assumed - self.draws_mesh_indirect_assumed,
+        );
         self.draws_made = 0;
         self.dispatches_made = 0;
         self.draws_waited = 0;
@@ -1513,6 +1560,46 @@ pub trait Host {
     /// Sees an indirect dispatch of `kind` whose count at `at` read 0, so
     /// nothing runs: a host may log it.
     fn empty_indirect(&mut self, _at: u64, _kind: IndirectKind) {}
+    /// Sees `read`, an indirect mesh dispatch whose count read an x not 0,
+    /// and what became of it: a host may log the first ones
+    /// (docs/shader-draw-form.md §12.4 step 49).
+    fn mesh_read(&mut self, _read: &MeshRead) {}
+}
+
+/// An indirect mesh dispatch whose count read an x not 0, and what became
+/// of it (docs/shader-draw-form.md §12.4 step 49): the evidence of whether
+/// any mesh dispatch reads a count it could draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MeshRead {
+    /// The title address of its counts.
+    pub at: u64,
+    /// The counts x, y and z, as read.
+    pub counts: [u32; 3],
+    /// The description of the mesh pipeline bound, `None` when none is.
+    pub description: Option<usize>,
+    /// Drawn (`true`), nothing to draw for a count of 0 in y or z
+    /// (`false`), or why it was refused.
+    pub outcome: Result<bool, Unresolved>,
+}
+
+impl fmt::Display for MeshRead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [x, y, z] = self.counts;
+        write!(
+            f,
+            "indirect mesh read at {:#x}: counts [{x}, {y}, {z}], ",
+            self.at
+        )?;
+        match self.description {
+            Some(description) => write!(f, "description {description}, ")?,
+            None => write!(f, "no mesh pipeline, ")?,
+        }
+        match self.outcome {
+            Ok(true) => write!(f, "made"),
+            Ok(false) => write!(f, "nothing to draw"),
+            Err(why) => write!(f, "refused: {why:?}"),
+        }
+    }
 }
 
 /// Which kind of indirect dispatch an argument is read for.
@@ -1631,25 +1718,32 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                     if marked =>
                 {
                     count_marked(&MARKED_REFUSED, mark.unwrap_or(0));
-                    executed.draws_refused.add(Unresolved::Marked)
+                    executed.draws_refused.add(Unresolved::Marked);
+                    let indirect = matches!(command, Command::DispatchMeshIndirect { .. });
+                    if indirect || matches!(command, Command::DispatchMesh { .. }) {
+                        executed.mesh_refused(indirect).add(Unresolved::Marked)
+                    }
                 }
                 // A mesh dispatch draws: it is counted with the draws.
                 Command::DispatchMesh { x, y, z } => {
-                    executed.count_draw(mesh_made(recording, &bound, [x, y, z], stale, host));
+                    let made = mesh_made(recording, &bound, [x, y, z], stale, host);
+                    executed.count_mesh(false, made);
                 }
                 // Made as a direct one, from the counts read in order.
                 Command::DispatchMeshIndirect { buffer, offset, .. } => {
+                    let description = mesh_pipeline(&bound).ok().map(|p| p.description);
+                    let mut seen = None;
                     let counts = indirect_counts(
                         (recording, index),
                         &MESH_INDIRECT_NAMES,
-                        mesh_pipeline(&bound).ok().map(|p| p.description),
+                        (description, &mut seen),
                         &mut stale.buffers,
                         host,
                         &mut executed,
                     );
-                    let shown = match counts {
-                        Ok(None) => None,
-                        Ok(Some(groups)) => {
+                    let outcome = counts.and_then(|counts| match counts {
+                        None => Ok(false),
+                        Some(groups) => {
                             let made =
                                 mesh_made(recording, &bound, groups, stale, host).map(|made| {
                                     Made {
@@ -1657,11 +1751,23 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                                         ..made
                                     }
                                 });
-                            executed.count_draw(made);
-                            None
+                            executed.count_mesh(true, made);
+                            made.map(|_| true)
                         }
+                    });
+                    if let Some((at, counts)) = seen.filter(|&(_, counts)| counts[0] != 0) {
+                        host.mesh_read(&MeshRead {
+                            at,
+                            counts,
+                            description,
+                            outcome,
+                        });
+                    }
+                    let shown = match counts {
+                        Ok(_) => None,
                         Err(why) => {
                             executed.draws_refused.add(why);
+                            executed.mesh_indirect_refused.add(why);
                             // A host that failed to read refused it, not its count.
                             if why != Unresolved::Host {
                                 if let Err(next) = mesh_pipeline(&bound) {
@@ -1867,7 +1973,8 @@ fn dispatch(
             Groups::Direct(groups) => Some(groups),
             Groups::Indirect { .. } => {
                 let names = &COMPUTE_INDIRECT_NAMES;
-                indirect_counts((recording, index), names, None, written, host, executed)?
+                let seen = (None, &mut None);
+                indirect_counts((recording, index), names, seen, written, host, executed)?
             }
         };
         let made = counts.map(|counts| {
@@ -2114,11 +2221,12 @@ const COMPUTE_INDIRECT_NAMES: IndirectNames = IndirectNames {
 /// `executed`. Each refusal but the host's is shown to `host`, with where
 /// the argument lies; a stale one with its first staler, and a mesh one
 /// with the description of the mesh pipeline it draws with, `mesh`. Groups in y or z are left to the
-/// direct dispatch's rule.
+/// direct dispatch's rule. The counts read, and where, are kept in
+/// `seen`, whatever became of them.
 fn indirect_counts(
     (recording, index): (&Recording, usize),
     names: &IndirectNames,
-    mesh: Option<usize>,
+    (mesh, seen): (Option<usize>, &mut Option<(u64, [u32; 3])>),
     written: &mut Written,
     host: &mut dyn Host,
     executed: &mut Executed,
@@ -2150,6 +2258,7 @@ fn indirect_counts(
             }
         }
         let counts = read.counts.ok_or(names.not_read)?;
+        *seen = Some((argument.at, counts));
         // The read goes ahead, past a writer replay did not make.
         executed.partial_writer_reads += u64::from(freshness == Freshness::Partial);
         executed.unseen_past_unknown_reads += u64::from(written.unseen_past_unknown(&argument));
@@ -2182,6 +2291,7 @@ fn empty(
     executed: &mut Executed,
 ) {
     executed.indirect_empty += 1;
+    executed.mesh_indirect_empty += u64::from(kind == IndirectKind::Mesh);
     if !after_work {
         match kind {
             IndirectKind::Mesh => executed.mesh_indirect_empty_assumed += 1,
@@ -2850,6 +2960,8 @@ mod tests {
         indirect_refusals: Vec<(Option<u64>, Unresolved)>,
         /// Each indirect dispatch shown with a count of 0.
         empties: Vec<(u64, IndirectKind)>,
+        /// Each indirect mesh dispatch shown with an x not 0.
+        mesh_reads: Vec<MeshRead>,
         /// The log slots of indirect mesh dispatches it took, as the
         /// d3d12 replayer takes them.
         mesh_slots: FirstMeshIndirects,
@@ -2956,6 +3068,10 @@ mod tests {
 
         fn empty_indirect(&mut self, at: u64, kind: IndirectKind) {
             self.empties.push((at, kind));
+        }
+
+        fn mesh_read(&mut self, read: &MeshRead) {
+            self.mesh_reads.push(*read);
         }
 
         fn clear_depth_stencil(&mut self, clear: &DepthStencilClear) -> Result<(), Unresolved> {
@@ -4423,6 +4539,117 @@ mod tests {
         marked.push(mesh);
         let executed = replay(&[&marked], &mut Fake::default());
         assert_eq!(executed.draws_refused.of(Unresolved::Marked), 1);
+        assert_eq!(executed.mesh_direct_refused.of(Unresolved::Marked), 1);
+        assert_eq!(executed.mesh_indirect_refused.total(), 0);
+    }
+
+    #[test]
+    fn the_totals_line_says_indirect_empties_by_kind() {
+        assert_eq!(
+            indirect_empty_said(5, 2),
+            "; indirect empty: mesh 2, compute 3"
+        );
+        assert_eq!(
+            indirect_empty_said(0, 0),
+            "; indirect empty: mesh 0, compute 0"
+        );
+    }
+
+    #[test]
+    fn mesh_refusals_are_counted_apart_from_other_draws_and_by_kind() {
+        let mut r = mesh_bound();
+        // Groups in y: refused by the direct dispatch's rule.
+        r.push(Command::DispatchMesh { x: 1, y: 2, z: 1 });
+        r.push(DRAW);
+        push_indirect(&mut r, None);
+        let executed = replay(&[&r], &mut Fake::default());
+        assert_eq!(executed.draws_refused.total(), 3, "{executed:?}");
+        assert_eq!(executed.draws_refused.of(Unresolved::MeshPipeline), 1);
+        let direct = executed.mesh_direct_refused;
+        assert_eq!((direct.total(), direct.of(Unresolved::MeshGroups)), (1, 1));
+        let indirect = executed.mesh_indirect_refused;
+        assert_eq!(
+            (indirect.total(), indirect.of(Unresolved::MeshIndirect)),
+            (1, 1)
+        );
+        // A marked indirect one is the indirect kind's.
+        let mut marked = Recording::new();
+        marked.mark(129);
+        marked.push(MESH_INDIRECT);
+        let executed = replay(&[&marked], &mut Fake::default());
+        assert_eq!(executed.mesh_indirect_refused.of(Unresolved::Marked), 1);
+        assert_eq!(executed.mesh_direct_refused.total(), 0);
+    }
+
+    #[test]
+    fn made_mesh_draws_a_host_failure_refuses_are_counted_by_kind() {
+        let mut r = mesh_bound();
+        r.push(Command::DispatchMesh { x: 2, y: 1, z: 1 });
+        push_indirect(&mut r, Some(Writer::Cpu));
+        let executed = replay(&[&r], &mut holding([3, 1, 1]));
+        assert_eq!(executed.draws_made, 2, "{executed:?}");
+        assert_eq!(executed.mesh_direct_refused.total(), 0);
+        let failed = executed.host_failed();
+        assert_eq!(failed.mesh_direct_refused.of(Unresolved::Host), 1);
+        assert_eq!(failed.mesh_indirect_refused.of(Unresolved::Host), 1);
+    }
+
+    #[test]
+    fn only_mesh_counts_with_an_x_are_shown_read_with_their_outcome() {
+        let shown = |counts: [u32; 3], writer: Option<Writer>| {
+            let mut r = mesh_bound();
+            push_indirect(&mut r, writer);
+            let mut host = holding(counts);
+            replay(&[&r], &mut host);
+            host.mesh_reads
+        };
+        let read = |counts, outcome| MeshRead {
+            at: MESH_AT,
+            counts,
+            description: Some(DESCRIPTION),
+            outcome,
+        };
+        let cpu = Some(Writer::Cpu);
+        assert!(shown([0, 1, 1], cpu).is_empty(), "a cleared count");
+        assert!(shown([0, 0, 0], cpu).is_empty());
+        assert!(shown([4, 1, 1], None).is_empty(), "not read");
+        assert_eq!(shown([4, 1, 1], cpu), [read([4, 1, 1], Ok(true))]);
+        assert_eq!(shown([4, 0, 1], cpu), [read([4, 0, 1], Ok(false))]);
+        let past = [DISPATCH_GROUPS_MAX + 1, 1, 1];
+        let refused = Err(Unresolved::MeshIndirectRange);
+        assert_eq!(shown(past, cpu), [read(past, refused)]);
+        let groups = Err(Unresolved::MeshGroups);
+        assert_eq!(shown([4, 2, 1], cpu), [read([4, 2, 1], groups)]);
+    }
+
+    #[test]
+    fn a_mesh_read_says_where_what_under_which_description_and_what_became_of_it() {
+        let read = MeshRead {
+            at: 0x1040,
+            counts: [4, 1, 1],
+            description: Some(7),
+            outcome: Ok(true),
+        };
+        assert_eq!(
+            read.to_string(),
+            "indirect mesh read at 0x1040: counts [4, 1, 1], description 7, made"
+        );
+        let none = MeshRead {
+            description: None,
+            outcome: Ok(false),
+            ..read
+        };
+        assert!(none
+            .to_string()
+            .ends_with("no mesh pipeline, nothing to draw"));
+        let refused = MeshRead {
+            outcome: Err(Unresolved::Barrier),
+            ..read
+        };
+        assert!(
+            refused.to_string().ends_with("refused: Barrier"),
+            "{refused}"
+        );
     }
 
     /// The mesh pipeline of description `description`, of the
@@ -5639,6 +5866,7 @@ mod tests {
         );
         assert_eq!(executed.dispatches_indirect_empty_assumed, 0);
         assert_eq!(executed.host_failed().mesh_indirect_empty_assumed, 1);
+        assert_eq!(executed.host_failed().mesh_indirect_empty, 1);
         let mut compute_list = Recording::new();
         compute_list.push(compute(2));
         push_compute_indirect(&mut compute_list, Writer::Cpu);
@@ -5647,6 +5875,11 @@ mod tests {
         assert_eq!(host.empties, [(COMPUTE_AT, IndirectKind::Compute)]);
         assert_eq!(executed.dispatches_indirect_empty_assumed, 1);
         assert_eq!(executed.mesh_indirect_empty_assumed, 0);
+        assert_eq!(
+            (executed.indirect_empty, executed.mesh_indirect_empty),
+            (1, 0),
+            "a compute 0 is not a mesh one"
+        );
         // A fresh 0 is the replayed GPU's: shown, not assumed.
         let r = written_then_dispatched(compute(1));
         let mut host = making([0, 1, 1]);
