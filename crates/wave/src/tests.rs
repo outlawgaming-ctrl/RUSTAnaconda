@@ -17,9 +17,10 @@ use crate::launch::{
 use crate::memory::{
     widened, Memory, ADD_TID, ADD_TID_ENABLE, DESCRIPTOR, DWORD_BYTES, ELEMENT_STRADDLES, FORMAT,
     FORMAT_SHIFT, HALF_NAN, LOAD_POINTER, NOT_GIVEN, NO_BOUND, OOB_MODE, OOB_SELECT_BITS,
-    OOB_SELECT_SHIFT, RAW_BOUNDED, RAW_DWORDS, SELECT, SELECTS_ONE, SELECT_BITS, SELECT_MASK,
-    SELECT_ONE, SELECT_X, SELECT_ZERO, SOFFSET_RANGE, STORE_VALUE, STRADDLES, STRIDE_SHIFT,
-    SWIZZLED, SWIZZLE_ENABLE, TYPED_FIELDS, TYPED_FORMATS, TYPE_BITS, UNALIGNED,
+    OOB_SELECT_SHIFT, RAW_BOUNDED, RAW_DWORDS, SCALAR_PAST_BOUND, SCALAR_UNALIGNED, SELECT,
+    SELECTS_ONE, SELECT_BITS, SELECT_MASK, SELECT_ONE, SELECT_X, SELECT_ZERO, SOFFSET_RANGE,
+    STORE_VALUE, STRADDLES, STRIDE_SHIFT, SWIZZLED, SWIZZLE_ENABLE, TYPED_FIELDS, TYPED_FORMATS,
+    TYPE_BITS, UNALIGNED,
 };
 use crate::mesh::{MESSAGE, SECOND_ALLOC};
 use crate::scalar::{
@@ -1590,10 +1591,22 @@ fn a_bounded_descriptor_reads_within_its_bytes_and_refuses_past_them() {
         let before = snapshot(&wave);
         assert_eq!(
             refusal(run(&mut wave, &[LOAD_X4_AT_8, ENDPGM])),
-            NOT_GIVEN,
+            SCALAR_PAST_BOUND,
             "{bytes}"
         );
         assert!(snapshot(&wave) == before, "{bytes} wrote");
+    }
+    // Each dword in order, the bound before the memory: a first dword
+    // outside the memory is not given though a later one is past the
+    // bound; an unaligned base past the bound is past the bound.
+    let mut below = bounded(12);
+    below.sgprs[0] = (MEMORY_BASE as u32).wrapping_sub(0x200);
+    let mut unaligned = bounded(0);
+    unaligned.sgprs[0] += 1;
+    for (mut wave, want) in [(below, NOT_GIVEN), (unaligned, SCALAR_PAST_BOUND)] {
+        let before = snapshot(&wave);
+        assert_eq!(refusal(run(&mut wave, &[LOAD_X4_AT_8, ENDPGM])), want);
+        assert!(snapshot(&wave) == before, "{want:?} wrote");
     }
     // With a stride the bound is the records times it: 2 of 16 bytes hold
     // bytes 8 to 24, 1 does not.
@@ -1681,18 +1694,13 @@ fn a_load_through_another_descriptor_or_outside_the_memory_is_refused() {
     let mut below = memory_wave();
     below.sgprs[0] = (MEMORY_BASE as u32).wrapping_sub(0x200);
     let cases = [
-        (memory_wave(), LOAD_0X400),
-        (memory_wave(), LOAD_UNALIGNED),
-        (below, LOAD_0X100),
+        (memory_wave(), LOAD_0X400, NOT_GIVEN),
+        (memory_wave(), LOAD_UNALIGNED, SCALAR_UNALIGNED),
+        (below, LOAD_0X100, NOT_GIVEN),
     ];
-    for (mut wave, line) in cases {
+    for (mut wave, line, want) in cases {
         let before = snapshot(&wave);
-        assert_eq!(
-            refusal(run(&mut wave, &[line, ENDPGM])),
-            NOT_GIVEN,
-            "{}",
-            line.0
-        );
+        assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), want, "{}", line.0);
         assert!(snapshot(&wave) == before, "{} wrote", line.0);
     }
     assert_eq!(Wave64::refusal(&decoded(LOAD_0X100)), None);

@@ -79,7 +79,11 @@
 //! to `s_load_dwordx16`). Only a canonical pointer is read: its upper 16
 //! bits clear, as the descriptor's base has them, and dword-aligned.
 //! Every dword is read before any is written, so a refused load writes
-//! nothing.
+//! nothing. A scalar load names each cause of a dword not read on its
+//! own, so that a stop says which: past its descriptor's bound
+//! ([`SCALAR_PAST_BOUND`]), at an address that is not dword-aligned
+//! ([`SCALAR_UNALIGNED`]), or in no memory the wave was given
+//! ([`NOT_GIVEN`]). Each dword is checked in order, the bound first.
 
 use crate::access::{first_sgpr, Register};
 use crate::store::LaneWrite;
@@ -164,6 +168,16 @@ pub const DESCRIPTOR: Refusal =
 /// address that is not dword-aligned.
 pub const NOT_GIVEN: Refusal =
     Refusal::Unestablished("a load from memory the wave was not given, or not dword-aligned");
+
+/// What it gives a scalar load through a descriptor of a dword that ends
+/// past the descriptor's bound. Told apart from [`NOT_GIVEN`] so that a
+/// stop says which; what the console reads there is not established.
+pub const SCALAR_PAST_BOUND: Refusal =
+    Refusal::Unestablished("a scalar load past its descriptor's bound");
+/// What it gives a scalar load from an address that is not dword-aligned:
+/// [`NOT_GIVEN`]'s other cause, told apart for a scalar load.
+pub const SCALAR_UNALIGNED: Refusal =
+    Refusal::Unestablished("a scalar load from an address that is not dword-aligned");
 
 /// What it gives an indexed load through a swizzled buffer.
 pub const SWIZZLED: Refusal = Refusal::Unestablished("an indexed load from a swizzled buffer");
@@ -1292,10 +1306,19 @@ impl Wave64 {
             },
         };
         let offset = load.offset_in(&self.sgprs);
+        // Each dword's reason by name, the bound's first, so that a stop
+        // says which (§12.4 step 29).
         let read = (0..u64::from(load.count))
             .map(|i| {
-                let address = buffer.dword_at(offset + i * DWORD_BYTES)?;
-                self.memory.dword(address).ok_or(NOT_GIVEN)
+                let address = buffer
+                    .dword_at(offset + i * DWORD_BYTES)
+                    .map_err(|_| SCALAR_PAST_BOUND)?;
+                self.memory
+                    .dword(address)
+                    .ok_or(match address % DWORD_BYTES {
+                        0 => NOT_GIVEN,
+                        _ => SCALAR_UNALIGNED,
+                    })
             })
             .collect::<Result<Vec<u32>, Refusal>>()?;
         match load.run() {
