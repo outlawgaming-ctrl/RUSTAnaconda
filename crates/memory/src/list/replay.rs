@@ -1552,8 +1552,11 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                         }
                         Err(why) => {
                             executed.draws_refused.add(why);
-                            if let Err(next) = mesh_pipeline(&bound) {
-                                executed.mesh_indirect_pipelines.add(next);
+                            // A host that failed to read refused it, not its count.
+                            if why != Unresolved::Host {
+                                if let Err(next) = mesh_pipeline(&bound) {
+                                    executed.mesh_indirect_pipelines.add(next);
+                                }
                             }
                             shown_refusal(why).then_some(why)
                         }
@@ -4463,16 +4466,30 @@ mod tests {
             ),
         ];
         for (bind, next) in binds {
-            let mut unordered = mesh_bound();
-            unordered.push(bind);
-            push_indirect(&mut unordered, Some(Writer::Copy));
+            let under = |writer| {
+                let mut r = mesh_bound();
+                r.push(bind);
+                push_indirect(&mut r, writer);
+                r
+            };
             // The host makes no dispatch, so the writer leaves it stale.
             let stale = written_then_read_under(bind);
-            for (r, why) in [
-                (unordered, Unresolved::MeshIndirectGpuWritten),
-                (stale, Unresolved::MeshIndirectStale),
+            let past = [DISPATCH_GROUPS_MAX + 1, 1, 1];
+            for (r, counts, why) in [
+                (under(None), [6, 1, 1], Unresolved::MeshIndirect),
+                (
+                    under(Some(Writer::Copy)),
+                    [6, 1, 1],
+                    Unresolved::MeshIndirectGpuWritten,
+                ),
+                (stale, [6, 1, 1], Unresolved::MeshIndirectStale),
+                (
+                    under(Some(Writer::Cpu)),
+                    past,
+                    Unresolved::MeshIndirectRange,
+                ),
             ] {
-                let executed = replay(&[&r], &mut holding([6, 1, 1]));
+                let executed = replay(&[&r], &mut holding(counts));
                 assert_eq!(executed.draws_refused.total(), 1, "{bind:?}");
                 assert_eq!(executed.draws_refused.of(why), 1, "{bind:?}");
                 let pipelines = executed.mesh_indirect_pipelines;
@@ -4494,6 +4511,13 @@ mod tests {
         push_indirect(&mut marked, Some(Writer::Copy));
         let executed = replay(&[&marked], &mut Fake::default());
         assert_eq!(executed.draws_refused.of(Unresolved::Marked), 1);
+        assert_eq!(executed.mesh_indirect_pipelines.total(), 0);
+        // One whose read the host failed is not refused for its count.
+        let mut unread = mesh_bound();
+        unread.push(Command::MeshPipeline(MeshGap::NoPixelShader));
+        push_indirect(&mut unread, Some(Writer::Cpu));
+        let executed = refuse_all(&[&unread]);
+        assert_eq!(executed.draws_refused.of(Unresolved::Host), 1);
         assert_eq!(executed.mesh_indirect_pipelines.total(), 0);
     }
 

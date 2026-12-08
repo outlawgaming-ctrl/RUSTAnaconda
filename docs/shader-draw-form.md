@@ -3290,5 +3290,6 @@ compute, and drawn from what the waves exported.
    in the fold, seen failing without one bind's clear; each gap refused
    direct and indirect; each count refusal under each bind counted again
    by its pipeline, seen failing without the tally; a marked dispatch
-   adds nothing; the line names the gap), and clippy-clean for a Windows
+   or one whose read the host failed adds nothing, seen failing without
+   the host check; the line names the gap), and clippy-clean for a Windows
    target. Not run in the game.
