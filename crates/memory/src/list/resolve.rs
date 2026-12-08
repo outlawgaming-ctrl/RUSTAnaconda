@@ -560,6 +560,26 @@ pub fn dispatch_regions<R: Clone, E>(
     Ok(given)
 }
 
+/// `buffers` split, each half in order, into those a dispatch is given
+/// regions for and those passed over with none (docs/shader-draw-form.md
+/// §12.4 step 48): a buffer whose first byte `held` puts in no held commit
+/// and whose base has a high half other than 0. With no region for it, a
+/// wave that reads or writes through the slot stops, counted, and the
+/// dispatch's writes go stale, as with a `NotBuffer` slot past the first
+/// eight (step 41); one that never does gives what the console gives. A
+/// base with a high half of 0 is kept, and refused when no region opens at
+/// it: the wave widens such an address against each given region and could
+/// be served another region's bytes. Nothing is guessed from the
+/// descriptor's shape or whether the title can read the bytes.
+pub fn without_unheld(
+    buffers: Vec<SlotBuffer>,
+    held: impl Fn(u64) -> bool,
+) -> (Vec<SlotBuffer>, Vec<SlotBuffer>) {
+    buffers
+        .into_iter()
+        .partition(|b| b.view.address >> u32::BITS == 0 || held(b.view.address))
+}
+
 /// What a dispatch wants a region of title memory for, in the evidence a
 /// dumped program's dispatch logs (docs/shader-draw-form.md §12.4 step
 /// 41): a table its launch names, the view heap, or a named slot's buffer.
@@ -3289,5 +3309,34 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+    #[test]
+    fn a_buffer_in_no_held_commit_is_passed_over_unless_its_high_half_is_0() {
+        let held = |at| open(at).is_ok();
+        let kept = slot_buffer(1, REGIONS[1].0);
+        let unheld = slot_buffer(2, 0x9_0000_0123);
+        let low = slot_buffer(3, 0x123);
+        let after = slot_buffer(4, REGIONS[2].0);
+        let (given, passed_over) = without_unheld(vec![kept, unheld, low, after], held);
+        assert_eq!(given, [kept, low, after], "order kept");
+        assert_eq!(passed_over, [unheld]);
+    }
+
+    #[test]
+    fn regions_fit_once_a_buffer_in_no_held_commit_is_passed_over() {
+        let unheld = slot_buffer(1, 0x9_0000_0123);
+        let buffers = vec![
+            slot_buffer(2, REGIONS[1].0),
+            unheld,
+            slot_buffer(3, REGIONS[2].0),
+        ];
+        assert!(matches!(regions(&buffers), Err(RegionsRefusal::Open(_))));
+        let (given, passed_over) = without_unheld(buffers, |at| open(at).is_ok());
+        assert_eq!(passed_over, [unheld]);
+        let regions = regions(&given).unwrap();
+        assert_eq!(
+            regions.iter().map(|g| g.region).collect::<Vec<_>>(),
+            REGIONS[..MOST]
+        );
     }
 }
