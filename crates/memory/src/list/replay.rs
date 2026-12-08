@@ -146,7 +146,7 @@ pub const VIEWPORT_BOUNDS_MAX: i32 = 32767;
 /// reason each:
 /// the first the decode finds, in this order, then the first the host
 /// gives.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Unresolved {
     /// A list call before it was not recorded (the draw dump names its
     /// slot): an unserved slot, or a served slot whose check failed.
@@ -1315,8 +1315,16 @@ pub trait Host {
     /// or not, by a dispatch of compute `program` (`None`: none bound, or
     /// a list call replay never saw), refused as `why` (`None`: made, and a
     /// wave of it stopped): a host may log every writer that stales a
-    /// buffer (docs/shader-draw-form.md §12.4 step 18).
+    /// buffer (docs/shader-draw-form.md §12.4 step 18). A refusal whose
+    /// writes are not known is shown to [`Host::staled_every_open`]
+    /// instead.
     fn staled(&mut self, _buffer: u64, _program: Option<usize>, _why: Option<Unresolved>) {}
+    /// Sees a dispatch of compute `program` (`None`: none bound, or a list
+    /// call replay never saw) refused as `why` with writes that are not
+    /// known ([`Writes::Unknown`]): it left every open buffer stale. A
+    /// host may log each such writer once (docs/shader-draw-form.md §12.4
+    /// step 20).
+    fn staled_every_open(&mut self, _program: Option<usize>, _why: Unresolved) {}
     /// Reads the three u32 group counts at title address `at`, on the
     /// CPU: when `after_work`, only once the work it made so far has run
     /// (compute replay plan C6). By default it reads nothing and refuses
@@ -1632,8 +1640,29 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
 // counted `Hatch::ListCallUnmarked`); the gap goes with the switch, which
 // step 3 of its plan deletes.
 fn unrecorded_work(written: &mut Written, host: &mut dyn Host) {
-    for buffer in written.refused(&Writes::Unknown) {
-        host.staled(buffer, None, Some(Unresolved::Marked));
+    stale_refused(written, &Writes::Unknown, (None, Unresolved::Marked), host);
+}
+
+/// Counts in `written` the refusal as `why` of work of compute `program`
+/// that may have written `writes`, and shows `host` what it left stale:
+/// each buffer it names, or, when its writes are not known and a buffer
+/// is open, the writer once, for it stales every open buffer (§12.4 step
+/// 20).
+fn stale_refused(
+    written: &mut Written,
+    writes: &Writes,
+    (program, why): (Option<usize>, Unresolved),
+    host: &mut dyn Host,
+) {
+    let staled = written.refused(writes);
+    if *writes == Writes::Unknown {
+        if written.any_open() {
+            host.staled_every_open(program, why);
+        }
+        return;
+    }
+    for buffer in staled {
+        host.staled(buffer, program, Some(why));
     }
 }
 
@@ -1743,9 +1772,8 @@ fn refuse_dispatch(
     });
     executed.dispatches_refused.add(why);
     let program = bound.compute.map(|compute| compute.program);
-    for buffer in written.refused(&refused_writes((recording, index), bound, why)) {
-        host.staled(buffer, program, Some(why));
-    }
+    let writes = refused_writes((recording, index), bound, why);
+    stale_refused(written, &writes, (program, why), host);
 }
 
 /// What the dispatch at command `index` of `recording`, refused as `why`
@@ -2539,6 +2567,9 @@ mod tests {
         /// Each buffer it was shown left stale, with the program and
         /// reason that left it so.
         staled: Vec<(u64, Option<usize>, Option<Unresolved>)>,
+        /// Each writer of unknown writes shown as staling every open
+        /// buffer.
+        every_open: Vec<(Option<usize>, Unresolved)>,
         /// What it refuses a dispatch for with no `dispatch_map`:
         /// [`Unresolved::Compute`] when `None`.
         dispatch_refused: Option<Unresolved>,
@@ -2641,6 +2672,10 @@ mod tests {
 
         fn staled(&mut self, buffer: u64, program: Option<usize>, why: Option<Unresolved>) {
             self.staled.push((buffer, program, why));
+        }
+
+        fn staled_every_open(&mut self, program: Option<usize>, why: Unresolved) {
+            self.every_open.push((program, why));
         }
     }
 
@@ -5162,7 +5197,7 @@ mod tests {
 
     #[test]
     fn a_refused_dispatch_whose_writes_are_unknown_stales_every_open_buffer() {
-        let both = vec![(COMPUTE_BUFFER, Some(1)), (OTHER_BUFFER, Some(1))];
+        let unknown_writer = [(Some(1), Unresolved::ComputeUndescribed)];
         let cases = [
             // Its table was not read.
             (named_writer(ComputeForm::Undescribed), None),
@@ -5179,8 +5214,9 @@ mod tests {
             assert!(host.reads.is_empty(), "{writer:?}");
             let stale = Unresolved::ComputeIndirectStale;
             assert_eq!(executed.dispatches_refused.of(stale), 1);
-            let staled: Vec<_> = host.staled.iter().map(|&(b, p, _)| (b, p)).collect();
-            assert_eq!(staled, both);
+            // Shown once as a writer, not once per buffer.
+            assert!(host.staled.is_empty(), "{writer:?}");
+            assert_eq!(host.every_open, unknown_writer);
         }
         // A second table bound for it, not read.
         let r = written_through(
@@ -5191,7 +5227,8 @@ mod tests {
         let mut host = making([3, 1, 1]);
         replay(&[&r], &mut host);
         assert!(host.reads.is_empty(), "two tables bound, one read");
-        assert_eq!(host.staled.len(), 2);
+        assert!(host.staled.is_empty());
+        assert_eq!(host.every_open, unknown_writer);
     }
 
     #[test]
@@ -5204,10 +5241,12 @@ mod tests {
             ..making([3, 1, 1])
         };
         host.dispatch_map = None;
-        replay(&[&r], &mut host);
-        let staled: Vec<_> = host.staled.iter().map(|&(b, _, why)| (b, why)).collect();
-        let why = Some(Unresolved::ComputeDescriptor);
-        assert_eq!(staled, [(COMPUTE_BUFFER, why), (OTHER_BUFFER, why)]);
+        let executed = replay(&[&r], &mut host);
+        assert!(host.reads.is_empty(), "its argument's buffer is stale");
+        let stale = Unresolved::ComputeIndirectStale;
+        assert_eq!(executed.dispatches_refused.of(stale), 1);
+        assert!(host.staled.is_empty());
+        assert_eq!(host.every_open, [(Some(1), Unresolved::ComputeDescriptor)]);
     }
 
     #[test]
@@ -5242,14 +5281,14 @@ mod tests {
     }
 
     #[test]
-    fn work_a_list_did_not_record_shows_the_buffers_it_stales() {
+    fn work_a_list_did_not_record_is_shown_once_as_staling_every_open_buffer() {
         let mut r = Recording::new();
         push_buffer_barrier(&mut r, &[access(COMPUTE_BUFFER, 0, 0x10)]);
         r.mark(0x1a);
         let mut host = Fake::default();
         replay(&[&r], &mut host);
-        let marked = Some(Unresolved::Marked);
-        assert_eq!(host.staled, [(COMPUTE_BUFFER, None, marked)]);
+        assert!(host.staled.is_empty());
+        assert_eq!(host.every_open, [(None, Unresolved::Marked)]);
     }
 
     #[test]
@@ -5275,12 +5314,10 @@ mod tests {
         r.set_dispatch_tables(vec![(first, vec![table])]);
         let mut host = Fake::default();
         replay(&[&r], &mut host);
-        let why = Some(Unresolved::ComputeUndescribed);
-        let shown = [
-            (COMPUTE_BUFFER, Some(1), why),
-            (COMPUTE_BUFFER, Some(1), why),
-        ];
-        assert_eq!(host.staled, shown);
+        // The named writer is shown by buffer, the unknown one once.
+        let why = Unresolved::ComputeUndescribed;
+        assert_eq!(host.staled, [(COMPUTE_BUFFER, Some(1), Some(why))]);
+        assert_eq!(host.every_open, [(Some(1), why)]);
         // A made dispatch whose wave stopped, its stops read before a count.
         let r = written_then_read();
         let mut host = Fake {

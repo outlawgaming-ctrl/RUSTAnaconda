@@ -33,7 +33,7 @@
 
 use super::barrier::{BufferEntry, ACCESS_UNORDERED_ACCESS};
 use super::replay::Unresolved;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// What had marked an indirect argument's buffer as one the title's GPU
 /// may write when its list was executed.
@@ -124,6 +124,11 @@ pub struct Written {
     /// The addresses of the buffers in `buffers` that are open, so a
     /// dispatch visits only those, not every buffer named this run.
     open: BTreeSet<u64>,
+    /// The addresses in `open` of the buffers that work whose writes are
+    /// not known has not left stale since they were last opened: all that
+    /// a refusal of [`Writes::Unknown`] changes, so it visits only those,
+    /// not every open buffer (§12.4 step 20).
+    open_not_unknown_stale: BTreeSet<u64>,
     /// A barrier call was not recorded, or its records not kept: which
     /// buffers it opened is unknown for the rest of the run.
     lost: bool,
@@ -164,7 +169,17 @@ impl Written {
             true => self.open.insert(entry.address),
             false => self.open.remove(&entry.address),
         };
+        match state.open && !state.unknown_stale {
+            true => self.open_not_unknown_stale.insert(entry.address),
+            false => self.open_not_unknown_stale.remove(&entry.address),
+        };
         self.buffers.insert(entry.address, state);
+    }
+
+    /// Whether a buffer is open: whether a refusal of unknown writes
+    /// stales anything.
+    pub fn any_open(&self) -> bool {
+        !self.open.is_empty()
     }
 
     /// A barrier call that was not recorded, or whose records were not
@@ -184,30 +199,53 @@ impl Written {
 
     /// One dispatch, or a list call replay never saw, was refused, and may
     /// have written `writes`: each open buffer it may have written whole is
-    /// left stale, and each it named in part is marked partial. Returns
-    /// every open buffer it left stale, lowest first, whether it was stale
-    /// already or not: a host can name each writer of a buffer.
+    /// left stale, and each it named in part is marked partial. Returns,
+    /// lowest first, each open buffer [`Writes::Named`] names, whether it
+    /// was stale already or not, so a host can name each writer of a
+    /// buffer; for [`Writes::Unknown`], only each open buffer it newly left
+    /// stale by work whose writes are not known: one it left so already is
+    /// not visited, for marking it again changes nothing.
     pub fn refused(&mut self, writes: &Writes) -> Vec<u64> {
-        let Written { buffers, open, .. } = self;
-        let unknown = *writes == Writes::Unknown;
-        let mut whole: Vec<u64> = match writes {
-            Writes::Unknown => open.iter().copied().collect(),
-            Writes::Named(named) => named.iter().copied().filter(|a| open.contains(a)).collect(),
+        match writes {
+            Writes::Unknown => self.refused_unknown(),
+            Writes::Named(named) => self.refused_named(named),
             Writes::Partly(named) => {
-                for address in named.iter().filter(|address| open.contains(address)) {
-                    if let Some(opened) = buffers.get_mut(address) {
+                for address in named.iter().filter(|address| self.open.contains(address)) {
+                    if let Some(opened) = self.buffers.get_mut(address) {
                         opened.partial = true;
                     }
                 }
                 Vec::new()
             }
-        };
+        }
+    }
+
+    /// [`Self::refused`] for [`Writes::Unknown`]: every open buffer is
+    /// stale, and each not already so by unknown work is returned.
+    fn refused_unknown(&mut self) -> Vec<u64> {
+        let newly = std::mem::take(&mut self.open_not_unknown_stale);
+        for address in &newly {
+            if let Some(opened) = self.buffers.get_mut(address) {
+                opened.stale = true;
+                opened.unknown_stale = true;
+            }
+        }
+        newly.into_iter().collect()
+    }
+
+    /// [`Self::refused`] for [`Writes::Named`]: each open buffer `named`
+    /// holds is stale.
+    fn refused_named(&mut self, named: &[u64]) -> Vec<u64> {
+        let mut whole: Vec<u64> = named
+            .iter()
+            .copied()
+            .filter(|address| self.open.contains(address))
+            .collect();
         whole.retain(|address| {
-            let Some(opened) = buffers.get_mut(address) else {
+            let Some(opened) = self.buffers.get_mut(address) else {
                 return false;
             };
             opened.stale = true;
-            opened.unknown_stale |= unknown;
             true
         });
         whole.sort_unstable();
@@ -233,6 +271,7 @@ impl Written {
                 if let Some(opened) = opened.filter(|opened| opened.opening == opening) {
                     opened.stale = true;
                     opened.unknown_stale = true;
+                    self.open_not_unknown_stale.remove(&address);
                     staled.push((address, program));
                 }
             }
@@ -316,6 +355,27 @@ impl FirstStalings {
             logged.push(staler);
         }
         first
+    }
+}
+
+/// How many distinct writers whose writes are not known a run logs as
+/// staling every open buffer: each (program, reason) pair is one. A bound
+/// so that new programs late in a run cannot flood the log.
+pub const UNKNOWN_WRITERS_LOGGED: usize = 256;
+
+/// The writers of unknown writes logged as staling every open buffer, so
+/// that a host logs each of its first [`UNKNOWN_WRITERS_LOGGED`] once
+/// (docs/shader-draw-form.md §12.4 step 20). A set, not a list: it is
+/// asked once per such refusal, thousands of times a frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FirstUnknownWriters(HashSet<(Option<usize>, Unresolved)>);
+
+impl FirstUnknownWriters {
+    /// Takes a log slot for compute `program` refused as `why` with
+    /// unknown writes: `true` the first time, while the first
+    /// [`UNKNOWN_WRITERS_LOGGED`] are not all taken.
+    pub fn take(&mut self, program: Option<usize>, why: Unresolved) -> bool {
+        self.0.len() < UNKNOWN_WRITERS_LOGGED && self.0.insert((program, why))
     }
 }
 
@@ -581,5 +641,184 @@ mod tests {
         assert_eq!(written.freshness(&seen), Freshness::Stale);
         let unseen = argument(BUFFER, Writer::Unseen);
         assert_eq!(written.freshness(&unseen), Freshness::Cpu);
+    }
+
+    #[test]
+    fn a_second_unknown_refusal_visits_no_buffer_and_changes_nothing() {
+        let mut written = Written::default();
+        written.barrier(record(BUFFER, 0, UAV));
+        written.barrier(record(OTHER, 0, UAV));
+        assert_eq!(written.refused(&Writes::Unknown), [BUFFER, OTHER]);
+        let after_first = written.clone();
+        assert!(written.refused(&Writes::Unknown).is_empty());
+        assert_eq!(written, after_first, "marking again changes nothing");
+        assert_eq!(of(&written, BUFFER), Freshness::Stale);
+        assert_eq!(of(&written, OTHER), Freshness::Stale);
+    }
+
+    #[test]
+    fn a_reopened_buffer_is_staled_again_by_the_next_unknown_refusal() {
+        let mut written = Written::default();
+        written.barrier(record(BUFFER, 0, UAV));
+        written.barrier(record(OTHER, 0, UAV));
+        written.refused(&Writes::Unknown);
+        // Closed and opened again: fresh, and visited again.
+        written.barrier(record(BUFFER, UAV, INDIRECT));
+        assert!(written.refused(&Writes::Unknown).is_empty(), "closed");
+        written.barrier(record(BUFFER, INDIRECT, UAV));
+        assert_eq!(of(&written, BUFFER), Freshness::Fresh);
+        assert_eq!(written.refused(&Writes::Unknown), [BUFFER]);
+        assert_eq!(of(&written, BUFFER), Freshness::Stale);
+        // An unordered access barrier between writes is no reopening.
+        written.barrier(record(BUFFER, UAV, UAV));
+        assert!(written.refused(&Writes::Unknown).is_empty());
+    }
+
+    #[test]
+    fn a_buffer_staled_by_named_or_stopped_work_is_or_is_not_visited_again() {
+        let mut written = Written::default();
+        written.barrier(record(BUFFER, 0, UAV));
+        written.barrier(record(OTHER, 0, UAV));
+        // Named writes leave it stale, but not by unknown work.
+        written.refused(&Writes::Named(vec![BUFFER]));
+        written.refused(&Writes::Partly(vec![OTHER]));
+        assert_eq!(written.refused(&Writes::Unknown), [BUFFER, OTHER]);
+        // A stopped wave is unknown work: not visited again.
+        written.barrier(record(BUFFER, UAV, INDIRECT));
+        written.barrier(record(BUFFER, INDIRECT, UAV));
+        written.made(None);
+        written.stops_read(&[true]);
+        assert_eq!(of(&written, BUFFER), Freshness::Stale);
+        assert!(written.refused(&Writes::Unknown).is_empty());
+        // First seen open: stale by work replay did not follow.
+        let mut first_open = Written::default();
+        first_open.barrier(record(BUFFER, UAV, UAV));
+        assert!(first_open.refused(&Writes::Unknown).is_empty());
+    }
+
+    /// The old [`Written::refused`], which walked every open buffer on an
+    /// unknown refusal: the rule the set of buffers not yet unknown-stale
+    /// must keep. Returns what it left stale, as the old one did.
+    fn refused_by_walk(written: &mut Written, writes: &Writes) -> Vec<u64> {
+        let Written { buffers, open, .. } = written;
+        let unknown = *writes == Writes::Unknown;
+        let mut whole: Vec<u64> = match writes {
+            Writes::Unknown => open.iter().copied().collect(),
+            Writes::Named(named) => named.iter().copied().filter(|a| open.contains(a)).collect(),
+            Writes::Partly(named) => {
+                for address in named.iter().filter(|address| open.contains(address)) {
+                    if let Some(opened) = buffers.get_mut(address) {
+                        opened.partial = true;
+                    }
+                }
+                Vec::new()
+            }
+        };
+        whole.retain(|address| {
+            let Some(opened) = buffers.get_mut(address) else {
+                return false;
+            };
+            opened.stale = true;
+            opened.unknown_stale |= unknown;
+            true
+        });
+        whole.sort_unstable();
+        whole.dedup();
+        whole
+    }
+
+    /// A small linear congruential generator (Knuth's MMIX constants):
+    /// a fixed, repeatable sequence with no dependency.
+    struct Steps(u64);
+
+    impl Steps {
+        const MULTIPLIER: u64 = 6_364_136_223_846_793_005;
+        const INCREMENT: u64 = 1_442_695_040_888_963_407;
+
+        fn below(&mut self, bound: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(Self::MULTIPLIER)
+                .wrapping_add(Self::INCREMENT);
+            (self.0 >> 33) % bound
+        }
+    }
+
+    #[test]
+    fn replay_state_is_exactly_the_walk_s_over_mixed_sequences() {
+        const SEEDS: u64 = 64;
+        const STEPS_EACH: usize = 400;
+        /// Addresses a step picks from; the last is never opened.
+        const ADDRESSES: [u64; 5] = [BUFFER, OTHER, 0x1000_0000, 0x2000_0000, 0x10];
+        const ACCESSES: [u32; 3] = [0, UAV, INDIRECT];
+        for seed in 0..SEEDS {
+            let mut steps = Steps(seed);
+            let (mut new, mut old) = (Written::default(), Written::default());
+            for _ in 0..STEPS_EACH {
+                let pick = |steps: &mut Steps| ADDRESSES[steps.below(5) as usize];
+                let before = old.clone();
+                match steps.below(6) {
+                    0 | 1 => {
+                        let address = pick(&mut steps);
+                        let access = [0, 0].map(|_| ACCESSES[steps.below(3) as usize]);
+                        new.barrier(record(address, access[0], access[1]));
+                        old.barrier(record(address, access[0], access[1]));
+                    }
+                    2 => {
+                        new.made(None);
+                        old.made(None);
+                    }
+                    3 => {
+                        let stopped: Vec<bool> =
+                            (0..steps.below(3)).map(|_| steps.below(2) == 0).collect();
+                        assert_eq!(new.stops_read(&stopped), old.stops_read(&stopped));
+                    }
+                    _ => {
+                        let named: Vec<u64> =
+                            (0..steps.below(3)).map(|_| pick(&mut steps)).collect();
+                        let writes = match steps.below(3) {
+                            0 => Writes::Unknown,
+                            1 => Writes::Named(named),
+                            _ => Writes::Partly(named),
+                        };
+                        let shown = new.refused(&writes);
+                        let walked = refused_by_walk(&mut old, &writes);
+                        let newly_unknown = |address: &u64| {
+                            writes != Writes::Unknown || !before.buffers[address].unknown_stale
+                        };
+                        let expected: Vec<u64> = walked.into_iter().filter(newly_unknown).collect();
+                        assert_eq!(shown, expected, "seed {seed}: {writes:?}");
+                    }
+                }
+                assert_eq!(new.buffers, old.buffers, "seed {seed}");
+                assert_eq!(new.open, old.open, "seed {seed}");
+                let not_unknown_stale: BTreeSet<u64> = new
+                    .open
+                    .iter()
+                    .copied()
+                    .filter(|address| !new.buffers[address].unknown_stale)
+                    .collect();
+                assert_eq!(new.open_not_unknown_stale, not_unknown_stale, "seed {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn each_unknown_writer_is_taken_once_under_its_cap() {
+        let mut first = FirstUnknownWriters::default();
+        assert!(first.take(None, Unresolved::Marked));
+        assert!(!first.take(None, Unresolved::Marked), "the same writer");
+        assert!(first.take(Some(1), Unresolved::Marked), "another program");
+        assert!(
+            first.take(Some(1), Unresolved::ComputeDescriptor),
+            "another reason"
+        );
+        for program in 2..UNKNOWN_WRITERS_LOGGED - 1 {
+            assert!(first.take(Some(program), Unresolved::Marked));
+        }
+        assert!(
+            !first.take(Some(UNKNOWN_WRITERS_LOGGED), Unresolved::Marked),
+            "past the cap"
+        );
     }
 }
