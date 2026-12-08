@@ -236,14 +236,17 @@ fn draw_pipelines_are_made_once_for_each_description() {
     };
     assert_eq!(draws.make(&rectangles), Ok(4));
     assert_eq!(draws.make(&rectangles), Ok(4));
-    // An entry FXC refuses is named.
+    // An entry the compiler refuses is named: DXC's 6.0 profile by
+    // default (§12.4 step 42), FXC's where DXC is not found.
     let broken = DrawPipeline {
         pixel: Some("not hlsl"),
         ..triangles
     };
     let refused = draws.make(&broken).unwrap_err();
     assert!(
-        refused.starts_with("the ps_5_0 entry does not compile: "),
+        ["ps_6_0", "ps_5_0"]
+            .iter()
+            .any(|profile| refused.starts_with(&format!("the {profile} entry does not compile: "))),
         "{refused}"
     );
 
