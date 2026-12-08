@@ -32,8 +32,8 @@ use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::{require_dxc, require_gpu};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_shader::{
-    lower_compute, memory_image, shape_table_entries, DrawStop, Lowered, Region, Stop, ENTRY,
-    FXC_SHAPE_ENTRIES, PROFILE,
+    lower_compute, lower_compute_shared, memory_image, shape_table_entries, DrawStop, Lowered,
+    Region, Stop, ENTRY, FXC_SHAPE_ENTRIES, PROFILE,
 };
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::{Wave64, LANES};
@@ -325,7 +325,7 @@ const MANY_STEP_LIMIT: u32 = 10_000;
 /// addition (checked in the differential tests).
 fn most_fxc_takes(last: Option<u32>) -> u32 {
     let entries = |count| {
-        let lowered = lower_compute(&many_instances(count, last), MANY_STEP_LIMIT);
+        let lowered = lower_compute_shared(&many_instances(count, last), MANY_STEP_LIMIT);
         shape_table_entries(&lowered.hlsl)
     };
     // Each addition adds two rows or more: the tables are past FXC's by
@@ -349,7 +349,7 @@ fn most_fxc_takes(last: Option<u32>) -> u32 {
 /// that both leave the same.
 fn many_instances_as_interpreted(gpu: &GpuContext, count: u32, last: Option<u32>, by_fxc: bool) {
     let program = many_instances(count, last);
-    let lowered = lower_compute(&program, MANY_STEP_LIMIT);
+    let lowered = lower_compute_shared(&program, MANY_STEP_LIMIT);
     let fxc_takes = shape_table_entries(&lowered.hlsl) <= FXC_SHAPE_ENTRIES;
     assert_eq!(fxc_takes, by_fxc, "the route by the shape tables");
     let check = |code: &[u8]| {

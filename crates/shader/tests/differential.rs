@@ -158,7 +158,7 @@ fn the_many_case_programs_end_or_stop_at_their_refusal_with_tables_by_the_additi
     // What the WARP shape tests (docs/shader-draw-form.md §12.4 step 31)
     // take as given: each wave runs every addition, then ends or stops at
     // the refusal, and the shape tables grow with each addition.
-    use anaconda_shader::{lower_compute, shape_table_entries};
+    use anaconda_shader::{lower_compute_shared, shape_table_entries};
     use corpus::compute::{interpreted_within, many_instances, REFUSED_SINE};
     /// Float additions.
     const COUNT: u32 = 40;
@@ -181,7 +181,7 @@ fn the_many_case_programs_end_or_stop_at_their_refusal_with_tables_by_the_additi
         );
     }
     let entries = |count| {
-        let lowered = lower_compute(&many_instances(count, Some(REFUSED_SINE)), LIMIT);
+        let lowered = lower_compute_shared(&many_instances(count, Some(REFUSED_SINE)), LIMIT);
         shape_table_entries(&lowered.hlsl)
     };
     let grown: Vec<usize> = (1..=COUNT).map(entries).collect();

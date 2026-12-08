@@ -179,11 +179,10 @@ fn each_atomic_runs_its_own_function_once_and_returns_with_glc() {
     assert!(own.contains(&format!(
         "lane_result[lane] = memory_cmpswap((base.z != 0u ? buffer_place(base, at) : indexed_place(0u, 0u, at)), ld({v4}u + lane), ld({v5}u + lane));"
     )));
-    // Four return to v4; the last, without glc, does not. The two adds
-    // are one shape, one function.
+    // Four return to v4; the last, without glc, does not.
     assert_eq!(
         own.matches(&format!("write_lanes({v4}u, exec);")).count(),
-        3
+        4
     );
     assert_eq!(lowered.approximations().len(), 5);
 }

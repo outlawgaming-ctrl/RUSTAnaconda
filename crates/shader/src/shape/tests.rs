@@ -1,6 +1,9 @@
 use super::*;
 use crate::emit::{reach, Emitter};
-use crate::{lower, lower_compute, shape_table_entries, FXC_SHAPE_ENTRIES, LANES, ROW_LANES};
+use crate::{
+    lower, lower_compute, lower_compute_shared, shape_table_entries, FXC_SHAPE_ENTRIES, LANES,
+    ROW_LANES,
+};
 use anaconda_wave::image::FAR_DEPTH;
 use std::collections::BTreeMap;
 
@@ -31,7 +34,7 @@ fn compute_emitter(program: &[u32]) -> Emitter<'_> {
 
 /// [`shaped`] of `cases`.
 fn shaped_of(cases: &[(usize, String)]) -> Shaped {
-    shaped(cases.iter().map(|(at, text)| (*at, text.as_str())))
+    shaped(cases.iter().map(|(at, text)| (*at, text.as_str())), true)
 }
 
 /// Each row of `shaped`'s `shape_rows`, read back from its text.
@@ -267,7 +270,7 @@ fn a_program_of_many_float_instructions_is_a_few_shapes_and_small() {
     /// Bytes of HLSL the lowered entry stays under: its prelude is most
     /// of it. One function per instruction was over 1.5 MB.
     const BUDGET: usize = 400_000;
-    let lowered = lower_compute(&many_instances(COUNT), 1);
+    let lowered = lower_compute_shared(&many_instances(COUNT), 1);
     assert!(lowered.hlsl.len() < BUDGET, "{}", lowered.hlsl.len());
     // The stop numbers too: the extra integer additions break their tie
     // to the dword.
@@ -281,7 +284,7 @@ fn a_program_of_many_float_instructions_is_a_few_shapes_and_small() {
 
 #[test]
 fn the_entry_says_its_table_entries_on_its_first_line() {
-    let lowered = lower_compute(&many_instances(3), 1);
+    let lowered = lower_compute_shared(&many_instances(3), 1);
     let entries = shape_table_entries(&lowered.hlsl);
     assert_eq!(
         entries,
@@ -292,16 +295,30 @@ fn the_entry_says_its_table_entries_on_its_first_line() {
         entries
     );
     // Two instructions an addition: the rows alone are past FXC's tables.
-    let past = lower_compute(&many_instances(FXC_SHAPE_ENTRIES as u32 / 2), 1);
+    let past = lower_compute_shared(&many_instances(FXC_SHAPE_ENTRIES as u32 / 2), 1);
     assert!(shape_table_entries(&past.hlsl) > FXC_SHAPE_ENTRIES);
     // v_mov_b32_dpp v1, v0 row_shr:1 fi:1: its lane table counts too.
     let dpp = [0x7e02_02fa, 0xff05_1100, ENDPGM];
     let shaped = shaped_of(&cases(compute_emitter(&dpp))).entries;
-    let lowered = lower_compute(&dpp, 1);
+    let lowered = lower_compute_shared(&dpp, 1);
     assert!(lowered
         .program
         .contains(&format!("static const uint lanes_at_0[{ROW_LANES}]")));
     assert_eq!(shape_table_entries(&lowered.hlsl), shaped + ROW_LANES);
     assert_eq!(shape_table_entries("float4 main() : SV_Target"), 0);
     assert_eq!(shape_table_entries(""), 0);
+}
+
+#[test]
+fn a_small_program_keeps_a_function_per_instruction_and_its_literals() {
+    let program = many_instances(3);
+    let own = lower_compute(&program, 1);
+    let shared = lower_compute_shared(&program, 1);
+    let functions = |lowered: &crate::Lowered| lowered.program.matches("\nuint2 shape_").count();
+    let rows = rows_of(&shaped_of(&cases(compute_emitter(&program))));
+    let instructions = rows.iter().filter(|[shape, _]| *shape != 0).count();
+    assert_eq!(functions(&own), instructions);
+    assert!(!own.program.contains("shape_args"));
+    assert!(functions(&shared) < instructions);
+    assert!(shared.program.contains("shape_args"));
 }

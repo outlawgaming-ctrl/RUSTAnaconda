@@ -3599,7 +3599,17 @@ compute, and drawn from what the waves exported.
    Direct3D limit, not measured on FXC; the large entry's compile and
    pipeline times with this form, and the GPU cost of reading the
    arguments from a table, are not measured; run time is otherwise as
-   before (two dispatches per float instruction). Not built: tables in a
+   before (two dispatches per float instruction). **Only large programs
+   share:** a shared function reads its registers at indices from the
+   table, which FXC compiles to indexed temporaries, slower on the GPU,
+   and on one pixel entry of a replay run FXC failed with an internal
+   error ("source register relative index temp register ... uninitialized").
+   So cases share a function only once their text is
+   `SHARE_LEAST_BYTES` (1 MiB) or more; below it each case keeps a
+   function of its own with its literals, through the same rows table.
+   In that run the large entry came to 436,555 chars, compiled by DXC in
+   about 1 s, and its pipeline was made in about 2 s, where before the
+   driver did not finish it. Not built: tables in a
    buffer in place of the immediate constant buffer, merging the cases of
    a block, fusing `write_lanes` into the lane loop.
 

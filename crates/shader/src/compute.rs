@@ -51,10 +51,26 @@ pub const WRITABLE_MEMORY2_REGISTER: u8 = 4;
 /// as `anaconda_wave::compute::launch` gives it
 /// ([`depth_assumed`](Lowered::depth_assumed)).
 pub fn lower_compute(program: &[u32], step_limit: u32) -> Lowered {
+    lowered(compute_emitter(program, false), step_limit)
+}
+
+/// As [`lower_compute`], with cases alike in all but their literals
+/// sharing a function however small the program: what a program of
+/// [`SHARE_LEAST_BYTES`](crate::SHARE_LEAST_BYTES) and more is lowered
+/// to, for tests of that form on small programs.
+#[doc(hidden)]
+pub fn lower_compute_shared(program: &[u32], step_limit: u32) -> Lowered {
+    lowered(compute_emitter(program, true), step_limit)
+}
+
+/// An emitter for `program` as a compute program's, sharing functions
+/// whatever its size when `share_always`.
+fn compute_emitter(program: &[u32], share_always: bool) -> Emitter<'_> {
     let mut emitter = Emitter::new(program, LANES);
     emitter.writable = true;
     emitter.gather_assumed = Some(anaconda_wave::image::FAR_DEPTH);
-    lowered(emitter, step_limit)
+    emitter.share_always = share_always;
+    emitter
 }
 
 /// The writable memory regions' declarations, before the program: the

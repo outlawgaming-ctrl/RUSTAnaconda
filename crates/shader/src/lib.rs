@@ -69,8 +69,8 @@ pub use anaconda_wave::export::ColourFormat;
 pub use anaconda_wave::image::ImageSite;
 pub use anaconda_wave::mesh::GROUP_WAVES;
 pub use compute::{
-    lower_compute, COMPUTE_STOPS, WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER,
-    WRITABLE_MEMORY_REGISTER,
+    lower_compute, lower_compute_shared, COMPUTE_STOPS, WRITABLE_MEMORY1_REGISTER,
+    WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER,
 };
 pub use draw::{
     draw_stop_names, fourth_barycentrics, rectangle, triangle, ColourTarget, DrawError, DrawStop,
@@ -131,6 +131,14 @@ pub const FLOAT_ALIASES: &[(&str, &str)] = &[
 /// entries of 16 bytes at most, one entry per element; this leaves a
 /// quarter for the prelude's fixed tables.
 pub const FXC_SHAPE_ENTRIES: usize = 3072;
+/// The bytes of case text from which cases alike in all but their
+/// literals share one function (`shape`). A shared function reads its
+/// registers at indices from a table, which FXC compiles to indexed
+/// temporaries: slower on the GPU, and FXC has failed with an internal
+/// error on one such pixel entry. Below this every case keeps a function
+/// of its own with its literals, as before; above it the text of one
+/// function per instruction grows past what compilers and drivers take.
+pub const SHARE_LEAST_BYTES: usize = 1 << 20;
 /// How a lowered entry's first line starts: the entries of its shape
 /// tables and its instructions' tables follow.
 const SHAPE_ENTRIES_LINE: &str = "static const uint SHAPE_TABLE_ENTRIES = ";
@@ -356,7 +364,12 @@ fn indexed_refusal(refusal: anaconda_wave::Refusal) -> usize {
 
 /// The shader of `emitter`'s `cases`.
 fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limit: u32) -> Lowered {
-    let shaped = shape::shaped(cases.iter().map(|(at, r)| (*at, r.case.text.as_str())));
+    let case_bytes: usize = cases.values().map(|r| r.case.text.len()).sum();
+    let share = emitter.share_always || case_bytes >= SHARE_LEAST_BYTES;
+    let shaped = shape::shaped(
+        cases.iter().map(|(at, r)| (*at, r.case.text.as_str())),
+        share,
+    );
     let layout = emitter.layout;
     let launched = layout.lanes();
     let launched_mask = u64::MAX >> (LANES - launched);

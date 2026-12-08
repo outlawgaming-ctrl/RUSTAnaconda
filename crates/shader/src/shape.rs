@@ -73,18 +73,21 @@ struct Shape<'a> {
 /// Every case of `cases`, given by its dword and statements in ascending
 /// order of dword, as one function per shape, the tables and `run`'s
 /// cases. A case's function starts `go` at its dword and `stop` at
-/// `RUNNING` and gives the two, as each case's own function did.
-pub(crate) fn shaped<'a>(cases: impl IntoIterator<Item = (usize, &'a str)>) -> Shaped {
+/// `RUNNING` and gives the two, as each case's own function did. Unless
+/// `share`, each case is a shape of its own, its literals as written.
+pub(crate) fn shaped<'a>(cases: impl IntoIterator<Item = (usize, &'a str)>, share: bool) -> Shaped {
     let bodies: Vec<(usize, String)> = cases
         .into_iter()
         .map(|(at, text)| (at, body(at, text)))
         .collect();
     let mut shapes: Vec<Shape> = Vec::new();
-    let mut numbers: HashMap<String, usize> = HashMap::new();
+    // Keyed by the dword too when not shared, so no two cases meet.
+    let mut numbers: HashMap<(Option<usize>, String), usize> = HashMap::new();
     for (at, text) in &bodies {
         let (key, literals) = cut(text);
         let values = literals.iter().map(|(_, value)| *value).collect();
-        let number = *numbers.entry(key).or_insert_with_key(|key| {
+        let own = (!share).then_some(*at);
+        let number = *numbers.entry((own, key)).or_insert_with_key(|(_, key)| {
             shapes.push(Shape {
                 key: key.clone(),
                 spelled: literals.iter().map(|(spelling, _)| *spelling).collect(),
