@@ -111,10 +111,11 @@ use anaconda_memory::list::resolve::{
     dispatch_table_address, draw_work, fetch_assumed_line, fetch_buffer, fetch_view, heap_region,
     image_address, launch_sgprs, made_line, memory_address, mesh_passes, mesh_work,
     named_slots_line, named_view_heap, placeholder, probe_line, region_refusal, regions_wanted,
-    regions_wanted_line, resource_description, stops_reached, table_address, table_shadowed,
-    target_refusal, vertex_line, wanted_addresses, waves_bytes, with_non_buffer_slots,
-    without_unheld, DescriptorRefusal, DrawFacts, GivenRegion, OpenedFor, ProbedImage,
-    RegionsRefusal, SlotBuffer, WantedFor, COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
+    regions_wanted_line, resource_description, stops_reached, straddling_line, table_address,
+    table_shadowed, target_refusal, vertex_line, wanted_addresses, waves_bytes,
+    with_non_buffer_slots, without_unheld, DescriptorRefusal, DrawFacts, GivenRegion, OpenedFor,
+    ProbedImage, RegionsRefusal, SlotBuffer, WantedFor, COMPUTE_GROUPS_PER_PASS,
+    MESH_GROUPS_PER_PASS,
 };
 use anaconda_memory::list::shader_view::{image_base, sampled};
 use anaconda_memory::list::table::tables_said;
@@ -711,13 +712,15 @@ impl DrawResolver {
                 .filter(|(what, ..)| !matches!(what, WantedFor::Slot(..)))
                 .map(|&(what, at, _)| format!("{what} at {at:#x} {}", arena_said(&held, at)))
                 .collect();
+            let straddling = straddling_line(&wanted, region_of);
             [
-                slots,
-                regions,
-                format!("commits of its tables [{}]", arenas.join("; ")),
+                Some(slots),
+                Some(regions),
+                Some(format!("commits of its tables [{}]", arenas.join("; "))),
+                straddling,
             ]
         };
-        for line in lines {
+        for line in lines.into_iter().flatten() {
             eprintln!("[graphics] resolve: compute program {program}: {line} (evidence)");
         }
     }
