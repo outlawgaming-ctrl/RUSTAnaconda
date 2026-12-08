@@ -1017,6 +1017,7 @@ fn count_list(table: Option<u64>, groups: [u32; 3]) -> Recording {
         program: 0,
         form: recorded::ComputeForm::Waves,
         writes: anaconda_memory::list::ProgramWrites::Unknown,
+        view_heap: false,
     }));
     r.push(Command::ComputeRootSignature(1));
     if let Some(handle) = table {
@@ -1435,6 +1436,7 @@ fn store_list(table: u64) -> Recording {
         program: 0,
         form: recorded::ComputeForm::Waves,
         writes: anaconda_memory::list::ProgramWrites::Unknown,
+        view_heap: false,
     }));
     r.push(Command::ComputeRootSignature(1));
     r.push(Command::ComputeRootTable {

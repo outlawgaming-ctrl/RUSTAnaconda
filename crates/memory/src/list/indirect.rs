@@ -24,7 +24,7 @@
 //! docs/shader-draw-form.md §12.4 step 18): the open buffers its root
 //! tables' writable views name when its tables were read and its program
 //! reaches no descriptor past them, every open buffer otherwise (a mark,
-//! tables not read, a row kind that reaches the whole view heap). A
+//! tables not read, a heap record past those read). A
 //! group-shared program's refused dispatch (its waves share LDS: a cull
 //! pass that writes part of what it names) stales nothing: each later
 //! read of a buffer it named while open is [`Freshness::Partial`], counted
@@ -349,8 +349,8 @@ impl Written {
     /// Whether `argument` is read as the CPU's ([`Writer::Unseen`]) from a
     /// buffer that work whose writes are not known left stale since it was
     /// last opened: that work may have written it through a view the host
-    /// never read (a mark, a kind 5 program's heap descriptors, tables not
-    /// read). Such a read is counted, not refused (§12.4 step 19).
+    /// never read (a mark, heap records a program reaches past those read,
+    /// tables not read). Such a read is counted, not refused (§12.4 step 19).
     pub fn unseen_past_unknown(&self, argument: &Argument) -> bool {
         argument.writer == Writer::Unseen
             && !self.lost

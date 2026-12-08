@@ -347,9 +347,10 @@ pub enum Hatch {
     /// buffer that work whose writes are not known left stale since it
     /// was last opened (docs/shader-draw-form.md §12.4 step 19): a mark, a
     /// refused dispatch whose descriptor slots hold no host record, a
-    /// program that may reach heap descriptors (kind 5), a dispatch whose
-    /// tables were not read whole, a made dispatch whose wave stopped, or
-    /// work before the buffer's first barrier record. That writer may have
+    /// program that may reach heap records the queue does not read, a
+    /// dispatch whose tables were not read whole, a made dispatch whose
+    /// wave stopped, or work before the buffer's first barrier record.
+    /// That writer may have
     /// written the argument through a view the host never read, or its
     /// tables may be read only in a later execute. Counted once per such
     /// read, made or of a count of 0, on top of `ComputeIndirectAssumed`

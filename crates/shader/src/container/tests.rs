@@ -1627,6 +1627,12 @@ fn table_v_sharp(offset: u32) -> [u32; 2] {
     [0xf408_0202, 0xfa00_0000 | offset]
 }
 
+/// `s_load_dwordx4 s[8:11], s[6:7], <offset>`: a V# off the SGPR pair
+/// whose low half is s6.
+fn s6_v_sharp(offset: u32) -> [u32; 2] {
+    [0xf408_0203, 0xfa00_0000 | offset]
+}
+
 /// `buffer_store_dword v4, v1, s[8:11], 0 offen`.
 const STORE_S8: [u32; 2] = [0xe070_1000, 0x8002_0401];
 /// `buffer_store_dword v4, v1, s[0:3], 0 offen`: a V# in launch SGPRs.
@@ -1678,14 +1684,40 @@ fn a_program_s_writes_are_named_only_when_each_goes_through_a_table_slot_read() 
     // A root view: its writes are in no table.
     let view = [1, 0, 2, 0, 0x105];
     assert!(!named(&[], 7, &[table, view]));
-    // Kind 5 reaches the whole view heap.
-    assert!(!named(&[], 6, &[table, [5, 0, 1, 0, 5]]));
+    // A row kind not known may reach anything.
+    assert!(!named(&[], 6, &[table, [6, 0, 1, 0, 5]]));
     // Rows not taken, or no container.
     assert!(
         !named(&[], 4, &[table, [0, 0, 1, 0, 0x105]]),
         "past the SGPRs"
     );
     assert!(!compute_writes_named(b"DXBC", READ));
+}
+
+#[test]
+fn a_view_heap_program_s_writes_are_named_only_through_heap_records_read() {
+    const READ: u64 = 0x100;
+    // A table at s4, a constant at s5, the view heap's base at s6.
+    let rows = [[3, 0, 1, 0, 4], [0, 0, 1, 0, 0x105], [5, 0, 1, 0, 6]];
+    let container =
+        |program: &[u32]| compute_container_with_rows(&[program, &[ENDPGM]].concat(), 7, &rows);
+    let named = |program: &[u32]| compute_writes_named(&container(program), READ);
+    let store_off_heap = |offset| [&s6_v_sharp(offset)[..], &STORE_S8].concat();
+    assert!(compute_names_view_heap(&container(&[])));
+    assert!(named(&[]), "no write");
+    assert!(named(&store_off_heap(0x40)), "a heap record read");
+    assert!(named(&store_off_heap(0xf0)), "the last heap record read");
+    // A record past those the queue reads is not known.
+    assert!(!named(&store_off_heap(0x100)));
+    // Through the table at s4: named as before.
+    assert!(named(&[&table_v_sharp(0x20)[..], &STORE_S8].concat()));
+    // Without the heap row s6 holds nothing a read names.
+    let unheaped = [&store_off_heap(0x40)[..], &[ENDPGM]].concat();
+    let unheaped = compute_container_with_rows(&unheaped, 7, &rows[..2]);
+    assert!(!compute_writes_named(&unheaped, READ));
+    // A program with no view heap row, or no container, names none.
+    assert!(!compute_names_view_heap(&unheaped));
+    assert!(!compute_names_view_heap(b"DXBC"));
 }
 
 #[test]

@@ -823,6 +823,7 @@ mod tests {
                 program,
                 form: ComputeForm::Waves,
                 writes: anaconda_memory::list::ProgramWrites::Unknown,
+                view_heap: false,
             }),
             Command::ComputeRootTable { index: 2, handle },
             Command::Dispatch { x: 1, y: 1, z: 1 },
@@ -871,6 +872,7 @@ mod tests {
             program,
             form: ComputeForm::Undescribed,
             writes: anaconda_memory::list::ProgramWrites::Unknown,
+            view_heap: false,
         });
         let gpu = Fake::default();
         hand_over(&gpu, &[list(&unmade)], &HatchTally::new());
@@ -896,6 +898,7 @@ mod tests {
                 program,
                 form: ComputeForm::Waves,
                 writes: anaconda_memory::list::ProgramWrites::Unknown,
+                view_heap: false,
             }),
             Command::ComputeRootTable { index: 1, handle },
             Command::Dispatch { x: 1, y: 1, z: 1 },

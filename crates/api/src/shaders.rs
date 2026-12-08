@@ -44,9 +44,9 @@ use anaconda_pipeline::{
     MOST_SEMANTIC_BYTES, TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE,
 };
 use anaconda_shader::container::{
-    compute_entry, compute_launch_line, compute_line, compute_rows_line, compute_writes_named,
-    draw_line, mesh_entry, pixel_entry, report, vertex_entry, ComputeEntry, ComputeNotMade,
-    DrawEntry, InputLayout, VertexInputs,
+    compute_entry, compute_launch_line, compute_line, compute_names_view_heap, compute_rows_line,
+    compute_writes_named, draw_line, mesh_entry, pixel_entry, report, vertex_entry, ComputeEntry,
+    ComputeNotMade, DrawEntry, InputLayout, VertexInputs,
 };
 use anaconda_shader::input::{
     format_shape, highest_component, plan, Fetch, InputRecord, InputRefusal,
@@ -1507,6 +1507,7 @@ fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputePipeline, Vec<
             program,
             form,
             writes,
+            view_heap: compute_names_view_heap(code),
         };
         (pipeline, lines)
     })

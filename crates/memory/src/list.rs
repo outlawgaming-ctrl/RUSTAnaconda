@@ -178,6 +178,11 @@ pub struct ComputePipeline {
     /// What a refused dispatch of it may write (docs/shader-draw-form.md
     /// §12.4 step 18).
     pub writes: ProgramWrites,
+    /// Whether its launch names the view heap's base (a kind 5 row,
+    /// `anaconda_pipeline::launch::SourceKind::ViewHeap`): the queue then
+    /// reads the heap's first records as it reads a table, and what it
+    /// may write is named by them too (§12.4 step 20).
+    pub view_heap: bool,
 }
 
 /// What a refused dispatch of a compute program may write, by its code
@@ -185,11 +190,13 @@ pub struct ComputePipeline {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProgramWrites {
     /// Not known: its rows or its code were not read, a row is a root
-    /// view's or of a kind that may reach the whole view heap, or a write
-    /// it reaches goes through a descriptor not loaded off a table within
-    /// the bytes the queue reads ([`table::TABLE_READ_BYTES`]).
+    /// view's or of a kind not known, or a write it reaches goes through a
+    /// descriptor not loaded off a table or the view heap's base within the
+    /// bytes the queue reads of each ([`table::TABLE_READ_BYTES`]).
     Unknown,
-    /// Only through the writable views the queue reads in its tables.
+    /// Only through the writable views the queue reads in its tables, and
+    /// in the view heap's first records for one whose launch names the
+    /// heap ([`ComputePipeline::view_heap`]).
     Named,
     /// As [`ProgramWrites::Named`], but the owner has named it as a
     /// partial writer (`ANACONDA_PARTIAL_WRITERS`): a refused dispatch of
@@ -1208,6 +1215,7 @@ mod fixtures {
             program,
             form: ComputeForm::Waves,
             writes: crate::list::ProgramWrites::Unknown,
+            view_heap: false,
         })
     }
 

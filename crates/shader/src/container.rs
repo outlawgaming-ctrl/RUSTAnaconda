@@ -1253,16 +1253,20 @@ pub fn compute_launch_line(container: &[u8]) -> String {
 }
 
 /// Whether a dispatch of the compute program `container` holds writes
-/// only through descriptors in the first `read_bytes` of its root tables:
-/// its launch rows are read and taken, each a table's or root constants'
-/// (a root view's writes are in no table; a row kind whose contents are
-/// not known, and the view heap's base, may reach the whole heap), and
-/// every write its survey reaches goes through a V# loaded off a table's
-/// SGPR within those bytes (`provenance::writes_within_tables`). The slots the rows name
-/// bound nothing: a program loads at its own offsets from the table's
-/// address. What it may write is then named by the writable views the
-/// queue reads in its tables (docs/shader-draw-form.md §12.4 step 18).
-/// `false` when the container or its rows cannot be read.
+/// only through descriptors in the first `read_bytes` of its root tables
+/// and of the view heap: its launch rows are read and taken, each a
+/// table's, root constants' or the view heap's base (a root view's writes
+/// are in no table; a row kind whose contents are not known may reach
+/// anything), and every write its survey reaches goes through a V#
+/// loaded whole off a table's or the heap's SGPR at a fixed offset within
+/// those bytes (`provenance::writes_within_tables`). The slots the rows
+/// name bound nothing: a program loads at its own offsets from the
+/// table's address. What it may write is then named by the writable views
+/// the queue reads in its tables (docs/shader-draw-form.md §12.4 step 18)
+/// and the heap's first records (step 20). A V# loaded off the heap at an
+/// offset the program computes is not followed, so such a program's
+/// writes stay not known. `false` when the container or its rows cannot
+/// be read.
 pub fn compute_writes_named(container: &[u8], read_bytes: u64) -> bool {
     let Ok(shader) = read(container) else {
         return false;
@@ -1273,16 +1277,28 @@ pub fn compute_writes_named(container: &[u8], read_bytes: u64) -> bool {
     let mut tables = std::collections::BTreeSet::new();
     for source in &map.sources {
         match source.kind {
-            SourceKind::Table { .. } => tables.insert(usize::from(source.first)),
-            SourceKind::Constants { .. } => continue,
-            SourceKind::View { .. } | SourceKind::ViewHeap | SourceKind::Unknown { .. } => {
-                return false
+            SourceKind::Table { .. } | SourceKind::ViewHeap => {
+                tables.insert(usize::from(source.first))
             }
+            SourceKind::Constants { .. } => continue,
+            SourceKind::View { .. } | SourceKind::Unknown { .. } => return false,
         };
     }
     let mut emitter = crate::emit::Emitter::surveying(&shader.program);
     let cases = crate::emit::reach(&mut emitter);
     crate::provenance::writes_within_tables(&cases, &tables, read_bytes)
+}
+
+/// Whether the compute program `container`'s launch names the view
+/// heap's base (`SourceKind::ViewHeap`, docs/shader-draw-form.md §12.4
+/// step 20). `false` when the container or its rows cannot be read: a
+/// dispatch of it is then refused before its launch is filled.
+pub fn compute_names_view_heap(container: &[u8]) -> bool {
+    let Ok(shader) = read(container) else {
+        return false;
+    };
+    let map = shader.evidence.compute_launch_sgprs();
+    map.is_ok_and(|map| map.sources.iter().any(|s| s.kind == SourceKind::ViewHeap))
 }
 
 /// A compute program's `container`'s user-SGPR table rows, raw, for a
