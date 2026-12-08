@@ -4718,9 +4718,13 @@ compute, and drawn from what the waves exported.
     the default entry and urgent when a mesh draw marked the program.
     Meanwhile its dispatches that want more are refused
     `PipelineCompiling`; if it is not made they are refused `Memory`.
-    Once made, a dispatch is given up to eight regions and runs on the
-    wide entry only when given more than three: a dispatch that fits in
-    three keeps the default entry. Without compiles aside (tests) the
+    The wide compile starts only once the default entry is made: a
+    dispatch is refused `PipelineCompiling` for the default entry before
+    its regions are attempted, so a widened program's two compiles run
+    one after the other. Once made, a dispatch is given up to eight
+    regions and runs on the wide entry only when given more than three
+    (`entry_regions`): a dispatch that fits in three keeps the default
+    entry. Without compiles aside (tests) the
     wide entry is made in line and the dispatch attempted again. The
     wide state is kept per program, not per text. **No switch and no
     hatch:** nothing is skipped, forced or approximated that was not
@@ -4729,12 +4733,15 @@ compute, and drawn from what the waves exported.
     bytecode, warm driver caches. The wide entry, over the shader
     crate's test corpus (821 programs, `compute_waves(64)`), is 76.7 MB
     of HLSL as default entries and 79.7 MB as wide ones, about 3.6 KB an
-    entry more for any program size (the first form's measurement of the
-    corpus's 821 compute entries: 77,957,682 to 80,475,111 bytes), and
-    compiles about three times as long as its default entry; a widened
-    program pays for both compiles, once, on a worker. Owed from the
-    next run: how many programs are widened, their wide compile times,
-    and `anaconda-measure` before and after. **Not taken:** a loop over
+    entry more for any program size, and compiles about three times as long as its default entry; a widened
+    program pays for both compiles, once, on a worker. A wide entry is
+    ranked by its default entry's length and compiler, so at the DXC
+    threshold it may be queued as an FXC job that DXC compiles; one
+    below the threshold goes to FXC, where compile time is worst
+    (sending every wide entry to DXC is decided after the next run's
+    wide compile times). The measure line counts the programs widened
+    (`widened`). Owed from the next run: that count, their wide compile
+    times, and `anaconda-measure` before and after. **Not taken:** a loop over
     the headers that is not unrolled, with one switch for the load
     (fewer tests to compile, more run time; a candidate for the wide
     entry only if its compiles hurt); a UAV array indexed with
@@ -4749,17 +4756,27 @@ compute, and drawn from what the waves exported.
     places, stores and atomics; the two lowerings agreeing on stops,
     layout, shape tables and assumptions; `compute_entry_wide` equal to
     the wide lowering's entry and refusing what it refuses;
-    `wants_wider`; `dispatch_regions` giving four to eight regions and
-    refusing a ninth; a corpus program that reads the eighth region and
-    writes it and the first, run by the interpreter), every corpus
+    `wants_wider`; `entry_regions`; `dispatch_regions` giving four to
+    eight regions and refusing a ninth; a corpus program that reads the
+    eighth region and writes it and the first, run by the interpreter;
+    the table-stores program through three slots, its text, its
+    lowering, its slot survey and its stores through each by the
+    interpreter; the measure line's `widened`), every corpus
     program's draw, mesh and compute text compared with the text before
     this step and found identical, and clippy-clean for a Windows
     target. Written for WARP in Windows CI, not run here: the
     three-region writes on the default and the wide entry and the
     last-region program on the wide one, each region bound to its own
     view, compared with the interpreter; a dispatch through the resolver
-    and the replay storing through its eighth region, in line, which
-    widens the program; the same compiled aside, refused as compiling
-    until the wide entry is made while a three-region dispatch of the
-    program is made; and the table with a buffer in each of eight slots,
-    its unread slots passed over by the survey. Not run in the game.
+    and the replay storing through buffers in three slots, each in its
+    own commit, four regions after the survey, compiled in line: it is
+    refused past three, the program is widened once, and the dispatch is
+    made on the wide entry over the wide root signature; the same
+    compiled aside: refused as compiling at the first dispatch past
+    three after the default entry is made, made once the wide entry is,
+    while a dispatch of the program within three is made on the default
+    entry before and after; and the table with a buffer in each of
+    eight slots, its unread slots passed over by the survey, widening
+    nothing. The first form of these resolver tests stored through one
+    slot, which the survey cut to two regions, so they never widened.
+    Not run in the game.
