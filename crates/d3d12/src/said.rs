@@ -93,16 +93,8 @@ pub enum RegionRefusal {
         /// Why no region was opened at its start.
         why: Box<RegionRefusal>,
     },
-    /// The region at the view heap's start does not hold all of it
-    /// (§12.4 step 43).
-    HeapStraddles {
-        /// The heap's span.
-        heap: Span,
-        /// The region opened at its start.
-        region: Span,
-    },
     /// The view heap, read by its low half, would be served bytes of the
-    /// first region (§12.4 step 43).
+    /// first region at addresses not their own (§12.4 step 43).
     Shadowed {
         /// The heap's span.
         heap: Span,
@@ -161,10 +153,6 @@ impl fmt::Display for RegionRefusal {
                 "the buffer {buffer} of root table {parameter} slot {slot}, read by its low half, lands in the earlier region {region}"
             ),
             RegionRefusal::Heap { heap, why } => write!(f, "the view heap {heap}: {why}"),
-            RegionRefusal::HeapStraddles { heap, region } => write!(
-                f,
-                "the view heap {heap} runs past the region {region} at its start"
-            ),
             RegionRefusal::Shadowed { heap, region } => write!(
                 f,
                 "the view heap {heap}, read by its low half, lands in the first region {region}"
@@ -398,13 +386,6 @@ mod tests {
                 },
                 "the buffer 0x50f0+0x20 of root table 2 slot 1 runs past the region \
                  0x5000+0x100 opened at it",
-            ),
-            (
-                RegionRefusal::HeapStraddles {
-                    heap: span(0x8000, 0x300),
-                    region: span(0x8000, 0x200),
-                },
-                "the view heap 0x8000+0x300 runs past the region 0x8000+0x200 at its start",
             ),
             (
                 RegionRefusal::BufferShadowed {

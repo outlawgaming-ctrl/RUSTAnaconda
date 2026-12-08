@@ -4357,7 +4357,7 @@ compute, and drawn from what the waves exported.
     their size at its creation (`ViewHeap`), in place of the start
     alone; a launch row still takes the start's low half. **The
     region:** after the first table's region, when the launch names the
-    heap and that region does not hold the heap whole, the region opened
+    heap and the heap does not start in that region, the region opened
     at the heap's start is given second, before any named buffer's
     (`heap_region`, then `dispatch_regions` given both), through the
     same opener as the others (held, wholly committed, unordered access,
@@ -4370,12 +4370,20 @@ compute, and drawn from what the waves exported.
     first region or not, since the wave's 64-bit sum carries into a high
     half that is not the heap's and is read as a true address (below
     4 GiB the carried sum is the true address, and the heap is given); a
-    heap that starts in the first region and runs past it is refused
-    `HeapStraddles`; a heap any of whose bytes, taken by their low half,
-    land in the first region is refused `Shadowed`. A heap whose opened
-    region does not hold it whole is refused `HeapStraddles`, and one
-    whose region cannot be opened is refused with the opener's reason,
-    its line naming the view heap. **Buffers:** a named buffer whose
+    heap any of whose bytes, taken by their low half, land in the first
+    region at an address not their own (`low_span_misreads`: the region
+    moved by a whole nonzero number of 4 GiB meets the heap's span) is
+    refused `Shadowed`, and one whose region cannot be opened is refused
+    with the opener's reason, its line naming the view heap. A heap's
+    span may run on past the region at its start: a title run showed a
+    heap of more descriptors than its own commit holds, its span running
+    through the commits after it that hold the table rings, the first
+    table's among them. A heap byte in the first region there is that
+    region's own byte, so it is not shadowed, and a record past the
+    heap's commit is read from whichever given region holds it, or stops
+    the wave, counted, as any load outside its regions does. (A first
+    build refused both cases, as `Shadowed` and `HeapStraddles`; the run
+    showed every program naming the heap refused so.) **Buffers:** a named buffer whose
     base has a high half of 0, read by its low half, that lands in a
     region given before the one that holds it, the heap's now among
     them, is refused `BufferShadowed`: `mem_place` takes the first

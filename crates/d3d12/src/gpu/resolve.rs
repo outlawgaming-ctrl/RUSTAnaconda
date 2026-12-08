@@ -82,10 +82,10 @@
 //!   region of the first table its launch map names as its first memory
 //!   region, written in place ([`Unresolved::Memory`] when there is none
 //!   or it is over 4 GiB), then, when its launch names the view heap and
-//!   that region does not hold the heap whole, the heap's region
-//!   ([`heap_region`], docs/shader-draw-form.md §12.4 step 43; `Memory`
-//!   when it cannot be opened, straddles, or its low half would read the
-//!   first region), the regions of the named buffers those do not hold,
+//!   the heap does not start in that region, the region at the heap's
+//!   start ([`heap_region`], docs/shader-draw-form.md §12.4 step 43;
+//!   `Memory` when it cannot be opened or its low half would read the
+//!   first region at addresses not its own), the regions of the named buffers those do not hold,
 //!   up to `COMPUTE_REGIONS` in all ([`dispatch_regions`]; `Memory` past
 //!   them), one launch block for each of its passes
 //!   ([`compute_passes`], [`compute_pass_launch`]), the shared `waves`
@@ -905,10 +905,6 @@ fn regions_refusal(refusal: RegionsRefusal<WritableRegion, RegionRefusal>) -> Re
                 region: region.span(),
             }
         }
-        RegionsRefusal::HeapStraddles { heap, region } => RegionRefusal::HeapStraddles {
-            heap: heap_span(heap),
-            region: region.span(),
-        },
         RegionsRefusal::Shadowed { heap, region } => RegionRefusal::Shadowed {
             heap: heap_span(heap),
             region: region.span(),

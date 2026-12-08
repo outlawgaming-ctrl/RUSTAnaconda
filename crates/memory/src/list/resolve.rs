@@ -428,17 +428,9 @@ pub enum RegionsRefusal<R, E> {
         /// The earlier region.
         region: R,
     },
-    /// The region at the view heap's start, opened or the first region,
-    /// does not hold all of it.
-    HeapStraddles {
-        /// The heap.
-        heap: ViewHeap,
-        /// The region at its start.
-        region: R,
-    },
     /// The view heap, read by its low half as its launch row holds it,
     /// would be served bytes of `region`, the first region, which a wave
-    /// is given before the heap's own.
+    /// is given before the heap's own, at an address that is not theirs.
     Shadowed {
         /// The heap.
         heap: ViewHeap,
@@ -456,18 +448,20 @@ pub enum RegionsRefusal<R, E> {
 
 /// The region a dispatch whose launch names the view `heap` is given for
 /// it after `first`, the first table's (docs/shader-draw-form.md §12.4
-/// step 43): `None` when `first` holds the heap's whole span, else the
-/// region `open` gives at its start. `span` gives a region's first byte
-/// and bytes. Refused, before anything is opened, as
-/// [`RegionsRefusal::HeapCarries`] when the wave's sum of the heap's low
-/// half and an offset would carry into a high half that is not the
-/// heap's, and as [`RegionsRefusal::HeapStraddles`] when the heap starts
-/// in `first` and runs past its end. The heap's region comes second,
-/// before any buffer's, so only `first` can serve a heap address taken
-/// by its low half: refused as [`RegionsRefusal::Shadowed`] when it
-/// would. Then refused as [`RegionsRefusal::HeapStraddles`] when the
-/// region opened does not hold the heap whole, and as
-/// [`RegionsRefusal::Open`] when none is opened.
+/// step 43): `None` when the heap starts in `first`, else the region
+/// `open` gives at its start. `span` gives a region's first byte and
+/// bytes. A heap's span may run on past that region: a title's heap can
+/// hold its table rings in the commits after its own, which are then
+/// regions of their own or not given, and a record read there outside
+/// every region stops the wave, counted. Refused, before anything is
+/// opened, as [`RegionsRefusal::HeapCarries`] when the wave's sum of the
+/// heap's low half and an offset would carry into a high half that is
+/// not the heap's. The heap's region comes second, before any buffer's,
+/// so only `first` can serve a heap address taken by its low half:
+/// refused as [`RegionsRefusal::Shadowed`] when it would serve one at
+/// another true address ([`low_span_misreads`]); where `first` truly lies
+/// inside the heap's span it serves those addresses their own bytes.
+/// Then refused as [`RegionsRefusal::Open`] when none is opened.
 pub fn heap_region<R: Clone, E>(
     first: &R,
     heap: ViewHeap,
@@ -480,32 +474,17 @@ pub fn heap_region<R: Clone, E>(
     if carries {
         return Err(RegionsRefusal::HeapCarries { heap });
     }
-    let holds_heap = |region: &R| {
-        let (base, len) = span(region);
-        let offset = heap.start.wrapping_sub(base);
-        offset < len && heap.bytes <= len - offset
-    };
     let (base, len) = span(first);
     if heap.start.wrapping_sub(base) < len {
-        if holds_heap(first) {
-            return Ok(None);
-        }
-        return Err(RegionsRefusal::HeapStraddles {
-            heap,
-            region: first.clone(),
-        });
+        return Ok(None);
     }
-    if low_span_lands(heap.start, heap.bytes, base, len) {
+    if low_span_misreads(heap.start, heap.bytes, base, len) {
         return Err(RegionsRefusal::Shadowed {
             heap,
             region: first.clone(),
         });
     }
-    let region = open(heap.start).map_err(RegionsRefusal::Open)?;
-    if !holds_heap(&region) {
-        return Err(RegionsRefusal::HeapStraddles { heap, region });
-    }
-    Ok(Some(region))
+    open(heap.start).map(Some).map_err(RegionsRefusal::Open)
 }
 
 /// The view heap a dispatch is given a region for: the bound one, when
@@ -834,6 +813,30 @@ const LOW_HALF_SPAN: u64 = 1 << u32::BITS;
 fn low_span_lands(at: u64, bytes: u64, base: u64, len: u64) -> bool {
     let offset = u64::from((at as u32).wrapping_sub(base as u32));
     bytes != 0 && (offset < len || offset + bytes > LOW_HALF_SPAN)
+}
+
+/// Whether any of `bytes` bytes from `at`, taken by its low half and
+/// widened against the region of `len` bytes at `base`, lands in that
+/// region at an address other than its own. A low half widens to the
+/// region's `base + offset`, where `offset` is the low halves' difference
+/// mod 4 GiB, so the addresses it lands on are those of the region moved
+/// by a whole number of 4 GiB; moved by none they are the byte's own.
+fn low_span_misreads(at: u64, bytes: u64, base: u64, len: u64) -> bool {
+    if bytes == 0 || len == 0 {
+        return false;
+    }
+    let span = i128::from(LOW_HALF_SPAN);
+    let (start, end) = (i128::from(at), i128::from(at) + i128::from(bytes));
+    let (base, len) = (i128::from(base), i128::from(len));
+    // Each copy of the region a whole number of 4 GiB away that could meet
+    // the bytes: from the one ending past `start` to the one starting
+    // before `end`.
+    let first = (start - base - len).div_euclid(span);
+    let last = (end - base).div_euclid(span);
+    (first..=last).any(|copy| {
+        let from = base + copy * span;
+        copy != 0 && from < end && from + len > start
+    })
 }
 
 /// [`Unresolved::FetchRegion`] when a root view at `view` chose the
@@ -2947,7 +2950,7 @@ mod tests {
     }
 
     #[test]
-    fn a_heap_the_first_region_holds_whole_opens_nothing() {
+    fn a_heap_that_starts_in_the_first_region_opens_nothing() {
         let first = (0x1_1000_0000, 0x1000_0000);
         let heap = ViewHeap {
             start: 0x1_1800_0000,
@@ -2960,10 +2963,17 @@ mod tests {
             bytes: 0x100,
         };
         assert_eq!(heap_given(first, at_end, first).0, Ok(None));
+        // One that runs on past its end: the rest lies in the commits
+        // after it, given or not.
+        let past_end = ViewHeap {
+            bytes: 0x1000,
+            ..at_end
+        };
+        assert_eq!(heap_given(first, past_end, first), (Ok(None), Vec::new()));
     }
 
     #[test]
-    fn a_heap_in_its_own_commit_is_given_that_region_or_refused_if_it_straddles() {
+    fn a_heap_in_its_own_commit_is_given_that_region_whatever_its_span() {
         let first = (0x1_1000_0000, 0x1000_0000);
         let heap = ViewHeap {
             start: 0x2_4000_0000,
@@ -2974,14 +2984,10 @@ mod tests {
             heap_given(first, heap, own),
             (Ok(Some(own)), vec![heap.start])
         );
+        // A commit shorter than the heap's span: given, as a title's heap
+        // may hold its table rings in the commits after its own.
         let short = (heap.start, heap.bytes - 1);
-        assert_eq!(
-            heap_given(first, heap, short).0,
-            Err(RegionsRefusal::HeapStraddles {
-                heap,
-                region: short
-            })
-        );
+        assert_eq!(heap_given(first, heap, short).0, Ok(Some(short)));
         let refused = heap_region(&first, heap, |_| Err("not held".to_string()), span);
         assert_eq!(refused, Err(RegionsRefusal::Open("not held".to_string())));
     }
@@ -3014,7 +3020,9 @@ mod tests {
 
     #[test]
     fn a_heap_that_ends_at_the_first_regions_base_is_not_shadowed() {
-        let first = (0x1_4100_0000, 0x200_0000);
+        // The first region 4 GiB above the heap's: a low half past the
+        // heap's end would widen into it at another address.
+        let first = (0x2_4100_0000, 0x200_0000);
         let heap = ViewHeap {
             start: 0x1_4000_0000,
             bytes: 0x100_0000,
@@ -3097,23 +3105,69 @@ mod tests {
     }
 
     #[test]
-    fn a_heap_starting_in_the_first_region_and_running_past_it_straddles() {
-        let first = (0x1_1000_0000, 0x1000);
+    fn a_heap_whose_span_holds_the_first_region_is_not_shadowed() {
+        // A title's heap holding its table rings in the commits after its
+        // own: the first region (a table's commit) lies inside the heap's
+        // span, so a low half widened into it reads its own bytes.
         let heap = ViewHeap {
-            start: 0x1_1000_0800,
-            bytes: 0x1000,
+            start: 0x1_2c6f_0000,
+            bytes: 0x260_0000,
         };
+        let first = (0x1_2d1f_0000, 0x1b0_0000);
+        let own = (heap.start, 0xa0_0000);
         assert_eq!(
-            heap_given(first, heap, first),
-            (
-                Err(RegionsRefusal::HeapStraddles {
-                    heap,
-                    region: first
-                }),
-                Vec::new()
-            ),
-            "the first region's commit, nothing opened"
+            heap_given(first, heap, own),
+            (Ok(Some(own)), vec![heap.start])
         );
+        // The same region 4 GiB higher reads other bytes: shadowed.
+        let above = (first.0 + LOW_HALF_SPAN, first.1);
+        assert_eq!(
+            heap_given(above, heap, own).0,
+            Err(RegionsRefusal::Shadowed {
+                heap,
+                region: above
+            })
+        );
+    }
+
+    #[test]
+    fn a_low_span_misreads_only_where_it_widens_to_another_address() {
+        let gib4 = LOW_HALF_SPAN;
+        // Truly inside the region: its own bytes.
+        assert!(!low_span_misreads(0x1_1000, 0x100, 0x1_0000, 0x10_0000));
+        // The region 4 GiB lower or higher: another address.
+        assert!(low_span_misreads(
+            gib4 + 0x1_1000,
+            0x100,
+            0x1_0000,
+            0x10_0000
+        ));
+        assert!(low_span_misreads(
+            0x1_1000,
+            0x100,
+            gib4 + 0x1_0000,
+            0x10_0000
+        ));
+        // Ending at the copy's base, or starting at its end: misses it.
+        assert!(!low_span_misreads(gib4, 0x1_0000, 0x1_0000, 0x10_0000));
+        assert!(!low_span_misreads(
+            gib4 + 0x11_0000,
+            0x10,
+            0x1_0000,
+            0x10_0000
+        ));
+        assert!(low_span_misreads(gib4, 0x1_0001, 0x1_0000, 0x10_0000));
+        // A span that holds the region and runs on into the next window.
+        assert!(!low_span_misreads(0x8000, 0x20_0000, 0x1_0000, 0x10_0000));
+        assert!(low_span_misreads(
+            0x8000,
+            gib4 + 0x2_0000,
+            0x1_0000,
+            0x10_0000
+        ));
+        // No bytes, or no region, misread nothing.
+        assert!(!low_span_misreads(gib4 + 0x1_1000, 0, 0x1_0000, 0x10_0000));
+        assert!(!low_span_misreads(gib4 + 0x1_1000, 0x100, 0x1_0000, 0));
     }
 
     #[test]
