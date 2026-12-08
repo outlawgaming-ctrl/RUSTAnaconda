@@ -5772,6 +5772,18 @@ mod tests {
     }
 
     #[test]
+    fn a_host_failure_never_counts_fewer_launches_than_indirect_reads() {
+        // A host that marks an indirect mesh read but not its launch.
+        let executed = Executed {
+            draws_mesh_indirect_assumed: 2,
+            ..Executed::default()
+        };
+        let failed = executed.host_failed();
+        assert_eq!(failed.mesh_indirect_refused.of(Unresolved::Host), 2);
+        assert_eq!(failed.mesh_direct_refused.of(Unresolved::Host), 0);
+    }
+
+    #[test]
     fn a_made_dispatch_of_a_depth_assumed_program_counts_the_assumption() {
         let dispatched = |depth_assumed| {
             let mut r = Recording::new();
