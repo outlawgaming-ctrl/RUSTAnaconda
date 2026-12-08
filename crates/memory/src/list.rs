@@ -33,8 +33,6 @@ pub mod indirect;
 pub mod replay;
 pub mod resolve;
 pub mod shader_view;
-// Used from the next commit of step 47 on.
-#[allow(dead_code)]
 mod stale_bytes;
 pub mod table;
 pub mod target;

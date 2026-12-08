@@ -28,10 +28,11 @@
 //!
 //! The tables of every other dispatch not after a mark are read too
 //! ([`WantedTables::writers`]): a refused dispatch whose tables were read
-//! may write only the buffers the host's writable records in them overlap
-//! ([`TableRead::writes_through`]), so replay leaves only those stale
-//! (docs/shader-draw-form.md §12.4 step 18), and of those only the
-//! records in the slots its program stores through (step 33). Each
+//! may write only the bytes of the host's writable records in them, in the
+//! buffers those overlap ([`TableRead::writes_through`]), so replay leaves
+//! only those bytes stale (docs/shader-draw-form.md §12.4 steps 18 and
+//! 47), and of those only the records in the slots its program stores
+//! through (step 33). Each
 //! writable record read is kept in [`WriteTargets`] for the run: an
 //! indirect argument no such view overlaps is read as the CPU's.
 //!
@@ -41,7 +42,7 @@
 //! write through them is named as a table's is (docs/shader-draw-form.md
 //! §12.4 step 21).
 
-use super::indirect::{Argument, Writer};
+use super::indirect::{Argument, ViewWrite, Writer};
 use super::replay::{may_be_shown, FirstDispatches, FirstMeshIndirects};
 use super::view::{BufferView, DESCRIPTOR_BYTES};
 use super::{
@@ -491,9 +492,9 @@ pub struct TableRead {
     /// reaches).
     pub unknown_slots: SlotMask,
     /// Each slot with a bit in a [`SlotMask`] holding a writable view, with
-    /// each buffer marked GPU-written the view overlaps, in slot order:
-    /// what a dispatch may write through that slot.
-    pub slot_writes: Vec<(u16, u64)>,
+    /// the view's bytes in each buffer marked GPU-written it overlaps, in
+    /// slot order: what a dispatch may write through that slot.
+    pub slot_writes: Vec<(u16, ViewWrite)>,
     /// The slots read that a view creation of any kind the host did not
     /// serve last named, lowest first: what they hold, zeros included, is
     /// not the view the title's GPU uses there
@@ -559,22 +560,22 @@ impl TableRead {
         self.unserved_slots.binary_search(&slot).is_ok()
     }
 
-    /// The title addresses of the buffers marked GPU-written that a
-    /// writable view in the slots of `slots`, a bit for each, overlaps,
-    /// lowest first, once each: what a dispatch that stores only through
-    /// those slots may write through the table. `None` when that is not
+    /// The writable views in the slots of `slots`, a bit for each, each in
+    /// every buffer marked GPU-written it overlaps, lowest first, once
+    /// each: what a dispatch that stores only through those slots may
+    /// write through the table (§12.4 step 47). `None` when that is not
     /// known: the table was not read, or one of those slots is unknown
     /// ([`Self::unknown_slots`]). Other slots are neither tested nor
     /// named (docs/shader-draw-form.md §12.4 step 33).
-    pub fn writes_through(&self, slots: SlotMask) -> Option<Vec<u64>> {
+    pub fn writes_through(&self, slots: SlotMask) -> Option<Vec<ViewWrite>> {
         if self.descriptors.is_none() || self.unknown_slots.meets(slots) {
             return None;
         }
-        let mut writes: Vec<u64> = self
+        let mut writes: Vec<ViewWrite> = self
             .slot_writes
             .iter()
             .filter(|&&(slot, _)| slots.contains(slot))
-            .map(|&(_, buffer)| buffer)
+            .map(|&(_, view)| view)
             .collect();
         writes.sort_unstable();
         writes.dedup();
@@ -589,24 +590,51 @@ impl TableRead {
     }
 }
 
+/// The bytes of the views [`TableRead::naming`] names from each buffer's
+/// first byte: past where the replay tests place their arguments.
+#[cfg(test)]
+pub(crate) const NAMED_VIEW_BYTES: u64 = 0x100;
+
+/// The view of [`NAMED_VIEW_BYTES`] from the first byte of `buffer`.
+#[cfg(test)]
+pub(crate) fn named_view(buffer: u64) -> ViewWrite {
+    ViewWrite {
+        buffer,
+        at: buffer,
+        bytes: NAMED_VIEW_BYTES,
+    }
+}
+
 #[cfg(test)]
 impl TableRead {
-    /// A read of table `index` at `handle` whose slot 0 names `writes`,
-    /// every slot known; unread when `None`.
+    /// A read of table `index` at `handle` whose slot 0 names a view of
+    /// [`NAMED_VIEW_BYTES`] from the first byte of each buffer of
+    /// `writes`, every slot known; unread when `None`.
     pub(crate) fn naming(index: u32, handle: u64, writes: Option<Vec<u64>>) -> TableRead {
+        let views = writes.map(|buffers| buffers.into_iter().map(named_view).collect());
+        Self::naming_views(index, handle, views)
+    }
+
+    /// A read of table `index` at `handle` whose slot 0 names `views`,
+    /// every slot known; unread when `None`.
+    pub(crate) fn naming_views(
+        index: u32,
+        handle: u64,
+        views: Option<Vec<ViewWrite>>,
+    ) -> TableRead {
         TableRead {
             index,
             handle,
-            descriptors: writes.as_ref().map(|_| Vec::new()),
-            unknown_slots: if writes.is_some() {
+            descriptors: views.as_ref().map(|_| Vec::new()),
+            unknown_slots: if views.is_some() {
                 SlotMask::NONE
             } else {
                 SlotMask::ALL
             },
-            slot_writes: writes
+            slot_writes: views
                 .unwrap_or_default()
                 .into_iter()
-                .map(|b| (0, b))
+                .map(|view| (0, view))
                 .collect(),
             unserved_slots: Vec::new(),
         }
@@ -638,7 +666,7 @@ fn slots_written(
     handle: u64,
     descriptors: &[ReadDescriptor],
     targets: &WriteTargets,
-) -> (SlotMask, Vec<(u16, u64)>) {
+) -> (SlotMask, Vec<(u16, ViewWrite)>) {
     let slot_bytes = DESCRIPTOR_BYTES as u64;
     // Each slot is looked up only when one of them is unserved.
     let any_unserved = targets.unserved_in(handle, u64::from(SlotMask::SLOTS) * slot_bytes);
@@ -655,8 +683,12 @@ fn slots_written(
             continue;
         }
         if let Some(view) = descriptor.writable_view() {
-            let buffers = targets.gpu_written_in(view.address, view.bytes());
-            writes.extend(buffers.into_iter().map(|buffer| (slot, buffer)));
+            let (at, bytes) = (view.address, view.bytes());
+            let buffers = targets.gpu_written_in(at, bytes);
+            let views = buffers
+                .into_iter()
+                .map(|buffer| ViewWrite { buffer, at, bytes });
+            writes.extend(views.map(|view| (slot, view)));
         }
     }
     (unknown, writes)
@@ -1135,6 +1167,20 @@ mod tests {
         view.descriptor().to_vec()
     }
 
+    /// The bytes of a [`record`] of four elements.
+    const RECORD_BYTES: u64 = 0x10;
+
+    /// The writes of [`record`]s of four elements, each as its buffer and
+    /// first byte.
+    fn record_writes(list: &[(u64, u64)]) -> Option<Vec<ViewWrite>> {
+        let view = |&(buffer, at)| ViewWrite {
+            buffer,
+            at,
+            bytes: RECORD_BYTES,
+        };
+        Some(list.iter().map(view).collect())
+    }
+
     /// Every slot of a table read, for a dispatch that may store through
     /// any.
     const ALL_SLOTS: SlotMask = SlotMask(u8::MAX as u64);
@@ -1175,10 +1221,16 @@ mod tests {
         let writable = BufferView::from_descriptor(&record(0x20_0ff0, 4, true));
         assert!(writable.is_some());
         assert_eq!(descriptors[1].writable_view(), writable);
-        assert_eq!(read.writes_through(ALL_SLOTS), Some(vec![0x20_0000]));
+        assert_eq!(
+            read.writes_through(ALL_SLOTS),
+            record_writes(&[(0x20_0000, 0x20_0ff0)])
+        );
         // Not logged, its buffers are not checked, but its writes are named.
         let unlogged = TableRead::of(0, 0xabc0, Some(&bytes), &targets, false);
-        assert_eq!(unlogged.writes_through(ALL_SLOTS), Some(vec![0x20_0000]));
+        assert_eq!(
+            unlogged.writes_through(ALL_SLOTS),
+            record_writes(&[(0x20_0000, 0x20_0ff0)])
+        );
         // A V# the title wrote itself, or a handle number read as one of
         // some records: not the host's record, so what is written through
         // it is not known.
@@ -1192,7 +1244,10 @@ mod tests {
         // known, writing nothing (docs/shader-draw-form.md §12.4 step 40).
         let no_records = with_slot(&bytes, 4, &v_sharp(0x98, 0));
         let read = TableRead::of(0, 0xabc0, Some(&no_records), &targets, true);
-        assert_eq!(read.writes_through(ALL_SLOTS), Some(vec![0x20_0000]));
+        assert_eq!(
+            read.writes_through(ALL_SLOTS),
+            record_writes(&[(0x20_0000, 0x20_0ff0)])
+        );
         // An unordered-access view the host did not make named one of its
         // descriptors: its bytes may be an older record.
         targets.view_created(0xabc0 + 0xe0, false);
@@ -1216,7 +1271,7 @@ mod tests {
         let read = TableRead::of(0, 0xabc0, Some(&across), &targets, true);
         assert_eq!(
             read.writes_through(ALL_SLOTS),
-            Some(vec![0x20_0000, 0x20_1000])
+            record_writes(&[(0x20_0000, 0x20_0ff8), (0x20_1000, 0x20_0ff8)])
         );
         let unread = TableRead::of(0, 0xabc0, None, &targets, true);
         assert_eq!(unread.writable_views().count(), 0);
@@ -1243,11 +1298,17 @@ mod tests {
         };
         let named = read(&bytes, &targets);
         // A writable record outside the mask is not named.
-        assert_eq!(named.writes_through(SLOT_4), Some(vec![0x20_0000]));
-        assert_eq!(named.writes_through(SLOT_1), Some(vec![0x10_0000]));
+        assert_eq!(
+            named.writes_through(SLOT_4),
+            record_writes(&[(0x20_0000, 0x20_0000)])
+        );
+        assert_eq!(
+            named.writes_through(SLOT_1),
+            record_writes(&[(0x10_0000, 0x10_0000)])
+        );
         assert_eq!(
             named.writes_through(SLOT_1.union(SLOT_4)),
-            Some(vec![0x10_0000, 0x20_0000])
+            record_writes(&[(0x10_0000, 0x10_0000), (0x20_0000, 0x20_0000)])
         );
         // Mask 0: a program that stores through no slot writes nothing.
         assert_eq!(named.writes_through(SlotMask::NONE), Some(Vec::new()));
@@ -1258,7 +1319,10 @@ mod tests {
         // Bits past the eight read are unknown too.
         let past_read = SlotMask(!0xff);
         assert_eq!(read_title.unknown_slots, SlotMask(1 << 2).union(past_read));
-        assert_eq!(read_title.writes_through(SLOT_4), Some(vec![0x20_0000]));
+        assert_eq!(
+            read_title.writes_through(SLOT_4),
+            record_writes(&[(0x20_0000, 0x20_0000)])
+        );
         assert_eq!(
             read_title.writes_through(SLOT_4.union(SlotMask(1 << 2))),
             None
@@ -1301,7 +1365,7 @@ mod tests {
         assert_eq!(read(&bytes, &unserved).writes_through(SLOT_4), None);
         assert_eq!(
             read(&bytes, &unserved).writes_through(SLOT_1),
-            Some(vec![0x10_0000])
+            record_writes(&[(0x10_0000, 0x10_0000)])
         );
         assert_eq!(read(&bytes, &unserved).unserved_slots, [4]);
         // An unserved buffer or shader-resource view creation names a slot
@@ -1314,10 +1378,16 @@ mod tests {
         assert!(read_unserved.slot_unserved(1) && !read_unserved.slot_unserved(4));
         assert!(!read_unserved.slot_unserved(DESCRIPTORS_READ as u16));
         assert_eq!(read_unserved.unknown_slots, past_read);
-        assert_eq!(read_unserved.writes_through(SLOT_1), Some(vec![0x10_0000]));
+        assert_eq!(
+            read_unserved.writes_through(SLOT_1),
+            record_writes(&[(0x10_0000, 0x10_0000)])
+        );
         // A slot past those read is not known.
         let short = read(&bytes[..2 * DESCRIPTOR_BYTES], &targets);
-        assert_eq!(short.writes_through(SLOT_1), Some(vec![0x10_0000]));
+        assert_eq!(
+            short.writes_through(SLOT_1),
+            record_writes(&[(0x10_0000, 0x10_0000)])
+        );
         assert_eq!(short.writes_through(SLOT_4), None);
         // An unread table is not known for any mask.
         let unread = TableRead::of(0, 0xabc0, None, &targets, false);
@@ -1502,7 +1572,10 @@ mod tests {
         let read = TableRead::of(0, 0xabc0, Some(&bytes), &targets, false);
         assert_eq!(read.descriptors.as_ref().map(Vec::len), Some(40), "whole");
         let slot_33 = SlotMask::bit(SLOT_33).unwrap();
-        assert_eq!(read.writes_through(slot_33), Some(vec![0x10_0000]));
+        assert_eq!(
+            read.writes_through(slot_33),
+            record_writes(&[(0x10_0000, 0x10_0000)])
+        );
         // Slots 40 to 63 were not read: a store through one is not known.
         assert!(!read.unknown_slots.contains(39) && read.unknown_slots.contains(40));
         assert_eq!(read.writes_through(SlotMask::bit(40).unwrap()), None);

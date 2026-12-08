@@ -132,7 +132,7 @@ use super::barrier::{
     TEXTURE_BARRIERS_MAX,
 };
 use super::indirect::{
-    Argument, Freshness, StaledBy, Staler, Writer, Writes, Written, WrittenCounts,
+    Argument, Freshness, StaledBy, Staler, ViewWrite, Writer, Writes, Written, WrittenCounts,
 };
 use super::table::TableRead;
 use super::target::{bound_targets, Target, TargetKind};
@@ -1992,13 +1992,18 @@ fn writes_named((recording, index): (&Recording, usize), bound: &Bound, unknown:
         let writes = tables
             .iter()
             .map(|table| table.writes_through(compute.write_slots_of(slots, table.index)));
-        let writes: Option<Vec<Vec<u64>>> = writes.collect();
+        let writes: Option<Vec<Vec<ViewWrite>>> = writes.collect();
         writes.filter(|_| read_whole).map(|writes| writes.concat())
     });
     match (compute.writes, named) {
         (ProgramWrites::Unknown | ProgramWrites::PartlyUnknown, _) | (_, None) => Writes::Unknown,
-        (ProgramWrites::Named, Some(named)) => Writes::Named(named),
-        (ProgramWrites::Partly, Some(named)) => Writes::Partly(named),
+        (ProgramWrites::Named, Some(views)) => Writes::Named(views),
+        (ProgramWrites::Partly, Some(views)) => {
+            let mut buffers: Vec<u64> = views.iter().map(|view| view.buffer).collect();
+            buffers.sort_unstable();
+            buffers.dedup();
+            Writes::Partly(buffers)
+        }
     }
 }
 
@@ -2080,7 +2085,7 @@ fn indirect_counts(
         // A stale mesh argument is counted by its first staler, and shown.
         let stale = |written: &Written, host: &mut dyn Host| {
             if names.kind == IndirectKind::Mesh {
-                let staler = written.first_staler(argument.buffer);
+                let staler = written.first_staler(&argument);
                 count_mesh_stale(staler);
                 host.mesh_indirect_stale(argument.buffer, staler, mesh);
             }
@@ -2581,7 +2586,7 @@ mod tests {
     use super::super::barrier::tests::record;
     use super::super::fixtures::{compute, indexed, le};
     use super::super::resolve::dispatch_sgprs;
-    use super::super::table::VIEW_HEAP_INDEX;
+    use super::super::table::{named_view, VIEW_HEAP_INDEX};
     use super::super::target::fixture::{
         depth_desc, entry, render_target_desc, texture_desc, COLOR_FORMAT, DEPTH_FORMAT,
     };
@@ -5748,6 +5753,90 @@ mod tests {
         assert!(host.staled.is_empty());
     }
 
+    /// A list whose dispatch at its returned index, of program 1 under
+    /// `writer` with one root table, runs while [`MESH_BUFFER`] is open,
+    /// and whose indirect mesh dispatch then reads [`MESH_AT`].
+    fn mesh_written_through(writer: Command) -> (Recording, usize) {
+        let mut r = mesh_bound();
+        r.push(writer);
+        let slots = crate::list::ProgramSlots {
+            write_slots: crate::list::ALL_WRITE_SLOTS,
+            ..Default::default()
+        };
+        r.set_program_slots(1, slots);
+        r.push(Command::ComputeRootTable {
+            index: 0,
+            handle: 0xabc0,
+        });
+        push_buffer_barrier(&mut r, &[access(MESH_BUFFER, 0, 0x10)]);
+        let dispatch = r.commands().len();
+        r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        push_buffer_barrier(&mut r, &[access(MESH_BUFFER, 0x10, 0x200)]);
+        r.push(mesh_pipeline(DESCRIPTION, TOPOLOGY_TRIANGLE));
+        push_indirect(&mut r, Some(Writer::Barrier));
+        (r, dispatch)
+    }
+
+    /// A view of `bytes` at `at` in `buffer`.
+    fn view_in(buffer: u64, at: u64, bytes: u64) -> ViewWrite {
+        ViewWrite { buffer, at, bytes }
+    }
+
+    /// A view just past an argument's twelve bytes at `at`, and one over
+    /// its last byte, both in `buffer`.
+    fn beside_and_over(buffer: u64, at: u64) -> [ViewWrite; 2] {
+        [
+            view_in(buffer, at + super::super::MESH_ARGUMENT_BYTES, 0x10),
+            view_in(buffer, at + super::super::MESH_ARGUMENT_BYTES - 1, 0x10),
+        ]
+    }
+
+    #[test]
+    fn a_refused_writer_naming_other_bytes_of_the_ring_leaves_the_argument_fresh() {
+        let undescribed = named_writer(ComputeForm::Undescribed);
+        let why = StaledBy::Refused(Unresolved::ComputeUndescribed);
+        let [beside, _] = beside_and_over(COMPUTE_BUFFER, COMPUTE_AT);
+        let read = super::super::table::TableRead::naming_views(0, 0xabc0, Some(vec![beside]));
+        let r = written_through_read(undescribed, vec![read], 1);
+        let mut host = making([3, 1, 1]);
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(host.reads, [(COMPUTE_AT, true)]);
+        assert_eq!(executed.dispatches_made, 1);
+        assert_eq!(host.staled, [(COMPUTE_BUFFER, Some(1), why)], "still shown");
+        // A mesh argument, by the same rule.
+        let [beside, _] = beside_and_over(MESH_BUFFER, MESH_AT);
+        let (mut r, dispatch) = mesh_written_through(undescribed);
+        let read = super::super::table::TableRead::naming_views(0, 0xabc0, Some(vec![beside]));
+        r.set_dispatch_tables(vec![(dispatch, vec![read])]);
+        let mut host = holding([6, 1, 1]);
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(executed.draws_made, 1);
+        assert_eq!(executed.draws_refused.of(Unresolved::MeshIndirectStale), 0);
+    }
+
+    #[test]
+    fn a_refused_writer_naming_the_argument_s_bytes_refuses_it_stale() {
+        let undescribed = named_writer(ComputeForm::Undescribed);
+        let why = StaledBy::Refused(Unresolved::ComputeUndescribed);
+        let [_, over] = beside_and_over(COMPUTE_BUFFER, COMPUTE_AT);
+        let read = super::super::table::TableRead::naming_views(0, 0xabc0, Some(vec![over]));
+        let r = written_through_read(undescribed, vec![read], 1);
+        let mut host = making([3, 1, 1]);
+        let executed = replay(&[&r], &mut host);
+        assert!(host.reads.is_empty());
+        let stale = Unresolved::ComputeIndirectStale;
+        assert_eq!(executed.dispatches_refused.of(stale), 1);
+        // A mesh argument, shown with the writer that reached its bytes.
+        let [_, over] = beside_and_over(MESH_BUFFER, MESH_AT);
+        let (mut r, dispatch) = mesh_written_through(undescribed);
+        let read = super::super::table::TableRead::naming_views(0, 0xabc0, Some(vec![over]));
+        r.set_dispatch_tables(vec![(dispatch, vec![read])]);
+        let mut host = holding([6, 1, 1]);
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(executed.draws_refused.of(Unresolved::MeshIndirectStale), 1);
+        assert_eq!(host.mesh_stale, [(MESH_BUFFER, Some((Some(1), why)))]);
+    }
+
     #[test]
     fn a_made_dispatch_whose_wave_stopped_stales_only_the_open_buffers_its_tables_name() {
         let stopping = || Fake {
@@ -5810,7 +5899,10 @@ mod tests {
             handle: 0xabc0,
             descriptors: Some(Vec::new()),
             unknown_slots: SlotMask(1 << title_slot),
-            slot_writes: vec![(0, COMPUTE_BUFFER), (STORE_SLOT, OTHER_BUFFER)],
+            slot_writes: vec![
+                (0, named_view(COMPUTE_BUFFER)),
+                (STORE_SLOT, named_view(OTHER_BUFFER)),
+            ],
             unserved_slots: Vec::new(),
         };
         // Outside the store slot: only what the store slot names is stale,
@@ -5865,7 +5957,7 @@ mod tests {
             slot_writes: if title {
                 Vec::new()
             } else {
-                vec![(SLOT, buffer)]
+                vec![(SLOT, named_view(buffer))]
             },
             unserved_slots: Vec::new(),
         };
