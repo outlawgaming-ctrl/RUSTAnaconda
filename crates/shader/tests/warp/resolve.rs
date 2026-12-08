@@ -56,7 +56,7 @@ use anaconda_pipeline::{OPAQUE, TOPOLOGY_TRIANGLE};
 use anaconda_shader::{
     assembly, draw_stop_names, lower, lower_compute, lower_compute_shared, lower_lane,
     lower_lane_fetching, mesh_stop_names, ColourTarget, Launch, Linkage, Lowered, PixelLaunch,
-    STATIC_SHAPE_BYTES,
+    COMPUTE_REGIONS, STATIC_SHAPE_BYTES,
 };
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::export::ColourFormat;
@@ -1709,6 +1709,16 @@ fn dwords_at(address: u64, bytes: usize) -> Vec<u32> {
 /// [`TABLE_STORES`]' entry as program 0, its launch map a table at s4 and
 /// one root constant at s5, its rows naming table 0's `slots`.
 fn stores(slots: Vec<(u8, u16)>) -> Counts {
+    stores_through(0, slots)
+}
+
+/// As [`stores`], with the program loading its buffer descriptor from
+/// table slot `slot` instead of slot 0: the offset of its
+/// `s_load_dwordx4 s[8:11], s[4:5]` (dword 3, bits 0..21) is the slot's.
+fn stores_through(slot: u8, slots: Vec<(u8, u16)>) -> Counts {
+    let mut program = TABLE_STORES.to_vec();
+    assert_eq!(program[3], 0xfa00_0000, "s_load_dwordx4's offset");
+    program[3] |= u32::from(slot) * DESCRIPTOR_BYTES as u32;
     let launch = StageMap {
         user_sgprs: TABLE_STORES_USER_SGPRS,
         sources: vec![
@@ -1725,7 +1735,7 @@ fn stores(slots: Vec<(u8, u16)>) -> Counts {
             },
         ],
     };
-    lowered_program(TABLE_STORES, launch, slots)
+    lowered_program(&program, launch, slots)
 }
 
 /// `program`'s entry as program 0, with its launch map and its rows
@@ -2057,25 +2067,16 @@ fn a_dispatch_whose_heap_has_no_region_is_refused_as_memory() {
 /// What this proves: a named slot that holds a free-list link, not a view
 /// record, is a buffer of no records (§12.4 step 40): the dispatch is made,
 /// its stores through that slot are dropped as out of range, and the
-/// buffer in the next slot is unchanged; records in two more regions at
-/// slots the program never reads a buffer from (the slot survey, made at
-/// the first refusal they cause, §12.4 step 26) are passed over, so the
-/// dispatch is made and those buffers are unchanged. A buffer past the
-/// regions the launch block holds is refused headless
-/// (`anaconda_memory::list::resolve` tests, `PastMost`).
+/// buffer in the next slot is unchanged.
 #[test]
-fn a_link_is_a_buffer_of_no_bytes_and_slots_never_read_as_buffers_are_passed_over() {
+fn a_link_is_a_buffer_of_no_bytes() {
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
     let gpu = Arc::new(gpu);
     // Made first, so freed after the heaps.
-    let (first, second, third) = (
-        Allocation::of(STORE_PATTERN),
-        Allocation::of(STORE_PATTERN),
-        Allocation::of(STORE_PATTERN),
-    );
+    let first = Allocation::of(STORE_PATTERN);
     let title = Title::of(
         &gpu,
         stores(vec![(0, 0), (0, 1), (0, 2)]),
@@ -2083,8 +2084,6 @@ fn a_link_is_a_buffer_of_no_bytes_and_slots_never_read_as_buffers_are_passed_ove
         |dwords| dwords.fill(UNTOUCHED),
     );
     first.commit(title.heaps());
-    second.commit(title.heaps());
-    third.commit(title.heaps());
     let table = title.host as u64 + STORE_TABLE_AT as u64;
     // A free-list link, as the title leaves a descriptor no view filled.
     let mut link = [0u8; DESCRIPTOR_BYTES];
@@ -2101,16 +2100,37 @@ fn a_link_is_a_buffer_of_no_bytes_and_slots_never_read_as_buffers_are_passed_ove
     );
     let untouched = vec![STORE_PATTERN; STORE_BYTES / 4];
     assert!(dwords_at(first.address(), STORE_BYTES) == untouched);
-    // Three records in three regions past the table's; the program reads a
-    // buffer from slot 0 only.
-    write_table(
-        table,
-        &[
-            store_record(first.address()),
-            store_record(second.address()),
-            store_record(third.address()),
-        ],
-    );
+}
+
+/// What this proves: records in more regions than a dispatch is given, at
+/// slots the program never reads a buffer from, are passed over (the slot
+/// survey, made at the first refusal they cause, §12.4 step 26): the table
+/// and a buffer in each of [`COMPUTE_REGIONS`] slots are one region too
+/// many (`Refused::Regions`), the program reads a buffer from slot 0 only,
+/// so the dispatch is made with two, writes slot 0's buffer and leaves the
+/// others unchanged. A buffer past the regions the launch block holds is
+/// refused headless (`anaconda_memory::list::resolve` tests, `PastMost`).
+#[test]
+fn slots_never_read_as_buffers_are_passed_over_past_the_most_regions() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let buffers: Vec<Allocation> = (0..COMPUTE_REGIONS)
+        .map(|_| Allocation::of(STORE_PATTERN))
+        .collect();
+    let slots = (0..COMPUTE_REGIONS as u16).map(|slot| (0, slot)).collect();
+    let title = Title::of(&gpu, stores(slots), BTreeSet::new(), |dwords| {
+        dwords.fill(UNTOUCHED);
+    });
+    for buffer in &buffers {
+        buffer.commit(title.heaps());
+    }
+    let table = title.host as u64 + STORE_TABLE_AT as u64;
+    let records: Vec<_> = buffers.iter().map(|b| store_record(b.address())).collect();
+    write_table(table, &records);
     let executed = title.execute(&store_list(table));
     assert_eq!(executed.dispatches_made, 1, "{executed:?}");
     assert_eq!(
@@ -2118,6 +2138,60 @@ fn a_link_is_a_buffer_of_no_bytes_and_slots_never_read_as_buffers_are_passed_ove
         0,
         "{executed:?}"
     );
-    assert!(dwords_at(second.address(), STORE_BYTES) == untouched);
-    assert!(dwords_at(third.address(), STORE_BYTES) == untouched);
+    assert_stored(&dwords_at(buffers[0].address(), STORE_BYTES));
+    let untouched = vec![STORE_PATTERN; STORE_BYTES / 4];
+    for buffer in &buffers[1..] {
+        assert!(dwords_at(buffer.address(), STORE_BYTES) == untouched);
+    }
+}
+
+/// What this proves (§12.4 step 46): a dispatch given as many regions as
+/// it may hold, the table's and a buffer in each of the next
+/// `COMPUTE_REGIONS - 1` slots, binds the last of them from its view
+/// record: a program that stores through the last slot's buffer writes
+/// that buffer, through a region past the third, and leaves the others
+/// unchanged.
+#[test]
+fn a_dispatch_writes_a_buffer_in_its_last_region() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let buffers: Vec<Allocation> = (1..COMPUTE_REGIONS)
+        .map(|_| Allocation::of(STORE_PATTERN))
+        .collect();
+    let last = (buffers.len() - 1) as u8;
+    let slots = (0..buffers.len() as u16).map(|slot| (0, slot)).collect();
+    let title = Title::of(
+        &gpu,
+        stores_through(last, slots),
+        BTreeSet::new(),
+        |dwords| {
+            dwords.fill(UNTOUCHED);
+        },
+    );
+    for buffer in &buffers {
+        buffer.commit(title.heaps());
+    }
+    let table = title.host as u64 + STORE_TABLE_AT as u64;
+    let records: Vec<_> = buffers.iter().map(|b| store_record(b.address())).collect();
+    write_table(table, &records);
+    let executed = title.execute(&store_list(table));
+    assert_eq!(
+        executed,
+        Executed {
+            dispatches_made: 1,
+            ..Executed::default()
+        }
+    );
+    let untouched = vec![STORE_PATTERN; STORE_BYTES / 4];
+    for buffer in &buffers[..buffers.len() - 1] {
+        assert!(dwords_at(buffer.address(), STORE_BYTES) == untouched);
+    }
+    assert_stored(&dwords_at(
+        buffers[usize::from(last)].address(),
+        STORE_BYTES,
+    ));
 }

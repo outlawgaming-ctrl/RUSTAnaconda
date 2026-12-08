@@ -118,6 +118,17 @@ pub const COMPUTE_WRITABLE_MEMORY_ROOTS: [u32; COMPUTE_REGIONS] = {
     roots
 };
 
+// Each region's root as `compute_root_signature` lists its parameters:
+// the first three among the others, then 11 on, appended.
+const _: () = {
+    let pinned: [u32; COMPUTE_REGIONS] = [5, 6, 8, 11, 12, 13, 14, 15];
+    let mut n = 0;
+    while n < COMPUTE_REGIONS {
+        assert!(COMPUTE_WRITABLE_MEMORY_ROOTS[n] == pinned[n]);
+        n += 1;
+    }
+};
+
 /// The lowest feature level the entries run at: a vertex entry writes its
 /// `stops` buffer, and UAVs outside the pixel and compute stages need
 /// 11_1 (docs/shader-draw-form.md §5).
@@ -290,7 +301,7 @@ pub fn compute_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignatu
         parameter(srv, SHAPE_ARGS_REGISTER),
     ];
     for (n, &register) in WRITABLE_MEMORY_REGISTERS.iter().enumerate().skip(3) {
-        debug_assert_eq!(parameters.len(), COMPUTE_WRITABLE_MEMORY_ROOTS[n] as usize);
+        assert_eq!(parameters.len(), COMPUTE_WRITABLE_MEMORY_ROOTS[n] as usize);
         parameters.push(parameter(uav, register));
     }
     let desc = D3D12_ROOT_SIGNATURE_DESC {

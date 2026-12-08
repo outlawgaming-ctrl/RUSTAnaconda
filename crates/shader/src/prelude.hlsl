@@ -151,7 +151,8 @@ uint2 region_index(uint header, uint2 address)
 // dword-aligned, else 0 and 0: from the first region that gives it. The
 // last region is tried first, so an earlier one that gives it replaces
 // it. A root view has no bounds, and the compiler may run both sides of a
-// select, so each read stays inside its region (index 0 when not given).
+// select, so each read stays inside its region (index 0 when not given;
+// region_load reads every other region at index 0).
 uint2 mem_dword(uint2 address)
 {
     uint value = 0u;

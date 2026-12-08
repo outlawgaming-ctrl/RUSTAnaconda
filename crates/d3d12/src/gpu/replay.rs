@@ -1969,6 +1969,9 @@ impl Recorder<'_> {
             stops,
             passes,
         } = arguments;
+        // The resolver gives at most COMPUTE_REGIONS; any past them would
+        // go unbound.
+        debug_assert!(more.len() < COMPUTE_REGIONS);
         // A region not given is bound to the first again: the launch block
         // gives it 0 dwords, so no read reaches it.
         let bound: [u64; COMPUTE_REGIONS] = std::array::from_fn(|n| match n {
