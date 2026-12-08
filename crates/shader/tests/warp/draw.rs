@@ -238,7 +238,7 @@ fn draw_pipelines_are_made_once_for_each_description() {
     assert_eq!(draws.make(&rectangles), Ok(4));
     // An entry FXC refuses is named.
     let broken = DrawPipeline {
-        pixel: "not hlsl",
+        pixel: Some("not hlsl"),
         ..triangles
     };
     let refused = draws.make(&broken).unwrap_err();
@@ -266,6 +266,15 @@ fn draw_pipelines_are_made_once_for_each_description() {
     assert_eq!(again.state, first.state);
     assert_eq!(listed.asked.load(Ordering::Relaxed), 1);
     assert_eq!(draws.make(&lines), Ok(5));
+    // A pipeline with no pixel shader (§12.4 step 27) writes depth and
+    // stencil only: made with no pixel entry, once, another than `deep`.
+    let depth_only = DrawPipeline {
+        pixel: None,
+        targets: &[],
+        ..deep
+    };
+    assert_eq!(draws.make(&depth_only), Ok(6));
+    assert_eq!(draws.make(&depth_only), Ok(6));
     let Ok(preloaded) = draws.described(0, &listed) else {
         panic!("description 0 not found");
     };
@@ -292,7 +301,7 @@ fn draw_pipelines_compiled_aside_refuse_draws_until_done() {
     draws.compile_aside();
     let triangles = shape_pipeline(&vertex, &pixel, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
     let broken = DrawPipeline {
-        pixel: "not hlsl",
+        pixel: Some("not hlsl"),
         ..triangles
     };
     let listed = Listed {
@@ -362,7 +371,7 @@ fn shape_pipeline<'a>(
     DrawPipeline {
         vertex,
         geometry: None,
-        pixel,
+        pixel: Some(pixel),
         targets: &FLOAT,
         depth: 0,
         topology: topology.0 as u32,
@@ -1446,7 +1455,7 @@ impl Draw {
             &self.root,
             blob_bytes(&self.vs),
             gs.map(blob_bytes),
-            blob_bytes(&self.ps),
+            Some(blob_bytes(&self.ps)),
             &targets,
             state,
         )

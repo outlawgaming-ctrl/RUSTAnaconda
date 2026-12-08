@@ -1303,12 +1303,12 @@ mod tests {
         let fetch = three_inputs();
         let launch = Launch {
             sources: vec![view_at(8, 0)],
-            prim_mask_sgpr: 10,
+            prim_mask_sgpr: Some(10),
         };
         let pipeline = DrawPipeline {
             vertex: "v",
             geometry: None,
-            pixel: "p",
+            pixel: Some("p"),
             targets: &[COLOR_FORMAT, OTHER_COLOR],
             depth: NO_DEPTH,
             topology: 3,
@@ -1360,7 +1360,7 @@ mod tests {
     fn a_root_view_fills_its_pair_and_names_the_memory() {
         let launch = Launch {
             sources: vec![view_at(8, 0), view_at(11, 2)],
-            prim_mask_sgpr: 13,
+            prim_mask_sgpr: Some(13),
         };
         let mut d = draw(Vec::new(), None);
         let srv = Some(Descriptor::Srv);
@@ -1394,7 +1394,7 @@ mod tests {
         );
         let none = Launch {
             sources: Vec::new(),
-            prim_mask_sgpr: 9,
+            prim_mask_sgpr: Some(9),
         };
         assert_eq!(launch_sgprs(&none, &d), Ok((Vec::new(), None)));
         let unknown = Launch {
@@ -1405,7 +1405,7 @@ mod tests {
                     kind: SourceKind::Unknown { kind: 5 },
                 },
             ],
-            prim_mask_sgpr: 11,
+            prim_mask_sgpr: Some(11),
         };
         // Kind 5's SGPR is not written, so the block holds 0 there.
         assert_eq!(
@@ -1422,7 +1422,7 @@ mod tests {
         };
         let launch = Launch {
             sources: vec![view_at(8, 0), table],
-            prim_mask_sgpr: 11,
+            prim_mask_sgpr: Some(11),
         };
         let mut d = draw(Vec::new(), None);
         d.bindings.views.insert(
@@ -1451,7 +1451,7 @@ mod tests {
         };
         let launch = Launch {
             sources: vec![view_at(8, 0), table(10, 3), table(11, 1)],
-            prim_mask_sgpr: 12,
+            prim_mask_sgpr: Some(12),
         };
         let mut d = draw(Vec::new(), None);
         assert_eq!(table_address(&launch, &d), None, "no table bound");
@@ -1466,7 +1466,7 @@ mod tests {
         );
         let no_table = Launch {
             sources: vec![view_at(8, 0)],
-            prim_mask_sgpr: 10,
+            prim_mask_sgpr: Some(10),
         };
         assert_eq!(table_address(&no_table, &d), None, "the map names none");
     }
@@ -1501,7 +1501,7 @@ mod tests {
         };
         let launch = Launch {
             sources: vec![view_at(8, 0), constants],
-            prim_mask_sgpr: 12,
+            prim_mask_sgpr: Some(12),
         };
         let mut d = draw(Vec::new(), None);
         let srv = Some(Descriptor::Srv);
@@ -1600,7 +1600,7 @@ mod tests {
         // A draw binds no view heap, so a launch naming one is refused.
         let launch = Launch {
             sources: vec![heap_row],
-            prim_mask_sgpr: 8,
+            prim_mask_sgpr: Some(8),
         };
         let d = draw(Vec::new(), None);
         assert_eq!(launch_sgprs(&launch, &d), Err(Unresolved::ViewHeapUnbound));

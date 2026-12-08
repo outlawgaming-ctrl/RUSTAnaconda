@@ -52,7 +52,8 @@
 //! binds ([`Bindings`], decoded as a draw's is) and its groups
 //! (docs/shader-draw-form.md §12.4 step 4). It is counted with the draws,
 //! and refused by name under no mesh pipeline ([`Unresolved::MeshNotBound`]),
-//! under one with no pixel shader ([`Unresolved::MeshNoPixel`]) or whose
+//! under one with no pixel shader and no depth format
+//! ([`Unresolved::MeshNoPixel`]) or whose
 //! entries were refused ([`Unresolved::MeshUndescribed`]), as its bind
 //! carries ([`super::MeshGap`], step 25), and with groups in y or z
 //! ([`Unresolved::MeshGroups`]). An indirect mesh
@@ -348,8 +349,9 @@ pub enum Unresolved {
     /// such count, so the bytes are most likely not one.
     MeshIndirectRange,
     /// A mesh dispatch under a mesh pipeline whose stream has no pixel
-    /// shader ([`MeshGap::NoPixelShader`]): a depth-only pass, for which no
-    /// draw entries are made (docs/shader-draw-form.md §12.4 step 25).
+    /// shader and no depth format ([`MeshGap::NoPixelShader`]): it draws
+    /// nothing, so no draw entries are made (docs/shader-draw-form.md
+    /// §12.4 steps 25 and 27).
     MeshNoPixel,
     /// A mesh dispatch under a mesh pipeline whose draw entries were
     /// refused ([`MeshGap::EntriesRefused`], logged once a pipeline).
@@ -2176,8 +2178,8 @@ fn decode_draw(
 
 /// The described mesh pipeline `bound` holds for a mesh dispatch, or why
 /// there is none: no mesh pipeline bound ([`Unresolved::MeshNotBound`]),
-/// one with no pixel shader ([`Unresolved::MeshNoPixel`]) or one whose
-/// entries were refused ([`Unresolved::MeshUndescribed`]).
+/// one with no pixel shader and no depth format
+/// ([`Unresolved::MeshNoPixel`]) or one whose entries were refused ([`Unresolved::MeshUndescribed`]).
 fn mesh_pipeline(bound: &Bound) -> Result<Pipeline, Unresolved> {
     if !bound.mesh {
         return Err(Unresolved::MeshNotBound);

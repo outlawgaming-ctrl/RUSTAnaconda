@@ -362,7 +362,9 @@ compiled, not run here; they run on Windows CI. Not run in the game.
   fetch.
 - **Primitive mask.** Its format is never decoded: the host puts one value
   in the launch SGPR and in `PRIM_MASK`, and the interpreter's rule (an
-  attribute is read only while M0 holds that value) carries over.
+  attribute is read only while M0 holds that value) carries over. A
+  pipeline with no pixel stage is launched with no mask SGPR (§12.4
+  step 27).
 - **Attribute to parameter.** What a pixel attribute reads is console
   pipeline state that is not parsed yet: a vertex parameter by number, or
   a default value where the vertex stage exported none, with flags (flat
@@ -2324,7 +2326,8 @@ compute, and drawn from what the waves exported.
    shared through `Bindings`, and the group count) and calls `Host::mesh`,
    refusing in order: no described mesh pipeline bound
    (`MeshNotBound`), undescribed (since step 25 by why: `MeshNoPixel` for
-   no pixel shader, `MeshUndescribed` for refused entries), `y` or `z` not 1
+   no pixel shader, and since step 27 no depth format either,
+   `MeshUndescribed` for refused entries), `y` or `z` not 1
    (`MeshGroups`), then the draw's own state and binding reasons. An
    indirect dispatch is made as step 6 says; `MeshDispatch` is left for a
    described pipeline the host makes no mesh draw for. On the host,
@@ -3332,3 +3335,49 @@ compute, and drawn from what the waves exported.
    the entries' program bytes counted as they are kept, replaced and
    taken), and clippy-clean for a Windows target. Not run in the game: the next
    run tells the load time.
+27. Built, not run: a pipeline with no pixel shader, served depth-only. A
+   run on main made no mesh draw: nearly every mesh pipeline the title
+   binds has no pixel shader (direct and count-read mesh dispatches
+   refused `MeshNoPixel` 94,392 times; of the indirect ones refused for
+   their count, 523,389 would meet `MeshNoPixel` next and 1,074
+   `MeshUndescribed`). These are depth-only passes, and D3D12 makes a
+   graphics pipeline with no pixel shader. A stream with a vertex or
+   primitive shader, no pixel shader and a depth format is now described
+   (`shaders::of_stream`) from its vertex or mesh entry alone
+   (`Entries` with no pixel half, keyed on no target formats, so every
+   state shares them). Its launch has no primitive mask
+   (`launch::combined` with no pixel stage; `Launch::prim_mask_sgpr` is
+   `None` and the launch block writes none). Its host pipeline has no
+   pixel shader (`DrawPipeline::pixel` `None`), the stream's target
+   formats, and a write mask of 0 on each target; depth, stencil and
+   rasteriser state are the title's. Replay is unchanged: the bind is a
+   described pipeline's, so its mesh dispatches are decoded and handed to
+   the host as any described mesh pipeline's, and a draw call under a
+   vertex pipeline of this kind is made as any draw. On the host, the
+   pixel `stops` argument of a draw with no pixel stop slots points at
+   its piece's base, a draw with no colour target leaves the frame's
+   shown target as it was, and the placeholder fill keys on the draw's
+   own first target. No pass is added to the pipeline's creation; a
+   pipeline that was passed over there is now lowered as the others are,
+   its vertex or mesh half once a code. `MeshNoPixel`
+   (`MeshGap::NoPixelShader`) stays for a mesh pipeline with no pixel
+   shader whose stream names no depth format: it writes nothing, so it is
+   refused by name, not run. A vertex pipeline of that kind has no
+   description, as before. Not lifted here: an indirect mesh dispatch
+   whose count is stale (`MeshIndirectStale`, 1,097,643 in that run) is
+   refused before its pipeline is looked at. Limit: a draw of such a
+   pipeline with colour targets bound still marks them written by a made
+   draw, though it writes none.
+
+   Proof: compiled and unit tested (a mesh and a vertex stream with no
+   pixel shader described, its host pipeline asked with no pixel entry
+   and every target masked, seen failing without the mask; no depth
+   format still refused by name; a launch of one stage with no primitive
+   mask), and clippy-clean for a Windows target. The host pipeline with
+   no pixel shader is made only by the WARP test on Windows CI, and the
+   resolver's stop offsets with no pixel slots (`stage_stops`) only by a
+   unit test there. No test resolves or draws a draw of such a pipeline:
+   its pixel stops at the piece's base, the shown target kept and the
+   placeholder fill of its first target are first met in the game. Not
+   run in the game: the next run tells the mesh draws made and the load
+   time.

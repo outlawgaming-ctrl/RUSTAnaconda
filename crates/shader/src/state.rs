@@ -268,7 +268,7 @@ pub const DRAW_PRIM_MASK: u32 = 0x0000_a5a5;
 
 /// The launch block of a replayed draw (§9.9 step 8) whose entries take
 /// each `(sgpr, value)` of `sgprs` and the primitive mask in
-/// `s[prim_mask_sgpr]`, read `regions` as `memory` and `memory1`
+/// `s[prim_mask_sgpr]` (none for a draw with no pixel stage), read `regions` as `memory` and `memory1`
 /// ([`Layout::launch`]), fetch their
 /// vertices from `buffer` (all zero with none) and sample the image bound
 /// for the T# `image`, if any. Every other SGPR is 0. The
@@ -279,7 +279,7 @@ pub const DRAW_PRIM_MASK: u32 = 0x0000_a5a5;
 /// [`anaconda_pipeline::launch::combined`] refuses.
 pub fn draw_launch(
     sgprs: &[(u8, u32)],
-    prim_mask_sgpr: u8,
+    prim_mask_sgpr: Option<u8>,
     regions: [Region; 2],
     buffer: Option<&Buffer>,
     image: Option<[u32; 8]>,
@@ -296,7 +296,7 @@ pub fn draw_launch(
 /// Panics as [`draw_launch`] does.
 pub fn mesh_pass_launch(
     sgprs: &[(u8, u32)],
-    prim_mask_sgpr: u8,
+    prim_mask_sgpr: Option<u8>,
     regions: [Region; 2],
     image: Option<[u32; 8]>,
     first_group: u32,
@@ -325,14 +325,18 @@ pub fn compute_pass_launch(
 }
 
 /// The wave a replayed draw's launch block is made of: each `(sgpr,
-/// value)` of `sgprs`, the primitive mask in `s[prim_mask_sgpr]`, M0 and
-/// `PRIM_MASK`, every other register 0.
-fn launched(sgprs: &[(u8, u32)], prim_mask_sgpr: u8) -> Wave64 {
+/// value)` of `sgprs`, the primitive mask in `s[prim_mask_sgpr]` if any,
+/// M0 and `PRIM_MASK`, every other register 0. M0 and `PRIM_MASK` are set
+/// even with no mask SGPR: only a pixel entry reads them, and the block's
+/// layout stays one.
+fn launched(sgprs: &[(u8, u32)], prim_mask_sgpr: Option<u8>) -> Wave64 {
     let mut wave = Wave64::new();
     for &(sgpr, value) in sgprs {
         wave.sgprs[usize::from(sgpr)] = value;
     }
-    wave.sgprs[usize::from(prim_mask_sgpr)] = DRAW_PRIM_MASK;
+    if let Some(sgpr) = prim_mask_sgpr {
+        wave.sgprs[usize::from(sgpr)] = DRAW_PRIM_MASK;
+    }
     wave.m0 = DRAW_PRIM_MASK;
     wave.prim_mask = DRAW_PRIM_MASK;
     wave
@@ -1018,7 +1022,7 @@ mod tests {
             base: 0x12_3456_0000,
             dwords: 0x40,
         };
-        let block = draw_launch(&sgprs, 10, [region, Region::NONE], None, None);
+        let block = draw_launch(&sgprs, Some(10), [region, Region::NONE], None, None);
         assert_eq!(block.len(), LAUNCH_SITES);
         assert_eq!(block[8..11], [0x3456_7890, 0x12, DRAW_PRIM_MASK]);
         assert_eq!(block[M0], DRAW_PRIM_MASK);
@@ -1050,11 +1054,22 @@ mod tests {
             "no second region"
         );
         let buffer = Buffer::checked(0x12_3456_7900, 100, 24, 24).unwrap();
-        let block = draw_launch(&sgprs, 10, [region, Region::NONE], Some(&buffer), None);
+        let block = draw_launch(
+            &sgprs,
+            Some(10),
+            [region, Region::NONE],
+            Some(&buffer),
+            None,
+        );
         assert_eq!(
             block[LAUNCH_BUFFER..LAUNCH_IMAGE],
             [0x3456_7900, 0x12, 24, 4]
         );
+        // With no pixel stage no SGPR holds a mask: only those given.
+        let block = draw_launch(&sgprs, None, [region, Region::NONE], None, None);
+        assert_eq!(block[8..10], [0x3456_7890, 0x12]);
+        let mut others = block[..8].iter().chain(&block[10..SGPRS]);
+        assert!(others.all(|&sgpr| sgpr == 0), "only those given");
     }
 
     #[test]
@@ -1065,8 +1080,8 @@ mod tests {
             dwords: 0x40,
         };
         let regions = [region, Region::NONE];
-        let draw = draw_launch(&sgprs, 10, regions, None, None);
-        let pass = mesh_pass_launch(&sgprs, 10, regions, None, 64);
+        let draw = draw_launch(&sgprs, Some(10), regions, None, None);
+        let pass = mesh_pass_launch(&sgprs, Some(10), regions, None, 64);
         assert_eq!(pass[..LAUNCH_FIRST_GROUP], draw[..LAUNCH_FIRST_GROUP]);
         assert_eq!(pass[LAUNCH_FIRST_GROUP], 64);
         // The pixel entry of the pass samples the image the block names.
@@ -1081,7 +1096,7 @@ mod tests {
             sw_mode: 0,
             kind: anaconda_wave::image::IMG_2D,
         };
-        let pass = mesh_pass_launch(&sgprs, 10, regions, Some(t.words()), 0);
+        let pass = mesh_pass_launch(&sgprs, Some(10), regions, Some(t.words()), 0);
         assert_eq!(pass[LAUNCH_IMAGE], 1);
         assert_eq!(pass[LAUNCH_IMAGE_WORDS..LAUNCH_IMAGE_SIZE], t.words());
     }

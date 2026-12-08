@@ -255,7 +255,7 @@ fn pipeline(
         root,
         blob_bytes(&vs),
         None,
-        blob_bytes(&ps),
+        Some(blob_bytes(&ps)),
         &targets,
         &OPAQUE,
     )
