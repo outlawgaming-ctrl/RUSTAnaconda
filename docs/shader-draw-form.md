@@ -3216,8 +3216,6 @@ compute, and drawn from what the waves exported.
    ran; the next execute reads what an unsettled execute's dispatch
    wrote) and the Windows unit test of 17 resident pages were compiled,
    not run. Not run in the game; no speed is measured here.
-
-
 24. Built, the gathers of an assumed depth pyramid (after run 228 plan,
    PR D). A cull program tests each box against a depth pyramid: it
    gathers the 2 by 2 texels at the box's screen rectangle

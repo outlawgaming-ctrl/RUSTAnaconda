@@ -1112,8 +1112,8 @@ fn a_gather_through_a_depth_compare_is_refused_first() {
             refused(gather_wave(assumed, s), GATHER_L, SAMPLER_FORM, "compare");
         }
     }
-    // The S#'s other fields are not looked at: the title's sampler clamps
-    // to the border, which a sample refuses.
+    // The S#'s other fields are not looked at: a clamp-to-border S#, which
+    // a sample refuses.
     let border = [6 | 6 << 3 | 6 << 6, 0, 0, 0];
     let mut wave = gather_wave(Some(FAR_DEPTH), border);
     run(&mut wave, GATHER_L_O).unwrap();
