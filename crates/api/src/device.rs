@@ -450,7 +450,8 @@ fn not_served(
             // Asked again only here: a logged call, never a served one.
             let refused = (n == CREATE_BUFFER_VIEW).then(|| {
                 let replays = with_run(view::replays) == Some(true);
-                view::buffer_view_refusal(replays, this as *const Object, args)
+                let refuse_unchecked = view::early_views_refused();
+                view::buffer_view_refusal(replays, refuse_unchecked, this as *const Object, args)
             });
             let line = view::unserved_view_line(
                 n,
