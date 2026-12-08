@@ -5,7 +5,7 @@
 //! may index, each with whether the host wrote it ([`heap_records`]).
 //! Evidence only: nothing here decides what replay makes.
 
-use super::view::{BufferView, DESCRIPTOR_BYTES};
+use super::view::{record, BufferView, DESCRIPTOR_BYTES, RECORD_TAG, WRITABLE_TAG};
 use super::{MESH_ARGUMENT_BYTES, WORD_BYTES};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -48,30 +48,43 @@ pub struct BufferSummary {
 impl BufferSummary {
     /// The summary of `dwords`, read as records of `record_bytes` (a
     /// whole number of dwords, at least one); a part record at the end is
-    /// counted in the dwords only.
-    pub fn of(dwords: &[u32], record_bytes: usize) -> BufferSummary {
+    /// counted in the dwords only. Taken one dword at a time, so a large
+    /// buffer is never held whole.
+    pub fn of(dwords: impl IntoIterator<Item = u32>, record_bytes: usize) -> BufferSummary {
         let record_dwords = (record_bytes / WORD_BYTES).max(1);
-        let nonzero = dwords.iter().filter(|&&d| d != 0).count();
-        let first_nonzero = dwords.iter().position(|&d| d != 0);
-        let mut with_x = 0;
-        let mut first_with_x = Vec::new();
-        for (index, record) in dwords.chunks_exact(record_dwords).enumerate() {
-            if record[0] != 0 {
-                with_x += 1;
-                if first_with_x.len() < RECORDS_LISTED {
-                    first_with_x.push((index, record[0]));
+        let mut summary = BufferSummary {
+            dwords: 0,
+            nonzero: 0,
+            first_nonzero: None,
+            record_bytes: record_dwords * WORD_BYTES,
+            records: 0,
+            with_x: 0,
+            first_with_x: Vec::new(),
+        };
+        // The x of the record being read, counted once the record is whole.
+        let mut x = 0;
+        for (n, dword) in dwords.into_iter().enumerate() {
+            if dword != 0 {
+                summary.nonzero += 1;
+                summary.first_nonzero.get_or_insert(n);
+            }
+            let place = n % record_dwords;
+            if place == 0 {
+                x = dword;
+            }
+            if place == record_dwords - 1 {
+                let index = summary.records;
+                summary.records += 1;
+                if x != 0 {
+                    summary.with_x += 1;
+                    if summary.first_with_x.len() < RECORDS_LISTED {
+                        summary.first_with_x.push((index, x));
+                    }
                 }
             }
+            summary.dwords = n + 1;
         }
-        BufferSummary {
-            dwords: dwords.len(),
-            nonzero,
-            first_nonzero,
-            record_bytes: record_dwords * WORD_BYTES,
-            records: dwords.len() / record_dwords,
-            with_x,
-            first_with_x,
-        }
+        summary
     }
 }
 
@@ -128,39 +141,50 @@ pub struct HeapIndex {
 
 /// The view heap records of a heap of `records` records that the root
 /// `constants` may index: each value below `records`, once, in parameter
-/// and word order, the first [`HEAP_RECORDS_READ`]. Which constants a
-/// program uses as heap indexes is not known, so every one that fits is
-/// taken.
-pub fn heap_records(constants: &BTreeMap<u32, Vec<u32>>, records: u64) -> Vec<HeapIndex> {
+/// and word order, the first [`HEAP_RECORDS_READ`], and how many more fit
+/// and were not taken. Which constants a program uses as heap indexes is
+/// not known, so every one that fits is taken.
+pub fn heap_records(constants: &BTreeMap<u32, Vec<u32>>, records: u64) -> (Vec<HeapIndex>, usize) {
     let mut taken: Vec<HeapIndex> = Vec::new();
+    let mut more: Vec<u32> = Vec::new();
     for (&parameter, values) in constants {
         for (word, &record) in values.iter().enumerate() {
-            let new = !taken.iter().any(|t| t.record == record);
-            if u64::from(record) < records && new && taken.len() < HEAP_RECORDS_READ {
+            let new = !taken.iter().any(|t| t.record == record) && !more.contains(&record);
+            if u64::from(record) >= records || !new {
+                continue;
+            }
+            if taken.len() < HEAP_RECORDS_READ {
                 taken.push(HeapIndex {
                     parameter,
                     word,
                     record,
                 });
+            } else {
+                more.push(record);
             }
         }
     }
-    taken
+    (taken, more.len())
 }
 
 /// What one view heap record at `index` holds, as its line says it: its
-/// raw dwords and whether the host wrote it (its record tag, every field
-/// as the host writes it, [`BufferView::from_descriptor`]).
+/// raw dwords and which of three it is: `host record`, the host's view
+/// record exactly ([`BufferView::from_descriptor`]); `tag, not exact`,
+/// a record tag in its place with a field the host would not write; or
+/// `no tag`, such as a free-list link.
 pub fn heap_record_said(index: &HeapIndex, dwords: &[u32; HEAP_RECORD_DWORDS]) -> String {
     let bytes: Vec<u8> = dwords.iter().flat_map(|d| d.to_le_bytes()).collect();
-    let written = if BufferView::from_descriptor(&bytes).is_some() {
-        "host-written"
+    let tag = dwords[record::TAG / WORD_BYTES];
+    let state = if BufferView::from_descriptor(&bytes).is_some() {
+        "host record"
+    } else if tag == RECORD_TAG || tag == WRITABLE_TAG {
+        "tag, not exact"
     } else {
-        "not host-written"
+        "no tag"
     };
     let raw: Vec<_> = dwords.iter().map(|d| format!("{d:#x}")).collect();
     format!(
-        "record {} (root constant {}[{}]) [{}] {written}",
+        "record {} (root constant {}[{}]) [{}] {state}",
         index.record,
         index.parameter,
         index.word,
@@ -176,7 +200,7 @@ mod tests {
 
     #[test]
     fn an_all_zero_buffer_says_so() {
-        let summary = BufferSummary::of(&[0; 4 * RECORD_DWORDS], ARGUMENT_RECORD_BYTES);
+        let summary = BufferSummary::of([0; 4 * RECORD_DWORDS], ARGUMENT_RECORD_BYTES);
         assert_eq!(summary.first_nonzero, None);
         assert_eq!((summary.records, summary.with_x), (4, 0));
         assert_eq!(
@@ -191,7 +215,7 @@ mod tests {
         // Record 700's x, far past the first eight dwords once read.
         dwords[700 * RECORD_DWORDS] = 5;
         dwords[700 * RECORD_DWORDS + 1] = 1;
-        let summary = BufferSummary::of(&dwords, ARGUMENT_RECORD_BYTES);
+        let summary = BufferSummary::of(dwords.iter().copied(), ARGUMENT_RECORD_BYTES);
         assert_eq!(summary.nonzero, 2);
         assert_eq!(summary.first_nonzero, Some(700 * RECORD_DWORDS));
         assert_eq!(
@@ -214,12 +238,12 @@ mod tests {
             dwords[record * RECORD_DWORDS + 1] = 1;
             dwords[record * RECORD_DWORDS + 2] = 1;
         }
-        let cleared = BufferSummary::of(&dwords, ARGUMENT_RECORD_BYTES);
+        let cleared = BufferSummary::of(dwords.iter().copied(), ARGUMENT_RECORD_BYTES);
         assert_eq!((cleared.nonzero, cleared.with_x), (24, 0));
         for record in 2..12 {
             dwords[record * RECORD_DWORDS] = record as u32;
         }
-        let summary = BufferSummary::of(&dwords, ARGUMENT_RECORD_BYTES);
+        let summary = BufferSummary::of(dwords.iter().copied(), ARGUMENT_RECORD_BYTES);
         assert_eq!(summary.with_x, 10);
         let listed: Vec<_> = (2..10).map(|n| (n, n as u32)).collect();
         assert_eq!(summary.first_with_x, listed);
@@ -227,13 +251,13 @@ mod tests {
 
     #[test]
     fn a_part_record_counts_in_dwords_only_and_records_follow_a_stride() {
-        let summary = BufferSummary::of(&[0, 0, 0, 9, 0], 12);
+        let summary = BufferSummary::of([0, 0, 0, 9, 0], 12);
         assert_eq!((summary.dwords, summary.records), (5, 1));
         assert_eq!((summary.with_x, summary.nonzero), (0, 1));
-        let summary = BufferSummary::of(&[0, 0, 0, 9, 0, 0], 12);
+        let summary = BufferSummary::of([0, 0, 0, 9, 0, 0], 12);
         assert_eq!(summary.first_with_x, [(1, 9)]);
         // A record of no whole dword is read as one dword.
-        assert_eq!(BufferSummary::of(&[3, 0], 1).records, 2);
+        assert_eq!(BufferSummary::of([3, 0], 1).records, 2);
     }
 
     #[test]
@@ -255,7 +279,8 @@ mod tests {
     #[test]
     fn heap_records_are_the_constants_that_fit_once_each() {
         let constants = BTreeMap::from([(0, vec![3, 70, 3]), (2, vec![9, 2])]);
-        let taken = heap_records(&constants, 64);
+        let (taken, more) = heap_records(&constants, 64);
+        assert_eq!(more, 0);
         let records: Vec<_> = taken.iter().map(|t| t.record).collect();
         assert_eq!(records, [3, 9, 2], "70 is past the heap, 3 taken once");
         assert_eq!(
@@ -266,9 +291,16 @@ mod tests {
                 record: 9
             }
         );
-        assert!(heap_records(&constants, 0).is_empty(), "no heap records");
-        let many = BTreeMap::from([(0, (0..100).collect::<Vec<u32>>())]);
-        assert_eq!(heap_records(&many, 1000).len(), HEAP_RECORDS_READ);
+        assert!(heap_records(&constants, 0).0.is_empty(), "no heap records");
+        // 100 values, one twice and one past the heap: 16 taken, 82 more.
+        let mut values: Vec<u32> = (0..100).collect();
+        values.extend([40, 5000]);
+        let many = BTreeMap::from([(0, values)]);
+        let (taken, more) = heap_records(&many, 1000);
+        assert_eq!(
+            (taken.len(), more),
+            (HEAP_RECORDS_READ, 100 - HEAP_RECORDS_READ)
+        );
     }
 
     #[test]
@@ -281,7 +313,7 @@ mod tests {
         let link = [6, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(
             heap_record_said(&index, &link),
-            "record 5 (root constant 1[0]) [0x6 0x0 0x0 0x0 0x0 0x0 0x0 0x0] not host-written"
+            "record 5 (root constant 1[0]) [0x6 0x0 0x0 0x0 0x0 0x0 0x0 0x0] no tag"
         );
         let view = BufferView {
             address: 0x10_0000,
@@ -294,6 +326,10 @@ mod tests {
         let dwords: [u32; HEAP_RECORD_DWORDS] = std::array::from_fn(|n| {
             u32::from_le_bytes(bytes[n * WORD_BYTES..][..WORD_BYTES].try_into().unwrap())
         });
-        assert!(heap_record_said(&index, &dwords).ends_with("] host-written"));
+        assert!(heap_record_said(&index, &dwords).ends_with("] host record"));
+        let mut odd = dwords;
+        // The tag kept, the reserved dword set: not a record the host writes.
+        odd[6] = 1;
+        assert!(heap_record_said(&index, &odd).ends_with("] tag, not exact"));
     }
 }
