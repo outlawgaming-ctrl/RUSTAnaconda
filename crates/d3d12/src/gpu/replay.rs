@@ -581,6 +581,7 @@ fn log_refused(description: usize, why: Unresolved) {
         eprintln!("[graphics] replay: description {description}: a draw refused: {why:?}");
     }
 }
+
 /// Adds `new` to the run's `refused` `what` (draws, dispatches, barrier
 /// records or the pipeline view of count-refused indirect mesh dispatches)
 /// and, each time the total passes a power of two or a late step
