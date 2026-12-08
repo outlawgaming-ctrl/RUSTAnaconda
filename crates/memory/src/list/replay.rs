@@ -1056,10 +1056,7 @@ fn tables_said(tables: &BTreeMap<u32, u64>) -> String {
 fn tables_read_said(recording: &Recording, index: usize) -> String {
     recording
         .dispatch_tables(index)
-        .map_or(String::new(), |read| {
-            let read: Vec<_> = read.iter().map(|t| t.to_string()).collect();
-            format!(", tables read at the execute {{{}}}", read.join("; "))
-        })
+        .map_or(String::new(), super::table::tables_said)
 }
 
 /// `value` as hex, or `none`.
