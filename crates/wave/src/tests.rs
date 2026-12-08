@@ -17,9 +17,10 @@ use crate::launch::{
 use crate::memory::{
     widened, Memory, ADD_TID, ADD_TID_ENABLE, DESCRIPTOR, DWORD_BYTES, ELEMENT_STRADDLES, FORMAT,
     FORMAT_SHIFT, HALF_NAN, LOAD_POINTER, NOT_GIVEN, NO_BOUND, OOB_MODE, OOB_SELECT_BITS,
-    OOB_SELECT_SHIFT, RAW_BOUNDED, RAW_DWORDS, SELECT, SELECTS_ONE, SELECT_BITS, SELECT_MASK,
-    SELECT_ONE, SELECT_X, SELECT_ZERO, SOFFSET_RANGE, STORE_VALUE, STRADDLES, STRIDE_SHIFT,
-    SWIZZLED, SWIZZLE_ENABLE, TYPED_FIELDS, TYPED_FORMATS, TYPE_BITS, UNALIGNED,
+    OOB_SELECT_SHIFT, RAW_BOUNDED, RAW_DWORDS, SCALAR_PAST_BOUND, SCALAR_UNALIGNED, SELECT,
+    SELECTS_ONE, SELECT_BITS, SELECT_MASK, SELECT_ONE, SELECT_X, SELECT_ZERO, SOFFSET_RANGE,
+    STORE_VALUE, STRADDLES, STRIDE_SHIFT, SWIZZLED, SWIZZLE_ENABLE, TYPED_FIELDS, TYPED_FORMATS,
+    TYPE_BITS, UNALIGNED,
 };
 use crate::mesh::{MESSAGE, SECOND_ALLOC};
 use crate::scalar::{
@@ -350,6 +351,22 @@ const LANEWISE_CASES: &[LanewiseCase] = &[
         Some([
             0xffffffeb, 0x7fffffff, 0xffffffde, 0x00000000, 0xffffffeb, 0x7fffffff, 0xffffffde,
             0x00000000,
+        ]),
+        None,
+    ),
+    (
+        ("v_bfrev_b32_e32 v1, v0", &[0x7e027100]),
+        Some([
+            0x28000000, 0x00000001, 0x84000000, 0xffffffff, 0x28000000, 0x00000001, 0x84000000,
+            0xffffffff,
+        ]),
+        None,
+    ),
+    (
+        ("v_bfrev_b32_e32 v1, -2", &[0x7e0270c2]),
+        Some([
+            0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff,
+            0x7fffffff,
         ]),
         None,
     ),
@@ -1574,10 +1591,22 @@ fn a_bounded_descriptor_reads_within_its_bytes_and_refuses_past_them() {
         let before = snapshot(&wave);
         assert_eq!(
             refusal(run(&mut wave, &[LOAD_X4_AT_8, ENDPGM])),
-            NOT_GIVEN,
+            SCALAR_PAST_BOUND,
             "{bytes}"
         );
         assert!(snapshot(&wave) == before, "{bytes} wrote");
+    }
+    // Each dword in order, the bound before the memory: a first dword
+    // outside the memory is not given though a later one is past the
+    // bound; an unaligned base past the bound is past the bound.
+    let mut below = bounded(12);
+    below.sgprs[0] = (MEMORY_BASE as u32).wrapping_sub(0x200);
+    let mut unaligned = bounded(0);
+    unaligned.sgprs[0] += 1;
+    for (mut wave, want) in [(below, NOT_GIVEN), (unaligned, SCALAR_PAST_BOUND)] {
+        let before = snapshot(&wave);
+        assert_eq!(refusal(run(&mut wave, &[LOAD_X4_AT_8, ENDPGM])), want);
+        assert!(snapshot(&wave) == before, "{want:?} wrote");
     }
     // With a stride the bound is the records times it: 2 of 16 bytes hold
     // bytes 8 to 24, 1 does not.
@@ -1665,18 +1694,13 @@ fn a_load_through_another_descriptor_or_outside_the_memory_is_refused() {
     let mut below = memory_wave();
     below.sgprs[0] = (MEMORY_BASE as u32).wrapping_sub(0x200);
     let cases = [
-        (memory_wave(), LOAD_0X400),
-        (memory_wave(), LOAD_UNALIGNED),
-        (below, LOAD_0X100),
+        (memory_wave(), LOAD_0X400, NOT_GIVEN),
+        (memory_wave(), LOAD_UNALIGNED, SCALAR_UNALIGNED),
+        (below, LOAD_0X100, NOT_GIVEN),
     ];
-    for (mut wave, line) in cases {
+    for (mut wave, line, want) in cases {
         let before = snapshot(&wave);
-        assert_eq!(
-            refusal(run(&mut wave, &[line, ENDPGM])),
-            NOT_GIVEN,
-            "{}",
-            line.0
-        );
+        assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), want, "{}", line.0);
         assert!(snapshot(&wave) == before, "{} wrote", line.0);
     }
     assert_eq!(Wave64::refusal(&decoded(LOAD_0X100)), None);
@@ -2973,6 +2997,17 @@ const INTEGER_EDGES: &[(Line, &[EdgeCase])] = &[
             (PERM_HIGH, PERM_LOW, 0x0d0c_0c0d, 0xff00_00ff),
             (PERM_HIGH, PERM_LOW, 0x0007_0401, 0xa27f_c17f),
             (PERM_HIGH, PERM_LOW, 0x1080_0e05, 0xffff_ff90),
+        ],
+    ),
+    (
+        ("v_bfrev_b32_e64 v1, v0", &[0xd5b80001, 0x00000100]),
+        &[
+            (0, 0, 0, 0),
+            (1, 0, 0, 0x8000_0000),
+            (0x8000_0000, 0, 0, 1),
+            (0xffff_ffff, 0, 0, 0xffff_ffff),
+            (0x0001_0000, 0, 0, 0x0000_8000),
+            (0x1234_5678, 0, 0, 0x1e6a_2c48),
         ],
     ),
     (
@@ -4987,20 +5022,13 @@ fn a_lane_load_past_the_memory_or_through_another_descriptor_writes_nothing() {
 
 #[test]
 fn lane_memory_forms_not_modelled_are_refused_whatever_the_wave_holds() {
-    let cases: [(Line, Refusal); 8] = [
+    let cases: [(Line, Refusal); 7] = [
         (
             (
                 "buffer_load_dwordx4 v[4:7], v1, s[0:3], 0 idxen glc",
                 &[0xe0386000, 0x80000401],
             ),
             Refusal::Modifier("glc"),
-        ),
-        (
-            (
-                "buffer_load_dwordx4 v[4:7], off, s[0:3], 0",
-                &[0xe0380000, 0x80000400],
-            ),
-            Refusal::Modifier("offen"),
         ),
         (
             (
@@ -7405,33 +7433,103 @@ fn an_sgpr_offset_is_refused_where_the_range_check_would_read_it() {
 }
 
 #[test]
-fn a_load_keeps_refusing_the_plain_form_and_an_sgpr_offset() {
-    let cases: [(Line, Refusal); 2] = [
-        (
-            (
-                "buffer_load_dword v4, off, s[0:3], 0",
-                &[0xe0300000, 0x80000400],
-            ),
-            Refusal::Modifier("offen"),
-        ),
-        (
-            (
-                "buffer_load_dword v4, v1, s[0:3], s4 offen",
-                &[0xe0301000, 0x04000401],
-            ),
-            Refusal::Operand,
-        ),
-    ];
-    for (line, want) in cases {
-        let mut wave = lane_load_wave(|_| 0);
-        wave.sgprs[4] = 0;
-        let before = (snapshot(&wave), low_vgprs(&wave));
-        assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), want, "{}", line.0);
-        assert!((snapshot(&wave), low_vgprs(&wave)) == before, "{}", line.0);
-        let inst = decoded(line);
-        assert_eq!(Wave64::refusal(&inst), Some(want), "{}", line.0);
-        assert_eq!(Wave64::writable_refusal(&inst), Some(want), "{}", line.0);
+fn a_load_keeps_refusing_an_sgpr_offset() {
+    let line: Line = (
+        "buffer_load_dword v4, v1, s[0:3], s4 offen",
+        &[0xe0301000, 0x04000401],
+    );
+    let want = Refusal::Operand;
+    let mut wave = lane_load_wave(|_| 0);
+    wave.sgprs[4] = 0;
+    let before = (snapshot(&wave), low_vgprs(&wave));
+    assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), want);
+    assert!((snapshot(&wave), low_vgprs(&wave)) == before);
+    let inst = decoded(line);
+    assert_eq!(Wave64::refusal(&inst), Some(want));
+    assert_eq!(Wave64::writable_refusal(&inst), Some(want));
+}
+
+/// The plain form: no address VGPR, every lane at the instruction's
+/// offset.
+const LOAD_PLAIN: Line = (
+    "buffer_load_dword v4, off, s[0:3], 0",
+    &[0xe0300000, 0x80000400],
+);
+const LOAD_PLAIN_4: Line = (
+    "buffer_load_dword v4, off, s[0:3], 0 offset:4",
+    &[0xe0300004, 0x80000400],
+);
+const LOAD_X4_PLAIN: Line = (
+    "buffer_load_dwordx4 v[4:7], off, s[0:3], 0",
+    &[0xe0380000, 0x80000400],
+);
+const LOAD_FORMAT_X_PLAIN_4: Line = (
+    "buffer_load_format_x v4, off, s[0:3], 0 offset:4",
+    &[0xe0000004, 0x80000400],
+);
+
+/// Asserts that v4.. of each lane of [`SOME_LANES`] read `want`, and that
+/// the inactive lane 1 kept its v4.
+fn plain_read(wave: &Wave64, want: &[u32]) {
+    for lane in SOME {
+        for (i, &value) in want.iter().enumerate() {
+            assert_eq!(
+                wave.vgpr(4 + i as u8, lane),
+                value,
+                "lane {lane} v{}",
+                4 + i
+            );
+        }
     }
+    assert_eq!(wave.vgpr(4, 1), UNTOUCHED, "an inactive lane");
+}
+
+#[test]
+fn a_plain_load_reads_at_the_instructions_offset_for_every_active_lane() {
+    // v1 holds a different offset in each lane; the plain form reads none.
+    let lanes = |lane: usize| 16 * lane as u32;
+    let mut wave = lane_load_wave(lanes);
+    run(&mut wave, &[LOAD_X4_PLAIN, ENDPGM]).unwrap();
+    plain_read(&wave, &[0x5000, 0x5001, 0x5002, 0x5003]);
+    let mut wave = lane_load_wave(lanes);
+    run(&mut wave, &[LOAD_PLAIN, ENDPGM]).unwrap();
+    plain_read(&wave, &[0x5000]);
+    // A typed load reads one element there, by the descriptor's 32_UINT.
+    let mut wave = lane_load_wave(lanes);
+    run(&mut wave, &[LOAD_FORMAT_X_PLAIN_4, ENDPGM]).unwrap();
+    plain_read(&wave, &[0x5001]);
+
+    // A raw bound checks the instruction's offset: bytes 4 to 8 lie
+    // inside 8 bytes, not inside 7, which is not given.
+    let bounded = |bytes: u32| {
+        let mut wave = lane_load_wave(lanes);
+        let high = (MEMORY_BASE >> u32::BITS) as u32;
+        wave.sgprs[..4].copy_from_slice(&[MEMORY_BASE as u32, high, bytes, RAW_BOUNDED]);
+        wave
+    };
+    let mut wave = bounded(8);
+    run(&mut wave, &[LOAD_PLAIN_4, ENDPGM]).unwrap();
+    plain_read(&wave, &[0x5001]);
+    let mut wave = bounded(7);
+    let before = (snapshot(&wave), low_vgprs(&wave));
+    assert_eq!(refusal(run(&mut wave, &[LOAD_PLAIN_4, ENDPGM])), NOT_GIVEN);
+    assert!((snapshot(&wave), low_vgprs(&wave)) == before);
+
+    // A structured record is read as record 0, the offset checked against
+    // the stride (OOB_SELECT 0): in range with one record, 0 with none.
+    let strided = |records: u32| {
+        let mut wave = lane_load_wave(lanes);
+        wave.sgprs[1] = (MEMORY_BASE >> u32::BITS) as u32 | RECORD << STRIDE_SHIFT;
+        wave.sgprs[2] = records;
+        wave.sgprs[3] = RAW_DWORDS & !OOB_SELECT_BITS;
+        wave
+    };
+    let mut wave = strided(1);
+    run(&mut wave, &[LOAD_PLAIN_4, ENDPGM]).unwrap();
+    plain_read(&wave, &[0x5001]);
+    let mut wave = strided(0);
+    run(&mut wave, &[LOAD_PLAIN_4, ENDPGM]).unwrap();
+    plain_read(&wave, &[0]);
 }
 
 const STORE_FORMAT_X: Line = (

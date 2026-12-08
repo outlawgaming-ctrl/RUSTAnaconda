@@ -38,9 +38,11 @@
 //! out when `offset >= num_records`), so that dword is refused by name.
 //! Mode 2, a swizzled buffer, an added thread id and an out-of-range
 //! dword whose channel select is 1 (which reads 1, not 0) are refused by
-//! name. A lane load refuses an SGPR offset and the plain form (neither
-//! `offen` nor `idxen`); the writes run both ([`store`](crate::store),
-//! [`soffset_place`]).
+//! name. A lane load in the plain form (neither `offen` nor `idxen`)
+//! reads no address VGPR: every active lane reads at the instruction's own
+//! offset, range-checked as any load without `idxen`, as the writes place
+//! it ([`store`](crate::store)). A lane load refuses an SGPR offset, which
+//! the writes run ([`soffset_place`]).
 //!
 //! A lane access without `idxen` through a descriptor of neither raw shape
 //! (a host view's structured or typed record, which has a stride and its
@@ -77,7 +79,11 @@
 //! to `s_load_dwordx16`). Only a canonical pointer is read: its upper 16
 //! bits clear, as the descriptor's base has them, and dword-aligned.
 //! Every dword is read before any is written, so a refused load writes
-//! nothing.
+//! nothing. A scalar load names each cause of a dword not read on its
+//! own, so that a stop says which: past its descriptor's bound
+//! ([`SCALAR_PAST_BOUND`]), at an address that is not dword-aligned
+//! ([`SCALAR_UNALIGNED`]), or in no memory the wave was given
+//! ([`NOT_GIVEN`]). Each dword is checked in order, the bound first.
 
 use crate::access::{first_sgpr, Register};
 use crate::store::LaneWrite;
@@ -162,6 +168,16 @@ pub const DESCRIPTOR: Refusal =
 /// address that is not dword-aligned.
 pub const NOT_GIVEN: Refusal =
     Refusal::Unestablished("a load from memory the wave was not given, or not dword-aligned");
+
+/// What it gives a scalar load through a descriptor of a dword that ends
+/// past the descriptor's bound. Told apart from [`NOT_GIVEN`] so that a
+/// stop says which; what the console reads there is not established.
+pub const SCALAR_PAST_BOUND: Refusal =
+    Refusal::Unestablished("a scalar load past its descriptor's bound");
+/// What it gives a scalar load from an address that is not dword-aligned:
+/// [`NOT_GIVEN`]'s other cause, told apart for a scalar load.
+pub const SCALAR_UNALIGNED: Refusal =
+    Refusal::Unestablished("a scalar load from an address that is not dword-aligned");
 
 /// What it gives an indexed load through a swizzled buffer.
 pub const SWIZZLED: Refusal = Refusal::Unestablished("an indexed load from a swizzled buffer");
@@ -1003,8 +1019,8 @@ pub enum TypedFrom {
     Instruction(Typed),
 }
 
-/// A `buffer_load_dword` to `x4` with `offen`, `idxen` or both: what each
-/// active lane reads and where it goes.
+/// A `buffer_load_dword` to `x4`, or a typed load, with `offen`, `idxen`,
+/// both or neither: what each active lane reads and where it goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaneLoad {
     /// The first VGPR written.
@@ -1027,9 +1043,10 @@ pub struct LaneLoad {
 impl LaneLoad {
     /// The load of MUBUF or MTBUF instruction `inst`, named `name`, or why
     /// it is not run: other opcodes (stores, bytes, shorts, half-float
-    /// results), neither `offen` nor an index (`idxen`), the cache and LDS
-    /// modifiers, an SGPR offset (`soffset` other than 0), and an MTBUF
-    /// format not read ([`FORMAT`]).
+    /// results), the cache and LDS modifiers, an SGPR offset (`soffset`
+    /// other than 0), and an MTBUF format not read ([`FORMAT`]). With
+    /// neither `offen` nor `idxen` no address VGPR is read: each lane's
+    /// offset is the instruction's and its index 0.
     pub fn of(inst: &Instruction, name: &str) -> Result<LaneLoad, Refusal> {
         let named = |loads: &[(&str, u8)]| loads.iter().find(|(n, _)| *n == name).map(|(_, d)| *d);
         let (dwords, typed) = match (named(&LANE_LOADS), named(&TYPED_LOADS)) {
@@ -1040,12 +1057,9 @@ impl LaneLoad {
         let Modifiers::Buffer(m) = inst.modifiers else {
             return Err(Refusal::Opcode);
         };
-        // The plain form and an SGPR offset are run for writes only
-        // (`store`); a load refuses them as it did before they were.
-        if !m.offen && !m.idxen {
-            return Err(Refusal::Modifier("offen"));
-        }
         let place = LanePlace::of(inst, &m, dwords, false)?;
+        // An SGPR offset is run for writes only (`store`); its range rule
+        // for a load is not established.
         if place.soffset.is_some() {
             return Err(Refusal::Operand);
         }
@@ -1292,10 +1306,19 @@ impl Wave64 {
             },
         };
         let offset = load.offset_in(&self.sgprs);
+        // Each dword's reason by name, the bound's first, so that a stop
+        // says which (§12.4 step 29).
         let read = (0..u64::from(load.count))
             .map(|i| {
-                let address = buffer.dword_at(offset + i * DWORD_BYTES)?;
-                self.memory.dword(address).ok_or(NOT_GIVEN)
+                let address = buffer
+                    .dword_at(offset + i * DWORD_BYTES)
+                    .map_err(|_| SCALAR_PAST_BOUND)?;
+                self.memory
+                    .dword(address)
+                    .ok_or(match address % DWORD_BYTES {
+                        0 => NOT_GIVEN,
+                        _ => SCALAR_UNALIGNED,
+                    })
             })
             .collect::<Result<Vec<u32>, Refusal>>()?;
         match load.run() {

@@ -3426,3 +3426,54 @@ compute, and drawn from what the waves exported.
    arm, the heap read's test), and clippy-clean for a Windows target. Not
    run on Windows CI, WARP or in the game; compile waits and draw
    refusals not measured.
+
+29. Built, stops that leave mesh arguments stale (after the run of step
+   28). The run left the mesh argument buffers stale by made compute
+   dispatches whose waves stopped, and named only some of the stops.
+   Four changes. **A stopped made dispatch stales only what it may
+   write:** a stopped wave writes part of what its program may, so step
+   18's rule for a refused dispatch holds. When a dispatch is made,
+   replay computes its `Writes` with the same `writes_named` (its reason
+   argument is now the one boolean it used); `Written::made` keeps only
+   the open buffers `Writes::Named` names, every open buffer for
+   `Writes::Unknown` as before, and `Partly` or `Skipped` (a group-shared
+   program's, never made) as unknown. `stops_read` marks a kept buffer
+   stale by unknown work only for a dispatch kept as unknown. Exact, no
+   hatch. Limit: a program whose writes are unknown still stales every
+   open buffer. **`v_bfrev_b32`:** S0 with its bits reversed, in the
+   interpreter's lane-wise table and the prelude (`reversebits`).
+   **A lane load's plain form:** with neither `offen` nor `idxen` every
+   active lane reads at the instruction's own offset, range-checked as
+   any load without `idxen`, as the stores already place it. The
+   lowering needed no change. An SGPR offset on a load stays refused.
+   **A scalar load's three causes, by name (evidence only):** a dword
+   past the descriptor's bound is `SCALAR_PAST_BOUND`, an address not
+   dword-aligned `SCALAR_UNALIGNED`, memory the wave was not given
+   `NOT_GIVEN` as before, each dword in order, the bound first; the
+   lowered `scalar_load` keeps the first failing dword's reason the same
+   way. Lane loads and stores keep their names. The next run's stop
+   lines say whether a scalar load's index is too large for its buffer
+   or its buffer lies outside the dispatch's regions (a descriptor
+   loaded off the view heap at a computed offset, which step 21 leaves
+   open). What to build for it waits for that run: reading 0 past a
+   bound is not established, and following such a descriptor is
+   resolver work. Not built: `image_load` and `image_store` in a compute
+   program, which need images bound to the compute entry and the
+   freshness of an image a dispatch wrote; a named writer of them stops
+   staling the argument buffers by the first change.
+
+   Proof: compiled and unit tested (a stopped named writer staling only
+   what it names, none, stops not given, an unknown or group-shared kind
+   staling every open buffer, through `Written` and through replay, each
+   seen failing without the filter or the unknown flag; `v_bfrev_b32` in
+   both encodings and from an inline constant; the plain load through a
+   raw descriptor, a raw bound, a structured record and as a typed load,
+   seen failing with the old check; each scalar cause and their order;
+   the differential stop-name test seen failing with the old lowering,
+   a corpus flow of the plain load on every world, and corpus flows of
+   both scalar orders, so WARP compares them too; a check that the
+   prelude defines every opcode function the lowering calls, seen failing
+   without `v_bfrev_b32`), and clippy-clean for a Windows target. The HLSL is compiled only by FXC and run only on
+   WARP on Windows CI; neither has run it. Not run in the game: the next
+   run tells how many stopped dispatches still stale the argument
+   buffers and which scalar-load cause each stop is.

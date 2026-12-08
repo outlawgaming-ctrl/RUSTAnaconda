@@ -63,9 +63,9 @@ use anaconda_wave::launch::{
 };
 use anaconda_wave::memory::{
     LaneLoad, Number, ScalarBase, ScalarLoad, Typed, TypedFrom, ADD_TID, DESCRIPTOR, DWORD_BYTES,
-    ELEMENT_STRADDLES, FORMAT, HALF_NAN, LOAD_POINTER, NOT_GIVEN, OOB_MODE, SELECT, SELECTS_ONE,
-    SELECT_BITS, SELECT_X, SOFFSET_RANGE, STORE_VALUE, STRADDLES, SWIZZLED, TYPED_FORMATS,
-    UNALIGNED,
+    ELEMENT_STRADDLES, FORMAT, HALF_NAN, LOAD_POINTER, NOT_GIVEN, OOB_MODE, SCALAR_PAST_BOUND,
+    SCALAR_UNALIGNED, SELECT, SELECTS_ONE, SELECT_BITS, SELECT_X, SOFFSET_RANGE, STORE_VALUE,
+    STRADDLES, SWIZZLED, TYPED_FORMATS, UNALIGNED,
 };
 use anaconda_wave::mesh::SECOND_ALLOC;
 use anaconda_wave::mix::{self, Part};
@@ -906,12 +906,7 @@ impl<'a> Emitter<'a> {
             "buffer_dword(base, at)",
             format!("indexed_dword({first}u, {}, at, i)", record.index),
         );
-        let number = |refusal| {
-            (1..)
-                .zip(&refusals)
-                .find(|(_, r)| **r == refusal)
-                .map_or(0, |(n, _)| n)
-        };
+        let number = |refusal| refusal_number(&refusals, refusal);
         let (not_given, selects_one, straddles) =
             (number(NOT_GIVEN), number(SELECTS_ONE), number(STRADDLES));
         let refuse = format!(
@@ -2386,8 +2381,19 @@ fn scalar_load(inst: &Instruction, name: &str) -> Option<Body> {
         format!("(single({s}u).x & ~{}u)", step - 1)
     });
     compute += &format!("uint2 start = add_pair(uint2({offset}u, 0u), {register});\n");
+    // Each dword's reason is told apart as the interpreter's
+    // (`Wave64::scalar_memory`): the bound first, then an unaligned
+    // address, then memory not given; the first dword's that fails wins.
+    let refusals = vec![refusal, NOT_GIVEN, SCALAR_PAST_BOUND, SCALAR_UNALIGNED];
+    let number = |refusal| refusal_number(&refusals, refusal);
+    let (descriptor, not_given, past, unaligned) = (
+        number(refusal),
+        number(NOT_GIVEN),
+        number(SCALAR_PAST_BOUND),
+        number(SCALAR_UNALIGNED),
+    );
     compute += &format!(
-        "uint loaded[{count}];\nbool missing = false;\n[loop] for (uint i = 0u; i < {count}u; i++)\n{{\nuint2 d = buffer_dword(base, add_pair(start, {step}u * i));\nloaded[i] = d.x;\nif (d.y == 0u)\n{{\nmissing = true;\n}}\n}}\nif (base.z == 0u)\n{{\nrefused = 1u;\n}}\nelse if (missing)\n{{\nrefused = 2u;\n}}\n"
+        "uint loaded[{count}];\nuint why = 0u;\n[loop] for (uint i = 0u; i < {count}u; i++)\n{{\nuint2 at = add_pair(start, {step}u * i);\nuint2 d = buffer_dword(base, at);\nloaded[i] = d.x;\nuint reason = !buffer_holds(base, at, DWORD_BYTES) ? {past}u : (byte_address(base.xy, at).x & 3u) != 0u ? {unaligned}u : d.y == 0u ? {not_given}u : 0u;\nif (why == 0u)\n{{\nwhy = reason;\n}}\n}}\nrefused = base.z == 0u ? {descriptor}u : why;\n"
     );
     let commit = match load.run() {
         Some(first) => (0..usize::from(count))
@@ -2402,8 +2408,17 @@ fn scalar_load(inst: &Instruction, name: &str) -> Option<Body> {
     Some(Body {
         compute,
         commit,
-        refusals: vec![refusal, NOT_GIVEN],
+        refusals,
     })
+}
+
+/// The number a body's `refused` gives `refusal` among `refusals`,
+/// counted from 1 as [`Emitter::finished`] numbers them; 0 when absent.
+fn refusal_number(refusals: &[Refusal], refusal: Refusal) -> usize {
+    (1..)
+        .zip(refusals)
+        .find(|(_, r)| **r == refusal)
+        .map_or(0, |(n, _)| n)
 }
 
 /// A SOP1, SOP2, SOPC or SOPK instruction.

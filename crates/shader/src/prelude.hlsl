@@ -961,6 +961,7 @@ uint2 s_andn2_wrexec_b64(uint2 s, uint2 e) { return s & ~e; }
 
 uint v_mov_b32(uint a, uint b) { return a; }
 uint v_not_b32(uint a, uint b) { return ~a; }
+uint v_bfrev_b32(uint a, uint b) { return reversebits(a); }
 uint v_add_nc_u32(uint a, uint b) { return a + b; }
 uint v_mul_lo_u32(uint a, uint b) { return a * b; }
 uint v_sub_nc_u32(uint a, uint b) { return a - b; }
