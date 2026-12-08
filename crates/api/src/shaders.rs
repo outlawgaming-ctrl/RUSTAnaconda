@@ -1595,17 +1595,21 @@ fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputePipeline, Vec<
 
 /// What a refused dispatch of a program may write: what its tables name
 /// when `named`, in part when the owner `accepted` it as a partial writer
-/// (`ANACONDA_PARTIAL_WRITERS`); else not known.
+/// (`ANACONDA_PARTIAL_WRITERS`); else not known, an accepted one's marked
+/// so, since replay skips its dispatches refused for their group-shared
+/// form (docs/shader-draw-form.md §12.4 step 28).
 fn program_writes(named: bool, accepted: bool) -> recorded::ProgramWrites {
     match (named, accepted) {
-        (false, _) => recorded::ProgramWrites::Unknown,
+        (false, false) => recorded::ProgramWrites::Unknown,
+        (false, true) => recorded::ProgramWrites::PartlyUnknown,
         (true, false) => recorded::ProgramWrites::Named,
         (true, true) => recorded::ProgramWrites::Partly,
     }
 }
 
 /// Switch naming the compute programs the owner accepts as partial
-/// writers.
+/// writers: their group-shared dispatches leave what they name fresh, or
+/// stale nothing when their writes are not named.
 const PARTIAL_WRITERS_SWITCH: &str = "ANACONDA_PARTIAL_WRITERS";
 
 /// The compute programs [`PARTIAL_WRITERS_SWITCH`] names, read once. A
@@ -2742,10 +2746,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_program_is_a_partial_writer_only_when_accepted_and_its_writes_named() {
-        use recorded::ProgramWrites::{Named, Partly, Unknown};
+    fn a_program_is_a_partial_writer_only_when_accepted_named_or_not() {
+        use recorded::ProgramWrites::{Named, Partly, PartlyUnknown, Unknown};
         assert_eq!(program_writes(false, false), Unknown);
-        assert_eq!(program_writes(false, true), Unknown, "not named");
+        assert_eq!(program_writes(false, true), PartlyUnknown, "not named");
         assert_eq!(program_writes(true, false), Named);
         assert_eq!(program_writes(true, true), Partly);
     }

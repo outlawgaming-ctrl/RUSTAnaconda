@@ -2890,7 +2890,7 @@ compute, and drawn from what the waves exported.
    bound table not read, or under any other program its writes are
    unknown and every open buffer is staled, as before (`Writes::Unknown`).
    A group-shared program's refused dispatch stales what it names, as any
-   other's. Only a program the owner names in `ANACONDA_PARTIAL_WRITERS`
+   other's (see step 28 for one the owner names). Only a program the owner names in `ANACONDA_PARTIAL_WRITERS`
    (a hatch switch, deleted in build step 5 with the group form, compute
    replay plan C8), and whose writes its tables name, stales nothing
    (`ProgramWrites::Partly`, `Writes::Partly`): each later read of a
@@ -3381,3 +3381,46 @@ compute, and drawn from what the waves exported.
    placeholder fill of its first target are first met in the game. Not
    run in the game: the next run tells the mesh draws made and the load
    time.
+
+28. Built, compile order and the skipped group-shared pass (after the
+   run of step 27). Two changes so that the cull chain's indirect
+   arguments can be fresh. **Compile order:** the compile workers take a
+   compute program's entry before any draw pipeline's entry
+   (`compile_queue::Class`), then the shortest, then the order queued. A
+   dispatch refused while its program compiles leaves the buffers it may
+   write stale, so every later read of them is refused; a draw refused
+   while compiling costs only itself. A run showed a large compute entry
+   left behind draw entries that kept arriving, its pass never made. Draw
+   entries now wait while a compute entry is queued; the measure line's
+   queue depth and longest wait show the cost. A mesh pipeline's waves
+   entry is a draw entry. The class is chosen where the job is queued, on
+   the replay thread; nothing is added to the pipeline's creation.
+   **The skip:** a dispatch refused only because its program is group
+   shared (`ComputeGroupShared`), of a program the owner names in
+   `ANACONDA_PARTIAL_WRITERS`, stales nothing even when its writes are
+   not known (its tables not read whole, a descriptor the host did not
+   write, the view heap, code writes not named):
+   `ProgramWrites::PartlyUnknown`, `Writes::Skipped`. Later readers go
+   ahead as if it wrote nothing. Each such dispatch counts
+   `Hatch::GroupSharedPassSkipped` (`Executed::group_shared_skipped`); it
+   is still counted refused and shown to the host. A `PartlyUnknown`
+   program gets no view heap read, as an unknown one. Step 18's rule
+   stays for a named program whose writes its tables name
+   (`Writes::Partly`, counted per read). A program not named, a dispatch
+   after a mark, and a named program refused for any other reason stale
+   as before. By the owner's decision for the first mesh draw; the risk
+   is wrong counts or lists and so missing or extra draws, not a fault.
+   Off unless the switch names the pass. Deleted with the switch by the
+   group form (LDS and the group barrier, compute replay plan C8, build
+   step 5). Not handled: a made dispatch whose wave stopped still stales
+   every buffer open when it ran, and refused work of unknown writes from
+   other programs still stales every open buffer; either can leave a mesh
+   argument stale.
+
+   Proof: compiled and unit tested (the queue's class order and its ties;
+   the skip, its count and each case that must still stale; the heap
+   read; the hatch), each guard seen failing when removed (the class in
+   the queue's rank, the refusal reason test, the count, the `Skipped`
+   arm, the heap read's test), and clippy-clean for a Windows target. Not
+   run on Windows CI, WARP or in the game; compile waits and draw
+   refusals not measured.

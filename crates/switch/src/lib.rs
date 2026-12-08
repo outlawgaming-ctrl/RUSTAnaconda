@@ -242,7 +242,7 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_PARTIAL_WRITERS",
         kind: Kind::Hatch { delete_in_step: 5 },
         default: Default::Text(""),
-        doc: "Comma-separated compute program numbers (as the '[shader] compute program N' lines name them) the owner accepts as partial writers: a refused dispatch of one leaves the buffers its tables' writable views name fresh, not stale, and each indirect argument a writable view reaches later read from one counts Hatch::ComputePartialWriter (docs/shader-draw-form.md §12.4 step 18). Only a program whose writes its tables name is taken. Empty: every refused writer stales what it names. Deleted with the group form, compute replay plan C8 (LDS replay).",
+        doc: "Comma-separated compute program numbers (as the '[shader] compute program N' lines name them) the owner accepts as partial writers: a refused dispatch of one leaves the buffers its tables' writable views name fresh, not stale, and each indirect argument a writable view reaches later read from one counts Hatch::ComputePartialWriter (docs/shader-draw-form.md §12.4 step 18). A named program's dispatch refused only for its group-shared form whose writes are not known stales nothing and counts Hatch::GroupSharedPassSkipped (§12.4 step 28). Empty: every refused writer stales what it names. Deleted with the group form, compute replay plan C8 (LDS replay).",
     },
     Switch {
         name: "ANACONDA_LIST_UNMARKED",

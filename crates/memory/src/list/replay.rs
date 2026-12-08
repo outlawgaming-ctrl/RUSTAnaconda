@@ -27,7 +27,10 @@
 //! no compute program
 //! ([`Unresolved::ComputeNotBound`]), one whose entry was not made
 //! ([`Unresolved::ComputeUndescribed`]) or whose group's waves share memory
-//! ([`Unresolved::ComputeGroupShared`]), an indirect argument not found or
+//! ([`Unresolved::ComputeGroupShared`]; one of a program the owner named
+//! a partial writer whose writes are not known stales nothing, counted in
+//! [`Executed::group_shared_skipped`], docs/shader-draw-form.md §12.4 step
+//! 28), an indirect argument not found or
 //! read ([`Unresolved::ComputeIndirect`]), in a buffer replay cannot read
 //! fresh ([`Unresolved::ComputeIndirectGpuWritten`], or
 //! [`Unresolved::ComputeIndirectStale`] after a refused writer) or past
@@ -606,6 +609,12 @@ pub struct Executed {
     /// (`Hatch::IndirectUnseenPastUnknown`, docs/shader-draw-form.md §12.4
     /// step 19). Kept after a host failure: the read happened.
     pub unseen_past_unknown_reads: u64,
+    /// Dispatches refused only for their group-shared form, of a program
+    /// the owner named a partial writer, whose writes are not known: taken
+    /// to have written nothing ([`Writes::Skipped`],
+    /// `Hatch::GroupSharedPassSkipped`, docs/shader-draw-form.md §12.4 step
+    /// 28). Kept after a host failure: the skip happened.
+    pub group_shared_skipped: u64,
     /// Times the host submitted its work so far and waited for it to run,
     /// so a fresh indirect argument could be read on the CPU
     /// (`Hatch::IndirectFlush`, compute replay plan C6). Counted after a
@@ -1850,6 +1859,7 @@ fn refuse_dispatch(
     executed.dispatches_refused.add(why);
     let program = bound.compute.map(|compute| compute.program);
     let writes = refused_writes((recording, index), bound, why);
+    executed.group_shared_skipped += u64::from(writes == Writes::Skipped);
     stale_refused(written, &writes, (program, why), host);
 }
 
@@ -1863,12 +1873,30 @@ fn refuse_dispatch(
 /// first records among them, §12.4 step 21) was not read or its writes
 /// there are not known ([`TableRead::writes`]); else the buffers its
 /// tables' writable views overlap, in part for a program the owner named
-/// a partial writer ([`ProgramWrites::Partly`]).
+/// a partial writer ([`ProgramWrites::Partly`]). A dispatch refused only
+/// for its group-shared form, of a program the owner named a partial
+/// writer, whose writes would be unknown is skipped instead
+/// ([`Writes::Skipped`], §12.4 step 28).
 fn refused_writes(
     (recording, index): (&Recording, usize),
     bound: &Bound,
     why: Unresolved,
 ) -> Writes {
+    let accepted = bound.compute.is_some_and(|compute| {
+        matches!(
+            compute.writes,
+            ProgramWrites::Partly | ProgramWrites::PartlyUnknown
+        )
+    });
+    match writes_named((recording, index), bound, why) {
+        Writes::Unknown if accepted && why == Unresolved::ComputeGroupShared => Writes::Skipped,
+        writes => writes,
+    }
+}
+
+/// [`refused_writes`] before the owner's skip: unknown, or what the
+/// dispatch's tables name.
+fn writes_named((recording, index): (&Recording, usize), bound: &Bound, why: Unresolved) -> Writes {
     let unknown = matches!(why, Unresolved::Marked | Unresolved::ComputeDescriptor);
     let Some(compute) = bound.compute.filter(|_| !unknown) else {
         return Writes::Unknown;
@@ -1887,7 +1915,7 @@ fn refused_writes(
         writes.filter(|_| read_whole).map(|writes| writes.concat())
     });
     match (compute.writes, named) {
-        (ProgramWrites::Unknown, _) | (_, None) => Writes::Unknown,
+        (ProgramWrites::Unknown | ProgramWrites::PartlyUnknown, _) | (_, None) => Writes::Unknown,
         (ProgramWrites::Named, Some(named)) => Writes::Named(named),
         (ProgramWrites::Partly, Some(named)) => Writes::Partly(named),
     }
@@ -5617,11 +5645,82 @@ mod tests {
         let r = written_through_tables(partial, Some(vec![OTHER_BUFFER]));
         let executed = replay(&[&r], &mut making([3, 1, 1]));
         assert_eq!(executed.partial_writer_reads, 0);
-        // Its writes unknown: as any refused dispatch's.
+        // Its tables not read: skipped, so read as fresh, and counted once.
         let r = written_through_tables(partial, None);
-        let executed = replay(&[&r], &mut making([3, 1, 1]));
-        assert_eq!(executed.dispatches_refused.of(stale), 1);
+        let mut host = making([3, 1, 1]);
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(host.reads, [(COMPUTE_AT, true)], "read as fresh");
+        assert_eq!(executed.group_shared_skipped, 1);
         assert_eq!(executed.partial_writer_reads, 0);
+        assert!(host.staled.is_empty() && host.every_open.is_empty());
+    }
+
+    #[test]
+    fn an_accepted_group_shared_pass_of_unknown_writes_is_skipped_and_counted() {
+        let accepted = writer(ComputeForm::GroupShared, ProgramWrites::PartlyUnknown);
+        let r = written_through_tables(accepted, Some(vec![COMPUTE_BUFFER]));
+        let mut host = making([3, 1, 1]);
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(host.reads, [(COMPUTE_AT, true)], "read as fresh");
+        assert_eq!(executed.dispatches_made, 1);
+        assert!(host.staled.is_empty(), "no buffer stale");
+        assert!(host.every_open.is_empty(), "not shown staling every open");
+        let form = Unresolved::ComputeGroupShared;
+        assert_eq!(executed.dispatches_refused.of(form), 1, "still refused");
+        assert_eq!(host.dispatches.len(), 1, "still shown to the host");
+        assert_eq!(executed.group_shared_skipped, 1);
+        assert_eq!(executed.partial_writer_reads, 0, "not counted twice");
+        assert_eq!(executed.host_failed().group_shared_skipped, 1);
+        // Its launch names the view heap and none is bound: still skipped.
+        let heap = Command::ComputePipeline(super::super::ComputePipeline {
+            program: 1,
+            form: ComputeForm::GroupShared,
+            writes: ProgramWrites::PartlyUnknown,
+            view_heap: true,
+            depth_assumed: false,
+        });
+        let r = written_through_tables(heap, None);
+        let mut host = making([3, 1, 1]);
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(host.reads, [(COMPUTE_AT, true)]);
+        assert_eq!(executed.group_shared_skipped, 1);
+    }
+
+    #[test]
+    fn a_skip_needs_the_form_refusal_and_the_owners_word() {
+        let stale = Unresolved::ComputeIndirectStale;
+        // Not named by the owner: stales every open buffer.
+        let unknown = writer(ComputeForm::GroupShared, ProgramWrites::Unknown);
+        let r = written_through_tables(unknown, None);
+        let mut host = making([3, 1, 1]);
+        let executed = replay(&[&r], &mut host);
+        assert!(host.reads.is_empty());
+        assert_eq!(executed.dispatches_refused.of(stale), 1);
+        assert_eq!(executed.group_shared_skipped, 0);
+        assert_eq!(host.every_open.len(), 1);
+        // Named, but its entry was made and the host refused it.
+        let made = writer(ComputeForm::Waves, ProgramWrites::PartlyUnknown);
+        let r = written_through_tables(made, None);
+        let mut host = Fake {
+            held: BTreeMap::from([(COMPUTE_AT, [3, 1, 1])]),
+            dispatch_refused: Some(Unresolved::PipelineCompiling),
+            ..Fake::default()
+        };
+        let executed = replay(&[&r], &mut host);
+        assert!(host.reads.is_empty(), "stale");
+        assert_eq!(executed.dispatches_refused.of(stale), 1);
+        assert_eq!(executed.group_shared_skipped, 0);
+        // Named, after a mark: refused as marked, not skipped.
+        let mut r = Recording::new();
+        r.push(writer(
+            ComputeForm::GroupShared,
+            ProgramWrites::PartlyUnknown,
+        ));
+        r.mark(0x1a);
+        r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        let executed = replay(&[&r], &mut making([3, 1, 1]));
+        assert_eq!(executed.dispatches_refused.of(Unresolved::Marked), 1);
+        assert_eq!(executed.group_shared_skipped, 0);
     }
 
     #[test]
