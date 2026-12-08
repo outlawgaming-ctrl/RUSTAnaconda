@@ -75,8 +75,26 @@ pub enum RegionRefusal {
         /// The region opened at its address.
         region: Span,
     },
-    /// The region opened at the view heap's start does not hold all of
-    /// it (docs/shader-draw-form.md §12.4 step 43).
+    /// A named buffer based below 4 GiB, read by its low half, lands in
+    /// a region given before the one that holds it (§12.4 step 43).
+    BufferShadowed {
+        /// The buffer, its root table and slot.
+        buffer: Span,
+        parameter: u8,
+        slot: u16,
+        /// The earlier region.
+        region: Span,
+    },
+    /// The view heap's region could not be opened, and why
+    /// (docs/shader-draw-form.md §12.4 step 43).
+    Heap {
+        /// The heap's span.
+        heap: Span,
+        /// Why no region was opened at its start.
+        why: Box<RegionRefusal>,
+    },
+    /// The region at the view heap's start does not hold all of it
+    /// (§12.4 step 43).
     HeapStraddles {
         /// The heap's span.
         heap: Span,
@@ -84,13 +102,17 @@ pub enum RegionRefusal {
         region: Span,
     },
     /// The view heap, read by its low half, would be served bytes of the
-    /// first region, or its low half crosses 4 GiB (§12.4 step 43).
+    /// first region (§12.4 step 43).
     Shadowed {
         /// The heap's span.
         heap: Span,
         /// The first region.
         region: Span,
     },
+    /// The view heap starts at or above 4 GiB and its low half plus its
+    /// bytes cross 4 GiB, so the wave's sum carries into the wrong high
+    /// half (§12.4 step 43).
+    HeapCarries(Span),
 }
 
 impl fmt::Display for RegionRefusal {
@@ -101,7 +123,7 @@ impl fmt::Display for RegionRefusal {
             RegionRefusal::NotOpened(why) => write!(f, "{why}"),
             RegionRefusal::Unordered(region, why) => write!(
                 f,
-                "the region {region} is placed without unordered access, so no dispatch writes it: {why}"
+                "the region {region} is placed without unordered access, so no dispatch is given it: {why}"
             ),
             RegionRefusal::Over4GiB(region) => write!(f, "the region {region} is over 4 GiB"),
             RegionRefusal::PastMost {
@@ -129,13 +151,27 @@ impl fmt::Display for RegionRefusal {
                 f,
                 "the buffer {buffer} of root table {parameter} slot {slot} runs past the region {region} opened at it"
             ),
+            RegionRefusal::BufferShadowed {
+                buffer,
+                parameter,
+                slot,
+                region,
+            } => write!(
+                f,
+                "the buffer {buffer} of root table {parameter} slot {slot}, read by its low half, lands in the earlier region {region}"
+            ),
+            RegionRefusal::Heap { heap, why } => write!(f, "the view heap {heap}: {why}"),
             RegionRefusal::HeapStraddles { heap, region } => write!(
                 f,
-                "the view heap {heap} runs past the region {region} opened at it"
+                "the view heap {heap} runs past the region {region} at its start"
             ),
             RegionRefusal::Shadowed { heap, region } => write!(
                 f,
-                "the view heap {heap}, read by its low half, lands in the first region {region} or crosses 4 GiB"
+                "the view heap {heap}, read by its low half, lands in the first region {region}"
+            ),
+            RegionRefusal::HeapCarries(heap) => write!(
+                f,
+                "the view heap {heap} starts at or above 4 GiB and its low half plus its bytes cross 4 GiB"
             ),
         }
     }
@@ -333,7 +369,7 @@ mod tests {
             (
                 RegionRefusal::Unordered(span(0x1000, 0x200), "a render target".into()),
                 "the region 0x1000+0x200 is placed without unordered access, so no dispatch \
-                 writes it: a render target",
+                 is given it: a render target",
             ),
             (
                 RegionRefusal::Over4GiB(span(0x1000, 1 << 33)),
@@ -368,7 +404,29 @@ mod tests {
                     heap: span(0x8000, 0x300),
                     region: span(0x8000, 0x200),
                 },
-                "the view heap 0x8000+0x300 runs past the region 0x8000+0x200 opened at it",
+                "the view heap 0x8000+0x300 runs past the region 0x8000+0x200 at its start",
+            ),
+            (
+                RegionRefusal::BufferShadowed {
+                    buffer: span(0x9000, 0x20),
+                    parameter: 0,
+                    slot: 3,
+                    region: span(0x1_0000_8000, 0x2000),
+                },
+                "the buffer 0x9000+0x20 of root table 0 slot 3, read by its low half, lands in \
+                 the earlier region 0x100008000+0x2000",
+            ),
+            (
+                RegionRefusal::Heap {
+                    heap: span(0x2_0000_8000, 0x300),
+                    why: Box::new(RegionRefusal::NotHeld(0x2_0000_8000)),
+                },
+                "the view heap 0x200008000+0x300: no region holds 0x200008000",
+            ),
+            (
+                RegionRefusal::HeapCarries(span(0x1_ffff_ff00, 0x300)),
+                "the view heap 0x1ffffff00+0x300 starts at or above 4 GiB and its low half plus \
+                 its bytes cross 4 GiB",
             ),
             (
                 RegionRefusal::Shadowed {
@@ -376,7 +434,7 @@ mod tests {
                     region: span(0x8000, 0x200),
                 },
                 "the view heap 0x100008000+0x300, read by its low half, lands in the first \
-                 region 0x8000+0x200 or crosses 4 GiB",
+                 region 0x8000+0x200",
             ),
         ];
         for (refusal, line) in said {

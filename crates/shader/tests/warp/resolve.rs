@@ -1949,9 +1949,16 @@ fn write_heap_record(heap: &Allocation, source: u64) {
 }
 
 /// The title of [`heap_loads`], its source dword set, its table at
-/// [`STORE_TABLE_AT`] naming `target` in slot 0, and the heap in `heap`
-/// with its record naming the source; the heap's span and the table.
-fn heap_title(gpu: &Arc<GpuContext>, target: &Allocation, heap: &Allocation) -> (Title, ViewHeap) {
+/// [`STORE_TABLE_AT`] naming `target` in slot 0, and the heap in the
+/// first of `heaps` whose low half neither lands in the title's window
+/// nor crosses 4 GiB (either would be refused, by chance of where the
+/// allocations fall), with its record naming the source; the title, the
+/// heap's span and its allocation.
+fn heap_title<'a>(
+    gpu: &Arc<GpuContext>,
+    target: &Allocation,
+    heaps: &'a [Allocation],
+) -> (Title, ViewHeap, &'a Allocation) {
     let title = Title::of(gpu, heap_loads(), BTreeSet::new(), |dwords| {
         dwords.fill(UNTOUCHED);
         dwords[HEAP_SOURCE_AT / 4] = HEAP_SOURCE;
@@ -1961,12 +1968,24 @@ fn heap_title(gpu: &Arc<GpuContext>, target: &Allocation, heap: &Allocation) -> 
         title.host as u64 + STORE_TABLE_AT as u64,
         &[store_record(target.address())],
     );
+    let clear = |heap: &&Allocation| {
+        let low = heap.address() as u32;
+        let offset = u64::from(low.wrapping_sub(title.host as u32));
+        let bytes = ALLOCATION_BYTES as u64;
+        offset >= HOST_BYTES as u64
+            && offset + bytes <= 1 << 32
+            && u64::from(low) + bytes <= 1 << 32
+    };
+    let heap = heaps
+        .iter()
+        .find(clear)
+        .expect("a heap clear of the title's window");
     write_heap_record(heap, title.host as u64 + HEAP_SOURCE_AT as u64);
     let span = ViewHeap {
         start: heap.address(),
         bytes: ALLOCATION_BYTES as u64,
     };
-    (title, span)
+    (title, span, heap)
 }
 
 /// What this proves (§12.4 step 43): a dispatch whose launch names the
@@ -1984,9 +2003,11 @@ fn a_dispatch_loads_a_heap_record_at_a_run_time_index_from_the_heaps_region() {
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
     let gpu = Arc::new(gpu);
-    // Made first, so freed after the heaps.
-    let (target, heap) = (Allocation::of(STORE_PATTERN), Allocation::of(0));
-    let (title, span) = heap_title(&gpu, &target, &heap);
+    // Made first, so freed after the heaps; a spare heap in case the first
+    // falls where it would be refused.
+    let target = Allocation::of(STORE_PATTERN);
+    let heaps = [Allocation::of(0), Allocation::of(0)];
+    let (title, span, heap) = heap_title(&gpu, &target, &heaps);
     heap.commit(title.heaps());
     let (heap_before, title_before) = (
         dwords_at(heap.address(), ALLOCATION_BYTES),
@@ -2018,8 +2039,8 @@ fn a_dispatch_whose_heap_has_no_region_is_refused_as_memory() {
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
     let gpu = Arc::new(gpu);
-    let (target, heap) = (Allocation::of(STORE_PATTERN), Allocation::of(0));
-    let (title, span) = heap_title(&gpu, &target, &heap);
+    let (target, heaps) = (Allocation::of(STORE_PATTERN), [Allocation::of(0)]);
+    let (title, span, _) = heap_title(&gpu, &target, &heaps);
     let table = title.host as u64 + STORE_TABLE_AT as u64;
     let executed = title.execute(&heap_load_list(table, span));
     assert_eq!(executed.dispatches_made, 0, "{executed:?}");

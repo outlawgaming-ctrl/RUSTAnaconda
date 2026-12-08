@@ -109,11 +109,11 @@ use anaconda_memory::list::resolve::{
     compute_passes, compute_waves_bytes, dispatch_buffers, dispatch_regions, dispatch_sgprs,
     dispatch_table_address, draw_work, fetch_assumed_line, fetch_buffer, fetch_view, heap_region,
     image_address, launch_sgprs, made_line, memory_address, mesh_passes, mesh_work,
-    named_slots_line, placeholder, probe_line, region_refusal, regions_wanted, regions_wanted_line,
-    resource_description, stops_reached, table_address, table_shadowed, target_refusal,
-    vertex_line, wanted_addresses, waves_bytes, with_non_buffer_slots, DescriptorRefusal,
-    DrawFacts, GivenRegion, OpenedFor, ProbedImage, RegionsRefusal, SlotBuffer, WantedFor,
-    COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
+    named_slots_line, named_view_heap, placeholder, probe_line, region_refusal, regions_wanted,
+    regions_wanted_line, resource_description, stops_reached, table_address, table_shadowed,
+    target_refusal, vertex_line, wanted_addresses, waves_bytes, with_non_buffer_slots,
+    DescriptorRefusal, DrawFacts, GivenRegion, OpenedFor, ProbedImage, RegionsRefusal, SlotBuffer,
+    WantedFor, COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
 };
 use anaconda_memory::list::shader_view::{image_base, sampled};
 use anaconda_memory::list::table::tables_said;
@@ -851,14 +851,6 @@ impl WritableRegion {
             bytes: self.len,
         }
     }
-
-    /// Whether the `bytes` at `address` are all inside it.
-    fn holds(&self, address: u64, bytes: u64) -> bool {
-        address >= self.base
-            && address
-                .checked_add(bytes)
-                .is_some_and(|end| end <= self.base + self.len)
-    }
 }
 
 /// What the held commit at `at` is, as a table's or the view heap's
@@ -921,6 +913,31 @@ fn regions_refusal(refusal: RegionsRefusal<WritableRegion, RegionRefusal>) -> Re
             heap: heap_span(heap),
             region: region.span(),
         },
+        RegionsRefusal::HeapCarries { heap } => RegionRefusal::HeapCarries(heap_span(heap)),
+        RegionsRefusal::BufferShadowed { buffer, region } => {
+            let (buffer, parameter, slot) = named(buffer);
+            RegionRefusal::BufferShadowed {
+                buffer,
+                parameter,
+                slot,
+                region: region.span(),
+            }
+        }
+    }
+}
+
+/// The refusal a resolve line names for a [`heap_region`] one: a region
+/// not opened at the view `heap`'s start says it was the heap's.
+fn heap_refusal(
+    heap: ViewHeap,
+    refusal: RegionsRefusal<WritableRegion, RegionRefusal>,
+) -> RegionRefusal {
+    match refusal {
+        RegionsRefusal::Open(why) => RegionRefusal::Heap {
+            heap: heap_span(heap),
+            why: Box::new(why),
+        },
+        other => regions_refusal(other),
     }
 }
 
@@ -1348,10 +1365,7 @@ impl Resolve for DrawResolver {
                 );
             }
         })?;
-        let names_heap = launch
-            .sources
-            .iter()
-            .any(|s| s.kind == SourceKind::ViewHeap);
+        let named_heap = named_view_heap(launch, dispatch);
         // Buffers, then regions for them; a step refused is why the
         // dispatch is refused.
         enum Refused {
@@ -1369,9 +1383,7 @@ impl Resolve for DrawResolver {
             // and the table's region does not hold it; `dispatch_sgprs`
             // refused a launch naming an unbound heap. Not liftable: the
             // slot survey cannot help.
-            let heap = dispatch
-                .view_heap
-                .filter(|_| names_heap)
+            let heap = named_heap
                 .map(|heap| {
                     heap_region(
                         &first,
@@ -1379,9 +1391,9 @@ impl Resolve for DrawResolver {
                         |at| self.writable_region(at),
                         |r| (r.base, r.len),
                     )
+                    .map_err(|refusal| Refused::Table(heap_refusal(heap, refusal)))
                 })
-                .transpose()
-                .map_err(|refusal| Refused::Table(regions_refusal(refusal)))?
+                .transpose()?
                 .flatten();
             let mut given = vec![GivenRegion {
                 region: first,
@@ -1398,7 +1410,7 @@ impl Resolve for DrawResolver {
                 &buffers,
                 COMPUTE_REGIONS,
                 |at| self.writable_region(at),
-                |r, view| r.holds(view.address, view.bytes()),
+                |r| (r.base, r.len),
             )
             .map_err(|refusal| Refused::Regions(regions_refusal(refusal)))?;
             Ok((buffers, address, given))
@@ -1512,11 +1524,8 @@ impl Resolve for DrawResolver {
                 })
                 .collect();
             // A heap the table's region holds: said so, as region 0's.
-            let heap_in_first = dispatch
-                .view_heap
-                .filter(|_| {
-                    names_heap && !given.iter().any(|g| g.opened_for == OpenedFor::ViewHeap)
-                })
+            let heap_in_first = named_heap
+                .filter(|_| !given.iter().any(|g| g.opened_for == OpenedFor::ViewHeap))
                 .map(|heap| format!(", view heap {} in region 0", heap_span(heap)))
                 .unwrap_or_default();
             let more = if more.is_empty() {

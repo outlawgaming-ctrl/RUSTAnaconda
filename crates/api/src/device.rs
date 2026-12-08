@@ -2036,7 +2036,8 @@ fn increment(heap_type: u32) -> u32 {
 /// The sampler descriptor heap type.
 const SAMPLER_HEAP: u32 = 1;
 
-/// Bytes per descriptor of `heap_type`, counting nothing: for logging.
+/// Bytes per descriptor of `heap_type`: a heap's count times it is the
+/// span slot 32 records (§12.4 step 43). Counts nothing.
 fn descriptor_bytes(heap_type: u32) -> u32 {
     if heap_type == SAMPLER_HEAP {
         16
