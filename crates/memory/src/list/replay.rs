@@ -122,7 +122,7 @@ use super::barrier::{
     host_barrier, BufferEntry, HostBarrier, TextureBarrier, BUFFER_ENTRY_BYTES, LAYOUT_UNDEFINED,
     TEXTURE_BARRIERS_MAX,
 };
-use super::indirect::{Argument, Freshness, Writer, Writes, Written};
+use super::indirect::{Argument, Freshness, Writer, Writes, Written, WrittenCounts};
 use super::table::TableRead;
 use super::target::{bound_targets, Target, TargetKind};
 use super::{
@@ -859,6 +859,12 @@ impl Stale {
     /// a stopped one left stale, with its program.
     pub fn stops_read(&mut self, stopped: &[bool]) -> Vec<(u64, Option<usize>)> {
         self.buffers.stops_read(stopped)
+    }
+
+    /// What its buffers' freshness follows so far, for the run's measure
+    /// line ([`Written::counts`]).
+    pub fn written_counts(&self) -> WrittenCounts {
+        self.buffers.counts()
     }
 }
 

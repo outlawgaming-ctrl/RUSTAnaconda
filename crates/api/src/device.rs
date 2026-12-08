@@ -44,7 +44,7 @@ use crate::shaders;
 use anaconda_loader::imports::{slots, ImportDll};
 use anaconda_measure::Hatch;
 use anaconda_memory::list::indirect::Writer;
-use anaconda_memory::list::table::WriteTargets;
+use anaconda_memory::list::table::{TargetCounts, WriteTargets};
 use anaconda_native::{with_run, HostTable};
 use anaconda_pipeline::root_signature::RootLayout;
 use anaconda_texture::format::texel;
@@ -597,6 +597,13 @@ enum WrittenBy {
 /// every buffer marked GPU-written, and every indirect mesh arguments
 /// buffer read, this run (docs/shader-draw-form.md §12.4 step 7).
 static WRITE_TARGETS: Mutex<WriteTargets> = Mutex::new(WriteTargets::new());
+
+/// What [`WRITE_TARGETS`] holds, for the run's measure line; `None`,
+/// without waiting, while a thread holds it: the report at the time limit
+/// must end a run that is stuck ([`anaconda_memory::if_free`]).
+pub fn write_target_counts() -> Option<TargetCounts> {
+    anaconda_memory::if_free(&WRITE_TARGETS, WriteTargets::counts)
+}
 
 /// [`WRITE_TARGETS`], locked.
 fn write_targets() -> std::sync::MutexGuard<'static, WriteTargets> {

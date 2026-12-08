@@ -536,10 +536,15 @@ impl GpuMemory for TitleHeaps {
         // Never waits: an execute holds the replay lock through its fence
         // waits and a pipeline made at creation holds the draws' through
         // FXC, and the report at the time limit must end a stuck run.
-        let list_splits = self
+        let replay = self
             .replay
             .as_ref()
-            .map_or(Some(0), |replayer| if_free(replayer, Replayer::list_splits));
+            .map_or(Some(Default::default()), |replayer| {
+                if_free(replayer, |replayer| {
+                    (replayer.list_splits(), replayer.written_counts())
+                })
+            });
+        let (list_splits, written) = (replay.map(|(s, _)| s), replay.map(|(_, w)| w));
         let key_bytes = self
             .draws
             .as_ref()
@@ -549,6 +554,7 @@ impl GpuMemory for TitleHeaps {
         let (compile_queue_depth, longest_compile_wait) = compile_queue_counts();
         Some(HostCounters {
             list_splits,
+            written,
             compile_queue_depth,
             longest_compile_wait,
             key_bytes,

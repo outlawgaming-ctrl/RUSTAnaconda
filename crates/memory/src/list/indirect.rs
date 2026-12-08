@@ -34,6 +34,7 @@
 use super::barrier::{BufferEntry, ACCESS_UNORDERED_ACCESS};
 use super::replay::Unresolved;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt;
 
 /// What had marked an indirect argument's buffer as one the title's GPU
 /// may write when its list was executed.
@@ -136,6 +137,39 @@ pub struct Written {
     /// its program, and the buffers open when it ran, each with its
     /// opening.
     unchecked: Vec<(Option<usize>, Openings)>,
+    /// The most buffers open at once so far.
+    open_most: usize,
+    /// Refusals of [`Writes::Unknown`] so far.
+    refused_unknown: u64,
+    /// Refusals of [`Writes::Named`] or [`Writes::Partly`] so far.
+    refused_named: u64,
+}
+
+/// What [`Written`] follows, for the run's measure line
+/// (docs/shader-draw-form.md §12.4 step 20): each a running total or a
+/// set's length, so reading them walks nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WrittenCounts {
+    /// Buffers open now.
+    pub open: usize,
+    /// The most buffers open at once so far.
+    pub open_most: usize,
+    /// Refused dispatches and unrecorded list calls whose writes were not
+    /// known ([`Writes::Unknown`]).
+    pub refused_unknown: u64,
+    /// Refused dispatches whose writes their tables named, whole or in
+    /// part ([`Writes::Named`], [`Writes::Partly`]).
+    pub refused_named: u64,
+}
+
+impl fmt::Display for WrittenCounts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "buffers open {} (most {}), refusals of unknown writes {} of named writes {}",
+            self.open, self.open_most, self.refused_unknown, self.refused_named
+        )
+    }
 }
 
 impl Written {
@@ -169,11 +203,22 @@ impl Written {
             true => self.open.insert(entry.address),
             false => self.open.remove(&entry.address),
         };
+        self.open_most = self.open_most.max(self.open.len());
         match state.open && !state.unknown_stale {
             true => self.open_not_unknown_stale.insert(entry.address),
             false => self.open_not_unknown_stale.remove(&entry.address),
         };
         self.buffers.insert(entry.address, state);
+    }
+
+    /// What it follows so far, for the run's measure line.
+    pub fn counts(&self) -> WrittenCounts {
+        WrittenCounts {
+            open: self.open.len(),
+            open_most: self.open_most,
+            refused_unknown: self.refused_unknown,
+            refused_named: self.refused_named,
+        }
     }
 
     /// Whether a buffer is open: whether a refusal of unknown writes
@@ -207,8 +252,12 @@ impl Written {
     /// not visited, for marking it again changes nothing.
     pub fn refused(&mut self, writes: &Writes) -> Vec<u64> {
         match writes {
-            Writes::Unknown => self.refused_unknown(),
-            Writes::Named(named) => self.refused_named(named),
+            Writes::Unknown => self.refused_unknown += 1,
+            Writes::Named(_) | Writes::Partly(_) => self.refused_named += 1,
+        }
+        match writes {
+            Writes::Unknown => self.stale_unknown(),
+            Writes::Named(named) => self.stale_named(named),
             Writes::Partly(named) => {
                 for address in named.iter().filter(|address| self.open.contains(address)) {
                     if let Some(opened) = self.buffers.get_mut(address) {
@@ -222,7 +271,7 @@ impl Written {
 
     /// [`Self::refused`] for [`Writes::Unknown`]: every open buffer is
     /// stale, and each not already so by unknown work is returned.
-    fn refused_unknown(&mut self) -> Vec<u64> {
+    fn stale_unknown(&mut self) -> Vec<u64> {
         let newly = std::mem::take(&mut self.open_not_unknown_stale);
         for address in &newly {
             if let Some(opened) = self.buffers.get_mut(address) {
@@ -235,7 +284,7 @@ impl Written {
 
     /// [`Self::refused`] for [`Writes::Named`]: each open buffer `named`
     /// holds is stale.
-    fn refused_named(&mut self, named: &[u64]) -> Vec<u64> {
+    fn stale_named(&mut self, named: &[u64]) -> Vec<u64> {
         let mut whole: Vec<u64> = named
             .iter()
             .copied()
@@ -651,7 +700,10 @@ mod tests {
         assert_eq!(written.refused(&Writes::Unknown), [BUFFER, OTHER]);
         let after_first = written.clone();
         assert!(written.refused(&Writes::Unknown).is_empty());
-        assert_eq!(written, after_first, "marking again changes nothing");
+        assert_eq!(
+            written.buffers, after_first.buffers,
+            "marking again changes nothing"
+        );
         assert_eq!(of(&written, BUFFER), Freshness::Stale);
         assert_eq!(of(&written, OTHER), Freshness::Stale);
     }
@@ -801,6 +853,30 @@ mod tests {
                 assert_eq!(new.open_not_unknown_stale, not_unknown_stale, "seed {seed}");
             }
         }
+    }
+
+    #[test]
+    fn its_counts_are_running_totals() {
+        let mut written = Written::default();
+        assert_eq!(written.counts(), WrittenCounts::default());
+        written.barrier(record(BUFFER, 0, UAV));
+        written.barrier(record(OTHER, 0, UAV));
+        written.barrier(record(OTHER, UAV, INDIRECT));
+        written.refused(&Writes::Unknown);
+        written.refused(&Writes::Unknown);
+        written.refused(&Writes::Named(vec![BUFFER]));
+        written.refused(&Writes::Partly(vec![0x10]));
+        let counts = WrittenCounts {
+            open: 1,
+            open_most: 2,
+            refused_unknown: 2,
+            refused_named: 2,
+        };
+        assert_eq!(written.counts(), counts);
+        assert_eq!(
+            counts.to_string(),
+            "buffers open 1 (most 2), refusals of unknown writes 2 of named writes 2"
+        );
     }
 
     #[test]

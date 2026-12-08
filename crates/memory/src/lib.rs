@@ -11,6 +11,7 @@
 use anaconda_pipeline::launch::{Launch, LaunchRefusal, StageMap};
 use anaconda_pipeline::Carried;
 use anaconda_wave::image::ImageSite;
+use list::indirect::WrittenCounts;
 use list::resolve::FetchFacts;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -150,6 +151,10 @@ pub struct HostCounters {
     /// region the list's draws read; `None` when an execute held the
     /// replay.
     pub list_splits: Option<u64>,
+    /// The indirect argument buffers replay follows and the refusals that
+    /// staled them ([`WrittenCounts`]); `None` when an execute held the
+    /// replay.
+    pub written: Option<WrittenCounts>,
     /// Entries queued for the compile workers now.
     pub compile_queue_depth: usize,
     /// The longest an entry waited, or has waited, in that queue.
@@ -177,6 +182,10 @@ impl fmt::Display for HostCounters {
         match self.list_splits {
             Some(splits) => write!(f, "list splits {splits}, ")?,
             None => write!(f, "list splits busy, ")?,
+        }
+        match self.written {
+            Some(written) => write!(f, "{written}, ")?,
+            None => write!(f, "buffers busy, ")?,
         }
         write!(
             f,
@@ -463,6 +472,12 @@ mod tests {
     fn host_counters_read_as_one_measure_fragment() {
         let mut counters = HostCounters {
             list_splits: Some(4),
+            written: Some(WrittenCounts {
+                open: 3,
+                open_most: 9,
+                refused_unknown: 20,
+                refused_named: 5,
+            }),
             compile_queue_depth: 12,
             longest_compile_wait: std::time::Duration::from_millis(1500),
             key_bytes: Some(KeyBytes {
@@ -473,15 +488,17 @@ mod tests {
         };
         assert_eq!(
             counters.to_string(),
-            "list splits 4, compile queue 12 deep, longest compile wait 1500 ms, \
+            "list splits 4, buffers open 3 (most 9), refusals of unknown writes 20 of named \
+             writes 5, compile queue 12 deep, longest compile wait 1500 ms, \
              key bytes compiled 100 made 60 aside 7"
         );
         counters.list_splits = None;
+        counters.written = None;
         counters.key_bytes = None;
         assert_eq!(
             counters.to_string(),
-            "list splits busy, compile queue 12 deep, longest compile wait 1500 ms, \
-             key bytes busy"
+            "list splits busy, buffers busy, compile queue 12 deep, longest compile wait \
+             1500 ms, key bytes busy"
         );
     }
 

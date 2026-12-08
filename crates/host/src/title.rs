@@ -184,13 +184,18 @@ fn at_limit(after: Duration, stubs: &StubLog, hatches: &HatchTally, counters: St
 
 /// The measure line on what the replay cost and holds (docs/shader-draw-form.md
 /// §12.4): dispatches made and indirect flushes from their hatches, the
-/// host GPU's counts (`host`, none without one), and the compute entries
-/// the host has not taken. Each is a running total: the line walks no
-/// large map.
+/// host GPU's counts (`host`, none without one), the compute entries
+/// the host has not taken, and the writable views and GPU-written buffers
+/// the queue holds (`busy` while a thread holds them). Each is a running
+/// total: the line walks no large map.
 fn counters_text(hatches: &HatchTally, host: Option<String>) -> String {
     let (entries, bytes) = anaconda_api::compute_entries_left();
+    let targets = anaconda_api::write_target_counts()
+        .map_or("write targets busy".to_string(), |counts| {
+            counts.to_string()
+        });
     format!(
-        "[measure] replay: dispatches made {}, indirect flushes {}, {}, compute entries left {entries} holding {bytes} HLSL bytes",
+        "[measure] replay: dispatches made {}, indirect flushes {}, {}, compute entries left {entries} holding {bytes} HLSL bytes, {targets}",
         hatches.get(Hatch::ComputeLaunchAssumed),
         hatches.get(Hatch::IndirectFlush),
         host.as_deref().unwrap_or("no host GPU counts")
@@ -262,7 +267,10 @@ mod tests {
             ),
             "{line}"
         );
-        assert!(line.ends_with(" HLSL bytes"), "{line}");
+        assert!(
+            line.contains(" HLSL bytes, writable views ") && line.ends_with(" bytes"),
+            "{line}"
+        );
         let line = counters_text(&HatchTally::new(), None);
         assert!(line.contains("flushes 0, no host GPU counts, "), "{line}");
     }

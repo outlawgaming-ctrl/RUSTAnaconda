@@ -61,7 +61,7 @@ use anaconda_memory::list::barrier::{
     GROUP_RECORDS_AT, LAYOUT_AT, RESOURCE_AT, SUBRESOURCES_AT, SYNC_AT, TEXTURE_BARRIER_BYTES,
     TEXTURE_GROUP,
 };
-use anaconda_memory::list::indirect::{FirstStalings, FirstUnknownWriters};
+use anaconda_memory::list::indirect::{FirstStalings, FirstUnknownWriters, WrittenCounts};
 use anaconda_memory::list::replay::{
     passed_log_mark, refuse_all, replay, ArgumentRead, Barrier, Bindings, Clear, ComputeDispatch,
     DepthStencilClear, Dispatch, Draw, Executed, FirstDispatches, FirstMeshIndirects, Frame, Host,
@@ -706,6 +706,12 @@ impl Replayer {
     /// region its list's draws read.
     pub fn list_splits(&self) -> u64 {
         self.list_splits
+    }
+
+    /// The indirect argument buffers replay follows and the refusals that
+    /// staled them, so far in the run ([`Stale::written_counts`]).
+    pub fn written_counts(&self) -> WrittenCounts {
+        self.stale.written_counts()
     }
 
     /// Replays `lists` in order into one host list and returns once the
