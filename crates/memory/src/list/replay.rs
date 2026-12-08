@@ -5312,7 +5312,7 @@ mod tests {
         assert_eq!(host.reads, [(COMPUTE_AT, true)]);
         assert_eq!(executed.dispatches_made, 1);
         assert_eq!(host.staled, [(OTHER_BUFFER, Some(1), why)]);
-        // Unknown, so both are staled: a heap record not known, the heap's
+        // Unknown, so every open buffer is staled: a heap record not known, the heap's
         // records not read, or no heap bound for its SGPR.
         let unknown = [
             (true, Some(None)),
@@ -5325,7 +5325,8 @@ mod tests {
             let mut host = making([3, 1, 1]);
             replay(&[&r], &mut host);
             assert!(host.reads.is_empty(), "{heap_bound} {heap:?}");
-            assert_eq!(host.staled.len(), 2, "{heap_bound} {heap:?}");
+            assert!(host.staled.is_empty(), "{heap_bound} {heap:?}");
+            assert_eq!(host.every_open, [(Some(1), Unresolved::ComputeUndescribed)]);
         }
     }
 
