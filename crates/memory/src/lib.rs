@@ -129,6 +129,49 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
     fn frame(&self) -> Option<Result<list::replay::Frame, String>> {
         None
     }
+
+    /// What this GPU's replay has cost and holds so far in the run, for
+    /// the run's measure line; `None` when it keeps no count.
+    fn counters(&self) -> Option<HostCounters> {
+        None
+    }
+}
+
+/// What a host GPU's replay has cost and holds so far in a run, for the
+/// run's measure line (docs/shader-draw-form.md §12.4): each a running
+/// total or read off a small structure, so gathering them walks no large
+/// map.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostCounters {
+    /// Host lists closed and submitted early so a dispatch could write a
+    /// region the list's draws read.
+    pub list_splits: u64,
+    /// Entries queued for the compile workers now.
+    pub compile_queue_depth: usize,
+    /// The longest an entry waited, or has waited, in that queue.
+    pub longest_compile_wait: std::time::Duration,
+    /// Bytes of HLSL held by the keys of the entries compiled or
+    /// compiling, of the made draw pipelines, and of the descriptions
+    /// waiting for their entries.
+    pub compiled_key_bytes: usize,
+    pub made_key_bytes: usize,
+    pub aside_key_bytes: usize,
+}
+
+impl fmt::Display for HostCounters {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "list splits {}, compile queue {} deep, longest compile wait {} ms, \
+             key bytes compiled {} made {} aside {}",
+            self.list_splits,
+            self.compile_queue_depth,
+            self.longest_compile_wait.as_millis(),
+            self.compiled_key_bytes,
+            self.made_key_bytes,
+            self.aside_key_bytes
+        )
+    }
 }
 
 /// A host graphics pipeline: a pair of draw entries and the state of the
@@ -383,6 +426,23 @@ pub fn freed(region: Range<u64>, address: u64, len: u64) -> Freed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_counters_read_as_one_measure_fragment() {
+        let counters = HostCounters {
+            list_splits: 4,
+            compile_queue_depth: 12,
+            longest_compile_wait: std::time::Duration::from_millis(1500),
+            compiled_key_bytes: 100,
+            made_key_bytes: 60,
+            aside_key_bytes: 7,
+        };
+        assert_eq!(
+            counters.to_string(),
+            "list splits 4, compile queue 12 deep, longest compile wait 1500 ms, \
+             key bytes compiled 100 made 60 aside 7"
+        );
+    }
 
     const A: ResourceId = ResourceId(1);
     const B: ResourceId = ResourceId(2);

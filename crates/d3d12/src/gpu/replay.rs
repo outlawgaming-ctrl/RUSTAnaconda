@@ -667,6 +667,9 @@ pub struct Replayer {
     indirect_refused: Tally,
     /// The kinds of indirect dispatch whose first count of 0 was logged.
     empty_logged: BTreeSet<IndirectKind>,
+    /// Host lists split so far in the run
+    /// ([`Recorder::split_before_writing`]).
+    list_splits: u64,
 }
 
 impl Replayer {
@@ -688,7 +691,14 @@ impl Replayer {
             mesh_indirects_logged: FirstMeshIndirects::default(),
             indirect_refused: Tally::default(),
             empty_logged: BTreeSet::new(),
+            list_splits: 0,
         })
+    }
+
+    /// Host lists split so far in the run, so a dispatch could write a
+    /// region its list's draws read.
+    pub fn list_splits(&self) -> u64 {
+        self.list_splits
     }
 
     /// Replays `lists` in order into one host list and returns once the
@@ -717,6 +727,7 @@ impl Replayer {
             empty_logged: &mut self.empty_logged,
             submitted: None,
             unwaited: Vec::new(),
+            splits: 0,
         };
         let executed = replay(lists, &mut recorder, &mut self.stale);
         // `kept` lives past the wait: to the end of this call, or in
@@ -727,8 +738,10 @@ impl Replayer {
             failed,
             probes,
             unwaited,
+            splits,
             ..
         } = recorder;
+        self.list_splits += splits;
         self.log_new(&executed);
         log_totals(
             "draws",
@@ -1103,6 +1116,8 @@ struct Recorder<'a> {
     /// order: a fresh indirect argument is read only after a flush, which
     /// reads whether each stopped.
     unwaited: Vec<u64>,
+    /// Lists this execute split ([`Recorder::split_before_writing`]).
+    splits: u64,
 }
 
 /// What [`Recorder::set_draw_state`] sets of one draw or mesh pass.
@@ -1152,6 +1167,7 @@ impl Recorder<'_> {
         if self.list.is_none() || !reads_in(&self.read, start, bytes) {
             return Ok(());
         }
+        self.splits += 1;
         self.submit_open()
     }
 

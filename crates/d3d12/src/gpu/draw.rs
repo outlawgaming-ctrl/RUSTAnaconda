@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::ffi::{c_void, CString};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::{Interface, PCSTR};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{
@@ -620,6 +620,28 @@ pub struct DrawPipelines {
     /// Each compute program asked for ([`compute`](DrawPipelines::compute)):
     /// its pipeline, or why it has none, or its entry compiling aside.
     computes: HashMap<usize, Computed>,
+    /// The bytes of HLSL the keys of `compiled`, `made` and the
+    /// descriptions aside hold, kept as they change.
+    key_bytes: KeyBytes,
+}
+
+/// The bytes of HLSL [`DrawPipelines`]' keys hold, for the run's measure
+/// line: running totals, so the line walks no map.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyBytes {
+    /// The entries compiled or compiling, once each.
+    pub compiled: usize,
+    /// The made pipelines' keys.
+    pub made: usize,
+    /// The keys of descriptions waiting for their entries.
+    pub aside: usize,
+}
+
+/// The bytes of text `key` holds: its entries' HLSL and its formats.
+fn key_bytes(key: &PipelineKey) -> usize {
+    let (vertex, geometry, pixel, formats, _, _, waves) = key;
+    let text = |hlsl: &Option<String>| hlsl.as_ref().map_or(0, String::len);
+    vertex.len() + text(geometry) + pixel.len() + text(waves) + std::mem::size_of_val(&formats[..])
 }
 
 /// What a compute program's dispatches need besides its pipeline (compute
@@ -677,7 +699,13 @@ impl DrawPipelines {
             described: HashMap::new(),
             facts: HashMap::new(),
             computes: HashMap::new(),
+            key_bytes: KeyBytes::default(),
         }
+    }
+
+    /// The bytes of HLSL their keys hold now.
+    pub fn key_bytes(&self) -> KeyBytes {
+        self.key_bytes
     }
 
     /// These pipelines, with [`described`](DrawPipelines::described)
@@ -709,9 +737,11 @@ impl DrawPipelines {
                 let Some(Described::Aside(key, _)) = self.described.remove(&description) else {
                     unreachable!("matched above");
                 };
+                self.key_bytes.aside -= key_bytes(&key);
                 let mut waiting = Vec::new();
                 match self.finish(&key, false, &mut waiting) {
                     Ok(None) => {
+                        self.key_bytes.aside += key_bytes(&key);
                         self.described
                             .insert(description, Described::Aside(key, waiting));
                         return Err(Unresolved::PipelineCompiling);
@@ -746,6 +776,7 @@ impl DrawPipelines {
                 if let (Some((key, waiting)), Err(COMPILING)) =
                     (aside, made.as_ref().map_err(String::as_str))
                 {
+                    self.key_bytes.aside += key_bytes(&key);
                     self.described
                         .insert(description, Described::Aside(Box::new(key), waiting));
                     return Err(Unresolved::PipelineCompiling);
@@ -982,6 +1013,7 @@ impl DrawPipelines {
         );
         self.pipelines.push((made, waves));
         self.made.insert(key.clone(), n);
+        self.key_bytes.made += key_bytes(key);
         Ok(Some(n))
     }
 
@@ -996,11 +1028,14 @@ impl DrawPipelines {
         waiting: &mut Vec<JobOver>,
     ) -> Option<Code> {
         let key = (hlsl.to_string(), profile);
-        let compile = self.compiled.entry(key).or_insert_with(|| match wait {
-            true => Compile::Done(compiled(hlsl, profile)),
-            false => {
-                let (done, over) = aside(hlsl.to_string(), profile);
-                Compile::Aside(done, over)
+        let compile = self.compiled.entry(key).or_insert_with(|| {
+            self.key_bytes.compiled += hlsl.len();
+            match wait {
+                true => Compile::Done(compiled(hlsl, profile)),
+                false => {
+                    let (done, over) = aside(hlsl.to_string(), profile);
+                    Compile::Aside(done, over)
+                }
             }
         });
         if let Compile::Aside(done, over) = compile {
@@ -1088,7 +1123,6 @@ struct Queued {
 /// worker stopped. Workers take the shortest queued entry first, so a
 /// small entry does not wait behind every large one queued before it.
 fn aside(hlsl: String, profile: &'static str) -> (Receiver<Code>, JobOver) {
-    static JOBS: OnceLock<Arc<Jobs>> = OnceLock::new();
     let jobs = JOBS.get_or_init(|| {
         let queued = Queued {
             jobs: CompileQueue::new(),
@@ -1117,10 +1151,25 @@ fn aside(hlsl: String, profile: &'static str) -> (Receiver<Code>, JobOver) {
     // dropped: the job is over and the receiver says the worker stopped.
     let mut queue = lock_queued(queue);
     if queue.workers > 0 {
-        queue.jobs.push(hlsl.len(), (hlsl, profile, done));
+        queue
+            .jobs
+            .push(hlsl.len(), (hlsl, profile, done), Instant::now());
         queued.notify_one();
     }
     (code, over)
+}
+
+/// The compile workers' queue, made with the workers at the first entry
+/// compiled aside.
+static JOBS: OnceLock<Arc<Jobs>> = OnceLock::new();
+
+/// How many entries are queued for the compile workers, and the longest
+/// one waited or has waited to be taken; none before the first.
+pub fn compile_queue_counts() -> (usize, Duration) {
+    JOBS.get().map_or((0, Duration::ZERO), |jobs| {
+        let queue = lock_queued(&jobs.0);
+        (queue.jobs.len(), queue.jobs.longest_wait(Instant::now()))
+    })
 }
 
 /// The compile queue's state, also after a worker panicked holding its
@@ -1143,7 +1192,8 @@ fn compile_worker(jobs: &Jobs) {
             let mut queue = lock_queued(self.0);
             queue.workers -= 1;
             if queue.workers == 0 {
-                while queue.jobs.pop().is_some() {}
+                let now = Instant::now();
+                while queue.jobs.pop(now).is_some() {}
             }
         }
     }
@@ -1154,7 +1204,7 @@ fn compile_worker(jobs: &Jobs) {
         let (hlsl, profile, done) = {
             let mut queue = lock_queued(queue);
             loop {
-                if let Some(job) = queue.jobs.pop() {
+                if let Some(job) = queue.jobs.pop(Instant::now()) {
                     break job;
                 }
                 queue = queued

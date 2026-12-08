@@ -1126,7 +1126,7 @@ impl Descriptions for Described {
         let entry = COMPUTE_ENTRIES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&program)
+            .take(program)
             .ok_or_else(|| format!("no compute entry for program {program}, or taken before"))?;
         Ok(ComputeProgram {
             hlsl: entry.hlsl,
@@ -1352,7 +1352,57 @@ static COMPUTE_FORMS: Mutex<BTreeMap<usize, recorded::ComputeForm>> = Mutex::new
 
 /// Each made compute entry ([`compute_form`]) the host has not taken yet
 /// ([`Described::compute`]), by its program's number.
-static COMPUTE_ENTRIES: Mutex<BTreeMap<usize, ComputeEntry>> = Mutex::new(BTreeMap::new());
+static COMPUTE_ENTRIES: Mutex<ComputeEntries> = Mutex::new(ComputeEntries::new());
+
+/// Made compute entries by program number, with the bytes of HLSL they
+/// hold kept as they change, so the run's measure line walks no map.
+#[derive(Debug)]
+struct ComputeEntries {
+    by_program: BTreeMap<usize, ComputeEntry>,
+    hlsl_bytes: usize,
+}
+
+impl ComputeEntries {
+    /// None yet.
+    const fn new() -> ComputeEntries {
+        ComputeEntries {
+            by_program: BTreeMap::new(),
+            hlsl_bytes: 0,
+        }
+    }
+
+    /// Keeps `entry` as compute program `program`'s, in place of any
+    /// before.
+    fn insert(&mut self, program: usize, entry: ComputeEntry) {
+        self.hlsl_bytes += entry.hlsl.len();
+        if let Some(before) = self.by_program.insert(program, entry) {
+            self.hlsl_bytes -= before.hlsl.len();
+        }
+    }
+
+    /// Compute program `program`'s entry, taken out; None when none is
+    /// kept.
+    fn take(&mut self, program: usize) -> Option<ComputeEntry> {
+        let entry = self.by_program.remove(&program)?;
+        self.hlsl_bytes -= entry.hlsl.len();
+        Some(entry)
+    }
+
+    /// How many entries are kept, and the bytes of HLSL they hold.
+    fn left(&self) -> (usize, usize) {
+        (self.by_program.len(), self.hlsl_bytes)
+    }
+}
+
+/// How many made compute entries the host has not taken, and the bytes of
+/// HLSL they hold, for the run's measure line: entries of programs the
+/// host never asks for stay held for the run.
+pub fn compute_entries_left() -> (usize, usize) {
+    COMPUTE_ENTRIES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .left()
+}
 
 /// Compute programs whose entry and launch lines are logged whatever they
 /// are; after them only a made program's, or one the dump switch names.
@@ -2326,7 +2376,9 @@ pub(crate) mod tests {
             table_slots: Vec::new(),
             wave_dwords: 9,
         };
-        COMPUTE_ENTRIES.lock().unwrap().insert(PROGRAM, entry);
+        let mut entries = COMPUTE_ENTRIES.lock().unwrap();
+        entries.insert(PROGRAM, entry);
+        drop(entries);
         let program = ComputeProgram {
             hlsl: "entry".to_string(),
             launch,
@@ -2336,6 +2388,31 @@ pub(crate) mod tests {
         };
         assert_eq!(Described.compute(PROGRAM), Ok(program));
         assert!(Described.compute(PROGRAM).is_err(), "taken");
+    }
+
+    #[test]
+    fn compute_entries_keep_the_bytes_of_hlsl_they_hold() {
+        let entry = |hlsl: &str| ComputeEntry {
+            hlsl: hlsl.to_string(),
+            stops: Vec::new(),
+            stop_names: Vec::new(),
+            launch: anaconda_pipeline::launch::StageMap {
+                user_sgprs: 0,
+                sources: Vec::new(),
+            },
+            table_slots: Vec::new(),
+            wave_dwords: 1,
+        };
+        let mut entries = ComputeEntries::new();
+        assert_eq!(entries.left(), (0, 0));
+        entries.insert(1, entry("abcd"));
+        entries.insert(2, entry("ef"));
+        assert_eq!(entries.left(), (2, 6));
+        entries.insert(1, entry("g"));
+        assert_eq!(entries.left(), (2, 3), "replaced");
+        assert_eq!(entries.take(2).map(|e| e.hlsl), Some("ef".to_string()));
+        assert!(entries.take(2).is_none(), "taken");
+        assert_eq!(entries.left(), (1, 1));
     }
 
     #[test]

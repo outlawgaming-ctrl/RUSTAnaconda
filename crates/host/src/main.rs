@@ -195,6 +195,7 @@ fn report(log: &Log, ended: &title::Ended) {
         log.line(text);
     }
     log.line(&memory_line());
+    log.line(&ended.counters);
     println!("{}", ended.outcome);
 }
 

@@ -26,7 +26,14 @@ pub struct Ended {
     pub stubs: String,
     /// The escape hatches the run counted, one `name count` per line.
     pub hatches: String,
+    /// What the replay cost and holds, as one measure line
+    /// ([`counters_text`]).
+    pub counters: String,
 }
+
+/// What the host GPU's replay has cost and holds so far, read when the
+/// run is reported; `None` with no host GPU.
+type HostCounts = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 /// Loads and runs the executable at `path`, its stubs under `policy`
 /// writing their first calls to `sink`, placed as `placement` says, its
@@ -69,16 +76,26 @@ pub fn run(
     }
     #[cfg(not(windows))]
     let _ = gpu;
+    #[cfg(not(windows))]
+    let host_counts: HostCounts = Arc::new(|| None);
     #[cfg(windows)]
-    match title_gpu(gpu) {
-        Ok(gpu) => loaded.set_gpu(gpu),
-        Err(e) => eprintln!("no GPU for the title's memory, its GPU commits are counted: {e}"),
-    }
+    let host_counts: HostCounts = match title_gpu(gpu) {
+        Ok(gpu) => {
+            loaded.set_gpu(Arc::clone(&gpu));
+            Arc::new(move || gpu.counters().map(|c| c.to_string()))
+        }
+        Err(e) => {
+            eprintln!("no GPU for the title's memory, its GPU commits are counted: {e}");
+            Arc::new(|| None)
+        }
+    };
     if let Some((after, report)) = limit {
         let (stubs, hatches) = (Arc::clone(&stubs), Arc::clone(&hatches));
+        let host_counts = Arc::clone(&host_counts);
         std::thread::spawn(move || {
             std::thread::sleep(after);
-            report(at_limit(after, &stubs, &hatches));
+            let counters = counters_text(&hatches, host_counts());
+            report(at_limit(after, &stubs, &hatches, counters));
             // The title's threads cannot be stopped one by one: the process ends.
             std::process::exit(1);
         });
@@ -93,6 +110,7 @@ pub fn run(
         outcome: outcome_text(&outcome),
         stubs: stubs.report_text(),
         hatches: hatch_text(&hatches),
+        counters: counters_text(&hatches, host_counts()),
     })
 }
 
@@ -150,8 +168,9 @@ fn outcome_text(outcome: &Outcome) -> String {
     }
 }
 
-/// A run's report at its time limit, `after`, as it stands.
-fn at_limit(after: Duration, stubs: &StubLog, hatches: &HatchTally) -> Ended {
+/// A run's report at its time limit, `after`, as it stands, with its
+/// measure line `counters`.
+fn at_limit(after: Duration, stubs: &StubLog, hatches: &HatchTally, counters: String) -> Ended {
     Ended {
         outcome: format!(
             "the run stopped: still going after {} s (ANACONDA_RUN_SECONDS)",
@@ -159,7 +178,23 @@ fn at_limit(after: Duration, stubs: &StubLog, hatches: &HatchTally) -> Ended {
         ),
         stubs: stubs.report_text(),
         hatches: hatch_text(hatches),
+        counters,
     }
+}
+
+/// The measure line on what the replay cost and holds (docs/shader-draw-form.md
+/// §12.4): dispatches made and indirect flushes from their hatches, the
+/// host GPU's counts (`host`, none without one), and the compute entries
+/// the host has not taken. Each is a running total: the line walks no
+/// large map.
+fn counters_text(hatches: &HatchTally, host: Option<String>) -> String {
+    let (entries, bytes) = anaconda_api::compute_entries_left();
+    format!(
+        "[measure] replay: dispatches made {}, indirect flushes {}, {}, compute entries left {entries} holding {bytes} HLSL bytes",
+        hatches.get(Hatch::ComputeLaunchAssumed),
+        hatches.get(Hatch::IndirectFlush),
+        host.as_deref().unwrap_or("no host GPU counts")
+    )
 }
 
 fn hatch_text(hatches: &HatchTally) -> String {
@@ -202,13 +237,34 @@ mod tests {
         let stubs = StubLog::with_sink(Policy::Log, Box::new(|_| ()));
         let hatches = HatchTally::new();
         hatches.add(Hatch::GraphicsNotServed);
-        let ended = at_limit(Duration::from_secs(300), &stubs, &hatches);
+        let ended = at_limit(Duration::from_secs(300), &stubs, &hatches, "c".into());
         assert!(
             ended.outcome.contains("still going after 300 s"),
             "{}",
             ended.outcome
         );
         assert_eq!(ended.hatches, "GraphicsNotServed 1\n");
+        assert_eq!(ended.counters, "c");
+    }
+
+    #[test]
+    fn the_replay_measure_line_says_its_counts() {
+        let hatches = HatchTally::new();
+        for _ in 0..3 {
+            hatches.add(Hatch::ComputeLaunchAssumed);
+        }
+        hatches.add(Hatch::IndirectFlush);
+        let line = counters_text(&hatches, Some("list splits 2".into()));
+        assert!(
+            line.starts_with(
+                "[measure] replay: dispatches made 3, indirect flushes 1, list splits 2, \
+                 compute entries left "
+            ),
+            "{line}"
+        );
+        assert!(line.ends_with(" HLSL bytes"), "{line}");
+        let line = counters_text(&HatchTally::new(), None);
+        assert!(line.contains("flushes 0, no host GPU counts, "), "{line}");
     }
 
     #[test]

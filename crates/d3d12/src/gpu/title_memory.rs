@@ -14,19 +14,19 @@
 
 use super::blit::buffer_desc;
 use super::context::GpuContext;
-use super::draw::DrawPipelines;
+use super::draw::{compile_queue_counts, DrawPipelines};
 use super::replay::{Replayer, Resolve};
 use super::resolve::DrawResolver;
 use crate::options::Opening;
 use anaconda_memory::list::replay::{refuse_all, Executed, Frame};
 use anaconda_memory::list::Recording;
 use anaconda_memory::{
-    AddressMap, Descriptions, DrawPipeline, Freed, GpuMemory, Placement, ResourceId,
+    AddressMap, Descriptions, DrawPipeline, Freed, GpuMemory, HostCounters, Placement, ResourceId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12Device3, ID3D12Heap, ID3D12Resource, D3D12_RESOURCE_FLAGS,
@@ -528,6 +528,28 @@ impl GpuMemory for TitleHeaps {
         let mut replay = self.replay.as_ref()?.lock().unwrap();
         let (texture, state) = self.resolver.as_ref()?.shown()?;
         Some(replay.read_back(&texture, state))
+    }
+
+    fn counters(&self) -> Option<HostCounters> {
+        // The replay lock before the pipelines', as everywhere.
+        let list_splits = self.replay.as_ref().map_or(0, |replayer| {
+            let replayer = replayer.lock().unwrap_or_else(PoisonError::into_inner);
+            replayer.list_splits()
+        });
+        let key_bytes = self.draws.as_ref().map(|draws| {
+            let draws = draws.lock().unwrap_or_else(PoisonError::into_inner);
+            draws.key_bytes()
+        });
+        let key_bytes = key_bytes.unwrap_or_default();
+        let (compile_queue_depth, longest_compile_wait) = compile_queue_counts();
+        Some(HostCounters {
+            list_splits,
+            compile_queue_depth,
+            longest_compile_wait,
+            compiled_key_bytes: key_bytes.compiled,
+            made_key_bytes: key_bytes.made,
+            aside_key_bytes: key_bytes.aside,
+        })
     }
 
     fn execute(&self, lists: &[&Recording]) -> Executed {
