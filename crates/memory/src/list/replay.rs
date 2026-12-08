@@ -690,6 +690,10 @@ pub struct Executed {
     /// Stop reasons the made draws reached, one for each reason of each
     /// draw (`Hatch::ShaderStopped`).
     pub stops_reached: u64,
+    /// Named table slots the made dispatches passed over with no region,
+    /// their buffer in no held commit (`Hatch::SlotInNoCommitPassedOver`,
+    /// docs/shader-draw-form.md §12.4 step 48).
+    pub slots_in_no_commit: u64,
     /// The indirect mesh dispatches refused for their count (in
     /// [`Self::draws_refused`] as `MeshIndirect*`), by the pipeline reason
     /// that would refuse them next ([`mesh_pipeline`]): a second view of
@@ -769,6 +773,7 @@ impl Executed {
         self.dispatches_past_bound_zero = 0;
         self.dispatches_lds_assumed = 0;
         self.stops_reached = 0;
+        self.slots_in_no_commit = 0;
         self
     }
 }
@@ -7013,6 +7018,7 @@ mod tests {
             draws_interpolation_assumed: 1,
             draws_placeholder: 2,
             stops_reached: 4,
+            slots_in_no_commit: 2,
             ..Executed::default()
         };
         executed.draws_refused.add(Unresolved::State);
@@ -7028,9 +7034,10 @@ mod tests {
                 failed.draws_fetch_assumed,
                 failed.draws_interpolation_assumed,
                 failed.draws_placeholder,
-                failed.stops_reached
+                failed.stops_reached,
+                failed.slots_in_no_commit
             ),
-            (0, 0, 0, 0, 0),
+            (0, 0, 0, 0, 0, 0),
             "nothing counted for work not shown to have run"
         );
         assert_eq!(failed.draws_refused.of(Unresolved::Host), 3);
