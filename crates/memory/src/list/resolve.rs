@@ -850,7 +850,7 @@ pub fn straddling_line(
                 (None, false) => "contiguous".to_string(),
             };
             format!(
-                "{what} {at:#x}+{bytes:#x}: {} commits of {:#x} to {:#x} bytes, {how}",
+                "{what} {at:#x}+{bytes:#x}: commits {} of {:#x} to {:#x} bytes, {how}",
                 c.commits, c.shortest, c.longest
             )
         })
@@ -3476,8 +3476,8 @@ mod tests {
         let line = straddling_line(&[inside, two, gap], commit_of).unwrap();
         assert_eq!(
             line,
-            "straddling spans [table 0 slot 3 0x900000000+0x30000: 2 commits of 0x10000 to \
-             0x20000 bytes, contiguous; table 0 slot 4 0x900010000+0x30000: 1 commits of \
+            "straddling spans [table 0 slot 3 0x900000000+0x30000: commits 2 of 0x10000 to \
+             0x20000 bytes, contiguous; table 0 slot 4 0x900010000+0x30000: commits 1 of \
              0x20000 to 0x20000 bytes, none at 0x900030000]"
         );
     }
