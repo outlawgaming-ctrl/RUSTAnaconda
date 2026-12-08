@@ -3764,14 +3764,21 @@ compute, and drawn from what the waves exported.
     a table of a later parameter keeps the writes unknown). The pipeline
     carries the array, and replay tests and names each table, and the
     heap's first records, by its own mask (`write_slots_of`). Every case
-    that was unknown stays unknown; no switch, no hatch. **Zero slots:**
+    that was unknown stays unknown; no switch, no hatch. A program that
+    stores through a table of a parameter the list does not bind has
+    writes that are not known, even when its other tables are read whole.
+    A table bound past parameter 6 is tested with no slot when the
+    program's writes are named, since a store through one would have kept
+    them unknown, and with every slot otherwise. **Zero slots:**
     a store through a slot of eight zero dwords is named as writing
     nothing, which is exact: word 3 of 0 is `OOB_SELECT` 0 with a stride
     of 0 and `num_records` 0, so every index is out of range and every
     dword of the store is dropped, by the hardware and by the wave
     (tested). It is a miss only under step 33's named shortcut, zeros
-    copied from a descriptor whose creation was not served. **Evidence:**
-    each compute program's launch line ends with `write slots {table 1:
+    copied from a descriptor whose creation was not served, which is
+    still checked first. **Evidence:** each logged compute program's
+    launch line (the first programs, made ones and dumped ones, so a count
+    of its reasons covers those only) ends with `write slots {table 1:
     0x3, heap: 0x1}` or `write slots not known: <why>` (rows not read, a
     root view row, a row kind not known, a store through a table past
     parameter 6, an instruction not decoded, a jump or call not
@@ -3786,7 +3793,10 @@ compute, and drawn from what the waves exported.
     reopening; each `MeshIndirectStale` refusal is counted by that
     staler's kind, printed on the draws' refused-totals line as
     `MeshIndirectStale by first staler: ...`, and each mesh arguments
-    buffer's first 32 distinct first stalers are logged once. Limit: a
+    buffer's first 32 distinct first stalers are logged once. First means
+    first recorded: a stop is recorded when the host reads the stops,
+    after any refusal recorded since the dispatch, so such a refusal can
+    take the place of an earlier dispatch that stopped. Limit: a
     store through a slot past those read, or through a descriptor loaded
     at a computed offset, still stales every open buffer.
 
@@ -3797,7 +3807,10 @@ compute, and drawn from what the waves exported.
     stopped dispatch storing through table 1 slot 1 with a title-written
     descriptor or a writable record in table 0 slot 1 staling only what
     table 1 slot 1 names, seen failing with the one mask, and with the
-    title's descriptor in table 1 slot 1 every open buffer; a store
+    title's descriptor in table 1 slot 1 every open buffer, and with
+    table 1 not bound every open buffer, seen failing without the check;
+    a table past those kept tested with no slot for named writes, seen
+    failing with every slot; a store
     through an all-zero descriptor writing nothing; the first staler kept
     against later ones, seen failing when replaced, cleared on a
     reopening, and checked against the old walk over random sequences; a

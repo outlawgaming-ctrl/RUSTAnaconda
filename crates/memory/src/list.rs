@@ -225,10 +225,9 @@ pub struct ComputePipeline {
 impl ComputePipeline {
     /// The write slots of its table at root parameter `index`
     /// ([`Self::write_slots`]), the view heap's at
-    /// [`table::VIEW_HEAP_INDEX`]. Every slot for a parameter past those
-    /// kept: a program that stores through one has writes that are not
-    /// known, so this is never asked for it, and every slot is the answer
-    /// that cannot name too little.
+    /// [`table::VIEW_HEAP_INDEX`]. For a parameter past those kept: none
+    /// when its writes are named, since a store through one leaves them
+    /// not known; else every slot, the answer that cannot name too little.
     pub fn write_slots_of(&self, index: u32) -> u8 {
         if index == table::VIEW_HEAP_INDEX {
             return self.write_slots[WRITE_SLOTS_HEAP];
@@ -236,14 +235,24 @@ impl ComputePipeline {
         let kept = usize::try_from(index)
             .ok()
             .filter(|&index| index < WRITE_SLOT_TABLES);
-        kept.map_or(u8::MAX, |index| self.write_slots[index])
+        let past = match self.writes {
+            ProgramWrites::Named | ProgramWrites::Partly => 0,
+            ProgramWrites::Unknown | ProgramWrites::PartlyUnknown => u8::MAX,
+        };
+        kept.map_or(past, |index| self.write_slots[index])
     }
 }
 
-/// Write slots with every slot of every table and of the heap: a test's
-/// writer tested and named through each.
+/// Write slots with every slot of table 0 and of the heap: a test's
+/// writer tested and named through each. Other tables get none, since a
+/// table stored through must be bound for its writes to be named.
 #[cfg(test)]
-pub(crate) const ALL_WRITE_SLOTS: WriteSlots = [u8::MAX; WRITE_SLOT_TABLES + 1];
+pub(crate) const ALL_WRITE_SLOTS: WriteSlots = {
+    let mut slots = [0; WRITE_SLOT_TABLES + 1];
+    slots[0] = u8::MAX;
+    slots[WRITE_SLOTS_HEAP] = u8::MAX;
+    slots
+};
 
 /// What a refused dispatch of a compute program may write, by its code
 /// (docs/shader-draw-form.md §12.4 step 18).
@@ -1350,9 +1359,17 @@ mod tests {
         assert_eq!(pipeline.write_slots_of(1), 0, "no store through it");
         assert_eq!(pipeline.write_slots_of(WRITE_SLOT_TABLES as u32 - 1), 0x10);
         assert_eq!(pipeline.write_slots_of(table::VIEW_HEAP_INDEX), 0x4);
-        // Past those kept: every slot, which never names too little.
+        // Past those kept, writes not known: every slot, which never names
+        // too little.
+        assert_eq!(pipeline.writes, ProgramWrites::Unknown);
         assert_eq!(pipeline.write_slots_of(WRITE_SLOT_TABLES as u32), u8::MAX);
         assert_eq!(pipeline.write_slots_of(63), u8::MAX);
+        // Past those kept, writes named: no store goes through them.
+        for writes in [ProgramWrites::Named, ProgramWrites::Partly] {
+            let pipeline = ComputePipeline { writes, ..pipeline };
+            assert_eq!(pipeline.write_slots_of(WRITE_SLOT_TABLES as u32), 0);
+            assert_eq!(pipeline.write_slots_of(63), 0);
+        }
     }
 
     fn f32_bytes(values: &[f32]) -> Vec<u8> {

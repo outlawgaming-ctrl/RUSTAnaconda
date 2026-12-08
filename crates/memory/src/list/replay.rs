@@ -143,6 +143,7 @@ use super::{
     RENDER_TARGETS_MAX, ROOT_CONSTANTS_MAX, ROOT_CONSTANT_BYTES, VIEWPORTS_MAX, VIEWPORT_BYTES,
     WORD_BYTES,
 };
+use anaconda_pipeline::launch::WRITE_SLOT_TABLES;
 use anaconda_pipeline::{TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -1963,7 +1964,12 @@ fn writes_named((recording, index): (&Recording, usize), bound: &Bound, unknown:
     let wanted = bound.compute_tables.len() + usize::from(heap_read);
     let tables = recording.dispatch_tables(index);
     let named = tables.and_then(|tables| {
-        let read_whole = tables.len() == wanted;
+        // A table it stores through that is not bound puts no host read in
+        // its SGPR, so what that store writes is not known.
+        let stored_unbound = (0..WRITE_SLOT_TABLES as u32).any(|index| {
+            compute.write_slots_of(index) != 0 && tables.iter().all(|table| table.index != index)
+        });
+        let read_whole = tables.len() == wanted && !stored_unbound;
         let writes = tables
             .iter()
             .map(|table| table.writes_through(compute.write_slots_of(table.index)));
@@ -5789,6 +5795,13 @@ mod tests {
         let stale = Unresolved::ComputeIndirectStale;
         assert_eq!(executed.dispatches_refused.of(stale), 1);
         let both = [COMPUTE_BUFFER, OTHER_BUFFER].map(|b| (b, Some(1), STOPPED_UNKNOWN));
+        assert_eq!(host.staled, both);
+        // Table 1 not bound, table 0 read whole: its store goes through
+        // nothing a host read names, so not known, every open buffer.
+        let r = written_through_read(writer, vec![read(0, false, OTHER_BUFFER)], 1);
+        let mut host = stopping();
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(executed.dispatches_refused.of(stale), 1);
         assert_eq!(host.staled, both);
     }
 
