@@ -51,7 +51,7 @@ use anaconda_texture::format::texel;
 use anaconda_texture::{Description, Layout, Rows, Tiles, DESCRIPTION_BYTES};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod capture;
@@ -1262,6 +1262,39 @@ static NEXT_FRAME: Mutex<Option<Instant>> = Mutex::new(None);
 /// The last frame token handed out.
 static TOKENS: AtomicU64 = AtomicU64::new(0);
 
+/// Switch for the frame clock's rate, frames a second, to measure how fast
+/// the host can go past the title's interval.
+const FRAME_HZ_SWITCH: &str = "ANACONDA_FRAME_HZ";
+
+/// Microseconds in a second, to turn [`FRAME_HZ_SWITCH`]'s rate into an
+/// interval.
+const MICROS_PER_SECOND: u64 = 1_000_000;
+
+/// The shortest interval [`FRAME_HZ_SWITCH`] can ask for: a rate past a
+/// million frames a second would give an interval of 0, which makes the
+/// clock no clock at all.
+const MIN_FRAME_MICROS: u64 = 1;
+
+/// [`FRAME_HZ_SWITCH`]'s rate, read once. A run whose switches do not
+/// parse keeps the title's interval.
+fn frame_hz() -> u64 {
+    static HZ: OnceLock<u64> = OnceLock::new();
+    *HZ.get_or_init(|| {
+        anaconda_switch::Switches::from_env().map_or(0, |switches| switches.count(FRAME_HZ_SWITCH))
+    })
+}
+
+/// The interval a frame wait keeps, in microseconds: the title's, or the
+/// one `hz` asks for when that is shorter. `hz` 0 keeps the title's, and a
+/// rate never lengthens it, so the switch cannot slow the title down.
+fn frame_micros(title_micros: u64, hz: u64) -> u64 {
+    if hz == 0 {
+        return title_micros;
+    }
+    let asked = (MICROS_PER_SECOND / hz).max(MIN_FRAME_MICROS);
+    title_micros.min(asked)
+}
+
 /// When a frame wait asked `now` returns, and when the next one may: one
 /// interval after the last, or now if the title is behind (no catching up).
 fn frame_deadline(next: Option<Instant>, now: Instant, interval: Duration) -> (Instant, Instant) {
@@ -1296,7 +1329,12 @@ extern "win64" fn device_80(
         2 => {
             trace::mark(DEVICE_KIND, DEVICE_80, this as usize, &[]);
             with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
-            let interval = Duration::from_micros(FRAME_MICROS.load(Ordering::Relaxed));
+            let title_micros = FRAME_MICROS.load(Ordering::Relaxed);
+            let micros = frame_micros(title_micros, frame_hz());
+            if micros < title_micros {
+                with_run(|r| r.hatches.add(Hatch::FrameIntervalShortened));
+            }
+            let interval = Duration::from_micros(micros);
             let due = {
                 let mut next = NEXT_FRAME.lock().unwrap_or_else(|e| e.into_inner());
                 let (due, after) = frame_deadline(*next, Instant::now(), interval);
@@ -1960,6 +1998,14 @@ extern "win64" fn set_frame_interval(
     );
     if micros > 0 {
         FRAME_MICROS.store(u64::from(micros), Ordering::Relaxed);
+        let hz = frame_hz();
+        let kept = frame_micros(u64::from(micros), hz);
+        if kept < u64::from(micros) {
+            eprintln!(
+                "[graphics] frame interval kept at {kept} us, not {micros} us: \
+                 {FRAME_HZ_SWITCH}={hz}, counted as FrameIntervalShortened"
+            );
+        }
     }
     S_OK
 }
@@ -2559,6 +2605,27 @@ mod tests {
         let late = now + 3 * tick;
         assert_eq!(frame_deadline(Some(next), late, tick), (late, late + tick));
         assert_eq!(VTABLES[LIST_KIND].0[LIST_RESET_X], reset as *const ());
+    }
+
+    #[test]
+    fn the_frame_rate_switch_only_ever_shortens_the_titles_interval() {
+        const TITLE: u64 = 33_333;
+        // Off: the title's interval.
+        assert_eq!(frame_micros(TITLE, 0), TITLE);
+        // Faster than the title: 1/N s.
+        assert_eq!(frame_micros(TITLE, 60), 16_666);
+        assert_eq!(frame_micros(TITLE, 31), 32_258);
+        // The title's own rate, which rounds to its interval: unchanged.
+        assert_eq!(frame_micros(TITLE, 30), TITLE);
+        // Slower than the title: never slows it down.
+        assert_eq!(frame_micros(TITLE, 1), TITLE);
+        assert_eq!(frame_micros(TITLE, 29), TITLE);
+        // Past a million a second, and the largest rate: the floor, not 0.
+        assert_eq!(frame_micros(TITLE, MICROS_PER_SECOND), MIN_FRAME_MICROS);
+        assert_eq!(frame_micros(TITLE, MICROS_PER_SECOND + 1), MIN_FRAME_MICROS);
+        assert_eq!(frame_micros(TITLE, u64::MAX), MIN_FRAME_MICROS);
+        // An interval already below the floor is the title's, kept.
+        assert_eq!(frame_micros(0, u64::MAX), 0);
     }
 
     #[test]

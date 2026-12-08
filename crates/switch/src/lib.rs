@@ -167,6 +167,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "How frames reach the window: the D3D12 presenter, or the CPU copy (counted as a PresentFallback hatch) to compare against it.",
     },
     Switch {
+        name: "ANACONDA_FRAME_HZ",
+        kind: Kind::Hatch { delete_in_step: 3 },
+        default: Default::Count(0),
+        doc: "Frames a second for the frame clock, to measure how fast the host can go. 0: each frame wait keeps the interval the title sets. N: each frame wait lasts at most 1/N s; only ever shorter than the title's interval, never longer, and each wait so shortened counts Hatch::FrameIntervalShortened. Frames may then run ahead of the title's own timing (animation and physics may assume it), so it is for measuring only. Deleted in step 3 with the clock stand-in, when frame waits follow frame events and the GPU work their tokens stand for.",
+    },
+    Switch {
         name: "ANACONDA_D3D12_SYNC",
         kind: Kind::Performance,
         default: Default::Choice(&["vsync", "tearing"]),
