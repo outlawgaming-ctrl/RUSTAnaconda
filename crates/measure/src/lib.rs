@@ -314,17 +314,29 @@ pub enum Hatch {
     /// is taken to be D3D12's, and nothing shows that the title's GPU does
     /// not write a buffer no barrier or copy marked. Counted once per such
     /// dispatch, and once per indirect dispatch skipped for a count of 0
-    /// read from such a buffer. Removed when a run shows the argument's
-    /// layout and GPU-written memory is tracked whole (docs/design.md §5
-    /// step 6).
+    /// read from such a buffer. A buffer a barrier marked counts as no
+    /// mark for the bytes of an argument that no writable view read from a
+    /// dispatch's root table overlaps (docs/shader-draw-form.md §12.4 step
+    /// 16): nothing shows the title's GPU writes them through a view the
+    /// host never saw. Removed when a run shows the argument's layout and
+    /// GPU-written memory is tracked whole (docs/design.md §5 step 6).
     ComputeIndirectAssumed,
+    /// An indirect argument read from a buffer that a refused dispatch of a
+    /// group-shared compute program (one whose group's waves share LDS)
+    /// names through a writable view in its root tables, refused while the
+    /// buffer was open (docs/shader-draw-form.md §12.4 step 16). Such a
+    /// program, a cull pass, writes only part of what it names, so the
+    /// buffer is not left stale for it: the read goes ahead with the bytes
+    /// the made work left. Counted once per such read. Removed by the group
+    /// form, compute replay plan step C8 (LDS replay).
+    ComputePartialWriter,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 43] = [
+    pub const ALL: [Hatch; 44] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -368,6 +380,7 @@ impl Hatch {
         Hatch::ComputeLaunchAssumed,
         Hatch::IndirectFlush,
         Hatch::ComputeIndirectAssumed,
+        Hatch::ComputePartialWriter,
     ];
 
     /// The hatch's position in [`Self::ALL`].
