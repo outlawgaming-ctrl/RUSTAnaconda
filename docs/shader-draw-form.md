@@ -4347,3 +4347,63 @@ compute, and drawn from what the waves exported.
     Proof: compiled and unit tested (the threshold rule, the switch's
     default equal to the constant). Run in the game with the switch set
     to 1 before this change; the default itself is not yet run there.
+43. Built, a compute dispatch whose launch names the view heap is given
+    the heap's commit as a region (after a run in which programs stopped
+    at their first scalar load, a heap record at an index a root
+    constant gives, because the heap lay in no region given: below the
+    table's, outside it). **The span:** slot 32 now records the
+    CBV/SRV/UAV heap's start and its bytes, its descriptor count times
+    their size at its creation (`ViewHeap`), in place of the start
+    alone; a launch row still takes the start's low half. **The
+    region:** after the first table's region, when the launch names the
+    heap and that region does not hold the heap whole, the region opened
+    at the heap's start is given second, before any named buffer's
+    (`heap_region`, then `dispatch_regions` given both), through the
+    same opener as the others (held, wholly committed, unordered access,
+    under 4 GiB). `COMPUTE_REGIONS` stays 3: a buffer past them is
+    refused `Memory` `PastMost` as before. **The check:** the wave widens
+    the heap's 32-bit address against each region in order, so only the
+    first region can serve a heap address before the heap's own. A heap
+    any of whose bytes, taken by their low half, land in the first
+    region is refused `Shadowed`, before anything is opened; so is one
+    whose low half plus its bytes crosses 4 GiB, where the wave's 64-bit
+    sum is no longer widened. A heap whose region does not hold it whole
+    is refused `HeapStraddles`. Every refusal is `Memory`, counted and
+    logged once a program and reason; the slot survey does not lift it.
+    A later region whose low window holds the heap's low half is not a
+    refusal: the heap's own region comes first. A draw's table check
+    (`table_shadowed`) is the one-byte case of the same test, one
+    helper. **Writes:** unchanged. A store through a descriptor loaded
+    off the heap with its offset in a register is not named, so the
+    program's writes are not known, as before; one test pins it.
+    **Evidence:** the first made dispatch's line names the heap's
+    region, or says the heap lies in region 0; step 41's regions-wanted
+    line counts the heap's commit among those given and spans the
+    heap's true bytes. No switch and no hatch: nothing is skipped or
+    approximated. Not built: giving a region to the buffer a heap record
+    names, which the host cannot know before the wave runs (a load
+    through it in no region stops as any such load does); a later
+    table's low half and a V# below 4 GiB in a later region are still
+    not checked for aliasing. Not measured: one more region opened for
+    such dispatches; the `anaconda-measure` numbers before and after
+    are owed from the next run. Expected: a program that names the heap
+    and already filled three regions with its table and buffers, or
+    whose heap cannot be given, moves from made to refused `Memory`; the
+    next run's refusal counts by reason show how many.
+
+    Proof: compiled and unit tested (a heap the first region holds opens
+    nothing; a heap in its own commit given that region, or refused when
+    it straddles or is not opened; a low half landing in the first
+    region, one ending exactly at its base, one byte more, a low half
+    crossing 4 GiB, and a heap of no bytes; a later region whose low
+    window holds the heap; one buffer region fitting after the table's
+    and the heap's and a second past the most; the regions wanted
+    counting the heap's commit; slot 32's span; the refusal lines; a
+    store through a heap record at a run-time index not known; the
+    corpus program that loads such a record read by the interpreter;
+    the guards of the heap check each seen failing without them), and
+    clippy-clean for a Windows target. Written for WARP in Windows CI,
+    not run here: the heap in an allocation of its own, a record past
+    the eight read on the CPU loaded at a root constant's index, the
+    dword it names stored through table slot 0, counted made; the same
+    heap never committed refused `Memory`. Not run in the game.
