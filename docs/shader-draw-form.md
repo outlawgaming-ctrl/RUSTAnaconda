@@ -4574,7 +4574,11 @@ compute, and drawn from what the waves exported.
     that never reads it gives what the console gives; one that does
     reads or writes outside its regions, `PLACE_NOT_GIVEN`, so the wave
     stops, counted `ShaderStopped`, and the dispatch's writes go stale:
-    the fallback step 41 uses for `NotBuffer` slots past eight. An
+    the fallback step 41 uses for `NotBuffer` slots past eight. Such a
+    program was refused before, so the host wrote nothing; now it is
+    made, may write other given regions of title memory in place before
+    it stops, and those writes go stale too: partial writes new for
+    these programs. An
     offset from an unheld base that lands truly inside a given region
     reads that region's own bytes at their true address, as the console
     does. Replay's write tracking (`writes_named`) does not use the
@@ -4595,9 +4599,16 @@ compute, and drawn from what the waves exported.
     here the slot decodes as a buffer with bytes, and the host gives it
     no memory. **Switch:** `ANACONDA_UNHELD_SLOT_REFUSED`, a compare
     flag off by default, deleted in step 5: 1 refuses as before.
-    **Evidence:** each program's first made dispatch that passes a slot
-    over logs the slots once, each with its span and whether the title
-    can read its pages; passed-over buffers get no readback.
+    **Evidence:** each program's first dispatch given arguments with a
+    slot passed over logs the slots once (said after the resolver's last
+    refusal, with its lock let go; the replayer may still refuse the
+    dispatch), each with its span, whether the title wrote its V# or the
+    host recorded it, and whether the title can read its pages; passed-
+    over buffers get no readback. The pass-over covers host records too,
+    which the evidence (A) did not separate from title-written V#s: an
+    unheld host record more likely names a commit the host failed to
+    track, which the program reads, so it costs a made-and-stopped
+    dispatch where a refusal stood; the line tells the two apart.
 
     **A buffer that runs past the commit at its start stays refused**
     (`Straddles`; a run showed a buffer of many megabytes whose first
@@ -4638,7 +4649,9 @@ compute, and drawn from what the waves exported.
     refusals, `ShaderStopped`, dispatches made and splits. Expected:
     such programs move from `Memory` to made, to their next refusal
     (`PastMost`, a straddle), or to made and stopped if they read the
-    slot, which their stop names then say.
+    slot, which their stop names then say. **The trigger to turn on
+    `ANACONDA_UNHELD_SLOT_REFUSED` or revert:** stops naming a load or
+    store through a passed-over slot.
 
     Proof: compiled and unit tested (a buffer in a held commit kept, one
     in none above 4 GiB passed over, one in none below it kept, order
@@ -4649,4 +4662,10 @@ compute, and drawn from what the waves exported.
     and registry kind; `covering` through two adjacent commits, to a
     gap, and stopped at its cap; the straddling line naming only spans
     past their first commit), and clippy-clean for a Windows target.
-    Not run on WARP, not run in the game.
+    A WARP test,
+    `a_slot_in_no_held_commit_above_4_gib_is_passed_over_or_refused_by_the_switch`,
+    runs the d3d12 wiring: a slot never stored
+    through passed over, made, counted once, no stop; the slot stored
+    through passed over, made, counted, stopped; with the switch,
+    refused `Memory`, counted 0. Written and compiled for Windows, not
+    yet run on WARP (CI on Windows runs it); not run in the game.
