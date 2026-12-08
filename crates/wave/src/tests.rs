@@ -17,10 +17,10 @@ use crate::launch::{
 use crate::memory::{
     widened, Memory, ADD_TID, ADD_TID_ENABLE, DESCRIPTOR, DWORD_BYTES, ELEMENT_STRADDLES, FORMAT,
     FORMAT_SHIFT, HALF_NAN, LOAD_POINTER, NOT_GIVEN, NO_BOUND, OOB_MODE, OOB_SELECT_BITS,
-    OOB_SELECT_SHIFT, RAW_BOUNDED, RAW_DWORDS, SCALAR_PAST_BOUND, SCALAR_UNALIGNED, SELECT,
-    SELECTS_ONE, SELECT_BITS, SELECT_MASK, SELECT_ONE, SELECT_X, SELECT_ZERO, SOFFSET_RANGE,
-    STORE_VALUE, STRADDLES, STRIDE_SHIFT, SWIZZLED, SWIZZLE_ENABLE, TYPED_FIELDS, TYPED_FORMATS,
-    TYPE_BITS, UNALIGNED,
+    OOB_SELECT_RAW, OOB_SELECT_SHIFT, OOB_SELECT_STRUCTURED, RAW_BOUNDED, RAW_DWORDS,
+    SCALAR_PAST_BOUND, SCALAR_UNALIGNED, SELECT, SELECTS_ONE, SELECT_BITS, SELECT_MASK, SELECT_ONE,
+    SELECT_X, SELECT_ZERO, SOFFSET_RANGE, STORE_VALUE, STRADDLES, STRIDE_SHIFT, SWIZZLED,
+    SWIZZLE_ENABLE, TYPED_FIELDS, TYPED_FORMATS, TYPE_BITS, UNALIGNED,
 };
 use crate::mesh::{MESSAGE, SECOND_ALLOC};
 use crate::scalar::{
@@ -7101,6 +7101,77 @@ fn a_typed_load_or_a_returning_atomic_through_an_all_zero_descriptor_is_refused(
     // Without glc its add is dropped and the wave runs on.
     run(&mut wave, &[ATOMIC_ADD_IDX_NO_RETURN, ENDPGM]).unwrap();
     assert_eq!(wave.memory.dwords, memory_with([]));
+}
+
+#[test]
+fn a_descriptor_of_no_records_reads_zeros_and_drops_stores_whatever_its_base() {
+    // A table slot whose first dwords are [0x124, 0, 0, 0]: base 0x124,
+    // outside the wave's memory, and num_records 0. By the range checks
+    // above, under OOB_SELECT 0, 1 or 3, stride or none, every index is at or
+    // past num_records, so every dword is out of range: a load reads 0, a
+    // store or an atomic without glc is dropped, and no address is formed
+    // (a formed one would be refused as in no memory given). The resolver
+    // passes such a slot over as a buffer of no bytes
+    // (docs/shader-draw-form.md §12.4 step 40).
+    let base = 0x124;
+    let descriptors = [
+        [base, 0, 0, 0],
+        [base, RECORD << STRIDE_SHIFT, 0, 0],
+        [base, 0, 0, OOB_SELECT_STRUCTURED << OOB_SELECT_SHIFT],
+        // OOB_SELECT 3 with a stride of 0, not the raw shape: the offset
+        // is checked against num_records bytes, so it too is out.
+        [base, 0, 0, OOB_SELECT_RAW << OOB_SELECT_SHIFT],
+    ];
+    for words in descriptors {
+        for line in [STORE_DWORD, STORE_X4, STORE_IDX_X4, STORE_IDX_OFF_X2_4] {
+            let mut wave = store_data_wave(|lane| 16 * lane as u32);
+            wave.sgprs[..4].copy_from_slice(&words);
+            run(&mut wave, &[line, ENDPGM]).unwrap();
+            assert_eq!(wave.memory.dwords, memory_with([]), "{words:x?} {}", line.0);
+        }
+        let mut wave = indexed_store_wave(RECORD, 1, |_| 0);
+        wave.sgprs[..4].copy_from_slice(&words);
+        run(&mut wave, &[ATOMIC_ADD_IDX_NO_RETURN, ENDPGM]).unwrap();
+        assert_eq!(wave.memory.dwords, memory_with([]), "{words:x?}");
+        for (line, dwords) in [
+            (LOAD_X4, 4),
+            (LOAD_IDX_X4, 4),
+            (LOAD_IDX_OFF_X2_4, 2),
+            (LOAD_IDX_DWORD, 1),
+        ] {
+            let mut wave = indexed_wave(RECORD, 1, |_| 0);
+            wave.sgprs[..4].copy_from_slice(&words);
+            // Stale destinations, so a 0 read shows the load wrote them.
+            for (lane, _) in INDICES {
+                (0..dwords).for_each(|i| wave.set_vgpr(4 + i, lane, UNTOUCHED));
+            }
+            run(&mut wave, &[line, ENDPGM]).unwrap();
+            assert_eq!(
+                indexed_read(&wave, dwords),
+                vec![vec![0; usize::from(dwords)]; INDICES.len()],
+                "{words:x?} {}",
+                line.0
+            );
+        }
+    }
+    // The exact raw shape of no records is a raw buffer of bound 0: a
+    // lane access without idxen is refused as not given, counted, not
+    // read as 0; with idxen it is a record read and reads 0.
+    let raw = [base, 0, 0, RAW_BOUNDED];
+    let mut wave = indexed_wave(RECORD, 1, |_| 0);
+    wave.sgprs[..4].copy_from_slice(&raw);
+    assert_eq!(refusal(run(&mut wave, &[LOAD_X4, ENDPGM])), NOT_GIVEN);
+    let mut wave = indexed_wave(RECORD, 1, |_| 0);
+    wave.sgprs[..4].copy_from_slice(&raw);
+    run(&mut wave, &[LOAD_IDX_X4, ENDPGM]).unwrap();
+    assert_eq!(indexed_read(&wave, 4), vec![vec![0; 4]; INDICES.len()]);
+    // A scalar load through it: every dword past a bound of 0, read as 0
+    // and counted.
+    let mut wave = bounded(0);
+    wave.sgprs[..4].copy_from_slice(&descriptors[0]);
+    run(&mut wave, &[LOAD_X4_AT_8, ENDPGM]).unwrap();
+    assert_eq!(wave.sgprs[8..12], [0; 4]);
+    assert_eq!(wave.past_bound_zeroed, 4);
 }
 
 #[test]

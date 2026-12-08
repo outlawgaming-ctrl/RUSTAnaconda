@@ -207,6 +207,14 @@ const CREATE_SHADER_RESOURCE_VIEW: usize = 18;
 /// resource, *const D3D12_UNORDERED_ACCESS_VIEW_DESC, CPU handle)`, at the
 /// PC's slot (run 225; the `view` module).
 const CREATE_UNORDERED_ACCESS_VIEW: usize = 19;
+/// The PC's `CreateConstantBufferView(*const description, CPU handle)`
+/// slot, not served: an unserved call is noted by its handle (the `view`
+/// module; docs/shader-draw-form.md §12.4 step 40).
+const CREATE_CONSTANT_BUFFER_VIEW: usize = 17;
+/// The PC's `CopyDescriptorsSimple(count, destination, source, heap
+/// type)` slot, not served: an unserved call is noted by its destinations
+/// (the `view` module; docs/shader-draw-form.md §12.4 step 40).
+const COPY_DESCRIPTORS_SIMPLE: usize = 24;
 /// The console device's `CreateRenderTargetView(resource, *const
 /// D3D12_RENDER_TARGET_VIEW_DESC, CPU handle)`, at the PC's slot (run 86;
 /// the `view` module).
@@ -411,6 +419,14 @@ fn not_served(
     seen: trace::Seen,
 ) -> u32 {
     with_run(|r| r.hatches.add(Hatch::GraphicsNotServed));
+    if kind == DEVICE_KIND && matches!(n, CREATE_CONSTANT_BUFFER_VIEW | COPY_DESCRIPTORS_SIMPLE) {
+        // Copied out first, so the two locks are never held together.
+        let heaps = HEAPS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        view::note_unserved_fills(n, &args, &heaps, &mut write_targets());
+    }
     if kind == LIST_KIND && is_kind(this as *const c_void, LIST_KIND) {
         if list::unmarked(n) {
             with_run(|r| r.hatches.add(Hatch::ListCallUnmarked));

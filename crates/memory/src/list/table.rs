@@ -248,9 +248,10 @@ impl WriteTargets {
     /// title address `descriptor`, `served` or not: an unserved one leaves
     /// bytes there (a handle number, zeros, an older record) that do not
     /// name the buffer the title's GPU writes through it.
-    // shortcut: a descriptor copied from an unserved one is not followed;
-    // only the descriptor the creation named is. Upgrade when descriptor
-    // copies are served.
+    // Every unserved descriptor copy notes its destinations here too, so
+    // a copy of an unserved descriptor is unserved where it lands
+    // (§12.4 step 40). shortcut: a copy into no heap the device made
+    // notes only its first destination; upgrade when copies are served.
     pub fn view_created(&mut self, descriptor: u64, served: bool) {
         if served {
             self.unserved_views.remove(&descriptor);
@@ -265,8 +266,8 @@ impl WriteTargets {
     /// not name the view the title's GPU reads through it. Kept apart
     /// from [`Self::view_created`]'s, as the title's GPU writes nothing
     /// through such a view (docs/shader-draw-form.md §12.4 step 38).
-    // shortcut: as view_created's, a descriptor copied from an unserved
-    // one is not followed. Upgrade when descriptor copies are served.
+    // An unserved constant buffer view is noted here too (§12.4 step 40);
+    // copies are noted through view_created.
     pub fn read_view_created(&mut self, descriptor: u64, served: bool) {
         if served {
             self.unserved_reads.remove(&descriptor);
@@ -413,16 +414,29 @@ impl ReadDescriptor {
         self.recorded().filter(|view| view.writable)
     }
 
+    /// Whether its first dwords are a buffer descriptor of `num_records`
+    /// 0, which names no bytes: by the RDNA 2 range checks
+    /// (`anaconda_wave::memory`'s), every index and offset is out of range
+    /// of 0 records under each `OOB_SELECT`, stride or none (0 and 1 check
+    /// the index against `num_records`, 3 the offset, and 2 is out when
+    /// `num_records` is 0), so every load through it reads 0 and every
+    /// store and atomic is dropped, whatever its base. Eight zero dwords
+    /// are one (docs/shader-draw-form.md §12.4 steps 38 and 40).
+    pub fn names_no_bytes(&self) -> bool {
+        matches!(self.decoded, TableDescriptor::Buffer { bytes: 0, .. })
+    }
+
     /// Whether what a dispatch may write through it is known: it holds a
-    /// host's record, zeros, or no buffer descriptor (an image's). Any
-    /// other buffer descriptor (a handle number, a V# the title wrote
-    /// itself) may name a buffer the title's GPU writes that no record
-    /// shows.
+    /// host's record, a buffer of no bytes ([`Self::names_no_bytes`]), or
+    /// no buffer descriptor (an image's). Any
+    /// other buffer descriptor (a V# of some records the title wrote
+    /// itself, or a handle number read as one) may name a buffer the
+    /// title's GPU writes that no record shows.
     // shortcut: an image descriptor is taken to write no buffer; a buffer
     // aliased as an image would be missed. Upgrade when an image's
     // unordered-access view over title buffer memory is served.
     fn writes_known(&self) -> bool {
-        self.raw == [0; DESCRIPTOR_DWORDS]
+        self.names_no_bytes()
             || self.decoded == TableDescriptor::NotBuffer
             || self.recorded().is_some()
     }
@@ -1075,14 +1089,20 @@ mod tests {
         // Not logged, its buffers are not checked, but its writes are named.
         let unlogged = TableRead::of(0, 0xabc0, Some(&bytes), &targets, false);
         assert_eq!(unlogged.writes_through(ALL_SLOTS), Some(vec![0x20_0000]));
-        // A V# the title wrote itself, or a handle number: not the host's
-        // record, so what is written through it is not known.
-        for unrecorded in [v_sharp(0x30_0000, 0x10), v_sharp(0x98, 0)] {
+        // A V# the title wrote itself, or a handle number read as one of
+        // some records: not the host's record, so what is written through
+        // it is not known.
+        for unrecorded in [v_sharp(0x30_0000, 0x10), v_sharp(0x98, 1)] {
             let with = with_slot(&bytes, 4, &unrecorded);
             let read = TableRead::of(0, 0xabc0, Some(&with), &targets, true);
             assert_eq!(read.descriptors.as_ref().unwrap()[4].writable_view(), None);
             assert_eq!(read.writes_through(ALL_SLOTS), None, "not the host's");
         }
+        // Read as one of no records, every store through it is dropped:
+        // known, writing nothing (docs/shader-draw-form.md §12.4 step 40).
+        let no_records = with_slot(&bytes, 4, &v_sharp(0x98, 0));
+        let read = TableRead::of(0, 0xabc0, Some(&no_records), &targets, true);
+        assert_eq!(read.writes_through(ALL_SLOTS), Some(vec![0x20_0000]));
         // An unordered-access view the host did not make named one of its
         // descriptors: its bytes may be an older record.
         targets.view_created(0xabc0 + 0xe0, false);
@@ -1150,6 +1170,35 @@ mod tests {
         assert_eq!(read_title.writes_through(SLOT_4 | 1 << 2), None);
         let over_store = with_slot(&bytes, 4, &v_sharp(0x30_0000, 0x10));
         assert_eq!(read(&over_store, &targets).writes_through(SLOT_4), None);
+        // A V# of no records in a write slot writes nothing, whatever its
+        // base, stride, OOB_SELECT or last four dwords: known, and naming
+        // nothing (docs/shader-draw-form.md §12.4 step 40). With a record
+        // it is a title-written V# again.
+        let no_records = |words: [u32; 4], tail: u32| {
+            let mut d: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            d.resize(DESCRIPTOR_BYTES, 0);
+            d[DESCRIPTOR_BYTES - WORD_BYTES..].copy_from_slice(&tail.to_le_bytes());
+            with_slot(&bytes, 4, &d)
+        };
+        use anaconda_wave::memory::{OOB_SELECT_SHIFT, STRIDE_SHIFT};
+        // OOB_SELECT 2, which the wave refuses but the hardware reads as
+        // out of range at num_records 0.
+        const OOB_SELECT_2: u32 = 2 << OOB_SELECT_SHIFT;
+        for (words, tail) in [
+            ([0x124, 0, 0, 0], 0),
+            ([0x124, 0, 0, 0], 0x63),
+            ([0x30_0000, 0x10 << STRIDE_SHIFT, 0, 0], 0),
+            ([0x30_0000, 0, 0, RAW_BOUNDED], 0),
+            ([0x124, 0, 0, OOB_SELECT_2], 0),
+        ] {
+            let slot = read(&no_records(words, tail), &targets);
+            assert!(slot.descriptors.as_ref().unwrap()[4].names_no_bytes());
+            assert_eq!(slot.unknown_slots, 0, "{words:x?}");
+            assert_eq!(slot.writes_through(SLOT_4), Some(Vec::new()), "{words:x?}");
+        }
+        let one_record = read(&no_records([0x124, 0, 1, 0], 0), &targets);
+        assert!(!one_record.descriptors.as_ref().unwrap()[4].names_no_bytes());
+        assert_eq!(one_record.writes_through(SLOT_4), None);
         // An unserved creation in a write slot: not known; in another
         // slot it is not tested.
         let mut unserved = targets.clone();

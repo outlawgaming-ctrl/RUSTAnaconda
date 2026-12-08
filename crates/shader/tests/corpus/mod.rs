@@ -63,6 +63,43 @@ pub const PLAIN_LOAD: &[u32] = &[
     ENDPGM,
 ];
 
+/// Writes and lane loads through a descriptor of no records whose base
+/// lies outside the memory (s[0:3] = [0x124, 0, 0, 0]: num_records 0,
+/// OOB_SELECT 0), as a table slot holding a link gives
+/// (docs/shader-draw-form.md §12.4 step 40): every store is dropped,
+/// every dword reads 0 and no address is formed. Index and offset
+/// v_and_b32 v1, 0x3f, v0 and v2 the same; then buffer_store_dwordx2
+/// v[4:5], v[1:2] idxen offen offset:4, buffer_store_dword v4, v1
+/// offen, buffer_atomic_add v6, v1 idxen, buffer_store_dwordx4 v[4:7],
+/// off offset:16, then the lane loads of the all-zero descriptor's flow
+/// (see [`FLOWS`]).
+pub const NO_RECORDS: &[u32] = &[
+    0xbe80_03ff,
+    0x0000_0124,
+    0xbe81_0380,
+    0xbe82_0380,
+    0xbe83_0380,
+    0x3602_00ff,
+    0x0000_003f,
+    0x3604_00ff,
+    0x0000_003f,
+    0xe074_3004,
+    0x8000_0401,
+    0xe070_1000,
+    0x8000_0401,
+    0xe0c8_2000,
+    0x8000_0601,
+    0xe078_0010,
+    0x8000_0400,
+    0xe038_2000,
+    0x8000_0401,
+    0xe034_3004,
+    0x8000_0801,
+    0xe038_1000,
+    0x8000_0a01,
+    ENDPGM,
+];
+
 /// A bounded descriptor of 12 bytes whose base is 0x200 bytes below the
 /// worlds' memory, then s_buffer_load_dwordx4 s[8:11], s[0:3], 0x8: the
 /// first dword is in bound and outside the memory, a later one is past the
@@ -643,6 +680,7 @@ pub const FLOWS: &[&[u32]] = &[
         0x8000_0a01,
         ENDPGM,
     ],
+    NO_RECORDS,
     // The same through OOB_SELECT 1 (s3 = 0x11014fac) and 64 records, so
     // only the index is checked and the last records' dwords lie past the
     // memory.

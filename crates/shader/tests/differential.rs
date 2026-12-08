@@ -901,6 +901,25 @@ fn every_world_reads_the_same_dwords_in_each_lane_by_a_plain_load() {
 }
 
 #[test]
+fn every_world_drops_the_stores_and_reads_0_through_a_descriptor_of_no_records() {
+    // Its base lies outside the memory, so a formed address would stop the
+    // wave as memory not given; WARP compares the lowered compute program
+    // with this ([`warp`], docs/shader-draw-form.md §12.4 step 40).
+    assert!(corpus::writing_programs().contains(&corpus::NO_RECORDS.to_vec()));
+    for (index, mut wave) in corpus::writable_worlds().into_iter().enumerate() {
+        let dwords = wave.memory.dwords.clone();
+        let exec = wave.exec;
+        wave.run(corpus::NO_RECORDS, u64::from(corpus::STEP_LIMIT))
+            .unwrap_or_else(|e| panic!("world {index}: {e}"));
+        assert_eq!(wave.memory.dwords, dwords, "world {index}");
+        for lane in (0..LANES).filter(|lane| exec >> lane & 1 == 1) {
+            let read: Vec<u32> = (4..14).map(|reg| wave.vgpr(reg, lane)).collect();
+            assert_eq!(read, [0; 10], "world {index} lane {lane}");
+        }
+    }
+}
+
+#[test]
 fn every_world_reads_0_for_a_scalar_load_s_dwords_wholly_past_its_bound() {
     // The worlds' memory's dwords 2 and 3 are inside a bound of 16 bytes.
     let cases: [(&[u32], std::ops::Range<usize>, usize, u64); 4] = [
