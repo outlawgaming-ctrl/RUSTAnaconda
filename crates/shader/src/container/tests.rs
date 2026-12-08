@@ -1515,6 +1515,22 @@ fn the_threads_a_group_are_read_where_the_public_layout_keeps_them() {
 }
 
 #[test]
+fn a_compute_entry_carries_the_shape_tables_it_reads_from_buffers() {
+    // Two instructions an addition, a row each: past the static tables.
+    let additions = crate::STATIC_SHAPE_BYTES / 16;
+    let program = crate::corpus::compute::many_instances(additions as u32, None);
+    let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
+    let made = compute_entry(&compute_container(&program, &one_wave)).unwrap();
+    let lowered = crate::lower_compute(&program, REPORT_STEP_LIMIT);
+    let (image, rows) = lowered.shape_image();
+    assert!(rows > 0);
+    assert_eq!(
+        (made.shape_image.as_slice(), made.shape_rows),
+        (image, rows)
+    );
+}
+
+#[test]
 fn a_compute_program_of_one_wave_a_group_gets_its_entry() {
     let program = [SWIZZLE[0], SWIZZLE[1], ENDPGM];
     let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
@@ -1531,6 +1547,8 @@ fn a_compute_program_of_one_wave_a_group_gets_its_entry() {
     assert_eq!(made.wave_dwords, lowered.layout.wave_dwords());
     assert_eq!(made.waves_a_group, 1);
     assert!(!made.lds_assumed);
+    assert!(made.shape_image.is_empty(), "small tables stay in the text");
+    assert_eq!(made.shape_rows, 0);
     // The filled record's ten user SGPRs and its one row, a root view.
     assert_eq!(made.launch.user_sgprs, 10);
     let view = Source {

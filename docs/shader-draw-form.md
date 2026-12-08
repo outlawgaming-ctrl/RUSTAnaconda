@@ -3610,7 +3610,8 @@ compute, and drawn from what the waves exported.
    In that run the large entry came to 436,555 chars, compiled by DXC in
    about 1 s, and its pipeline was made in about 2 s, where before the
    driver did not finish it. Not built: tables in a
-   buffer in place of the immediate constant buffer, merging the cases of
+   buffer in place of the immediate constant buffer (built for compute
+   entries past 32 KiB of tables in step 36), merging the cases of
    a block, fusing `write_lanes` into the lane loop.
 
    Proof: compiled and unit tested (a round trip over every corpus
@@ -3893,3 +3894,80 @@ compute, and drawn from what the waves exported.
     the resolver, run only in Windows CI: neither compiled nor run here.
     Not run in the game: the next run's hatch counts, and whether the
     desktop driver makes the group entries, say whether the form holds.
+36. Built before its gate ran on hardware, so on an unverified
+    hypothesis: large shape tables read from buffers (after the run of
+    step 34). Some compute programs got no host pipeline: the driver refused
+    `CreateComputePipelineState` with `E_OUTOFMEMORY` for their
+    DXC-compiled `cs_6_0` entries, with video and system memory far from
+    full, and `-O3` (about a quarter less DXIL) changed nothing. Over the DXC
+    compute entries of one run, the bytes of `static const` arrays split
+    the made from the refused exactly: every made entry held under
+    64 KiB of them, every refused one more, each refused one with one
+    array over 64 KiB; HLSL length, DXIL size and entry count did not
+    split them. **Hypothesis, not verified:** the driver keeps a shader's
+    constant arrays in a bank of about 64 KiB and reports a larger one as
+    out of memory; whether the cap is per array or in total is not known.
+    **The rule:** a compute entry whose shape tables hold more than
+    `STATIC_SHAPE_BYTES` (32 KiB, 8 bytes a row and 4 an argument, half
+    the suspected cap so the prelude's 1,328 bytes and moderate
+    instruction tables keep a static entry far from it) declares them as
+    `StructuredBuffer<uint2> shape_rows` at t5 and
+    `StructuredBuffer<uint> shape_args` at t6 (none with no arguments)
+    in place of the arrays; the reads, the shape functions and `run` are
+    the same text. `shape::shaped` decides the form in one place.
+    `Lowered::shape_image` gives the values, rows then arguments, handed
+    through `ComputeEntry` and `ComputeProgram` (counted on the replay
+    measure line as shape table bytes until the host takes them); the
+    host uploads them once per program to one upload-heap buffer
+    (`ShapeTableBuffer`, a `shortcut:` until a default heap is shown to
+    be needed), kept per program, not per text, as two programs of one
+    text share a state, and binds it at compute root parameters 9 and 10,
+    appended to the compute root signature (21 of 64 dwords). A root SRV
+    has no size: the row read is clamped to `SHAPE_ROWS - 1u` and each
+    case's arguments were appended for it, so every read is in range
+    (tested). **Three forms:** FXC immediate constants (at most
+    `FXC_SHAPE_ENTRIES`), DXC `static const` (over that, at most 32 KiB
+    of shape tables) and DXC with buffers. Only compute entries buffer;
+    lane, wave, mesh and draw entries keep static tables and would fail
+    the same way past the cap (none seen). The first line's count is the
+    same in both forms, so the route to DXC does not move. **Not split
+    arrays:** several arrays each under the cap help only if the cap is
+    per array, and turn the hottest read into a chain of range tests.
+    **Refused before FXC:** an entry whose tables are in buffers
+    (`tables_in_buffers`, by its `shape_rows` declaration) is refused
+    before FXC, without DXC or with `ANACONDA_DXC_LEAST_BYTES=0`: FXC
+    would accept it and might never finish. Such an entry got no pipeline
+    before either (its static tables were past FXC's), so the result is
+    the same, counted as any refused dispatch is; no switch, no hatch.
+    Every static entry, of any stage, goes to FXC without DXC as before,
+    however large its tables. **Evidence:** a refused
+    compute pipeline's line ends with `(code of N bytes; tables: R rows
+    and A args in buffers, S static entries)`. Limits: the cap is
+    bracketed, not measured; a remade device cannot upload the tables
+    again, as the api hands each entry (its HLSL included) over once, a
+    limit older than this step; the instructions' own tables stay static
+    and unbounded; the GPU cost of reading the tables from an upload
+    heap is not measured.
+
+    Proof: compiled and unit tested (both forms give the same functions
+    and the image holds the static tables' values; the boundary at
+    exactly `STATIC_SHAPE_BYTES`, seen failing with `>=`; no arguments,
+    no `shape_args`; every row's arguments inside the image; only compute
+    entries buffer, seen failing with the emitter's flag off; the entry
+    carries the image through `compute_entry` and the api counts and
+    releases its bytes; `fxc_takes` at FXC's limit, seen failing with
+    `<`; `tables_in_buffers` true for a buffered entry only and false
+    for a static one past FXC's tables, seen failing both with the
+    declaration misspelt and with `fxc_takes` added), and clippy-clean for a Windows target. Written for Windows CI,
+    which has not run them: on WARP, a many-instances program past the
+    static bound running from buffers as the interpreter does, and a
+    program with tables in buffers handed through the descriptions and
+    dispatched by the recorder counting in the title region, skipped
+    without DXC (the binds not yet seen failing when removed). Written for the PC, ignored and
+    not run: the gate (`crates/d3d12/tests/dxc_tables.rs`, a work-folder
+    entry with its tables edited into buffers by hand must get a
+    pipeline on the hardware adapter) and the probe (synthetic entries
+    with constant arrays of 32 KiB to 128 KiB, one line each, and a
+    buffer case that must be made). Not run in the game: the next run
+    tells whether the refused programs log `host pipeline made`, and the
+    measure of the dispatch cost of programs made in both forms.

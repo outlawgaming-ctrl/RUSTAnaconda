@@ -86,13 +86,15 @@ pub fn lower_compute_shared(program: &[u32], step_limit: u32) -> Lowered {
 }
 
 /// An emitter for `program` as a compute program's, sharing functions
-/// whatever its size when `share_always`.
+/// whatever its size when `share_always`, its shape tables read from
+/// buffers when large (`crate::STATIC_SHAPE_BYTES`).
 fn compute_emitter(program: &[u32], share_always: bool) -> Emitter<'_> {
     let mut emitter = Emitter::new(program, LANES);
     emitter.writable = true;
     emitter.gather_assumed = Some(anaconda_wave::image::FAR_DEPTH);
     emitter.share_always = share_always;
     emitter.lds_dwords = Some(LDS_ASSUMED_BYTES / DWORD_BYTES as u32);
+    emitter.table_buffers = true;
     emitter
 }
 

@@ -31,9 +31,10 @@ use crate::corpus::compute::{
 use crate::corpus::mesh::{self, FIRST_GROUP, GROUPS, MESH_GROUP};
 use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT, VERTEX_FROM_SGPRS};
 use anaconda_d3d12::gpu::draw::DrawPipelines;
+use anaconda_d3d12::gpu::dxc;
 use anaconda_d3d12::gpu::title_memory::TitleHeaps;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
-use anaconda_harness::require_gpu;
+use anaconda_harness::{require_dxc, require_gpu};
 use anaconda_memory::list::barrier::{BufferEntry, ACCESS_UNORDERED_ACCESS};
 use anaconda_memory::list::indirect::{Argument, Writer};
 use anaconda_memory::list::replay::{Executed, Unresolved};
@@ -50,8 +51,9 @@ use anaconda_pipeline::launch::{
 use anaconda_pipeline::root_signature::Descriptor;
 use anaconda_pipeline::{OPAQUE, TOPOLOGY_TRIANGLE};
 use anaconda_shader::{
-    assembly, draw_stop_names, lower, lower_compute, lower_lane, lower_lane_fetching,
-    mesh_stop_names, ColourTarget, Launch, Linkage, Lowered, PixelLaunch,
+    assembly, draw_stop_names, lower, lower_compute, lower_compute_shared, lower_lane,
+    lower_lane_fetching, mesh_stop_names, ColourTarget, Launch, Linkage, Lowered, PixelLaunch,
+    STATIC_SHAPE_BYTES,
 };
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::export::ColourFormat;
@@ -966,13 +968,36 @@ impl Descriptions for Counts {
 /// [`COUNTS`]'s entry, its launch map naming root table 0 at
 /// [`COUNT_TABLE_SGPR`].
 fn counts() -> Counts {
-    counts_of(COUNTS, GROUP_THREADS)
+    counts_of(COUNTS, &lower_compute(COUNTS, STEP_LIMIT), GROUP_THREADS)
 }
 
-/// `program`'s entry for groups of `threads` threads, its launch map
-/// naming root table 0 at [`COUNT_TABLE_SGPR`].
-fn counts_of(program: &[u32], threads: usize) -> Counts {
-    let lowered = lower_compute(program, STEP_LIMIT);
+/// `s_branch` over the number of dwords in its low half.
+const BRANCH: u32 = 0xbf82_0000;
+/// `s_nop 0`: what the dwords a branch passes over hold.
+const NOP: u32 = 0xbf80_0000;
+
+/// [`COUNTS`] after a branch over [`STATIC_SHAPE_BYTES`] / 8 dwords that
+/// never run, its cases sharing functions: its shape tables are past the
+/// static bound, rows and arguments, so its entry reads them from
+/// buffers (§12.4 step 36). It counts as [`counts`] does.
+fn far_counts() -> Counts {
+    let skipped = STATIC_SHAPE_BYTES / 8;
+    let program: Vec<u32> = std::iter::once(BRANCH | skipped as u32)
+        .chain(std::iter::repeat(NOP).take(skipped))
+        .chain(COUNTS.iter().copied())
+        .collect();
+    let lowered = lower_compute_shared(&program, STEP_LIMIT);
+    let (image, rows) = lowered.shape_image();
+    assert!(
+        image.len() > 2 * rows && rows > skipped,
+        "rows and arguments in buffers"
+    );
+    counts_of(&program, &lowered, GROUP_THREADS)
+}
+
+/// The entry of `lowered`, `program` lowered, for groups of `threads`
+/// threads, its launch map naming root table 0 at [`COUNT_TABLE_SGPR`].
+fn counts_of(program: &[u32], lowered: &Lowered, threads: usize) -> Counts {
     Counts(ComputeProgram {
         hlsl: lowered.compute_waves(threads).unwrap(),
         launch: StageMap {
@@ -987,6 +1012,8 @@ fn counts_of(program: &[u32], threads: usize) -> Counts {
         wave_dwords: lowered.layout.wave_dwords(),
         waves_a_group: threads.div_ceil(GROUP_THREADS),
         stop_names: draw_stop_names(lowered.stops()),
+        shape_image: lowered.shape_image().0.to_vec(),
+        shape_rows: lowered.shape_image().1,
     })
 }
 
@@ -1142,7 +1169,7 @@ fn a_two_wave_group_dispatch_through_the_resolver_counts_every_thread() {
     let threads = 2 * GROUP_THREADS;
     let title = Title::of(
         &gpu,
-        counts_of(&program, threads),
+        counts_of(&program, &lower_compute(&program, STEP_LIMIT), threads),
         BTreeSet::new(),
         |dwords| {
             dwords.fill(UNTOUCHED);
@@ -1164,6 +1191,41 @@ fn a_two_wave_group_dispatch_through_the_resolver_counts_every_thread() {
     let mut expected = vec![UNTOUCHED; HOST_BYTES / 4];
     expected[COUNT_AT / 4] = COUNT_GROUPS * threads as u32;
     assert!(dwords() == expected, "every thread counted once");
+}
+
+/// What this proves (§12.4 step 36): a program whose entry reads its
+/// shape tables from buffers, handed over through the descriptions, is
+/// made and dispatched through the resolver, its tables bound by the
+/// recorder, and counts in the title region as [`COUNTS`] does.
+#[test]
+fn a_dispatch_of_an_entry_with_tables_in_buffers_writes_its_count() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    // Its tables in buffers compile only by DXC.
+    let _dxc = require_dxc!(dxc::loaded());
+    let gpu = Arc::new(gpu);
+    let title = Title::of(&gpu, far_counts(), BTreeSet::new(), |dwords| {
+        dwords.fill(UNTOUCHED);
+        dwords[COUNT_AT / 4] = 0;
+    });
+    let handle = title.host as u64 + COUNT_AT as u64;
+    let executed = title.execute(&count_list(Some(handle), [COUNT_GROUPS, 1, 1]));
+    assert_eq!(
+        executed,
+        Executed {
+            dispatches_made: 1,
+            ..Executed::default()
+        }
+    );
+    // SAFETY: the allocation lives as long as `title`; the replayer has
+    // waited for its list before `execute` returns.
+    let dwords =
+        unsafe { std::slice::from_raw_parts(title.host.cast::<u32>(), HOST_BYTES / 4).to_vec() };
+    let mut expected = vec![UNTOUCHED; HOST_BYTES / 4];
+    expected[COUNT_AT / 4] = COUNT_GROUPS * GROUP_LANES;
+    assert!(dwords == expected, "only the count is written, and whole");
 }
 
 /// [`COUNTS`] with its launch naming the view heap's base at
@@ -1624,6 +1686,8 @@ fn stores(slots: Vec<(u8, u16)>) -> Counts {
         wave_dwords: lowered.layout.wave_dwords(),
         waves_a_group: 1,
         stop_names: draw_stop_names(lowered.stops()),
+        shape_image: lowered.shape_image().0.to_vec(),
+        shape_rows: lowered.shape_image().1,
     })
 }
 

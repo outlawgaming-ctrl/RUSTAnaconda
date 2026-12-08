@@ -50,10 +50,10 @@ use super::blit::{buffer_desc, committed, transition};
 use super::commands::Commands;
 use super::context::GpuContext;
 use super::draw::{
-    COMPUTE_LAUNCH_ROOT, COMPUTE_MEMORY1_ROOT, COMPUTE_MEMORY_ROOT, COMPUTE_STOPS_ROOT,
-    COMPUTE_WAVES_ROOT, COMPUTE_WRITABLE_MEMORY1_ROOT, COMPUTE_WRITABLE_MEMORY2_ROOT,
-    COMPUTE_WRITABLE_MEMORY_ROOT, GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT, MEMORY1_ROOT,
-    MEMORY_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT, WAVES_ROOT,
+    ShapeTableBuffer, COMPUTE_LAUNCH_ROOT, COMPUTE_MEMORY1_ROOT, COMPUTE_MEMORY_ROOT,
+    COMPUTE_STOPS_ROOT, COMPUTE_WAVES_ROOT, COMPUTE_WRITABLE_MEMORY1_ROOT,
+    COMPUTE_WRITABLE_MEMORY2_ROOT, COMPUTE_WRITABLE_MEMORY_ROOT, GEOMETRY_STOPS_ROOT, IMAGE_ROOT,
+    LAUNCH_ROOT, MEMORY1_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT, WAVES_ROOT,
 };
 use super::event::Event;
 use super::title_memory;
@@ -440,6 +440,10 @@ pub struct Pipeline {
     /// A mesh pipeline's compute pipeline of its waves; `None` for every
     /// other pipeline.
     pub waves: Option<WavesPipeline>,
+    /// A compute program's shape tables, when its entry reads them from
+    /// buffers (§12.4 step 36), bound with it; `None` for every other
+    /// pipeline.
+    pub tables: Option<ShapeTableBuffer>,
 }
 
 /// A mesh pipeline's compute pipeline of its waves
@@ -1899,8 +1903,9 @@ impl Recorder<'_> {
             .collect();
         // SAFETY: a live buffer, held by the resolver until the list ran.
         let at = unsafe { waves.GetGPUVirtualAddress() };
-        // SAFETY: the list is open. The pipeline and its root signature
-        // are kept with `kept` until the GPU has run the list; the region,
+        // SAFETY: the list is open. The pipeline, its root signature and
+        // its shape tables are kept with `kept` until the GPU has run the
+        // list; the region,
         // `waves` and the rings are the resolver's, live until the execute
         // is settled. A pass's groups are at most `COMPUTE_GROUPS_PER_PASS`,
         // far under D3D12's limit.
@@ -1915,6 +1920,9 @@ impl Recorder<'_> {
             list.SetComputeRootUnorderedAccessView(COMPUTE_WRITABLE_MEMORY1_ROOT, memory1);
             list.SetComputeRootUnorderedAccessView(COMPUTE_WRITABLE_MEMORY2_ROOT, memory2);
             list.SetComputeRootUnorderedAccessView(COMPUTE_STOPS_ROOT, stops);
+            if let Some(tables) = &pipeline.tables {
+                tables.bind(&list);
+            }
             for pass in &passes {
                 list.SetComputeRootShaderResourceView(COMPUTE_LAUNCH_ROOT, pass.launch);
                 list.Dispatch(pass.groups, 1, 1);

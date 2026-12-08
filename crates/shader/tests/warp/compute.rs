@@ -38,7 +38,7 @@ use anaconda_harness::{require_dxc, require_gpu};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_shader::{
     lower_compute, lower_compute_shared, memory_image, shape_table_entries, DrawStop, Lowered,
-    Region, Stop, ENTRY, FXC_SHAPE_ENTRIES, PROFILE,
+    Region, Stop, ENTRY, FXC_SHAPE_ENTRIES, PROFILE, STATIC_SHAPE_BYTES,
 };
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::memory::Memory;
@@ -78,8 +78,17 @@ fn group_pass(gpu: &GpuContext, lowered: &Lowered, code: &[u8], waves: usize) ->
     // bound at each, as a root view needs a buffer.
     let no_region = memory_image(&Default::default());
     let images = [image.as_slice(), &no_region, &no_region];
-    let [states, memory, _, _, stops] =
-        run_writing(gpu, &root, code, &before, images, &launch, groups, stops);
+    let [states, memory, _, _, stops] = run_writing(
+        gpu,
+        &root,
+        code,
+        &before,
+        images,
+        lowered.shape_image(),
+        &launch,
+        groups,
+        stops,
+    );
     [states, memory, stops]
 }
 
@@ -306,8 +315,17 @@ fn writes_reach_the_region_that_gives_their_address_each_through_its_own_view() 
     let [first, second, third] = three_region_images();
     let first = [first.as_slice(), &PAST_FIRST].concat();
     let images = [first.as_slice(), &second, &third];
-    let [after, written, written1, written2, _] =
-        run_writing(&gpu, &root, code, &before, images, &launch, 1, 1);
+    let [after, written, written1, written2, _] = run_writing(
+        &gpu,
+        &root,
+        code,
+        &before,
+        images,
+        lowered.shape_image(),
+        &launch,
+        1,
+        1,
+    );
     let (ran, ended, [want, want1, want2]) = three_regions_interpreted();
     let tally = HatchTally::new();
     assert_eq!(
@@ -396,6 +414,23 @@ fn many_cases_of_a_shape_at_the_largest_fxc_tables_run_as_the_interpreter_by_bot
     let most = most_fxc_takes(Some(REFUSED_SINE));
     many_instances_as_interpreted(&gpu, most, Some(REFUSED_SINE), true);
     many_instances_as_interpreted(&gpu, most, None, true);
+}
+
+/// What this proves (§12.4 step 36): an entry whose shape tables are
+/// past [`STATIC_SHAPE_BYTES`] reads them from buffers, bound by the
+/// helper as the recorder binds them, and its waves, memory and stops are
+/// the interpreter's.
+#[test]
+fn many_cases_of_a_shape_past_the_static_tables_run_as_the_interpreter_from_buffers() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    // Two rows an addition or more: past the static tables.
+    let count = (STATIC_SHAPE_BYTES / 16) as u32;
+    let lowered = lower_compute_shared(&many_instances(count, Some(REFUSED_SINE)), MANY_STEP_LIMIT);
+    assert!(!lowered.shape_image().0.is_empty(), "the tables in buffers");
+    many_instances_as_interpreted(&gpu, count, Some(REFUSED_SINE), false);
 }
 
 #[test]

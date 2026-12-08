@@ -388,6 +388,13 @@ pub struct ComputeProgram {
     /// What each slot of the entry's `stops` buffer counts, one name a
     /// slot (`anaconda_shader::draw_stop_names`).
     pub stop_names: Vec<String>,
+    /// The values of the shape tables the entry reads from buffers, each
+    /// row's two dwords then the arguments; empty when its text holds them
+    /// (`anaconda_shader::Lowered::shape_image`). The host uploads them
+    /// once and drops this copy.
+    pub shape_image: Vec<u32>,
+    /// The rows at the start of `shape_image`; 0 when it is empty.
+    pub shape_rows: usize,
 }
 
 /// The title's graphics pipeline descriptions by number

@@ -5,21 +5,21 @@
 //! compute pipeline of its waves over the wave form's root signature
 //! (§12.4 step 4).
 
-use super::blit::{blob_bytes, blob_text};
+use super::blit::{blob_bytes, blob_text, uploaded};
 use super::dxc;
 use super::replay::{Pipeline, WavesPipeline};
 use crate::compile_queue::{reply, try_again, Class, CompileQueue, JobOver, Shared};
 use crate::shader_compiler::{dxc_profile, queue_length, uses_dxc};
 use anaconda_memory::list::replay::Unresolved;
 use anaconda_memory::list::resolve::DrawFacts;
-use anaconda_memory::{Descriptions, DrawPipeline, KeyBytes};
+use anaconda_memory::{ComputeProgram, Descriptions, DrawPipeline, KeyBytes};
 use anaconda_pipeline::launch::StageMap;
 use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::{
-    shape_table_entries, COMPUTE_STOPS, ENTRY, FXC_SHAPE_ENTRIES, GEOMETRY_PROFILE, GEOMETRY_STOPS,
-    IMAGE_REGISTER, MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS, PROFILE, VERTEX_PROFILE,
-    VERTEX_STOPS, WAVES_REGISTER, WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER,
-    WRITABLE_MEMORY_REGISTER,
+    fxc_takes, shape_table_entries, tables_in_buffers, COMPUTE_STOPS, ENTRY, GEOMETRY_PROFILE,
+    GEOMETRY_STOPS, IMAGE_REGISTER, MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS, PROFILE,
+    SHAPE_ARGS_REGISTER, SHAPE_ROWS_REGISTER, VERTEX_PROFILE, VERTEX_STOPS, WAVES_REGISTER,
+    WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER,
 };
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
@@ -87,6 +87,12 @@ pub const COMPUTE_STOPS_ROOT: u32 = 7;
 /// A compute program's `memory2` ([`WRITABLE_MEMORY2_REGISTER`]), its
 /// third region; after `stops`, so the parameters before it did not move.
 pub const COMPUTE_WRITABLE_MEMORY2_ROOT: u32 = 8;
+/// `shape_rows` ([`SHAPE_ROWS_REGISTER`]) of a compute entry whose shape
+/// tables are read from a buffer; appended, so no index before it moved.
+/// Unbound for every other entry, which declares no such register.
+pub const COMPUTE_SHAPE_ROWS_ROOT: u32 = 9;
+/// `shape_args` ([`SHAPE_ARGS_REGISTER`]) of such an entry.
+pub const COMPUTE_SHAPE_ARGS_ROOT: u32 = 10;
 
 /// The lowest feature level the entries run at: a vertex entry writes its
 /// `stops` buffer, and UAVs outside the pixel and compute stages need
@@ -219,8 +225,10 @@ pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, Stri
 /// (u0, [`COMPUTE_WAVES_ROOT`]), `memory` (t0) and `launch` (t1), the
 /// sampled image's table (t2, [`COMPUTE_IMAGE_ROOT`]) and `memory1` (t3),
 /// then a compute program's writable `memory` and `memory1` (u1, u2),
-/// `stops` (u3) and writable `memory2` (u4), each seen by every stage, as
-/// a compute root signature's are.
+/// `stops` (u3) and writable `memory2` (u4), and a compute entry's
+/// `shape_rows` and `shape_args` (t5, t6) when its shape tables are read
+/// from a buffer, each seen by every stage, as a compute root signature's
+/// are. 21 of the 64 dwords a root signature holds.
 pub fn compute_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
     let parameter = |kind, register: u8| D3D12_ROOT_PARAMETER {
         ParameterType: kind,
@@ -239,7 +247,8 @@ pub fn compute_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignatu
     // In the order of COMPUTE_WAVES_ROOT, COMPUTE_MEMORY_ROOT,
     // COMPUTE_LAUNCH_ROOT, COMPUTE_IMAGE_ROOT, COMPUTE_MEMORY1_ROOT,
     // COMPUTE_WRITABLE_MEMORY_ROOT, COMPUTE_WRITABLE_MEMORY1_ROOT,
-    // COMPUTE_STOPS_ROOT and COMPUTE_WRITABLE_MEMORY2_ROOT.
+    // COMPUTE_STOPS_ROOT, COMPUTE_WRITABLE_MEMORY2_ROOT,
+    // COMPUTE_SHAPE_ROWS_ROOT and COMPUTE_SHAPE_ARGS_ROOT.
     let parameters = [
         parameter(uav, 0),
         parameter(srv, 0),
@@ -250,6 +259,8 @@ pub fn compute_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignatu
         parameter(uav, WRITABLE_MEMORY1_REGISTER),
         parameter(uav, COMPUTE_STOPS),
         parameter(uav, WRITABLE_MEMORY2_REGISTER),
+        parameter(srv, SHAPE_ROWS_REGISTER),
+        parameter(srv, SHAPE_ARGS_REGISTER),
     ];
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: parameters.len() as u32,
@@ -682,7 +693,69 @@ pub struct ComputeFacts {
     /// What each slot of the entry's `stops` buffer counts, as a draw's
     /// vertex names are kept; the second list is empty.
     pub stop_names: Arc<[Vec<String>; 2]>,
+    /// The program's shape tables on the GPU, when its entry reads them
+    /// from buffers (§12.4 step 36). Kept per program, not per text: two
+    /// programs of one text share a pipeline state, each with its tables.
+    pub tables: Option<ShapeTableBuffer>,
 }
+
+/// A compute program's shape tables on the GPU
+/// (`anaconda_shader::Lowered::shape_image`): one buffer, the rows then
+/// the arguments, and the counts of each.
+#[derive(Clone)]
+pub struct ShapeTableBuffer {
+    buffer: ID3D12Resource,
+    /// The rows, then the arguments.
+    counts: [usize; 2],
+}
+
+impl ShapeTableBuffer {
+    /// The image `image`, whose first `rows` rows of two dwords are
+    /// `shape_rows` and the rest `shape_args`, uploaded once to `device`.
+    // shortcut: an upload heap, read by the GPU from system memory at every step; move to a default heap with one copy if a program made in both forms dispatches slower.
+    pub fn new(device: &ID3D12Device, image: &[u32], rows: usize) -> Result<Self, String> {
+        let args = image
+            .len()
+            .checked_sub(SHAPE_ROW_DWORDS * rows)
+            .ok_or_else(|| format!("an image of {} dwords for {rows} rows", image.len()))?;
+        Ok(ShapeTableBuffer {
+            buffer: uploaded(device, image)?,
+            counts: [rows, args],
+        })
+    }
+
+    /// The rows and arguments the buffer holds.
+    pub fn counts(&self) -> [usize; 2] {
+        self.counts
+    }
+
+    /// Binds the tables at [`COMPUTE_SHAPE_ROWS_ROOT`] and
+    /// [`COMPUTE_SHAPE_ARGS_ROOT`] of the compute root signature, set on
+    /// `list` before. An entry with no arguments declares no `shape_args`:
+    /// the rows are bound there too, inside the buffer.
+    ///
+    /// # Safety
+    ///
+    /// `list` is open, and the buffer is kept until the GPU has run it.
+    pub unsafe fn bind(&self, list: &ID3D12GraphicsCommandList) {
+        // SAFETY: a live buffer, by the caller's promise.
+        let rows = unsafe { self.buffer.GetGPUVirtualAddress() };
+        let [row_count, args] = self.counts;
+        let args_at = if args == 0 {
+            rows
+        } else {
+            rows + (SHAPE_ROW_DWORDS * row_count * std::mem::size_of::<u32>()) as u64
+        };
+        // SAFETY: as above.
+        unsafe {
+            list.SetComputeRootShaderResourceView(COMPUTE_SHAPE_ROWS_ROOT, rows);
+            list.SetComputeRootShaderResourceView(COMPUTE_SHAPE_ARGS_ROOT, args_at);
+        }
+    }
+}
+
+/// The dwords of a `shape_rows` row: its shape and its first argument.
+const SHAPE_ROW_DWORDS: usize = 2;
 
 impl ComputeFacts {
     /// The slots of `table_slots` the program never reads a buffer
@@ -867,6 +940,7 @@ impl DrawPipelines {
             // `make` gives a new pipeline the next number.
             waited: n >= made_before,
             waves,
+            tables: None,
         })
     }
 
@@ -886,18 +960,27 @@ impl DrawPipelines {
         let computed = match self.computes.remove(&program) {
             Some(computed) => computed,
             None => match descriptions.compute(program) {
-                Ok(entry) => {
-                    let facts = ComputeFacts {
-                        launch: entry.launch,
-                        table_slots: entry.table_slots,
-                        program: entry.program,
-                        surveyed: OnceLock::new(),
-                        wave_dwords: entry.wave_dwords,
-                        waves_a_group: entry.waves_a_group,
-                        stop_names: Arc::new([entry.stop_names, Vec::new()]),
-                    };
-                    Computed::Entry(entry.hlsl, Arc::new(facts))
-                }
+                Ok(entry) => match self.shape_tables(&entry) {
+                    Ok(tables) => {
+                        let facts = ComputeFacts {
+                            launch: entry.launch,
+                            table_slots: entry.table_slots,
+                            program: entry.program,
+                            surveyed: OnceLock::new(),
+                            wave_dwords: entry.wave_dwords,
+                            waves_a_group: entry.waves_a_group,
+                            stop_names: Arc::new([entry.stop_names, Vec::new()]),
+                            tables,
+                        };
+                        Computed::Entry(entry.hlsl, Arc::new(facts))
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[graphics] compute program {program}: no host pipeline: the shape tables' buffer: {e}"
+                        );
+                        Computed::Made(Err(()))
+                    }
+                },
                 Err(e) => {
                     eprintln!("[graphics] compute program {program}: no host pipeline: {e}");
                     Computed::Made(Err(()))
@@ -907,6 +990,15 @@ impl DrawPipelines {
         let (computed, made) = self.compute_made(program, computed);
         self.computes.insert(program, computed);
         made
+    }
+
+    /// The buffer of `entry`'s shape tables, uploaded here, when its entry
+    /// reads them from one; the entry's copy is dropped with it.
+    fn shape_tables(&self, entry: &ComputeProgram) -> Result<Option<ShapeTableBuffer>, String> {
+        if entry.shape_image.is_empty() {
+            return Ok(None);
+        }
+        ShapeTableBuffer::new(&self.device, &entry.shape_image, entry.shape_rows).map(Some)
     }
 
     /// What `computed`, compute program `program`'s, comes to now, and its
@@ -922,7 +1014,10 @@ impl DrawPipelines {
         };
         let (slot, facts) = match computed {
             Computed::Made(Ok((state, facts))) => {
-                let made = Ok((compute_pipeline_of(&state, root, false), facts.clone()));
+                let made = Ok((
+                    compute_pipeline_of(&state, root, false, &facts),
+                    facts.clone(),
+                ));
                 return (Computed::Made(Ok((state, facts))), made);
             }
             Computed::Made(Err(())) => {
@@ -931,17 +1026,19 @@ impl DrawPipelines {
             Computed::Entry(hlsl, facts) => {
                 // Taken before the text moves to the worker.
                 let large = goes_to_dxc(&hlsl, PROFILE);
+                let tables = tables_note(&hlsl, facts.tables.as_ref());
                 if !self.aside {
                     let code = self
                         .code(&hlsl, PROFILE, true, &mut Vec::new())
                         .expect("waited for");
-                    let state = compute_state(&self.device, &root, program, code, large);
+                    let state = compute_state(&self.device, &root, program, code, large, &tables);
                     return Self::compute_from(program, root, state, facts);
                 }
                 let (device, worker_root) = (self.device.clone(), root.clone());
                 let (slot, started) = self.compute_states.slot(hlsl.into(), |text| {
-                    let state =
-                        move |code| compute_state(&device, &worker_root, program, code, large);
+                    let state = move |code| {
+                        compute_state(&device, &worker_root, program, code, large, &tables)
+                    };
                     aside(text, PROFILE, Class::Compute, state).0
                 });
                 if !started {
@@ -972,7 +1069,10 @@ impl DrawPipelines {
     ) -> (Computed, Result<(Pipeline, Arc<ComputeFacts>), Unresolved>) {
         match state {
             Ok(state) => {
-                let made = Ok((compute_pipeline_of(&state, root, true), facts.clone()));
+                let made = Ok((
+                    compute_pipeline_of(&state, root, true, &facts),
+                    facts.clone(),
+                ));
                 (Computed::Made(Ok((state, facts))), made)
             }
             Err(e) => {
@@ -1157,13 +1257,15 @@ impl DrawPipelines {
 /// compiled aside, so the replay thread never waits for the driver. For a
 /// `large` entry, one DXC compiled, a line says when the driver starts:
 /// it may take minutes over unoptimized DXIL. An error is returned, not
-/// logged.
+/// logged; a refused pipeline's error ends with the code's size and
+/// `tables` ([`tables_note`]), the evidence of what the driver refused.
 fn compute_state(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
     program: usize,
     code: Code,
     large: bool,
+    tables: &str,
 ) -> ComputeState {
     let cs = code?;
     if large {
@@ -1173,7 +1275,8 @@ fn compute_state(
         );
     }
     let started = Instant::now();
-    let state = compute_pipeline(device, root, &cs)?;
+    let state = compute_pipeline(device, root, &cs)
+        .map_err(|e| format!("{e} (code of {} bytes; {tables})", cs.len()))?;
     eprintln!(
         "[graphics] compute program {program}: host pipeline made in {} ms",
         started.elapsed().as_millis()
@@ -1181,18 +1284,32 @@ fn compute_state(
     Ok(state)
 }
 
+/// What a compute entry's tables are, for the line of a refused pipeline:
+/// the rows and arguments of `tables`, its shape tables in buffers, if
+/// any, and the entries its first line counts ([`shape_table_entries`])
+/// less those, which a driver may hold as constant arrays: the static
+/// shape tables or the instructions' own.
+fn tables_note(hlsl: &str, tables: Option<&ShapeTableBuffer>) -> String {
+    let [rows, args] = tables.map_or([0, 0], ShapeTableBuffer::counts);
+    let left = shape_table_entries(hlsl).saturating_sub(rows + args);
+    format!("tables: {rows} rows and {args} args in buffers, {left} static entries")
+}
+
 /// The pipeline a dispatch is made with: compute pipeline `state` over
-/// `root`, and whether this dispatch waited for it to be made.
+/// `root`, whether this dispatch waited for it to be made, and the shape
+/// tables of `facts`' program.
 fn compute_pipeline_of(
     state: &ID3D12PipelineState,
     root: ID3D12RootSignature,
     waited: bool,
+    facts: &ComputeFacts,
 ) -> Pipeline {
     Pipeline {
         state: state.clone(),
         root,
         waited,
         waves: None,
+        tables: facts.tables.clone(),
     }
 }
 
@@ -1215,11 +1332,18 @@ fn key(p: &DrawPipeline<'_>) -> PipelineKey {
 /// takes, and DXC is available, else by FXC. The choice is by the text
 /// alone (its length and first line), so the same every run, for the
 /// workers and the in-line path alike. Without DXC a large entry goes to
-/// FXC, which may never finish, and one whose tables FXC does not take
-/// fails to compile ("does not compile"); a line says so at its start.
-/// With the threshold 0 every entry goes to FXC, with no such line.
+/// FXC, which may never finish; a line says so at its start. An entry
+/// whose shape tables are in buffers ([`tables_in_buffers`], §12.4 step
+/// 36) is refused instead ("does not compile: its tables in buffers need
+/// DXC"), as FXC would accept it and maybe never finish. With the
+/// threshold 0 every other entry goes to FXC, with no such line.
 fn compiled(hlsl: &str, profile: &'static str) -> Code {
     dump(hlsl, profile);
+    let refused = |why: &str| {
+        Err(format!(
+            "the {profile} entry does not compile: its tables in buffers need DXC{why}"
+        ))
+    };
     if let Some(target) = dxc_target(hlsl, profile) {
         match dxc::loaded() {
             Ok(dxc) => {
@@ -1233,11 +1357,15 @@ fn compiled(hlsl: &str, profile: &'static str) -> Code {
                 );
                 return code.map_err(|e| format!("the {target} entry does not compile: {e}"));
             }
+            Err(why) if tables_in_buffers(hlsl) => return refused(&format!(", not available ({why})")),
             Err(why) => eprintln!(
                 "[graphics] {profile} entry of {} chars: DXC not available ({why}), compiling with FXC",
                 hlsl.len()
             ),
         }
+    }
+    if tables_in_buffers(hlsl) {
+        return refused("");
     }
     let started = Instant::now();
     let code = compile(hlsl, ENTRY, profile);
@@ -1270,8 +1398,7 @@ struct Queued {
 /// length or its shape tables; the same choice for the queue and the
 /// compile.
 fn dxc_target(hlsl: &str, profile: &str) -> Option<&'static str> {
-    let fxc_tables = shape_table_entries(hlsl) <= FXC_SHAPE_ENTRIES;
-    dxc_profile(profile).filter(|_| uses_dxc(hlsl.len(), fxc_tables, dxc::least_bytes()))
+    dxc_profile(profile).filter(|_| uses_dxc(hlsl.len(), fxc_takes(hlsl), dxc::least_bytes()))
 }
 
 /// Whether DXC compiles `hlsl` for `profile`: its target, and DXC loaded

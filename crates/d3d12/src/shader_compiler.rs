@@ -5,6 +5,9 @@
 //! (`anaconda_shader::FXC_SHAPE_ENTRIES`); DXC, loaded at run time from
 //! the user's machine (`gpu::dxc`), the others: FXC does not finish the
 //! larger ones and refuses tables past its immediate constant buffer.
+//! Where DXC is not used, an entry whose shape tables are in buffers
+//! (`anaconda_shader::tables_in_buffers`) is refused before FXC (step 36):
+//! FXC would accept it and might never finish.
 
 use std::path::{Path, PathBuf};
 
