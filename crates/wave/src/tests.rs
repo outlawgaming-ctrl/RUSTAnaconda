@@ -7059,6 +7059,30 @@ fn a_store_through_an_all_zero_descriptor_writes_nothing() {
 }
 
 #[test]
+fn a_lane_load_through_an_all_zero_descriptor_reads_zeros() {
+    // As the store's: every index and offset is out of range of
+    // num_records 0, and each channel select of 0 reads 0, so a table slot
+    // of zeros reads as a buffer of no bytes (docs/shader-draw-form.md
+    // §12.4 step 38).
+    for (line, dwords) in [
+        (LOAD_X4, 4),
+        (LOAD_IDX_X4, 4),
+        (LOAD_IDX_OFF_X2_4, 2),
+        (LOAD_IDX_DWORD, 1),
+    ] {
+        let mut wave = indexed_wave(RECORD, 1, |_| 0);
+        wave.sgprs[..4].copy_from_slice(&[0; 4]);
+        run(&mut wave, &[line, ENDPGM]).unwrap();
+        assert_eq!(
+            indexed_read(&wave, dwords),
+            vec![vec![0; usize::from(dwords)]; INDICES.len()],
+            "{}",
+            line.0
+        );
+    }
+}
+
+#[test]
 fn a_store_past_the_memory_or_a_raw_bound_or_in_a_read_only_wave_writes_nothing() {
     let bounded = |bytes: u32| {
         let mut wave = store_data_wave(|lane| 16 * lane as u32);
