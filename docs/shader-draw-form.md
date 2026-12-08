@@ -4469,7 +4469,19 @@ compute, and drawn from what the waves exported.
     argument is stale when one of its twelve bytes is; its first staler,
     which the mesh stale tally and the host line name, is that of its
     lowest stale byte, so it names the work that reached the argument's
-    own bytes. A reopening drops the ranges. A buffer holds at most 4096
+    own bytes. A stale compute argument is shown and tallied as a mesh
+    one is: `Host::mesh_indirect_stale` became `Host::indirect_stale`,
+    which takes the kind, and `COMPUTE_STALE_BY` gives the dispatches'
+    totals line a `ComputeIndirectStale by first staler` part; the host
+    logs each compute arguments buffer's distinct first stalers once
+    (`FirstStalings`). Only that first staler is marked urgent (step 39,
+    `UrgentMarks::argument_stale`), for both kinds: `Host::staled` no
+    longer marks every refused writer of a watched buffer, as most of
+    them stale bytes no argument reads. The log says a stop of unknown
+    writes left a buffer "written unknown", and a writer of unknown
+    writes "ran with writes unknown over every open buffer", as under
+    the default rule neither stales an argument. A reopening drops the
+    ranges. A buffer holds at most 4096
     ranges; past it the buffer is stale whole until reopened, which
     refuses more, never less, so it is a counter, not a hatch. The
     measure line adds `stale ranges N (most M), range caps hit K`.

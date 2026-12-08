@@ -1,9 +1,9 @@
-//! Which compute programs and mesh pipelines a mesh draw waits on, marked
-//! urgent so their entries jump the compile queue
-//! (docs/shader-draw-form.md §12.4 step 39). A mesh draw refused for stale
-//! arguments waits on every program that left those arguments stale; a
-//! staler is seen in the frame it is refused, so all of a buffer's stalers
-//! compile side by side, not one after another as each first staler shows.
+//! Which compute programs and mesh pipelines an indirect dispatch waits
+//! on, marked urgent so their entries jump the compile queue
+//! (docs/shader-draw-form.md §12.4 step 39). A dispatch refused for stale
+//! arguments waits on the program that first left those bytes stale; only
+//! that one is marked, as a writer stales only the bytes its views span
+//! and most writers of a buffer stale bytes no argument reads (step 47).
 //! Each program and description is marked once, so the host's lock is not
 //! taken at every refusal. Pure logic, tested headless; the replay hooks
 //! that feed it are in the D3D12 code.
@@ -12,11 +12,11 @@ use std::collections::HashSet;
 
 use anaconda_memory::list::indirect::{StaledBy, Staler};
 
-/// The mesh arguments buffers watched, and the programs and mesh pipeline
+/// The arguments buffers watched, and the programs and mesh pipeline
 /// descriptions marked urgent so far in the run.
 #[derive(Debug, Default)]
 pub struct UrgentMarks {
-    /// Every mesh arguments buffer a draw was refused stale on.
+    /// Every arguments buffer an indirect dispatch was refused stale on.
     watched: HashSet<u64>,
     /// The compute programs marked.
     programs: HashSet<usize>,
@@ -35,11 +35,12 @@ pub struct Marked {
 }
 
 impl UrgentMarks {
-    /// A mesh draw of `description`'s pipeline was refused for its stale
-    /// arguments `buffer`, first left stale by `staler`: the buffer is
-    /// watched from now, the pipeline is marked, and so is a refused first
-    /// staler, which may have been refused before the buffer was watched.
-    pub fn mesh_stale(
+    /// An indirect dispatch was refused for its stale arguments `buffer`,
+    /// first left stale by `staler`; a mesh draw with `description`'s
+    /// pipeline: the buffer is watched from now, the pipeline is marked,
+    /// and so is a refused first staler, which may have been refused
+    /// before the buffer was watched.
+    pub fn argument_stale(
         &mut self,
         buffer: u64,
         staler: Option<Staler>,
@@ -54,16 +55,6 @@ impl UrgentMarks {
         Marked {
             program,
             description,
-        }
-    }
-
-    /// `program` left `buffer` stale, `by` a refusal or not: marked when it
-    /// was refused and the buffer is watched. A stopped wave's program has
-    /// its pipeline already.
-    pub fn staled(&mut self, buffer: u64, program: Option<usize>, by: StaledBy) -> Option<usize> {
-        match by {
-            StaledBy::Refused(_) if self.watched.contains(&buffer) => self.program(program),
-            _ => None,
         }
     }
 
@@ -110,46 +101,50 @@ mod tests {
     /// first staler was not kept.
     fn watching() -> UrgentMarks {
         let mut marks = UrgentMarks::default();
-        marks.mesh_stale(WATCHED, None, Some(3));
+        marks.argument_stale(WATCHED, None, Some(3));
         marks
     }
 
     #[test]
-    fn a_refused_staler_of_a_watched_buffer_is_marked_once() {
+    fn each_refused_first_staler_is_marked_once_whatever_its_kind() {
         let mut marks = watching();
-        assert_eq!(marks.staled(WATCHED, Some(7), REFUSED), Some(7));
-        assert_eq!(marks.staled(WATCHED, Some(7), REFUSED), None, "once");
-        assert_eq!(marks.staled(WATCHED, Some(8), REFUSED), Some(8));
+        let program = |m: Marked| m.program;
+        // A compute dispatch's argument: no description.
+        assert_eq!(
+            program(marks.argument_stale(OTHER, Some((Some(7), REFUSED)), None)),
+            Some(7)
+        );
+        assert_eq!(
+            program(marks.argument_stale(WATCHED, Some((Some(7), REFUSED)), None)),
+            None,
+            "once"
+        );
+        assert_eq!(
+            program(marks.argument_stale(WATCHED, Some((Some(8), REFUSED)), None)),
+            Some(8)
+        );
+        assert_eq!(
+            program(marks.argument_stale(WATCHED, Some((None, REFUSED)), None)),
+            None,
+            "no program"
+        );
         assert_eq!(marks.len(), 3, "two programs and the description");
-    }
-
-    #[test]
-    fn a_staler_of_a_buffer_not_watched_is_not_marked() {
-        let mut marks = watching();
-        assert_eq!(marks.staled(OTHER, Some(7), REFUSED), None);
-        assert_eq!(marks.staled(WATCHED, None, REFUSED), None, "no program");
-        assert_eq!(marks.staled(WATCHED, Some(7), STOPPED), None, "not refused");
-        let mut none = UrgentMarks::default();
-        assert_eq!(none.staled(WATCHED, Some(7), REFUSED), None);
-        assert!(none.is_empty());
     }
 
     #[test]
     fn an_every_open_staler_is_marked_once_a_buffer_is_watched() {
         let mut marks = UrgentMarks::default();
         assert_eq!(marks.staled_every_open(Some(5)), None, "nothing watched");
-        marks.mesh_stale(WATCHED, None, None);
+        marks.argument_stale(WATCHED, None, None);
         assert_eq!(marks.staled_every_open(Some(5)), Some(5));
         assert_eq!(marks.staled_every_open(Some(5)), None, "once");
         assert_eq!(marks.staled_every_open(None), None);
     }
 
     #[test]
-    fn the_first_staler_of_a_buffer_watched_late_is_marked() {
+    fn a_draw_marks_its_pipeline_and_its_refused_first_staler() {
         let mut marks = UrgentMarks::default();
-        // Refused before any draw watched the buffer.
-        assert_eq!(marks.staled(WATCHED, Some(9), REFUSED), None);
-        let marked = marks.mesh_stale(WATCHED, Some((Some(9), REFUSED)), Some(3));
+        let marked = marks.argument_stale(WATCHED, Some((Some(9), REFUSED)), Some(3));
         assert_eq!(
             marked,
             Marked {
@@ -157,9 +152,9 @@ mod tests {
                 description: Some(3)
             }
         );
-        let again = marks.mesh_stale(WATCHED, Some((Some(9), REFUSED)), Some(3));
+        let again = marks.argument_stale(WATCHED, Some((Some(9), REFUSED)), Some(3));
         assert_eq!(again, Marked::default(), "each once");
-        let stopped = marks.mesh_stale(WATCHED, Some((Some(4), STOPPED)), None);
+        let stopped = marks.argument_stale(WATCHED, Some((Some(4), STOPPED)), None);
         assert_eq!(stopped, Marked::default(), "a stop is not a refusal");
     }
 }

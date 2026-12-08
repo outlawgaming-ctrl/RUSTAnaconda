@@ -70,8 +70,8 @@ use anaconda_memory::list::replay::{
     mesh_stale_said, passed_log_mark, refuse_all, replay, ArgumentRead, Barrier, Bindings, Clear,
     ComputeDispatch, DepthStencilClear, Dispatch, Draw, Executed, FirstDispatches,
     FirstMeshIndirects, Frame, Host, IndirectKind, Made, MeshDraw, MeshIndirectRefused, Stale,
-    Tally, Unresolved, MARKED_DISPATCHES, MARKED_REFUSED, MARKED_SLOTS, MESH_STALE_BY,
-    STATE_REFUSED, VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
+    Tally, Unresolved, COMPUTE_STALE_BY, MARKED_DISPATCHES, MARKED_REFUSED, MARKED_SLOTS,
+    MESH_STALE_BY, STATE_REFUSED, VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::resolve::{differing_texels, probe_points, texels_line, PROBE_POINTS};
 use anaconda_memory::list::target::Target;
@@ -659,13 +659,16 @@ fn log_refused_totals(what: &str, refused: &Tally, marked: Option<&[AtomicU64; M
         .filter(|&(_, n)| n != 0)
         .map(|(slot, n)| format!("{slot} {n}"))
         .collect();
-    let mesh_stale = if what == "draws" {
-        format!(
+    let mesh_stale = match what {
+        "draws" => format!(
             "; MeshIndirectStale by first staler: {}",
             mesh_stale_said(&MESH_STALE_BY)
-        )
-    } else {
-        String::new()
+        ),
+        "dispatches" => format!(
+            "; ComputeIndirectStale by first staler: {}",
+            mesh_stale_said(&COMPUTE_STALE_BY)
+        ),
+        _ => String::new(),
     };
     eprintln!(
         "[graphics] replay: {what} refused so far {}: {}; State by kind: {}; Marked by list slot: {}{mesh_stale}",
@@ -732,6 +735,9 @@ pub struct Replayer {
     /// The first stalers each mesh arguments buffer was logged refused
     /// stale by.
     mesh_stalers_logged: FirstStalings,
+    /// The first stalers each compute arguments buffer was logged refused
+    /// stale by.
+    compute_stalers_logged: FirstStalings,
     /// The writers of unknown writes logged as staling every open buffer.
     unknown_writers_logged: FirstUnknownWriters,
     /// The compute programs of dispatches refused for stale indirect
@@ -797,6 +803,7 @@ impl Replayer {
             list_splits: 0,
             stalings_logged: FirstStalings::default(),
             mesh_stalers_logged: FirstStalings::default(),
+            compute_stalers_logged: FirstStalings::default(),
             unknown_writers_logged: FirstUnknownWriters::default(),
             indirect_stale_programs: HashSet::new(),
             mesh_stale_descriptions: HashSet::new(),
@@ -875,6 +882,7 @@ impl Replayer {
             empty_logged: &mut self.empty_logged,
             stalings_logged: &mut self.stalings_logged,
             mesh_stalers_logged: &mut self.mesh_stalers_logged,
+            compute_stalers_logged: &mut self.compute_stalers_logged,
             unknown_writers_logged: &mut self.unknown_writers_logged,
             indirect_stale_programs: &mut self.indirect_stale_programs,
             mesh_stale_descriptions: &mut self.mesh_stale_descriptions,
@@ -1344,6 +1352,9 @@ struct Recorder<'a> {
     /// The first stalers each mesh arguments buffer was logged refused
     /// stale by, across the replayer's executes.
     mesh_stalers_logged: &'a mut FirstStalings,
+    /// The first stalers each compute arguments buffer was logged refused
+    /// stale by, across the replayer's executes.
+    compute_stalers_logged: &'a mut FirstStalings,
     /// The writers of unknown writes logged as staling every open buffer,
     /// across the replayer's executes.
     unknown_writers_logged: &'a mut FirstUnknownWriters,
@@ -1606,7 +1617,15 @@ fn index_format(format: IndexFormat) -> DXGI_FORMAT {
 fn log_staling(logged: &mut FirstStalings, buffer: u64, program: Option<usize>, by: StaledBy) {
     if logged.take(buffer, (program, by)) {
         let program = program.map_or("none".to_string(), |p| p.to_string());
-        eprintln!("[graphics] replay: buffer at {buffer:#x} staled by program {program} ({by})");
+        // Under the default rule a stop of unknown writes only marks the
+        // buffer: its arguments are read past it, counted.
+        let did = match by {
+            StaledBy::Stopped {
+                writes_unknown: true,
+            } => "written unknown",
+            _ => "staled",
+        };
+        eprintln!("[graphics] replay: buffer at {buffer:#x} {did} by program {program} ({by})");
     }
 }
 
@@ -1724,24 +1743,24 @@ impl Host for Recorder<'_> {
     }
 
     /// Logs each buffer's first distinct writers that leave it stale
-    /// ([`log_staling`]), and marks a refused one urgent when a mesh draw
-    /// waits on the buffer ([`UrgentMarks::staled`]).
+    /// ([`log_staling`]). None is marked urgent here: a writer stales only
+    /// the bytes its views span, so most writers of a watched buffer stale
+    /// bytes no argument reads; [`Host::indirect_stale`] marks the
+    /// argument's own first staler (§12.4 step 47).
     fn staled(&mut self, buffer: u64, program: Option<usize>, by: StaledBy) {
         log_staling(self.stalings_logged, buffer, program, by);
-        if let Some(program) = self.urgent.staled(buffer, program, by) {
-            self.resolve.urgent_compute(program);
-        }
     }
 
-    /// Logs each mesh arguments buffer's first distinct first stalers
-    /// ([`FirstStalings`]): what to serve first so its draws are made,
-    /// refusals of unknown writes among them (docs/shader-draw-form.md
-    /// §12.4 step 34). A staler not kept is counted `not kept` in the
-    /// totals line, not logged. The draw's pipeline and a refused first
-    /// staler are marked urgent, and the buffer watched
-    /// ([`UrgentMarks::mesh_stale`], step 39).
-    fn mesh_indirect_stale(
+    /// Logs each arguments buffer's first distinct first stalers
+    /// ([`FirstStalings`]), by kind: what to serve first so its dispatches
+    /// are made, refusals of unknown writes among them
+    /// (docs/shader-draw-form.md §12.4 steps 34 and 47). A staler not kept
+    /// is counted `not kept` in the totals line, not logged. A mesh draw's
+    /// pipeline and a refused first staler are marked urgent, and the
+    /// buffer watched ([`UrgentMarks::argument_stale`], step 39).
+    fn indirect_stale(
         &mut self,
+        kind: IndirectKind,
         buffer: u64,
         staler: Option<Staler>,
         description: Option<usize>,
@@ -1749,7 +1768,7 @@ impl Host for Recorder<'_> {
         if let Some(description) = description {
             self.mesh_stale_descriptions.insert(description);
         }
-        let marked = self.urgent.mesh_stale(buffer, staler, description);
+        let marked = self.urgent.argument_stale(buffer, staler, description);
         if let Some(program) = marked.program {
             self.resolve.urgent_compute(program);
         }
@@ -1759,13 +1778,17 @@ impl Host for Recorder<'_> {
         let Some((program, by)) = staler else {
             return;
         };
-        if self.mesh_stalers_logged.take(buffer, (program, by)) {
+        let logged = match kind {
+            IndirectKind::Mesh => &mut *self.mesh_stalers_logged,
+            IndirectKind::Compute => &mut *self.compute_stalers_logged,
+        };
+        if logged.take(buffer, (program, by)) {
             let program = program.map_or("none".to_string(), |p| p.to_string());
-            eprintln!("[graphics] replay: mesh arguments at {buffer:#x} refused stale, first staled by program {program} ({by})");
+            eprintln!("[graphics] replay: {kind:?} arguments at {buffer:#x} refused stale, first staled by program {program} ({by})");
         }
     }
 
-    /// Logs each writer of unknown writes once, as staling every open
+    /// Logs each writer of unknown writes once, as running over every open
     /// buffer, for its first writers ([`FirstUnknownWriters`]): one line,
     /// not one per buffer (docs/shader-draw-form.md §12.4 step 20); marks
     /// it urgent once a mesh draw waits on any buffer
@@ -1776,7 +1799,7 @@ impl Host for Recorder<'_> {
         }
         if self.unknown_writers_logged.take(program, why) {
             let program = program.map_or("none".to_string(), |p| p.to_string());
-            eprintln!("[graphics] replay: program {program} ({why:?}) stales every open buffer");
+            eprintln!("[graphics] replay: program {program} ({why:?}) ran with writes unknown over every open buffer");
         }
     }
 

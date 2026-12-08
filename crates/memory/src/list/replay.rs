@@ -467,16 +467,28 @@ pub static MARKED_DISPATCHES: [AtomicU64; MARKED_SLOTS] =
 pub static MESH_STALE_BY: [AtomicU64; StaledBy::KINDS + 1] =
     [const { AtomicU64::new(0) }; StaledBy::KINDS + 1];
 
-/// The entry of [`MESH_STALE_BY`] for a stale buffer whose first staler
-/// was not kept: never, as every staling keeps one, so a count here is a
-/// bug the line shows.
+/// Compute dispatches refused as [`Unresolved::ComputeIndirectStale`] in
+/// this process, by the kind of their argument's first staler, in
+/// [`MESH_STALE_BY`]'s form: what to serve first so a chain of indirect
+/// dispatches runs (docs/shader-draw-form.md §12.4 step 47).
+pub static COMPUTE_STALE_BY: [AtomicU64; StaledBy::KINDS + 1] =
+    [const { AtomicU64::new(0) }; StaledBy::KINDS + 1];
+
+/// The entry of [`MESH_STALE_BY`] and [`COMPUTE_STALE_BY`] for a stale
+/// buffer whose first staler was not kept: never, as every staling keeps
+/// one, so a count here is a bug the line shows.
 pub const MESH_STALE_NOT_KEPT: usize = StaledBy::KINDS;
 
-/// Counts in [`MESH_STALE_BY`] one mesh draw refused for its argument's
-/// buffer, first left stale by `staler`.
-fn count_mesh_stale(staler: Option<Staler>) {
-    let kind = staler.map_or(MESH_STALE_NOT_KEPT, |(_, by)| by.kind());
-    MESH_STALE_BY[kind].fetch_add(1, Ordering::Relaxed);
+/// Counts one indirect dispatch of `kind` refused for its argument's
+/// buffer, first left stale by `staler`, in [`MESH_STALE_BY`] or
+/// [`COMPUTE_STALE_BY`].
+fn count_stale(kind: IndirectKind, staler: Option<Staler>) {
+    let counts = match kind {
+        IndirectKind::Mesh => &MESH_STALE_BY,
+        IndirectKind::Compute => &COMPUTE_STALE_BY,
+    };
+    let by = staler.map_or(MESH_STALE_NOT_KEPT, |(_, by)| by.kind());
+    counts[by].fetch_add(1, Ordering::Relaxed);
 }
 
 /// `counts`, [`MESH_STALE_BY`]'s form, by first staler, most first, each
@@ -1476,15 +1488,18 @@ pub trait Host {
     /// Sees an indirect dispatch replay refuses as `why` for its argument,
     /// which lies at `at` when the queue found it: a host may log it.
     fn refused_indirect(&mut self, _at: Option<u64>, _why: Unresolved) {}
-    /// Sees an indirect mesh dispatch refused as
-    /// [`Unresolved::MeshIndirectStale`], whose arguments `buffer` was first
-    /// left stale by `staler` since it was last opened (`None`: not kept),
-    /// drawn with the mesh pipeline of `description` (`None`: no described
-    /// mesh pipeline bound): a host may log each first staler once
-    /// (docs/shader-draw-form.md §12.4 step 34), and start what the draw
-    /// waits on (step 39).
-    fn mesh_indirect_stale(
+    /// Sees an indirect dispatch of `kind` refused stale
+    /// ([`Unresolved::MeshIndirectStale`],
+    /// [`Unresolved::ComputeIndirectStale`]), whose arguments `buffer` was
+    /// first left stale by `staler` since it was last opened (`None`: not
+    /// kept); a mesh one drawn with the mesh pipeline of `description`
+    /// (`None`: no described mesh pipeline bound, or a compute dispatch):
+    /// a host may log each first staler once (docs/shader-draw-form.md
+    /// §12.4 steps 34 and 47), and start what the dispatch waits on (step
+    /// 39).
+    fn indirect_stale(
         &mut self,
+        _kind: IndirectKind,
         _buffer: u64,
         _staler: Option<Staler>,
         _description: Option<usize>,
@@ -2092,8 +2107,8 @@ const COMPUTE_INDIRECT_NAMES: IndirectNames = IndirectNames {
 /// [`super::DISPATCH_GROUPS_MAX`]. A fresh argument is read once the
 /// host's work so far has run; each wait that took is counted in
 /// `executed`. Each refusal but the host's is shown to `host`, with where
-/// the argument lies; a stale mesh argument with the description of the
-/// mesh pipeline it draws with, `mesh`. Groups in y or z are left to the
+/// the argument lies; a stale one with its first staler, and a mesh one
+/// with the description of the mesh pipeline it draws with, `mesh`. Groups in y or z are left to the
 /// direct dispatch's rule.
 fn indirect_counts(
     (recording, index): (&Recording, usize),
@@ -2105,13 +2120,11 @@ fn indirect_counts(
 ) -> Result<Option<[u32; 3]>, Unresolved> {
     let argument = recording.argument(index);
     let counts = argument.ok_or(names.not_read).and_then(|argument| {
-        // A stale mesh argument is counted by its first staler, and shown.
+        // A stale argument is counted by its first staler, and shown.
         let stale = |written: &Written, host: &mut dyn Host| {
-            if names.kind == IndirectKind::Mesh {
-                let staler = written.first_staler(&argument);
-                count_mesh_stale(staler);
-                host.mesh_indirect_stale(argument.buffer, staler, mesh);
-            }
+            let staler = written.first_staler(&argument);
+            count_stale(names.kind, staler);
+            host.indirect_stale(names.kind, argument.buffer, staler, mesh);
             names.stale
         };
         let freshness = written.freshness(&argument);
@@ -2847,6 +2860,9 @@ mod tests {
         /// Each mesh arguments buffer shown refused stale, with its first
         /// staler.
         mesh_stale: Vec<(u64, Option<Staler>)>,
+        /// Each compute arguments buffer shown refused stale, with its
+        /// first staler.
+        compute_stale: Vec<(u64, Option<Staler>)>,
         /// The mesh pipeline description each of `mesh_stale` was shown.
         mesh_stale_descriptions: Vec<Option<usize>>,
         /// What it refuses a dispatch for with no `dispatch_map`:
@@ -2917,14 +2933,20 @@ mod tests {
             self.indirect_refusals.push((at, why));
         }
 
-        fn mesh_indirect_stale(
+        fn indirect_stale(
             &mut self,
+            kind: IndirectKind,
             buffer: u64,
             staler: Option<Staler>,
             description: Option<usize>,
         ) {
-            self.mesh_stale.push((buffer, staler));
-            self.mesh_stale_descriptions.push(description);
+            match kind {
+                IndirectKind::Mesh => {
+                    self.mesh_stale.push((buffer, staler));
+                    self.mesh_stale_descriptions.push(description);
+                }
+                IndirectKind::Compute => self.compute_stale.push((buffer, staler)),
+            }
         }
 
         fn empty_indirect(&mut self, at: u64, kind: IndirectKind) {
@@ -5934,6 +5956,11 @@ mod tests {
         assert!(host.reads.is_empty());
         let stale = Unresolved::ComputeIndirectStale;
         assert_eq!(executed.dispatches_refused.of(stale), 1);
+        // Counted, and shown, with the writer that reached its bytes.
+        // Other tests count in parallel.
+        assert!(COMPUTE_STALE_BY[why.kind()].load(Ordering::Relaxed) > 0);
+        assert_eq!(host.compute_stale, [(COMPUTE_BUFFER, Some((Some(1), why)))]);
+        assert!(host.mesh_stale.is_empty());
         // A mesh argument, shown with the writer that reached its bytes.
         let [_, over] = beside_and_over(MESH_BUFFER, MESH_AT);
         let (mut r, dispatch) = mesh_written_through(undescribed);
