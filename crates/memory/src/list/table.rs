@@ -248,9 +248,10 @@ impl WriteTargets {
     /// title address `descriptor`, `served` or not: an unserved one leaves
     /// bytes there (a handle number, zeros, an older record) that do not
     /// name the buffer the title's GPU writes through it.
-    // shortcut: a descriptor copied from an unserved one is not followed;
-    // only the descriptor the creation named is. Upgrade when descriptor
-    // copies are served.
+    // Every unserved descriptor copy notes its destinations here too, so
+    // a copy of an unserved descriptor is unserved where it lands
+    // (§12.4 step 40). shortcut: a copy into no heap the device made
+    // notes only its first destination; upgrade when copies are served.
     pub fn view_created(&mut self, descriptor: u64, served: bool) {
         if served {
             self.unserved_views.remove(&descriptor);
@@ -265,8 +266,8 @@ impl WriteTargets {
     /// not name the view the title's GPU reads through it. Kept apart
     /// from [`Self::view_created`]'s, as the title's GPU writes nothing
     /// through such a view (docs/shader-draw-form.md §12.4 step 38).
-    // shortcut: as view_created's, a descriptor copied from an unserved
-    // one is not followed. Upgrade when descriptor copies are served.
+    // An unserved constant buffer view is noted here too (§12.4 step 40);
+    // copies are noted through view_created.
     pub fn read_view_created(&mut self, descriptor: u64, served: bool) {
         if served {
             self.unserved_reads.remove(&descriptor);

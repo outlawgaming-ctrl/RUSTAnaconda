@@ -51,15 +51,17 @@
 
 use super::list::POINTER_BYTES;
 use super::{
-    callers, is_kind, trace, unserved, Object, Resource, CREATE_BUFFER_VIEW,
-    CREATE_DEPTH_STENCIL_VIEW, CREATE_RENDER_TARGET_VIEW, CREATE_SHADER_RESOURCE_VIEW,
-    CREATE_UNORDERED_ACCESS_VIEW, DEVICE_KIND, RESOURCE_KIND, S_OK,
+    callers, is_kind, trace, unserved, Object, Resource, COPY_DESCRIPTORS_SIMPLE,
+    CREATE_BUFFER_VIEW, CREATE_CONSTANT_BUFFER_VIEW, CREATE_DEPTH_STENCIL_VIEW,
+    CREATE_RENDER_TARGET_VIEW, CREATE_SHADER_RESOURCE_VIEW, CREATE_UNORDERED_ACCESS_VIEW,
+    DEVICE_KIND, RESOURCE_KIND, S_OK,
 };
 use crate::shaders::{
     title_bytes, title_readable, title_write, TitlePages, PAGE_BYTES, RESIDENT_PAGES_MAX,
 };
 use anaconda_measure::Hatch;
 use anaconda_memory::list::shader_view::{self, TextureView};
+use anaconda_memory::list::table::WriteTargets;
 use anaconda_memory::list::target::{self, TargetKind, TargetView};
 use anaconda_memory::list::view::{
     BufferView, DESCRIPTOR_BYTES, RESOURCE_DESC_BYTES, UNORDERED_DESC_BYTES, VIEW_DESC_BYTES,
@@ -407,6 +409,59 @@ pub(super) fn slot_in(heaps: &[HeapSpan], handle: u64) -> Option<(u64, u64)> {
         let index = offset / increment;
         (index < u64::from(heap.count)).then_some((heap.start, index))
     })
+}
+
+/// Notes in `targets` each descriptor an unserved call of device method
+/// `slot` fills on the console, from its argument `words`: a constant
+/// buffer view's handle as a read view, and each of a simple copy's
+/// destinations as an unordered-access one, since the copied descriptor
+/// may be one. Their bytes here are what the slot held before (a free-list
+/// link, zeros, an older record), not what the title's GPU reads, so a
+/// table slot of no records there is not passed over
+/// (docs/shader-draw-form.md §12.4 step 40). A copy's destinations are
+/// found by the heap in `heaps` that holds the first; outside every heap
+/// only the first is known.
+pub(super) fn note_unserved_fills(
+    slot: usize,
+    words: &[usize],
+    heaps: &[HeapSpan],
+    targets: &mut WriteTargets,
+) {
+    // A null handle names no descriptor a table can hold.
+    match slot {
+        CREATE_CONSTANT_BUFFER_VIEW if words[1] != 0 => {
+            targets.read_view_created(words[1] as u64, false);
+        }
+        COPY_DESCRIPTORS_SIMPLE if words[1] != 0 => {
+            let (count, first) = (u64::from(words[0] as u32), words[1] as u64);
+            for at in copy_destinations(heaps, first, count) {
+                targets.view_created(at, false);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The `count` descriptors a simple copy into `first` fills: those of the
+/// newest heap in `heaps` that holds `first`, from it on and no further
+/// than that heap's end; only `first` when no heap holds it.
+fn copy_destinations(heaps: &[HeapSpan], first: u64, count: u64) -> Vec<u64> {
+    let Some(heap) = heaps.iter().rev().find(|heap| {
+        let increment = u64::from(heap.increment).max(1);
+        first
+            .checked_sub(heap.start)
+            .is_some_and(|offset| offset / increment < u64::from(heap.count))
+    }) else {
+        // shortcut: with no heap the spacing is unknown, so only the first
+        // destination is noted; upgrade if a run logs a copy into no heap.
+        return vec![first];
+    };
+    let increment = u64::from(heap.increment).max(1);
+    let index = (first - heap.start) / increment;
+    let left = u64::from(heap.count) - index;
+    (0..count.min(left))
+        .map(|i| first + i * increment)
+        .collect()
 }
 
 /// Where an unserved view creation's arguments are, by argument word: its
@@ -1051,6 +1106,86 @@ pub(super) mod tests {
             f as *const ()
         );
         assert_eq!(descriptor, free_slot());
+    }
+
+    #[test]
+    fn a_copy_fills_its_count_of_descriptors_up_to_its_heaps_end() {
+        let heaps = [HeapSpan {
+            start: 0x1000,
+            count: 4,
+            increment: 32,
+        }];
+        let copy = |first, count| copy_destinations(&heaps, first, count);
+        assert_eq!(copy(0x1020, 2), [0x1020, 0x1040]);
+        assert_eq!(copy(0x1040, 9), [0x1040, 0x1060], "not past the heap");
+        assert_eq!(copy(0x1000, 0), [0u64; 0], "a copy of none");
+        assert_eq!(copy(0x9000, 3), [0x9000], "in no heap: the first only");
+    }
+
+    #[test]
+    fn an_unserved_constant_view_or_copy_marks_what_it_fills_unserved() {
+        // A free-list link, as an allocated slot holds: no records.
+        let link = |d: &mut [u8; DESCRIPTOR_BYTES]| d[..4].copy_from_slice(&0x63u32.to_le_bytes());
+        let mut descriptors = [[0u8; DESCRIPTOR_BYTES]; 4];
+        descriptors.iter_mut().for_each(link);
+        let [view, first, second, left] = descriptors.each_ref().map(|d| d.as_ptr() as usize);
+        let call = |slot, words: [usize; 4]| {
+            let [a, b, c, s0] = words;
+            super::super::unserved(
+                DEVICE_KIND,
+                slot,
+                device() as usize,
+                [a, b, c, s0, 0, 0, 0, 0],
+            )
+        };
+        // CreateConstantBufferView(description, handle).
+        assert_eq!(
+            call(CREATE_CONSTANT_BUFFER_VIEW, [0x777, view, 0, 0]),
+            E_NOTIMPL
+        );
+        assert!(slot_unserved(view));
+        // CopyDescriptorsSimple(count, destination, source, type), into a
+        // heap made here, and into none.
+        let mut heaps = vec![HeapSpan {
+            start: first as u64,
+            count: 2,
+            increment: DESCRIPTOR_BYTES as u32,
+        }];
+        let mut targets = WriteTargets::new();
+        note_unserved_fills(
+            COPY_DESCRIPTORS_SIMPLE,
+            &[2, first, 0x777, 0],
+            &heaps,
+            &mut targets,
+        );
+        let unserved = |targets: &WriteTargets, d: usize| {
+            let zeros = [0; DESCRIPTOR_BYTES];
+            TableRead::of(0, d as u64, Some(&zeros), targets, false).slot_unserved(0)
+        };
+        assert!(unserved(&targets, first) && unserved(&targets, second));
+        assert!(!unserved(&targets, left), "past the heap");
+        heaps.clear();
+        assert_eq!(
+            call(COPY_DESCRIPTORS_SIMPLE, [2, left, 0x777, 0]),
+            E_NOTIMPL
+        );
+        assert!(slot_unserved(left));
+        // A null handle and a method that fills nothing note nothing.
+        let mut none = WriteTargets::new();
+        note_unserved_fills(CREATE_CONSTANT_BUFFER_VIEW, &[0x777, 0], &heaps, &mut none);
+        note_unserved_fills(
+            COPY_DESCRIPTORS_SIMPLE,
+            &[1, 0, 0x777, 0],
+            &heaps,
+            &mut none,
+        );
+        note_unserved_fills(
+            CREATE_DEPTH_STENCIL_VIEW,
+            &[0, 0x777, view],
+            &heaps,
+            &mut none,
+        );
+        assert!(!unserved(&none, view));
     }
 
     #[test]

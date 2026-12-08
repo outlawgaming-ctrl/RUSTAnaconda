@@ -4183,8 +4183,8 @@ compute, and drawn from what the waves exported.
     the offset is at or past `num_records` bytes, and 2 when
     `num_records` is 0. Every index and offset is at or past 0, with a
     stride or without, and a lane access without `idxen` is record 0. So
-    every load through it reads 0 (each channel select of 0), and every
-    store and atomic without `glc` is dropped. `dispatch_buffers` now
+    every load through it reads 0 where its channel selects are 0, and
+    every store and atomic without `glc` is dropped. `dispatch_buffers` now
     passes over a named slot whose first four dwords are a buffer
     descriptor of `num_records` 0 (`ReadDescriptor::names_no_bytes`:
     word 3's type 0, not swizzled), whatever dwords 4 to 7 hold; eight
@@ -4199,17 +4199,31 @@ compute, and drawn from what the waves exported.
     interpreter already gave this: it range-checks before it forms an
     address, so a base outside its memory is never read; the lowered
     program's `indexed_at` and `typed_at` do the same and drop or zero
-    the dword before `mem_dword` or `mem_place` is used. Modes the wave
-    refuses by name (`OOB_SELECT` 2, 3 with a stride, `FORMAT` for a
-    typed load of format 0, `ATOMIC_RETURN`) still stop the wave,
-    counted, through such a slot; passing the slot over only lets the
-    dispatch reach them. **Why no hatch:** the slot may be a free-list
-    link the title never meant as a buffer, but the console GPU reads
-    exactly those four dwords as a V# when the program reads them, and
-    with `num_records` 0 that V# reads 0 and writes nothing, so passing
-    it over is what the hardware does, not an assumption. As in step
-    38 it is a miss only under step 18's named shortcut (dwords copied
-    from an unserved descriptor are not followed).
+    the dword before `mem_dword` or `mem_place` is used. What the wave
+    refuses by name still stops it, counted, through such a slot:
+    `OOB_SELECT` 2, 3 with a stride (`OOB_MODE`), `FORMAT` for a typed
+    load of format 0, `ATOMIC_RETURN`, a channel select of 1
+    (`SELECTS_ONE`), word 3's add-thread-id bit (`ADD_TID`), and a lane
+    access without `idxen` through the exact raw shape (word 3
+    `RAW_BOUNDED`, stride 0), a raw buffer of bound 0 refused
+    `NOT_GIVEN` rather than read as 0. Passing the slot over only lets
+    the dispatch reach them. **Why no hatch:** the slot may be a
+    free-list link the title never meant as a buffer, but the console
+    GPU reads exactly those four dwords as a V# when the program reads
+    them, and with `num_records` 0 that V# reads 0 and writes nothing,
+    so passing it over is what the hardware does, not an assumption.
+    That holds only while the host's bytes are the console's, so the
+    calls that fill a descriptor on the console and are not served here
+    are noted too: device method 17 (a constant buffer view) by its
+    handle as a read view, and each destination of method 24 (a simple
+    descriptor copy) as an unordered-access view, since what it copies
+    may be one (`view::note_unserved_fills`; a copy into no heap made
+    here notes its first destination only, a named shortcut). A slot
+    any of them last named is refused as step 38 refuses zeros there,
+    and its stores are not known. Before this only methods 18, 19 and
+    70 were noted, so a slot such a call filled on the console kept its
+    old bytes here, a link among them, and would have been passed over
+    silently.
 
     Proof: compiled and unit tested (a slot of no records with a nonzero
     base, with a stride, with `OOB_SELECT` 2 or 3, or with nonzero dwords
@@ -4223,7 +4237,12 @@ compute, and drawn from what the waves exported.
     a descriptor of no records with a base outside its memory reading 0
     and writing nothing, under `OOB_SELECT` 0 and 1 and with a stride;
     a corpus flow of the same stores and loads runs whole on every
-    writable world leaving memory as it was), and clippy-clean for a
+    writable world leaving memory as it was; under `OOB_SELECT` 3 with
+    a stride of 0 too, the load destinations seeded so a 0 shows they
+    were written, and the raw shape refused without `idxen`; an
+    unserved method 17 call and method 24 copy marking the slots they
+    fill unserved, up to the heap's end, seen failing without the
+    note), and clippy-clean for a
     Windows target. That flow lowers here as a compute program; it is
     compared with the interpreter only on WARP on Windows CI, not here.
     Not run in the game: the next run says whether that program's
