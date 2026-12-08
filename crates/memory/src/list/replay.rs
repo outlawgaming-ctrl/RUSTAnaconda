@@ -1784,7 +1784,10 @@ fn dispatch(
             executed.dispatches_indirect_assumed += u64::from(indirect);
             let depth_assumed = bound.compute.is_some_and(|c| c.depth_assumed);
             executed.dispatches_depth_assumed += u64::from(depth_assumed);
-            written.made(bound.compute.map(|compute| compute.program));
+            // A stopped wave writes part of what its program may: the
+            // refused dispatch's rule (§12.4 step 29).
+            let writes = writes_named((recording, index), bound, false);
+            written.made(bound.compute.map(|compute| compute.program), &writes);
         }
         Err(why) => {
             let done = (written, executed);
@@ -1888,16 +1891,17 @@ fn refused_writes(
             ProgramWrites::Partly | ProgramWrites::PartlyUnknown
         )
     });
-    match writes_named((recording, index), bound, why) {
+    let unknown = matches!(why, Unresolved::Marked | Unresolved::ComputeDescriptor);
+    match writes_named((recording, index), bound, unknown) {
         Writes::Unknown if accepted && why == Unresolved::ComputeGroupShared => Writes::Skipped,
         writes => writes,
     }
 }
 
-/// [`refused_writes`] before the owner's skip: unknown, or what the
-/// dispatch's tables name.
-fn writes_named((recording, index): (&Recording, usize), bound: &Bound, why: Unresolved) -> Writes {
-    let unknown = matches!(why, Unresolved::Marked | Unresolved::ComputeDescriptor);
+/// [`refused_writes`] before the owner's skip, and what a made dispatch
+/// may write: unknown when `unknown` (a refusal after a mark or for a slot
+/// with no host record), or what the dispatch's tables name.
+fn writes_named((recording, index): (&Recording, usize), bound: &Bound, unknown: bool) -> Writes {
     let Some(compute) = bound.compute.filter(|_| !unknown) else {
         return Writes::Unknown;
     };
@@ -5494,6 +5498,50 @@ mod tests {
         replay(&[&r], &mut host);
         assert_eq!(host.reads, [(COMPUTE_AT, true)]);
         assert!(host.staled.is_empty());
+    }
+
+    #[test]
+    fn a_made_dispatch_whose_wave_stopped_stales_only_the_open_buffers_its_tables_name() {
+        let stopping = || Fake {
+            stop_answers: vec![true],
+            ..making([3, 1, 1])
+        };
+        let made = named_writer(ComputeForm::Waves);
+        // It names the other buffer: the argument's is read fresh.
+        let r = written_through_tables(made, Some(vec![OTHER_BUFFER]));
+        let mut host = stopping();
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(host.reads, [(COMPUTE_AT, true)]);
+        assert_eq!(executed.dispatches_made, 2);
+        assert_eq!(host.staled, [(OTHER_BUFFER, Some(1), None)]);
+        assert_eq!(executed.unseen_past_unknown_reads, 0);
+        // It names the argument's buffer: read, then refused as stale.
+        let r = written_through_tables(made, Some(vec![COMPUTE_BUFFER]));
+        let mut host = stopping();
+        let executed = replay(&[&r], &mut host);
+        let stale = Unresolved::ComputeIndirectStale;
+        assert_eq!(executed.dispatches_refused.of(stale), 1);
+        assert_eq!(host.staled, [(COMPUTE_BUFFER, Some(1), None)]);
+        // It names none: both stay fresh.
+        let r = written_through_tables(made, Some(Vec::new()));
+        let mut host = stopping();
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(executed.dispatches_made, 2);
+        assert!(host.staled.is_empty());
+        // Its writes not known (its program's, or its table not read):
+        // every open buffer.
+        let unknown = [
+            (compute_of(1, ComputeForm::Waves), Some(vec![OTHER_BUFFER])),
+            (made, None),
+        ];
+        for (writer, writes) in unknown {
+            let r = written_through_tables(writer, writes);
+            let mut host = stopping();
+            let executed = replay(&[&r], &mut host);
+            assert_eq!(executed.dispatches_refused.of(stale), 1, "{writer:?}");
+            let both = [COMPUTE_BUFFER, OTHER_BUFFER].map(|b| (b, Some(1), None));
+            assert_eq!(host.staled, both, "{writer:?}");
+        }
     }
 
     #[test]
