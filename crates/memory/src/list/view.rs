@@ -205,7 +205,7 @@ pub struct BufferView {
     /// of dwords.
     pub stride: u32,
     /// The console's code for the view's format: 0 for a structured view,
-    /// not 0 for a raw one. What it means is not known, so it is kept as
+    /// any value for a raw one. What it means is not known, so it is kept as
     /// the title gave it. An unordered-access view keeps its DXGI format
     /// here instead.
     pub format_code: u32,
@@ -243,11 +243,14 @@ impl BufferView {
             u32_at(view, in_view::FLAGS),
             u32_at(view, in_view::FORMAT_CODE),
         );
-        // The two forms: structured, or raw dwords. Each fixes the flags
-        // and whether the console's format code is set.
+        // The two forms: structured, or raw dwords. Each fixes the flags; a
+        // structured view has no console format code. A raw view's code is
+        // kept as given, 0 included: a load-time call site leaves it 0
+        // (docs/shader-draw-form.md §12.4 step 50), and nothing reads it,
+        // since the stride alone tells raw from structured.
         let form_fits = match (format, stride) {
             (FORMAT_UNKNOWN, 1..) => flags == 0 && format_code == 0,
-            (FORMAT_R32_TYPELESS, 0) => flags == FLAG_RAW && format_code != 0,
+            (FORMAT_R32_TYPELESS, 0) => flags == FLAG_RAW,
             _ => false,
         };
         let fixed_fits = u32_at(view, in_view::DIMENSION) == DIMENSION_BUFFER
@@ -705,7 +708,6 @@ mod tests {
             (in_view::FLAGS, 0),
             (in_view::FLAGS, 3),
             (in_view::ADDRESS, 0),
-            (in_view::FORMAT_CODE, 0),
             (in_view::ZERO_QWORD, 1),
             (in_view::ZERO_QWORD + 4, 1),
             (in_view::ZERO_DWORD, 1),
@@ -739,6 +741,16 @@ mod tests {
             );
         }
         assert_eq!(BufferView::checked(&resource, &raw()[..0x28]), None);
+    }
+
+    #[test]
+    fn a_raw_view_with_no_format_code_is_taken_and_keeps_it() {
+        let resource = resource_desc(40);
+        let raw = with(view_desc(10, 0), in_view::FORMAT_CODE, 0);
+        let made = BufferView::checked(&resource, &raw).unwrap();
+        assert_eq!((made.stride, made.format_code, made.bytes()), (0, 0, 40));
+        assert_eq!(BufferView::from_descriptor(&made.descriptor()), Some(made));
+        assert_reaches_raw(&made.descriptor(), ADDRESS, 40);
     }
 
     #[test]

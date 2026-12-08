@@ -4944,6 +4944,17 @@ compute, and drawn from what the waves exported.
     `ViewOverUncheckedBytes`, the refusal reasons, mesh indirect counts
     and mesh draws.
 
+    **Widened after the first run:** every unserved slot 70 line said
+    `form not taken`, the record's call among them. Its view description
+    is the raw form (R32 typeless, no stride, the raw flag, the first
+    element 0, elements filling the width) with a console format code of
+    0, which the raw form refused because the two call sites read first
+    both set it. The code is kept in the record as given and nothing
+    reads it: the stride alone tells raw from structured. So the raw form
+    now takes any code; the structured form still takes only 0. Such a
+    view is usually far past the cap, so it is served and counted as
+    above.
+
     Proof: compiled and unit tested headless (each refusing input names
     its `Refused` value, the unchecked ones only with the switch; the
     line with both descriptions' dwords and the reason; a view past the
