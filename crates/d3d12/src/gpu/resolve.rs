@@ -660,7 +660,7 @@ impl DrawResolver {
             .ok_or(RegionRefusal::NotHeld(address))?;
         let span = Span { base, bytes: len };
         if let Some(why) = held.writes_refused(base) {
-            return Err(RegionRefusal::Unordered(span, why.to_string()));
+            return Err(RegionRefusal::Unordered(span, Arc::clone(why)));
         }
         let dwords = region_dwords(len).ok_or(RegionRefusal::Over4GiB(span))?;
         Ok(WritableRegion {
@@ -687,23 +687,38 @@ impl DrawResolver {
     ) -> Option<(u64, Region)> {
         let address = address?;
         let opened = self.held.lock().unwrap().opened_at(&self.device, address);
-        let why = match opened {
-            Ok(Some((_, base, _))) if base == first.base => return None,
-            Ok(Some((buffer, base, len))) => match region_dwords(len) {
-                Some(dwords) => {
+        match &opened {
+            Ok(Some((_, base, _))) if *base == first.base => return None,
+            Ok(Some((buffer, base, len))) => {
+                if let Some(dwords) = region_dwords(*len) {
                     // SAFETY: a live buffer: this clone holds it, and no free
                     // closes its heap while the execute holds the replay lock.
                     let memory = unsafe { buffer.GetGPUVirtualAddress() };
-                    return Some((memory, Region { base, dwords }));
+                    return Some((
+                        memory,
+                        Region {
+                            base: *base,
+                            dwords,
+                        },
+                    ));
                 }
-                None => format!("the region {base:#x}+{len:#x} is over 4 GiB"),
-            },
-            Ok(None) => "no region holds it".to_string(),
-            Err(e) => e,
-        };
-        // Keyed on the description, so another handle logs nothing more.
-        let key = format!("second region {description}");
-        if self.inner.lock().unwrap().logged.insert(key) {
+            }
+            _ => {}
+        }
+        // Keyed on the description, so another handle logs nothing more,
+        // and the reason is made only then.
+        if self
+            .inner
+            .lock()
+            .unwrap()
+            .said
+            .first_time(Said::SecondRegion(description))
+        {
+            let why = match opened {
+                Ok(Some((_, base, len))) => format!("the region {base:#x}+{len:#x} is over 4 GiB"),
+                Ok(None) => "no region holds it".to_string(),
+                Err(e) => e,
+            };
             eprintln!(
                 "[graphics] resolve: description {description}: second memory region at the table {address:#x} not given: {why}"
             );
@@ -1133,20 +1148,23 @@ impl Resolve for DrawResolver {
             .ok()
             .filter(|&sgpr| u16::from(sgpr) < SGPR_FILE)
             .ok_or_else(|| {
-                let line = format!(
-                    "compute program {program}: the group's number in s{}, past the SGPRs",
-                    launch.user_sgprs
-                );
-                self.inner.lock().unwrap().log_once(line);
+                if self.inner.lock().unwrap().said.first_time(Said::GroupSgpr(program)) {
+                    eprintln!(
+                        "[graphics] resolve: compute program {program}: the group's number in s{}, past the SGPRs",
+                        launch.user_sgprs
+                    );
+                }
                 Unresolved::LaunchSgprs
             })?;
         let (sgprs, _) = dispatch_sgprs(launch, dispatch).inspect_err(|_| {
-            let line = format!(
-                "compute program {program}: launch {launch:?} not filled from constants {:?} and tables {:?}",
-                dispatch.constants.keys().collect::<Vec<_>>(),
-                dispatch.tables.keys().collect::<Vec<_>>()
-            );
-            self.inner.lock().unwrap().log_once(line);
+            // Keyed on the program, so another dispatch's keys log no more.
+            if self.inner.lock().unwrap().said.first_time(Said::LaunchSgprs(program)) {
+                eprintln!(
+                    "[graphics] resolve: compute program {program}: launch {launch:?} not filled from constants {:?} and tables {:?}",
+                    dispatch.constants.keys().collect::<Vec<_>>(),
+                    dispatch.tables.keys().collect::<Vec<_>>()
+                );
+            }
         })?;
         let buffers = dispatch_buffers(&facts.table_slots, dispatch).map_err(|refusal| {
             // Keyed on the program, so another slot or value logs no more.
@@ -1167,7 +1185,7 @@ impl Resolve for DrawResolver {
                 .said
                 .first(Said::Memory(program, why), Said::to_string)
             {
-                inner.log_once(line);
+                eprintln!("[graphics] resolve: {line}");
             }
             Unresolved::Memory
         };
@@ -1246,11 +1264,7 @@ impl Resolve for DrawResolver {
             .write(&vec![0; slots])
             .ok_or(Unresolved::Arguments)?;
         let what = Subject::Program(program);
-        if inner
-            .said
-            .first(Said::Made(program), |_| String::new())
-            .is_some()
-        {
+        if inner.said.first_time(Said::Made(program)) {
             let region1 = match &second {
                 Some((r, (parameter, slot))) => format!(
                     "region 1 {:#x}+{:#x} from root table {parameter} slot {slot}",

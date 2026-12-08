@@ -44,8 +44,9 @@ pub struct TitleMemory {
     buffer: ID3D12Resource,
     size: u64,
     /// Why the buffer was placed without unordered access, so no dispatch
-    /// writes it; `None` when it allows it.
-    writes_refused: Option<String>,
+    /// writes it; `None` when it allows it. Shared, so a dispatch refused
+    /// for it takes the reason without a copy.
+    writes_refused: Option<Arc<str>>,
 }
 
 /// A buffer in a heap opened over existing memory must allow cross-adapter
@@ -123,14 +124,14 @@ impl TitleMemory {
             _heap: heap,
             buffer,
             size,
-            writes_refused,
+            writes_refused: writes_refused.map(Arc::from),
         })
     }
 
     /// Why the buffer was placed without unordered access, so no dispatch
     /// may write it; `None` when it allows unordered access.
-    pub fn writes_refused(&self) -> Option<&str> {
-        self.writes_refused.as_deref()
+    pub fn writes_refused(&self) -> Option<&Arc<str>> {
+        self.writes_refused.as_ref()
     }
 
     /// The buffer over the whole region: byte `n` is the title's byte at
@@ -230,7 +231,7 @@ impl Held {
 
     /// Why the region at `base` was placed without unordered access, so
     /// no dispatch may write it; `None` when it allows it or is not open.
-    pub(crate) fn writes_refused(&self, base: u64) -> Option<&str> {
+    pub(crate) fn writes_refused(&self, base: u64) -> Option<&Arc<str>> {
         self.regions.get(&base)?.writes_refused()
     }
 
@@ -254,7 +255,7 @@ struct Region {
 
 impl Region {
     /// Why the open buffer over the region takes no unordered access.
-    fn writes_refused(&self) -> Option<&str> {
+    fn writes_refused(&self) -> Option<&Arc<str>> {
         self.opened.as_ref()?.writes_refused()
     }
 

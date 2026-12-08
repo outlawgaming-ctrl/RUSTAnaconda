@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::sync::Arc;
 
 /// What a made draw's or dispatch's lines name it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -28,7 +29,9 @@ impl fmt::Display for Subject {
 /// A title memory range of `bytes` at `base`, as a refusal names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Span {
+    /// Its first byte's title address.
     pub base: u64,
+    /// Its length in bytes.
     pub bytes: u64,
 }
 
@@ -47,8 +50,9 @@ pub enum RegionRefusal {
     NotHeld(u64),
     /// The region could not be opened, and the device's reason.
     NotOpened(String),
-    /// The region is placed without unordered access, and why.
-    Unordered(Span, String),
+    /// The region is placed without unordered access, and why: the
+    /// region's own reason, shared, not copied a refusal.
+    Unordered(Span, Arc<str>),
     /// The region is over 4 GiB.
     Over4GiB(Span),
     /// A named buffer lies in neither region the launch block gives.
@@ -98,6 +102,15 @@ pub enum Said {
     Descriptor(usize),
     /// A compute program's first made dispatch.
     Made(usize),
+    /// A compute program refused for its group number's SGPR, past the
+    /// file.
+    GroupSgpr(usize),
+    /// A compute program whose launch SGPRs a dispatch could not fill:
+    /// its first such dispatch only, as for a descriptor.
+    LaunchSgprs(usize),
+    /// A description whose second memory region was not given: its first
+    /// table handle only.
+    SecondRegion(usize),
     /// A compute program refused for its memory, and why.
     Memory(usize, RegionRefusal),
     /// A made draw or dispatch that reached no stop.
@@ -111,6 +124,9 @@ impl fmt::Display for Said {
         match self {
             Said::Descriptor(program) => write!(f, "descriptor {program}"),
             Said::Made(program) => write!(f, "made {}", Subject::Program(*program)),
+            Said::GroupSgpr(program) => write!(f, "group SGPR {program}"),
+            Said::LaunchSgprs(program) => write!(f, "launch SGPRs {program}"),
+            Said::SecondRegion(description) => write!(f, "second region {description}"),
             Said::Memory(program, why) => {
                 write!(f, "{}: memory: {why}", Subject::Program(*program))
             }
@@ -135,6 +151,12 @@ impl SaidOnce {
         let made = line(&key);
         self.said.insert(key);
         Some(made)
+    }
+
+    /// Whether `key` is said now for the first time, for a line made from
+    /// more than the key.
+    pub fn first_time(&mut self, key: Said) -> bool {
+        self.said.insert(key)
     }
 }
 
@@ -164,6 +186,9 @@ mod tests {
         assert!(said
             .first(Said::Descriptor(3), |_| unreachable!())
             .is_none());
+        assert!(said.first_time(Said::Made(3)));
+        assert!(!said.first_time(Said::Made(3)), "said once only");
+        assert!(said.first_time(Said::LaunchSgprs(3)), "its own key");
     }
 
     #[test]
