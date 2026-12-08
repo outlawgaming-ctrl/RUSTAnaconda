@@ -1003,11 +1003,16 @@ uint v_max3_i32(uint a, uint b, uint c) { return uint(max(max(int(a), int(b)), i
 static const uint MULTIPLY_24_BITS = 24u;
 
 // The low 32 bits of the product of the sources' low 24 bits, as
-// unsigned or as signed numbers, plus source 2.
+// unsigned or as signed numbers, plus source 2 (none for v_mul_u32_u24).
 uint v_mad_u32_u24(uint a, uint b, uint c)
 {
     uint low = (1u << MULTIPLY_24_BITS) - 1u;
     return (a & low) * (b & low) + c;
+}
+
+uint v_mul_u32_u24(uint a, uint b)
+{
+    return v_mad_u32_u24(a, b, 0u);
 }
 
 uint v_mad_i32_i24(uint a, uint b, uint c)

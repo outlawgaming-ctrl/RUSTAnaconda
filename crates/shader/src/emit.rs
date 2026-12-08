@@ -1602,7 +1602,8 @@ refused = {number}u;
         let writes_mask = mask_dst.is_some() || writes_exec;
         let fetch = self.source0(at, inst, sources.first()?, &mut compute)?;
         // SDWA's fields (`anaconda_wave::sdwa`), on lane-wise integer
-        // opcodes only: the interpreter refuses it elsewhere.
+        // opcodes and the conversions of an integer to a float only: the
+        // interpreter refuses it elsewhere.
         let sub_dword = SubDword::of(inst, op).ok()?;
         let selects = sub_dword.map_or(String::new(), |sub| {
             let [(a, a_sext), (b, b_sext)] = sub.sources;
@@ -1643,7 +1644,10 @@ refused = {number}u;
             Lanewise::Select => result("lane_bit(mask_in, lane) ? b : a"),
             Lanewise::Float(float) => {
                 let gather = self.float_gather(inst, name, &float, clamps(inst), &c, 0);
-                format!("{gather}if (why == 0u)\n{{\n{}}}\n", result("value"))
+                format!(
+                    "{gather}if (why == 0u)\n{{\n{}}}\n",
+                    result(&placed("value".to_string()))
+                )
             }
             Lanewise::FloatCompare(relations) => format!(
                 "uint why;\nif (float_compare({relations}u, a, b, why))\n{{\nmask |= lane_mask(lane);\n}}\n{}",

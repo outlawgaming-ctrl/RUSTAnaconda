@@ -270,8 +270,9 @@ fn a_compute_entry_without_lds_or_barrier_is_what_it_was() {
     assert_eq!(crate::tests::digest(&all), PINNED_ENTRIES, "{all}");
 }
 
-/// [`a_compute_entry_without_lds_or_barrier_is_what_it_was`]'s digest.
-const PINNED_ENTRIES: u64 = 3_233_267_243_535_210_579;
+/// [`a_compute_entry_without_lds_or_barrier_is_what_it_was`]'s digest,
+/// moved only by the prelude's 24-bit multiply (step 37).
+const PINNED_ENTRIES: u64 = 2_055_670_204_638_256_535;
 
 #[test]
 fn a_group_entry_launches_each_wave_and_runs_them_from_barrier_to_barrier() {

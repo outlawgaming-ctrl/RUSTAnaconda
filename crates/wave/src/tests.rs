@@ -469,6 +469,14 @@ const LANEWISE_CASES: &[LanewiseCase] = &[
         None,
     ),
     (
+        ("v_mul_u32_u24_e64 v1, v0, v2", &[0xd50b0001, 0x00020500]),
+        Some([
+            0x13ffffd8, 0x00000000, 0x00001ef0, 0x00000000, 0x13ffffd8, 0x00000000, 0x00001ef0,
+            0x00000000,
+        ]),
+        None,
+    ),
+    (
         ("v_mad_u32_u24 v1, v0, v2, v0", &[0xd5430001, 0x04020500]),
         Some([
             0x13ffffec, 0x80000000, 0x00001f11, 0xffffffff, 0x13ffffec, 0x80000000, 0x00001f11,
@@ -899,9 +907,10 @@ const SDWA_V2: u32 = 0x8070_60df;
 const SDWA_S0: u32 = 0x1234_80ff;
 const SDWA_OLD: u32 = 0x1234_5678;
 
-/// Lane-wise integer opcodes with SDWA, and v1 in each active lane after,
-/// worked out by hand from the selects.
-const SDWA_CASES: [(Line, u32); 6] = [
+/// Lane-wise integer opcodes and conversions of an integer to a float with
+/// SDWA, and v1 in each active lane after, worked out by hand from the
+/// selects.
+const SDWA_CASES: [(Line, u32); 10] = [
     // 0xd3c4 & v2.
     (
         (
@@ -947,6 +956,38 @@ const SDWA_CASES: [(Line, u32); 6] = [
             &[0x4a0204f9, 0x00811000],
         ),
         0x1234_565f,
+    ),
+    // 0xf1e2 = 61922.0.
+    (
+        (
+            "v_cvt_f32_u32_sdwa v1, v0 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:WORD_1",
+            &[0x7e020cf9, 0x00050600],
+        ),
+        0x4771_e200,
+    ),
+    // 0xfffffff1 read unsigned rounds to 2^32.
+    (
+        (
+            "v_cvt_f32_u32_sdwa v1, sext(v0) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:BYTE_3",
+            &[0x7e020cf9, 0x000b0600],
+        ),
+        0x4f80_0000,
+    ),
+    // 0xfffff1e2 = -3614.0.
+    (
+        (
+            "v_cvt_f32_i32_sdwa v1, sext(v0) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:WORD_1",
+            &[0x7e020af9, 0x000d0600],
+        ),
+        0xc561_e000,
+    ),
+    // 0xf1e2d3c4 rounds to 0x4f71e2d4: its low word over v1's.
+    (
+        (
+            "v_cvt_f32_u32_sdwa v1, v0 dst_sel:WORD_0 dst_unused:UNUSED_PRESERVE src0_sel:DWORD",
+            &[0x7e020cf9, 0x00061400],
+        ),
+        0x1234_e2d4,
     ),
 ];
 
@@ -3054,6 +3095,14 @@ const INTEGER_EDGES: &[(Line, &[EdgeCase])] = &[
         ],
     ),
     (
+        ("v_mul_u32_u24_e32 v1, v0, v2", &[0x16020500]),
+        &[
+            (0xffff_ffff, 0xffff_ffff, 0, 0xfe00_0001),
+            (0x0100_0002, 0x0300_0003, 0, 6),
+            (0x00ff_ffff, 2, 0, 0x01ff_fffe),
+        ],
+    ),
+    (
         ("v_mad_i32_i24 v1, v0, v2, v3", &[0xd5420001, 0x040e0500]),
         &[
             (0xffff_ffff, 0xffff_ffff, 0, 1),
@@ -4381,7 +4430,7 @@ const FMA_VCC_LO: Line = ("v_fma_f32 v1, v0, v2, vcc_lo", &[0xd54b0001, 0x01aa05
 #[test]
 fn float_modifiers_not_applied_are_refused_whatever_the_wave_holds() {
     let dpp = Refusal::Modifier("DPP on an opcode that refuses a value");
-    let cases: [(Line, Refusal); 13] = [
+    let cases: [(Line, Refusal); 15] = [
         (FLOAT_ADD_DPP, dpp),
         // A byte made a float takes no modifier: its clamp, omod, DPP and
         // SDWA forms.
@@ -4412,6 +4461,21 @@ fn float_modifiers_not_applied_are_refused_whatever_the_wave_holds() {
                 &[0x7e0222f9, 0x00060600],
             ),
             Refusal::Modifier("sdwa"),
+        ),
+        // A conversion that takes SDWA still refuses its clamp and omod.
+        (
+            (
+                "v_cvt_f32_u32_sdwa v1, v0 clamp dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD",
+                &[0x7e020cf9, 0x00062600],
+            ),
+            Refusal::Modifier("clamp"),
+        ),
+        (
+            (
+                "v_cvt_f32_u32_sdwa v1, v0 mul:2 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD",
+                &[0x7e020cf9, 0x00064600],
+            ),
+            Refusal::Modifier("omod"),
         ),
         // A third source that names no value is refused before a lane
         // runs.

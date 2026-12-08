@@ -13,9 +13,10 @@ use std::path::{Path, PathBuf};
 
 /// The default of `ANACONDA_DXC_LEAST_BYTES`: an entry of at least this
 /// many bytes of HLSL is compiled by DXC. Every entry measured to compile
-/// with FXC is about 30 times smaller; the one that did not finish is
-/// 3 times larger.
-pub const DXC_LEAST_BYTES: usize = 1 << 20;
+/// with FXC is about 15 times smaller. Compute entries of 0.88 to 0.92 MB
+/// never finished under FXC in 600 s, where DXC compiled each in about
+/// 5.5 s, so the threshold sits below them (§12.4 step 37).
+pub const DXC_LEAST_BYTES: usize = 1 << 19;
 
 /// The switch that names DXC's folder.
 pub const DXC_DIR_SWITCH: &str = "ANACONDA_DXC_DIR";
