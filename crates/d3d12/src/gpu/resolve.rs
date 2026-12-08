@@ -842,6 +842,22 @@ fn regions_refusal(refusal: RegionsRefusal<WritableRegion, RegionRefusal>) -> Re
 /// The dwords a wave may read in a region of `len` bytes, or `None` when
 /// it is over 4 GiB: a 32-bit address names one byte only in a region of
 /// under 4 GiB (`anaconda_wave::memory::widened`).
+/// Where the vertex, pixel and geometry stop slots start in the piece at
+/// `stops` holding `slots` of each, in that order. A stage with no slots
+/// (no pixel entry, §12.4 step 27, or no geometry entry) gets the base:
+/// one past the slots before it may lie past the piece, and a root UAV
+/// must lie inside its buffer. Nothing reads it then.
+fn stage_stops(stops: u64, [vertex, pixel, geometry]: [usize; 3]) -> [u64; 3] {
+    let at = |before: usize, slots: usize| {
+        if slots == 0 {
+            stops
+        } else {
+            stops + before as u64 * DWORD_BYTES
+        }
+    };
+    [stops, at(vertex, pixel), at(vertex + pixel, geometry)]
+}
+
 fn region_dwords(len: u64) -> Option<u32> {
     (len <= 1 << u32::BITS).then_some((len / DWORD_BYTES) as u32)
 }
@@ -1711,8 +1727,7 @@ impl DrawResolver {
                 })
                 .collect(),
         };
-        let [vertex, pixel, geometry] = facts.stop_slots;
-        let slots = vertex + pixel + geometry;
+        let slots = facts.stop_slots.iter().sum();
         let mut inner = self.inner.lock().unwrap();
         // Made before any ring space is taken: it is what can fail.
         let waves = match (work, wave_dwords) {
@@ -1773,8 +1788,8 @@ impl DrawResolver {
         let unwritten = image.is_some_and(|(.., written)| !written);
         // The target replay fills is this draw's first, not the one shown.
         let fill = inner.fill && placeholder && first.is_some_and(|key| inner.filled.insert(key));
-        let stops = inner.stops.address + stops_at;
-        let dword = |n: usize| n as u64 * DWORD_BYTES;
+        let [vertex_stops, pixel_stops, geometry_stops] =
+            stage_stops(inner.stops.address + stops_at, facts.stop_slots);
         // A mesh draw of 0 groups has no pass, so no block: the ring's base
         // stands in, as nothing reads it.
         let launch = launches
@@ -1787,22 +1802,9 @@ impl DrawResolver {
             // first's buffer stands in (a root SRV cannot be null).
             memory1: memory1.unwrap_or(memory),
             launch,
-            vertex_stops: stops,
-            // With no pixel entry the base stands in: one past the vertex
-            // slots may lie past the piece, and a root UAV must lie inside
-            // its buffer.
-            pixel_stops: if pixel == 0 {
-                stops
-            } else {
-                stops + dword(vertex)
-            },
-            // Inside the piece even when there is no geometry entry, which
-            // is the only case nothing reads it.
-            geometry_stops: if geometry == 0 {
-                stops
-            } else {
-                stops + dword(vertex + pixel)
-            },
+            vertex_stops,
+            pixel_stops,
+            geometry_stops,
             approximate: true,
             fetch_assumed: fetched.is_some(),
             interpolation_assumed: facts.interpolates,
@@ -1843,6 +1845,17 @@ impl DrawResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stage_with_no_stop_slots_points_inside_the_piece() {
+        let s = 0x1000;
+        assert_eq!(stage_stops(s, [3, 2, 1]), [s, s + 12, s + 20]);
+        // No pixel entry: its slots and the geometry's would start one
+        // past the vertex slots, past a piece of 3.
+        assert_eq!(stage_stops(s, [3, 0, 0]), [s, s, s]);
+        assert_eq!(stage_stops(s, [3, 0, 1]), [s, s, s + 12]);
+        assert_eq!(stage_stops(s, [3, 2, 0]), [s, s + 12, s]);
+    }
 
     #[test]
     fn each_reached_slot_is_named_by_its_stage_and_reason() {

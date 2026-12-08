@@ -3374,5 +3374,10 @@ compute, and drawn from what the waves exported.
    and every target masked, seen failing without the mask; no depth
    format still refused by name; a launch of one stage with no primitive
    mask), and clippy-clean for a Windows target. The host pipeline with
-   no pixel shader is made only by the WARP test on Windows CI. Not run
-   in the game: the next run tells the mesh draws made and the load time.
+   no pixel shader is made only by the WARP test on Windows CI, and the
+   resolver's stop offsets with no pixel slots (`stage_stops`) only by a
+   unit test there. No test resolves or draws a draw of such a pipeline:
+   its pixel stops at the piece's base, the shown target kept and the
+   placeholder fill of its first target are first met in the game. Not
+   run in the game: the next run tells the mesh draws made and the load
+   time.
