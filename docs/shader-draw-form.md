@@ -4669,3 +4669,114 @@ compute, and drawn from what the waves exported.
     through passed over, made, counted, stopped; with the switch,
     refused `Memory`, counted 0. Written and compiled for Windows, not
     yet run on WARP (CI on Windows runs it); not run in the game.
+
+46. Built, a compute program's dispatches are given up to eight memory
+    regions, by an eight-region entry made only for a program that asks
+    for one. **Why:** a run refused dispatches `Memory` `PastMost`
+    because their programs wanted five or six regions (tables' commits,
+    the view heap's commit and buffer commits, past the three given); a
+    refused dispatch stales what it writes. The first form of this step
+    gave every compute entry eight regions. That about tripled FXC and
+    DXC compile time, in a game run and in Windows CI (the WARP
+    differential test of every writing program went past the job's
+    limit), changed the text of every entry, draw and mesh entries
+    included, and so left every driver cache cold, while most programs
+    need three regions or fewer. **The count:** `COMPUTE_REGIONS_FIRST`
+    is 3 and `COMPUTE_REGIONS` is 8; the count is a parameter of the
+    compute lowering (`lower_compute` and `lower_compute_shared` give
+    three, `lower_compute_wide` eight; `Lowered::memory_regions`).
+    **The default entry:** the text from before this step, byte for
+    byte: the compute entries' pinned digest is back to its old value,
+    and a pin of a whole draw entry and mesh entry was computed with the
+    old sources; prelude.hlsl is split into prelude.hlsl, regions.hlsl
+    and prelude_rest.hlsl, whose concatenation is the old file, and
+    `READ_MEMORY` is a constant again. Its compute root signature is the
+    old one (eleven parameters, 21 dwords), which mesh passes' waves
+    pipelines also use, and its launch block, like a draw's and a mesh
+    pass's, ends after the third header as before. **The wide entry:**
+    one `RWByteAddressBuffer` a region, `memory` and `memory1` at u1 and
+    u2, then `memory2` to `memory7` at u4 to u9, after `stops`
+    (`WRITABLE_MEMORY_REGISTERS`); their `memoryN_load` readers;
+    `region_header`, `region_place` and `region_load`, one expression of
+    a region's number each; `mem_dword` and `mem_place`
+    (regions_wide.hlsl, the only prelude text kept twice) loop over
+    `MEMORY_REGIONS` with `[unroll]`, the last region first, so the
+    first region that gives an address wins; `region_load` reads each
+    region but `n` at index 0, so a compiler that does not fold `n`
+    reads no root view past its region; places `PLACE_REGION3` to
+    `PLACE_REGION7`, and store, merge and atomic branches to every
+    region. Its launch block holds the headers of the regions after the
+    third after `LAUNCH_REGION2`; its root signature appends their UAVs
+    after the shape tables' (`COMPUTE_WRITABLE_MEMORY_ROOTS`, pinned at
+    compile time), 31 of 64 dwords. **On demand:** a dispatch is given
+    at most its entry's regions. Refused `PastMost` at three after the
+    slot survey (`wants_wider`), its line logged once as before, it
+    starts the program's wide entry (`DrawPipelines::widen`): a compile
+    worker lowers it from the dwords the host keeps for the survey and
+    the threads the entry was made for (`compute_entry_wide`), never on
+    the title's thread, compiles it and makes its pipeline, ranked as
+    the default entry and urgent when a mesh draw marked the program.
+    Meanwhile its dispatches that want more are refused
+    `PipelineCompiling`; if it is not made they are refused `Memory`.
+    The wide compile starts only once the default entry is made: a
+    dispatch is refused `PipelineCompiling` for the default entry before
+    its regions are attempted, so a widened program's two compiles run
+    one after the other. Once made, a dispatch is given up to eight
+    regions and runs on the wide entry only when given more than three
+    (`entry_regions`): a dispatch that fits in three keeps the default
+    entry. Without compiles aside (tests) the
+    wide entry is made in line and the dispatch attempted again. The
+    wide state is kept per program, not per text. **No switch and no
+    hatch:** nothing is skipped, forced or approximated that was not
+    before; a refused dispatch is counted as it was. **Cost:** the
+    default entry costs what it did before this step: same text, same
+    bytecode, warm driver caches. The wide entry, over the shader
+    crate's test corpus (821 programs, `compute_waves(64)`), is 76.7 MB
+    of HLSL as default entries and 79.7 MB as wide ones, about 3.6 KB an
+    entry more for any program size, and compiles about three times as long as its default entry; a widened
+    program pays for both compiles, once, on a worker. A wide entry is
+    ranked by its default entry's length and compiler, so at the DXC
+    threshold it may be queued as an FXC job that DXC compiles; one
+    below the threshold goes to FXC, where compile time is worst
+    (sending every wide entry to DXC is decided after the next run's
+    wide compile times). The measure line counts the programs widened
+    (`widened`). Owed from the next run: that count, their wide compile
+    times, and `anaconda-measure` before and after. **Not taken:** a loop over
+    the headers that is not unrolled, with one switch for the load
+    (fewer tests to compile, more run time; a candidate for the wide
+    entry only if its compiles hurt); a UAV array indexed with
+    `NonUniformResourceIndex` (needs shader model 5.1, and the FXC
+    profile is 5.0); sizing the wide entry by the slots a program names
+    (the rows give only an upper bound, and each size is one more shape
+    to prove on WARP).
+
+    Proof: compiled and unit tested (the launch block of three and of
+    eight regions; the default compute text with no region past the
+    third and the wide one declaring and reaching the eighth in reads,
+    places, stores and atomics; the two lowerings agreeing on stops,
+    layout, shape tables and assumptions; `compute_entry_wide` equal to
+    the wide lowering's entry and refusing what it refuses;
+    `wants_wider`; `entry_regions`; `dispatch_regions` giving four to
+    eight regions and refusing a ninth; a corpus program that reads the
+    eighth region and writes it and the first, run by the interpreter;
+    the table-stores program through three slots, its text, its
+    lowering, its slot survey and its stores through each by the
+    interpreter; the measure line's `widened`), every corpus
+    program's draw, mesh and compute text compared with the text before
+    this step and found identical, and clippy-clean for a Windows
+    target. Written for WARP in Windows CI, not run here: the
+    three-region writes on the default and the wide entry and the
+    last-region program on the wide one, each region bound to its own
+    view, compared with the interpreter; a dispatch through the resolver
+    and the replay storing through buffers in three slots, each in its
+    own commit, four regions after the survey, compiled in line: it is
+    refused past three, the program is widened once, and the dispatch is
+    made on the wide entry over the wide root signature; the same
+    compiled aside: refused as compiling at the first dispatch past
+    three after the default entry is made, made once the wide entry is,
+    while a dispatch of the program within three is made on the default
+    entry before and after; and the table with a buffer in each of
+    eight slots, its unread slots passed over by the survey, widening
+    nothing. The first form of these resolver tests stored through one
+    slot, which the survey cut to two regions, so they never widened.
+    Not run in the game.

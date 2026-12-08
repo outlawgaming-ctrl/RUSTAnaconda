@@ -272,6 +272,9 @@ pub struct PipelineCounts {
     /// Of those marks, the ones whose compile a mark started, not a
     /// dispatch or draw.
     pub started_by_mark: u64,
+    /// Compute programs whose wide entry a dispatch asked for, made or
+    /// not (docs/shader-draw-form.md §12.4 step 46).
+    pub widened: usize,
 }
 
 impl fmt::Display for CompileCounts {
@@ -293,7 +296,8 @@ impl fmt::Display for CompileCounts {
             Some(p) => write!(
                 f,
                 "not made {}, compiled again {}, draw driver {}, never queued {} programs \
-                 {} descriptions, marked urgent {} ({} flagged, {} started by a mark)",
+                 {} descriptions, marked urgent {} ({} flagged, {} started by a mark), \
+                 widened {}",
                 p.not_made,
                 p.compiled_again,
                 p.draw_driver,
@@ -301,7 +305,8 @@ impl fmt::Display for CompileCounts {
                 p.never_queued_descriptions,
                 p.marked,
                 p.flagged,
-                p.started_by_mark
+                p.started_by_mark,
+                p.widened
             ),
             None => write!(f, "pipelines busy"),
         }
@@ -511,6 +516,12 @@ pub struct ComputeProgram {
     pub shape_image: Vec<u32>,
     /// The rows at the start of `shape_image`; 0 when it is empty.
     pub shape_rows: usize,
+    /// The threads of a group, all in x: what `hlsl` was made for, and
+    /// what the host makes the program's wide entry for when a dispatch
+    /// wants more regions than `hlsl` has
+    /// (`anaconda_shader::container::compute_entry_wide`,
+    /// docs/shader-draw-form.md §12.4 step 46).
+    pub threads: usize,
     /// Whether the owner named it for evidence (`ANACONDA_DUMP_COMPUTE`):
     /// its first dispatch the host takes logs what its tables want
     /// (docs/shader-draw-form.md §12.4 step 41).
@@ -746,6 +757,7 @@ mod tests {
                     marked: 9,
                     flagged: 7,
                     started_by_mark: 6,
+                    widened: 2,
                 }),
             },
             key_bytes: Some(KeyBytes {
@@ -764,7 +776,7 @@ mod tests {
              longest 100000 ms, idle 5 totalling 7 ms, longest 7 ms, 3 busy (longest \
              60000 ms), not made 4, compiled again 1, draw driver 8 totalling 300 ms, \
              longest 300 ms, never queued 17 programs 5 descriptions, marked urgent 9 (7 flagged, \
-             6 started by a mark), key bytes compiled 100 made 60 aside 7"
+             6 started by a mark), widened 2, key bytes compiled 100 made 60 aside 7"
         );
         counters.list_splits = None;
         counters.written = None;

@@ -25,9 +25,10 @@ use super::draw::{
 use super::mesh::{meshlets, triangles};
 use super::turn;
 use crate::corpus::compute::{
-    HEAP_LOADS, HEAP_LOADS_HEAP_SGPR, HEAP_LOADS_INDEX, HEAP_LOADS_INDEX_SGPR,
-    HEAP_LOADS_TABLE_SGPR, HEAP_LOADS_USER_SGPRS, TABLE_STORES, TABLE_STORES_CONSTANT_SGPR,
-    TABLE_STORES_RECORD, TABLE_STORES_TABLE_SGPR, TABLE_STORES_USER_SGPRS,
+    table_stores_through, HEAP_LOADS, HEAP_LOADS_HEAP_SGPR, HEAP_LOADS_INDEX,
+    HEAP_LOADS_INDEX_SGPR, HEAP_LOADS_TABLE_SGPR, HEAP_LOADS_USER_SGPRS, TABLE_STORES,
+    TABLE_STORES_CONSTANT_SGPR, TABLE_STORES_RECORD, TABLE_STORES_TABLE_SGPR,
+    TABLE_STORES_USER_SGPRS,
 };
 use crate::corpus::mesh::{self, FIRST_GROUP, GROUPS, MESH_GROUP};
 use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT, VERTEX_FROM_SGPRS};
@@ -56,7 +57,7 @@ use anaconda_pipeline::{OPAQUE, TOPOLOGY_TRIANGLE};
 use anaconda_shader::{
     assembly, draw_stop_names, lower, lower_compute, lower_compute_shared, lower_lane,
     lower_lane_fetching, mesh_stop_names, ColourTarget, Launch, Linkage, Lowered, PixelLaunch,
-    STATIC_SHAPE_BYTES,
+    COMPUTE_REGIONS, STATIC_SHAPE_BYTES,
 };
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::export::ColourFormat;
@@ -473,7 +474,13 @@ impl Title {
         listed: BTreeSet<usize>,
         fill: impl FnOnce(&mut [u32]),
     ) -> Title {
-        Title::of_rule(gpu, described, listed, false, fill)
+        Title::of_heaps(
+            TitleHeaps::new(gpu.device().clone()),
+            gpu,
+            described,
+            listed,
+            fill,
+        )
     }
 
     /// As [`Title::of`], with the old rule for indirect arguments past
@@ -486,14 +493,37 @@ impl Title {
         old_rule: bool,
         fill: impl FnOnce(&mut [u32]),
     ) -> Title {
+        let heaps = TitleHeaps::new(gpu.device().clone()).with_unknown_stales_arguments(old_rule);
+        Title::of_heaps(heaps, gpu, described, listed, fill)
+    }
+
+    /// As [`Title::of`], its pipelines' entries compiled aside, as the run
+    /// compiles them ([`TitleHeaps::with_compiles_aside`]).
+    fn of_aside(
+        gpu: &Arc<GpuContext>,
+        described: impl Descriptions + 'static,
+        listed: BTreeSet<usize>,
+        fill: impl FnOnce(&mut [u32]),
+    ) -> Title {
+        let heaps = TitleHeaps::new(gpu.device().clone()).with_compiles_aside();
+        Title::of_heaps(heaps, gpu, described, listed, fill)
+    }
+
+    /// As [`Title::of`], over `heaps`.
+    fn of_heaps(
+        heaps: TitleHeaps,
+        gpu: &Arc<GpuContext>,
+        described: impl Descriptions + 'static,
+        listed: BTreeSet<usize>,
+        fill: impl FnOnce(&mut [u32]),
+    ) -> Title {
         // SAFETY: a fresh allocation, released in `drop`.
         let host =
             unsafe { VirtualAlloc(None, HOST_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
         assert!(!host.is_null());
         // SAFETY: the allocation is HOST_BYTES long, and not yet shared.
         fill(unsafe { std::slice::from_raw_parts_mut(host.cast::<u32>(), HOST_BYTES / 4) });
-        let heaps = TitleHeaps::new(gpu.device().clone())
-            .with_unknown_stales_arguments(old_rule)
+        let heaps = heaps
             .with_draw_resolve(gpu.clone(), Arc::new(described), listed)
             .unwrap();
         heaps.commit(host as u64, HOST_BYTES as u64).unwrap();
@@ -1031,6 +1061,7 @@ fn counts_of(program: &[u32], lowered: &Lowered, threads: usize) -> Counts {
         stop_names: draw_stop_names(lowered.stops()),
         shape_image: lowered.shape_image().0.to_vec(),
         shape_rows: lowered.shape_image().1,
+        threads,
         dumped: false,
     })
 }
@@ -1702,11 +1733,18 @@ impl Allocation {
             )
         };
         assert!(!host.is_null());
-        // SAFETY: the allocation is ALLOCATION_BYTES long, and not yet
-        // shared.
-        unsafe { std::slice::from_raw_parts_mut(host.cast::<u32>(), ALLOCATION_BYTES / 4) }
+        let allocation = Allocation(host);
+        allocation.fill(fill);
+        allocation
+    }
+
+    /// Sets each dword to `fill`, while no list the replayer has not
+    /// finished with uses it.
+    fn fill(&self, fill: u32) {
+        // SAFETY: the allocation is ALLOCATION_BYTES long, and the
+        // replayer has waited for its lists before `execute` returns.
+        unsafe { std::slice::from_raw_parts_mut(self.0.cast::<u32>(), ALLOCATION_BYTES / 4) }
             .fill(fill);
-        Allocation(host)
     }
 
     fn address(&self) -> u64 {
@@ -1738,6 +1776,22 @@ fn dwords_at(address: u64, bytes: usize) -> Vec<u32> {
 /// [`TABLE_STORES`]' entry as program 0, its launch map a table at s4 and
 /// one root constant at s5, its rows naming table 0's `slots`.
 fn stores(slots: Vec<(u8, u16)>) -> Counts {
+    table_stores(TABLE_STORES, slots)
+}
+
+/// As [`stores`], with the program storing through the buffer descriptor
+/// in each of table slots `read` in turn ([`table_stores_through`]).
+fn stores_through(read: &[u16], slots: Vec<(u8, u16)>) -> Counts {
+    let offsets: Vec<u32> = read
+        .iter()
+        .map(|&slot| u32::from(slot) * DESCRIPTOR_BYTES as u32)
+        .collect();
+    table_stores(&table_stores_through(&offsets), slots)
+}
+
+/// `program`, of [`TABLE_STORES`]' launch, as program 0: a table at s4
+/// and one root constant at s5, its rows naming table 0's `slots`.
+fn table_stores(program: &[u32], slots: Vec<(u8, u16)>) -> Counts {
     let launch = StageMap {
         user_sgprs: TABLE_STORES_USER_SGPRS,
         sources: vec![
@@ -1754,7 +1808,7 @@ fn stores(slots: Vec<(u8, u16)>) -> Counts {
             },
         ],
     };
-    lowered_program(TABLE_STORES, launch, slots)
+    lowered_program(program, launch, slots)
 }
 
 /// `program`'s entry as program 0, with its launch map and its rows
@@ -1771,6 +1825,7 @@ fn lowered_program(program: &[u32], launch: StageMap, slots: Vec<(u8, u16)>) -> 
         stop_names: draw_stop_names(lowered.stops()),
         shape_image: lowered.shape_image().0.to_vec(),
         shape_rows: lowered.shape_image().1,
+        threads: GROUP_THREADS,
         dumped: false,
     })
 }
@@ -2156,25 +2211,16 @@ fn a_slot_in_no_held_commit_above_4_gib_is_passed_over_or_refused_by_the_switch(
 /// What this proves: a named slot that holds a free-list link, not a view
 /// record, is a buffer of no records (§12.4 step 40): the dispatch is made,
 /// its stores through that slot are dropped as out of range, and the
-/// buffer in the next slot is unchanged; records in two more regions at
-/// slots the program never reads a buffer from (the slot survey, made at
-/// the first refusal they cause, §12.4 step 26) are passed over, so the
-/// dispatch is made and those buffers are unchanged. A buffer past the
-/// regions the launch block holds is refused headless
-/// (`anaconda_memory::list::resolve` tests, `PastMost`).
+/// buffer in the next slot is unchanged.
 #[test]
-fn a_link_is_a_buffer_of_no_bytes_and_slots_never_read_as_buffers_are_passed_over() {
+fn a_link_is_a_buffer_of_no_bytes() {
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
     let gpu = Arc::new(gpu);
     // Made first, so freed after the heaps.
-    let (first, second, third) = (
-        Allocation::of(STORE_PATTERN),
-        Allocation::of(STORE_PATTERN),
-        Allocation::of(STORE_PATTERN),
-    );
+    let first = Allocation::of(STORE_PATTERN);
     let title = Title::of(
         &gpu,
         stores(vec![(0, 0), (0, 1), (0, 2)]),
@@ -2182,8 +2228,6 @@ fn a_link_is_a_buffer_of_no_bytes_and_slots_never_read_as_buffers_are_passed_ove
         |dwords| dwords.fill(UNTOUCHED),
     );
     first.commit(title.heaps());
-    second.commit(title.heaps());
-    third.commit(title.heaps());
     let table = title.host as u64 + STORE_TABLE_AT as u64;
     // A free-list link, as the title leaves a descriptor no view filled.
     let mut link = [0u8; DESCRIPTOR_BYTES];
@@ -2200,23 +2244,226 @@ fn a_link_is_a_buffer_of_no_bytes_and_slots_never_read_as_buffers_are_passed_ove
     );
     let untouched = vec![STORE_PATTERN; STORE_BYTES / 4];
     assert!(dwords_at(first.address(), STORE_BYTES) == untouched);
-    // Three records in three regions past the table's; the program reads a
-    // buffer from slot 0 only.
-    write_table(
-        table,
-        &[
-            store_record(first.address()),
-            store_record(second.address()),
-            store_record(third.address()),
-        ],
-    );
+}
+
+/// What this proves: records in more regions than a dispatch is given, at
+/// slots the program never reads a buffer from, are passed over (the slot
+/// survey, made at the first refusal they cause, §12.4 step 26): the table
+/// and a buffer in each of [`COMPUTE_REGIONS`] slots are one region too
+/// many (`Refused::Regions`), the program reads a buffer from slot 0 only,
+/// so the dispatch is made with two on the default entry, the program
+/// not widened (§12.4 step 46), writes slot 0's buffer and leaves the
+/// others unchanged. A buffer past the regions the launch block holds is
+/// refused headless (`anaconda_memory::list::resolve` tests, `PastMost`).
+#[test]
+fn slots_never_read_as_buffers_are_passed_over_past_the_most_regions() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let buffers: Vec<Allocation> = (0..COMPUTE_REGIONS)
+        .map(|_| Allocation::of(STORE_PATTERN))
+        .collect();
+    let slots = (0..COMPUTE_REGIONS as u16).map(|slot| (0, slot)).collect();
+    let title = Title::of(&gpu, stores(slots), BTreeSet::new(), |dwords| {
+        dwords.fill(UNTOUCHED);
+    });
+    for buffer in &buffers {
+        buffer.commit(title.heaps());
+    }
+    let table = title.host as u64 + STORE_TABLE_AT as u64;
+    let records: Vec<_> = buffers.iter().map(|b| store_record(b.address())).collect();
+    write_table(table, &records);
     let executed = title.execute(&store_list(table));
     assert_eq!(executed.dispatches_made, 1, "{executed:?}");
+    assert_eq!(widened(&title), 0, "two regions after the survey");
     assert_eq!(
         executed.dispatches_refused.of(Unresolved::Memory),
         0,
         "{executed:?}"
     );
-    assert!(dwords_at(second.address(), STORE_BYTES) == untouched);
-    assert!(dwords_at(third.address(), STORE_BYTES) == untouched);
+    assert_stored(&dwords_at(buffers[0].address(), STORE_BYTES));
+    let untouched = vec![STORE_PATTERN; STORE_BYTES / 4];
+    for buffer in &buffers[1..] {
+        assert!(dwords_at(buffer.address(), STORE_BYTES) == untouched);
+    }
+}
+
+/// The table slots the wide resolver tests' program stores through: one
+/// buffer region each, so with the table's region one past the default
+/// entry's three after the slot survey passes over the slots before
+/// them.
+const WIDE_READ: [u16; 3] = [
+    COMPUTE_REGIONS as u16 - 4,
+    COMPUTE_REGIONS as u16 - 3,
+    COMPUTE_REGIONS as u16 - 2,
+];
+
+/// The compute programs whose wide entry a dispatch asked for so far.
+fn widened(title: &Title) -> usize {
+    let counters = title.heaps().counters().expect("the host's counters");
+    counters
+        .compile
+        .pipelines
+        .expect("the pipelines' counts")
+        .widened
+}
+
+/// That every buffer of `buffers`, one a table slot from 0, in a slot of
+/// [`WIDE_READ`] was stored and every other is unchanged.
+fn assert_stored_through_wide_read(buffers: &[Allocation]) {
+    let untouched = vec![STORE_PATTERN; STORE_BYTES / 4];
+    for (slot, buffer) in buffers.iter().enumerate() {
+        let dwords = dwords_at(buffer.address(), STORE_BYTES);
+        if WIDE_READ.contains(&(slot as u16)) {
+            assert_stored(&dwords);
+        } else {
+            assert!(dwords == untouched, "slot {slot}");
+        }
+    }
+}
+
+/// What this proves (§12.4 step 46), compiled in line: a dispatch whose
+/// program stores through the buffers in table slots [`WIDE_READ`], each
+/// in a commit of its own, wants four regions after the slot survey
+/// passes over the other slots: it is refused `PastMost` at the default
+/// entry's three, its program is widened (counted once), and the
+/// dispatch is given its regions again, bound over the wide root
+/// signature, and made once: every read buffer is stored, through a
+/// region past the third, and the others are unchanged.
+#[test]
+fn a_dispatch_writes_a_buffer_in_its_last_region() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let buffers: Vec<Allocation> = (1..COMPUTE_REGIONS)
+        .map(|_| Allocation::of(STORE_PATTERN))
+        .collect();
+    let slots = (0..buffers.len() as u16).map(|slot| (0, slot)).collect();
+    let title = Title::of(
+        &gpu,
+        stores_through(&WIDE_READ, slots),
+        BTreeSet::new(),
+        |dwords| {
+            dwords.fill(UNTOUCHED);
+        },
+    );
+    for buffer in &buffers {
+        buffer.commit(title.heaps());
+    }
+    let table = title.host as u64 + STORE_TABLE_AT as u64;
+    let records: Vec<_> = buffers.iter().map(|b| store_record(b.address())).collect();
+    write_table(table, &records);
+    assert_eq!(widened(&title), 0);
+    let executed = title.execute(&store_list(table));
+    assert_eq!(
+        executed,
+        Executed {
+            dispatches_made: 1,
+            ..Executed::default()
+        }
+    );
+    assert_eq!(widened(&title), 1);
+    assert_stored_through_wide_read(&buffers);
+}
+
+/// Where [`a_dispatch_past_three_regions_waits_for_the_wide_entry_while_one_within_runs`]
+/// keeps its second table: past the first's slots, in the same region.
+const NARROW_TABLE_AT: usize = STORE_TABLE_AT + 0x1000;
+
+/// What this proves (§12.4 step 46), compiled aside as the run compiles:
+/// a dispatch of a program whose buffers fit in three regions is made on
+/// its default entry; the first dispatch of the same program wanting
+/// four regions after the survey, once that entry is made, starts the
+/// wide entry and is refused as compiling, made nothing, and the
+/// dispatches after are refused so until the wide entry is made on a
+/// compile worker. Then it stores through every read buffer and leaves
+/// the others unchanged, the program counted widened once, and a
+/// dispatch that fits in three regions is still made, on the default
+/// entry, with the wide one made.
+#[test]
+fn a_dispatch_past_three_regions_waits_for_the_wide_entry_while_one_within_runs() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let buffers: Vec<Allocation> = (1..COMPUTE_REGIONS)
+        .map(|_| Allocation::of(STORE_PATTERN))
+        .collect();
+    let near = Allocation::of(STORE_PATTERN);
+    let slots = (0..buffers.len() as u16).map(|slot| (0, slot)).collect();
+    let title = Title::of_aside(
+        &gpu,
+        stores_through(&WIDE_READ, slots),
+        BTreeSet::new(),
+        |dwords| dwords.fill(UNTOUCHED),
+    );
+    for buffer in buffers.iter().chain([&near]) {
+        buffer.commit(title.heaps());
+    }
+    let wide = title.host as u64 + STORE_TABLE_AT as u64;
+    let records: Vec<_> = buffers.iter().map(|b| store_record(b.address())).collect();
+    write_table(wide, &records);
+    // Every slot names the one buffer: the table's region and its own.
+    let narrow = title.host as u64 + NARROW_TABLE_AT as u64;
+    write_table(narrow, &vec![store_record(near.address()); buffers.len()]);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let made_when_compiled = |table| loop {
+        let executed = title.execute(&store_list(table));
+        let compiling = executed
+            .dispatches_refused
+            .of(Unresolved::PipelineCompiling);
+        if executed.dispatches_made == 1 || compiling == 0 || std::time::Instant::now() >= until {
+            break executed;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    // The first dispatch starts the default entry compiling, refused
+    // before its regions are asked for.
+    let first = title.execute(&store_list(wide));
+    assert_eq!(first.dispatches_made, 0, "{first:?}");
+    let within = made_when_compiled(narrow);
+    assert_eq!(within.dispatches_made, 1, "{within:?}");
+    assert_stored(&dwords_at(near.address(), STORE_BYTES));
+    let untouched = vec![STORE_PATTERN; STORE_BYTES / 4];
+    for buffer in &buffers {
+        assert!(dwords_at(buffer.address(), STORE_BYTES) == untouched);
+    }
+    assert_eq!(widened(&title), 0, "a dispatch within three widens nothing");
+    // The default entry is made: this dispatch starts the wide one.
+    let started = title.execute(&store_list(wide));
+    assert_eq!(started.dispatches_made, 0, "{started:?}");
+    assert_eq!(
+        started.dispatches_refused.of(Unresolved::PipelineCompiling),
+        1,
+        "{started:?}"
+    );
+    assert_eq!(widened(&title), 1);
+    let past = made_when_compiled(wide);
+    assert_eq!(past.dispatches_made, 1, "{past:?}");
+    assert_eq!(
+        past.dispatches_refused.of(Unresolved::Memory),
+        0,
+        "{past:?}"
+    );
+    assert_stored_through_wide_read(&buffers);
+    // With the wide entry made, a dispatch within three keeps the default.
+    near.fill(STORE_PATTERN);
+    let again = title.execute(&store_list(narrow));
+    assert_eq!(
+        again,
+        Executed {
+            dispatches_made: 1,
+            ..Executed::default()
+        }
+    );
+    assert_stored(&dwords_at(near.address(), STORE_BYTES));
+    assert_eq!(widened(&title), 1);
 }

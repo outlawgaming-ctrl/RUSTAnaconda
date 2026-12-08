@@ -15,6 +15,7 @@ use anaconda_d3d12::gpu::dxc;
 use anaconda_d3d12::shader_compiler::{is_signed, DXCOMPILER};
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::{require_dxc, require_gpu};
+use anaconda_shader::COMPUTE_REGIONS_FIRST;
 use windows::core::HSTRING;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
@@ -40,7 +41,7 @@ fn dxc_is_loaded_at_first_use_and_its_entry_becomes_a_warp_compute_pipeline() {
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-    let root = compute_root_signature(gpu.device()).unwrap();
+    let root = compute_root_signature(gpu.device(), COMPUTE_REGIONS_FIRST).unwrap();
     compute_pipeline(gpu.device(), &root, &code).unwrap();
     let e = dxc.compile(WRONG, "main", "cs_6_0").unwrap_err();
     assert!(e.contains("undeclared_name"), "{e}");

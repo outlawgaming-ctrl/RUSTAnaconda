@@ -56,8 +56,9 @@ pub enum RegionRefusal {
     /// The region is over 4 GiB.
     Over4GiB(Span),
     /// A named buffer lies in none of the regions given, which are
-    /// already the most the launch block holds
-    /// (`anaconda_shader::COMPUTE_REGIONS`).
+    /// already the most the program's entry holds: three
+    /// (`anaconda_shader::COMPUTE_REGIONS_FIRST`) until its wide entry is
+    /// made, then `anaconda_shader::COMPUTE_REGIONS`.
     PastMost {
         /// The buffer, its root table and slot.
         buffer: Span,

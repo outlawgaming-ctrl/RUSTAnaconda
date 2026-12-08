@@ -494,6 +494,29 @@ pub fn named_view_heap(map: &StageMap, dispatch: &ComputeDispatch<'_>) -> Option
     dispatch.view_heap.filter(|_| names)
 }
 
+/// Whether a dispatch refused `refusal` by [`dispatch_regions`] given at
+/// most `most` regions would be given more by an entry of `widest`: only
+/// a buffer past the most ([`RegionsRefusal::PastMost`]) while `most` is
+/// below `widest`. Every other refusal is the same whatever the count. A
+/// compute program's entry has three regions until such a dispatch asks
+/// for its wide one (docs/shader-draw-form.md §12.4 step 46).
+pub fn wants_wider<R, E>(refusal: &RegionsRefusal<R, E>, most: usize, widest: usize) -> bool {
+    matches!(refusal, RegionsRefusal::PastMost { .. }) && most < widest
+}
+
+/// The regions of the entry a dispatch `given` regions runs on: `widest`,
+/// the wide entry's, only when it is made (`wide_made`) and the dispatch
+/// was given more than `first`, the default entry's; `first` otherwise,
+/// so a dispatch that fits in the default entry keeps it once the wide
+/// one is made (docs/shader-draw-form.md §12.4 step 46).
+pub fn entry_regions(given: usize, wide_made: bool, first: usize, widest: usize) -> usize {
+    if wide_made && given > first {
+        widest
+    } else {
+        first
+    }
+}
+
 /// The memory regions a dispatch's waves are given (compute replay plan
 /// D), at most `most`: `given`, the region of the table the launch
 /// names and the view heap's when it has one ([`heap_region`]), then,
@@ -2875,6 +2898,96 @@ mod tests {
         // One fewer region allowed refuses the third.
         let fewer = dispatch_regions(table_given(REGIONS[0]), &buffers, MOST - 1, open, span);
         assert!(matches!(fewer, Err(RegionsRefusal::PastMost { buffer, .. }) if buffer.slot == 2));
+    }
+
+    /// The regions a compute program's waves are given
+    /// (`anaconda_shader::COMPUTE_REGIONS`, which the d3d12 resolver passes
+    /// as `most`; this crate does not depend on that one).
+    const COMPUTE_MOST: usize = 8;
+
+    /// Made-up region `n` as `(base, bytes)`, in its own 4 GiB span.
+    fn far_region(n: u64) -> (u64, u64) {
+        ((n + 1) << u32::BITS, 0x1000)
+    }
+
+    #[test]
+    fn only_a_buffer_past_fewer_than_the_widest_regions_wants_a_wider_entry() {
+        let buffer = slot_buffer(3, 0x40);
+        let past = RegionsRefusal::<u8, ()>::PastMost {
+            buffer,
+            regions: vec![0, 1, 2],
+        };
+        assert!(wants_wider(&past, 3, COMPUTE_MOST));
+        assert!(
+            !wants_wider(&past, COMPUTE_MOST, COMPUTE_MOST),
+            "the widest"
+        );
+        for other in [
+            RegionsRefusal::Open(()),
+            RegionsRefusal::Straddles { buffer, region: 1 },
+            RegionsRefusal::BufferShadowed { buffer, region: 0 },
+        ] {
+            assert!(!wants_wider(&other, 3, COMPUTE_MOST));
+        }
+    }
+
+    #[test]
+    fn only_a_dispatch_past_the_first_regions_runs_on_a_made_wide_entry() {
+        const FIRST: usize = 3;
+        for given in 1..=FIRST {
+            assert_eq!(entry_regions(given, true, FIRST, COMPUTE_MOST), FIRST);
+            assert_eq!(entry_regions(given, false, FIRST, COMPUTE_MOST), FIRST);
+        }
+        for given in FIRST + 1..=COMPUTE_MOST {
+            assert_eq!(
+                entry_regions(given, true, FIRST, COMPUTE_MOST),
+                COMPUTE_MOST
+            );
+            // Not made: only a dispatch given at most the first is made.
+            assert_eq!(entry_regions(given, false, FIRST, COMPUTE_MOST), FIRST);
+        }
+    }
+
+    #[test]
+    fn a_dispatch_is_given_up_to_eight_regions_and_a_ninth_is_refused() {
+        let open = |address: u64| Ok::<_, String>(far_region((address >> u32::BITS) - 1));
+        let buffers: Vec<_> = (1..COMPUTE_MOST as u16)
+            .map(|n| slot_buffer(n, far_region(u64::from(n)).0 + 0x100))
+            .collect();
+        // The table's region and one a buffer, each count from four to eight.
+        for count in 4..=COMPUTE_MOST {
+            let given = dispatch_regions(
+                table_given(far_region(0)),
+                &buffers[..count - 1],
+                COMPUTE_MOST,
+                open,
+                span,
+            )
+            .unwrap();
+            let regions: Vec<_> = given.iter().map(|g| g.region).collect();
+            let want: Vec<_> = (0..count as u64).map(far_region).collect();
+            assert_eq!(regions, want, "{count} regions, in order");
+            assert_eq!(
+                given[count - 1].opened_for,
+                OpenedFor::Buffer(buffers[count - 2])
+            );
+        }
+        // A ninth region is past the most: refused naming its buffer.
+        let ninth = slot_buffer(COMPUTE_MOST as u16, far_region(COMPUTE_MOST as u64).0);
+        let all: Vec<_> = buffers.iter().copied().chain([ninth]).collect();
+        match dispatch_regions(table_given(far_region(0)), &all, COMPUTE_MOST, open, span) {
+            Err(RegionsRefusal::PastMost { buffer, regions }) => {
+                assert_eq!(buffer, ninth);
+                let want: Vec<_> = (0..COMPUTE_MOST as u64).map(far_region).collect();
+                assert_eq!(regions, want);
+            }
+            other => panic!("{other:?}"),
+        }
+        // A ninth buffer that an earlier region holds opens none.
+        let held = slot_buffer(COMPUTE_MOST as u16, far_region(7).0 + 0x200);
+        let all: Vec<_> = buffers.iter().copied().chain([held]).collect();
+        let given = dispatch_regions(table_given(far_region(0)), &all, COMPUTE_MOST, open, span);
+        assert_eq!(given.map(|g| g.len()), Ok(COMPUTE_MOST));
     }
 
     #[test]

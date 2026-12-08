@@ -1571,7 +1571,22 @@ fn a_group_shared_program_of_one_or_more_waves_gets_its_group_entry() {
         assert_eq!(made.waves_a_group, waves, "{threads} threads");
         assert!(made.lds_assumed);
         assert!(made.hlsl.contains("groupshared uint lds[LDS_DWORDS];"));
+        // Its wide entry, made from what the entry keeps (§12.4 step 46).
+        assert_eq!(made.threads, threads as usize);
+        let wide = crate::lower_compute_wide(&program, REPORT_STEP_LIMIT);
+        assert_eq!(
+            compute_entry_wide(&made.program, made.threads),
+            Ok(wide.compute_waves(threads as usize).unwrap())
+        );
     }
+    // A wide entry for more threads than an entry runs together is
+    // refused as compute_waves refuses it.
+    let wide = crate::lower_compute_wide(&program, REPORT_STEP_LIMIT);
+    let refused = wide.compute_waves(257).unwrap_err();
+    assert_eq!(
+        compute_entry_wide(&program, 257),
+        Err(format!("not made: {refused}"))
+    );
     // A barrier alone shares the group but assumes no LDS size.
     let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
     let made = compute_entry(&compute_container(&[BARRIER, ENDPGM], &one_wave)).unwrap();

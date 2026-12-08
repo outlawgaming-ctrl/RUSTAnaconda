@@ -219,18 +219,39 @@ pub(crate) const LAUNCH_GROUP_SGPR: usize = LAUNCH_FIRST_GROUP + 1;
 /// which holds the buffers its table slots name that neither of the
 /// first two holds. All zero for a draw or a mesh pass, which are given
 /// two regions, and for a dispatch given fewer than three. After the
-/// group's SGPR, so the offsets before it did not move.
+/// group's SGPR, so the offsets before it did not move. The block of a
+/// wide compute entry ([`COMPUTE_REGIONS`]) goes on with the header of
+/// each region after the third, in order ([`launch_region`]).
 pub(crate) const LAUNCH_REGION2: usize = LAUNCH_GROUP_SGPR + 1;
 /// Where the rest of the tail starts: the given bits of the program's
 /// scalar-load sites, one bit a site and 32 to a dword, then each site's
 /// dwords in site order (shader resources plan D1). No program has sites
-/// yet, so today the block ends here.
+/// yet, so today the block ends here; a wide compute entry's block ends
+/// after its last region's header, where its sites would start.
 pub(crate) const LAUNCH_SITES: usize = LAUNCH_REGION2 + REGION_DWORDS;
 
-/// The memory regions a compute program's waves are given: `memory`,
-/// `memory1` and `memory2` ([`Layout::compute_launch`]). A draw and a
-/// mesh pass are given the first two.
-pub const COMPUTE_REGIONS: usize = 3;
+/// The memory regions a compute program's waves are given at most:
+/// `memory` to `memory7`, by its wide entry
+/// ([`lower_compute_wide`](crate::lower_compute_wide)), made only for a
+/// program whose dispatch wants more than [`COMPUTE_REGIONS_FIRST`]. A
+/// draw and a mesh pass are given the first two.
+pub const COMPUTE_REGIONS: usize = 8;
+/// The memory regions a compute program's entry is given until a
+/// dispatch of it wants more ([`Layout::compute_launch`]): `memory`,
+/// `memory1` and `memory2`.
+pub const COMPUTE_REGIONS_FIRST: usize = 3;
+
+/// Where region `n`'s header ([`REGION_DWORDS`] long) starts in the
+/// launch block: [`LAUNCH_REGION`], [`LAUNCH_REGION1`], then the third and
+/// each after it in order from [`LAUNCH_REGION2`]. For `n` the count of a
+/// compute entry's regions, where its block ends.
+pub(crate) const fn launch_region(n: usize) -> usize {
+    match n {
+        0 => LAUNCH_REGION,
+        1 => LAUNCH_REGION1,
+        n => LAUNCH_REGION2 + (n - 2) * REGION_DWORDS,
+    }
+}
 
 /// The memory region a draw or dispatch reads as `memory` (t0): what the
 /// launch block's tail says of it. The binding itself holds the region's
@@ -315,13 +336,14 @@ pub fn mesh_pass_launch(
 
 /// The launch block of one pass of a replayed compute dispatch (compute
 /// replay plan C4) whose first group is `first_group`: each `(sgpr,
-/// value)` of `sgprs`, every other register 0, the `regions`, and the
-/// group's SGPR `group_sgpr`, as [`Layout::compute_launch`] makes it.
+/// value)` of `sgprs`, every other register 0, the `regions` (as many as
+/// its entry's), and the group's SGPR `group_sgpr`, as
+/// [`Layout::compute_launch`] makes it.
 ///
-/// Panics when an SGPR is past the file.
+/// Panics when an SGPR is past the file, or as that does.
 pub fn compute_pass_launch(
     sgprs: &[(u8, u32)],
-    regions: [Region; COMPUTE_REGIONS],
+    regions: &[Region],
     first_group: u32,
     group_sgpr: u8,
 ) -> Vec<u32> {
@@ -627,15 +649,20 @@ impl Layout {
     /// [`launch`](Layout::launch)'s for the first two of `regions`, with
     /// no vertex buffer and no image, `first_group` at
     /// [`LAUNCH_FIRST_GROUP`], `group_sgpr` at [`LAUNCH_GROUP_SGPR`] and
-    /// the third region's header at [`LAUNCH_REGION2`]. Its head is what
+    /// the third region's header and each after it from
+    /// [`LAUNCH_REGION2`] ([`launch_region`]). `regions` are as many as the
+    /// entry's ([`COMPUTE_REGIONS_FIRST`], or [`COMPUTE_REGIONS`] for a
+    /// wide one), [`Region::NONE`] for each not given: with three the
+    /// block is as long as [`launch`](Layout::launch)'s. Its head is what
     /// every wave of the pass is launched with before its numbers are set
     /// (`anaconda_wave::compute::launch`).
     ///
-    /// Panics when `group_sgpr` is not an SGPR, as that launch does.
+    /// Panics when `group_sgpr` is not an SGPR, as that launch does, or
+    /// `regions` are neither count.
     pub fn compute_launch(
         &self,
         wave: &Wave64,
-        regions: [Region; COMPUTE_REGIONS],
+        regions: &[Region],
         first_group: u32,
         group_sgpr: u8,
     ) -> Vec<u32> {
@@ -643,11 +670,19 @@ impl Layout {
             usize::from(group_sgpr) < SGPRS,
             "s{group_sgpr} is not an SGPR"
         );
-        let [region, region1, region2] = regions;
-        let mut block = self.launch(wave, [region, region1], None, None);
+        assert!(
+            [COMPUTE_REGIONS_FIRST, COMPUTE_REGIONS].contains(&regions.len()),
+            "{} regions: an entry has {COMPUTE_REGIONS_FIRST} or {COMPUTE_REGIONS}",
+            regions.len()
+        );
+        let mut block = self.launch(wave, [regions[0], regions[1]], None, None);
         block[LAUNCH_FIRST_GROUP] = first_group;
         block[LAUNCH_GROUP_SGPR] = group_sgpr.into();
-        block[LAUNCH_REGION2..LAUNCH_SITES].copy_from_slice(&region2.header());
+        block.truncate(LAUNCH_REGION2);
+        for region in &regions[2..] {
+            block.extend(region.header());
+        }
+        debug_assert_eq!(block.len(), launch_region(regions.len()), "no sites yet");
         block
     }
 
@@ -999,15 +1034,71 @@ mod tests {
             [0; REGION_DWORDS],
             "a draw has no third region"
         );
-        // A compute pass's third region's header, after the group's SGPR.
+        // A compute pass's third region's header, after the group's SGPR:
+        // a three-region entry's block is a draw's long.
         let third = Region {
             base: 0x3_4040_0000,
             dwords: 0x20,
         };
-        let compute = layout.compute_launch(&wave, [region, second, third], 9, 12);
+        let compute = layout.compute_launch(&wave, &[region, second, third], 9, 12);
         assert_eq!(compute.len(), LAUNCH_SITES);
         assert_eq!(compute[..LAUNCH_FIRST_GROUP], block[..LAUNCH_FIRST_GROUP]);
         assert_eq!(compute[LAUNCH_FIRST_GROUP..], [9, 12, 0x4040_0000, 3, 0x20]);
+        // A wide entry's block goes on with each later region's header in
+        // order: here a fourth given, the fifth to seventh not, and an
+        // eighth.
+        let third = Region {
+            base: 0x3_4040_0000,
+            dwords: 0x20,
+        };
+        let fourth = Region {
+            base: 0x4_5050_0000,
+            dwords: 0x30,
+        };
+        let eighth = Region {
+            base: 0x8_9090_0000,
+            dwords: 0x70,
+        };
+        let mut regions = [Region::NONE; COMPUTE_REGIONS];
+        regions[..4].copy_from_slice(&[region, second, third, fourth]);
+        regions[7] = eighth;
+        let compute = layout.compute_launch(&wave, &regions, 9, 12);
+        assert_eq!(compute.len(), LAUNCH_SITES + 5 * REGION_DWORDS);
+        assert_eq!(compute.len(), launch_region(COMPUTE_REGIONS));
+        assert_eq!(compute[..LAUNCH_FIRST_GROUP], block[..LAUNCH_FIRST_GROUP]);
+        assert_eq!(
+            compute[LAUNCH_FIRST_GROUP..],
+            [
+                9,
+                12,
+                0x4040_0000,
+                3,
+                0x20,
+                0x5050_0000,
+                4,
+                0x30,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0x9090_0000,
+                8,
+                0x70
+            ]
+        );
+        for (n, region) in regions.iter().enumerate() {
+            let at = launch_region(n);
+            assert_eq!(
+                compute[at..at + REGION_DWORDS],
+                region.header(),
+                "region {n}'s header"
+            );
+        }
         // A mesh pass's block: the same, with its first group.
         let mesh = layout.mesh_launch(&wave, [region, second], None, 7);
         assert_eq!(mesh.len(), LAUNCH_SITES);
@@ -1117,17 +1208,23 @@ mod tests {
             dwords: 0x40,
         };
         let regions = [region, Region::NONE, Region::NONE];
-        let block = compute_pass_launch(&sgprs, regions, 128, 9);
+        let block = compute_pass_launch(&sgprs, &regions, 128, 9);
         let mut head = Wave64::new();
         head.sgprs[8] = 0x3456_7890;
         head.sgprs[2] = 7;
         assert_eq!(
             block,
-            Layout::default().compute_launch(&head, regions, 128, 9),
+            Layout::default().compute_launch(&head, &regions, 128, 9),
             "no primitive mask or M0: a compute wave is given none"
         );
         assert_eq!(block[LAUNCH_FIRST_GROUP], 128);
         assert_eq!(block[LAUNCH_GROUP_SGPR], 9);
+    }
+
+    #[test]
+    #[should_panic(expected = "4 regions: an entry has 3 or 8")]
+    fn a_compute_block_holds_an_entrys_count_of_regions() {
+        compute_pass_launch(&[], &[Region::NONE; 4], 0, 9);
     }
 
     #[test]

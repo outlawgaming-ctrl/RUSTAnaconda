@@ -24,7 +24,7 @@ use anaconda_d3d12::gpu::draw::{compute_pipeline, compute_root_signature};
 use anaconda_d3d12::gpu::dxc::{self, Dxc};
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::{require_dxc, require_gpu, switches_for_tests};
-use anaconda_shader::{ENTRY, SHAPE_ROWS_REGISTER};
+use anaconda_shader::{COMPUTE_REGIONS_FIRST, ENTRY, SHAPE_ROWS_REGISTER};
 use std::fmt::Write;
 use windows::Win32::Graphics::Direct3D12::ID3D12RootSignature;
 
@@ -69,7 +69,7 @@ macro_rules! rig {
         let dxc = require_dxc!(dxc::loaded());
         let gpu = require_gpu!(Adapter::enumerate(AdapterKind::Hardware, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-        let root = compute_root_signature(gpu.device()).unwrap();
+        let root = compute_root_signature(gpu.device(), COMPUTE_REGIONS_FIRST).unwrap();
         Rig { gpu, root, dxc }
     }};
 }

@@ -51,9 +51,9 @@ use super::commands::Commands;
 use super::context::GpuContext;
 use super::draw::{
     ShapeTableBuffer, COMPUTE_LAUNCH_ROOT, COMPUTE_MEMORY1_ROOT, COMPUTE_MEMORY_ROOT,
-    COMPUTE_STOPS_ROOT, COMPUTE_WAVES_ROOT, COMPUTE_WRITABLE_MEMORY1_ROOT,
-    COMPUTE_WRITABLE_MEMORY2_ROOT, COMPUTE_WRITABLE_MEMORY_ROOT, GEOMETRY_STOPS_ROOT, IMAGE_ROOT,
-    LAUNCH_ROOT, MEMORY1_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT, WAVES_ROOT,
+    COMPUTE_STOPS_ROOT, COMPUTE_WAVES_ROOT, COMPUTE_WRITABLE_MEMORY_ROOTS, GEOMETRY_STOPS_ROOT,
+    IMAGE_ROOT, LAUNCH_ROOT, MEMORY1_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT,
+    WAVES_ROOT,
 };
 use super::event::Event;
 use super::title_memory;
@@ -80,7 +80,7 @@ use anaconda_memory::list::{
     RENDER_TARGETS_MAX, VIEWPORTS_MAX,
 };
 use anaconda_memory::GpuWaits;
-use anaconda_shader::{GROUP_VERTICES, GROUP_WAVES};
+use anaconda_shader::{COMPUTE_REGIONS, GROUP_VERTICES, GROUP_WAVES};
 use std::collections::{BTreeSet, HashSet};
 use std::mem::{offset_of, size_of, ManuallyDrop};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -511,7 +511,8 @@ pub struct MeshPass {
 
 /// The host pipeline and shader inputs of a dispatch
 /// ([`Resolve::compute`]), bound over
-/// [`draw::compute_root_signature`](super::draw::compute_root_signature).
+/// [`draw::compute_root_signature`](super::draw::compute_root_signature)
+/// of its entry's regions.
 pub struct ComputeArguments {
     /// The compute program's pipeline state and that root signature, kept
     /// until the GPU has run the list.
@@ -519,19 +520,23 @@ pub struct ComputeArguments {
     /// The buffer placed over the title region the waves read and write,
     /// in the common state outside the dispatch.
     pub region: ID3D12Resource,
-    /// The region's GPU address, bound as a UAV at
-    /// [`COMPUTE_WRITABLE_MEMORY_ROOT`] and again for each region after
-    /// it not given, at [`COMPUTE_WRITABLE_MEMORY1_ROOT`] and
-    /// [`COMPUTE_WRITABLE_MEMORY2_ROOT`].
+    /// The region's GPU address, bound as a UAV at the first of
+    /// [`COMPUTE_WRITABLE_MEMORY_ROOTS`] and again for each region after
+    /// it not given, at that region's root there.
     pub memory: u64,
     /// The regions after the first, holding the buffers the program's
     /// table slots name that the ones before do not (compute replay plan
-    /// D; `anaconda_memory::list::resolve::dispatch_regions`), at most
-    /// two: each the buffer placed over it, in the common state outside
-    /// the dispatch, and its GPU address, bound in order at
-    /// [`COMPUTE_WRITABLE_MEMORY1_ROOT`] and
-    /// [`COMPUTE_WRITABLE_MEMORY2_ROOT`].
+    /// D; `anaconda_memory::list::resolve::dispatch_regions`), fewer than
+    /// `regions`: each the buffer placed over it, in the common state
+    /// outside the dispatch, and its GPU address, bound in order at the
+    /// roots after the first in [`COMPUTE_WRITABLE_MEMORY_ROOTS`].
     pub more: Vec<(ID3D12Resource, u64)>,
+    /// The regions the pipeline's entry is given
+    /// (`anaconda_shader::Lowered::memory_regions`): three, or eight for a
+    /// wide entry (docs/shader-draw-form.md §12.4 step 46). That many of
+    /// [`COMPUTE_WRITABLE_MEMORY_ROOTS`] are bound, as many as its root
+    /// signature has.
+    pub regions: usize,
     /// The buffer the waves of each pass run in, at [`COMPUTE_WAVES_ROOT`]:
     /// in the unordered access state, held by the resolver until
     /// [`Resolve::ran`], as large as the largest pass needs.
@@ -2004,14 +2009,21 @@ impl Recorder<'_> {
             region,
             memory,
             more,
+            regions,
             waves,
             stops,
             passes,
             slots_passed_over,
         } = arguments;
+        // The resolver gives at most the entry's regions; any past them
+        // would go unbound.
+        debug_assert!(more.len() < regions && regions <= COMPUTE_REGIONS);
         // A region not given is bound to the first again: the launch block
         // gives it 0 dwords, so no read reaches it.
-        let [memory1, memory2] = std::array::from_fn(|n| more.get(n).map_or(memory, |&(_, at)| at));
+        let bound: [u64; COMPUTE_REGIONS] = std::array::from_fn(|n| match n {
+            0 => memory,
+            n => more.get(n - 1).map_or(memory, |&(_, at)| at),
+        });
         let written: Vec<&ID3D12Resource> = std::iter::once(&region)
             .chain(more.iter().map(|(r, _)| r))
             .collect();
@@ -2051,11 +2063,15 @@ impl Recorder<'_> {
             list.SetPipelineState(&pipeline.state);
             list.ResourceBarrier(&to_unordered);
             list.SetComputeRootUnorderedAccessView(COMPUTE_WAVES_ROOT, at);
-            list.SetComputeRootUnorderedAccessView(COMPUTE_WRITABLE_MEMORY_ROOT, memory);
-            // With no second region the launch block gives one of 0 dwords:
-            // no read reaches the first bound again.
-            list.SetComputeRootUnorderedAccessView(COMPUTE_WRITABLE_MEMORY1_ROOT, memory1);
-            list.SetComputeRootUnorderedAccessView(COMPUTE_WRITABLE_MEMORY2_ROOT, memory2);
+            // A region not given has 0 dwords in the launch block: no read
+            // reaches the first bound again.
+            for (root, at) in COMPUTE_WRITABLE_MEMORY_ROOTS
+                .into_iter()
+                .zip(bound)
+                .take(regions)
+            {
+                list.SetComputeRootUnorderedAccessView(root, at);
+            }
             list.SetComputeRootUnorderedAccessView(COMPUTE_STOPS_ROOT, stops);
             if let Some(tables) = &pipeline.tables {
                 tables.bind(&list);
