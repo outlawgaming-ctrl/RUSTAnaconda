@@ -49,8 +49,9 @@
 //! the lane loads `buffer_load_dword` to `x4` and the typed
 //! `buffer_load_format_*` and `tbuffer_load_format_*` ([`memory`]), the
 //! stores `buffer_store_dword` to `x4` and the 32-bit buffer atomics in a
-//! wave given writable memory ([`store`]) and a
+//! wave given writable memory ([`store`]), a
 //! point- or bilinear-filtered `image_sample` of a 2D image the wave is given
+//! and an `image_gather4_l` or `_l_o` in a wave given its assumed result
 //! ([`image`]), and SDWA are refused for now.
 //!
 //! Each instruction reads all its sources before it writes anything, as one
@@ -159,6 +160,10 @@ pub struct Wave64 {
     /// The image level an image sample reads, if the wave is given one
     /// (see [`image`]).
     pub image: Option<image::Image>,
+    /// The value every texel an image gather reads is assumed to hold, if
+    /// the wave is given one (see [`image`]): a compute wave is launched
+    /// with [`image::FAR_DEPTH`] ([`compute::launch`]).
+    pub gather_assumed: Option<u32>,
     /// M0 at the wave's allocation request, if it made one (see [`mesh`]).
     pub alloc: Option<u32>,
     /// Each lane's barycentrics' screen derivatives, if the wave was
@@ -268,6 +273,7 @@ impl Wave64 {
             launched: LANES,
             pixel_quads: false,
             image: None,
+            gather_assumed: None,
             alloc: None,
             barycentric_derivatives: None,
             tags: BTreeMap::new(),
@@ -411,7 +417,8 @@ impl Wave64 {
     /// [`jump::CODE_NOT_GIVEN`], [`scalar::FIELD_WIDTH`], and an image
     /// sample's [`image::SAMPLER_FORM`], [`image::NOT_GIVEN`],
     /// [`image::TEXTURE_FORM`], [`launch::LOD_FROM_QUAD`] and
-    /// [`float::NAN`] of a coordinate), and those
+    /// [`float::NAN`] of a coordinate), an image gather's
+    /// [`image::SAMPLER_FORM`] and [`image::GATHER_NOT_GIVEN`], and those
     /// of a wave not launched whole ([`launch`]), which come before any
     /// other. A call's [`jump::LINK_DESTINATION`] and
     /// [`jump::CALL_LITERAL`] are among those it gives.
@@ -422,7 +429,7 @@ impl Wave64 {
     /// [`scalar::FIELD_WIDTH`] a width no register of a new wave holds (a
     /// constant one is refused whatever the wave holds), so running
     /// `inst` on a new wave finds exactly the others; a scalar or lane
-    /// load and an image sample are asked for their own. [`jump::CODE_NOT_GIVEN`] depends on the
+    /// load, an image sample and an image gather are asked for their own. [`jump::CODE_NOT_GIVEN`] depends on the
     /// program's entries, and a wave meets it only where a jump's target
     /// is looked up.
     pub fn refusal(inst: &Instruction) -> Option<Refusal> {
@@ -454,8 +461,14 @@ impl Wave64 {
                     Err(refusal) => Some(refusal),
                 }
             }
-            // So does an image sample.
-            Encoding::Mimg => image::ImageSample::of(inst, base_name(inst.info.name)).err(),
+            // So does an image sample or gather.
+            Encoding::Mimg => {
+                let name = base_name(inst.info.name);
+                match image::ImageGather::of(inst, name) {
+                    Ok(_) => None,
+                    Err(_) => image::ImageSample::of(inst, name).err(),
+                }
+            }
             _ => {
                 let mut wave = Wave64::new();
                 wave.writable = writable;

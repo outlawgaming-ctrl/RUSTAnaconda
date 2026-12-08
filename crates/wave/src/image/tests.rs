@@ -1029,3 +1029,198 @@ fn an_interpolated_footprint_needs_each_link_of_the_chain() {
         "stretched along y",
     );
 }
+
+// Gathers: the two forms run, x only, through the same T# and S# SGPRs as
+// the samples; the address VGPRs hold u, v and the level, after the
+// packed offset for `_o`.
+const GATHER_L: Line = (
+    "image_gather4_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D",
+    &[0xf1100108, 0x00820400],
+);
+const GATHER_L_O: Line = (
+    "image_gather4_l_o v[4:7], v[0:3], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D",
+    &[0xf1500108, 0x00820400],
+);
+
+/// A wave of [`SOME_LANES`] given `assumed` for its gathers, with T#
+/// words that name no image, `s` in the S#'s SGPRs, v0..v3 holding a NaN
+/// u, a v, a level and an offset no gather reads, and v4..v7
+/// [`UNTOUCHED`].
+fn gather_wave(assumed: Option<u32>, s: [u32; 4]) -> Wave64 {
+    let mut wave = wave([u32::MAX; 8], s, |_| (f32::NAN, 0.25));
+    wave.image = None;
+    wave.gather_assumed = assumed;
+    for lane in 0..LANES {
+        wave.set_vgpr(2, lane, 3.5f32.to_bits());
+        wave.set_vgpr(3, lane, 0x202);
+    }
+    wave
+}
+
+/// An assumed gather result other than [`FAR_DEPTH`], so a test sees the
+/// value given is the one written.
+const ASSUMED: u32 = 0x3f00_0000;
+
+#[test]
+fn a_gather_writes_the_assumed_value_to_its_four_texels_in_active_lanes() {
+    for line in [GATHER_L, GATHER_L_O] {
+        for value in [FAR_DEPTH, ASSUMED] {
+            let mut wave = gather_wave(Some(value), s_words(TEX_WRAP));
+            run(&mut wave, line).unwrap();
+            for lane in 0..LANES {
+                let want = if SOME_LANES >> lane & 1 == 1 {
+                    value
+                } else {
+                    UNTOUCHED
+                };
+                for reg in 4..8 {
+                    assert_eq!(wave.vgpr(reg, lane), want, "{} v{reg} lane {lane}", line.0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_gather_with_no_lane_active_reads_nothing() {
+    // No value given and a depth compare: neither is looked at.
+    let mut wave = gather_wave(None, [1 << 12, 0, 0, 0]);
+    wave.exec = 0;
+    let before = results(&wave);
+    run(&mut wave, GATHER_L).unwrap();
+    assert!(results(&wave) == before, "no lane active, and it wrote");
+}
+
+#[test]
+fn a_gather_in_a_wave_given_no_value_is_refused() {
+    for line in [GATHER_L, GATHER_L_O] {
+        refused(
+            gather_wave(None, s_words(TEX_WRAP)),
+            line,
+            GATHER_NOT_GIVEN,
+            line.0,
+        );
+    }
+}
+
+#[test]
+fn a_gather_through_a_depth_compare_is_refused_first() {
+    // Each compare function other than never, given a value or not.
+    for compare in 1..8 {
+        let s = [compare << 12, 0, 0, 0];
+        for assumed in [Some(FAR_DEPTH), None] {
+            refused(gather_wave(assumed, s), GATHER_L, SAMPLER_FORM, "compare");
+        }
+    }
+    // The S#'s other fields are not looked at: the title's sampler clamps
+    // to the border, which a sample refuses.
+    let border = [6 | 6 << 3 | 6 << 6, 0, 0, 0];
+    let mut wave = gather_wave(Some(FAR_DEPTH), border);
+    run(&mut wave, GATHER_L_O).unwrap();
+}
+
+#[test]
+fn gather_data_registers_may_end_at_v255() {
+    let line: Line = (
+        "image_gather4_l v[252:255], v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D",
+        &[0xf1100108, 0x0082fc00],
+    );
+    let mut wave = gather_wave(Some(ASSUMED), s_words(TEX_WRAP));
+    run(&mut wave, line).unwrap();
+    for reg in 252..=255 {
+        assert_eq!(wave.vgpr(reg, 5), ASSUMED, "v{reg}");
+    }
+}
+
+#[test]
+fn gather_forms_not_run_are_refused_whatever_the_wave_holds() {
+    let forms: [Line; 15] = [
+        (
+            "image_gather4_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x2 dim:SQ_RSRC_IMG_2D",
+            &[0xf1100208, 0x00820400],
+        ),
+        (
+            "image_gather4_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x3 dim:SQ_RSRC_IMG_2D",
+            &[0xf1100308, 0x00820400],
+        ),
+        (
+            "image_gather4 v[4:7], v[0:1], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D",
+            &[0xf1000108, 0x00820400],
+        ),
+        (
+            "image_gather4_lz v[4:7], v[0:1], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D",
+            &[0xf11c0108, 0x00820400],
+        ),
+        (
+            "image_gather4_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_1D_ARRAY",
+            &[0xf1100120, 0x00820400],
+        ),
+        (
+            "image_gather4_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+            &[0xf1101108, 0x00820400],
+        ),
+        (
+            "image_gather4_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D glc",
+            &[0xf1102108, 0x00820400],
+        ),
+        (
+            "image_gather4_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D slc",
+            &[0xf3100108, 0x00820400],
+        ),
+        (
+            "image_gather4_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D dlc",
+            &[0xf1100188, 0x00820400],
+        ),
+        (
+            "image_gather4_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D r128",
+            &[0xf1108108, 0x00820400],
+        ),
+        (
+            "image_gather4_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D lwe",
+            &[0xf1120108, 0x00820400],
+        ),
+        (
+            "image_gather4_l v[4:8], v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D tfe",
+            &[0xf1110108, 0x00820400],
+        ),
+        (
+            "image_gather4_l v[4:5], v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D d16",
+            &[0xf1100108, 0x80820400],
+        ),
+        (
+            "image_gather4_l v[4:7], v[0:1], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D a16",
+            &[0xf1100108, 0x40820400],
+        ),
+        (
+            "image_gather4_l v[4:7], [v0, v2, v3], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D",
+            &[0xf110010a, 0x00820400, 0x00000302],
+        ),
+    ];
+    for line in &forms {
+        refused(
+            gather_wave(Some(FAR_DEPTH), s_words(TEX_WRAP)),
+            *line,
+            FORM,
+            line.0,
+        );
+        assert_eq!(Wave64::refusal(&decoded(*line)), Some(FORM), "{}", line.0);
+        let mut idle = Wave64::new();
+        idle.gather_assumed = Some(FAR_DEPTH);
+        assert_eq!(refusal(run(&mut idle, *line)), FORM, "{} idle", line.0);
+    }
+    for line in [GATHER_L, GATHER_L_O] {
+        assert_eq!(Wave64::refusal(&decoded(line)), None, "{}", line.0);
+        assert_eq!(Wave64::writable_refusal(&decoded(line)), None, "{}", line.0);
+    }
+}
+
+#[test]
+fn a_compute_wave_is_given_the_far_depth_and_others_none() {
+    assert_eq!(Wave64::new().gather_assumed, None);
+    let launched = crate::compute::launch(&Wave64::new(), 5, 0, 17);
+    assert_eq!(launched.gather_assumed, Some(FAR_DEPTH));
+    assert_eq!(launched.alone(3).gather_assumed, Some(FAR_DEPTH));
+    assert_eq!(Wave64::new().alone(3).gather_assumed, None);
+    assert_eq!(f32::from_bits(FAR_DEPTH), 0.0);
+    assert!(f32::from_bits(FAR_DEPTH).is_sign_positive());
+}

@@ -317,6 +317,7 @@ impl Wave64 {
         wave.launched = 1;
         wave.pixel_quads = self.pixel_quads;
         wave.image = self.image.clone();
+        wave.gather_assumed = self.gather_assumed;
         for reg in 0..VGPRS as u16 {
             let reg = reg as u8;
             wave.set_vgpr(reg, 0, self.vgpr(reg, lane));

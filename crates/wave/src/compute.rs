@@ -54,7 +54,10 @@ pub fn launch_exec(threads: usize) -> u64 {
 /// The wave of group `group` of `threads` threads, as the host launches
 /// it: `head`'s registers, the group's number in `s[group_sgpr]`, EXEC
 /// [`launch_exec`]`(threads)`, [`THREAD_VGPR`] of lane `l` set to `l`
-/// (every lane, as the lowered entry sets it), and its memory writable.
+/// (every lane, as the lowered entry sets it), its memory writable, and
+/// every texel an image gather reads assumed to be
+/// [`image::FAR_DEPTH`](crate::image::FAR_DEPTH), as the lowered compute
+/// entry has it (`Hatch::DepthPyramidAssumed`).
 ///
 /// Panics when `group_sgpr` is not an SGPR, or `threads` is 0 or more
 /// than [`GROUP_THREADS`].
@@ -62,6 +65,7 @@ pub fn launch(head: &Wave64, group_sgpr: usize, group: u32, threads: usize) -> W
     assert!(group_sgpr < SGPRS, "s{group_sgpr} is not an SGPR");
     let mut launched = head.clone();
     launched.writable = true;
+    launched.gather_assumed = Some(crate::image::FAR_DEPTH);
     launched.exec = launch_exec(threads);
     launched.sgprs[group_sgpr] = group;
     for lane in 0..LANES {
