@@ -135,9 +135,22 @@ fn a_store_writes_each_lanes_dwords_from_its_data_registers_after_every_check() 
         "memory1.Store(place.x * DWORD_BYTES, value);".to_string(),
         "else if (place.y == PLACE_THIRD)".to_string(),
         "memory2.Store(place.x * DWORD_BYTES, value);".to_string(),
+        // The eighth region, the last: u9, after stops and memory2 to
+        // memory6.
+        "RWByteAddressBuffer memory7 : register(u9);".to_string(),
+        "return memory7.Load(index * DWORD_BYTES);".to_string(),
+        "static const uint PLACE_REGION7 = 10u;".to_string(),
+        "else if (place.y == PLACE_REGION7)".to_string(),
+        "memory7.Store(place.x * DWORD_BYTES, value);".to_string(),
+        "n == 7u ? LAUNCH_REGION2 + 15u : LAUNCH_REGION;".to_string(),
+        "n == 7u ? PLACE_REGION7 : PLACE_FIRST;".to_string(),
+        "n == 7u ? memory7_load(index) : memory_load(index);".to_string(),
     ] {
         assert!(hlsl.contains(&line), "{line}");
     }
+    assert_eq!(COMPUTE_REGIONS, 8);
+    assert_eq!(WRITABLE_MEMORY_REGISTERS, [1, 2, 4, 5, 6, 7, 8, 9]);
+    assert!(!hlsl.contains("memory8"), "no ninth region");
     assert!(!hlsl.contains("StructuredBuffer<uint> memory "));
 }
 
@@ -167,9 +180,12 @@ fn each_atomic_runs_its_own_function_once_and_returns_with_glc() {
         assert_eq!(own.matches(&declared).count(), 1, "{function}");
         assert!(own.contains(call), "{call}");
     }
-    // Each atomic reaches each of the three regions.
+    // Each atomic reaches each region, the eighth last.
     assert!(own.contains(
         "else if (place.y == PLACE_THIRD)\n{\nmemory2.InterlockedAdd(place.x * DWORD_BYTES, value, old);"
+    ));
+    assert!(own.contains(
+        "else if (place.y == PLACE_REGION7)\n{\nmemory7.InterlockedAdd(place.x * DWORD_BYTES, value, old);\n}\nreturn old;"
     ));
     assert!(own.contains("return asuint(signed_old);"));
     let layout = &lowered.layout;
@@ -271,8 +287,11 @@ fn a_compute_entry_without_lds_or_barrier_is_what_it_was() {
 }
 
 /// [`a_compute_entry_without_lds_or_barrier_is_what_it_was`]'s digest,
-/// moved only by the prelude's 24-bit multiply (step 37).
-const PINNED_ENTRIES: u64 = 2_055_670_204_638_256_535;
+/// moved only by the prelude's 24-bit multiply (step 37), then by the
+/// regions from three to [`COMPUTE_REGIONS`]: their declarations, readers,
+/// places, store and atomic branches, and `mem_dword` and `mem_place`
+/// over them (step 46).
+const PINNED_ENTRIES: u64 = 8_989_178_235_069_743_307;
 
 #[test]
 fn a_group_entry_launches_each_wave_and_runs_them_from_barrier_to_barrier() {

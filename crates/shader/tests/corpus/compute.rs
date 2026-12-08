@@ -4,7 +4,7 @@
 //! not depend on the order its groups run in.
 
 use super::{memory, ENDPGM, STEP_LIMIT};
-use anaconda_shader::{DrawStop, Region, Stop, LDS_ASSUMED_BYTES};
+use anaconda_shader::{DrawStop, Region, Stop, COMPUTE_REGIONS, LDS_ASSUMED_BYTES};
 use anaconda_wave::compute::{launch, GROUP_THREADS};
 use anaconda_wave::group::Group as GroupWaves;
 use anaconda_wave::memory::{Memory, DWORD_BYTES};
@@ -412,36 +412,27 @@ pub fn counted_by_reason(counted: Vec<(DrawStop, u32)>) -> BTreeMap<String, u32>
         .collect()
 }
 
-/// Three regions, as many as a compute program's waves are given
-/// (`anaconda_shader::COMPUTE_REGIONS`), in different 4 GiB spans whose
-/// 32-bit addresses do not overlap: the first's low halves run from 0,
-/// the second's from [`SECOND_LOW`] and the third's from [`THIRD_LOW`],
-/// so each address of [`THREE_REGION_WRITES`] is given by one region
-/// only.
-pub const THREE_REGIONS: [Region; 3] = [
-    Region {
-        base: 0x1_0000_0000,
-        dwords: REGION_DWORDS as u32,
-    },
-    Region {
-        base: 0x2_0000_0000 + SECOND_LOW as u64,
-        dwords: REGION_DWORDS as u32,
-    },
-    Region {
-        base: 0x3_0000_0000 + THIRD_LOW as u64,
-        dwords: REGION_DWORDS as u32,
-    },
-];
-/// Dwords in each of [`THREE_REGIONS`].
+/// As many regions as a compute program's waves are given
+/// ([`COMPUTE_REGIONS`]), each in its own 4 GiB span, region `n`'s low
+/// halves from `n` times [`REGION_LOW`], so the 32-bit addresses of no two
+/// overlap and each address [`THREE_REGION_WRITES`] writes is given by
+/// one region only.
+pub const REGIONS: [Region; COMPUTE_REGIONS] = {
+    let mut regions = [Region::NONE; COMPUTE_REGIONS];
+    let mut n = 0;
+    while n < COMPUTE_REGIONS {
+        regions[n] = Region {
+            base: ((n as u64 + 1) << 32) + (n * REGION_LOW) as u64,
+            dwords: REGION_DWORDS as u32,
+        };
+        n += 1;
+    }
+    regions
+};
+/// Dwords in each of [`REGIONS`].
 const REGION_DWORDS: usize = 8;
-/// The low half of the second region's base.
-const SECOND_LOW: usize = 0x100;
-/// The low half of the third region's base.
-const THIRD_LOW: usize = 0x200;
-/// Where the second and third regions' dwords start in the one run of
-/// memory the interpreter is given.
-const SECOND_AT: usize = SECOND_LOW / DWORD_BYTES as usize;
-const THIRD_AT: usize = THIRD_LOW / DWORD_BYTES as usize;
+/// How far apart the regions' low halves are.
+const REGION_LOW: usize = 0x100;
 /// The value lane 0's VGPR n is given is this plus n.
 const VGPR_VALUES: u32 = 0xa0;
 
@@ -469,15 +460,18 @@ pub const THREE_REGION_WRITES: &[u32] = &[
     0xbf81_0000, // s_endpgm
 ];
 
-/// Each of [`THREE_REGIONS`]' dwords before the program runs.
-pub fn three_region_images() -> [Vec<u32>; 3] {
-    let image = |from: u32| (from..).take(REGION_DWORDS).collect();
-    [image(0x100), image(0x200), image(0x300)]
+/// Each of [`REGIONS`]' dwords before the program runs: region `n`'s
+/// count up from `(n + 1) * 0x100`.
+pub fn region_images() -> [Vec<u32>; COMPUTE_REGIONS] {
+    std::array::from_fn(|n| {
+        let from = (n as u32 + 1) * 0x100;
+        (from..).take(REGION_DWORDS).collect()
+    })
 }
 
 /// The wave [`THREE_REGION_WRITES`] runs on: lane 0 alone, with v4 to v7
 /// set, its memory writable.
-pub fn three_region_wave() -> Wave64 {
+pub fn region_wave() -> Wave64 {
     let mut wave = Wave64::new();
     wave.exec = 1;
     wave.writable = true;
@@ -487,23 +481,26 @@ pub fn three_region_wave() -> Wave64 {
     wave
 }
 
-/// [`three_region_wave`] as the interpreter runs [`THREE_REGION_WRITES`]
-/// on it, how the run ended, and each region's dwords after. The
-/// interpreter holds one run of memory, so it is given one from the first
-/// region's base over the regions' low halves, and each region is read
-/// back from where its low half falls in it.
-pub fn three_regions_interpreted() -> (Wave64, Result<u64, Error>, [Vec<u32>; 3]) {
-    let at = [0, SECOND_AT, THIRD_AT];
-    let mut dwords = vec![0; THIRD_AT + REGION_DWORDS];
-    for (from, image) in at.iter().zip(three_region_images()) {
+/// [`region_wave`] as the interpreter runs `program` on it, how the run
+/// ended, and each region's dwords after. The interpreter holds one run
+/// of memory, so it is given one from the first region's base over the
+/// regions' low halves, and each region is read back from where its low
+/// half falls in it.
+pub fn regions_interpreted(
+    program: &[u32],
+) -> (Wave64, Result<u64, Error>, [Vec<u32>; COMPUTE_REGIONS]) {
+    let at: [usize; COMPUTE_REGIONS] =
+        std::array::from_fn(|n| n * REGION_LOW / DWORD_BYTES as usize);
+    let mut dwords = vec![0; at[COMPUTE_REGIONS - 1] + REGION_DWORDS];
+    for (from, image) in at.iter().zip(region_images()) {
         dwords[*from..from + REGION_DWORDS].copy_from_slice(&image);
     }
-    let mut wave = three_region_wave();
+    let mut wave = region_wave();
     wave.memory = Memory {
-        base: THREE_REGIONS[0].base,
+        base: REGIONS[0].base,
         dwords,
     };
-    let ended = wave.run(THREE_REGION_WRITES, u64::from(STEP_LIMIT));
+    let ended = wave.run(program, u64::from(STEP_LIMIT));
     let after = &wave.memory.dwords;
     let regions = at.map(|from| after[from..from + REGION_DWORDS].to_vec());
     (wave, ended, regions)
