@@ -52,7 +52,9 @@
 //! wave given writable memory ([`store`]), a
 //! point- or bilinear-filtered `image_sample` of a 2D image the wave is given
 //! and an `image_gather4_l` or `_l_o` in a wave given its assumed result
-//! ([`image`]), and SDWA are refused for now.
+//! ([`image`]), and SDWA are refused for now. A compute group's waves
+//! share an LDS and wait for each other at `s_barrier` ([`group`]); seven
+//! LDS instructions run there ([`lds`]).
 //!
 //! Each instruction reads all its sources before it writes anything, as one
 //! wave64 instruction does, so a half never sees the other half's results
@@ -60,7 +62,7 @@
 //!
 //! The rules it runs by are public ([`access`], [`scalar`], [`vector`],
 //! [`float`], [`lanes`], [`input`], [`export`], [`memory`], [`launch`],
-//! [`jump`], [`mesh`], [`store`], [`compute`]): what an operand names, the opcode tables and the lane a
+//! [`jump`], [`mesh`], [`store`], [`compute`], [`lds`]): what an operand names, the opcode tables and the lane a
 //! cross-lane operation reads. `anaconda-shader` lowers by them, so the
 //! shaders and their reference cannot come to differ on a rule.
 
@@ -72,11 +74,13 @@ mod error;
 pub mod export;
 pub mod fetch;
 pub mod float;
+pub mod group;
 pub mod image;
 pub mod input;
 pub mod jump;
 pub mod lanes;
 pub mod launch;
+pub mod lds;
 pub mod memory;
 pub mod mesh;
 pub mod mix;
@@ -170,6 +174,11 @@ pub struct Wave64 {
     pub gather_assumed: Option<u32>,
     /// M0 at the wave's allocation request, if it made one (see [`mesh`]).
     pub alloc: Option<u32>,
+    /// The LDS of the wave's group while the wave runs in it (see
+    /// [`group`]): the LDS instructions run on it ([`lds`]) and
+    /// `s_barrier` waits for the group's other waves. `None` in every other
+    /// wave, which refuses them.
+    pub lds: Option<lds::Lds>,
     /// Each lane's barycentrics' screen derivatives, if the wave was
     /// given them (see [`Wave64::give_barycentric_derivatives`]).
     barycentric_derivatives: Option<Box<[[u32; image::DERIVATIVES]; LANES]>>,
@@ -247,6 +256,40 @@ enum Flow {
     Jump(u64),
     /// `s_endpgm`.
     End,
+    /// `s_barrier` in a wave of a group: the next instruction, once the
+    /// group's other waves are there ([`group`]).
+    Barrier,
+}
+
+/// Where a wave's run of a program is, between its turns in a group
+/// ([`group`]): its place, the entries a jump can go to, and the
+/// instructions run.
+pub(crate) struct Resume {
+    place: jump::Place,
+    known: BTreeMap<u64, jump::Place>,
+    steps: u64,
+}
+
+impl Resume {
+    /// A run of `code` from the first dword of its main run.
+    pub(crate) fn new(code: &jump::Code) -> Resume {
+        Resume {
+            place: jump::Place { run: 0, at: 0 },
+            known: code.entries(),
+            steps: 0,
+        }
+    }
+}
+
+/// What an instruction leaves a run to do next.
+enum Stepped {
+    /// Go on at this place.
+    To(jump::Place),
+    /// Go on at this place once the group's other waves are at a barrier
+    /// or done.
+    Barrier(jump::Place),
+    /// The program ended.
+    End,
 }
 
 impl Default for Wave64 {
@@ -280,6 +323,7 @@ impl Wave64 {
             image: None,
             gather_assumed: None,
             alloc: None,
+            lds: None,
             barycentric_derivatives: None,
             tags: BTreeMap::new(),
         }
@@ -337,11 +381,31 @@ impl Wave64 {
     /// [`Error::StepLimit`], so a runaway loop cannot hang the caller. On
     /// any error the wave keeps the state the last completed instruction
     /// left.
+    ///
+    /// A wave holding its group's LDS alone runs `s_barrier` as the next
+    /// instruction: no other wave of its group is left to wait for.
     pub fn run_code(&mut self, code: &jump::Code, step_limit: u64) -> Result<u64, Error> {
-        let mut known = code.entries();
-        let mut place = jump::Place { run: 0, at: 0 };
-        let mut steps = 0;
+        let mut run = Resume::new(code);
         loop {
+            if let Some(steps) = self.run_to_barrier(code, &mut run, step_limit)? {
+                return Ok(steps);
+            }
+        }
+    }
+
+    /// Runs `code` on from where `run` is until `s_endpgm`, giving the
+    /// instructions run in all, or until the wave has run an `s_barrier`
+    /// of its group, giving `None`; `run` is then at the instruction after
+    /// it. The step limit counts every instruction of the run, as
+    /// [`run_code`](Wave64::run_code)'s does.
+    pub(crate) fn run_to_barrier(
+        &mut self,
+        code: &jump::Code,
+        run: &mut Resume,
+        step_limit: u64,
+    ) -> Result<Option<u64>, Error> {
+        loop {
+            let place = run.place;
             let in_run = |error| match place.run {
                 0 => error,
                 run => Error::InRun {
@@ -349,29 +413,34 @@ impl Wave64 {
                     error: Box::new(error),
                 },
             };
-            if steps == step_limit {
+            if run.steps == step_limit {
                 return Err(in_run(Error::StepLimit {
                     offset: place.at,
                     limit: step_limit,
                 }));
             }
-            steps += 1;
-            match self.step(code, &mut known, place).map_err(in_run)? {
-                Some(next) => place = next,
-                None => return Ok(steps),
+            run.steps += 1;
+            match self.step(code, &mut run.known, place).map_err(in_run)? {
+                Stepped::To(next) => run.place = next,
+                Stepped::Barrier(next) => {
+                    run.place = next;
+                    return Ok(None);
+                }
+                Stepped::End => return Ok(Some(run.steps)),
             }
         }
     }
 
     /// Runs the instruction at `place` of `code`, and gives the place of
-    /// the next one, or `None` after `s_endpgm`. `known` holds the entries
-    /// a jump can go to, and gains the link of each call.
+    /// the next one, whether it waits at a barrier first, or the end after
+    /// `s_endpgm`. `known` holds the entries a jump can go to, and gains
+    /// the link of each call.
     fn step(
         &mut self,
         code: &jump::Code,
         known: &mut BTreeMap<u64, jump::Place>,
         place: jump::Place,
-    ) -> Result<Option<jump::Place>, Error> {
+    ) -> Result<Stepped, Error> {
         let (program, at) = (code.run(place.run), place.at);
         let (inst, len) = decode_wave(program, at, Wave::Wave64).map_err(Error::Decode)?;
         let refused = |refusal| Error::Refused {
@@ -386,11 +455,12 @@ impl Wave64 {
         if let (Some(fetching), jump::Place { run: 0, at: 0 }) = (code.fetching(), place) {
             let link = jump::link(place.run, next);
             self.fetch(&inst, fetching, link).map_err(refused)?;
-            return Ok(Some(within(next)));
+            return Ok(Stepped::To(within(next)));
         }
         let flow = self.execute(&inst).map_err(refused)?;
         let to = match flow {
-            Flow::End => return Ok(None),
+            Flow::End => return Ok(Stepped::End),
+            Flow::Barrier => return Ok(Stepped::Barrier(within(next))),
             Flow::Next => within(next),
             Flow::Branch(dwords) => within(branch_target(at, next, dwords, program.len())?),
             Flow::Jump(target) => *known
@@ -406,7 +476,7 @@ impl Wave64 {
             self.write(&inst, dst, link).map_err(refused)?;
             known.insert(link, within(next));
         }
-        Ok(Some(to))
+        Ok(Stepped::To(to))
     }
 
     /// The refusal `inst` gets whatever the wave holds: for its opcode, a
@@ -438,7 +508,7 @@ impl Wave64 {
     /// program's entries, and a wave meets it only where a jump's target
     /// is looked up.
     pub fn refusal(inst: &Instruction) -> Option<Refusal> {
-        Wave64::refusal_in(inst, false)
+        Wave64::refusal_in(inst, false, false)
     }
 
     /// As [`refusal`](Wave64::refusal), in a wave given writable memory
@@ -446,12 +516,21 @@ impl Wave64 {
     /// not refused [`store::READ_ONLY`], and `s_barrier` is refused
     /// [`store::SHARED_BARRIER`] whatever the wave holds.
     pub fn writable_refusal(inst: &Instruction) -> Option<Refusal> {
-        Wave64::refusal_in(inst, true)
+        Wave64::refusal_in(inst, true, false)
+    }
+
+    /// As [`writable_refusal`](Wave64::writable_refusal), in a wave of a
+    /// compute group ([`group`]), which holds an LDS: the seven LDS
+    /// instructions run ([`lds`]), refused whatever the wave holds only for
+    /// [`lds::SAME_OFFSETS`] and `gds`, and `s_barrier` waits for the
+    /// group.
+    pub fn group_refusal(inst: &Instruction) -> Option<Refusal> {
+        Wave64::refusal_in(inst, true, true)
     }
 
     /// The refusal `inst` gets in a new wave whose memory is `writable`
-    /// or read-only.
-    fn refusal_in(inst: &Instruction, writable: bool) -> Option<Refusal> {
+    /// or read-only, holding an empty LDS when `grouped`.
+    fn refusal_in(inst: &Instruction, writable: bool, grouped: bool) -> Option<Refusal> {
         match inst.encoding {
             // A scalar load reads its descriptor or pointer whatever EXEC holds.
             Encoding::Smem => memory::ScalarLoad::of(inst, base_name(inst.info.name)).err(),
@@ -477,6 +556,7 @@ impl Wave64 {
             _ => {
                 let mut wave = Wave64::new();
                 wave.writable = writable;
+                wave.lds = grouped.then(lds::Lds::default);
                 wave.execute(inst).err()
             }
         }

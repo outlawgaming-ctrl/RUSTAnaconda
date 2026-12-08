@@ -966,9 +966,15 @@ impl Descriptions for Counts {
 /// [`COUNTS`]'s entry, its launch map naming root table 0 at
 /// [`COUNT_TABLE_SGPR`].
 fn counts() -> Counts {
-    let lowered = lower_compute(COUNTS, STEP_LIMIT);
+    counts_of(COUNTS, GROUP_THREADS)
+}
+
+/// `program`'s entry for groups of `threads` threads, its launch map
+/// naming root table 0 at [`COUNT_TABLE_SGPR`].
+fn counts_of(program: &[u32], threads: usize) -> Counts {
+    let lowered = lower_compute(program, STEP_LIMIT);
     Counts(ComputeProgram {
-        hlsl: lowered.compute_waves(GROUP_THREADS).unwrap(),
+        hlsl: lowered.compute_waves(threads).unwrap(),
         launch: StageMap {
             user_sgprs: COUNT_USER_SGPRS,
             sources: vec![Source {
@@ -977,8 +983,9 @@ fn counts() -> Counts {
             }],
         },
         table_slots: Vec::new(),
-        program: COUNTS.to_vec(),
+        program: program.to_vec(),
         wave_dwords: lowered.layout.wave_dwords(),
+        waves_a_group: threads.div_ceil(GROUP_THREADS),
         stop_names: draw_stop_names(lowered.stops()),
     })
 }
@@ -1051,6 +1058,7 @@ fn count_list(table: Option<u64>, groups: [u32; 3]) -> Recording {
         write_slots: Default::default(),
         depth_assumed: false,
         past_bound_zero: false,
+        lds_assumed: false,
     }));
     r.push(Command::ComputeRootSignature(1));
     if let Some(handle) = table {
@@ -1118,6 +1126,46 @@ fn a_dispatch_through_the_resolver_writes_its_count_into_the_title_region() {
     assert!(dwords() == expected, "a refused dispatch writes nothing");
 }
 
+/// What this proves (§12.4 step 35): a dispatch of a program that waits
+/// at a barrier, in groups of two waves, made through the resolver, whose
+/// `waves` buffer holds two states a group: every thread of every group
+/// adds its 1, and it is counted made, with no pass skipped. On WARP.
+#[test]
+fn a_two_wave_group_dispatch_through_the_resolver_counts_every_thread() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // s_barrier first: the group's waves meet there, then each counts.
+    let program = [&[0xbf8a_0000], COUNTS].concat();
+    let threads = 2 * GROUP_THREADS;
+    let title = Title::of(
+        &gpu,
+        counts_of(&program, threads),
+        BTreeSet::new(),
+        |dwords| {
+            dwords.fill(UNTOUCHED);
+            dwords[COUNT_AT / 4] = 0;
+        },
+    );
+    // SAFETY: as in the one-wave dispatch's test.
+    let dwords =
+        || unsafe { std::slice::from_raw_parts(title.host.cast::<u32>(), HOST_BYTES / 4).to_vec() };
+    let handle = title.host as u64 + COUNT_AT as u64;
+    let executed = title.execute(&count_list(Some(handle), [COUNT_GROUPS, 1, 1]));
+    assert_eq!(
+        executed,
+        Executed {
+            dispatches_made: 1,
+            ..Executed::default()
+        }
+    );
+    let mut expected = vec![UNTOUCHED; HOST_BYTES / 4];
+    expected[COUNT_AT / 4] = COUNT_GROUPS * threads as u32;
+    assert!(dwords() == expected, "every thread counted once");
+}
+
 /// [`COUNTS`] with its launch naming the view heap's base at
 /// [`COUNT_TABLE_SGPR`], and root table 0 the SGPR before, which it does
 /// not read: the table only places the first region (§12.4 step 21).
@@ -1153,6 +1201,7 @@ fn heap_count_list(table: u64, view_heap: Option<u64>) -> Recording {
         write_slots: Default::default(),
         depth_assumed: false,
         past_bound_zero: false,
+        lds_assumed: false,
     }));
     r.push(Command::ComputeRootSignature(1));
     r.push(Command::ComputeRootTable {
@@ -1573,6 +1622,7 @@ fn stores(slots: Vec<(u8, u16)>) -> Counts {
         table_slots: slots,
         program: TABLE_STORES.to_vec(),
         wave_dwords: lowered.layout.wave_dwords(),
+        waves_a_group: 1,
         stop_names: draw_stop_names(lowered.stops()),
     })
 }
@@ -1609,6 +1659,7 @@ fn store_list(table: u64) -> Recording {
         write_slots: Default::default(),
         depth_assumed: false,
         past_bound_zero: false,
+        lds_assumed: false,
     }));
     r.push(Command::ComputeRootSignature(1));
     r.push(Command::ComputeRootTable {

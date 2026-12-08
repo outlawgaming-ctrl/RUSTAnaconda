@@ -553,8 +553,12 @@ impl Wave64 {
         inst: &Instruction,
         name: &str,
     ) -> Result<Flow, Refusal> {
-        // A wave that may write is one whose group could see its writes
-        // across the barrier (`Control::of`).
+        // A wave of a group waits there for the group's other waves
+        // (`crate::group`). Any other wave that may write is one whose
+        // group could see its writes across the barrier (`Control::of`).
+        if name == BARRIER && self.lds.is_some() {
+            return Ok(Flow::Barrier);
+        }
         if name == BARRIER && self.writable {
             return Err(store::SHARED_BARRIER);
         }
@@ -641,8 +645,9 @@ impl Control {
     /// every LDS read and write is refused, and so is every memory store
     /// and atomic but in a wave given writable memory, which refuses the
     /// barrier instead ([`store::SHARED_BARRIER`]). So no wave can see
-    /// what another did before or after the barrier. The day a group's
-    /// waves share LDS or writes, the barrier has to become a real one.
+    /// what another did before or after the barrier. A wave of a compute
+    /// group, which shares its LDS and writes, waits at a real one
+    /// (`Wave64::program_control`, [`crate::group`]).
     pub fn of(inst: &Instruction, name: &str) -> Result<Control, Refusal> {
         let when = match name {
             "s_endpgm" => return Ok(Control::End),

@@ -32,8 +32,9 @@
 use crate::container::VERTEX_INDEX;
 use crate::sample::{Traced, DESCRIPTOR_NOT_TRACED, FILTER_NOT_LOWERED, T_DWORDS};
 use crate::state::{
-    done_bit, ExportFlags, ExportSlot, Layout, Slot, Stop, ALLOC, ALLOC_SENT, EXEC, EXPORTS_DONE,
-    LAUNCH_BUFFER, LAUNCH_BUFFER_STRIDE, LAUNCH_BUFFER_VERTICES, M0, PRIM_MASK, SCC, VCC,
+    done_bit, ExportFlags, ExportSlot, Layout, Slot, Status, Stop, ALLOC, ALLOC_SENT, EXEC,
+    EXPORTS_DONE, LAUNCH_BUFFER, LAUNCH_BUFFER_STRIDE, LAUNCH_BUFFER_VERTICES, M0, PRIM_MASK, SCC,
+    VCC,
 };
 use crate::Cost;
 use anaconda_rdna::table::Field;
@@ -61,6 +62,7 @@ use anaconda_wave::launch::{
     refusal_unlaunched, refusal_with_helpers, runs_lanes, HELPER_FIRST, LANE_NOT_LAUNCHED,
     LOD_FROM_QUAD,
 };
+use anaconda_wave::lds::{self, Access, PLACE_REFUSALS};
 use anaconda_wave::memory::{
     LaneLoad, Number, ScalarBase, ScalarLoad, Typed, TypedFrom, ADD_TID, DESCRIPTOR, DWORD_BYTES,
     ELEMENT_STRADDLES, FORMAT, HALF_NAN, LOAD_POINTER, NOT_GIVEN, OOB_MODE, SCALAR_PAST_BOUND,
@@ -77,7 +79,7 @@ use anaconda_wave::scalar::{
 };
 use anaconda_wave::sdwa::{self, SubDword, Unused};
 use anaconda_wave::store::{
-    Atomic, LaneWrite, WriteOp, ATOMIC_RETURN, STORE_CHANNELS, STORE_SELECT,
+    Atomic, LaneWrite, WriteOp, ATOMIC_RETURN, SHARED_BARRIER, STORE_CHANNELS, STORE_SELECT,
 };
 use anaconda_wave::vector::{
     clamps, dpp16_ctrl, lanewise, split, Lanewise, MASK_BIT_OF_DISABLED_LANE, MASK_SOURCE,
@@ -90,6 +92,8 @@ use std::ops::Range;
 
 /// EXEC, all of it.
 const WHOLE_EXEC: &str = "pair(EXEC)";
+/// The barrier a group's waves wait at (§12.4 step 35).
+const BARRIER: &str = "s_barrier";
 /// EXEC as a lane instruction of a pixel's wave sees it: its launched
 /// lanes (prelude.hlsl).
 const HELD_EXEC: &str = "lane_exec()";
@@ -460,6 +464,16 @@ pub(crate) struct Emitter<'a> {
     /// Whether a scalar load through a descriptor was lowered, whose
     /// dwords wholly past the bound read 0 (§12.4 step 32).
     pub(crate) past_bound_zero: bool,
+    /// The dwords of the LDS, if the waves are a compute group's
+    /// (`anaconda_wave::group`, §12.4 step 35): its LDS instructions are
+    /// lowered and `s_barrier` pauses the wave ([`Status::AT_BARRIER`]).
+    pub(crate) lds_dwords: Option<u32>,
+    /// Whether an LDS instruction was lowered.
+    pub(crate) lds: bool,
+    /// Each `s_barrier` lowered as a pause: the dword the wave goes on at,
+    /// where its state's place is left, and the refusal a wave run alone
+    /// meets there (`Lowered::outcome`).
+    pub(crate) barriers: Vec<(usize, Stop)>,
 }
 
 impl<'a> Emitter<'a> {
@@ -489,6 +503,9 @@ impl<'a> Emitter<'a> {
             gathers: false,
             share_always: false,
             past_bound_zero: false,
+            lds_dwords: None,
+            lds: false,
+            barriers: Vec::new(),
         }
     }
 
@@ -503,6 +520,7 @@ impl<'a> Emitter<'a> {
             writable: self.writable,
             gather_assumed: self.gather_assumed,
             share_always: self.share_always,
+            lds_dwords: self.lds_dwords,
             ..Emitter::new(self.program, self.layout.lanes())
         }
     }
@@ -622,7 +640,9 @@ impl<'a> Emitter<'a> {
             return self.stop(refused(refusal));
         }
         let unlaunched = partial && runs_lanes(inst);
-        let refusal = if self.writable {
+        let refusal = if self.lds_dwords.is_some() {
+            Wave64::group_refusal(inst)
+        } else if self.writable {
             Wave64::writable_refusal(inst)
         } else {
             Wave64::refusal(inst)
@@ -803,6 +823,9 @@ impl<'a> Emitter<'a> {
         next: usize,
         successors: &mut Vec<usize>,
     ) -> String {
+        if name == BARRIER && self.lds_dwords.is_some() {
+            return self.barrier_pause(at, inst, next, successors);
+        }
         let (when, dwords) = match Control::of(inst, name) {
             Ok(Control::End) => return "stop = ENDED;\n".to_string(),
             Ok(Control::Next) => {
@@ -1956,6 +1979,10 @@ uint source = ((lane - position) ^ {other_row}) + select;
         let Modifiers::Ds { gds: false, .. } = inst.modifiers else {
             return None;
         };
+        // Reached only in a group's waves (`Wave64::group_refusal`).
+        if let Ok(access) = Access::of(inst, name) {
+            return Some(self.lds_access(inst, &access));
+        }
         let offset = inst.modifiers.ds_offset().unwrap_or_default();
         self.cost.lane_loops += 1;
         self.cost.cross_lane += 1;
@@ -1964,6 +1991,101 @@ uint source = ((lane - position) ^ {other_row}) + select;
             "ds_bpermute_b32" => self.backward_permute(inst, offset),
             "ds_permute_b32" => self.forward_permute(inst, offset),
             _ => None,
+        }
+    }
+
+    /// `s_barrier` in a group's wave: the wave goes on to `next` once its
+    /// group's other waves are at a barrier or done (the compute group
+    /// entry, `Lowered::compute_waves`), so it leaves `run()` there. A
+    /// wave run alone, which writes memory its group may read, is refused
+    /// there by the interpreter (`Wave64::writable_refusal`).
+    fn barrier_pause(
+        &mut self,
+        at: usize,
+        inst: &Instruction,
+        next: usize,
+        successors: &mut Vec<usize>,
+    ) -> String {
+        successors.push(next);
+        if self.barriers.is_empty() {
+            self.tables += &format!(
+                "\n// A wave of the group waits at a barrier (§12.4 step 35).\nstatic const uint AT_BARRIER = {}u;\n",
+                Status::AT_BARRIER
+            );
+        }
+        self.barriers
+            .push((next, refused(at, inst, SHARED_BARRIER)));
+        format!("go = {next}u;\nstop = AT_BARRIER;\n")
+    }
+
+    /// One of the seven LDS instructions (`anaconda_wave::lds`) on the
+    /// group's `lds`: every active lane's places checked, lowest lane
+    /// first, by `lds_place`, which numbers the refusals as
+    /// [`PLACE_REFUSALS`]; then each lane, in ascending order, reads all
+    /// it reads before any VGPR is written, or writes, or ors. A write's
+    /// lane order is the interpreter's choice, so it is counted
+    /// approximate, as a store is.
+    // shortcut: counted for every write, not only where two lanes meet at
+    // a dword, as `lane_write` counts it.
+    fn lds_access(&mut self, inst: &Instruction, access: &Access) -> Body {
+        self.cost.lane_loops += 1;
+        if !self.lds {
+            self.lds = true;
+            let dwords = self.lds_dwords.expect("a group's waves");
+            self.tables += &lds_functions(dwords);
+        }
+        let reads = access.op != lds::Op::Write;
+        // A write reads no dword, so it never meets UNWRITTEN, the last.
+        let refusals: Vec<Refusal> = PLACE_REFUSALS
+            .into_iter()
+            .filter(|refusal| reads || *refusal != lds::UNWRITTEN)
+            .collect();
+        let address = self.layout.vgpr(access.address);
+        let offsets = &access.offsets[..access.dwords];
+        let address = format!("uint address = ld({address}u + lane);\n");
+        let mut check = address.clone();
+        for (i, offset) in offsets.iter().enumerate() {
+            check += &format!(
+                "uint why{i} = lds_place(address, {offset}u, {reads});\nif (why{i} != 0u && refused == 0u)\n{{\nrefused = why{i};\n}}\n"
+            );
+        }
+        let exec = self.exec();
+        let compute = format!("uint2 exec = {exec};\n{}", each_active_lane(&check));
+        let index = |offset: &u32| format!("(address + {offset}u) / DWORD_BYTES");
+        let mut lane = address;
+        let mut commit = String::new();
+        match access.op {
+            lds::Op::Read => {
+                for (i, offset) in offsets.iter().enumerate() {
+                    lane += &format!(
+                        "lane_loaded[{i}u * HELD + lane] = lds[{}];\n",
+                        index(offset)
+                    );
+                }
+                commit += &each_active_lane(&lane);
+                for i in 0..access.dwords {
+                    let dst = self.layout.vgpr(access.registers[0] + i as u8);
+                    commit += &format!("write_loaded({dst}u, {i}u * HELD, exec);\n");
+                }
+            }
+            lds::Op::Write => {
+                self.approximate.push(inst.info.name);
+                for (offset, reg) in offsets.iter().zip(access.registers) {
+                    let data = self.layout.vgpr(reg);
+                    lane += &format!("lds_store({}, ld({data}u + lane));\n", index(offset));
+                }
+                commit += &each_active_lane(&lane);
+            }
+            lds::Op::Or => {
+                let data = self.layout.vgpr(access.registers[0]);
+                lane += &format!("lds_or({}, ld({data}u + lane));\n", index(&offsets[0]));
+                commit += &each_active_lane(&lane);
+            }
+        }
+        Body {
+            compute,
+            commit,
+            refusals,
         }
     }
 
@@ -2029,6 +2151,70 @@ written |= lane_mask(lane);
             Some(PERMUTE_ACROSS_HALVES),
         ))
     }
+}
+
+/// The group's LDS of `dwords` dwords (§12.4 step 35) and its helpers,
+/// added to the program's tables with its first LDS instruction:
+/// `groupshared`, so the one host thread of a guest group shares it with
+/// nothing else; a bit a dword for whether a wave of the group wrote it,
+/// zeroed by the compute group entry; `lds_place`, which gives the number
+/// of the first of [`PLACE_REFUSALS`] a lane's byte address and offset
+/// meet, from 1, or 0 (the sum's carry is past the size, as the
+/// interpreter's wide sum is); `lds_store`, which writes a dword and
+/// marks it written; and `lds_or`. Each has a single exit, its bit
+/// helpers are the lane masks' (`lane_bit`, `lane_mask`).
+fn lds_functions(dwords: u32) -> String {
+    let number = |refusal| 1 + PLACE_REFUSALS.iter().position(|r| *r == refusal).unwrap();
+    let (unaligned, past, unwritten) = (
+        number(lds::UNALIGNED),
+        number(lds::PAST_SIZE),
+        number(lds::UNWRITTEN),
+    );
+    let written_dwords = dwords.div_ceil(DWORD_BITS);
+    format!(
+        "
+// The group's LDS (§12.4 step 35), and which of its dwords a wave of the
+// group wrote, a bit each.
+static const uint LDS_DWORDS = {dwords}u;
+static const uint LDS_WRITTEN_DWORDS = {written_dwords}u;
+groupshared uint lds[LDS_DWORDS];
+static uint lds_written[LDS_WRITTEN_DWORDS];
+
+// The first refusal byte `address + offset` meets, from 1, or 0: not a
+// multiple of 4, at or past the LDS size (a carry too), or, for a read,
+// a dword no wave wrote.
+uint lds_place(uint address, uint offset, bool reads)
+{{
+uint byte = address + offset;
+uint index = byte / DWORD_BYTES;
+uint why = 0u;
+if (byte % DWORD_BYTES != 0u)
+{{
+why = {unaligned}u;
+}}
+else if (byte < offset || index >= LDS_DWORDS)
+{{
+why = {past}u;
+}}
+else if (reads && !lane_bit(uint2(lds_written[min(index, LDS_DWORDS - 1u) / {DWORD_BITS}u], 0u), index % {DWORD_BITS}u))
+{{
+why = {unwritten}u;
+}}
+return why;
+}}
+
+void lds_store(uint index, uint value)
+{{
+lds[index] = value;
+lds_written[index / {DWORD_BITS}u] |= lane_mask(index % {DWORD_BITS}u).x;
+}}
+
+void lds_or(uint index, uint value)
+{{
+lds[index] = lds[index] | value;
+}}
+"
+    )
 }
 
 /// The stop of `inst`, at dword `at`, refused for `refusal`.

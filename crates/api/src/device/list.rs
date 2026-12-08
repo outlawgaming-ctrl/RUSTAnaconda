@@ -1901,6 +1901,7 @@ mod tests {
             write_slots: Default::default(),
             depth_assumed: false,
             past_bound_zero: false,
+            lds_assumed: false,
         };
         let [numbered, unread] = [Some(program), None].map(|program| Pipeline {
             object: Object::new(&VTABLES[PIPELINE_KIND]),

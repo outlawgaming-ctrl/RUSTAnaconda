@@ -16,13 +16,18 @@
 //! the largest shape tables FXC is given, runs as the interpreter runs it
 //! by both compilers, ending or stopped by a refusal; one past those
 //! tables, by DXC (§12.4 step 31).
+//! The group-shared programs, whose waves share an LDS and wait at
+//! barriers, run in groups of one, two and two and a partial third wave
+//! as `anaconda_wave::group::Group` runs them, in both lowerings, by FXC
+//! and by DXC (§12.4 step 35).
 
 use super::{compile, root_signature, run_writing, turn};
 use crate::corpus::compute::{
-    appended, head, interpreted_threads, interpreted_within, many_instances, three_region_images,
-    three_region_wave, three_regions_interpreted, APPEND_ENTRIES, GROUPS, GROUP_APPENDS,
-    GROUP_BARRIER, GROUP_GATHERS, GROUP_SGPR, GROUP_WRITES, REFUSED_SINE, THREE_REGIONS,
-    THREE_REGION_WRITES,
+    appended, counted_by_reason, head, interpreted_groups, interpreted_threads, interpreted_within,
+    many_instances, stopped_by_reason, three_region_images, three_region_wave,
+    three_regions_interpreted, Group, APPEND_ENTRIES, GROUPS, GROUP_APPENDS, GROUP_EXCHANGE,
+    GROUP_FLAGS, GROUP_GATHERS, GROUP_PAIRS, GROUP_SGPR, GROUP_STOPS, GROUP_WAITS,
+    GROUP_WAITS_STEP_LIMIT, GROUP_WRITES, REFUSED_SINE, THREE_REGIONS, THREE_REGION_WRITES,
 };
 use crate::corpus::{memory, STEP_LIMIT};
 use anaconda_d3d12::gpu::blit::blob_bytes;
@@ -36,8 +41,8 @@ use anaconda_shader::{
     Region, Stop, ENTRY, FXC_SHAPE_ENTRIES, PROFILE,
 };
 use anaconda_wave::compute::GROUP_THREADS;
+use anaconda_wave::memory::Memory;
 use anaconda_wave::{Wave64, LANES};
-use std::collections::BTreeMap;
 
 /// `lowered`'s compute entry for groups of `threads` threads, compiled
 /// by FXC.
@@ -53,6 +58,12 @@ fn fxc_code(lowered: &Lowered, threads: usize) -> Vec<u8> {
 /// group SGPR is [`GROUP_SGPR`]. The states it starts from are zero: the
 /// entry fills each itself.
 fn pass(gpu: &GpuContext, lowered: &Lowered, code: &[u8]) -> [Vec<u32>; 3] {
+    group_pass(gpu, lowered, code, 1)
+}
+
+/// As [`pass`], of a group entry whose groups are `waves` waves: the
+/// `waves` buffer holds as many states a group (§12.4 step 35).
+fn group_pass(gpu: &GpuContext, lowered: &Lowered, code: &[u8], waves: usize) -> [Vec<u32>; 3] {
     let root = root_signature(gpu);
     let memory = memory();
     let regions = [Region::of(&memory), Region::NONE, Region::NONE];
@@ -60,7 +71,7 @@ fn pass(gpu: &GpuContext, lowered: &Lowered, code: &[u8]) -> [Vec<u32>; 3] {
         .layout
         .compute_launch(&head(), regions, 0, GROUP_SGPR);
     let groups = GROUPS as usize;
-    let before = vec![0; groups * lowered.layout.wave_dwords()];
+    let before = vec![0; groups * waves * lowered.layout.wave_dwords()];
     let image = memory_image(&memory);
     let stops = lowered.draw_stop_slots();
     // The launch block's second and third headers give no dwords: one is
@@ -151,17 +162,23 @@ fn left_as_interpreted(
     step_limit: u32,
 ) -> [Vec<u32>; 3] {
     let passed = pass(gpu, lowered, code);
-    let [after, memory, stops] = &passed;
-    let (expected, written) = interpreted_within(program, threads, step_limit);
+    let interpreted = interpreted_within(program, threads, step_limit);
+    compared(lowered, &passed, interpreted);
+    passed
+}
+
+/// Checks `passed`, what a WARP pass of `lowered` left, against
+/// `interpreted`, each of its waves (in the order of their states) and
+/// the memory after: each wave's registers and outcome (its steps or its
+/// stop), the memory, and the stops counted by reason.
+fn compared(lowered: &Lowered, passed: &[Vec<u32>; 3], interpreted: (Vec<Group>, Memory)) {
+    let [after, memory, stops] = passed;
+    let (expected, written) = interpreted;
     let states = after.chunks_exact(lowered.layout.wave_dwords());
     assert_eq!(states.len(), expected.len());
     let tally = HatchTally::new();
-    let mut stopped: BTreeMap<String, u32> = BTreeMap::new();
-    for (group, ((launched, ran, ended), state)) in expected.iter().zip(states).enumerate() {
-        let at = format!("group {group} of the pass");
-        if let Err(stop) = ended {
-            *stopped.entry(format!("{stop:?}")).or_default() += 1;
-        }
+    for (wave, ((launched, ran, ended), state)) in expected.iter().zip(states).enumerate() {
+        let at = format!("wave {wave} of the pass");
         let outcome = lowered.outcome(state, &tally);
         assert_eq!(outcome, ended.clone().map_err(Stop::Program), "{at}");
         let mut shader = launched.clone();
@@ -178,18 +195,11 @@ fn left_as_interpreted(
         }
     }
     assert_eq!(*memory, written.dwords, "the memory after the pass");
-    let groups_stopped: u32 = stopped.values().sum();
-    assert_eq!(tally.get(Hatch::ShaderStopped), u64::from(groups_stopped));
-    let counted = lowered.draw_outcome(stops, &HatchTally::new());
-    let counted: BTreeMap<String, u32> = counted
-        .into_iter()
-        .map(|(stop, count)| match stop {
-            DrawStop::Program(Stop::Program(e)) => (format!("{e:?}"), count),
-            other => panic!("not the interpreter's stop: {other:?}"),
-        })
-        .collect();
+    let stopped = stopped_by_reason(expected.iter().map(|(_, _, ended)| ended));
+    let waves_stopped: u32 = stopped.values().sum();
+    assert_eq!(tally.get(Hatch::ShaderStopped), u64::from(waves_stopped));
+    let counted = counted_by_reason(lowered.draw_outcome(stops, &HatchTally::new()));
     assert_eq!(counted, stopped, "the stops counted by reason");
-    passed
 }
 
 #[test]
@@ -264,12 +274,12 @@ fn a_compute_pass_counts_each_stopped_wave_by_its_reason() {
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-    let lowered = lower_compute(GROUP_BARRIER, STEP_LIMIT);
+    let lowered = lower_compute(GROUP_STOPS, STEP_LIMIT);
     let [_, memory, stops] = pass(&gpu, &lowered, &fxc_code(&lowered, GROUP_THREADS));
     let tally = HatchTally::new();
     let reached = lowered.draw_outcome(&stops, &tally);
-    let barrier = DrawStop::Program(lowered.stops()[0].clone());
-    assert_eq!(reached, [(barrier, GROUPS)]);
+    let sine = DrawStop::Program(lowered.stops()[0].clone());
+    assert_eq!(reached, [(sine, GROUPS)]);
     assert_eq!(tally.get(Hatch::ShaderStopped), 1);
     assert_eq!(memory, crate::corpus::memory().dwords, "nothing written");
 }
@@ -396,4 +406,59 @@ fn many_cases_of_a_shape_past_the_fxc_tables_run_as_the_interpreter_by_dxc() {
             .and_then(|adapter| GpuContext::new(&adapter)));
     let past = most_fxc_takes(Some(REFUSED_SINE)) + 1;
     many_instances_as_interpreted(&gpu, past, Some(REFUSED_SINE), false);
+}
+
+/// The threads a group of the group passes: one wave, two, and three of
+/// which the last is partial.
+const GROUP_PASS_THREADS: [usize; 3] = [LANES, 2 * LANES, 2 * LANES + 9];
+
+/// Checks WARP passes of each group-shared program of the corpus, in the
+/// lowering and the shared-function lowering, in groups of each of
+/// [`GROUP_PASS_THREADS`], each at its step limit, against
+/// `anaconda_wave::group::Group`'s runs
+/// (§12.4 step 35), each entry compiled by `compile`.
+fn group_passes_as_interpreted(gpu: &GpuContext, compile: impl Fn(&str) -> Vec<u8>) {
+    for (program, step_limit) in [
+        (GROUP_EXCHANGE, STEP_LIMIT),
+        (GROUP_FLAGS, STEP_LIMIT),
+        (GROUP_PAIRS, STEP_LIMIT),
+        (GROUP_WAITS, STEP_LIMIT),
+        (GROUP_WAITS, GROUP_WAITS_STEP_LIMIT),
+    ] {
+        for lowered in [
+            lower_compute(program, step_limit),
+            lower_compute_shared(program, step_limit),
+        ] {
+            assert!(lowered.shares_group() && lowered.lds_assumed());
+            for threads in GROUP_PASS_THREADS {
+                let code = compile(&lowered.compute_waves(threads).unwrap());
+                let waves = threads.div_ceil(LANES);
+                let passed = group_pass(gpu, &lowered, &code, waves);
+                let interpreted = interpreted_groups(program, threads, step_limit);
+                compared(&lowered, &passed, interpreted);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_group_pass_compiled_by_fxc_leaves_what_the_group_interpreter_does() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    group_passes_as_interpreted(&gpu, |hlsl| {
+        blob_bytes(&compile(hlsl, PROFILE).unwrap()).to_vec()
+    });
+}
+
+#[test]
+fn a_group_pass_compiled_by_dxc_leaves_what_the_group_interpreter_does() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let dxc = require_dxc!(dxc::loaded());
+    let target = dxc_profile(PROFILE).unwrap();
+    group_passes_as_interpreted(&gpu, |hlsl| dxc.compile(hlsl, ENTRY, target).unwrap());
 }

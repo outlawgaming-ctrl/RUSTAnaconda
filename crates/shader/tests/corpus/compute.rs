@@ -4,10 +4,12 @@
 //! not depend on the order its groups run in.
 
 use super::{memory, ENDPGM, STEP_LIMIT};
-use anaconda_shader::Region;
+use anaconda_shader::{DrawStop, Region, Stop, LDS_ASSUMED_BYTES};
 use anaconda_wave::compute::{launch, GROUP_THREADS};
+use anaconda_wave::group::Group as GroupWaves;
 use anaconda_wave::memory::{Memory, DWORD_BYTES};
 use anaconda_wave::{Error, Wave64};
+use std::collections::BTreeMap;
 
 /// Groups in the pass: each writes its own 256 bytes of the memory's
 /// 1024.
@@ -132,12 +134,116 @@ pub const GROUP_GATHERS: &[u32] = &[
     0xbf81_0000, // s_endpgm
 ];
 
-/// `s_barrier`, then `s_endpgm`: every group's wave stops, given writable
-/// memory.
-pub const GROUP_BARRIER: &[u32] = &[0xbf8a_0000, 0xbf81_0000];
-
 /// `v_sin_f32 v0, v1`: refused whatever the wave holds.
 pub const REFUSED_SINE: u32 = 0x7e00_6b01;
+
+/// `v_sin_f32 v0, v1`, then `s_endpgm`: every group's wave stops.
+pub const GROUP_STOPS: &[u32] = &[REFUSED_SINE, 0xbf81_0000];
+
+/// A group-shared program (docs/shader-draw-form.md §12.4 step 35):
+/// builds [`GROUP_WRITES`]' descriptor in s[0:3] and the group's bytes'
+/// base in s5; each thread writes its number to LDS dword `t`
+/// (v_lshlrev_b32 v1, 2, v0; ds_write_b32 v1, v0), waits at a barrier,
+/// reads thread `t ^ 64`'s dword (v_xor_b32 v2, 0x100, v1;
+/// ds_read_b32 v3, v2) and stores it at the group's dword `t % 64`
+/// (v_and_b32 v4, 0xfc, v1; v_add_nc_u32 v4, s5, v4;
+/// buffer_store_dword v3, v4 offen). In a group of one wave, or past the
+/// threads of a partial one, a thread's partner never wrote: its wave
+/// stops (`anaconda_wave::lds::UNWRITTEN`). Two waves store at each
+/// dword, in the order the group's schedule runs them.
+pub const GROUP_EXCHANGE: &[u32] = &[
+    0xbe80_03ff,
+    0xffff_ff00,
+    0xbe81_03ff,
+    0x0001_0001,
+    0xbe82_03c1,
+    0xbe83_03ff,
+    0x1101_4fac,
+    0x8f05_8804,
+    0x3402_0082,
+    0xd834_0000,
+    0x0000_0001,
+    0xbf8a_0000,
+    0x3a04_02ff,
+    0x0000_0100,
+    0xd8d8_0000,
+    0x0300_0002,
+    0x3608_02ff,
+    0x0000_00fc,
+    0x4a08_0805,
+    0xe070_1000,
+    0x8000_0304,
+    0xbf81_0000,
+];
+
+/// A group-shared program of the flag pattern: every lane writes 0 to
+/// LDS dword 0 (v_mov_b32 v4, 0; v_mov_b32 v6, 1; ds_write_b32 v4, v4),
+/// waits, ors in bit `t >> 4` (v_lshrrev_b32 v9, 4, v0;
+/// v_lshlrev_b32 v5, v9, v6; ds_or_b32 v4, v5), waits, and reads the
+/// union back (ds_read_b32 v7, v4).
+pub const GROUP_FLAGS: &[u32] = &[
+    0x7e08_0280,
+    0x7e0c_0281,
+    0xd834_0000,
+    0x0000_0404,
+    0xbf8a_0000,
+    0x2c12_0084,
+    0x340a_0d09,
+    0xd828_0000,
+    0x0000_0504,
+    0xbf8a_0000,
+    0xd8d8_0000,
+    0x0700_0004,
+    0xbf81_0000,
+];
+
+/// A group-shared program of the two-offset forms: each thread `t` writes
+/// `t` to LDS dword `t` and `4t` to dword `t + 1`
+/// (v_lshlrev_b32 v1, 2, v0; ds_write2_b32 v1, v0, v1 offset1:1), so the
+/// lanes' order decides each dword; waits; reads dwords `t % 64` and
+/// `t % 64 + 64` (v_and_b32 v5, 0xfc, v1;
+/// ds_read2st64_b32 v[3:4], v5 offset1:1); then reads at byte -4 plus 4,
+/// which carries past 32 bits (v_mov_b32 v7, -4;
+/// ds_read_b32 v8, v7 offset:4): every wave that gets there stops
+/// (`anaconda_wave::lds::PAST_SIZE`). In a group of one wave, lane 1's
+/// dword 65 was never written: the wave stops at the read
+/// (`anaconda_wave::lds::UNWRITTEN`).
+pub const GROUP_PAIRS: &[u32] = &[
+    0x3402_0082,
+    0xd838_0100,
+    0x0001_0001,
+    0xbf8a_0000,
+    0x360a_02ff,
+    0x0000_00fc,
+    0xd8e0_0100,
+    0x0300_0005,
+    0x7e0e_02c4,
+    0xd8d8_0004,
+    0x0800_0007,
+    0xbf81_0000,
+];
+
+/// The step limit [`GROUP_WAITS`] is also run with: wave 0 meets it as it
+/// goes on from the barrier, after wave 1 has stopped.
+pub const GROUP_WAITS_STEP_LIMIT: u32 = 5;
+
+/// A group-shared program in which only wave 0 waits
+/// (v_mov_b32 v1, 0; v_readfirstlane_b32 s0, v0; s_cmp_eq_u32 s0, 0; s_cbranch_scc0 2;
+/// s_barrier; v_mov_b32 v1, 1), then every wave reads LDS byte v1
+/// (ds_read_b32 v2, v1): wave 0 at byte 1 stops
+/// (`anaconda_wave::lds::UNALIGNED`), the others, at byte 0, which no wave
+/// wrote, stop too (`anaconda_wave::lds::UNWRITTEN`), while wave 0 waits.
+pub const GROUP_WAITS: &[u32] = &[
+    0x7e02_0280,
+    0x7e00_0500,
+    0xbf06_8000,
+    0xbf84_0002,
+    0xbf8a_0000,
+    0x7e02_0281,
+    0xd8d8_0000,
+    0x0200_0001,
+    0xbf81_0000,
+];
 /// The VOP2 opcode field's shift.
 const VOP2_OP_SHIFT: u32 = 25;
 /// The VOP2 destination field's shift.
@@ -231,6 +337,79 @@ pub fn interpreted_within(
         waves.push((launched, ran, ended));
     }
     (waves, memory)
+}
+
+/// Each group of a pass of `program` in groups of `threads` threads, run
+/// as `anaconda_wave::group::Group` runs one, the groups in order on one
+/// memory, each wave stopped after `step_limit` steps: each wave as
+/// launched, as run and how its run ended, in the order of their states
+/// in the pass (group by group, wave by wave); and the memory after.
+pub fn interpreted_groups(
+    program: &[u32],
+    threads: usize,
+    step_limit: u32,
+) -> (Vec<Group>, Memory) {
+    let lds_dwords = (LDS_ASSUMED_BYTES / DWORD_BYTES as u32) as usize;
+    let mut memory = memory();
+    let mut waves = Vec::new();
+    for group in 0..GROUPS {
+        let mut from = head();
+        from.memory = memory.clone();
+        let mut ran = GroupWaves::launch(&from, GROUP_SGPR.into(), group, threads, lds_dwords);
+        let launched = ran.waves.clone();
+        let ended = ran.run(program, u64::from(step_limit));
+        memory = ran.waves[0].memory.clone();
+        waves.extend(zipped(launched, ran.waves, ended));
+    }
+    (waves, memory)
+}
+
+/// The three lists of [`interpreted_groups`]' waves, zipped.
+fn zipped(
+    launched: Vec<Wave64>,
+    ran: Vec<Wave64>,
+    ended: Vec<Result<u64, Error>>,
+) -> impl Iterator<Item = Group> {
+    launched
+        .into_iter()
+        .zip(ran)
+        .zip(ended)
+        .map(|((launched, ran), ended)| (launched, ran, ended))
+}
+
+/// How a compute entry's `stops` buffer counts a wave the interpreter
+/// stopped with `stop`: the step limit in its own slot, where it leaves
+/// no place (each wave's outcome gives it), every other stop as the
+/// program's reason.
+fn counted_as(stop: &Error) -> DrawStop {
+    match stop {
+        Error::StepLimit { .. } => DrawStop::StepLimit,
+        stop => DrawStop::Program(Stop::Program(stop.clone())),
+    }
+}
+
+/// The waves of `ended` that stopped, by what the `stops` buffer counts
+/// them as ([`counted_as`]), each as it prints, as
+/// [`counted_by_reason`] gives the buffer's counts.
+pub fn stopped_by_reason<'a>(
+    ended: impl IntoIterator<Item = &'a Result<u64, Error>>,
+) -> BTreeMap<String, u32> {
+    let mut stopped = BTreeMap::new();
+    for stop in ended.into_iter().filter_map(|ended| ended.as_ref().err()) {
+        *stopped
+            .entry(format!("{:?}", counted_as(stop)))
+            .or_default() += 1;
+    }
+    stopped
+}
+
+/// `counted`, as `Lowered::draw_outcome` reads a `stops` buffer, keyed as
+/// [`stopped_by_reason`] keys the interpreter's stops.
+pub fn counted_by_reason(counted: Vec<(DrawStop, u32)>) -> BTreeMap<String, u32> {
+    counted
+        .into_iter()
+        .map(|(stop, count)| (format!("{stop:?}"), count))
+        .collect()
 }
 
 /// Three regions, as many as a compute program's waves are given

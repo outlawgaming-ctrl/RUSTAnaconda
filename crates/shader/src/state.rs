@@ -142,13 +142,21 @@ impl Status {
     pub(crate) const NOT_RUN: u32 = u32::MAX;
     /// The step limit was reached.
     pub(crate) const STEP_LIMIT: u32 = u32::MAX - 1;
-    /// Still running: the shader's loop variable, never stored.
+    /// Still running: the shader's loop variable, and a compute group's
+    /// wave between its turns (§12.4 step 35); never left once the entry
+    /// ends.
     pub(crate) const RUNNING: u32 = u32::MAX - 2;
     /// The program counter named no instruction the shader has: what a
     /// turn's status starts as, before the counter's case replaces it.
     /// Every counter the shader sets has a case, so this is never stored
     /// either.
     pub(crate) const NO_CASE: u32 = u32::MAX - 3;
+    /// A wave of a compute group ran `s_barrier` and waits for its
+    /// group's other waves (§12.4 step 35): the compute group entry runs
+    /// it on, so this is never left once that entry ends. `Lowered::hlsl`,
+    /// which runs a wave alone, leaves it there: `Lowered::outcome` reads
+    /// it as the barrier refused.
+    pub(crate) const AT_BARRIER: u32 = u32::MAX - 4;
 }
 
 /// The launch block's tail (docs/shader-draw-form.md §9.6), after its

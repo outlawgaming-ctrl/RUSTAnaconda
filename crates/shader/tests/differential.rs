@@ -238,8 +238,7 @@ fn the_writing_programs_lower_as_compute_programs_and_reach_each_outcome() {
 
 #[test]
 fn a_compute_pass_writes_each_groups_bytes_in_lane_order() {
-    use anaconda_wave::store::SHARED_BARRIER;
-    use corpus::compute::{interpreted, GROUPS, GROUP_BARRIER, GROUP_WRITES};
+    use corpus::compute::{interpreted, GROUPS, GROUP_STOPS, GROUP_WRITES};
     // What the WARP pass is compared with: every group ends, and its
     // 64 dwords hold each lane's number, the first four with the lanes
     // that meet there added in.
@@ -256,12 +255,136 @@ fn a_compute_pass_writes_each_groups_bytes_in_lane_order() {
             assert_eq!(dword, want, "group {group}, dword {i}");
         }
     }
-    let (stopped, _) = interpreted(GROUP_BARRIER);
+    let (stopped, _) = interpreted(GROUP_STOPS);
     for (_, _, ended) in stopped {
         assert!(
-            matches!(ended, Err(Error::Refused { refusal, .. }) if refusal == SHARED_BARRIER),
+            matches!(ended, Err(Error::Refused { refusal, .. }) if refusal == Refusal::Opcode),
             "{ended:?}"
         );
+    }
+}
+
+#[test]
+fn a_group_pass_shares_its_lds_across_its_waves_from_barrier_to_barrier() {
+    use anaconda_wave::lds::UNWRITTEN;
+    use corpus::compute::{interpreted_groups, GROUPS, GROUP_EXCHANGE, GROUP_FLAGS};
+    // What the WARP group passes are compared with (§12.4 step 35).
+    let unwritten = |ended: &Result<u64, Error>| matches!(ended, Err(Error::Refused { refusal, .. }) if *refusal == UNWRITTEN);
+    // Two waves: each thread reads its partner's number; wave 1 stores
+    // last, so each group's dword `l` holds thread `l`'s number.
+    let (waves, memory) = interpreted_groups(GROUP_EXCHANGE, 2 * LANES, corpus::STEP_LIMIT);
+    assert_eq!(waves.len(), 2 * GROUPS as usize);
+    for (n, (_, ran, ended)) in waves.iter().enumerate() {
+        assert!(ended.is_ok(), "wave {n}: {ended:?}");
+        for lane in 0..LANES {
+            let thread = (n % 2) * LANES + lane;
+            assert_eq!(ran.vgpr(3, lane), (thread ^ LANES) as u32, "wave {n}");
+        }
+    }
+    for group in 0..GROUPS as usize {
+        let dwords = &memory.dwords[group * LANES..(group + 1) * LANES];
+        assert!(dwords.iter().enumerate().all(|(l, d)| *d == l as u32));
+    }
+    // One wave: every partner unwritten. A partial third wave: its own.
+    let (alone, _) = interpreted_groups(GROUP_EXCHANGE, LANES, corpus::STEP_LIMIT);
+    assert!(alone.iter().all(|(_, _, ended)| unwritten(ended)));
+    let (three, _) = interpreted_groups(GROUP_EXCHANGE, 2 * LANES + 9, corpus::STEP_LIMIT);
+    for (n, (_, _, ended)) in three.iter().enumerate() {
+        assert_eq!(unwritten(ended), n % 3 == 2, "wave {n}: {ended:?}");
+    }
+    // The flag pattern: every thread reads the union of its group's bits.
+    let (flags, _) = interpreted_groups(GROUP_FLAGS, LANES + 8, corpus::STEP_LIMIT);
+    for (_, ran, ended) in &flags {
+        assert!(ended.is_ok(), "{ended:?}");
+        assert_eq!(ran.vgpr(7, 0), 0x1f);
+    }
+}
+
+#[test]
+fn a_group_pass_stops_at_its_two_offset_and_waiting_refusals() {
+    use anaconda_wave::lds::{PAST_SIZE, UNALIGNED, UNWRITTEN};
+    use corpus::compute::{interpreted_groups, GROUP_PAIRS, GROUP_WAITS, GROUP_WAITS_STEP_LIMIT};
+    // What the WARP group passes of the two-offset forms, the refusals
+    // and a wave stopping while another waits are compared with (§12.4
+    // step 35).
+    let refused = |ended: &Result<u64, Error>, offset: usize, want: Refusal| matches!(ended, Err(Error::Refused { offset: at, refusal, .. }) if *at == offset && *refusal == want);
+    let limited = |ended: &Result<u64, Error>| matches!(ended, Err(Error::StepLimit { .. }));
+    for program in [GROUP_PAIRS, GROUP_WAITS] {
+        let lowered = anaconda_shader::lower_compute(program, GROUP_WAITS_STEP_LIMIT);
+        assert!(lowered.shares_group() && lowered.lds_assumed());
+        assert!(lowered.compute_waves(2 * LANES + 9).is_ok());
+    }
+    let (alone, _) = interpreted_groups(GROUP_PAIRS, LANES, corpus::STEP_LIMIT);
+    for (n, (_, _, ended)) in alone.iter().enumerate() {
+        assert!(refused(ended, 6, UNWRITTEN), "wave {n}: {ended:?}");
+    }
+    for threads in [2 * LANES, 2 * LANES + 9] {
+        let (waves, _) = interpreted_groups(GROUP_PAIRS, threads, corpus::STEP_LIMIT);
+        for (n, (_, ran, ended)) in waves.iter().enumerate() {
+            assert!(refused(ended, 9, PAST_SIZE), "wave {n}: {ended:?}");
+            // Dword 1: lane 1 wrote 1 after lane 0 wrote 0. Dword 64:
+            // wave 1's lane 0 wrote 64 after wave 0's lane 63 wrote 252.
+            assert_eq!(ran.vgpr(3, 1), 1, "wave {n}");
+            assert_eq!(ran.vgpr(4, 0), 64, "wave {n}");
+        }
+    }
+    for threads in [LANES, 2 * LANES] {
+        // Wave 0 of each group waits; wave 1 does not.
+        let first = |n: usize| n % threads.div_ceil(LANES) == 0;
+        let (waves, _) = interpreted_groups(GROUP_WAITS, threads, corpus::STEP_LIMIT);
+        for (n, (_, _, ended)) in waves.iter().enumerate() {
+            let want = if first(n) { UNALIGNED } else { UNWRITTEN };
+            assert!(refused(ended, 6, want), "wave {n}: {ended:?}");
+        }
+        let (waves, _) = interpreted_groups(GROUP_WAITS, threads, GROUP_WAITS_STEP_LIMIT);
+        for (n, (_, _, ended)) in waves.iter().enumerate() {
+            let stopped = if first(n) {
+                limited(ended)
+            } else {
+                refused(ended, 6, UNWRITTEN)
+            };
+            assert!(stopped, "wave {n}: {ended:?}");
+        }
+    }
+}
+
+#[test]
+fn a_group_pass_stopped_at_its_step_limit_is_counted_as_its_stops_buffer_counts_it() {
+    use anaconda_measure::HatchTally;
+    use anaconda_shader::{draw_stop_names, lower_compute, lower_compute_shared};
+    use corpus::compute::{
+        counted_by_reason, interpreted_groups, stopped_by_reason, GROUP_WAITS,
+        GROUP_WAITS_STEP_LIMIT,
+    };
+    // What the WARP group passes compare their stops buffers with (§12.4
+    // step 35): the buffer's slots in `draw_stop_names`' order, the step
+    // limit first and the program's reasons after the export with no
+    // meaning, filled as `count_stop` fills them for each stopped wave.
+    let first_reason = draw_stop_names(&[]).len();
+    let (waves, _) = interpreted_groups(GROUP_WAITS, 2 * LANES, GROUP_WAITS_STEP_LIMIT);
+    let ended: Vec<_> = waves.iter().map(|(_, _, ended)| ended).collect();
+    assert!(ended
+        .iter()
+        .any(|ended| matches!(ended, Err(Error::StepLimit { .. }))));
+    assert_eq!(draw_stop_names(&[])[0], "the step limit", "slot 0");
+    for lowered in [
+        lower_compute(GROUP_WAITS, GROUP_WAITS_STEP_LIMIT),
+        lower_compute_shared(GROUP_WAITS, GROUP_WAITS_STEP_LIMIT),
+    ] {
+        let mut stops = vec![0; lowered.draw_stop_slots()];
+        for stop in ended.iter().filter_map(|ended| ended.as_ref().err()) {
+            let slot = match stop {
+                Error::StepLimit { .. } => 0,
+                stop => {
+                    let reason = Stop::Program(stop.clone());
+                    let at = lowered.stops().iter().position(|r| *r == reason);
+                    first_reason + at.expect("a reason of the program")
+                }
+            };
+            stops[slot] += 1;
+        }
+        let counted = counted_by_reason(lowered.draw_outcome(&stops, &HatchTally::new()));
+        assert_eq!(counted, stopped_by_reason(ended.iter().copied()));
     }
 }
 
