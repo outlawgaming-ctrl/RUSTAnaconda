@@ -2762,3 +2762,33 @@ compute, and drawn from what the waves exported.
    clippy-clean for a Windows target, where the workers, the receiver,
    the totals and a WARP test of a compute program compiled aside build.
    Not run on Windows CI, WARP or in the game from this change.
+16. Built, interpreter and lowering only (after run 226 plan, PR 2): a
+   partial wave. A compute group of 1 to 64 threads in x
+   (`[n, 1, 1]`) gets its entry; y or z above 1 stays undescribed, and
+   more than 64 threads stays group shared, as in step 8.
+   `anaconda_wave::compute::launch` takes the group's thread count and
+   launches EXEC as its first `n` lanes (`launch_exec`);
+   `Lowered::compute_waves` takes the same count and bakes that mask as
+   `LAUNCH_EXEC_LOW` and `LAUNCH_EXEC_HIGH`, refusing 0 or more than 64
+   (`DrawError::GroupThreads`). Every vector instruction, load, store and
+   atomic already reads EXEC, in the interpreter and in the lowered lane
+   loops (`lane_bit(exec, lane)`), so the lanes past the group's threads
+   load, store and write nothing while EXEC is not widened; v0 still
+   holds each lane's number in every lane, as before. Those lanes stay
+   launched in the wave's sense (`Wave64::launched` whole, no
+   `LANE_NOT_LAUNCHED` check in the entry): a program that widens EXEC
+   runs them on v0 = lane and the head's other registers, in the
+   interpreter and the HLSL alike, where the hardware leaves them
+   undefined. That is chosen over refusing, because the draw rules would
+   also refuse every `v_mbcnt` and cross-lane read in a partial group;
+   `Hatch::ComputeLaunchAssumed` says it, and a wave test pins it. `Hatch::ComputeLaunchAssumed`'s text now says
+   EXEC as the group's first lanes is assumed. The host pass is
+   unchanged: it dispatches groups only. Proof: compiled and unit tested
+   (the EXEC masks, a wave of 17 threads whose other lanes neither load,
+   store nor add, the entry's baked masks and refusals, `[1, 1, 1]`,
+   `[17, 1, 1]` and `[63, 1, 1]` described, `[8, 8, 1]` and
+   `[65, 1, 1]` still not), the interpreter's one-thread passes checked
+   to write one raw dword and one typed entry a group, and two WARP
+   tests of one-thread passes against the interpreter, type-checked for a
+   Windows target only: the HLSL was not compiled with FXC here and the
+   WARP tests run on Windows CI only. Not run in the game.

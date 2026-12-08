@@ -1518,7 +1518,12 @@ fn a_compute_program_of_one_wave_a_group_gets_its_entry() {
     let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
     let made = compute_entry(&compute_container(&program, &one_wave)).unwrap();
     let lowered = crate::lower_compute(&program, REPORT_STEP_LIMIT);
-    assert_eq!(made.hlsl, lowered.compute_waves().unwrap());
+    assert_eq!(
+        made.hlsl,
+        lowered
+            .compute_waves(anaconda_wave::compute::GROUP_THREADS)
+            .unwrap()
+    );
     assert_eq!(made.stops, lowered.stops());
     assert_eq!(made.stop_names, crate::draw_stop_names(lowered.stops()));
     assert_eq!(made.wave_dwords, lowered.layout.wave_dwords());
@@ -1618,6 +1623,22 @@ fn a_launch_line_of_a_long_table_is_short_and_holds_no_raw_row() {
 }
 
 #[test]
+fn a_compute_program_of_a_partial_wave_a_group_gets_its_entry() {
+    let program = [SWIZZLE[0], SWIZZLE[1], ENDPGM];
+    let lowered = crate::lower_compute(&program, REPORT_STEP_LIMIT);
+    for threads in [1, 17, 63] {
+        let partial = psv0(PSV0_INFO_SIZE, [threads, 1, 1]);
+        let made = compute_entry(&compute_container(&program, &partial)).unwrap();
+        // The entry launches the group's lanes only.
+        assert_eq!(
+            made.hlsl,
+            lowered.compute_waves(threads as usize).unwrap(),
+            "{threads} threads"
+        );
+    }
+}
+
+#[test]
 fn a_ds_nop_is_not_an_lds_access() {
     let program = [DS_NOP[0], DS_NOP[1], ENDPGM];
     let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
@@ -1651,17 +1672,19 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
     );
     // More than one wave a group, before its shape.
     // The last overflows a u64 product of the three counts.
-    for threads in [[128, 1, 1], [8, 16, 1], [1 << 31, 1 << 31, 4]] {
+    for threads in [[65, 1, 1], [128, 1, 1], [8, 16, 1], [1 << 31, 1 << 31, 4]] {
         assert_eq!(
             entry(&[], &psv0(PSV0_INFO_SIZE, threads)),
             shared(&format!("{threads:?} threads a group, more than one wave"))
         );
     }
     // One wave or less, of another shape.
-    for threads in [[8, 8, 1], [32, 1, 1], [1, 64, 1]] {
+    for threads in [[8, 8, 1], [1, 64, 1], [1, 1, 2], [32, 1, 2]] {
         assert_eq!(
             entry(&[], &psv0(PSV0_INFO_SIZE, threads)),
-            undescribed(&format!("{threads:?} threads a group, not one wave in x"))
+            undescribed(&format!(
+                "{threads:?} threads a group, not one dimension in x"
+            ))
         );
     }
     // A wave that reaches a barrier or LDS, before its launch rows.

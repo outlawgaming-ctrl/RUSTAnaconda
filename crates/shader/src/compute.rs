@@ -22,7 +22,7 @@ use crate::emit::Emitter;
 use crate::state::{Slot, LAUNCH_FIRST_GROUP, LAUNCH_GROUP_SGPR, SLOTS};
 use crate::{indented, lowered, DrawError, Lowered};
 use anaconda_wave::access::DWORD_BITS;
-use anaconda_wave::compute::{LAUNCH_EXEC, THREAD_VGPR};
+use anaconda_wave::compute::{launch_exec, GROUP_THREADS, THREAD_VGPR};
 use anaconda_wave::{LANES, SGPRS};
 use std::fmt::Write;
 
@@ -129,9 +129,10 @@ impl Lowered {
     /// of the group's number at the launch block's
     /// [`compute_launch`](crate::Layout::compute_launch) tail. It starts
     /// the wave's state from the block's scalar head, every other dword
-    /// zero, launches it as `anaconda_wave::compute::launch` does (EXEC
-    /// every lane, the group's number in its SGPR, each lane's thread
-    /// number in v0) and runs it.
+    /// zero, launches it as `anaconda_wave::compute::launch` does for a
+    /// group of `threads` threads (EXEC its first `threads` lanes, so the
+    /// others load, store and write nothing; the group's number in its
+    /// SGPR; each lane's thread number in v0) and runs it.
     ///
     /// Its bindings are [`Lowered::hlsl`]'s (`waves` holds the pass's
     /// states, which it fills), and `RWStructuredBuffer<uint> stops` at
@@ -144,22 +145,27 @@ impl Lowered {
     /// Refused for a program lowered with read-only memory
     /// ([`DrawError::ReadOnly`]), and for one that samples
     /// ([`DrawError::ComputeImage`]): the image is bound for the pixel
-    /// stage only.
-    pub fn compute_waves(&self) -> Result<String, DrawError> {
+    /// stage only. Refused for a group of no threads or of more than one
+    /// wave's ([`DrawError::GroupThreads`]).
+    pub fn compute_waves(&self, threads: usize) -> Result<String, DrawError> {
         if !self.writable {
             return Err(DrawError::ReadOnly);
         }
         if self.image().is_some() {
             return Err(DrawError::ComputeImage);
         }
+        if !(1..=GROUP_THREADS).contains(&threads) {
+            return Err(DrawError::GroupThreads(threads));
+        }
+        let exec = launch_exec(threads);
         let mut text = self.head.clone();
         for (name, value) in [
             ("LAUNCH_DWORDS", SLOTS as u32),
             ("LAUNCH_FIRST_GROUP", LAUNCH_FIRST_GROUP as u32),
             ("LAUNCH_GROUP_SGPR", LAUNCH_GROUP_SGPR as u32),
             ("SGPRS", SGPRS as u32),
-            ("LAUNCH_EXEC_LOW", LAUNCH_EXEC as u32),
-            ("LAUNCH_EXEC_HIGH", (LAUNCH_EXEC >> DWORD_BITS) as u32),
+            ("LAUNCH_EXEC_LOW", exec as u32),
+            ("LAUNCH_EXEC_HIGH", (exec >> DWORD_BITS) as u32),
             ("STOP_STEP_LIMIT", STEP_LIMIT_SLOT as u32),
             ("STOP_NO_MEANING", crate::draw::NO_MEANING_SLOT as u32),
             ("STOP_FIRST_REASON", FIRST_REASON_SLOT as u32),

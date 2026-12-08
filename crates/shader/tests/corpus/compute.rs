@@ -5,7 +5,7 @@
 
 use super::{memory, STEP_LIMIT};
 use anaconda_shader::Region;
-use anaconda_wave::compute::launch;
+use anaconda_wave::compute::{launch, GROUP_THREADS};
 use anaconda_wave::memory::{Memory, DWORD_BYTES};
 use anaconda_wave::{Error, Wave64};
 
@@ -124,12 +124,18 @@ pub type Group = (Wave64, Wave64, Result<u64, Error>);
 /// Each [`Group`] of a pass of `program`, the groups run in order on one
 /// memory; and that memory after them.
 pub fn interpreted(program: &[u32]) -> (Vec<Group>, Memory) {
+    interpreted_threads(program, GROUP_THREADS)
+}
+
+/// As [`interpreted`], for groups of `threads` threads: a partial wave
+/// when fewer than [`GROUP_THREADS`].
+pub fn interpreted_threads(program: &[u32], threads: usize) -> (Vec<Group>, Memory) {
     let mut memory = memory();
     let mut waves = Vec::new();
     for group in 0..GROUPS {
         let mut from = head();
         from.memory = memory.clone();
-        let launched = launch(&from, GROUP_SGPR.into(), group);
+        let launched = launch(&from, GROUP_SGPR.into(), group, threads);
         let mut ran = launched.clone();
         let ended = ran.run(program, u64::from(STEP_LIMIT));
         memory = ran.memory.clone();

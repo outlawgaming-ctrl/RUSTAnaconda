@@ -6,29 +6,32 @@
 //! to one list (compute replay plan S), compared in what any order of its
 //! groups gives alike; then a program whose every wave stops, counted in
 //! the entry's `stops`; and writes to each of two regions, each bound to
-//! its own view.
+//! its own view. The group and append passes run again with groups of one
+//! thread (a partial wave): each group writes one element, and its other
+//! lanes nothing.
 
 use super::{compile, root_signature, run_writing, turn};
 use crate::corpus::compute::{
-    appended, head, interpreted, two_region_images, two_region_wave, two_regions_interpreted,
-    APPEND_ENTRIES, GROUPS, GROUP_APPENDS, GROUP_BARRIER, GROUP_SGPR, GROUP_WRITES, TWO_REGIONS,
-    TWO_REGION_WRITES,
+    appended, head, interpreted_threads, two_region_images, two_region_wave,
+    two_regions_interpreted, APPEND_ENTRIES, GROUPS, GROUP_APPENDS, GROUP_BARRIER, GROUP_SGPR,
+    GROUP_WRITES, TWO_REGIONS, TWO_REGION_WRITES,
 };
 use crate::corpus::{memory, STEP_LIMIT};
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_shader::{lower_compute, memory_image, DrawStop, Lowered, Region, Stop, PROFILE};
+use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::{Wave64, LANES};
 
 /// The states, memory and stops a pass of `lowered`'s compute entry
-/// leaves on WARP over the worlds' memory, one thread a group, from a
-/// launch block whose first group is 0 and whose group SGPR is
-/// [`GROUP_SGPR`]. The states it starts from are zero: the entry fills
-/// each itself.
-fn pass(gpu: &GpuContext, lowered: &Lowered) -> [Vec<u32>; 3] {
+/// leaves on WARP over the worlds' memory, one host thread a group of
+/// `threads` threads, from a launch block whose first group is 0 and
+/// whose group SGPR is [`GROUP_SGPR`]. The states it starts from are
+/// zero: the entry fills each itself.
+fn pass(gpu: &GpuContext, lowered: &Lowered, threads: usize) -> [Vec<u32>; 3] {
     let root = root_signature(gpu);
-    let code = compile(&lowered.compute_waves().unwrap(), PROFILE).unwrap();
+    let code = compile(&lowered.compute_waves(threads).unwrap(), PROFILE).unwrap();
     let memory = memory();
     let regions = [Region::of(&memory), Region::NONE];
     let launch = lowered
@@ -53,9 +56,37 @@ fn a_compute_pass_leaves_each_wave_and_the_memory_as_launch_and_the_interpreter_
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
+    group_writes_as_interpreted(&gpu, GROUP_THREADS);
+}
+
+#[test]
+fn a_one_thread_pass_stores_one_element_a_group_as_the_interpreter_does() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    // The interpreter's memory is checked to differ by one dword a group
+    // (`a_one_thread_group_writes_one_element_and_its_other_lanes_nothing`).
+    group_writes_as_interpreted(&gpu, 1);
+}
+
+#[test]
+fn a_pass_of_a_partial_high_dword_stores_as_the_interpreter_does() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    // 33 threads: EXEC's low dword whole, its high dword lane 32 alone.
+    group_writes_as_interpreted(&gpu, 33);
+}
+
+/// Checks a WARP pass of [`GROUP_WRITES`] in groups of `threads` threads
+/// against the interpreter: each wave's registers and outcome, and the
+/// memory after.
+fn group_writes_as_interpreted(gpu: &GpuContext, threads: usize) {
     let lowered = lower_compute(GROUP_WRITES, STEP_LIMIT);
-    let [after, memory, stops] = pass(&gpu, &lowered);
-    let (expected, written) = interpreted(GROUP_WRITES);
+    let [after, memory, stops] = pass(gpu, &lowered, threads);
+    let (expected, written) = interpreted_threads(GROUP_WRITES, threads);
     let states = after.chunks_exact(lowered.layout.wave_dwords());
     assert_eq!(states.len(), expected.len());
     let tally = HatchTally::new();
@@ -88,9 +119,25 @@ fn an_append_pass_counts_every_thread_and_lists_each_once_in_any_order() {
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
+    appends_as_interpreted(&gpu, GROUP_THREADS);
+}
+
+#[test]
+fn a_one_thread_append_pass_stores_one_typed_entry_a_group() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    appends_as_interpreted(&gpu, 1);
+}
+
+/// Checks a WARP pass of [`GROUP_APPENDS`] in groups of `threads`
+/// threads against the interpreter, in what any order of its groups gives
+/// alike.
+fn appends_as_interpreted(gpu: &GpuContext, threads: usize) {
     let lowered = lower_compute(GROUP_APPENDS, STEP_LIMIT);
-    let [after, memory, stops] = pass(&gpu, &lowered);
-    let (expected, written) = interpreted(GROUP_APPENDS);
+    let [after, memory, stops] = pass(gpu, &lowered, threads);
+    let (expected, written) = interpreted_threads(GROUP_APPENDS, threads);
     let tally = HatchTally::new();
     let states = after.chunks_exact(lowered.layout.wave_dwords());
     for (group, ((_, _, ended), state)) in expected.iter().zip(states).enumerate() {
@@ -116,7 +163,7 @@ fn a_compute_pass_counts_each_stopped_wave_by_its_reason() {
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
     let lowered = lower_compute(GROUP_BARRIER, STEP_LIMIT);
-    let [_, memory, stops] = pass(&gpu, &lowered);
+    let [_, memory, stops] = pass(&gpu, &lowered, GROUP_THREADS);
     let tally = HatchTally::new();
     let reached = lowered.draw_outcome(&stops, &tally);
     let barrier = DrawStop::Program(lowered.stops()[0].clone());

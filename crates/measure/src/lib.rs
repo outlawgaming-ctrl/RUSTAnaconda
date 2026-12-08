@@ -287,12 +287,16 @@ pub enum Hatch {
     MeshIndirectAssumed,
     /// A made compute dispatch (compute replay plan C4), whose waves are
     /// launched as `anaconda_wave::compute::launch` launches them: one
-    /// wave a group, EXEC every lane, the thread's number in `v0` and the
+    /// wave a group of 1 to 64 threads in x, EXEC the group's first lanes
+    /// (as many as its threads), the thread's number in `v0` and the
     /// group's number in the SGPR after the user SGPRs, and the threads a
     /// group read from the container's `PSV0` part. Those facts follow
     /// public descriptions of the GPU family, not a console capture. The
     /// launch rows starting at s4 (compute replay plan D) are read off the
-    /// title's compute programs' code, not a capture either.
+    /// title's compute programs' code, not a capture either. The lanes
+    /// past a partial group's threads hold their lane number in `v0` and
+    /// zero or the head's values elsewhere, and run if the program widens
+    /// EXEC; the hardware leaves their state undefined.
     /// Counted once per such dispatch. Removed when a console capture
     /// shows a compute wave's launch registers.
     ComputeLaunchAssumed,

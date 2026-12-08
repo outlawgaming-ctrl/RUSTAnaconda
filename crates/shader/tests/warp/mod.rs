@@ -25,6 +25,7 @@ use anaconda_shader::{
     lower, lower_compute, lower_lane, lower_lane_fetching, memory_image, ColourTarget, Launch,
     Linkage, Lowered, PixelLaunch, Region, Slot, ENTRY, PIXEL_PROFILE, PROFILE, VERTEX_PROFILE,
 };
+use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::export::ColourFormat;
 use anaconda_wave::Wave64;
 use std::collections::HashMap;
@@ -192,7 +193,7 @@ fn every_writing_program_leaves_each_wave_and_its_memory_as_the_interpreter_does
         let lowered = lower_compute(&program, corpus::STEP_LIMIT);
         let entries = [
             ("state", lowered.hlsl.clone()),
-            ("pass", lowered.compute_waves().unwrap()),
+            ("pass", lowered.compute_waves(GROUP_THREADS).unwrap()),
         ];
         for (form, hlsl) in entries {
             if let Err(error) = compiled.code(&hlsl, PROFILE) {
