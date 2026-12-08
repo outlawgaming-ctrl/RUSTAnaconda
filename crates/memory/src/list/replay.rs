@@ -797,12 +797,13 @@ impl Executed {
         self.dispatches_refused
             .add_count(Unresolved::Host, self.dispatches_made);
         // Every made mesh draw launched assumed waves; the indirect ones
-        // read their counts too.
+        // read their counts too. Saturating, as a host need not set both.
         self.mesh_indirect_refused
             .add_count(Unresolved::Host, self.draws_mesh_indirect_assumed);
         self.mesh_direct_refused.add_count(
             Unresolved::Host,
-            self.draws_mesh_launch_assumed - self.draws_mesh_indirect_assumed,
+            self.draws_mesh_launch_assumed
+                .saturating_sub(self.draws_mesh_indirect_assumed),
         );
         self.draws_made = 0;
         self.dispatches_made = 0;
