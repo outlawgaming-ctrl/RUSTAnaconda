@@ -3895,9 +3895,12 @@ compute, and drawn from what the waves exported.
     the resolver, run only in Windows CI: neither compiled nor run here.
     Not run in the game: the next run's hatch counts, and whether the
     desktop driver makes the group entries, say whether the form holds.
-36. Built before its gate ran on hardware, so on an unverified
-    hypothesis: large shape tables read from buffers (after the run of
-    step 34). Some compute programs got no host pipeline: the driver refused
+36. Built, large shape tables read from buffers (after the run of
+    step 34). Its gate has since passed on hardware: the driver refuses a
+    compute pipeline whose `static const` arrays sum past 65,536 bytes
+    (one array of 16,384 dwords is made, of 16,385 refused, two of
+    48,000 bytes refused), and makes the entry with its tables in a
+    buffer; in the game every entry it had refused was then made. Some compute programs got no host pipeline: the driver refused
     `CreateComputePipelineState` with `E_OUTOFMEMORY` for their
     DXC-compiled `cs_6_0` entries, with video and system memory far from
     full, and `-O3` (about a quarter less DXIL) changed nothing. Over the DXC
