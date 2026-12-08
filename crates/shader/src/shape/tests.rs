@@ -1,8 +1,8 @@
 use super::*;
 use crate::emit::{reach, Emitter};
 use crate::{
-    lower, lower_compute, lower_compute_shared, lower_lane, shape_table_entries, FXC_SHAPE_ENTRIES,
-    LANES, ROW_LANES, STATIC_SHAPE_BYTES,
+    fxc_takes, lower, lower_compute, lower_compute_shared, lower_lane, shape_table_entries,
+    FXC_SHAPE_ENTRIES, LANES, ROW_LANES, STATIC_SHAPE_BYTES,
 };
 use anaconda_wave::image::FAR_DEPTH;
 use std::collections::BTreeMap;
@@ -433,4 +433,16 @@ fn only_a_compute_entry_reads_large_tables_from_buffers() {
         assert!(other.program.contains("static const uint2 shape_rows["));
         assert!(!other.hlsl.contains("StructuredBuffer<uint2> shape_rows"));
     }
+}
+
+#[test]
+fn fxc_is_given_an_entry_by_its_first_line_never_one_past_its_tables() {
+    let first_line = |entries: usize| format!("{}{entries}u;\n", crate::SHAPE_ENTRIES_LINE);
+    assert!(fxc_takes(&first_line(FXC_SHAPE_ENTRIES)));
+    assert!(!fxc_takes(&first_line(FXC_SHAPE_ENTRIES + 1)));
+    assert!(fxc_takes("float4 main() : SV_Target"), "other text");
+    // An entry whose tables are in buffers still counts them.
+    let buffered = lower_compute_shared(&past_static_tables(), 1);
+    assert!(!buffered.shape_image().0.is_empty());
+    assert!(!fxc_takes(&buffered.compute_waves(LANES).unwrap()));
 }

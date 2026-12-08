@@ -144,6 +144,35 @@ pub fn committed(
     committed_on(device, &props, desc, state, clear)
 }
 
+/// A buffer on the upload heap holding `dwords`, in the generic read
+/// state, for the GPU to read where it lies: mapped, filled and unmapped
+/// once.
+pub fn uploaded(device: &ID3D12Device, dwords: &[u32]) -> Result<ID3D12Resource, String> {
+    let bytes = std::mem::size_of_val(dwords);
+    let buffer = committed(
+        device,
+        D3D12_HEAP_TYPE_UPLOAD,
+        &buffer_desc(bytes as u64),
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+        None,
+    )?;
+    let mut mapped = std::ptr::null_mut();
+    let written = D3D12_RANGE {
+        Begin: 0,
+        End: bytes,
+    };
+    // SAFETY: the buffer is `bytes` long, mapped until Unmap, and `dwords`
+    // is that long; the CPU reads nothing of it.
+    unsafe {
+        buffer
+            .Map(0, Some(&D3D12_RANGE::default()), Some(&mut mapped))
+            .map_err(|e| format!("cannot map an upload buffer: {e}"))?;
+        std::ptr::copy_nonoverlapping(dwords.as_ptr(), mapped.cast::<u32>(), dwords.len());
+        buffer.Unmap(0, Some(&written));
+    }
+    Ok(buffer)
+}
+
 /// A committed resource on a heap of the properties `props`, such as a
 /// custom heap's.
 pub fn committed_on(

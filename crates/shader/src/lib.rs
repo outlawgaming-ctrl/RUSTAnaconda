@@ -170,6 +170,15 @@ pub fn shape_table_entries(hlsl: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// Whether FXC is given `hlsl`, an entry of a lowered program, by its
+/// tables: at most [`FXC_SHAPE_ENTRIES`] by its first line
+/// ([`shape_table_entries`]). An entry past it goes to DXC, or is refused
+/// where DXC is not used: its tables may be in buffers
+/// ([`STATIC_SHAPE_BYTES`]), which FXC would compile but may never finish.
+pub fn fxc_takes(hlsl: &str) -> bool {
+    shape_table_entries(hlsl) <= FXC_SHAPE_ENTRIES
+}
+
 /// The elements of the constant arrays `text` declares, one a line as
 /// `static const <type> <name>[<count>] = ...`.
 fn array_entries(text: &str) -> usize {

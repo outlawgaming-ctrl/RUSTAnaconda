@@ -16,7 +16,8 @@ mod mesh;
 mod resolve;
 
 use crate::corpus;
-use anaconda_d3d12::gpu::blit::{blob_bytes, buffer_desc, committed, transition};
+use anaconda_d3d12::gpu::blit::{self, blob_bytes, buffer_desc, committed, transition};
+use anaconda_d3d12::gpu::draw::ShapeTableBuffer;
 use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
@@ -37,9 +38,8 @@ use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandAllocator, ID3D12Device, ID3D12GraphicsCommandList, ID3D12PipelineState,
     ID3D12Resource, ID3D12RootSignature, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_HEAP_TYPE_DEFAULT,
-    D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_RANGE,
-    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST,
-    D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_GENERIC_READ,
+    D3D12_HEAP_TYPE_READBACK, D3D12_RANGE, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
 };
 
@@ -209,8 +209,17 @@ fn every_writing_program_leaves_each_wave_and_its_memory_as_the_interpreter_does
         // is bound at each, as a root view needs a buffer.
         let no_region = memory_image(&Default::default());
         let images = [image, &no_region, &no_region];
-        let [states, memory, ..] =
-            run_writing(&gpu, &root, blob_bytes(&code), before, images, launch, 1, 1);
+        let [states, memory, ..] = run_writing(
+            &gpu,
+            &root,
+            blob_bytes(&code),
+            before,
+            images,
+            lowered.shape_image(),
+            launch,
+            1,
+            1,
+        );
         (states, memory)
     });
 }
@@ -501,8 +510,10 @@ fn run(
 
 /// Runs a compute program's compiled `code` ([`lower_compute`]) for
 /// `waves` threads over the states `before`, with `images` bound writable
-/// as the three memory regions in order, the `launch` block, and a
-/// `stops` buffer of `stops` zeroed dwords, and gives back the states,
+/// as the three memory regions in order, the shape tables' image and
+/// rows (`Lowered::shape_image`) bound as buffers when not empty, the
+/// `launch` block, and a `stops` buffer of `stops` zeroed dwords, and
+/// gives back the states,
 /// the three images and the stops: each filled, run in place, and read
 /// back.
 #[allow(clippy::too_many_arguments)]
@@ -512,12 +523,14 @@ fn run_writing(
     code: &[u8],
     before: &[u32],
     [image, image1, image2]: [&[u32]; 3],
+    (tables, rows): (&[u32], usize),
     launch: &[u32],
     waves: usize,
     stops: usize,
 ) -> [Vec<u32>; 5] {
     let device = gpu.device();
     let pipeline = pipeline(gpu, root, code);
+    let tables = (!tables.is_empty()).then(|| ShapeTableBuffer::new(device, tables, rows).unwrap());
     let written = [
         Counter::filled(device, before),
         Counter::filled(device, image),
@@ -554,6 +567,9 @@ fn run_writing(
             memory2.buffer.GetGPUVirtualAddress(),
         );
         list.SetComputeRootUnorderedAccessView(STOPS, counts.buffer.GetGPUVirtualAddress());
+        if let Some(tables) = &tables {
+            tables.bind(&list);
+        }
         list.Dispatch(waves as u32, 1, 1);
         for buffer in &written {
             buffer.copy_out(&list);
@@ -574,28 +590,5 @@ fn run_writing(
 
 /// A buffer in an upload heap holding `dwords`.
 fn uploaded(device: &ID3D12Device, dwords: &[u32]) -> ID3D12Resource {
-    let bytes = std::mem::size_of_val(dwords);
-    let buffer = committed(
-        device,
-        D3D12_HEAP_TYPE_UPLOAD,
-        &buffer_desc(bytes as u64),
-        D3D12_RESOURCE_STATE_GENERIC_READ,
-        None,
-    )
-    .unwrap();
-    let mut mapped = std::ptr::null_mut();
-    let all = D3D12_RANGE {
-        Begin: 0,
-        End: bytes,
-    };
-    // SAFETY: the buffer is `bytes` long, mapped until Unmap, and `dwords`
-    // is that long.
-    unsafe {
-        buffer
-            .Map(0, Some(&D3D12_RANGE::default()), Some(&mut mapped))
-            .unwrap();
-        std::ptr::copy_nonoverlapping(dwords.as_ptr(), mapped as *mut u32, dwords.len());
-        buffer.Unmap(0, Some(&all));
-    }
-    buffer
+    blit::uploaded(device, dwords).unwrap()
 }

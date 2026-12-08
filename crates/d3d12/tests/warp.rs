@@ -642,6 +642,7 @@ impl Resolve for Fixed {
                 root: self.root.clone(),
                 waited: true,
                 waves: None,
+                tables: None,
             })
             .ok_or(Unresolved::Pipeline)
     }
