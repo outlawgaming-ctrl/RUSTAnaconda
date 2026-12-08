@@ -193,8 +193,10 @@ impl WriteTargets {
     /// 19): a buffer barrier's mark holds only where a writable view read
     /// so far overlaps its three counts; elsewhere it is
     /// [`Writer::Unseen`], the CPU's whatever stales its buffer
-    /// (`Hatch::ComputeIndirectAssumed`, `Hatch::MeshIndirectAssumed`). A
-    /// copy's mark is kept: the copy landed out of order either way. Both
+    /// (`Hatch::ComputeIndirectAssumed`, `Hatch::MeshIndirectAssumed`). The
+    /// views are this run's so far, so an argument whose writer's tables
+    /// are first read in a later execute is the CPU's until then and
+    /// GPU-written after; nothing logs that change. A copy's mark is kept: the copy landed out of order either way. Both
     /// kinds take three u32 counts, so one width serves them.
     pub fn seen_argument(&self, argument: Argument) -> Argument {
         let unseen = !self.writable(argument.at, MESH_ARGUMENT_BYTES);

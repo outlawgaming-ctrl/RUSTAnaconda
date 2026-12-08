@@ -2910,21 +2910,35 @@ compute, and drawn from what the waves exported.
    program, a table not read, a stopped wave) had staled the buffer, and
    that cleared only on a closed-to-open barrier; a buffer no such
    barrier reopens, as a ring of counts the CPU writes each frame, was
-   then stale for good. That flag served only this rule and is removed.
-   A lost barrier call still leaves every marked argument unordered, and
-   an argument a writable view reaches keeps step 18's rule. Mesh
-   arguments, which step 18 left on their buffer's mark, follow the same
-   test. The risk is the one step 18 named for mesh arguments: an
-   argument read before its writer's tables were seen is taken as the
-   CPU's. `Hatch::ComputeIndirectAssumed` and `Hatch::MeshIndirectAssumed`,
-   which count each made indirect dispatch or draw and each 0 read at
-   once, now say they record that risk. A writable view over a whole
-   ring in any table would make every ring argument GPU-written again;
-   a run's log decides it. Proof: compiled and unit tested (an unseen
-   argument is the CPU's after named, unknown, stopped and partial
-   writers and a seen one stays stale, seen failing when the old rule is
-   put back; a replay of an unseen compute and mesh argument past a
-   refused writer is read at once, made and counted, and a 0 counts the
-   empty hatch; the queue finds a mesh argument unseen until a writable
-   view is read), and clippy-clean for a Windows target. Not run on
-   Windows CI, WARP or in the game.
+   then stale for good. That flag no longer refuses; it is kept only to
+   count. A lost barrier call still leaves every marked argument
+   unordered, and an argument a writable view reaches keeps step 18's
+   rule. Mesh arguments, which step 18 left on their buffer's mark,
+   follow the same test. The risk is wider than step 18 named for mesh
+   arguments: an argument is taken as the CPU's when its writer wrote it
+   through a view the queue never reads (after a mark, where
+   `wanted_tables` reads no tables; through a kind 5 program's heap
+   descriptors; through a title-written V# whose writes are not known),
+   and when its writer's tables are read only in a later execute. The
+   views are the run's so far, so such an argument reads as the CPU's in
+   early frames and as GPU-written once a view is seen, and nothing logs
+   that change: the first non-zero mesh argument alone does not tell a
+   CPU ring from a late writer. Each read as the CPU's from a buffer that
+   work whose writes are not known left stale since it was last opened
+   counts `Hatch::IndirectUnseenPastUnknown` (`Written::unseen_past_unknown`),
+   on top of `Hatch::ComputeIndirectAssumed` or
+   `Hatch::MeshIndirectAssumed`, which count every made indirect dispatch
+   or draw and each 0 read at once; a 0 read so is skipped, not refused,
+   so that count is where it shows. `Hatch::ComputePartialWriter` counts
+   only an argument a writable view reaches; an unseen one in a buffer a
+   partial writer named is counted by the assumed hatches alone. A
+   writable view over a whole ring in any table would make every ring
+   argument GPU-written again; a run's log decides it. Proof: compiled
+   and unit tested (an unseen argument is the CPU's after named, unknown,
+   stopped and partial writers and a seen one stays stale, seen failing
+   when the old rule is put back; only unknown work counts the new
+   hatch, and reopening forgets it; a replay of an unseen compute and
+   mesh argument past a refused writer is read at once, made and
+   counted, and a 0 counts the empty hatch; the queue finds a mesh
+   argument unseen until a writable view is read), and clippy-clean for
+   a Windows target. Not run on Windows CI, WARP or in the game.

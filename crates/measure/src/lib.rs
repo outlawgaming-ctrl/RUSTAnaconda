@@ -284,9 +284,9 @@ pub enum Hatch {
     /// nothing marked GPU-written (compute replay plan C6). A buffer a
     /// barrier marked counts as no mark for the bytes of an argument that
     /// no writable view read from a dispatch's root table overlaps, as for
-    /// `ComputeIndirectAssumed` (docs/shader-draw-form.md §12.4 step 19):
-    /// whatever stales the buffer, so the count also records the risk of
-    /// an argument read before its writer's tables were seen. Removed when
+    /// `ComputeIndirectAssumed` (docs/shader-draw-form.md §12.4 step 19),
+    /// whatever stales the buffer. Those reads past work whose writes are
+    /// not known are counted again as `IndirectUnseenPastUnknown`. Removed when
     /// GPU-written memory is tracked and compute dispatches are replayed
     /// (docs/design.md §5 step 6).
     MeshIndirectAssumed,
@@ -324,8 +324,8 @@ pub enum Hatch {
     /// dispatch's root table overlaps (docs/shader-draw-form.md §12.4 step
     /// 18): nothing shows the title's GPU writes them through a view the
     /// host never saw. That holds whatever stales the buffer, even work
-    /// whose writes are not known (step 19), so the count also records
-    /// the risk of an argument read before its writer's tables were seen.
+    /// whose writes are not known (step 19); those reads are counted again
+    /// as `IndirectUnseenPastUnknown`.
     /// Removed when a run shows the argument's layout and
     /// GPU-written memory is tracked whole (docs/design.md §5 step 6).
     ComputeIndirectAssumed,
@@ -338,15 +338,31 @@ pub enum Hatch {
     /// stale for it: the read goes ahead with the bytes the made work left.
     /// Every other refused writer stales what it names. Counted once per
     /// such read. Removed by the group form, compute replay plan step C8
-    /// (LDS replay).
+    /// (LDS replay). An argument no writable view in its tables reaches
+    /// is read as the CPU's and not counted here
+    /// (`ComputeIndirectAssumed`, `MeshIndirectAssumed`).
     ComputePartialWriter,
+    /// An indirect argument read as the CPU's because no writable view
+    /// read from a dispatch's root table so far overlaps its bytes, from a
+    /// buffer that work whose writes are not known left stale since it
+    /// was last opened (docs/shader-draw-form.md §12.4 step 19): a mark, a
+    /// refused dispatch whose descriptor slots hold no host record, a
+    /// program that may reach heap descriptors (kind 5), a dispatch whose
+    /// tables were not read whole, a made dispatch whose wave stopped, or
+    /// work before the buffer's first barrier record. That writer may have
+    /// written the argument through a view the host never read, or its
+    /// tables may be read only in a later execute. Counted once per such
+    /// read, made or of a count of 0, on top of `ComputeIndirectAssumed`
+    /// or `MeshIndirectAssumed`. Removed when GPU-written memory is
+    /// tracked whole (docs/design.md §5 step 6).
+    IndirectUnseenPastUnknown,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 44] = [
+    pub const ALL: [Hatch; 45] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -391,6 +407,7 @@ impl Hatch {
         Hatch::IndirectFlush,
         Hatch::ComputeIndirectAssumed,
         Hatch::ComputePartialWriter,
+        Hatch::IndirectUnseenPastUnknown,
     ];
 
     /// The hatch's position in [`Self::ALL`].

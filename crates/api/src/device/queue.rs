@@ -48,8 +48,10 @@
 //! counted `Hatch::ComputeIndirectAssumed` when made
 //! (docs/shader-draw-form.md §12.4 step 18). An indirect mesh dispatch's
 //! argument follows the same rule, counted `Hatch::MeshIndirectAssumed`
-//! (step 19). Each argument read from a
-//! buffer a refused group-shared dispatch named while open counts
+//! (step 19); one read so from a buffer that work whose writes are not
+//! known left stale also counts `Hatch::IndirectUnseenPastUnknown`. Each
+//! argument a writable view reaches, read from a buffer a refused
+//! group-shared dispatch named while open, counts
 //! `Hatch::ComputePartialWriter`.
 //!
 //! The mark for list calls that were not recorded is built
@@ -140,8 +142,10 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// (`ComputeLaunchAssumed`), each stop reason a made draw or dispatch
 /// reached (`ShaderStopped`), each wait to read an indirect argument
 /// (`IndirectFlush`), each made indirect dispatch
-/// (`ComputeIndirectAssumed`), and each argument read past a refused
-/// group-shared writer (`ComputePartialWriter`).
+/// (`ComputeIndirectAssumed`), each argument a writable view reaches read
+/// past a refused group-shared writer (`ComputePartialWriter`), and each
+/// one no view reaches read past work whose writes are not known
+/// (`IndirectUnseenPastUnknown`).
 fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     list::count_dropped(hatches, not_made(executed));
     list::count_unapplied(hatches, executed.barriers_refused.total());
@@ -170,8 +174,9 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         Hatch::MeshLaunchAssumed,
         executed.draws_mesh_launch_assumed,
     );
-    // An indirect count of 0 read from a buffer nothing marked rests on
-    // the same assumption as a made one's.
+    // An indirect count of 0 read at once (from a buffer nothing marked,
+    // or bytes no writable view reaches) rests on the same assumption as a
+    // made one's.
     list::count(
         hatches,
         Hatch::MeshIndirectAssumed,
@@ -194,6 +199,11 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         hatches,
         Hatch::ComputePartialWriter,
         executed.partial_writer_reads,
+    );
+    list::count(
+        hatches,
+        Hatch::IndirectUnseenPastUnknown,
+        executed.unseen_past_unknown_reads,
     );
 }
 
@@ -1068,6 +1078,7 @@ mod tests {
             mesh_indirect_empty_assumed: 2,
             dispatches_indirect_empty_assumed: 3,
             partial_writer_reads: 4,
+            unseen_past_unknown_reads: 6,
             ..Executed::default()
         };
         executed.draws_refused.add(Unresolved::Memory);
@@ -1084,6 +1095,7 @@ mod tests {
         assert_eq!(hatches.get(Hatch::IndirectFlush), 2);
         assert_eq!(hatches.get(Hatch::ComputeIndirectAssumed), 1 + 3);
         assert_eq!(hatches.get(Hatch::ComputePartialWriter), 4);
+        assert_eq!(hatches.get(Hatch::IndirectUnseenPastUnknown), 6);
         assert_eq!(
             hatches.get(Hatch::DrawDropped),
             1,

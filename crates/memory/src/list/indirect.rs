@@ -51,9 +51,9 @@ pub enum Writer {
     /// (docs/shader-draw-form.md §12.4 steps 18 and 19): read as the CPU's
     /// whatever replay saw of its buffer (`Hatch::ComputeIndirectAssumed`,
     /// `Hatch::MeshIndirectAssumed`). Work whose writes are not known
-    /// stales the buffer but is not taken to reach these bytes: an
-    /// argument read before its writer's tables were seen is taken as the
-    /// CPU's, the risk those hatches count.
+    /// stales the buffer but is not taken to reach these bytes; such a read
+    /// is counted again (`Hatch::IndirectUnseenPastUnknown`,
+    /// [`Written::unseen_past_unknown`]).
     Unseen,
 }
 
@@ -100,6 +100,11 @@ struct Opened {
     open: bool,
     /// A dispatch was refused while it was open, since it was last opened.
     stale: bool,
+    /// Work whose writes are not known left it stale, since it was last
+    /// opened: a mark, a refused dispatch of [`Writes::Unknown`], a made
+    /// dispatch whose wave stopped, or work before its first record. Kept
+    /// only to count the reads of [`Written::unseen_past_unknown`].
+    unknown_stale: bool,
     /// A refused dispatch of a group-shared program named it while it was
     /// open, since it was last opened ([`Writes::Partly`]).
     partial: bool,
@@ -141,6 +146,7 @@ impl Written {
             (None, after) => Opened {
                 open: after,
                 stale: before,
+                unknown_stale: before,
                 partial: false,
                 opening: 0,
             },
@@ -148,6 +154,7 @@ impl Written {
             (Some(was), true) => Opened {
                 open: true,
                 stale: false,
+                unknown_stale: false,
                 partial: false,
                 opening: was.opening + 1,
             },
@@ -182,6 +189,7 @@ impl Written {
     /// already or not: a host can name each writer of a buffer.
     pub fn refused(&mut self, writes: &Writes) -> Vec<u64> {
         let Written { buffers, open, .. } = self;
+        let unknown = *writes == Writes::Unknown;
         let mut whole: Vec<u64> = match writes {
             Writes::Unknown => open.iter().copied().collect(),
             Writes::Named(named) => named.iter().copied().filter(|a| open.contains(a)).collect(),
@@ -199,6 +207,7 @@ impl Written {
                 return false;
             };
             opened.stale = true;
+            opened.unknown_stale |= unknown;
             true
         });
         whole.sort_unstable();
@@ -223,6 +232,7 @@ impl Written {
                 let opened = self.buffers.get_mut(&address);
                 if let Some(opened) = opened.filter(|opened| opened.opening == opening) {
                     opened.stale = true;
+                    opened.unknown_stale = true;
                     staled.push((address, program));
                 }
             }
@@ -244,6 +254,20 @@ impl Written {
                 Some(_) => Freshness::Fresh,
             },
         }
+    }
+
+    /// Whether `argument` is read as the CPU's ([`Writer::Unseen`]) from a
+    /// buffer that work whose writes are not known left stale since it was
+    /// last opened: that work may have written it through a view the host
+    /// never read (a mark, a kind 5 program's heap descriptors, tables not
+    /// read). Such a read is counted, not refused (§12.4 step 19).
+    pub fn unseen_past_unknown(&self, argument: &Argument) -> bool {
+        argument.writer == Writer::Unseen
+            && !self.lost
+            && self
+                .buffers
+                .get(&argument.buffer)
+                .is_some_and(|opened| opened.unknown_stale)
     }
 }
 
@@ -505,34 +529,47 @@ mod tests {
     #[test]
     fn an_argument_no_view_reached_is_the_cpu_s_whatever_staled_its_buffer() {
         let unseen = |written: &Written| written.freshness(&argument(BUFFER, Writer::Unseen));
+        // Whether that read is counted as past work whose writes are not known.
+        let risked =
+            |written: &Written| written.unseen_past_unknown(&argument(BUFFER, Writer::Unseen));
         let mut written = Written::default();
         assert_eq!(unseen(&written), Freshness::Cpu, "never opened");
+        assert!(!risked(&written));
         written.barrier(record(BUFFER, 0, UAV));
         assert_eq!(unseen(&written), Freshness::Cpu);
         // A writer whose writes are named stales the buffer: still the CPU's.
         written.refused(&Writes::Named(vec![BUFFER]));
         assert_eq!(of(&written, BUFFER), Freshness::Stale);
         assert_eq!(unseen(&written), Freshness::Cpu);
+        assert!(!risked(&written), "named writes miss these bytes");
         // One whose writes are not known: still the CPU's, for no view
-        // read reaches its bytes.
+        // read reaches its bytes, but counted.
         written.refused(&Writes::Unknown);
         assert_eq!(unseen(&written), Freshness::Cpu);
-        // A made dispatch whose wave stopped, too.
+        assert!(risked(&written));
+        // An argument a view reaches is refused, not counted here.
+        assert!(!written.unseen_past_unknown(&argument(BUFFER, Writer::Barrier)));
+        // Opening it again forgets it.
         written.barrier(record(BUFFER, UAV, INDIRECT));
         written.barrier(record(BUFFER, INDIRECT, UAV));
+        assert!(!risked(&written));
+        // A made dispatch whose wave stopped is work not known too.
         written.made(Some(7));
         assert_eq!(written.stops_read(&[true]), [(BUFFER, Some(7))]);
         assert_eq!(of(&written, BUFFER), Freshness::Stale);
         assert_eq!(unseen(&written), Freshness::Cpu);
+        assert!(risked(&written));
         // Seen open before its first record, and partly written: the same.
         let mut first_open = Written::default();
         first_open.barrier(record(BUFFER, UAV, UAV));
         first_open.refused(&Writes::Partly(vec![BUFFER]));
         assert_eq!(unseen(&first_open), Freshness::Cpu);
+        assert!(risked(&first_open), "work before its first record");
         // A lost barrier call: unordered, as a barrier's mark is.
         let mut lost = Written::default();
         lost.lose();
         assert_eq!(unseen(&lost), Freshness::Unordered);
+        assert!(!risked(&lost), "refused, not read");
     }
 
     #[test]

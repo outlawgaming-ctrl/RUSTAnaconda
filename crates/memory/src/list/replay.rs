@@ -577,6 +577,12 @@ pub struct Executed {
     /// (`Hatch::ComputePartialWriter`, docs/shader-draw-form.md §12.4 step
     /// 18). Kept after a host failure: the read happened.
     pub partial_writer_reads: u64,
+    /// Indirect arguments read as the CPU's because no writable view read
+    /// so far reaches them, from a buffer that work whose writes are not
+    /// known left stale since it was last opened
+    /// (`Hatch::IndirectUnseenPastUnknown`, docs/shader-draw-form.md §12.4
+    /// step 19). Kept after a host failure: the read happened.
+    pub unseen_past_unknown_reads: u64,
     /// Times the host submitted its work so far and waited for it to run,
     /// so a fresh indirect argument could be read on the CPU
     /// (`Hatch::IndirectFlush`, compute replay plan C6). Counted after a
@@ -1867,6 +1873,7 @@ fn indirect_counts(
         let counts = read.counts.ok_or(names.not_read)?;
         // The read goes ahead, past a writer replay did not make.
         executed.partial_writer_reads += u64::from(freshness == Freshness::Partial);
+        executed.unseen_past_unknown_reads += u64::from(written.unseen_past_unknown(&argument));
         if counts.contains(&0) {
             empty(names.kind, argument.at, after_work, host, executed);
             Ok(None)
@@ -4984,9 +4991,22 @@ mod tests {
         );
         assert_eq!(host.computes[0].groups, [3, 1, 1]);
         assert_eq!(executed.dispatches_indirect_assumed, 1);
+        // Its writer's writes are not known: the risk is counted, and
+        // stays counted past a host failure.
+        assert_eq!(executed.unseen_past_unknown_reads, 1);
+        assert_eq!(executed.host_failed().unseen_past_unknown_reads, 1);
         let mut host = making([0, 1, 1]);
         let executed = replay(&[&unseen], &mut host);
         assert_eq!(executed.dispatches_indirect_empty_assumed, 1);
+        assert_eq!(executed.unseen_past_unknown_reads, 1);
+        // A writer whose tables name its writes stales the buffer too, but
+        // nothing unknown reached the bytes: not counted.
+        let named = named_writer(ComputeForm::Undescribed);
+        let named = written_through_tables(named, Some(vec![COMPUTE_BUFFER]));
+        let named = last_argument_as(named, Writer::Unseen);
+        let executed = replay(&[&named], &mut making([3, 1, 1]));
+        assert_eq!(executed.dispatches_indirect_assumed, 1);
+        assert_eq!(executed.unseen_past_unknown_reads, 0);
         // A mesh argument the same: its writer is refused (no dispatch map).
         let unseen = last_argument_as(written_then_read(), Writer::Unseen);
         let mut host = holding([6, 1, 1]);
@@ -4996,13 +5016,16 @@ mod tests {
         assert_eq!(executed.draws_refused.of(Unresolved::MeshIndirectStale), 0);
         assert_eq!(executed.draws_made, 1);
         assert_eq!(executed.draws_mesh_indirect_assumed, 1);
+        assert_eq!(executed.unseen_past_unknown_reads, 1);
         let mut host = holding([0, 1, 1]);
         let executed = replay(&[&unseen], &mut host);
         assert_eq!(executed.mesh_indirect_empty_assumed, 1);
+        assert_eq!(executed.unseen_past_unknown_reads, 1);
         // Seen by a writable view, the same mesh argument stays stale.
         let seen = written_then_read();
         let executed = replay(&[&seen], &mut holding([6, 1, 1]));
         assert_eq!(executed.draws_refused.of(Unresolved::MeshIndirectStale), 1);
+        assert_eq!(executed.unseen_past_unknown_reads, 0);
     }
 
     /// A list whose first dispatch, of `writer`'s program, writes
