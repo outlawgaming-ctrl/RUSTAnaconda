@@ -29,8 +29,8 @@ use anaconda_wave::{Error, Refusal, Wave64, LANES};
 /// corpus reads them from that file's source, and a change of its layout
 /// must not quietly drop any.
 const INTERPRETER_INSTRUCTIONS: usize = 467;
-/// How the function of a shader's first instruction starts.
-const INSTRUCTIONS: &str = "uint2 at_";
+/// How the function of a shader's first instruction shape starts.
+const INSTRUCTIONS: &str = "uint2 shape_";
 
 #[test]
 fn the_corpus_is_the_interpreters_tests_and_every_program_lowers() {
@@ -123,7 +123,7 @@ fn every_fetch_lowers_in_place_of_the_call_and_the_corpus_reaches_each_outcome()
             let lane_stops = [FETCH_RANGE, NOT_GIVEN, LANE_NOT_LAUNCHED];
             for (lowered, stops) in [(whole, &lane_stops[..2]), (lane, &lane_stops[..])] {
                 assert_eq!(at_call(&lowered), stops, "{program:#x?}");
-                assert!(lowered.hlsl.contains("uint2 at_1()"), "{program:#x?}");
+                assert!(lowered.hlsl.contains("// at 1:"), "{program:#x?}");
             }
         }
     }
@@ -151,6 +151,41 @@ fn the_helper_programs_reach_each_refusal_for_helpers_and_run_whole() {
     ] {
         assert!(outcomes.contains(&outcome), "{outcome:?}");
     }
+}
+
+#[test]
+fn the_many_case_programs_end_or_stop_at_their_refusal_with_tables_by_the_addition() {
+    // What the WARP shape tests (docs/shader-draw-form.md §12.4 step 31)
+    // take as given: each wave runs every addition, then ends or stops at
+    // the refusal, and the shape tables grow with each addition.
+    use anaconda_shader::{lower_compute_shared, shape_table_entries};
+    use corpus::compute::{interpreted_within, many_instances, REFUSED_SINE};
+    /// Float additions.
+    const COUNT: u32 = 40;
+    /// More steps than the programs take.
+    const LIMIT: u32 = 1000;
+    // An integer addition after each float one, a second after every third.
+    let instructions = 2 * COUNT + COUNT.div_ceil(3);
+    let (ended, _) = interpreted_within(&many_instances(COUNT, None), GROUP_THREADS, LIMIT);
+    for (_, ran, end) in &ended {
+        assert_eq!(*end, Ok(u64::from(instructions + 1)));
+        assert_ne!(ran.vgpr(1, 0), 0, "a float sum");
+    }
+    let stopping = many_instances(COUNT, Some(REFUSED_SINE));
+    let (stopped, _) = interpreted_within(&stopping, GROUP_THREADS, LIMIT);
+    for (_, _, end) in &stopped {
+        let at = instructions as usize;
+        assert!(
+            matches!(end, Err(Error::Refused { offset, .. }) if *offset == at),
+            "{end:?}"
+        );
+    }
+    let entries = |count| {
+        let lowered = lower_compute_shared(&many_instances(count, Some(REFUSED_SINE)), LIMIT);
+        shape_table_entries(&lowered.hlsl)
+    };
+    let grown: Vec<usize> = (1..=COUNT).map(entries).collect();
+    assert!(grown.windows(2).all(|w| w[0] < w[1]), "{grown:?}");
 }
 
 #[test]

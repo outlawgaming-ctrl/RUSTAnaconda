@@ -74,7 +74,7 @@ fn a_survey_goes_on_past_an_instruction_that_stops_every_wave() {
     // Lowering sees the first stop only.
     let lowered = lower(&program, 1);
     assert_eq!(lowered.stops().len(), 1);
-    assert!(!lowered.hlsl.contains("uint2 at_1()"));
+    assert!(!lowered.hlsl.contains("// at 1:"));
 
     let found = survey(&program);
     assert_eq!(found.reached, 4);

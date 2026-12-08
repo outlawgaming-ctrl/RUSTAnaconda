@@ -3560,3 +3560,76 @@ compute, and drawn from what the waves exported.
    removed), clippy-clean for a Windows target; on WARP, in Windows CI
    only, a second program with the same entry gets its pipeline (that it
    shares the job is shown only by the unit tests); not run in the game.
+
+31. Built, one function per instruction shape (after the planning of the
+   large entry of step 30). That entry is about 3 MB of HLSL: one
+   function and one `run` case per instruction, over two thousand, with
+   their own lane loops, all inlined into one loop. Most of its cases
+   differ from another only in their `u` literals: the registers, the
+   stop numbers, where the wave goes next. **The form:** the lowering
+   (`shape.rs`, pure text logic, linear in the text) keys each case by
+   its text with comment lines dropped and each `u` literal a hole;
+   `case` labels and numbers with no `u` (array sizes) stay in the key.
+   Each key, a shape, is one function `shape_N(shape_pc, shape_first)`.
+   Per hole over the shape's cases: the same value in all stays a
+   literal; the dword plus the same number in all is written from
+   `shape_pc`; any other is read from `static const uint shape_args[]`,
+   from the case's first argument on. `static const uint2 shape_rows[]`
+   gives each dword its shape (0 for none) and first argument, its
+   disassembly as a comment, and a row 0 past the program; `run`
+   switches on `shape_rows[min(pc, SHAPE_ROWS - 1u)].x`, not `pc`, so
+   a dword with no instruction or past the program has no case and stops
+   with `NO_CASE` as before. Shapes are numbered by their first dword, so
+   the text is the same every run. Every entry has this form, small or
+   large: a shape of one case is its old text. Each case runs the same
+   statements with the same values, so steps, stops and their order are
+   unchanged; nothing is skipped: no switch, no hatch. The float unit's
+   second run calls the same shape at the same dword. **The route:** each
+   entry's first line gives the entries of its shape tables and of its
+   instructions' own tables, lane patterns and fetch tables
+   (`shape_table_entries`). FXC puts a table indexed at run time in its
+   immediate constant buffer, at most 4096 entries of one element each,
+   so an entry with more than `FXC_SHAPE_ENTRIES` (3072, a quarter left
+   for the prelude's fixed tables) goes to DXC, as one of at least
+   `ANACONDA_DXC_LEAST_BYTES` does; 0 there still sends none. A
+   synthetic program of 1,201 instructions (300 each of `v_add_f32`,
+   `v_mul_f32`, `v_mov_b32`, `s_add_u32`) went from 1,554,202 to 194,477
+   bytes in 5 shapes, about 95 KB of it the prelude; its tables hold
+   6,302 entries, so it goes to DXC. Limits: the FXC table limit is the
+   Direct3D limit, not measured on FXC; the large entry's compile and
+   pipeline times with this form, and the GPU cost of reading the
+   arguments from a table, are not measured; run time is otherwise as
+   before (two dispatches per float instruction). **Only large programs
+   share:** a shared function reads its registers at indices from the
+   table, which FXC compiles to indexed temporaries, slower on the GPU,
+   and on one pixel entry of a replay run FXC failed with an internal
+   error ("source register relative index temp register ... uninitialized").
+   So cases share a function only once their text is
+   `SHARE_LEAST_BYTES` (1 MiB) or more; below it each case keeps a
+   function of its own with its literals, through the same rows table.
+   In that run the large entry came to 436,555 chars, compiled by DXC in
+   about 1 s, and its pipeline was made in about 2 s, where before the
+   driver did not finish it. Not built: tables in a
+   buffer in place of the immediate constant buffer, merging the cases of
+   a block, fusing `write_lanes` into the lane loop.
+
+   Proof: compiled and unit tested (a round trip over every corpus
+   program in the wave, lane and compute forms that puts each row's
+   arguments back into its shape's text and compares with the case's
+   text, the corpus included in the unit tests; two cases that differ in
+   registers giving one shape, two rows and an argument per differing
+   literal; a branch back as the dword less its distance; a label, an
+   array size and a literal the same in all staying in the shape, the
+   label rule seen failing when removed; comments out of the key and on
+   the rows; a dword with no case reading row 0, the row past the end
+   seen failing when removed; the numbering by first dword; a program of
+   467 additions under 400 KB; the first line's count, a DPP lane table included; the route by the
+   tables and its 0), and clippy-clean for a Windows target. Written for
+   Windows CI, which has not run them: the program of many float and
+   lane cases, its stop numbers read from the argument table, with the
+   largest tables FXC is given, ending and stopped by
+   a refusal, by FXC and by DXC, and one past those tables by DXC, each
+   leaving the waves, memory, steps and stops by reason the interpreter
+   leaves; the existing compares run the shaped form. Not run in the
+   game: the next run tells the large entry's compile and pipeline times
+   and the mesh draws made.

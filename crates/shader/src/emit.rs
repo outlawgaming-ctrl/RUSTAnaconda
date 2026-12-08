@@ -454,6 +454,9 @@ pub(crate) struct Emitter<'a> {
     pub(crate) gather_assumed: Option<u32>,
     /// Whether a gather was lowered with that value.
     pub(crate) gathers: bool,
+    /// Whether cases alike in all but their literals share a function
+    /// whatever the program's size (`crate::SHARE_LEAST_BYTES`).
+    pub(crate) share_always: bool,
 }
 
 impl<'a> Emitter<'a> {
@@ -481,6 +484,7 @@ impl<'a> Emitter<'a> {
             writable: false,
             gather_assumed: None,
             gathers: false,
+            share_always: false,
         }
     }
 
@@ -494,6 +498,7 @@ impl<'a> Emitter<'a> {
             barycentrics: self.barycentrics,
             writable: self.writable,
             gather_assumed: self.gather_assumed,
+            share_always: self.share_always,
             ..Emitter::new(self.program, self.layout.lanes())
         }
     }

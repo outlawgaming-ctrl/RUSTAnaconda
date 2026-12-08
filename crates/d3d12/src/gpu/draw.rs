@@ -16,9 +16,10 @@ use anaconda_memory::{Descriptions, DrawPipeline, KeyBytes};
 use anaconda_pipeline::launch::StageMap;
 use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::{
-    COMPUTE_STOPS, ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS, IMAGE_REGISTER, MEMORY1_REGISTER,
-    PIXEL_PROFILE, PIXEL_STOPS, PROFILE, VERTEX_PROFILE, VERTEX_STOPS, WAVES_REGISTER,
-    WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER,
+    shape_table_entries, COMPUTE_STOPS, ENTRY, FXC_SHAPE_ENTRIES, GEOMETRY_PROFILE, GEOMETRY_STOPS,
+    IMAGE_REGISTER, MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS, PROFILE, VERTEX_PROFILE,
+    VERTEX_STOPS, WAVES_REGISTER, WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER,
+    WRITABLE_MEMORY_REGISTER,
 };
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
@@ -1207,10 +1208,13 @@ fn key(p: &DrawPipeline<'_>) -> PipelineKey {
 
 /// `hlsl` compiled for `profile` now, dumped and logged: by DXC for its
 /// stage's 6.0 profile when the text is at least
-/// `ANACONDA_DXC_LEAST_BYTES` long and DXC is available, else by FXC. The
-/// choice is by the text's length alone, so the same every run, for the
+/// `ANACONDA_DXC_LEAST_BYTES` long or its tables are more than FXC
+/// takes, and DXC is available, else by FXC. The choice is by the text
+/// alone (its length and first line), so the same every run, for the
 /// workers and the in-line path alike. Without DXC a large entry goes to
-/// FXC, which may never finish, so a line says so at its start.
+/// FXC, which may never finish, and one whose tables FXC does not take
+/// fails to compile ("does not compile"); a line says so at its start.
+/// With the threshold 0 every entry goes to FXC, with no such line.
 fn compiled(hlsl: &str, profile: &'static str) -> Code {
     dump(hlsl, profile);
     if let Some(target) = dxc_target(hlsl, profile) {
@@ -1260,9 +1264,11 @@ struct Queued {
 }
 
 /// The 6.0 profile DXC compiles `hlsl` for, when it goes to DXC by its
-/// length; the same choice for the queue and the compile.
+/// length or its shape tables; the same choice for the queue and the
+/// compile.
 fn dxc_target(hlsl: &str, profile: &str) -> Option<&'static str> {
-    dxc_profile(profile).filter(|_| uses_dxc(hlsl.len(), dxc::least_bytes()))
+    let fxc_tables = shape_table_entries(hlsl) <= FXC_SHAPE_ENTRIES;
+    dxc_profile(profile).filter(|_| uses_dxc(hlsl.len(), fxc_tables, dxc::least_bytes()))
 }
 
 /// Whether DXC compiles `hlsl` for `profile`: its target, and DXC loaded

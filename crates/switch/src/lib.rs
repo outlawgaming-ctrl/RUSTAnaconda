@@ -278,7 +278,7 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_DXC_LEAST_BYTES",
         kind: Kind::Performance,
         default: Default::Count(1_048_576),
-        doc: "A host entry whose HLSL is at least this many bytes compiles with DXC at -O0 (shader model 6.0) instead of FXC, which does not finish on very large entries. 0: none. 1: every entry, to compare the two compilers' frames.",
+        doc: "A host entry whose HLSL is at least this many bytes, or whose shape tables are more than FXC's immediate constant buffer takes (docs/shader-draw-form.md §12.4 step 31), compiles with DXC at -O0 (shader model 6.0) instead of FXC, which does not finish on very large entries. 0: none. 1: every entry, to compare the two compilers' frames.",
     },
     Switch {
         name: "ANACONDA_REQUIRE_DXC",

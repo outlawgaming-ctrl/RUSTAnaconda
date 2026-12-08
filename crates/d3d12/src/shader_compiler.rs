@@ -1,8 +1,10 @@
 //! Which compiler a host entry goes to, and where DXC is found
-//! (docs/shader-draw-form.md §12.4 step 30): decided without a GPU, so
-//! tested on every platform. FXC compiles every entry below
-//! [`DXC_LEAST_BYTES`] of HLSL; DXC, loaded at run time from the user's
-//! machine (`gpu::dxc`), the larger ones, which FXC does not finish.
+//! (docs/shader-draw-form.md §12.4 steps 30 and 31): decided without a
+//! GPU, so tested on every platform. FXC compiles every entry below
+//! [`DXC_LEAST_BYTES`] of HLSL whose shape tables FXC takes
+//! (`anaconda_shader::FXC_SHAPE_ENTRIES`); DXC, loaded at run time from
+//! the user's machine (`gpu::dxc`), the others: FXC does not finish the
+//! larger ones and refuses tables past its immediate constant buffer.
 
 use std::path::{Path, PathBuf};
 
@@ -38,10 +40,12 @@ const DIGEST: std::ops::Range<usize> = 4..20;
 /// The numbers in an SDK version's folder name (`10.0.22621.0`).
 const VERSION_PARTS: usize = 4;
 
-/// Whether an entry of `length` bytes of HLSL is compiled by DXC under the
-/// threshold `least` (`ANACONDA_DXC_LEAST_BYTES`): 0 sends none there.
-pub fn uses_dxc(length: usize, least: usize) -> bool {
-    least != 0 && length >= least
+/// Whether an entry of `length` bytes of HLSL is compiled by DXC under
+/// the threshold `least` (`ANACONDA_DXC_LEAST_BYTES`): from the threshold
+/// up, and when FXC does not take its shape tables (`fxc_tables`, at most
+/// `anaconda_shader::FXC_SHAPE_ENTRIES` entries); 0 sends none there.
+pub fn uses_dxc(length: usize, fxc_tables: bool, least: usize) -> bool {
+    least != 0 && (length >= least || !fxc_tables)
 }
 
 /// The length a queued entry of `length` bytes is ranked by: one that
@@ -152,12 +156,18 @@ mod tests {
 
     #[test]
     fn dxc_takes_entries_from_the_threshold_up_and_none_at_0() {
-        assert!(!uses_dxc(DXC_LEAST_BYTES - 1, DXC_LEAST_BYTES));
-        assert!(uses_dxc(DXC_LEAST_BYTES, DXC_LEAST_BYTES));
-        assert!(uses_dxc(DXC_LEAST_BYTES + 1, DXC_LEAST_BYTES));
-        assert!(!uses_dxc(0, 0), "0 sends no entry to DXC");
-        assert!(!uses_dxc(usize::MAX, 0), "0 sends no entry to DXC");
-        assert!(uses_dxc(1, 1), "1 sends every entry to DXC");
+        assert!(!uses_dxc(DXC_LEAST_BYTES - 1, true, DXC_LEAST_BYTES));
+        assert!(uses_dxc(DXC_LEAST_BYTES, true, DXC_LEAST_BYTES));
+        assert!(uses_dxc(DXC_LEAST_BYTES + 1, true, DXC_LEAST_BYTES));
+        assert!(!uses_dxc(0, true, 0), "0 sends no entry to DXC");
+        assert!(!uses_dxc(usize::MAX, true, 0), "0 sends no entry to DXC");
+        assert!(uses_dxc(1, true, 1), "1 sends every entry to DXC");
+    }
+
+    #[test]
+    fn dxc_takes_a_small_entry_whose_shape_tables_fxc_does_not() {
+        assert!(uses_dxc(1, false, DXC_LEAST_BYTES));
+        assert!(!uses_dxc(1, false, 0), "0 sends no entry to DXC");
     }
 
     #[test]

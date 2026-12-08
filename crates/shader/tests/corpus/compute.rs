@@ -3,7 +3,7 @@
 //! worlds' memory where no other group writes, so the pass's result does
 //! not depend on the order its groups run in.
 
-use super::{memory, STEP_LIMIT};
+use super::{memory, ENDPGM, STEP_LIMIT};
 use anaconda_shader::Region;
 use anaconda_wave::compute::{launch, GROUP_THREADS};
 use anaconda_wave::memory::{Memory, DWORD_BYTES};
@@ -136,6 +136,59 @@ pub const GROUP_GATHERS: &[u32] = &[
 /// memory.
 pub const GROUP_BARRIER: &[u32] = &[0xbf8a_0000, 0xbf81_0000];
 
+/// `v_sin_f32 v0, v1`: refused whatever the wave holds.
+pub const REFUSED_SINE: u32 = 0x7e00_6b01;
+/// The VOP2 opcode field's shift.
+const VOP2_OP_SHIFT: u32 = 25;
+/// The VOP2 destination field's shift.
+const VOP2_DST_SHIFT: u32 = 17;
+/// The VOP2 VGPR source 1 field's shift.
+const VOP2_SRC1_SHIFT: u32 = 9;
+/// `v_add_f32`'s VOP2 opcode.
+const V_ADD_F32: u32 = 3;
+/// `v_add_nc_u32`'s VOP2 opcode.
+const V_ADD_NC_U32: u32 = 0x25;
+/// The first VGPR as a VOP2 source 0.
+const VGPR_SOURCE: u32 = 256;
+/// The float inline constants 0.5, 1.0, 2.0 and 4.0 as a source 0.
+const FLOAT_CONSTANTS: [u32; 4] = [240, 242, 244, 246];
+/// VGPRs each kind of addition of [`many_instances`] cycles through.
+const CYCLED: u32 = 16;
+/// The first VGPR the float additions write, past v0, the thread number,
+/// whose small integers are denormal floats.
+const FIRST_FLOAT: u32 = 1;
+
+/// `v_<op> v<dst>, <src0>, v<src1>` in the VOP2 encoding.
+fn vop2(op: u32, dst: u32, src0: u32, src1: u32) -> u32 {
+    op << VOP2_OP_SHIFT | dst << VOP2_DST_SHIFT | src1 << VOP2_SRC1_SHIFT | src0
+}
+
+/// `count` float additions of a constant (v_add_f32), each followed by an
+/// integer addition (v_add_nc_u32), and every third by a second, each pair
+/// of registers its own among 16, then `last`, if any, and `s_endpgm`:
+/// many cases of one float shape and of one lane shape
+/// (docs/shader-draw-form.md §12.4 step 31). The extra integer additions,
+/// which do not stop, move the float additions' dwords against their stop
+/// numbers, so those and the next dword come from the argument table. The
+/// floats stay small sums of the constants from 0: exact, never denormal.
+pub fn many_instances(count: u32, last: Option<u32>) -> Vec<u32> {
+    let mut program = Vec::new();
+    for i in 0..count {
+        let (dst, src) = (FIRST_FLOAT + i % CYCLED, FIRST_FLOAT + (i + 5) % CYCLED);
+        let constant = FLOAT_CONSTANTS[i as usize % FLOAT_CONSTANTS.len()];
+        program.push(vop2(V_ADD_F32, dst, constant, src));
+        let int = |reg| reg + CYCLED;
+        let sum = vop2(V_ADD_NC_U32, int(dst), VGPR_SOURCE + src, int(src));
+        program.push(sum);
+        if i % 3 == 0 {
+            program.push(sum);
+        }
+    }
+    program.extend(last);
+    program.push(ENDPGM);
+    program
+}
+
 /// The wave every group of the pass is launched from: no register set,
 /// given the worlds' memory.
 pub fn head() -> Wave64 {
@@ -156,6 +209,16 @@ pub fn interpreted(program: &[u32]) -> (Vec<Group>, Memory) {
 /// As [`interpreted`], for groups of `threads` threads: a partial wave
 /// when fewer than [`GROUP_THREADS`].
 pub fn interpreted_threads(program: &[u32], threads: usize) -> (Vec<Group>, Memory) {
+    interpreted_within(program, threads, STEP_LIMIT)
+}
+
+/// As [`interpreted_threads`], each wave stopped after `step_limit`
+/// steps.
+pub fn interpreted_within(
+    program: &[u32],
+    threads: usize,
+    step_limit: u32,
+) -> (Vec<Group>, Memory) {
     let mut memory = memory();
     let mut waves = Vec::new();
     for group in 0..GROUPS {
@@ -163,7 +226,7 @@ pub fn interpreted_threads(program: &[u32], threads: usize) -> (Vec<Group>, Memo
         from.memory = memory.clone();
         let launched = launch(&from, GROUP_SGPR.into(), group, threads);
         let mut ran = launched.clone();
-        let ended = ran.run(program, u64::from(STEP_LIMIT));
+        let ended = ran.run(program, u64::from(step_limit));
         memory = ran.memory.clone();
         waves.push((launched, ran, ended));
     }
