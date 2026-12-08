@@ -787,6 +787,9 @@ pub struct ComputeFacts {
     pub threads: usize,
     /// Its entry's length and whether DXC compiles it, taken before the
     /// text went to a worker: its wide entry's rank in the compile queue.
+    /// The wide text is about 3.6 KB longer, so a default entry just
+    /// under `ANACONDA_DXC_LEAST_BYTES` gets a wide one DXC compiles that
+    /// is queued and counted as an FXC job of the default length.
     pub rank: (usize, bool),
 }
 
@@ -916,6 +919,12 @@ impl DrawPipelines {
             Ok(_) => compute_root_signature(&device, COMPUTE_REGIONS),
             Err(e) => Err(e.clone()),
         };
+        // Said once here: `widen` refuses every dispatch that wants it.
+        if let (Ok(_), Err(e)) = (&compute_root, &compute_root_wide) {
+            eprintln!(
+                "[graphics] the {COMPUTE_REGIONS}-region compute root signature: {e}; no program gets a wide entry"
+            );
+        }
         if !shader_model_6(&device) {
             eprintln!(
                 "[graphics] the device has no shader model 6.0: entries compiled by DXC (ANACONDA_DXC_LEAST_BYTES) will get no pipeline"
