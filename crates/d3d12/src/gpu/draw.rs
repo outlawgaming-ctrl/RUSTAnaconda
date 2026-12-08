@@ -1,12 +1,15 @@
 //! Host graphics pipelines from the draw form's vertex and pixel entries
-//! (docs/shader-draw-form.md §5, §8 step 6): FXC, the entries' root
+//! (docs/shader-draw-form.md §5, §8 step 6): FXC (DXC for an entry of
+//! `ANACONDA_DXC_LEAST_BYTES` or more, §12.4 step 30), the entries' root
 //! signature, and the pipeline over them; for a mesh pipeline, also the
 //! compute pipeline of its waves over the wave form's root signature
 //! (§12.4 step 4).
 
 use super::blit::{blob_bytes, blob_text};
+use super::dxc;
 use super::replay::{Pipeline, WavesPipeline};
 use crate::compile_queue::{reply, try_again, Class, CompileQueue, JobOver, Reply};
+use crate::shader_compiler::{dxc_profile, uses_dxc};
 use anaconda_memory::list::replay::Unresolved;
 use anaconda_memory::list::resolve::DrawFacts;
 use anaconda_memory::{Descriptions, DrawPipeline, KeyBytes};
@@ -145,6 +148,23 @@ pub fn highest_level(device: &ID3D12Device) -> Result<D3D_FEATURE_LEVEL, String>
     }
     .map_err(|e| format!("cannot read the feature levels: {e}"))?;
     Ok(data.MaxSupportedFeatureLevel)
+}
+
+/// Whether `device` runs shader model 6.0, which DXC's containers need;
+/// a runtime that cannot say runs none.
+fn shader_model_6(device: &ID3D12Device) -> bool {
+    let mut data = D3D12_FEATURE_DATA_SHADER_MODEL {
+        HighestShaderModel: D3D_SHADER_MODEL_6_0,
+    };
+    // SAFETY: `data` outlives the call.
+    let read = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_SHADER_MODEL,
+            &mut data as *mut _ as *mut c_void,
+            std::mem::size_of_val(&data) as u32,
+        )
+    };
+    read.is_ok() && data.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_0.0
 }
 
 /// The root signature of the draw entries: `memory` (t0), one region's
@@ -558,7 +578,7 @@ fn stencil_ops(ops: &StencilOps) -> D3D12_DEPTH_STENCILOP_DESC {
     }
 }
 
-/// An entry's compiled code, or FXC's refusal.
+/// An entry's compiled code, or the compiler's refusal.
 type Code = Result<Vec<u8>, String>;
 
 /// An entry being compiled aside, with whether its job is over, or done.
@@ -608,8 +628,8 @@ pub struct DrawPipelines {
     /// The compute root signature of mesh pipelines' waves, or why the
     /// device makes no mesh pipelines.
     compute_root: Result<ID3D12RootSignature, String>,
-    /// Each entry compiled, or FXC's refusal, so a refused entry many
-    /// pipelines share is compiled once; or being compiled aside.
+    /// Each entry compiled, or the compiler's refusal, so a refused entry
+    /// many pipelines share is compiled once; or being compiled aside.
     compiled: HashMap<(String, &'static str), Compile>,
     /// Whether [`described`](DrawPipelines::described) compiles new entries
     /// aside and refuses their draws until done, instead of waiting.
@@ -702,6 +722,11 @@ impl DrawPipelines {
             Ok(_) => compute_root_signature(&device),
             Err(e) => Err(e.clone()),
         };
+        if !shader_model_6(&device) {
+            eprintln!(
+                "[graphics] the device has no shader model 6.0: entries compiled by DXC (ANACONDA_DXC_LEAST_BYTES) will get no pipeline"
+            );
+        }
         DrawPipelines {
             device,
             root,
@@ -919,9 +944,16 @@ impl DrawPipelines {
         code: Code,
         facts: Arc<ComputeFacts>,
     ) -> (Computed, Result<(Pipeline, Arc<ComputeFacts>), Unresolved>) {
-        match code.and_then(|cs| compute_pipeline(&self.device, &root, &cs)) {
-            Ok(state) => {
-                eprintln!("[graphics] compute program {program}: host pipeline made");
+        let made = code.and_then(|cs| {
+            let started = Instant::now();
+            compute_pipeline(&self.device, &root, &cs).map(|state| (state, started.elapsed()))
+        });
+        match made {
+            Ok((state, made_in)) => {
+                eprintln!(
+                    "[graphics] compute program {program}: host pipeline made in {} ms",
+                    made_in.as_millis()
+                );
                 let made = Ok((compute_pipeline_of(&state, root, true), facts.clone()));
                 (Computed::Made(Ok((state, facts))), made)
             }
@@ -1113,9 +1145,34 @@ fn key(p: &DrawPipeline<'_>) -> PipelineKey {
     )
 }
 
-/// `hlsl` compiled for `profile` now, dumped and logged.
+/// `hlsl` compiled for `profile` now, dumped and logged: by DXC for its
+/// stage's 6.0 profile when the text is at least
+/// `ANACONDA_DXC_LEAST_BYTES` long and DXC is available, else by FXC. The
+/// choice is by the text's length alone, so the same every run, for the
+/// workers and the in-line path alike. Without DXC a large entry goes to
+/// FXC, which may never finish, so a line says so at its start.
 fn compiled(hlsl: &str, profile: &'static str) -> Code {
     dump(hlsl, profile);
+    let target = dxc_profile(profile).filter(|_| uses_dxc(hlsl.len(), dxc::least_bytes()));
+    if let Some(target) = target {
+        match dxc::loaded() {
+            Ok(dxc) => {
+                let started = Instant::now();
+                let code = dxc.compile(hlsl, ENTRY, target);
+                eprintln!(
+                    "[graphics] {target} compiled by DXC in {} ms ({} chars, {} bytes)",
+                    started.elapsed().as_millis(),
+                    hlsl.len(),
+                    code.as_ref().map_or(0, Vec::len)
+                );
+                return code.map_err(|e| format!("the {target} entry does not compile: {e}"));
+            }
+            Err(why) => eprintln!(
+                "[graphics] {profile} entry of {} chars: DXC not available ({why}), compiling with FXC",
+                hlsl.len()
+            ),
+        }
+    }
     let started = Instant::now();
     let code = compile(hlsl, ENTRY, profile);
     eprintln!(
@@ -1161,7 +1218,7 @@ fn aside(hlsl: String, profile: &'static str, class: Class) -> (Receiver<Code>, 
             lock_queued(&jobs.0).workers += 1;
             let worker = jobs.clone();
             let spawned = std::thread::Builder::new()
-                .name(format!("fxc {i}"))
+                .name(format!("compile {i}"))
                 .spawn(move || compile_worker(&worker));
             if let Err(e) = spawned {
                 lock_queued(&jobs.0).workers -= 1;
@@ -1242,7 +1299,7 @@ fn compile_worker(jobs: &Jobs) {
     }
 }
 
-/// The most compile workers: FXC holds a core each for seconds.
+/// The most compile workers: the compiler holds a core each for seconds.
 const COMPILE_WORKERS_MAX: usize = 4;
 
 /// Writes `hlsl` to the `ANACONDA_HLSL_DUMP` folder, if one is set, and
