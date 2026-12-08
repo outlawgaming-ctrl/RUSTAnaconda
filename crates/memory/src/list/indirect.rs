@@ -48,10 +48,12 @@ pub enum Writer {
     Copy,
     /// Only buffer barrier records, but no writable view read from a
     /// dispatch's root table overlaps the argument's bytes
-    /// (docs/shader-draw-form.md §12.4 step 18): read as the CPU's
-    /// (`Hatch::ComputeIndirectAssumed`), unless work whose writes are not
-    /// known left its buffer stale, which may have written it through a
-    /// view the host never read. Then it is read as [`Writer::Barrier`].
+    /// (docs/shader-draw-form.md §12.4 steps 18 and 19): read as the CPU's
+    /// whatever replay saw of its buffer (`Hatch::ComputeIndirectAssumed`,
+    /// `Hatch::MeshIndirectAssumed`). Work whose writes are not known
+    /// stales the buffer but is not taken to reach these bytes: an
+    /// argument read before its writer's tables were seen is taken as the
+    /// CPU's, the risk those hatches count.
     Unseen,
 }
 
@@ -98,10 +100,6 @@ struct Opened {
     open: bool,
     /// A dispatch was refused while it was open, since it was last opened.
     stale: bool,
-    /// Work whose writes are not known left it stale, since it was last
-    /// opened: a mark, a refused dispatch of [`Writes::Unknown`], a made
-    /// dispatch whose wave stopped, or work before its first record.
-    unknown_stale: bool,
     /// A refused dispatch of a group-shared program named it while it was
     /// open, since it was last opened ([`Writes::Partly`]).
     partial: bool,
@@ -143,7 +141,6 @@ impl Written {
             (None, after) => Opened {
                 open: after,
                 stale: before,
-                unknown_stale: before,
                 partial: false,
                 opening: 0,
             },
@@ -151,7 +148,6 @@ impl Written {
             (Some(was), true) => Opened {
                 open: true,
                 stale: false,
-                unknown_stale: false,
                 partial: false,
                 opening: was.opening + 1,
             },
@@ -186,7 +182,6 @@ impl Written {
     /// already or not: a host can name each writer of a buffer.
     pub fn refused(&mut self, writes: &Writes) -> Vec<u64> {
         let Written { buffers, open, .. } = self;
-        let unknown = *writes == Writes::Unknown;
         let mut whole: Vec<u64> = match writes {
             Writes::Unknown => open.iter().copied().collect(),
             Writes::Named(named) => named.iter().copied().filter(|a| open.contains(a)).collect(),
@@ -204,7 +199,6 @@ impl Written {
                 return false;
             };
             opened.stale = true;
-            opened.unknown_stale |= unknown;
             true
         });
         whole.sort_unstable();
@@ -229,7 +223,6 @@ impl Written {
                 let opened = self.buffers.get_mut(&address);
                 if let Some(opened) = opened.filter(|opened| opened.opening == opening) {
                     opened.stale = true;
-                    opened.unknown_stale = true;
                     staled.push((address, program));
                 }
             }
@@ -243,10 +236,7 @@ impl Written {
             Writer::Cpu => Freshness::Cpu,
             Writer::Copy => Freshness::Unordered,
             Writer::Barrier | Writer::Unseen if self.lost => Freshness::Unordered,
-            Writer::Unseen => match self.buffers.get(&argument.buffer) {
-                Some(opened) if opened.unknown_stale => Freshness::Stale,
-                _ => Freshness::Cpu,
-            },
+            Writer::Unseen => Freshness::Cpu,
             Writer::Barrier => match self.buffers.get(&argument.buffer) {
                 None => Freshness::Unordered,
                 Some(opened) if opened.stale => Freshness::Stale,
@@ -513,34 +503,46 @@ mod tests {
     }
 
     #[test]
-    fn an_argument_no_view_reached_is_the_cpu_s_unless_unknown_work_staled_it() {
+    fn an_argument_no_view_reached_is_the_cpu_s_whatever_staled_its_buffer() {
         let unseen = |written: &Written| written.freshness(&argument(BUFFER, Writer::Unseen));
         let mut written = Written::default();
         assert_eq!(unseen(&written), Freshness::Cpu, "never opened");
         written.barrier(record(BUFFER, 0, UAV));
         assert_eq!(unseen(&written), Freshness::Cpu);
-        // A writer whose writes are named stales it: still the CPU's.
+        // A writer whose writes are named stales the buffer: still the CPU's.
         written.refused(&Writes::Named(vec![BUFFER]));
         assert_eq!(of(&written, BUFFER), Freshness::Stale);
         assert_eq!(unseen(&written), Freshness::Cpu);
-        // One whose writes are not known: refused, as a barrier's mark is.
+        // One whose writes are not known: still the CPU's, for no view
+        // read reaches its bytes.
         written.refused(&Writes::Unknown);
-        assert_eq!(unseen(&written), Freshness::Stale);
-        // Opening it again forgets it.
+        assert_eq!(unseen(&written), Freshness::Cpu);
+        // A made dispatch whose wave stopped, too.
         written.barrier(record(BUFFER, UAV, INDIRECT));
         written.barrier(record(BUFFER, INDIRECT, UAV));
-        assert_eq!(unseen(&written), Freshness::Cpu);
-        // A made dispatch whose wave stopped is work not known too.
         written.made(Some(7));
         assert_eq!(written.stops_read(&[true]), [(BUFFER, Some(7))]);
-        assert_eq!(unseen(&written), Freshness::Stale);
-        // Seen open before its first record: unknown work.
+        assert_eq!(of(&written, BUFFER), Freshness::Stale);
+        assert_eq!(unseen(&written), Freshness::Cpu);
+        // Seen open before its first record, and partly written: the same.
         let mut first_open = Written::default();
         first_open.barrier(record(BUFFER, UAV, UAV));
-        assert_eq!(unseen(&first_open), Freshness::Stale);
+        first_open.refused(&Writes::Partly(vec![BUFFER]));
+        assert_eq!(unseen(&first_open), Freshness::Cpu);
         // A lost barrier call: unordered, as a barrier's mark is.
         let mut lost = Written::default();
         lost.lose();
         assert_eq!(unseen(&lost), Freshness::Unordered);
+    }
+
+    #[test]
+    fn an_argument_a_writable_view_reached_stays_stale_after_unknown_work() {
+        let mut written = Written::default();
+        written.barrier(record(BUFFER, 0, UAV));
+        written.refused(&Writes::Unknown);
+        let seen = argument(BUFFER, Writer::Barrier);
+        assert_eq!(written.freshness(&seen), Freshness::Stale);
+        let unseen = argument(BUFFER, Writer::Unseen);
+        assert_eq!(written.freshness(&unseen), Freshness::Cpu);
     }
 }

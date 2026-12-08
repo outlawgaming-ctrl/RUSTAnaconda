@@ -4954,6 +4954,57 @@ mod tests {
         assert_eq!(executed.dispatches_indirect_empty_assumed, 0);
     }
 
+    /// `r` with its last command's argument marked by `writer` in place
+    /// of what the queue found.
+    fn last_argument_as(mut r: Recording, writer: Writer) -> Recording {
+        let index = r.commands().len() - 1;
+        let mut found: Vec<_> = (0..index)
+            .filter_map(|i| Some((i, r.argument(i)?)))
+            .collect();
+        let argument = r.argument(index).unwrap();
+        found.push((index, Argument { writer, ..argument }));
+        r.set_arguments(found);
+        r
+    }
+
+    #[test]
+    fn an_unseen_argument_past_a_refused_writer_is_read_as_the_cpu_s_and_counted() {
+        // The writer is refused, so its buffer is stale, but no writable
+        // view read reaches the argument: read at once, made, counted.
+        let refused_writer = compute_of(1, ComputeForm::Undescribed);
+        let unseen = last_argument_as(written_then_dispatched(refused_writer), Writer::Unseen);
+        let mut host = making([3, 1, 1]);
+        let executed = replay(&[&unseen], &mut host);
+        assert_eq!(host.reads, [(COMPUTE_AT, false)], "the CPU's: no wait");
+        assert_eq!(
+            executed
+                .dispatches_refused
+                .of(Unresolved::ComputeIndirectStale),
+            0
+        );
+        assert_eq!(host.computes[0].groups, [3, 1, 1]);
+        assert_eq!(executed.dispatches_indirect_assumed, 1);
+        let mut host = making([0, 1, 1]);
+        let executed = replay(&[&unseen], &mut host);
+        assert_eq!(executed.dispatches_indirect_empty_assumed, 1);
+        // A mesh argument the same: its writer is refused (no dispatch map).
+        let unseen = last_argument_as(written_then_read(), Writer::Unseen);
+        let mut host = holding([6, 1, 1]);
+        let executed = replay(&[&unseen], &mut host);
+        assert_eq!(executed.dispatches_refused.of(Unresolved::Compute), 1);
+        assert_eq!(host.reads, [(MESH_AT, false)], "the CPU's: no wait");
+        assert_eq!(executed.draws_refused.of(Unresolved::MeshIndirectStale), 0);
+        assert_eq!(executed.draws_made, 1);
+        assert_eq!(executed.draws_mesh_indirect_assumed, 1);
+        let mut host = holding([0, 1, 1]);
+        let executed = replay(&[&unseen], &mut host);
+        assert_eq!(executed.mesh_indirect_empty_assumed, 1);
+        // Seen by a writable view, the same mesh argument stays stale.
+        let seen = written_then_read();
+        let executed = replay(&[&seen], &mut holding([6, 1, 1]));
+        assert_eq!(executed.draws_refused.of(Unresolved::MeshIndirectStale), 1);
+    }
+
     /// A list whose first dispatch, of `writer`'s program, writes
     /// [`COMPUTE_BUFFER`] between barriers that open and close it, and
     /// whose second, of program 2, reads its counts there.

@@ -318,7 +318,10 @@ pub enum Hatch {
     /// mark for the bytes of an argument that no writable view read from a
     /// dispatch's root table overlaps (docs/shader-draw-form.md §12.4 step
     /// 18): nothing shows the title's GPU writes them through a view the
-    /// host never saw. Removed when a run shows the argument's layout and
+    /// host never saw. That holds whatever stales the buffer, even work
+    /// whose writes are not known (step 19), so the count also records
+    /// the risk of an argument read before its writer's tables were seen.
+    /// Removed when a run shows the argument's layout and
     /// GPU-written memory is tracked whole (docs/design.md §5 step 6).
     ComputeIndirectAssumed,
     /// An indirect argument read from a buffer that a refused dispatch of a

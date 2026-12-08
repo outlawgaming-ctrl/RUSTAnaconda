@@ -192,9 +192,9 @@ impl WriteTargets {
     /// to write it (docs/shader-draw-form.md §12.4 step 18): a buffer
     /// barrier's mark holds only where a writable view read so far
     /// overlaps its three counts; elsewhere it is [`Writer::Unseen`], the
-    /// CPU's unless work whose writes are not known stales its buffer
-    /// (`Hatch::ComputeIndirectAssumed`). A copy's mark is kept: the copy
-    /// landed out of order either way.
+    /// CPU's whatever stales its buffer (`Hatch::ComputeIndirectAssumed`,
+    /// docs/shader-draw-form.md §12.4 step 19). A copy's mark is kept: the
+    /// copy landed out of order either way.
     pub fn compute_argument(&self, argument: Argument) -> Argument {
         let unseen = !self.writable(argument.at, MESH_ARGUMENT_BYTES);
         match argument.writer {
