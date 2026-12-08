@@ -3216,3 +3216,47 @@ compute, and drawn from what the waves exported.
    ran; the next execute reads what an unsettled execute's dispatch
    wrote) and the Windows unit test of 17 resident pages were compiled,
    not run. Not run in the game; no speed is measured here.
+
+
+24. Built, the gathers of an assumed depth pyramid (after run 228 plan,
+   PR D). A cull program tests each box against a depth pyramid: it
+   gathers the 2 by 2 texels at the box's screen rectangle
+   (`image_gather4_l`, then `image_gather4_l_o` at offsets of two texels
+   for a rectangle up to 4 by 4), keeps their minimum and counts the box
+   visible when its largest corner depth is at or above it. Larger is
+   nearer there, so the far plane is 0.0. The lowering stopped every wave
+   at the first gather. By the owner's decision the pyramid is assumed,
+   as if nothing were hidden: the interpreter runs the two gathers of a
+   2D image with dmask 0x1 in a wave given an assumed value
+   (`Wave64::gather_assumed`), writing it to the four data VGPRs of each
+   active lane without reading the T#, the coordinates, the level or the
+   offset; a compute wave is launched with +0.0 (`image::FAR_DEPTH`), and
+   `lower_compute` writes the same constant. No image is bound and the
+   T#'s table slot stays a non-buffer slot (step 22). An S# with a depth
+   compare stops the wave (`SAMPLER_FORM`); a gather in a wave given no
+   value stops it (`GATHER_NOT_GIVEN`), which is what a draw's or a mesh
+   pass's wave gets, so the code behind such a gather in those shaders
+   is now lowered where it was not. Each made dispatch of a program that
+   holds such a gather counts `Hatch::DepthPyramidAssumed`
+   (`Executed::dispatches_depth_assumed`, from
+   `ComputeEntry::depth_assumed` through `ComputePipeline::depth_assumed`),
+   whether or not a lane reached one, and the program's made line says
+   "gathers assumed far depth". No switch. Effect: more is drawn than on
+   the console, never less, except what the program culls by its own
+   rules. Replaced when the pyramid's pass is replayed and its image
+   bound to the compute entry: the gather then needs the texel order, the
+   level, the offset and the border the assumed form does not model.
+   Proof: compiled, clippy-clean for Linux and a Windows target (which
+   compiles the WARP tests), unit tested (the interpreter's gather forms,
+   refusals and launch value; the lowering; the container's slots and
+   made line; replay's count and the queue's hatch), and differential
+   (a gather pass in a partial group, every thread visible). The S#
+   guard, the no-value guard, the launch's value, the replay count and
+   its host-failure reset were each removed and their tests failed. The
+   compare's sense and the depth direction were traced in the cull
+   program's code offline (not kept). Not compiled by FXC, not run on
+   WARP (the WARP gather pass runs on Windows CI only), not run in the
+   game, not seen by a person. Still open: the HLSL size and FXC time of
+   the cull program's entry once the code behind its gathers is lowered,
+   and the value-dependent stops before its gathers, which a game run's
+   stops table shows.
