@@ -139,6 +139,11 @@ pub const FXC_SHAPE_ENTRIES: usize = 3072;
 /// of its own with its literals, as before; above it the text of one
 /// function per instruction grows past what compilers and drivers take.
 pub const SHARE_LEAST_BYTES: usize = 1 << 20;
+/// The SRV register (`t5`) of `shape_rows` in a compute entry whose shape
+/// tables are read from buffers; t0 to t4 are the other entries'.
+pub const SHAPE_ROWS_REGISTER: u8 = 5;
+/// The SRV register (`t6`) of `shape_args` in such an entry.
+pub const SHAPE_ARGS_REGISTER: u8 = 6;
 /// How a lowered entry's first line starts: the entries of its shape
 /// tables and its instructions' tables follow.
 const SHAPE_ENTRIES_LINE: &str = "static const uint SHAPE_TABLE_ENTRIES = ";

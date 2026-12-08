@@ -17,9 +17,9 @@ use anaconda_pipeline::launch::StageMap;
 use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::{
     shape_table_entries, COMPUTE_STOPS, ENTRY, FXC_SHAPE_ENTRIES, GEOMETRY_PROFILE, GEOMETRY_STOPS,
-    IMAGE_REGISTER, MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS, PROFILE, VERTEX_PROFILE,
-    VERTEX_STOPS, WAVES_REGISTER, WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER,
-    WRITABLE_MEMORY_REGISTER,
+    IMAGE_REGISTER, MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS, PROFILE, SHAPE_ARGS_REGISTER,
+    SHAPE_ROWS_REGISTER, VERTEX_PROFILE, VERTEX_STOPS, WAVES_REGISTER, WRITABLE_MEMORY1_REGISTER,
+    WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER,
 };
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
@@ -87,6 +87,12 @@ pub const COMPUTE_STOPS_ROOT: u32 = 7;
 /// A compute program's `memory2` ([`WRITABLE_MEMORY2_REGISTER`]), its
 /// third region; after `stops`, so the parameters before it did not move.
 pub const COMPUTE_WRITABLE_MEMORY2_ROOT: u32 = 8;
+/// `shape_rows` ([`SHAPE_ROWS_REGISTER`]) of a compute entry whose shape
+/// tables are read from a buffer; appended, so no index before it moved.
+/// Unbound for every other entry, which declares no such register.
+pub const COMPUTE_SHAPE_ROWS_ROOT: u32 = 9;
+/// `shape_args` ([`SHAPE_ARGS_REGISTER`]) of such an entry.
+pub const COMPUTE_SHAPE_ARGS_ROOT: u32 = 10;
 
 /// The lowest feature level the entries run at: a vertex entry writes its
 /// `stops` buffer, and UAVs outside the pixel and compute stages need
@@ -219,8 +225,10 @@ pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, Stri
 /// (u0, [`COMPUTE_WAVES_ROOT`]), `memory` (t0) and `launch` (t1), the
 /// sampled image's table (t2, [`COMPUTE_IMAGE_ROOT`]) and `memory1` (t3),
 /// then a compute program's writable `memory` and `memory1` (u1, u2),
-/// `stops` (u3) and writable `memory2` (u4), each seen by every stage, as
-/// a compute root signature's are.
+/// `stops` (u3) and writable `memory2` (u4), and a compute entry's
+/// `shape_rows` and `shape_args` (t5, t6) when its shape tables are read
+/// from a buffer, each seen by every stage, as a compute root signature's
+/// are. 21 of the 64 dwords a root signature holds.
 pub fn compute_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
     let parameter = |kind, register: u8| D3D12_ROOT_PARAMETER {
         ParameterType: kind,
@@ -239,7 +247,8 @@ pub fn compute_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignatu
     // In the order of COMPUTE_WAVES_ROOT, COMPUTE_MEMORY_ROOT,
     // COMPUTE_LAUNCH_ROOT, COMPUTE_IMAGE_ROOT, COMPUTE_MEMORY1_ROOT,
     // COMPUTE_WRITABLE_MEMORY_ROOT, COMPUTE_WRITABLE_MEMORY1_ROOT,
-    // COMPUTE_STOPS_ROOT and COMPUTE_WRITABLE_MEMORY2_ROOT.
+    // COMPUTE_STOPS_ROOT, COMPUTE_WRITABLE_MEMORY2_ROOT,
+    // COMPUTE_SHAPE_ROWS_ROOT and COMPUTE_SHAPE_ARGS_ROOT.
     let parameters = [
         parameter(uav, 0),
         parameter(srv, 0),
@@ -250,6 +259,8 @@ pub fn compute_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignatu
         parameter(uav, WRITABLE_MEMORY1_REGISTER),
         parameter(uav, COMPUTE_STOPS),
         parameter(uav, WRITABLE_MEMORY2_REGISTER),
+        parameter(srv, SHAPE_ROWS_REGISTER),
+        parameter(srv, SHAPE_ARGS_REGISTER),
     ];
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: parameters.len() as u32,
@@ -931,17 +942,19 @@ impl DrawPipelines {
             Computed::Entry(hlsl, facts) => {
                 // Taken before the text moves to the worker.
                 let large = goes_to_dxc(&hlsl, PROFILE);
+                let tables = tables_note(&hlsl);
                 if !self.aside {
                     let code = self
                         .code(&hlsl, PROFILE, true, &mut Vec::new())
                         .expect("waited for");
-                    let state = compute_state(&self.device, &root, program, code, large);
+                    let state = compute_state(&self.device, &root, program, code, large, &tables);
                     return Self::compute_from(program, root, state, facts);
                 }
                 let (device, worker_root) = (self.device.clone(), root.clone());
                 let (slot, started) = self.compute_states.slot(hlsl.into(), |text| {
-                    let state =
-                        move |code| compute_state(&device, &worker_root, program, code, large);
+                    let state = move |code| {
+                        compute_state(&device, &worker_root, program, code, large, &tables)
+                    };
                     aside(text, PROFILE, Class::Compute, state).0
                 });
                 if !started {
@@ -1157,13 +1170,15 @@ impl DrawPipelines {
 /// compiled aside, so the replay thread never waits for the driver. For a
 /// `large` entry, one DXC compiled, a line says when the driver starts:
 /// it may take minutes over unoptimized DXIL. An error is returned, not
-/// logged.
+/// logged; a refused pipeline's error ends with the code's size and
+/// `tables` ([`tables_note`]), the evidence of what the driver refused.
 fn compute_state(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
     program: usize,
     code: Code,
     large: bool,
+    tables: &str,
 ) -> ComputeState {
     let cs = code?;
     if large {
@@ -1173,12 +1188,20 @@ fn compute_state(
         );
     }
     let started = Instant::now();
-    let state = compute_pipeline(device, root, &cs)?;
+    let state = compute_pipeline(device, root, &cs)
+        .map_err(|e| format!("{e} (code of {} bytes; {tables})", cs.len()))?;
     eprintln!(
         "[graphics] compute program {program}: host pipeline made in {} ms",
         started.elapsed().as_millis()
     );
     Ok(state)
+}
+
+/// What a compute entry's tables are, for the line of a refused pipeline:
+/// the entries its first line counts ([`shape_table_entries`]), which a
+/// driver may hold as constant arrays.
+fn tables_note(hlsl: &str) -> String {
+    format!("tables: {} static entries", shape_table_entries(hlsl))
 }
 
 /// The pipeline a dispatch is made with: compute pipeline `state` over
