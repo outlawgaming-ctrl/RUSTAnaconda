@@ -20,13 +20,14 @@ use super::replay::{Replayer, Resolve};
 use super::resolve::DrawResolver;
 use crate::open_slot::{Claim, OpenSlot};
 use crate::options::Opening;
+use anaconda_memory::list::indirect::WrittenCounts;
 use anaconda_memory::list::replay::{refuse_all, Executed, Frame};
 use anaconda_memory::list::Recording;
 use anaconda_memory::{
-    if_free, AddressMap, CompileCounts, Descriptions, DrawPipeline, Freed, GpuMemory, HostCounters,
-    KeyBytes, PipelineCounts, Placement, ResourceId,
+    if_free, AddressMap, CompileCounts, Descriptions, DrawPipeline, Freed, GpuMemory, GpuWaits,
+    HostCounters, KeyBytes, PipelineCounts, Placement, ResourceId,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::c_void;
 use std::fmt;
 use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
@@ -183,6 +184,48 @@ pub struct TitleHeaps {
     /// at a time in call order; it is taken before `held` or `draws`,
     /// never after.
     replay: Option<Mutex<Replayer>>,
+    /// What the measure line reads of the replayer, as of its last
+    /// execute: the replay lock is held through an execute's fence waits,
+    /// and this one only while it is copied, so the line never says
+    /// `busy` for it (docs/shader-draw-form.md §12.4 step 49). Taken after
+    /// the replay lock, never before.
+    replay_seen: Mutex<ReplaySeen>,
+}
+
+/// The replayer's counts the measure line says, as of its last execute
+/// ([`TitleHeaps::counters`]).
+#[derive(Clone, Default)]
+struct ReplaySeen {
+    list_splits: u64,
+    written: WrittenCounts,
+    gpu_waits: GpuWaits,
+    indirect_stale_programs: HashSet<usize>,
+    mesh_stale_descriptions: HashSet<usize>,
+    urgent_marks: usize,
+}
+
+impl ReplaySeen {
+    /// Takes `replayer`'s counts. Its sets only grow, so each is copied
+    /// only when it grew: most executes copy no set.
+    fn take(&mut self, replayer: &Replayer) {
+        self.list_splits = replayer.list_splits();
+        self.written = replayer.written_counts();
+        self.gpu_waits = replayer.gpu_waits();
+        self.urgent_marks = replayer.urgent_marks();
+        let grown = |seen: &mut HashSet<usize>, now: &HashSet<usize>| {
+            if seen.len() != now.len() {
+                seen.clone_from(now);
+            }
+        };
+        grown(
+            &mut self.indirect_stale_programs,
+            replayer.indirect_stale_programs(),
+        );
+        grown(
+            &mut self.mesh_stale_descriptions,
+            replayer.mesh_stale_descriptions(),
+        );
+    }
 }
 
 /// The committed regions by base, a region's resource id its base.
@@ -436,6 +479,7 @@ impl TitleHeaps {
             after_work: None,
             unknown_stales_arguments: false,
             replay: None,
+            replay_seen: Mutex::default(),
         }
     }
 
@@ -704,30 +748,23 @@ impl GpuMemory for TitleHeaps {
     }
 
     fn counters(&self) -> Option<HostCounters> {
-        // Never waits: an execute holds the replay lock through its fence
-        // waits and a pipeline made at creation holds the draws' through
-        // FXC, and the report at the time limit must end a stuck run.
-        let replay = self
-            .replay
-            .as_ref()
-            .map_or(Some(Default::default()), |replayer| {
-                if_free(replayer, |replayer| {
-                    (
-                        replayer.list_splits(),
-                        replayer.written_counts(),
-                        replayer.gpu_waits(),
-                        (
-                            replayer.indirect_stale_programs().clone(),
-                            replayer.mesh_stale_descriptions().clone(),
-                            replayer.urgent_marks(),
-                        ),
-                    )
-                })
-            });
-        let list_splits = replay.as_ref().map(|(splits, ..)| *splits);
-        let written = replay.as_ref().map(|(_, written, ..)| *written);
-        let gpu_waits = replay.as_ref().map(|(_, _, waits, _)| *waits);
-        let never_asked = replay.map(|(.., never_asked)| never_asked);
+        // Never waits on the replay lock, which an execute holds through
+        // its fence waits, nor the draws', which a pipeline made at creation
+        // holds through FXC: the report at the time limit must end a stuck
+        // run. The replayer's counts are read as of its last execute.
+        let seen = self
+            .replay_seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let list_splits = Some(seen.list_splits);
+        let written = Some(seen.written);
+        let gpu_waits = Some(seen.gpu_waits);
+        let never_asked = Some((
+            seen.indirect_stale_programs,
+            seen.mesh_stale_descriptions,
+            seen.urgent_marks,
+        ));
         let draws = self.draws.as_ref().map_or(
             Some((KeyBytes::default(), Some(PipelineCounts::default()))),
             |draws| {
@@ -772,7 +809,15 @@ impl GpuMemory for TitleHeaps {
             // A panic inside an execute poisons the lock, as for `held`:
             // the next execute then panics too rather than replay on a
             // host list left half recorded.
-            Some(replayer) => replayer.lock().unwrap().execute(lists),
+            Some(replayer) => {
+                let mut replayer = replayer.lock().unwrap();
+                let executed = replayer.execute(lists);
+                self.replay_seen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take(&replayer);
+                executed
+            }
             None => refuse_all(lists),
         }
     }

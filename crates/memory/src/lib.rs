@@ -168,15 +168,15 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostCounters {
     /// Host lists closed and submitted early so a dispatch could write a
-    /// region the list's draws read; `None` when an execute held the
-    /// replay.
+    /// region the list's draws read; `None` when the host could not read
+    /// it without waiting.
     pub list_splits: Option<u64>,
     /// The indirect argument buffers replay follows and the refusals that
-    /// staled them ([`WrittenCounts`]); `None` when an execute held the
-    /// replay.
+    /// staled them ([`WrittenCounts`]); `None` when the host could not
+    /// read them without waiting.
     pub written: Option<WrittenCounts>,
     /// The waits for the GPU to run each execute's host list; `None` when
-    /// an execute held the replay.
+    /// the host could not read them without waiting.
     pub gpu_waits: Option<GpuWaits>,
     /// The compile workers' queue and time, and the draw pipelines'
     /// compile counts ([`CompileCounts`]).
