@@ -66,7 +66,7 @@ const MOST_COPIED: usize = 64 << 20;
 
 /// The bytes of a page of title memory: the unit in which it is readable
 /// or not.
-const PAGE_BYTES: u64 = 0x1000;
+pub(crate) const PAGE_BYTES: u64 = 0x1000;
 
 /// `len` as a length to copy: not zero and not past [`MOST_COPIED`].
 fn copied_len(len: u64) -> Option<usize> {
@@ -125,7 +125,7 @@ pub(crate) fn title_writable(address: u64, len: u64) -> bool {
 /// Whether all `len` bytes at `address` are committed title memory the
 /// CPU may read: not `PAGE_NOACCESS`, not a guard page.
 #[cfg(windows)]
-fn title_readable(address: u64, len: u64) -> bool {
+pub(crate) fn title_readable(address: u64, len: u64) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_NOACCESS};
     committed_pages_pass(address, len, |p| p & (PAGE_NOACCESS | PAGE_GUARD) == 0)
 }
@@ -172,7 +172,7 @@ pub(crate) fn title_writable(address: u64, _len: u64) -> bool {
 /// arrays, so any address past the first page, which no system maps, is
 /// readable.
 #[cfg(not(windows))]
-fn title_readable(address: u64, _len: u64) -> bool {
+pub(crate) fn title_readable(address: u64, _len: u64) -> bool {
     address >= PAGE_BYTES
 }
 
@@ -259,9 +259,10 @@ pub(crate) fn title_write(address: u64, bytes: &[u8]) -> bool {
 }
 
 /// The most pages [`resident_pages`] asks about; a longer range is
-/// queried by region.
-#[cfg(windows)]
-const RESIDENT_PAGES_MAX: u64 = 16;
+/// queried by region. A served buffer view of the most bytes, 64 KiB, not
+/// page aligned spans 17 pages (run 233: 16 sent those to the region
+/// query).
+pub(crate) const RESIDENT_PAGES_MAX: usize = 17;
 
 /// Whether every page from `address` to `end` passes `ok` on its
 /// protection, read from the working set: a page there is committed. None
@@ -275,22 +276,24 @@ fn resident_pages(address: u64, end: u64, ok: &impl Fn(u32) -> bool) -> Option<b
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     /// `PSAPI_WORKING_SET_EX_INFORMATION`: the address and its flags.
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct Page {
         at: usize,
         flags: usize,
     }
     let first = address / PAGE_BYTES;
     let last = end.checked_sub(1)? / PAGE_BYTES;
-    if last - first >= RESIDENT_PAGES_MAX {
+    let count = usize::try_from(last.checked_sub(first)? + 1).ok()?;
+    if count > RESIDENT_PAGES_MAX {
         return None;
     }
-    let mut pages: Vec<Page> = (first..=last)
-        .map(|p| Page {
-            at: (p * PAGE_BYTES) as usize,
-            flags: 0,
-        })
-        .collect();
-    let bytes = (pages.len() * std::mem::size_of::<Page>()) as u32;
+    // On the stack: this runs for every view made and every title write.
+    let mut all_pages = [Page { at: 0, flags: 0 }; RESIDENT_PAGES_MAX];
+    let pages = &mut all_pages[..count];
+    for (page, number) in pages.iter_mut().zip(first..) {
+        page.at = (number * PAGE_BYTES) as usize;
+    }
+    let bytes = std::mem::size_of_val(pages) as u32;
     // SAFETY: `pages` is an array of the records the call fills, of `bytes`.
     let read =
         unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), pages.as_mut_ptr().cast(), bytes) };
@@ -298,7 +301,7 @@ fn resident_pages(address: u64, end: u64, ok: &impl Fn(u32) -> bool) -> Option<b
         return None;
     }
     let mut all = true;
-    for page in &pages {
+    for page in pages.iter() {
         // Bit 0 is Valid; Win32Protection is the 11 bits from bit 4.
         if page.flags & 1 == 0 {
             return None;
@@ -1655,6 +1658,44 @@ pub(crate) mod tests {
         assert!(masked.blend.independent);
         let masks: Vec<u8> = masked.blend.targets.iter().map(|t| t.write_mask).collect();
         assert_eq!(masks, [0xf, 0, 0xf, 0xf, 0xf, 0xf, 0xf, 0xf]);
+    }
+
+    /// An unaligned range of the most pages, as a served view of 64 KiB
+    /// spans, answers from the working set once its pages are touched; one
+    /// page more goes to the region query.
+    #[cfg(windows)]
+    #[test]
+    fn the_most_resident_pages_answer_from_the_working_set() {
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+        };
+        let pages = RESIDENT_PAGES_MAX + 1;
+        let page = PAGE_BYTES as usize;
+        // SAFETY: a fresh allocation, released below.
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                pages * page,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        } as u64;
+        assert_ne!(at, 0);
+        // SAFETY: inside the allocation above.
+        unsafe { std::ptr::write_bytes(at as *mut u8, 1, pages * page) };
+        let readable = |p: u32| p != 0;
+        let start = at + 8;
+        let most = start + (RESIDENT_PAGES_MAX as u64 - 1) * PAGE_BYTES;
+        assert_eq!(resident_pages(start, most, &readable), Some(true));
+        let past = start + RESIDENT_PAGES_MAX as u64 * PAGE_BYTES;
+        assert_eq!(
+            resident_pages(start, past, &readable),
+            None,
+            "one page more"
+        );
+        assert!(title_readable(start, past - start), "by region");
+        // SAFETY: the allocation above, no longer used.
+        assert_ne!(unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }, 0);
     }
 
     /// A resident page and one not yet touched are checked alike: by the

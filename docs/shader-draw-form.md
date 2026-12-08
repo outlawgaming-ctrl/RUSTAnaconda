@@ -3169,3 +3169,13 @@ compute, and drawn from what the waves exported.
      execute made them after a host failure before. A settle whose wait
      fails ends the replay as a failed submit does; the execute it
      belongs to was already counted made.
+   - The buffer view call (device slot 70) copies nothing through the
+     system: its two descriptions are read in place once each
+     (`TitlePages::read`), and the view's bytes are checked readable
+     (`title_readable`) where a copy of up to 64 KiB proved them mapped.
+     Both are a point in time, as the copy was; the write check is
+     unchanged. `resident_pages` takes up to 17 pages (an unaligned
+     64 KiB view, checked at compile time against the view cap) in an
+     array on the stack, not a `Vec`. A committed page not in the working
+     set still goes to the region query (`VirtualQuery`), which the copy
+     did not need; the next profile shows whether that costs.
