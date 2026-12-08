@@ -61,6 +61,7 @@ use anaconda_memory::list::barrier::{
     GROUP_RECORDS_AT, LAYOUT_AT, RESOURCE_AT, SUBRESOURCES_AT, SYNC_AT, TEXTURE_BARRIER_BYTES,
     TEXTURE_GROUP,
 };
+use anaconda_memory::list::indirect::FirstStalings;
 use anaconda_memory::list::replay::{
     passed_log_mark, refuse_all, replay, ArgumentRead, Barrier, Bindings, Clear, ComputeDispatch,
     DepthStencilClear, Dispatch, Draw, Executed, FirstDispatches, FirstMeshIndirects, Frame, Host,
@@ -670,6 +671,8 @@ pub struct Replayer {
     /// Host lists split so far in the run
     /// ([`Recorder::split_before_writing`]).
     list_splits: u64,
+    /// How many times each buffer was logged as left stale.
+    stalings_logged: FirstStalings,
 }
 
 impl Replayer {
@@ -692,6 +695,7 @@ impl Replayer {
             indirect_refused: Tally::default(),
             empty_logged: BTreeSet::new(),
             list_splits: 0,
+            stalings_logged: FirstStalings::default(),
         })
     }
 
@@ -725,6 +729,7 @@ impl Replayer {
             mesh_indirects_logged: &mut self.mesh_indirects_logged,
             indirect_refused: &mut self.indirect_refused,
             empty_logged: &mut self.empty_logged,
+            stalings_logged: &mut self.stalings_logged,
             submitted: None,
             unwaited: Vec::new(),
             splits: 0,
@@ -1109,6 +1114,9 @@ struct Recorder<'a> {
     /// The kinds of indirect dispatch whose first count of 0 was logged,
     /// across the replayer's executes.
     empty_logged: &'a mut BTreeSet<IndirectKind>,
+    /// How many times each buffer was logged as left stale, across the
+    /// replayer's executes.
+    stalings_logged: &'a mut FirstStalings,
     /// The fence value of the last list this execute submitted before its
     /// end ([`Recorder::submit_open`]).
     submitted: Option<u64>,
@@ -1455,6 +1463,18 @@ impl Host for Recorder<'_> {
     fn refused_mesh_indirect(&mut self, mesh: &MeshIndirectRefused) {
         if self.mesh_indirects_logged.take(mesh) {
             eprintln!("[graphics] replay: {mesh}");
+        }
+    }
+
+    /// Logs each buffer's first stalings, with the program and reason of
+    /// the refused dispatch that left it stale: what still stales an
+    /// indirect argument's buffer (docs/shader-draw-form.md §12.4 step 16).
+    fn staled(&mut self, buffer: u64, program: Option<usize>, why: Unresolved) {
+        if self.stalings_logged.take(buffer) {
+            let program = program.map_or("none".to_string(), |p| p.to_string());
+            eprintln!(
+                "[graphics] replay: buffer at {buffer:#x} staled by program {program} ({why:?})"
+            );
         }
     }
 
