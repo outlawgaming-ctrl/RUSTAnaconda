@@ -228,7 +228,7 @@ pub struct SlotBuffer {
 /// (`anaconda_pipeline::launch::table_slots`) under the first
 /// [`DESCRIPTORS_READ`] of each bound table, from what the queue read of
 /// `dispatch`'s tables at the execute; or the first named slot that holds
-/// no record the host wrote (a free-list link, an image's T#) or whose
+/// no record the host wrote (an image's T#, a view no creation served) or whose
 /// table was not read. A slot whose first dwords are a buffer descriptor
 /// of `num_records` 0 (eight zero dwords among them) is a buffer of no
 /// bytes ([`super::table::ReadDescriptor::names_no_bytes`]): every access through it is

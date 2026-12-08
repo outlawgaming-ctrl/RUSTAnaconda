@@ -1860,15 +1860,16 @@ fn a_dispatch_whose_buffer_shares_the_tables_region_is_made() {
 }
 
 /// What this proves: a named slot that holds a free-list link, not a view
-/// record, refuses the dispatch as `ComputeDescriptor` before anything is
-/// recorded, and the buffer is unchanged; records in two more regions at
+/// record, is a buffer of no records (§12.4 step 40): the dispatch is made,
+/// its stores through that slot are dropped as out of range, and the
+/// buffer in the next slot is unchanged; records in two more regions at
 /// slots the program never reads a buffer from (the slot survey, made at
 /// the first refusal they cause, §12.4 step 26) are passed over, so the
 /// dispatch is made and those buffers are unchanged. A buffer past the
 /// regions the launch block holds is refused headless
 /// (`anaconda_memory::list::resolve` tests, `PastMost`).
 #[test]
-fn a_link_is_refused_and_slots_never_read_as_buffers_are_passed_over() {
+fn a_link_is_a_buffer_of_no_bytes_and_slots_never_read_as_buffers_are_passed_over() {
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
@@ -1894,17 +1895,15 @@ fn a_link_is_refused_and_slots_never_read_as_buffers_are_passed_over() {
     let mut link = [0u8; DESCRIPTOR_BYTES];
     link[0] = 0x63;
     write_table(table, &[link, store_record(first.address())]);
-    let sent = gpu.queue().timeline().sent();
     let executed = title.execute(&store_list(table));
-    assert_eq!(executed.dispatches_made, 0, "{executed:?}");
+    assert_eq!(executed.dispatches_made, 1, "{executed:?}");
     assert_eq!(
         executed
             .dispatches_refused
             .of(Unresolved::ComputeDescriptor),
-        1,
+        0,
         "{executed:?}"
     );
-    assert_eq!(gpu.queue().timeline().sent(), sent, "nothing submitted");
     let untouched = vec![STORE_PATTERN; STORE_BYTES / 4];
     assert!(dwords_at(first.address(), STORE_BYTES) == untouched);
     // Three records in three regions past the table's; the program reads a
