@@ -3866,7 +3866,9 @@ compute, and drawn from what the waves exported.
     text as before (pinned by digest), so its entries and compiled caches
     do not change. A group-shared program's `Lowered::hlsl`, one wave a
     thread with no barrier resumed, is not used: its dispatches run
-    through `compute_waves`. `ANACONDA_PARTIAL_WRITERS` and
+    through `compute_waves`. The corpus runs it, and a wave it leaves at a
+    barrier reads as the interpreter's refusal of a barrier in a wave
+    alone that may write (`Lowered::outcome`). `ANACONDA_PARTIAL_WRITERS` and
     `GroupSharedPassSkipped` stay for groups past four waves, deleted in
     the step after a run shows the hatch at 0.
 

@@ -153,7 +153,9 @@ impl Status {
     pub(crate) const NO_CASE: u32 = u32::MAX - 3;
     /// A wave of a compute group ran `s_barrier` and waits for its
     /// group's other waves (§12.4 step 35): the compute group entry runs
-    /// it on, so this is never left once the entry ends.
+    /// it on, so this is never left once that entry ends. `Lowered::hlsl`,
+    /// which runs a wave alone, leaves it there: `Lowered::outcome` reads
+    /// it as the barrier refused.
     pub(crate) const AT_BARRIER: u32 = u32::MAX - 4;
 }
 

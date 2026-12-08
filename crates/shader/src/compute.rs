@@ -357,7 +357,7 @@ lds_written[b] = 0u;
         }
         // A wave goes on from a barrier once every wave still running is
         // at one; a wave that ended or stopped is not waited for.
-        let release = if self.barrier {
+        let release = if !self.barriers.is_empty() {
             "if (ld(STATUS) == AT_BARRIER)\n{\nst(STATUS, RUNNING);\nlive++;\n}\n"
         } else {
             ""

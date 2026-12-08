@@ -79,7 +79,7 @@ use anaconda_wave::scalar::{
 };
 use anaconda_wave::sdwa::{self, SubDword, Unused};
 use anaconda_wave::store::{
-    Atomic, LaneWrite, WriteOp, ATOMIC_RETURN, STORE_CHANNELS, STORE_SELECT,
+    Atomic, LaneWrite, WriteOp, ATOMIC_RETURN, SHARED_BARRIER, STORE_CHANNELS, STORE_SELECT,
 };
 use anaconda_wave::vector::{
     clamps, dpp16_ctrl, lanewise, split, Lanewise, MASK_BIT_OF_DISABLED_LANE, MASK_SOURCE,
@@ -470,8 +470,10 @@ pub(crate) struct Emitter<'a> {
     pub(crate) lds_dwords: Option<u32>,
     /// Whether an LDS instruction was lowered.
     pub(crate) lds: bool,
-    /// Whether an `s_barrier` was lowered as a pause.
-    pub(crate) barrier: bool,
+    /// Each `s_barrier` lowered as a pause: the dword the wave goes on at,
+    /// where its state's place is left, and the refusal a wave run alone
+    /// meets there (`Lowered::outcome`).
+    pub(crate) barriers: Vec<(usize, Stop)>,
 }
 
 impl<'a> Emitter<'a> {
@@ -503,7 +505,7 @@ impl<'a> Emitter<'a> {
             past_bound_zero: false,
             lds_dwords: None,
             lds: false,
-            barrier: false,
+            barriers: Vec::new(),
         }
     }
 
@@ -822,7 +824,7 @@ impl<'a> Emitter<'a> {
         successors: &mut Vec<usize>,
     ) -> String {
         if name == BARRIER && self.lds_dwords.is_some() {
-            return self.barrier_pause(next, successors);
+            return self.barrier_pause(at, inst, next, successors);
         }
         let (when, dwords) = match Control::of(inst, name) {
             Ok(Control::End) => return "stop = ENDED;\n".to_string(),
@@ -1994,16 +1996,25 @@ uint source = ((lane - position) ^ {other_row}) + select;
 
     /// `s_barrier` in a group's wave: the wave goes on to `next` once its
     /// group's other waves are at a barrier or done (the compute group
-    /// entry, `Lowered::compute_waves`), so it leaves `run()` there.
-    fn barrier_pause(&mut self, next: usize, successors: &mut Vec<usize>) -> String {
+    /// entry, `Lowered::compute_waves`), so it leaves `run()` there. A
+    /// wave run alone, which writes memory its group may read, is refused
+    /// there by the interpreter (`Wave64::writable_refusal`).
+    fn barrier_pause(
+        &mut self,
+        at: usize,
+        inst: &Instruction,
+        next: usize,
+        successors: &mut Vec<usize>,
+    ) -> String {
         successors.push(next);
-        if !self.barrier {
-            self.barrier = true;
+        if self.barriers.is_empty() {
             self.tables += &format!(
                 "\n// A wave of the group waits at a barrier (§12.4 step 35).\nstatic const uint AT_BARRIER = {}u;\n",
                 Status::AT_BARRIER
             );
         }
+        self.barriers
+            .push((next, refused(at, inst, SHARED_BARRIER)));
         format!("go = {next}u;\nstop = AT_BARRIER;\n")
     }
 

@@ -229,8 +229,11 @@ pub struct Lowered {
     /// For a program whose waves share a group ([`Lowered::shares_group`],
     /// §12.4 step 35) this entry runs each wave alone and once: it neither
     /// clears the LDS's written bits nor goes on from a barrier, so a wave
-    /// that meets one is left at it and reads as a bad status. Such a
-    /// program runs through [`Lowered::compute_waves`] only.
+    /// that meets one is left at it and its [`outcome`](Lowered::outcome)
+    /// is the interpreter's for a wave alone: the barrier refused, as one
+    /// in a wave that may write memory its group reads. Such a program
+    /// runs on the host through [`Lowered::compute_waves`] only, whose
+    /// waves never end at a barrier.
     pub hlsl: String,
     /// Where the shader keeps a wave's registers.
     pub layout: Layout,
@@ -260,8 +263,9 @@ pub struct Lowered {
     /// Whether the program's LDS instructions were lowered, on an LDS of
     /// the assumed size ([`compute::LDS_ASSUMED_BYTES`]).
     lds: bool,
-    /// Whether an `s_barrier` was lowered as a pause for the group.
-    barrier: bool,
+    /// Each `s_barrier` lowered as a pause for the group: the dword the
+    /// wave goes on at, and the refusal a wave run alone meets there.
+    barriers: Vec<(usize, Stop)>,
     /// Whether the waves share a group: an LDS instruction or a barrier
     /// was lowered, so the compute entry runs a group's waves together.
     shares_group: bool,
@@ -478,7 +482,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     program += &shaped.tables;
     program += &shaped.functions;
     program += &float_unit;
-    let shares_group = emitter.lds || emitter.barrier;
+    let shares_group = emitter.lds || !emitter.barriers.is_empty();
     program += RUN_HEAD;
     // A group's wave runs on from where it paused at a barrier.
     program += if shares_group {
@@ -509,7 +513,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         depth_assumed: emitter.gathers,
         past_bound_zero: emitter.past_bound_zero,
         lds: emitter.lds,
-        barrier: emitter.barrier,
+        barriers: emitter.barriers,
         shares_group,
         step_limit,
     }
@@ -897,7 +901,9 @@ impl Lowered {
     /// A stopped wave keeps the state the last completed instruction left,
     /// and is counted in `tally` as `Hatch::ShaderStopped`. A wave of a
     /// shader with [`approximations`](Lowered::approximations) is counted
-    /// as `Hatch::ShaderApproximate`.
+    /// as `Hatch::ShaderApproximate`. A wave left at a barrier (by
+    /// [`hlsl`](Lowered::hlsl), which runs it alone) is refused there, as
+    /// `Wave64::run` refuses a wave alone that may write.
     ///
     /// Panics when `state` is not one wave's state in this layout.
     pub fn outcome(&self, state: &[u32], tally: &HatchTally) -> Result<u64, Stop> {
@@ -910,6 +916,13 @@ impl Lowered {
                 limit: u64::from(self.step_limit),
             }),
             Status::NOT_RUN => Stop::NotRun,
+            Status::AT_BARRIER => {
+                let at = state[AT] as usize;
+                match self.barriers.iter().find(|(next, _)| *next == at) {
+                    Some((_, refused)) => refused.clone(),
+                    None => Stop::BadStatus(Status::AT_BARRIER),
+                }
+            }
             status => match self.reasons.get((status as usize).wrapping_sub(1)) {
                 Some(reason) => reason.clone(),
                 None => Stop::BadStatus(status),
@@ -1079,6 +1092,31 @@ pub(crate) mod tests {
             assert_eq!(lowered.outcome(&state, &tally), Err(stop));
             assert_eq!(tally.get(Hatch::ShaderStopped), count);
         }
+    }
+
+    #[test]
+    fn a_wave_left_at_a_barrier_by_the_lone_entry_is_refused_there_as_the_interpreter_does() {
+        /// `s_barrier`.
+        const BARRIER: u32 = 0xbf8a_0000;
+        let program = [NOP, BARRIER, ENDPGM];
+        let lowered = lower_compute(&program, STEP_LIMIT);
+        assert!(lowered.shares_group() && lowered.hlsl.contains("stop = AT_BARRIER;"));
+        // A wave alone that may write is refused at the barrier, which is
+        // no stop of the group entry's.
+        let mut alone = Wave64::new();
+        alone.writable = true;
+        let refused = alone.run(&program, u64::from(STEP_LIMIT)).unwrap_err();
+        assert!(lowered.stops().is_empty());
+
+        let tally = HatchTally::new();
+        let paused = left(&lowered, Status::AT_BARRIER, 2, 2);
+        let outcome = lowered.outcome(&paused, &tally);
+        assert_eq!(outcome, Err(Stop::Program(refused)));
+        assert_eq!(tally.get(Hatch::ShaderStopped), 1);
+        // A place no barrier goes on at is none the shader leaves.
+        let elsewhere = left(&lowered, Status::AT_BARRIER, 1, 2);
+        let outcome = lowered.outcome(&elsewhere, &tally);
+        assert_eq!(outcome, Err(Stop::BadStatus(Status::AT_BARRIER)));
     }
 
     #[test]
