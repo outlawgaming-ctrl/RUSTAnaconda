@@ -3477,3 +3477,86 @@ compute, and drawn from what the waves exported.
    WARP on Windows CI; neither has run it. Not run in the game: the next
    run tells how many stopped dispatches still stale the argument
    buffers and which scalar-load cause each stop is.
+
+30. Built, large entries compiled with DXC (after the run of step 29).
+   A compute entry of about 3 MB of HLSL (over two thousand block
+   functions behind the `pc` switch) never got a pipeline: FXC did not
+   finish it in 15 minutes at level 3, 1 or 0, and refuses the switch's
+   assignment with optimization off, for small entries too. The same
+   text, unchanged, compiles with DXC 1.9 for `cs_6_0` in 283 s at -O3
+   and 34 s at -O0; an entry of 100 KB takes under a second with either.
+   **The rule:** an entry whose HLSL is at least
+   `ANACONDA_DXC_LEAST_BYTES` (1 MiB by default; 0 none, 1 every entry)
+   is compiled by DXC at `-HV 2021 -O0 -Gis` for the 6.0 profile of its stage
+   (`cs_6_0`, `vs_6_0`, `ps_6_0`, `gs_6_0`), into DXIL for the same root
+   signatures; every other entry by FXC as before. The choice is made in
+   `compiled`, by the text's length alone, so it is the same every run
+   and both the compile workers and the in-line path follow it. In the
+   compile queue an entry DXC will compile ranks as the shortest of its
+   class: a replay run showed the large entry queued behind 546 FXC
+   entries and still waiting after 390 s, so DXC never ran; the classes
+   and the workers did not change. DXC is loaded at the first large
+   entry queued, so its rank and its compile agree. `-O0` is the level
+   that finishes soonest, and is exact: no hatch. **DXC is not linked and
+   not shipped:** `dxcompiler.dll` is loaded at run time by full path,
+   `dxil.dll` from the same folder before it, and `DxcCreateInstance` is
+   called through the loaded address, so the host starts without them.
+   The folder is `ANACONDA_DXC_DIR`, else the host's own folder, else the
+   newest Windows SDK `bin\<version>\x64` that holds the file. After
+   loading, a probe entry is compiled and its container's digest read: a
+   container with no digest is unsigned, which the device refuses, so
+   DXC then counts as not available, with the reason. Each compile runs
+   on a thread of its own with a 64 MiB stack, with a compiler of its
+   own. Without DXC a large entry is compiled by FXC as before and a line
+   says so at its start; nothing is skipped, so nothing is counted. A DXC
+   error is the entry's refusal. A device with no shader model 6.0 is
+   logged once when the pipelines are made. A replay run showed why the
+   pipeline must not be made on the replay thread: the driver did not
+   finish a compute pipeline from about 2.8 MB of unoptimized DXIL in 6
+   minutes, and no frame came after the call started. So a compute entry
+   compiled aside gets its pipeline state made on the same compile
+   worker, right after its code; the replay thread only receives it. A
+   line is logged when the driver work starts for an entry DXC compiled,
+   for a draw pipeline too. A compute entry with the same text as one
+   still compiling shares its job, so one stall holds one worker, and a
+   line says so; the text is a key until its answer is first taken, so a
+   later one compiles again, and a text whose answer is never taken stays
+   for the run (counted in the compiled key bytes). Limits: entries between
+   100 KB and 1 MiB are not measured with either compiler; the GPU speed
+   of unoptimized DXIL and the driver's time to make a pipeline from it
+   (now on the "host pipeline made" line) are not measured; a draw
+   pipeline, and a mesh pipeline's compute pipeline, is still made on the
+   replay thread; with draw pipelines made at creation
+   (`ANACONDA_DRAW_PIPELINES`), a draw pipeline from a large entry waits
+   on the title's own thread, holding the lock the replay thread needs;
+   a driver call that never returns holds one worker for
+   the run; the in-line path (no compiles aside) still waits; whether the
+   driver holds a lock that also blocks the replay thread's own pipelines
+   is not known; DXIL leaves an unsigned divide by
+   zero undefined where FXC's code gives all ones, and the prelude's
+   guards rely on `||` not evaluating its right side, which HLSL 2021
+   gives; the version is pinned with `-HV 2021` because a compiler whose
+   default is older evaluates both sides, and a compiler that does not
+   know 2021 fails the probe, so DXC then counts as not available. Not built: a second compile at -O3 swapped in
+   later; the whole corpus through DXC.
+
+   Proof: compiled and unit tested (the threshold and its 0, the switch
+   default, the profile map, the SDK version order, the folder order and
+   the switch-only rule, the digest test; the threshold's 0, the numeric
+   order and the switch-only rule each seen failing when removed; the
+   harness's skip and require for DXC), and clippy-clean for a Windows
+   target. The Windows code is type-checked only: not linked, and not
+   run here. Written for Windows CI, which has not run them: the module
+   not loaded before first use, a small entry through DXC signed and
+   made into a WARP compute pipeline, a compiler error's message, and the
+   lowered group pass leaving the same waves, memory and stops by both
+   compilers and the interpreter (CI requires DXC, so these cannot pass
+   by skipping; whether the hosted image has it is not checked). Not run
+   in the game: the next run tells whether the large entry gets its
+   pipeline, its compile and pipeline times, and the mesh draws made.
+   The pipeline made on the worker and the shared job: compiled and unit
+   tested here (the shared job, its answer for every asker, a stopped
+   worker, and the text freed when done; the freeing seen failing when
+   removed), clippy-clean for a Windows target; on WARP, in Windows CI
+   only, a second program with the same entry gets its pipeline (that it
+   shares the job is shown only by the unit tests); not run in the game.

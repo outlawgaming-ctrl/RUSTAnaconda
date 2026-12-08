@@ -9,7 +9,8 @@
 //! makes its device (WARP, the software adapter, counts, so CI runners with
 //! no graphics card run it too). An error skips the test with the reason,
 //! or fails it with `ANACONDA_REQUIRE_GPU=1`. The harness itself never
-//! touches a GPU: the caller says how to make one.
+//! touches a GPU: the caller says how to make one. A test that needs DXC
+//! calls [`require_dxc!`] the same way, with `ANACONDA_REQUIRE_DXC`.
 //!
 //! What such a test checks is a property of the game's files or of our
 //! output: a SHA-256, a count, a size. Expected values that would describe
@@ -73,25 +74,39 @@ macro_rules! require_game {
     }};
 }
 
-/// What a test should do about the GPU it tried to make.
+/// What a test should do about the GPU (or other tool, such as DXC) it
+/// tried to make.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Gpu<T> {
     /// It was made: run the test with it.
     Made(T),
     /// None could be made and none is required: skip, saying why.
     Skip(String),
-    /// None could be made but `ANACONDA_REQUIRE_GPU=1` asks for one.
+    /// None could be made but its require switch (`ANACONDA_REQUIRE_GPU`,
+    /// `ANACONDA_REQUIRE_DXC`) asks for one.
     Fail(String),
 }
 
 /// Decides [`Gpu`] from the run's switches and the attempt to make one.
 pub fn gpu_check<T>(switches: &Switches, made: Result<T, String>) -> Gpu<T> {
+    need_check(switches, "ANACONDA_REQUIRE_GPU", "no GPU", made)
+}
+
+/// Decides what a test does about something it needs, `made` or not:
+/// [`Gpu::Made`] when made, else [`Gpu::Skip`] saying `missing` and why,
+/// or [`Gpu::Fail`] when the flag switch `require` is set.
+pub fn need_check<T>(
+    switches: &Switches,
+    require: &str,
+    missing: &str,
+    made: Result<T, String>,
+) -> Gpu<T> {
     match made {
         Ok(gpu) => Gpu::Made(gpu),
-        Err(why) if switches.flag("ANACONDA_REQUIRE_GPU") => {
-            Gpu::Fail(format!("ANACONDA_REQUIRE_GPU=1 but no GPU: {why}"))
+        Err(why) if switches.flag(require) => {
+            Gpu::Fail(format!("{require}=1 but {missing}: {why}"))
         }
-        Err(why) => Gpu::Skip(format!("skipped: no GPU ({why})")),
+        Err(why) => Gpu::Skip(format!("skipped: {missing} ({why})")),
     }
 }
 
@@ -100,10 +115,36 @@ pub fn gpu_check<T>(switches: &Switches, made: Result<T, String>) -> Gpu<T> {
 /// the top of a `#[test]` function that returns `()`.
 #[macro_export]
 macro_rules! require_gpu {
-    ($make:expr) => {{
-        let switches = $crate::switches_for_tests();
-        match $crate::gpu_check(&switches, $make) {
-            $crate::Gpu::Made(gpu) => gpu,
+    ($make:expr) => {
+        $crate::require!($crate::gpu_check(&$crate::switches_for_tests(), $make))
+    };
+}
+
+/// Gives a test DXC as `$loaded` loads it (an expression of type
+/// `Result<T, E>` with `E` displayable, as `gpu::dxc::loaded()`), or skips
+/// the test with the reason, or fails it with `ANACONDA_REQUIRE_DXC=1`.
+/// Use at the top of a `#[test]` function that returns `()`.
+#[macro_export]
+macro_rules! require_dxc {
+    ($loaded:expr) => {
+        $crate::require!($crate::need_check(
+            &$crate::switches_for_tests(),
+            "ANACONDA_REQUIRE_DXC",
+            "DXC not available",
+            $loaded.map_err(|e| e.to_string()),
+        ))
+    };
+}
+
+/// The value of a [`Gpu`] check, or returns from the test after saying
+/// why it skips, or panics when it fails. Shared by [`require_gpu!`] and
+/// [`require_dxc!`].
+#[doc(hidden)]
+#[macro_export]
+macro_rules! require {
+    ($check:expr) => {{
+        match $check {
+            $crate::Gpu::Made(made) => made,
             $crate::Gpu::Skip(why) => {
                 eprintln!("{why}");
                 return;
@@ -208,6 +249,22 @@ mod tests {
         let required = switches(&[("ANACONDA_REQUIRE_GPU", "1")]);
         assert!(matches!(gpu_check(&required, none), Gpu::Fail(m) if m.contains("no adapter")));
         assert_eq!(gpu_check(&required, Ok(7)), Gpu::Made(7));
+    }
+
+    #[test]
+    fn a_missing_dxc_skips_unless_required() {
+        let none: Result<(), String> = Err("no dxcompiler.dll".into());
+        let check =
+            |s: &Switches, made| need_check(s, "ANACONDA_REQUIRE_DXC", "DXC not available", made);
+        assert_eq!(
+            check(&switches(&[]), none.clone()),
+            Gpu::Skip("skipped: DXC not available (no dxcompiler.dll)".into())
+        );
+        let required = switches(&[("ANACONDA_REQUIRE_DXC", "1")]);
+        assert!(
+            matches!(check(&required, none), Gpu::Fail(m) if m.contains("ANACONDA_REQUIRE_DXC=1"))
+        );
+        assert_eq!(check(&required, Ok(())), Gpu::Made(()));
     }
 
     #[test]

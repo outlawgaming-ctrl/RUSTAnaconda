@@ -20,7 +20,8 @@
 //!
 //! Everything that can be decided without a GPU (switch parsing, the
 //! compile workers' queue order, the order work held for the GPU is let
-//! go, a slow open made with its lock let go, the resolve lines said once, ring
+//! go, a slow open made with its lock let go, the resolve lines said once,
+//! which compiler an entry goes to and where DXC is found, ring
 //! sub-allocation, frame slots, fence event bookkeeping, letterbox
 //! placement, the hang watch, present results) is in modules built and
 //! unit tested on every platform. The D3D12 code builds on Windows only; its tests run on WARP, headless.
@@ -34,6 +35,7 @@ pub mod options;
 pub mod placement;
 pub mod removal;
 pub mod said;
+pub mod shader_compiler;
 pub mod upload_ring;
 pub mod watch;
 

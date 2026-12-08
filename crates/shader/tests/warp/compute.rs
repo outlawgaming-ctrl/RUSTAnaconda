@@ -10,6 +10,8 @@
 //! thread (a partial wave): each group writes one element, and its other
 //! lanes nothing. A pass whose gathers read the assumed far depth runs
 //! as the interpreter runs it, whole and partial.
+//! The group pass compiled by DXC leaves what FXC's and the interpreter's
+//! do (docs/shader-draw-form.md §12.4 step 30); it skips without DXC.
 
 use super::{compile, root_signature, run_writing, turn};
 use crate::corpus::compute::{
@@ -18,21 +20,33 @@ use crate::corpus::compute::{
     GROUP_SGPR, GROUP_WRITES, THREE_REGIONS, THREE_REGION_WRITES,
 };
 use crate::corpus::{memory, STEP_LIMIT};
+use anaconda_d3d12::gpu::blit::blob_bytes;
+use anaconda_d3d12::gpu::dxc;
+use anaconda_d3d12::shader_compiler::dxc_profile;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
-use anaconda_harness::require_gpu;
+use anaconda_harness::{require_dxc, require_gpu};
 use anaconda_measure::{Hatch, HatchTally};
-use anaconda_shader::{lower_compute, memory_image, DrawStop, Lowered, Region, Stop, PROFILE};
+use anaconda_shader::{
+    lower_compute, memory_image, DrawStop, Lowered, Region, Stop, ENTRY, PROFILE,
+};
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::{Wave64, LANES};
 
-/// The states, memory and stops a pass of `lowered`'s compute entry
-/// leaves on WARP over the worlds' memory, one host thread a group of
-/// `threads` threads, from a launch block whose first group is 0 and
-/// whose group SGPR is [`GROUP_SGPR`]. The states it starts from are
-/// zero: the entry fills each itself.
-fn pass(gpu: &GpuContext, lowered: &Lowered, threads: usize) -> [Vec<u32>; 3] {
-    let root = root_signature(gpu);
+/// `lowered`'s compute entry for groups of `threads` threads, compiled
+/// by FXC.
+fn fxc_code(lowered: &Lowered, threads: usize) -> Vec<u8> {
     let code = compile(&lowered.compute_waves(threads).unwrap(), PROFILE).unwrap();
+    blob_bytes(&code).to_vec()
+}
+
+/// The states, memory and stops a pass of `lowered`'s compute entry, as
+/// compiled to `code` for groups of some number of threads
+/// ([`fxc_code`]), leaves on WARP over the worlds' memory, one host
+/// thread a group, from a launch block whose first group is 0 and whose
+/// group SGPR is [`GROUP_SGPR`]. The states it starts from are zero: the
+/// entry fills each itself.
+fn pass(gpu: &GpuContext, lowered: &Lowered, code: &[u8]) -> [Vec<u32>; 3] {
+    let root = root_signature(gpu);
     let memory = memory();
     let regions = [Region::of(&memory), Region::NONE, Region::NONE];
     let launch = lowered
@@ -47,7 +61,7 @@ fn pass(gpu: &GpuContext, lowered: &Lowered, threads: usize) -> [Vec<u32>; 3] {
     let no_region = memory_image(&Default::default());
     let images = [image.as_slice(), &no_region, &no_region];
     let [states, memory, _, _, stops] =
-        run_writing(gpu, &root, &code, &before, images, &launch, groups, stops);
+        run_writing(gpu, &root, code, &before, images, &launch, groups, stops);
     [states, memory, stops]
 }
 
@@ -97,7 +111,21 @@ fn a_gather_pass_reads_the_far_depth_as_the_interpreter_does() {
 /// memory after; no wave stops.
 fn pass_as_interpreted(gpu: &GpuContext, program: &[u32], threads: usize) {
     let lowered = lower_compute(program, STEP_LIMIT);
-    let [after, memory, stops] = pass(gpu, &lowered, threads);
+    let code = fxc_code(&lowered, threads);
+    pass_of_as_interpreted(gpu, program, &lowered, threads, &code);
+}
+
+/// [`pass_as_interpreted`] of `lowered`, `program` lowered, compiled to
+/// `code`; gives what the pass left.
+fn pass_of_as_interpreted(
+    gpu: &GpuContext,
+    program: &[u32],
+    lowered: &Lowered,
+    threads: usize,
+    code: &[u8],
+) -> [Vec<u32>; 3] {
+    let passed = pass(gpu, lowered, code);
+    let [after, memory, stops] = &passed;
     let (expected, written) = interpreted_threads(program, threads);
     let states = after.chunks_exact(lowered.layout.wave_dwords());
     assert_eq!(states.len(), expected.len());
@@ -120,9 +148,33 @@ fn pass_as_interpreted(gpu: &GpuContext, program: &[u32], threads: usize) {
             }
         }
     }
-    assert_eq!(memory, written.dwords, "the memory after the pass");
+    assert_eq!(*memory, written.dwords, "the memory after the pass");
     assert!(stops.iter().all(|count| *count == 0), "{stops:?}");
     assert_eq!(tally.get(Hatch::ShaderStopped), 0);
+    passed
+}
+
+#[test]
+fn a_pass_compiled_by_dxc_leaves_what_fxc_and_the_interpreter_do() {
+    // The lowered entry is the `[forcecase]` dispatcher over block
+    // functions that DXC compiles in place of FXC when it is large
+    // (docs/shader-draw-form.md §12.4 step 30).
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let dxc = require_dxc!(dxc::loaded());
+    let lowered = lower_compute(GROUP_WRITES, STEP_LIMIT);
+    let hlsl = lowered.compute_waves(GROUP_THREADS).unwrap();
+    let target = dxc_profile(PROFILE).unwrap();
+    let by_dxc = dxc.compile(&hlsl, ENTRY, target).unwrap();
+    let by_fxc = fxc_code(&lowered, GROUP_THREADS);
+    let dxc_left = pass_of_as_interpreted(&gpu, GROUP_WRITES, &lowered, GROUP_THREADS, &by_dxc);
+    let fxc_left = pass(&gpu, &lowered, &by_fxc);
+    assert_eq!(
+        dxc_left, fxc_left,
+        "the waves, memory and stops by DXC and by FXC"
+    );
 }
 
 #[test]
@@ -148,7 +200,7 @@ fn a_one_thread_append_pass_stores_one_typed_entry_a_group() {
 /// alike.
 fn appends_as_interpreted(gpu: &GpuContext, threads: usize) {
     let lowered = lower_compute(GROUP_APPENDS, STEP_LIMIT);
-    let [after, memory, stops] = pass(gpu, &lowered, threads);
+    let [after, memory, stops] = pass(gpu, &lowered, &fxc_code(&lowered, threads));
     let (expected, written) = interpreted_threads(GROUP_APPENDS, threads);
     let tally = HatchTally::new();
     let states = after.chunks_exact(lowered.layout.wave_dwords());
@@ -175,7 +227,7 @@ fn a_compute_pass_counts_each_stopped_wave_by_its_reason() {
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
     let lowered = lower_compute(GROUP_BARRIER, STEP_LIMIT);
-    let [_, memory, stops] = pass(&gpu, &lowered, GROUP_THREADS);
+    let [_, memory, stops] = pass(&gpu, &lowered, &fxc_code(&lowered, GROUP_THREADS));
     let tally = HatchTally::new();
     let reached = lowered.draw_outcome(&stops, &tally);
     let barrier = DrawStop::Program(lowered.stops()[0].clone());
@@ -196,6 +248,7 @@ fn writes_reach_the_region_that_gives_their_address_each_through_its_own_view() 
     let root = root_signature(&gpu);
     let lowered = lower_compute(THREE_REGION_WRITES, STEP_LIMIT);
     let code = compile(&lowered.hlsl, PROFILE).unwrap();
+    let code = blob_bytes(&code);
     let wave = three_region_wave();
     let before = lowered.layout.store(&wave);
     // The state entry reads only the block's tail: its regions' headers.
@@ -206,7 +259,7 @@ fn writes_reach_the_region_that_gives_their_address_each_through_its_own_view() 
     let first = [first.as_slice(), &PAST_FIRST].concat();
     let images = [first.as_slice(), &second, &third];
     let [after, written, written1, written2, _] =
-        run_writing(&gpu, &root, &code, &before, images, &launch, 1, 1);
+        run_writing(&gpu, &root, code, &before, images, &launch, 1, 1);
     let (ran, ended, [want, want1, want2]) = three_regions_interpreted();
     let tally = HatchTally::new();
     assert_eq!(

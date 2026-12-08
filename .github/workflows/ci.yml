@@ -34,6 +34,10 @@ jobs:
       # WARP is on every Windows: a D3D12 test that cannot make its device
       # fails here instead of passing by skipping.
       ANACONDA_REQUIRE_GPU: "1"
+      # The image's Windows SDK is expected to hold dxcompiler.dll and
+      # dxil.dll in bin\<version>\x64: the DXC tests fail here instead of
+      # passing by skipping (docs/shader-draw-form.md §12.4 step 30).
+      ANACONDA_REQUIRE_DXC: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
