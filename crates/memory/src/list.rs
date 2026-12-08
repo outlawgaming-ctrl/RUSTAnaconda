@@ -173,8 +173,9 @@ pub struct Pipeline {
 /// fix would draw them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MeshGap {
-    /// Its stream holds the primitive shader record and no pixel shader:
-    /// a depth-only pass. No draw entries were tried.
+    /// Its stream holds the primitive shader record, no pixel shader and
+    /// no depth format, so it draws nothing. No draw entries were tried;
+    /// with a depth format it is described depth-only (§12.4 step 27).
     NoPixelShader,
     /// Its draw entries were refused: no readable code, a target format
     /// with no export format, a blend the entries cannot make, or the mesh

@@ -518,7 +518,9 @@ fn of_read(stage: Stage, address: u64, len: u64, code: Option<Vec<u8>>) -> (Stri
 /// holds the console's primitive shader record (§12), whose entries are
 /// its mesh entry (`anaconda_shader::container::mesh_entry`) in place of a
 /// vertex entry, and the pixel entry linked to it; a described one says so
-/// in its description ([`recorded::Pipeline::mesh`]).
+/// in its description ([`recorded::Pipeline::mesh`]). A pipeline with no
+/// pixel shader that names a depth format is described from its vertex or
+/// mesh entry alone, drawing depth and stencil only (§12.4 step 27).
 pub(crate) fn of_stream(
     address: u64,
     size: u64,
@@ -587,8 +589,9 @@ pub(crate) fn of_stream(
         None => (vertex, layout),
     };
     let (mut bound, mut gap) = (None, None);
-    match vertex.zip(pixel) {
-        Some((vertex, pixel)) => {
+    match vertex {
+        // With no pixel shader only a depth target is drawn to.
+        Some(vertex) if pixel.is_some() || state.depth != 0 => {
             let (line, described) = of_draw(vertex, pixel, layout.as_ref(), &state, mesh);
             lines.push(if mesh {
                 format!("{MESH_PREFIX}{line}")
@@ -608,11 +611,11 @@ pub(crate) fn of_stream(
                 gap = Some(MeshGap::EntriesRefused);
             }
         }
-        None if mesh => {
+        _ if mesh => {
             lines.push(MESH_LINE.to_string());
             gap = Some(MeshGap::NoPixelShader);
         }
-        None => {}
+        _ => {}
     }
     (lines, bound, gap)
 }
@@ -620,10 +623,14 @@ pub(crate) fn of_stream(
 /// What a mesh pipeline's draw line starts with.
 const MESH_PREFIX: &str = "mesh pipeline: ";
 
-/// The line for a mesh pipeline with no pixel shader, in place of the
-/// draw line.
-const MESH_LINE: &str =
-    "mesh pipeline: no pixel shader, so no draw entries; its mesh dispatches are refused";
+/// The line for a mesh pipeline with no pixel shader and no depth format,
+/// in place of the draw line: it draws nothing.
+const MESH_LINE: &str = "mesh pipeline: no pixel shader and no depth format, so nothing to draw; \
+     its mesh dispatches are refused";
+
+/// What the draw line says for the pixel entry of a pipeline with no
+/// pixel shader.
+const NO_PIXEL: &str = "none, depth only";
 
 /// What of a graphics pipeline's stream its host pipeline is made with,
 /// besides the shaders; as D3D12 numbers it.
@@ -643,19 +650,20 @@ struct State {
     carried: Result<Carried, String>,
 }
 
-/// A graphics pipeline's vertex and pixel entries, and how a draw of them
-/// fills their launch SGPRs (`anaconda_pipeline::launch::combined`), or
-/// why it cannot: worked out once for every description that shares them.
-/// Each entry is shared with every pair of the same half ([`VERTICES`],
-/// [`PIXELS`]).
+/// A graphics pipeline's vertex and pixel entries (no pixel entry for a
+/// pipeline with no pixel shader), and how a draw of them fills their
+/// launch SGPRs (`anaconda_pipeline::launch::combined`), or why it cannot:
+/// worked out once for every description that shares them. Each entry is
+/// shared with every pair of the same half ([`VERTICES`], [`PIXELS`]).
 type Entries = (
     Arc<DrawEntry>,
-    Arc<DrawEntry>,
+    Option<Arc<DrawEntry>>,
     Result<Launch, LaunchRefusal>,
 );
 /// A graphics pipeline's vertex code (or a mesh pipeline's primitive
-/// code), pixel code, target formats, and whether it is a mesh pipeline.
-type Code = (Vec<u8>, Vec<u8>, Vec<u32>, bool);
+/// code), pixel code if any, target formats (none with no pixel code: its
+/// entries are shared by every state), and whether it is a mesh pipeline.
+type Code = (Vec<u8>, Option<Vec<u8>>, Vec<u32>, bool);
 
 /// What a graphics pipeline is drawn with (docs/shader-draw-form.md §9.5):
 /// its entries, with their stop tables, and the rest of its state.
@@ -695,7 +703,9 @@ struct Draws {
 }
 
 /// How many pairs' entries were lowered, and how many of their vertex and
-/// pixel halves were lowered rather than shared ([`lowered_entries`]).
+/// pixel halves were lowered rather than shared ([`lowered_entries`]). A
+/// pipeline with no pixel shader counts as a pair whose pixel half was not
+/// lowered.
 struct Lowerings {
     pairs: usize,
     vertices: usize,
@@ -817,10 +827,11 @@ impl Draws {
 /// run's GPU makes draw pipelines, whether it made one from them; and the
 /// number of the pipeline's description, when its entries are made, with
 /// its input layouts when its fetch plan is not its entries'. For a
-/// `mesh` pipeline the vertex code is its primitive shader's.
+/// `mesh` pipeline the vertex code is its primitive shader's; with no
+/// `pixel` code, the pipeline draws depth and stencil only.
 fn of_draw(
     vertex: Blob,
-    pixel: Blob,
+    pixel: Option<Blob>,
     layout: Option<&(usize, InputLayout)>,
     state: &State,
     mesh: bool,
@@ -850,7 +861,7 @@ fn of_draw(
         };
         number = Some((described, plan_changed));
         let fetch = fetch_facts(entries.0.fetch.as_ref());
-        let line = draw_line(Ok(&entries.0), Ok(&entries.1));
+        let line = entries_line(Ok(&entries.0), entries.1.as_deref().map(Ok));
         let geometry =
             geometry(&entries, state).map_err(|e| format!("{line}, geometry not made: {e}"))?;
         let line = match (&geometry, state.topology) {
@@ -860,7 +871,7 @@ fn of_draw(
         };
         // The pixel's I/J and differences rest on assumptions, counted per
         // made draw (`Hatch::InterpolationAssumed`).
-        let line = if entries.1.setup.is_some() {
+        let line = if entries.1.as_ref().is_some_and(|p| p.setup.is_some()) {
             format!("{line}, interpolation assumed")
         } else {
             line
@@ -1007,19 +1018,30 @@ fn fetch_said(record: &InputRecord, fetch: &Fetch) -> String {
 // refuse strips by name when it draws them (§11.8 step 7).
 fn geometry(entries: &Entries, state: &State) -> Result<Option<String>, DrawError> {
     let (vertex, pixel, _) = entries;
-    match (state.topology, &pixel.setup) {
-        (TOPOLOGY_RECTANGLE, setup) => Ok(Some(rectangle(&vertex.handed_on, setup.as_ref()))),
+    let setup = pixel.as_ref().and_then(|p| p.setup.as_ref());
+    match (state.topology, setup) {
+        (TOPOLOGY_RECTANGLE, setup) => Ok(Some(rectangle(&vertex.handed_on, setup))),
         (TOPOLOGY_TRIANGLE, Some(setup)) => Ok(Some(triangle(&vertex.handed_on, setup))),
         (_, Some(_)) => Err(DrawError::NoSetupStage),
         (_, None) => Ok(None),
     }
 }
 
-/// The entries of `vertex` and `pixel`, with how a draw of them fills
-/// their launch SGPRs.
-fn entries(vertex: Arc<DrawEntry>, pixel: Arc<DrawEntry>) -> Entries {
-    let launch = combined(&vertex.user_sgprs, Some(&pixel.user_sgprs));
+/// The entries of `vertex` and `pixel`, if any, with how a draw of them
+/// fills their launch SGPRs.
+fn entries(vertex: Arc<DrawEntry>, pixel: Option<Arc<DrawEntry>>) -> Entries {
+    let launch = combined(&vertex.user_sgprs, pixel.as_ref().map(|p| &p.user_sgprs));
     (vertex, pixel, launch)
+}
+
+/// The draw entries' line ([`draw_line`]), with no `pixel` said as
+/// [`NO_PIXEL`].
+fn entries_line(
+    vertex: Result<&DrawEntry, &String>,
+    pixel: Option<Result<&DrawEntry, &String>>,
+) -> String {
+    let no_pixel = NO_PIXEL.to_string();
+    draw_line(vertex, pixel.unwrap_or(Err(&no_pixel)))
 }
 
 /// `launch` as the draw line says it.
@@ -1067,18 +1089,25 @@ fn draw_pipeline<'a>(
     DrawPipeline {
         vertex: &vertex.hlsl,
         geometry,
-        pixel: Some(&pixel.hlsl),
+        pixel: pixel.as_ref().map(|p| p.hlsl.as_str()),
         targets: &state.targets,
         depth: state.depth,
         topology: host_topology(state.topology),
         samples: state.samples,
         state: carried,
         launch: launch.as_ref().map_err(|&why| why),
-        stop_slots: [vertex.stop_slots(), pixel.stop_slots(), geometry_slots],
-        stop_names: [&vertex.stop_names, &pixel.stop_names],
+        stop_slots: [
+            vertex.stop_slots(),
+            pixel.as_ref().map_or(0, |p| p.stop_slots()),
+            geometry_slots,
+        ],
+        stop_names: [
+            &vertex.stop_names,
+            pixel.as_ref().map_or(&[], |p| &p.stop_names),
+        ],
         fetch,
-        interpolates: pixel.setup.is_some(),
-        image: pixel.image,
+        interpolates: pixel.as_ref().is_some_and(|p| p.setup.is_some()),
+        image: pixel.as_ref().and_then(|p| p.image),
         mesh: vertex.mesh.as_ref().map(|mesh| MeshPipeline {
             waves: &mesh.waves_hlsl,
             wave_dwords: mesh.wave_dwords,
@@ -1111,10 +1140,11 @@ impl Descriptions for Described {
             .carried
             .as_ref()
             .map_err(|e| format!("state not carried: {e}"))?;
-        if dual_source(&carried.blend) && entries.1.unwritten.contains(&1) {
+        let unwritten = unwritten(&entries, &state);
+        if entries.1.is_some() && dual_source(&carried.blend) && unwritten.contains(&1) {
             return Err("state not carried: dual-source blend with no second colour".into());
         }
-        let carried = unwritten_masked(carried, &entries.1.unwritten);
+        let carried = unwritten_masked(carried, &unwritten);
         let geometry = geometry(&entries, &state).map_err(|e| format!("geometry not made: {e}"))?;
         make(&draw_pipeline(
             &entries,
@@ -1145,6 +1175,16 @@ impl Descriptions for Described {
     }
 }
 
+/// The render targets `entries` drawing with `state` leave unwritten: the
+/// pixel entry's, or every target with no pixel entry (§12.4 step 27).
+fn unwritten(entries: &Entries, state: &State) -> Vec<u8> {
+    match &entries.1 {
+        Some(pixel) => pixel.unwritten.clone(),
+        // At most eight targets, so each index fits a byte.
+        None => (0..state.targets.len()).map(|t| t as u8).collect(),
+    }
+}
+
 /// `carried` with no write to the render targets the pixel entry leaves
 /// `unwritten`: the console's pixel exports nothing to them, so they keep
 /// what they hold. Masking one needs each target's own blend state.
@@ -1168,13 +1208,15 @@ fn unwritten_masked(carried: &Carried, unwritten: &[u8]) -> Carried {
 
 /// The vertex (for a `mesh` pipeline, mesh) and pixel entries of a
 /// pipeline's code drawing with `state` and the number of its
-/// description, or the line on why they are not made. Entries are made with the numbered input `layout` of the first
+/// description, or the line on why they are not made. With no `pixel`
+/// code the entries are lowered for no target, so every state shares
+/// them. Entries are made with the numbered input `layout` of the first
 /// pipeline of their code to be inserted, and its plan and number are kept
 /// with them under the same lock, so a pipeline made at once on another
 /// thread cannot claim them. They are lowered with the lock free.
 fn entries_of(
     vertex: Blob,
-    pixel: Blob,
+    pixel: Option<Blob>,
     layout: Option<&(usize, InputLayout)>,
     state: &State,
     mesh: bool,
@@ -1184,7 +1226,10 @@ fn entries_of(
     // second target of its format were bound.
     let dual = state.carried.as_ref().is_ok_and(|c| dual_source(&c.blend));
     let doubled;
-    let targets = if dual {
+    let no_targets = Vec::new();
+    let targets = if pixel.is_none() {
+        &no_targets
+    } else if dual {
         let [first] = state.targets[..] else {
             return Err(format!(
                 "draw entries: dual-source blend with {} targets",
@@ -1196,8 +1241,11 @@ fn entries_of(
     } else {
         &state.targets
     };
-    let code = title_bytes(vertex.address, vertex.len).zip(title_bytes(pixel.address, pixel.len));
-    let (vertex, pixel) = code.ok_or("draw entries: no readable code")?;
+    let no_code = "draw entries: no readable code";
+    let vertex = title_bytes(vertex.address, vertex.len).ok_or(no_code)?;
+    let pixel = pixel
+        .map(|pixel| title_bytes(pixel.address, pixel.len).ok_or(no_code))
+        .transpose()?;
     let formats: Option<Vec<_>> = targets.iter().map(|&f| export_format(f)).collect();
     let formats = formats.ok_or_else(|| {
         format!("draw entries: a target format of {targets:?} has no export format")
@@ -1210,7 +1258,8 @@ fn entries_of(
     let mut lowerings = None;
     let made = seen.is_none().then(|| {
         let integer = integer_targets(targets);
-        let (made, lowered) = lowered_entries(&key.0, &key.1, &formats, integer, layout, mesh);
+        let pixel = key.1.as_deref();
+        let (made, lowered) = lowered_entries(&key.0, pixel, &formats, integer, layout, mesh);
         lowerings = Some(lowered);
         made
     });
@@ -1240,7 +1289,8 @@ fn entries_of(
     Ok((entries, number))
 }
 
-/// The entries of `vertex` and `pixel` code drawing to export `formats`
+/// The entries of `vertex` and `pixel` code (none for a pipeline with no
+/// pixel shader, whose pixel half is not lowered) drawing to export `formats`
 /// with the numbered input `layout`, as [`draw_entries`] makes them, or the
 /// line on why not; and whether its vertex and pixel halves were lowered
 /// here rather than shared. For a `mesh` pipeline the vertex half is the
@@ -1253,7 +1303,7 @@ fn entries_of(
 /// [`draw_entries`]: anaconda_shader::container::draw_entries
 fn lowered_entries(
     vertex: &[u8],
-    pixel: &[u8],
+    pixel: Option<&[u8]>,
     formats: &[ColourFormat],
     integer: u8,
     layout: Option<&(usize, InputLayout)>,
@@ -1274,15 +1324,23 @@ fn lowered_entries(
             ((entry.map(Arc::new), handed_on), Vec::new())
         })
     };
-    let key = (pixel.to_vec(), formats.to_vec(), integer, handed_on);
-    let (pixel, _) = first_seen_unlocked(&PIXELS, key, |(code, formats, integer, handed_on)| {
-        lowered.1 = true;
-        let entry = pixel_entry(code, formats, *integer, handed_on.clone());
-        (entry.map(Arc::new), Vec::new())
+    let pixel = pixel.map(|pixel| {
+        let key = (pixel.to_vec(), formats.to_vec(), integer, handed_on);
+        let (pixel, _) =
+            first_seen_unlocked(&PIXELS, key, |(code, formats, integer, handed_on)| {
+                lowered.1 = true;
+                let entry = pixel_entry(code, formats, *integer, handed_on.clone());
+                (entry.map(Arc::new), Vec::new())
+            });
+        pixel
     });
     let made = match (vertex, pixel) {
-        (Ok(vertex), Ok(pixel)) => Ok(Arc::new(entries(vertex, pixel))),
-        (vertex, pixel) => Err(draw_line(vertex.as_deref(), pixel.as_deref())),
+        (Ok(vertex), None) => Ok(Arc::new(entries(vertex, None))),
+        (Ok(vertex), Some(Ok(pixel))) => Ok(Arc::new(entries(vertex, Some(pixel)))),
+        (vertex, pixel) => Err(entries_line(
+            vertex.as_deref(),
+            pixel.as_ref().map(|p| p.as_deref()),
+        )),
     };
     (made, lowered)
 }
@@ -1898,17 +1956,28 @@ pub(crate) mod tests {
     /// `depth`.
     fn graphics_stream(code: &[u8], target: u32, depth: u32) -> Vec<u8> {
         const PIXEL_SHADER: u32 = 2;
-        const RENDER_TARGET_FORMATS: u32 = 15;
-        const DEPTH_STENCIL_FORMAT: u32 = 16;
         let mut stream = shader_record(VERTEX_SHADER, code);
         stream.extend(shader_record(PIXEL_SHADER, code));
+        stream.extend(target_record(target));
+        stream.extend(record(DEPTH_STENCIL_FORMAT, &[depth]));
+        stream
+    }
+
+    /// The stream's render target formats and depth-stencil format
+    /// records, as `anaconda-pipeline` numbers them.
+    const RENDER_TARGET_FORMATS: u32 = 15;
+    const DEPTH_STENCIL_FORMAT: u32 = 16;
+    /// DXGI's D32_FLOAT.
+    const DEPTH_D32: u32 = 40;
+
+    /// The render target formats record of one target of DXGI format
+    /// `target`.
+    fn target_record(target: u32) -> Vec<u8> {
         let mut formats = [0; MAX_TARGETS + 1];
         formats[0] = target;
         // The count of targets in use follows the slots.
         formats[MAX_TARGETS] = 1;
-        stream.extend(record(RENDER_TARGET_FORMATS, &formats));
-        stream.extend(record(DEPTH_STENCIL_FORMAT, &[depth]));
-        stream
+        record(RENDER_TARGET_FORMATS, &formats)
     }
 
     /// Code no other test names, whose entries [`described_stream`] makes
@@ -1951,8 +2020,13 @@ pub(crate) mod tests {
         let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
         draws
             .entries
-            .entry((code.to_vec(), code.to_vec(), vec![FLOAT4], false))
-            .or_insert_with(|| Ok(Arc::new(entries(Arc::new(entry.clone()), Arc::new(entry)))));
+            .entry((code.to_vec(), Some(code.to_vec()), vec![FLOAT4], false))
+            .or_insert_with(|| {
+                Ok(Arc::new(entries(
+                    Arc::new(entry.clone()),
+                    Some(Arc::new(entry)),
+                )))
+            });
         graphics_stream(code, FLOAT4, depth)
     }
 
@@ -2025,12 +2099,26 @@ pub(crate) mod tests {
             draw.starts_with("mesh pipeline: draw entries: vertex not read: "),
             "{lines:?}"
         );
-        // With no pixel shader it is a mesh pipeline with no entries.
+        // With no pixel shader and no depth format it is a mesh pipeline
+        // with nothing to draw.
         let alone = shader_record(PRIMITIVE_SHADER, &DESCRIBED_CODE);
         let (lines, bound, gap) = of_stream(alone.as_ptr() as u64, alone.len() as u64);
         assert_eq!(gap, Some(MeshGap::NoPixelShader));
         assert!(bound.is_none());
         assert_eq!(lines.last().map(String::as_str), Some(MESH_LINE));
+        // With a depth format its mesh entry alone is lowered, and code
+        // that is no container refuses it as any mesh pipeline's.
+        let mut deep = alone.clone();
+        deep.extend(record(DEPTH_STENCIL_FORMAT, &[DEPTH_D32]));
+        let (lines, bound, gap) = of_stream(deep.as_ptr() as u64, deep.len() as u64);
+        assert_eq!(gap, Some(MeshGap::EntriesRefused), "{lines:?}");
+        assert!(bound.is_none());
+        let draw = lines.last().unwrap();
+        assert!(
+            draw.starts_with("mesh pipeline: draw entries: vertex not read: "),
+            "{draw}"
+        );
+        assert!(draw.ends_with(", pixel none, depth only"), "{draw}");
         let (_, _, gap) = of_stream(described.as_ptr() as u64, described.len() as u64);
         assert_eq!(gap, None, "a vertex shader's pipeline is not a mesh one");
         // A vertex shader with no pixel shader is no mesh pipeline either.
@@ -2074,8 +2162,8 @@ pub(crate) mod tests {
         let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
         draws
             .entries
-            .entry((code.clone(), code, vec![FLOAT4], true))
-            .or_insert_with(|| Ok(Arc::new(entries(Arc::new(mesh), Arc::new(pixel)))));
+            .entry((code.clone(), Some(code), vec![FLOAT4], true))
+            .or_insert_with(|| Ok(Arc::new(entries(Arc::new(mesh), Some(Arc::new(pixel))))));
         as_mesh(graphics_stream(&MESH_CODE, FLOAT4, 0))
     }
 
@@ -2119,6 +2207,124 @@ pub(crate) mod tests {
         let graphics = graphics_stream(&MESH_CODE, FLOAT4, 0);
         let (_, bound, gap) = of_stream(graphics.as_ptr() as u64, graphics.len() as u64);
         assert!(gap.is_none() && bound.is_none(), "{bound:?}");
+    }
+
+    /// A stream of `code` as a mesh (primitive) or vertex shader with no
+    /// pixel shader, drawing to the depth format [`DEPTH_D32`] and the
+    /// render targets of `targets`, whose entries are already made: the
+    /// vertex or mesh entry of `code` alone, launched from no SGPR.
+    fn described_depth_only(code: &'static [u8], mesh: bool, targets: &[u32]) -> Vec<u8> {
+        use anaconda_pipeline::launch::StageMap;
+        use anaconda_shader::container::MeshEntry;
+        let entry = DrawEntry {
+            hlsl: "depth".to_string(),
+            stops: Vec::new(),
+            stop_names: Vec::new(),
+            handed_on: vec![HANDED_ON],
+            user_sgprs: Ok(StageMap {
+                user_sgprs: 9,
+                sources: Vec::new(),
+            }),
+            inputs: Ok(None),
+            setup: None,
+            fetch: None,
+            image: None,
+            unwritten: Vec::new(),
+            mesh: mesh.then(|| MeshEntry {
+                waves_hlsl: "waves".to_string(),
+                wave_dwords: 77,
+            }),
+        };
+        let mut draws = DRAWS.lock().unwrap_or_else(PoisonError::into_inner);
+        // No pixel: keyed on no target formats.
+        draws
+            .entries
+            .entry((code.to_vec(), None, Vec::new(), mesh))
+            .or_insert_with(|| Ok(Arc::new(entries(Arc::new(entry), None))));
+        drop(draws);
+        let tag = if mesh {
+            PRIMITIVE_SHADER
+        } else {
+            VERTEX_SHADER
+        };
+        let mut stream = shader_record(tag, code);
+        for &target in targets {
+            stream.extend(target_record(target));
+        }
+        stream.extend(record(DEPTH_STENCIL_FORMAT, &[DEPTH_D32]));
+        stream.extend(state_records(CULL_NONE));
+        stream
+    }
+
+    /// What `stream`'s description hands the GPU side: the pixel entry,
+    /// its stop slots, whether it is a mesh pipeline, the launch's mask
+    /// SGPR, the targets and the write mask of each.
+    type Handed = (Option<String>, usize, bool, Option<u8>, Vec<u32>, Vec<u8>);
+
+    /// `stream` described, its line, and what its description hands the
+    /// GPU side.
+    fn depth_only_described(stream: &[u8]) -> (recorded::Pipeline, String, Handed) {
+        let (lines, bound, gap) = of_stream(stream.as_ptr() as u64, stream.len() as u64);
+        assert_eq!(gap, None, "{lines:?}");
+        let bound = bound.unwrap_or_else(|| panic!("{lines:?}"));
+        let mut handed = None;
+        let n = Described.make(bound.description, &mut |p| {
+            let masks = p.state.blend.targets[..p.targets.len()]
+                .iter()
+                .map(|t| t.write_mask)
+                .collect();
+            handed = Some((
+                p.pixel.map(str::to_string),
+                p.stop_slots[1],
+                p.mesh.is_some(),
+                p.launch.unwrap().prim_mask_sgpr,
+                p.targets.to_vec(),
+                masks,
+            ));
+            Ok(3)
+        });
+        assert_eq!(n, Ok(3));
+        (bound, lines.last().unwrap().clone(), handed.unwrap())
+    }
+
+    #[test]
+    fn a_mesh_pipeline_with_no_pixel_shader_is_described_as_depth_only() {
+        static CODE: [u8; 8] = *b"deepmesh";
+        let stream = described_depth_only(&CODE, true, &[]);
+        let (bound, line, handed) = depth_only_described(&stream);
+        assert!(bound.mesh, "its bind is a mesh pipeline's");
+        assert!(
+            line.starts_with("mesh pipeline: draw entries: vertex made"),
+            "{line}"
+        );
+        assert!(line.contains(", pixel none, depth only"), "{line}");
+        assert!(line.contains("no primitive mask"), "{line}");
+        assert_eq!(handed, (None, 0, true, None, Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn a_depth_only_pipelines_bound_targets_are_written_by_none() {
+        static CODE: [u8; 8] = *b"deeptarg";
+        let stream = described_depth_only(&CODE, true, &[FLOAT4]);
+        let (_, _, (pixel, _, _, _, targets, masks)) = depth_only_described(&stream);
+        assert_eq!(pixel, None);
+        assert_eq!(targets, [FLOAT4], "the stream's targets");
+        assert_eq!(masks, [0], "render target writes none");
+    }
+
+    #[test]
+    fn a_vertex_pipeline_with_no_pixel_shader_is_described_as_depth_only() {
+        static CODE: [u8; 8] = *b"deepvert";
+        let stream = described_depth_only(&CODE, false, &[]);
+        let (bound, line, handed) = depth_only_described(&stream);
+        assert!(!bound.mesh);
+        assert!(line.starts_with("draw entries: vertex made"), "{line}");
+        assert!(line.contains(", pixel none, depth only"), "{line}");
+        assert_eq!(handed, (None, 0, false, None, Vec::new(), Vec::new()));
+        // With no depth format either it draws nothing: not described.
+        let vertex = shader_record(VERTEX_SHADER, &CODE);
+        let (_, bound, gap) = of_stream(vertex.as_ptr() as u64, vertex.len() as u64);
+        assert_eq!((bound, gap), (None, None));
     }
 
     /// The stream's primitive topology type record, as D3D12 numbers it.
@@ -2202,8 +2408,11 @@ pub(crate) mod tests {
             diff10: vec![(HANDED_ON, 1)],
             diff20: Vec::new(),
         };
-        let interpolating = entries(Arc::new(entry(None)), Arc::new(entry(Some(setup.clone()))));
-        let flat = entries(Arc::new(entry(None)), Arc::new(entry(None)));
+        let interpolating = entries(
+            Arc::new(entry(None)),
+            Some(Arc::new(entry(Some(setup.clone())))),
+        );
+        let flat = entries(Arc::new(entry(None)), Some(Arc::new(entry(None))));
         let state = |topology| State {
             targets: Vec::new(),
             depth: 0,
@@ -2227,6 +2436,14 @@ pub(crate) mod tests {
             Err(DrawError::NoSetupStage)
         );
         assert_eq!(geometry(&flat, &lines), Ok(None));
+        // With no pixel entry: a rectangle list still gets its geometry
+        // entry, with no setup; a triangle list none.
+        let depth_only = entries(Arc::new(entry(None)), None);
+        assert_eq!(
+            geometry(&depth_only, &state(TOPOLOGY_RECTANGLE)),
+            Ok(Some(rectangle(&[HANDED_ON], None)))
+        );
+        assert_eq!(geometry(&depth_only, &triangles), Ok(None));
         // The host pipeline carries the count's reason and the entry's
         // stop slots.
         let carried = anaconda_pipeline::OPAQUE;
@@ -2251,7 +2468,7 @@ pub(crate) mod tests {
         };
         let mut sampling = entry(None);
         sampling.image = Some(site);
-        let sampling = entries(Arc::new(entry(None)), Arc::new(sampling));
+        let sampling = entries(Arc::new(entry(None)), Some(Arc::new(sampling)));
         let pipeline = draw_pipeline(&sampling, None, &triangles, &carried, None);
         assert_eq!(pipeline.image, Some(site));
     }
@@ -2781,8 +2998,8 @@ pub(crate) mod tests {
         };
         let entry = Arc::new(entry);
         let (a, b) = (
-            Arc::new(entries(entry.clone(), entry.clone())),
-            Arc::new(entries(entry.clone(), entry)),
+            Arc::new(entries(entry.clone(), Some(entry.clone()))),
+            Arc::new(entries(entry.clone(), Some(entry))),
         );
         assert_eq!(draws.layout_said(&a, Some(1)), "input layout 1");
         assert_eq!(draws.layout_said(&a, Some(1)), "input layout 1");
@@ -2810,7 +3027,7 @@ pub(crate) mod tests {
         // Code no other test names, so no other test lowers its halves.
         let (vertex, pixel, other) = (b"halves v", b"halves p", b"halves o");
         let one = [ColourFormat::Abgr32];
-        let (made, lowered) = lowered_entries(vertex, pixel, &one, 0, None, false);
+        let (made, lowered) = lowered_entries(vertex, Some(pixel), &one, 0, None, false);
         let line = made.expect_err("not containers");
         assert!(
             line.starts_with("draw entries: vertex not read: "),
@@ -2819,20 +3036,20 @@ pub(crate) mod tests {
         assert_eq!(lowered, (true, true));
         // Another pixel shares the vertex half; the same pair shares both.
         assert_eq!(
-            lowered_entries(vertex, other, &one, 0, None, false).1,
+            lowered_entries(vertex, Some(other), &one, 0, None, false).1,
             (false, true)
         );
-        let (again, lowered) = lowered_entries(vertex, pixel, &one, 0, None, false);
+        let (again, lowered) = lowered_entries(vertex, Some(pixel), &one, 0, None, false);
         assert_eq!(lowered, (false, false));
         assert_eq!(again.expect_err("not containers"), line);
         // Other formats or another layout are other halves.
         let two = [ColourFormat::R32; 2];
         assert_eq!(
-            lowered_entries(vertex, pixel, &two, 0, None, false).1,
+            lowered_entries(vertex, Some(pixel), &two, 0, None, false).1,
             (false, true)
         );
         let layout = (usize::MAX, Ok(Vec::new()));
-        let lowered = lowered_entries(vertex, pixel, &one, 0, Some(&layout), false).1;
+        let lowered = lowered_entries(vertex, Some(pixel), &one, 0, Some(&layout), false).1;
         assert_eq!(lowered, (true, false));
     }
 
