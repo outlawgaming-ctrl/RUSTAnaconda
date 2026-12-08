@@ -4867,8 +4867,9 @@ compute, and drawn from what the waves exported.
     stayed 0; the only creation naming that record was a slot 70 call of
     frame 0, unserved). **What the code says:** the GPU is set before
     the title's first instruction and `replays_lists` is fixed when the
-    title's heaps are built, so the replay gate did not refuse frame 0;
-    calls of the same slot at the same frames were served. What is left
+    title's heaps are built, so the replay gate did not refuse frame 0,
+    and the run's log shows calls of the same slot at the same frames
+    served. What is left
     is one of `made`'s checks: the form (`BufferView::checked`; a third
     call site, at load, was never read), the 64 KiB cap, or the bytes
     not readable when the view is made (reserved, committed later). The
@@ -4882,7 +4883,11 @@ compute, and drawn from what the waves exported.
     (and of slot 18's description) and ends `, refused: <reason>`, one
     of `lists not replayed`, `not the device`, `resource description not
     readable`, `view description not readable`, `form not taken`, `past
-    the cap`, `bytes not readable`, `descriptor not writable`.
+    the cap`, `bytes not readable`, `descriptor not writable (all other
+    checks pass now)`. The reason is the checks run again after the call
+    failed, not carried from it: the last one is what is left when all
+    the others pass now, not an observed write failure, and memory that
+    changed in between can make it name the wrong check.
     **The rule:** a slot 70 view whose descriptions pass
     `BufferView::checked` is served whether or not its bytes are past
     the cap or readable now. **Why it is safe:** no host code reads a
@@ -4913,7 +4918,9 @@ compute, and drawn from what the waves exported.
     the readable check. **The trigger to turn it on or revert:** stops
     naming a load through a slot whose record counted
     `ViewOverUncheckedBytes`, with no held commit ever appearing for
-    it.
+    it; or a dispatch refused at a buffer whose address is under 4 GiB
+    and in no held commit, where that address is one a `made over bytes
+    not checked readable` line printed (see Open).
 
     **Open:** if the next run's line says `form not taken` for the
     record, the change above does nothing for it; the description
@@ -4924,8 +4931,16 @@ compute, and drawn from what the waves exported.
     step. A record reached only through a computed heap index has no
     named slot to give its buffer a region; if its commit is not among
     the dispatch's regions the wave stops, counted, and its stop names
-    say so. Not measured: more dispatches may be made; `anaconda-measure`
-    before and after is owed from the next run, with
+    say so. A view over bytes under 4 GiB that are unreadable and in no
+    held commit now leaves a record where before it left none; the
+    replay keeps a buffer whose base has a high half of 0 when it drops
+    unheld ones (`without_unheld`) and refuses the dispatch when no
+    region opens at it, so such a record can refuse a whole dispatch.
+    Not confirmed by a run, nor whether that dispatch was made before
+    this step; the `made over bytes not checked readable` line prints the
+    address, so the next run shows it. Not measured: more dispatches may
+    be made; `anaconda-measure` before and after is owed from the next
+    run, with
     `ViewOverUncheckedBytes`, the refusal reasons, mesh indirect counts
     and mesh draws.
 
@@ -4937,5 +4952,7 @@ compute, and drawn from what the waves exported.
     cleared; the count seen failing with the counting or the refusal
     removed; the logged line; the switch's default and registry kind),
     and clippy-clean for a Windows target. The Windows test
-    `a_view_of_unmapped_bytes_is_served_and_counted` compiles here and
-    runs only in CI. Not run in the game.
+    `a_view_of_unmapped_bytes_is_served_and_counted` (now also: a view
+    over unchecked bytes whose descriptor cannot be written is not
+    served and not counted) compiles here and runs only in CI. The
+    16-line cap on the logged line is not tested. Not run in the game.
