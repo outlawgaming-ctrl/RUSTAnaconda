@@ -1252,25 +1252,35 @@ pub fn compute_launch_line(container: &[u8]) -> String {
     format!("threads a group {threads}, user SGPRs {user_sgprs}, rows {rows}, {launch}")
 }
 
-/// Whether a dispatch of the compute program `container` holds reaches
-/// only descriptors in the first `descriptors_read` of its root tables:
-/// its launch rows are read and taken, no row is of a kind whose contents
-/// are not known (kind 5 reaches the whole view heap), and every table
-/// slot they name is below `descriptors_read`. What it may write is then
-/// named by the writable views the queue reads in its tables
-/// (docs/shader-draw-form.md §12.4 step 16). `false` when the container
-/// or its rows cannot be read.
-pub fn compute_writes_named(container: &[u8], descriptors_read: usize) -> bool {
+/// Whether a dispatch of the compute program `container` holds writes
+/// only through descriptors in the first `read_bytes` of its root tables:
+/// its launch rows are read and taken, each a table's or root constants'
+/// (a root view's writes are in no table; a row kind whose contents are
+/// not known, kind 5, may reach the whole view heap), and every write its
+/// survey reaches goes through a V# loaded off a table's SGPR within those
+/// bytes (`provenance::writes_within_tables`). The slots the rows name
+/// bound nothing: a program loads at its own offsets from the table's
+/// address. What it may write is then named by the writable views the
+/// queue reads in its tables (docs/shader-draw-form.md §12.4 step 16).
+/// `false` when the container or its rows cannot be read.
+pub fn compute_writes_named(container: &[u8], read_bytes: u64) -> bool {
     let Ok(shader) = read(container) else {
         return false;
     };
-    let evidence = &shader.evidence;
-    let (Ok(map), Ok(slots)) = (evidence.compute_launch_sgprs(), evidence.table_slots()) else {
+    let Ok(map) = shader.evidence.compute_launch_sgprs() else {
         return false;
     };
-    let unknown = |source: &sgprs::Source| matches!(source.kind, SourceKind::Unknown { .. });
-    let read = |&(_, slot): &(u8, u16)| usize::from(slot) < descriptors_read;
-    !map.sources.iter().any(unknown) && slots.iter().all(read)
+    let mut tables = std::collections::BTreeSet::new();
+    for source in &map.sources {
+        match source.kind {
+            SourceKind::Table { .. } => tables.insert(usize::from(source.first)),
+            SourceKind::Constants { .. } => continue,
+            SourceKind::View { .. } | SourceKind::Unknown { .. } => return false,
+        };
+    }
+    let mut emitter = crate::emit::Emitter::surveying(&shader.program);
+    let cases = crate::emit::reach(&mut emitter);
+    crate::provenance::writes_within_tables(&cases, &tables, read_bytes)
 }
 
 /// A compute program's `container`'s user-SGPR table rows, raw, for a

@@ -1622,6 +1622,18 @@ fn a_launch_line_of_a_long_table_is_short_and_holds_no_raw_row() {
     assert!(line.ends_with(", and 2 more, group s14"), "{line}");
 }
 
+/// `s_load_dwordx4 s[8:11], s[4:5], <offset>`: a V# off the table at s4.
+fn table_v_sharp(offset: u32) -> [u32; 2] {
+    [0xf408_0202, 0xfa00_0000 | offset]
+}
+
+/// `buffer_store_dword v4, v1, s[8:11], 0 offen`.
+const STORE_S8: [u32; 2] = [0xe070_1000, 0x8002_0401];
+/// `buffer_store_dword v4, v1, s[0:3], 0 offen`: a V# in launch SGPRs.
+const STORE_S0: [u32; 2] = [0xe070_1000, 0x8000_0401];
+/// `global_store_dword v[2:3], v4, off`.
+const GLOBAL_STORE: [u32; 2] = [0xdc70_8000, 0x007d_0402];
+
 #[test]
 fn a_compute_program_of_a_partial_wave_a_group_gets_its_entry() {
     let program = [SWIZZLE[0], SWIZZLE[1], ENDPGM];
@@ -1639,23 +1651,40 @@ fn a_compute_program_of_a_partial_wave_a_group_gets_its_entry() {
 }
 
 #[test]
-fn a_program_s_writes_are_named_only_when_its_rows_reach_no_further_than_read() {
-    const READ: usize = 8;
-    let named = |user_sgprs, rows: &[[u32; TABLE_ROW_DWORDS]]| {
+fn a_program_s_writes_are_named_only_when_each_goes_through_a_table_slot_read() {
+    const READ: u64 = 0x100;
+    let named = |program: &[u32], user_sgprs, rows: &[[u32; TABLE_ROW_DWORDS]]| {
+        let program = [program, &[ENDPGM]].concat();
         compute_writes_named(
-            &compute_container_with_rows(&[ENDPGM], user_sgprs, rows),
+            &compute_container_with_rows(&program, user_sgprs, rows),
             READ,
         )
     };
-    // Slots 0 and 7 of a table at s4, a constant at s5.
-    let slot = |n: u32| [3, n * 8, 1, 0, 4];
-    assert!(named(6, &[slot(0), slot(7), [0, 0, 1, 0, 0x105]]));
-    assert!(named(4, &[]), "no rows: no table");
-    assert!(!named(6, &[slot(0), slot(8)]), "slot 8 is past those read");
+    // A table at s4, a constant at s5.
+    let table = [3, 0, 1, 0, 4];
+    let rows = [table, [0, 0, 1, 0, 0x105]];
+    let store_at = |offset| [&table_v_sharp(offset)[..], &STORE_S8].concat();
+    assert!(named(&[], 6, &rows), "no write");
+    assert!(named(&[], 4, &[]), "no rows: no table");
+    assert!(named(&store_at(0x20), 6, &rows));
+    assert!(named(&store_at(0xf0), 6, &rows), "the last slot read");
+    // The rows name slot 0 only, but the program loads past those read.
+    assert!(!named(&store_at(0x100), 6, &rows));
+    assert!(!named(&STORE_S0, 6, &rows), "a V# not from a table");
+    // A V# loaded off s0, which no table row fills.
+    let off_s0 = [0xf408_0200, 0xfa00_0020];
+    assert!(!named(&[&off_s0[..], &STORE_S8].concat(), 6, &rows));
+    assert!(!named(&GLOBAL_STORE, 6, &rows), "a write to an address");
+    // A root view: its writes are in no table.
+    let view = [1, 0, 2, 0, 0x105];
+    assert!(!named(&[], 7, &[table, view]));
     // Kind 5 reaches the whole view heap.
-    assert!(!named(6, &[slot(0), [5, 0, 1, 0, 5]]));
+    assert!(!named(&[], 6, &[table, [5, 0, 1, 0, 5]]));
     // Rows not taken, or no container.
-    assert!(!named(4, &[slot(0), [0, 0, 1, 0, 0x105]]), "past the SGPRs");
+    assert!(
+        !named(&[], 4, &[table, [0, 0, 1, 0, 0x105]]),
+        "past the SGPRs"
+    );
     assert!(!compute_writes_named(b"DXBC", READ));
 }
 

@@ -33,7 +33,7 @@
 use anaconda_measure::Hatch;
 use anaconda_memory::list as recorded;
 use anaconda_memory::list::resolve::{FetchFacts, FetchInput};
-use anaconda_memory::list::table::DESCRIPTORS_READ;
+use anaconda_memory::list::table::TABLE_READ_BYTES;
 use anaconda_memory::list::PlanChanged;
 use anaconda_memory::{ComputeProgram, Descriptions, DrawPipeline, MeshPipeline};
 use anaconda_native::with_run;
@@ -1499,7 +1499,7 @@ fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputePipeline, Vec<
             ));
         }
         lines.extend(tally);
-        let writes_named = compute_writes_named(code, DESCRIPTORS_READ);
+        let writes_named = compute_writes_named(code, TABLE_READ_BYTES);
         let pipeline = recorded::ComputePipeline {
             program,
             form,
