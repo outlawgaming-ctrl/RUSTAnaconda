@@ -735,6 +735,13 @@ fn sites_of(cases: &BTreeMap<usize, Reached>) -> BTreeMap<usize, usize> {
         .collect()
 }
 
+/// The dword of each site of `sites` ([`sites_of`]), by its number: the
+/// inverse map, so a site is found without a search.
+fn site_dwords(sites: &BTreeMap<usize, usize>) -> Vec<usize> {
+    // Sites are numbered in dword order from 0, so the keys are in place.
+    sites.keys().copied().collect()
+}
+
 /// Where the image sample at dword `at` of `cases` (a lowering's) loads
 /// its T#, from SGPR `texture` on, and the S# words it reads from SGPR
 /// `sampler` on, by the pass: the T# must be one scalar load's run of
@@ -750,13 +757,14 @@ pub(crate) fn image_sources(
 ) -> Result<(ImageSite, [u32; 4]), Refusal> {
     let sites = sites_of(cases);
     let states = flow(cases, &sites);
+    let site_dwords = site_dwords(&sites);
     let state = states.get(&at).ok_or(DESCRIPTOR_NOT_TRACED)?;
     let tuple = |first: usize, count: usize| state.sgprs.get(first..first + count);
     let t = tuple(texture, T_DWORDS).ok_or(DESCRIPTOR_NOT_TRACED)?;
     // The address is checked here, whatever the pass calls it: a base of
     // a launch SGPR with the next or with a high half of 0 (uniform to the
     // pass, not static), and no offset register.
-    let loaded = loaded_whole(cases, &sites, &states, t).and_then(|whole| {
+    let loaded = loaded_whole(cases, &site_dwords, &states, t).and_then(|whole| {
         let paired = match whole.high {
             Origin::Const(0) => false,
             Origin::Launch(high) if high == whole.sgpr + 1 => true,
@@ -790,13 +798,13 @@ struct LoadedWhole {
     offset: u64,
 }
 
-/// Where the descriptor `tuple` was loaded, by `cases`, their `sites` and
-/// the pass's `states`: one scalar load's run of its dwords in order,
-/// with no offset register, whose base's low half is a launch SGPR
-/// unchanged. `None` otherwise.
+/// Where the descriptor `tuple` was loaded, by `cases`, their sites'
+/// dwords ([`site_dwords`]) and the pass's `states`: one scalar load's
+/// run of its dwords in order, with no offset register, whose base's low
+/// half is a launch SGPR unchanged. `None` otherwise.
 fn loaded_whole(
     cases: &BTreeMap<usize, Reached>,
-    sites: &BTreeMap<usize, usize>,
+    site_dwords: &[usize],
     states: &BTreeMap<usize, State>,
     tuple: &[Origin],
 ) -> Option<LoadedWhole> {
@@ -819,7 +827,7 @@ fn loaded_whole(
     if !one_run {
         return None;
     }
-    let (load, base) = site_load(cases, sites, states, site)?;
+    let (load, base) = site_load(cases, site_dwords, states, site)?;
     if load.soffset.is_some() {
         return None;
     }
@@ -833,16 +841,16 @@ fn loaded_whole(
     })
 }
 
-/// The scalar load of site `site` of `cases` (numbered by `sites`) and
+/// The scalar load of site `site` of `cases` (at `site_dwords[site]`) and
 /// what its base reads by the pass's `states`, or `None` when the site is
 /// not found or not a scalar load.
 fn site_load(
     cases: &BTreeMap<usize, Reached>,
-    sites: &BTreeMap<usize, usize>,
+    site_dwords: &[usize],
     states: &BTreeMap<usize, State>,
     site: usize,
 ) -> Option<(ScalarLoad, Vec<Origin>)> {
-    let site_at = sites.iter().find(|(_, s)| **s == site).map(|(at, _)| *at)?;
+    let site_at = *site_dwords.get(site)?;
     let inst = cases.get(&site_at)?.case.inst.as_ref()?;
     let load = ScalarLoad::of(inst, base_name(inst.info.name)).ok()?;
     let base = states
@@ -878,6 +886,7 @@ pub(crate) fn table_slots_read_as_buffers(
 ) -> Option<BTreeSet<(usize, u64)>> {
     let sites = sites_of(cases);
     let states = flow(cases, &sites);
+    let site_dwords = site_dwords(&sites);
     let mut slots = BTreeSet::new();
     for (at, reached) in cases {
         let inst = reached.case.inst.as_ref()?;
@@ -891,7 +900,7 @@ pub(crate) fn table_slots_read_as_buffers(
         let state = states.get(at)?;
         for (op, _) in reads(inst, name).filter(|(_, kind)| *kind == Use::Buffer) {
             let tuple = state.read(inst, op);
-            match loaded_whole(cases, &sites, &states, &tuple) {
+            match loaded_whole(cases, &site_dwords, &states, &tuple) {
                 Some(whole) if tables.contains(&whole.sgpr) => {
                     let bytes = tuple.len() as u64 * DWORD_BYTES;
                     let first = whole.offset / TABLE_SLOT_BYTES;
@@ -904,7 +913,8 @@ pub(crate) fn table_slots_read_as_buffers(
                         let Origin::Loaded { site, .. } = origin else {
                             return true;
                         };
-                        let base = site_load(cases, &sites, &states, *site).map(|(_, base)| base);
+                        let base =
+                            site_load(cases, &site_dwords, &states, *site).map(|(_, base)| base);
                         !matches!(
                             base.as_deref(),
                             Some([Origin::Launch(sgpr), ..]) if !tables.contains(sgpr)
@@ -948,6 +958,7 @@ pub(crate) fn writes_within_tables(
 ) -> bool {
     let sites = sites_of(cases);
     let states = flow(cases, &sites);
+    let site_dwords = site_dwords(&sites);
     cases.iter().all(|(at, reached)| {
         let Some(inst) = &reached.case.inst else {
             return false;
@@ -963,7 +974,7 @@ pub(crate) fn writes_within_tables(
             Encoding::Mubuf | Encoding::Mtbuf if writes_memory(name) => {
                 let descriptor = inst.operand(Field::Srsrc).zip(states.get(at));
                 let whole = descriptor.and_then(|(op, state)| {
-                    loaded_whole(cases, &sites, &states, &state.read(inst, op))
+                    loaded_whole(cases, &site_dwords, &states, &state.read(inst, op))
                 });
                 whole.is_some_and(|whole| {
                     tables.contains(&whole.sgpr) && whole.offset + V_BYTES <= reach
