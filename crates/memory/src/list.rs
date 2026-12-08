@@ -295,7 +295,7 @@ pub enum ProgramWrites {
     /// Not known: its rows or its code were not read, a row is a root
     /// view's or of a kind not known, or a write it reaches goes through a
     /// descriptor not loaded off a table or the view heap's base within the
-    /// bytes the queue reads of each ([`table::TABLE_READ_BYTES`]).
+    /// slots a write mask has a bit for (`anaconda_pipeline::launch::SlotMask`).
     Unknown,
     /// Only through the writable views the queue reads in its tables, and
     /// in the view heap's first records for one whose launch names the

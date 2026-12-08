@@ -1097,7 +1097,7 @@ fn tables_said(tables: &BTreeMap<u32, u64>) -> String {
 fn tables_read_said(recording: &Recording, index: usize) -> String {
     recording
         .dispatch_tables(index)
-        .map_or(String::new(), super::table::tables_said)
+        .map_or(String::new(), |reads| super::table::tables_said(reads, &[]))
 }
 
 /// `value` as hex, or `none`.
@@ -2589,7 +2589,9 @@ mod tests {
         MeshGap, Pipeline, RenderTargets, DISPATCH_GROUPS_MAX, VERTEX_BUFFER_VIEW_BYTES,
     };
     use super::*;
-    use anaconda_pipeline::launch::{SlotMask, Source, SourceKind, StageMap, WriteSlots};
+    use anaconda_pipeline::launch::{
+        SlotMask, Source, SourceKind, StageMap, WriteSlots, WRITE_SLOTS_HEAP,
+    };
     use anaconda_pipeline::root_signature::Descriptor;
     use anaconda_pipeline::TOPOLOGY_LINE;
 
@@ -5936,6 +5938,72 @@ mod tests {
 
     /// The view heap's start in [`written_through_heap`].
     const HEAP_START: u64 = 0x7000_0000;
+
+    /// What a dispatch of a program whose launch names the view heap, with
+    /// `heap_slots` its heap write slots, `slot` holding a title-written V#
+    /// or nothing, may write, its heap's first eight records read as `slot`
+    /// says, all others zeros.
+    fn heap_writes(heap_slots: u64, title_slot: Option<usize>) -> Writes {
+        use super::super::table::{TableRead, WriteTargets, TABLE_READ_BYTES};
+        let mut r = Recording::new();
+        r.push(Command::DescriptorHeaps {
+            ids: [Some(1), None],
+            view_heap: Some(HEAP_START),
+        });
+        r.push(Command::ComputePipeline(super::super::ComputePipeline {
+            program: 1,
+            form: ComputeForm::Waves,
+            writes: ProgramWrites::Named,
+            view_heap: true,
+            depth_assumed: false,
+            past_bound_zero: false,
+            lds_assumed: false,
+        }));
+        let mut write_slots = WriteSlots::default();
+        write_slots[WRITE_SLOTS_HEAP] = SlotMask(heap_slots);
+        let slots = crate::list::ProgramSlots {
+            write_slots,
+            ..Default::default()
+        };
+        r.set_program_slots(1, slots);
+        let dispatch = r.commands().len();
+        r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        let mut records = vec![0u8; TABLE_READ_BYTES as usize];
+        if let Some(slot) = title_slot {
+            // A V# the title wrote: base 0x1000, 0x40 bytes, raw dwords.
+            let words = [0x1000, 0, 0x40, anaconda_wave::memory::RAW_BOUNDED];
+            let at = slot * super::super::view::DESCRIPTOR_BYTES;
+            for (n, word) in words.iter().enumerate() {
+                records[at + 4 * n..at + 4 * n + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        let targets = WriteTargets::new();
+        let heap = TableRead::of(VIEW_HEAP_INDEX, HEAP_START, Some(&records), &targets, false);
+        r.set_dispatch_tables(vec![(dispatch, vec![heap])]);
+        let mut bound = Bound::default();
+        r.commands()[..dispatch]
+            .iter()
+            .for_each(|&c| bound.apply(c));
+        writes_named((&r, dispatch), &bound, false)
+    }
+
+    #[test]
+    fn a_store_through_a_heap_record_past_those_read_is_not_known() {
+        // Through heap record 1 of the eight read: named, as nothing.
+        assert_eq!(heap_writes(1 << 1, None), Writes::Named(Vec::new()));
+        // Through heap record 9, past the eight read: not known, though a
+        // store mask reaches 64 slots.
+        assert_eq!(heap_writes(1 << 9, None), Writes::Unknown);
+        assert_eq!(heap_writes(1 << 1 | 1 << 9, None), Writes::Unknown);
+    }
+
+    #[test]
+    fn a_made_dispatch_storing_through_a_title_written_v_sharp_writes_what_is_not_known() {
+        // A title-written V# in its write slot: what it writes is not known.
+        assert_eq!(heap_writes(1 << 3, Some(3)), Writes::Unknown);
+        // In another slot: what its own write slot names.
+        assert_eq!(heap_writes(1 << 1, Some(3)), Writes::Named(Vec::new()));
+    }
 
     /// [`written_through_tables`] for a writer whose launch names the view
     /// heap, with the heap bound when `heap_bound`, its table read as

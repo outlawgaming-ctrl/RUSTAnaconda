@@ -1409,7 +1409,7 @@ impl Resolve for DrawResolver {
                 "[graphics] resolve: {what}: first made dispatch: groups {groups} in {} passes, region 0 {base:#x}+{len:#x} from the table at {address:#x}, {more}, buffers [{}]{}",
                 passes.len(),
                 said.join(", "),
-                tables_said(dispatch.tables_read)
+                tables_said(dispatch.tables_read, &facts.table_slots)
             );
             inner.readbacks.extend(buffers.iter().map(|b| {
                 let head = format!(

@@ -1335,6 +1335,11 @@ pub struct ComputeWrites {
     /// computes is not followed, so such a program's writes stay not
     /// known.
     pub slots: Result<sgprs::WriteSlots, WritesUnknown>,
+    /// How many slots of each table its launch rows name
+    /// ([`sgprs::slots_named`]): how much of each the queue reads
+    /// (docs/shader-draw-form.md §12.4 step 41). All 0 when its rows are
+    /// not read.
+    pub slots_named: sgprs::SlotsNamed,
     /// Whether its launch names the view heap's base
     /// (`SourceKind::ViewHeap`, §12.4 step 21). A dispatch of a program
     /// whose rows cannot be read is refused before its launch is filled.
@@ -1392,8 +1397,10 @@ pub enum WritesUnknown {
     /// table, which starts no slot.
     NoSlot(u64),
     /// A buffer store through a descriptor at this byte offset in its
-    /// table, past the bytes the queue reads: how many descriptors a read
-    /// would need.
+    /// table, past the slots a write mask has a bit for
+    /// (`anaconda_pipeline::launch::SlotMask`, docs/shader-draw-form.md
+    /// §12.4 step 41), or past the bytes given: how many descriptors a
+    /// read would need.
     PastRead(u64),
 }
 
@@ -1431,6 +1438,7 @@ impl fmt::Display for WritesUnknown {
 pub fn compute_writes(container: &[u8], read_bytes: u64) -> ComputeWrites {
     let not_read = ComputeWrites {
         slots: Err(WritesUnknown::NotRead),
+        slots_named: sgprs::SlotsNamed::default(),
         view_heap: false,
     };
     let Ok(shader) = read(container) else {
@@ -1441,7 +1449,13 @@ pub fn compute_writes(container: &[u8], read_bytes: u64) -> ComputeWrites {
     };
     let view_heap = map.sources.iter().any(|s| s.kind == SourceKind::ViewHeap);
     let slots = write_slots(&shader.program, &map, read_bytes);
-    ComputeWrites { slots, view_heap }
+    // The rows were read with the map, so this only walks them.
+    let table_slots = shader.evidence.table_slots().unwrap_or_default();
+    ComputeWrites {
+        slots,
+        slots_named: sgprs::slots_named(&table_slots),
+        view_heap,
+    }
 }
 
 /// [`ComputeWrites::slots`] of `program`, launched as `map` says, when

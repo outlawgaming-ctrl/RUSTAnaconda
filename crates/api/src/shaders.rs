@@ -33,11 +33,13 @@
 use anaconda_measure::Hatch;
 use anaconda_memory::list as recorded;
 use anaconda_memory::list::resolve::{FetchFacts, FetchInput};
-use anaconda_memory::list::table::TABLE_READ_BYTES;
+use anaconda_memory::list::table::SLOTS_READ_MOST;
 use anaconda_memory::list::{MeshGap, PlanChanged};
 use anaconda_memory::{ComputeProgram, Descriptions, DrawPipeline, MeshPipeline};
 use anaconda_native::with_run;
-use anaconda_pipeline::launch::{combined, Launch, LaunchRefusal, WriteSlots};
+use anaconda_pipeline::launch::{
+    combined, Launch, LaunchRefusal, SlotMask, SlotsNamed, WriteSlots,
+};
 use anaconda_pipeline::{
     carried, depth_unnamed, dual_source, host_topology, input_layout_bytes, parse, Blob, Carried,
     InputElement, Stage, Subobject, APPEND_ALIGNED, INPUT_ELEMENT_BYTES, MAX_RENDER_TARGETS,
@@ -211,6 +213,39 @@ impl TitlePages {
         // alignment, and a volatile read is not assumed to see memory no
         // one else writes.
         Some(unsafe { std::ptr::read_volatile(address as *const [u8; N]) })
+    }
+
+    /// The longest readable prefix of the `len` bytes of title memory at
+    /// `address` that is a whole number of `unit`s, copied once out of
+    /// place as [`Self::read`] copies; `None` when not one unit is
+    /// readable. A root table near the end of its commit is read up to the
+    /// end, not lost whole because the read reaches past it
+    /// (docs/shader-draw-form.md §12.4 step 41).
+    pub(crate) fn read_prefix(&mut self, address: u64, len: u64, unit: u64) -> Option<Vec<u8>> {
+        let end = address.checked_add(len)?;
+        let mut readable_end = address;
+        while readable_end < end {
+            let page = readable_end / PAGE_BYTES;
+            let readable = *self
+                .readable
+                .entry(page)
+                .or_insert_with(|| title_readable(page * PAGE_BYTES, PAGE_BYTES));
+            if !readable {
+                break;
+            }
+            readable_end = (page + 1).saturating_mul(PAGE_BYTES).min(end);
+        }
+        let len = readable_end - address;
+        let len = len - len % unit.max(1);
+        if len == 0 {
+            return None;
+        }
+        let at = address as *const u8;
+        // SAFETY: every page of the `len` bytes is committed and readable,
+        // found so while this is kept (`read`'s shortcut); each byte is read
+        // once, as `read` reads them.
+        let bytes = (0..len as usize).map(|i| unsafe { std::ptr::read_volatile(at.add(i)) });
+        Some(bytes.collect())
     }
 }
 
@@ -1586,8 +1621,15 @@ fn compute_form(program: usize, code: &[u8]) -> (ComputeForm, Vec<String>) {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .count(form, named);
-        let code_writes = compute_writes(code, TABLE_READ_BYTES);
+        // Stores are named through every slot a mask has a bit for: the
+        // queue reads as many as the rows name, and a bit past those read
+        // is unknown (§12.4 step 41).
+        let code_writes = compute_writes(code, SlotMask::BYTES);
         let mut lines = Vec::new();
+        lines.extend(
+            slots_past_read(&code_writes.slots_named)
+                .map(|past| format!("compute program {program}: {past}")),
+        );
         if logged {
             let launch = compute_launch_line(code);
             let launch = format!("compute program {program}: {launch}, {code_writes}");
@@ -1613,9 +1655,27 @@ fn compute_form(program: usize, code: &[u8]) -> (ComputeForm, Vec<String>) {
         };
         let slots = recorded::ProgramSlots {
             write_slots,
-            ..Default::default()
+            slots_named: code_writes.slots_named,
         };
         ((pipeline, slots), lines)
+    })
+}
+
+/// The line on the tables whose rows name a slot past the most the queue
+/// reads of a table ([`SLOTS_READ_MOST`]), each by its highest slot
+/// named, or `None` when none does: those slots stay unread.
+fn slots_past_read(named: &SlotsNamed) -> Option<String> {
+    let past: Vec<_> = named
+        .iter()
+        .enumerate()
+        .filter(|&(_, &count)| usize::from(count) > SLOTS_READ_MOST)
+        .map(|(parameter, count)| format!("table {parameter} slot {}", count - 1))
+        .collect();
+    (!past.is_empty()).then(|| {
+        format!(
+            "rows name {}, past the {SLOTS_READ_MOST} slots read of a table: those stay unread",
+            past.join(", ")
+        )
     })
 }
 
@@ -1888,6 +1948,38 @@ pub(crate) mod tests {
         assert_eq!(pages.read::<8>(0x10), None, "the first page");
         assert_eq!(pages.read::<0>(at), None, "no bytes");
         assert_eq!(pages.read::<4>(u64::MAX - 1), None, "past the top");
+    }
+
+    /// A read whose length crosses a page found unreadable is read up to
+    /// that page, in whole units; one that starts there reads nothing.
+    #[test]
+    fn a_prefix_read_stops_at_the_first_unreadable_page_in_whole_units() {
+        const PAGE: usize = PAGE_BYTES as usize;
+        const UNIT: u64 = 32;
+        // Two pages, the second taken as not readable.
+        let held: Vec<u8> = (0..3 * PAGE).map(|i| i as u8).collect();
+        let first = (held.as_ptr() as usize).next_multiple_of(PAGE);
+        let page = first as u64 / PAGE_BYTES;
+        let mut pages = TitlePages::default();
+        pages.readable.insert(page + 1, false);
+        let from = |at: usize| held[at - held.as_ptr() as usize..].to_vec();
+        // Ten units ending past the first page: the first page's last
+        // three units, as a table near the end of its commit.
+        let at = first + PAGE - 3 * UNIT as usize;
+        let read = pages.read_prefix(at as u64, 10 * UNIT, UNIT).unwrap();
+        assert_eq!(read, from(at)[..3 * UNIT as usize]);
+        // A start not on a unit's line keeps whole units only.
+        let at = first + PAGE - 3 * UNIT as usize + 8;
+        let read = pages.read_prefix(at as u64, 10 * UNIT, UNIT).unwrap();
+        assert_eq!(read.len(), 2 * UNIT as usize);
+        // Within the readable page, all of it.
+        let read = pages.read_prefix(first as u64, 4 * UNIT, UNIT).unwrap();
+        assert_eq!(read, from(first)[..4 * UNIT as usize]);
+        // Starting on the unreadable page, or no bytes: nothing.
+        let unreadable = (first + PAGE) as u64;
+        assert_eq!(pages.read_prefix(unreadable, UNIT, UNIT), None);
+        assert_eq!(pages.read_prefix(first as u64, 0, UNIT), None);
+        assert_eq!(pages.read_prefix(u64::MAX - 1, UNIT, UNIT), None);
     }
 
     use crate::device::PIPELINE_DESC_BYTES;
@@ -2794,7 +2886,6 @@ pub(crate) mod tests {
 
     #[test]
     fn a_program_is_a_partial_writer_only_when_accepted_named_or_not() {
-        use anaconda_pipeline::launch::SlotMask;
         use recorded::ProgramWrites::{Named, Partly, PartlyUnknown, Unknown};
         const SLOTS: WriteSlots = {
             let mut slots = [SlotMask::NONE; 8];
@@ -2813,6 +2904,20 @@ pub(crate) mod tests {
         assert_eq!(program_writes(Some(SLOTS), false), (Named, SLOTS));
         assert_eq!(program_writes(Some(SLOTS), true), (Partly, SLOTS));
         assert_eq!(program_writes(Some(NONE), false), (Named, NONE), "no write");
+    }
+
+    #[test]
+    fn a_slot_named_past_the_most_read_is_said_by_its_table() {
+        let mut named = SlotsNamed::default();
+        named[0] = 26;
+        named[2] = SLOTS_READ_MOST as u16;
+        assert_eq!(slots_past_read(&named), None, "the last slot read");
+        named[2] = SLOTS_READ_MOST as u16 + 1;
+        named[5] = 300;
+        assert_eq!(
+            slots_past_read(&named).unwrap(),
+            "rows name table 2 slot 256, table 5 slot 299, past the 256 slots read of a table: those stay unread"
+        );
     }
 
     #[test]
