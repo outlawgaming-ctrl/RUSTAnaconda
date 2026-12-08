@@ -939,15 +939,20 @@ fn writes_memory(name: &str) -> bool {
     name.contains("store") || name.contains("atomic")
 }
 
-/// Whether every write to memory that `cases` (a survey's) can reach goes
-/// through a buffer descriptor loaded whole off one of the launch SGPRs
-/// `tables` (each a descriptor table's address), at a static offset that
-/// ends within the table's first `reach` bytes (docs/shader-draw-form.md
-/// §12.4 step 18): then what the program may write is named by those
-/// bytes. `false` for anything the pass cannot follow: an instruction not
+/// The program's write slots, when every write to memory that `cases` (a
+/// survey's) can reach goes through a buffer descriptor loaded whole off
+/// one of the launch SGPRs `tables` (each a descriptor table's address),
+/// at a static offset that starts a slot and ends within the table's
+/// first `reach` bytes (docs/shader-draw-form.md §12.4 steps 18 and 33):
+/// a mask with bit `offset / TABLE_SLOT_BYTES` set for each, one mask for
+/// every table, `Some(0)` for a program that writes no buffer. Then what
+/// the program may write is named by those slots. A host's record starts
+/// its slot, so a descriptor loaded at any other offset is not one.
+/// `None` for anything the pass cannot follow: an instruction not
 /// decoded, a jump or call to a register, a path behind a call with no
-/// callee linked, a flat, global or scalar write, or a buffer write
-/// through any other descriptor.
+/// callee linked, a flat, global or scalar write, a buffer write through
+/// any other descriptor, or one at an offset that starts no slot or whose
+/// slot is past the mask's bits.
 // shortcut: image writes (MIMG) are taken to write no buffer; a buffer
 // aliased as an image would be missed. Upgrade when an image UAV over
 // title buffer memory is served.
@@ -955,35 +960,40 @@ pub(crate) fn writes_within_tables(
     cases: &BTreeMap<usize, Reached>,
     tables: &BTreeSet<usize>,
     reach: u64,
-) -> bool {
+) -> Option<u8> {
     let sites = sites_of(cases);
     let states = flow(cases, &sites);
     let site_dwords = site_dwords(&sites);
-    cases.iter().all(|(at, reached)| {
-        let Some(inst) = &reached.case.inst else {
-            return false;
-        };
+    let mut slots = 0u8;
+    for (at, reached) in cases {
+        let inst = reached.case.inst.as_ref()?;
         let name = base_name(inst.info.name);
         let unfollowed = JUMPS.contains(&name)
             || reached.behind == Behind::Call
             || reached.case.adds() == Behind::Call;
         if unfollowed {
-            return false;
+            return None;
         }
         match inst.encoding {
             Encoding::Mubuf | Encoding::Mtbuf if writes_memory(name) => {
-                let descriptor = inst.operand(Field::Srsrc).zip(states.get(at));
-                let whole = descriptor.and_then(|(op, state)| {
-                    loaded_whole(cases, &site_dwords, &states, &state.read(inst, op))
-                });
-                whole.is_some_and(|whole| {
-                    tables.contains(&whole.sgpr) && whole.offset + V_BYTES <= reach
-                })
+                let (op, state) = inst.operand(Field::Srsrc).zip(states.get(at))?;
+                let whole = loaded_whole(cases, &site_dwords, &states, &state.read(inst, op))?;
+                let within = tables.contains(&whole.sgpr)
+                    && whole.offset % TABLE_SLOT_BYTES == 0
+                    && whole.offset + V_BYTES <= reach;
+                if !within {
+                    return None;
+                }
+                let slot = u32::try_from(whole.offset / TABLE_SLOT_BYTES).ok()?;
+                slots |= 1u8.checked_shl(slot)?;
             }
-            Encoding::Flat | Encoding::Global | Encoding::Smem => !writes_memory(name),
-            _ => true,
+            Encoding::Flat | Encoding::Global | Encoding::Smem if writes_memory(name) => {
+                return None
+            }
+            _ => {}
         }
-    })
+    }
+    Some(slots)
 }
 
 /// Runs the pass over `cases`, a survey's.

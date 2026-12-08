@@ -778,10 +778,37 @@ fn every_world_reads_the_same_dwords_in_each_lane_by_a_plain_load() {
 }
 
 #[test]
+fn every_world_reads_0_for_a_scalar_load_s_dwords_wholly_past_its_bound() {
+    // The worlds' memory's dwords 2 and 3 are inside a bound of 16 bytes.
+    let cases: [(&[u32], std::ops::Range<usize>, usize, u64); 4] = [
+        (corpus::SCALAR_UNALIGNED_PAST, 8..12, 0, 4),
+        (corpus::SCALAR_PARTLY_PAST, 8..12, 2, 2),
+        (corpus::SCALAR_SGPR_PAST, 4..6, 0, 2),
+        (corpus::SCALAR_ONE_PAST, 4..5, 0, 1),
+    ];
+    for (program, sgprs, inside, zeroed) in cases {
+        // The lowered program says it may zero-fill, for its dispatches
+        // to be counted (`Hatch::ScalarLoadPastBoundZero`); WARP compares
+        // what it leaves ([`warp`]).
+        assert!(lower(program, corpus::STEP_LIMIT).past_bound_zero());
+        for (index, mut wave) in corpus::worlds().into_iter().enumerate() {
+            let dwords = wave.memory.dwords.clone();
+            wave.run(program, u64::from(corpus::STEP_LIMIT))
+                .unwrap_or_else(|e| panic!("world {index}: {e}"));
+            let mut want = dwords[2..2 + inside].to_vec();
+            want.resize(sgprs.len(), 0);
+            assert_eq!(wave.sgprs[sgprs.clone()], want, "world {index}");
+            assert_eq!(wave.past_bound_zeroed, zeroed, "world {index}");
+        }
+    }
+}
+
+#[test]
 fn every_world_stops_a_scalar_load_at_its_first_dword_s_reason() {
     let cases = [
         (corpus::SCALAR_BELOW_THEN_PAST, NOT_GIVEN),
-        (corpus::SCALAR_UNALIGNED_PAST, SCALAR_PAST_BOUND),
+        (corpus::SCALAR_STRADDLE, SCALAR_PAST_BOUND),
+        (corpus::SCALAR_PAST_4_GIB, SCALAR_PAST_BOUND),
     ];
     for (program, want) in cases {
         for (index, mut wave) in corpus::worlds().into_iter().enumerate() {

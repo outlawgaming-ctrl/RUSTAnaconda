@@ -248,6 +248,9 @@ pub struct Lowered {
     writable: bool,
     /// Whether an image gather was lowered with an assumed result.
     depth_assumed: bool,
+    /// Whether a scalar load through a descriptor was lowered, which
+    /// reads 0 for a dword wholly past the bound.
+    past_bound_zero: bool,
     step_limit: u32,
 }
 
@@ -482,6 +485,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         image: emitter.image_site,
         writable: emitter.writable,
         depth_assumed: emitter.gathers,
+        past_bound_zero: emitter.past_bound_zero,
         step_limit,
     }
 }
@@ -794,6 +798,20 @@ impl Lowered {
     /// (`anaconda_wave::image::GATHER_NOT_GIVEN`).
     pub fn depth_assumed(&self) -> bool {
         self.depth_assumed
+    }
+
+    /// Whether the program loads scalars through a descriptor, whose
+    /// dwords wholly past the bound read 0 (`anaconda_wave::memory::
+    /// Buffer::scalar_dword_at`, docs/shader-draw-form.md §12.4 step 32):
+    /// the RDNA3 and RDNA4 guides' rule, not the RDNA 2 guide's. Each
+    /// made dispatch of such a program counts
+    /// `Hatch::ScalarLoadPastBoundZero`, whether or not a dword was past:
+    /// the lowered entry does not report the dwords it zero-filled.
+    // shortcut: counted per dispatch of a program with such a load, not
+    // per zero-filled dword as the interpreter counts; count in the stops
+    // buffer when a run needs to tell the dispatches apart.
+    pub fn past_bound_zero(&self) -> bool {
+        self.past_bound_zero
     }
 
     /// The mnemonic of each instruction lowered whose result is not

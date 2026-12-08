@@ -1062,6 +1062,10 @@ pub struct ComputeEntry {
     /// ([`Lowered::depth_assumed`]): each made dispatch of it counts
     /// `Hatch::DepthPyramidAssumed`.
     pub depth_assumed: bool,
+    /// Whether the program loads scalars through a descriptor, whose
+    /// dwords wholly past the bound read 0 ([`Lowered::past_bound_zero`]):
+    /// each made dispatch of it counts `Hatch::ScalarLoadPastBoundZero`.
+    pub past_bound_zero: bool,
 }
 
 /// Why a compute program has no [`ComputeEntry`]: the two ways replay
@@ -1193,6 +1197,7 @@ pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
         table_slots,
         wave_dwords: lowered.layout.wave_dwords(),
         depth_assumed: lowered.depth_assumed(),
+        past_bound_zero: lowered.past_bound_zero(),
         program: shader.program,
     })
 }
@@ -1314,21 +1319,24 @@ pub fn compute_launch_line(container: &[u8]) -> String {
 /// dispatch's writes ([`compute_writes`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ComputeWrites {
-    /// Whether a dispatch holds writes only through descriptors in the
-    /// first bytes read of its root tables and of the view heap: its
+    /// The slots a dispatch writes through, a bit for each, when it holds
+    /// writes only through descriptors in the first bytes read of its
+    /// root tables and of the view heap: its
     /// launch rows are read and taken, each a table's, root constants' or
     /// the view heap's base (a root view's writes are in no table; a row
     /// kind whose contents are not known may reach anything), and every
     /// write its survey reaches goes through a V# loaded whole off a
     /// table's or the heap's SGPR at a fixed offset within those bytes
-    /// (`provenance::writes_within_tables`). The slots the rows name
+    /// that starts a slot (`provenance::writes_within_tables`); `None`
+    /// when not. One mask serves every table and the heap. The slots the
+    /// rows name
     /// bound nothing: a program loads at its own offsets from the table's
     /// address. What it may write is then named by the writable views the
-    /// queue reads in its tables (docs/shader-draw-form.md §12.4 step 18)
-    /// and the heap's first records (step 21). A V# loaded off the heap
-    /// at an offset the program computes is not followed, so such a
-    /// program's writes stay not known.
-    pub named: bool,
+    /// queue reads in those slots of its tables (docs/shader-draw-form.md
+    /// §12.4 steps 18 and 33) and of the heap's first records (step 21).
+    /// A V# loaded off the heap at an offset the program computes is not
+    /// followed, so such a program's writes stay not known.
+    pub slots: Option<u8>,
     /// Whether its launch names the view heap's base
     /// (`SourceKind::ViewHeap`, §12.4 step 21). A dispatch of a program
     /// whose rows cannot be read is refused before its launch is filled.
@@ -1356,7 +1364,7 @@ pub fn compute_writes(container: &[u8], read_bytes: u64) -> ComputeWrites {
             SourceKind::Constants { .. } => continue,
             SourceKind::View { .. } | SourceKind::Unknown { .. } => {
                 return ComputeWrites {
-                    named: false,
+                    slots: None,
                     view_heap,
                 }
             }
@@ -1364,8 +1372,8 @@ pub fn compute_writes(container: &[u8], read_bytes: u64) -> ComputeWrites {
     }
     let mut emitter = crate::emit::Emitter::surveying(&shader.program);
     let cases = crate::emit::reach(&mut emitter);
-    let named = crate::provenance::writes_within_tables(&cases, &tables, read_bytes);
-    ComputeWrites { named, view_heap }
+    let slots = crate::provenance::writes_within_tables(&cases, &tables, read_bytes);
+    ComputeWrites { slots, view_heap }
 }
 
 /// A compute program's `container`'s user-SGPR table rows, raw, for a

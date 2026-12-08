@@ -216,6 +216,32 @@ fn every_writing_program_leaves_each_wave_and_its_memory_as_the_interpreter_does
 }
 
 #[test]
+fn a_scalar_load_partly_or_wholly_past_its_bound_leaves_each_wave_as_the_interpreter_does() {
+    // Also in the corpus's parts; alone here, so that a failure names the
+    // zero-fill (docs/shader-draw-form.md §12.4 step 32).
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let root = root_signature(&gpu);
+    let programs: Vec<Vec<u32>> = [
+        corpus::SCALAR_PARTLY_PAST,
+        corpus::SCALAR_SGPR_PAST,
+        corpus::SCALAR_ONE_PAST,
+        corpus::SCALAR_UNALIGNED_PAST,
+        corpus::SCALAR_STRADDLE,
+        corpus::SCALAR_PAST_4_GIB,
+    ]
+    .map(<[u32]>::to_vec)
+    .into();
+    let mut compiled = Compiled::default();
+    corpus::check_all(&programs, |lowered, before, image, launch, waves| {
+        let code = compiled.code(&lowered.hlsl, PROFILE).unwrap();
+        run(&gpu, &root, &code, before, image, None, launch, waves)
+    });
+}
+
+#[test]
 fn a_load_reads_the_first_region_where_it_gives_the_address_else_the_second() {
     let _turn = turn();
     let gpu =

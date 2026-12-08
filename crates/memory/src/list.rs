@@ -199,11 +199,24 @@ pub struct ComputePipeline {
     /// reads the heap's first records as it reads a table, and what it
     /// may write is named by them too (§12.4 step 21).
     pub view_heap: bool,
+    /// The slots of its tables, and of the view heap's first records, that
+    /// its buffer stores go through, a bit for each
+    /// (`anaconda_shader::ComputeWrites::slots`): what it may write is
+    /// named by the writable records in those slots only, and only those
+    /// are tested (docs/shader-draw-form.md §12.4 step 33). 0 when its
+    /// writes are not known ([`ProgramWrites::Unknown`]).
+    pub write_slots: u8,
     /// Whether its entry gathers from an assumed image, the depth pyramid
     /// (`anaconda_shader::ComputeEntry::depth_assumed`): each made
     /// dispatch of it counts `Hatch::DepthPyramidAssumed` (§12.4 step
     /// 24).
     pub depth_assumed: bool,
+    /// Whether its entry loads scalars through a descriptor, reading 0 for
+    /// a dword wholly past the bound
+    /// (`anaconda_shader::ComputeEntry::past_bound_zero`): each made
+    /// dispatch of it counts `Hatch::ScalarLoadPastBoundZero` (§12.4 step
+    /// 32).
+    pub past_bound_zero: bool,
 }
 
 /// What a refused dispatch of a compute program may write, by its code
@@ -1254,7 +1267,9 @@ mod fixtures {
             form: ComputeForm::Waves,
             writes: crate::list::ProgramWrites::Unknown,
             view_heap: false,
+            write_slots: 0,
             depth_assumed: false,
+            past_bound_zero: false,
         })
     }
 

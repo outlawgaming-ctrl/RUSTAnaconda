@@ -385,13 +385,24 @@ pub enum Hatch {
     /// fault. Counted once per skipped dispatch. Removed with the switch by
     /// the group form, compute replay plan step C8 (LDS replay).
     GroupSharedPassSkipped,
+    /// A made compute dispatch whose program loads scalars through a
+    /// descriptor, whose dwords wholly past the bound read 0
+    /// (docs/shader-draw-form.md §12.4 step 32). The RDNA 2 ISA guide
+    /// says only that the read "is not performed" for such a dword; the
+    /// zero is the RDNA3 and RDNA4 guides' rule. Counted once per made
+    /// dispatch of such a program, whether or not a dword was past: the
+    /// lowered entry does not report the dwords it zero-filled (the
+    /// interpreter counts them, `Wave64::past_bound_zeroed`). Removed
+    /// when a hardware test of the console, or its own guide, settles the
+    /// value.
+    ScalarLoadPastBoundZero,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 48] = [
+    pub const ALL: [Hatch; 49] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -440,6 +451,7 @@ impl Hatch {
         Hatch::FrameIntervalShortened,
         Hatch::DepthPyramidAssumed,
         Hatch::GroupSharedPassSkipped,
+        Hatch::ScalarLoadPastBoundZero,
     ];
 
     /// The hatch's position in [`Self::ALL`].

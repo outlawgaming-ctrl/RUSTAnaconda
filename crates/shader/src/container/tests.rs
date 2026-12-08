@@ -1657,65 +1657,91 @@ fn a_compute_program_of_a_partial_wave_a_group_gets_its_entry() {
 }
 
 #[test]
-fn a_program_s_writes_are_named_only_when_each_goes_through_a_table_slot_read() {
+fn a_program_s_write_slots_are_named_only_when_each_write_goes_through_a_table_slot_read() {
     const READ: u64 = 0x100;
-    let named = |program: &[u32], user_sgprs, rows: &[[u32; TABLE_ROW_DWORDS]]| {
+    let slots = |program: &[u32], user_sgprs, rows: &[[u32; TABLE_ROW_DWORDS]]| {
         let program = [program, &[ENDPGM]].concat();
         compute_writes(
             &compute_container_with_rows(&program, user_sgprs, rows),
             READ,
         )
-        .named
+        .slots
     };
     // A table at s4, a constant at s5.
     let table = [3, 0, 1, 0, 4];
     let rows = [table, [0, 0, 1, 0, 0x105]];
     let store_at = |offset| [&table_v_sharp(offset)[..], &STORE_S8].concat();
-    assert!(named(&[], 6, &rows), "no write");
-    assert!(named(&[], 4, &[]), "no rows: no table");
-    assert!(named(&store_at(0x20), 6, &rows));
-    assert!(named(&store_at(0xf0), 6, &rows), "the last slot read");
+    assert_eq!(slots(&[], 6, &rows), Some(0), "no write");
+    assert_eq!(slots(&[], 4, &[]), Some(0), "no rows: no table");
+    assert_eq!(slots(&store_at(0x20), 6, &rows), Some(1 << 1));
+    assert_eq!(slots(&store_at(0x80), 6, &rows), Some(1 << 4));
+    assert_eq!(
+        slots(&store_at(0xe0), 6, &rows),
+        Some(1 << 7),
+        "the last slot read"
+    );
+    // Two stores: the union of their slots.
+    let both = [store_at(0x20), store_at(0x80)].concat();
+    assert_eq!(slots(&both, 6, &rows), Some(1 << 1 | 1 << 4));
+    // A V# that starts no slot is not a host record's.
+    assert_eq!(slots(&store_at(0x10), 6, &rows), None);
+    assert_eq!(slots(&store_at(0xf0), 6, &rows), None);
+    assert_eq!(slots(&[both, store_at(0x10)].concat(), 6, &rows), None);
     // The rows name slot 0 only, but the program loads past those read.
-    assert!(!named(&store_at(0x100), 6, &rows));
-    assert!(!named(&STORE_S0, 6, &rows), "a V# not from a table");
+    assert_eq!(slots(&store_at(0x100), 6, &rows), None);
+    // A read long enough for it, but its slot is past the mask's bits.
+    let past = [&store_at(0x100)[..], &[ENDPGM]].concat();
+    let past = compute_container_with_rows(&past, 6, &rows);
+    assert_eq!(compute_writes(&past, 2 * READ).slots, None, "slot 8");
+    assert_eq!(slots(&STORE_S0, 6, &rows), None, "a V# not from a table");
     // A V# loaded off s0, which no table row fills.
     let off_s0 = [0xf408_0200, 0xfa00_0020];
-    assert!(!named(&[&off_s0[..], &STORE_S8].concat(), 6, &rows));
-    assert!(!named(&GLOBAL_STORE, 6, &rows), "a write to an address");
+    assert_eq!(slots(&[&off_s0[..], &STORE_S8].concat(), 6, &rows), None);
+    assert_eq!(
+        slots(&GLOBAL_STORE, 6, &rows),
+        None,
+        "a write to an address"
+    );
     // A root view: its writes are in no table.
     let view = [1, 0, 2, 0, 0x105];
-    assert!(!named(&[], 7, &[table, view]));
+    assert_eq!(slots(&[], 7, &[table, view]), None);
     // A row kind not known may reach anything.
-    assert!(!named(&[], 6, &[table, [6, 0, 1, 0, 5]]));
+    assert_eq!(slots(&[], 6, &[table, [6, 0, 1, 0, 5]]), None);
     // Rows not taken, or no container.
-    assert!(
-        !named(&[], 4, &[table, [0, 0, 1, 0, 0x105]]),
+    assert_eq!(
+        slots(&[], 4, &[table, [0, 0, 1, 0, 0x105]]),
+        None,
         "past the SGPRs"
     );
-    assert!(!compute_writes(b"DXBC", READ).named);
+    assert_eq!(compute_writes(b"DXBC", READ).slots, None);
 }
 
 #[test]
-fn a_view_heap_program_s_writes_are_named_only_through_heap_records_read() {
+fn a_view_heap_program_s_write_slots_are_named_only_through_heap_records_read() {
     const READ: u64 = 0x100;
     // A table at s4, a constant at s5, the view heap's base at s6.
     let rows = [[3, 0, 1, 0, 4], [0, 0, 1, 0, 0x105], [5, 0, 1, 0, 6]];
     let container =
         |program: &[u32]| compute_container_with_rows(&[program, &[ENDPGM]].concat(), 7, &rows);
-    let named = |program: &[u32]| compute_writes(&container(program), READ).named;
+    let slots = |program: &[u32]| compute_writes(&container(program), READ).slots;
     let store_off_heap = |offset| [&s6_v_sharp(offset)[..], &STORE_S8].concat();
     assert!(compute_writes(&container(&[]), READ).view_heap);
-    assert!(named(&[]), "no write");
-    assert!(named(&store_off_heap(0x40)), "a heap record read");
-    assert!(named(&store_off_heap(0xf0)), "the last heap record read");
+    assert_eq!(slots(&[]), Some(0), "no write");
+    assert_eq!(slots(&store_off_heap(0x40)), Some(1 << 2), "a heap record");
+    assert_eq!(
+        slots(&store_off_heap(0xe0)),
+        Some(1 << 7),
+        "the last heap record read"
+    );
     // A record past those the queue reads is not known.
-    assert!(!named(&store_off_heap(0x100)));
-    // Through the table at s4: named as before.
-    assert!(named(&[&table_v_sharp(0x20)[..], &STORE_S8].concat()));
+    assert_eq!(slots(&store_off_heap(0x100)), None);
+    // Through the table at s4 as well: one mask for both.
+    let both = [&table_v_sharp(0x20)[..], &STORE_S8, &store_off_heap(0x40)].concat();
+    assert_eq!(slots(&both), Some(1 << 1 | 1 << 2));
     // Without the heap row s6 holds nothing a read names.
     let unheaped = [&store_off_heap(0x40)[..], &[ENDPGM]].concat();
     let unheaped = compute_container_with_rows(&unheaped, 7, &rows[..2]);
-    assert!(!compute_writes(&unheaped, READ).named);
+    assert_eq!(compute_writes(&unheaped, READ).slots, None);
     // A program with no view heap row, or no container, names none.
     assert!(!compute_writes(&unheaped, READ).view_heap);
     assert!(!compute_writes(b"DXBC", READ).view_heap);

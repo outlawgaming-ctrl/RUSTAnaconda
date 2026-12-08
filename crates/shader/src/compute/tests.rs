@@ -436,3 +436,36 @@ fn a_gather_is_lowered_with_the_far_depth_in_a_compute_program_alone() {
     }
     assert!(!lower_compute(&program(&[]), STEP_LIMIT).depth_assumed());
 }
+
+/// `s_buffer_load_dwordx2 s[4:5], s[0:3], 0x8`.
+const SCALAR_X2: [u32; 2] = [0xf424_0100, 0xfa00_0008];
+/// `s_buffer_load_dword s4, s[0:3], 0x8`.
+const SCALAR_ONE: [u32; 2] = [0xf420_0100, 0xfa00_0008];
+/// `s_load_dword s4, s[2:3], 0x0`.
+const POINTER_ONE: [u32; 2] = [0xf400_0101, 0xfa00_0000];
+
+#[test]
+fn a_scalar_load_through_a_descriptor_reads_0_wholly_past_its_bound_and_says_so() {
+    for words in [SCALAR_X2, SCALAR_ONE] {
+        for lowered in [
+            lower(&program(&words), STEP_LIMIT),
+            lower_compute(&program(&words), STEP_LIMIT),
+        ] {
+            let text = own_text(&lowered);
+            assert!(
+                text.contains("bool zeroed = buffer_past(base, at);")
+                    && text.contains("loaded[i] = zeroed ? 0u : d.x;")
+                    && text.contains("uint reason = zeroed ? 0u : !buffer_holds("),
+                "{words:#x?}: {text}"
+            );
+            assert!(lowered.past_bound_zero(), "{words:#x?}");
+        }
+    }
+    // The one-dword form commits the dword the loop read, so a zero is
+    // what is written.
+    let one = lower(&program(&SCALAR_ONE), STEP_LIMIT);
+    assert!(own_text(&one).contains("uint2(loaded[0], 0u)"));
+    assert!(!own_text(&one).contains("buffer_dword(base, start)"));
+    // A pointer load has no bound.
+    assert!(!lower(&program(&POINTER_ONE), STEP_LIMIT).past_bound_zero());
+}

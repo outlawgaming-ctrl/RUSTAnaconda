@@ -3633,3 +3633,120 @@ compute, and drawn from what the waves exported.
    leaves; the existing compares run the shaped form. Not run in the
    game: the next run tells the large entry's compile and pipeline times
    and the mesh draws made.
+
+32. Built, a scalar load past its bound reads 0 (after the run of step
+   31). A compute program stopped at an
+   `s_buffer_load_dwordx2` with an SGPR offset, as `SCALAR_PAST_BOUND`,
+   in every group of its dispatch. **The sources**, each read for
+   behaviour only and restated here in this project's words (CREDITS.md
+   lists them): the RDNA 2 ISA guide (30 November 2020), §7.2.1, has a
+   scalar buffer read use only the descriptor's base address, stride and
+   `num_records`, the stride only to form the bound and never the
+   address; its §7.5 says the read is "not performed" for each dword out
+   of range, checked per dword, and does not say what the SGPR then
+   holds. The RDNA3 guide (15 August 2023) and the RDNA4 guide, §8.4.1,
+   put the bound at `num_records` times the stride (`num_records` bytes
+   when the stride is 0), a byte offset at or past it being out of
+   range, and say that the out-of-range dwords of a load "return zero"
+   while a partly out-of-range load's in-range dwords read as usual.
+   The GCN3 guide (revision 1.1, August 2016), §7.2.3, clamps a strided
+   load only when the offset is greater than the stride times
+   `num_records`, one byte off RDNA3's at-or-past; Mesa states only the
+   vector rule. **The rule:** for each dword of a scalar load through a
+   descriptor, at byte `at = offset + 4 * i` with the bound `num_records`
+   bytes (stride 0) or `num_records * stride`: at or past the bound, the
+   dword reads 0 and no address is formed, so its alignment and memory
+   are not checked; inside it, as before. That the check is per dword
+   and that only base, stride and `num_records` count is the RDNA 2
+   guide's own; the zero is the RDNA3 and RDNA4 guides' wording, which
+   the RDNA 2 guide neither states nor contradicts ("not performed").
+   Every dword is still read before any is written, and the one-dword
+   form's lowering now commits the dword its loop read (`loaded[0]`), so
+   the zero is what is written. The interpreter's
+   `Buffer::scalar_dword_at` and the prelude's `buffer_past` hold it.
+   **Still refused:** a dword that straddles a bound not a multiple of 4
+   (`SCALAR_PAST_BOUND`, whose text now says so; the guides disagree
+   there); an offset sum at or past 4 GiB (whether the console wraps it
+   is not stated; the same refusal); a swizzled descriptor, a non-buffer
+   type, or a bound over 32 bits (`DESCRIPTOR`); an in-range dword at an
+   unaligned address (`SCALAR_UNALIGNED`) or in memory not given
+   (`NOT_GIVEN`); a negative immediate offset. A pointer load has no
+   bound and is unchanged. **The counter:** `Hatch::ScalarLoadPastBoundZero`,
+   once per made compute dispatch of a program with a scalar load
+   through a descriptor (`Lowered::past_bound_zero`, carried as
+   `DepthPyramidAssumed` is), whether or not a dword was past: the
+   lowered entry does not report the dwords it zero-filled, and counting
+   them in the stops buffer is left as a shortcut. The interpreter counts
+   each zero-filled dword (`Wave64::past_bound_zeroed`). Draw and mesh
+   entries lower the same load and read the same zero, but nothing
+   counts which draws did: every made draw already counts
+   `ShaderApproximate` (a blanket count, not tied to this zero) and a
+   mesh draw `MeshLaunchAssumed`, as before, and a draw that used to
+   stop and count `ShaderStopped` now reads 0 with no count of its own.
+   A draw-side flag is left for later. No switch.
+
+   Proof: compiled and unit tested (all dwords past, two of four and one
+   of two past, a stride's bound, an SGPR offset far past, a 4 GiB sum
+   (also after a dword past, counting nothing) and a straddle refused,
+   an unaligned base past the bound reading zeros, a dword not given
+   before one past still stopping, the one-dword form writing 0, the
+   count; the 4 GiB refusal and the replay count each seen failing when
+   removed; the emitted text and the flag), corpus flows of a
+   partly-past, an SGPR-past, a one-dword-past, a straddling and a
+   4 GiB load (its first dword past the bound) checked on the
+   interpreter everywhere,
+   and clippy-clean for a Windows target. The HLSL is compiled only by
+   FXC and run only on WARP on Windows CI, against the interpreter, for
+   those flows; neither has run it here. Not run in the game, and not
+   checked against the console: the next run's count and the mesh draws
+   made say whether a zero is enough there.
+
+33. Built, writes named by the slots a program stores through (after the
+   run of step 32). A stopped made dispatch, or a refused one, staled
+   every open buffer whenever any of the first eight descriptors of any
+   table it binds failed step 18's test, even a slot the program only
+   reads: a title-written typed descriptor, or an image view the host
+   did not serve. **Write slots:** each buffer store of a compute
+   program goes through a descriptor loaded whole off a table, or off
+   the view heap's base, at a fixed offset. The slots those offsets fall
+   in are the program's write slots: `writes_within_tables` returns
+   them as one mask over every table and the heap (`Some(0)` for a
+   program that writes no buffer), and `None` where it returned `false`,
+   or for a store whose offset starts no slot (a host record starts its
+   slot). The pipeline carries the mask (`write_slots`, 0 when its
+   writes are not known). **Tested and named by slot:** a table read
+   keeps the slots whose writes are not known (a buffer descriptor the
+   host did not write, an unserved view creation naming the slot, a slot
+   not read) and each slot's writable record's GPU-written buffers.
+   `writes_through(mask)` is not known when the table was not read or a
+   write slot is unknown, else the buffers the writable records in the
+   write slots overlap. A dispatch's writes are known when every write
+   slot it reads is known, and it may write only what those slots name;
+   other slots are neither tested nor named. Every writable record still
+   feeds the write targets. Exact under the two shortcuts already named
+   (an image write writes no buffer; a descriptor copied from an
+   unserved one is not followed); no switch, no hatch. **Evidence:** a
+   stop kept as unknown logs `(stopped, writes unknown)` in place of
+   `(stopped)`, through both stop paths, so a run tells a too-wide named
+   write set from an unknown one with one grep. Limit: a write slot that
+   holds no host record (a typed store through a title-written
+   descriptor, an unserved view) still stales every open buffer; one
+   mask serves every table, so a slot one table is stored through is
+   tested in every table the program binds.
+
+   Proof: compiled and unit tested (write slots of one store, of two
+   stores and through the heap; no store giving an empty mask; an offset
+   that starts no slot giving none, seen failing without the test; each
+   former not-named case giving none; per-slot naming, mask 0, a
+   title-written descriptor outside and inside the mask, an unserved
+   creation in and out of a write slot, seen failing with the old
+   whole-table test, a slot past those read, seen failing without it,
+   an unread table for every mask; through replay, a stopped dispatch
+   with write slot 4 and a title-written descriptor in slot 1 staling
+   only what slot 4 names, seen failing without the mask, and with that
+   descriptor in slot 4 every open buffer; the log's three texts and the
+   unknown flag through both stop paths, seen failing with the flag
+   forced to named), and clippy-clean for a Windows target. Not run in
+   the game: the next run gives the counts of mesh draws made and of
+   `MeshIndirectStale`, and the `(stopped, writes unknown)` lines for
+   the mesh argument buffers.
