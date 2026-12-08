@@ -24,6 +24,9 @@ pub const DRAW_RESOLVE_SWITCH: &str = "ANACONDA_DRAW_RESOLVE";
 pub const PLACEHOLDER_FILL_SWITCH: &str = "ANACONDA_PLACEHOLDER_FILL";
 /// Switch naming how many made draws are probed.
 pub const DRAW_PROBE_SWITCH: &str = "ANACONDA_DRAW_PROBE";
+/// Switch selecting the old rule for indirect arguments past work whose
+/// writes are not known.
+pub const UNKNOWN_STALES_ARGUMENTS_SWITCH: &str = "ANACONDA_UNKNOWN_STALES_ARGUMENTS";
 
 /// How frames reach the window, from [`PRESENTER_SWITCH`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +116,11 @@ pub struct Options {
     pub placeholder_fill: bool,
     /// How many made draws are probed, from [`DRAW_PROBE_SWITCH`]; 0, none.
     pub draw_probe: u64,
+    /// Whether replay refuses an indirect argument a writable view reaches
+    /// once work whose writes are not known ran over its buffer, from
+    /// [`UNKNOWN_STALES_ARGUMENTS_SWITCH`] (docs/shader-draw-form.md §12.4
+    /// step 47).
+    pub unknown_stales_arguments: bool,
 }
 
 impl Options {
@@ -137,6 +145,7 @@ impl Options {
             draw_resolve: resolved(switches)?,
             placeholder_fill: switches.flag(PLACEHOLDER_FILL_SWITCH),
             draw_probe: switches.count(DRAW_PROBE_SWITCH),
+            unknown_stales_arguments: switches.flag(UNKNOWN_STALES_ARGUMENTS_SWITCH),
         })
     }
 }
@@ -223,6 +232,7 @@ mod tests {
                 draw_resolve: BTreeSet::new(),
                 placeholder_fill: false,
                 draw_probe: 0,
+                unknown_stales_arguments: false,
             })
         );
     }
@@ -239,6 +249,7 @@ mod tests {
             (DRAW_RESOLVE_SWITCH, "3, 50450"),
             (PLACEHOLDER_FILL_SWITCH, "1"),
             (DRAW_PROBE_SWITCH, "8"),
+            (UNKNOWN_STALES_ARGUMENTS_SWITCH, "1"),
         ]);
         assert_eq!(
             Options::from_switches(&s),
@@ -252,6 +263,7 @@ mod tests {
                 draw_resolve: BTreeSet::from([3, 50450]),
                 placeholder_fill: true,
                 draw_probe: 8,
+                unknown_stales_arguments: true,
             })
         );
     }

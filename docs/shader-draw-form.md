@@ -2918,7 +2918,7 @@ compute, and drawn from what the waves exported.
    writer of a buffer shown once and a stopped one too; the named rule
    and the whole-read check seen failing when removed), and
    clippy-clean for a Windows target. Not run on Windows CI, WARP or in
-   the game.
+   the game. Staleness by bytes and unknown work: see step 47.
 19. Built, the argument rule without unknown staleness (after run 228,
    step 18 follow-up). An indirect argument, compute or mesh, in a
    buffer a barrier marked is GPU-written only where a writable view
@@ -2961,7 +2961,8 @@ compute, and drawn from what the waves exported.
    mesh argument past a refused writer is read at once, made and
    counted, and a 0 counts the empty hatch; the queue finds a mesh
    argument unseen until a writable view is read), and clippy-clean for
-   a Windows target. Not run on Windows CI, WARP or in the game.
+   a Windows target. Not run on Windows CI, WARP or in the game. For an
+   argument a writable view reaches, see step 47.
 20. Built, cost only (after the run of step 19: start-up frames slower
    since step 17, the late frame rate slower since step 18). What is
    made or refused and every hatch count are unchanged.
@@ -3476,7 +3477,8 @@ compute, and drawn from what the waves exported.
    without `v_bfrev_b32`), and clippy-clean for a Windows target. The HLSL is compiled only by FXC and run only on
    WARP on Windows CI; neither has run it. Not run in the game: the next
    run tells how many stopped dispatches still stale the argument
-   buffers and which scalar-load cause each stop is.
+   buffers and which scalar-load cause each stop is. A stopped
+   dispatch stales by bytes since step 47.
 
 30. Built, large entries compiled with DXC (after the run of step 29).
    A compute entry of about 3 MB of HLSL (over two thousand block
@@ -4441,3 +4443,112 @@ compute, and drawn from what the waves exported.
     is taken when the first falls where it would be refused); the same
     heap never committed refused `Memory`. A heap in a region of its own
     is loaded from only in those WARP tests. Not run in the game.
+47. Built, indirect arguments stale by bytes, not by buffer (after a
+    run in which every indirect dispatch of a GPU cull chain was refused
+    `ComputeIndirectStale` and mesh draws stayed at 0). The title keeps a
+    large per-frame ring buffer under one barrier address that holds
+    descriptor tables, small GPU-written views each dispatch writes, and
+    the chain's indirect arguments. `Written` kept staleness per barrier
+    buffer, so any refused writer of any view in the ring (a pipeline
+    still compiling, a memory refusal, an undescribed program, a marked
+    list call, a program whose waves stopped with writes unknown) left
+    every argument in it stale until the ring was opened again; most
+    refused dispatches the log sampled named a writable view inside it.
+    The arguments read nonzero and their producers' writes were there.
+    The cull dispatch's own argument lies outside both views its table
+    shows, where an earlier dispatch's view lies, so byte ranges do
+    separate a producer from a bystander. **Named writes, exact:**
+    `TableRead::slot_writes` keeps each writable view's first byte and
+    length with each marked buffer it overlaps (`ViewWrite`, one per
+    buffer for a view across two), from the same walk as before, and
+    `writes_through` returns them. A refused dispatch, or a made one whose
+    wave stopped, of `Writes::Named` leaves stale only those bytes in
+    each open buffer, kept per buffer as disjoint ranges, each with the
+    work that first left it stale (`StaleBytes`: an insert fills only the
+    bytes not stale already and joins touching ranges of one staler). An
+    argument is stale when one of its twelve bytes is; its first staler,
+    which the mesh stale tally and the host line name, is that of its
+    lowest stale byte, so it names the work that reached the argument's
+    own bytes. A stale compute argument is shown and tallied as a mesh
+    one is: `Host::mesh_indirect_stale` became `Host::indirect_stale`,
+    which takes the kind, and `COMPUTE_STALE_BY` gives the dispatches'
+    totals line a `ComputeIndirectStale by first staler` part; the host
+    logs each compute arguments buffer's distinct first stalers once
+    (`FirstStalings`). Only that first staler is marked urgent (step 39,
+    `UrgentMarks::argument_stale`), for both kinds: `Host::staled` no
+    longer marks every refused writer of a watched buffer, as most of
+    them stale bytes no argument reads. The log says a stop of unknown
+    writes left a buffer "written unknown", and a writer of unknown
+    writes "ran with writes unknown over every open buffer", as under
+    the default rule neither stales an argument. A reopening drops the
+    ranges. A buffer holds at most 4096
+    ranges; past it the buffer is stale whole until reopened, which
+    refuses more, never less, so it is a counter, not a hatch. Its ranges
+    are dropped then, so every argument in it names the staler that
+    overflowed it as its first staler. The
+    measure line adds `stale ranges N (most M), range caps hit K,
+    reopenings R`: a ring that is not reopened each frame keeps an
+    earlier frame's ranges over the bytes this frame's arguments reuse,
+    so the next run should show the cap never hit and `most` well under
+    4096; `reopenings` tells a ring never reopened from one opening of
+    too many views. If the cap is hit, the next change is to join
+    touching ranges of different stalers before falling back to whole.
+    **Unknown writes, approximated:** work whose writes are not known
+    (`Writes::Unknown`: a mark, a refused dispatch of unknown writes, a
+    made one of unknown writes whose wave stopped, work before a buffer's
+    first record) is taken to write only through the writable views its
+    own tables showed the queue (`Writes::Unknown` carries them, from
+    `TableRead::writes_seen`: every slot read, whatever the store mask).
+    Those bytes become stale ranges as named ones do; every open buffer
+    keeps only a mark that such work ran. An argument a writable view
+    reaches, none of whose bytes is stale, is read past that mark and
+    counts the new `Hatch::IndirectSeenPastUnknown`
+    (`Written::seen_past_unknown`), as step 19's
+    `Hatch::IndirectUnseenPastUnknown` counts an argument no view
+    reaches. An undescribed program refused in command order has its
+    tables read, so if it produces the argument its view over it stales
+    the argument and it is the first staler the log names. Known wrong
+    case: the argument's producer is refused after a mark, where no
+    tables are read; the read then takes what an earlier frame left
+    there, counted. `ANACONDA_UNKNOWN_STALES_ARGUMENTS=1` (a compare
+    switch, deleted in design step 6 with the other indirect hatches)
+    selects the old rule, under which such an argument is stale while
+    the mark is set, to compare frames. It reaches the replayer through
+    `Options`, `TitleHeaps::with_unknown_stales_arguments` and
+    `Replayer::new`. **Limits:** `Writes::Partly` stays a mark on the
+    whole buffer, so in a ring every argument reads `Partial` and counts
+    `Hatch::ComputePartialWriter` more often, never refused; a writable
+    view over the whole ring in any refused dispatch's table stales
+    every ring argument again, and the first-staler line names it.
+    Cost: a refusal of unknown writes, O(1) since step 20, now also
+    inserts the views its tables showed; a repeat of the same views is
+    lookups only. Not measured with `anaconda-measure`: the replay line
+    and frame time before and after are owed from the next run. Nothing
+    new runs on the title thread or where a compute entry is described.
+
+    Proof: compiled and unit tested (the ranges against a per-byte model
+    over seeded inserts, gap filling, joining, the top of the address
+    space, no bytes, the cap; a refused writer staling only its views'
+    bytes, each edge of a range against an argument's twelve bytes, a
+    view in two buffers, the cap's whole-buffer fallback and its count, a
+    reopening forgetting ranges and the whole mark, the first staler by
+    the argument's own bytes, a stop staling its views only in their
+    opening; unknown work staling only the views its tables showed, a
+    seen argument read and counted past a mark, a stop and work before
+    the first record, the old rule refusing it, and, over seeded mixed
+    sequences, the old rule refusing exactly what the default refuses or
+    reads past unknown work; through replay, a refused writer naming
+    other bytes of the argument's buffer leaving a compute and a mesh
+    argument fresh, one naming its bytes refusing both, an undescribed
+    writer whose table shows the argument's view staling it, and a
+    marked call read past and counted for both kinds, or refused under
+    the switch; the range overlap, the gap fill, the cap, the reopen
+    clear, the old-rule branch, the seen views and the opening check of
+    the stops each seen failing when removed), and clippy-clean for a
+    Windows target. Not run on Windows CI, WARP or in the game. The next
+    run should show the mesh draws made, the `ComputeIndirectStale` and
+    `MeshIndirectStale` counts, the stale tally by first staler, both
+    past-unknown hatches, the new measure fields, and, for any cull
+    argument still stale, the work whose view covers its bytes: the
+    producer to serve. A run with the switch set compares frames if the
+    cull output looks wrong.

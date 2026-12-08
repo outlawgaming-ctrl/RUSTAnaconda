@@ -473,6 +473,19 @@ impl Title {
         listed: BTreeSet<usize>,
         fill: impl FnOnce(&mut [u32]),
     ) -> Title {
+        Title::of_rule(gpu, described, listed, false, fill)
+    }
+
+    /// As [`Title::of`], with the old rule for indirect arguments past
+    /// work whose writes are not known when `old_rule`
+    /// (`TitleHeaps::with_unknown_stales_arguments`).
+    fn of_rule(
+        gpu: &Arc<GpuContext>,
+        described: impl Descriptions + 'static,
+        listed: BTreeSet<usize>,
+        old_rule: bool,
+        fill: impl FnOnce(&mut [u32]),
+    ) -> Title {
         // SAFETY: a fresh allocation, released in `drop`.
         let host =
             unsafe { VirtualAlloc(None, HOST_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
@@ -480,6 +493,7 @@ impl Title {
         // SAFETY: the allocation is HOST_BYTES long, and not yet shared.
         fill(unsafe { std::slice::from_raw_parts_mut(host.cast::<u32>(), HOST_BYTES / 4) });
         let heaps = TitleHeaps::new(gpu.device().clone())
+            .with_unknown_stales_arguments(old_rule)
             .with_draw_resolve(gpu.clone(), Arc::new(described), listed)
             .unwrap();
         heaps.commit(host as u64, HOST_BYTES as u64).unwrap();
@@ -1471,7 +1485,9 @@ const SECOND_COUNT_AT: usize = COUNT_AT + 0x40;
 /// are 1, and an indirect dispatch later in the same execute reads that
 /// argument after the host has waited for the first and runs that many
 /// groups: its own count is 64 times the first's. One wait, and two host
-/// lists. When the writer is refused (no table bound), the argument is
+/// lists. When the writer is refused (no table bound, so its writes are
+/// not known), the argument is read past it and counted
+/// (docs/shader-draw-form.md §12.4 step 47); under the old rule it is
 /// stale: the indirect dispatch is refused by name, not read, and writes
 /// nothing.
 #[test]
@@ -1481,19 +1497,22 @@ fn an_indirect_dispatch_runs_the_groups_a_dispatch_before_it_wrote() {
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
     let gpu = Arc::new(gpu);
-    let title = Title::of(&gpu, counts(), BTreeSet::new(), |dwords| {
-        dwords.fill(UNTOUCHED);
-        dwords[COUNT_AT / 4..][..3].copy_from_slice(&[0, 1, 1]);
-        dwords[SECOND_COUNT_AT / 4] = 0;
-    });
-    let dword = |at: usize| {
+    let title_under = |old_rule: bool| {
+        Title::of_rule(&gpu, counts(), BTreeSet::new(), old_rule, |dwords| {
+            dwords.fill(UNTOUCHED);
+            dwords[COUNT_AT / 4..][..3].copy_from_slice(&[0, 1, 1]);
+            dwords[SECOND_COUNT_AT / 4] = 0;
+        })
+    };
+    let title = title_under(false);
+    let dword = |title: &Title, at: usize| {
         // SAFETY: inside the allocation, which lives as long as `title`;
         // the replayer has waited for its lists before `execute` returns.
         unsafe { *title.host.cast::<u32>().add(at / 4) }
     };
-    let buffer = title.host as u64 + COUNT_AT as u64;
-    let indirect_after = |writer: Option<u64>| {
-        let mut r = writing_list(writer, [1, 1, 1], buffer);
+    let indirect_after = |title: &Title, writer: bool| {
+        let buffer = title.host as u64 + COUNT_AT as u64;
+        let mut r = writing_list(writer.then_some(buffer), [1, 1, 1], buffer);
         r.push(Command::ComputeRootTable {
             index: 0,
             handle: title.host as u64 + SECOND_COUNT_AT as u64,
@@ -1512,7 +1531,7 @@ fn an_indirect_dispatch_runs_the_groups_a_dispatch_before_it_wrote() {
         r
     };
     let sent = gpu.queue().timeline().sent();
-    let executed = title.execute(&indirect_after(Some(buffer)));
+    let executed = title.execute(&indirect_after(&title, true));
     assert_eq!(
         executed,
         Executed {
@@ -1527,19 +1546,29 @@ fn an_indirect_dispatch_runs_the_groups_a_dispatch_before_it_wrote() {
         sent + 2,
         "the writer's list, then the reader's"
     );
-    assert_eq!(dword(COUNT_AT), GROUP_LANES, "the argument's x");
-    assert_eq!(dword(SECOND_COUNT_AT), GROUP_LANES * GROUP_LANES);
+    assert_eq!(dword(&title, COUNT_AT), GROUP_LANES, "the argument's x");
+    assert_eq!(dword(&title, SECOND_COUNT_AT), GROUP_LANES * GROUP_LANES);
 
-    // The writer refused: the argument is stale and nothing reads it.
-    let before = dword(SECOND_COUNT_AT);
-    let executed = title.execute(&indirect_after(None));
+    // The writer refused: its writes are not known and its tables showed
+    // no view, so the argument is read past it, counted.
+    let executed = title.execute(&indirect_after(&title, false));
+    assert_eq!(executed.dispatches_made, 1, "{executed:?}");
+    assert_eq!(executed.dispatches_refused.of(Unresolved::RootTable), 1);
+    let why = Unresolved::ComputeIndirectStale;
+    assert_eq!(executed.dispatches_refused.of(why), 0, "{executed:?}");
+    assert_eq!(executed.seen_past_unknown_reads, 1);
+
+    // Under the old rule the argument is stale and nothing reads it.
+    let title = title_under(true);
+    let before = dword(&title, SECOND_COUNT_AT);
+    let executed = title.execute(&indirect_after(&title, false));
     assert_eq!(executed.dispatches_made, 0);
     assert_eq!(executed.dispatches_refused.of(Unresolved::RootTable), 1);
     let why = Unresolved::ComputeIndirectStale;
     assert_eq!(executed.dispatches_refused.of(why), 1, "{executed:?}");
     assert_eq!(executed.indirect_flushes, 0);
     assert_eq!(
-        dword(SECOND_COUNT_AT),
+        dword(&title, SECOND_COUNT_AT),
         before,
         "a refused dispatch writes nothing"
     );

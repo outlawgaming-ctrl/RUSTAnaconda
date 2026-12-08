@@ -55,7 +55,10 @@
 //! (docs/shader-draw-form.md §12.4 step 18). An indirect mesh dispatch's
 //! argument follows the same rule, counted `Hatch::MeshIndirectAssumed`
 //! (step 19); one read so from a buffer that work whose writes are not
-//! known left stale also counts `Hatch::IndirectUnseenPastUnknown`. Each
+//! known left stale also counts `Hatch::IndirectUnseenPastUnknown`. An
+//! argument a writable view reaches, none of whose bytes is stale, read
+//! past such work counts `Hatch::IndirectSeenPastUnknown`
+//! (docs/shader-draw-form.md §12.4 step 47). Each
 //! argument a writable view reaches, read from a buffer a refused
 //! group-shared dispatch named while open, counts
 //! `Hatch::ComputePartialWriter`.
@@ -152,7 +155,8 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// (`ComputeIndirectAssumed`), each argument a writable view reaches read
 /// past a refused group-shared writer (`ComputePartialWriter`), each
 /// one no view reaches read past work whose writes are not known
-/// (`IndirectUnseenPastUnknown`), each made dispatch of a program that
+/// (`IndirectUnseenPastUnknown`), and each one a view reaches so read
+/// (`IndirectSeenPastUnknown`), each made dispatch of a program that
 /// gathers from an assumed depth pyramid (`DepthPyramidAssumed`), and each
 /// refused dispatch of an accepted group-shared pass taken to have
 /// written nothing (`GroupSharedPassSkipped`), and each made dispatch of a
@@ -217,6 +221,11 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         hatches,
         Hatch::IndirectUnseenPastUnknown,
         executed.unseen_past_unknown_reads,
+    );
+    list::count(
+        hatches,
+        Hatch::IndirectSeenPastUnknown,
+        executed.seen_past_unknown_reads,
     );
     list::count(
         hatches,
@@ -1291,6 +1300,7 @@ mod tests {
             dispatches_indirect_empty_assumed: 3,
             partial_writer_reads: 4,
             unseen_past_unknown_reads: 6,
+            seen_past_unknown_reads: 5,
             group_shared_skipped: 7,
             dispatches_past_bound_zero: 1,
             dispatches_lds_assumed: 4,
@@ -1311,6 +1321,7 @@ mod tests {
         assert_eq!(hatches.get(Hatch::ComputeIndirectAssumed), 1 + 3);
         assert_eq!(hatches.get(Hatch::ComputePartialWriter), 4);
         assert_eq!(hatches.get(Hatch::IndirectUnseenPastUnknown), 6);
+        assert_eq!(hatches.get(Hatch::IndirectSeenPastUnknown), 5);
         assert_eq!(hatches.get(Hatch::DepthPyramidAssumed), 2);
         assert_eq!(hatches.get(Hatch::GroupSharedPassSkipped), 7);
         assert_eq!(hatches.get(Hatch::ScalarLoadPastBoundZero), 1);

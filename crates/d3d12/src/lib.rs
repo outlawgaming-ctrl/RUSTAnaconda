@@ -106,6 +106,7 @@ mod tests {
             draw_resolve: Default::default(),
             placeholder_fill: false,
             draw_probe: 0,
+            unknown_stales_arguments: false,
         }
     }
 

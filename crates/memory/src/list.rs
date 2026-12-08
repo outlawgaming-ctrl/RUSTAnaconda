@@ -33,6 +33,7 @@ pub mod indirect;
 pub mod replay;
 pub mod resolve;
 pub mod shader_view;
+mod stale_bytes;
 pub mod table;
 pub mod target;
 pub mod view;
@@ -1393,6 +1394,24 @@ mod fixtures {
             start_index: 8,
             base_vertex,
             start_instance,
+        }
+    }
+
+    /// A small linear congruential generator (Knuth's MMIX constants):
+    /// a fixed, repeatable sequence with no dependency.
+    pub struct Steps(pub u64);
+
+    impl Steps {
+        const MULTIPLIER: u64 = 6_364_136_223_846_793_005;
+        const INCREMENT: u64 = 1_442_695_040_888_963_407;
+
+        /// The next step, below `bound`.
+        pub fn below(&mut self, bound: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(Self::MULTIPLIER)
+                .wrapping_add(Self::INCREMENT);
+            (self.0 >> 33) % bound
         }
     }
 }

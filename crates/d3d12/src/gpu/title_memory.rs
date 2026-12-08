@@ -172,6 +172,9 @@ pub struct TitleHeaps {
     /// §12.4 step 23). It drops before the replayer, having made every
     /// write it held.
     after_work: Option<AfterWork>,
+    /// Whether the replayer takes work whose writes are not known under
+    /// the old rule (`ANACONDA_UNKNOWN_STALES_ARGUMENTS`).
+    unknown_stales_arguments: bool,
     /// The replayer of the title's command lists, which are recorded when
     /// there is one (`ANACONDA_DRAW_REPLAY`). The last field: it keeps the
     /// GPU's queue alive, and so drops after everything made on the device.
@@ -431,6 +434,7 @@ impl TitleHeaps {
             at_creation: false,
             resolver: None,
             after_work: None,
+            unknown_stales_arguments: false,
             replay: None,
         }
     }
@@ -442,6 +446,19 @@ impl TitleHeaps {
             self.device.clone(),
         ))));
         self.at_creation = true;
+        self
+    }
+
+    /// These heaps, their replayer, made later, taking work whose writes
+    /// are not known under the old rule when `old_rule`
+    /// (`ANACONDA_UNKNOWN_STALES_ARGUMENTS`, docs/shader-draw-form.md §12.4
+    /// step 47). Asked before [`Self::with_draw_replay`].
+    pub fn with_unknown_stales_arguments(mut self, old_rule: bool) -> TitleHeaps {
+        debug_assert!(
+            self.replay.is_none(),
+            "the replayer was made under the rule before this"
+        );
+        self.unknown_stales_arguments = old_rule;
         self
     }
 
@@ -512,7 +529,8 @@ impl TitleHeaps {
             return Err("the replay context is on another device than the title's heaps".into());
         }
         self.after_work = Some(AfterWork::new(gpu.clone())?);
-        self.replay = Some(Mutex::new(Replayer::new(gpu, resolve)?));
+        let old_rule = self.unknown_stales_arguments;
+        self.replay = Some(Mutex::new(Replayer::new(gpu, resolve, old_rule)?));
         Ok(self)
     }
 
