@@ -415,8 +415,8 @@ pub fn counted_by_reason(counted: Vec<(DrawStop, u32)>) -> BTreeMap<String, u32>
 /// As many regions as a compute program's waves are given
 /// ([`COMPUTE_REGIONS`]), each in its own 4 GiB span, region `n`'s low
 /// halves from `n` times [`REGION_LOW`], so the 32-bit addresses of no two
-/// overlap and each address [`THREE_REGION_WRITES`] writes is given by
-/// one region only.
+/// overlap and each address [`THREE_REGION_WRITES`] and
+/// [`LAST_REGION_COPY`] write or read is given by one region only.
 pub const REGIONS: [Region; COMPUTE_REGIONS] = {
     let mut regions = [Region::NONE; COMPUTE_REGIONS];
     let mut n = 0;
@@ -460,6 +460,27 @@ pub const THREE_REGION_WRITES: &[u32] = &[
     0xbf81_0000, // s_endpgm
 ];
 
+/// As [`THREE_REGION_WRITES`], with the same descriptor, from lane 0
+/// alone: reads the eighth region, the last, at 0x704 (its dword 1) into
+/// v8, stores it to the first at 12 (its dword 3), and stores v7 to the
+/// eighth at 0x708 (its dword 2).
+pub const LAST_REGION_COPY: &[u32] = &[
+    0xbe80_0380, // s_mov_b32 s0, 0
+    0xbe81_03ff, // s_mov_b32 s1, 0x10000
+    0x0001_0000,
+    0xbe82_03c1, // s_mov_b32 s2, -1
+    0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+    0x1101_4fac,
+    0xe030_1704, // buffer_load_dword v8, v1, s[0:3], 0 offen offset:1796
+    0x8000_0801,
+    0xbf8c_3f70, // s_waitcnt vmcnt(0)
+    0xe070_100c, // buffer_store_dword v8, v1, s[0:3], 0 offen offset:12
+    0x8000_0801,
+    0xe070_1708, // buffer_store_dword v7, v1, s[0:3], 0 offen offset:1800
+    0x8000_0701,
+    0xbf81_0000, // s_endpgm
+];
+
 /// Each of [`REGIONS`]' dwords before the program runs: region `n`'s
 /// count up from `(n + 1) * 0x100`.
 pub fn region_images() -> [Vec<u32>; COMPUTE_REGIONS] {
@@ -469,8 +490,8 @@ pub fn region_images() -> [Vec<u32>; COMPUTE_REGIONS] {
     })
 }
 
-/// The wave [`THREE_REGION_WRITES`] runs on: lane 0 alone, with v4 to v7
-/// set, its memory writable.
+/// The wave [`THREE_REGION_WRITES`] and [`LAST_REGION_COPY`] run on: lane
+/// 0 alone, with v4 to v7 set, its memory writable.
 pub fn region_wave() -> Wave64 {
     let mut wave = Wave64::new();
     wave.exec = 1;

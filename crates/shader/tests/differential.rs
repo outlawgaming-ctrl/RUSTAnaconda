@@ -523,6 +523,36 @@ fn the_three_region_writes_are_what_they_say_and_write_each_region() {
 }
 
 #[test]
+fn the_last_region_copy_is_what_it_says_and_reads_and_writes_the_eighth_region() {
+    use anaconda_shader::COMPUTE_REGIONS;
+    use corpus::compute::{region_images, regions_interpreted, LAST_REGION_COPY};
+    let said_here = [
+        "s_mov_b32 s0, 0",
+        "s_mov_b32 s1, 0x10000",
+        "s_mov_b32 s2, -1",
+        "s_mov_b32 s3, 0x11014fac",
+        "buffer_load_dword v8, v1, s[0:3], 0 offen offset:1796",
+        "s_waitcnt vmcnt(0)",
+        "buffer_store_dword v8, v1, s[0:3], 0 offen offset:12",
+        "buffer_store_dword v7, v1, s[0:3], 0 offen offset:1800",
+        "s_endpgm",
+    ];
+    assert_eq!(said(LAST_REGION_COPY), said_here);
+    let lowered = anaconda_shader::lower_compute(LAST_REGION_COPY, corpus::STEP_LIMIT);
+    for stop in lowered.stops() {
+        assert!(!matches!(stop, Stop::NotLowered { .. }), "{stop}");
+    }
+    let (ran, ended, after) = regions_interpreted(LAST_REGION_COPY);
+    assert!(ended.is_ok(), "{ended:?}");
+    let last = COMPUTE_REGIONS - 1;
+    let mut want = region_images();
+    assert_eq!(ran.vgpr(8, 0), want[last][1], "read from the last region");
+    want[0][3] = want[last][1];
+    want[last][2] = ran.vgpr(7, 0);
+    assert_eq!(after, want, "each region");
+}
+
+#[test]
 fn the_table_stores_are_what_they_say_and_store_each_threads_record() {
     use anaconda_wave::compute::launch;
     use anaconda_wave::memory::{Memory, RAW_BOUNDED};

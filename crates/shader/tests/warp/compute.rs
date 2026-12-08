@@ -5,8 +5,8 @@
 //! with the interpreter's after every group; a pass whose groups append
 //! to one list (compute replay plan S), compared in what any order of its
 //! groups gives alike; then a program whose every wave stops, counted in
-//! the entry's `stops`; and writes to each of three regions of all the
-//! regions, each bound to its own view. The group and append passes run again with groups of one
+//! the entry's `stops`; and writes to each of three regions, and a read
+//! and a write of the last of all the regions, each bound to its own view. The group and append passes run again with groups of one
 //! thread (a partial wave): each group writes one element, and its other
 //! lanes nothing. A pass whose gathers read the assumed far depth runs
 //! as the interpreter runs it, whole and partial.
@@ -26,8 +26,8 @@ use crate::corpus::compute::{
     appended, counted_by_reason, head, interpreted_groups, interpreted_threads, interpreted_within,
     many_instances, region_images, region_wave, regions_interpreted, stopped_by_reason, Group,
     APPEND_ENTRIES, GROUPS, GROUP_APPENDS, GROUP_EXCHANGE, GROUP_FLAGS, GROUP_GATHERS, GROUP_PAIRS,
-    GROUP_SGPR, GROUP_STOPS, GROUP_WAITS, GROUP_WAITS_STEP_LIMIT, GROUP_WRITES, REFUSED_SINE,
-    REGIONS, THREE_REGION_WRITES,
+    GROUP_SGPR, GROUP_STOPS, GROUP_WAITS, GROUP_WAITS_STEP_LIMIT, GROUP_WRITES, LAST_REGION_COPY,
+    REFUSED_SINE, REGIONS, THREE_REGION_WRITES,
 };
 use crate::corpus::{memory, STEP_LIMIT};
 use anaconda_d3d12::gpu::blit::blob_bytes;
@@ -346,6 +346,11 @@ fn regions_as_interpreted(program: &[u32]) {
 #[test]
 fn writes_reach_the_region_that_gives_their_address_each_through_its_own_view() {
     regions_as_interpreted(THREE_REGION_WRITES);
+}
+
+#[test]
+fn a_wave_reads_the_last_region_and_writes_it_and_the_first_in_place() {
+    regions_as_interpreted(LAST_REGION_COPY);
 }
 
 /// Steps enough for every [`many_instances`] program here.
