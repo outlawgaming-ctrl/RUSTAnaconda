@@ -245,6 +245,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "1: the old rule for indirect arguments past work whose writes are not known (a mark, a refused or stopped dispatch of unknown writes, work before a buffer's first barrier record): an argument a writable view reaches is refused as stale while such work has run over its open buffer. Off (the default), such work is taken to write only through the writable views its own tables showed, and an argument none of whose bytes is stale is read and counted Hatch::IndirectSeenPastUnknown (docs/shader-draw-form.md §12.4 step 47). Kept to compare frames against; deleted in step 6, when GPU-written memory is tracked whole.",
     },
     Switch {
+        name: "ANACONDA_MESH_TIERS_AS_URGENT",
+        kind: Kind::Compare { delete_in_step: 6 },
+        default: Default::Flag(false),
+        doc: "1: the compile queue stores its two mesh tiers (the entries of a mesh pipeline a dispatch was refused for while they compile, and the programs that first left a refused indirect mesh dispatch's arguments stale) as urgent, the order before docs/shader-draw-form.md §12.4 step 51, to compare against. The wanted mesh pipeline counters and log lines stay on, so the old order's waits show. Nothing is skipped: the same jobs run in another order. Deleted in step 6.",
+    },
+    Switch {
         name: "ANACONDA_PARTIAL_WRITERS",
         kind: Kind::Hatch { delete_in_step: 5 },
         default: Default::Text(""),

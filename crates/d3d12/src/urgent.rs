@@ -22,6 +22,9 @@ pub struct UrgentMarks {
     programs: HashSet<usize>,
     /// The mesh pipeline descriptions marked.
     descriptions: HashSet<usize>,
+    /// The mesh pipeline descriptions a dispatch was refused for while
+    /// they compile (step 51).
+    refused: HashSet<usize>,
 }
 
 /// What one replay hook newly marks urgent: a compute program and a mesh
@@ -67,6 +70,15 @@ impl UrgentMarks {
             return None;
         }
         self.program(program)
+    }
+
+    /// A mesh dispatch of `description` was refused while its pipeline
+    /// compiles: true the first time, when its entries are raised to
+    /// [`Tier::MeshRefused`](crate::compile_queue::Tier::MeshRefused)
+    /// (docs/shader-draw-form.md §12.4 step 51). Once a description, so
+    /// the host's lock is not taken at every refusal.
+    pub fn mesh_refused(&mut self, description: usize) -> bool {
+        self.refused.insert(description)
     }
 
     /// How many programs and descriptions are marked.
@@ -129,6 +141,18 @@ mod tests {
             "no program"
         );
         assert_eq!(marks.len(), 3, "two programs and the description");
+    }
+
+    #[test]
+    fn a_refused_mesh_description_is_raised_once() {
+        let mut marks = watching();
+        assert!(
+            marks.mesh_refused(3),
+            "marked urgent before: raised all the same"
+        );
+        assert!(!marks.mesh_refused(3), "once");
+        assert!(marks.mesh_refused(4));
+        assert_eq!(marks.len(), 1, "a raise is not an urgent mark");
     }
 
     #[test]

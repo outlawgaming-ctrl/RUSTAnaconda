@@ -4967,3 +4967,47 @@ compute, and drawn from what the waves exported.
     over unchecked bytes whose descriptor cannot be written is not
     served and not counted) compiles here and runs only in CI. The
     16-line cap on the logged line is not tested. Not run in the game.
+51. Built, a mesh pipeline a dispatch is refused for compiles first
+    (after a run in which no mesh draw was made: its pipelines' entries
+    were queued as draw entries, and inside the urgent tier compute
+    entries went first, so they waited behind an urgent compute queue
+    that never emptied). The urgent mark is now a level,
+    `compile_queue::Tier`, taken first to last: `MeshRefused`,
+    `MeshStaler`, `Urgent` (step 39), `Rest`; `Queued::rank()` is
+    `(tier, class, length, sequence)`, and a tier only rises
+    (`Urgent::raise`). Nothing else in the order changes.
+    `Recorder::mesh` serves direct and indirect mesh dispatches: one
+    refused `PipelineCompiling` raises its description's entries still
+    compiling to `MeshRefused`, once a description
+    (`UrgentMarks::mesh_refused`), so the pipelines' lock is not taken at
+    every refusal. A dispatch refused before its pipeline is asked for
+    (`Barrier`, `Marked`) raises nothing. Nothing is added on the title
+    thread or where a compute entry or description is described. Under
+    `ANACONDA_MESH_TIERS_AS_URGENT=1` (compare switch, deleted in step 6)
+    both new tiers are stored as `Urgent`, the order before this step;
+    the counters and lines below stay on, so the old order's waits are
+    measured the same way. No hatch: nothing is skipped or approximated,
+    the same jobs run in another order.
+    Log lines: `[graphics] description D: a mesh dispatch is refused
+    while it compiles: N entries still compiling go first (K wanted so
+    far)`, then `[graphics] description D: wanted mesh pipeline made W ms
+    after its first refusal` or `... not made after W ms: why`. The
+    measure line's queue part ends `urgent U, wanted Q)`, `wanted`
+    counting the jobs queued now above `Urgent` (`urgent` still counts
+    every raised job, so it compares across runs), and after `started by
+    a mark)` it says `wanted mesh pipelines P (made M, longest wait L ms,
+    waiting W, longest so far X ms)`.
+    Left out: a running job is not pre-empted and no worker is kept for
+    the new tiers, so a wanted entry waits for the next free worker; the
+    graphics state and the waves' compute state are still made on the
+    replay thread in `finish`. If the next run shows a long `longest
+    wait` with `wanted` above 0, one worker that takes only the two new
+    tiers is the follow-up.
+
+    Proof: compiled, unit tested (a `MeshRefused` draw entry taken before
+    urgent compute entries queued earlier, `MeshStaler` between them,
+    seen failing with the tier taken out of the rank; a tier never falls;
+    the compare switch's mapping and its registration; a description
+    raised once; the tier reaching the resolver through the shared box;
+    the measure line), and clippy-clean for a Windows target. Not run on
+    Windows CI, WARP or in the game.

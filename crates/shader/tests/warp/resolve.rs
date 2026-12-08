@@ -32,6 +32,7 @@ use crate::corpus::compute::{
 };
 use crate::corpus::mesh::{self, FIRST_GROUP, GROUPS, MESH_GROUP};
 use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT, VERTEX_FROM_SGPRS};
+use anaconda_d3d12::compile_queue::Tier;
 use anaconda_d3d12::gpu::draw::DrawPipelines;
 use anaconda_d3d12::gpu::dxc;
 use anaconda_d3d12::gpu::title_memory::TitleHeaps;
@@ -1141,13 +1142,13 @@ fn an_urgent_mark_starts_a_compute_entry_and_flags_it() {
         let counts = computes.counts(&none, &none);
         (counts.flagged, counts.started_by_mark)
     };
-    computes.urgent_compute(0, &program);
+    computes.urgent_compute(0, Tier::Urgent, &program);
     assert_eq!(
         flagged_and_started(&computes),
         (1, 1),
         "started and flagged"
     );
-    computes.urgent_compute(1, &program);
+    computes.urgent_compute(1, Tier::Urgent, &program);
     assert_eq!(flagged_and_started(&computes), (1, 1), "no entry");
     let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
     let made = loop {
@@ -1159,7 +1160,7 @@ fn an_urgent_mark_starts_a_compute_entry_and_flags_it() {
         }
     };
     assert!(made.is_ok(), "compute program 0 not made: {:?}", made.err());
-    computes.urgent_compute(0, &program);
+    computes.urgent_compute(0, Tier::Urgent, &program);
     assert_eq!(flagged_and_started(&computes), (1, 1), "made already");
 }
 
