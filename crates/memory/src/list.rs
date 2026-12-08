@@ -181,7 +181,7 @@ pub struct ComputePipeline {
     /// Whether its launch names the view heap's base (a kind 5 row,
     /// `anaconda_pipeline::launch::SourceKind::ViewHeap`): the queue then
     /// reads the heap's first records as it reads a table, and what it
-    /// may write is named by them too (§12.4 step 20).
+    /// may write is named by them too (§12.4 step 21).
     pub view_heap: bool,
 }
 
@@ -500,7 +500,7 @@ pub enum Command {
     /// the heaps by id, in order, `None` past the count, and the start of
     /// the CBV/SRV/UAV heap among them, its title address, `None` when
     /// none is: what a compute program's view heap row holds
-    /// (docs/shader-draw-form.md §12.4 step 20).
+    /// (docs/shader-draw-form.md §12.4 step 21).
     DescriptorHeaps {
         ids: [Option<u64>; DESCRIPTOR_HEAPS_MAX],
         view_heap: Option<u64>,

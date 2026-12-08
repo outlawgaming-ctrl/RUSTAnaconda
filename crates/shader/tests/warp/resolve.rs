@@ -1087,7 +1087,7 @@ fn a_dispatch_through_the_resolver_writes_its_count_into_the_title_region() {
 
 /// [`COUNTS`] with its launch naming the view heap's base at
 /// [`COUNT_TABLE_SGPR`], and root table 0 the SGPR before, which it does
-/// not read: the table only places the first region (§12.4 step 20).
+/// not read: the table only places the first region (§12.4 step 21).
 fn heap_counts() -> Counts {
     let Counts(mut program) = counts();
     program.launch.sources = vec![
@@ -1127,7 +1127,7 @@ fn heap_count_list(table: u64, view_heap: Option<u64>) -> Recording {
     r
 }
 
-/// What this proves (§12.4 step 20): a dispatch whose launch names the
+/// What this proves (§12.4 step 21): a dispatch whose launch names the
 /// view heap's base is launched with the bound heap's low half in that
 /// SGPR, so the wave reads and writes at the heap's start in the title
 /// region: the count lands there and nowhere else, counted made. With no

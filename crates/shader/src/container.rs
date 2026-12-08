@@ -1267,12 +1267,12 @@ pub struct ComputeWrites {
     /// bound nothing: a program loads at its own offsets from the table's
     /// address. What it may write is then named by the writable views the
     /// queue reads in its tables (docs/shader-draw-form.md §12.4 step 18)
-    /// and the heap's first records (step 20). A V# loaded off the heap
+    /// and the heap's first records (step 21). A V# loaded off the heap
     /// at an offset the program computes is not followed, so such a
     /// program's writes stay not known.
     pub named: bool,
     /// Whether its launch names the view heap's base
-    /// (`SourceKind::ViewHeap`, §12.4 step 20). A dispatch of a program
+    /// (`SourceKind::ViewHeap`, §12.4 step 21). A dispatch of a program
     /// whose rows cannot be read is refused before its launch is filled.
     pub view_heap: bool,
 }

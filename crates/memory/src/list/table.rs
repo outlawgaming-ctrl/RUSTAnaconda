@@ -36,7 +36,7 @@
 //! row) has the bound view heap's first records read the same way, as one
 //! more table at [`VIEW_HEAP_INDEX`] ([`dispatch_tables`]): what it may
 //! write through them is named as a table's is (docs/shader-draw-form.md
-//! §12.4 step 20).
+//! §12.4 step 21).
 
 use super::indirect::{Argument, Writer};
 use super::replay::{may_be_shown, FirstDispatches, FirstMeshIndirects};

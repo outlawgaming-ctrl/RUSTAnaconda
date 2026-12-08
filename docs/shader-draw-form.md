@@ -1304,7 +1304,7 @@ method is proven.
 - What a graphics stage's user-SGPR rows of kind 5 and every row of
   kind 6 hold (assumed 0 until known; a compute program's kind 5 is taken
   as the view heap's base, inferred from its code and not from a source,
-  §12.4 step 20), and what a descriptor table's SGPR holds: shaders read it as the low half
+  §12.4 step 21), and what a descriptor table's SGPR holds: shaders read it as the low half
   of a base whose high half is 0, and every handle seen lies above 4 GiB
   (run 108; §4, launch map).
 - Why some draws' rows do not match the root signature bound at the draw
@@ -2859,7 +2859,7 @@ compute, and drawn from what the waves exported.
    record (`WriteTargets::view_created`; a descriptor copied from such a
    one is not followed). A refused dispatch then stales only the open
    buffers those name (`Writes::Named`), when its program's writes are
-   named by its tables (`compute_writes_named`, since step 20
+   named by its tables (`compute_writes_named`, since step 21
    `compute_writes`, `ProgramWrites::Named`): its rows are tables' and root constants' only, no root view's (whose
    writes are in no table) and none of a kind whose contents are not
    known, such as kind 5, which reaches the whole view heap; and every

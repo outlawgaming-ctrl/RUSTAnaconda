@@ -289,7 +289,7 @@ pub enum Unresolved {
     /// A compute program's launch names the view heap's base (a kind 5
     /// row) and the list binds no CBV/SRV/UAV heap (slot 32): its SGPR has
     /// no value (`list::resolve::dispatch_sgprs`, docs/shader-draw-form.md
-    /// §12.4 step 20).
+    /// §12.4 step 21).
     ViewHeapUnbound,
     /// The root view's address is in no tracked region of title memory,
     /// or its region could not be opened (logged), or holds 2^32 dwords or
@@ -784,7 +784,7 @@ pub struct ComputeDispatch<'a> {
     pub tables_read: &'a [TableRead],
     /// The start of the CBV/SRV/UAV heap the list bound (slot 32), `None`
     /// when it bound none: what a kind 5 launch row takes
-    /// (docs/shader-draw-form.md §12.4 step 20).
+    /// (docs/shader-draw-form.md §12.4 step 21).
     pub view_heap: Option<u64>,
 }
 
@@ -1800,7 +1800,7 @@ fn refuse_dispatch(
 /// under no program or one whose writes are not named by its tables
 /// ([`ProgramWrites::Unknown`]), under one whose launch names the view
 /// heap when none is bound, or when a table bound for it (the view heap's
-/// first records among them, §12.4 step 20) was not read or its writes
+/// first records among them, §12.4 step 21) was not read or its writes
 /// there are not known ([`TableRead::writes`]); else the buffers its
 /// tables' writable views overlap, in part for a program the owner named
 /// a partial writer ([`ProgramWrites::Partly`]).

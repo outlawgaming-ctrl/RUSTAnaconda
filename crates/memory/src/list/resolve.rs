@@ -436,7 +436,7 @@ pub fn launch_sgprs(launch: &Launch, draw: &Bindings) -> Result<Filled, Unresolv
 /// the title's compute programs' code reads its rows from s4, the group's
 /// number from the SGPR after the user SGPRs and the thread's in its group
 /// from v0. A kind 5 row takes the low half of the bound view heap's start
-/// (docs/shader-draw-form.md §12.4 step 20), as a table's SGPR takes its
+/// (docs/shader-draw-form.md §12.4 step 21), as a table's SGPR takes its
 /// handle's.
 pub fn dispatch_sgprs(
     map: &StageMap,

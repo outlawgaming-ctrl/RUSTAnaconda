@@ -9,7 +9,7 @@
 //! draw dumps). A static sampler takes no SGPR. Two kinds of one SGPR each
 //! are not known; they are kept as [`SourceKind::Unknown`], except that a
 //! compute program's kind 5 row is read as the view heap's base
-//! ([`SourceKind::ViewHeap`], docs/shader-draw-form.md §12.4 step 20).
+//! ([`SourceKind::ViewHeap`], docs/shader-draw-form.md §12.4 step 21).
 //! Every other form is refused by name. The primitive mask is assumed to
 //! be the SGPR after the pixel stage's user SGPRs.
 

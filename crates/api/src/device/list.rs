@@ -1122,7 +1122,7 @@ handler!(
     /// Each heap is one this module made, shader visible, and of a type no
     /// other heap in the call has, as D3D12 requires. The CBV/SRV/UAV
     /// heap's start is kept with the ids: a compute program's view heap
-    /// row holds it (docs/shader-draw-form.md §12.4 step 20).
+    /// row holds it (docs/shader-draw-form.md §12.4 step 21).
     set_descriptor_heaps,
     descriptor_heaps
 );
