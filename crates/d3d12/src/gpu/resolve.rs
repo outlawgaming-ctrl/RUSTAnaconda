@@ -954,9 +954,10 @@ fn heap_refusal(
     }
 }
 
-/// Each of `passed_over` ([`without_unheld`]) as its slot, its span and
-/// whether the title can read its pages: evidence of what those slots
-/// hold, not used to decide (docs/shader-draw-form.md §12.4 step 48).
+/// Each of `passed_over` ([`without_unheld`]) as its slot, its span,
+/// whether the title wrote its V# or the host recorded it, and whether
+/// the title can read its pages: evidence of what those slots hold, not
+/// used to decide (docs/shader-draw-form.md §12.4 step 48).
 fn unheld_said(passed_over: &[SlotBuffer]) -> String {
     let said: Vec<_> = passed_over
         .iter()
@@ -967,8 +968,13 @@ fn unheld_said(passed_over: &[SlotBuffer]) -> String {
             } else {
                 "pages not readable"
             };
+            let source = if b.title_written {
+                "title-written"
+            } else {
+                "host record"
+            };
             format!(
-                "table {} slot {} {at:#x}+{bytes:#x} ({readable})",
+                "table {} slot {} {at:#x}+{bytes:#x} ({source}, {readable})",
                 b.parameter, b.slot
             )
         })
@@ -1549,12 +1555,6 @@ impl Resolve for DrawResolver {
             .stops
             .write(&vec![0; slots])
             .ok_or_else(|| inner.arguments_refused(what, ArgumentsRefusal::StopsRing))?;
-        if !passed_over.is_empty() && inner.said.first_time(Said::UnheldSlots(program)) {
-            eprintln!(
-                "[graphics] resolve: {what}: named slots in no held commit passed over, given no region: {}",
-                unheld_said(&passed_over)
-            );
-        }
         if inner.said.first_time(Said::Made(program)) {
             let more: Vec<_> = given
                 .iter()
@@ -1630,6 +1630,18 @@ impl Resolve for DrawResolver {
         });
         // `dispatch_regions` gives the table's region first, always.
         let (region, memory) = opened.next().ok_or(Unresolved::Memory)?;
+        // Past the last refusal here, and said with the lock let go: the
+        // line walks the title's pages (docs/shader-draw-form.md §12.4
+        // step 48).
+        let say_unheld =
+            !passed_over.is_empty() && inner.said.first_time(Said::UnheldSlots(program));
+        drop(inner);
+        if say_unheld {
+            eprintln!(
+                "[graphics] resolve: {what}: named slots in no held commit passed over, given no region: {}",
+                unheld_said(&passed_over)
+            );
+        }
         Ok(ComputeArguments {
             pipeline,
             region,
