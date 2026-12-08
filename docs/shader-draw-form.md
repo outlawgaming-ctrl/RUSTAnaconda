@@ -2899,3 +2899,32 @@ compute, and drawn from what the waves exported.
    and the whole-read check seen failing when removed), and
    clippy-clean for a Windows target. Not run on Windows CI, WARP or in
    the game.
+19. Built, the argument rule without unknown staleness (after run 228,
+   step 18 follow-up). An indirect argument, compute or mesh, in a
+   buffer a barrier marked is GPU-written only where a writable view
+   read from some dispatch's root table this run overlaps its 12 bytes
+   (`WriteTargets::seen_argument`, which was `compute_argument`);
+   elsewhere it is `Writer::Unseen` and reads as the CPU's whatever
+   staled its buffer. Step 18 still refused it as stale once work whose
+   writes are not known (a mark, a `ComputeDescriptor` refusal, a kind 5
+   program, a table not read, a stopped wave) had staled the buffer, and
+   that cleared only on a closed-to-open barrier; a buffer no such
+   barrier reopens, as a ring of counts the CPU writes each frame, was
+   then stale for good. That flag served only this rule and is removed.
+   A lost barrier call still leaves every marked argument unordered, and
+   an argument a writable view reaches keeps step 18's rule. Mesh
+   arguments, which step 18 left on their buffer's mark, follow the same
+   test. The risk is the one step 18 named for mesh arguments: an
+   argument read before its writer's tables were seen is taken as the
+   CPU's. `Hatch::ComputeIndirectAssumed` and `Hatch::MeshIndirectAssumed`,
+   which count each made indirect dispatch or draw and each 0 read at
+   once, now say they record that risk. A writable view over a whole
+   ring in any table would make every ring argument GPU-written again;
+   a run's log decides it. Proof: compiled and unit tested (an unseen
+   argument is the CPU's after named, unknown, stopped and partial
+   writers and a seen one stays stale, seen failing when the old rule is
+   put back; a replay of an unseen compute and mesh argument past a
+   refused writer is read at once, made and counted, and a 0 counts the
+   empty hatch; the queue finds a mesh argument unseen until a writable
+   view is read), and clippy-clean for a Windows target. Not run on
+   Windows CI, WARP or in the game.
