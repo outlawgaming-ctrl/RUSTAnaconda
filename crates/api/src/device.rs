@@ -447,12 +447,18 @@ fn not_served(
         let line = trace::call_line(frame, KINDS[kind], n, this, &trace::thread(), &words);
         eprintln!("[graphics] {line} not served, callers {}", callers());
         if kind == DEVICE_KIND {
+            // Asked again only here: a logged call, never a served one.
+            let refused = (n == CREATE_BUFFER_VIEW).then(|| {
+                let replays = with_run(view::replays) == Some(true);
+                view::buffer_view_refusal(replays, this as *const Object, args)
+            });
             let line = view::unserved_view_line(
                 n,
                 &args,
                 |id| view::host_resource(id).map(|r| (r.address, r.width())),
                 heap_slot,
                 crate::shaders::title_bytes,
+                refused.as_ref().map(|r| r as &dyn std::fmt::Display),
             );
             if let Some(line) = line {
                 eprintln!("[graphics] frame {frame}: {line}");

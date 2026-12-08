@@ -282,34 +282,110 @@ fn names_callers(served_before: u32, ordered: bool) -> bool {
 /// and every argument passes. The view is made but nothing makes a host
 /// view from its record yet, so it is counted.
 fn counted_in<T>(run: &RunContext, make: impl FnOnce() -> Option<T>) -> Option<T> {
-    run.gpu().filter(|gpu| gpu.replays_lists())?;
+    if !replays(run) {
+        return None;
+    }
     let made = make()?;
     run.hatches.add(Hatch::GraphicsNotServed);
     Some(made)
+}
+
+/// Whether `run`'s GPU replays the lists, so a view made in it is used.
+pub(super) fn replays(run: &RunContext) -> bool {
+    run.gpu().is_some_and(|gpu| gpu.replays_lists())
 }
 
 /// The view the call makes, its record written into the title's
 /// descriptor, or `None` when an argument fails a check. Nothing is
 /// written unless every check passed.
 fn made(this: *const Object, words: Words) -> Option<BufferView> {
-    let [resource, view, descriptor] = [0, 1, 2].map(|i| words[i] as u64);
-    if !is_kind(this.cast(), DEVICE_KIND) {
+    let made = described_view(this, words).ok()?;
+    if bytes_unchecked(&made).is_some() {
         return None;
+    }
+    title_write(words[2] as u64, &made.descriptor()).then_some(made)
+}
+
+/// Why a slot 70 call was not served, as its unserved line names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Refused {
+    /// The run's GPU does not replay lists, or there is no run or GPU.
+    NoReplay,
+    /// `this` is not the device.
+    NotDevice,
+    /// The resource description's bytes are not readable.
+    ResourceDescription,
+    /// The view description's bytes are not readable.
+    ViewDescription,
+    /// The descriptions are not a form `BufferView::checked` takes.
+    Form,
+    /// The view spans more than [`VIEW_BYTES_MAX`] bytes.
+    PastCap,
+    /// The view's bytes are not all readable title memory.
+    NotReadable,
+    /// The descriptor could not be written.
+    Descriptor,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Refused::NoReplay => "lists not replayed",
+            Refused::NotDevice => "not the device",
+            Refused::ResourceDescription => "resource description not readable",
+            Refused::ViewDescription => "view description not readable",
+            Refused::Form => "form not taken",
+            Refused::PastCap => "past the cap",
+            Refused::NotReadable => "bytes not readable",
+            Refused::Descriptor => "descriptor not writable",
+        })
+    }
+}
+
+/// The view a slot 70 call describes, from the device and its two
+/// descriptions alone: nothing about the bytes it views, nothing written.
+fn described_view(this: *const Object, words: Words) -> Result<BufferView, Refused> {
+    let [resource, view] = [0, 1].map(|i| words[i] as u64);
+    if !is_kind(this.cast(), DEVICE_KIND) {
+        return Err(Refused::NotDevice);
     }
     // Each description is copied once, out of place, before it is decoded:
     // no copy through the system (run 233). The page map still allocates
     // once per call, for the one or two pages the descriptions span.
     let mut pages = TitlePages::default();
-    let resource = pages.read::<RESOURCE_DESC_BYTES>(resource)?;
-    let view = pages.read::<VIEW_DESC_BYTES>(view)?;
-    let made = BufferView::checked(&resource, &view)?;
-    // The address must name readable title memory for the whole view, as
-    // it stands. The title may rebase it through a window the host cannot
-    // see; such an address reads as unmapped and the call stays unserved.
-    if made.bytes() > VIEW_BYTES_MAX || !title_readable(made.address, made.bytes()) {
-        return None;
+    let resource = pages
+        .read::<RESOURCE_DESC_BYTES>(resource)
+        .ok_or(Refused::ResourceDescription)?;
+    let view = pages
+        .read::<VIEW_DESC_BYTES>(view)
+        .ok_or(Refused::ViewDescription)?;
+    BufferView::checked(&resource, &view).ok_or(Refused::Form)
+}
+
+/// Why the bytes `made` views were not checked readable, or `None` when
+/// they were. The address must name readable title memory for the whole
+/// view, as it stands. The title may rebase it through a window the host
+/// cannot see; such an address reads as unmapped.
+fn bytes_unchecked(made: &BufferView) -> Option<Refused> {
+    if made.bytes() > VIEW_BYTES_MAX {
+        return Some(Refused::PastCap);
     }
-    title_write(descriptor, &made.descriptor()).then_some(made)
+    (!title_readable(made.address, made.bytes())).then_some(Refused::NotReadable)
+}
+
+/// Why the unserved slot 70 call with `words` was refused in a run that
+/// [`replays`] or not, its checks run again in [`counted_in`]'s and
+/// [`made`]'s order. Only for the log: it costs a served call nothing. A
+/// call that passes every check now names the one check left, the
+/// descriptor's write.
+pub(super) fn buffer_view_refusal(replays: bool, this: *const Object, words: Words) -> Refused {
+    if !replays {
+        return Refused::NoReplay;
+    }
+    match described_view(this, words) {
+        Err(refused) => refused,
+        Ok(made) => bytes_unchecked(&made).unwrap_or(Refused::Descriptor),
+    }
 }
 
 /// The view of `kind` the call makes, its record written into the title's
@@ -466,12 +542,13 @@ fn copy_destinations(heaps: &[HeapSpan], first: u64, count: u64) -> Vec<u64> {
 
 /// Where an unserved view creation's arguments are, by argument word: its
 /// resource object, its counter resource, each descriptor handle with its
-/// role, and the description whose dwords the line holds, with its bytes.
+/// role, and each description whose dwords the line holds, with its bytes
+/// and name.
 struct ViewShape {
     resource: Option<usize>,
     counter: Option<usize>,
     descriptors: &'static [(usize, &'static str)],
-    description: Option<(usize, usize)>,
+    descriptions: &'static [(usize, usize, &'static str)],
 }
 
 /// The argument layout of device method `slot` read as a view creation
@@ -493,13 +570,21 @@ fn view_shape(slot: usize) -> Option<ViewShape> {
         CREATE_BUFFER_VIEW => (None, None, DESCRIPTOR_THIRD),
         _ => return None,
     };
-    // Only slot 19's description: its forms are the ones a run must name.
-    let description = (slot == CREATE_UNORDERED_ACCESS_VIEW).then_some((2, UNORDERED_DESC_BYTES));
+    // The descriptions of the slots whose forms a run must name.
+    let descriptions: &[(usize, usize, &str)] = match slot {
+        18 => &[(1, shader_view::VIEW_DESC_BYTES, "description")],
+        CREATE_UNORDERED_ACCESS_VIEW => &[(2, UNORDERED_DESC_BYTES, "description")],
+        CREATE_BUFFER_VIEW => &[
+            (0, RESOURCE_DESC_BYTES, "resource description"),
+            (1, VIEW_DESC_BYTES, "view description"),
+        ],
+        _ => &[],
+    };
     Some(ViewShape {
         resource,
         counter,
         descriptors,
-        description,
+        descriptions,
     })
 }
 
@@ -507,7 +592,8 @@ fn view_shape(slot: usize) -> Option<ViewShape> {
 /// view creation, from its argument `words` (compute replay plan E): each
 /// resource object with its title address and bytes when `resource` knows
 /// it, and each descriptor handle with its heap and index when `heap`
-/// knows it, and slot 19's description's dwords when `read` reads them.
+/// knows it, the dwords of slot 18's, 19's and 70's descriptions when
+/// `read` reads them, and the check that `refused` the call when known.
 /// `None` for a method not read as one.
 pub(super) fn unserved_view_line(
     slot: usize,
@@ -515,6 +601,7 @@ pub(super) fn unserved_view_line(
     resource: impl Fn(u64) -> Option<(u64, u64)>,
     heap: impl Fn(u64) -> Option<(u64, u64)>,
     read: impl Fn(u64, u64) -> Option<Vec<u8>>,
+    refused: Option<&dyn std::fmt::Display>,
 ) -> Option<String> {
     let shape = view_shape(slot)?;
     let object = |role: &str, at: usize| {
@@ -540,18 +627,21 @@ pub(super) fn unserved_view_line(
             None => format!("{role} {handle:#x}, in no heap made here"),
         }
     }));
-    if let Some((at, bytes)) = shape.description {
+    said.extend(shape.descriptions.iter().map(|&(at, bytes, name)| {
         let pointer = words[at] as u64;
-        said.push(match read(pointer, bytes as u64) {
+        match read(pointer, bytes as u64) {
             Some(bytes) => {
                 let dwords: Vec<u32> = bytes
                     .chunks_exact(4)
                     .map(|d| u32::from_le_bytes([d[0], d[1], d[2], d[3]]))
                     .collect();
-                format!("description {dwords:08x?}")
+                format!("{name} {dwords:08x?}")
             }
-            None => format!("description {pointer:#x}, not readable"),
-        });
+            None => format!("{name} {pointer:#x}, not readable"),
+        }
+    }));
+    if let Some(refused) = refused {
+        said.push(format!("refused: {refused}"));
     }
     Some(format!(
         "view creation by method {slot} not served: {}",
@@ -638,7 +728,8 @@ pub(super) mod tests {
         };
         let description: Vec<u8> = (1..=10u32).flat_map(u32::to_le_bytes).collect();
         let read = |at, len| (at == 0x777 && len == 0x28).then(|| description.clone());
-        let line = |slot, words: &[usize]| unserved_view_line(slot, words, resource, heap, read);
+        let line =
+            |slot, words: &[usize]| unserved_view_line(slot, words, resource, heap, read, None);
         assert_eq!(
             line(19, &[0x50, 0, 0x777, 0x1000 + 0x98 * 32]).unwrap(),
             "view creation by method 19 not served: resource 0x50 at title address \
@@ -652,7 +743,8 @@ pub(super) mod tests {
         assert_eq!(
             line(18, &[0x60, 0x777, 0x9000]).unwrap(),
             "view creation by method 18 not served: resource 0x60, not a resource made here, \
-             descriptor 0x9000, in no heap made here"
+             descriptor 0x9000, in no heap made here, description [00000001, 00000002, \
+             00000003, 00000004, 00000005, 00000006, 00000007, 00000008, 00000009, 0000000a]"
         );
         assert_eq!(
             line(24, &[1, 0x1020, 0x1040, 0]).unwrap(),
@@ -661,7 +753,29 @@ pub(super) mod tests {
         );
         assert_eq!(
             line(CREATE_BUFFER_VIEW, &[0x777, 0x778, 0x1000]).unwrap(),
-            "view creation by method 70 not served: descriptor 0x1000 = heap 0x1000 index 0x0"
+            "view creation by method 70 not served: descriptor 0x1000 = heap 0x1000 index 0x0, \
+             resource description 0x777, not readable, view description 0x778, not readable"
+        );
+        let both = |at, len| Some(vec![at as u8; len as usize]);
+        let refused = Refused::Form;
+        let named = unserved_view_line(
+            CREATE_BUFFER_VIEW,
+            &[0x33, 0x44, 0x1000],
+            resource,
+            heap,
+            both,
+            Some(&refused),
+        )
+        .unwrap();
+        let resource_dwords = vec!["33333333"; RESOURCE_DESC_BYTES / 4].join(", ");
+        let view_dwords = vec!["44444444"; VIEW_DESC_BYTES / 4].join(", ");
+        assert_eq!(
+            named,
+            format!(
+                "view creation by method 70 not served: descriptor 0x1000 = heap 0x1000 index \
+                 0x0, resource description [{resource_dwords}], view description \
+                 [{view_dwords}], refused: form not taken"
+            )
         );
         assert_eq!(
             line(17, &[0x777, 0x1000]).unwrap(),
@@ -771,6 +885,46 @@ pub(super) mod tests {
         assert_ne!(descriptor, [0; DESCRIPTOR_BYTES]);
         assert_eq!(hatches.get(Hatch::GraphicsNotServed), 1);
         assert!(!slot_unserved(d), "served since");
+    }
+
+    #[test]
+    fn each_refused_call_names_the_check_it_failed() {
+        let (on, _) = run(Some(Replays(true)));
+        let (off, _) = run(Some(Replays(false)));
+        let (no_gpu, _) = run(None);
+        let buffer = [0u32; 6];
+        let bytes = address(&buffer) as u64;
+        let (resource, view) = (resource_desc(24), view_desc(6, 0, bytes));
+        let descriptor = [0u8; DESCRIPTOR_BYTES];
+        let (r, v, d) = (at(&resource), at(&view), at(&descriptor));
+        let other_form = view_desc(5, 0, bytes);
+        // Under the first page: not readable title memory off Windows.
+        let low = view_desc(6, 0, 0x100);
+        let wide = resource_desc(VIEW_BYTES_MAX + 4);
+        let past_cap = view_desc((VIEW_BYTES_MAX / 4) as u32 + 1, 0, bytes);
+        let queue = Object::new(&VTABLES[QUEUE_KIND]);
+        let cases: [(&RunContext, *const Object, [usize; 3], Refused); 9] = [
+            (&off, device(), [r, v, d], Refused::NoReplay),
+            (&no_gpu, device(), [r, v, d], Refused::NoReplay),
+            (&on, &queue, [r, v, d], Refused::NotDevice),
+            (&on, device(), [0, v, d], Refused::ResourceDescription),
+            (&on, device(), [r, 0, d], Refused::ViewDescription),
+            (&on, device(), [r, at(&other_form), d], Refused::Form),
+            (
+                &on,
+                device(),
+                [at(&wide), at(&past_cap), d],
+                Refused::PastCap,
+            ),
+            (&on, device(), [r, at(&low), d], Refused::NotReadable),
+            // Every check passes now: only the write is left.
+            (&on, device(), [r, v, d], Refused::Descriptor),
+        ];
+        for (n, (run, this, words, refused)) in cases.into_iter().enumerate() {
+            let got = buffer_view_refusal(replays(run), this, w(words));
+            assert_eq!(got, refused, "case {n}");
+        }
+        assert_eq!(descriptor, [0; DESCRIPTOR_BYTES], "nothing written");
     }
 
     /// Whether a table at descriptor `d` reads its first slot as last
