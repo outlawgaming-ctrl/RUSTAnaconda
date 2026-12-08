@@ -1120,7 +1120,9 @@ fn descriptor_entry(handle: u64) -> Vec<u8> {
 handler!(
     /// Slot 32 (PC slot 28), `SetDescriptorHeaps(u32 count, *const *heap)`.
     /// Each heap is one this module made, shader visible, and of a type no
-    /// other heap in the call has, as D3D12 requires.
+    /// other heap in the call has, as D3D12 requires. The CBV/SRV/UAV
+    /// heap's start is kept with the ids: a compute program's view heap
+    /// row holds it (docs/shader-draw-form.md §12.4 step 21).
     set_descriptor_heaps,
     descriptor_heaps
 );
@@ -1130,6 +1132,7 @@ fn descriptor_heaps(on: bool, this: *const List, words: Words) -> u32 {
     record(on, this, SET_DESCRIPTOR_HEAPS, words, |_| {
         let bytes = counted(count, DESCRIPTOR_HEAPS_MAX as u32, POINTER_BYTES, at)?;
         let mut heaps = [None; DESCRIPTOR_HEAPS_MAX];
+        let mut view_heap = None;
         let mut seen = [false; SHADER_HEAP_TYPES.len()];
         for (entry, heap) in bytes.chunks_exact(POINTER_BYTES).zip(&mut heaps) {
             let id = u64::from_le_bytes(entry.try_into().ok()?);
@@ -1137,7 +1140,8 @@ fn descriptor_heaps(on: bool, this: *const List, words: Words) -> u32 {
                 return None;
             }
             // SAFETY: a heap this module made, alive for the process.
-            let [heap_type, _, flags, _] = unsafe { &*(id as *const Heap) }.desc;
+            let made = unsafe { &*(id as *const Heap) };
+            let [heap_type, _, flags, _] = made.desc;
             if !SHADER_HEAP_TYPES.contains(&heap_type)
                 || flags & SHADER_VISIBLE == 0
                 || seen[heap_type as usize]
@@ -1146,8 +1150,14 @@ fn descriptor_heaps(on: bool, this: *const List, words: Words) -> u32 {
             }
             seen[heap_type as usize] = true;
             *heap = Some(id);
+            if heap_type == SHADER_HEAP_TYPES[0] {
+                view_heap = Some(made.start);
+            }
         }
-        Some(Command::DescriptorHeaps(heaps))
+        Some(Command::DescriptorHeaps {
+            ids: heaps,
+            view_heap,
+        })
     })
 }
 
@@ -1883,6 +1893,7 @@ mod tests {
             program: 3,
             form: anaconda_memory::list::ComputeForm::GroupShared,
             writes: anaconda_memory::list::ProgramWrites::Unknown,
+            view_heap: false,
         };
         let [numbered, unread] = [Some(program), None].map(|program| Pipeline {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
@@ -2163,14 +2174,20 @@ mod tests {
         assert!(commands(l).is_empty());
     }
 
-    /// A heap as the creator makes it, of `heap_type` with `flags`.
+    /// A heap as the creator makes it, of `heap_type` with `flags`,
+    /// starting at a made-up address its type gives.
     fn heap(heap_type: u32, flags: u32) -> usize {
         let heap = Box::leak(Box::new(Heap {
             object: Object::new(&VTABLES[HEAP_KIND]),
             desc: [heap_type, 1, flags, 0],
-            start: 0,
+            start: heap_start(heap_type),
         }));
         address(heap)
+    }
+
+    /// The start [`heap`] gives a heap of `heap_type`.
+    fn heap_start(heap_type: u32) -> u64 {
+        0x7000_0000 + u64::from(heap_type) * 0x1000
     }
 
     #[test]
@@ -2180,11 +2197,28 @@ mod tests {
         let both = [views, samplers];
         assert_eq!(descriptor_heaps(true, l, w(&[2, address(&both)])), S_OK);
         assert_eq!(descriptor_heaps(true, l, w(&[1, address(&both)])), S_OK);
+        // The sampler heap alone binds no view heap.
+        let samplers_only = [samplers];
+        assert_eq!(
+            descriptor_heaps(true, l, w(&[1, address(&samplers_only)])),
+            S_OK
+        );
+        let view_heap = Some(heap_start(SHADER_HEAP_TYPES[0]));
         assert_eq!(
             commands(l),
             [
-                Command::DescriptorHeaps([Some(views as u64), Some(samplers as u64)]),
-                Command::DescriptorHeaps([Some(views as u64), None]),
+                Command::DescriptorHeaps {
+                    ids: [Some(views as u64), Some(samplers as u64)],
+                    view_heap,
+                },
+                Command::DescriptorHeaps {
+                    ids: [Some(views as u64), None],
+                    view_heap,
+                },
+                Command::DescriptorHeaps {
+                    ids: [Some(samplers as u64), None],
+                    view_heap: None,
+                },
             ]
         );
     }

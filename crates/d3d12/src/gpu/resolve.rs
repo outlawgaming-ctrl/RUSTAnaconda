@@ -1156,9 +1156,16 @@ impl Resolve for DrawResolver {
                 }
                 Unresolved::LaunchSgprs
             })?;
-        let (sgprs, _) = dispatch_sgprs(launch, dispatch).inspect_err(|_| {
+        let (sgprs, _) = dispatch_sgprs(launch, dispatch).inspect_err(|why| {
             // Keyed on the program, so another dispatch's keys log no more.
-            if self.inner.lock().unwrap().said.first_time(Said::LaunchSgprs(program)) {
+            let mut inner = self.inner.lock().unwrap();
+            if *why == Unresolved::ViewHeapUnbound {
+                if inner.said.first_time(Said::ViewHeapUnbound(program)) {
+                    eprintln!(
+                        "[graphics] resolve: compute program {program}: launch {launch:?} names the view heap and no CBV/SRV/UAV heap is bound (slot 32)"
+                    );
+                }
+            } else if inner.said.first_time(Said::LaunchSgprs(program)) {
                 eprintln!(
                     "[graphics] resolve: compute program {program}: launch {launch:?} not filled from constants {:?} and tables {:?}",
                     dispatch.constants.keys().collect::<Vec<_>>(),

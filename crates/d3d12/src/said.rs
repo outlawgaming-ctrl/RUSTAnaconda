@@ -108,6 +108,10 @@ pub enum Said {
     /// A compute program whose launch SGPRs a dispatch could not fill:
     /// its first such dispatch only, as for a descriptor.
     LaunchSgprs(usize),
+    /// A compute program whose launch names the view heap's base and a
+    /// dispatch of it had no view heap bound: its first such dispatch
+    /// only.
+    ViewHeapUnbound(usize),
     /// A description whose second memory region was not given: its first
     /// table handle only.
     SecondRegion(usize),
@@ -126,6 +130,7 @@ impl fmt::Display for Said {
             Said::Made(program) => write!(f, "made {}", Subject::Program(*program)),
             Said::GroupSgpr(program) => write!(f, "group SGPR {program}"),
             Said::LaunchSgprs(program) => write!(f, "launch SGPRs {program}"),
+            Said::ViewHeapUnbound(program) => write!(f, "view heap unbound {program}"),
             Said::SecondRegion(description) => write!(f, "second region {description}"),
             Said::Memory(program, why) => {
                 write!(f, "{}: memory: {why}", Subject::Program(*program))
@@ -189,6 +194,7 @@ mod tests {
         assert!(said.first_time(Said::Made(3)));
         assert!(!said.first_time(Said::Made(3)), "said once only");
         assert!(said.first_time(Said::LaunchSgprs(3)), "its own key");
+        assert!(said.first_time(Said::ViewHeapUnbound(3)), "its own key");
     }
 
     #[test]

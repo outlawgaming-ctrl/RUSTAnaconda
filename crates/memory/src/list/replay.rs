@@ -286,6 +286,11 @@ pub enum Unresolved {
     /// root view, or name an SGPR not filled yet
     /// (`list::resolve::launch_sgprs`).
     LaunchSgprs,
+    /// A compute program's launch names the view heap's base (a kind 5
+    /// row) and the list binds no CBV/SRV/UAV heap (slot 32): its SGPR has
+    /// no value (`list::resolve::dispatch_sgprs`, docs/shader-draw-form.md
+    /// §12.4 step 21).
+    ViewHeapUnbound,
     /// The root view's address is in no tracked region of title memory,
     /// or its region could not be opened (logged), or holds 2^32 dwords or
     /// more; or the low half of the draw's table handle, which is all its
@@ -398,6 +403,7 @@ impl Unresolved {
         Unresolved::Barrier,
         Unresolved::TargetFormat,
         Unresolved::LaunchSgprs,
+        Unresolved::ViewHeapUnbound,
         Unresolved::Memory,
         Unresolved::VertexBuffer,
         Unresolved::LayoutChanged,
@@ -776,6 +782,10 @@ pub struct ComputeDispatch<'a> {
     /// ([`super::resolve::dispatch_buffers`]). Borrowed from the
     /// recording: most dispatches handed over are refused.
     pub tables_read: &'a [TableRead],
+    /// The start of the CBV/SRV/UAV heap the list bound (slot 32), `None`
+    /// when it bound none: what a kind 5 launch row takes
+    /// (docs/shader-draw-form.md §12.4 step 21).
+    pub view_heap: Option<u64>,
 }
 
 /// The index buffer of an indexed [`Draw`] and where its indices start.
@@ -1752,6 +1762,7 @@ fn decode_dispatch<'a>(
         constants,
         groups,
         tables_read: recording.dispatch_tables(index).unwrap_or_default(),
+        view_heap: bound.view_heap,
     })
 }
 
@@ -1787,10 +1798,12 @@ fn refuse_dispatch(
 /// (docs/shader-draw-form.md §12.4 step 18): unknown after a mark, when a
 /// slot it names holds no host record ([`Unresolved::ComputeDescriptor`]),
 /// under no program or one whose writes are not named by its tables
-/// ([`ProgramWrites::Unknown`]), or when a table bound for it was not read
-/// or its writes there are not known ([`TableRead::writes`]); else the
-/// buffers its tables' writable views overlap, in part for a program the
-/// owner named a partial writer ([`ProgramWrites::Partly`]).
+/// ([`ProgramWrites::Unknown`]), under one whose launch names the view
+/// heap when none is bound, or when a table bound for it (the view heap's
+/// first records among them, §12.4 step 21) was not read or its writes
+/// there are not known ([`TableRead::writes`]); else the buffers its
+/// tables' writable views overlap, in part for a program the owner named
+/// a partial writer ([`ProgramWrites::Partly`]).
 fn refused_writes(
     (recording, index): (&Recording, usize),
     bound: &Bound,
@@ -1800,9 +1813,15 @@ fn refused_writes(
     let Some(compute) = bound.compute.filter(|_| !unknown) else {
         return Writes::Unknown;
     };
+    // Its heap SGPR holds nothing a host read names.
+    if compute.view_heap && bound.view_heap.is_none() {
+        return Writes::Unknown;
+    }
+    let heap_read = super::table::view_heap_read(bound).is_some();
+    let wanted = bound.compute_tables.len() + usize::from(heap_read);
     let tables = recording.dispatch_tables(index);
     let named = tables.and_then(|tables| {
-        let read_whole = tables.len() == bound.compute_tables.len();
+        let read_whole = tables.len() == wanted;
         let writes = tables.iter().map(|table| table.writes.as_deref());
         let writes: Option<Vec<&[u64]>> = writes.collect();
         writes.filter(|_| read_whole).map(|writes| writes.concat())
@@ -2357,6 +2376,7 @@ mod tests {
     use super::super::barrier::tests::record;
     use super::super::fixtures::{compute, indexed, le};
     use super::super::resolve::dispatch_sgprs;
+    use super::super::table::VIEW_HEAP_INDEX;
     use super::super::target::fixture::{
         depth_desc, entry, render_target_desc, texture_desc, COLOR_FORMAT, DEPTH_FORMAT,
     };
@@ -3751,6 +3771,7 @@ mod tests {
             program,
             form,
             writes: ProgramWrites::Unknown,
+            view_heap: false,
         })
     }
 
@@ -3782,6 +3803,7 @@ mod tests {
             constants: BTreeMap::from([(1, vec![7, 0x10])]),
             groups: [3, 1, 1],
             tables_read: &[],
+            view_heap: None,
         };
         // A host that makes none refuses it as `Compute`, and is shown it.
         let mut host = Fake::default();
@@ -5166,6 +5188,7 @@ mod tests {
             program: 1,
             form,
             writes,
+            view_heap: false,
         })
     }
 
@@ -5235,6 +5258,76 @@ mod tests {
         assert!(host.reads.is_empty(), "two tables bound, one read");
         assert!(host.staled.is_empty());
         assert_eq!(host.every_open, unknown_writer);
+    }
+
+    /// The view heap's start in [`written_through_heap`].
+    const HEAP_START: u64 = 0x7000_0000;
+
+    /// [`written_through_tables`] for a writer whose launch names the view
+    /// heap, with the heap bound when `heap_bound`, its table read as
+    /// naming no buffer, and the heap's first records read as `heap`
+    /// (none kept when `None`).
+    fn written_through_heap(heap_bound: bool, heap: Option<Option<Vec<u64>>>) -> Recording {
+        let read = |index, handle, writes| super::super::table::TableRead {
+            index,
+            handle,
+            descriptors: None,
+            writes,
+        };
+        let mut r = Recording::new();
+        r.push(Command::DescriptorHeaps {
+            ids: [Some(1), None],
+            view_heap: heap_bound.then_some(HEAP_START),
+        });
+        r.push(Command::ComputePipeline(super::super::ComputePipeline {
+            program: 1,
+            form: ComputeForm::Undescribed,
+            writes: ProgramWrites::Named,
+            view_heap: true,
+        }));
+        r.push(Command::ComputeRootTable {
+            index: 0,
+            handle: 0xabc0,
+        });
+        let open = [COMPUTE_BUFFER, OTHER_BUFFER].map(|b| access(b, 0, 0x10));
+        push_buffer_barrier(&mut r, &open);
+        let dispatch = r.commands().len();
+        r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        let closed = [COMPUTE_BUFFER, OTHER_BUFFER].map(|b| access(b, 0x10, 0x200));
+        push_buffer_barrier(&mut r, &closed);
+        r.push(compute(2));
+        push_compute_indirect(&mut r, Writer::Barrier);
+        let mut reads = vec![read(0, 0xabc0, Some(Vec::new()))];
+        reads.extend(heap.map(|writes| read(VIEW_HEAP_INDEX, HEAP_START, writes)));
+        r.set_dispatch_tables(vec![(dispatch, reads)]);
+        r
+    }
+
+    #[test]
+    fn a_refused_view_heap_writer_stales_only_what_its_heap_records_name() {
+        let why = Some(Unresolved::ComputeUndescribed);
+        let r = written_through_heap(true, Some(Some(vec![OTHER_BUFFER])));
+        let mut host = making([3, 1, 1]);
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(host.reads, [(COMPUTE_AT, true)]);
+        assert_eq!(executed.dispatches_made, 1);
+        assert_eq!(host.staled, [(OTHER_BUFFER, Some(1), why)]);
+        // Unknown, so every open buffer is staled: a heap record not known, the heap's
+        // records not read, or no heap bound for its SGPR.
+        let unknown = [
+            (true, Some(None)),
+            (true, None),
+            (false, Some(Some(vec![OTHER_BUFFER]))),
+            (false, None),
+        ];
+        for (heap_bound, heap) in unknown {
+            let r = written_through_heap(heap_bound, heap.clone());
+            let mut host = making([3, 1, 1]);
+            replay(&[&r], &mut host);
+            assert!(host.reads.is_empty(), "{heap_bound} {heap:?}");
+            assert!(host.staled.is_empty(), "{heap_bound} {heap:?}");
+            assert_eq!(host.every_open, [(Some(1), Unresolved::ComputeUndescribed)]);
+        }
     }
 
     #[test]

@@ -7,9 +7,11 @@
 //! 8 to 15 and the first SGPR in bits 0 to 7 (static 104: read for the
 //! structure in every title shader, inferred for the meaning from the
 //! draw dumps). A static sampler takes no SGPR. Two kinds of one SGPR each
-//! are not known; they are kept as [`SourceKind::Unknown`]. Every other
-//! form is refused by name. The primitive mask is assumed to be the SGPR
-//! after the pixel stage's user SGPRs.
+//! are not known; they are kept as [`SourceKind::Unknown`], except that a
+//! compute program's kind 5 row is read as the view heap's base
+//! ([`SourceKind::ViewHeap`], docs/shader-draw-form.md §12.4 step 21).
+//! Every other form is refused by name. The primitive mask is assumed to
+//! be the SGPR after the pixel stage's user SGPRs.
 
 use std::fmt;
 
@@ -38,7 +40,10 @@ const KIND_VIEW: u32 = 1;
 const KIND_TABLE: u32 = 3;
 const KIND_STATIC_SAMPLER: u32 = 4;
 /// The two kinds of one SGPR each whose contents are not known.
-const KINDS_UNKNOWN: [u32; 2] = [5, 6];
+const KINDS_UNKNOWN: [u32; 2] = [KIND_VIEW_HEAP, 6];
+/// The kind a compute program's view heap base row has: one of
+/// [`KINDS_UNKNOWN`] for a graphics stage.
+const KIND_VIEW_HEAP: u32 = 5;
 
 /// Where a row keeps each field.
 const KIND_AT: usize = 0;
@@ -71,6 +76,12 @@ pub enum SourceKind {
     View { parameter: u8 },
     /// The parameter's descriptor table, in one SGPR.
     Table { parameter: u8 },
+    /// The bound shader-visible view heap's base, in one SGPR: a compute
+    /// program's kind 5 row ([`compute_stage`]). Taken from the code of
+    /// the programs whose writes it bounds: they load buffer descriptors
+    /// at offsets from it, as from a table (inferred, not read from a
+    /// source).
+    ViewHeap,
     /// A row kind whose contents are not known, in one SGPR.
     Unknown { kind: u8 },
 }
@@ -81,7 +92,9 @@ impl SourceKind {
         match self {
             SourceKind::Constants { count, .. } => count,
             SourceKind::View { .. } => VIEW_SGPRS as u8,
-            SourceKind::Table { .. } | SourceKind::Unknown { .. } => ONE_SGPR as u8,
+            SourceKind::Table { .. } | SourceKind::ViewHeap | SourceKind::Unknown { .. } => {
+                ONE_SGPR as u8
+            }
         }
     }
 }
@@ -116,6 +129,7 @@ impl fmt::Display for Source {
             }
             SourceKind::View { parameter } => write!(f, " from root view {parameter}"),
             SourceKind::Table { parameter } => write!(f, " from root table {parameter}"),
+            SourceKind::ViewHeap => write!(f, " from the view heap"),
             SourceKind::Unknown { kind } => write!(f, " from row kind {kind}"),
         }
     }
@@ -216,12 +230,23 @@ pub fn stage(user_sgprs: u16, rows: &[[u32; ROW_DWORDS]]) -> Result<StageMap, La
 }
 
 /// [`stage`] for a compute program, whose rows start at
-/// [`FIRST_COMPUTE_SGPR`].
+/// [`FIRST_COMPUTE_SGPR`] and whose kind 5 row is the view heap's base
+/// ([`SourceKind::ViewHeap`]).
 pub fn compute_stage(
     user_sgprs: u16,
     rows: &[[u32; ROW_DWORDS]],
 ) -> Result<StageMap, LaunchRefusal> {
-    stage_from(FIRST_COMPUTE_SGPR, user_sgprs, rows)
+    let mut map = stage_from(FIRST_COMPUTE_SGPR, user_sgprs, rows)?;
+    for source in &mut map.sources {
+        if source.kind
+            == (SourceKind::Unknown {
+                kind: KIND_VIEW_HEAP as u8,
+            })
+        {
+            source.kind = SourceKind::ViewHeap;
+        }
+    }
+    Ok(map)
 }
 
 /// [`stage`] with rows refused below `lowest`.
@@ -649,8 +674,14 @@ mod tests {
                         count: 2
                     }
                 ),
-                at(7, SourceKind::Unknown { kind: 5 }),
+                at(7, SourceKind::ViewHeap),
             ]
+        );
+        assert_eq!(map.sources[2].to_string(), "s7 from the view heap");
+        // A graphics stage's kind 5 row stays a kind not known.
+        assert_eq!(
+            stage(9, &[unknown(5, 8)]).unwrap().sources,
+            [at(8, SourceKind::Unknown { kind: 5 })]
         );
         // With a kind 6 row last, kind 5 is the SGPR before it.
         let mut with_six = rows.clone();
@@ -659,7 +690,8 @@ mod tests {
         with_six.push(unknown(6, 8));
         let map = compute_stage(9, &with_six).unwrap();
         assert_eq!(map.sources.len(), 4);
-        assert_eq!(map.sources[2], at(7, SourceKind::Unknown { kind: 5 }));
+        assert_eq!(map.sources[2], at(7, SourceKind::ViewHeap));
+        assert_eq!(map.sources[3], at(8, SourceKind::Unknown { kind: 6 }));
         assert_eq!(
             table_slots(&rows).unwrap(),
             [(0, 0), (0, 1), (0, 2), (0, 3), (0, 4)]

@@ -31,11 +31,19 @@
 //! (docs/shader-draw-form.md §12.4 step 18). Each writable record read is
 //! kept in [`WriteTargets`] for the run: an indirect argument no such
 //! view overlaps is read as the CPU's.
+//!
+//! A dispatch whose program's launch names the view heap's base (a kind 5
+//! row) has the bound view heap's first records read the same way, as one
+//! more table at [`VIEW_HEAP_INDEX`] ([`dispatch_tables`]): what it may
+//! write through them is named as a table's is (docs/shader-draw-form.md
+//! §12.4 step 21).
 
 use super::indirect::{Argument, Writer};
 use super::replay::{may_be_shown, FirstDispatches, FirstMeshIndirects};
 use super::view::{BufferView, DESCRIPTOR_BYTES};
-use super::{u32_at, Bound, Command, ComputeForm, Recording, MESH_ARGUMENT_BYTES, WORD_BYTES};
+use super::{
+    u32_at, Bound, Command, ComputeForm, ProgramWrites, Recording, MESH_ARGUMENT_BYTES, WORD_BYTES,
+};
 use anaconda_wave::memory::scalar_descriptor;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -47,6 +55,39 @@ pub const DESCRIPTORS_READ: usize = 8;
 
 /// The bytes read of each table.
 pub const TABLE_READ_BYTES: u64 = (DESCRIPTORS_READ * DESCRIPTOR_BYTES) as u64;
+
+/// The root parameter index the view heap's read is kept under among a
+/// dispatch's table reads: past every root parameter D3D12 has, so no
+/// slot a program's rows name finds it.
+pub const VIEW_HEAP_INDEX: u32 = u32::MAX;
+
+/// The tables the queue reads for a dispatch with the state `bound`
+/// holds, by root parameter index: its compute root tables, and the
+/// bound view heap's start at [`VIEW_HEAP_INDEX`] when
+/// [`view_heap_read`] gives one.
+// shortcut: only the heap's first records are read, as a table's; read the
+// records a program reaches when one loads past them at fixed offsets.
+pub fn dispatch_tables(bound: &Bound) -> BTreeMap<u32, u64> {
+    let mut tables = bound.compute_tables.clone();
+    if let Some(start) = view_heap_read(bound) {
+        tables.insert(VIEW_HEAP_INDEX, start);
+    }
+    tables
+}
+
+/// The bound view heap's start, when the queue reads its first records
+/// for a dispatch with the state `bound` holds: its program's launch
+/// names the heap ([`super::ComputePipeline::view_heap`]) and its writes
+/// may be named by them. A program whose writes are not known gets no
+/// heap read: it could name nothing, and the heap's first records are
+/// not records it is shown to use, so their writable views are kept out
+/// of [`WriteTargets`].
+pub fn view_heap_read(bound: &Bound) -> Option<u64> {
+    let names_heap = bound
+        .compute
+        .is_some_and(|c| c.view_heap && c.writes != ProgramWrites::Unknown);
+    bound.view_heap.filter(|_| names_heap)
+}
 
 /// Dwords of a buffer descriptor (V#), at the start of a descriptor.
 const V_DWORDS: usize = 4;
@@ -456,7 +497,11 @@ fn written_through(descriptors: &[ReadDescriptor], targets: &WriteTargets) -> Ve
 
 impl fmt::Display for TableRead {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} at {:#x}: ", self.index, self.handle)?;
+        if self.index == VIEW_HEAP_INDEX {
+            write!(f, "view heap at {:#x}: ", self.handle)?;
+        } else {
+            write!(f, "{} at {:#x}: ", self.index, self.handle)?;
+        }
         match &self.descriptors {
             None => write!(f, "unread"),
             Some(descriptors) => {
@@ -634,15 +679,15 @@ impl WantedTables {
                 index,
                 program,
                 root_signature: bound.compute_root_signature,
-                tables: bound.compute_tables.clone(),
+                tables: dispatch_tables(bound),
                 indirect,
             });
         }
         let waves = bound.compute.is_some_and(|c| c.form == ComputeForm::Waves);
         if waves && may_be_made {
-            self.made.push((index, bound.compute_tables.clone()));
+            self.made.push((index, dispatch_tables(bound)));
         } else if !marked {
-            self.writers.push((index, bound.compute_tables.clone()));
+            self.writers.push((index, dispatch_tables(bound)));
         }
     }
 }
@@ -972,6 +1017,7 @@ mod tests {
                 program: 3,
                 form,
                 writes: crate::list::ProgramWrites::Named,
+                view_heap: false,
             })
         };
         let table = Command::ComputeRootTable {
@@ -994,6 +1040,65 @@ mod tests {
         let tables = BTreeMap::from([(0, 0x100)]);
         assert_eq!(wanted.made, [(4, tables.clone())]);
         assert_eq!(wanted.writers, [(2, tables.clone()), (5, tables)]);
+    }
+
+    #[test]
+    fn a_view_heap_program_has_the_bound_heap_read_as_one_more_table() {
+        use crate::list::{ComputeForm, ComputePipeline};
+        const HEAP_START: u64 = 0x7000_0000;
+        let under_writing = |writes, view_heap| {
+            Command::ComputePipeline(ComputePipeline {
+                program: 3,
+                form: ComputeForm::Undescribed,
+                writes,
+                view_heap,
+            })
+        };
+        let under = |view_heap| under_writing(ProgramWrites::Named, view_heap);
+        let heaps = |view_heap| Command::DescriptorHeaps {
+            ids: [Some(1), None],
+            view_heap,
+        };
+        let table = Command::ComputeRootTable {
+            index: 0,
+            handle: 0x100,
+        };
+        let direct = Command::Dispatch { x: 1, y: 1, z: 1 };
+        let r = recorded(&[
+            under(true),
+            table,
+            direct, // 2: no heap bound
+            heaps(Some(HEAP_START)),
+            direct, // 4: the heap read too
+            under(false),
+            direct, // 6: a program that does not name it
+            under_writing(ProgramWrites::Unknown, true),
+            direct, // 8: its writes cannot be named by the heap's records
+        ]);
+        let (first, meshes) = (&mut FirstDispatches::new(), &mut FirstMeshIndirects::new());
+        let wanted = wanted_tables(&r, first, meshes);
+        let tables = BTreeMap::from([(0, 0x100)]);
+        let with_heap = BTreeMap::from([(0, 0x100), (VIEW_HEAP_INDEX, HEAP_START)]);
+        assert_eq!(
+            wanted.writers,
+            [
+                (2, tables.clone()),
+                (4, with_heap.clone()),
+                (6, tables.clone()),
+                (8, tables)
+            ]
+        );
+        assert_eq!(wanted.logged[0].tables, BTreeMap::from([(0, 0x100)]));
+        // The heap's read says it is the heap's.
+        let read = TableRead::of(
+            VIEW_HEAP_INDEX,
+            HEAP_START,
+            None,
+            &WriteTargets::new(),
+            false,
+        );
+        assert_eq!(read.to_string(), "view heap at 0x70000000: unread");
+        assert_eq!(read.writes, None, "unread: its writes are not known");
     }
 
     /// A recording of `commands`.
@@ -1160,6 +1265,7 @@ mod tests {
             program: 3,
             form: ComputeForm::Waves,
             writes: crate::list::ProgramWrites::Unknown,
+            view_heap: false,
         });
         let compute_table = Command::ComputeRootTable {
             index: 0,
@@ -1198,6 +1304,7 @@ mod tests {
                 program: 3,
                 form,
                 writes: crate::list::ProgramWrites::Unknown,
+                view_heap: false,
             })
         };
         let table = Command::ComputeRootTable {
@@ -1239,6 +1346,7 @@ mod tests {
             program: 3,
             form: ComputeForm::Waves,
             writes: crate::list::ProgramWrites::Unknown,
+            view_heap: false,
         });
         let indirect = Command::DispatchIndirect {
             arguments: 0x50,
