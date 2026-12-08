@@ -1322,8 +1322,11 @@ impl Resolve for DrawResolver {
         // dispatch of 0 groups runs no pass but still gets a buffer, as a
         // buffer of 0 bytes cannot be made.
         let pass = groups.clamp(1, COMPUTE_GROUPS_PER_PASS);
-        let bytes =
-            compute_waves_bytes(pass.into(), facts.wave_dwords).ok_or(Unresolved::Arguments)?;
+        // Each group's waves have a state each (§12.4 step 35).
+        let waves = u64::from(pass)
+            .checked_mul(facts.waves_a_group as u64)
+            .ok_or(Unresolved::Arguments)?;
+        let bytes = compute_waves_bytes(waves, facts.wave_dwords).ok_or(Unresolved::Arguments)?;
         let waves = self.waves(&mut inner, bytes)?;
         let mut passes = Vec::new();
         for (first, groups) in compute_passes(groups) {

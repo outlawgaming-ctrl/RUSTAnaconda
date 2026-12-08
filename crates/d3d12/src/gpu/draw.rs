@@ -677,6 +677,8 @@ pub struct ComputeFacts {
     pub surveyed: OnceLock<Vec<(u8, u16)>>,
     /// Dwords of one wave's state.
     pub wave_dwords: usize,
+    /// The waves of a group, each with its own state (§12.4 step 35).
+    pub waves_a_group: usize,
     /// What each slot of the entry's `stops` buffer counts, as a draw's
     /// vertex names are kept; the second list is empty.
     pub stop_names: Arc<[Vec<String>; 2]>,
@@ -891,6 +893,7 @@ impl DrawPipelines {
                         program: entry.program,
                         surveyed: OnceLock::new(),
                         wave_dwords: entry.wave_dwords,
+                        waves_a_group: entry.waves_a_group,
                         stop_names: Arc::new([entry.stop_names, Vec::new()]),
                     };
                     Computed::Entry(entry.hlsl, Arc::new(facts))

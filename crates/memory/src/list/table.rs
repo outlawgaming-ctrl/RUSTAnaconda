@@ -1181,6 +1181,7 @@ mod tests {
                 write_slots: crate::list::ALL_WRITE_SLOTS,
                 depth_assumed: false,
                 past_bound_zero: false,
+                lds_assumed: false,
             })
         };
         let table = Command::ComputeRootTable {
@@ -1218,6 +1219,7 @@ mod tests {
                 write_slots: crate::list::ALL_WRITE_SLOTS,
                 depth_assumed: false,
                 past_bound_zero: false,
+                lds_assumed: false,
             })
         };
         let under = |view_heap| under_writing(ProgramWrites::Named, view_heap);
@@ -1442,6 +1444,7 @@ mod tests {
             write_slots: Default::default(),
             depth_assumed: false,
             past_bound_zero: false,
+            lds_assumed: false,
         });
         let compute_table = Command::ComputeRootTable {
             index: 0,
@@ -1484,6 +1487,7 @@ mod tests {
                 write_slots: Default::default(),
                 depth_assumed: false,
                 past_bound_zero: false,
+                lds_assumed: false,
             })
         };
         let table = Command::ComputeRootTable {
@@ -1529,6 +1533,7 @@ mod tests {
             write_slots: Default::default(),
             depth_assumed: false,
             past_bound_zero: false,
+            lds_assumed: false,
         });
         let indirect = Command::DispatchIndirect {
             arguments: 0x50,

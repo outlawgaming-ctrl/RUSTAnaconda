@@ -374,16 +374,18 @@ pub enum Hatch {
     /// replayed and its image bound to the compute entry
     /// (docs/shader-draw-form.md §12.4 step 24).
     DepthPyramidAssumed,
-    /// A dispatch refused only because its program is group shared (its
-    /// waves share LDS), of a program the owner names in
+    /// A dispatch refused only because its program is group shared (since
+    /// §12.4 step 35, only a group of more waves than a compute entry runs
+    /// together), of a program the owner names in
     /// `ANACONDA_PARTIAL_WRITERS`, whose writes are not known (its tables
     /// not read whole, a descriptor the host did not write, the view heap,
     /// or code writes its tables do not name): taken to have written
     /// nothing, so it stales no buffer and later readers take the bytes
     /// the made work left (docs/shader-draw-form.md §12.4 step 28). The
     /// risk is wrong counts or lists, so missing or extra draws, not a
-    /// fault. Counted once per skipped dispatch. Removed with the switch by
-    /// the group form, compute replay plan step C8 (LDS replay).
+    /// fault. Counted once per skipped dispatch. Removed with the switch in
+    /// the step after a run shows it at 0 with the group form (§12.4 step
+    /// 35).
     GroupSharedPassSkipped,
     /// A made compute dispatch whose program loads scalars through a
     /// descriptor, whose dwords wholly past the bound read 0
@@ -396,13 +398,21 @@ pub enum Hatch {
     /// when a hardware test of the console, or its own guide, settles the
     /// value.
     ScalarLoadPastBoundZero,
+    /// A made compute dispatch whose program runs LDS instructions on an
+    /// LDS of the assumed size, 32 KiB, the most a D3D compute shader may
+    /// declare (docs/shader-draw-form.md §12.4 step 35): no container
+    /// field giving a program's own size is known yet. Exact for a
+    /// program that stays within its own allocation, not known otherwise.
+    /// Counted once per made dispatch of such a program. Removed when the
+    /// size is read from the container (step 35's evidence step, L0).
+    LdsSizeAssumed,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 49] = [
+    pub const ALL: [Hatch; 50] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -452,6 +462,7 @@ impl Hatch {
         Hatch::DepthPyramidAssumed,
         Hatch::GroupSharedPassSkipped,
         Hatch::ScalarLoadPastBoundZero,
+        Hatch::LdsSizeAssumed,
     ];
 
     /// The hatch's position in [`Self::ALL`].

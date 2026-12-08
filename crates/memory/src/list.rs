@@ -220,6 +220,10 @@ pub struct ComputePipeline {
     /// dispatch of it counts `Hatch::ScalarLoadPastBoundZero` (§12.4 step
     /// 32).
     pub past_bound_zero: bool,
+    /// Whether its entry runs LDS instructions on an LDS of the assumed
+    /// size (`anaconda_shader::ComputeEntry::lds_assumed`): each made
+    /// dispatch of it counts `Hatch::LdsSizeAssumed` (§12.4 step 35).
+    pub lds_assumed: bool,
 }
 
 impl ComputePipeline {
@@ -1305,6 +1309,7 @@ mod fixtures {
             write_slots: Default::default(),
             depth_assumed: false,
             past_bound_zero: false,
+            lds_assumed: false,
         })
     }
 

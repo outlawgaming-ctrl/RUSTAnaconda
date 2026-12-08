@@ -365,7 +365,8 @@ pub struct MeshPipeline<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComputeProgram {
     /// The compute entry's HLSL (`anaconda_shader::Lowered::compute_waves`),
-    /// thread `x` of a pass running group `first + x`, one wave a group.
+    /// thread `x` of a pass running group `first + x`, its waves one after
+    /// another.
     pub hlsl: String,
     /// Which root arguments fill the launch SGPRs; the group's number goes
     /// in `s[launch.user_sgprs]`.
@@ -381,6 +382,9 @@ pub struct ComputeProgram {
     pub program: Vec<u32>,
     /// Dwords of one wave's state in the `waves` buffer.
     pub wave_dwords: usize,
+    /// The waves of a group: a pass of `n` groups needs `n` times as many
+    /// states (docs/shader-draw-form.md §12.4 step 35).
+    pub waves_a_group: usize,
     /// What each slot of the entry's `stops` buffer counts, one name a
     /// slot (`anaconda_shader::draw_stop_names`).
     pub stop_names: Vec<String>,

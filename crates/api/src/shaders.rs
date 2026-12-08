@@ -1170,6 +1170,7 @@ impl Descriptions for Described {
             table_slots: entry.table_slots,
             program: entry.program,
             wave_dwords: entry.wave_dwords,
+            waves_a_group: entry.waves_a_group,
             stop_names: entry.stop_names,
         })
     }
@@ -1545,8 +1546,9 @@ static COMPUTE_TALLY: Mutex<ComputeTally> = Mutex::new(ComputeTally::new());
 /// rows are logged too (plan D). The pipeline returned says too what a
 /// refused dispatch of it may write ([`program_writes`],
 /// docs/shader-draw-form.md §12.4 step 18), and whether its entry
-/// gathers from an assumed depth pyramid (§12.4 step 24) or reads 0 for a
-/// scalar dword past its bound (§12.4 step 32).
+/// gathers from an assumed depth pyramid (§12.4 step 24), reads 0 for a
+/// scalar dword past its bound (§12.4 step 32) or runs on an LDS of the
+/// assumed size (§12.4 step 35).
 fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputePipeline, Vec<String>) {
     first_seen_unlocked(&COMPUTE_FORMS, program, |&program| {
         let entry = compute_entry(code);
@@ -1554,6 +1556,7 @@ fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputePipeline, Vec<
         // Read before the entry moves into the host's keeping.
         let depth_assumed = entry.as_ref().is_ok_and(|entry| entry.depth_assumed);
         let past_bound_zero = entry.as_ref().is_ok_and(|entry| entry.past_bound_zero);
+        let lds_assumed = entry.as_ref().is_ok_and(|entry| entry.lds_assumed);
         let form = match entry {
             Ok(entry) => {
                 COMPUTE_ENTRIES
@@ -1594,6 +1597,7 @@ fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputePipeline, Vec<
             write_slots,
             depth_assumed,
             past_bound_zero,
+            lds_assumed,
         };
         (pipeline, lines)
     })
@@ -2727,6 +2731,7 @@ pub(crate) mod tests {
             table_slots: Vec::new(),
             program: vec![1, 2],
             wave_dwords: 9,
+            waves_a_group: 1,
             stop_names: vec!["the step limit".to_string()],
         };
         assert_eq!(Described.compute(PROGRAM), Ok(program));
