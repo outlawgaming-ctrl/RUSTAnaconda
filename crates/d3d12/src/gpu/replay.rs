@@ -50,9 +50,9 @@ use super::commands::Commands;
 use super::context::GpuContext;
 use super::draw::{
     COMPUTE_LAUNCH_ROOT, COMPUTE_MEMORY1_ROOT, COMPUTE_MEMORY_ROOT, COMPUTE_STOPS_ROOT,
-    COMPUTE_WAVES_ROOT, COMPUTE_WRITABLE_MEMORY1_ROOT, COMPUTE_WRITABLE_MEMORY_ROOT,
-    GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT, MEMORY1_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT,
-    VERTEX_STOPS_ROOT, WAVES_ROOT,
+    COMPUTE_WAVES_ROOT, COMPUTE_WRITABLE_MEMORY1_ROOT, COMPUTE_WRITABLE_MEMORY2_ROOT,
+    COMPUTE_WRITABLE_MEMORY_ROOT, GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT, MEMORY1_ROOT,
+    MEMORY_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT, WAVES_ROOT,
 };
 use super::event::Event;
 use super::title_memory;
@@ -482,14 +482,18 @@ pub struct ComputeArguments {
     /// in the common state outside the dispatch.
     pub region: ID3D12Resource,
     /// The region's GPU address, bound as a UAV at
-    /// [`COMPUTE_WRITABLE_MEMORY_ROOT`] and, when there is no second
-    /// region, again at [`COMPUTE_WRITABLE_MEMORY1_ROOT`].
+    /// [`COMPUTE_WRITABLE_MEMORY_ROOT`] and again for each region after
+    /// it not given, at [`COMPUTE_WRITABLE_MEMORY1_ROOT`] and
+    /// [`COMPUTE_WRITABLE_MEMORY2_ROOT`].
     pub memory: u64,
-    /// The second region, holding the buffers the program's table slots
-    /// name that the first does not (compute replay plan D): the buffer
-    /// placed over it, in the common state outside the dispatch, and its
-    /// GPU address, bound at [`COMPUTE_WRITABLE_MEMORY1_ROOT`].
-    pub region1: Option<(ID3D12Resource, u64)>,
+    /// The regions after the first, holding the buffers the program's
+    /// table slots name that the ones before do not (compute replay plan
+    /// D; `anaconda_memory::list::resolve::dispatch_regions`), at most
+    /// two: each the buffer placed over it, in the common state outside
+    /// the dispatch, and its GPU address, bound in order at
+    /// [`COMPUTE_WRITABLE_MEMORY1_ROOT`] and
+    /// [`COMPUTE_WRITABLE_MEMORY2_ROOT`].
+    pub more: Vec<(ID3D12Resource, u64)>,
     /// The buffer the waves of each pass run in, at [`COMPUTE_WAVES_ROOT`]:
     /// in the unordered access state, held by the resolver until
     /// [`Resolve::ran`], as large as the largest pass needs.
@@ -1697,22 +1701,24 @@ impl Recorder<'_> {
     fn dispatch_on_host(&mut self, dispatch: &ComputeDispatch<'_>) -> Result<u64, Unresolved> {
         let arguments = self.resolve.compute(dispatch)?;
         self.split_before_writing(&arguments.region)?;
-        if let Some((region1, _)) = &arguments.region1 {
-            self.split_before_writing(region1)?;
+        for (more, _) in &arguments.more {
+            self.split_before_writing(more)?;
         }
         let list = self.list()?;
         let ComputeArguments {
             pipeline,
             region,
             memory,
-            region1,
+            more,
             waves,
             stops,
             passes,
         } = arguments;
-        let memory1 = region1.as_ref().map_or(memory, |&(_, at)| at);
+        // A region not given is bound to the first again: the launch block
+        // gives it 0 dwords, so no read reaches it.
+        let [memory1, memory2] = std::array::from_fn(|n| more.get(n).map_or(memory, |&(_, at)| at));
         let written: Vec<&ID3D12Resource> = std::iter::once(&region)
-            .chain(region1.as_ref().map(|(r, _)| r))
+            .chain(more.iter().map(|(r, _)| r))
             .collect();
         let to_unordered: Vec<_> = written
             .iter()
@@ -1753,6 +1759,7 @@ impl Recorder<'_> {
             // With no second region the launch block gives one of 0 dwords:
             // no read reaches the first bound again.
             list.SetComputeRootUnorderedAccessView(COMPUTE_WRITABLE_MEMORY1_ROOT, memory1);
+            list.SetComputeRootUnorderedAccessView(COMPUTE_WRITABLE_MEMORY2_ROOT, memory2);
             list.SetComputeRootUnorderedAccessView(COMPUTE_STOPS_ROOT, stops);
             for pass in &passes {
                 list.SetComputeRootShaderResourceView(COMPUTE_LAUNCH_ROOT, pass.launch);

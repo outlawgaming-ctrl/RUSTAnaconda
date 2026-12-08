@@ -15,7 +15,7 @@ use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::{
     COMPUTE_STOPS, ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS, IMAGE_REGISTER, MEMORY1_REGISTER,
     PIXEL_PROFILE, PIXEL_STOPS, PROFILE, VERTEX_PROFILE, VERTEX_STOPS, WAVES_REGISTER,
-    WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY_REGISTER,
+    WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER,
 };
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
@@ -80,6 +80,9 @@ pub const COMPUTE_WRITABLE_MEMORY1_ROOT: u32 = 6;
 /// The `stops` of a compute program's entry ([`COMPUTE_STOPS`],
 /// `anaconda_shader::Lowered::compute_waves`).
 pub const COMPUTE_STOPS_ROOT: u32 = 7;
+/// A compute program's `memory2` ([`WRITABLE_MEMORY2_REGISTER`]), its
+/// third region; after `stops`, so the parameters before it did not move.
+pub const COMPUTE_WRITABLE_MEMORY2_ROOT: u32 = 8;
 
 /// The lowest feature level the entries run at: a vertex entry writes its
 /// `stops` buffer, and UAVs outside the pixel and compute stages need
@@ -194,9 +197,9 @@ pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, Stri
 /// (`anaconda_shader::Lowered::hlsl`), a mesh pass's included: `waves`
 /// (u0, [`COMPUTE_WAVES_ROOT`]), `memory` (t0) and `launch` (t1), the
 /// sampled image's table (t2, [`COMPUTE_IMAGE_ROOT`]) and `memory1` (t3),
-/// then a compute program's writable `memory` and `memory1` (u1, u2) and
-/// `stops` (u3), each seen by every stage, as a compute root signature's
-/// are.
+/// then a compute program's writable `memory` and `memory1` (u1, u2),
+/// `stops` (u3) and writable `memory2` (u4), each seen by every stage, as
+/// a compute root signature's are.
 pub fn compute_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
     let parameter = |kind, register: u8| D3D12_ROOT_PARAMETER {
         ParameterType: kind,
@@ -214,8 +217,8 @@ pub fn compute_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignatu
     image.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     // In the order of COMPUTE_WAVES_ROOT, COMPUTE_MEMORY_ROOT,
     // COMPUTE_LAUNCH_ROOT, COMPUTE_IMAGE_ROOT, COMPUTE_MEMORY1_ROOT,
-    // COMPUTE_WRITABLE_MEMORY_ROOT, COMPUTE_WRITABLE_MEMORY1_ROOT and
-    // COMPUTE_STOPS_ROOT.
+    // COMPUTE_WRITABLE_MEMORY_ROOT, COMPUTE_WRITABLE_MEMORY1_ROOT,
+    // COMPUTE_STOPS_ROOT and COMPUTE_WRITABLE_MEMORY2_ROOT.
     let parameters = [
         parameter(uav, 0),
         parameter(srv, 0),
@@ -225,6 +228,7 @@ pub fn compute_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignatu
         parameter(uav, WRITABLE_MEMORY_REGISTER),
         parameter(uav, WRITABLE_MEMORY1_REGISTER),
         parameter(uav, COMPUTE_STOPS),
+        parameter(uav, WRITABLE_MEMORY2_REGISTER),
     ];
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: parameters.len() as u32,
