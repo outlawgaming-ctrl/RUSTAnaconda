@@ -23,11 +23,11 @@
 
 use super::{compile, root_signature, run_writing, turn};
 use crate::corpus::compute::{
-    appended, head, interpreted_groups, interpreted_threads, interpreted_within, many_instances,
-    three_region_images, three_region_wave, three_regions_interpreted, Group, APPEND_ENTRIES,
-    GROUPS, GROUP_APPENDS, GROUP_EXCHANGE, GROUP_FLAGS, GROUP_GATHERS, GROUP_PAIRS, GROUP_SGPR,
-    GROUP_STOPS, GROUP_WAITS, GROUP_WAITS_STEP_LIMIT, GROUP_WRITES, REFUSED_SINE, THREE_REGIONS,
-    THREE_REGION_WRITES,
+    appended, counted_by_reason, head, interpreted_groups, interpreted_threads, interpreted_within,
+    many_instances, stopped_by_reason, three_region_images, three_region_wave,
+    three_regions_interpreted, Group, APPEND_ENTRIES, GROUPS, GROUP_APPENDS, GROUP_EXCHANGE,
+    GROUP_FLAGS, GROUP_GATHERS, GROUP_PAIRS, GROUP_SGPR, GROUP_STOPS, GROUP_WAITS,
+    GROUP_WAITS_STEP_LIMIT, GROUP_WRITES, REFUSED_SINE, THREE_REGIONS, THREE_REGION_WRITES,
 };
 use crate::corpus::{memory, STEP_LIMIT};
 use anaconda_d3d12::gpu::blit::blob_bytes;
@@ -43,7 +43,6 @@ use anaconda_shader::{
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::memory::Memory;
 use anaconda_wave::{Wave64, LANES};
-use std::collections::BTreeMap;
 
 /// `lowered`'s compute entry for groups of `threads` threads, compiled
 /// by FXC.
@@ -178,12 +177,8 @@ fn compared(lowered: &Lowered, passed: &[Vec<u32>; 3], interpreted: (Vec<Group>,
     let states = after.chunks_exact(lowered.layout.wave_dwords());
     assert_eq!(states.len(), expected.len());
     let tally = HatchTally::new();
-    let mut stopped: BTreeMap<String, u32> = BTreeMap::new();
     for (wave, ((launched, ran, ended), state)) in expected.iter().zip(states).enumerate() {
         let at = format!("wave {wave} of the pass");
-        if let Err(stop) = ended {
-            *stopped.entry(format!("{stop:?}")).or_default() += 1;
-        }
         let outcome = lowered.outcome(state, &tally);
         assert_eq!(outcome, ended.clone().map_err(Stop::Program), "{at}");
         let mut shader = launched.clone();
@@ -200,16 +195,10 @@ fn compared(lowered: &Lowered, passed: &[Vec<u32>; 3], interpreted: (Vec<Group>,
         }
     }
     assert_eq!(*memory, written.dwords, "the memory after the pass");
-    let groups_stopped: u32 = stopped.values().sum();
-    assert_eq!(tally.get(Hatch::ShaderStopped), u64::from(groups_stopped));
-    let counted = lowered.draw_outcome(stops, &HatchTally::new());
-    let counted: BTreeMap<String, u32> = counted
-        .into_iter()
-        .map(|(stop, count)| match stop {
-            DrawStop::Program(Stop::Program(e)) => (format!("{e:?}"), count),
-            other => panic!("not the interpreter's stop: {other:?}"),
-        })
-        .collect();
+    let stopped = stopped_by_reason(expected.iter().map(|(_, _, ended)| ended));
+    let waves_stopped: u32 = stopped.values().sum();
+    assert_eq!(tally.get(Hatch::ShaderStopped), u64::from(waves_stopped));
+    let counted = counted_by_reason(lowered.draw_outcome(stops, &HatchTally::new()));
     assert_eq!(counted, stopped, "the stops counted by reason");
 }
 

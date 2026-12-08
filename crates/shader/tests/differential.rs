@@ -349,6 +349,46 @@ fn a_group_pass_stops_at_its_two_offset_and_waiting_refusals() {
 }
 
 #[test]
+fn a_group_pass_stopped_at_its_step_limit_is_counted_as_its_stops_buffer_counts_it() {
+    use anaconda_measure::HatchTally;
+    use anaconda_shader::{draw_stop_names, lower_compute, lower_compute_shared};
+    use corpus::compute::{
+        counted_by_reason, interpreted_groups, stopped_by_reason, GROUP_WAITS,
+        GROUP_WAITS_STEP_LIMIT,
+    };
+    // What the WARP group passes compare their stops buffers with (§12.4
+    // step 35): the buffer's slots in `draw_stop_names`' order, the step
+    // limit first and the program's reasons after the export with no
+    // meaning, filled as `count_stop` fills them for each stopped wave.
+    let first_reason = draw_stop_names(&[]).len();
+    let (waves, _) = interpreted_groups(GROUP_WAITS, 2 * LANES, GROUP_WAITS_STEP_LIMIT);
+    let ended: Vec<_> = waves.iter().map(|(_, _, ended)| ended).collect();
+    assert!(ended
+        .iter()
+        .any(|ended| matches!(ended, Err(Error::StepLimit { .. }))));
+    assert_eq!(draw_stop_names(&[])[0], "the step limit", "slot 0");
+    for lowered in [
+        lower_compute(GROUP_WAITS, GROUP_WAITS_STEP_LIMIT),
+        lower_compute_shared(GROUP_WAITS, GROUP_WAITS_STEP_LIMIT),
+    ] {
+        let mut stops = vec![0; lowered.draw_stop_slots()];
+        for stop in ended.iter().filter_map(|ended| ended.as_ref().err()) {
+            let slot = match stop {
+                Error::StepLimit { .. } => 0,
+                stop => {
+                    let reason = Stop::Program(stop.clone());
+                    let at = lowered.stops().iter().position(|r| *r == reason);
+                    first_reason + at.expect("a reason of the program")
+                }
+            };
+            stops[slot] += 1;
+        }
+        let counted = counted_by_reason(lowered.draw_outcome(&stops, &HatchTally::new()));
+        assert_eq!(counted, stopped_by_reason(ended.iter().copied()));
+    }
+}
+
+#[test]
 fn a_gather_pass_reads_the_far_depth_and_counts_every_thread_visible() {
     use anaconda_wave::image::FAR_DEPTH;
     use corpus::compute::{interpreted_threads, GROUP_GATHERS};

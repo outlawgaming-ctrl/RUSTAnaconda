@@ -4,11 +4,12 @@
 //! not depend on the order its groups run in.
 
 use super::{memory, ENDPGM, STEP_LIMIT};
-use anaconda_shader::{Region, LDS_ASSUMED_BYTES};
+use anaconda_shader::{DrawStop, Region, Stop, LDS_ASSUMED_BYTES};
 use anaconda_wave::compute::{launch, GROUP_THREADS};
 use anaconda_wave::group::Group as GroupWaves;
 use anaconda_wave::memory::{Memory, DWORD_BYTES};
 use anaconda_wave::{Error, Wave64};
+use std::collections::BTreeMap;
 
 /// Groups in the pass: each writes its own 256 bytes of the memory's
 /// 1024.
@@ -374,6 +375,41 @@ fn zipped(
         .zip(ran)
         .zip(ended)
         .map(|((launched, ran), ended)| (launched, ran, ended))
+}
+
+/// How a compute entry's `stops` buffer counts a wave the interpreter
+/// stopped with `stop`: the step limit in its own slot, where it leaves
+/// no place (each wave's outcome gives it), every other stop as the
+/// program's reason.
+fn counted_as(stop: &Error) -> DrawStop {
+    match stop {
+        Error::StepLimit { .. } => DrawStop::StepLimit,
+        stop => DrawStop::Program(Stop::Program(stop.clone())),
+    }
+}
+
+/// The waves of `ended` that stopped, by what the `stops` buffer counts
+/// them as ([`counted_as`]), each as it prints, as
+/// [`counted_by_reason`] gives the buffer's counts.
+pub fn stopped_by_reason<'a>(
+    ended: impl IntoIterator<Item = &'a Result<u64, Error>>,
+) -> BTreeMap<String, u32> {
+    let mut stopped = BTreeMap::new();
+    for stop in ended.into_iter().filter_map(|ended| ended.as_ref().err()) {
+        *stopped
+            .entry(format!("{:?}", counted_as(stop)))
+            .or_default() += 1;
+    }
+    stopped
+}
+
+/// `counted`, as `Lowered::draw_outcome` reads a `stops` buffer, keyed as
+/// [`stopped_by_reason`] keys the interpreter's stops.
+pub fn counted_by_reason(counted: Vec<(DrawStop, u32)>) -> BTreeMap<String, u32> {
+    counted
+        .into_iter()
+        .map(|(stop, count)| (format!("{stop:?}"), count))
+        .collect()
 }
 
 /// Three regions, as many as a compute program's waves are given
