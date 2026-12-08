@@ -1415,10 +1415,14 @@ fn program_number(programs: &mut BTreeMap<Vec<u8>, usize>, code: &[u8]) -> (usiz
     (number, true)
 }
 
-/// What each compute program's entry is, and whether its writes are named
-/// by its tables ([`compute_form`]), by its number.
-static COMPUTE_FORMS: Mutex<BTreeMap<usize, recorded::ComputePipeline>> =
-    Mutex::new(BTreeMap::new());
+/// What each compute program's entry is, whether its writes are named by
+/// its tables, and what the queue and replay read of its tables
+/// ([`compute_form`]), by its number.
+static COMPUTE_FORMS: Mutex<BTreeMap<usize, ComputeForm>> = Mutex::new(BTreeMap::new());
+
+/// A compute program's bind, and what its list keeps for it
+/// ([`recorded::Recording::set_program_slots`]).
+pub(crate) type ComputeForm = (recorded::ComputePipeline, recorded::ProgramSlots);
 
 /// Each made compute entry ([`compute_form`]) the host has not taken yet
 /// ([`Described::compute`]), by its program's number.
@@ -1558,7 +1562,7 @@ static COMPUTE_TALLY: Mutex<ComputeTally> = Mutex::new(ComputeTally::new());
 /// gathers from an assumed depth pyramid (§12.4 step 24), reads 0 for a
 /// scalar dword past its bound (§12.4 step 32) or runs on an LDS of the
 /// assumed size (§12.4 step 35).
-fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputePipeline, Vec<String>) {
+fn compute_form(program: usize, code: &[u8]) -> (ComputeForm, Vec<String>) {
     first_seen_unlocked(&COMPUTE_FORMS, program, |&program| {
         let entry = compute_entry(code);
         let line = format!("compute program {program}: {}", compute_line(&entry));
@@ -1603,12 +1607,15 @@ fn compute_form(program: usize, code: &[u8]) -> (recorded::ComputePipeline, Vec<
             form,
             writes,
             view_heap: code_writes.view_heap,
-            write_slots,
             depth_assumed,
             past_bound_zero,
             lds_assumed,
         };
-        (pipeline, lines)
+        let slots = recorded::ProgramSlots {
+            write_slots,
+            ..Default::default()
+        };
+        ((pipeline, slots), lines)
     })
 }
 
@@ -1700,7 +1707,7 @@ fn dump_compute(number: usize, code: &[u8]) {
 /// The line for the shader of a compute pipeline description, and its
 /// program's number and form ([`compute_form`]), `None` when its code
 /// cannot be read.
-pub(crate) fn of_compute(description: &[u8]) -> (String, Option<recorded::ComputePipeline>) {
+pub(crate) fn of_compute(description: &[u8]) -> (String, Option<ComputeForm>) {
     let field = |at: usize| {
         let bytes = description.get(at..at + 8)?;
         Some(u64::from_le_bytes(bytes.try_into().expect("eight bytes")))
@@ -1731,7 +1738,7 @@ pub(crate) fn of_compute(description: &[u8]) -> (String, Option<recorded::Comput
     if let Some(program) = program {
         eprintln!("[shader] compute program {program}: {len:#x} bytes at {address:#x}");
     }
-    let compute = form.map(|(pipeline, first)| {
+    let compute = form.map(|((pipeline, slots), first)| {
         for line in first {
             eprintln!("[shader] {line}");
         }
@@ -1744,7 +1751,7 @@ pub(crate) fn of_compute(description: &[u8]) -> (String, Option<recorded::Comput
                 }
             });
         }
-        pipeline
+        (pipeline, slots)
     });
     (line, compute)
 }
@@ -2704,7 +2711,7 @@ pub(crate) mod tests {
         // program, other code another. Other tests number programs too, so
         // only sameness is asserted.
         let (code, copy, other) = (*b"CODE-A01", *b"CODE-A01", *b"CODE-B02");
-        let number = |code: &[u8]| of_compute(&compute_description(code)).1;
+        let number = |code: &[u8]| of_compute(&compute_description(code)).1.map(|(p, _)| p);
         assert_ne!(code.as_ptr(), copy.as_ptr());
         assert_eq!(number(&code), number(&copy));
         assert_ne!(number(&code), number(&other));
@@ -2812,7 +2819,7 @@ pub(crate) mod tests {
     fn a_compute_program_s_first_lines_say_its_entry_and_its_launch() {
         // A number no other test gives, so this test sees the first lines.
         let program = usize::MAX - 0xe;
-        let (pipeline, lines) = compute_form(program, b"DXBC");
+        let ((pipeline, _), lines) = compute_form(program, b"DXBC");
         assert_eq!(pipeline.form, recorded::ComputeForm::Undescribed);
         assert_eq!(
             pipeline.writes,
@@ -2875,7 +2882,7 @@ pub(crate) mod tests {
         assert!(line.starts_with(&start), "{line}");
         assert!(program.is_some(), "read code has a program number");
         assert_eq!(
-            program.map(|p| p.form),
+            program.map(|(p, _)| p.form),
             Some(recorded::ComputeForm::Undescribed),
             "a container that is not read makes no compute entry"
         );

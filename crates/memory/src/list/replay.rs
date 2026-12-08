@@ -1979,17 +1979,18 @@ fn writes_named((recording, index): (&Recording, usize), bound: &Bound, unknown:
     let heap_read = super::table::view_heap_read(bound).is_some();
     let wanted = bound.compute_tables.len() + usize::from(heap_read);
     let tables = recording.dispatch_tables(index);
+    let slots = recording.program_slots(compute.program);
     let named = tables.and_then(|tables| {
         // A table it stores through that is not bound puts no host read in
         // its SGPR, so what that store writes is not known.
         let stored_unbound = (0..WRITE_SLOT_TABLES as u32).any(|index| {
-            !compute.write_slots_of(index).is_empty()
+            !compute.write_slots_of(slots, index).is_empty()
                 && tables.iter().all(|table| table.index != index)
         });
         let read_whole = tables.len() == wanted && !stored_unbound;
         let writes = tables
             .iter()
-            .map(|table| table.writes_through(compute.write_slots_of(table.index)));
+            .map(|table| table.writes_through(compute.write_slots_of(slots, table.index)));
         let writes: Option<Vec<Vec<u64>>> = writes.collect();
         writes.filter(|_| read_whole).map(|writes| writes.concat())
     });
@@ -3992,7 +3993,6 @@ mod tests {
             form,
             writes: ProgramWrites::Unknown,
             view_heap: false,
-            write_slots: Default::default(),
             depth_assumed: false,
             past_bound_zero: false,
             lds_assumed: false,
@@ -5664,8 +5664,24 @@ mod tests {
         reads: Vec<super::super::table::TableRead>,
         tables: u32,
     ) -> Recording {
+        written_through_slots(writer, crate::list::ALL_WRITE_SLOTS, reads, tables)
+    }
+
+    /// [`written_through_read`] with `write_slots` kept for the writer's
+    /// program, 1.
+    fn written_through_slots(
+        writer: Command,
+        write_slots: WriteSlots,
+        reads: Vec<super::super::table::TableRead>,
+        tables: u32,
+    ) -> Recording {
         let mut r = Recording::new();
         r.push(writer);
+        let slots = crate::list::ProgramSlots {
+            write_slots,
+            ..Default::default()
+        };
+        r.set_program_slots(1, slots);
         for index in 0..tables {
             r.push(Command::ComputeRootTable {
                 index,
@@ -5691,7 +5707,6 @@ mod tests {
             form,
             writes,
             view_heap: false,
-            write_slots: crate::list::ALL_WRITE_SLOTS,
             depth_assumed: false,
             past_bound_zero: false,
             lds_assumed: false,
@@ -5782,7 +5797,8 @@ mod tests {
             stop_answers: vec![true],
             ..making([3, 1, 1])
         };
-        let writer = slots_writer([(0, 1 << STORE_SLOT)]);
+        let writer = named_writer(ComputeForm::Waves);
+        let slots = write_slots([(0, 1 << STORE_SLOT)]);
         // A title-written descriptor in `title_slot`, a writable record
         // over the other buffer in the store slot and one over the
         // argument's buffer in slot 0.
@@ -5796,14 +5812,14 @@ mod tests {
         };
         // Outside the store slot: only what the store slot names is stale,
         // and the argument is read.
-        let r = written_through_read(writer, vec![read(TITLE_SLOT)], 1);
+        let r = written_through_slots(writer, slots, vec![read(TITLE_SLOT)], 1);
         let mut host = stopping();
         let executed = replay(&[&r], &mut host);
         assert_eq!(host.reads, [(COMPUTE_AT, true)]);
         assert_eq!(executed.dispatches_made, 2);
         assert_eq!(host.staled, [(OTHER_BUFFER, Some(1), STOPPED_NAMED)]);
         // In the store slot: not known, so every open buffer.
-        let r = written_through_read(writer, vec![read(STORE_SLOT)], 1);
+        let r = written_through_slots(writer, slots, vec![read(STORE_SLOT)], 1);
         let mut host = stopping();
         let executed = replay(&[&r], &mut host);
         let stale = Unresolved::ComputeIndirectStale;
@@ -5812,21 +5828,14 @@ mod tests {
         assert_eq!(host.staled, both);
     }
 
-    /// A bind of program 1 made, whose writes its tables name, with
-    /// `masks` its write slots (a table's index and its mask) and none
+    /// Write slots of `masks` (a table's index and its mask), none
     /// elsewhere.
-    fn slots_writer(masks: impl IntoIterator<Item = (usize, u64)>) -> Command {
+    fn write_slots(masks: impl IntoIterator<Item = (usize, u64)>) -> WriteSlots {
         let mut write_slots = WriteSlots::default();
         for (index, mask) in masks {
             write_slots[index] = SlotMask(mask);
         }
-        Command::ComputePipeline(super::super::ComputePipeline {
-            write_slots,
-            ..match named_writer(ComputeForm::Waves) {
-                Command::ComputePipeline(pipeline) => pipeline,
-                _ => unreachable!("a compute pipeline"),
-            }
-        })
+        write_slots
     }
 
     #[test]
@@ -5837,7 +5846,8 @@ mod tests {
             ..making([3, 1, 1])
         };
         // It stores through slot 1 of table 1 only.
-        let writer = slots_writer([(1, 1 << SLOT)]);
+        let writer = named_writer(ComputeForm::Waves);
+        let slots = write_slots([(1, 1 << SLOT)]);
         // Table `index`'s read: slot 1 holds a title-written descriptor
         // when `title`, else a writable record over `buffer`.
         let read = |index: u32, title: bool, buffer| super::super::table::TableRead {
@@ -5862,7 +5872,7 @@ mod tests {
         // is read. One mask over both tables found table 0's slot unknown.
         for title in [true, false] {
             let reads = vec![read(0, title, COMPUTE_BUFFER), read(1, false, OTHER_BUFFER)];
-            let r = written_through_read(writer, reads, 2);
+            let r = written_through_slots(writer, slots, reads, 2);
             let mut host = stopping();
             let executed = replay(&[&r], &mut host);
             assert_eq!(host.reads, [(COMPUTE_AT, true)], "{title}");
@@ -5872,7 +5882,7 @@ mod tests {
         // The title-written descriptor in table 1's slot 1: not known, so
         // every open buffer.
         let reads = vec![read(0, false, COMPUTE_BUFFER), read(1, true, OTHER_BUFFER)];
-        let r = written_through_read(writer, reads, 2);
+        let r = written_through_slots(writer, slots, reads, 2);
         let mut host = stopping();
         let executed = replay(&[&r], &mut host);
         let stale = Unresolved::ComputeIndirectStale;
@@ -5881,7 +5891,7 @@ mod tests {
         assert_eq!(host.staled, both);
         // Table 1 not bound, table 0 read whole: its store goes through
         // nothing a host read names, so not known, every open buffer.
-        let r = written_through_read(writer, vec![read(0, false, OTHER_BUFFER)], 1);
+        let r = written_through_slots(writer, slots, vec![read(0, false, OTHER_BUFFER)], 1);
         let mut host = stopping();
         let executed = replay(&[&r], &mut host);
         assert_eq!(executed.dispatches_refused.of(stale), 1);
@@ -5943,11 +5953,11 @@ mod tests {
             form: ComputeForm::Undescribed,
             writes: ProgramWrites::Named,
             view_heap: true,
-            write_slots: crate::list::ALL_WRITE_SLOTS,
             depth_assumed: false,
             past_bound_zero: false,
             lds_assumed: false,
         }));
+        r.set_program_slots(1, crate::list::ALL_PROGRAM_SLOTS);
         r.push(Command::ComputeRootTable {
             index: 0,
             handle: 0xabc0,
@@ -6067,7 +6077,6 @@ mod tests {
             form: ComputeForm::GroupShared,
             writes: ProgramWrites::PartlyUnknown,
             view_heap: true,
-            write_slots: Default::default(),
             depth_assumed: false,
             past_bound_zero: false,
             lds_assumed: false,
@@ -6142,6 +6151,7 @@ mod tests {
         // Two refused writers name the argument's buffer: both are shown.
         let mut r = Recording::new();
         r.push(named_writer(ComputeForm::Undescribed));
+        r.set_program_slots(1, crate::list::ALL_PROGRAM_SLOTS);
         r.push(Command::ComputeRootTable {
             index: 0,
             handle: 0xabc0,

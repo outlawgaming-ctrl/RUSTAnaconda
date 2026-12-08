@@ -19,7 +19,9 @@
 //! and counted until a later PR); the others are not served until their
 //! call site is read (§9.2).
 
-use anaconda_pipeline::launch::{SlotMask, WriteSlots, WRITE_SLOTS_HEAP, WRITE_SLOT_TABLES};
+use anaconda_pipeline::launch::{
+    SlotMask, SlotsNamed, WriteSlots, WRITE_SLOTS_HEAP, WRITE_SLOT_TABLES,
+};
 use anaconda_pipeline::root_signature::Descriptor;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -200,15 +202,6 @@ pub struct ComputePipeline {
     /// reads the heap's first records as it reads a table, and what it
     /// may write is named by them too (§12.4 step 21).
     pub view_heap: bool,
-    /// The slots of each of its tables, and of the view heap's first
-    /// records, that its buffer stores go through, a mask a table by root
-    /// parameter, then the heap's ([`WriteSlots`],
-    /// `anaconda_shader::ComputeWrites::slots`): what it may write is
-    /// named by the writable records in a table's own write slots only,
-    /// and only those are tested (docs/shader-draw-form.md §12.4 steps 33
-    /// and 34). All 0 when its writes are not known
-    /// ([`ProgramWrites::Unknown`]). Read by [`Self::write_slots_of`].
-    pub write_slots: WriteSlots,
     /// Whether its entry gathers from an assumed image, the depth pyramid
     /// (`anaconda_shader::ComputeEntry::depth_assumed`): each made
     /// dispatch of it counts `Hatch::DepthPyramidAssumed` (§12.4 step
@@ -228,23 +221,51 @@ pub struct ComputePipeline {
 
 impl ComputePipeline {
     /// The write slots of its table at root parameter `index`
-    /// ([`Self::write_slots`]), the view heap's at
-    /// [`table::VIEW_HEAP_INDEX`]. For a parameter past those kept: none
-    /// when its writes are named, since a store through one leaves them
-    /// not known; else every slot, the answer that cannot name too little.
-    pub fn write_slots_of(&self, index: u32) -> SlotMask {
-        if index == table::VIEW_HEAP_INDEX {
-            return self.write_slots[WRITE_SLOTS_HEAP];
-        }
-        let kept = usize::try_from(index)
-            .ok()
-            .filter(|&index| index < WRITE_SLOT_TABLES);
+    /// ([`ProgramSlots::write_slots`] of `slots`, its program's entry on
+    /// the recording), the view heap's at [`table::VIEW_HEAP_INDEX`]. With
+    /// no entry, every slot: the answer that cannot name too little. For a
+    /// parameter past those kept: none when its writes are named, since a
+    /// store through one leaves them not known; else every slot.
+    pub fn write_slots_of(&self, slots: Option<&ProgramSlots>, index: u32) -> SlotMask {
+        let kept = if index == table::VIEW_HEAP_INDEX {
+            Some(WRITE_SLOTS_HEAP)
+        } else {
+            usize::try_from(index)
+                .ok()
+                .filter(|&index| index < WRITE_SLOT_TABLES)
+        };
         let past = match self.writes {
             ProgramWrites::Named | ProgramWrites::Partly => SlotMask::NONE,
             ProgramWrites::Unknown | ProgramWrites::PartlyUnknown => SlotMask::ALL,
         };
-        kept.map_or(past, |index| self.write_slots[index])
+        match (kept, slots) {
+            (Some(index), Some(slots)) => slots.write_slots[index],
+            (Some(_), None) => SlotMask::ALL,
+            (None, _) => past,
+        }
     }
+}
+
+/// What the queue and replay read of a compute program's tables, kept on
+/// the recording by program ([`Recording::program_slots`]) and not in its
+/// bind, so a [`Command`] does not grow (docs/shader-draw-form.md §12.4
+/// step 41): the readers are in this crate and cannot see the api's
+/// programs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProgramSlots {
+    /// The slots of each of its tables, and of the view heap's first
+    /// records, that its buffer stores go through, a mask a table by root
+    /// parameter, then the heap's ([`WriteSlots`],
+    /// `anaconda_shader::ComputeWrites::slots`): what it may write is
+    /// named by the writable records in a table's own write slots only,
+    /// and only those are tested (§12.4 steps 33 and 34). All 0 when its
+    /// writes are not known ([`ProgramWrites::Unknown`]). Read by
+    /// [`ComputePipeline::write_slots_of`].
+    pub write_slots: WriteSlots,
+    /// How many slots of each table its launch rows name, by root
+    /// parameter ([`SlotsNamed`]): how much of each table the queue reads
+    /// for it.
+    pub slots_named: SlotsNamed,
 }
 
 /// Write slots with every slot read by default of table 0 and of the
@@ -258,6 +279,13 @@ pub(crate) const ALL_WRITE_SLOTS: WriteSlots = {
     slots[0] = read;
     slots[WRITE_SLOTS_HEAP] = read;
     slots
+};
+
+/// A program's entry with [`ALL_WRITE_SLOTS`] and no slot named.
+#[cfg(test)]
+pub(crate) const ALL_PROGRAM_SLOTS: ProgramSlots = ProgramSlots {
+    write_slots: ALL_WRITE_SLOTS,
+    slots_named: [0; WRITE_SLOT_TABLES + 1],
 };
 
 /// What a refused dispatch of a compute program may write, by its code
@@ -733,6 +761,9 @@ pub struct Recording {
     /// What the last execute read of the compute root tables of each
     /// logged dispatch, by command index, in order.
     dispatch_tables: Vec<(usize, Vec<table::TableRead>)>,
+    /// What the queue and replay read of each compute program bound in
+    /// the list, by program number.
+    programs: BTreeMap<usize, ProgramSlots>,
 }
 
 /// The first list call that was not recorded (§9.9 step 11): an unserved
@@ -756,6 +787,17 @@ impl Recording {
     /// Appends `command`.
     pub fn push(&mut self, command: Command) {
         self.commands.push(command);
+    }
+
+    /// Keeps `slots` for compute program `program`, bound in the list.
+    pub fn set_program_slots(&mut self, program: usize, slots: ProgramSlots) {
+        self.programs.insert(program, slots);
+    }
+
+    /// What was kept for compute program `program` ([`ProgramSlots`]),
+    /// `None` when its bind kept nothing.
+    pub fn program_slots(&self, program: usize) -> Option<&ProgramSlots> {
+        self.programs.get(&program)
     }
 
     /// Marks the recording: list method `slot` was called and not
@@ -942,6 +984,7 @@ impl Recording {
         self.arena.clear();
         self.mark = None;
         self.arguments.clear();
+        self.programs.clear();
     }
 }
 
@@ -1308,7 +1351,6 @@ mod fixtures {
             form: ComputeForm::Waves,
             writes: crate::list::ProgramWrites::Unknown,
             view_heap: false,
-            write_slots: Default::default(),
             depth_assumed: false,
             past_bound_zero: false,
             lds_assumed: false,
@@ -1358,41 +1400,47 @@ mod tests {
         let Command::ComputePipeline(pipeline) = compute(1) else {
             unreachable!("a compute pipeline")
         };
-        let pipeline = ComputePipeline {
-            write_slots,
-            ..pipeline
-        };
-        assert_eq!(pipeline.write_slots_of(0), SlotMask(0x2));
-        assert_eq!(
-            pipeline.write_slots_of(1),
-            SlotMask::NONE,
-            "no store through it"
+        let mut r = Recording::new();
+        r.set_program_slots(
+            1,
+            ProgramSlots {
+                write_slots,
+                ..ProgramSlots::default()
+            },
         );
-        assert_eq!(
-            pipeline.write_slots_of(WRITE_SLOT_TABLES as u32 - 1),
-            SlotMask(0x10)
-        );
-        assert_eq!(
-            pipeline.write_slots_of(table::VIEW_HEAP_INDEX),
-            SlotMask(0x4)
-        );
+        let slots = r.program_slots(1).copied();
+        let of = |pipeline: &ComputePipeline, index| pipeline.write_slots_of(slots.as_ref(), index);
+        assert_eq!(of(&pipeline, 0), SlotMask(0x2));
+        assert_eq!(of(&pipeline, 1), SlotMask::NONE, "no store through it");
+        assert_eq!(of(&pipeline, WRITE_SLOT_TABLES as u32 - 1), SlotMask(0x10));
+        assert_eq!(of(&pipeline, table::VIEW_HEAP_INDEX), SlotMask(0x4));
         // Past those kept, writes not known: every slot, which never names
         // too little.
         assert_eq!(pipeline.writes, ProgramWrites::Unknown);
-        assert_eq!(
-            pipeline.write_slots_of(WRITE_SLOT_TABLES as u32),
-            SlotMask::ALL
-        );
-        assert_eq!(pipeline.write_slots_of(63), SlotMask::ALL);
+        assert_eq!(of(&pipeline, WRITE_SLOT_TABLES as u32), SlotMask::ALL);
+        assert_eq!(of(&pipeline, 63), SlotMask::ALL);
         // Past those kept, writes named: no store goes through them.
         for writes in [ProgramWrites::Named, ProgramWrites::Partly] {
             let pipeline = ComputePipeline { writes, ..pipeline };
-            assert_eq!(
-                pipeline.write_slots_of(WRITE_SLOT_TABLES as u32),
-                SlotMask::NONE
-            );
-            assert_eq!(pipeline.write_slots_of(63), SlotMask::NONE);
+            assert_eq!(of(&pipeline, WRITE_SLOT_TABLES as u32), SlotMask::NONE);
+            assert_eq!(of(&pipeline, 63), SlotMask::NONE);
+            // No entry for its program: every slot of a table kept.
+            assert_eq!(pipeline.write_slots_of(None, 0), SlotMask::ALL);
+            let heap = pipeline.write_slots_of(None, table::VIEW_HEAP_INDEX);
+            assert_eq!(heap, SlotMask::ALL);
         }
+        // A reset forgets it.
+        r.clear();
+        assert_eq!(r.program_slots(1), None);
+    }
+
+    /// The api's program-keyed slots ride on the recording, not in the
+    /// bind: a [`Command`] is no bigger than before (96 bytes when the bind
+    /// held its write slots).
+    #[test]
+    fn a_command_does_not_grow_with_a_program_s_slots() {
+        const COMMAND_BYTES_BEFORE: usize = 96;
+        assert!(std::mem::size_of::<Command>() <= COMMAND_BYTES_BEFORE);
     }
 
     fn f32_bytes(values: &[f32]) -> Vec<u8> {
