@@ -188,7 +188,7 @@ fn sgpr_launch() -> SgprLaunch {
             first: PAIR_FIRST,
             kind: SourceKind::View { parameter: 0 },
         }],
-        prim_mask_sgpr: USER_SGPRS as u8,
+        prim_mask_sgpr: Some(USER_SGPRS as u8),
     }
 }
 
@@ -206,7 +206,7 @@ fn pipeline_of(vs: &Lowered) -> DrawPipeline<'static> {
     DrawPipeline {
         vertex: vertex.leak(),
         geometry: None,
-        pixel: pixel.leak(),
+        pixel: Some(pixel.leak()),
         targets: &[FLOAT4],
         depth: 0,
         topology: TOPOLOGY_TRIANGLE,
@@ -251,12 +251,12 @@ fn mesh_pipeline() -> DrawPipeline<'static> {
             first: 0,
             kind: SourceKind::View { parameter: 0 },
         }],
-        prim_mask_sgpr: USER_SGPRS as u8,
+        prim_mask_sgpr: Some(USER_SGPRS as u8),
     };
     DrawPipeline {
         vertex: assembly(&lowered).unwrap().leak(),
         geometry: None,
-        pixel: pixel_shape(&lowered, &ps).leak(),
+        pixel: Some(pixel_shape(&lowered, &ps).leak()),
         targets: &[FLOAT4],
         depth: 0,
         topology: TOPOLOGY_TRIANGLE,
@@ -294,7 +294,7 @@ fn described() -> Listed<'static> {
     let draws = pipeline_of(&lower_lane(VERTEX_FROM_SGPRS, STEP_LIMIT));
     let no_view = Ok(&*Box::leak(Box::new(SgprLaunch {
         sources: Vec::new(),
-        prim_mask_sgpr: USER_SGPRS as u8,
+        prim_mask_sgpr: Some(USER_SGPRS as u8),
     })));
     let fetching = lower_lane_fetching(FETCH_POSITION, STEP_LIMIT, &position_fetch());
     let fetches_in_view = DrawPipeline {

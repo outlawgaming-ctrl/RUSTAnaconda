@@ -11,7 +11,8 @@
 //! compute program's kind 5 row is read as the view heap's base
 //! ([`SourceKind::ViewHeap`], docs/shader-draw-form.md §12.4 step 21).
 //! Every other form is refused by name. The primitive mask is assumed to
-//! be the SGPR after the pixel stage's user SGPRs.
+//! be the SGPR after the pixel stage's user SGPRs; a draw with no pixel
+//! stage has none (§12.4 step 27).
 
 use std::fmt;
 
@@ -151,8 +152,10 @@ pub struct Launch {
     /// The runs of both stages, by first SGPR, none sharing an SGPR.
     pub sources: Vec<Source>,
     /// The SGPR the pixel stage reads its primitive mask from: the first
-    /// after its user SGPRs (assumed).
-    pub prim_mask_sgpr: u8,
+    /// after its user SGPRs (assumed). `None` for a draw with no pixel
+    /// stage: the other stage's system SGPRs past its user SGPRs are not
+    /// known, so no mask is written anywhere.
+    pub prim_mask_sgpr: Option<u8>,
 }
 
 impl fmt::Display for Launch {
@@ -166,7 +169,10 @@ impl fmt::Display for Launch {
             }
             write!(f, "{source}")?;
         }
-        write!(f, ", primitive mask s{}", self.prim_mask_sgpr)
+        match self.prim_mask_sgpr {
+            Some(sgpr) => write!(f, ", primitive mask s{sgpr}"),
+            None => f.write_str(", no primitive mask"),
+        }
     }
 }
 
@@ -384,15 +390,21 @@ fn merged(mut sources: Vec<Source>) -> Result<Vec<Source>, u8> {
 
 /// How a draw of the `vertex` and `pixel` stages is launched: one launch
 /// block feeds both entries, so the two maps must agree on every SGPR
-/// both fill.
+/// both fill. With no pixel stage the draw is launched from the vertex
+/// map alone, with no primitive mask.
 pub fn combined(
     vertex: &Result<StageMap, LaunchRefusal>,
-    pixel: &Result<StageMap, LaunchRefusal>,
+    pixel: Option<&Result<StageMap, LaunchRefusal>>,
 ) -> Result<Launch, LaunchRefusal> {
-    let (vertex, pixel) = (
-        vertex.as_ref().map_err(|&e| e)?,
-        pixel.as_ref().map_err(|&e| e)?,
-    );
+    let vertex = vertex.as_ref().map_err(|&e| e)?;
+    let Some(pixel) = pixel else {
+        // One stage's map is already merged: no two of its runs overlap.
+        return Ok(Launch {
+            sources: vertex.sources.clone(),
+            prim_mask_sgpr: None,
+        });
+    };
+    let pixel = pixel.as_ref().map_err(|&e| e)?;
     let both = vertex
         .sources
         .iter()
@@ -407,7 +419,7 @@ pub fn combined(
     }
     Ok(Launch {
         sources,
-        prim_mask_sgpr: prim_mask as u8,
+        prim_mask_sgpr: Some(prim_mask as u8),
     })
 }
 
@@ -562,7 +574,7 @@ mod tests {
     fn a_draw_merges_both_stages_and_takes_the_mask_after_the_pixels() {
         let vertex = stage(12, &[table(0, 8, 0), constants(1, 9, 2), unknown(6, 11)]);
         let pixel = stage(12, &[table(0, 8, 0), sampler(0), unknown(6, 11)]);
-        let launch = combined(&vertex, &pixel).unwrap();
+        let launch = combined(&vertex, Some(&pixel)).unwrap();
         assert_eq!(
             launch,
             Launch {
@@ -577,7 +589,7 @@ mod tests {
                     ),
                     at(11, SourceKind::Unknown { kind: 6 }),
                 ],
-                prim_mask_sgpr: 12
+                prim_mask_sgpr: Some(12)
             }
         );
         assert_eq!(
@@ -587,21 +599,30 @@ mod tests {
         // The one form the title's first shaders show says what it said.
         let pair = stage(10, &[view(0, 8)]);
         assert_eq!(
-            combined(&pair, &pair).unwrap().to_string(),
+            combined(&pair, Some(&pair)).unwrap().to_string(),
             "s[8:9] from root view 0, primitive mask s10"
         );
         let none = stage(9, &[]);
         assert_eq!(
-            combined(&none, &none).unwrap().to_string(),
+            combined(&none, Some(&none)).unwrap().to_string(),
             "no SGPRs, primitive mask s9"
         );
         // A refused stage refuses the draw with its own reason.
         let refused = Err(LaunchRefusal::NotRead);
-        assert_eq!(combined(&refused, &pixel), Err(LaunchRefusal::NotRead));
-        assert_eq!(combined(&vertex, &refused), Err(LaunchRefusal::NotRead));
+        assert_eq!(
+            combined(&refused, Some(&pixel)),
+            Err(LaunchRefusal::NotRead)
+        );
+        assert_eq!(
+            combined(&vertex, Some(&refused)),
+            Err(LaunchRefusal::NotRead)
+        );
         // The stages fill one SGPR differently.
         let other = stage(12, &[view(0, 8), unknown(6, 11)]);
-        assert_eq!(combined(&vertex, &other), Err(LaunchRefusal::StagesDiffer));
+        assert_eq!(
+            combined(&vertex, Some(&other)),
+            Err(LaunchRefusal::StagesDiffer)
+        );
     }
 
     #[test]
@@ -609,12 +630,40 @@ mod tests {
         // The vertex stage's run covers the pixel's mask SGPR.
         let vertex = stage(12, &[table(0, 8, 0), constants(1, 9, 2)]);
         let pixel = stage(9, &[table(0, 8, 0)]);
-        assert_eq!(combined(&vertex, &pixel), Err(LaunchRefusal::PrimMask(9)));
+        assert_eq!(
+            combined(&vertex, Some(&pixel)),
+            Err(LaunchRefusal::PrimMask(9))
+        );
         let file = stage(SGPR_FILE, &[]);
         assert_eq!(
-            combined(&file, &file),
+            combined(&file, Some(&file)),
             Err(LaunchRefusal::PrimMask(SGPR_FILE))
         );
+    }
+
+    #[test]
+    fn a_vertex_stage_alone_launches_with_no_primitive_mask() {
+        let vertex = stage(12, &[table(0, 8, 0), constants(1, 9, 2), unknown(6, 11)]);
+        let launch = combined(&vertex, None).unwrap();
+        assert_eq!(launch.sources, vertex.as_ref().unwrap().sources);
+        assert_eq!(launch.prim_mask_sgpr, None);
+        assert_eq!(
+            launch.to_string(),
+            "s8 from root table 0, s[9:10] from root constants 1, s11 from row kind 6, no primitive mask"
+        );
+        // A refused vertex map refuses the draw with its own reason.
+        assert_eq!(
+            combined(&Err(LaunchRefusal::NotRead), None),
+            Err(LaunchRefusal::NotRead)
+        );
+        // No mask to place: no user-SGPR count refuses it, the file's
+        // included.
+        for user_sgprs in [8, 12, SGPR_FILE] {
+            assert!(
+                combined(&stage(user_sgprs, &[]), None).is_ok(),
+                "{user_sgprs}"
+            );
+        }
     }
 
     #[test]

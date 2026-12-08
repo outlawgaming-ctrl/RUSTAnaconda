@@ -240,7 +240,7 @@ impl MeshDraw {
             &root,
             blob_bytes(&vs),
             None,
-            blob_bytes(&ps_code),
+            Some(blob_bytes(&ps_code)),
             &formats,
             &OPAQUE,
         )

@@ -312,7 +312,7 @@ fn a_pipeline_testing_depth_bounds_is_made_where_the_test_is_supported() {
         &root,
         blob_bytes(&vs),
         None,
-        blob_bytes(&ps),
+        Some(blob_bytes(&ps)),
         &Targets {
             formats: vec![FRAME_FORMAT],
             depth: DXGI_FORMAT_D32_FLOAT,
@@ -497,7 +497,7 @@ void main(triangle Corner corners[{CORNERS}], inout TriangleStream<Corner> outpu
             &root,
             blob_bytes(&vs),
             Some(blob_bytes(&gs)),
-            blob_bytes(&ps),
+            Some(blob_bytes(&ps)),
             &Targets {
                 formats: vec![FRAME_FORMAT],
                 depth: DXGI_FORMAT_UNKNOWN,

@@ -1018,7 +1018,7 @@ fn geometry(entries: &Entries, state: &State) -> Result<Option<String>, DrawErro
 /// The entries of `vertex` and `pixel`, with how a draw of them fills
 /// their launch SGPRs.
 fn entries(vertex: Arc<DrawEntry>, pixel: Arc<DrawEntry>) -> Entries {
-    let launch = combined(&vertex.user_sgprs, &pixel.user_sgprs);
+    let launch = combined(&vertex.user_sgprs, Some(&pixel.user_sgprs));
     (vertex, pixel, launch)
 }
 
@@ -1067,7 +1067,7 @@ fn draw_pipeline<'a>(
     DrawPipeline {
         vertex: &vertex.hlsl,
         geometry,
-        pixel: &pixel.hlsl,
+        pixel: Some(&pixel.hlsl),
         targets: &state.targets,
         depth: state.depth,
         topology: host_topology(state.topology),
@@ -2102,7 +2102,7 @@ pub(crate) mod tests {
         let mut made = None;
         let n = Described.make(bound.description, &mut |p| {
             let mesh = p.mesh.map(|m| (m.waves.to_string(), m.wave_dwords));
-            made = Some((p.vertex.to_string(), p.pixel.to_string(), mesh));
+            made = Some((p.vertex.to_string(), p.pixel.map(str::to_string), mesh));
             Ok(5)
         });
         assert_eq!(n, Ok(5));
@@ -2110,7 +2110,7 @@ pub(crate) mod tests {
             made,
             Some((
                 "assembly".to_string(),
-                "pixel".to_string(),
+                Some("pixel".to_string()),
                 Some(("waves".to_string(), 77))
             ))
         );
@@ -2312,7 +2312,7 @@ pub(crate) mod tests {
                 first: 8,
                 kind: SourceKind::View { parameter: 0 },
             }],
-            prim_mask_sgpr: 10,
+            prim_mask_sgpr: Some(10),
         });
         assert_eq!(
             launch_said(&taken),

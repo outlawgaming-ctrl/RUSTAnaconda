@@ -1757,14 +1757,22 @@ impl DrawResolver {
         if inner.probes_left != 0 {
             inner.last_image = image.map(|(words, _, written)| (image_base(words), written));
         }
-        inner.shown = draw.targets.first().map(texture_key);
+        let first = draw.targets.first().map(texture_key);
+        // A draw with no colour target (a pipeline with no pixel shader,
+        // §12.4 step 27) shows nothing: the last target shown stays.
+        if first.is_some() {
+            inner.shown = first;
+        }
+        // shortcut: a draw with no pixel shader still marks the colour
+        // targets it binds as written, though it writes none; depth-only
+        // passes bind none, so fix this when one with targets is seen.
         inner.written.extend(draw.targets.iter().map(texture_key));
         let placeholder = placeholder(&facts, draw);
         // A sampled texture no made draw has drawn to holds none of the
         // title's texels.
         let unwritten = image.is_some_and(|(.., written)| !written);
-        let shown = inner.shown;
-        let fill = inner.fill && placeholder && shown.is_some_and(|key| inner.filled.insert(key));
+        // The target replay fills is this draw's first, not the one shown.
+        let fill = inner.fill && placeholder && first.is_some_and(|key| inner.filled.insert(key));
         let stops = inner.stops.address + stops_at;
         let dword = |n: usize| n as u64 * DWORD_BYTES;
         // A mesh draw of 0 groups has no pass, so no block: the ring's base
@@ -1780,7 +1788,14 @@ impl DrawResolver {
             memory1: memory1.unwrap_or(memory),
             launch,
             vertex_stops: stops,
-            pixel_stops: stops + dword(vertex),
+            // With no pixel entry the base stands in: one past the vertex
+            // slots may lie past the piece, and a root UAV must lie inside
+            // its buffer.
+            pixel_stops: if pixel == 0 {
+                stops
+            } else {
+                stops + dword(vertex)
+            },
             // Inside the piece even when there is no geometry entry, which
             // is the only case nothing reads it.
             geometry_stops: if geometry == 0 {

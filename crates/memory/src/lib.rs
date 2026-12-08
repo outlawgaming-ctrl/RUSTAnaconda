@@ -302,8 +302,11 @@ pub struct DrawPipeline<'a> {
     /// rectangle-list pipeline, or (`anaconda_shader::triangle`) for a
     /// triangle-list one whose pixel interpolates; `None` for every other.
     pub geometry: Option<&'a str>,
-    /// The pixel entry's HLSL (`anaconda_shader::Lowered::pixel`).
-    pub pixel: &'a str,
+    /// The pixel entry's HLSL (`anaconda_shader::Lowered::pixel`), `None`
+    /// for a pipeline with no pixel shader, whose host pipeline writes
+    /// depth and stencil only (docs/shader-draw-form.md §12.4 step 27);
+    /// `stop_slots[1]` is 0 and `stop_names[1]` empty then.
+    pub pixel: Option<&'a str>,
     /// The DXGI format of each render target, in order.
     pub targets: &'a [u32],
     /// The depth target's DXGI format, 0 for none.

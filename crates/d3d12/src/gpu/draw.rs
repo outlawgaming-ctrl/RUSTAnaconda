@@ -357,7 +357,8 @@ pub struct Targets {
 }
 
 /// The pipeline of the compiled `vs`, `gs` (a rectangle list's geometry
-/// entry, or an interpolating triangle list's setup entry, if any) and `ps` entries over `root`, drawing to `targets` with
+/// entry, or an interpolating triangle list's setup entry, if any) and `ps` entries over `root`
+/// (no pixel shader with `ps` `None`: depth and stencil only), drawing to `targets` with
 /// the title's blend, rasteriser and depth-stencil `state`
 /// (docs/shader-draw-form.md §9.9 step 9).
 pub fn pipeline(
@@ -365,7 +366,7 @@ pub fn pipeline(
     root: &ID3D12RootSignature,
     vs: &[u8],
     gs: Option<&[u8]>,
-    ps: &[u8],
+    ps: Option<&[u8]>,
     targets: &Targets,
     state: &Carried,
 ) -> Result<ID3D12PipelineState, String> {
@@ -383,7 +384,7 @@ pub fn pipeline(
         pRootSignature: unsafe { std::mem::transmute_copy(root) },
         VS: bytecode(vs),
         GS: gs.map(bytecode).unwrap_or_default(),
-        PS: bytecode(ps),
+        PS: ps.map(bytecode).unwrap_or_default(),
         BlendState: D3D12_BLEND_DESC {
             AlphaToCoverageEnable: blend.alpha_to_coverage.into(),
             IndependentBlendEnable: blend.independent.into(),
@@ -581,12 +582,13 @@ enum Described {
 const COMPILING: &str = "\0compiling aside";
 
 /// What a draw pipeline is made from: the vertex, geometry and pixel
-/// entries' HLSL, the target formats, the depth format, topology and
-/// samples, the title's state, and a mesh pipeline's compute entry's HLSL.
+/// entries' HLSL (no pixel entry for a pipeline with no pixel shader), the
+/// target formats, the depth format, topology and samples, the title's
+/// state, and a mesh pipeline's compute entry's HLSL.
 type PipelineKey = (
     String,
     Option<String>,
-    String,
+    Option<String>,
     Vec<u32>,
     [u32; 3],
     Carried,
@@ -633,7 +635,7 @@ pub struct DrawPipelines {
 fn key_bytes(key: &PipelineKey) -> usize {
     let (vertex, geometry, pixel, formats, _, _, waves) = key;
     let text = |hlsl: &Option<String>| hlsl.as_ref().map_or(0, String::len);
-    vertex.len() + text(geometry) + pixel.len() + text(waves) + std::mem::size_of_val(&formats[..])
+    vertex.len() + text(geometry) + text(pixel) + text(waves) + std::mem::size_of_val(&formats[..])
 }
 
 /// What a compute program's dispatches need besides its pipeline (compute
@@ -978,12 +980,19 @@ impl DrawPipelines {
         let gs = geometry
             .as_ref()
             .map(|hlsl| self.code(hlsl, GEOMETRY_PROFILE, wait, waiting));
-        let ps = self.code(pixel, PIXEL_PROFILE, wait, waiting);
+        let ps = pixel
+            .as_ref()
+            .map(|hlsl| self.code(hlsl, PIXEL_PROFILE, wait, waiting));
         let cs = waves
             .as_ref()
             .map(|hlsl| self.code(hlsl, PROFILE, wait, waiting));
-        let (Some(vs), Some(ps)) = (vs, ps) else {
+        let Some(vs) = vs else {
             return Ok(None);
+        };
+        let ps = match ps {
+            Some(None) => return Ok(None),
+            Some(Some(ps)) => Some(ps),
+            None => None,
         };
         let gs = match gs {
             Some(None) => return Ok(None),
@@ -995,7 +1004,8 @@ impl DrawPipelines {
             Some(Some(cs)) => Some(cs?),
             None => None,
         };
-        let (vs, ps) = (vs?, ps?);
+        // The vertex entry's refusal first, then the pixel's, as before.
+        let (vs, ps) = (vs?, ps.transpose()?);
         let compiled = started.elapsed();
         let targets = Targets {
             formats: formats.iter().map(|&f| DXGI_FORMAT(f as i32)).collect(),
@@ -1008,7 +1018,7 @@ impl DrawPipelines {
             &root,
             &vs,
             gs.as_deref(),
-            &ps,
+            ps.as_deref(),
             &targets,
             state,
         )?;
@@ -1022,7 +1032,7 @@ impl DrawPipelines {
             "[graphics] host pipeline {n}: compiled in {} ms ({} + {} chars), made in {} ms",
             compiled.as_millis(),
             vertex.len(),
-            pixel.len(),
+            pixel.as_ref().map_or(0, String::len),
             (started.elapsed() - compiled).as_millis()
         );
         self.pipelines.push((made, waves));
@@ -1095,7 +1105,7 @@ fn key(p: &DrawPipeline<'_>) -> PipelineKey {
     (
         p.vertex.to_string(),
         p.geometry.map(str::to_string),
-        p.pixel.to_string(),
+        p.pixel.map(str::to_string),
         p.targets.to_vec(),
         [p.depth, p.topology, p.samples],
         *p.state,
