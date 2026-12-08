@@ -12,11 +12,13 @@
 //! the first real resolver, which shares the regions and the draw
 //! pipelines with the heaps.
 
+use super::after_work::AfterWork;
 use super::blit::buffer_desc;
 use super::context::GpuContext;
 use super::draw::{compile_queue_counts, DrawPipelines};
 use super::replay::{Replayer, Resolve};
 use super::resolve::DrawResolver;
+use crate::open_slot::{Claim, OpenSlot};
 use crate::options::Opening;
 use anaconda_memory::list::replay::{refuse_all, Executed, Frame};
 use anaconda_memory::list::Recording;
@@ -27,7 +29,7 @@ use anaconda_memory::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Device, ID3D12Device3, ID3D12Heap, ID3D12Resource, D3D12_RESOURCE_FLAGS,
@@ -154,7 +156,7 @@ pub struct TitleHeaps {
     device: ID3D12Device,
     opening: Opening,
     /// Shared with the resolver, which opens the region a draw reads.
-    held: Arc<Mutex<Held>>,
+    held: Arc<SharedHeld>,
     /// The draw pipelines, shared with the resolver, which makes them by
     /// description.
     draws: Option<Arc<Mutex<DrawPipelines>>>,
@@ -165,12 +167,18 @@ pub struct TitleHeaps {
     /// (`ANACONDA_DRAW_RESOLVE`); the replayer owns another handle and
     /// drops it after the GPU is done with its resources.
     resolver: Option<Arc<DrawResolver>>,
+    /// The thread that makes the title's writes once the replayed work
+    /// before them has run, with the replayer (docs/shader-draw-form.md
+    /// §12.4 step 23). It drops before the replayer, having made every
+    /// write it held.
+    after_work: Option<AfterWork>,
     /// The replayer of the title's command lists, which are recorded when
     /// there is one (`ANACONDA_DRAW_REPLAY`). The last field: it keeps the
     /// GPU's queue alive, and so drops after everything made on the device.
-    /// The lock is held for a whole execute, its fence wait included, so
-    /// executes run one at a time in call order; it is taken before `held`
-    /// or `draws`, never after.
+    /// The lock is held for a whole execute, the wait for the last
+    /// execute's list included ([`Replayer::settle`]), so executes run one
+    /// at a time in call order; it is taken before `held` or `draws`,
+    /// never after.
     replay: Option<Mutex<Replayer>>,
 }
 
@@ -188,10 +196,133 @@ pub(crate) struct Held {
 /// its bytes.
 pub(crate) type Opened = (ID3D12Resource, u64, u64);
 
+/// The held regions, shared with the resolver, and the condition an open
+/// made with their lock let go ends on ([`SharedHeld::opened_at`]).
+#[derive(Default)]
+pub(crate) struct SharedHeld {
+    held: Mutex<Held>,
+    /// Told when a region's open ends, made or failed.
+    open_ended: Condvar,
+}
+
+/// What [`SharedHeld::opened_at`] found of a region.
+enum Found {
+    /// Open: the buffer, base and bytes.
+    Ready(Opened),
+    /// Another caller is opening it.
+    Opening,
+    /// This caller opens it: its base and bytes.
+    ToOpen(u64, u64),
+}
+
+impl SharedHeld {
+    /// The regions, locked. Never held while a heap is opened: lookups
+    /// ([`Held::region_of`]) wait only for short work.
+    pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, Held>> {
+        self.held.lock()
+    }
+
+    /// The region that holds `address`, opened on `device` (made
+    /// resident) if this is its first use, or `None` when no commit holds
+    /// the address. The heap is opened with the lock let go (run 233: one
+    /// open held every record thread's lookup for 663 ms); another caller
+    /// for the same region waits for that open, and a close waits for it
+    /// too ([`SharedHeld::until_opened`]), so the region is neither closed
+    /// nor freed while it opens.
+    pub(crate) fn opened_at(
+        &self,
+        device: &ID3D12Device,
+        address: u64,
+    ) -> Result<Option<Opened>, String> {
+        let mut held = self.lock().unwrap();
+        loop {
+            let Some(at) = held.map.find(address) else {
+                return Ok(None);
+            };
+            let base = at.resource.0;
+            let region = held
+                .regions
+                .get_mut(&base)
+                .expect("a mapped range names a held region");
+            let found = match region.opened.claim() {
+                Claim::Ready(memory) => {
+                    Found::Ready((memory.buffer().clone(), region.base, region.len))
+                }
+                Claim::Wait => Found::Opening,
+                Claim::Mine => Found::ToOpen(region.base, region.len),
+            };
+            match found {
+                Found::Ready(opened) => {
+                    held.log_writes_refused(base);
+                    return Ok(Some(opened));
+                }
+                Found::Opening => held = self.open_ended.wait(held).unwrap(),
+                Found::ToOpen(base, len) => {
+                    drop(held);
+                    let unwinding = OpenUnwind { shared: self, base };
+                    let made = open_region(device, base, len);
+                    std::mem::forget(unwinding);
+                    held = self.lock().unwrap();
+                    let region = held
+                        .regions
+                        .get_mut(&base)
+                        .expect("a region is not freed while it opens");
+                    let failed = made.as_ref().err().cloned();
+                    region.opened.opened(made.ok());
+                    self.open_ended.notify_all();
+                    if let Some(e) = failed {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `held`, once no region at `bases` is opening, so each may be
+    /// closed: the lock is let go while it waits.
+    fn until_opened<'a>(
+        &self,
+        mut held: MutexGuard<'a, Held>,
+        bases: &[u64],
+    ) -> MutexGuard<'a, Held> {
+        while bases.iter().any(|base| {
+            held.regions
+                .get(base)
+                .is_some_and(|region| region.opened.is_opening())
+        }) {
+            held = self.open_ended.wait(held).unwrap();
+        }
+        held
+    }
+}
+
+/// Closes again a region whose open panicked, and wakes its waiters, so
+/// they and every later close do not wait forever for an open that has
+/// ended. Forgotten once the open returns.
+struct OpenUnwind<'a> {
+    shared: &'a SharedHeld,
+    base: u64,
+}
+
+impl Drop for OpenUnwind<'_> {
+    fn drop(&mut self) {
+        // Never panics while unwinding: a poisoned lock still holds whole
+        // regions, as only this caller touches one that is opening.
+        let mut held = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(region) = held.regions.get_mut(&self.base) {
+            region.opened.opened(None);
+        }
+        self.shared.open_ended.notify_all();
+    }
+}
+
 impl Held {
     /// How many regions are open, and so resident.
     fn opened(&self) -> usize {
-        self.regions.values().filter(|r| r.opened.is_some()).count()
+        self.regions
+            .values()
+            .filter(|r| r.opened.get().is_some())
+            .count()
     }
 
     /// The base and bytes of the committed region that holds `address`.
@@ -201,33 +332,19 @@ impl Held {
         Some((region.base, region.len))
     }
 
-    /// The region that holds `address`, opened on `device` (made
-    /// resident) if this is its first use, or `None` when no commit holds
-    /// the address.
-    pub(crate) fn opened_at(
-        &mut self,
-        device: &ID3D12Device,
-        address: u64,
-    ) -> Result<Option<Opened>, String> {
-        let Some(at) = self.map.find(address) else {
-            return Ok(None);
-        };
-        let region = self
-            .regions
-            .get_mut(&at.resource.0)
-            .expect("a mapped range names a held region");
-        let buffer = region.buffer(device)?.clone();
-        if let Some(why) = region.writes_refused() {
-            if !self.writes_refused_logged {
-                self.writes_refused_logged = true;
-                eprintln!(
-                    "[graphics] title memory: the region at {:#x} is placed without unordered \
-                     access, so draws read it and no dispatch writes it: {why}",
-                    region.base
-                );
-            }
+    /// Logs, the first time in the run, that the open region at `base`
+    /// is placed without unordered access.
+    fn log_writes_refused(&mut self, base: u64) {
+        if self.writes_refused_logged {
+            return;
         }
-        Ok(Some((buffer, region.base, region.len)))
+        if let Some(why) = self.writes_refused(base) {
+            eprintln!(
+                "[graphics] title memory: the region at {base:#x} is placed without unordered \
+                 access, so draws read it and no dispatch writes it: {why}"
+            );
+            self.writes_refused_logged = true;
+        }
     }
 
     /// Why the region at `base` was placed without unordered access, so
@@ -237,10 +354,11 @@ impl Held {
     }
 
     /// Closes the heap over the region at `base`, if open: its next use
-    /// opens it again over the pages it has then.
+    /// opens it again over the pages it has then. Not while it is opening
+    /// ([`SharedHeld::until_opened`]).
     fn close(&mut self, base: u64) {
         if let Some(region) = self.regions.get_mut(&base) {
-            region.opened = None;
+            region.opened.close();
         }
     }
 }
@@ -250,49 +368,44 @@ struct Region {
     base: u64,
     /// The bytes mapped at `base`.
     len: u64,
-    /// The heap over it, once opened.
-    opened: Option<TitleMemory>,
+    /// The heap over it: closed, opening or open.
+    opened: OpenSlot<TitleMemory>,
 }
 
 impl Region {
     /// Why the open buffer over the region takes no unordered access.
     fn writes_refused(&self) -> Option<&Arc<str>> {
-        self.opened.as_ref()?.writes_refused()
+        self.opened.get()?.writes_refused()
     }
+}
 
-    /// The buffer over the region, opening it on `device` the first time.
-    fn buffer(&mut self, device: &ID3D12Device) -> Result<&ID3D12Resource, String> {
-        if self.opened.is_none() {
-            // The device refuses a heap over an allocation with pages not
-            // committed (E_INVALIDARG), so refuse it here, by name.
-            // shortcut: a reserve committed in parts reaches the GPU only
-            // once all of it is committed; open the committed run alone
-            // (OpenExistingHeapFromAddress1) when a title needs that.
-            if !readable(self.base, self.len) {
-                return Err(format!(
-                    "the {:#x} bytes at {:#x} are not all committed and readable; \
-                     a heap opens over a wholly committed allocation only",
-                    self.len, self.base
-                ));
-            }
-            // SAFETY: the base of a whole allocation, checked at commit,
-            // committed whole, checked above; a free lets go of the region
-            // before the host frees its pages.
-            let memory = unsafe { TitleMemory::open(device, self.base as *const c_void) }?;
-            // The address map was made from the query at commit; a heap
-            // shorter than that would leave mapped addresses past its end.
-            if memory.size() < self.len {
-                return Err(format!(
-                    "the heap over {:#x} holds {:#x} bytes, fewer than the {:#x} committed",
-                    self.base,
-                    memory.size(),
-                    self.len
-                ));
-            }
-            self.opened = Some(memory);
-        }
-        Ok(self.opened.as_ref().expect("opened above").buffer())
+/// The heap over the whole allocation of `len` bytes at `base`, opened on
+/// `device`.
+fn open_region(device: &ID3D12Device, base: u64, len: u64) -> Result<TitleMemory, String> {
+    // The device refuses a heap over an allocation with pages not
+    // committed (E_INVALIDARG), so refuse it here, by name.
+    // shortcut: a reserve committed in parts reaches the GPU only
+    // once all of it is committed; open the committed run alone
+    // (OpenExistingHeapFromAddress1) when a title needs that.
+    if !readable(base, len) {
+        return Err(format!(
+            "the {len:#x} bytes at {base:#x} are not all committed and readable; \
+             a heap opens over a wholly committed allocation only"
+        ));
     }
+    // SAFETY: the base of a whole allocation, checked at commit,
+    // committed whole, checked above; a free lets go of the region
+    // before the host frees its pages, and waits for an open first.
+    let memory = unsafe { TitleMemory::open(device, base as *const c_void) }?;
+    // The address map was made from the query at commit; a heap
+    // shorter than that would leave mapped addresses past its end.
+    if memory.size() < len {
+        return Err(format!(
+            "the heap over {base:#x} holds {:#x} bytes, fewer than the {len:#x} committed",
+            memory.size(),
+        ));
+    }
+    Ok(memory)
 }
 
 impl TitleHeaps {
@@ -310,6 +423,7 @@ impl TitleHeaps {
             draws: None,
             at_creation: false,
             resolver: None,
+            after_work: None,
             replay: None,
         }
     }
@@ -390,6 +504,7 @@ impl TitleHeaps {
         if gpu.device() != &self.device {
             return Err("the replay context is on another device than the title's heaps".into());
         }
+        self.after_work = Some(AfterWork::new(gpu.clone())?);
         self.replay = Some(Mutex::new(Replayer::new(gpu, resolve)?));
         Ok(self)
     }
@@ -403,7 +518,7 @@ impl TitleHeaps {
     /// the offset in it, the region opened (made resident) if this is its
     /// first use, or `None` when no commit holds the address.
     pub fn use_at(&self, address: u64) -> Result<Option<(ID3D12Resource, u64)>, String> {
-        let opened = self.held.lock().unwrap().opened_at(&self.device, address)?;
+        let opened = self.held.opened_at(&self.device, address)?;
         Ok(opened.map(|(buffer, base, _)| (buffer, address - base)))
     }
 
@@ -412,11 +527,27 @@ impl TitleHeaps {
         self.held.lock().unwrap().opened()
     }
 
-    /// Waits until no GPU work can use a heap, and holds it so: an execute
-    /// holds the replay lock until the GPU is done with it. Take it before
-    /// closing a heap (the lock order: replay, then held).
+    /// Waits until no GPU work can use a heap, and holds it so: the last
+    /// execute's list is settled, and the next is not recorded while the
+    /// replay lock is held. Take it before closing a heap (the lock order:
+    /// replay, then held).
     fn idle(&self) -> Option<MutexGuard<'_, Replayer>> {
-        self.replay.as_ref().map(|r| r.lock().unwrap())
+        self.replay.as_ref().map(|r| {
+            let mut replayer = r.lock().unwrap();
+            replayer.settle();
+            replayer
+        })
+    }
+
+    /// [`GpuMemory::finish_work`]: settles the last execute and makes the
+    /// held writes, then returns the stop reasons the settled lists reached
+    /// that no execute has reported.
+    pub fn settle(&self) -> u64 {
+        let stops = self.idle().map_or(0, |mut replayer| replayer.take_stops());
+        if let Some(after_work) = &self.after_work {
+            after_work.finish();
+        }
+        stops
     }
 }
 
@@ -453,22 +584,25 @@ impl GpuMemory for TitleHeaps {
                     region.len
                 ));
             }
-            if region.opened.is_some() {
+            if !region.opened.is_closed() {
                 // New pages in an allocation already open: close it, to
-                // open again over them, once no GPU work uses it.
+                // open again over them, once no GPU work uses it and no
+                // open of it is under way.
                 drop(held);
                 let _idle = self.idle();
-                self.held.lock().unwrap().close(base);
+                let held = self.held.lock().unwrap();
+                self.held.until_opened(held, &[base]).close(base);
             }
             return Ok(());
         }
         let mut region = Region {
             base,
             len,
-            opened: None,
+            opened: OpenSlot::Closed,
         };
         if self.opening == Opening::AtCommit {
-            region.buffer(&self.device)?;
+            // Not mapped yet, so no other caller sees it opening.
+            region.opened = OpenSlot::Open(open_region(&self.device, base, len)?);
         }
         held.map
             .map(base, len, ResourceId(base), 0)
@@ -478,6 +612,11 @@ impl GpuMemory for TitleHeaps {
     }
 
     fn release(&self, address: u64, len: u64, free: &mut dyn FnMut() -> bool) -> bool {
+        // A held write may target the pages: it lands before they are
+        // freed, never into memory reused after. At once when none is held.
+        if let Some(after_work) = &self.after_work {
+            after_work.finish();
+        }
         let held = self.held.lock().unwrap();
         if held.map.touched(address, len).is_empty() {
             // Most frees are of memory the GPU never held: no wait for it,
@@ -488,7 +627,14 @@ impl GpuMemory for TitleHeaps {
         // Idle (no GPU work uses a heap) and `held` (no draw opens one
         // again) until the host has freed the pages.
         let _idle = self.idle();
-        let mut held = self.held.lock().unwrap();
+        let held = self.held.lock().unwrap();
+        let bases: Vec<u64> = held
+            .map
+            .touched(address, len)
+            .iter()
+            .map(|&(base, _)| base)
+            .collect();
+        let mut held = self.held.until_opened(held, &bases);
         let touched = held.map.touched(address, len);
         for &(base, _) in &touched {
             held.close(base);
@@ -541,10 +687,16 @@ impl GpuMemory for TitleHeaps {
             .as_ref()
             .map_or(Some(Default::default()), |replayer| {
                 if_free(replayer, |replayer| {
-                    (replayer.list_splits(), replayer.written_counts())
+                    (
+                        replayer.list_splits(),
+                        replayer.written_counts(),
+                        replayer.gpu_waits(),
+                    )
                 })
             });
-        let (list_splits, written) = (replay.map(|(s, _)| s), replay.map(|(_, w)| w));
+        let list_splits = replay.map(|(splits, ..)| splits);
+        let written = replay.map(|(_, written, _)| written);
+        let gpu_waits = replay.map(|(.., waits)| waits);
         let key_bytes = self
             .draws
             .as_ref()
@@ -555,10 +707,22 @@ impl GpuMemory for TitleHeaps {
         Some(HostCounters {
             list_splits,
             written,
+            gpu_waits,
             compile_queue_depth,
             longest_compile_wait,
             key_bytes,
         })
+    }
+
+    fn after_work(&self, action: Box<dyn FnOnce() + Send>) {
+        match &self.after_work {
+            Some(after_work) => after_work.push(action),
+            None => action(),
+        }
+    }
+
+    fn finish_work(&self) -> u64 {
+        self.settle()
     }
 
     fn execute(&self, lists: &[&Recording]) -> Executed {

@@ -92,7 +92,7 @@ use super::draw::{host_format, DrawPipelines};
 use super::replay::{
     self, Arguments, ComputeArguments, MeshArguments, MeshPass, Pipeline, Resolve,
 };
-use super::title_memory::{self, Held};
+use super::title_memory::{self, SharedHeld};
 use crate::said::{RegionRefusal, Said, SaidOnce, Span, Subject};
 use crate::upload_ring::UploadRing;
 use anaconda_memory::list::barrier::{
@@ -188,7 +188,7 @@ pub struct DrawResolver {
     /// The description numbers whose draws get a pipeline.
     listed: BTreeSet<usize>,
     draws: Arc<Mutex<DrawPipelines>>,
-    held: Arc<Mutex<Held>>,
+    held: Arc<SharedHeld>,
     /// The sampled images' SRVs ([`IMAGE_VIEWS`]), by slot.
     images: ID3D12DescriptorHeap,
     /// The bytes between two of its slots.
@@ -316,7 +316,8 @@ impl Ring {
         let bytes = dwords.len() as u64 * DWORD_BYTES;
         let at = self.ring.alloc(bytes).ok()?;
         // SAFETY: the ring handed out `bytes` from `at`, inside the mapped
-        // buffer, and no list in flight reads them (`execute` waits).
+        // buffer, and no list in flight reads them (`ran` frees a piece only once
+        // its list is settled, and the next execute settles the last first).
         unsafe {
             std::ptr::copy_nonoverlapping(
                 dwords.as_ptr(),
@@ -357,7 +358,7 @@ impl DrawResolver {
         descriptions: Arc<dyn Descriptions>,
         listed: BTreeSet<usize>,
         draws: Arc<Mutex<DrawPipelines>>,
-        held: Arc<Mutex<Held>>,
+        held: Arc<SharedHeld>,
     ) -> Result<DrawResolver, String> {
         let upload = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
@@ -656,13 +657,14 @@ impl DrawResolver {
     /// write, or why not: no region holds it, it cannot be opened, it is
     /// placed without unordered access, or it is over 4 GiB.
     fn writable_region(&self, address: u64) -> Result<WritableRegion, RegionRefusal> {
-        // The held lock is let go before the caller logs through `inner`.
-        let mut held = self.held.lock().unwrap();
-        let (buffer, base, len) = held
+        let (buffer, base, len) = self
+            .held
             .opened_at(&self.device, address)
             .map_err(RegionRefusal::NotOpened)?
             .ok_or(RegionRefusal::NotHeld(address))?;
         let span = Span { base, bytes: len };
+        // The held lock is let go before the caller logs through `inner`.
+        let held = self.held.lock().unwrap();
         if let Some(why) = held.writes_refused(base) {
             return Err(RegionRefusal::Unordered(span, Arc::clone(why)));
         }
@@ -690,7 +692,7 @@ impl DrawResolver {
         first: Region,
     ) -> Option<(u64, Region)> {
         let address = address?;
-        let opened = self.held.lock().unwrap().opened_at(&self.device, address);
+        let opened = self.held.opened_at(&self.device, address);
         match &opened {
             Ok(Some((_, base, _))) if *base == first.base => return None,
             Ok(Some((buffer, base, len))) => {
@@ -1137,11 +1139,7 @@ impl Resolve for DrawResolver {
         // Read in place, as the draw's memory is: the title's indices where
         // it keeps them (run 159: every indexed draw was refused for want
         // of this).
-        let opened = self
-            .held
-            .lock()
-            .unwrap()
-            .opened_at(&self.device, buffer.address);
+        let opened = self.held.opened_at(&self.device, buffer.address);
         let (region, base, len) = match opened {
             Ok(opened) => opened?,
             Err(e) => {
@@ -1561,7 +1559,7 @@ impl DrawResolver {
         let (memory, region) = match address {
             None => (None, Region { base: 0, dwords: 0 }),
             Some(address) => {
-                let opened = self.held.lock().unwrap().opened_at(&self.device, address);
+                let opened = self.held.opened_at(&self.device, address);
                 let (buffer, base, len) = match opened {
                     Ok(Some(opened)) => opened,
                     Ok(None) => return Err(Unresolved::Memory),

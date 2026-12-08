@@ -55,7 +55,9 @@ use super::{
     CREATE_DEPTH_STENCIL_VIEW, CREATE_RENDER_TARGET_VIEW, CREATE_SHADER_RESOURCE_VIEW,
     CREATE_UNORDERED_ACCESS_VIEW, DEVICE_KIND, RESOURCE_KIND, S_OK,
 };
-use crate::shaders::{title_bytes, title_write};
+use crate::shaders::{
+    title_bytes, title_readable, title_write, TitlePages, PAGE_BYTES, RESIDENT_PAGES_MAX,
+};
 use anaconda_measure::Hatch;
 use anaconda_memory::list::shader_view::{self, TextureView};
 use anaconda_memory::list::target::{self, TargetKind, TargetView};
@@ -65,9 +67,13 @@ use anaconda_memory::list::view::{
 use anaconda_native::{with_run, RunContext};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// The most bytes a served view spans. Its bytes are read once to show
-/// they are mapped, so this caps that copy; a larger view stays unserved.
+/// The most bytes a served view spans. Its pages are checked readable, so
+/// this caps that check; a larger view stays unserved.
 const VIEW_BYTES_MAX: u64 = 64 << 10;
+
+// The check answers from the working set for every served view whose
+// pages are resident, at any alignment, not by the slow region query.
+const _: () = assert!(VIEW_BYTES_MAX / PAGE_BYTES < RESIDENT_PAGES_MAX as u64);
 
 /// The served device slots, in the order [`SERVED`] counts them.
 const SERVED_SLOTS: [usize; 5] = [
@@ -285,16 +291,19 @@ fn made(this: *const Object, words: Words) -> Option<BufferView> {
     if !is_kind(this.cast(), DEVICE_KIND) {
         return None;
     }
-    let resource = title_bytes(resource, RESOURCE_DESC_BYTES as u64)?;
-    let view = title_bytes(view, VIEW_DESC_BYTES as u64)?;
+    // Each description is copied once, out of place, before it is decoded:
+    // no copy through the system (run 233). The page map still allocates
+    // once per call, for the one or two pages the descriptions span.
+    let mut pages = TitlePages::default();
+    let resource = pages.read::<RESOURCE_DESC_BYTES>(resource)?;
+    let view = pages.read::<VIEW_DESC_BYTES>(view)?;
     let made = BufferView::checked(&resource, &view)?;
-    // The address must name mapped title memory for the whole view. The
-    // title may rebase it through a window the host cannot see; such an
-    // address reads as unmapped and the call stays unserved.
-    if made.bytes() > VIEW_BYTES_MAX {
+    // The address must name readable title memory for the whole view, as
+    // it stands. The title may rebase it through a window the host cannot
+    // see; such an address reads as unmapped and the call stays unserved.
+    if made.bytes() > VIEW_BYTES_MAX || !title_readable(made.address, made.bytes()) {
         return None;
     }
-    title_bytes(made.address, made.bytes())?;
     title_write(descriptor, &made.descriptor()).then_some(made)
 }
 

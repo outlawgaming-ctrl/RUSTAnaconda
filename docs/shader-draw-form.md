@@ -1135,10 +1135,14 @@ method is proven.
   list; after a failed D3D12 call they are kept until the replayer drops,
   as the GPU may still run it. A failed D3D12 call is logged once, counts
   what the list held as not made, and stops replay for the run.
-- After submitting, execute blocks on the timeline fence with an event. No
-  spin, no timeout. A queue signal made after it then completes at once and
-  is true, because the work is done. This is a marked shortcut until frame
-  time is measured.
+- After submitting, execute returns. The next execute, a heap's close and
+  the frame's read-back first wait on the timeline fence with an event (no
+  spin, no timeout) and then do what waited for the list: probes, stops,
+  the resolver's rings, the kept pipelines. The lists' value writes,
+  timestamps and signals, and every queue signal the title makes, are made
+  by one thread once the GPU has run all the work before them, in the order
+  they came; an execute and the frame-token wait first wait for those too
+  (§12.4 step 23). Before that step execute blocked to its end.
 - A list call that was not recorded marks the recording, and every draw,
   clear and dispatch after the mark is refused, first among the decode's
   reasons, as `Unresolved::Marked`: the unserved calls include the stencil
@@ -3123,3 +3127,92 @@ compute, and drawn from what the waves exported.
    Windows CI; and an `anaconda-measure` before/after run, which needs
    the game: every launch block, draws' and mesh passes' included, grew
    by the third region's three dwords.
+23. Built, cost and the GPU wait's place (after the profile of run 233).
+   What is
+   made or refused is unchanged; every hatch count is too, except that
+   `Hatch::ShaderStopped` is counted at the settle's next reader (below).
+   - The wait for each execute's host list to run is timed
+     (`GpuWaits`): the `[measure] replay:` line adds `GPU waits N
+     totalling T ms, longest L ms` (`GPU waits busy` while an execute
+     holds the replay). A wait of `SLOW_GPU_WAIT` (50 ms) or more logs
+     what its execute made (`Executed::slow_wait_line`: draws,
+     dispatches, mesh draws, probed textures and list splits), for the
+     first `SLOW_GPU_WAITS_LOGGED` (32) of a run. The indirect flushes'
+     waits and the capture's read-back are not in the count.
+   - The end-of-execute wait moves to the next user of the replayer
+     (`Replayer::settle`): the next execute, a heap's close (`idle`), the
+     frame's read-back and the replayer's drop. The execute's pipelines,
+     probes and the stops buffers of its dispatches wait in a pending
+     record; the settle reads them as the execute's end did, frees the
+     resolver's rings and keeps the stop reasons, which the next execute
+     or `GpuMemory::finish_work` reports (`Hatch::ShaderStopped`; the
+     stops of executes after the title's last frame-token or queue wait
+     are not counted). `REPLAY_SLOTS`
+     stays 1 and the flushes keep their own waits, so a split is still
+     exact and no two executes' lists merge on the submit thread. The
+     `GPU waits` count is now taken at the settle: the time the title
+     still waits for the GPU, not the list's whole run.
+   - The title's value writes, timestamps and signals of an execute, and
+     every queue `Signal`, go to one thread (`AfterWork`,
+     `GpuMemory::after_work`), which waits on the timeline with its own
+     event and makes them in the order they came, each only once the GPU
+     reached the value last sent when it came (`Completions`). The plan
+     moved only the lists' writes; the queue `Signal` completed its fence
+     at once, which was true only while execute blocked, so it moves too.
+     An action is made at once when nothing is held and the GPU has run
+     all it was sent. A queue `Wait` on a fence still short first waits
+     for the GPU and the held writes (`GpuMemory::finish_work`), so the
+     `queue waits unmet when made` count means what it did before this
+     step and compares with earlier runs.
+   - A free of title memory (`TitleHeaps::release`) first waits for the
+     held writes, which may target its pages, so none lands in memory
+     reused after the free.
+   - A region whose heap open panics is closed again and its waiters
+     woken (`OpenUnwind`), so no later lookup or close waits forever.
+   - Every execute first waits for the GPU and for those writes
+     (`GpuMemory::finish_work`), before its CPU buffer copies, its reads
+     of title memory and its check of the lists' waits, which therefore
+     see what they saw when execute blocked. Device method 80 op 2 (the
+     frame-token wait) does too, before the frame clock, as the title may
+     reuse the frame's memory after it. What overlaps the GPU is the
+     title's own work between two executes.
+   - After a failed wait the thread makes the writes at once, as an
+     execute made them after a host failure before. A settle whose wait
+     fails ends the replay as a failed submit does; the execute it
+     belongs to was already counted made.
+   - The buffer view call (device slot 70) copies nothing through the
+     system: its two descriptions are read in place once each
+     (`TitlePages::read`), and the view's bytes are checked readable
+     (`title_readable`) where a copy of up to 64 KiB proved them mapped.
+     Both are a point in time, as the copy was; the write check is
+     unchanged. `resident_pages` takes up to 17 pages (an unaligned
+     64 KiB view, checked at compile time against the view cap) in an
+     array on the stack, not a `Vec`. A committed page not in the working
+     set still goes to the region query (`VirtualQuery`), which the copy
+     did not need; the next profile shows whether that costs.
+   - A title region's heap is opened with the regions' lock let go
+     (`SharedHeld::opened_at`, `OpenSlot`): the first caller marks the
+     region opening and opens it unlocked; another caller for it waits on
+     a condition variable for that open; a close (a commit that grows an
+     open allocation, a free) waits for it too, so a region is neither
+     closed nor freed while it opens. Lookups (`region`, `find`) no
+     longer wait for an open (run 233: one held every record thread for
+     663 ms). The lock stays a `Mutex`, not the plan's `RwLock`: the
+     stall was one long hold, not many readers, and the lookups are
+     short. The lock order stays replay, then held. A heap opened at
+     commit (`Opening::AtCommit`) still opens under the lock, before the
+     region is mapped.
+
+   Proof: compiled and unit tested (the GPU wait's tally, cap and texts;
+   the order of held work: never ahead of its value, never out of order,
+   a lower value pushed later waits, seen failing without that clamp;
+   the queue's writes and signals held while the GPU's work runs and
+   made before the next execute's wait check, seen failing without that
+   wait; a served buffer view's descriptor equals the decode's record,
+   and null, unmapped and over-the-cap views are refused as before; one
+   of two openers opens and the other waits, a failed open is tried
+   again), and clippy-clean for a Windows target. The WARP tests changed
+   or added (a write held for an execute is made only after its list
+   ran; the next execute reads what an unsettled execute's dispatch
+   wrote) and the Windows unit test of 17 resident pages were compiled,
+   not run. Not run in the game; no speed is measured here.

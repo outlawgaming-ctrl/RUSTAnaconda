@@ -1,6 +1,7 @@
 //! The D3D12 code: Windows only. Everything it decides that can be decided
 //! without a GPU lives in the crate's other modules and is tested there.
 
+pub mod after_work;
 pub mod blit;
 mod commands;
 pub mod context;

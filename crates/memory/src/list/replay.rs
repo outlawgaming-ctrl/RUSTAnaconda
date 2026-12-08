@@ -600,6 +600,26 @@ pub struct Executed {
 }
 
 impl Executed {
+    /// The line said of a wait of `waited` for the GPU to run this
+    /// execute's host list ([`crate::SLOW_GPU_WAIT`] or more): what the
+    /// list held, with the textures `probes` copied for probing and the
+    /// times it was `splits` (docs/shader-draw-form.md §12.4).
+    pub fn slow_wait_line(
+        &self,
+        waited: std::time::Duration,
+        probes: usize,
+        splits: u64,
+    ) -> String {
+        format!(
+            "a GPU wait of {} ms: its execute made {} draws, {} dispatches and {} mesh draws, \
+             probed {probes} textures and split its list {splits} times",
+            waited.as_millis(),
+            self.draws_made,
+            self.dispatches_made,
+            self.draws_mesh_launch_assumed,
+        )
+    }
+
     /// Counts one draw the host `made`, or why not.
     fn count_draw(&mut self, made: Result<Made, Unresolved>) {
         match made {
@@ -2373,6 +2393,21 @@ fn scissor_valid(&[left, top, right, bottom]: &[i32; 4]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_slow_wait_says_what_its_execute_held() {
+        let executed = super::Executed {
+            draws_made: 7,
+            dispatches_made: 3,
+            draws_mesh_launch_assumed: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            executed.slow_wait_line(std::time::Duration::from_micros(110_900), 1, 4),
+            "a GPU wait of 110 ms: its execute made 7 draws, 3 dispatches and 2 mesh draws, \
+             probed 1 textures and split its list 4 times"
+        );
+    }
+
     use super::super::barrier::tests::record;
     use super::super::fixtures::{compute, indexed, le};
     use super::super::resolve::dispatch_sgprs;

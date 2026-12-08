@@ -500,7 +500,17 @@ impl Title {
 
     /// What replaying `list` made of it.
     fn execute(&self, list: &Recording) -> Executed {
-        self.heaps().execute(&[list])
+        self.execute_all(&[list])
+    }
+
+    /// What replaying `lists` made of them, once the GPU has run them
+    /// (`TitleHeaps::settle`), with the stop reasons they reached.
+    fn execute_all(&self, lists: &[&Recording]) -> Executed {
+        let executed = self.heaps().execute(lists);
+        Executed {
+            stops_reached: executed.stops_reached + self.heaps().settle(),
+            ..executed
+        }
     }
 }
 
@@ -1213,7 +1223,7 @@ fn a_dispatch_after_a_draw_that_read_its_region_starts_a_new_host_list() {
         [COUNT_GROUPS, 1, 1],
     );
     let sent = gpu.queue().timeline().sent();
-    let executed = title.heaps().execute(&[&draw, &dispatch]);
+    let executed = title.execute_all(&[&draw, &dispatch]);
     assert_eq!(
         executed,
         Executed {
@@ -1232,7 +1242,7 @@ fn a_dispatch_after_a_draw_that_read_its_region_starts_a_new_host_list() {
         "the draw's list, then the dispatch's"
     );
     // SAFETY: the allocation lives as long as `title`; the replayer has
-    // waited for its lists before `execute` returns.
+    // waited for its lists before `execute_all` returns.
     let count = unsafe { *title.host.cast::<u32>().add(COUNT_AT / 4) };
     assert_eq!(count, COUNT_GROUPS * GROUP_LANES);
 }
@@ -1352,6 +1362,53 @@ fn an_indirect_dispatch_runs_the_groups_a_dispatch_before_it_wrote() {
     );
 }
 
+/// What this proves (docs/shader-draw-form.md §12.4 step 23): an execute
+/// returns once its list is submitted, and the next execute first waits
+/// for it (`Replayer::settle`): an indirect dispatch there reads, in place,
+/// the argument the first execute's dispatch wrote, and runs that many
+/// groups. The first execute is not settled by the test.
+#[test]
+fn the_next_execute_reads_what_an_unsettled_execute_wrote() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    let title = Title::of(&gpu, counts(), BTreeSet::new(), |dwords| {
+        dwords.fill(UNTOUCHED);
+        dwords[COUNT_AT / 4..][..3].copy_from_slice(&[0, 1, 1]);
+        dwords[SECOND_COUNT_AT / 4] = 0;
+    });
+    let buffer = title.host as u64 + COUNT_AT as u64;
+    let writer = writing_list(Some(buffer), [1, 1, 1], buffer);
+    let first = title.heaps().execute(&[&writer]);
+    assert_eq!(first.dispatches_made, 1, "{first:?}");
+
+    let bound = count_list(Some(title.host as u64 + SECOND_COUNT_AT as u64), [1, 1, 1]);
+    let mut reader = Recording::new();
+    let (_, bind) = bound.commands().split_last().unwrap();
+    bind.iter().for_each(|&command| reader.push(command));
+    let index = reader.commands().len();
+    reader.push(Command::DispatchIndirect {
+        arguments: 0,
+        offset: 0,
+    });
+    let argument = Argument {
+        at: buffer,
+        buffer,
+        writer: Writer::Barrier,
+    };
+    reader.set_arguments(vec![(index, argument)]);
+    let second = title.execute(&reader);
+    assert_eq!(second.dispatches_made, 1, "{second:?}");
+    assert_eq!(second.indirect_flushes, 0, "the settle waited, not a flush");
+    // SAFETY: inside the allocation, which lives as long as `title`;
+    // `execute` settled both lists.
+    let dword = |at: usize| unsafe { *title.host.cast::<u32>().add(at / 4) };
+    assert_eq!(dword(COUNT_AT), GROUP_LANES, "the argument's x");
+    assert_eq!(dword(SECOND_COUNT_AT), GROUP_LANES * GROUP_LANES);
+}
+
 /// What this proves (compute replay plan C6): an indirect mesh dispatch
 /// whose argument buffer a made dispatch had open, in an earlier list of
 /// the same execute, is read only after the host waited for that
@@ -1387,7 +1444,7 @@ fn an_indirect_mesh_dispatch_after_a_made_dispatch_waits_and_draws() {
     let mut read = mesh_list_ending(title.host as u64, indirect);
     let index = read.commands().len() - 1;
     read.set_arguments(vec![(index, argument)]);
-    let executed = title.heaps().execute(&[&writer, &read]);
+    let executed = title.execute_all(&[&writer, &read]);
     assert_eq!(executed.dispatches_made, 1);
     assert_eq!(executed.draws_made, 1, "{executed:?}");
     assert_eq!(executed.draws_refused.total(), 0);
