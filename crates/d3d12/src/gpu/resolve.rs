@@ -1723,6 +1723,10 @@ impl Resolve for DrawResolver {
                             "region {n} {span} from root table {} slot {}",
                             from.parameter, from.slot
                         )),
+                        OpenedFor::HeapRecord(index) => Some(format!(
+                            "region {n} {span} from the heap record {} (root constant {}[{}])",
+                            index.record, index.parameter, index.word
+                        )),
                     }
                 })
                 .collect();
