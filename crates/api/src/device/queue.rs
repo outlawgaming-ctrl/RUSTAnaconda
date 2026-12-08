@@ -975,6 +975,50 @@ mod tests {
     }
 
     #[test]
+    fn an_execute_reads_a_table_as_far_as_its_program_s_rows_name() {
+        // A program number no other test logs, so the cap is this test's.
+        let program = usize::MAX - 0xc0e;
+        // 26 descriptors, the last a raw V# a read of eight would miss.
+        let mut table = vec![[0u32; 8]; 26];
+        table[25][..3].copy_from_slice(&[0x2500, 0, 4]);
+        let handle = table.as_mut_ptr() as u64;
+        let commands = [
+            Command::ComputePipeline(ComputePipeline {
+                program,
+                form: ComputeForm::Waves,
+                writes: anaconda_memory::list::ProgramWrites::Unknown,
+                view_heap: false,
+                depth_assumed: false,
+                past_bound_zero: false,
+                lds_assumed: false,
+            }),
+            Command::ComputeRootTable { index: 2, handle },
+            Command::Dispatch { x: 1, y: 1, z: 1 },
+        ];
+        let read_of = |named: Option<u16>| {
+            let l = list(&commands);
+            if let Some(named) = named {
+                let mut slots = anaconda_memory::list::ProgramSlots::default();
+                slots.slots_named[2] = named;
+                l.recording().set_program_slots(program, slots);
+            }
+            let gpu = Fake::default();
+            hand_over(&gpu, &[l], &HatchTally::new());
+            let read = gpu.dispatch_tables.lock().unwrap()[0].clone().unwrap();
+            read[0].descriptors.clone().unwrap()
+        };
+        let named = read_of(Some(26));
+        assert_eq!(named.len(), 26, "every slot the rows name");
+        assert_eq!(named[25].raw[..3], [0x2500, 0, 4]);
+        let unnamed = read_of(None);
+        assert_eq!(
+            unnamed.len(),
+            anaconda_memory::list::table::DESCRIPTORS_READ,
+            "no entry: the default read"
+        );
+    }
+
+    #[test]
     fn a_table_on_an_unmapped_page_is_unread_not_a_fault() {
         // A program number no other test logs, so the cap is this test's.
         let program = usize::MAX - 0xc0c;

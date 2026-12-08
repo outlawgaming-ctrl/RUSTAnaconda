@@ -139,21 +139,28 @@ impl fmt::LowerHex for SlotMask {
     }
 }
 
-/// How many slots of each table the launch rows name, by root parameter
-/// below [`WRITE_SLOT_TABLES`], then the view heap's, which no table row
-/// names and so is 0: for each, the highest slot named plus one, 0 when
-/// none is named (docs/shader-draw-form.md §12.4 step 41).
-pub type SlotsNamed = [u16; WRITE_SLOT_TABLES + 1];
+/// The root parameters a table can be bound at: a root signature holds
+/// at most 64 dwords, and a table takes one.
+pub const ROOT_PARAMETERS: usize = 64;
+
+/// How many slots of each table the launch rows name, by root parameter,
+/// every one a root signature can bind a table at, not only those below
+/// [`WRITE_SLOT_TABLES`]: for each, the highest slot named plus one, 0
+/// when none is named (docs/shader-draw-form.md §12.4 step 41). The view
+/// heap has none: no table row names it.
+pub type SlotsNamed = [u16; ROOT_PARAMETERS];
+
+/// [`SlotsNamed`] with no slot named.
+pub const NO_SLOTS_NAMED: SlotsNamed = [0; ROOT_PARAMETERS];
 
 /// [`SlotsNamed`] of the slots `table_slots` gives: those of a parameter
-/// at or past [`WRITE_SLOT_TABLES`] are not kept. A slot of `u16::MAX`
-/// counts as `u16::MAX` slots.
+/// at or past [`ROOT_PARAMETERS`], which no root signature binds, are not
+/// kept. A slot of `u16::MAX` counts as `u16::MAX` slots.
 pub fn slots_named(table_slots: &[(u8, u16)]) -> SlotsNamed {
-    let mut named = SlotsNamed::default();
+    let mut named = NO_SLOTS_NAMED;
     for &(parameter, slot) in table_slots {
-        let parameter = usize::from(parameter);
-        if parameter < WRITE_SLOT_TABLES {
-            named[parameter] = named[parameter].max(slot.saturating_add(1));
+        if let Some(count) = named.get_mut(usize::from(parameter)) {
+            *count = (*count).max(slot.saturating_add(1));
         }
     }
     named
@@ -864,17 +871,17 @@ mod tests {
         let named = slots_named(&slots);
         assert_eq!(named[0], 26);
         assert_eq!(named[1], 10);
-        assert_eq!(named[2..], [0; WRITE_SLOT_TABLES - 1], "none named");
-        assert_eq!(named[WRITE_SLOTS_HEAP], 0, "no row names the heap");
+        assert!(named[2..].iter().all(|&count| count == 0), "none named");
         // Out of order, and a slot alone well past the others.
         assert_eq!(slots_named(&[(2, 185), (2, 86)])[2], 186);
-        // A parameter past those kept, and the highest slot there is.
-        assert_eq!(
-            slots_named(&[(WRITE_SLOT_TABLES as u8, 3)]),
-            SlotsNamed::default()
-        );
+        // A parameter past the write-slot tables is kept; one past any
+        // root signature's is not.
+        let past = WRITE_SLOT_TABLES as u8;
+        assert_eq!(slots_named(&[(past, 3)])[usize::from(past)], 4);
+        assert_eq!(slots_named(&[(ROOT_PARAMETERS as u8, 3)]), NO_SLOTS_NAMED);
+        // The highest slot there is.
         assert_eq!(slots_named(&[(0, u16::MAX)])[0], u16::MAX);
-        assert_eq!(slots_named(&[]), SlotsNamed::default());
+        assert_eq!(slots_named(&[]), NO_SLOTS_NAMED);
     }
 
     #[test]

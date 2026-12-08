@@ -2910,7 +2910,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_slot_named_past_the_most_read_is_said_by_its_table() {
-        let mut named = SlotsNamed::default();
+        let mut named = anaconda_pipeline::launch::NO_SLOTS_NAMED;
         named[0] = 26;
         named[2] = SLOTS_READ_MOST as u16;
         assert_eq!(slots_past_read(&named), None, "the last slot read");

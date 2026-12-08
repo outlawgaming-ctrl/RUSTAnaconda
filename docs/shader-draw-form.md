@@ -4248,6 +4248,81 @@ compute, and drawn from what the waves exported.
     Not run in the game: the next run says whether that program's
     dispatches are made and what refuses or stops them next.
 
+41. Built, every table slot a compute program's launch rows name is read
+    and checked (after a run in which programs whose rows name slots far
+    past the first eight of a table were made and stopped at a load
+    through a slot never read, or through a buffer no region was opened
+    for). **The read:** the queue read the first eight
+    descriptors of each table. It now reads each compute table as far as
+    the most any dispatch of the list wants of that handle: every slot
+    the program's rows name (`ProgramSlots::slots_named`, the highest
+    slot plus one, from the rows `compute_writes` already parses, for
+    every root parameter a table can be bound at, not only the seven
+    whose write slots are kept), at
+    least eight and at most `SLOTS_READ_MOST`, 256 (8 KiB a table); a
+    program naming a slot past that is logged once and the slot stays
+    unread. The view heap's first records, graphics tables and a program
+    with no entry keep eight. The read takes the longest readable prefix
+    of whole descriptors (`TitlePages::read_prefix`), so a table near the
+    end of its commit is read up to the end instead of being lost whole;
+    a slot past the prefix is not read. The program's slots ride on the
+    recording by program number (`Recording::program_slots`), not in the
+    bind, so a `Command` does not grow; `ComputePipeline` no longer holds
+    its write slots. **The masks:** a table's slot masks are one 64-bit
+    `SlotMask` (`anaconda_pipeline::launch`), so a store through slot 33
+    is named; a store past slot 63 stays not known. Every mask bit at or
+    past the descriptors read is unknown, so a store through heap record
+    9 with eight read, or past a prefix, leaves the writes not known. The
+    unserved slots are a sorted list, as any slot read may be named.
+    **The check:** `dispatch_buffers` checks every named slot the same
+    way, and a slot past the bytes read is refused by its slot; a slot
+    the program reads no buffer from is passed over once its table was
+    read, read that far or not. A slot
+    that holds a V# the title wrote itself, with a bound, is now the
+    buffer of the bytes it bounds (`BufferView::bounded`), unless an
+    unserved view creation last named the slot; a bound of 0, as a handle
+    number decodes, is still refused. That is what the console's wave
+    reads, so no hatch; a made dispatch may store through it in place,
+    within its regions, and replay takes its writes as not known.
+    **Evidence:** the first dispatch of each program
+    `ANACONDA_DUMP_COMPUTE` names that the host takes, made or refused,
+    logs once each named buffer slot's dwords and the held commit of its
+    buffer, the regions its tables, view heap and named buffers want
+    folded with no cap (`regions_wanted`: a `PastMost` count stops at the
+    first buffer past the most, so it does not size them), each span
+    marked when its last byte lies in another commit, with how many of
+    those regions hold a buffer or the first table, and each table's
+    and the heap's commit with whether it is all committed and whether,
+    open, it takes unordered access. Nothing is opened for these lines.
+    No switch and no hatch. Not measured: the queue now reads and copies
+    up to 256 descriptors a table at each execute; the
+    `anaconda-measure` numbers before and after are owed from the next
+    run. Expected: programs that were made and stopped
+    may now be refused `Memory` `PastMost`, as more named buffers want
+    regions than the three given; the counts move between
+    `ShaderStopped` and the refusals. That is the evidence that sizes the
+    regions, not a regression.
+
+    Proof: compiled and unit tested (a slot mask's bounds; the slots
+    named by parameter; a store through slot 8 and 33 named and through
+    64 refused; a table of 40 read whole and a prefix leaving later slots
+    unknown; an unserved slot found past the first eight; a heap store
+    past the eight read not known, seen failing without the past-read
+    bit; the most wanted of a handle kept, seen failing without it; a
+    prefix read stopping at an unreadable page; named slots 8, 21 and 185
+    giving their buffers, and a no-buffer slot past the bytes read
+    passed over; a table read as far as its program's rows name at the
+    execute, seen failing with the read held at eight; a title-written
+    V# taken, and a bound of 0, an
+    image's descriptor and an unserved one refused, the last seen failing
+    without its check; a made dispatch storing through a title-written V#
+    writing what is not known; the regions wanted fold, a straddling
+    buffer marked; `Command` no
+    larger than before), and clippy-clean for a Windows target. Not run
+    in the game: the next run's evidence lines say how many regions each
+    program wants, what its named slots hold, and whether its tables'
+    commits can be given as regions.
+
 42. Built, DXC compiles every entry by default (`ANACONDA_DXC_LEAST_BYTES`
     1, was 512 KiB, step 37). **Why:** with FXC on the entries under the
     threshold, a title run's compile workers spent most of their time on
@@ -4265,64 +4340,3 @@ compute, and drawn from what the waves exported.
     Proof: compiled and unit tested (the threshold rule, the switch's
     default equal to the constant). Run in the game with the switch set
     to 1 before this change; the default itself is not yet run there.
-41. Built, every table slot a compute program's launch rows name is read
-    and checked (after a run in which programs whose rows name slots far
-    past the first eight of a table were made and stopped at a load
-    through a slot never read, or through a buffer no region was opened
-    for). **The read:** the queue read the first eight
-    descriptors of each table. It now reads each compute table as far as
-    the most any dispatch of the list wants of that handle: every slot
-    the program's rows name (`ProgramSlots::slots_named`, the highest
-    slot plus one, from the rows `compute_writes` already parses), at
-    least eight and at most `SLOTS_READ_MOST`, 256 (8 KiB a table); a
-    program naming a slot past that is logged once and the slot stays
-    unread. The view heap's first records, graphics tables and a program
-    with no entry keep eight. The read takes the longest readable prefix
-    of whole descriptors (`TitlePages::read_prefix`), so a table near the
-    end of its commit is read up to the end instead of being lost whole;
-    a slot past the prefix is not read. The program's slots ride on the
-    recording by program number (`Recording::program_slots`), not in the
-    bind, so a `Command` does not grow; `ComputePipeline` no longer holds
-    its write slots. **The masks:** a table's slot masks are one 64-bit
-    `SlotMask` (`anaconda_pipeline::launch`), so a store through slot 33
-    is named; a store past slot 63 stays not known. Every mask bit at or
-    past the descriptors read is unknown, so a store through heap record
-    9 with eight read, or past a prefix, leaves the writes not known. The
-    unserved slots are a sorted list, as any slot read may be named.
-    **The check:** `dispatch_buffers` checks every named slot the same
-    way, and a slot past the bytes read is refused by its slot. A slot
-    that holds a V# the title wrote itself, with a bound, is now the
-    buffer of the bytes it bounds (`BufferView::bounded`), unless an
-    unserved view creation last named the slot; a bound of 0, as a handle
-    number decodes, is still refused. That is what the console's wave
-    reads, so no hatch; a made dispatch may store through it in place,
-    within its regions, and replay takes its writes as not known.
-    **Evidence:** the first dispatch of each program
-    `ANACONDA_DUMP_COMPUTE` names that the host takes, made or refused,
-    logs once each named slot's dwords and the held commit of its buffer,
-    the regions its tables, view heap and named buffers want folded with
-    no cap (`regions_wanted`: a `PastMost` count stops at the first
-    buffer past the most, so it does not size them), and each table's
-    and the heap's commit with whether it is all committed and whether,
-    open, it takes unordered access. Nothing is opened for these lines.
-    No switch and no hatch. Expected: programs that were made and stopped
-    may now be refused `Memory` `PastMost`, as more named buffers want
-    regions than the three given; the counts move between
-    `ShaderStopped` and the refusals. That is the evidence that sizes the
-    regions, not a regression.
-
-    Proof: compiled and unit tested (a slot mask's bounds; the slots
-    named by parameter; a store through slot 8 and 33 named and through
-    64 refused; a table of 40 read whole and a prefix leaving later slots
-    unknown; an unserved slot found past the first eight; a heap store
-    past the eight read not known, seen failing without the past-read
-    bit; the most wanted of a handle kept, seen failing without it; a
-    prefix read stopping at an unreadable page; named slots 8, 21 and 185
-    giving their buffers; a title-written V# taken, and a bound of 0, an
-    image's descriptor and an unserved one refused, the last seen failing
-    without its check; a made dispatch storing through a title-written V#
-    writing what is not known; the regions wanted fold; `Command` no
-    larger than before), and clippy-clean for a Windows target. Not run
-    in the game: the next run's evidence lines say how many regions each
-    program wants, what its named slots hold, and whether its tables'
-    commits can be given as regions.

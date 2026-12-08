@@ -15,9 +15,11 @@
 //! assumes ([`fetch_assumed_line`], F8).
 
 use super::replay::{Bindings, ComputeDispatch, Draw, MeshDraw, Unresolved};
-use super::table::{ReadDescriptor, TableDescriptor, TableRead, DESCRIPTOR_DWORDS};
+use super::table::{
+    ReadDescriptor, TableDescriptor, TableRead, DESCRIPTOR_DWORDS, TABLE_READ_BYTES,
+};
 use super::target::Target;
-use super::view::BufferView;
+use super::view::{BufferView, DESCRIPTOR_BYTES};
 use super::{RootView, VertexBuffer};
 use crate::DrawPipeline;
 use anaconda_pipeline::launch::{Launch, LaunchRefusal, Source, SourceKind, StageMap};
@@ -265,7 +267,9 @@ fn read_slot(read: Option<&TableRead>, slot: u16) -> Option<&ReadDescriptor> {
 /// follow it. A slot of `non_buffer`, which the program never reads a
 /// buffer descriptor from
 /// (`anaconda_shader::container::non_buffer_slots`), is passed over
-/// once its table was read, whatever it holds: an image's T# there is the
+/// once its table was read, whatever it holds or whether that slot was
+/// read (one past [`super::table::SLOTS_READ_MOST`] or past a readable
+/// prefix is not): an image's T# there is the
 /// image instruction's to take or refuse by its own name, not this
 /// check's, and a buffer view there is memory the program reads no
 /// buffer from, so no region is opened for it.
@@ -277,6 +281,11 @@ pub fn dispatch_buffers(
     let mut buffers = Vec::new();
     for &(parameter, slot) in slots {
         let read = table_read(dispatch, parameter);
+        // Passed over once its table was read, read that far or not.
+        let table_read = read.is_some_and(|read| read.descriptors.is_some());
+        if table_read && non_buffer.contains(&(parameter, slot)) {
+            continue;
+        }
         let descriptor = read_slot(read, slot);
         let refusal = DescriptorRefusal {
             parameter,
@@ -284,9 +293,6 @@ pub fn dispatch_buffers(
             raw: descriptor.map(|descriptor| descriptor.raw),
         };
         let descriptor = descriptor.ok_or(refusal)?;
-        if non_buffer.contains(&(parameter, slot)) {
-            continue;
-        }
         // A buffer of no bytes needs no region; unless an unserved view
         // creation last named the slot, so the title's GPU reads a buffer
         // there that these dwords do not name.
@@ -457,27 +463,46 @@ impl std::fmt::Display for WantedFor {
     }
 }
 
-/// The title addresses `dispatch` wants regions for, each with what for,
-/// in order: each table `map` names that the dispatch binds, in launch
-/// order; the view heap when `map` names it and one is bound; then the
-/// buffer of each of `slots` (root parameter and slot) not in
-/// `non_buffer` that a host record or a decode with a bound names. No
-/// region is opened for them: evidence for how many a dispatch wants.
+/// The title spans `dispatch` wants regions for, each with what for, its
+/// first byte and its bytes, in order: each table `map` names that the
+/// dispatch binds, in launch order, as far as `slots` name of it (one
+/// descriptor at least); the view heap when `map` names it and one is
+/// bound, as far as its records are read; then the buffer of each of
+/// `slots` (root parameter and slot) not in `non_buffer` that a host
+/// record or a decode with a bound names. No region is opened for them:
+/// evidence for how many a dispatch wants.
 pub fn wanted_addresses(
     map: &StageMap,
     slots: &[(u8, u16)],
     non_buffer: &[(u8, u16)],
     dispatch: &ComputeDispatch<'_>,
-) -> Vec<(WantedFor, u64)> {
+) -> Vec<(WantedFor, u64, u64)> {
+    let descriptor = DESCRIPTOR_BYTES as u64;
+    let table_bytes = |parameter: u8| {
+        let named = slots
+            .iter()
+            .filter(|&&(p, _)| p == parameter)
+            .map(|&(_, slot)| u64::from(slot) + 1)
+            .max();
+        named.unwrap_or(1) * descriptor
+    };
     let mut wanted = Vec::new();
     for source in &map.sources {
         match source.kind {
             SourceKind::Table { parameter } => {
                 let handle = dispatch.tables.get(&u32::from(parameter));
-                wanted.extend(handle.map(|&handle| (WantedFor::Table(parameter), handle)));
+                wanted.extend(
+                    handle.map(|&handle| {
+                        (WantedFor::Table(parameter), handle, table_bytes(parameter))
+                    }),
+                );
             }
             SourceKind::ViewHeap => {
-                wanted.extend(dispatch.view_heap.map(|heap| (WantedFor::ViewHeap, heap)));
+                wanted.extend(
+                    dispatch
+                        .view_heap
+                        .map(|heap| (WantedFor::ViewHeap, heap, TABLE_READ_BYTES)),
+                );
             }
             _ => {}
         }
@@ -494,63 +519,91 @@ pub fn wanted_addresses(
                 .collect();
             let view =
                 BufferView::from_descriptor(&bytes).or_else(|| title_written_view(descriptor))?;
-            Some((WantedFor::Slot(parameter, slot), view.address))
+            Some((WantedFor::Slot(parameter, slot), view.address, view.bytes()))
         });
     wanted.extend(buffers);
     wanted
 }
 
-/// One held commit (base and bytes) that addresses a dispatch wants lie
-/// in, with each of them and what for; `commit` is `None` for those no
-/// held commit holds ([`regions_wanted`]).
+/// One held commit (base and bytes) that spans a dispatch wants start in,
+/// with each of their first bytes and what for; `commit` is `None` for
+/// those no held commit holds ([`regions_wanted`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegionWanted {
-    /// The commit, `None` for addresses in none.
+    /// The commit, `None` for spans starting in none.
     pub commit: Option<(u64, u64)>,
-    /// What lies in it, in the order wanted.
+    /// What starts in it, in the order wanted.
     pub wanted: Vec<(WantedFor, u64)>,
+    /// What among `wanted` ends in another commit, or in none: one region
+    /// does not hold it.
+    pub straddling: Vec<WantedFor>,
+    /// Whether it holds a buffer or the first table wanted: the regions
+    /// the host gives a dispatch today, the view heap and later tables
+    /// not among them.
+    pub given: bool,
 }
 
-/// The distinct commits `wanted` lies in, each once, by `region_of` (a
-/// held-commit lookup that opens nothing), in the order first wanted;
-/// the addresses in none last, together. Folded with no cap, where
-/// [`dispatch_regions`] stops at the first buffer past its most: how many
-/// regions a dispatch wants (docs/shader-draw-form.md §12.4 step 41).
+/// The distinct commits the spans of `wanted` start in, each once, by
+/// `region_of` (a held-commit lookup that opens nothing), in the order
+/// first wanted; the spans in none last, together. A span whose last
+/// byte `region_of` puts elsewhere is straddling. Folded with no cap,
+/// where [`dispatch_regions`] stops at the first buffer past its most:
+/// how many regions a dispatch wants (docs/shader-draw-form.md §12.4
+/// step 41).
 pub fn regions_wanted(
-    wanted: &[(WantedFor, u64)],
+    wanted: &[(WantedFor, u64, u64)],
     region_of: impl Fn(u64) -> Option<(u64, u64)>,
 ) -> Vec<RegionWanted> {
+    let first_table = wanted
+        .iter()
+        .map(|&(what, ..)| what)
+        .find(|what| matches!(what, WantedFor::Table(_)));
     let mut regions: Vec<RegionWanted> = Vec::new();
-    let mut not_held = Vec::new();
-    for &(what, at) in wanted {
-        let Some(commit) = region_of(at) else {
-            not_held.push((what, at));
-            continue;
+    for &(what, at, bytes) in wanted {
+        let commit = region_of(at);
+        let last = at.saturating_add(bytes.max(1) - 1);
+        let straddles = region_of(last) != commit;
+        let given = matches!(what, WantedFor::Slot(..)) || Some(what) == first_table;
+        let region = match regions.iter_mut().position(|r| r.commit == commit) {
+            Some(n) => &mut regions[n],
+            None => {
+                regions.push(RegionWanted {
+                    commit,
+                    wanted: Vec::new(),
+                    straddling: Vec::new(),
+                    given: false,
+                });
+                regions.last_mut().expect("just pushed")
+            }
         };
-        match regions.iter_mut().find(|r| r.commit == Some(commit)) {
-            Some(region) => region.wanted.push((what, at)),
-            None => regions.push(RegionWanted {
-                commit: Some(commit),
-                wanted: vec![(what, at)],
-            }),
+        region.wanted.push((what, at));
+        if straddles {
+            region.straddling.push(what);
         }
+        region.given |= given;
     }
-    if !not_held.is_empty() {
-        regions.push(RegionWanted {
-            commit: None,
-            wanted: not_held,
-        });
-    }
+    // The spans in no held commit go last.
+    regions.sort_by_key(|r| r.commit.is_none());
     regions
 }
 
-/// The line on `regions` ([`regions_wanted`]): how many commits, then
-/// each with what lies in it, then what lies in none.
+/// The line on `regions` ([`regions_wanted`]): how many commits, and how
+/// many of those hold a buffer or the first table (the count without the
+/// view heap and later tables as regions), then each with what starts in
+/// it, a straddling one marked, then what starts in none.
 pub fn regions_wanted_line(regions: &[RegionWanted]) -> String {
-    let said = |wanted: &[(WantedFor, u64)]| {
-        let each: Vec<_> = wanted
+    let said = |region: &RegionWanted| {
+        let each: Vec<_> = region
+            .wanted
             .iter()
-            .map(|(what, at)| format!("{what} at {at:#x}"))
+            .map(|(what, at)| {
+                let straddles = if region.straddling.contains(what) {
+                    " straddles"
+                } else {
+                    ""
+                };
+                format!("{what} at {at:#x}{straddles}")
+            })
             .collect();
         each.join(", ")
     };
@@ -558,28 +611,38 @@ pub fn regions_wanted_line(regions: &[RegionWanted]) -> String {
         .iter()
         .filter_map(|r| {
             let (base, len) = r.commit?;
-            Some(format!("{base:#x}+{len:#x} [{}]", said(&r.wanted)))
+            Some(format!("{base:#x}+{len:#x} [{}]", said(r)))
         })
         .collect();
-    let mut line = format!("regions wanted {}: {}", held.len(), held.join("; "));
+    let given = regions
+        .iter()
+        .filter(|r| r.commit.is_some() && r.given)
+        .count();
+    let mut line = format!(
+        "regions wanted {} ({given} for buffers and the first table): {}",
+        held.len(),
+        held.join("; ")
+    );
     if let Some(none) = regions.iter().find(|r| r.commit.is_none()) {
-        line.push_str(&format!("; in no held commit [{}]", said(&none.wanted)));
+        line.push_str(&format!("; in no held commit [{}]", said(none)));
     }
     line
 }
 
-/// The line on each of `slots` (root parameter and slot) `dispatch`'s
-/// tables hold: its decode and raw dwords as read at the execute, and the
-/// held commit `region_of` finds its buffer in, or why there is none: the
-/// first line of a dumped program's evidence (docs/shader-draw-form.md
-/// §12.4 step 41).
+/// The line on each of `slots` (root parameter and slot) not in
+/// `non_buffer` that `dispatch`'s tables hold: its decode and raw dwords
+/// as read at the execute, and the held commit `region_of` finds its
+/// buffer in, or why there is none: the first line of a dumped program's
+/// evidence (docs/shader-draw-form.md §12.4 step 41).
 pub fn named_slots_line(
     slots: &[(u8, u16)],
+    non_buffer: &[(u8, u16)],
     dispatch: &ComputeDispatch<'_>,
     region_of: impl Fn(u64) -> Option<(u64, u64)>,
 ) -> String {
     let said: Vec<_> = slots
         .iter()
+        .filter(|named| !non_buffer.contains(named))
         .map(|&(parameter, slot)| {
             let head = format!("table {parameter} slot {slot}");
             let Some(descriptor) = read_slot(table_read(dispatch, parameter), slot) else {
@@ -2160,6 +2223,12 @@ mod tests {
         let prefix = read_slots(100, &named[..2]);
         let refusal = dispatch_buffers(&slots, &[], &prefix).unwrap_err();
         assert_eq!((refusal.slot, refusal.raw), (185, None));
+        // One the program reads no buffer from is passed over there, its
+        // table read; with its table not read at all it is still refused.
+        let passed = dispatch_buffers(&slots, &[(0, 185)], &prefix).unwrap();
+        assert_eq!(passed.iter().map(|b| b.slot).collect::<Vec<_>>(), [8, 21]);
+        let unread = dispatch_buffers(&[(1, 185)], &[(1, 185)], &prefix).unwrap_err();
+        assert_eq!((unread.parameter, unread.raw), (1, None));
     }
 
     /// A V# the title wrote itself: `bytes` at `base`, raw dwords.
@@ -2190,10 +2259,10 @@ mod tests {
             (buffer.view.address, buffer.view.bytes()),
             (BUFFER_AT + 0x40, 0x2c)
         );
-        // A bound of 0, as a handle number decodes: not a V#, refused.
+        // A bound of 0, as a handle number decodes: a buffer of no bytes
+        // (step 40), passed over with no region.
         let handle = read_slots(10, &[(8, title_v_sharp(0x98, 0))]);
-        let refusal = dispatch_buffers(&[(0, 8)], &[], &handle).unwrap_err();
-        assert_eq!((refusal.slot, refusal.raw.unwrap()[0]), (8, 0x98));
+        assert_eq!(dispatch_buffers(&[(0, 8)], &[], &handle).unwrap(), []);
         // An image's descriptor: no buffer, refused.
         let mut image = [0u8; 32];
         image[12..16].copy_from_slice(&(2u32 << 30).to_le_bytes());
@@ -2214,25 +2283,30 @@ mod tests {
     #[test]
     fn a_named_slot_with_no_host_record_is_refused_with_its_dwords() {
         let target = record(BUFFER_AT, 0x400);
-        // A free-list link, as the title leaves an unserved descriptor,
-        // whose dwords read as a V# of records.
+        // A free-list link whose dwords read as a V# of records is the
+        // title-written buffer of those bytes, as the console's wave reads
+        // it (step 41); the host record beside it is still taken.
         let mut link = [0u8; 32];
         link[0] = 0x63;
         link[8] = 0x10;
         let dispatch = read_dispatch(&[link, target]);
-        let refusal = dispatch_buffers(&[(0, 0), (0, 1)], &[], &dispatch).unwrap_err();
+        let buffers = dispatch_buffers(&[(0, 0), (0, 1)], &[], &dispatch).unwrap();
+        assert!(buffers[0].title_written && !buffers[1].title_written);
+        assert_eq!(
+            (buffers[0].view.address, buffers[0].view.bytes()),
+            (0x63, 0x10)
+        );
+        // The same dwords typed as an image's: no buffer, refused by name.
+        let mut image = link;
+        image[12..16].copy_from_slice(&(1u32 << 30).to_le_bytes());
+        let refusal =
+            dispatch_buffers(&[(0, 0), (0, 1)], &[], &read_dispatch(&[image, target])).unwrap_err();
         assert_eq!((refusal.parameter, refusal.slot), (0, 0));
-        assert_eq!(refusal.raw.unwrap()[0], 0x63);
         assert_eq!(
             refusal.to_string(),
             "root table 0 slot 0 holds no view the host made: [00000063, 00000000, 00000010, \
-             00000000, 00000000, 00000000, 00000000, 00000000]"
+             40000000, 00000000, 00000000, 00000000, 00000000]"
         );
-        // One record in a slot of zeros is still no host record.
-        let mut almost = [0u8; 32];
-        almost[8] = 1;
-        let refusal = dispatch_buffers(&[(0, 0)], &[], &read_dispatch(&[almost])).unwrap_err();
-        assert_eq!(refusal.raw.unwrap()[2], 1);
         // Nor are dwords that are not a buffer descriptor: swizzled, or an
         // image's type, though their num_records is 0.
         for (dword, bit) in [(1, 31), (3, 30)] {
@@ -2332,10 +2406,15 @@ mod tests {
             assert_eq!(buffers.len(), 1, "{words:x?}");
             assert_eq!((buffers[0].slot, buffers[0].view.address), (1, BUFFER_AT));
         }
-        // With a record it names a buffer the host did not make: refused.
+        // With a record it is a title-written buffer of that record
+        // (step 41), which needs its region.
         let one = read_dispatch(&[no_records([0x124, 0, 1, 0], 0)]);
-        let refusal = dispatch_buffers(&[(0, 0)], &[], &one).unwrap_err();
-        assert_eq!(refusal.raw.unwrap()[..4], [0x124, 0, 1, 0]);
+        let buffers = dispatch_buffers(&[(0, 0)], &[], &one).unwrap();
+        assert!(buffers[0].title_written);
+        assert_eq!(
+            (buffers[0].view.address, buffers[0].view.bytes()),
+            (0x124, 1)
+        );
         // Left by a view creation the host did not serve: refused, as
         // zeros are, for the title's GPU reads a buffer there.
         let mut bytes = vec![0u8; TABLE_READ_BYTES as usize];
@@ -2526,13 +2605,14 @@ mod tests {
         let region_of = |at| open(at).ok();
         let at = |n: usize, offset: u64| REGIONS[n].0 + offset;
         let wanted = [
-            (WantedFor::Table(0), at(0, 0x100)),
-            (WantedFor::Table(1), at(1, 0)),
-            (WantedFor::ViewHeap, 0x9_0000_0000),
-            (WantedFor::Slot(1, 8), at(1, 0x200)),
-            (WantedFor::Slot(0, 9), at(2, 0)),
-            (WantedFor::Slot(0, 24), at(3, 0)),
-            (WantedFor::Slot(0, 25), at(3, 0x40)),
+            (WantedFor::Table(0), at(0, 0x100), 0x20),
+            (WantedFor::Table(1), at(1, 0), 0x20),
+            (WantedFor::ViewHeap, 0x9_0000_0000, TABLE_READ_BYTES),
+            (WantedFor::Slot(1, 8), at(1, 0x200), 4),
+            (WantedFor::Slot(0, 9), at(2, 0), 4),
+            (WantedFor::Slot(0, 24), at(3, 0), 4),
+            // Runs past its commit's end.
+            (WantedFor::Slot(0, 25), at(3, 0x40), REGIONS[3].1),
         ];
         let regions = regions_wanted(&wanted, region_of);
         let commits: Vec<_> = regions.iter().map(|r| r.commit).collect();
@@ -2547,13 +2627,16 @@ mod tests {
                 None
             ]
         );
+        let first = |n: usize| (wanted[n].0, wanted[n].1);
         assert_eq!(
             regions[1].wanted,
-            [wanted[1], wanted[3]],
+            [first(1), first(3)],
             "a buffer in table 1's commit"
         );
-        assert_eq!(regions[3].wanted, [wanted[5], wanted[6]]);
-        assert_eq!(regions[4].wanted, [wanted[2]], "the heap in none");
+        assert_eq!(regions[3].wanted, [first(5), first(6)]);
+        assert_eq!(regions[3].straddling, [WantedFor::Slot(0, 25)]);
+        assert!(regions[..3].iter().all(|r| r.straddling.is_empty()));
+        assert_eq!(regions[4].wanted, [first(2)], "the heap in none");
         // dispatch_regions stops at the first buffer past its most.
         let buffers: Vec<_> = (1..=3u16)
             .map(|n| slot_buffer(n, REGIONS[usize::from(n)].0))
@@ -2562,16 +2645,30 @@ mod tests {
         assert!(matches!(refused, Err(RegionsRefusal::PastMost { .. })));
         let line = regions_wanted_line(&regions);
         assert!(
-            line.starts_with("regions wanted 4: 0x100000000+0x1000 [table 0 at 0x100000100]; "),
+            line.starts_with(
+                "regions wanted 4 (4 for buffers and the first table): \
+                 0x100000000+0x1000 [table 0 at 0x100000100]; "
+            ),
+            "{line}"
+        );
+        assert!(
+            line.contains("table 0 slot 25 at 0x400000040 straddles]"),
             "{line}"
         );
         assert!(
             line.ends_with("; in no held commit [view heap at 0x900000000]"),
             "{line}"
         );
+        // Table 1's commit alone holds no buffer: not among those given.
+        let tables = regions_wanted(&wanted[..3], region_of);
+        assert!(
+            regions_wanted_line(&tables).starts_with("regions wanted 2 (1 for buffers"),
+            "{}",
+            regions_wanted_line(&tables)
+        );
         assert_eq!(
             regions_wanted_line(&regions_wanted(&[], region_of)),
-            "regions wanted 0: "
+            "regions wanted 0 (0 for buffers and the first table): "
         );
     }
 
@@ -2602,23 +2699,23 @@ mod tests {
         let wanted = wanted_addresses(&map, &slots, &[(0, 9)], &dispatch);
         // Table 1 is not bound; slot 0 holds zeros, slot 2 no buffer, and
         // slot 9 is read as no buffer.
+        // Table 0 spans the ten slots named, the heap the records read.
         assert_eq!(
             wanted,
             [
-                (WantedFor::Table(0), TABLE_AT),
-                (WantedFor::ViewHeap, 0x7000_0000),
-                (WantedFor::Slot(0, 1), BUFFER_AT),
+                (WantedFor::Table(0), TABLE_AT, 10 * 32),
+                (WantedFor::ViewHeap, 0x7000_0000, TABLE_READ_BYTES),
+                (WantedFor::Slot(0, 1), BUFFER_AT, 4 * 32),
             ]
         );
         let with_title = wanted_addresses(&map, &slots, &[], &dispatch);
         assert_eq!(
             with_title.last(),
-            Some(&(WantedFor::Slot(0, 9), BUFFER_AT + 0x1000))
+            Some(&(WantedFor::Slot(0, 9), BUFFER_AT + 0x1000, 0x40))
         );
         // The slots' line: each read with its commit, or why none.
-        let line = named_slots_line(&[(0, 9), (0, 0), (0, 20)], &dispatch, |at| {
-            (at == BUFFER_AT + 0x1000).then_some((BUFFER_AT, 0x10_0000))
-        });
+        let in_commit = |at| (at == BUFFER_AT + 0x1000).then_some((BUFFER_AT, 0x10_0000));
+        let line = named_slots_line(&[(0, 9), (0, 0), (0, 20)], &[], &dispatch, in_commit);
         let slot_9 =
             "named slots [table 0 slot 9 0x300001000+0x40 writes unchecked raw [1000 3 40 ";
         assert!(line.starts_with(slot_9), "{line}");
@@ -2626,6 +2723,9 @@ mod tests {
                       table 0 slot 0 0x0+0x0 writes unchecked raw [0 0 0 0 0 0 0 0] no bytes; ";
         assert!(line.contains(slot_0), "{line}");
         assert!(line.ends_with("; table 0 slot 20 not read]"), "{line}");
+        // A slot read as no buffer is left out.
+        let line = named_slots_line(&[(0, 9), (0, 20)], &[(0, 9)], &dispatch, in_commit);
+        assert_eq!(line, "named slots [table 0 slot 20 not read]");
     }
 
     #[test]

@@ -1438,7 +1438,7 @@ impl fmt::Display for WritesUnknown {
 pub fn compute_writes(container: &[u8], read_bytes: u64) -> ComputeWrites {
     let not_read = ComputeWrites {
         slots: Err(WritesUnknown::NotRead),
-        slots_named: sgprs::SlotsNamed::default(),
+        slots_named: sgprs::NO_SLOTS_NAMED,
         view_heap: false,
     };
     let Ok(shader) = read(container) else {

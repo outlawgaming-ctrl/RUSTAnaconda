@@ -5,7 +5,8 @@ use super::*;
 use crate::lower;
 use anaconda_pipeline::dxbc::{CONTAINER_SIZE_AT, PART_COUNT_AT, PART_HEADER};
 use anaconda_pipeline::launch::{
-    LaunchRefusal, SlotMask, SlotsNamed, Source, SourceKind, StageMap, WriteSlots, WRITE_SLOTS_HEAP,
+    LaunchRefusal, SlotMask, Source, SourceKind, StageMap, WriteSlots, NO_SLOTS_NAMED,
+    WRITE_SLOTS_HEAP,
 };
 use anaconda_rdna::decode;
 
@@ -1819,13 +1820,13 @@ fn a_program_s_write_slots_are_named_only_when_each_write_goes_through_a_table_s
         let container = compute_container_with_rows(&[ENDPGM], 6, rows);
         compute_writes(&container, READ).slots_named
     };
-    let mut want = SlotsNamed::default();
+    let mut want = NO_SLOTS_NAMED;
     want[0] = 1;
     assert_eq!(named(&rows), want);
     want[0] = 10;
     assert_eq!(named(&[table, [3, 9 * 8, 1, 0, 4], rows[1]]), want);
     let unread = compute_writes(b"DXBC", READ).slots_named;
-    assert_eq!(unread, SlotsNamed::default(), "no rows read");
+    assert_eq!(unread, NO_SLOTS_NAMED, "no rows read");
 }
 
 #[test]
@@ -1869,7 +1870,7 @@ fn write_slots_said_name_each_table_or_why_they_are_not_known() {
     let said = |slots| {
         ComputeWrites {
             slots,
-            slots_named: Default::default(),
+            slots_named: NO_SLOTS_NAMED,
             view_heap: false,
         }
         .to_string()

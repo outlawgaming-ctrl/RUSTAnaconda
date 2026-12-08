@@ -20,7 +20,7 @@
 //! call site is read (§9.2).
 
 use anaconda_pipeline::launch::{
-    SlotMask, SlotsNamed, WriteSlots, WRITE_SLOTS_HEAP, WRITE_SLOT_TABLES,
+    SlotMask, SlotsNamed, WriteSlots, NO_SLOTS_NAMED, WRITE_SLOTS_HEAP, WRITE_SLOT_TABLES,
 };
 use anaconda_pipeline::root_signature::Descriptor;
 use std::collections::BTreeMap;
@@ -251,7 +251,7 @@ impl ComputePipeline {
 /// bind, so a [`Command`] does not grow (docs/shader-draw-form.md §12.4
 /// step 41): the readers are in this crate and cannot see the api's
 /// programs.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProgramSlots {
     /// The slots of each of its tables, and of the view heap's first
     /// records, that its buffer stores go through, a mask a table by root
@@ -266,6 +266,16 @@ pub struct ProgramSlots {
     /// parameter ([`SlotsNamed`]): how much of each table the queue reads
     /// for it.
     pub slots_named: SlotsNamed,
+}
+
+impl Default for ProgramSlots {
+    /// No write slot and no slot named.
+    fn default() -> Self {
+        ProgramSlots {
+            write_slots: WriteSlots::default(),
+            slots_named: NO_SLOTS_NAMED,
+        }
+    }
 }
 
 /// Write slots with every slot read by default of table 0 and of the
@@ -285,7 +295,7 @@ pub(crate) const ALL_WRITE_SLOTS: WriteSlots = {
 #[cfg(test)]
 pub(crate) const ALL_PROGRAM_SLOTS: ProgramSlots = ProgramSlots {
     write_slots: ALL_WRITE_SLOTS,
-    slots_named: [0; WRITE_SLOT_TABLES + 1],
+    slots_named: NO_SLOTS_NAMED,
 };
 
 /// What a refused dispatch of a compute program may write, by its code

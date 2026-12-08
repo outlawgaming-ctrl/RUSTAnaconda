@@ -684,12 +684,12 @@ impl DrawResolver {
         let lines = {
             let held = self.held.lock().unwrap();
             let region_of = |at| held.region_of(at);
-            let slots = named_slots_line(&facts.table_slots, dispatch, region_of);
+            let slots = named_slots_line(&facts.table_slots, non_buffer, dispatch, region_of);
             let regions = regions_wanted_line(&regions_wanted(&wanted, region_of));
             let arenas: Vec<_> = wanted
                 .iter()
-                .filter(|(what, _)| !matches!(what, WantedFor::Slot(..)))
-                .map(|&(what, at)| format!("{what} at {at:#x} {}", arena_said(&held, at)))
+                .filter(|(what, ..)| !matches!(what, WantedFor::Slot(..)))
+                .map(|&(what, at, _)| format!("{what} at {at:#x} {}", arena_said(&held, at)))
                 .collect();
             [
                 slots,

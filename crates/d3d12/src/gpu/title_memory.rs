@@ -887,7 +887,7 @@ pub fn readable(address: u64, len: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{place_writable_first, READ_ONLY_FLAGS, WRITABLE_FLAGS};
+    use super::{place_writable_first, Held, OpenSlot, Region, READ_ONLY_FLAGS, WRITABLE_FLAGS};
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS;
 
     /// What [`place_writable_first`] gave: the flags placed with and why
@@ -907,6 +907,20 @@ mod tests {
             }
         });
         (placed, tried)
+    }
+
+    #[test]
+    fn a_region_not_open_says_no_unordered_access_and_opens_nothing() {
+        let mut held = Held::default();
+        assert_eq!(held.open_unordered(0x1000), None, "no region");
+        let region = Region {
+            base: 0x1000,
+            len: 0x1000,
+            opened: OpenSlot::Closed,
+        };
+        held.regions.insert(0x1000, region);
+        assert_eq!(held.open_unordered(0x1000), None, "held, closed");
+        assert!(held.regions[&0x1000].opened.get().is_none(), "still closed");
     }
 
     #[test]

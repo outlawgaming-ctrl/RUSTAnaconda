@@ -48,7 +48,7 @@ use super::{
     u32_at, Bound, Command, ComputeForm, ProgramSlots, ProgramWrites, Recording,
     MESH_ARGUMENT_BYTES, WORD_BYTES,
 };
-use anaconda_pipeline::launch::{SlotMask, WRITE_SLOT_TABLES};
+use anaconda_pipeline::launch::SlotMask;
 use anaconda_wave::memory::scalar_descriptor;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -73,14 +73,12 @@ pub const SLOTS_READ_MOST: usize = 256;
 /// `index` for a dispatch whose program kept `slots` on its recording:
 /// every slot its launch rows name ([`ProgramSlots::slots_named`]), at
 /// least [`DESCRIPTORS_READ`] and at most [`SLOTS_READ_MOST`]; the view
-/// heap's, a parameter past those kept, or a program with no entry keep
-/// [`DESCRIPTORS_READ`].
+/// heap's, or a program with no entry, keep [`DESCRIPTORS_READ`].
 pub fn descriptors_wanted(slots: Option<&ProgramSlots>, index: u32) -> usize {
-    let named = usize::try_from(index)
-        .ok()
-        .filter(|&index| index < WRITE_SLOT_TABLES)
-        .zip(slots)
-        .map_or(0, |(index, slots)| usize::from(slots.slots_named[index]));
+    let named = slots
+        .zip(usize::try_from(index).ok())
+        .and_then(|(slots, index)| slots.slots_named.get(index))
+        .map_or(0, |&count| usize::from(count));
     named.clamp(DESCRIPTORS_READ, SLOTS_READ_MOST)
 }
 
@@ -641,14 +639,12 @@ fn slots_written(
     let slot_bytes = DESCRIPTOR_BYTES as u64;
     // Each slot is looked up only when one of them is unserved.
     let any_unserved = targets.unserved_in(handle, u64::from(SlotMask::SLOTS) * slot_bytes);
-    let mut unknown = SlotMask::NONE;
+    let read = descriptors.len().min(usize::from(SlotMask::SLOTS));
+    // Every slot past those read is unknown, in one mask.
+    let mut unknown = SlotMask(u64::MAX.checked_shl(read as u32).unwrap_or(0));
     let mut writes = Vec::new();
-    for slot in 0..SlotMask::SLOTS {
+    for (slot, descriptor) in (0..SlotMask::SLOTS).zip(&descriptors[..read]) {
         let bit = SlotMask::bit(slot).expect("a slot below the mask's bits");
-        let Some(descriptor) = descriptors.get(usize::from(slot)) else {
-            unknown = unknown.union(bit);
-            continue;
-        };
         let at = handle.saturating_add(u64::from(slot) * slot_bytes);
         if !descriptor.writes_known() || any_unserved && targets.unserved_in(at, slot_bytes) {
             unknown = unknown.union(bit);
@@ -706,11 +702,14 @@ pub fn tables_said(reads: &[TableRead], named: &[(u8, u16)]) -> String {
     let said: Vec<_> = reads
         .iter()
         .map(|read| {
-            let slots: Vec<u16> = named
+            let mut slots: Vec<u16> = named
                 .iter()
                 .filter(|&&(parameter, _)| u32::from(parameter) == read.index)
                 .map(|&(_, slot)| slot)
                 .collect();
+            // Each slot said once, however often the rows name it.
+            slots.sort_unstable();
+            slots.dedup();
             read.said(&slots)
         })
         .collect();
@@ -926,6 +925,7 @@ mod tests {
     use super::*;
     use crate::list::fixtures::compute;
     use crate::list::replay::DISPATCHES_LOGGED_EACH;
+    use anaconda_pipeline::launch::{NO_SLOTS_NAMED, ROOT_PARAMETERS, WRITE_SLOT_TABLES};
     use anaconda_wave::memory::RAW_BOUNDED;
 
     /// A raw bounded V# of `bytes` at `base`, padded to a descriptor.
@@ -1047,8 +1047,9 @@ mod tests {
                 raw = RAW_BOUNDED
             )
         );
-        // Slot 8 named: said by its slot, past the first eight.
-        let said = tables_said(std::slice::from_ref(&read), &[(2, 8), (0, 8), (2, 1)]);
+        // Slot 8 named, twice: said once by its slot, past the first eight.
+        let named = [(2, 8), (0, 8), (2, 1), (2, 8)];
+        let said = tables_said(std::slice::from_ref(&read), &named);
         let slot_8 = format!("slot 8: 0x3000+0x40 raw [3000 0 40 {RAW_BOUNDED:x} 0 0 0 0]");
         assert!(
             said.ends_with(&format!("{zero}, {slot_8}, 1 more read]}}")),
@@ -1579,7 +1580,7 @@ mod tests {
             table(0, 0x400),
             direct,
         ]);
-        let mut named = [0; WRITE_SLOT_TABLES + 1];
+        let mut named = NO_SLOTS_NAMED;
         named[0] = 26;
         named[1] = 10;
         let slots = |slots_named| ProgramSlots {
@@ -1605,12 +1606,17 @@ mod tests {
                 (0x7000_0000, DESCRIPTORS_READ),
             ])
         );
-        // No entry, or a parameter past those kept: eight.
+        // No entry, or a parameter past any root signature's: eight.
         assert_eq!(descriptors_wanted(None, 0), DESCRIPTORS_READ);
-        let all = slots([SLOTS_READ_MOST as u16; WRITE_SLOT_TABLES + 1]);
+        let all = slots([SLOTS_READ_MOST as u16; ROOT_PARAMETERS]);
+        assert_eq!(
+            descriptors_wanted(Some(&all), ROOT_PARAMETERS as u32),
+            DESCRIPTORS_READ
+        );
+        // A parameter past the write-slot tables is read as far as named.
         assert_eq!(
             descriptors_wanted(Some(&all), WRITE_SLOT_TABLES as u32),
-            DESCRIPTORS_READ
+            SLOTS_READ_MOST
         );
         assert_eq!(
             descriptors_wanted(Some(&all), VIEW_HEAP_INDEX),
