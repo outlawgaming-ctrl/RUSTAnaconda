@@ -181,7 +181,7 @@ pub fn table_address(launch: &Launch, draw: &Bindings) -> Option<u64> {
 // shortcut: one region, the table's; a wave that reaches a buffer in
 // another region stops NOT_GIVEN, counted. Give a second region (another
 // table, or a buffer a descriptor names) when a run shows that stop.
-pub fn dispatch_table_address(map: &StageMap, dispatch: &ComputeDispatch) -> Option<u64> {
+pub fn dispatch_table_address(map: &StageMap, dispatch: &ComputeDispatch<'_>) -> Option<u64> {
     first_table(&map.sources, &dispatch.tables)
 }
 
@@ -237,7 +237,7 @@ pub struct SlotBuffer {
 // table when a program names one.
 pub fn dispatch_buffers(
     slots: &[(u8, u16)],
-    dispatch: &ComputeDispatch,
+    dispatch: &ComputeDispatch<'_>,
 ) -> Result<Vec<SlotBuffer>, DescriptorRefusal> {
     let mut buffers = Vec::new();
     for &(parameter, slot) in slots {
@@ -431,7 +431,10 @@ pub fn launch_sgprs(launch: &Launch, draw: &Bindings) -> Result<Filled, Unresolv
 /// the title's compute programs' code reads its rows from s4, the group's
 /// number from the SGPR after the user SGPRs and the thread's in its group
 /// from v0.
-pub fn dispatch_sgprs(map: &StageMap, dispatch: &ComputeDispatch) -> Result<Filled, Unresolved> {
+pub fn dispatch_sgprs(
+    map: &StageMap,
+    dispatch: &ComputeDispatch<'_>,
+) -> Result<Filled, Unresolved> {
     let arguments = RootArguments {
         views: &BTreeMap::new(),
         constants: &dispatch.constants,
@@ -981,7 +984,7 @@ mod tests {
             tables: BTreeMap::from([(1, 0x2_0000_0100), (3, 0x3_0000_0200)]),
             constants: BTreeMap::new(),
             groups: [1, 1, 1],
-            tables_read: Vec::new(),
+            tables_read: &[],
         };
         assert_eq!(
             dispatch_table_address(&map, &dispatch),
@@ -1406,7 +1409,7 @@ mod tests {
             tables: BTreeMap::from([(0, 0x2_0000_0040)]),
             constants: BTreeMap::from([(1, vec![5, 6, 7])]),
             groups: [1, 1, 1],
-            tables_read: Vec::new(),
+            tables_read: &[],
         };
         assert_eq!(
             dispatch_sgprs(&map(vec![table, constants]), &dispatch),
@@ -1680,7 +1683,7 @@ mod tests {
         );
     }
 
-    use super::super::table::{TableRead, WriteTargets, TABLE_READ_BYTES};
+    use super::super::table::{TableRead, TABLE_READ_BYTES};
     use super::super::view::fixture::unordered_desc;
 
     /// Where the made-up table is, and the buffer its records name.
@@ -1689,17 +1692,18 @@ mod tests {
 
     /// A dispatch binding the table at [`TABLE_AT`] at root parameter 0,
     /// whose eight descriptors the queue read as `descriptors`.
-    fn read_dispatch(descriptors: &[[u8; 32]]) -> ComputeDispatch {
+    fn read_dispatch(descriptors: &[[u8; 32]]) -> ComputeDispatch<'static> {
         let mut bytes: Vec<u8> = descriptors.concat();
         bytes.resize(TABLE_READ_BYTES as usize, 0);
-        let read = TableRead::of(0, TABLE_AT, Some(&bytes), &WriteTargets::default());
+        let read = TableRead::of(0, TABLE_AT, Some(&bytes), None);
         ComputeDispatch {
             program: 0,
             root_signature: Some(1),
             tables: BTreeMap::from([(0, TABLE_AT)]),
             constants: BTreeMap::new(),
             groups: [1, 1, 1],
-            tables_read: vec![read],
+            // Test memory only.
+            tables_read: Box::leak(Box::new([read])),
         }
     }
 
@@ -1757,7 +1761,7 @@ mod tests {
         assert!(dispatch_buffers(&[(0, 1)], &zeros).is_ok());
         // A table not read, or read at another handle, or another parameter.
         let mut unread = read_dispatch(&[target]);
-        unread.tables_read.clear();
+        unread.tables_read = &[];
         let refusal = dispatch_buffers(&[(0, 0)], &unread).unwrap_err();
         assert_eq!(refusal.raw, None);
         assert!(refusal

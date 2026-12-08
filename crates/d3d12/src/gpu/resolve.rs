@@ -1107,7 +1107,7 @@ impl Resolve for DrawResolver {
         })
     }
 
-    fn compute(&self, dispatch: &ComputeDispatch) -> Result<ComputeArguments, Unresolved> {
+    fn compute(&self, dispatch: &ComputeDispatch<'_>) -> Result<ComputeArguments, Unresolved> {
         let program = dispatch.program;
         let (pipeline, facts) = self
             .draws

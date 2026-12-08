@@ -173,8 +173,14 @@ pub struct TableRead {
 impl TableRead {
     /// The read of table `index` at `handle` from `bytes`, its first
     /// [`TABLE_READ_BYTES`] when they could be read, each buffer checked
-    /// against `targets`.
-    pub fn of(index: u32, handle: u64, bytes: Option<&[u8]>, targets: &WriteTargets) -> TableRead {
+    /// against `targets` when given. Only a logged read is checked: the
+    /// check is for its line, and walks the targets below each buffer.
+    pub fn of(
+        index: u32,
+        handle: u64,
+        bytes: Option<&[u8]>,
+        targets: Option<&WriteTargets>,
+    ) -> TableRead {
         let descriptors = bytes.map(|bytes| {
             bytes
                 .chunks_exact(DESCRIPTOR_BYTES)
@@ -188,7 +194,9 @@ impl TableRead {
                             TableDescriptor::Buffer {
                                 base: buffer.base,
                                 bytes,
-                                overlaps: targets.overlaps(buffer.base, bytes),
+                                overlaps: targets.map_or_else(Overlaps::default, |t| {
+                                    t.overlaps(buffer.base, bytes)
+                                }),
                             }
                         }
                         Err(_) => TableDescriptor::NotBuffer,
@@ -317,7 +325,43 @@ fn may_be_made(recording: &Recording, index: usize, command: Command) -> bool {
     }
 }
 
+/// The root tables of one command to read at an execute.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TablesToRead {
+    /// The tables bound for it, by root parameter index.
+    pub tables: BTreeMap<u32, u64>,
+    /// Whether its read is logged, so its buffers are checked against the
+    /// [`WriteTargets`]: a logged dispatch or mesh dispatch, not one only
+    /// taken for making.
+    pub logged: bool,
+}
+
 impl WantedTables {
+    /// Each command whose tables are read, by command index, once: a
+    /// dispatch both logged and taken for making is read once, logged.
+    pub fn by_command(self) -> BTreeMap<usize, TablesToRead> {
+        let logged = |(index, tables)| {
+            (
+                index,
+                TablesToRead {
+                    tables,
+                    logged: true,
+                },
+            )
+        };
+        let made = self.made.into_iter().map(|(index, tables)| {
+            let read = TablesToRead {
+                tables,
+                logged: false,
+            };
+            (index, read)
+        });
+        // Later entries win: the logged ones go last.
+        made.chain(self.meshes.into_iter().map(logged))
+            .chain(self.logged.into_iter().map(|d| logged((d.index, d.tables))))
+            .collect()
+    }
+
     /// Takes the dispatch at command `index`, with what `bound` holds for
     /// it and an indirect one's arguments buffer object and offset, for
     /// the log when `first` takes it and for making when its program's
@@ -411,7 +455,7 @@ mod tests {
             v_sharp(0x3000, 0x40),
         ]
         .concat();
-        let read = TableRead::of(2, 0xabc0, Some(&bytes), &targets);
+        let read = TableRead::of(2, 0xabc0, Some(&bytes), Some(&targets));
         let descriptors = read.descriptors.as_ref().unwrap();
         assert_eq!(descriptors.len(), DESCRIPTORS_READ, "the first eight only");
         assert_eq!(descriptors[1].decoded, TableDescriptor::NotBuffer);
@@ -432,8 +476,47 @@ mod tests {
                 raw = RAW_BOUNDED
             )
         );
-        let unread = TableRead::of(0, 0x10, None, &targets);
+        let unread = TableRead::of(0, 0x10, None, Some(&targets));
         assert_eq!(unread.to_string(), "0 at 0x10: unread");
+        // Unchecked, the same bytes decode the same, with no candidate.
+        let unchecked = TableRead::of(2, 0xabc0, Some(&bytes), None);
+        let descriptors = unchecked.descriptors.unwrap();
+        assert_eq!(
+            descriptors[0].decoded,
+            TableDescriptor::Buffer {
+                base: 0xd659c4000,
+                bytes: 0x400,
+                overlaps: Overlaps::default()
+            }
+        );
+        assert_eq!(descriptors[2..], read.descriptors.unwrap()[2..]);
+    }
+
+    #[test]
+    fn only_a_logged_read_is_checked_and_each_command_is_read_once() {
+        let tables = |handle| BTreeMap::from([(0, handle)]);
+        let logged = |index| LoggedDispatch {
+            index,
+            program: Some(3),
+            root_signature: None,
+            tables: tables(0x100),
+            indirect: None,
+        };
+        let wanted = WantedTables {
+            logged: vec![logged(1), logged(4)],
+            meshes: vec![(2, tables(0x200))],
+            made: vec![(1, tables(0x100)), (3, tables(0x300))],
+        };
+        let read = |tables, logged| TablesToRead { tables, logged };
+        assert_eq!(
+            wanted.by_command(),
+            BTreeMap::from([
+                (1, read(tables(0x100), true)),
+                (2, read(tables(0x200), true)),
+                (3, read(tables(0x300), false)),
+                (4, read(tables(0x100), true)),
+            ])
+        );
     }
 
     /// A recording of `commands`.

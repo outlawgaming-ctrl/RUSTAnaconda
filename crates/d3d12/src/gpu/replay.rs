@@ -264,7 +264,7 @@ pub trait Resolve: Send + Sync {
     /// plan C4): its passes' launch blocks, the `waves` buffer they run
     /// in, its `stops` and the title region it writes; or why there are
     /// none: [`Unresolved::Compute`] when the resolver makes no dispatches.
-    fn compute(&self, dispatch: &ComputeDispatch) -> Result<ComputeArguments, Unresolved> {
+    fn compute(&self, dispatch: &ComputeDispatch<'_>) -> Result<ComputeArguments, Unresolved> {
         let _ = dispatch;
         Err(Unresolved::Compute)
     }
@@ -344,7 +344,7 @@ impl<R: Resolve + ?Sized> Resolve for Arc<R> {
         (**self).mesh_arguments(mesh)
     }
 
-    fn compute(&self, dispatch: &ComputeDispatch) -> Result<ComputeArguments, Unresolved> {
+    fn compute(&self, dispatch: &ComputeDispatch<'_>) -> Result<ComputeArguments, Unresolved> {
         (**self).compute(dispatch)
     }
 
@@ -1380,7 +1380,7 @@ impl Host for Recorder<'_> {
         Ok(())
     }
 
-    fn dispatch(&mut self, dispatch: &ComputeDispatch) -> Result<(), Unresolved> {
+    fn dispatch(&mut self, dispatch: &ComputeDispatch<'_>) -> Result<(), Unresolved> {
         let stops = self.dispatch_on_host(dispatch)?;
         self.unwaited.push(stops);
         Ok(())
@@ -1621,7 +1621,7 @@ impl Recorder<'_> {
     ///
     /// The `waves` buffer is not cleared: each wave's thread fills its
     /// whole state from the launch block before it runs.
-    fn dispatch_on_host(&mut self, dispatch: &ComputeDispatch) -> Result<u64, Unresolved> {
+    fn dispatch_on_host(&mut self, dispatch: &ComputeDispatch<'_>) -> Result<u64, Unresolved> {
         let arguments = self.resolve.compute(dispatch)?;
         self.split_before_writing(&arguments.region)?;
         if let Some((region1, _)) = &arguments.region1 {

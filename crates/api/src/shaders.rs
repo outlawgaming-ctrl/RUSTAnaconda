@@ -52,7 +52,7 @@ use anaconda_shader::input::{
 };
 use anaconda_shader::{rectangle, triangle, ColourFormat, DrawError, GeometryStop};
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Where the console's compute pipeline description keeps its shader's
@@ -114,18 +114,32 @@ pub(crate) fn title_bytes(address: u64, len: u64) -> Option<Vec<u8>> {
 #[cfg(windows)]
 pub(crate) fn title_writable(address: u64, len: u64) -> bool {
     use windows_sys::Win32::System::Memory::{
-        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE,
-        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READWRITE, PAGE_WRITECOPY,
+        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READWRITE, PAGE_WRITECOPY,
     };
     const WRITABLE: u32 =
         PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    committed_pages_pass(address, len, |p| p & WRITABLE != 0 && p & PAGE_GUARD == 0)
+}
+
+/// Whether all `len` bytes at `address` are committed title memory the
+/// CPU may read: not `PAGE_NOACCESS`, not a guard page.
+#[cfg(windows)]
+fn title_readable(address: u64, len: u64) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_NOACCESS};
+    committed_pages_pass(address, len, |p| p & (PAGE_NOACCESS | PAGE_GUARD) == 0)
+}
+
+/// Whether every page of the `len` bytes at `address` is committed and its
+/// protection passes `ok`: asked of the working set first
+/// ([`resident_pages`]), then region by region.
+#[cfg(windows)]
+fn committed_pages_pass(address: u64, len: u64, ok: impl Fn(u32) -> bool) -> bool {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
     let Some(end) = address.checked_add(len) else {
         return false;
     };
-    if let Some(writable) =
-        resident_pages(address, end, |p| p & WRITABLE != 0 && p & PAGE_GUARD == 0)
-    {
-        return writable;
+    if let Some(passes) = resident_pages(address, end, &ok) {
+        return passes;
     }
     let mut at = address;
     while at < end {
@@ -134,11 +148,7 @@ pub(crate) fn title_writable(address: u64, len: u64) -> bool {
         let size = std::mem::size_of_val(&info);
         // SAFETY: a query only, into a buffer of `size` bytes.
         let got = unsafe { VirtualQuery(at as *const _, &mut info, size) };
-        if got == 0
-            || info.State != MEM_COMMIT
-            || info.Protect & PAGE_GUARD != 0
-            || info.Protect & WRITABLE == 0
-        {
+        if got == 0 || info.State != MEM_COMMIT || !ok(info.Protect) {
             return false;
         }
         let region_end = (info.BaseAddress as u64).saturating_add(info.RegionSize as u64);
@@ -155,6 +165,58 @@ pub(crate) fn title_writable(address: u64, len: u64) -> bool {
 #[cfg(not(windows))]
 pub(crate) fn title_writable(address: u64, _len: u64) -> bool {
     address != 0
+}
+
+/// As on Windows, for the tests elsewhere: they name only their own
+/// arrays, so any address past the first page, which no system maps, is
+/// readable.
+#[cfg(not(windows))]
+fn title_readable(address: u64, _len: u64) -> bool {
+    address >= PAGE_BYTES
+}
+
+/// Pages of title memory found readable or not, each asked once while
+/// this is kept: the tables an execute reads lie side by side in a ring,
+/// so most share a page, and a check costs a system call where a copy
+/// through the system costs one per read and a buffer.
+#[derive(Debug, Default)]
+pub(crate) struct TitlePages {
+    /// Whether each page asked about, by page number, is readable.
+    readable: HashMap<u64, bool>,
+}
+
+impl TitlePages {
+    /// What `read` makes of the `len` bytes of title memory at `address`,
+    /// read in place, when every page of them is readable; None, and
+    /// nothing read, when one is not or `len` is 0 or past
+    /// [`MOST_COPIED`].
+    // shortcut: a page found readable is taken as readable while this is
+    // kept, and the bytes are read unordered with the title's writes; keep
+    // one only for the reads of one execute, which the title does not free
+    // under it.
+    pub(crate) fn read<R>(
+        &mut self,
+        address: u64,
+        len: u64,
+        read: impl FnOnce(&[u8]) -> R,
+    ) -> Option<R> {
+        let bytes = copied_len(len)?;
+        let last = address.checked_add(len - 1)? / PAGE_BYTES;
+        for page in address / PAGE_BYTES..=last {
+            let readable = self
+                .readable
+                .entry(page)
+                .or_insert_with(|| title_readable(page * PAGE_BYTES, PAGE_BYTES));
+            if !*readable {
+                return None;
+            }
+        }
+        // SAFETY: every page of the bytes is committed and readable, found
+        // so while this is kept (the shortcut above).
+        Some(read(unsafe {
+            std::slice::from_raw_parts(address as *const u8, bytes)
+        }))
+    }
 }
 
 /// Writes `bytes` into title memory at `address`, and says whether all of
@@ -213,7 +275,7 @@ const RESIDENT_PAGES_MAX: u64 = 16;
 /// which costs milliseconds over a title's large views (run 189: most of
 /// the execute thread, at a check per value write).
 #[cfg(windows)]
-fn resident_pages(address: u64, end: u64, ok: impl Fn(u32) -> bool) -> Option<bool> {
+fn resident_pages(address: u64, end: u64, ok: &impl Fn(u32) -> bool) -> Option<bool> {
     use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSetEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     /// `PSAPI_WORKING_SET_EX_INFORMATION`: the address and its flags.
@@ -1569,6 +1631,22 @@ pub(crate) mod tests {
         // SAFETY: the allocation above, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
+
+    /// Bytes are read in place where every page is readable; the first
+    /// page, an empty read and one past the address space read nothing.
+    #[test]
+    fn title_pages_read_in_place_only_where_readable() {
+        let held: [u8; 40] = std::array::from_fn(|i| i as u8);
+        let at = held.as_ptr() as u64;
+        let mut pages = TitlePages::default();
+        let sum = |bytes: &[u8]| bytes.iter().map(|&b| u32::from(b)).sum::<u32>();
+        assert_eq!(pages.read(at, 40, sum), Some((0..40).sum()));
+        assert_eq!(pages.read(at + 8, 2, <[u8]>::to_vec), Some(vec![8, 9]));
+        assert_eq!(pages.read(0x10, 8, sum), None, "the first page");
+        assert_eq!(pages.read(at, 0, sum), None, "no bytes");
+        assert_eq!(pages.read(u64::MAX - 1, 4, sum), None, "past the top");
+    }
+
     use crate::device::PIPELINE_DESC_BYTES;
     use anaconda_pipeline::TOPOLOGY_LINE;
     use anaconda_shader::input::SignatureElement;
