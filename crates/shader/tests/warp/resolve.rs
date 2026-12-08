@@ -473,7 +473,13 @@ impl Title {
         listed: BTreeSet<usize>,
         fill: impl FnOnce(&mut [u32]),
     ) -> Title {
-        Title::of_rule(gpu, described, listed, false, fill)
+        Title::of_heaps(
+            TitleHeaps::new(gpu.device().clone()),
+            gpu,
+            described,
+            listed,
+            fill,
+        )
     }
 
     /// As [`Title::of`], with the old rule for indirect arguments past
@@ -486,14 +492,37 @@ impl Title {
         old_rule: bool,
         fill: impl FnOnce(&mut [u32]),
     ) -> Title {
+        let heaps = TitleHeaps::new(gpu.device().clone()).with_unknown_stales_arguments(old_rule);
+        Title::of_heaps(heaps, gpu, described, listed, fill)
+    }
+
+    /// As [`Title::of`], its pipelines' entries compiled aside, as the run
+    /// compiles them ([`TitleHeaps::with_compiles_aside`]).
+    fn of_aside(
+        gpu: &Arc<GpuContext>,
+        described: impl Descriptions + 'static,
+        listed: BTreeSet<usize>,
+        fill: impl FnOnce(&mut [u32]),
+    ) -> Title {
+        let heaps = TitleHeaps::new(gpu.device().clone()).with_compiles_aside();
+        Title::of_heaps(heaps, gpu, described, listed, fill)
+    }
+
+    /// As [`Title::of`], over `heaps`.
+    fn of_heaps(
+        heaps: TitleHeaps,
+        gpu: &Arc<GpuContext>,
+        described: impl Descriptions + 'static,
+        listed: BTreeSet<usize>,
+        fill: impl FnOnce(&mut [u32]),
+    ) -> Title {
         // SAFETY: a fresh allocation, released in `drop`.
         let host =
             unsafe { VirtualAlloc(None, HOST_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
         assert!(!host.is_null());
         // SAFETY: the allocation is HOST_BYTES long, and not yet shared.
         fill(unsafe { std::slice::from_raw_parts_mut(host.cast::<u32>(), HOST_BYTES / 4) });
-        let heaps = TitleHeaps::new(gpu.device().clone())
-            .with_unknown_stales_arguments(old_rule)
+        let heaps = heaps
             .with_draw_resolve(gpu.clone(), Arc::new(described), listed)
             .unwrap();
         heaps.commit(host as u64, HOST_BYTES as u64).unwrap();
@@ -2251,7 +2280,10 @@ fn slots_never_read_as_buffers_are_passed_over_past_the_most_regions() {
 /// `COMPUTE_REGIONS - 1` slots, binds the last of them from its view
 /// record: a program that stores through the last slot's buffer writes
 /// that buffer, through a region past the third, and leaves the others
-/// unchanged.
+/// unchanged. Compiled in line, so this is the whole on-demand path: the
+/// dispatch is refused past the default entry's three regions, the wide
+/// entry is made, and the dispatch is given its regions again and bound
+/// over the wide root signature.
 #[test]
 fn a_dispatch_writes_a_buffer_in_its_last_region() {
     let _turn = turn();
@@ -2288,6 +2320,83 @@ fn a_dispatch_writes_a_buffer_in_its_last_region() {
         }
     );
     let untouched = vec![STORE_PATTERN; STORE_BYTES / 4];
+    for buffer in &buffers[..buffers.len() - 1] {
+        assert!(dwords_at(buffer.address(), STORE_BYTES) == untouched);
+    }
+    assert_stored(&dwords_at(
+        buffers[usize::from(last)].address(),
+        STORE_BYTES,
+    ));
+}
+
+/// Where [`a_dispatch_past_three_regions_waits_for_the_wide_entry_while_one_within_runs`]
+/// keeps its second table: past the first's slots, in the same region.
+const NARROW_TABLE_AT: usize = STORE_TABLE_AT + 0x1000;
+
+/// What this proves (§12.4 step 46), compiled aside as the run compiles:
+/// a dispatch of a program whose buffers fit in three regions is made on
+/// its default entry, while one of the same program wanting
+/// `COMPUTE_REGIONS` regions is refused as compiling until the program's
+/// wide entry is made on a compile worker, then stores through the
+/// buffer in its last region and leaves the others unchanged.
+#[test]
+fn a_dispatch_past_three_regions_waits_for_the_wide_entry_while_one_within_runs() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let buffers: Vec<Allocation> = (1..COMPUTE_REGIONS)
+        .map(|_| Allocation::of(STORE_PATTERN))
+        .collect();
+    let near = Allocation::of(STORE_PATTERN);
+    let last = (buffers.len() - 1) as u8;
+    let slots = (0..buffers.len() as u16).map(|slot| (0, slot)).collect();
+    let title = Title::of_aside(
+        &gpu,
+        stores_through(last, slots),
+        BTreeSet::new(),
+        |dwords| dwords.fill(UNTOUCHED),
+    );
+    for buffer in buffers.iter().chain([&near]) {
+        buffer.commit(title.heaps());
+    }
+    let wide = title.host as u64 + STORE_TABLE_AT as u64;
+    let records: Vec<_> = buffers.iter().map(|b| store_record(b.address())).collect();
+    write_table(wide, &records);
+    // Every slot names the one buffer: the table's region and its own.
+    let narrow = title.host as u64 + NARROW_TABLE_AT as u64;
+    write_table(narrow, &vec![store_record(near.address()); buffers.len()]);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let made_when_compiled = |table| loop {
+        let executed = title.execute(&store_list(table));
+        let compiling = executed
+            .dispatches_refused
+            .of(Unresolved::PipelineCompiling);
+        if executed.dispatches_made == 1 || compiling == 0 || std::time::Instant::now() >= until {
+            break executed;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    // The first dispatch starts the default entry compiling; the wide one
+    // starts at the first dispatch past three regions once it is made.
+    let first = title.execute(&store_list(wide));
+    assert_eq!(first.dispatches_made, 0, "{first:?}");
+    let within = made_when_compiled(narrow);
+    assert_eq!(within.dispatches_made, 1, "{within:?}");
+    assert_stored(&dwords_at(near.address(), STORE_BYTES));
+    let untouched = vec![STORE_PATTERN; STORE_BYTES / 4];
+    for buffer in &buffers {
+        assert!(dwords_at(buffer.address(), STORE_BYTES) == untouched);
+    }
+    let past = made_when_compiled(wide);
+    assert_eq!(past.dispatches_made, 1, "{past:?}");
+    assert_eq!(
+        past.dispatches_refused.of(Unresolved::Memory),
+        0,
+        "{past:?}"
+    );
     for buffer in &buffers[..buffers.len() - 1] {
         assert!(dwords_at(buffer.address(), STORE_BYTES) == untouched);
     }
