@@ -129,8 +129,18 @@ pub const FLOAT_ALIASES: &[(&str, &str)] = &[
 /// ([`shape_table_entries`]); an entry over it goes to DXC. FXC puts a
 /// table indexed at run time in the immediate constant buffer, 4096
 /// entries of 16 bytes at most, one entry per element; this leaves a
-/// quarter for the prelude's fixed tables.
+/// quarter for the prelude's fixed tables. An entry whose shape tables
+/// are read from buffers ([`STATIC_SHAPE_BYTES`]) counts them all the
+/// same, so it too goes to DXC.
 pub const FXC_SHAPE_ENTRIES: usize = 3072;
+/// The most bytes of shape tables a compute entry holds as `static const`
+/// arrays; over it the entry reads them from buffers at
+/// [`SHAPE_ROWS_REGISTER`] and [`SHAPE_ARGS_REGISTER`]
+/// ([`Lowered::shape_image`]), because a driver refused pipelines whose
+/// constant arrays held more than about 64 KiB (the cause is unverified,
+/// §12.4 step 36). Half that, so the prelude's and the instructions' own
+/// tables keep a static entry far from it.
+pub const STATIC_SHAPE_BYTES: usize = 32 << 10;
 /// The bytes of case text from which cases alike in all but their
 /// literals share one function (`shape`). A shared function reads its
 /// registers at indices from a table, which FXC compiles to indexed
@@ -239,6 +249,13 @@ pub struct Lowered {
     /// in a wave that may write memory its group reads. Such a program
     /// runs on the host through [`Lowered::compute_waves`] only, whose
     /// waves never end at a barrier.
+    ///
+    /// Such a compute program whose
+    /// shape tables are over [`STATIC_SHAPE_BYTES`] also binds
+    /// `StructuredBuffer<uint2> shape_rows` at [`SHAPE_ROWS_REGISTER`] and,
+    /// when it has arguments, `StructuredBuffer<uint> shape_args` at
+    /// [`SHAPE_ARGS_REGISTER`], filled from
+    /// [`shape_image`](Lowered::shape_image).
     pub hlsl: String,
     /// Where the shader keeps a wave's registers.
     pub layout: Layout,
@@ -274,6 +291,10 @@ pub struct Lowered {
     /// Whether the waves share a group: an LDS instruction or a barrier
     /// was lowered, so the compute entry runs a group's waves together.
     shares_group: bool,
+    /// The shape tables' values when they are read from buffers, and the
+    /// rows among them ([`Lowered::shape_image`]).
+    shape_image: Vec<u32>,
+    shape_rows: usize,
     step_limit: u32,
 }
 
@@ -395,6 +416,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     let shaped = shape::shaped(
         cases.iter().map(|(at, r)| (*at, r.case.text.as_str())),
         share,
+        emitter.table_buffers.then_some(STATIC_SHAPE_BYTES),
     );
     let layout = emitter.layout;
     let launched = layout.lanes();
@@ -520,6 +542,8 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         lds: emitter.lds,
         barriers: emitter.barriers,
         shares_group,
+        shape_image: shaped.image,
+        shape_rows: shaped.rows,
         step_limit,
     }
 }
@@ -872,6 +896,16 @@ impl Lowered {
     /// ([`compute_waves`](Lowered::compute_waves)).
     pub fn shares_group(&self) -> bool {
         self.shares_group
+    }
+
+    /// The values of the shape tables the shader reads from buffers, and
+    /// the rows among them: each row's shape and first argument in turn,
+    /// for `shape_rows` ([`SHAPE_ROWS_REGISTER`]), then the arguments, for
+    /// `shape_args` ([`SHAPE_ARGS_REGISTER`]) from dword `2 * rows`.
+    /// Empty, with 0 rows, when the text holds the tables: every entry but
+    /// a compute program's with more than [`STATIC_SHAPE_BYTES`] of them.
+    pub fn shape_image(&self) -> (&[u32], usize) {
+        (&self.shape_image, self.shape_rows)
     }
 
     /// The mnemonic of each instruction lowered whose result is not

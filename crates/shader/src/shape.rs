@@ -17,7 +17,16 @@
 //! so the steps, the stops and their order do not change. A `case` label
 //! stays a literal, as a label must be one; numbers with no `u`, such as
 //! array sizes, are part of the key, not holes.
+//!
+//! The two tables are `static const` arrays, unless the caller gives a
+//! bound ([`shaped`]'s `static_most`, a compute entry's
+//! [`STATIC_SHAPE_BYTES`](crate::STATIC_SHAPE_BYTES)) and they are larger:
+//! then the text declares them as `StructuredBuffer`s at
+//! [`SHAPE_ROWS_REGISTER`] and [`SHAPE_ARGS_REGISTER`], and [`Shaped`]
+//! carries their values, the image the host uploads (§12.4 step 36). The
+//! reads are the same in both forms.
 
+use crate::{SHAPE_ARGS_REGISTER, SHAPE_ROWS_REGISTER};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -35,6 +44,10 @@ const COMMENT: &str = "//";
 const CASE_LABEL: &str = "case ";
 /// A `shape_pc` offset at or above this is written as a subtraction.
 const NEGATIVE: u32 = 1 << 31;
+/// The bytes of a `shape_rows` element, a `uint2`.
+const ROW_BYTES: usize = std::mem::size_of::<[u32; 2]>();
+/// The bytes of a `shape_args` element, a `uint`.
+const ARG_BYTES: usize = std::mem::size_of::<u32>();
 
 /// A program's shapes as HLSL, for [`crate::assembled`].
 pub(crate) struct Shaped {
@@ -45,8 +58,15 @@ pub(crate) struct Shaped {
     /// `run`'s cases: one per shape, by its number.
     pub(crate) dispatch: String,
     /// The tables' entries, rows and arguments: what an immediate
-    /// constant buffer must hold (`crate::FXC_SHAPE_ENTRIES`).
+    /// constant buffer must hold (`crate::FXC_SHAPE_ENTRIES`), in either
+    /// form.
     pub(crate) entries: usize,
+    /// When the tables are read from buffers, their values: each row's
+    /// shape and first argument in turn, then the arguments, which start
+    /// at dword `2 * rows`. Empty when the text holds them.
+    pub(crate) image: Vec<u32>,
+    /// The rows at the image's start; 0 when it is empty.
+    pub(crate) rows: usize,
 }
 
 /// How a shape's hole is written.
@@ -75,7 +95,13 @@ struct Shape<'a> {
 /// cases. A case's function starts `go` at its dword and `stop` at
 /// `RUNNING` and gives the two, as each case's own function did. Unless
 /// `share`, each case is a shape of its own, its literals as written.
-pub(crate) fn shaped<'a>(cases: impl IntoIterator<Item = (usize, &'a str)>, share: bool) -> Shaped {
+/// With `static_most`, tables of more bytes than it ([`table_bytes`]) are
+/// read from buffers, whose values [`Shaped::image`] holds.
+pub(crate) fn shaped<'a>(
+    cases: impl IntoIterator<Item = (usize, &'a str)>,
+    share: bool,
+    static_most: Option<usize>,
+) -> Shaped {
     let bodies: Vec<(usize, String)> = cases
         .into_iter()
         .map(|(at, text)| (at, body(at, text)))
@@ -127,12 +153,25 @@ pub(crate) fn shaped<'a>(cases: impl IntoIterator<Item = (usize, &'a str)>, shar
             "case {number}u:\nnext = shape_{number}(pc, row.y);\nbreak;"
         );
     }
+    // The one place the form is decided.
+    let buffered = static_most.is_some_and(|most| table_bytes(rows.len(), args.len()) > most);
+    let image = match buffered {
+        true => rows.iter().flatten().chain(&args).copied().collect(),
+        false => Vec::new(),
+    };
     Shaped {
-        tables: tables(&rows, &args, &bodies),
+        tables: tables(&rows, &args, &bodies, buffered),
         functions,
         dispatch,
         entries: rows.len() + args.len(),
+        image,
+        rows: if buffered { rows.len() } else { 0 },
     }
+}
+
+/// The bytes of shape tables of `rows` rows and `args` arguments.
+pub(crate) fn table_bytes(rows: usize, args: usize) -> usize {
+    ROW_BYTES * rows + ARG_BYTES * args
 }
 
 /// The statements of the case at `at` whose own statements are `text`,
@@ -243,8 +282,9 @@ fn skeleton(shape: &Shape, holes: &[Hole]) -> String {
 /// `SHAPE_ROWS`, the `rows` table, one dword a line with the first
 /// comment of the case there, if any, and the `args` table (none when
 /// empty: an array has an element). The last row is [`NO_SHAPE`], which
-/// `run` reads for a dword past the others.
-fn tables(rows: &[[u32; 2]], args: &[u32], bodies: &[(usize, String)]) -> String {
+/// `run` reads for a dword past the others. When `buffered`, the tables
+/// are buffers, each case's comment a line after `shape_rows`.
+fn tables(rows: &[[u32; 2]], args: &[u32], bodies: &[(usize, String)], buffered: bool) -> String {
     let mut comments = vec![None; rows.len()];
     for (at, text) in bodies {
         let first = text
@@ -252,6 +292,9 @@ fn tables(rows: &[[u32; 2]], args: &[u32], bodies: &[(usize, String)]) -> String
             .map(str::trim_start)
             .find(|l| l.starts_with(COMMENT));
         comments[*at] = Some(first.map_or("", |c| c[COMMENT.len()..].trim()));
+    }
+    if buffered {
+        return buffer_tables(rows.len(), !args.is_empty(), &comments);
     }
     let mut text = format!(
         "static const uint SHAPE_ROWS = {}u;\n// Each dword's shape, 0 for none, and first argument.\nstatic const uint2 shape_rows[{}] = {{\n",
@@ -277,6 +320,33 @@ fn tables(rows: &[[u32; 2]], args: &[u32], bodies: &[(usize, String)]) -> String
             "static const uint shape_args[{}] = {{ {} }};",
             args.len(),
             values.join(", ")
+        );
+    }
+    text
+}
+
+/// [`tables`]' text when the tables are buffers: `SHAPE_ROWS`,
+/// `shape_rows`, each case's comment by its dword, and `shape_args` when
+/// `args`.
+fn buffer_tables(rows: usize, args: bool, comments: &[Option<&str>]) -> String {
+    let mut text = format!(
+        "static const uint SHAPE_ROWS = {rows}u;
+// Each dword's shape, 0 for none, and first argument, from a buffer of
+// SHAPE_ROWS rows. A root SRV has no size, so every read is in range by
+// construction: the row is read at min(pc, SHAPE_ROWS - 1u), and a case's
+// arguments were appended to shape_args for it.
+StructuredBuffer<uint2> shape_rows : register(t{SHAPE_ROWS_REGISTER});
+"
+    );
+    for (at, comment) in comments.iter().enumerate() {
+        if let Some(comment) = comment {
+            let _ = writeln!(text, "// at {at}: {comment}");
+        }
+    }
+    if args {
+        let _ = writeln!(
+            text,
+            "StructuredBuffer<uint> shape_args : register(t{SHAPE_ARGS_REGISTER});"
         );
     }
     text

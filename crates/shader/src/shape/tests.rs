@@ -1,8 +1,8 @@
 use super::*;
 use crate::emit::{reach, Emitter};
 use crate::{
-    lower, lower_compute, lower_compute_shared, shape_table_entries, FXC_SHAPE_ENTRIES, LANES,
-    ROW_LANES,
+    lower, lower_compute, lower_compute_shared, lower_lane, shape_table_entries, FXC_SHAPE_ENTRIES,
+    LANES, ROW_LANES, STATIC_SHAPE_BYTES,
 };
 use anaconda_wave::image::FAR_DEPTH;
 use std::collections::BTreeMap;
@@ -34,7 +34,11 @@ fn compute_emitter(program: &[u32]) -> Emitter<'_> {
 
 /// [`shaped`] of `cases`.
 fn shaped_of(cases: &[(usize, String)]) -> Shaped {
-    shaped(cases.iter().map(|(at, text)| (*at, text.as_str())), true)
+    shaped(
+        cases.iter().map(|(at, text)| (*at, text.as_str())),
+        true,
+        None,
+    )
 }
 
 /// Each row of `shaped`'s `shape_rows`, read back from its text.
@@ -321,4 +325,112 @@ fn a_small_program_keeps_a_function_per_instruction_and_its_literals() {
     assert!(!own.program.contains("shape_args"));
     assert!(functions(&shared) < instructions);
     assert!(shared.program.contains("shape_args"));
+}
+
+/// [`shaped`] of `cases`, shared, its tables in buffers past `most` bytes.
+fn shaped_within(cases: &[(usize, String)], most: usize) -> Shaped {
+    shaped(
+        cases.iter().map(|(at, text)| (*at, text.as_str())),
+        true,
+        Some(most),
+    )
+}
+
+/// A program whose shape tables are past [`STATIC_SHAPE_BYTES`]: two
+/// instructions an addition, a row each.
+fn past_static_tables() -> Vec<u32> {
+    many_instances((STATIC_SHAPE_BYTES / ROW_BYTES / 2) as u32)
+}
+
+/// `count` cases of one statement each at dwords 0 on, each a shape of
+/// its own: rows only, `count + 1` of them, and no arguments.
+fn own_cases(count: usize) -> Vec<(usize, &'static str)> {
+    (0..count).map(|at| (at, "go = 1u;\n")).collect()
+}
+
+#[test]
+fn buffered_tables_keep_the_functions_and_hold_the_static_values() {
+    let cases = cases(compute_emitter(&many_instances(40)));
+    let fixed = shaped_of(&cases);
+    let buffered = shaped_within(&cases, 0);
+    assert_eq!(buffered.functions, fixed.functions);
+    assert_eq!(buffered.dispatch, fixed.dispatch);
+    assert_eq!(buffered.entries, fixed.entries, "the first line's count");
+    assert!(fixed.image.is_empty());
+    assert_eq!(fixed.rows, 0);
+    let (rows, args) = (rows_of(&fixed), args_of(&fixed));
+    assert!(!args.is_empty(), "a shared program reads arguments");
+    let image: Vec<u32> = rows.iter().flatten().chain(&args).copied().collect();
+    assert_eq!(buffered.image, image);
+    assert_eq!(buffered.rows, rows.len());
+    let text = &buffered.tables;
+    assert!(text.contains(&format!("static const uint SHAPE_ROWS = {}u;", rows.len())));
+    assert!(text.contains("StructuredBuffer<uint2> shape_rows : register(t5);"));
+    assert!(text.contains("StructuredBuffer<uint> shape_args : register(t6);"));
+    assert!(!text.contains("static const uint2 shape_rows["));
+    assert!(!text.contains("static const uint shape_args["));
+    assert!(text.contains("// at 0: "), "the cases' comments are kept");
+}
+
+#[test]
+fn tables_of_exactly_the_bound_stay_static_and_one_row_more_is_buffered() {
+    let rows = STATIC_SHAPE_BYTES / ROW_BYTES;
+    assert_eq!(table_bytes(rows, 0), STATIC_SHAPE_BYTES);
+    assert_eq!(table_bytes(1, 1), ROW_BYTES + ARG_BYTES);
+    let at_bound = shaped(own_cases(rows - 1), true, Some(STATIC_SHAPE_BYTES));
+    assert!(at_bound.image.is_empty());
+    assert!(at_bound.tables.contains("static const uint2 shape_rows["));
+    let past = shaped(own_cases(rows), true, Some(STATIC_SHAPE_BYTES));
+    assert_eq!(past.rows, rows + 1);
+    // No arguments: no shape_args, and the image is the rows alone.
+    assert_eq!(past.image.len(), 2 * past.rows);
+    assert!(!past.tables.contains("StructuredBuffer<uint> shape_args"));
+    assert!(past.tables.contains("StructuredBuffer<uint2> shape_rows"));
+    // No bound: static however large.
+    assert!(shaped(own_cases(rows), true, None).image.is_empty());
+}
+
+#[test]
+fn every_buffered_row_reads_its_arguments_inside_the_image() {
+    let cases = cases(compute_emitter(&many_instances(40)));
+    let fixed = shaped_of(&cases);
+    let functions = functions_of(&fixed);
+    let buffered = shaped_within(&cases, 0);
+    let args = buffered.image.len() - 2 * buffered.rows;
+    let (rows, _) = buffered.image.split_at(2 * buffered.rows);
+    for row in rows.chunks(2) {
+        let [shape, first] = [row[0] as usize, row[1] as usize];
+        if shape == 0 {
+            continue;
+        }
+        // The arguments a shape reads: one past its last index.
+        let reads = functions[shape - 1]
+            .split("shape_args[shape_first + ")
+            .skip(1)
+            .map(|rest| number(rest).0 as usize + 1)
+            .max()
+            .unwrap_or(0);
+        assert!(first + reads <= args, "{first} + {reads} of {args}");
+    }
+}
+
+#[test]
+fn only_a_compute_entry_reads_large_tables_from_buffers() {
+    let program = past_static_tables();
+    let fixed = shaped_of(&cases(compute_emitter(&program)));
+    let bytes = table_bytes(rows_of(&fixed).len(), args_of(&fixed).len());
+    assert!(bytes > STATIC_SHAPE_BYTES, "{bytes}");
+    let compute = lower_compute_shared(&program, 1);
+    let (image, rows) = compute.shape_image();
+    assert_eq!(rows, rows_of(&fixed).len());
+    assert_eq!(image.len(), fixed.entries + rows);
+    let entry = compute.compute_waves(LANES).unwrap();
+    assert!(entry.contains("StructuredBuffer<uint2> shape_rows : register(t5);"));
+    // The first line counts the tables in either form.
+    assert_eq!(shape_table_entries(&entry), fixed.entries);
+    for other in [lower(&program, 1), lower_lane(&program, 1)] {
+        assert!(other.shape_image().0.is_empty());
+        assert!(other.program.contains("static const uint2 shape_rows["));
+        assert!(!other.hlsl.contains("StructuredBuffer<uint2> shape_rows"));
+    }
 }

@@ -461,6 +461,10 @@ pub(crate) struct Emitter<'a> {
     /// Whether cases alike in all but their literals share a function
     /// whatever the program's size (`crate::SHARE_LEAST_BYTES`).
     pub(crate) share_always: bool,
+    /// Whether shape tables past `crate::STATIC_SHAPE_BYTES` are read from
+    /// buffers (a compute program's entry, §12.4 step 36); every other
+    /// entry keeps them as constant arrays.
+    pub(crate) table_buffers: bool,
     /// Whether a scalar load through a descriptor was lowered, whose
     /// dwords wholly past the bound read 0 (§12.4 step 32).
     pub(crate) past_bound_zero: bool,
@@ -502,6 +506,7 @@ impl<'a> Emitter<'a> {
             gather_assumed: None,
             gathers: false,
             share_always: false,
+            table_buffers: false,
             past_bound_zero: false,
             lds_dwords: None,
             lds: false,
@@ -521,6 +526,7 @@ impl<'a> Emitter<'a> {
             gather_assumed: self.gather_assumed,
             share_always: self.share_always,
             lds_dwords: self.lds_dwords,
+            table_buffers: self.table_buffers,
             ..Emitter::new(self.program, self.layout.lanes())
         }
     }
