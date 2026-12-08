@@ -6,7 +6,7 @@
 
 use super::blit::{blob_bytes, blob_text};
 use super::replay::{Pipeline, WavesPipeline};
-use crate::compile_queue::{reply, CompileQueue, JobOver, Reply};
+use crate::compile_queue::{reply, try_again, CompileQueue, JobOver, Reply};
 use anaconda_memory::list::replay::Unresolved;
 use anaconda_memory::list::resolve::DrawFacts;
 use anaconda_memory::{Descriptions, DrawPipeline};
@@ -731,7 +731,7 @@ impl DrawPipelines {
         let made = match self.described.get_mut(&description) {
             Some(Described::Made(made)) => made.clone(),
             Some(Described::Aside(_, waiting)) => {
-                if !waiting.iter().any(JobOver::is_over) {
+                if !try_again(waiting) {
                     return Err(Unresolved::PipelineCompiling);
                 }
                 let Some(Described::Aside(key, _)) = self.described.remove(&description) else {

@@ -137,6 +137,14 @@ impl JobOver {
     }
 }
 
+/// Whether a description waiting on the jobs `waiting` is tried again
+/// now: once one of its own is over, not at another entry's finish. With
+/// none held, which no path should leave, it is tried, so it never waits
+/// for ever.
+pub fn try_again(waiting: &[JobOver]) -> bool {
+    waiting.is_empty() || waiting.iter().any(JobOver::is_over)
+}
+
 /// Where a worker answers one job: its answer goes on the channel, and the
 /// job's [`JobOver`] is set once the answer is sent or, unanswered, when
 /// this is dropped.
@@ -221,12 +229,15 @@ mod tests {
         let (other, _, other_over) = reply::<u32>();
         // A description waiting on the first job's entry.
         let waiting = [over.clone()];
-        let tried = |waiting: &[JobOver]| waiting.iter().any(JobOver::is_over);
         other.send(7);
         assert!(other_over.is_over());
-        assert!(!tried(&waiting), "another entry's finish is not its own");
+        assert!(
+            !try_again(&waiting),
+            "another entry's finish is not its own"
+        );
         waited_for.send(5);
-        assert!(tried(&waiting));
+        assert!(try_again(&waiting));
+        assert!(try_again(&[]), "with none held, tried");
         assert_eq!(answered.try_recv(), Ok(5), "sent before it was over");
         // Dropped unanswered, as when the last worker stops.
         let (dropped, never, over) = reply::<u32>();
