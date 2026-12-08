@@ -251,6 +251,12 @@ pub const REGISTRY: &[Switch] = &[
         doc: "Comma-separated compute program numbers (as the '[shader] compute program N' lines name them) the owner accepts as partial writers: a refused dispatch of one leaves the buffers its tables' writable views name fresh, not stale, and each indirect argument a writable view reaches later read from one counts Hatch::ComputePartialWriter (docs/shader-draw-form.md §12.4 step 18). A named program's dispatch refused only for its group-shared form (since §12.4 step 35 lowers groups of up to four waves, only a larger group) whose writes are not known stales nothing and counts Hatch::GroupSharedPassSkipped (§12.4 step 28). Empty: every refused writer stales what it names. Deleted in the step after a run with the group form (§12.4 step 35) shows Hatch::GroupSharedPassSkipped at 0.",
     },
     Switch {
+        name: "ANACONDA_UNHELD_SLOT_REFUSED",
+        kind: Kind::Compare { delete_in_step: 5 },
+        default: Default::Flag(false),
+        doc: "1 refuses a compute dispatch as Memory when a table slot its program names holds a buffer in no held commit, as before docs/shader-draw-form.md §12.4 step 48, to compare against; 0 passes the slot over with no region, counted Hatch::SlotInNoCommitPassedOver.",
+    },
+    Switch {
         name: "ANACONDA_LIST_UNMARKED",
         kind: Kind::Hatch { delete_in_step: 3 },
         default: Default::Text(""),

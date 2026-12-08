@@ -254,6 +254,11 @@ struct Inner {
     /// [`replay::PLACEHOLDER_FILL`] before its first draw
     /// (`ANACONDA_PLACEHOLDER_FILL`).
     fill: bool,
+    /// Whether a compute dispatch whose named slot holds a buffer in no
+    /// held commit is refused as `Memory`, not passed over
+    /// (`ANACONDA_UNHELD_SLOT_REFUSED`, docs/shader-draw-form.md §12.4
+    /// step 48).
+    refuse_unheld: bool,
     /// The textures filled in this execute.
     filled: HashSet<TextureKey>,
     /// Each texture made for a target over title memory, by that
@@ -425,6 +430,7 @@ impl DrawResolver {
                 logged: HashSet::new(),
                 said: SaidOnce::default(),
                 fill: false,
+                refuse_unheld: false,
                 filled: HashSet::new(),
                 by_address: HashMap::new(),
                 written: HashSet::new(),
@@ -447,6 +453,13 @@ impl DrawResolver {
     /// `Hatch::PlaceholderTexture`.
     pub fn fill_placeholders(&self) {
         self.inner.lock().unwrap().fill = true;
+    }
+
+    /// Refuses a compute dispatch as `Memory` when a slot its program names
+    /// holds a buffer in no held commit, as before docs/shader-draw-form.md
+    /// §12.4 step 48 (`ANACONDA_UNHELD_SLOT_REFUSED`), to compare against.
+    pub fn refuse_unheld_slots(&self) {
+        self.inner.lock().unwrap().refuse_unheld = true;
     }
 
     /// Probes the first made draw of each of the first `count` descriptions (`ANACONDA_DRAW_PROBE`):
@@ -1385,6 +1398,7 @@ impl Resolve for DrawResolver {
             }
         })?;
         let named_heap = named_view_heap(launch, dispatch);
+        let refuse_unheld = self.inner.lock().unwrap().refuse_unheld;
         // Buffers, then regions for them; a step refused is why the
         // dispatch is refused.
         enum Refused {
@@ -1397,7 +1411,9 @@ impl Resolve for DrawResolver {
                 .map_err(Refused::Descriptor)?;
             // One held lock for every lookup, let go before any region is
             // opened (docs/shader-draw-form.md §12.4 step 48).
-            let (buffers, passed_over) = {
+            let (buffers, passed_over) = if refuse_unheld {
+                (buffers, Vec::new())
+            } else {
                 let held = self.held.lock().unwrap();
                 without_unheld(buffers, |at| held.region_of(at).is_some())
             };

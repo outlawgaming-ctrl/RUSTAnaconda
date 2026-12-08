@@ -105,6 +105,7 @@ mod tests {
             draw_replay: false,
             draw_resolve: Default::default(),
             placeholder_fill: false,
+            unheld_slot_refused: false,
             draw_probe: 0,
             unknown_stales_arguments: false,
         }
