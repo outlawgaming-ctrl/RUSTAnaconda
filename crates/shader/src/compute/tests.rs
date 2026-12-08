@@ -1,5 +1,5 @@
 use super::*;
-use crate::{lower, lower_lane, Launch, Stop};
+use crate::{lower, lower_lane, Launch, Stop, COMPUTE_REGIONS};
 use anaconda_wave::memory::ADD_TID;
 use anaconda_wave::memory::{DESCRIPTOR, NOT_GIVEN, OOB_MODE, STRADDLES, SWIZZLED};
 use anaconda_wave::store::{ATOMIC_RETURN, READ_ONLY, SHARED_BARRIER};
@@ -127,8 +127,13 @@ fn a_store_writes_each_lanes_dwords_from_its_data_registers_after_every_check() 
     for line in [
         format!("RWByteAddressBuffer memory : register(u{WRITABLE_MEMORY_REGISTER});"),
         format!("RWByteAddressBuffer memory1 : register(u{WRITABLE_MEMORY1_REGISTER});"),
+        format!("RWByteAddressBuffer memory2 : register(u{WRITABLE_MEMORY2_REGISTER});"),
+        format!("static const uint MEMORY_REGIONS = {COMPUTE_REGIONS}u;"),
         "return memory.Load(index * DWORD_BYTES);".to_string(),
+        "return memory2.Load(index * DWORD_BYTES);".to_string(),
         "memory1.Store(place.x * DWORD_BYTES, value);".to_string(),
+        "else if (place.y == PLACE_THIRD)".to_string(),
+        "memory2.Store(place.x * DWORD_BYTES, value);".to_string(),
     ] {
         assert!(hlsl.contains(&line), "{line}");
     }
@@ -161,6 +166,10 @@ fn each_atomic_runs_its_own_function_once_and_returns_with_glc() {
         assert_eq!(own.matches(&declared).count(), 1, "{function}");
         assert!(own.contains(call), "{call}");
     }
+    // Each atomic reaches each of the three regions.
+    assert!(own.contains(
+        "else if (place.y == PLACE_THIRD)\n{\nmemory2.InterlockedAdd(place.x * DWORD_BYTES, value, old);"
+    ));
     assert!(own.contains("return asuint(signed_old);"));
     let layout = &lowered.layout;
     let (v4, v5) = (
@@ -366,6 +375,8 @@ fn a_typed_store_checks_every_lane_before_it_writes_and_adds_its_helpers_once() 
         "memory.InterlockedOr(place.x * DWORD_BYTES, value & mask, old);",
         "memory1.InterlockedAnd(place.x * DWORD_BYTES, ~mask, old);",
         "memory1.InterlockedOr(place.x * DWORD_BYTES, value & mask, old);",
+        "memory2.InterlockedAnd(place.x * DWORD_BYTES, ~mask, old);",
+        "memory2.InterlockedOr(place.x * DWORD_BYTES, value & mask, old);",
     ] {
         assert!(merge.contains(line), "{line}");
     }

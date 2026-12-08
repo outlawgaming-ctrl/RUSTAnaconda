@@ -14,14 +14,17 @@
 // So do the two memory regions every wave is given, `memory` and
 // `memory1`, and their dword readers `memory_load` and `memory1_load`:
 // read-only for every entry but a compute program's, which writes them
-// (lib.rs, READ_MEMORY and WRITTEN_MEMORY). Each holds its region's dwords
+// (lib.rs, READ_MEMORY and WRITTEN_MEMORY). A compute program's waves are
+// given a third, `memory2` (`memory2_load`); MEMORY_REGIONS says how many
+// a wave is given. Each holds its region's dwords
 // raw (see state.rs, memory_image), so a buffer placed over title memory
 // can be bound.
 //
 // The launch block (see state.rs, Layout::launch): the scalar head a draw
 // launches its wave with, then the tail, which starts with the first
 // region's header at LAUNCH_REGION: its base address as a pair, its dwords'
-// count. The second region's header, shaped the same, is at LAUNCH_REGION1.
+// count. The second region's header, shaped the same, is at LAUNCH_REGION1,
+// and a compute program's third region's at LAUNCH_REGION2.
 StructuredBuffer<uint> launch : register(t1);
 // The second region, `memory1`, is the title region of a draw's first
 // descriptor table, whose handle a launch SGPR holds. Its header's count
@@ -142,29 +145,38 @@ uint2 region_index(uint header, uint2 address)
     return given ? uint2(index, 1u) : uint2(0u, 0u);
 }
 
+// The index of `address` in the third region, as region_index gives it:
+// none for a wave given two regions, whose block holds no third header.
+uint2 third_index(uint2 address)
+{
+    return MEMORY_REGIONS > 2u ? region_index(LAUNCH_REGION2, address) : uint2(0u, 0u);
+}
+
 // The dword of the memory at `address`, with y 1 when it is given and
-// dword-aligned, else 0 and 0: from the first region when it gives it,
-// else from the second.
+// dword-aligned, else 0 and 0: from the first region that gives it.
 uint2 mem_dword(uint2 address)
 {
     uint2 first = region_index(LAUNCH_REGION, address);
     uint2 second = region_index(LAUNCH_REGION1, address);
+    uint2 third = third_index(address);
     // A root view has no bounds, and the compiler may run both sides of a
     // branch, so each read stays inside its region (index 0 when not
     // given).
-    uint value = first.y != 0u ? memory_load(first.x) : memory1_load(second.x);
-    bool given = (first.y | second.y) != 0u;
+    uint value = first.y != 0u ? memory_load(first.x) : second.y != 0u ? memory1_load(second.x) : memory2_load(third.x);
+    bool given = (first.y | second.y | third.y) != 0u;
     return given ? uint2(value, 1u) : uint2(0u, 0u);
 }
 
 // Where a write puts the dword at `address`: x its index in its region and
-// y the region, PLACE_FIRST or PLACE_SECOND (the first when both give it,
-// as mem_dword reads it), or y PLACE_NOT_GIVEN.
+// y the region, PLACE_FIRST, PLACE_SECOND or PLACE_THIRD (the first that
+// gives it, as mem_dword reads it), or y PLACE_NOT_GIVEN.
 uint2 mem_place(uint2 address)
 {
     uint2 first = region_index(LAUNCH_REGION, address);
     uint2 second = region_index(LAUNCH_REGION1, address);
-    uint2 place = second.y != 0u ? uint2(second.x, PLACE_SECOND) : uint2(0u, PLACE_NOT_GIVEN);
+    uint2 third = third_index(address);
+    uint2 place = third.y != 0u ? uint2(third.x, PLACE_THIRD) : uint2(0u, PLACE_NOT_GIVEN);
+    place = second.y != 0u ? uint2(second.x, PLACE_SECOND) : place;
     return first.y != 0u ? uint2(first.x, PLACE_FIRST) : place;
 }
 

@@ -900,7 +900,7 @@ fn argument(title: &Title, writer: Writer) -> Argument {
 
 /// A counting compute program, synthetic encodings: builds a raw
 /// descriptor whose base is the table's low half, `s8`, in s[0:3]
-/// (`s_mov_b32 s0, s8`, then as `TWO_REGION_WRITES` does), then every
+/// (`s_mov_b32 s0, s8`, then as `THREE_REGION_WRITES` does), then every
 /// lane adds 1 to the dword at that address (`v_mov_b32_e32 v1, 0`,
 /// `v_mov_b32_e32 v2, 1`, `buffer_atomic_add v2, v1, s[0:3], 0 offen`),
 /// `s_endpgm`: a pass leaves 64 times its groups there.

@@ -59,7 +59,8 @@ pub use anaconda_wave::export::ColourFormat;
 pub use anaconda_wave::image::ImageSite;
 pub use anaconda_wave::mesh::GROUP_WAVES;
 pub use compute::{
-    lower_compute, COMPUTE_STOPS, WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY_REGISTER,
+    lower_compute, COMPUTE_STOPS, WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER,
+    WRITABLE_MEMORY_REGISTER,
 };
 pub use draw::{
     draw_stop_names, fourth_barycentrics, rectangle, triangle, ColourTarget, DrawError, DrawStop,
@@ -72,7 +73,7 @@ pub use rect::{fourth, Corner, GeometryStop, Rect};
 pub use sample::IMAGE_REGISTER;
 pub use state::{
     compute_pass_launch, draw_launch, memory_image, mesh_pass_launch, Layout, Region, Slot, Stop,
-    DRAW_PRIM_MASK, MEMORY1_REGISTER,
+    COMPUTE_REGIONS, DRAW_PRIM_MASK, MEMORY1_REGISTER,
 };
 pub use survey::{survey, survey_inputs, Count, Survey, Tally};
 
@@ -95,7 +96,9 @@ use anaconda_wave::scalar::{FIELD_OFFSET, FIELD_WIDTH_BITS, FIELD_WIDTH_SHIFT, N
 use anaconda_wave::{Error, HALF_LANES, LANES, QUAD_LANES};
 use emit::{Emitter, INDEXED_REFUSALS, NO_LANE, PLACES};
 use input::{InputRecord, InputRefusal};
-use state::{Status, AT, EXEC, LAUNCH_REGION, LAUNCH_REGION1, SCC, STATUS, STEPS, VCC};
+use state::{
+    Status, AT, EXEC, LAUNCH_REGION, LAUNCH_REGION1, LAUNCH_REGION2, SCC, STATUS, STEPS, VCC,
+};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -163,7 +166,8 @@ pub struct Lowered {
     /// ([`lower_compute`]) binds the two regions as
     /// `RWByteAddressBuffer memory` and `memory1` at UAV registers
     /// [`WRITABLE_MEMORY_REGISTER`] and [`WRITABLE_MEMORY1_REGISTER`]
-    /// instead, and writes them.
+    /// instead, and a third ([`COMPUTE_REGIONS`]) as `memory2` at
+    /// [`WRITABLE_MEMORY2_REGISTER`], and writes them.
     pub hlsl: String,
     /// Where the shader keeps a wave's registers.
     pub layout: Layout,
@@ -334,6 +338,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         ("STEPS", STEPS),
         ("LAUNCH_REGION", LAUNCH_REGION),
         ("LAUNCH_REGION1", LAUNCH_REGION1),
+        ("LAUNCH_REGION2", LAUNCH_REGION2),
         ("WAVE_DWORDS", layout.wave_dwords()),
         ("STEP_LIMIT", step_limit as usize),
         ("ENDED", Status::ENDED as usize),
@@ -432,8 +437,11 @@ fn memory_state(writable: bool) -> String {
 }
 
 /// The two memory regions of every entry but a compute program's,
-/// read-only, and their dword readers (prelude.hlsl's `mem_dword`).
+/// read-only, and their dword readers (prelude.hlsl's `mem_dword`). Such
+/// an entry is given no third region: `memory2_load` is never reached.
 pub(crate) const READ_MEMORY: &str = "
+// The memory regions a wave is given.
+static const uint MEMORY_REGIONS = 2u;
 // The dwords of the first memory region every wave is given.
 StructuredBuffer<uint> memory : register(t0);
 // The dwords of the second region, as `memory`.
@@ -447,6 +455,12 @@ return memory[index];
 uint memory1_load(uint index)
 {
 return memory1[index];
+}
+
+// No third region: mem_dword reads none past MEMORY_REGIONS.
+uint memory2_load(uint index)
+{
+return 0u;
 }
 ";
 
@@ -1235,8 +1249,16 @@ mod tests {
         assert!(hlsl.contains("index < launch[header + 2u]"));
         assert!(hlsl.contains("region_index(LAUNCH_REGION, address)"));
         assert!(hlsl.contains("region_index(LAUNCH_REGION1, address)"));
+        let at2 = state::LAUNCH_REGION2;
+        assert!(hlsl.contains(&format!("static const uint LAUNCH_REGION2 = {at2}u;")));
+        assert!(hlsl.contains(
+            "MEMORY_REGIONS > 2u ? region_index(LAUNCH_REGION2, address) : uint2(0u, 0u)"
+        ));
+        assert!(hlsl.contains("static const uint MEMORY_REGIONS = 2u;"));
         assert!(
-            hlsl.contains("first.y != 0u ? memory_load(first.x) : memory1_load(second.x)"),
+            hlsl.contains(
+                "first.y != 0u ? memory_load(first.x) : second.y != 0u ? memory1_load(second.x) : memory2_load(third.x)"
+            ),
             "no header in t0 or t3, and the first region first"
         );
         assert!(hlsl.contains("return memory[index];"));
@@ -1312,9 +1334,10 @@ mod tests {
         // codes there (compute replay plan S), then by the four tables of
         // the power of two and the logarithm (compute replay plan I), then
         // by a lane load without idxen, which reads record 0 of a descriptor
-        // of no raw shape (compute replay plan D); the rest of the
-        // programs' own text is as it was.
-        assert_eq!(digest(&all), 1_088_693_944_340_862_842, "{all}");
+        // of no raw shape (compute replay plan D), then by the head's
+        // LAUNCH_REGION2 line (a compute program's third region's header);
+        // the rest of the programs' own text is as it was.
+        assert_eq!(digest(&all), 9_991_488_530_773_564_208, "{all}");
     }
 
     #[test]

@@ -34,12 +34,16 @@ pub const WRITABLE_MEMORY1_REGISTER: u8 = 2;
 /// The UAV register (`u3`) of the compute entry's `stops`
 /// ([`Lowered::compute_waves`]).
 pub const COMPUTE_STOPS: u8 = 3;
+/// The UAV register (`u4`) of `memory2`, the third region
+/// ([`COMPUTE_REGIONS`](crate::COMPUTE_REGIONS)) of such a program; after
+/// `stops`, so the registers before it did not move.
+pub const WRITABLE_MEMORY2_REGISTER: u8 = 4;
 
 /// As [`lower`](crate::lower), for the waves of a compute program, which
 /// are given writable memory (`Wave64::writable`): its stores and atomics
 /// are lowered where the other forms stop at them, and `s_barrier` stops
 /// (`Wave64::writable_refusal`). Its shader ([`Lowered::hlsl`]) binds the
-/// two regions as UAVs; its only other entry is
+/// three regions as UAVs; its only other entry is
 /// [`compute_waves`](Lowered::compute_waves). Every store and atomic is
 /// among its [`approximations`](Lowered::approximations): the lanes'
 /// order is the interpreter's choice.
@@ -49,7 +53,8 @@ pub fn lower_compute(program: &[u32], step_limit: u32) -> Lowered {
     lowered(emitter, step_limit)
 }
 
-/// The writable memory regions' declarations, before the program: their
+/// The writable memory regions' declarations, before the program: the
+/// three regions ([`COMPUTE_REGIONS`](crate::COMPUTE_REGIONS)), their
 /// dword readers, as [`READ_MEMORY`](crate::READ_MEMORY)'s, and
 /// `memory_store`, which writes a dword where `mem_place` (prelude.hlsl)
 /// put it, and `memory_merge`, which writes some of its bits (a typed
@@ -59,11 +64,15 @@ pub fn lower_compute(program: &[u32], step_limit: u32) -> Lowered {
 // region of 4 GiB or more wraps; such a region is past what a D3D12 view
 // of a buffer reaches today. Split the region when one is seen.
 pub(crate) fn written_memory() -> String {
+    let regions = crate::COMPUTE_REGIONS;
     format!(
         "
-// The dwords of the two memory regions, raw, read and written in place.
+// The memory regions a wave is given.
+static const uint MEMORY_REGIONS = {regions}u;
+// The dwords of the three memory regions, raw, read and written in place.
 RWByteAddressBuffer memory : register(u{WRITABLE_MEMORY_REGISTER});
 RWByteAddressBuffer memory1 : register(u{WRITABLE_MEMORY1_REGISTER});
+RWByteAddressBuffer memory2 : register(u{WRITABLE_MEMORY2_REGISTER});
 
 uint memory_load(uint index)
 {{
@@ -73,6 +82,11 @@ return memory.Load(index * DWORD_BYTES);
 uint memory1_load(uint index)
 {{
 return memory1.Load(index * DWORD_BYTES);
+}}
+
+uint memory2_load(uint index)
+{{
+return memory2.Load(index * DWORD_BYTES);
 }}
 
 // Writes `value` to the dword at `place` (mem_place's form); nothing where
@@ -86,6 +100,10 @@ memory.Store(place.x * DWORD_BYTES, value);
 else if (place.y == PLACE_SECOND)
 {{
 memory1.Store(place.x * DWORD_BYTES, value);
+}}
+else if (place.y == PLACE_THIRD)
+{{
+memory2.Store(place.x * DWORD_BYTES, value);
 }}
 }}
 
@@ -115,6 +133,11 @@ else if (place.y == PLACE_SECOND)
 {{
 memory1.InterlockedAnd(place.x * DWORD_BYTES, ~mask, old);
 memory1.InterlockedOr(place.x * DWORD_BYTES, value & mask, old);
+}}
+else if (place.y == PLACE_THIRD)
+{{
+memory2.InterlockedAnd(place.x * DWORD_BYTES, ~mask, old);
+memory2.InterlockedOr(place.x * DWORD_BYTES, value & mask, old);
 }}
 }}
 "
