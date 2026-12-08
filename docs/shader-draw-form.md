@@ -2793,27 +2793,37 @@ compute, and drawn from what the waves exported.
    Windows target only: the HLSL was not compiled with FXC here and the
    WARP tests run on Windows CI only. Not run in the game.
 17. Built, cost only (after run 228 plan, the fps PR, trims 1 to 5). The
-   queue reads each root table in place after a readable check of its
-   pages (`TitlePages`), asked once a page an execute, in place of a copy
-   through the system and a buffer per table; a table on an unreadable
+   queue copies each root table once, by a volatile read into a stack
+   array, after a readable check of its pages (`TitlePages`), asked once
+   a page an execute, in place of a copy through the system and a buffer
+   per table; a table on an unreadable
    page is unread, as before, never a fault. A refused dispatch's tables
    are still read: the freshness rule names its writes from them. Only a
    logged read is checked against the write targets
    (`TablesToRead::logged`); a decoded dispatch borrows the recording's
-   tables read. A description whose entries compile aside holds each
+   tables read. The replayer counts its own first dispatches, refused ones
+   only, so it may log a dispatch whose tables were read only for making:
+   its buffers then say `writes unchecked`, never what a checked read with
+   no candidate says. A description whose entries compile aside holds each
    pending entry's `JobOver`, set when its answer is sent or its job is
    dropped, and is tried again only when one of its own is over: another
    entry's finish no longer makes it copy and hash its HLSL. The compile
    workers run below normal priority. Resolve lines about a compute
-   program's descriptor and memory refusals, its first made dispatch and
-   a stop not reached are keyed on what they are about (`said`) and made
-   only the first time; a pending piece is found by its stop ring offset,
+   program's descriptor, memory, group SGPR and launch SGPR refusals, its
+   first made dispatch, a description's second region not given and a
+   stop not reached are keyed on what they are about (`said`) and made
+   only the first time (the launch SGPR line now once a program, as the
+   descriptor line); a pending piece is found by its stop ring offset,
    not a scan. Each run report adds a `[measure] replay:` line: dispatches
    made, indirect flushes, list splits, compile queue depth and longest
    wait, key bytes held by the compiled entries, made pipelines and
    descriptions aside, and compute entries left with their HLSL bytes,
-   all running totals (`HostCounters`). What is made or refused and every
-   hatch count are unchanged; the speed is not measured. Proof: compiled
+   all running totals (`HostCounters`). The report never waits on the
+   replay or pipeline lock: a count behind one held is said `busy`, so a
+   stuck replay still ends at the time limit. What is made or refused and
+   every hatch count are unchanged; the speed is not measured or
+   profiled here: the plan's next run, against the local baseline, is the
+   measurement. Proof: compiled
    and unit tested (an unmapped table unread, an unlogged read unchecked
    and seen failing when the check is put back, the borrowed tables read,
    a job over only by its own reply, refusing twice formats once with the
