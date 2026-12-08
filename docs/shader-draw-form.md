@@ -3487,7 +3487,7 @@ compute, and drawn from what the waves exported.
    and 34 s at -O0; an entry of 100 KB takes under a second with either.
    **The rule:** an entry whose HLSL is at least
    `ANACONDA_DXC_LEAST_BYTES` (1 MiB by default; 0 none, 1 every entry)
-   is compiled by DXC at `-O0 -Gis` for the 6.0 profile of its stage
+   is compiled by DXC at `-HV 2021 -O0 -Gis` for the 6.0 profile of its stage
    (`cs_6_0`, `vs_6_0`, `ps_6_0`, `gs_6_0`), into DXIL for the same root
    signatures; every other entry by FXC as before. The choice is made in
    `compiled`, by the text's length alone, so it is the same every run
@@ -3512,8 +3512,10 @@ compute, and drawn from what the waves exported.
    (now on the "host pipeline made" line) are not measured; the pipeline
    is still made on the replay thread; DXIL leaves an unsigned divide by
    zero undefined where FXC's code gives all ones, and the prelude's
-   guards rely on `||` not evaluating its right side, which the default
-   language version gives. Not built: a second compile at -O3 swapped in
+   guards rely on `||` not evaluating its right side, which HLSL 2021
+   gives; the version is pinned with `-HV 2021` because a compiler whose
+   default is older evaluates both sides, and a compiler that does not
+   know 2021 fails the probe, so DXC then counts as not available. Not built: a second compile at -O3 swapped in
    later; the whole corpus through DXC.
 
    Proof: compiled and unit tested (the threshold and its 0, the switch
