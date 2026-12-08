@@ -565,6 +565,35 @@ pub const TABLE_STORES_CONSTANT_SGPR: u8 = 5;
 /// The four dwords each thread of [`TABLE_STORES`] stores.
 pub const TABLE_STORES_RECORD: [u32; 4] = [0, 1, 1, 0];
 
+/// [`TABLE_STORES`] storing through the buffer descriptor at each of
+/// `offsets`, bytes into its table, in turn (§12.4 step 46): its moves,
+/// the thread's byte and the record (`s_mov_b32` to `v_mov_b32 v5, 0`),
+/// then for each offset the descriptor's load with that offset and its
+/// wait, and the store through it; `s_endpgm`. Each store reads
+/// s[8:11] before the next load writes them.
+pub fn table_stores_through(offsets: &[u32]) -> Vec<u32> {
+    use std::ops::Range;
+    const MOVES: Range<usize> = 0..2;
+    const LOAD: Range<usize> = 2..5;
+    const LOAD_OFFSET: usize = 1;
+    const RECORD: Range<usize> = 5..13;
+    const STORE: Range<usize> = 13..15;
+    const END: Range<usize> = 15..16;
+    assert_eq!(
+        TABLE_STORES[LOAD][LOAD_OFFSET], 0xfa00_0000,
+        "s_load_dwordx4's offset"
+    );
+    let mut program = [&TABLE_STORES[MOVES], &TABLE_STORES[RECORD]].concat();
+    for offset in offsets {
+        let mut load = TABLE_STORES[LOAD].to_vec();
+        load[LOAD_OFFSET] |= offset;
+        program.extend(load);
+        program.extend_from_slice(&TABLE_STORES[STORE]);
+    }
+    program.extend_from_slice(&TABLE_STORES[END]);
+    program
+}
+
 /// A program that reads a view heap record at a run-time index (§12.4
 /// step 43): its table's low half in s4, the view heap's low half in s5
 /// and the record's index, a root constant, in s6; the group's number

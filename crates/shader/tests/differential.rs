@@ -621,6 +621,108 @@ fn the_table_stores_are_what_they_say_and_store_each_threads_record() {
     }
 }
 
+/// What this proves (§12.4 step 46): the program the WARP resolver tests
+/// widen with is what it says, stores through each slot it names, and
+/// the slot survey finds every other slot read as no buffer, so a
+/// dispatch that names a buffer in each of those slots wants the table's
+/// region and one a buffer after the survey too.
+#[test]
+fn the_stores_through_slots_store_through_each_and_survey_the_rest() {
+    use anaconda_pipeline::launch::{Source, SourceKind, StageMap};
+    use anaconda_wave::compute::launch;
+    use anaconda_wave::memory::{Memory, RAW_BOUNDED};
+    use corpus::compute::{
+        table_stores_through, TABLE_STORES_CONSTANT_SGPR, TABLE_STORES_RECORD,
+        TABLE_STORES_TABLE_SGPR, TABLE_STORES_USER_SGPRS,
+    };
+    // A table slot's bytes, as a view record's.
+    const SLOT_BYTES: u32 = 32;
+    const SLOTS: u16 = 7;
+    const READ: [u16; 3] = [4, 5, 6];
+    let offsets = READ.map(|slot| u32::from(slot) * SLOT_BYTES);
+    let program = table_stores_through(&offsets);
+    let mut text = Vec::new();
+    let mut at = 0;
+    while at < program.len() {
+        let (inst, dwords) = decode_wave(&program, at, Wave::Wave64).unwrap();
+        text.push(inst.to_string());
+        at += dwords;
+    }
+    let mut said = vec![
+        "s_mov_b32 s7, s5".to_string(),
+        "s_mov_b32 s5, 0".into(),
+        "s_lshl_b32 s12, s6, 6".into(),
+        "v_add_nc_u32_e32 v1, s12, v0".into(),
+        "v_mul_lo_u32 v1, v1, s7".into(),
+        "v_mov_b32_e32 v2, 0".into(),
+        "v_mov_b32_e32 v3, 1".into(),
+        "v_mov_b32_e32 v4, 1".into(),
+        "v_mov_b32_e32 v5, 0".into(),
+    ];
+    for offset in offsets {
+        said.extend([
+            format!("s_load_dwordx4 s[8:11], s[4:5], {offset:#x}"),
+            "s_waitcnt lgkmcnt(0)".into(),
+            "buffer_store_dwordx4 v[2:5], v1, s[8:11], 0 offen".into(),
+        ]);
+    }
+    said.push("s_endpgm".into());
+    assert_eq!(text, said);
+    let lowered = anaconda_shader::lower_compute(&program, corpus::STEP_LIMIT);
+    assert!(lowered
+        .stops()
+        .iter()
+        .all(|s| !matches!(s, Stop::NotLowered { .. })));
+    let launch_map = StageMap {
+        user_sgprs: TABLE_STORES_USER_SGPRS,
+        sources: vec![
+            Source {
+                first: TABLE_STORES_TABLE_SGPR,
+                kind: SourceKind::Table { parameter: 0 },
+            },
+            Source {
+                first: TABLE_STORES_CONSTANT_SGPR,
+                kind: SourceKind::Constants {
+                    parameter: 1,
+                    count: 1,
+                },
+            },
+        ],
+    };
+    let slots: Vec<(u8, u16)> = (0..SLOTS).map(|slot| (0, slot)).collect();
+    let unread: Vec<(u8, u16)> = (0..READ[0]).map(|slot| (0, slot)).collect();
+    assert_eq!(
+        anaconda_shader::container::non_buffer_slots(&program, &launch_map, &slots),
+        unread
+    );
+    // A table at the memory's base whose read slots each hold a raw
+    // bounded descriptor of a buffer of its own; one group.
+    const STRIDE: u32 = 32;
+    const BUFFERS_AT: usize = 0x1000;
+    const UNTOUCHED: u32 = 0x5eed_0000;
+    let base = 0x1_0000_0000;
+    let bytes = LANES as u32 * STRIDE;
+    let mut dwords = vec![UNTOUCHED; BUFFERS_AT / 4 + READ.len() * bytes as usize / 4];
+    for (n, offset) in offsets.iter().enumerate() {
+        let buffer = base + (BUFFERS_AT + n * bytes as usize) as u64;
+        let v_sharp = [buffer as u32, (buffer >> 32) as u32, bytes, RAW_BOUNDED];
+        let at = *offset as usize / 4;
+        dwords[at..at + 4].copy_from_slice(&v_sharp);
+    }
+    let mut head = Wave64::new();
+    head.memory = Memory { base, dwords };
+    head.sgprs[usize::from(TABLE_STORES_TABLE_SGPR)] = base as u32;
+    head.sgprs[usize::from(TABLE_STORES_CONSTANT_SGPR)] = STRIDE;
+    let mut wave = launch(&head, TABLE_STORES_USER_SGPRS.into(), 0, GROUP_THREADS);
+    let ended = wave.run(&program, u64::from(corpus::STEP_LIMIT));
+    assert!(ended.is_ok(), "{ended:?}");
+    let after = &wave.memory.dwords[BUFFERS_AT / 4..];
+    for (n, element) in after.chunks_exact(STRIDE as usize / 4).enumerate() {
+        assert_eq!(element[..4], TABLE_STORES_RECORD, "element {n}");
+        assert!(element[4..].iter().all(|&d| d == UNTOUCHED), "element {n}");
+    }
+}
+
 #[test]
 fn the_heap_loads_are_what_they_say_and_read_a_heap_record_at_a_run_time_index() {
     use anaconda_wave::compute::launch;
