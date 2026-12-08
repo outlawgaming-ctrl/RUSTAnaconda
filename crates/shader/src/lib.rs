@@ -52,8 +52,18 @@ mod mesh;
 mod provenance;
 mod rect;
 mod sample;
+mod shape;
 mod state;
 mod survey;
+
+// The integration tests' corpus, for the shape round trip: it names this
+// crate by its name.
+#[cfg(test)]
+extern crate self as anaconda_shader;
+#[cfg(test)]
+#[allow(dead_code, unused_imports)]
+#[path = "../tests/corpus/mod.rs"]
+mod corpus;
 
 pub use anaconda_wave::export::ColourFormat;
 pub use anaconda_wave::image::ImageSite;
@@ -114,6 +124,28 @@ pub const FLOAT_ALIASES: &[(&str, &str)] = &[
     ("v_interp_p1_f32", "v_fma_f32"),
     ("v_interp_p2_f32", "v_fma_f32"),
 ];
+/// The most entries the shape tables of an entry FXC compiles may hold
+/// ([`shape_table_entries`]); an entry over it goes to DXC. FXC puts a
+/// table indexed at run time in the immediate constant buffer, 4096
+/// entries of 16 bytes at most, one entry per element; this leaves a
+/// quarter for the lowering's other tables.
+pub const FXC_SHAPE_ENTRIES: usize = 3072;
+/// How a lowered entry's first line starts: the entries of its shape
+/// tables follow.
+const SHAPE_ENTRIES_LINE: &str = "static const uint SHAPE_TABLE_ENTRIES = ";
+
+/// The entries of the shape tables, rows and arguments, of `hlsl`, an
+/// entry of a lowered program, as its first line gives them: 0 for other
+/// text. Reading one line, so cheap enough for every compile.
+pub fn shape_table_entries(hlsl: &str) -> usize {
+    let first = hlsl.lines().next().unwrap_or_default();
+    first
+        .strip_prefix(SHAPE_ENTRIES_LINE)
+        .and_then(|rest| rest.strip_suffix("u;"))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
+}
+
 /// The profile the lowered shader compiles for: no host wave operations
 /// and no 64-bit integers, so every Direct3D 12 driver runs it.
 pub const PROFILE: &str = "cs_5_0";
@@ -176,7 +208,7 @@ pub struct Lowered {
     /// The constants the program's text uses, before the state it is run on.
     head: String,
     /// The program's text after its state: the prelude, the tables, a
-    /// function per instruction and `run`, the whole run.
+    /// function per instruction shape and `run`, the whole run.
     program: String,
     /// Why the shader stops, by status number less one.
     reasons: Vec<Stop>,
@@ -296,7 +328,6 @@ fn lowered(mut emitter: Emitter, step_limit: u32) -> Lowered {
     assembled(again, &cases, step_limit)
 }
 
-/// The shader of `emitter`'s `cases`.
 /// The number an indexed lane load's descriptor refusal is given:
 /// its place in [`INDEXED_REFUSALS`], from 1.
 fn indexed_refusal(refusal: anaconda_wave::Refusal) -> usize {
@@ -306,7 +337,9 @@ fn indexed_refusal(refusal: anaconda_wave::Refusal) -> usize {
         .expect("an indexed refusal")
 }
 
+/// The shader of `emitter`'s `cases`.
 fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limit: u32) -> Lowered {
+    let shaped = shape::shaped(cases.iter().map(|(at, r)| (*at, r.case.text.as_str())));
     let layout = emitter.layout;
     let launched = layout.lanes();
     let launched_mask = u64::MAX >> (LANES - launched);
@@ -315,7 +348,8 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     } else {
         0
     };
-    let mut text = String::new();
+    // First, where the compile reads it (shape_table_entries).
+    let mut text = format!("{SHAPE_ENTRIES_LINE}{}u;\n", shaped.entries);
     for (name, value) in [
         ("LANES", LANES),
         ("HELD", launched),
@@ -393,18 +427,11 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     program += &emitter.tables;
     let (float_state, float_unit) = float_unit(&emitter.float_ops);
     program += &float_state;
-    for (at, reached) in cases {
-        let _ = write!(
-            program,
-            "\nuint2 at_{at}()\n{{\nuint go = {at}u;\nuint stop = RUNNING;\n{}return uint2(go, stop);\n}}\n",
-            reached.case.text
-        );
-    }
+    program += &shaped.tables;
+    program += &shaped.functions;
     program += &float_unit;
     program += RUN_START;
-    for at in cases.keys() {
-        let _ = writeln!(program, "case {at}u:\nnext = at_{at}();\nbreak;");
-    }
+    program += &shaped.dispatch;
     program += "}\n";
     if !emitter.float_ops.is_empty() {
         program += FLOAT_STEP;
@@ -553,9 +580,11 @@ run();
 /// one instruction a turn until it stops, and the step limit is tested
 /// before each.
 ///
-/// Each instruction is a function of its own (`at_` and its dword), which
-/// gives where the wave goes next and whether it stops, and a case only
-/// takes that pair. The switch is marked `[forcecase]`, a switch in the
+/// Each instruction shape is a function of its own (`shape_` and its
+/// number, [`shape`]), which gives where the wave goes next and whether it
+/// stops; the case of the shape `shape_rows` gives the dword `pc` takes
+/// that pair, and a dword with no instruction reads shape 0, which has no
+/// case, as does one past the table. The switch is marked `[forcecase]`, a switch in the
 /// compiled code. Left to choose, FXC tries to flatten it and fails
 /// ("internal error: l-value expected") on programs with several
 /// conditional branches, and on an assignment from inside a block of a case
@@ -584,7 +613,8 @@ else
 {
 steps++;
 uint2 next = uint2(pc, NO_CASE);
-[forcecase] switch (pc)
+uint2 row = shape_rows[min(pc, SHAPE_ROWS - 1u)];
+[forcecase] switch (row.x)
 {
 ";
 
@@ -1078,8 +1108,8 @@ mod tests {
                 cross_lane: 0
             }
         );
-        assert!(lowered.hlsl.contains("uint2 at_2()"));
-        assert!(!lowered.hlsl.contains("uint2 at_1()"));
+        assert!(lowered.hlsl.contains("// at 2:"));
+        assert!(!lowered.hlsl.contains("// at 1:"));
     }
 
     #[test]
@@ -1140,7 +1170,9 @@ mod tests {
         /// `s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)`.
         const ALLOC_REQ: u32 = 0xbf90_0009;
         let lowered = lower(&[BARRIER, ALLOC_REQ, ENDPGM], STEP_LIMIT);
-        assert!(lowered.program.contains("// s_barrier\ngo = 1u;"));
+        assert!(lowered
+            .program
+            .contains("uint stop = RUNNING;\ngo = 1u;\nreturn"));
         assert!(lowered.program.contains(&format!(
             "st({ALLOC}u, ld({M0}u));\nst({ALLOC_SENT}u, 1u);\ngo = 2u;"
         )));
@@ -1191,7 +1223,7 @@ mod tests {
         );
         assert_eq!(tests(&lane.hlsl), 1, "the move's");
         // What comes after an instruction that always stops is not lowered.
-        assert!(!lane.hlsl.contains("uint2 at_3()"));
+        assert!(!lane.hlsl.contains("// at 3:"));
 
         // An instruction refused whatever the wave holds still stops first
         // for a lane that was not launched, as the interpreter does.
@@ -1348,9 +1380,12 @@ mod tests {
         // the power of two and the logarithm (compute replay plan I), then
         // by a lane load without idxen, which reads record 0 of a descriptor
         // of no raw shape (compute replay plan D), then by the head's
-        // LAUNCH_REGION2 line (a compute program's third region's header);
-        // the rest of the programs' own text is as it was.
-        assert_eq!(digest(&all), 9_991_488_530_773_564_208, "{all}");
+        // LAUNCH_REGION2 line (a compute program's third region's header),
+        // then by the function per instruction shape and its tables
+        // (docs/shader-draw-form.md §12.4 step 31), whose cases the shape
+        // tests put back as they were; the rest of the programs' own text
+        // is as it was.
+        assert_eq!(digest(&all), 4_328_173_979_775_864_240, "{all}");
     }
 
     #[test]

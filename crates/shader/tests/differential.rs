@@ -29,8 +29,8 @@ use anaconda_wave::{Error, Refusal, Wave64, LANES};
 /// corpus reads them from that file's source, and a change of its layout
 /// must not quietly drop any.
 const INTERPRETER_INSTRUCTIONS: usize = 467;
-/// How the function of a shader's first instruction starts.
-const INSTRUCTIONS: &str = "uint2 at_";
+/// How the function of a shader's first instruction shape starts.
+const INSTRUCTIONS: &str = "uint2 shape_";
 
 #[test]
 fn the_corpus_is_the_interpreters_tests_and_every_program_lowers() {
@@ -123,7 +123,7 @@ fn every_fetch_lowers_in_place_of_the_call_and_the_corpus_reaches_each_outcome()
             let lane_stops = [FETCH_RANGE, NOT_GIVEN, LANE_NOT_LAUNCHED];
             for (lowered, stops) in [(whole, &lane_stops[..2]), (lane, &lane_stops[..])] {
                 assert_eq!(at_call(&lowered), stops, "{program:#x?}");
-                assert!(lowered.hlsl.contains("uint2 at_1()"), "{program:#x?}");
+                assert!(lowered.hlsl.contains("// at 1:"), "{program:#x?}");
             }
         }
     }

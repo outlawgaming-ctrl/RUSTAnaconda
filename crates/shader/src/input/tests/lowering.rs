@@ -56,7 +56,8 @@ const FETCHED_STOPS: [(usize, Refusal); 4] = [
 
 /// The text of `lowered`'s fetch, the case of the call, unindented.
 fn fetch_text(lowered: &Lowered) -> String {
-    let start = lowered.hlsl.find("// s_swappc_b64").unwrap();
+    // The call is at dword 0: the first shape.
+    let start = lowered.hlsl.find("uint2 shape_1(").unwrap();
     let end = start
         + lowered.hlsl[start..]
             .find("return uint2(go, stop);")
@@ -105,7 +106,7 @@ fn the_fetch_is_lowered_in_place_of_the_call_and_the_layout_holds_what_follows()
     for gap in [1, 2, 3, 7, 14] {
         assert!(lowered.layout.first(Slot::Vgpr(gap)).is_none(), "v{gap}");
     }
-    assert!(lowered.hlsl.contains("uint2 at_1()"));
+    assert!(lowered.hlsl.contains("// at 1:"));
     // The link is written to the call's pair, s[4:5], as a call's.
     let token = link(0, 1);
     let pair = format!(
