@@ -2837,36 +2837,65 @@ compute, and drawn from what the waves exported.
    (a host record whose dword 4 holds the writable tag,
    `view::WRITABLE_TAG`) read from some dispatch's root table this run
    overlaps its 12 bytes (`WriteTargets::compute_argument`); else it is
-   read as the CPU's, counted `Hatch::ComputeIndirectAssumed` when made,
-   whose text now says so. A whole-buffer unordered-access view made at
-   creation is not a table read, so it does not count. An indirect mesh
-   dispatch's argument keeps its buffer's mark. The queue reads the root
-   tables of every dispatch not after a mark (`WantedTables::writers`),
-   each distinct table of a list once, keeps each writable view read for
-   the run, and names for each table the GPU-written buffers its
-   writable views overlap (`TableRead::writes`). A refused dispatch then
-   stales only the open buffers those name (`Writes::Named`), when its
-   program's rows name only table slots among the first eight read and
-   no row of a kind whose contents are not known, such as kind 5, which
-   reaches the whole view heap (`compute_writes_named`,
-   `ComputePipeline::writes_named`). After a mark, with a bound table not
-   read, or under such a program its writes are unknown and every open
-   buffer is staled, as before (`Writes::Unknown`). A refused dispatch of
-   a group-shared program (its waves share LDS: a cull pass that writes
-   part of what it names) stales nothing (`Writes::Partly`): each later
-   read of a buffer it named while open goes ahead as a fresh one
-   (`Freshness::Partial`) and counts `Hatch::ComputePartialWriter`, which
-   the group form, compute replay plan C8, removes; reopening the buffer
-   forgets it. Mesh arguments follow the same rule, through the same
-   `Written`. The replayer logs each buffer's first 32 stalings,
-   `buffer at A staled by program N (reason)`, with `none` and `Marked`
-   for a list call replay never saw (`FirstStalings`). Not handled: a
-   slot past the first eight of a table, which leaves the program's
-   writes unknown; a stopped wave's staling is not logged. The extra
-   table reads are not measured. Proof: compiled and unit tested (a
+   `Writer::Unseen`: read as the CPU's, counted
+   `Hatch::ComputeIndirectAssumed` when made, whose text now says so,
+   unless work whose writes are not known (a mark, a refused dispatch of
+   unknown writes, a made dispatch whose wave stopped) left its buffer
+   stale since it was opened, which may have written it through a view
+   the host never read; then it is refused as a barrier's mark is. A
+   whole-buffer unordered-access view made at creation is not a table
+   read, so it does not count. An indirect mesh dispatch's argument
+   keeps its buffer's mark. The queue reads the root tables of every
+   dispatch not after a mark (`WantedTables::writers`), each distinct
+   table of a list once and before it locks the write targets, keeps
+   each writable view read for the run, and names for each table the
+   GPU-written buffers its writable views overlap (`TableRead::writes`).
+   Those writes are unknown when a descriptor among the eight read is a
+   buffer descriptor the host did not write (a handle number, a V# the
+   title wrote itself), or when the last unordered-access view creation
+   naming one of them was not served, so its bytes may be an older
+   record (`WriteTargets::view_created`; a descriptor copied from such a
+   one is not followed). A refused dispatch then stales only the open
+   buffers those name (`Writes::Named`), when its program's writes are
+   named by its tables (`compute_writes_named`, `ProgramWrites::Named`):
+   its rows are tables' and root constants' only, no root view's (whose
+   writes are in no table) and none of a kind whose contents are not
+   known, such as kind 5, which reaches the whole view heap; and every
+   write its survey reaches is a buffer store or atomic through a V#
+   loaded whole off a table's SGPR at a static offset within the 256
+   bytes read (`provenance::writes_within_tables`). The slots the rows
+   name bound nothing: a program loads at its own offsets from the
+   table's address. A flat, global or scalar write, a jump or call to a
+   register, or a path behind a call with no callee leaves the writes
+   unknown; an image write is taken to write no buffer. After a mark,
+   refused for a slot that holds no record (`ComputeDescriptor`), with a
+   bound table not read, or under any other program its writes are
+   unknown and every open buffer is staled, as before (`Writes::Unknown`).
+   A group-shared program's refused dispatch stales what it names, as any
+   other's. Only a program the owner names in `ANACONDA_PARTIAL_WRITERS`
+   (a hatch switch, deleted in build step 5 with the group form, compute
+   replay plan C8), and whose writes its tables name, stales nothing
+   (`ProgramWrites::Partly`, `Writes::Partly`): each later read of a
+   buffer it named while open goes ahead as a fresh one
+   (`Freshness::Partial`) and counts `Hatch::ComputePartialWriter`;
+   reopening the buffer forgets it. A program with a kind 5 row, as the
+   partial writer of the owner's plan §13.6 decision is read to have, has
+   unknown writes, so it stales every open buffer until kind 5 rows are
+   read. Mesh arguments follow the same rule, through the same `Written`.
+   The replayer logs, for each buffer, each distinct writer that stales
+   it, stale before or not, up to 32 writers a buffer
+   (`FirstStalings`): `buffer at A staled by program N (reason)`, with
+   `none` and `Marked` for a list call replay never saw and `stopped`
+   for a made dispatch whose wave stopped. The extra table reads are not
+   measured with `anaconda-measure`. Proof: compiled and unit tested (a
    refused dispatch naming one buffer leaves another fresh, unknown
-   writes stale both, an argument outside every writable view is the
-   CPU's, the partial read counts its hatch, the writable and read-only
-   records, the row check, the stalings cap; the named rule and the
-   whole-read check seen failing when removed), and clippy-clean for a
-   Windows target. Not run on Windows CI, WARP or in the game.
+   writes stale both, a slot with no record stales both, an argument
+   outside every writable view is the CPU's until unknown work stales
+   its buffer, a group-shared writer stales unless named partial, the
+   partial read counts its hatch, the writable and read-only records, an
+   unrecorded descriptor and an unserved creation leave the writes
+   unknown, the program check with a load past the bytes read, each
+   writer of a buffer shown once and a stopped one too; the named rule
+   and the whole-read check seen failing when removed), and
+   clippy-clean for a Windows target. Not run on Windows CI, WARP or in
+   the game.
