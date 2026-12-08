@@ -1680,10 +1680,14 @@ fn a_dispatch_whose_buffer_shares_the_tables_region_is_made() {
 
 /// What this proves: a named slot that holds a free-list link, not a view
 /// record, refuses the dispatch as `ComputeDescriptor` before anything is
-/// recorded, and the buffer is unchanged; two named slots whose buffers
-/// lie in two regions besides the table's refuse it as `Memory`.
+/// recorded, and the buffer is unchanged; records in two more regions at
+/// slots the program never reads a buffer from (the slot survey, made at
+/// the first refusal they cause, §12.4 step 26) are passed over, so the
+/// dispatch is made and those buffers are unchanged. A buffer past the
+/// regions the launch block holds is refused headless
+/// (`anaconda_memory::list::resolve` tests, `PastMost`).
 #[test]
-fn a_dispatch_whose_slots_name_no_record_or_four_regions_is_refused() {
+fn a_link_is_refused_and_slots_never_read_as_buffers_are_passed_over() {
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
@@ -1722,7 +1726,8 @@ fn a_dispatch_whose_slots_name_no_record_or_four_regions_is_refused() {
     assert_eq!(gpu.queue().timeline().sent(), sent, "nothing submitted");
     let untouched = vec![STORE_PATTERN; STORE_BYTES / 4];
     assert!(dwords_at(first.address(), STORE_BYTES) == untouched);
-    // Three records in three regions past the table's: one past the most.
+    // Three records in three regions past the table's; the program reads a
+    // buffer from slot 0 only.
     write_table(
         table,
         &[
@@ -1732,12 +1737,12 @@ fn a_dispatch_whose_slots_name_no_record_or_four_regions_is_refused() {
         ],
     );
     let executed = title.execute(&store_list(table));
+    assert_eq!(executed.dispatches_made, 1, "{executed:?}");
     assert_eq!(
         executed.dispatches_refused.of(Unresolved::Memory),
-        1,
+        0,
         "{executed:?}"
     );
-    assert!(dwords_at(first.address(), STORE_BYTES) == untouched);
     assert!(dwords_at(second.address(), STORE_BYTES) == untouched);
     assert!(dwords_at(third.address(), STORE_BYTES) == untouched);
 }
