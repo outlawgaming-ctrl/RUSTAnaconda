@@ -826,8 +826,8 @@ mod tests {
         assert_eq!(staler(&written, 0x20), None, "never seen");
     }
 
-    const BUFFER: u64 = 0xd659_c000;
-    const OTHER: u64 = 0xd659_d000;
+    const BUFFER: u64 = 0x4000_0000;
+    const OTHER: u64 = 0x4000_1000;
     /// The indirect argument access the title closes a buffer to (the
     /// public enum's value, recalled).
     const INDIRECT: u32 = 0x200;
