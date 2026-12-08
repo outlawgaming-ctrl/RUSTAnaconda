@@ -2083,6 +2083,76 @@ fn a_dispatch_whose_heap_has_no_region_is_refused_as_memory() {
         .all(|&d| d == STORE_PATTERN));
 }
 
+/// A made-up base above 4 GiB that no test commits: a named slot's buffer
+/// in no held commit (§12.4 step 48).
+const UNHELD_AT: u64 = 0x7e_0000_1000;
+
+/// What this proves (§12.4 step 48): a named slot whose buffer lies at a
+/// base above 4 GiB in no held commit is passed over, not refused: with
+/// the program storing through slot 0 only, a passed-over slot 1 leaves
+/// the dispatch made, counted once, with no stop and slot 0's buffer
+/// stored; a passed-over slot 0, which the program stores through, is
+/// made, counted, and its waves stop (`PLACE_NOT_GIVEN`). With
+/// `refuse_unheld_slots` (`ANACONDA_UNHELD_SLOT_REFUSED`) the same
+/// dispatch is refused `Memory` and nothing is counted passed over.
+#[test]
+fn a_slot_in_no_held_commit_above_4_gib_is_passed_over_or_refused_by_the_switch() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Made first, so freed after the heaps.
+    let target = Allocation::of(STORE_PATTERN);
+    let title = Title::of(
+        &gpu,
+        stores(vec![(0, 0), (0, 1)]),
+        BTreeSet::new(),
+        |dwords| {
+            dwords.fill(UNTOUCHED);
+        },
+    );
+    target.commit(title.heaps());
+    let table = title.host as u64 + STORE_TABLE_AT as u64;
+
+    // Slot 1, never stored through, passed over.
+    write_table(
+        table,
+        &[store_record(target.address()), store_record(UNHELD_AT)],
+    );
+    let executed = title.execute(&store_list(table));
+    assert_eq!(
+        executed,
+        Executed {
+            dispatches_made: 1,
+            slots_in_no_commit: 1,
+            ..Executed::default()
+        }
+    );
+    assert_stored(&dwords_at(target.address(), STORE_BYTES));
+
+    // Slot 0, stored through, passed over: made, and its waves stop.
+    write_table(
+        table,
+        &[store_record(UNHELD_AT), store_record(target.address())],
+    );
+    let executed = title.execute(&store_list(table));
+    assert_eq!(executed.dispatches_made, 1, "{executed:?}");
+    assert_eq!(executed.slots_in_no_commit, 1, "{executed:?}");
+    assert!(executed.stops_reached >= 1, "{executed:?}");
+
+    // The switch refuses it as before.
+    title.heaps().resolver().unwrap().refuse_unheld_slots();
+    let executed = title.execute(&store_list(table));
+    assert_eq!(executed.dispatches_made, 0, "{executed:?}");
+    assert_eq!(
+        executed.dispatches_refused.of(Unresolved::Memory),
+        1,
+        "{executed:?}"
+    );
+    assert_eq!(executed.slots_in_no_commit, 0, "{executed:?}");
+}
+
 /// What this proves: a named slot that holds a free-list link, not a view
 /// record, is a buffer of no records (§12.4 step 40): the dispatch is made,
 /// its stores through that slot are dropped as out of range, and the
