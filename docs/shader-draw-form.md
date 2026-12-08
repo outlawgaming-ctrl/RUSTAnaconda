@@ -4981,7 +4981,12 @@ compute, and drawn from what the waves exported.
     compiling to `MeshRefused`, once a description
     (`UrgentMarks::mesh_refused`), so the pipelines' lock is not taken at
     every refusal. A dispatch refused before its pipeline is asked for
-    (`Barrier`, `Marked`) raises nothing. Nothing is added on the title
+    (`Barrier`, `Marked`) raises nothing. An indirect mesh dispatch
+    refused stale raises its refused first staler's entry, and its wide
+    entry, to `MeshStaler`; a compute dispatch's staler stays `Urgent`
+    (`UrgentMarks::argument_stale` takes the `IndirectKind`). A program
+    first marked `Urgent` and later seen as a mesh staler is raised once
+    more, so `flagged` may count it twice. Nothing is added on the title
     thread or where a compute entry or description is described. Under
     `ANACONDA_MESH_TIERS_AS_URGENT=1` (compare switch, deleted in step 6)
     both new tiers are stored as `Urgent`, the order before this step;
@@ -5008,6 +5013,8 @@ compute, and drawn from what the waves exported.
     urgent compute entries queued earlier, `MeshStaler` between them,
     seen failing with the tier taken out of the rank; a tier never falls;
     the compare switch's mapping and its registration; a description
-    raised once; the tier reaching the resolver through the shared box;
+    raised once; a mesh staler raised to `MeshStaler`, a compute one
+    `Urgent`, an urgent program raised once and never lowered, seen
+    failing with the mesh tier taken out; the tier reaching the resolver through the shared box;
     the measure line), and clippy-clean for a Windows target. Not run on
     Windows CI, WARP or in the game.

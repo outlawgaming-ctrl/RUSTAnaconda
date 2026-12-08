@@ -1843,8 +1843,9 @@ impl Host for Recorder<'_> {
     /// are made, refusals of unknown writes among them
     /// (docs/shader-draw-form.md §12.4 steps 34 and 47). A staler not kept
     /// is counted `not kept` in the totals line, not logged. A mesh draw's
-    /// pipeline and a refused first staler are marked urgent, and the
-    /// buffer watched ([`UrgentMarks::argument_stale`], step 39).
+    /// pipeline and a refused first staler are marked urgent, a mesh
+    /// draw's staler above urgent, and the buffer watched
+    /// ([`UrgentMarks::argument_stale`], steps 39 and 51).
     fn indirect_stale(
         &mut self,
         kind: IndirectKind,
@@ -1855,9 +1856,11 @@ impl Host for Recorder<'_> {
         if let Some(description) = description {
             self.mesh_stale_descriptions.insert(description);
         }
-        let marked = self.urgent.argument_stale(buffer, staler, description);
-        if let Some(program) = marked.program {
-            self.resolve.urgent_compute(program, Tier::Urgent);
+        let marked = self
+            .urgent
+            .argument_stale(kind, buffer, staler, description);
+        if let Some((program, tier)) = marked.program {
+            self.resolve.urgent_compute(program, tier);
         }
         if let Some(description) = marked.description {
             self.resolve.urgent_pipeline(description, Tier::Urgent);
