@@ -22,6 +22,9 @@ pub const DRAW_REPLAY_SWITCH: &str = "ANACONDA_DRAW_REPLAY";
 pub const DRAW_RESOLVE_SWITCH: &str = "ANACONDA_DRAW_RESOLVE";
 /// Switch filling placeholder targets with magenta before their first draw.
 pub const PLACEHOLDER_FILL_SWITCH: &str = "ANACONDA_PLACEHOLDER_FILL";
+/// Switch refusing a compute dispatch whose named slot holds a buffer in
+/// no held commit, as before docs/shader-draw-form.md §12.4 step 48.
+pub const UNHELD_SLOT_REFUSED_SWITCH: &str = "ANACONDA_UNHELD_SLOT_REFUSED";
 /// Switch naming how many made draws are probed.
 pub const DRAW_PROBE_SWITCH: &str = "ANACONDA_DRAW_PROBE";
 /// Switch selecting the old rule for indirect arguments past work whose
@@ -114,6 +117,10 @@ pub struct Options {
     /// Whether placeholder targets are filled before their first draw,
     /// from [`PLACEHOLDER_FILL_SWITCH`].
     pub placeholder_fill: bool,
+    /// Whether a compute dispatch whose named slot holds a buffer in no
+    /// held commit is refused, not passed over, from
+    /// [`UNHELD_SLOT_REFUSED_SWITCH`].
+    pub unheld_slot_refused: bool,
     /// How many made draws are probed, from [`DRAW_PROBE_SWITCH`]; 0, none.
     pub draw_probe: u64,
     /// Whether replay refuses an indirect argument a writable view reaches
@@ -144,6 +151,7 @@ impl Options {
             draw_replay: switches.flag(DRAW_REPLAY_SWITCH),
             draw_resolve: resolved(switches)?,
             placeholder_fill: switches.flag(PLACEHOLDER_FILL_SWITCH),
+            unheld_slot_refused: switches.flag(UNHELD_SLOT_REFUSED_SWITCH),
             draw_probe: switches.count(DRAW_PROBE_SWITCH),
             unknown_stales_arguments: switches.flag(UNKNOWN_STALES_ARGUMENTS_SWITCH),
         })
@@ -231,6 +239,7 @@ mod tests {
                 draw_replay: false,
                 draw_resolve: BTreeSet::new(),
                 placeholder_fill: false,
+                unheld_slot_refused: false,
                 draw_probe: 0,
                 unknown_stales_arguments: false,
             })
@@ -248,6 +257,7 @@ mod tests {
             (DRAW_REPLAY_SWITCH, "1"),
             (DRAW_RESOLVE_SWITCH, "3, 50450"),
             (PLACEHOLDER_FILL_SWITCH, "1"),
+            (UNHELD_SLOT_REFUSED_SWITCH, "1"),
             (DRAW_PROBE_SWITCH, "8"),
             (UNKNOWN_STALES_ARGUMENTS_SWITCH, "1"),
         ]);
@@ -262,6 +272,7 @@ mod tests {
                 draw_replay: true,
                 draw_resolve: BTreeSet::from([3, 50450]),
                 placeholder_fill: true,
+                unheld_slot_refused: true,
                 draw_probe: 8,
                 unknown_stales_arguments: true,
             })
@@ -383,6 +394,27 @@ mod tests {
         assert!(matches!(
             switch.map(|s| s.kind),
             Some(Kind::Compare { delete_in_step: 3 })
+        ));
+    }
+
+    #[test]
+    fn refusing_unheld_slots_is_an_old_path_off_by_default_with_a_deletion_step() {
+        let default = Options::from_switches(&Switches::defaults());
+        assert_eq!(default.map(|o| o.unheld_slot_refused), Ok(false));
+        let s = switches(&[(UNHELD_SLOT_REFUSED_SWITCH, "1")]);
+        let banner = s.banner();
+        assert!(
+            banner.contains(
+                "ANACONDA_UNHELD_SLOT_REFUSED=1  old path for comparing, deleted in step 5"
+            ),
+            "{banner}"
+        );
+        let switch = REGISTRY
+            .iter()
+            .find(|s| s.name == UNHELD_SLOT_REFUSED_SWITCH);
+        assert!(matches!(
+            switch.map(|s| s.kind),
+            Some(Kind::Compare { delete_in_step: 5 })
         ));
     }
 }

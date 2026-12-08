@@ -560,6 +560,26 @@ pub fn dispatch_regions<R: Clone, E>(
     Ok(given)
 }
 
+/// `buffers` split, each half in order, into those a dispatch is given
+/// regions for and those passed over with none (docs/shader-draw-form.md
+/// §12.4 step 48): a buffer whose first byte `held` puts in no held commit
+/// and whose base has a high half other than 0. With no region for it, a
+/// wave that reads or writes through the slot stops, counted, and the
+/// dispatch's writes go stale, as with a `NotBuffer` slot past the first
+/// eight (step 41); one that never does gives what the console gives. A
+/// base with a high half of 0 is kept, and refused when no region opens at
+/// it: the wave widens such an address against each given region and could
+/// be served another region's bytes. Nothing is guessed from the
+/// descriptor's shape or whether the title can read the bytes.
+pub fn without_unheld(
+    buffers: Vec<SlotBuffer>,
+    held: impl Fn(u64) -> bool,
+) -> (Vec<SlotBuffer>, Vec<SlotBuffer>) {
+    buffers
+        .into_iter()
+        .partition(|b| b.view.address >> u32::BITS == 0 || held(b.view.address))
+}
+
 /// What a dispatch wants a region of title memory for, in the evidence a
 /// dumped program's dispatch logs (docs/shader-draw-form.md §12.4 step
 /// 41): a table its launch names, the view heap, or a named slot's buffer.
@@ -748,6 +768,94 @@ pub fn regions_wanted_line(regions: &[RegionWanted]) -> String {
         line.push_str(&format!("; in no held commit [{}]", said(none)));
     }
     line
+}
+
+/// The most held commits [`covering`] walks through for one span.
+pub const COVERING_COMMITS_MOST: usize = 1024;
+
+/// How the held commits cover a span a dispatch wants, from its first
+/// byte on ([`covering`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Covering {
+    /// The held commits walked through, each starting where the one
+    /// before ends.
+    pub commits: usize,
+    /// The bytes of the shortest of them.
+    pub shortest: u64,
+    /// The bytes of the longest of them.
+    pub longest: u64,
+    /// The first byte of the span in no held commit, if the walk reached
+    /// one.
+    pub gap: Option<u64>,
+    /// Whether the walk stopped at [`COVERING_COMMITS_MOST`] before the
+    /// span's end or a gap.
+    pub capped: bool,
+}
+
+/// The held commits the `bytes` bytes at `at` run through, by `region_of`
+/// (a held-commit lookup that opens nothing, giving a commit's base and
+/// bytes), walked from each commit's end to the next, at most
+/// [`COVERING_COMMITS_MOST`]. Commits do not overlap, so each one walked
+/// starts where the one before ends: the walk is contiguous until a gap.
+/// Evidence of whether a span past its first commit could be one region
+/// (docs/shader-draw-form.md §12.4 step 48).
+pub fn covering(at: u64, bytes: u64, region_of: impl Fn(u64) -> Option<(u64, u64)>) -> Covering {
+    let end = at.saturating_add(bytes);
+    let mut said = Covering {
+        commits: 0,
+        shortest: u64::MAX,
+        longest: 0,
+        gap: None,
+        capped: false,
+    };
+    let mut cursor = at;
+    while cursor < end {
+        if said.commits == COVERING_COMMITS_MOST {
+            said.capped = true;
+            break;
+        }
+        let Some((base, len)) = region_of(cursor) else {
+            said.gap = Some(cursor);
+            break;
+        };
+        said.commits += 1;
+        said.shortest = said.shortest.min(len);
+        said.longest = said.longest.max(len);
+        cursor = base.saturating_add(len);
+    }
+    said.shortest = said.shortest.min(said.longest);
+    said
+}
+
+/// The line on each span of `wanted` that starts in a held commit and
+/// runs past it ([`covering`]): how many commits it runs through, their
+/// shortest and longest, and whether they are contiguous to its end or
+/// where the first gap is; `None` when no span straddles. Spans starting
+/// in no held commit are not walked: [`regions_wanted_line`] names them.
+pub fn straddling_line(
+    wanted: &[(WantedFor, u64, u64)],
+    region_of: impl Fn(u64) -> Option<(u64, u64)>,
+) -> Option<String> {
+    let said: Vec<_> = wanted
+        .iter()
+        .filter(|&&(_, at, bytes)| {
+            let first = region_of(at);
+            first.is_some() && region_of(at.saturating_add(bytes.max(1) - 1)) != first
+        })
+        .map(|&(what, at, bytes)| {
+            let c = covering(at, bytes, &region_of);
+            let how = match (c.gap, c.capped) {
+                (Some(gap), _) => format!("none at {gap:#x}"),
+                (None, true) => "walk stopped there".to_string(),
+                (None, false) => "contiguous".to_string(),
+            };
+            format!(
+                "{what} {at:#x}+{bytes:#x}: commits {} of {:#x} to {:#x} bytes, {how}",
+                c.commits, c.shortest, c.longest
+            )
+        })
+        .collect();
+    (!said.is_empty()).then(|| format!("straddling spans [{}]", said.join("; ")))
 }
 
 /// The line on each of `slots` (root parameter and slot) not in
@@ -3289,5 +3397,88 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+    #[test]
+    fn a_buffer_in_no_held_commit_is_passed_over_unless_its_high_half_is_0() {
+        let held = |at| open(at).is_ok();
+        let kept = slot_buffer(1, REGIONS[1].0);
+        let unheld = slot_buffer(2, 0x9_0000_0123);
+        let low = slot_buffer(3, 0x123);
+        let after = slot_buffer(4, REGIONS[2].0);
+        let (given, passed_over) = without_unheld(vec![kept, unheld, low, after], held);
+        assert_eq!(given, [kept, low, after], "order kept");
+        assert_eq!(passed_over, [unheld]);
+    }
+
+    #[test]
+    fn regions_fit_once_a_buffer_in_no_held_commit_is_passed_over() {
+        let unheld = slot_buffer(1, 0x9_0000_0123);
+        let buffers = vec![
+            slot_buffer(2, REGIONS[1].0),
+            unheld,
+            slot_buffer(3, REGIONS[2].0),
+        ];
+        assert!(matches!(regions(&buffers), Err(RegionsRefusal::Open(_))));
+        let (given, passed_over) = without_unheld(buffers, |at| open(at).is_ok());
+        assert_eq!(passed_over, [unheld]);
+        let regions = regions(&given).unwrap();
+        assert_eq!(
+            regions.iter().map(|g| g.region).collect::<Vec<_>>(),
+            REGIONS[..MOST]
+        );
+    }
+    /// Made-up commits, `(base, bytes)`: two adjacent, then a gap, then one.
+    const COMMITS: [(u64, u64); 3] = [
+        (0x9_0000_0000, 0x1_0000),
+        (0x9_0001_0000, 0x2_0000),
+        (0x9_0004_0000, 0x1_0000),
+    ];
+
+    fn commit_of(at: u64) -> Option<(u64, u64)> {
+        COMMITS
+            .into_iter()
+            .find(|&(base, len)| (base..base + len).contains(&at))
+    }
+
+    #[test]
+    fn a_span_is_walked_through_contiguous_commits_to_its_end_or_a_gap() {
+        let (base, _) = COMMITS[0];
+        let two = covering(base + 0x100, 0x2_0000, commit_of);
+        assert_eq!(
+            two,
+            Covering {
+                commits: 2,
+                shortest: 0x1_0000,
+                longest: 0x2_0000,
+                gap: None,
+                capped: false
+            }
+        );
+        let past = covering(base, 0x4_8000, commit_of);
+        assert_eq!((past.commits, past.gap), (2, Some(0x9_0003_0000)));
+        // One-byte commits without end: the walk stops at the cap.
+        let endless = covering(0, u64::MAX, |at| Some((at, 1)));
+        assert_eq!(
+            (endless.commits, endless.capped),
+            (COVERING_COMMITS_MOST, true)
+        );
+        assert_eq!(endless.gap, None);
+    }
+
+    #[test]
+    fn the_straddling_line_names_only_spans_past_their_first_commit() {
+        let (base, _) = COMMITS[0];
+        let inside = (WantedFor::Slot(0, 1), base, 0x100);
+        let none = (WantedFor::Slot(0, 2), 0x8_0000_0000, 0x2_0000);
+        assert_eq!(straddling_line(&[inside, none], commit_of), None);
+        let two = (WantedFor::Slot(0, 3), base, 0x3_0000);
+        let gap = (WantedFor::Slot(0, 4), base + 0x1_0000, 0x3_0000);
+        let line = straddling_line(&[inside, two, gap], commit_of).unwrap();
+        assert_eq!(
+            line,
+            "straddling spans [table 0 slot 3 0x900000000+0x30000: commits 2 of 0x10000 to \
+             0x20000 bytes, contiguous; table 0 slot 4 0x900010000+0x30000: commits 1 of \
+             0x20000 to 0x20000 bytes, none at 0x900030000]"
+        );
     }
 }

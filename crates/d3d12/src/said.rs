@@ -220,6 +220,10 @@ pub enum Said {
     /// (docs/shader-draw-form.md §12.4 step 41): its first dispatch the
     /// host takes, made or refused.
     TablesWanted(usize),
+    /// A compute program whose named slots in no held commit were passed
+    /// over (docs/shader-draw-form.md §12.4 step 48): its first made
+    /// dispatch that passed one over.
+    UnheldSlots(usize),
     /// A made draw or dispatch that reached no stop.
     Unreached(Subject),
     /// A draw or dispatch whose arguments were refused, and which check
@@ -242,6 +246,7 @@ impl fmt::Display for Said {
                 write!(f, "{}: memory: {why}", Subject::Program(*program))
             }
             Said::TablesWanted(program) => write!(f, "tables wanted {program}"),
+            Said::UnheldSlots(program) => write!(f, "unheld slots {program}"),
             Said::Unreached(subject) => write!(f, "{subject}: no stop reached"),
             Said::Arguments(subject, why) => write!(f, "{subject}: arguments refused: {why}"),
         }
@@ -303,6 +308,8 @@ mod tests {
         assert!(!said.first_time(Said::Made(3)), "said once only");
         assert!(said.first_time(Said::LaunchSgprs(3)), "its own key");
         assert!(said.first_time(Said::ViewHeapUnbound(3)), "its own key");
+        assert!(said.first_time(Said::UnheldSlots(3)), "its own key");
+        assert!(!said.first_time(Said::UnheldSlots(3)), "said once only");
     }
 
     #[test]

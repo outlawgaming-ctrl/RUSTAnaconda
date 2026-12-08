@@ -420,13 +420,22 @@ pub enum Hatch {
     /// Counted once per made dispatch of such a program. Removed when the
     /// size is read from the container (step 35's evidence step, L0).
     LdsSizeAssumed,
+    /// A table slot a made compute dispatch's program names, holding a
+    /// buffer whose first byte is in no held commit and whose base has a
+    /// high half other than 0, passed over with no region
+    /// (docs/shader-draw-form.md §12.4 step 48): an access through it
+    /// stops the wave, counted `ShaderStopped`, and the dispatch's writes
+    /// go stale. Counted once per such slot of a made dispatch. Removed
+    /// when a run shows what those slots hold and they are either given
+    /// memory or shown never to be read.
+    SlotInNoCommitPassedOver,
 }
 
 impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 51] = [
+    pub const ALL: [Hatch; 52] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -478,6 +487,7 @@ impl Hatch {
         Hatch::GroupSharedPassSkipped,
         Hatch::ScalarLoadPastBoundZero,
         Hatch::LdsSizeAssumed,
+        Hatch::SlotInNoCommitPassedOver,
     ];
 
     /// The hatch's position in [`Self::ALL`].

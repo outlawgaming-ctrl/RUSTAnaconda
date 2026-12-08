@@ -87,7 +87,8 @@
 //!   `Memory` when it cannot be opened or its low half would read the
 //!   first region at addresses not its own), the regions of the named buffers those do not hold,
 //!   up to `COMPUTE_REGIONS` in all ([`dispatch_regions`]; `Memory` past
-//!   them), one launch block for each of its passes
+//!   them; a named buffer in no held commit, based at or above 4 GiB, is
+//!   passed over with none, [`without_unheld`], step 48), one launch block for each of its passes
 //!   ([`compute_passes`], [`compute_pass_launch`]), the shared `waves`
 //!   buffer and a piece of the stop ring, read as a draw's is.
 
@@ -110,10 +111,11 @@ use anaconda_memory::list::resolve::{
     dispatch_table_address, draw_work, fetch_assumed_line, fetch_buffer, fetch_view, heap_region,
     image_address, launch_sgprs, made_line, memory_address, mesh_passes, mesh_work,
     named_slots_line, named_view_heap, placeholder, probe_line, region_refusal, regions_wanted,
-    regions_wanted_line, resource_description, stops_reached, table_address, table_shadowed,
-    target_refusal, vertex_line, wanted_addresses, waves_bytes, with_non_buffer_slots,
-    DescriptorRefusal, DrawFacts, GivenRegion, OpenedFor, ProbedImage, RegionsRefusal, SlotBuffer,
-    WantedFor, COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
+    regions_wanted_line, resource_description, stops_reached, straddling_line, table_address,
+    table_shadowed, target_refusal, vertex_line, wanted_addresses, waves_bytes,
+    with_non_buffer_slots, without_unheld, DescriptorRefusal, DrawFacts, GivenRegion, OpenedFor,
+    ProbedImage, RegionsRefusal, SlotBuffer, WantedFor, COMPUTE_GROUPS_PER_PASS,
+    MESH_GROUPS_PER_PASS,
 };
 use anaconda_memory::list::shader_view::{image_base, sampled};
 use anaconda_memory::list::table::tables_said;
@@ -253,6 +255,11 @@ struct Inner {
     /// [`replay::PLACEHOLDER_FILL`] before its first draw
     /// (`ANACONDA_PLACEHOLDER_FILL`).
     fill: bool,
+    /// Whether a compute dispatch whose named slot holds a buffer in no
+    /// held commit is refused as `Memory`, not passed over
+    /// (`ANACONDA_UNHELD_SLOT_REFUSED`, docs/shader-draw-form.md §12.4
+    /// step 48).
+    refuse_unheld: bool,
     /// The textures filled in this execute.
     filled: HashSet<TextureKey>,
     /// Each texture made for a target over title memory, by that
@@ -424,6 +431,7 @@ impl DrawResolver {
                 logged: HashSet::new(),
                 said: SaidOnce::default(),
                 fill: false,
+                refuse_unheld: false,
                 filled: HashSet::new(),
                 by_address: HashMap::new(),
                 written: HashSet::new(),
@@ -446,6 +454,13 @@ impl DrawResolver {
     /// `Hatch::PlaceholderTexture`.
     pub fn fill_placeholders(&self) {
         self.inner.lock().unwrap().fill = true;
+    }
+
+    /// Refuses a compute dispatch as `Memory` when a slot its program names
+    /// holds a buffer in no held commit, as before docs/shader-draw-form.md
+    /// §12.4 step 48 (`ANACONDA_UNHELD_SLOT_REFUSED`), to compare against.
+    pub fn refuse_unheld_slots(&self) {
+        self.inner.lock().unwrap().refuse_unheld = true;
     }
 
     /// Probes the first made draw of each of the first `count` descriptions (`ANACONDA_DRAW_PROBE`):
@@ -697,13 +712,15 @@ impl DrawResolver {
                 .filter(|(what, ..)| !matches!(what, WantedFor::Slot(..)))
                 .map(|&(what, at, _)| format!("{what} at {at:#x} {}", arena_said(&held, at)))
                 .collect();
+            let straddling = straddling_line(&wanted, region_of);
             [
-                slots,
-                regions,
-                format!("commits of its tables [{}]", arenas.join("; ")),
+                Some(slots),
+                Some(regions),
+                Some(format!("commits of its tables [{}]", arenas.join("; "))),
+                straddling,
             ]
         };
-        for line in lines {
+        for line in lines.into_iter().flatten() {
             eprintln!("[graphics] resolve: compute program {program}: {line} (evidence)");
         }
     }
@@ -935,6 +952,34 @@ fn heap_refusal(
         },
         other => regions_refusal(other),
     }
+}
+
+/// Each of `passed_over` ([`without_unheld`]) as its slot, its span,
+/// whether the title wrote its V# or the host recorded it, and whether
+/// the title can read its pages: evidence of what those slots hold, not
+/// used to decide (docs/shader-draw-form.md §12.4 step 48).
+fn unheld_said(passed_over: &[SlotBuffer]) -> String {
+    let said: Vec<_> = passed_over
+        .iter()
+        .map(|b| {
+            let (at, bytes) = (b.view.address, b.view.bytes());
+            let readable = if title_memory::readable(at, bytes) {
+                "pages readable"
+            } else {
+                "pages not readable"
+            };
+            let source = if b.title_written {
+                "title-written"
+            } else {
+                "host record"
+            };
+            format!(
+                "table {} slot {} {at:#x}+{bytes:#x} ({source}, {readable})",
+                b.parameter, b.slot
+            )
+        })
+        .collect();
+    said.join("; ")
 }
 
 /// The view heap's span, as a refusal names it.
@@ -1362,6 +1407,7 @@ impl Resolve for DrawResolver {
             }
         })?;
         let named_heap = named_view_heap(launch, dispatch);
+        let refuse_unheld = self.inner.lock().unwrap().refuse_unheld;
         // Buffers, then regions for them; a step refused is why the
         // dispatch is refused.
         enum Refused {
@@ -1372,6 +1418,14 @@ impl Resolve for DrawResolver {
         let attempt = |non_buffer: &[(u8, u16)]| {
             let buffers = dispatch_buffers(&facts.table_slots, non_buffer, dispatch)
                 .map_err(Refused::Descriptor)?;
+            // One held lock for every lookup, let go before any region is
+            // opened (docs/shader-draw-form.md §12.4 step 48).
+            let (buffers, passed_over) = if refuse_unheld {
+                (buffers, Vec::new())
+            } else {
+                let held = self.held.lock().unwrap();
+                without_unheld(buffers, |at| held.region_of(at).is_some())
+            };
             let address = dispatch_table_address(launch, dispatch)
                 .ok_or(Refused::Table(RegionRefusal::NoTable))?;
             let first = self.writable_region(address).map_err(Refused::Table)?;
@@ -1409,7 +1463,7 @@ impl Resolve for DrawResolver {
                 |r| (r.base, r.len),
             )
             .map_err(|refusal| Refused::Regions(regions_refusal(refusal)))?;
-            Ok((buffers, address, given))
+            Ok((buffers, address, given, passed_over))
         };
         // The slots read as no buffer lift a slot read that holds no buffer
         // view, or a region opened for a buffer view in one; not a table
@@ -1438,7 +1492,7 @@ impl Resolve for DrawResolver {
         if facts.dumped {
             self.tables_wanted_once(program, &facts, dispatch);
         }
-        let (buffers, address, given) = made.map_err(|refused| match refused {
+        let (buffers, address, given, passed_over) = made.map_err(|refused| match refused {
             Refused::Descriptor(refusal) => {
                 // Keyed on the program, so another slot or value logs no more.
                 let mut inner = self.inner.lock().unwrap();
@@ -1576,6 +1630,18 @@ impl Resolve for DrawResolver {
         });
         // `dispatch_regions` gives the table's region first, always.
         let (region, memory) = opened.next().ok_or(Unresolved::Memory)?;
+        // Past the last refusal here, and said with the lock let go: the
+        // line walks the title's pages (docs/shader-draw-form.md §12.4
+        // step 48).
+        let say_unheld =
+            !passed_over.is_empty() && inner.said.first_time(Said::UnheldSlots(program));
+        drop(inner);
+        if say_unheld {
+            eprintln!(
+                "[graphics] resolve: {what}: named slots in no held commit passed over, given no region: {}",
+                unheld_said(&passed_over)
+            );
+        }
         Ok(ComputeArguments {
             pipeline,
             region,
@@ -1584,6 +1650,7 @@ impl Resolve for DrawResolver {
             waves,
             stops,
             passes,
+            slots_passed_over: passed_over.len() as u64,
         })
     }
 

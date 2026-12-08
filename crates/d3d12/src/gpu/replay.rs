@@ -542,6 +542,10 @@ pub struct ComputeArguments {
     /// (`anaconda_memory::list::resolve::compute_passes`): its launch block
     /// (`anaconda_shader::compute_pass_launch`) and its groups.
     pub passes: Vec<MeshPass>,
+    /// The named table slots passed over with no region, their buffer in
+    /// no held commit (`anaconda_memory::list::resolve::without_unheld`,
+    /// `Hatch::SlotInNoCommitPassedOver`).
+    pub slots_passed_over: u64,
 }
 
 /// The GPU addresses of the buffers behind the parameters of
@@ -890,6 +894,7 @@ impl Replayer {
             submitted: None,
             unwaited: Vec::new(),
             splits: 0,
+            slots_passed_over: 0,
         };
         let executed = replay(lists, &mut recorder, &mut self.stale);
         // `kept` lives past the wait: in `pending` until the settle, or in
@@ -901,6 +906,7 @@ impl Replayer {
             probes,
             unwaited,
             splits,
+            slots_passed_over,
             ..
         } = recorder;
         self.list_splits += splits;
@@ -953,6 +959,7 @@ impl Replayer {
                 }
                 Executed {
                     stops_reached: std::mem::take(&mut self.stops_unreported),
+                    slots_in_no_commit: slots_passed_over,
                     ..executed
                 }
             }
@@ -1376,6 +1383,9 @@ struct Recorder<'a> {
     unwaited: Vec<u64>,
     /// Lists this execute split ([`Recorder::split_before_writing`]).
     splits: u64,
+    /// Named slots this execute's made dispatches passed over in no held
+    /// commit (docs/shader-draw-form.md §12.4 step 48).
+    slots_passed_over: u64,
 }
 
 /// What [`Recorder::set_draw_state`] sets of one draw or mesh pass.
@@ -1997,6 +2007,7 @@ impl Recorder<'_> {
             waves,
             stops,
             passes,
+            slots_passed_over,
         } = arguments;
         // A region not given is bound to the first again: the launch block
         // gives it 0 dwords, so no read reaches it.
@@ -2057,6 +2068,8 @@ impl Recorder<'_> {
             list.ResourceBarrier(&back);
         }
         self.kept.push(pipeline);
+        // Counted only once the dispatch is made.
+        self.slots_passed_over += slots_passed_over;
         Ok(stops)
     }
 
