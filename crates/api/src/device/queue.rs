@@ -154,7 +154,9 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// (`IndirectUnseenPastUnknown`), each made dispatch of a program that
 /// gathers from an assumed depth pyramid (`DepthPyramidAssumed`), and each
 /// refused dispatch of an accepted group-shared pass taken to have
-/// written nothing (`GroupSharedPassSkipped`).
+/// written nothing (`GroupSharedPassSkipped`), and each made dispatch of a
+/// program that reads 0 for a scalar dword past its bound
+/// (`ScalarLoadPastBoundZero`).
 fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     list::count_dropped(hatches, not_made(executed));
     list::count_unapplied(hatches, executed.barriers_refused.total());
@@ -223,6 +225,11 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         hatches,
         Hatch::GroupSharedPassSkipped,
         executed.group_shared_skipped,
+    );
+    list::count(
+        hatches,
+        Hatch::ScalarLoadPastBoundZero,
+        executed.dispatches_past_bound_zero,
     );
 }
 
@@ -880,6 +887,7 @@ mod tests {
                 writes: anaconda_memory::list::ProgramWrites::Unknown,
                 view_heap: false,
                 depth_assumed: false,
+                past_bound_zero: false,
             }),
             Command::ComputeRootTable { index: 2, handle },
             Command::Dispatch { x: 1, y: 1, z: 1 },
@@ -930,6 +938,7 @@ mod tests {
             writes: anaconda_memory::list::ProgramWrites::Unknown,
             view_heap: false,
             depth_assumed: false,
+            past_bound_zero: false,
         });
         let gpu = Fake::default();
         hand_over(&gpu, &[list(&unmade)], &HatchTally::new());
@@ -957,6 +966,7 @@ mod tests {
                 writes: anaconda_memory::list::ProgramWrites::Unknown,
                 view_heap: false,
                 depth_assumed: false,
+                past_bound_zero: false,
             }),
             Command::ComputeRootTable { index: 1, handle },
             Command::Dispatch { x: 1, y: 1, z: 1 },
@@ -1216,6 +1226,7 @@ mod tests {
             partial_writer_reads: 4,
             unseen_past_unknown_reads: 6,
             group_shared_skipped: 7,
+            dispatches_past_bound_zero: 1,
             ..Executed::default()
         };
         executed.draws_refused.add(Unresolved::Memory);
@@ -1235,6 +1246,7 @@ mod tests {
         assert_eq!(hatches.get(Hatch::IndirectUnseenPastUnknown), 6);
         assert_eq!(hatches.get(Hatch::DepthPyramidAssumed), 2);
         assert_eq!(hatches.get(Hatch::GroupSharedPassSkipped), 7);
+        assert_eq!(hatches.get(Hatch::ScalarLoadPastBoundZero), 1);
         assert_eq!(
             hatches.get(Hatch::DrawDropped),
             1,

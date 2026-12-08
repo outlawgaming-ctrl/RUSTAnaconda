@@ -204,6 +204,12 @@ pub struct ComputePipeline {
     /// dispatch of it counts `Hatch::DepthPyramidAssumed` (§12.4 step
     /// 24).
     pub depth_assumed: bool,
+    /// Whether its entry loads scalars through a descriptor, reading 0 for
+    /// a dword wholly past the bound
+    /// (`anaconda_shader::ComputeEntry::past_bound_zero`): each made
+    /// dispatch of it counts `Hatch::ScalarLoadPastBoundZero` (§12.4 step
+    /// 32).
+    pub past_bound_zero: bool,
 }
 
 /// What a refused dispatch of a compute program may write, by its code
@@ -1255,6 +1261,7 @@ mod fixtures {
             writes: crate::list::ProgramWrites::Unknown,
             view_heap: false,
             depth_assumed: false,
+            past_bound_zero: false,
         })
     }
 

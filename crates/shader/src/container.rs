@@ -1062,6 +1062,10 @@ pub struct ComputeEntry {
     /// ([`Lowered::depth_assumed`]): each made dispatch of it counts
     /// `Hatch::DepthPyramidAssumed`.
     pub depth_assumed: bool,
+    /// Whether the program loads scalars through a descriptor, whose
+    /// dwords wholly past the bound read 0 ([`Lowered::past_bound_zero`]):
+    /// each made dispatch of it counts `Hatch::ScalarLoadPastBoundZero`.
+    pub past_bound_zero: bool,
 }
 
 /// Why a compute program has no [`ComputeEntry`]: the two ways replay
@@ -1193,6 +1197,7 @@ pub fn compute_entry(container: &[u8]) -> Result<ComputeEntry, ComputeNotMade> {
         table_slots,
         wave_dwords: lowered.layout.wave_dwords(),
         depth_assumed: lowered.depth_assumed(),
+        past_bound_zero: lowered.past_bound_zero(),
         program: shader.program,
     })
 }

@@ -584,6 +584,12 @@ pub struct Executed {
     /// `Hatch::DepthPyramidAssumed`, docs/shader-draw-form.md §12.4 step
     /// 24).
     pub dispatches_depth_assumed: u64,
+    /// Made dispatches of a program whose entry reads 0 for a scalar
+    /// dword wholly past its descriptor's bound
+    /// (`ComputePipeline::past_bound_zero`,
+    /// `Hatch::ScalarLoadPastBoundZero`, docs/shader-draw-form.md §12.4
+    /// step 32).
+    pub dispatches_past_bound_zero: u64,
     /// Indirect draws and dispatches whose count read 0 in x, y or z, from
     /// a buffer the CPU writes or one read fresh: D3D12 runs nothing for
     /// them, so they are neither made nor refused.
@@ -699,6 +705,7 @@ impl Executed {
         self.draws_mesh_indirect_assumed = 0;
         self.dispatches_indirect_assumed = 0;
         self.dispatches_depth_assumed = 0;
+        self.dispatches_past_bound_zero = 0;
         self.stops_reached = 0;
         self
     }
@@ -1784,6 +1791,8 @@ fn dispatch(
             executed.dispatches_indirect_assumed += u64::from(indirect);
             let depth_assumed = bound.compute.is_some_and(|c| c.depth_assumed);
             executed.dispatches_depth_assumed += u64::from(depth_assumed);
+            let past_bound_zero = bound.compute.is_some_and(|c| c.past_bound_zero);
+            executed.dispatches_past_bound_zero += u64::from(past_bound_zero);
             // A stopped wave writes part of what its program may: the
             // refused dispatch's rule (§12.4 step 29).
             let writes = writes_named((recording, index), bound, false);
@@ -3892,6 +3901,7 @@ mod tests {
             writes: ProgramWrites::Unknown,
             view_heap: false,
             depth_assumed: false,
+            past_bound_zero: false,
         })
     }
 
@@ -5266,6 +5276,32 @@ mod tests {
     }
 
     #[test]
+    fn a_made_dispatch_of_a_program_that_zero_fills_past_a_bound_counts_it() {
+        let dispatched = |past_bound_zero| {
+            let mut r = Recording::new();
+            r.push(Command::ComputePipeline(super::super::ComputePipeline {
+                past_bound_zero,
+                ..match compute(2) {
+                    Command::ComputePipeline(pipeline) => pipeline,
+                    _ => unreachable!("a compute pipeline"),
+                }
+            }));
+            r.push(Command::Dispatch { x: 5, y: 1, z: 1 });
+            r
+        };
+        let zeroed = replay(&[&dispatched(true)], &mut making([5, 1, 1]));
+        assert_eq!(zeroed.dispatches_made, 1);
+        assert_eq!(zeroed.dispatches_past_bound_zero, 1);
+        assert_eq!(zeroed.host_failed().dispatches_past_bound_zero, 0);
+        let plain = replay(&[&dispatched(false)], &mut making([5, 1, 1]));
+        assert_eq!(plain.dispatches_past_bound_zero, 0);
+        // A host that makes none refuses it: nothing ran, nothing read.
+        let refused = replay(&[&dispatched(true)], &mut Fake::default());
+        assert_eq!(refused.dispatches_refused.of(Unresolved::Compute), 1);
+        assert_eq!(refused.dispatches_past_bound_zero, 0);
+    }
+
+    #[test]
     fn a_count_of_0_the_cpu_is_assumed_to_write_counts_its_kind_s_hatch() {
         // The CPU's 0, for each kind: shown, and counted assumed.
         let mut mesh = mesh_bound();
@@ -5465,6 +5501,7 @@ mod tests {
             writes,
             view_heap: false,
             depth_assumed: false,
+            past_bound_zero: false,
         })
     }
 
@@ -5605,6 +5642,7 @@ mod tests {
             writes: ProgramWrites::Named,
             view_heap: true,
             depth_assumed: false,
+            past_bound_zero: false,
         }));
         r.push(Command::ComputeRootTable {
             index: 0,
@@ -5726,6 +5764,7 @@ mod tests {
             writes: ProgramWrites::PartlyUnknown,
             view_heap: true,
             depth_assumed: false,
+            past_bound_zero: false,
         });
         let r = written_through_tables(heap, None);
         let mut host = making([3, 1, 1]);

@@ -1899,6 +1899,7 @@ mod tests {
             writes: anaconda_memory::list::ProgramWrites::Unknown,
             view_heap: false,
             depth_assumed: false,
+            past_bound_zero: false,
         };
         let [numbered, unread] = [Some(program), None].map(|program| Pipeline {
             object: Object::new(&VTABLES[PIPELINE_KIND]),
