@@ -127,9 +127,21 @@ struct Opened {
     /// A refused dispatch of a group-shared program named it while it was
     /// open, since it was last opened ([`Writes::Partly`]).
     partial: bool,
+    /// The work that first left it stale since it was last opened, kept
+    /// with `stale` and cleared with it (docs/shader-draw-form.md §12.4
+    /// step 34): what to serve first so a read of it is fresh.
+    first_staler: Option<Staler>,
     /// How many times a record opened it: a made dispatch's stops, read
     /// later, reach only the opening it ran in.
     opening: u64,
+}
+
+impl Opened {
+    /// Left stale by `staler`: its first staler unless one is kept.
+    fn mark_stale(&mut self, staler: Staler) {
+        self.stale = true;
+        self.first_staler.get_or_insert(staler);
+    }
 }
 
 /// The buffers the title's GPU has opened for unordered access, as replay
@@ -203,6 +215,7 @@ impl Written {
                 stale: before,
                 unknown_stale: before,
                 partial: false,
+                first_staler: before.then_some((None, StaledBy::BeforeFirstRecord)),
                 opening: 0,
             },
             (Some(was), true) if was.open => was,
@@ -211,6 +224,7 @@ impl Written {
                 stale: false,
                 unknown_stale: false,
                 partial: false,
+                first_staler: None,
                 opening: was.opening + 1,
             },
             (Some(was), false) => Opened { open: false, ..was },
@@ -275,21 +289,23 @@ impl Written {
 
     /// One dispatch, or a list call replay never saw, was refused, and may
     /// have written `writes`: each open buffer it may have written whole is
-    /// left stale, and each it named in part is marked partial. Returns,
+    /// left stale, with `staler` (its program and reason) its first staler
+    /// unless one is kept already, and each it named in part is marked
+    /// partial. Returns,
     /// lowest first, each open buffer [`Writes::Named`] names, whether it
     /// was stale already or not, so a host can name each writer of a
     /// buffer; for [`Writes::Unknown`], only each open buffer it newly left
     /// stale by work whose writes are not known: one it left so already is
     /// not visited, for marking it again changes nothing.
-    pub fn refused(&mut self, writes: &Writes) -> Vec<u64> {
+    pub fn refused(&mut self, writes: &Writes, staler: Staler) -> Vec<u64> {
         match writes {
             Writes::Unknown => self.refused_unknown += 1,
             Writes::Named(_) | Writes::Partly(_) => self.refused_named += 1,
             Writes::Skipped => {}
         }
         match writes {
-            Writes::Unknown => self.stale_unknown(),
-            Writes::Named(named) => self.stale_named(named),
+            Writes::Unknown => self.stale_unknown(staler),
+            Writes::Named(named) => self.stale_named(named, staler),
             Writes::Partly(named) => {
                 for address in named.iter().filter(|address| self.open.contains(address)) {
                     if let Some(opened) = self.buffers.get_mut(address) {
@@ -306,11 +322,11 @@ impl Written {
     /// stale, and each not already so by unknown work is returned. Only
     /// tests read the list; replay drops it, and it holds only the buffers
     /// newly staled, not every open one.
-    fn stale_unknown(&mut self) -> Vec<u64> {
+    fn stale_unknown(&mut self, staler: Staler) -> Vec<u64> {
         let newly = std::mem::take(&mut self.open_not_unknown_stale);
         for address in &newly {
             if let Some(opened) = self.buffers.get_mut(address) {
-                opened.stale = true;
+                opened.mark_stale(staler);
                 opened.unknown_stale = true;
             }
         }
@@ -319,7 +335,7 @@ impl Written {
 
     /// [`Self::refused`] for [`Writes::Named`]: each open buffer `named`
     /// holds is stale.
-    fn stale_named(&mut self, named: &[u64]) -> Vec<u64> {
+    fn stale_named(&mut self, named: &[u64], staler: Staler) -> Vec<u64> {
         let mut whole: Vec<u64> = named
             .iter()
             .copied()
@@ -329,7 +345,7 @@ impl Written {
             let Some(opened) = self.buffers.get_mut(address) else {
                 return false;
             };
-            opened.stale = true;
+            opened.mark_stale(staler);
             true
         });
         whole.sort_unstable();
@@ -356,14 +372,14 @@ impl Written {
             for (address, opening) in dispatch.open {
                 let opened = self.buffers.get_mut(&address);
                 if let Some(opened) = opened.filter(|opened| opened.opening == opening) {
-                    opened.stale = true;
+                    let by = StaledBy::Stopped {
+                        writes_unknown: dispatch.unknown,
+                    };
+                    opened.mark_stale((dispatch.program, by));
                     if dispatch.unknown {
                         opened.unknown_stale = true;
                         self.open_not_unknown_stale.remove(&address);
                     }
-                    let by = StaledBy::Stopped {
-                        writes_unknown: dispatch.unknown,
-                    };
                     staled.push((address, (dispatch.program, by)));
                 }
             }
@@ -385,6 +401,15 @@ impl Written {
                 Some(_) => Freshness::Fresh,
             },
         }
+    }
+
+    /// The work that first left the buffer at title address `buffer` stale
+    /// since it was last opened, `None` while it is not stale
+    /// (docs/shader-draw-form.md §12.4 step 34).
+    pub fn first_staler(&self, buffer: u64) -> Option<Staler> {
+        self.buffers
+            .get(&buffer)
+            .and_then(|opened| opened.first_staler)
     }
 
     /// Whether `argument` is read as the CPU's ([`Writer::Unseen`]) from a
@@ -444,6 +469,40 @@ pub enum StaledBy {
     /// buffer, not only those its writes name. A run's log tells the two
     /// apart (docs/shader-draw-form.md §12.4 step 33).
     Stopped { writes_unknown: bool },
+    /// Work replay did not follow, before the buffer's first record, which
+    /// found it open already ([`Written::barrier`]).
+    BeforeFirstRecord,
+}
+
+impl StaledBy {
+    /// How many kinds [`Self::kind`] numbers.
+    pub const KINDS: usize = Unresolved::COUNT + 3;
+
+    /// Its kind's number, below [`Self::KINDS`]: a refusal's reason, then
+    /// a stop of named writes, of unknown writes, and work before the
+    /// first record, so a run's counts can be kept in an array.
+    pub fn kind(self) -> usize {
+        match self {
+            Self::Refused(why) => why as usize,
+            Self::Stopped {
+                writes_unknown: false,
+            } => Unresolved::COUNT,
+            Self::Stopped {
+                writes_unknown: true,
+            } => Unresolved::COUNT + 1,
+            Self::BeforeFirstRecord => Unresolved::COUNT + 2,
+        }
+    }
+
+    /// Every kind, in [`Self::kind`]'s order.
+    pub fn all() -> impl Iterator<Item = StaledBy> {
+        let stops = [false, true].map(|writes_unknown| Self::Stopped { writes_unknown });
+        Unresolved::ALL
+            .into_iter()
+            .map(Self::Refused)
+            .chain(stops)
+            .chain([Self::BeforeFirstRecord])
+    }
 }
 
 impl fmt::Display for StaledBy {
@@ -456,6 +515,7 @@ impl fmt::Display for StaledBy {
             Self::Stopped {
                 writes_unknown: true,
             } => write!(f, "stopped, writes unknown"),
+            Self::BeforeFirstRecord => write!(f, "before its first record"),
         }
     }
 }
@@ -505,6 +565,8 @@ impl FirstUnknownWriters {
 mod tests {
     use super::*;
 
+    /// The program and reason the tests' refusals are made under.
+    const REFUSER: Staler = (Some(9), StaledBy::Refused(Unresolved::ComputeUndescribed));
     /// A stop of a dispatch kept with the buffers its writes name.
     const NAMED: StaledBy = StaledBy::Stopped {
         writes_unknown: false,
@@ -520,6 +582,56 @@ mod tests {
         assert_eq!(UNKNOWN.to_string(), "stopped, writes unknown");
         let refused = StaledBy::Refused(Unresolved::ComputeUndescribed);
         assert_eq!(refused.to_string(), "ComputeUndescribed");
+        let before = StaledBy::BeforeFirstRecord;
+        assert_eq!(before.to_string(), "before its first record");
+    }
+
+    #[test]
+    fn each_kind_of_staler_has_its_own_number_in_order() {
+        let kinds: Vec<usize> = StaledBy::all().map(StaledBy::kind).collect();
+        assert_eq!(kinds, (0..StaledBy::KINDS).collect::<Vec<_>>());
+        assert_eq!(
+            StaledBy::Refused(Unresolved::Marked).kind(),
+            Unresolved::Marked as usize
+        );
+    }
+
+    #[test]
+    fn a_buffer_keeps_the_first_work_that_left_it_stale_until_it_is_opened_again() {
+        let mut written = Written::default();
+        written.barrier(record(BUFFER, 0, UAV));
+        written.barrier(record(OTHER, 0, UAV));
+        assert_eq!(written.first_staler(BUFFER), None, "fresh");
+        // A refusal of unknown writes is the first staler of each open
+        // buffer.
+        let unknown = (None, StaledBy::Refused(Unresolved::Marked));
+        written.refused(&Writes::Unknown, unknown);
+        assert_eq!(written.first_staler(BUFFER), Some(unknown));
+        assert_eq!(written.first_staler(OTHER), Some(unknown));
+        // A later named refusal, or a stop, does not replace it.
+        written.refused(&Writes::Named(vec![BUFFER]), REFUSER);
+        written.made(Some(3), &Writes::Named(vec![BUFFER]));
+        written.stops_read(&[true]);
+        assert_eq!(written.first_staler(BUFFER), Some(unknown));
+        // Closed, it is kept; opened again, it is cleared, and the next
+        // staler is kept.
+        written.barrier(record(BUFFER, UAV, INDIRECT));
+        assert_eq!(written.first_staler(BUFFER), Some(unknown));
+        written.barrier(record(BUFFER, INDIRECT, UAV));
+        assert_eq!(written.first_staler(BUFFER), None);
+        written.refused(&Writes::Named(vec![BUFFER]), REFUSER);
+        assert_eq!(written.first_staler(BUFFER), Some(REFUSER));
+        // A stop of unknown writes, first after a reopening.
+        written.barrier(record(OTHER, UAV, INDIRECT));
+        written.barrier(record(OTHER, INDIRECT, UAV));
+        written.made(Some(3), &Writes::Unknown);
+        written.stops_read(&[true]);
+        assert_eq!(written.first_staler(OTHER), Some((Some(3), UNKNOWN)));
+        // First seen open: work before its first record.
+        written.barrier(record(0x10, UAV, UAV));
+        let before = (None, StaledBy::BeforeFirstRecord);
+        assert_eq!(written.first_staler(0x10), Some(before));
+        assert_eq!(written.first_staler(0x20), None, "never seen");
     }
 
     const BUFFER: u64 = 0xd659_c000;
@@ -552,7 +664,7 @@ mod tests {
     fn the_writer_decides_first() {
         let mut written = Written::default();
         written.barrier(record(BUFFER, 0, UAV));
-        written.refused(&Writes::Unknown);
+        written.refused(&Writes::Unknown, REFUSER);
         assert_eq!(
             written.freshness(&argument(BUFFER, Writer::Cpu)),
             Freshness::Cpu,
@@ -578,7 +690,7 @@ mod tests {
         written.barrier(record(BUFFER, UAV, INDIRECT));
         assert_eq!(of(&written, BUFFER), Freshness::Fresh);
         // Closed, a refused dispatch writes nothing there.
-        written.refused(&Writes::Unknown);
+        written.refused(&Writes::Unknown, REFUSER);
         assert_eq!(of(&written, BUFFER), Freshness::Fresh);
     }
 
@@ -588,7 +700,7 @@ mod tests {
         written.barrier(record(BUFFER, 0, UAV));
         written.barrier(record(OTHER, 0, INDIRECT));
         written.made(None, &Writes::Unknown);
-        written.refused(&Writes::Unknown);
+        written.refused(&Writes::Unknown, REFUSER);
         assert_eq!(of(&written, BUFFER), Freshness::Stale);
         assert_eq!(of(&written, OTHER), Freshness::Fresh, "it was closed");
         // An unordered access barrier between writes does not reopen it.
@@ -648,7 +760,7 @@ mod tests {
         assert_eq!(of(&written, BUFFER), Freshness::Fresh);
         assert_eq!(of(&written, OTHER), Freshness::Stale);
         assert!(!written.unseen_past_unknown(&argument(OTHER, Writer::Unseen)));
-        assert_eq!(written.refused(&Writes::Unknown), [BUFFER, OTHER]);
+        assert_eq!(written.refused(&Writes::Unknown, REFUSER), [BUFFER, OTHER]);
         // Naming no buffer: nothing.
         let mut written = both_open();
         written.made(Some(1), &Writes::Named(Vec::new()));
@@ -672,7 +784,10 @@ mod tests {
             let staled = [(BUFFER, (Some(1), UNKNOWN)), (OTHER, (Some(1), UNKNOWN))];
             assert_eq!(written.stops_read(&[true]), staled, "{writes:?}");
             assert!(written.unseen_past_unknown(&argument(OTHER, Writer::Unseen)));
-            assert!(written.refused(&Writes::Unknown).is_empty(), "{writes:?}");
+            assert!(
+                written.refused(&Writes::Unknown, REFUSER).is_empty(),
+                "{writes:?}"
+            );
         }
     }
 
@@ -705,18 +820,25 @@ mod tests {
         let mut written = Written::default();
         written.barrier(record(BUFFER, 0, UAV));
         written.barrier(record(OTHER, 0, UAV));
-        let staled = written.refused(&Writes::Named(vec![OTHER]));
+        let staled = written.refused(&Writes::Named(vec![OTHER]), REFUSER);
         assert_eq!(staled, [OTHER]);
         assert_eq!(of(&written, BUFFER), Freshness::Fresh);
         assert_eq!(of(&written, OTHER), Freshness::Stale);
         // Named again: already stale, still shown, so each writer is.
-        assert_eq!(written.refused(&Writes::Named(vec![OTHER, OTHER])), [OTHER]);
+        assert_eq!(
+            written.refused(&Writes::Named(vec![OTHER, OTHER]), REFUSER),
+            [OTHER]
+        );
         // A closed buffer it names is not written.
         written.barrier(record(BUFFER, UAV, INDIRECT));
-        assert!(written.refused(&Writes::Named(vec![BUFFER])).is_empty());
+        assert!(written
+            .refused(&Writes::Named(vec![BUFFER]), REFUSER)
+            .is_empty());
         assert_eq!(of(&written, BUFFER), Freshness::Fresh);
         // A buffer no record named is not followed at all.
-        assert!(written.refused(&Writes::Named(vec![0x10])).is_empty());
+        assert!(written
+            .refused(&Writes::Named(vec![0x10]), REFUSER)
+            .is_empty());
     }
 
     #[test]
@@ -724,7 +846,7 @@ mod tests {
         let mut written = Written::default();
         written.barrier(record(BUFFER, 0, UAV));
         written.barrier(record(OTHER, 0, UAV));
-        let staled = written.refused(&Writes::Unknown);
+        let staled = written.refused(&Writes::Unknown, REFUSER);
         assert_eq!(staled, [BUFFER, OTHER]);
         assert_eq!(of(&written, BUFFER), Freshness::Stale);
         assert_eq!(of(&written, OTHER), Freshness::Stale);
@@ -735,7 +857,7 @@ mod tests {
         let mut written = Written::default();
         written.barrier(record(BUFFER, 0, UAV));
         written.barrier(record(OTHER, 0, UAV));
-        assert!(written.refused(&Writes::Skipped).is_empty());
+        assert!(written.refused(&Writes::Skipped, REFUSER).is_empty());
         assert_eq!(of(&written, BUFFER), Freshness::Fresh);
         assert_eq!(of(&written, OTHER), Freshness::Fresh);
         let counts = written.counts();
@@ -747,7 +869,9 @@ mod tests {
         let mut written = Written::default();
         written.barrier(record(BUFFER, 0, UAV));
         written.barrier(record(OTHER, 0, UAV));
-        assert!(written.refused(&Writes::Partly(vec![BUFFER])).is_empty());
+        assert!(written
+            .refused(&Writes::Partly(vec![BUFFER]), REFUSER)
+            .is_empty());
         assert_eq!(of(&written, BUFFER), Freshness::Partial);
         assert_eq!(of(&written, OTHER), Freshness::Fresh);
         // Closing keeps it; opening again forgets it.
@@ -756,13 +880,13 @@ mod tests {
         written.barrier(record(BUFFER, INDIRECT, UAV));
         assert_eq!(of(&written, BUFFER), Freshness::Fresh);
         // Stale wins over partial.
-        written.refused(&Writes::Partly(vec![BUFFER]));
-        written.refused(&Writes::Unknown);
+        written.refused(&Writes::Partly(vec![BUFFER]), REFUSER);
+        written.refused(&Writes::Unknown, REFUSER);
         assert_eq!(of(&written, BUFFER), Freshness::Stale);
         // Named while closed: nothing.
         let mut closed = Written::default();
         closed.barrier(record(BUFFER, 0, INDIRECT));
-        closed.refused(&Writes::Partly(vec![BUFFER]));
+        closed.refused(&Writes::Partly(vec![BUFFER]), REFUSER);
         assert_eq!(of(&closed, BUFFER), Freshness::Fresh);
     }
 
@@ -794,13 +918,13 @@ mod tests {
         written.barrier(record(BUFFER, 0, UAV));
         assert_eq!(unseen(&written), Freshness::Cpu);
         // A writer whose writes are named stales the buffer: still the CPU's.
-        written.refused(&Writes::Named(vec![BUFFER]));
+        written.refused(&Writes::Named(vec![BUFFER]), REFUSER);
         assert_eq!(of(&written, BUFFER), Freshness::Stale);
         assert_eq!(unseen(&written), Freshness::Cpu);
         assert!(!risked(&written), "named writes miss these bytes");
         // One whose writes are not known: still the CPU's, for no view
         // read reaches its bytes, but counted.
-        written.refused(&Writes::Unknown);
+        written.refused(&Writes::Unknown, REFUSER);
         assert_eq!(unseen(&written), Freshness::Cpu);
         assert!(risked(&written));
         // An argument a view reaches is refused, not counted here.
@@ -818,7 +942,7 @@ mod tests {
         // Seen open before its first record, and partly written: the same.
         let mut first_open = Written::default();
         first_open.barrier(record(BUFFER, UAV, UAV));
-        first_open.refused(&Writes::Partly(vec![BUFFER]));
+        first_open.refused(&Writes::Partly(vec![BUFFER]), REFUSER);
         assert_eq!(unseen(&first_open), Freshness::Cpu);
         assert!(risked(&first_open), "work before its first record");
         // A lost barrier call: unordered, as a barrier's mark is.
@@ -832,7 +956,7 @@ mod tests {
     fn an_argument_a_writable_view_reached_stays_stale_after_unknown_work() {
         let mut written = Written::default();
         written.barrier(record(BUFFER, 0, UAV));
-        written.refused(&Writes::Unknown);
+        written.refused(&Writes::Unknown, REFUSER);
         let seen = argument(BUFFER, Writer::Barrier);
         assert_eq!(written.freshness(&seen), Freshness::Stale);
         let unseen = argument(BUFFER, Writer::Unseen);
@@ -844,9 +968,9 @@ mod tests {
         let mut written = Written::default();
         written.barrier(record(BUFFER, 0, UAV));
         written.barrier(record(OTHER, 0, UAV));
-        assert_eq!(written.refused(&Writes::Unknown), [BUFFER, OTHER]);
+        assert_eq!(written.refused(&Writes::Unknown, REFUSER), [BUFFER, OTHER]);
         let after_first = written.clone();
-        assert!(written.refused(&Writes::Unknown).is_empty());
+        assert!(written.refused(&Writes::Unknown, REFUSER).is_empty());
         assert_eq!(
             written.buffers, after_first.buffers,
             "marking again changes nothing"
@@ -860,17 +984,20 @@ mod tests {
         let mut written = Written::default();
         written.barrier(record(BUFFER, 0, UAV));
         written.barrier(record(OTHER, 0, UAV));
-        written.refused(&Writes::Unknown);
+        written.refused(&Writes::Unknown, REFUSER);
         // Closed and opened again: fresh, and visited again.
         written.barrier(record(BUFFER, UAV, INDIRECT));
-        assert!(written.refused(&Writes::Unknown).is_empty(), "closed");
+        assert!(
+            written.refused(&Writes::Unknown, REFUSER).is_empty(),
+            "closed"
+        );
         written.barrier(record(BUFFER, INDIRECT, UAV));
         assert_eq!(of(&written, BUFFER), Freshness::Fresh);
-        assert_eq!(written.refused(&Writes::Unknown), [BUFFER]);
+        assert_eq!(written.refused(&Writes::Unknown, REFUSER), [BUFFER]);
         assert_eq!(of(&written, BUFFER), Freshness::Stale);
         // An unordered access barrier between writes is no reopening.
         written.barrier(record(BUFFER, UAV, UAV));
-        assert!(written.refused(&Writes::Unknown).is_empty());
+        assert!(written.refused(&Writes::Unknown, REFUSER).is_empty());
     }
 
     #[test]
@@ -879,25 +1006,26 @@ mod tests {
         written.barrier(record(BUFFER, 0, UAV));
         written.barrier(record(OTHER, 0, UAV));
         // Named writes leave it stale, but not by unknown work.
-        written.refused(&Writes::Named(vec![BUFFER]));
-        written.refused(&Writes::Partly(vec![OTHER]));
-        assert_eq!(written.refused(&Writes::Unknown), [BUFFER, OTHER]);
+        written.refused(&Writes::Named(vec![BUFFER]), REFUSER);
+        written.refused(&Writes::Partly(vec![OTHER]), REFUSER);
+        assert_eq!(written.refused(&Writes::Unknown, REFUSER), [BUFFER, OTHER]);
         // A stopped wave is unknown work: not visited again.
         written.barrier(record(BUFFER, UAV, INDIRECT));
         written.barrier(record(BUFFER, INDIRECT, UAV));
         written.made(None, &Writes::Unknown);
         written.stops_read(&[true]);
         assert_eq!(of(&written, BUFFER), Freshness::Stale);
-        assert!(written.refused(&Writes::Unknown).is_empty());
+        assert!(written.refused(&Writes::Unknown, REFUSER).is_empty());
         // First seen open: stale by work replay did not follow.
         let mut first_open = Written::default();
         first_open.barrier(record(BUFFER, UAV, UAV));
-        assert!(first_open.refused(&Writes::Unknown).is_empty());
+        assert!(first_open.refused(&Writes::Unknown, REFUSER).is_empty());
     }
 
     /// The old [`Written::refused`], which walked every open buffer on an
     /// unknown refusal: the rule the set of buffers not yet unknown-stale
-    /// must keep. Returns what it left stale, as the old one did.
+    /// must keep, first stalers among it. Returns what it left stale, as
+    /// the old one did.
     fn refused_by_walk(written: &mut Written, writes: &Writes) -> Vec<u64> {
         let Written { buffers, open, .. } = written;
         let unknown = *writes == Writes::Unknown;
@@ -918,7 +1046,7 @@ mod tests {
             let Some(opened) = buffers.get_mut(address) else {
                 return false;
             };
-            opened.stale = true;
+            opened.mark_stale(REFUSER);
             opened.unknown_stale |= unknown;
             true
         });
@@ -986,7 +1114,7 @@ mod tests {
                             2 => Writes::Skipped,
                             _ => Writes::Partly(named),
                         };
-                        let shown = new.refused(&writes);
+                        let shown = new.refused(&writes, REFUSER);
                         let walked = refused_by_walk(&mut old, &writes);
                         let newly_unknown = |address: &u64| {
                             writes != Writes::Unknown || !before.buffers[address].unknown_stale
@@ -1015,10 +1143,10 @@ mod tests {
         written.barrier(record(BUFFER, 0, UAV));
         written.barrier(record(OTHER, 0, UAV));
         written.barrier(record(OTHER, UAV, INDIRECT));
-        written.refused(&Writes::Unknown);
-        written.refused(&Writes::Unknown);
-        written.refused(&Writes::Named(vec![BUFFER]));
-        written.refused(&Writes::Partly(vec![0x10]));
+        written.refused(&Writes::Unknown, REFUSER);
+        written.refused(&Writes::Unknown, REFUSER);
+        written.refused(&Writes::Named(vec![BUFFER]), REFUSER);
+        written.refused(&Writes::Partly(vec![0x10]), REFUSER);
         let counts = WrittenCounts {
             open: 1,
             open_most: 2,

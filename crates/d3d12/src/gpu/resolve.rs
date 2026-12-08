@@ -110,6 +110,7 @@ use anaconda_memory::list::resolve::{
     ProbedImage, RegionsRefusal, SlotBuffer, COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
 };
 use anaconda_memory::list::shader_view::{image_base, sampled};
+use anaconda_memory::list::table::tables_said;
 use anaconda_memory::list::target::{
     Target, TargetKind, TargetView, DSV_TEXTURE2D, DSV_TEXTURE2DARRAY, RTV_TEXTURE2D,
 };
@@ -1376,9 +1377,10 @@ impl Resolve for DrawResolver {
                 })
                 .collect();
             eprintln!(
-                "[graphics] resolve: {what}: first made dispatch: groups {groups} in {} passes, region 0 {base:#x}+{len:#x} from the table at {address:#x}, {more}, buffers [{}]",
+                "[graphics] resolve: {what}: first made dispatch: groups {groups} in {} passes, region 0 {base:#x}+{len:#x} from the table at {address:#x}, {more}, buffers [{}]{}",
                 passes.len(),
-                said.join(", ")
+                said.join(", "),
+                tables_said(dispatch.tables_read)
             );
             inner.readbacks.extend(buffers.iter().map(|b| {
                 let head = format!(

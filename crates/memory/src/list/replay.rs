@@ -143,6 +143,7 @@ use super::{
     RENDER_TARGETS_MAX, ROOT_CONSTANTS_MAX, ROOT_CONSTANT_BYTES, VIEWPORTS_MAX, VIEWPORT_BYTES,
     WORD_BYTES,
 };
+use anaconda_pipeline::launch::WRITE_SLOT_TABLES;
 use anaconda_pipeline::{TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -457,6 +458,41 @@ pub static MARKED_REFUSED: [AtomicU64; MARKED_SLOTS] = [const { AtomicU64::new(0
 /// unrecorded list method drops the most compute work.
 pub static MARKED_DISPATCHES: [AtomicU64; MARKED_SLOTS] =
     [const { AtomicU64::new(0) }; MARKED_SLOTS];
+
+/// Mesh draws refused as [`Unresolved::MeshIndirectStale`] in this
+/// process, by the kind of the work that first left their argument's
+/// buffer stale since it was last opened ([`StaledBy::kind`]; the last
+/// entry: none kept, [`MESH_STALE_NOT_KEPT`]): what to serve first so
+/// mesh draws are made (docs/shader-draw-form.md §12.4 step 34).
+pub static MESH_STALE_BY: [AtomicU64; StaledBy::KINDS + 1] =
+    [const { AtomicU64::new(0) }; StaledBy::KINDS + 1];
+
+/// The entry of [`MESH_STALE_BY`] for a stale buffer whose first staler
+/// was not kept: never, as every staling keeps one, so a count here is a
+/// bug the line shows.
+pub const MESH_STALE_NOT_KEPT: usize = StaledBy::KINDS;
+
+/// Counts in [`MESH_STALE_BY`] one mesh draw refused for its argument's
+/// buffer, first left stale by `staler`.
+fn count_mesh_stale(staler: Option<Staler>) {
+    let kind = staler.map_or(MESH_STALE_NOT_KEPT, |(_, by)| by.kind());
+    MESH_STALE_BY[kind].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `counts`, [`MESH_STALE_BY`]'s form, by first staler, most first, each
+/// as its log text and count: a refusal's reason, `stopped`, `stopped,
+/// writes unknown`, `before its first record`, `not kept`.
+pub fn mesh_stale_said(counts: &[AtomicU64; StaledBy::KINDS + 1]) -> String {
+    let named = StaledBy::all().map(|by| (by.to_string(), by.kind()));
+    let named = named.chain([("not kept".to_string(), MESH_STALE_NOT_KEPT)]);
+    let mut said: Vec<_> = named
+        .map(|(name, kind)| (name, counts[kind].load(Ordering::Relaxed)))
+        .filter(|&(_, n)| n != 0)
+        .collect();
+    said.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    let said: Vec<_> = said.iter().map(|(name, n)| format!("{name} {n}")).collect();
+    said.join(", ")
+}
 
 /// Counts one refusal after a mark at list `slot` in `counts`: a slot
 /// past the last entry counts in the last.
@@ -1056,10 +1092,7 @@ fn tables_said(tables: &BTreeMap<u32, u64>) -> String {
 fn tables_read_said(recording: &Recording, index: usize) -> String {
     recording
         .dispatch_tables(index)
-        .map_or(String::new(), |read| {
-            let read: Vec<_> = read.iter().map(|t| t.to_string()).collect();
-            format!(", tables read at the execute {{{}}}", read.join("; "))
-        })
+        .map_or(String::new(), super::table::tables_said)
 }
 
 /// `value` as hex, or `none`.
@@ -1420,6 +1453,12 @@ pub trait Host {
     /// Sees an indirect dispatch replay refuses as `why` for its argument,
     /// which lies at `at` when the queue found it: a host may log it.
     fn refused_indirect(&mut self, _at: Option<u64>, _why: Unresolved) {}
+    /// Sees an indirect mesh dispatch refused as
+    /// [`Unresolved::MeshIndirectStale`], whose arguments `buffer` was first
+    /// left stale by `staler` since it was last opened (`None`: not kept):
+    /// a host may log each first staler once (docs/shader-draw-form.md
+    /// §12.4 step 34).
+    fn mesh_indirect_stale(&mut self, _buffer: u64, _staler: Option<Staler>) {}
     /// Sees an indirect dispatch of `kind` whose count at `at` read 0, so
     /// nothing runs: a host may log it.
     fn empty_indirect(&mut self, _at: u64, _kind: IndirectKind) {}
@@ -1745,7 +1784,7 @@ fn stale_refused(
     (program, why): (Option<usize>, Unresolved),
     host: &mut dyn Host,
 ) {
-    let staled = written.refused(writes);
+    let staled = written.refused(writes, (program, StaledBy::Refused(why)));
     if *writes == Writes::Unknown {
         if written.any_open() {
             host.staled_every_open(program, why);
@@ -1925,10 +1964,15 @@ fn writes_named((recording, index): (&Recording, usize), bound: &Bound, unknown:
     let wanted = bound.compute_tables.len() + usize::from(heap_read);
     let tables = recording.dispatch_tables(index);
     let named = tables.and_then(|tables| {
-        let read_whole = tables.len() == wanted;
+        // A table it stores through that is not bound puts no host read in
+        // its SGPR, so what that store writes is not known.
+        let stored_unbound = (0..WRITE_SLOT_TABLES as u32).any(|index| {
+            compute.write_slots_of(index) != 0 && tables.iter().all(|table| table.index != index)
+        });
+        let read_whole = tables.len() == wanted && !stored_unbound;
         let writes = tables
             .iter()
-            .map(|table| table.writes_through(compute.write_slots));
+            .map(|table| table.writes_through(compute.write_slots_of(table.index)));
         let writes: Option<Vec<Vec<u64>>> = writes.collect();
         writes.filter(|_| read_whole).map(|writes| writes.concat())
     });
@@ -2012,11 +2056,20 @@ fn indirect_counts(
 ) -> Result<Option<[u32; 3]>, Unresolved> {
     let argument = recording.argument(index);
     let counts = argument.ok_or(names.not_read).and_then(|argument| {
+        // A stale mesh argument is counted by its first staler, and shown.
+        let stale = |written: &Written, host: &mut dyn Host| {
+            if names.kind == IndirectKind::Mesh {
+                let staler = written.first_staler(argument.buffer);
+                count_mesh_stale(staler);
+                host.mesh_indirect_stale(argument.buffer, staler);
+            }
+            names.stale
+        };
         let freshness = written.freshness(&argument);
         let after_work = match freshness {
             Freshness::Cpu => false,
             Freshness::Fresh | Freshness::Partial => true,
-            Freshness::Stale => return Err(names.stale),
+            Freshness::Stale => return Err(stale(written, host)),
             Freshness::Unordered => return Err(names.unordered),
         };
         let read = host.read_argument(argument.at, after_work)?;
@@ -2026,7 +2079,7 @@ fn indirect_counts(
                 host.staled(buffer, program, by);
             }
             if written.freshness(&argument) == Freshness::Stale {
-                return Err(names.stale);
+                return Err(stale(written, host));
             }
         }
         let counts = read.counts.ok_or(names.not_read)?;
@@ -2516,7 +2569,7 @@ mod tests {
         MeshGap, Pipeline, RenderTargets, DISPATCH_GROUPS_MAX, VERTEX_BUFFER_VIEW_BYTES,
     };
     use super::*;
-    use anaconda_pipeline::launch::{Source, SourceKind, StageMap};
+    use anaconda_pipeline::launch::{Source, SourceKind, StageMap, WriteSlots};
     use anaconda_pipeline::root_signature::Descriptor;
     use anaconda_pipeline::TOPOLOGY_LINE;
 
@@ -2729,6 +2782,9 @@ mod tests {
         /// Each writer of unknown writes shown as staling every open
         /// buffer.
         every_open: Vec<(Option<usize>, Unresolved)>,
+        /// Each mesh arguments buffer shown refused stale, with its first
+        /// staler.
+        mesh_stale: Vec<(u64, Option<Staler>)>,
         /// What it refuses a dispatch for with no `dispatch_map`:
         /// [`Unresolved::Compute`] when `None`.
         dispatch_refused: Option<Unresolved>,
@@ -2795,6 +2851,10 @@ mod tests {
 
         fn refused_indirect(&mut self, at: Option<u64>, why: Unresolved) {
             self.indirect_refusals.push((at, why));
+        }
+
+        fn mesh_indirect_stale(&mut self, buffer: u64, staler: Option<Staler>) {
+            self.mesh_stale.push((buffer, staler));
         }
 
         fn empty_indirect(&mut self, at: u64, kind: IndirectKind) {
@@ -3905,7 +3965,7 @@ mod tests {
             form,
             writes: ProgramWrites::Unknown,
             view_heap: false,
-            write_slots: 0,
+            write_slots: Default::default(),
             depth_assumed: false,
             past_bound_zero: false,
         })
@@ -4654,6 +4714,12 @@ mod tests {
         assert_eq!(host.reads, [(MESH_AT, true)], "the wait reads the stops");
         assert_eq!(executed.draws_refused.of(Unresolved::MeshIndirectStale), 1);
         assert_eq!(executed.draws_made, 0);
+        // Shown with the stop that first left it stale: its program's
+        // writes are not known.
+        let stopped = StaledBy::Stopped {
+            writes_unknown: true,
+        };
+        assert_eq!(host.mesh_stale, [(MESH_BUFFER, Some((Some(4), stopped)))]);
         // Stale for a later execute too.
         let mut later = mesh_bound();
         push_indirect(&mut later, Some(Writer::Barrier));
@@ -4677,14 +4743,42 @@ mod tests {
     }
 
     #[test]
+    fn the_mesh_stale_tally_names_each_first_staler_most_first() {
+        let counts = [const { AtomicU64::new(0) }; StaledBy::KINDS + 1];
+        assert_eq!(mesh_stale_said(&counts), "", "none yet");
+        let unknown_stop = StaledBy::Stopped {
+            writes_unknown: true,
+        };
+        for (by, n) in [
+            (StaledBy::Refused(Unresolved::Marked).kind(), 3),
+            (unknown_stop.kind(), 5),
+            (StaledBy::BeforeFirstRecord.kind(), 1),
+            (MESH_STALE_NOT_KEPT, 2),
+        ] {
+            counts[by].store(n, Ordering::Relaxed);
+        }
+        assert_eq!(
+            mesh_stale_said(&counts),
+            "stopped, writes unknown 5, Marked 3, not kept 2, before its first record 1"
+        );
+    }
+
+    #[test]
     fn a_count_whose_writer_was_refused_is_stale_and_never_read() {
         let r = written_then_read();
         // This host makes no dispatch: the writer is refused.
         let mut host = holding([6, 1, 1]);
+        let by = StaledBy::Refused(Unresolved::Compute);
+        let counted = || MESH_STALE_BY[by.kind()].load(Ordering::Relaxed);
+        let before = counted();
         let executed = replay(&[&r], &mut host);
         assert_eq!(executed.dispatches_refused.of(Unresolved::Compute), 1);
         assert_eq!(executed.draws_refused.of(Unresolved::MeshIndirectStale), 1);
         assert!(host.reads.is_empty(), "stale bytes are not read");
+        // Counted, and shown, under the refusal that first left it stale,
+        // whose writes are not known. Other tests count in parallel.
+        assert!(counted() > before);
+        assert_eq!(host.mesh_stale, [(MESH_BUFFER, Some((Some(4), by)))]);
         assert_eq!(
             host.indirect_refusals,
             [(Some(MESH_AT), Unresolved::MeshIndirectStale)]
@@ -5485,13 +5579,13 @@ mod tests {
     /// writer, only the first read.
     fn written_through(writer: Command, writes: Option<Vec<u64>>, tables: u32) -> Recording {
         let read = super::super::table::TableRead::naming(0, 0xabc0, writes);
-        written_through_read(writer, read, tables)
+        written_through_read(writer, vec![read], tables)
     }
 
-    /// [`written_through`] with its first table read as `table`.
+    /// [`written_through`] with its first tables read as `reads`.
     fn written_through_read(
         writer: Command,
-        table: super::super::table::TableRead,
+        reads: Vec<super::super::table::TableRead>,
         tables: u32,
     ) -> Recording {
         let mut r = Recording::new();
@@ -5510,7 +5604,7 @@ mod tests {
         push_buffer_barrier(&mut r, &closed);
         r.push(compute(2));
         push_compute_indirect(&mut r, Writer::Barrier);
-        r.set_dispatch_tables(vec![(dispatch, vec![table])]);
+        r.set_dispatch_tables(vec![(dispatch, reads)]);
         r
     }
 
@@ -5521,7 +5615,7 @@ mod tests {
             form,
             writes,
             view_heap: false,
-            write_slots: u8::MAX,
+            write_slots: crate::list::ALL_WRITE_SLOTS,
             depth_assumed: false,
             past_bound_zero: false,
         })
@@ -5611,13 +5705,7 @@ mod tests {
             stop_answers: vec![true],
             ..making([3, 1, 1])
         };
-        let writer = Command::ComputePipeline(super::super::ComputePipeline {
-            write_slots: 1 << STORE_SLOT,
-            ..match named_writer(ComputeForm::Waves) {
-                Command::ComputePipeline(pipeline) => pipeline,
-                _ => unreachable!("a compute pipeline"),
-            }
-        });
+        let writer = slots_writer([(0, 1 << STORE_SLOT)]);
         // A title-written descriptor in `title_slot`, a writable record
         // over the other buffer in the store slot and one over the
         // argument's buffer in slot 0.
@@ -5630,19 +5718,90 @@ mod tests {
         };
         // Outside the store slot: only what the store slot names is stale,
         // and the argument is read.
-        let r = written_through_read(writer, read(TITLE_SLOT), 1);
+        let r = written_through_read(writer, vec![read(TITLE_SLOT)], 1);
         let mut host = stopping();
         let executed = replay(&[&r], &mut host);
         assert_eq!(host.reads, [(COMPUTE_AT, true)]);
         assert_eq!(executed.dispatches_made, 2);
         assert_eq!(host.staled, [(OTHER_BUFFER, Some(1), STOPPED_NAMED)]);
         // In the store slot: not known, so every open buffer.
-        let r = written_through_read(writer, read(STORE_SLOT), 1);
+        let r = written_through_read(writer, vec![read(STORE_SLOT)], 1);
         let mut host = stopping();
         let executed = replay(&[&r], &mut host);
         let stale = Unresolved::ComputeIndirectStale;
         assert_eq!(executed.dispatches_refused.of(stale), 1);
         let both = [COMPUTE_BUFFER, OTHER_BUFFER].map(|b| (b, Some(1), STOPPED_UNKNOWN));
+        assert_eq!(host.staled, both);
+    }
+
+    /// A bind of program 1 made, whose writes its tables name, with
+    /// `masks` its write slots (a table's index and its mask) and none
+    /// elsewhere.
+    fn slots_writer(masks: impl IntoIterator<Item = (usize, u8)>) -> Command {
+        let mut write_slots = WriteSlots::default();
+        for (index, mask) in masks {
+            write_slots[index] = mask;
+        }
+        Command::ComputePipeline(super::super::ComputePipeline {
+            write_slots,
+            ..match named_writer(ComputeForm::Waves) {
+                Command::ComputePipeline(pipeline) => pipeline,
+                _ => unreachable!("a compute pipeline"),
+            }
+        })
+    }
+
+    #[test]
+    fn a_stopped_dispatch_tests_and_names_each_table_by_its_own_write_slots() {
+        const SLOT: u8 = 1;
+        let stopping = || Fake {
+            stop_answers: vec![true],
+            ..making([3, 1, 1])
+        };
+        // It stores through slot 1 of table 1 only.
+        let writer = slots_writer([(1, 1 << SLOT)]);
+        // Table `index`'s read: slot 1 holds a title-written descriptor
+        // when `title`, else a writable record over `buffer`.
+        let read = |index: u32, title: bool, buffer| super::super::table::TableRead {
+            index,
+            handle: 0xabc0 + u64::from(index) * 0x100,
+            descriptors: Some(Vec::new()),
+            unknown_slots: if title { 1 << SLOT } else { 0 },
+            slot_writes: if title {
+                Vec::new()
+            } else {
+                vec![(SLOT, buffer)]
+            },
+        };
+        // A title-written descriptor in table 0's slot 1, or a writable
+        // record over the argument's buffer there: neither is table 1's,
+        // so only what table 1's slot 1 names is stale, and the argument
+        // is read. One mask over both tables found table 0's slot unknown.
+        for title in [true, false] {
+            let reads = vec![read(0, title, COMPUTE_BUFFER), read(1, false, OTHER_BUFFER)];
+            let r = written_through_read(writer, reads, 2);
+            let mut host = stopping();
+            let executed = replay(&[&r], &mut host);
+            assert_eq!(host.reads, [(COMPUTE_AT, true)], "{title}");
+            assert_eq!(executed.dispatches_made, 2, "{title}");
+            assert_eq!(host.staled, [(OTHER_BUFFER, Some(1), STOPPED_NAMED)]);
+        }
+        // The title-written descriptor in table 1's slot 1: not known, so
+        // every open buffer.
+        let reads = vec![read(0, false, COMPUTE_BUFFER), read(1, true, OTHER_BUFFER)];
+        let r = written_through_read(writer, reads, 2);
+        let mut host = stopping();
+        let executed = replay(&[&r], &mut host);
+        let stale = Unresolved::ComputeIndirectStale;
+        assert_eq!(executed.dispatches_refused.of(stale), 1);
+        let both = [COMPUTE_BUFFER, OTHER_BUFFER].map(|b| (b, Some(1), STOPPED_UNKNOWN));
+        assert_eq!(host.staled, both);
+        // Table 1 not bound, table 0 read whole: its store goes through
+        // nothing a host read names, so not known, every open buffer.
+        let r = written_through_read(writer, vec![read(0, false, OTHER_BUFFER)], 1);
+        let mut host = stopping();
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(executed.dispatches_refused.of(stale), 1);
         assert_eq!(host.staled, both);
     }
 
@@ -5701,7 +5860,7 @@ mod tests {
             form: ComputeForm::Undescribed,
             writes: ProgramWrites::Named,
             view_heap: true,
-            write_slots: u8::MAX,
+            write_slots: crate::list::ALL_WRITE_SLOTS,
             depth_assumed: false,
             past_bound_zero: false,
         }));
@@ -5824,7 +5983,7 @@ mod tests {
             form: ComputeForm::GroupShared,
             writes: ProgramWrites::PartlyUnknown,
             view_heap: true,
-            write_slots: 0,
+            write_slots: Default::default(),
             depth_assumed: false,
             past_bound_zero: false,
         });

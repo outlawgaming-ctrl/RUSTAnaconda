@@ -63,13 +63,14 @@ use anaconda_memory::list::barrier::{
     TEXTURE_GROUP,
 };
 use anaconda_memory::list::indirect::{
-    FirstStalings, FirstUnknownWriters, StaledBy, WrittenCounts,
+    FirstStalings, FirstUnknownWriters, StaledBy, Staler, WrittenCounts,
 };
 use anaconda_memory::list::replay::{
-    passed_log_mark, refuse_all, replay, ArgumentRead, Barrier, Bindings, Clear, ComputeDispatch,
-    DepthStencilClear, Dispatch, Draw, Executed, FirstDispatches, FirstMeshIndirects, Frame, Host,
-    IndirectKind, Made, MeshDraw, MeshIndirectRefused, Stale, Tally, Unresolved, MARKED_DISPATCHES,
-    MARKED_REFUSED, MARKED_SLOTS, STATE_REFUSED, VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
+    mesh_stale_said, passed_log_mark, refuse_all, replay, ArgumentRead, Barrier, Bindings, Clear,
+    ComputeDispatch, DepthStencilClear, Dispatch, Draw, Executed, FirstDispatches,
+    FirstMeshIndirects, Frame, Host, IndirectKind, Made, MeshDraw, MeshIndirectRefused, Stale,
+    Tally, Unresolved, MARKED_DISPATCHES, MARKED_REFUSED, MARKED_SLOTS, MESH_STALE_BY,
+    STATE_REFUSED, VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::resolve::{differing_texels, probe_points, texels_line, PROBE_POINTS};
 use anaconda_memory::list::target::Target;
@@ -629,8 +630,16 @@ fn log_refused_totals(what: &str, refused: &Tally, marked: Option<&[AtomicU64; M
         .filter(|&(_, n)| n != 0)
         .map(|(slot, n)| format!("{slot} {n}"))
         .collect();
+    let mesh_stale = if what == "draws" {
+        format!(
+            "; MeshIndirectStale by first staler: {}",
+            mesh_stale_said(&MESH_STALE_BY)
+        )
+    } else {
+        String::new()
+    };
     eprintln!(
-        "[graphics] replay: {what} refused so far {}: {}; State by kind: {}; Marked by list slot: {}",
+        "[graphics] replay: {what} refused so far {}: {}; State by kind: {}; Marked by list slot: {}{mesh_stale}",
         refused.total(),
         reasons.join(", "),
         state.join(", "),
@@ -691,6 +700,9 @@ pub struct Replayer {
     list_splits: u64,
     /// How many times each buffer was logged as left stale.
     stalings_logged: FirstStalings,
+    /// The first stalers each mesh arguments buffer was logged refused
+    /// stale by.
+    mesh_stalers_logged: FirstStalings,
     /// The writers of unknown writes logged as staling every open buffer.
     unknown_writers_logged: FirstUnknownWriters,
     /// The waits for each execute's host list to run, so far in the run.
@@ -742,6 +754,7 @@ impl Replayer {
             empty_logged: BTreeSet::new(),
             list_splits: 0,
             stalings_logged: FirstStalings::default(),
+            mesh_stalers_logged: FirstStalings::default(),
             unknown_writers_logged: FirstUnknownWriters::default(),
             gpu_waits: GpuWaits::default(),
             pending: None,
@@ -798,6 +811,7 @@ impl Replayer {
             indirect_refused: &mut self.indirect_refused,
             empty_logged: &mut self.empty_logged,
             stalings_logged: &mut self.stalings_logged,
+            mesh_stalers_logged: &mut self.mesh_stalers_logged,
             unknown_writers_logged: &mut self.unknown_writers_logged,
             submitted: None,
             unwaited: Vec::new(),
@@ -1261,6 +1275,9 @@ struct Recorder<'a> {
     /// How many times each buffer was logged as left stale, across the
     /// replayer's executes.
     stalings_logged: &'a mut FirstStalings,
+    /// The first stalers each mesh arguments buffer was logged refused
+    /// stale by, across the replayer's executes.
+    mesh_stalers_logged: &'a mut FirstStalings,
     /// The writers of unknown writes logged as staling every open buffer,
     /// across the replayer's executes.
     unknown_writers_logged: &'a mut FirstUnknownWriters,
@@ -1629,6 +1646,21 @@ impl Host for Recorder<'_> {
     /// ([`log_staling`]).
     fn staled(&mut self, buffer: u64, program: Option<usize>, by: StaledBy) {
         log_staling(self.stalings_logged, buffer, program, by);
+    }
+
+    /// Logs each mesh arguments buffer's first distinct first stalers
+    /// ([`FirstStalings`]): what to serve first so its draws are made,
+    /// refusals of unknown writes among them (docs/shader-draw-form.md
+    /// §12.4 step 34). A staler not kept is counted `not kept` in the
+    /// totals line, not logged.
+    fn mesh_indirect_stale(&mut self, buffer: u64, staler: Option<Staler>) {
+        let Some((program, by)) = staler else {
+            return;
+        };
+        if self.mesh_stalers_logged.take(buffer, (program, by)) {
+            let program = program.map_or("none".to_string(), |p| p.to_string());
+            eprintln!("[graphics] replay: mesh arguments at {buffer:#x} refused stale, first staled by program {program} ({by})");
+        }
     }
 
     /// Logs each writer of unknown writes once, as staling every open

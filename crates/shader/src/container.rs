@@ -1317,30 +1317,114 @@ pub fn compute_launch_line(container: &[u8]) -> String {
 
 /// What the compute program `container`'s code says of a refused
 /// dispatch's writes ([`compute_writes`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ComputeWrites {
-    /// The slots a dispatch writes through, a bit for each, when it holds
-    /// writes only through descriptors in the first bytes read of its
-    /// root tables and of the view heap: its
-    /// launch rows are read and taken, each a table's, root constants' or
-    /// the view heap's base (a root view's writes are in no table; a row
-    /// kind whose contents are not known may reach anything), and every
-    /// write its survey reaches goes through a V# loaded whole off a
-    /// table's or the heap's SGPR at a fixed offset within those bytes
-    /// that starts a slot (`provenance::writes_within_tables`); `None`
-    /// when not. One mask serves every table and the heap. The slots the
-    /// rows name
-    /// bound nothing: a program loads at its own offsets from the table's
-    /// address. What it may write is then named by the writable views the
-    /// queue reads in those slots of its tables (docs/shader-draw-form.md
-    /// §12.4 steps 18 and 33) and of the heap's first records (step 21).
-    /// A V# loaded off the heap at an offset the program computes is not
-    /// followed, so such a program's writes stay not known.
-    pub slots: Option<u8>,
+    /// The slots a dispatch writes through, one mask a table
+    /// ([`sgprs::WriteSlots`]: by root parameter, then the view heap's),
+    /// when it holds writes only through descriptors in the first bytes
+    /// read of its root tables and of the view heap: its launch rows are
+    /// read and taken, each a table's, root constants' or the view heap's
+    /// base (a root view's writes are in no table; a row kind whose
+    /// contents are not known may reach anything), and every write its
+    /// survey reaches goes through a V# loaded whole off a table's or the
+    /// heap's SGPR at a fixed offset within those bytes that starts a slot
+    /// (`provenance::writes_within_tables`). Two rows of one parameter
+    /// share its mask. The slots the rows name bound nothing: a program
+    /// loads at its own offsets from the table's address. What it may
+    /// write is then named by the writable views the queue reads in those
+    /// slots of each table (docs/shader-draw-form.md §12.4 steps 18, 33
+    /// and 34) and of the heap's first records (step 21). Why not
+    /// otherwise: a V# loaded off the heap at an offset the program
+    /// computes is not followed, so such a program's writes stay not
+    /// known.
+    pub slots: Result<sgprs::WriteSlots, WritesUnknown>,
     /// Whether its launch names the view heap's base
     /// (`SourceKind::ViewHeap`, §12.4 step 21). A dispatch of a program
     /// whose rows cannot be read is refused before its launch is filled.
     pub view_heap: bool,
+}
+
+impl fmt::Display for ComputeWrites {
+    /// `write slots {table 1: 0x3, heap: 0x1}`, each table a store goes
+    /// through, or `write slots not known: ` and why.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let slots = match &self.slots {
+            Ok(slots) => slots,
+            Err(why) => return write!(f, "write slots not known: {why}"),
+        };
+        let said: Vec<_> = slots
+            .iter()
+            .enumerate()
+            .filter(|&(_, &mask)| mask != 0)
+            .map(|(index, mask)| match index {
+                sgprs::WRITE_SLOTS_HEAP => format!("heap: {mask:#x}"),
+                _ => format!("table {index}: {mask:#x}"),
+            })
+            .collect();
+        write!(f, "write slots {{{}}}", said.join(", "))
+    }
+}
+
+/// Why a compute program's write slots are not known ([`ComputeWrites`]):
+/// its launch's reasons, then its code's
+/// (`provenance::writes_within_tables`). Each says, in a run's log, which
+/// gate keeps the program's writes unknown (docs/shader-draw-form.md
+/// §12.4 step 34).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WritesUnknown {
+    /// Its container or its launch rows were not read or not taken.
+    NotRead,
+    /// A row is a root view's: its writes are in no table.
+    RootView,
+    /// A row of this kind, whose contents are not known.
+    RowKind(u8),
+    /// A store goes through the table of this root parameter, past
+    /// [`sgprs::WRITE_SLOT_TABLES`].
+    ParameterPast(u8),
+    /// An instruction it reaches was not decoded.
+    NotDecoded,
+    /// A jump or call to a register, or a path behind a call with no
+    /// callee linked.
+    NotFollowed,
+    /// A flat, global or scalar write.
+    MemoryWrite,
+    /// A buffer store through a descriptor not loaded whole off a table or
+    /// the heap at a fixed offset.
+    NotOffATable,
+    /// A buffer store through a descriptor at this byte offset in its
+    /// table, which starts no slot.
+    NoSlot(u64),
+    /// A buffer store through a descriptor at this byte offset in its
+    /// table, past the bytes the queue reads: how many descriptors a read
+    /// would need.
+    PastRead(u64),
+}
+
+impl fmt::Display for WritesUnknown {
+    /// Without a comma, so a run's log counts them by one grep.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotRead => write!(f, "launch rows not read"),
+            Self::RootView => write!(f, "a root view row"),
+            Self::RowKind(kind) => write!(f, "a row of kind {kind} not known"),
+            Self::ParameterPast(parameter) => {
+                write!(f, "a store through the table of parameter {parameter}")
+            }
+            Self::NotDecoded => write!(f, "an instruction not decoded"),
+            Self::NotFollowed => write!(f, "a jump or call not followed"),
+            Self::MemoryWrite => write!(f, "a flat or global or scalar write"),
+            Self::NotOffATable => {
+                write!(
+                    f,
+                    "a store through a descriptor not loaded whole off a table"
+                )
+            }
+            Self::NoSlot(offset) => write!(f, "a store at offset {offset:#x} that starts no slot"),
+            Self::PastRead(offset) => {
+                write!(f, "a store at offset {offset:#x} past the bytes read")
+            }
+        }
+    }
 }
 
 /// What the compute program `container`'s code says of its writes, when
@@ -1348,32 +1432,60 @@ pub struct ComputeWrites {
 /// ([`ComputeWrites`]). Neither is so when the container or its rows
 /// cannot be read.
 pub fn compute_writes(container: &[u8], read_bytes: u64) -> ComputeWrites {
+    let not_read = ComputeWrites {
+        slots: Err(WritesUnknown::NotRead),
+        view_heap: false,
+    };
     let Ok(shader) = read(container) else {
-        return ComputeWrites::default();
+        return not_read;
     };
     let Ok(map) = shader.evidence.compute_launch_sgprs() else {
-        return ComputeWrites::default();
+        return not_read;
     };
     let view_heap = map.sources.iter().any(|s| s.kind == SourceKind::ViewHeap);
-    let mut tables = std::collections::BTreeSet::new();
-    for source in &map.sources {
-        match source.kind {
-            SourceKind::Table { .. } | SourceKind::ViewHeap => {
-                tables.insert(usize::from(source.first))
-            }
-            SourceKind::Constants { .. } => continue,
-            SourceKind::View { .. } | SourceKind::Unknown { .. } => {
-                return ComputeWrites {
-                    slots: None,
-                    view_heap,
-                }
-            }
-        };
-    }
-    let mut emitter = crate::emit::Emitter::surveying(&shader.program);
-    let cases = crate::emit::reach(&mut emitter);
-    let slots = crate::provenance::writes_within_tables(&cases, &tables, read_bytes);
+    let slots = write_slots(&shader.program, &map, read_bytes);
     ComputeWrites { slots, view_heap }
+}
+
+/// [`ComputeWrites::slots`] of `program`, launched as `map` says, when
+/// the queue reads `read_bytes` of each table: each table SGPR's mask
+/// (`provenance::writes_within_tables`) put at its row's root parameter,
+/// or the heap's index.
+fn write_slots(
+    program: &[u32],
+    map: &StageMap,
+    read_bytes: u64,
+) -> Result<sgprs::WriteSlots, WritesUnknown> {
+    // Each table SGPR's root parameter, `None` for the view heap's.
+    let mut parameters = std::collections::BTreeMap::new();
+    for source in &map.sources {
+        let parameter = match source.kind {
+            SourceKind::Table { parameter } => Some(parameter),
+            SourceKind::ViewHeap => None,
+            SourceKind::Constants { .. } => continue,
+            SourceKind::View { .. } => return Err(WritesUnknown::RootView),
+            SourceKind::Unknown { kind } => return Err(WritesUnknown::RowKind(kind)),
+        };
+        parameters.insert(usize::from(source.first), parameter);
+    }
+    let tables = parameters.keys().copied().collect();
+    let mut emitter = crate::emit::Emitter::surveying(program);
+    let cases = crate::emit::reach(&mut emitter);
+    let masks = crate::provenance::writes_within_tables(&cases, &tables, read_bytes)?;
+    let mut slots = sgprs::WriteSlots::default();
+    for (sgpr, mask) in masks.into_iter().filter(|&(_, mask)| mask != 0) {
+        let index = match parameters.get(&sgpr).copied() {
+            Some(None) => sgprs::WRITE_SLOTS_HEAP,
+            Some(Some(parameter)) if usize::from(parameter) < sgprs::WRITE_SLOT_TABLES => {
+                usize::from(parameter)
+            }
+            Some(Some(parameter)) => return Err(WritesUnknown::ParameterPast(parameter)),
+            // The pass gives a mask only for an SGPR it was given.
+            None => return Err(WritesUnknown::NotOffATable),
+        };
+        slots[index] |= mask;
+    }
+    Ok(slots)
 }
 
 /// A compute program's `container`'s user-SGPR table rows, raw, for a

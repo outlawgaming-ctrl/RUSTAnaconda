@@ -4,7 +4,9 @@
 use super::*;
 use crate::lower;
 use anaconda_pipeline::dxbc::{CONTAINER_SIZE_AT, PART_COUNT_AT, PART_HEADER};
-use anaconda_pipeline::launch::{LaunchRefusal, Source, SourceKind, StageMap};
+use anaconda_pipeline::launch::{
+    LaunchRefusal, Source, SourceKind, StageMap, WriteSlots, WRITE_SLOTS_HEAP,
+};
 use anaconda_rdna::decode;
 
 /// `s_nop 0`.
@@ -1656,6 +1658,13 @@ fn a_compute_program_of_a_partial_wave_a_group_gets_its_entry() {
     }
 }
 
+/// Write slots with `mask` at `index` alone.
+fn only(index: usize, mask: u8) -> Result<WriteSlots, WritesUnknown> {
+    let mut slots = WriteSlots::default();
+    slots[index] = mask;
+    Ok(slots)
+}
+
 #[test]
 fn a_program_s_write_slots_are_named_only_when_each_write_goes_through_a_table_slot_read() {
     const READ: u64 = 0x100;
@@ -1671,49 +1680,169 @@ fn a_program_s_write_slots_are_named_only_when_each_write_goes_through_a_table_s
     let table = [3, 0, 1, 0, 4];
     let rows = [table, [0, 0, 1, 0, 0x105]];
     let store_at = |offset| [&table_v_sharp(offset)[..], &STORE_S8].concat();
-    assert_eq!(slots(&[], 6, &rows), Some(0), "no write");
-    assert_eq!(slots(&[], 4, &[]), Some(0), "no rows: no table");
-    assert_eq!(slots(&store_at(0x20), 6, &rows), Some(1 << 1));
-    assert_eq!(slots(&store_at(0x80), 6, &rows), Some(1 << 4));
+    assert_eq!(slots(&[], 6, &rows), only(0, 0), "no write");
+    assert_eq!(slots(&[], 4, &[]), only(0, 0), "no rows: no table");
+    assert_eq!(slots(&store_at(0x20), 6, &rows), only(0, 1 << 1));
+    assert_eq!(slots(&store_at(0x80), 6, &rows), only(0, 1 << 4));
     assert_eq!(
         slots(&store_at(0xe0), 6, &rows),
-        Some(1 << 7),
+        only(0, 1 << 7),
         "the last slot read"
     );
     // Two stores: the union of their slots.
     let both = [store_at(0x20), store_at(0x80)].concat();
-    assert_eq!(slots(&both, 6, &rows), Some(1 << 1 | 1 << 4));
-    // A V# that starts no slot is not a host record's.
-    assert_eq!(slots(&store_at(0x10), 6, &rows), None);
-    assert_eq!(slots(&store_at(0xf0), 6, &rows), None);
-    assert_eq!(slots(&[both, store_at(0x10)].concat(), 6, &rows), None);
+    assert_eq!(slots(&both, 6, &rows), only(0, 1 << 1 | 1 << 4));
+    // A V# that starts no slot is not a host record's: the offset is said.
+    assert_eq!(
+        slots(&store_at(0x10), 6, &rows),
+        Err(WritesUnknown::NoSlot(0x10))
+    );
+    assert_eq!(
+        slots(&store_at(0xf0), 6, &rows),
+        Err(WritesUnknown::NoSlot(0xf0))
+    );
+    assert_eq!(
+        slots(&[both, store_at(0x10)].concat(), 6, &rows),
+        Err(WritesUnknown::NoSlot(0x10))
+    );
     // The rows name slot 0 only, but the program loads past those read.
-    assert_eq!(slots(&store_at(0x100), 6, &rows), None);
+    assert_eq!(
+        slots(&store_at(0x100), 6, &rows),
+        Err(WritesUnknown::PastRead(0x100))
+    );
     // A read long enough for it, but its slot is past the mask's bits.
     let past = [&store_at(0x100)[..], &[ENDPGM]].concat();
     let past = compute_container_with_rows(&past, 6, &rows);
-    assert_eq!(compute_writes(&past, 2 * READ).slots, None, "slot 8");
-    assert_eq!(slots(&STORE_S0, 6, &rows), None, "a V# not from a table");
+    assert_eq!(
+        compute_writes(&past, 2 * READ).slots,
+        Err(WritesUnknown::PastRead(0x100)),
+        "slot 8"
+    );
+    assert_eq!(
+        slots(&STORE_S0, 6, &rows),
+        Err(WritesUnknown::NotOffATable),
+        "a V# not from a table"
+    );
     // A V# loaded off s0, which no table row fills.
     let off_s0 = [0xf408_0200, 0xfa00_0020];
-    assert_eq!(slots(&[&off_s0[..], &STORE_S8].concat(), 6, &rows), None);
+    assert_eq!(
+        slots(&[&off_s0[..], &STORE_S8].concat(), 6, &rows),
+        Err(WritesUnknown::NotOffATable)
+    );
     assert_eq!(
         slots(&GLOBAL_STORE, 6, &rows),
-        None,
+        Err(WritesUnknown::MemoryWrite),
         "a write to an address"
+    );
+    // `s_setpc_b64 s[0:1]`: a jump to a register.
+    assert_eq!(
+        slots(&[0xbe80_2000], 6, &rows),
+        Err(WritesUnknown::NotFollowed)
+    );
+    assert_eq!(
+        slots(&[0xffff_ffff], 6, &rows),
+        Err(WritesUnknown::NotDecoded)
     );
     // A root view: its writes are in no table.
     let view = [1, 0, 2, 0, 0x105];
-    assert_eq!(slots(&[], 7, &[table, view]), None);
+    assert_eq!(slots(&[], 7, &[table, view]), Err(WritesUnknown::RootView));
     // A row kind not known may reach anything.
-    assert_eq!(slots(&[], 6, &[table, [6, 0, 1, 0, 5]]), None);
+    assert_eq!(
+        slots(&[], 6, &[table, [6, 0, 1, 0, 5]]),
+        Err(WritesUnknown::RowKind(6))
+    );
     // Rows not taken, or no container.
     assert_eq!(
         slots(&[], 4, &[table, [0, 0, 1, 0, 0x105]]),
-        None,
+        Err(WritesUnknown::NotRead),
         "past the SGPRs"
     );
-    assert_eq!(compute_writes(b"DXBC", READ).slots, None);
+    assert_eq!(
+        compute_writes(b"DXBC", READ).slots,
+        Err(WritesUnknown::NotRead)
+    );
+}
+
+#[test]
+fn a_program_s_write_slots_are_kept_for_each_table_by_its_root_parameter() {
+    const READ: u64 = 0x100;
+    // The table of parameter 0 at s4, a constant at s5, the table of
+    // parameter `second` at s6.
+    let slots = |program: &[u32], second: u32| {
+        let rows = [
+            [3, 0, 1, 0, 4],
+            [0, 0, 1, 0, 0x105],
+            [3, 0, 1, 0, second << 8 | 6],
+        ];
+        let program = [program, &[ENDPGM]].concat();
+        compute_writes(&compute_container_with_rows(&program, 7, &rows), READ).slots
+    };
+    let first = [&table_v_sharp(0x20)[..], &STORE_S8].concat();
+    let second = [&s6_v_sharp(0x80)[..], &STORE_S8].concat();
+    let both = [&first[..], &second].concat();
+    // Slot 1 of one table and slot 4 of the other: a mask each, one bit
+    // each, not their union in both.
+    let mut want = WriteSlots::default();
+    want[0] = 1 << 1;
+    want[4] = 1 << 4;
+    assert_eq!(slots(&both, 4), Ok(want));
+    // A table no store goes through has a mask of 0.
+    assert_eq!(slots(&first, 4), only(0, 1 << 1));
+    assert_eq!(slots(&second, 4), only(4, 1 << 4));
+    assert_eq!(slots(&[], 4), only(0, 0), "no store: every mask 0");
+    // Two rows of one parameter share its mask.
+    assert_eq!(slots(&both, 0), only(0, 1 << 1 | 1 << 4));
+    // The last parameter kept, then one past it: a store through it is
+    // not known; one that stores only elsewhere is.
+    assert_eq!(slots(&second, 6), only(6, 1 << 4));
+    assert_eq!(slots(&second, 7), Err(WritesUnknown::ParameterPast(7)));
+    assert_eq!(slots(&first, 7), only(0, 1 << 1));
+}
+
+#[test]
+fn write_slots_said_name_each_table_or_why_they_are_not_known() {
+    let said = |slots| {
+        ComputeWrites {
+            slots,
+            view_heap: false,
+        }
+        .to_string()
+    };
+    let mut slots = WriteSlots::default();
+    slots[1] = 0x3;
+    slots[WRITE_SLOTS_HEAP] = 0x1;
+    assert_eq!(said(Ok(slots)), "write slots {table 1: 0x3, heap: 0x1}");
+    assert_eq!(said(Ok(WriteSlots::default())), "write slots {}");
+    for (why, text) in [
+        (WritesUnknown::NotRead, "launch rows not read"),
+        (WritesUnknown::RootView, "a root view row"),
+        (WritesUnknown::RowKind(6), "a row of kind 6 not known"),
+        (
+            WritesUnknown::ParameterPast(7),
+            "a store through the table of parameter 7",
+        ),
+        (WritesUnknown::NotDecoded, "an instruction not decoded"),
+        (WritesUnknown::NotFollowed, "a jump or call not followed"),
+        (
+            WritesUnknown::MemoryWrite,
+            "a flat or global or scalar write",
+        ),
+        (
+            WritesUnknown::NotOffATable,
+            "a store through a descriptor not loaded whole off a table",
+        ),
+        (
+            WritesUnknown::NoSlot(0x10),
+            "a store at offset 0x10 that starts no slot",
+        ),
+        (
+            WritesUnknown::PastRead(0x100),
+            "a store at offset 0x100 past the bytes read",
+        ),
+    ] {
+        assert_eq!(said(Err(why)), format!("write slots not known: {text}"));
+        assert!(!text.contains(','), "one grep counts it: {text}");
+    }
 }
 
 #[test]
@@ -1726,22 +1855,35 @@ fn a_view_heap_program_s_write_slots_are_named_only_through_heap_records_read() 
     let slots = |program: &[u32]| compute_writes(&container(program), READ).slots;
     let store_off_heap = |offset| [&s6_v_sharp(offset)[..], &STORE_S8].concat();
     assert!(compute_writes(&container(&[]), READ).view_heap);
-    assert_eq!(slots(&[]), Some(0), "no write");
-    assert_eq!(slots(&store_off_heap(0x40)), Some(1 << 2), "a heap record");
+    assert_eq!(slots(&[]), only(0, 0), "no write");
+    assert_eq!(
+        slots(&store_off_heap(0x40)),
+        only(WRITE_SLOTS_HEAP, 1 << 2),
+        "a heap record"
+    );
     assert_eq!(
         slots(&store_off_heap(0xe0)),
-        Some(1 << 7),
+        only(WRITE_SLOTS_HEAP, 1 << 7),
         "the last heap record read"
     );
     // A record past those the queue reads is not known.
-    assert_eq!(slots(&store_off_heap(0x100)), None);
-    // Through the table at s4 as well: one mask for both.
+    assert_eq!(
+        slots(&store_off_heap(0x100)),
+        Err(WritesUnknown::PastRead(0x100))
+    );
+    // Through the table at s4 as well: a mask each.
     let both = [&table_v_sharp(0x20)[..], &STORE_S8, &store_off_heap(0x40)].concat();
-    assert_eq!(slots(&both), Some(1 << 1 | 1 << 2));
+    let mut want = WriteSlots::default();
+    want[0] = 1 << 1;
+    want[WRITE_SLOTS_HEAP] = 1 << 2;
+    assert_eq!(slots(&both), Ok(want));
     // Without the heap row s6 holds nothing a read names.
     let unheaped = [&store_off_heap(0x40)[..], &[ENDPGM]].concat();
     let unheaped = compute_container_with_rows(&unheaped, 7, &rows[..2]);
-    assert_eq!(compute_writes(&unheaped, READ).slots, None);
+    assert_eq!(
+        compute_writes(&unheaped, READ).slots,
+        Err(WritesUnknown::NotOffATable)
+    );
     // A program with no view heap row, or no container, names none.
     assert!(!compute_writes(&unheaped, READ).view_heap);
     assert!(!compute_writes(b"DXBC", READ).view_heap);

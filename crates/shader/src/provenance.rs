@@ -42,6 +42,7 @@
 //!   `Unknown`, and what is found there is counted as an assumed return,
 //!   as the survey counts it.
 
+use crate::container::WritesUnknown;
 use crate::emit::{Behind, Reached};
 use crate::sample::{DESCRIPTOR_NOT_TRACED, SAMPLER_SOURCE, S_DWORDS, T_DWORDS};
 use crate::survey::{count, loads, tallied, Tally};
@@ -939,20 +940,21 @@ fn writes_memory(name: &str) -> bool {
     name.contains("store") || name.contains("atomic")
 }
 
-/// The program's write slots, when every write to memory that `cases` (a
-/// survey's) can reach goes through a buffer descriptor loaded whole off
-/// one of the launch SGPRs `tables` (each a descriptor table's address),
-/// at a static offset that starts a slot and ends within the table's
-/// first `reach` bytes (docs/shader-draw-form.md §12.4 steps 18 and 33):
-/// a mask with bit `offset / TABLE_SLOT_BYTES` set for each, one mask for
-/// every table, `Some(0)` for a program that writes no buffer. Then what
-/// the program may write is named by those slots. A host's record starts
-/// its slot, so a descriptor loaded at any other offset is not one.
-/// `None` for anything the pass cannot follow: an instruction not
-/// decoded, a jump or call to a register, a path behind a call with no
-/// callee linked, a flat, global or scalar write, a buffer write through
-/// any other descriptor, or one at an offset that starts no slot or whose
-/// slot is past the mask's bits.
+/// The program's write slots by table, when every write to memory that
+/// `cases` (a survey's) can reach goes through a buffer descriptor loaded
+/// whole off one of the launch SGPRs `tables` (each a descriptor table's
+/// address), at a static offset that starts a slot and ends within the
+/// table's first `reach` bytes (docs/shader-draw-form.md §12.4 steps 18,
+/// 33 and 34): for each SGPR of `tables`, a mask with bit
+/// `offset / TABLE_SLOT_BYTES` set for each store through that table, 0
+/// for a table no store goes through. Then what the program may write is
+/// named by those slots of those tables only. A host's record starts its
+/// slot, so a descriptor loaded at any other offset is not one. Why not,
+/// for anything the pass cannot follow: an instruction not decoded, a
+/// jump or call to a register or a path behind a call with no callee
+/// linked, a flat, global or scalar write, a buffer write through any
+/// other descriptor, or one at an offset that starts no slot or whose
+/// slot is past those read.
 // shortcut: image writes (MIMG) are taken to write no buffer; a buffer
 // aliased as an image would be missed. Upgrade when an image UAV over
 // title buffer memory is served.
@@ -960,40 +962,52 @@ pub(crate) fn writes_within_tables(
     cases: &BTreeMap<usize, Reached>,
     tables: &BTreeSet<usize>,
     reach: u64,
-) -> Option<u8> {
+) -> Result<BTreeMap<usize, u8>, WritesUnknown> {
     let sites = sites_of(cases);
     let states = flow(cases, &sites);
     let site_dwords = site_dwords(&sites);
-    let mut slots = 0u8;
+    let mut slots: BTreeMap<usize, u8> = tables.iter().map(|&sgpr| (sgpr, 0)).collect();
     for (at, reached) in cases {
-        let inst = reached.case.inst.as_ref()?;
+        let inst = reached
+            .case
+            .inst
+            .as_ref()
+            .ok_or(WritesUnknown::NotDecoded)?;
         let name = base_name(inst.info.name);
         let unfollowed = JUMPS.contains(&name)
             || reached.behind == Behind::Call
             || reached.case.adds() == Behind::Call;
         if unfollowed {
-            return None;
+            return Err(WritesUnknown::NotFollowed);
         }
         match inst.encoding {
             Encoding::Mubuf | Encoding::Mtbuf if writes_memory(name) => {
-                let (op, state) = inst.operand(Field::Srsrc).zip(states.get(at))?;
-                let whole = loaded_whole(cases, &site_dwords, &states, &state.read(inst, op))?;
-                let within = tables.contains(&whole.sgpr)
-                    && whole.offset % TABLE_SLOT_BYTES == 0
-                    && whole.offset + V_BYTES <= reach;
-                if !within {
-                    return None;
+                let whole = inst
+                    .operand(Field::Srsrc)
+                    .zip(states.get(at))
+                    .and_then(|(op, state)| {
+                        loaded_whole(cases, &site_dwords, &states, &state.read(inst, op))
+                    })
+                    .filter(|whole| tables.contains(&whole.sgpr))
+                    .ok_or(WritesUnknown::NotOffATable)?;
+                if whole.offset % TABLE_SLOT_BYTES != 0 {
+                    return Err(WritesUnknown::NoSlot(whole.offset));
                 }
-                let slot = u32::try_from(whole.offset / TABLE_SLOT_BYTES).ok()?;
-                slots |= 1u8.checked_shl(slot)?;
+                let past = WritesUnknown::PastRead(whole.offset);
+                if whole.offset + V_BYTES > reach {
+                    return Err(past);
+                }
+                let slot = u32::try_from(whole.offset / TABLE_SLOT_BYTES).map_err(|_| past)?;
+                let bit = 1u8.checked_shl(slot).ok_or(past)?;
+                *slots.entry(whole.sgpr).or_default() |= bit;
             }
             Encoding::Flat | Encoding::Global | Encoding::Smem if writes_memory(name) => {
-                return None
+                return Err(WritesUnknown::MemoryWrite)
             }
             _ => {}
         }
     }
-    Some(slots)
+    Ok(slots)
 }
 
 /// Runs the pass over `cases`, a survey's.

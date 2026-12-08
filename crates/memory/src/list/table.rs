@@ -585,6 +585,15 @@ impl fmt::Display for TableRead {
     }
 }
 
+/// `, tables read at the execute {...}`: each of `reads` with its
+/// descriptors' decodes and raw dwords, as a logged dispatch's line ends
+/// and a program's first made dispatch's line does
+/// (docs/shader-draw-form.md §12.4 step 34).
+pub fn tables_said(reads: &[TableRead]) -> String {
+    let said: Vec<_> = reads.iter().map(ToString::to_string).collect();
+    format!(", tables read at the execute {{{}}}", said.join("; "))
+}
+
 /// A dispatch the replayer logs, with what its list bound for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoggedDispatch {
@@ -892,6 +901,12 @@ mod tests {
         );
         let unread = TableRead::of(0, 0x10, None, &targets, true);
         assert_eq!(unread.to_string(), "0 at 0x10: unread");
+        // A line's tail: each read whole, one after another.
+        assert_eq!(
+            tables_said(&[read.clone(), unread.clone()]),
+            format!(", tables read at the execute {{{read}; {unread}}}")
+        );
+        assert_eq!(tables_said(&[]), ", tables read at the execute {}");
         // Unchecked, the same bytes decode the same, and each buffer says
         // it was not checked rather than read as one with no candidate.
         let unchecked = TableRead::of(2, 0xabc0, Some(&bytes), &targets, false);
@@ -1163,7 +1178,7 @@ mod tests {
                 form,
                 writes: crate::list::ProgramWrites::Named,
                 view_heap: false,
-                write_slots: u8::MAX,
+                write_slots: crate::list::ALL_WRITE_SLOTS,
                 depth_assumed: false,
                 past_bound_zero: false,
             })
@@ -1200,7 +1215,7 @@ mod tests {
                 form: ComputeForm::Undescribed,
                 writes,
                 view_heap,
-                write_slots: u8::MAX,
+                write_slots: crate::list::ALL_WRITE_SLOTS,
                 depth_assumed: false,
                 past_bound_zero: false,
             })
@@ -1424,7 +1439,7 @@ mod tests {
             form: ComputeForm::Waves,
             writes: crate::list::ProgramWrites::Unknown,
             view_heap: false,
-            write_slots: 0,
+            write_slots: Default::default(),
             depth_assumed: false,
             past_bound_zero: false,
         });
@@ -1466,7 +1481,7 @@ mod tests {
                 form,
                 writes: crate::list::ProgramWrites::Unknown,
                 view_heap: false,
-                write_slots: 0,
+                write_slots: Default::default(),
                 depth_assumed: false,
                 past_bound_zero: false,
             })
@@ -1511,7 +1526,7 @@ mod tests {
             form: ComputeForm::Waves,
             writes: crate::list::ProgramWrites::Unknown,
             view_heap: false,
-            write_slots: 0,
+            write_slots: Default::default(),
             depth_assumed: false,
             past_bound_zero: false,
         });
