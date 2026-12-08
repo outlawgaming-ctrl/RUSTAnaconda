@@ -944,6 +944,9 @@ const GROUP_LANES: u32 = 64;
 /// The one compute program, [`COUNTS`], numbered 0: no descriptions.
 struct Counts(ComputeProgram);
 
+/// The compute program [`Counts`] also gives program 0's entry as.
+const SAME_ENTRY: usize = 2;
+
 impl Descriptions for Counts {
     fn make(
         &self,
@@ -954,7 +957,7 @@ impl Descriptions for Counts {
     }
 
     fn compute(&self, program: usize) -> Result<ComputeProgram, String> {
-        (program == 0)
+        (program == 0 || program == SAME_ENTRY)
             .then(|| self.0.clone())
             .ok_or_else(|| format!("no compute program {program}"))
     }
@@ -982,8 +985,9 @@ fn counts() -> Counts {
 
 /// What this proves: compiled aside, a compute program's dispatches are
 /// refused as compiling until its entry is done; then its pipeline is
-/// made, by the dispatch that waited for it, and found by the next. On
-/// WARP.
+/// made, by the dispatch that waited for it, and found by the next. A
+/// second program with the same entry, asked for while it compiles, gets
+/// a pipeline from the same job. On WARP.
 #[test]
 fn compute_pipelines_compiled_aside_refuse_dispatches_until_done() {
     let _turn = turn();
@@ -995,19 +999,33 @@ fn compute_pipelines_compiled_aside_refuse_dispatches_until_done() {
     let program = counts();
     let compiling = Err(Unresolved::PipelineCompiling);
     assert_eq!(computes.compute(0, &program).map(|_| ()), compiling);
+    // Asked for while program 0's entry compiles: it shares that job.
+    let twin = computes.compute(SAME_ENTRY, &program).map(|_| ());
     let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    let made = loop {
-        match computes.compute(0, &program) {
+    let mut made_when_done = |n| loop {
+        match computes.compute(n, &program) {
             Err(Unresolved::PipelineCompiling) if std::time::Instant::now() < until => {
                 std::thread::sleep(std::time::Duration::from_millis(5))
             }
             made => break made,
         }
     };
+    let made = made_when_done(0);
     let Ok((first, _)) = made else {
         panic!("compute program 0 not made: {:?}", made.err());
     };
     assert!(first.waited);
+    // Not compiling only when the shared job was already done.
+    assert!(twin == compiling || twin == Ok(()), "{twin:?}");
+    let made = made_when_done(SAME_ENTRY);
+    let Ok((same, _)) = made else {
+        panic!("compute program {SAME_ENTRY} not made: {:?}", made.err());
+    };
+    assert_eq!(
+        same.waited,
+        twin == compiling,
+        "made by the call that found it"
+    );
     let Ok((again, _)) = computes.compute(0, &program) else {
         panic!("compute program 0 not found");
     };

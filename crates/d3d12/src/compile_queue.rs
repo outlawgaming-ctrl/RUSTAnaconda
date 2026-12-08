@@ -4,13 +4,15 @@
 //! same class and length in the order they were queued, so the order is the same every run; and how a job's
 //! answer comes back ([`Reply`]), with whether the job is over
 //! ([`JobOver`]). The queue also says how deep it is and the longest a
-//! job has waited in it, for the run's measure line. Pure logic, tested
-//! headless; the workers and their lock are in the D3D12 code.
+//! job has waited in it, for the run's measure line; and one job for
+//! every asker of the same text while it runs ([`Shared`]). Pure logic,
+//! tested headless; the workers and their lock are in the D3D12 code.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
+use std::collections::hash_map::Entry;
+use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -197,6 +199,97 @@ pub fn reply<T>() -> (Reply<T>, Receiver<T>, JobOver) {
     (reply, answered, over)
 }
 
+/// Jobs started once a text, each answer shared by every asker of that
+/// text: two compute programs with the same entry queue one compile, and
+/// one stalled job holds one worker, not two. A text is a key only while
+/// its job runs, so no text is kept after it is done; the same text asked
+/// for after that starts a new job.
+#[derive(Debug)]
+pub struct Shared<T> {
+    slots: Vec<Slot<T>>,
+    /// The slot of each text whose job runs; the key is the job's own
+    /// text, so it is not copied.
+    by_text: HashMap<Arc<str>, usize>,
+    /// The bytes of the texts in `by_text`, kept as they change.
+    text_bytes: usize,
+}
+
+/// One job: running, with where its answer comes and its text, or done.
+#[derive(Debug)]
+enum Slot<T> {
+    Waiting(Receiver<T>, Arc<str>),
+    Done(T),
+}
+
+impl<T: Clone> Shared<T> {
+    /// No jobs.
+    pub fn new() -> Shared<T> {
+        Shared {
+            slots: Vec::new(),
+            by_text: HashMap::new(),
+            text_bytes: 0,
+        }
+    }
+
+    /// The slot of `text`'s job, and whether this call started it:
+    /// `start` runs, given the text, only when no job of the same text
+    /// runs now. The text is hashed here, once, so asking for a slot's
+    /// answer neither copies nor hashes it.
+    pub fn slot(
+        &mut self,
+        text: Arc<str>,
+        start: impl FnOnce(Arc<str>) -> Receiver<T>,
+    ) -> (usize, bool) {
+        match self.by_text.entry(text) {
+            Entry::Occupied(running) => (*running.get(), false),
+            Entry::Vacant(new) => {
+                let slot = self.slots.len();
+                let text = new.key().clone();
+                self.text_bytes += text.len();
+                self.slots.push(Slot::Waiting(start(text.clone()), text));
+                new.insert(slot);
+                (slot, true)
+            }
+        }
+    }
+
+    /// The answer of the job in `slot`, a number [`slot`](Shared::slot)
+    /// gave: None while the job runs, `stopped()` once its sender is gone
+    /// unanswered. The first answer is kept for every asker, and the
+    /// text's key removed.
+    ///
+    /// # Panics
+    ///
+    /// When `slot` was never given.
+    pub fn answer(&mut self, slot: usize, stopped: impl FnOnce() -> T) -> Option<T> {
+        let answer = match &self.slots[slot] {
+            Slot::Done(answer) => return Some(answer.clone()),
+            Slot::Waiting(done, _) => match done.try_recv() {
+                Ok(answer) => answer,
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => stopped(),
+            },
+        };
+        let done = std::mem::replace(&mut self.slots[slot], Slot::Done(answer.clone()));
+        if let Slot::Waiting(_, text) = done {
+            self.by_text.remove(&text);
+            self.text_bytes -= text.len();
+        }
+        Some(answer)
+    }
+
+    /// The bytes of text held as keys now: those of the jobs running.
+    pub fn text_bytes(&self) -> usize {
+        self.text_bytes
+    }
+}
+
+impl<T: Clone> Default for Shared<T> {
+    fn default() -> Shared<T> {
+        Shared::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,5 +413,65 @@ mod tests {
         assert_eq!(queue.pop(now), None);
         assert!(queue.is_empty());
         assert_eq!(queue.longest_wait(now), Duration::ZERO);
+    }
+
+    /// A job of `text` started in `shared`, counting starts in `started`,
+    /// and the sender its answer goes on.
+    fn started(
+        shared: &mut Shared<u32>,
+        text: &str,
+        started: &mut usize,
+    ) -> (usize, bool, Option<Sender<u32>>) {
+        let mut sender = None;
+        let (slot, new) = shared.slot(text.into(), |_| {
+            *started += 1;
+            let (send, receive) = mpsc::channel();
+            sender = Some(send);
+            receive
+        });
+        (slot, new, sender)
+    }
+
+    #[test]
+    fn the_same_text_asked_twice_starts_one_job_and_shares_its_answer() {
+        let mut shared = Shared::new();
+        let mut starts = 0;
+        let (first, new, sender) = started(&mut shared, "entry", &mut starts);
+        assert!(new);
+        let (second, new, none) = started(&mut shared, "entry", &mut starts);
+        assert!(!new && none.is_none());
+        assert_eq!((first, starts), (second, 1));
+        assert_eq!(shared.text_bytes(), "entry".len());
+        assert_eq!(shared.answer(first, || 0), None, "still running");
+        sender.unwrap().send(7).unwrap();
+        assert_eq!(shared.answer(first, || 0), Some(7));
+        assert_eq!(shared.answer(second, || 0), Some(7), "every asker");
+        assert_eq!(shared.text_bytes(), 0, "a done text is not kept");
+        let (again, new, _) = started(&mut shared, "entry", &mut starts);
+        assert!(new, "done: the same text starts again");
+        assert_ne!(again, first);
+        assert_eq!(starts, 2);
+    }
+
+    #[test]
+    fn different_texts_get_different_jobs() {
+        let mut shared = Shared::new();
+        let mut starts = 0;
+        let (a, _, _) = started(&mut shared, "a", &mut starts);
+        let (b, new, _) = started(&mut shared, "bb", &mut starts);
+        assert!(new);
+        assert_ne!(a, b);
+        assert_eq!((starts, shared.text_bytes()), (2, 3));
+    }
+
+    #[test]
+    fn a_job_dropped_unanswered_gives_stopped_once_for_every_asker() {
+        let mut shared = Shared::<u32>::default();
+        let mut starts = 0;
+        let (slot, _, sender) = started(&mut shared, "entry", &mut starts);
+        drop(sender);
+        assert_eq!(shared.answer(slot, || 9), Some(9));
+        assert_eq!(shared.answer(slot, || unreachable!("kept")), Some(9));
+        assert_eq!(shared.text_bytes(), 0);
     }
 }

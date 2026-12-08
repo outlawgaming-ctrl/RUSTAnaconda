@@ -3510,11 +3510,25 @@ compute, and drawn from what the waves exported.
    own. Without DXC a large entry is compiled by FXC as before and a line
    says so at its start; nothing is skipped, so nothing is counted. A DXC
    error is the entry's refusal. A device with no shader model 6.0 is
-   logged once when the pipelines are made. Limits: entries between
+   logged once when the pipelines are made. A replay run showed why the
+   pipeline must not be made on the replay thread: the driver did not
+   finish a compute pipeline from about 2.8 MB of unoptimized DXIL in 6
+   minutes, and no frame came after the call started. So a compute entry
+   compiled aside gets its pipeline state made on the same compile
+   worker, right after its code; the replay thread only receives it. A
+   line is logged when the driver work starts for an entry DXC compiled,
+   for a draw pipeline too. A compute entry with the same text as one
+   still compiling shares its job, so one stall holds one worker, and a
+   line says so; the text is a key only while its job runs, so a later
+   one compiles again. Limits: entries between
    100 KB and 1 MiB are not measured with either compiler; the GPU speed
    of unoptimized DXIL and the driver's time to make a pipeline from it
-   (now on the "host pipeline made" line) are not measured; the pipeline
-   is still made on the replay thread; DXIL leaves an unsigned divide by
+   (now on the "host pipeline made" line) are not measured; a draw
+   pipeline, and a mesh pipeline's compute pipeline, is still made on the
+   replay thread; a driver call that never returns holds one worker for
+   the run; the in-line path (no compiles aside) still waits; whether the
+   driver holds a lock that also blocks the replay thread's own pipelines
+   is not known; DXIL leaves an unsigned divide by
    zero undefined where FXC's code gives all ones, and the prelude's
    guards rely on `||` not evaluating its right side, which HLSL 2021
    gives; the version is pinned with `-HV 2021` because a compiler whose
@@ -3536,3 +3550,9 @@ compute, and drawn from what the waves exported.
    by skipping; whether the hosted image has it is not checked). Not run
    in the game: the next run tells whether the large entry gets its
    pipeline, its compile and pipeline times, and the mesh draws made.
+   The pipeline made on the worker and the shared job: compiled and unit
+   tested here (the shared job, its answer for every asker, a stopped
+   worker, and the text freed when done; the freeing seen failing when
+   removed), clippy-clean for a Windows target; on WARP, in Windows CI
+   only, a second program with the same entry gets its pipeline; not run
+   in the game.
