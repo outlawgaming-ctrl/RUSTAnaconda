@@ -1612,8 +1612,8 @@ fn a_launch_line_of_a_long_table_is_short_and_holds_no_raw_row() {
     assert_eq!(
         line,
         "threads a group [64, 1, 1], user SGPRs 7, rows 302 (kind 0 x1, kind 3 x20, kind 4 \
-         x280, kind 5 x1), launch s4 from root table 0, s5 from root constants 1, s6 from row \
-         kind 5, group s7"
+         x280, kind 5 x1), launch s4 from root table 0, s5 from root constants 1, s6 from the \
+         view heap, group s7"
     );
     assert!(line.len() < 300, "{} bytes", line.len());
     // More than eight runs: the rest are counted.

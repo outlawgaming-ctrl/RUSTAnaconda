@@ -404,19 +404,24 @@ pub type Filled = (Vec<(u8, u32)>, Option<u64>);
 /// map names root constants the draw has none of, or fewer than it
 /// names, at that parameter; as [`Unresolved::RootTable`] when it names a
 /// descriptor table the draw has none bound at; as
-/// [`Unresolved::LaunchSgprs`] when a root view it names is not bound. A
-/// row kind not known (5 and 6) leaves its SGPR 0, assumed: what it holds
-/// is open (static 104), and refusing it refuses 88 % of shaders. A table's SGPR
+/// [`Unresolved::LaunchSgprs`] when a root view it names is not bound; as
+/// [`Unresolved::ViewHeapUnbound`] when it names the view heap's base and
+/// no view heap is bound (a draw binds none here: only a compute map
+/// names it). A row kind not known (5 and 6 of a graphics stage, 6 of a
+/// compute program) leaves its SGPR 0, assumed: what it holds is open
+/// (static 104), and refusing it refuses 88 % of shaders. A table's SGPR
 /// holds the low half of its handle: shaders read it as the low half of a
 /// 64-bit base whose high half is 0 (run 108), which a wave reads in its
 /// memory's 4 GiB window (`anaconda_wave::memory::Memory::dword`).
-// shortcut: kinds 5 and 6 are 0 until a run or a read shows what the
-// console's driver puts there (the design note launch-map.md, part C).
+// shortcut: a graphics stage's kinds 5 and 6 and a compute program's
+// kind 6 are 0 until a run or a read shows what the console's driver puts
+// there (the design note launch-map.md, part C).
 pub fn launch_sgprs(launch: &Launch, draw: &Bindings) -> Result<Filled, Unresolved> {
     let arguments = RootArguments {
         views: &draw.views,
         constants: &draw.constants,
         tables: &draw.tables,
+        view_heap: None,
     };
     filled(&launch.sources, arguments)
 }
@@ -430,7 +435,9 @@ pub fn launch_sgprs(launch: &Launch, draw: &Bindings) -> Result<Filled, Unresolv
 /// The map is read from s4 (`anaconda_pipeline::launch::compute_stage`):
 /// the title's compute programs' code reads its rows from s4, the group's
 /// number from the SGPR after the user SGPRs and the thread's in its group
-/// from v0.
+/// from v0. A kind 5 row takes the low half of the bound view heap's start
+/// (docs/shader-draw-form.md §12.4 step 20), as a table's SGPR takes its
+/// handle's.
 pub fn dispatch_sgprs(
     map: &StageMap,
     dispatch: &ComputeDispatch<'_>,
@@ -439,6 +446,7 @@ pub fn dispatch_sgprs(
         views: &BTreeMap::new(),
         constants: &dispatch.constants,
         tables: &dispatch.tables,
+        view_heap: dispatch.view_heap,
     };
     filled(&map.sources, arguments)
 }
@@ -449,6 +457,8 @@ struct RootArguments<'a> {
     views: &'a BTreeMap<u32, RootView>,
     constants: &'a BTreeMap<u32, Vec<u32>>,
     tables: &'a BTreeMap<u32, u64>,
+    /// The bound view heap's start.
+    view_heap: Option<u64>,
 }
 
 /// The values the launch SGPR runs `sources` take from `arguments`, as
@@ -482,6 +492,11 @@ fn filled(sources: &[Source], arguments: RootArguments<'_>) -> Result<Filled, Un
                     .ok_or(Unresolved::RootTable)?;
                 // The low half only: shaders pair it with a high half of 0.
                 sgprs.push((source.first, *handle as u32));
+            }
+            SourceKind::ViewHeap => {
+                let start = arguments.view_heap.ok_or(Unresolved::ViewHeapUnbound)?;
+                // The low half only, as a table's.
+                sgprs.push((source.first, start as u32));
             }
             SourceKind::Unknown { .. } => {}
         }
@@ -985,6 +1000,7 @@ mod tests {
             constants: BTreeMap::new(),
             groups: [1, 1, 1],
             tables_read: &[],
+            view_heap: None,
         };
         assert_eq!(
             dispatch_table_address(&map, &dispatch),
@@ -1410,6 +1426,7 @@ mod tests {
             constants: BTreeMap::from([(1, vec![5, 6, 7])]),
             groups: [1, 1, 1],
             tables_read: &[],
+            view_heap: None,
         };
         assert_eq!(
             dispatch_sgprs(&map(vec![table, constants]), &dispatch),
@@ -1421,6 +1438,49 @@ mod tests {
             dispatch_sgprs(&viewed, &dispatch),
             Err(Unresolved::LaunchSgprs)
         );
+    }
+
+    #[test]
+    fn a_view_heap_row_takes_the_bound_heaps_low_half_or_is_refused() {
+        let heap_row = Source {
+            first: 7,
+            kind: SourceKind::ViewHeap,
+        };
+        let map = StageMap {
+            user_sgprs: 8,
+            sources: vec![heap_row],
+        };
+        let unbound = ComputeDispatch {
+            program: 0,
+            root_signature: Some(1),
+            tables: BTreeMap::new(),
+            constants: BTreeMap::new(),
+            groups: [1, 1, 1],
+            tables_read: &[],
+            view_heap: None,
+        };
+        assert_eq!(
+            dispatch_sgprs(&map, &unbound),
+            Err(Unresolved::ViewHeapUnbound),
+            "no heap bound"
+        );
+        let heap_start = 0x3_1234_5600;
+        let bound = ComputeDispatch {
+            view_heap: Some(heap_start),
+            ..unbound
+        };
+        assert_eq!(
+            dispatch_sgprs(&map, &bound),
+            Ok((vec![(7, 0x1234_5600)], None)),
+            "the heap start's low half"
+        );
+        // A draw binds no view heap, so a launch naming one is refused.
+        let launch = Launch {
+            sources: vec![heap_row],
+            prim_mask_sgpr: 8,
+        };
+        let d = draw(Vec::new(), None);
+        assert_eq!(launch_sgprs(&launch, &d), Err(Unresolved::ViewHeapUnbound));
     }
 
     /// A plan of three inputs on slot 0: three floats at 0, four bytes at
@@ -1704,6 +1764,7 @@ mod tests {
             groups: [1, 1, 1],
             // Test memory only.
             tables_read: Box::leak(Box::new([read])),
+            view_heap: None,
         }
     }
 

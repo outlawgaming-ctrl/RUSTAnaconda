@@ -1256,9 +1256,9 @@ pub fn compute_launch_line(container: &[u8]) -> String {
 /// only through descriptors in the first `read_bytes` of its root tables:
 /// its launch rows are read and taken, each a table's or root constants'
 /// (a root view's writes are in no table; a row kind whose contents are
-/// not known, kind 5, may reach the whole view heap), and every write its
-/// survey reaches goes through a V# loaded off a table's SGPR within those
-/// bytes (`provenance::writes_within_tables`). The slots the rows name
+/// not known, and the view heap's base, may reach the whole heap), and
+/// every write its survey reaches goes through a V# loaded off a table's
+/// SGPR within those bytes (`provenance::writes_within_tables`). The slots the rows name
 /// bound nothing: a program loads at its own offsets from the table's
 /// address. What it may write is then named by the writable views the
 /// queue reads in its tables (docs/shader-draw-form.md §12.4 step 18).
@@ -1275,7 +1275,9 @@ pub fn compute_writes_named(container: &[u8], read_bytes: u64) -> bool {
         match source.kind {
             SourceKind::Table { .. } => tables.insert(usize::from(source.first)),
             SourceKind::Constants { .. } => continue,
-            SourceKind::View { .. } | SourceKind::Unknown { .. } => return false,
+            SourceKind::View { .. } | SourceKind::ViewHeap | SourceKind::Unknown { .. } => {
+                return false
+            }
         };
     }
     let mut emitter = crate::emit::Emitter::surveying(&shader.program);

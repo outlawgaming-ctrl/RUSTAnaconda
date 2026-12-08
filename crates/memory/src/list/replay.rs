@@ -286,6 +286,11 @@ pub enum Unresolved {
     /// root view, or name an SGPR not filled yet
     /// (`list::resolve::launch_sgprs`).
     LaunchSgprs,
+    /// A compute program's launch names the view heap's base (a kind 5
+    /// row) and the list binds no CBV/SRV/UAV heap (slot 32): its SGPR has
+    /// no value (`list::resolve::dispatch_sgprs`, docs/shader-draw-form.md
+    /// §12.4 step 20).
+    ViewHeapUnbound,
     /// The root view's address is in no tracked region of title memory,
     /// or its region could not be opened (logged), or holds 2^32 dwords or
     /// more; or the low half of the draw's table handle, which is all its
@@ -398,6 +403,7 @@ impl Unresolved {
         Unresolved::Barrier,
         Unresolved::TargetFormat,
         Unresolved::LaunchSgprs,
+        Unresolved::ViewHeapUnbound,
         Unresolved::Memory,
         Unresolved::VertexBuffer,
         Unresolved::LayoutChanged,
@@ -776,6 +782,10 @@ pub struct ComputeDispatch<'a> {
     /// ([`super::resolve::dispatch_buffers`]). Borrowed from the
     /// recording: most dispatches handed over are refused.
     pub tables_read: &'a [TableRead],
+    /// The start of the CBV/SRV/UAV heap the list bound (slot 32), `None`
+    /// when it bound none: what a kind 5 launch row takes
+    /// (docs/shader-draw-form.md §12.4 step 20).
+    pub view_heap: Option<u64>,
 }
 
 /// The index buffer of an indexed [`Draw`] and where its indices start.
@@ -1752,6 +1762,7 @@ fn decode_dispatch<'a>(
         constants,
         groups,
         tables_read: recording.dispatch_tables(index).unwrap_or_default(),
+        view_heap: bound.view_heap,
     })
 }
 
@@ -3782,6 +3793,7 @@ mod tests {
             constants: BTreeMap::from([(1, vec![7, 0x10])]),
             groups: [3, 1, 1],
             tables_read: &[],
+            view_heap: None,
         };
         // A host that makes none refuses it as `Compute`, and is shown it.
         let mut host = Fake::default();
