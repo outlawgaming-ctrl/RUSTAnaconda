@@ -1187,7 +1187,6 @@ fn compile_worker(jobs: &Jobs) {
     }
     let (queue, queued) = jobs;
     let _leaving = Leaving(queue);
-    below_normal_priority();
     loop {
         let (hlsl, profile, done) = {
             let mut queue = lock_queued(queue);
@@ -1202,20 +1201,6 @@ fn compile_worker(jobs: &Jobs) {
         };
         // The pipelines may be gone: nothing waits then.
         done.send(compiled(&hlsl, profile));
-    }
-}
-
-/// Runs the calling compile worker below normal priority, so the title's
-/// threads and the replay take a core before FXC does (run 227 against
-/// 228: work on the workers reached the frame rate). A refusal is logged
-/// and the worker runs on at normal priority.
-fn below_normal_priority() {
-    use windows::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-    };
-    // SAFETY: the pseudo handle of the calling thread, always valid.
-    if let Err(e) = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) } {
-        eprintln!("[graphics] a compile worker keeps normal priority: {e}");
     }
 }
 
