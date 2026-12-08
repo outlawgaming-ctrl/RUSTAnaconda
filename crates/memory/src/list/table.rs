@@ -188,14 +188,15 @@ impl WriteTargets {
         }
     }
 
-    /// An indirect compute dispatch's `argument` as the title's GPU is seen
-    /// to write it (docs/shader-draw-form.md §12.4 step 18): a buffer
-    /// barrier's mark holds only where a writable view read so far
-    /// overlaps its three counts; elsewhere it is [`Writer::Unseen`], the
-    /// CPU's whatever stales its buffer (`Hatch::ComputeIndirectAssumed`,
-    /// docs/shader-draw-form.md §12.4 step 19). A copy's mark is kept: the
-    /// copy landed out of order either way.
-    pub fn compute_argument(&self, argument: Argument) -> Argument {
+    /// An indirect compute or mesh dispatch's `argument` as the title's GPU
+    /// is seen to write it (docs/shader-draw-form.md §12.4 steps 18 and
+    /// 19): a buffer barrier's mark holds only where a writable view read
+    /// so far overlaps its three counts; elsewhere it is
+    /// [`Writer::Unseen`], the CPU's whatever stales its buffer
+    /// (`Hatch::ComputeIndirectAssumed`, `Hatch::MeshIndirectAssumed`). A
+    /// copy's mark is kept: the copy landed out of order either way. Both
+    /// kinds take three u32 counts, so one width serves them.
+    pub fn seen_argument(&self, argument: Argument) -> Argument {
         let unseen = !self.writable(argument.at, MESH_ARGUMENT_BYTES);
         match argument.writer {
             Writer::Barrier if unseen => Argument {
@@ -864,16 +865,16 @@ mod tests {
             writer,
         };
         let inside = at(0x20_0104, Writer::Barrier);
-        assert_eq!(targets.compute_argument(inside), inside);
+        assert_eq!(targets.seen_argument(inside), inside);
         let outside = at(0x20_0200, Writer::Barrier);
         assert_eq!(
-            targets.compute_argument(outside),
+            targets.seen_argument(outside),
             at(0x20_0200, Writer::Unseen),
             "outside every writable view: unseen"
         );
         for writer in [Writer::Cpu, Writer::Copy] {
             let kept = at(0x20_0200, writer);
-            assert_eq!(targets.compute_argument(kept), kept);
+            assert_eq!(targets.seen_argument(kept), kept);
         }
     }
 

@@ -281,7 +281,12 @@ pub enum Hatch {
     /// executed, as three u32 x, y, z, with nothing showing the title's GPU
     /// does not write them. Counted once per such draw, and once per
     /// indirect mesh dispatch skipped for a count of 0 read from a buffer
-    /// nothing marked GPU-written (compute replay plan C6). Removed when
+    /// nothing marked GPU-written (compute replay plan C6). A buffer a
+    /// barrier marked counts as no mark for the bytes of an argument that
+    /// no writable view read from a dispatch's root table overlaps, as for
+    /// `ComputeIndirectAssumed` (docs/shader-draw-form.md §12.4 step 19):
+    /// whatever stales the buffer, so the count also records the risk of
+    /// an argument read before its writer's tables were seen. Removed when
     /// GPU-written memory is tracked and compute dispatches are replayed
     /// (docs/design.md §5 step 6).
     MeshIndirectAssumed,

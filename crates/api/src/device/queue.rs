@@ -46,7 +46,9 @@
 //! taken as GPU-written only where a writable view read from a dispatch's
 //! root table so far overlaps its counts; elsewhere it is the CPU's,
 //! counted `Hatch::ComputeIndirectAssumed` when made
-//! (docs/shader-draw-form.md §12.4 step 18). Each argument read from a
+//! (docs/shader-draw-form.md §12.4 step 18). An indirect mesh dispatch's
+//! argument follows the same rule, counted `Hatch::MeshIndirectAssumed`
+//! (step 19). Each argument read from a
 //! buffer a refused group-shared dispatch named while open counts
 //! `Hatch::ComputePartialWriter`.
 //!
@@ -326,19 +328,17 @@ fn find_arguments(recording: &mut Recording) {
     recording.set_arguments(found);
 }
 
-/// Takes each indirect compute dispatch's argument in `recording` as
-/// `targets` shows its GPU writes it ([`WriteTargets::compute_argument`],
-/// docs/shader-draw-form.md §12.4 step 18): a barrier's mark only where a
-/// writable view read so far overlaps its counts. A mesh dispatch's is
-/// kept as marked: read as the CPU's before its writer's tables were
-/// read, it would draw from bytes the title's GPU writes.
+/// Takes each indirect compute and mesh dispatch's argument in
+/// `recording` as `targets` shows its GPU writes it
+/// ([`WriteTargets::seen_argument`], docs/shader-draw-form.md §12.4 steps
+/// 18 and 19): a barrier's mark only where a writable view read so far
+/// overlaps its counts. An argument read before its writer's tables were
+/// read is taken as the CPU's; the assumed hatches of both kinds count
+/// that risk.
 fn seen_written(recording: &mut Recording, targets: &WriteTargets) {
     let found = recording.indirects().filter_map(|(index, _, _)| {
         let argument = recording.argument(index)?;
-        Some(match recording.commands()[index] {
-            Command::DispatchIndirect { .. } => (index, targets.compute_argument(argument)),
-            _ => (index, argument),
-        })
+        Some((index, targets.seen_argument(argument)))
     });
     let found = found.collect();
     recording.set_arguments(found);
@@ -754,11 +754,11 @@ mod tests {
             .mark_gpu_written(super::super::WrittenBy::Barrier);
         let gpu = Fake::default();
         hand_over(&gpu, &[l], &HatchTally::new());
-        let marked = [found(Writer::Barrier), found(Writer::Unseen), None];
+        let marked = [found(Writer::Unseen), found(Writer::Unseen), None];
         assert_eq!(
             *gpu.arguments.lock().unwrap(),
             marked,
-            "the compute one: no writable view read reaches it"
+            "mesh and compute alike: no writable view read reaches them"
         );
         // A writable view over its counts, read from a table: the mark
         // holds for it too.
@@ -775,7 +775,8 @@ mod tests {
         drop(targets);
         let gpu = Fake::default();
         hand_over(&gpu, &[l], &HatchTally::new());
-        assert_eq!(gpu.arguments.lock().unwrap()[1], found(Writer::Barrier));
+        let seen = [found(Writer::Barrier), found(Writer::Barrier), None];
+        assert_eq!(*gpu.arguments.lock().unwrap(), seen);
     }
 
     #[test]
