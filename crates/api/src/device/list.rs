@@ -1444,9 +1444,11 @@ fn executed_indirect(on: bool, this: *const List, words: Words) -> u32 {
 const MESH_ARGUMENTS_LOGGED: u32 = 16;
 /// Indirect mesh arguments read so far, up to [`MESH_ARGUMENTS_LOGGED`].
 static MESH_ARGUMENTS: AtomicU32 = AtomicU32::new(0);
-/// Indirect mesh arguments not [0, 0, 0] logged past the first ones: the
-/// first are read before any replayed dispatch wrote them, so a count a
-/// dispatch wrote shows only here (compute replay plan D).
+/// Indirect mesh arguments whose x is not 0 logged past the first ones:
+/// the first are read before any replayed dispatch wrote them, so a count
+/// a dispatch wrote shows only here (compute replay plan D). A cleared
+/// record, [0, 1, 1], takes no slot (docs/shader-draw-form.md §12.4 step
+/// 49).
 const NONZERO_MESH_ARGUMENTS_LOGGED: u32 = 32;
 /// Such arguments logged so far, up to [`NONZERO_MESH_ARGUMENTS_LOGGED`].
 static NONZERO_MESH_ARGUMENTS: AtomicU32 = AtomicU32::new(0);
@@ -1465,16 +1467,16 @@ pub(super) fn note_dispatches_made(made: u64) {
 
 /// Whether an indirect mesh argument is read now, only to log it: one of
 /// the `first` ones, or, once a dispatch was made this run, one that may
-/// be logged as not [0, 0, 0] while `nonzero_logged` such are under their
+/// be logged with an x not 0 while `nonzero_logged` such are under their
 /// cap.
 fn read_to_log(first: bool, dispatch_made: bool, nonzero_logged: u32) -> bool {
     first || (dispatch_made && nonzero_logged < NONZERO_MESH_ARGUMENTS_LOGGED)
 }
 
-/// Whether an argument read as `groups` is logged as one not [0, 0, 0],
-/// counted in `logged` up to [`NONZERO_MESH_ARGUMENTS_LOGGED`].
+/// Whether an argument read as `groups` is logged as one whose x is not
+/// 0, counted in `logged` up to [`NONZERO_MESH_ARGUMENTS_LOGGED`].
 fn nonzero_logged(groups: [u32; 3], logged: &AtomicU32) -> bool {
-    groups != [0; 3] && trace::take(logged, NONZERO_MESH_ARGUMENTS_LOGGED)
+    groups[0] != 0 && trace::take(logged, NONZERO_MESH_ARGUMENTS_LOGGED)
 }
 
 /// Indirect compute dispatch arguments logged from the start of a run, as
@@ -1541,8 +1543,8 @@ pub(super) fn indirect_argument(
 /// [`indirect_argument`] for an indirect mesh dispatch: its buffer is
 /// noted for the compute root tables' log, once a buffer, and the first
 /// [`MESH_ARGUMENTS_LOGGED`] are logged with what they hold now and their
-/// mark, then, once a dispatch was made this run, those not [0, 0, 0] up
-/// to [`NONZERO_MESH_ARGUMENTS_LOGGED`].
+/// mark, then, once a dispatch was made this run, those whose x is not 0
+/// up to [`NONZERO_MESH_ARGUMENTS_LOGGED`].
 pub(super) fn mesh_argument(arguments: u64, offset: u64) -> Option<Argument> {
     let (argument, resource) = indirect_argument(arguments, offset)?;
     resource.note_mesh_arguments();
@@ -3595,11 +3597,12 @@ mod tests {
     }
 
     #[test]
-    fn arguments_not_zero_are_logged_up_to_their_cap() {
+    fn arguments_with_an_x_are_logged_up_to_their_cap() {
         let logged = AtomicU32::new(0);
         assert!(!nonzero_logged([0, 0, 0], &logged));
         for n in 0..NONZERO_MESH_ARGUMENTS_LOGGED {
-            assert!(nonzero_logged([0, 1, 1], &logged), "argument {n}");
+            assert!(nonzero_logged([3, 1, 1], &logged), "argument {n}");
+            assert!(!nonzero_logged([0, 1, 1], &logged), "a cleared record");
             assert!(!nonzero_logged([0, 0, 0], &logged), "zeros are not counted");
         }
         assert!(!nonzero_logged([16, 1, 1], &logged), "past the cap");
