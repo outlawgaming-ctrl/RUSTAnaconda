@@ -2,7 +2,7 @@ use super::*;
 use crate::emit::{reach, Emitter};
 use crate::{
     fxc_takes, lower, lower_compute, lower_compute_shared, lower_lane, shape_table_entries,
-    FXC_SHAPE_ENTRIES, LANES, ROW_LANES, STATIC_SHAPE_BYTES,
+    tables_in_buffers, FXC_SHAPE_ENTRIES, LANES, ROW_LANES, STATIC_SHAPE_BYTES,
 };
 use anaconda_wave::image::FAR_DEPTH;
 use std::collections::BTreeMap;
@@ -445,4 +445,31 @@ fn fxc_is_given_an_entry_by_its_first_line_never_one_past_its_tables() {
     let buffered = lower_compute_shared(&past_static_tables(), 1);
     assert!(!buffered.shape_image().0.is_empty());
     assert!(!fxc_takes(&buffered.compute_waves(LANES).unwrap()));
+}
+
+#[test]
+fn only_an_entry_with_its_tables_in_buffers_needs_dxc() {
+    let buffered = lower_compute_shared(&past_static_tables(), 1);
+    assert!(tables_in_buffers(&buffered.compute_waves(LANES).unwrap()));
+    // Past FXC's tables but static: FXC is still given it without DXC.
+    // The first count past FXC's tables, found by halving.
+    let entries =
+        |count| shape_table_entries(&lower_compute_shared(&many_instances(count), 1).hlsl);
+    let (mut taken, mut past) = (1, FXC_SHAPE_ENTRIES as u32 / 2);
+    while past - taken > 1 {
+        let middle = (taken + past) / 2;
+        if entries(middle) <= FXC_SHAPE_ENTRIES {
+            taken = middle;
+        } else {
+            past = middle;
+        }
+    }
+    let past = lower_compute_shared(&many_instances(past), 1);
+    let past = past.compute_waves(LANES).unwrap();
+    assert!(!fxc_takes(&past));
+    assert!(!tables_in_buffers(&past));
+    let program = past_static_tables();
+    for other in [lower(&program, 1), lower_lane(&program, 1)] {
+        assert!(!tables_in_buffers(&other.hlsl));
+    }
 }

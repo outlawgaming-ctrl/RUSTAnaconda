@@ -172,11 +172,21 @@ pub fn shape_table_entries(hlsl: &str) -> usize {
 
 /// Whether FXC is given `hlsl`, an entry of a lowered program, by its
 /// tables: at most [`FXC_SHAPE_ENTRIES`] by its first line
-/// ([`shape_table_entries`]). An entry past it goes to DXC, or is refused
-/// where DXC is not used: its tables may be in buffers
-/// ([`STATIC_SHAPE_BYTES`]), which FXC would compile but may never finish.
+/// ([`shape_table_entries`]). An entry past it goes to DXC where DXC is
+/// used, else to FXC as before, unless [`tables_in_buffers`].
 pub fn fxc_takes(hlsl: &str) -> bool {
     shape_table_entries(hlsl) <= FXC_SHAPE_ENTRIES
+}
+
+/// How a lowered entry declares `shape_rows` when its shape tables are
+/// read from buffers, at the start of a line.
+const SHAPE_ROWS_BUFFER_LINE: &str = "\nStructuredBuffer<uint2> shape_rows :";
+
+/// Whether `hlsl`, an entry of a lowered program, reads its shape tables
+/// from buffers ([`STATIC_SHAPE_BYTES`]): such an entry compiles only by
+/// DXC, as FXC would take it and might never finish (§12.4 step 36).
+pub fn tables_in_buffers(hlsl: &str) -> bool {
+    hlsl.contains(SHAPE_ROWS_BUFFER_LINE)
 }
 
 /// The elements of the constant arrays `text` declares, one a line as

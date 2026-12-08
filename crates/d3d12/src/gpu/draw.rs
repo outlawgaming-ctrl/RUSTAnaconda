@@ -16,10 +16,10 @@ use anaconda_memory::{ComputeProgram, Descriptions, DrawPipeline, KeyBytes};
 use anaconda_pipeline::launch::StageMap;
 use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::{
-    fxc_takes, shape_table_entries, COMPUTE_STOPS, ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS,
-    IMAGE_REGISTER, MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS, PROFILE, SHAPE_ARGS_REGISTER,
-    SHAPE_ROWS_REGISTER, VERTEX_PROFILE, VERTEX_STOPS, WAVES_REGISTER, WRITABLE_MEMORY1_REGISTER,
-    WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER,
+    fxc_takes, shape_table_entries, tables_in_buffers, COMPUTE_STOPS, ENTRY, GEOMETRY_PROFILE,
+    GEOMETRY_STOPS, IMAGE_REGISTER, MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS, PROFILE,
+    SHAPE_ARGS_REGISTER, SHAPE_ROWS_REGISTER, VERTEX_PROFILE, VERTEX_STOPS, WAVES_REGISTER,
+    WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER,
 };
 use std::collections::HashMap;
 use std::ffi::{c_void, CString};
@@ -1332,13 +1332,18 @@ fn key(p: &DrawPipeline<'_>) -> PipelineKey {
 /// takes, and DXC is available, else by FXC. The choice is by the text
 /// alone (its length and first line), so the same every run, for the
 /// workers and the in-line path alike. Without DXC a large entry goes to
-/// FXC, which may never finish; a line says so at its start. One whose
-/// tables FXC does not take ([`fxc_takes`]) is refused before FXC ("does
-/// not compile: its tables need DXC"): its tables may be in buffers
-/// (§12.4 step 36), which FXC would accept and maybe never finish. With
-/// the threshold 0 every other entry goes to FXC, with no such line.
+/// FXC, which may never finish; a line says so at its start. An entry
+/// whose shape tables are in buffers ([`tables_in_buffers`], §12.4 step
+/// 36) is refused instead ("does not compile: its tables in buffers need
+/// DXC"), as FXC would accept it and maybe never finish. With the
+/// threshold 0 every other entry goes to FXC, with no such line.
 fn compiled(hlsl: &str, profile: &'static str) -> Code {
     dump(hlsl, profile);
+    let refused = |why: &str| {
+        Err(format!(
+            "the {profile} entry does not compile: its tables in buffers need DXC{why}"
+        ))
+    };
     if let Some(target) = dxc_target(hlsl, profile) {
         match dxc::loaded() {
             Ok(dxc) => {
@@ -1352,16 +1357,15 @@ fn compiled(hlsl: &str, profile: &'static str) -> Code {
                 );
                 return code.map_err(|e| format!("the {target} entry does not compile: {e}"));
             }
+            Err(why) if tables_in_buffers(hlsl) => return refused(&format!(", not available ({why})")),
             Err(why) => eprintln!(
                 "[graphics] {profile} entry of {} chars: DXC not available ({why}), compiling with FXC",
                 hlsl.len()
             ),
         }
     }
-    if !fxc_takes(hlsl) {
-        return Err(format!(
-            "the {profile} entry does not compile: its tables need DXC"
-        ));
+    if tables_in_buffers(hlsl) {
+        return refused("");
     }
     let started = Instant::now();
     let code = compile(hlsl, ENTRY, profile);
