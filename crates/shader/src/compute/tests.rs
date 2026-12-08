@@ -411,8 +411,13 @@ fn a_gather_is_lowered_with_the_far_depth_in_a_compute_program_alone() {
         assert!(compute.approximations().is_empty(), "no sample");
         let entry = compute.compute_waves(GROUP_THREADS).unwrap();
         assert!(!entry.contains("image0") && !entry.contains("LAUNCH_IMAGE"));
+        // The S# is s[16:19]: its word 0's depth compare field, bits 14:12.
+        let compare = "if (((ld(16u) >> 12u) & 7u) != 0u)";
         let text = own_text(&compute);
-        assert!(text.contains(&format!("lane_result[lane] = {}u;", FAR_DEPTH_BITS)));
+        assert!(text.contains(compare), "{text}");
+        // The value itself is checked by the differential and WARP tests:
+        // the far depth's bits are those of the unused placeholder.
+        assert!(!text.contains("refused = 2u;"));
         // Every other form's waves are given no value, and stop there.
         for read_only in [
             lower(&program, STEP_LIMIT),
@@ -425,11 +430,9 @@ fn a_gather_is_lowered_with_the_far_depth_in_a_compute_program_alone() {
                 "{found:?}"
             );
             assert!(!read_only.depth_assumed());
+            let text = own_text(&read_only);
+            assert!(text.contains(compare) && text.contains("refused = 2u;"));
         }
     }
     assert!(!lower_compute(&program(&[]), STEP_LIMIT).depth_assumed());
 }
-
-/// `anaconda_wave::image::FAR_DEPTH`, which the entry writes as a
-/// literal.
-const FAR_DEPTH_BITS: u32 = anaconda_wave::image::FAR_DEPTH;
